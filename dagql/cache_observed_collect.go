@@ -435,8 +435,28 @@ func (c *Cache) walkWorkLocked(work observedWork, ids []sharedResultID, visit fu
 	c.walkObservedLocked(ids, work.borrowed, once)
 	// Only those among ids: a walk for what a failed call took has no use for
 	// what else the work holds.
-	held := slices.DeleteFunc(slices.Clone(work.held), func(id sharedResultID) bool { return !slices.Contains(ids, id) })
-	c.walkObservedLocked(held, nil, once)
+	c.walkObservedLocked(among(work.held, ids), nil, once)
+}
+
+// among returns those of subset that are in ids, in the order of subset. It reads
+// each list once. A walk holds the egraph lock, so scanning ids with
+// slices.Contains for each of subset, which takes the product of their lengths,
+// would keep other cache work waiting.
+func among(subset, ids []sharedResultID) []sharedResultID {
+	if len(subset) == 0 || len(ids) == 0 {
+		return nil
+	}
+	in := make(map[sharedResultID]struct{}, len(ids))
+	for _, id := range ids {
+		in[id] = struct{}{}
+	}
+	var found []sharedResultID
+	for _, id := range subset {
+		if _, ok := in[id]; ok {
+			found = append(found, id)
+		}
+	}
+	return found
 }
 
 // observedDirectories returns the content digests of the observed directories
