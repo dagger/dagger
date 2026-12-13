@@ -1,0 +1,243 @@
+package core
+
+import (
+	"context"
+	"sync/atomic"
+	"testing"
+
+	"github.com/opencontainers/go-digest"
+	"github.com/stretchr/testify/require"
+
+	"github.com/dagger/dagger/dagql"
+	"github.com/dagger/dagger/util/hashutil"
+)
+
+func readTestString(s string) *dagql.ResultCallLiteral {
+	return &dagql.ResultCallLiteral{Kind: dagql.ResultCallLiteralKindString, StringValue: s}
+}
+
+func readTestInt(n int64) *dagql.ResultCallLiteral {
+	return &dagql.ResultCallLiteral{Kind: dagql.ResultCallLiteralKindInt, IntValue: n}
+}
+
+func readTestList(items ...*dagql.ResultCallLiteral) *dagql.ResultCallLiteral {
+	return &dagql.ResultCallLiteral{Kind: dagql.ResultCallLiteralKindList, ListItems: items}
+}
+
+func readTestObject(name string, value *dagql.ResultCallLiteral) *dagql.ResultCallLiteral {
+	return &dagql.ResultCallLiteral{
+		Kind:         dagql.ResultCallLiteralKindObject,
+		ObjectFields: []*dagql.ResultCallArg{{Name: name, Value: value}},
+	}
+}
+
+func readTestResult() *dagql.ResultCallLiteral {
+	return &dagql.ResultCallLiteral{Kind: dagql.ResultCallLiteralKindResultRef, ResultRef: &dagql.ResultCallRef{ResultID: 1}}
+}
+
+// A literal an argument of a call holds is part of the key of the record of
+// the function by what it says, so two arguments that say different things
+// are keyed apart, whatever their shape.
+func TestAReadLiteralIsKeyedByWhatItSays(t *testing.T) {
+	t.Parallel()
+	key := func(lit *dagql.ResultCallLiteral) string {
+		return appendReadLiteral(hashutil.NewHasher(), lit).DigestAndClose()
+	}
+	require.Equal(t, key(readTestList(readTestString("a"), readTestInt(1))), key(readTestList(readTestString("a"), readTestInt(1))))
+	for name, pair := range map[string][2]*dagql.ResultCallLiteral{
+		"the same text as another kind": {readTestString("1"), readTestInt(1)},
+		"a string and an enum":          {readTestString("a"), {Kind: dagql.ResultCallLiteralKindEnum, EnumValue: "a"}},
+		"two values":                    {readTestInt(1), readTestInt(2)},
+		"true and false":                {{Kind: dagql.ResultCallLiteralKindBool, BoolValue: true}, {Kind: dagql.ResultCallLiteralKindBool}},
+		"a list and its joined item":    {readTestList(readTestString("a"), readTestString("b")), readTestList(readTestString("ab"))},
+		"a list and an item":            {readTestList(readTestString("a")), readTestString("a")},
+		"two field names":               {readTestObject("x", readTestInt(1)), readTestObject("y", readTestInt(1))},
+		"two field values":              {readTestObject("x", readTestInt(1)), readTestObject("x", readTestInt(2))},
+		"a nested value":                {readTestList(readTestList(readTestInt(1))), readTestList(readTestList(readTestInt(2)))},
+	} {
+		require.NotEqual(t, key(pair[0]), key(pair[1]), name)
+	}
+}
+
+// A call given a result anywhere inside its arguments has no record keyed by
+// that argument, since a record is keyed by the results a call is given as any
+// call is.
+func TestAResultInsideALiteralIsFound(t *testing.T) {
+	t.Parallel()
+	require.False(t, holdsResultRef(nil))
+	require.False(t, holdsResultRef(readTestList(readTestString("a"), readTestObject("x", readTestInt(1)))))
+	require.True(t, holdsResultRef(readTestResult()))
+	require.True(t, holdsResultRef(readTestList(readTestString("a"), readTestResult())))
+	require.True(t, holdsResultRef(readTestObject("x", readTestList(readTestResult()))))
+}
+
+// What a function returned is given to a call at another commit as it is,
+// unless it is, or holds, an object bound to the commit it was made at, or a
+// result that carries the commit, which the cache says by its own record.
+func TestAValueThatHoldsTheCommitIsNotGivenToAnotherCommit(t *testing.T) {
+	t.Parallel()
+	f := newModuleOwnershipTest(t)
+	dir := func(name string) dagql.ObjectResult[*Directory] {
+		return newTypeDefDetachedResult(t, f.dag, "returned-"+name, &Directory{filesDigest: digest.FromString("returned-" + name)})
+	}
+	str := func(s string) dagql.Result[dagql.String] {
+		res, err := dagql.NewResultForCall(dagql.NewString(s), &dagql.ResultCall{
+			Kind:        dagql.ResultCallKindSynthetic,
+			Type:        dagql.NewResultCallType(dagql.NewString("").Type()),
+			SyntheticOp: "returned-" + s,
+		})
+		require.NoError(t, err)
+		return res
+	}
+	clean, tainted := dir("clean"), dir("tainted")
+	taintedString := str("tainted")
+	carriesCommit := func(res dagql.AnyResult) bool {
+		switch v := res.Unwrap().(type) {
+		case *Directory:
+			return v == tainted.Self()
+		case dagql.String:
+			return v == taintedString.Unwrap()
+		}
+		return false
+	}
+
+	for name, tc := range map[string]struct {
+		val  dagql.Typed
+		want bool
+	}{
+		"nothing":                        {nil, false},
+		"a value":                        {dagql.NewInt(1), false},
+		"a list of values":               {dagql.Array[dagql.Int]{dagql.NewInt(1)}, false},
+		"a null":                         {dagql.Null[*ModuleObject](), false},
+		"a module's object":              {&ModuleObject{}, true},
+		"a nullable one":                 {dagql.NonNull(&ModuleObject{}), true},
+		"a list of them":                 {dagql.Array[*ModuleObject]{{}}, true},
+		"a check":                        {&Check{}, true},
+		"a generator":                    {&Generator{}, true},
+		"a result that carries it":       {tainted, true},
+		"a result that does not":         {clean, false},
+		"a list of results, one carries": {dagql.ResultArray[dagql.String]{str("clean"), taintedString}, true},
+		"a list of results, none":        {dagql.ResultArray[dagql.String]{str("clean"), str("other")}, false},
+		"a changeset from it":            {&Changeset{Before: tainted, After: clean}, true},
+		"a changeset to it":              {&Changeset{Before: clean, After: tainted}, true},
+		"a changeset between others":     {&Changeset{Before: clean, After: dir("other")}, false},
+		"a changeset of nothing":         {&Changeset{}, false},
+	} {
+		require.Equal(t, tc.want, holdsTheCommit(tc.val, carriesCommit), name)
+	}
+}
+
+// readStateServer is a Server that notes whether any of the accessors of what
+// a call runs in was asked under a read state, which makes what it is asked a
+// read of the commit by the function that is collecting.
+type readStateServer struct {
+	inner
+	asked, underReadState atomic.Int32
+}
+
+// inner is the Server a readStateServer wraps, under a name that is no method
+// of it.
+type inner = Server
+
+func (s *readStateServer) ask(ctx context.Context) {
+	s.asked.Add(1)
+	if dagql.CurrentReadCollector(ctx) != nil {
+		s.underReadState.Add(1)
+	}
+}
+
+func (s *readStateServer) CurrentModule(ctx context.Context) (dagql.ObjectResult[*Module], error) {
+	s.ask(ctx)
+	return s.inner.CurrentModule(ctx)
+}
+
+func (s *readStateServer) CurrentFunctionCall(ctx context.Context) (*FunctionCall, error) {
+	s.ask(ctx)
+	return s.inner.CurrentFunctionCall(ctx)
+}
+
+func (s *readStateServer) EnclosingFunctionCall(ctx context.Context) (*FunctionCall, error) {
+	s.ask(ctx)
+	return s.inner.EnclosingFunctionCall(ctx)
+}
+
+func (s *readStateServer) CurrentServedDeps(ctx context.Context) (*SchemaBuilder, error) {
+	s.ask(ctx)
+	return s.inner.CurrentServedDeps(ctx)
+}
+
+// The engine asks which module a call runs in, and which function call made
+// it, to report the call and to note its result. Neither is a read of the
+// commit by the function that is collecting what it reads, so it asks under no
+// read state: otherwise a replay of any nested module function would fail
+// every plan, since it runs under the plan's marks.
+func TestTheEnginesBookkeepingOfACallIsNoReadOfTheCommit(t *testing.T) {
+	t.Parallel()
+	f := newModuleOwnershipTest(t)
+	srv := &readStateServer{inner: f.root.Server}
+	f.root.Server = srv
+	ctx := dagql.ContextWithReadCollector(f.session("bookkeeping"), &dagql.ReadCollector{})
+	mod := f.module(f.session("bookkeeping-module"), "example", moduleOwnershipModuleOpts{})
+	objDef := f.install(ctx, f.dag, mod)
+	fn, err := NewModFunction(ctx, mod, objDef, objDef.Functions[0].Self())
+	require.NoError(t, err)
+
+	run := func(name string, bookkeeping func()) {
+		before := srv.asked.Load()
+		bookkeeping()
+		require.Greater(t, srv.asked.Load(), before, "%s asked what the call runs in", name)
+	}
+	run("the telemetry of a call", func() {
+		parseCallerCalleeRefs(ctx, f.root, &dagql.ResultCall{Module: &dagql.ResultCallModule{Name: "example"}})
+	})
+	run("the note of a call's result", func() {
+		res, err := dagql.NewResultForCall(dagql.NewString("x"), &dagql.ResultCall{
+			Kind:        dagql.ResultCallKindSynthetic,
+			Type:        dagql.NewResultCallType(dagql.NewString("").Type()),
+			SyntheticOp: "bookkeeping",
+		})
+		require.NoError(t, err)
+		require.NoError(t, noteModuleCallResult(ContextWithQuery(ctx, f.root), res))
+	})
+	run("the analytics of a call", func() {
+		fn.recordCall(ContextWithQuery(ctx, f.root))
+	})
+	require.Zero(t, srv.underReadState.Load(), "an accessor was asked under the function's read state")
+}
+
+// A module's constructor says what it reads of the commit as its functions
+// do: a function that calls the constructor of a module served from a revision
+// holds a handle to the commit, and a call of an explicit constructor is a call
+// of a module function.
+func TestAModulesConstructorsDeclareWhatTheyReadOfTheCommit(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name     string
+		opts     moduleOwnershipModuleOpts
+		handle   bool
+		function bool
+	}{
+		{name: "default constructor of a Git module", opts: moduleOwnershipModuleOpts{git: true}, handle: true},
+		{name: "default constructor of a module that carries no revision"},
+		{name: "explicit constructor of a Git module", opts: moduleOwnershipModuleOpts{git: true, explicitConstructor: true}, function: true},
+		{name: "explicit constructor of a module that carries no revision", opts: moduleOwnershipModuleOpts{explicitConstructor: true}, function: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			f := newModuleOwnershipTest(t)
+			ctx := f.session("constructors")
+			mod := f.module(ctx, "example", tc.opts)
+			f.install(ctx, f.dag, mod)
+			spec, ok := f.dag.Root().ObjectType().FieldSpec("example", f.dag.View)
+			require.True(t, ok)
+			meta := spec.ReadMetadata
+			require.Equal(t, tc.function, meta.PlanHook != nil)
+			meta.PlanHook = nil
+			if tc.handle {
+				require.Equal(t, dagql.ReadMetadata{AmbientHandle: true, PassthroughHandle: true}, meta)
+			} else {
+				require.Equal(t, dagql.ReadMetadata{}, meta)
+			}
+		})
+	}
+}

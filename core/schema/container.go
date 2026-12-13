@@ -1942,7 +1942,10 @@ func (s *containerSchema) withExecDynamicInputs(
 	if err != nil || !nesting {
 		return err
 	}
-	fnCall, err := core.CurrentModuleProcessCall(ctx)
+	// Whether the exec is the module process of the call its client runs, and
+	// the call's module, are what the call's own key fixes: no read of the
+	// commit.
+	fnCall, err := core.CurrentModuleProcessCall(dagql.WithoutReadState(ctx))
 	if err != nil || fnCall == nil {
 		return err
 	}
@@ -1956,7 +1959,13 @@ func (s *containerSchema) withExecDynamicInputs(
 	if !core.IsModuleProcessExec(fnCall, env) {
 		return nil
 	}
-	mod, err := core.ModuleProcessModule(ctx)
+	if !fnCall.MarksModuleProcess() {
+		// An exec that is not marked by the call can be answered from the
+		// cache without the process running, so what the process reads is not
+		// what its call's record holds: the function's call reads the commit.
+		dagql.MarkAmbientRevision(ctx)
+	}
+	mod, err := core.ModuleProcessModule(dagql.WithoutReadState(ctx))
 	if err != nil || mod.Self() == nil {
 		return err
 	}
