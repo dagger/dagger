@@ -436,19 +436,26 @@ func (sv *saver) hashFile(ctx context.Context, path string, size int64, buf []by
 
 // forEach calls fn for each index below n, workers at once, and stops at the
 // first error. fn gets the context of the group, which ends when the first
-// error comes, or ctx ends.
+// error comes, or ctx ends. Once that context has ended forEach starts no
+// more calls, and returns the cause of its end if no call failed: a pass of
+// hundreds of thousands of calls, as a fill makes of its directories, would
+// otherwise be held until its producer has gone through the rest of them.
 func forEach(ctx context.Context, n, workers int, fn func(ctx context.Context, i int) error) error {
 	eg, ctx := errgroup.WithContext(ctx)
 	eg.SetLimit(max(workers, 1))
+	var cut error
 	for i := range n {
-		eg.Go(func() error {
-			if err := ctx.Err(); err != nil {
-				return context.Cause(ctx)
-			}
-			return fn(ctx, i)
-		})
+		if ctx.Err() != nil {
+			cut = context.Cause(ctx)
+			break
+		}
+		eg.Go(func() error { return fn(ctx, i) })
 	}
-	return eg.Wait()
+	// Wait ends the group's context, so the cause is taken before it.
+	if err := eg.Wait(); err != nil {
+		return err
+	}
+	return cut
 }
 
 // seg is a stretch of a file, to go in a pack: a chunk of a changed file, or

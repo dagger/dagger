@@ -561,7 +561,7 @@ func (s *Store) discard(tmp, id string) {
 		return
 	}
 	s.mu.Lock()
-	s.startDeletionLocked(trash, -1, "failed cache volume "+id, true, nil)
+	s.startDeletionLocked(trash, -1, "failed cache volume "+id, nil)
 	s.mu.Unlock()
 }
 
@@ -874,7 +874,7 @@ func (s *Store) remove(e Entry) (bool, error) {
 	}
 	delete(s.pins, e.ID)
 	delete(s.filled, e.ID)
-	s.startDeletionLocked(trash, e.SizeBytes, "cache volume "+e.ID, false, nil)
+	s.startDeletionLocked(trash, e.SizeBytes, "cache volume "+e.ID, nil)
 	s.mu.Unlock()
 	return true, nil
 }
@@ -882,10 +882,11 @@ func (s *Store) remove(e Entry) (bool, error) {
 // startDeletionLocked deletes trash, a tree moved into trash/, in the
 // background, counting size as pending until it's gone, then calls done if
 // set. A negative size is unknown: the deletion measures the tree first.
-// unwritable says the tree may hold directories its owner can't write to,
-// which stop the removal of what is in them (as Go's module cache has, and a
-// fill that failed leaves): they are made writable first. s.mu must be held.
-func (s *Store) startDeletionLocked(trash string, size int64, what string, unwritable bool, done func()) {
+// Directories of the tree that their owner can't write to stop the removal of
+// what is in them, as Go's module cache has them, so every deletion makes them
+// writable first: one of a volume removed, of a creation that failed, and of a
+// previous owner's leftovers alike. s.mu must be held.
+func (s *Store) startDeletionLocked(trash string, size int64, what string, done func()) {
 	if size > 0 {
 		s.pendingBytes += size
 	}
@@ -908,9 +909,7 @@ func (s *Store) startDeletionLocked(trash string, size int64, what string, unwri
 		if s.beforeRemove != nil {
 			s.beforeRemove()
 		}
-		if unwritable {
-			makeWritable(trash)
-		}
+		makeWritable(trash)
 		err := s.removeAll(trash)
 		var survived int64
 		if err != nil {
@@ -985,7 +984,7 @@ func (s *Store) deleteLeftovers() error {
 	deleted.Add(len(ents))
 	s.mu.Lock()
 	for i, ent := range ents {
-		s.startDeletionLocked(filepath.Join(trashDir, ent.Name()), sizes[i], "leftover "+ent.Name(), false, deleted.Done)
+		s.startDeletionLocked(filepath.Join(trashDir, ent.Name()), sizes[i], "leftover "+ent.Name(), deleted.Done)
 	}
 	s.mu.Unlock()
 	go func() {

@@ -686,6 +686,29 @@ func TestFillStallsAndStops(t *testing.T) {
 	})
 }
 
+// A pass whose context ends starts no more calls, and returns the cause of the
+// end though no call failed: a fill's pass over hundreds of thousands of
+// directories would otherwise be held until its producer had gone through them
+// all, and a fill that was cancelled would report that it succeeded.
+func TestForEachStopsStartingCallsWhenItsContextEnds(t *testing.T) {
+	t.Parallel()
+	const workers, n, cancelAt = 4, 20000, 50
+	stopped := errors.New("the engine is stopping")
+	ctx, cancel := context.WithCancelCause(context.Background())
+	defer cancel(nil)
+	var calls atomic.Int64
+	err := forEach(ctx, n, workers, func(context.Context, int) error {
+		if calls.Add(1) == cancelAt {
+			cancel(stopped)
+		}
+		return nil
+	})
+	require.ErrorIs(t, err, stopped)
+	// The calls that had started, and the one the producer was waiting to
+	// start, when the context ended.
+	require.LessOrEqual(t, calls.Load(), int64(cancelAt+2*workers), "calls started after the context ended")
+}
+
 // A fill that is cancelled while its workers write packs stops each worker at
 // the next file of its pack: a pack of a Go build cache holds hundreds of
 // files, and the engine's stop waits for the fills. The fixture's packs hold

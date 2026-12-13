@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"math"
 	"os"
 	"os/exec"
@@ -499,6 +500,97 @@ func TestFailedFillReturnsWhileItsTreeIsBeingDeleted(t *testing.T) {
 	trash, err = os.ReadDir(filepath.Join(dir, "v1", "trash"))
 	require.NoError(t, err)
 	require.Empty(t, trash, "the tree is deleted, its read-only directories included")
+}
+
+// writableChecker is a RemoveAll that fails if a directory of the tree it is
+// asked to remove is not writable by its owner, as Go's module cache makes
+// them, and counts the directories it saw. An owner that has no override of
+// directory modes cannot unlink what is in such a directory, which a root owner
+// can, so the check looks at the modes.
+func writableChecker(dirs *atomic.Int64) func(string) error {
+	return func(path string) error {
+		err := filepath.WalkDir(path, func(p string, d fs.DirEntry, err error) error {
+			if err != nil || !d.IsDir() {
+				return err
+			}
+			info, err := d.Info()
+			if err != nil {
+				return err
+			}
+			if info.Mode().Perm()&0o200 == 0 {
+				return fmt.Errorf("the directory %s is read-only (%v) when its tree is removed", p, info.Mode().Perm())
+			}
+			dirs.Add(1)
+			return nil
+		})
+		if err != nil {
+			return err
+		}
+		return os.RemoveAll(path)
+	}
+}
+
+// Every deletion of a tree in trash/ makes its directories writable first, so
+// that none is left behind by an owner that has no override of directory modes:
+// a removed volume, a creation that failed, and what a previous owner left.
+func TestDeletionsMakeTheirDirectoriesWritable(t *testing.T) {
+	readOnlyTree := func(t *testing.T, root string) {
+		t.Helper()
+		require.NoError(t, os.MkdirAll(filepath.Join(root, "ro"), 0o755))
+		writeFile(t, filepath.Join(root, "ro", "file"), 10)
+		require.NoError(t, os.Chmod(filepath.Join(root, "ro"), 0o555))
+	}
+	requireDeleted := func(t *testing.T, s *Store, dir string, dirs *atomic.Int64) {
+		t.Helper()
+		require.NoError(t, s.WaitRemovals(t.Context()), "a directory was read-only when its tree was removed")
+		require.Positive(t, dirs.Load(), "the remover saw the tree")
+		trash, err := os.ReadDir(filepath.Join(dir, "v1", "trash"))
+		require.NoError(t, err)
+		require.Empty(t, trash)
+	}
+
+	t.Run("a previous owner's leftovers", func(t *testing.T) {
+		dir := t.TempDir()
+		// A tree that an owner moved to trash/ and did not delete: a creation
+		// that failed, or a volume removed, when the engine stopped.
+		readOnlyTree(t, filepath.Join(dir, "v1", "trash", "left", "volume", "fs"))
+		var dirs atomic.Int64
+		s, err := Open(dir, Options{EngineVersion: "test", RemoveAll: writableChecker(&dirs)})
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = s.Close() })
+		requireDeleted(t, s, dir, &dirs)
+	})
+	t.Run("a volume that is removed", func(t *testing.T) {
+		dir := t.TempDir()
+		var dirs atomic.Int64
+		s, err := Open(dir, Options{EngineVersion: "test", RemoveAll: writableChecker(&dirs)})
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = s.Close() })
+		pin, err := s.Acquire(t.Context(), Identity{Key: "k"}, true, func(_ context.Context, fsDir string) error {
+			readOnlyTree(t, fsDir)
+			return nil
+		})
+		require.NoError(t, err)
+		pin.Release()
+		report, err := s.Collect(t.Context(), Policy{All: true})
+		require.NoError(t, err)
+		require.Len(t, report.Removed, 1)
+		requireDeleted(t, s, dir, &dirs)
+	})
+	t.Run("a creation that failed", func(t *testing.T) {
+		dir := t.TempDir()
+		var dirs atomic.Int64
+		s, err := Open(dir, Options{EngineVersion: "test", RemoveAll: writableChecker(&dirs)})
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = s.Close() })
+		boom := errors.New("boom")
+		_, err = s.Acquire(t.Context(), Identity{Key: "k"}, true, func(_ context.Context, fsDir string) error {
+			readOnlyTree(t, fsDir)
+			return boom
+		})
+		require.ErrorIs(t, err, boom)
+		requireDeleted(t, s, dir, &dirs)
+	})
 }
 
 // A tree that cannot be moved to trash/ is deleted before the fill returns.
