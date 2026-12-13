@@ -204,6 +204,8 @@ func NewServer[T Typed](_ context.Context, root T) (*Server, error) {
 				},
 			),
 			DoNotCache: "There's no point caching the loading call of an ID vs. letting the ID's calls cache on their own.",
+			// the result is the one the ID names
+			ReadMetadata: ReadMetadata{HandleIdentity: true},
 		},
 		func(ctx context.Context, _ AnyResult, args map[string]Input) (AnyResult, error) {
 			idable, ok := args["id"].(IDable)
