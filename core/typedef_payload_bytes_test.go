@@ -63,7 +63,7 @@ func TestTypeDefinitionSizersCountWhatTheValueHolds(t *testing.T) {
 	require.Equal(t, structBytes[EnumMemberTypeDef]()+stringBytes(long, long)+stringPointerBytes(&reason), (&EnumMemberTypeDef{Name: long, Value: long, Deprecated: &reason}).CachePayloadBytes())
 	require.Equal(t, structBytes[FieldTypeDef]()+stringBytes(long), (&FieldTypeDef{Name: long}).CachePayloadBytes())
 	require.Equal(t, structBytes[InterfaceTypeDef]()+stringBytes(long)+arrayBytes(functions), (&InterfaceTypeDef{Name: long, Functions: functions}).CachePayloadBytes())
-	require.Equal(t, structBytes[SourceMap]()+stringBytes(long, long, long), (&SourceMap{Module: long, Filename: long, URL: long}).CachePayloadBytes())
+	require.Equal(t, structBytes[SourceMap]()+stringBytes(long, long), (&SourceMap{Module: long, Filename: long}).CachePayloadBytes())
 }
 
 // A repository counts the refs of its listing, each with its two strings, and a

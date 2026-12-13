@@ -565,8 +565,8 @@ func TestModuleTypesDefinitionIdentityAndScope(t *testing.T) {
 }
 
 // The namespaced definition is keyed on the scoped source, the definition,
-// the schema file, the loaded name, the engine version and the git source
-// that source maps link into, with no additional per-client input.
+// the schema file, the loaded name and the engine version, with no additional
+// per-client input.
 func TestModuleNamespacedDefinitionIdentity(t *testing.T) {
 	t.Parallel()
 	ctx, cache, srv := moduleDefinitionTestCache(t, "", "s1", &moduleDefinitionTestResolver{})
@@ -577,13 +577,12 @@ func TestModuleNamespacedDefinitionIdentity(t *testing.T) {
 	require.NoError(t, err)
 
 	type key struct {
-		source            dagql.ObjectResult[*core.ModuleSource]
-		definition        *call.ID
-		schema            dagql.ObjectResult[*core.File]
-		name, version     string
-		gitURL, gitCommit string
+		source        dagql.ObjectResult[*core.ModuleSource]
+		definition    *call.ID
+		schema        dagql.ObjectResult[*core.File]
+		name, version string
 	}
-	base := key{source: in.source, definition: defID, schema: in.schema, name: "demo", version: "v1.0.0", gitURL: "https://github.com/acme/demo", gitCommit: "c1"}
+	base := key{source: in.source, definition: defID, schema: in.schema, name: "demo", version: "v1.0.0"}
 	selectNamespaced := func(ctx context.Context, k key) dagql.ObjectResult[*core.Module] {
 		t.Helper()
 		schemaID, err := k.schema.ID()
@@ -596,8 +595,6 @@ func TestModuleNamespacedDefinitionIdentity(t *testing.T) {
 				{Name: "introspectionJson", Value: dagql.NewID[*core.File](schemaID)},
 				{Name: "moduleName", Value: dagql.String(k.name)},
 				{Name: "engineVersion", Value: dagql.String(k.version)},
-				{Name: "gitHtmlRepoUrl", Value: dagql.String(k.gitURL)},
-				{Name: "gitCommit", Value: dagql.String(k.gitCommit)},
 			},
 		}))
 		return res
@@ -629,8 +626,6 @@ func TestModuleNamespacedDefinitionIdentity(t *testing.T) {
 		"source digest":  vary(func(k *key) { k.source = edited }),
 		"module name":    vary(func(k *key) { k.name = "renamed" }),
 		"engine version": vary(func(k *key) { k.version = "v0.19.0" }),
-		"git repository": vary(func(k *key) { k.gitURL = "https://github.com/acme/fork" }),
-		"git commit":     vary(func(k *key) { k.gitCommit = "c2" }),
 	} {
 		res := selectNamespaced(ctx, k)
 		require.NotSame(t, first.Unwrap(), res.Unwrap(), "a changed %s is a new namespaced definition", name)
@@ -643,11 +638,12 @@ func TestModuleNamespacedDefinitionIdentity(t *testing.T) {
 	require.Same(t, first.Unwrap(), same.Unwrap(), "the same scoped digest under another recipe hits structurally")
 }
 
-// The namespaced definition's source maps link into the git source given as
-// arguments, not into the scoped receiver's, which may be another client's
-// source with the same content: another commit of the same repository, or a
-// local checkout of it.
-func TestModuleNamespacedDefinitionSourceMapLinks(t *testing.T) {
+// The namespaced definition's source maps carry no link into the module's git
+// repository, because the link names a commit and the definition is the same at
+// every commit. A source at another commit, with the same scoped content, gets
+// the same definition, and its source maps are the module's, relative to the
+// repository root.
+func TestModuleNamespacedDefinitionSourceMapsCarryNoCommit(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 	cache, err := dagql.NewCache(ctx, "", nil, nil)
@@ -687,39 +683,44 @@ func TestModuleNamespacedDefinitionSourceMapLinks(t *testing.T) {
 	schema := attachDefinitionTestResult(t, ctx, cache, dag, "links", "schema", &core.File{Platform: core.Platform{OS: "linux", Architecture: "arm64"}, File: new(core.LazyAccessor[string, *core.File]), Snapshot: new(core.LazyAccessor[bkcache.ImmutableRef, *core.File]), Lazy: &core.FileBlobLazy{LazyState: core.NewLazyState(), Filename: "schema.json", Contents: []byte("{}")}})
 	schemaID, err := schema.ID()
 	require.NoError(t, err)
-	// The receiver is a git source at another commit.
-	src := attachDefinitionTestResult(t, ctx, cache, dag, "links", "source", &core.ModuleSource{
-		Kind: core.ModuleSourceKindGit, ModuleName: "demo", ModuleOriginalName: "demo", SourceSubpath: "mod",
-		Git: &core.GitModuleSource{HTMLRepoURL: "https://github.com/acme/demo", Commit: "c1"},
-	})
 
-	namespacedSourceMap := func(gitArgs ...dagql.NamedInput) *core.SourceMap {
+	// Two git sources of the module at different commits, with the content
+	// that scopes the definition.
+	scoped := digest.FromString("scoped source")
+	sourceAt := func(commit string) dagql.ObjectResult[*core.ModuleSource] {
+		t.Helper()
+		src := attachDefinitionTestResult(t, ctx, cache, dag, "links", "source-"+commit, &core.ModuleSource{
+			Kind: core.ModuleSourceKindGit, ModuleName: "demo", ModuleOriginalName: "demo", SourceSubpath: "mod",
+			Git: &core.GitModuleSource{HTMLRepoURL: "https://github.com/acme/demo", Commit: commit},
+		})
+		src, err := src.WithContentDigest(ctx, scoped)
+		require.NoError(t, err)
+		return src
+	}
+	namespaced := func(src dagql.ObjectResult[*core.ModuleSource]) dagql.ObjectResult[*core.Module] {
 		t.Helper()
 		var res dagql.ObjectResult[*core.Module]
 		require.NoError(t, dag.Select(ctx, src, &res, dagql.Selector{
 			Field: "_moduleNamespacedDefinition",
-			Args: append([]dagql.NamedInput{
+			Args: []dagql.NamedInput{
 				{Name: "definition", Value: dagql.NewID[*core.Module](defID)},
 				{Name: "introspectionJson", Value: dagql.NewID[*core.File](schemaID)},
 				{Name: "moduleName", Value: dagql.String("demo")},
 				{Name: "engineVersion", Value: dagql.String("v1.0.0")},
-			}, gitArgs...),
+			},
 		}))
-		require.Len(t, res.Self().ObjectDefs, 1)
-		obj := res.Self().ObjectDefs[0].Self().AsObject.Value.Self()
-		require.Equal(t, "demo", obj.SourceModuleName)
-		require.True(t, obj.SourceMap.Valid)
-		return obj.SourceMap.Value.Self()
+		return res
 	}
 
-	linked := namespacedSourceMap(
-		dagql.NamedInput{Name: "gitHtmlRepoUrl", Value: dagql.String("https://github.com/acme/demo")},
-		dagql.NamedInput{Name: "gitCommit", Value: dagql.String("c2")},
-	)
-	require.Equal(t, &core.SourceMap{Module: "demo", Filename: "mod/main.go", Line: 3, Column: 1, URL: "https://github.com/acme/demo/tree/c2/mod/main.go#L3"}, linked)
+	first := namespaced(sourceAt("c1"))
+	require.Len(t, first.Self().ObjectDefs, 1)
+	obj := first.Self().ObjectDefs[0].Self().AsObject.Value.Self()
+	require.Equal(t, "demo", obj.SourceModuleName)
+	require.True(t, obj.SourceMap.Valid)
+	require.Equal(t, &core.SourceMap{Module: "demo", Filename: "mod/main.go", Line: 3, Column: 1}, obj.SourceMap.Value.Self())
 
-	unlinked := namespacedSourceMap()
-	require.Equal(t, &core.SourceMap{Module: "demo", Filename: "mod/main.go", Line: 3, Column: 1}, unlinked, "a non-git load gets no link from a git receiver")
+	second := namespaced(sourceAt("c2"))
+	require.Same(t, first.Unwrap(), second.Unwrap(), "another commit with the same scoped content shares the definition")
 }
 
 // namespacedDefinitionCoreServer serves the core schema as every module's

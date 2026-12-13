@@ -3186,7 +3186,9 @@ type SourceMap struct {
 	Filename string `field:"true" doc:"The filename from the module source."`
 	Line     int    `field:"true" doc:"The line number within the filename."`
 	Column   int    `field:"true" doc:"The column number within the line."`
-	URL      string `field:"true" doc:"The URL to the file, if any. This can be used to link to the source map in the browser."`
+	// The URL to the file is not a field: it names a commit, which the source
+	// map must not, so SourceMap.url is resolved from the module that owns the
+	// source map when it is selected (see moduleSchema.sourceMapURL).
 }
 
 var _ dagql.PersistedObject = (*SourceMap)(nil)
@@ -3272,15 +3274,6 @@ func (sourceMap *SourceMap) TypeDirective() *ast.Directive {
 			},
 		})
 	}
-	if sourceMap.URL != "" {
-		directive.Arguments = append(directive.Arguments, &ast.Argument{
-			Name: "url",
-			Value: &ast.Value{
-				Kind: ast.StringValue,
-				Raw:  sourceMap.URL,
-			},
-		})
-	}
 	return directive
 }
 
@@ -3289,7 +3282,6 @@ type persistedSourceMap struct {
 	Filename string `json:"filename,omitempty"`
 	Line     int    `json:"line,omitempty"`
 	Column   int    `json:"column,omitempty"`
-	URL      string `json:"url,omitempty"`
 }
 
 type persistedFunctionArg struct {
@@ -3410,7 +3402,6 @@ func encodePersistedSourceMap(sourceMap *SourceMap) *persistedSourceMap {
 		Filename: sourceMap.Filename,
 		Line:     sourceMap.Line,
 		Column:   sourceMap.Column,
-		URL:      sourceMap.URL,
 	}
 }
 
@@ -3423,7 +3414,6 @@ func decodePersistedSourceMap(sourceMap *persistedSourceMap) *SourceMap {
 		Filename: sourceMap.Filename,
 		Line:     sourceMap.Line,
 		Column:   sourceMap.Column,
-		URL:      sourceMap.URL,
 	}
 }
 
