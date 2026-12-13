@@ -8720,7 +8720,7 @@ func (c *Cache) wait(
 			RecordOpSpan(pubOp, pubSpan)
 		}
 		// No call made in publication is one of the function that ran.
-		pubCtx := withoutReadState(context.WithoutCancel(oc.sharedWorkCtx))
+		pubCtx := WithoutReadState(context.WithoutCancel(oc.sharedWorkCtx))
 		if pubOp != nil {
 			// what publication waits for is publication's, not the ended
 			// execution's

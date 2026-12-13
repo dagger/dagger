@@ -177,11 +177,13 @@ func CurrentReadCollector(ctx context.Context) *ReadCollector {
 	return readStateFrom(ctx).collector
 }
 
-// withoutReadState is ctx for work that is no read of the function above it:
-// what a hook selects to plan a call, and what a call's publication does. The
-// collector and the marks the work would set are left behind, and so is a
-// replay's flag, since the work is not a step of a plan.
-func withoutReadState(ctx context.Context) context.Context {
+// WithoutReadState is ctx for work that is no read of the function above it:
+// what a hook selects to plan a call, what a call's publication does, and the
+// engine's own bookkeeping of a call, such as the analytics and telemetry that
+// ask which module a call runs in. The collector and the marks the work would
+// set are left behind, and so is a replay's flag, since the work is not a step
+// of a plan.
+func WithoutReadState(ctx context.Context) context.Context {
 	if readStateFrom(ctx) == (readState{}) {
 		return ctx
 	}
@@ -243,13 +245,18 @@ func MarkAmbientRevision(ctx context.Context) {
 // call. It makes none while no function is collecting: planning that runs
 // inside the resolver of a call that is not cached, or is keyed to its
 // session, marks that call's own marks.
+//
+// What planning selects is the cache's own work and no read of the function
+// that makes the call, so the collector is left behind: a call the hooks make
+// is no step of the function's plan. What it read of the commit reaches the
+// marks (passMarksUp), which the call's own record of reads takes.
 func planningReadMarks(ctx context.Context) (context.Context, *readMarks) {
 	st := readStateFrom(ctx)
 	if st.collector == nil {
 		return ctx, nil
 	}
-	st.marks = &readMarks{}
-	return withReadState(ctx, st), st.marks
+	marks := &readMarks{}
+	return withReadState(ctx, readState{marks: marks}), marks
 }
 
 // uncachedReadContext is ctx for the resolver of a call that is not cached.
@@ -1509,7 +1516,7 @@ func (rc *ReadCollector) finish(returned sharedResultID, reusable bool) (steps [
 func (c *Cache) beginReadRecord(ctx context.Context, req *CallRequest) *ReadCollector {
 	// What the hook selects to answer is the cache's planning of this call,
 	// not a read of the function above it.
-	call, err := req.ReadMetadata.PlanHook.Prepare(withoutReadState(ctx), req)
+	call, err := req.ReadMetadata.PlanHook.Prepare(WithoutReadState(ctx), req)
 	if err != nil {
 		slog.Warn("a module function's call leaves no read record: its hook failed", "field", req.Field, "err", err)
 		return nil

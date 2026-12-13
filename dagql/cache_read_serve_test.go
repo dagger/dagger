@@ -43,6 +43,10 @@ type serveWorld struct {
 	// planStamp is whether the hook of child notes the same as it plans a
 	// call, which is the cache's own work and no read of a function.
 	planStamp atomic.Bool
+	// planRead is whether the dynamic inputs of child read a file through the
+	// commit it is called on, as the hook of a field that gives a call an
+	// argument from the commit does.
+	planRead atomic.Bool
 	// stepContext, when set, is shown the context the steps of a plan are made
 	// again under.
 	stepContext func(context.Context)
@@ -256,9 +260,13 @@ func newServeWorld(t *testing.T) *serveWorld {
 			return 0, err
 		}
 		return NewInt(run*1000 + c), nil
-	}, func(ctx context.Context, _ ObjectResult[*cacheTestObject], _ tagged, _ *CallRequest) error {
+	}, func(ctx context.Context, self ObjectResult[*cacheTestObject], _ tagged, _ *CallRequest) error {
 		if w.stamp.Load() {
 			MarkAmbientRevision(ctx)
+		}
+		if w.planRead.Load() {
+			_, err := w.readInt(ctx, self, "hook")
+			return err
 		}
 		return nil
 	}))
@@ -1185,6 +1193,30 @@ func TestAHookThatNotesTheCommitItReadsIsNoReadOfTheCallsAround(t *testing.T) {
 	require.Equal(t, first, second)
 	require.True(t, res.HitCache(), "the plan was made again at the second commit")
 	require.EqualValues(t, 1, w.parents.Load(), "the function did not run")
+}
+
+// What the dynamic inputs of a call read to plan it are the cache's own work,
+// and no read of the function that makes the call: the function's plan does
+// not hold them. Its plan is made again from what the function read, and the
+// call is planned again at the other commit, by the same hook.
+func TestWhatTheDynamicInputsOfACallReadAreNoStepOfTheFunctionAround(t *testing.T) {
+	t.Parallel()
+	w := newServeWorld(t)
+	w.set(1, map[string]int{"p": 1, "c": 3, "hook": 7})
+	w.set(2, map[string]int{"p": 1, "c": 3, "hook": 8})
+	w.planRead.Store(true)
+
+	first, _ := w.value(1, "parent", "t")
+	plan := w.onlyPlan(&readHook{base: digest.FromString("parent")})
+	var fields []string
+	for _, step := range plan.Steps {
+		fields = append(fields, step.Field)
+	}
+	require.Equal(t, []string{"read", "child"}, fields, "the function's read of p, and its call of child")
+
+	second, res := w.value(2, "parent", "t")
+	require.Equal(t, first, second)
+	require.True(t, res.HitCache(), "what the planning read is not what the function read")
 }
 
 // A function that reads through the handle to the commit it runs at is
