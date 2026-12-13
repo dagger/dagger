@@ -713,6 +713,72 @@ collector only decides whether they leave the function a record
 - A module function keyed to its session, and one whose result is bound to its
   session, leave no record.
 
+### Answering A Call From Another Commit's Record
+
+`dagql/cache_read_serve.go` is the only reader of the records
+(`serveFromReads`). A call of a module function that misses by its own key,
+and has a collector (its hook prepared it), joins the singleflight as any
+call does. The call that runs, before its callback does, looks at the plans
+the base keeps (`readPlansLocked`, at most eight) and makes each one again at
+the commit of this call: the steps run on `ReadPlanCall.Server`, in the plan's
+order, as the function made them. After every step that returns an answer, the
+index is asked whether any term has the call's other inputs and the answers so
+far, and a plan that has none is dropped before its remaining steps are made.
+The graph lock is taken for that brief look, and never while a step runs.
+
+- A step that takes what the commit changes runs: a handle derivation, or a
+  read, made from a slot, or from a step that no read has yet been compared
+  with. This is what compares the commits.
+- The steps are made under the module's context (`ReadPlanCall.Context`) but
+  not under the call's own scopes: the call has declined to persist, limited
+  its expiry and borrowed session resources for nothing the steps do, so the
+  steps carry none of its `persistDecline`, `expiryLimit` or `borrowedResults`,
+  and no collector. A step that reads the commit from outside its inputs, as
+  the plan did not (`MarkAmbientRevision`, or a hook or resolver that sets
+  `readMarkAmbientRevision`), fails the plan. A module function's step is no
+  such read, whatever its hook does at planning time to the function above it
+  (`readState.replaying`).
+- A step that takes only results of the plan that were compared (a value
+  derived from a read's result or from an input), and a step that is a module
+  function's call, are asked for from the cache alone
+  (`Selector.ReadVerifyNoExec`). dagql honors that for every call: after a
+  miss by the call's own key, and for a call that is never cached, it returns
+  `errReadVerifyMiss` and runs nothing. A call of a module function that is
+  asked this way still tries its own records (`serveFromReads`), as it would
+  if it were called by a function, and it never runs its callback. Such a call
+  has a singleflight key of its own (`concurrencyKey + "\x00read-verify"`),
+  because it may fail where the call that runs it must not, and the two must
+  not share their work.
+- A literal in a step is the result of the cache that its recipe is, found by
+  the recipe's digest (`resultIDForCall`, a read of the graph). Nothing makes
+  a recipe again: a literal the cache does not hold fails the plan, which is
+  dropped.
+- A term answers the call when its target can be given to the call: it has
+  not expired, none of its parts is missing with no source to make it
+  (`servableLocked`), the call's session has the resources it requires, and its
+  value can be given. The terms of a plan are tried newest first, and a target
+  that cannot be given leaves the next. An object, and a value made of results
+  (a list of objects, a nullable object), is the target itself, as a hit on it
+  is. A scalar or a list of scalars is a copy, published under the call's own
+  frame, so that the call keeps nothing of the commit it was recorded at. A
+  null is given as no value, as a resolver that returned none gives it. What
+  the call is given in either of those two cases is its own result, so it
+  requires the session resources its target does (`RequireSessionResourcesOf`)
+  and is not persisted if its target was not (`DeclinePersistence`). The call's
+  session owns the target before the lock is let go, as it does for a hit, and
+  the call has the target's expiry.
+- The call that was answered is indexed as a record of its own, by the plan
+  it matched and the answers it got, so a call at a third commit finds it as
+  well. It is a hit: `HitCache()` is true, and a call with cache evidence
+  reports route `read-record` and where its target came from (`HitRemote`
+  and the merge that installed it). A call that missed by its own key also
+  reports how many plans were made again and how many steps they made
+  (`ReadPlansChecked`, `ReadStepsChecked`), which is what a check that fails
+  costs.
+
+Everything that goes wrong (a hook that cannot prepare, a step that fails, a
+target that cannot be loaded) fails nothing: the call runs.
+
 ## Why Input Provenance Exists
 
 Each term stores per-input provenance (`termInputProvenance`):
