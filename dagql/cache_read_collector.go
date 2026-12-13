@@ -108,6 +108,15 @@ type ReadPlanCall struct {
 	// them (ReadRefInput), which a record is keyed by as well as by what was
 	// read.
 	NonRevInputs []ReadPlanInput
+
+	// Server is the server of the module the call runs at its commit, which
+	// the steps of a plan are made again on, when a call at this commit is
+	// answered by the record of another (serveFromReads). A call with none is
+	// recorded but not answered.
+	Server *Server
+	// Context, when set, is ctx for the steps made again, as the module of
+	// the call at this commit sees it as it runs.
+	Context func(context.Context) context.Context
 }
 
 // ReadPlanInput is one of a call's inputs that does not carry the commit. A
@@ -136,6 +145,11 @@ type readState struct {
 	// runs its resolver under it).
 	pinOnly bool
 	marks   *readMarks
+	// replaying is whether the context is that of the steps of a plan made
+	// again (serveFromReads). A step that is a module function's call is one
+	// of the plan, asked for from the cache alone, and not a function run by a
+	// resolver that the call above it would have to stand for.
+	replaying bool
 }
 
 type readStateKey struct{}
@@ -284,7 +298,7 @@ func (c *Cache) passMarksUp(ctx context.Context, caller *readMarks, req *CallReq
 		return
 	}
 	bits := req.readMarks.load() | req.resolverReadMarks
-	if req.ReadMetadata.PinCaller || req.ReadMetadata.PlanHook != nil {
+	if req.ReadMetadata.PinCaller || (req.ReadMetadata.PlanHook != nil && !readStateFrom(ctx).replaying) {
 		bits |= readMarkAmbientRevision
 	}
 	if res != nil && req.ResultCall.SessionBound() {
@@ -314,6 +328,9 @@ type ReadCollector struct {
 	field string
 	hook  ReadPlanHook
 	base  digest.Digest
+	// call is what the hook said of the call: the slots and inputs a plan is
+	// made again from.
+	call *ReadPlanCall
 	// nonRev are the answers of the call's other inputs: the digests of the
 	// classes it is keyed by, with each input's place in a plan in inputs.
 	nonRev []string
@@ -361,6 +378,7 @@ func newReadCollector(req *CallRequest, call *ReadPlanCall, slots, inputs []shar
 		field:   req.Field,
 		hook:    req.ReadMetadata.PlanHook,
 		base:    call.BaseSelfDigest,
+		call:    call,
 		nonRev:  nonRev,
 		refs:    make(map[sharedResultID]ReadStepRef, len(slots)),
 		outputs: make(map[sharedResultID]uint16),
@@ -1316,8 +1334,8 @@ func (c *Cache) beginReadRecord(ctx context.Context, req *CallRequest) *ReadColl
 
 // finishReadWork is what the publication of a call's result does of what it
 // read: it keeps the marks its resolver set on the result when the call is
-// keyed to its session, and indexes the record of the function it ran. It
-// fails nothing.
+// keyed to its session, and indexes the record of the function it ran, or the
+// one that answered it (serveFromReads). It fails nothing.
 func (c *Cache) finishReadWork(ctx context.Context, oc *ongoingCall) {
 	if oc.res == nil {
 		return
@@ -1327,7 +1345,12 @@ func (c *Cache) finishReadWork(ctx context.Context, oc *ongoingCall) {
 		oc.res.atomicBits.Or(marks & entryReadMarksMask)
 		c.egraphMu.Unlock()
 	}
-	if rc := oc.readCollector; rc != nil {
+	rc := oc.readCollector
+	switch {
+	case rc == nil:
+	case oc.readServed != nil:
+		c.indexReadRecord(ctx, rc, oc.res, oc.readServed.plan, oc.readServed.answers)
+	default:
 		c.finishReadRecord(ctx, rc, oc.res)
 	}
 }
@@ -1362,6 +1385,13 @@ func (c *Cache) finishReadRecord(ctx context.Context, rc *ReadCollector, target 
 		slog.Debug("a module function's call leaves no read record: its plan cannot be made", "field", rc.field, "err", err)
 		return
 	}
+	c.indexReadRecord(ctx, rc, target, plan, answers)
+}
+
+// indexReadRecord indexes target as the result of a call of the collector's
+// function that read by plan and got answers, a digest for each frontier step.
+// The classes are taken in the hold of the graph lock that indexes the record.
+func (c *Cache) indexReadRecord(ctx context.Context, rc *ReadCollector, target *sharedResult, plan *ReadPlan, answers []string) {
 	c.lockGraphFor(ctx, workPublication)
 	defer c.egraphMu.Unlock()
 	if c.resultsByID[target.id] != target {

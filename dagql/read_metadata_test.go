@@ -140,8 +140,9 @@ func TestAuthoredArgsAreACopyTheHookCannotEdit(t *testing.T) {
 }
 
 // A selector asks for a call to be answered from the cache alone, and the ask
-// is on that one call's request. A call that runs and makes calls of its own
-// does not pass it on: nothing in the context holds it.
+// is on that one call's request, which a clone of it carries too. A call the
+// cache does not hold runs nothing when it is asked this way, so the calls it
+// would have made are not made.
 func TestSelectorReadVerifyNoExecIsOnItsRequestOnly(t *testing.T) {
 	t.Parallel()
 	srv := newExternalDagqlServerForTest(t, Query{})
@@ -176,7 +177,10 @@ func TestSelectorReadVerifyNoExecIsOnItsRequestOnly(t *testing.T) {
 	require.True(t, inner.Clone().ReadVerifyNoExec, "and a clone of it")
 
 	inner = nil
-	require.NoError(t, srv.Select(ctx, srv.Root(), &out, dagql.Selector{Field: "outer", ReadVerifyNoExec: true}))
+	require.Error(t, srv.Select(ctx, srv.Root(), &out, dagql.Selector{Field: "outer", ReadVerifyNoExec: true}),
+		"the cache does not hold outer, so nothing answers it")
+	require.Nil(t, inner, "and the call it would have made was not made")
+
+	require.NoError(t, srv.Select(ctx, srv.Root(), &out, dagql.Selector{Field: "outer"}))
 	require.NotNil(t, inner, "the call outer made ran")
-	require.False(t, inner.ReadVerifyNoExec, "the call outer made did not inherit the ask")
 }

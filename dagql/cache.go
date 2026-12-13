@@ -5053,8 +5053,18 @@ type ongoingCall struct {
 	// runs read, and is nil for any other call. resolverMarks are what the
 	// resolver of a call keyed to its session read of the commit it ran at
 	// (cachedReadContext).
-	readCollector     *ReadCollector
-	resolverMarks     *readMarks
+	readCollector *ReadCollector
+	resolverMarks *readMarks
+	// readServed is the record that answered the call before its callback
+	// ran, when one did (serveFromReads), and readHit is whether one did.
+	// Set in the run, so read after the call completes.
+	readServed *readServed
+	readHit    bool
+	// readPlansChecked and readStepsChecked are how many plans the check made
+	// again before the callback ran or a record answered the call, and how
+	// many steps those made.
+	readPlansChecked  int
+	readStepsChecked  int
 	handoffHoldActive bool
 	// initCompletedResultErr is why the run's publication failed. Set by the
 	// run before it closes waitCh, read by waiters after it.
@@ -8457,6 +8467,10 @@ func (c *Cache) getOrInitCallInner(
 	}
 
 	if req.DoNotCache {
+		if req.ReadVerifyNoExec {
+			// nothing is cached for it to answer from
+			return nil, errReadVerifyMiss
+		}
 		// don't cache, don't dedupe calls, just call it
 		if ev != nil {
 			// Identity derivation is skipped on this path, so the outcome is
@@ -8577,6 +8591,12 @@ func (c *Cache) getOrInitCallInner(
 		callKey:        callKey,
 		concurrencyKey: req.ConcurrencyKey,
 	}
+	if req.ReadVerifyNoExec && req.ReadMetadata.PlanHook != nil && req.ConcurrencyKey != "" {
+		// A call that is asked to be answered from the cache alone fails when
+		// it is not, which a call that runs must not: it shares no work with
+		// the calls that do.
+		callConcKeys.concurrencyKey += "\x00read-verify"
+	}
 	// The run that a foreign waiter makes when it runs its call itself is keyed
 	// by its session too, and only that session's callers find it. A call looks
 	// for such a run of its own session first, and only then for one that other
@@ -8618,6 +8638,13 @@ func (c *Cache) getOrInitCallInner(
 		c.captureSessionLazySpanContext(ctx, sessionID, hitRes)
 		c.captureSessionResultInstallSpan(ctx, sessionID, hitRes)
 		return hitRes, nil
+	}
+	if req.ReadVerifyNoExec && req.ReadMetadata.PlanHook == nil {
+		// Asked to be answered from the cache alone, and it is not: nothing
+		// of it is looked for elsewhere, as it is for a call that runs. A call
+		// of a module function goes on, for a record of another commit's may
+		// still answer it (serveFromReads).
+		return nil, errReadVerifyMiss
 	}
 	if lookup := c.noteRemoteMiss(req, callDigest, requestSelf, requestInputs); ev != nil {
 		ev.MissRemoteLookup = lookup
@@ -8867,7 +8894,21 @@ func (c *Cache) runCall(
 	// However the run ends, it lets go of its session and wakes its waiters.
 	defer c.endRun(oc)
 
-	val, err := fn(oc.sharedWorkCtx)
+	// A call of a module function may be answered by what a call at another
+	// commit read, before it runs.
+	val, served := AnyResult(nil), false
+	if oc.producerReq.ReadMetadata.PlanHook != nil {
+		val, served = c.serveFromReads(oc, oc.producerSession, oc.producerResolver)
+	}
+	var err error
+	switch {
+	case served:
+	case oc.producerReq.ReadVerifyNoExec && oc.producerReq.ReadMetadata.PlanHook != nil:
+		// asked to be answered from the cache alone, and it is not
+		err = errReadVerifyMiss
+	default:
+		val, err = fn(oc.sharedWorkCtx)
+	}
 	oc.err = err
 	oc.val = val
 	execOp.EndWithResult(profErrOutcome(err), profResultID(val))
@@ -9507,11 +9548,22 @@ func (c *Cache) wait(
 		ev.AdoptedMergedAtUnixNano = oc.adoptedMergedAt
 		ev.KeptOverRemote = oc.keptOverRemote
 		ev.KeptOverRemoteMergedAtUnixNano = oc.keptOverRemoteMergedAt
+		if !joined {
+			ev.ReadPlansChecked, ev.ReadStepsChecked = oc.readPlansChecked, oc.readStepsChecked
+		}
+		if oc.readHit && !joined {
+			// The call was answered by a record of another commit's, and
+			// nothing ran for it: a hit, found by what it read, on an entry
+			// that came from where its target did.
+			ev.Outcome = CacheOutcomeHit
+			ev.HitRoute = CacheHitRouteReadRecord
+			ev.setHitOrigin(oc.readServed.origin)
+		}
 	}
 
 	retRes := Result[Typed]{
 		shared:   oc.res,
-		hitCache: false,
+		hitCache: oc.readHit,
 	}
 	claimErr := c.trackSessionResult(ctx, sessionID, retRes, false)
 	if claimErr == nil {
