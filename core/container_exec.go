@@ -376,7 +376,9 @@ func (state *ContainerExecState) runMetadata(
 	// process span. The entrypoint's other execs, such as the ones building
 	// the module, keep their own span and logs.
 	if state.FunctionCall == nil {
-		if fnCall, err := query.CurrentFunctionCall(ctx); err == nil &&
+		// Which call the process is for is no read of the commit by whoever
+		// evaluates the exec.
+		if fnCall, err := query.CurrentFunctionCall(dagql.WithoutReadState(ctx)); err == nil &&
 			IsModuleProcessExec(fnCall, env) {
 			if fnCall.ProcessSpanContext().IsValid() {
 				execMD.UserFacingSpanCtx = fnCall.ProcessSpanContext()
@@ -385,6 +387,14 @@ func (state *ContainerExecState) runMetadata(
 			// file (see engineutil.FunctionErrorPathEnv); one that can't be
 			// told apart from the other execs gets none, or every exec would.
 			execMD.FunctionErrorFile = fnCall.MarksModuleProcess()
+			// The function's own code runs in a marked module process, so the
+			// calls it makes are the function's direct calls, which the cache
+			// records what it reads from. The process of a call that is not
+			// marked can be answered from the cache, and its call records
+			// nothing (withExecDynamicInputs).
+			if fnCall.MarksModuleProcess() {
+				execMD.ReadCollector = fnCall.ReadCollector()
+			}
 		}
 	}
 	return execMD

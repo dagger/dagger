@@ -2627,6 +2627,12 @@ type FunctionCall struct {
 	// requests under it, to find a cycle between sessions.
 	waitNode dagql.WaitNode
 
+	// readCollector collects what this function call reads of the commit it
+	// runs at, when the cache records it (dagql.CurrentReadCollector), carried
+	// engine-side only like readScope: the calls the module's requests make
+	// are the function's direct calls.
+	readCollector *dagql.ReadCollector
+
 	// engineWork marks a call made as the engine's own work (WithEngineWork),
 	// such as an SDK building a module's runtime. It is carried engine-side
 	// only like processSpan: the calls its module makes are the engine's own
@@ -2841,14 +2847,20 @@ func (fnCall *FunctionCall) WaitNode() dagql.WaitNode {
 
 // ContextForRequests returns ctx carrying what the requests this function
 // call's module makes are made under: the function call as their caller, what
-// their part reads count as, and the run whose work the function call is. A
-// function call that has none of them, such as the nil one of an ordinary exec's
-// client, leaves ctx as it is, so what the exec's own requests carry stays.
+// their part reads count as, the collector of what they read when the cache
+// records it, and the run whose work the function call is. A function call that
+// has none of them, such as the nil one of an ordinary exec's client, leaves ctx
+// as it is, so what the exec's own requests carry stays.
 func (fnCall *FunctionCall) ContextForRequests(ctx context.Context) context.Context {
 	if caller := fnCall.CallerRecipe(); caller != "" {
 		ctx = dagql.ContextWithCallerRecipe(ctx, caller)
 	}
 	ctx = dagql.ContextWithReadScope(ctx, fnCall.ReadScope())
+	// The calls the module makes are the function's direct calls, which the
+	// cache records what it reads from.
+	if rc := fnCall.ReadCollector(); rc != nil {
+		ctx = dagql.ContextWithReadCollector(ctx, rc)
+	}
 	return dagql.ContextWithWaitNode(ctx, fnCall.WaitNode())
 }
 
@@ -2920,6 +2932,16 @@ func (fnCall *FunctionCall) declineReuseWhenPrompted(ctx context.Context) {
 // Prompted reports whether MarkPrompted was called.
 func (fnCall *FunctionCall) Prompted() bool {
 	return fnCall != nil && fnCall.prompted != nil && fnCall.prompted.marked.Load()
+}
+
+// ReadCollector returns the collector of what this function call reads, which
+// the requests its module makes carry (dagql.ContextWithReadCollector), or nil
+// for a call that is not being recorded.
+func (fnCall *FunctionCall) ReadCollector() *dagql.ReadCollector {
+	if fnCall == nil {
+		return nil
+	}
+	return fnCall.readCollector
 }
 
 // EngineWork reports whether the call was made as the engine's own work

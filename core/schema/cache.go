@@ -71,7 +71,10 @@ func (s *cacheSchema) cacheVolumeCacheKey(
 		if clientMetadata, err := engine.ClientMetadataFromContext(ctx); err == nil && clientMetadata.SDKEntrypoint {
 			return req.SetArgInput(ctx, "namespace", dagql.NewString(sdkEntrypointCacheNamespace), false)
 		}
-		m, err := parent.Self().CurrentModule(ctx)
+		// The namespace is the module's name and where it is from, which are
+		// the module's own and the same at every commit of its code: reading
+		// them is no read of the commit.
+		m, err := parent.Self().CurrentModule(dagql.WithoutReadState(ctx))
 		if err != nil && !errors.Is(err, core.ErrNoCurrentModule) {
 			return err
 		}
