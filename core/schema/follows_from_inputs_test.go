@@ -380,3 +380,32 @@ func TestGitTreeFollowsFromItsInputsUnlessItKeepsTags(t *testing.T) {
 		}
 	}
 }
+
+// The Check and Generator fields that dispatch a module function inside their
+// resolver declare that a call of them pins the module function that makes it.
+// The fields that don't dispatch one declare nothing.
+func TestCheckAndGeneratorFieldsPinTheirCaller(t *testing.T) {
+	t.Parallel()
+	e := newTransferTestEngine(t, transferTestSalt(t))
+	for _, tc := range []struct {
+		typ, field string
+		pins       bool
+	}{
+		{"Check", "sync", true},
+		{"Check", "__run", true},
+		{"Check", "pass", true},
+		{"Check", "error", true},
+		{"Generator", "changeset", true},
+		{"Generator", "sync", true},
+		{"Check", "__reads", false},
+		{"Check", "__withAddress", false},
+		{"Generator", "stale", false},
+		{"Container", "withExec", false},
+	} {
+		typ, ok := e.dag.ObjectType(tc.typ)
+		require.True(t, ok, tc.typ)
+		spec, ok := typ.FieldSpec(tc.field, "")
+		require.True(t, ok, tc.typ+"."+tc.field)
+		require.Equal(t, tc.pins, spec.ReadMetadata.PinCaller, tc.typ+"."+tc.field)
+	}
+}
