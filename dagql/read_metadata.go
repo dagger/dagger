@@ -13,4 +13,17 @@ type ReadMetadata struct {
 	// it ran at, whether or not the receiver carries anything of its
 	// revision.
 	PinCaller bool
+
+	// PassthroughHandle marks a field whose result, in a call a function's
+	// record keeps (one that takes a value carrying the commit, or runs a
+	// module function), carries the commit still: a directory of a workspace
+	// seen as a path of it, an object of the module that holds the
+	// workspace. The record reads through such a result, as it does through
+	// its receiver, and keeps no answer for it. The result of any other kept
+	// call is a value the record compares: its answer.
+	PassthroughHandle bool
+
+	// PlanHook marks a field that runs a module function, and makes the
+	// call of it one that records what it reads (ReadPlanHook).
+	PlanHook ReadPlanHook
 }

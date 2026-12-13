@@ -80,6 +80,16 @@ const (
 	ReadRefSlot
 	// ReadRefStep is the result of the plan's Index'th step.
 	ReadRefStep
+	// ReadRefRoot is the root of the schema, which a step that selects a
+	// field of Query takes as its receiver.
+	ReadRefRoot
+	// ReadRefInput is the Index'th input of the call the plan is for that is a
+	// result of the cache and does not carry the revision
+	// (ReadPlanCall.NonRevInputs), as the call the plan is made again for has
+	// it. A plan takes such an input by its place, as it takes a slot: the
+	// recipe of the input at the commit the plan was recorded at would name
+	// that commit's.
+	ReadRefInput
 )
 
 // ReadStepRef is a receiver or an argument of a step: a value or a place a
@@ -139,41 +149,56 @@ func NewReadPlan(steps []ReadStep, refDigest func(*ResultCallRef) (digest.Digest
 		return nil, err
 	}
 	for i, step := range steps {
-		if step.Kind != ReadStepCall {
-			return fail(fmt.Errorf("read plan step %d: unknown kind %d", i, step.Kind))
-		}
 		if step.Frontier {
 			plan.frontier++
 		}
-		plan.bytes += cacheMetadataReadStepEstimatedBytes + int64(len(step.Field)+len(step.View))
 		plan.Steps[i].Args = slices.Clone(step.Args)
-		h = h.WithDelim().WithByte(byte(step.Kind)).WithString(step.Field).WithString(step.View.String()).WithInt64(step.Nth)
-		if step.Frontier {
-			h = h.WithByte(1)
-		} else {
-			h = h.WithByte(0)
-		}
 		var err error
-		h, err = appendReadStepRef(h, step.Receiver, i, refDigest, &plan.bytes)
+		h, err = hashReadStep(h.WithDelim(), step, i, true, refDigest, &plan.bytes)
 		if err != nil {
-			return fail(fmt.Errorf("read plan step %d: receiver: %w", i, err))
-		}
-		h = h.WithInt64(int64(len(step.Args)))
-		for _, arg := range step.Args {
-			plan.bytes += cacheMetadataReadArgEstimatedBytes + int64(len(arg.Name))
-			h, err = appendReadStepRef(h.WithDelim().WithString(arg.Name), arg.Value, i, refDigest, &plan.bytes)
-			if err != nil {
-				return fail(fmt.Errorf("read plan step %d: argument %q: %w", i, arg.Name, err))
-			}
+			return fail(fmt.Errorf("read plan step %d: %w", i, err))
 		}
 	}
 	plan.Digest = digest.Digest(h.DigestAndClose())
 	return plan, nil
 }
 
+// hashReadStep writes step to h as the i'th step of a plan, and adds its
+// estimated size to bytes. A step may take only the results of the steps
+// before it. With indexed, it writes which step a reference to a result of a
+// step names, as a plan's digest does. Without, it writes only that the
+// reference is one, so that the digest does not depend on the place of the
+// steps in the plan.
+func hashReadStep(h *hashutil.Hasher, step ReadStep, i int, indexed bool, refDigest func(*ResultCallRef) (digest.Digest, error), bytes *int64) (*hashutil.Hasher, error) {
+	if step.Kind != ReadStepCall {
+		return h, fmt.Errorf("unknown kind %d", step.Kind)
+	}
+	*bytes += cacheMetadataReadStepEstimatedBytes + int64(len(step.Field)+len(step.View))
+	h = h.WithByte(byte(step.Kind)).WithString(step.Field).WithString(step.View.String()).WithInt64(step.Nth)
+	if step.Frontier {
+		h = h.WithByte(1)
+	} else {
+		h = h.WithByte(0)
+	}
+	var err error
+	h, err = appendReadStepRef(h, step.Receiver, i, indexed, refDigest, bytes)
+	if err != nil {
+		return h, fmt.Errorf("receiver: %w", err)
+	}
+	h = h.WithInt64(int64(len(step.Args)))
+	for _, arg := range step.Args {
+		*bytes += cacheMetadataReadArgEstimatedBytes + int64(len(arg.Name))
+		h, err = appendReadStepRef(h.WithDelim().WithString(arg.Name), arg.Value, i, indexed, refDigest, bytes)
+		if err != nil {
+			return h, fmt.Errorf("argument %q: %w", arg.Name, err)
+		}
+	}
+	return h, nil
+}
+
 // appendReadStepRef writes ref to h, and adds its estimated size to bytes. A
 // step may take only the results of the steps before it.
-func appendReadStepRef(h *hashutil.Hasher, ref ReadStepRef, step int, refDigest func(*ResultCallRef) (digest.Digest, error), bytes *int64) (*hashutil.Hasher, error) {
+func appendReadStepRef(h *hashutil.Hasher, ref ReadStepRef, step int, indexed bool, refDigest func(*ResultCallRef) (digest.Digest, error), bytes *int64) (*hashutil.Hasher, error) {
 	h = h.WithByte(byte(ref.Kind))
 	switch ref.Kind {
 	case ReadRefLiteral:
@@ -185,11 +210,16 @@ func appendReadStepRef(h *hashutil.Hasher, ref ReadStepRef, step int, refDigest 
 			return h, err
 		}
 		return h, nil
-	case ReadRefSlot:
+	case ReadRefSlot, ReadRefInput:
 		return h.WithInt64(int64(ref.Index)), nil
+	case ReadRefRoot:
+		return h, nil
 	case ReadRefStep:
 		if int(ref.Index) >= step {
 			return h, fmt.Errorf("refers to step %d, which is not before it", ref.Index)
+		}
+		if !indexed {
+			return h, nil
 		}
 		return h.WithInt64(int64(ref.Index)), nil
 	default:
@@ -197,19 +227,61 @@ func appendReadStepRef(h *hashutil.Hasher, ref ReadStepRef, step int, refDigest 
 	}
 }
 
-// readLiteralBytes estimates the memory of a literal and what it holds.
+// readLiteralBytes estimates the memory of a literal and what it holds,
+// the recipe of a result it refers to included.
 func readLiteralBytes(lit *ResultCallLiteral) int64 {
+	return readLiteralBytesSeen(lit, nil)
+}
+
+func readLiteralBytesSeen(lit *ResultCallLiteral, seen map[*ResultCall]struct{}) int64 {
 	if lit == nil {
 		return 0
 	}
 	n := cacheMetadataReadLiteralEstimatedBytes +
 		int64(len(lit.StringValue)+len(lit.BytesValue)+len(lit.EnumValue)+len(lit.DigestedStringValue))
+	if lit.ResultRef != nil && lit.ResultRef.Call != nil {
+		if seen == nil {
+			seen = make(map[*ResultCall]struct{})
+		}
+		n += readFrameBytes(lit.ResultRef.Call, seen)
+	}
 	for _, item := range lit.ListItems {
-		n += readLiteralBytes(item)
+		n += readLiteralBytesSeen(item, seen)
 	}
 	for _, field := range lit.ObjectFields {
 		if field != nil {
-			n += int64(len(field.Name)) + readLiteralBytes(field.Value)
+			n += int64(len(field.Name)) + readLiteralBytesSeen(field.Value, seen)
+		}
+	}
+	return n
+}
+
+// readFrameBytes estimates the memory of the recipe a frame is, each call of it
+// once.
+func readFrameBytes(frame *ResultCall, seen map[*ResultCall]struct{}) int64 {
+	if frame == nil {
+		return 0
+	}
+	if _, ok := seen[frame]; ok {
+		return 0
+	}
+	seen[frame] = struct{}{}
+	n := cacheMetadataReadFrameEstimatedBytes + int64(len(frame.Field)+len(frame.View)) +
+		cacheMetadataReadDigestEstimatedBytes*int64(len(frame.EffectIDs)+len(frame.ExtraDigests))
+	if frame.Receiver != nil {
+		n += readFrameBytes(frame.Receiver.Call, seen)
+	}
+	if frame.Module != nil {
+		n += int64(len(frame.Module.Name) + len(frame.Module.Ref) + len(frame.Module.Pin))
+		if frame.Module.ResultRef != nil {
+			n += readFrameBytes(frame.Module.ResultRef.Call, seen)
+		}
+	}
+	for _, args := range [][]*ResultCallArg{frame.Args, frame.ImplicitInputs} {
+		for _, arg := range args {
+			if arg != nil {
+				n += cacheMetadataReadArgEstimatedBytes + int64(len(arg.Name)) + readLiteralBytesSeen(arg.Value, seen)
+			}
 		}
 	}
 	return n

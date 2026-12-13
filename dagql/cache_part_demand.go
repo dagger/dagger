@@ -750,13 +750,13 @@ func (c *Cache) logPartWithoutSource(ctx context.Context, row *sharedResult, add
 // whether this call logged and counted the entry, so its caller can mark the
 // span of the run.
 func (c *Cache) logRecordRunForWantOfOffers(ctx context.Context, row *sharedResult) bool {
-	if !row.imported || row.recipeRunLogged.Load() {
+	if !row.imported || row.atomicBits.Load()&entryRecipeRunLogged != 0 {
 		return false
 	}
 	read := c.readGraph(ctx, workPart)
 	offers, mergedAt := row.hasPartOffersLocked(), row.merged.mergedAt()
 	read.Unlock()
-	if offers || !row.recipeRunLogged.CompareAndSwap(false, true) {
+	if offers || row.atomicBits.Or(entryRecipeRunLogged)&entryRecipeRunLogged != 0 {
 		return false
 	}
 	c.recordRerunsNoOffers.Add(1)

@@ -214,6 +214,9 @@ const (
 	cacheMetadataReadStepEstimatedBytes    int64 = 128
 	cacheMetadataReadArgEstimatedBytes     int64 = 32
 	cacheMetadataReadLiteralEstimatedBytes int64 = 192
+	// a call of the recipe a literal holds, and each digest it names
+	cacheMetadataReadFrameEstimatedBytes  int64 = 256
+	cacheMetadataReadDigestEstimatedBytes int64 = 96
 
 	// A read term, and each class it names with that class's entries in the
 	// index's tables.
@@ -3941,10 +3944,15 @@ type sharedResult struct {
 	// it has a value of its own and poolRefs is above 0
 	// (cache_pool_measure.go). Both guarded by egraphMu.
 	poolRefs int32
-	// recipeRunLogged is set once the entry's value, a record from another
-	// engine with no download address for any part, has been logged as run
-	// again (logRecordRunForWantOfOffers).
-	recipeRunLogged atomic.Bool
+	// atomicBits are the entry's flags that are set once it is shared, by code
+	// that holds no lock for writing: entryRecipeRunLogged, and in the bits of
+	// entryReadMarksMask what the resolver that made the entry's value read of
+	// the commit its caller ran at from outside its inputs, when its call was
+	// keyed to its session (readMarkAmbientRevision): a later call in that
+	// session that this entry answers did the same read. The marks are set at
+	// publication. The bits share the word of an atomic flag because the
+	// entry has no byte left for them (TestAnEntryFitsGosSizeClassOf576Bytes).
+	atomicBits atomic.Uint32
 	// Origin is immutable; slots and graph revisions are guarded by egraphMu.
 	imported bool
 	// persistDeclined records that the call that computed the entry's value
@@ -4793,7 +4801,13 @@ type ongoingCall struct {
 	expiryLimit *expiryLimit
 	// borrowed is the resolver's RequireSessionResourcesOf, in
 	// sharedWorkCtx.
-	borrowed                *borrowedResults
+	borrowed *borrowedResults
+	// readCollector collects what the calls of the module function this call
+	// runs read, and is nil for any other call. resolverMarks are what the
+	// resolver of a call keyed to its session read of the commit it ran at
+	// (cachedReadContext).
+	readCollector           *ReadCollector
+	resolverMarks           *readMarks
 	initCompletedResultOnce sync.Once
 	handoffHoldActive       bool
 	initCompletedResultErr  error
@@ -7872,6 +7886,7 @@ func (c *Cache) GetOrInitCall(
 	if scopes != nil {
 		scopes.record(req)
 	}
+	reads := readStateFrom(ctx)
 	op, err := c.beginSessionOperation(sessionID)
 	if err != nil {
 		return nil, fmt.Errorf("get or init call: %w", err)
@@ -7887,12 +7902,21 @@ func (c *Cache) GetOrInitCall(
 		c.recordCallResultExpiry(ctx, scopes, req, res)
 	}
 	if op.finish(callErr == nil && res != nil) {
-		return nil, fmt.Errorf("get or init call: %w: %q", ErrCacheSessionReleased, sessionID)
+		res, callErr = nil, fmt.Errorf("get or init call: %w: %q", ErrCacheSessionReleased, sessionID)
+	}
+	switch {
+	case reads.collector != nil:
+		c.recordRead(ctx, reads.collector, req, res, callErr, reads.pinOnly)
+	case reads.marks != nil:
+		c.passMarksUp(ctx, reads.marks, req, res)
+	}
+	if callErr != nil {
+		return nil, callErr
 	}
 	if hit != nil {
 		hit.HitServedAtUnixNano = time.Now().UnixNano()
 	}
-	return res, callErr
+	return res, nil
 }
 
 func (c *Cache) getOrInitCall(
@@ -8088,7 +8112,7 @@ func (c *Cache) getOrInitCallInner(
 
 		// An uncached call runs whenever the call above it does: its reads
 		// count as that call's do.
-		val, err := fn(ctx)
+		val, err := fn(uncachedReadContext(ctx, req))
 		if err != nil {
 			return nil, err
 		}
@@ -8218,6 +8242,16 @@ func (c *Cache) getOrInitCallInner(
 	if lookup := c.noteRemoteMiss(req, callDigest, requestSelf, requestInputs); ev != nil {
 		ev.MissRemoteLookup = lookup
 	}
+	// A call of a module function that runs records what the function reads.
+	// Its hook is asked here, outside the lock of the calls, and the answer is
+	// wasted when the call joins one that is running instead.
+	// A call keyed to its session is made again in every session: no record
+	// of it answers a call at another commit, and its own resolver's marks
+	// are what its result carries.
+	var readCollector *ReadCollector
+	if req.ReadMetadata.PlanHook != nil && !req.ResultCall.SessionBound() {
+		readCollector = c.beginReadRecord(ctx, req)
+	}
 
 	c.callsMu.Lock()
 	if c.ongoingCalls == nil {
@@ -8311,6 +8345,10 @@ func (c *Cache) getOrInitCallInner(
 	borrowed := &borrowedResults{}
 	sharedWorkCtx = context.WithValue(sharedWorkCtx, borrowedResultsKey{}, borrowed)
 	sharedWorkCtx = withoutCallScopes(sharedWorkCtx)
+	sharedWorkCtx, resolverMarks := cachedReadContext(sharedWorkCtx, req)
+	if readCollector != nil {
+		sharedWorkCtx = ContextWithReadCollector(sharedWorkCtx, readCollector)
+	}
 	oc := &ongoingCall{
 		callConcurrencyKeys:     callConcKeys,
 		ttlSeconds:              req.TTL,
@@ -8322,6 +8360,8 @@ func (c *Cache) getOrInitCallInner(
 		persistDecline:          decline,
 		expiryLimit:             expiry,
 		borrowed:                borrowed,
+		readCollector:           readCollector,
+		resolverMarks:           resolverMarks,
 		releaseOperationLeaseFn: releaseOperationLease,
 		profOpID:                execOp.ID(),
 		// snapshot the target's skip decision for the OTel wait condition (oc.res is not
@@ -8530,6 +8570,9 @@ func (c *Cache) wait(
 	joined bool,
 ) (AnyResult, error) {
 	defer c.removeWait(ctx, oc)
+	// What the resolver read of the commit is the call's, even when it ends
+	// in no result: the function that made the call may have caught the error.
+	defer func() { req.resolverReadMarks |= oc.resolverMarks.load() }()
 	var (
 		completionErr error
 		canceledErr   error
@@ -8635,13 +8678,17 @@ func (c *Cache) wait(
 			oc.pubSpan = pubSpan
 			RecordOpSpan(pubOp, pubSpan)
 		}
-		pubCtx := context.WithoutCancel(oc.sharedWorkCtx)
+		// No call made in publication is one of the function that ran.
+		pubCtx := withoutReadCollector(context.WithoutCancel(oc.sharedWorkCtx))
 		if pubOp != nil {
 			// what publication waits for is publication's, not the ended
 			// execution's
 			pubCtx = wcprof.ContextWithOpID(pubCtx, pubOp.ID())
 		}
 		oc.initCompletedResultErr = c.initCompletedResult(pubCtx, resolver, oc, req, sessionID)
+		if oc.initCompletedResultErr == nil {
+			c.finishReadWork(pubCtx, oc)
+		}
 		if pubOp != nil {
 			var resID uint64
 			if oc.res != nil {
