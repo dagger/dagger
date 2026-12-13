@@ -1017,7 +1017,13 @@ func sessionResourceSetsEqual(a, b *set.TreeSet[SessionResourceHandle]) bool {
 	return a.Equal(b)
 }
 
-func (c *Cache) BindSessionResource(_ context.Context, sessionID string, clientID string, handle SessionResourceHandle, value any) error {
+func (c *Cache) BindSessionResource(ctx context.Context, sessionID string, clientID string, handle SessionResourceHandle, value any) error {
+	return c.BindSessionResources(ctx, sessionID, clientID, []SessionResourceBinding{{Handle: handle, Value: value}})
+}
+
+// BindSessionResources publishes a client's bindings and their handles together.
+// Validate the whole batch first so an error never leaves a partial binding.
+func (c *Cache) BindSessionResources(_ context.Context, sessionID, clientID string, resources []SessionResourceBinding) error {
 	if c == nil {
 		return errors.New("bind session resource: nil cache")
 	}
@@ -1027,36 +1033,40 @@ func (c *Cache) BindSessionResource(_ context.Context, sessionID string, clientI
 	if clientID == "" {
 		return errors.New("bind session resource: empty client ID")
 	}
-	if handle == "" {
-		return errors.New("bind session resource: empty handle")
+	for _, resource := range resources {
+		if resource.Handle == "" {
+			return errors.New("bind session resource: empty handle")
+		}
+		if resource.Value == nil {
+			return errors.New("bind session resource: nil concrete value")
+		}
 	}
-	if value == nil {
-		return errors.New("bind session resource: nil concrete value")
+	if len(resources) == 0 {
+		return nil
 	}
 
 	c.sessionMu.Lock()
+	defer c.sessionMu.Unlock()
 	if c.sessionLifecycle(sessionID).lifecycle.Load()&cacheSessionReleasedBit != 0 {
-		c.sessionMu.Unlock()
 		return fmt.Errorf("%w: %q", ErrCacheSessionReleased, sessionID)
 	}
 	if c.sessionResourcesBySession == nil {
 		c.sessionResourcesBySession = make(map[string]map[SessionResourceHandle]*sessionResourceBindings)
 	}
 	if c.sessionResourcesBySession[sessionID] == nil {
-		c.sessionResourcesBySession[sessionID] = make(map[SessionResourceHandle]*sessionResourceBindings)
+		c.sessionResourcesBySession[sessionID] = make(map[SessionResourceHandle]*sessionResourceBindings, len(resources))
 	}
 	sessionBindings := c.sessionResourcesBySession[sessionID]
-	bindings := sessionBindings[handle]
-	if bindings == nil {
-		bindings = &sessionResourceBindings{
-			byClientID: make(map[string]any),
+	for _, resource := range resources {
+		bindings := sessionBindings[resource.Handle]
+		if bindings == nil {
+			bindings = &sessionResourceBindings{byClientID: make(map[string]any)}
+			sessionBindings[resource.Handle] = bindings
 		}
-		sessionBindings[handle] = bindings
+		bindings.byClientID[clientID] = resource.Value
+		bindings.latestClientID = clientID
 	}
-	bindings.byClientID[clientID] = value
-	bindings.latestClientID = clientID
-	c.addSessionHandleLocked(sessionID, handle)
-	c.sessionMu.Unlock()
+	c.addSessionHandlesLocked(sessionID, resources)
 
 	return nil
 }
@@ -1075,24 +1085,33 @@ func (c *Cache) boundSessionHandle(sessionID string) (SessionResourceHandle, err
 	if c.sessionLifecycle(sessionID).lifecycle.Load()&cacheSessionReleasedBit != 0 {
 		return "", fmt.Errorf("%w: %q", ErrCacheSessionReleased, sessionID)
 	}
-	c.addSessionHandleLocked(sessionID, handle)
+	c.addSessionHandlesLocked(sessionID, []SessionResourceBinding{{Handle: handle}})
 	return handle, nil
 }
 
-// addSessionHandleLocked records that sessionID holds handle. Requires
-// sessionMu.
-func (c *Cache) addSessionHandleLocked(sessionID string, handle SessionResourceHandle) {
+// addSessionHandlesLocked records the handles held by sessionID. Requires
+// sessionMu. Readers keep the published set after dropping sessionMu, so
+// copy it once on the first new handle, never on a pure rebind.
+func (c *Cache) addSessionHandlesLocked(sessionID string, resources []SessionResourceBinding) {
 	if c.sessionHandlesBySession == nil {
 		c.sessionHandlesBySession = make(map[string]*set.TreeSet[SessionResourceHandle])
 	}
-	// A published handle set is never modified: the lookup filter reads it
-	// after dropping sessionMu. A new handle replaces the set with a copy.
-	if handles := c.sessionHandlesBySession[sessionID]; handles == nil || !handles.Contains(handle) {
-		next := set.NewTreeSet(compareSessionResourceHandles)
-		if handles != nil {
-			next = handles.Copy()
+	handles := c.sessionHandlesBySession[sessionID]
+	var next *set.TreeSet[SessionResourceHandle]
+	for _, resource := range resources {
+		if next == nil {
+			switch {
+			case handles == nil:
+				next = set.NewTreeSet(compareSessionResourceHandles)
+			case handles.Contains(resource.Handle):
+				continue
+			default:
+				next = handles.Copy()
+			}
 		}
-		next.Insert(handle)
+		next.Insert(resource.Handle)
+	}
+	if next != nil {
 		c.sessionHandlesBySession[sessionID] = next
 	}
 }
@@ -3399,6 +3418,12 @@ type lazyEvalAttempt struct {
 type sessionResourceBindings struct {
 	latestClientID string
 	byClientID     map[string]any
+}
+
+// SessionResourceBinding pairs a handle with its concrete client-local value.
+type SessionResourceBinding struct {
+	Handle SessionResourceHandle
+	Value  any
 }
 
 type SessionResourceCandidate struct {
