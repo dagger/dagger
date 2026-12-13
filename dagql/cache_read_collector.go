@@ -1,0 +1,1385 @@
+package dagql
+
+import (
+	"cmp"
+	"context"
+	"errors"
+	"fmt"
+	"slices"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/dagger/dagger/engine/slog"
+	"github.com/dagger/dagger/util/hashutil"
+	"github.com/opencontainers/go-digest"
+)
+
+// What a module function's calls read, recorded as the function runs.
+//
+// A call of a field that declares a ReadPlanHook (ReadMetadata.PlanHook) runs
+// with a ReadCollector in the context of its function. The collector sees
+// each call the function makes directly: those made under the function's own
+// context, and not those a cached call makes for its own result, which
+// stands for them (as CallScopes does). When each of these calls returns,
+// whether the cache answered it, it joined a call that was running, or it ran
+// (the exit of GetOrInitCall), the collector keeps what a later call of the
+// function at another commit needs of it.
+//
+// A call that is not cached runs its resolver in the function's work, so the
+// calls the resolver makes are the function's too. But they were made from the
+// resolver's context, which can differ from the function's (a resolver can
+// bind another workspace before it selects), so a plan could not make them
+// again from the function's. They are not steps. Such a call that the
+// collector would keep, that dispatches module functions, or that reads the
+// commit from outside its inputs leaves the function with no record, and one
+// that does not leaves nothing (pin-only collecting, readState.pinOnly). The
+// resolver of a cached call is shared work, which no function's reads
+// include.
+//
+// The values that carry the commit the function runs at are tainted. They are
+// the inputs the hook names (ReadPlanCall.Slots) and the handles the function
+// reads through them. The collector names each where a plan takes it from
+// when made again (ReadStepRef): a slot, or the result of an earlier step. A
+// plan is the calls that take a tainted value, or run a module function, in
+// order. Each such call is one of two kinds, by what its field declares
+// (ReadMetadata.PassthroughHandle):
+//
+//   - A handle derivation returns a result that carries the commit still. The
+//     plan reads through it, and keeps no answer.
+//   - A frontier read returns what the plan compares: the class a call at
+//     another commit must return for the record to be served there.
+//
+// A call that takes nothing tainted and is not a module function's call reads
+// nothing of the commit: it is not kept.
+//
+// What cannot be made again leaves the function with no record, as if it had
+// no hook: the function is pinned to its commit, still cached and still
+// served to a call at that commit, and no call at another commit is answered
+// from it. A function is pinned by:
+//
+//   - a call of a field that runs module functions in its resolver
+//     (ReadMetadata.PinCaller);
+//   - a call that read the commit from outside its inputs
+//     (MarkAmbientRevision);
+//   - a call that takes a tainted value or runs a module function and is not
+//     cached under its own key, is made by a resolver that is not cached,
+//     fails, selects an item of a list, takes a tainted value inside a list
+//     or an object or a sensitive argument, has no entry for its result, or
+//     returns one result that another read returned too, or two answers
+//     when made twice;
+//   - a call that fails to be planned;
+//   - a result that is tainted, or that the hook says holds a tainted value
+//     (ReadPlanHook.Returned).
+//
+// No operation keeps an eqClassID across a hold of the graph lock, as a
+// collection can free a class and give its number to another. The collector
+// keeps results and digests while the function runs, and the hold that
+// indexes the record takes the classes (finishReadRecord).
+
+// ReadPlanHook is what a field that runs a module function declares
+// (ReadMetadata.PlanHook) to take part in the read index. Its methods keep no
+// state of a call: one hook serves every call of the field.
+type ReadPlanHook interface {
+	// Prepare is asked of each call of the field that runs, with its request
+	// as the field's hooks left it. It returns what fixes the call's own
+	// implementation, the values that carry its commit, and its other inputs,
+	// or nil for a call that can leave no record. An error leaves no record
+	// either: it fails nothing, and the call runs as it would without the hook.
+	Prepare(ctx context.Context, req *CallRequest) (*ReadPlanCall, error)
+
+	// Returned is asked when the function returned res, whether a call of the
+	// function at another commit can be given res as it is. It cannot when
+	// res holds a value that carries the commit, as an object does that
+	// stores the workspace it was given: holdsCommit reports whether a result
+	// is one. An error leaves no record, and fails nothing.
+	Returned(ctx context.Context, res AnyResult, holdsCommit func(AnyResult) bool) (bool, error)
+}
+
+// ReadPlanCall is what a ReadPlanHook says of one call.
+type ReadPlanCall struct {
+	// BaseSelfDigest fixes the function's own implementation, whatever
+	// commit it runs at: the key under which a base keeps its plans.
+	BaseSelfDigest digest.Digest
+	// Slots are the call's inputs that carry the commit, in the order a plan
+	// names them (ReadRefSlot). Each is a result of the cache.
+	Slots []AnyResult
+	// NonRevInputs are the call's other inputs, in the order a plan names
+	// them (ReadRefInput), which a record is keyed by as well as by what was
+	// read.
+	NonRevInputs []ReadPlanInput
+}
+
+// ReadPlanInput is one of a call's inputs that does not carry the commit. A
+// call at another commit is answered only by a record whose inputs were the
+// same.
+type ReadPlanInput struct {
+	// Result is the input when it is a result of the cache, as an object is.
+	// A plan takes it from where a call is given it (ReadRefInput), as it
+	// takes a slot, since the recipe of an input a function read from the
+	// commit names that commit. The record is keyed by the input's answer
+	// (readAnswer): what it is, and not how it was made.
+	Result AnyResult
+	// Digest is the input otherwise, a value known by its digest. A plan
+	// takes such a value as a literal, as the caller wrote it.
+	Digest digest.Digest
+}
+
+// readState is what a context carries of the reads a function records: the
+// collector of the calls made directly under it, and the marks of the work
+// of the call that runs under it. Both change at the same places, so a
+// context carries them together, and a call looks for them once.
+type readState struct {
+	collector *ReadCollector
+	// pinOnly is whether the collector only decides: the calls made under the
+	// context are the function's but are no steps (a call that is not cached
+	// runs its resolver under it).
+	pinOnly bool
+	marks   *readMarks
+}
+
+type readStateKey struct{}
+
+func readStateFrom(ctx context.Context) readState {
+	st, _ := ctx.Value(readStateKey{}).(readState)
+	return st
+}
+
+func withReadState(ctx context.Context, st readState) context.Context {
+	return context.WithValue(ctx, readStateKey{}, st)
+}
+
+// ContextWithReadCollector is ctx with rc collecting the calls made directly
+// under it. A client the function's call runs carries it to the calls that
+// client makes.
+func ContextWithReadCollector(ctx context.Context, rc *ReadCollector) context.Context {
+	return withReadState(ctx, readState{collector: rc})
+}
+
+// CurrentReadCollector is the collector of the calls made directly under ctx,
+// or nil.
+func CurrentReadCollector(ctx context.Context) *ReadCollector {
+	return readStateFrom(ctx).collector
+}
+
+// withoutReadCollector ends collecting for a cached call's resolver: its
+// result stands for the calls it makes.
+func withoutReadCollector(ctx context.Context) context.Context {
+	st := readStateFrom(ctx)
+	if st.collector == nil {
+		return ctx
+	}
+	st.collector = nil
+	return withReadState(ctx, st)
+}
+
+// readMarks are what the work of a call read of the commit its caller runs
+// at that no step of a plan expresses. They are set atomically, by work that
+// may hold the graph lock for reading.
+type readMarks struct{ bits atomic.Uint32 }
+
+const (
+	// readMarkAmbientRevision is set by a read of the commit the caller runs
+	// at from outside the call's inputs (MarkAmbientRevision), and by a call
+	// whose field dispatches module functions in its resolver (PinCaller).
+	readMarkAmbientRevision uint32 = 1 << iota
+)
+
+// The bits of sharedResult.atomicBits. A read mark is the bit that its
+// readMark constant is, and entryRecipeRunLogged is above them.
+const (
+	// entryRecipeRunLogged is set once the entry's value, a record from another
+	// engine with no download address for any part, has been logged as run
+	// again (logRecordRunForWantOfOffers).
+	entryRecipeRunLogged uint32 = 1 << 31
+	// entryReadMarksMask is the bits that are the entry's read marks: every bit
+	// below entryRecipeRunLogged, so that a mark that is added later is kept on
+	// the entry without being listed here.
+	entryReadMarksMask = entryRecipeRunLogged - 1
+)
+
+func (m *readMarks) load() uint32 {
+	if m == nil {
+		return 0
+	}
+	return m.bits.Load()
+}
+
+func (m *readMarks) add(bits uint32) {
+	if m == nil || bits == 0 {
+		return
+	}
+	m.bits.Or(bits)
+}
+
+// MarkAmbientRevision notes that the work under ctx read the commit the
+// function above it runs at, from outside the call's inputs, as a resolver
+// does that reads where the module is served from. The function has no
+// record. It does nothing under a cached call's work, whose key must already
+// hold whatever it reads of the commit, so it is for the planning of a call
+// (its hooks) and for the resolver of one that is not cached, or is keyed to
+// its session.
+func MarkAmbientRevision(ctx context.Context) {
+	readStateFrom(ctx).marks.add(readMarkAmbientRevision)
+}
+
+// planningReadMarks is ctx for the planning of a call (its hooks and
+// implicit inputs) and the marks that planning sets, which belong to that
+// call. It makes none while no function is collecting: planning that runs
+// inside the resolver of a call that is not cached, or is keyed to its
+// session, marks that call's own marks.
+func planningReadMarks(ctx context.Context) (context.Context, *readMarks) {
+	st := readStateFrom(ctx)
+	if st.collector == nil {
+		return ctx, nil
+	}
+	st.marks = &readMarks{}
+	return withReadState(ctx, st), st.marks
+}
+
+// uncachedReadContext is ctx for the resolver of a call that is not cached.
+// It runs whenever the call above it does, so the marks it sets are the call's
+// own, those of its request. The calls it makes are no steps of the function:
+// the collector, if the function has one, only decides what they leave of it
+// (readState.pinOnly).
+func uncachedReadContext(ctx context.Context, req *CallRequest) context.Context {
+	if st := readStateFrom(ctx); st.collector != nil {
+		if req.readMarks == nil {
+			req.readMarks = &readMarks{}
+		}
+		return withReadState(ctx, readState{collector: st.collector, pinOnly: true, marks: req.readMarks})
+	}
+	if req.readMarks == nil {
+		// Nothing is collecting, or the call is inside a resolver that
+		// notes its own marks, which this call's become.
+		return ctx
+	}
+	return withReadState(ctx, readState{marks: req.readMarks})
+}
+
+// cachedReadContext is ctx for the work of a cached call, which is no
+// function's reads: the calls it makes are not recorded. A call keyed to its
+// session is made again in every session, so a later one cannot tell from its
+// key what it read: its marks are noted and kept on its result
+// (sharedResult.atomicBits), and returned. Any other call's key must already
+// name whatever it reads of the commit, so no mark counts.
+func cachedReadContext(ctx context.Context, req *CallRequest) (context.Context, *readMarks) {
+	if req.ResultCall.SessionBound() {
+		m := &readMarks{}
+		return withReadState(ctx, readState{marks: m}), m
+	}
+	if st := readStateFrom(ctx); st.collector != nil || st.marks != nil {
+		return withReadState(ctx, readState{}), nil
+	}
+	return ctx, nil
+}
+
+// passMarksUp is what a call made inside the resolver of a call keyed to its
+// session tells that resolver of what it read of the commit: its planning's
+// and its own resolver's marks, those its result carries when the call is
+// keyed to its session, and that it runs module functions, or a field that
+// does. The resolver's call is the one the function's collector sees.
+func (c *Cache) passMarksUp(ctx context.Context, caller *readMarks, req *CallRequest, res AnyResult) {
+	if req == nil || req.ResultCall == nil {
+		return
+	}
+	bits := req.readMarks.load() | req.resolverReadMarks
+	if req.ReadMetadata.PinCaller || req.ReadMetadata.PlanHook != nil {
+		bits |= readMarkAmbientRevision
+	}
+	if res != nil && req.ResultCall.SessionBound() {
+		if shared := res.cacheSharedResult(); shared != nil && shared.id != 0 {
+			bits |= c.readMarksOf(ctx, shared)
+		}
+	}
+	caller.add(bits)
+}
+
+// recordedReadStep is a step of the collector's plan so far.
+type recordedReadStep struct {
+	step ReadStep
+	// base is the digest of the step whatever its place in the plan, so that
+	// the order of the steps is the same for the same reads whatever order
+	// the calls returned in (finish).
+	base string
+	// result is the result the call returned, if it has an entry, and answer
+	// the digest of the class a frontier step must return.
+	result sharedResultID
+	answer string
+}
+
+// ReadCollector collects what the calls a module function makes directly
+// read. It is safe for use by the function's concurrent calls.
+type ReadCollector struct {
+	field string
+	hook  ReadPlanHook
+	base  digest.Digest
+	// nonRev are the answers of the call's other inputs: the digests of the
+	// classes it is keyed by, with each input's place in a plan in inputs.
+	nonRev []string
+
+	mu     sync.Mutex
+	closed bool
+	// pinned is why the function's call can leave no record, or "".
+	pinned string
+	// refs name the results that carry the commit: the call's slots, and what
+	// a handle derivation returned.
+	refs map[sharedResultID]ReadStepRef
+	// outputs are the steps that returned each result a frontier read
+	// returned. Such a result carries nothing of the commit, as its answer
+	// is what the plan checks, but a later kept call that takes it takes the
+	// result of that step at the commit the plan is made again for.
+	outputs map[sharedResultID]uint16
+	// inputs are the call's inputs that are results, by their place in a plan
+	// (ReadRefInput). Such a result carries nothing of the commit.
+	inputs map[sharedResultID]uint16
+	// reached are the results a call that takes a result the plan has a place
+	// for, or one in reached, returned without a place of its own: the call
+	// is one the plan does not make, and the result is made from the commit
+	// or from a read. Whatever frame the cache holds for such a result, a plan
+	// that took its recipe would make the call again at the commit it was
+	// recorded at, so a function that passes one on has no record (a derivation
+	// that the cache answered returns the entry of an earlier call, whose frame
+	// names the results of that call and not of this one).
+	reached map[sharedResultID]struct{}
+	// recipes are the recipes a plan holds for results taken as literals,
+	// and clean the results whose recipes name no result that has a place in
+	// the plan: kept so that a result is looked at once.
+	recipes map[sharedResultID]*ResultCallRef
+	clean   map[sharedResultID]struct{}
+	steps   []recordedReadStep
+	// keys are the steps' digests, so that a call made twice is one step.
+	keys map[string]int
+}
+
+// newReadCollector is the collector of a call whose slots are the results of
+// the cache slots, and whose other inputs are nonRev, the answers of them
+// all, and inputs, the results of those that are results of the cache (0 for
+// one that is not), both in the order of ReadPlanCall.NonRevInputs.
+func newReadCollector(req *CallRequest, call *ReadPlanCall, slots, inputs []sharedResultID, nonRev []string) *ReadCollector {
+	rc := &ReadCollector{
+		field:   req.Field,
+		hook:    req.ReadMetadata.PlanHook,
+		base:    call.BaseSelfDigest,
+		nonRev:  nonRev,
+		refs:    make(map[sharedResultID]ReadStepRef, len(slots)),
+		outputs: make(map[sharedResultID]uint16),
+		inputs:  make(map[sharedResultID]uint16, len(inputs)),
+		reached: make(map[sharedResultID]struct{}),
+		recipes: make(map[sharedResultID]*ResultCallRef),
+		clean:   make(map[sharedResultID]struct{}),
+		keys:    make(map[string]int),
+	}
+	for i, id := range slots {
+		if _, ok := rc.refs[id]; !ok {
+			rc.refs[id] = ReadStepRef{Kind: ReadRefSlot, Index: uint16(i)}
+		}
+	}
+	for i, id := range inputs {
+		if _, ok := rc.refs[id]; id == 0 || ok {
+			continue
+		}
+		if _, ok := rc.inputs[id]; !ok {
+			rc.inputs[id] = uint16(i)
+		}
+	}
+	return rc
+}
+
+// pinLocked ends the function's chance of a record, for the reason, the first
+// of those given.
+func (rc *ReadCollector) pinLocked(reason string) {
+	if rc.pinned == "" {
+		rc.pinned = reason
+	}
+}
+
+func (rc *ReadCollector) pin(reason string) {
+	rc.mu.Lock()
+	defer rc.mu.Unlock()
+	rc.pinLocked(reason)
+}
+
+// resultCallRefID is the number of the result a reference names, or 0 for a
+// reference that names none.
+func resultCallRefID(ref *ResultCallRef) sharedResultID {
+	if ref == nil {
+		return 0
+	}
+	if ref.shared != nil {
+		return ref.shared.id
+	}
+	return sharedResultID(ref.ResultID)
+}
+
+func (rc *ReadCollector) refTaintedLocked(ref *ResultCallRef) bool {
+	if id := resultCallRefID(ref); id != 0 {
+		_, tainted := rc.refs[id]
+		return tainted
+	}
+	return false
+}
+
+// literalTaintedLocked reports whether the literal refers to a tainted
+// result, anywhere inside it.
+func (rc *ReadCollector) literalTaintedLocked(lit *ResultCallLiteral) bool {
+	return rc.literalRefersLocked(lit, rc.refTaintedLocked)
+}
+
+// literalPlacedLocked reports whether the literal refers anywhere inside it
+// to a result that has a place of its own in the plan: a tainted one, the
+// result of a frontier read, or an input of the call.
+func (rc *ReadCollector) literalPlacedLocked(lit *ResultCallLiteral) bool {
+	return rc.literalRefersLocked(lit, func(ref *ResultCallRef) bool {
+		_, _, placed := rc.placeLocked(ref)
+		return placed
+	})
+}
+
+func (rc *ReadCollector) literalRefersLocked(lit *ResultCallLiteral, refers func(*ResultCallRef) bool) bool {
+	if lit == nil {
+		return false
+	}
+	if lit.Kind == ResultCallLiteralKindResultRef {
+		return refers(lit.ResultRef)
+	}
+	for _, item := range lit.ListItems {
+		if rc.literalRefersLocked(item, refers) {
+			return true
+		}
+	}
+	for _, field := range lit.ObjectFields {
+		if field != nil && rc.literalRefersLocked(field.Value, refers) {
+			return true
+		}
+	}
+	return false
+}
+
+func (rc *ReadCollector) argsTaintedLocked(args []*ResultCallArg) bool {
+	return slices.ContainsFunc(args, func(arg *ResultCallArg) bool {
+		return arg != nil && rc.literalTaintedLocked(arg.Value)
+	})
+}
+
+// takesTaintedLocked reports whether the call is given a tainted value: as its
+// receiver, the module of its field, an argument as the caller wrote it or as
+// the field's hooks left it, or an implicit input.
+func (rc *ReadCollector) takesTaintedLocked(req *CallRequest) bool {
+	return rc.refTaintedLocked(req.Receiver) ||
+		(req.Module != nil && rc.refTaintedLocked(req.Module.ResultRef)) ||
+		rc.argsTaintedLocked(req.AuthoredArgs) ||
+		rc.argsTaintedLocked(req.Args) ||
+		rc.argsTaintedLocked(req.ImplicitInputs)
+}
+
+// ofPlanLocked reports whether the reference names a result that has a place in
+// the plan, or was made from one by a call the plan does not make.
+func (rc *ReadCollector) ofPlanLocked(ref *ResultCallRef) bool {
+	if _, _, ok := rc.placeLocked(ref); ok {
+		return true
+	}
+	_, reached := rc.reached[resultCallRefID(ref)]
+	return reached
+}
+
+// takesPlanLocked reports whether the call is given a result of the plan: one
+// that has a place in it, tainted or not, or one made from such a result. It
+// may be the call's receiver, the module of its field, an argument as the
+// caller wrote it, or as the field's hooks left it.
+func (rc *ReadCollector) takesPlanLocked(req *CallRequest) bool {
+	argsOfPlan := func(args []*ResultCallArg) bool {
+		return slices.ContainsFunc(args, func(arg *ResultCallArg) bool {
+			return arg != nil && rc.literalRefersLocked(arg.Value, rc.ofPlanLocked)
+		})
+	}
+	return rc.ofPlanLocked(req.Receiver) ||
+		(req.Module != nil && rc.ofPlanLocked(req.Module.ResultRef)) ||
+		argsOfPlan(req.AuthoredArgs) ||
+		argsOfPlan(req.Args) ||
+		argsOfPlan(req.ImplicitInputs)
+}
+
+// placeLocked is where a plan takes the result a reference names from, if the
+// result has a place: the call's input that carries the commit, or the step
+// that returned it, when it is tainted; the step of the frontier read that
+// returned it; or the call's input that is a result. tainted is whether the
+// result carries the commit.
+func (rc *ReadCollector) placeLocked(ref *ResultCallRef) (place ReadStepRef, tainted, ok bool) {
+	id := resultCallRefID(ref)
+	if id == 0 {
+		return ReadStepRef{}, false, false
+	}
+	if place, ok := rc.refs[id]; ok {
+		return place, true, true
+	}
+	if at, ok := rc.outputs[id]; ok {
+		return ReadStepRef{Kind: ReadRefStep, Index: at}, false, true
+	}
+	if at, ok := rc.inputs[id]; ok {
+		return ReadStepRef{Kind: ReadRefInput, Index: at}, false, true
+	}
+	return ReadStepRef{}, false, false
+}
+
+// stepFacts are what the step of a call says of whether it can be made
+// again.
+type stepFacts struct {
+	// expressible is whether every result the call takes has a place, or is
+	// a literal: none is inside a list or an object, where a place would
+	// have to be.
+	expressible bool
+	// sensitive is whether an argument is.
+	sensitive bool
+	// tainted and placed are whether a result that carries the commit, or
+	// any that has a place in the plan, is taken by a place of its own: the
+	// commit a call that is not a module function's is made again at comes
+	// only from such a place, and not from literals that were recorded at
+	// another. (A module function's call is made on the server of the commit,
+	// whose own hooks supply the rest.)
+	tainted, placed bool
+}
+
+// literalSensitive reports whether any field of an object inside the literal
+// is sensitive.
+func literalSensitive(lit *ResultCallLiteral) bool {
+	if lit == nil {
+		return false
+	}
+	for _, item := range lit.ListItems {
+		if literalSensitive(item) {
+			return true
+		}
+	}
+	for _, field := range lit.ObjectFields {
+		if field != nil && (field.IsSensitive || literalSensitive(field.Value)) {
+			return true
+		}
+	}
+	return false
+}
+
+// stepLocked is the step that makes the call again. A result is taken from
+// where the plan has it (placeLocked). Any other is a literal, which the
+// caller makes standalone (standaloneStep).
+func (rc *ReadCollector) stepLocked(req *CallRequest) (ReadStep, stepFacts) {
+	step := ReadStep{Kind: ReadStepCall, Field: req.Field, View: req.View, Nth: req.Nth}
+	facts := stepFacts{expressible: true}
+	switch {
+	case req.Receiver == nil:
+		step.Receiver = ReadStepRef{Kind: ReadRefRoot}
+	default:
+		if place, tainted, ok := rc.placeLocked(req.Receiver); ok {
+			step.Receiver = place
+			facts.tainted, facts.placed = facts.tainted || tainted, true
+		} else {
+			step.Receiver = ReadStepRef{Kind: ReadRefLiteral, Lit: &ResultCallLiteral{
+				Kind:      ResultCallLiteralKindResultRef,
+				ResultRef: req.Receiver.cloneWith(newResultCallCloneMemo()),
+			}}
+		}
+	}
+	for _, arg := range req.AuthoredArgs {
+		if arg == nil {
+			continue
+		}
+		facts.sensitive = facts.sensitive || arg.IsSensitive || literalSensitive(arg.Value)
+		value := ReadStepRef{Kind: ReadRefLiteral, Lit: arg.Value.cloneWith(newResultCallCloneMemo())}
+		switch {
+		case arg.Value != nil && arg.Value.Kind == ResultCallLiteralKindResultRef:
+			if place, tainted, ok := rc.placeLocked(arg.Value.ResultRef); ok {
+				value = place
+				facts.tainted, facts.placed = facts.tainted || tainted, true
+			}
+		case rc.literalPlacedLocked(arg.Value):
+			facts.expressible = false
+		}
+		step.Args = append(step.Args, ReadStepArg{Name: arg.Name, Value: value})
+	}
+	return step, facts
+}
+
+// standaloneStep makes every result the step's literals refer to a recipe of
+// its own, which holds no entry of the cache: a plan that held an entry
+// would keep its value in memory after the cache dropped it, and could not
+// make it again in a session that came later, or on another engine.
+func (c *Cache) standaloneStep(ctx context.Context, rc *ReadCollector, step *ReadStep) error {
+	if err := c.standaloneRef(ctx, rc, step.Receiver); err != nil {
+		return fmt.Errorf("receiver: %w", err)
+	}
+	for _, arg := range step.Args {
+		if err := c.standaloneRef(ctx, rc, arg.Value); err != nil {
+			return fmt.Errorf("argument %q: %w", arg.Name, err)
+		}
+	}
+	return nil
+}
+
+func (c *Cache) standaloneRef(ctx context.Context, rc *ReadCollector, ref ReadStepRef) error {
+	if ref.Kind != ReadRefLiteral {
+		return nil
+	}
+	return c.standaloneLiteral(ctx, rc, ref.Lit)
+}
+
+func (c *Cache) standaloneLiteral(ctx context.Context, rc *ReadCollector, lit *ResultCallLiteral) error {
+	if lit == nil {
+		return nil
+	}
+	if lit.Kind == ResultCallLiteralKindResultRef {
+		ref, err := c.standaloneReadRef(ctx, rc, lit.ResultRef)
+		if err != nil {
+			return err
+		}
+		lit.ResultRef = ref
+	}
+	for _, item := range lit.ListItems {
+		if err := c.standaloneLiteral(ctx, rc, item); err != nil {
+			return err
+		}
+	}
+	for _, field := range lit.ObjectFields {
+		if field != nil {
+			if err := c.standaloneLiteral(ctx, rc, field.Value); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// maxReadRecipeCalls is the most calls the recipe of one result a plan holds
+// may have, and the most a look at what a recipe names takes: four times the
+// steps of a plan, a recipe that makes a value with that many calls being
+// more than a function that passes it on gets back by keeping it.
+const maxReadRecipeCalls = 4 * maxStepsPerPlan
+
+// errReachesPlaced is the error of a recipe that names a result that has a
+// place in the plan: the value was made from a result of the commit, or of a
+// read, by calls the plan does not make, and a plan that took its recipe would
+// make the call again with the result of the commit it was recorded at.
+var errReachesPlaced = errors.New("it was made from a result the plan has a place for, by calls the plan does not make")
+
+// standaloneReadRef is the recipe of the result ref names, with every result
+// it refers to in turn made a recipe: no entry of the cache, and no number of
+// one. A recipe that names a result that has a place in the plan has no
+// standalone form (errReachesPlaced).
+func (c *Cache) standaloneReadRef(ctx context.Context, rc *ReadCollector, ref *ResultCallRef) (*ResultCallRef, error) {
+	if err := ref.Validate(); err != nil {
+		return nil, err
+	}
+	id := resultCallRefID(ref)
+	if id != 0 {
+		rc.mu.Lock()
+		kept := rc.recipes[id]
+		_, reached := rc.reached[id]
+		rc.mu.Unlock()
+		if reached {
+			return nil, errReachesPlaced
+		}
+		if kept != nil {
+			return kept, nil
+		}
+	}
+	frame := ref.Call
+	if frame == nil {
+		frame = ref.loadSharedCall()
+	}
+	if frame == nil {
+		frame = c.resultCallByResultID(sharedResultID(ref.ResultID))
+	}
+	if frame == nil {
+		return nil, fmt.Errorf("result %d has no call", ref.ResultID)
+	}
+	if err := c.checkReachesNoPlace(rc, frame); err != nil {
+		return nil, err
+	}
+	recipe, err := frame.recipeID(ctx, c)
+	if err != nil {
+		return nil, err
+	}
+	memo := recipeCallMemo{}
+	out, err := resultCallRefFromIDInput(ctx, recipe, memo)
+	switch {
+	case err != nil:
+		return nil, err
+	case out == nil:
+		return nil, errors.New("its recipe is empty")
+	case len(memo) > maxReadRecipeCalls:
+		return nil, fmt.Errorf("its recipe has %d calls, more than %d", len(memo), maxReadRecipeCalls)
+	}
+	if id != 0 {
+		rc.mu.Lock()
+		rc.recipes[id] = out
+		rc.mu.Unlock()
+	}
+	return out, nil
+}
+
+// checkReachesNoPlace returns errReachesPlaced if the recipe of frame names a
+// result that has a place in the plan, or was made from one (reached), and an
+// error if it cannot be told: a call that has no frame, or more calls than may
+// be looked at. A result found to name none is remembered, since what a result
+// was made from does not change, and no result that is placed later is one it
+// was made from: a result is placed, or reached, only when the call that
+// returned it exits, before any call that takes it is made.
+func (c *Cache) checkReachesNoPlace(rc *ReadCollector, frame *ResultCall) error {
+	var (
+		seenFrames  = map[*ResultCall]struct{}{}
+		seenResults = map[sharedResultID]struct{}{}
+		looked      int
+	)
+	var (
+		visitFrame func(*ResultCall) error
+		visitRef   func(*ResultCallRef) error
+		visitLit   func(*ResultCallLiteral) error
+	)
+	visitRef = func(ref *ResultCallRef) error {
+		if ref == nil {
+			return nil
+		}
+		id := resultCallRefID(ref)
+		if id == 0 {
+			return visitFrame(ref.Call)
+		}
+		rc.mu.Lock()
+		placed := rc.ofPlanIDLocked(id)
+		_, clean := rc.clean[id]
+		rc.mu.Unlock()
+		switch {
+		case placed:
+			return errReachesPlaced
+		case clean:
+			return nil
+		}
+		if _, seen := seenResults[id]; seen {
+			return nil
+		}
+		seenResults[id] = struct{}{}
+		frame := ref.loadSharedCall()
+		if frame == nil {
+			frame = c.resultCallByResultID(id)
+		}
+		if frame == nil {
+			return fmt.Errorf("result %d has no call", id)
+		}
+		if err := visitFrame(frame); err != nil {
+			return err
+		}
+		rc.mu.Lock()
+		rc.clean[id] = struct{}{}
+		rc.mu.Unlock()
+		return nil
+	}
+	visitLit = func(lit *ResultCallLiteral) error {
+		if lit == nil {
+			return nil
+		}
+		if lit.Kind == ResultCallLiteralKindResultRef {
+			if err := visitRef(lit.ResultRef); err != nil {
+				return err
+			}
+		}
+		for _, item := range lit.ListItems {
+			if err := visitLit(item); err != nil {
+				return err
+			}
+		}
+		for _, field := range lit.ObjectFields {
+			if field != nil {
+				if err := visitLit(field.Value); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	}
+	visitFrame = func(frame *ResultCall) error {
+		if frame == nil {
+			return nil
+		}
+		if _, seen := seenFrames[frame]; seen {
+			return nil
+		}
+		seenFrames[frame] = struct{}{}
+		if looked++; looked > maxReadRecipeCalls {
+			return fmt.Errorf("its recipe has more than %d calls", maxReadRecipeCalls)
+		}
+		if frame.Kind == ResultCallKindSynthetic {
+			// A recipe cannot say a call that is not a field's.
+			return fmt.Errorf("its recipe has a call of %q, which is not a field", frame.SyntheticOp)
+		}
+		if err := visitRef(frame.Receiver); err != nil {
+			return err
+		}
+		if frame.Module != nil {
+			if err := visitRef(frame.Module.ResultRef); err != nil {
+				return err
+			}
+		}
+		for _, args := range [][]*ResultCallArg{frame.Args, frame.ImplicitInputs} {
+			for _, arg := range args {
+				if arg == nil {
+					continue
+				}
+				if arg.IsSensitive || literalSensitive(arg.Value) {
+					// The recipe would hold the value in the clear.
+					return fmt.Errorf("its recipe has a sensitive argument %q", arg.Name)
+				}
+				if err := visitLit(arg.Value); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	}
+	return visitFrame(frame)
+}
+
+// ofPlanIDLocked reports whether the result has a place in the plan, or was
+// made from a result that has one by a call the plan does not make.
+func (rc *ReadCollector) ofPlanIDLocked(id sharedResultID) bool {
+	_, tainted := rc.refs[id]
+	_, output := rc.outputs[id]
+	_, input := rc.inputs[id]
+	_, reached := rc.reached[id]
+	return tainted || output || input || reached
+}
+
+// planFailed is what a call that failed to be planned tells the function that
+// made it. The call never reached the cache, so the collector did not see it,
+// and nothing says what it would have read: the function has no record.
+func planFailed(ctx context.Context) {
+	if rc := CurrentReadCollector(ctx); rc != nil {
+		rc.pin("a call failed to be planned")
+	}
+}
+
+// readMarksOf is what a call keyed to its session left on its result.
+func (c *Cache) readMarksOf(ctx context.Context, shared *sharedResult) uint32 {
+	read := c.readLockGraphGathered(ctx, workPublication)
+	defer read.Unlock()
+	return shared.atomicBits.Load() & entryReadMarksMask
+}
+
+// readRefDigest is the digest a plan takes a result a literal refers to by.
+func (c *Cache) readRefDigest(ref *ResultCallRef) (digest.Digest, error) {
+	return recipeDigestForResultCallRef(c, ref, map[sharedResultID]struct{}{})
+}
+
+var errReadAnswerHoldsResult = errors.New("the value holds a result")
+
+// readNullAnswer is the answer of a call that returns no value.
+var readNullAnswer = digest.FromString("dagger.read-null").String()
+
+// readAnswer is the digest of the class a result stands for as the answer of a
+// read. An object stands for the class of its content, or of its recipe
+// when it has no content digest. A value stands for what it is, as a class
+// that every call that returns it joins. A value that is neither has no
+// answer: an error.
+func (c *Cache) readAnswer(ctx context.Context, res AnyResult) (string, error) {
+	if res == nil {
+		return readNullAnswer, nil
+	}
+	val, ok := res.DerefValue()
+	if !ok {
+		return readNullAnswer, nil
+	}
+	if shared := val.cacheSharedResult(); shared != nil && shared.isObject {
+		if shared.id == 0 {
+			return "", errors.New("the object has no entry")
+		}
+		dig, err := contentPreferredDigestForCachedResult(c, shared.id, map[sharedResultID]struct{}{})
+		if err != nil {
+			return "", err
+		}
+		return dig.String(), nil
+	}
+	lit, err := readAnswerLiteral(ctx, val.Unwrap())
+	if err != nil {
+		return "", err
+	}
+	h := hashutil.NewHasher().WithString("ReadAnswer")
+	if typ := val.Type(); typ != nil {
+		h = h.WithString(typ.String())
+	}
+	next, err := appendResultCallLiteralBytes(lit, h, func(*ResultCallRef) (digest.Digest, error) {
+		return "", errReadAnswerHoldsResult
+	})
+	if err != nil {
+		h.Close()
+		return "", err
+	}
+	return next.DigestAndClose(), nil
+}
+
+// readAnswerLiteral is the literal a value is compared as: a scalar is its
+// own, and a list is the literals of its elements. A value that is neither,
+// as a list of objects is, has none.
+func readAnswerLiteral(ctx context.Context, val Typed) (*ResultCallLiteral, error) {
+	switch val := val.(type) {
+	case nil:
+		return &ResultCallLiteral{Kind: ResultCallLiteralKindNull}, nil
+	case Input:
+		return resultCallLiteralFromInput(ctx, val)
+	case Enumerable:
+		items := make([]*ResultCallLiteral, 0, val.Len())
+		for i := 1; i <= val.Len(); i++ {
+			elem, err := val.Nth(i)
+			if err != nil {
+				return nil, err
+			}
+			item, err := readAnswerLiteral(ctx, elem)
+			if err != nil {
+				return nil, err
+			}
+			items = append(items, item)
+		}
+		return &ResultCallLiteral{Kind: ResultCallLiteralKindList, ListItems: items}, nil
+	}
+	return nil, fmt.Errorf("a %T is not a value that can be compared", val)
+}
+
+// maxCollectedSteps is the most calls a collector keeps while a function
+// runs, before the steps nothing needs are pruned. A plan of more than
+// maxStepsPerPlan after that is not kept either.
+const maxCollectedSteps = 8 * maxStepsPerPlan
+
+// recordRead is what the collector keeps of a call made directly under it,
+// when it returns res, or callErr (the exit of GetOrInitCall). With pinOnly the
+// call is made by a resolver that is not cached, and is no step: it is only
+// decided whether it leaves the function a record.
+//
+// A call is a step of one of three kinds. A call that runs a module function
+// or takes a result that carries the commit is a handle derivation, when its
+// field declares it, or a frontier read, with an answer. Another call that
+// takes a result that has a place in the plan, such as one a frontier read
+// returned or an input of the call, derives a value from it: a step with no
+// answer, since a cached call of its own key returns the same for the same
+// result, and the plan checks the result it takes. The value it returns has a
+// place of its own in the plan. A derivation that cannot be made again leaves
+// no step and pins nothing: a later call that takes its result finds it has
+// no place, and its recipe reaches one that has (errReachesPlaced).
+func (c *Cache) recordRead(ctx context.Context, rc *ReadCollector, req *CallRequest, res AnyResult, callErr error, pinOnly bool) {
+	if req == nil || req.ResultCall == nil {
+		return
+	}
+	module := req.ReadMetadata.PlanHook != nil
+	var shared *sharedResult
+	if res != nil {
+		shared = res.cacheSharedResult()
+	}
+	hasEntry := shared != nil && shared.id != 0
+
+	rc.mu.Lock()
+	if rc.closed || rc.pinned != "" {
+		rc.mu.Unlock()
+		return
+	}
+	readsCommit := module || rc.takesTaintedLocked(req)
+	derives := !readsCommit && !pinOnly && rc.takesPlanLocked(req)
+	kept := readsCommit || derives
+	var (
+		step  ReadStep
+		facts stepFacts
+	)
+	if kept && !pinOnly {
+		step, facts = rc.stepLocked(req)
+	}
+	rc.mu.Unlock()
+	// The commit a call that is not a module function's is made again at comes
+	// from a result it takes by a place, and a derivation takes one.
+	expressible := facts.expressible && (module || (derives && facts.placed) || (!derives && facts.tainted))
+
+	marks := req.readMarks.load() | req.resolverReadMarks
+	sessionBound := req.ResultCall.SessionBound()
+	if hasEntry && sessionBound {
+		// What a call keyed to its session read is on its result, so that a
+		// call it answers in its session reads it too.
+		marks |= c.readMarksOf(ctx, shared)
+	}
+
+	reason := ""
+	switch {
+	case req.ReadMetadata.PinCaller:
+		reason = "a field that runs module functions in its resolver was called"
+	case marks&readMarkAmbientRevision != 0:
+		reason = "a call read the commit it runs at from outside its inputs"
+	case !kept:
+	case pinOnly:
+		reason = "a call that takes the commit, or runs a module function, is made by a resolver that is not cached"
+	case derives && (req.DoNotCache || sessionBound || callErr != nil || req.ListItem || !expressible || facts.sensitive || !hasEntry || !shared.isObject):
+		// Only an object is taken by a later call as a result of the plan: any
+		// other value is a literal there.
+		rc.reach(shared)
+		return
+	case req.DoNotCache || sessionBound:
+		reason = "a call that takes the commit, or runs a module function, is not cached under its own key"
+	case callErr != nil:
+		reason = "a call that takes the commit, or runs a module function, failed"
+	case req.ListItem:
+		reason = "a call that takes the commit selects an item of a list"
+	case !expressible:
+		reason = "a call takes the commit where its step cannot say so: inside a list or an object, or by an input of its hooks"
+	case facts.sensitive:
+		reason = "an argument is sensitive, which a plan cannot keep"
+	case res != nil && !hasEntry:
+		reason = "a call that takes the commit returned a result with no entry"
+	}
+	if reason != "" {
+		rc.pin(reason)
+		return
+	}
+	if !kept {
+		return
+	}
+
+	if err := c.standaloneStep(ctx, rc, &step); err != nil {
+		if derives {
+			rc.reach(shared)
+			return
+		}
+		rc.pin(fmt.Sprintf("a call takes a result that cannot be kept as a recipe: %v", err))
+		return
+	}
+	var scratch int64
+	h, err := hashReadStep(hashutil.NewHasher().WithString("ReadStep"), step, maxCollectedSteps, false, c.readRefDigest, &scratch)
+	if err != nil {
+		h.Close()
+		if !derives {
+			rc.pin(fmt.Sprintf("a call's step cannot be keyed: %v", err))
+		} else {
+			rc.reach(shared)
+		}
+		return
+	}
+	base := h.DigestAndClose()
+	// A call made twice is one step, which takes the same results: the key
+	// names them.
+	key := hashutil.NewHasher().WithString("ReadStepKey").WithString(base)
+	for _, at := range readStepRefs(step) {
+		key = key.WithUint64(uint64(at))
+	}
+	stepKey := key.DigestAndClose()
+
+	handle := !derives && hasEntry && req.ReadMetadata.PassthroughHandle
+	var answer string
+	if !handle && !derives {
+		if answer, err = c.readAnswer(ctx, res); err != nil {
+			rc.pin(fmt.Sprintf("the answer of a read cannot be kept: %v", err))
+			return
+		}
+		step.Frontier = true
+	}
+	var result sharedResultID
+	if hasEntry {
+		result = shared.id
+	}
+
+	rc.mu.Lock()
+	defer rc.mu.Unlock()
+	if rc.closed || rc.pinned != "" {
+		return
+	}
+	if at, seen := rc.keys[stepKey]; seen {
+		if prev := rc.steps[at]; prev.step.Frontier != step.Frontier || prev.result != result || prev.answer != answer {
+			rc.pinLocked("a read returned differently when made twice")
+		}
+		return
+	}
+	if len(rc.steps) >= maxCollectedSteps {
+		// A derivation that is not kept leaves the plan as it would be without
+		// it, unless a later call takes its result, which then has no place.
+		if !derives {
+			rc.pinLocked(ErrReadPlanTooLarge.Error())
+		} else {
+			rc.reachLocked(shared)
+		}
+		return
+	}
+	if result != 0 {
+		_, taken := rc.refs[result]
+		_, output := rc.outputs[result]
+		_, input := rc.inputs[result]
+		switch {
+		case taken || (handle && output):
+			// A result that carries the commit has one place in the plan. One
+			// a frontier read returned may be returned by another: both answers
+			// are checked, and they are the same class.
+			rc.pinLocked("two reads returned one result")
+			return
+		case derives && (output || input):
+			// The plan has a place for it already, and a call that takes it
+			// takes it from there.
+			return
+		}
+	}
+	at := len(rc.steps)
+	rc.keys[stepKey] = at
+	rc.steps = append(rc.steps, recordedReadStep{step: step, base: base, result: result, answer: answer})
+	switch {
+	case result == 0:
+	case handle:
+		rc.refs[result] = ReadStepRef{Kind: ReadRefStep, Index: uint16(at)}
+	default:
+		if _, seen := rc.outputs[result]; !seen {
+			rc.outputs[result] = uint16(at)
+		}
+	}
+}
+
+// reach remembers that a call the plan does not make returned the result, from
+// a result of the plan (reached). A result with no entry is named by the frame
+// of its own call, which checkReachesNoPlace walks.
+func (rc *ReadCollector) reach(shared *sharedResult) {
+	rc.mu.Lock()
+	defer rc.mu.Unlock()
+	rc.reachLocked(shared)
+}
+
+func (rc *ReadCollector) reachLocked(shared *sharedResult) {
+	if shared == nil || shared.id == 0 || rc.closed || rc.pinned != "" {
+		return
+	}
+	if !rc.ofPlanIDLocked(shared.id) {
+		rc.reached[shared.id] = struct{}{}
+	}
+}
+
+// holdsCommit reports whether a result is one that carries the commit.
+func (rc *ReadCollector) holdsCommit(res AnyResult) bool {
+	if res == nil {
+		return false
+	}
+	shared := res.cacheSharedResult()
+	if shared == nil || shared.id == 0 {
+		return false
+	}
+	rc.mu.Lock()
+	defer rc.mu.Unlock()
+	_, tainted := rc.refs[shared.id]
+	return tainted
+}
+
+// readStepRefs are the steps a step takes the results of, the receiver's
+// first.
+func readStepRefs(step ReadStep) []uint16 {
+	var at []uint16
+	if step.Receiver.Kind == ReadRefStep {
+		at = append(at, step.Receiver.Index)
+	}
+	for _, arg := range step.Args {
+		if arg.Value.Kind == ReadRefStep {
+			at = append(at, arg.Value.Index)
+		}
+	}
+	return at
+}
+
+// finish ends collecting, and returns what the function read. A function that
+// returned a tainted result, or one its hook says cannot be given to a call at
+// another commit, has no record: that call would be answered with a value of
+// this one. A step that only derived a handle that no later step goes through
+// is not kept. The steps are put in an order that depends on what they are and
+// not on the order the calls returned in, which a function that makes its
+// calls together does not keep: first the steps that take no result of a
+// step, then those that take only those, each depth by the digests of the
+// steps (canonical order), so that the same reads are one plan. pinned is why
+// there is no record, or "".
+func (rc *ReadCollector) finish(returned sharedResultID, reusable bool) (steps []ReadStep, answers []string, pinned string) {
+	rc.mu.Lock()
+	defer rc.mu.Unlock()
+	rc.closed = true
+	if _, tainted := rc.refs[returned]; tainted {
+		rc.pinLocked("the function returned a value of the commit")
+	}
+	if !reusable {
+		rc.pinLocked("the function returned a value that holds one of the commit")
+	}
+	if rc.pinned != "" {
+		return nil, nil, rc.pinned
+	}
+
+	needed := make([]bool, len(rc.steps))
+	for i := len(rc.steps) - 1; i >= 0; i-- {
+		recorded := rc.steps[i]
+		needed[i] = needed[i] || recorded.step.Frontier
+		if !needed[i] {
+			continue
+		}
+		for _, at := range readStepRefs(recorded.step) {
+			needed[at] = true
+		}
+	}
+
+	// A step takes the results of the steps before it, so each one's digest
+	// and depth are found in the order the steps were made.
+	order := make([]int, 0, len(rc.steps))
+	canonical := make([]string, len(rc.steps))
+	depth := make([]int, len(rc.steps))
+	for i, recorded := range rc.steps {
+		if !needed[i] {
+			continue
+		}
+		h := hashutil.NewHasher().WithString("ReadStepOrder").WithString(recorded.base)
+		if recorded.step.Frontier {
+			h = h.WithByte(1)
+		} else {
+			h = h.WithByte(0)
+		}
+		for _, at := range readStepRefs(recorded.step) {
+			h = h.WithString(canonical[at])
+			if depth[at]+1 > depth[i] {
+				depth[i] = depth[at] + 1
+			}
+		}
+		canonical[i] = h.DigestAndClose()
+		order = append(order, i)
+	}
+	slices.SortStableFunc(order, func(a, b int) int {
+		return cmp.Or(cmp.Compare(depth[a], depth[b]), cmp.Compare(canonical[a], canonical[b]))
+	})
+	moved := make([]uint16, len(rc.steps))
+	for place, i := range order {
+		moved[i] = uint16(place)
+	}
+	for _, i := range order {
+		recorded := rc.steps[i]
+		step := recorded.step
+		step.Args = slices.Clone(step.Args)
+		if step.Receiver.Kind == ReadRefStep {
+			step.Receiver.Index = moved[step.Receiver.Index]
+		}
+		for a := range step.Args {
+			if step.Args[a].Value.Kind == ReadRefStep {
+				step.Args[a].Value.Index = moved[step.Args[a].Value.Index]
+			}
+		}
+		steps = append(steps, step)
+		if step.Frontier {
+			answers = append(answers, recorded.answer)
+		}
+	}
+	return steps, answers, ""
+}
+
+// beginReadRecord asks the field's hook about a call that is about to run,
+// and returns the collector for the function it runs, or nil for a call that
+// can leave no record. Nothing here fails the call.
+func (c *Cache) beginReadRecord(ctx context.Context, req *CallRequest) *ReadCollector {
+	call, err := req.ReadMetadata.PlanHook.Prepare(ctx, req)
+	if err != nil {
+		slog.Warn("a module function's call leaves no read record: its hook failed", "field", req.Field, "err", err)
+		return nil
+	}
+	if call == nil || call.BaseSelfDigest == "" {
+		return nil
+	}
+	resultID := func(res AnyResult) sharedResultID {
+		if res == nil {
+			return 0
+		}
+		if shared := res.cacheSharedResult(); shared != nil {
+			return shared.id
+		}
+		return 0
+	}
+	slots := make([]sharedResultID, 0, len(call.Slots))
+	for _, slot := range call.Slots {
+		id := resultID(slot)
+		if id == 0 {
+			slog.Warn("a module function's call leaves no read record: one of its inputs has no entry", "field", req.Field)
+			return nil
+		}
+		slots = append(slots, id)
+	}
+	inputs := make([]sharedResultID, len(call.NonRevInputs))
+	nonRev := make([]string, len(call.NonRevInputs))
+	for i, input := range call.NonRevInputs {
+		switch id := resultID(input.Result); {
+		case id != 0:
+			answer, err := c.readAnswer(ctx, input.Result)
+			if err != nil {
+				slog.Warn("a module function's call leaves no read record: one of its inputs has no answer", "field", req.Field, "err", err)
+				return nil
+			}
+			inputs[i], nonRev[i] = id, answer
+		case input.Digest != "":
+			nonRev[i] = input.Digest.String()
+		default:
+			slog.Warn("a module function's call leaves no read record: one of its inputs is neither a result nor a digest", "field", req.Field)
+			return nil
+		}
+	}
+	return newReadCollector(req, call, slots, inputs, nonRev)
+}
+
+// finishReadWork is what the publication of a call's result does of what it
+// read: it keeps the marks its resolver set on the result when the call is
+// keyed to its session, and indexes the record of the function it ran. It
+// fails nothing.
+func (c *Cache) finishReadWork(ctx context.Context, oc *ongoingCall) {
+	if oc.res == nil {
+		return
+	}
+	if marks := oc.resolverMarks.load(); marks != 0 {
+		c.lockGraphFor(ctx, workPublication)
+		oc.res.atomicBits.Or(marks & entryReadMarksMask)
+		c.egraphMu.Unlock()
+	}
+	if rc := oc.readCollector; rc != nil {
+		c.finishReadRecord(ctx, rc, oc.res)
+	}
+}
+
+// finishReadRecord indexes the record of the function that returned target:
+// as the term of the target, what the function read and the answers it got.
+func (c *Cache) finishReadRecord(ctx context.Context, rc *ReadCollector, target *sharedResult) {
+	if target.boundSession != "" {
+		// A value bound to its session is that session's own outcome, which no
+		// call of another session is given.
+		slog.Debug("a module function's call leaves no read record: its result is bound to its session", "field", rc.field)
+		return
+	}
+	reusable, err := rc.hook.Returned(ctx, Result[Typed]{shared: target}, rc.holdsCommit)
+	if err != nil {
+		slog.Warn("a module function's call leaves no read record: its hook failed", "field", rc.field, "err", err)
+		rc.pin("the hook cannot say whether the returned value can be given again")
+		reusable = false
+	}
+	if deref, ok := (Result[Typed]{shared: target}).DerefValue(); ok && rc.holdsCommit(deref) {
+		// The function returned a nullable result that holds one that carries
+		// the commit: its own result stands for it.
+		reusable = false
+	}
+	steps, answers, pinned := rc.finish(target.id, reusable)
+	if pinned != "" {
+		slog.Debug("a module function's call leaves no read record", "field", rc.field, "reason", pinned)
+		return
+	}
+	plan, err := NewReadPlan(steps, c.readRefDigest)
+	if err != nil {
+		slog.Debug("a module function's call leaves no read record: its plan cannot be made", "field", rc.field, "err", err)
+		return
+	}
+	c.lockGraphFor(ctx, workPublication)
+	defer c.egraphMu.Unlock()
+	if c.resultsByID[target.id] != target {
+		return
+	}
+	classes := func(digests []string) []eqClassID {
+		ids := make([]eqClassID, len(digests))
+		for i, dig := range digests {
+			ids[i] = c.ensureEqClassForDigestLocked(ctx, dig)
+		}
+		return ids
+	}
+	if _, err := c.indexReadRecordLocked(ReadRecord{
+		BaseSelfDigest:   rc.base,
+		Plan:             plan,
+		NonRevInputEqIDs: classes(rc.nonRev),
+		AnswerEqIDs:      classes(answers),
+	}, target, time.Now().UnixNano()); err != nil {
+		slog.Warn("a module function's call leaves no read record: its record was refused", "field", rc.field, "err", err)
+	}
+}
