@@ -524,6 +524,40 @@ func TestCacheObservedCollectorRelease(t *testing.T) {
 	require.Equal(t, []sharedResultID{2}, work.failed)
 }
 
+// The walk of a work keeps only the results it holds that it was asked about.
+func TestAmong(t *testing.T) {
+	require.Empty(t, among(nil, []sharedResultID{1}))
+	require.Empty(t, among([]sharedResultID{1}, nil))
+	require.Equal(t, []sharedResultID{5, 2, 5}, among([]sharedResultID{5, 9, 2, 5, 7}, []sharedResultID{2, 3, 5}),
+		"those of subset in ids stay in subset's order, as many times as subset has them")
+	require.Empty(t, among([]sharedResultID{4, 6}, []sharedResultID{1, 2, 3}))
+}
+
+// BenchmarkAmong keeps the held results of a work that it was asked about, as
+// its walk does under the egraph lock: half of the results held are among those
+// asked about. The time grows with the two lengths together. Looking each held
+// result up in the list asked about, as the walk once did, takes the product:
+// seconds at 200,000.
+func BenchmarkAmong(b *testing.B) {
+	for _, n := range []int{2_000, 200_000} {
+		b.Run("results="+strconv.Itoa(n), func(b *testing.B) {
+			ids := make([]sharedResultID, n)
+			held := make([]sharedResultID, n)
+			for i := range ids {
+				ids[i] = sharedResultID(i)
+				held[i] = sharedResultID(i + n/2)
+			}
+			b.ReportAllocs()
+			b.ResetTimer()
+			for range b.N {
+				if found := among(held, ids); len(found) != n/2 {
+					b.Fatalf("found %d, want %d", len(found), n/2)
+				}
+			}
+		})
+	}
+}
+
 const observedTestFileType = "ObservedTestFile"
 
 // observedTestFile holds the result it was taken from through an edge that is
