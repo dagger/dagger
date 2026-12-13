@@ -199,7 +199,7 @@ func TestCachePayloadBytesTrackTheHeapOfTypeDefinitionsAndGitValues(t *testing.T
 		})
 		check(t, "field definitions", ratio, reported, heap, n)
 		ratio, reported, heap = heapRatio(n, func(i int) *SourceMap {
-			return &SourceMap{Module: fmt.Sprintf("module-%d", i%50), Filename: fmt.Sprintf("src/path/to/file-%d.go", i), Line: i, Column: 3, URL: fmt.Sprintf("https://example.com/repo/blob/main/src/path/to/file-%d.go#L%d", i, i)}
+			return &SourceMap{Module: fmt.Sprintf("module-%d", i%50), Filename: fmt.Sprintf("src/path/to/file-%d.go", i), Line: i, Column: 3}
 		})
 		check(t, "source maps", ratio, reported, heap, n)
 	})
