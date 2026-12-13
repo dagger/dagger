@@ -74,8 +74,7 @@ func (fc *FuncCommand) rootFlagNames(cmd *cobra.Command) map[string]bool {
 }
 
 // hasUnknownRootFlag reports whether args carry a long flag the root command
-// will not accept, before the first function name. Dimensions cost a round
-// trip and expand every collection, so an ordinary call must not pay for them.
+// will not accept, before the first function name. An ordinary call can skip artifact discovery.
 func (fc *FuncCommand) hasUnknownRootFlag(cmd *cobra.Command, args []string) bool {
 	var known map[string]bool
 	for i := 0; i < len(args); i++ {
@@ -120,58 +119,51 @@ func (fc *FuncCommand) selectArtifactRoot(ctx context.Context, cmd *cobra.Comman
 	}
 
 	dag := fc.c.Dagger()
-	ws := core.NewQuery(dag).CurrentWorkspace()
-	all := ws.Artifacts()
 	// A flag this command does not define is usually a mistake, not a
 	// selection, so a workspace that cannot report dimensions must not turn
 	// that mistake into an artifact error: leave it to the regular parse,
 	// which names the flag.
+	id, err := core.NewQuery(dag).CurrentWorkspace().Artifacts().ID(ctx)
+	if err != nil {
+		return nil //nolint:nilerr // let the regular flag parser report the unknown flag
+	}
+	all := core.Ref[*core.Artifacts](core.NewQuery(dag), id)
 	dimensions, err := artifactDimensions(ctx, dag, all)
 	if err != nil {
 		return nil //nolint:nilerr // deliberate: an unselectable workspace leaves the flag to the regular parse
 	}
 	selectors := artifactSelectorDimensions(dimensions)
-	if len(selectors) == 0 {
-		return nil
-	}
 	registerArtifactDimensionHelp(cmd, dimensions, selectors)
 	if err := parseArtifactSelectorFlags(cmd, args); err != nil {
 		return err
 	}
-	if len(artifactKeyFlags(cmd)) == 0 {
-		// The unknown flag was not a selector. Leave it to the regular parse,
-		// which reports it against the command the user was actually naming.
+	keys := artifactKeyFlags(cmd)
+	candidates := artifactCallTypes(keys, selectors)
+	if len(candidates) == 0 {
 		return nil
 	}
-
-	paths, err := readArtifactListPaths(ctx, dag, all)
-	if err != nil {
-		return err
-	}
-	target := artifactSelectionType(artifactKeyFlags(cmd), dimensions, paths)
-	if target == "" {
-		// Only static dimensions were given (a module, say). Those narrow a
-		// listing; they do not name an item to call functions on.
-		return nil
-	}
-
-	// A type-keyed selector resolves through the shared artifact helpers, which
-	// ask the command which types it selects.
-	if cmd.Annotations == nil {
-		cmd.Annotations = map[string]string{}
-	}
-	cmd.Annotations[artifactCallTarget] = target
-
-	artifacts, err := commandArtifactsWithFlags(ctx, dag, ws, cmd, nil, false)
-	if err != nil {
-		return err
+	artifacts := filterArtifactAddress(all, &dagaddress.Address{Query: keys})
+	target := candidates[0]
+	if len(candidates) > 1 {
+		// Only the innermost receiver has all the selected collection dimensions.
+		types, err := readArtifactTypes(ctx, dag, artifacts.FilterTypes(candidates))
+		if err != nil {
+			return err
+		}
+		matches := artifactTypeNames(types)
+		for _, candidate := range candidates {
+			if slices.Contains(matches, candidate) {
+				target = candidate
+				break
+			}
+		}
 	}
 	// Selectors also match what hangs off the item, such as a check defined on
 	// it. The item named by the deepest selector is the one being called.
 	artifacts = artifacts.FilterTypes([]string{target})
 	// Count before evaluating: an ambiguous selection would otherwise run the
 	// module code behind every candidate just to report that it is ambiguous.
-	items, err := readListedArtifacts(ctx, dag, artifacts, artifactListOptions{})
+	items, err := readListedArtifacts(ctx, dag, artifacts, artifactListOptions{linksOnly: true})
 	if err != nil {
 		return err
 	}
@@ -218,29 +210,16 @@ func parseArtifactSelectorFlags(cmd *cobra.Command, args []string) error {
 	return cmd.ParseFlags(args)
 }
 
-// artifactSelectionType is the item type the selectors name: the one from the
-// deepest collection dimension, since a nested selector narrows the outer one.
-func artifactSelectionType(keys []dagaddress.Pair, dimensions artifact.Dimensions, paths []artifactListPath) string {
-	var selected artifact.Dimensions
+func artifactCallTypes(keys []dagaddress.Pair, dimensions artifact.Dimensions) []string {
+	var types []string
 	for _, key := range keys {
 		for _, dim := range dimensions {
-			if dim.Identifier == key.Dimension && dim.ItemType != "" && !slices.Contains(selected, dim) {
-				selected = append(selected, dim)
+			if dim.Identifier == key.Dimension && dim.ItemType != "" && !slices.Contains(types, dim.ItemType) {
+				types = append(types, dim.ItemType)
 			}
 		}
 	}
-	for _, dim := range selected {
-		for _, path := range paths {
-			if slices.Contains(path.Dimensions, "type:"+dim.ItemType) &&
-				!slices.ContainsFunc(selected, func(d *artifact.Dimension) bool { return !slices.Contains(path.Dimensions, d.Identifier) }) {
-				return dim.ItemType
-			}
-		}
-	}
-	if len(selected) > 0 {
-		return selected[0].ItemType
-	}
-	return ""
+	return types
 }
 
 func artifactSelectionError(target string, items []listedArtifact) error {

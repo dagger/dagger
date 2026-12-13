@@ -22,6 +22,7 @@ type ContainerWithEnvVariableOpts = core.ContainerWithEnvVariableOpts
 type ContainerWithExecOpts = core.ContainerWithExecOpts
 type ContainerWithExposedPortOpts = core.ContainerWithExposedPortOpts
 type Directory = core.Directory
+type DirectoryFilterOpts = core.DirectoryFilterOpts
 type DirectoryWithFileOpts = core.DirectoryWithFileOpts
 type File = core.File
 type ID = core.ID
@@ -35,6 +36,7 @@ const ReturnTypeAny = core.ReturnTypeAny
 type Secret = core.Secret
 type Service = core.Service
 type Workspace = core.Workspace
+type WorkspaceDirectoryOpts = core.WorkspaceDirectoryOpts
 
 // Client borrows a shared connection. Its API contains only the bound module.
 type Client struct{ *Query }

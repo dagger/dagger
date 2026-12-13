@@ -18,7 +18,7 @@ engineVersion = "v1.0.0-0"
 
 [[dependencies]]
   name = "go"
-  source = "github.com/dagger/go@v0.5.0"
+  source = "github.com/dagger/go@v0.7.0"
 
 [[dependencies]]
   name = "wolfi"

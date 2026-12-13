@@ -33,56 +33,56 @@ type Entrypoint implements ModuleEntrypoint {
         .withFunction(
           function("APIClient", typeDef.withObject("Changeset"))
             .withDescription("Regenerate the Rust SDK API client.")
-            .withSourceMap(sourceMap("main.go", 156, 1))
+            .withSourceMap(sourceMap("main.go", 158, 1))
             .withGenerator
         )
         .withFunction(
           function("Changes", typeDef.withObject("Changeset"))
-            .withSourceMap(sourceMap("main.go", 160, 1))
+            .withSourceMap(sourceMap("main.go", 162, 1))
         )
         .withFunction(
           function("DevContainer", typeDef.withObject("Container"))
             .withDescription("Return the Rust SDK workspace mounted in a dev container,\nand working directory set to the SDK source, with a client of a dev\nengine built from the workspace.")
-            .withSourceMap(sourceMap("main.go", 75, 1))
-            .withArg("runInstall", typeDef.withKind(TypeDefKind.BOOLEAN_KIND), description: "Install workspace dependencies and any tools required\nto develop the Rust SDK.", defaultValue: ("\"false\"" :: Dagger.JSON!), sourceMap: sourceMap("main.go", 79, 2))
+            .withSourceMap(sourceMap("main.go", 79, 1))
+            .withArg("runInstall", typeDef.withKind(TypeDefKind.BOOLEAN_KIND), description: "Install workspace dependencies and any tools required\nto develop the Rust SDK.", defaultValue: ("\"false\"" :: Dagger.JSON!), sourceMap: sourceMap("main.go", 83, 2))
         )
         .withFunction(
           function("Release", typeDef.withKind(TypeDefKind.VOID_KIND).withOptional(true))
             .withDescription("Release the Rust SDK")
-            .withSourceMap(sourceMap("main.go", 252, 1))
-            .withArg("sourceTag", typeDef.withKind(TypeDefKind.STRING_KIND), description: "Source git tag to release", sourceMap: sourceMap("main.go", 256, 2))
-            .withArg("cargoRegistryToken", typeDef.withObject("Secret"), sourceMap: sourceMap("main.go", 258, 2))
-            .withArg("cargoRegistryIndex", typeDef.withKind(TypeDefKind.STRING_KIND).withOptional(true), description: "Cargo registry index URL to publish to instead of crates.io.", sourceMap: sourceMap("main.go", 262, 2))
+            .withSourceMap(sourceMap("main.go", 254, 1))
+            .withArg("sourceTag", typeDef.withKind(TypeDefKind.STRING_KIND), description: "Source git tag to release", sourceMap: sourceMap("main.go", 258, 2))
+            .withArg("cargoRegistryToken", typeDef.withObject("Secret"), sourceMap: sourceMap("main.go", 260, 2))
+            .withArg("cargoRegistryIndex", typeDef.withKind(TypeDefKind.STRING_KIND).withOptional(true), description: "Cargo registry index URL to publish to instead of crates.io.", sourceMap: sourceMap("main.go", 264, 2))
         )
         .withFunction(
           function("ReleaseDryRun", typeDef.withKind(TypeDefKind.VOID_KIND).withOptional(true))
             .withDescription("Test the publishing process")
-            .withSourceMap(sourceMap("main.go", 184, 1))
+            .withSourceMap(sourceMap("main.go", 186, 1))
             .withCheck
-            .withArg("sourceTag", typeDef.withKind(TypeDefKind.STRING_KIND), description: "Source git tag to fake-release", defaultValue: ("\"HEAD\"" :: Dagger.JSON!), sourceMap: sourceMap("main.go", 189, 2))
+            .withArg("sourceTag", typeDef.withKind(TypeDefKind.STRING_KIND), description: "Source git tag to fake-release", defaultValue: ("\"HEAD\"" :: Dagger.JSON!), sourceMap: sourceMap("main.go", 191, 2))
         )
         .withFunction(
           function("Source", typeDef.withObject("Directory"))
             .withDescription("Source returns the source directory for the Rust SDK.")
-            .withSourceMap(sourceMap("main.go", 130, 1))
+            .withSourceMap(sourceMap("main.go", 132, 1))
         )
         .withFunction(
           function("Test", typeDef.withKind(TypeDefKind.VOID_KIND).withOptional(true))
             .withDescription("Check the Rust SDK's formatting, then test it. cargo test compiles every\ntarget cargo check would.")
-            .withSourceMap(sourceMap("main.go", 137, 1))
+            .withSourceMap(sourceMap("main.go", 139, 1))
             .withCheck
         )
         .withFunction(
           function("WithGeneratedClient", typeDef.withObject("RustClientDev"))
-            .withSourceMap(sourceMap("main.go", 164, 1))
+            .withSourceMap(sourceMap("main.go", 166, 1))
         )
         .withField("BaseContainer", typeDef.withObject("Container"), description: "Rust container to develop the Rust SDK, without a Dagger engine", sourceMap: sourceMap("main.go", 37, 2))
         .withConstructor(
           function("", typeDef.withObject("RustClientDev"))
-            .withSourceMap(sourceMap("main.go", 42, 1))
-            .withArg("workspace", typeDef.withObject("Workspace"), description: "A directory with all the files needed to develop the SDK", sourceMap: sourceMap("main.go", 44, 2))
-            .withArg("sourcePath", typeDef.withKind(TypeDefKind.STRING_KIND), description: "The path of the SDK source in the workspace", defaultValue: ("\"sdk/rust\"" :: Dagger.JSON!), sourceMap: sourceMap("main.go", 47, 2))
-            .withArg("clientDockerConfig", typeDef.withObject("Secret").withOptional(true), description: "A docker config file with credentials to install on clients.", sourceMap: sourceMap("main.go", 50, 2))
+            .withSourceMap(sourceMap("main.go", 44, 1))
+            .withArg("workspace", typeDef.withObject("Workspace"), description: "A directory with all the files needed to develop the SDK", sourceMap: sourceMap("main.go", 46, 2))
+            .withArg("sourcePath", typeDef.withKind(TypeDefKind.STRING_KIND), description: "The path of the SDK source in the workspace", defaultValue: ("\"sdk/rust\"" :: Dagger.JSON!), sourceMap: sourceMap("main.go", 49, 2))
+            .withArg("clientDockerConfig", typeDef.withObject("Secret").withOptional(true), description: "A docker config file with credentials to install on clients.", sourceMap: sourceMap("main.go", 52, 2))
         )
     ]
   }

@@ -1119,21 +1119,9 @@ pub struct Artifact {
 }
 #[derive(Builder, Debug, PartialEq)]
 pub struct ArtifactUriOpts {
-    /// Prefix the workspace's Git address and commit: dag://<workspace>@<commit>:<path>. Fails if the artifact has no workspace, or its workspace has no Git address.
+    /// Include the workspace Git address and commit.
     #[builder(setter(into, strip_option), default)]
     pub absolute: Option<bool>,
-    /// Include the dimension keys as a query. Without them, the address is a path selector.
-    #[builder(setter(into, strip_option), default)]
-    pub dimension_keys: Option<bool>,
-    /// Include the artifact type in the scheme: dag+container://.
-    #[builder(setter(into, strip_option), default)]
-    pub type_assertion: Option<bool>,
-}
-#[derive(Builder, Debug, PartialEq)]
-pub struct ArtifactDimensionKeysOpts {
-    /// Return all artifact coordinates, including constant dimensions.
-    #[builder(setter(into, strip_option), default)]
-    pub all: Option<bool>,
 }
 impl IntoID<Id> for Artifact {
     fn into_id(
@@ -1162,6 +1150,11 @@ impl Artifact {
     /// A unique identifier for this Artifact.
     pub async fn id(&self) -> Result<Id, DaggerError> {
         let query = self.selection.select("id");
+        query.execute(self.graphql_client.clone()).await
+    }
+    /// The GraphQL type name of the artifact value.
+    pub async fn type_name(&self) -> Result<String, DaggerError> {
+        let query = self.selection.select("typeName");
         query.execute(self.graphql_client.clone()).await
     }
     /// A module load failure, or an empty string if discovery succeeded.
@@ -1206,7 +1199,7 @@ impl Artifact {
             graphql_client: self.graphql_client.clone(),
         }))
     }
-    /// The artifact's DAG address, such as dag://engine-dev/playground.
+    /// The DAG address of this matrix row, such as dag://#GolangTest.test&golang-test=TestFoo.
     ///
     /// # Arguments
     ///
@@ -1215,7 +1208,7 @@ impl Artifact {
         let query = self.selection.select("uri");
         query.execute(self.graphql_client.clone()).await
     }
-    /// The artifact's DAG address, such as dag://engine-dev/playground.
+    /// The DAG address of this matrix row, such as dag://#GolangTest.test&golang-test=TestFoo.
     ///
     /// # Arguments
     ///
@@ -1224,12 +1217,6 @@ impl Artifact {
         let mut query = self.selection.select("uri");
         if let Some(absolute) = opts.absolute {
             query = query.arg("absolute", absolute);
-        }
-        if let Some(dimension_keys) = opts.dimension_keys {
-            query = query.arg("dimensionKeys", dimension_keys);
-        }
-        if let Some(type_assertion) = opts.type_assertion {
-            query = query.arg("typeAssertion", type_assertion);
         }
         query.execute(self.graphql_client.clone()).await
     }
@@ -1243,40 +1230,9 @@ impl Artifact {
         let query = self.selection.select("path");
         query.execute(self.graphql_client.clone()).await
     }
-    /// The artifact coordinates in its source selection's visible dimensions. Without a source selection, return all coordinates.
-    ///
-    /// # Arguments
-    ///
-    /// * `opt` - optional argument, see inner type for documentation, use <func>_opts to use
+    /// The keys that select this row in its matrix.
     pub async fn dimension_keys(&self) -> Result<Vec<ArtifactDimensionKey>, DaggerError> {
         let query = self.selection.select("dimensionKeys");
-        let query = query.select("id");
-        let ids: Vec<Id> = query.execute(self.graphql_client.clone()).await?;
-        Ok(ids
-            .into_iter()
-            .map(|id| ArtifactDimensionKey {
-                proc: self.proc.clone(),
-                selection: crate::querybuilder::query()
-                    .select("node")
-                    .arg("id", &id.0)
-                    .inline_fragment("ArtifactDimensionKey"),
-                graphql_client: self.graphql_client.clone(),
-            })
-            .collect())
-    }
-    /// The artifact coordinates in its source selection's visible dimensions. Without a source selection, return all coordinates.
-    ///
-    /// # Arguments
-    ///
-    /// * `opt` - optional argument, see inner type for documentation, use <func>_opts to use
-    pub async fn dimension_keys_opts(
-        &self,
-        opts: ArtifactDimensionKeysOpts,
-    ) -> Result<Vec<ArtifactDimensionKey>, DaggerError> {
-        let mut query = self.selection.select("dimensionKeys");
-        if let Some(all) = opts.all {
-            query = query.arg("all", all);
-        }
         let query = query.select("id");
         let ids: Vec<Id> = query.execute(self.graphql_client.clone()).await?;
         Ok(ids
@@ -1363,7 +1319,7 @@ impl ArtifactDimension {
         let query = self.selection.select("collectionType");
         query.execute(self.graphql_client.clone()).await
     }
-    /// Collection schema type name, module, name, or a legacy selector identifier.
+    /// The identifier of this matrix dimension.
     pub async fn identifier(&self) -> Result<String, DaggerError> {
         let query = self.selection.select("identifier");
         query.execute(self.graphql_client.clone()).await
@@ -1455,21 +1411,21 @@ impl Node for ArtifactDimensionKey {
     }
 }
 #[derive(Clone)]
-pub struct ArtifactPath {
+pub struct ArtifactMatrix {
     pub proc: Option<Arc<DaggerSessionProc>>,
     pub selection: Selection,
     pub graphql_client: DynGraphQLClient,
 }
-impl IntoID<Id> for ArtifactPath {
+impl IntoID<Id> for ArtifactMatrix {
     fn into_id(
         self,
     ) -> std::pin::Pin<Box<dyn core::future::Future<Output = Result<Id, DaggerError>> + Send>> {
         Box::pin(async move { self.id().await })
     }
 }
-impl Loadable for ArtifactPath {
+impl Loadable for ArtifactMatrix {
     fn graphql_type() -> &'static str {
-        "ArtifactPath"
+        "ArtifactMatrix"
     }
     fn from_query(
         proc: Option<Arc<DaggerSessionProc>>,
@@ -1483,39 +1439,34 @@ impl Loadable for ArtifactPath {
         }
     }
 }
-impl ArtifactPath {
-    /// A unique identifier for this ArtifactPath.
+impl ArtifactMatrix {
+    /// A unique identifier for this ArtifactMatrix.
     pub async fn id(&self) -> Result<Id, DaggerError> {
         let query = self.selection.select("id");
         query.execute(self.graphql_client.clone()).await
     }
-    /// The installed module name.
-    pub async fn module_name(&self) -> Result<String, DaggerError> {
-        let query = self.selection.select("moduleName");
+    /// The exact number of selected artifacts in this matrix. Resolves collection keys.
+    pub async fn count(&self) -> Result<isize, DaggerError> {
+        let query = self.selection.select("count");
         query.execute(self.graphql_client.clone()).await
     }
-    /// The DAG address of this path, without dimension keys.
-    pub async fn uri(&self) -> Result<String, DaggerError> {
-        let query = self.selection.select("uri");
+    /// The full matrix name.
+    pub async fn name(&self) -> Result<String, DaggerError> {
+        let query = self.selection.select("name");
         query.execute(self.graphql_client.clone()).await
     }
-    /// The description of the field at this path.
+    /// The shared description of the selected schema fields, or an empty string if their descriptions differ.
     pub async fn description(&self) -> Result<String, DaggerError> {
         let query = self.selection.select("description");
         query.execute(self.graphql_client.clone()).await
     }
-    /// A module load failure for this path, or an empty string.
-    pub async fn load_error(&self) -> Result<String, DaggerError> {
-        let query = self.selection.select("loadError");
-        query.execute(self.graphql_client.clone()).await
-    }
-    /// The dimension identifiers required by this path.
+    /// The sorted dimension identifiers for this matrix, including dimensions of empty collections.
     pub async fn dimensions(&self) -> Result<Vec<String>, DaggerError> {
         let query = self.selection.select("dimensions");
         query.execute(self.graphql_client.clone()).await
     }
 }
-impl Node for ArtifactPath {
+impl Node for ArtifactMatrix {
     fn id(&self) -> impl core::future::Future<Output = Result<Id, DaggerError>> + Send {
         let query = self.selection.select("id");
         let graphql_client = self.graphql_client.clone();
@@ -1527,18 +1478,6 @@ pub struct Artifacts {
     pub proc: Option<Arc<DaggerSessionProc>>,
     pub selection: Selection,
     pub graphql_client: DynGraphQLClient,
-}
-#[derive(Builder, Debug, PartialEq)]
-pub struct ArtifactsPathDefinitionsOpts<'a> {
-    /// Prefix each address with the workspace's Git address and commit.
-    #[builder(setter(into, strip_option), default)]
-    pub absolute: Option<bool>,
-    /// Project paths to the items of this collection dimension. Preserve parent dimensions and remove descendant dimensions.
-    #[builder(setter(into, strip_option), default)]
-    pub dimension: Option<&'a str>,
-    /// Include the artifact type in each address scheme.
-    #[builder(setter(into, strip_option), default)]
-    pub type_assertion: Option<bool>,
 }
 #[derive(Builder, Debug, PartialEq)]
 pub struct ArtifactsFilterDirectivesOpts {
@@ -1572,7 +1511,7 @@ pub struct ArtifactsFilterDimensionsOpts {
 }
 #[derive(Builder, Debug, PartialEq)]
 pub struct ArtifactsDimensionsOpts {
-    /// List all workspace schema dimensions without runtime discovery.
+    /// Include dimensions of selected matrices with no rows.
     #[builder(setter(into, strip_option), default)]
     pub all: Option<bool>,
 }
@@ -1686,60 +1625,6 @@ impl Artifacts {
                     .select("node")
                     .arg("id", &id.0)
                     .inline_fragment("Service"),
-                graphql_client: self.graphql_client.clone(),
-            })
-            .collect())
-    }
-    /// List selected schema paths, including empty collections. Does not read runtime values. Applies type keys and collection presence; collection key values require items.
-    ///
-    /// # Arguments
-    ///
-    /// * `opt` - optional argument, see inner type for documentation, use <func>_opts to use
-    pub async fn path_definitions(&self) -> Result<Vec<ArtifactPath>, DaggerError> {
-        let query = self.selection.select("pathDefinitions");
-        let query = query.select("id");
-        let ids: Vec<Id> = query.execute(self.graphql_client.clone()).await?;
-        Ok(ids
-            .into_iter()
-            .map(|id| ArtifactPath {
-                proc: self.proc.clone(),
-                selection: crate::querybuilder::query()
-                    .select("node")
-                    .arg("id", &id.0)
-                    .inline_fragment("ArtifactPath"),
-                graphql_client: self.graphql_client.clone(),
-            })
-            .collect())
-    }
-    /// List selected schema paths, including empty collections. Does not read runtime values. Applies type keys and collection presence; collection key values require items.
-    ///
-    /// # Arguments
-    ///
-    /// * `opt` - optional argument, see inner type for documentation, use <func>_opts to use
-    pub async fn path_definitions_opts<'a>(
-        &self,
-        opts: ArtifactsPathDefinitionsOpts<'a>,
-    ) -> Result<Vec<ArtifactPath>, DaggerError> {
-        let mut query = self.selection.select("pathDefinitions");
-        if let Some(absolute) = opts.absolute {
-            query = query.arg("absolute", absolute);
-        }
-        if let Some(type_assertion) = opts.type_assertion {
-            query = query.arg("typeAssertion", type_assertion);
-        }
-        if let Some(dimension) = opts.dimension {
-            query = query.arg("dimension", dimension);
-        }
-        let query = query.select("id");
-        let ids: Vec<Id> = query.execute(self.graphql_client.clone()).await?;
-        Ok(ids
-            .into_iter()
-            .map(|id| ArtifactPath {
-                proc: self.proc.clone(),
-                selection: crate::querybuilder::query()
-                    .select("node")
-                    .arg("id", &id.0)
-                    .inline_fragment("ArtifactPath"),
                 graphql_client: self.graphql_client.clone(),
             })
             .collect())
@@ -2069,13 +1954,11 @@ impl Artifacts {
             graphql_client: self.graphql_client.clone(),
         }
     }
-    /// Apply a DAG address as one filter: the chain of path, type, and dimension-key filters it encodes.
-    /// The scheme is optional. The path may be a pattern; an empty path selects all artifacts.
-    /// A module that failed to load keeps its load failure when the module could hold what the address selects, as with every filter (see Artifacts).
+    /// Select artifacts by matrix, field path, type, and dimension keys.
     ///
     /// # Arguments
     ///
-    /// * `uri` - A DAG address: [dag[+<type>]://][<path>][?<dimension>=<key>&...]
+    /// * `uri` - A matrix link or a path selector.
     pub fn filter_uri(&self, uri: impl Into<String>) -> Artifacts {
         let mut query = self.selection.select("filterUri");
         query = query.arg("uri", uri.into());
@@ -2085,7 +1968,7 @@ impl Artifacts {
             graphql_client: self.graphql_client.clone(),
         }
     }
-    /// List dimensions whose cells differ across selected rows. Missing cells differ from present keys.
+    /// List the dimensions of the selected matrix rows.
     ///
     /// # Arguments
     ///
@@ -2094,7 +1977,7 @@ impl Artifacts {
         let query = self.selection.select("dimensions");
         query.execute(self.graphql_client.clone()).await
     }
-    /// List dimensions whose cells differ across selected rows. Missing cells differ from present keys.
+    /// List the dimensions of the selected matrix rows.
     ///
     /// # Arguments
     ///
@@ -2118,23 +2001,19 @@ impl Artifacts {
         query = query.arg("dimension", dimension.into());
         query.execute(self.graphql_client.clone()).await
     }
-    /// List collection items represented in this selection. Retain the source selection's visible dimensions without evaluating item values.
-    pub async fn dimension_items(
-        &self,
-        dimension: impl Into<String>,
-    ) -> Result<Vec<Artifact>, DaggerError> {
-        let mut query = self.selection.select("dimensionItems");
-        query = query.arg("dimension", dimension.into());
+    /// List matrices from the selected schema, including empty collections, without resolving collection keys. Module load failures have no matrix.
+    pub async fn matrices(&self) -> Result<Vec<ArtifactMatrix>, DaggerError> {
+        let query = self.selection.select("matrices");
         let query = query.select("id");
         let ids: Vec<Id> = query.execute(self.graphql_client.clone()).await?;
         Ok(ids
             .into_iter()
-            .map(|id| Artifact {
+            .map(|id| ArtifactMatrix {
                 proc: self.proc.clone(),
                 selection: crate::querybuilder::query()
                     .select("node")
                     .arg("id", &id.0)
-                    .inline_fragment("Artifact"),
+                    .inline_fragment("ArtifactMatrix"),
                 graphql_client: self.graphql_client.clone(),
             })
             .collect())
@@ -13020,7 +12899,7 @@ pub struct Llm {
 }
 #[derive(Builder, Debug, PartialEq)]
 pub struct LlmArtifactsOpts<'a> {
-    /// Only include artifacts matching these path patterns, as with Workspace.artifacts. A path selects that path and its children.
+    /// Include whole matrix addresses or path patterns, as with Workspace.artifacts.
     #[builder(setter(into, strip_option), default)]
     pub include: Option<Vec<&'a str>>,
 }
@@ -19313,7 +19192,7 @@ pub struct WorkspaceConfigReadOpts<'a> {
 }
 #[derive(Builder, Debug, PartialEq)]
 pub struct WorkspaceArtifactsOpts<'a> {
-    /// Only include artifacts matching these path patterns, as with checks and services. A path selects that path and its children.
+    /// Include whole matrix addresses or path patterns. A path selects itself and its children.
     #[builder(setter(into, strip_option), default)]
     pub include: Option<Vec<&'a str>>,
 }

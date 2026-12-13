@@ -543,9 +543,11 @@ func (t *ModuleObjectType) CollectContent(ctx context.Context, value dagql.AnyRe
 		fieldTypeDef, ok := t.typeDef.FieldByOriginalName(k)
 		if !ok {
 			// this is a private field; do best-effort collection, because we don't
-			// have type hints for these, but the user may still store IDs in them
+			// have type hints for these, but the user may still store IDs in them,
+			// of the module's own objects among them: those are collected by
+			// their fields, as a public field of their type is.
 			if err := content.CollectKeyed(k, func() error {
-				return content.CollectUnknown(ctx, v)
+				return content.collectUnknown(ctx, v, t.mod)
 			}); err != nil {
 				return err
 			}

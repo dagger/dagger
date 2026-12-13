@@ -68,27 +68,6 @@ class Artifacts extends Client\AbstractObject implements Client\IdAble, Node
     }
 
     /**
-     * List selected schema paths, including empty collections. Does not read runtime values. Applies type keys and collection presence; collection key values require items.
-     */
-    public function pathDefinitions(
-        ?bool $absolute = false,
-        ?bool $typeAssertion = false,
-        ?string $dimension = null,
-    ): array {
-        $leafQueryBuilder = new \Dagger\Client\QueryBuilder('pathDefinitions');
-        if (null !== $absolute) {
-        $leafQueryBuilder->setArgument('absolute', $absolute);
-        }
-        if (null !== $typeAssertion) {
-        $leafQueryBuilder->setArgument('typeAssertion', $typeAssertion);
-        }
-        if (null !== $dimension) {
-        $leafQueryBuilder->setArgument('dimension', $dimension);
-        }
-        return (array)$this->queryLeaf($leafQueryBuilder, 'pathDefinitions');
-    }
-
-    /**
      * List dimensions on the selected schema paths, including empty collections. Does not read runtime values.
      */
     public function dimensionDefinitions(): array
@@ -222,11 +201,7 @@ class Artifacts extends Client\AbstractObject implements Client\IdAble, Node
     }
 
     /**
-     * Apply a DAG address as one filter: the chain of path, type, and dimension-key filters it encodes.
-     *
-     * The scheme is optional. The path may be a pattern; an empty path selects all artifacts.
-     *
-     * A module that failed to load keeps its load failure when the module could hold what the address selects, as with every filter (see Artifacts).
+     * Select artifacts by matrix, field path, type, and dimension keys.
      */
     public function filterUri(string $uri): Artifacts
     {
@@ -236,7 +211,7 @@ class Artifacts extends Client\AbstractObject implements Client\IdAble, Node
     }
 
     /**
-     * List dimensions whose cells differ across selected rows. Missing cells differ from present keys.
+     * List the dimensions of the selected matrix rows.
      */
     public function dimensions(?bool $all = false): array
     {
@@ -258,13 +233,12 @@ class Artifacts extends Client\AbstractObject implements Client\IdAble, Node
     }
 
     /**
-     * List collection items represented in this selection. Retain the source selection's visible dimensions without evaluating item values.
+     * List matrices from the selected schema, including empty collections, without resolving collection keys. Module load failures have no matrix.
      */
-    public function dimensionItems(string $dimension): array
+    public function matrices(): array
     {
-        $leafQueryBuilder = new \Dagger\Client\QueryBuilder('dimensionItems');
-        $leafQueryBuilder->setArgument('dimension', $dimension);
-        return (array)$this->queryLeaf($leafQueryBuilder, 'dimensionItems');
+        $leafQueryBuilder = new \Dagger\Client\QueryBuilder('matrices');
+        return (array)$this->queryLeaf($leafQueryBuilder, 'matrices');
     }
 
     /**

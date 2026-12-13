@@ -129,7 +129,7 @@ func (MCPSuite) TestFailureIncludesDiagnosticLogs(ctx context.Context, t *testct
 	require.True(t, res.IsError)
 	text := toolResultText(t, res)
 	t.Logf("MCP failure result:\n%s", text)
-	require.Contains(t, text, "unresolved type: IntentionallyUndefinedType")
+	require.Contains(t, text, `type "IntentionallyUndefinedType" not found`)
 	require.Contains(t, text, "[traceparent:")
 	require.NotContains(t, text, "== DIAGNOSTIC LOGS ==")
 	require.Contains(t, text, "main.dang:2:10")

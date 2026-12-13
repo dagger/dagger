@@ -23,6 +23,15 @@ class Artifact extends Client\AbstractObject implements Client\IdAble, Node
     }
 
     /**
+     * The GraphQL type name of the artifact value.
+     */
+    public function typeName(): string
+    {
+        $leafQueryBuilder = new \Dagger\Client\QueryBuilder('typeName');
+        return (string)$this->queryLeaf($leafQueryBuilder, 'typeName');
+    }
+
+    /**
      * A module load failure, or an empty string if discovery succeeded.
      */
     public function loadError(): string
@@ -64,19 +73,13 @@ class Artifact extends Client\AbstractObject implements Client\IdAble, Node
     }
 
     /**
-     * The artifact's DAG address, such as dag://engine-dev/playground.
+     * The DAG address of this matrix row, such as dag://#GolangTest.test&golang-test=TestFoo.
      */
-    public function uri(?bool $absolute = false, ?bool $dimensionKeys = true, ?bool $typeAssertion = false): string
+    public function uri(?bool $absolute = false): string
     {
         $leafQueryBuilder = new \Dagger\Client\QueryBuilder('uri');
         if (null !== $absolute) {
         $leafQueryBuilder->setArgument('absolute', $absolute);
-        }
-        if (null !== $dimensionKeys) {
-        $leafQueryBuilder->setArgument('dimensionKeys', $dimensionKeys);
-        }
-        if (null !== $typeAssertion) {
-        $leafQueryBuilder->setArgument('typeAssertion', $typeAssertion);
         }
         return (string)$this->queryLeaf($leafQueryBuilder, 'uri');
     }
@@ -100,14 +103,11 @@ class Artifact extends Client\AbstractObject implements Client\IdAble, Node
     }
 
     /**
-     * The artifact coordinates in its source selection's visible dimensions. Without a source selection, return all coordinates.
+     * The keys that select this row in its matrix.
      */
-    public function dimensionKeys(?bool $all = false): array
+    public function dimensionKeys(): array
     {
         $leafQueryBuilder = new \Dagger\Client\QueryBuilder('dimensionKeys');
-        if (true === $all) {
-        $leafQueryBuilder->setArgument('all', $all);
-        }
         return (array)$this->queryLeaf($leafQueryBuilder, 'dimensionKeys');
     }
 

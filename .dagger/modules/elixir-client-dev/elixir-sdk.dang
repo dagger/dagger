@@ -1,28 +1,62 @@
 pub description = "Develop the Dagger Elixir SDK (experimental)"
 
 type ElixirClientDev {
-  pub baseImage: String! = "elixir:1.19.5-otp-28-alpine@sha256:1747b3595b6742d2273d18608203457d5b925000cd38aca40c76e23c64d44def"
+  pub baseImage: String!
 
   pub workspaceDir: Directory!
-    @defaultPath(path: "/")
-    @ignorePatterns(patterns: [
-      "*",
-      "!sdk/elixir",
-    ])
 
-  pub sourcePath: String! = "sdk/elixir"
+  pub sourcePath: String!
+
+  new(
+    workspaceDir: Directory!
+      @defaultPath(path: "/")
+      @ignorePatterns(patterns: [
+        "*",
+        "!sdk/elixir",
+      ]),
+    baseImage: String! = "elixir:1.19.5-otp-28-alpine@sha256:1747b3595b6742d2273d18608203457d5b925000cd38aca40c76e23c64d44def",
+    sourcePath: String! = "sdk/elixir",
+  ) {
+    self.workspaceDir = workspaceDir
+    self.baseImage = baseImage
+    self.sourcePath = sourcePath
+    self
+  }
 
   """
-  Workspace
+  The checks and generators that run a dev engine built from the workspace.
+  They are on an object of their own, so that only they are different checks
+  after the engine changes.
   """
-  let ws: Workspace!
+  pub engine(
+    """
+    Workspace the dev engine is built from
+    """
+    ws: Workspace!,
+  ): EngineChecks! {
+    EngineChecks(sdk: self, ws: ws)
+  }
 
   pub source: Directory! {
     workspaceDir.directory(sourcePath)
   }
 
-  pub devContainer: Container! {
-    daggerEngine(ws: self.ws)
+  """
+  The SDK's dev container, with a client of a dev engine built from the
+  workspace
+  """
+  pub devContainer(
+    """
+    Workspace the dev engine is built from
+    """
+    ws: Workspace!,
+  ): Container! {
+    devContainerFor(engineDev(ws: ws))
+  }
+
+  # devContainer, with a client of dev's engine.
+  let devContainerFor(dev: EngineDev!): Container! {
+    dev
       .installClient(
         withBase(source),
       )
@@ -40,57 +74,34 @@ type ElixirClientDev {
   }
 
   """
-  Regenerate the Elixir SDK API
+  The code generator, on an object of its own that holds only its project, so
+  that a change to the rest of the SDK isn't a different check of it.
   """
-  pub clientLibrary: Changeset! @generate {
-    # Make sure everything is relative to git root
-    let before = directory
-      .withDirectory(sourcePath, source)
-
-    # Generating needs no engine: the introspection JSON is computed without one.
-    let gen = withCodegen(withBase(source))
-      .withMountedFile("/schema.json", engineSchema(ws: self.ws).introspectionJson)
-      .withExec(["mix", "dagger.codegen", "generate", "--introspection", "/schema.json", "--outdir", "gen"])
-      .withExec(["mix", "format", "gen/*.ex"])
-      .directory("gen")
-
-    let layer = directory
-      .withDirectory(sourcePath + "/lib/dagger/gen", gen)
-
-    let after = before.withDirectory("", layer)
-
-    after.changes(before)
-  }
-
-  """
-  Run the SDK tests
-  """
-  pub sdkTest: Void @check {
-    devContainer
-      .withoutFile("dagger.json")
-      .withExec(["mix", "test"])
-      .sync
-
-    null
-  }
-
-  """
-  Run dagger_codegen tests
-  """
-  pub codegenTest: Void @check {
-    withCodegen(withBase(source))
-      .withEnvVariable("CI", "true")
-      .withExec(["mix", "test"])
-      .sync
-
-    null
+  pub codegen(
+    """
+    The workspace the SDK is in. The object holds of it the code generator's
+    project.
+    """
+    ws: Workspace!,
+  ): Codegen! {
+    Codegen(
+      # With a filter, the engine identifies the directory by its content; a
+      # read of a path alone is identified with the whole workspace.
+      source: ws.directory("/sdk/elixir/dagger_codegen", include: ["**"]),
+      baseImage: baseImage,
+    )
   }
 
   """
   Update codegen test snapshots (auto-accept Mneme changes)
   """
-  pub updateCodegenTests: Changeset! {
-    let ctr = withCodegen(devContainer)
+  pub updateCodegenTests(
+    """
+    Workspace the dev engine is built from
+    """
+    ws: Workspace!,
+  ): Changeset! {
+    let ctr = withCodegen(devContainer(ws: ws))
     let before = ctr.directory("/").filter(include: ["sdk/elixir/**"])
     ctr
       .withEnvVariable("MNEME_ACCEPT", "1")
@@ -165,7 +176,12 @@ type ElixirClientDev {
   """
   Sync Elixir image to keep both dev and runtime modules consistent
   """
-  pub syncImage: File! {
+  pub syncImage(
+    """
+    Workspace the dev engine is built from
+    """
+    ws: Workspace!,
+  ): File! {
     let path = "runtime/main.go"
     let runtimeMainGo = withBase(source)
       .file(path)
@@ -176,7 +192,7 @@ type ElixirClientDev {
       "elixirImage = \"" + baseImage + "\"\n",
     ).contents
 
-    devContainer
+    devContainer(ws: ws)
       .from("golang:1.23-alpine")
       .withNewFile(path, newRuntimeMainGo)
       .withExec(["go", "fmt", path])
@@ -217,5 +233,91 @@ type ElixirClientDev {
 
   let versionFromTag(tag: String!): String! {
     tag.trimPrefix(sourcePath.trimRight("/") + "/")
+  }
+}
+
+"""
+The Elixir SDK's checks and generators that run a dev engine
+"""
+type EngineChecks {
+  let sdk: ElixirClientDev!
+
+  """
+  The dev engine of the workspace
+  """
+  let dev: EngineDev!
+
+  """
+  The API schema of the workspace's engine source
+  """
+  let apiSchema: EngineSchema!
+
+  new(sdk: ElixirClientDev!, ws: Workspace!) {
+    self.sdk = sdk
+    self.dev = engineDev(ws: ws)
+    self.apiSchema = engineSchema(ws: ws)
+    self
+  }
+
+  """
+  Regenerate the Elixir SDK API
+  """
+  pub clientLibrary: Changeset! @generate {
+    # Make sure everything is relative to git root
+    let before = directory
+      .withDirectory(sdk.sourcePath, sdk.source)
+
+    # Generating needs no engine: the introspection JSON is computed without one.
+    let gen = sdk.withCodegen(sdk.withBase(sdk.source))
+      .withMountedFile("/schema.json", apiSchema.introspectionJson)
+      .withExec(["mix", "dagger.codegen", "generate", "--introspection", "/schema.json", "--outdir", "gen"])
+      .withExec(["mix", "format", "gen/*.ex"])
+      .directory("gen")
+
+    let layer = directory
+      .withDirectory(sdk.sourcePath + "/lib/dagger/gen", gen)
+
+    let after = before.withDirectory("", layer)
+
+    after.changes(before)
+  }
+
+  """
+  Run the SDK tests
+  """
+  pub sdkTest: Void @check {
+    sdk.devContainerFor(dev)
+      .withoutFile("dagger.json")
+      .withExec(["mix", "test"])
+      .sync
+
+    null
+  }
+}
+
+"""
+The Elixir SDK's code generator, dagger_codegen
+"""
+type Codegen {
+  let source: Directory!
+
+  let baseImage: String!
+
+  """
+  Run dagger_codegen tests
+  """
+  pub test: Void @check {
+    container
+      .from(baseImage)
+      .withWorkdir("/sdk/elixir/dagger_codegen")
+      .withDirectory(".", source)
+      .withExec(["mix", "local.hex", "--force"])
+      .withExec(["mix", "local.rebar", "--force"])
+      .withExec(["mix", "deps.get"])
+      .withEnvVariable("CI", "true")
+      .withExec(["mix", "test"])
+      .sync
+
+    null
   }
 }

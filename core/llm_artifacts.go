@@ -37,6 +37,13 @@ import (
 // pattern selects a path and its children, and only the workspace modules it
 // names are loaded. nil selects everything.
 func (m *MCP) Artifacts(ctx context.Context, srv *dagql.Server, include []string) (*Artifacts, error) {
+	paths, matrices, err := ArtifactIncludes(include)
+	if err != nil {
+		return nil, err
+	}
+	if len(matrices) > 0 {
+		include = nil
+	}
 	bound, shadowed, fresh, err := m.boundScopeArtifacts(ctx, srv)
 	if err != nil {
 		return nil, err
@@ -55,7 +62,11 @@ func (m *MCP) Artifacts(ctx context.Context, srv *dagql.Server, include []string
 	for _, entry := range bound {
 		entry.ContextWorkspace = ws
 	}
-	return mergeScopeArtifacts(ctx, bound, shadowed, fresh, workspace, include)
+	scope, err := mergeScopeArtifacts(ctx, bound, shadowed, fresh, workspace, include)
+	if err != nil || len(matrices) == 0 {
+		return scope, err
+	}
+	return scope.IncludeMatrices(paths, matrices)
 }
 
 // mergeScopeArtifacts combines the bound and workspace parts of a scope. A
@@ -98,18 +109,24 @@ func mergeScopeArtifacts(ctx context.Context, bound []*Artifact, shadowed, fresh
 			return nil, err
 		}
 		if match {
-			result.Entries = append(result.Entries, entry)
+			result.Entries = append(result.Entries, entry.Clone())
 		}
 	}
 	for _, entry := range workspace.Entries {
 		if name := ArtifactTypeName(entry.ModuleName); !shadowed[name] || yields[name] {
-			result.Entries = append(result.Entries, entry)
+			result.Entries = append(result.Entries, entry.Clone())
 		}
 	}
 	for _, root := range workspace.CollectionRoots {
 		if name := ArtifactTypeName(root.ModuleName); !shadowed[name] || yields[name] {
 			result.CollectionRoots = append(result.CollectionRoots, root.Clone())
 		}
+	}
+	if len(bound) > 0 && len(workspace.AllPaths) > 0 {
+		kept := func(p artifact.Path) bool { name := ArtifactTypeName(p.Module); return !shadowed[name] || yields[name] }
+		wsPaths := slices.DeleteFunc(slices.Clone(workspace.AllPaths), func(p artifact.Path) bool { return !kept(p) })
+		boundPaths := slices.DeleteFunc(slices.Clone(boundSchema.AllPaths), func(p artifact.Path) bool { return yields[ArtifactTypeName(p.Module)] })
+		setMatrixShapes(artifact.UnionPaths(wsPaths, boundPaths), slices.Concat(result.Entries, result.CollectionRoots))
 	}
 	result.SetCollectionRoots(result.CollectionRoots)
 	slices.SortStableFunc(result.Entries, func(a, b *Artifact) int { return slices.Compare(a.Path, b.Path) })
@@ -493,7 +510,7 @@ func requireScopeMatch(ctx context.Context, selection *Artifacts, addr *dagaddre
 	}
 	lines := make([]string, 0, len(selection.Entries))
 	for _, artifact := range selection.Entries {
-		uri, err := artifact.URI(ArtifactURIOpts{DimensionKeys: true})
+		uri, err := artifact.URI(false)
 		if err != nil {
 			return err
 		}
@@ -531,14 +548,14 @@ func (m *MCP) resolveScopeObject(ctx context.Context, srv *dagql.Server, parsed 
 		return nil, fmt.Errorf("resolve %q: %w", addr, err)
 	}
 	artifact := one.Self()
-	if err := artifact.AssertType(parsed.Types); err != nil {
+	if err := artifact.AssertType(ctx, parsed.Types); err != nil {
 		return nil, fmt.Errorf("resolve %q: %w", addr, err)
 	}
 	if artifact.TypeName != typeName {
 		return nil, fmt.Errorf("resolve %q: artifact is a %s, not a %s", addr, artifact.TypeName, typeName)
 	}
 	// Guard against reference cycles, as Workspace.resolve does.
-	normalized, err := artifact.URI(ArtifactURIOpts{DimensionKeys: true, Full: true})
+	normalized, err := artifact.URI(false)
 	if err != nil {
 		return nil, fmt.Errorf("resolve %q: %w", addr, err)
 	}

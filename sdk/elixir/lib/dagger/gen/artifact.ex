@@ -50,16 +50,12 @@ defmodule Dagger.Artifact do
   end
 
   @doc """
-  The artifact coordinates in its source selection's visible dimensions. Without a source selection, return all coordinates.
+  The keys that select this row in its matrix.
   """
-  @spec dimension_keys(t(), [{:all, boolean() | nil}]) ::
-          {:ok, [Dagger.ArtifactDimensionKey.t()]} | {:error, term()}
-  def dimension_keys(%__MODULE__{} = artifact, optional_args \\ []) do
+  @spec dimension_keys(t()) :: {:ok, [Dagger.ArtifactDimensionKey.t()]} | {:error, term()}
+  def dimension_keys(%__MODULE__{} = artifact) do
     query_builder =
-      artifact.query_builder
-      |> QB.select("dimensionKeys")
-      |> QB.maybe_put_arg("all", optional_args[:all])
-      |> QB.select("id")
+      artifact.query_builder |> QB.select("dimensionKeys") |> QB.select("id")
 
     with {:ok, items} <- Client.execute(artifact.client, query_builder) do
       {:ok,
@@ -132,20 +128,25 @@ defmodule Dagger.Artifact do
   end
 
   @doc """
-  The artifact's DAG address, such as dag://engine-dev/playground.
+  The GraphQL type name of the artifact value.
   """
-  @spec uri(t(), [
-          {:absolute, boolean() | nil},
-          {:dimension_keys, boolean() | nil},
-          {:type_assertion, boolean() | nil}
-        ]) :: {:ok, String.t()} | {:error, term()}
+  @spec type_name(t()) :: {:ok, String.t()} | {:error, term()}
+  def type_name(%__MODULE__{} = artifact) do
+    query_builder =
+      artifact.query_builder |> QB.select("typeName")
+
+    Client.execute(artifact.client, query_builder)
+  end
+
+  @doc """
+  The DAG address of this matrix row, such as dag://#GolangTest.test&golang-test=TestFoo.
+  """
+  @spec uri(t(), [{:absolute, boolean() | nil}]) :: {:ok, String.t()} | {:error, term()}
   def uri(%__MODULE__{} = artifact, optional_args \\ []) do
     query_builder =
       artifact.query_builder
       |> QB.select("uri")
       |> QB.maybe_put_arg("absolute", optional_args[:absolute])
-      |> QB.maybe_put_arg("dimensionKeys", optional_args[:dimension_keys])
-      |> QB.maybe_put_arg("typeAssertion", optional_args[:type_assertion])
 
     Client.execute(artifact.client, query_builder)
   end

@@ -1,14 +1,10 @@
 package daggercmd
 
 import (
-	"context"
 	"encoding/json"
 	"slices"
 	"strings"
 
-	"dagger.io/dagger/core"
-
-	"dagger.io/dagger"
 	"github.com/dagger/dagger/core/artifact"
 	"github.com/dagger/dagger/core/dagaddress"
 )
@@ -22,38 +18,14 @@ type artifactListPath struct {
 	Dimensions []string
 }
 
-func readArtifactListPaths(ctx context.Context, dag *dagger.Client, selection *core.Artifacts) ([]artifactListPath, error) {
-	id, err := selection.ID(ctx)
-	if err != nil {
-		return nil, err
-	}
-	var response struct {
-		Node struct {
-			PathDefinitions []artifactListPath
-			Types           []struct{ Name string }
+func artifactPathModules(paths []artifactListPath) []string {
+	var modules []string
+	for _, path := range paths {
+		if path.ModuleName != "" && !slices.Contains(modules, path.ModuleName) {
+			modules = append(modules, path.ModuleName)
 		}
 	}
-	err = dag.Do(ctx, &dagger.Request{Query: `query($id: ID!) { node(id: $id) { ... on Artifacts {
-  types { name }
-  pathDefinitions(typeAssertion: true) { uri dimensions loadError moduleName }
-} } }`, Variables: map[string]any{"id": id}}, &dagger.Response{Data: &response})
-	if err != nil {
-		return nil, err
-	}
-	names := artifactTypesByScheme(response.Node.Types)
-	for i := range response.Node.PathDefinitions {
-		path := &response.Node.PathDefinitions[i]
-		addr, err := dagaddress.Parse(path.URI)
-		if err != nil {
-			return nil, err
-		}
-		if len(addr.Types) == 1 {
-			if typ := names[addr.Types[0]]; typ != "" && !slices.Contains(path.Dimensions, "type:"+typ) {
-				path.Dimensions = append(path.Dimensions, "type:"+typ)
-			}
-		}
-	}
-	return response.Node.PathDefinitions, nil
+	return modules
 }
 
 // Collection keys can select the item and its descendants. Omit the item's

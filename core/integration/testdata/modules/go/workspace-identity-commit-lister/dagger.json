@@ -1,0 +1,7 @@
+{
+  "name": "commit-lister",
+  "engineVersion": "latest",
+  "sdk": {
+    "source": "go"
+  }
+}

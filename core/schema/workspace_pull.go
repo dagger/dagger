@@ -255,9 +255,16 @@ func (s *workspaceSchema) pullRepository(ctx context.Context, parent dagql.Objec
 	if err != nil {
 		return inst, err
 	}
-	backend := *local
-	backend.CheckoutBase = &core.GitCheckoutBase{Parent: checkoutParent, CommitSHA: pulled.SHA, Tree: parentTree}
-	return dagql.NewObjectResultForCurrentCall(ctx, srv, repo.Self().CloneWithBackend(&backend))
+	backend := &core.LocalGitRepository{
+		Directory:         local.Directory,
+		Committed:         local.Committed,
+		Edited:            local.Edited,
+		CommittedCheckout: local.CommittedCheckout,
+		CheckoutBase:      &core.GitCheckoutBase{Parent: checkoutParent, CommitSHA: pulled.SHA, Tree: parentTree},
+		HistorySource:     local.HistorySource,
+		Upstream:          local.Upstream,
+	}
+	return dagql.NewObjectResultForCurrentCall(ctx, srv, repo.Self().CloneWithBackend(backend))
 }
 
 // pullCheckoutParent returns the receiver HEAD's exact recipe as the checkout

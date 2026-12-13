@@ -108,7 +108,7 @@ source = "other"
 		require.Len(t, checks, 1)
 		name, err := checks[0].URI(ctx)
 		require.NoError(t, err)
-		require.Equal(t, "dag://?module=app&name=verify", name)
+		require.Equal(t, "dag://#App.verify", name)
 
 		changed := ws.WithNewFile("dagger.toml", strings.Replace(config, "main = true", "main = false", 1))
 		checks, err = changed.Artifacts(core.WorkspaceArtifactsOpts{Include: []string{"verify"}}).FilterTypes([]string{"Check"}).Items(ctx)

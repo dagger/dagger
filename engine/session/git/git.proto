@@ -172,6 +172,10 @@ message PackCheckoutMetadata {
   // of branch and tag refs, which the bundle no longer carries.
   bool relative_to_haves = 9;
   repeated CheckoutRef refs = 10;
+  // shallow lists the commits at which the history of a shallow clone is cut:
+  // the bundle holds none of their parents. It is empty for a complete
+  // history. The pack of a shallow checkout is never relative to haves.
+  repeated string shallow = 11;
 }
 
 message CheckoutRef {

@@ -7,8 +7,6 @@ import (
 	"github.com/dagger/dagger/core/artifact/flattening"
 )
 
-const ArtifactTypeColumnsVersion = "v1.0.0-beta.29"
-
 func (a *Artifact) ProjectionField() flattening.Field {
 	field := flattening.Field{Module: a.ModuleName, Type: a.TypeName,
 		LocalPath: append([]string{}, a.LocalPath()...), Collections: []flattening.Collection{}}
@@ -42,7 +40,7 @@ func (a *Artifact) LocalPath() []string {
 			Field:          node.Name,
 			CollectionItem: node.CollectionDimension != nil,
 			ModuleRoot: node.Parent == nil ||
-				a.ModuleName != "" && SameCLIName(node.Name, a.ModuleName) && len(node.Path()) == 1,
+				a.ModuleName != "" && SameCLIName(node.Name, a.ModuleName) && node.pathLen() == 1,
 		}
 		route = append(route, step)
 		if step.CollectionItem || step.ModuleRoot {
@@ -70,15 +68,6 @@ func (a *Artifact) CanonicalCoordinates() []flattening.Coordinate {
 	}
 	slices.Reverse(collections)
 	return flattening.CanonicalCoordinates(a.ModuleName, a.LocalPath(), collections)
-}
-
-func (a *Artifact) CanonicalDimensionKeys() []*ArtifactDimensionKey {
-	coordinates := a.CanonicalCoordinates()
-	keys := make([]*ArtifactDimensionKey, len(coordinates))
-	for i, coordinate := range coordinates {
-		keys[i] = &ArtifactDimensionKey{Dimension: coordinate.Dimension, Key: coordinate.Key}
-	}
-	return keys
 }
 
 func (a *Artifact) hasDimension(identifier string) bool {

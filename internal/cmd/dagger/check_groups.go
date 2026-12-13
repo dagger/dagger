@@ -2,81 +2,65 @@ package daggercmd
 
 import (
 	"context"
-	"errors"
-	"fmt"
+	"slices"
 	"sync"
 
 	"dagger.io/dagger/core"
-	"github.com/Khan/genqlient/graphql"
+	"github.com/dagger/dagger/core/dagaddress"
 	"github.com/dagger/dagger/engine/telemetryattrs"
 	telemetry "github.com/dagger/otel-go"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/trace"
 )
 
-// Collection items retain their own results beneath one named check. Reporting
-// the parent gives Cloud and GitHub the same check path that Native CI uses.
 type checkGroup struct {
 	span      trace.Span
 	mu        sync.Mutex
 	remaining int
 	failure   error
+	check     bool
 }
 
 type checkGroupKey struct {
 	workspace core.ID
-	path      string
+	matrix    string
 }
 
 type checkGroups map[checkGroupKey]*checkGroup
 
 func (item artifactExecutionItem) checkGroupKey() checkGroupKey {
-	key := checkGroupKey{path: item.CheckGroup}
+	key := checkGroupKey{matrix: item.matrix}
 	if item.Workspace != nil {
 		key.workspace = item.Workspace.ID
 	}
 	return key
 }
 
-// missingQueryFields returns the fields an engine rejected a query for not
-// having, as "Type.field", when that is all it rejected the query for.
-// Hidden fields the CLI reads, such as Artifact.__checkGroup, are missing
-// from older engines.
-func missingQueryFields(err error) []string {
-	var httpErr *graphql.HTTPError
-	if !errors.As(err, &httpErr) || len(httpErr.Response.Errors) == 0 {
-		return nil
-	}
-	var fields []string
-	for _, gqlErr := range httpErr.Response.Errors {
-		if gqlErr == nil || len(gqlErr.Path) != 0 || gqlErr.Extensions["code"] != "GRAPHQL_VALIDATION_FAILED" {
-			return nil
-		}
-		var field, typeName string
-		if n, scanErr := fmt.Sscanf(gqlErr.Message, "Cannot query field %q on type %q.", &field, &typeName); scanErr != nil || n != 2 {
-			return nil
-		}
-		fields = append(fields, typeName+"."+field)
-	}
-	return fields
-}
-
 func newCheckGroups(ctx context.Context, items []artifactExecutionItem) checkGroups {
 	groups := checkGroups{}
-	for _, item := range items {
-		if item.CheckGroup == "" {
+	for i := range items {
+		item := &items[i]
+		addr, err := dagaddress.Parse(item.URI)
+		if err != nil || addr.Matrix == "" || len(addr.Query) == 0 {
 			continue
 		}
+		item.matrix = addr.Matrix
 		key := item.checkGroupKey()
 		group := groups[key]
 		if group == nil {
-			_, span := Tracer().Start(ctx, item.CheckGroup, trace.WithAttributes(
-				attribute.String(telemetry.CheckNameAttr, item.CheckGroup),
-				attribute.Bool(telemetryattrs.CheckCollectionGroupAttr, true),
+			isCheck := item.TypeName == "Check"
+			attrs := []attribute.KeyValue{
 				attribute.Bool(telemetry.UIRollUpLogsAttr, true),
 				attribute.Bool(telemetry.UIRollUpSpansAttr, true),
-			))
-			group = &checkGroup{span: span}
+			}
+			identity := "dag://#" + item.matrix
+			if isCheck {
+				attrs = append(attrs, attribute.String(telemetry.CheckNameAttr, identity), attribute.Bool(telemetryattrs.CheckCollectionGroupAttr, true))
+			} else if slices.Contains(item.Directives, "generate") {
+				attrs = append(attrs, attribute.String(telemetry.GeneratorNameAttr, identity))
+			}
+			_, span := Tracer().Start(ctx, item.matrix, trace.WithAttributes(attrs...))
+			group = &checkGroup{span: span, check: isCheck}
 			groups[key] = group
 		}
 		group.remaining++
@@ -105,7 +89,9 @@ func (g *checkGroup) finish(err error) {
 
 func (g *checkGroup) end() {
 	g.remaining = 0
-	g.span.SetAttributes(attribute.Bool(telemetry.CheckPassedAttr, g.failure == nil))
+	if g.check {
+		g.span.SetAttributes(attribute.Bool(telemetry.CheckPassedAttr, g.failure == nil))
+	}
 	telemetry.EndWithCause(g.span, &g.failure)
 }
 

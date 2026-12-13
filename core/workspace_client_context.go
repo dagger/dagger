@@ -2,6 +2,7 @@ package core
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	"github.com/dagger/dagger/dagql"
@@ -17,6 +18,20 @@ func withWorkspaceForEvaluation(ctx context.Context, ws dagql.ObjectResult[*Work
 		return nil, err
 	}
 	return WorkspaceToContext(ctx, ws), nil
+}
+
+// withPlanningWorkspace restores into ctx, for a run, the workspace a check or
+// generator was planned in, and that workspace's client.
+//
+// Equal inputs make one object, so a session can run one that another session
+// planned, whose client it has no record of. It then runs the object in its
+// own context.
+func withPlanningWorkspace(ctx context.Context, ws dagql.ObjectResult[*Workspace]) (context.Context, error) {
+	planned, err := withWorkspaceForEvaluation(ctx, ws)
+	if errors.Is(err, ErrClientRecordNotFound) {
+		return ctx, nil
+	}
+	return planned, err
 }
 
 // WorkspaceClientContext uses the client that supplied a live workspace.

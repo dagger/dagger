@@ -1041,6 +1041,7 @@ type Artifact struct {
 	id          *ID
 	loadError   *string
 	moduleName  *string
+	typeName    *string
 	uri         *string
 }
 
@@ -1105,21 +1106,9 @@ func (r *Artifact) Description(ctx context.Context) (string, error) {
 	return response, q.Execute(ctx)
 }
 
-// ArtifactDimensionKeysOpts contains options for Artifact.DimensionKeys
-type ArtifactDimensionKeysOpts struct {
-	// Return all artifact coordinates, including constant dimensions.
-	All bool
-}
-
-// The artifact coordinates in its source selection's visible dimensions. Without a source selection, return all coordinates.
-func (r *Artifact) DimensionKeys(ctx context.Context, opts ...ArtifactDimensionKeysOpts) ([]ArtifactDimensionKey, error) {
+// The keys that select this row in its matrix.
+func (r *Artifact) DimensionKeys(ctx context.Context) ([]ArtifactDimensionKey, error) {
 	q := r.query.Select("dimensionKeys")
-	for i := len(opts) - 1; i >= 0; i-- {
-		// `all` optional argument
-		if !querybuilder.IsZeroValue(opts[i].All) {
-			q = q.Arg("all", opts[i].All)
-		}
-	}
 
 	q = q.Select("id")
 
@@ -1242,19 +1231,26 @@ func (r *Artifact) Path(ctx context.Context) ([]string, error) {
 	return response, q.Execute(ctx)
 }
 
-// ArtifactURIOpts contains options for Artifact.URI
-type ArtifactURIOpts struct {
-	// Prefix the workspace's Git address and commit: dag://<workspace>@<commit>:<path>. Fails if the artifact has no workspace, or its workspace has no Git address.
-	Absolute bool
-	// Include the dimension keys as a query. Without them, the address is a path selector.
-	//
-	// Default: true
-	DimensionKeys bool
-	// Include the artifact type in the scheme: dag+container://.
-	TypeAssertion bool
+// The GraphQL type name of the artifact value.
+func (r *Artifact) TypeName(ctx context.Context) (string, error) {
+	if r.typeName != nil {
+		return *r.typeName, nil
+	}
+	q := r.query.Select("typeName")
+
+	var response string
+
+	q = q.Bind(&response)
+	return response, q.Execute(ctx)
 }
 
-// The artifact's DAG address, such as dag://engine-dev/playground.
+// ArtifactURIOpts contains options for Artifact.URI
+type ArtifactURIOpts struct {
+	// Include the workspace Git address and commit.
+	Absolute bool
+}
+
+// The DAG address of this matrix row, such as dag://#GolangTest.test&golang-test=TestFoo.
 func (r *Artifact) URI(ctx context.Context, opts ...ArtifactURIOpts) (string, error) {
 	if r.uri != nil {
 		return *r.uri, nil
@@ -1264,14 +1260,6 @@ func (r *Artifact) URI(ctx context.Context, opts ...ArtifactURIOpts) (string, er
 		// `absolute` optional argument
 		if !querybuilder.IsZeroValue(opts[i].Absolute) {
 			q = q.Arg("absolute", opts[i].Absolute)
-		}
-		// `dimensionKeys` optional argument
-		if !querybuilder.IsZeroValue(opts[i].DimensionKeys) {
-			q = q.Arg("dimensionKeys", opts[i].DimensionKeys)
-		}
-		// `typeAssertion` optional argument
-		if !querybuilder.IsZeroValue(opts[i].TypeAssertion) {
-			q = q.Arg("typeAssertion", opts[i].TypeAssertion)
 		}
 	}
 
@@ -1422,7 +1410,7 @@ func (r *ArtifactDimension) MarshalJSON() ([]byte, error) {
 	return json.Marshal(id)
 }
 
-// Collection schema type name, module, name, or a legacy selector identifier.
+// The identifier of this matrix dimension.
 func (r *ArtifactDimension) Identifier(ctx context.Context) (string, error) {
 	if r.identifier != nil {
 		return *r.identifier, nil
@@ -1630,23 +1618,22 @@ func (r *ArtifactDimensionKey) AsNode() Node {
 	}
 }
 
-// A schema path and its dimensions. The path can exist even when its collections have no runtime items.
-type ArtifactPath struct {
+// Artifacts from the same field of a collection item or module.
+type ArtifactMatrix struct {
 	query *querybuilder.Selection
 	// refetchID is set when this object is built through a field marked
 	// @reevaluate: it fetches its ID on every use, so each use evaluates that
 	// field again.
 	refetchID bool
 
+	count       *int
 	description *string
 	id          *ID
-	loadError   *string
-	moduleName  *string
-	uri         *string
+	name        *string
 }
 
-func (r *ArtifactPath) WithGraphQLQuery(q *querybuilder.Selection) *ArtifactPath {
-	return &ArtifactPath{
+func (r *ArtifactMatrix) WithGraphQLQuery(q *querybuilder.Selection) *ArtifactMatrix {
+	return &ArtifactMatrix{
 		query: q,
 		// The query's origin is unknown: it may go through a field that
 		// must be reevaluated.
@@ -1654,14 +1641,27 @@ func (r *ArtifactPath) WithGraphQLQuery(q *querybuilder.Selection) *ArtifactPath
 	}
 }
 
-// withLoadedID is the ArtifactPath that q, a query of the node whose
+// withLoadedID is the ArtifactMatrix that q, a query of the node whose
 // ID is id, selects, knowing that ID (Loaded).
-func (r *ArtifactPath) withLoadedID(q *querybuilder.Selection, id ID) *ArtifactPath {
-	return &ArtifactPath{query: q, id: &id}
+func (r *ArtifactMatrix) withLoadedID(q *querybuilder.Selection, id ID) *ArtifactMatrix {
+	return &ArtifactMatrix{query: q, id: &id}
 }
 
-// The description of the field at this path.
-func (r *ArtifactPath) Description(ctx context.Context) (string, error) {
+// The exact number of selected artifacts in this matrix. Resolves collection keys.
+func (r *ArtifactMatrix) Count(ctx context.Context) (int, error) {
+	if r.count != nil {
+		return *r.count, nil
+	}
+	q := r.query.Select("count")
+
+	var response int
+
+	q = q.Bind(&response)
+	return response, q.Execute(ctx)
+}
+
+// The shared description of the selected schema fields, or an empty string if their descriptions differ.
+func (r *ArtifactMatrix) Description(ctx context.Context) (string, error) {
 	if r.description != nil {
 		return *r.description, nil
 	}
@@ -1673,8 +1673,8 @@ func (r *ArtifactPath) Description(ctx context.Context) (string, error) {
 	return response, q.Execute(ctx)
 }
 
-// The dimension identifiers required by this path.
-func (r *ArtifactPath) Dimensions(ctx context.Context) ([]string, error) {
+// The sorted dimension identifiers for this matrix, including dimensions of empty collections.
+func (r *ArtifactMatrix) Dimensions(ctx context.Context) ([]string, error) {
 	q := r.query.Select("dimensions")
 
 	var response []string
@@ -1683,8 +1683,8 @@ func (r *ArtifactPath) Dimensions(ctx context.Context) ([]string, error) {
 	return response, q.Execute(ctx)
 }
 
-// A unique identifier for this ArtifactPath.
-func (r *ArtifactPath) ID(ctx context.Context) (ID, error) {
+// A unique identifier for this ArtifactMatrix.
+func (r *ArtifactMatrix) ID(ctx context.Context) (ID, error) {
 	if r.id != nil {
 		return *r.id, nil
 	}
@@ -1703,17 +1703,17 @@ func (r *ArtifactPath) ID(ctx context.Context) (ID, error) {
 }
 
 // XXX_GraphQLType is an internal function. It returns the native GraphQL type name
-func (r *ArtifactPath) XXX_GraphQLType() string {
-	return "ArtifactPath"
+func (r *ArtifactMatrix) XXX_GraphQLType() string {
+	return "ArtifactMatrix"
 }
 
 // XXX_GraphQLIDType is an internal function. It returns the native GraphQL type name for the ID of this object
-func (r *ArtifactPath) XXX_GraphQLIDType() string {
+func (r *ArtifactMatrix) XXX_GraphQLIDType() string {
 	return "ID"
 }
 
 // XXX_GraphQLID is an internal function. It returns the underlying type ID
-func (r *ArtifactPath) XXX_GraphQLID(ctx context.Context) (string, error) {
+func (r *ArtifactMatrix) XXX_GraphQLID(ctx context.Context) (string, error) {
 	id, err := r.ID(ctx)
 	if err != nil {
 		return "", err
@@ -1721,7 +1721,7 @@ func (r *ArtifactPath) XXX_GraphQLID(ctx context.Context) (string, error) {
 	return string(id), nil
 }
 
-func (r *ArtifactPath) MarshalJSON() ([]byte, error) {
+func (r *ArtifactMatrix) MarshalJSON() ([]byte, error) {
 	id, err := r.ID(marshalCtx)
 	if err != nil {
 		return nil, err
@@ -1729,12 +1729,12 @@ func (r *ArtifactPath) MarshalJSON() ([]byte, error) {
 	return json.Marshal(id)
 }
 
-// A module load failure for this path, or an empty string.
-func (r *ArtifactPath) LoadError(ctx context.Context) (string, error) {
-	if r.loadError != nil {
-		return *r.loadError, nil
+// The full matrix name.
+func (r *ArtifactMatrix) Name(ctx context.Context) (string, error) {
+	if r.name != nil {
+		return *r.name, nil
 	}
-	q := r.query.Select("loadError")
+	q := r.query.Select("name")
 
 	var response string
 
@@ -1742,35 +1742,9 @@ func (r *ArtifactPath) LoadError(ctx context.Context) (string, error) {
 	return response, q.Execute(ctx)
 }
 
-// The installed module name.
-func (r *ArtifactPath) ModuleName(ctx context.Context) (string, error) {
-	if r.moduleName != nil {
-		return *r.moduleName, nil
-	}
-	q := r.query.Select("moduleName")
-
-	var response string
-
-	q = q.Bind(&response)
-	return response, q.Execute(ctx)
-}
-
-// The DAG address of this path, without dimension keys.
-func (r *ArtifactPath) URI(ctx context.Context) (string, error) {
-	if r.uri != nil {
-		return *r.uri, nil
-	}
-	q := r.query.Select("uri")
-
-	var response string
-
-	q = q.Bind(&response)
-	return response, q.Execute(ctx)
-}
-
-// AsNode returns this ArtifactPath as a Node.
+// AsNode returns this ArtifactMatrix as a Node.
 // This is a local type conversion — no GraphQL call.
-func (r *ArtifactPath) AsNode() Node {
+func (r *ArtifactMatrix) AsNode() Node {
 	return &NodeClient{
 		query:     r.query,
 		refetchID: r.refetchID,
@@ -2010,40 +1984,6 @@ func (r *Artifacts) DimensionDefinitions(ctx context.Context) ([]ArtifactDimensi
 	return convert(response), nil
 }
 
-// List collection items represented in this selection. Retain the source selection's visible dimensions without evaluating item values.
-func (r *Artifacts) DimensionItems(ctx context.Context, dimension string) ([]Artifact, error) {
-	q := r.query.Select("dimensionItems")
-	q = q.Arg("dimension", dimension)
-
-	q = q.Select("id")
-
-	type dimensionItems struct {
-		Id ID
-	}
-
-	convert := func(fields []dimensionItems) []Artifact {
-		out := []Artifact{}
-
-		for i := range fields {
-			val := Artifact{id: &fields[i].Id}
-			val.query = selectNode(q.Root(), fields[i].Id, "Artifact")
-			out = append(out, val)
-		}
-
-		return out
-	}
-	var response []dimensionItems
-
-	q = q.Bind(&response)
-
-	err := q.Execute(ctx)
-	if err != nil {
-		return nil, err
-	}
-
-	return convert(response), nil
-}
-
 // List keys represented in this selection for the given dimension, sorted with no duplicates.
 func (r *Artifacts) DimensionKeys(ctx context.Context, dimension string) ([]string, error) {
 	q := r.query.Select("dimensionKeys")
@@ -2057,11 +1997,11 @@ func (r *Artifacts) DimensionKeys(ctx context.Context, dimension string) ([]stri
 
 // ArtifactsDimensionsOpts contains options for Artifacts.Dimensions
 type ArtifactsDimensionsOpts struct {
-	// List all workspace schema dimensions without runtime discovery.
+	// Include dimensions of selected matrices with no rows.
 	All bool
 }
 
-// List dimensions whose cells differ across selected rows. Missing cells differ from present keys.
+// List the dimensions of the selected matrix rows.
 func (r *Artifacts) Dimensions(ctx context.Context, opts ...ArtifactsDimensionsOpts) ([]string, error) {
 	q := r.query.Select("dimensions")
 	for i := len(opts) - 1; i >= 0; i-- {
@@ -2226,11 +2166,7 @@ func (r *Artifacts) FilterTypes(types []string, opts ...ArtifactsFilterTypesOpts
 	}
 }
 
-// Apply a DAG address as one filter: the chain of path, type, and dimension-key filters it encodes.
-//
-// The scheme is optional. The path may be a pattern; an empty path selects all artifacts.
-//
-// A module that failed to load keeps its load failure when the module could hold what the address selects, as with every filter (see Artifacts).
+// Select artifacts by matrix, field path, type, and dimension keys.
 func (r *Artifacts) FilterURI(uri string) *Artifacts {
 	q := r.query.Select("filterUri")
 	q = q.Arg("uri", uri)
@@ -2320,6 +2256,39 @@ func (r *Artifacts) Items(ctx context.Context) ([]Artifact, error) {
 	return convert(response), nil
 }
 
+// List matrices from the selected schema, including empty collections, without resolving collection keys. Module load failures have no matrix.
+func (r *Artifacts) Matrices(ctx context.Context) ([]ArtifactMatrix, error) {
+	q := r.query.Select("matrices")
+
+	q = q.Select("id")
+
+	type matrices struct {
+		Id ID
+	}
+
+	convert := func(fields []matrices) []ArtifactMatrix {
+		out := []ArtifactMatrix{}
+
+		for i := range fields {
+			val := ArtifactMatrix{id: &fields[i].Id}
+			val.query = selectNode(q.Root(), fields[i].Id, "ArtifactMatrix")
+			out = append(out, val)
+		}
+
+		return out
+	}
+	var response []matrices
+
+	q = q.Bind(&response)
+
+	err := q.Execute(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	return convert(response), nil
+}
+
 // List the modules represented in this selection without evaluating artifact values.
 func (r *Artifacts) Modules(ctx context.Context) ([]Module, error) {
 	q := r.query.Select("modules")
@@ -2361,63 +2330,6 @@ func (r *Artifacts) One() *Artifact {
 		query:     q,
 		refetchID: r.refetchID,
 	}
-}
-
-// ArtifactsPathDefinitionsOpts contains options for Artifacts.PathDefinitions
-type ArtifactsPathDefinitionsOpts struct {
-	// Prefix each address with the workspace's Git address and commit.
-	Absolute bool
-	// Include the artifact type in each address scheme.
-	TypeAssertion bool
-	// Project paths to the items of this collection dimension. Preserve parent dimensions and remove descendant dimensions.
-	Dimension string
-}
-
-// List selected schema paths, including empty collections. Does not read runtime values. Applies type keys and collection presence; collection key values require items.
-func (r *Artifacts) PathDefinitions(ctx context.Context, opts ...ArtifactsPathDefinitionsOpts) ([]ArtifactPath, error) {
-	q := r.query.Select("pathDefinitions")
-	for i := len(opts) - 1; i >= 0; i-- {
-		// `absolute` optional argument
-		if !querybuilder.IsZeroValue(opts[i].Absolute) {
-			q = q.Arg("absolute", opts[i].Absolute)
-		}
-		// `typeAssertion` optional argument
-		if !querybuilder.IsZeroValue(opts[i].TypeAssertion) {
-			q = q.Arg("typeAssertion", opts[i].TypeAssertion)
-		}
-		// `dimension` optional argument
-		if !querybuilder.IsZeroValue(opts[i].Dimension) {
-			q = q.Arg("dimension", opts[i].Dimension)
-		}
-	}
-
-	q = q.Select("id")
-
-	type pathDefinitions struct {
-		Id ID
-	}
-
-	convert := func(fields []pathDefinitions) []ArtifactPath {
-		out := []ArtifactPath{}
-
-		for i := range fields {
-			val := ArtifactPath{id: &fields[i].Id}
-			val.query = selectNode(q.Root(), fields[i].Id, "ArtifactPath")
-			out = append(out, val)
-		}
-
-		return out
-	}
-	var response []pathDefinitions
-
-	q = q.Bind(&response)
-
-	err := q.Execute(ctx)
-	if err != nil {
-		return nil, err
-	}
-
-	return convert(response), nil
 }
 
 // List concrete type definitions represented in this selection, sorted by name with no duplicates.
@@ -14444,7 +14356,7 @@ func (r *LLM) Agent(handle string, name string) *Agent {
 
 // LLMArtifactsOpts contains options for LLM.Artifacts
 type LLMArtifactsOpts struct {
-	// Only include artifacts matching these path patterns, as with Workspace.artifacts. A path selects that path and its children.
+	// Include whole matrix addresses or path patterns, as with Workspace.artifacts.
 	Include []string
 }
 
@@ -21943,7 +21855,7 @@ func (r *Workspace) Address(ctx context.Context) (string, error) {
 
 // WorkspaceArtifactsOpts contains options for Workspace.Artifacts
 type WorkspaceArtifactsOpts struct {
-	// Only include artifacts matching these path patterns, as with checks and services. A path selects that path and its children.
+	// Include whole matrix addresses or path patterns. A path selects itself and its children.
 	Include []string
 }
 

@@ -164,6 +164,10 @@ type cacheContext struct {
 	md    cacheMetadata
 	tree  *iradix.Tree[*CacheRecord]
 	dirty bool // needs to be persisted to disk
+	// saving says that a save in the background has yet to start. It saves
+	// what is in the tree when it starts, so a change made before then needs
+	// no save of its own.
+	saving bool
 
 	// used in HandleChange
 	txn      *iradix.Txn[*CacheRecord]
@@ -277,7 +281,10 @@ func (cc *cacheContext) load() error {
 func (cc *cacheContext) save() error {
 	cc.mu.Lock()
 	defer cc.mu.Unlock()
+	return cc.saveLocked()
+}
 
+func (cc *cacheContext) saveLocked() error {
 	if cc.txn != nil {
 		cc.commitActiveTransaction()
 	}
@@ -300,14 +307,30 @@ func (cc *cacheContext) save() error {
 	return cc.md.SetContentHash(dt)
 }
 
-// saveInBackground is save for a goroutine of its own, which only the log
-// can tell of its failure. The records stay in the cache context, and a
-// later save of it writes them.
+// saveInBackground saves the records in a goroutine of its own, if they changed
+// and no save of them is already about to start: each save writes the whole
+// tree with the lock held, so one for every file that is hashed would have the
+// readers of a snapshot wait for as many writes as it has files. Only the log
+// can tell of a failure. The records stay in the cache context, and a later
+// save of it writes them. Requires cc.mu.
 func (cc *cacheContext) saveInBackground() {
-	if err := cc.save(); err != nil {
-		bklog.G(context.TODO()).WithError(err).WithField("ref", cc.md.ID()).
-			Error("failed to save content hash records")
+	if !cc.dirty {
+		return
 	}
+	cc.dirty = false
+	if cc.saving {
+		return
+	}
+	cc.saving = true
+	go func() {
+		cc.mu.Lock()
+		defer cc.mu.Unlock()
+		cc.saving = false
+		if err := cc.saveLocked(); err != nil {
+			bklog.G(context.TODO()).WithError(err).WithField("ref", cc.md.ID()).
+				Error("failed to save content hash records")
+		}
+	}()
 }
 
 func keyPath(p string) string {
@@ -499,12 +522,7 @@ func (cc *cacheContext) includedPaths(ctx context.Context, m *mount, p string, o
 		}
 	}
 
-	defer func() {
-		if cc.dirty {
-			go cc.saveInBackground()
-			cc.dirty = false
-		}
-	}()
+	defer cc.saveInBackground()
 
 	endsInSep := len(p) != 0 && p[len(p)-1] == filepath.Separator
 	p = keyPath(p)
@@ -833,12 +851,7 @@ func (cc *cacheContext) lazyChecksum(ctx context.Context, m *mount, p string, fo
 		cc.commitActiveTransaction()
 	}
 
-	defer func() {
-		if cc.dirty {
-			go cc.saveInBackground()
-			cc.dirty = false
-		}
-	}()
+	defer cc.saveInBackground()
 
 	cr, err := cc.scanChecksum(ctx, m, p, followTrailing)
 	if err != nil {

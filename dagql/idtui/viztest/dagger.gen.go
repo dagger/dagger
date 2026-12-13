@@ -794,33 +794,33 @@ func invoke(ctx context.Context, parentJSON []byte, parentName string, fnName st
 							dag.TypeDef().WithObject("Container")).
 							WithDescription("Accounting returns a container that sleeps for 1 second and then sleeps for\n2 seconds.\n\nIt can be used to test UI cues for tracking down the place where a slow\noperation is configured, which is more interesting than the place where it\nis un-lazied when you're trying to figure out where to optimize.").
 							WithCachePolicy(dagger.FunctionCachePolicyPerSession).
-							WithSourceMap(dag.SourceMap("main.go", 483, 1))).
+							WithSourceMap(dag.SourceMap("main.go", 484, 1))).
 					WithFunction(
 						dag.Function("Add",
 							dag.TypeDef().WithObject("Viztest")).
 							WithCachePolicy(dagger.FunctionCachePolicyPerSession).
-							WithSourceMap(dag.SourceMap("main.go", 500, 1)).
-							WithArg("diff", dag.TypeDef().WithKind(dagger.TypeDefKindIntegerKind).WithOptional(true), dagger.FunctionWithArgOpts{SourceMap: dag.SourceMap("main.go", 503, 2), DefaultValue: dagger.JSON("1")})).
+							WithSourceMap(dag.SourceMap("main.go", 501, 1)).
+							WithArg("diff", dag.TypeDef().WithKind(dagger.TypeDefKindIntegerKind).WithOptional(true), dagger.FunctionWithArgOpts{SourceMap: dag.SourceMap("main.go", 504, 2), DefaultValue: dagger.JSON("1")})).
 					WithFunction(
 						dag.Function("CachedExecService",
 							dag.TypeDef().WithObject("Service")).
 							WithCachePolicy(dagger.FunctionCachePolicyPerSession).
-							WithSourceMap(dag.SourceMap("main.go", 560, 1))).
+							WithSourceMap(dag.SourceMap("main.go", 561, 1))).
 					WithFunction(
 						dag.Function("CachedExecs",
 							dag.TypeDef().WithKind(dagger.TypeDefKindVoidKind).WithOptional(true)).
 							WithCachePolicy(dagger.FunctionCachePolicyPerSession).
-							WithSourceMap(dag.SourceMap("main.go", 574, 1))).
+							WithSourceMap(dag.SourceMap("main.go", 575, 1))).
 					WithFunction(
 						dag.Function("CallBubblingDep",
 							dag.TypeDef().WithKind(dagger.TypeDefKindVoidKind).WithOptional(true)).
 							WithCachePolicy(dagger.FunctionCachePolicyPerSession).
-							WithSourceMap(dag.SourceMap("main.go", 838, 1))).
+							WithSourceMap(dag.SourceMap("main.go", 839, 1))).
 					WithFunction(
 						dag.Function("CallFailingDep",
 							dag.TypeDef().WithKind(dagger.TypeDefKindVoidKind).WithOptional(true)).
 							WithCachePolicy(dagger.FunctionCachePolicyPerSession).
-							WithSourceMap(dag.SourceMap("main.go", 833, 1))).
+							WithSourceMap(dag.SourceMap("main.go", 834, 1))).
 					WithFunction(
 						dag.Function("Changeset",
 							dag.TypeDef().WithObject("Changeset")).
@@ -830,55 +830,55 @@ func invoke(ctx context.Context, parentJSON []byte, parentName string, fnName st
 						dag.Function("Colors16",
 							dag.TypeDef().WithKind(dagger.TypeDefKindStringKind)).
 							WithCachePolicy(dagger.FunctionCachePolicyPerSession).
-							WithSourceMap(dag.SourceMap("main.go", 669, 1))).
+							WithSourceMap(dag.SourceMap("main.go", 670, 1))).
 					WithFunction(
 						dag.Function("Colors256",
 							dag.TypeDef().WithKind(dagger.TypeDefKindStringKind)).
 							WithCachePolicy(dagger.FunctionCachePolicyPerSession).
-							WithSourceMap(dag.SourceMap("main.go", 685, 1))).
+							WithSourceMap(dag.SourceMap("main.go", 686, 1))).
 					WithFunction(
 						dag.Function("CountFiles",
 							dag.TypeDef().WithObject("Viztest")).
 							WithCachePolicy(dagger.FunctionCachePolicyPerSession).
-							WithSourceMap(dag.SourceMap("main.go", 510, 1)).
-							WithArg("dir", dag.TypeDef().WithObject("Directory"), dagger.FunctionWithArgOpts{SourceMap: dag.SourceMap("main.go", 510, 50)})).
+							WithSourceMap(dag.SourceMap("main.go", 511, 1)).
+							WithArg("dir", dag.TypeDef().WithObject("Directory"), dagger.FunctionWithArgOpts{SourceMap: dag.SourceMap("main.go", 511, 50)})).
 					WithFunction(
 						dag.Function("CustomSpan",
 							dag.TypeDef().WithKind(dagger.TypeDefKindStringKind)).
 							WithCachePolicy(dagger.FunctionCachePolicyPerSession).
-							WithSourceMap(dag.SourceMap("main.go", 337, 1))).
+							WithSourceMap(dag.SourceMap("main.go", 338, 1))).
 					WithFunction(
 						dag.Function("DeepSleep",
 							dag.TypeDef().WithObject("Container")).
 							WithDescription("DeepSleep sleeps forever.").
 							WithCachePolicy(dagger.FunctionCachePolicyPerSession).
-							WithSourceMap(dag.SourceMap("main.go", 493, 1))).
+							WithSourceMap(dag.SourceMap("main.go", 494, 1))).
 					WithFunction(
 						dag.Function("DiskMetrics",
 							dag.TypeDef().WithKind(dagger.TypeDefKindStringKind)).
 							WithCachePolicy(dagger.FunctionCachePolicyPerSession).
-							WithSourceMap(dag.SourceMap("main.go", 746, 1))).
+							WithSourceMap(dag.SourceMap("main.go", 747, 1))).
 					WithFunction(
 						dag.Function("DockerBuild",
 							dag.TypeDef().WithObject("Container")).
 							WithCachePolicy(dagger.FunctionCachePolicyPerSession).
-							WithSourceMap(dag.SourceMap("main.go", 712, 1))).
+							WithSourceMap(dag.SourceMap("main.go", 713, 1))).
 					WithFunction(
 						dag.Function("DockerBuildCached",
 							dag.TypeDef().WithObject("Container")).
 							WithCachePolicy(dagger.FunctionCachePolicyPerSession).
-							WithSourceMap(dag.SourceMap("main.go", 702, 1))).
+							WithSourceMap(dag.SourceMap("main.go", 703, 1))).
 					WithFunction(
 						dag.Function("DockerBuildFail",
 							dag.TypeDef().WithObject("Container")).
 							WithCachePolicy(dagger.FunctionCachePolicyPerSession).
-							WithSourceMap(dag.SourceMap("main.go", 724, 1))).
+							WithSourceMap(dag.SourceMap("main.go", 725, 1))).
 					WithFunction(
 						dag.Function("Echo",
 							dag.TypeDef().WithKind(dagger.TypeDefKindStringKind)).
 							WithCachePolicy(dagger.FunctionCachePolicyPerSession).
-							WithSourceMap(dag.SourceMap("main.go", 452, 1)).
-							WithArg("message", dag.TypeDef().WithKind(dagger.TypeDefKindStringKind), dagger.FunctionWithArgOpts{SourceMap: dag.SourceMap("main.go", 452, 43)})).
+							WithSourceMap(dag.SourceMap("main.go", 453, 1)).
+							WithArg("message", dag.TypeDef().WithKind(dagger.TypeDefKindStringKind), dagger.FunctionWithArgOpts{SourceMap: dag.SourceMap("main.go", 453, 43)})).
 					WithFunction(
 						dag.Function("Encapsulate",
 							dag.TypeDef().WithKind(dagger.TypeDefKindVoidKind).WithOptional(true)).
@@ -889,7 +889,7 @@ func invoke(ctx context.Context, parentJSON []byte, parentName string, fnName st
 						dag.Function("ExecService",
 							dag.TypeDef().WithObject("Service")).
 							WithCachePolicy(dagger.FunctionCachePolicyPerSession).
-							WithSourceMap(dag.SourceMap("main.go", 598, 1))).
+							WithSourceMap(dag.SourceMap("main.go", 599, 1))).
 					WithFunction(
 						dag.Function("FailEffect",
 							dag.TypeDef().WithObject("Container")).
@@ -907,13 +907,13 @@ func invoke(ctx context.Context, parentJSON []byte, parentName string, fnName st
 							dag.TypeDef().WithKind(dagger.TypeDefKindVoidKind).WithOptional(true)).
 							WithDescription("FailLog runs a container that logs a message and then fails.").
 							WithCachePolicy(dagger.FunctionCachePolicyPerSession).
-							WithSourceMap(dag.SourceMap("main.go", 526, 1))).
+							WithSourceMap(dag.SourceMap("main.go", 527, 1))).
 					WithFunction(
 						dag.Function("FailLogNative",
 							dag.TypeDef().WithKind(dagger.TypeDefKindVoidKind).WithOptional(true)).
 							WithDescription("FailLogNative prints a message and then returns an error.").
 							WithCachePolicy(dagger.FunctionCachePolicyPerSession).
-							WithSourceMap(dag.SourceMap("main.go", 537, 1))).
+							WithSourceMap(dag.SourceMap("main.go", 538, 1))).
 					WithFunction(
 						dag.Function("FailMulti",
 							dag.TypeDef().WithKind(dagger.TypeDefKindVoidKind).WithOptional(true)).
@@ -925,34 +925,35 @@ func invoke(ctx context.Context, parentJSON []byte, parentName string, fnName st
 							dag.TypeDef().WithKind(dagger.TypeDefKindVoidKind).WithOptional(true)).
 							WithDescription("FailSlow fails after waiting for a certain amount of time.").
 							WithCachePolicy(dagger.FunctionCachePolicyPerSession).
-							WithSourceMap(dag.SourceMap("main.go", 545, 1)).
-							WithArg("after", dag.TypeDef().WithKind(dagger.TypeDefKindStringKind).WithOptional(true), dagger.FunctionWithArgOpts{SourceMap: dag.SourceMap("main.go", 548, 2), DefaultValue: dagger.JSON("\"10\"")})).
+							WithSourceMap(dag.SourceMap("main.go", 546, 1)).
+							WithArg("after", dag.TypeDef().WithKind(dagger.TypeDefKindStringKind).WithOptional(true), dagger.FunctionWithArgOpts{SourceMap: dag.SourceMap("main.go", 549, 2), DefaultValue: dagger.JSON("\"10\"")})).
 					WithFunction(
 						dag.Function("GenerateFail",
 							dag.TypeDef().WithObject("Changeset")).
 							WithDescription("GenerateFail is a generator whose changeset only evaluates -- and fails -- when\nit is forced during `dagger generate`'s merge. It exercises exec-error\nsurfacing: the reported error must name the failed command and its stderr, not\na bare \"exit code: N\". See dagger/dagger#13606.").
-							WithSourceMap(dag.SourceMap("main.go", 223, 1)).
+							WithCachePolicy(dagger.FunctionCachePolicyPerSession).
+							WithSourceMap(dag.SourceMap("main.go", 224, 1)).
 							WithGenerator()).
 					WithFunction(
 						dag.Function("GenerateStale",
 							dag.TypeDef().WithObject("Changeset")).
 							WithDescription("GenerateStale is a generator that always has changes to make, so its\nstaleness check fails and shows them.").
-							WithSourceMap(dag.SourceMap("main.go", 234, 1)).
+							WithSourceMap(dag.SourceMap("main.go", 235, 1)).
 							WithGenerator()).
 					WithFunction(
 						dag.Function("GitReadme",
 							dag.TypeDef().WithKind(dagger.TypeDefKindStringKind)).
 							WithCachePolicy(dagger.FunctionCachePolicyPerSession).
-							WithSourceMap(dag.SourceMap("main.go", 763, 1)).
-							WithArg("remote", dag.TypeDef().WithKind(dagger.TypeDefKindStringKind), dagger.FunctionWithArgOpts{SourceMap: dag.SourceMap("main.go", 763, 48)}).
-							WithArg("version", dag.TypeDef().WithKind(dagger.TypeDefKindStringKind), dagger.FunctionWithArgOpts{SourceMap: dag.SourceMap("main.go", 763, 63)})).
+							WithSourceMap(dag.SourceMap("main.go", 764, 1)).
+							WithArg("remote", dag.TypeDef().WithKind(dagger.TypeDefKindStringKind), dagger.FunctionWithArgOpts{SourceMap: dag.SourceMap("main.go", 764, 48)}).
+							WithArg("version", dag.TypeDef().WithKind(dagger.TypeDefKindStringKind), dagger.FunctionWithArgOpts{SourceMap: dag.SourceMap("main.go", 764, 63)})).
 					WithFunction(
 						dag.Function("HTTPReadme",
 							dag.TypeDef().WithKind(dagger.TypeDefKindStringKind)).
 							WithCachePolicy(dagger.FunctionCachePolicyPerSession).
-							WithSourceMap(dag.SourceMap("main.go", 770, 1)).
-							WithArg("remote", dag.TypeDef().WithKind(dagger.TypeDefKindStringKind), dagger.FunctionWithArgOpts{SourceMap: dag.SourceMap("main.go", 770, 49)}).
-							WithArg("version", dag.TypeDef().WithKind(dagger.TypeDefKindStringKind), dagger.FunctionWithArgOpts{SourceMap: dag.SourceMap("main.go", 770, 64)})).
+							WithSourceMap(dag.SourceMap("main.go", 771, 1)).
+							WithArg("remote", dag.TypeDef().WithKind(dagger.TypeDefKindStringKind), dagger.FunctionWithArgOpts{SourceMap: dag.SourceMap("main.go", 771, 49)}).
+							WithArg("version", dag.TypeDef().WithKind(dagger.TypeDefKindStringKind), dagger.FunctionWithArgOpts{SourceMap: dag.SourceMap("main.go", 771, 64)})).
 					WithFunction(
 						dag.Function("HelloWorld",
 							dag.TypeDef().WithKind(dagger.TypeDefKindStringKind)).
@@ -963,13 +964,13 @@ func invoke(ctx context.Context, parentJSON []byte, parentName string, fnName st
 						dag.Function("List",
 							dag.TypeDef().WithKind(dagger.TypeDefKindStringKind)).
 							WithCachePolicy(dagger.FunctionCachePolicyPerSession).
-							WithSourceMap(dag.SourceMap("main.go", 754, 1)).
-							WithArg("dir", dag.TypeDef().WithObject("Directory"), dagger.FunctionWithArgOpts{SourceMap: dag.SourceMap("main.go", 754, 43)})).
+							WithSourceMap(dag.SourceMap("main.go", 755, 1)).
+							WithArg("dir", dag.TypeDef().WithObject("Directory"), dagger.FunctionWithArgOpts{SourceMap: dag.SourceMap("main.go", 755, 43)})).
 					WithFunction(
 						dag.Function("LogStderr",
 							dag.TypeDef().WithKind(dagger.TypeDefKindVoidKind).WithOptional(true)).
 							WithCachePolicy(dagger.FunctionCachePolicyPerSession).
-							WithSourceMap(dag.SourceMap("main.go", 520, 1))).
+							WithSourceMap(dag.SourceMap("main.go", 521, 1))).
 					WithFunction(
 						dag.Function("LogStdout",
 							dag.TypeDef().WithKind(dagger.TypeDefKindVoidKind).WithOptional(true)).
@@ -979,88 +980,88 @@ func invoke(ctx context.Context, parentJSON []byte, parentName string, fnName st
 						dag.Function("LogWithChildren",
 							dag.TypeDef().WithKind(dagger.TypeDefKindStringKind)).
 							WithCachePolicy(dagger.FunctionCachePolicyPerSession).
-							WithSourceMap(dag.SourceMap("main.go", 866, 1))).
+							WithSourceMap(dag.SourceMap("main.go", 867, 1))).
 					WithFunction(
 						dag.Function("ManyLines",
 							dag.TypeDef().WithKind(dagger.TypeDefKindVoidKind).WithOptional(true)).
 							WithCachePolicy(dagger.FunctionCachePolicyPerSession).
-							WithSourceMap(dag.SourceMap("main.go", 253, 1)).
-							WithArg("n", dag.TypeDef().WithKind(dagger.TypeDefKindIntegerKind), dagger.FunctionWithArgOpts{SourceMap: dag.SourceMap("main.go", 253, 27)})).
+							WithSourceMap(dag.SourceMap("main.go", 254, 1)).
+							WithArg("n", dag.TypeDef().WithKind(dagger.TypeDefKindIntegerKind), dagger.FunctionWithArgOpts{SourceMap: dag.SourceMap("main.go", 254, 27)})).
 					WithFunction(
 						dag.Function("ManySpans",
 							dag.TypeDef().WithKind(dagger.TypeDefKindVoidKind).WithOptional(true)).
 							WithCachePolicy(dagger.FunctionCachePolicyPerSession).
-							WithSourceMap(dag.SourceMap("main.go", 386, 1)).
-							WithArg("n", dag.TypeDef().WithKind(dagger.TypeDefKindIntegerKind), dagger.FunctionWithArgOpts{SourceMap: dag.SourceMap("main.go", 388, 2)}).
-							WithArg("delayMs", dag.TypeDef().WithKind(dagger.TypeDefKindIntegerKind), dagger.FunctionWithArgOpts{SourceMap: dag.SourceMap("main.go", 390, 2), DefaultValue: dagger.JSON("0")})).
+							WithSourceMap(dag.SourceMap("main.go", 387, 1)).
+							WithArg("n", dag.TypeDef().WithKind(dagger.TypeDefKindIntegerKind), dagger.FunctionWithArgOpts{SourceMap: dag.SourceMap("main.go", 389, 2)}).
+							WithArg("delayMs", dag.TypeDef().WithKind(dagger.TypeDefKindIntegerKind), dagger.FunctionWithArgOpts{SourceMap: dag.SourceMap("main.go", 391, 2), DefaultValue: dagger.JSON("0")})).
 					WithFunction(
 						dag.Function("ModuleTypeReturnFail",
 							dag.TypeDef().WithObject("ModuleTypeReturn")).
 							WithCachePolicy(dagger.FunctionCachePolicyPerSession).
-							WithSourceMap(dag.SourceMap("main.go", 735, 1))).
+							WithSourceMap(dag.SourceMap("main.go", 736, 1))).
 					WithFunction(
 						dag.Function("NestedCalls",
 							dag.TypeDef().WithListOf(dag.TypeDef().WithKind(dagger.TypeDefKindStringKind))).
 							WithCachePolicy(dagger.FunctionCachePolicyPerSession).
-							WithSourceMap(dag.SourceMap("main.go", 801, 1))).
+							WithSourceMap(dag.SourceMap("main.go", 802, 1))).
 					WithFunction(
 						dag.Function("NoExecService",
 							dag.TypeDef().WithObject("Service")).
 							WithCachePolicy(dagger.FunctionCachePolicyPerSession).
-							WithSourceMap(dag.SourceMap("main.go", 639, 1))).
+							WithSourceMap(dag.SourceMap("main.go", 640, 1))).
 					WithFunction(
 						dag.Function("ObjectLists",
 							dag.TypeDef().WithKind(dagger.TypeDefKindStringKind)).
 							WithCachePolicy(dagger.FunctionCachePolicyPerSession).
-							WithSourceMap(dag.SourceMap("main.go", 788, 1))).
+							WithSourceMap(dag.SourceMap("main.go", 789, 1))).
 					WithFunction(
 						dag.Function("PartialProgress",
 							dag.TypeDef().WithKind(dagger.TypeDefKindVoidKind).WithOptional(true)).
 							WithDescription("PartialProgress emits synthetic streaming-progress log records (the\ndagger.io/progress.* convention) with hard-coded values that never reach\ncompletion, so the final frame deterministically renders partially filled\nbraille bars: complete, in-flight at various fractions, untouched, and\nindeterminate (unknown total). A child span overflows the per-row item\ncap to exercise +N truncation.").
 							WithCachePolicy(dagger.FunctionCachePolicyPerSession).
-							WithSourceMap(dag.SourceMap("main.go", 266, 1))).
+							WithSourceMap(dag.SourceMap("main.go", 267, 1))).
 					WithFunction(
 						dag.Function("PathArgs",
 							dag.TypeDef().WithKind(dagger.TypeDefKindVoidKind).WithOptional(true)).
 							WithCachePolicy(dagger.FunctionCachePolicyPerSession).
-							WithSourceMap(dag.SourceMap("main.go", 820, 1)).
-							WithArg("file", dag.TypeDef().WithObject("File"), dagger.FunctionWithArgOpts{SourceMap: dag.SourceMap("main.go", 822, 2)}).
-							WithArg("dir", dag.TypeDef().WithObject("Directory"), dagger.FunctionWithArgOpts{SourceMap: dag.SourceMap("main.go", 823, 2)}).
-							WithArg("contextFile", dag.TypeDef().WithObject("File").WithOptional(true), dagger.FunctionWithArgOpts{SourceMap: dag.SourceMap("main.go", 825, 2), DefaultPath: "main.go"}).
-							WithArg("contextDir", dag.TypeDef().WithObject("Directory").WithOptional(true), dagger.FunctionWithArgOpts{SourceMap: dag.SourceMap("main.go", 827, 2), DefaultPath: "."})).
+							WithSourceMap(dag.SourceMap("main.go", 821, 1)).
+							WithArg("file", dag.TypeDef().WithObject("File"), dagger.FunctionWithArgOpts{SourceMap: dag.SourceMap("main.go", 823, 2)}).
+							WithArg("dir", dag.TypeDef().WithObject("Directory"), dagger.FunctionWithArgOpts{SourceMap: dag.SourceMap("main.go", 824, 2)}).
+							WithArg("contextFile", dag.TypeDef().WithObject("File").WithOptional(true), dagger.FunctionWithArgOpts{SourceMap: dag.SourceMap("main.go", 826, 2), DefaultPath: "main.go"}).
+							WithArg("contextDir", dag.TypeDef().WithObject("Directory").WithOptional(true), dagger.FunctionWithArgOpts{SourceMap: dag.SourceMap("main.go", 828, 2), DefaultPath: "."})).
 					WithFunction(
 						dag.Function("Pending",
 							dag.TypeDef().WithKind(dagger.TypeDefKindVoidKind).WithOptional(true)).
 							WithCachePolicy(dagger.FunctionCachePolicyPerSession).
-							WithSourceMap(dag.SourceMap("main.go", 657, 1))).
+							WithSourceMap(dag.SourceMap("main.go", 658, 1))).
 					WithFunction(
 						dag.Function("PrimaryLines",
 							dag.TypeDef().WithKind(dagger.TypeDefKindStringKind)).
 							WithCachePolicy(dagger.FunctionCachePolicyPerSession).
-							WithSourceMap(dag.SourceMap("main.go", 244, 1)).
-							WithArg("n", dag.TypeDef().WithKind(dagger.TypeDefKindIntegerKind), dagger.FunctionWithArgOpts{SourceMap: dag.SourceMap("main.go", 244, 30)})).
+							WithSourceMap(dag.SourceMap("main.go", 245, 1)).
+							WithArg("n", dag.TypeDef().WithKind(dagger.TypeDefKindIntegerKind), dagger.FunctionWithArgOpts{SourceMap: dag.SourceMap("main.go", 245, 30)})).
 					WithFunction(
 						dag.Function("RevealAndLog",
 							dag.TypeDef().WithKind(dagger.TypeDefKindStringKind)).
 							WithCachePolicy(dagger.FunctionCachePolicyPerSession).
-							WithSourceMap(dag.SourceMap("main.go", 373, 1))).
+							WithSourceMap(dag.SourceMap("main.go", 374, 1))).
 					WithFunction(
 						dag.Function("RevealedSpans",
 							dag.TypeDef().WithKind(dagger.TypeDefKindStringKind)).
 							WithCachePolicy(dagger.FunctionCachePolicyPerSession).
-							WithSourceMap(dag.SourceMap("main.go", 344, 1))).
+							WithSourceMap(dag.SourceMap("main.go", 345, 1))).
 					WithFunction(
 						dag.Function("SameDiffClients",
 							dag.TypeDef().WithKind(dagger.TypeDefKindStringKind)).
 							WithCachePolicy(dagger.FunctionCachePolicyPerSession).
-							WithSourceMap(dag.SourceMap("main.go", 469, 1)).
-							WithArg("message", dag.TypeDef().WithKind(dagger.TypeDefKindStringKind), dagger.FunctionWithArgOpts{SourceMap: dag.SourceMap("main.go", 469, 54)})).
+							WithSourceMap(dag.SourceMap("main.go", 470, 1)).
+							WithArg("message", dag.TypeDef().WithKind(dagger.TypeDefKindStringKind), dagger.FunctionWithArgOpts{SourceMap: dag.SourceMap("main.go", 470, 54)})).
 					WithFunction(
 						dag.Function("ServiceErrorAttribution",
 							dag.TypeDef().WithKind(dagger.TypeDefKindVoidKind).WithOptional(true)).
 							WithDescription("ServiceErrorAttribution binds a container to a service that logs and then\nexits non-zero, exercising service-exit failure attribution back to the\n.asService call that returned it.").
 							WithCachePolicy(dagger.FunctionCachePolicyPerSession).
-							WithSourceMap(dag.SourceMap("main.go", 622, 1))).
+							WithSourceMap(dag.SourceMap("main.go", 623, 1))).
 					WithFunction(
 						dag.Function("Spam",
 							dag.TypeDef().WithObject("Container")).
@@ -1072,17 +1073,17 @@ func invoke(ctx context.Context, parentJSON []byte, parentName string, fnName st
 							dag.TypeDef().WithKind(dagger.TypeDefKindVoidKind).WithOptional(true)).
 							WithDescription("Continuously prints batches of logs on an interval (default 1 per second).").
 							WithCachePolicy(dagger.FunctionCachePolicyPerSession).
-							WithSourceMap(dag.SourceMap("main.go", 427, 1)).
-							WithArg("batchSize", dag.TypeDef().WithKind(dagger.TypeDefKindIntegerKind).WithOptional(true), dagger.FunctionWithArgOpts{SourceMap: dag.SourceMap("main.go", 431, 2), DefaultValue: dagger.JSON("1")}).
-							WithArg("delayMs", dag.TypeDef().WithKind(dagger.TypeDefKindIntegerKind).WithOptional(true), dagger.FunctionWithArgOpts{SourceMap: dag.SourceMap("main.go", 434, 2), DefaultValue: dagger.JSON("1000")})).
+							WithSourceMap(dag.SourceMap("main.go", 428, 1)).
+							WithArg("batchSize", dag.TypeDef().WithKind(dagger.TypeDefKindIntegerKind).WithOptional(true), dagger.FunctionWithArgOpts{SourceMap: dag.SourceMap("main.go", 432, 2), DefaultValue: dagger.JSON("1")}).
+							WithArg("delayMs", dag.TypeDef().WithKind(dagger.TypeDefKindIntegerKind).WithOptional(true), dagger.FunctionWithArgOpts{SourceMap: dag.SourceMap("main.go", 435, 2), DefaultValue: dagger.JSON("1000")})).
 					WithFunction(
 						dag.Function("StreamingLogs",
 							dag.TypeDef().WithKind(dagger.TypeDefKindVoidKind).WithOptional(true)).
 							WithDescription("Continuously prints batches of logs on an interval (default 1 per second).").
 							WithCachePolicy(dagger.FunctionCachePolicyPerSession).
-							WithSourceMap(dag.SourceMap("main.go", 401, 1)).
-							WithArg("batchSize", dag.TypeDef().WithKind(dagger.TypeDefKindIntegerKind).WithOptional(true), dagger.FunctionWithArgOpts{SourceMap: dag.SourceMap("main.go", 405, 2), DefaultValue: dagger.JSON("1")}).
-							WithArg("delayMs", dag.TypeDef().WithKind(dagger.TypeDefKindIntegerKind).WithOptional(true), dagger.FunctionWithArgOpts{SourceMap: dag.SourceMap("main.go", 408, 2), DefaultValue: dagger.JSON("1000")})).
+							WithSourceMap(dag.SourceMap("main.go", 402, 1)).
+							WithArg("batchSize", dag.TypeDef().WithKind(dagger.TypeDefKindIntegerKind).WithOptional(true), dagger.FunctionWithArgOpts{SourceMap: dag.SourceMap("main.go", 406, 2), DefaultValue: dagger.JSON("1")}).
+							WithArg("delayMs", dag.TypeDef().WithKind(dagger.TypeDefKindIntegerKind).WithOptional(true), dagger.FunctionWithArgOpts{SourceMap: dag.SourceMap("main.go", 409, 2), DefaultValue: dagger.JSON("1000")})).
 					WithFunction(
 						dag.Function("Terminal",
 							dag.TypeDef().WithObject("Container")).
@@ -1099,39 +1100,39 @@ func invoke(ctx context.Context, parentJSON []byte, parentName string, fnName st
 						dag.Function("TraceFunctionCalls",
 							dag.TypeDef().WithKind(dagger.TypeDefKindVoidKind).WithOptional(true)).
 							WithCachePolicy(dagger.FunctionCachePolicyPerSession).
-							WithSourceMap(dag.SourceMap("main.go", 843, 1))).
+							WithSourceMap(dag.SourceMap("main.go", 844, 1))).
 					WithFunction(
 						dag.Function("TraceRemoteFunctionCalls",
 							dag.TypeDef().WithKind(dagger.TypeDefKindVoidKind).WithOptional(true)).
 							WithCachePolicy(dagger.FunctionCachePolicyPerSession).
-							WithSourceMap(dag.SourceMap("main.go", 860, 1))).
+							WithSourceMap(dag.SourceMap("main.go", 861, 1))).
 					WithFunction(
 						dag.Function("TransientProgress",
 							dag.TypeDef().WithKind(dagger.TypeDefKindVoidKind).WithOptional(true)).
 							WithDescription("TransientProgress runs a long-lived \"syncing layers\" span (collapsed by\ndefault, so its descendants' progress rolls up onto its row) containing\na storm of transfers that complete instantly and one that stays in\nflight. Exercises the roll-up's quick-transfer fold: the quick ones\nnever earn a live row and merge into one summary line in the final\nreport (\"1 transfer, 3 fetches ...\"), while the in-flight transfer\nappears live once it's been active past the threshold and keeps its own\nrow in the report.").
 							WithCachePolicy(dagger.FunctionCachePolicyPerSession).
-							WithSourceMap(dag.SourceMap("main.go", 310, 1))).
+							WithSourceMap(dag.SourceMap("main.go", 311, 1))).
 					WithFunction(
 						dag.Function("Uppercase",
 							dag.TypeDef().WithKind(dagger.TypeDefKindStringKind)).
 							WithCachePolicy(dagger.FunctionCachePolicyPerSession).
-							WithSourceMap(dag.SourceMap("main.go", 460, 1)).
-							WithArg("message", dag.TypeDef().WithKind(dagger.TypeDefKindStringKind), dagger.FunctionWithArgOpts{SourceMap: dag.SourceMap("main.go", 460, 48)})).
+							WithSourceMap(dag.SourceMap("main.go", 461, 1)).
+							WithArg("message", dag.TypeDef().WithKind(dagger.TypeDefKindStringKind), dagger.FunctionWithArgOpts{SourceMap: dag.SourceMap("main.go", 461, 48)})).
 					WithFunction(
 						dag.Function("UseCachedExecService",
 							dag.TypeDef().WithKind(dagger.TypeDefKindVoidKind).WithOptional(true)).
 							WithCachePolicy(dagger.FunctionCachePolicyPerSession).
-							WithSourceMap(dag.SourceMap("main.go", 587, 1))).
+							WithSourceMap(dag.SourceMap("main.go", 588, 1))).
 					WithFunction(
 						dag.Function("UseExecService",
 							dag.TypeDef().WithKind(dagger.TypeDefKindVoidKind).WithOptional(true)).
 							WithCachePolicy(dagger.FunctionCachePolicyPerSession).
-							WithSourceMap(dag.SourceMap("main.go", 608, 1))).
+							WithSourceMap(dag.SourceMap("main.go", 609, 1))).
 					WithFunction(
 						dag.Function("UseNoExecService",
 							dag.TypeDef().WithKind(dagger.TypeDefKindStringKind)).
 							WithCachePolicy(dagger.FunctionCachePolicyPerSession).
-							WithSourceMap(dag.SourceMap("main.go", 647, 1))).
+							WithSourceMap(dag.SourceMap("main.go", 648, 1))).
 					WithField("Num", dag.TypeDef().WithKind(dagger.TypeDefKindIntegerKind), dagger.TypeDefWithFieldOpts{SourceMap: dag.SourceMap("main.go", 22, 2)})).
 			WithObject(
 				dag.TypeDef().WithObject("ModuleTypeReturn", dagger.TypeDefWithObjectOpts{SourceMap: dag.SourceMap("main.go", 25, 6)}).

@@ -24,13 +24,18 @@ type pathTreeEntry struct {
 }
 
 // NewPathTree builds a tree from the slash-separated paths of everything in it
-// that isn't a directory. Their parents are its directories.
+// that isn't a directory. Their parents are its directories. A path ending in a
+// slash is a directory, which names one with nothing in it.
 func NewPathTree(files []string) *PathTree {
 	t := &PathTree{
 		children: map[string][]pathTreeEntry{},
 		dirs:     map[string]int{"": 0},
 	}
 	for _, file := range files {
+		if dir, ok := strings.CutSuffix(file, "/"); ok {
+			t.add(dir, true)
+			continue
+		}
 		t.add(file, false)
 		for dir := path.Dir(file); ; dir = path.Dir(dir) {
 			if dir == "." {

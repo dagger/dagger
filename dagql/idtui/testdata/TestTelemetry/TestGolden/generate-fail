@@ -1,7 +1,7 @@
 Expected stderr:
 
 GENERATORS  ✘ 1 failed
-✘ dag://?name=generateFail X.Xs ERROR
+✘ Viztest.generateFail X.Xs ERROR
   ✘ withExec sh -c 'echo boom >&2; exit 3' X.Xs ERROR
   ┃ boom
   ! exit code: 3

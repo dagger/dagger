@@ -65,15 +65,14 @@ func (*Part) Run() error { panic("check evaluated") }
 			for _, command := range [][]string{{"check", "-l"}, {"list", "checks"}} {
 				out, err := ctr.With(daggerExec(append(command, "-a", "items/run?CollectionsItems=items.a", "-f=cli")...)).Stdout(ctx)
 				require.NoError(t, err)
-				require.Contains(t, out, "--collections-item=items.a")
-
-				require.Contains(t, out, "--name=run")
 				replay := append(append([]string{}, command...), "-a", "-f=link")
 				prefix := "dagger check"
 				if command[0] == "list" {
 					prefix = "dagger list checks"
 				}
-				replay = append(replay, collectionCLIFields(t, out, prefix)...)
+				fields := collectionCLIFields(t, out, prefix)
+				require.Equal(t, []string{"dag://#CollectionsItem.run&collections-item=items.a"}, fields)
+				replay = append(replay, fields...)
 				links, err := ctr.With(daggerExec(replay...)).Stdout(ctx)
 				require.NoError(t, err)
 				require.NotEmpty(t, strings.TrimSpace(links))

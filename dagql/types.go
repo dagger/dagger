@@ -1383,6 +1383,38 @@ type valueEnumerable interface {
 	valueEnumerable()
 }
 
+// detachedListItem is the i-th (1-based) item of the list recorded as call,
+// as a detached result. The result holds the one copy of the list's call made
+// for it, with the item's position and type.
+func detachedListItem[T Typed](call *ResultCall, i int, item T) Result[T] {
+	itemCall := call.clone()
+	itemCall.Nth = int64(i)
+	if itemCall.Type != nil {
+		itemCall.Type = itemCall.Type.Elem
+	}
+	return Result[T]{
+		shared: &sharedResult{
+			self:       item,
+			resultCall: itemCall,
+			hasValue:   true,
+		},
+	}
+}
+
+// plainValueList reports whether list is a list of strings, integers or
+// booleans. No item of it holds a part, a snapshot or anything to release, and
+// none fails to encode, so a walk of a list's items for those, and the
+// description of its parts, have nothing to do for them and need not make a
+// result for each, with a copy of the list's call. A list of floats is not
+// one: a NaN item fails to encode, and the description reports it.
+func plainValueList(list Enumerable) bool {
+	switch list.(type) {
+	case Array[String], Array[Int], Array[Boolean]:
+		return true
+	}
+	return false
+}
+
 // leafValues returns the elements of a valueEnumerable as resolvePath would
 // render them as leaves of a query through NthValue: a null nullable is nil,
 // and a non-null one is its value.
@@ -1587,12 +1619,7 @@ func (arr Array[T]) NthValue(i int, call *ResultCall) (AnyResult, error) {
 	if call == nil {
 		return nil, fmt.Errorf("index %d from %T without call frame", i, arr)
 	}
-	elemCall := call.clone()
-	elemCall.Nth = int64(i)
-	if elemCall.Type != nil {
-		elemCall.Type = elemCall.Type.Elem
-	}
-	return newDetachedResult(elemCall, t), nil
+	return detachedListItem(call, i, t), nil
 }
 
 func (Array[T]) valueEnumerable() {}

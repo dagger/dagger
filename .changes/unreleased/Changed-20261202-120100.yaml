@@ -1,0 +1,7 @@
+kind: Changed
+body: |
+  A generator's staleness check is identified by the generator's own call, not by the listing it was selected from, so an edit to something the generator does not read leaves it the same check. Planning the checks of a large workspace takes a fraction of the time and memory.
+time: 2026-12-02T12:01:00Z
+custom:
+  Author: sipsma
+  PR: "15325"

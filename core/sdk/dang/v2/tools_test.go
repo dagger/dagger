@@ -212,7 +212,7 @@ func TestDangCheckWorkspaceScope(t *testing.T) {
 	t.Run("a type error says what exists", func(t *testing.T) {
 		out := checkTest(t, sc, "let names = [\"b\", \"a\"]\nnames.findFirst { n => n == \"a\" }", "")
 		require.Contains(t, out, "<check>:2:1: error: list does not have method \"findFirst\"\n  closest: find { item: a => Boolean! }: a?  returns the first element")
-		require.Contains(t, out, "\n  [String!]! has 25 members: all any contains")
+		require.Contains(t, out, "\n  [String!]! has 26 members: all any contains")
 		out = checkTest(t, sc, `ws.directry(path: ".")`, "")
 		require.Contains(t, out, "\n  closest: directory(path: String!): Dagger.Directory!  Returns a Directory from the workspace.\n")
 	})

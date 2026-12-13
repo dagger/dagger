@@ -2,7 +2,7 @@
 name = "main"
 version = "0.0.0"
 requires-python = ">=3.13"
-dependencies = ["asyncer", "dagger-io"]
+dependencies = ["asyncer", "dagger-io", "sniffio>=1.3.1"]
 
 [tool.uv.sources]
 dagger-io = { path = "sdk", editable = true }

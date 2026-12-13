@@ -2,6 +2,7 @@ package git
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -404,6 +405,64 @@ func TestPackCheckoutDetachedHead(t *testing.T) {
 	gitCmd(t, home, "", "init", fetchDir)
 	gitCmd(t, home, fetchDir, "fetch", bundlePath, "HEAD")
 	require.Equal(t, head, gitCmd(t, home, fetchDir, "rev-parse", "FETCH_HEAD"))
+}
+
+// TestPackCheckoutShallowClone checks that the pack of a shallow clone says
+// where its history is cut, so that a repository that knows it can fetch the
+// bundle; that the checkout's state changes when its history is deepened; and
+// that its pack is whole even when the engine names what it holds.
+func TestPackCheckoutShallowClone(t *testing.T) {
+	skipIfNoGit(t)
+
+	full, home := initRepo(t, "main")
+	commitFile(t, full, home, "a.txt", "one", "first")
+	commitFile(t, full, home, "b.txt", "two", "second")
+	second := gitCmd(t, home, full, "rev-parse", "HEAD")
+	commitFile(t, full, home, "c.txt", "three", "third")
+	third := gitCmd(t, home, full, "rev-parse", "HEAD")
+	require.Empty(t, packCheckout(t, full).metadata(t).GetShallow(), "a complete history is cut nowhere")
+
+	shallow := filepath.Join(t.TempDir(), "shallow")
+	gitCmd(t, home, "", "clone", "-q", "--depth", "1", "file://"+full, shallow)
+	srv := packCheckout(t, shallow)
+	meta := srv.metadata(t)
+	require.Equal(t, third, meta.GetHeadSha())
+	require.Equal(t, []string{third}, meta.GetShallow())
+
+	// Fetched as the engine fetches it, into an empty repository: it fails
+	// on the missing parent unless the repository knows where the history
+	// is cut.
+	bundlePath := srv.writeBundle(t)
+	fetch := func(boundary []string) error {
+		dir := filepath.Join(t.TempDir(), "fetch")
+		gitCmd(t, home, "", "init", "-q", dir)
+		if len(boundary) > 0 {
+			require.NoError(t, os.WriteFile(filepath.Join(dir, ".git", "shallow"), []byte(strings.Join(boundary, "\n")+"\n"), 0o644))
+		}
+		cmd := exec.Command("git", "-C", dir, "fetch", "-q", bundlePath, "+refs/*:refs/*", "HEAD")
+		cmd.Env = gitEnv(home)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			return fmt.Errorf("%w: %s", err, out)
+		}
+		return nil
+	}
+	require.Error(t, fetch(nil))
+	require.NoError(t, fetch(meta.GetShallow()))
+
+	// What the engine holds does not bound the pack of a shallow clone.
+	srv = &fakePackCheckoutServer{ctx: context.Background()}
+	require.NoError(t, GitAttachable{}.PackCheckout(&PackCheckoutRequest{CheckoutPath: shallow, HaveShas: []string{third}}, srv))
+	require.False(t, srv.metadata(t).GetRelativeToHaves())
+	require.Positive(t, srv.chunkCount())
+
+	// Deepening moves no ref, but it is another state of the checkout.
+	before := checkoutDigest(t, shallow)
+	gitCmd(t, home, shallow, "fetch", "-q", "--deepen=1")
+	require.NotEqual(t, before, checkoutDigest(t, shallow))
+	require.Equal(t, []string{second}, packCheckout(t, shallow).metadata(t).GetShallow())
+	gitCmd(t, home, shallow, "fetch", "-q", "--unshallow")
+	require.Empty(t, packCheckout(t, shallow).metadata(t).GetShallow())
 }
 
 func TestPackCheckoutUnbornRepo(t *testing.T) {

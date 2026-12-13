@@ -3626,6 +3626,17 @@ type sharedResult struct {
 	// first use and was taken back (takeBackRefusedMerged). Guarded by
 	// egraphMu.
 	payloadRefused bool
+	// registered is set by putResultLocked, before the result enters
+	// resultsByID, and never cleared: a result that is, or once was, in the
+	// cache. A walk finds a result's frame by ID only through resultsByID, so
+	// the frame of a result that isn't registered can't be behind anything a
+	// walk memoized. Guarded by resultCallMu, which putResultLocked takes to
+	// set it and storeResultCall holds to read it; id, which putResultLocked's
+	// callers write under egraphMu alone, can't be read there. A plain bool
+	// because it sits in the padding after the bools above, where the entry
+	// has room (TestAnEntryFitsGosSizeClassOf576Bytes); an atomic.Bool is four
+	// bytes and doesn't fit. See registeredFrameReplacements.
+	registered bool
 
 	onRelease OnReleaseFunc
 	// deps tracks exact materialized child-result dependencies used for
@@ -4021,6 +4032,9 @@ func (res *sharedResult) storeResultCall(frame *ResultCall) {
 	res.resultCallMu.Lock()
 	if res.resultCall != nil && res.resultCall != frame {
 		resultCallFrameGeneration.Add(1)
+		if res.registered {
+			registeredFrameReplacements.Add(1)
+		}
 	}
 	res.resultCall = frame
 	if frame != nil {
@@ -6899,6 +6913,10 @@ func (c *Cache) cacheMetadataEstimateLocked() CacheMetadataEstimate {
 
 // putResultLocked registers res under its ID. Requires egraphMu for writing.
 func (c *Cache) putResultLocked(res *sharedResult) {
+	// Before the result can be found by its ID: see registeredFrameReplacements.
+	res.resultCallMu.Lock()
+	res.registered = true
+	res.resultCallMu.Unlock()
 	old := c.resultsByID[res.id]
 	if old == res {
 		return

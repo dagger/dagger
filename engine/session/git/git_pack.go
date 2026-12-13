@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 )
@@ -38,7 +39,8 @@ const (
 
 // CheckoutState reports a digest identifying the current git state of a local
 // checkout: HEAD, the symbolic HEAD, the object format, branch and tag refs,
-// named remotes and upstream selection. The engine uses it as a cache key:
+// named remotes and upstream selection, and where the history of a shallow
+// clone is cut. The engine uses it as a cache key:
 // a checkout is only re-packed when this state changes, not on every read.
 //
 // A checkout with no .git entry at its root reports NOT_A_REPO, which the
@@ -157,8 +159,14 @@ func (s GitAttachable) PackCheckout(req *PackCheckoutRequest, srv Git_PackChecko
 	bundlePath := filepath.Join(tmpDir, "checkout.bundle")
 
 	// The engine names the ref targets of a reconstruction it already holds;
-	// those the checkout also has bound what it needs to receive.
-	haves, err := checkoutHaves(ctx, checkout, req.GetHaveShas())
+	// those the checkout also has bound what it needs to receive. A shallow
+	// checkout is packed whole: built on an earlier reconstruction, its pack
+	// could hold commits whose parents neither of them has.
+	haveShas := req.GetHaveShas()
+	if len(state.shallow) > 0 {
+		haveShas = nil
+	}
+	haves, err := checkoutHaves(ctx, checkout, haveShas)
 	if err != nil {
 		return sendErr(PACK_FAILED, err.Error())
 	}
@@ -192,6 +200,7 @@ func (s GitAttachable) PackCheckout(req *PackCheckoutRequest, srv Git_PackChecko
 				HasRemoteMetadata: true,
 				RelativeToHaves:   len(haves) > 0,
 				Refs:              refs,
+				Shallow:           state.shallow,
 			},
 		},
 	}); err != nil {
@@ -272,11 +281,12 @@ type checkoutState struct {
 	remotes        []*CheckoutRemote
 	upstreamRemote string
 	remoteDigest   string
+	shallow        []string // where a shallow clone's history is cut, sorted
 }
 
 func (state checkoutState) digest() string {
 	remoteJSON, _ := json.Marshal(state.remotes)
-	sum := sha256.Sum256([]byte(strings.Join([]string{
+	fields := []string{
 		state.headSHA,
 		state.headRef,
 		state.objectFormat,
@@ -284,7 +294,11 @@ func (state checkoutState) digest() string {
 		string(remoteJSON),
 		state.upstreamRemote,
 		state.remoteDigest,
-	}, "\x00")))
+	}
+	if len(state.shallow) > 0 {
+		fields = append(fields, strings.Join(state.shallow, " "))
+	}
+	sum := sha256.Sum256([]byte(strings.Join(fields, "\x00")))
 	return hex.EncodeToString(sum[:])
 }
 
@@ -319,7 +333,37 @@ func collectCheckoutState(ctx context.Context, checkout string) (checkoutState, 
 	if err != nil {
 		return state, err
 	}
+	state.shallow, err = checkoutShallow(ctx, checkout)
+	if err != nil {
+		return state, err
+	}
 	return state, nil
+}
+
+// checkoutShallow returns the commits at which the history of a shallow clone
+// is cut, sorted, and nothing for a complete history. Git has no command that
+// lists them: they are read from the file Git keeps them in, where Git says it
+// is. A git that does not know the question answers with something else, and
+// the checkout is read as complete.
+func checkoutShallow(ctx context.Context, checkout string) ([]string, error) {
+	out, err := runHostGit(ctx, checkout, "rev-parse", "--is-shallow-repository", "--git-path", "shallow")
+	if err != nil {
+		return nil, err
+	}
+	isShallow, file, _ := strings.Cut(strings.TrimSpace(out), "\n")
+	if isShallow != "true" {
+		return nil, nil
+	}
+	if !filepath.IsAbs(file) {
+		file = filepath.Join(checkout, file)
+	}
+	data, err := os.ReadFile(file)
+	if err != nil {
+		return nil, fmt.Errorf("read shallow boundary: %w", err)
+	}
+	shallow := strings.Fields(string(data))
+	slices.Sort(shallow)
+	return slices.Compact(shallow), nil
 }
 
 // refList returns the branch and tag refs the state records.

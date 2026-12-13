@@ -164,7 +164,7 @@ func TestDangSourceMessageFromModule(t *testing.T) {
 	require.True(t, isDangSourceError(report))
 	var stderr bytes.Buffer
 	err := reportDangSourceError(&stderr, report)
-	require.EqualError(t, err, "unresolved type: IntentionallyUndefinedType")
+	require.EqualError(t, err, `type "IntentionallyUndefinedType" not found`)
 	require.Contains(t, stderr.String(), "main.dang:")
 	require.Contains(t, stderr.String(), `hello: IntentionallyUndefinedType! { "hi" }`)
 }

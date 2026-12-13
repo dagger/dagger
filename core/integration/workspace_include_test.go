@@ -854,7 +854,7 @@ func (WorkspaceIncludeSuite) TestAConsumerSkipsTheChecksOfAnInheritedModule(ctx 
 
 	out, err := withModule("[[include]]\nsource = \"./common\"\n").WithExec([]string{"dagger", "check", "-l", "-f=link"}).Stdout(ctx)
 	require.NoError(t, err)
-	require.Equal(t, "dag+check://\n", out)
+	require.Equal(t, "dag://#Example.verify\n", out)
 
 	skipping := withModule("[[include]]\nsource = \"./common\"\n\n[modules.example]\ncheck.skip = [\"*\"]\n")
 	out, err = skipping.WithExec([]string{"dagger", "check", "-l", "-f=link"}).Stdout(ctx)

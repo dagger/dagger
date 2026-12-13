@@ -42,20 +42,22 @@ type functionSpec struct {
 }
 
 var functions = []functionSpec{
-	{Name: "phpClientDev", Receiver: "PhpClientDev", FnName: "", Args: map[string]argumentSpec{"workspaceDir": {Required: false, Default: "", Encoding: "string"}, "sourcePath": {Required: false, Default: "\"sdk/php\"", Encoding: "string"}, "clientDockerConfig": {Required: false, Default: "", Encoding: "string"}, "ws": {Required: false, Default: "", Encoding: "string"}}},
-	{Name: "api", Receiver: "PhpClientDev", FnName: "API", Args: map[string]argumentSpec{}},
-	{Name: "baseContainer", Receiver: "PhpClientDev", FnName: "BaseContainer", Args: map[string]argumentSpec{}},
+	{Name: "phpClientDev", Receiver: "PhpClientDev", FnName: "", Args: map[string]argumentSpec{"workspaceDir": {Required: false, Default: "", Encoding: "string"}, "sourcePath": {Required: false, Default: "\"sdk/php\"", Encoding: "string"}, "clientDockerConfig": {Required: false, Default: "", Encoding: "string"}}},
+	{Name: "baseContainer", Receiver: "PhpClientDev", FnName: "BaseContainer", Args: map[string]argumentSpec{"ws": {Required: false, Default: "", Encoding: "string"}}},
 	{Name: "changes", Receiver: "PhpClientDev", FnName: "Changes", Args: map[string]argumentSpec{}},
-	{Name: "devContainer", Receiver: "PhpClientDev", FnName: "DevContainer", Args: map[string]argumentSpec{"runInstall": {Required: false, Default: "\"false\"", Encoding: "json"}}},
-	{Name: "libraries", Receiver: "PhpClientDev", FnName: "Libraries", Args: map[string]argumentSpec{"version": {Required: true, Default: "", Encoding: "string"}, "requirement": {Required: false, Default: "", Encoding: "string"}}},
+	{Name: "devContainer", Receiver: "PhpClientDev", FnName: "DevContainer", Args: map[string]argumentSpec{"ws": {Required: false, Default: "", Encoding: "string"}, "runInstall": {Required: false, Default: "\"false\"", Encoding: "json"}}},
+	{Name: "engine", Receiver: "PhpClientDev", FnName: "Engine", Args: map[string]argumentSpec{"ws": {Required: false, Default: "", Encoding: "string"}}},
+	{Name: "libraries", Receiver: "PhpClientDev", FnName: "Libraries", Args: map[string]argumentSpec{"ws": {Required: false, Default: "", Encoding: "string"}, "version": {Required: true, Default: "", Encoding: "string"}, "requirement": {Required: false, Default: "", Encoding: "string"}}},
 	{Name: "phpCodeSniffer", Receiver: "PhpClientDev", FnName: "PhpCodeSniffer", Args: map[string]argumentSpec{}},
 	{Name: "phpStan", Receiver: "PhpClientDev", FnName: "PhpStan", Args: map[string]argumentSpec{}},
-	{Name: "release", Receiver: "PhpClientDev", FnName: "Release", Args: map[string]argumentSpec{"sourceTag": {Required: true, Default: "", Encoding: "string"}, "dest": {Required: false, Default: "\"https://github.com/dagger/dagger-php-sdk.git\"", Encoding: "string"}, "clientsCoreDest": {Required: false, Default: "\"https://github.com/dagger/dagger-php-clients-core.git\"", Encoding: "string"}, "githubToken": {Required: false, Default: "", Encoding: "string"}}},
-	{Name: "releaseDryRun", Receiver: "PhpClientDev", FnName: "ReleaseDryRun", Args: map[string]argumentSpec{"sourceTag": {Required: false, Default: "\"main\"", Encoding: "string"}, "destRemote": {Required: false, Default: "\"https://github.com/dagger/dagger-php-sdk.git\"", Encoding: "string"}, "clientsCoreDestRemote": {Required: false, Default: "\"https://github.com/dagger/dagger-php-clients-core.git\"", Encoding: "string"}}},
+	{Name: "release", Receiver: "PhpClientDev", FnName: "Release", Args: map[string]argumentSpec{"ws": {Required: false, Default: "", Encoding: "string"}, "sourceTag": {Required: true, Default: "", Encoding: "string"}, "dest": {Required: false, Default: "\"https://github.com/dagger/dagger-php-sdk.git\"", Encoding: "string"}, "clientsCoreDest": {Required: false, Default: "\"https://github.com/dagger/dagger-php-clients-core.git\"", Encoding: "string"}, "githubToken": {Required: false, Default: "", Encoding: "string"}}},
+	{Name: "releaseDryRun", Receiver: "PhpClientDev", FnName: "ReleaseDryRun", Args: map[string]argumentSpec{"ws": {Required: false, Default: "", Encoding: "string"}, "sourceTag": {Required: false, Default: "\"main\"", Encoding: "string"}, "destRemote": {Required: false, Default: "\"https://github.com/dagger/dagger-php-sdk.git\"", Encoding: "string"}, "clientsCoreDestRemote": {Required: false, Default: "\"https://github.com/dagger/dagger-php-clients-core.git\"", Encoding: "string"}}},
 	{Name: "source", Receiver: "PhpClientDev", FnName: "Source", Args: map[string]argumentSpec{}},
-	{Name: "test", Receiver: "PhpClientDev", FnName: "Test", Args: map[string]argumentSpec{}},
 	{Name: "versionFromTag", Receiver: "PhpClientDev", FnName: "VersionFromTag", Args: map[string]argumentSpec{"tag": {Required: true, Default: "", Encoding: "string"}}},
-	{Name: "withGeneratedClient", Receiver: "PhpClientDev", FnName: "WithGeneratedClient", Args: map[string]argumentSpec{}},
+	{Name: "withGeneratedClient", Receiver: "PhpClientDev", FnName: "WithGeneratedClient", Args: map[string]argumentSpec{"ws": {Required: false, Default: "", Encoding: "string"}}},
+	{Name: "engineChecks", Receiver: "EngineChecks", FnName: "", Args: map[string]argumentSpec{}},
+	{Name: "api", Receiver: "EngineChecks", FnName: "API", Args: map[string]argumentSpec{}},
+	{Name: "test", Receiver: "EngineChecks", FnName: "Test", Args: map[string]argumentSpec{}},
 }
 
 func main() {

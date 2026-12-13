@@ -28,7 +28,6 @@ func TestCheckCollectionMetadataViews(t *testing.T) {
 			view := call.View(engine.APIViewVersion(tc.version))
 			_, srv := newNestingTestServer(t, view)
 			schema := srv.SchemaForView(view)
-			require.Equal(t, tc.visible, schema.Types["Artifact"].Fields.ForName("__checkGroup") != nil)
 			address := schema.Types["Check"].Fields.ForName("__withAddress")
 			require.NotNil(t, address)
 			require.NotNil(t, address.Arguments.ForName("address"))

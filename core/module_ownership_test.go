@@ -190,7 +190,12 @@ func (f *moduleOwnershipTest) release(ctx context.Context) {
 }
 
 type moduleOwnershipModuleOpts struct {
-	variant             string
+	variant string
+	// installedAs installs the module under another name than its source's.
+	installedAs string
+	// revision, if set, gives the module's source a context directory of its
+	// own, whose digest is made from it.
+	revision            string
 	explicitConstructor bool
 	deps                []Mod
 	includeSelf         bool
@@ -208,9 +213,19 @@ func (f *moduleOwnershipTest) module(ctx context.Context, name string, opts modu
 		SDKImpl:            f.runtime,
 		UserDefaults:       NewEnvFile(true),
 	}
-	srcRes := newTypeDefDetachedResult(f.t, f.dag, "ownership-source-"+name, src)
+	srcOp := "ownership-source-" + name
+	if opts.revision != "" {
+		srcOp += "-" + opts.revision
+		src.ContextDirectory = newTypeDefDetachedResult(f.t, f.dag, "ownership-context-"+opts.revision,
+			&Directory{filesDigest: digest.FromString(opts.revision)})
+	}
+	srcRes := newTypeDefDetachedResult(f.t, f.dag, srcOp, src)
+	installed := name
+	if opts.installedAs != "" {
+		installed = opts.installedAs
+	}
 	mod := &Module{
-		NameField:             name,
+		NameField:             installed,
 		OriginalName:          name,
 		Source:                dagql.NonNull(srcRes),
 		Deps:                  NewSchemaBuilder(f.root, opts.deps),

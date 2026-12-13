@@ -226,7 +226,7 @@ func (WorkspaceSuite) TestGitWorkspaceLoadsWithoutItsWholeTree(ctx context.Conte
 
 			out, err := base.With(workspaceSelectionDaggerExec("-W", ref, "check", "-l", "-f=link")).Stdout(ctx)
 			require.NoError(t, err)
-			require.Equal(t, "dag+check://\n", out)
+			require.Equal(t, "dag://#Probe.verify\n", out)
 
 			out, err = base.With(workspaceSelectionDaggerCall("-W", ref, "probe", "hello")).Stdout(ctx)
 			require.NoError(t, err)

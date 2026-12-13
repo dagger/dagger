@@ -373,8 +373,8 @@ func (PHPSuite) TestCheck(ctx context.Context, t *testctx.T) {
 			CombinedOutput(ctx)
 
 		require.NoError(t, err)
-		require.Regexp(t, `dag\+check://\?name=passing .*OK`, out)
-		require.Regexp(t, `dag\+check://\?name=passingContainer .*OK`, out)
+		require.Regexp(t, `Checks\.passing .*OK`, out)
+		require.Regexp(t, `Checks\.passingContainer .*OK`, out)
 	})
 
 	t.Run("run failing checks", func(ctx context.Context, t *testctx.T) {
@@ -385,8 +385,8 @@ func (PHPSuite) TestCheck(ctx context.Context, t *testctx.T) {
 			CombinedOutput(ctx)
 
 		require.NoError(t, err)
-		require.Regexp(t, `dag\+check://\?name=failing .*ERROR`, out)
-		require.Regexp(t, `dag\+check://\?name=failingContainer .*ERROR`, out)
+		require.Regexp(t, `Checks\.failing .*ERROR`, out)
+		require.Regexp(t, `Checks\.failingContainer .*ERROR`, out)
 	})
 }
 

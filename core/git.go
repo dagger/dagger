@@ -645,6 +645,14 @@ func (repo *LocalGitRepository) attachDependencyResults(
 		repo.Directory = typed
 		owned = append(owned, typed)
 	}
+	if repo.Committed.Self() != nil {
+		committed, err := attachLazyInput(attach, repo.Committed, "git repository committed directory")
+		if err != nil {
+			return nil, err
+		}
+		repo.Committed = committed
+		owned = append(owned, committed)
+	}
 	if repo.HistorySource.Self() != nil {
 		if err := repo.validateHistorySource(ctx); err != nil {
 			return nil, err
@@ -757,6 +765,9 @@ type persistedLocalGitRepositoryPayload struct {
 	HistorySourceResultID uint64                    `json:"historySourceResultID,omitempty"`
 	UpstreamResultID      uint64                    `json:"upstreamResultID,omitempty"`
 	DirectoryResultID     uint64                    `json:"directoryResultID"`
+	CommittedResultID     uint64                    `json:"committedResultID,omitempty"`
+	CommittedCheckout     bool                      `json:"committedCheckout,omitempty"`
+	Edited                bool                      `json:"edited,omitempty"`
 	CheckoutBase          *persistedGitCheckoutBase `json:"checkoutBase,omitempty"`
 }
 
@@ -885,6 +896,15 @@ func (repo *GitRepository) EncodePersistedObject(ctx context.Context, enc *dagql
 		payload.Form = persistedGitRepositoryFormLocal
 		payload.Local = &persistedLocalGitRepositoryPayload{
 			DirectoryResultID: dirID,
+			CommittedCheckout: backend.CommittedCheckout,
+			Edited:            backend.Edited,
+		}
+		if backend.Committed.Self() != nil {
+			committedID, err := encodePersistedObjectRef(enc, backend.Committed, "git repository committed directory")
+			if err != nil {
+				return dagql.PersistedObjectEncoding{}, err
+			}
+			payload.Local.CommittedResultID = committedID
 		}
 		if backend.HistorySource.Self() != nil {
 			if err := backend.validateHistorySource(ctx); err != nil {
@@ -972,7 +992,14 @@ func (*GitRepository) DecodePersistedObject(ctx context.Context, dec *dagql.Pers
 		if err != nil {
 			return nil, err
 		}
-		backend := &LocalGitRepository{Directory: dir}
+		backend := &LocalGitRepository{Directory: dir, CommittedCheckout: persisted.Local.CommittedCheckout, Edited: persisted.Local.Edited}
+		if persisted.Local.CommittedResultID != 0 {
+			committed, err := loadPersistedObjectResultByResultID[*Directory](ctx, dec, persisted.Local.CommittedResultID, "git repository committed directory")
+			if err != nil {
+				return nil, err
+			}
+			backend.Committed = committed
+		}
 		if persisted.Local.HistorySourceResultID != 0 {
 			source, err := loadPersistedObjectResultByResultID[*GitRef](ctx, dec, persisted.Local.HistorySourceResultID, "git history source")
 			if err != nil {
@@ -1410,7 +1437,12 @@ func fetchGitCheckout(ctx context.Context, checkoutGit *gitutil.GitCLI, cloneURL
 	// TODO: maybe this should use --no-tags by default, but that's a breaking change :(
 	// also, we currently don't do any special work to ensure that the fetched
 	// tags are consistent with the GitRepository.Remote (oops)
-	args := []string{"fetch", "-u"}
+	//
+	// A source whose history is cut, such as the reconstruction of a shallow
+	// clone, cuts the checkout's at the same commits. Without --update-shallow
+	// git fetches the objects but refuses the ref, and the checkout has
+	// commits whose parents it lacks.
+	args := []string{"fetch", "-u", "--update-shallow"}
 	if depth > 0 {
 		args = append(args, fmt.Sprintf("--depth=%d", depth))
 	}

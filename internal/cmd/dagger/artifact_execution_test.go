@@ -52,3 +52,16 @@ func TestSharedArtifactFiltersKeepAbsenceSeparate(t *testing.T) {
 	_, err = sharedArtifactFilters([]*dagaddress.Address{first, third})
 	require.Error(t, err)
 }
+
+func TestMultipleMatrixFilters(t *testing.T) {
+	addresses, err := parseArtifactAddresses([]string{"dag://#Project.lint&suite=go", "dag://#Project.test&suite=go"})
+	require.NoError(t, err)
+	require.Equal(t, []string{"dag://#Project.lint", "dag://#Project.test"}, artifactPaths(addresses))
+	shared, err := sharedArtifactFilters(addresses)
+	require.NoError(t, err)
+	require.Empty(t, shared.Matrix)
+	require.Equal(t, addresses[0].Query, shared.Query)
+	addresses[1].Query[0].Key = "js"
+	_, err = sharedArtifactFilters(addresses)
+	require.Error(t, err)
+}

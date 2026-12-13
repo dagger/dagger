@@ -852,7 +852,7 @@ func (WorkspaceCompatSuite) TestCompatMigrationToolchainSkipFields(ctx context.C
 	runCtr := ctr.With(compatDaggerExec("generate", "hello-with-generators:generate-*", "-y", "--progress=plain"))
 	runOut, err := runCtr.CombinedOutput(ctx)
 	require.NoError(t, err)
-	require.Contains(t, runOut, "dag://?name=generateFiles")
+	require.Contains(t, runOut, "HelloWithGenerators.generateFiles")
 
 	// Generated changes still apply relative to where the command runs; only
 	// the workspace config location moved to the repo root.
@@ -952,7 +952,7 @@ func (WorkspaceCompatSuite) TestCompatUpSkipsAndPortMappingsBeforeMigration(ctx 
 
 	listOut, err := ctr.With(compatDaggerExec("start", "-l", "-f=link")).Stdout(ctx)
 	require.NoError(t, err)
-	require.Equal(t, "dag+service://", strings.TrimSpace(listOut))
+	require.Equal(t, "dag://#HelloWithServices.web", strings.TrimSpace(listOut))
 
 	out, err := ctr.
 		With(daggerUpVerify("", "http://localhost:3000", "nginx",

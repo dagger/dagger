@@ -663,7 +663,7 @@ func (DangSuite) TestLoadErrorReport(ctx context.Context, t *testctx.T) {
 }
 `)
 		_, err := core.NewQuery(c).ModuleSource(modDir).AsModule().Sync(ctx)
-		requireReported(t, c, &logs, err, "unresolved type: IntentionallyUndefinedType")
+		requireReported(t, c, &logs, err, `type "IntentionallyUndefinedType" not found`)
 	})
 }
 

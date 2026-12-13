@@ -239,8 +239,7 @@ settings.version = "1.97"
 
 		out, err := hostDaggerExecRaw(ctx, t, workdir, "check", "-l", "-f=link")
 		require.NoError(t, err)
-		require.Contains(t, string(out), "module=rust")
-		require.Contains(t, string(out), "module=msrv")
+		require.Equal(t, "dag://#Msrv.versionCheck\ndag://#Rust.versionCheck\n", string(out))
 
 		out, err = hostDaggerOutput(ctx, t, workdir, "call", "--help")
 		require.NoError(t, err)

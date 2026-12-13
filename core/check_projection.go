@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 
+	"github.com/dagger/dagger/core/dagaddress"
 	"github.com/dagger/dagger/dagql"
 	"github.com/dagger/dagger/engine/telemetryattrs"
 	telemetry "github.com/dagger/otel-go"
@@ -16,7 +17,7 @@ import (
 // the function itself, so an unchanged check is a cache hit.
 func (c *Check) runFunction(ctx context.Context) error {
 	ctx = dagql.WithResultScope(ctx, c.ResultScope())
-	ctx, err := withWorkspaceForEvaluation(ctx, c.Workspace)
+	ctx, err := withPlanningWorkspace(ctx, c.Workspace)
 	if err != nil {
 		return err
 	}
@@ -41,6 +42,22 @@ func (c *Check) runFunction(ctx context.Context) error {
 		Field: checkRunFieldName(c.Function),
 		Args:  args,
 	})
+}
+
+// FunctionBodyFields are the fields of mod's API that run fn's body as it is
+// written, the first on fn's object and each other on the one before it: fn's
+// own field, except from the view where that field only plans a Check or a
+// Generator. A check's body then has a hidden field of its own, and a
+// generator's is the Generator's changeset.
+func (mod *Module) FunctionBodyFields(fn *Function) []string {
+	switch {
+	case fn.AuthoredReturnType.Self() == nil || BeforeVersion(fn.ProjectionVersion()).Contains(mod.coreView()):
+		return []string{fn.Name}
+	case fn.IsGenerator:
+		return []string{fn.Name, "changeset"}
+	default:
+		return []string{checkRunFieldName(fn.Name)}
+	}
 }
 
 // checkRunFieldName is the hidden field that runs a check function's body.
@@ -125,7 +142,7 @@ func (c *Check) runRemote(ctx context.Context) error {
 	if err := queryArtifactCloud(ctx, c.RemoteArtifact, c.RemoteArguments, `... on Check { sync { pass error { message values { name value } } } }`, &outcome); err != nil {
 		// The remote engine reports the check's span. When the request
 		// fails, it may never run, so report the failed check here.
-		_, span := Tracer(ctx).Start(ctx, c.Address, trace.WithAttributes(
+		_, span := Tracer(ctx).Start(ctx, dagaddress.SpanLabel(c.Address), trace.WithAttributes(
 			attribute.String(telemetry.CheckNameAttr, c.Address),
 			attribute.Bool(telemetryattrs.CheckCollectionItemAttr, c.RemoteArtifact.Self().IsCollectionItem()),
 			attribute.Bool(telemetry.CheckPassedAttr, false),

@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 
 	"github.com/containerd/containerd/v2/core/mount"
 	"github.com/containerd/continuity/fs"
@@ -23,8 +24,28 @@ import (
 )
 
 type LocalGitRepository struct {
-	Directory    dagql.ObjectResult[*Directory]
-	CheckoutBase *GitCheckoutBase
+	Directory dagql.ObjectResult[*Directory]
+	// Committed is Directory without its uncommitted changes, with the same
+	// Git metadata. The uncommitted changes are read against it, unless
+	// Directory holds untracked nested repositories, which it lacks, or is
+	// Edited. A workspace of a ref is made of it, so that it is the same
+	// whatever is uncommitted. Set only for a checkout read apart from its
+	// changes.
+	Committed dagql.ObjectResult[*Directory]
+	// Edited marks the repository of a workspace copy with edits of its own,
+	// which Directory holds besides the checkout's changes. Committed still
+	// says what is committed, but the uncommitted changes are read by Git's
+	// clean: the copy's edits may add files .gitignore matches, which the
+	// checkout's own changes never hold and Git keeps.
+	Edited bool
+	// CommittedCheckout marks the repository of a Committed directory. Its
+	// only branch is the checked-out one, which is not part of what a commit
+	// is: a ref or commit of it is identified by the commit, its name, the
+	// tags, the remotes and, in a shallow clone, where its history is cut, so
+	// that it stays the same one when the checkout's branches or HEAD move.
+	// Any other local repository is identified by its whole directory.
+	CommittedCheckout bool
+	CheckoutBase      *GitCheckoutBase
 	// HistorySource is the exact authorized remote anchor of owned shallow
 	// storage. Descendant commits retain one capability, not an ancestry chain.
 	HistorySource dagql.ObjectResult[*GitRef]
@@ -35,6 +56,11 @@ type LocalGitRepository struct {
 	// contributes objects to this storage and is never a donor: it is the
 	// same capability the caller already held, retained for name resolution.
 	Upstream dagql.ObjectResult[*GitRepository]
+
+	// shallow is ShallowBoundary, read once: Directory doesn't change.
+	shallowMu     sync.Mutex
+	shallowLoaded bool
+	shallow       []string
 }
 
 // GitUpstream returns the remote repository that storage derived from repo
@@ -214,6 +240,29 @@ func (repo *LocalGitRepository) HasCommit(ctx context.Context, sha string) (bool
 		return nil
 	})
 	return has, err
+}
+
+// ShallowBoundary lists, sorted, the commits at which the repository's history
+// is cut, as a shallow clone's is. It is empty for a repository that holds its
+// whole history.
+func (repo *LocalGitRepository) ShallowBoundary(ctx context.Context) ([]string, error) {
+	repo.shallowMu.Lock()
+	defer repo.shallowMu.Unlock()
+	if repo.shallowLoaded {
+		return repo.shallow, nil
+	}
+	var boundary []string
+	err := repo.mount(ctx, 0, false, nil, func(ctx context.Context, git *gitutil.GitCLI) error {
+		var err error
+		boundary, err = gitShallowBoundaries(ctx, git)
+		return err
+	})
+	if err != nil {
+		return nil, err
+	}
+	slices.Sort(boundary)
+	repo.shallow, repo.shallowLoaded = boundary, true
+	return boundary, nil
 }
 
 func (repo *LocalGitRepository) File(ctx context.Context, filename string) (*File, error) {

@@ -102,7 +102,15 @@ stack traces, you are done and do not need to wait for the test hang to end.
 To compare behavior against an engine from another git ref:
 
 ```bash
-dagger api call engine-tests --source 'https://github.com/dagger/dagger#main' test --pkg ./core/integration --run='TestSomeSuite/TestSomeSubtestYouWant'
+dagger api call engine-tests --ws 'https://github.com/dagger/dagger#main' test --pkg ./core/integration --run='TestSomeSuite/TestSomeSubtestYouWant'
+```
+
+`--ws` sets only what the engine is built from: the tests that run are your
+workspace's. To run the ref's own tests against it, pass the ref to
+`--test-source` of `test` too:
+
+```bash
+dagger api call engine-tests --ws 'https://github.com/dagger/dagger#main' test --test-source 'https://github.com/dagger/dagger#main' --pkg ./core/integration --run='TestSomeSuite/TestSomeSubtestYouWant'
 ```
 
 Do not run multiple suites in parallel unless necessary. Each suite is CPU-heavy

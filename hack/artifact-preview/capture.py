@@ -224,6 +224,8 @@ def capture_entries(metadata, listing, sdk_modules=(), selected_types=None):
                 parent = typ
     for item in listing:
         address = urlsplit(item['uri'])
+        if address.fragment:
+            raise ValueError('This preview requires a v2 capture. Use Dagger CLI v1.0.0-beta.31.')
         typ = schemes[address.scheme]
         coordinates = {}
         if 'dimensionKeys' in item or 'coordinates' in item:

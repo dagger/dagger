@@ -64,7 +64,7 @@ func (ModuleSuite) TestDaggerTerminal(ctx context.Context, t *testctx.T) {
 
 		out, err := hostDaggerOutput(ctx, t, modDir, "shell", "-l", "-f=link")
 		require.NoError(t, err)
-		require.ElementsMatch(t, []string{"dag+container://", "dag+directory://"}, strings.Fields(string(out)))
+		require.ElementsMatch(t, []string{"dag://#Test.ctr", "dag://#Test.src"}, strings.Fields(string(out)))
 
 		console, err := newTUIConsole(t, 60*time.Second)
 		require.NoError(t, err)
@@ -670,7 +670,7 @@ func (ModuleSuite) TestDaggerTerminal(ctx context.Context, t *testctx.T) {
 
 		out, err := hostDaggerOutput(ctx, t, modDir, "sh", "-l", "-f=link")
 		require.NoError(t, err)
-		require.Equal(t, "dag+directory://", string(bytes.TrimSpace(out)))
+		require.Equal(t, "dag://#Test.dir", string(bytes.TrimSpace(out)))
 
 		// timeout for waiting for each expected line is very generous in case CI is under heavy load or something
 		console, err := newTUIConsole(t, 60*time.Second)
@@ -865,11 +865,13 @@ func (ModuleSuite) TestDaggerTerminal(ctx context.Context, t *testctx.T) {
 type tuiConsole struct {
 	*expect.Console
 	expectLineTimeout time.Duration
-	output            *bytes.Buffer
+	// output is everything read from the terminal so far. Guarded: a test
+	// reads it while a background ExpectEOF may still be writing to it.
+	output *safeBuffer
 }
 
 func newTUIConsole(t *testctx.T, expectLineTimeout time.Duration) (*tuiConsole, error) {
-	output := bytes.NewBuffer(nil)
+	output := &safeBuffer{}
 	console, err := expect.NewConsole(
 		expect.WithStdout(io.MultiWriter(testutil.NewTWriter(t), output)),
 		expect.WithDefaultTimeout(expectLineTimeout),

@@ -92,9 +92,6 @@ func (s *workspaceSchema) workspaceModules(
 			Source: source,
 		})
 	}
-	if name != "" && len(modules) == 0 {
-		return nil, fmt.Errorf("module %q is not installed in the workspace", name)
-	}
 	modules.Sort()
 
 	results := make(dagql.ObjectResultArray[*core.WorkspaceModule], 0, len(modules))
@@ -140,6 +137,9 @@ func (s *workspaceSchema) module(
 	modules, err := s.workspaceModules(ctx, parent, args.Name)
 	if err != nil {
 		return dagql.ObjectResult[*core.WorkspaceModule]{}, err
+	}
+	if len(modules) == 0 {
+		return dagql.ObjectResult[*core.WorkspaceModule]{}, fmt.Errorf("module %q is not installed in the workspace", args.Name)
 	}
 	return modules[0], nil
 }
