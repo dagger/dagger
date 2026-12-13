@@ -712,6 +712,34 @@ collector only decides whether they leave the function a record
   sets none: its key must hold what it read.
 - A module function keyed to its session, and one whose result is bound to its
   session, leave no record.
+- A field that reads the commit from outside its inputs in a way a plan can
+  state says so, and its reads are covered (`ReadMetadata.readsCovered`). The
+  collector and a replay use the same test, so a plan never holds a step that
+  fails every time it is made again, nor a call the collector would have
+  pinned. A declaration covers a call that the function makes itself and that
+  returned, or a step that is made again. It covers no call that a resolver
+  makes which is not cached, or is keyed to its session: such a call is no
+  step, and what it read is the reads of the call above it, which the marks
+  tell that call (`passMarksUp`). It covers no call that failed either.
+  - `AmbientHandle`: the field returns a handle to the commit the function runs
+    at, without taking it (`Query.currentModule`). Its call is a handle step on
+    the root of the schema. A replay makes it again under the context the
+    module gives for the commit of the call (`ReadPlanCall.Context`), where it
+    returns that commit's handle. Inside a resolver keyed to its session, a
+    call of it tells the resolver that it read the commit, whatever the field
+    stamped.
+  - `StaticImplementationField`: the field of a handle returns what the
+    function's implementation fixes, whatever the commit (`CurrentModule.name`).
+    A call of it on a result that carries the commit is a derivation with no
+    answer, and its result carries nothing of the commit.
+  - `CallIdentity`: the field says what the call's own key fixes
+    (`Query.currentFunctionCall`). A call of it is no step.
+- A field that hands a handle through (`HandleIdentity`: `<Type>.id`, and
+  loading a result from its ID) is no step either, and what it takes does not
+  pin the function, but its reads from outside its inputs are not covered. An
+  ID that names a recipe and not a handle does pin it, taken or returned,
+  since the recipe of a result of the commit names the commit it was made at
+  (`namesRecipe`).
 
 ### Answering A Call From Another Commit's Record
 

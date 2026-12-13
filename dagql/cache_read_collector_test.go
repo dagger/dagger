@@ -12,6 +12,9 @@ import (
 	"github.com/opencontainers/go-digest"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/dagger/dagger/dagql/call"
+	"github.com/dagger/dagger/engine"
 )
 
 // collectorTest is a cache whose functions record what they read. A function
@@ -506,6 +509,45 @@ func TestWhatTheCallsInsideAResolverReadReachesTheFunction(t *testing.T) {
 		"a call that is not cached and read the commit": func(h *collectorTest, ctx context.Context, other AnyResult) error {
 			inner := h.request("inner-uncached", other)
 			inner.DoNotCache = true
+			_, err := h.callWith(ctx, inner, func(ctx context.Context) (AnyResult, error) {
+				MarkAmbientRevision(ctx)
+				return cacheTestIntResult(inner.ResultCall, 1), nil
+			})
+			return err
+		},
+		// what a declaration covers is a call the function makes itself: made
+		// by a resolver, a call that is covered is still a read of the commit
+		// by the call above it
+		"a handle to the commit that is keyed to its session": func(h *collectorTest, ctx context.Context, other AnyResult) error {
+			inner := sessionKeyed(h.request("inner-ambient", other))
+			inner.ReadMetadata = ReadMetadata{AmbientHandle: true, PassthroughHandle: true}
+			_, err := h.callWith(ctx, inner, func(context.Context) (AnyResult, error) {
+				return cacheTestIntResult(inner.ResultCall, 1), nil
+			})
+			return err
+		},
+		"a field the implementation fixes, keyed to its session, that read the commit": func(h *collectorTest, ctx context.Context, other AnyResult) error {
+			inner := sessionKeyed(h.request("inner-static", other))
+			inner.ReadMetadata.StaticImplementationField = true
+			_, err := h.callWith(ctx, inner, func(ctx context.Context) (AnyResult, error) {
+				MarkAmbientRevision(ctx)
+				return cacheTestIntResult(inner.ResultCall, 1), nil
+			})
+			return err
+		},
+		"a call that says what its key fixes, keyed to its session, that read the commit": func(h *collectorTest, ctx context.Context, other AnyResult) error {
+			inner := sessionKeyed(h.request("inner-key", other))
+			inner.ReadMetadata.CallIdentity = true
+			_, err := h.callWith(ctx, inner, func(ctx context.Context) (AnyResult, error) {
+				MarkAmbientRevision(ctx)
+				return cacheTestIntResult(inner.ResultCall, 1), nil
+			})
+			return err
+		},
+		"a call that hands a handle through, not cached, that read the commit": func(h *collectorTest, ctx context.Context, other AnyResult) error {
+			inner := h.request("inner-id", other)
+			inner.DoNotCache = true
+			inner.ReadMetadata.HandleIdentity = true
 			_, err := h.callWith(ctx, inner, func(ctx context.Context) (AnyResult, error) {
 				MarkAmbientRevision(ctx)
 				return cacheTestIntResult(inner.ResultCall, 1), nil
@@ -1680,4 +1722,354 @@ func TestWhatTheHooksOfASelectionReadIsItsOwn(t *testing.T) {
 	planning, marks := planningReadMarks(ctx)
 	require.Nil(t, marks)
 	require.True(t, planning == ctx)
+}
+
+// ambientHandle is a call of a field that returns a handle to the commit the
+// function runs at, whose hook read that commit.
+func (h *collectorTest) ambientHandle(ctx context.Context, field string, declared bool) *CallRequest {
+	req := object(h.request(field, nil))
+	if declared {
+		req.ReadMetadata = ReadMetadata{AmbientHandle: true, PassthroughHandle: true}
+	}
+	planning, marks := planningReadMarks(ctx)
+	MarkAmbientRevision(planning)
+	req.readMarks = marks
+	return req
+}
+
+// A field that returns a handle to the commit the function runs at takes no
+// input that carries it: it is a handle step on the root, and what it read of
+// the commit is covered by the plan's making the call again where it is
+// replayed. A field that declares nothing, which read the commit from outside
+// its inputs, leaves no record.
+func TestAHandleToTheCommitTheFunctionRunsAtIsAHandleStep(t *testing.T) {
+	t.Parallel()
+	h := newCollectorTest(t)
+	ws := h.published("ws", 1)
+
+	hook := newReadHook("fn", ws)
+	res := h.function(hook, "fn", func(ctx context.Context) AnyResult {
+		cur := h.callWith2(ctx, h.ambientHandle(ctx, "current", true))
+		h.call(ctx, h.request("read", cur, strArg("path", "p")), 7)
+		return nil
+	})
+	plan := h.onlyPlan(hook)
+	require.Len(t, plan.Steps, 2)
+	current, read := plan.Steps[0], plan.Steps[1]
+	require.Equal(t, "current", current.Field)
+	require.False(t, current.Frontier, "a handle has no answer")
+	require.Equal(t, ReadStepRef{Kind: ReadRefRoot}, current.Receiver)
+	require.Equal(t, ReadStepRef{Kind: ReadRefStep, Index: 0}, read.Receiver, "the read goes through it")
+	require.True(t, read.Frontier)
+	require.Equal(t, []sharedResultID{resultID(res)}, h.find(hook.base, plan, h.answer(7)))
+
+	// the same field, not declared, has a hook that read the commit
+	undeclared := newReadHook("undeclared", ws)
+	h.function(undeclared, "undeclared", func(ctx context.Context) AnyResult {
+		h.callWith2(ctx, h.ambientHandle(ctx, "current-undeclared", false))
+		return nil
+	})
+	plans, _ := h.plans(undeclared.base)
+	require.Empty(t, plans, "a read of the commit that nothing covers")
+
+	// a handle the function made and did not read through is no step
+	unused := newReadHook("unused", ws)
+	h.function(unused, "unused", func(ctx context.Context) AnyResult {
+		h.callWith2(ctx, h.ambientHandle(ctx, "current-unused", true))
+		return nil
+	})
+	require.Empty(t, h.onlyPlan(unused).Steps)
+}
+
+// callWith2 is a call of an object, whose resolver returns an object that
+// holds nothing.
+func (h *collectorTest) callWith2(ctx context.Context, req *CallRequest) AnyResult {
+	h.t.Helper()
+	res, err := h.callWith(ctx, req, func(context.Context) (AnyResult, error) {
+		return cacheTestObjectResult(h.t, h.srv, req.ResultCall, 5, nil), nil
+	})
+	require.NoError(h.t, err)
+	return res
+}
+
+// A field of a handle that the implementation fixes is read as a value derived
+// from the handle: the plan makes the call again at the other commit and
+// compares nothing of what it returns, and the value carries nothing of the
+// commit, so a function that returns it has a record. What it read of the
+// commit from outside its inputs is covered.
+func TestAFieldTheImplementationFixesIsADerivationFromAHandle(t *testing.T) {
+	t.Parallel()
+	static := func(h *collectorTest, ctx context.Context, cur AnyResult) AnyResult {
+		req := object(h.request("source", cur))
+		req.ReadMetadata.StaticImplementationField = true
+		planning, marks := planningReadMarks(ctx)
+		MarkAmbientRevision(planning)
+		req.readMarks = marks
+		return h.callWith2(ctx, req)
+	}
+
+	t.Run("a call that takes it is a step that takes its step", func(t *testing.T) {
+		t.Parallel()
+		h := newCollectorTest(t)
+		ws := h.published("ws", 1)
+		hook := newReadHook("fn", ws)
+		child := newReadHook("child")
+		h.function(hook, "fn", func(ctx context.Context) AnyResult {
+			cur := h.callWith2(ctx, h.ambientHandle(ctx, "current", true))
+			src := static(h, ctx, cur)
+			req := h.request("build", nil, h.refArg("source", src))
+			req.ReadMetadata.PlanHook = child
+			h.call(ctx, req, 9)
+			return nil
+		})
+		plan := h.onlyPlan(hook)
+		require.Len(t, plan.Steps, 3)
+		require.Equal(t, "current", plan.Steps[0].Field)
+		source := plan.Steps[1]
+		require.Equal(t, "source", source.Field)
+		require.False(t, source.Frontier, "it has no answer")
+		require.Equal(t, ReadStepRef{Kind: ReadRefStep, Index: 0}, source.Receiver)
+		require.Equal(t, "build", plan.Steps[2].Field)
+		require.Equal(t, ReadStepRef{Kind: ReadRefStep, Index: 1}, plan.Steps[2].Args[0].Value, "what takes the value takes its step")
+	})
+
+	t.Run("a function that returns it has a record", func(t *testing.T) {
+		t.Parallel()
+		h := newCollectorTest(t)
+		ws := h.published("ws", 1)
+		hook := newReadHook("fn", ws)
+		h.function(hook, "fn", func(ctx context.Context) AnyResult {
+			return static(h, ctx, h.callWith2(ctx, h.ambientHandle(ctx, "current", true)))
+		})
+		plans, _ := h.plans(hook.base)
+		require.Len(t, plans, 1)
+		require.Empty(t, plans[0].Steps, "nothing takes the value but the function's caller")
+	})
+}
+
+// A call that hands a handle through, or says what its own key fixes, is no
+// step, and what it took of the commit sets no pin, though it is not cached and
+// takes a result that carries it. What a call that says what its own key fixes
+// reads of the commit from outside its inputs is covered by that key.
+func TestACallThatHandsAHandleThroughIsNoStepAndNoPin(t *testing.T) {
+	t.Parallel()
+	h := newCollectorTest(t)
+	ws := h.published("ws", 1)
+	hook := newReadHook("fn", ws)
+	res := h.function(hook, "fn", func(ctx context.Context) AnyResult {
+		req := h.request("id", ws)
+		req.DoNotCache = true
+		req.ReadMetadata.HandleIdentity = true
+		h.call(ctx, req, 9)
+
+		key := sessionKeyed(h.request("currentCall", nil))
+		key.ReadMetadata.CallIdentity = true
+		planning, marks := planningReadMarks(ctx)
+		MarkAmbientRevision(planning)
+		key.readMarks = marks
+		h.call(ctx, key, 3)
+
+		dir := h.callObject(ctx, handle(h.request("directory", ws, strArg("path", "src"))), 11)
+		h.call(ctx, h.request("contents", dir, strArg("path", "a.txt")), 7)
+		return nil
+	})
+	plan := h.onlyPlan(hook)
+	require.Len(t, plan.Steps, 2, "the handle, and the read through it")
+	require.Equal(t, []sharedResultID{resultID(res)}, h.find(hook.base, plan, h.answer(7)))
+}
+
+// What a call that hands a handle through reads of the commit from outside its
+// inputs is not covered, and a call that is covered sets a pin when it failed or
+// is made by a resolver that is not cached: a declaration is for a call the
+// function makes itself, and that returned.
+func TestADeclarationCoversOnlyTheCallTheFunctionMakesItself(t *testing.T) {
+	t.Parallel()
+	read := func(ctx context.Context) { MarkAmbientRevision(ctx) }
+	failing := errors.New("the call failed")
+	for _, tc := range []struct {
+		name string
+		call func(h *collectorTest, ctx context.Context, ws AnyResult) error
+	}{
+		{
+			name: "a call that hands a handle through and read the commit",
+			call: func(h *collectorTest, ctx context.Context, ws AnyResult) error {
+				req := h.request("id", ws)
+				req.DoNotCache = true
+				req.ReadMetadata.HandleIdentity = true
+				_, err := h.callWith(ctx, req, func(ctx context.Context) (AnyResult, error) {
+					read(ctx)
+					return cacheTestIntResult(req.ResultCall, 9), nil
+				})
+				return err
+			},
+		},
+		{
+			name: "a call that hands a handle through and failed",
+			call: func(h *collectorTest, ctx context.Context, ws AnyResult) error {
+				req := h.request("id", ws)
+				req.DoNotCache = true
+				req.ReadMetadata.HandleIdentity = true
+				_, err := h.callWith(ctx, req, func(context.Context) (AnyResult, error) { return nil, failing })
+				return err
+			},
+		},
+		{
+			name: "a call that says what its key fixes, read the commit and failed",
+			call: func(h *collectorTest, ctx context.Context, ws AnyResult) error {
+				req := sessionKeyed(h.request("currentCall", nil))
+				req.ReadMetadata.CallIdentity = true
+				_, err := h.callWith(ctx, req, func(ctx context.Context) (AnyResult, error) {
+					read(ctx)
+					return nil, failing
+				})
+				return err
+			},
+		},
+		{
+			name: "a handle to the commit that failed",
+			call: func(h *collectorTest, ctx context.Context, ws AnyResult) error {
+				req := object(h.request("current", nil))
+				req.ReadMetadata = ReadMetadata{AmbientHandle: true, PassthroughHandle: true}
+				_, err := h.callWith(ctx, req, func(context.Context) (AnyResult, error) { return nil, failing })
+				return err
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			h := newCollectorTest(t)
+			ws := h.published("ws", 1)
+			hook := newReadHook("fn", ws)
+			h.function(hook, "fn", func(ctx context.Context) AnyResult {
+				h.call(ctx, h.request("contents", ws, strArg("path", "ok")), 7)
+				if err := tc.call(h, ctx, ws); err != nil {
+					require.ErrorIs(t, err, failing)
+				}
+				return nil
+			})
+			plans, _ := h.plans(hook.base)
+			require.Empty(t, plans, "the function has no record")
+		})
+	}
+}
+
+// An ID that names a recipe is not a handle: the recipe of a result of the
+// commit names the commit it was made at, which a plan cannot make again. A call
+// that hands a handle through and takes or returns one leaves the function no
+// record, and one that takes or returns a handle does not.
+func TestACallThatTakesOrReturnsARecipeIDLeavesNoRecord(t *testing.T) {
+	t.Parallel()
+	typ := call.NewType(AnyID{}.Type())
+	handleID := call.NewEngineResultID(1, typ)
+	recipeID := call.New().Append(AnyID{}.Type(), "somewhere")
+	require.True(t, handleID.IsHandle())
+	require.False(t, recipeID.IsHandle())
+
+	returning := func(id *call.ID) func(h *collectorTest, ctx context.Context, ws AnyResult) {
+		return func(h *collectorTest, ctx context.Context, ws AnyResult) {
+			req := h.request("id", ws)
+			req.Type = NewResultCallType(AnyID{}.Type())
+			req.DoNotCache = true
+			req.ReadMetadata.HandleIdentity = true
+			res, err := h.callWith(ctx, req, func(context.Context) (AnyResult, error) {
+				return NewResultForCall(NewAnyID(id), req.ResultCall)
+			})
+			require.NoError(h.t, err)
+			require.NotNil(h.t, res)
+		}
+	}
+	taking := func(arg func(h *collectorTest, ws AnyResult) *ResultCallArg) func(h *collectorTest, ctx context.Context, ws AnyResult) {
+		return func(h *collectorTest, ctx context.Context, ws AnyResult) {
+			req := h.request("load", nil, arg(h, ws))
+			req.ReadMetadata.HandleIdentity = true
+			h.callObject(ctx, req, 5)
+		}
+	}
+	for _, tc := range []struct {
+		name   string
+		call   func(h *collectorTest, ctx context.Context, ws AnyResult)
+		record bool
+	}{
+		{name: "a handle's ID returned", call: returning(handleID), record: true},
+		{name: "a recipe's ID returned", call: returning(recipeID)},
+		{
+			name:   "a load from the ID of a handle",
+			call:   taking(func(h *collectorTest, ws AnyResult) *ResultCallArg { return h.refArg("id", ws) }),
+			record: true,
+		},
+		{
+			name: "a load from the ID of a recipe",
+			call: taking(func(*collectorTest, AnyResult) *ResultCallArg {
+				return &ResultCallArg{Name: "id", Value: &ResultCallLiteral{
+					Kind:      ResultCallLiteralKindResultRef,
+					ResultRef: &ResultCallRef{Call: cacheTestIntCall("somewhere")},
+				}}
+			}),
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			h := newCollectorTest(t)
+			ws := h.published("ws", 1)
+			hook := newReadHook("fn", ws)
+			h.function(hook, "fn", func(ctx context.Context) AnyResult {
+				tc.call(h, ctx, ws)
+				return nil
+			})
+			plans, _ := h.plans(hook.base)
+			if !tc.record {
+				require.Empty(t, plans, "the function has no record")
+				return
+			}
+			require.Len(t, plans, 1)
+			require.Empty(t, plans[0].Steps, "the call is no step")
+		})
+	}
+}
+
+// The ID of an object is a call that hands a handle through, whatever result of
+// the function it is called on, and names a recipe when it is asked for one, as
+// the client of a function that is given recipe IDs by default does.
+func TestTheIDOfAnObjectIsAHandleThroughWhichItsRecipeIsNone(t *testing.T) {
+	t.Parallel()
+	ctx := cacheTestContext(t.Context())
+	cache, err := NewCache(ctx, "", nil, nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, cache.CloseDiscardingPersistence()) })
+	ctx = ContextWithCache(ctx, cache)
+	srv := cacheTestObjectResolverServer(t, 1)
+	var obj ObjectResult[*cacheTestObject]
+	require.NoError(t, srv.Select(ctx, srv.Root(), &obj, Selector{Field: "obj"}))
+
+	byDefault := engine.ContextWithClientMetadata(ctx, &engine.ClientMetadata{
+		ClientID:              "dagql-test-client",
+		SessionID:             "test-session",
+		UseRecipeIDsByDefault: true,
+	})
+	recipe := func(v bool) []NamedInput { return []NamedInput{{Name: "recipe", Value: Boolean(v)}} }
+	for _, tc := range []struct {
+		name string
+		ctx  context.Context
+		args []NamedInput
+		pins bool
+	}{
+		{name: "its handle", ctx: ctx},
+		{name: "its handle, asked for", ctx: ctx, args: recipe(false)},
+		{name: "its recipe, asked for", ctx: ctx, args: recipe(true), pins: true},
+		{name: "its recipe, by default", ctx: byDefault, pins: true},
+		{name: "its handle, asked for by a client given recipes by default", ctx: byDefault, args: recipe(false)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			rc := newReadCollector(&CallRequest{ResultCall: &ResultCall{Field: "fn"}}, &ReadPlanCall{BaseSelfDigest: digest.FromString("fn")}, []sharedResultID{resultID(obj)}, nil, nil)
+			var id AnyID
+			require.NoError(t, srv.Select(ContextWithReadCollector(tc.ctx, rc), obj, &id, Selector{Field: "id", Args: tc.args}))
+			require.Empty(t, rc.steps, "the call is no step")
+			if tc.pins {
+				require.NotEmpty(t, rc.pinned)
+			} else {
+				require.Empty(t, rc.pinned, "its handle names the result it is the ID of, which the plan takes from its place")
+			}
+		})
+	}
 }
