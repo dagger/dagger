@@ -251,6 +251,9 @@ func (c *Cache) resultCallRefByResultID(ctx context.Context, sessionID string, r
 			lookupErr = fmt.Errorf("resolve result %d call ref: missing result call frame", resultID)
 		} else if frame.Type == nil || frame.Type.NamedType != "Query" {
 			ref = &ResultCallRef{ResultID: uint64(lookup.res.id), shared: lookup.res}
+			if lookup.res.id != sharedResultID(resultID) {
+				ref.named = sharedResultID(resultID)
+			}
 		}
 	}
 	if op.finish(lookupErr == nil && ref != nil) {

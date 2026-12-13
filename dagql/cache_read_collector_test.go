@@ -133,6 +133,53 @@ func (h *collectorTest) callObject(ctx context.Context, req *CallRequest, v int)
 	return res
 }
 
+// callClassed makes the call, whose resolver returns a result that joins the
+// class of the content: another call of the same content makes a result of its
+// own, in the same class.
+func (h *collectorTest) callClassed(ctx context.Context, req *CallRequest, v int, content string) AnyResult {
+	h.t.Helper()
+	res, err := h.callWith(ctx, req, func(context.Context) (AnyResult, error) {
+		frame := req.ResultCall.clone()
+		frame.ExtraDigests = append(frame.ExtraDigests, call.ExtraDigest{
+			Label:  call.ExtraDigestLabelContent,
+			Digest: digest.FromString(content),
+		})
+		return cacheTestIntResult(frame, v), nil
+	})
+	require.NoError(h.t, err)
+	return res
+}
+
+// callObjectClassed is callClassed for a call whose result is an object.
+func (h *collectorTest) callObjectClassed(ctx context.Context, req *CallRequest, v int, content string) AnyResult {
+	h.t.Helper()
+	object(req)
+	res, err := h.callWith(ctx, req, func(context.Context) (AnyResult, error) {
+		frame := req.ResultCall.clone()
+		frame.ExtraDigests = append(frame.ExtraDigests, call.ExtraDigest{
+			Label:  call.ExtraDigestLabelContent,
+			Digest: digest.FromString(content),
+		})
+		return cacheTestObjectResult(h.t, h.srv, frame, v, nil), nil
+	})
+	require.NoError(h.t, err)
+	return res
+}
+
+// byID is a reference to the result as a function's process names it: by an
+// ID, which the cache resolves to the result of the class it picks, that can be
+// another than the one the ID names.
+func (h *collectorTest) byID(res AnyResult) *ResultCallRef {
+	h.t.Helper()
+	ref, err := h.c.resultCallRefByResultID(h.ctx, "test-session", uint64(resultID(res)))
+	require.NoError(h.t, err)
+	return ref
+}
+
+func refLiteralArg(name string, ref *ResultCallRef) *ResultCallArg {
+	return &ResultCallArg{Name: name, Value: &ResultCallLiteral{Kind: ResultCallLiteralKindResultRef, ResultRef: ref}}
+}
+
 // published is a result of the cache that no function made.
 func (h *collectorTest) published(field string, v int) AnyResult {
 	h.t.Helper()
@@ -2072,4 +2119,132 @@ func TestTheIDOfAnObjectIsAHandleThroughWhichItsRecipeIsNone(t *testing.T) {
 			}
 		})
 	}
+}
+
+// A result of a frontier read that the function names by an ID is taken from
+// the step that returned it, though the ID resolves to an older result of its
+// class that no step returned.
+func TestAResultNamedByIDIsTakenFromTheStepThatReturnedIt(t *testing.T) {
+	t.Parallel()
+	h := newCollectorTest(t)
+	ws := h.published("ws", 1)
+	older := h.callClassed(h.ctx, h.request("seeded", nil), 11, "src")
+	parent := newReadHook("parent", ws)
+	child := newReadHook("child")
+
+	h.function(parent, "parent", func(ctx context.Context) AnyResult {
+		dir := h.callClassed(ctx, h.request("directory", ws, strArg("path", "src")), 11, "src")
+		require.NotEqual(t, resultID(older), resultID(dir), "the read made a result of its own")
+		ref := h.byID(dir)
+		require.Equal(t, resultID(older), resultCallRefID(ref), "its ID is resolved to the older result of its class")
+		req := h.request("lint", nil, refLiteralArg("dir", ref))
+		req.ReadMetadata.PlanHook = child
+		h.call(ctx, req, 9)
+		return nil
+	})
+
+	plan := h.onlyPlan(parent)
+	require.Len(t, plan.Steps, 2)
+	require.Equal(t, "lint", plan.Steps[1].Field)
+	require.Equal(t, ReadStepRef{Kind: ReadRefStep, Index: 0}, plan.Steps[1].Args[0].Value)
+}
+
+// A call that loads a result from an ID gives the result it returns the place
+// in the plan of the result the ID named. If the plan has another place for
+// that result already, the function has no record.
+func TestACallThatLoadsAResultKeepsThePlaceOfTheResultItsIDNamed(t *testing.T) {
+	t.Parallel()
+	load := func(h *collectorTest, ctx context.Context, named, returned AnyResult) {
+		req := object(h.request("load", nil, refLiteralArg("id", h.byID(named))))
+		req.ReadMetadata.HandleIdentity = true
+		_, err := h.callWith(ctx, req, func(context.Context) (AnyResult, error) { return returned, nil })
+		require.NoError(h.t, err)
+	}
+
+	t.Run("a result of the plan is read through what the load returned", func(t *testing.T) {
+		t.Parallel()
+		h := newCollectorTest(t)
+		older := h.callObjectClassed(h.ctx, h.request("seeded", nil), 3, "one class")
+		ws := h.callObjectClassed(h.ctx, h.request("ws", nil), 3, "one class")
+		require.NotEqual(t, resultID(older), resultID(ws))
+		hook := newReadHook("fn", ws)
+		h.function(hook, "fn", func(ctx context.Context) AnyResult {
+			load(h, ctx, ws, older)
+			h.call(ctx, h.request("contents", older, strArg("path", "a")), 7)
+			return nil
+		})
+		plan := h.onlyPlan(hook)
+		require.Len(t, plan.Steps, 1)
+		require.Equal(t, ReadStepRef{Kind: ReadRefSlot, Index: 0}, plan.Steps[0].Receiver)
+	})
+
+	t.Run("a result that has another place", func(t *testing.T) {
+		t.Parallel()
+		h := newCollectorTest(t)
+		older := h.callObjectClassed(h.ctx, h.request("seeded", nil), 3, "one class")
+		ws := h.callObjectClassed(h.ctx, h.request("ws", nil), 3, "one class")
+		hook := newReadHook("fn", ws)
+		h.function(hook, "fn", func(ctx context.Context) AnyResult {
+			// a read that returned the older result
+			req := h.request("directory", ws, strArg("path", "src"))
+			_, err := h.callWith(ctx, req, func(context.Context) (AnyResult, error) { return older, nil })
+			require.NoError(t, err)
+			load(h, ctx, ws, older)
+			return nil
+		})
+		plans, _ := h.plans(hook.base)
+		require.Empty(t, plans, "the function has no record")
+	})
+}
+
+// Two inputs of the call that carry the commit must not be one entry of the
+// cache, nor must a slot be an input that carries nothing of it: a read
+// through one would be recorded as a read through the other, and answer for a
+// call that has two.
+func TestCallsWhoseInputsAreOneEntryLeaveNoRecord(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name string
+		hook func(ws AnyResult) *readHook
+	}{
+		{
+			name: "two slots",
+			hook: func(ws AnyResult) *readHook { return newReadHook("fn", ws, ws) },
+		},
+		{
+			name: "a slot that is an input",
+			hook: func(ws AnyResult) *readHook {
+				hook := newReadHook("fn", ws)
+				hook.nonRev = []ReadPlanInput{{Result: ws}}
+				return hook
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			h := newCollectorTest(t)
+			ws := h.published("ws", 1)
+			hook := tc.hook(ws)
+			h.function(hook, "fn", func(ctx context.Context) AnyResult {
+				h.call(ctx, h.request("contents", ws, strArg("path", "a")), 7)
+				return nil
+			})
+			plans, _ := h.plans(hook.base)
+			require.Empty(t, plans, "the function has no record")
+		})
+	}
+
+	t.Run("two inputs that are not slots", func(t *testing.T) {
+		t.Parallel()
+		h := newCollectorTest(t)
+		ws := h.published("ws", 1)
+		other := h.published("other", 2)
+		hook := newReadHook("fn", ws)
+		hook.nonRev = []ReadPlanInput{{Result: other}, {Result: other}}
+		h.function(hook, "fn", func(ctx context.Context) AnyResult {
+			h.call(ctx, h.request("contents", ws, strArg("path", "a")), 7)
+			return nil
+		})
+		require.Len(t, h.onlyPlan(hook).Steps, 1, "inputs are compared by what they are, so one entry for two is no hazard")
+	})
 }
