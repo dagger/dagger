@@ -489,9 +489,7 @@ func (s *Store) createWith(ctx context.Context, ident Identity, populate func(ct
 	}
 	defer func() {
 		if rerr != nil {
-			// Directories a failed populate left unwritable would stop their
-			// removal.
-			removeTree(tmp)
+			s.discard(tmp, id)
 		}
 	}()
 	// MkdirTemp makes 0700; a volume's root starts as an ordinary directory,
@@ -542,6 +540,29 @@ func (s *Store) createWith(ctx context.Context, ident Identity, populate func(ct
 		published()
 	}
 	return nil
+}
+
+// discard removes the tree of a volume whose creation failed. A fill that
+// failed, or that the engine's stop cancelled, may have written hundreds of
+// thousands of files, and unlinking them takes as long as a slow disk takes.
+// So discard moves the tree to trash/ and deletes it in the background, as
+// remove does, and the creation ends without waiting for it: the volume's
+// reservation, and with it the directory's Close, wait for no unlink. If the
+// tree cannot be moved it is deleted in place.
+func (s *Store) discard(tmp, id string) {
+	trash, err := os.MkdirTemp(filepath.Join(s.formDir, "trash"), "")
+	if err == nil {
+		if err = os.Rename(tmp, filepath.Join(trash, "volume")); err != nil {
+			os.Remove(trash)
+		}
+	}
+	if err != nil {
+		removeTree(tmp)
+		return
+	}
+	s.mu.Lock()
+	s.startDeletionLocked(trash, -1, "failed cache volume "+id, true, nil)
+	s.mu.Unlock()
 }
 
 // PinnedPath is the contents directory of a volume this process has pinned.
@@ -853,7 +874,7 @@ func (s *Store) remove(e Entry) (bool, error) {
 	}
 	delete(s.pins, e.ID)
 	delete(s.filled, e.ID)
-	s.startDeletionLocked(trash, e.SizeBytes, "cache volume "+e.ID, nil)
+	s.startDeletionLocked(trash, e.SizeBytes, "cache volume "+e.ID, false, nil)
 	s.mu.Unlock()
 	return true, nil
 }
@@ -861,8 +882,10 @@ func (s *Store) remove(e Entry) (bool, error) {
 // startDeletionLocked deletes trash, a tree moved into trash/, in the
 // background, counting size as pending until it's gone, then calls done if
 // set. A negative size is unknown: the deletion measures the tree first.
-// s.mu must be held.
-func (s *Store) startDeletionLocked(trash string, size int64, what string, done func()) {
+// unwritable says the tree may hold directories its owner can't write to,
+// which stop the removal of what is in them (as Go's module cache has, and a
+// fill that failed leaves): they are made writable first. s.mu must be held.
+func (s *Store) startDeletionLocked(trash string, size int64, what string, unwritable bool, done func()) {
 	if size > 0 {
 		s.pendingBytes += size
 	}
@@ -884,6 +907,9 @@ func (s *Store) startDeletionLocked(trash string, size int64, what string, done 
 		}
 		if s.beforeRemove != nil {
 			s.beforeRemove()
+		}
+		if unwritable {
+			makeWritable(trash)
 		}
 		err := s.removeAll(trash)
 		var survived int64
@@ -959,7 +985,7 @@ func (s *Store) deleteLeftovers() error {
 	deleted.Add(len(ents))
 	s.mu.Lock()
 	for i, ent := range ents {
-		s.startDeletionLocked(filepath.Join(trashDir, ent.Name()), sizes[i], "leftover "+ent.Name(), deleted.Done)
+		s.startDeletionLocked(filepath.Join(trashDir, ent.Name()), sizes[i], "leftover "+ent.Name(), false, deleted.Done)
 	}
 	s.mu.Unlock()
 	go func() {
@@ -1074,13 +1100,18 @@ func writeBytes(path string, dt []byte) error {
 // tool's cache can hold directories that their owner can't write to, as Go's
 // module cache does, and removing a file needs that.
 func removeTree(path string) error {
+	makeWritable(path)
+	return os.RemoveAll(path)
+}
+
+// makeWritable makes the directories of a tree writable by their owner.
+func makeWritable(path string) {
 	_ = filepath.WalkDir(path, func(p string, d fs.DirEntry, _ error) error {
 		if d != nil && d.IsDir() {
 			_ = os.Chmod(p, 0o700)
 		}
 		return nil
 	})
-	return os.RemoveAll(path)
 }
 
 func pathExists(path string) (bool, error) {

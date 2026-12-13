@@ -457,6 +457,72 @@ func TestFailedFillLeavesNoVolume(t *testing.T) {
 	require.False(t, filled)
 }
 
+// A fill that fails returns while its tree is still being deleted. The tree is
+// in trash/, so the reservation has ended: a step creates the volume, and the
+// directory can be given up. A fill that the engine's stop cancelled may have
+// written many files, and a slow disk unlinks them slowly.
+func TestFailedFillReturnsWhileItsTreeIsBeingDeleted(t *testing.T) {
+	dir := t.TempDir()
+	s := openStore(t, dir, nil)
+	gate := make(chan struct{})
+	var open sync.Once
+	t.Cleanup(func() { open.Do(func() { close(gate) }) })
+	s.beforeRemove = func() { <-gate }
+	ident := Identity{Key: "k"}
+	boom := errors.New("boom")
+	fill, ok := s.ReserveFill(ident, "run 1")
+	require.True(t, ok)
+	err := fill.Run(t.Context(), func(ctx context.Context, fsDir string) ([]byte, error) {
+		if _, err := fillFiles(t, "s")(ctx, fsDir); err != nil {
+			return nil, err
+		}
+		return nil, boom
+	})
+	require.ErrorIs(t, err, boom)
+
+	tmp, err := os.ReadDir(filepath.Join(dir, "v1", "tmp"))
+	require.NoError(t, err)
+	require.Empty(t, tmp)
+	trash, err := os.ReadDir(filepath.Join(dir, "v1", "trash"))
+	require.NoError(t, err)
+	require.Len(t, trash, 1, "the tree waits in trash/ to be deleted")
+	require.FileExists(t, filepath.Join(dir, "v1", "trash", trash[0].Name(), "volume", fsName, "file"))
+
+	pin, err := s.Acquire(t.Context(), ident, true, emptyPopulate)
+	require.NoError(t, err, "the reservation has ended, though the tree is not deleted")
+	require.True(t, pin.Created())
+	pin.Release()
+	require.NoError(t, s.Close(), "the directory is given up, though the tree is not deleted")
+
+	open.Do(func() { close(gate) })
+	require.NoError(t, s.WaitRemovals(t.Context()))
+	trash, err = os.ReadDir(filepath.Join(dir, "v1", "trash"))
+	require.NoError(t, err)
+	require.Empty(t, trash, "the tree is deleted, its read-only directories included")
+}
+
+// A tree that cannot be moved to trash/ is deleted before the fill returns.
+func TestFailedFillDeletesItsTreeInPlaceWhenTrashIsUnusable(t *testing.T) {
+	dir := t.TempDir()
+	s := openStore(t, dir, nil)
+	trash := filepath.Join(dir, "v1", "trash")
+	require.NoError(t, os.Remove(trash))
+	require.NoError(t, os.WriteFile(trash, nil, 0o644), "trash/ is a file")
+	boom := errors.New("boom")
+	fill, ok := s.ReserveFill(Identity{Key: "k"}, "run 1")
+	require.True(t, ok)
+	err := fill.Run(t.Context(), func(ctx context.Context, fsDir string) ([]byte, error) {
+		if _, err := fillFiles(t, "s")(ctx, fsDir); err != nil {
+			return nil, err
+		}
+		return nil, boom
+	})
+	require.ErrorIs(t, err, boom)
+	tmp, err := os.ReadDir(filepath.Join(dir, "v1", "tmp"))
+	require.NoError(t, err)
+	require.Empty(t, tmp, "what the fill had made, read-only directories included, is removed")
+}
+
 func TestReserveFillLeavesWhatIsThere(t *testing.T) {
 	dir := t.TempDir()
 	s := openStore(t, dir, nil)
