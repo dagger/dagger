@@ -26,4 +26,48 @@ type ReadMetadata struct {
 	// PlanHook marks a field that runs a module function, and makes the
 	// call of it one that records what it reads (ReadPlanHook).
 	PlanHook ReadPlanHook
+
+	// AmbientHandle marks a field that returns a handle to the commit the
+	// function runs at without taking it as an input, as Query.currentModule
+	// does: the module the function is served from. Its call is a handle
+	// step on the root, and what it reads of the commit is covered, since a
+	// plan makes the call again under the context of the commit it is made
+	// for (ReadPlanCall.Context), where it returns that commit's handle. The
+	// field is a PassthroughHandle as well.
+	AmbientHandle bool
+
+	// StaticImplementationField marks a field of a handle whose value the
+	// function's implementation fixes, whatever the commit it runs at, as
+	// CurrentModule.sourceSubpath does. A call of it on a result that carries
+	// the commit is a derivation, with no answer, and its result carries
+	// nothing of the commit: what it read is covered, and a function that
+	// returns the result has a record.
+	StaticImplementationField bool
+
+	// HandleIdentity marks a field that hands a handle through: a handle's ID
+	// (<Type>.id), and loading a result from its ID (load<Type>FromID,
+	// Query.node). A call of it that the function makes itself is no step, and
+	// sets no pin because it takes a result that carries the commit or is not
+	// cached: the result it returns is the one its ID names. What it reads of
+	// the commit from outside its inputs still sets a pin, and so does an ID
+	// that names a recipe and not a handle, taken or returned, since the
+	// recipe of a result of the commit names that commit.
+	HandleIdentity bool
+
+	// CallIdentity marks a field whose result the call's own key and slots fix,
+	// as Query.currentFunctionCall and Query.currentNode do: the function that
+	// is called, and the inputs it is called with. A call of it that the
+	// function makes itself is no step, and what it reads of the commit from
+	// outside its inputs is covered by that key.
+	CallIdentity bool
+}
+
+// readsCovered is whether what a call of the field reads of the commit it runs
+// at, from outside its inputs, is covered by what the field declares, so that
+// the call sets no pin by it. It is the one rule for the two places that
+// make the call: the collector, for a call the function makes itself and that
+// returned (recordRead), and a plan made again for another commit, where the
+// call is a step (replayReadStep).
+func (m ReadMetadata) readsCovered() bool {
+	return m.AmbientHandle || m.StaticImplementationField || m.CallIdentity
 }
