@@ -16,10 +16,12 @@ func (s generatorSchema) Install(srv *dagql.Server) {
 	stale := dagql.NodeFunc("stale", s.stale).Doc("A check that passes when this generator would produce no changes.")
 	stale.Spec.Directives = append(stale.Spec.Directives, &ast.Directive{Name: "check"})
 	dagql.Fields[*core.Generator]{
-		dagql.NodeFunc("changeset", s.changeset).DoNotCache("Use the generation function cache policy.").Reevaluate().Doc("Run the generator and return its changes."),
+		// Generating dispatches the module function that is the generator, inside
+		// the resolver: a function that calls one stays at its commit.
+		dagql.NodeFunc("changeset", s.changeset).DoNotCache("Use the generation function cache policy.").Reevaluate().PinCaller().Doc("Run the generator and return its changes."),
 		// Each completed generator has its own identity. Its source function
 		// still controls whether generation itself is cached.
-		dagql.NodeFunc("sync", s.sync).WithInput(dagql.PerCallInput).Doc("Run the generator and retain its result."),
+		dagql.NodeFunc("sync", s.sync).WithInput(dagql.PerCallInput).PinCaller().Doc("Run the generator and retain its result."),
 		dagql.NodeFunc("__withWorkspace", s.withWorkspace).Doc("A label of this generator for the caller that planned it in a workspace. Running the label binds that workspace and its client. The generator under it, which equal plans share, holds neither."),
 		stale,
 	}.Install(srv)

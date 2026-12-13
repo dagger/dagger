@@ -1,6 +1,9 @@
 package dagql
 
-import "context"
+import (
+	"context"
+	"slices"
+)
 
 // CallRequest is the mutable planning-time wrapper around the semantic
 // ResultCall shape, plus request-only cache policy that does not belong in
@@ -12,6 +15,22 @@ type CallRequest struct {
 	TTL            int64
 	DoNotCache     bool
 	IsPersistable  bool
+
+	// AuthoredArgs are the call's arguments as the caller gave them, before
+	// the field's GetDynamicInput hook adds or replaces any: Args has them
+	// after. A read that a module function records is replayed with these,
+	// since the hook runs again when the call is replayed.
+	AuthoredArgs []*ResultCallArg
+
+	// ReadMetadata is what the called field declares about reads
+	// (FieldSpec.ReadMetadata).
+	ReadMetadata ReadMetadata
+
+	// ReadVerifyNoExec asks that this call be answered from the cache alone,
+	// and that nothing run for it (Selector.ReadVerifyNoExec). It is a
+	// property of this one request, never of the context, so no resolver
+	// that runs can pass it on to the calls it makes.
+	ReadVerifyNoExec bool
 
 	// ListItem marks a read of item Nth of the receiver, a cache-backed list
 	// whose value holds the item inline. Such a read is answered only by the
@@ -82,6 +101,9 @@ func (req *CallRequest) Clone() *CallRequest {
 		TTL:                  req.TTL,
 		DoNotCache:           req.DoNotCache,
 		IsPersistable:        req.IsPersistable,
+		AuthoredArgs:         slices.Clone(req.AuthoredArgs),
+		ReadMetadata:         req.ReadMetadata,
+		ReadVerifyNoExec:     req.ReadVerifyNoExec,
 		ListItem:             req.ListItem,
 		DeduplicateTelemetry: req.DeduplicateTelemetry,
 		PassthroughTelemetry: req.PassthroughTelemetry,

@@ -2891,6 +2891,12 @@ type Selector struct {
 	Args  []NamedInput
 	Nth   int
 	View  call.View
+
+	// ReadVerifyNoExec asks that the call be answered from the cache alone:
+	// if it would have to run anything, it fails with a miss instead. It is
+	// copied onto the call's request only (CallRequest.ReadVerifyNoExec), never
+	// onto the context, so nothing that does run inherits it.
+	ReadVerifyNoExec bool
 }
 
 func (sel Selector) String() string {

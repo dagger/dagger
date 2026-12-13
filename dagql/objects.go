@@ -732,6 +732,11 @@ func (r ObjectResult[T]) preselect(ctx context.Context, srv *Server, sel Selecto
 			Args:              frameArgs,
 			ImplicitInputs:    implicitInputs,
 		},
+		// The arguments as the caller gave them, before the field's hook adds
+		// or replaces any: the hook edits Args in place, so this is a copy.
+		AuthoredArgs:         slices.Clone(frameArgs),
+		ReadMetadata:         field.Spec.ReadMetadata,
+		ReadVerifyNoExec:     sel.ReadVerifyNoExec,
 		TTL:                  field.Spec.TTL,
 		DoNotCache:           field.Spec.DoNotCache != "",
 		IsPersistable:        field.Spec.IsPersistable,
@@ -1175,6 +1180,10 @@ type FieldSpec struct {
 	// PassthroughTelemetry keeps this field's telemetry span available for call
 	// metadata while asking the UI to show its children in its place.
 	PassthroughTelemetry bool
+
+	// ReadMetadata is what the field declares about the reads of the module
+	// function that calls it. Every request for a call of the field carries it.
+	ReadMetadata ReadMetadata
 
 	// extend is used during installation to copy the spec of a previous field
 	// with the same name
@@ -1837,6 +1846,16 @@ func (field Field[T]) PassthroughTelemetry() Field[T] {
 		panic("cannot call on extended field")
 	}
 	field.Spec.PassthroughTelemetry = true
+	return field
+}
+
+// PinCaller marks the field as dispatching module functions inside its
+// resolver. See ReadMetadata.PinCaller.
+func (field Field[T]) PinCaller() Field[T] {
+	if field.Spec.extend {
+		panic("cannot call on extended field")
+	}
+	field.Spec.ReadMetadata.PinCaller = true
 	return field
 }
 
