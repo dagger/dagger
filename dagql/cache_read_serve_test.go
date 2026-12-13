@@ -36,9 +36,13 @@ type serveWorld struct {
 	// evidence is the carrier the next call of fnEvidence reports into.
 	evidence *CacheDecision
 
-	// stamp is whether the hook of child notes, as it plans a call, that it
-	// reads the commit from outside the call's inputs.
+	// stamp is whether the field child notes, as its call is built (its
+	// dynamic inputs), that it reads the commit from outside the call's
+	// inputs.
 	stamp atomic.Bool
+	// planStamp is whether the hook of child notes the same as it plans a
+	// call, which is the cache's own work and no read of a function.
+	planStamp atomic.Bool
 	// stepContext, when set, is shown the context the steps of a plan are made
 	// again under.
 	stepContext func(context.Context)
@@ -64,13 +68,13 @@ type serveHook struct {
 	// slotless is for a function called on a value that is no commit: the
 	// call has no slot.
 	slotless bool
-	// stamps is for a function whose planning reads the commit from outside
-	// its inputs while the world's stamp is set.
+	// stamps is for a function whose hook notes that it reads the commit
+	// from outside the call's inputs, while the world's planStamp is set.
 	stamps bool
 }
 
 func (h *serveHook) Prepare(ctx context.Context, req *CallRequest) (*ReadPlanCall, error) {
-	if h.stamps && h.w.stamp.Load() {
+	if h.stamps && h.w.planStamp.Load() {
 		MarkAmbientRevision(ctx)
 	}
 	var id sharedResultID
@@ -245,13 +249,18 @@ func newServeWorld(t *testing.T) *serveWorld {
 		return NewInt(a), err
 	}))
 
-	child := module("child", NodeFunc("child", func(ctx context.Context, self ObjectResult[*cacheTestObject], _ tagged) (Int, error) {
+	child := module("child", NodeFuncWithDynamicInputs("child", func(ctx context.Context, self ObjectResult[*cacheTestObject], _ tagged) (Int, error) {
 		run := int(w.children.Add(1))
 		c, err := w.readInt(ctx, self, "c")
 		if err != nil {
 			return 0, err
 		}
 		return NewInt(run*1000 + c), nil
+	}, func(ctx context.Context, _ ObjectResult[*cacheTestObject], _ tagged, _ *CallRequest) error {
+		if w.stamp.Load() {
+			MarkAmbientRevision(ctx)
+		}
+		return nil
 	}))
 	child.Spec.ReadMetadata.PlanHook.(*serveHook).stamps = true
 
@@ -509,6 +518,21 @@ func (w *serveWorld) commitIn(ctx context.Context, n int) AnyObjectResult {
 	w.slots[resultID(res)] = obj
 	w.mu.Unlock()
 	return obj
+}
+
+// session is a session of the world's cache, one that has bound the world's
+// session resource or one that has not.
+func (w *serveWorld) session(name string, bound bool) context.Context {
+	w.t.Helper()
+	sctx := ContextWithCache(engine.ContextWithClientMetadata(w.t.Context(), &engine.ClientMetadata{
+		ClientID:  name + "-client",
+		SessionID: name,
+	}), w.c)
+	if bound {
+		require.NoError(w.t, w.c.BindSessionResource(sctx, name, name+"-client", w.handle, "bound"))
+	}
+	w.t.Cleanup(func() { _ = w.c.ReleaseSession(context.WithoutCancel(sctx), name) })
+	return sctx
 }
 
 // older makes a result of the class of the commit, which the commit's own
@@ -996,6 +1020,29 @@ func TestACallThatReturnedAListOfObjectsIsAnsweredWithTheList(t *testing.T) {
 	require.NotEqual(t, resultID(first), resultID(third))
 }
 
+// A hook is given the result a reference names for its own session, as the
+// call's lookup gives a result: one that requires session resources the
+// session has not bound is refused, and the plan the hook would have made is
+// not made, rather than the call being planned with it.
+func TestAHookIsNotGivenAResultThatRequiresResourcesItsSessionHasNotBound(t *testing.T) {
+	t.Parallel()
+	w := newServeWorld(t)
+	w.set(1, map[string]int{"a": 5})
+	require.NoError(t, w.c.BindSessionResource(w.ctx, "test-session", "dagql-test-client", w.handle, "bound"))
+	// the result of a function that used the session's resource
+	held, err := w.call(1, "needs", "t")
+	require.NoError(t, err)
+	ref, err := resultCallRefFromResult(w.ctx, held)
+	require.NoError(t, err)
+
+	got, err := ResultOfRef(w.session("holding", true), w.srv, ref)
+	require.NoError(t, err)
+	require.Equal(t, resultID(held), resultID(got), "a session that holds the resource is given the result")
+
+	_, err = ResultOfRef(w.session("without", false), w.srv, ref)
+	require.ErrorContains(t, err, "has not bound the session resources")
+}
+
 // A call answered with a copy is as bound as the call that made its target
 // was: to the session resources that call required, so a session without them
 // is not served the copy, and to its decision not to persist its result.
@@ -1006,18 +1053,7 @@ func TestACallAnsweredByARecordKeepsWhatItsTargetWasBoundTo(t *testing.T) {
 	w.set(2, map[string]int{"a": 5})
 	w.set(3, map[string]int{"a": 5})
 
-	session := func(name string, bound bool) context.Context {
-		t.Helper()
-		sctx := ContextWithCache(engine.ContextWithClientMetadata(t.Context(), &engine.ClientMetadata{
-			ClientID:  name + "-client",
-			SessionID: name,
-		}), w.c)
-		if bound {
-			require.NoError(t, w.c.BindSessionResource(sctx, name, name+"-client", w.handle, "bound"))
-		}
-		t.Cleanup(func() { _ = w.c.ReleaseSession(context.WithoutCancel(sctx), name) })
-		return sctx
-	}
+	session := w.session
 	require.NoError(t, w.c.BindSessionResource(w.ctx, "test-session", "dagql-test-client", w.handle, "bound"))
 
 	value := func(ctx context.Context, commit int, field string) (int, AnyResult) {
@@ -1111,9 +1147,9 @@ func TestTheStepsOfAPlanAreMadeWithoutTheScopesOfTheCall(t *testing.T) {
 
 // A step that is a module function's call is one of the plan, asked for from
 // the cache alone: it takes the commit from nothing but its inputs. A step
-// whose planning reads the commit from outside them, as the plan did not, is
-// not a read the plan compared: the plan is not made again, and the function
-// runs.
+// whose call reads the commit from outside them (as its field notes when the
+// call is built), as the plan did not, is not a read the plan compared: the
+// plan is not made again, and the function runs.
 func TestAPlanWhoseStepReadsTheCommitFromOutsideItsInputsIsNotAnAnswer(t *testing.T) {
 	t.Parallel()
 	w := newServeWorld(t)
@@ -1130,6 +1166,25 @@ func TestAPlanWhoseStepReadsTheCommitFromOutsideItsInputsIsNotAnAnswer(t *testin
 	_, res = w.value(3, "parent", "t")
 	require.False(t, res.HitCache())
 	require.EqualValues(t, 2, w.parents.Load(), "the function ran")
+}
+
+// What the hook of a module function does to plan its call is the cache's own
+// work, and no read of a plan: a hook that notes the commit it reads, as it
+// plans the call of a step, neither leaves the function that makes the call
+// without a record (the plan is made at the first commit) nor makes a plan
+// fail when it is made again (the second commit).
+func TestAHookThatNotesTheCommitItReadsIsNoReadOfTheCallsAround(t *testing.T) {
+	t.Parallel()
+	w := newServeWorld(t)
+	w.set(1, map[string]int{"p": 1, "c": 3})
+	w.set(2, map[string]int{"p": 1, "c": 3})
+	w.planStamp.Store(true)
+
+	first, _ := w.value(1, "parent", "t")
+	second, res := w.value(2, "parent", "t")
+	require.Equal(t, first, second)
+	require.True(t, res.HitCache(), "the plan was made again at the second commit")
+	require.EqualValues(t, 1, w.parents.Load(), "the function did not run")
 }
 
 // A function that reads through the handle to the commit it runs at is

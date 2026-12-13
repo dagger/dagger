@@ -16,6 +16,11 @@ const (
 	// the result whenever no canonical candidate passed the session filter,
 	// omitting the resource checks that request and digest lookups enforce.
 	sharedResultLookupCanonicalEquivalentForSession
+	// sharedResultLookupExactForSession returns the result of that number
+	// itself, not the class's pick, and only if the session has bound the
+	// session resources the result requires, as
+	// sharedResultLookupCanonicalEquivalentForSession checks.
+	sharedResultLookupExactForSession
 )
 
 func (c *Cache) PersistedSnapshotLinksByResultID(ctx context.Context, resultID uint64) ([]PersistedSnapshotRefLink, error) {
@@ -120,7 +125,7 @@ func (c *Cache) sharedResultByResultID(ctx context.Context, sessionID string, re
 	if c.testInResultIDLookup != nil {
 		c.testInResultIDLookup(res)
 	}
-	if mode != sharedResultLookupExact {
+	if mode == sharedResultLookupCanonicalEquivalent || mode == sharedResultLookupCanonicalEquivalentForSession {
 		// Require clean attachment, as publication adoption does: without it
 		// the canonicalization can redirect an ID load onto a sibling whose
 		// attachment is still open or has failed, and the load then inherits
@@ -128,7 +133,7 @@ func (c *Cache) sharedResultByResultID(ctx context.Context, sessionID string, re
 		// exact result it asked for is settled and healthy.
 		res = c.canonicalEquivalentSharedResultLocked(sessionID, res, c.clockNow().Unix(), true)
 	}
-	if mode == sharedResultLookupCanonicalEquivalentForSession &&
+	if (mode == sharedResultLookupCanonicalEquivalentForSession || mode == sharedResultLookupExactForSession) &&
 		!c.sessionSatisfiesResourceRequirementsLocked(sessionID, res) {
 		return sharedResultLookup{}, fmt.Errorf("resolve result %d: session %q has not bound the session resources this result requires", resultID, sessionID)
 	}
