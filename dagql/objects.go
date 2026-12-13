@@ -676,7 +676,18 @@ func putVolatileInputs(spec *FieldSpec, view call.View, prepared, inputs map[str
 	}
 }
 
-func (r ObjectResult[T]) preselect(ctx context.Context, srv *Server, sel Selector) (ObjectResult[T], *preselectResult, error) {
+func (r ObjectResult[T]) preselect(ctx context.Context, srv *Server, sel Selector) (_ ObjectResult[T], _ *preselectResult, rerr error) {
+	// What the field's hooks read of the commit the caller runs at counts as
+	// the call's own read, when a function is recording its calls. A call that
+	// fails to be planned never reaches the cache, so the function hears of
+	// the failure here.
+	callerCtx := ctx
+	ctx, marks := planningReadMarks(ctx)
+	defer func() {
+		if rerr != nil {
+			planFailed(callerCtx)
+		}
+	}()
 	if sel.Nth != 0 {
 		// An item of a list is a result of its own only through
 		// Result.NthValue, which names the item by its list's row. A call
@@ -740,6 +751,7 @@ func (r ObjectResult[T]) preselect(ctx context.Context, srv *Server, sel Selecto
 		AuthoredArgs:              slices.Clone(frameArgs),
 		ReadMetadata:              field.Spec.ReadMetadata,
 		ReadVerifyNoExec:          sel.ReadVerifyNoExec,
+		readMarks:                 marks,
 		TTL:                       field.Spec.TTL,
 		DoNotCache:                field.Spec.DoNotCache != "",
 		IsPersistable:             field.Spec.IsPersistable,
