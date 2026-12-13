@@ -10,25 +10,28 @@ import (
 //
 // A class is live while a live term or an entry uses it: a term uses the
 // class of each of its inputs and of its output, and an entry uses each of
-// its output classes. A class ends when its last use goes, or when a union
-// joins it into another; one made and never used has ended too. The
-// operation that ends a class notes it, and the collector frees the noted
-// classes that ended as it finishes (freeEndedEqClassesLocked), so that no
-// table holds a dead class, and freeing costs what ended, never a walk of
-// the graph.
+// its output classes. A read term (cache_reads.go) uses the class of each of
+// its inputs, the non-revision inputs and the answers, and has no output. A
+// class ends when its last use goes, or when a union joins it into another;
+// one made and never used has ended too. The operation that ends a class
+// notes it, and the collector frees the noted classes that ended as it
+// finishes (freeEndedEqClassesLocked), so that no table holds a dead class,
+// and freeing costs what ended, never a walk of the graph.
 //
 // egraphUses counts, at each root, the uses of its class: one for each
 // input of each live term whose class it is, one for each live term whose
-// output class it is, and one for each output class of an entry under it.
+// output class it is, one for each output class of an entry under it, and
+// one for each input of each read term whose class it is.
 // liveEqClasses counts the roots whose uses are above 0. Every write of what
 // that reads keeps it current: a class made (allocEqClassLocked), a union
 // (mergeEqClassesNoRepairLocked), a term made or imported (useTermLocked), a
 // term removed (unuseTermLocked), a term given another output class
 // (setTermOutputLocked), an entry's output classes added
 // (addResultOutputEqClassLocked) or removed
-// (removeResultOutputEqClassesLocked), a class freed, and a reset. A repair
-// moves a term's inputs to their roots, which changes no class's uses.
-// verifyEqClassUses checks the kept uses against a walk.
+// (removeResultOutputEqClassesLocked), a read term indexed
+// (indexReadRecordLocked) or removed (removeReadTermLocked), a class freed,
+// and a reset. A repair moves a term's inputs to their roots, which changes
+// no class's uses. verifyEqClassUses checks the kept uses against a walk.
 
 // useEqClassLocked counts one use of id's class. Requires egraphMu for
 // writing.
@@ -159,6 +162,7 @@ func (c *Cache) freeEqClassLocked(id eqClassID) {
 	deleteCounted(c.eqClassToDigests, id, &c.graphSlack.eqClassToDigests)
 	delete(c.eqClassExtraDigests, id)
 	c.inputEqClassToTerms.Delete(id)
+	c.reads.inputEqClassToTerms.Delete(id)
 	c.outputEqClassToTerms.Delete(id)
 	c.outputEqClassResults.Delete(id)
 	c.egraphParents[id] = 0
@@ -171,10 +175,10 @@ func (c *Cache) freeEqClassLocked(id eqClassID) {
 	c.freeEqClassIDs = append(c.freeEqClassIDs, id)
 }
 
-// walkEqClassUsesLocked counts each root's uses by walking every live term
-// and every entry's output classes, for a check of the uses the cache keeps
-// (verifyEqClassUses). Requires egraphMu for writing: it compresses the
-// union-find's paths.
+// walkEqClassUsesLocked counts each root's uses by walking every live term,
+// every read term and every entry's output classes, for a check of the uses
+// the cache keeps (verifyEqClassUses). Requires egraphMu for writing: it
+// compresses the union-find's paths.
 func (c *Cache) walkEqClassUsesLocked() map[eqClassID]uint32 {
 	uses := make(map[eqClassID]uint32)
 	use := func(id eqClassID) {
@@ -191,6 +195,11 @@ func (c *Cache) walkEqClassUsesLocked() map[eqClassID]uint32 {
 		}
 		use(term.outputEqID)
 	}
+	for _, term := range c.reads.terms {
+		for _, in := range term.inputEqIDs {
+			use(in)
+		}
+	}
 	for _, outputEqIDs := range c.resultOutputEqClasses.Entries() {
 		for outputEqID := range outputEqIDs.All() {
 			use(outputEqID)
@@ -204,8 +213,14 @@ func (c *Cache) walkEqClassUsesLocked() map[eqClassID]uint32 {
 func (c *Cache) verifyEqClassUses() error {
 	c.egraphMu.Lock()
 	defer c.egraphMu.Unlock()
+	return c.verifyEqClassUsesLocked()
+}
+
+// verifyEqClassUsesLocked is verifyEqClassUses for a caller that holds
+// egraphMu for writing. It checks the read index against itself too.
+func (c *Cache) verifyEqClassUsesLocked() error {
 	walked := c.walkEqClassUsesLocked()
-	var errs []error
+	errs := c.readIndexErrorsLocked()
 	if c.liveEqClasses != len(walked) {
 		errs = append(errs, fmt.Errorf("live classes: kept %d, walked %d", c.liveEqClasses, len(walked)))
 	}
@@ -246,6 +261,7 @@ func (c *Cache) verifyEqClassSlotsLocked() error {
 	checkClassKeys(bad, live, "the digests table", c.eqClassToDigests)
 	checkClassKeys(bad, live, "the extra digests table", c.eqClassExtraDigests)
 	checkClassIndexKeys(bad, live, "the input terms table", &c.inputEqClassToTerms)
+	checkClassIndexKeys(bad, live, "the input read terms table", &c.reads.inputEqClassToTerms)
 	checkClassIndexKeys(bad, live, "the output terms table", &c.outputEqClassToTerms)
 	checkClassIndexKeys(bad, live, "the class entries table", &c.outputEqClassResults)
 	for termID, term := range c.egraphTerms {
@@ -260,6 +276,13 @@ func (c *Cache) verifyEqClassSlotsLocked() error {
 		}
 		if !live(term.outputEqID) {
 			bad(fmt.Sprintf("term %d's output", termID), term.outputEqID)
+		}
+	}
+	for termID, term := range c.reads.terms {
+		for _, in := range term.inputEqIDs {
+			if !live(in) {
+				bad(fmt.Sprintf("read term %d's input", termID), in)
+			}
 		}
 	}
 	for resID, ids := range c.resultOutputEqClasses.Entries() {
