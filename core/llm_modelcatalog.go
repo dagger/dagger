@@ -35,7 +35,7 @@ const (
 	// LLMReasoningUnsupported models can't reason; any effort is ignored.
 	LLMReasoningUnsupported
 	// LLMReasoningBudget models reason only with a thinking-token budget,
-	// not an effort level (e.g. Claude Haiku 4.5, Claude Sonnet 4.5).
+	// not an effort level (e.g. Claude Haiku 4.5, Gemini 2.5 Flash).
 	LLMReasoningBudget
 	// LLMReasoningEffort models accept an effort level natively.
 	LLMReasoningEffort

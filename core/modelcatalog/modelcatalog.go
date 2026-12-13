@@ -75,6 +75,18 @@ func load() map[catwalk.InferenceProvider]map[string]catwalk.Model {
 			}
 			catalog[p.ID] = models
 		}
+		for id, retained := range retainedModels {
+			models := catalog[id]
+			if models == nil {
+				models = make(map[string]catwalk.Model, len(retained))
+				catalog[id] = models
+			}
+			for _, m := range retained {
+				if key := NormalizeModelID(m.ID); models[key].ID == "" {
+					models[key] = m
+				}
+			}
+		}
 	})
 	return catalog
 }

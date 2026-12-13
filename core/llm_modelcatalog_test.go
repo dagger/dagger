@@ -65,6 +65,8 @@ func TestCatalogReasoningMode(t *testing.T) {
 		// Reasons, but no effort levels: takes a thinking budget.
 		{Anthropic, "claude-haiku-4-5-20251001", LLMReasoningBudget},
 		{Anthropic, "claude-haiku-4-5", LLMReasoningBudget},
+		// Dropped by catwalk, but retained: still budget-only.
+		{Anthropic, "claude-sonnet-4-5", LLMReasoningBudget},
 		{Google, "gemini-2.5-flash", LLMReasoningBudget},
 		// Can't reason.
 		{OpenAI, "gpt-4o", LLMReasoningUnsupported},

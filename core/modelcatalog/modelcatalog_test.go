@@ -110,6 +110,36 @@ func TestEndpointType(t *testing.T) {
 	}
 }
 
+func TestRetainedModels(t *testing.T) {
+	// Models the pinned catwalk dropped keep their metadata, pricing and
+	// request shape.
+	for provider, models := range map[string][]string{
+		"anthropic":      {"claude-sonnet-4-5", "claude-sonnet-4-5-20250929"},
+		"google":         {"gemini-4-argon"},
+		"github-copilot": {"claude-opus-4.8-fast", "eagle-bald"},
+	} {
+		for _, model := range models {
+			m, ok := modelcatalog.Lookup(provider, model)
+			require.True(t, ok, "%s/%s", provider, model)
+			assert.Positive(t, m.ContextWindow, "%s/%s", provider, model)
+			assert.Positive(t, m.DefaultMaxTokens, "%s/%s", provider, model)
+		}
+	}
+
+	sonnet, _ := modelcatalog.Lookup("anthropic", "claude-sonnet-4-5")
+	assert.True(t, sonnet.CanReason())
+	assert.Empty(t, sonnet.Reasoning.EffortLevels, "Sonnet 4.5 takes a thinking budget, not an effort level")
+	assert.InDelta(t, 3+15+0.30+3.75, modelcatalog.Cost("anthropic", "claude-sonnet-4-5", 1_000_000, 1_000_000, 1_000_000, 1_000_000), 1e-9)
+
+	endpointType, ok := modelcatalog.EndpointType("github-copilot", "eagle-bald")
+	require.True(t, ok)
+	assert.Equal(t, catwalk.TypeResponses, endpointType)
+
+	// Retained entries stay with their own provider.
+	_, ok = modelcatalog.Lookup("github-copilot", "claude-sonnet-4-5")
+	assert.False(t, ok)
+}
+
 func TestDefaultSmallModel(t *testing.T) {
 	for provider, want := range map[string]string{
 		"anthropic":      "claude-haiku-5-5",
