@@ -450,7 +450,14 @@ func (q *Query) NewModule() *Module {
 }
 
 // ModDepsForCall loads the module dependencies referenced by the given result call.
+//
+// It runs under no read state. Loading the schema of a result only chooses
+// which installed copy of each module answers for it, and what a call on the
+// loaded result reads is recorded by that call. So reading the modules the
+// session serves is no read of the commit by a function that is collecting
+// what it reads.
 func (q *Query) ModDepsForCall(ctx context.Context, rootCall *dagql.ResultCall) (*SchemaBuilder, error) {
+	ctx = dagql.WithoutReadState(ctx)
 	defaultDeps, err := q.DefaultDeps(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("default deps: %w", err)
