@@ -701,7 +701,11 @@ collector only decides whether they leave the function a record
   hands a handle through (`HandleIdentity`, as loading a result from its ID does)
   gives the result it returns the place of the result its ID named
   (`handThrough`), and pins the function when the plan holds that result in
-  another way.
+  another way. A slot is found by the number its ID named as well as by the
+  result it resolved to when the call was made (`nameAs`), since the cache's
+  pick can move between two decodes of one ID. An input is not: it is found by
+  the resolved number and keyed by its answer, so a move costs a recipe in a
+  plan and never a wrong answer.
 - Two slots that are one result, or an input that is also a slot, are no
   slots the collector can tell apart: what is read through the second would
   be recorded through the first. Such a call has no collector. Two inputs that
