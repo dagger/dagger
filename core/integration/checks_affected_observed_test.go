@@ -114,6 +114,13 @@ func (ChecksAffectedSuite) TestObservedReads(ctx context.Context, t *testctx.T) 
 	out, info = affectedList(ctx, t, linked, "--uncommitted")
 	require.Contains(t, info, "2 of 2 checks are affected")
 	require.Contains(t, row(out, verify), "depends on `data/listed/entry`")
+	// Where no recorded run could be used for the files before the change, what the
+	// check reads is not known, and the reason says so instead of naming the file.
+	committed := ran.WithNewFile("data/read", "base").WithExec([]string{"git", "commit", "-am", "base"})
+	out, info = affectedList(ctx, t, committed.WithNewFile("data/read", "two"), "--uncommitted")
+	require.Contains(t, info, "2 of 2 checks are affected")
+	require.Contains(t, row(out, verify), "no recorded reads are available for this comparison")
+	require.NotContains(t, row(out, verify), "depends on")
 }
 
 // A check is not affected by an edit that changes only a collection it takes as

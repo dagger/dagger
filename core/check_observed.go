@@ -83,7 +83,8 @@ func keyCheckRun(ctx context.Context, cache *dagql.Cache, mod dagql.ObjectResult
 // @batch arguments, and observed directories where a run's record holds for
 // both. It is false for checks that have neither, which the cache compares as
 // they are. When it is false, read is what a run whose record holds for a's
-// observed directories read of each of them, if one does.
+// observed directories read of each of them, if one does, and nil if none
+// could be used. An error comes with the read that was found before it.
 func CompareCheckRuns(ctx context.Context, a, b dagql.AnyResult) (same bool, read []dagql.ObservedReads, _ error) {
 	cache, err := dagql.EngineCache(ctx)
 	if err != nil {
@@ -142,7 +143,7 @@ func CompareCheckRuns(ctx context.Context, a, b dagql.AnyResult) (same bool, rea
 	for _, candidate := range cache.ObservedCandidates(ctx, runs[0].key) {
 		held, ok, err := runs[0].check(ctx, candidate.Record)
 		if err != nil {
-			return false, nil, err
+			return false, read, err
 		}
 		if !ok {
 			continue
@@ -150,7 +151,7 @@ func CompareCheckRuns(ctx context.Context, a, b dagql.AnyResult) (same bool, rea
 		// Only a pass a run in this session could take counts, as such a run
 		// reads what this session's resources let it.
 		if _, ok, err = cache.LoadObserved(ctx, metadata.SessionID, srv, candidate); err != nil {
-			return false, nil, err
+			return false, read, err
 		} else if !ok {
 			continue
 		}
@@ -162,8 +163,10 @@ func CompareCheckRuns(ctx context.Context, a, b dagql.AnyResult) (same bool, rea
 		}
 		// One record has to hold for both: two that each hold for one side say
 		// nothing about the other.
-		if _, ok, err = runs[1].check(ctx, candidate.Record); err != nil || ok {
-			return ok, nil, err
+		if _, ok, err = runs[1].check(ctx, candidate.Record); err != nil {
+			return false, read, err
+		} else if ok {
+			return true, nil, nil
 		}
 	}
 	return false, read, nil

@@ -21,6 +21,9 @@ func TestExplain(t *testing.T) {
 	file := func(a, b string) recipediff.Difference {
 		return recipediff.Difference{Kind: "objects", Type: "File!", A: a, B: b}
 	}
+	observed := func(a, b string, unread bool) recipediff.Difference {
+		return recipediff.Difference{Kind: "objects", Type: "ObservedDirectory!", A: a, B: b, Unread: unread}
+	}
 	for _, tc := range []struct {
 		name    string
 		answer  testAnswer
@@ -63,6 +66,30 @@ func TestExplain(t *testing.T) {
 				{"c", "d"}: {Paths: []string{"two.go"}},
 			},
 			want: "depends on `one.go`, `two.go`",
+		},
+		{
+			name:   "an observed directory the engine could not read what the check reads of",
+			answer: testAnswer{Differences: []recipediff.Difference{observed("a", "b", true)}},
+			want:   "no recorded reads are available for this comparison",
+		},
+		{
+			name:    "unread reads beside a file that another difference names",
+			answer:  testAnswer{Differences: []recipediff.Difference{dir("a", "b"), observed("c", "d", true)}},
+			facts:   map[[2]string]Facts{{"a", "b"}: {Paths: []string{"git.go"}}},
+			changed: []string{"core/git.go"},
+			want:    "depends on `core/git.go`; no recorded reads are available for this comparison",
+		},
+		{
+			name: "an observed directory with the paths the check reads",
+			answer: testAnswer{Differences: []recipediff.Difference{
+				func() recipediff.Difference {
+					d := observed("a", "b", false)
+					d.Paths = []string{"git.go"}
+					return d
+				}(),
+			}},
+			changed: []string{"core/git.go"},
+			want:    "depends on `core/git.go`",
 		},
 		{
 			name: "a check that takes the commit",
