@@ -278,7 +278,6 @@ func (s *moduleSchema) Install(dag *dagql.Server) {
 				dagql.Arg("filename").Doc("The filename from the module source."),
 				dagql.Arg("line").Doc("The line number within the filename."),
 				dagql.Arg("column").Doc("The column number within the line."),
-				dagql.Arg("url").Doc("The browser URL for this source map, if any.").Internal(),
 			),
 
 		dagql.FuncWithDynamicInputs("currentModule", s.currentModule, s.currentModuleCacheKey).
@@ -585,6 +584,11 @@ func (s *moduleSchema) Install(dag *dagql.Server) {
 	dagql.Fields[*core.FunctionCallArgValue]{}.Install(dag)
 
 	dagql.Fields[*core.SourceMap]{}.Install(dag)
+	// Installed after the struct's own fields, so url stays the last one.
+	dagql.Fields[*core.SourceMap]{
+		dagql.NodeFuncWithDynamicInputs("url", s.sourceMapURL, s.sourceMapURLCacheKey).
+			Doc(`The URL to the file, if any. This can be used to link to the source map in the browser.`),
+	}.Install(dag)
 
 	dagql.Fields[*core.TypeDef]{
 		dagql.Func("withOptional", s.typeDefWithOptional).
@@ -1645,23 +1649,60 @@ func (s *moduleSchema) sourceMap(ctx context.Context, _ *core.Query, args struct
 	Filename string
 	Line     int
 	Column   int
-	URL      dagql.Optional[dagql.String] `internal:"true"`
 }) (*core.SourceMap, error) {
 	var module string
 	if args.Module.Valid {
 		module = string(args.Module.Value)
-	}
-	var url string
-	if args.URL.Valid {
-		url = string(args.URL.Value)
 	}
 	return &core.SourceMap{
 		Module:   module,
 		Filename: args.Filename,
 		Line:     args.Line,
 		Column:   args.Column,
-		URL:      url,
 	}, nil
+}
+
+// sourceMapURLCacheKey keys SourceMap.url by the repository and commit its
+// module is loaded from. The source map itself is the same at every commit, so
+// without this key one commit's link would answer for another's. It asks
+// core.SourceMapGit, as the resolver does, so that the two agree on which
+// source maps have a link.
+func (s *moduleSchema) sourceMapURLCacheKey(
+	ctx context.Context,
+	parent dagql.ObjectResult[*core.SourceMap],
+	_ struct{},
+	req *dagql.CallRequest,
+) error {
+	git, err := core.SourceMapGit(ctx, parent.Self())
+	if err != nil {
+		return err
+	}
+	var base string
+	if git != nil {
+		base = hashutil.HashStrings(git.HTMLRepoURL, git.Commit).String()
+	}
+	return req.SetImplicitInput(ctx, "sourceMapGitBase", dagql.NewString(base))
+}
+
+// sourceMapURL is the browser link to the source map's file in the git
+// repository of the module that owns it, or "" if the source map points into
+// no file, or if that module is not served to the caller or is not loaded from
+// git.
+func (s *moduleSchema) sourceMapURL(
+	ctx context.Context,
+	parent dagql.ObjectResult[*core.SourceMap],
+	_ struct{},
+) (dagql.String, error) {
+	sourceMap := parent.Self()
+	git, err := core.SourceMapGit(ctx, sourceMap)
+	if err != nil || git == nil {
+		return "", err
+	}
+	link, err := git.Link(sourceMap.Filename, sourceMap.Line, sourceMap.Column)
+	if err != nil {
+		return "", fmt.Errorf("source map link: %w", err)
+	}
+	return dagql.String(link), nil
 }
 
 func (s *moduleSchema) functionWithDescription(ctx context.Context, fn *core.Function, args struct {

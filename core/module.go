@@ -66,8 +66,8 @@ type Module struct {
 
 	// SourceOverrides, when set, replaces what namespacing and validation
 	// read from Source. ModuleSource._moduleNamespacedDefinition sets it: its
-	// implementation-scoped receiver may carry another client's source kind,
-	// repository URL, commit and engine version. Not persisted.
+	// implementation-scoped receiver may carry another client's engine
+	// version. Not persisted.
 	SourceOverrides *SourceOverrides
 
 	// The following are populated while initializing the module
@@ -2247,17 +2247,8 @@ func (mod *Module) namespaceSourceMap(
 		return dagql.NonNull(synthesized), nil
 	}
 	filename := filepath.Join(modPath, sourceMap.Value.Self().Filename)
-	url := sourceMap.Value.Self().URL
-	if git := mod.sourceMapGit(); git != nil {
-		link, err := git.Link(filename, sourceMap.Value.Self().Line, sourceMap.Value.Self().Column)
-		if err != nil {
-			return dagql.Nullable[dagql.ObjectResult[*SourceMap]]{}, fmt.Errorf("namespace source map git link: %w", err)
-		}
-		url = link
-	}
 	if sourceMap.Value.Self().Module == mod.Name() &&
-		sourceMap.Value.Self().Filename == filename &&
-		sourceMap.Value.Self().URL == url {
+		sourceMap.Value.Self().Filename == filename {
 		return sourceMap, nil
 	}
 	dag, err := CurrentDagqlServer(ctx)
@@ -2265,18 +2256,14 @@ func (mod *Module) namespaceSourceMap(
 		return dagql.Nullable[dagql.ObjectResult[*SourceMap]]{}, fmt.Errorf("current dagql server: %w", err)
 	}
 	var updated dagql.ObjectResult[*SourceMap]
-	args := []dagql.NamedInput{
-		{Name: "module", Value: dagql.Opt(dagql.String(mod.Name()))},
-		{Name: "filename", Value: dagql.String(filename)},
-		{Name: "line", Value: dagql.Int(sourceMap.Value.Self().Line)},
-		{Name: "column", Value: dagql.Int(sourceMap.Value.Self().Column)},
-	}
-	if url != "" {
-		args = append(args, dagql.NamedInput{Name: "url", Value: dagql.Opt(dagql.String(url))})
-	}
 	if err := dag.Select(ctx, dag.Root(), &updated, dagql.Selector{
 		Field: "sourceMap",
-		Args:  args,
+		Args: []dagql.NamedInput{
+			{Name: "module", Value: dagql.Opt(dagql.String(mod.Name()))},
+			{Name: "filename", Value: dagql.String(filename)},
+			{Name: "line", Value: dagql.Int(sourceMap.Value.Self().Line)},
+			{Name: "column", Value: dagql.Int(sourceMap.Value.Self().Column)},
+		},
 	}); err != nil {
 		return dagql.Nullable[dagql.ObjectResult[*SourceMap]]{}, fmt.Errorf("namespace source map: %w", err)
 	}
@@ -2286,22 +2273,57 @@ func (mod *Module) namespaceSourceMap(
 // SourceOverrides are the source facts namespacing and validation read,
 // given explicitly instead of read from the module's source.
 type SourceOverrides struct {
-	// Git is the git source that source maps link into; nil means no links.
-	Git *GitModuleSource
 	// EngineVersion is the engine version functions are validated against.
 	EngineVersion string
 }
 
-// sourceMapGit is the git source that namespaced source maps link into, or
-// nil if they get no links.
+// sourceMapGit is the git source that links to the module's files point into,
+// or nil if the module is not loaded from git.
 func (mod *Module) sourceMapGit() *GitModuleSource {
-	if mod.SourceOverrides != nil {
-		return mod.SourceOverrides.Git
-	}
-	if mod.Source.Valid && mod.Source.Value.Self().Kind == ModuleSourceKindGit {
-		return mod.Source.Value.Self().Git
+	if src := mod.GetSource(); src != nil && src.Kind == ModuleSourceKindGit {
+		return src.Git
 	}
 	return nil
+}
+
+// SourceMapGit is the git source that links to the file sourceMap points
+// into: the source of the module the source map names, as the caller has it
+// loaded. It is nil if the source map points into no file (the engine made
+// it up), if no module of that name is served to the caller, or if the one
+// that is was not loaded from git.
+//
+// Source maps do not carry the link, because it names the commit the module is
+// loaded at, and a source map is part of the module's type definitions, which
+// do not depend on the commit.
+func SourceMapGit(ctx context.Context, sourceMap *SourceMap) (*GitModuleSource, error) {
+	if sourceMap == nil || sourceMap.Module == "" || sourceMap.Filename == "" {
+		return nil, nil
+	}
+	query, err := CurrentQuery(ctx)
+	if err != nil {
+		return nil, err
+	}
+	served, err := query.CurrentServedDeps(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("served modules for source map of module %q: %w", sourceMap.Module, err)
+	}
+	// The served modules and their dependencies, breadth first, so the
+	// module closest to the caller wins when two share a name. A module whose
+	// function is running is served to its own client, so it is among them.
+	queue := served.Mods()
+	seen := map[*Module]bool{}
+	for head := 0; head < len(queue); head++ {
+		mod := queue[head].ModuleResult().Self()
+		if mod == nil || seen[mod] {
+			continue
+		}
+		seen[mod] = true
+		if mod.Name() == sourceMap.Module {
+			return mod.sourceMapGit(), nil
+		}
+		queue = append(queue, mod.Deps.Mods()...)
+	}
+	return nil, nil
 }
 
 // sourceEngineVersionAfter reports whether the module's source requires an

@@ -4057,18 +4057,15 @@ func withNamespacedDefinition(ctx context.Context, mod, def *core.Module, modNam
 // into the module it is loaded as. With the receiver, the
 // implementation-scoped source, they name everything namespacing reads: the
 // definition; the dependencies' introspection schema, which decides which
-// types belong to a dependency; the module's name as loaded; the engine
-// version its functions are validated against; and the git repository and
-// commit that source maps link into, which the scoped source does not
-// identify. No per-client input, so a module loaded again by a new client
-// reuses the namespaced typedefs.
+// types belong to a dependency; the module's name as loaded; and the engine
+// version its functions are validated against. No per-client input, so a
+// module loaded again by a new client, at any commit, reuses the namespaced
+// typedefs.
 type moduleNamespacedDefinitionArgs struct {
 	Definition        core.ModuleID
 	IntrospectionJSON core.FileID `name:"introspectionJson"`
 	ModuleName        string
 	EngineVersion     string `default:""`
-	GitHTMLRepoURL    string `name:"gitHtmlRepoUrl" default:""`
-	GitCommit         string `default:""`
 }
 
 // moduleNamespacedDefinitionField declares
@@ -4079,14 +4076,12 @@ func moduleNamespacedDefinitionField(resolver dagql.NodeFuncHandler[*core.Module
 		View(AllVersion).
 		IsPersistable().
 		Doc(`The module's definition with its typedefs validated, namespaced into the module and patched.`,
-			`Keyed on the implementation-scoped source, the definition, the dependencies' introspection schema, the loaded module name, the engine version and the git source that source maps link into, so equivalent loads on different clients and engines share one result.`).
+			`Keyed on the implementation-scoped source, the definition, the dependencies' introspection schema, the loaded module name and the engine version, so equivalent loads on different clients and engines share one result.`).
 		Args(
 			dagql.Arg("definition").Doc(`The module's cached definition.`),
 			dagql.Arg("introspectionJson").Doc(`The introspection schema JSON file of the module's dependencies.`),
 			dagql.Arg("moduleName").Doc(`The module's name as loaded.`),
 			dagql.Arg("engineVersion").Doc(`The engine version the module's source requires.`),
-			dagql.Arg("gitHtmlRepoUrl").Doc(`The repository URL that source maps link into, for a git source.`),
-			dagql.Arg("gitCommit").Doc(`The commit that source maps link into, for a git source.`),
 		)
 }
 
@@ -4118,12 +4113,6 @@ func (s *moduleSourceSchema) namespacedDefinition(
 		{Name: "introspectionJson", Value: dagql.NewID[*core.File](schemaJSONFileID)},
 		{Name: "moduleName", Value: dagql.String(mod.NameField)},
 		{Name: "engineVersion", Value: dagql.String(src.Self().EngineVersion)},
-	}
-	if git := src.Self().Git; src.Self().Kind == core.ModuleSourceKindGit && git != nil {
-		args = append(args,
-			dagql.NamedInput{Name: "gitHtmlRepoUrl", Value: dagql.String(git.HTMLRepoURL)},
-			dagql.NamedInput{Name: "gitCommit", Value: dagql.String(git.Commit)},
-		)
 	}
 	if err := dag.Select(ctx, scopedSrc, &inst, dagql.Selector{Field: "_moduleNamespacedDefinition", View: call.View(core.GeneratorProjectionVersion), Args: args}); err != nil {
 		return inst, fmt.Errorf("failed to get namespaced definition for module %q: %w", mod.NameField, err)
@@ -4157,9 +4146,6 @@ func (s *moduleSourceSchema) moduleSourceNamespacedDefinition(
 	// The scoped source may be another client's with equal content, so
 	// what else namespacing and validation read comes from the arguments.
 	overrides := &core.SourceOverrides{EngineVersion: args.EngineVersion}
-	if args.GitHTMLRepoURL != "" || args.GitCommit != "" {
-		overrides.Git = &core.GitModuleSource{HTMLRepoURL: args.GitHTMLRepoURL, Commit: args.GitCommit}
-	}
 	mod := &core.Module{
 		Source:          dagql.NonNull(src),
 		ContextSource:   dagql.NonNull(src),

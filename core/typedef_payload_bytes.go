@@ -178,7 +178,7 @@ func (sourceMap *SourceMap) CachePayloadBytes() int64 {
 	if sourceMap == nil {
 		return 0
 	}
-	return structBytes[SourceMap]() + stringBytes(sourceMap.Module, sourceMap.Filename, sourceMap.URL)
+	return structBytes[SourceMap]() + stringBytes(sourceMap.Module, sourceMap.Filename)
 }
 
 // CachePayloadBytes reports what the repository holds: its struct, its URL and the
