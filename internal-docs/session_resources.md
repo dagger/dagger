@@ -34,6 +34,7 @@ Examples:
 - a secret created from plaintext in a session
 - an SSH agent socket
 - a host unix socket path
+- a service forwarding ports through the host
 
 These values have two conflicting requirements:
 
@@ -96,7 +97,7 @@ This concrete value is stored in the cache's per-session resource tables via
 This is what flows through the dagql graph and cache:
 
 - a `Secret` or `Socket` object carrying a `SessionResourceHandle`
-- plus a content digest set to that handle
+- for standalone secrets and sockets, a content digest set to that handle
 - plus `requiredSessionResources` including that handle
 
 The handle-form object is safe to cache and compare. The concrete value stays
@@ -111,7 +112,7 @@ The dagql cache owns the session-resource binding tables:
 
 The important APIs are:
 
-- `BindSessionResource`
+- `BindSessionResource` and `BindSessionResources`
 - `ResolveSessionResource`
 
 `BindSessionResource` stores:
@@ -122,6 +123,9 @@ The important APIs are:
 - concrete value
 
 and records that the session currently has that handle available.
+`BindSessionResources` publishes a batch for one client atomically. It copies
+the session's handle set at most once, leaving earlier snapshots intact for
+concurrent cache lookups.
 
 `ResolveSessionResource` later looks up the concrete value from:
 
@@ -134,7 +138,7 @@ exact client did not bind it.
 
 ## How A Result Becomes Resource-Conditional
 
-When a handle-form resource object is created, the result is stamped with:
+For standalone secrets and sockets, the result is stamped with:
 
 - `WithContentDigest(handle)`
 - `WithSessionResourceHandle(handle)`
@@ -184,7 +188,7 @@ through to execution; a stale result-ID load is refused.
 
 ## Concrete Resource Categories Today
 
-There are four handle-backed categories worth thinking about today.
+There are five handle-backed categories worth thinking about today.
 
 ## 1. Secret provider secrets: `secret(...)`
 
@@ -331,19 +335,20 @@ remote identity. We just treat the scoped accessor as the handle.
 
 This is intentionally weaker and more opaque than the SSH case.
 
-## A Note On Socket Kinds
+## 5. Host IP sockets
 
-There is also `SocketKindHostIP`.
+`Host.service` creates one `SocketKindHostIP` handle per forwarded port. Each
+handle identifies the caller module scope, host, complete ordered list of port
+forwards and the port's index. The session binds the concrete sockets, including
+`SourceClientID`, as one batch. The cached `Service` holds only the handle-form
+sockets. Requiring one handle on the service covers all ports because the batch
+is published together.
 
-That exists in the type system, but it is not part of the handle-based session
-resource model discussed here in the same way the four categories above are.
-
-The interesting handle-backed categories are:
-
-- provider secret
-- `setSecret`
-- SSH auth socket
-- opaque host unix socket
+Unlike a standalone socket, the service does not use a handle as its content
+digest. Fresh selections are keyed per session. When loading a saved recipe,
+`RebindsSessionResource` lets dagql retry the original lookup after the new
+session supplies the bindings. This keeps completed exec snapshots reusable
+without routing new requests through the previous client's sockets.
 
 ## `GetClientResourceAccessor`
 

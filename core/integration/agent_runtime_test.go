@@ -2614,6 +2614,89 @@ func (AgentRuntimeSuite) TestResumeAnchorRecords(ctx context.Context, t *testctx
 		"a dismissal must be distinguishable from session teardown")
 }
 
+// TestHostServiceAfterPark exercises the engine side of idle disconnect:
+// close the idle session, then wake the agent from its published anchor in
+// a new session. Only the original client constructs the tool.
+func (AgentRuntimeSuite) TestHostServiceAfterPark(ctx context.Context, t *testctx.T) {
+	c, sink := connectWithTrace(ctx, t)
+	q := sdkcore.NewQuery(c)
+	port := counterService(ctx, t, false)
+	svc := q.Host().Service([]sdkcore.PortForward{{Frontend: 80, Backend: port}})
+	svcID, err := svc.ID(ctx)
+	require.NoError(t, err)
+	require.NoError(t, q.Directory().
+		WithNewFile("dagger.json", `{"name":"probe","engineVersion":"v1.0.0-0","sdk":"dang"}`).
+		WithNewFile("main.dang", `
+type Probe {
+  target: Service!
+  let visits: Int! = 0
+  let saved: Container! = container
+
+  new(target: Service!) {
+    self.target = target
+    self
+  }
+
+  visit: Probe! {
+    visits += 1
+    self.saved = container.from("`+alpineImage+`")
+      .withServiceBinding("counter", target)
+      .withExec(["wget", "-qO-", "http://counter/?add=" + toString(visits)])
+      .sync
+    self
+  }
+
+  @cache(policy: FunctionCachePolicy.Never)
+  receipt: String! { "receipt " + toString(visits) + ": " + saved.stdout }
+}
+`).AsModuleSource().AsModule().Serve(ctx))
+	tool := queryID(ctx, t, c, fmt.Sprintf(`{ probe(target: %q) { id } }`, svcID), "probe.id")
+
+	recording := recomposeRecordingTurn(q.LLM(), "before", "visit", "receipt")
+	recording = recomposeRecordingTurn(recording, "after", "receipt", "visit", "receipt")
+	h := spawnAgent(ctx, t, c, spawnOpts{
+		model: cannedRecordingModel(ctx, t, c, recording), name: "visitor", toolIDs: []sdkcore.ID{tool},
+	})
+	seed := sink.awaitAgent(t, "IDLE").SnapshotDigest
+	_, _, err = h.sendAndWait(ctx, t, "before")
+	require.NoError(t, err)
+	before, _ := h.snapshot(ctx, t)
+	require.Contains(t, before, "receipt 1: count: 1")
+
+	// Park with the service dormant. Wait for the completed turn's anchor:
+	// the seed also advertised IDLE and telemetry can lag the reply.
+	_, err = svc.Stop(ctx)
+	require.NoError(t, err)
+	var node *dagui.AgentNode
+	require.EventuallyWithT(t, func(ct *assert.CollectT) {
+		sink.read(func(db *dagui.DB) {
+			capture, err := sink.restorableCaptureLocked(1, map[string]string{"visitor": "IDLE"})
+			if !assert.NoError(ct, err) {
+				return
+			}
+			node = capture.nodes["visitor"]
+			assert.NotEqual(ct, seed, node.SnapshotDigest)
+			assert.False(ct, db.HasRunningService())
+		})
+	}, time.Minute, 100*time.Millisecond)
+	anchor := sink.rebuildDigest(t, node.SnapshotDigest)
+	require.NoError(t, c.Close())
+
+	target := connect(ctx, t)
+	restored, err := rehydrateAgent(ctx, target, anchor, node.ID, node.Name, node.State, "")
+	require.NoError(t, err)
+	// Reading the saved container must not repeat its request. Only the
+	// distinct exec in visit should reach the host again.
+	_, _, err = restored.sendAndWait(ctx, t, "after")
+	require.NoError(t, err)
+	transcript, _ := restored.snapshot(ctx, t)
+	_, after, ok := strings.Cut(transcript, "[User]: after")
+	require.True(t, ok, transcript)
+	require.Contains(t, after, "receipt 1: count: 1")
+	require.Contains(t, after, "receipt 2: count: 2")
+	require.NotContains(t, after, "[Tool result ERROR]")
+}
+
 // TestRehydrateAdoptsConversation covers the verb a restore is built out of
 // (hack/designs/resume-from-trace.md §4.1): an instance whose runtime entry is
 // created from a conversation it did not seed, without starting its loop.

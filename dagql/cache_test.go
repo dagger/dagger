@@ -7923,6 +7923,41 @@ func TestCacheArbitraryRecursiveCall(t *testing.T) {
 	assert.Assert(t, is.ErrorIs(err, ErrCacheRecursiveCall))
 }
 
+func TestBindSessionResources(t *testing.T) {
+	ctx := t.Context()
+	c, err := NewCache(ctx, "", nil, nil)
+	require.NoError(t, err)
+	require.NoError(t, c.BindSessionResource(ctx, "s", "client", "existing", "original"))
+	before := c.sessionHandlesBySession["s"]
+
+	// A bad final binding must not publish earlier handles or replace values.
+	batch := []SessionResourceBinding{
+		{Handle: "existing", Value: "updated"},
+		{Handle: "one", Value: 1},
+		{Handle: "two"},
+	}
+	require.ErrorContains(t, c.BindSessionResources(ctx, "s", "client", batch), "nil concrete value")
+	require.Same(t, before, c.sessionHandlesBySession["s"])
+	value, err := c.ResolveSessionResource(ctx, "s", "client", "existing")
+	require.NoError(t, err)
+	require.Equal(t, "original", value)
+	_, err = c.ResolveSessionResource(ctx, "s", "client", "one")
+	require.Error(t, err)
+
+	batch[2].Value = 2
+	require.NoError(t, c.BindSessionResources(ctx, "s", "client", batch))
+	after := c.sessionHandlesBySession["s"]
+	require.False(t, before.Contains("one"), "published sets must stay immutable")
+	for _, binding := range batch {
+		require.True(t, after.Contains(binding.Handle))
+		value, err := c.ResolveSessionResource(ctx, "s", "client", binding.Handle)
+		require.NoError(t, err)
+		require.Equal(t, binding.Value, value)
+	}
+	require.NoError(t, c.BindSessionResources(ctx, "s", "another-client", batch))
+	require.Same(t, after, c.sessionHandlesBySession["s"], "rebinding needs no copy")
+}
+
 func TestResolveSessionResourceCandidatesOrdering(t *testing.T) {
 	ctx := t.Context()
 	cache, err := NewCache(ctx, "", nil, nil)

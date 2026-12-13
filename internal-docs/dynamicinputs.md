@@ -293,14 +293,9 @@ That gives them a simple "cache normally unless the caller asked not to" behavio
 - `dagql.PerSessionInput`
 - `core.CachePerCallerModule`
 
-That combination means:
+Fresh selections are scoped to a session. Different function calls from the same module in that session can share a service. `CachePerCallerModule` resolves to the caller module's implementation-scoped content digest, or `"mainClient"` when there is no current module.
 
-- host services do not cross sessions
-- different function calls from the same module can still share the same host service identity
-
-`CachePerCallerModule` is a custom implicit input that resolves to the caller module's implementation-scoped content digest, or `"mainClient"` when there is no current module.
-
-This is a good example of implicit inputs being composed, not just used one at a time.
+Recipe replay can reuse the original service identity once the loading session binds the [host IP sockets](session_resources.md#5-host-ip-sockets). The handles include the caller scope, host, ordered forwarding rules and port index, not the session ID. `RebindsSessionResource` asks dagql to retry the original cache lookup after selection supplies those bindings. This lets a restored tool read completed exec output without repeating the host request.
 
 ### Lots of "boring" scoping
 

@@ -1752,7 +1752,11 @@ func (state *recipeLoadState) loadRecipeVertex(id *call.ID) (AnyResult, error) {
 		return nil, fmt.Errorf("load %s: build result call: %w", idInputDebugString(id), err)
 	}
 	callCtx = ContextWithCall(callCtx, frame)
-	sel, err := selectorFromLoadedCall(callCtx, frame, baseObj, id, lazyRefs)
+	spec, ok := baseObj.ObjectType().FieldSpec(frame.Field, frame.View)
+	if !ok {
+		return nil, fmt.Errorf("load %s: field %q not found on %s", idInputDebugString(id), frame.Field, baseObj.Type().Name())
+	}
+	sel, err := selectorFromLoadedCall(callCtx, frame, spec, id, lazyRefs)
 	if err != nil {
 		return nil, fmt.Errorf("load %s: %w", idInputDebugString(id), err)
 	}
@@ -1762,7 +1766,19 @@ func (state *recipeLoadState) loadRecipeVertex(id *call.ID) (AnyResult, error) {
 	} else if ok {
 		return hit, nil
 	}
-	return baseObj.Select(callCtx, srv, sel)
+	selected, err := baseObj.Select(callCtx, srv, sel)
+	if err != nil || !spec.RebindsSessionResource {
+		return selected, err
+	}
+	// A per-session selection can have a different identity but supply
+	// exactly the resource the original recipe was missing. Preserve that
+	// recipe's identity so completed work above it remains a cache hit.
+	if hit, ok, err := state.cache.lookupCallRequest(callCtx, state.sessionID, srv, req); err != nil {
+		return nil, fmt.Errorf("load %s: rebound cache lookup: %w", idInputDebugString(id), err)
+	} else if ok {
+		return hit, nil
+	}
+	return selected, nil
 }
 
 func (state *recipeLoadState) directRecipeInputIDs(id *call.ID, lazyRefs map[string]bool) []*call.ID {
@@ -2033,15 +2049,8 @@ func (state *recipeLoadState) loadedResultCallLiteralFromRecipeLiteral(lit call.
 	}
 }
 
-func selectorFromLoadedCall(ctx context.Context, frame *ResultCall, baseObj AnyObjectResult, recipeID *call.ID, lazyRefs map[string]bool) (Selector, error) {
-	if frame == nil {
-		return Selector{}, fmt.Errorf("nil result call")
-	}
+func selectorFromLoadedCall(ctx context.Context, frame *ResultCall, fieldSpec FieldSpec, recipeID *call.ID, lazyRefs map[string]bool) (Selector, error) {
 	view := frame.View
-	fieldSpec, ok := baseObj.ObjectType().FieldSpec(frame.Field, view)
-	if !ok {
-		return Selector{}, fmt.Errorf("field %q not found on %s", frame.Field, baseObj.Type().Name())
-	}
 	if ctx.Value(replayableRecipeKey{}) == true && fieldSpec.NotReplayable != "" {
 		return Selector{}, fmt.Errorf("field %s is not replayable: %s", frame.Field, fieldSpec.NotReplayable)
 	}
