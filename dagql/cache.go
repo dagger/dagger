@@ -207,6 +207,18 @@ const (
 	cacheMetadataClassSlotEstimatedBytes int64 = 21
 	cacheMetadataDigestEstimatedBytes    int64 = 235
 	cacheMetadataEdgeEstimatedBytes      int64 = 21
+
+	// The read index's (cache_reads.go): a plan, each of its steps and
+	// arguments, and a literal an argument holds.
+	cacheMetadataReadPlanEstimatedBytes    int64 = 128
+	cacheMetadataReadStepEstimatedBytes    int64 = 128
+	cacheMetadataReadArgEstimatedBytes     int64 = 32
+	cacheMetadataReadLiteralEstimatedBytes int64 = 192
+
+	// A read term, and each class it names with that class's entries in the
+	// index's tables.
+	cacheMetadataReadTermEstimatedBytes      int64 = 160
+	cacheMetadataReadTermInputEstimatedBytes int64 = 96
 )
 
 // CacheMetadataEstimate is a coarse estimate of memory retained by the DAGQL
@@ -267,7 +279,9 @@ type CacheMetadataEstimate struct {
 	// depend on how many entries it has held, which these two bound.
 	GraphMapEntries [GraphMapCount]int64
 	GraphMapRemoved [GraphMapCount]int64
-	EstimatedBytes  int64
+	// ReadIndexBytes is what the read index holds (cache_reads.go).
+	ReadIndexBytes int64
+	EstimatedBytes int64
 }
 
 // CachePayloadSizer is implemented by values that can retain a large
@@ -3488,6 +3502,11 @@ type Cache struct {
 	// map of eq class -> all terms that have it as an input, needed during repair to
 	// figure out all the terms that need repair after eq class union
 	inputEqClassToTerms idSetIndex[eqClassID, egraphTermID]
+
+	// reads is what the calls of module functions read, which answers a call
+	// again at another commit (cache_reads.go). Its terms are not terms of the
+	// e-graph, though they use its classes.
+	reads readIndex
 
 	// reverse index from canonical output eq class to all terms whose outputs are
 	// currently represented by that class
@@ -7297,6 +7316,7 @@ func (c *Cache) cacheMetadataEstimateLocked(external int64) CacheMetadataEstimat
 		PayloadBytes:    c.resultPayloadBytes.Load(),
 		FrameBytes:      c.resultFrameBytes.Load(),
 		ExternalBytes:   external,
+		ReadIndexBytes:  c.reads.bytes,
 	}
 	for _, owner := range c.offerOwners {
 		estimate.OfferOwnerBytes += offerMetadataBytes(owner)
@@ -7318,7 +7338,7 @@ func (c *Cache) cacheMetadataEstimateLocked(external int64) CacheMetadataEstimat
 	if !state.refreshedAt.IsZero() {
 		estimate.StateRefreshedUnixNano = state.refreshedAt.UnixNano()
 	}
-	estimate.EstimatedBytes = estimate.OfferOwnerBytes + estimate.PayloadBytes + estimate.FrameBytes + estimate.ExternalBytes + estimate.StateBytes + estimate.UsageBytes + estimate.UsageChainBytes +
+	estimate.EstimatedBytes = estimate.OfferOwnerBytes + estimate.PayloadBytes + estimate.FrameBytes + estimate.ExternalBytes + estimate.StateBytes + estimate.UsageBytes + estimate.UsageChainBytes + estimate.ReadIndexBytes +
 		cacheMetadataResultEstimatedBytes*int64(estimate.ResultCount) +
 		cacheMetadataTermEstimatedBytes*int64(estimate.TermCount) +
 		cacheMetadataClassSlotEstimatedBytes*int64(estimate.ClassSlotCount) +

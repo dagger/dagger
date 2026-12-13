@@ -366,6 +366,10 @@ func (c *Cache) mergeEqClassesNoRepairLocked(a, b eqClassID, moved *[]egraphTerm
 		absorbedInputTerms = true
 	}
 
+	// The read terms that name rb name ra: they are keyed again, and no output
+	// is joined (joinReadTermsLocked).
+	c.joinReadTermsLocked(ra, rb)
+
 	// merge reverse output-term indexes
 	if srcOutputTerms := c.outputEqClassToTerms.Members(rb); srcOutputTerms.Size() > 0 {
 		for termID := range srcOutputTerms.All() {
@@ -2295,6 +2299,9 @@ func (c *Cache) removeResultFromEgraphLocked(ctx context.Context, res *sharedRes
 		return
 	}
 	c.unindexRecipesLocked(res)
+	// The calls this result answered are not answered by it any more. This is
+	// first so that the reset below finds no class in use.
+	c.removeReadTermsOfResultLocked(res.id)
 	if len(c.egraphTerms) == 0 && len(c.resultsByID) == 1 && c.resultsByID[res.id] == res {
 		// The last entry, with no term left: the reset clears everything it
 		// indexed.
@@ -2376,6 +2383,7 @@ func (c *Cache) maybeResetEgraphLocked() {
 	c.eqClassToDigests = nil
 	c.eqClassExtraDigests = nil
 	c.inputEqClassToTerms = idSetIndex[eqClassID, egraphTermID]{}
+	c.reads = readIndex{}
 	c.outputEqClassToTerms = idSetIndex[eqClassID, egraphTermID]{}
 	c.resultOutputEqClasses = idSetIndex[sharedResultID, eqClassID]{}
 	c.outputEqClassResults = idSetIndex[eqClassID, sharedResultID]{}
