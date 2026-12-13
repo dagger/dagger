@@ -37,20 +37,25 @@ func newCollectorTest(t *testing.T) *collectorTest {
 // readHook is the hook of the functions a test runs: it names slots and the
 // base the plans are kept under, and says whatever a test makes it say.
 type readHook struct {
-	base     digest.Digest
-	slots    []AnyResult
-	nonRev   []ReadPlanInput
-	prepare  func(*CallRequest) (*ReadPlanCall, error)
-	returned func(AnyResult, func(AnyResult) bool) (bool, error)
-	prepared atomic.Int32
+	base    digest.Digest
+	slots   []AnyResult
+	nonRev  []ReadPlanInput
+	prepare func(*CallRequest) (*ReadPlanCall, error)
+	// prepareWith is prepare for a hook that makes calls as it plans.
+	prepareWith func(context.Context, *CallRequest) (*ReadPlanCall, error)
+	returned    func(AnyResult, func(AnyResult) bool) (bool, error)
+	prepared    atomic.Int32
 }
 
 func newReadHook(base string, slots ...AnyResult) *readHook {
 	return &readHook{base: digest.FromString(base), slots: slots}
 }
 
-func (h *readHook) Prepare(_ context.Context, req *CallRequest) (*ReadPlanCall, error) {
+func (h *readHook) Prepare(ctx context.Context, req *CallRequest) (*ReadPlanCall, error) {
 	h.prepared.Add(1)
+	if h.prepareWith != nil {
+		return h.prepareWith(ctx, req)
+	}
 	if h.prepare != nil {
 		return h.prepare(req)
 	}
@@ -2298,4 +2303,50 @@ func TestTheNumberAnIDNamedStandsForTheSlotOfTheCallItWasResolvedTo(t *testing.T
 		require.True(t, rc.nameAs(sharedResultID(1<<40), resultID(a)))
 		require.Equal(t, rc.refs[resultID(a)], rc.refs[sharedResultID(1<<40)])
 	})
+}
+
+// A hook that gives the inputs of a call as slots and inputs takes the result
+// each reference names, and not the cache's pick for its number: a later pick
+// can differ from the one the reference was made with, and the collector finds
+// a slot by the number of that reference.
+func TestAHookTakesTheResultAReferenceNamesAndNotThePickOfItsClass(t *testing.T) {
+	t.Parallel()
+	h := newCollectorTest(t)
+	older := h.callObjectClassed(h.ctx, h.request("seeded", nil), 3, "one class")
+	newer := h.callObjectClassed(h.ctx, h.request("newer", nil), 3, "one class")
+	require.NotEqual(t, resultID(older), resultID(newer))
+	require.Equal(t, resultID(older), resultCallRefID(h.byID(newer)), "an ID of the newer result resolves to the older")
+
+	ref, err := resultCallRefFromResult(h.ctx, newer)
+	require.NoError(t, err)
+	got, err := ResultOfRef(cacheTestContext(h.ctx), h.srv, ref)
+	require.NoError(t, err)
+	require.Equal(t, resultID(newer), resultID(got), "the result the reference names")
+
+	_, err = ResultOfRef(cacheTestContext(h.ctx), h.srv, &ResultCallRef{Call: cacheTestIntCall("inline")})
+	require.Error(t, err, "a reference that names no result of the cache")
+}
+
+// What the hook of a module function selects to plan its call is the cache's
+// own work, and no read of the function that makes the call: the calls it
+// makes while planning are not steps of that function's plan.
+func TestWhatTheHookOfACallSelectsIsNoReadOfTheFunctionAboveIt(t *testing.T) {
+	t.Parallel()
+	h := newCollectorTest(t)
+	ws := h.published("ws", 1)
+	parent := newReadHook("parent", ws)
+	child := newReadHook("child")
+	child.prepareWith = func(ctx context.Context, _ *CallRequest) (*ReadPlanCall, error) {
+		h.call(ctx, h.request("hook-read", ws, strArg("path", "x")), 5)
+		return &ReadPlanCall{BaseSelfDigest: child.base}, nil
+	}
+	h.function(parent, "parent", func(ctx context.Context) AnyResult {
+		req := h.request("child", nil)
+		req.ReadMetadata.PlanHook = child
+		h.call(ctx, req, 9)
+		return nil
+	})
+	plan := h.onlyPlan(parent)
+	require.Len(t, plan.Steps, 1, "the function's call of the child, and nothing the hook selected")
+	require.Equal(t, "child", plan.Steps[0].Field)
 }

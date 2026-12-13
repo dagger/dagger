@@ -9049,7 +9049,7 @@ func (c *Cache) publishRun(oc *ongoingCall) {
 	oc.publication = publication
 	c.callsMu.Unlock()
 	// No call made in publication is one of the function that ran.
-	pubCtx := context.WithValue(withoutReadCollector(context.WithoutCancel(oc.sharedWorkCtx)), publishingRunContextKey{}, oc)
+	pubCtx := context.WithValue(withoutReadState(context.WithoutCancel(oc.sharedWorkCtx)), publishingRunContextKey{}, oc)
 	if pubOp != nil {
 		// what publication waits for is publication's, not the ended
 		// execution's
