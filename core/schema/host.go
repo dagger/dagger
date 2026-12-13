@@ -1130,6 +1130,10 @@ func (s *hostSchema) service(ctx context.Context, parent dagql.ObjectResult[*cor
 		socks = append(socks, sock)
 	}
 
+	// PerSessionInput keys this call, but a restored tool can hit a cached
+	// result built on it without calling Host.service again. Bind the result
+	// too: the sockets name a client of this session only.
+	dagql.BindToSession(ctx)
 	svc := &core.Service{
 		HostSockets: socks,
 	}

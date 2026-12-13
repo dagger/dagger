@@ -2614,6 +2614,86 @@ func (AgentRuntimeSuite) TestResumeAnchorRecords(ctx context.Context, t *testctx
 		"a dismissal must be distinguishable from session teardown")
 }
 
+// TestHostServiceAfterPark exercises the engine side of idle disconnect:
+// close the idle session, then wake the agent from its published anchor in
+// a new session. Only the original client constructs the tool.
+func (AgentRuntimeSuite) TestHostServiceAfterPark(ctx context.Context, t *testctx.T) {
+	c, sink := connectWithTrace(ctx, t)
+	q := sdkcore.NewQuery(c)
+	port := counterService(ctx, t, false)
+	svc := q.Host().Service([]sdkcore.PortForward{{Frontend: 80, Backend: port}})
+	svcID, err := svc.ID(ctx)
+	require.NoError(t, err)
+	require.NoError(t, q.Directory().
+		WithNewFile("dagger.json", `{"name":"probe","engineVersion":"v1.0.0-0","sdk":"dang"}`).
+		WithNewFile("main.dang", `
+type Probe {
+  target: Service!
+
+  new(target: Service!) {
+    self.target = target
+    self
+  }
+
+  visit(turn: String!): String! {
+    container().from("`+alpineImage+`")
+      .withServiceBinding("counter", target)
+      .withExec(["wget", "-qO-", "http://counter/?add=" + turn])
+      .stdout
+  }
+}
+`).AsModuleSource().AsModule().Serve(ctx))
+	tool := queryID(ctx, t, c, fmt.Sprintf(`{ probe(target: %q) { id } }`, svcID), "probe.id")
+
+	// Distinct execs force a real request on each side of the disconnect.
+	recording := q.LLM()
+	for _, turn := range []string{"before", "after"} {
+		recording = recording.WithPrompt(turn).
+			WithResponse([]sdkcore.LLMContentBlockInput{{
+				Kind: sdkcore.LLMContentBlockKindToolCall, CallID: turn, ToolName: "visit",
+				Arguments: sdkcore.JSON(fmt.Sprintf(`{"turn":%q}`, turn)),
+			}}).
+			WithToolResult(turn, "", false).
+			WithResponse([]sdkcore.LLMContentBlockInput{{Kind: sdkcore.LLMContentBlockKindText, Text: "done"}})
+	}
+	h := spawnAgent(ctx, t, c, spawnOpts{
+		model: cannedRecordingModel(ctx, t, c, recording), name: "visitor", toolIDs: []sdkcore.ID{tool},
+	})
+	visit := func(h *agentHandle, turn, want string) {
+		t.Helper()
+		_, _, err := h.sendAndWait(ctx, t, turn)
+		require.NoError(t, err)
+		transcript, _ := h.snapshot(ctx, t)
+		require.Contains(t, transcript, want)
+	}
+	seed := sink.awaitAgent(t, "IDLE").SnapshotDigest
+	visit(h, "before", "count: 1")
+
+	// Park with the service dormant. Wait for the completed turn's anchor:
+	// the seed also advertised IDLE and telemetry can lag the reply.
+	_, err = svc.Stop(ctx)
+	require.NoError(t, err)
+	var node *dagui.AgentNode
+	require.EventuallyWithT(t, func(ct *assert.CollectT) {
+		sink.read(func(db *dagui.DB) {
+			capture, err := sink.restorableCaptureLocked(1, map[string]string{"visitor": "IDLE"})
+			if !assert.NoError(ct, err) {
+				return
+			}
+			node = capture.nodes["visitor"]
+			assert.NotEqual(ct, seed, node.SnapshotDigest)
+			assert.False(ct, db.HasRunningService())
+		})
+	}, time.Minute, 100*time.Millisecond)
+	anchor := sink.rebuildDigest(t, node.SnapshotDigest)
+	require.NoError(t, c.Close())
+
+	target := connect(ctx, t)
+	restored, err := rehydrateAgent(ctx, target, anchor, node.ID, node.Name, node.State, "")
+	require.NoError(t, err)
+	visit(restored, "after", "count: 2")
+}
+
 // TestRehydrateAdoptsConversation covers the verb a restore is built out of
 // (hack/designs/resume-from-trace.md §4.1): an instance whose runtime entry is
 // created from a conversation it did not seed, without starting its loop.
