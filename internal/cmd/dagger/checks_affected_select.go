@@ -193,9 +193,12 @@ type recipeDifference struct {
 	Lazy bool         `json:"lazy"`
 	// Paths are what differs between two objects the client can't read.
 	Paths []string `json:"paths"`
-	Arg   string   `json:"arg"`
-	KindA string   `json:"kindA"`
-	KindB string   `json:"kindB"`
+	// Unread says that the engine could not tell which of the paths that
+	// differ the check reads, and gives none.
+	Unread bool   `json:"unread"`
+	Arg    string `json:"arg"`
+	KindA  string `json:"kindA"`
+	KindB  string `json:"kindB"`
 	// Implicit says that the input is one the engine gives the call.
 	Implicit bool `json:"implicit"`
 	// Field says that the input is a field of an object of a module, and not
@@ -495,6 +498,10 @@ func (r *reasons) objects(d recipeDifference, fact objectFacts) {
 	}
 	switch baseType(d.Type) {
 	case "ObservedDirectory":
+		if d.Unread {
+			r.add(reasonNamed, unreadReason)
+			return
+		}
 		// A client can't read one, so the engine says what differs.
 		fact.Paths = d.Paths
 		fallthrough
@@ -775,6 +782,12 @@ func holder(d recipeDifference) (recipeStep, bool) {
 	}
 	return d.Path[len(d.Path)-1], true
 }
+
+// unreadReason is the reason for a check whose observed directory differs when
+// the engine has no recorded reads of the check to compare: what the check
+// reads of the files that changed is not known, and the reason does not say
+// that it reads them.
+const unreadReason = "no recorded reads are available for this comparison"
 
 // somethingChangedReason is the start of the reason for a difference that has
 // no name the reader knows.
