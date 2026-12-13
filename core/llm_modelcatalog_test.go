@@ -32,9 +32,9 @@ func TestLookupCatalogModel(t *testing.T) {
 	assert.Positive(t, m.ContextWindow)
 
 	// Dated and undated forms of the same model resolve to the same entry.
-	dated, ok := lookupCatalogModel(Anthropic, "claude-sonnet-4-5-20250929")
+	dated, ok := lookupCatalogModel(Anthropic, "claude-haiku-4-5-20251001")
 	require.True(t, ok)
-	undated, ok := lookupCatalogModel(Anthropic, "claude-sonnet-4-5")
+	undated, ok := lookupCatalogModel(Anthropic, "claude-haiku-4-5")
 	require.True(t, ok)
 	assert.Equal(t, dated.ID, undated.ID)
 
@@ -64,7 +64,7 @@ func TestCatalogReasoningMode(t *testing.T) {
 		{Google, "gemini-3-flash-preview", LLMReasoningEffort},
 		// Reasons, but no effort levels: takes a thinking budget.
 		{Anthropic, "claude-haiku-4-5-20251001", LLMReasoningBudget},
-		{Anthropic, "claude-sonnet-4-5", LLMReasoningBudget},
+		{Anthropic, "claude-haiku-4-5", LLMReasoningBudget},
 		{Google, "gemini-2.5-flash", LLMReasoningBudget},
 		// Can't reason.
 		{OpenAI, "gpt-4o", LLMReasoningUnsupported},
