@@ -22,6 +22,12 @@ type module struct {
 
 	funcs map[string]*core.Function
 
+	// externalDigest is the implementation digest of the SDK module's source,
+	// for an SDK module loaded from a source of its own (a path or a Git
+	// ref) rather than carried by the engine. It is "" for the SDKs the
+	// engine carries, whose code its version decides.
+	externalDigest string
+
 	moduleSDKOpts
 }
 
@@ -473,6 +479,13 @@ func (sdk *module) AsClientInitializer() (core.ClientInitializer, bool) {
 
 func (sdk *module) AsModule() (dagql.ObjectResult[*core.Module], bool) {
 	return sdk.mod, true
+}
+
+// ExternalImplementationDigest is the digest of the SDK module's source, which
+// the module's own context directory does not hold, so that the module's
+// implementation digest changes with it.
+func (sdk *module) ExternalImplementationDigest(context.Context, *core.ModuleSource) (string, error) {
+	return sdk.externalDigest, nil
 }
 
 func (sdk *module) AsRuntimeTarget() (core.RuntimeTarget, bool) {

@@ -231,6 +231,15 @@ type ModuleSource struct {
 	SDK *SDKConfig `field:"true" name:"sdk" doc:"The SDK configuration of the module."`
 	// The implementation of the SDK with codegen and related operations. Reloaded when SDK changes.
 	SDKImpl SDK
+	// ExternalImplementationDigest digests the files that SDKImpl reads from
+	// outside the module's context directory: the module that implements the
+	// SDK, when it was loaded from a source of its own, or the directory a
+	// module entrypoint names by a module reference or an address. It is ""
+	// when there are none. It is set when SDKImpl is (see
+	// ResolveExternalImplementation), and saved with the source, because
+	// SourceImplementationDigest must be the same after the source is
+	// restored, when SDKImpl is no longer the object that computed it.
+	ExternalImplementationDigest string
 
 	// IncludePaths are the includes as read from the module config.
 	IncludePaths []string
@@ -603,6 +612,7 @@ type persistedModuleSourcePayload struct {
 	DirSrc                              *persistedDirModuleSourcePayload      `json:"dirSrc,omitempty"`
 	GitUnfilteredContextDirResultID     uint64                                `json:"gitUnfilteredContextDirResultID,omitempty"`
 	SDKCapabilities                     *persistedModuleSourceSDKCapabilities `json:"sdkCapabilities,omitempty"`
+	ExternalImplementationDigest        string                                `json:"externalImplementationDigest,omitempty"`
 }
 
 type persistedModuleSourceLazySDK struct {
@@ -964,6 +974,7 @@ func (src *ModuleSource) persistedPayload(ref func(res dagql.AnyResult, label st
 		OriginalSubpath:                     src.OriginalSubpath,
 		Kind:                                src.Kind,
 		Local:                               src.Local,
+		ExternalImplementationDigest:        src.ExternalImplementationDigest,
 	}
 	if src.SDK != nil {
 		if src.SDKImpl == nil {
@@ -1224,6 +1235,7 @@ func (*ModuleSource) DecodePersistedObject(ctx context.Context, dec *dagql.Persi
 		Workspace:                           workspace,
 		Kind:                                persisted.Kind,
 		Local:                               persisted.Local,
+		ExternalImplementationDigest:        persisted.ExternalImplementationDigest,
 	}
 	if persisted.Git != nil {
 		src.Git = &GitModuleSource{
@@ -1726,6 +1738,21 @@ func (src *ModuleSource) SourceImplementationDigest(ctx context.Context) (digest
 
 	if src.SDK != nil {
 		inputs = append(inputs, src.SDK.Source)
+		sdkInputs, err := src.SDK.implementationInputs()
+		if err != nil {
+			return "", err
+		}
+		inputs = append(inputs, sdkInputs...)
+	}
+
+	// The entrypoint, and the files its SDK implementation reads from outside
+	// the module's context directory, are part of the module's implementation,
+	// as the files inside it are.
+	if src.Entrypoint != nil {
+		inputs = append(inputs, "entrypoint:"+string(src.Entrypoint.Kind)+":"+src.Entrypoint.Source)
+	}
+	if src.ExternalImplementationDigest != "" {
+		inputs = append(inputs, "external:"+src.ExternalImplementationDigest)
 	}
 
 	// A Dang module's versions decide how its types are named, which API they
@@ -1794,6 +1821,54 @@ func (src *ModuleSource) SourceImplementationDigest(ctx context.Context) (digest
 	}
 
 	return hashutil.HashStrings(inputs...), nil
+}
+
+// ExternalImplementationDigester is implemented by an SDK whose
+// implementation reads files that are not in the module's context directory:
+// the module that implements it, when it has a source of its own, or the
+// directory a module entrypoint names by a module reference or an address. It
+// returns a digest of those files, or "" when there are none.
+type ExternalImplementationDigester interface {
+	ExternalImplementationDigest(ctx context.Context, src *ModuleSource) (string, error)
+}
+
+// ResolveExternalImplementation sets ExternalImplementationDigest from SDKImpl,
+// and clears it when SDKImpl reads nothing from outside the module. It runs
+// wherever SDKImpl is set.
+func (src *ModuleSource) ResolveExternalImplementation(ctx context.Context) error {
+	src.ExternalImplementationDigest = ""
+	digester, ok := src.SDKImpl.(ExternalImplementationDigester)
+	if !ok {
+		return nil
+	}
+	dgst, err := digester.ExternalImplementationDigest(ctx, src)
+	if err != nil {
+		return fmt.Errorf("failed to get external implementation digest: %w", err)
+	}
+	src.ExternalImplementationDigest = dgst
+	return nil
+}
+
+// implementationInputs are the parts of the SDK's configuration, besides its
+// source, that decide how it builds and runs a module: its settings, and the
+// experimental features it enables.
+func (sdk *SDKConfig) implementationInputs() ([]string, error) {
+	var inputs []string
+	if len(sdk.Config) > 0 {
+		// The encoding sorts a map's keys, so equal settings encode alike.
+		config, err := json.Marshal(sdk.Config)
+		if err != nil {
+			return nil, fmt.Errorf("failed to encode SDK config: %w", err)
+		}
+		inputs = append(inputs, "sdkConfig:"+string(config))
+	}
+	// A feature that is set to false is as disabled as one that isn't set.
+	for _, feature := range slices.Sorted(maps.Keys(sdk.Experimental)) {
+		if sdk.Experimental[feature] {
+			inputs = append(inputs, "sdkExperimental:"+feature)
+		}
+	}
+	return inputs, nil
 }
 
 // contextDigest hashes the module's context directory by content, except for

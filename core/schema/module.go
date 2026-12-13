@@ -3472,14 +3472,13 @@ func (s *moduleSchema) moduleImplementationScoped(
 		return inst, fmt.Errorf("failed to get source implementation digest for module: no module source available")
 	}
 	src := parentMod.Self().Source.Value.Self()
-	sourceDigest, err := src.SourceImplementationDigest(ctx)
+	// What no revision decides, then the revision: StaticImplementationDigest
+	// keys the module without the second.
+	implementationInputs, err := parentMod.Self().ImplementationInputs(ctx)
 	if err != nil {
-		return inst, fmt.Errorf("failed to get source implementation digest for module: %w", err)
+		return inst, err
 	}
-	scopedDigestInputs := []string{"Module._implementationScoped", sourceDigest.String()}
-	if parentMod.Self().AsModuleVariantDigest != "" {
-		scopedDigestInputs = append(scopedDigestInputs, parentMod.Self().AsModuleVariantDigest)
-	}
+	scopedDigestInputs := append([]string{"Module._implementationScoped"}, implementationInputs...)
 	// A git module's code can serve modules beside it in its repository, which
 	// its own files do not cover; its commit covers the whole tree.
 	if src.Kind == core.ModuleSourceKindGit && src.Git != nil {
@@ -3508,10 +3507,8 @@ func (s *moduleSchema) moduleImplementationScoped(
 			scopedDigestInputs = append(scopedDigestInputs, "originGitCommit:"+repo.Remote.Head.SHA)
 		}
 	}
-	// The origin namespaces the module's cache volumes, so the same files
-	// served from two origins must not share the execs that create them.
-	if origin := src.OriginSymbolic(); origin != "" {
-		scopedDigestInputs = append(scopedDigestInputs, "originSymbolic:"+origin)
+	if origin := parentMod.Self().OriginInput(); origin != "" {
+		scopedDigestInputs = append(scopedDigestInputs, origin)
 	}
 	scopedDigest := hashutil.HashStrings(scopedDigestInputs...)
 	dag, err := core.CurrentDagqlServer(ctx)

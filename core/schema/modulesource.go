@@ -1621,6 +1621,12 @@ func (s *moduleSourceSchema) loadConfiguredModuleSource(ctx context.Context, src
 	if err := s.loadEntrypointSources(ctx, src); err != nil {
 		return err
 	}
+	// Last, with the context the entrypoint's sources produce, which decides
+	// whether entrypoint.source is a path in the module or a reference to
+	// one outside it.
+	if err := src.ResolveExternalImplementation(ctx); err != nil {
+		return err
+	}
 	if err := src.LoadUserDefaults(ctx); err != nil {
 		return fmt.Errorf("load module source user defaults: %w", err)
 	}
@@ -2114,6 +2120,9 @@ func (s *moduleSourceSchema) moduleSourceWithSDK(
 		if err != nil {
 			return nil, fmt.Errorf("failed to load sdk for module source: %w", err)
 		}
+	}
+	if err := src.ResolveExternalImplementation(ctx); err != nil {
+		return nil, err
 	}
 
 	// New SDK means new exposed functions and types. Different .env entries might match.
