@@ -99,6 +99,11 @@ type Difference struct {
 	// Paths are what differs between two objects a client can't read, filled
 	// in by whoever asked for the walk.
 	Paths []string `json:"paths,omitempty"`
+	// Unread reports that the objects are observed directories of two checks,
+	// and that no recorded run of the first could be used for the first
+	// directory, so that which of the paths that differ the check reads is not
+	// known and Paths is empty. It is filled in by whoever asked for the walk.
+	Unread bool `json:"unread,omitempty"`
 
 	// For Value: the argument, with a list index or field name where the value
 	// is inside one, and the kind of value each side gave it ("absent" when a

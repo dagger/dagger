@@ -118,6 +118,12 @@ func (s *querySchema) compareRecipes(ctx context.Context, srv *dagql.Server, wal
 	// What a check's run leaves out of its identity, the cache's own lookup
 	// decides, before the walk, which only explains.
 	var read []dagql.ObservedReads
+	// unread is set when no recorded run could be used for the first check's
+	// observed directories, whether none exists, none matches them, one is not
+	// one this session could take, or the comparison failed before it found
+	// one. What the check reads of them is not known, which differs from a run
+	// having read all of them.
+	var unread bool
 	if len(checks) == 2 && resultIDs[0] != resultIDs[1] {
 		same, held, err := core.CompareCheckRuns(ctx, checks[0], checks[1])
 		if err != nil {
@@ -126,6 +132,7 @@ func (s *querySchema) compareRecipes(ctx context.Context, srv *dagql.Server, wal
 			return &recipediff.Diff{Same: true}, nil
 		}
 		read = held
+		unread = held == nil
 	}
 	diff, err := walker.Compare(resultIDs[0], resultIDs[1])
 	if err != nil {
@@ -136,6 +143,11 @@ func (s *querySchema) compareRecipes(ctx context.Context, srv *dagql.Server, wal
 	for i := range diff.Differences {
 		d := &diff.Differences[i]
 		if d.Kind != recipediff.Objects || d.A == "" || d.B == "" || strings.Trim(d.Type, "[]!") != "ObservedDirectory" {
+			continue
+		}
+		if unread {
+			// Naming every path that changed would say the check reads them.
+			d.Unread = true
 			continue
 		}
 		if d.Paths, err = core.ObservedChanges(ctx, srv, d.A, d.B, read); err != nil {

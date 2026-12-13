@@ -452,3 +452,52 @@ func (RecipeDifferencesSuite) TestRefusals(ctx context.Context, t *testctx.T) {
 		require.ErrorContains(t, err, "compared in pairs")
 	})
 }
+
+// A comparison that fails after a recorded run held for the first check keeps
+// what that run read, and does not name a changed path it did not read.
+func (RecipeDifferencesSuite) TestFailedComparisonKeepsTheReads(ctx context.Context, t *testctx.T) {
+	c := connect(ctx, t)
+	src := core.NewQuery(c).Directory().
+		WithNewFile("dagger.toml", "[modules.reader]\nsource = \"./reader-module\"\n").
+		WithNewFile("reader-module/dagger-module.toml", "name = \"reader\"\nengineVersion = \"v1.0.0-beta.34\"\n[runtime]\nsource = \"dang\"\n").
+		WithNewFile("reader-module/main.dang", `type Reader {
+  let data: ObservedDirectory!
+  new(ws: Workspace!) {
+    self.data = ws.directory(".", include: ["data/**"]).observed
+    self
+  }
+  """Reads data/sub/a."""
+  pub verify: Void @check {
+    container.from("`+alpineImage+`").
+      withMountedObservedDirectory("/src", data).
+      withExec(["cat", "/src/data/sub/a"]).
+      sync
+    null
+  }
+}`).
+		WithNewFile("data/sub/a", "one").
+		WithNewFile("data/unread", "one")
+	before := src.AsWorkspace()
+	// Where the check read data/sub/a, the second workspace has a loop of links, so
+	// that its files can't be compared with the record.
+	after := src.WithoutDirectory("data/sub").WithSymlink("sub", "data/sub").WithNewFile("data/unread", "two").AsWorkspace()
+
+	checksBefore := recipeChecks(ctx, t, c, before)
+	// Running the check keeps a record of what it read.
+	_, err := testutil.QueryWithClient[struct{ Node struct{ Pass bool } }](c, t,
+		fmt.Sprintf(`query { node(id: %q) { ... on Check { pass } } }`, checksBefore["reader"]), nil)
+	require.NoError(t, err)
+	checksAfter := recipeChecks(ctx, t, c, after)
+
+	pairs, raw := recipeDifferences(t, c, []string{checksBefore["reader"]}, []string{checksAfter["reader"]})
+	t.Logf("a loop of links where the check read, and an edit it did not read:\n%s", raw)
+	require.Len(t, pairs, 1)
+	require.False(t, pairs[0].Same)
+	require.NotEmpty(t, pairs[0].Differences)
+	for _, d := range pairs[0].Differences {
+		// The paths are those the first run read, and no more.
+		require.False(t, d.Unread)
+		require.Contains(t, d.Paths, "data/sub")
+		require.NotContains(t, d.Paths, "data/unread")
+	}
+}
