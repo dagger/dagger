@@ -1,0 +1,989 @@
+package dagql
+
+import (
+	"context"
+	"fmt"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/opencontainers/go-digest"
+	"github.com/stretchr/testify/require"
+
+	"github.com/dagger/dagger/engine"
+)
+
+// serveWorld is a repository whose commits are objects of a server, and whose
+// functions read the files of the commit they are called on. A commit is
+// numbered, its files are values, and every read, derivation and function run
+// is counted, so a test can tell what was made again, what ran and what a
+// record answered.
+//
+// Its functions are fields with a hook: fn reads a, viaSub reads x through the
+// handle d, build returns an object, parent reads p and calls child, which
+// reads c. Each returns a value that carries the number of times it ran, so a
+// call that was answered by a record shows the run it was recorded in.
+type serveWorld struct {
+	*collectorTest
+
+	mu    sync.Mutex
+	files map[int]map[string]int
+	slots map[sharedResultID]AnyResult
+
+	reads, subs, fns, builds, parents, children, dirs, derives atomic.Int32
+
+	// evidence is the carrier the next call of fnEvidence reports into.
+	evidence *CacheDecision
+
+	// stamp is whether the hook of child notes, as it plans a call, that it
+	// reads the commit from outside the call's inputs.
+	stamp atomic.Bool
+	// stepContext, when set, is shown the context the steps of a plan are made
+	// again under.
+	stepContext func(context.Context)
+	// handle is the session resource that needs requires.
+	handle SessionResourceHandle
+}
+
+// serveHook is the hook of a function of the world. Its slot is the commit the
+// function is called on, and its one input that carries nothing of the commit
+// is the tag the call is given.
+type serveHook struct {
+	w    *serveWorld
+	base digest.Digest
+	// slotless is for a function called on a value that is no commit: the
+	// call has no slot.
+	slotless bool
+	// stamps is for a function whose planning reads the commit from outside
+	// its inputs while the world's stamp is set.
+	stamps bool
+}
+
+func (h *serveHook) Prepare(ctx context.Context, req *CallRequest) (*ReadPlanCall, error) {
+	if h.stamps && h.w.stamp.Load() {
+		MarkAmbientRevision(ctx)
+	}
+	var id sharedResultID
+	if recv := req.Receiver; recv != nil {
+		if recv.shared != nil {
+			id = recv.shared.id
+		} else {
+			id = sharedResultID(recv.ResultID)
+		}
+	}
+	var tag string
+	for _, arg := range req.Args {
+		if arg.Name == "tag" && arg.Value != nil {
+			tag = arg.Value.StringValue
+		}
+	}
+	h.w.mu.Lock()
+	slot := h.w.slots[id]
+	h.w.mu.Unlock()
+	var slots []AnyResult
+	inputs := []ReadPlanInput{{Digest: digest.FromString(tag)}}
+	switch {
+	case slot != nil:
+		slots = []AnyResult{slot}
+	case !h.slotless:
+		return nil, fmt.Errorf("the receiver %d is no commit of the world", id)
+	default:
+		// a receiver that is no commit is an input of the call
+		recv, err := h.w.c.loadResultByResultID(ctx, "test-session", h.w.srv, uint64(id))
+		if err != nil {
+			return nil, err
+		}
+		inputs = append(inputs, ReadPlanInput{Result: recv})
+	}
+	return &ReadPlanCall{
+		BaseSelfDigest: h.base,
+		Slots:          slots,
+		NonRevInputs:   inputs,
+		Server:         h.w.srv,
+		Context: func(ctx context.Context) context.Context {
+			if h.w.stepContext != nil {
+				h.w.stepContext(ctx)
+			}
+			return ctx
+		},
+	}, nil
+}
+
+func (h *serveHook) Returned(context.Context, AnyResult, func(AnyResult) bool) (bool, error) {
+	return true, nil
+}
+
+func newServeWorld(t *testing.T) *serveWorld {
+	t.Helper()
+	w := &serveWorld{
+		collectorTest: newCollectorTest(t),
+		files:         map[int]map[string]int{},
+		slots:         map[sharedResultID]AnyResult{},
+		handle:        cacheTestVolatileSessionResourceHandle("SERVE"),
+	}
+	module := func(name string, field Field[*cacheTestObject]) Field[*cacheTestObject] {
+		field.Spec.ReadMetadata.PlanHook = &serveHook{w: w, base: digest.FromString(name)}
+		return field
+	}
+	slotless := func(name string, field Field[*cacheTestObject]) Field[*cacheTestObject] {
+		field.Spec.ReadMetadata.PlanHook = &serveHook{w: w, base: digest.FromString(name), slotless: true}
+		return field
+	}
+	type tagged struct{ Tag string }
+	type pathed struct{ Path string }
+
+	Fields[cacheTestQuery]{
+		NodeFunc("commit", func(ctx context.Context, _ ObjectResult[cacheTestQuery], args struct{ N Int }) (Result[*cacheTestObject], error) {
+			return NewResultForCurrentCall(ctx, &cacheTestObject{Value: int(args.N)})
+		}),
+		// what a session fetches with a resource it holds: a result that
+		// depends on the resource
+		NodeFunc("holder", func(ctx context.Context, _ ObjectResult[cacheTestQuery], _ struct{}) (Result[*cacheTestObject], error) {
+			leaf, err := cacheTestSessionResourceLeaf(ctx, w.handle)
+			if err != nil {
+				return Result[*cacheTestObject]{}, err
+			}
+			return NewResultForCurrentCall(ctx, &cacheTestObject{Value: 1, dependencyResults: []AnyResult{leaf}})
+		}),
+	}.Install(w.srv)
+
+	sub := NodeFunc("sub", func(ctx context.Context, self ObjectResult[*cacheTestObject], _ pathed) (Result[*cacheTestObject], error) {
+		w.subs.Add(1)
+		return NewResultForCurrentCall(ctx, &cacheTestObject{Value: self.Self().Value})
+	})
+	sub.Spec.ReadMetadata.PassthroughHandle = true
+
+	volatile := Func("volatile", func(_ context.Context, self *cacheTestObject, args pathed) (Int, error) {
+		w.reads.Add(1)
+		return NewInt(w.file(self.Value, args.Path)), nil
+	})
+	volatile.Spec.DoNotCache = "the file is read again"
+
+	// a function whose result is good for a minute, however long its call is
+	timed := module("timed", NodeFunc("timed", func(ctx context.Context, self ObjectResult[*cacheTestObject], _ tagged) (Int, error) {
+		ExpireBy(ctx, time.Now().Add(time.Minute).Unix())
+		a, err := w.readInt(ctx, self, "a")
+		return NewInt(a), err
+	}))
+
+	child := module("child", NodeFunc("child", func(ctx context.Context, self ObjectResult[*cacheTestObject], _ tagged) (Int, error) {
+		run := int(w.children.Add(1))
+		c, err := w.readInt(ctx, self, "c")
+		if err != nil {
+			return 0, err
+		}
+		return NewInt(run*1000 + c), nil
+	}))
+	child.Spec.ReadMetadata.PlanHook.(*serveHook).stamps = true
+
+	Fields[*cacheTestObject]{
+		Func("read", func(_ context.Context, self *cacheTestObject, args pathed) (Int, error) {
+			w.reads.Add(1)
+			return NewInt(w.file(self.Value, args.Path)), nil
+		}),
+		sub,
+		volatile,
+		timed,
+		module("fn", NodeFunc("fn", func(ctx context.Context, self ObjectResult[*cacheTestObject], _ tagged) (Int, error) {
+			run := int(w.fns.Add(1))
+			a, err := w.readInt(ctx, self, "a")
+			if err != nil {
+				return 0, err
+			}
+			return NewInt(run*1000 + a), nil
+		})),
+		// a function that reports what the cache decided for its call
+		module("fnEvidence", NodeFuncWithDynamicInputs("fnEvidence", func(ctx context.Context, self ObjectResult[*cacheTestObject], _ tagged) (Int, error) {
+			run := int(w.fns.Add(1))
+			a, err := w.readInt(ctx, self, "a")
+			if err != nil {
+				return 0, err
+			}
+			return NewInt(run*1000 + a), nil
+		}, func(_ context.Context, _ ObjectResult[*cacheTestObject], _ tagged, req *CallRequest) error {
+			req.CacheEvidence = w.evidence
+			req.CacheReported = w.evidence != nil
+			return nil
+		})),
+		// a directory of the commit: a value whose class is its content
+		NodeFunc("dir", func(ctx context.Context, self ObjectResult[*cacheTestObject], args pathed) (Result[*cacheTestObject], error) {
+			w.dirs.Add(1)
+			v := w.file(self.Self().Value, args.Path)
+			res, err := NewResultForCurrentCall(ctx, &cacheTestObject{Value: v})
+			if err != nil {
+				return Result[*cacheTestObject]{}, err
+			}
+			return res.WithContentDigest(ctx, digest.FromString(fmt.Sprintf("dir:%d", v)))
+		}),
+		// a value made from another, by a call that takes nothing of the commit
+		NodeFunc("derive", func(ctx context.Context, self ObjectResult[*cacheTestObject], _ tagged) (Result[*cacheTestObject], error) {
+			w.derives.Add(1)
+			return NewResultForCurrentCall(ctx, &cacheTestObject{Value: self.Self().Value * 2})
+		}),
+		// a function that may return no value
+		module("maybe", NodeFunc("maybe", func(ctx context.Context, self ObjectResult[*cacheTestObject], _ tagged) (Nullable[Int], error) {
+			run := int(w.fns.Add(1))
+			a, err := w.readInt(ctx, self, "a")
+			if err != nil {
+				return Nullable[Int]{}, err
+			}
+			if a == 0 {
+				return Null[Int](), nil
+			}
+			return NonNull(NewInt(run*1000 + a)), nil
+		})),
+		// a function that returns a list of objects, each a directory of the
+		// commit
+		module("kids", NodeFunc("kids", func(ctx context.Context, self ObjectResult[*cacheTestObject], _ tagged) (ObjectResultArray[*cacheTestObject], error) {
+			w.fns.Add(1)
+			var out ObjectResultArray[*cacheTestObject]
+			for _, path := range []string{"k1", "k2"} {
+				res, err := self.Select(ctx, w.srv, Selector{Field: "dir", Args: []NamedInput{{Name: "path", Value: NewString(path)}}})
+				if err != nil {
+					return nil, err
+				}
+				out = append(out, res.(ObjectResult[*cacheTestObject]))
+			}
+			return out, nil
+		})),
+		// a function that declines to persist what it returns
+		module("declines", NodeFunc("declines", func(ctx context.Context, self ObjectResult[*cacheTestObject], _ tagged) (Int, error) {
+			DeclinePersistence(ctx)
+			run := int(w.fns.Add(1))
+			a, err := w.readInt(ctx, self, "a")
+			if err != nil {
+				return 0, err
+			}
+			return NewInt(run*1000 + a), nil
+		})),
+		// a function that used a resource of its session that its call's key
+		// does not name
+		module("needs", NodeFunc("needs", func(ctx context.Context, self ObjectResult[*cacheTestObject], _ tagged) (Int, error) {
+			run := int(w.fns.Add(1))
+			held, err := w.srv.Root().Select(ctx, w.srv, Selector{Field: "holder"})
+			if err != nil {
+				return 0, err
+			}
+			if err := RequireSessionResourcesOf(ctx, held); err != nil {
+				return 0, err
+			}
+			a, err := w.readInt(ctx, self, "a")
+			if err != nil {
+				return 0, err
+			}
+			return NewInt(run*1000 + a), nil
+		})),
+		slotless("child2", NodeFunc("child2", func(_ context.Context, self ObjectResult[*cacheTestObject], _ tagged) (Int, error) {
+			run := int(w.children.Add(1))
+			return NewInt(run*1000 + self.Self().Value), nil
+		})),
+		module("useDir", NodeFunc("useDir", func(ctx context.Context, self ObjectResult[*cacheTestObject], args tagged) (Int, error) {
+			run := int(w.fns.Add(1))
+			src, err := self.Select(ctx, w.srv, Selector{Field: "dir", Args: []NamedInput{{Name: "path", Value: NewString("src")}}})
+			if err != nil {
+				return 0, err
+			}
+			tag := []NamedInput{{Name: "tag", Value: NewString(args.Tag)}}
+			derived, err := src.(AnyObjectResult).Select(ctx, w.srv, Selector{Field: "derive", Args: tag})
+			if err != nil {
+				return 0, err
+			}
+			res, err := derived.(AnyObjectResult).Select(ctx, w.srv, Selector{Field: "child2", Args: tag})
+			if err != nil {
+				return 0, err
+			}
+			return NewInt(run*1000000 + int(res.Unwrap().(Int))), nil
+		})),
+		module("viaSub", NodeFunc("viaSub", func(ctx context.Context, self ObjectResult[*cacheTestObject], _ tagged) (Int, error) {
+			run := int(w.fns.Add(1))
+			d, err := self.Select(ctx, w.srv, Selector{Field: "sub", Args: []NamedInput{{Name: "path", Value: NewString("d")}}})
+			if err != nil {
+				return 0, err
+			}
+			x, err := w.readInt(ctx, d.(AnyObjectResult), "x")
+			if err != nil {
+				return 0, err
+			}
+			return NewInt(run*1000 + x), nil
+		})),
+		module("build", NodeFunc("build", func(ctx context.Context, self ObjectResult[*cacheTestObject], _ tagged) (Result[*cacheTestObject], error) {
+			run := int(w.builds.Add(1))
+			a, err := w.readInt(ctx, self, "a")
+			if err != nil {
+				return Result[*cacheTestObject]{}, err
+			}
+			return NewResultForCurrentCall(ctx, &cacheTestObject{Value: run*1000 + a})
+		})),
+		child,
+		module("parent", NodeFunc("parent", func(ctx context.Context, self ObjectResult[*cacheTestObject], args tagged) (Int, error) {
+			run := int(w.parents.Add(1))
+			p, err := w.readInt(ctx, self, "p")
+			if err != nil {
+				return 0, err
+			}
+			child, err := self.Select(ctx, w.srv, Selector{Field: "child", Args: []NamedInput{{Name: "tag", Value: NewString(args.Tag)}}})
+			if err != nil {
+				return 0, err
+			}
+			return NewInt(run*1000000 + p*10000 + int(child.Unwrap().(Int))), nil
+		})),
+	}.Install(w.srv)
+	return w
+}
+
+// file is the value of a file at a commit: -1 when the commit has none.
+func (w *serveWorld) file(commit int, path string) int {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if v, ok := w.files[commit][path]; ok {
+		return v
+	}
+	return -1
+}
+
+// set gives the files of a commit.
+func (w *serveWorld) set(commit int, files map[string]int) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.files[commit] = files
+}
+
+// readInt is a read of a file through obj, made with ctx.
+func (w *serveWorld) readInt(ctx context.Context, obj AnyObjectResult, path string) (int, error) {
+	res, err := obj.Select(ctx, w.srv, Selector{Field: "read", Args: []NamedInput{{Name: "path", Value: NewString(path)}}})
+	if err != nil {
+		return 0, err
+	}
+	return int(res.Unwrap().(Int)), nil
+}
+
+// commit is the object that stands for a commit: the slot of the calls made on
+// it.
+func (w *serveWorld) commit(n int) AnyObjectResult {
+	w.t.Helper()
+	return w.commitIn(w.ctx, n)
+}
+
+// commitIn is commit, made in the session of ctx.
+func (w *serveWorld) commitIn(ctx context.Context, n int) AnyObjectResult {
+	w.t.Helper()
+	res, err := w.srv.Root().Select(ctx, w.srv, Selector{Field: "commit", Args: []NamedInput{{Name: "n", Value: NewInt(n)}}})
+	require.NoError(w.t, err)
+	obj := res.(AnyObjectResult)
+	w.mu.Lock()
+	w.slots[resultID(res)] = obj
+	w.mu.Unlock()
+	return obj
+}
+
+// call is the call of a function on a commit.
+func (w *serveWorld) call(commit int, field, tag string) (AnyResult, error) {
+	return w.callWith(w.ctx, commit, field, tag)
+}
+
+func (w *serveWorld) callWith(ctx context.Context, commit int, field, tag string) (AnyResult, error) {
+	return w.commitIn(ctx, commit).Select(ctx, w.srv, Selector{Field: field, Args: []NamedInput{{Name: "tag", Value: NewString(tag)}}})
+}
+
+// value is what a call returned, as the number it holds.
+func (w *serveWorld) value(commit int, field, tag string) (int, AnyResult) {
+	w.t.Helper()
+	res, err := w.call(commit, field, tag)
+	require.NoError(w.t, err)
+	return int(res.Unwrap().(Int)), res
+}
+
+// A function that read the same at another commit is not run there: its call
+// is answered by what it returned at the commit it read the same at. The reads
+// it made are made again, at the commit of the call, because that is how it is
+// known they are the same.
+func TestACallAtAnotherCommitIsAnsweredByTheRecordOfTheOneItReadTheSameAt(t *testing.T) {
+	t.Parallel()
+	w := newServeWorld(t)
+	w.set(1, map[string]int{"a": 5})
+	w.set(2, map[string]int{"a": 5, "noise": 1})
+
+	atA, resA := w.value(1, "fn", "t")
+	require.Equal(t, 1005, atA)
+	require.EqualValues(t, 1, w.fns.Load())
+	require.EqualValues(t, 1, w.reads.Load())
+	require.False(t, resA.HitCache())
+
+	atB, resB := w.value(2, "fn", "t")
+	require.Equal(t, atA, atB, "the value the function returned at the other commit")
+	require.EqualValues(t, 1, w.fns.Load(), "the function did not run at the second commit")
+	require.EqualValues(t, 2, w.reads.Load(), "the plan's read was made at the second commit")
+	require.True(t, resB.HitCache(), "the call was answered, not run")
+	require.NotEqual(t, resultID(resA), resultID(resB), "a value is the call's own copy")
+
+	// and the same call again is a hit like any other
+	again, resAgain := w.value(2, "fn", "t")
+	require.Equal(t, atA, again)
+	require.True(t, resAgain.HitCache())
+	require.EqualValues(t, 2, w.reads.Load())
+	require.EqualValues(t, 1, w.fns.Load())
+}
+
+// A commit where a file the function read differs is a commit the function
+// runs at, and what it returns there is what a later commit that reads the
+// same is answered by.
+func TestACallAtACommitThatReadsOtherwiseRunsAndItsRecordAnswersLaterCommits(t *testing.T) {
+	t.Parallel()
+	w := newServeWorld(t)
+	w.set(1, map[string]int{"a": 5})
+	w.set(2, map[string]int{"a": 6})
+	w.set(3, map[string]int{"a": 6})
+	w.set(4, map[string]int{"a": 5})
+
+	first, _ := w.value(1, "fn", "t")
+	second, res := w.value(2, "fn", "t")
+	require.Equal(t, 1005, first)
+	require.Equal(t, 2006, second, "the function ran again")
+	require.False(t, res.HitCache())
+	require.EqualValues(t, 2, w.fns.Load())
+
+	third, res := w.value(3, "fn", "t")
+	require.Equal(t, 2006, third, "the second commit's record answers the third")
+	require.True(t, res.HitCache())
+	fourth, res := w.value(4, "fn", "t")
+	require.Equal(t, 1005, fourth, "and the first commit's answers the fourth")
+	require.True(t, res.HitCache())
+	require.EqualValues(t, 2, w.fns.Load())
+}
+
+// An input of the call that carries nothing of the commit is part of what the
+// record answers: a call given another one is another call.
+func TestACallGivenAnotherInputIsNotAnsweredByTheRecordOfTheFirst(t *testing.T) {
+	t.Parallel()
+	w := newServeWorld(t)
+	w.set(1, map[string]int{"a": 5})
+	w.set(2, map[string]int{"a": 5})
+
+	w.value(1, "fn", "one")
+	other, res := w.value(2, "fn", "two")
+	require.Equal(t, 2005, other, "the function ran for the other tag")
+	require.False(t, res.HitCache())
+	require.EqualValues(t, 2, w.fns.Load())
+
+	same, res := w.value(2, "fn", "one")
+	require.Equal(t, 1005, same)
+	require.True(t, res.HitCache())
+	require.EqualValues(t, 2, w.fns.Load())
+}
+
+// A function that reads through a handle is checked through it: the handle is
+// derived at the new commit, and the read through it is compared.
+func TestACallThatReadThroughAHandleIsAnsweredWhenTheReadThroughItIsTheSame(t *testing.T) {
+	t.Parallel()
+	w := newServeWorld(t)
+	w.set(1, map[string]int{"x": 7})
+	w.set(2, map[string]int{"x": 7})
+	w.set(3, map[string]int{"x": 8})
+
+	first, _ := w.value(1, "viaSub", "t")
+	require.Equal(t, 1007, first)
+	require.EqualValues(t, 1, w.subs.Load())
+
+	second, res := w.value(2, "viaSub", "t")
+	require.Equal(t, first, second)
+	require.True(t, res.HitCache())
+	require.EqualValues(t, 1, w.fns.Load(), "the function did not run")
+	require.EqualValues(t, 2, w.subs.Load(), "the handle was derived at the second commit, as the function derived it")
+
+	third, res := w.value(3, "viaSub", "t")
+	require.Equal(t, 2008, third)
+	require.False(t, res.HitCache())
+	require.EqualValues(t, 2, w.fns.Load())
+}
+
+// A function that returns an object is answered with that object, as it is.
+func TestACallThatReturnsAnObjectIsAnsweredWithTheObject(t *testing.T) {
+	t.Parallel()
+	w := newServeWorld(t)
+	w.set(1, map[string]int{"a": 5})
+	w.set(2, map[string]int{"a": 5})
+	w.set(3, map[string]int{"a": 9})
+
+	first, err := w.call(1, "build", "t")
+	require.NoError(t, err)
+	second, err := w.call(2, "build", "t")
+	require.NoError(t, err)
+	require.Equal(t, resultID(first), resultID(second), "the object is the one the function returned")
+	require.EqualValues(t, 1, w.builds.Load())
+	require.Equal(t, 1005, first.Unwrap().(*cacheTestObject).Value)
+
+	third, err := w.call(3, "build", "t")
+	require.NoError(t, err)
+	require.NotEqual(t, resultID(first), resultID(third))
+	require.EqualValues(t, 2, w.builds.Load())
+}
+
+// A function that calls another is answered by the record of the first only if
+// what the second returns is the same, and the second is asked for from the
+// cache alone: when it is not answered, nothing of it runs, and the first
+// function runs as it would have.
+func TestACallThatCallsAFunctionIsAnsweredWhenThatFunctionIsToo(t *testing.T) {
+	t.Parallel()
+	w := newServeWorld(t)
+	w.set(1, map[string]int{"p": 1, "c": 3})
+	w.set(2, map[string]int{"p": 1, "c": 3})
+	w.set(3, map[string]int{"p": 1, "c": 4})
+
+	first, _ := w.value(1, "parent", "t")
+	require.Equal(t, 1*1000000+1*10000+1003, first)
+	require.EqualValues(t, 1, w.parents.Load())
+	require.EqualValues(t, 1, w.children.Load())
+
+	second, res := w.value(2, "parent", "t")
+	require.Equal(t, first, second)
+	require.True(t, res.HitCache())
+	require.EqualValues(t, 1, w.parents.Load(), "the parent did not run")
+	require.EqualValues(t, 1, w.children.Load(), "nor did the child, which the parent's plan asked for from the cache alone")
+
+	third, res := w.value(3, "parent", "t")
+	require.Equal(t, 2*1000000+1*10000+2004, third)
+	require.False(t, res.HitCache())
+	require.EqualValues(t, 2, w.parents.Load())
+	require.EqualValues(t, 2, w.children.Load(), "the child ran once, for the parent that ran: the check of the plan ran none")
+}
+
+// The callers of one call share one check: what a call is answered by is
+// worked out once, and none of them runs the function.
+func TestCallersOfOneCallShareOneAnswer(t *testing.T) {
+	t.Parallel()
+	w := newServeWorld(t)
+	w.set(1, map[string]int{"a": 5})
+	w.set(2, map[string]int{"a": 5})
+	first, _ := w.value(1, "fn", "t")
+	w.commit(2)
+
+	const callers = 8
+	var wg sync.WaitGroup
+	results := make([]AnyResult, callers)
+	errs := make([]error, callers)
+	for i := range callers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			results[i], errs[i] = w.call(2, "fn", "t")
+		}()
+	}
+	wg.Wait()
+	for i := range callers {
+		require.NoError(t, errs[i])
+		require.Equal(t, first, int(results[i].Unwrap().(Int)))
+		require.Equal(t, resultID(results[0]), resultID(results[i]), "one result for them all")
+	}
+	require.EqualValues(t, 1, w.fns.Load())
+}
+
+// A call that is answered is as old as the call that answered it: a call
+// answered by a record that expires at a time does not outlive it.
+func TestACallAnsweredByARecordExpiresWithIt(t *testing.T) {
+	t.Parallel()
+	w := newServeWorld(t)
+	w.set(1, map[string]int{"a": 5})
+	w.set(2, map[string]int{"a": 5})
+
+	_, first := w.value(1, "timed", "t")
+	_, second := w.value(2, "timed", "t")
+	require.True(t, second.HitCache())
+
+	w.c.egraphMu.RLock()
+	defer w.c.egraphMu.RUnlock()
+	expiry := first.cacheSharedResult().expiresAtUnix
+	require.NotZero(t, expiry)
+	require.Equal(t, expiry, second.cacheSharedResult().expiresAtUnix)
+}
+
+// A call asked to be answered from the cache alone is answered by what the
+// cache holds, or fails with a miss, and nothing runs for it: a call of a
+// field that is not cached never is.
+func TestACallAskedForFromTheCacheAloneRunsNothing(t *testing.T) {
+	t.Parallel()
+	w := newServeWorld(t)
+	w.set(1, map[string]int{"a": 5})
+	commit := w.commit(1)
+	read := func(field string, noExec bool) (AnyResult, error) {
+		return commit.Select(w.ctx, w.srv, Selector{
+			Field:            field,
+			Args:             []NamedInput{{Name: "path", Value: NewString("a")}},
+			ReadVerifyNoExec: noExec,
+		})
+	}
+
+	_, err := read("read", true)
+	require.ErrorIs(t, err, errReadVerifyMiss)
+	require.EqualValues(t, 0, w.reads.Load())
+
+	res, err := read("read", false)
+	require.NoError(t, err)
+	require.EqualValues(t, 5, res.Unwrap())
+	require.EqualValues(t, 1, w.reads.Load())
+
+	res, err = read("read", true)
+	require.NoError(t, err, "the call is cached now")
+	require.True(t, res.HitCache())
+	require.EqualValues(t, 1, w.reads.Load())
+
+	_, err = read("volatile", true)
+	require.ErrorIs(t, err, errReadVerifyMiss, "a call that is never cached has nothing to answer from")
+	require.EqualValues(t, 1, w.reads.Load())
+	_, err = read("volatile", false)
+	require.NoError(t, err)
+	require.EqualValues(t, 2, w.reads.Load())
+}
+
+// The steps of a plan that take what the commit changes are made as the
+// function made them. What a step takes from a read already compared is not.
+func TestAStepTakesTheCommitFromASlotOrAStepThatHasNotBeenCompared(t *testing.T) {
+	t.Parallel()
+	step := func(recv ReadStepRef, args ...ReadStepRef) ReadStep {
+		out := ReadStep{Kind: ReadStepCall, Receiver: recv, Field: "f"}
+		for _, arg := range args {
+			out.Args = append(out.Args, ReadStepArg{Name: "a", Value: arg})
+		}
+		return out
+	}
+	slot := ReadStepRef{Kind: ReadRefSlot}
+	prior := func(i uint16) ReadStepRef { return ReadStepRef{Kind: ReadRefStep, Index: i} }
+	tainted := []bool{true, false}
+
+	require.True(t, step(slot).takesTainted(tainted))
+	require.True(t, step(prior(0)).takesTainted(tainted))
+	require.False(t, step(prior(1)).takesTainted(tainted), "a step the plan compared is matched")
+	require.True(t, step(prior(1), prior(0)).takesTainted(tainted), "one tainted argument is enough")
+	require.False(t, step(ReadStepRef{Kind: ReadRefRoot}, ReadStepRef{Kind: ReadRefInput}).takesTainted(tainted))
+	require.False(t, step(ReadStepRef{Kind: ReadRefRoot}, prior(9)).takesTainted(tainted), "no step to take it from")
+}
+
+// A step that takes only what the plan has compared, and the inputs of the call,
+// is a call that was already made for the other commit: it is asked for from
+// the cache alone, and so is the module function that takes its result. What
+// the commit changes is made again.
+func TestAValueDerivedFromAReadIsTakenFromTheCacheWhenTheReadIsTheSame(t *testing.T) {
+	t.Parallel()
+	w := newServeWorld(t)
+	w.set(1, map[string]int{"src": 4})
+	w.set(2, map[string]int{"src": 4})
+	w.set(3, map[string]int{"src": 5})
+
+	first, _ := w.value(1, "useDir", "t")
+	require.Equal(t, 1*1000000+1000+8, first)
+	require.EqualValues(t, 1, w.dirs.Load())
+	require.EqualValues(t, 1, w.derives.Load())
+
+	second, res := w.value(2, "useDir", "t")
+	require.Equal(t, first, second)
+	require.True(t, res.HitCache())
+	require.EqualValues(t, 1, w.fns.Load(), "the function did not run")
+	require.EqualValues(t, 2, w.dirs.Load(), "the read of the directory was made at the second commit")
+	require.EqualValues(t, 1, w.derives.Load(), "the value made from it was not: the cache had it")
+	require.EqualValues(t, 1, w.children.Load())
+
+	third, res := w.value(3, "useDir", "t")
+	require.Equal(t, 2*1000000+2000+10, third)
+	require.False(t, res.HitCache())
+	require.EqualValues(t, 2, w.fns.Load())
+	require.EqualValues(t, 2, w.derives.Load(), "the function made it, for the directory that is another")
+	require.EqualValues(t, 2, w.children.Load(), "and its call of the other function ran: its receiver is another")
+}
+
+// A call answered by a record reports it: the lookup found it, by what the
+// function read, and it is a hit.
+func TestACallAnsweredByARecordSaysSo(t *testing.T) {
+	t.Parallel()
+	w := newServeWorld(t)
+	w.set(1, map[string]int{"a": 5})
+	w.set(2, map[string]int{"a": 5})
+	w.set(3, map[string]int{"a": 6})
+
+	for _, tc := range []struct {
+		commit        int
+		hit           bool
+		plans, checks int
+	}{{1, false, 0, 0}, {2, true, 1, 1}, {3, false, 1, 1}} {
+		w.evidence = NewCacheDecision()
+		_, res := w.value(tc.commit, "fnEvidence", "t")
+		require.Equal(t, tc.hit, res.HitCache(), "commit %d", tc.commit)
+		require.Equal(t, tc.plans, w.evidence.ReadPlansChecked, "the plans made again for commit %d", tc.commit)
+		require.Equal(t, tc.checks, w.evidence.ReadStepsChecked, "the steps they made for commit %d", tc.commit)
+		if tc.hit {
+			require.Equal(t, CacheOutcomeHit, w.evidence.Outcome)
+			require.Equal(t, CacheHitRouteReadRecord, w.evidence.HitRoute)
+		} else {
+			require.NotEqual(t, CacheOutcomeHit, w.evidence.Outcome, "commit %d", tc.commit)
+			require.Empty(t, w.evidence.HitRoute, "commit %d", tc.commit)
+		}
+	}
+}
+
+// A plan holds a recipe for each result it names that is no place of the plan,
+// and a replay does not make it: a recipe is the result of the cache that has
+// it, or none, and nothing runs for a recipe that is not held.
+func TestAReplayTakesALiteralOnlyFromWhatTheCacheHolds(t *testing.T) {
+	t.Parallel()
+	h := newCollectorTest(t)
+	held := h.published("held", 3)
+	entries := func() int {
+		h.c.egraphMu.RLock()
+		defer h.c.egraphMu.RUnlock()
+		return len(h.c.resultsByID)
+	}
+	before := entries()
+
+	id, err := h.c.cachedResultIDForRef(h.ctx, "test-session", &ResultCallRef{Call: cacheTestIntCall("held")})
+	require.NoError(t, err)
+	require.Equal(t, resultID(held), id)
+
+	_, err = h.c.cachedResultIDForRef(h.ctx, "test-session", &ResultCallRef{Call: cacheTestIntCall("absent")})
+	require.Error(t, err)
+	_, err = h.c.cachedResultIDForRef(h.ctx, "test-session", nil)
+	require.Error(t, err)
+	require.Equal(t, before, entries(), "nothing was made")
+
+	lit, err := h.c.cachedLiteral(h.ctx, "test-session", &ResultCallLiteral{
+		Kind:      ResultCallLiteralKindList,
+		ListItems: []*ResultCallLiteral{{Kind: ResultCallLiteralKindResultRef, ResultRef: &ResultCallRef{Call: cacheTestIntCall("held")}}},
+	})
+	require.NoError(t, err)
+	require.Equal(t, uint64(id), lit.ListItems[0].ResultRef.ResultID, "a recipe inside a list is the result as well")
+	_, err = h.c.cachedLiteral(h.ctx, "test-session", &ResultCallLiteral{
+		Kind:      ResultCallLiteralKindList,
+		ListItems: []*ResultCallLiteral{{Kind: ResultCallLiteralKindResultRef, ResultRef: &ResultCallRef{Call: cacheTestIntCall("absent")}}},
+	})
+	require.Error(t, err, "and one the cache does not hold fails the literal")
+}
+
+// A call answered by a record is a hit on an entry that came from where its
+// target did: from another engine, when the target is an entry a merge
+// installed.
+func TestACallAnsweredByARecordSaysWhereItsTargetCameFrom(t *testing.T) {
+	t.Parallel()
+	w := newServeWorld(t)
+	w.set(1, map[string]int{"a": 5})
+	w.set(2, map[string]int{"a": 5})
+	w.set(3, map[string]int{"a": 5})
+
+	w.evidence = NewCacheDecision()
+	w.value(1, "fnEvidence", "t")
+	require.False(t, w.evidence.HitRemote)
+
+	w.evidence = NewCacheDecision()
+	_, second := w.value(2, "fnEvidence", "t")
+	require.Equal(t, CacheHitRouteReadRecord, w.evidence.HitRoute)
+	require.False(t, w.evidence.HitRemote, "the target was made here")
+
+	// a target a merge installed: the call that was answered last is the
+	// record the next call finds first
+	w.c.egraphMu.Lock()
+	second.cacheSharedResult().imported = true
+	w.c.egraphMu.Unlock()
+	w.set(4, map[string]int{"a": 5})
+	w.evidence = NewCacheDecision()
+	_, third := w.value(4, "fnEvidence", "t")
+	require.True(t, third.HitCache())
+	require.Equal(t, CacheHitRouteReadRecord, w.evidence.HitRoute)
+	require.True(t, w.evidence.HitRemote, "the target was installed by a merge")
+}
+
+// A null is a value like any other: a call that returned none is answered with
+// none, and one that returned a value with a copy of it. A Void is one of
+// these, a null.
+func TestACallThatReturnedNullIsAnsweredWithNull(t *testing.T) {
+	t.Parallel()
+	w := newServeWorld(t)
+	w.set(1, map[string]int{"a": 0})
+	w.set(2, map[string]int{"a": 0})
+	w.set(3, map[string]int{"a": 7})
+	w.set(4, map[string]int{"a": 7})
+
+	// a null is a result that holds nothing
+	isNull := func(res AnyResult) bool { return res == nil || res.Unwrap() == nil }
+
+	first, err := w.call(1, "maybe", "t")
+	require.NoError(t, err)
+	require.True(t, isNull(first))
+	require.EqualValues(t, 1, w.fns.Load())
+
+	second, err := w.call(2, "maybe", "t")
+	require.NoError(t, err)
+	require.True(t, isNull(second), "the null the function returned")
+	require.True(t, second.HitCache())
+	require.EqualValues(t, 1, w.fns.Load(), "the function did not run")
+
+	third, err := w.call(3, "maybe", "t")
+	require.NoError(t, err)
+	require.Equal(t, Int(2007), third.Unwrap())
+	require.False(t, third.HitCache())
+	require.EqualValues(t, 2, w.fns.Load())
+
+	fourth, err := w.call(4, "maybe", "t")
+	require.NoError(t, err)
+	require.Equal(t, Int(2007), fourth.Unwrap(), "the value the function returned")
+	require.True(t, fourth.HitCache())
+	require.EqualValues(t, 2, w.fns.Load())
+}
+
+// A function that returned a list of objects is answered with that list, as it
+// is: it is made of results that stand for more than a copy of it would.
+func TestACallThatReturnedAListOfObjectsIsAnsweredWithTheList(t *testing.T) {
+	t.Parallel()
+	w := newServeWorld(t)
+	w.set(1, map[string]int{"k1": 1, "k2": 2})
+	w.set(2, map[string]int{"k1": 1, "k2": 2})
+	w.set(3, map[string]int{"k1": 1, "k2": 9})
+
+	first, err := w.call(1, "kids", "t")
+	require.NoError(t, err)
+	require.EqualValues(t, 1, w.fns.Load())
+
+	second, err := w.call(2, "kids", "t")
+	require.NoError(t, err)
+	require.True(t, second.HitCache())
+	require.EqualValues(t, 1, w.fns.Load(), "the function did not run")
+	require.Equal(t, resultID(first), resultID(second), "the list the function returned")
+
+	third, err := w.call(3, "kids", "t")
+	require.NoError(t, err)
+	require.False(t, third.HitCache())
+	require.EqualValues(t, 2, w.fns.Load())
+	require.NotEqual(t, resultID(first), resultID(third))
+}
+
+// A call answered with a copy is as bound as the call that made its target
+// was: to the session resources that call required, so a session without them
+// is not served the copy, and to its decision not to persist its result.
+func TestACallAnsweredByARecordKeepsWhatItsTargetWasBoundTo(t *testing.T) {
+	t.Parallel()
+	w := newServeWorld(t)
+	w.set(1, map[string]int{"a": 5})
+	w.set(2, map[string]int{"a": 5})
+	w.set(3, map[string]int{"a": 5})
+
+	session := func(name string, bound bool) context.Context {
+		t.Helper()
+		sctx := ContextWithCache(engine.ContextWithClientMetadata(t.Context(), &engine.ClientMetadata{
+			ClientID:  name + "-client",
+			SessionID: name,
+		}), w.c)
+		if bound {
+			require.NoError(t, w.c.BindSessionResource(sctx, name, name+"-client", w.handle, "bound"))
+		}
+		t.Cleanup(func() { _ = w.c.ReleaseSession(context.WithoutCancel(sctx), name) })
+		return sctx
+	}
+	require.NoError(t, w.c.BindSessionResource(w.ctx, "test-session", "dagql-test-client", w.handle, "bound"))
+
+	value := func(ctx context.Context, commit int, field string) (int, AnyResult) {
+		t.Helper()
+		res, err := w.callWith(ctx, commit, field, "t")
+		require.NoError(t, err)
+		return int(res.Unwrap().(Int)), res
+	}
+
+	first, _ := value(w.ctx, 1, "needs")
+	require.Equal(t, 1005, first)
+
+	// a session holding the resource is answered
+	holding := session("holding", true)
+	second, copied := value(holding, 2, "needs")
+	require.Equal(t, first, second)
+	require.True(t, copied.HitCache())
+	require.EqualValues(t, 1, w.fns.Load(), "the function did not run")
+	w.c.egraphMu.RLock()
+	required := copied.cacheSharedResult().requiredSessionResources
+	w.c.egraphMu.RUnlock()
+	require.True(t, cacheTestSessionResourceSetContains(required, w.handle), "the copy requires what its target does")
+	assertCacheRequiredSessionResourcesExact(t, w.c)
+
+	// a session without it is answered by neither the target nor the copy
+	without := session("without", false)
+	third, res := value(without, 2, "needs")
+	require.Equal(t, 2005, third)
+	require.False(t, res.HitCache())
+	require.EqualValues(t, 2, w.fns.Load())
+	assertCacheRequiredSessionResourcesExact(t, w.c)
+
+	// the decision not to persist is the target's, and is kept by the copy
+	_, declined := value(w.ctx, 1, "declines")
+	_, declinedCopy := value(w.ctx, 2, "declines")
+	require.True(t, declinedCopy.HitCache())
+	_, kept := value(w.ctx, 1, "fn")
+	_, keptCopy := value(w.ctx, 2, "fn")
+	require.True(t, keptCopy.HitCache())
+	w.c.egraphMu.RLock()
+	defer w.c.egraphMu.RUnlock()
+	require.True(t, declined.cacheSharedResult().persistDeclined)
+	require.True(t, declinedCopy.cacheSharedResult().persistDeclined, "the copy is not persisted either")
+	require.False(t, kept.cacheSharedResult().persistDeclined)
+	require.False(t, keptCopy.cacheSharedResult().persistDeclined, "and one that was persisted is")
+}
+
+// A target with a part that no source can supply is not an answer: the call
+// runs, as it does for a lookup that passes the entry by.
+func TestACallIsNotAnsweredByATargetWithAPartNoSourceHas(t *testing.T) {
+	t.Parallel()
+	w := newServeWorld(t)
+	w.set(1, map[string]int{"a": 5})
+	w.set(2, map[string]int{"a": 5})
+
+	_, first := w.value(1, "fn", "t")
+	w.c.egraphMu.Lock()
+	first.cacheSharedResult().unavailableParts = map[string]struct{}{"part": {}}
+	w.c.egraphMu.Unlock()
+
+	_, second := w.value(2, "fn", "t")
+	require.False(t, second.HitCache())
+	require.EqualValues(t, 2, w.fns.Load(), "the function ran")
+}
+
+// The steps of a plan are made without the scopes of the call, which asked for
+// none of what they do: what a step declines, borrows or limits is a fact of
+// the step.
+func TestTheStepsOfAPlanAreMadeWithoutTheScopesOfTheCall(t *testing.T) {
+	t.Parallel()
+	w := newServeWorld(t)
+	w.set(1, map[string]int{"a": 5})
+	w.set(2, map[string]int{"a": 5})
+
+	var made, scoped atomic.Int32
+	w.stepContext = func(ctx context.Context) {
+		made.Add(1)
+		d, _ := ctx.Value(persistDeclineKey{}).(*persistDecline)
+		e, _ := ctx.Value(expiryLimitKey{}).(*expiryLimit)
+		b, _ := ctx.Value(borrowedResultsKey{}).(*borrowedResults)
+		if d != nil || e != nil || b != nil || CurrentReadCollector(ctx) != nil {
+			scoped.Add(1)
+		}
+	}
+	w.value(1, "fn", "t")
+	_, res := w.value(2, "fn", "t")
+	require.True(t, res.HitCache())
+	require.EqualValues(t, 2, made.Load(), "the steps of both calls were given the context")
+	require.Zero(t, scoped.Load())
+}
+
+// A step that is a module function's call is one of the plan, asked for from
+// the cache alone: it takes the commit from nothing but its inputs. A step
+// whose planning reads the commit from outside them, as the plan did not, is
+// not a read the plan compared: the plan is not made again, and the function
+// runs.
+func TestAPlanWhoseStepReadsTheCommitFromOutsideItsInputsIsNotAnAnswer(t *testing.T) {
+	t.Parallel()
+	w := newServeWorld(t)
+	w.set(1, map[string]int{"p": 1, "c": 3})
+	w.set(2, map[string]int{"p": 1, "c": 3})
+	w.set(3, map[string]int{"p": 1, "c": 3})
+
+	w.value(1, "parent", "t")
+	_, res := w.value(2, "parent", "t")
+	require.True(t, res.HitCache(), "a module function's step is no stamp")
+	require.EqualValues(t, 1, w.parents.Load())
+
+	w.stamp.Store(true)
+	_, res = w.value(3, "parent", "t")
+	require.False(t, res.HitCache())
+	require.EqualValues(t, 2, w.parents.Load(), "the function ran")
+}

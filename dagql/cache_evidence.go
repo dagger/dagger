@@ -28,6 +28,7 @@ const (
 	CacheHitRouteRecipe     CacheHitRoute = telemetryattrs.CacheHitRouteRecipe
 	CacheHitRouteDigest     CacheHitRoute = telemetryattrs.CacheHitRouteDigest
 	CacheHitRouteStructural CacheHitRoute = telemetryattrs.CacheHitRouteStructural
+	CacheHitRouteReadRecord CacheHitRoute = telemetryattrs.CacheHitRouteReadRecord
 )
 
 // CacheDecision is the per-invocation cache-evidence carrier: a plain record of
@@ -68,6 +69,14 @@ type CacheDecision struct {
 	HitMerge       uint64
 	HitMergedFile  string
 	HitFirstUse    bool
+
+	// ReadPlansChecked and ReadStepsChecked are, for a call of a module
+	// function that missed by its own key, how many plans of what the function
+	// read at other commits were made again before the function ran or a
+	// record answered the call (HitRoute CacheHitRouteReadRecord), and how
+	// many steps those made: what a check that fails costs.
+	ReadPlansChecked int
+	ReadStepsChecked int
 
 	// LookupAtUnixNano is the time the lookup chose its candidates, under
 	// egraphMu; 0 when no lookup ran.

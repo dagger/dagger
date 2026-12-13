@@ -711,11 +711,15 @@ const (
 	// CacheHitRouteRecipe (exact recipe-digest match), CacheHitRouteDigest
 	// (extra-digest equivalence, e.g. a content digest carried by the request),
 	// or CacheHitRouteStructural (structural term over the call's self digest
-	// and its inputs' equivalence classes).
+	// and its inputs' equivalence classes), or CacheHitRouteReadRecord (a
+	// module function's call at another commit, which read the same as this
+	// call does: the calls the function made were made again here, and
+	// returned what they did there).
 	CacheHitRouteAttr       = "dagger.io/cache.hit.route"
 	CacheHitRouteRecipe     = "recipe"
 	CacheHitRouteDigest     = "digest"
 	CacheHitRouteStructural = "structural"
+	CacheHitRouteReadRecord = "read-record"
 
 	// CacheHitRemoteAttr ("true", hits only, absent otherwise) records that
 	// the value the hit served came from the remote cache: a Cloud merge
