@@ -10,6 +10,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/dagger/dagger/engine"
 	"github.com/dagger/dagger/engine/slog"
 	"github.com/dagger/dagger/util/hashutil"
 	"github.com/opencontainers/go-digest"
@@ -176,15 +177,15 @@ func CurrentReadCollector(ctx context.Context) *ReadCollector {
 	return readStateFrom(ctx).collector
 }
 
-// withoutReadCollector ends collecting for a cached call's resolver: its
-// result stands for the calls it makes.
-func withoutReadCollector(ctx context.Context) context.Context {
-	st := readStateFrom(ctx)
-	if st.collector == nil {
+// withoutReadState is ctx for work that is no read of the function above it:
+// what a hook selects to plan a call, and what a call's publication does. The
+// collector and the marks the work would set are left behind, and so is a
+// replay's flag, since the work is not a step of a plan.
+func withoutReadState(ctx context.Context) context.Context {
+	if readStateFrom(ctx) == (readState{}) {
 		return ctx
 	}
-	st.collector = nil
-	return withReadState(ctx, st)
+	return withReadState(ctx, readState{})
 }
 
 // readMarks are what the work of a call read of the commit its caller runs
@@ -457,6 +458,45 @@ func resultCallRefIDs(ref *ResultCallRef) [2]sharedResultID {
 		return [2]sharedResultID{}
 	}
 	return [2]sharedResultID{ref.named, resultCallRefID(ref)}
+}
+
+// ResultOfRef is the result of the cache that a reference of a call request
+// names, such as its receiver or an argument, loaded for the session of ctx
+// on srv. A hook uses it to give the inputs of a call that are results
+// (ReadPlanCall). It is the result of the reference itself, and not of the
+// class's pick for its number: the collector finds a slot by the number the
+// call's reference resolved to (nameAs), and a second pick can differ.
+func ResultOfRef(ctx context.Context, srv *Server, ref *ResultCallRef) (AnyResult, error) {
+	id := resultCallRefID(ref)
+	if id == 0 {
+		return nil, errors.New("the reference names no result of the cache")
+	}
+	cache, err := EngineCache(ctx)
+	if err != nil {
+		return nil, err
+	}
+	clientMetadata, err := engine.ClientMetadataFromContext(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if srv != nil {
+		// IDs are evaluated against the real schema, as Server.Load does.
+		srv = srv.Canonical()
+	}
+	sessionID := clientMetadata.SessionID
+	op, err := cache.beginSessionOperation(sessionID)
+	if err != nil {
+		return nil, fmt.Errorf("load result %d: %w", id, err)
+	}
+	lookup, loadErr := cache.sharedResultByResultID(ctx, sessionID, id, sharedResultLookupExactForSession)
+	var res AnyResult
+	if loadErr == nil {
+		res, loadErr = cache.loadSelectedResultByResultID(ctx, sessionID, srv, uint64(id), lookup)
+	}
+	if op.finish(loadErr == nil && res != nil) {
+		return nil, fmt.Errorf("load result %d: %w: %q", id, ErrCacheSessionReleased, sessionID)
+	}
+	return res, loadErr
 }
 
 func (rc *ReadCollector) refTaintedLocked(ref *ResultCallRef) bool {
@@ -1467,7 +1507,9 @@ func (rc *ReadCollector) finish(returned sharedResultID, reusable bool) (steps [
 // and returns the collector for the function it runs, or nil for a call that
 // can leave no record. Nothing here fails the call.
 func (c *Cache) beginReadRecord(ctx context.Context, req *CallRequest) *ReadCollector {
-	call, err := req.ReadMetadata.PlanHook.Prepare(ctx, req)
+	// What the hook selects to answer is the cache's planning of this call,
+	// not a read of the function above it.
+	call, err := req.ReadMetadata.PlanHook.Prepare(withoutReadState(ctx), req)
 	if err != nil {
 		slog.Warn("a module function's call leaves no read record: its hook failed", "field", req.Field, "err", err)
 		return nil

@@ -184,3 +184,47 @@ func TestSelectorReadVerifyNoExecIsOnItsRequestOnly(t *testing.T) {
 	require.NoError(t, srv.Select(ctx, srv.Root(), &out, dagql.Selector{Field: "outer"}))
 	require.NotNil(t, inner, "the call outer made ran")
 }
+
+// The builders of a field set what the field declares of what a call of it
+// reads, and no more.
+func TestFieldBuildersSetWhatTheFieldDeclaresOfWhatItReads(t *testing.T) {
+	t.Parallel()
+	field := func() dagql.Field[Query] {
+		return dagql.Func("field", func(context.Context, Query, struct{}) (string, error) { return "", nil })
+	}
+	for _, tc := range []struct {
+		name  string
+		field dagql.Field[Query]
+		want  dagql.ReadMetadata
+	}{
+		{"none", field(), dagql.ReadMetadata{}},
+		{"a handle to the commit", field().AmbientHandle(), dagql.ReadMetadata{AmbientHandle: true, PassthroughHandle: true}},
+		{"a field the implementation fixes", field().StaticImplementationField(), dagql.ReadMetadata{StaticImplementationField: true}},
+		{"what the call's key fixes", field().CallIdentity(), dagql.ReadMetadata{CallIdentity: true}},
+		{"a field that runs module functions", field().PinCaller(), dagql.ReadMetadata{PinCaller: true}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			require.Equal(t, tc.want, tc.field.Spec.ReadMetadata)
+		})
+	}
+}
+
+// The fields that load a result from its ID, which dagql installs itself,
+// declare that they hand a handle through.
+func TestTheFieldsDagqlInstallsToLoadByIDHandAHandleThrough(t *testing.T) {
+	t.Parallel()
+	srv := newExternalDagqlServerForTest(t, Query{})
+	for _, tc := range []struct {
+		object dagql.ObjectType
+		field  string
+	}{
+		{srv.Root().ObjectType(), "node"},
+		{srv.Root().ObjectType(), "id"},
+	} {
+		spec, ok := tc.object.FieldSpec(tc.field, "")
+		require.True(t, ok, tc.field)
+		require.True(t, spec.ReadMetadata.HandleIdentity, tc.field)
+		require.False(t, spec.ReadMetadata.CallIdentity, tc.field)
+	}
+}

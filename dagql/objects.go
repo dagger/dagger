@@ -1873,6 +1873,37 @@ func (field Field[T]) PinCaller() Field[T] {
 	return field
 }
 
+// AmbientHandle marks the field as returning a handle to the commit the
+// function runs at, without taking it. See ReadMetadata.AmbientHandle.
+func (field Field[T]) AmbientHandle() Field[T] {
+	if field.Spec.extend {
+		panic("cannot call on extended field")
+	}
+	field.Spec.ReadMetadata.AmbientHandle = true
+	field.Spec.ReadMetadata.PassthroughHandle = true
+	return field
+}
+
+// StaticImplementationField marks the field as one of a handle whose value the
+// function's implementation fixes. See ReadMetadata.StaticImplementationField.
+func (field Field[T]) StaticImplementationField() Field[T] {
+	if field.Spec.extend {
+		panic("cannot call on extended field")
+	}
+	field.Spec.ReadMetadata.StaticImplementationField = true
+	return field
+}
+
+// CallIdentity marks the field as saying what the call's own key fixes. See
+// ReadMetadata.CallIdentity.
+func (field Field[T]) CallIdentity() Field[T] {
+	if field.Spec.extend {
+		panic("cannot call on extended field")
+	}
+	field.Spec.ReadMetadata.CallIdentity = true
+	return field
+}
+
 // Doc sets the description of the field. Each argument is joined by two empty
 // lines.
 func (field Field[T]) Doc(paras ...string) Field[T] {
