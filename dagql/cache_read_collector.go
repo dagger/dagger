@@ -378,11 +378,12 @@ type ReadCollector struct {
 // all, and inputs, the results of those that are results of the cache (0 for
 // one that is not), both in the order of ReadPlanCall.NonRevInputs.
 //
-// It is nil when two slots are one result, or an input that is not a slot is
-// the result of one: what the function reads through the second is recorded as
-// read through the first, and the record would answer a call that has two
-// results of the commit by what the first read. Inputs are compared by what they
-// are, so two of them may be one result.
+// It is nil when two slots are one result: what the function reads through the
+// second is recorded as read through the first, and the record would answer a
+// call that has two results of the commit by what the first read. It is nil
+// for an input that is also a slot as well, since the collector does not tell
+// the two apart. Inputs are compared by what they are, so two of them may be
+// one result.
 func newReadCollector(req *CallRequest, call *ReadPlanCall, slots, inputs []sharedResultID, nonRev []string) *ReadCollector {
 	rc := &ReadCollector{
 		field:   req.Field,
@@ -1510,7 +1511,70 @@ func (c *Cache) beginReadRecord(ctx context.Context, req *CallRequest) *ReadColl
 			return nil
 		}
 	}
-	return newReadCollector(req, call, slots, inputs, nonRev)
+	rc := newReadCollector(req, call, slots, inputs, nonRev)
+	if rc == nil {
+		return nil
+	}
+	// The function was given each reference of its call by an ID, which names
+	// a number that may differ from the one the reference resolved to, and a
+	// slot is found by either.
+	for _, ref := range callRefs(req) {
+		if ref.named != 0 && !rc.nameAs(ref.named, resultCallRefID(ref)) {
+			slog.Debug("a module function's call leaves no read record: a number its inputs were named by is another input's", "field", req.Field)
+			return nil
+		}
+	}
+	return rc
+}
+
+// callRefs are the references of a call's inputs: its receiver, the module of
+// its field, and the results its arguments and implicit inputs refer to.
+func callRefs(req *CallRequest) []*ResultCallRef {
+	var refs []*ResultCallRef
+	add := func(ref *ResultCallRef) bool {
+		if ref != nil {
+			refs = append(refs, ref)
+		}
+		return false
+	}
+	add(req.Receiver)
+	if req.Module != nil {
+		add(req.Module.ResultRef)
+	}
+	for _, args := range [][]*ResultCallArg{req.AuthoredArgs, req.Args, req.ImplicitInputs} {
+		for _, arg := range args {
+			if arg != nil {
+				literalRefers(arg.Value, add)
+			}
+		}
+	}
+	return refs
+}
+
+// nameAs makes the number an ID named stand for the slot that the result it
+// resolved to is. It reports false when the number is another slot's, or an
+// input's, already, which the collector cannot tell from this one. An input
+// needs no number of its own: it is found by the number of the result it
+// resolved to, and the record is keyed by its answer, so missing it costs a
+// recipe in a plan, and never a wrong answer.
+func (rc *ReadCollector) nameAs(named, resolved sharedResultID) bool {
+	if named == 0 || named == resolved {
+		return true
+	}
+	rc.mu.Lock()
+	defer rc.mu.Unlock()
+	place, ok := rc.refs[resolved]
+	if !ok {
+		return true
+	}
+	if prev, taken := rc.refs[named]; taken && prev != place {
+		return false
+	}
+	if _, taken := rc.inputs[named]; taken {
+		return false
+	}
+	rc.refs[named] = place
+	return true
 }
 
 // finishReadWork is what the publication of a call's result does of what it
