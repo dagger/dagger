@@ -1,6 +1,7 @@
 package core
 
 import (
+	"cmp"
 	"context"
 	"crypto/rand"
 	"encoding/json"
@@ -2361,7 +2362,12 @@ func (src *ModuleSource) LoadContextGit(
 			dagql.Selector{
 				Field: "git",
 				Args: []dagql.NamedInput{
-					{Name: "url", Value: dagql.String(src.Git.CloneRef)},
+					// The URL the source was loaded from: a ref without a scheme
+					// (github.com/org/repo) makes git try each transport against
+					// the remote, which a module's own client, without the
+					// credentials that loaded the source, can't do for a
+					// private one.
+					{Name: "url", Value: dagql.String(cmp.Or(src.Git.ResolvedCloneRef, src.Git.CloneRef))},
 					// NOTE: pin HEAD to the module's git commit and ref
 					// this matches the behavior of calling a checked out local source module
 					{Name: "commit", Value: dagql.String(src.Git.Commit)},
