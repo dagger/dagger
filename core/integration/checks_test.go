@@ -328,8 +328,12 @@ func (ChecksSuite) TestChecksDirectSDK(ctx context.Context, t *testctx.T) {
 			require.NoError(t, err)
 			require.Regexp(t, typ+`\.passingCheck .*OK`, out)
 			require.Regexp(t, typ+`\.passingContainer .*OK`, out)
+			// A failing command exits 1, which is a result the engine caches, so a
+			// repeat of the test on one engine would not run it, and its spans
+			// would never arrive.
+			failing := modGen.WithEnvVariable("CACHEBUSTER", rand.Text())
 			// run a specific failing check
-			out, err = modGen.
+			out, err = failing.
 				With(daggerExecFail("--progress=report", "check", "failing-*")).
 				CombinedOutput(ctx)
 			require.Regexp(t, typ+`\.failingCheck .*ERROR`, out)
@@ -339,7 +343,7 @@ func (ChecksSuite) TestChecksDirectSDK(ctx context.Context, t *testctx.T) {
 			requireExecFailures(t, failedCheckStatuses(ctx, t, sink,
 				"dagger --progress=report check failing-*", typ+".failingCheck", typ+".failingContainer"))
 			// run all checks
-			out, err = modGen.
+			out, err = failing.
 				With(daggerExecFail("--progress=report", "check")).
 				CombinedOutput(ctx)
 			require.Regexp(t, typ+`\.passingCheck .*OK`, out)
@@ -431,8 +435,12 @@ func (ChecksSuite) TestChecksViaLegacyBlueprintConfig(ctx context.Context, t *te
 				CombinedOutput(ctx)
 			require.NoError(t, err)
 			require.Regexp(t, `Blueprint\.passingCheck .*OK`, out)
+			// A failing command exits 1, which is a result the engine caches, so a
+			// repeat of the test on one engine would not run it, and its spans
+			// would never arrive.
+			failing := modGen.WithEnvVariable("CACHEBUSTER", rand.Text())
 			// run a specific failing check
-			out, err = modGen.
+			out, err = failing.
 				With(daggerExecFail("--progress=report", "check", "failing-check")).
 				CombinedOutput(ctx)
 			require.Regexp(t, `Blueprint\.failingCheck .*ERROR`, out)
@@ -441,7 +449,7 @@ func (ChecksSuite) TestChecksViaLegacyBlueprintConfig(ctx context.Context, t *te
 			requireExecFailures(t, failedCheckStatuses(ctx, t, sink,
 				"dagger --progress=report check failing-check", "Blueprint.failingCheck"))
 			// run all checks
-			out, err = modGen.
+			out, err = failing.
 				With(daggerExecFail("--progress=report", "check")).
 				CombinedOutput(ctx)
 			require.Regexp(t, `Blueprint\.passingCheck .*OK`, out)
