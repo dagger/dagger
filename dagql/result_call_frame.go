@@ -92,6 +92,13 @@ type ResultCallRef struct {
 	// shared is a runtime-only fast path for attached result refs. It is not
 	// persisted and must never be the sole source of truth for identity.
 	shared *sharedResult
+
+	// named is runtime-only: the number of the result an ID named, when the
+	// cache resolved that ID to the result of another number (the lowest of its
+	// output class, resultCallRefByResultID). A function's process names a
+	// result by the number it was given, so what a function reads is recorded
+	// under it (ReadCollector). It is no part of the reference's identity.
+	named sharedResultID
 }
 
 type ResultCallModule struct {
@@ -1459,6 +1466,7 @@ func (ref *ResultCallRef) cloneWith(memo *resultCallCloneMemo) *ResultCallRef {
 		ResultID: ref.ResultID,
 		Call:     ref.Call.cloneWith(memo),
 		shared:   ref.shared,
+		named:    ref.named,
 	}
 }
 

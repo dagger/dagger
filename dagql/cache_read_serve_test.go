@@ -168,6 +168,24 @@ func newServeWorld(t *testing.T) *serveWorld {
 	})
 	current.Spec.ReadMetadata = ReadMetadata{AmbientHandle: true, PassthroughHandle: true}
 
+	// a commit is a value whose class is its number, so that two calls that
+	// make one make two results of one class
+	commitOf := func(ctx context.Context, n int) (Result[*cacheTestObject], error) {
+		res, err := NewResultForCurrentCall(ctx, &cacheTestObject{Value: n})
+		if err != nil {
+			return Result[*cacheTestObject]{}, err
+		}
+		return res.WithContentDigest(ctx, digest.FromString(fmt.Sprintf("commit:%d", n)))
+	}
+
+	type loadArgs struct {
+		ID ID[*cacheTestObject]
+	}
+	loadByID := NodeFunc("loadByID", func(ctx context.Context, _ ObjectResult[cacheTestQuery], args loadArgs) (ObjectResult[*cacheTestObject], error) {
+		return args.ID.Load(ctx, w.srv)
+	})
+	loadByID.Spec.ReadMetadata.HandleIdentity = true
+
 	// fixed is a field of the handle that the implementation fixes, as
 	// CurrentModule.name is: its value is the same at every commit, and its
 	// hook reads the commit from outside the call's inputs, as the hook of
@@ -188,8 +206,15 @@ func newServeWorld(t *testing.T) *serveWorld {
 	Fields[cacheTestQuery]{
 		current,
 		NodeFunc("commit", func(ctx context.Context, _ ObjectResult[cacheTestQuery], args struct{ N Int }) (Result[*cacheTestObject], error) {
-			return NewResultForCurrentCall(ctx, &cacheTestObject{Value: int(args.N)})
+			return commitOf(ctx, int(args.N))
 		}),
+		// another result of the commit, as a call of the same content makes
+		NodeFunc("again", func(ctx context.Context, _ ObjectResult[cacheTestQuery], args struct{ N Int }) (Result[*cacheTestObject], error) {
+			return commitOf(ctx, int(args.N))
+		}),
+		// what a function loads from an ID it was given: the result of its
+		// class the cache picks for the ID
+		loadByID,
 		// what a session fetches with a resource it holds: a result that
 		// depends on the resource
 		NodeFunc("holder", func(ctx context.Context, _ ObjectResult[cacheTestQuery], _ struct{}) (Result[*cacheTestObject], error) {
@@ -386,6 +411,24 @@ func newServeWorld(t *testing.T) *serveWorld {
 			}
 			return NewInt(run*1000000 + int(res.Unwrap().(Int)) + x), nil
 		})),
+		// a function that reads through what it loads from the ID of the commit
+		// it runs at
+		module("viaLoad", NodeFunc("viaLoad", func(ctx context.Context, self ObjectResult[*cacheTestObject], _ tagged) (Int, error) {
+			run := int(w.fns.Add(1))
+			id, err := self.ID()
+			if err != nil {
+				return 0, err
+			}
+			loaded, err := w.srv.Root().Select(ctx, w.srv, Selector{Field: "loadByID", Args: []NamedInput{{Name: "id", Value: NewID[*cacheTestObject](id)}}})
+			if err != nil {
+				return 0, err
+			}
+			x, err := w.readInt(ctx, loaded.(AnyObjectResult), "a")
+			if err != nil {
+				return 0, err
+			}
+			return NewInt(run*1000 + x), nil
+		})),
 		module("viaSub", NodeFunc("viaSub", func(ctx context.Context, self ObjectResult[*cacheTestObject], _ tagged) (Int, error) {
 			run := int(w.fns.Add(1))
 			d, err := self.Select(ctx, w.srv, Selector{Field: "sub", Args: []NamedInput{{Name: "path", Value: NewString("d")}}})
@@ -466,6 +509,16 @@ func (w *serveWorld) commitIn(ctx context.Context, n int) AnyObjectResult {
 	w.slots[resultID(res)] = obj
 	w.mu.Unlock()
 	return obj
+}
+
+// older makes a result of the class of the commit, which the commit's own
+// result, made after it, is not: an ID of the commit's result is resolved to
+// this one, the lowest of its class.
+func (w *serveWorld) older(n int) AnyResult {
+	w.t.Helper()
+	res, err := w.srv.Root().Select(w.ctx, w.srv, Selector{Field: "again", Args: []NamedInput{{Name: "n", Value: NewInt(n)}}})
+	require.NoError(w.t, err)
+	return res
 }
 
 // call is the call of a function on a commit.
@@ -1162,4 +1215,30 @@ func TestTheResultOfAFieldTheImplementationFixesIsNotWhatTheCommitChanges(t *tes
 		require.Equal(t, step.Field == "current", resultTainted, "the result of the %s step", step.Field)
 	}
 	require.Equal(t, []string{"current", "fixed"}, seen)
+}
+
+// A function that loads a result from the ID it is given is handed the result
+// of the ID's class that the cache picks, which can be an older one than the
+// result the ID names. What it reads through it is a read of the commit the ID
+// named, and the plan makes it again at another commit.
+func TestAResultLoadedFromTheIDOfTheCommitIsReadAsTheCommit(t *testing.T) {
+	t.Parallel()
+	w := newServeWorld(t)
+	w.set(1, map[string]int{"a": 5})
+	w.set(2, map[string]int{"a": 6})
+	older1, older2 := w.older(1), w.older(2)
+
+	first, res := w.value(1, "viaLoad", "t")
+	require.Equal(t, 1005, first)
+	require.NotEqual(t, resultID(older1), resultID(w.commit(1)), "the commit's result is a newer one of its class")
+	plan := w.onlyPlan(&readHook{base: digest.FromString("viaLoad")})
+	require.Len(t, plan.Steps, 1, "the read through what the load returned")
+	require.Equal(t, "read", plan.Steps[0].Field)
+	require.Equal(t, ReadStepRef{Kind: ReadRefSlot, Index: 0}, plan.Steps[0].Receiver)
+	require.NotEqual(t, resultID(res), resultID(older2))
+
+	second, res := w.value(2, "viaLoad", "t")
+	require.Equal(t, 2006, second, "the read at the second commit is another")
+	require.False(t, res.HitCache())
+	require.EqualValues(t, 2, w.fns.Load())
 }
