@@ -437,9 +437,10 @@ func (sv *saver) hashFile(ctx context.Context, path string, size int64, buf []by
 // forEach calls fn for each index below n, workers at once, and stops at the
 // first error. fn gets the context of the group, which ends when the first
 // error comes, or ctx ends. Once that context has ended forEach starts no
-// more calls, and returns the cause of its end if no call failed: a pass of
-// hundreds of thousands of calls, as a fill makes of its directories, would
-// otherwise be held until its producer has gone through the rest of them.
+// more goroutines, and runs no call that has not begun, and it returns the
+// cause of the end if no call failed. A pass of hundreds of thousands of
+// calls, as a fill makes of its directories, would otherwise be held until
+// its producer had gone through the rest of them.
 func forEach(ctx context.Context, n, workers int, fn func(ctx context.Context, i int) error) error {
 	eg, ctx := errgroup.WithContext(ctx)
 	eg.SetLimit(max(workers, 1))
@@ -449,7 +450,14 @@ func forEach(ctx context.Context, n, workers int, fn func(ctx context.Context, i
 			cut = context.Cause(ctx)
 			break
 		}
-		eg.Go(func() error { return fn(ctx, i) })
+		eg.Go(func() error {
+			// The producer may have waited for a worker while the context
+			// ended, and fn may not look at the context.
+			if ctx.Err() != nil {
+				return context.Cause(ctx)
+			}
+			return fn(ctx, i)
+		})
 	}
 	// Wait ends the group's context, so the cause is taken before it.
 	if err := eg.Wait(); err != nil {

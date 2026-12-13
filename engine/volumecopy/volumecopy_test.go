@@ -686,27 +686,97 @@ func TestFillStallsAndStops(t *testing.T) {
 	})
 }
 
-// A pass whose context ends starts no more calls, and returns the cause of the
-// end though no call failed: a fill's pass over hundreds of thousands of
-// directories would otherwise be held until its producer had gone through them
-// all, and a fill that was cancelled would report that it succeeded.
-func TestForEachStopsStartingCallsWhenItsContextEnds(t *testing.T) {
+// A pass whose context ends runs no more calls than those that had begun, and
+// returns the cause of the end though no call failed: a fill that was cancelled
+// would otherwise report that it succeeded.
+func TestForEachStopsWhenItsContextEnds(t *testing.T) {
 	t.Parallel()
 	const workers, n, cancelAt = 4, 20000, 50
 	stopped := errors.New("the engine is stopping")
 	ctx, cancel := context.WithCancelCause(context.Background())
 	defer cancel(nil)
-	var calls atomic.Int64
+	// The count and the cancellation are one step, so a call that counts itself
+	// after it began after the cancellation. Only a worker that had passed its
+	// check of the context can begin one, and each of the others can once.
+	var mu sync.Mutex
+	var calls, afterCancel int
 	err := forEach(ctx, n, workers, func(context.Context, int) error {
-		if calls.Add(1) == cancelAt {
+		mu.Lock()
+		defer mu.Unlock()
+		calls++
+		switch {
+		case calls == cancelAt:
 			cancel(stopped)
+		case calls > cancelAt:
+			afterCancel++
 		}
 		return nil
 	})
 	require.ErrorIs(t, err, stopped)
-	// The calls that had started, and the one the producer was waiting to
-	// start, when the context ended.
-	require.LessOrEqual(t, calls.Load(), int64(cancelAt+2*workers), "calls started after the context ended")
+	mu.Lock()
+	defer mu.Unlock()
+	require.GreaterOrEqual(t, calls, cancelAt)
+	require.LessOrEqual(t, afterCancel, workers-1, "calls began after the context ended")
+}
+
+// A pass whose context has ended makes no goroutine for its calls: a fill's
+// pass over hundreds of thousands of directories would otherwise be held until
+// its producer had gone through them all. The test counts allocations, one of
+// which the producer makes for each goroutine, so it does not run in parallel
+// with the others.
+func TestForEachMakesNoGoroutinesOnceItsContextEnded(t *testing.T) {
+	stopped := errors.New("the engine is stopping")
+	ctx, cancel := context.WithCancelCause(context.Background())
+	cancel(stopped)
+	var calls atomic.Int64
+	var err error
+	allocs := testing.AllocsPerRun(3, func() {
+		err = forEach(ctx, 100000, 4, func(context.Context, int) error {
+			calls.Add(1)
+			return nil
+		})
+	})
+	require.ErrorIs(t, err, stopped)
+	require.Zero(t, calls.Load())
+	require.Less(t, allocs, 1000.0, "the pass made a goroutine for each of its calls")
+}
+
+// A call that the producer waited to start while the context ended does not
+// run: its function may not look at the context, and would succeed, so that
+// the pass, with no call left to start, would return nil.
+func TestForEachDoesNotRunACallThatWaitedForAWorkerWhenItsContextEnded(t *testing.T) {
+	t.Parallel()
+	stopped := errors.New("the engine is stopping")
+	ctx, cancel := context.WithCancelCause(context.Background())
+	defer cancel(nil)
+	first, release := make(chan struct{}), make(chan struct{})
+	var second atomic.Bool
+	result := make(chan error, 1)
+	go func() {
+		result <- forEach(ctx, 2, 1, func(_ context.Context, i int) error {
+			if i == 0 {
+				close(first)
+				<-release
+				return nil
+			}
+			second.Store(true)
+			return nil
+		})
+	}()
+	<-first
+	// The producer has checked the context and waits for the only worker. If
+	// it has not got there yet, it finds the context ended instead, and the
+	// test cannot fail on it.
+	time.Sleep(50 * time.Millisecond)
+	cancel(stopped)
+	close(release)
+	select {
+	case err := <-result:
+		require.ErrorIs(t, err, stopped)
+	case <-time.After(10 * time.Second):
+		t.Fatal("the pass did not end")
+	}
+	require.False(t, second.Load(), "a call began after the context ended")
 }
 
 // A fill that is cancelled while its workers write packs stops each worker at
