@@ -1,0 +1,290 @@
+package core
+
+import (
+	"context"
+	"fmt"
+	"slices"
+
+	"github.com/opencontainers/go-digest"
+
+	"github.com/dagger/dagger/dagql"
+	"github.com/dagger/dagger/util/hashutil"
+)
+
+// moduleReadHook is the hook (dagql.ReadPlanHook) of a field that runs a
+// function of a module. It says what fixes a call of the function apart from
+// the commit it is made at, so that dagql can record what the function reads
+// of the commit and answer a call at another one that reads the same
+// (dagql.ReadPlanCall).
+//
+//   - The base is what the function does whatever the commit: the module's
+//     static implementation (Module.StaticImplementationDigest), the field,
+//     its view and return type, and the arguments that are values.
+//   - The slot is the receiver, a module object that carries the commit
+//     through the module it holds, when the module is served from a revision
+//     of a Git tree (ModuleSource.CarriesRevision). A plan makes its calls on
+//     what the receiver is at the commit of the call.
+//   - The other inputs are the receiver's own content, collected as its module
+//     is static (the same fields at two commits are the same input), and the
+//     arguments that are results, which a record is keyed by as any call is.
+//   - The server and the context make the calls of a plan again as the
+//     function makes them, from the module as it is at the commit
+//     (ActiveModuleCall).
+type moduleReadHook struct {
+	fn *ModuleFunction
+}
+
+var _ dagql.ReadPlanHook = (*moduleReadHook)(nil)
+
+// newModuleReadHook is the hook of the field of fn.
+func newModuleReadHook(fn *ModuleFunction) dagql.ReadPlanHook {
+	return &moduleReadHook{fn: fn}
+}
+
+// Prepare says what fixes a call of the function that is about to run, or
+// nil for a call that can leave no record: one whose function is not cached
+// as a value is, or whose inputs a plan cannot take.
+func (h *moduleReadHook) Prepare(ctx context.Context, req *dagql.CallRequest) (*dagql.ReadPlanCall, error) {
+	fn := h.fn
+	mod := fn.mod
+	if mod.Self() == nil || fn.metadata == nil || req.Receiver == nil {
+		return nil, nil
+	}
+	if policy := fn.metadata.derivedCachePolicy(mod.Self()); policy != FunctionCachePolicyDefault {
+		// a call that must run again, or that is made again in each session
+		return nil, nil
+	}
+	if fn.hasWorkspaceArgs() {
+		// a workspace a call is given carries the commit in a way no step of a
+		// plan names yet
+		return nil, nil
+	}
+
+	srv := dagql.CurrentDagqlServer(ctx)
+	receiver, err := dagql.ResultOfRef(ctx, srv, req.Receiver)
+	if err != nil {
+		return nil, fmt.Errorf("load receiver: %w", err)
+	}
+	obj, ok := dagql.UnwrapAs[*ModuleObject](receiver)
+	if !ok {
+		return nil, nil
+	}
+	static, err := mod.Self().StaticImplementationDigest(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	// The receiver is the same input at two commits when its content is,
+	// whichever commit its module is served from.
+	content := NewCollectedContent()
+	content.moduleDigests[obj.Module.Self()] = static
+	content.moduleDigests[mod.Self()] = static
+	typ := &ModuleObjectType{mod: obj.Module, typeDef: obj.TypeDef}
+	if err := typ.CollectContent(ctx, receiver, content); err != nil {
+		return nil, fmt.Errorf("collect content of the receiver: %w", err)
+	}
+
+	base := hashutil.NewHasher().
+		WithString("ModuleFunction.read").
+		WithString(static.String()).
+		WithString(req.Field).
+		WithString(string(req.View)).
+		WithString(fn.metadata.ReturnType.Self().ToType().String())
+	inputs := []dagql.ReadPlanInput{{Digest: content.Digest()}}
+	base = base.WithDelim()
+	for _, arg := range req.Args {
+		if arg == nil {
+			continue
+		}
+		base = base.WithString(arg.Name)
+		switch lit := arg.Value; {
+		case lit == nil || lit.Kind == dagql.ResultCallLiteralKindNull:
+			base = base.WithString("null")
+		case lit.Kind == dagql.ResultCallLiteralKindResultRef:
+			res, err := dagql.ResultOfRef(ctx, srv, lit.ResultRef)
+			if err != nil {
+				return nil, fmt.Errorf("load argument %q: %w", arg.Name, err)
+			}
+			base = base.WithString("result")
+			inputs = append(inputs, dagql.ReadPlanInput{Result: res})
+		case holdsResultRef(lit):
+			// a list or an object that holds results is no input a record can
+			// be keyed by
+			base.Close()
+			return nil, nil
+		default:
+			base = appendReadLiteral(base, lit)
+		}
+	}
+	base = base.WithDelim()
+	for _, input := range req.ImplicitInputs {
+		if input == nil {
+			continue
+		}
+		base = base.WithString(input.Name)
+		if input.Value == nil || holdsResultRef(input.Value) || input.Value.Kind == dagql.ResultCallLiteralKindResultRef {
+			base.Close()
+			return nil, nil
+		}
+		base = appendReadLiteral(base, input.Value)
+	}
+
+	deps, err := h.servedDeps(ctx)
+	if err != nil || deps == nil {
+		base.Close()
+		return nil, err
+	}
+	server, err := deps.Schema(ctx)
+	if err != nil {
+		base.Close()
+		return nil, fmt.Errorf("serve the module's schema: %w", err)
+	}
+	call := &dagql.ReadPlanCall{
+		BaseSelfDigest: digest.Digest(base.DigestAndClose()),
+		NonRevInputs:   inputs,
+		Server:         server,
+		Context: func(ctx context.Context) context.Context {
+			return WithActiveModuleCall(ctx, NewActiveModuleCall(mod, deps))
+		},
+	}
+	if mod.Self().GetSource().CarriesRevision() {
+		call.Slots = []dagql.AnyResult{receiver}
+	}
+	return call, nil
+}
+
+// servedDeps are the modules a function of the module is served, as the
+// client it runs in serves them: the module's dependencies, and its own API.
+func (h *moduleReadHook) servedDeps(ctx context.Context) (*SchemaBuilder, error) {
+	mod := h.fn.mod
+	// The modules the client of an SDK entrypoint is served, which are the
+	// module's own dependencies unless its entrypoint has more of its own
+	// (Module.SDKDeps): a module's process is served a subset of these.
+	served := mod.Self().SDKDeps()
+	if served == nil {
+		return nil, nil
+	}
+	query, err := CurrentQuery(ctx)
+	if err != nil {
+		return nil, err
+	}
+	deps := served.WithRoot(query)
+	if len(mod.Self().ObjectDefs) > 0 {
+		deps = deps.Append(NewUserMod(mod))
+	}
+	return deps.ClientOwned(), nil
+}
+
+// Returned says whether a call at another commit can be given what the
+// function returned as it is. It cannot when it is, or holds, a result that
+// carries the commit (holdsCommit says which), or an object that is bound to
+// its commit through its module.
+func (h *moduleReadHook) Returned(_ context.Context, res dagql.AnyResult, holdsCommit func(dagql.AnyResult) bool) (bool, error) {
+	return !holdsTheCommit(res, holdsCommit), nil
+}
+
+// holdsTheCommit is whether a value is, or holds, a result that carries the
+// commit, or an object that carries the commit through its module: an object
+// of a module, and the checks and generators of one, which hold the module
+// object they run on. A changeset holds the two directories it compares, and a
+// list or a nullable what it wraps.
+func holdsTheCommit(val dagql.Typed, holdsCommit func(dagql.AnyResult) bool) bool {
+	if res, ok := val.(dagql.AnyResult); ok {
+		if holdsCommit != nil && holdsCommit(res) {
+			return true
+		}
+		val = res.Unwrap()
+	}
+	switch v := val.(type) {
+	case nil:
+		return false
+	case *ModuleObject, *Check, *Generator:
+		return true
+	case *Changeset:
+		return (v.Before.Self() != nil && holdsTheCommit(v.Before, holdsCommit)) ||
+			(v.After.Self() != nil && holdsTheCommit(v.After, holdsCommit))
+	case dagql.Enumerable:
+		for i := 1; i <= v.Len(); i++ {
+			// The elements of a list of results are results, which the
+			// collector knows by their place. The elements of a list of plain
+			// values are the values themselves.
+			elem, err := v.NthValue(i, nil)
+			if err != nil {
+				plain, plainErr := v.Nth(i)
+				if plainErr != nil || holdsTheCommit(plain, holdsCommit) {
+					return true
+				}
+				continue
+			}
+			if holdsTheCommit(elem, holdsCommit) {
+				return true
+			}
+		}
+		return false
+	case dagql.Derefable:
+		inner, valid := v.Deref()
+		return valid && holdsTheCommit(inner, holdsCommit)
+	default:
+		return false
+	}
+}
+
+// holdsResultRef is whether a literal is, or holds, a result.
+func holdsResultRef(lit *dagql.ResultCallLiteral) bool {
+	if lit == nil {
+		return false
+	}
+	switch lit.Kind {
+	case dagql.ResultCallLiteralKindResultRef:
+		return true
+	case dagql.ResultCallLiteralKindList:
+		return slices.ContainsFunc(lit.ListItems, holdsResultRef)
+	case dagql.ResultCallLiteralKindObject:
+		return slices.ContainsFunc(lit.ObjectFields, func(field *dagql.ResultCallArg) bool {
+			return field != nil && holdsResultRef(field.Value)
+		})
+	default:
+		return false
+	}
+}
+
+// appendReadLiteral adds a literal that holds no result to a hash.
+func appendReadLiteral(h *hashutil.Hasher, lit *dagql.ResultCallLiteral) *hashutil.Hasher {
+	if lit == nil {
+		return h.WithString("null")
+	}
+	h = h.WithString(string(lit.Kind))
+	switch lit.Kind {
+	case dagql.ResultCallLiteralKindBool:
+		if lit.BoolValue {
+			return h.WithString("true")
+		}
+		return h.WithString("false")
+	case dagql.ResultCallLiteralKindInt:
+		return h.WithInt64(lit.IntValue)
+	case dagql.ResultCallLiteralKindFloat:
+		return h.WithFloat64(lit.FloatValue)
+	case dagql.ResultCallLiteralKindString:
+		return h.WithString(lit.StringValue)
+	case dagql.ResultCallLiteralKindBytes:
+		return h.WithBytes(lit.BytesValue...)
+	case dagql.ResultCallLiteralKindEnum:
+		return h.WithString(lit.EnumValue)
+	case dagql.ResultCallLiteralKindDigestedString:
+		return h.WithString(lit.DigestedStringDigest.String())
+	case dagql.ResultCallLiteralKindList:
+		for _, item := range lit.ListItems {
+			h = appendReadLiteral(h, item)
+		}
+		return h.WithDelim()
+	case dagql.ResultCallLiteralKindObject:
+		for _, field := range lit.ObjectFields {
+			if field == nil {
+				continue
+			}
+			h = appendReadLiteral(h.WithString(field.Name), field.Value)
+		}
+		return h.WithDelim()
+	}
+	return h
+}

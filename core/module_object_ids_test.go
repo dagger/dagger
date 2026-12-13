@@ -1,7 +1,6 @@
 package core
 
 import (
-	"context"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -14,12 +13,6 @@ import (
 func TestModuleObjectIDs(t *testing.T) {
 	f := newModuleOwnershipTest(t)
 	// Modules of one name are told apart by their sources' digests.
-	f.dag.InstallObject(dagql.NewClass(f.dag, dagql.ClassOpts[*Directory]{Typed: &Directory{}}))
-	dagql.Fields[*Directory]{
-		dagql.Func("digest", func(_ context.Context, dir *Directory, _ struct{}) (dagql.String, error) {
-			return dagql.String(dir.filesDigest), nil
-		}),
-	}.Install(f.dag)
 	ctx := f.session("reader")
 	mine := f.module(ctx, "mine", moduleOwnershipModuleOpts{variant: "mine", revision: "one", explicitConstructor: true})
 	other := f.module(ctx, "other", moduleOwnershipModuleOpts{variant: "other", explicitConstructor: true})
@@ -106,12 +99,6 @@ func TestModuleObjectIDs(t *testing.T) {
 // ways, does not.
 func TestModuleObjectOfAsLoaded(t *testing.T) {
 	f := newModuleOwnershipTest(t)
-	f.dag.InstallObject(dagql.NewClass(f.dag, dagql.ClassOpts[*Directory]{Typed: &Directory{}}))
-	dagql.Fields[*Directory]{
-		dagql.Func("digest", func(_ context.Context, dir *Directory, _ struct{}) (dagql.String, error) {
-			return dagql.String(dir.filesDigest), nil
-		}),
-	}.Install(f.dag)
 	ctx := f.session("reader")
 	mine := f.module(ctx, "mine", moduleOwnershipModuleOpts{variant: "mine", revision: "one", explicitConstructor: true})
 	other := f.module(ctx, "other", moduleOwnershipModuleOpts{variant: "other", explicitConstructor: true})

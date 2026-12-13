@@ -117,6 +117,9 @@ type CallInput struct {
 }
 
 func (fn *ModuleFunction) recordCall(ctx context.Context) {
+	// Analytics ask which module the caller is in, which is no read of the
+	// commit by the function that made the call.
+	ctx = dagql.WithoutReadState(ctx)
 	mod := fn.mod.Self()
 	if fn.metadata.Name == "" {
 		return
@@ -1774,6 +1777,10 @@ func (fn *ModuleFunction) loadContextualGitArg(
 // the direct-client signals and are swallowed; any other error is a real lookup
 // failure.
 func callerInModuleFunction(ctx context.Context) (bool, error) {
+	if _, ok := ActiveModuleCallFromContext(ctx); ok {
+		// the replay of a plan is made as the module's function makes its calls
+		return true, nil
+	}
 	query, err := CurrentQuery(ctx)
 	if err != nil {
 		return false, fmt.Errorf("get current query: %w", err)

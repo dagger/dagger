@@ -155,6 +155,12 @@ type ExecutionMetadata struct {
 	// (dagql.CurrentReadScope), captured and handed over like CallerRecipe:
 	// the process's requests count as reads made under that call.
 	ReadScope dagql.ReadScope `json:"-"`
+	// ReadCollector collects what the function whose own code runs in the exec
+	// reads of the commit it runs at (dagql.CurrentReadCollector): the calls
+	// the process makes through its nested client are that function's direct
+	// calls. It is captured and handed over like ReadScope, and is nil for an
+	// exec that is not a function's module process.
+	ReadCollector *dagql.ReadCollector `json:"-"`
 
 	// WaitNode is the run, or the lazy evaluation, whose work runs the exec
 	// (dagql.CurrentWaitNode), captured in core as the exec runs and handed over
@@ -1239,8 +1245,8 @@ func (nopCloser) Close() error { return nil }
 
 // ContextForRequests returns ctx carrying what the requests of a process in the
 // exec are made under: the exec's call as their caller, what their part reads
-// count as, and the work that runs the exec. Metadata that has none of them
-// leaves ctx as it is.
+// count as, the collector of what they read, and the work that runs the exec.
+// Metadata that has none of them leaves ctx as it is.
 func (md *ExecutionMetadata) ContextForRequests(ctx context.Context) context.Context {
 	if md == nil {
 		return ctx
@@ -1249,5 +1255,9 @@ func (md *ExecutionMetadata) ContextForRequests(ctx context.Context) context.Con
 		ctx = dagql.ContextWithCallerRecipe(ctx, md.CallerRecipe)
 	}
 	ctx = dagql.ContextWithReadScope(ctx, md.ReadScope)
+	if rc := md.ReadCollector; rc != nil {
+		// The function's own code runs in the exec's process.
+		ctx = dagql.ContextWithReadCollector(ctx, rc)
+	}
 	return dagql.ContextWithWaitNode(ctx, md.WaitNode)
 }
