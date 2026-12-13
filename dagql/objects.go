@@ -146,6 +146,8 @@ func NewClass[T Typed](srv *Server, opts_ ...ClassOpts[T]) Class[T] {
 					Internal:    true,
 				}),
 				DoNotCache: "IDs describe the current attached result; cache hits could return stale runtime handles for an equivalent object.",
+				// the handle's ID is the result it names, and a recipe is not
+				ReadMetadata: ReadMetadata{HandleIdentity: true},
 			},
 			Func: func(ctx context.Context, self ObjectResult[T], args map[string]Input, _ call.View) (AnyResult, error) {
 				recipe, _ := args["recipe"].(Boolean)

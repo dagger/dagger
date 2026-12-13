@@ -291,20 +291,24 @@ func cachedReadContext(ctx context.Context, req *CallRequest) (context.Context, 
 // passMarksUp is what a call made inside the resolver of a call keyed to its
 // session tells that resolver of what it read of the commit: its planning's
 // and its own resolver's marks, those its result carries when the call is
-// keyed to its session, and that it runs module functions, or a field that
-// does. The resolver's call is the one the function's collector sees.
+// keyed to its session, and that it returns a handle to the commit or runs
+// module functions, or a field that does. The resolver's call is the one the
+// function's collector sees, and the declarations of the field of a call it
+// makes are no cover for what that call read: a call that is a step of a plan
+// made again has marks of its own (replayReadStep).
 func (c *Cache) passMarksUp(ctx context.Context, caller *readMarks, req *CallRequest, res AnyResult) {
 	if req == nil || req.ResultCall == nil {
 		return
 	}
 	bits := req.readMarks.load() | req.resolverReadMarks
-	if req.ReadMetadata.PinCaller || (req.ReadMetadata.PlanHook != nil && !readStateFrom(ctx).replaying) {
-		bits |= readMarkAmbientRevision
-	}
 	if res != nil && req.ResultCall.SessionBound() {
 		if shared := res.cacheSharedResult(); shared != nil && shared.id != 0 {
 			bits |= c.readMarksOf(ctx, shared)
 		}
+	}
+	meta := req.ReadMetadata
+	if meta.PinCaller || meta.AmbientHandle || (meta.PlanHook != nil && !readStateFrom(ctx).replaying) {
+		bits |= readMarkAmbientRevision
 	}
 	caller.add(bits)
 }
@@ -441,20 +445,22 @@ func (rc *ReadCollector) refTaintedLocked(ref *ResultCallRef) bool {
 // literalTaintedLocked reports whether the literal refers to a tainted
 // result, anywhere inside it.
 func (rc *ReadCollector) literalTaintedLocked(lit *ResultCallLiteral) bool {
-	return rc.literalRefersLocked(lit, rc.refTaintedLocked)
+	return literalRefers(lit, rc.refTaintedLocked)
 }
 
 // literalPlacedLocked reports whether the literal refers anywhere inside it
 // to a result that has a place of its own in the plan: a tainted one, the
 // result of a frontier read, or an input of the call.
 func (rc *ReadCollector) literalPlacedLocked(lit *ResultCallLiteral) bool {
-	return rc.literalRefersLocked(lit, func(ref *ResultCallRef) bool {
+	return literalRefers(lit, func(ref *ResultCallRef) bool {
 		_, _, placed := rc.placeLocked(ref)
 		return placed
 	})
 }
 
-func (rc *ReadCollector) literalRefersLocked(lit *ResultCallLiteral, refers func(*ResultCallRef) bool) bool {
+// literalRefers reports whether refers holds for a result reference anywhere
+// inside the literal.
+func literalRefers(lit *ResultCallLiteral, refers func(*ResultCallRef) bool) bool {
 	if lit == nil {
 		return false
 	}
@@ -462,12 +468,12 @@ func (rc *ReadCollector) literalRefersLocked(lit *ResultCallLiteral, refers func
 		return refers(lit.ResultRef)
 	}
 	for _, item := range lit.ListItems {
-		if rc.literalRefersLocked(item, refers) {
+		if literalRefers(item, refers) {
 			return true
 		}
 	}
 	for _, field := range lit.ObjectFields {
-		if field != nil && rc.literalRefersLocked(field.Value, refers) {
+		if field != nil && literalRefers(field.Value, refers) {
 			return true
 		}
 	}
@@ -508,7 +514,7 @@ func (rc *ReadCollector) ofPlanLocked(ref *ResultCallRef) bool {
 func (rc *ReadCollector) takesPlanLocked(req *CallRequest) bool {
 	argsOfPlan := func(args []*ResultCallArg) bool {
 		return slices.ContainsFunc(args, func(arg *ResultCallArg) bool {
-			return arg != nil && rc.literalRefersLocked(arg.Value, rc.ofPlanLocked)
+			return arg != nil && literalRefers(arg.Value, rc.ofPlanLocked)
 		})
 	}
 	return rc.ofPlanLocked(req.Receiver) ||
@@ -963,6 +969,30 @@ func readAnswerLiteral(ctx context.Context, val Typed) (*ResultCallLiteral, erro
 // maxStepsPerPlan after that is not kept either.
 const maxCollectedSteps = 8 * maxStepsPerPlan
 
+// namesRecipe is whether a call that hands a handle through took, or returned,
+// an ID that names a recipe and not a handle. The recipe of a result of the
+// commit names the commit it was made at, which a plan cannot make again, so a
+// function that holds one has no record. A call that took one has a reference
+// that names no result (ResultCallRef.Call: the ID inlines its calls).
+func namesRecipe(req *CallRequest, res AnyResult) bool {
+	namesNone := func(ref *ResultCallRef) bool { return resultCallRefID(ref) == 0 }
+	for _, args := range [][]*ResultCallArg{req.AuthoredArgs, req.Args} {
+		if slices.ContainsFunc(args, func(arg *ResultCallArg) bool {
+			return arg != nil && literalRefers(arg.Value, namesNone)
+		}) {
+			return true
+		}
+	}
+	if res != nil {
+		if id, ok := res.Unwrap().(AnyID); ok {
+			if callID, err := id.ID(); err == nil && !callID.IsHandle() {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // recordRead is what the collector keeps of a call made directly under it,
 // when it returns res, or callErr (the exit of GetOrInitCall). With pinOnly the
 // call is made by a resolver that is not cached, and is no step: it is only
@@ -989,13 +1019,27 @@ func (c *Cache) recordRead(ctx context.Context, rc *ReadCollector, req *CallRequ
 	}
 	hasEntry := shared != nil && shared.id != 0
 
+	meta := req.ReadMetadata
 	rc.mu.Lock()
 	if rc.closed || rc.pinned != "" {
 		rc.mu.Unlock()
 		return
 	}
-	readsCommit := module || rc.takesTaintedLocked(req)
-	derives := !readsCommit && !pinOnly && rc.takesPlanLocked(req)
+	takesTainted := rc.takesTaintedLocked(req)
+	// What a field declares covers a call of it that the function makes itself
+	// and that returned. It does not cover one that a resolver makes which is
+	// not cached: that call is no step, and what it reads is the reads of the
+	// call above it.
+	direct := !pinOnly && callErr == nil
+	// A call that hands a handle through, or says what the call's own key
+	// fixes, is no step, whatever it takes.
+	identity := direct && (meta.HandleIdentity || meta.CallIdentity)
+	// A field the implementation fixes is read from a handle as a value
+	// derived from it: the plan makes the call again at the other commit, and
+	// checks nothing of what it returns.
+	static := direct && meta.StaticImplementationField && !module && takesTainted
+	readsCommit := !identity && (module || meta.AmbientHandle || (takesTainted && !static))
+	derives := !identity && !readsCommit && !pinOnly && rc.takesPlanLocked(req)
 	kept := readsCommit || derives
 	var (
 		step  ReadStep
@@ -1007,14 +1051,17 @@ func (c *Cache) recordRead(ctx context.Context, rc *ReadCollector, req *CallRequ
 	rc.mu.Unlock()
 	// The commit a call that is not a module function's is made again at comes
 	// from a result it takes by a place, and a derivation takes one.
-	expressible := facts.expressible && (module || (derives && facts.placed) || (!derives && facts.tainted))
+	expressible := facts.expressible && (module || meta.AmbientHandle || (derives && facts.placed) || (!derives && facts.tainted))
 
-	marks := req.readMarks.load() | req.resolverReadMarks
 	sessionBound := req.ResultCall.SessionBound()
+	marks := req.readMarks.load() | req.resolverReadMarks
 	if hasEntry && sessionBound {
 		// What a call keyed to its session read is on its result, so that a
 		// call it answers in its session reads it too.
 		marks |= c.readMarksOf(ctx, shared)
+	}
+	if direct && meta.readsCovered() && (static || !meta.StaticImplementationField) {
+		marks &^= readMarkAmbientRevision
 	}
 
 	reason := ""
@@ -1023,6 +1070,8 @@ func (c *Cache) recordRead(ctx context.Context, rc *ReadCollector, req *CallRequ
 		reason = "a field that runs module functions in its resolver was called"
 	case marks&readMarkAmbientRevision != 0:
 		reason = "a call read the commit it runs at from outside its inputs"
+	case meta.HandleIdentity && namesRecipe(req, res):
+		reason = "a call took or returned an ID that names a recipe, and not a handle"
 	case !kept:
 	case pinOnly:
 		reason = "a call that takes the commit, or runs a module function, is made by a resolver that is not cached"
@@ -1080,7 +1129,7 @@ func (c *Cache) recordRead(ctx context.Context, rc *ReadCollector, req *CallRequ
 	}
 	stepKey := key.DigestAndClose()
 
-	handle := !derives && hasEntry && req.ReadMetadata.PassthroughHandle
+	handle := !derives && hasEntry && (req.ReadMetadata.PassthroughHandle || req.ReadMetadata.AmbientHandle)
 	var answer string
 	if !handle && !derives {
 		if answer, err = c.readAnswer(ctx, res); err != nil {

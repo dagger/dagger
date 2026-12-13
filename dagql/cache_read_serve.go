@@ -185,14 +185,14 @@ func (c *Cache) replayReadPlan(ctx context.Context, sessionID string, rc *ReadCo
 	tainted := make([]bool, len(plan.Steps))
 	answers := make([]string, 0, plan.frontier)
 	for i, step := range plan.Steps {
-		tainted[i] = step.takesTainted(tainted)
 		// A step that reads the commit from outside its inputs reads what
 		// the plan cannot have compared (MarkAmbientRevision): the plan is
-		// no answer for the call.
+		// no answer for the call. A field that says it reads the commit
+		// through its own step (readsCovered) leaves no such mark.
 		marks := &readMarks{}
 		stepCtx := withReadState(ctx, readState{marks: marks, replaying: true})
 		*stepsChecked++
-		res, err := c.replayReadStep(stepCtx, sessionID, rc.call, step, results, tainted[i])
+		res, resultTainted, err := c.replayReadStep(stepCtx, sessionID, rc.call, step, results, step.takesTainted(tainted))
 		if err == nil && marks.load() != 0 {
 			err = errors.New("the step read the commit from outside its inputs")
 		}
@@ -200,7 +200,7 @@ func (c *Cache) replayReadPlan(ctx context.Context, sessionID string, rc *ReadCo
 			slog.Debug("a read plan is not made again", "field", rc.field, "step", i, "err", err)
 			return nil, false
 		}
-		results[i] = res
+		results[i], tainted[i] = res, resultTainted
 		if !step.Frontier {
 			continue
 		}
@@ -222,38 +222,53 @@ func (c *Cache) replayReadPlan(ctx context.Context, sessionID string, rc *ReadCo
 // replayReadStep makes a step again: the call of its field on its receiver,
 // with the arguments the caller wrote, taking each result it names from the
 // place of the plan.
-func (c *Cache) replayReadStep(ctx context.Context, sessionID string, call *ReadPlanCall, step ReadStep, results []AnyResult, tainted bool) (AnyResult, error) {
+//
+// takes is whether the step takes what the commit changes. It returns whether
+// the result does: a field of a handle that the implementation fixes returns
+// one that carries nothing of it, and a field that is a handle to the commit
+// the function runs at (ReadMetadata.AmbientHandle) returns one that does.
+func (c *Cache) replayReadStep(ctx context.Context, sessionID string, call *ReadPlanCall, step ReadStep, results []AnyResult, takes bool) (AnyResult, bool, error) {
 	if step.Kind != ReadStepCall || step.Nth != 0 {
-		return nil, errors.New("not a call that can be made again")
+		return nil, false, errors.New("not a call that can be made again")
 	}
 	receiver, err := c.replayReadRef(ctx, sessionID, call, step.Receiver, results)
 	if err != nil {
-		return nil, fmt.Errorf("receiver: %w", err)
+		return nil, false, fmt.Errorf("receiver: %w", err)
 	}
 	object, ok := receiver.(AnyObjectResult)
 	if !ok {
-		return nil, fmt.Errorf("receiver is a %T, not an object", receiver)
+		return nil, false, fmt.Errorf("receiver is a %T, not an object", receiver)
 	}
 	frame := &ResultCall{Kind: ResultCallKindField, Field: step.Field, View: step.View}
 	for _, arg := range step.Args {
 		lit, err := c.replayReadArg(ctx, sessionID, call, arg.Value, results)
 		if err != nil {
-			return nil, fmt.Errorf("argument %q: %w", arg.Name, err)
+			return nil, false, fmt.Errorf("argument %q: %w", arg.Name, err)
 		}
 		frame.Args = append(frame.Args, &ResultCallArg{Name: arg.Name, Value: lit})
 	}
 	sel, err := selectorFromLoadedCall(ctx, frame, object, nil, nil)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	// Only a step that takes what the commit changes runs, unless it is a
 	// module function's call: that is answered from the cache, or by a record
 	// of its own, as any call of its kind is.
-	sel.ReadVerifyNoExec = !tainted
-	if spec, ok := object.ObjectType().FieldSpec(step.Field, step.View); ok && spec.ReadMetadata.PlanHook != nil {
-		sel.ReadVerifyNoExec = true
+	var meta ReadMetadata
+	if spec, ok := object.ObjectType().FieldSpec(step.Field, step.View); ok {
+		meta = spec.ReadMetadata
 	}
-	return object.Select(ctx, call.Server, sel)
+	takes = takes || meta.AmbientHandle
+	sel.ReadVerifyNoExec = !takes || meta.PlanHook != nil
+	if meta.readsCovered() {
+		// What the field reads of the commit from outside its inputs is what
+		// it declares, which the plan holds as its step. It leaves no mark,
+		// as the call of it that was recorded left none (recordRead covers
+		// the same fields).
+		ctx = withReadState(ctx, readState{marks: &readMarks{}, replaying: true})
+	}
+	res, err := object.Select(ctx, call.Server, sel)
+	return res, takes && !meta.StaticImplementationField, err
 }
 
 // takesTainted is whether the step takes a slot of the call or the result of
