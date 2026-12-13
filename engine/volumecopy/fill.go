@@ -65,6 +65,9 @@ type Pool struct {
 	start   time.Time
 	bufs    sync.Pool
 	scratch sync.Pool
+	// writeHook is called by a worker with the path of each file of a pack,
+	// before it writes it; a test sets it to stop a fill while it writes.
+	writeHook func(path string)
 }
 
 // NewPool returns a pool.
@@ -606,11 +609,14 @@ func (fl *fill) unpackOne(ctx context.Context, i int, refs []ref) error {
 	}
 	fl.packed.Add(pk.Size)
 	fl.raw.Add(pk.Raw)
-	return fl.write(raw, refs)
+	return fl.write(ctx, raw, refs)
 }
 
-// write writes the extents of a pack that refs name, which are in raw.
-func (fl *fill) write(raw []byte, refs []ref) error {
+// write writes the extents of a pack that refs name, which are in raw. It
+// stops before the next file once ctx has ended: a pack of a Go build cache
+// holds hundreds of files, and a stop of the engine would otherwise wait for
+// the worker to write all of them. The file it is writing is written.
+func (fl *fill) write(ctx context.Context, raw []byte, refs []ref) error {
 	dirfd, dir := -1, ""
 	defer func() {
 		if dirfd >= 0 {
@@ -618,7 +624,13 @@ func (fl *fill) write(raw []byte, refs []ref) error {
 		}
 	}()
 	for _, r := range refs {
+		if err := ctx.Err(); err != nil {
+			return context.Cause(ctx)
+		}
 		e := &fl.m.Entries[r.entry]
+		if fl.p.writeHook != nil {
+			fl.p.writeHook(e.Path)
+		}
 		x := e.Extents[r.ext]
 		data := raw[x.Off : x.Off+x.Len]
 		d, base := "", e.Path

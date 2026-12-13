@@ -686,6 +686,61 @@ func TestFillStallsAndStops(t *testing.T) {
 	})
 }
 
+// A fill that is cancelled while its workers write packs stops each worker at
+// the next file of its pack: a pack of a Go build cache holds hundreds of
+// files, and the engine's stop waits for the fills. The fixture's packs hold
+// hundreds of small files.
+func TestFillCancelledWhileItWritesStopsAtTheNextFile(t *testing.T) {
+	t.Parallel()
+	fx := newFixture(t)
+	fx.build()
+	pass()
+	res, dir := saveTree(t, fx.root, nil, nil)
+	const workers = 4
+	newPool := func() *Pool {
+		return NewPool(PoolOptions{Connections: 8, Workers: workers, Idle: 10 * time.Second})
+	}
+	fillRoot := func() string {
+		root := t.TempDir()
+		t.Cleanup(func() { makeWritable(root) })
+		return root
+	}
+
+	var all atomic.Int64
+	pool := newPool()
+	pool.writeHook = func(string) { all.Add(1) }
+	_, err := pool.Fill(context.Background(), &dirFetcher{dirs: []string{dir}}, res.Objects, fillRoot())
+	require.NoError(t, err)
+	cancelAt := int(all.Load() / 4)
+	require.Greater(t, cancelAt, 40, "the packs hold many files, so a worker has files left when the fill is cancelled")
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	// The count and the cancellation are one step: a write that counts itself
+	// after it began after the cancellation, and only a worker that had passed
+	// its check of the context can begin one.
+	var mu sync.Mutex
+	var started, afterCancel int
+	pool = newPool()
+	pool.writeHook = func(string) {
+		mu.Lock()
+		defer mu.Unlock()
+		started++
+		switch {
+		case started == cancelAt:
+			cancel()
+		case started > cancelAt:
+			afterCancel++
+		}
+	}
+	_, err = pool.Fill(ctx, &dirFetcher{dirs: []string{dir}}, res.Objects, fillRoot())
+	require.ErrorIs(t, err, context.Canceled)
+	mu.Lock()
+	defer mu.Unlock()
+	require.GreaterOrEqual(t, started, cancelAt, "the fill ended before the write it was cancelled at")
+	require.LessOrEqual(t, afterCancel, workers-1, "files were written after the cancellation")
+}
+
 // A fill is idle only while it works and makes no progress. A fill that waits
 // for the pool's connections or memory behind other fills has not stalled,
 // and a long step of finishing the files is progress.
