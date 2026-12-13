@@ -1,0 +1,91 @@
+# An entrypoint that declares a callDigest, so the engine takes the one exec
+# it marks for the module's process. Pure and Note run in a container, as a
+# module's own code does, and make their calls to the engine from there.
+# Nested is the entrypoint's own code. Each returns a value that changes
+# whenever the function runs.
+type Entrypoint implements ModuleEntrypoint {
+  # The module's files, which types and call read through currentModule.
+  pub sources(workspace: Workspace!): Directory! {
+    directory
+      .withDirectory(workspace.cwd, workspace.directory(".", exclude: ["**/.git"], gitignore: true))
+  }
+
+  pub types: [TypeDef!]! {
+    [
+      typeDef
+        .withObject("Marked")
+        .withConstructor(
+          function("", typeDef.withObject("Marked")),
+        )
+        .withFunction(
+          function("Pure", typeDef.withKind(TypeDefKind.STRING_KIND)),
+        )
+        .withFunction(
+          function("Note", typeDef.withKind(TypeDefKind.STRING_KIND)),
+        )
+        .withFunction(
+          function("Nested", typeDef.withKind(TypeDefKind.STRING_KIND)),
+        ),
+    ]
+  }
+
+  let prelude: String! = '''sh
+    random() { head -c 16 /dev/urandom | od -An -tx1 | tr -d '[:space:]'; }
+    auth="Authorization: Basic $(printf '%s:' "$DAGGER_SESSION_TOKEN" | base64)"
+    post() { wget -q -O - --header "$auth" --header 'Content-Type: application/json' --post-data "$1" "http://127.0.0.1:$DAGGER_SESSION_PORT/query"; }
+    '''
+
+  # Pure reads nothing of the commit its module is loaded from.
+  let pureBody: String! = '''sh
+    printf '"%s"' "$(random)" > /result.json
+    '''
+
+  # Note reads the first character of a file of the workspace its module is
+  # loaded from, which the commit decides.
+  let noteBody: String! = '''sh
+    body='{"query":"query($p:String!){currentWorkspace{file(path:$p){contents}}}","variables":{"p":"notes/unrelated.md"}}'
+    note=$(post "$body" | cut -d'"' -f10 | cut -c1)
+    printf '"%s:%s"' "$(random)" "$note" > /result.json
+    '''
+
+  let body(fnName: String!): String! {
+    if (fnName == "Pure") {
+      pureBody
+    } else if (fnName == "Note") {
+      noteBody
+    } else {
+      raise "unknown function: " + fnName
+    }
+  }
+
+  # Nested is the result of a function of a module the entrypoint depends on,
+  # which the entrypoint's own code calls.
+  let nested: String! {
+    "\"" + dep.pure + "\""
+  }
+
+  let run(fnName: String!, callDigest: String): String! {
+    container
+      .from("alpine:3.22@sha256:49340b346798875b5592e5d420241f2f9cfba5f47e62ebb1446a1b34734e898f")
+      .withEnvVariable("DAGGER_MODULE_CALL_DIGEST", callDigest ?? "")
+      .withExec(["sh", "-ec", prelude + "\n" + body(fnName)], experimentalPrivilegedNesting: true)
+      .file("/result.json")
+      .contents
+  }
+
+  pub call(
+    receiverType: String!,
+    receiverValue: JSON,
+    fnName: String!,
+    fnArgs: JSON!,
+    callDigest: String,
+  ): JSON! {
+    if (fnName == "") {
+      ("{}" :: JSON!)
+    } else if (fnName == "Nested") {
+      (nested :: JSON!)
+    } else {
+      (run(fnName, callDigest) :: JSON!)
+    }
+  }
+}
