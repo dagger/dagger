@@ -55,6 +55,82 @@ func (m *Probe) Stamp(ctx context.Context) (string, error) {
 	return rand.Text() + ":" + sha, nil
 }
 
+// Modules lists the modules that artifact discovery finds through the
+// workspace of its session, which the modules its client loads decide besides
+// the commit. It is not given the workspace.
+func (m *Probe) Modules(ctx context.Context) (string, error) {
+	var id string
+	q := dag.QueryBuilder().Select("currentWorkspace").Select("id").Bind(&id)
+	if err := q.Execute(ctx); err != nil {
+		return "", err
+	}
+	encoded, err := json.Marshal(id)
+	if err != nil {
+		return "", err
+	}
+	ws := &dagger.Workspace{}
+	if err := json.Unmarshal(encoded, ws); err != nil {
+		return "", err
+	}
+	mods, err := ws.Artifacts().Modules(ctx)
+	if err != nil {
+		return "", err
+	}
+	names := make([]string, 0, len(mods))
+	for _, mod := range mods {
+		name, err := mod.Name(ctx)
+		if err != nil {
+			return "", err
+		}
+		names = append(names, name)
+	}
+	return rand.Text() + ":" + strings.Join(names, ","), nil
+}
+
+// ModulesOf lists the modules that artifact discovery finds through the
+// workspace it is given, which the modules its client loads decide besides the
+// commit.
+func (m *Probe) ModulesOf(ctx context.Context, ws *dagger.Workspace) (string, error) {
+	mods, err := ws.Artifacts().Modules(ctx)
+	if err != nil {
+		return "", err
+	}
+	names := make([]string, 0, len(mods))
+	for _, mod := range mods {
+		name, err := mod.Name(ctx)
+		if err != nil {
+			return "", err
+		}
+		names = append(names, name)
+	}
+	return rand.Text() + ":" + strings.Join(names, ","), nil
+}
+
+// serveSibling serves a module of the tree of this module to the client of the
+// function, as a module's own generated client does.
+func serveSibling(ctx context.Context) error {
+	return dag.QueryBuilder().Select("serveModule").Arg("address", "../unmarked").Execute(ctx)
+}
+
+// ServeThenRead serves a module, then reads a file of the workspace of its
+// session.
+func (m *Probe) ServeThenRead(ctx context.Context) (string, error) {
+	if err := serveSibling(ctx); err != nil {
+		return "", err
+	}
+	return m.Note(ctx)
+}
+
+// ReadThenServe reads a file of the workspace of its session, then serves a
+// module.
+func (m *Probe) ReadThenServe(ctx context.Context) (string, error) {
+	note, err := m.Note(ctx)
+	if err != nil {
+		return "", err
+	}
+	return note, serveSibling(ctx)
+}
+
 // Nested is the result of a function of a module this module depends on.
 func (m *Probe) Nested(ctx context.Context) (string, error) {
 	return dag.Dep().Pure(ctx)
