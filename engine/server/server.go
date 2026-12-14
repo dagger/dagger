@@ -714,9 +714,11 @@ func (srv *Server) initLocalCacheState(ctx context.Context, cfg config.Config, o
 				// A reset can't fix this failure. Close what it opened, as
 				// the reset path does. A failure before the dagql cache
 				// opens leaves the metadata stores unchanged, so they're
-				// saved clean and the next start keeps the local cache.
-				// After it opens, its store stays marked dirty, so the next
-				// start resets as before.
+				// saved clean and the next start keeps the local cache. So
+				// does an open of the cache that is cancelled, which leaves
+				// its store as the last close left it. After it opens, its
+				// store stays marked dirty, so the next start resets as
+				// before.
 				return errors.Join(err, srv.closeLocalCacheStateForReset())
 			}
 			return nil
@@ -847,7 +849,14 @@ func (srv *Server) initLocalCacheStateOnce(ctx context.Context, cfg config.Confi
 	}
 	srv.engineCache, err = dagql.NewCache(ctx, dagqlCacheDBPath, srv.workerCache, snapshotGC, cacheOpts...)
 	if err != nil {
-		return localCacheStateResetDagqlOpenFailed, fmt.Errorf("failed to create dagql cache: %w", err)
+		resetReason := localCacheStateResetDagqlOpenFailed
+		if ctx.Err() != nil {
+			// The engine was stopped during the open, which says nothing of
+			// the stores: NewCache leaves its own as it found it, and a
+			// reset would remove them all.
+			resetReason = localCacheStateResetNone
+		}
+		return resetReason, fmt.Errorf("failed to create dagql cache: %w", err)
 	}
 	if resetReason := srv.engineCache.PersistenceResetReason(); resetReason != dagql.CachePersistenceResetNone {
 		return localCacheStateResetReason("dagql_" + string(resetReason)), nil

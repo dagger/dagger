@@ -58,7 +58,33 @@ type MutableRef interface {
 	Commit(context.Context) (ImmutableRef, error)
 	CommitWithUsage(context.Context, snapshots.Usage) (ImmutableRef, error)
 	InvalidateSize(context.Context) error
+	// StampUpper records the state of the ref's own writable directory, to
+	// compare UpperStatus against later.
+	StampUpper(context.Context) error
+	// UpperStatus reports whether anything was written to the ref since
+	// StampUpper.
+	UpperStatus(context.Context) (UpperStatus, error)
 }
+
+// UpperStatus is what UpperStatus can tell about a mutable ref's writes.
+type UpperStatus int
+
+const (
+	// UpperUnknown means it can't be told cheaply: the ref wasn't stamped, or
+	// its snapshotter has no directory of its own writes to look at.
+	UpperUnknown UpperStatus = iota
+	// UpperUntouched means nothing was written to the ref since it was
+	// stamped and the mount shows what its input shows, so it holds exactly
+	// what its parent holds.
+	UpperUntouched
+	// UpperWritten means something was written to the ref since it was
+	// stamped.
+	UpperWritten
+	// UpperRootDiffers means nothing was written to the ref since it was
+	// stamped, but the mount shows a root with other attributes than its
+	// input's, so it doesn't hold exactly what its parent holds.
+	UpperRootDiffers
+)
 
 type Mountable interface {
 	Mount(ctx context.Context, readonly bool) (MountableRef, error)
@@ -294,6 +320,8 @@ type mutableRef struct {
 	// onScratch is set when the snapshot was prepared on the empty scratch
 	// snapshot, so its mounts can use its upper directory in place.
 	onScratch bool
+	// upperStamp is the state StampUpper recorded, or nil.
+	upperStamp *upperStamp
 }
 
 // hold ref lock before calling

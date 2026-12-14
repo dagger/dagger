@@ -106,6 +106,17 @@ func aroundFuncTelemetry(
 	if dagql.IsSkipped(ctx) {
 		return hiddenCallEvidence(ctx, req)
 	}
+	if req.NoTelemetry {
+		// A cached call that shows no span of its own is still the cache's:
+		// it reports its cache decision on a span no view shows, as a hidden
+		// call does. Unlike a hidden call's, that span is a leaf: the calls
+		// under this one are made in the caller's context, so they stay
+		// where they are in the session's spans, which a span between them and
+		// the caller would move (the frontend drops the whole subtree of an
+		// internal call that didn't fail).
+		_, done := hiddenCallEvidence(ctx, req)
+		return ctx, done
+	}
 	introspection, internalRoot, receiver, returnsError := callChainInfo(ctx, req.ResultCall)
 	if introspection {
 		return dagql.WithSkip(ctx), dagql.NoopDone
