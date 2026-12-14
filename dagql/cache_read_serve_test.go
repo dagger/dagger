@@ -57,7 +57,14 @@ type serveWorld struct {
 	// was found, and statics how many times the value its implementation
 	// fixes was made.
 	currents, statics atomic.Int32
+	// workspaces is how many times the handle that is keyed to its session
+	// was made.
+	workspaces atomic.Int32
 }
+
+// hostCommit is the first number of a commit that is a host's: what is read of
+// it is live, and no plan can check it.
+const hostCommit = 100
 
 // activeCommit is the context value that says which commit the work under it
 // runs at, as the module a function is served from does (ActiveModuleCall).
@@ -211,8 +218,25 @@ func newServeWorld(t *testing.T) *serveWorld {
 	})
 	fixed.Spec.ReadMetadata.StaticImplementationField = true
 
+	// workspace is the handle to the commit the work under the context runs
+	// at that is keyed to the session, as Query.currentWorkspace is: each call
+	// makes its own. A host's is a commit no plan can check.
+	workspace := NodeFunc("workspace", func(ctx context.Context, _ ObjectResult[cacheTestQuery], _ struct{}) (Result[*cacheTestObject], error) {
+		w.workspaces.Add(1)
+		commit, ok := ctx.Value(activeCommit{}).(int)
+		if !ok {
+			return Result[*cacheTestObject]{}, fmt.Errorf("no commit is active")
+		}
+		MarkAmbientRevision(ctx)
+		if commit >= hostCommit {
+			MarkUncheckableRead(ctx)
+		}
+		return commitOf(ctx, commit)
+	}).WithInput(PerCallInput).AmbientHandle()
+
 	Fields[cacheTestQuery]{
 		current,
+		workspace,
 		NodeFunc("commit", func(ctx context.Context, _ ObjectResult[cacheTestQuery], args struct{ N Int }) (Result[*cacheTestObject], error) {
 			return commitOf(ctx, int(args.N))
 		}),
@@ -404,6 +428,60 @@ func newServeWorld(t *testing.T) *serveWorld {
 				return 0, err
 			}
 			return NewInt(run*1000 + x), nil
+		})),
+		// a function that finds the commit it runs at by the handle that is
+		// keyed to its session
+		module("viaWorkspace", NodeFunc("viaWorkspace", func(ctx context.Context, self ObjectResult[*cacheTestObject], _ tagged) (Int, error) {
+			run := int(w.fns.Add(1))
+			ctx = context.WithValue(ctx, activeCommit{}, self.Self().Value)
+			ws, err := w.srv.Root().Select(ctx, w.srv, Selector{Field: "workspace"})
+			if err != nil {
+				return 0, err
+			}
+			x, err := w.readInt(ctx, ws.(AnyObjectResult), "a")
+			if err != nil {
+				return 0, err
+			}
+			return NewInt(run*1000 + x), nil
+		})),
+		// a function that finds the commit it runs at by the handle that is
+		// keyed to its session twice, and reads through each
+		module("viaWorkspaceTwice", NodeFunc("viaWorkspaceTwice", func(ctx context.Context, self ObjectResult[*cacheTestObject], _ tagged) (Int, error) {
+			run := int(w.fns.Add(1))
+			ctx = context.WithValue(ctx, activeCommit{}, self.Self().Value)
+			sum := 0
+			for range 2 {
+				ws, err := w.srv.Root().Select(ctx, w.srv, Selector{Field: "workspace"})
+				if err != nil {
+					return 0, err
+				}
+				x, err := w.readInt(ctx, ws.(AnyObjectResult), "a")
+				if err != nil {
+					return 0, err
+				}
+				sum += x
+			}
+			return NewInt(run*1000 + sum), nil
+		})),
+		// a function that finds the commit it runs at by that handle again
+		// where the commit is another, as when a module is served between the
+		// two
+		module("viaWorkspaceChanged", NodeFunc("viaWorkspaceChanged", func(ctx context.Context, self ObjectResult[*cacheTestObject], _ tagged) (Int, error) {
+			run := int(w.fns.Add(1))
+			sum := 0
+			for i := range 2 {
+				at := context.WithValue(ctx, activeCommit{}, self.Self().Value+i*10)
+				ws, err := w.srv.Root().Select(at, w.srv, Selector{Field: "workspace"})
+				if err != nil {
+					return 0, err
+				}
+				x, err := w.readInt(at, ws.(AnyObjectResult), "a")
+				if err != nil {
+					return 0, err
+				}
+				sum += x
+			}
+			return NewInt(run*1000 + sum), nil
 		})),
 		// a function that calls a function on what the implementation fixes of
 		// the handle to its commit, and reads through the handle
@@ -1241,6 +1319,115 @@ func TestACallThatReadThroughTheHandleToItsCommitIsAnsweredWhenTheReadIsTheSame(
 
 	third, res := w.value(3, "viaCurrent", "t")
 	require.Equal(t, 2006, third)
+	require.False(t, res.HitCache())
+	require.EqualValues(t, 2, w.fns.Load())
+}
+
+// A handle to the commit that is keyed to its session, as the workspace a
+// session was given is, is a step like any other: a call of the field that
+// reads the same at another commit is answered, and the handle is made again at
+// the commit it is called at, not taken from the first.
+func TestACallThatReadThroughAHandleKeyedToItsSessionIsAnsweredWhenTheReadIsTheSame(t *testing.T) {
+	t.Parallel()
+	w := newServeWorld(t)
+	w.set(1, map[string]int{"a": 5})
+	w.set(2, map[string]int{"a": 5})
+	w.set(3, map[string]int{"a": 6})
+
+	first, _ := w.value(1, "viaWorkspace", "t")
+	require.Equal(t, 1005, first)
+	require.EqualValues(t, 1, w.workspaces.Load())
+
+	second, res := w.value(2, "viaWorkspace", "t")
+	require.Equal(t, first, second)
+	require.True(t, res.HitCache())
+	require.EqualValues(t, 1, w.fns.Load(), "the function did not run")
+	require.EqualValues(t, 2, w.workspaces.Load(), "the handle was made for the second commit, where it is active")
+
+	third, res := w.value(3, "viaWorkspace", "t")
+	require.Equal(t, 2006, third)
+	require.False(t, res.HitCache())
+	require.EqualValues(t, 2, w.fns.Load())
+}
+
+// A function that finds the commit by the handle keyed to its session more than
+// once gets a result of its own for each call, all of one class: the plan has
+// one step for the handle, which every call that takes one of them takes.
+func TestACallThatMakesAHandleKeyedToItsSessionTwiceIsAnsweredWhenTheReadIsTheSame(t *testing.T) {
+	t.Parallel()
+	w := newServeWorld(t)
+	w.set(1, map[string]int{"a": 5})
+	w.set(2, map[string]int{"a": 5})
+	w.set(3, map[string]int{"a": 6})
+
+	first, _ := w.value(1, "viaWorkspaceTwice", "t")
+	require.Equal(t, 1010, first)
+	require.EqualValues(t, 2, w.workspaces.Load(), "the function made the handle twice")
+
+	second, res := w.value(2, "viaWorkspaceTwice", "t")
+	require.Equal(t, first, second)
+	require.True(t, res.HitCache())
+	require.EqualValues(t, 1, w.fns.Load(), "the function did not run")
+
+	third, res := w.value(3, "viaWorkspaceTwice", "t")
+	require.Equal(t, 2012, third)
+	require.False(t, res.HitCache())
+	require.EqualValues(t, 2, w.fns.Load())
+}
+
+// Two calls of the handle that return the commit of another class, as they do
+// when the modules a session serves changed between them, are not one place in
+// a plan: the function has no record.
+func TestACallThatMakesAHandleKeyedToItsSessionTwiceOfAnotherClassIsNotAnswered(t *testing.T) {
+	t.Parallel()
+	w := newServeWorld(t)
+	for _, n := range []int{1, 2, 11, 12} {
+		w.set(n, map[string]int{"a": 5})
+	}
+
+	first, _ := w.value(1, "viaWorkspaceChanged", "t")
+	require.Equal(t, 1010, first)
+	second, res := w.value(2, "viaWorkspaceChanged", "t")
+	require.Equal(t, 2010, second, "the function ran at the other commit, which no record of the first answers")
+	require.False(t, res.HitCache())
+	require.EqualValues(t, 2, w.fns.Load())
+}
+
+// A handle that is a host's reads what no plan made again at another commit can
+// check: the function has no record, whatever the field declares of the commit.
+func TestACallThatReadThroughAHandleOfAHostIsNotAnsweredAtAnotherCommit(t *testing.T) {
+	t.Parallel()
+	w := newServeWorld(t)
+	w.set(hostCommit, map[string]int{"a": 5})
+	w.set(hostCommit+1, map[string]int{"a": 5})
+
+	first, _ := w.value(hostCommit, "viaWorkspace", "t")
+	require.Equal(t, 1005, first)
+	second, res := w.value(hostCommit+1, "viaWorkspace", "t")
+	require.Equal(t, 2005, second, "the function ran at the other commit, which no record of the first answers")
+	require.False(t, res.HitCache())
+	require.EqualValues(t, 2, w.fns.Load())
+
+	// a call at the commit it ran at is still a hit, as for any function
+	again, res := w.value(hostCommit, "viaWorkspace", "t")
+	require.Equal(t, first, again)
+	require.True(t, res.HitCache())
+	require.EqualValues(t, 2, w.fns.Load())
+}
+
+// A record made at a commit that is held by its content is not an answer for a
+// call whose handle is a host's: the plan makes the handle again in the session
+// of the call, finds what no plan can check, and the function runs.
+func TestACallThatReadThroughAHandleOfAHostIsNotAnsweredByTheRecordOfAnotherCommit(t *testing.T) {
+	t.Parallel()
+	w := newServeWorld(t)
+	w.set(1, map[string]int{"a": 5})
+	w.set(hostCommit, map[string]int{"a": 5})
+
+	first, _ := w.value(1, "viaWorkspace", "t")
+	require.Equal(t, 1005, first)
+	second, res := w.value(hostCommit, "viaWorkspace", "t")
+	require.Equal(t, 2005, second, "the function ran at the host's commit, which the record of the first cannot answer")
 	require.False(t, res.HitCache())
 	require.EqualValues(t, 2, w.fns.Load())
 }
