@@ -720,14 +720,12 @@ func (ModuleSuite) TestFunctionCacheExpiry(ctx context.Context, t *testctx.T) {
 			return cfg
 		}),
 	))
-	tunnel, err := core.NewQuery(c).Host().Tunnel(devEngine).Start(ctx)
+	tunnel, endpoint, err := startTunnelURL(ctx, core.NewQuery(c), devEngine, 0, "tcp")
 	require.NoError(t, err)
 	t.Cleanup(func() {
-		_, _ = tunnel.Stop(context.Background())
+		_ = tunnel.Stop(context.Background())
 		_, _ = devEngine.Stop(context.Background())
 	})
-	endpoint, err := tunnel.Endpoint(ctx, core.ServiceEndpointOpts{Scheme: "tcp"})
-	require.NoError(t, err)
 
 	type expiry struct{ result, edge int64 }
 	// callValue serves the Dang module name, with source, in a session of its

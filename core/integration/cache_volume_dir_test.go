@@ -65,7 +65,7 @@ func withEngineConfig(ctx context.Context, t *testctx.T, edit func(cfg map[strin
 
 type cacheVolumeDirEngine struct {
 	upstream *core.Service
-	tunnel   *core.Service
+	tunnel   *core.HostTunnel
 	client   *dagger.Client
 }
 
@@ -74,9 +74,7 @@ type cacheVolumeDirEngine struct {
 func startCacheVolumeDirEngine(ctx context.Context, t *testctx.T, c *dagger.Client, opts ...func(*core.Container) *core.Container) *cacheVolumeDirEngine {
 	t.Helper()
 	upstream := devEngineContainerAsService(devEngineContainer(c, opts...))
-	tunnel, err := core.NewQuery(c).Host().Tunnel(upstream).Start(ctx)
-	require.NoError(t, err)
-	endpoint, err := tunnel.Endpoint(ctx, core.ServiceEndpointOpts{Scheme: "tcp"})
+	tunnel, endpoint, err := startTunnelURL(ctx, core.NewQuery(c), upstream, 0, "tcp")
 	require.NoError(t, err)
 	client, err := dagger.Connect(ctx,
 		dagger.WithRunnerHost(endpoint),
@@ -91,7 +89,7 @@ func (e *cacheVolumeDirEngine) stop(ctx context.Context, t *testctx.T) {
 	require.NoError(t, e.client.Close())
 	_, err := e.upstream.Stop(ctx)
 	require.NoError(t, err)
-	_, err = e.tunnel.Stop(ctx, core.ServiceStopOpts{Kill: true})
+	err = e.tunnel.Stop(ctx)
 	require.NoError(t, err)
 }
 

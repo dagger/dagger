@@ -652,16 +652,14 @@ func (AgentRestoreSuite) TestRestoreNotificationGraph(ctx context.Context, t *te
 // startArchiveEngine starts ctr as a dev engine service tunneled to the host and
 // returns the service, its tunnel and the tunnel's tcp endpoint. Both are
 // killed on cleanup; the archive tests restart the engine over its state volume.
-func startArchiveEngine(ctx context.Context, t *testctx.T, host *dagger.Client, ctr *core.Container) (*core.Service, *core.Service, string) {
+func startArchiveEngine(ctx context.Context, t *testctx.T, host *dagger.Client, ctr *core.Container) (*core.Service, *core.HostTunnel, string) {
 	t.Helper()
 	service, err := devEngineContainerAsService(ctr).Start(ctx)
 	require.NoError(t, err)
 	t.Cleanup(func() { _, _ = service.Stop(context.WithoutCancel(ctx), core.ServiceStopOpts{Kill: true}) })
-	tunnel, err := core.NewQuery(host).Host().Tunnel(service).Start(ctx)
+	tunnel, endpoint, err := startTunnelURL(ctx, core.NewQuery(host), service, 0, "tcp")
 	require.NoError(t, err)
-	t.Cleanup(func() { _, _ = tunnel.Stop(context.WithoutCancel(ctx)) })
-	endpoint, err := tunnel.Endpoint(ctx, core.ServiceEndpointOpts{Scheme: "tcp"})
-	require.NoError(t, err)
+	t.Cleanup(func() { _ = tunnel.Stop(context.WithoutCancel(ctx)) })
 	return service, tunnel, endpoint
 }
 
@@ -705,7 +703,7 @@ func (AgentRestoreSuite) TestArchiveSurvivesEngineRestart(ctx context.Context, t
 	traceID := node.Control.Trace
 	require.NoError(t, source.Close(), "graceful close must finish durable finalization")
 	sourceSpan.End()
-	_, err = tunnel.Stop(ctx)
+	err = tunnel.Stop(ctx)
 	require.NoError(t, err)
 	_, err = first.Stop(ctx)
 	require.NoError(t, err)
@@ -776,7 +774,7 @@ func (AgentRestoreSuite) TestArchiveUnsealedAfterEngineCrash(ctx context.Context
 	// session is still open, so finalization never runs.
 	_, err = first.Stop(ctx, core.ServiceStopOpts{Kill: true})
 	require.NoError(t, err)
-	_, _ = tunnel.Stop(ctx)
+	_ = tunnel.Stop(ctx)
 	_ = source.Close()
 	sourceSpan.End()
 

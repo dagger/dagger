@@ -705,7 +705,7 @@ func (GoSuite) TestGoProxyDefault(ctx context.Context, t *testctx.T) {
 		devEngine := devEngineContainerAsService(devEngineContainer(c, func(ctr *core.Container) *core.Container {
 			return ctr.WithEnvVariable("_DAGGER_ENGINE_SYSTEMENV_GOPROXY", engineSetting)
 		}))
-		endpoint, err := devEngine.Endpoint(ctx, core.ServiceEndpointOpts{Port: 1234, Scheme: "tcp"})
+		endpoint, err := serviceEndpointURL(ctx, devEngine, 1234, "tcp")
 		require.NoError(t, err)
 		out, err := moduleFixture(t, c, "go/goproxy").
 			WithServiceBinding("dev-engine", devEngine).
@@ -762,14 +762,12 @@ func (GoSuite) TestBuiltinSDKFromImageEntries(ctx context.Context, t *testctx.T)
 		return ctr.WithMountedCache("/log", logs).
 			WithEntrypoint([]string{"sh", "-c", `exec /usr/local/bin/dagger-entrypoint.sh "$@" 2>>/log/engine.log`, "dagger-engine"})
 	}))
-	tunnel, err := core.NewQuery(outer).Host().Tunnel(engine).Start(ctx)
+	tunnel, endpoint, err := startTunnelURL(ctx, core.NewQuery(outer), engine, 0, "tcp")
 	require.NoError(t, err)
 	t.Cleanup(func() {
-		_, _ = tunnel.Stop(ctx, core.ServiceStopOpts{Kill: true})
+		_ = tunnel.Stop(ctx)
 		_, _ = engine.Stop(ctx)
 	})
-	endpoint, err := tunnel.Endpoint(ctx, core.ServiceEndpointOpts{Scheme: "tcp"})
-	require.NoError(t, err)
 
 	dir := t.TempDir()
 	require.NoError(t, os.WriteFile(filepath.Join(dir, "dagger.json"), []byte(`{"name":"probe","engineVersion":"latest","sdk":{"source":"go"}}`), 0o644))

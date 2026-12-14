@@ -36,12 +36,9 @@ func (ContainerSuite) TestFromTagCachesManifestMetadataAcrossSessions(ctx contex
 		}),
 	)
 
-	engineSvc, err := core.NewQuery(c).Host().Tunnel(devEngineContainerAsService(devEngine)).Start(ctx)
+	engineSvc, endpoint, err := startTunnelURL(ctx, core.NewQuery(c), devEngineContainerAsService(devEngine), 0, "tcp")
 	require.NoError(t, err)
-	t.Cleanup(func() { _, _ = engineSvc.Stop(ctx) })
-
-	endpoint, err := engineSvc.Endpoint(ctx, core.ServiceEndpointOpts{Scheme: "tcp"})
-	require.NoError(t, err)
+	t.Cleanup(func() { _ = engineSvc.Stop(ctx) })
 
 	resetCountingOCIRegistry(ctx, t, c, registrySvc)
 
