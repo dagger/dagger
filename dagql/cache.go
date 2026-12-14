@@ -8717,8 +8717,9 @@ func (c *Cache) initCompletedResult(ctx context.Context, resolver TypeResolver, 
 	)
 	if req.inlineField && !resWasCacheBacked {
 		// Inline data must not become a reusable answer when its owner
-		// was published already expired.
-		if receiver := c.resultsByID[sharedResultID(req.Receiver.ResultID)]; receiver != nil {
+		// was published already expired. Leave live receivers' TTLs alone:
+		// an inline item can still be read by recipe after the parent expires.
+		if receiver := c.resultsByID[sharedResultID(req.Receiver.ResultID)]; c.resultExpiredAtLocked(receiver, now.Unix()) {
 			oc.res.expiresAtUnix = mergeSharedResultExpiryUnix(oc.res.expiresAtUnix, receiver.expiresAtUnix)
 		}
 	}

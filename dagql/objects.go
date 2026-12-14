@@ -9,6 +9,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"time"
 	"weak"
 
 	"github.com/iancoleman/strcase"
@@ -747,6 +748,20 @@ func (r ObjectResult[T]) preselect(ctx context.Context, srv *Server, sel Selecto
 	} else {
 		req.ConcurrencyKey = clientMD.SessionID
 	}
+	if field.Spec.StoredOnReceiver && receiverRef != nil && receiverRef.ResultID != 0 {
+		cache, err := EngineCache(ctx)
+		if err != nil {
+			return r, nil, err
+		}
+		read := cache.readLockGraphGathered(ctx, workPublication)
+		req.inlineField = cache.resultExpiredAtLocked(r.cacheSharedResult(), time.Now().Unix())
+		read.Unlock()
+		if req.inlineField {
+			// A concurrent selection on another publication of the same
+			// expired recipe must not supply this receiver's data either.
+			req.ConcurrencyKey = ""
+		}
+	}
 	// The hook can replace arguments in place, so record the scoped
 	// selector arguments before it runs.
 	var scoped map[string]*ResultCallArg
@@ -1090,6 +1105,10 @@ type FieldSpec struct {
 	// ViewFilter is filter that specifies under which views this field is
 	// accessible. If not view is present, the default is the "global" view.
 	ViewFilter ViewFilter
+
+	// StoredOnReceiver marks fields that read the receiver's stored data.
+	// Even when the receiver is expired, they must see that exact value.
+	StoredOnReceiver bool
 
 	// If set, the result of this field will never be cached and not have concurrent equal
 	// calls deduped. The string value is a reason why the field should not be cached.

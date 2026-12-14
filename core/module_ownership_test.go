@@ -291,7 +291,7 @@ func (f *moduleOwnershipTest) batchType(ctx context.Context) *ModuleObject {
 	def := NewObjectTypeDef("Batch", "", nil)
 	def.Fields = append(def.Fields, newTypeDefDetachedResult(t, f.dag, "field", NewFieldTypeDef("items", items, "", nil)))
 	shape := &ModuleObject{Module: mod, TypeDef: def}
-	f.dag.InstallObject(dagql.NewClass(f.dag, dagql.ClassOpts[*ModuleObject]{Typed: shape}))
+	require.NoError(t, shape.Install(ctx, f.dag))
 	return shape
 }
 
@@ -338,8 +338,43 @@ func TestModuleObjectInlineListSameRecipe(t *testing.T) {
 			}}, f.dag, frame)
 		})
 		require.NoError(t, err)
-		require.Equal(t, []any{map[string]any{"message": session}}, published.Unwrap().(*ModuleObject).Fields["items"])
+		batch := published.(dagql.ObjectResult[*ModuleObject])
+		require.Equal(t, []any{map[string]any{"message": session}}, batch.Self().Fields["items"])
+
+		viewed, err := (&ArtifactView{}).Apply(ctx, f.dag, batch)
+		require.NoError(t, err)
+		fields, err := moduleFunctionReceiverFields(ctx, &CallOpts{ParentTyped: viewed})
+		require.NoError(t, err)
+		require.Equal(t, batch.Self().Fields, fields)
+
+		var item dagql.ObjectResult[*ModuleObject]
+		require.NoError(t, f.dag.Select(ctx, batch, &item, dagql.Selector{Field: "items", Nth: 1}))
+		require.Equal(t, session, item.Self().Fields["message"])
 	}
+}
+
+// An ordinary, still-live TTL must not shorten an inline item's lifetime.
+// Its recipe may still be read after the parent expires.
+func TestModuleObjectInlineListLiveTTL(t *testing.T) {
+	t.Parallel()
+	f := newModuleOwnershipTest(t)
+	ctx := f.session("producer")
+	obj := f.batchType(ctx)
+	obj.Fields = map[string]any{"items": []any{map[string]any{"message": "one"}}}
+	frame := moduleObjectTestSyntheticCall("batch", obj)
+	_, err := f.cache.GetOrInitCall(ctx, "producer", f.dag, &dagql.CallRequest{ResultCall: frame, TTL: 3600}, func(ctx context.Context) (dagql.AnyResult, error) {
+		return dagql.NewObjectResultForCall(obj, f.dag, frame)
+	})
+	require.NoError(t, err)
+
+	item := dagql.ChildFieldCall(frame, "items", obj.TypeDef.Fields[0].Self().TypeDef.Self().ToType())
+	item.Nth, item.Type = 1, item.Type.Elem
+	ctx, scopes := dagql.WithCallScopes(ctx)
+	_, err = f.cache.GetOrInitCall(ctx, "producer", f.dag, &dagql.CallRequest{ResultCall: item}, func(context.Context) (dagql.AnyResult, error) {
+		return nil, fmt.Errorf("item was not attached")
+	})
+	require.NoError(t, err)
+	require.Zero(t, scopes.ExpiresAtUnix())
 }
 
 // Defer binding a resource so the publishing receiver is not a lookup

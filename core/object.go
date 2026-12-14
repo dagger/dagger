@@ -1840,6 +1840,7 @@ func objField(mod dagql.ObjectResult[*Module], field *FieldTypeDef) (dagql.Field
 		ModuleProvider:   moduleProvider,
 		DeprecatedReason: field.Deprecated,
 		Trivial:          true,
+		StoredOnReceiver: true,
 	}
 	spec.Directives = append(spec.Directives, &ast.Directive{
 		Name: trivialFieldDirectiveName,
