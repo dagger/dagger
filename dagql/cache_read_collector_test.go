@@ -44,7 +44,11 @@ type readHook struct {
 	// prepareWith is prepare for a hook that makes calls as it plans.
 	prepareWith func(context.Context, *CallRequest) (*ReadPlanCall, error)
 	returned    func(AnyResult, func(AnyResult) bool) (bool, error)
-	prepared    atomic.Int32
+	// returnedWith is returned for a hook that rebuilds the value, and rebind
+	// is what it makes it with.
+	returnedWith func(AnyResult, func(AnyResult) bool, func(AnyResult) (ReadStepRef, bool)) (ReadReturn, error)
+	rebind       func(*ReadPlanCall, ReadReturn, AnyResult, func(ReadStepRef) (AnyResult, error)) (AnyResult, error)
+	prepared     atomic.Int32
 }
 
 func newReadHook(base string, slots ...AnyResult) *readHook {
@@ -62,11 +66,22 @@ func (h *readHook) Prepare(ctx context.Context, req *CallRequest) (*ReadPlanCall
 	return &ReadPlanCall{BaseSelfDigest: h.base, Slots: h.slots, NonRevInputs: h.nonRev}, nil
 }
 
-func (h *readHook) Returned(_ context.Context, res AnyResult, holdsCommit func(AnyResult) bool) (bool, error) {
-	if h.returned != nil {
-		return h.returned(res, holdsCommit)
+func (h *readHook) Returned(_ context.Context, res AnyResult, holdsCommit func(AnyResult) bool, place func(AnyResult) (ReadStepRef, bool)) (ReadReturn, error) {
+	if h.returnedWith != nil {
+		return h.returnedWith(res, holdsCommit, place)
 	}
-	return true, nil
+	if h.returned != nil {
+		reusable, err := h.returned(res, holdsCommit)
+		return ReadReturn{Reusable: reusable}, err
+	}
+	return ReadReturn{Reusable: true}, nil
+}
+
+func (h *readHook) Rebind(_ context.Context, call *ReadPlanCall, ret ReadReturn, target AnyResult, at func(ReadStepRef) (AnyResult, error)) (AnyResult, error) {
+	if h.rebind == nil {
+		return nil, errors.New("the hook rebuilds nothing")
+	}
+	return h.rebind(call, ret, target, at)
 }
 
 func strArg(name, value string) *ResultCallArg {
@@ -881,6 +896,16 @@ func TestWhatCannotBeMadeAgainLeavesNoRecord(t *testing.T) {
 			},
 		},
 		{
+			name: "an explicit constructor that is keyed to its session",
+			code: ReadUnrecordedNotCachedUnderOwnKey,
+			call: "ctor",
+			body: func(h *collectorTest, ctx context.Context, ws, other AnyResult) {
+				req := sessionKeyed(h.ambientHandle(ctx, "ctor", true))
+				req.ReadMetadata.PlanHook = newReadHook("ctor")
+				h.callWith2(ctx, req)
+			},
+		},
+		{
 			name: "a call that takes the commit and fails",
 			code: ReadUnrecordedCallFailed,
 			call: "fails",
@@ -1080,6 +1105,17 @@ func TestWhatCannotBeMadeAgainLeavesNoRecord(t *testing.T) {
 			body: func(h *collectorTest, ctx context.Context, ws, other AnyResult) {},
 			hook: func(hook *readHook) {
 				hook.returned = func(AnyResult, func(AnyResult) bool) (bool, error) { return false, nil }
+			},
+		},
+		{
+			name: "a hook that names a step the plan does not have",
+			code: ReadUnrecordedHookCannotReturn,
+			call: "",
+			body: func(h *collectorTest, ctx context.Context, ws, other AnyResult) {},
+			hook: func(hook *readHook) {
+				hook.returnedWith = func(AnyResult, func(AnyResult) bool, func(AnyResult) (ReadStepRef, bool)) (ReadReturn, error) {
+					return ReadReturn{Reusable: true, Rebind: true, Refs: []ReadStepRef{{Kind: ReadRefStep, Index: 40}}, Binding: []byte("x")}, nil
+				}
 			},
 		},
 		{
@@ -1927,6 +1963,29 @@ func TestAHandleToTheCommitTheFunctionRunsAtIsAHandleStep(t *testing.T) {
 		return nil
 	})
 	require.Empty(t, h.onlyPlan(unused).Steps)
+}
+
+// A call of a module function that is a handle to the commit is a step whether
+// or not a later step takes its result: the function can fail at the commit a
+// plan is made again for, and a call answered by the plan must not. A handle
+// of any other field that nothing takes is no step.
+func TestAModuleFunctionThatIsAHandleIsAStepWhetherOrNotItsResultIsTaken(t *testing.T) {
+	t.Parallel()
+	h := newCollectorTest(t)
+	ws := h.published("ws", 1)
+
+	hook := newReadHook("fn", ws)
+	h.function(hook, "fn", func(ctx context.Context) AnyResult {
+		req := h.ambientHandle(ctx, "ctor", true)
+		req.ReadMetadata.PlanHook = newReadHook("ctor")
+		h.callWith2(ctx, req)
+		return nil
+	})
+	plan := h.onlyPlan(hook)
+	require.Len(t, plan.Steps, 1)
+	require.Equal(t, "ctor", plan.Steps[0].Field)
+	require.False(t, plan.Steps[0].Frontier, "a handle has no answer")
+	require.Equal(t, ReadStepRef{Kind: ReadRefRoot}, plan.Steps[0].Receiver)
 }
 
 // callWith2 is a call of an object, whose resolver returns an object that

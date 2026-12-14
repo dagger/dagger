@@ -2,6 +2,7 @@ package dagql
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync"
 	"sync/atomic"
@@ -142,8 +143,12 @@ func (h *serveHook) Prepare(ctx context.Context, req *CallRequest) (*ReadPlanCal
 	return call, nil
 }
 
-func (h *serveHook) Returned(context.Context, AnyResult, func(AnyResult) bool) (bool, error) {
-	return true, nil
+func (h *serveHook) Returned(context.Context, AnyResult, func(AnyResult) bool, func(AnyResult) (ReadStepRef, bool)) (ReadReturn, error) {
+	return ReadReturn{Reusable: true}, nil
+}
+
+func (h *serveHook) Rebind(context.Context, *ReadPlanCall, ReadReturn, AnyResult, func(ReadStepRef) (AnyResult, error)) (AnyResult, error) {
+	return nil, errors.New("the hook rebuilds nothing")
 }
 
 func newServeWorld(t *testing.T) *serveWorld {
