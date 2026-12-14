@@ -198,6 +198,11 @@ type DB struct {
 	// (telemetryattrs.UIPartialAttr) sets it.
 	PartialTrace bool
 
+	// KeepRunningSpans disables the root-end cancellation sweep for readers
+	// that manage completion themselves. A scoped inspection can combine
+	// several traces and receive updates long after one of their roots ends.
+	KeepRunningSpans bool
+
 	Epoch, End time.Time
 
 	Spans    *OrderedSet[SpanID, *Span]
@@ -1745,7 +1750,7 @@ func (db *DB) integrateSpan(span *Span) { //nolint: gocyclo
 			db.PrimarySpan = span.ID
 		}
 
-		if span == db.RootSpan && !span.IsRunning() {
+		if !db.KeepRunningSpans && span == db.RootSpan && !span.IsRunning() {
 			// If the root span is completed, we should mark any still-running spans
 			// as canceled.
 			for _, span := range db.Spans.Order {
@@ -1758,7 +1763,7 @@ func (db *DB) integrateSpan(span *Span) { //nolint: gocyclo
 				}
 			}
 		}
-	} else if db.RootSpan != nil && !db.RootSpan.IsRunning() && span.IsRunning() {
+	} else if !db.KeepRunningSpans && db.RootSpan != nil && !db.RootSpan.IsRunning() && span.IsRunning() {
 		// Same as above (cancel running spans when root ends), but handled for
 		// incoming span updates too.
 		span.Canceled = true
