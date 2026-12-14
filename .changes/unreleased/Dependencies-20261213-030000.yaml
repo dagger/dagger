@@ -1,5 +1,11 @@
 kind: Dependencies
-body: 'Bump catwalk to v3.7.10, whose model catalog adds `gpt-6.3-astra` (context window, output cap, pricing and reasoning levels). Models the new catalog drops keep their previous metadata in Dagger: Claude Sonnet 4.5, Gemini 4 Argon, and Copilot''s `claude-opus-4.8-fast` and `eagle-bald`. Models OpenRouter''s catalog drops (such as `google/gemini-2.5-pro`, `openai/o3` and `openai/gpt-5-pro`) are now uncatalogued: no context window or output cap, and a reported cost of $0.'
+body: >-
+  Bump catwalk to v3.7.10 to add `gpt-6.3-astra` to the OpenAI and Codex model
+  catalogs. Models removed upstream, including Anthropic's Claude Sonnet 4.5,
+  Google's Gemini 4 Argon, Copilot's `claude-opus-4.8-fast` and `eagle-bald`,
+  and OpenRouter's `google/gemini-2.5-pro`, `openai/o3` and `openai/gpt-5-pro`,
+  no longer appear in the model picker. If configured manually, they use
+  Dagger's unknown-model defaults and report $0 in estimated costs.
 time: 2026-12-13T03:00:00Z
 custom:
   Author: vito

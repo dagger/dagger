@@ -202,13 +202,6 @@ func TestAnthropicReasoningByModel(t *testing.T) {
 		assert.False(t, resubmittedThinking(t, request), "thinking is off, so prior thinking must be dropped")
 	})
 
-	t.Run("retained Sonnet 4.5 keeps budget thinking", func(t *testing.T) {
-		request := anthropicReasoningRequest(t, "claude-sonnet-4-5", "high", 0)
-		assert.NotContains(t, request, "output_config")
-		assert.JSONEq(t, `{"type":"enabled","budget_tokens":16384}`, string(request["thinking"]))
-		assert.JSONEq(t, `64000`, string(request["max_tokens"]))
-	})
-
 	t.Run("none disables reasoning", func(t *testing.T) {
 		request := anthropicReasoningRequest(t, small, "none", 0)
 		assert.NotContains(t, request, "output_config")

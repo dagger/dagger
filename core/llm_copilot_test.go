@@ -243,8 +243,6 @@ func TestCopilotResponsesModels(t *testing.T) {
 		"grok-4.5": true, "mai-code-1": true,
 		// Explicit metadata takes precedence over the name heuristic.
 		"albatross": true, "gpt-6-luna-decisions": false,
-		// Dropped by catwalk, but retained with its metadata.
-		"eagle-bald": true,
 		// Uncatalogued models retain the forward-compatible fallback.
 		"gpt-99-future": true, "unknown-model": false,
 	} {
@@ -270,7 +268,8 @@ func TestCopilotContextWindow(t *testing.T) {
 	require.True(t, ok)
 	assert.Equal(t, m.ContextWindow, known.ContextWindow)
 	assert.NotZero(t, known.ContextWindow)
-	unknown, err := r.Route("claude-sonnet-4-5", "github-copilot")
+	// Anthropic's spelling must not borrow a context window for Copilot.
+	unknown, err := r.Route("claude-sonnet-4-6", "github-copilot")
 	require.NoError(t, err)
 	assert.Zero(t, unknown.ContextWindow)
 }
