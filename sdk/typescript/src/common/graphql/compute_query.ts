@@ -1,6 +1,7 @@
 /* eslint-disable @typescript-eslint/no-explicit-any */
 import { ClientError, gql, GraphQLClient } from "graphql-request"
 
+import { resolveListener } from "../../../packages/core/listener.js"
 import {
   GraphQLRequestError,
   TooManyNestedObjectsError,
@@ -133,6 +134,8 @@ async function computeNestedQuery(
   // arrays so the caller's File-typed fields are not replaced with strings.
   for (const q of query) {
     if (q.args) {
+      const pending = resolveListener(q.args)
+      if (pending) await pending
       await Promise.all(
         Object.entries(q.args).map(async ([key, value]) => {
           if (key !== "__metadata") {

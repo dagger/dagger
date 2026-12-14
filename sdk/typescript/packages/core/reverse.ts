@@ -116,7 +116,7 @@ async function open(session: Session, service: grpc.ServiceDefinition) {
     const server = new grpc.Server()
     server.addService(service, {
       Connect(call: Call) {
-        const key = call.metadata.get("dagger-socket-id")[0]
+        const key = call.metadata.get("dagger-socket-listener-id")[0]
         const handler = typeof key === "string" && handlers.get(key)
         if (!handler) {
           call.emit("error", {
@@ -215,7 +215,7 @@ export async function listen(
       resolve()
     })
   })
-  call.write({ socket_id: id, server_id: server.serverID })
+  call.write({ listener_id: id, server_id: server.serverID })
   await confirmed
   return async () => {
     if (!call.writableEnded) call.end()

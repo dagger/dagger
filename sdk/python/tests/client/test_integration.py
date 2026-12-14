@@ -305,18 +305,24 @@ async def test_socket_listen(alpine_image: str):
             assert b"".join([data async for data in conn]) == b"reply"
 
     with anyio.fail_after(45):
-        socket_id = await dag.native_socket().id()
+        web = dag.socket_listener()
+        other = dag.socket_listener()
+        sock = web.socket()
+        before = await sock.id()
+        listener_id = await web.id()
+        assert before != listener_id
+        assert listener_id != await other.id()
         async with (
-            await socket.listen(socket_id) as first,
-            await socket.listen(dag.native_socket()) as second,
+            await socket.listen(web) as first,
+            await socket.listen(other) as second,
             anyio.create_task_group() as group,
         ):
             group.start_soon(serve_http, first)
             group.start_soon(reply, second)
             svc = dag.service().with_endpoint(
-                "http", first.socket.as_service_endpoint().with_tcp_port(8000)
+                "http", web.socket().as_service_endpoint().with_tcp_port(8000)
             )
-            async with await socket.dial(second.socket) as client:
+            async with await socket.dial(other.socket()) as client:
                 assert b"".join([data async for data in client]) == b"ready"
                 await client.send(b"reply")
                 await client.send_eof()
@@ -329,13 +335,9 @@ async def test_socket_listen(alpine_image: str):
             )
             assert out == "hello"
         with pytest.raises(socket.SocketError, match="no server"):
-            await socket.dial(first.socket)
-        async with await socket.listen(socket_id) as replacement:
-            assert await replacement.socket.id() == socket_id
-        with pytest.raises(socket.SocketError, match="only a native socket"):
-            await socket.listen(
-                dag.container()
-                .from_(alpine_image)
-                .as_stdio_server(args=["cat"])
-                .socket()
-            )
+            await socket.dial(sock)
+        async with await socket.listen(web):
+            assert await web.id() == listener_id
+            assert await web.socket().id() == before
+        with pytest.raises(TypeError, match="Expected a SocketListener"):
+            await socket.listen(sock)  # type: ignore[arg-type]

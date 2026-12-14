@@ -6,6 +6,22 @@ pub description = "Toolchain to develop the Dagger Go SDK"
 
 let goSdkCodegenImage = "golang:1.26.1-alpine"
 
+# Match the embedded Go generator until dagger/go-sdk can pin the listener
+# allocation itself. Apply the same change to release comparisons and to
+# ordinary generation. Older schemas have no listener.
+let coreBindings(ctr: Container!, schema: File!): Directory! {
+  let sdk = coreCodegen.core(ctr, schema)
+  let file = sdk.file("core/core.gen.go")
+  if (file.contents.contains("q := r.query.Select(\"socketListener\")")) {
+    sdk.withFile("core/core.gen.go", file.withReplaced(
+      "q := r.query.Select(\"socketListener\")",
+      "q := selectNode(r.query.Root(), &SocketListener{query: r.query.Select(\"socketListener\")}, \"SocketListener\")",
+    ))
+  } else {
+    sdk
+  }
+}
+
 # Go builds use every CPU by default; bound them so that generation and its
 # comparison stay light beside other work on a shared engine.
 let goBuildJobs = "2"
@@ -338,11 +354,11 @@ type GoClientDev {
       .withMountedDirectory("/capture", schemaCapture)
       .withMountedDirectory("/candidate", candidate.directory(sourcePath))
       .withMountedDirectory("/embedded", embedded)
-      .withMountedDirectory("/external", coreCodegen.core(external, schemaCapture.file("schema.json")))
+      .withMountedDirectory("/external", coreBindings(external, schemaCapture.file("schema.json")))
       .withMountedDirectory(
         "/external-rerun",
         # a distinct exec, so the rerun does not hit the first run's cache
-        coreCodegen.core(external.withEnvVariable("CODEGEN_RUN", "2"), schemaCapture.file("schema.json")),
+        coreBindings(external.withEnvVariable("CODEGEN_RUN", "2"), schemaCapture.file("schema.json")),
       )
       .withEnvVariable("CANDIDATE_REF", sourceTag)
       .withEnvVariable("CANDIDATE_COMMIT", commit)
@@ -466,7 +482,7 @@ type EngineChecks {
       .withDirectory("/src", src)
       .withWorkdir("/src/" + goSdk.sourcePath)
     src
-      .withDirectory(goSdk.sourcePath, coreCodegen.core(ctr, apiSchema.introspectionJson))
+      .withDirectory(goSdk.sourcePath, coreBindings(ctr, apiSchema.introspectionJson))
       .changes(src)
   }
 }

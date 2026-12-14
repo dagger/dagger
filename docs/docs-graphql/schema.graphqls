@@ -6866,9 +6866,9 @@ type Query implements Node {
   defaultPlatform: Platform!
 
   """
-  A new socket served by the calling client. Each call creates a different socket.
+  Create a new socket listener. The SDK registers a server for its ID separately.
   """
-  nativeSocket: Socket!
+  socketListener: SocketListener! @reevaluate
 
   """A service with no endpoints. Add endpoints with Service.withEndpoint."""
   service: Service!
@@ -7396,6 +7396,19 @@ type Socket implements Node {
   An endpoint that connects to this socket. Add it to a service with Service.withEndpoint.
   """
   asServiceEndpoint: ServiceEndpoint!
+}
+
+"""
+The right to serve a socket in this session. Share its socket with clients.
+"""
+type SocketListener implements Node {
+  """A unique identifier for this SocketListener."""
+  id: ID!
+
+  """
+  The socket that clients can connect to. It does not grant the right to serve.
+  """
+  socket: Socket!
 }
 
 """Source location information."""

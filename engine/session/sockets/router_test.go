@@ -3,14 +3,18 @@ package sockets
 import (
 	"context"
 	"crypto/rand"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"regexp"
 	"strconv"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -35,10 +39,10 @@ func (r *registrations) Listen(stream streams.SocketListener_ListenServer) error
 	if err != nil {
 		return err
 	}
-	if _, ok := r.routes.LoadOrStore(req.SocketId, req.ServerId); ok {
+	if _, ok := r.routes.LoadOrStore(req.ListenerId, req.ServerId); ok {
 		return errors.New("already registered")
 	}
-	defer r.routes.Delete(req.SocketId)
+	defer r.routes.Delete(req.ListenerId)
 	if err := stream.Send(&streams.Listening{}); err != nil {
 		return err
 	}
@@ -63,10 +67,28 @@ func TestReverseRouting(t *testing.T) {
 	router := new(Router)
 	mux := http.NewServeMux()
 	mux.Handle(streams.ServerPath, router)
+	var created atomic.Int32
+	nodeID := regexp.MustCompile(`node\(id:\s*"([^"]+)"`)
 	mux.HandleFunc("/query", func(w http.ResponseWriter, r *http.Request) {
 		require.Empty(t, r.Header.Get(streams.SocketIDMetaKey))
 		w.Header().Set("Content-Type", "application/json")
-		fmt.Fprintf(w, `{"data":{"nativeSocket":{"id":%q}}}`, rand.Text())
+		require.Empty(t, r.Header.Get(streams.ListenerIDMetaKey))
+		var body struct{ Query string }
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		if strings.Contains(body.Query, "socketListener") {
+			created.Add(1)
+			fmt.Fprintf(w, `{"data":{"socketListener":{"id":%q}}}`, rand.Text())
+			return
+		}
+		m := nodeID.FindStringSubmatch(body.Query)
+		if len(m) != 2 {
+			http.Error(w, "unexpected query", http.StatusBadRequest)
+			return
+		}
+		fmt.Fprintf(w, `{"data":{"node":{"id":%q}}}`, m[1])
 	})
 	routes := new(registrations)
 	control := grpc.NewServer()
@@ -93,7 +115,7 @@ func TestReverseRouting(t *testing.T) {
 	defer a.Close()
 	defer b.Close()
 	listen := func(c *dagger.Client, msg string) string {
-		s := core.NewQuery(c).NativeSocket()
+		s := core.NewQuery(c).SocketListener()
 		ln, err := socket.Listen(ctx, s, socket.WithClient(c))
 		require.NoError(t, err)
 		t.Cleanup(func() { ln.Close() })
@@ -113,11 +135,12 @@ func TestReverseRouting(t *testing.T) {
 		return string(id)
 	}
 	first, second, other := listen(a, "one"), listen(a, "two"), listen(b, "other")
+	require.EqualValues(t, 3, created.Load())
 	firstServer := routes.server(first)
 	require.NotEmpty(t, firstServer)
 	require.Equal(t, firstServer, routes.server(second))
 	require.NotEqual(t, firstServer, routes.server(other))
-	_, err := socket.Listen(ctx, core.Loaded[*core.Socket](core.NewQuery(b), core.ID(first)), socket.WithClient(b))
+	_, err := socket.Listen(ctx, core.Loaded[*core.SocketListener](core.NewQuery(b), core.ID(first)), socket.WithClient(b))
 	require.ErrorContains(t, err, "already registered")
 	serve := func(router *Router) *grpc.ClientConn {
 		t.Helper()
@@ -152,7 +175,7 @@ func TestReverseRouting(t *testing.T) {
 
 	// Hold one call open without accepting it. Calls on the same channel
 	// and on a second SDK must still complete.
-	stalled := core.NewQuery(a).NativeSocket()
+	stalled := core.NewQuery(a).SocketListener()
 	ln, err := socket.Listen(ctx, stalled, socket.WithClient(a))
 	require.NoError(t, err)
 	defer ln.Close()

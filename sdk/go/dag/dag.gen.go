@@ -246,13 +246,6 @@ func Naming(opts ...core.NamingOpts) *core.Naming {
 	return core.NewNaming(opts...)
 }
 
-// A new socket served by the calling client. Each call creates a different socket.
-//
-// Deprecated: use dagger.io/dagger/core.NativeSocket instead.
-func NativeSocket() *core.Socket {
-	return core.NativeSocket()
-}
-
 // Load any object by its ID.
 //
 // Deprecated: use dagger.io/dagger/core.NewNode instead.
@@ -308,6 +301,13 @@ func SetSecret(name string, plaintext string) *core.Secret {
 // Deprecated: use dagger.io/dagger/core.SetSessionTitle instead.
 func SetSessionTitle(ctx context.Context, title string) error {
 	return core.SetSessionTitle(ctx, title)
+}
+
+// Create a new socket listener. The SDK registers a server for its ID separately.
+//
+// Deprecated: use dagger.io/dagger/core.NewSocketListener instead.
+func SocketListener() *core.SocketListener {
+	return core.NewSocketListener()
 }
 
 // Creates source map metadata.

@@ -19538,16 +19538,6 @@ func (r *Query) Naming(opts ...NamingOpts) *Naming {
 	}
 }
 
-// A new socket served by the calling client. Each call creates a different socket.
-func (r *Query) NativeSocket() *Socket {
-	q := r.query.Select("nativeSocket")
-
-	return &Socket{
-		query:     q,
-		refetchID: r.refetchID,
-	}
-}
-
 // Load any object by its ID.
 func (r *Query) Node(ctx context.Context, id ID) (Node, error) {
 	q := r.query.Select("node")
@@ -19660,6 +19650,16 @@ func (r *Query) SetSessionTitle(ctx context.Context, title string) error {
 	q = q.Arg("title", title)
 
 	return q.Execute(ctx)
+}
+
+// Create a new socket listener. The SDK registers a server for its ID separately.
+func (r *Query) SocketListener() *SocketListener {
+	q := selectNode(r.query.Root(), &SocketListener{query: r.query.Select("socketListener")}, "SocketListener")
+
+	return &SocketListener{
+		query:     q,
+		refetchID: true,
+	}
 }
 
 // Creates source map metadata.
@@ -21254,6 +21254,97 @@ func (r *Socket) MarshalJSON() ([]byte, error) {
 // AsNode returns this Socket as a Node.
 // This is a local type conversion — no GraphQL call.
 func (r *Socket) AsNode() Node {
+	return &NodeClient{
+		query:     r.query,
+		refetchID: r.refetchID,
+	}
+}
+
+// The right to serve a socket in this session. Share its socket with clients.
+type SocketListener struct {
+	query *querybuilder.Selection
+	// refetchID is set when this object is built through a field marked
+	// @reevaluate: it fetches its ID on every use, so each use evaluates that
+	// field again.
+	refetchID bool
+
+	id *ID
+}
+
+func (r *SocketListener) WithGraphQLQuery(q *querybuilder.Selection) *SocketListener {
+	return &SocketListener{
+		query: q,
+		// The query's origin is unknown: it may go through a field that
+		// must be reevaluated.
+		refetchID: true,
+	}
+}
+
+// withLoadedID is the SocketListener that q, a query of the node whose
+// ID is id, selects, knowing that ID (Loaded).
+func (r *SocketListener) withLoadedID(q *querybuilder.Selection, id ID) *SocketListener {
+	return &SocketListener{query: q, id: &id}
+}
+
+// A unique identifier for this SocketListener.
+func (r *SocketListener) ID(ctx context.Context) (ID, error) {
+	if r.id != nil {
+		return *r.id, nil
+	}
+	q := r.query.Select("id")
+
+	var response ID
+
+	q = q.Bind(&response)
+	if r.refetchID {
+		return response, q.Execute(ctx)
+	}
+	return memoizedID(ctx, r.query, func() (ID, error) {
+		err := q.Execute(ctx)
+		return response, err
+	})
+}
+
+// XXX_GraphQLType is an internal function. It returns the native GraphQL type name
+func (r *SocketListener) XXX_GraphQLType() string {
+	return "SocketListener"
+}
+
+// XXX_GraphQLIDType is an internal function. It returns the native GraphQL type name for the ID of this object
+func (r *SocketListener) XXX_GraphQLIDType() string {
+	return "ID"
+}
+
+// XXX_GraphQLID is an internal function. It returns the underlying type ID
+func (r *SocketListener) XXX_GraphQLID(ctx context.Context) (string, error) {
+	id, err := r.ID(ctx)
+	if err != nil {
+		return "", err
+	}
+	return string(id), nil
+}
+
+func (r *SocketListener) MarshalJSON() ([]byte, error) {
+	id, err := r.ID(marshalCtx)
+	if err != nil {
+		return nil, err
+	}
+	return json.Marshal(id)
+}
+
+// The socket that clients can connect to. It does not grant the right to serve.
+func (r *SocketListener) Socket() *Socket {
+	q := r.query.Select("socket")
+
+	return &Socket{
+		query:     q,
+		refetchID: r.refetchID,
+	}
+}
+
+// AsNode returns this SocketListener as a Node.
+// This is a local type conversion — no GraphQL call.
+func (r *SocketListener) AsNode() Node {
 	return &NodeClient{
 		query:     r.query,
 		refetchID: r.refetchID,
@@ -27786,12 +27877,6 @@ func NewNaming(opts ...NamingOpts) *Naming {
 	return root.Naming(opts...)
 }
 
-// A new socket served by the calling client. Each call creates a different socket.
-func NativeSocket() *Socket {
-	root := initRoot()
-	return root.NativeSocket()
-}
-
 // Load any object by its ID.
 func NewNode(ctx context.Context, id ID) (Node, error) {
 	root := initRoot()
@@ -27840,6 +27925,12 @@ func SetSecret(name string, plaintext string) *Secret {
 func SetSessionTitle(ctx context.Context, title string) error {
 	root := initRoot()
 	return root.SetSessionTitle(ctx, title)
+}
+
+// Create a new socket listener. The SDK registers a server for its ID separately.
+func NewSocketListener() *SocketListener {
+	root := initRoot()
+	return root.SocketListener()
 }
 
 // Creates source map metadata.

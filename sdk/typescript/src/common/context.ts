@@ -1,5 +1,6 @@
 import { GraphQLClient } from "graphql-request"
 
+import { listenerArgs } from "../../packages/core/listener.js"
 import { computeQuery, QueryTree } from "./graphql/compute_query.js"
 import { globalConnection } from "./graphql/connection.js"
 
@@ -18,10 +19,23 @@ export class Context {
   }
 
   select(operation: string, args?: Record<string, unknown>): Context {
-    return new Context(
+    const selected = new Context(
       [...this._queryTree, { operation, args }],
       this._connection,
     )
+    if (operation === "socketListener" && this._queryTree.length === 0) {
+      return new Context(
+        [
+          {
+            operation: "node",
+            args: listenerArgs(selected),
+            inlineType: "SocketListener",
+          },
+        ],
+        this._connection,
+      )
+    }
+    return selected
   }
 
   /**

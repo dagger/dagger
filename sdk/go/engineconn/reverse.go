@@ -20,7 +20,7 @@ import (
 // SocketRegistrar shares one reverse gRPC connection across the listeners
 // of a client. Closing the returned registration releases the socket.
 type SocketRegistrar interface {
-	RegisterSocket(context.Context, string, streams.SocketServer) (io.Closer, error)
+	RegisterSocketListener(context.Context, string, streams.SocketServer) (io.Closer, error)
 }
 
 type reverseServer struct {
@@ -69,7 +69,7 @@ type registration struct {
 
 func (r *registration) Close() error { return r.close() }
 
-func (s *sessionStreams) RegisterSocket(ctx context.Context, id string, h streams.SocketServer) (io.Closer, error) {
+func (s *sessionStreams) RegisterSocketListener(ctx context.Context, id string, h streams.SocketServer) (io.Closer, error) {
 	cc, err := s.GRPCConn()
 	if err != nil {
 		return nil, err
@@ -85,7 +85,7 @@ func (s *sessionStreams) RegisterSocket(ctx context.Context, id string, h stream
 	cleanup := func() { server.handlers.Delete(id); cancel() }
 	stream, err := streams.NewSocketListenerClient(cc).Listen(ctx)
 	if err == nil {
-		err = stream.Send(&streams.ListenRequest{SocketId: id, ServerId: server.serverID})
+		err = stream.Send(&streams.ListenRequest{ListenerId: id, ServerId: server.serverID})
 		if err == nil || errors.Is(err, io.EOF) {
 			_, err = stream.Recv()
 		}
@@ -121,7 +121,7 @@ func (s *sessionStreams) RegisterSocket(ctx context.Context, id string, h stream
 }
 
 func (s *reverseServer) Connect(stream streams.Socket_ConnectServer) error {
-	ids := metadata.ValueFromIncomingContext(stream.Context(), streams.SocketIDMetaKey)
+	ids := metadata.ValueFromIncomingContext(stream.Context(), streams.ListenerIDMetaKey)
 	if len(ids) == 1 {
 		if h, ok := s.handlers.Load(ids[0]); ok {
 			return h.(streams.SocketServer).Connect(stream)

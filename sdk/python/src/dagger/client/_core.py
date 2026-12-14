@@ -120,7 +120,12 @@ class Context:
         field_ = Field(type_name, field_name, args_)
         selections = self.selections.copy()
         selections.append(field_)
-        return dataclasses.replace(self, selections=selections)
+        selected = dataclasses.replace(self, selections=selections)
+        if type_name == "Query" and field_name == "socketListener":
+            # All child queries share one lazy ID, including queries built
+            # before the listener starts serving.
+            return self.select_id("SocketListener", _ListenerID(selected))
+        return selected
 
     def select_multiple(self, type_name: str, **fields: str) -> "Context":
         selections = self.selections.copy()
@@ -144,7 +149,7 @@ class Context:
         ctx = dataclasses.replace(self, selections=collections.deque())
         return ctx.select("Query", field_name, args)
 
-    def select_id(self, type_name: str, id_value: str) -> "Context":
+    def select_id(self, type_name: str, id_value: "str | _ListenerID") -> "Context":
         """Load an object by its ID via node(id:) with an inline fragment."""
         ctx = dataclasses.replace(self, selections=collections.deque())
         node_field = Field(
@@ -348,6 +353,22 @@ class Context:
             async with anyio.create_task_group() as tg:
                 for sel in self.selections:
                     _walk(sel.args)
+
+
+class _ListenerID(Type):
+    """Resolve one listener even if multiple queries run concurrently."""
+
+    def __init__(self, ctx: Context):
+        super().__init__(ctx)
+        self._lock = anyio.Lock()
+        self._id: str | None = None
+
+    async def id(self) -> str:
+        async with self._lock:
+            if self._id is None:
+                query = self._ctx.select("SocketListener", "id", [])
+                self._id = await query.execute(str)
+            return self._id
 
 
 def make_converter(ctx: Context):

@@ -20,15 +20,15 @@ type Binding struct {
 }
 
 type route struct {
-	cc                 *grpc.ClientConn
-	socketID, serverID string
+	cc                   *grpc.ClientConn
+	listenerID, serverID string
 }
 
 func NewBinding(owner string) *Binding { return &Binding{owner: owner} }
 
 // Register atomically claims the socket and returns a release function
-// scoped to this registration. Knowing the socket ID only permits dialing.
-func (b *Binding) Register(owner string, cc *grpc.ClientConn, socketID, serverID string) (func(), error) {
+// scoped to this registration. A socket ID only permits dialing.
+func (b *Binding) Register(owner string, cc *grpc.ClientConn, listenerID, serverID string) (func(), error) {
 	if b == nil || owner != b.owner {
 		return nil, status.Error(codes.PermissionDenied, "only the creating module or client can serve this socket")
 	}
@@ -37,7 +37,7 @@ func (b *Binding) Register(owner string, cc *grpc.ClientConn, socketID, serverID
 	if b.active != nil {
 		return nil, status.Error(codes.AlreadyExists, "socket already has a listener")
 	}
-	r := &route{cc, socketID, serverID}
+	r := &route{cc, listenerID, serverID}
 	b.active = r
 	return func() {
 		b.mu.Lock()
@@ -55,5 +55,5 @@ func (b *Binding) Open(ctx context.Context) (streams.Socket_ConnectClient, error
 	if r == nil {
 		return nil, errors.New("native socket: no server")
 	}
-	return Open(ctx, r.cc, r.socketID, r.serverID)
+	return Open(ctx, r.cc, r.listenerID, r.serverID)
 }

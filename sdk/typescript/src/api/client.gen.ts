@@ -17619,14 +17619,6 @@ export class Client extends BaseClient {
   }
 
   /**
-   * A new socket served by the calling client. Each call creates a different socket.
-   */
-  nativeSocket = (): Socket => {
-    const ctx = this._ctx.select("nativeSocket")
-    return new Socket(ctx)
-  }
-
-  /**
    * Load any object by its ID.
    */
   node = async (id: ID): Promise<Node | null> => {
@@ -17714,6 +17706,14 @@ export class Client extends BaseClient {
     const ctx = this._ctx.select("setSessionTitle", { title })
 
     await ctx.execute()
+  }
+
+  /**
+   * Create a new socket listener. The SDK registers a server for its ID separately.
+   */
+  socketListener = (): SocketListener => {
+    const ctx = this._ctx.select("socketListener")
+    return new SocketListener(ctx)
   }
 
   /**
@@ -18754,6 +18754,45 @@ export class Socket extends BaseClient {
   asServiceEndpoint = (): ServiceEndpoint => {
     const ctx = this._ctx.select("asServiceEndpoint")
     return new ServiceEndpoint(ctx)
+  }
+}
+
+/**
+ * The right to serve a socket in this session. Share its socket with clients.
+ */
+export class SocketListener extends BaseClient {
+  private readonly _id?: ID = undefined
+
+  /**
+   * Constructor is used for internal usage only, do not create object from it.
+   */
+  constructor(ctx?: Context, _id?: ID) {
+    super(ctx)
+
+    this._id = _id
+  }
+
+  /**
+   * A unique identifier for this SocketListener.
+   */
+  id = async (): Promise<ID> => {
+    if (this._id) {
+      return this._id
+    }
+
+    const ctx = this._ctx.select("id")
+
+    const response: Awaited<ID> = await ctx.execute()
+
+    return response
+  }
+
+  /**
+   * The socket that clients can connect to. It does not grant the right to serve.
+   */
+  socket = (): Socket => {
+    const ctx = this._ctx.select("socket")
+    return new Socket(ctx)
   }
 }
 

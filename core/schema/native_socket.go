@@ -8,18 +8,26 @@ import (
 	"github.com/opencontainers/go-digest"
 )
 
-func newNativeSocket(ctx context.Context, _ *core.Query, _ struct{}) (dagql.Result[*core.Socket], error) {
-	sock, err := core.NewNativeSocket(ctx)
+func newSocketListener(ctx context.Context, _ *core.Query, _ struct{}) (dagql.Result[*core.SocketListener], error) {
+	listener, err := core.NewSocketListener(ctx)
 	if err != nil {
-		return dagql.Result[*core.Socket]{}, err
+		return dagql.Result[*core.SocketListener]{}, err
 	}
-	result, err := dagql.NewResultForCurrentCall(ctx, sock)
-	if err != nil {
-		return result, err
-	}
-	result, err = result.WithContentDigest(ctx, digest.Digest(sock.Handle))
+	result, err := dagql.NewResultForCurrentCall(ctx, listener)
 	if err != nil {
 		return result, err
 	}
-	return result.WithSessionResourceHandle(ctx, sock.Handle)
+	result, err = result.WithContentDigest(ctx, digest.Digest(listener.Handle))
+	if err != nil {
+		return result, err
+	}
+	return result.WithSessionResourceHandle(ctx, listener.Handle)
+}
+
+func listenerSocket(ctx context.Context, listener *core.SocketListener, _ struct{}) (dagql.Result[*core.Socket], error) {
+	result, err := dagql.NewResultForCurrentCall(ctx, listener.Socket())
+	if err != nil {
+		return result, err
+	}
+	return result.WithSessionResourceHandle(ctx, listener.Handle)
 }

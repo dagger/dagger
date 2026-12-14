@@ -164,13 +164,13 @@ func (c *Client) GRPCConn() (grpc.ClientConnInterface, error) {
 	return streams.GRPCConn()
 }
 
-// RegisterSocket registers a handler for core/socket.Listen until ctx ends.
-func (c *Client) RegisterSocket(ctx context.Context, id string, h streams.SocketServer) (io.Closer, error) {
+// RegisterSocketListener registers a handler for core/socket.Listen until ctx ends.
+func (c *Client) RegisterSocketListener(ctx context.Context, id string, h streams.SocketServer) (io.Closer, error) {
 	registrar, ok := c.conn.(engineconn.SocketRegistrar)
 	if !ok {
 		return nil, fmt.Errorf("engine connection %T cannot serve sockets", c.conn)
 	}
-	return registrar.RegisterSocket(ctx, id, h)
+	return registrar.RegisterSocketListener(ctx, id, h)
 }
 
 // Close the engine connection

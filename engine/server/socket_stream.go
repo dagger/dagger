@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"errors"
-	"fmt"
 	"io"
 	"net/http"
 	"time"
@@ -46,15 +45,15 @@ func (s *socketServer) Listen(stream streams.SocketListener_ListenServer) error 
 	if err != nil {
 		return err
 	}
-	if req.SocketId == "" || req.ServerId == "" {
-		return status.Error(codes.InvalidArgument, "expected socket and server IDs")
+	if req.ListenerId == "" || req.ServerId == "" {
+		return status.Error(codes.InvalidArgument, "expected listener and server IDs")
 	}
 	ctx := stream.Context()
 	client, err := s.srv.executableClientFromContext(ctx)
 	if err != nil {
 		return status.Error(codes.FailedPrecondition, err.Error())
 	}
-	ctx, sock, err := s.resolveSocket(ctx, client, req.SocketId)
+	ctx, listener, err := resolveStreamTarget[*core.SocketListener](ctx, s.srv, client, req.ListenerId)
 	if err != nil {
 		return err
 	}
@@ -69,7 +68,7 @@ func (s *socketServer) Listen(stream streams.SocketListener_ListenServer) error 
 			return status.Errorf(codes.Unavailable, "reverse session: %v", err)
 		}
 	}
-	release, err := sock.RegisterListener(ctx, cc, req.SocketId, req.ServerId)
+	release, err := listener.RegisterListener(ctx, cc, req.ListenerId, req.ServerId)
 	if err != nil {
 		return err
 	}
@@ -84,7 +83,7 @@ func (s *socketServer) Listen(stream streams.SocketListener_ListenServer) error 
 	if err != nil {
 		return err
 	}
-	return status.Error(codes.InvalidArgument, "one socket per registration")
+	return status.Error(codes.InvalidArgument, "one listener per registration")
 }
 
 func (s *socketServer) Connect(stream streams.Socket_ConnectServer) (rerr error) {
@@ -109,7 +108,7 @@ func (s *socketServer) Connect(stream streams.Socket_ConnectServer) (rerr error)
 		}()
 	}
 
-	ctx, sock, err := s.resolveSocket(ctx, client, ids[0])
+	ctx, sock, err := resolveStreamTarget[*core.Socket](ctx, s.srv, client, ids[0])
 	if err != nil {
 		return err
 	}
@@ -198,37 +197,31 @@ func writeToSocket(stream streams.Socket_ConnectServer, conn core.SocketConn) er
 	}
 }
 
-// loadSocket loads a Socket from its encoded ID, with the schema that the
-// client is served.
-func (s *socketServer) resolveSocket(ctx context.Context, client *clientRuntime, id string) (context.Context, *core.Socket, error) {
-	ctx = s.srv.clientRequestContext(ctx, client)
+// Use the authenticated client's schema for both RPCs. Check the ID type
+// before loading and the actual object type before granting access.
+func resolveStreamTarget[T dagql.Typed](ctx context.Context, srv *Server, client *clientRuntime, encoded string) (context.Context, T, error) {
+	var zero T
+	var id call.ID
+	if err := id.Decode(encoded); err != nil {
+		return ctx, zero, status.Errorf(codes.InvalidArgument, "decode ID: %v", err)
+	}
+	want := zero.Type().NamedType
+	if typ := id.Type().NamedType(); typ != want {
+		return ctx, zero, status.Errorf(codes.InvalidArgument, "expected %s ID, got %s", want, typ)
+	}
+	ctx = srv.clientRequestContext(ctx, client)
 	schema, err := client.servedMods.Schema(ctx)
 	if err != nil {
-		return ctx, nil, status.Errorf(codes.Internal, "get schema: %v", err)
+		return ctx, zero, status.Errorf(codes.Internal, "get schema: %v", err)
 	}
 	ctx = dagql.ContextWithServer(ctx, schema)
-	sock, err := loadSocket(ctx, schema, id)
-	if err != nil {
-		return ctx, nil, status.Errorf(codes.InvalidArgument, "load socket: %v", err)
-	}
-	return ctx, sock, nil
-}
-
-func loadSocket(ctx context.Context, schema *dagql.Server, encodedID string) (*core.Socket, error) {
-	var id call.ID
-	if err := id.Decode(encodedID); err != nil {
-		return nil, fmt.Errorf("decode ID: %w", err)
-	}
-	if typ := id.Type().NamedType(); typ != "Socket" {
-		return nil, fmt.Errorf("ID is a %s, not a Socket", typ)
-	}
 	res, err := schema.Load(ctx, &id)
 	if err != nil {
-		return nil, err
+		return ctx, zero, status.Errorf(codes.InvalidArgument, "load %s: %v", want, err)
 	}
-	sock, ok := dagql.UnwrapAs[*core.Socket](res)
+	target, ok := dagql.UnwrapAs[T](res)
 	if !ok {
-		return nil, fmt.Errorf("ID is a %T, not a Socket", res)
+		return ctx, zero, status.Errorf(codes.InvalidArgument, "expected %s, got %T", want, res)
 	}
-	return sock, nil
+	return ctx, target, nil
 }

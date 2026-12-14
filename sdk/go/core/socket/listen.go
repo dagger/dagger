@@ -13,39 +13,33 @@ import (
 	"google.golang.org/grpc/status"
 )
 
-// Listener accepts connections to a native socket. Socket refers to the
-// registered ID. Use it for child selections such as AsServiceEndpoint:
-// evaluating the original NativeSocket query again creates another socket.
-type Listener struct {
-	net.Listener
-	Socket *core.Socket
-}
-
-// Listen serves an existing native socket. Accept returns a Conn.
+// Listen serves target. Each call to Accept returns a Conn.
 // Close or cancel ctx to stop accepting connections. After Close returns,
-// another invocation of the same module can serve the socket.
+// another invocation of the same module can serve the listener.
 //
-//	sock := dag.NativeSocket()
-//	ln, err := socket.Listen(ctx, sock)
+//	listener := dag.SocketListener()
+//	ln, err := socket.Listen(ctx, listener)
 //	if err != nil { return err }
 //	go http.Serve(ln, handler)
-func Listen(ctx context.Context, sock *core.Socket, opts ...Option) (*Listener, error) {
-	client, id, err := resolve(ctx, sock, opts)
+//	sock := listener.Socket()
+func Listen(ctx context.Context, target *core.SocketListener, opts ...Option) (net.Listener, error) {
+	client, err := clientFor(ctx, opts)
 	if err != nil {
 		return nil, err
 	}
+	id, err := target.ID(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("listener ID: %w", err)
+	}
 	accepting, cancel := context.WithCancel(ctx)
 	ln := &listener{ctx: accepting, cancel: cancel, incoming: make(chan *conn)}
-	reg, err := client.RegisterSocket(ctx, id, ln)
+	reg, err := client.RegisterSocketListener(ctx, string(id), ln)
 	if err != nil {
 		cancel()
 		return nil, fmt.Errorf("listen: %w", err)
 	}
 	ln.registration = reg
-	return &Listener{
-		Listener: ln,
-		Socket:   core.Loaded[*core.Socket](core.NewQuery(client), core.ID(id)),
-	}, nil
+	return ln, nil
 }
 
 type listener struct {

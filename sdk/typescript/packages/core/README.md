@@ -47,13 +47,13 @@ all active connections when the callback ends.
 import { connect, socket } from "@dagger.io/core"
 
 await connect(async (dag) => {
-  const sock = dag.nativeSocket()
-  const listener = await socket.listen(sock, (stream) => {
+  const listener = dag.socketListener()
+  const server = await socket.listen(listener, (stream) => {
     stream.pipe(stream)
   })
   try {
     const app = dag.service().withEndpoint(
-      "echo", listener.socket.asServiceEndpoint().withTcpPort(8000),
+      "echo", listener.socket().asServiceEndpoint().withTcpPort(8000),
     )
     const result = await dag.container().from("alpine")
       .withServiceBinding("app", app)
@@ -61,7 +61,7 @@ await connect(async (dag) => {
       .stdout()
     console.log(result)
   } finally {
-    await listener.close()
+    await server.close()
   }
 })
 ```

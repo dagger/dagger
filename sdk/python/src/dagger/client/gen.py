@@ -17281,14 +17281,6 @@ class Query(Root):
         _ctx = self._select("naming", _args)
         return Naming(_ctx)
 
-    def native_socket(self) -> "Socket":
-        """A new socket served by the calling client. Each call creates a
-        different socket.
-        """
-        _args: list[Arg] = []
-        _ctx = self._select("nativeSocket", _args)
-        return Socket(_ctx)
-
     async def node(self, id: Type) -> Node | None:
         """Load any object by its ID."""
         _args = [
@@ -17445,6 +17437,14 @@ class Query(Root):
         ]
         _ctx = self._select("setSessionTitle", _args)
         await _ctx.execute()
+
+    def socket_listener(self) -> "SocketListener":
+        """Create a new socket listener. The SDK registers a server for its ID
+        separately.
+        """
+        _args: list[Arg] = []
+        _ctx = self._select("socketListener", _args)
+        return SocketListener(_ctx)
 
     def source_map(
         self,
@@ -18702,6 +18702,48 @@ class Socket(Type):
         _args: list[Arg] = []
         _ctx = self._select("id", _args)
         return await _ctx.execute(str)
+
+
+@typecheck
+class SocketListener(Type):
+    """The right to serve a socket in this session. Share its socket with
+    clients."""
+
+    async def id(self) -> str:
+        """A unique identifier for this SocketListener.
+
+        Note
+        ----
+        This is lazily evaluated, no operation is actually run.
+
+        Returns
+        -------
+        str
+            The `ID` scalar type represents a unique identifier, often used to
+            refetch an object or as key for a cache. The ID type appears in a
+            JSON response as a String; however, it is not intended to be
+            human-readable. When expected as an input type, any string (such
+            as `"4"`) or integer (such as `4`) input value will be accepted as
+            an ID.
+
+        Raises
+        ------
+        ExecuteTimeoutError
+            If the time to execute the query exceeds the configured timeout.
+        QueryError
+            If the API returns an error.
+        """
+        _args: list[Arg] = []
+        _ctx = self._select("id", _args)
+        return await _ctx.execute(str)
+
+    def socket(self) -> Socket:
+        """The socket that clients can connect to. It does not grant the right to
+        serve.
+        """
+        _args: list[Arg] = []
+        _ctx = self._select("socket", _args)
+        return Socket(_ctx)
 
 
 @typecheck
@@ -22184,6 +22226,7 @@ __all__ = [
     "Service",
     "ServiceEndpoint",
     "Socket",
+    "SocketListener",
     "SourceMap",
     "Stat",
     "Syncer",

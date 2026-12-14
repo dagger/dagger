@@ -20,15 +20,15 @@ func (ServiceSuite) TestSocketListen(ctx context.Context, t *testctx.T) {
 	q := core.NewQuery(c)
 	listen := func(reply string) *core.Socket {
 		t.Helper()
-		sock := q.NativeSocket()
-		ln, err := socket.Listen(ctx, sock, socket.WithClient(c))
+		target := q.SocketListener()
+		ln, err := socket.Listen(ctx, target, socket.WithClient(c))
 		require.NoError(t, err)
 		server := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			_, _ = io.WriteString(w, reply)
 		}), ReadHeaderTimeout: 10 * time.Second}
 		t.Cleanup(func() { server.Close(); ln.Close() })
 		go func() { _ = server.Serve(ln) }()
-		return ln.Socket
+		return target.Socket()
 	}
 	a, b := listen("one"), listen("two")
 	id1, err := a.ID(ctx)
@@ -51,16 +51,29 @@ func (ServiceSuite) TestSocketListen(ctx context.Context, t *testctx.T) {
 func (ServiceSuite) TestSocketListenHalfClose(ctx context.Context, t *testctx.T) {
 	c := connect(ctx, t)
 	opts := socket.WithClient(c)
-	sock := core.NewQuery(c).NativeSocket()
-	id, err := sock.ID(ctx)
+	target := core.NewQuery(c).SocketListener()
+	sock := target.Socket()
+	before, err := sock.ID(ctx)
 	require.NoError(t, err)
-	ln, err := socket.Listen(ctx, sock, opts)
+	id, err := target.ID(ctx)
+	require.NoError(t, err)
+	require.NotEqual(t, before, id)
+
+	// Bypass the typed SDK. A socket ID cannot be used to register a server.
+	_, err = socket.Listen(ctx, core.Loaded[*core.SocketListener](core.NewQuery(c), before), opts)
+	require.ErrorContains(t, err, "expected SocketListener ID, got Socket")
+	_, err = socket.Dial(ctx, core.Loaded[*core.Socket](core.NewQuery(c), id), opts)
+	require.ErrorContains(t, err, "expected Socket ID, got SocketListener")
+	got, err := target.Socket().ID(ctx)
+	require.NoError(t, err)
+	require.Equal(t, before, got)
+	ln, err := socket.Listen(ctx, target, opts)
 	require.NoError(t, err)
 	defer ln.Close()
-	got, err := sock.ID(ctx)
+	got, err = target.ID(ctx)
 	require.NoError(t, err)
 	require.Equal(t, id, got)
-	_, err = socket.Listen(ctx, sock, opts)
+	_, err = socket.Listen(ctx, target, opts)
 	require.ErrorContains(t, err, "already has a listener")
 	dialCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
@@ -88,14 +101,14 @@ func (ServiceSuite) TestSocketListenHalfClose(ctx context.Context, t *testctx.T)
 	require.NoError(t, ln.Close())
 	_, err = socket.Dial(dialCtx, sock, opts)
 	require.ErrorContains(t, err, "no server")
-	next, err := socket.Listen(ctx, core.Loaded[*core.Socket](core.NewQuery(c), id), opts)
+	next, err := socket.Listen(ctx, core.Loaded[*core.SocketListener](core.NewQuery(c), id), opts)
 	require.NoError(t, err)
 	require.NoError(t, next.Close())
 }
 
 func (ServiceSuite) TestSocketNoServer(ctx context.Context, t *testctx.T) {
 	c := connect(ctx, t)
-	_, err := socket.Dial(ctx, core.NewQuery(c).NativeSocket(), socket.WithClient(c))
+	_, err := socket.Dial(ctx, core.NewQuery(c).SocketListener().Socket(), socket.WithClient(c))
 	require.ErrorContains(t, err, "native socket: no server")
 }
 
@@ -117,7 +130,7 @@ func (ServiceSuite) TestSocketListenNested(ctx context.Context, t *testctx.T) {
 }
 
 // The constructor and method run in separate processes. The only state
-// passed between them is the native socket ID in the module object.
+// passed between them is the listener ID in the module object.
 func (ServiceSuite) TestSocketListenAcrossModuleCalls(ctx context.Context, t *testctx.T) {
 	c := connect(ctx, t)
 	q := core.NewQuery(c)
@@ -132,7 +145,7 @@ func (ServiceSuite) TestSocketListenAcrossModuleCalls(ctx context.Context, t *te
 		WithExec([]string{"go", "build", "-o", "/dispatch", "./core/integration/testdata/nested-socket/"}).File("/dispatch")
 	out, err := goGitBase(t, c).
 		WithNewFile("dagger.toml", "[modules.tiny]\nsource = \"tiny\"\n").
-		WithNewFile("tiny/dagger-module.toml", "name = \"tiny\"\n[entrypoint]\nkind = \"dang\"\nsource = \"entrypoint\"\n").
+		WithNewFile("tiny/dagger-module.toml", "name = \"tiny\"\nengineVersion = \"v1.0.0-beta.33\"\n[entrypoint]\nkind = \"dang\"\nsource = \"entrypoint\"\n").
 		WithFile("tiny/dispatch", binary).
 		WithFile("tiny/entrypoint/main.dang", code.File("core/integration/testdata/nested-socket/main.dang")).
 		With(daggerCallAt("tiny", "serve")).Stdout(ctx)

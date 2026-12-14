@@ -1,6 +1,8 @@
-from unittest.mock import AsyncMock
+import asyncio
+from unittest.mock import AsyncMock, Mock
 
 import anyio
+import graphql
 import grpc
 import pytest
 from anyio.abc import SocketAttribute
@@ -60,6 +62,38 @@ async def session(monkeypatch: pytest.MonkeyPatch):
     finally:
         await connection.close()
         await server.stop(0)
+
+
+async def test_listener_identity():
+    created = 0
+
+    async def execute(request):
+        nonlocal created
+        query = graphql.print_ast(request.document)
+        if "socketListener" in query:
+            created += 1
+            await anyio.lowlevel.checkpoint()
+            return {"socketListener": {"id": f"listener-{created}"}}
+        assert 'node(id: "listener-1")' in query
+        if "socket {" in query:
+            return {"node": {"socket": {"id": "socket-1"}}}
+        return {"node": {"id": "listener-1"}}
+
+    conn = Mock()
+    schema = graphql.build_schema("""
+        type Query { socketListener: SocketListener!, node(id: ID!): Node }
+        interface Node { id: ID! }
+        type SocketListener implements Node { id: ID!, socket: Socket! }
+        type Socket implements Node { id: ID! }
+    """)
+    conn.session.get_schema = AsyncMock(return_value=schema)
+    conn.session.execute = execute
+    listener = dagger.Client(Context(conn=conn)).socket_listener()
+    sock = listener.socket()
+    assert created == 0
+    ids = await asyncio.gather(sock.id(), listener.id(), listener.socket().id())
+    assert ids == ["socket-1", "listener-1", "socket-1"]
+    assert created == 1
 
 
 async def test_half_close(session):

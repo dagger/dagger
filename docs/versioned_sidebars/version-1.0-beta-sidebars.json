@@ -251,6 +251,7 @@
                 "reference/api/search-submatch",
                 "reference/api/service-endpoint",
                 "reference/api/socket",
+                "reference/api/socket-listener",
                 "reference/api/source-map",
                 "reference/api/stat",
                 "reference/api/syncer",

@@ -24,14 +24,19 @@ func (s *serviceEndpointSchema) Install(srv *dagql.Server) {
 	srv.InstallObject(dagql.NewClass[*core.ServiceEndpoint](srv).View(serviceEndpointsView))
 	srv.InstallObject(dagql.NewClass[*core.HostTunnel](srv).View(serviceEndpointsView))
 
-	dagql.Fields[*core.Query]{
-		// Give each selection a unique cache identity. Once materialized its
-		// ID is stable, so a client can use it for Listen and Dial.
-		dagql.Func("nativeSocket", newNativeSocket).
+	srv.InstallObject(dagql.NewClass[*core.SocketListener](srv).View(serviceEndpointsView))
+	dagql.Fields[*core.SocketListener]{
+		dagql.Func("socket", listenerSocket).
 			View(serviceEndpointsView).
-			WithInput(dagql.ImplicitInput{Name: "nativeSocketNonce", Resolver: dagql.PerCallInput.Resolver}).
-			NotReplayable("A native socket belongs to the session that created it").
-			Doc(`A new socket served by the calling client. Each call creates a different socket.`),
+			Doc(`The socket that clients can connect to. It does not grant the right to serve.`),
+	}.Install(srv)
+
+	dagql.Fields[*core.Query]{
+		dagql.Func("socketListener", newSocketListener).
+			View(serviceEndpointsView).
+			WithInput(dagql.PerCallInput).
+			NotReplayable("A socket listener belongs to the session that created it").
+			Doc(`Create a new socket listener. The SDK registers a server for its ID separately.`),
 
 		dagql.Func("service", s.service).
 			View(serviceEndpointsView).

@@ -14,7 +14,6 @@ from __future__ import annotations
 import asyncio
 import base64
 from contextlib import contextmanager
-from typing import TYPE_CHECKING
 
 import anyio
 import grpc
@@ -22,13 +21,10 @@ from anyio.abc import ByteStream, Listener, SocketStream
 from exceptiongroup import catch
 from opentelemetry import propagate
 
-from dagger.client._reverse import SocketListener
-from dagger.client.gen import Socket, dag
+from dagger.client._reverse import SocketServer
+from dagger.client.gen import Socket, SocketListener
 from dagger.client.stream_pb2 import ConnectionData
 from dagger.client.stream_pb2_grpc import SocketStub
-
-if TYPE_CHECKING:
-    from dagger.client.gen import Client
 
 _CHUNK_SIZE = 64 * 1024
 
@@ -185,27 +181,25 @@ async def forward(listener: Listener[SocketStream], sock: Socket) -> None:
             await listener.serve(relay)
 
 
-async def listen(sock: Socket | str, *, client: Client = dag) -> SocketListener:
-    """Serve an existing native socket or socket ID.
+async def listen(listener: SocketListener) -> SocketServer:
+    """Serve a socket listener. Each accepted connection is an AnyIO byte stream.
 
-    Use listener.socket for the materialized socket. Each accepted connection
-    is an AnyIO byte stream. Closing the listener releases the registration.
-    Requires asyncio and Unix socket support.
+    Requires asyncio and Unix socket support. Closing the server releases
+    the registration so the same listener can be served again.
 
     Example::
 
-        sock = dag.native_socket()
-        async with await socket.listen(sock) as listener:
+        listener = dag.socket_listener()
+        async with await socket.listen(listener) as server:
             async with anyio.create_task_group() as group:
-                group.start_soon(listener.serve, handle_request)
-                await use_socket(listener.socket)
+                group.start_soon(server.serve, handle_request)
+                await use_socket(listener.socket())
                 group.cancel_scope.cancel()
     """
-    if isinstance(sock, str):
-        ctx, socket_id = client._ctx, sock  # noqa: SLF001
-    else:
-        ctx, socket_id = sock._ctx, await sock.id()  # noqa: SLF001
-    session = ctx.conn.session
-    loaded = Socket(ctx.select_id("Socket", socket_id))
+    if not isinstance(listener, SocketListener):
+        msg = "Expected a SocketListener"
+        raise TypeError(msg)
+    listener_id = await listener.id()
+    session = listener._ctx.conn.session  # noqa: SLF001
     with _rpc_errors():
-        return await session.reverse_server.listen(session, socket_id, loaded)
+        return await session.reverse_server.listen(session, listener_id)

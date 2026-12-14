@@ -3,7 +3,7 @@ type Entrypoint implements ModuleEntrypoint {
     [
       typeDef.withObject("Tiny")
         .withConstructor(function("", typeDef.withObject("Tiny")))
-        .withField("Sock", typeDef.withObject("Socket"))
+        .withField("Listener", typeDef.withObject("SocketListener"))
         .withFunction(function("Serve", typeDef.withKind(TypeDefKind.STRING_KIND)))
     ]
   }

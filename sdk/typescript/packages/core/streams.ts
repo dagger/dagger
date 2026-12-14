@@ -56,11 +56,10 @@ interface Session {
 }
 
 // A Socket can belong to a different client than the global dag.
-export function socketAPI<S extends { id(): Promise<string> }, C>(
-  sessionOf: (sock: S | C) => Session,
-  current: () => C,
-  loaded: (source: S | C, id: string) => S,
-) {
+export function socketAPI<
+  S extends { id(): Promise<string> },
+  L extends { id(): Promise<string>; socket(): S },
+>(sessionOf: (target: S | L) => Session) {
   function transport({ key, address }: Session) {
     let session = sessions.get(key)
     if (!session) {
@@ -83,16 +82,13 @@ export function socketAPI<S extends { id(): Promise<string> }, C>(
   }
 
   return {
-    /** Serve an existing native socket or socket ID. Await close() before
-     * registering another listener for this ID. */
+    /** Serve a socket listener. Await close() before registering it again. */
     async listen(
-      sock: S | string,
+      listener: L,
       handler: (stream: Duplex) => void | Promise<void>,
-      client?: C,
     ) {
-      const source = typeof sock === "string" ? (client ?? current()) : sock
-      const id = typeof sock === "string" ? sock : await sock.id()
-      const session = sessionOf(source)
+      const id = await listener.id()
+      const session = sessionOf(listener)
       const close = await listen(
         session,
         transport(session).client,
@@ -101,7 +97,7 @@ export function socketAPI<S extends { id(): Promise<string> }, C>(
         id,
         handler,
       )
-      return { socket: loaded(source, id), close }
+      return { close }
     },
 
     /**

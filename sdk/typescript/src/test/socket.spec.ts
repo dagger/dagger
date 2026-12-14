@@ -1,5 +1,6 @@
 import * as grpc from "@grpc/grpc-js"
 import { loadFileDescriptorSetFromBuffer } from "@grpc/proto-loader"
+import { GraphQLClient } from "graphql-request"
 import { after, before, describe, it } from "mocha"
 import assert from "node:assert/strict"
 import { once } from "node:events"
@@ -9,7 +10,7 @@ import { setTimeout as delay } from "node:timers/promises"
 
 import { descriptor } from "../../packages/core/stream.gen.js"
 import { closeStreams } from "../../packages/core/streams.js"
-import { dag, Socket, type ID } from "../api/client.gen.js"
+import { Client, dag, Socket, type ID } from "../api/client.gen.js"
 import { Context } from "../common/context.js"
 import { createGQLClient } from "../common/graphql/client.js"
 import { Connection } from "../common/graphql/connection.js"
@@ -92,6 +93,37 @@ describe("Socket transport", function () {
   after(() => {
     closeStreams(ctx.getGQLClient())
     server.forceShutdown()
+  })
+
+  it("allocates one listener for concurrent lazy selections", async () => {
+    let created = 0
+    const gql = new GraphQLClient("http://session/query", {
+      fetch: async (_, init) => {
+        const { query } = JSON.parse(String(init?.body))
+        if (query.includes("socketListener")) {
+          return Response.json({
+            data: { socketListener: { id: `l${++created}` } },
+          })
+        }
+        assert.match(query, /node\s*\(id:\s*"l1"\)/)
+        const node = query.includes("socket ")
+          ? { socket: { id: "s1" } }
+          : { id: "l1" }
+        return Response.json({ data: { node } })
+      },
+    })
+    const listener = new Client(
+      new Context([], new Connection(gql)),
+    ).socketListener()
+    const sock = listener.socket()
+    assert.equal(created, 0)
+    const results = await Promise.all([
+      sock.id(),
+      listener.id(),
+      listener.socket().id(),
+    ])
+    assert.deepEqual(results, ["s1", "l1", "s1"])
+    assert.equal(created, 1)
   })
 
   it("keeps writing after the server finishes its response", async () => {
@@ -210,8 +242,18 @@ describe("Native socket integration", function () {
   this.timeout(60000)
   it("serves a container and another socket over one session", async () => {
     await connection(async () => {
-      const id = await dag.nativeSocket().id()
-      const web = await socket.listen(id, (stream) => {
+      const listener = dag.socketListener()
+      const second = dag.socketListener()
+      const sock = listener.socket()
+      const [before, id, again] = await Promise.all([
+        sock.id(),
+        listener.id(),
+        listener.socket().id(),
+      ])
+      assert.equal(before, again)
+      assert.notEqual(id, before)
+      assert.notEqual(id, await second.id())
+      const web = await socket.listen(listener, (stream) => {
         stream.once("data", () => {
           stream.end("HTTP/1.0 200 OK\r\nContent-Length: 5\r\n\r\nhello")
         })
@@ -220,12 +262,12 @@ describe("Native socket integration", function () {
       const reply = new Promise<string>((resolve) => {
         received = resolve
       })
-      const other = await socket.listen(dag.nativeSocket(), async (stream) => {
+      const other = await socket.listen(second, async (stream) => {
         stream.end("ready")
         received(await text(stream))
       })
       try {
-        const client = await socket.dial(other.socket)
+        const client = await socket.dial(second.socket())
         assert.equal(await text(client), "ready")
         client.end("reply")
         assert.equal(await reply, "reply")
@@ -233,7 +275,7 @@ describe("Native socket integration", function () {
           .service()
           .withEndpoint(
             "http",
-            web.socket.asServiceEndpoint().withTcpPort(8000),
+            listener.socket().asServiceEndpoint().withTcpPort(8000),
           )
         const out = await dag
           .container()
@@ -246,11 +288,12 @@ describe("Native socket integration", function () {
         await web.close()
         await other.close()
       }
-      await assert.rejects(socket.dial(web.socket), /no server/)
-      const next = await socket.listen(id, (stream) => {
+      await assert.rejects(socket.dial(sock), /no server/)
+      const next = await socket.listen(listener, (stream) => {
         stream.end()
       })
-      assert.equal(await next.socket.id(), id)
+      assert.equal(await listener.id(), id)
+      assert.equal(await listener.socket().id(), before)
       await next.close()
     })
   })

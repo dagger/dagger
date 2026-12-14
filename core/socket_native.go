@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"encoding/json"
 	"errors"
 	"io"
 	"sync/atomic"
@@ -13,9 +14,8 @@ import (
 	"github.com/dagger/dagger/engine"
 	"github.com/dagger/dagger/engine/session/sockets"
 	"github.com/dagger/dagger/util/hashutil"
+	"github.com/vektah/gqlparser/v2/ast"
 	"google.golang.org/grpc"
-	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/status"
 )
 
 func socketOwner(ctx context.Context, md *engine.ClientMetadata) (string, error) {
@@ -44,7 +44,33 @@ func socketOwner(ctx context.Context, md *engine.ClientMetadata) (string, error)
 	return "module:" + digest.String(), nil
 }
 
-func NewNativeSocket(ctx context.Context) (*Socket, error) {
+// SocketListener is the authority to serve a session socket. Only its
+// connect-only Socket may be handed to consumers.
+type SocketListener struct {
+	Handle dagql.SessionResourceHandle
+}
+
+func (*SocketListener) Type() *ast.Type {
+	return &ast.Type{NamedType: "SocketListener", NonNull: true}
+}
+
+func (*SocketListener) TypeDescription() string {
+	return "The right to serve a socket in this session. Share its socket with clients."
+}
+
+func (l *SocketListener) EncodePersistedObject(context.Context, *dagql.PersistEncodeContext) (dagql.PersistedObjectEncoding, error) {
+	return encodePersistedObjectPayload(l.Handle)
+}
+
+func (*SocketListener) DecodePersistedObject(_ context.Context, _ *dagql.PersistDecodeContext, data json.RawMessage) (dagql.Typed, error) {
+	var l SocketListener
+	if err := json.Unmarshal(data, &l.Handle); err != nil {
+		return nil, err
+	}
+	return &l, nil
+}
+
+func NewSocketListener(ctx context.Context) (*SocketListener, error) {
 	md, err := engine.ClientMetadataFromContext(ctx)
 	if err != nil {
 		return nil, err
@@ -62,16 +88,17 @@ func NewNativeSocket(ctx context.Context) (*Socket, error) {
 	if err := cache.BindSessionResource(ctx, md.SessionID, md.ClientID, handle, concrete); err != nil {
 		return nil, err
 	}
-	return &Socket{Kind: SocketKindNative, Handle: handle}, nil
+	return &SocketListener{Handle: handle}, nil
+}
+
+func (l *SocketListener) Socket() *Socket {
+	return &Socket{Kind: SocketKindNative, Handle: l.Handle}
 }
 
 // RegisterListener claims the socket until the registration stream ends.
 // Resolving the session resource first also rejects handles from other sessions.
-func (socket *Socket) RegisterListener(ctx context.Context, cc *grpc.ClientConn, id, server string) (func(), error) {
-	if socket.Kind != SocketKindNative || socket.Owner.Self() != nil {
-		return nil, status.Error(codes.InvalidArgument, "only a native socket can have a listener")
-	}
-	bound, err := ResolveSessionSocket(ctx, socket)
+func (l *SocketListener) RegisterListener(ctx context.Context, cc *grpc.ClientConn, id, server string) (func(), error) {
+	bound, err := ResolveSessionSocket(ctx, l.Socket())
 	if err != nil {
 		return nil, err
 	}

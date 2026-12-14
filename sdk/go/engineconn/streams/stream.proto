@@ -30,8 +30,8 @@ service SocketListener {
 }
 
 message ListenRequest {
-  // The ID returned by Query.nativeSocket.
-  string socket_id = 1;
+  // The ID returned by Query.socketListener.
+  string listener_id = 1;
   // The SDK connection assigned by the session during upgrade.
   string server_id = 2;
 }

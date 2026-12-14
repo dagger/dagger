@@ -17,14 +17,14 @@ import (
 func main() {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	sock := core.NativeSocket()
+	target := core.NewSocketListener()
 	if len(os.Args) > 1 {
 		if os.Args[1] == "" {
-			id, err := sock.ID(ctx)
+			id, err := target.ID(ctx)
 			if err != nil {
 				log.Fatal(err)
 			}
-			if err := json.NewEncoder(os.Stdout).Encode(map[string]core.ID{"Sock": id}); err != nil {
+			if err := json.NewEncoder(os.Stdout).Encode(map[string]core.ID{"Listener": id}); err != nil {
 				log.Fatal(err)
 			}
 			return
@@ -34,7 +34,7 @@ func main() {
 		if err := json.NewDecoder(os.Stdin).Decode(&receiver); err != nil {
 			log.Fatal(err)
 		}
-		var obj struct{ Sock core.ID }
+		var obj struct{ Listener core.ID }
 		if err := json.Unmarshal([]byte(receiver), &obj); err != nil {
 			log.Fatal(err)
 		}
@@ -42,9 +42,9 @@ func main() {
 		if err != nil {
 			log.Fatal(err)
 		}
-		sock = core.Loaded[*core.Socket](core.NewQuery(c), obj.Sock)
+		target = core.Loaded[*core.SocketListener](core.NewQuery(c), obj.Listener)
 	}
-	ln, err := socket.Listen(ctx, sock)
+	ln, err := socket.Listen(ctx, target)
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -59,7 +59,7 @@ func main() {
 			log.Fatal(err)
 		}
 	}()
-	c, err := socket.Dial(ctx, sock)
+	c, err := socket.Dial(ctx, target.Socket())
 	if err != nil {
 		log.Fatal(err)
 	}

@@ -23,7 +23,6 @@ from dagger.client.stream_pb2_grpc import (
 if TYPE_CHECKING:
     from anyio.abc import TaskGroup
 
-    from dagger import Socket
     from dagger.client._session import ClientSession, ConnectParams
 
 
@@ -67,15 +66,12 @@ class _Accepted(ByteStream):
         self.done.set()
 
 
-class SocketListener(Listener[ByteStream]):
+class SocketServer(Listener[ByteStream]):
     """A listener for connections to a Dagger socket."""
 
-    socket: Socket
-
-    def __init__(self, server: ReverseServer, key: str, socket: Socket, registration):
+    def __init__(self, server: ReverseServer, key: str, registration):
         self.server = server
         self.key = key
-        self.socket = socket
         self.registration = registration
         self.send, self.receive = anyio.create_memory_object_stream[_Accepted]()
         server.listeners[self.key] = self
@@ -119,15 +115,13 @@ class ReverseServer(SocketServicer):
 
     def __init__(self, params: ConnectParams):
         self.params = params
-        self.listeners: dict[str, SocketListener] = {}
+        self.listeners: dict[str, SocketServer] = {}
         self.server_id = ""
         self.lock = asyncio.Lock()
         self.stack = contextlib.AsyncExitStack()
         self.disconnected = False
 
-    async def listen(
-        self, session: ClientSession, key: str, socket: Socket
-    ) -> SocketListener:
+    async def listen(self, session: ClientSession, key: str) -> SocketServer:
         async with self.lock:
             if self.disconnected:
                 await self.aclose()
@@ -145,9 +139,11 @@ class ReverseServer(SocketServicer):
             call = SocketListenerStub(session.grpc_channel).Listen(
                 metadata=(("authorization", f"Basic {token}"),)
             )
-            listener = SocketListener(self, key, socket, call)
+            listener = SocketServer(self, key, call)
             try:
-                await call.write(ListenRequest(socket_id=key, server_id=self.server_id))
+                await call.write(
+                    ListenRequest(listener_id=key, server_id=self.server_id)
+                )
                 ack = await call.read()
             except BaseException:
                 call.cancel()
@@ -233,7 +229,7 @@ class ReverseServer(SocketServicer):
         await self.stack.aclose()
 
     async def Connect(self, request_iterator, context):  # noqa: N802
-        key = dict(context.invocation_metadata()).get("dagger-socket-id")
+        key = dict(context.invocation_metadata()).get("dagger-socket-listener-id")
         target = self.listeners.get(key)
         if target is None:
             await context.abort(grpc.StatusCode.UNAVAILABLE, "native socket: no server")
