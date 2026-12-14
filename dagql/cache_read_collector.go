@@ -1059,7 +1059,9 @@ func (c *Cache) readAnswer(ctx context.Context, res AnyResult) (string, error) {
 		return readNullAnswer, nil
 	}
 	val, ok := res.DerefValue()
-	if !ok {
+	if !ok || val.Unwrap() == nil {
+		// a result that holds no value is a null, whatever type it would have
+		// had, as a null of a nullable is
 		return readNullAnswer, nil
 	}
 	if shared := val.cacheSharedResult(); shared != nil && shared.isObject {
