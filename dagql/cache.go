@@ -8122,7 +8122,7 @@ func (c *Cache) getOrInitCallInner(
 	if req.DoNotCache {
 		if req.ReadVerifyNoExec {
 			// nothing is cached for it to answer from
-			return nil, errReadVerifyMiss
+			return nil, ErrReadVerifyMiss
 		}
 		// don't cache, don't dedupe calls, just call it
 		if ev != nil {
@@ -8271,7 +8271,7 @@ func (c *Cache) getOrInitCallInner(
 		// of it is looked for elsewhere, as it is for a call that runs. A call
 		// of a module function goes on, for a record of another commit's may
 		// still answer it (serveFromReads).
-		return nil, errReadVerifyMiss
+		return nil, ErrReadVerifyMiss
 	}
 	if lookup := c.noteRemoteMiss(req, callDigest, requestSelf, requestInputs); ev != nil {
 		ev.MissRemoteLookup = lookup
@@ -8440,7 +8440,7 @@ func (c *Cache) getOrInitCallInner(
 		case served:
 		case req.ReadVerifyNoExec && req.ReadMetadata.PlanHook != nil:
 			// asked to be answered from the cache alone, and it is not
-			err = errReadVerifyMiss
+			err = ErrReadVerifyMiss
 		default:
 			val, err = fn(oc.sharedWorkCtx)
 		}
@@ -8701,6 +8701,12 @@ func (c *Cache) wait(
 	}
 
 	if completionErr != nil {
+		if ev := req.CacheEvidence; ev != nil && errors.Is(completionErr, ErrReadVerifyMiss) {
+			// A call asked to be answered from the cache alone is never run, so
+			// the cache did not choose to execute it: its outcome, set before
+			// the answer was known, is none.
+			ev.Outcome = ""
+		}
 		c.callsMu.Lock()
 		oc.waiters--
 		lastWaiter := oc.waiters == 0

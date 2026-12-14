@@ -199,9 +199,10 @@ func exportWriter(r *http.Request) string {
 // spanLine is one exported span as the fake cloud received it. A running
 // span may be exported again when it ends. ParentID is its parent span's ID,
 // empty for a root. Session and Cache are the engine session and cache its
-// resource names. Attrs holds its string attributes, and
-// CacheAttrs, with their types, those that report cache state and span counts:
-// those of the dagger.io/cache. and wcprof. namespaces.
+// resource names. Attrs holds its string attributes, Internal is whether it is
+// one that views do not show (dagger.io/ui.internal), and CacheAttrs, with
+// their types, those that report cache state and span counts: those of the
+// dagger.io/cache. and wcprof. namespaces.
 type spanLine struct {
 	Writer     string            `json:"writer"`
 	Service    string            `json:"service"`
@@ -214,6 +215,7 @@ type spanLine struct {
 	ParentID   string            `json:"parentID,omitempty"`
 	Name       string            `json:"name"`
 	Attrs      map[string]string `json:"attrs,omitempty"`
+	Internal   bool              `json:"internal,omitempty"`
 	CacheAttrs map[string]any    `json:"cacheAttrs,omitempty"`
 }
 
@@ -235,6 +237,7 @@ func spanLines(r *http.Request, req *coltracepb.ExportTraceServiceRequest) []str
 					ParentID:   hex.EncodeToString(span.ParentSpanId),
 					Name:       span.Name,
 					Attrs:      stringAttrs(span.Attributes),
+					Internal:   boolAttr(span.Attributes, "dagger.io/ui.internal"),
 					CacheAttrs: cacheStateAttrs(span.Attributes),
 				}))
 			}
@@ -361,6 +364,15 @@ func stringAttrs(attrs []*commonpb.KeyValue) map[string]string {
 		}
 	}
 	return out
+}
+
+func boolAttr(attrs []*commonpb.KeyValue, key string) bool {
+	for _, kv := range attrs {
+		if kv.Key == key {
+			return kv.Value.GetBoolValue()
+		}
+	}
+	return false
 }
 
 func resourceAttr(attrs []*commonpb.KeyValue, key string) string {

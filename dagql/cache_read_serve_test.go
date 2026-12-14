@@ -873,7 +873,7 @@ func TestACallAskedForFromTheCacheAloneRunsNothing(t *testing.T) {
 	}
 
 	_, err := read("read", true)
-	require.ErrorIs(t, err, errReadVerifyMiss)
+	require.ErrorIs(t, err, ErrReadVerifyMiss)
 	require.EqualValues(t, 0, w.reads.Load())
 
 	res, err := read("read", false)
@@ -887,11 +887,45 @@ func TestACallAskedForFromTheCacheAloneRunsNothing(t *testing.T) {
 	require.EqualValues(t, 1, w.reads.Load())
 
 	_, err = read("volatile", true)
-	require.ErrorIs(t, err, errReadVerifyMiss, "a call that is never cached has nothing to answer from")
+	require.ErrorIs(t, err, ErrReadVerifyMiss, "a call that is never cached has nothing to answer from")
 	require.EqualValues(t, 1, w.reads.Load())
 	_, err = read("volatile", false)
 	require.NoError(t, err)
 	require.EqualValues(t, 2, w.reads.Load())
+}
+
+// A call of a module function that is asked to be answered from the cache alone
+// and is not answered ran nothing, so what the cache decided for it is none, and
+// not that it executed. One that a record answers is a hit by that record.
+func TestAModuleFunctionAskedForFromTheCacheAloneThatIsNotAnsweredIsNotExecuted(t *testing.T) {
+	t.Parallel()
+	w := newServeWorld(t)
+	w.set(1, map[string]int{"a": 5})
+	w.set(2, map[string]int{"a": 5, "noise": 1})
+	ask := func(commit int) (AnyResult, error) {
+		return w.commit(commit).Select(w.ctx, w.srv, Selector{
+			Field:            "fnEvidence",
+			Args:             []NamedInput{{Name: "tag", Value: NewString("t")}},
+			ReadVerifyNoExec: true,
+		})
+	}
+
+	w.evidence = NewCacheDecision()
+	_, err := ask(1)
+	require.ErrorIs(t, err, ErrReadVerifyMiss, "nothing answers it")
+	require.EqualValues(t, 0, w.fns.Load())
+	require.Empty(t, w.evidence.Outcome, "nothing ran, so the cache did not decide to execute")
+
+	w.value(1, "fnEvidence", "t")
+	require.EqualValues(t, 1, w.fns.Load())
+
+	w.evidence = NewCacheDecision()
+	res, err := ask(2)
+	require.NoError(t, err, "the record of the call at the other commit answers it")
+	require.True(t, res.HitCache())
+	require.EqualValues(t, 1, w.fns.Load())
+	require.Equal(t, CacheOutcomeHit, w.evidence.Outcome)
+	require.Equal(t, CacheHitRouteReadRecord, w.evidence.HitRoute)
 }
 
 // The steps of a plan that take what the commit changes are made as the

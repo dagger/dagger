@@ -50,9 +50,11 @@ import (
 // served is passed over, and when no plan has a term that can the function
 // runs.
 
-// errReadVerifyMiss is what a call asked to be answered from the cache alone
-// (CallRequest.ReadVerifyNoExec) returns when it is not.
-var errReadVerifyMiss = errors.New("the call is not answered by what the cache holds")
+// ErrReadVerifyMiss is what a call asked to be answered from the cache alone
+// (CallRequest.ReadVerifyNoExec) returns when it is not. No work failed: the
+// call is a question, and the answer is no, so what reports calls does not
+// report it as a failure.
+var ErrReadVerifyMiss = errors.New("the call is not answered by what the cache holds")
 
 // readServed is the record a call was answered by: what the call at its
 // commit read, and got. The call is indexed as that record, so a call at a

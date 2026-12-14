@@ -163,7 +163,11 @@ func aroundFuncTelemetry(
 		}
 		if seenKeys, seenKeysErr := q.TelemetrySeenKeyStore(ctx); seenKeysErr == nil {
 			repeat := req.DoNotCache && !req.DeduplicateTelemetry
-			if !dagql.ShouldEmitTelemetry(ctx, seenKeys, callDigest.String(), repeat) {
+			seenKey := callDigest.String()
+			if req.ReadVerifyNoExec {
+				seenKey = readVerifySeenKey(seenKey)
+			}
+			if !dagql.ShouldEmitTelemetry(ctx, seenKeys, seenKey, repeat) {
 				recordCallPayloads(ctx, payloadKeys, callDigest.String(), req.ResultCall)
 				return ctx, dagql.NoopDone
 			}
@@ -232,10 +236,14 @@ func aroundFuncTelemetry(
 		attrs = append(attrs, attribute.StringSlice(telemetry.DagInputsAttr, inputs))
 	}
 
-	if isUIInternal(ctx, internalRoot) {
+	// A call asked to be answered from the cache alone is the cache's own
+	// question, which a function's plan makes to see whether another commit's
+	// record answers it. The session's view shows the calls the function
+	// makes, not these, so it is internal, and a row of the calls under it.
+	if isUIInternal(ctx, internalRoot) || req.ReadVerifyNoExec {
 		attrs = append(attrs, attribute.Bool(telemetry.UIInternalAttr, true))
 	}
-	if req.PassthroughTelemetry {
+	if req.PassthroughTelemetry || req.ReadVerifyNoExec {
 		attrs = append(attrs, attribute.Bool(telemetry.UIPassthroughAttr, true))
 	}
 
@@ -268,7 +276,7 @@ func aroundFuncTelemetry(
 			"digest", callDigest.String(),
 		)
 
-		defer EndCallSpan(ctx, span, err)
+		defer EndCallSpan(ctx, span, spanEndError(err))
 		span.SetAttributes(callEndAttrs(ctx, span, req, res, cached)...)
 		logResult(ctx, res, req.ResultCall)
 	}
@@ -343,7 +351,7 @@ func hiddenCallEvidence(ctx context.Context, req *dagql.CallRequest) (context.Co
 	ctx, span := Tracer(ctx).Start(ctx, spanName, trace.WithAttributes(attrs...))
 	initCacheEvidence(span, req)
 	return ctx, func(res dagql.AnyResult, cached bool, err *error) {
-		defer EndCallSpan(ctx, span, err)
+		defer EndCallSpan(ctx, span, spanEndError(err))
 		end := callEndAttrs(ctx, span, req, res, cached)
 		for i, attr := range end {
 			if attr.Key == telemetry.DagOutputAttr {
@@ -358,6 +366,26 @@ func hiddenCallEvidence(ctx context.Context, req *dagql.CallRequest) (context.Co
 // report, apart from its shown calls' keys (hiddenCallEvidence).
 func hiddenCallSeenKey(callDigest string) string {
 	return "hidden:" + callDigest
+}
+
+// readVerifySeenKey is the session's deduplication key of the report of a call
+// asked to be answered from the cache alone (dagql.CallRequest.ReadVerifyNoExec),
+// apart from the keys of the calls that run. Such a call that is not answered
+// ran nothing, and the call of the same digest that the function makes next
+// does: it must report as any call does, which a key they shared would stop.
+func readVerifySeenKey(callDigest string) string {
+	return "read-verify:" + callDigest
+}
+
+// spanEndError is the error a call's span ends with. A call asked to be
+// answered from the cache alone that is not has failed no work, so its span is
+// not a failed one, which a view would show as a failure of the call that made it.
+func spanEndError(err *error) *error {
+	if err != nil && errors.Is(*err, dagql.ErrReadVerifyMiss) {
+		var none error
+		return &none
+	}
+	return err
 }
 
 // isUIInternal reports whether a call's span is internal machinery rather
