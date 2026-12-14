@@ -1,6 +1,7 @@
 package core
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/json"
@@ -35,6 +36,11 @@ const MinFunctionCacheTTLSeconds = 1
 // identity of its function calls. The module serves them at run time, after
 // the cache lookup, so nothing else in the key changes when they do.
 const declaredClientsInput = "declaredClients"
+
+// envSettingsInput puts the values of a constructor's env:// settings into
+// its cache identity. They are sensitive arguments, which the call digest
+// redacts, so a salted hash of them stands in.
+const envSettingsInput = "envSettings"
 
 // declaredGitClientsInput puts the git clients a module's governing config
 // declares into the cache identity of its function calls. They decide whether
@@ -619,21 +625,11 @@ func (fn *ModuleFunction) UserDefault(ctx context.Context, argName string) (*Use
 
 	isConstructor := fn.metadata.Name == ""
 
-	// TODO(workspace-env-expansion): Implement ${VAR} expansion for workspace config string values.
-	//
-	// Spec:
-	// - $VAR and ${VAR} in string config values should resolve to system environment variables
-	// - NO cascading: $FOO always means the system env var FOO, never another config key
-	// - Resolution should go through the Workspace type (gateway for client context access)
-	// - The Workspace type should expose a method for resolving system env vars,
-	//   which can later require approval through interactive prompts, allow/deny policies, value injection
-	// - Consider docker-compose's variable substitution spec as reference for syntax
-	// - For now, string values pass through as-is (no expansion)
-
 	// PATH A: Workspace config (constructor only, no EnvFile)
 	if fn.mod.Self().WorkspaceConfig != nil && isConstructor {
 		val, ok := lookupConfigCaseInsensitive(fn.mod.Self().WorkspaceConfig, arg.Self().OriginalName, arg.Self().Name)
-		if ok {
+		// env:// settings are the caller's, so DynamicInputsForCall sets them.
+		if _, isEnv := envSettingName(arg.Self(), val); ok && !isEnv {
 			return fn.newUserDefault(arg.Self(), configValueToString(val)), true, nil
 		}
 		// Not in workspace config — only fall through to .env if enabled
@@ -706,6 +702,7 @@ func (fn *ModuleFunction) DynamicInputsForCall(
 	agentConcurrencyKey(ctx, req)
 	var ctxArgs []*FunctionArg
 	var workspaceArgs []*FunctionArg
+	var envArgs []*FunctionArg
 	var userDefaults []*UserDefault
 
 	// The decoded args map includes schema defaults, but the call ID only
@@ -720,6 +717,10 @@ func (fn *ModuleFunction) DynamicInputsForCall(
 		argMetadata := argMetadataRes.Self()
 		if explicitArgs[argMetadata.Name] {
 			// was explicitly set by the user, skip
+			continue
+		}
+		if _, ok := fn.envSetting(argMetadata); ok {
+			envArgs = append(envArgs, argMetadata)
 			continue
 		}
 		if argMetadata.TypeDef.Self().Kind != TypeDefKindObject &&
@@ -757,6 +758,10 @@ func (fn *ModuleFunction) DynamicInputsForCall(
 		} else if argMetadata.isContextual() {
 			ctxArgs = append(ctxArgs, argMetadata)
 		}
+	}
+
+	if err := fn.setEnvSettingArgs(ctx, envArgs, args, req); err != nil {
+		return err
 	}
 
 	if len(ctxArgs) > 0 || len(userDefaults) > 0 || len(workspaceArgs) > 0 {
@@ -878,6 +883,71 @@ func (fn *ModuleFunction) DynamicInputsForCall(
 	// A result that used credentials the session lent to a declared client
 	// requires them instead, as the call returns (see Call).
 	return req.SetImplicitInput(ctx, declaredGitClientsInput, dagql.NewString(gitClientsDigest))
+}
+
+// envSetting returns NAME when arg is a constructor arg whose workspace
+// setting is env://NAME.
+func (fn *ModuleFunction) envSetting(arg *FunctionArg) (string, bool) {
+	if fn.metadata.Name != "" || fn.mod.Self().WorkspaceConfig == nil {
+		return "", false
+	}
+	val, _ := lookupConfigCaseInsensitive(fn.mod.Self().WorkspaceConfig, arg.OriginalName, arg.Name)
+	return envSettingName(arg, val)
+}
+
+// setEnvSettingArgs sets each env:// setting from the main client's
+// environment, as a sensitive arg. An unset variable leaves the arg to the
+// module's default, as if there were no setting.
+func (fn *ModuleFunction) setEnvSettingArgs(ctx context.Context, envArgs []*FunctionArg, args map[string]dagql.Input, req *dagql.CallRequest) error {
+	if len(envArgs) == 0 {
+		return nil
+	}
+	query, err := CurrentQuery(ctx)
+	if err != nil {
+		return fmt.Errorf("get current query: %w", err)
+	}
+	mainClient, err := query.NonModuleParentClientMetadata(ctx)
+	if err != nil {
+		return fmt.Errorf("access main client: %w", err)
+	}
+	mainCtx := engine.ContextWithClientMetadata(ctx, mainClient)
+	values := map[string]string{}
+	for _, arg := range envArgs {
+		name, _ := fn.envSetting(arg)
+		value, ok, err := Host{}.LookupEnv(mainCtx, name)
+		if err != nil {
+			return fmt.Errorf("setting %q: read env://%s: %w", arg.Name, name, err)
+		}
+		if !ok {
+			if slices.Contains(fn.mod.Self().RequiredEnvSettings, arg.Name) {
+				return fmt.Errorf("missing required argument: %q (env://%s is not set)", arg.Name, name)
+			}
+			continue
+		}
+		callInput, err := fn.newUserDefault(arg, value).CallInput(ctx)
+		var input dagql.Input
+		if err == nil {
+			input, err = decodeArgJSON(arg, callInput.Value)
+		}
+		if err != nil {
+			// Not wrapped: parse errors quote the value.
+			return fmt.Errorf("setting %q: env://%s is not a valid %s", arg.Name, name, arg.TypeDef.Self().ToType())
+		}
+		args[arg.Name] = input
+		if err := req.SetArgInput(ctx, arg.Name, input, true); err != nil {
+			return err
+		}
+		values[arg.Name] = value
+	}
+	if len(values) == 0 {
+		return nil
+	}
+	encoded, err := json.Marshal(values)
+	if err != nil {
+		return err
+	}
+	handle := SecretHandleFromPlaintext(query.SecretSalt(), encoded)
+	return req.SetImplicitInput(ctx, envSettingsInput, dagql.NewString(string(handle)))
 }
 
 // declaresGitClients reports whether call, a module function's, is keyed on
@@ -1847,6 +1917,34 @@ func lookupConfigCaseInsensitive(m map[string]any, names ...string) (any, bool) 
 		}
 	}
 	return nil, false
+}
+
+// envSettingName returns NAME when val, the setting of arg, is env://NAME and
+// arg is not an object. Object settings already read env:// as a secret.
+func envSettingName(arg *FunctionArg, val any) (string, bool) {
+	s, ok := val.(string)
+	if !ok {
+		return "", false
+	}
+	name, ok := strings.CutPrefix(s, "env://")
+	if !ok || name == "" {
+		return "", false
+	}
+	if arg.TypeDef.Self().Kind == TypeDefKindObject || isObjectListTypeDef(arg.TypeDef.Self()) {
+		return "", false
+	}
+	return name, true
+}
+
+// decodeArgJSON decodes a JSON value as an input of arg's type.
+func decodeArgJSON(arg *FunctionArg, value JSON) (dagql.Input, error) {
+	var decoded any
+	decoder := json.NewDecoder(bytes.NewReader(value))
+	decoder.UseNumber()
+	if err := decoder.Decode(&decoded); err != nil {
+		return nil, err
+	}
+	return arg.TypeDef.Self().ToInput().Decoder().DecodeInput(decoded)
 }
 
 // configValueToString converts a typed config value to its string representation.

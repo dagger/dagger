@@ -14,7 +14,9 @@ package core
 // belongs in migration or compat tests instead of this command spec.
 
 import (
+	"bytes"
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -896,6 +898,104 @@ func (m *Greetings) Joined() string {
 			require.Equal(t, tc.want, strings.TrimSpace(string(out)))
 		})
 	}
+}
+
+// TestWorkspaceSettingsEnvAddress covers primitive settings written as
+// env://NAME: each call reads NAME from the caller's environment, and an unset
+// NAME leaves the argument to the module's default.
+func (WorkspaceSuite) TestWorkspaceSettingsEnvAddress(ctx context.Context, t *testctx.T) {
+	workdir := newWorkspaceSettingsWorkdir(ctx, t, `[modules.envmod]
+source = "envmod"
+main = true
+
+[modules.envmod.settings]
+region = "env://ENVMOD_REGION"
+replicas = "env://ENVMOD_REPLICAS"
+`, workspaceSettingsModuleFixture{relDir: "envmod", name: "envmod", main: `package main
+
+type Envmod struct {
+	Region   string
+	Replicas int
+}
+
+func New(
+	region string,
+	// +default=1
+	replicas int,
+) *Envmod {
+	return &Envmod{Region: region, Replicas: replicas}
+}
+`})
+	// Cached calls are the ones that could miss a changed variable.
+	modConfig := filepath.Join(workdir, "envmod", "dagger.json")
+	config, err := os.ReadFile(modConfig)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(modConfig, bytes.Replace(config, []byte(`,
+  "disableDefaultFunctionCaching": true`), nil, 1), 0o644))
+
+	call := func(t *testctx.T, env []string, args ...string) (string, error) {
+		var stderr bytes.Buffer
+		cmd := hostDaggerCommand(ctx, t, workdir, args...)
+		cmd.Env = append(cmd.Env, env...)
+		cmd.Stderr = &stderr
+		out, err := cmd.Output()
+		if err != nil {
+			return "", fmt.Errorf("%s: %w", stderr.String(), err)
+		}
+		return strings.TrimSpace(string(out)), nil
+	}
+
+	t.Run("reads the caller's environment on every call", func(ctx context.Context, t *testctx.T) {
+		out, err := call(t, []string{"ENVMOD_REGION=eu-west-1", "ENVMOD_REPLICAS=3"}, "call", "region")
+		require.NoError(t, err)
+		require.Equal(t, "eu-west-1", out)
+
+		out, err = call(t, []string{"ENVMOD_REGION=eu-west-1", "ENVMOD_REPLICAS=3"}, "call", "replicas")
+		require.NoError(t, err)
+		require.Equal(t, "3", out)
+
+		out, err = call(t, []string{"ENVMOD_REGION=us-east-1", "ENVMOD_REPLICAS=3"}, "call", "region")
+		require.NoError(t, err)
+		require.Equal(t, "us-east-1", out)
+	})
+
+	t.Run("an empty variable is an empty value", func(ctx context.Context, t *testctx.T) {
+		out, err := call(t, []string{"ENVMOD_REGION="}, "call", "region")
+		require.NoError(t, err)
+		require.Equal(t, "", out)
+	})
+
+	t.Run("an unset variable leaves the module default", func(ctx context.Context, t *testctx.T) {
+		out, err := call(t, []string{"ENVMOD_REGION=eu-west-1"}, "call", "replicas")
+		require.NoError(t, err)
+		require.Equal(t, "1", out)
+	})
+
+	t.Run("an unset variable for a required argument is a missing argument", func(ctx context.Context, t *testctx.T) {
+		_, err := call(t, nil, "call", "replicas")
+		require.ErrorContains(t, err, `missing required argument: "region"`)
+		require.ErrorContains(t, err, "env://ENVMOD_REGION")
+	})
+
+	t.Run("explicit args override the setting", func(ctx context.Context, t *testctx.T) {
+		out, err := call(t, []string{"ENVMOD_REGION=eu-west-1"}, "call", "--region=ap-south-1", "region")
+		require.NoError(t, err)
+		require.Equal(t, "ap-south-1", out)
+	})
+
+	t.Run("an invalid value fails without quoting it", func(ctx context.Context, t *testctx.T) {
+		_, err := call(t, []string{"ENVMOD_REGION=eu-west-1", "ENVMOD_REPLICAS=hunter2"}, "call", "replicas")
+		require.ErrorContains(t, err, `setting "replicas": env://ENVMOD_REPLICAS is not a valid Int`)
+		require.NotContains(t, err.Error(), "hunter2")
+	})
+
+	t.Run("values stay out of progress output", func(ctx context.Context, t *testctx.T) {
+		cmd := hostDaggerCommand(ctx, t, workdir, "--progress=plain", "call", "replicas")
+		cmd.Env = append(cmd.Env, "ENVMOD_REGION=hunter2-region")
+		out, err := cmd.CombinedOutput()
+		require.NoError(t, err, string(out))
+		require.NotContains(t, string(out), "hunter2-region")
+	})
 }
 
 // TestWorkspaceSettingsRemoteWorkspace covers settings discovery against a

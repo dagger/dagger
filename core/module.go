@@ -104,6 +104,12 @@ type Module struct {
 	// When set, constructor args are resolved from this map first.
 	WorkspaceConfig map[string]any
 
+	// RequiredEnvSettings names the required constructor args whose
+	// WorkspaceConfig setting is env://NAME. The schema makes them optional so
+	// the setting can fill them, so a call with NAME unset reports them
+	// missing.
+	RequiredEnvSettings []string
+
 	// When true and workspace settings are set, also load .env defaults
 	// for args not found in those settings. Off by default.
 	DefaultsFromDotEnv bool
@@ -520,9 +526,14 @@ func (mod *Module) ApplyWorkspaceDefaultsToTypeDefs(ctx context.Context, dag *da
 				continue
 			}
 			updatedArg := arg
+			_, isEnv := envSettingName(argSelf, val)
+			if isEnv && !argSelf.TypeDef.Self().Optional && argSelf.DefaultValue == nil {
+				mod.RequiredEnvSettings = append(mod.RequiredEnvSettings, argSelf.Name)
+			}
 			// Object and object-list settings are addresses that resolve at
-			// call time, so they have no default value to show.
-			if argSelf.TypeDef.Self().Kind == TypeDefKindObject || isObjectListTypeDef(argSelf.TypeDef.Self()) {
+			// call time, so they have no default value to show. Neither do
+			// env:// settings, whose value is the caller's.
+			if isEnv || argSelf.TypeDef.Self().Kind == TypeDefKindObject || isObjectListTypeDef(argSelf.TypeDef.Self()) {
 				if !argSelf.TypeDef.Self().Optional {
 					var updatedTypeDef dagql.ObjectResult[*TypeDef]
 					if err := dag.Select(ctx, argSelf.TypeDef, &updatedTypeDef, dagql.Selector{
@@ -1199,6 +1210,7 @@ type persistedModulePayload struct {
 	LegacyDefaultPath             bool                            `json:"legacyDefaultPath,omitempty"`
 	LegacyArgCustomizations       []*modules.ModuleConfigArgument `json:"legacyArgCustomizations,omitempty"`
 	WorkspaceConfig               map[string]any                  `json:"workspaceConfig,omitempty"`
+	RequiredEnvSettings           []string                        `json:"requiredEnvSettings,omitempty"`
 	DefaultsFromDotEnv            bool                            `json:"defaultsFromDotEnv,omitempty"`
 	DisableDefaultFunctionCaching bool                            `json:"disableDefaultFunctionCaching,omitempty"`
 	AsModuleVariantDigest         string                          `json:"asModuleVariantDigest,omitempty"`
@@ -1302,6 +1314,7 @@ func (mod *Module) EncodePersistedObject(ctx context.Context, enc *dagql.Persist
 	persisted.LegacyDefaultPath = mod.LegacyDefaultPath
 	persisted.LegacyArgCustomizations = mod.LegacyArgCustomizations
 	persisted.WorkspaceConfig = mod.WorkspaceConfig
+	persisted.RequiredEnvSettings = mod.RequiredEnvSettings
 	persisted.DefaultsFromDotEnv = mod.DefaultsFromDotEnv
 	persisted.DisableDefaultFunctionCaching = mod.DisableDefaultFunctionCaching
 	persisted.AsModuleVariantDigest = mod.AsModuleVariantDigest
@@ -1427,6 +1440,7 @@ func (*Module) DecodePersistedObject(ctx context.Context, dec *dagql.PersistDeco
 		LegacyDefaultPath:             persisted.LegacyDefaultPath,
 		LegacyArgCustomizations:       persisted.LegacyArgCustomizations,
 		WorkspaceConfig:               persisted.WorkspaceConfig,
+		RequiredEnvSettings:           persisted.RequiredEnvSettings,
 		DefaultsFromDotEnv:            persisted.DefaultsFromDotEnv,
 		DisableDefaultFunctionCaching: persisted.DisableDefaultFunctionCaching,
 		AsModuleVariantDigest:         persisted.AsModuleVariantDigest,
@@ -2980,6 +2994,7 @@ func (mod Module) Clone() *Module {
 		}
 	}
 	cp.LegacyArgCustomizations = append([]*modules.ModuleConfigArgument(nil), mod.LegacyArgCustomizations...)
+	cp.RequiredEnvSettings = slices.Clone(mod.RequiredEnvSettings)
 	return &cp
 }
 

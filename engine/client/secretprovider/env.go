@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 
+	"github.com/dagger/dagger/internal/buildkit/session/secrets"
 	"google.golang.org/grpc/metadata"
 )
 
@@ -44,7 +45,7 @@ func RejectedSecretValue(ctx context.Context) string {
 func envProvider(_ context.Context, name string) ([]byte, error) {
 	v, ok := os.LookupEnv(name)
 	if !ok {
-		return nil, fmt.Errorf("secret env var not found: %q", redactEnvName(name))
+		return nil, fmt.Errorf("secret env var not found: %q: %w", redactEnvName(name), secrets.ErrNotFound)
 	}
 	return []byte(v), nil
 }

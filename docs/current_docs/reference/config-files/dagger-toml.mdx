@@ -64,6 +64,15 @@ Dagger rewrites it to `main` the next time it edits the configuration.
 
 Settings can point at another module's output instead of a literal value — see [Module wiring](../../config/module-wiring.mdx).
 
+A setting for a string, number, boolean, enum or list argument can read an environment variable instead:
+
+```toml
+[modules.deploy.settings]
+region = "env://AWS_REGION"
+```
+
+Dagger reads `AWS_REGION` from the caller's environment on each call. It treats the value as sensitive and shows `***` in traces. If the variable is unset, the setting doesn't apply: the module's default is used, and a required argument with no default is reported as missing. The module still receives the value as plain text, so pass credentials as a `Secret` argument instead — see [Secrets](../../config/secrets.mdx).
+
 ## `[sdks.<name>]`
 
 ```toml
