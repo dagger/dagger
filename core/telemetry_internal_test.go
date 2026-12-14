@@ -2,6 +2,7 @@ package core
 
 import (
 	"context"
+	"fmt"
 	"testing"
 
 	telemetry "github.com/dagger/otel-go"
@@ -133,4 +134,92 @@ func TestSocketServerStopSpan(t *testing.T) {
 	require.NotEqual(t, codes.Error, spans[0].Status().Code)
 	require.True(t, otelprofAttrBool(spans[0], telemetry.CanceledAttr))
 	require.Equal(t, codes.Error, spans[1].Status().Code)
+}
+
+// A call asked to be answered from the cache alone (ReadVerifyNoExec) runs
+// nothing, and the call of the same digest that the function makes next runs:
+// the second reports as every call does. The probe is the cache's question, so
+// its span is one the view does not show, and its miss is an answer, not a
+// failure of the call that asked.
+func TestAroundFuncReportsACallAskedForFromTheCacheAloneApartFromTheCallThatRuns(t *testing.T) {
+	recorder := tracetest.NewSpanRecorder()
+	provider := trace.NewTracerProvider(
+		trace.WithSampler(trace.AlwaysSample()),
+		trace.WithSpanProcessor(recorder),
+	)
+	ctx, root := provider.Tracer("test").Start(t.Context(), "root")
+	defer func() {
+		root.End()
+		require.NoError(t, provider.Shutdown(context.Background()))
+	}()
+	ctx = dagql.ContextWithCache(ctx, nil)
+	ctx = ContextWithQuery(ctx, &Query{Server: &payloadRoutingTestServer{
+		mockServer:   &mockServer{},
+		payloadStore: &testSeenKeys{},
+		spanStore:    &testSpanSeenKeys{},
+	}})
+
+	probe := func(field string, ended error) {
+		_, done := AroundFunc(ctx, &dagql.CallRequest{
+			ResultCall:       testResultCall(field, &Void{}, nil),
+			ReadVerifyNoExec: true,
+		})
+		done(nil, false, &ended)
+	}
+	run := func(field string) {
+		_, done := AroundFunc(ctx, &dagql.CallRequest{ResultCall: testResultCall(field, &Void{}, nil)})
+		var none error
+		done(nil, false, &none)
+	}
+	endedSpans := func(name string) []trace.ReadOnlySpan {
+		var found []trace.ReadOnlySpan
+		for _, span := range recorder.Ended() {
+			if span.Name() == name {
+				found = append(found, span)
+			}
+		}
+		return found
+	}
+
+	miss := fmt.Errorf("verifying the plan: %w", dagql.ErrReadVerifyMiss)
+	probe("note", miss)
+	probe("note", miss)
+	run("note")
+	run("note")
+
+	spans := endedSpans("Query.note")
+	require.Len(t, spans, 2, "one span for the probes, and one for the calls that run")
+	probeSpan, runSpan := spans[0], spans[1]
+	require.True(t, otelprofAttrBool(probeSpan, telemetry.UIInternalAttr), "the view does not show a probe")
+	require.True(t, otelprofAttrBool(probeSpan, telemetry.UIPassthroughAttr), "the calls under a probe are shown")
+	require.NotEqual(t, codes.Error, probeSpan.Status().Code, "a miss is an answer, not a failure")
+	require.False(t, otelprofAttrBool(runSpan, telemetry.UIInternalAttr))
+	require.False(t, otelprofAttrBool(runSpan, telemetry.UIPassthroughAttr))
+	require.NotEqual(t, codes.Error, runSpan.Status().Code)
+
+	// What fails a probe is not its miss: the failure of a call that was
+	// answered from the cache alone stays one.
+	probe("failing", fmt.Errorf("the record is unreadable"))
+	failed := endedSpans("Query.failing")
+	require.Len(t, failed, 1)
+	require.Equal(t, codes.Error, failed[0].Status().Code)
+
+	// A call that runs first leaves the probe of its digest its own report.
+	run("late")
+	probe("late", miss)
+	late := endedSpans("Query.late")
+	require.Len(t, late, 2)
+	require.False(t, otelprofAttrBool(late[0], telemetry.UIInternalAttr))
+	require.True(t, otelprofAttrBool(late[1], telemetry.UIInternalAttr))
+
+	// Under a call the view hides, a probe is reported as hidden calls are, and
+	// its miss is no failure either.
+	_, hiddenDone := AroundFunc(dagql.WithSkip(ctx), &dagql.CallRequest{
+		ResultCall:       testResultCall("hidden", &Void{}, nil),
+		ReadVerifyNoExec: true,
+	})
+	hiddenDone(nil, false, &miss)
+	hidden := endedSpans("hidden")
+	require.Len(t, hidden, 1)
+	require.NotEqual(t, codes.Error, hidden[0].Status().Code)
 }

@@ -788,7 +788,7 @@ The graph lock is taken for that brief look, and never while a step runs.
   function's call, are asked for from the cache alone
   (`Selector.ReadVerifyNoExec`). dagql honors that for every call: after a
   miss by the call's own key, and for a call that is never cached, it returns
-  `errReadVerifyMiss` and runs nothing. A call of a module function that is
+  `ErrReadVerifyMiss` and runs nothing. A call of a module function that is
   asked this way still tries its own records (`serveFromReads`), as it would
   if it were called by a function, and it never runs its callback. Such a call
   has a singleflight key of its own (`concurrencyKey + "\x00read-verify"`),
