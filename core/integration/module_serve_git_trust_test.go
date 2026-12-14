@@ -217,7 +217,15 @@ esac
 func serveGitTrustRepo(ctx context.Context, t *testctx.T, c *dagger.Client, content *core.Directory, token *core.Secret) string {
 	t.Helper()
 
-	gitSrv, _ := gitSmartHTTPServiceDirAuth(ctx, t, c, "", makeGitDir(c, content, "main"), "", token)
+	return serveGitTrustGitDir(ctx, t, c, makeGitDir(c, content, "main"), token)
+}
+
+// serveGitTrustGitDir serves gitDir, a directory holding repo.git as
+// makeGitDir builds it, as serveGitTrustRepo does.
+func serveGitTrustGitDir(ctx context.Context, t *testctx.T, c *dagger.Client, gitDir *core.Directory, token *core.Secret) string {
+	t.Helper()
+
+	gitSrv, _ := gitSmartHTTPServiceDirAuth(ctx, t, c, "", gitDir, "", token)
 	gitSrv, err := gitSrv.Start(ctx)
 	require.NoError(t, err)
 	t.Cleanup(func() { _, _ = gitSrv.Stop(ctx) })

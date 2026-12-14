@@ -197,8 +197,9 @@ func exportWriter(r *http.Request) string {
 }
 
 // spanLine is one exported span as the fake cloud received it. A running
-// span may be exported again when it ends. Session and Cache are the engine
-// session and cache its resource names. Attrs holds its string attributes, and
+// span may be exported again when it ends. ParentID is its parent span's ID,
+// empty for a root. Session and Cache are the engine session and cache its
+// resource names. Attrs holds its string attributes, and
 // CacheAttrs, with their types, those that report cache state and span counts:
 // those of the dagger.io/cache. and wcprof. namespaces.
 type spanLine struct {
@@ -210,6 +211,7 @@ type spanLine struct {
 	Cache      string            `json:"cache,omitempty"`
 	TraceID    string            `json:"traceID"`
 	SpanID     string            `json:"spanID"`
+	ParentID   string            `json:"parentID,omitempty"`
 	Name       string            `json:"name"`
 	Attrs      map[string]string `json:"attrs,omitempty"`
 	CacheAttrs map[string]any    `json:"cacheAttrs,omitempty"`
@@ -230,6 +232,7 @@ func spanLines(r *http.Request, req *coltracepb.ExportTraceServiceRequest) []str
 					Cache:      resourceAttr(attrs, "dagger.io/engine.cache"),
 					TraceID:    hex.EncodeToString(span.TraceId),
 					SpanID:     hex.EncodeToString(span.SpanId),
+					ParentID:   hex.EncodeToString(span.ParentSpanId),
 					Name:       span.Name,
 					Attrs:      stringAttrs(span.Attributes),
 					CacheAttrs: cacheStateAttrs(span.Attributes),
