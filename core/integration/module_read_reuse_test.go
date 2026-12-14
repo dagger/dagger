@@ -43,15 +43,17 @@ func (ModuleSuite) TestGitModuleCallAnsweredAtAnotherCommit(ctx context.Context,
 		WithExec([]string{"apk", "add", "git"}).
 		With(gitUserConfig).
 		WithWorkdir("/work").
-		WithNewFile("dagger.toml", "[modules.probe]\nsource = \".dagger/modules/probe\"\nmain = true\n\n[modules.marked]\nsource = \".dagger/modules/marked\"\n\n[modules.unmarked]\nsource = \".dagger/modules/unmarked\"\n\n[modules.test]\nsource = \".dagger/modules/cache-random\"\n").
+		WithNewFile("dagger.toml", "[modules.probe]\nsource = \".dagger/modules/probe\"\nmain = true\n\n[modules.marked]\nsource = \".dagger/modules/marked\"\n\n[modules.unmarked]\nsource = \".dagger/modules/unmarked\"\n\n[modules.test]\nsource = \".dagger/modules/cache-random\"\n\n[modules.holder]\nsource = \".dagger/modules/holder\"\n").
 		WithDirectory(".dagger/modules/probe", fixture("module-read-reuse")).
 		WithDirectory(".dagger/modules/dep", fixture("module-read-reuse-dep")).
 		WithDirectory(".dagger/modules/ctor", fixture("module-read-reuse-ctor")).
+		WithDirectory(".dagger/modules/holder", fixture("module-read-reuse-holder")).
 		// the modules are this test's own, so what they return is not shared
 		// with another test's
 		WithNewFile(".dagger/modules/probe/nonce.go", "package main\n\nconst nonce = \""+rand.Text()+"\"\n").
 		WithNewFile(".dagger/modules/dep/nonce.go", "package main\n\nconst nonce = \""+rand.Text()+"\"\n").
 		WithNewFile(".dagger/modules/ctor/nonce.go", "package main\n\nconst nonce = \""+rand.Text()+"\"\n").
+		WithNewFile(".dagger/modules/holder/nonce.go", "package main\n\nconst nonce = \""+rand.Text()+"\"\n").
 		// a module with the entrypoint the engine generates for a Go module,
 		// as the modules of dagger/dagger have, and so a module the Go module
 		// it depends on builds
@@ -106,7 +108,7 @@ func (ModuleSuite) TestGitModuleCallAnsweredAtAnotherCommit(ctx context.Context,
 		t.Helper()
 		raw, err := cloud.reader.
 			WithEnvVariable("CACHEBUSTER", rand.Text()).
-			WithExec([]string{"sh", "-c", `grep -E '"name":"((Probe|Dep|Ctor|Marked|Unmarked|Test)\.|Query\.test")' /events/` + cloud.eventsID + `/v1/traces.json.spans | grep dagger.io/cache.outcome || true`}).
+			WithExec([]string{"sh", "-c", `grep -E '"name":"((Probe|Dep|Ctor|Marked|Unmarked|Test|Holder)\.|Query\.(test|holder)")' /events/` + cloud.eventsID + `/v1/traces.json.spans | grep dagger.io/cache.outcome || true`}).
 			Stdout(ctx)
 		require.NoError(t, err)
 		var spans []span
@@ -298,6 +300,51 @@ func (ModuleSuite) TestGitModuleCallAnsweredAtAnotherCommit(ctx context.Context,
 	ranKept(t, spans["Probe.sourced"])
 	ranKept(t, spans["Dep.fingerprint"])
 	require.NotEqual(t, sourcedA, sourcedC, "the source of the module changed")
+
+	// A module whose constructor keeps an object of a module it depends on, as
+	// a private field. The object is the same content at another commit when
+	// its module's code is, and a function that calls it makes the call again
+	// on the object the module holds at that commit.
+	holder := func(tag, function string) (string, map[string]span) {
+		t.Helper()
+		return callOn("Holder", []string{"holder"}, tag, function)
+	}
+	holderPureA, spans := holder("a", "pure")
+	ranKept(t, spans["Holder.pure"])
+	holderCallA, spans := holder("a", "call")
+	ranKept(t, spans["Holder.call"])
+	holderPureB, spans := holder("b", "pure")
+	answeredByRecord(t, spans["Holder.pure"], "0")
+	require.Equal(t, holderPureA, holderPureB, "the note changed, which the function did not read")
+	holderCallB, spans := holder("b", "call")
+	answeredByReplayedRecord(t, spans["Holder.call"])
+	require.Equal(t, holderCallA, holderCallB, "the note changed, which neither the function nor the object it holds read")
+	// The step of the record that calls Dep.pure is made on the object the
+	// module holds at b, where the call of Probe.nested at b made the same call
+	// on the dependency before: a hit by its recipe. The object held at a, as
+	// the plan would name it without a place for the object, is a call that
+	// nobody made at b, which the function's own record answers (read-record).
+	require.Equal(t, "hit", spans["Dep.pure"].Attrs["dagger.io/cache.outcome"])
+	require.Equal(t, "recipe", spans["Dep.pure"].Attrs["dagger.io/cache.hit.route"], "the call of the object the module holds at b")
+	// A function that calls a function of the held object that reads the note
+	// of the workspace the call is made in: at a commit where the note is the
+	// same it is answered, and where the note changed it runs.
+	holderNoteA, spans := holder("a", "call-note")
+	ranKept(t, spans["Holder.callNote"])
+	require.True(t, strings.HasSuffix(holderNoteA, ":a"), holderNoteA)
+	holderNoteA2, spans := holder("a2", "call-note")
+	answeredByReplayedRecord(t, spans["Holder.callNote"])
+	require.Equal(t, holderNoteA, holderNoteA2, "the note did not change")
+	holderNoteB, spans := holder("b", "call-note")
+	ranKept(t, spans["Holder.callNote"])
+	require.True(t, strings.HasSuffix(holderNoteB, ":b"), "the note changed, which the held object read: %s", holderNoteB)
+	// The object's module changed, so the object is another one.
+	holderPureD, spans := holder("d", "pure")
+	ranKept(t, spans["Holder.pure"])
+	require.NotEqual(t, holderPureA, holderPureD, "the module of the held object changed")
+	holderCallD, spans := holder("d", "call")
+	ranKept(t, spans["Holder.call"])
+	require.NotEqual(t, holderCallA, holderCallD, "the module of the held object changed")
 
 	// a function that reads a workspace file it was not given
 	note, spans := call("a", "note")

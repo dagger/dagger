@@ -21,13 +21,15 @@ import (
 //   - The base is what the function does whatever the commit: the module's
 //     static implementation (Module.StaticImplementationDigest), the field,
 //     its view and return type, and the arguments that are values.
-//   - The slot is the receiver, a module object that carries the commit
+//   - The slots are the receiver, a module object that carries the commit
 //     through the module it holds, when the module is served from a revision
-//     of a Git tree (ModuleSource.CarriesRevision). A plan makes its calls on
-//     what the receiver is at the commit of the call.
+//     of a Git tree (ModuleSource.CarriesRevision), and the objects of other
+//     such modules that it holds. A plan makes its calls on what each is at
+//     the commit of the call.
 //   - The other inputs are the receiver's own content, collected as its module
-//     is static (the same fields at two commits are the same input), and the
-//     arguments that are results, which a record is keyed by as any call is.
+//     is static, and as the modules of the objects it holds are (the same
+//     fields at two commits are the same input), and the arguments that are
+//     results, which a record is keyed by as any call is.
 //   - The server and the context make the calls of a plan again as the
 //     function makes them, from the module as it is at the commit
 //     (ActiveModuleCall).
@@ -83,6 +85,9 @@ func (h *moduleReadHook) Prepare(ctx context.Context, req *dagql.CallRequest) (*
 	content := NewCollectedContent()
 	content.moduleDigests[obj.Module.Self()] = static
 	content.moduleDigests[mod.Self()] = static
+	if mod.Self().GetSource().CarriesRevision() {
+		content.held = &heldObjects{}
+	}
 	typ := &ModuleObjectType{mod: obj.Module, typeDef: obj.TypeDef}
 	if err := typ.CollectContent(ctx, receiver, content); err != nil {
 		return nil, fmt.Errorf("collect content of the receiver: %w", err)
@@ -153,7 +158,7 @@ func (h *moduleReadHook) Prepare(ctx context.Context, req *dagql.CallRequest) (*
 		},
 	}
 	if mod.Self().GetSource().CarriesRevision() {
-		call.Slots = []dagql.AnyResult{receiver}
+		call.Slots = append([]dagql.AnyResult{receiver}, content.held.results...)
 	}
 	return call, nil
 }
