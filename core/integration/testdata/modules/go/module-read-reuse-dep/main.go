@@ -44,6 +44,16 @@ func (m *Dep) Note(ctx context.Context) (string, error) {
 	return rand.Text() + ":" + strings.TrimSpace(note), nil
 }
 
+// NoteOf reads a file of the workspace it is given, which the commit decides.
+// Its result changes whenever its body runs.
+func (m *Dep) NoteOf(ctx context.Context, ws *dagger.Workspace) (string, error) {
+	note, err := ws.File("notes/unrelated.md").Contents(ctx)
+	if err != nil {
+		return "", err
+	}
+	return rand.Text() + ":" + strings.TrimSpace(note), nil
+}
+
 // WithNothing returns an object of the module, as a method that is called in a
 // chain does.
 func (m *Dep) WithNothing() *Dep {

@@ -120,8 +120,8 @@ func (WorkspaceSuite) TestGitWorkspaceIdentity(ctx context.Context, t *testctx.T
 
 	t.Run("a check on the same commit is a cache hit in a new session", func(ctx context.Context, t *testctx.T) {
 		remoteRef := remote(ctx, t)
-		first := workspaceIdentityCall(ctx, t, ctr, "-W", remoteRef, "check")
-		second := workspaceIdentityCall(ctx, t, ctr, "-W", remoteRef, "check")
+		first := workspaceIdentityCall(ctx, t, ctr, "-W", remoteRef, "check-nonce")
+		second := workspaceIdentityCall(ctx, t, ctr, "-W", remoteRef, "check-nonce")
 		require.Equal(t, first, second, "a check given the same Git workspace must not run again")
 	})
 
@@ -223,8 +223,8 @@ func (WorkspaceSuite) TestGitWorkspaceIdentity(ctx context.Context, t *testctx.T
 
 	t.Run("a check on other content runs again", func(ctx context.Context, t *testctx.T) {
 		require.NotEqual(t,
-			workspaceIdentityCall(ctx, t, ctr, "-W", remote(ctx, t), "check"),
-			workspaceIdentityCall(ctx, t, ctr, "-W", remote(ctx, t), "check"))
+			workspaceIdentityCall(ctx, t, ctr, "-W", remote(ctx, t), "check-nonce"),
+			workspaceIdentityCall(ctx, t, ctr, "-W", remote(ctx, t), "check-nonce"))
 	})
 }
 

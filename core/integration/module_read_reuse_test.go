@@ -16,24 +16,49 @@ import (
 	"strings"
 	"time"
 
+	"dagger.io/dagger"
 	"dagger.io/dagger/core"
 	"github.com/dagger/testctx"
 	"github.com/stretchr/testify/require"
 )
 
-// A function that reads nothing of its commit is answered at another commit
-// by the record of its call, as long as nothing its module runs from has
-// changed. So is one that reads only what its module is made of, which the
-// commit decides through the module's files alone, and one of a module whose
-// entrypoint is generated, as the modules of dagger/dagger have. A function
-// that reads what the commit decides is not, whether it reads through the
-// workspace of its session or through one it is given: a workspace of a Git
-// tree is the commit, and what the function reads of it is what a record
-// compares. A module that runs its functions in a process its entrypoint
-// cannot tell apart from the entrypoint's other execs is not answered either.
-func (ModuleSuite) TestGitModuleCallAnsweredAtAnotherCommit(ctx context.Context, t *testctx.T) {
-	c := connect(ctx, t)
+// span is what the engine reported of a call of a module function: what its
+// cache decided.
+type span struct {
+	SpanID string            `json:"spanID"`
+	Name   string            `json:"name"`
+	Attrs  map[string]string `json:"attrs"`
+}
 
+// moduleReadReuse is a repository of the fixture modules at several commits, a
+// dev engine that reports what its cache decided for each call, and a client of
+// the engine that makes calls at a commit and says what the cache decided.
+type moduleReadReuse struct {
+	// fixture is a fixture module's directory.
+	fixture func(name string) *core.Directory
+	repoDir *core.Directory
+	// repo is the address of the repository, and sha the commit of each tag.
+	repo string
+	sha  map[string]string
+	// image is an image by digest, which no read of the workspace's lock
+	// resolves.
+	image  string
+	client *core.Container
+
+	callAt func(ctr *core.Container, workspace, label, object string, path []string, function string, args ...string) (string, map[string]span)
+	callOn func(object string, path []string, tag, function string, args ...string) (string, map[string]span)
+	call   func(tag, function string, args ...string) (string, map[string]span)
+
+	answeredByRecord         func(t *testctx.T, s span, steps string)
+	answeredByReplayedRecord func(t *testctx.T, s span)
+	ranKept                  func(t *testctx.T, s span)
+	ranUnrecorded            func(t *testctx.T, s span, reason, by string)
+}
+
+// newModuleReadReuse makes the repository, starts the engine and connects the
+// client. A test makes its own, so that what one test's modules return is not
+// shared with another's.
+func newModuleReadReuse(ctx context.Context, t *testctx.T, c *dagger.Client) *moduleReadReuse {
 	fixture := func(name string) *core.Directory {
 		return core.NewQuery(c).Host().Directory(testDataPath(t, "modules", "go", name))
 	}
@@ -98,11 +123,6 @@ func (ModuleSuite) TestGitModuleCallAnsweredAtAnotherCommit(ctx context.Context,
 	t.Cleanup(func() { _, _ = engine.Stop(ctx) })
 	client := telemetrySplitClient(ctx, t, c, daggerCliFile(t, c), engine, cloud)
 
-	type span struct {
-		SpanID string            `json:"spanID"`
-		Name   string            `json:"name"`
-		Attrs  map[string]string `json:"attrs"`
-	}
 	seen := map[string]bool{}
 	// readSpans reads the calls of the test's own modules that the engine
 	// reported. The file holds every span it reports, thousands of them, which
@@ -232,6 +252,33 @@ func (ModuleSuite) TestGitModuleCallAnsweredAtAnotherCommit(ctx context.Context,
 			require.Equal(t, by, s.Attrs["dagger.io/cache.read.unrecorded_call"], s.Name)
 		}
 	}
+
+	return &moduleReadReuse{
+		fixture: fixture, repoDir: repoDir, repo: repo, sha: sha, image: image, client: client,
+		callAt: callAt, callOn: callOn, call: call,
+		answeredByRecord: answeredByRecord, answeredByReplayedRecord: answeredByReplayedRecord,
+		ranKept: ranKept, ranUnrecorded: ranUnrecorded,
+	}
+}
+
+// A function that reads nothing of its commit is answered at another commit
+// by the record of its call, as long as nothing its module runs from has
+// changed. So is one that reads only what its module is made of, which the
+// commit decides through the module's files alone, and one of a module whose
+// entrypoint is generated, as the modules of dagger/dagger have. A function
+// that reads what the commit decides is not, whether it reads through the
+// workspace of its session or through one it is given: a workspace of a Git
+// tree is the commit, and what the function reads of it is what a record
+// compares. A module that runs its functions in a process its entrypoint
+// cannot tell apart from the entrypoint's other execs is not answered either.
+func (ModuleSuite) TestGitModuleCallAnsweredAtAnotherCommit(ctx context.Context, t *testctx.T) {
+	c := connect(ctx, t)
+
+	h := newModuleReadReuse(ctx, t, c)
+	repoDir, repo, sha, image, client := h.repoDir, h.repo, h.sha, h.image, h.client
+	callAt, callOn, call := h.callAt, h.callOn, h.call
+	answeredByRecord, answeredByReplayedRecord := h.answeredByRecord, h.answeredByReplayedRecord
+	ranKept, ranUnrecorded := h.ranKept, h.ranUnrecorded
 
 	// a function that reads nothing
 	atA, spans := call("a", "pure")
@@ -453,7 +500,13 @@ func (ModuleSuite) TestGitModuleCallAnsweredAtAnotherCommit(ctx context.Context,
 	builderB, spans := builder("b")
 	answeredByRecord(t, spans["ProbeBuilder.withWorkspace"], "0")
 	require.True(t, strings.HasSuffix(builderB, ":b"), "the note changed, which the builder's workspace holds: %s", builderB)
-
+	// The workspace the builder keeps is the commit itself, a place of the plan as
+	// the receiver is: the call that follows is answered at a commit where the
+	// note is the one it read, whatever else of the repository changed.
+	builderA2, spans := builder("a2")
+	answeredByRecord(t, spans["ProbeBuilder.withWorkspace"], "0")
+	require.Equal(t, builderA, builderA2, "the file it read did not change")
+	answeredByRecord(t, spans["ProbeBuilder.note"], "1")
 	// A function that returns the ID of the workspace it is given, as a string.
 	// The ID names the commit as the workspace is, so a call at another commit
 	// is not answered with the ID of the first, which a function that loads it
@@ -621,4 +674,82 @@ func (ModuleSuite) TestGitModuleCallAnsweredAtAnotherCommit(ctx context.Context,
 		[]string{"-m", repo + "/.dagger/modules/probe@" + sha["a"]}, "note")
 	ranUnrecorded(t, spans["Probe.note"], "uncheckable_read", "Query.currentWorkspace")
 	require.True(t, strings.HasSuffix(hostNote, ":b"), "the file of the checkout, which the module read, and not the file of the commit: %s", hostNote)
+}
+
+// A call whose receiver, arguments and dependencies share the workspace of a
+// Git tree is answered at another commit as one that shares none: the
+// workspace is one place of the call's plan, whoever holds it. This is a
+// receiver that keeps the workspace its function is given, a function that
+// gives it to a dependency's function, and a module that is loaded from the
+// client's own disk.
+func (ModuleSuite) TestGitModuleCallsThatShareAWorkspace(ctx context.Context, t *testctx.T) {
+	c := connect(ctx, t)
+
+	h := newModuleReadReuse(ctx, t, c)
+	fixture, repo, sha, client := h.fixture, h.repo, h.sha, h.client
+	callAt, callOn, call := h.callAt, h.callOn, h.call
+	answeredByRecord := h.answeredByRecord
+	ranKept, ranUnrecorded := h.ranKept, h.ranUnrecorded
+
+	// A function that is given the workspace of the session, called on a builder
+	// that keeps the same workspace, as it is on the command line: the receiver
+	// and the argument are one place of the plan.
+	compare := func(tag string) (string, map[string]span) {
+		t.Helper()
+		return callOn("Probe", nil, tag, "builder", "with-workspace", "compare")
+	}
+	compareA, spans := compare("a")
+	ranKept(t, spans["ProbeBuilder.compare"])
+	compareA2, spans := compare("a2")
+	require.Equal(t, compareA, compareA2, "the file it read did not change")
+	answeredByRecord(t, spans["ProbeBuilder.compare"], "1")
+	compareB, spans := compare("b")
+	require.True(t, strings.HasSuffix(compareB, ":b:b"), "the note changed, which the function read: %s", compareB)
+	ranKept(t, spans["ProbeBuilder.compare"])
+	// A function that gives the workspace it is given to a function of a module it
+	// depends on: both are answered at a commit where the note is the one they
+	// read, and run where it is not.
+	throughA, spans := call("a", "through")
+	ranKept(t, spans["Probe.through"])
+	ranKept(t, spans["Dep.noteOf"])
+	require.True(t, strings.HasSuffix(throughA, ":a"), throughA)
+	throughA2, spans := call("a2", "through")
+	require.Equal(t, throughA, throughA2, "the file it read did not change")
+	answeredByRecord(t, spans["Probe.through"], "2")
+	answeredByRecord(t, spans["Dep.noteOf"], "1")
+	throughB, spans := call("b", "through")
+	require.True(t, strings.HasSuffix(throughB, ":b"), "the note changed, which the dependency read: %s", throughB)
+	ranKept(t, spans["Probe.through"])
+	ranKept(t, spans["Dep.noteOf"])
+
+	// A module loaded from a directory of the client's disk carries no revision,
+	// and a client that is given the workspace of a Git tree can still have it
+	// read a commit: a call on an object that keeps the workspace is answered at
+	// a commit where the file it reads is the one it read, as it is for a module
+	// loaded from Git, and runs where it is not.
+	local := client.
+		WithDirectory("/mods/probe", fixture("module-read-reuse-local")).
+		WithNewFile("/mods/probe/nonce.go", "package main\n\nconst nonce = \""+rand.Text()+"\"\n")
+	localBuilder := func(tag string) (string, map[string]span) {
+		t.Helper()
+		return callAt(local, repo+"@"+sha[tag], "a module on the client's disk, at "+tag, "Probe",
+			[]string{"-m", "/mods/probe"}, "builder", "with-workspace", "note")
+	}
+	localA, spansA := localBuilder("a")
+	localA2, spansA2 := localBuilder("a2")
+	localB, spansB := localBuilder("b")
+	require.True(t, strings.HasSuffix(localA, ":a"), localA)
+	require.True(t, strings.HasSuffix(localB, ":b"), "the note changed, which the builder's workspace holds: %s", localB)
+	require.Equal(t, localA, localA2, "the file it read did not change")
+	ranKept(t, spansA["ProbeBuilder.note"])
+	answeredByRecord(t, spansA2["ProbeBuilder.note"], "1")
+	ranKept(t, spansB["ProbeBuilder.note"])
+
+	// A receiver that keeps a workspace whose files are on the client's disk,
+	// which no commit decides, is no record's, as a call that is given one is not.
+	checkout := client.WithDirectory("/checkout", h.repoDir)
+	_, spans = callAt(checkout, "/checkout", "a checkout on the client's disk, with a module from Git", "Probe",
+		[]string{"-m", repo + "/.dagger/modules/probe@" + sha["a"]}, "builder", "with-workspace", "note")
+	ranUnrecorded(t, spans["ProbeBuilder.withWorkspace"], "hook_declined", "")
+	ranUnrecorded(t, spans["ProbeBuilder.note"], "hook_declined", "")
 }

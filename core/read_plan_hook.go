@@ -24,12 +24,12 @@ import (
 //     its view and return type, and the arguments that are values.
 //   - The slots are the receiver, a module object that carries the commit
 //     through the module it holds, when the module is served from a revision
-//     of a Git tree (ModuleSource.CarriesRevision), and the objects of other
-//     such modules that it holds. A plan makes its calls on what each is at
-//     the commit of the call.
-//   - The workspaces the call is given that read a Git tree are slots as
-//     well: the commit itself, which a plan makes its calls on. A workspace
-//     the call is given that is identified by its content in another way is an
+//     of a Git tree (ModuleSource.CarriesRevision), the objects of other such
+//     modules that it holds, and the workspaces of a Git tree that it holds or
+//     that the call is given: the commit itself. A workspace that is held and
+//     given too is one slot, whose number the content and the arguments hash.
+//     A plan makes its calls on what each slot is at the commit of the call.
+//   - A workspace that is identified by its content in another way is an
 //     input, and one that is a client's host is none a record can be keyed by.
 //   - The other inputs are the receiver's own content, collected as its module
 //     is static, and as the modules of the objects it holds are (the same
@@ -77,9 +77,7 @@ func (h *moduleReadHook) Prepare(ctx context.Context, req *dagql.CallRequest) (*
 	// whichever commit its module is served from.
 	content := NewCollectedContent()
 	content.moduleDigests[mod.Self()] = static
-	if mod.Self().GetSource().CarriesRevision() {
-		content.held = &heldObjects{}
-	}
+	content.held = &heldObjects{}
 	var receiver dagql.AnyResult
 	if req.Receiver != nil {
 		receiver, err = dagql.ResultOfRef(ctx, srv, req.Receiver)
@@ -95,18 +93,15 @@ func (h *moduleReadHook) Prepare(ctx context.Context, req *dagql.CallRequest) (*
 		if err := typ.CollectContent(ctx, receiver, content); err != nil {
 			return nil, fmt.Errorf("collect content of the receiver: %w", err)
 		}
+		if content.held.uncheckable {
+			// the receiver keeps a workspace whose files are a client's, which a
+			// commit does not decide
+			return nil, nil
+		}
 	}
 
-	base := hashutil.NewHasher().
-		WithString("ModuleFunction.read").
-		WithString(static.String()).
-		WithString(req.Field).
-		WithString(string(req.View)).
-		WithString(fn.metadata.ReturnType.Self().ToType().String())
+	base := readBase(fn, static, req)
 	inputs := []dagql.ReadPlanInput{{Digest: content.Digest()}}
-	// the workspaces the call is given that are the commit itself, which a
-	// plan makes its calls on as it does on the receiver
-	var workspaces []dagql.AnyResult
 	base = base.WithDelim()
 	for _, arg := range req.Args {
 		if arg == nil {
@@ -124,7 +119,7 @@ func (h *moduleReadHook) Prepare(ctx context.Context, req *dagql.CallRequest) (*
 			}
 			if ws, ok := dagql.UnwrapAs[*Workspace](res); ok {
 				var keyable bool
-				if inputs, workspaces, keyable = keyWorkspaceArg(base, inputs, workspaces, res, ws); !keyable {
+				if inputs, content.held.results, keyable = keyWorkspaceArg(base, inputs, content.held.results, res, ws); !keyable {
 					// a workspace whose files are a client's, which a commit
 					// does not decide
 					base.Close()
@@ -174,14 +169,31 @@ func (h *moduleReadHook) Prepare(ctx context.Context, req *dagql.CallRequest) (*
 			return WithActiveModuleCall(ctx, NewActiveModuleCall(mod, deps))
 		},
 	}
-	if mod.Self().GetSource().CarriesRevision() {
-		if receiver != nil {
-			call.Slots = append(call.Slots, receiver)
-		}
-		call.Slots = append(call.Slots, content.held.results...)
+	if receiver != nil && mod.Self().GetSource().CarriesRevision() {
+		call.Slots = append(call.Slots, receiver)
 	}
-	call.Slots = append(call.Slots, workspaces...)
+	call.Slots = append(call.Slots, content.held.results...)
 	return call, nil
+}
+
+// readBase starts the base of a call, with what the function does whatever the
+// commit before its arguments: its module's static implementation, the type of
+// the object it is a method of, the field, its view and its return type. Two
+// types of one module can have a method of the same name, which the type tells
+// apart. A call with no receiver, as the constructor of a module, is a method
+// of no type, whatever the type it returns.
+func readBase(fn *ModuleFunction, static digest.Digest, req *dagql.CallRequest) *hashutil.Hasher {
+	var receiverType string
+	if req.Receiver != nil && fn.objDef != nil {
+		receiverType = fn.objDef.Name
+	}
+	return hashutil.NewHasher().
+		WithString("ModuleFunction.read").
+		WithString(static.String()).
+		WithString(receiverType).
+		WithString(req.Field).
+		WithString(string(req.View)).
+		WithString(fn.metadata.ReturnType.Self().ToType().String())
 }
 
 // servedDeps are the modules a function of the module is served, as the
