@@ -364,6 +364,74 @@ func TestRecordCacheEvidenceMappingReadPlansChecked(t *testing.T) {
 	}
 }
 
+// A call of a module function that ran and left no record of what it read says
+// why, as a fixed code, and the call that ended its chance of a record when a
+// call it made did. A call that kept a record, or that did not run, says
+// neither.
+func TestRecordCacheEvidenceMappingReadUnrecorded(t *testing.T) {
+	t.Parallel()
+	selfDig := digest.FromString("evidence-read-unrecorded-self")
+	for _, tc := range []struct {
+		name     string
+		outcome  dagql.CacheOutcome
+		code     string
+		call     string
+		expected map[string]string
+	}{
+		{
+			name:    "a call the function made ended it",
+			outcome: dagql.CacheOutcomeExecuted,
+			code:    dagql.ReadUnrecordedUncheckableRead,
+			call:    "Query.currentWorkspace",
+			expected: map[string]string{
+				telemetryattrs.CacheReadUnrecordedAttr:     "uncheckable_read",
+				telemetryattrs.CacheReadUnrecordedCallAttr: "Query.currentWorkspace",
+			},
+		},
+		{
+			name:    "the hook declined",
+			outcome: dagql.CacheOutcomeExecuted,
+			code:    dagql.ReadUnrecordedHookDeclined,
+			expected: map[string]string{
+				telemetryattrs.CacheReadUnrecordedAttr: "hook_declined",
+			},
+		},
+		{
+			name:    "a record was kept",
+			outcome: dagql.CacheOutcomeExecuted,
+		},
+		{
+			name:    "a hit is not a run",
+			outcome: dagql.CacheOutcomeHit,
+			code:    dagql.ReadUnrecordedHookDeclined,
+			call:    "Probe.head",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			sr, span := evidenceTestRecordingSpan(t)
+			span.SetAttributes(appendCacheEvidenceAttrs(context.Background(), nil, &dagql.CacheDecision{
+				Outcome:               tc.outcome,
+				ReadUnrecorded:        tc.code,
+				ReadUnrecordedCall:    tc.call,
+				MissUnknownInputIndex: -1,
+				SelfDigest:            selfDig,
+				PairingDigest:         selfDig,
+			}, nil)...)
+
+			got := evidenceTestCacheAttrs(t, evidenceTestEndedAttrs(t, sr, span))
+			want := map[string]string{
+				telemetryattrs.CacheContractAttr:      telemetryattrs.CacheContractV1,
+				telemetryattrs.CacheOutcomeAttr:       string(tc.outcome),
+				telemetryattrs.CacheSelfDigestAttr:    selfDig.String(),
+				telemetryattrs.CachePairingDigestAttr: selfDig.String(),
+			}
+			maps.Copy(want, tc.expected)
+			assert.DeepEqual(t, got, want)
+		})
+	}
+}
+
 // A serve-time miss stamps its reason on the executed call. The remote fact of
 // the hit it gave up rides along only as chosen_remote, never as a hit fact. A
 // call that joined after one stamps neither.

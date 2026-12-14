@@ -687,7 +687,7 @@ func (r ObjectResult[T]) preselect(ctx context.Context, srv *Server, sel Selecto
 	ctx, marks := planningReadMarks(ctx)
 	defer func() {
 		if rerr != nil {
-			planFailed(callerCtx)
+			planFailed(callerCtx, r.class.TypeName()+"."+sel.Field)
 		}
 	}()
 	view := sel.View

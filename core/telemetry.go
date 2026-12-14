@@ -512,6 +512,12 @@ func appendCacheEvidenceAttrs(ctx context.Context, attrs []attribute.KeyValue, e
 			attribute.String(telemetryattrs.CacheReadPlansCheckedAttr, strconv.Itoa(ev.ReadPlansChecked)),
 			attribute.String(telemetryattrs.CacheReadStepsCheckedAttr, strconv.Itoa(ev.ReadStepsChecked)))
 	}
+	if ev.Outcome == dagql.CacheOutcomeExecuted && ev.ReadUnrecorded != "" {
+		attrs = append(attrs, attribute.String(telemetryattrs.CacheReadUnrecordedAttr, ev.ReadUnrecorded))
+		if ev.ReadUnrecordedCall != "" {
+			attrs = append(attrs, attribute.String(telemetryattrs.CacheReadUnrecordedCallAttr, ev.ReadUnrecordedCall))
+		}
+	}
 	attrs = appendAdoptionAttrs(attrs, ev)
 	attrs = appendPersistedAttr(attrs, ev)
 	if ev.LookupAtUnixNano != 0 {

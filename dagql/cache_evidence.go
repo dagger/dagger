@@ -78,6 +78,15 @@ type CacheDecision struct {
 	ReadPlansChecked int
 	ReadStepsChecked int
 
+	// ReadUnrecorded is, for a call of a module function that ran, why what
+	// it read was not recorded, as one of the fixed codes ReadUnrecorded...:
+	// no call of the function at another commit can be answered from this one.
+	// ReadUnrecordedCall is the call that ended the function's chance of a
+	// record (Type.field), when a call it made did. Both are "" when a record
+	// was kept, and for a call that failed.
+	ReadUnrecorded     string
+	ReadUnrecordedCall string
+
 	// LookupAtUnixNano is the time the lookup chose its candidates, under
 	// egraphMu; 0 when no lookup ran.
 	LookupAtUnixNano int64

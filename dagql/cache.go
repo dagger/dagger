@@ -4808,6 +4808,11 @@ type ongoingCall struct {
 	// (cachedReadContext).
 	readCollector *ReadCollector
 	resolverMarks *readMarks
+	// readUnrecorded is why the call has no record of what its function read,
+	// when it has none: from the hook before the function ran, or from the
+	// collector when it finished (finishReadWork, in the callback's
+	// goroutine, so read after the call completes).
+	readUnrecorded readUnrecorded
 	// readServed is the record that answered the call before its callback
 	// ran, when one did (serveFromReads), and readHit is whether one did.
 	// Set in the callback's goroutine, so read after the call completes.
@@ -8275,9 +8280,16 @@ func (c *Cache) getOrInitCallInner(
 	// A call keyed to its session is made again in every session: no record
 	// of it answers a call at another commit, and its own resolver's marks
 	// are what its result carries.
-	var readCollector *ReadCollector
-	if req.ReadMetadata.PlanHook != nil && !req.ResultCall.SessionBound() {
-		readCollector = c.beginReadRecord(ctx, req)
+	var (
+		readCollector *ReadCollector
+		unrecorded    readUnrecorded
+	)
+	if req.ReadMetadata.PlanHook != nil {
+		if req.ResultCall.SessionBound() {
+			unrecorded = readUnrecorded{code: ReadUnrecordedKeyedToSession}
+		} else {
+			readCollector, unrecorded = c.beginReadRecord(ctx, req)
+		}
 	}
 
 	c.callsMu.Lock()
@@ -8388,6 +8400,7 @@ func (c *Cache) getOrInitCallInner(
 		expiryLimit:             expiry,
 		borrowed:                borrowed,
 		readCollector:           readCollector,
+		readUnrecorded:          unrecorded,
 		resolverMarks:           resolverMarks,
 		releaseOperationLeaseFn: releaseOperationLease,
 		profOpID:                execOp.ID(),
@@ -8794,6 +8807,7 @@ func (c *Cache) wait(
 		ev.KeptOverRemoteMergedAtUnixNano = oc.keptOverRemoteMergedAt
 		if !joined {
 			ev.ReadPlansChecked, ev.ReadStepsChecked = oc.readPlansChecked, oc.readStepsChecked
+			ev.ReadUnrecorded, ev.ReadUnrecordedCall = oc.readUnrecorded.code, oc.readUnrecorded.call
 		}
 		if oc.readHit && !joined {
 			// The call was answered by a record of another commit's, and

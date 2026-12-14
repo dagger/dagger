@@ -196,8 +196,17 @@ func (h *collectorTest) published(field string, v int) AnyResult {
 // nil.
 func (h *collectorTest) function(hook *readHook, field string, body func(ctx context.Context) AnyResult, args ...*ResultCallArg) AnyResult {
 	h.t.Helper()
+	res, _ := h.functionDecided(hook, field, body, args...)
+	return res
+}
+
+// functionDecided is function, with the decision the cache reported for its
+// call.
+func (h *collectorTest) functionDecided(hook *readHook, field string, body func(ctx context.Context) AnyResult, args ...*ResultCallArg) (AnyResult, *CacheDecision) {
+	h.t.Helper()
 	req := h.request(field, nil, args...)
 	req.ReadMetadata.PlanHook = hook
+	req.CacheEvidence = NewCacheDecision()
 	res, err := h.callWith(h.ctx, req, func(ctx context.Context) (AnyResult, error) {
 		if out := body(ctx); out != nil {
 			return out, nil
@@ -205,7 +214,7 @@ func (h *collectorTest) function(hook *readHook, field string, body func(ctx con
 		return cacheTestIntResult(req.ResultCall, 1), nil
 	})
 	require.NoError(h.t, err)
-	return res
+	return res, req.CacheEvidence
 }
 
 func resultID(res AnyResult) sharedResultID { return res.cacheSharedResult().id }
@@ -283,7 +292,7 @@ func TestACollectorRecordsWhatAFunctionReadsThroughAHandle(t *testing.T) {
 	other := h.published("other", 2)
 	hook := newReadHook("fn", ws)
 
-	res := h.function(hook, "fn", func(ctx context.Context) AnyResult {
+	res, decided := h.functionDecided(hook, "fn", func(ctx context.Context) AnyResult {
 		dir := h.call(ctx, handle(h.request("directory", ws, strArg("path", "src"))), 11)
 		h.call(ctx, handle(h.request("unused", ws)), 12)
 		h.call(ctx, h.request("plain", other, strArg("path", "x")), 3)
@@ -291,6 +300,9 @@ func TestACollectorRecordsWhatAFunctionReadsThroughAHandle(t *testing.T) {
 		return nil
 	})
 
+	require.Equal(t, CacheOutcomeExecuted, decided.Outcome)
+	require.Empty(t, decided.ReadUnrecorded, "a call that kept a record reports no reason for having none")
+	require.Empty(t, decided.ReadUnrecordedCall)
 	plan := h.onlyPlan(hook)
 	require.Len(t, plan.Steps, 2)
 	derive, read := plan.Steps[0], plan.Steps[1]
@@ -690,6 +702,8 @@ func TestACallThatFailsToBePlannedPinsTheFunction(t *testing.T) {
 		var out Int
 		require.ErrorIs(t, srv.Select(ContextWithReadCollector(ctx, rc), obj, &out, Selector{Field: field}), fail)
 		require.NotEmpty(t, rc.pinned, field)
+		require.Equal(t, ReadUnrecordedPlanFailed, rc.pinnedCode, field)
+		require.Equal(t, "CacheTestObject."+field, rc.pinnedCall, "the call that failed is the one named")
 	}
 
 	var out Int
@@ -786,9 +800,16 @@ func TestWhatCannotBeMadeAgainLeavesNoRecord(t *testing.T) {
 		name string
 		body func(h *collectorTest, ctx context.Context, ws, other AnyResult)
 		hook func(*readHook)
+		// code is why the function has no record, as the call's span reports
+		// it, and call the call of the function that ended its chance of one,
+		// which is "" when none did
+		code string
+		call string
 	}{
 		{
 			name: "a field that runs module functions in its resolver",
+			code: ReadUnrecordedPinCaller,
+			call: "check",
 			body: func(h *collectorTest, ctx context.Context, ws, other AnyResult) {
 				req := h.request("check", other)
 				req.ReadMetadata.PinCaller = true
@@ -797,12 +818,16 @@ func TestWhatCannotBeMadeAgainLeavesNoRecord(t *testing.T) {
 		},
 		{
 			name: "a hook that read the commit",
+			code: ReadUnrecordedAmbientRevision,
+			call: "ambient",
 			body: func(h *collectorTest, ctx context.Context, ws, other AnyResult) {
 				ambientPlanning(h, ctx, h.request("ambient", other))
 			},
 		},
 		{
 			name: "a resolver that read the commit and is not cached",
+			code: ReadUnrecordedAmbientRevision,
+			call: "ambient",
 			body: func(h *collectorTest, ctx context.Context, ws, other AnyResult) {
 				req := h.request("ambient", other)
 				req.DoNotCache = true
@@ -816,6 +841,8 @@ func TestWhatCannotBeMadeAgainLeavesNoRecord(t *testing.T) {
 		},
 		{
 			name: "a resolver that read the commit and is keyed to its session",
+			code: ReadUnrecordedAmbientRevision,
+			call: "ambient",
 			body: func(h *collectorTest, ctx context.Context, ws, other AnyResult) {
 				req := sessionKeyed(h.request("ambient", other))
 				_, err := h.callWith(ctx, req, func(ctx context.Context) (AnyResult, error) {
@@ -827,6 +854,8 @@ func TestWhatCannotBeMadeAgainLeavesNoRecord(t *testing.T) {
 		},
 		{
 			name: "a call that takes the commit and is not cached",
+			code: ReadUnrecordedNotCachedUnderOwnKey,
+			call: "uncached",
 			body: func(h *collectorTest, ctx context.Context, ws, other AnyResult) {
 				req := h.request("uncached", ws)
 				req.DoNotCache = true
@@ -835,12 +864,16 @@ func TestWhatCannotBeMadeAgainLeavesNoRecord(t *testing.T) {
 		},
 		{
 			name: "a call that takes the commit and is keyed to its session",
+			code: ReadUnrecordedNotCachedUnderOwnKey,
+			call: "keyed",
 			body: func(h *collectorTest, ctx context.Context, ws, other AnyResult) {
 				h.call(ctx, sessionKeyed(h.request("keyed", ws)), 1)
 			},
 		},
 		{
 			name: "a module function that is keyed to its session",
+			code: ReadUnrecordedNotCachedUnderOwnKey,
+			call: "child",
 			body: func(h *collectorTest, ctx context.Context, ws, other AnyResult) {
 				req := sessionKeyed(h.request("child", nil))
 				req.ReadMetadata.PlanHook = newReadHook("child")
@@ -849,12 +882,16 @@ func TestWhatCannotBeMadeAgainLeavesNoRecord(t *testing.T) {
 		},
 		{
 			name: "a call that takes the commit and fails",
+			code: ReadUnrecordedCallFailed,
+			call: "fails",
 			body: func(h *collectorTest, ctx context.Context, ws, other AnyResult) {
 				failing(h, ctx, h.request("fails", ws))
 			},
 		},
 		{
 			name: "a module function that fails",
+			code: ReadUnrecordedCallFailed,
+			call: "child",
 			body: func(h *collectorTest, ctx context.Context, ws, other AnyResult) {
 				req := h.request("child", nil)
 				req.ReadMetadata.PlanHook = newReadHook("child")
@@ -863,6 +900,8 @@ func TestWhatCannotBeMadeAgainLeavesNoRecord(t *testing.T) {
 		},
 		{
 			name: "a call that selects an item of a list of the commit",
+			code: ReadUnrecordedListItem,
+			call: "item",
 			body: func(h *collectorTest, ctx context.Context, ws, other AnyResult) {
 				req := h.request("item", ws)
 				req.ListItem = true
@@ -871,6 +910,8 @@ func TestWhatCannotBeMadeAgainLeavesNoRecord(t *testing.T) {
 		},
 		{
 			name: "a call given the commit inside a list",
+			code: ReadUnrecordedStepNotExpressible,
+			call: "listed",
 			body: func(h *collectorTest, ctx context.Context, ws, other AnyResult) {
 				list := &ResultCallLiteral{Kind: ResultCallLiteralKindList, ListItems: []*ResultCallLiteral{h.refLiteral(ws)}}
 				h.call(ctx, h.request("listed", other, &ResultCallArg{Name: "all", Value: list}), 1)
@@ -878,6 +919,8 @@ func TestWhatCannotBeMadeAgainLeavesNoRecord(t *testing.T) {
 		},
 		{
 			name: "a call given the commit inside an object",
+			code: ReadUnrecordedStepNotExpressible,
+			call: "wrapped",
 			body: func(h *collectorTest, ctx context.Context, ws, other AnyResult) {
 				obj := &ResultCallLiteral{Kind: ResultCallLiteralKindObject, ObjectFields: []*ResultCallArg{h.refArg("ws", ws)}}
 				h.call(ctx, h.request("wrapped", other, &ResultCallArg{Name: "all", Value: obj}), 1)
@@ -885,6 +928,8 @@ func TestWhatCannotBeMadeAgainLeavesNoRecord(t *testing.T) {
 		},
 		{
 			name: "a call given the commit and a sensitive argument",
+			code: ReadUnrecordedSensitiveArgument,
+			call: "secret",
 			body: func(h *collectorTest, ctx context.Context, ws, other AnyResult) {
 				secret := strArg("token", "hunter2")
 				secret.IsSensitive = true
@@ -893,6 +938,8 @@ func TestWhatCannotBeMadeAgainLeavesNoRecord(t *testing.T) {
 		},
 		{
 			name: "a call given a value made from the plan's by a call that cannot be made again",
+			code: ReadUnrecordedUnrecipeableInput,
+			call: "build",
 			body: func(h *collectorTest, ctx context.Context, ws, other AnyResult) {
 				src := h.call(ctx, h.request("directory", ws, strArg("path", "src")), 11)
 				derived := h.request("derived", src)
@@ -905,6 +952,8 @@ func TestWhatCannotBeMadeAgainLeavesNoRecord(t *testing.T) {
 		},
 		{
 			name: "a call that read the commit from a resolver keyed to its session and failed",
+			code: ReadUnrecordedAmbientRevision,
+			call: "keyed",
 			body: func(h *collectorTest, ctx context.Context, ws, other AnyResult) {
 				req := sessionKeyed(h.request("keyed", other))
 				_, err := h.callWith(ctx, req, func(ctx context.Context) (AnyResult, error) {
@@ -916,6 +965,8 @@ func TestWhatCannotBeMadeAgainLeavesNoRecord(t *testing.T) {
 		},
 		{
 			name: "a call inside one keyed to its session that read the commit and failed",
+			code: ReadUnrecordedAmbientRevision,
+			call: "outer",
 			body: func(h *collectorTest, ctx context.Context, ws, other AnyResult) {
 				outer := sessionKeyed(h.request("outer", other))
 				_, err := h.callWith(ctx, outer, func(ctx context.Context) (AnyResult, error) {
@@ -932,6 +983,8 @@ func TestWhatCannotBeMadeAgainLeavesNoRecord(t *testing.T) {
 		},
 		{
 			name: "a call given the commit and a sensitive field of an object",
+			code: ReadUnrecordedSensitiveArgument,
+			call: "secret",
 			body: func(h *collectorTest, ctx context.Context, ws, other AnyResult) {
 				token := &ResultCallArg{Name: "token", IsSensitive: true, Value: &ResultCallLiteral{Kind: ResultCallLiteralKindString, StringValue: "hunter2"}}
 				obj := &ResultCallLiteral{Kind: ResultCallLiteralKindObject, ObjectFields: []*ResultCallArg{token}}
@@ -940,6 +993,8 @@ func TestWhatCannotBeMadeAgainLeavesNoRecord(t *testing.T) {
 		},
 		{
 			name: "a call given a value whose recipe has a sensitive argument",
+			code: ReadUnrecordedUnrecipeableInput,
+			call: "lint",
 			body: func(h *collectorTest, ctx context.Context, ws, other AnyResult) {
 				secret := strArg("token", "hunter2")
 				secret.IsSensitive = true
@@ -949,6 +1004,8 @@ func TestWhatCannotBeMadeAgainLeavesNoRecord(t *testing.T) {
 		},
 		{
 			name: "a call given a value whose recipe has a call that is not a field's",
+			code: ReadUnrecordedUnrecipeableInput,
+			call: "lint",
 			body: func(h *collectorTest, ctx context.Context, ws, other AnyResult) {
 				synthetic := &CallRequest{ResultCall: &ResultCall{
 					Kind:        ResultCallKindSynthetic,
@@ -964,6 +1021,8 @@ func TestWhatCannotBeMadeAgainLeavesNoRecord(t *testing.T) {
 		},
 		{
 			name: "a call given a result that has no recipe",
+			code: ReadUnrecordedUnrecipeableInput,
+			call: "lint",
 			body: func(h *collectorTest, ctx context.Context, ws, other AnyResult) {
 				req := h.request("lint", ws)
 				// the cache never looks at what only the caller wrote
@@ -976,6 +1035,8 @@ func TestWhatCannotBeMadeAgainLeavesNoRecord(t *testing.T) {
 		},
 		{
 			name: "a call that takes the commit only by what its hooks add",
+			code: ReadUnrecordedStepNotExpressible,
+			call: "hooked",
 			body: func(h *collectorTest, ctx context.Context, ws, other AnyResult) {
 				req := h.request("hooked", other)
 				req.Args = []*ResultCallArg{h.refArg("ws", ws)}
@@ -984,6 +1045,8 @@ func TestWhatCannotBeMadeAgainLeavesNoRecord(t *testing.T) {
 		},
 		{
 			name: "a handle that a frontier read returned too",
+			code: ReadUnrecordedTwoReadsOneResult,
+			call: "second",
 			body: func(h *collectorTest, ctx context.Context, ws, other AnyResult) {
 				same := h.call(ctx, h.request("first", ws), 5)
 				_, err := h.callWith(ctx, handle(h.request("second", ws)), func(context.Context) (AnyResult, error) { return same, nil })
@@ -992,6 +1055,8 @@ func TestWhatCannotBeMadeAgainLeavesNoRecord(t *testing.T) {
 		},
 		{
 			name: "two reads that return one result",
+			code: ReadUnrecordedTwoReadsOneResult,
+			call: "second",
 			body: func(h *collectorTest, ctx context.Context, ws, other AnyResult) {
 				same := h.call(ctx, handle(h.request("first", ws)), 5)
 				_, err := h.callWith(ctx, handle(h.request("second", ws)), func(context.Context) (AnyResult, error) { return same, nil })
@@ -1000,6 +1065,8 @@ func TestWhatCannotBeMadeAgainLeavesNoRecord(t *testing.T) {
 		},
 		{
 			name: "more reads than a plan has steps",
+			code: ReadUnrecordedPlanTooLarge,
+			call: "",
 			body: func(h *collectorTest, ctx context.Context, ws, other AnyResult) {
 				for i := range maxStepsPerPlan + 1 {
 					h.call(ctx, h.request("contents", ws, strArg("path", fmt.Sprint("file-", i))), i)
@@ -1008,6 +1075,8 @@ func TestWhatCannotBeMadeAgainLeavesNoRecord(t *testing.T) {
 		},
 		{
 			name: "a hook that says the result cannot be given again",
+			code: ReadUnrecordedReturnedHoldsCommit,
+			call: "",
 			body: func(h *collectorTest, ctx context.Context, ws, other AnyResult) {},
 			hook: func(hook *readHook) {
 				hook.returned = func(AnyResult, func(AnyResult) bool) (bool, error) { return false, nil }
@@ -1015,6 +1084,8 @@ func TestWhatCannotBeMadeAgainLeavesNoRecord(t *testing.T) {
 		},
 		{
 			name: "a hook that cannot say",
+			code: ReadUnrecordedHookCannotReturn,
+			call: "",
 			body: func(h *collectorTest, ctx context.Context, ws, other AnyResult) {},
 			hook: func(hook *readHook) {
 				hook.returned = func(AnyResult, func(AnyResult) bool) (bool, error) { return true, errors.New("cannot say") }
@@ -1030,7 +1101,7 @@ func TestWhatCannotBeMadeAgainLeavesNoRecord(t *testing.T) {
 			if tc.hook != nil {
 				tc.hook(hook)
 			}
-			res := h.function(hook, "fn", func(ctx context.Context) AnyResult {
+			res, decided := h.functionDecided(hook, "fn", func(ctx context.Context) AnyResult {
 				// a read the function could be answered by, but for the call
 				// that follows it
 				h.call(ctx, h.request("contents", ws, strArg("path", "ok")), 7)
@@ -1039,6 +1110,9 @@ func TestWhatCannotBeMadeAgainLeavesNoRecord(t *testing.T) {
 			})
 			plans, _ := h.plans(hook.base)
 			require.Empty(t, plans, "the function has no record")
+			require.Equal(t, CacheOutcomeExecuted, decided.Outcome)
+			require.Equal(t, tc.code, decided.ReadUnrecorded, "why the call reports it has no record")
+			require.Equal(t, tc.call, decided.ReadUnrecordedCall, "the call it reports ended its chance of one")
 
 			again := h.function(hook, "fn", func(context.Context) AnyResult {
 				t.Error("a function that has no record is cached still")
@@ -1059,12 +1133,14 @@ func TestAFunctionThatReturnsANullableOfTheCommitHasNoRecord(t *testing.T) {
 	wsTyped, ok := ws.(Result[Typed])
 	require.True(t, ok, "%T", ws)
 
-	h.function(hook, "fn", func(ctx context.Context) AnyResult {
+	_, decided := h.functionDecided(hook, "fn", func(ctx context.Context) AnyResult {
 		return cacheTestDetachedResult(cacheTestIntCall("nullable"), NonNull(wsTyped))
 	})
 
 	plans, _ := h.plans(hook.base)
 	require.Empty(t, plans)
+	require.Equal(t, ReadUnrecordedReturnedHoldsCommit, decided.ReadUnrecorded)
+	require.Empty(t, decided.ReadUnrecordedCall, "no call ended it: the function's own result did")
 }
 
 // A function that returns the workspace it was given has no record: a call at
@@ -1075,11 +1151,13 @@ func TestAFunctionThatReturnsTheCommitHasNoRecord(t *testing.T) {
 	ws := h.published("ws", 1)
 	hook := newReadHook("fn", ws)
 
-	res := h.function(hook, "fn", func(ctx context.Context) AnyResult { return ws })
+	res, decided := h.functionDecided(hook, "fn", func(ctx context.Context) AnyResult { return ws })
 
 	require.Equal(t, resultID(ws), resultID(res))
 	plans, _ := h.plans(hook.base)
 	require.Empty(t, plans)
+	require.Equal(t, ReadUnrecordedReturnedCommitValue, decided.ReadUnrecorded)
+	require.Empty(t, decided.ReadUnrecordedCall, "no call ended it: the function's own result did")
 }
 
 // The hook is told which results carry the commit, and says whether the
@@ -1117,18 +1195,23 @@ func TestAHookThatCannotPrepareFailsNothing(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
 		prepare func(*CallRequest) (*ReadPlanCall, error)
+		// code is why the call reports it has no record
+		code string
 	}{
 		{
 			name:    "an error",
 			prepare: func(*CallRequest) (*ReadPlanCall, error) { return nil, errors.New("not now") },
+			code:    ReadUnrecordedHookFailed,
 		},
 		{
 			name:    "nothing",
 			prepare: func(*CallRequest) (*ReadPlanCall, error) { return nil, nil },
+			code:    ReadUnrecordedHookDeclined,
 		},
 		{
 			name:    "no base",
 			prepare: func(*CallRequest) (*ReadPlanCall, error) { return &ReadPlanCall{}, nil },
+			code:    ReadUnrecordedHookDeclined,
 		},
 		{
 			name: "a slot that has no entry",
@@ -1136,6 +1219,7 @@ func TestAHookThatCannotPrepareFailsNothing(t *testing.T) {
 				detached := cacheTestIntResult(cacheTestIntCall("detached"), 1)
 				return &ReadPlanCall{BaseSelfDigest: digest.FromString("fn"), Slots: []AnyResult{detached}}, nil
 			},
+			code: ReadUnrecordedInputsNotKeyable,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1146,7 +1230,7 @@ func TestAHookThatCannotPrepareFailsNothing(t *testing.T) {
 			hook.prepare = tc.prepare
 
 			var calls atomic.Int32
-			h.function(hook, "fn", func(ctx context.Context) AnyResult {
+			_, decided := h.functionDecided(hook, "fn", func(ctx context.Context) AnyResult {
 				calls.Add(1)
 				require.Nil(t, CurrentReadCollector(ctx), "nothing is collected for the function")
 				h.call(ctx, h.request("contents", ws, strArg("path", "a")), 7)
@@ -1156,6 +1240,8 @@ func TestAHookThatCannotPrepareFailsNothing(t *testing.T) {
 			require.Equal(t, int32(1), calls.Load())
 			plans, _ := h.plans(hook.base)
 			require.Empty(t, plans)
+			require.Equal(t, tc.code, decided.ReadUnrecorded)
+			require.Empty(t, decided.ReadUnrecordedCall, "the hook ended it, and no call did")
 		})
 	}
 }
@@ -1391,7 +1477,7 @@ func TestAnInputThatIsNeitherAResultNorADigestLeavesNoRecord(t *testing.T) {
 	hook.nonRev = []ReadPlanInput{{}}
 
 	var ran atomic.Bool
-	h.function(hook, "fn", func(ctx context.Context) AnyResult {
+	_, decided := h.functionDecided(hook, "fn", func(ctx context.Context) AnyResult {
 		ran.Store(true)
 		require.Nil(t, CurrentReadCollector(ctx))
 		return nil
@@ -1399,6 +1485,7 @@ func TestAnInputThatIsNeitherAResultNorADigestLeavesNoRecord(t *testing.T) {
 	require.True(t, ran.Load())
 	plans, _ := h.plans(hook.base)
 	require.Empty(t, plans)
+	require.Equal(t, ReadUnrecordedInputsNotKeyable, decided.ReadUnrecorded)
 }
 
 // A call that takes a result that has a place in the plan, one a frontier read
@@ -1590,6 +1677,7 @@ func TestAModuleFunctionKeyedToItsSessionLeavesNoRecordAndKeepsItsMarks(t *testi
 
 	req := sessionKeyed(h.request("fn", nil))
 	req.ReadMetadata.PlanHook = hook
+	req.CacheEvidence = NewCacheDecision()
 	res, err := h.callWith(h.ctx, req, func(ctx context.Context) (AnyResult, error) {
 		require.Nil(t, CurrentReadCollector(ctx), "nothing is collected for it")
 		MarkAmbientRevision(ctx)
@@ -1598,6 +1686,9 @@ func TestAModuleFunctionKeyedToItsSessionLeavesNoRecordAndKeepsItsMarks(t *testi
 	require.NoError(t, err)
 
 	require.Zero(t, hook.prepared.Load(), "its hook is not asked")
+	require.Equal(t, CacheOutcomeExecuted, req.CacheEvidence.Outcome)
+	require.Equal(t, ReadUnrecordedKeyedToSession, req.CacheEvidence.ReadUnrecorded, "its span says why it has no record")
+	require.Empty(t, req.CacheEvidence.ReadUnrecordedCall, "no call it made ended it")
 	plans, _ := h.plans(hook.base)
 	require.Empty(t, plans)
 	require.NotZero(t, h.c.readMarksOf(h.ctx, res.cacheSharedResult()), "its result has what its resolver read")
@@ -1611,13 +1702,15 @@ func TestAFunctionThatBindsItsResultToItsSessionLeavesNoRecord(t *testing.T) {
 	ws := h.published("ws", 1)
 	hook := newReadHook("fn", ws)
 
-	h.function(hook, "fn", func(ctx context.Context) AnyResult {
+	_, decided := h.functionDecided(hook, "fn", func(ctx context.Context) AnyResult {
 		BindToSession(ctx)
 		return nil
 	})
 
 	plans, _ := h.plans(hook.base)
 	require.Empty(t, plans)
+	require.Equal(t, ReadUnrecordedBoundToSession, decided.ReadUnrecorded)
+	require.Empty(t, decided.ReadUnrecordedCall, "its own result ended it")
 }
 
 // A plan holds the recipe of a result it names, and no entry of the cache: an
@@ -1766,7 +1859,10 @@ func TestWhatTheHooksOfASelectionReadIsItsOwn(t *testing.T) {
 		return rc
 	}
 	require.Empty(t, collecting("quiet").pinned)
-	require.NotEmpty(t, collecting("ambient").pinned)
+	ambient := collecting("ambient")
+	require.NotEmpty(t, ambient.pinned)
+	require.Equal(t, ReadUnrecordedAmbientRevision, ambient.pinnedCode)
+	require.Equal(t, "Query.ambient", ambient.pinnedCall, "the call that read the commit is the one named")
 
 	// with no function collecting, nothing is marked: there is no call to mark
 	var out Int
@@ -2119,6 +2215,8 @@ func TestTheIDOfAnObjectIsAHandleThroughWhichItsRecipeIsNone(t *testing.T) {
 			require.Empty(t, rc.steps, "the call is no step")
 			if tc.pins {
 				require.NotEmpty(t, rc.pinned)
+				require.Equal(t, ReadUnrecordedRecipeID, rc.pinnedCode)
+				require.Equal(t, "CacheTestObject.id", rc.pinnedCall)
 			} else {
 				require.Empty(t, rc.pinned, "its handle names the result it is the ID of, which the plan takes from its place")
 			}

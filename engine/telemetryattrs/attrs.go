@@ -829,6 +829,20 @@ const (
 	CacheReadPlansCheckedAttr = "dagger.io/cache.read.plans_checked"
 	CacheReadStepsCheckedAttr = "dagger.io/cache.read.steps_checked"
 
+	// CacheReadUnrecordedAttr (executed calls of module functions that
+	// succeeded, absent when a record of what the function read was kept and
+	// for a call that failed, which has no result to keep one for) says why
+	// none was: a
+	// fixed code, such as "uncheckable_read" or "hook_declined", for the rule
+	// that ended the function's chance of one. Without a record no call of
+	// the function at another commit is answered from this one. The detail
+	// of the reason stays in the engine's log, and no value of the call is
+	// reported. CacheReadUnrecordedCallAttr is the call that ended the chance
+	// ("Query.currentWorkspace"), absent when the function's own result or the
+	// hook did.
+	CacheReadUnrecordedAttr     = "dagger.io/cache.read.unrecorded"
+	CacheReadUnrecordedCallAttr = "dagger.io/cache.read.unrecorded_call"
+
 	// Remote candidates a miss lost, each "true", executed misses only,
 	// absent otherwise. A remote candidate is a value a Cloud merge installed
 	// (as for CacheHitRemoteAttr).
