@@ -156,15 +156,23 @@ func (h *moduleReadHook) Prepare(ctx context.Context, req *dagql.CallRequest) (*
 		base.Close()
 		return nil, err
 	}
-	server, err := deps.Schema(ctx)
-	if err != nil {
-		base.Close()
-		return nil, fmt.Errorf("serve the module's schema: %w", err)
-	}
 	call := &dagql.ReadPlanCall{
 		BaseSelfDigest: digest.Digest(base.DigestAndClose()),
 		NonRevInputs:   inputs,
-		Server:         server,
+		// The schema is built when a plan is made again, and from the modules
+		// the replay serves at that step, which start as the module's own
+		// dependencies (ActiveModuleCall).
+		Server: func(ctx context.Context) (*dagql.Server, error) {
+			served := deps
+			if active, ok := ActiveModuleCallFromContext(ctx); ok {
+				served = active.Deps()
+			}
+			server, err := served.Schema(ctx)
+			if err != nil {
+				return nil, fmt.Errorf("serve the module's schema: %w", err)
+			}
+			return server, nil
+		},
 		Context: func(ctx context.Context) context.Context {
 			return WithActiveModuleCall(ctx, NewActiveModuleCall(mod, deps))
 		},

@@ -202,6 +202,7 @@ func TestFieldBuildersSetWhatTheFieldDeclaresOfWhatItReads(t *testing.T) {
 		{"a field the implementation fixes", field().StaticImplementationField(), dagql.ReadMetadata{StaticImplementationField: true}},
 		{"what the call's key fixes", field().CallIdentity(), dagql.ReadMetadata{CallIdentity: true}},
 		{"a field that runs module functions", field().PinCaller(), dagql.ReadMetadata{PinCaller: true}},
+		{"a call that changes what the client is served", field().ClientEffect(), dagql.ReadMetadata{ClientEffect: true}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
