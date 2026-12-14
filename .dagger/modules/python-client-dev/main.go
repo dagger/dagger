@@ -75,7 +75,7 @@ func New(
 // A container with uv, as the workspace's SDK pins it, and no SDK yet.
 func pythonBase(workspace *dagger.Directory) *dagger.Container {
 	return wolfi.New().
-		Container(wolfi.WolfiContainerOpts{Packages: []string{"libgcc"}}).
+		Container(wolfi.WolfiContainerOpts{Packages: []string{"libgcc", "libstdc++"}}).
 		WithEnvVariable("PYTHONUNBUFFERED", "1").
 		WithEnvVariable(
 			"PATH",
