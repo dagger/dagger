@@ -9,7 +9,6 @@ import (
 	"slices"
 
 	"github.com/dagger/dagger/dagql"
-	"github.com/dagger/dagger/dagql/call"
 )
 
 // An object a function of a module returns holds the module it is of, and its
@@ -64,10 +63,7 @@ func (h *moduleReadHook) returnedObject(obj *ModuleObject, holdsCommit func(dagq
 		case string:
 			// A string that is an ID names a result by a recipe, or a result the
 			// object was not attached to: neither is one the plan can make again.
-			// An empty string, which decodes as no ID at all, and any string that
-			// is no ID are values.
-			var id call.ID
-			return id.Decode(v) != nil || collectedContentInvalidID(&id)
+			return !isEncodedCallID(v)
 		case dagql.AnyResult:
 			if ref, ok := place(v); ok {
 				binding.Places = append(binding.Places, moduleObjectPlace{Path: slices.Clone(path), Ref: len(refs)})

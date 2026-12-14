@@ -9,6 +9,7 @@ import (
 	"github.com/opencontainers/go-digest"
 
 	"github.com/dagger/dagger/dagql"
+	"github.com/dagger/dagger/dagql/call"
 	"github.com/dagger/dagger/util/hashutil"
 )
 
@@ -259,14 +260,38 @@ func clientWorkspaceHasContentIdentity(ctx context.Context) bool {
 	return ws.HasContentIdentity()
 }
 
+// isEncodedCallID is whether a string is the encoded ID of a result, and
+// nothing else: an empty string, which decodes as no ID at all, and any string
+// that is no ID are values. A string that holds an ID inside a longer text is
+// not told.
+func isEncodedCallID(s string) bool {
+	var id call.ID
+	return id.Decode(s) == nil && !collectedContentInvalidID(&id)
+}
+
+// isIDValue is whether a value is the ID scalar of a result, which a function
+// that declares one as its return type returns, as the string that is its
+// encoding is told (isEncodedCallID). An ID scalar that holds no ID is a value.
+func isIDValue(val any) bool {
+	idv, ok := dagql.UnwrapAs[dagql.IDType](val)
+	if !ok {
+		return false
+	}
+	id, err := idv.ID()
+	return err == nil && !collectedContentInvalidID(id)
+}
+
 // holdsTheCommit is whether a value is, or holds, a result that carries the
 // commit, or an object that carries the commit through its module: an object
 // of a module, and the checks and generators of one, which hold the module
 // object they run on. A workspace is the commit itself, and the cache keeps a
 // result for each call that made one although they are one class: the result
 // a function holds or returns need not be one the collector knows by number,
-// so a workspace is told by its type. A changeset holds the two directories it
-// compares, and a list or a nullable what it wraps.
+// so a workspace is told by its type. An ID names a result by its handle or
+// its recipe, so it may name the commit, which the plan cannot tell from the
+// ID: the ID scalar a function returns, and the string that is its encoding.
+// A changeset holds the two directories it compares, and a list or a nullable
+// what it wraps.
 func holdsTheCommit(val dagql.Typed, holdsCommit func(dagql.AnyResult) bool) bool {
 	if res, ok := val.(dagql.AnyResult); ok {
 		if holdsCommit != nil && holdsCommit(res) {
@@ -279,6 +304,8 @@ func holdsTheCommit(val dagql.Typed, holdsCommit func(dagql.AnyResult) bool) boo
 		return false
 	case *ModuleObject, *Check, *Generator, *Workspace:
 		return true
+	case dagql.String:
+		return isEncodedCallID(string(v))
 	case *Changeset:
 		return (v.Before.Self() != nil && holdsTheCommit(v.Before, holdsCommit)) ||
 			(v.After.Self() != nil && holdsTheCommit(v.After, holdsCommit))
@@ -304,7 +331,7 @@ func holdsTheCommit(val dagql.Typed, holdsCommit func(dagql.AnyResult) bool) boo
 		inner, valid := v.Deref()
 		return valid && holdsTheCommit(inner, holdsCommit)
 	default:
-		return false
+		return isIDValue(v)
 	}
 }
 

@@ -454,6 +454,27 @@ func (ModuleSuite) TestGitModuleCallAnsweredAtAnotherCommit(ctx context.Context,
 	answeredByRecord(t, spans["ProbeBuilder.withWorkspace"], "0")
 	require.True(t, strings.HasSuffix(builderB, ":b"), "the note changed, which the builder's workspace holds: %s", builderB)
 
+	// A function that returns the ID of the workspace it is given, as a string.
+	// The ID names the commit as the workspace is, so a call at another commit
+	// is not answered with the ID of the first, which a function that loads it
+	// would read the first commit through.
+	idA, spans := call("a", "id-of")
+	idB, spansB := call("b", "id-of")
+	noteOfIDB, _ := call("b", "note-of-id", "--id="+idB)
+	require.Equal(t, "b", noteOfIDB, "the workspace the function returned at b is the workspace of a")
+	require.NotEqual(t, idA, idB, "the ID of the workspace at another commit")
+	ranUnrecorded(t, spans["Probe.idOf"], "returned_value_holds_commit", "")
+	ranUnrecorded(t, spansB["Probe.idOf"], "returned_value_holds_commit", "")
+	// The same function that declares the scalar of an ID as its return type,
+	// which the engine does not hold as a string.
+	handleA, spans := call("a", "handle-of")
+	handleB, spansB := call("b", "handle-of")
+	noteOfHandleB, _ := call("b", "note-of-id", "--id="+handleB)
+	require.Equal(t, "b", noteOfHandleB, "the workspace the function returned at b is the workspace of a")
+	require.NotEqual(t, handleA, handleB, "the ID of the workspace at another commit")
+	ranUnrecorded(t, spans["Probe.handleOf"], "returned_value_holds_commit", "")
+	ranUnrecorded(t, spansB["Probe.handleOf"], "returned_value_holds_commit", "")
+
 	// a function of a module whose constructor takes a directory of the
 	// repository outside the module, which the commit decides
 	read, spans := call("a", "constructed")
