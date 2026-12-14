@@ -60,7 +60,7 @@ func (loader Docker) saveTarball(ctx context.Context, name string, tarball io.Wr
 	ctx, span := otel.Tracer("").Start(ctx, "save "+name)
 	defer telemetry.EndWithCause(span, &rerr)
 
-	cmd := exec.CommandContext(ctx, "docker", "save", name)
+	cmd := exec.CommandContext(ctx, loader.Cmd, "save", name)
 	cmd.Stdout = tarball
 	err := traceexec.Exec(ctx, cmd, telemetry.Encapsulated())
 	if err != nil {

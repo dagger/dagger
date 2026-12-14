@@ -122,6 +122,15 @@ func TestBackendImageLoadAndExists(t *testing.T) {
 			existsAfter, err := tc.backend.ImageExists(ctx, loadedImageName)
 			require.NoError(t, err)
 			require.True(t, existsAfter)
+
+			if tc.name == "kiri" {
+				t.Setenv("DOCKER_CONTEXT", "nonexistent-docker-context")
+			}
+
+			tarballBuffer.Reset()
+			err = loader.TarballReader(ctx, loadedImageName, &tarballBuffer)
+			require.NoError(t, err)
+			require.Positive(t, tarballBuffer.Len())
 		})
 	}
 }
