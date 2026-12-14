@@ -437,7 +437,7 @@ type TestSplit {
 
   """
   Compare this tree's API with the newest release below internal/version/VERSION.
-  For beta.32, allow the Artifacts and Generator changes in the release notes.
+  For beta.32, allow the Artifacts changes in the release notes.
   """
   pub testReleasedSchema: Void @check {
     let repo = git("https://github.com/dagger/dagger")
