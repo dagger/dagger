@@ -1833,6 +1833,12 @@ func TestAnObjectIsTheAnswerOfAReadByItsClass(t *testing.T) {
 	none, err := cache.readAnswer(ctx, nil)
 	require.NoError(t, err)
 	require.Equal(t, readNullAnswer, none)
+
+	// a call that returned a null that has no type, as a function that returns
+	// no value of an object it declares does, is a null as well
+	empty, err := cache.readAnswer(ctx, cacheTestPlainResult[Typed](nil))
+	require.NoError(t, err)
+	require.Equal(t, readNullAnswer, empty)
 }
 
 // A value is the answer of a read by what it is: the same value is the same
