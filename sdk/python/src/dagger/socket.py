@@ -11,6 +11,7 @@ async with await socket.dial(service.endpoint("tcp-80").socket()) as stream:
 
 from __future__ import annotations
 
+import asyncio
 import base64
 from contextlib import contextmanager
 from typing import TYPE_CHECKING
@@ -44,6 +45,9 @@ def _rpc_errors():
         yield
     except grpc.aio.AioRpcError as exc:
         raise SocketError(exc.code(), exc.details()) from exc
+    except asyncio.InvalidStateError as exc:
+        # gRPC reports a write after remote shutdown as InvalidStateError.
+        raise anyio.BrokenResourceError from exc
 
 
 class _Connection(ByteStream):

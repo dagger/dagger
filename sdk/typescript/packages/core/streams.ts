@@ -17,7 +17,12 @@ interface ConnectionData {
 
 type Call = grpc.ClientDuplexStream<ConnectionData, ConnectionData>
 
-const sessions = new WeakMap<object, grpc.Client>()
+interface Streams {
+  client: grpc.Client
+  servers: Set<Server>
+}
+
+const sessions = new WeakMap<object, Streams>()
 const chunkSize = 64 * 1024
 
 function connectMethod() {
@@ -31,7 +36,10 @@ function connectMethod() {
 let method: ReturnType<typeof connectMethod> | undefined
 
 export function closeStreams(key: object) {
-  sessions.get(key)?.close()
+  const session = sessions.get(key)
+  if (!session) return
+  for (const server of session.servers) server.close()
+  session.client.close()
   sessions.delete(key)
 }
 
@@ -48,14 +56,19 @@ export function socketAPI<S extends { id(): Promise<string> }>(
   async function resolve(sock: S) {
     const id = await sock.id()
     const { key, address, authorization } = sessionOf(sock)
-    let client = sessions.get(key)
-    if (!client) {
-      client = new grpc.Client(address, grpc.credentials.createInsecure(), {
-        "grpc.enable_http_proxy": 0,
-      })
-      sessions.set(key, client)
+    let session = sessions.get(key)
+    if (!session) {
+      const client = new grpc.Client(
+        address,
+        grpc.credentials.createInsecure(),
+        {
+          "grpc.enable_http_proxy": 0,
+        },
+      )
+      session = { client, servers: new Set() }
+      sessions.set(key, session)
     }
-    return new Target(client, id, authorization)
+    return new Target(session, id, authorization)
   }
 
   return {
@@ -83,12 +96,18 @@ export function socketAPI<S extends { id(): Promise<string> }>(
       const server = new Forwarder(target)
       return new Promise((resolve, reject) => {
         server.once("error", reject)
+        const closed = () =>
+          reject(options.signal?.reason ?? new Error("Listener closed"))
+        server.once("close", closed)
         const listen =
           options.path === undefined
             ? { host: "127.0.0.1", port: 0, ...options }
             : options
         server.listen(listen, () => {
           server.off("error", reject)
+          server.off("close", closed)
+          target.session.servers.add(server)
+          server.once("close", () => target.session.servers.delete(server))
           resolve(server)
         })
       })
@@ -98,7 +117,7 @@ export function socketAPI<S extends { id(): Promise<string> }>(
 
 class Target {
   constructor(
-    private client: grpc.Client,
+    readonly session: Streams,
     private id: string,
     private authorization: string,
   ) {}
@@ -113,7 +132,7 @@ class Target {
     })
 
     method ??= connectMethod()
-    const call: Call = this.client.makeBidiStreamRequest(
+    const call: Call = this.session.client.makeBidiStreamRequest(
       method.path,
       method.requestSerialize,
       method.responseDeserialize,
@@ -220,7 +239,11 @@ class Forwarder extends Server {
       target.dial(controller.signal).then(
         (remote) => {
           if (local.destroyed) return remote.destroy()
-          local.once("close", () => remote.destroy())
+          local.once("close", () => {
+            // A normal TCP shutdown can precede the last gRPC write.
+            if (!local.readableEnded || !local.writableFinished)
+              remote.destroy()
+          })
           remote.once("error", () => local.destroy())
           local.pipe(remote).pipe(local)
         },

@@ -23,6 +23,8 @@ class _Server(SocketServicer):
         target = headers["dagger-socket-id"]
         if target == "reject":
             await context.abort(grpc.StatusCode.UNAVAILABLE, "refused")
+        if target == "wait":
+            await anyio.sleep_forever()
         await context.send_initial_metadata((("dagger-socket-connected", "true"),))
         if target == "abort":
             yield ConnectionData(data=b"partial")
@@ -80,6 +82,16 @@ async def test_status(session):
         with pytest.raises(socket.SocketError, match="process failed") as err:
             await stream.receive()
         assert err.value.code == grpc.StatusCode.ABORTED
+
+
+async def test_cancel_dial(session):
+    target, _ = session
+    with anyio.move_on_after(0.1) as scope:
+        await socket.dial(target("wait"))
+    assert scope.cancelled_caught
+    async with await socket.dial(target("echo")) as stream:
+        await stream.send(b"still active")
+        assert await stream.receive() == b"still active"
 
 
 async def test_backpressure(session):
