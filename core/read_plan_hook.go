@@ -50,11 +50,13 @@ func newModuleReadHook(fn *ModuleFunction) dagql.ReadPlanHook {
 // workspace is not identified by its content: no commit of a Git tree is read,
 // and a local checkout keeps the exact keys of its calls. dagql asks no hook
 // for a call keyed to its session, as one of a function with a cache policy of
-// "session" or "never" is.
+// "session" or "never" is. A call with no receiver, the constructor of a
+// module, has no slot: the module it runs in is the commit, which a plan makes
+// its calls under (ActiveModuleCall).
 func (h *moduleReadHook) Prepare(ctx context.Context, req *dagql.CallRequest) (*dagql.ReadPlanCall, error) {
 	fn := h.fn
 	mod := fn.mod
-	if mod.Self() == nil || fn.metadata == nil || req.Receiver == nil {
+	if mod.Self() == nil || fn.metadata == nil {
 		return nil, nil
 	}
 	if !mod.Self().GetSource().CarriesRevision() && !clientWorkspaceHasContentIdentity(ctx) {
@@ -67,14 +69,6 @@ func (h *moduleReadHook) Prepare(ctx context.Context, req *dagql.CallRequest) (*
 	}
 
 	srv := dagql.CurrentDagqlServer(ctx)
-	receiver, err := dagql.ResultOfRef(ctx, srv, req.Receiver)
-	if err != nil {
-		return nil, fmt.Errorf("load receiver: %w", err)
-	}
-	obj, ok := dagql.UnwrapAs[*ModuleObject](receiver)
-	if !ok {
-		return nil, nil
-	}
 	static, err := mod.Self().StaticImplementationDigest(ctx)
 	if err != nil {
 		return nil, err
@@ -83,14 +77,25 @@ func (h *moduleReadHook) Prepare(ctx context.Context, req *dagql.CallRequest) (*
 	// The receiver is the same input at two commits when its content is,
 	// whichever commit its module is served from.
 	content := NewCollectedContent()
-	content.moduleDigests[obj.Module.Self()] = static
 	content.moduleDigests[mod.Self()] = static
 	if mod.Self().GetSource().CarriesRevision() {
 		content.held = &heldObjects{}
 	}
-	typ := &ModuleObjectType{mod: obj.Module, typeDef: obj.TypeDef}
-	if err := typ.CollectContent(ctx, receiver, content); err != nil {
-		return nil, fmt.Errorf("collect content of the receiver: %w", err)
+	var receiver dagql.AnyResult
+	if req.Receiver != nil {
+		receiver, err = dagql.ResultOfRef(ctx, srv, req.Receiver)
+		if err != nil {
+			return nil, fmt.Errorf("load receiver: %w", err)
+		}
+		obj, ok := dagql.UnwrapAs[*ModuleObject](receiver)
+		if !ok {
+			return nil, nil
+		}
+		content.moduleDigests[obj.Module.Self()] = static
+		typ := &ModuleObjectType{mod: obj.Module, typeDef: obj.TypeDef}
+		if err := typ.CollectContent(ctx, receiver, content); err != nil {
+			return nil, fmt.Errorf("collect content of the receiver: %w", err)
+		}
 	}
 
 	base := hashutil.NewHasher().
@@ -158,7 +163,10 @@ func (h *moduleReadHook) Prepare(ctx context.Context, req *dagql.CallRequest) (*
 		},
 	}
 	if mod.Self().GetSource().CarriesRevision() {
-		call.Slots = append([]dagql.AnyResult{receiver}, content.held.results...)
+		if receiver != nil {
+			call.Slots = append(call.Slots, receiver)
+		}
+		call.Slots = append(call.Slots, content.held.results...)
 	}
 	return call, nil
 }
@@ -185,12 +193,34 @@ func (h *moduleReadHook) servedDeps(ctx context.Context) (*SchemaBuilder, error)
 	return deps.ClientOwned(), nil
 }
 
-// Returned says whether a call at another commit can be given what the
-// function returned as it is. It cannot when it is, or holds, a result that
-// carries the commit (holdsCommit says which), or an object that is bound to
-// its commit through its module.
-func (h *moduleReadHook) Returned(_ context.Context, res dagql.AnyResult, holdsCommit func(dagql.AnyResult) bool) (bool, error) {
-	return !holdsTheCommit(res, holdsCommit), nil
+// passObjectThrough declares the result of a method that returns an object of
+// its own module, in a module served from a revision, as a handle that passes
+// the commit through (ReadMetadata.PassthroughHandle). The object holds its
+// module, which is the commit, so a function that calls the method reads
+// through the result as it does through the method's receiver, and keeps no
+// answer for it: the class of such an object names the module at its commit,
+// so it would be another answer at every commit. The call is a step of its own
+// plan all the same, made again from the cache alone, and answered by its own
+// record.
+func passObjectThrough(spec *dagql.FieldSpec, fn *ModuleFunction) {
+	if fn.mod.Self() == nil || !fn.mod.Self().GetSource().CarriesRevision() {
+		return
+	}
+	if typ, ok := fn.returnType.(*ModuleObjectType); ok && sameAttachedResult(typ.mod, fn.mod) {
+		spec.ReadMetadata.PassthroughHandle = true
+	}
+}
+
+// Returned says how a call at another commit is given what the function
+// returned. It is given as it is, unless it is, or holds, a result that carries
+// the commit (holdsCommit says which), or an object that is bound to its
+// commit through its module. An object of the function's own module is made
+// again for the call (returnedObject).
+func (h *moduleReadHook) Returned(ctx context.Context, res dagql.AnyResult, holdsCommit func(dagql.AnyResult) bool, place func(dagql.AnyResult) (dagql.ReadStepRef, bool)) (dagql.ReadReturn, error) {
+	if obj, ok := dagql.UnwrapAs[*ModuleObject](res); ok {
+		return h.returnedObject(obj, holdsCommit, place)
+	}
+	return dagql.ReadReturn{Reusable: !holdsTheCommit(res, holdsCommit)}, nil
 }
 
 // clientWorkspaceHasContentIdentity is whether the workspace the client of ctx
@@ -220,8 +250,11 @@ func clientWorkspaceHasContentIdentity(ctx context.Context) bool {
 // holdsTheCommit is whether a value is, or holds, a result that carries the
 // commit, or an object that carries the commit through its module: an object
 // of a module, and the checks and generators of one, which hold the module
-// object they run on. A changeset holds the two directories it compares, and a
-// list or a nullable what it wraps.
+// object they run on. A workspace is the commit itself, and the cache keeps a
+// result for each call that made one although they are one class: the result
+// a function holds or returns need not be one the collector knows by number,
+// so a workspace is told by its type. A changeset holds the two directories it
+// compares, and a list or a nullable what it wraps.
 func holdsTheCommit(val dagql.Typed, holdsCommit func(dagql.AnyResult) bool) bool {
 	if res, ok := val.(dagql.AnyResult); ok {
 		if holdsCommit != nil && holdsCommit(res) {
@@ -232,7 +265,7 @@ func holdsTheCommit(val dagql.Typed, holdsCommit func(dagql.AnyResult) bool) boo
 	switch v := val.(type) {
 	case nil:
 		return false
-	case *ModuleObject, *Check, *Generator:
+	case *ModuleObject, *Check, *Generator, *Workspace:
 		return true
 	case *Changeset:
 		return (v.Before.Self() != nil && holdsTheCommit(v.Before, holdsCommit)) ||

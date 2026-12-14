@@ -60,6 +60,8 @@ var errReadVerifyMiss = errors.New("the call is not answered by what the cache h
 type readServed struct {
 	plan    *ReadPlan
 	answers []string
+	// ret is how the call's value was made, which the call is indexed with.
+	ret ReadReturn
 	// origin is where the target it was answered with came from, for the
 	// call's cache evidence.
 	origin hitOrigin
@@ -155,28 +157,28 @@ func (c *Cache) serveFromReads(oc *ongoingCall, sessionID string, resolver TypeR
 			return nil, false
 		}
 		oc.readPlansChecked++
-		answers, ok := c.replayReadPlan(ctx, sessionID, rc, slot.plan, &oc.readStepsChecked)
+		answers, results, ok := c.replayReadPlan(ctx, sessionID, rc, slot.plan, &oc.readStepsChecked)
 		if !ok {
 			continue
 		}
-		val, origin, ok := c.claimReadTerm(ctx, oc, sessionID, resolver, rc, slot, answers)
+		val, ret, origin, ok := c.claimReadTerm(ctx, oc, sessionID, resolver, rc, slot, answers, results)
 		if !ok {
 			continue
 		}
 		oc.readHit = true
-		oc.readServed = &readServed{plan: slot.plan, answers: answers, origin: origin}
+		oc.readServed = &readServed{plan: slot.plan, answers: answers, ret: ret, origin: origin}
 		return val, true
 	}
 	return nil, false
 }
 
 // replayReadPlan makes the steps of the plan again at the commit of the call
-// and returns the answers they got, one for each frontier step, or false if
-// no term of the plan can have them: a step that cannot be made again, or
-// answers that no term has.
-func (c *Cache) replayReadPlan(ctx context.Context, sessionID string, rc *ReadCollector, plan *ReadPlan, stepsChecked *int) ([]string, bool) {
+// and returns the answers they got, one for each frontier step, and the
+// results of the steps, or false if no term of the plan can have them: a step
+// that cannot be made again, or answers that no term has.
+func (c *Cache) replayReadPlan(ctx context.Context, sessionID string, rc *ReadCollector, plan *ReadPlan, stepsChecked *int) ([]string, []AnyResult, bool) {
 	if !c.readPrefixHeld(ctx, rc.base, plan, rc.nonRev, nil) {
-		return nil, false
+		return nil, nil, false
 	}
 	results := make([]AnyResult, len(plan.Steps))
 	// tainted is for each step whether its result carries what the commit
@@ -198,7 +200,7 @@ func (c *Cache) replayReadPlan(ctx context.Context, sessionID string, rc *ReadCo
 		}
 		if err != nil {
 			slog.Debug("a read plan is not made again", "field", rc.field, "step", i, "err", err)
-			return nil, false
+			return nil, nil, false
 		}
 		results[i], tainted[i] = res, resultTainted
 		if !step.Frontier {
@@ -209,14 +211,14 @@ func (c *Cache) replayReadPlan(ctx context.Context, sessionID string, rc *ReadCo
 		answer, err := c.readAnswer(ctx, res)
 		if err != nil {
 			slog.Debug("a read plan's answer cannot be told", "field", rc.field, "step", i, "err", err)
-			return nil, false
+			return nil, nil, false
 		}
 		answers = append(answers, answer)
 		if !c.readPrefixHeld(ctx, rc.base, plan, rc.nonRev, answers) {
-			return nil, false
+			return nil, nil, false
 		}
 	}
-	return answers, true
+	return answers, results, true
 }
 
 // replayReadStep makes a step again: the call of its field on its receiver,
@@ -416,31 +418,39 @@ func (c *Cache) cachedLiteral(ctx context.Context, sessionID string, lit *Result
 // are tried the newest first, and a target that fails to be given leaves the
 // next. The call's session owns the target before the graph lock is let go, as
 // it does for a hit, and the call takes the target's expiry as its own.
-func (c *Cache) claimReadTerm(ctx context.Context, oc *ongoingCall, sessionID string, resolver TypeResolver, rc *ReadCollector, slot *readPlanSlot, answers []string) (AnyResult, hitOrigin, bool) {
+func (c *Cache) claimReadTerm(ctx context.Context, oc *ongoingCall, sessionID string, resolver TypeResolver, rc *ReadCollector, slot *readPlanSlot, answers []string, results []AnyResult) (AnyResult, ReadReturn, hitOrigin, bool) {
 	hold := c.lookupReadLockGraph(ctx)
 	terms := c.readTermsForDigestsLocked(rc.base, slot.plan.Digest, rc.nonRev, answers)
 	// the target indexed last is the one the cache has had the longest use of
 	slices.SortFunc(terms, func(a, b *ReadTerm) int { return cmp.Compare(b.id, a.id) })
-	targets := make([]sharedResultID, len(terms))
+	type claim struct {
+		target  sharedResultID
+		rebuild *ReadReturn
+	}
+	claims := make([]claim, len(terms))
 	for i, term := range terms {
-		targets[i] = term.targetID
+		claims[i] = claim{target: term.targetID, rebuild: term.rebuild}
 	}
 	hold.Unlock()
 
-	for _, id := range targets {
+	for _, claim := range claims {
 		if ctx.Err() != nil {
 			break
 		}
-		if val, origin, ok := c.claimReadTarget(ctx, oc, sessionID, resolver, rc, slot, id); ok {
-			return val, origin, true
+		if val, origin, ok := c.claimReadTarget(ctx, oc, sessionID, resolver, rc, slot, claim.target, claim.rebuild, results); ok {
+			var ret ReadReturn
+			if claim.rebuild != nil {
+				ret = *claim.rebuild
+			}
+			return val, ret, origin, true
 		}
 	}
-	return nil, hitOrigin{}, false
+	return nil, ReadReturn{}, hitOrigin{}, false
 }
 
 // claimReadTarget gives the call the target of a term, as claimReadTerm does,
 // if it can.
-func (c *Cache) claimReadTarget(ctx context.Context, oc *ongoingCall, sessionID string, resolver TypeResolver, rc *ReadCollector, slot *readPlanSlot, id sharedResultID) (AnyResult, hitOrigin, bool) {
+func (c *Cache) claimReadTarget(ctx context.Context, oc *ongoingCall, sessionID string, resolver TypeResolver, rc *ReadCollector, slot *readPlanSlot, id sharedResultID, rebuild *ReadReturn, results []AnyResult) (AnyResult, hitOrigin, bool) {
 	hold := c.lookupReadLockGraph(ctx)
 	now := time.Now()
 	// what a lookup passes by is not an answer: not an entry the session may
@@ -470,7 +480,25 @@ func (c *Cache) claimReadTarget(ctx context.Context, oc *ongoingCall, sessionID 
 	if !c.sessionStillSatisfiesResourceRequirements(ctx, sessionID, target, requiredGenAtSelection) {
 		return nil, hitOrigin{}, false
 	}
-	val, copied, err := c.readServedValue(ctx, target, loaded)
+	var (
+		val    AnyResult
+		copied bool
+	)
+	if rebuild != nil {
+		// The call is given a value of its own, made again from the places of
+		// the call, and the target stands only for what the function returned.
+		// The hook makes it as the function's own call would have, in the
+		// context of the caller and not of the replay.
+		copied = true
+		val, err = rc.hook.Rebind(WithoutReadState(oc.sharedWorkCtx), rc.call, *rebuild, loaded, func(ref ReadStepRef) (AnyResult, error) {
+			return c.replayReadRef(ctx, sessionID, rc.call, ref, results)
+		})
+		if err == nil && val == nil {
+			err = errors.New("the hook rebuilt no value")
+		}
+	} else {
+		val, copied, err = c.readServedValue(ctx, target, loaded)
+	}
 	if err != nil {
 		slog.Debug("a read term's target is not given", "field", rc.field, "err", err)
 		return nil, hitOrigin{}, false

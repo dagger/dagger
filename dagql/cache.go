@@ -222,6 +222,8 @@ const (
 	// index's tables.
 	cacheMetadataReadTermEstimatedBytes      int64 = 160
 	cacheMetadataReadTermInputEstimatedBytes int64 = 96
+	// a place of the plan that a term's rebuilt value takes a result from
+	cacheMetadataReadRefEstimatedBytes int64 = 32
 )
 
 // CacheMetadataEstimate is a coarse estimate of memory retained by the DAGQL
