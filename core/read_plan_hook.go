@@ -167,15 +167,15 @@ func (h *moduleReadHook) Prepare(ctx context.Context, req *dagql.CallRequest) (*
 			if active, ok := ActiveModuleCallFromContext(ctx); ok {
 				served = active.Deps()
 			}
-			server, err := served.Schema(ctx)
+			// building the schema is the cache's own work, and no read of the
+			// step it is built for, as it is where Prepare plans a call
+			server, err := served.Schema(dagql.WithoutReadState(ctx))
 			if err != nil {
 				return nil, fmt.Errorf("serve the module's schema: %w", err)
 			}
 			return server, nil
 		},
-		Context: func(ctx context.Context) context.Context {
-			return WithActiveModuleCall(ctx, NewActiveModuleCall(mod, deps))
-		},
+		Context: ReplayContext(mod, deps),
 	}
 	if receiver != nil && mod.Self().GetSource().CarriesRevision() {
 		call.Slots = append(call.Slots, receiver)

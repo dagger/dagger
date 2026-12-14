@@ -2,6 +2,7 @@ package core
 
 import (
 	"context"
+	"sync"
 
 	"github.com/dagger/dagger/dagql"
 )
@@ -13,10 +14,14 @@ import (
 // ModuleParent and CurrentServedDeps) answer from it first.
 //
 // It carries the module at the commit of the call, and the modules that are
-// served to its calls: the module's own dependencies and its own API.
+// served to its calls: the module's own dependencies and its own API, and what
+// the steps of the plan have served since (UpdateDeps). A replay of a plan
+// starts from the module's own, so each has an ActiveModuleCall of its own.
 type ActiveModuleCall struct {
 	module dagql.ObjectResult[*Module]
-	deps   *SchemaBuilder
+
+	mu   sync.Mutex
+	deps *SchemaBuilder
 }
 
 type activeModuleCallKey struct{}
@@ -47,5 +52,30 @@ func (a *ActiveModuleCall) Module() dagql.ObjectResult[*Module] {
 
 // Deps are the modules served to the calls of the plan.
 func (a *ActiveModuleCall) Deps() *SchemaBuilder {
+	a.mu.Lock()
+	defer a.mu.Unlock()
 	return a.deps
+}
+
+// UpdateDeps serves what update makes of the modules served now, as a step of
+// the plan that serves a module does. It keeps them when update fails.
+func (a *ActiveModuleCall) UpdateDeps(update func(*SchemaBuilder) (*SchemaBuilder, error)) error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	deps, err := update(a.deps)
+	if err != nil {
+		return err
+	}
+	a.deps = deps
+	return nil
+}
+
+// ReplayContext is the context of the call at mod's commit that a plan is
+// made again in: each use makes an ActiveModuleCall of its own, serving deps,
+// so that what the steps of one plan serve is not what the next plan starts
+// from.
+func ReplayContext(mod dagql.ObjectResult[*Module], deps *SchemaBuilder) func(context.Context) context.Context {
+	return func(ctx context.Context) context.Context {
+		return WithActiveModuleCall(ctx, NewActiveModuleCall(mod, deps))
+	}
 }
