@@ -432,12 +432,12 @@ type TestSplit {
   snapshots, in a privileged test container
   """
   pub testEbpf: Void @check {
-    testSpecific(["^TestCommandAccounting$", "^TestWorkloadAccounting$", "^TestExecSched$", "^TestImportChainOverlayTree$", "^TestDeclaredGitReadsFollowFromTheirInputs$", "^TestDeclaredFieldsFollowFromTheirInputs$"], pkg: "./engine/ebpf/nettracer ./engine/ebpf/execsched ./engine/snapshots ./core/schema", ebpf: true, imageEntries: false)
+    testSpecific(["^TestCommandAccounting$", "^TestWorkloadAccounting$", "^TestExecSched$", "^TestImportChainOverlayTree$", "^TestImportChainOverlayDirectoryWithoutEntry$", "^TestImportChainWhiteoutOfADirectoryTheLayerMade$", "^TestImportChainOverlayDirectoryAfterAWhiteoutOfIt$", "^TestDeclaredGitReadsFollowFromTheirInputs$", "^TestDeclaredFieldsFollowFromTheirInputs$"], pkg: "./engine/ebpf/nettracer ./engine/ebpf/execsched ./engine/snapshots ./core/schema", ebpf: true, imageEntries: false)
   }
 
   """
   Compare this tree's API with the newest release below internal/version/VERSION.
-  For beta.32, allow the Artifacts and Generator changes in the release notes.
+  For beta.32, allow the Artifacts changes in the release notes.
   """
   pub testReleasedSchema: Void @check {
     let repo = git("https://github.com/dagger/dagger")

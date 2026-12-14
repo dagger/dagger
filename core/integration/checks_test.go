@@ -148,6 +148,42 @@ func (ChecksSuite) TestCheckRunSpanIsPassthrough(ctx context.Context, t *testctx
 					assert.False(ct, fn.Passthrough, "the function's own span is not passthrough")
 				}
 			}
+
+			// The check's cached run, Check.__run, reports its cache decision
+			// to the remote cache on a span no view shows. The span is a leaf:
+			// the check's body, and its own spans, hang where they would if it
+			// reported nothing, which the frontend would change if the span
+			// were above them (it drops the subtree of an internal call that
+			// didn't fail). The engine's profiling span of the call's
+			// execution has the same name and does parent the body's work,
+			// as every executed call's does, so the report is the span that
+			// carries the recipe of the entry the call returned.
+			isReport := func(span *dagui.Span) bool {
+				_, ok := span.ExtraAttributes.Get(telemetryattrs.CacheRecipeAttr)
+				return ok && span.Name == "Check.__run"
+			}
+			var reports []*dagui.Span
+			for _, span := range db.Spans.Order {
+				if isReport(span) && !span.IsRunning() {
+					reports = append(reports, span)
+				}
+			}
+			if assert.NotEmpty(ct, reports, "the check's cached run reports a span") {
+				for _, span := range reports {
+					assert.True(ct, span.Internal, "the report of the check's run is internal")
+					assert.True(ct, span.Passthrough, "the report of the check's run is passthrough: never a row")
+					assert.NotEmpty(ct, span.CallDigest, "the report of the check's run names its call")
+					assert.Zero(ct, span.ChildSpans.Len(), "the report of the check's run parents no span")
+					if assert.NotNil(ct, span.ParentSpan) {
+						assert.NotEmpty(ct, span.ParentSpan.CheckName, "the report of the check's run hangs from the check's span")
+					}
+				}
+			}
+			for _, run := range spansOf(db, "__check_failing") {
+				for p := run.ParentSpan; p != nil; p = p.ParentSpan {
+					assert.False(ct, isReport(p), "the check's body hangs from the check's span, not from the report of its run")
+				}
+			}
 		})
 	}, time.Minute, 100*time.Millisecond)
 }

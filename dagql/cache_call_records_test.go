@@ -189,6 +189,54 @@ func TestCallRecordGivesTheEntryItsExpiry(t *testing.T) {
 	require.Equal(t, expires, got)
 }
 
+// A call row from before the save the Cloud was restored from adds its
+// holding to a stored entry and leaves the entry as the save has it: the
+// entry's expiry, kept calls and terms may have changed since the row
+// applied, and the row would bring them back. The same row, from after the
+// save, teaches them. (The content digest is a union, never undone: the
+// holding's own teaching of it is the same either way.)
+func TestACallRowFromBeforeTheLastSaveLeavesAStoredEntryAsTheSaveHasIt(t *testing.T) {
+	t.Parallel()
+	ctx, cloud := storedPartTestCache(t, WithBlobStore())
+	test := newCallRecordTest(t, ctx, cloud)
+	key := HolderKey{Cache: "cache-a", Number: uint64(test.inner.cacheSharedResult().id)}
+	expires := time.Now().Add(time.Hour).Unix()
+	desc := test.span(t, true, expires)
+
+	desc.AppliedBeforeSave = true
+	test.attach(t, ctx, desc)
+	info, ok := cloud.RemoteEntryInfo(key)
+	require.True(t, ok, "the row's holding is attached")
+	require.True(t, info.Stored)
+	require.Zero(t, info.StoredExpiresAtUnix, "the entry's expiry is the save's")
+	require.Zero(t, keptCallCount(cloud, test.number), "no call is kept")
+	terms := len(info.Terms)
+
+	desc.AppliedBeforeSave = false
+	test.attach(t, ctx, desc)
+	info, ok = cloud.RemoteEntryInfo(key)
+	require.True(t, ok)
+	require.Equal(t, expires, info.StoredExpiresAtUnix)
+	require.Equal(t, 1, keptCallCount(cloud, test.number))
+	require.Greater(t, len(info.Terms), terms)
+}
+
+// A call row from before the save teaches an entry the Cloud holds no record
+// of: the save lacks what it says of it.
+func TestACallRowFromBeforeTheLastSaveTeachesAnEntryWithNoRecord(t *testing.T) {
+	t.Parallel()
+	ctx, cloud := storedPartTestCache(t, WithBlobStore())
+	key := HolderKey{Cache: "cache-a", Number: 7}
+	desc := RemoteHolding{Recipe: digest.FromString("recipe"), Request: digest.FromString("request"), Field: "outer",
+		Term: &RemoteTerm{Self: digest.FromString("self")}, AppliedBeforeSave: true}
+	_, err := cloud.AttachRemoteHolding(ctx, key, desc)
+	require.NoError(t, err)
+	info, ok := cloud.RemoteEntryInfo(key)
+	require.True(t, ok)
+	require.False(t, info.Stored)
+	require.NotEmpty(t, info.Terms)
+}
+
 // The Cloud keeps one call per request digest: a second report of the same
 // call adds nothing.
 func TestCallRecordIsKeptOnce(t *testing.T) {

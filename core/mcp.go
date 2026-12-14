@@ -3329,8 +3329,8 @@ func (m *MCP) toolErrorResponse(ctx context.Context, err error) string {
 func (m *MCP) loadBuiltins(srv *dagql.Server, allTools *LLMToolSet) {
 	allTools.Add(LLMTool{
 		Name: "LoadTrace",
-		Description: "Load a historical trace from Dagger Cloud into this session for inspection. Use this when asked to investigate a trace ID, Cloud trace URL, or `dagger cloud traces view <id>`; do not run the interactive CLI.\n" +
-			"Uses the connecting client's Cloud authentication. No recipes are executed or agents restored. Returns root span IDs for ReadTrace and ReadLogs; FindSpans, FindCalls and InspectCall also see loaded traces. Repeated loads reuse the snapshot; failed loads import nothing.",
+		Description: "Load a completed or running trace from Dagger Cloud into this session for inspection. Use this when asked to investigate a trace ID, Cloud trace URL, or `dagger cloud traces view <id>`; do not run the interactive CLI.\n" +
+			"Uses the connecting client's Cloud authentication. No recipes are executed or agents restored. Returns available root span IDs for ReadTrace and ReadLogs; FindSpans, FindCalls and InspectCall also see loaded traces. Running or slow traces keep loading in the background; inspection results are partial and may change. Call LoadTrace again for status. Completed snapshots are reused; failed imports are discarded and can be retried.",
 		// Not pure: it imports spans into the session that the inspection
 		// tools read, so it must land before the calls written after it in
 		// the same batch (e.g. [LoadTrace, ReadTrace]).
@@ -3347,7 +3347,7 @@ func (m *MCP) loadBuiltins(srv *dagql.Server, allTools *LLMToolSet) {
 	})
 	allTools.Add(LLMTool{
 		Name: "ReadLogs",
-		Description: "Read the logs beneath a span: exec output, service logs, prints. Can filter with grep pattern or read the last N lines." + "\n" +
+		Description: "Read the logs beneath a span in this session or a trace loaded with LoadTrace: exec output, service logs, prints. Can filter with grep pattern or read the last N lines." + "\n" +
 			"Span IDs come from tool results, ListServices, or [traceparent:traceID-spanID] markers in errors (pasting the whole marker works).",
 		ReadOnly: true,
 		Schema: map[string]any{
@@ -3855,7 +3855,7 @@ func emptyLogsResultIn(ctx context.Context, store *clientdb.DB, spanID string) (
 		return "", fmt.Errorf("span %q not found in this session's telemetry; use a span ID from a tool result, ListServices, or an error's traceparent", spanID)
 	}
 	if selected != store {
-		return fmt.Sprintf("(no logs recorded beneath span %s in this historical trace)", spanID), nil
+		return fmt.Sprintf("(no logs recorded beneath span %s in this imported trace)", spanID), nil
 	}
 	return fmt.Sprintf("(no logs beneath span %s yet)", spanID), nil
 }

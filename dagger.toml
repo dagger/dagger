@@ -270,7 +270,7 @@ clients = ["./cmd/codegen", "./.dagger/modules/engine-dev", "./.dagger/modules/e
 
 [sdks.dang.scopes.".dagger/modules/java-client-dev"]
 is-module = true
-clients = ["./.dagger/modules/engine-dev", "./.dagger/modules/engine-schema", "github.com/dagger/java-sdk@v1.6.2"]
+clients = ["./.dagger/modules/engine-dev", "./.dagger/modules/engine-schema", "github.com/dagger/java-sdk@201d6aaf1decd10daacdaf4885d5e02f40dad754"]
 
 [sdks.dang.scopes.".dagger/modules/python-client-payload"]
 is-module = true

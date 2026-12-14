@@ -973,6 +973,76 @@ func TestAroundFuncHiddenCallReportsCacheEvidence(t *testing.T) {
 	assert.Equal(t, 1, len(sr.Ended()), "a call of a suppressed request has no span")
 }
 
+// A cached call of a field that shows no span of its own (the request's
+// NoTelemetry) reports its cache decision on a leaf span no view shows, as a
+// hidden call does, but it isn't the context of the calls under it: they are
+// made in the caller's, so they sit in the session's spans where they would
+// if the call reported nothing, which a span between them and the caller
+// would change.
+func TestAroundFuncNoTelemetryCallReportsOnALeaf(t *testing.T) {
+	t.Parallel()
+
+	sr := tracetest.NewSpanRecorder()
+	tp := sdktrace.NewTracerProvider(
+		sdktrace.WithSampler(sdktrace.AlwaysSample()),
+		sdktrace.WithSpanProcessor(sr),
+	)
+	ctx, root := tp.Tracer("cache-evidence-test").Start(context.Background(), "root")
+	defer root.End()
+	cache, err := dagql.NewCache(ctx, "", nil, nil)
+	assert.NilError(t, err)
+	t.Cleanup(func() { assert.NilError(t, cache.CloseDiscardingPersistence()) })
+	ctx = dagql.ContextWithCache(ctx, cache)
+
+	req := &dagql.CallRequest{
+		ResultCall:       evidenceTestFrame("__run"),
+		ReceiverTypeName: "Check",
+		NoTelemetry:      true,
+	}
+	callCtx, done := AroundFunc(ctx, req)
+	assert.Equal(t, trace.SpanFromContext(callCtx).SpanContext().SpanID(), root.SpanContext().SpanID(),
+		"the calls under the call are made in the caller's context, not in a span of the call's")
+	assert.Assert(t, req.CacheReported, "the call's miss asks the remote cache, as any reported call's does")
+	assert.Assert(t, req.CacheEvidence != nil, "the call reports its cache decision")
+	req.CacheEvidence.Outcome = dagql.CacheOutcomeExecuted
+	// The result is made outside the recorded trace, whose spans the test
+	// counts.
+	resCtx := dagql.ContextWithCache(context.Background(), cache)
+	res, err := cache.GetOrInitCall(resCtx, "evidence-session", evidenceTestTypeResolver{}, &dagql.CallRequest{ResultCall: req.ResultCall}, func(context.Context) (dagql.AnyResult, error) {
+		return dagql.NewResultForCall(dagql.NewInt(1), req.ResultCall)
+	})
+	assert.NilError(t, err)
+	recipe, err := res.RecipeDigest(resCtx)
+	assert.NilError(t, err)
+	var rerr error
+	done(res, false, &rerr)
+
+	ended := sr.Ended()
+	assert.Equal(t, 1, len(ended))
+	assert.Equal(t, ended[0].Parent().SpanID(), root.SpanContext().SpanID(), "the call's span is a leaf in the caller's")
+	var internal, passthrough, sawDigest, sawOutput bool
+	for _, attr := range ended[0].Attributes() {
+		switch string(attr.Key) {
+		case telemetry.UIInternalAttr:
+			internal = attr.Value.AsBool()
+		case telemetry.UIPassthroughAttr:
+			passthrough = attr.Value.AsBool()
+		case telemetry.DagDigestAttr:
+			sawDigest = true
+		case telemetry.DagOutputAttr:
+			sawOutput = true
+		}
+	}
+	assert.Assert(t, enginetelemetry.IsProtectedSpan(ended[0]), "the call's span takes the protected export lane, as the cache report of any call span does")
+	assert.Assert(t, !sawOutput, "the call's span names no output: it would be the result's creator in the session's rendering")
+	assert.Assert(t, internal, "the call's span is internal")
+	assert.Assert(t, passthrough, "the call's span is passthrough: never a row")
+	assert.Assert(t, sawDigest, "the call's span names its call")
+	got := evidenceTestCacheAttrs(t, ended[0].Attributes())
+	assert.Equal(t, got[telemetryattrs.CacheOutcomeAttr], "executed")
+	assert.Equal(t, got[telemetryattrs.CacheRecipeAttr], recipe.String(), "the call's span names the recipe of the entry it returned")
+}
+
 // A hit's span says what its own time after its lookup is made of: when its
 // value was loaded and when the cache handed it back, as decimal-string
 // nanoseconds, how many entries its load decoded, and what its work waited

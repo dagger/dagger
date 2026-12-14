@@ -1938,7 +1938,7 @@ def need(condition, msg):
 version = os.environ["VERSION"]
 files = [
     f"io/dagger/{artifact}/{version}/{artifact}-{version}{suffix}"
-    for artifact in ("dagger-clients-core", "dagger-java-annotation-processor", "dagger-java-sdk")
+    for artifact in ("dagger-clients-core", "dagger-clojure", "dagger-java-annotation-processor", "dagger-java-sdk")
     for suffix in ("-javadoc.jar", "-sources.jar", ".jar", ".pom")
 ]
 events = [json.loads(line) for line in open("/records/events.jsonl", encoding="utf-8") if line.strip()]
@@ -1993,7 +1993,7 @@ files = sorted(
 )
 want = sorted(
     f"/maven-snapshots/io/dagger/{artifact}/{snapshot}/{artifact}-{snapshot}{suffix}"
-    for artifact in ("dagger-clients-core", "dagger-java-annotation-processor", "dagger-java-sdk")
+    for artifact in ("dagger-clients-core", "dagger-clojure", "dagger-java-annotation-processor", "dagger-java-sdk")
     for suffix in ("-javadoc.jar", "-sources.jar", ".jar", ".pom")
 )
 need(files == want, f"the snapshot uploads are {files}, expected {want}")

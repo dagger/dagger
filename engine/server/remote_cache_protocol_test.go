@@ -349,6 +349,70 @@ func TestRemoteCacheAdapterRestoresAPart(t *testing.T) {
 	require.Equal(t, 1, again.Rows.Kept, "a record the cache holds is kept")
 }
 
+// A restore's part refused for a stale held row says which row, the recipe
+// the part holds it for, and why it is stale: the row names an entry the
+// engine never had, or no longer has, and a count of rows says neither.
+func TestRemoteCacheAdapterRestoreNamesAStaleRow(t *testing.T) {
+	e := newAdapterTestEngine(t)
+	shared := e.file(t, "shared")
+	first, _ := e.publishFile(t, "first", shared)
+	second, _ := e.publishFile(t, "second", shared)
+	known := dagql.NewKnownRows()
+	export := func(root dagql.AnyResult) remotecache.Export {
+		t.Helper()
+		var got remotecache.Export
+		require.NoError(t, e.adapter.Export(e.ctx, protocol.Export{Roots: []uint64{entryNumber(t, root)}}, known, func(_ context.Context, exp remotecache.Export) error {
+			got = exp
+			return nil
+		}))
+		require.NotNil(t, got.Bundle)
+		return got
+	}
+	known.Merged(export(first).Rows)
+	part := export(second)
+	require.Equal(t, []uint64{entryNumber(t, shared)}, part.Rows.Held, "the part holds the row its known set knows")
+	var held dagql.TransferredValue
+	for _, value := range part.Bundle.Values {
+		if value.Held != "" {
+			held = value
+		}
+	}
+	require.NotEmpty(t, held.Held)
+
+	// An engine that never had the shared row refuses the part.
+	target := newTestRemoteCacheAdapter(t, newGCTestCache(t))
+	checked, err := target.CheckRestorePart(*part.Bundle)
+	require.NoError(t, err)
+	reply, _, err := target.RestorePart(t.Context(), *part.Bundle, checked, nil, dagql.NewKnownRows(), "")
+	var refused *remotecache.RefusedError
+	require.ErrorAs(t, err, &refused, "a part refused whole commits nothing, which its restore goes on past")
+	require.False(t, reply.Committed)
+	require.Positive(t, reply.Prepare, "the refused part's preparation took time, which its file's total counts")
+	require.Positive(t, reply.Commit, "and so did the commit that found its row stale")
+	require.ErrorContains(t, err, "1 held rows are stale")
+	require.ErrorContains(t, err, fmt.Sprintf("row %d, recipe %s: no entry", held.Ordinal, held.Held))
+}
+
+// A restore's part refused for stale held rows names the first few and counts
+// the rest, whatever their number: an error can't carry a part's every row.
+func TestRemoteCacheAdapterRestoreBoundsTheStaleRowsItNames(t *testing.T) {
+	adapter := newTestRemoteCacheAdapter(t, newGCTestCache(t))
+	var part dagql.ValueBundle
+	reply := dagql.MergeReply{}
+	for i := range 5 {
+		ordinal := dagql.TransferOrdinal(10 + i)
+		part.Values = append(part.Values, dagql.TransferredValue{Ordinal: ordinal, Held: digest.FromString(fmt.Sprintf("recipe-%d", i))})
+		reply.Stale = append(reply.Stale, ordinal)
+		reply.StaleWhy = append(reply.StaleWhy, fmt.Sprintf("why-%d", i))
+	}
+	adapter.restoreValues = func(context.Context, *dagql.CheckedValues, []dagql.TransferOrdinal, string) (dagql.MergeReply, error) {
+		return reply, nil
+	}
+	_, _, err := adapter.RestorePart(t.Context(), part, nil, nil, nil, "")
+	require.EqualError(t, err, fmt.Sprintf("5 held rows are stale: row 10, recipe %s: why-0; row 11, recipe %s: why-1; row 12, recipe %s: why-2; and 2 more",
+		part.Values[0].Held, part.Values[1].Held, part.Values[2].Held))
+}
+
 // A restore's part waits behind a merge that answers a lookup, as a
 // placement merge does, and a part the merge refuses is an error.
 func TestRemoteCacheAdapterRestoreWaitsForLookupMerges(t *testing.T) {
@@ -835,6 +899,11 @@ func TestExportLogAttrs(t *testing.T) {
 	require.Equal(t, 1, attrs["busy_cleared"])
 	require.Equal(t, []string{"8:bookkeeping:9s"}, attrs["busy_cleared_named"])
 	require.Equal(t, time.Second, attrs["capture"])
+	for _, outcome := range []string{"kept", "written", "root_differs", "unknown"} {
+		for _, kind := range core.ExecOutputKindNames {
+			require.Contains(t, attrs, "exec_"+outcome+"_"+kind, "the engine's exec output counts")
+		}
+	}
 
 	many := make([]protocol.SkippedRoot, maxLoggedSkippedRoots+1)
 	for i := range many {
@@ -860,7 +929,7 @@ func TestExportLogAttrsPhases(t *testing.T) {
 		UnpredictedLinks: 15,
 		LateMoved:        16,
 		Phases:           dagql.ExportPhases{WalkWait: 6 * time.Microsecond, Walk: 7 * time.Microsecond, Copy: 8 * time.Microsecond, Bundle: 12 * time.Microsecond, BundleKnown: time.Microsecond, BundleCheck: 2 * time.Microsecond, BundleSettle: 3 * time.Microsecond, BundleRecipes: 4 * time.Microsecond, BundleValues: 5 * time.Microsecond, BundleKeep: 13 * time.Microsecond, BundlePasses: 2},
-		Chains:           &dagql.SelectedChains{Stats: bkcache.ExportStats{Layers: 3, Listings: 2, Contents: 4, LayersReused: 1, LayersDiffed: 2, RawBytes: 900, BlobBytes: 300, DiffTime: 9 * time.Millisecond, CompressTime: 6 * time.Millisecond, LockWait: 10 * time.Microsecond, BuildWait: 11 * time.Microsecond, LayersMerged: 1, MergedRawBytes: 400, MergedBlobBytes: 100, MergedDiffTime: 3 * time.Millisecond}},
+		Chains:           &dagql.SelectedChains{Stats: bkcache.ExportStats{Layers: 3, Listings: 2, Contents: 4, LayersReused: 1, LayersDiffed: 2, FilesBuilt: 5, FilesReused: 6, RawBytes: 900, BlobBytes: 300, DiffTime: 9 * time.Millisecond, CompressTime: 6 * time.Millisecond, LockWait: 10 * time.Microsecond, BuildWait: 11 * time.Microsecond, LayersMerged: 1, MergedRawBytes: 400, MergedBlobBytes: 100, MergedDiffTime: 3 * time.Millisecond}},
 	}
 	// One record carries its engine's content-preferred digest, and one is a
 	// service's that carries none.
@@ -891,6 +960,8 @@ func TestExportLogAttrsPhases(t *testing.T) {
 		"contents", 4,
 		"layers_reused", 1,
 		"layers_diffed", 2,
+		"files_built", 5,
+		"files_reused", 6,
 		"raw_bytes", int64(900),
 		"blob_bytes", int64(300),
 		"diff_time", 9 * time.Millisecond,
@@ -934,6 +1005,8 @@ func TestExportLogAttrsPhases(t *testing.T) {
 		"contents", 0,
 		"layers_reused", 0,
 		"layers_diffed", 0,
+		"files_built", 0,
+		"files_reused", 0,
 		"raw_bytes", int64(0),
 		"blob_bytes", int64(0),
 		"diff_time", time.Duration(0),
