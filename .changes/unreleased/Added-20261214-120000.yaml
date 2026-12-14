@@ -1,0 +1,6 @@
+kind: Added
+body: 'Each Dagger release and each push to `main` also publish `io.dagger:dagger-clojure`, the library Clojure modules are written against, beside the Java libraries.'
+time: 2026-12-14T12:00:00Z
+custom:
+  Author: eunomie
+  PR: "15502"
