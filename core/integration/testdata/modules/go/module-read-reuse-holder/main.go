@@ -59,3 +59,16 @@ func (m *Holder) CallKept(ctx context.Context) (string, error) {
 func (m *Holder) CallKeptRaw(ctx context.Context) (string, error) {
 	return m.Dep.KeptRaw().KeptRawNote(ctx)
 }
+
+// ServeMarked serves a module of its own tree and calls a function of it, as a
+// module that a function of another serves does.
+func (m *Holder) ServeMarked(ctx context.Context) (string, error) {
+	if err := dag.QueryBuilder().Select("serveModule").Arg("address", "../marked").Execute(ctx); err != nil {
+		return "", err
+	}
+	var out string
+	if err := dag.QueryBuilder().Select("marked").Select("pure").Bind(&out).Execute(ctx); err != nil {
+		return "", err
+	}
+	return rand.Text() + ":" + out, nil
+}
