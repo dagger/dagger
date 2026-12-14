@@ -676,6 +676,25 @@ func putVolatileInputs(spec *FieldSpec, view call.View, prepared, inputs map[str
 	}
 }
 
+func (r ObjectResult[T]) scopeStoredField(ctx context.Context, req *CallRequest) error {
+	if req.Receiver == nil || req.Receiver.ResultID == 0 {
+		return nil
+	}
+	cache, err := EngineCache(ctx)
+	if err != nil {
+		return err
+	}
+	read := cache.readLockGraphGathered(ctx, workPublication)
+	req.inlineField = r.cacheSharedResult().expiredAtCreationLocked()
+	read.Unlock()
+	if req.inlineField {
+		// A concurrent selection on another publication of the same
+		// expired recipe must not supply this receiver's data either.
+		req.ConcurrencyKey = ""
+	}
+	return nil
+}
+
 func (r ObjectResult[T]) preselect(ctx context.Context, srv *Server, sel Selector) (ObjectResult[T], *preselectResult, error) {
 	view := sel.View
 	field, ok := r.class.Field(sel.Field, view)
@@ -747,18 +766,9 @@ func (r ObjectResult[T]) preselect(ctx context.Context, srv *Server, sel Selecto
 	} else {
 		req.ConcurrencyKey = clientMD.SessionID
 	}
-	if field.Spec.StoredOnReceiver && receiverRef != nil && receiverRef.ResultID != 0 {
-		cache, err := EngineCache(ctx)
-		if err != nil {
+	if field.Spec.StoredOnReceiver {
+		if err := r.scopeStoredField(ctx, req); err != nil {
 			return r, nil, err
-		}
-		read := cache.readLockGraphGathered(ctx, workPublication)
-		req.inlineField = r.cacheSharedResult().expiredAtCreationLocked()
-		read.Unlock()
-		if req.inlineField {
-			// A concurrent selection on another publication of the same
-			// expired recipe must not supply this receiver's data either.
-			req.ConcurrencyKey = ""
 		}
 	}
 	// The hook can replace arguments in place, so record the scoped

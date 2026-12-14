@@ -2364,15 +2364,15 @@ func CurrentCall(ctx context.Context) *ResultCall {
 // InlineListItem derives a call for the zero-based index in an inline list.
 // Nested lists share the same field receiver, so save each enclosing position
 // as an implicit input before using Nth for the innermost position.
-func (current *ResultCall) InlineListItem(index int) *ResultCall {
-	itemCall := current.fork()
+func (frame *ResultCall) InlineListItem(index int) *ResultCall {
+	itemCall := frame.fork()
 	if itemCall == nil {
 		return nil
 	}
-	if current.Nth != 0 {
+	if frame.Nth != 0 {
 		itemCall.ImplicitInputs = append(itemCall.ImplicitInputs, &ResultCallArg{
-			Name:  fmt.Sprintf("inlineListNth%d", len(current.ImplicitInputs)),
-			Value: &ResultCallLiteral{Kind: ResultCallLiteralKindInt, IntValue: current.Nth},
+			Name:  fmt.Sprintf("inlineListNth%d", len(frame.ImplicitInputs)),
+			Value: &ResultCallLiteral{Kind: ResultCallLiteralKindInt, IntValue: frame.Nth},
 		})
 	}
 	itemCall.Nth = int64(index + 1)
