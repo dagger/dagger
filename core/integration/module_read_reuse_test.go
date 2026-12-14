@@ -120,19 +120,20 @@ func (ModuleSuite) TestGitModuleCallAnsweredAtAnotherCommit(ctx context.Context,
 		}
 		return spans
 	}
-	// callOn runs a function of an object of a module at a tag's commit, in a
-	// session of its own, and returns what it returned and what the cache
-	// decided for the calls it made, by span name. The path is what the command
-	// selects before the function, if the module is not the workspace's main.
-	callOn := func(object string, path []string, tag, function string, args ...string) (string, map[string]span) {
+	// callAt runs a function of an object of a module from a client container,
+	// in the workspace, in a session of its own, and returns what it returned
+	// and what the cache decided for the calls it made, by span name. The path
+	// is what the command selects before the function, if the module is not
+	// the workspace's main. The label says where the workspace is.
+	callAt := func(ctr *core.Container, workspace, label, object string, path []string, function string, args ...string) (string, map[string]span) {
 		t.Helper()
 		words := strings.Split(function, "-")
 		field := words[0]
 		for _, word := range words[1:] {
 			field += strings.ToUpper(word[:1]) + word[1:]
 		}
-		command := append([]string{"/bin/dagger", "call", "-W", repo + "@" + sha[tag]}, path...)
-		run := client.
+		command := append([]string{"/bin/dagger", "call", "-W", workspace}, path...)
+		run := ctr.
 			WithEnvVariable("CACHEBUSTER", rand.Text()).
 			WithExec(append(append(command, function), args...), core.ContainerWithExecOpts{
 				DisableDaggerInDagger: true,
@@ -142,7 +143,7 @@ func (ModuleSuite) TestGitModuleCallAnsweredAtAnotherCommit(ctx context.Context,
 		require.NoError(t, err)
 		if code != 0 {
 			stderr, _ := run.Stderr(ctx)
-			require.FailNow(t, "dagger call failed", "%s at %s exited %d: %s", function, tag, code, stderr)
+			require.FailNow(t, "dagger call failed", "%s at %s exited %d: %s", function, label, code, stderr)
 		}
 		out, err := run.Stdout(ctx)
 		require.NoError(t, err)
@@ -159,14 +160,20 @@ func (ModuleSuite) TestGitModuleCallAnsweredAtAnotherCommit(ctx context.Context,
 			}
 			_, ok := decided[object+"."+field]
 			return ok
-		}, time.Minute, time.Second, "no span of %s at %s reported what the cache decided", function, tag)
+		}, time.Minute, time.Second, "no span of %s at %s reported what the cache decided", function, label)
 		for name, s := range decided {
 			seen[s.SpanID] = true
-			t.Logf("%s at %s: %s: outcome %s, route %q, plans checked %q, steps checked %q", function, tag, name,
+			t.Logf("%s at %s: %s: outcome %s, route %q, plans checked %q, steps checked %q, unrecorded %q by %q", function, label, name,
 				s.Attrs["dagger.io/cache.outcome"], s.Attrs["dagger.io/cache.hit.route"],
-				s.Attrs["dagger.io/cache.read.plans_checked"], s.Attrs["dagger.io/cache.read.steps_checked"])
+				s.Attrs["dagger.io/cache.read.plans_checked"], s.Attrs["dagger.io/cache.read.steps_checked"],
+				s.Attrs["dagger.io/cache.read.unrecorded"], s.Attrs["dagger.io/cache.read.unrecorded_call"])
 		}
 		return strings.TrimSpace(out), decided
+	}
+	// callOn is callAt for the workspace at a tag's commit of the repository.
+	callOn := func(object string, path []string, tag, function string, args ...string) (string, map[string]span) {
+		t.Helper()
+		return callAt(client, repo+"@"+sha[tag], tag, object, path, function, args...)
 	}
 	call := func(tag, function string, args ...string) (string, map[string]span) {
 		t.Helper()
@@ -199,15 +206,35 @@ func (ModuleSuite) TestGitModuleCallAnsweredAtAnotherCommit(ctx context.Context,
 		require.Equal(t, "executed", s.Attrs["dagger.io/cache.outcome"], s.Name)
 		require.Empty(t, s.Attrs["dagger.io/cache.hit.route"], s.Name)
 	}
+	// ranKept is a call that ran and kept a record of what its function read,
+	// so its span reports no reason for having none.
+	ranKept := func(t *testctx.T, s span) {
+		t.Helper()
+		ran(t, s)
+		require.Empty(t, s.Attrs["dagger.io/cache.read.unrecorded"], s.Name)
+		require.Empty(t, s.Attrs["dagger.io/cache.read.unrecorded_call"], s.Name)
+	}
+	// ranUnrecorded is a call that ran and kept no record: its span says why,
+	// and which call its function made ended its chance of one, when one did.
+	ranUnrecorded := func(t *testctx.T, s span, reason, by string) {
+		t.Helper()
+		ran(t, s)
+		require.Equal(t, reason, s.Attrs["dagger.io/cache.read.unrecorded"], s.Name)
+		if by == "" {
+			require.NotContains(t, s.Attrs, "dagger.io/cache.read.unrecorded_call", s.Name)
+		} else {
+			require.Equal(t, by, s.Attrs["dagger.io/cache.read.unrecorded_call"], s.Name)
+		}
+	}
 
 	// a function that reads nothing
 	atA, spans := call("a", "pure")
-	ran(t, spans["Probe.pure"])
+	ranKept(t, spans["Probe.pure"])
 	atB, spans := call("b", "pure")
 	answeredByRecord(t, spans["Probe.pure"], "0")
 	require.Equal(t, atA, atB, "the note changed, which the function did not read")
 	atC, spans := call("c", "pure")
-	ran(t, spans["Probe.pure"])
+	ranKept(t, spans["Probe.pure"])
 	require.NotEqual(t, atA, atC, "the module itself changed")
 
 	// a function given a value
@@ -216,14 +243,14 @@ func (ModuleSuite) TestGitModuleCallAnsweredAtAnotherCommit(ctx context.Context,
 	answeredByRecord(t, spans["Probe.echo"], "0")
 	require.Equal(t, x, xAtB)
 	y, spans := call("b", "echo", "--tag=y")
-	ran(t, spans["Probe.echo"])
+	ranKept(t, spans["Probe.echo"])
 	require.NotEqual(t, x, y, "another value is another call")
 
 	// a function that runs a container, and one that mounts a cache volume,
 	// which no read of the commit decides
 	for _, function := range []string{"run", "volume"} {
 		first, spans := call("a", function, "--image="+image)
-		ran(t, spans["Probe."+function])
+		ranKept(t, spans["Probe."+function])
 		second, spans := call("b", function, "--image="+image)
 		answeredByRecord(t, spans["Probe."+function], "0")
 		require.Equal(t, first, second, function)
@@ -231,7 +258,7 @@ func (ModuleSuite) TestGitModuleCallAnsweredAtAnotherCommit(ctx context.Context,
 
 	// a function that calls a function of a module it depends on
 	nestedA, spans := call("a", "nested")
-	ran(t, spans["Probe.nested"])
+	ranKept(t, spans["Probe.nested"])
 	nestedB, spans := call("b", "nested")
 	// The record holds the handle to the dependency's module and the call of
 	// its function, which was made again at b, where the dependency's call
@@ -242,13 +269,13 @@ func (ModuleSuite) TestGitModuleCallAnsweredAtAnotherCommit(ctx context.Context,
 	// The function itself changed, so it runs. The dependency did not, so
 	// its call is answered by its own record, and returns what it did.
 	nestedC, spans := call("c", "nested")
-	ran(t, spans["Probe.nested"])
+	ranKept(t, spans["Probe.nested"])
 	answeredByRecord(t, spans["Dep.pure"], "0")
 	require.Equal(t, nestedA, nestedC)
 	// The dependency changed, so both run.
 	nestedD, spans := call("d", "nested")
-	ran(t, spans["Probe.nested"])
-	ran(t, spans["Dep.pure"])
+	ranKept(t, spans["Probe.nested"])
+	ranKept(t, spans["Dep.pure"])
 	require.NotEqual(t, nestedC, nestedD)
 
 	// A function that gives a dependency the source of its own module, which
@@ -256,8 +283,8 @@ func (ModuleSuite) TestGitModuleCallAnsweredAtAnotherCommit(ctx context.Context,
 	// no workspace, so the engine makes the source again at the other commit
 	// to see that it is the same one.
 	sourcedA, spans := call("a", "sourced")
-	ran(t, spans["Probe.sourced"])
-	ran(t, spans["Dep.fingerprint"])
+	ranKept(t, spans["Probe.sourced"])
+	ranKept(t, spans["Dep.fingerprint"])
 	sourcedB, spans := call("b", "sourced")
 	// The record holds the handle to the dependency's module, the current
 	// module and its source, and the call of the dependency's function, made
@@ -267,13 +294,13 @@ func (ModuleSuite) TestGitModuleCallAnsweredAtAnotherCommit(ctx context.Context,
 	require.Equal(t, sourcedA, sourcedB, "the note changed, which neither the function nor its module's source holds")
 	// The module itself changed, so the source is another one.
 	sourcedC, spans := call("c", "sourced")
-	ran(t, spans["Probe.sourced"])
-	ran(t, spans["Dep.fingerprint"])
+	ranKept(t, spans["Probe.sourced"])
+	ranKept(t, spans["Dep.fingerprint"])
 	require.NotEqual(t, sourcedA, sourcedC, "the source of the module changed")
 
 	// a function that reads a workspace file it was not given
 	note, spans := call("a", "note")
-	ran(t, spans["Probe.note"])
+	ranKept(t, spans["Probe.note"])
 	require.True(t, strings.HasSuffix(note, ":a"), note)
 	// It is answered at a commit where the file is the one it read, whatever
 	// else of the repository changed: the record makes the workspace and its
@@ -283,34 +310,35 @@ func (ModuleSuite) TestGitModuleCallAnsweredAtAnotherCommit(ctx context.Context,
 	require.Equal(t, note, noteA2, "the file it read did not change")
 	note, spans = call("b", "note")
 	require.True(t, strings.HasSuffix(note, ":b"), "the note changed, which the function read: %s", note)
-	ran(t, spans["Probe.note"])
+	ranKept(t, spans["Probe.note"])
 
 	// A function that reads the commit itself through the workspace of the
 	// session, without being given the workspace, runs at another commit and
 	// returns that commit's: what the plan compares is what its reads return,
 	// and the commit is not among them.
 	stamp, spans := call("a", "stamp")
-	ran(t, spans["Probe.stamp"])
+	ranKept(t, spans["Probe.stamp"])
 	require.True(t, strings.HasSuffix(stamp, ":"+sha["a"]), stamp)
 	stamp, spans = call("a2", "stamp")
-	ran(t, spans["Probe.stamp"])
+	ranKept(t, spans["Probe.stamp"])
 	require.True(t, strings.HasSuffix(stamp, ":"+sha["a2"]), "the function ran at the second commit: %s", stamp)
 
 	// a function given the workspace
 	head, spans := call("a", "head")
-	ran(t, spans["Probe.head"])
+	// the hook of its field has no plan for a call that is given the workspace
+	ranUnrecorded(t, spans["Probe.head"], "hook_declined", "")
 	require.True(t, strings.HasSuffix(head, ":"+sha["a"]), head)
 	head, spans = call("b", "head")
-	ran(t, spans["Probe.head"])
+	ranUnrecorded(t, spans["Probe.head"], "hook_declined", "")
 	require.True(t, strings.HasSuffix(head, ":"+sha["b"]), "the function ran at the second commit: %s", head)
 
 	// a function of a module whose constructor takes a directory of the
 	// repository outside the module, which the commit decides
 	read, spans := call("a", "constructed")
-	ran(t, spans["Probe.constructed"])
+	ranKept(t, spans["Probe.constructed"])
 	require.True(t, strings.HasSuffix(read, ":a"), read)
 	read, spans = call("b", "constructed")
-	ran(t, spans["Probe.constructed"])
+	ranKept(t, spans["Probe.constructed"])
 	require.True(t, strings.HasSuffix(read, ":b"), "the note changed, which the constructor read: %s", read)
 
 	// what the module is made of is the same at two commits where its files
@@ -319,7 +347,7 @@ func (ModuleSuite) TestGitModuleCallAnsweredAtAnotherCommit(ctx context.Context,
 	statics := func(tag string) []string {
 		t.Helper()
 		out, spans := call(tag, "statics")
-		ran(t, spans["Probe.statics"])
+		ranUnrecorded(t, spans["Probe.statics"], "hook_declined", "")
 		digests := strings.Fields(out)
 		require.Len(t, digests, 3, out)
 		return digests
@@ -341,19 +369,19 @@ func (ModuleSuite) TestGitModuleCallAnsweredAtAnotherCommit(ctx context.Context,
 		return out, spans["Marked."+function]
 	}
 	markedA, markedSpan := marked("a", "pure")
-	ran(t, markedSpan)
+	ranKept(t, markedSpan)
 	markedB, markedSpan := marked("b", "pure")
 	answeredByRecord(t, markedSpan, "0")
 	require.Equal(t, markedA, markedB, "the note changed, which the function did not read")
 	// The process reads a file of the workspace.
 	note, markedSpan = marked("a", "note")
-	ran(t, markedSpan)
+	ranKept(t, markedSpan)
 	require.True(t, strings.HasSuffix(note, ":a"), note)
 	markedNoteA2, markedSpan := marked("a2", "note")
 	answeredByRecord(t, markedSpan, "2")
 	require.Equal(t, note, markedNoteA2, "the file the process read did not change")
 	note, markedSpan = marked("b", "note")
-	ran(t, markedSpan)
+	ranKept(t, markedSpan)
 	require.True(t, strings.HasSuffix(note, ":b"), "the note changed, which the process read: %s", note)
 
 	// The process is started where the generated entrypoints start it: in the
@@ -361,7 +389,7 @@ func (ModuleSuite) TestGitModuleCallAnsweredAtAnotherCommit(ctx context.Context,
 	// engine keys both to what the module is made of, so what the function
 	// reads of them is not a read of the commit.
 	mountedA, markedSpan := marked("a", "mounted")
-	ran(t, markedSpan)
+	ranKept(t, markedSpan)
 	mountedB, markedSpan := marked("b", "mounted")
 	answeredByRecord(t, markedSpan, "0")
 	require.Equal(t, mountedA, mountedB, "the note changed, which the function did not read")
@@ -371,7 +399,7 @@ func (ModuleSuite) TestGitModuleCallAnsweredAtAnotherCommit(ctx context.Context,
 	// first, as the entrypoints generated for dagger/dagger's modules do. The
 	// directory is made again from the module as it is at the other commit.
 	markedSourcedA, markedSpan := marked("a", "sourced")
-	ran(t, markedSpan)
+	ranKept(t, markedSpan)
 	markedSourcedB, markedSpan := marked("b", "sourced")
 	answeredByRecord(t, markedSpan, "4")
 	require.Equal(t, markedSourcedA, markedSourcedB, "the note changed, which neither the function nor its module's source holds")
@@ -381,12 +409,12 @@ func (ModuleSuite) TestGitModuleCallAnsweredAtAnotherCommit(ctx context.Context,
 	// the entrypoint alone: the plan is made again from the modules the
 	// entrypoint is served, not from those the module's process is.
 	markedNestedA, markedSpans := callOn("Marked", []string{"marked"}, "a", "nested")
-	ran(t, markedSpans["Marked.nested"])
+	ranKept(t, markedSpans["Marked.nested"])
 	markedNestedB, markedSpans := callOn("Marked", []string{"marked"}, "b", "nested")
 	answeredByRecord(t, markedSpans["Marked.nested"], "2")
 	require.Equal(t, markedNestedA, markedNestedB, "the note changed, which neither function read")
 	markedNestedD, markedSpans := callOn("Marked", []string{"marked"}, "d", "nested")
-	ran(t, markedSpans["Marked.nested"])
+	ranKept(t, markedSpans["Marked.nested"])
 	require.NotEqual(t, markedNestedB, markedNestedD, "the dependency changed")
 
 	// A module whose entrypoint declares no callDigest cannot tell its
@@ -398,16 +426,26 @@ func (ModuleSuite) TestGitModuleCallAnsweredAtAnotherCommit(ctx context.Context,
 		_, spans := callOn("Unmarked", []string{"unmarked"}, tag, "pure")
 		return spans["Unmarked.pure"]
 	}
-	ran(t, unmarked("a"))
-	ran(t, unmarked("b"))
+	ranUnrecorded(t, unmarked("a"), "ambient_revision", "Container.withExec")
+	ranUnrecorded(t, unmarked("b"), "ambient_revision", "Container.withExec")
 
 	// A module with a generated entrypoint, which builds the module's binary
 	// from its context directory on each call and runs it, the shape of the
 	// modules in dagger/dagger. The build is the same at the other commit, so
 	// the function is answered without running its binary again.
 	generatedA, spans := callOn("Test", []string{"test"}, "a", "test-always-cache")
-	ran(t, spans["Test.testAlwaysCache"])
+	ranKept(t, spans["Test.testAlwaysCache"])
 	generatedB, spans := callOn("Test", []string{"test"}, "b", "test-always-cache")
 	answeredByReplayedRecord(t, spans["Test.testAlwaysCache"])
 	require.Equal(t, generatedA, generatedB, "the note changed, which the function did not read")
+
+	// A function that reads a file of a checkout on the client's own disk, where
+	// no other commit's call can check what it read: a plan made again would
+	// read the file from the client, who has the checkout and not the commit.
+	// The function has no record, and its span says which call of the function
+	// ended its chance of one.
+	checkout := client.WithDirectory("/checkout", repoDir)
+	hostNote, spans := callAt(checkout, "/checkout", "a checkout on the client's disk", "Probe", nil, "note")
+	ranUnrecorded(t, spans["Probe.note"], "uncheckable_read", "Query.currentWorkspace")
+	require.True(t, strings.HasSuffix(hostNote, ":b"), "the file at the checkout's commit: %s", hostNote)
 }
