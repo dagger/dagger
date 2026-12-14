@@ -18,6 +18,12 @@ type EngineConn interface {
 	Close() error
 }
 
+// StreamDoer is an EngineConn that can open streams on the session port.
+// A stream is a gRPC call over HTTP/2, such as a connection to a socket.
+type StreamDoer interface {
+	DoStream(req *http.Request) (*http.Response, error)
+}
+
 type Config struct {
 	Workdir         string
 	Workspace       string
@@ -118,7 +124,7 @@ func fallbackSpanContext(ctx context.Context) context.Context {
 }
 
 func defaultHTTPClient(p *ConnectParams) *http.Client {
-	dialTransport := &http.Transport{
+	return sessionHTTPClient(p, &http.Transport{
 		DialContext: func(_ context.Context, _, _ string) (net.Conn, error) {
 			return net.Dial("tcp", fmt.Sprintf("127.0.0.1:%d", p.Port))
 		},
@@ -126,7 +132,23 @@ func defaultHTTPClient(p *ConnectParams) *http.Client {
 		// for it as Go's default transport keeps in all, not its default of
 		// 2 per host, so concurrent requests reuse them instead of dialing.
 		MaxIdleConnsPerHost: 100,
-	}
+	})
+}
+
+// streamHTTPClient returns a client for streams: they need HTTP/2, which the
+// session port serves without TLS.
+func streamHTTPClient(p *ConnectParams) *http.Client {
+	protocols := new(http.Protocols)
+	protocols.SetUnencryptedHTTP2(true)
+	return sessionHTTPClient(p, &http.Transport{
+		DialContext: func(_ context.Context, _, _ string) (net.Conn, error) {
+			return net.Dial("tcp", fmt.Sprintf("127.0.0.1:%d", p.Port))
+		},
+		Protocols: protocols,
+	})
+}
+
+func sessionHTTPClient(p *ConnectParams, dialTransport *http.Transport) *http.Client {
 	return &http.Client{
 		Transport: RoundTripperFunc(func(r *http.Request) (*http.Response, error) {
 			r.SetBasicAuth(p.SessionToken, "")

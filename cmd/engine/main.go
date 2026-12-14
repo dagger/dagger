@@ -1234,7 +1234,9 @@ func setupNetwork(ctx context.Context, netName, netCIDR string, cidrSet bool) (*
 // session, and every other request to a client's session.
 func apiHandler(grpcServer, status, sessions http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.ProtoMajor == 2 && strings.HasPrefix(r.Header.Get("content-type"), "application/grpc") {
+		if r.ProtoMajor == 2 && strings.HasPrefix(r.Header.Get("content-type"), "application/grpc") &&
+			// A client's streams are calls of its session, as its queries are.
+			!strings.HasPrefix(r.URL.Path, engine.StreamPathPrefix) {
 			// The docs on grpcServer.ServeHTTP warn that some features are missing vs. serving fully "native" gRPC,
 			// but in practice it seems to work fine for us and only be relevant for some advanced features we don't use.
 			grpcServer.ServeHTTP(w, r)
