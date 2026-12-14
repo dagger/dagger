@@ -147,7 +147,7 @@ func runServices(ctx context.Context, dag *dagger.Client, services *core.Artifac
 		}
 		for _, ep := range eps {
 			// A host tunnel forwards only TCP, and refuses IP endpoints.
-			if ep.ForwardLevel == "IP" && ep.TCPPort != nil {
+			if ep.ForwardLevel == core.ForwardLevelIp && ep.TCPPort != nil {
 				service = service.WithoutEndpoint(ep.Name)
 				continue
 			}
@@ -156,7 +156,7 @@ func runServices(ctx context.Context, dag *dagger.Client, services *core.Artifac
 			}
 			port := *ep.TCPPort
 			if owner, taken := claimed[port]; port != 0 && (taken || !hostPortFree(port)) {
-				if ep.ForwardLevel == "TCP_SAME_PORT" {
+				if ep.ForwardLevel == core.ForwardLevelTcpSamePort {
 					if owner == "" {
 						owner = "another process"
 					}
@@ -217,7 +217,7 @@ func mappedStartService(query *core.Query, source *core.Service, eps []startEndp
 	for _, host := range slices.Sorted(maps.Keys(mappings)) {
 		backend := mappings[host]
 		idx := slices.IndexFunc(eps, func(ep startEndpoint) bool {
-			return ep.TCPPort != nil && *ep.TCPPort == backend && ep.ForwardLevel != "IP"
+			return ep.TCPPort != nil && *ep.TCPPort == backend && ep.ForwardLevel != core.ForwardLevelIp
 		})
 		if idx < 0 {
 			return nil, nil, fmt.Errorf("cannot map host port %d: no forwardable TCP endpoint on port %d", host, backend)
@@ -242,7 +242,7 @@ type startEndpoint struct {
 	Name         string
 	TCPPort      *int
 	AppProtocol  *string
-	ForwardLevel string
+	ForwardLevel core.ForwardLevel
 }
 
 // scheme is the URL scheme of the endpoint: its appProtocol, or a guess from

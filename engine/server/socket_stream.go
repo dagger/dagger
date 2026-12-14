@@ -10,14 +10,11 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/containerd/containerd/v2/core/leases"
 	"github.com/dagger/dagger/core"
 	"github.com/dagger/dagger/dagql"
 	"github.com/dagger/dagger/dagql/call"
 	"github.com/dagger/dagger/engine"
-	bkcache "github.com/dagger/dagger/engine/snapshots"
 	"github.com/dagger/dagger/engine/streams"
-	enginetel "github.com/dagger/dagger/engine/telemetry"
 	telemetry "github.com/dagger/otel-go"
 	"go.opentelemetry.io/otel/trace"
 	"google.golang.org/grpc/codes"
@@ -224,27 +221,7 @@ func (srv *Server) streamContext(ctx context.Context, client *clientRuntime) (co
 			trace.WithAttributes(queryRequestSpanAttrs(ctx, client.clientMetadata)...),
 		)
 	}
-	ctx = telemetry.WithLoggerProvider(ctx, sess.loggerProvider)
-	ctx = telemetry.WithMeterProvider(ctx, client.meterProvider)
-	ctx = enginetel.WithWorkloadReadings(ctx, client.workloadReadings)
-	ctx = enginetel.WithWorkloadTracer(ctx, sess.workloadTracerProvider)
-	ctx = enginetel.WithWorkloadUses(ctx, sess.workloadUses)
-	ctx = dagql.ContextWithOperationLeaseProvider(ctx, dagql.OperationLeaseProviderFunc(func(ctx context.Context) (context.Context, func(context.Context) error, error) {
-		if leaseID, ok := leases.FromContext(ctx); ok && leaseID != "" {
-			return ctx, func(context.Context) error { return nil }, nil
-		}
-		return bkcache.WithLazyLease(ctx, srv.leaseManager, bkcache.MakeTemporary)
-	}))
-	ctx = core.ContextWithQuery(ctx, client.dagqlRoot)
-	if client.fnCall != nil && client.fnCall.ResultScope != nil {
-		ctx = dagql.WithResultScope(ctx, client.fnCall.ResultScope)
-	}
-	if caller := client.fnCall.CallerRecipe(); caller != "" {
-		ctx = dagql.ContextWithCallerRecipe(ctx, caller)
-	}
-	ctx = dagql.ContextWithReadScope(ctx, client.fnCall.ReadScope())
-	ctx = client.withModuleNaming(ctx)
-	return ctx, span
+	return srv.clientRequestContext(ctx, client), span
 }
 
 // loadSocket loads a Socket from its encoded ID, with the schema that the

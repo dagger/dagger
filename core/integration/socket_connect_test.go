@@ -7,6 +7,8 @@ import (
 	"context"
 	"errors"
 	"io"
+	"net"
+	"time"
 
 	"github.com/dagger/testctx"
 	"github.com/stretchr/testify/require"
@@ -65,4 +67,69 @@ func (ServiceSuite) TestSocketConnectStdioServer(ctx context.Context, t *testctx
 		var st *socket.StatusError
 		require.True(t, errors.As(err, &st), "error: %v", err)
 	})
+}
+
+func (ServiceSuite) TestSocketForward(ctx context.Context, t *testctx.T) {
+	c := connect(ctx, t)
+	sock := core.NewQuery(c).Container().From(alpineImage).
+		AsStdioServer(core.ContainerAsStdioServerOpts{Args: []string{"cat"}}).Socket()
+
+	for _, shutdown := range []string{"cancel context", "close listener"} {
+		t.Run(shutdown, func(ctx context.Context, t *testctx.T) {
+			ln, err := net.Listen("tcp", "127.0.0.1:0")
+			require.NoError(t, err)
+			defer ln.Close()
+			ctx, cancel := context.WithCancel(ctx)
+			defer cancel()
+			done := make(chan error, 1)
+			go func() {
+				done <- socket.Forward(ctx, ln, sock, socket.WithClient(c))
+			}()
+
+			dial := func() *net.TCPConn {
+				conn, err := net.DialTimeout("tcp", ln.Addr().String(), 10*time.Second)
+				require.NoError(t, err)
+				t.Cleanup(func() { conn.Close() })
+				require.NoError(t, conn.SetDeadline(time.Now().Add(time.Minute)))
+				return conn.(*net.TCPConn)
+			}
+
+			// Keep the first client connected while the second finishes.
+			first := dial()
+			checkFirst := func(msg string) {
+				t.Helper()
+				_, err := io.WriteString(first, msg)
+				require.NoError(t, err)
+				buf := make([]byte, len(msg))
+				_, err = io.ReadFull(first, buf)
+				require.NoError(t, err)
+				require.Equal(t, msg, string(buf))
+			}
+			checkFirst("one")
+
+			second := dial()
+			_, err = io.WriteString(second, "two")
+			require.NoError(t, err)
+			require.NoError(t, second.CloseWrite())
+			out, err := io.ReadAll(second)
+			require.NoError(t, err)
+			require.Equal(t, "two", string(out))
+			checkFirst("still connected")
+
+			if shutdown == "cancel context" {
+				cancel()
+			} else {
+				require.NoError(t, ln.Close())
+			}
+			select {
+			case err := <-done:
+				require.NoError(t, err)
+			case <-time.After(10 * time.Second):
+				t.Fatal("socket.Forward did not stop")
+			}
+			require.NoError(t, first.SetReadDeadline(time.Now().Add(5*time.Second)))
+			_, err = first.Read(make([]byte, 1))
+			require.ErrorIs(t, err, io.EOF)
+		})
+	}
 }

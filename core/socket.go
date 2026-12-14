@@ -16,7 +16,6 @@ import (
 	"github.com/dagger/dagger/dagql"
 	"github.com/dagger/dagger/dagql/call"
 	"github.com/dagger/dagger/engine"
-	"github.com/dagger/dagger/engine/slog"
 	enginetelemetry "github.com/dagger/dagger/engine/telemetry"
 	"github.com/dagger/dagger/internal/buildkit/session/sshforward"
 	"github.com/dagger/dagger/util/hashutil"
@@ -407,6 +406,9 @@ func (socket *Socket) MountSSHAgent(ctx context.Context) (string, func() error, 
 				cancel(nil)
 			}
 		}()
+		if socket.Service.Self() != nil || socket.Owner.Self() != nil {
+			return ServeSocket(egCtx, l, socket)
+		}
 		for {
 			conn, err := l.Accept()
 			if err != nil {
@@ -414,26 +416,6 @@ func (socket *Socket) MountSSHAgent(ctx context.Context) (string, func() error, 
 					return nil
 				}
 				return fmt.Errorf("failed to accept connection: %w", err)
-			}
-			if socket.Service.Self() != nil || socket.Owner.Self() != nil {
-				// A socket of a service: each connection starts its own
-				// connection to the socket, as for a client.
-				go func() {
-					remote, err := socket.Connect(egCtx)
-					if err != nil {
-						slog.WarnContext(egCtx, "failed to connect to socket", "kind", socket.Kind, "err", err)
-						_ = conn.Close()
-						return
-					}
-					// The cleanup of the mount closes open connections.
-					stop := context.AfterFunc(egCtx, func() {
-						conn.Close()
-						remote.Close()
-					})
-					defer stop()
-					PipeSocketConn(conn, remote)
-				}()
-				continue
 			}
 			stream, err := socket.ForwardAgentClient(egCtx)
 			if err != nil {
