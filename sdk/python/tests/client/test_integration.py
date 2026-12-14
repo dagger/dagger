@@ -254,3 +254,34 @@ async def test_service_start_stop(alpine_image: str):
         await svc.stop()
 
     assert out == "foobar"
+
+
+async def test_socket(alpine_image: str):
+    from dagger import socket
+
+    server = (
+        dag.container().from_(alpine_image).as_stdio_server(args=["tr", "a-z", "A-Z"])
+    )
+    async with await socket.dial(server.socket()) as stream:
+        await stream.send(b"hello")
+        await stream.send_eof()
+        assert b"".join([data async for data in stream]) == b"HELLO"
+
+
+async def test_socket_forward(alpine_image: str):
+    import anyio
+    from anyio.abc import SocketAttribute
+
+    from dagger import socket
+
+    sock = dag.container().from_(alpine_image).as_stdio_server(args=["cat"]).socket()
+    listener = await anyio.create_tcp_listener(local_host="127.0.0.1")
+    port = listener.extra(SocketAttribute.local_port)
+    with anyio.fail_after(30):
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(socket.forward, listener, sock)
+            async with await anyio.connect_tcp("127.0.0.1", port) as client:
+                await client.send(b"hello")
+                await client.send_eof()
+                assert b"".join([data async for data in client]) == b"hello"
+            tg.cancel_scope.cancel()

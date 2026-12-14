@@ -1,5 +1,6 @@
 import { GraphQLClient } from "graphql-request"
 
+import { closeStreams } from "../../../packages/core/streams.js"
 import { ConnectOpts } from "../../connectOpts.js"
 import { createGQLClient } from "./client.js"
 
@@ -11,6 +12,14 @@ export async function withGQLClient<T>(
   connectOpts: ConnectOpts,
   cb: (gqlClient: GraphQLClient) => Promise<T>,
 ): Promise<T> {
+  async function run(client: GraphQLClient) {
+    try {
+      return await cb(client)
+    } finally {
+      closeStreams(client)
+    }
+  }
+
   if (process.env["DAGGER_SESSION_PORT"]) {
     const port = process.env["DAGGER_SESSION_PORT"]
     if (!process.env["DAGGER_SESSION_TOKEN"]) {
@@ -21,13 +30,13 @@ export async function withGQLClient<T>(
 
     const token = process.env["DAGGER_SESSION_TOKEN"]
 
-    return await cb(createGQLClient(Number(port), token))
+    return await run(createGQLClient(Number(port), token))
   }
 
   try {
     const provisioning = await import("../../provisioning/index.js")
 
-    return await provisioning.withEngineSession(connectOpts, cb)
+    return await provisioning.withEngineSession(connectOpts, run)
   } catch (e) {
     throw new Error(
       `failed to execute function with automatic provisioning: ${e}`,

@@ -22,9 +22,13 @@
     "build": "tsc"
   },
   "dependencies": {
-    "@dagger.io/session": "^1.0.0-beta.3"
+    "@dagger.io/session": "^1.0.0-beta.3",
+    "@grpc/grpc-js": "^1.14.7",
+    "@grpc/proto-loader": "^0.8.1",
+    "@opentelemetry/api": "^1.10.0"
   },
   "devDependencies": {
+    "@types/node": "~26.0.1",
     "typescript": "^6.0.3"
   }
 }

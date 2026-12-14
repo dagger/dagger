@@ -1,3 +1,4 @@
+extend-exclude = ["stream_pb2*.py", "stream_pb2.pyi"]
 src = ["src", "tests"]
 target-version = "py310"
 

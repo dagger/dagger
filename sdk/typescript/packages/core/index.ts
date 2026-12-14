@@ -8,3 +8,4 @@
 export * from "./client.gen.js"
 export { connect } from "./connect.js"
 export type { CallbackFct } from "./connect.js"
+export { socket } from "./socket.js"

@@ -45,7 +45,7 @@ func New(
 	//   "!sdk/python/docs/**/*.py",
 	//   "!sdk/python/docs/**/*.rst",
 	//   "!sdk/python/runtime/images",
-	//   "!sdk/python/src/**/*.py",
+	//   "!sdk/python/src/**/*.py", "!sdk/python/src/**/*.pyi",
 	//   "!sdk/python/src/**/py.typed",
 	//   "!sdk/python/tests/**/*.py",
 	//   "!sdk/python/codegen/**/*.py",
