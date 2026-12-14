@@ -175,6 +175,19 @@ func (r *TypescriptClientDev) Engine(ws *Workspace) *TypescriptClientDevEngineCh
 	}
 }
 
+// Pin what a published core version announces as its engine release.
+//
+// The dry run above takes a non-semver tag, so it rehearses everything *but*
+// the stamp, and a wrong stamp is invisible until a client is served a view
+// that does not match its bindings — or asks the CLI for a release that was
+// never cut. A failing exec stands in for an assertion; this module has no
+// asserts dependency and adding one for three strings is not worth it.
+func (r *TypescriptClientDev) EngineReleaseStamp() *Check { // typescript-client-dev (../../:0:0)
+	q := r.query.Select("engineReleaseStamp")
+
+	return new(Check).WithGraphQLQuery(q)
+}
+
 // Format the SDK source with prettier via eslint --fix
 func (r *TypescriptClientDev) Format() *Changeset { // typescript-client-dev (../../:0:0)
 	q := r.query.Select("format")
