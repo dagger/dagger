@@ -684,7 +684,7 @@ func (req *CallRequest) scopeStoredField() {
 	// even when both started with a live TTL. Scope in-flight reads too.
 	req.InlineField = true
 	if req.ConcurrencyKey != "" {
-		req.ConcurrencyKey = fmt.Sprintf("%s:%d", req.ConcurrencyKey, req.Receiver.ResultID)
+		req.ConcurrencyKey = fmt.Sprintf("%s:%d%s", req.ConcurrencyKey, req.Receiver.ResultID, req.storedArgumentIDs())
 	}
 }
 

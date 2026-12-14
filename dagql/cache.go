@@ -3548,6 +3548,10 @@ type sharedResult struct {
 	// entry that is neither a list whose items were read nor such an item.
 	// Not persisted; guarded by egraphMu. See cache_list_items.go.
 	list *listLinks
+	// A stored getter can return an independent handle. Keep a weak,
+	// receiver-local link rather than teaching its recipe to that object.
+	// Not persisted; guarded by egraphMu.
+	storedHandles map[digest.Digest]storedHandle
 
 	// Immutable payload shared by all per-call Result values, with isObject.
 	self Typed
@@ -8857,6 +8861,8 @@ func (c *Cache) initCompletedResult(ctx context.Context, resolver TypeResolver, 
 	}
 	if !resWasCacheBacked {
 		oc.res.openAttachment(newAttachHolder(wcprof.CurrentOpID(ctx), oc.pubSpan))
+	} else if req.InlineField && !adoptedCurrent {
+		c.recordStoredHandleLocked(req, requestDigest, oc.res)
 	}
 	// The first E unlock of this publication, after direct-edge validation,
 	// handoff ownership and attachment-barrier setup are all decided.
