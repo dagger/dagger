@@ -503,6 +503,10 @@ var persistedServiceVisitor = persistedStructVisitor("", func(p *persistedServic
 	return w.child("tunnelUpstreamResultID", &p.TunnelUpstreamResultID)
 })
 
+var persistedSocketVisitor = persistedStructVisitor("", func(p *persistedSocketPayload, w *persistedRefWalker) error {
+	return w.child("serviceResultID", &p.ServiceResultID)
+})
+
 var persistedVolumeVisitor = persistedStructVisitor("", func(p *persistedVolumePayload, w *persistedRefWalker) error {
 	if p.SSHFS == nil {
 		return nil

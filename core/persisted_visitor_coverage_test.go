@@ -24,6 +24,7 @@ var persistedVisitorPayloadTypes = map[string]any{
 	"core.RemoteGitMirror":        persistedRemoteGitMirrorPayload{},
 	"core.HTTPState":              persistedHTTPStatePayload{},
 	"core.Service":                persistedServicePayload{},
+	"core.Socket":                 persistedSocketPayload{},
 	"core.Volume":                 persistedVolumePayload{},
 	"core.GitRepository":          persistedGitRepositoryPayload{},
 	"core.GitRef":                 persistedGitRefPayload{},

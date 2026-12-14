@@ -460,6 +460,10 @@ type ServiceIO struct {
 	Stderr      io.WriteCloser
 	ResizeCh    chan bkgw.WinSize
 	Interactive bool
+	// SkipHealthcheck makes the service ready as soon as its process starts,
+	// as for a stdio server: its process talks only through its stdio, and
+	// can exit before a health check runs.
+	SkipHealthcheck bool
 }
 
 func (io *ServiceIO) Close() error {
@@ -898,7 +902,10 @@ func (svc *Service) startContainer(
 
 	checked := make(chan error, 1)
 
-	if ctr.Config.Healthcheck != nil {
+	skipHealthcheck := opts.IO != nil && opts.IO.SkipHealthcheck
+	if skipHealthcheck {
+		checked <- nil
+	} else if ctr.Config.Healthcheck != nil {
 		dockerHealthcheck, err := newDockerHealthcheck(bk, svcID, ctr, span.SpanContext())
 		if err != nil {
 			return fmt.Errorf("failed to setup docker healthcheck: %w", err)
@@ -1063,14 +1070,14 @@ func (svc *Service) startContainer(
 			stderrWriter = sio.Stderr
 			resizeCh = convertResizeChannel(ctx, sio.ResizeCh)
 		}
-		err = bk.Exec(ctx, svcID, executor.ProcessInfo{
+		// Execs can run at the same time: do not share an error variable.
+		return bk.Exec(ctx, svcID, executor.ProcessInfo{
 			Meta:   meta,
 			Stdin:  stdinReader,
 			Stdout: stdoutWriter,
 			Stderr: stderrWriter,
 			Resize: resizeCh,
 		})
-		return err
 	}
 
 	for {
@@ -1101,6 +1108,15 @@ func (svc *Service) startContainer(
 			}
 			return stopDueToDependencyExit(depErr)
 		case <-exited:
+			if skipHealthcheck {
+				// The process did its work already; Wait gives its result.
+				running.Host = fullHost
+				running.Stop = stopSvc
+				running.Wait = waitSvc
+				running.Exec = execSvc
+				running.ContainerID = svcID
+				return nil
+			}
 			if exitErr != nil {
 				var gwErr *gwpb.ExitError
 				if errors.As(exitErr, &gwErr) {
