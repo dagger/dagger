@@ -29,8 +29,13 @@ func main() {
 			}
 			return
 		}
+		// The entrypoint passes the JSON scalar as a string of JSON text.
+		var receiver string
+		if err := json.NewDecoder(os.Stdin).Decode(&receiver); err != nil {
+			log.Fatal(err)
+		}
 		var obj struct{ Sock core.ID }
-		if err := json.NewDecoder(os.Stdin).Decode(&obj); err != nil {
+		if err := json.Unmarshal([]byte(receiver), &obj); err != nil {
 			log.Fatal(err)
 		}
 		c, err := dagger.Default(ctx)

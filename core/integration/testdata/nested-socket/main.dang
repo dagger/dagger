@@ -18,6 +18,7 @@ type Entrypoint implements ModuleEntrypoint {
     let binary = currentModule.contextDirectory.directory(currentModule.sourceSubpath).file("dispatch")
     let result = container.from("alpine")
       .withFile("/dispatch", binary, permissions: 755)
+      .withEnvVariable("DAGGER_CLIENT_VERSION", "v1.0.0-beta.33")
       .withExec(["/dispatch", fnName], stdin: JSON.encode(receiverValue))
       .stdout
     result :: JSON!
