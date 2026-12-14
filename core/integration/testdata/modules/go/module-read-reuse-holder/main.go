@@ -8,9 +8,11 @@ import (
 )
 
 // Holder keeps an object of a module it depends on, which its constructor
-// makes.
+// makes, and a string that stays empty, as a field of a module that is not set
+// does.
 type Holder struct {
-	Dep *dagger.Dep // +private
+	Dep   *dagger.Dep // +private
+	Label string      // +private
 }
 
 func New() *Holder {
@@ -32,4 +34,28 @@ func (m *Holder) Call(ctx context.Context) (string, error) {
 // reads a file of the workspace its module is loaded from.
 func (m *Holder) CallNote(ctx context.Context) (string, error) {
 	return m.Dep.Note(ctx)
+}
+
+// WithDep returns an object of the module that holds the object this one does,
+// as a method that is called in a chain does.
+func (m *Holder) WithDep() *Holder {
+	return &Holder{Dep: m.Dep}
+}
+
+// CallChain is the result of a function of an object that a method of the
+// object the module holds returns.
+func (m *Holder) CallChain(ctx context.Context) (string, error) {
+	return m.Dep.WithNothing().Pure(ctx)
+}
+
+// CallKept is the result of a function of an object that a function of the
+// held object returns, which keeps the workspace the call is made in.
+func (m *Holder) CallKept(ctx context.Context) (string, error) {
+	return m.Dep.Kept().KeptNote(ctx)
+}
+
+// CallKeptRaw is CallKept for an object that keeps the ID of the workspace,
+// which its function did not load.
+func (m *Holder) CallKeptRaw(ctx context.Context) (string, error) {
+	return m.Dep.KeptRaw().KeptRawNote(ctx)
 }

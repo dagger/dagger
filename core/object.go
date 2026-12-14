@@ -1539,9 +1539,16 @@ func (obj *ModuleObject) installConstructor(ctx context.Context, dag *dagql.Serv
 	spec.GetDynamicInput = fn.DynamicInputsForCall
 	spec.ImplicitInputs = append(spec.ImplicitInputs, fn.cacheImplicitInputs()...)
 	// A function that calls the constructor makes a call of a module function,
-	// which a plan makes again from the cache alone. The constructor has no
-	// receiver, so its own call leaves no record yet.
+	// which a plan makes again from the cache alone, answered by the
+	// constructor's own record.
 	spec.ReadMetadata.PlanHook = newModuleReadHook(fn)
+	if mod.GetSource().CarriesRevision() {
+		// Its result is the module's object at the commit it is served from, a
+		// handle to that commit that the call does not take as an input, as the
+		// default constructor's is.
+		spec.ReadMetadata.AmbientHandle = true
+		spec.ReadMetadata.PassthroughHandle = true
+	}
 
 	dag.Root().ObjectType().Extend(
 		spec,
@@ -1993,6 +2000,7 @@ func objFun(ctx context.Context, mod dagql.ObjectResult[*Module], objDef *Object
 	// The fields that plan or route a call of it, which copy this spec, do not
 	// run the function and must not.
 	spec.ReadMetadata.PlanHook = newModuleReadHook(modFun)
+	passObjectThrough(&spec, modFun)
 	installed := newInstalledServer(dag)
 
 	return dagql.Field[*ModuleObject]{

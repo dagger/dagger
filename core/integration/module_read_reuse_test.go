@@ -76,10 +76,12 @@ func (ModuleSuite) TestGitModuleCallAnsweredAtAnotherCommit(ctx context.Context,
 		WithExec([]string{"sh", "-c", "git add -A && git commit -qm c && git tag c"}).
 		WithNewFile(".dagger/modules/dep/edited.go", "package main\n\n// edited at d\n").
 		WithExec([]string{"sh", "-c", "git add -A && git commit -qm d && git tag d"}).
+		WithNewFile("README.md", "e\n").
+		WithExec([]string{"sh", "-c", "git add -A && git commit -qm e && git tag e"}).
 		Directory("/work")
 	repo := workspaceSelectionRemoteRepo(ctx, t, c, makeGitDir(c, repoDir, "main"))
 	sha := map[string]string{}
-	for _, tag := range []string{"a", "a2", "b", "c", "d"} {
+	for _, tag := range []string{"a", "a2", "b", "c", "d", "e"} {
 		var err error
 		sha[tag], err = core.NewQuery(c).Git(repo).Ref(tag).CommitSHA(ctx)
 		require.NoError(t, err)
@@ -108,7 +110,7 @@ func (ModuleSuite) TestGitModuleCallAnsweredAtAnotherCommit(ctx context.Context,
 		t.Helper()
 		raw, err := cloud.reader.
 			WithEnvVariable("CACHEBUSTER", rand.Text()).
-			WithExec([]string{"sh", "-c", `grep -E '"name":"((Probe|Dep|Ctor|Marked|Unmarked|Test|Holder)\.|Query\.(test|holder)")' /events/` + cloud.eventsID + `/v1/traces.json.spans | grep dagger.io/cache.outcome || true`}).
+			WithExec([]string{"sh", "-c", `grep -E '"name":"((Probe|Dep|Ctor|Marked|Unmarked|Test|Holder)\.|Query\.(test|holder|ctor)")' /events/` + cloud.eventsID + `/v1/traces.json.spans | grep dagger.io/cache.outcome || true`}).
 			Stdout(ctx)
 		require.NoError(t, err)
 		var spans []span
@@ -311,10 +313,14 @@ func (ModuleSuite) TestGitModuleCallAnsweredAtAnotherCommit(ctx context.Context,
 	}
 	holderPureA, spans := holder("a", "pure")
 	ranKept(t, spans["Holder.pure"])
+	ranKept(t, spans["Query.holder"])
 	holderCallA, spans := holder("a", "call")
 	ranKept(t, spans["Holder.call"])
 	holderPureB, spans := holder("b", "pure")
 	answeredByRecord(t, spans["Holder.pure"], "0")
+	// the constructor is answered by a copy of its object, which holds the dep
+	// object of b
+	answeredByReplayedRecord(t, spans["Query.holder"])
 	require.Equal(t, holderPureA, holderPureB, "the note changed, which the function did not read")
 	holderCallB, spans := holder("b", "call")
 	answeredByReplayedRecord(t, spans["Holder.call"])
@@ -338,6 +344,46 @@ func (ModuleSuite) TestGitModuleCallAnsweredAtAnotherCommit(ctx context.Context,
 	holderNoteB, spans := holder("b", "call-note")
 	ranKept(t, spans["Holder.callNote"])
 	require.True(t, strings.HasSuffix(holderNoteB, ":b"), "the note changed, which the held object read: %s", holderNoteB)
+	// A method that returns an object of the module, called in a chain: it holds
+	// the object the module holds, which a call at another commit is given
+	// the object held at its own commit.
+	holderChainA, spans := callOn("Holder", []string{"holder"}, "a", "with-dep", "pure")
+	ranKept(t, spans["Holder.withDep"])
+	holderChainB, spans := callOn("Holder", []string{"holder"}, "b", "with-dep", "pure")
+	answeredByRecord(t, spans["Holder.withDep"], "0")
+	require.Equal(t, holderChainA, holderChainB, "the note changed, which neither function read")
+	// A function that calls a function of the object a method of the held object
+	// returns, which holds the commit its module is served from as the held
+	// object does.
+	holderChainCallA, spans := holder("a", "call-chain")
+	ranKept(t, spans["Holder.callChain"])
+	holderChainCallB, spans := holder("b", "call-chain")
+	answeredByReplayedRecord(t, spans["Holder.callChain"])
+	require.Equal(t, holderChainCallA, holderChainCallB, "the note changed, which none of the functions read")
+	// A function of the held object returns an object that keeps the workspace
+	// the call is made in, and a function that calls it reads a file through
+	// the object. The workspace the object keeps is the cache's pick of its
+	// class, which is an older result than the one the function made, and the
+	// plan has a place for it because the function loaded the workspace from
+	// its ID. At another commit the object keeps that commit's workspace, and
+	// not the one of the commit the record was made at.
+	keptA, spans := holder("a", "call-kept")
+	require.True(t, strings.HasSuffix(keptA, ":a"), keptA)
+	ranKept(t, spans["Dep.kept"])
+	keptB, spans := holder("b", "call-kept")
+	require.True(t, strings.HasSuffix(keptB, ":b"), "the note changed, which the object the function made keeps: %s", keptB)
+	answeredByRecord(t, spans["Dep.kept"], "1")
+	// An object that keeps the ID of the workspace in a field that is a string,
+	// which the function did not load, is given the pick of the workspace's
+	// class by the cache. That result is none the function made, and the plan
+	// has no place for it, so no record is kept for the call at the first
+	// commit: a record would give the object the workspace of that commit at
+	// every other.
+	rawA, spansA := holder("a", "call-kept-raw")
+	rawB, _ := holder("b", "call-kept-raw")
+	require.True(t, strings.HasSuffix(rawA, ":a"), rawA)
+	require.True(t, strings.HasSuffix(rawB, ":b"), "the note changed, which the object the function made keeps: %s", rawB)
+	ranUnrecorded(t, spansA["Dep.keptRaw"], "returned_value_holds_commit", "")
 	// The object's module changed, so the object is another one.
 	holderPureD, spans := holder("d", "pure")
 	ranKept(t, spans["Holder.pure"])
@@ -388,6 +434,24 @@ func (ModuleSuite) TestGitModuleCallAnsweredAtAnotherCommit(ctx context.Context,
 	read, spans = call("b", "constructed")
 	ranKept(t, spans["Probe.constructed"])
 	require.True(t, strings.HasSuffix(read, ":b"), "the note changed, which the constructor read: %s", read)
+	// At a commit where the module's files and the directory its constructor
+	// takes are what they were at the commit before, the function is answered,
+	// and so is the constructor it calls: by a copy of its object.
+	readD, spans := call("d", "constructed")
+	ranKept(t, spans["Probe.constructed"])
+	require.True(t, strings.HasSuffix(readD, ":b"), readD)
+	readE, spans := call("e", "constructed")
+	answeredByReplayedRecord(t, spans["Probe.constructed"])
+	require.Equal(t, readD, readE, "the directory the constructor takes did not change")
+	// A function that reads through a field of the object the constructor
+	// returns: the read is made at the other commit, on the object the
+	// constructor returned there.
+	noteD, spans := call("d", "constructed-note")
+	ranKept(t, spans["Probe.constructedNote"])
+	require.True(t, strings.HasSuffix(noteD, ":b"), noteD)
+	noteE, spans := call("e", "constructed-note")
+	answeredByReplayedRecord(t, spans["Probe.constructedNote"])
+	require.Equal(t, noteD, noteE, "the directory the constructor takes did not change")
 
 	// what the module is made of is the same at two commits where its files
 	// are, and is not at one where they are not, as the functions of a module
@@ -483,8 +547,12 @@ func (ModuleSuite) TestGitModuleCallAnsweredAtAnotherCommit(ctx context.Context,
 	// the function is answered without running its binary again.
 	generatedA, spans := callOn("Test", []string{"test"}, "a", "test-always-cache")
 	ranKept(t, spans["Test.testAlwaysCache"])
+	ranKept(t, spans["Query.test"])
 	generatedB, spans := callOn("Test", []string{"test"}, "b", "test-always-cache")
 	answeredByReplayedRecord(t, spans["Test.testAlwaysCache"])
+	// the module's constructor is answered too, by a copy of its object that is
+	// the module's at b, after the steps its generator decides were made again
+	answeredByReplayedRecord(t, spans["Query.test"])
 	require.Equal(t, generatedA, generatedB, "the note changed, which the function did not read")
 
 	// A function of a module loaded from the checkout on the client's own disk

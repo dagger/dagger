@@ -296,6 +296,9 @@ type ReadRecord struct {
 	Plan             *ReadPlan
 	NonRevInputEqIDs []eqClassID
 	AnswerEqIDs      []eqClassID
+	// Return is how a call at another commit is given the target, when it is
+	// rebuilt (ReadReturn.Rebind). Its Refs name steps of Plan.
+	Return ReadReturn
 }
 
 type readTermID uint64
@@ -311,6 +314,9 @@ type ReadTerm struct {
 	inputEqIDs []eqClassID
 	nonRev     int
 	targetID   sharedResultID
+	// rebuild is how the target is rebuilt for a call at another commit, or nil
+	// when the call is given the target itself.
+	rebuild *ReadReturn
 }
 
 // readPlanSlot is a plan as one base holds it, with when that base last used
@@ -401,7 +407,11 @@ func (t *ReadTerm) keys() []string {
 // readTermBytes estimates the memory a term and its entries in the indexes
 // take.
 func readTermBytes(t *ReadTerm) int64 {
-	return cacheMetadataReadTermEstimatedBytes + cacheMetadataReadTermInputEstimatedBytes*int64(len(t.inputEqIDs))
+	n := cacheMetadataReadTermEstimatedBytes + cacheMetadataReadTermInputEstimatedBytes*int64(len(t.inputEqIDs))
+	if t.rebuild != nil {
+		n += t.rebuild.bytes()
+	}
+	return n
 }
 
 // indexReadRecordLocked indexes rec as what the call that returned target
@@ -489,6 +499,10 @@ func (c *Cache) indexReadRecordLocked(rec ReadRecord, target *sharedResult, now 
 		inputEqIDs:     inputs,
 		nonRev:         nonRev,
 		targetID:       target.id,
+	}
+	if rec.Return.Rebind {
+		ret := rec.Return
+		term.rebuild = &ret
 	}
 	if r.terms == nil {
 		r.terms = make(map[readTermID]*ReadTerm)
