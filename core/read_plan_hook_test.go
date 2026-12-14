@@ -214,12 +214,12 @@ func TestAModulesConstructorsDeclareWhatTheyReadOfTheCommit(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
 		opts     moduleOwnershipModuleOpts
-		handle   bool
+		expected dagql.ReadMetadata
 		function bool
 	}{
-		{name: "default constructor of a Git module", opts: moduleOwnershipModuleOpts{git: true}, handle: true},
+		{name: "default constructor of a Git module", opts: moduleOwnershipModuleOpts{git: true}, expected: dagql.ReadMetadata{AmbientHandle: true, PassthroughHandle: true}},
 		{name: "default constructor of a module that carries no revision"},
-		{name: "explicit constructor of a Git module", opts: moduleOwnershipModuleOpts{git: true, explicitConstructor: true}, function: true},
+		{name: "explicit constructor of a Git module", opts: moduleOwnershipModuleOpts{git: true, explicitConstructor: true}, expected: dagql.ReadMetadata{AmbientHandle: true, PassthroughHandle: true}, function: true},
 		{name: "explicit constructor of a module that carries no revision", opts: moduleOwnershipModuleOpts{explicitConstructor: true}, function: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -233,11 +233,40 @@ func TestAModulesConstructorsDeclareWhatTheyReadOfTheCommit(t *testing.T) {
 			meta := spec.ReadMetadata
 			require.Equal(t, tc.function, meta.PlanHook != nil)
 			meta.PlanHook = nil
-			if tc.handle {
-				require.Equal(t, dagql.ReadMetadata{AmbientHandle: true, PassthroughHandle: true}, meta)
-			} else {
-				require.Equal(t, dagql.ReadMetadata{}, meta)
-			}
+			require.Equal(t, tc.expected, meta)
+		})
+	}
+}
+
+// A method of a module served from a revision that returns an object of its
+// own module passes the commit through to a function that calls it. Nothing
+// else does: not a method of a module that carries no revision, nor one that
+// returns a primitive, nor one that returns an object of another module.
+func TestAMethodThatReturnsAnObjectOfItsModuleIsPassedThrough(t *testing.T) {
+	t.Parallel()
+	f := newModuleOwnershipTest(t)
+	ctx := f.session("passthrough")
+	git := f.module(ctx, "git", moduleOwnershipModuleOpts{git: true})
+	local := f.module(ctx, "local", moduleOwnershipModuleOpts{})
+	other := f.module(ctx, "other", moduleOwnershipModuleOpts{git: true})
+	objectOf := func(mod dagql.ObjectResult[*Module]) ModType {
+		return &ModuleObjectType{mod: mod, typeDef: mod.Self().ObjectDefs[0].Self().AsObject.Value.Self()}
+	}
+	for _, tc := range []struct {
+		name        string
+		mod         dagql.ObjectResult[*Module]
+		returned    ModType
+		passthrough bool
+	}{
+		{name: "an object of its Git module", mod: git, returned: objectOf(git), passthrough: true},
+		{name: "an object of its module that carries no revision", mod: local, returned: objectOf(local)},
+		{name: "an object of another module", mod: git, returned: objectOf(other)},
+		{name: "a primitive", mod: git, returned: &PrimitiveType{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			spec := dagql.FieldSpec{}
+			passObjectThrough(&spec, &ModuleFunction{mod: tc.mod, returnType: tc.returned})
+			require.Equal(t, dagql.ReadMetadata{PassthroughHandle: tc.passthrough}, spec.ReadMetadata)
 		})
 	}
 }

@@ -94,6 +94,16 @@ func (m *Probe) Constructed(ctx context.Context) (string, error) {
 	return dag.Ctor().Read(ctx)
 }
 
+// ConstructedNote is Constructed, read through a field of the object the
+// constructor returns.
+func (m *Probe) ConstructedNote(ctx context.Context) (string, error) {
+	note, err := dag.Ctor().Notes().File("unrelated.md").Contents(ctx)
+	if err != nil {
+		return "", err
+	}
+	return rand.Text() + ":" + strings.TrimSpace(note), nil
+}
+
 // Statics are the digests of what the module is made of, which a record does
 // not compare: they must be the same at two commits at which the module's
 // files are. The function is given the workspace so that it runs at each
