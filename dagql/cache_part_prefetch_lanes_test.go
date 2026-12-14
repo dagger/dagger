@@ -3,8 +3,12 @@ package dagql
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
+	"io"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -14,6 +18,7 @@ import (
 	"github.com/dagger/dagger/engine/snapshots/testutil"
 	"github.com/dagger/dagger/internal/buildkit/util/compression"
 	"github.com/opencontainers/go-digest"
+	ocispecs "github.com/opencontainers/image-spec/specs-go/v1"
 	"github.com/stretchr/testify/require"
 )
 
@@ -116,6 +121,74 @@ func TestPartPrefetchSmallBlobOwnLane(t *testing.T) {
 	}, 10*time.Second, 10*time.Millisecond, "the small blobs are prefetched while the large download is held")
 }
 
+// stubPacks is a PackProvider over a table of the packs' blobs.
+type stubPacks map[digest.Digest]digest.Digest
+
+func (s stubPacks) PackOf(blob digest.Digest) (digest.Digest, bool) {
+	id, ok := s[blob]
+	return id, ok
+}
+
+func (stubPacks) OpenPack(context.Context, digest.Digest) (io.ReadCloser, error) {
+	return nil, errors.New("not opened")
+}
+
+// A job starts the first blob of each pack before the second of any, and its
+// loose blobs among the first ones; each part keeps the order it was given.
+func TestPartPrefetchFirstOfEachRead(t *testing.T) {
+	t.Parallel()
+	descs := make([]ocispecs.Descriptor, 8)
+	for i := range descs {
+		descs[i] = ocispecs.Descriptor{Digest: digest.FromString(fmt.Sprint("blob", i))}
+	}
+	packA, packB := digest.FromString("pack a"), digest.FromString("pack b")
+	// Blobs 0, 1 and 4 are in pack A, 2 and 5 in pack B, and 3, 6 and 7 are loose.
+	packs := stubPacks{descs[0].Digest: packA, descs[1].Digest: packA, descs[4].Digest: packA, descs[2].Digest: packB, descs[5].Digest: packB}
+	given := slices.Clone(descs)
+	var order []int
+	for _, d := range firstOfEachRead(descs, packs) {
+		order = append(order, slices.IndexFunc(descs, func(o ocispecs.Descriptor) bool { return o.Digest == d.Digest }))
+	}
+	require.Equal(t, []int{0, 2, 3, 6, 7, 1, 4, 5}, order)
+	require.Equal(t, given, descs, "the caller's list is not reordered")
+}
+
+// A large-lane job has at most largeRequests range requests in flight at
+// once, however many streams its blob's reader has, and partStreams when the
+// configuration gives none.
+func TestPartPrefetchLargeRequestCap(t *testing.T) {
+	// The blob's reader has more streams than partStreams and the blob has a
+	// chunk for each, so that only the job's bound keeps the requests below
+	// the reader's streams, as each case expects.
+	const chunk = 256 << 10
+	streams := partStreams + 4
+	for _, tc := range []struct {
+		name     string
+		requests int
+		want     int
+	}{{"configured", 3, 3}, {"unset", 0, partStreams}, {"above the default", partStreams + 2, partStreams + 2}} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			large := newSizedChainFixture(t, "large", streams*chunk)
+			require.GreaterOrEqual(t, len(large.blobs[0])/chunk, streams, "a chunk for each of the reader's streams")
+			f := newExhaustionFixture(t, large)
+			ranges := &f.cache.partContentSource.ranges
+			ranges.streams, ranges.minBlob, ranges.chunk = streams, chunk, chunk
+			f.cache.partPrefetchConfig = &partPrefetchConfig{largeBlob: 1, workers: 1, largeRequests: tc.requests, budget: 1 << 30, ttl: time.Hour, queue: 8}
+			t.Cleanup(f.cache.closePartPrefetch)
+			hold := make(chan struct{})
+			defer close(hold)
+			for i := range large.blobs {
+				f.transport.fault(fmt.Sprintf("https://fixed.invalid/large/%d", i), contentTestFault{stallAfter: -1, hold: hold})
+			}
+			f.acceptOffer(t, f.receiver, large)
+			first := "https://fixed.invalid/large/0"
+			require.Eventually(t, func() bool { return f.transport.count(first) == tc.want }, 10*time.Second, 10*time.Millisecond, "the job's requests are made")
+			require.Never(t, func() bool { return f.transport.count(first) > tc.want }, 300*time.Millisecond, 10*time.Millisecond, "no request past the bound is made while they are held")
+		})
+	}
+}
+
 // acceptOffer attaches chain's offer to row and queues it for prefetch, as a
 // merge's offer is accepted.
 func (f *exhaustionFixture) acceptOffer(t *testing.T, row AnyResult, chain chainFixture) {
@@ -128,6 +201,38 @@ func (f *exhaustionFixture) acceptOffer(t *testing.T, row AnyResult, chain chain
 	f.cache.egraphMu.Unlock()
 	require.NotNil(t, offer)
 	f.cache.partOfferAccepted(f.ctx, row.cacheSharedResult(), key, offer)
+}
+
+// A job starts the next blob of the large lane once the last chunk of a blob
+// read on parallel ranges has its response: not before, when that chunk is
+// only claimed, and without waiting for the bodies. Starting blobs at the
+// claim lets a job start them all in a burst while their requests wait for
+// the job's bound, each taking streams of the engine's pool.
+func TestPartPrefetchNextBlobStartsAtTheLastResponse(t *testing.T) {
+	t.Parallel()
+	const chunk = 256 << 10
+	// Blobs of three chunks, read on three streams.
+	large := newSizedChainFixture(t, "large", 700<<10)
+	size := len(large.blobs[0])
+	require.Equal(t, 3, (size+chunk-1)/chunk)
+	f := newExhaustionFixture(t, large)
+	ranges := &f.cache.partContentSource.ranges
+	ranges.streams, ranges.minBlob, ranges.chunk = 3, chunk, chunk
+	f.cache.partPrefetchConfig = &partPrefetchConfig{largeBlob: 1, workers: 1, budget: 1 << 30, ttl: time.Hour, queue: 8}
+	t.Cleanup(f.cache.closePartPrefetch)
+	first, next := "https://fixed.invalid/large/0", "https://fixed.invalid/large/1"
+	// The first blob's bodies never deliver, and the response to its last
+	// chunk is held.
+	f.transport.fault(first, contentTestFault{stallAfter: 0})
+	hold := make(chan struct{})
+	release := sync.OnceFunc(func() { close(hold) })
+	t.Cleanup(release)
+	f.transport.holdRange(fmt.Sprintf("bytes=%d-%d", 2*chunk, size-1), hold)
+	f.acceptOffer(t, f.receiver, large)
+	require.Eventually(t, func() bool { return f.transport.count(first) == 3 }, 10*time.Second, 10*time.Millisecond, "the blob's three chunks are requested")
+	require.Never(t, func() bool { return f.transport.count(next) > 0 }, 300*time.Millisecond, 10*time.Millisecond, "the next blob starts while the last chunk has no response")
+	release()
+	require.Eventually(t, func() bool { return f.transport.count(next) > 0 }, 10*time.Second, 10*time.Millisecond, "the next blob starts at the response, though the first blob's bodies are held")
 }
 
 // An offer whose chain is at least aheadOffer is never dropped to make room
