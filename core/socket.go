@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/dagger/dagger/dagql"
+	"github.com/dagger/dagger/dagql/call"
 	"github.com/dagger/dagger/engine"
 	"github.com/dagger/dagger/engine/slog"
 	enginetelemetry "github.com/dagger/dagger/engine/telemetry"
@@ -52,6 +53,9 @@ type Socket struct {
 	// Service runs the server of a service_tcp, service_unix or stdio_server
 	// socket.
 	Service dagql.ObjectResult[*Service]
+	// Owner is the composite service from which a client selected this
+	// socket. Its lifetime is separate from that of the backend above.
+	Owner dagql.ObjectResult[*Service]
 	// Port is the port of a service_tcp socket.
 	Port int
 	// Path is the path of a service_unix socket, in the service's container.
@@ -65,8 +69,12 @@ func (*Socket) Type() *ast.Type {
 	}
 }
 
-func (*Socket) TypeDescription() string {
-	return "A Unix or TCP/IP socket that can be mounted into a container, or that a client can connect to."
+func (*Socket) TypeDefinition(view call.View) *ast.Definition {
+	description := "A Unix or TCP/IP socket that can be mounted into a container."
+	if AfterVersion(engine.ServiceEndpointsVersion).Contains(view) {
+		description = "A Unix or TCP/IP socket that can be mounted into a container, or that a client can connect to."
+	}
+	return &ast.Definition{Kind: ast.Object, Name: "Socket", Description: description}
 }
 
 func HostUnixSocketHandle(ctx context.Context, query *Query, path string) (dagql.SessionResourceHandle, error) {
@@ -83,6 +91,7 @@ type persistedSocketPayload struct {
 	PortForward PortForward                 `json:"portForward,omitempty"`
 
 	ServiceResultID uint64 `json:"serviceResultID,omitempty"`
+	OwnerResultID   uint64 `json:"ownerResultID,omitempty"`
 	Port            int    `json:"port,omitempty"`
 	Path            string `json:"path,omitempty"`
 
@@ -116,6 +125,13 @@ func encodeSocketPayload(enc *dagql.PersistEncodeContext, socket *Socket) (persi
 				return persistedSocketPayload{}, err
 			}
 		}
+		if socket.Owner.Self() != nil {
+			var err error
+			payload.OwnerResultID, err = encodePersistedObjectRef(enc, socket.Owner, "socket owner")
+			if err != nil {
+				return persistedSocketPayload{}, err
+			}
+		}
 		payload.Port = socket.Port
 		payload.Path = socket.Path
 	}
@@ -137,7 +153,12 @@ func decodeSocketPayload(ctx context.Context, dec *dagql.PersistDecodeContext, p
 	if err != nil {
 		return nil, err
 	}
+	owner, err := loadPersistedObjectResultByResultID[*Service](ctx, dec, persisted.OwnerResultID, "socket owner")
+	if err != nil {
+		return nil, err
+	}
 	return &Socket{
+		Owner:          owner,
 		Kind:           persisted.Kind,
 		Handle:         persisted.Handle,
 		PortForwardVal: persisted.PortForward,
@@ -154,15 +175,22 @@ func (socket *Socket) AttachDependencyResults(
 	_ dagql.AnyResult,
 	attach func(dagql.AnyResult) (dagql.AnyResult, error),
 ) ([]dagql.AnyResult, error) {
-	if socket == nil || socket.Service.Self() == nil {
+	if socket == nil {
 		return nil, nil
 	}
-	svc, err := attachServiceResult(attach, socket.Service, "attach socket service")
-	if err != nil {
-		return nil, err
+	var deps []dagql.AnyResult
+	for _, ref := range []*dagql.ObjectResult[*Service]{&socket.Service, &socket.Owner} {
+		if ref.Self() == nil {
+			continue
+		}
+		svc, err := attachServiceResult(attach, *ref, "attach socket service")
+		if err != nil {
+			return nil, err
+		}
+		*ref = svc
+		deps = append(deps, svc)
 	}
-	socket.Service = svc
-	return []dagql.AnyResult{svc}, nil
+	return deps, nil
 }
 
 //nolint:dupl // symmetric with resolveSessionSecret; sharing hides Socket vs Secret semantics
@@ -387,7 +415,7 @@ func (socket *Socket) MountSSHAgent(ctx context.Context) (string, func() error, 
 				}
 				return fmt.Errorf("failed to accept connection: %w", err)
 			}
-			if socket.Service.Self() != nil {
+			if socket.Service.Self() != nil || socket.Owner.Self() != nil {
 				// A socket of a service: each connection starts its own
 				// connection to the socket, as for a client.
 				go func() {

@@ -1,0 +1,386 @@
+package core
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/dagger/dagger/dagql"
+	"github.com/dagger/dagger/engine"
+	"github.com/dagger/dagger/engine/engineutil"
+	"github.com/dagger/dagger/engine/slog"
+	"github.com/dagger/dagger/network"
+	"github.com/opencontainers/go-digest"
+	"github.com/sourcegraph/conc/pool"
+)
+
+// endpointPlacement says which address each endpoint of a composite service
+// has.
+//
+// If one container serves every endpoint at its own port, the service has
+// the address of that container: the placement is direct. Otherwise the
+// service gets a new address, where a listener serves each TCP endpoint, and
+// each IP-level endpoint keeps the address of its own container. Listeners
+// never go in the network namespace of a container: other services can use
+// the same container.
+type endpointPlacement struct {
+	// direct is the container service whose address is the service
+	// address, for a direct placement.
+	direct dagql.ObjectResult[*Service]
+	// own holds the IP-level endpoints that keep the address of their own
+	// container, by endpoint name.
+	own map[string]dagql.ObjectResult[*Service]
+}
+
+func placeEndpoints(ctx context.Context, svc *Service) (*endpointPlacement, error) {
+	placement := &endpointPlacement{own: map[string]dagql.ObjectResult[*Service]{}}
+	var direct dagql.ObjectResult[*Service]
+	var directDig digest.Digest
+	isDirect := svc.CustomHostname == ""
+	for _, ep := range svc.Endpoints {
+		backend, ok := ep.Endpoint.ContainerService()
+		if !ok {
+			if ep.Endpoint.EffectiveTCPPort() != nil {
+				isDirect = false
+			}
+			continue
+		}
+		if ep.Endpoint.ForwardLevel == ForwardLevelIP {
+			placement.own[ep.Name] = backend
+		}
+		bdig, err := backend.ContentPreferredDigest(ctx)
+		if err != nil {
+			return nil, err
+		}
+		switch {
+		case directDig == "":
+			direct, directDig = backend, bdig
+		case bdig != directDig:
+			isDirect = false
+		}
+		if !servedNatively(ep.Endpoint) {
+			isDirect = false
+		}
+	}
+	if isDirect && direct.Self() != nil {
+		placement.direct = direct
+		clear(placement.own)
+	}
+	return placement, nil
+}
+
+// servedNatively reports whether the container serves the endpoint at the
+// TCP port of the endpoint, or the endpoint has no TCP binding.
+func servedNatively(ep *ServiceEndpoint) bool {
+	port := ep.EffectiveTCPPort()
+	if port == nil {
+		return true
+	}
+	server, ok := ep.ServerPort()
+	return ok && ep.Socket.Kind == SocketKindServiceTCP && *port == server
+}
+
+// directHostname is the host name of a composite service with a direct
+// placement: the host name of its container.
+func (svc *Service) directHostname(ctx context.Context) (string, bool, error) {
+	if !svc.Composite || svc.CustomHostname != "" {
+		return "", false, nil
+	}
+	placement, err := placeEndpoints(ctx, svc)
+	if err != nil {
+		return "", false, err
+	}
+	if placement.direct.Self() == nil {
+		return "", false, nil
+	}
+	dig, err := placement.direct.ContentPreferredDigest(ctx)
+	if err != nil {
+		return "", false, err
+	}
+	host, err := placement.direct.Self().Hostname(ctx, dig)
+	return host, true, err
+}
+
+func (placement *endpointPlacement) validate(eps []NamedEndpoint) error {
+	if len(eps) == 0 {
+		return errors.New("service has no endpoints")
+	}
+	for _, ep := range eps {
+		if err := ep.Endpoint.Validate(); err != nil {
+			return fmt.Errorf("endpoint %q: %w", ep.Name, err)
+		}
+	}
+	// Check every port before anything starts, so that a conflict gives a
+	// clear error.
+	if placement.direct.Self() == nil {
+		used := map[int]string{}
+		for _, ep := range eps {
+			if _, ok := placement.own[ep.Name]; ok {
+				continue
+			}
+			port := ep.Endpoint.EffectiveTCPPort()
+			if port == nil {
+				continue
+			}
+			if *port == 0 {
+				return fmt.Errorf("endpoint %q: a random port works only with Host.tunnel", ep.Name)
+			}
+			if other, ok := used[*port]; ok {
+				return fmt.Errorf("endpoints %q and %q use the same TCP port %d", other, ep.Name, *port)
+			}
+			used[*port] = ep.Name
+		}
+	}
+
+	return nil
+}
+
+// startEndpointBackends starts each container once. On failure, release
+// every reference acquired before the failed start.
+func (svcs *Services) startEndpointBackends(ctx context.Context, eps []NamedEndpoint) (_ []*RunningService, rerr error) {
+	var backends []*RunningService
+	defer func() {
+		if rerr != nil {
+			for _, b := range backends {
+				svcs.Detach(context.WithoutCancel(ctx), b)
+			}
+		}
+	}()
+	started := map[digest.Digest]bool{}
+	for _, ep := range eps {
+		backend, ok := ep.Endpoint.ContainerService()
+		if !ok {
+			continue
+		}
+		bdig, err := backend.ContentPreferredDigest(ctx)
+		if err != nil {
+			return nil, err
+		}
+		if started[bdig] {
+			continue
+		}
+		b, err := svcs.StartResult(ctx, backend, false)
+		if err != nil {
+			return nil, fmt.Errorf("start endpoint %q: %w", ep.Name, err)
+		}
+		started[bdig] = true
+		backends = append(backends, b)
+	}
+
+	return backends, nil
+}
+
+// A service or tunnel ends when any of its containers exits.
+func watchEndpointBackends(svcCtx context.Context, stop context.CancelCauseFunc, backends []*RunningService) {
+	for _, b := range backends {
+		if b.Wait == nil {
+			continue
+		}
+		go func() {
+			err := b.Wait(svcCtx)
+			if svcCtx.Err() != nil {
+				return
+			}
+			if err == nil {
+				err = errors.New("exited")
+			}
+			stop(fmt.Errorf("endpoint backend %s: %w", b.Host, err))
+		}()
+	}
+}
+
+func (svc *Service) startComposite(ctx context.Context, running *RunningService, dig digest.Digest) (rerr error) {
+	if running == nil {
+		return fmt.Errorf("running service is nil")
+	}
+	query, err := CurrentQuery(ctx)
+	if err != nil {
+		return err
+	}
+	bk, err := query.Engine(ctx)
+	if err != nil {
+		return fmt.Errorf("failed to get engine client: %w", err)
+	}
+	svcs, err := query.Services(ctx)
+	if err != nil {
+		return err
+	}
+	placement, err := placeEndpoints(ctx, svc)
+	if err != nil {
+		return err
+	}
+
+	if err := placement.validate(svc.Endpoints); err != nil {
+		return err
+	}
+	backends, err := svcs.startEndpointBackends(ctx, svc.Endpoints)
+	if err != nil {
+		return err
+	}
+
+	svcCtx, stop := context.WithCancelCause(context.WithoutCancel(ctx))
+	release := func(context.Context) {}
+	var listening []net.Listener
+	closeListeners := func() {
+		for _, l := range listening {
+			l.Close()
+		}
+	}
+	listeners := pool.New().WithContext(svcCtx)
+
+	// The container backends run as long as the service runs.
+	defer func() {
+		if rerr != nil {
+			stop(rerr)
+			closeListeners()
+			_ = listeners.Wait()
+			release(context.WithoutCancel(ctx))
+			for _, b := range backends {
+				svcs.Detach(context.WithoutCancel(ctx), b)
+			}
+		}
+	}()
+	var host string
+	if placement.direct.Self() != nil {
+		// Direct placement has exactly one container.
+		host = backends[0].Host
+	} else {
+		name, err := svc.Hostname(ctx, dig)
+		if err != nil {
+			return err
+		}
+		clientMetadata, err := engine.ClientMetadataFromContext(ctx)
+		if err != nil {
+			return err
+		}
+		host = name + "." + network.SessionDomain(clientMetadata.SessionID)
+		netNS, err := bk.NewNetworkNamespace(ctx, host)
+		if err != nil {
+			return fmt.Errorf("new network namespace: %w", err)
+		}
+		release = func(ctx context.Context) { netNS.Release(ctx) }
+		for _, ep := range svc.Endpoints {
+			if _, ok := placement.own[ep.Name]; ok {
+				continue
+			}
+			port := ep.Endpoint.EffectiveTCPPort()
+			if port == nil {
+				continue
+			}
+			l, err := engineutil.RunInNetNS(ctx, bk, netNS, func() (net.Listener, error) {
+				return net.Listen("tcp", fmt.Sprintf(":%d", *port))
+			})
+			if err != nil {
+				return fmt.Errorf("endpoint %q: listen on TCP port %d: %w", ep.Name, *port, err)
+			}
+			listening = append(listening, l)
+			sock := ep.Endpoint.Socket
+			listeners.Go(func(ctx context.Context) error {
+				return ServeSocket(ctx, l, sock)
+			})
+		}
+	}
+
+	ports, err := svc.Ports(ctx, dig)
+	if err != nil {
+		return err
+	}
+
+	watchEndpointBackends(svcCtx, stop, backends)
+
+	stopErr := errors.New("service stop called")
+	exited := make(chan struct{})
+	var exitErr error
+	go func() {
+		defer close(exited)
+		<-svcCtx.Done()
+		closeListeners()
+		_ = listeners.Wait()
+		if cause := context.Cause(svcCtx); !errors.Is(cause, stopErr) {
+			exitErr = cause
+		}
+	}()
+
+	var once sync.Once
+	shutdown := func() {
+		once.Do(func() {
+			stop(stopErr)
+			waitCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+			defer cancel()
+			select {
+			case <-exited:
+			case <-waitCtx.Done():
+			}
+			release(waitCtx)
+			for _, b := range backends {
+				svcs.Detach(waitCtx, b)
+			}
+		})
+	}
+
+	running.Host = host
+	running.Ports = ports
+	running.Stop = func(context.Context, bool) error {
+		shutdown()
+		return nil
+	}
+	running.Wait = func(ctx context.Context) error {
+		select {
+		case <-ctx.Done():
+			return context.Cause(ctx)
+		case <-exited:
+			shutdown()
+			return exitErr
+		}
+	}
+	return nil
+}
+
+// ServeSocket accepts connections on the listener, and forwards each one to a
+// new connection to the socket. It returns when the listener closes.
+func ServeSocket(ctx context.Context, l net.Listener, sock *Socket) error {
+	stop := context.AfterFunc(ctx, func() { l.Close() })
+	defer stop()
+	for {
+		conn, err := l.Accept()
+		if err != nil {
+			if errors.Is(err, net.ErrClosed) {
+				return nil
+			}
+			return fmt.Errorf("accept: %w", err)
+		}
+		go func() {
+			remote, err := sock.Connect(ctx)
+			if err != nil {
+				slog.WarnContext(ctx, "failed to connect to socket", "kind", sock.Kind, "err", err)
+				_ = conn.Close()
+				return
+			}
+			stop := context.AfterFunc(ctx, func() {
+				conn.Close()
+				remote.Close()
+			})
+			defer stop()
+			PipeSocketConn(conn, remote)
+		}()
+	}
+}
+
+// endpointNames returns the names of the endpoints, sorted.
+func endpointNames(eps []NamedEndpoint) []string {
+	names := make([]string, 0, len(eps))
+	for _, ep := range eps {
+		names = append(names, ep.Name)
+	}
+	sort.Strings(names)
+	return names
+}
+
+func joinEndpointNames(eps []NamedEndpoint) string {
+	return strings.Join(endpointNames(eps), ", ")
+}

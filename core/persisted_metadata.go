@@ -78,6 +78,7 @@ type persistedPortPayload struct {
 	Protocol                    NetworkProtocol `json:"protocol"`
 	Description                 *string         `json:"description,omitempty"`
 	ExperimentalSkipHealthcheck bool            `json:"experimentalSkipHealthcheck,omitempty"`
+	EndpointName                *string         `json:"endpointName,omitempty"`
 }
 
 func (p Port) EncodePersistedObject(context.Context, *dagql.PersistEncodeContext) (dagql.PersistedObjectEncoding, error) {

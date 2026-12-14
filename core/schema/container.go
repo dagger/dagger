@@ -1012,6 +1012,7 @@ func (s *containerSchema) Install(srv *dagql.Server) {
 				dagql.Arg("protocol").Doc(`Network protocol. Example: "tcp"`),
 				dagql.Arg("description").Doc(`Port description. Example: "payment API endpoint"`),
 				dagql.Arg("experimentalSkipHealthcheck").Doc(`Skip the health check when run as a service.`),
+				dagql.Arg("name").View(serviceEndpointsView).Doc(`The endpoint name when the container runs as a service. Defaults to the protocol and port number, for example "tcp-80".`),
 			),
 
 		dagql.NodeFunc("withoutExposedPort", s.withoutExposedPort).FollowsFromInputs().
@@ -1019,6 +1020,22 @@ func (s *containerSchema) Install(srv *dagql.Server) {
 			Args(
 				dagql.Arg("port").Doc(`Port number to unexpose`),
 				dagql.Arg("protocol").Doc(`Port protocol to unexpose`),
+			),
+
+		dagql.NodeFunc("withExposedUnixSocket", s.withExposedUnixSocket).FollowsFromInputs().
+			View(serviceEndpointsView).
+			Doc(`Expose a unix socket when the container runs as a service. An OCI label keeps it, so that a published image keeps it.`,
+				`The service gets an endpoint for it, named for its file name without extension: "/run/docker.sock" is "docker".`,
+				`The service is ready only when the socket accepts connections.`).
+			Args(
+				dagql.Arg("path").Doc(`Absolute path of the socket in the container. Example: "/run/docker.sock"`),
+			),
+
+		dagql.NodeFunc("withoutExposedUnixSocket", s.withoutExposedUnixSocket).FollowsFromInputs().
+			View(serviceEndpointsView).
+			Doc(`Unexpose a previously exposed unix socket.`).
+			Args(
+				dagql.Arg("path").Doc(`Absolute path of the socket to unexpose.`),
 			),
 
 		dagql.NodeFunc("exposedPorts", s.exposedPorts).
@@ -5055,14 +5072,21 @@ type containerWithExposedPortArgs struct {
 	Protocol                    core.NetworkProtocol `default:"TCP"`
 	Description                 *string
 	ExperimentalSkipHealthcheck bool `default:"false"`
+	Name                        *string
 }
 
 func (s *containerSchema) withExposedPort(ctx context.Context, parent dagql.ObjectResult[*core.Container], args containerWithExposedPortArgs) (*core.Container, error) {
+	if args.Name != nil {
+		if err := core.ValidateEndpointName(*args.Name); err != nil {
+			return nil, err
+		}
+	}
 	ctr, parentPendingLazy, err := cloneContainerForSchemaChild(ctx, parent)
 	if err != nil {
 		return nil, err
 	}
 	port := core.Port{
+		EndpointName:                args.Name,
 		Protocol:                    args.Protocol,
 		Port:                        args.Port,
 		Description:                 args.Description,
@@ -5102,6 +5126,42 @@ func (s *containerSchema) withoutExposedPort(ctx context.Context, parent dagql.O
 		Parent:    parent,
 		Port:      args.Port,
 		Protocol:  args.Protocol,
+	}
+	if err := evaluateOverBuiltParent(ctx, ctr, parentPendingLazy); err != nil {
+		return nil, err
+	}
+	return ctr, nil
+}
+
+type containerUnixSocketPathArgs struct {
+	Path string
+}
+
+func (s *containerSchema) withExposedUnixSocket(ctx context.Context, parent dagql.ObjectResult[*core.Container], args containerUnixSocketPathArgs) (*core.Container, error) {
+	return s.exposeUnixSocket(ctx, parent, args.Path, false)
+}
+
+func (s *containerSchema) withoutExposedUnixSocket(ctx context.Context, parent dagql.ObjectResult[*core.Container], args containerUnixSocketPathArgs) (*core.Container, error) {
+	return s.exposeUnixSocket(ctx, parent, args.Path, true)
+}
+
+func (s *containerSchema) exposeUnixSocket(ctx context.Context, parent dagql.ObjectResult[*core.Container], sockPath string, remove bool) (*core.Container, error) {
+	if !path.IsAbs(sockPath) {
+		return nil, fmt.Errorf("unix socket path %q is not absolute", sockPath)
+	}
+	sockPath = path.Clean(sockPath)
+	ctr, parentPendingLazy, err := cloneContainerForSchemaChild(ctx, parent)
+	if err != nil {
+		return nil, err
+	}
+	if err := ctr.WithExposedUnixSocket(sockPath, remove); err != nil {
+		return nil, err
+	}
+	ctr.Lazy = &core.ContainerWithExposedUnixSocketLazy{
+		LazyState: core.NewLazyState(),
+		Parent:    parent,
+		Path:      sockPath,
+		Remove:    remove,
 	}
 	if err := evaluateOverBuiltParent(ctx, ctr, parentPendingLazy); err != nil {
 		return nil, err

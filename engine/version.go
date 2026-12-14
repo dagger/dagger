@@ -42,6 +42,10 @@ var (
 	// we will enable default function caching behavior.
 	MinimumDefaultFunctionCachingModuleVersion = "v0.19.4"
 
+	// ServiceEndpointsVersion is the first API version where Service.endpoint
+	// takes an endpoint name, and Host.tunnel returns a HostTunnel.
+	ServiceEndpointsVersion = "v1.0.0-beta.33"
+
 	// MinimumDangV2ModuleVersion is the minimum module engine version whose
 	// Dang source defaults to Dang 2 (`.{ }` is dot-block application, `.{{ }}`
 	// is selection) when no dang.toml declares a `dang` version; older modules

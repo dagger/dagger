@@ -7,6 +7,7 @@ import (
 
 	"github.com/dagger/dagger/core"
 	"github.com/dagger/dagger/dagql"
+	"github.com/dagger/dagger/engine"
 	"github.com/dagger/dagger/engine/slog"
 )
 
@@ -49,6 +50,34 @@ func (s *serviceSchema) Install(srv *dagql.Server) {
 					`This should only be used if the user requires that their exec process be the
 					pid 1 process in the container. Otherwise it may result in unexpected behavior.`,
 				),
+			),
+
+		dagql.NodeFunc("asStdioServer", s.containerAsStdioServer).
+			View(serviceEndpointsView).
+			Doc(`Turn the container into a stdio server: an endpoint that starts a new process for each connection.`,
+				`The connection is the stdin and the stdout of the process. Its stderr goes to the logs.`,
+				`When the process exits with an error, the connection is aborted with that error.`).
+			Args(
+				dagql.Arg("args").Doc(
+					`Command to run instead of the container's default command (e.g., ["node", "mcp-server.js"]).`,
+					`If empty, the container's default command is used.`),
+				dagql.Arg("useEntrypoint").Doc(
+					`If the container has an entrypoint, prepend it to the args.`),
+				disableNestingArg,
+				legacyNestingArg,
+				deprecatedNestingArg,
+				newSessionNestingArg,
+				dagql.Arg("insecureRootCapabilities").Doc(
+					`Execute the command with all root capabilities. This is similar to
+					running a command with "sudo" or executing "docker run" with the
+					"--privileged" flag. Containerization does not provide any security
+					guarantees when using this option. It should only be used when
+					absolutely necessary and only with trusted commands.`),
+				dagql.Arg("expand").Doc(
+					`Replace "${VAR}" or "$VAR" in the args according to the current `+
+						`environment variables defined in the container (e.g. "/$VAR/foo").`),
+				dagql.Arg("noInit").Doc(
+					`If set, skip the automatic init process injected into containers by default.`),
 			),
 
 		dagql.NodeFunc("up", s.containerUpLegacy).
@@ -116,6 +145,7 @@ func (s *serviceSchema) Install(srv *dagql.Server) {
 			Args(dagql.Arg("declared").Doc("Return only container ports declared before startup. Other service types return an empty list.").View(AfterVersion("v1.0.0-0"))),
 
 		dagql.NodeFunc("endpoint", s.endpoint).
+			View(BeforeVersion(engine.ServiceEndpointsVersion)).
 			DoNotCache("A tunnel service's endpoint can change if tunnel service is restarted.").
 			Doc(`Retrieves an endpoint that clients can use to reach this container.`,
 				`If no port is specified, the first exposed port is used. If none exist an error is returned.`,
@@ -326,6 +356,29 @@ func (s *serviceSchema) containerUp(ctx context.Context, ctr dagql.ObjectResult[
 		return res, fmt.Errorf("failed to get Dagger server: %w", err)
 	}
 
+	inputs := asServiceInputs(ctx, args.ContainerAsServiceArgs)
+
+	var svc dagql.ObjectResult[*core.Service]
+	curCall := dagql.CurrentCall(ctx)
+	if curCall == nil {
+		return res, fmt.Errorf("current call is nil")
+	}
+	err = srv.Select(ctx, ctr, &svc,
+		dagql.Selector{
+			Field: "asService",
+			View:  curCall.View,
+			Args:  inputs,
+		},
+	)
+	if err != nil {
+		return res, err
+	}
+
+	return s.up(ctx, svc, args.UpArgs)
+}
+
+// asServiceInputs returns the arguments of Container.asService for args.
+func asServiceInputs(ctx context.Context, args core.ContainerAsServiceArgs) []dagql.NamedInput {
 	var inputs []dagql.NamedInput
 	if args.Args != nil {
 		inputs = append(inputs, dagql.NamedInput{
@@ -372,24 +425,7 @@ func (s *serviceSchema) containerUp(ctx context.Context, ctr dagql.ObjectResult[
 			Value: dagql.Boolean(true),
 		})
 	}
-
-	var svc dagql.ObjectResult[*core.Service]
-	curCall := dagql.CurrentCall(ctx)
-	if curCall == nil {
-		return res, fmt.Errorf("current call is nil")
-	}
-	err = srv.Select(ctx, ctr, &svc,
-		dagql.Selector{
-			Field: "asService",
-			View:  curCall.View,
-			Args:  inputs,
-		},
-	)
-	if err != nil {
-		return res, err
-	}
-
-	return s.up(ctx, svc, args.UpArgs)
+	return inputs
 }
 
 func (s *serviceSchema) containerUpLegacy(ctx context.Context, ctr dagql.ObjectResult[*core.Container], args UpArgs) (res dagql.Nullable[core.Void], _ error) {
@@ -627,4 +663,24 @@ func (s *serviceSchema) up(ctx context.Context, svc dagql.ObjectResult[*core.Ser
 	<-ctx.Done()
 
 	return void, nil
+}
+
+func (s *serviceSchema) containerAsStdioServer(ctx context.Context, ctr dagql.ObjectResult[*core.Container], args core.ContainerAsServiceArgs) (*core.ServiceEndpoint, error) {
+	srv, err := core.CurrentDagqlServer(ctx)
+	if err != nil {
+		return nil, err
+	}
+	curCall := dagql.CurrentCall(ctx)
+	if curCall == nil {
+		return nil, fmt.Errorf("current call is nil")
+	}
+	var svc dagql.ObjectResult[*core.Service]
+	if err := srv.Select(ctx, ctr, &svc, dagql.Selector{
+		Field: "asService",
+		View:  curCall.View,
+		Args:  asServiceInputs(ctx, args),
+	}); err != nil {
+		return nil, err
+	}
+	return core.NewServiceEndpoint(&core.Socket{Kind: core.SocketKindStdioServer, Service: svc}), nil
 }

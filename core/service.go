@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"net"
 	"os"
 	"runtime"
@@ -22,6 +23,7 @@ import (
 	ctdleases "github.com/containerd/containerd/v2/core/leases"
 	"github.com/containerd/containerd/v2/core/mount"
 	containerdfs "github.com/containerd/continuity/fs"
+	"github.com/dagger/dagger/engine/distconsts"
 	bkcache "github.com/dagger/dagger/engine/snapshots"
 	bkclient "github.com/dagger/dagger/internal/buildkit/client"
 	"github.com/dagger/dagger/internal/buildkit/executor"
@@ -35,6 +37,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"github.com/dagger/dagger/dagql"
+	"github.com/dagger/dagger/dagql/call"
 	"github.com/dagger/dagger/engine"
 	"github.com/dagger/dagger/engine/engineutil"
 	"github.com/dagger/dagger/engine/telemetryattrs"
@@ -69,6 +72,12 @@ type Service struct {
 
 	// The sockets on the host to reverse tunnel
 	HostSockets []*Socket
+
+	// Composite is set for a service made of endpoints (Query.service,
+	// Service.withEndpoint). It has no backend of its own: each endpoint
+	// keeps its backend.
+	Composite bool
+	Endpoints []NamedEndpoint
 }
 
 func (*Service) Type() *ast.Type {
@@ -78,8 +87,12 @@ func (*Service) Type() *ast.Type {
 	}
 }
 
-func (*Service) TypeDescription() string {
-	return "A content-addressed service providing TCP connectivity."
+func (*Service) TypeDefinition(view call.View) *ast.Definition {
+	description := "A content-addressed service providing TCP connectivity."
+	if AfterVersion(engine.ServiceEndpointsVersion).Contains(view) {
+		description = "A set of named endpoints with one lifecycle. The service starts when a client needs one of its endpoints, and stops when no client needs it."
+	}
+	return &ast.Definition{Kind: ast.Object, Name: "Service", Description: description}
 }
 
 var _ dagql.PersistedObject = (*Service)(nil)
@@ -100,6 +113,8 @@ type persistedServicePayload struct {
 	TunnelUpstreamResultID        uint64                        `json:"tunnelUpstreamResultID,omitempty"`
 	TunnelPorts                   []PortForward                 `json:"tunnelPorts,omitempty"`
 	HostSockets                   []persistedServiceHostSocket  `json:"hostSockets,omitempty"`
+	Composite                     bool                          `json:"composite,omitempty"`
+	Endpoints                     []persistedNamedEndpoint      `json:"endpoints,omitempty"`
 }
 
 type persistedServiceHostSocket struct {
@@ -164,6 +179,14 @@ func (svc *Service) EncodePersistedObject(ctx context.Context, enc *dagql.Persis
 			SourceClientID: sock.SourceClientID,
 		})
 	}
+	payload.Composite = svc.Composite
+	for _, ep := range svc.Endpoints {
+		epPayload, err := encodeServiceEndpointPayload(enc, ep.Endpoint)
+		if err != nil {
+			return dagql.PersistedObjectEncoding{}, fmt.Errorf("service endpoint %q: %w", ep.Name, err)
+		}
+		payload.Endpoints = append(payload.Endpoints, persistedNamedEndpoint{Name: ep.Name, Endpoint: epPayload})
+	}
 	encoded, err := json.Marshal(payload)
 	if err != nil {
 		return dagql.PersistedObjectEncoding{}, fmt.Errorf("marshal persisted service payload: %w", err)
@@ -198,7 +221,17 @@ func (*Service) DecodePersistedObject(ctx context.Context, dec *dagql.PersistDec
 			SourceClientID: sock.SourceClientID,
 		})
 	}
+	var endpoints []NamedEndpoint
+	for _, ep := range persisted.Endpoints {
+		decoded, err := decodeServiceEndpointPayload(ctx, dec, ep.Endpoint)
+		if err != nil {
+			return nil, fmt.Errorf("service endpoint %q: %w", ep.Name, err)
+		}
+		endpoints = append(endpoints, NamedEndpoint{Name: ep.Name, Endpoint: decoded})
+	}
 	return &Service{
+		Composite:                     persisted.Composite,
+		Endpoints:                     endpoints,
 		CustomHostname:                persisted.CustomHostname,
 		Container:                     container,
 		Args:                          slices.Clone(persisted.Args),
@@ -253,6 +286,13 @@ func (svc *Service) AttachDependencyResults(
 		svc.TunnelUpstream = upstream
 		owned = append(owned, upstream)
 	}
+	for _, ep := range svc.Endpoints {
+		deps, err := ep.Endpoint.AttachDependencyResults(ctx, nil, attach)
+		if err != nil {
+			return nil, fmt.Errorf("attach service endpoint %q: %w", ep.Name, err)
+		}
+		owned = append(owned, deps...)
+	}
 	return owned, nil
 }
 
@@ -301,6 +341,10 @@ func (svc *Service) Clone() *Service {
 	cp.Args = slices.Clone(cp.Args)
 	cp.TunnelPorts = slices.Clone(cp.TunnelPorts)
 	cp.HostSockets = slices.Clone(cp.HostSockets)
+	cp.Endpoints = make([]NamedEndpoint, len(svc.Endpoints))
+	for i, ep := range svc.Endpoints {
+		cp.Endpoints[i] = NamedEndpoint{Name: ep.Name, Endpoint: ep.Endpoint.Clone()}
+	}
 	return &cp
 }
 
@@ -319,6 +363,9 @@ func (svc *Service) WithHostname(hostname string) *Service {
 }
 
 func (svc *Service) Hostname(ctx context.Context, dig digest.Digest) (string, error) {
+	if host, ok, err := svc.directHostname(ctx); ok || err != nil {
+		return host, err
+	}
 	if svc.CustomHostname != "" {
 		return svc.CustomHostname, nil
 	}
@@ -341,7 +388,8 @@ func (svc *Service) Hostname(ctx context.Context, dig digest.Digest) (string, er
 
 		return upstream.Host, nil
 	case svc.Container.Self() != nil, // container=>container
-		len(svc.HostSockets) > 0: // container=>host
+		len(svc.HostSockets) > 0, // container=>host
+		svc.Composite:            // endpoints
 		if dig == "" {
 			return "", errors.New("service digest is empty")
 		}
@@ -371,6 +419,16 @@ func (svc *Service) Ports(ctx context.Context, dig digest.Digest) ([]Port, error
 		return running.Ports, nil
 	case svc.Container.Self() != nil:
 		return svc.Container.Self().Ports, nil
+	case svc.Composite:
+		var ports []Port
+		for _, ep := range svc.Endpoints {
+			if port := ep.Endpoint.EffectiveTCPPort(); port != nil {
+				ports = append(ports, Port{Port: *port, Protocol: NetworkProtocolTCP})
+			} else if server, ok := ep.Endpoint.ServerPort(); ok && ep.Endpoint.IsUDP() {
+				ports = append(ports, Port{Port: server, Protocol: NetworkProtocolUDP})
+			}
+		}
+		return ports, nil
 	default:
 		return nil, errors.New("unknown service type")
 	}
@@ -429,6 +487,21 @@ func (svc *Service) Endpoint(ctx context.Context, dig digest.Digest, port int, s
 				return "", fmt.Errorf("service endpoint: socket port forward: %w", err)
 			}
 			port = portForward.FrontendOrBackendPort()
+		}
+	case svc.Composite:
+		host, err = svc.Hostname(ctx, dig)
+		if err != nil {
+			return "", err
+		}
+		if port == 0 {
+			ports, err := svc.Ports(ctx, dig)
+			if err != nil {
+				return "", err
+			}
+			if len(ports) == 0 {
+				return "", fmt.Errorf("no ports")
+			}
+			port = ports[0].Port
 		}
 	default:
 		return "", fmt.Errorf("unknown service type")
@@ -528,6 +601,8 @@ func (svc *Service) Start(
 		return svc.startTunnel(ctx, running, opts)
 	case len(svc.HostSockets) > 0:
 		return svc.startReverseTunnel(ctx, running, dig, opts)
+	case svc.Composite:
+		return svc.startComposite(ctx, running, dig)
 	default:
 		return fmt.Errorf("unknown service type")
 	}
@@ -588,6 +663,10 @@ func (svc *Service) startContainer(
 		return fmt.Errorf("service container is nil")
 	}
 
+	if svc.NoInit && len(ctr.ExposedUnixSockets()) > 0 {
+		// The injected init checks and dials exposed unix sockets.
+		return fmt.Errorf("a service that exposes unix sockets cannot use noInit")
+	}
 	execMD := svc.ExecMD
 	if execMD == nil {
 		execMD, err = ctr.execMeta(ctx, ContainerExecOpts{
@@ -902,20 +981,49 @@ func (svc *Service) startContainer(
 
 	checked := make(chan error, 1)
 
+	// Each exposed unix socket must accept connections too. The injected
+	// init waits for it in the container.
+	// checkUnixSockets waits until each exposed unix socket accepts a
+	// connection, for at most unixSocketCheckTimeout, as port checks do.
+	checkUnixSockets := func(ctx context.Context) (rerr error) {
+		socks := ctr.ExposedUnixSockets()
+		if len(socks) == 0 {
+			return nil
+		}
+		paths := slices.Sorted(maps.Values(socks))
+		ctx, span := Tracer(ctx).Start(ctx, "wait for unix sockets "+strings.Join(paths, " "))
+		defer telemetry.EndWithCause(span, &rerr)
+		ctx, cancel := context.WithTimeout(ctx, unixSocketCheckTimeout)
+		defer cancel()
+		for _, sockPath := range paths {
+			probe := *meta
+			probe.Args = []string{"/.init"}
+			probe.Env = append(slices.Clone(meta.Env), distconsts.InitProbeUnixEnv+"="+sockPath)
+			if err := bk.Exec(ctx, svcID, executor.ProcessInfo{Meta: probe}); err != nil {
+				return fmt.Errorf("unix socket %s: %w", sockPath, err)
+			}
+		}
+		return nil
+	}
+
 	skipHealthcheck := opts.IO != nil && opts.IO.SkipHealthcheck
 	if skipHealthcheck {
 		checked <- nil
-	} else if ctr.Config.Healthcheck != nil {
-		dockerHealthcheck, err := newDockerHealthcheck(bk, svcID, ctr, span.SpanContext())
-		if err != nil {
-			return fmt.Errorf("failed to setup docker healthcheck: %w", err)
+	} else {
+		check := newPortHealth(bk, engineutil.NewDirectNS(svcID), fullHost, ctr.Ports).Check
+		if ctr.Config.Healthcheck != nil {
+			dockerHealthcheck, err := newDockerHealthcheck(bk, svcID, ctr, span.SpanContext())
+			if err != nil {
+				return fmt.Errorf("failed to setup docker healthcheck: %w", err)
+			}
+			check = dockerHealthcheck.Check
 		}
 		go func() {
-			checked <- dockerHealthcheck.Check(ctx)
-		}()
-	} else {
-		go func() {
-			checked <- newPortHealth(bk, engineutil.NewDirectNS(svcID), fullHost, ctr.Ports).Check(ctx)
+			err := check(ctx)
+			if err == nil {
+				err = checkUnixSockets(ctx)
+			}
+			checked <- err
 		}()
 	}
 
@@ -1771,14 +1879,29 @@ func (bndp *ServiceBindings) Merge(other ServiceBindings) {
 
 	merged := *bndp
 
-	indices := map[string]int{}
+	// Two composites can share a container address but have different
+	// endpoint names and mounts. Only combine aliases for the same one.
+	type bindingKey struct {
+		hostname  string
+		composite *Service
+	}
+	key := func(b ServiceBinding) bindingKey {
+		k := bindingKey{hostname: b.Hostname}
+		if svc := b.Service.Self(); svc != nil && svc.Composite {
+			k.composite = svc
+		}
+		return k
+	}
+	indices := make(map[bindingKey]int, len(merged))
 	for i, b := range merged {
-		indices[b.Hostname] = i
+		indices[key(b)] = i
 	}
 
 	for _, bnd := range other {
-		i, has := indices[bnd.Hostname]
+		k := key(bnd)
+		i, has := indices[k]
 		if !has {
+			indices[k] = len(merged)
 			merged = append(merged, bnd)
 			continue
 		}

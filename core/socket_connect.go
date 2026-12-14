@@ -34,11 +34,70 @@ func (socket *Socket) Connect(ctx context.Context) (SocketConn, error) {
 	if socket == nil {
 		return nil, errors.New("socket is nil")
 	}
+	if socket.Owner.Self() == nil {
+		return socket.connectBackend(ctx)
+	}
+
+	// Start the entire service even when the client dials just one endpoint.
+	// Internal listeners use the backend directly, without starting it again.
+	query, err := CurrentQuery(ctx)
+	if err != nil {
+		return nil, err
+	}
+	svcs, err := query.Services(ctx)
+	if err != nil {
+		return nil, err
+	}
+	owner, err := svcs.StartResult(ctx, socket.Owner, false)
+	if err != nil {
+		return nil, fmt.Errorf("start endpoint service: %w", err)
+	}
+	detach := func() { svcs.Detach(context.WithoutCancel(ctx), owner) }
+	conn, err := socket.connectBackend(ctx)
+	if err != nil {
+		detach()
+		return nil, err
+	}
+
+	// A sibling can exit while the selected backend is still running.
+	// Close this connection without stopping other users of the backend.
+	watch, cancel := context.WithCancel(context.WithoutCancel(ctx))
+	bound := &endpointConn{SocketConn: conn, release: func() {
+		cancel()
+		detach()
+	}}
+	go func() {
+		_ = owner.Wait(watch)
+		if watch.Err() == nil {
+			_ = bound.Close()
+		}
+	}()
+	return bound, nil
+}
+
+type endpointConn struct {
+	SocketConn
+	release func()
+	once    sync.Once
+	err     error
+}
+
+func (c *endpointConn) Close() error {
+	c.once.Do(func() {
+		c.err = c.SocketConn.Close()
+		c.release()
+	})
+	return c.err
+}
+
+func (socket *Socket) connectBackend(ctx context.Context) (SocketConn, error) {
 	switch socket.Kind {
 	case SocketKindServiceTCP, SocketKindServiceUnix:
 		return socket.connectService(ctx)
 	case SocketKindStdioServer:
 		return socket.connectStdioServer(ctx)
+	case SocketKindServiceUDP:
+		return nil, errors.New("a UDP port cannot be a stream connection: bind its service at the IP layer")
 	default:
 		// A socket of the client's host, through its session attachables.
 		ctx, cancel := context.WithCancelCause(ctx)
