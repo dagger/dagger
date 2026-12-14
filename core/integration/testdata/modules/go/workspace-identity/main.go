@@ -26,6 +26,16 @@ func (m *Probe) Check(ws *dagger.Workspace) string {
 	return rand.Text()
 }
 
+// CheckNonce is Check, and reads the nonce of the workspace's content: it runs
+// again for another content, and is answered where the content is the same.
+func (m *Probe) CheckNonce(ctx context.Context, ws *dagger.Workspace) (string, error) {
+	nonce, err := ws.File("nonce.txt").Contents(ctx)
+	if err != nil {
+		return "", err
+	}
+	return rand.Text() + ":" + strings.TrimSpace(nonce), nil
+}
+
 // Verify is a check, so artifact discovery lists this module.
 // +check
 func (m *Probe) Verify() error {

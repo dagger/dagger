@@ -129,6 +129,15 @@ func (content *CollectedContent) collectID(ctx context.Context, idp *call.ID, un
 			return content.collectHeld(ctx, dag, idp, obj)
 		}
 	}
+	if ws, ok := dagql.UnwrapAs[*Workspace](res); ok && content.held != nil {
+		switch readInputOf(ws) {
+		case workspaceSlot:
+			return content.collectHeldWorkspace(ctx, dag, idp)
+		case workspaceNotKeyable:
+			content.held.uncheckable = true
+			return nil
+		}
+	}
 	call, err := res.ResultCall()
 	if err != nil {
 		return fmt.Errorf("result call: %w", err)
@@ -142,10 +151,13 @@ func (content *CollectedContent) collectID(ctx context.Context, idp *call.ID, un
 }
 
 // heldObjects are the objects of modules served from a revision of a Git tree
-// that a value holds, in the order they were met: the places a plan makes its
-// calls on them from (ReadPlanCall.Slots).
+// that a value holds, and the workspaces of a Git tree, in the order they were
+// met: the places a plan makes its calls on them from (ReadPlanCall.Slots).
 type heldObjects struct {
 	results []dagql.AnyResult
+	// uncheckable is whether the value holds a workspace whose files are a
+	// client's, which no commit decides: a call on it is no record's.
+	uncheckable bool
 }
 
 // collectHeld collects an object of another module that is served from a
@@ -178,6 +190,33 @@ func (content *CollectedContent) collectHeld(ctx context.Context, dag *dagql.Ser
 	}
 	typ := &ModuleObjectType{mod: obj.Module, typeDef: obj.TypeDef}
 	return typ.CollectContent(ctx, loaded, content)
+}
+
+// collectHeldWorkspace collects a workspace of a Git tree that a value holds:
+// it is the commit itself, so what the content has of it is its place among the
+// places of the plan (heldObjects), and not the call that made it, which names
+// the commit. The place is the workspace the value keeps. A workspace that is
+// held twice is one place, so that a record made with two is not given a call
+// that has one.
+func (content *CollectedContent) collectHeldWorkspace(ctx context.Context, dag *dagql.Server, idp *call.ID) error {
+	place, err := dagql.ResultOfRef(ctx, dag, &dagql.ResultCallRef{ResultID: idp.EngineResultID()})
+	if err != nil {
+		return fmt.Errorf("collect held workspace: %w", err)
+	}
+	content.hasher.WithString("workspace").WithInt64(int64(content.held.place(place))).WithDelim()
+	return nil
+}
+
+// place is the number of res among the places of the plan, which it joins when
+// it is none yet.
+func (held *heldObjects) place(res dagql.AnyResult) int {
+	for i, have := range held.results {
+		if sameAttachedResult(have, res) {
+			return i
+		}
+	}
+	held.results = append(held.results, res)
+	return len(held.results) - 1
 }
 
 func collectedContentInvalidID(idp *call.ID) bool {

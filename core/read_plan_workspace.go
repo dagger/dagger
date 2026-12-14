@@ -49,9 +49,11 @@ func isGitBackedWorkspace(ws *Workspace) bool {
 // res is, to what keys the call: the base, the inputs and the slots of a call
 // that is made at its commit. It reports false when the call cannot be keyed.
 //
-// A slot is a place of the plan. A workspace given twice is one slot, and
-// each argument that is given it hashes the slot's number, so that a record
-// made with one workspace in two arguments is not given a call that has two
+// slots are the places the call has so far: what its receiver holds, and the
+// workspaces of the arguments before this one. A workspace that is held and
+// given, or given twice, is one slot, and each argument that is given it
+// hashes the slot's number, as the content that holds it does, so that a record
+// made with one workspace in two places is not given a call that has two
 // workspaces: what the function reads through one is read through the other.
 func keyWorkspaceArg(
 	base *hashutil.Hasher,
