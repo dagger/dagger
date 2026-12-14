@@ -38,7 +38,7 @@ func (h *legacyIDHook) InstallObject(class dagql.ObjectType, _ ...*ast.Directive
 }
 
 func (h *legacyIDHook) InstallInterface(iface *dagql.Interface, _ ...*ast.Directive) {
-	h.installLegacyID(iface.TypeName(), iface.Typed(), iface, legacyIDView)
+	h.installLegacyID(iface.TypeName(), iface.Typed(), iface, intersectViews{legacyIDView, iface.ViewFilter()})
 }
 
 // installLegacyID registers the FooID scalar and load<Foo>FromID root

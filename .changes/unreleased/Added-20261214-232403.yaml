@@ -1,0 +1,6 @@
+kind: Added
+body: 'Modules can return a server object with a `serve(listener: SocketListener!): Void` method. Call `asSocket` on the object to connect directly or use it in a service.'
+time: 2026-12-14T23:24:03Z
+custom:
+  Author: shykes
+  PR: "15513"
