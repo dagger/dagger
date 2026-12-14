@@ -113,6 +113,34 @@ func (WorkspaceSuite) TestFilteredReadsAreContentKeyed(ctx context.Context, t *t
 	}
 }
 
+// TestFilteredReadsAreContentKeyedWhenTheEmptyDirectoryHasADigest asserts that
+// a filtered read of a Git root is still identified by the files it selects
+// once the empty directory has a content digest. A read is a copy into the
+// empty directory, which is one result for the whole engine. A copy into a
+// directory that has a digest is keyed by the digests of that directory and of
+// what it copies, which for a Git root is its commit, and a read must not take
+// that key over the files it selects. Observing a directory gives it a content
+// digest, and so does syncing it keyed by its content.
+func (WorkspaceSuite) TestFilteredReadsAreContentKeyedWhenTheEmptyDirectoryHasADigest(ctx context.Context, t *testctx.T) {
+	c := connect(ctx, t)
+	_, err := core.NewQuery(c).Directory().Observed().ID(ctx)
+	require.NoError(t, err)
+
+	// Unique per run, so neither earlier runs' reads nor the other root's can
+	// satisfy the test.
+	nonce := rand.Text()
+	token := func(other string) string {
+		src := core.NewQuery(c).Directory().
+			WithNewFile("app/main.txt", nonce).
+			WithNewFile("other.txt", other)
+		gitDaemon, repoURL := gitService(ctx, t, c, src)
+		ws := core.NewQuery(c).Git(repoURL, core.GitOpts{ExperimentalServiceHost: gitDaemon}).Head().AsWorkspace()
+		return uncachedDirectoryToken(ctx, t, c, ws.Directory("/", core.WorkspaceDirectoryOpts{Include: []string{"app/**"}}))
+	}
+	require.Equal(t, token("a"), token("b"),
+		"a read whose selected files are unchanged must reuse work done on it")
+}
+
 // TestFilteredReadsOfEditedWorkspace asserts that a filtered read of an edited
 // workspace holds what the same read of the edited tree does, whichever tree
 // the engine makes it from: a read that selects nothing the edits touch is made
