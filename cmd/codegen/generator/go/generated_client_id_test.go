@@ -82,6 +82,39 @@ func TestObjectIDFetchedOnceConcurrently(t *testing.T) {
 	require.Equal(t, 1, conn.count("directory.file.id"))
 }
 
+// A listener and its socket can be evaluated in either order. They must
+// reference the same allocation, even when both queries run at once.
+func TestSocketListenerAllocatedOnce(t *testing.T) {
+	ctx := context.Background()
+	conn := &fakeIDConn{}
+	c, err := dagger.Connect(ctx, dagger.WithConn(conn))
+	require.NoError(t, err)
+	defer c.Close()
+	q := core.NewQuery(c)
+	listener := q.SocketListener()
+	socket := listener.Socket()
+	require.Zero(t, conn.total())
+
+	errs := make(chan error, 2)
+	go func() {
+		_, err := listener.ID(ctx)
+		errs <- err
+	}()
+	go func() {
+		_, err := socket.ID(ctx)
+		errs <- err
+	}()
+	require.NoError(t, <-errs)
+	require.NoError(t, <-errs)
+	require.Equal(t, 1, conn.count("socketListener.id"))
+	require.Contains(t, conn.last("node.id"), `id:"socketListener.id"`)
+	require.Contains(t, conn.last("node.socket.id"), `id:"socketListener.id"`)
+
+	_, err = q.SocketListener().ID(ctx)
+	require.NoError(t, err)
+	require.Equal(t, 2, conn.count("socketListener.id"))
+}
+
 // TestObjectIDFetchErrorNotRemembered verifies that a failed ID fetch is
 // retried by the next caller.
 func TestObjectIDFetchErrorNotRemembered(t *testing.T) {
@@ -312,7 +345,7 @@ func (c *fakeIDConn) last(path string) string {
 }
 
 // queryFieldPath returns the field names of a single-chain query such as
-// `query{a{b(x:"y"){c}}}`, skipping arguments and quoted strings.
+// `query{a{b(x:"y"){c}}}`, skipping arguments, quoted strings and inline fragments.
 func queryFieldPath(q string) []string {
 	if i := strings.IndexByte(q, '{'); i >= 0 {
 		q = q[i:]
@@ -335,6 +368,13 @@ func queryFieldPath(q string) []string {
 		switch ch {
 		case '"':
 			inString = true
+		case '.':
+			if depth == 0 && strings.HasPrefix(q[i:], "...") {
+				// An inline fragment adds no field to the response.
+				for i < len(q) && q[i] != '{' {
+					i++
+				}
+			}
 		case '(':
 			depth++
 		case ')':

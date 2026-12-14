@@ -143,9 +143,12 @@ func (ServiceSuite) TestSocketListenAcrossModuleCalls(ctx context.Context, t *te
 		WithMountedDirectory("/src", code).WithWorkdir("/src").
 		WithEnvVariable("CGO_ENABLED", "0").
 		WithExec([]string{"go", "build", "-o", "/dispatch", "./core/integration/testdata/nested-socket/"}).File("/dispatch")
+	// Dang entrypoints select their API version in dang.toml. The default
+	// predates SocketListener.
 	out, err := goGitBase(t, c).
 		WithNewFile("dagger.toml", "[modules.tiny]\nsource = \"tiny\"\n").
-		WithNewFile("tiny/dagger-module.toml", "name = \"tiny\"\nengineVersion = \"v1.0.0-beta.33\"\n[entrypoint]\nkind = \"dang\"\nsource = \"entrypoint\"\n").
+		WithNewFile("tiny/dagger-module.toml", "name = \"tiny\"\n[entrypoint]\nkind = \"dang\"\nsource = \"entrypoint\"\n").
+		WithNewFile("tiny/entrypoint/dang.toml", "[imports.Dagger]\ndagger = \"v1.0.0-beta.33\"\n").
 		WithFile("tiny/dispatch", binary).
 		WithFile("tiny/entrypoint/main.dang", code.File("core/integration/testdata/nested-socket/main.dang")).
 		With(daggerCallAt("tiny", "serve")).Stdout(ctx)
