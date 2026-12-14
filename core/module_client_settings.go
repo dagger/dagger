@@ -84,7 +84,8 @@ func optionalWithoutDefault(ctx context.Context, dag *dagql.Server, arg dagql.Ob
 // servedOptional reports whether arg is optional only because the workspace
 // gives it a value: a null would reach a module that may need a value.
 func (fn *ModuleFunction) servedOptional(arg *FunctionArg) bool {
-	return fn.metadata.Name == "" && fn.mod.Self().isClientSetting(arg)
+	_, overlaid := fn.schemaOverlayDefault(arg)
+	return overlaid || fn.metadata.Name == "" && fn.mod.Self().isClientSetting(arg)
 }
 
 // sdkDefaultInput is a setting that the engine fills at call time, where a

@@ -16,12 +16,14 @@ import (
 
 // ApplySchemaOverlay gives the arguments that the entries target their new
 // default values. A scalar default is patched into the argument's typedef, so
-// every caller of this instance sees it. An object default has no schema form:
-// it is kept in SchemaOverlay and resolved when a call omits the argument.
-func (mod *Module) ApplySchemaOverlay(ctx context.Context, dag *dagql.Server, entries []workspace.SchemaOverlayEntry) error {
+// every caller of this instance sees it. An object default has no schema form,
+// and a client's schema holds no default, as it holds no setting: such a
+// default is kept in SchemaOverlay and resolved when a call omits the
+// argument, which the schema serves as optional.
+func (mod *Module) ApplySchemaOverlay(ctx context.Context, dag *dagql.Server, entries []workspace.SchemaOverlayEntry, client bool) error {
 	var targets []workspace.SchemaOverlayEntry
 	for i, entry := range entries {
-		target, err := mod.applySchemaOverlayEntry(ctx, dag, entry)
+		target, err := mod.applySchemaOverlayEntry(ctx, dag, entry, client)
 		if err == nil && slices.ContainsFunc(targets, func(other workspace.SchemaOverlayEntry) bool {
 			return other.Object == target.Object && other.Function == target.Function && other.Argument == target.Argument
 		}) {
@@ -35,7 +37,7 @@ func (mod *Module) ApplySchemaOverlay(ctx context.Context, dag *dagql.Server, en
 	return nil
 }
 
-func (mod *Module) applySchemaOverlayEntry(ctx context.Context, dag *dagql.Server, entry workspace.SchemaOverlayEntry) (target workspace.SchemaOverlayEntry, _ error) {
+func (mod *Module) applySchemaOverlayEntry(ctx context.Context, dag *dagql.Server, entry workspace.SchemaOverlayEntry, client bool) (target workspace.SchemaOverlayEntry, _ error) {
 	if entry.Function == "" {
 		return target, errors.New("function is required: a constructor argument takes a module setting instead")
 	}
@@ -59,30 +61,36 @@ func (mod *Module) applySchemaOverlayEntry(ctx context.Context, dag *dagql.Serve
 		return target, fmt.Errorf("argument %q not found", entry.Argument)
 	}
 	argSelf := arg.Self()
-	if argRequired(argSelf) {
-		return target, fmt.Errorf("argument %q is required: only an optional argument or one with a default value can be overlaid", entry.Argument)
-	}
 	target = workspace.SchemaOverlayEntry{Object: obj.OriginalName, Function: fn.Self().OriginalName, Argument: argSelf.OriginalName, DefaultValue: entry.DefaultValue}
 
 	typeDef := argSelf.TypeDef.Self()
-	if typeDef.Kind == TypeDefKindObject || isObjectListTypeDef(typeDef) {
-		if err := checkObjectOverlayValue(dag, typeDef, entry.DefaultValue); err != nil {
-			return target, fmt.Errorf("argument %q: %w", entry.Argument, err)
-		}
-		mod.SchemaOverlay = append(mod.SchemaOverlay, target)
-		return target, nil
+	object := typeDef.Kind == TypeDefKindObject || isObjectListTypeDef(typeDef)
+	var value JSON
+	var err error
+	if object {
+		err = checkObjectOverlayValue(dag, typeDef, entry.DefaultValue)
+	} else {
+		value, err = mod.schemaOverlayDefaultValue(typeDef, entry.DefaultValue)
 	}
-	value, err := mod.schemaOverlayDefaultValue(typeDef, entry.DefaultValue)
 	if err != nil {
 		return target, fmt.Errorf("argument %q: %w", entry.Argument, err)
 	}
-	updatedFn, changed, err := mod.patchFunctionArg(ctx, dag, fn, entry.Argument, func(arg dagql.ObjectResult[*FunctionArg]) (dagql.ObjectResult[*FunctionArg], error) {
-		err := dag.Select(ctx, arg, &arg, dagql.Selector{
-			Field: "__withDefaultValue",
-			Args:  []dagql.NamedInput{{Name: "defaultValue", Value: value}},
-		})
-		return arg, err
-	})
+	var patch func(dagql.ObjectResult[*FunctionArg]) (dagql.ObjectResult[*FunctionArg], error)
+	if object || client {
+		mod.SchemaOverlay = append(mod.SchemaOverlay, target)
+		patch = func(arg dagql.ObjectResult[*FunctionArg]) (dagql.ObjectResult[*FunctionArg], error) {
+			return optionalWithoutDefault(ctx, dag, arg)
+		}
+	} else {
+		patch = func(arg dagql.ObjectResult[*FunctionArg]) (dagql.ObjectResult[*FunctionArg], error) {
+			err := dag.Select(ctx, arg, &arg, dagql.Selector{
+				Field: "__withDefaultValue",
+				Args:  []dagql.NamedInput{{Name: "defaultValue", Value: value}},
+			})
+			return arg, err
+		}
+	}
+	updatedFn, changed, err := mod.patchFunctionArg(ctx, dag, fn, entry.Argument, patch)
 	if err != nil || !changed {
 		return target, err
 	}
@@ -179,16 +187,26 @@ func schemaOverlayValueFits(typeDef *TypeDef, value any) bool {
 	return false
 }
 
-// schemaOverlayDefault returns the object default that the schema overlay
-// gives arg, for a call that omits it.
-func (fn *ModuleFunction) schemaOverlayDefault(arg *FunctionArg) (*UserDefault, bool) {
+// schemaOverlayDefault returns the default value that the schema overlay
+// gives arg, for a call that omits it, where the schema does not hold it.
+func (fn *ModuleFunction) schemaOverlayDefault(arg *FunctionArg) (any, bool) {
 	if fn.objDef == nil || fn.metadata.Name == "" {
 		return nil, false
 	}
 	for _, entry := range fn.mod.Self().SchemaOverlay {
 		if entry.Object == fn.objDef.OriginalName && entry.Function == fn.metadata.OriginalName && entry.Argument == arg.OriginalName {
-			return fn.newUserDefault(arg, configValueToString(entry.DefaultValue)), true
+			return entry.DefaultValue, true
 		}
 	}
 	return nil, false
+}
+
+// schemaOverlayInput is the overlay's scalar value for arg as the SDK gets
+// it: from the JSON that the schema would hold.
+func (fn *ModuleFunction) schemaOverlayInput(ctx context.Context, arg *FunctionArg, value any) (*FunctionCallArgValue, error) {
+	encoded, err := fn.mod.Self().schemaOverlayDefaultValue(arg.TypeDef.Self(), value)
+	if err != nil {
+		return nil, err
+	}
+	return fn.sdkInput(ctx, arg.Name, encoded)
 }

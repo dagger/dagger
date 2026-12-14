@@ -435,8 +435,8 @@ func (s *workspaceSchema) resolveSDKModuleScopeClients(
 }
 
 // withModuleDefaults gives target, the module the scope declares a client of
-// at recordedTarget, the settings that ws gives it, so the client is
-// generated as it is served.
+// at recordedTarget, the settings and schema overlay that ws gives it, so the
+// client is generated as it is served.
 func withModuleDefaults(
 	ctx context.Context,
 	ws *core.Workspace,
@@ -459,7 +459,8 @@ func withModuleDefaults(
 	if err != nil {
 		return target, err
 	}
-	args, err := ModuleDefaultsAsModuleArgs(ctx, query.SecretSalt(), target, workspace.ModuleDefaults{Name: local.Name, Settings: local.Settings})
+	local.Client = true
+	args, err := ModuleDefaultsAsModuleArgs(ctx, query.SecretSalt(), target, local)
 	if err != nil || len(args) == 0 {
 		return target, err
 	}

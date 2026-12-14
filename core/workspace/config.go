@@ -148,11 +148,14 @@ type ModuleDefaults struct {
 	Name          string               `json:"name"`
 	Settings      map[string]any       `json:"settings,omitempty"`
 	SchemaOverlay []SchemaOverlayEntry `json:"schemaOverlay,omitempty"`
+	// Client marks the defaults of a module served to a client or generated
+	// for one: its schema holds none of their values.
+	Client bool `json:"client,omitempty"`
 }
 
-// SchemaOverlayEntry gives an optional argument of one of the module's
-// functions a new default value. It never targets a constructor, whose
-// arguments take module settings.
+// SchemaOverlayEntry gives an argument of one of the module's functions a new
+// default value, which makes a required argument optional. It never targets a
+// constructor, whose arguments take module settings.
 type SchemaOverlayEntry struct {
 	Object       string `json:"object" toml:"object"`
 	Function     string `json:"function" toml:"function"`

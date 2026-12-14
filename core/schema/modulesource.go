@@ -5130,7 +5130,7 @@ func applyModuleDefaults(ctx context.Context, dag *dagql.Server, src dagql.Objec
 	if err != nil {
 		return err
 	}
-	if err := mod.ApplySchemaOverlay(ctx, dag, defaults.SchemaOverlay); err != nil {
+	if err := mod.ApplySchemaOverlay(ctx, dag, defaults.SchemaOverlay, defaults.Client); err != nil {
 		return err
 	}
 	if len(defaults.Settings) == 0 {

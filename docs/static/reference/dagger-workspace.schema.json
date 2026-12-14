@@ -238,7 +238,7 @@
         "argument",
         "default-value"
       ],
-      "description": "SchemaOverlayEntry gives an optional argument of one of the module's functions a new default value."
+      "description": "SchemaOverlayEntry gives an argument of one of the module's functions a new default value, which makes a required argument optional."
     }
   }
 }

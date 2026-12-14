@@ -257,10 +257,17 @@ func (fn *ModuleFunction) setCallInputs(ctx context.Context, opts *CallOpts) ([]
 		}
 		hasModuleDefault := (arg.DefaultValue != nil)
 
+		overlayValue, hasOverlayDefault := fn.schemaOverlayDefault(arg)
+
 		var defaultInput *FunctionCallArgValue
-		if hasUserDefault {
-			// 1. User-defined user default
-			userDefaultInput, err := fn.sdkDefaultInput(ctx, userDefault)
+		if hasUserDefault || hasOverlayDefault {
+			// 1. User-defined user default, then the schema overlay's
+			var userDefaultInput *FunctionCallArgValue
+			if hasUserDefault {
+				userDefaultInput, err = fn.sdkDefaultInput(ctx, userDefault)
+			} else {
+				userDefaultInput, err = fn.schemaOverlayInput(ctx, arg, overlayValue)
+			}
 			if err != nil {
 				return nil, err
 			}
@@ -827,8 +834,8 @@ func (fn *ModuleFunction) DynamicInputsForCall(
 			resolverDefaults = append(resolverDefaults, userDefault)
 		} else if hasUserDefault {
 			userDefaults = append(userDefaults, userDefault)
-		} else if overlayDefault, ok := fn.schemaOverlayDefault(argMetadata); ok {
-			resolverDefaults = append(resolverDefaults, overlayDefault)
+		} else if value, ok := fn.schemaOverlayDefault(argMetadata); ok {
+			resolverDefaults = append(resolverDefaults, fn.newUserDefault(argMetadata, configValueToString(value)))
 		} else if argMetadata.IsWorkspace() {
 			// Workspace args inherit the workspace in scope only when the user
 			// did not configure one explicitly. A settings value may itself be

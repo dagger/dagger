@@ -1,8 +1,9 @@
 package core
 
 // These tests cover the schema-overlay entries of a workspace module in
-// dagger.toml: new default values for the optional arguments of its
-// functions, which a call that passes the argument overrides.
+// dagger.toml: new default values for the arguments of its functions, which
+// make a required argument optional and which a call that passes the argument
+// overrides.
 
 import (
 	"context"
@@ -60,6 +61,8 @@ type Prefs {
 
   pub greet(name: String!): String! { "hi " + name }
 
+  pub sealed(token: Secret!): String! { if (token.plaintext == "s3cr3t") { "ok" } else { "wrong" } }
+
   pub gen(token: Secret): Changeset! @generate {
     let t = token
     directory.withNewFile("generated", if (t == null) { "null" } else { t.plaintext }).changes(directory)
@@ -92,8 +95,12 @@ var schemaOverlayNumbers = schemaOverlayEntry("Prefs", "count", "n", "8") +
 
 var schemaOverlayScalars = schemaOverlayNumbers + schemaOverlayEntry("Prefs", "build", "level", `"HIGH"`)
 
+// schemaOverlayRequired targets required arguments, a scalar and an object.
+var schemaOverlayRequired = schemaOverlayEntry("Prefs", "greet", "name", `"overlaid"`) +
+	schemaOverlayEntry("Prefs", "sealed", "token", `"env://PREFS_TOKEN"`)
+
 var schemaOverlayConfig = schemaOverlayPrefsModule + "main = true\n" +
-	schemaOverlayScalars +
+	schemaOverlayScalars + schemaOverlayRequired +
 	schemaOverlayEntry("Prefs", "build", "platform", `"linux/arm64"`) +
 	schemaOverlayEntry("Prefs", "tokenState", "token", `"env://PREFS_TOKEN"`) +
 	schemaOverlayEntry("Prefs", "gen", "token", `"env://PREFS_TOKEN"`) +
@@ -118,12 +125,15 @@ func (WorkspaceSuite) TestSchemaOverlay(ctx context.Context, t *testctx.T) {
 
 	t.Run("a call that omits the argument gets the overlay", func(ctx context.Context, t *testctx.T) {
 		for args, want := range map[string]string{
-			"count":       "8",
-			"build":       `linux/arm64 "HIGH" true [2,3]`,
-			"token-state": "ok",
-			"data":        "overlay-data",
-			"extra shout": "overlaid",
-			"via-self":    "ok",
+			"count":            "8",
+			"build":            `linux/arm64 "HIGH" true [2,3]`,
+			"token-state":      "ok",
+			"data":             "overlay-data",
+			"extra shout":      "overlaid",
+			"via-self":         "ok",
+			"greet":            "hi overlaid",
+			"sealed":           "ok",
+			"greet --name you": "hi you",
 		} {
 			out, err := dagger(base, append([]string{"call"}, strings.Fields(args)...)...)
 			require.NoError(t, err, args)
@@ -136,6 +146,9 @@ func (WorkspaceSuite) TestSchemaOverlay(ctx context.Context, t *testctx.T) {
 		require.NoError(t, err)
 		require.Regexp(t, `--platform string +\(default "linux/arm64"\)`, trimDaggerFunctionUsageText(out))
 		require.Regexp(t, `--race +\(default true\)`, trimDaggerFunctionUsageText(out))
+		out, err = dagger(base, "call", "greet", "--help")
+		require.NoError(t, err)
+		require.Regexp(t, `--name string +\(default "overlaid"\)`, trimDaggerFunctionUsageText(out))
 		out, err = dagger(base, "call", "token-state", "--help")
 		require.NoError(t, err)
 		require.Contains(t, out, "--token Secret")
@@ -192,7 +205,6 @@ func (WorkspaceSuite) TestSchemaOverlay(ctx context.Context, t *testctx.T) {
 	for _, tc := range []struct {
 		name, entry, want string
 	}{
-		{"required argument", schemaOverlayEntry("Prefs", "greet", "name", `"x"`), `argument "name" is required`},
 		{"unknown function", schemaOverlayEntry("Prefs", "nope", "x", `"x"`), `function "nope" not found`},
 		{"unknown argument", schemaOverlayEntry("Prefs", "build", "nope", `"x"`), `argument "nope" not found`},
 		{"two entries for one argument", schemaOverlayEntry("Prefs", "count", "n", "8") + schemaOverlayEntry("Prefs", "count", "n", "9"), `another entry targets the same argument`},
@@ -402,8 +414,10 @@ clients = ["./prefs"]
 	}
 
 	t.Run("the client gets the overlay, and its own arguments win", func(ctx context.Context, t *testctx.T) {
-		ctr := workdir(t, schemaOverlayScalars+objects)
+		ctr := workdir(t, schemaOverlayScalars+schemaOverlayRequired+objects)
 		require.Equal(t, "8", call(ctr, "lookup", "--path", "count"))
+		require.Equal(t, "hi overlaid", call(ctr, "lookup", "--path", "greet"))
+		require.Equal(t, "ok", call(ctr, "lookup", "--path", "sealed"))
 		require.Equal(t, "3", call(ctr, "lookup", "--path", "count", "--n", "3"))
 		require.Equal(t, "ok", call(ctr, "lookup", "--path", "tokenState"))
 		require.Equal(t, "wrong", call(ctr, "lookup", "--path", "tokenState", "--own-token"))

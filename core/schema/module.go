@@ -2400,6 +2400,7 @@ func (s *moduleSchema) serveModule(ctx context.Context, self *core.Query, args s
 		}
 	}
 
+	local.Client = true
 	asModuleArgs, err := ModuleDefaultsAsModuleArgs(ctx, self.SecretSalt(), src, local)
 	if err != nil {
 		return void, fmt.Errorf("serve module %q: %w", args.Address, err)

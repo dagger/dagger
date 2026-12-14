@@ -29,6 +29,8 @@ const clientSettingsShopSource = `type Shop {
   }
 
   pub describe: String! { region + " " + JSON.encode(jobs) + " " + tokenState }
+
+  pub greet(name: String!): String! { "hi " + name }
 }
 `
 
@@ -99,6 +101,25 @@ func (m *Caller) Hello(
 	}
 	var out string
 	err := q.Select("hello").Arg("name", "foo").Bind(&out).Execute(ctx)
+	return out, err
+}
+
+func (m *Caller) Say(
+	ctx context.Context,
+	// +optional
+	style string,
+) (string, error) {
+	if err := dag.ServeModule(ctx, "/greetings"); err != nil {
+		return "", err
+	}
+	// The constructor's own style keeps the setting out of this call.
+	q := dag.QueryBuilder().Select("greetings").Arg("style", greetingsStyle("NORMAL")).
+		Select("say").Arg("name", "foo")
+	if style != "" {
+		q = q.Arg("style", greetingsStyle(style))
+	}
+	var out string
+	err := q.Bind(&out).Execute(ctx)
 	return out, err
 }
 
@@ -177,6 +198,10 @@ func (m *Greetings) Hello(name string) string {
 	return say(m.Style, name)
 }
 
+func (m *Greetings) Say(name string, style Style) string {
+	return say(style, name)
+}
+
 func say(style Style, name string) string {
 	if style == Loud {
 		return "HELLO " + strings.ToUpper(name) + "!"
@@ -198,6 +223,12 @@ source = "greetings"
 
 [modules.greetings.settings]
 style = "loud"
+
+[[modules.greetings.schema-overlay]]
+object = "Greetings"
+function = "say"
+argument = "style"
+default-value = "loud"
 `
 
 func clientSettingsCallerConfig(settings string) string {
@@ -255,7 +286,7 @@ func (ModuleLoadingSuite) TestClientSettings(ctx context.Context, t *testctx.T) 
 		require.Equal(t, "us 4 wrong", out)
 	})
 
-	t.Run("an enum setting reaches the module as the member it names", func(ctx context.Context, t *testctx.T) {
+	t.Run("an enum setting or overlay reaches the module as the member it names", func(ctx context.Context, t *testctx.T) {
 		config := strings.Replace(clientSettingsCallerConfig(clientSettingsGreetings), `clients = ["./shop"]`, `clients = ["./greetings"]`, 1)
 		ctr := workdir(t, config).
 			WithNewFile("greetings/dagger.json", strings.Replace(serveTreeCallerManifest, `"caller"`, `"greetings"`, 1)).
@@ -263,14 +294,18 @@ func (ModuleLoadingSuite) TestClientSettings(ctx context.Context, t *testctx.T) 
 		for args, want := range map[string]string{
 			"hello":                "HELLO FOO!",
 			"hello --style NORMAL": "Hello foo",
+			"say":                  "HELLO FOO!",
+			"say --style NORMAL":   "Hello foo",
 		} {
 			out, err := call(ctr, strings.Fields(args)...)
 			require.NoError(t, err, args)
 			require.Equal(t, want, out, args)
 		}
-		out, err := ctr.WithExec([]string{"dagger", "call", "greetings", "hello", "--name", "foo"}).Stdout(ctx)
-		require.NoError(t, err)
-		require.Equal(t, "HELLO FOO!", out)
+		for _, function := range []string{"hello", "say"} {
+			out, err := ctr.WithExec([]string{"dagger", "call", "greetings", function, "--name", "foo"}).Stdout(ctx)
+			require.NoError(t, err, function)
+			require.Equal(t, "HELLO FOO!", out, function)
+		}
 	})
 
 	t.Run("a caller whose scope lists no client gets none", func(ctx context.Context, t *testctx.T) {
@@ -307,6 +342,14 @@ func (ModuleLoadingSuite) TestClientSettings(ctx context.Context, t *testctx.T) 
 	})
 }
 
+const clientSettingsGreetOverlay = `
+[[modules.shop.schema-overlay]]
+object = "Shop"
+function = "greet"
+argument = "name"
+default-value = "overlaid"
+`
+
 const clientSettingsGoScope = `
 [modules.go]
 source = "dagger.io/sdk/go"
@@ -341,7 +384,7 @@ settings.generateLibraries = true
 `
 
 // clientSettingsProgram describes a Shop that it builds from os.Args: a
-// region, and jobs, which 0 omits.
+// region, and jobs, which 0 omits. Then it greets with the overlay's name.
 const clientSettingsProgram = `package main
 
 import (
@@ -359,12 +402,18 @@ func main() {
 	if err != nil {
 		panic(err)
 	}
-	out, err := shop.New(shop.ShopOpts{Region: region, Jobs: jobs}).Describe(context.Background())
+	s := shop.New(shop.ShopOpts{Region: region, Jobs: jobs})
+	out, err := s.Describe(context.Background())
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
-	fmt.Print(out)
+	greeting, err := s.Greet(context.Background())
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+	fmt.Print(out + " " + greeting)
 }
 `
 
@@ -372,7 +421,7 @@ const clientSettingsTypeScript = `import { connection } from "@dagger.io/dagger"
 import { shop } from "@dagger.io/shop"
 
 await connection(async () => {
-  console.log(await shop().describe())
+  console.log(await shop().describe(), await shop().greet())
 })
 `
 
@@ -394,18 +443,19 @@ from dagger_clients.shop import shop
 
 
 async def main():
-    print(await shop().describe(), end="")
+    print(await shop().describe(), await shop().greet(), end="")
 
 
 anyio.run(main)
 `
 
 // A program's generated client takes every setting-backed constructor
-// argument as optional, and holds none of the settings' values.
+// argument and every argument a schema overlay targets as optional, and holds
+// none of their values.
 func (ModuleLoadingSuite) TestGeneratedClientSettings(ctx context.Context, t *testctx.T) {
-	t.Run("Go, TypeScript and Python clients omit a setting-backed argument", func(ctx context.Context, t *testctx.T) {
+	t.Run("Go, TypeScript and Python clients omit a setting-backed or overlaid argument", func(ctx context.Context, t *testctx.T) {
 		c := connect(ctx, t)
-		ctr := clientSettingsBase(t, c, clientSettingsShopModule+clientSettingsAll+clientSettingsGoScope+clientSettingsOtherScopes).
+		ctr := clientSettingsBase(t, c, clientSettingsShopModule+clientSettingsAll+clientSettingsGreetOverlay+clientSettingsGoScope+clientSettingsOtherScopes).
 			WithNewFile("app/go.mod", "module app\n\ngo 1.23\n").
 			WithNewFile("app/main.go", "package main\n\nfunc main() {}\n").
 			WithExec([]string{"dagger", "generate", "-y"})
@@ -418,13 +468,14 @@ func (ModuleLoadingSuite) TestGeneratedClientSettings(ctx context.Context, t *te
 			require.NoError(t, err)
 			require.Contains(t, code, shape)
 			require.NotContains(t, code, "eu-west-7")
+			require.NotContains(t, code, "overlaid")
 		}
 
 		program := ctr.
 			With(goCache(c)).
 			WithNewFile("app/main.go", clientSettingsProgram).
 			WithWorkdir("/work/app")
-		for args, want := range map[string]string{" 0": "eu-west-7 4 ok", "us 2": "us 2 ok"} {
+		for args, want := range map[string]string{" 0": "eu-west-7 4 ok hi overlaid", "us 2": "us 2 ok hi overlaid"} {
 			region, jobs, _ := strings.Cut(args, " ")
 			out, err := program.WithExec([]string{"dagger", "api", "with-session", "go", "run", ".", region, jobs}).Stdout(ctx)
 			require.NoError(t, err, args)
@@ -446,7 +497,7 @@ func (ModuleLoadingSuite) TestGeneratedClientSettings(ctx context.Context, t *te
 			WithExec([]string{"dagger", "api", "with-session", "npx", "--no-install", "tsx", "main.ts"}).
 			Stdout(ctx)
 		require.NoError(t, err)
-		require.Equal(t, "eu-west-7 4 ok\n", out)
+		require.Equal(t, "eu-west-7 4 ok hi overlaid\n", out)
 
 		out, err = core.NewQuery(c).Container().From(pythonImage).
 			WithMountedFile(testCLIBinPath, daggerCliFile(t, c)).
@@ -458,6 +509,6 @@ func (ModuleLoadingSuite) TestGeneratedClientSettings(ctx context.Context, t *te
 			WithExec([]string{"dagger", "api", "with-session", "python", "main.py"}).
 			Stdout(ctx)
 		require.NoError(t, err)
-		require.Equal(t, "eu-west-7 4 ok", out)
+		require.Equal(t, "eu-west-7 4 ok hi overlaid", out)
 	})
 }
