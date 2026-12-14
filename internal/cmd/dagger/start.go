@@ -145,37 +145,10 @@ func runServices(ctx context.Context, dag *dagger.Client, services *core.Artifac
 			}
 			continue
 		}
-		for _, ep := range eps {
-			// A host tunnel forwards only TCP, and refuses IP endpoints.
-			if ep.ForwardLevel == core.ForwardLevelIp && ep.TCPPort != nil {
-				service = service.WithoutEndpoint(ep.Name)
-				continue
-			}
-			if ep.TCPPort == nil {
-				continue
-			}
-			port := *ep.TCPPort
-			if owner, taken := claimed[port]; port != 0 && (taken || !hostPortFree(port)) {
-				if ep.ForwardLevel == core.ForwardLevelTcpSamePort {
-					if owner == "" {
-						owner = "another process"
-					}
-					return fmt.Errorf("%s: endpoint %q needs port %d, which %s uses", result.Artifact.URI, ep.Name, port, owner)
-				}
-				port = 0
-			}
-			if port != 0 {
-				claimed[port] = result.Artifact.URI
-			}
-			if port != *ep.TCPPort {
-				service = service.WithTCPPort(ep.Name, port)
-			}
-			endpoints[i] = append(endpoints[i], ep)
+		tunnels[i], endpoints[i], err = automaticStartService(result.Artifact.URI, service, eps, claimed)
+		if err != nil {
+			return err
 		}
-		if len(endpoints[i]) == 0 {
-			return fmt.Errorf("%s has no TCP endpoints", result.Artifact.URI)
-		}
-		tunnels[i] = service
 	}
 	jobs, runCtx := errgroup.WithContext(ctx)
 	for i, result := range results {
@@ -206,6 +179,43 @@ func runServices(ctx context.Context, dag *dagger.Client, services *core.Artifac
 		return nil
 	}
 	return err
+}
+
+// automaticStartService reserves ports for the TCP endpoints that can
+// run behind a host tunnel. Port zero requests a free port at startup.
+func automaticStartService(uri string, service *core.Service, eps []startEndpoint, claimed map[int]string) (*core.Service, []startEndpoint, error) {
+	var selected []startEndpoint
+	for _, ep := range eps {
+		// A host tunnel forwards only TCP, and refuses IP endpoints.
+		if ep.ForwardLevel == core.ForwardLevelIp && ep.TCPPort != nil {
+			service = service.WithoutEndpoint(ep.Name)
+			continue
+		}
+		if ep.TCPPort == nil {
+			continue
+		}
+		port := *ep.TCPPort
+		if owner, taken := claimed[port]; port != 0 && (taken || !hostPortFree(port)) {
+			if ep.ForwardLevel == core.ForwardLevelTcpSamePort {
+				if owner == "" {
+					owner = "another process"
+				}
+				return nil, nil, fmt.Errorf("%s: endpoint %q needs port %d, which %s uses", uri, ep.Name, port, owner)
+			}
+			port = 0
+		}
+		if port != 0 {
+			claimed[port] = uri
+		}
+		if port != *ep.TCPPort {
+			service = service.WithTCPPort(ep.Name, port)
+		}
+		selected = append(selected, ep)
+	}
+	if len(selected) == 0 {
+		return nil, nil, fmt.Errorf("%s has no TCP endpoints", uri)
+	}
+	return service, selected, nil
 }
 
 // mappedStartService exposes only the endpoints the workspace requested.

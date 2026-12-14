@@ -206,12 +206,12 @@ func (placement *endpointPlacement) validate(eps []NamedEndpoint) error {
 
 // startEndpointBackends starts each container once. On failure, release
 // every reference acquired before the failed start.
-func (svcs *Services) startEndpointBackends(ctx context.Context, eps []NamedEndpoint) (_ []*RunningService, rerr error) {
+func (ss *Services) startEndpointBackends(ctx context.Context, eps []NamedEndpoint) (_ []*RunningService, rerr error) {
 	var backends []*RunningService
 	defer func() {
 		if rerr != nil {
 			for _, b := range backends {
-				svcs.Detach(context.WithoutCancel(ctx), b)
+				ss.Detach(context.WithoutCancel(ctx), b)
 			}
 		}
 	}()
@@ -228,7 +228,7 @@ func (svcs *Services) startEndpointBackends(ctx context.Context, eps []NamedEndp
 		if started[bdig] {
 			continue
 		}
-		b, err := svcs.StartResult(ctx, backend, false)
+		b, err := ss.StartResult(ctx, backend, false)
 		if err != nil {
 			return nil, fmt.Errorf("start endpoint %q: %w", ep.Name, err)
 		}
