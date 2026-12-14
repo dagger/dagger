@@ -533,7 +533,7 @@ func TestLLMAuthFailureRetriesOnceWithFreshToken(t *testing.T) {
 	llm, err := query.NewLLM(ctx, "claude-sonnet-4-5", "")
 	require.NoError(t, err)
 
-	_, err = llm.sendQueryWithRetry(ctx, llmTestHistory(), nil, "", 0)
+	_, err = llm.sendQueryWithRetry(ctx, nil, llmTestHistory(), nil, "", 0)
 	require.Error(t, err)
 	assert.ErrorContains(t, err, "/setup",
 		"an expired subscription login must say what to do about it")
@@ -567,7 +567,7 @@ func TestLLMAuthFailureWithoutSourceIsPermanent(t *testing.T) {
 	require.NoError(t, err)
 	llm, err := query.NewLLM(ctx, "claude-sonnet-4-5", "anthropic")
 	require.NoError(t, err)
-	_, err = llm.sendQueryWithRetry(ctx, llmTestHistory(), nil, "", 0)
+	_, err = llm.sendQueryWithRetry(ctx, nil, llmTestHistory(), nil, "", 0)
 	require.Error(t, err)
 	assert.NotContains(t, err.Error(), "/setup",
 		"an API key is the user's own env var; don't send them to the OAuth flow")

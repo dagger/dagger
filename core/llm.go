@@ -1409,21 +1409,43 @@ func (llm *LLM) Route(ctx context.Context) (*LLMEndpoint, error) {
 
 var errLiveLLM = errors.New("live LLM access requires approval")
 
-// Endpoint checks access for the calling module on every resolution, including
-// memo hits and retries. Never hold endpointMtx while prompting: the same LLM
-// can be read or cloned while we wait. Re-read live config after approval.
+// Endpoint checks access for the calling module, even on a memo hit.
 func (llm *LLM) Endpoint(ctx context.Context) (*LLMEndpoint, error) {
-	endpoint, err := llm.resolveEndpoint(ctx, false)
-	if !errors.Is(err, errLiveLLM) {
-		return endpoint, err
-	}
-	if err := llm.allowed(ctx); err != nil {
-		return nil, err
-	}
-	return llm.resolveEndpoint(ctx, true)
+	return llm.endpointForStep(ctx, nil)
 }
 
-func (llm *LLM) resolveEndpoint(ctx context.Context, allowLive bool) (*LLMEndpoint, error) {
+// A step can reuse its own live access check from warmup through the first
+// send. Never store this on the LLM: other callers can share it and its clones.
+type llmStepApproval struct {
+	caller   *engine.ClientMetadata
+	endpoint *LLMEndpoint
+}
+
+func (llm *LLM) endpointForStep(ctx context.Context, approval *llmStepApproval) (*LLMEndpoint, error) {
+	caller, _ := engine.ClientMetadataFromContext(ctx)
+	var approved *LLMEndpoint
+	if approval != nil && caller != nil && caller == approval.caller {
+		approved = approval.endpoint
+	}
+	endpoint, err := llm.resolveEndpoint(ctx, approved, false)
+	if errors.Is(err, errLiveLLM) {
+		// Never hold endpointMtx while prompting: the same LLM can be read or
+		// cloned while we wait. Re-read live config after approval.
+		if err := llm.allowed(ctx); err != nil {
+			return nil, err
+		}
+		endpoint, err = llm.resolveEndpoint(ctx, nil, true)
+	}
+	if err == nil && approval != nil {
+		*approval = llmStepApproval{}
+		if _, replay := endpoint.Client.(*RecordedResponseProvider); !replay {
+			*approval = llmStepApproval{caller: caller, endpoint: endpoint}
+		}
+	}
+	return endpoint, err
+}
+
+func (llm *LLM) resolveEndpoint(ctx context.Context, approved *LLMEndpoint, allowLive bool) (*LLMEndpoint, error) {
 	llm.endpointMtx.Lock()
 	defer llm.endpointMtx.Unlock()
 
@@ -1452,6 +1474,10 @@ func (llm *LLM) resolveEndpoint(ctx context.Context, allowLive bool) (*LLMEndpoi
 		if err != nil {
 			return nil, err
 		}
+	}
+	// The exact memo must still match the session and live config revision.
+	if cached && endpoint == approved {
+		return endpoint, nil
 	}
 	// Only the built-in player is self-contained. An explicit provider or
 	// configured local server can take precedence over a recording name.
@@ -1898,7 +1924,8 @@ func (llm *LLM) Step(ctx context.Context, inst dagql.ObjectResult[*LLM], maxToke
 	// withResponse materializes from inst, not that clone, so resolving only
 	// on the clone would discard the endpoint and its session credential
 	// source after every turn. Endpoint still checks session and revision.
-	endpoint, err := llm.Endpoint(ctx)
+	var approval llmStepApproval
+	endpoint, err := llm.endpointForStep(ctx, &approval)
 	if err != nil {
 		return inst, err
 	}
@@ -1921,7 +1948,7 @@ func (llm *LLM) Step(ctx context.Context, inst dagql.ObjectResult[*LLM], maxToke
 		// a truncated file); record nothing then.
 		if !slices.Equal(fitted.Self().Messages, llm.Messages) {
 			inst, llm = fitted, fitted.Self()
-			if _, err := llm.Endpoint(ctx); err != nil {
+			if _, err := llm.endpointForStep(ctx, &approval); err != nil {
 				return inst, err
 			}
 		}
@@ -1960,7 +1987,7 @@ func (llm *LLM) Step(ctx context.Context, inst dagql.ObjectResult[*LLM], maxToke
 
 	emitNewMessageSpans(ctx, messagesToSend, llmCallDigest)
 
-	res, err := llm.sendQueryWithRetry(ctx, messagesToSend, tools, llmCallDigest, maxTokens)
+	res, err := llm.sendQueryWithRetry(ctx, &approval, messagesToSend, tools, llmCallDigest, maxTokens)
 	if err != nil {
 		return inst, err
 	}
@@ -2409,7 +2436,7 @@ func emitNewMessageSpans(ctx context.Context, messages []*LLMMessage, llmCallDig
 
 // sendQueryWithRetry submits the conversation to the model's endpoint,
 // retrying retryable provider failures with exponential backoff.
-func (llm *LLM) sendQueryWithRetry(ctx context.Context, messages []*LLMMessage, tools []LLMTool, llmCallDigest string, maxTokens int) (*LLMResponse, error) {
+func (llm *LLM) sendQueryWithRetry(ctx context.Context, approval *llmStepApproval, messages []*LLMMessage, tools []LLMTool, llmCallDigest string, maxTokens int) (*LLMResponse, error) {
 	for i, msg := range messages {
 		if msg == nil {
 			return nil, fmt.Errorf("message %d: nil message", i)
@@ -2434,7 +2461,8 @@ func (llm *LLM) sendQueryWithRetry(ctx context.Context, messages []*LLMMessage, 
 	err = backoff.Retry(func() error {
 		// Re-read live configuration for each attempt, including after backoff:
 		// a removed key or changed endpoint must not survive in this loop.
-		ep, err := llm.Endpoint(ctx)
+		ep, err := llm.endpointForStep(ctx, approval)
+		approval = nil // retries always need their own access check
 		if err != nil {
 			return backoff.Permanent(err)
 		}

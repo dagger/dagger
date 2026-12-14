@@ -199,9 +199,9 @@ func TestLLMTokenMetricsCountRetriedRequestOnce(t *testing.T) {
 	endpoint.Client = newAnthropicClient(&LLMEndpoint{Provider: Anthropic, Key: "key", BaseURL: srv.URL, Model: "claude-test"})
 	p := newLLMTokenMetricsPipeline(t, ctx)
 
-	_, err = llm.sendQueryWithRetry(p.ctx, llmTestHistory(), nil, "", 0)
+	_, err = llm.sendQueryWithRetry(p.ctx, nil, llmTestHistory(), nil, "", 0)
 	require.NoError(t, err)
-	_, err = llm.sendQueryWithRetry(p.ctx, llmTestHistory(), nil, "", 0)
+	_, err = llm.sendQueryWithRetry(p.ctx, nil, llmTestHistory(), nil, "", 0)
 	require.NoError(t, err)
 	p.export(t)
 
