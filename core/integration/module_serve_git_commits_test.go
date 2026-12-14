@@ -193,6 +193,43 @@ func privateCommitsServedModule(spans []privateCommitsSpan) []privateCommitsSpan
 	return append(privateCommitsUnder(spans, privateCommitsLoads(spans)), privateCommitsNamed(spans, "Probe.stamp")...)
 }
 
+// privateCommitsSecretLabel names a Query.setSecret call by what it makes: the
+// secret named after the repository, by that name, or the one that has a name
+// per token, which is named after a hash of the token, as "(named by the
+// token)". It is empty for a span without the call's frame.
+func privateCommitsSecretLabel(s privateCommitsSpan) string {
+	var frame callpbv1.Call
+	if err := frame.Decode(s.Attrs["dagger.io/dag.call"]); err != nil {
+		return ""
+	}
+	for _, arg := range frame.GetArgs() {
+		if arg.GetName() != "name" {
+			continue
+		}
+		if name := arg.GetValue().GetString_(); strings.HasPrefix(name, "git-credential:") {
+			return name
+		}
+		return "(named by the token)"
+	}
+	return ""
+}
+
+// privateCommitsHandles returns the handle of each secret that a session's
+// serveModule made, by the label of the secret.
+func privateCommitsHandles(spans []privateCommitsSpan) map[string]string {
+	handles := map[string]string{}
+	for _, s := range privateCommitsUnder(spans, privateCommitsNamed(spans, "Query.serveModule")) {
+		handle := s.Attrs["dagger.io/dag.content_preferred_digest"]
+		if s.Name != "Query.setSecret" || handle == "" {
+			continue
+		}
+		if label := privateCommitsSecretLabel(s); label != "" {
+			handles[label] = handle
+		}
+	}
+	return handles
+}
+
 // privateCommitsReport describes what a session did with the private module,
 // for the test log: the cache outcome of the calls that serveModule makes and
 // of the module's own call, the credential secrets it made, each with its
@@ -249,20 +286,8 @@ func privateCommitsReport(label, stamp string, spans []privateCommitsSpan) strin
 		if s.Name != "Query.setSecret" {
 			continue
 		}
-		if s.Attrs["dagger.io/dag.content_preferred_digest"] != "" {
-			var frame callpbv1.Call
-			var name string
-			if err := frame.Decode(s.Attrs["dagger.io/dag.call"]); err == nil {
-				for _, arg := range frame.GetArgs() {
-					if arg.GetName() == "name" {
-						name = arg.GetValue().GetString_()
-					}
-				}
-			}
-			if !strings.HasPrefix(name, "git-credential:") {
-				name = "(named by the token)"
-			}
-			fmt.Fprintf(&report, "  setSecret %s: handle %s\n", name, s.Attrs["dagger.io/dag.content_preferred_digest"])
+		if handle := s.Attrs["dagger.io/dag.content_preferred_digest"]; handle != "" {
+			fmt.Fprintf(&report, "  setSecret %s: handle %s\n", privateCommitsSecretLabel(s), handle)
 		}
 	}
 	return report.String()
@@ -430,6 +455,21 @@ q '{"query":"{probe{stamp(key: \"fixed\")}}"}'
 		loadOutcome(t, nextCommit)
 		refused := privateCommitsRefused(nextCommit.spans)
 		require.Empty(t, refused, "%d calls of the private module's load and call found earlier results and refused them, such as %v", len(refused), refused[:min(len(refused), 5)])
+	})
+
+	t.Run("a call on the private module is shared between the workspace's module and the main client at the same commit", func(ctx context.Context, t *testctx.T) {
+		require.NotEmpty(t, mainFirst.stamp)
+		require.Equal(t, first.stamp, mainFirst.stamp)
+		require.Equal(t, "hit", loadOutcome(t, mainFirst), "the main client's load must be served what the workspace's module made")
+	})
+
+	t.Run("the credential's secrets have the main client's handles in every session", func(ctx context.Context, t *testctx.T) {
+		want := privateCommitsHandles(mainFirst.spans)
+		require.Len(t, want, 2, "the main client's serveModule makes the credential's two secrets")
+		require.Equal(t, want, privateCommitsHandles(mainNext.spans))
+		require.Equal(t, want, privateCommitsHandles(first.spans))
+		require.Equal(t, want, privateCommitsHandles(sameCommit.spans))
+		require.Equal(t, want, privateCommitsHandles(nextCommit.spans))
 	})
 
 	t.Run("a call on the private module the main client serves is reused at the next commit", func(ctx context.Context, t *testctx.T) {
