@@ -43,6 +43,17 @@ func (m *Probe) Note(ctx context.Context) (string, error) {
 	return rand.Text() + ":" + strings.TrimSpace(note), nil
 }
 
+// Stamp reads the commit of the workspace its module is loaded from through
+// the workspace of the session, without being given the workspace.
+func (m *Probe) Stamp(ctx context.Context) (string, error) {
+	var sha string
+	q := dag.QueryBuilder().Select("currentWorkspace").Select("git").Select("head").Select("commit").Bind(&sha)
+	if err := q.Execute(ctx); err != nil {
+		return "", err
+	}
+	return rand.Text() + ":" + sha, nil
+}
+
 // Nested is the result of a function of a module this module depends on.
 func (m *Probe) Nested(ctx context.Context) (string, error) {
 	return dag.Dep().Pure(ctx)
