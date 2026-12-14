@@ -25,9 +25,10 @@ import (
 // span is what the engine reported of a call of a module function: what its
 // cache decided.
 type span struct {
-	SpanID string            `json:"spanID"`
-	Name   string            `json:"name"`
-	Attrs  map[string]string `json:"attrs"`
+	SpanID   string            `json:"spanID"`
+	Name     string            `json:"name"`
+	Attrs    map[string]string `json:"attrs"`
+	Internal bool              `json:"internal"`
 }
 
 // moduleReadReuse is a repository of the fixture modules at several commits, a
@@ -175,22 +176,37 @@ func newModuleReadReuse(ctx context.Context, t *testctx.T, c *dagger.Client) *mo
 		require.NoError(t, err)
 
 		// A span may be exported when it starts and again when it ends; the
-		// last export with an outcome is the call's.
+		// last export with an outcome is the call's. A function's plan asks the
+		// cache alone for the calls of the steps it makes again, and an answered
+		// question has a span of its own, which the view does not show. When the
+		// function runs after that, the call it makes is another span of the same
+		// name, which the cache answered by the result the question found. The
+		// question's is the span that says which record answered, so the call's
+		// does not replace it.
 		decided := map[string]span{}
+		var reported []span
 		require.Eventually(t, func() bool {
 			decided = map[string]span{}
+			reported = nil
 			for _, s := range readSpans() {
-				if !seen[s.SpanID] && s.Attrs["dagger.io/cache.outcome"] != "" {
-					decided[s.Name] = s
+				if seen[s.SpanID] || s.Attrs["dagger.io/cache.outcome"] == "" {
+					continue
 				}
+				reported = append(reported, s)
+				if prev, ok := decided[s.Name]; ok && prev.Internal && !s.Internal {
+					continue
+				}
+				decided[s.Name] = s
 			}
 			_, ok := decided[object+"."+field]
 			return ok
 		}, time.Minute, time.Second, "no span of %s at %s reported what the cache decided", function, label)
-		for name, s := range decided {
+		for _, s := range reported {
 			seen[s.SpanID] = true
-			t.Logf("%s at %s: %s: outcome %s, route %q, plans checked %q, steps checked %q, unrecorded %q by %q", function, label, name,
-				s.Attrs["dagger.io/cache.outcome"], s.Attrs["dagger.io/cache.hit.route"],
+		}
+		for name, s := range decided {
+			t.Logf("%s at %s: %s: internal %t, outcome %s, route %q, plans checked %q, steps checked %q, unrecorded %q by %q", function, label, name,
+				s.Internal, s.Attrs["dagger.io/cache.outcome"], s.Attrs["dagger.io/cache.hit.route"],
 				s.Attrs["dagger.io/cache.read.plans_checked"], s.Attrs["dagger.io/cache.read.steps_checked"],
 				s.Attrs["dagger.io/cache.read.unrecorded"], s.Attrs["dagger.io/cache.read.unrecorded_call"])
 		}
@@ -233,10 +249,13 @@ func newModuleReadReuse(ctx context.Context, t *testctx.T, c *dagger.Client) *mo
 		require.Empty(t, s.Attrs["dagger.io/cache.hit.route"], s.Name)
 	}
 	// ranKept is a call that ran and kept a record of what its function read,
-	// so its span reports no reason for having none.
+	// so its span reports no reason for having none, and the result it made.
+	// A span that says the call ran and names no result is not the call's: it
+	// is a question that the cache was asked, and was answered no.
 	ranKept := func(t *testctx.T, s span) {
 		t.Helper()
 		ran(t, s)
+		require.NotEmpty(t, s.Attrs["dagger.io/cache.result.id"], s.Name)
 		require.Empty(t, s.Attrs["dagger.io/cache.read.unrecorded"], s.Name)
 		require.Empty(t, s.Attrs["dagger.io/cache.read.unrecorded_call"], s.Name)
 	}
