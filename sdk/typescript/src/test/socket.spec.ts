@@ -205,3 +205,53 @@ describe("Dagger socket integration", () => {
     })
   })
 })
+
+describe("Native socket integration", function () {
+  this.timeout(60000)
+  it("serves a container and another socket over one session", async () => {
+    await connection(async () => {
+      const id = await dag.nativeSocket().id()
+      const web = await socket.listen(id, (stream) => {
+        stream.once("data", () => {
+          stream.end("HTTP/1.0 200 OK\r\nContent-Length: 5\r\n\r\nhello")
+        })
+      })
+      let received!: (body: string) => void
+      const reply = new Promise<string>((resolve) => {
+        received = resolve
+      })
+      const other = await socket.listen(dag.nativeSocket(), async (stream) => {
+        stream.end("ready")
+        received(await text(stream))
+      })
+      try {
+        const client = await socket.dial(other.socket)
+        assert.equal(await text(client), "ready")
+        client.end("reply")
+        assert.equal(await reply, "reply")
+        const service = dag
+          .service()
+          .withEndpoint(
+            "http",
+            web.socket.asServiceEndpoint().withTcpPort(8000),
+          )
+        const out = await dag
+          .container()
+          .from("alpine")
+          .withServiceBinding("app", service)
+          .withExec(["wget", "-qO-", "http://app:8000"])
+          .stdout()
+        assert.equal(out, "hello")
+      } finally {
+        await web.close()
+        await other.close()
+      }
+      await assert.rejects(socket.dial(web.socket), /no server/)
+      const next = await socket.listen(id, (stream) => {
+        stream.end()
+      })
+      assert.equal(await next.socket.id(), id)
+      await next.close()
+    })
+  })
+})

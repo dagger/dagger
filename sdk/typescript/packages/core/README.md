@@ -37,3 +37,31 @@ To let local clients connect, use `const server = await socket.forward(target)`.
 By default, Node.js selects a free port on `127.0.0.1`. Use `server.address()`
 to get the address and `server.close()` to stop forwarding. The session closes
 all active connections when the callback ends.
+
+## Serve a socket
+
+`socket.listen` gives each connection to your handler as a Node.js
+`Duplex` stream. Pass the socket to a container without opening a host port.
+
+```ts
+import { connect, socket } from "@dagger.io/core"
+
+await connect(async (dag) => {
+  const sock = dag.nativeSocket()
+  const listener = await socket.listen(sock, (stream) => {
+    stream.pipe(stream)
+  })
+  try {
+    const app = dag.service().withEndpoint(
+      "echo", listener.socket.asServiceEndpoint().withTcpPort(8000),
+    )
+    const result = await dag.container().from("alpine")
+      .withServiceBinding("app", app)
+      .withExec(["sh", "-c", "echo hello | nc -w 2 app 8000"])
+      .stdout()
+    console.log(result)
+  } finally {
+    await listener.close()
+  }
+})
+```
