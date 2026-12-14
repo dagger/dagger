@@ -752,4 +752,28 @@ func (ModuleSuite) TestGitModuleCallsThatShareAWorkspace(ctx context.Context, t 
 		[]string{"-m", repo + "/.dagger/modules/probe@" + sha["a"]}, "builder", "with-workspace", "note")
 	ranUnrecorded(t, spans["ProbeBuilder.withWorkspace"], "hook_declined", "")
 	ranUnrecorded(t, spans["ProbeBuilder.note"], "hook_declined", "")
+
+	// A function that lists the modules artifact discovery finds depends on the
+	// modules its client loads, which the commit does not decide, whether it
+	// reads the workspace of its session or is given one. Artifact discovery
+	// marks the call that reads it as ambient, so neither function keeps a
+	// record that a call at another commit, or from a client that loads other
+	// modules, could be answered by: each call runs.
+	for _, tag := range []string{"a", "a2"} {
+		_, spans = call(tag, "modules")
+		ranUnrecorded(t, spans["Probe.modules"], "ambient_revision", "Workspace.artifacts")
+		_, spans = call(tag, "modules-of")
+		ranUnrecorded(t, spans["Probe.modulesOf"], "ambient_revision", "Workspace.artifacts")
+	}
+
+	// A function that serves a module of its own tree, before or after it reads a
+	// file of the workspace of its session: serving a module changes what its
+	// session loads, which no record replays, so the call keeps none, in either
+	// order, and runs at each commit.
+	for _, tag := range []string{"a", "a2"} {
+		_, spans = call(tag, "serve-then-read")
+		ranUnrecorded(t, spans["Probe.serveThenRead"], "ambient_revision", "Query.serveModule")
+		_, spans = call(tag, "read-then-serve")
+		ranUnrecorded(t, spans["Probe.readThenServe"], "ambient_revision", "Query.serveModule")
+	}
 }
