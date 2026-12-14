@@ -162,7 +162,11 @@ func evalDang(ctx context.Context, sc *dangScope, source string, client graphql.
 		return done(rejected)
 	}
 
-	mod, err := dang.LoadDir(ctx, sc.dir, dang.LoadOptions{FS: sc.source(nil), Eager: sc.module})
+	// LoadDir infers the whole module on every call. Its inference warnings
+	// belong in a module DangCheck, not in the snippet's printed output.
+	// Keep stderr for runtime warnings and let session.Check warn as usual.
+	loadCtx, _ := dang.WithInferWarningSink(ctx)
+	mod, err := dang.LoadDir(loadCtx, sc.dir, dang.LoadOptions{FS: sc.source(nil), Eager: sc.module})
 	if err != nil {
 		return fail(err, false), nil
 	}

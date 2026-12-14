@@ -528,6 +528,95 @@ func TestDangEval(t *testing.T) {
 	})
 }
 
+func TestDangEvalRescueWarnings(t *testing.T) {
+	t.Parallel()
+	const main = `let response(command: String!, path: String!): File! {
+  let out = container.from("alpine").withExec([command], expect: ReturnType.ANY)
+  if (out.exitCode != 0) { raise "failed" }
+  out.file(path)
+}
+
+let read(file: File!): String! { file.contents }
+
+pub page(command: String!): String! {
+  let html = response(command, "/page.html") rescue { err: Error! => null }
+  if (html == null) { return "fallback" }
+  read(html)
+}
+`
+	const warning = "a lazy File leaves this rescue without executing"
+	sc := moduleTestScope(t, map[string]string{"main.dang": main})
+	schema, err := dang.SchemaFromSDL(`
+		type Query { container: Container! }
+		enum ReturnType { ANY SUCCESS }
+		type Container {
+		  from(address: String!): Container!
+		  withExec(args: [String!]!, expect: ReturnType): Container!
+		  exitCode: Int!
+		  stdout: String!
+		  file(path: String!): File!
+		}
+		type File { contents: String! }
+	`, "test.graphqls")
+	require.NoError(t, err)
+	sc.schema = schema
+
+	t.Run("unrelated snippets do not replay module warnings", func(t *testing.T) {
+		for _, source := range []string{"1 + 1", "2"} {
+			out, err := evalTest(t, sc, source, nil)
+			require.NoError(t, err)
+			require.True(t, strings.HasPrefix(out, "Int! = 2\nok · "), out)
+		}
+	})
+
+	t.Run("module runtime warnings still reach stderr", func(t *testing.T) {
+		mod := moduleTestScope(t, map[string]string{"main.dang": main + "\nprint(toJSON([1]))\n"})
+		mod.schema = schema
+		out, err := evalTest(t, mod, "2", nil)
+		require.NoError(t, err)
+		require.Contains(t, out, "toJSON is deprecated")
+		require.NotContains(t, out, warning)
+	})
+
+	t.Run("the rescue catches the helper's raise", func(t *testing.T) {
+		api := &fakeAPI{answer: func(string) string {
+			return `{"container":{"from":{"withExec":{"exitCode":1}}}}`
+		}}
+		out, err := evalTest(t, sc, `page("false")`, api)
+		require.NoError(t, err)
+		require.Contains(t, out, `String! = "fallback"`)
+		require.Len(t, api.queries, 1)
+		require.Contains(t, api.queries[0], "exitCode")
+	})
+
+	t.Run("reading the file can still fail outside the rescue", func(t *testing.T) {
+		api := &fakeAPI{answer: func(string) string {
+			return `{"container":{"from":{"withExec":{"exitCode":0}}}}`
+		}, fail: func(q string) error {
+			if strings.Contains(q, "contents") {
+				return errors.New("missing page")
+			}
+			return nil
+		}}
+		out, err := evalTest(t, sc, `page("true")`, api)
+		require.NoError(t, err)
+		require.Contains(t, out, "missing page")
+		require.Contains(t, out, "failed · ")
+		require.Len(t, api.queries, 2)
+	})
+
+	t.Run("a lazy escape still warns where checked", func(t *testing.T) {
+		const deferred = `pub deferred: File { container.file(container.stdout) rescue { err: Error! => null } }`
+		out, err := evalTest(t, sc, deferred, nil)
+		require.NoError(t, err)
+		require.Equal(t, 1, strings.Count(out, warning), out)
+		require.Contains(t, out, "<eval>:")
+		mod := moduleTestScope(t, map[string]string{"main.dang": deferred})
+		mod.schema = schema
+		require.Contains(t, checkTest(t, mod, "", ""), "warning: "+warning)
+	})
+}
+
 // Printed output is logged under the report's heading for it, and the rest
 // of a report on a line of its own, after output that didn't end one.
 func TestLineEndWriter(t *testing.T) {
