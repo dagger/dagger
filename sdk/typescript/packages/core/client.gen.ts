@@ -21265,6 +21265,77 @@ export class SocketListener extends BaseClient {
 }
 
 /**
+ * An object whose serve function accepts connections for the lifetime of a socket.
+ */
+export interface SocketServer {
+  id(): Promise<ID>
+  asSocket(): Socket
+  serve(listener: SocketListener): Promise<Void>
+}
+
+export class _SocketServerClient extends BaseClient {
+  private readonly _id?: ID | undefined = undefined
+  private readonly _serve?: Void | undefined = undefined
+
+  /**
+   * Constructor is used for internal usage only, do not create object from it.
+   */
+   constructor(
+    ctx?: Context,
+     _id?: ID,
+     _serve?: Void,
+   ) {
+     super(ctx)
+
+     this._id = _id
+     this._serve = _serve
+   }
+  id = async (): Promise<ID> => {
+    if (this._id) {
+      return this._id
+    }
+
+    const ctx = this._ctx.select(
+      "id",
+    )
+
+    const response: Awaited<ID> = await ctx.execute()
+
+    
+    return response
+  }
+
+  /**
+   * Return a socket that starts this object's serve function on demand.
+   */
+  asSocket = (): Socket => {
+
+    const ctx = this._ctx.select(
+      "asSocket",
+    )
+    return new Socket(ctx)
+  }
+
+  /**
+   * Serve connections until the engine stops the server.
+   */
+  serve = async (listener: SocketListener): Promise<void> => {
+    if (this._serve) {
+      return
+    }
+
+    const ctx = this._ctx.select(
+      "serve",
+      { listener},
+    )
+
+    await ctx.execute()
+
+    
+  }
+}
+
+/**
  * Source location information.
  */
 export class SourceMap extends BaseClient {

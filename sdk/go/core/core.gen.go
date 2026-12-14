@@ -25358,6 +25358,104 @@ func (r *NodeClient) MarshalJSON() ([]byte, error) {
 	return json.Marshal(id)
 }
 
+// An object whose serve function accepts connections for the lifetime of a socket.
+type SocketServer interface {
+	DaggerObject
+	// Return a socket that starts this object's serve function on demand.
+	AsSocket() *Socket
+
+	ID(ctx context.Context) (ID, error)
+	// Serve connections until the engine stops the server.
+	Serve(ctx context.Context, listener *SocketListener) error
+}
+
+// SocketServerClient is the query-builder for the SocketServer interface.
+type SocketServerClient struct {
+	query *querybuilder.Selection
+	// refetchID is set when this object is built through a field marked
+	// @reevaluate: it fetches its ID on every use, so each use evaluates that
+	// field again.
+	refetchID bool
+
+	id    *ID
+	serve *Void
+}
+
+func (r *SocketServerClient) WithGraphQLQuery(q *querybuilder.Selection) *SocketServerClient {
+	return &SocketServerClient{
+		query: q,
+		// The query's origin is unknown: it may go through a field that
+		// must be reevaluated.
+		refetchID: true,
+	}
+}
+
+// Return a socket that starts this object's serve function on demand.
+func (r *SocketServerClient) AsSocket() *Socket {
+	q := r.query.Select("asSocket")
+
+	return &Socket{
+		query:     q,
+		refetchID: true,
+	}
+}
+
+func (r *SocketServerClient) ID(ctx context.Context) (ID, error) {
+	if r.id != nil {
+		return *r.id, nil
+	}
+	q := r.query.Select("id")
+
+	var response ID
+	q = q.Bind(&response)
+	if r.refetchID {
+		return response, q.Execute(ctx)
+	}
+	return memoizedID(ctx, r.query, func() (ID, error) {
+		err := q.Execute(ctx)
+		return response, err
+	})
+}
+
+// XXX_GraphQLType is an internal function. It returns the native GraphQL type name
+func (r *SocketServerClient) XXX_GraphQLType() string {
+	return "SocketServer"
+}
+
+// XXX_GraphQLIDType is an internal function. It returns the native GraphQL type name for the ID of this object
+func (r *SocketServerClient) XXX_GraphQLIDType() string {
+	return "ID"
+}
+
+// XXX_GraphQLID is an internal function. It returns the underlying type ID
+func (r *SocketServerClient) XXX_GraphQLID(ctx context.Context) (string, error) {
+	id, err := r.ID(ctx)
+	if err != nil {
+		return "", err
+	}
+	return string(id), nil
+}
+
+func (r *SocketServerClient) MarshalJSON() ([]byte, error) {
+	id, err := r.ID(marshalCtx)
+	if err != nil {
+		return nil, err
+	}
+	return json.Marshal(id)
+}
+
+// Serve connections until the engine stops the server.
+func (r *SocketServerClient) Serve(ctx context.Context, listener *SocketListener) error {
+	assertNotNil("listener", listener)
+	if r.serve != nil {
+		return nil
+	}
+	q := r.query.Select("serve")
+	q = q.Arg("listener", listener)
+
+	return q.Execute(ctx)
+}
+
 // An object that can be force-evaluated.
 //
 // Calling sync ensures that the object's entire dependency DAG has been evaluated, returning the object's ID once complete.

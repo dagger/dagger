@@ -272,6 +272,103 @@ impl Node for NodeClient {
         async move { query.execute(graphql_client).await }
     }
 }
+/// An object whose serve function accepts connections for the lifetime of a socket.
+pub trait SocketServer {
+    fn id(&self) -> impl core::future::Future<Output = Result<Id, DaggerError>> + Send;
+    /// Serve connections until the engine stops the server.
+    fn serve(
+        &self,
+        listener: impl IntoID<Id>,
+    ) -> impl core::future::Future<Output = Result<Void, DaggerError>> + Send;
+    /// Return a socket that starts this object's serve function on demand.
+    fn as_socket(&self) -> Socket;
+}
+#[derive(Clone)]
+pub struct SocketServerClient {
+    pub proc: Option<Arc<DaggerSessionProc>>,
+    pub selection: Selection,
+    pub graphql_client: DynGraphQLClient,
+}
+impl IntoID<Id> for SocketServerClient {
+    fn into_id(
+        self,
+    ) -> std::pin::Pin<Box<dyn core::future::Future<Output = Result<Id, DaggerError>> + Send>> {
+        Box::pin(async move { self.id().await })
+    }
+}
+impl SocketServerClient {
+    pub async fn id(&self) -> Result<Id, DaggerError> {
+        let query = self.selection.select("id");
+        query.execute(self.graphql_client.clone()).await
+    }
+    /// Serve connections until the engine stops the server.
+    pub async fn serve(&self, listener: impl IntoID<Id>) -> Result<Void, DaggerError> {
+        let mut query = self.selection.select("serve");
+        query = query.arg_lazy(
+            "listener",
+            Box::new(move || {
+                let listener = listener.clone();
+                Box::pin(async move { listener.into_id().await.unwrap().quote() })
+            }),
+        );
+        query.execute(self.graphql_client.clone()).await
+    }
+    /// Return a socket that starts this object's serve function on demand.
+    pub fn as_socket(&self) -> Socket {
+        let query = self.selection.select("asSocket");
+        Socket {
+            proc: self.proc.clone(),
+            selection: query,
+            graphql_client: self.graphql_client.clone(),
+        }
+    }
+}
+impl Loadable for SocketServerClient {
+    fn graphql_type() -> &'static str {
+        "SocketServer"
+    }
+    fn from_query(
+        proc: Option<Arc<DaggerSessionProc>>,
+        selection: Selection,
+        graphql_client: DynGraphQLClient,
+    ) -> Self {
+        Self {
+            proc,
+            selection,
+            graphql_client,
+        }
+    }
+}
+impl SocketServer for SocketServerClient {
+    fn id(&self) -> impl core::future::Future<Output = Result<Id, DaggerError>> + Send {
+        let query = self.selection.select("id");
+        let graphql_client = self.graphql_client.clone();
+        async move { query.execute(graphql_client).await }
+    }
+    fn serve(
+        &self,
+        listener: impl IntoID<Id>,
+    ) -> impl core::future::Future<Output = Result<Void, DaggerError>> + Send {
+        let mut query = self.selection.select("serve");
+        query = query.arg_lazy(
+            "listener",
+            Box::new(move || {
+                let listener = listener.clone();
+                Box::pin(async move { listener.into_id().await.unwrap().quote() })
+            }),
+        );
+        let graphql_client = self.graphql_client.clone();
+        async move { query.execute(graphql_client).await }
+    }
+    fn as_socket(&self) -> Socket {
+        let query = self.selection.select("asSocket");
+        Socket {
+            proc: self.proc.clone(),
+            selection: query,
+            graphql_client: self.graphql_client.clone(),
+        }
+    }
+}
 /// An object that can be force-evaluated.
 /// Calling sync ensures that the object's entire dependency DAG has been evaluated, returning the object's ID once complete.
 pub trait Syncer {

@@ -7411,6 +7411,19 @@ type SocketListener implements Node {
   socket: Socket!
 }
 
+"""
+An object whose serve function accepts connections for the lifetime of a socket.
+"""
+interface SocketServer implements Node {
+  id: ID!
+
+  """Serve connections until the engine stops the server."""
+  serve(listener: ID! @expectedType(name: "SocketListener")): Void
+
+  """Return a socket that starts this object's serve function on demand."""
+  asSocket: Socket!
+}
+
 """Source location information."""
 type SourceMap implements Node {
   """A unique identifier for this SourceMap."""

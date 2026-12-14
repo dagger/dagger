@@ -252,6 +252,7 @@
                 "reference/api/service-endpoint",
                 "reference/api/socket",
                 "reference/api/socket-listener",
+                "reference/api/socket-server",
                 "reference/api/source-map",
                 "reference/api/stat",
                 "reference/api/syncer",
