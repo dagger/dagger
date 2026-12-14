@@ -67,15 +67,21 @@ func volumeName(ident cachevolumedir.Identity, platform string) protocol.VolumeN
 	}
 }
 
-// sessionEnded starts the saves of the volumes the session mounted writable,
-// unless a service mounted them. A session without a claim saves nothing: no
-// later run asks for what it used. It does not wait for the saves, and it
-// counts them in the exports before it returns, so a caller that tells the
-// ledger of the session's end afterwards leaves no moment when the engine looks
-// settled with a save still to start.
+// sessionEnded starts saves for volumes the session mounted for writing,
+// except volumes a service mounted for writing. A session without a claim
+// starts saves only for volumes with pending claims from earlier sessions.
+// It counts the saves as exports before the caller can report the end of the
+// session to the ledger. The saves run in the background.
 func (v *volumeSaver) sessionEnded(sessionID, claim string) {
 	used := v.store.TakeUsed(sessionID)
-	if claim == "" || len(used) == 0 {
+	if claim == "" {
+		v.mu.Lock()
+		used = slices.DeleteFunc(used, func(ident cachevolumedir.Identity) bool {
+			return len(v.claims[ident.ID()]) == 0
+		})
+		v.mu.Unlock()
+	}
+	if len(used) == 0 {
 		return
 	}
 	// The volumes' copies share the engine's processors, and their reads share its
@@ -130,7 +136,9 @@ func (v *volumeSaver) start(ident cachevolumedir.Identity, claim string, share s
 		a.exports.end()
 		return
 	}
-	v.addClaim(ident.ID(), claim)
+	if claim != "" {
+		v.addClaim(ident.ID(), claim)
+	}
 	go func() {
 		defer a.exports.end()
 		defer release()

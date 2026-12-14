@@ -172,7 +172,7 @@ func TestVolumeSaverNamesAMergeableVolumeSo(t *testing.T) {
 	require.Equal(t, unmarked, volumeIdentity(names[false]))
 }
 
-// A session that mounted nothing for writing, or has no claim, saves nothing.
+// A save requires a writable mount and a new or pending claim.
 func TestVolumeSaverSavesNothingForASessionWithoutAClaimOrVolumes(t *testing.T) {
 	t.Parallel()
 	e := newSaverEnv(t)
@@ -243,6 +243,28 @@ func TestVolumeSaverLeavesABusyVolumeToTheLastSession(t *testing.T) {
 	require.Equal(t, []string{"claim-1", "claim-2"}, save.Claims)
 	save.Done(nil)
 	e.idle(t)
+}
+
+func TestVolumeSaverRetriesWhenTheLastSessionHasNoClaim(t *testing.T) {
+	t.Parallel()
+	e := newSaverEnv(t)
+	ident := cachevolumedir.Identity{Key: "go-build"}
+	e.mount(t, "claimed", ident, manyFiles("a", 3))
+	step, err := e.store.Acquire(t.Context(), ident, true, nil)
+	require.NoError(t, err)
+	defer step.Release()
+	e.store.NoteUse("unclaimed", ident, true, false)
+
+	e.saver.sessionEnded("claimed", "claim-1")
+	e.idle(t)
+
+	step.Release()
+	e.saver.sessionEnded("unclaimed", "")
+	require.Equal(t, 1, e.adapter.exports.count(), "the save is pending when the last session ends")
+	save := e.take(t)
+	save.Done(nil)
+	e.idle(t)
+	require.Equal(t, []string{"claim-1"}, save.Claims)
 }
 
 // A save that does not end well keeps nothing: the state stays as it was, and
