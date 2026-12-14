@@ -38,3 +38,12 @@ func (m *Builder) Note(ctx context.Context) (string, error) {
 	}
 	return rand.Text() + ":" + strings.TrimSpace(note), nil
 }
+
+// ServeSibling serves the module in a directory of this one on the client's
+// disk, and returns a value that changes whenever its body runs.
+func (m *Probe) ServeSibling(ctx context.Context) (string, error) {
+	if err := dag.QueryBuilder().Select("serveModule").Arg("address", "./sibling").Execute(ctx); err != nil {
+		return "", err
+	}
+	return rand.Text(), nil
+}

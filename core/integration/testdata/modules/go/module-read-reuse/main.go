@@ -108,14 +108,27 @@ func (m *Probe) ModulesOf(ctx context.Context, ws *dagger.Workspace) (string, er
 
 // serveSibling serves a module of the tree of this module to the client of the
 // function, as a module's own generated client does.
-func serveSibling(ctx context.Context) error {
-	return dag.QueryBuilder().Select("serveModule").Arg("address", "../unmarked").Execute(ctx)
+func serveSibling(ctx context.Context, name string) error {
+	return dag.QueryBuilder().Select("serveModule").Arg("address", "../"+name).Execute(ctx)
+}
+
+// callMarked serves the module of the tree whose entrypoint declares a
+// callDigest, and calls a function of it that reads nothing.
+func callMarked(ctx context.Context) (string, error) {
+	if err := serveSibling(ctx, "marked"); err != nil {
+		return "", err
+	}
+	var out string
+	if err := dag.QueryBuilder().Select("marked").Select("pure").Bind(&out).Execute(ctx); err != nil {
+		return "", err
+	}
+	return out, nil
 }
 
 // ServeThenRead serves a module, then reads a file of the workspace of its
 // session.
 func (m *Probe) ServeThenRead(ctx context.Context) (string, error) {
-	if err := serveSibling(ctx); err != nil {
+	if err := serveSibling(ctx, "aux"); err != nil {
 		return "", err
 	}
 	return m.Note(ctx)
@@ -128,7 +141,57 @@ func (m *Probe) ReadThenServe(ctx context.Context) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	return note, serveSibling(ctx)
+	return note, serveSibling(ctx, "aux")
+}
+
+// CallSibling serves a module of its own tree, and calls a function of it.
+func (m *Probe) CallSibling(ctx context.Context) (string, error) {
+	out, err := callMarked(ctx)
+	if err != nil {
+		return "", err
+	}
+	return rand.Text() + ":" + out, nil
+}
+
+// SiblingCheck is CallSibling as a check, which discards what the function of
+// the module returns.
+// +check
+func (m *Probe) SiblingCheck(ctx context.Context) error {
+	_, err := callMarked(ctx)
+	return err
+}
+
+// ViaHolder serves a module of its own tree, whose function serves another and
+// calls it.
+func (m *Probe) ViaHolder(ctx context.Context) (string, error) {
+	if err := serveSibling(ctx, "holder"); err != nil {
+		return "", err
+	}
+	var out string
+	if err := dag.QueryBuilder().Select("holder").Select("serveMarked").Bind(&out).Execute(ctx); err != nil {
+		return "", err
+	}
+	return rand.Text() + ":" + out, nil
+}
+
+// ServeAddress serves the module at an address, which the commit the function
+// is called at does not decide, and returns a value that changes whenever its
+// body runs.
+func (m *Probe) ServeAddress(ctx context.Context, address string) (string, error) {
+	if err := dag.QueryBuilder().Select("serveModule").Arg("address", address).Execute(ctx); err != nil {
+		return "", err
+	}
+	return rand.Text(), nil
+}
+
+// ServeAddressThenDepNote serves the module at an address, which the commit the
+// function is called at does not decide, and then calls a function of the
+// module this one depends on that reads a file of the workspace.
+func (m *Probe) ServeAddressThenDepNote(ctx context.Context, address string) (string, error) {
+	if err := dag.QueryBuilder().Select("serveModule").Arg("address", address).Execute(ctx); err != nil {
+		return "", err
+	}
+	return dag.Dep().Note(ctx)
 }
 
 // Nested is the result of a function of a module this module depends on.
