@@ -1089,7 +1089,12 @@ func (creds implicitGitCredentials) repository(ctx context.Context) (inst dagql.
 // argument, so that it shows in the DAG.
 func (creds implicitGitCredentials) repositoryWithSecret(ctx context.Context, secretName string) (inst dagql.ObjectResult[*core.GitRepository], _ error) {
 	var authToken dagql.ObjectResult[*core.Secret]
-	if err := creds.srv.Select(creds.authCtx, creds.srv.Root(), &authToken,
+	// The client that gave the credentials is never a module, so the secret is
+	// made in the namespace of a client that is not one, as that client's own
+	// setSecret is. Without the mark, a module's call that asked for the
+	// repository would give it the module's namespace, which holds the commit
+	// the module was loaded at, since authCtx replaces only the metadata.
+	if err := creds.srv.Select(core.ContextWithNonModuleClientResource(creds.authCtx), creds.srv.Root(), &authToken,
 		dagql.Selector{
 			Field: "setSecret",
 			Args: []dagql.NamedInput{
