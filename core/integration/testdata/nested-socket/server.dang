@@ -1,0 +1,35 @@
+type Entrypoint implements ModuleEntrypoint {
+  pub types(workspace: Workspace!): [TypeDef!]! {
+    [
+      typeDef.withObject("Tiny")
+        .withConstructor(function("", typeDef.withObject("Tiny")))
+        .withFunction(function("Web", typeDef.withObject("WebServer"))),
+      typeDef.withObject("WebServer")
+        .withFunction(function("Serve", typeDef.withKind(TypeDefKind.VOID_KIND).withOptional(true))
+          .withArg("listener", typeDef.withObject("SocketListener")))
+    ]
+  }
+
+  pub call(
+    workspace: Workspace!,
+    receiverType: String!,
+    receiverValue: JSON,
+    fnName: String!,
+    fnArgs: JSON!,
+  ): JSON! {
+    if (fnName == "") {
+      "{}" :: JSON!
+    } else if (fnName == "Web") {
+      "{\"name\":\"web\"}" :: JSON!
+    } else {
+      let server = JSON.decode(receiverValue :: JSON!) :: {{name: String!}}
+      let binary = currentModule.contextDirectory.directory(currentModule.sourceSubpath).file("dispatch")
+      let result = container.from("alpine")
+        .withFile("/dispatch", binary, permissions: 755)
+        .withEnvVariable("DAGGER_CLIENT_VERSION", "v1.0.0-beta.33")
+        .withExec(["/dispatch", fnName, server.name], stdin: JSON.encode(fnArgs))
+        .stdout
+      result :: JSON!
+    }
+  }
+}

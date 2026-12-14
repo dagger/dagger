@@ -85,3 +85,43 @@ Closing the local server ends the registration stream. The engine releases
 the route before it returns the final status. Cancellation or process exit
 also ends the registration. The owner can then register the same ID again
 in the same session. A live listener requires a running SDK process.
+
+## Serve from a module
+
+A module function can return a server object and exit. The engine adds
+`asSocket` to a module object that implements the `SocketServer` method
+`serve(listener: SocketListener!): Void`. This also works on a secondary
+object such as `WebServer`.
+
+```go
+func (m *Example) Web() *WebServer {
+    return &WebServer{Message: "hello"}
+}
+
+type WebServer struct {
+    Message string
+}
+
+func (s *WebServer) Serve(ctx context.Context, listener *core.SocketListener) error {
+    ln, err := socket.Listen(ctx, listener)
+    if err != nil {
+        return err
+    }
+    defer ln.Close()
+    return http.Serve(ln, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+        io.WriteString(w, s.Message)
+    }))
+}
+```
+
+A caller with a generated module client can use the socket in a service.
+
+```go
+sock := dag.Example().Web().AsSocket()
+svc := dag.Service().WithEndpoint("web", sock.AsServiceEndpoint().WithTCPPort(80))
+```
+
+`asSocket` saves the object. A service start or a direct connection starts
+a separate call to `Serve` with a fresh listener. The engine waits for
+registration. All connections to the running server share this call.
+The service manager cancels it when the last user releases the server.

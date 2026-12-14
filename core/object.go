@@ -1423,6 +1423,14 @@ func (obj *ModuleObject) Install(ctx context.Context, dag *dagql.Server, opts ..
 		fields = append(fields, stateField)
 	}
 
+	if field, ok := obj.socketServerField(); ok {
+		for _, existing := range fields {
+			if existing.Spec.Name == "asSocket" {
+				return fmt.Errorf("%s.asSocket conflicts with the socket server field", obj.TypeDef.Name)
+			}
+		}
+		class.Install(field)
+	}
 	class.Install(fields...)
 	dag.InstallObject(class, installDirectives...)
 

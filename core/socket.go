@@ -30,6 +30,7 @@ import (
 type SocketKind string
 
 const (
+	SocketKindModule     SocketKind = "module"
 	SocketKindNative     SocketKind = "native"
 	SocketKindSSHHandle  SocketKind = "ssh_handle"
 	SocketKindUnixOpaque SocketKind = "unix_opaque"
@@ -48,6 +49,7 @@ type Socket struct {
 	// Native is present only in the session binding. A persisted handle
 	// cannot reconnect to a process in another session.
 	Native         *sockets.Binding
+	Server         dagql.ObjectResult[*ModuleObject]
 	Kind           SocketKind
 	Handle         dagql.SessionResourceHandle
 	URLVal         string
@@ -95,6 +97,7 @@ type persistedSocketPayload struct {
 	PortForward PortForward                 `json:"portForward,omitempty"`
 
 	ServiceResultID uint64 `json:"serviceResultID,omitempty"`
+	ServerResultID  uint64 `json:"serverResultID,omitempty"`
 	OwnerResultID   uint64 `json:"ownerResultID,omitempty"`
 	Port            int    `json:"port,omitempty"`
 	Path            string `json:"path,omitempty"`
@@ -116,6 +119,13 @@ func encodeSocketPayload(enc *dagql.PersistEncodeContext, socket *Socket) (persi
 	payload := persistedSocketPayload{}
 	if socket != nil {
 		payload.Kind = socket.Kind
+		if socket.Server.Self() != nil {
+			var err error
+			payload.ServerResultID, err = encodePersistedObjectRef(enc, socket.Server, "socket server")
+			if err != nil {
+				return persistedSocketPayload{}, err
+			}
+		}
 		payload.Handle = socket.Handle
 		if socket.Kind == SocketKindHostIP {
 			payload.PortForward = socket.PortForwardVal
@@ -153,6 +163,10 @@ func (*Socket) DecodePersistedObject(ctx context.Context, dec *dagql.PersistDeco
 }
 
 func decodeSocketPayload(ctx context.Context, dec *dagql.PersistDecodeContext, persisted persistedSocketPayload) (*Socket, error) {
+	server, err := loadPersistedObjectResultByResultID[*ModuleObject](ctx, dec, persisted.ServerResultID, "socket server")
+	if err != nil {
+		return nil, err
+	}
 	svc, err := loadPersistedObjectResultByResultID[*Service](ctx, dec, persisted.ServiceResultID, "socket service")
 	if err != nil {
 		return nil, err
@@ -163,6 +177,7 @@ func decodeSocketPayload(ctx context.Context, dec *dagql.PersistDecodeContext, p
 	}
 	return &Socket{
 		Owner:          owner,
+		Server:         server,
 		Kind:           persisted.Kind,
 		Handle:         persisted.Handle,
 		PortForwardVal: persisted.PortForward,
@@ -183,6 +198,14 @@ func (socket *Socket) AttachDependencyResults(
 		return nil, nil
 	}
 	var deps []dagql.AnyResult
+	if socket.Server.Self() != nil {
+		server, err := attach(socket.Server)
+		if err != nil {
+			return nil, fmt.Errorf("attach socket server: %w", err)
+		}
+		socket.Server = server.(dagql.ObjectResult[*ModuleObject])
+		deps = append(deps, server)
+	}
 	for _, ref := range []*dagql.ObjectResult[*Service]{&socket.Service, &socket.Owner} {
 		if ref.Self() == nil {
 			continue
@@ -411,7 +434,7 @@ func (socket *Socket) MountSSHAgent(ctx context.Context) (string, func() error, 
 				cancel(nil)
 			}
 		}()
-		if socket.Kind == SocketKindNative || socket.Service.Self() != nil || socket.Owner.Self() != nil {
+		if socket.Kind == SocketKindModule || socket.Kind == SocketKindNative || socket.Service.Self() != nil || socket.Owner.Self() != nil {
 			return ServeSocket(egCtx, l, socket)
 		}
 		for {

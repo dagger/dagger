@@ -85,6 +85,8 @@ type startingService struct {
 
 // RunningService represents a service that is actively running.
 type RunningService struct {
+	moduleSocket *Socket
+
 	// Key is the unique identifier for the service.
 	Key ServiceKey
 

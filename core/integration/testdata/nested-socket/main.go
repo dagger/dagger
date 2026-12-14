@@ -6,12 +6,15 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net/http"
 	"os"
+	"sync/atomic"
 	"time"
 
 	"dagger.io/dagger"
 	"dagger.io/dagger/core"
 	"dagger.io/dagger/core/socket"
+	"github.com/Khan/genqlient/graphql"
 )
 
 func main() {
@@ -19,6 +22,12 @@ func main() {
 	defer cancel()
 	target := core.NewSocketListener()
 	if len(os.Args) > 1 {
+		if os.Args[1] == "client" {
+			if err := client(ctx); err != nil {
+				log.Fatal(err)
+			}
+			return
+		}
 		if os.Args[1] == "" {
 			id, err := target.ID(ctx)
 			if err != nil {
@@ -30,12 +39,12 @@ func main() {
 			return
 		}
 		// The entrypoint passes the JSON scalar as a string of JSON text.
-		var receiver string
-		if err := json.NewDecoder(os.Stdin).Decode(&receiver); err != nil {
+		var payload string
+		if err := json.NewDecoder(os.Stdin).Decode(&payload); err != nil {
 			log.Fatal(err)
 		}
 		var obj struct{ Listener core.ID }
-		if err := json.Unmarshal([]byte(receiver), &obj); err != nil {
+		if err := json.Unmarshal([]byte(payload), &obj); err != nil {
 			log.Fatal(err)
 		}
 		c, err := dagger.Default(ctx)
@@ -49,6 +58,14 @@ func main() {
 		log.Fatal(err)
 	}
 	defer ln.Close()
+	if len(os.Args) > 2 {
+		// One counter per invocation. Each wget opens a new connection.
+		var count atomic.Int32
+		server := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			fmt.Fprintf(w, "%s%d", os.Args[2], count.Add(1))
+		}), ReadHeaderTimeout: 10 * time.Second}
+		log.Fatal(server.Serve(ln))
+	}
 	go func() {
 		c, err := ln.Accept()
 		if err != nil {
@@ -73,4 +90,31 @@ func main() {
 	} else {
 		fmt.Print(string(data))
 	}
+}
+
+func client(ctx context.Context) error {
+	c, err := dagger.Default(ctx)
+	if err != nil {
+		return err
+	}
+	var result struct {
+		Tiny struct {
+			Web struct{ AsSocket struct{ ID core.ID } }
+		}
+	}
+	err = dagger.ModuleGraphQLClient(c, "/tiny", "").MakeRequest(ctx,
+		&graphql.Request{Query: `{tiny{web{... on SocketServer{asSocket{id}}}}}`}, &graphql.Response{Data: &result})
+	if err != nil {
+		return err
+	}
+	q := core.NewQuery(c)
+	sock := core.Loaded[*core.Socket](q, result.Tiny.Web.AsSocket.ID)
+	app := q.Service().WithEndpoint("web", sock.AsServiceEndpoint().WithTCPPort(8000))
+	out, err := q.Container().From("alpine").WithServiceBinding("app", app).
+		WithExec([]string{"sh", "-ec", "wget -qO- http://app:8000; wget -qO- http://app:8000"}).Stdout(ctx)
+	if err != nil {
+		return err
+	}
+	fmt.Print(out)
+	return nil
 }

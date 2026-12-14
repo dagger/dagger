@@ -33,6 +33,10 @@ func socketOwner(ctx context.Context, md *engine.ClientMetadata) (string, error)
 	if m.Self() == nil {
 		return "client:" + md.ClientID, nil
 	}
+	return moduleSocketOwner(ctx, m)
+}
+
+func moduleSocketOwner(ctx context.Context, m dagql.ObjectResult[*Module]) (string, error) {
 	scoped, err := ImplementationScopedModule(ctx, m)
 	if err != nil {
 		return "", err
@@ -79,12 +83,16 @@ func NewSocketListener(ctx context.Context) (*SocketListener, error) {
 	if err != nil {
 		return nil, err
 	}
-	owner, err := socketOwner(ctx, md)
-	if err != nil {
-		return nil, err
+	binding, _ := ctx.Value(moduleSocketBindingKey{}).(*sockets.Binding)
+	if binding == nil {
+		owner, err := socketOwner(ctx, md)
+		if err != nil {
+			return nil, err
+		}
+		binding = sockets.NewBinding(owner)
 	}
 	handle := dagql.SessionResourceHandle(hashutil.HashStrings("native-socket", rand.Text()))
-	concrete := &Socket{Kind: SocketKindNative, Native: sockets.NewBinding(owner)}
+	concrete := &Socket{Kind: SocketKindNative, Native: binding}
 	if err := cache.BindSessionResource(ctx, md.SessionID, md.ClientID, handle, concrete); err != nil {
 		return nil, err
 	}

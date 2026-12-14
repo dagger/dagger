@@ -17,6 +17,7 @@ type Binding struct {
 	owner  string
 	mu     sync.Mutex
 	active *route
+	ready  chan struct{}
 }
 
 type route struct {
@@ -24,7 +25,10 @@ type route struct {
 	listenerID, serverID string
 }
 
-func NewBinding(owner string) *Binding { return &Binding{owner: owner} }
+func NewBinding(owner string) *Binding { return &Binding{owner: owner, ready: make(chan struct{})} }
+
+// Ready closes on the first successful registration.
+func (b *Binding) Ready() <-chan struct{} { return b.ready }
 
 // Register atomically claims the socket and returns a release function
 // scoped to this registration. A socket ID only permits dialing.
@@ -39,6 +43,11 @@ func (b *Binding) Register(owner string, cc *grpc.ClientConn, listenerID, server
 	}
 	r := &route{cc, listenerID, serverID}
 	b.active = r
+	select {
+	case <-b.ready:
+	default:
+		close(b.ready)
+	}
 	return func() {
 		b.mu.Lock()
 		defer b.mu.Unlock()

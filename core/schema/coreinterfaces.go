@@ -1,6 +1,9 @@
 package schema
 
-import "github.com/dagger/dagger/dagql"
+import (
+	"github.com/dagger/dagger/core"
+	"github.com/dagger/dagger/dagql"
+)
 
 // installCoreInterfaces registers Dagger-specific interfaces. Like all dagql
 // interfaces, these are matched structurally: any object whose fields line up
@@ -47,4 +50,16 @@ func installCoreInterfaces(srv *dagql.Server) {
 		},
 	})
 	srv.InstallInterface(exportable)
+
+	socketServer := dagql.NewInterface("SocketServer", "An object whose serve function accepts connections for the lifetime of a socket.").View(serviceEndpointsView)
+	socketServer.AddField(dagql.InterfaceFieldSpec{FieldSpec: dagql.FieldSpec{Name: "id", Type: dagql.AnyID{}}})
+	socketServer.AddField(dagql.InterfaceFieldSpec{FieldSpec: dagql.FieldSpec{
+		Name: "serve", Description: "Serve connections until the engine stops the server.",
+		Type: dagql.DynamicNullable{Elem: core.Void{}},
+		Args: dagql.NewInputSpecs(dagql.InputSpec{Name: "listener", Type: dagql.ID[*core.SocketListener]{}}),
+	}})
+	socketServer.AddField(dagql.InterfaceFieldSpec{FieldSpec: dagql.FieldSpec{
+		Name: "asSocket", Description: "Return a socket that starts this object's serve function on demand.", Type: &core.Socket{},
+	}})
+	srv.InstallInterface(socketServer)
 }

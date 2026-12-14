@@ -129,9 +129,7 @@ func (ServiceSuite) TestSocketListenNested(ctx context.Context, t *testctx.T) {
 	require.Equal(t, "nested", out)
 }
 
-// The constructor and method run in separate processes. The only state
-// passed between them is the listener ID in the module object.
-func (ServiceSuite) TestSocketListenAcrossModuleCalls(ctx context.Context, t *testctx.T) {
+func socketTestModule(ctx context.Context, t *testctx.T, entrypoint string) *core.Container {
 	c := connect(ctx, t)
 	q := core.NewQuery(c)
 	repo, err := filepath.Abs("../..")
@@ -145,13 +143,26 @@ func (ServiceSuite) TestSocketListenAcrossModuleCalls(ctx context.Context, t *te
 		WithExec([]string{"go", "build", "-o", "/dispatch", "./core/integration/testdata/nested-socket/"}).File("/dispatch")
 	// Dang entrypoints select their API version in dang.toml. The default
 	// predates SocketListener.
-	out, err := goGitBase(t, c).
+	return goGitBase(t, c).
 		WithNewFile("dagger.toml", "[modules.tiny]\nsource = \"tiny\"\n").
 		WithNewFile("tiny/dagger-module.toml", "name = \"tiny\"\n[entrypoint]\nkind = \"dang\"\nsource = \"entrypoint\"\n").
 		WithNewFile("tiny/entrypoint/dang.toml", "[imports.Dagger]\ndagger = \"v1.0.0-beta.33\"\n").
 		WithFile("tiny/dispatch", binary).
-		WithFile("tiny/entrypoint/main.dang", code.File("core/integration/testdata/nested-socket/main.dang")).
+		WithFile("tiny/entrypoint/main.dang", code.File("core/integration/testdata/nested-socket/"+entrypoint))
+}
+
+// The constructor and method run in separate processes. The only state
+// passed between them is the listener ID in the module object.
+func (ServiceSuite) TestSocketListenAcrossModuleCalls(ctx context.Context, t *testctx.T) {
+	out, err := socketTestModule(ctx, t, "main.dang").
 		With(daggerCallAt("tiny", "serve")).Stdout(ctx)
 	require.NoError(t, err)
 	require.Equal(t, "nested", strings.TrimSpace(out))
+}
+
+func (ServiceSuite) TestSocketServer(ctx context.Context, t *testctx.T) {
+	out, err := socketTestModule(ctx, t, "server.dang").
+		WithExec([]string{"dagger", "api", "with-session", "./tiny/dispatch", "client"}).Stdout(ctx)
+	require.NoError(t, err)
+	require.Equal(t, "web1web2", strings.TrimSpace(out))
 }

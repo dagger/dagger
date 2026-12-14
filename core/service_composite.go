@@ -46,7 +46,7 @@ func placeEndpoints(ctx context.Context, svc *Service) (*endpointPlacement, erro
 	for _, ep := range svc.Endpoints {
 		backend, ok := ep.Endpoint.ContainerService()
 		if !ok {
-			if ep.Endpoint.EffectiveTCPPort() != nil {
+			if ep.Endpoint.Socket.Kind == SocketKindModule || ep.Endpoint.EffectiveTCPPort() != nil {
 				isDirect = false
 			}
 			continue
@@ -204,7 +204,7 @@ func (placement *endpointPlacement) validate(eps []NamedEndpoint) error {
 	return nil
 }
 
-// startEndpointBackends starts each container once. On failure, release
+// startEndpointBackends starts each container and module server once. On failure, release
 // every reference acquired before the failed start.
 func (ss *Services) startEndpointBackends(ctx context.Context, eps []NamedEndpoint) (_ []*RunningService, rerr error) {
 	var backends []*RunningService
@@ -217,6 +217,23 @@ func (ss *Services) startEndpointBackends(ctx context.Context, eps []NamedEndpoi
 	}()
 	started := map[digest.Digest]bool{}
 	for _, ep := range eps {
+		if sock := ep.Endpoint.Socket; sock.Kind == SocketKindModule {
+			server := moduleSocketServer{sock.Server}
+			key, err := server.key(ctx)
+			if err != nil {
+				return nil, err
+			}
+			if started[key] {
+				continue
+			}
+			b, err := ss.Start(ctx, key, server, false)
+			if err != nil {
+				return nil, fmt.Errorf("start endpoint %q: %w", ep.Name, err)
+			}
+			started[key] = true
+			backends = append(backends, b)
+			continue
+		}
 		backend, ok := ep.Endpoint.ContainerService()
 		if !ok {
 			continue
@@ -239,7 +256,7 @@ func (ss *Services) startEndpointBackends(ctx context.Context, eps []NamedEndpoi
 	return backends, nil
 }
 
-// A service or tunnel ends when any of its containers exits.
+// A service or tunnel ends when any of its backends exits.
 func watchEndpointBackends(svcCtx context.Context, stop context.CancelCauseFunc, backends []*RunningService) {
 	for _, b := range backends {
 		if b.Wait == nil {

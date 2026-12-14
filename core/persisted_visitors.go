@@ -512,6 +512,9 @@ var persistedServiceVisitor = persistedStructVisitor("", func(p *persistedServic
 })
 
 func (w *persistedRefWalker) socket(p *persistedSocketPayload) error {
+	if err := w.child("serverResultID", &p.ServerResultID); err != nil {
+		return err
+	}
 	if err := w.child("serviceResultID", &p.ServiceResultID); err != nil {
 		return err
 	}
