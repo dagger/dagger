@@ -150,11 +150,16 @@ type ReadPlanCall struct {
 
 	// Server is the server of the module the call runs at its commit, which
 	// the steps of a plan are made again on, when a call at this commit is
-	// answered by the record of another (serveFromReads). A call with none is
+	// answered by the record of another (serveFromReads). It is asked for
+	// each step, with the context of the plan being made again (Context),
+	// because a step that changes what the client is served (ClientEffect)
+	// changes the schema the steps after it are made on. A call with none is
 	// recorded but not answered.
-	Server *Server
+	Server func(context.Context) (*Server, error)
 	// Context, when set, is ctx for the steps made again, as the module of
-	// the call at this commit sees it as it runs.
+	// the call at this commit sees it as it runs. It is applied for each plan
+	// that is made again, so that what a plan's steps change is not what the
+	// next plan starts from.
 	Context func(context.Context) context.Context
 }
 
@@ -231,7 +236,12 @@ func WithoutReadState(ctx context.Context) context.Context {
 // readMarks are what the work of a call read of the commit its caller runs
 // at that no step of a plan expresses. They are set atomically, by work that
 // may hold the graph lock for reading.
-type readMarks struct{ bits atomic.Uint32 }
+type readMarks struct {
+	bits atomic.Uint32
+	// noted is the answer the resolver of a ClientEffect call reported
+	// (NoteReadAnswer).
+	noted atomic.Pointer[string]
+}
 
 const (
 	// readMarkAmbientRevision is set by a read of the commit the caller runs
@@ -270,6 +280,25 @@ func (m *readMarks) add(bits uint32) {
 	m.bits.Or(bits)
 }
 
+// noteAnswer keeps the answer a resolver reported. An empty answer is none.
+func (m *readMarks) noteAnswer(answer string) {
+	if m == nil || answer == "" {
+		return
+	}
+	m.noted.Store(&answer)
+}
+
+// answer is what the resolver reported, or "" when it reported none.
+func (m *readMarks) answer() string {
+	if m == nil {
+		return ""
+	}
+	if answer := m.noted.Load(); answer != nil {
+		return *answer
+	}
+	return ""
+}
+
 // MarkAmbientRevision notes that the work under ctx read the commit the
 // function above it runs at, from outside the call's inputs, as a resolver
 // does that reads where the module is served from. The function has no
@@ -289,6 +318,23 @@ func MarkAmbientRevision(ctx context.Context) {
 // resolve to a value that is no commit.
 func MarkUncheckableRead(ctx context.Context) {
 	readStateFrom(ctx).marks.add(readMarkUncheckable)
+}
+
+// NoteReadAnswer reports what the call of a ClientEffect field did, as the
+// string a plan compares: a call at another commit is answered by the plan only
+// where the replayed call reports the same. It is for the resolver of such a
+// field, and does nothing where no function records the call or no plan is
+// made again (WantsReadAnswer).
+func NoteReadAnswer(ctx context.Context, answer string) {
+	readStateFrom(ctx).marks.noteAnswer(answer)
+}
+
+// WantsReadAnswer is whether the answer a resolver would report
+// (NoteReadAnswer) is used: a function records the call, or a plan is made
+// again with it. A resolver that must work to tell what it did skips that work
+// when nothing wants it.
+func WantsReadAnswer(ctx context.Context) bool {
+	return readStateFrom(ctx).marks != nil
 }
 
 // planningReadMarks is ctx for the planning of a call (its hooks and
@@ -315,10 +361,19 @@ func planningReadMarks(ctx context.Context) (context.Context, *readMarks) {
 // own, those of its request. The calls it makes are no steps of the function:
 // the collector, if the function has one, only decides what they leave of it
 // (readState.pinOnly).
+//
+// A ClientEffect call that the function makes itself is a step, and what its
+// resolver reads is what the step covers, so the collector is left behind:
+// the calls the resolver makes take no part in the function's plan, and none of
+// them pins it as a call of an uncached resolver does. What they read of the
+// commit reaches the marks of the call, as it does for planning.
 func uncachedReadContext(ctx context.Context, req *CallRequest) context.Context {
 	if st := readStateFrom(ctx); st.collector != nil {
 		if req.readMarks == nil {
 			req.readMarks = &readMarks{}
+		}
+		if req.ReadMetadata.ClientEffect && !st.pinOnly {
+			return withReadState(ctx, readState{marks: req.readMarks})
 		}
 		return withReadState(ctx, readState{collector: st.collector, pinOnly: true, marks: req.readMarks})
 	}
@@ -366,7 +421,7 @@ func (c *Cache) passMarksUp(ctx context.Context, caller *readMarks, req *CallReq
 		}
 	}
 	meta := req.ReadMetadata
-	if meta.PinCaller || meta.AmbientHandle || (meta.PlanHook != nil && !readStateFrom(ctx).replaying) {
+	if meta.PinCaller || meta.AmbientHandle || meta.ClientEffect || (meta.PlanHook != nil && !readStateFrom(ctx).replaying) {
 		bits |= readMarkAmbientRevision
 	}
 	caller.add(bits)
@@ -384,6 +439,10 @@ type recordedReadStep struct {
 	// can fail at the commit the plan is made again for, and the call that
 	// is answered from the plan must not be.
 	module bool
+	// effect is whether the step changes what the function's client is served
+	// (ReadMetadata.ClientEffect), which a plan makes again before the steps
+	// that take no result of another (finish).
+	effect bool
 	// result is the result the call returned, if it has an entry, and answer
 	// the digest of the class a frontier step must return.
 	result sharedResultID
@@ -1153,7 +1212,9 @@ func namesRecipe(req *CallRequest, res AnyResult) bool {
 // call is made by a resolver that is not cached, and is no step: it is only
 // decided whether it leaves the function a record.
 //
-// A call is a step of one of three kinds. A call that runs a module function
+// A call is a step of one of four kinds. A call of a field that changes what the
+// client is served (ReadMetadata.ClientEffect) is a step with the answer its
+// resolver reported. A call that runs a module function
 // or takes a result that carries the commit is a handle derivation, when its
 // field declares it, or a frontier read, with an answer. Another call that
 // takes a result that has a place in the plan, such as one a frontier read
@@ -1168,6 +1229,7 @@ func (c *Cache) recordRead(ctx context.Context, rc *ReadCollector, req *CallRequ
 		return
 	}
 	module := req.ReadMetadata.PlanHook != nil
+	effect := req.ReadMetadata.ClientEffect
 	var shared *sharedResult
 	if res != nil {
 		shared = res.cacheSharedResult()
@@ -1193,7 +1255,7 @@ func (c *Cache) recordRead(ctx context.Context, rc *ReadCollector, req *CallRequ
 	// derived from it: the plan makes the call again at the other commit, and
 	// checks nothing of what it returns.
 	static := direct && meta.StaticImplementationField && !module && takesTainted
-	readsCommit := !identity && (module || meta.AmbientHandle || (takesTainted && !static))
+	readsCommit := !identity && (module || effect || meta.AmbientHandle || (takesTainted && !static))
 	derives := !identity && !readsCommit && !pinOnly && rc.takesPlanLocked(req)
 	kept := readsCommit || derives
 	var (
@@ -1206,7 +1268,7 @@ func (c *Cache) recordRead(ctx context.Context, rc *ReadCollector, req *CallRequ
 	rc.mu.Unlock()
 	// The commit a call that is not a module function's is made again at comes
 	// from a result it takes by a place, and a derivation takes one.
-	expressible := facts.expressible && (module || meta.AmbientHandle || (derives && facts.placed) || (!derives && facts.tainted))
+	expressible := facts.expressible && (module || effect || meta.AmbientHandle || (derives && facts.placed) || (!derives && facts.tainted))
 
 	sessionBound := req.ResultCall.SessionBound()
 	marks := req.readMarks.load() | req.resolverReadMarks
@@ -1237,7 +1299,7 @@ func (c *Cache) recordRead(ctx context.Context, rc *ReadCollector, req *CallRequ
 		// other value is a literal there.
 		rc.reach(shared)
 		return
-	case req.DoNotCache || (sessionBound && (module || !meta.AmbientHandle)):
+	case (req.DoNotCache && !effect) || (sessionBound && (module || !(meta.AmbientHandle || effect))):
 		// A handle to the commit that is keyed to its session still is a step:
 		// a plan makes the call again at the other commit, in the session it
 		// is called in. A module function is not made again by a plan, but
@@ -1252,7 +1314,7 @@ func (c *Cache) recordRead(ctx context.Context, rc *ReadCollector, req *CallRequ
 		code, reason = ReadUnrecordedStepNotExpressible, "a call takes the commit where its step cannot say so: inside a list or an object, or by an input of its hooks"
 	case facts.sensitive:
 		code, reason = ReadUnrecordedSensitiveArgument, "an argument is sensitive, which a plan cannot keep"
-	case res != nil && !hasEntry:
+	case res != nil && !hasEntry && !effect:
 		code, reason = ReadUnrecordedNoEntry, "a call that takes the commit returned a result with no entry"
 	}
 	if reason != "" {
@@ -1296,7 +1358,16 @@ func (c *Cache) recordRead(ctx context.Context, rc *ReadCollector, req *CallRequ
 
 	handle := !derives && hasEntry && (req.ReadMetadata.PassthroughHandle || req.ReadMetadata.AmbientHandle)
 	var answer string
-	if !handle && !derives {
+	switch {
+	case effect:
+		// What the call did is what its resolver says, and a call whose
+		// resolver said nothing has no answer a plan can compare.
+		if answer = req.readMarks.answer(); answer == "" {
+			rc.pin(ReadUnrecordedUnkeepableAnswer, "a call that changes what the client is served reported no answer", readCallName(req))
+			return
+		}
+		step.Frontier = true
+	case !handle && !derives:
 		if answer, err = c.readAnswer(ctx, res); err != nil {
 			rc.pin(ReadUnrecordedUnkeepableAnswer, fmt.Sprintf("the answer of a read cannot be kept: %v", err), readCallName(req))
 			return
@@ -1370,7 +1441,7 @@ func (c *Cache) recordRead(ctx context.Context, rc *ReadCollector, req *CallRequ
 	}
 	at := len(rc.steps)
 	rc.keys[stepKey] = at
-	rc.steps = append(rc.steps, recordedReadStep{step: step, base: base, module: module, result: result, answer: answer, class: class})
+	rc.steps = append(rc.steps, recordedReadStep{step: step, base: base, module: module, effect: effect, result: result, answer: answer, class: class})
 	switch {
 	case result == 0:
 	case handle:
@@ -1533,7 +1604,8 @@ func readStepRefs(step ReadStep) []uint16 {
 // not on the order the calls returned in, which a function that makes its
 // calls together does not keep: first the steps that take no result of a
 // step, then those that take only those, each depth by the digests of the
-// steps (canonical order), so that the same reads are one plan. unrecorded is
+// steps (canonical order), so that the same reads are one plan; a step that
+// changes what the client is served goes before them all. unrecorded is
 // why there is no record, or the zero value when there is one.
 func (rc *ReadCollector) finish(returned sharedResultID, ret ReadReturn) (steps []ReadStep, answers []string, _ ReadReturn, unrecorded readUnrecorded) {
 	rc.mu.Lock()
@@ -1598,8 +1670,18 @@ func (rc *ReadCollector) finish(returned sharedResultID, ret ReadReturn) (steps 
 		canonical[i] = h.DigestAndClose()
 		order = append(order, i)
 	}
+	// A step that changes what the client is served is made again before the
+	// steps that take no result of another, since the calls that follow it find
+	// what it served, whatever order they returned in. It takes no result of
+	// a step today, but one that did would keep its depth.
+	rank := func(i int) int {
+		if rc.steps[i].effect && depth[i] == 0 {
+			return -1
+		}
+		return depth[i]
+	}
 	slices.SortStableFunc(order, func(a, b int) int {
-		return cmp.Or(cmp.Compare(depth[a], depth[b]), cmp.Compare(canonical[a], canonical[b]))
+		return cmp.Or(cmp.Compare(rank(a), rank(b)), cmp.Compare(canonical[a], canonical[b]))
 	})
 	moved := make([]uint16, len(rc.steps))
 	for place, i := range order {
