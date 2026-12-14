@@ -51,7 +51,11 @@ func openStore(t *testing.T, dir string, clock *fakeClock) *Store {
 	}
 	s, err := Open(dir, opts)
 	require.NoError(t, err)
-	t.Cleanup(func() { _ = s.Close() })
+	t.Cleanup(func() {
+		_ = s.Close()
+		// A successful fill can leave read-only directories in t.TempDir().
+		makeWritable(dir)
+	})
 	return s
 }
 
