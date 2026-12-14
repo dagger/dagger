@@ -12,6 +12,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/json"
+	"strconv"
 	"strings"
 	"time"
 
@@ -22,9 +23,12 @@ import (
 
 // A function that reads nothing of its commit is answered at another commit
 // by the record of its call, as long as nothing its module runs from has
-// changed. A function that reads what the commit decides is not, and nor is
-// one given the workspace, since the workspace is its commit. A module that
-// runs its functions in a process its entrypoint cannot tell apart from the
+// changed. So is one that reads only what its module is made of, which the
+// commit decides through the module's files alone, and one of a module whose
+// entrypoint is generated, as the modules of dagger/dagger have. A function
+// that reads what the commit decides is not, and nor is one given the
+// workspace, since the workspace is its commit. A module that runs its
+// functions in a process its entrypoint cannot tell apart from the
 // entrypoint's other execs is not answered either.
 func (ModuleSuite) TestGitModuleCallAnsweredAtAnotherCommit(ctx context.Context, t *testctx.T) {
 	c := connect(ctx, t)
@@ -38,7 +42,7 @@ func (ModuleSuite) TestGitModuleCallAnsweredAtAnotherCommit(ctx context.Context,
 		WithExec([]string{"apk", "add", "git"}).
 		With(gitUserConfig).
 		WithWorkdir("/work").
-		WithNewFile("dagger.toml", "[modules.probe]\nsource = \".dagger/modules/probe\"\nmain = true\n\n[modules.marked]\nsource = \".dagger/modules/marked\"\n\n[modules.unmarked]\nsource = \".dagger/modules/unmarked\"\n").
+		WithNewFile("dagger.toml", "[modules.probe]\nsource = \".dagger/modules/probe\"\nmain = true\n\n[modules.marked]\nsource = \".dagger/modules/marked\"\n\n[modules.unmarked]\nsource = \".dagger/modules/unmarked\"\n\n[modules.test]\nsource = \".dagger/modules/cache-random\"\n").
 		WithDirectory(".dagger/modules/probe", fixture("module-read-reuse")).
 		WithDirectory(".dagger/modules/dep", fixture("module-read-reuse-dep")).
 		WithDirectory(".dagger/modules/ctor", fixture("module-read-reuse-ctor")).
@@ -47,6 +51,11 @@ func (ModuleSuite) TestGitModuleCallAnsweredAtAnotherCommit(ctx context.Context,
 		WithNewFile(".dagger/modules/probe/nonce.go", "package main\n\nconst nonce = \""+rand.Text()+"\"\n").
 		WithNewFile(".dagger/modules/dep/nonce.go", "package main\n\nconst nonce = \""+rand.Text()+"\"\n").
 		WithNewFile(".dagger/modules/ctor/nonce.go", "package main\n\nconst nonce = \""+rand.Text()+"\"\n").
+		// a module with the entrypoint the engine generates for a Go module,
+		// as the modules of dagger/dagger have, and so a module the Go module
+		// it depends on builds
+		WithDirectory(".dagger/modules/cache-random", fixture("cache-random").WithoutFile("dagger.toml")).
+		WithNewFile(".dagger/modules/cache-random/nonce.go", "package main\n\nconst nonce = \""+rand.Text()+"\"\n").
 		// modules that run their functions in a process their entrypoint
 		// starts, one whose entrypoint declares a callDigest and one whose
 		// does not
@@ -94,7 +103,7 @@ func (ModuleSuite) TestGitModuleCallAnsweredAtAnotherCommit(ctx context.Context,
 		t.Helper()
 		raw, err := cloud.reader.
 			WithEnvVariable("CACHEBUSTER", rand.Text()).
-			WithExec([]string{"sh", "-c", `grep -E '"name":"(Probe|Dep|Ctor|Marked|Unmarked)\.' /events/` + cloud.eventsID + `/v1/traces.json.spans | grep dagger.io/cache.outcome || true`}).
+			WithExec([]string{"sh", "-c", `grep -E '"name":"((Probe|Dep|Ctor|Marked|Unmarked|Test)\.|Query\.test")' /events/` + cloud.eventsID + `/v1/traces.json.spans | grep dagger.io/cache.outcome || true`}).
 			Stdout(ctx)
 		require.NoError(t, err)
 		var spans []span
@@ -114,9 +123,10 @@ func (ModuleSuite) TestGitModuleCallAnsweredAtAnotherCommit(ctx context.Context,
 	// selects before the function, if the module is not the workspace's main.
 	callOn := func(object string, path []string, tag, function string, args ...string) (string, map[string]span) {
 		t.Helper()
-		field := function
-		if before, after, ok := strings.Cut(function, "-"); ok {
-			field = before + strings.ToUpper(after[:1]) + after[1:]
+		words := strings.Split(function, "-")
+		field := words[0]
+		for _, word := range words[1:] {
+			field += strings.ToUpper(word[:1]) + word[1:]
 		}
 		command := append([]string{"/bin/dagger", "call", "-W", repo + "@" + sha[tag]}, path...)
 		run := client.
@@ -167,6 +177,19 @@ func (ModuleSuite) TestGitModuleCallAnsweredAtAnotherCommit(ctx context.Context,
 		require.Equal(t, "read-record", s.Attrs["dagger.io/cache.hit.route"], s.Name)
 		require.Equal(t, "1", s.Attrs["dagger.io/cache.read.plans_checked"], s.Name)
 		require.Equal(t, steps, s.Attrs["dagger.io/cache.read.steps_checked"], s.Name)
+	}
+	// answeredByReplayedRecord is answeredByRecord for a function whose plan is
+	// made of steps that its generator decides, so that a test of this
+	// repository does not know how many there are: it checks that some were
+	// made again, which tells a replay from an empty plan.
+	answeredByReplayedRecord := func(t *testctx.T, s span) {
+		t.Helper()
+		require.Equal(t, "hit", s.Attrs["dagger.io/cache.outcome"], s.Name)
+		require.Equal(t, "read-record", s.Attrs["dagger.io/cache.hit.route"], s.Name)
+		require.Equal(t, "1", s.Attrs["dagger.io/cache.read.plans_checked"], s.Name)
+		steps, err := strconv.Atoi(s.Attrs["dagger.io/cache.read.steps_checked"])
+		require.NoError(t, err, s.Name)
+		require.Positive(t, steps, s.Name)
 	}
 	ran := func(t *testctx.T, s span) {
 		t.Helper()
@@ -224,6 +247,26 @@ func (ModuleSuite) TestGitModuleCallAnsweredAtAnotherCommit(ctx context.Context,
 	ran(t, spans["Probe.nested"])
 	ran(t, spans["Dep.pure"])
 	require.NotEqual(t, nestedC, nestedD)
+
+	// A function that gives a dependency the source of its own module, which
+	// the commit decides only through what the module's files are. It is given
+	// no workspace, so the engine makes the source again at the other commit
+	// to see that it is the same one.
+	sourcedA, spans := call("a", "sourced")
+	ran(t, spans["Probe.sourced"])
+	ran(t, spans["Dep.fingerprint"])
+	sourcedB, spans := call("b", "sourced")
+	// The record holds the handle to the dependency's module, the current
+	// module and its source, and the call of the dependency's function, made
+	// again at b, where the dependency's call was answered by its own record.
+	answeredByRecord(t, spans["Probe.sourced"], "4")
+	answeredByRecord(t, spans["Dep.fingerprint"], "0")
+	require.Equal(t, sourcedA, sourcedB, "the note changed, which neither the function nor its module's source holds")
+	// The module itself changed, so the source is another one.
+	sourcedC, spans := call("c", "sourced")
+	ran(t, spans["Probe.sourced"])
+	ran(t, spans["Dep.fingerprint"])
+	require.NotEqual(t, sourcedA, sourcedC, "the source of the module changed")
 
 	// a function that reads a workspace file it was not given
 	note, spans := call("a", "note")
@@ -290,6 +333,26 @@ func (ModuleSuite) TestGitModuleCallAnsweredAtAnotherCommit(ctx context.Context,
 	ran(t, markedSpan)
 	require.True(t, strings.HasSuffix(note, ":b"), "the note changed, which the process read: %s", note)
 
+	// The process is started where the generated entrypoints start it: in the
+	// context directory of the module, at the directory of its source. The
+	// engine keys both to what the module is made of, so what the function
+	// reads of them is not a read of the commit.
+	mountedA, markedSpan := marked("a", "mounted")
+	ran(t, markedSpan)
+	mountedB, markedSpan := marked("b", "mounted")
+	answeredByRecord(t, markedSpan, "0")
+	require.Equal(t, mountedA, mountedB, "the note changed, which the function did not read")
+
+	// The entrypoint's code gives a function of its dependency a directory of
+	// its own module, which makes it load the dependency's object by its ID
+	// first, as the entrypoints generated for dagger/dagger's modules do. The
+	// directory is made again from the module as it is at the other commit.
+	markedSourcedA, markedSpan := marked("a", "sourced")
+	ran(t, markedSpan)
+	markedSourcedB, markedSpan := marked("b", "sourced")
+	answeredByRecord(t, markedSpan, "4")
+	require.Equal(t, markedSourcedA, markedSourcedB, "the note changed, which neither the function nor its module's source holds")
+
 	// The entrypoint's own code calls a function of a module in the manifest's
 	// dependencies, which a manifest with an entrypoint and no SDK lists for
 	// the entrypoint alone: the plan is made again from the modules the
@@ -314,4 +377,14 @@ func (ModuleSuite) TestGitModuleCallAnsweredAtAnotherCommit(ctx context.Context,
 	}
 	ran(t, unmarked("a"))
 	ran(t, unmarked("b"))
+
+	// A module with a generated entrypoint, which builds the module's binary
+	// from its context directory on each call and runs it, the shape of the
+	// modules in dagger/dagger. The build is the same at the other commit, so
+	// the function is answered without running its binary again.
+	generatedA, spans := callOn("Test", []string{"test"}, "a", "test-always-cache")
+	ran(t, spans["Test.testAlwaysCache"])
+	generatedB, spans := callOn("Test", []string{"test"}, "b", "test-always-cache")
+	answeredByReplayedRecord(t, spans["Test.testAlwaysCache"])
+	require.Equal(t, generatedA, generatedB, "the note changed, which the function did not read")
 }
