@@ -1,0 +1,6 @@
+kind: Added
+body: 'Go, Python and TypeScript programs can now serve a Dagger socket with `socket.Listen` in Go or `socket.listen` in Python and TypeScript. A container can connect through a service endpoint or a mounted Unix socket without opening a host port.'
+time: 2026-12-14T21:42:00Z
+custom:
+  Author: shykes
+  PR: "15510"
