@@ -2,6 +2,7 @@ package core
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 
@@ -42,16 +43,19 @@ func newModuleReadHook(fn *ModuleFunction) dagql.ReadPlanHook {
 }
 
 // Prepare says what fixes a call of the function that is about to run, or
-// nil for a call that can leave no record: one whose function is not cached
-// as a value is, or whose inputs a plan cannot take.
+// nil for a call that can leave no record: one whose inputs a plan cannot
+// take, and one of a module that carries no revision, called by a client whose
+// workspace is not identified by its content: no commit of a Git tree is read,
+// and a local checkout keeps the exact keys of its calls. dagql asks no hook
+// for a call keyed to its session, as one of a function with a cache policy of
+// "session" or "never" is.
 func (h *moduleReadHook) Prepare(ctx context.Context, req *dagql.CallRequest) (*dagql.ReadPlanCall, error) {
 	fn := h.fn
 	mod := fn.mod
 	if mod.Self() == nil || fn.metadata == nil || req.Receiver == nil {
 		return nil, nil
 	}
-	if policy := fn.metadata.derivedCachePolicy(mod.Self()); policy != FunctionCachePolicyDefault {
-		// a call that must run again, or that is made again in each session
+	if !mod.Self().GetSource().CarriesRevision() && !clientWorkspaceHasContentIdentity(ctx) {
 		return nil, nil
 	}
 	if fn.hasWorkspaceArgs() {
@@ -103,6 +107,7 @@ func (h *moduleReadHook) Prepare(ctx context.Context, req *dagql.CallRequest) (*
 		case lit.Kind == dagql.ResultCallLiteralKindResultRef:
 			res, err := dagql.ResultOfRef(ctx, srv, lit.ResultRef)
 			if err != nil {
+				base.Close()
 				return nil, fmt.Errorf("load argument %q: %w", arg.Name, err)
 			}
 			base = base.WithString("result")
@@ -181,6 +186,30 @@ func (h *moduleReadHook) servedDeps(ctx context.Context) (*SchemaBuilder, error)
 // its commit through its module.
 func (h *moduleReadHook) Returned(_ context.Context, res dagql.AnyResult, holdsCommit func(dagql.AnyResult) bool) (bool, error) {
 	return !holdsTheCommit(res, holdsCommit), nil
+}
+
+// clientWorkspaceHasContentIdentity is whether the workspace the client of ctx
+// is served is identified by its content, a Git ref or a directory of the
+// engine, so that a function the client calls can read a commit. It reads
+// without taking the read for the function that makes the call. It reports
+// true when it cannot tell, so that the call keeps what it would have had.
+func clientWorkspaceHasContentIdentity(ctx context.Context) bool {
+	ctx = dagql.WithoutReadState(ctx)
+	if bound, ok := WorkspaceFromContext(ctx); ok {
+		return bound.Self().HasContentIdentity()
+	}
+	query, err := CurrentQuery(ctx)
+	if err != nil {
+		return true
+	}
+	ws, err := query.Server.CurrentWorkspace(ctx)
+	switch {
+	case errors.Is(err, ErrNoCurrentWorkspace):
+		return false
+	case err != nil:
+		return true
+	}
+	return ws.HasContentIdentity()
 }
 
 // holdsTheCommit is whether a value is, or holds, a result that carries the
