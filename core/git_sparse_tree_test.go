@@ -243,7 +243,13 @@ func TestGitSparseReadSource(t *testing.T) {
 		{"files the plan missed, with gitignore", planned, "", CopyFilter{Include: []string{"go.mod", "util/*.go"}, Gitignore: true}, GitSparseReadOwn},
 		{"ignore files below the read the plan missed", planned, "", CopyFilter{Include: []string{"go.mod"}, Gitignore: true}, GitSparseReadOwn},
 		{"ignore files beside the read the plan missed don't count", planned, "mod", CopyFilter{Include: []string{"main.go"}, Gitignore: true}, GitSparseReadPlanned},
-		{"everything in a directory", planned, "mod/sub", CopyFilter{Exclude: []string{"**/.git"}, Gitignore: true}, GitSparseReadFull},
+		{"everything in a directory the plan holds", planned, "mod/sub", CopyFilter{Exclude: []string{"**/.git"}, Gitignore: true}, GitSparseReadPlanned},
+		{"every file of a directory the plan holds", planned, "mod/sub", CopyFilter{Include: []string{"**"}}, GitSparseReadPlanned},
+		{"everything in a directory the plan missed", planned, "outside", CopyFilter{Include: []string{"**"}}, GitSparseReadOwn},
+		{"everything in a directory the plan missed, with gitignore", planned, "outside", CopyFilter{Exclude: []string{"**/.git"}, Gitignore: true}, GitSparseReadOwn},
+		{"everything in a directory with a symlink out of it", manifest("fapp/main.go", "lapp/outward", "foutside/x.txt"), "app", CopyFilter{Exclude: []string{"**/.git"}, Gitignore: true}, GitSparseReadPlanned},
+		{"everything in the repository the plan holds", manifest("fapp/main.go", "lapp/outward", "foutside/x.txt"), "", CopyFilter{Exclude: []string{"**/.git"}}, GitSparseReadPlanned},
+		{"everything in the repository the plan missed", planned, "", CopyFilter{Exclude: []string{"**/.git"}}, GitSparseReadOwn},
 		{"through a symlink", planned, "mod/link", CopyFilter{Include: []string{"x"}}, GitSparseReadFull},
 		{"a path the commit doesn't have", planned, "no/such/dir", CopyFilter{Include: []string{"x"}}, GitSparseReadPlanned},
 		{"a tree from before sparse trees held ignore files", manifest("a.gitignore", "fmod/dagger.json", "fmod/main.go"), "mod", CopyFilter{Include: []string{"main.go"}, Gitignore: true}, GitSparseReadOwn},
@@ -288,6 +294,19 @@ func TestGitSparseReadFiles(t *testing.T) {
 		"100644 a0 .gitattributes",
 		"100644 a1 data/.gitattributes",
 		"100644 f1 data/sub/keep.txt",
+		"100755 f0 data/run.sh",
+	}, got.Files)
+	require.Equal(t, []string{"data", "data/sub"}, got.Dirs)
+
+	// Everything in a directory is the same list, with every file it holds.
+	got, err = m.readFiles("data", CopyFilter{Exclude: []string{"**/.git"}, Gitignore: true})
+	require.NoError(t, err)
+	require.Equal(t, []string{
+		"100644 a0 .gitattributes",
+		"100644 a1 data/.gitattributes",
+		"100644 f1 data/sub/keep.txt",
+		"100644 i0 .gitignore",
+		"100644 i1 data/sub/.gitignore",
 		"100755 f0 data/run.sh",
 	}, got.Files)
 	require.Equal(t, []string{"data", "data/sub"}, got.Dirs)

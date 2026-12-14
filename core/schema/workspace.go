@@ -1331,9 +1331,7 @@ func filteredReadContentHash(ctx context.Context, dir dagql.ObjectResult[*core.D
 // tree, checked out first.
 //
 // Either way, a read of a path the tree doesn't have fails when it's made, as
-// hashing a subdirectory of a checked-out tree does. And a view of a directory
-// in the full tree is hashed before any copy of it is, because a copy that gets
-// there first can stand in for the view, which can follow symlinks the copy can't.
+// hashing a subdirectory of a checked-out tree does.
 func gitSparseReadRoot(
 	ctx context.Context,
 	srv *dagql.Server,

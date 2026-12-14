@@ -48,6 +48,11 @@ source = "./settings/base.toml"
 		WithNewFile(".dagger/modules/probe/run.sh", "#!/bin/sh\n", core.DirectoryWithNewFileOpts{Permissions: 0o755}).
 		WithSymlink("run.sh", ".dagger/modules/probe/link").
 		WithNewFile(".dagger/modules/probe/notes.crlf", "one\ntwo\n").
+		// An ordinary file in each directory the order test reads (here and
+		// in unplanned), so that no two repositories hold the same files there
+		// and a read of one is never answered from the cache by a read of
+		// another.
+		WithNewFile(".dagger/modules/probe/nonce.txt", nonce+"\n").
 		WithNewFile(".dagger/modules/probe/sub/keep.txt", "keep\n").
 		WithNewFile(".dagger/modules/probe/sub/other.txt", "other\n").
 		WithSymlink("../../../outside/also.txt", ".dagger/modules/probe/outward").
@@ -55,7 +60,14 @@ source = "./settings/base.toml"
 		WithNewFile(".dagger/modules/dep/main.dang", "type Dep { pub name: String! { \"dep\" } }\n").
 		WithNewFile("outside/also.txt", "also\n").
 		WithNewFile("outside/lost.txt", "lost "+nonce+"\n").
-		WithSymlink("outside", "linkdir")
+		WithSymlink("outside", "linkdir").
+		// A directory no module reads, so the plan holds none of its files but
+		// its symlink, which leads out of it.
+		WithNewFile("unplanned/inner.txt", "inner\n").
+		WithNewFile("unplanned/nonce.txt", nonce+"\n").
+		WithNewFile("unplanned/sub/deep.txt", "deep\n").
+		WithNewFile("unplanned/dropped.skip", "dropped\n").
+		WithSymlink("../outside/also.txt", "unplanned/escape")
 	return serveLossyGitRepo(ctx, t, c, content, "outside/lost.txt", `echo changed > .dagger/modules/probe/sub/keep.txt
 echo moved > outside/also.txt`)
 }
@@ -127,15 +139,8 @@ func workspaceQuery(ctx context.Context, t *testctx.T, c *dagger.Client, ref, qu
 		Stdout(ctx)
 }
 
-func workspaceReadDigest(ctx context.Context, t *testctx.T, c *dagger.Client, ref, dirPath string, opts core.WorkspaceDirectoryOpts) (string, error) {
-	t.Helper()
-	return workspaceReadDigestFrom(ctx, t, core.NewQuery(c).Container().From(alpineImage).
-		WithMountedFile(testCLIBinPath, daggerCliFile(t, c)), ref, dirPath, opts)
-}
-
-// workspaceReadDigestFrom is workspaceReadDigest from client, a container
-// whose dagger CLI reaches the engine to read on.
-func workspaceReadDigestFrom(ctx context.Context, t *testctx.T, client *core.Container, ref, dirPath string, opts core.WorkspaceDirectoryOpts) (string, error) {
+// workspaceDirectoryArgs is the arguments of a Workspace.directory query.
+func workspaceDirectoryArgs(t *testctx.T, dirPath string, opts core.WorkspaceDirectoryOpts) string {
 	t.Helper()
 	args := []string{fmt.Sprintf("path: %q", dirPath)}
 	quoted := func(patterns []string) string {
@@ -152,8 +157,21 @@ func workspaceReadDigestFrom(ctx context.Context, t *testctx.T, client *core.Con
 	if opts.Gitignore {
 		args = append(args, "gitignore: true")
 	}
+	return strings.Join(args, ", ")
+}
+
+func workspaceReadDigest(ctx context.Context, t *testctx.T, c *dagger.Client, ref, dirPath string, opts core.WorkspaceDirectoryOpts) (string, error) {
+	t.Helper()
+	return workspaceReadDigestFrom(ctx, t, core.NewQuery(c).Container().From(alpineImage).
+		WithMountedFile(testCLIBinPath, daggerCliFile(t, c)), ref, dirPath, opts)
+}
+
+// workspaceReadDigestFrom is workspaceReadDigest from client, a container
+// whose dagger CLI reaches the engine to read on.
+func workspaceReadDigestFrom(ctx context.Context, t *testctx.T, client *core.Container, ref, dirPath string, opts core.WorkspaceDirectoryOpts) (string, error) {
+	t.Helper()
 	out, err := client.WithWorkdir("/empty").
-		With(workspaceSelectionDaggerQuery(fmt.Sprintf(`{currentWorkspace{directory(%s){digest}}}`, strings.Join(args, ", ")), "-W", ref)).
+		With(workspaceSelectionDaggerQuery(fmt.Sprintf(`{currentWorkspace{directory(%s){digest}}}`, workspaceDirectoryArgs(t, dirPath, opts)), "-W", ref)).
 		Stdout(ctx)
 	if err != nil {
 		return "", err
@@ -236,6 +254,8 @@ func (WorkspaceSuite) TestGitWorkspaceLoadsWithoutItsWholeTree(ctx context.Conte
 			require.Error(t, err, "a read of a file the sparse tree doesn't hold must not come back without it")
 			_, err = workspaceReadDigest(ctx, t, c, ref, "/outside", core.WorkspaceDirectoryOpts{Include: []string{"*.txt"}, Gitignore: true})
 			require.Error(t, err, "a read's own sparse tree must not come back without a file it selects")
+			_, err = workspaceReadDigest(ctx, t, c, ref, "/outside", core.WorkspaceDirectoryOpts{Exclude: []string{"**/.git"}, Gitignore: true})
+			require.Error(t, err, "a read of everything in a directory must not come back without a file in it")
 
 			out, err = workspaceQuery(ctx, t, c, ref, `{currentWorkspace{directory(path: "/outside", include: ["also.txt", "kept.skip"], gitignore: true){entries}}}`)
 			require.NoError(t, err)
@@ -249,40 +269,56 @@ func (WorkspaceSuite) TestGitWorkspaceLoadsWithoutItsWholeTree(ctx context.Conte
 // whose entrypoint's sources member reads files outside its own directory, as
 // the Go SDK's members read a repository's root module, loads and runs from a
 // Git workspace without its whole tree: on a server that has lost a file
-// outside the module, which any fetch of the whole tree needs.
+// outside the module, which any fetch of the whole tree needs. The member reads
+// its own directory with an include, or whole as a generated member does.
 func (WorkspaceSuite) TestGitWorkspaceEntrypointSourcesWithoutItsWholeTree(ctx context.Context, t *testctx.T) {
 	c := connect(ctx, t)
 
-	member := `  pub sources(workspace: Workspace!): Directory! {
+	for _, cwdRead := range []struct {
+		name string
+		args string
+		// files is what the module's directory holds in what the member returns.
+		files []string
+	}{
+		{"an include", `include: ["dagger-module.toml", "entrypoint/**"], gitignore: true`, nil},
+		{"everything in the module's directory", `exclude: ["**/.git"], gitignore: true`, []string{"m/data/local.txt"}},
+	} {
+		t.Run(cwdRead.name, func(ctx context.Context, t *testctx.T) {
+			member := `  pub sources(workspace: Workspace!): Directory! {
     directory
       .withDirectory("shared", workspace.directory("/shared", exclude: ["testdata"], gitignore: true))
-      .withDirectory(workspace.cwd, workspace.directory(".", include: ["dagger-module.toml", "entrypoint/**"], gitignore: true))
+      .withDirectory(workspace.cwd, workspace.directory(".", ` + cwdRead.args + `))
   }`
-	content := sourcesModuleFixture(c, member).
-		WithNewFile("dagger.toml", "[modules.m]\nsource = \"m\"\n").
-		WithNewFile(".gitignore", "*.skip\n").
-		WithNewFile("shared/generated.skip", "ignored\n").
-		WithNewFile("other/lost.txt", "lost "+rand.Text()+"\n")
-	_, partial := serveLossyGitRepo(ctx, t, c, content, "other/lost.txt", "echo moved > shared/value.txt")
+			content := sourcesModuleFixture(c, member).
+				WithNewFile("dagger.toml", "[modules.m]\nsource = \"m\"\n").
+				WithNewFile(".gitignore", "*.skip\n").
+				WithNewFile("shared/generated.skip", "ignored\n").
+				WithNewFile("other/lost.txt", "lost "+rand.Text()+"\n")
+			_, partial := serveLossyGitRepo(ctx, t, c, content, "other/lost.txt", "echo moved > shared/value.txt")
 
-	for _, tag := range []string{"base", "moved"} {
-		t.Run(tag, func(ctx context.Context, t *testctx.T) {
-			base := core.NewQuery(c).Container().From(alpineImage).
-				WithMountedFile(testCLIBinPath, daggerCliFile(t, c)).
-				WithWorkdir("/empty")
-			out, err := base.With(workspaceSelectionDaggerCall("-W", partial+"@"+tag, "m", "shared")).Stdout(ctx)
-			require.NoError(t, err)
-			want := "from the shared sibling"
-			if tag == "moved" {
-				want = "moved"
+			for _, tag := range []string{"base", "moved"} {
+				t.Run(tag, func(ctx context.Context, t *testctx.T) {
+					base := core.NewQuery(c).Container().From(alpineImage).
+						WithMountedFile(testCLIBinPath, daggerCliFile(t, c)).
+						WithWorkdir("/empty")
+					out, err := base.With(workspaceSelectionDaggerCall("-W", partial+"@"+tag, "m", "shared")).Stdout(ctx)
+					require.NoError(t, err)
+					want := "from the shared sibling"
+					if tag == "moved" {
+						want = "moved"
+					}
+					require.Equal(t, want, strings.TrimSpace(out))
+
+					out, err = base.With(workspaceSelectionDaggerCall("-W", partial+"@"+tag, "m", "context-files")).Stdout(ctx)
+					require.NoError(t, err)
+					require.Contains(t, out, "shared/value.txt")
+					require.NotContains(t, out, "generated.skip")
+					require.NotContains(t, out, "testdata")
+					for _, file := range cwdRead.files {
+						require.Contains(t, out, file)
+					}
+				})
 			}
-			require.Equal(t, want, strings.TrimSpace(out))
-
-			out, err = base.With(workspaceSelectionDaggerCall("-W", partial+"@"+tag, "m", "context-files")).Stdout(ctx)
-			require.NoError(t, err)
-			require.Contains(t, out, "shared/value.txt")
-			require.NotContains(t, out, "generated.skip")
-			require.NotContains(t, out, "testdata")
 		})
 	}
 }
@@ -319,15 +355,26 @@ func (WorkspaceSuite) TestGitWorkspaceSparseReadsMatchFullReads(ctx context.Cont
 		{"a nested ignore file outside the modules", "/outside", core.WorkspaceDirectoryOpts{Include: []string{"nested/**", "also.txt"}, Gitignore: true}},
 		{"attributes outside the modules", "/outside/nested", core.WorkspaceDirectoryOpts{Include: []string{"notes.crlf"}}},
 		{"both inside and outside, with gitignore", "/", core.WorkspaceDirectoryOpts{Include: []string{".dagger/modules/probe/sub/**", "outside/*.*"}, Exclude: []string{"outside/lost.txt"}, Gitignore: true}},
+		// Everything in a directory is read as any other read is: from the
+		// sparse tree where it holds the directory, and otherwise from a tree
+		// of the read's own, so the lost file outside it stays unfetched.
+		{"everything in a module", moduleDir, core.WorkspaceDirectoryOpts{Exclude: []string{"**/.git"}, Gitignore: true}},
+		{"every file of a module", moduleDir, core.WorkspaceDirectoryOpts{Include: []string{"**"}}},
+		{"everything in a module, with gitignore alone", moduleDir, core.WorkspaceDirectoryOpts{Gitignore: true}},
+		{"everything in a directory no module reads", "/unplanned", core.WorkspaceDirectoryOpts{Exclude: []string{"**/.git"}, Gitignore: true}},
+		{"every file of a directory no module reads", "/unplanned", core.WorkspaceDirectoryOpts{Include: []string{"**"}}},
+		{"everything in a directory no module reads, with gitignore alone", "/unplanned", core.WorkspaceDirectoryOpts{Gitignore: true}},
 	}
-	// Reads the full tree serves, so these are on the complete server.
+	// Reads on the complete server: the full tree serves a path through a
+	// symlink, and /outside holds the file the partial server lost, which a
+	// read of everything in it selects.
 	outsideModules := []struct {
 		name string
 		path string
 		opts core.WorkspaceDirectoryOpts
 	}{
 		{"through a symlink", "/linkdir", core.WorkspaceDirectoryOpts{Include: []string{"also.txt"}}},
-		{"everything in a directory, with gitignore", "/outside", core.WorkspaceDirectoryOpts{Gitignore: true}},
+		{"everything in a directory with a file the partial server lost, with gitignore", "/outside", core.WorkspaceDirectoryOpts{Gitignore: true}},
 	}
 
 	fullRead := func(ctx context.Context, tag, dirPath string, opts core.WorkspaceDirectoryOpts) string {
@@ -479,36 +526,89 @@ func (WorkspaceSuite) TestGitWorkspaceSparseReadsAcrossCommits(ctx context.Conte
 
 // TestGitWorkspaceFullReadsReachOutsideASparseRead asserts that a read of a
 // directory without a filter, a view into the whole tree, reaches what's outside
-// it, even after a filtered read of the same directory that the whole tree
-// wasn't needed for. The two directories' own files are the same, so work on
-// the first must not stand in for the second.
+// it, after a filtered read of the same directory that the whole tree wasn't
+// needed for, and before one. The two directories' own files are the same, so
+// work on one must not stand in for the other. The filtered read comes from
+// the sparse tree where it holds the directory's files (the module's, "planned")
+// and from a tree of the read's own where it doesn't ("own"), and the
+// directory has a symlink that leads out of it.
 func (WorkspaceSuite) TestGitWorkspaceFullReadsReachOutsideASparseRead(ctx context.Context, t *testctx.T) {
 	c := connect(ctx, t)
 
-	moduleDir := "/.dagger/modules/probe"
-	for _, tc := range []struct {
-		name    string
-		include []string
+	type read struct {
+		name string
+		opts core.WorkspaceDirectoryOpts
+	}
+	for _, route := range []struct {
+		name string
+		dir  string
+		// link is the symlink out of dir, and one is a file the read selects
+		// beside it.
+		link  string
+		one   string
+		reads []read
 	}{
-		{"one file", []string{"dagger.json"}},
-		// This copy holds what the directory itself holds, so they have the
-		// same content digest.
-		{"every file", []string{"**"}},
+		{
+			"planned", "/.dagger/modules/probe", "outward", "dagger.json", []read{
+				{"every file", core.WorkspaceDirectoryOpts{Include: []string{"**"}}},
+				{"what a sources member reads", core.WorkspaceDirectoryOpts{Exclude: []string{"**/.git"}, Gitignore: true}},
+			},
+		},
+		{
+			"own", "/unplanned", "escape", "inner.txt", []read{
+				{"every file", core.WorkspaceDirectoryOpts{Include: []string{"**"}}},
+				{"what a sources member reads", core.WorkspaceDirectoryOpts{Exclude: []string{"**/.git"}, Gitignore: true}},
+			},
+		},
 	} {
-		t.Run(tc.name, func(ctx context.Context, t *testctx.T) {
-			complete, _ := sparseWorkspaceRepo(ctx, t, c, "type Probe { pub name: String! { \"probe\" } }\n")
-			ref := complete + "@base"
+		t.Run(route.name, func(ctx context.Context, t *testctx.T) {
+			// The reads run in subtests that run in parallel, so each takes the
+			// context and test of the one that calls it.
+			view := func(ctx context.Context, t *testctx.T, ref, want string) {
+				t.Helper()
+				out, err := workspaceQuery(ctx, t, c, ref,
+					fmt.Sprintf(`{currentWorkspace{directory(path: %q){file(path: %q){contents}}}}`, route.dir, route.link))
+				require.NoError(t, err)
+				require.Contains(t, out, want, "the view reaches the file its symlink leads to")
+			}
+			copied := func(ctx context.Context, t *testctx.T, ref string, opts core.WorkspaceDirectoryOpts) {
+				t.Helper()
+				// The copy holds the symlink, not what it leads to.
+				out, err := workspaceQuery(ctx, t, c, ref,
+					fmt.Sprintf(`{currentWorkspace{directory(%s){entries}}}`, workspaceDirectoryArgs(t, route.dir, opts)))
+				require.NoError(t, err)
+				require.Contains(t, out, route.link)
+				_, err = workspaceQuery(ctx, t, c, ref,
+					fmt.Sprintf(`{currentWorkspace{directory(%s){file(path: %q){contents}}}}`, workspaceDirectoryArgs(t, route.dir, opts), route.link))
+				require.Error(t, err, "the copy can't follow the symlink out of the directory")
+			}
 
-			_, err := workspaceReadDigest(ctx, t, c, ref, moduleDir, core.WorkspaceDirectoryOpts{Include: tc.include})
-			require.NoError(t, err)
-			out, err := workspaceQuery(ctx, t, c, ref, `{currentWorkspace{file(path: "/outside/also.txt"){contents}}}`)
-			require.NoError(t, err)
-			require.Contains(t, out, "also")
-
-			out, err = workspaceQuery(ctx, t, c, ref,
-				fmt.Sprintf(`{currentWorkspace{directory(path: %q){file(path: "outward"){contents}}}}`, moduleDir))
-			require.NoError(t, err)
-			require.Contains(t, out, "also")
+			t.Run("one file", func(ctx context.Context, t *testctx.T) {
+				complete, _ := sparseWorkspaceRepo(ctx, t, c, "type Probe { pub name: String! { \"probe\" } }\n")
+				ref := complete + "@base"
+				_, err := workspaceReadDigest(ctx, t, c, ref, route.dir, core.WorkspaceDirectoryOpts{Include: []string{route.one}})
+				require.NoError(t, err)
+				view(ctx, t, ref, "also")
+			})
+			for _, r := range route.reads {
+				t.Run(r.name+", copy first", func(ctx context.Context, t *testctx.T) {
+					complete, _ := sparseWorkspaceRepo(ctx, t, c, "type Probe { pub name: String! { \"probe\" } }\n")
+					ref := complete + "@base"
+					_, err := workspaceReadDigest(ctx, t, c, ref, route.dir, r.opts)
+					require.NoError(t, err)
+					view(ctx, t, ref, "also")
+					copied(ctx, t, ref, r.opts)
+				})
+				t.Run(r.name+", view first", func(ctx context.Context, t *testctx.T) {
+					complete, _ := sparseWorkspaceRepo(ctx, t, c, "type Probe { pub name: String! { \"probe\" } }\n")
+					ref := complete + "@base"
+					view(ctx, t, ref, "also")
+					_, err := workspaceReadDigest(ctx, t, c, ref, route.dir, r.opts)
+					require.NoError(t, err)
+					view(ctx, t, ref, "also")
+					copied(ctx, t, ref, r.opts)
+				})
+			}
 		})
 	}
 }
