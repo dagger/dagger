@@ -37,6 +37,7 @@ func newRebindFixture(t *testing.T) *rebindFixture {
 func (r *rebindFixture) hook(mod dagql.ObjectResult[*Module]) *moduleReadHook {
 	return &moduleReadHook{fn: &ModuleFunction{
 		mod:        mod,
+		metadata:   &Function{},
 		returnType: &ModuleObjectType{mod: mod, typeDef: mod.Self().ObjectDefs[0].Self().AsObject.Value.Self()},
 	}}
 }
@@ -71,8 +72,13 @@ func (r *rebindFixture) published(mod dagql.ObjectResult[*Module]) dagql.ObjectR
 // calls currentWorkspace holds one.
 func (r *rebindFixture) workspace() dagql.AnyResult {
 	r.t.Helper()
+	return r.workspaceWith(&Workspace{})
+}
+
+// workspaceWith is ws as a result that the cache holds.
+func (r *rebindFixture) workspaceWith(ws *Workspace) dagql.AnyResult {
+	r.t.Helper()
 	r.n++
-	ws := &Workspace{}
 	call := moduleObjectTestSyntheticCall(fmt.Sprintf("rebind-workspace-%d", r.n), ws)
 	detached, err := dagql.NewResultForCall(ws, call)
 	require.NoError(r.t, err)
@@ -347,6 +353,7 @@ func TestARebuiltObjectIsOfTheTypeTheFunctionReturns(t *testing.T) {
 	hookOf := func(mod dagql.ObjectResult[*Module], typeDef *ObjectTypeDef) *moduleReadHook {
 		return &moduleReadHook{fn: &ModuleFunction{
 			mod:        mod,
+			metadata:   &Function{},
 			objDef:     mod.Self().ObjectDefs[0].Self().AsObject.Value.Self(),
 			returnType: &ModuleObjectType{mod: mod, typeDef: typeDef},
 		}}

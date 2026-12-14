@@ -1345,30 +1345,39 @@ func (fn *ModuleFunction) Call(ctx context.Context, opts *CallOpts) (t dagql.Any
 		return nil, fmt.Errorf("convert return value: %w", err)
 	}
 
-	if returnValue != nil && fn.hasWorkspaceArgs() {
-		returnType := fn.returnType
-		for nullable, ok := returnType.(*NullableType); ok; nullable, ok = returnType.(*NullableType) {
-			returnType = nullable.Inner
-		}
-		if _, ok := returnType.(*ModuleObjectType); ok {
-			returnedContent := NewCollectedContent()
-			if err := fn.returnType.CollectContent(ctx, returnValue, returnedContent); err != nil {
-				return nil, fmt.Errorf("collect content: %w", err)
-			}
-
-			// If this function accepts Workspace args and returns a user module
-			// object, set a content digest on the result derived from all content
-			// it returned. This ensures downstream calls that reference this
-			// result get a different cache key when the underlying content
-			// changes.
-			returnValue, err = returnValue.WithContentDigestAny(ctx, returnedContent.Digest())
-			if err != nil {
-				return nil, fmt.Errorf("set content digest on module function return value: %w", err)
-			}
-		}
+	returnValue, err = fn.withReturnedContentDigest(ctx, returnValue)
+	if err != nil {
+		return nil, err
 	}
 
 	declineOwnerSecretReuse(ctx, fnCall, returnValue)
+	return returnValue, nil
+}
+
+// withReturnedContentDigest gives the object a function returned a content
+// digest, when the function accepts Workspace args and returns a user module
+// object: one derived from all the content it returned. This ensures downstream
+// calls that reference the result get a different cache key when the
+// underlying content changes. The result is returnValue otherwise.
+func (fn *ModuleFunction) withReturnedContentDigest(ctx context.Context, returnValue dagql.AnyResult) (dagql.AnyResult, error) {
+	if returnValue == nil || !fn.hasWorkspaceArgs() {
+		return returnValue, nil
+	}
+	returnType := fn.returnType
+	for nullable, ok := returnType.(*NullableType); ok; nullable, ok = returnType.(*NullableType) {
+		returnType = nullable.Inner
+	}
+	if _, ok := returnType.(*ModuleObjectType); !ok {
+		return returnValue, nil
+	}
+	returnedContent := NewCollectedContent()
+	if err := fn.returnType.CollectContent(ctx, returnValue, returnedContent); err != nil {
+		return nil, fmt.Errorf("collect content: %w", err)
+	}
+	returnValue, err := returnValue.WithContentDigestAny(ctx, returnedContent.Digest())
+	if err != nil {
+		return nil, fmt.Errorf("set content digest on module function return value: %w", err)
+	}
 	return returnValue, nil
 }
 

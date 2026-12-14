@@ -26,10 +26,11 @@ import (
 // changed. So is one that reads only what its module is made of, which the
 // commit decides through the module's files alone, and one of a module whose
 // entrypoint is generated, as the modules of dagger/dagger have. A function
-// that reads what the commit decides is not, and nor is one given the
-// workspace, since the workspace is its commit. A module that runs its
-// functions in a process its entrypoint cannot tell apart from the
-// entrypoint's other execs is not answered either.
+// that reads what the commit decides is not, whether it reads through the
+// workspace of its session or through one it is given: a workspace of a Git
+// tree is the commit, and what the function reads of it is what a record
+// compares. A module that runs its functions in a process its entrypoint
+// cannot tell apart from the entrypoint's other execs is not answered either.
 func (ModuleSuite) TestGitModuleCallAnsweredAtAnotherCommit(ctx context.Context, t *testctx.T) {
 	c := connect(ctx, t)
 
@@ -110,7 +111,7 @@ func (ModuleSuite) TestGitModuleCallAnsweredAtAnotherCommit(ctx context.Context,
 		t.Helper()
 		raw, err := cloud.reader.
 			WithEnvVariable("CACHEBUSTER", rand.Text()).
-			WithExec([]string{"sh", "-c", `grep -E '"name":"((Probe|Dep|Ctor|Marked|Unmarked|Test|Holder)\.|Query\.(test|holder|ctor)")' /events/` + cloud.eventsID + `/v1/traces.json.spans | grep dagger.io/cache.outcome || true`}).
+			WithExec([]string{"sh", "-c", `grep -E '"name":"((Probe|Dep|Ctor|Marked|Unmarked|Test|Holder|ProbeBuilder)\.|Query\.(test|holder|ctor)")' /events/` + cloud.eventsID + `/v1/traces.json.spans | grep dagger.io/cache.outcome || true`}).
 			Stdout(ctx)
 		require.NoError(t, err)
 		var spans []span
@@ -417,14 +418,41 @@ func (ModuleSuite) TestGitModuleCallAnsweredAtAnotherCommit(ctx context.Context,
 	ranKept(t, spans["Probe.stamp"])
 	require.True(t, strings.HasSuffix(stamp, ":"+sha["a2"]), "the function ran at the second commit: %s", stamp)
 
-	// a function given the workspace
+	// A function given the workspace of a Git tree, which is the commit: what
+	// it reads through the workspace is what a plan compares, and the commit is
+	// among it when the function reads that.
 	head, spans := call("a", "head")
-	// the hook of its field has no plan for a call that is given the workspace
-	ranUnrecorded(t, spans["Probe.head"], "hook_declined", "")
+	ranKept(t, spans["Probe.head"])
 	require.True(t, strings.HasSuffix(head, ":"+sha["a"]), head)
 	head, spans = call("b", "head")
-	ranUnrecorded(t, spans["Probe.head"], "hook_declined", "")
+	ranKept(t, spans["Probe.head"])
 	require.True(t, strings.HasSuffix(head, ":"+sha["b"]), "the function ran at the second commit: %s", head)
+	// A function that reads a file of the workspace it is given is answered at
+	// a commit where the file is the one it read, as a function that reads it
+	// through the workspace of its session is, and runs where it is not.
+	noteOf, spans := call("a", "note-of")
+	ranKept(t, spans["Probe.noteOf"])
+	require.True(t, strings.HasSuffix(noteOf, ":a"), noteOf)
+	noteOfA2, spans := call("a2", "note-of")
+	answeredByRecord(t, spans["Probe.noteOf"], "1")
+	require.Equal(t, noteOf, noteOfA2, "the file it read did not change")
+	noteOfB, spans := call("b", "note-of")
+	ranKept(t, spans["Probe.noteOf"])
+	require.True(t, strings.HasSuffix(noteOfB, ":b"), "the note changed, which the function read: %s", noteOfB)
+	// A function that keeps the workspace it is given in the object it returns
+	// is answered at another commit with the object holding that commit's
+	// workspace, which the call that follows reads a file of: the object is not
+	// the one the record holds, whose workspace is the commit it was made at.
+	builder := func(tag string) (string, map[string]span) {
+		t.Helper()
+		return callOn("Probe", nil, tag, "builder", "with-workspace", "note")
+	}
+	builderA, spans := builder("a")
+	ranKept(t, spans["ProbeBuilder.withWorkspace"])
+	require.True(t, strings.HasSuffix(builderA, ":a"), builderA)
+	builderB, spans := builder("b")
+	answeredByRecord(t, spans["ProbeBuilder.withWorkspace"], "0")
+	require.True(t, strings.HasSuffix(builderB, ":b"), "the note changed, which the builder's workspace holds: %s", builderB)
 
 	// a function of a module whose constructor takes a directory of the
 	// repository outside the module, which the commit decides
@@ -459,7 +487,7 @@ func (ModuleSuite) TestGitModuleCallAnsweredAtAnotherCommit(ctx context.Context,
 	statics := func(tag string) []string {
 		t.Helper()
 		out, spans := call(tag, "statics")
-		ranUnrecorded(t, spans["Probe.statics"], "hook_declined", "")
+		ranUnrecorded(t, spans["Probe.statics"], "keyed_to_session", "")
 		digests := strings.Fields(out)
 		require.Len(t, digests, 3, out)
 		return digests

@@ -106,9 +106,11 @@ func (m *Probe) ConstructedNote(ctx context.Context) (string, error) {
 
 // Statics are the digests of what the module is made of, which a record does
 // not compare: they must be the same at two commits at which the module's
-// files are. The function is given the workspace so that it runs at each
+// files are. The function is cached for no call, so that it runs at each
 // commit, whatever it has recorded.
-func (m *Probe) Statics(ctx context.Context, ws *dagger.Workspace) (string, error) {
+//
+// +cache="never"
+func (m *Probe) Statics(ctx context.Context) (string, error) {
 	module := dag.CurrentModule()
 	var digests []string
 	for _, dir := range []*dagger.Directory{module.Source(), module.ContextDirectory(), module.GeneratedContextDirectory()} {
@@ -119,4 +121,40 @@ func (m *Probe) Statics(ctx context.Context, ws *dagger.Workspace) (string, erro
 		digests = append(digests, digest)
 	}
 	return strings.Join(digests, " "), nil
+}
+
+// NoteOf reads a file of the workspace it is given, which the commit decides.
+// Its result changes whenever its body runs.
+func (m *Probe) NoteOf(ctx context.Context, ws *dagger.Workspace) (string, error) {
+	note, err := ws.File("notes/unrelated.md").Contents(ctx)
+	if err != nil {
+		return "", err
+	}
+	return rand.Text() + ":" + strings.TrimSpace(note), nil
+}
+
+// Builder returns an object that is given a workspace, and keeps it.
+func (m *Probe) Builder() *Builder {
+	return &Builder{}
+}
+
+// Builder keeps the workspace it is given.
+type Builder struct {
+	// Ws is the workspace the builder keeps.
+	Ws *dagger.Workspace // +private
+}
+
+// WithWorkspace keeps the workspace it is given, and reads nothing of it.
+func (m *Builder) WithWorkspace(ws *dagger.Workspace) *Builder {
+	return &Builder{Ws: ws}
+}
+
+// Note reads a file of the workspace the builder keeps. Its result changes
+// whenever its body runs.
+func (m *Builder) Note(ctx context.Context) (string, error) {
+	note, err := m.Ws.File("notes/unrelated.md").Contents(ctx)
+	if err != nil {
+		return "", err
+	}
+	return rand.Text() + ":" + strings.TrimSpace(note), nil
 }
