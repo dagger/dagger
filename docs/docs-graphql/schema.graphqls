@@ -6865,6 +6865,11 @@ type Query implements Node {
   """The default platform of the engine."""
   defaultPlatform: Platform!
 
+  """
+  A new socket served by the calling client. Each call creates a different socket.
+  """
+  nativeSocket: Socket!
+
   """A service with no endpoints. Add endpoints with Service.withEndpoint."""
   service: Service!
 

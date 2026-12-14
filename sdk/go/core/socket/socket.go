@@ -42,7 +42,7 @@ type Conn interface {
 	CloseWrite() error
 }
 
-// Option changes how Dial and Forward connect.
+// Option configures Dial, Forward and Listen.
 type Option func(*options)
 
 type options struct {
@@ -70,18 +70,21 @@ func Dial(ctx context.Context, sock *core.Socket, opts ...Option) (Conn, error) 
 	return c, nil
 }
 
-func resolve(ctx context.Context, sock *core.Socket, opts []Option) (*dagger.Client, string, error) {
+func clientFor(ctx context.Context, opts []Option) (*dagger.Client, error) {
 	var o options
 	for _, opt := range opts {
 		opt(&o)
 	}
-	client := o.client
-	if client == nil {
-		var err error
-		client, err = dagger.Default(ctx)
-		if err != nil {
-			return nil, "", err
-		}
+	if o.client != nil {
+		return o.client, nil
+	}
+	return dagger.Default(ctx)
+}
+
+func resolve(ctx context.Context, sock *core.Socket, opts []Option) (*dagger.Client, string, error) {
+	client, err := clientFor(ctx, opts)
+	if err != nil {
+		return nil, "", err
 	}
 	id, err := sock.ID(ctx)
 	if err != nil {
@@ -181,6 +184,18 @@ func dial(ctx context.Context, client *dagger.Client, id string) (*conn, error) 
 		cancel()
 		return nil, socketError(err)
 	}
+	return newConn(connCtx, cancel, stream), nil
+}
+
+// Client and server streams differ only in how they close the write side.
+type socketStream interface {
+	Context() context.Context
+	Send(*streams.ConnectionData) error
+	Recv() (*streams.ConnectionData, error)
+	CloseSend() error
+}
+
+func newConn(connCtx context.Context, cancel context.CancelFunc, stream socketStream) *conn {
 	c := &conn{
 		stream:        stream,
 		cancel:        cancel,
@@ -193,7 +208,7 @@ func dial(ctx context.Context, client *dagger.Client, id string) (*conn, error) 
 	}
 	go c.receive()
 	go c.send()
-	return c, nil
+	return c
 }
 
 func waitConnected(stream streams.Socket_ConnectClient) error {
@@ -213,7 +228,7 @@ func waitConnected(stream streams.Socket_ConnectClient) error {
 }
 
 type conn struct {
-	stream streams.Socket_ConnectClient
+	stream socketStream
 	cancel context.CancelFunc
 	closed <-chan struct{}
 

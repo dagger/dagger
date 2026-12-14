@@ -1,0 +1,25 @@
+type Entrypoint implements ModuleEntrypoint {
+  pub types(workspace: Workspace!): [TypeDef!]! {
+    [
+      typeDef.withObject("Tiny")
+        .withConstructor(function("", typeDef.withObject("Tiny")))
+        .withField("Sock", typeDef.withObject("Socket"))
+        .withFunction(function("Serve", typeDef.withKind(TypeDefKind.STRING_KIND)))
+    ]
+  }
+
+  pub call(
+    workspace: Workspace!,
+    receiverType: String!,
+    receiverValue: JSON,
+    fnName: String!,
+    fnArgs: JSON!,
+  ): JSON! {
+    let binary = currentModule.contextDirectory.directory(currentModule.sourceSubpath).file("dispatch")
+    let result = container.from("alpine")
+      .withFile("/dispatch", binary, permissions: 755)
+      .withExec(["/dispatch", fnName], stdin: JSON.encode(receiverValue))
+      .stdout
+    result :: JSON!
+  }
+}

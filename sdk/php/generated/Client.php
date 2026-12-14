@@ -311,6 +311,15 @@ class Client extends Client\AbstractClient implements Client\IdAble, Node
     }
 
     /**
+     * A new socket served by the calling client. Each call creates a different socket.
+     */
+    public function nativeSocket(): Socket
+    {
+        $innerQueryBuilder = new \Dagger\Client\QueryBuilder('nativeSocket');
+        return new \Dagger\Socket($this->client, $this->queryBuilderChain->chain($innerQueryBuilder));
+    }
+
+    /**
      * A service with no endpoints. Add endpoints with Service.withEndpoint.
      */
     public function service(): Service

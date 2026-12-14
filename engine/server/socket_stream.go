@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"time"
 
 	"dagger.io/dagger/engineconn/streams"
 	"github.com/dagger/dagger/core"
@@ -25,14 +26,65 @@ import (
 func (srv *Server) serveStream(w http.ResponseWriter, r *http.Request) {
 	srv.streamGRPCOnce.Do(func() {
 		srv.streamGRPC = grpc.NewServer(grpc.MaxRecvMsgSize(16 << 20))
-		streams.RegisterSocketServer(srv.streamGRPC, &socketServer{srv: srv})
+		server := &socketServer{srv: srv}
+		streams.RegisterSocketServer(srv.streamGRPC, server)
+		streams.RegisterSocketListenerServer(srv.streamGRPC, server)
 	})
 	srv.streamGRPC.ServeHTTP(w, r)
 }
 
 type socketServer struct {
 	streams.UnimplementedSocketServer
+	streams.UnimplementedSocketListenerServer
 	srv *Server
+}
+
+// Listen runs on the authenticated client-to-engine transport. The listener
+// can be a later invocation of the same module as the creator.
+func (s *socketServer) Listen(stream streams.SocketListener_ListenServer) error {
+	req, err := stream.Recv()
+	if err != nil {
+		return err
+	}
+	if req.SocketId == "" || req.ServerId == "" {
+		return status.Error(codes.InvalidArgument, "expected socket and server IDs")
+	}
+	ctx := stream.Context()
+	client, err := s.srv.executableClientFromContext(ctx)
+	if err != nil {
+		return status.Error(codes.FailedPrecondition, err.Error())
+	}
+	ctx, sock, err := s.resolveSocket(ctx, client, req.SocketId)
+	if err != nil {
+		return err
+	}
+	// In a nested exec the engine owns the SDK connection. Otherwise the
+	// registering client's session routes calls to the selected SDK process.
+	cc := client.nativeServers.Lookup(req.ServerId)
+	if cc == nil {
+		wait, cancel := context.WithTimeout(ctx, 10*time.Second)
+		defer cancel()
+		cc, _, err = s.srv.SpecificClientAttachableConn(wait, client.clientID, core.SpecificClientAttachableConnOpts{})
+		if err != nil {
+			return status.Errorf(codes.Unavailable, "reverse session: %v", err)
+		}
+	}
+	release, err := sock.RegisterListener(ctx, cc, req.SocketId, req.ServerId)
+	if err != nil {
+		return err
+	}
+	defer release()
+	if err := stream.Send(&streams.Listening{}); err != nil {
+		return err
+	}
+	_, err = stream.Recv()
+	if errors.Is(err, io.EOF) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	return status.Error(codes.InvalidArgument, "one socket per registration")
 }
 
 func (s *socketServer) Connect(stream streams.Socket_ConnectServer) (rerr error) {
@@ -57,15 +109,9 @@ func (s *socketServer) Connect(stream streams.Socket_ConnectServer) (rerr error)
 		}()
 	}
 
-	ctx = s.srv.clientRequestContext(ctx, client)
-	schema, err := client.servedMods.Schema(ctx)
+	ctx, sock, err := s.resolveSocket(ctx, client, ids[0])
 	if err != nil {
-		return status.Errorf(codes.Internal, "get schema: %v", err)
-	}
-	ctx = dagql.ContextWithServer(ctx, schema)
-	sock, err := loadSocket(ctx, schema, ids[0])
-	if err != nil {
-		return status.Errorf(codes.InvalidArgument, "load socket: %v", err)
+		return err
 	}
 	conn, err := sock.Connect(ctx)
 	if err != nil {
@@ -154,6 +200,20 @@ func writeToSocket(stream streams.Socket_ConnectServer, conn core.SocketConn) er
 
 // loadSocket loads a Socket from its encoded ID, with the schema that the
 // client is served.
+func (s *socketServer) resolveSocket(ctx context.Context, client *clientRuntime, id string) (context.Context, *core.Socket, error) {
+	ctx = s.srv.clientRequestContext(ctx, client)
+	schema, err := client.servedMods.Schema(ctx)
+	if err != nil {
+		return ctx, nil, status.Errorf(codes.Internal, "get schema: %v", err)
+	}
+	ctx = dagql.ContextWithServer(ctx, schema)
+	sock, err := loadSocket(ctx, schema, id)
+	if err != nil {
+		return ctx, nil, status.Errorf(codes.InvalidArgument, "load socket: %v", err)
+	}
+	return ctx, sock, nil
+}
+
 func loadSocket(ctx context.Context, schema *dagql.Server, encodedID string) (*core.Socket, error) {
 	var id call.ID
 	if err := id.Decode(encodedID); err != nil {

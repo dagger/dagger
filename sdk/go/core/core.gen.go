@@ -19538,6 +19538,16 @@ func (r *Query) Naming(opts ...NamingOpts) *Naming {
 	}
 }
 
+// A new socket served by the calling client. Each call creates a different socket.
+func (r *Query) NativeSocket() *Socket {
+	q := r.query.Select("nativeSocket")
+
+	return &Socket{
+		query:     q,
+		refetchID: r.refetchID,
+	}
+}
+
 // Load any object by its ID.
 func (r *Query) Node(ctx context.Context, id ID) (Node, error) {
 	q := r.query.Select("node")
@@ -27774,6 +27784,12 @@ func NewModuleSource(refString string, opts ...ModuleSourceOpts) *ModuleSource {
 func NewNaming(opts ...NamingOpts) *Naming {
 	root := initRoot()
 	return root.Naming(opts...)
+}
+
+// A new socket served by the calling client. Each call creates a different socket.
+func NativeSocket() *Socket {
+	root := initRoot()
+	return root.NativeSocket()
 }
 
 // Load any object by its ID.

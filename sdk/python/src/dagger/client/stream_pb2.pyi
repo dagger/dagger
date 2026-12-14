@@ -4,6 +4,18 @@ from typing import ClassVar as _ClassVar, Optional as _Optional
 
 DESCRIPTOR: _descriptor.FileDescriptor
 
+class ListenRequest(_message.Message):
+    __slots__ = ("socket_id", "server_id")
+    SOCKET_ID_FIELD_NUMBER: _ClassVar[int]
+    SERVER_ID_FIELD_NUMBER: _ClassVar[int]
+    socket_id: str
+    server_id: str
+    def __init__(self, socket_id: _Optional[str] = ..., server_id: _Optional[str] = ...) -> None: ...
+
+class Listening(_message.Message):
+    __slots__ = ()
+    def __init__(self) -> None: ...
+
 class ConnectionData(_message.Message):
     __slots__ = ("data", "close_write")
     DATA_FIELD_NUMBER: _ClassVar[int]

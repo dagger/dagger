@@ -17031,6 +17031,15 @@ impl Query {
         let query = self.selection.select("defaultPlatform");
         query.execute(self.graphql_client.clone()).await
     }
+    /// A new socket served by the calling client. Each call creates a different socket.
+    pub fn native_socket(&self) -> Socket {
+        let query = self.selection.select("nativeSocket");
+        Socket {
+            proc: self.proc.clone(),
+            selection: query,
+            graphql_client: self.graphql_client.clone(),
+        }
+    }
     /// A service with no endpoints. Add endpoints with Service.withEndpoint.
     pub fn service(&self) -> Service {
         let query = self.selection.select("service");

@@ -17281,6 +17281,14 @@ class Query(Root):
         _ctx = self._select("naming", _args)
         return Naming(_ctx)
 
+    def native_socket(self) -> "Socket":
+        """A new socket served by the calling client. Each call creates a
+        different socket.
+        """
+        _args: list[Arg] = []
+        _ctx = self._select("nativeSocket", _args)
+        return Socket(_ctx)
+
     async def node(self, id: Type) -> Node | None:
         """Load any object by its ID."""
         _args = [

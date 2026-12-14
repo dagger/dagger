@@ -21,6 +21,23 @@ service Socket {
   rpc Connect(stream ConnectionData) returns (stream ConnectionData);
 }
 
+// A listener has one registration stream for its lifetime. This service
+// runs on the engine only. The SDK serves Socket.Connect in reverse.
+service SocketListener {
+  // Send one registration. The engine acknowledges it after installing the
+  // route. End the request stream to unregister. Cancellation also removes it.
+  rpc Listen(stream ListenRequest) returns (stream Listening);
+}
+
+message ListenRequest {
+  // The ID returned by Query.nativeSocket.
+  string socket_id = 1;
+  // The SDK connection assigned by the session during upgrade.
+  string server_id = 2;
+}
+
+message Listening {}
+
 message ConnectionData {
   // Bytes of the connection.
   bytes data = 1;

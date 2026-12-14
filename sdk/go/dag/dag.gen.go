@@ -246,6 +246,13 @@ func Naming(opts ...core.NamingOpts) *core.Naming {
 	return core.NewNaming(opts...)
 }
 
+// A new socket served by the calling client. Each call creates a different socket.
+//
+// Deprecated: use dagger.io/dagger/core.NativeSocket instead.
+func NativeSocket() *core.Socket {
+	return core.NativeSocket()
+}
+
 // Load any object by its ID.
 //
 // Deprecated: use dagger.io/dagger/core.NewNode instead.

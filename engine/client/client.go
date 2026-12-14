@@ -23,7 +23,9 @@ import (
 	"sync/atomic"
 	"time"
 
+	"dagger.io/dagger/engineconn/streams"
 	"github.com/Khan/genqlient/graphql"
+	"github.com/dagger/dagger/engine/session/sockets"
 	controlapi "github.com/dagger/dagger/internal/buildkit/api/services/control"
 	bkclient "github.com/dagger/dagger/internal/buildkit/client"
 	bkauth "github.com/dagger/dagger/internal/buildkit/session/auth"
@@ -212,6 +214,7 @@ type Params struct {
 }
 
 type Client struct {
+	nativeServers sockets.Router
 	Params
 
 	eg *errgroup.Group
@@ -763,6 +766,7 @@ func (c *Client) startSession(ctx context.Context) (rerr error) {
 		}
 	}()
 
+	attachables = append(attachables, &c.nativeServers)
 	c.sessionSrv, err = ConnectSessionAttachables(ctx,
 		sessionConn,
 		c.AppendHTTPRequestHeaders(http.Header{}),
@@ -853,6 +857,7 @@ func (c *Client) startE2ESession(ctx context.Context, callerSessionConn *grpc.Cl
 		pipe.NewPipeProxy(pipe.NewPipeClient(callerSessionConn)),
 		prompt.NewPromptProxy(prompt.NewPromptClient(callerSessionConn)),
 		store.NewStoreProxy(callerSessionConn),
+		&sockets.Router{Upstream: callerSessionConn},
 	}
 
 	sessionConn, err := c.DialContext(ctx, "", "")
@@ -1912,6 +1917,11 @@ func (c *Client) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	if err := c.SessionLost(); err != nil {
 		writeSessionLost(w, r, err)
+		return
+	}
+
+	if r.URL.Path == streams.ServerPath {
+		c.nativeServers.ServeHTTP(w, r)
 		return
 	}
 

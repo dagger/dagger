@@ -593,6 +593,20 @@ defmodule Dagger.Client do
   end
 
   @doc """
+  A new socket served by the calling client. Each call creates a different socket.
+  """
+  @spec native_socket(t()) :: Dagger.Socket.t()
+  def native_socket(%__MODULE__{} = client) do
+    query_builder =
+      client.query_builder |> QB.select("nativeSocket")
+
+    %Dagger.Socket{
+      query_builder: query_builder,
+      client: client.client
+    }
+  end
+
+  @doc """
   Load any object by its ID.
   """
   @spec node(t(), String.t()) :: {:ok, Dagger.Node.t() | nil} | {:error, term()}

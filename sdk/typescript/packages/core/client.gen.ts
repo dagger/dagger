@@ -19847,6 +19847,17 @@ export class Client extends BaseClient {
   }
 
   /**
+   * A new socket served by the calling client. Each call creates a different socket.
+   */
+  nativeSocket = (): Socket => {
+
+    const ctx = this._ctx.select(
+      "nativeSocket",
+    )
+    return new Socket(ctx)
+  }
+
+  /**
    * Load any object by its ID.
    */
   node = async (id: ID): Promise<Node | null> => {
