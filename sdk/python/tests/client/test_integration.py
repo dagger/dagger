@@ -285,3 +285,57 @@ async def test_socket_forward(alpine_image: str):
                 await client.send_eof()
                 assert b"".join([data async for data in client]) == b"hello"
             tg.cancel_scope.cancel()
+
+
+async def test_socket_listen(alpine_image: str):
+    import anyio
+
+    from dagger import socket
+
+    async def serve_http(listener):
+        async with await listener.accept() as conn:
+            assert (await conn.receive()).startswith(b"GET ")
+            await conn.send(b"HTTP/1.0 200 OK\r\nContent-Length: 5\r\n\r\nhello")
+            await conn.send_eof()
+
+    async def reply(listener):
+        async with await listener.accept() as conn:
+            await conn.send(b"ready")
+            await conn.send_eof()
+            assert b"".join([data async for data in conn]) == b"reply"
+
+    with anyio.fail_after(45):
+        socket_id = await dag.native_socket().id()
+        async with (
+            await socket.listen(socket_id) as first,
+            await socket.listen(dag.native_socket()) as second,
+            anyio.create_task_group() as group,
+        ):
+            group.start_soon(serve_http, first)
+            group.start_soon(reply, second)
+            svc = dag.service().with_endpoint(
+                "http", first.socket.as_service_endpoint().with_tcp_port(8000)
+            )
+            async with await socket.dial(second.socket) as client:
+                assert b"".join([data async for data in client]) == b"ready"
+                await client.send(b"reply")
+                await client.send_eof()
+            out = await (
+                dag.container()
+                .from_(alpine_image)
+                .with_service_binding("app", svc)
+                .with_exec(["wget", "-qO-", "http://app:8000"])
+                .stdout()
+            )
+            assert out == "hello"
+        with pytest.raises(socket.SocketError, match="no server"):
+            await socket.dial(first.socket)
+        async with await socket.listen(socket_id) as replacement:
+            assert await replacement.socket.id() == socket_id
+        with pytest.raises(socket.SocketError, match="only a native socket"):
+            await socket.listen(
+                dag.container()
+                .from_(alpine_image)
+                .as_stdio_server(args=["cat"])
+                .socket()
+            )

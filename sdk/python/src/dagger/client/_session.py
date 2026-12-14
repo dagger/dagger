@@ -101,6 +101,14 @@ class ClientSession(ResourceManager):
         self._session: AsyncClientSession | None = None
 
     @cached_property
+    def reverse_server(self):
+        from dagger.client._reverse import ReverseServer
+
+        server = ReverseServer(self.conn)
+        self.stack.push_async_callback(server.aclose)
+        return server
+
+    @cached_property
     def grpc_channel(self):
         """Open one gRPC channel on the session port when first needed."""
         import grpc
