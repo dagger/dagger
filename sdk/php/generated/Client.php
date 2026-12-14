@@ -311,6 +311,15 @@ class Client extends Client\AbstractClient implements Client\IdAble, Node
     }
 
     /**
+     * A service with no endpoints. Add endpoints with Service.withEndpoint.
+     */
+    public function service(): Service
+    {
+        $innerQueryBuilder = new \Dagger\Client\QueryBuilder('service');
+        return new \Dagger\Service($this->client, $this->queryBuilderChain->chain($innerQueryBuilder));
+    }
+
+    /**
      * Create a new module source instance from a source ref string
      */
     public function moduleSource(

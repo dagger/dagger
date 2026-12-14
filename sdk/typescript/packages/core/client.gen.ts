@@ -724,6 +724,54 @@ export type ContainerAsServiceOpts = {
   noInit?: boolean
 }
 
+export type ContainerAsStdioServerOpts = {
+  /**
+   * Command to run instead of the container's default command (e.g., ["node", "mcp-server.js"]).
+   * 
+   * If empty, the container's default command is used.
+   */
+  args?: string[]
+
+  /**
+   * If the container has an entrypoint, prepend it to the args.
+   */
+  useEntrypoint?: boolean
+
+  /**
+   * Disable Dagger API access for the executed command. By default, commands can connect to the current Dagger engine.
+   */
+  disableDaggerInDagger?: boolean
+
+  /**
+   * @deprecated Commands can access Dagger by default. Use "disableDaggerInDagger" to opt out.
+   */
+  experimentalPrivilegedNesting?: boolean
+
+  /**
+   * Connect Dagger clients started by the command to the current engine as new sessions, instead of as clients of the current session. Each connection gets its own session, released when that client closes.
+   * 
+   * The command reaches the engine through DAGGER_ENGINE, so SDKs run a Dagger CLI: set _EXPERIMENTAL_DAGGER_CLI_BIN to one in the container, or let the SDK download one.
+   * 
+   * Cannot be combined with "disableDaggerInDagger".
+   */
+  daggerInDaggerNewSession?: boolean
+
+  /**
+   * Execute the command with all root capabilities. This is similar to running a command with "sudo" or executing "docker run" with the "--privileged" flag. Containerization does not provide any security guarantees when using this option. It should only be used when absolutely necessary and only with trusted commands.
+   */
+  insecureRootCapabilities?: boolean
+
+  /**
+   * Replace "${VAR}" or "$VAR" in the args according to the current environment variables defined in the container (e.g. "/$VAR/foo").
+   */
+  expand?: boolean
+
+  /**
+   * If set, skip the automatic init process injected into containers by default.
+   */
+  noInit?: boolean
+}
+
 export type ContainerAsTarballOpts = {
   /**
    * Identifiers for other platform specific containers.
@@ -1262,6 +1310,11 @@ export type ContainerWithExposedPortOpts = {
    * Skip the health check when run as a service.
    */
   experimentalSkipHealthcheck?: boolean
+
+  /**
+   * The endpoint name when the container runs as a service. Defaults to the protocol and port number, for example "tcp-80".
+   */
+  name?: string
 }
 
 export type ContainerWithFileOpts = {
@@ -1511,6 +1564,13 @@ export type ContainerWithRunOpts = {
    * Override whether the shell has all root capabilities.
    */
   insecureRootCapabilities?: boolean
+}
+
+export type ContainerWithServiceEndpointVariableOpts = {
+  /**
+   * The URL scheme. Default: the appProtocol of the endpoint. With no scheme, the value is "host:port".
+   */
+  scheme?: string
 }
 
 export type ContainerWithShellOpts = {
@@ -2300,6 +2360,75 @@ export function FileTypeNameToValue(name: string): FileType {
       return name as FileType
   }
 }
+/**
+ * How a binding can forward a service endpoint. Each level permits less forwarding than the level before it.
+ */
+export enum ForwardLevel {
+
+  /**
+   * Forwarding is permitted to a unix socket, to any TCP port, or to a native connection.
+   */
+  AnyProtocol = "ANY_PROTOCOL",
+
+  /**
+   * Forwarding is permitted only at the IP layer: all ports, UDP, and the IP address of the client are kept.
+   * 
+   * Use this for FTP, SIP, and access control by IP address. Only a port of a container can have this level.
+   */
+  IP = "IP",
+
+  /**
+   * Forwarding is permitted only to a TCP port.
+   * 
+   * Use this for servers whose clients connect again to the same address, for example to follow URLs.
+   */
+  TCPAnyPort = "TCP_ANY_PORT",
+
+  /**
+   * Forwarding is permitted only to a TCP port with the same number.
+   * 
+   * Use this for servers that tell clients their port.
+   */
+  TCPSamePort = "TCP_SAME_PORT",
+}
+
+/**
+ * Utility function to convert a ForwardLevel value to its name so
+ * it can be uses as argument to call a exposed function.
+ */
+export function ForwardLevelValueToName(value: ForwardLevel): string {
+  switch (value) {
+    case ForwardLevel.AnyProtocol:
+      return "ANY_PROTOCOL"
+    case ForwardLevel.IP:
+      return "IP"
+    case ForwardLevel.TCPAnyPort:
+      return "TCP_ANY_PORT"
+    case ForwardLevel.TCPSamePort:
+      return "TCP_SAME_PORT"
+    default:
+      return value
+  }
+}
+
+/**
+ * Utility function to convert a ForwardLevel name to its value so
+ * it can be properly used inside the module runtime.
+ */
+export function ForwardLevelNameToValue(name: string): ForwardLevel {
+  switch (name) {
+    case "ANY_PROTOCOL":
+      return ForwardLevel.AnyProtocol
+    case "IP":
+      return ForwardLevel.IP
+    case "TCP_ANY_PORT":
+      return ForwardLevel.TCPAnyPort
+    case "TCP_SAME_PORT":
+      return ForwardLevel.TCPSamePort
+    default:
+      return name as ForwardLevel
+  }
+}
 export type FunctionWithArgOpts = {
   /**
    * A doc string for the argument, if any
@@ -2700,26 +2829,6 @@ export type HostServiceOpts = {
    * Upstream host to forward traffic to.
    */
   host?: string
-}
-
-export type HostTunnelOpts = {
-  /**
-   * Map each service port to the same port on the host, as if the service were running natively.
-   * 
-   * Note: enabling may result in port conflicts.
-   */
-  native?: boolean
-
-  /**
-   * Configure explicit port forwarding rules for the tunnel.
-   * 
-   * If a port's frontend is unspecified or 0, a random port will be chosen by the host.
-   * 
-   * If no ports are given, all of the service's ports are forwarded. If native is true, each port maps to the same port on the host. If native is false, each port maps to a random port chosen by the host.
-   * 
-   * If ports are given and native is true, the ports are additive.
-   */
-  ports?: PortForward[]
 }
 
 /**
@@ -3872,18 +3981,6 @@ export function ReturnTypeNameToValue(name: string): ReturnType {
       return name as ReturnType
   }
 }
-export type ServiceEndpointOpts = {
-  /**
-   * The exposed port number for the endpoint
-   */
-  port?: number
-
-  /**
-   * Return a URL with the given scheme, eg. http for http://
-   */
-  scheme?: string
-}
-
 export type ServicePortsOpts = {
   /**
    * Return only container ports declared before startup. Other service types return an empty list.
@@ -7375,6 +7472,35 @@ export class Container extends BaseClient {
   }
 
   /**
+   * Turn the container into a stdio server: an endpoint that starts a new process for each connection.
+   * 
+   * The connection is the stdin and the stdout of the process. Its stderr goes to the logs.
+   * 
+   * When the process exits with an error, the connection is aborted with that error.
+   * @param opts.args Command to run instead of the container's default command (e.g., ["node", "mcp-server.js"]).
+   * 
+   * If empty, the container's default command is used.
+   * @param opts.useEntrypoint If the container has an entrypoint, prepend it to the args.
+   * @param opts.disableDaggerInDagger Disable Dagger API access for the executed command. By default, commands can connect to the current Dagger engine.
+   * @param opts.daggerInDaggerNewSession Connect Dagger clients started by the command to the current engine as new sessions, instead of as clients of the current session. Each connection gets its own session, released when that client closes.
+   * 
+   * The command reaches the engine through DAGGER_ENGINE, so SDKs run a Dagger CLI: set _EXPERIMENTAL_DAGGER_CLI_BIN to one in the container, or let the SDK download one.
+   * 
+   * Cannot be combined with "disableDaggerInDagger".
+   * @param opts.insecureRootCapabilities Execute the command with all root capabilities. This is similar to running a command with "sudo" or executing "docker run" with the "--privileged" flag. Containerization does not provide any security guarantees when using this option. It should only be used when absolutely necessary and only with trusted commands.
+   * @param opts.expand Replace "${VAR}" or "$VAR" in the args according to the current environment variables defined in the container (e.g. "/$VAR/foo").
+   * @param opts.noInit If set, skip the automatic init process injected into containers by default.
+   */
+  asStdioServer = (opts?: ContainerAsStdioServerOpts): ServiceEndpoint => {
+
+    const ctx = this._ctx.select(
+      "asStdioServer",
+      { ...opts },
+    )
+    return new ServiceEndpoint(ctx)
+  }
+
+  /**
    * Package the container state as an OCI image, and return it as a tar archive
    * @param opts.platformVariants Identifiers for other platform specific containers.
    * 
@@ -8314,6 +8440,7 @@ export class Container extends BaseClient {
    * @param opts.protocol Network protocol. Example: "tcp"
    * @param opts.description Port description. Example: "payment API endpoint"
    * @param opts.experimentalSkipHealthcheck Skip the health check when run as a service.
+   * @param opts.name The endpoint name when the container runs as a service. Defaults to the protocol and port number, for example "tcp-80".
    */
   withExposedPort = (port: number, opts?: ContainerWithExposedPortOpts): Container => {
 	const metadata = {
@@ -8324,6 +8451,23 @@ export class Container extends BaseClient {
     const ctx = this._ctx.select(
       "withExposedPort",
       { port, ...opts, __metadata: metadata },
+    )
+    return new Container(ctx)
+  }
+
+  /**
+   * Expose a unix socket when the container runs as a service. An OCI label keeps it, so that a published image keeps it.
+   * 
+   * The service gets an endpoint for it, named for its file name without extension: "/run/docker.sock" is "docker".
+   * 
+   * The service is ready only when the socket accepts connections.
+   * @param path Absolute path of the socket in the container. Example: "/run/docker.sock"
+   */
+  withExposedUnixSocket = (path: string): Container => {
+
+    const ctx = this._ctx.select(
+      "withExposedUnixSocket",
+      { path },
     )
     return new Container(ctx)
   }
@@ -8646,6 +8790,22 @@ export class Container extends BaseClient {
   }
 
   /**
+   * Set an environment variable to the URL of an endpoint of a bound service, for example "http://http.api:8080".
+   * @param name The name of the environment variable.
+   * @param alias The alias of the service binding.
+   * @param endpoint The name of the endpoint.
+   * @param opts.scheme The URL scheme. Default: the appProtocol of the endpoint. With no scheme, the value is "host:port".
+   */
+  withServiceEndpointVariable = (name: string, alias: string, endpoint: string, opts?: ContainerWithServiceEndpointVariableOpts): Container => {
+
+    const ctx = this._ctx.select(
+      "withServiceEndpointVariable",
+      { name, alias, endpoint, ...opts },
+    )
+    return new Container(ctx)
+  }
+
+  /**
    * Set the shell used by terminal() and withRun().
    * @param interactive Command arguments for interactive use. Example: ["sh"].
    * @param opts.batch Command arguments for batch use. The script is appended as one argument. Defaults to interactive followed by "-c".
@@ -8829,6 +8989,19 @@ export class Container extends BaseClient {
     const ctx = this._ctx.select(
       "withoutExposedPort",
       { port, ...opts, __metadata: metadata },
+    )
+    return new Container(ctx)
+  }
+
+  /**
+   * Unexpose a previously exposed unix socket.
+   * @param path Absolute path of the socket to unexpose.
+   */
+  withoutExposedUnixSocket = (path: string): Container => {
+
+    const ctx = this._ctx.select(
+      "withoutExposedUnixSocket",
+      { path },
     )
     return new Container(ctx)
   }
@@ -11943,6 +12116,8 @@ export class File extends BaseClient {
 
 
 
+
+
 /**
  * Function represents a resolver provided by a Module.
  * 
@@ -14628,26 +14803,20 @@ export class Host extends BaseClient {
   }
 
   /**
-   * Creates a tunnel that forwards traffic from the host to a service.
-   * @param service Service to send traffic from the tunnel.
-   * @param opts.native Map each service port to the same port on the host, as if the service were running natively.
+   * Make the TCP endpoints of a service available on the host, at their TCP ports.
    * 
-   * Note: enabling may result in port conflicts.
-   * @param opts.ports Configure explicit port forwarding rules for the tunnel.
+   * The tunnel listens on all network interfaces of the host. An endpoint with the TCP port 0 gets a random port.
    * 
-   * If a port's frontend is unspecified or 0, a random port will be chosen by the host.
-   * 
-   * If no ports are given, all of the service's ports are forwarded. If native is true, each port maps to the same port on the host. If native is false, each port maps to a random port chosen by the host.
-   * 
-   * If ports are given and native is true, the ports are additive.
+   * It fails for an endpoint at the forward level IP. It skips UDP endpoints.
+   * @param service The service.
    */
-  tunnel = (service: Service, opts?: HostTunnelOpts): Service => {
+  tunnel = (service: Service): HostTunnel => {
 
     const ctx = this._ctx.select(
       "tunnel",
-      { service, ...opts },
+      { service },
     )
-    return new Service(ctx)
+    return new HostTunnel(ctx)
   }
 
   /**
@@ -14661,6 +14830,103 @@ export class Host extends BaseClient {
       { path },
     )
     return new Socket(ctx)
+  }
+}
+
+/**
+ * The TCP endpoints of a service, available on the host of the client.
+ */
+export class HostTunnel extends BaseClient {
+  private readonly _id?: ID | undefined = undefined
+  private readonly _address?: string | undefined = undefined
+  private readonly _start?: ID | undefined = undefined
+  private readonly _stop?: Void | undefined = undefined
+
+  /**
+   * Constructor is used for internal usage only, do not create object from it.
+   */
+   constructor(
+    ctx?: Context,
+     _id?: ID,
+     _address?: string,
+     _start?: ID,
+     _stop?: Void,
+   ) {
+     super(ctx)
+
+     this._id = _id
+     this._address = _address
+     this._start = _start
+     this._stop = _stop
+   }
+
+  /**
+   * A unique identifier for this HostTunnel.
+   */
+  id = async (): Promise<ID> => {
+    if (this._id) {
+      return this._id
+    }
+
+    const ctx = this._ctx.select(
+      "id",
+    )
+
+    const response: Awaited<ID> = await ctx.execute()
+
+    
+    return response
+  }
+
+  /**
+   * The address of an endpoint on the host, for example "localhost:54112". The tunnel starts if it does not run.
+   * @param endpoint The name of the endpoint.
+   */
+  address = async (endpoint: string): Promise<string> => {
+    if (this._address) {
+      return this._address
+    }
+
+    const ctx = this._ctx.select(
+      "address",
+      { endpoint},
+    )
+
+    const response: Awaited<string> = await ctx.execute()
+
+    
+    return response
+  }
+
+  /**
+   * Start the tunnel.
+   */
+  start = async (): Promise<HostTunnel> => {
+    const ctx = this._ctx.select(
+      "start",
+    )
+
+    const response: Awaited<ID> = await ctx.execute()
+
+    
+    return new HostTunnel(ctx.copy().selectNode(response, "HostTunnel"))
+  }
+
+  /**
+   * Stop the tunnel.
+   */
+  stop = async (): Promise<void> => {
+    if (this._stop) {
+      return
+    }
+
+    const ctx = this._ctx.select(
+      "stop",
+    )
+
+    await ctx.execute()
+
+    
   }
 }
 
@@ -19652,6 +19918,17 @@ export class Client extends BaseClient {
   }
 
   /**
+   * A service with no endpoints. Add endpoints with Service.withEndpoint.
+   */
+  service = (): Service => {
+
+    const ctx = this._ctx.select(
+      "service",
+    )
+    return new Service(ctx)
+  }
+
+  /**
    * Sets a secret given a user defined name to its plaintext and returns the secret.
    * 
    * The plaintext value is limited to a size of 128000 bytes.
@@ -20382,11 +20659,10 @@ export class Secret extends BaseClient {
 }
 
 /**
- * A content-addressed service providing TCP connectivity.
+ * A set of named endpoints with one lifecycle. The service starts when a client needs one of its endpoints, and stops when no client needs it.
  */
 export class Service extends BaseClient {
   private readonly _id?: ID | undefined = undefined
-  private readonly _endpoint?: string | undefined = undefined
   private readonly _hostname?: string | undefined = undefined
   private readonly _start?: ID | undefined = undefined
   private readonly _stop?: ID | undefined = undefined
@@ -20399,7 +20675,6 @@ export class Service extends BaseClient {
    constructor(
     ctx?: Context,
      _id?: ID,
-     _endpoint?: string,
      _hostname?: string,
      _start?: ID,
      _stop?: ID,
@@ -20409,7 +20684,6 @@ export class Service extends BaseClient {
      super(ctx)
 
      this._id = _id
-     this._endpoint = _endpoint
      this._hostname = _hostname
      this._start = _start
      this._stop = _stop
@@ -20436,26 +20710,27 @@ export class Service extends BaseClient {
   }
 
   /**
-   * Retrieves an endpoint that clients can use to reach this container.
-   * 
-   * If no port is specified, the first exposed port is used. If none exist an error is returned.
-   * 
-   * If a scheme is specified, a URL is returned. Otherwise, a host:port pair is returned.
-   * @param opts.port The exposed port number for the endpoint
-   * @param opts.scheme Return a URL with the given scheme, eg. http for http://
+   * The endpoint with this name.
+   * @param name The name of the endpoint. Example: "tcp-80"
    */
-  endpoint = async (
-    opts?: ServiceEndpointOpts): Promise<string> => {
-    if (this._endpoint) {
-      return this._endpoint
-    }
+  endpoint = (name: string): ServiceEndpoint => {
 
     const ctx = this._ctx.select(
       "endpoint",
-      { ...opts},
+      { name },
+    )
+    return new ServiceEndpoint(ctx)
+  }
+
+  /**
+   * The names of the endpoints.
+   */
+  endpoints = async (): Promise<string[]> => {
+    const ctx = this._ctx.select(
+      "endpoints",
     )
 
-    const response: Awaited<string> = await ctx.execute()
+    const response: Awaited<string[]> = await ctx.execute()
 
     
     return response
@@ -20579,6 +20854,36 @@ export class Service extends BaseClient {
   }
 
   /**
+   * Add an endpoint, or replace the endpoint with this name.
+   * 
+   * The endpoint keeps its backend: services that share endpoints of one container start that container one time.
+   * @param name The name of the endpoint. Use a-z, 0-9 and hyphens.
+   * @param endpoint The endpoint.
+   */
+  withEndpoint = (name: string, endpoint: ServiceEndpoint): Service => {
+
+    const ctx = this._ctx.select(
+      "withEndpoint",
+      { name, endpoint },
+    )
+    return new Service(ctx)
+  }
+
+  /**
+   * Rename an endpoint. The new name must not belong to another endpoint.
+   * @param oldName The current name of the endpoint.
+   * @param newName The new name of the endpoint. Use a-z, 0-9 and hyphens.
+   */
+  withEndpointName = (oldName: string, newName: string): Service => {
+
+    const ctx = this._ctx.select(
+      "withEndpointName",
+      { oldName, newName },
+    )
+    return new Service(ctx)
+  }
+
+  /**
    * Configures a hostname which can be used by clients within the session to reach this container.
    * @param hostname The hostname to use.
    */
@@ -20587,6 +20892,33 @@ export class Service extends BaseClient {
     const ctx = this._ctx.select(
       "withHostname",
       { hostname },
+    )
+    return new Service(ctx)
+  }
+
+  /**
+   * Set the TCP binding port of an existing endpoint. The server port stays the same.
+   * @param name The name of the endpoint.
+   * @param port The port. 0 is a random port, only for Host.tunnel.
+   */
+  withTcpPort = (name: string, port: number): Service => {
+
+    const ctx = this._ctx.select(
+      "withTcpPort",
+      { name, port },
+    )
+    return new Service(ctx)
+  }
+
+  /**
+   * Remove the endpoint with this name.
+   * @param name The name of the endpoint.
+   */
+  withoutEndpoint = (name: string): Service => {
+
+    const ctx = this._ctx.select(
+      "withoutEndpoint",
+      { name },
     )
     return new Service(ctx)
   }
@@ -20602,7 +20934,231 @@ export class Service extends BaseClient {
 }
 
 /**
- * A Unix or TCP/IP socket that can be mounted into a container.
+ * One way to connect to a service: a port, a unix socket, a stdio server, or any socket. A backend serves it, and a binding puts it in a network.
+ */
+export class ServiceEndpoint extends BaseClient {
+  private readonly _id?: ID | undefined = undefined
+  private readonly _appProtocol?: string | undefined = undefined
+  private readonly _forwardLevel?: ForwardLevel | undefined = undefined
+  private readonly _tcpPort?: number | undefined = undefined
+  private readonly _unixPath?: string | undefined = undefined
+
+  /**
+   * Constructor is used for internal usage only, do not create object from it.
+   */
+   constructor(
+    ctx?: Context,
+     _id?: ID,
+     _appProtocol?: string,
+     _forwardLevel?: ForwardLevel,
+     _tcpPort?: number,
+     _unixPath?: string,
+   ) {
+     super(ctx)
+
+     this._id = _id
+     this._appProtocol = _appProtocol
+     this._forwardLevel = _forwardLevel
+     this._tcpPort = _tcpPort
+     this._unixPath = _unixPath
+   }
+
+  /**
+   * A unique identifier for this ServiceEndpoint.
+   */
+  id = async (): Promise<ID> => {
+    if (this._id) {
+      return this._id
+    }
+
+    const ctx = this._ctx.select(
+      "id",
+    )
+
+    const response: Awaited<ID> = await ctx.execute()
+
+    
+    return response
+  }
+
+  /**
+   * The IANA service name of the protocol, for example "http". It gives the URL scheme and the default TCP port.
+   */
+  appProtocol = async (): Promise<string> => {
+    if (this._appProtocol) {
+      return this._appProtocol
+    }
+
+    const ctx = this._ctx.select(
+      "appProtocol",
+    )
+
+    const response: Awaited<string> = await ctx.execute()
+
+    
+    return response
+  }
+
+  /**
+   * How a binding can forward the endpoint. Default: ANY_PROTOCOL. A UDP port is always IP.
+   */
+  forwardLevel = async (): Promise<ForwardLevel> => {
+    if (this._forwardLevel) {
+      return this._forwardLevel
+    }
+
+    const ctx = this._ctx.select(
+      "forwardLevel",
+    )
+
+    const response: Awaited<ForwardLevel> = await ctx.execute()
+
+    return ForwardLevelNameToValue(response)
+  }
+
+  /**
+   * The socket of the endpoint. Connect to it from native code, or mount it with Container.withUnixSocket.
+   * 
+   * It fails at the forward level IP.
+   */
+  socket = (): Socket => {
+
+    const ctx = this._ctx.select(
+      "socket",
+    )
+    return new Socket(ctx)
+  }
+
+  /**
+   * The port of a TCP binding. 0 is a random port. Null is no TCP binding.
+   * 
+   * Default: the port of the server, or the port of appProtocol.
+   */
+  tcpPort = async (): Promise<number> => {
+    if (this._tcpPort) {
+      return this._tcpPort
+    }
+
+    const ctx = this._ctx.select(
+      "tcpPort",
+    )
+
+    const response: Awaited<number> = await ctx.execute()
+
+    
+    return response
+  }
+
+  /**
+   * The path of a unix socket binding. Null is no unix socket binding.
+   * 
+   * Default: the path of the server, for a unix socket.
+   */
+  unixPath = async (): Promise<string> => {
+    if (this._unixPath) {
+      return this._unixPath
+    }
+
+    const ctx = this._ctx.select(
+      "unixPath",
+    )
+
+    const response: Awaited<string> = await ctx.execute()
+
+    
+    return response
+  }
+
+  /**
+   * Set the IANA service name of the protocol.
+   * @param protocol The IANA service name. Example: "http"
+   */
+  withAppProtocol = (protocol: string): ServiceEndpoint => {
+
+    const ctx = this._ctx.select(
+      "withAppProtocol",
+      { protocol },
+    )
+    return new ServiceEndpoint(ctx)
+  }
+
+  /**
+   * Set how a binding can forward the endpoint. A setting that breaks the level fails.
+   * @param level The forward level.
+   */
+  withForwardLevel = (level: ForwardLevel): ServiceEndpoint => {
+	const metadata = {
+	    level: { is_enum: true, value_to_name: ForwardLevelValueToName },
+	}
+
+
+    const ctx = this._ctx.select(
+      "withForwardLevel",
+      { level, __metadata: metadata },
+    )
+    return new ServiceEndpoint(ctx)
+  }
+
+  /**
+   * Set the port of a TCP binding.
+   * @param port The port. 0 is a random port, only for Host.tunnel.
+   */
+  withTcpPort = (port: number): ServiceEndpoint => {
+
+    const ctx = this._ctx.select(
+      "withTcpPort",
+      { port },
+    )
+    return new ServiceEndpoint(ctx)
+  }
+
+  /**
+   * Set the path of a unix socket binding.
+   * @param path The absolute path. Example: "/run/docker.sock"
+   */
+  withUnixPath = (path: string): ServiceEndpoint => {
+
+    const ctx = this._ctx.select(
+      "withUnixPath",
+      { path },
+    )
+    return new ServiceEndpoint(ctx)
+  }
+
+  /**
+   * Remove the TCP binding.
+   */
+  withoutTcpPort = (): ServiceEndpoint => {
+
+    const ctx = this._ctx.select(
+      "withoutTcpPort",
+    )
+    return new ServiceEndpoint(ctx)
+  }
+
+  /**
+   * Remove the unix socket binding.
+   */
+  withoutUnixPath = (): ServiceEndpoint => {
+
+    const ctx = this._ctx.select(
+      "withoutUnixPath",
+    )
+    return new ServiceEndpoint(ctx)
+  }
+
+  /**
+   * Call the provided function with current ServiceEndpoint.
+   *
+   * This is useful for reusability and readability by not breaking the calling chain.
+   */
+  with = (arg: (param: ServiceEndpoint) => ServiceEndpoint) => {
+    return arg(this)
+  }
+}
+
+/**
+ * A Unix or TCP/IP socket that can be mounted into a container, or that a client can connect to.
  */
 export class Socket extends BaseClient {
   private readonly _id?: ID | undefined = undefined
@@ -20635,6 +21191,17 @@ export class Socket extends BaseClient {
 
     
     return response
+  }
+
+  /**
+   * An endpoint that connects to this socket. Add it to a service with Service.withEndpoint.
+   */
+  asServiceEndpoint = (): ServiceEndpoint => {
+
+    const ctx = this._ctx.select(
+      "asServiceEndpoint",
+    )
+    return new ServiceEndpoint(ctx)
   }
 }
 

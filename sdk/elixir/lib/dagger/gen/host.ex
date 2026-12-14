@@ -115,21 +115,18 @@ defmodule Dagger.Host do
   end
 
   @doc """
-  Creates a tunnel that forwards traffic from the host to a service.
-  """
-  @spec tunnel(t(), Dagger.Service.t(), [
-          {:native, boolean() | nil},
-          {:ports, [Dagger.PortForward.t()]}
-        ]) :: Dagger.Service.t()
-  def tunnel(%__MODULE__{} = host, service, optional_args \\ []) do
-    query_builder =
-      host.query_builder
-      |> QB.select("tunnel")
-      |> QB.put_arg("service", Dagger.ID.id!(service))
-      |> QB.maybe_put_arg("native", optional_args[:native])
-      |> QB.maybe_put_arg("ports", optional_args[:ports])
+  Make the TCP endpoints of a service available on the host, at their TCP ports.
 
-    %Dagger.Service{
+  The tunnel listens on all network interfaces of the host. An endpoint with the TCP port 0 gets a random port.
+
+  It fails for an endpoint at the forward level IP. It skips UDP endpoints.
+  """
+  @spec tunnel(t(), Dagger.Service.t()) :: Dagger.HostTunnel.t()
+  def tunnel(%__MODULE__{} = host, service) do
+    query_builder =
+      host.query_builder |> QB.select("tunnel") |> QB.put_arg("service", Dagger.ID.id!(service))
+
+    %Dagger.HostTunnel{
       query_builder: query_builder,
       client: host.client
     }
