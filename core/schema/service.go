@@ -7,6 +7,7 @@ import (
 
 	"github.com/dagger/dagger/core"
 	"github.com/dagger/dagger/dagql"
+	"github.com/dagger/dagger/dagql/call"
 	"github.com/dagger/dagger/engine"
 	"github.com/dagger/dagger/engine/slog"
 )
@@ -607,6 +608,10 @@ func (s *serviceSchema) up(ctx context.Context, svc dagql.ObjectResult[*core.Ser
 		return res, fmt.Errorf("service ID: %w", err)
 	}
 
+	if svc.Self().Composite {
+		return s.upEndpoints(ctx, svc, args)
+	}
+
 	useNative := !args.Random && len(args.Ports) == 0
 
 	var hostSvc dagql.Result[*core.Service]
@@ -616,6 +621,8 @@ func (s *serviceSchema) up(ctx context.Context, svc dagql.ObjectResult[*core.Ser
 		},
 		dagql.Selector{
 			Field: "tunnel",
+			// The form of Host.tunnel that returns a Service.
+			View: call.View("v1.0.0-beta.32"),
 			Args: []dagql.NamedInput{
 				{Name: "service", Value: dagql.NewID[*core.Service](svcID)},
 				{Name: "ports", Value: dagql.ArrayInput[dagql.InputObject[core.PortForward]](args.Ports)},
@@ -663,6 +670,43 @@ func (s *serviceSchema) up(ctx context.Context, svc dagql.ObjectResult[*core.Ser
 	<-ctx.Done()
 
 	return void, nil
+}
+
+// upEndpoints makes the TCP endpoints of a service available on the host,
+// with a HostTunnel, until the request is canceled.
+func (s *serviceSchema) upEndpoints(ctx context.Context, svc dagql.ObjectResult[*core.Service], args UpArgs) (res dagql.Nullable[core.Void], _ error) {
+	if len(args.Ports) > 0 || args.Random {
+		return res, fmt.Errorf("a service made of endpoints does not take ports or random: set the TCP port of each endpoint")
+	}
+	srv, err := core.CurrentDagqlServer(ctx)
+	if err != nil {
+		return res, err
+	}
+	svcID, err := svc.ID()
+	if err != nil {
+		return res, err
+	}
+	var tunnel dagql.ObjectResult[*core.HostTunnel]
+	if err := srv.Select(ctx, srv.Root(), &tunnel,
+		dagql.Selector{Field: "host"},
+		dagql.Selector{
+			Field: "tunnel",
+			View:  call.View(engine.ServiceEndpointsVersion),
+			Args:  []dagql.NamedInput{{Name: "service", Value: dagql.NewID[*core.Service](svcID)}},
+		},
+	); err != nil {
+		return res, fmt.Errorf("host tunnel: %w", err)
+	}
+	running, err := startHostTunnel(ctx, tunnel)
+	if err != nil {
+		return res, err
+	}
+	slog := slog.SpanLogger(ctx, InstrumentationLibrary)
+	for name, addr := range running.EndpointAddrs {
+		slog.Info("tunnel started", "endpoint", name, "address", addr)
+	}
+	<-ctx.Done()
+	return dagql.Null[core.Void](), nil
 }
 
 func (s *serviceSchema) containerAsStdioServer(ctx context.Context, ctr dagql.ObjectResult[*core.Container], args core.ContainerAsServiceArgs) (*core.ServiceEndpoint, error) {

@@ -522,6 +522,10 @@ var persistedSocketVisitor = persistedStructVisitor("", func(p *persistedSocketP
 	return w.socket(p)
 })
 
+var persistedHostTunnelVisitor = persistedStructVisitor("", func(p *persistedHostTunnelPayload, w *persistedRefWalker) error {
+	return w.child("serviceResultID", &p.ServiceResultID)
+})
+
 var persistedServiceEndpointVisitor = persistedStructVisitor("", func(p *persistedServiceEndpointPayload, w *persistedRefWalker) error {
 	return w.at("socket").socket(&p.Socket)
 })

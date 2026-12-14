@@ -19,6 +19,7 @@ var persistedObjectFamilies = []dagql.PersistedObjectFamily{
 	{Name: "core.Secret", Typed: (*Secret)(nil), Visitor: dagql.PersistedNoReferences{}},
 	{Name: "core.Socket", Typed: (*Socket)(nil), Visitor: persistedSocketVisitor},
 	{Name: "core.ServiceEndpoint", Typed: (*ServiceEndpoint)(nil), Visitor: persistedServiceEndpointVisitor},
+	{Name: "core.HostTunnel", Typed: (*HostTunnel)(nil), Visitor: persistedHostTunnelVisitor},
 	{Name: "core.CacheVolume", Typed: (*CacheVolume)(nil), Visitor: persistedCacheVolumeVisitor, Transfer: foreignFamilyCodec("CacheVolume")},
 	{Name: "core.ClientFilesyncMirror", Typed: (*ClientFilesyncMirror)(nil), Visitor: persistedClientFilesyncMirrorVisitor, Transfer: foreignFamilyCodec("ClientFilesyncMirror")},
 	{Name: "core.RemoteGitMirror", Typed: (*RemoteGitMirror)(nil), Visitor: persistedRemoteGitMirrorVisitor, Transfer: foreignFamilyCodec("RemoteGitMirror")},

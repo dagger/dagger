@@ -5,10 +5,12 @@ import (
 	"fmt"
 	"path"
 	"slices"
+	"strconv"
 
 	"github.com/dagger/dagger/core"
 	"github.com/dagger/dagger/dagql"
 	"github.com/dagger/dagger/engine"
+	dockerspec "github.com/moby/docker-image-spec/specs-go/v1"
 )
 
 type serviceEndpointSchema struct{}
@@ -20,6 +22,7 @@ var serviceEndpointsView = AfterVersion(engine.ServiceEndpointsVersion)
 func (s *serviceEndpointSchema) Install(srv *dagql.Server) {
 	core.ForwardLevels.Install(srv, serviceEndpointsView)
 	srv.InstallObject(dagql.NewClass[*core.ServiceEndpoint](srv).View(serviceEndpointsView))
+	srv.InstallObject(dagql.NewClass[*core.HostTunnel](srv).View(serviceEndpointsView))
 
 	dagql.Fields[*core.Query]{
 		dagql.Func("service", s.service).
@@ -114,6 +117,32 @@ func (s *serviceEndpointSchema) Install(srv *dagql.Server) {
 				`It fails at the forward level IP.`),
 	}.Install(srv)
 
+	dagql.Fields[*core.HostTunnel]{
+		dagql.NodeFunc("address", s.tunnelAddress).
+			DoNotCache("The address changes each time the tunnel starts.").
+			Doc(`The address of an endpoint on the host, for example "localhost:54112". The tunnel starts if it does not run.`).
+			Args(dagql.Arg("endpoint").Doc(`The name of the endpoint.`)),
+
+		dagql.NodeFunc("start", s.tunnelStart).
+			DoNotCache("Imperatively mutates runtime state.").
+			Doc(`Start the tunnel.`),
+
+		dagql.NodeFunc("stop", s.tunnelStop).
+			DoNotCache("Imperatively mutates runtime state.").
+			Doc(`Stop the tunnel.`),
+	}.Install(srv)
+
+	dagql.Fields[*core.Container]{
+		dagql.NodeFunc("withServiceEndpointVariable", s.withServiceEndpointVariable).
+			View(serviceEndpointsView).
+			Doc(`Set an environment variable to the URL of an endpoint of a bound service, for example "http://http.api:8080".`).
+			Args(
+				dagql.Arg("name").Doc(`The name of the environment variable.`),
+				dagql.Arg("alias").Doc(`The alias of the service binding.`),
+				dagql.Arg("endpoint").Doc(`The name of the endpoint.`),
+				dagql.Arg("scheme").Doc(`The URL scheme. Default: the appProtocol of the endpoint. With no scheme, the value is "host:port".`),
+			),
+	}.Install(srv)
 }
 
 func (s *serviceEndpointSchema) service(ctx context.Context, _ *core.Query, _ struct{}) (*core.Service, error) {
@@ -345,4 +374,139 @@ func (s *serviceEndpointSchema) socket(ctx context.Context, parent *core.Service
 	}
 	sock := *parent.Socket
 	return &sock, nil
+}
+
+func (s *serviceEndpointSchema) tunnelStart(ctx context.Context, parent dagql.ObjectResult[*core.HostTunnel], _ struct{}) (res dagql.Result[core.HostTunnelID], _ error) {
+	if _, err := startHostTunnel(ctx, parent); err != nil {
+		return res, err
+	}
+	id, err := parent.ID()
+	if err != nil {
+		return res, err
+	}
+	return dagql.NewResultForCurrentCall(ctx, dagql.NewID[*core.HostTunnel](id))
+}
+
+func startHostTunnel(ctx context.Context, tunnel dagql.ObjectResult[*core.HostTunnel]) (*core.RunningService, error) {
+	query, err := core.CurrentQuery(ctx)
+	if err != nil {
+		return nil, err
+	}
+	svcs, err := query.Services(ctx)
+	if err != nil {
+		return nil, err
+	}
+	dig, err := tunnel.ContentPreferredDigest(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return svcs.StartWithOpts(ctx, dig, tunnel.Self(), core.ServiceStartOpts{ClientSpecific: true})
+}
+
+func (s *serviceEndpointSchema) tunnelAddress(ctx context.Context, parent dagql.ObjectResult[*core.HostTunnel], args struct {
+	Endpoint string
+}) (dagql.String, error) {
+	query, err := core.CurrentQuery(ctx)
+	if err != nil {
+		return "", err
+	}
+	svcs, err := query.Services(ctx)
+	if err != nil {
+		return "", err
+	}
+	dig, err := parent.ContentPreferredDigest(ctx)
+	if err != nil {
+		return "", err
+	}
+	running, err := svcs.Get(ctx, dig, true)
+	if err != nil {
+		running, err = startHostTunnel(ctx, parent)
+		if err != nil {
+			return "", err
+		}
+	}
+	addr, ok := running.EndpointAddrs[args.Endpoint]
+	if !ok {
+		return "", fmt.Errorf("host tunnel has no TCP endpoint %q", args.Endpoint)
+	}
+	return dagql.String(addr), nil
+}
+
+func (s *serviceEndpointSchema) tunnelStop(ctx context.Context, parent dagql.ObjectResult[*core.HostTunnel], _ struct{}) (core.Void, error) {
+	query, err := core.CurrentQuery(ctx)
+	if err != nil {
+		return core.Void{}, err
+	}
+	svcs, err := query.Services(ctx)
+	if err != nil {
+		return core.Void{}, err
+	}
+	dig, err := parent.ContentPreferredDigest(ctx)
+	if err != nil {
+		return core.Void{}, err
+	}
+	return core.Void{}, svcs.Stop(ctx, dig, false, true)
+}
+
+type withServiceEndpointVariableArgs struct {
+	Name     string
+	Alias    string
+	Endpoint string
+	Scheme   string `default:""`
+}
+
+func (s *serviceEndpointSchema) withServiceEndpointVariable(ctx context.Context, parent dagql.ObjectResult[*core.Container], args withServiceEndpointVariableArgs) (*core.Container, error) {
+	cache, err := dagql.EngineCache(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if err := cache.EvaluateParts(ctx, parent, core.ContainerPartMetadata); err != nil {
+		return nil, err
+	}
+	var bound dagql.ObjectResult[*core.Service]
+	for _, bnd := range parent.Self().Services {
+		if slices.Contains(bnd.Aliases, args.Alias) {
+			bound = bnd.Service
+		}
+	}
+	if bound.Self() == nil {
+		return nil, fmt.Errorf("no service binding with alias %q: bind it with withServiceBinding", args.Alias)
+	}
+	ep, err := core.LookupServiceEndpoint(ctx, bound, args.Endpoint)
+	if err != nil {
+		return nil, err
+	}
+	port := ep.EffectiveTCPPort()
+	if port == nil || *port == 0 {
+		return nil, fmt.Errorf("endpoint %q has no fixed TCP port", args.Endpoint)
+	}
+	value := args.Endpoint + "." + args.Alias + ":" + strconv.Itoa(*port)
+	scheme := args.Scheme
+	if scheme == "" {
+		scheme = ep.AppProtocol
+	}
+	if scheme != "" {
+		value = scheme + "://" + value
+	}
+
+	ctr, parentPendingLazy, err := cloneContainerForSchemaChild(ctx, parent)
+	if err != nil {
+		return nil, err
+	}
+	ctr, err = ctr.UpdateImageConfig(ctx, func(cfg dockerspec.DockerOCIImageConfig) dockerspec.DockerOCIImageConfig {
+		cfg.Env = core.AddEnv(cfg.Env, args.Name, value)
+		return cfg
+	})
+	if err != nil {
+		return nil, err
+	}
+	if parentPendingLazy {
+		ctr.Lazy = &core.ContainerWithEnvVariableLazy{
+			LazyState: core.NewLazyState(),
+			Parent:    parent,
+			Name:      args.Name,
+			Value:     value,
+		}
+	}
+	return ctr, nil
 }

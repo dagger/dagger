@@ -456,7 +456,16 @@ func (container *Container) execMeta(
 
 	for _, bnd := range container.Services {
 		for _, alias := range bnd.Aliases {
-			execMD.HostAliases[bnd.Hostname] = append(execMD.HostAliases[bnd.Hostname], alias)
+			epAliases, single, err := EndpointHostAliases(ctx, bnd.Service, bnd.Hostname, alias)
+			if err != nil {
+				return nil, fmt.Errorf("service binding %q: %w", alias, err)
+			}
+			if single {
+				execMD.HostAliases[bnd.Hostname] = append(execMD.HostAliases[bnd.Hostname], alias)
+			}
+			for target, names := range epAliases {
+				execMD.HostAliases[target] = append(execMD.HostAliases[target], names...)
+			}
 		}
 	}
 
@@ -685,7 +694,7 @@ type execSecretMountConfig struct {
 }
 
 type execSSHMountConfig struct {
-	Socket dagql.ObjectResult[*Socket]
+	Socket *Socket
 	UID    int
 	GID    int
 	Mode   fs.FileMode
@@ -1183,13 +1192,23 @@ func prepareMounts(
 			Dest:      socket.ContainerPath,
 			MountType: pb.MountType_SSH,
 			SSH: &execSSHMountConfig{
-				Socket: socket.Source,
+				Socket: socket.Source.Self(),
 				UID:    uid,
 				GID:    gid,
 				Mode:   0o600,
 			},
 		}
 		if err := materializeState(socketState); err != nil {
+			return materialized, err
+		}
+	}
+
+	endpointMounts, err := ServiceUnixMounts(ctx, container.Services)
+	if err != nil {
+		return materialized, err
+	}
+	for _, m := range endpointMounts {
+		if err := materializeState(m.mountState()); err != nil {
 			return materialized, err
 		}
 	}
@@ -1348,7 +1367,7 @@ func prepareExecSSHMount(cfg *execSSHMountConfig) (bkcache.Mountable, error) {
 	if cfg == nil {
 		return nil, fmt.Errorf("invalid ssh mount options")
 	}
-	if cfg.Socket.Self() == nil {
+	if cfg.Socket == nil {
 		return nil, fmt.Errorf("ssh mount missing socket")
 	}
 
@@ -1361,14 +1380,14 @@ func prepareExecSSHMount(cfg *execSSHMountConfig) (bkcache.Mountable, error) {
 }
 
 type execSSHMount struct {
-	socket dagql.ObjectResult[*Socket]
+	socket *Socket
 	uid    int
 	gid    int
 	mode   fs.FileMode
 }
 
 func (ssh *execSSHMount) Mount(ctx context.Context, _ bool) (bkcache.MountableRef, error) {
-	sock, cleanup, err := ssh.socket.Self().MountSSHAgent(ctx)
+	sock, cleanup, err := ssh.socket.MountSSHAgent(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -2053,13 +2072,23 @@ func (state *ContainerExecState) evaluateOutputs(ctx context.Context, container 
 				Dest:      socket.ContainerPath,
 				MountType: pb.MountType_SSH,
 				SSH: &execSSHMountConfig{
-					Socket: socket.Source,
+					Socket: socket.Source.Self(),
 					UID:    uid,
 					GID:    gid,
 					Mode:   0o600,
 				},
 			}
 			if err := materializeState(socketState); err != nil {
+				return failPrepare(err)
+			}
+		}
+
+		endpointMounts, err := ServiceUnixMounts(ctx, container.Services)
+		if err != nil {
+			return failPrepare(err)
+		}
+		for _, m := range endpointMounts {
+			if err := materializeState(m.mountState()); err != nil {
 				return failPrepare(err)
 			}
 		}

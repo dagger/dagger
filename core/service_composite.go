@@ -14,6 +14,7 @@ import (
 	"github.com/dagger/dagger/engine"
 	"github.com/dagger/dagger/engine/engineutil"
 	"github.com/dagger/dagger/engine/slog"
+	"github.com/dagger/dagger/internal/buildkit/solver/pb"
 	"github.com/dagger/dagger/network"
 	"github.com/opencontainers/go-digest"
 	"github.com/sourcegraph/conc/pool"
@@ -104,6 +105,69 @@ func (svc *Service) directHostname(ctx context.Context) (string, bool, error) {
 	}
 	host, err := placement.direct.Self().Hostname(ctx, dig)
 	return host, true, err
+}
+
+// EndpointHostAliases returns the extra host names that a binding of the
+// service under alias gives, by target host name: <endpoint>.<alias> for each
+// endpoint with a TCP port. single is false if the endpoints have more than
+// one address: then the alias alone does not resolve.
+func EndpointHostAliases(ctx context.Context, svc dagql.ObjectResult[*Service], serviceHost, alias string) (_ map[string][]string, single bool, _ error) {
+	eps, err := ServiceEndpoints(ctx, svc)
+	if err != nil {
+		return nil, false, err
+	}
+	aliases := map[string][]string{}
+	single = true
+	placement := &endpointPlacement{}
+	if svc.Self().Composite {
+		placement, err = placeEndpoints(ctx, svc.Self())
+		if err != nil {
+			return nil, false, err
+		}
+	}
+	for _, ep := range eps {
+		if ep.Endpoint.EffectiveTCPPort() == nil && !ep.Endpoint.IsUDP() {
+			continue
+		}
+		target := serviceHost
+		if own, ok := placement.own[ep.Name]; ok {
+			dig, err := own.ContentPreferredDigest(ctx)
+			if err != nil {
+				return nil, false, err
+			}
+			target, err = own.Self().Hostname(ctx, dig)
+			if err != nil {
+				return nil, false, err
+			}
+			single = false
+		}
+		aliases[target] = append(aliases[target], ep.Name+"."+alias)
+	}
+	return aliases, single, nil
+}
+
+// UnixEndpointMounts returns the unix socket bindings of the service: a
+// socket for each endpoint with a unix path, by path.
+func UnixEndpointMounts(ctx context.Context, svc dagql.ObjectResult[*Service]) (map[string]*Socket, error) {
+	eps, err := ServiceEndpoints(ctx, svc)
+	if err != nil {
+		return nil, err
+	}
+	mounts := map[string]*Socket{}
+	for _, ep := range eps {
+		if ep.Endpoint.UnixPath == nil {
+			continue
+		}
+		if ep.Endpoint.ForwardLevel != ForwardLevelAnyProtocol {
+			return nil, fmt.Errorf("endpoint %q: forward level %s does not permit a unix socket binding", ep.Name, ep.Endpoint.ForwardLevel)
+		}
+		p := *ep.Endpoint.UnixPath
+		if other, ok := mounts[p]; ok && other != nil {
+			return nil, fmt.Errorf("endpoints bind the same unix path %s", p)
+		}
+		mounts[p] = ep.Endpoint.Socket
+	}
+	return mounts, nil
 }
 
 func (placement *endpointPlacement) validate(eps []NamedEndpoint) error {
@@ -383,4 +447,40 @@ func endpointNames(eps []NamedEndpoint) []string {
 
 func joinEndpointNames(eps []NamedEndpoint) string {
 	return strings.Join(endpointNames(eps), ", ")
+}
+
+// serviceUnixMount is a unix socket binding of a bound service.
+type serviceUnixMount struct {
+	path string
+	sock *Socket
+}
+
+func (m serviceUnixMount) mountState() *execMountState {
+	return &execMountState{
+		Dest:      m.path,
+		MountType: pb.MountType_SSH,
+		SSH:       &execSSHMountConfig{Socket: m.sock, Mode: 0o666},
+	}
+}
+
+// ServiceUnixMounts returns the unix socket bindings of the bound services,
+// sorted by path.
+func ServiceUnixMounts(ctx context.Context, bindings ServiceBindings) ([]serviceUnixMount, error) {
+	var mounts []serviceUnixMount
+	seen := map[string]bool{}
+	for _, bnd := range bindings {
+		socks, err := UnixEndpointMounts(ctx, bnd.Service)
+		if err != nil {
+			return nil, fmt.Errorf("service binding %q: %w", bnd.Hostname, err)
+		}
+		for p, sock := range socks {
+			if seen[p] {
+				return nil, fmt.Errorf("two service bindings use the unix path %s", p)
+			}
+			seen[p] = true
+			mounts = append(mounts, serviceUnixMount{path: p, sock: sock})
+		}
+	}
+	sort.Slice(mounts, func(i, j int) bool { return mounts[i].path < mounts[j].path })
+	return mounts, nil
 }
