@@ -146,9 +146,6 @@ func (c *Cache) serveFromReads(oc *ongoingCall, sessionID string, resolver TypeR
 	ctx = context.WithValue(ctx, persistDeclineKey{}, (*persistDecline)(nil))
 	ctx = context.WithValue(ctx, expiryLimitKey{}, (*expiryLimit)(nil))
 	ctx = context.WithValue(ctx, borrowedResultsKey{}, (*borrowedResults)(nil))
-	if rc.call.Context != nil {
-		ctx = rc.call.Context(ctx)
-	}
 	hold := c.lookupReadLockGraph(ctx)
 	slots := c.readPlansLocked(rc.base)
 	hold.Unlock()
@@ -156,12 +153,19 @@ func (c *Cache) serveFromReads(oc *ongoingCall, sessionID string, resolver TypeR
 		if err := ctx.Err(); err != nil {
 			return nil, false
 		}
+		// Each plan is made again as the module of the call sees it as it
+		// starts: a step may change what the client is served, which the next
+		// plan must not find.
+		planCtx := ctx
+		if rc.call.Context != nil {
+			planCtx = rc.call.Context(ctx)
+		}
 		oc.readPlansChecked++
-		answers, results, ok := c.replayReadPlan(ctx, sessionID, rc, slot.plan, &oc.readStepsChecked)
+		answers, results, ok := c.replayReadPlan(planCtx, sessionID, rc, slot.plan, &oc.readStepsChecked)
 		if !ok {
 			continue
 		}
-		val, ret, origin, ok := c.claimReadTerm(ctx, oc, sessionID, resolver, rc, slot, answers, results)
+		val, ret, origin, ok := c.claimReadTerm(planCtx, oc, sessionID, resolver, rc, slot, answers, results)
 		if !ok {
 			continue
 		}
@@ -194,7 +198,7 @@ func (c *Cache) replayReadPlan(ctx context.Context, sessionID string, rc *ReadCo
 		marks := &readMarks{}
 		stepCtx := withReadState(ctx, readState{marks: marks, replaying: true})
 		*stepsChecked++
-		res, resultTainted, err := c.replayReadStep(stepCtx, sessionID, rc.call, step, results, step.takesTainted(tainted))
+		res, resultTainted, noted, err := c.replayReadStep(stepCtx, sessionID, rc.call, step, results, step.takesTainted(tainted))
 		if err == nil && marks.load() != 0 {
 			err = errors.New("the step read the commit from outside its inputs")
 		}
@@ -208,10 +212,13 @@ func (c *Cache) replayReadPlan(ctx context.Context, sessionID string, rc *ReadCo
 		}
 		// what the plan compares is matched from here on
 		tainted[i] = false
-		answer, err := c.readAnswer(ctx, res)
-		if err != nil {
-			slog.Debug("a read plan's answer cannot be told", "field", rc.field, "step", i, "err", err)
-			return nil, nil, false
+		answer := noted
+		if answer == "" {
+			var err error
+			if answer, err = c.readAnswer(ctx, res); err != nil {
+				slog.Debug("a read plan's answer cannot be told", "field", rc.field, "step", i, "err", err)
+				return nil, nil, false
+			}
 		}
 		answers = append(answers, answer)
 		if !c.readPrefixHeld(ctx, rc.base, plan, rc.nonRev, answers) {
@@ -228,30 +235,37 @@ func (c *Cache) replayReadPlan(ctx context.Context, sessionID string, rc *ReadCo
 // takes is whether the step takes what the commit changes. It returns whether
 // the result does: a field of a handle that the implementation fixes returns
 // one that carries nothing of it, and a field that is a handle to the commit
-// the function runs at (ReadMetadata.AmbientHandle) returns one that does.
-func (c *Cache) replayReadStep(ctx context.Context, sessionID string, call *ReadPlanCall, step ReadStep, results []AnyResult, takes bool) (AnyResult, bool, error) {
+// the function runs at (ReadMetadata.AmbientHandle) returns one that does. It
+// returns the answer the call reported when its field changes what the client
+// is served (ReadMetadata.ClientEffect), which the plan compares in place of
+// the result.
+func (c *Cache) replayReadStep(ctx context.Context, sessionID string, call *ReadPlanCall, step ReadStep, results []AnyResult, takes bool) (AnyResult, bool, string, error) {
 	if step.Kind != ReadStepCall || step.Nth != 0 {
-		return nil, false, errors.New("not a call that can be made again")
+		return nil, false, "", errors.New("not a call that can be made again")
 	}
 	receiver, err := c.replayReadRef(ctx, sessionID, call, step.Receiver, results)
 	if err != nil {
-		return nil, false, fmt.Errorf("receiver: %w", err)
+		return nil, false, "", fmt.Errorf("receiver: %w", err)
 	}
 	object, ok := receiver.(AnyObjectResult)
 	if !ok {
-		return nil, false, fmt.Errorf("receiver is a %T, not an object", receiver)
+		return nil, false, "", fmt.Errorf("receiver is a %T, not an object", receiver)
 	}
 	frame := &ResultCall{Kind: ResultCallKindField, Field: step.Field, View: step.View}
 	for _, arg := range step.Args {
 		lit, err := c.replayReadArg(ctx, sessionID, call, arg.Value, results)
 		if err != nil {
-			return nil, false, fmt.Errorf("argument %q: %w", arg.Name, err)
+			return nil, false, "", fmt.Errorf("argument %q: %w", arg.Name, err)
 		}
 		frame.Args = append(frame.Args, &ResultCallArg{Name: arg.Name, Value: lit})
 	}
 	sel, err := selectorFromLoadedCall(ctx, frame, object, nil, nil)
 	if err != nil {
-		return nil, false, err
+		return nil, false, "", err
+	}
+	srv, err := call.Server(ctx)
+	if err != nil {
+		return nil, false, "", fmt.Errorf("the server of the step: %w", err)
 	}
 	// Only a step that takes what the commit changes runs, unless it is a
 	// module function's call: that is answered from the cache, or by a record
@@ -260,7 +274,7 @@ func (c *Cache) replayReadStep(ctx context.Context, sessionID string, call *Read
 	if spec, ok := object.ObjectType().FieldSpec(step.Field, step.View); ok {
 		meta = spec.ReadMetadata
 	}
-	takes = takes || meta.AmbientHandle
+	takes = takes || meta.AmbientHandle || meta.ClientEffect
 	sel.ReadVerifyNoExec = !takes || meta.PlanHook != nil
 	if meta.readsCovered() {
 		// What the field reads of the commit from outside its inputs is what
@@ -271,12 +285,20 @@ func (c *Cache) replayReadStep(ctx context.Context, sessionID string, call *Read
 		caller := readStateFrom(ctx).marks
 		covered := &readMarks{}
 		ctx = withReadState(ctx, readState{marks: covered, replaying: true})
-		res, err := object.Select(ctx, call.Server, sel)
+		res, err := object.Select(ctx, srv, sel)
 		caller.add(covered.load() &^ readMarkAmbientRevision)
-		return res, takes && !meta.StaticImplementationField, err
+		var noted string
+		if meta.ClientEffect && err == nil {
+			// The call did what the plan compares, which only its resolver
+			// can say: one that said nothing cannot be compared.
+			if noted = covered.answer(); noted == "" {
+				err = errors.New("the call that changes what the client is served reported no answer")
+			}
+		}
+		return res, takes && !meta.StaticImplementationField, noted, err
 	}
-	res, err := object.Select(ctx, call.Server, sel)
-	return res, takes && !meta.StaticImplementationField, err
+	res, err := object.Select(ctx, srv, sel)
+	return res, takes && !meta.StaticImplementationField, "", err
 }
 
 // takesTainted is whether the step takes a slot of the call or the result of
@@ -325,7 +347,11 @@ func (c *Cache) replayReadRef(ctx context.Context, sessionID string, call *ReadP
 		}
 		return results[ref.Index], nil
 	case ReadRefRoot:
-		return call.Server.Root(), nil
+		srv, err := call.Server(ctx)
+		if err != nil {
+			return nil, fmt.Errorf("the server of the step: %w", err)
+		}
+		return srv.Root(), nil
 	case ReadRefLiteral:
 		if ref.Lit == nil || ref.Lit.Kind != ResultCallLiteralKindResultRef {
 			return nil, errors.New("a literal is not a result")
@@ -334,7 +360,11 @@ func (c *Cache) replayReadRef(ctx context.Context, sessionID string, call *ReadP
 		if err != nil {
 			return nil, err
 		}
-		return c.loadResultByResultID(ctx, sessionID, call.Server, uint64(id))
+		srv, err := call.Server(ctx)
+		if err != nil {
+			return nil, fmt.Errorf("the server of the step: %w", err)
+		}
+		return c.loadResultByResultID(ctx, sessionID, srv, uint64(id))
 	default:
 		return nil, fmt.Errorf("unknown reference kind %d", ref.Kind)
 	}

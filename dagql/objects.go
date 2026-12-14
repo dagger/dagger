@@ -1904,6 +1904,16 @@ func (field Field[T]) CallIdentity() Field[T] {
 	return field
 }
 
+// ClientEffect marks the field as changing what the client of the function is
+// served. The field must not be cached. See ReadMetadata.ClientEffect.
+func (field Field[T]) ClientEffect() Field[T] {
+	if field.Spec.extend {
+		panic("cannot call on extended field")
+	}
+	field.Spec.ReadMetadata.ClientEffect = true
+	return field
+}
+
 // Doc sets the description of the field. Each argument is joined by two empty
 // lines.
 func (field Field[T]) Doc(paras ...string) Field[T] {

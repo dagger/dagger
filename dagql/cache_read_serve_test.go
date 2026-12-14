@@ -125,7 +125,7 @@ func (h *serveHook) Prepare(ctx context.Context, req *CallRequest) (*ReadPlanCal
 		BaseSelfDigest: h.base,
 		Slots:          slots,
 		NonRevInputs:   inputs,
-		Server:         h.w.srv,
+		Server:         func(context.Context) (*Server, error) { return h.w.srv, nil },
 	}
 	commit := -1
 	if slot != nil {
@@ -1232,7 +1232,7 @@ func TestTheStepsOfAPlanAreMadeWithoutTheScopesOfTheCall(t *testing.T) {
 	w.value(1, "fn", "t")
 	_, res := w.value(2, "fn", "t")
 	require.True(t, res.HitCache())
-	require.EqualValues(t, 2, made.Load(), "the steps of both calls were given the context")
+	require.EqualValues(t, 1, made.Load(), "the steps of the plan were given the context, which the first call, with no plan to make again, did not need")
 	require.Zero(t, scoped.Load())
 }
 
@@ -1477,7 +1477,7 @@ func TestTheResultOfAFieldTheImplementationFixesIsNotWhatTheCommitChanges(t *tes
 	w.value(1, "viaFixed", "t")
 	plan := w.onlyPlan(&readHook{base: digest.FromString("viaFixed")})
 
-	call := &ReadPlanCall{Server: w.srv, Context: func(ctx context.Context) context.Context {
+	call := &ReadPlanCall{Server: func(context.Context) (*Server, error) { return w.srv, nil }, Context: func(ctx context.Context) context.Context {
 		return context.WithValue(ctx, activeCommit{}, 2)
 	}}
 	results := make([]AnyResult, len(plan.Steps))
@@ -1487,7 +1487,7 @@ func TestTheResultOfAFieldTheImplementationFixesIsNotWhatTheCommitChanges(t *tes
 		if step.Field != "current" && step.Field != "fixed" {
 			continue
 		}
-		res, resultTainted, err := w.c.replayReadStep(call.Context(w.ctx), "test-session", call, step, results, step.takesTainted(tainted))
+		res, resultTainted, _, err := w.c.replayReadStep(call.Context(w.ctx), "test-session", call, step, results, step.takesTainted(tainted))
 		require.NoError(t, err, step.Field)
 		results[i], tainted[i] = res, resultTainted
 		seen = append(seen, step.Field)

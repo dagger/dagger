@@ -59,7 +59,7 @@ func (h *rebindHook) Prepare(ctx context.Context, req *CallRequest) (*ReadPlanCa
 	return &ReadPlanCall{
 		BaseSelfDigest: h.base,
 		NonRevInputs:   []ReadPlanInput{{Digest: digest.FromString(tag)}},
-		Server:         h.w.srv,
+		Server:         func(context.Context) (*Server, error) { return h.w.srv, nil },
 		Context: func(ctx context.Context) context.Context {
 			return context.WithValue(ctx, activeCommit{}, commit)
 		},

@@ -60,6 +60,26 @@ type ReadMetadata struct {
 	// function makes itself is no step, and what it reads of the commit from
 	// outside its inputs is covered by that key.
 	CallIdentity bool
+
+	// ClientEffect marks a field whose call changes what the client of the
+	// function is served, so that the calls that follow it see the change, as
+	// Query.serveModule serves a module to the client. The field is not
+	// cached: each call runs, whatever it did before.
+	//
+	// A call of it that the function makes itself is a step that a plan makes
+	// again, and one that is made before every step that takes no result of
+	// another, since the calls that follow it must find what it served. The
+	// step is kept whether or not a later step takes its result.
+	//
+	// Its resolver says what the call did, as the answer the plan compares
+	// (NoteReadAnswer), so that a call at another commit is answered only
+	// where the replayed call does the same. A call that reports none leaves
+	// no record. What the call reads of the commit from outside its inputs is
+	// covered by the step, and that is sound only because the answer is made
+	// of what that read decided: what the call served is what the read found.
+	// A call that reads what no step can make again marks it
+	// (MarkUncheckableRead), which no declaration covers.
+	ClientEffect bool
 }
 
 // readsCovered is whether what a call of the field reads of the commit it runs
@@ -69,5 +89,5 @@ type ReadMetadata struct {
 // returned (recordRead), and a plan made again for another commit, where the
 // call is a step (replayReadStep).
 func (m ReadMetadata) readsCovered() bool {
-	return m.AmbientHandle || m.StaticImplementationField || m.CallIdentity
+	return m.AmbientHandle || m.StaticImplementationField || m.CallIdentity || m.ClientEffect
 }
