@@ -36,8 +36,9 @@ func (ModuleSuite) TestGitModuleCallAnsweredAtAnotherCommit(ctx context.Context,
 	fixture := func(name string) *core.Directory {
 		return core.NewQuery(c).Host().Directory(testDataPath(t, "modules", "go", name))
 	}
-	// Commit a is the modules and a note. Commit b edits the note only, commit
-	// c adds a file to the probe, and commit d adds one to its dependency.
+	// Commit a is the modules and a note. Commit a2 adds a file of the
+	// repository that no module reads, commit b edits the note, commit c adds a
+	// file to the probe, and commit d adds one to its dependency.
 	repoDir := core.NewQuery(c).Container().From(alpineImage).
 		WithExec([]string{"apk", "add", "git"}).
 		With(gitUserConfig).
@@ -65,6 +66,8 @@ func (ModuleSuite) TestGitModuleCallAnsweredAtAnotherCommit(ctx context.Context,
 		WithDirectory(".dagger/modules/unmarked/entrypoint", core.NewQuery(c).Host().Directory(testDataPath(t, "modules", "dang", "module-read-reuse-unmarked"))).
 		WithNewFile("notes/unrelated.md", "a\n").
 		WithExec([]string{"sh", "-c", "git init -q -b main && git add -A && git commit -qm a && git tag a"}).
+		WithNewFile("notes/other.md", "x\n").
+		WithExec([]string{"sh", "-c", "git add -A && git commit -qm a2 && git tag a2"}).
 		WithNewFile("notes/unrelated.md", "b\n").
 		WithExec([]string{"sh", "-c", "git add -A && git commit -qm b && git tag b"}).
 		WithNewFile(".dagger/modules/probe/edited.go", "package main\n\n// edited at c\n").
@@ -74,7 +77,7 @@ func (ModuleSuite) TestGitModuleCallAnsweredAtAnotherCommit(ctx context.Context,
 		Directory("/work")
 	repo := workspaceSelectionRemoteRepo(ctx, t, c, makeGitDir(c, repoDir, "main"))
 	sha := map[string]string{}
-	for _, tag := range []string{"a", "b", "c", "d"} {
+	for _, tag := range []string{"a", "a2", "b", "c", "d"} {
 		var err error
 		sha[tag], err = core.NewQuery(c).Git(repo).Ref(tag).CommitSHA(ctx)
 		require.NoError(t, err)
@@ -272,9 +275,26 @@ func (ModuleSuite) TestGitModuleCallAnsweredAtAnotherCommit(ctx context.Context,
 	note, spans := call("a", "note")
 	ran(t, spans["Probe.note"])
 	require.True(t, strings.HasSuffix(note, ":a"), note)
+	// It is answered at a commit where the file is the one it read, whatever
+	// else of the repository changed: the record makes the workspace and its
+	// file again at the other commit, and the file is the same.
+	noteA2, spans := call("a2", "note")
+	answeredByRecord(t, spans["Probe.note"], "2")
+	require.Equal(t, note, noteA2, "the file it read did not change")
 	note, spans = call("b", "note")
 	require.True(t, strings.HasSuffix(note, ":b"), "the note changed, which the function read: %s", note)
 	ran(t, spans["Probe.note"])
+
+	// A function that reads the commit itself through the workspace of the
+	// session, without being given the workspace, runs at another commit and
+	// returns that commit's: what the plan compares is what its reads return,
+	// and the commit is not among them.
+	stamp, spans := call("a", "stamp")
+	ran(t, spans["Probe.stamp"])
+	require.True(t, strings.HasSuffix(stamp, ":"+sha["a"]), stamp)
+	stamp, spans = call("a2", "stamp")
+	ran(t, spans["Probe.stamp"])
+	require.True(t, strings.HasSuffix(stamp, ":"+sha["a2"]), "the function ran at the second commit: %s", stamp)
 
 	// a function given the workspace
 	head, spans := call("a", "head")
@@ -329,6 +349,9 @@ func (ModuleSuite) TestGitModuleCallAnsweredAtAnotherCommit(ctx context.Context,
 	note, markedSpan = marked("a", "note")
 	ran(t, markedSpan)
 	require.True(t, strings.HasSuffix(note, ":a"), note)
+	markedNoteA2, markedSpan := marked("a2", "note")
+	answeredByRecord(t, markedSpan, "2")
+	require.Equal(t, note, markedNoteA2, "the file the process read did not change")
 	note, markedSpan = marked("b", "note")
 	ran(t, markedSpan)
 	require.True(t, strings.HasSuffix(note, ":b"), "the note changed, which the process read: %s", note)
