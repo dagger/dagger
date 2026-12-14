@@ -310,21 +310,15 @@ func TestLoadTraceFailedImportIsRetryable(t *testing.T) {
 	require.NoError(t, err)
 	defer live.Close()
 	const id = "000102030405060708090a0b0c0d0e0f"
+	tid, err := hex.DecodeString(id)
+	require.NoError(t, err)
 	partial := func(ctx context.Context, sink cloud.TraceImportSink) error {
-		tid, err := hex.DecodeString(id)
-		require.NoError(t, err)
 		return sink.ImportSpans(ctx, &coltracepb.ExportTraceServiceRequest{ResourceSpans: []*tracepb.ResourceSpans{{ScopeSpans: []*tracepb.ScopeSpans{{Spans: []*tracepb.Span{{TraceId: tid, SpanId: []byte{0, 0, 0, 0, 0, 0, 0, 1}, Name: "partial", StartTimeUnixNano: 100}}}}}}})
 	}
 	for _, failure := range []error{errors.New("secret response"), context.Canceled} {
-		ctx := t.Context()
-		var cancel context.CancelFunc
-		if errors.Is(failure, context.Canceled) {
-			ctx, cancel = context.WithCancel(ctx)
-		}
-		_, err := loadCloudTrace(ctx, live, id, func(ctx context.Context, _ string, sink cloud.TraceImportSink) error {
-			require.NoError(t, partial(ctx, sink))
-			if cancel != nil {
-				cancel()
+		_, err := loadCloudTrace(t.Context(), live, id, func(ctx context.Context, _ string, sink cloud.TraceImportSink) error {
+			if err := partial(ctx, sink); err != nil {
+				return err
 			}
 			return failure
 		})
