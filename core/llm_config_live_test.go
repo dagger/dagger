@@ -6,6 +6,7 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/dagger/dagger/dagql"
 	"github.com/dagger/dagger/engine"
 	"github.com/stretchr/testify/require"
 )
@@ -26,6 +27,55 @@ func (s *liveLLMConfigTestServer) LLMConfigMetadata(context.Context) (*engine.Cl
 	md := *s.md
 	md.LLMConfig = s.config.Clone()
 	return &md, &md, s.revision, nil
+}
+
+// Fail the module lookup so any attempt to obtain live access fails closed,
+// before resolving credentials or connecting to a provider.
+type blockedLLMServer struct {
+	*liveLLMConfigTestServer
+	denied error
+}
+
+func (s *blockedLLMServer) CurrentModule(context.Context) (dagql.ObjectResult[*Module], error) {
+	return dagql.ObjectResult[*Module]{}, s.denied
+}
+
+func TestLLMReplayDoesNotGrantLiveAccess(t *testing.T) {
+	ctx, env := newLLMEndpointTestCtx(t)
+	env.anthropic.BaseURL = anthropic401Server(t, func(string) { t.Error("unexpected live request") }).URL
+	query, err := CurrentQuery(ctx)
+	require.NoError(t, err)
+	original := query.Server.(*llmEndpointTestServer)
+	live := &liveLLMConfigTestServer{llmEndpointTestServer: original, config: original.md.LLMConfig.Clone(), revision: "0"}
+	denied := errors.New("no live access")
+	query.Server = &blockedLLMServer{live, denied}
+
+	// Warm the endpoint as Step does. A change to the default between that
+	// lookup and the actual send must not inherit the replay exemption.
+	live.config.DefaultModel = "recording/W10="
+	llm, err := query.NewLLM(ctx, "", "")
+	require.NoError(t, err)
+	ep, err := llm.Endpoint(ctx)
+	require.NoError(t, err)
+	require.IsType(t, &RecordedResponseProvider{}, ep.Client)
+	live.config.DefaultModel = ""
+	live.revision = "1"
+	_, err = llm.sendQueryWithRetry(ctx, llmTestHistory(), nil, "", 0)
+	require.ErrorIs(t, err, denied)
+
+	// An explicit provider also wins over a recording name, even on a clone.
+	switched := llm.WithModel("recording/W10=", "anthropic")
+	_, err = switched.Endpoint(ctx)
+	require.ErrorIs(t, err, denied)
+	require.Zero(t, env.readCount("env://ANTHROPIC_AUTH_TOKEN"))
+
+	// An authorized caller's warm live client isn't a grant to this caller.
+	query.Server = live
+	_, err = switched.Endpoint(ctx)
+	require.NoError(t, err)
+	query.Server = &blockedLLMServer{live, denied}
+	_, err = switched.Endpoint(ctx)
+	require.ErrorIs(t, err, denied)
 }
 
 type liveConfigRetryClient struct {

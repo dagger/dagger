@@ -27,6 +27,10 @@ type llmEndpointTestServer struct {
 	md *engine.ClientMetadata
 }
 
+func (*llmEndpointTestServer) CurrentModule(context.Context) (dagql.ObjectResult[*Module], error) {
+	return dagql.ObjectResult[*Module]{}, ErrNoCurrentModule
+}
+
 func (s *llmEndpointTestServer) MainClientCallerMetadata(context.Context) (*engine.ClientMetadata, error) {
 	return s.md, nil
 }

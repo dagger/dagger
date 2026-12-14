@@ -1407,7 +1407,23 @@ func (llm *LLM) Route(ctx context.Context) (*LLMEndpoint, error) {
 	return endpoint, nil
 }
 
+var errLiveLLM = errors.New("live LLM access requires approval")
+
+// Endpoint checks access for the calling module on every resolution, including
+// memo hits and retries. Never hold endpointMtx while prompting: the same LLM
+// can be read or cloned while we wait. Re-read live config after approval.
 func (llm *LLM) Endpoint(ctx context.Context) (*LLMEndpoint, error) {
+	endpoint, err := llm.resolveEndpoint(ctx, false)
+	if !errors.Is(err, errLiveLLM) {
+		return endpoint, err
+	}
+	if err := llm.allowed(ctx); err != nil {
+		return nil, err
+	}
+	return llm.resolveEndpoint(ctx, true)
+}
+
+func (llm *LLM) resolveEndpoint(ctx context.Context, allowLive bool) (*LLMEndpoint, error) {
 	llm.endpointMtx.Lock()
 	defer llm.endpointMtx.Unlock()
 
@@ -1429,10 +1445,23 @@ func (llm *LLM) Endpoint(ctx context.Context) (*LLMEndpoint, error) {
 	if err != nil {
 		return nil, err
 	}
-	if llm.endpoint != nil && llm.endpointSessionID == sessionID && llm.endpointConfigRevision == router.configRevision {
-		return llm.endpoint, nil
+	endpoint := llm.endpoint
+	cached := endpoint != nil && llm.endpointSessionID == sessionID && llm.endpointConfigRevision == router.configRevision
+	if !cached {
+		endpoint, err = router.Route(llm.model, llm.provider)
+		if err != nil {
+			return nil, err
+		}
 	}
-	endpoint, err := router.Endpoint(ctx, llm.model, llm.provider)
+	// Only the built-in player is self-contained. An explicit provider or
+	// configured local server can take precedence over a recording name.
+	if _, replay := endpoint.Client.(*RecordedResponseProvider); !replay && !allowLive {
+		return nil, errLiveLLM
+	}
+	if cached {
+		return endpoint, nil
+	}
+	endpoint, err = router.authenticate(ctx, endpoint)
 	if err != nil {
 		return nil, err
 	}
@@ -1865,13 +1894,6 @@ func (err *ModelFinishedError) Error() string {
 // calls, and materializes the resulting message history through the API as a
 // new LLM DAG node (via withResponse/withToolResult/withTools selectors).
 func (llm *LLM) Step(ctx context.Context, inst dagql.ObjectResult[*LLM], maxTokens int) (dagql.ObjectResult[*LLM], error) {
-	if err := llm.allowed(ctx); err != nil {
-		return inst, err
-	}
-	return llm.step(ctx, inst, maxTokens)
-}
-
-func (llm *LLM) step(ctx context.Context, inst dagql.ObjectResult[*LLM], maxTokens int) (dagql.ObjectResult[*LLM], error) {
 	// Warm the persistent receiver before making the transient MCP clone.
 	// withResponse materializes from inst, not that clone, so resolving only
 	// on the clone would discard the endpoint and its session credential
@@ -2557,10 +2579,6 @@ func responseSelectorFromBlocks(blocks []*LLMContentBlock, tokenUsage LLMTokenUs
 // the step cap is reached. maxTokens caps the model's output tokens on each
 // step made during this loop; zero uses the model's default.
 func (llm *LLM) Loop(ctx context.Context, inst dagql.ObjectResult[*LLM], maxSteps, maxTokens int) (dagql.ObjectResult[*LLM], error) {
-	if err := llm.allowed(ctx); err != nil {
-		return inst, err
-	}
-
 	if maxSteps <= 0 {
 		// fall back to the legacy llm(maxAPICalls:) cap, if one was set
 		maxSteps = llm.maxSteps

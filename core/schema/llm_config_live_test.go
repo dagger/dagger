@@ -21,10 +21,6 @@ type liveDefaultLLMServer struct {
 	sessionContexts atomic.Int64
 }
 
-func (s *liveDefaultLLMServer) CurrentModule(context.Context) (dagql.ObjectResult[*core.Module], error) {
-	return dagql.ObjectResult[*core.Module]{}, core.ErrNoCurrentModule
-}
-
 func (s *liveDefaultLLMServer) SessionScopedContext(ctx context.Context) (context.Context, error) {
 	s.sessionContexts.Add(1)
 	return s.llmAuthSchemaServer.SessionScopedContext(ctx)
