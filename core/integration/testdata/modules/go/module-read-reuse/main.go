@@ -173,6 +173,17 @@ func (m *Probe) NoteOfID(ctx context.Context, id string) (string, error) {
 	return strings.TrimSpace(note), nil
 }
 
+// Through reads a file of the workspace it is given through a function of a
+// module it depends on, which it gives the workspace. Its result changes
+// whenever its body runs.
+func (m *Probe) Through(ctx context.Context, ws *dagger.Workspace) (string, error) {
+	note, err := dag.Dep().NoteOf(ctx, ws)
+	if err != nil {
+		return "", err
+	}
+	return rand.Text() + ":" + note, nil
+}
+
 // Builder returns an object that is given a workspace, and keeps it.
 func (m *Probe) Builder() *Builder {
 	return &Builder{}
@@ -197,4 +208,20 @@ func (m *Builder) Note(ctx context.Context) (string, error) {
 		return "", err
 	}
 	return rand.Text() + ":" + strings.TrimSpace(note), nil
+}
+
+// Compare reads a file through the workspace the builder keeps and through the
+// one it is given, which is the same workspace when the call that makes the
+// builder is given the workspace of the session, as a call on the command line
+// is. Its result changes whenever its body runs.
+func (m *Builder) Compare(ctx context.Context, ws *dagger.Workspace) (string, error) {
+	given, err := ws.File("notes/unrelated.md").Contents(ctx)
+	if err != nil {
+		return "", err
+	}
+	kept, err := m.Ws.File("notes/unrelated.md").Contents(ctx)
+	if err != nil {
+		return "", err
+	}
+	return rand.Text() + ":" + strings.TrimSpace(given) + ":" + strings.TrimSpace(kept), nil
 }
