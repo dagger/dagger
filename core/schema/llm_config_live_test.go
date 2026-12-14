@@ -114,7 +114,7 @@ func TestLLMMetadataWithoutCredentials(t *testing.T) {
 	for _, nested := range []bool{false, true} {
 		t.Run(fmt.Sprintf("nested=%t", nested), func(t *testing.T) {
 			config := &engine.LLMConfig{
-				DefaultProvider: "anthropic", DefaultModel: "claude-sonnet-4-5",
+				DefaultProvider: "anthropic", DefaultModel: "claude-sonnet-4-6",
 				Providers: map[string]*engine.LLMProviderConfig{
 					"anthropic": {APIKey: "file:///missing-key", ReasoningEffort: "high"},
 				},
@@ -122,7 +122,7 @@ func TestLLMMetadataWithoutCredentials(t *testing.T) {
 			ctx, dag, _ := newLiveLLMMetadataTest(t, nested, config, &llmAuthSecrets{err: fmt.Errorf("open /missing-key: no such file or directory")})
 			var llm dagql.ObjectResult[*core.LLM]
 			require.NoError(t, dag.Select(ctx, dag.Root(), &llm, dagql.Selector{Field: "llm"}))
-			for field, want := range map[string]string{"model": "claude-sonnet-4-5", "provider": "anthropic", "reasoningEffort": "high"} {
+			for field, want := range map[string]string{"model": "claude-sonnet-4-6", "provider": "anthropic", "reasoningEffort": "high"} {
 				var got string
 				require.NoError(t, dag.Select(ctx, llm, &got, dagql.Selector{Field: field}))
 				require.Equal(t, want, got)

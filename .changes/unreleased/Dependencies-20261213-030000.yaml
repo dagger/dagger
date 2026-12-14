@@ -1,0 +1,11 @@
+kind: Dependencies
+body: >-
+  Bump catwalk to v3.7.10 to add `gpt-6.3-astra` to the OpenAI and Codex model
+  catalogs. Models removed upstream, including Anthropic's Claude Sonnet 4.5,
+  Google's Gemini 4 Argon, Copilot's `claude-opus-4.8-fast` and `eagle-bald`,
+  and OpenRouter's `google/gemini-2.5-pro`, `openai/o3` and `openai/gpt-5-pro`,
+  no longer appear in the model picker. If configured manually, they use
+  Dagger's unknown-model defaults and report $0 in estimated costs.
+time: 2026-12-13T03:00:00Z
+custom:
+  Author: vito
