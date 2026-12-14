@@ -59,10 +59,18 @@ func main() {
 	}
 	defer ln.Close()
 	if len(os.Args) > 2 {
+		var receiver string
+		if err := json.Unmarshal([]byte(os.Args[2]), &receiver); err != nil {
+			log.Fatal(err)
+		}
+		var web struct{ Name string }
+		if err := json.Unmarshal([]byte(receiver), &web); err != nil {
+			log.Fatal(err)
+		}
 		// One counter per invocation. Each wget opens a new connection.
 		var count atomic.Int32
 		server := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			fmt.Fprintf(w, "%s%d", os.Args[2], count.Add(1))
+			fmt.Fprintf(w, "%s%d", web.Name, count.Add(1))
 		}), ReadHeaderTimeout: 10 * time.Second}
 		log.Fatal(server.Serve(ln))
 	}

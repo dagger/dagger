@@ -22,12 +22,11 @@ type Entrypoint implements ModuleEntrypoint {
     } else if (fnName == "Web") {
       "{\"name\":\"web\"}" :: JSON!
     } else {
-      let server = JSON.decode(receiverValue :: JSON!) :: {{name: String!}}
       let binary = currentModule.contextDirectory.directory(currentModule.sourceSubpath).file("dispatch")
       let result = container.from("alpine")
         .withFile("/dispatch", binary, permissions: 755)
         .withEnvVariable("DAGGER_CLIENT_VERSION", "v1.0.0-beta.33")
-        .withExec(["/dispatch", fnName, server.name], stdin: JSON.encode(fnArgs))
+        .withExec(["/dispatch", fnName, JSON.encode(receiverValue)], stdin: JSON.encode(fnArgs))
         .stdout
       result :: JSON!
     }
