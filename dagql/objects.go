@@ -9,7 +9,6 @@ import (
 	"sort"
 	"strings"
 	"sync"
-	"time"
 	"weak"
 
 	"github.com/iancoleman/strcase"
@@ -754,7 +753,7 @@ func (r ObjectResult[T]) preselect(ctx context.Context, srv *Server, sel Selecto
 			return r, nil, err
 		}
 		read := cache.readLockGraphGathered(ctx, workPublication)
-		req.inlineField = cache.resultExpiredAtLocked(r.cacheSharedResult(), time.Now().Unix())
+		req.inlineField = r.cacheSharedResult().expiredAtCreationLocked()
 		read.Unlock()
 		if req.inlineField {
 			// A concurrent selection on another publication of the same

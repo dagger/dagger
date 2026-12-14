@@ -8253,6 +8253,12 @@ func (c *Cache) rollbackPartialPublicationLocked(ctx context.Context, res *share
 	return collectReleases, rerr
 }
 
+// A receiver that was never reusable must be distinguished from one whose
+// ordinary TTL elapsed between publication and a later read of its fields.
+func (res *sharedResult) expiredAtCreationLocked() bool {
+	return res != nil && res.expiresAtUnix != 0 && res.expiresAtUnix <= res.createdAtUnixNano/int64(time.Second)
+}
+
 //nolint:gocyclo // intrinsically long state machine; refactoring would hurt clarity
 func (c *Cache) initCompletedResult(ctx context.Context, resolver TypeResolver, oc *ongoingCall, req *CallRequest, sessionID string) error {
 	resWasCacheBacked := false
@@ -8719,26 +8725,32 @@ func (c *Cache) initCompletedResult(ctx context.Context, resolver TypeResolver, 
 		// Inline data must not become a reusable answer when its owner
 		// was published already expired. Leave live receivers' TTLs alone:
 		// an inline item can still be read by recipe after the parent expires.
-		if receiver := c.resultsByID[sharedResultID(req.Receiver.ResultID)]; c.resultExpiredAtLocked(receiver, now.Unix()) {
+		if receiver := c.resultsByID[sharedResultID(req.Receiver.ResultID)]; receiver.expiredAtCreationLocked() {
 			oc.res.expiresAtUnix = mergeSharedResultExpiryUnix(oc.res.expiresAtUnix, receiver.expiresAtUnix)
 		}
 	}
 	resultCall := oc.res.loadResultCall()
-	indexErr := c.indexWaitResultInEgraphLocked(
-		ctx,
-		requestForIndex.ResultCall,
-		resultCall,
-		requestDigest,
-		responseDigest,
-		requestSelf,
-		requestInputs,
-		requestInputRefs,
-		resultTermSelf,
-		resultTermInputs,
-		resultTermRefs,
-		hasResultTerm,
-		oc.res,
-	)
+	var indexErr error
+	// An expired receiver can store an independently attached object.
+	// Teaching that object's row the field recipe would make the distinct
+	// objects stored by two publications equivalent.
+	if !req.inlineField || !resWasCacheBacked {
+		indexErr = c.indexWaitResultInEgraphLocked(
+			ctx,
+			requestForIndex.ResultCall,
+			resultCall,
+			requestDigest,
+			responseDigest,
+			requestSelf,
+			requestInputs,
+			requestInputRefs,
+			resultTermSelf,
+			resultTermInputs,
+			resultTermRefs,
+			hasResultTerm,
+			oc.res,
+		)
+	}
 	// Indexing registers the fresh result and makes it lookup-visible, but
 	// nothing owns it until the handoff hold below, so a failure anywhere in
 	// this critical section must roll the partial publication back before

@@ -353,6 +353,43 @@ func TestModuleObjectInlineListSameRecipe(t *testing.T) {
 	}
 }
 
+// Reading a stored handle must not teach two distinct items the same alias.
+func TestModuleObjectExpiredStoredHandle(t *testing.T) {
+	t.Parallel()
+	f := newModuleOwnershipTest(t)
+	ctx := f.session("producer")
+	mod := f.module(ctx, "item", moduleOwnershipModuleOpts{})
+	f.install(ctx, f.dag, mod)
+	itemType := mod.Self().ObjectDefs[0]
+	def := NewObjectTypeDef("Holder", "", nil)
+	def.Fields = append(def.Fields, newTypeDefDetachedResult(t, f.dag, "field", NewFieldTypeDef("item", itemType, "", nil)))
+	shape := &ModuleObject{Module: mod, TypeDef: def}
+	require.NoError(t, shape.Install(ctx, f.dag))
+	frame := moduleObjectTestSyntheticCall("holder", shape)
+	for _, message := range []string{"first", "second"} {
+		item := &ModuleObject{Module: mod, TypeDef: itemType.Self().AsObject.Value.Self(), Fields: map[string]any{"message": message}}
+		child, err := dagql.NewObjectResultForCall(item, f.dag, moduleObjectTestSyntheticCall(message, item))
+		require.NoError(t, err)
+		attached, err := f.cache.AttachResult(ctx, "producer", f.dag, child)
+		require.NoError(t, err)
+		id, err := attached.ID()
+		require.NoError(t, err)
+		encoded, err := id.Encode()
+		require.NoError(t, err)
+		parent, err := f.cache.GetOrInitCall(ctx, "producer", f.dag, &dagql.CallRequest{ResultCall: frame}, func(ctx context.Context) (dagql.AnyResult, error) {
+			dagql.ExpireBy(ctx, 1)
+			return dagql.NewObjectResultForCall(&ModuleObject{Module: mod, TypeDef: def, Fields: map[string]any{"item": encoded}}, f.dag, frame)
+		})
+		require.NoError(t, err)
+		var selected dagql.ObjectResult[*ModuleObject]
+		require.NoError(t, f.dag.Select(ctx, parent.(dagql.AnyObjectResult), &selected, dagql.Selector{Field: "item"}))
+		require.Equal(t, message, selected.Self().Fields["message"])
+		loaded, err := f.dag.Load(ctx, id)
+		require.NoError(t, err)
+		require.Equal(t, resultID(t, attached), resultID(t, loaded))
+	}
+}
+
 // An ordinary, still-live TTL must not shorten an inline item's lifetime.
 // Its recipe may still be read after the parent expires.
 func TestModuleObjectInlineListLiveTTL(t *testing.T) {
