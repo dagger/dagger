@@ -123,8 +123,9 @@ func (ModuleSuite) TestGitModuleCallAnsweredAtAnotherCommit(ctx context.Context,
 	// callAt runs a function of an object of a module from a client container,
 	// in the workspace, in a session of its own, and returns what it returned
 	// and what the cache decided for the calls it made, by span name. The path
-	// is what the command selects before the function, if the module is not
-	// the workspace's main. The label says where the workspace is.
+	// is what the command takes before the function, if the module is not the
+	// workspace's main: its name, or the flag that loads it. The label says
+	// where the workspace is.
 	callAt := func(ctr *core.Container, workspace, label, object string, path []string, function string, args ...string) (string, map[string]span) {
 		t.Helper()
 		words := strings.Split(function, "-")
@@ -439,13 +440,21 @@ func (ModuleSuite) TestGitModuleCallAnsweredAtAnotherCommit(ctx context.Context,
 	answeredByReplayedRecord(t, spans["Test.testAlwaysCache"])
 	require.Equal(t, generatedA, generatedB, "the note changed, which the function did not read")
 
-	// A function that reads a file of a checkout on the client's own disk, where
-	// no other commit's call can check what it read: a plan made again would
-	// read the file from the client, who has the checkout and not the commit.
-	// The function has no record, and its span says which call of the function
-	// ended its chance of one.
+	// A function of a module loaded from the checkout on the client's own disk
+	// has no commit to read: its hook has no plan for its call, and a local
+	// checkout keeps the exact keys of its calls.
 	checkout := client.WithDirectory("/checkout", repoDir)
 	hostNote, spans := callAt(checkout, "/checkout", "a checkout on the client's disk", "Probe", nil, "note")
+	ranUnrecorded(t, spans["Probe.note"], "hook_declined", "")
+	require.True(t, strings.HasSuffix(hostNote, ":b"), "the file of the checkout: %s", hostNote)
+
+	// A function of a module loaded from Git, called in such a checkout, reads
+	// a file where no plan made again at another commit can check what it
+	// read: the file is the client's, and not the commit's. The function has no
+	// record, and its span says which call of the function ended its chance of
+	// one.
+	hostNote, spans = callAt(checkout, "/checkout", "a checkout on the client's disk, with a module from Git", "Probe",
+		[]string{"-m", repo + "/.dagger/modules/probe@" + sha["a"]}, "note")
 	ranUnrecorded(t, spans["Probe.note"], "uncheckable_read", "Query.currentWorkspace")
-	require.True(t, strings.HasSuffix(hostNote, ":b"), "the file at the checkout's commit: %s", hostNote)
+	require.True(t, strings.HasSuffix(hostNote, ":b"), "the file of the checkout, which the module read, and not the file of the commit: %s", hostNote)
 }
