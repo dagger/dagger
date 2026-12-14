@@ -48,6 +48,13 @@ func (m *Probe) Nested(ctx context.Context) (string, error) {
 	return dag.Dep().Pure(ctx)
 }
 
+// Sourced is the result of a function of a module this module depends on,
+// given the source of this module, which the commit decides only through what
+// the module's files are. It is given no workspace.
+func (m *Probe) Sourced(ctx context.Context) (string, error) {
+	return dag.Dep().Fingerprint(ctx, dag.CurrentModule().Source())
+}
+
 // Run runs a container from the image, which is given by digest.
 func (m *Probe) Run(ctx context.Context, image string) (string, error) {
 	out, err := dag.Container().From(image).WithExec([]string{"echo", "ran"}).Stdout(ctx)
