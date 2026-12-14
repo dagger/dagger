@@ -11,22 +11,21 @@
 package socket
 
 import (
+	"bytes"
 	"context"
-	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
 	"net"
-	"net/http"
-	"net/url"
 	"os"
-	"strconv"
 	"sync"
 	"time"
 
 	dagger "dagger.io/dagger"
 	"dagger.io/dagger/core"
-	"google.golang.org/protobuf/encoding/protowire"
+	"dagger.io/dagger/engineconn/streams"
+	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
 )
 
 // Conn is a connection to a socket.
@@ -64,7 +63,11 @@ func Dial(ctx context.Context, sock *core.Socket, opts ...Option) (Conn, error) 
 	if err != nil {
 		return nil, err
 	}
-	return dial(ctx, client, id)
+	c, err := dial(ctx, client, id)
+	if err != nil {
+		return nil, err
+	}
+	return c, nil
 }
 
 func resolve(ctx context.Context, sock *core.Socket, opts []Option) (*dagger.Client, string, error) {
@@ -126,7 +129,7 @@ func Forward(ctx context.Context, ln net.Listener, sock *core.Socket, opts ...Op
 }
 
 // pipe copies data until both sides finish or one fails. The caller closes both.
-func pipe(local net.Conn, remote Conn) {
+func pipe(local net.Conn, remote *conn) {
 	errs := make(chan error, 2)
 	go func() {
 		_, err := io.Copy(remote, local)
@@ -151,97 +154,76 @@ func pipe(local net.Conn, remote Conn) {
 			return
 		}
 	}
+	// If the server closed its write side first, CloseWrite may still
+	// have bytes in flight. Let the engine finish before Close cancels it.
+	<-remote.stream.Context().Done()
 }
 
-// The gRPC method that opens a connection. See engine/streams/stream.proto.
-const (
-	connectPath     = "/dagger.stream.v1.Socket/Connect"
-	idHeader        = "dagger-socket-id"
-	connectedHeader = "Dagger-Socket-Connected"
-)
-
-func dial(ctx context.Context, client *dagger.Client, id string) (rc Conn, rerr error) {
-	// The connection has its own context, with the values of ctx, such as
-	// the trace. ctx cancels it only until the connection is open.
-	connCtx, cancel := context.WithCancelCause(context.WithoutCancel(ctx))
-	stop := context.AfterFunc(ctx, func() { cancel(context.Cause(ctx)) })
-	defer func() {
-		if !stop() && rerr == nil {
-			// ctx was done before the connection was handed over.
-			rc.Close()
-			rc, rerr = nil, context.Cause(ctx)
-		}
-		if rerr != nil {
-			cancel(rerr)
-		}
-	}()
-	body := &requestBody{frames: make(chan []byte), done: make(chan struct{})}
-	req, err := http.NewRequestWithContext(connCtx, http.MethodPost, "http://dagger"+connectPath, body)
+func dial(ctx context.Context, client *dagger.Client, id string) (*conn, error) {
+	cc, err := client.GRPCConn()
 	if err != nil {
-		cancel(err)
 		return nil, err
 	}
-	req.Header.Set("Content-Type", "application/grpc")
-	req.Header.Set("Te", "trailers")
-	req.Header.Set(idHeader, id)
-	resp, err := client.DoStream(req)
+	// The caller's context limits the dial only. After the engine confirms
+	// the connection, Close owns the lifetime of the RPC.
+	connCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
+	stop := context.AfterFunc(ctx, cancel)
+	rpcCtx := metadata.AppendToOutgoingContext(connCtx, streams.SocketIDMetaKey, id)
+	stream, err := streams.NewSocketClient(cc).Connect(rpcCtx)
+	if err == nil {
+		err = waitConnected(stream)
+	}
+	if !stop() || ctx.Err() != nil {
+		cancel()
+		return nil, context.Cause(ctx)
+	}
 	if err != nil {
-		cancel(err)
-		return nil, err
-	}
-	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		resp.Body.Close()
-		err := fmt.Errorf("connect: HTTP status %s: %s", resp.Status, body)
-		cancel(err)
-		return nil, err
-	}
-	// A call that fails before it starts has its status in the headers.
-	if err := grpcStatus(resp.Header); err != nil {
-		resp.Body.Close()
-		cancel(err)
-		return nil, err
-	}
-	if resp.Header.Get(connectedHeader) == "" {
-		// The engine failed to connect: the status is in the trailers.
-		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<20))
-		resp.Body.Close()
-		err := grpcStatus(resp.Trailer)
-		if err == nil {
-			err = errors.New("connect: no connection and no error status")
-		}
-		cancel(err)
-		return nil, err
+		cancel()
+		return nil, socketError(err)
 	}
 	c := &conn{
-		resp:          resp,
-		body:          body,
+		stream:        stream,
 		cancel:        cancel,
+		closed:        connCtx.Done(),
 		msgs:          make(chan message),
-		closed:        make(chan struct{}),
+		writes:        make(chan []byte),
+		sendDone:      make(chan struct{}),
 		readDeadline:  newDeadline(),
 		writeDeadline: newDeadline(),
 	}
 	go c.receive()
+	go c.send()
 	return c, nil
 }
 
+func waitConnected(stream streams.Socket_ConnectClient) error {
+	header, err := stream.Header()
+	if err != nil {
+		return err
+	}
+	if len(header.Get(streams.SocketConnectedMetaKey)) == 0 {
+		// When the server rejects a dial before sending headers, Recv
+		// returns the RPC status.
+		if _, err := stream.Recv(); err != nil && !errors.Is(err, io.EOF) {
+			return err
+		}
+		return errors.New("connect: engine did not confirm the socket connection")
+	}
+	return nil
+}
+
 type conn struct {
-	resp   *http.Response
-	body   *requestBody
-	cancel context.CancelCauseFunc
+	stream streams.Socket_ConnectClient
+	cancel context.CancelFunc
+	closed <-chan struct{}
 
-	// msgs carries the messages that receive reads, so that Read can stop
-	// at a deadline.
-	msgs      chan message
-	closed    chan struct{}
-	closeOnce sync.Once
-	closeErr  error
-
+	msgs   chan message
 	readMu sync.Mutex
 	buf    []byte
-	end    error // io.EOF, or the error that aborted the connection
+	end    error
 
+	writes      chan []byte
+	sendDone    chan struct{}
 	writeMu     sync.Mutex
 	writeClosed bool
 
@@ -254,23 +236,11 @@ type message struct {
 	end  error
 }
 
-// receive reads the messages of the call, until the call is over or the
-// other side closes its write direction.
 func (c *conn) receive() {
 	for {
-		data, closeWrite, err := readMessage(c.resp.Body)
-		msg := message{data: data}
-		switch {
-		case err != nil:
-			if errors.Is(err, io.EOF) {
-				// The call is over: its status says how.
-				err = grpcStatus(c.resp.Trailer)
-				if err == nil {
-					err = io.EOF
-				}
-			}
-			msg.end = err
-		case closeWrite:
+		data, err := c.stream.Recv()
+		msg := message{data: data.GetData(), end: socketError(err)}
+		if data.GetCloseWrite() {
 			msg.end = io.EOF
 		}
 		select {
@@ -278,7 +248,14 @@ func (c *conn) receive() {
 		case <-c.closed:
 			return
 		}
-		if msg.end != nil {
+		if data.GetCloseWrite() {
+			// Read has seen EOF, but the RPC stays open for writes.
+			// Receive the final status so gRPC can release the stream
+			// when the engine has consumed the last write.
+			_, _ = c.stream.Recv()
+			return
+		}
+		if err != nil {
 			return
 		}
 	}
@@ -305,36 +282,25 @@ func (c *conn) Read(p []byte) (int, error) {
 	return n, nil
 }
 
-// requestBody accepts a complete gRPC frame when the transport is ready
-// to read it. A deadline can interrupt the handoff without leaving a partial
-// frame on the stream. Only the HTTP transport reads pending.
-type requestBody struct {
-	frames  chan []byte
-	pending []byte
-	done    chan struct{}
-	once    sync.Once
-}
-
-func (b *requestBody) Read(p []byte) (int, error) {
-	if len(b.pending) == 0 {
+// Only this goroutine calls Send and CloseSend. A deadline can interrupt
+// Write while it waits to hand off the next chunk, without aborting the RPC.
+func (c *conn) send() {
+	defer close(c.sendDone)
+	for {
 		select {
-		case frame, ok := <-b.frames:
+		case data, ok := <-c.writes:
 			if !ok {
-				return 0, io.EOF
+				_ = c.stream.CloseSend()
+				return
 			}
-			b.pending = frame
-		case <-b.done:
-			return 0, io.ErrClosedPipe
+			if err := c.stream.Send(&streams.ConnectionData{Data: data}); err != nil {
+				// Recv reports the final RPC status to the reader.
+				return
+			}
+		case <-c.stream.Context().Done():
+			return
 		}
 	}
-	n := copy(p, b.pending)
-	b.pending = b.pending[n:]
-	return n, nil
-}
-
-func (b *requestBody) Close() error {
-	b.once.Do(func() { close(b.done) })
-	return nil
 }
 
 // maxWrite is the most data in one message. The engine accepts larger
@@ -350,21 +316,20 @@ func (c *conn) Write(p []byte) (int, error) {
 	var n int
 	for len(p) > 0 {
 		select {
+		case <-c.closed:
+			return n, net.ErrClosed
 		case <-c.writeDeadline.wait():
 			return n, os.ErrDeadlineExceeded
 		default:
 		}
 		chunk := p[:min(len(p), maxWrite)]
-		msg := protowire.AppendTag(nil, 1, protowire.BytesType)
-		msg = protowire.AppendBytes(msg, chunk)
-		frame := make([]byte, 5, 5+len(msg))
-		binary.BigEndian.PutUint32(frame[1:], uint32(len(msg)))
-		frame = append(frame, msg...)
 		select {
-		case c.body.frames <- frame:
+		case c.writes <- bytes.Clone(chunk):
 			n += len(chunk)
-		case <-c.body.done:
-			return n, io.ErrClosedPipe
+		case <-c.closed:
+			return n, net.ErrClosed
+		case <-c.sendDone:
+			return n, net.ErrClosed
 		case <-c.writeDeadline.wait():
 			return n, os.ErrDeadlineExceeded
 		}
@@ -378,19 +343,14 @@ func (c *conn) CloseWrite() error {
 	defer c.writeMu.Unlock()
 	if !c.writeClosed {
 		c.writeClosed = true
-		close(c.body.frames)
+		close(c.writes)
 	}
 	return nil
 }
 
 func (c *conn) Close() error {
-	c.closeOnce.Do(func() {
-		close(c.closed)
-		c.cancel(errors.New("connection closed"))
-		c.body.Close()
-		c.closeErr = c.resp.Body.Close()
-	})
-	return c.closeErr
+	c.cancel()
+	return nil
 }
 
 func (c *conn) LocalAddr() net.Addr  { return addr{} }
@@ -468,54 +428,6 @@ type addr struct{}
 func (addr) Network() string { return "dagger" }
 func (addr) String() string  { return "dagger-socket" }
 
-// readMessage reads one ConnectionData message from a gRPC stream.
-func readMessage(r io.Reader) (data []byte, closeWrite bool, err error) {
-	var header [5]byte
-	if _, err := io.ReadFull(r, header[:]); err != nil {
-		return nil, false, err
-	}
-	if header[0] != 0 {
-		return nil, false, errors.New("compressed gRPC message not supported")
-	}
-	msg := make([]byte, binary.BigEndian.Uint32(header[1:]))
-	if _, err := io.ReadFull(r, msg); err != nil {
-		if errors.Is(err, io.EOF) {
-			err = io.ErrUnexpectedEOF
-		}
-		return nil, false, err
-	}
-	for len(msg) > 0 {
-		num, typ, n := protowire.ConsumeTag(msg)
-		if n < 0 {
-			return nil, false, protowire.ParseError(n)
-		}
-		msg = msg[n:]
-		switch {
-		case num == 1 && typ == protowire.BytesType:
-			v, n := protowire.ConsumeBytes(msg)
-			if n < 0 {
-				return nil, false, protowire.ParseError(n)
-			}
-			data = v
-			msg = msg[n:]
-		case num == 2 && typ == protowire.VarintType:
-			v, n := protowire.ConsumeVarint(msg)
-			if n < 0 {
-				return nil, false, protowire.ParseError(n)
-			}
-			closeWrite = v != 0
-			msg = msg[n:]
-		default:
-			n := protowire.ConsumeFieldValue(num, typ, msg)
-			if n < 0 {
-				return nil, false, protowire.ParseError(n)
-			}
-			msg = msg[n:]
-		}
-	}
-	return data, closeWrite, nil
-}
-
 // StatusError is the error status of a connection: for example, the failure
 // of a stdio server process.
 type StatusError struct {
@@ -528,22 +440,13 @@ func (e *StatusError) Error() string {
 	return fmt.Sprintf("socket connection aborted: %s (gRPC code %d)", e.Message, e.Code)
 }
 
-// grpcStatus returns the error of a gRPC status, if any.
-func grpcStatus(h http.Header) error {
-	s := h.Get("Grpc-Status")
-	if s == "" {
-		return nil
+// Keep the socket API independent of gRPC status types.
+func socketError(err error) error {
+	if err == nil || errors.Is(err, io.EOF) {
+		return err
 	}
-	code, err := strconv.Atoi(s)
-	if err != nil {
-		return fmt.Errorf("invalid grpc-status %q", s)
+	if st, ok := status.FromError(err); ok {
+		return &StatusError{Code: int(st.Code()), Message: st.Message()}
 	}
-	if code == 0 {
-		return nil
-	}
-	msg, err := url.PathUnescape(h.Get("Grpc-Message"))
-	if err != nil {
-		msg = h.Get("Grpc-Message")
-	}
-	return &StatusError{Code: code, Message: msg}
+	return err
 }

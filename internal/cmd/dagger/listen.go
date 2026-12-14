@@ -12,6 +12,7 @@ import (
 	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
 
 	"dagger.io/dagger/core"
+	"github.com/dagger/dagger/engine"
 	"github.com/dagger/dagger/engine/client"
 )
 
@@ -77,6 +78,7 @@ func Listen(ctx context.Context, engineClient *client.Client, _ *core.Module, cm
 			return ctx
 		},
 		Protocols: protocols,
+		HTTP2:     engine.SessionHTTP2Config(),
 	}
 
 	go func() {

@@ -5,7 +5,7 @@ syntax = "proto3";
 // as GraphQL.
 package dagger.stream.v1;
 
-option go_package = "github.com/dagger/dagger/engine/streams";
+option go_package = "dagger.io/dagger/engineconn/streams";
 
 // Socket connects to a Socket object.
 service Socket {

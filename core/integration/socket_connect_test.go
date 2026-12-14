@@ -8,6 +8,7 @@ import (
 	"errors"
 	"io"
 	"net"
+	"os"
 	"time"
 
 	"github.com/dagger/testctx"
@@ -67,6 +68,38 @@ func (ServiceSuite) TestSocketConnectStdioServer(ctx context.Context, t *testctx
 		var st *socket.StatusError
 		require.True(t, errors.As(err, &st), "error: %v", err)
 	})
+}
+
+func (ServiceSuite) TestSocketBackpressure(ctx context.Context, t *testctx.T) {
+	c := connect(ctx, t)
+	ctr := core.NewQuery(c).Container().From(alpineImage)
+	slow := ctr.AsStdioServer(core.ContainerAsStdioServerOpts{Args: []string{"sleep", "60"}}).Socket()
+	blocked, err := socket.Dial(ctx, slow, socket.WithClient(c))
+	require.NoError(t, err)
+	defer blocked.Close()
+
+	// A process that never reads stdin must eventually block the writer.
+	require.NoError(t, blocked.SetWriteDeadline(time.Now().Add(2*time.Second)))
+	payload := make([]byte, 8<<20)
+	n, err := blocked.Write(payload)
+	require.ErrorIs(t, err, os.ErrDeadlineExceeded)
+	require.Positive(t, n)
+	require.Less(t, n, len(payload))
+
+	// The same session still has to serve other sockets.
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	fast := ctr.AsStdioServer(core.ContainerAsStdioServerOpts{Args: []string{"cat"}}).Socket()
+	conn, err := socket.Dial(ctx, fast, socket.WithClient(c))
+	require.NoError(t, err)
+	defer conn.Close()
+	require.NoError(t, conn.SetDeadline(time.Now().Add(10*time.Second)))
+	_, err = io.WriteString(conn, "hello")
+	require.NoError(t, err)
+	require.NoError(t, conn.CloseWrite())
+	out, err := io.ReadAll(conn)
+	require.NoError(t, err)
+	require.Equal(t, "hello", string(out))
 }
 
 func (ServiceSuite) TestSocketForward(ctx context.Context, t *testctx.T) {

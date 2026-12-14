@@ -45,15 +45,9 @@ const (
 	LLMConfigEndpoint = "/llm-config"
 
 	// StreamPathPrefix starts the path of each gRPC stream that a client opens
-	// on the session port (see engine/streams). The engine serves these as
-	// calls of the client, as it serves QueryEndpoint.
+	// on the session port. Like QueryEndpoint, each call runs in the context
+	// of the requesting client.
 	StreamPathPrefix = "/dagger.stream.v1."
-	// SocketIDMetaKey is the request header that names the Socket to connect
-	// to, as an encoded ID.
-	SocketIDMetaKey = "dagger-socket-id"
-	// SocketConnectedMetaKey is the response header that says that the
-	// connection is open. Without it, the call failed: its status says why.
-	SocketConnectedMetaKey = "dagger-socket-connected"
 
 	// InterruptEndpoint asks the engine to stop a session's work gracefully:
 	// its services and the execs its cancelled requests leave get SIGTERM,

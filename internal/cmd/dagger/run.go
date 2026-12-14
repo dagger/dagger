@@ -228,6 +228,7 @@ func sessionServer(ctx context.Context, sess http.Handler) *http.Server {
 			return ctx
 		},
 		Protocols: protocols,
+		HTTP2:     engine.SessionHTTP2Config(),
 	}
 }
 

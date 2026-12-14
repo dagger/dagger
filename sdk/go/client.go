@@ -5,12 +5,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net/http"
 	"os"
 	"sync"
 
 	"github.com/Khan/genqlient/graphql"
 	"github.com/vektah/gqlparser/v2/gqlerror"
+	"google.golang.org/grpc"
 
 	"dagger.io/dagger/engineconn"
 )
@@ -153,15 +153,14 @@ func (c *Client) GraphQLClient() graphql.Client {
 	return connectionGraphQLClient{c}
 }
 
-// DoStream opens a stream on the engine connection: a gRPC call over HTTP/2,
-// such as a connection to a socket. It is for SDK packages, such as
-// dagger.io/dagger/core/socket.
-func (c *Client) DoStream(req *http.Request) (*http.Response, error) {
-	streams, ok := c.conn.(engineconn.StreamDoer)
+// GRPCConn returns the session connection shared by streaming SDK packages.
+// The client owns the connection and closes it on Close.
+func (c *Client) GRPCConn() (grpc.ClientConnInterface, error) {
+	streams, ok := c.conn.(engineconn.GRPCProvider)
 	if !ok {
 		return nil, fmt.Errorf("engine connection %T does not support streams", c.conn)
 	}
-	return streams.DoStream(req)
+	return streams.GRPCConn()
 }
 
 // Close the engine connection

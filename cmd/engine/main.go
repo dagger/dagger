@@ -776,6 +776,7 @@ func newAPIServer(handler http.Handler) *http.Server {
 		// fails with `Post "http://dagger/query": unexpected EOF`.
 		Handler:   handler,
 		Protocols: protocols,
+		HTTP2:     engine.SessionHTTP2Config(),
 	}
 }
 

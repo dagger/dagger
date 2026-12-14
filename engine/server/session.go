@@ -2900,7 +2900,7 @@ func (srv *Server) serveClientEndpoints(w http.ResponseWriter, r *http.Request, 
 	sess.endpointMu.RUnlock()
 	switch path := r.URL.Path; {
 	case strings.HasPrefix(path, engine.StreamPathPrefix):
-		httpHandlerFunc(srv.serveStream, client).ServeHTTP(w, r)
+		srv.serveStream(w, r.WithContext(sess.withClosingCancel(r.Context())))
 		return
 	case mixedIn:
 	case path == engine.QueryEndpoint:

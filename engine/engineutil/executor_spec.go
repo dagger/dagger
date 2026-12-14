@@ -1501,6 +1501,7 @@ func (c *Client) setupNestedClient(ctx context.Context, state *execState) (rerr 
 			c.SessionHandler.ServeHTTPToNestedClient(resp, req, transport, metadata, transports.parentClientID, false, state.nestedClientModule, state.nestedClientFunctionCall)
 		}),
 		Protocols: protocols,
+		HTTP2:     engine.SessionHTTP2Config(),
 	}
 
 	srvPool.Go(func(_ context.Context) error {
@@ -1553,6 +1554,7 @@ func (c *Client) setupNewSessionEndpoint(ctx context.Context, state *execState) 
 			c.SessionHandler.ServeHTTPToNewSession(resp, req)
 		}),
 		Protocols: protocols,
+		HTTP2:     engine.SessionHTTP2Config(),
 	}
 	srvPool := pool.New().WithErrors()
 	srvPool.Go(func() error {

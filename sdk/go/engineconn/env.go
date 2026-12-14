@@ -27,20 +27,16 @@ func FromSessionEnv() (EngineConn, bool, error) {
 		SessionToken: sessionToken,
 	}
 	return &sessionEnvConn{
-		Client:  defaultHTTPClient(params),
-		streams: streamHTTPClient(params),
-		host:    fmt.Sprintf("127.0.0.1:%d", port),
+		Client:         defaultHTTPClient(params),
+		sessionStreams: sessionStreams{params: *params},
+		host:           fmt.Sprintf("127.0.0.1:%d", port),
 	}, true, nil
 }
 
 type sessionEnvConn struct {
 	*http.Client
-	streams *http.Client
-	host    string
-}
-
-func (c *sessionEnvConn) DoStream(req *http.Request) (*http.Response, error) {
-	return c.streams.Do(req)
+	sessionStreams
+	host string
 }
 
 func (c *sessionEnvConn) Host() string {
@@ -48,5 +44,6 @@ func (c *sessionEnvConn) Host() string {
 }
 
 func (c *sessionEnvConn) Close() error {
+	c.closeStreams()
 	return nil
 }
