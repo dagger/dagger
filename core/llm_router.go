@@ -466,8 +466,8 @@ func (r *LLMRouter) routeProvider(provider LLMProvider) (*LLMEndpoint, error) {
 // provider explicitly; otherwise the provider is inferred from the model
 // name.
 //
-// Routing is pure: the endpoint carries no credential and no provider client
-// yet. Endpoint resolves those for the one provider that was routed.
+// Routing is pure: only built-in recordings have a client at this point.
+// Live providers still need authentication and client construction.
 func (r *LLMRouter) Route(model, provider string) (*LLMEndpoint, error) {
 	switch {
 	case model == "" && provider != "":
@@ -547,6 +547,10 @@ func (r *LLMRouter) Endpoint(ctx context.Context, model, provider string) (*LLME
 	if err != nil {
 		return nil, err
 	}
+	return r.authenticate(ctx, endpoint)
+}
+
+func (r *LLMRouter) authenticate(ctx context.Context, endpoint *LLMEndpoint) (*LLMEndpoint, error) {
 	if endpoint.Client != nil {
 		// A recording: nothing to authenticate.
 		return endpoint, nil

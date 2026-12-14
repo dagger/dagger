@@ -6,6 +6,7 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/dagger/dagger/dagql"
 	"github.com/dagger/dagger/engine"
 	"github.com/stretchr/testify/require"
 )
@@ -28,6 +29,56 @@ func (s *liveLLMConfigTestServer) LLMConfigMetadata(context.Context) (*engine.Cl
 	return &md, &md, s.revision, nil
 }
 
+// Fail the module lookup so any attempt to obtain live access fails closed,
+// before resolving credentials or connecting to a provider.
+type blockedLLMServer struct {
+	*liveLLMConfigTestServer
+	denied error
+}
+
+func (s *blockedLLMServer) CurrentModule(context.Context) (dagql.ObjectResult[*Module], error) {
+	return dagql.ObjectResult[*Module]{}, s.denied
+}
+
+func TestLLMReplayDoesNotGrantLiveAccess(t *testing.T) {
+	ctx, env := newLLMEndpointTestCtx(t)
+	env.anthropic.BaseURL = anthropic401Server(t, func(string) { t.Error("unexpected live request") }).URL
+	query, err := CurrentQuery(ctx)
+	require.NoError(t, err)
+	original := query.Server.(*llmEndpointTestServer)
+	live := &liveLLMConfigTestServer{llmEndpointTestServer: original, config: original.md.LLMConfig.Clone(), revision: "0"}
+	denied := errors.New("no live access")
+	query.Server = &blockedLLMServer{live, denied}
+
+	// Warm the endpoint as Step does. A change to the default between that
+	// lookup and the actual send must not inherit the replay exemption.
+	live.config.DefaultModel = "recording/W10="
+	llm, err := query.NewLLM(ctx, "", "")
+	require.NoError(t, err)
+	var approval llmStepApproval
+	ep, err := llm.endpointForStep(ctx, &approval)
+	require.NoError(t, err)
+	require.IsType(t, &RecordedResponseProvider{}, ep.Client)
+	live.config.DefaultModel = ""
+	live.revision = "1"
+	_, err = llm.sendQueryWithRetry(ctx, &approval, llmTestHistory(), nil, "", 0)
+	require.ErrorIs(t, err, denied)
+
+	// An explicit provider also wins over a recording name, even on a clone.
+	switched := llm.WithModel("recording/W10=", "anthropic")
+	_, err = switched.Endpoint(ctx)
+	require.ErrorIs(t, err, denied)
+	require.Zero(t, env.readCount("env://ANTHROPIC_AUTH_TOKEN"))
+
+	// An authorized caller's warm live client isn't a grant to this caller.
+	query.Server = live
+	_, err = switched.Endpoint(ctx)
+	require.NoError(t, err)
+	query.Server = &blockedLLMServer{live, denied}
+	_, err = switched.Endpoint(ctx)
+	require.ErrorIs(t, err, denied)
+}
+
 type liveConfigRetryClient struct {
 	send func() (*LLMResponse, error)
 }
@@ -38,6 +89,47 @@ func (c *liveConfigRetryClient) SendQuery(context.Context, []*LLMMessage, []LLMT
 
 func (*liveConfigRetryClient) IsRetryable(error) bool { return true }
 
+func TestLLMStepApprovalScope(t *testing.T) {
+	ctx, env := newLLMEndpointTestCtx(t)
+	env.anthropic.BaseURL = anthropic401Server(t, func(string) { t.Error("unexpected live request") }).URL
+	query, err := CurrentQuery(ctx)
+	require.NoError(t, err)
+	original := query.Server.(*llmEndpointTestServer)
+	live := &liveLLMConfigTestServer{llmEndpointTestServer: original, config: original.md.LLMConfig.Clone(), revision: "0"}
+	query.Server = live
+	llm, err := query.NewLLM(ctx, "claude-sonnet-4-5", "anthropic")
+	require.NoError(t, err)
+	var approval llmStepApproval
+	ep, err := llm.endpointForStep(ctx, &approval)
+	require.NoError(t, err)
+
+	// Only the first attempt on the same caller's unchanged route can use
+	// warmup's approval. Deny every subsequent check, even for a memo hit.
+	denied := errors.New("no more live access")
+	query.Server = &blockedLLMServer{live, denied}
+	other := engine.ContextWithClientMetadata(ctx, &engine.ClientMetadata{SessionID: original.md.SessionID, ClientID: "other"})
+	otherApproval := approval
+	_, err = llm.Clone().endpointForStep(other, &otherApproval)
+	require.ErrorIs(t, err, denied)
+
+	attempts := 0
+	ep.Client = &liveConfigRetryClient{send: func() (*LLMResponse, error) {
+		attempts++
+		if attempts > 1 {
+			return &LLMResponse{}, nil
+		}
+		return nil, errors.New("retryable failure")
+	}}
+	firstAttempt := approval
+	_, err = llm.Clone().sendQueryWithRetry(ctx, &firstAttempt, llmTestHistory(), nil, "", 0)
+	require.ErrorIs(t, err, denied)
+	require.Equal(t, 1, attempts)
+
+	live.revision = "1"
+	_, err = llm.Clone().endpointForStep(ctx, &approval)
+	require.ErrorIs(t, err, denied)
+}
+
 func TestLLMLiveConfigurationDuringRetry(t *testing.T) {
 	ctx, _ := newLLMEndpointTestCtx(t)
 	query, err := CurrentQuery(ctx)
@@ -47,7 +139,8 @@ func TestLLMLiveConfigurationDuringRetry(t *testing.T) {
 	query.Server = live
 	llm, err := query.NewLLM(ctx, "claude-sonnet-4-5", "anthropic")
 	require.NoError(t, err)
-	endpoint, err := llm.Endpoint(ctx)
+	var approval llmStepApproval
+	endpoint, err := llm.endpointForStep(ctx, &approval)
 	require.NoError(t, err)
 	var replacementRequests atomic.Int64
 	ts := anthropic401Server(t, func(string) { replacementRequests.Add(1) })
@@ -65,7 +158,7 @@ func TestLLMLiveConfigurationDuringRetry(t *testing.T) {
 		live.revision = "1"
 		return nil, errors.New("retryable failure")
 	}}
-	_, err = llm.sendQueryWithRetry(ctx, llmTestHistory(), nil, "", 0)
+	_, err = llm.sendQueryWithRetry(ctx, &approval, llmTestHistory(), nil, "", 0)
 	require.Error(t, err)
 	require.Equal(t, 1, attempts)
 	require.Zero(t, replacementRequests.Load(), "the SDK rejects the replacement's empty credentials before sending")
