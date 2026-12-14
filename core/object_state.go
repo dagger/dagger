@@ -283,11 +283,12 @@ func (obj *ModuleObject) stateSetterField(srv *dagql.Server) (dagql.Field[*Modul
 	installed := newInstalledServer(srv)
 	return dagql.Field[*ModuleObject]{
 		Spec: &dagql.FieldSpec{
-			Name:           withModuleObjectFieldName,
-			Type:           obj,
-			Module:         module,
-			ModuleProvider: moduleProvider,
-			IsPersistable:  true,
+			Name:             withModuleObjectFieldName,
+			Type:             obj,
+			Module:           module,
+			ModuleProvider:   moduleProvider,
+			IsPersistable:    true,
+			StoredOnReceiver: true,
 			Args: dagql.NewInputSpecs(
 				dagql.InputSpec{Name: "name", Type: dagql.String("")},
 				dagql.InputSpec{Name: "value", Type: dagql.InputObject[StateValue]{}},

@@ -124,6 +124,8 @@ type storedBody struct {
 	// its inputs (ResultCall.FollowsFromInputs), kept beside it so that no
 	// reader decompresses the frame for it (entryCanDifferLocked).
 	follows bool
+	// Keep inline field identity available to canonicalization under egraphMu.
+	inlineField bool
 	// recipe is, once the body holds the frame, the frame's recipe digest.
 	// The entry then holds no decoded frame: the body is its frame
 	// (entryFrame). The frame's JSON is its transfer form, as a bundle
@@ -362,6 +364,7 @@ func (b *storedBody) withFrameEncoded(c *Cache, call *ResultCall, enc *zstd.Enco
 		frameBytes:    uint32(len(raw)),
 		recipe:        recipe,
 		follows:       call.FollowsFromInputs,
+		inlineField:   call.InlineField,
 		refs:          b.refs,
 	}, nil
 }

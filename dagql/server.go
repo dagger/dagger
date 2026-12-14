@@ -2426,7 +2426,7 @@ func childFieldCall(parent *ResultCall, receiver *ResultCallRef, field string, f
 		View:        parent.View,
 		Receiver:    receiver,
 		Module:      parent.Module.clone(),
-		inlineField: receiver.ResultID != 0,
+		InlineField: receiver.ResultID != 0,
 	}
 }
 

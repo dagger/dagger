@@ -1059,8 +1059,13 @@ func (c *Cache) removeResultDigestsLocked(resID sharedResultID, outputEqClasses 
 // Both lookup and publication must check the receiver entry. A matching
 // field recipe identifies the receiver's recipe, not which value held the field.
 func (req *CallRequest) matchesInlineField(candidate *sharedResult) bool {
+	// A merge may have kept the local receiver and relocated a remote
+	// field's reference onto it. Rebuild from the receiver in that case.
+	if candidate.imported {
+		return false
+	}
 	frame := candidate.loadResultCall()
-	return frame != nil && frame.Receiver != nil && frame.Receiver.ResultID == req.Receiver.ResultID &&
+	return frame != nil && frame.InlineField && frame.Receiver != nil && frame.Receiver.ResultID == req.Receiver.ResultID &&
 		frame.Field == req.Field && frame.Nth == req.Nth
 }
 
@@ -1094,7 +1099,7 @@ func (c *Cache) lookupCacheForRequestLocked(
 		match = c.lookupMatchForListItemLocked(req, nowUnix)
 	} else {
 		match = c.lookupMatchForCallLocked(req.ResultCall, requestDigest, requestSelf, requestInputs, nowUnix)
-		if req.inlineField && match.candidates != nil {
+		if req.InlineField && match.candidates != nil {
 			fields := newSharedResultSet()
 			for candidate := range match.candidates.Items() {
 				if req.matchesInlineField(candidate) {

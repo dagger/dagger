@@ -47,6 +47,26 @@ func (s *callScopesTest) expiresAt(res AnyResult) int64 {
 	return res.cacheSharedResult().expiresAtUnix
 }
 
+func TestInlineFieldRetentionOnExpiredReceiver(t *testing.T) {
+	s := newCallScopesTest(t)
+	parent := s.call(s.ctx, "parent", false, false, 0, func(ctx context.Context) (AnyResult, error) {
+		ExpireBy(ctx, 1)
+		return NewResultForCurrentCall(ctx, String("parent"))
+	})
+	field, err := ChildFieldCallForResult(parent, "child", String("").Type())
+	require.NoError(t, err)
+	child, err := s.c.GetOrInitCall(s.ctx, s.session, s.srv, &CallRequest{ResultCall: field, IsPersistable: true}, func(ctx context.Context) (AnyResult, error) {
+		return NewResultForCurrentCall(ctx, String("child"))
+	})
+	require.NoError(t, err)
+	require.Equal(t, int64(1), s.expiresAt(child))
+	s.c.egraphMu.RLock()
+	edge, ok := s.c.persistedEdgesByResult[child.cacheSharedResult().id]
+	s.c.egraphMu.RUnlock()
+	require.True(t, ok)
+	require.Equal(t, int64(1), edge.expiresAtUnix)
+}
+
 func TestCallScopesRecordWhatALaterSessionWouldCallAgain(t *testing.T) {
 	s := newCallScopesTest(t)
 

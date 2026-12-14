@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/opencontainers/go-digest"
 	"github.com/stretchr/testify/require"
@@ -58,6 +59,8 @@ func (sdk *moduleOwnershipRuntime) Call(ctx context.Context, _ *engineutil.Execu
 	switch fnCall.Name {
 	case "", "copy":
 		return fnCall.ReturnValue(ctx, JSON(`{"message":"from runtime"}`))
+	case "Get":
+		return fnCall.ReturnValue(ctx, JSON(`{"message":`+string(fnCall.InputArgs[0].Value)+`}`))
 	case "check":
 		for _, arg := range fnCall.InputArgs {
 			if arg.Name == "label" {
@@ -414,6 +417,134 @@ func TestModuleObjectInlineListLiveTTL(t *testing.T) {
 	require.Zero(t, scopes.ExpiresAtUnix())
 }
 
+func TestModuleObjectInlineListLiveTTLRepublish(t *testing.T) {
+	t.Parallel()
+	f := newModuleOwnershipTest(t)
+	ctx := f.session("holder")
+	shape := f.batchType(ctx)
+	frame := moduleObjectTestSyntheticCall("batch", shape)
+	for i, message := range []string{"one", "two"} {
+		if i > 0 {
+			time.Sleep(1100 * time.Millisecond) // expire the batch, but keep its items live
+		}
+		want := map[string]any{"items": []any{map[string]any{"message": message}}}
+		published, err := f.cache.GetOrInitCall(ctx, "holder", f.dag, &dagql.CallRequest{ResultCall: frame, TTL: 1}, func(ctx context.Context) (dagql.AnyResult, error) {
+			return dagql.NewObjectResultForCall(&ModuleObject{Module: shape.Module, TypeDef: shape.TypeDef, Fields: want}, f.dag, frame)
+		})
+		require.NoError(t, err)
+		batch := published.(dagql.ObjectResult[*ModuleObject])
+		scope := &privateCollectionIdentityScope{}
+		fields, err := moduleFunctionReceiverFields(dagql.WithResultScope(ctx, scope), &CallOpts{ParentTyped: batch})
+		require.NoError(t, err)
+		require.Equal(t, want, fields)
+		require.Len(t, scope.results, 2)
+		id, err := scope.results[1].ID()
+		require.NoError(t, err)
+		encoded, err := id.Encode()
+		require.NoError(t, err)
+		var decoded call.ID
+		require.NoError(t, decoded.Decode(encoded))
+		for _, session := range []string{"holder", "fresh-" + message} {
+			t.Run(message+"/"+session, func(t *testing.T) {
+				loaded, err := f.dag.Load(f.session(session), &decoded)
+				require.NoError(t, err)
+				require.Equal(t, message, loaded.Unwrap().(*ModuleObject).Fields["message"])
+				require.Equal(t, id.EngineResultID(), resultID(t, loaded))
+			})
+		}
+		t.Run(message+"/nth", func(t *testing.T) {
+			var item dagql.ObjectResult[*ModuleObject]
+			require.NoError(t, f.dag.Select(ctx, batch, &item, dagql.Selector{Field: "items", Nth: 1}))
+			require.Equal(t, message, item.Self().Fields["message"])
+		})
+		t.Run(message+"/whole", func(t *testing.T) {
+			var items []dagql.ObjectResult[*ModuleObject]
+			require.NoError(t, f.dag.Select(ctx, batch, &items, dagql.Selector{Field: "items"}))
+			require.Len(t, items, 1)
+			require.Equal(t, message, items[0].Self().Fields["message"])
+		})
+	}
+}
+
+func (f *moduleOwnershipTest) publishExpired(ctx context.Context, shape *ModuleObject, fields map[string]any) dagql.ObjectResult[*ModuleObject] {
+	f.t.Helper()
+	frame := moduleObjectTestSyntheticCall("expired", shape)
+	published, err := f.cache.GetOrInitCall(ctx, "holder", f.dag, &dagql.CallRequest{ResultCall: frame}, func(ctx context.Context) (dagql.AnyResult, error) {
+		dagql.ExpireBy(ctx, 1)
+		return dagql.NewObjectResultForCall(&ModuleObject{Module: shape.Module, TypeDef: shape.TypeDef, Fields: fields}, f.dag, frame)
+	})
+	require.NoError(f.t, err)
+	return published.(dagql.ObjectResult[*ModuleObject])
+}
+
+func TestModuleObjectExpiredStateSelectors(t *testing.T) {
+	t.Parallel()
+	f := newModuleOwnershipTest(t)
+	ctx := f.session("holder")
+	shape := f.batchType(ctx)
+	previous, err := dagql.NewObjectResultForCall(shape, f.dag, moduleObjectTestSyntheticCall("previous", shape))
+	require.NoError(t, err)
+	attached, err := f.cache.AttachResult(ctx, "holder", f.dag, previous)
+	require.NoError(t, err)
+	id, err := attached.ID()
+	require.NoError(t, err)
+	value, err := stateValueInput("updated")
+	require.NoError(t, err)
+	for _, message := range []string{"one", "two"} {
+		batch := f.publishExpired(ctx, shape, map[string]any{"default": message})
+		for _, sel := range []dagql.Selector{
+			{Field: rebindModuleObjectStateField, Args: []dagql.NamedInput{{Name: "previous", Value: dagql.NewAnyID(id)}}},
+			{Field: withModuleObjectFieldName, Args: []dagql.NamedInput{{Name: "name", Value: dagql.String("other")}, {Name: "value", Value: value}}},
+		} {
+			t.Run(message+"/"+sel.Field, func(t *testing.T) {
+				var result dagql.ObjectResult[*ModuleObject]
+				require.NoError(t, f.dag.Select(ctx, batch, &result, sel))
+				require.Equal(t, message, result.Self().Fields["default"])
+			})
+		}
+	}
+}
+
+func TestModuleObjectExpiredCollectionSelectors(t *testing.T) {
+	t.Parallel()
+	f := newModuleOwnershipTest(t)
+	ctx := f.session("holder")
+	mod := f.module(ctx, "item", moduleOwnershipModuleOpts{})
+	f.install(ctx, f.dag, mod)
+	items, _ := collectionTestObject(t, TypeDefKindString, nil)
+	shape := &ModuleObject{Module: mod, TypeDef: items.TypeDef}
+	require.NoError(t, shape.Install(ctx, f.dag))
+	for _, key := range []string{"first", "second"} {
+		collection := f.publishExpired(ctx, shape, map[string]any{"Keys": []any{"shared", key}, "state": key})
+		t.Run(key+"/keys", func(t *testing.T) {
+			var keys []dagql.String
+			require.NoError(t, f.dag.Select(ctx, collection, &keys, dagql.Selector{Field: "keys"}))
+			require.Equal(t, []dagql.String{"shared", dagql.String(key)}, keys)
+		})
+		t.Run(key+"/subset", func(t *testing.T) {
+			var subset dagql.ObjectResult[*ModuleObject]
+			keys := dagql.DynamicArrayInput{Elem: dagql.String(""), Values: []dagql.Input{dagql.String("shared")}}
+			require.NoError(t, f.dag.Select(ctx, collection, &subset, dagql.Selector{Field: "subset", Args: []dagql.NamedInput{{Name: "keys", Value: keys}}}))
+			require.Equal(t, key, subset.Self().Fields["state"])
+		})
+		t.Run(key+"/get", func(t *testing.T) {
+			var item dagql.ObjectResult[*ModuleObject]
+			err := f.dag.Select(ctx, collection, &item, dagql.Selector{Field: "get", Args: []dagql.NamedInput{{Name: "key", Value: dagql.String("first")}}})
+			if key == "first" {
+				require.NoError(t, err)
+			} else {
+				require.ErrorContains(t, err, "does not contain key")
+			}
+		})
+		t.Run(key+"/list", func(t *testing.T) {
+			var list []dagql.ObjectResult[*ModuleObject]
+			require.NoError(t, f.dag.Select(ctx, collection, &list, dagql.Selector{Field: "list"}))
+			require.Len(t, list, 2)
+			require.Equal(t, key, list[1].Self().Fields["message"])
+		})
+	}
+}
+
 // Defer binding a resource so the publishing receiver is not a lookup
 // candidate, then check the attached fields once the session may use them.
 func TestModuleObjectInlineListUsesPublishingReceiver(t *testing.T) {
@@ -446,6 +577,10 @@ func TestModuleObjectInlineListUsesPublishingReceiver(t *testing.T) {
 		require.Equal(t, resultID(t, published), got.Receiver.ResultID)
 		require.Nil(t, got.Receiver.Call)
 		require.Equal(t, message, child.Unwrap().(*ModuleObject).Fields["message"])
+		id, err := child.ID()
+		require.NoError(t, err)
+		_, err = f.dag.Load(f.session("other"), id)
+		require.ErrorContains(t, err, "has not bound the session resources")
 		miss := fmt.Errorf("no bound resource")
 		_, err = f.cache.GetOrInitCall(f.session("other"), "other", f.dag, &dagql.CallRequest{ResultCall: item}, func(context.Context) (dagql.AnyResult, error) {
 			return nil, miss

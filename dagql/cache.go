@@ -4635,6 +4635,14 @@ func (c *Cache) canonicalEquivalentSharedResultLocked(sessionID string, res *sha
 		return nil
 	}
 
+	// An inline handle names a specific publication. Its output class can
+	// contain the same field from other publications of the same recipe.
+	// Keep the requested row; the caller still checks session requirements.
+	frame := res.entryFrameLocked()
+	if (frame.call != nil && frame.call.InlineField) || (frame.body != nil && frame.body.inlineField) {
+		return res
+	}
+
 	candidates := newSharedResultSet()
 	for outputEqID := range c.outputEqClassRootsLocked(res.id) {
 		c.appendOutputEqClassResultsLocked(candidates, outputEqID, nowUnix, nil)
@@ -8583,8 +8591,16 @@ func (c *Cache) initCompletedResult(ctx context.Context, resolver TypeResolver, 
 		// decision.
 		now = time.Now()
 		oc.persistedEdgeExpiresAtUnix = oc.candidateExpiryUnix(now.Unix())
+		if req.InlineField {
+			// An immediately expired receiver can't supply a reusable field.
+			// Bound retention before replacing any existing edge in place.
+			// Ordinary live TTLs still allow the item to outlive its parent.
+			if receiver := c.resultsByID[sharedResultID(req.Receiver.ResultID)]; receiver.expiredAtCreationLocked() {
+				oc.persistedEdgeExpiresAtUnix = mergeSharedResultExpiryUnix(oc.persistedEdgeExpiresAtUnix, receiver.expiresAtUnix)
+			}
+		}
 		cur := c.currentEntryForRecipeLocked(recipeDigest)
-		if req.inlineField && cur != nil && !req.matchesInlineField(cur) {
+		if req.InlineField && cur != nil && !req.matchesInlineField(cur) {
 			// As for list items, leave another receiver's entry alone.
 			unindexed = true
 			break
@@ -8719,22 +8735,14 @@ func (c *Cache) initCompletedResult(ctx context.Context, resolver TypeResolver, 
 	c.markEntryClassLocked(oc.res.id, StampCallReturned)
 	oc.res.expiresAtUnix = mergeSharedResultExpiryUnix(
 		oc.res.expiresAtUnix,
-		oc.candidateExpiryUnix(now.Unix()),
+		oc.persistedEdgeExpiresAtUnix,
 	)
-	if req.inlineField && !resWasCacheBacked {
-		// Inline data must not become a reusable answer when its owner
-		// was published already expired. Leave live receivers' TTLs alone:
-		// an inline item can still be read by recipe after the parent expires.
-		if receiver := c.resultsByID[sharedResultID(req.Receiver.ResultID)]; receiver.expiredAtCreationLocked() {
-			oc.res.expiresAtUnix = mergeSharedResultExpiryUnix(oc.res.expiresAtUnix, receiver.expiresAtUnix)
-		}
-	}
 	resultCall := oc.res.loadResultCall()
 	var indexErr error
 	// An expired receiver can store an independently attached object.
 	// Teaching that object's row the field recipe would make the distinct
 	// objects stored by two publications equivalent.
-	if !req.inlineField || !resWasCacheBacked {
+	if !req.InlineField || !resWasCacheBacked {
 		indexErr = c.indexWaitResultInEgraphLocked(
 			ctx,
 			requestForIndex.ResultCall,

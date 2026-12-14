@@ -676,23 +676,16 @@ func putVolatileInputs(spec *FieldSpec, view call.View, prepared, inputs map[str
 	}
 }
 
-func (r ObjectResult[T]) scopeStoredField(ctx context.Context, req *CallRequest) error {
+func (req *CallRequest) scopeStoredField() {
 	if req.Receiver == nil || req.Receiver.ResultID == 0 {
-		return nil
+		return
 	}
-	cache, err := EngineCache(ctx)
-	if err != nil {
-		return err
+	// Two publications of the same recipe may hold different values,
+	// even when both started with a live TTL. Scope in-flight reads too.
+	req.InlineField = true
+	if req.ConcurrencyKey != "" {
+		req.ConcurrencyKey = fmt.Sprintf("%s:%d", req.ConcurrencyKey, req.Receiver.ResultID)
 	}
-	read := cache.readLockGraphGathered(ctx, workPublication)
-	req.inlineField = r.cacheSharedResult().expiredAtCreationLocked()
-	read.Unlock()
-	if req.inlineField {
-		// A concurrent selection on another publication of the same
-		// expired recipe must not supply this receiver's data either.
-		req.ConcurrencyKey = ""
-	}
-	return nil
 }
 
 func (r ObjectResult[T]) preselect(ctx context.Context, srv *Server, sel Selector) (ObjectResult[T], *preselectResult, error) {
@@ -767,9 +760,7 @@ func (r ObjectResult[T]) preselect(ctx context.Context, srv *Server, sel Selecto
 		req.ConcurrencyKey = clientMD.SessionID
 	}
 	if field.Spec.StoredOnReceiver {
-		if err := r.scopeStoredField(ctx, req); err != nil {
-			return r, nil, err
-		}
+		req.scopeStoredField()
 	}
 	// The hook can replace arguments in place, so record the scoped
 	// selector arguments before it runs.
