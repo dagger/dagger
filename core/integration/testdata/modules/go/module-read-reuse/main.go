@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"crypto/rand"
+	"encoding/json"
 	"strings"
 
 	"dagger/probe/internal/dagger"
@@ -131,6 +132,45 @@ func (m *Probe) NoteOf(ctx context.Context, ws *dagger.Workspace) (string, error
 		return "", err
 	}
 	return rand.Text() + ":" + strings.TrimSpace(note), nil
+}
+
+// IdOf is the ID of the workspace it is given, as a string, which names the
+// commit. It reads nothing of the workspace.
+func (m *Probe) IdOf(ws *dagger.Workspace) (string, error) {
+	encoded, err := json.Marshal(ws)
+	if err != nil {
+		return "", err
+	}
+	var id string
+	if err := json.Unmarshal(encoded, &id); err != nil {
+		return "", err
+	}
+	return id, nil
+}
+
+// HandleOf is IdOf, returned as the scalar the engine gives an ID, and not as a
+// string.
+func (m *Probe) HandleOf(ctx context.Context, ws *dagger.Workspace) (dagger.ID, error) {
+	return ws.ID(ctx)
+}
+
+// NoteOfID reads a file of the workspace that an ID names, which the commit
+// decides. The workspace is loaded from the ID, as the bindings load one that a
+// function is given.
+func (m *Probe) NoteOfID(ctx context.Context, id string) (string, error) {
+	encoded, err := json.Marshal(id)
+	if err != nil {
+		return "", err
+	}
+	ws := &dagger.Workspace{}
+	if err := json.Unmarshal(encoded, ws); err != nil {
+		return "", err
+	}
+	note, err := ws.File("notes/unrelated.md").Contents(ctx)
+	if err != nil {
+		return "", err
+	}
+	return strings.TrimSpace(note), nil
 }
 
 // Builder returns an object that is given a workspace, and keeps it.

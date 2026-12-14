@@ -7,8 +7,10 @@ import (
 
 	"github.com/opencontainers/go-digest"
 	"github.com/stretchr/testify/require"
+	"github.com/vektah/gqlparser/v2/ast"
 
 	"github.com/dagger/dagger/dagql"
+	"github.com/dagger/dagger/dagql/call"
 	"github.com/dagger/dagger/util/hashutil"
 )
 
@@ -91,6 +93,14 @@ func TestAValueThatHoldsTheCommitIsNotGivenToAnotherCommit(t *testing.T) {
 	}
 	clean, tainted := dir("clean"), dir("tainted")
 	taintedString := str("tainted")
+	// the ID of a result, which a function returns as a string
+	id, err := call.New().Append(&ast.Type{NamedType: "Workspace", NonNull: true}, "currentWorkspace").Encode()
+	require.NoError(t, err)
+	// the same ID as the scalar a function that declares one as its return type
+	// returns
+	var decoded call.ID
+	require.NoError(t, decoded.Decode(id))
+	idScalar := dagql.NewAnyID(&decoded)
 	carriesCommit := func(res dagql.AnyResult) bool {
 		switch v := res.Unwrap().(type) {
 		case *Directory:
@@ -105,23 +115,36 @@ func TestAValueThatHoldsTheCommitIsNotGivenToAnotherCommit(t *testing.T) {
 		val  dagql.Typed
 		want bool
 	}{
-		"nothing":                        {nil, false},
-		"a value":                        {dagql.NewInt(1), false},
-		"a list of values":               {dagql.Array[dagql.Int]{dagql.NewInt(1)}, false},
-		"a null":                         {dagql.Null[*ModuleObject](), false},
-		"a module's object":              {&ModuleObject{}, true},
-		"a nullable one":                 {dagql.NonNull(&ModuleObject{}), true},
-		"a list of them":                 {dagql.Array[*ModuleObject]{{}}, true},
-		"a check":                        {&Check{}, true},
-		"a generator":                    {&Generator{}, true},
-		"a result that carries it":       {tainted, true},
-		"a result that does not":         {clean, false},
-		"a list of results, one carries": {dagql.ResultArray[dagql.String]{str("clean"), taintedString}, true},
-		"a list of results, none":        {dagql.ResultArray[dagql.String]{str("clean"), str("other")}, false},
-		"a changeset from it":            {&Changeset{Before: tainted, After: clean}, true},
-		"a changeset to it":              {&Changeset{Before: clean, After: tainted}, true},
-		"a changeset between others":     {&Changeset{Before: clean, After: dir("other")}, false},
-		"a changeset of nothing":         {&Changeset{}, false},
+		"nothing":                         {nil, false},
+		"a value":                         {dagql.NewInt(1), false},
+		"a list of values":                {dagql.Array[dagql.Int]{dagql.NewInt(1)}, false},
+		"a string":                        {dagql.NewString("a note"), false},
+		"an empty string":                 {dagql.NewString(""), false},
+		"a string that is an ID":          {dagql.NewString(id), true},
+		"a list of strings, one an ID":    {dagql.Array[dagql.String]{dagql.NewString("a note"), dagql.NewString(id)}, true},
+		"a list of strings, none":         {dagql.Array[dagql.String]{dagql.NewString("a note"), dagql.NewString("")}, false},
+		"a nullable string that is an ID": {dagql.NonNull(dagql.NewString(id)), true},
+		"a nullable string":               {dagql.NonNull(dagql.NewString("a note")), false},
+		"a null string":                   {dagql.Null[dagql.String](), false},
+		"an ID scalar":                    {idScalar, true},
+		"an ID scalar of a type":          {dagql.NewScalar("WorkspaceID", idScalar), true},
+		"an ID scalar that holds no ID":   {dagql.AnyID{}, false},
+		"a list of ID scalars, one holds": {dagql.Array[dagql.AnyID]{{}, idScalar}, true},
+		"a list of ID scalars, none":      {dagql.Array[dagql.AnyID]{{}}, false},
+		"a null":                          {dagql.Null[*ModuleObject](), false},
+		"a module's object":               {&ModuleObject{}, true},
+		"a nullable one":                  {dagql.NonNull(&ModuleObject{}), true},
+		"a list of them":                  {dagql.Array[*ModuleObject]{{}}, true},
+		"a check":                         {&Check{}, true},
+		"a generator":                     {&Generator{}, true},
+		"a result that carries it":        {tainted, true},
+		"a result that does not":          {clean, false},
+		"a list of results, one carries":  {dagql.ResultArray[dagql.String]{str("clean"), taintedString}, true},
+		"a list of results, none":         {dagql.ResultArray[dagql.String]{str("clean"), str("other")}, false},
+		"a changeset from it":             {&Changeset{Before: tainted, After: clean}, true},
+		"a changeset to it":               {&Changeset{Before: clean, After: tainted}, true},
+		"a changeset between others":      {&Changeset{Before: clean, After: dir("other")}, false},
+		"a changeset of nothing":          {&Changeset{}, false},
 	} {
 		require.Equal(t, tc.want, holdsTheCommit(tc.val, carriesCommit), name)
 	}
