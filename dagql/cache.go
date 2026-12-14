@@ -3544,14 +3544,9 @@ type sharedResult struct {
 	// (callsStateLocked), as on every entry of an engine. Guarded by
 	// egraphMu.
 	calls *entryCalls
-	// list is the entry's place among list items (listLinks), or nil on an
-	// entry that is neither a list whose items were read nor such an item.
+	// list holds lazily allocated links to list items and stored handles.
 	// Not persisted; guarded by egraphMu. See cache_list_items.go.
 	list *listLinks
-	// A stored getter can return an independent handle. Keep a weak,
-	// receiver-local link rather than teaching its recipe to that object.
-	// Not persisted; guarded by egraphMu.
-	storedHandles map[digest.Digest]storedHandle
 
 	// Immutable payload shared by all per-call Result values, with isObject.
 	self Typed

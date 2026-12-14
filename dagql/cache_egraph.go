@@ -1091,21 +1091,29 @@ type storedHandle struct {
 
 func (c *Cache) recordStoredHandleLocked(req *CallRequest, recipe digest.Digest, result *sharedResult) {
 	receiver := c.resultsByID[sharedResultID(req.Receiver.ResultID)]
-	if receiver == nil || receiver.expiredAtCreationLocked() || req.SessionBound() || req.storedArgumentIDs() != "" {
+	if receiver == nil || receiver.expiredAtCreationLocked() || req.storedArgumentIDs() != "" {
 		return
 	}
-	if receiver.storedHandles == nil {
-		receiver.storedHandles = make(map[digest.Digest]storedHandle)
+	// Session and client keys already scope the recipe. Only per-call
+	// reads can never reuse their link.
+	for _, input := range req.ImplicitInputs {
+		if input != nil && input.Name == PerCallInput.Name {
+			return
+		}
 	}
-	receiver.storedHandles[recipe] = storedHandle{id: result.id, replacements: result.replacements}
+	links := receiver.listLinksLocked()
+	if links.storedHandles == nil {
+		links.storedHandles = make(map[digest.Digest]storedHandle)
+	}
+	links.storedHandles[recipe] = storedHandle{id: result.id, replacements: result.replacements}
 }
 
 func (c *Cache) storedHandleLocked(req *CallRequest, recipe digest.Digest, nowUnix int64) *sharedResult {
 	receiver := c.resultsByID[sharedResultID(req.Receiver.ResultID)]
-	if receiver == nil {
+	if receiver == nil || receiver.list == nil {
 		return nil
 	}
-	link, ok := receiver.storedHandles[recipe]
+	link, ok := receiver.list.storedHandles[recipe]
 	if !ok {
 		return nil
 	}
@@ -1141,22 +1149,16 @@ func (c *Cache) lookupCacheForRequestLocked(
 	now := time.Now()
 	nowUnix := now.Unix()
 	persistedEdgeExpiresAtUnix = candidateSharedResultExpiryUnix(nowUnix, req.TTL)
+	var target *sharedResult
 	if req.InlineField && !req.ListItem {
-		// Never teach this hit's identity globally: the handle belongs to
-		// the receiver's local read, not to the getter recipe.
-		if target := c.storedHandleLocked(req, requestDigest, nowUnix); target != nil {
-			candidates := newSharedResultSet()
-			candidates.Insert(target)
-			if hit := c.selectLookupCandidateForSessionLocked(sessionID, candidates); hit != nil {
-				touchSharedResultLastUsed(hit, now.UnixNano())
-				c.traceLookupHit(ctx, requestDigest.String(), hit, "")
-				return Result[Typed]{shared: hit, hitCache: true}, true, persistedEdgeExpiresAtUnix, false, nil
-			}
-		}
+		target = c.storedHandleLocked(req, requestDigest, nowUnix)
 	}
 	var match lookupMatch
 	if req.ListItem {
 		match = c.lookupMatchForListItemLocked(req, nowUnix)
+	} else if target != nil {
+		match = lookupMatch{primaryLookupPossible: true, hitRecipeDigest: true, route: CacheHitRouteRecipe, candidates: newSharedResultSet()}
+		match.candidates.Insert(target)
 	} else {
 		match = c.lookupMatchForCallLocked(req.ResultCall, requestDigest, requestSelf, requestInputs, nowUnix)
 		if req.InlineField && match.candidates != nil {
@@ -1214,6 +1216,12 @@ func (c *Cache) lookupCacheForRequestLocked(
 		return nil, false, 0, false, nil
 	}
 
+	// A receiver-local handle hit must never teach a global identity.
+	if target != nil {
+		touchSharedResultLastUsed(hitRes, now.UnixNano())
+		c.traceLookupHit(ctx, requestDigest.String(), hitRes, match.termDigest)
+		return Result[Typed]{shared: hitRes, hitCache: true}, true, persistedEdgeExpiresAtUnix, false, nil
+	}
 	// fast-path: if we got a very simple recipe-digest hit we can skip trying to teach the egraph anything new
 	if requestDigest != "" && len(req.ResultCall.ExtraDigests) == 0 && req.TTL == 0 && !req.IsPersistable && match.hitRecipeDigest {
 		touchSharedResultLastUsed(hitRes, now.UnixNano())

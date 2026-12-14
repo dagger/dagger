@@ -547,18 +547,21 @@ func TestModuleObjectCollectionGetStoredHandle(t *testing.T) {
 	f.runtime.getResult = JSON(fmt.Sprintf("%q", encoded))
 
 	items, _ := collectionTestObject(t, TypeDefKindString, nil)
+	items.TypeDef.Functions[0].Self().CachePolicy = FunctionCachePolicyPerSession
 	shape := &ModuleObject{Module: mod, TypeDef: items.TypeDef, Fields: map[string]any{"Keys": []any{"one"}}}
 	require.NoError(t, shape.Install(ctx, f.dag))
 	collection, err := dagql.NewObjectResultForCall(shape, f.dag, moduleObjectTestSyntheticCall("collection", shape))
 	require.NoError(t, err)
 	parent, err := f.cache.AttachResult(ctx, "holder", f.dag, collection)
 	require.NoError(t, err)
-	for range 2 {
-		var got dagql.ObjectResult[*ModuleObject]
-		require.NoError(t, f.dag.Select(ctx, parent.(dagql.AnyObjectResult), &got, dagql.Selector{Field: "get", Args: []dagql.NamedInput{{Name: "key", Value: dagql.String("one")}}}))
-		require.Equal(t, resultID(t, attached), resultID(t, got))
+	for i, session := range []context.Context{ctx, f.session("other")} {
+		for range 2 {
+			var got dagql.ObjectResult[*ModuleObject]
+			require.NoError(t, f.dag.Select(session, parent.(dagql.AnyObjectResult), &got, dagql.Selector{Field: "get", Args: []dagql.NamedInput{{Name: "key", Value: dagql.String("one")}}}))
+			require.Equal(t, resultID(t, attached), resultID(t, got))
+		}
+		require.Len(t, f.runtime.executed(), i+1)
 	}
-	require.Len(t, f.runtime.executed(), 1)
 }
 
 func TestModuleObjectExpiredCollectionSelectors(t *testing.T) {
