@@ -28,6 +28,10 @@ type CollectedContent struct {
 	// object types were collected, so that each is scoped once.
 	moduleDigests map[*Module]digest.Digest
 
+	// held, when set, takes the objects of other modules served from a revision
+	// that the collected value holds (collectHeld).
+	held *heldObjects
+
 	digest digest.Digest
 }
 
@@ -121,6 +125,9 @@ func (content *CollectedContent) collectID(ctx context.Context, idp *call.ID, un
 			typ := &ModuleObjectType{mod: obj.Module, typeDef: obj.TypeDef}
 			return typ.CollectContent(ctx, loaded, content)
 		}
+		if content.held != nil && obj.Module.Self() != nil && obj.Module.Self().GetSource().CarriesRevision() {
+			return content.collectHeld(ctx, dag, idp, obj)
+		}
 	}
 	call, err := res.ResultCall()
 	if err != nil {
@@ -132,6 +139,45 @@ func (content *CollectedContent) collectID(ctx context.Context, idp *call.ID, un
 	}
 	content.hasher.WithString(string(dgst))
 	return nil
+}
+
+// heldObjects are the objects of modules served from a revision of a Git tree
+// that a value holds, in the order they were met: the places a plan makes its
+// calls on them from (ReadPlanCall.Slots).
+type heldObjects struct {
+	results []dagql.AnyResult
+}
+
+// collectHeld collects an object of another module that is served from a
+// revision, as collectID collects an object of the module that holds it: by the
+// object's fields, under what the module's code does apart from its revision
+// (Module.StaticImplementationDigest), and not by the call that made it, which
+// names the revision. The object is the same content at two commits when
+// that and its fields are. It is kept as a place of the plan (heldObjects),
+// since what a function reads of it is read at the commit.
+//
+// Only collectID reaches it, which is the collection of a private field: a
+// field a type declares cannot hold an object of a module its own module
+// depends on (validateObjectField refuses it). The static digest is set for
+// the object's module for the rest of the collection, which an object of that
+// module in a field of a local interface would also be hashed under.
+func (content *CollectedContent) collectHeld(ctx context.Context, dag *dagql.Server, idp *call.ID, obj *ModuleObject) error {
+	static, err := obj.Module.Self().StaticImplementationDigest(ctx)
+	if err != nil {
+		return fmt.Errorf("collect held module object: %w", err)
+	}
+	content.moduleDigests[obj.Module.Self()] = static
+	place, err := dagql.ResultOfRef(ctx, dag, &dagql.ResultCallRef{ResultID: idp.EngineResultID()})
+	if err != nil {
+		return fmt.Errorf("collect held module object: %w", err)
+	}
+	content.held.results = append(content.held.results, place)
+	loaded, err := dag.Load(ctx, idp)
+	if err != nil {
+		return fmt.Errorf("load held module object: %w", err)
+	}
+	typ := &ModuleObjectType{mod: obj.Module, typeDef: obj.TypeDef}
+	return typ.CollectContent(ctx, loaded, content)
 }
 
 func collectedContentInvalidID(idp *call.ID) bool {
