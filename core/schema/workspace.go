@@ -32,9 +32,13 @@ type workspaceSchema struct{}
 var _ SchemaResolvers = &workspaceSchema{}
 
 func (s *workspaceSchema) Install(srv *dagql.Server) {
+	// A function that reads through its session's workspace reads the commit
+	// that workspace is at: the field is the handle to it, which a call at
+	// another commit finds again in its own session (ReadMetadata.AmbientHandle).
 	currentWorkspaceField := dagql.NodeFunc("currentWorkspace", s.currentWorkspace).
 		NotReplayable("Requires the originating workspace client").
 		WithInput(dagql.PerCallInput).
+		AmbientHandle().
 		Doc("Detect and return the current workspace.").
 		Experimental("Highly experimental API extracted from a more ambitious workspace implementation.").
 		PassthroughTelemetry()
@@ -825,6 +829,7 @@ func (s *workspaceSchema) currentWorkspace(
 	// workspace, so module tools observe edits the agent has applied. This
 	// mirrors loadWorkspaceArg's preference for the bound workspace.
 	if boundWS, ok := core.WorkspaceFromContext(ctx); ok {
+		markUncheckableWorkspace(ctx, boundWS.Self())
 		return boundWS, nil
 	}
 
@@ -832,6 +837,7 @@ func (s *workspaceSchema) currentWorkspace(
 	if err != nil {
 		return inst, err
 	}
+	markUncheckableWorkspace(ctx, ws)
 	// Artifact discovery also lists the modules the client served beside the
 	// workspace's own, so they are part of a workspace identified by content.
 	if ws.HasContentIdentity() {
@@ -853,6 +859,17 @@ func (s *workspaceSchema) currentWorkspace(
 	// Each call is keyed separately, since a host checkout can change between
 	// calls. A workspace that holds its own content can't.
 	return withWorkspaceContentIdentity(ctx, inst)
+}
+
+// markUncheckableWorkspace notes that a function that reads through ws reads
+// what no plan made again at another commit can check, when ws is read from a
+// client's host, where its files change between calls whatever the commit is.
+// A workspace that holds its own content is read at the commit it holds, which
+// a plan checks by what it returns.
+func markUncheckableWorkspace(ctx context.Context, ws *core.Workspace) {
+	if !ws.HasContentIdentity() {
+		dagql.MarkUncheckableRead(ctx)
+	}
 }
 
 // withWorkspaceContentIdentity identifies a workspace that holds its own

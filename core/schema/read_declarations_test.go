@@ -67,6 +67,16 @@ func TestCoreFieldsDeclareWhatTheyReadOfTheCommit(t *testing.T) {
 		}
 	})
 
+	t.Run("the current workspace", func(t *testing.T) {
+		dag, err := coreSchemaBase.Fork(ctx, root, "v1.0.0")
+		require.NoError(t, err)
+
+		// the handle to the workspace the function is served from, which the
+		// session keys to itself: a call at another commit makes it again in
+		// its own session
+		require.Equal(t, dagql.ReadMetadata{AmbientHandle: true, PassthroughHandle: true}, spec(t, dag, "Query", "currentWorkspace"))
+	})
+
 	t.Run("what the call's own key fixes", func(t *testing.T) {
 		dag, err := coreSchemaBase.Fork(ctx, root, "v1.0.0")
 		require.NoError(t, err)
