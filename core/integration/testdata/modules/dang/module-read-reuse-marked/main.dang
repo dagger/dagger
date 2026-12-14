@@ -25,6 +25,12 @@ type Entrypoint implements ModuleEntrypoint {
         )
         .withFunction(
           function("Nested", typeDef.withKind(TypeDefKind.STRING_KIND)),
+        )
+        .withFunction(
+          function("Mounted", typeDef.withKind(TypeDefKind.STRING_KIND)),
+        )
+        .withFunction(
+          function("Sourced", typeDef.withKind(TypeDefKind.STRING_KIND)),
         ),
     ]
   }
@@ -64,11 +70,32 @@ type Entrypoint implements ModuleEntrypoint {
     "\"" + dep.pure + "\""
   }
 
+  # Sourced gives the function of a module the entrypoint depends on a
+  # directory it is given, which makes the entrypoint load the module's object
+  # by its ID before it selects the function on it, as the entrypoints
+  # generated for the modules of dagger/dagger do.
+  let sourced: String! {
+    "\"" + dep.fingerprint(currentModule.source) + "\""
+  }
+
   let run(fnName: String!, callDigest: String): String! {
     container
       .from("alpine:3.22@sha256:49340b346798875b5592e5d420241f2f9cfba5f47e62ebb1446a1b34734e898f")
       .withEnvVariable("DAGGER_MODULE_CALL_DIGEST", callDigest ?? "")
       .withExec(["sh", "-ec", prelude + "\n" + body(fnName)], experimentalPrivilegedNesting: true)
+      .file("/result.json")
+      .contents
+  }
+
+  # Mounted runs as the generated entrypoints do: in the module's context
+  # directory, in the directory of its source, whatever the function reads.
+  let runMounted(callDigest: String): String! {
+    container
+      .from("alpine:3.22@sha256:49340b346798875b5592e5d420241f2f9cfba5f47e62ebb1446a1b34734e898f")
+      .withMountedDirectory("/workspace", currentModule.contextDirectory)
+      .withWorkdir("/workspace/" + currentModule.sourceSubpath)
+      .withEnvVariable("DAGGER_MODULE_CALL_DIGEST", callDigest ?? "")
+      .withExec(["sh", "-ec", prelude + "\n" + pureBody], experimentalPrivilegedNesting: true)
       .file("/result.json")
       .contents
   }
@@ -84,6 +111,10 @@ type Entrypoint implements ModuleEntrypoint {
       ("{}" :: JSON!)
     } else if (fnName == "Nested") {
       (nested :: JSON!)
+    } else if (fnName == "Sourced") {
+      (sourced :: JSON!)
+    } else if (fnName == "Mounted") {
+      (runMounted(callDigest) :: JSON!)
     } else {
       (run(fnName, callDigest) :: JSON!)
     }
