@@ -132,9 +132,9 @@ type JavaClientDev {
   """
   The libraries a release publishes, built by dagger/java-sdk:
   dagger-java-sdk, the SDK library, dagger-clients-core, the core client
-  generated from this workspace's API, and dagger-java-annotation-processor,
-  the processor that generates a module's entrypoints, as a Maven repository
-  tree
+  generated from this workspace's API, dagger-java-annotation-processor, the
+  processor that generates a module's entrypoints, and dagger-clojure, the
+  front end of Clojure modules, as a Maven repository tree
   """
   libraries(
     """
