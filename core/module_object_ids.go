@@ -248,12 +248,8 @@ func ModuleObjectSDKFields(ctx context.Context, mod dagql.ObjectResult[*Module],
 	if obj.TypeDef.OriginalName != typeName {
 		return nil, fmt.Errorf("%s is not a %s of module %q", obj.TypeDef.Name, typeName, mod.Self().Name())
 	}
-	parentCall, err := res.ResultCall()
-	if err != nil {
-		return nil, fmt.Errorf("module object call frame: %w", err)
-	}
 	ctx = obj.Module.Self().contextWithSDKView(ctx)
 	// The objects inside a selected object are selected with it.
 	ctx = dagql.WithResultScope(ctx, obj.ResultScope())
-	return (&ModuleObjectType{mod: obj.Module, typeDef: obj.TypeDef}).objectToSDKInput(ctx, parentCall, obj)
+	return (&ModuleObjectType{mod: obj.Module, typeDef: obj.TypeDef}).objectToSDKInput(ctx, res, obj)
 }

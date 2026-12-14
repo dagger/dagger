@@ -383,6 +383,42 @@ func (s *inlineChildSDKInputScope) Apply(_ context.Context, _ *dagql.Server, val
 	return value, nil
 }
 
+func TestModuleObjectInlineNestedListPositions(t *testing.T) {
+	t.Parallel()
+	f := newModuleOwnershipTest(t)
+	ctx := f.session("producer")
+	mod := f.module(ctx, "item", moduleOwnershipModuleOpts{})
+	f.install(ctx, f.dag, mod)
+	items := mod.Self().ObjectDefs[0]
+	for _, level := range []string{"row", "plane", "cube"} {
+		list := newTypeDefDetachedResult(t, f.dag, level+"List", &ListTypeDef{ElementTypeDef: items})
+		items = newTypeDefDetachedResult(t, f.dag, level, (&TypeDef{}).WithListOf(list))
+	}
+	def := NewObjectTypeDef("Batch", "", nil)
+	def.Fields = append(def.Fields, newTypeDefDetachedResult(t, f.dag, "field", NewFieldTypeDef("items", items, "", nil)))
+
+	// Each item after the first differs from it in just one list position.
+	want := []any{
+		[]any{
+			[]any{map[string]any{"message": "one"}, map[string]any{"message": "two"}},
+			[]any{map[string]any{"message": "three"}},
+		},
+		[]any{[]any{map[string]any{"message": "four"}}},
+	}
+	obj := &ModuleObject{Module: mod, TypeDef: def, Fields: map[string]any{"items": want}}
+	f.dag.InstallObject(dagql.NewClass(f.dag, dagql.ClassOpts[*ModuleObject]{Typed: obj}))
+	parent, err := dagql.NewObjectResultForCall(obj, f.dag, moduleObjectTestSyntheticCall("batch", obj))
+	assert.NilError(t, err)
+	attached, err := f.cache.AttachResult(ctx, "producer", f.dag, parent)
+	assert.NilError(t, err)
+	assert.DeepEqual(t, attached.Unwrap().(*ModuleObject).Fields["items"], want)
+
+	typ := &ModuleObjectType{mod: mod, typeDef: def}
+	input, err := typ.ConvertToSDKInput(ctx, attached)
+	assert.NilError(t, err)
+	assert.DeepEqual(t, input, map[string]any{"items": want})
+}
+
 func TestModuleObjectSDKInputInlineChild(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
@@ -453,6 +489,46 @@ func TestModuleObjectSDKInputInlineChild(t *testing.T) {
 				assert.Equal(t, 0, scope.children)
 			}
 		})
+	}
+}
+
+func TestModuleObjectSDKInputExpiredReceiver(t *testing.T) {
+	t.Parallel()
+	f := newModuleOwnershipTest(t)
+	ctx := f.session("producer")
+	batch := f.batchType(ctx)
+	batch.Fields = map[string]any{
+		"items": []any{map[string]any{"message": "first"}, map[string]any{"message": "second"}},
+	}
+	frame := moduleObjectTestSyntheticCall("batch", batch)
+	parent, err := f.cache.GetOrInitCall(ctx, "producer", f.dag, &dagql.CallRequest{ResultCall: frame}, func(ctx context.Context) (dagql.AnyResult, error) {
+		dagql.ExpireBy(ctx, 1)
+		return dagql.NewObjectResultForCall(batch, f.dag, frame)
+	})
+	assert.NilError(t, err)
+
+	// The next method still receives the batch, even though its recipe
+	// can no longer be used to look it up when converting inline items.
+	fields, err := moduleFunctionReceiverFields(ctx, &CallOpts{ParentTyped: parent})
+	assert.NilError(t, err)
+	assert.DeepEqual(t, batch.Fields, fields)
+
+	// A view must keep the source as the receiver of its stored fields.
+	viewCall, err := dagql.ChildFieldCallForResult(parent, artifactViewField, batch.Type())
+	assert.NilError(t, err)
+	view := *batch
+	view.ArtifactView = &ArtifactView{}
+	wrapped, err := dagql.NewObjectResultForCall(&view, f.dag, viewCall)
+	assert.NilError(t, err)
+	scope := &privateCollectionIdentityScope{}
+	fields, err = moduleFunctionReceiverFields(dagql.WithResultScope(ctx, scope), &CallOpts{ParentTyped: wrapped})
+	assert.NilError(t, err)
+	assert.DeepEqual(t, batch.Fields, fields)
+	assert.Equal(t, 3, len(scope.results)) // the wrapper and both items
+	for _, item := range scope.results[1:] {
+		call, err := item.ResultCall()
+		assert.NilError(t, err)
+		assert.Equal(t, resultID(t, parent), call.Receiver.ResultID)
 	}
 }
 

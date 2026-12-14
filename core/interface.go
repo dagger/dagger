@@ -3,7 +3,6 @@ package core
 import (
 	"context"
 	"fmt"
-	"slices"
 
 	"github.com/dagger/dagger/internal/buildkit/util/bklog"
 	"github.com/vektah/gqlparser/v2/ast"
@@ -425,45 +424,5 @@ func (m *interfaceTypedMarker) Type() *ast.Type {
 	return &ast.Type{
 		NamedType: m.name,
 		NonNull:   true,
-	}
-}
-
-func cloneResultCall(call *dagql.ResultCall) *dagql.ResultCall {
-	if call == nil {
-		return nil
-	}
-	cp := &dagql.ResultCall{
-		Kind:        call.Kind,
-		Type:        cloneResultCallType(call.Type),
-		Field:       call.Field,
-		SyntheticOp: call.SyntheticOp,
-		View:        call.View,
-		Nth:         call.Nth,
-		Receiver:    call.Receiver,
-		Module:      call.Module,
-	}
-	if call.EffectIDs != nil {
-		cp.EffectIDs = slices.Clone(call.EffectIDs)
-	}
-	if call.ExtraDigests != nil {
-		cp.ExtraDigests = slices.Clone(call.ExtraDigests)
-	}
-	if call.Args != nil {
-		cp.Args = slices.Clone(call.Args)
-	}
-	if call.ImplicitInputs != nil {
-		cp.ImplicitInputs = slices.Clone(call.ImplicitInputs)
-	}
-	return cp
-}
-
-func cloneResultCallType(typ *dagql.ResultCallType) *dagql.ResultCallType {
-	if typ == nil {
-		return nil
-	}
-	return &dagql.ResultCallType{
-		NamedType: typ.NamedType,
-		NonNull:   typ.NonNull,
-		Elem:      cloneResultCallType(typ.Elem),
 	}
 }

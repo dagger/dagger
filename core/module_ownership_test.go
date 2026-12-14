@@ -282,6 +282,108 @@ func loadable(ctx context.Context, dag *dagql.Server, res dagql.AnyResult) error
 	return err
 }
 
+func (f *moduleOwnershipTest) batchType(ctx context.Context) *ModuleObject {
+	t := f.t
+	mod := f.module(ctx, "item", moduleOwnershipModuleOpts{})
+	f.install(ctx, f.dag, mod)
+	list := newTypeDefDetachedResult(t, f.dag, "list", &ListTypeDef{ElementTypeDef: mod.Self().ObjectDefs[0]})
+	items := newTypeDefDetachedResult(t, f.dag, "items", (&TypeDef{}).WithListOf(list))
+	def := NewObjectTypeDef("Batch", "", nil)
+	def.Fields = append(def.Fields, newTypeDefDetachedResult(t, f.dag, "field", NewFieldTypeDef("items", items, "", nil)))
+	shape := &ModuleObject{Module: mod, TypeDef: def}
+	f.dag.InstallObject(dagql.NewClass(f.dag, dagql.ClassOpts[*ModuleObject]{Typed: shape}))
+	return shape
+}
+
+// A function can expire its result before dependency attachment. It must
+// still be usable as its fields' receiver.
+func TestModuleObjectInlineListExpiredAtPublication(t *testing.T) {
+	t.Parallel()
+	f := newModuleOwnershipTest(t)
+	ctx := f.session("producer")
+	shape := f.batchType(ctx)
+	batch := dagql.NodeFunc("batch", func(ctx context.Context, _ dagql.ObjectResult[*Query], _ struct{}) (dagql.ObjectResult[*ModuleObject], error) {
+		obj := &ModuleObject{Module: shape.Module, TypeDef: shape.TypeDef, Fields: map[string]any{
+			"items": []any{map[string]any{"message": "one"}},
+		}}
+		dagql.ExpireBy(ctx, 1)
+		dagql.DeclinePersistence(ctx)
+		return dagql.NewObjectResultForCurrentCall(ctx, f.dag, obj)
+	}).WithInput(dagql.PerCallInput)
+	batch.Spec.Type = shape
+	dagql.Fields[*Query]{batch}.Install(f.dag)
+	for i := range 4 {
+		t.Run(fmt.Sprint(i), func(t *testing.T) {
+			t.Parallel()
+			var batch dagql.ObjectResult[*ModuleObject]
+			require.NoError(t, f.dag.Select(ctx, f.dag.Root(), &batch, dagql.Selector{Field: "batch"}))
+			require.Equal(t, []any{map[string]any{"message": "one"}}, batch.Self().Fields["items"])
+		})
+	}
+}
+
+// The same recipe can publish different results. Each parent must keep
+// its own inline data, even while the previous session still holds its copy.
+func TestModuleObjectInlineListSameRecipe(t *testing.T) {
+	t.Parallel()
+	f := newModuleOwnershipTest(t)
+	shape := f.batchType(f.session("install"))
+	frame := moduleObjectTestSyntheticCall("batch", shape)
+	for _, session := range []string{"first", "second"} {
+		ctx := f.session(session)
+		published, err := f.cache.GetOrInitCall(ctx, session, f.dag, &dagql.CallRequest{ResultCall: frame}, func(ctx context.Context) (dagql.AnyResult, error) {
+			dagql.ExpireBy(ctx, 1)
+			return dagql.NewObjectResultForCall(&ModuleObject{Module: shape.Module, TypeDef: shape.TypeDef, Fields: map[string]any{
+				"items": []any{map[string]any{"message": session}},
+			}}, f.dag, frame)
+		})
+		require.NoError(t, err)
+		require.Equal(t, []any{map[string]any{"message": session}}, published.Unwrap().(*ModuleObject).Fields["items"])
+	}
+}
+
+// Defer binding a resource so the publishing receiver is not a lookup
+// candidate, then check the attached fields once the session may use them.
+func TestModuleObjectInlineListUsesPublishingReceiver(t *testing.T) {
+	t.Parallel()
+	f := newModuleOwnershipTest(t)
+	ctx := f.session("producer")
+	obj := f.batchType(ctx)
+	obj.Fields = map[string]any{
+		"items": []any{map[string]any{"message": "first"}, map[string]any{"message": "second"}},
+	}
+	frame := moduleObjectTestSyntheticCall("batch", obj)
+	parent, err := dagql.NewObjectResultForCall(obj, f.dag, frame)
+	require.NoError(t, err)
+	handle := dagql.SessionResourceHandle(digest.FromString("batch-resource"))
+	parent, err = parent.WithSessionResourceHandle(ctx, handle)
+	require.NoError(t, err)
+	published, err := f.cache.AttachResult(ctx, "producer", f.dag, parent)
+	require.NoError(t, err)
+	require.NoError(t, f.cache.BindSessionResource(ctx, "producer", "producer", handle, true))
+
+	for i, message := range []string{"first", "second"} {
+		item := dagql.ChildFieldCall(frame, "items", obj.TypeDef.Fields[0].Self().TypeDef.Self().ToType())
+		item.Nth, item.Type = int64(i+1), item.Type.Elem
+		child, err := f.cache.GetOrInitCall(ctx, "producer", f.dag, &dagql.CallRequest{ResultCall: item}, func(context.Context) (dagql.AnyResult, error) {
+			return nil, fmt.Errorf("item %d was not attached", i)
+		})
+		require.NoError(t, err)
+		got, err := child.ResultCall()
+		require.NoError(t, err)
+		require.Equal(t, resultID(t, published), got.Receiver.ResultID)
+		require.Nil(t, got.Receiver.Call)
+		require.Equal(t, message, child.Unwrap().(*ModuleObject).Fields["message"])
+		miss := fmt.Errorf("no bound resource")
+		_, err = f.cache.GetOrInitCall(f.session("other"), "other", f.dag, &dagql.CallRequest{ResultCall: item}, func(context.Context) (dagql.AnyResult, error) {
+			return nil, miss
+		})
+		require.ErrorIs(t, err, miss)
+	}
+	f.release(ctx)
+	f.assertReleased("inline fields must not form ownership cycles")
+}
+
 // A class installed in one session keeps dispatching after that session ends,
 // as long as some cache row holds the operational module. A cached module
 // object is such a holder: it owns its module, the module is scoped again in

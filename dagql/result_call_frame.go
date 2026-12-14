@@ -204,6 +204,11 @@ type ResultCall struct {
 	Args           []*ResultCallArg   `json:"args,omitempty"`
 	ImplicitInputs []*ResultCallArg   `json:"implicitInputs,omitempty"`
 
+	// inlineField marks a field reconstructed from its receiver's inline
+	// data. Only that exact receiver's field can supply the data. This is
+	// a local attachment constraint, not part of the saved recipe.
+	inlineField bool
+
 	// ProfileSkip records that the wcprof OTel second source must NOT profile this
 	// call: the reflection / schema-walk class that normal telemetry already hides
 	// and that, when profiled, dominates OTel volume on a module-load workload.
@@ -315,6 +320,7 @@ func (frame *ResultCall) cloneWith(memo resultCallCloneMemo) *ResultCall {
 		Nth:          frame.Nth,
 		EffectIDs:    slices.Clone(frame.EffectIDs),
 		ExtraDigests: slices.Clone(frame.ExtraDigests),
+		inlineField:  frame.inlineField,
 		ProfileSkip:  frame.ProfileSkip,
 		// A pure function of the recipe, as ProfileSkip is.
 		FollowsFromInputs: frame.FollowsFromInputs,
@@ -363,6 +369,7 @@ func (frame *ResultCall) fork() *ResultCall {
 		// receiver is the list (not a reflection type), so recomputing here would
 		// wrongly profile a reflection-list walk — inheritance is the correct rule.
 		ProfileSkip: frame.ProfileSkip,
+		inlineField: frame.inlineField,
 		// An element of a list that follows from its inputs does too.
 		FollowsFromInputs: frame.FollowsFromInputs,
 	}

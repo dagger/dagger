@@ -143,11 +143,7 @@ func (t *ModuleObjectType) ConvertToSDKInput(ctx context.Context, value dagql.Ty
 			}
 			x = scoped.(dagql.ObjectResult[*ModuleObject])
 		}
-		parentCall, err := x.ResultCall()
-		if err != nil {
-			return nil, fmt.Errorf("module object SDK input call frame: %w", err)
-		}
-		return t.objectToSDKInput(ctx, parentCall, x.Self())
+		return t.objectToSDKInput(ctx, x, x.Self())
 	case dagql.AnyResult:
 		// Nullable wrapping can erase the ObjectResult wrapper while keeping
 		// its shared result and call frame. Restore the selectable view before
@@ -166,7 +162,7 @@ func (t *ModuleObjectType) ConvertToSDKInput(ctx context.Context, value dagql.Ty
 		}
 		return t.ConvertToSDKInput(ctx, obj)
 	case *ModuleObject:
-		return t.objectToSDKInput(ctx, dagql.CurrentCall(ctx), x)
+		return t.objectToSDKInput(ctx, nil, x)
 	case dagql.IDable:
 		dag, err := CurrentDagqlServer(ctx)
 		if err != nil {
@@ -185,11 +181,7 @@ func (t *ModuleObjectType) ConvertToSDKInput(ctx context.Context, value dagql.Ty
 		}
 		switch x := val.(type) {
 		case dagql.ObjectResult[*ModuleObject]:
-			parentCall, err := x.ResultCall()
-			if err != nil {
-				return nil, fmt.Errorf("loaded module object SDK input call frame: %w", err)
-			}
-			return t.objectToSDKInput(ctx, parentCall, x.Self())
+			return t.objectToSDKInput(ctx, x, x.Self())
 		default:
 			return nil, fmt.Errorf("unexpected value type %T", x)
 		}
@@ -198,10 +190,18 @@ func (t *ModuleObjectType) ConvertToSDKInput(ctx context.Context, value dagql.Ty
 	}
 }
 
-func (t *ModuleObjectType) objectToSDKInput(ctx context.Context, parentCall *dagql.ResultCall, obj *ModuleObject) (map[string]any, error) {
+func (t *ModuleObjectType) objectToSDKInput(ctx context.Context, parent dagql.AnyResult, obj *ModuleObject) (map[string]any, error) {
+	parentCall := dagql.CurrentCall(ctx)
+	var source *dagql.ResultCallRef
 	if obj.ArtifactView != nil {
 		var err error
-		parentCall, err = artifactViewSourceCall(ctx, parentCall)
+		if parent != nil {
+			parentCall, err = parent.ResultCall()
+			if err != nil {
+				return nil, fmt.Errorf("module object SDK input call frame: %w", err)
+			}
+		}
+		parentCall, source, err = artifactViewSourceCall(ctx, parentCall)
 		if err != nil {
 			return nil, err
 		}
@@ -210,10 +210,6 @@ func (t *ModuleObjectType) objectToSDKInput(ctx context.Context, parentCall *dag
 	if err != nil {
 		return nil, err
 	}
-	return moduleObjectFieldsToSDKInput(ctx, t, parentCall, fields)
-}
-
-func moduleObjectFieldsToSDKInput(ctx context.Context, t *ModuleObjectType, parentCall *dagql.ResultCall, fields map[string]any) (map[string]any, error) {
 	if len(fields) == 0 {
 		return map[string]any{}, nil
 	}
@@ -240,8 +236,19 @@ func moduleObjectFieldsToSDKInput(ctx context.Context, t *ModuleObjectType, pare
 		if !ok {
 			return nil, fmt.Errorf("could not find mod type for field %q", name)
 		}
+		var fieldCall *dagql.ResultCall
+		fieldType := fieldTypeDef.TypeDef.Self().ToType()
+		if parent != nil && source == nil {
+			fieldCall, err = dagql.ChildFieldCallForResult(parent, fieldTypeDef.Name, fieldType)
+			if err != nil {
+				return nil, fmt.Errorf("convert field %q: resolve parent call: %w", name, err)
+			}
+		} else {
+			// A view's inline fields belong to its source, not the wrapper.
+			fieldCall = dagql.ChildFieldCallForRef(parentCall, source, fieldTypeDef.Name, fieldType)
+		}
 		fieldCtx := ctx
-		if fieldCall := dagql.ChildFieldCall(parentCall, fieldTypeDef.Name, fieldTypeDef.TypeDef.Self().ToType()); fieldCall != nil {
+		if fieldCall != nil {
 			fieldCtx = dagql.ContextWithCall(ctx, fieldCall)
 		}
 		updated, err := moduleObjectValueToSDKInput(fieldCtx, modType, value)
@@ -347,12 +354,7 @@ func moduleObjectListToSDKInput(ctx context.Context, modType *ListType, value an
 		items := make([]any, 0, len(value))
 		for i, item := range value {
 			itemCtx := ctx
-			if current := dagql.CurrentCall(ctx); current != nil {
-				itemCall := cloneResultCall(current)
-				itemCall.Nth = int64(i + 1)
-				if itemCall.Type != nil {
-					itemCall.Type = itemCall.Type.Elem
-				}
+			if itemCall := dagql.CurrentCall(ctx).InlineListItem(i); itemCall != nil {
 				itemCtx = dagql.ContextWithCall(ctx, itemCall)
 			}
 			updated, err := moduleObjectValueToSDKInput(itemCtx, modType.Underlying, item)
@@ -731,15 +733,6 @@ func (obj *ModuleObject) AttachDependencyResults(
 		return owned, nil
 	}
 
-	var parentCall *dagql.ResultCall
-	if self != nil {
-		call, err := self.ResultCall()
-		if err != nil {
-			return nil, fmt.Errorf("module object attach owned results: resolve parent call: %w", err)
-		}
-		parentCall = call
-	}
-
 	modInst := NewUserMod(obj.Module)
 	for _, name := range slices.Sorted(maps.Keys(obj.Fields)) {
 		fieldTypeDef, ok := obj.TypeDef.FieldByOriginalName(name)
@@ -761,8 +754,12 @@ func (obj *ModuleObject) AttachDependencyResults(
 			return nil, fmt.Errorf("attach module object field %q: missing mod type", name)
 		}
 
+		fieldCall, err := dagql.ChildFieldCallForResult(self, fieldTypeDef.Name, fieldTypeDef.TypeDef.Self().ToType())
+		if err != nil {
+			return nil, fmt.Errorf("attach module object field %q: resolve parent call: %w", name, err)
+		}
 		fieldCtx := ctx
-		if fieldCall := dagql.ChildFieldCall(parentCall, fieldTypeDef.Name, fieldTypeDef.TypeDef.Self().ToType()); fieldCall != nil {
+		if fieldCall != nil {
 			fieldCtx = dagql.ContextWithCall(ctx, fieldCall)
 		}
 
@@ -800,12 +797,7 @@ func attachTypedModuleObjectValue(
 		owned := make([]dagql.AnyResult, 0)
 		for i, item := range items {
 			itemCtx := ctx
-			if curCall := dagql.CurrentCall(ctx); curCall != nil {
-				itemCall := cloneResultCall(curCall)
-				itemCall.Nth = int64(i + 1)
-				if itemCall.Type != nil {
-					itemCall.Type = itemCall.Type.Elem
-				}
+			if itemCall := dagql.CurrentCall(ctx).InlineListItem(i); itemCall != nil {
 				itemCtx = dagql.ContextWithCall(ctx, itemCall)
 			}
 			updated, deps, err := attachTypedModuleObjectValue(itemCtx, x.Underlying, item, attach)

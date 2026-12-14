@@ -1056,6 +1056,14 @@ func (c *Cache) removeResultDigestsLocked(resID sharedResultID, outputEqClasses 
 	delete(c.broadlyIndexedResults, resID)
 }
 
+// Both lookup and publication must check the receiver entry. A matching
+// field recipe identifies the receiver's recipe, not which value held the field.
+func (req *CallRequest) matchesInlineField(candidate *sharedResult) bool {
+	frame := candidate.loadResultCall()
+	return frame != nil && frame.Receiver != nil && frame.Receiver.ResultID == req.Receiver.ResultID &&
+		frame.Field == req.Field && frame.Nth == req.Nth
+}
+
 // lookupCacheForRequestLocked checks if the given call ID has an equivalent result in the cache.
 // It first attempts direct digest lookup using the request recipe/extra digests. If that misses,
 // it falls back to the canonical term lookup using (self, input eq-classes).
@@ -1086,6 +1094,15 @@ func (c *Cache) lookupCacheForRequestLocked(
 		match = c.lookupMatchForListItemLocked(req, nowUnix)
 	} else {
 		match = c.lookupMatchForCallLocked(req.ResultCall, requestDigest, requestSelf, requestInputs, nowUnix)
+		if req.inlineField && match.candidates != nil {
+			fields := newSharedResultSet()
+			for candidate := range match.candidates.Items() {
+				if req.matchesInlineField(candidate) {
+					fields.Insert(candidate)
+				}
+			}
+			match.candidates = fields
+		}
 	}
 	c.traceLookupAttempt(ctx, requestDigest.String(), match.selfDigest.String(), match.inputDigests, req.IsPersistable)
 	hitRes := c.selectLookupCandidateForSessionLocked(sessionID, match.candidates)

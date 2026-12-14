@@ -8578,6 +8578,11 @@ func (c *Cache) initCompletedResult(ctx context.Context, resolver TypeResolver, 
 		now = time.Now()
 		oc.persistedEdgeExpiresAtUnix = oc.candidateExpiryUnix(now.Unix())
 		cur := c.currentEntryForRecipeLocked(recipeDigest)
+		if req.inlineField && cur != nil && !req.matchesInlineField(cur) {
+			// As for list items, leave another receiver's entry alone.
+			unindexed = true
+			break
+		}
 		if req.ListItem {
 			// A list item read adopts only the item its list recorded for
 			// the position (cache_list_items.go). Another entry of the
@@ -8710,6 +8715,13 @@ func (c *Cache) initCompletedResult(ctx context.Context, resolver TypeResolver, 
 		oc.res.expiresAtUnix,
 		oc.candidateExpiryUnix(now.Unix()),
 	)
+	if req.inlineField && !resWasCacheBacked {
+		// Inline data must not become a reusable answer when its owner
+		// was published already expired.
+		if receiver := c.resultsByID[sharedResultID(req.Receiver.ResultID)]; receiver != nil {
+			oc.res.expiresAtUnix = mergeSharedResultExpiryUnix(oc.res.expiresAtUnix, receiver.expiresAtUnix)
+		}
+	}
 	resultCall := oc.res.loadResultCall()
 	indexErr := c.indexWaitResultInEgraphLocked(
 		ctx,
