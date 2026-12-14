@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"path/filepath"
 	"slices"
 	"time"
@@ -306,6 +307,7 @@ func (s *moduleSchema) Install(dag *dagql.Server) {
 		dagql.Func("serveModule", s.serveModule).
 			View(AfterVersion("v1.0.0-0")).
 			DoNotCache(`Mutates the calling session's global schema.`).
+			ClientEffect().
 			Doc(`Load the module at the given address and serve its API in the current session.`,
 				`A local address resolves against the caller's workspace, so a generated
 				client can serve the module it is bound to without reaching for the
@@ -2374,6 +2376,11 @@ func (s *moduleSchema) serveModule(ctx context.Context, self *core.Query, args s
 		return void, fmt.Errorf("serve module %q: use a module address or an explicit workspace path such as %q; installed module names are not accepted", args.Address, "./"+args.Address)
 	}
 
+	// A call that a plan made again at another commit can make again is one
+	// that serves a module of the tree the caller is a commit of: it finds the
+	// module in that commit's own tree. Any other call reads what no plan can
+	// check (reportServe).
+	replayable := false
 	var src dagql.ObjectResult[*core.ModuleSource]
 	if kind == core.ModuleSourceKindGit {
 		sel := gitClientModuleSourceSelector(args.Address, args.RefPin)
@@ -2413,6 +2420,7 @@ func (s *moduleSchema) serveModule(ctx context.Context, self *core.Query, args s
 		// A module's code may run in a process the engine does not treat as the
 		// module, such as one its entrypoint starts; the nearest ancestor that
 		// is a module is the one whose tree the address names.
+		replayable = callerTreeIsACommit(caller)
 		if src, err = callerTreeModuleSource(ctx, dag, caller, args.Address); err != nil {
 			return void, fmt.Errorf("serve module %q from module %q: %w", args.Address, caller.Self().Name(), err)
 		}
@@ -2438,7 +2446,33 @@ func (s *moduleSchema) serveModule(ctx context.Context, self *core.Query, args s
 	if err := dag.Select(ctx, src, &mod, dagql.Selector{Field: "asModule"}); err != nil {
 		return void, fmt.Errorf("serve module %q: %w", args.Address, err)
 	}
-	return void, self.ServeModule(ctx, mod, false, false)
+	if err := self.ServeModule(ctx, mod, false, false); err != nil {
+		return void, err
+	}
+	reportServe(ctx, mod, replayable)
+	return void, nil
+}
+
+// reportServe says what a call of serveModule did, for the plan of the function
+// that made it (dagql.ReadMetadata.ClientEffect): the static implementation of
+// the module it served, which what the call read of the commit decided, so that
+// a plan made again at another commit is answered only where it serves the same
+// module. A call that no plan can make again marks what it read instead.
+func reportServe(ctx context.Context, mod dagql.ObjectResult[*core.Module], replayable bool) {
+	if !replayable {
+		dagql.MarkUncheckableRead(ctx)
+		return
+	}
+	if !dagql.WantsReadAnswer(ctx) {
+		return
+	}
+	static, err := mod.Self().StaticImplementationDigest(dagql.WithoutReadState(ctx))
+	if err != nil {
+		// the call is made all the same: its function has no record
+		slog.Warn("a call that serves a module reports no answer to the plan of its function", "module", mod.Self().Name(), "err", err)
+		return
+	}
+	dagql.NoteReadAnswer(ctx, hashutil.HashStrings("Query.serveModule", static.String()).String())
 }
 
 // gitClientModuleSourceSelector selects the module source that a generated

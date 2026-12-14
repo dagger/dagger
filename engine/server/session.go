@@ -3675,7 +3675,20 @@ func (srv *Server) serveShutdown(w http.ResponseWriter, r *http.Request, client 
 // their constructors on the Query root.
 // When main is true, the module's main-object methods are promoted
 // onto the Query root.
+//
+// Under the replay of a read plan (core.ActiveModuleCall) the module is served
+// to the calls of that plan, which run as the function's module does though no
+// client of it exists: the client of ctx is the one that made the call the plan
+// answers, and is served nothing.
 func (srv *Server) ServeModule(ctx context.Context, mod dagql.ObjectResult[*core.Module], includeDependencies bool, main bool) error {
+	if active, ok := core.ActiveModuleCallFromContext(ctx); ok {
+		if includeDependencies {
+			return errors.New("a plan made again serves no module with its dependencies")
+		}
+		return active.UpdateDeps(func(deps *core.SchemaBuilder) (*core.SchemaBuilder, error) {
+			return servedWith(deps, core.NewUserMod(mod), core.InstallOpts{Main: main})
+		})
+	}
 	client, err := srv.executableClientFromContext(ctx)
 	if err != nil {
 		return err
@@ -3733,17 +3746,29 @@ func (srv *Server) ServeModule(ctx context.Context, mod dagql.ObjectResult[*core
 //
 // Not threadsafe: client.stateMu must be held when calling.
 func (srv *Server) serveModule(client *clientRuntime, mod core.Mod, opts core.InstallOpts) error {
-	existing, ok := client.servedMods.Lookup(mod.Name())
+	served, err := servedWith(client.servedMods, mod, opts)
+	if err != nil {
+		return err
+	}
+	client.servedMods = served
+	return nil
+}
+
+// servedWith is the modules served with mod added under the given install
+// policy, or an error if a module of its name is served from another source.
+// It is the one rule for what a client may be served, which a client is
+// served by and the replay of a read plan serves its calls by.
+func servedWith(served *core.SchemaBuilder, mod core.Mod, opts core.InstallOpts) (*core.SchemaBuilder, error) {
+	existing, ok := served.Lookup(mod.Name())
 	if ok {
 		if !isSameModuleReference(existing.GetSource(), mod.GetSource()) {
-			return fmt.Errorf("module %s (source: %s | pin: %s) already exists with different source %s (pin: %s)",
+			return nil, fmt.Errorf("module %s (source: %s | pin: %s) already exists with different source %s (pin: %s)",
 				mod.Name(), mod.GetSource().AsString(), mod.GetSource().Pin(), existing.GetSource().AsString(), existing.GetSource().Pin(),
 			)
 		}
 	}
 	// With handles deduplication and promotion internally.
-	client.servedMods = client.servedMods.With(mod, opts).ClientOwned()
-	return nil
+	return served.With(mod, opts).ClientOwned(), nil
 }
 
 // Returns true if the module source a is the same as b or they come from the

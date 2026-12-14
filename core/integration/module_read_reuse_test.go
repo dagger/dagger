@@ -767,13 +767,23 @@ func (ModuleSuite) TestGitModuleCallsThatShareAWorkspace(ctx context.Context, t 
 	}
 
 	// A function that serves a module of its own tree, before or after it reads a
-	// file of the workspace of its session: serving a module changes what its
-	// session loads, which no record replays, so the call keeps none, in either
-	// order, and runs at each commit.
-	for _, tag := range []string{"a", "a2"} {
-		_, spans = call(tag, "serve-then-read")
-		ranUnrecorded(t, spans["Probe.serveThenRead"], "ambient_revision", "Query.serveModule")
-		_, spans = call(tag, "read-then-serve")
-		ranUnrecorded(t, spans["Probe.readThenServe"], "ambient_revision", "Query.serveModule")
+	// file of the workspace of its session, keeps a record: serving a module is a
+	// step of its plan, made again at another commit, which answers it where the
+	// module it serves is made of the same. The function is answered at a commit
+	// where the module and the note are the ones it read, and runs where the note
+	// is not.
+	for _, fn := range []struct{ function, span string }{
+		{"serve-then-read", "Probe.serveThenRead"},
+		{"read-then-serve", "Probe.readThenServe"},
+	} {
+		first, spans := call("a", fn.function)
+		ranKept(t, spans[fn.span])
+		require.True(t, strings.HasSuffix(first, ":a"), first)
+		second, spans := call("a2", fn.function)
+		require.Equal(t, first, second, "%s: the module and the file it read did not change", fn.function)
+		answeredByRecord(t, spans[fn.span], "3")
+		third, spans := call("b", fn.function)
+		require.True(t, strings.HasSuffix(third, ":b"), "%s: the note changed, which the function read: %s", fn.function, third)
+		ranKept(t, spans[fn.span])
 	}
 }
