@@ -200,6 +200,9 @@ const (
 	// at from outside the call's inputs (MarkAmbientRevision), and by a call
 	// whose field dispatches module functions in its resolver (PinCaller).
 	readMarkAmbientRevision uint32 = 1 << iota
+	// readMarkUncheckable is set by a read of what no plan can check
+	// (MarkUncheckableRead). No declaration of a field covers it.
+	readMarkUncheckable
 )
 
 // The bits of sharedResult.atomicBits. A read mark is the bit that its
@@ -238,6 +241,16 @@ func (m *readMarks) add(bits uint32) {
 // its session.
 func MarkAmbientRevision(ctx context.Context) {
 	readStateFrom(ctx).marks.add(readMarkAmbientRevision)
+}
+
+// MarkUncheckableRead notes that the work under ctx read what a plan made
+// again at another commit cannot check, as a file of the host does, which
+// changes between calls whatever the commit is. The function has no record.
+// Unlike MarkAmbientRevision, no declaration of a field covers it: a field
+// that is a handle to the commit (ReadMetadata.AmbientHandle) can still
+// resolve to a value that is no commit.
+func MarkUncheckableRead(ctx context.Context) {
+	readStateFrom(ctx).marks.add(readMarkUncheckable)
 }
 
 // planningReadMarks is ctx for the planning of a call (its hooks and
@@ -332,6 +345,11 @@ type recordedReadStep struct {
 	// the digest of the class a frontier step must return.
 	result sharedResultID
 	answer string
+	// class is the digest of the class of the result of a handle that is keyed
+	// to its session. Each call of such a field makes a result of its own, so a
+	// function that calls it again gets another result of one class, which has
+	// the place of the first.
+	class string
 }
 
 // ReadCollector collects what the calls a module function makes directly
@@ -1150,6 +1168,8 @@ func (c *Cache) recordRead(ctx context.Context, rc *ReadCollector, req *CallRequ
 	switch {
 	case req.ReadMetadata.PinCaller:
 		reason = "a field that runs module functions in its resolver was called"
+	case marks&readMarkUncheckable != 0:
+		reason = "a call read what no plan made again at another commit can check"
 	case marks&readMarkAmbientRevision != 0:
 		reason = "a call read the commit it runs at from outside its inputs"
 	case meta.HandleIdentity && namesRecipe(req, res):
@@ -1162,7 +1182,10 @@ func (c *Cache) recordRead(ctx context.Context, rc *ReadCollector, req *CallRequ
 		// other value is a literal there.
 		rc.reach(shared)
 		return
-	case req.DoNotCache || sessionBound:
+	case req.DoNotCache || (sessionBound && !meta.AmbientHandle):
+		// A handle to the commit that is keyed to its session still is a step:
+		// a plan makes the call again at the other commit, in the session it
+		// is called in.
 		reason = "a call that takes the commit, or runs a module function, is not cached under its own key"
 	case callErr != nil:
 		reason = "a call that takes the commit, or runs a module function, failed"
@@ -1227,6 +1250,13 @@ func (c *Cache) recordRead(ctx context.Context, rc *ReadCollector, req *CallRequ
 	if hasEntry {
 		result = shared.id
 	}
+	var class string
+	if handle && hasEntry && sessionBound {
+		if class, err = c.readAnswer(ctx, res); err != nil {
+			rc.pin(fmt.Sprintf("the class of a handle cannot be kept: %v", err))
+			return
+		}
+	}
 
 	rc.mu.Lock()
 	defer rc.mu.Unlock()
@@ -1234,7 +1264,22 @@ func (c *Cache) recordRead(ctx context.Context, rc *ReadCollector, req *CallRequ
 		return
 	}
 	if at, seen := rc.keys[stepKey]; seen {
-		if prev := rc.steps[at]; prev.step.Frontier != step.Frontier || prev.result != result || prev.answer != answer {
+		prev := rc.steps[at]
+		switch {
+		case prev.step.Frontier != step.Frontier || prev.answer != answer:
+			rc.pinLocked("a read returned differently when made twice")
+		case prev.result == result:
+		case class != "" && class == prev.class:
+			// The handle again, made in the same session as another result of
+			// its class: a call that takes either takes it from the step.
+			_, taken := rc.refs[result]
+			_, output := rc.outputs[result]
+			if taken || output {
+				rc.pinLocked("two reads returned one result")
+				return
+			}
+			rc.refs[result] = ReadStepRef{Kind: ReadRefStep, Index: uint16(at)}
+		default:
 			rc.pinLocked("a read returned differently when made twice")
 		}
 		return
@@ -1268,7 +1313,7 @@ func (c *Cache) recordRead(ctx context.Context, rc *ReadCollector, req *CallRequ
 	}
 	at := len(rc.steps)
 	rc.keys[stepKey] = at
-	rc.steps = append(rc.steps, recordedReadStep{step: step, base: base, result: result, answer: answer})
+	rc.steps = append(rc.steps, recordedReadStep{step: step, base: base, result: result, answer: answer, class: class})
 	switch {
 	case result == 0:
 	case handle:
