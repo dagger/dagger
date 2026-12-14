@@ -26,6 +26,10 @@ import (
 //     of a Git tree (ModuleSource.CarriesRevision), and the objects of other
 //     such modules that it holds. A plan makes its calls on what each is at
 //     the commit of the call.
+//   - The workspaces the call is given that read a Git tree are slots as
+//     well: the commit itself, which a plan makes its calls on. A workspace
+//     the call is given that is identified by its content in another way is an
+//     input, and one that is a client's host is none a record can be keyed by.
 //   - The other inputs are the receiver's own content, collected as its module
 //     is static, and as the modules of the objects it holds are (the same
 //     fields at two commits are the same input), and the arguments that are
@@ -62,12 +66,6 @@ func (h *moduleReadHook) Prepare(ctx context.Context, req *dagql.CallRequest) (*
 	if !mod.Self().GetSource().CarriesRevision() && !clientWorkspaceHasContentIdentity(ctx) {
 		return nil, nil
 	}
-	if fn.hasWorkspaceArgs() {
-		// a workspace a call is given carries the commit in a way no step of a
-		// plan names yet
-		return nil, nil
-	}
-
 	srv := dagql.CurrentDagqlServer(ctx)
 	static, err := mod.Self().StaticImplementationDigest(ctx)
 	if err != nil {
@@ -105,6 +103,9 @@ func (h *moduleReadHook) Prepare(ctx context.Context, req *dagql.CallRequest) (*
 		WithString(string(req.View)).
 		WithString(fn.metadata.ReturnType.Self().ToType().String())
 	inputs := []dagql.ReadPlanInput{{Digest: content.Digest()}}
+	// the workspaces the call is given that are the commit itself, which a
+	// plan makes its calls on as it does on the receiver
+	var workspaces []dagql.AnyResult
 	base = base.WithDelim()
 	for _, arg := range req.Args {
 		if arg == nil {
@@ -119,6 +120,16 @@ func (h *moduleReadHook) Prepare(ctx context.Context, req *dagql.CallRequest) (*
 			if err != nil {
 				base.Close()
 				return nil, fmt.Errorf("load argument %q: %w", arg.Name, err)
+			}
+			if ws, ok := dagql.UnwrapAs[*Workspace](res); ok {
+				var keyable bool
+				if inputs, workspaces, keyable = keyWorkspaceArg(base, inputs, workspaces, res, ws); !keyable {
+					// a workspace whose files are a client's, which a commit
+					// does not decide
+					base.Close()
+					return nil, nil
+				}
+				continue
 			}
 			base = base.WithString("result")
 			inputs = append(inputs, dagql.ReadPlanInput{Result: res})
@@ -168,6 +179,7 @@ func (h *moduleReadHook) Prepare(ctx context.Context, req *dagql.CallRequest) (*
 		}
 		call.Slots = append(call.Slots, content.held.results...)
 	}
+	call.Slots = append(call.Slots, workspaces...)
 	return call, nil
 }
 
