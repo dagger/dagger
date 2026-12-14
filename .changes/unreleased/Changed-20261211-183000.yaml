@@ -1,0 +1,6 @@
+kind: Changed
+body: |
+  The engine no longer parses the workspace lockfile again on every image or Git lookup. Runs that make many lookups, such as `dagger check` with many cached checks, use less engine CPU, more so the larger `dagger.lock` is.
+time: 2026-12-11T18:30:00Z
+custom:
+  Author: sipsma
