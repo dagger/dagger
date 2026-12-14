@@ -140,12 +140,16 @@ func (h *moduleReadHook) Rebind(ctx context.Context, _ *dagql.ReadPlanCall, ret 
 	}
 	// as a result converted from an SDK is, so that the cache keeps the object's
 	// own type
+	var out dagql.AnyResult = res
 	if dag, err := CurrentDagqlServer(ctx); err == nil {
 		if selectable, err := dag.ToSelectable(ctx, res); err == nil {
-			return selectable, nil
+			out = selectable
 		}
 	}
-	return res, nil
+	// and with the content digest of the content it holds, as the function's
+	// own return is given: a function that is given a workspace returns an
+	// object that holds what the workspace is at its commit
+	return h.fn.withReturnedContentDigest(ctx, out)
 }
 
 // cloneModuleObjectFields copies the maps and lists of fields, which Rebind
