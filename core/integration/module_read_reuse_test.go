@@ -49,6 +49,10 @@ type moduleReadReuse struct {
 	callAt func(ctr *core.Container, workspace, label, object string, path []string, function string, args ...string) (string, map[string]span)
 	callOn func(object string, path []string, tag, function string, args ...string) (string, map[string]span)
 	call   func(tag, function string, args ...string) (string, map[string]span)
+	// checkOn runs the checks of the workspace at a tag's commit that match the
+	// pattern, and says what the cache decided for the calls it made, of the
+	// function of the object that the pattern names.
+	checkOn func(tag, pattern, object, field string) map[string]span
 
 	answeredByRecord         func(t *testctx.T, s span, steps string)
 	answeredByReplayedRecord func(t *testctx.T, s span)
@@ -65,7 +69,9 @@ func newModuleReadReuse(ctx context.Context, t *testctx.T, c *dagger.Client) *mo
 	}
 	// Commit a is the modules and a note. Commit a2 adds a file of the
 	// repository that no module reads, commit b edits the note, commit c adds a
-	// file to the probe, and commit d adds one to its dependency.
+	// file to the probe, commit d adds one to its dependency, commit e adds a
+	// file to the repository that no module reads, and commit f edits two modules
+	// of the tree that the probe serves.
 	repoDir := core.NewQuery(c).Container().From(alpineImage).
 		WithExec([]string{"apk", "add", "git"}).
 		With(gitUserConfig).
@@ -93,6 +99,9 @@ func newModuleReadReuse(ctx context.Context, t *testctx.T, c *dagger.Client) *mo
 		WithDirectory(".dagger/modules/marked/entrypoint", core.NewQuery(c).Host().Directory(testDataPath(t, "modules", "dang", "module-read-reuse-marked"))).
 		WithNewFile(".dagger/modules/unmarked/dagger-module.toml", "name = \"unmarked\"\n\n[entrypoint]\nkind = \"dang\"\nsource = \"./entrypoint\"\n").
 		WithDirectory(".dagger/modules/unmarked/entrypoint", core.NewQuery(c).Host().Directory(testDataPath(t, "modules", "dang", "module-read-reuse-unmarked"))).
+		// a module of the tree that the workspace does not load, which a function
+		// serves, so that no client of the workspace is served it
+		WithExec([]string{"sh", "-c", "cp -r .dagger/modules/unmarked .dagger/modules/aux && grep -rl -i unmarked .dagger/modules/aux | xargs sed -i 's/Unmarked/Aux/g; s/unmarked/aux/g'"}).
 		WithNewFile("notes/unrelated.md", "a\n").
 		WithExec([]string{"sh", "-c", "git init -q -b main && git add -A && git commit -qm a && git tag a"}).
 		WithNewFile("notes/other.md", "x\n").
@@ -105,10 +114,11 @@ func newModuleReadReuse(ctx context.Context, t *testctx.T, c *dagger.Client) *mo
 		WithExec([]string{"sh", "-c", "git add -A && git commit -qm d && git tag d"}).
 		WithNewFile("README.md", "e\n").
 		WithExec([]string{"sh", "-c", "git add -A && git commit -qm e && git tag e"}).
+		WithExec([]string{"sh", "-c", "for m in marked aux; do echo '# edited at f' >> .dagger/modules/$m/entrypoint/main.dang; done && git add -A && git commit -qm f && git tag f"}).
 		Directory("/work")
 	repo := workspaceSelectionRemoteRepo(ctx, t, c, makeGitDir(c, repoDir, "main"))
 	sha := map[string]string{}
-	for _, tag := range []string{"a", "a2", "b", "c", "d", "e"} {
+	for _, tag := range []string{"a", "a2", "b", "c", "d", "e", "f"} {
 		var err error
 		sha[tag], err = core.NewQuery(c).Git(repo).Ref(tag).CommitSHA(ctx)
 		require.NoError(t, err)
@@ -132,7 +142,7 @@ func newModuleReadReuse(ctx context.Context, t *testctx.T, c *dagger.Client) *mo
 		t.Helper()
 		raw, err := cloud.reader.
 			WithEnvVariable("CACHEBUSTER", rand.Text()).
-			WithExec([]string{"sh", "-c", `grep -E '"name":"((Probe|Dep|Ctor|Marked|Unmarked|Test|Holder|ProbeBuilder)\.|Query\.(test|holder|ctor)")' /events/` + cloud.eventsID + `/v1/traces.json.spans | grep dagger.io/cache.outcome || true`}).
+			WithExec([]string{"sh", "-c", `grep -E '"name":"((Probe|Dep|Ctor|Marked|Unmarked|Test|Holder|ProbeBuilder)\.|(ModuleSource\.asModule|Workspace\.file)"|Query\.(test|holder|ctor)")' /events/` + cloud.eventsID + `/v1/traces.json.spans | grep dagger.io/cache.outcome || true`}).
 			Stdout(ctx)
 		require.NoError(t, err)
 		var spans []span
@@ -145,6 +155,78 @@ func newModuleReadReuse(ctx context.Context, t *testctx.T, c *dagger.Client) *mo
 			spans = append(spans, s)
 		}
 		return spans
+	}
+	// runAt runs a command of the client container and returns what it printed
+	// and what the cache decided for the calls it made, by span name. The label
+	// says where the workspace is, and want is the span of the call it makes
+	// that the command is for.
+	runAt := func(ctr *core.Container, command []string, label, want string) (string, map[string]span) {
+		t.Helper()
+		run := ctr.
+			WithEnvVariable("CACHEBUSTER", rand.Text()).
+			WithExec(command, core.ContainerWithExecOpts{
+				DisableDaggerInDagger: true,
+				Expect:                core.ReturnTypeAny,
+			})
+		code, err := run.ExitCode(ctx)
+		require.NoError(t, err)
+		if code != 0 {
+			stderr, _ := run.Stderr(ctx)
+			require.FailNow(t, "dagger failed", "%s at %s exited %d: %s", strings.Join(command[1:], " "), label, code, stderr)
+		}
+		out, err := run.Stdout(ctx)
+		require.NoError(t, err)
+
+		// A span may be exported when it starts and again when it ends; the
+		// last export with an outcome is the call's. A function's plan asks the
+		// cache alone for the calls of the steps it makes again, and an answered
+		// question has a span of its own, which the view does not show. When the
+		// function runs after that, the call it makes is another span of the same
+		// name, which the cache answered by the result the question found. The
+		// question's is the span that says which record answered, so the call's
+		// does not replace it.
+		decided := map[string]span{}
+		var fresh []span
+		require.Eventually(t, func() bool {
+			decided = map[string]span{}
+			fresh = nil
+			for _, s := range readSpans() {
+				if seen[s.SpanID] || s.Attrs["dagger.io/cache.outcome"] == "" {
+					continue
+				}
+				fresh = append(fresh, s)
+				if prev, ok := decided[s.Name]; ok && prev.Internal && !s.Internal {
+					continue
+				}
+				decided[s.Name] = s
+			}
+			_, ok := decided[want]
+			return ok
+		}, time.Minute, time.Second, "no span of %s at %s reported what the cache decided", want, label)
+		// The calls the engine makes for the function, which a module loads and a
+		// workspace reads, are counted and not listed: there are many.
+		inside := map[string]int{}
+		for _, s := range fresh {
+			seen[s.SpanID] = true
+			if s.Name == "ModuleSource.asModule" || s.Name == "Workspace.file" {
+				inside[s.Name+": outcome "+s.Attrs["dagger.io/cache.outcome"]+", route "+strconv.Quote(s.Attrs["dagger.io/cache.hit.route"])]++
+			}
+		}
+		for name, s := range decided {
+			if name == "ModuleSource.asModule" || name == "Workspace.file" {
+				continue
+			}
+			t.Logf("%s at %s: %s: internal %t, outcome %s, route %q, plans checked %q, steps checked %q, unrecorded %q by %q", want, label, name,
+				s.Internal, s.Attrs["dagger.io/cache.outcome"], s.Attrs["dagger.io/cache.hit.route"],
+				s.Attrs["dagger.io/cache.read.plans_checked"], s.Attrs["dagger.io/cache.read.steps_checked"],
+				s.Attrs["dagger.io/cache.read.unrecorded"], s.Attrs["dagger.io/cache.read.unrecorded_call"])
+		}
+		for what, n := range inside {
+			t.Logf("%s at %s: %d x %s", want, label, n, what)
+		}
+		delete(decided, "ModuleSource.asModule")
+		delete(decided, "Workspace.file")
+		return strings.TrimSpace(out), decided
 	}
 	// callAt runs a function of an object of a module from a client container,
 	// in the workspace, in a session of its own, and returns what it returned
@@ -160,57 +242,7 @@ func newModuleReadReuse(ctx context.Context, t *testctx.T, c *dagger.Client) *mo
 			field += strings.ToUpper(word[:1]) + word[1:]
 		}
 		command := append([]string{"/bin/dagger", "call", "-W", workspace}, path...)
-		run := ctr.
-			WithEnvVariable("CACHEBUSTER", rand.Text()).
-			WithExec(append(append(command, function), args...), core.ContainerWithExecOpts{
-				DisableDaggerInDagger: true,
-				Expect:                core.ReturnTypeAny,
-			})
-		code, err := run.ExitCode(ctx)
-		require.NoError(t, err)
-		if code != 0 {
-			stderr, _ := run.Stderr(ctx)
-			require.FailNow(t, "dagger call failed", "%s at %s exited %d: %s", function, label, code, stderr)
-		}
-		out, err := run.Stdout(ctx)
-		require.NoError(t, err)
-
-		// A span may be exported when it starts and again when it ends; the
-		// last export with an outcome is the call's. A function's plan asks the
-		// cache alone for the calls of the steps it makes again, and an answered
-		// question has a span of its own, which the view does not show. When the
-		// function runs after that, the call it makes is another span of the same
-		// name, which the cache answered by the result the question found. The
-		// question's is the span that says which record answered, so the call's
-		// does not replace it.
-		decided := map[string]span{}
-		var reported []span
-		require.Eventually(t, func() bool {
-			decided = map[string]span{}
-			reported = nil
-			for _, s := range readSpans() {
-				if seen[s.SpanID] || s.Attrs["dagger.io/cache.outcome"] == "" {
-					continue
-				}
-				reported = append(reported, s)
-				if prev, ok := decided[s.Name]; ok && prev.Internal && !s.Internal {
-					continue
-				}
-				decided[s.Name] = s
-			}
-			_, ok := decided[object+"."+field]
-			return ok
-		}, time.Minute, time.Second, "no span of %s at %s reported what the cache decided", function, label)
-		for _, s := range reported {
-			seen[s.SpanID] = true
-		}
-		for name, s := range decided {
-			t.Logf("%s at %s: %s: internal %t, outcome %s, route %q, plans checked %q, steps checked %q, unrecorded %q by %q", function, label, name,
-				s.Internal, s.Attrs["dagger.io/cache.outcome"], s.Attrs["dagger.io/cache.hit.route"],
-				s.Attrs["dagger.io/cache.read.plans_checked"], s.Attrs["dagger.io/cache.read.steps_checked"],
-				s.Attrs["dagger.io/cache.read.unrecorded"], s.Attrs["dagger.io/cache.read.unrecorded_call"])
-		}
-		return strings.TrimSpace(out), decided
+		return runAt(ctr, append(append(command, function), args...), label, object+"."+field)
 	}
 	// callOn is callAt for the workspace at a tag's commit of the repository.
 	callOn := func(object string, path []string, tag, function string, args ...string) (string, map[string]span) {
@@ -220,6 +252,13 @@ func newModuleReadReuse(ctx context.Context, t *testctx.T, c *dagger.Client) *mo
 	call := func(tag, function string, args ...string) (string, map[string]span) {
 		t.Helper()
 		return callOn("Probe", nil, tag, function, args...)
+	}
+	// checkOn runs the checks of the workspace at a tag's commit that match the
+	// pattern.
+	checkOn := func(tag, pattern, object, field string) map[string]span {
+		t.Helper()
+		_, spans := runAt(client, []string{"/bin/dagger", "check", "-W", repo + "@" + sha[tag], pattern}, tag, object+"."+field)
+		return spans
 	}
 	// answeredByRecord is a call answered by the one record of the function,
 	// which made again the steps of the reads it recorded.
@@ -274,7 +313,7 @@ func newModuleReadReuse(ctx context.Context, t *testctx.T, c *dagger.Client) *mo
 
 	return &moduleReadReuse{
 		fixture: fixture, repoDir: repoDir, repo: repo, sha: sha, image: image, client: client,
-		callAt: callAt, callOn: callOn, call: call,
+		callAt: callAt, callOn: callOn, call: call, checkOn: checkOn,
 		answeredByRecord: answeredByRecord, answeredByReplayedRecord: answeredByReplayedRecord,
 		ranKept: ranKept, ranUnrecorded: ranUnrecorded,
 	}
@@ -784,13 +823,25 @@ func (ModuleSuite) TestGitModuleCallsThatShareAWorkspace(ctx context.Context, t 
 		_, spans = call(tag, "modules-of")
 		ranUnrecorded(t, spans["Probe.modulesOf"], "ambient_revision", "Workspace.artifacts")
 	}
+}
 
-	// A function that serves a module of its own tree, before or after it reads a
-	// file of the workspace of its session, keeps a record: serving a module is a
-	// step of its plan, made again at another commit, which answers it where the
-	// module it serves is made of the same. The function is answered at a commit
-	// where the module and the note are the ones it read, and runs where the note
-	// is not.
+// A function that serves a module of its own tree, as a module's generated
+// client does, keeps a record: serving the module is a step of its plan, which
+// a plan made again at another commit makes again, and answers where the
+// module it serves is made of the same. The function runs where it is not. A
+// call that serves what no commit decides keeps no record.
+func (ModuleSuite) TestGitModuleCallsThatServeAModule(ctx context.Context, t *testctx.T) {
+	c := connect(ctx, t)
+
+	h := newModuleReadReuse(ctx, t, c)
+	fixture, repo, sha, client := h.fixture, h.repo, h.sha, h.client
+	callAt, callOn, call := h.callAt, h.callOn, h.call
+	answeredByRecord := h.answeredByRecord
+	ranKept, ranUnrecorded := h.ranKept, h.ranUnrecorded
+
+	// A function that serves a module, before or after it reads a file of the
+	// workspace of its session, is answered at a commit where the module and the
+	// note are the ones it read, and runs where the note is not.
 	for _, fn := range []struct{ function, span string }{
 		{"serve-then-read", "Probe.serveThenRead"},
 		{"read-then-serve", "Probe.readThenServe"},
@@ -805,4 +856,105 @@ func (ModuleSuite) TestGitModuleCallsThatShareAWorkspace(ctx context.Context, t 
 		require.True(t, strings.HasSuffix(third, ":b"), "%s: the note changed, which the function read: %s", fn.function, third)
 		ranKept(t, spans[fn.span])
 	}
+
+	// What the function serves is what its step compares, whatever else it reads.
+	// The dependency of the probe is edited at d, so what the function did at a and
+	// b is no record of it at e, where it runs again. Commit f edits only a module
+	// that the function serves, which no client of the workspace is served: the
+	// note is the one it read at e, and the module is not the one it served, so the
+	// plan is made again, and the function runs.
+	atE, spans := call("e", "serve-then-read")
+	require.True(t, strings.HasSuffix(atE, ":b"), atE)
+	ranKept(t, spans["Probe.serveThenRead"])
+	atF, spans := call("f", "serve-then-read")
+	require.True(t, strings.HasSuffix(atF, ":b"), atF)
+	require.Equal(t, "1", spans["Probe.serveThenRead"].Attrs["dagger.io/cache.read.plans_checked"], "the plan of the run at e is made again")
+	ranKept(t, spans["Probe.serveThenRead"])
+
+	// A function that serves a module and calls a function of it is answered at a
+	// commit where the module is made of the same, with the call of the module
+	// answered inside the replay, and runs at e and at f, where the module differs
+	// from the one it served at e.
+	siblingA, spans := call("a", "call-sibling")
+	ranKept(t, spans["Probe.callSibling"])
+	siblingA2, spans := call("a2", "call-sibling")
+	require.Equal(t, siblingA, siblingA2, "the module did not change")
+	answeredByRecord(t, spans["Probe.callSibling"], "3")
+	answeredByRecord(t, spans["Marked.pure"], "0")
+	siblingE, spans := call("e", "call-sibling")
+	ranKept(t, spans["Probe.callSibling"])
+	siblingF, spans := call("f", "call-sibling")
+	require.NotEqual(t, siblingE, siblingF, "the module changed")
+	require.Equal(t, "1", spans["Probe.callSibling"].Attrs["dagger.io/cache.read.plans_checked"], "the plan of the run at e is made again")
+	ranKept(t, spans["Probe.callSibling"])
+
+	// A check does the same, run by the checks of the workspace.
+	spans = h.checkOn("a", "sibling-check", "Probe", "__check_siblingCheck")
+	ranKept(t, spans["Probe.__check_siblingCheck"])
+	spans = h.checkOn("a2", "sibling-check", "Probe", "__check_siblingCheck")
+	answeredByRecord(t, spans["Probe.__check_siblingCheck"], "3")
+
+	// A function whose module serves another, which serves a third and calls it,
+	// is answered at a commit where all are made of the same, at both levels, and
+	// runs at both where the innermost is not.
+	viaA, spans := call("a", "via-holder")
+	ranKept(t, spans["Probe.viaHolder"])
+	ranKept(t, spans["Holder.serveMarked"])
+	viaA2, spans := call("a2", "via-holder")
+	require.Equal(t, viaA, viaA2, "none of the modules changed")
+	answeredByRecord(t, spans["Probe.viaHolder"], "3")
+	answeredByRecord(t, spans["Holder.serveMarked"], "3")
+	viaE, spans := call("e", "via-holder")
+	ranKept(t, spans["Probe.viaHolder"])
+	ranKept(t, spans["Holder.serveMarked"])
+	viaF, spans := call("f", "via-holder")
+	require.NotEqual(t, viaE, viaF, "the module the second serves changed")
+	require.Equal(t, "1", spans["Probe.viaHolder"].Attrs["dagger.io/cache.read.plans_checked"], "the plan of the run at e is made again")
+	ranKept(t, spans["Probe.viaHolder"])
+	require.Equal(t, "1", spans["Holder.serveMarked"].Attrs["dagger.io/cache.read.plans_checked"], "the plan of the run at e is made again")
+	ranKept(t, spans["Holder.serveMarked"])
+
+	// A module that is served from an address no commit of the workspace decides
+	// is read by a call that no plan can make again: the function keeps no record,
+	// and its span says which call ended its chance of one.
+	_, spans = call("a", "serve-address", "--address", repo+"/.dagger/modules/unmarked@"+sha["a"])
+	ranUnrecorded(t, spans["Probe.serveAddress"], "uncheckable_read", "Query.serveModule")
+
+	// So is a module that is served from the directory of a module on the client's
+	// disk, though the workspace is a Git tree: that tree is the client's.
+	local := client.
+		WithDirectory("/mods/probe", fixture("module-read-reuse-local")).
+		WithNewFile("/mods/probe/nonce.go", "package main\n\nconst nonce = \""+rand.Text()+"\"\n").
+		WithDirectory("/mods/probe/sibling", fixture("module-read-reuse-dep")).
+		WithNewFile("/mods/probe/sibling/nonce.go", "package main\n\nconst nonce = \""+rand.Text()+"\"\n")
+	_, spans = callAt(local, repo+"@"+sha["a"], "a module on the client's disk", "Probe",
+		[]string{"-m", "/mods/probe"}, "serve-sibling")
+	ranUnrecorded(t, spans["Probe.serveSibling"], "uncheckable_read", "Query.serveModule")
+
+	// A module that is loaded from a checkout on the client's disk has no commit,
+	// whatever it serves.
+	checkout := client.WithDirectory("/checkout", h.repoDir)
+	_, spans = callAt(checkout, "/checkout", "a checkout on the client's disk", "Probe", nil, "serve-then-read")
+	ranUnrecorded(t, spans["Probe.serveThenRead"], "hook_declined", "")
+
+	// A function of a module the probe depends on, called by a function that
+	// served a module before, is answered as it is where nothing was served: the
+	// module the function serves is not what the call reads. The record the
+	// holder made at a answers it at a2, and at b, where the note is not the one
+	// it read, the call runs.
+	noteA, spans := callOn("Holder", []string{"holder"}, "a", "call-note")
+	ranKept(t, spans["Holder.callNote"])
+	ranKept(t, spans["Dep.note"])
+	require.True(t, strings.HasSuffix(noteA, ":a"), noteA)
+	serveAddressThenNote := func(tag string) (string, map[string]span) {
+		t.Helper()
+		return call(tag, "serve-address-then-dep-note", "--address", repo+"/.dagger/modules/unmarked@"+sha["a"])
+	}
+	noteA2, spans := serveAddressThenNote("a2")
+	ranUnrecorded(t, spans["Probe.serveAddressThenDepNote"], "uncheckable_read", "Query.serveModule")
+	answeredByRecord(t, spans["Dep.note"], "2")
+	require.Equal(t, noteA, noteA2, "the note did not change")
+	noteB, spans := serveAddressThenNote("b")
+	require.True(t, strings.HasSuffix(noteB, ":b"), "the note changed, which the call read: %s", noteB)
+	ranKept(t, spans["Dep.note"])
 }
