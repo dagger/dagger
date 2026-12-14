@@ -264,8 +264,14 @@ func (c *Cache) replayReadStep(ctx context.Context, sessionID string, call *Read
 		// What the field reads of the commit from outside its inputs is what
 		// it declares, which the plan holds as its step. It leaves no mark,
 		// as the call of it that was recorded left none (recordRead covers
-		// the same fields).
-		ctx = withReadState(ctx, readState{marks: &readMarks{}, replaying: true})
+		// the same fields). What it reads that no declaration covers, as the
+		// host's workspace is, is a mark of the plan's step all the same.
+		caller := readStateFrom(ctx).marks
+		covered := &readMarks{}
+		ctx = withReadState(ctx, readState{marks: covered, replaying: true})
+		res, err := object.Select(ctx, call.Server, sel)
+		caller.add(covered.load() &^ readMarkAmbientRevision)
+		return res, takes && !meta.StaticImplementationField, err
 	}
 	res, err := object.Select(ctx, call.Server, sel)
 	return res, takes && !meta.StaticImplementationField, err
