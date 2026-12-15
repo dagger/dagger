@@ -176,6 +176,10 @@ func (h *moduleReadHook) Prepare(ctx context.Context, req *dagql.CallRequest) (*
 			return server, nil
 		},
 		Context: ReplayContext(mod, deps),
+		// The lock of the client's workspace is the commit's where the
+		// workspace is a Git ref's, which a function's lookups that the lock
+		// pins read.
+		WorkspaceLockIdentity: clientWorkspaceLockIdentity,
 	}
 	if receiver != nil && mod.Self().GetSource().CarriesRevision() {
 		call.Slots = append(call.Slots, receiver)
@@ -278,6 +282,25 @@ func clientWorkspaceHasContentIdentity(ctx context.Context) bool {
 		return true
 	}
 	return ws.HasContentIdentity()
+}
+
+// clientWorkspaceLockIdentity identifies the lock that applies to the lookups of
+// the client of ctx (Workspace.LockIdentity). It reads without taking the read
+// for the function that asks.
+func clientWorkspaceLockIdentity(ctx context.Context) (string, error) {
+	ctx = dagql.WithoutReadState(ctx)
+	query, err := CurrentQuery(ctx)
+	if err != nil {
+		return "", err
+	}
+	ws, err := query.Server.CurrentWorkspace(ctx)
+	switch {
+	case errors.Is(err, ErrNoCurrentWorkspace):
+		return workspaceLockNone, nil
+	case err != nil:
+		return "", err
+	}
+	return ws.LockIdentity(ctx)
 }
 
 // isEncodedCallID is whether a string is the encoded ID of a result, and
