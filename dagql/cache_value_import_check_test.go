@@ -53,6 +53,9 @@ func TestAStoredBundlesCheckFindsEachFault(t *testing.T) {
 		{"a call's input on no row", func(b *ValueBundle, _ map[uint64][]declaredPart) {
 			b.Calls = []TransferredCall{{Call: "call", Value: 1, Inputs: []TransferOrdinal{5}}}
 		}, "call 0: input 0's row 5 is no row"},
+		{"a held row that carries reads", func(b *ValueBundle, _ map[uint64][]declaredPart) {
+			b.Values[0].Reads = []TransferredRead{{Base: "base"}}
+		}, "row 2: held row carries reads"},
 		{"an output's service on no row", func(b *ValueBundle, _ map[uint64][]declaredPart) {
 			value := *b.Outputs[0].Value
 			value.Services = []TransferredServiceBinding{{ServiceResultID: 9}}
