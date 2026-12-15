@@ -187,8 +187,8 @@ func TestSecretApprovalInertRoot(t *testing.T) {
 	require.Empty(t, s.questions.asked())
 }
 
-// owns marks c as serving attachables of its own, as the engine registers an
-// interactive CLI in a container (see RegisterNestedCLITransportForExec).
+// owns marks c as serving attachables of its own, as the engine registers a
+// nested CLI in a container (see RegisterNestedCLITransportForExec).
 func owns(c *clientRuntime) *clientRuntime {
 	c.ownsAttachables = true
 	return c
@@ -329,6 +329,24 @@ func TestSecretApprovalNestedOwnerHost(t *testing.T) {
 	resp, err := secrets.NewSecretsClient(conn).GetSecret(ctx, &secrets.GetSecretRequest{ID: "env://TOKEN"})
 	require.NoError(t, err)
 	require.Equal(t, "container-token", string(resp.Data), "the outer owner's env is out of the nested CLI's reach")
+}
+
+func TestSecretApprovalHeadlessNestedCLI(t *testing.T) {
+	outer := &approvalPromptServer{decide: allowSecret(prompt.APPROVAL_ALLOW_SESSION)}
+	s := newApprovalTestSession(t, func(srv *grpc.Server) { prompt.RegisterPromptServer(srv, outer) })
+	none := dagql.ObjectResult[*core.Module]{}
+	s.client("module", sessionTestModuleResult(t, "staff"), nil, "owner")
+	cli := owns(s.client("cli", none, nil, "owner", "module"))
+	s.sess.attachables.callers[cli.clientID] = &sessionAttachableCaller{
+		ctx: t.Context(), conn: promptTestConn(t, func(*grpc.Server) {}),
+	}
+	eval := inert(s.client("eval", none, nil, "owner", "module", "cli"))
+	ctx := core.AgentToContext(s.ctx(eval), testAgent(t, "agent-1", "worker"))
+
+	md, err := s.srv.AuthorizeSecret(ctx, "env://TOKEN")
+	require.ErrorIs(t, err, errApprovalNotInteractive)
+	require.Nil(t, md)
+	require.Empty(t, outer.asked(), "a missing prompt must not transfer approval to the outer host")
 }
 
 func TestSecretApprovalPrompt(t *testing.T) {
