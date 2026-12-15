@@ -445,8 +445,6 @@ func Connect(ctx context.Context, params Params) (_ *Client, rerr error) {
 // session of its own.
 func (c *Client) connectNested(ctx context.Context, nestedSessionPortVal string) (rerr error) {
 	if c.hostPolicy != nil {
-		// A nested client uses the host services of the session that it
-		// joins, so it cannot apply its own policy to them.
 		return fmt.Errorf("a host policy cannot apply to a nested session (%s is set)", nestedSessionPortEnv)
 	}
 	nestedSessionPort, err := strconv.Atoi(nestedSessionPortVal)
@@ -463,16 +461,10 @@ func (c *Client) connectNested(ctx context.Context, nestedSessionPortVal string)
 		}
 		c.numCPU = numCPU
 	}
-	// The exec's bootstrap attachables serve SDKs, but cannot handle a CLI's
-	// interactive prompts. Give an interactive CLI its own channel before
-	// init seals its logical client to the bootstrap channel. Do not do this
-	// for session proxies (`dagger run`, `dagger session`, ...), which
-	// share their own client's attachables, nor for an engine that would
-	// not bind the channel to this client: only the exec's own session
-	// port, as the engine advertises it, does.
-	if port := os.Getenv(nestedSessionPortEnv); c.PromptHandler != nil &&
-		os.Getenv(engine.NestedClientIDEnv) != "" &&
-		port != "" && os.Getenv(engine.NestedClientAttachablesEnv) == port {
+	// Register before init binds the client to the exec's helper. Only the
+	// exec endpoint supports this. A session proxy uses a different port.
+	if os.Getenv(engine.NestedClientIDEnv) != "" && nestedSessionPortVal != "" &&
+		os.Getenv(engine.NestedClientAttachablesEnv) == nestedSessionPortVal {
 		if err := c.startSession(ctx); err != nil {
 			return fmt.Errorf("start nested session: %w", err)
 		}

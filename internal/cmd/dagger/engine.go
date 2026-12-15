@@ -474,11 +474,8 @@ func finalizeEngineParams(ctx context.Context, params client.Params) (client.Par
 
 	if hasTTY {
 		if frontendCanPrompt(Frontend) || os.Getenv(engine.NestedClientIDEnv) == "" {
-			// A CLI in a privileged exec with a prompt handler serves its own
-			// attachables and so owns its container (see client.Connect): it
-			// is then asked, instead of the client that started the exec.
-			// One that only reports could only fail every question, so it
-			// leaves them to that client, as a headless CLI does.
+			// Only advertise the prompt service in an exec if the frontend
+			// can answer prompts.
 			params.PromptHandler = Frontend
 		}
 		var err error

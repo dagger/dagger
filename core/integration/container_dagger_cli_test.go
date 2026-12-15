@@ -37,9 +37,6 @@ func (ContainerSuite) TestNestedDaggerCLI(ctx context.Context, t *testctx.T) {
 	})
 
 	t.Run("uses the container's session at once", func(ctx context.Context, t *testctx.T) {
-		// The session helper starts alongside the command, so a command whose
-		// first call reads the container's files or env through the session
-		// waits for the helper in the engine.
 		ctr := sdkcore.NewQuery(c).Container().
 			From(alpineImage).
 			WithNewFile("/data/hello.txt", "hello from the container").
@@ -51,6 +48,18 @@ func (ContainerSuite) TestNestedDaggerCLI(ctx context.Context, t *testctx.T) {
 		out, err = ctr.WithExec([]string{"dagger", "-c", "secret env://NESTED_SECRET | plaintext"}).Stdout(ctx)
 		require.NoError(t, err)
 		require.Equal(t, "from the env", strings.TrimSpace(out))
+	})
+
+	t.Run("headless CLI reads its own environment", func(ctx context.Context, t *testctx.T) {
+		// Only the CLI sees this value. The exec helper sees the initial value.
+		out, err := sdkcore.NewQuery(c).Container().
+			From(alpineImage).
+			WithEnvVariable("NESTED_SECRET", "initial").
+			WithEnvVariable("ID", rand.Text()).
+			WithExec([]string{"sh", "-c", `NESTED_SECRET=local dagger -c 'secret env://NESTED_SECRET | plaintext'`}).
+			Stdout(ctx)
+		require.NoError(t, err)
+		require.Equal(t, "local", strings.TrimSpace(out))
 	})
 
 	t.Run("container without a shell or libc", func(ctx context.Context, t *testctx.T) {

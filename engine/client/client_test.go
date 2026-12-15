@@ -12,6 +12,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -23,6 +24,7 @@ import (
 	"github.com/dagger/dagger/engine/client/drivers"
 	"github.com/dagger/dagger/engine/session/prompt"
 	enginetel "github.com/dagger/dagger/engine/telemetry"
+	"github.com/dagger/dagger/internal/buildkit/session/secrets"
 	"github.com/dagger/dagger/internal/cloud"
 	"github.com/stretchr/testify/require"
 	"github.com/vito/go-sse/sse"
@@ -183,22 +185,34 @@ func (h *nestedPromptHandler) HandleForm(_ context.Context, _ *huh.Form) error {
 	return errors.New("user canceled selection")
 }
 
-func TestNestedClientServesLocalPromptsBeforeInit(t *testing.T) {
-	// Exercise Connect and the HTTP-to-gRPC reverse connection, not just the
-	// Prompt service in isolation. Init represents startup workspace capture.
-	for _, failInit := range []bool{false, true} {
-		t.Run(fmt.Sprintf("init failure=%t", failInit), func(t *testing.T) {
+func TestNestedClientServesLocalHostBeforeInit(t *testing.T) {
+	t.Setenv("NESTED_SECRET", "from CLI")
+	for _, test := range []struct {
+		name        string
+		interactive bool
+		failInit    bool
+	}{
+		{name: "headless"},
+		{name: "interactive", interactive: true},
+		{name: "failed init", interactive: true, failInit: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			params := Params{ID: "nested-cli"}
 			handler := &nestedPromptHandler{}
+			if test.interactive {
+				params.PromptHandler = handler
+			}
 			connections := make(chan *grpc.ClientConn, 1)
 			initDone := make(chan struct{})
-			var promptConn *grpc.ClientConn
+			var hostConn *grpc.ClientConn
 			server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				switch r.URL.Path {
 				case engine.SessionAttachablesEndpoint:
 					metadata, err := engine.ClientMetadataFromHTTPHeaders(r.Header)
 					require.NoError(t, err)
-					require.Equal(t, "interactive-cli", metadata.ClientID)
-					require.Contains(t, r.Header.Values(engine.SessionMethodNameMetaKey), "/dagger.prompt.Prompt/PromptSelect")
+					require.Equal(t, params.ID, metadata.ClientID)
+					methods := r.Header.Values(engine.SessionMethodNameMetaKey)
+					require.Equal(t, test.interactive, slices.Contains(methods, "/dagger.prompt.Prompt/PromptSelect"))
 					conn, _, err := w.(http.Hijacker).Hijack()
 					require.NoError(t, err)
 					_, err = io.WriteString(conn, "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: h2c\r\n\r\n")
@@ -206,7 +220,7 @@ func TestNestedClientServesLocalPromptsBeforeInit(t *testing.T) {
 					_, err = io.ReadFull(conn, make([]byte, 1))
 					require.NoError(t, err)
 					var dialed bool
-					cc, err := grpc.NewClient("passthrough:///nested-prompts",
+					cc, err := grpc.NewClient("passthrough:///nested-host",
 						grpc.WithTransportCredentials(insecure.NewCredentials()),
 						grpc.WithContextDialer(func(context.Context, string) (net.Conn, error) {
 							if dialed {
@@ -220,11 +234,17 @@ func TestNestedClientServesLocalPromptsBeforeInit(t *testing.T) {
 				case engine.InitEndpoint:
 					defer close(initDone)
 					select {
-					case promptConn = <-connections:
+					case hostConn = <-connections:
 					case <-r.Context().Done():
 						return
 					}
-					prompts := prompt.NewPromptClient(promptConn)
+					if !test.interactive {
+						secret, err := secrets.NewSecretsClient(hostConn).GetSecret(r.Context(), &secrets.GetSecretRequest{ID: "env://NESTED_SECRET"})
+						require.NoError(t, err)
+						require.Equal(t, "from CLI", string(secret.Data))
+						return
+					}
+					prompts := prompt.NewPromptClient(hostConn)
 					answer, err := prompts.PromptBool(r.Context(), &prompt.BoolRequest{Prompt: "Include untracked files?", Default: true})
 					require.NoError(t, err)
 					require.False(t, answer.Response, "the CLI's No must override the default")
@@ -233,7 +253,7 @@ func TestNestedClientServesLocalPromptsBeforeInit(t *testing.T) {
 						Choices: []*prompt.SelectChoice{{Id: "include", Label: "Include"}, {Id: "skip", Label: "Skip"}},
 					})
 					require.ErrorContains(t, err, "user canceled selection")
-					if failInit {
+					if test.failInit {
 						panic(http.ErrAbortHandler)
 					}
 				case engine.ShutdownEndpoint:
@@ -253,8 +273,8 @@ func TestNestedClientServesLocalPromptsBeforeInit(t *testing.T) {
 			t.Setenv(engine.NestedClientAttachablesEnv, port)
 			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 			defer cancel()
-			c, err := Connect(ctx, Params{ID: "interactive-cli", PromptHandler: handler})
-			if failInit {
+			c, err := Connect(ctx, params)
+			if test.failInit {
 				require.ErrorContains(t, err, "initialize nested client")
 			} else {
 				require.NoError(t, err)
@@ -263,19 +283,21 @@ func TestNestedClientServesLocalPromptsBeforeInit(t *testing.T) {
 			select {
 			case <-initDone:
 			case <-ctx.Done():
-				t.Fatal("init did not reach the nested prompt channel")
+				t.Fatal("init did not reach the nested host channel")
 			}
-			require.NotNil(t, promptConn)
-			defer promptConn.Close()
-			require.Eventually(t, func() bool { return promptConn.GetState() != connectivity.Ready }, time.Second, time.Millisecond,
+			require.NotNil(t, hostConn)
+			defer hostConn.Close()
+			require.Eventually(t, func() bool { return hostConn.GetState() != connectivity.Ready }, time.Second, time.Millisecond,
 				"both close and failed Connect must stop the reverse attachable channel")
-			require.Equal(t, 1, handler.boolPrompts)
-			require.Equal(t, 1, handler.forms)
+			if test.interactive {
+				require.Equal(t, 1, handler.boolPrompts)
+				require.Equal(t, 1, handler.forms)
+			}
 		})
 	}
 }
 
-func TestNestedClientPreservesBootstrapWithoutLocalPrompt(t *testing.T) {
+func TestNestedClientInheritsHostWithoutEngineSupport(t *testing.T) {
 	const execPort = "(the exec's port)"
 	for _, test := range []struct {
 		name        string
@@ -283,7 +305,7 @@ func TestNestedClientPreservesBootstrapWithoutLocalPrompt(t *testing.T) {
 		attachables string
 		handler     prompt.PromptHandler
 	}{
-		{name: "headless exec", execID: "bootstrap", attachables: execPort},
+		{name: "headless session proxy", execID: "bootstrap", attachables: "1"},
 		{name: "dagger run", attachables: execPort, handler: &nestedPromptHandler{}},
 		// A proxy started in the exec (`dagger session`, `dagger listen`)
 		// serves its own port, and binds its children to its own channel.
