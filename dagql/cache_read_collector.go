@@ -107,23 +107,26 @@ type ReadPlanHook interface {
 }
 
 // ReadReturn is what a hook says of the value a function returned.
+//
+// The JSON tags, and those of ReadStepRef (readStepRefJSON), are the form a
+// term's return is saved in (encodeReadReturn).
 type ReadReturn struct {
 	// Reusable is whether a call of the function at another commit can be given
 	// a value for it. It is not when the value holds one that carries the commit
 	// and the plan has no place for it.
-	Reusable bool
+	Reusable bool `json:"reusable,omitempty"`
 	// Rebind is whether the call is given a value that the hook makes
 	// (ReadPlanHook.Rebind) from the record's, and not the record's own: the
 	// value holds the module it was made by, and results the plan makes
 	// again at each commit.
-	Rebind bool
+	Rebind bool `json:"rebind,omitempty"`
 	// Refs are the places of the plan that the rebuilt value takes results
 	// from. A plan keeps the steps they name.
-	Refs []ReadStepRef
+	Refs []ReadStepRef `json:"refs,omitempty"`
 	// Binding is the hook's own account of where in the value each of Refs
 	// goes, as bytes the cache reads no further than its length. The cache
 	// keeps it with the record and gives it back to Rebind.
-	Binding []byte
+	Binding []byte `json:"binding,omitempty"`
 }
 
 // bytes estimates the memory the return takes in the cache.
@@ -485,6 +488,9 @@ type ReadCollector struct {
 	field string
 	hook  ReadPlanHook
 	base  digest.Digest
+	// request is the recipe digest of the call the collector is for, which the
+	// entry of a call that made its own has as its recipe (ReadRecord.OwnCall).
+	request digest.Digest
 	// call is what the hook said of the call: the slots and inputs a plan is
 	// made again from.
 	call *ReadPlanCall
@@ -541,11 +547,12 @@ type ReadCollector struct {
 // for an input that is also a slot as well, since the collector does not tell
 // the two apart. Inputs are compared by what they are, so two of them may be
 // one result.
-func newReadCollector(req *CallRequest, call *ReadPlanCall, slots, inputs []sharedResultID, nonRev []string) *ReadCollector {
+func newReadCollector(req *CallRequest, request digest.Digest, call *ReadPlanCall, slots, inputs []sharedResultID, nonRev []string) *ReadCollector {
 	rc := &ReadCollector{
 		field:   req.Field,
 		hook:    req.ReadMetadata.PlanHook,
 		base:    call.BaseSelfDigest,
+		request: request,
 		call:    call,
 		nonRev:  nonRev,
 		refs:    make(map[sharedResultID]ReadStepRef, len(slots)),
@@ -1831,7 +1838,7 @@ func (rc *ReadCollector) placeOf(res AnyResult) (ReadStepRef, bool) {
 // beginReadRecord asks the field's hook about a call that is about to run,
 // and returns the collector for the function it runs, or nil, with why, for a
 // call that can leave no record. Nothing here fails the call.
-func (c *Cache) beginReadRecord(ctx context.Context, req *CallRequest) (*ReadCollector, readUnrecorded) {
+func (c *Cache) beginReadRecord(ctx context.Context, req *CallRequest, request digest.Digest) (*ReadCollector, readUnrecorded) {
 	// What the hook selects to answer is the cache's planning of this call,
 	// not a read of the function above it.
 	call, err := req.ReadMetadata.PlanHook.Prepare(WithoutReadState(ctx), req)
@@ -1881,7 +1888,7 @@ func (c *Cache) beginReadRecord(ctx context.Context, req *CallRequest) (*ReadCol
 			return notKeyable()
 		}
 	}
-	rc := newReadCollector(req, call, slots, inputs, nonRev)
+	rc := newReadCollector(req, request, call, slots, inputs, nonRev)
 	if rc == nil {
 		return notKeyable()
 	}
@@ -2032,6 +2039,10 @@ func (c *Cache) indexReadRecord(ctx context.Context, rc *ReadCollector, target *
 		NonRevInputEqIDs: classes(rc.nonRev),
 		AnswerEqIDs:      classes(answers),
 		Return:           ret,
+		// The target is the call's own entry when its recipe is the call's: a
+		// call another call's entry answered, or one that returned an entry
+		// of another call, has a recipe of its own.
+		OwnCall: slices.Contains(target.recipeKeys, rc.request),
 	}, target, time.Now().UnixNano()); err != nil {
 		slog.Warn("a module function's call leaves no read record: its record was refused", "field", rc.field, "err", err)
 		return readUnrecorded{code: ReadUnrecordedRecordRefused}

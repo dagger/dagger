@@ -100,30 +100,34 @@ const (
 
 // ReadStepRef is a receiver or an argument of a step: a value or a place a
 // value is taken from when the step is made again.
+//
+// The JSON tags of the three types below, and ReadStepRef's methods
+// (readStepRefJSON), are the form a plan is saved in (encodeReadPlan); a
+// plan's digest is not of this form, so a change of it changes no digest.
 type ReadStepRef struct {
-	Kind  ReadStepRefKind
-	Index uint16
-	Lit   *ResultCallLiteral
+	Kind  ReadStepRefKind    `json:"kind"`
+	Index uint16             `json:"index,omitempty"`
+	Lit   *ResultCallLiteral `json:"lit,omitempty"`
 }
 
 // ReadStepArg is an argument of a step, as the caller wrote it.
 type ReadStepArg struct {
-	Name  string
-	Value ReadStepRef
+	Name  string      `json:"name"`
+	Value ReadStepRef `json:"value"`
 }
 
 // ReadStep is one call of a plan.
 type ReadStep struct {
-	Kind     ReadStepKind
-	Receiver ReadStepRef
-	Field    string
-	View     call.View
-	Nth      int64
-	Args     []ReadStepArg
+	Kind     ReadStepKind  `json:"kind"`
+	Receiver ReadStepRef   `json:"receiver"`
+	Field    string        `json:"field,omitempty"`
+	View     call.View     `json:"view,omitempty"`
+	Nth      int64         `json:"nth,omitempty"`
+	Args     []ReadStepArg `json:"args,omitempty"`
 	// Frontier is whether the call's result is a value the recorded call
 	// depends on, checked when the plan is made again. A step that is not
 	// derives a handle that a later step takes as its receiver or argument.
-	Frontier bool
+	Frontier bool `json:"frontier,omitempty"`
 }
 
 // ReadPlan is what a function's call read: steps, made again in order. It
@@ -324,6 +328,9 @@ type ReadRecord struct {
 	// Return is how a call at another commit is given the target, when it is
 	// rebuilt (ReadReturn.Rebind). Its Refs name steps of Plan.
 	Return ReadReturn
+	// OwnCall is whether the call made its target's entry: the entry's recipe
+	// is the call's. A call another call's entry answered is not.
+	OwnCall bool
 }
 
 type readTermID uint64
@@ -342,6 +349,8 @@ type ReadTerm struct {
 	// rebuild is how the target is rebuilt for a call at another commit, or nil
 	// when the call is given the target itself.
 	rebuild *ReadReturn
+	// ownCall is whether a call that made the target's entry read this record.
+	ownCall bool
 }
 
 // readPlanSlot is a plan as one base holds it, with when that base last used
@@ -449,6 +458,13 @@ func readTermBytes(t *ReadTerm) int64 {
 // The classes of rec are those of this hold of the cache, and target is in
 // the cache. Requires egraphMu for writing.
 func (c *Cache) indexReadRecordLocked(rec ReadRecord, target *sharedResult, now int64) (*ReadTerm, error) {
+	return c.indexReadTermLocked(rec, target, now, 0)
+}
+
+// indexReadTermLocked is indexReadRecordLocked, which gives the term a number
+// of its own. A restore (restoreReadIndexLocked) gives it the number it was
+// saved under, so that what a save wrote of it is still its row.
+func (c *Cache) indexReadTermLocked(rec ReadRecord, target *sharedResult, now int64, id readTermID) (*ReadTerm, error) {
 	switch {
 	case rec.BaseSelfDigest == "":
 		return nil, errors.New("read record has no base")
@@ -488,6 +504,10 @@ func (c *Cache) indexReadRecordLocked(rec ReadRecord, target *sharedResult, now 
 	if slot.held {
 		for id := range r.termsByKey.All(keys[len(keys)-1]) {
 			if term := r.terms[id]; term != nil && term.targetID == target.id && term.slot == slot && slices.Equal(term.inputEqIDs, inputs) && term.nonRev == nonRev {
+				if rec.OwnCall && !term.ownCall {
+					term.ownCall = true
+					c.noteSavedReadTermLocked(term.id)
+				}
 				return term, nil
 			}
 		}
@@ -516,14 +536,20 @@ func (c *Cache) indexReadRecordLocked(rec ReadRecord, target *sharedResult, now 
 		r.bytes += slot.plan.bytes
 	}
 
-	r.nextTermID++
+	if id == 0 {
+		r.nextTermID++
+		id = r.nextTermID
+	} else if id > r.nextTermID {
+		r.nextTermID = id
+	}
 	term := &ReadTerm{
-		id:             r.nextTermID,
+		id:             id,
 		baseSelfDigest: base,
 		slot:           slot,
 		inputEqIDs:     inputs,
 		nonRev:         nonRev,
 		targetID:       target.id,
+		ownCall:        rec.OwnCall,
 	}
 	if rec.Return.Rebind {
 		ret := rec.Return
@@ -543,6 +569,7 @@ func (c *Cache) indexReadRecordLocked(rec ReadRecord, target *sharedResult, now 
 	r.termsByResult.Insert(target.id, term.id)
 	r.termsBySlot.Insert(slot, term.id)
 	r.bytes += readTermBytes(term)
+	c.noteSavedReadTermLocked(term.id)
 	return term, nil
 }
 
@@ -584,6 +611,7 @@ func (c *Cache) removeReadTermLocked(term *ReadTerm) {
 		r.inputEqClassToTerms.Remove(in, term.id)
 	}
 	delete(r.terms, term.id)
+	c.noteSavedReadTermLocked(term.id)
 	r.bytes -= readTermBytes(term)
 	for _, in := range term.inputEqIDs {
 		c.unuseEqClassLocked(in)
@@ -625,6 +653,7 @@ func (c *Cache) joinReadTermsLocked(ra, rb eqClassID) {
 				term.inputEqIDs[i] = ra
 			}
 		}
+		c.noteSavedReadTermLocked(id)
 		newKeys := term.keys()
 		for i := range oldKeys {
 			if oldKeys[i] != newKeys[i] {

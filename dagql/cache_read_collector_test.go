@@ -713,7 +713,7 @@ func TestACallThatFailsToBePlannedPinsTheFunction(t *testing.T) {
 	require.NoError(t, srv.Select(ctx, srv.Root(), &obj, Selector{Field: "obj"}))
 
 	for _, field := range []string{"ambientThenFails", "fails"} {
-		rc := newReadCollector(&CallRequest{ResultCall: &ResultCall{Field: "fn"}}, &ReadPlanCall{BaseSelfDigest: digest.FromString("fn")}, nil, nil, nil)
+		rc := newReadCollector(&CallRequest{ResultCall: &ResultCall{Field: "fn"}}, "", &ReadPlanCall{BaseSelfDigest: digest.FromString("fn")}, nil, nil, nil)
 		var out Int
 		require.ErrorIs(t, srv.Select(ContextWithReadCollector(ctx, rc), obj, &out, Selector{Field: field}), fail)
 		require.NotEmpty(t, rc.pinned, field)
@@ -1978,7 +1978,7 @@ func TestWhatTheHooksOfASelectionReadIsItsOwn(t *testing.T) {
 	}.Install(srv)
 
 	collecting := func(field string) *ReadCollector {
-		rc := newReadCollector(&CallRequest{ResultCall: &ResultCall{Field: "fn"}}, &ReadPlanCall{BaseSelfDigest: digest.FromString("fn")}, nil, nil, nil)
+		rc := newReadCollector(&CallRequest{ResultCall: &ResultCall{Field: "fn"}}, "", &ReadPlanCall{BaseSelfDigest: digest.FromString("fn")}, nil, nil, nil)
 		var out Int
 		require.NoError(t, srv.Select(ContextWithReadCollector(ctx, rc), srv.Root(), &out, Selector{Field: field}))
 		return rc
@@ -2357,7 +2357,7 @@ func TestTheIDOfAnObjectIsAHandleThroughWhichItsRecipeIsNone(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			rc := newReadCollector(&CallRequest{ResultCall: &ResultCall{Field: "fn"}}, &ReadPlanCall{BaseSelfDigest: digest.FromString("fn")}, []sharedResultID{resultID(obj)}, nil, nil)
+			rc := newReadCollector(&CallRequest{ResultCall: &ResultCall{Field: "fn"}}, "", &ReadPlanCall{BaseSelfDigest: digest.FromString("fn")}, []sharedResultID{resultID(obj)}, nil, nil)
 			var id AnyID
 			require.NoError(t, srv.Select(ContextWithReadCollector(tc.ctx, rc), obj, &id, Selector{Field: "id", Args: tc.args}))
 			require.Empty(t, rc.steps, "the call is no step")
@@ -2542,7 +2542,7 @@ func TestTheNumberAnIDNamedStandsForTheSlotOfTheCallItWasResolvedTo(t *testing.T
 		b := h.published("b", 2)
 		req := h.request("fn", nil)
 		call := &ReadPlanCall{BaseSelfDigest: digest.FromString("fn")}
-		rc := newReadCollector(req, call, []sharedResultID{resultID(a), resultID(b)}, nil, nil)
+		rc := newReadCollector(req, "", call, []sharedResultID{resultID(a), resultID(b)}, nil, nil)
 		require.NotNil(t, rc)
 		require.False(t, rc.nameAs(resultID(b), resultID(a)), "a number that is a slot already stands for no other")
 		require.True(t, rc.nameAs(resultID(a), resultID(a)), "a result is named by itself")

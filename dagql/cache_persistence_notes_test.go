@@ -21,6 +21,7 @@ func checkPersistNotes(before, after *persistPrints) error {
 	}
 	entries := noted(idsOf(after.noted.entries))
 	terms := noted(idsOf(after.noted.terms))
+	readTerms := noted(idsOf(after.noted.readTerms))
 	classes := noted(idsOf(after.noted.classes))
 	var unnoted []string
 	for id, fp := range after.entries {
@@ -45,6 +46,16 @@ func checkPersistNotes(before, after *persistPrints) error {
 	for id := range before.terms {
 		if _, ok := after.terms[id]; !ok && !terms[uint64(id)] {
 			unnoted = append(unnoted, fmt.Sprintf("term %d went", id))
+		}
+	}
+	for id, fp := range after.readTerms {
+		if was, ok := before.readTerms[id]; (!ok || was != fp) && !readTerms[uint64(id)] {
+			unnoted = append(unnoted, fmt.Sprintf("read term %d %s", id, changeKind(ok)))
+		}
+	}
+	for id := range before.readTerms {
+		if _, ok := after.readTerms[id]; !ok && !readTerms[uint64(id)] {
+			unnoted = append(unnoted, fmt.Sprintf("read term %d went", id))
 		}
 	}
 	for id, fp := range after.classes {
