@@ -307,8 +307,9 @@ cache pressure monitor checks two independent signals:
 
 Either signal enters the existing 30-second-throttled shared GC path. Inside
 that path, disk-stat failure skips only disk-policy pruning; it does not suppress
-structural pruning. Startup, session completion, and graceful shutdown also use
-the shared path.
+structural pruning. Startup and session completion also use the shared path.
+Graceful shutdown doesn't: it ends a pass that is running, and runs none of its
+own (see `cache_persistence.md`).
 
 The server has one minimal monitor-only blocked boolean. If a monitor-triggered
 structural pass remains over maximum and removes no persisted roots, later
