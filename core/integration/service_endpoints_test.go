@@ -921,7 +921,7 @@ func (ServiceEndpointSuite) TestHostTunnel(ctx context.Context, t *testctx.T) {
 		require.NoError(t, err)
 		host, port, err := net.SplitHostPort(addr)
 		require.NoError(t, err)
-		require.Equal(t, "localhost", host)
+		require.Equal(t, "127.0.0.1", host)
 		require.NotEqual(t, "0", port)
 		require.NotEqual(t, "80", port)
 		out, err := read(t, addr)
@@ -938,6 +938,36 @@ func (ServiceEndpointSuite) TestHostTunnel(ctx context.Context, t *testctx.T) {
 		require.Error(t, err, "the tunnel stops")
 	})
 
+	t.Run("only an explicit opt-in accepts connections on other interfaces", func(ctx context.Context, t *testctx.T) {
+		host := nonLoopbackIPv4(t)
+		svc := newWeb().WithTCPPort("tcp-80", 0)
+		local := q.Host().Tunnel(svc)
+		addr, err := local.Address(ctx, "tcp-80")
+		require.NoError(t, err)
+		defer local.Stop(ctx)
+		_, port, err := net.SplitHostPort(addr)
+		require.NoError(t, err)
+		out, err := read(t, addr)
+		require.NoError(t, err)
+		require.Equal(t, "web\n", out)
+		conn, err := net.DialTimeout("tcp4", net.JoinHostPort(host, port), 3*time.Second)
+		if conn != nil {
+			conn.Close()
+		}
+		require.Error(t, err, "the default tunnel must only accept local connections")
+
+		// The same service can have a second tunnel with a different bind address.
+		shared := q.Host().Tunnel(svc, core.HostTunnelOpts{AllInterfaces: true})
+		addr, err = shared.Address(ctx, "tcp-80")
+		require.NoError(t, err)
+		defer shared.Stop(ctx)
+		_, port, err = net.SplitHostPort(addr)
+		require.NoError(t, err)
+		out, err = read(t, net.JoinHostPort(host, port))
+		require.NoError(t, err)
+		require.Equal(t, "web\n", out)
+	})
+
 	t.Run("endpoint port", func(ctx context.Context, t *testctx.T) {
 		web := newWeb()
 		port := freeHostPort(t)
@@ -947,7 +977,7 @@ func (ServiceEndpointSuite) TestHostTunnel(ctx context.Context, t *testctx.T) {
 		defer tunnel.Stop(ctx)
 		addr, err := tunnel.Address(ctx, "web")
 		require.NoError(t, err)
-		require.Equal(t, fmt.Sprintf("localhost:%d", port), addr)
+		require.Equal(t, fmt.Sprintf("127.0.0.1:%d", port), addr)
 		out, err := read(t, addr)
 		require.NoError(t, err)
 		require.Equal(t, "web\n", out)
@@ -1068,6 +1098,20 @@ func (ServiceEndpointSuite) TestHostTunnel(ctx context.Context, t *testctx.T) {
 	})
 }
 
+// Use an address on the test host. No second machine is needed.
+func nonLoopbackIPv4(t *testctx.T) string {
+	t.Helper()
+	addrs, err := net.InterfaceAddrs()
+	require.NoError(t, err)
+	for _, addr := range addrs {
+		if ip, ok := addr.(*net.IPNet); ok && ip.IP.To4() != nil && ip.IP.IsGlobalUnicast() {
+			return ip.IP.String()
+		}
+	}
+	t.Skip("the test host has no non-loopback IPv4 address")
+	return ""
+}
+
 // freeHostPort returns a TCP port that is free on the host.
 func freeHostPort(t *testctx.T) int {
 	l, err := net.Listen("tcp", "127.0.0.1:0")
@@ -1137,6 +1181,13 @@ func (ServiceEndpointSuite) TestOldAPIView(ctx context.Context, t *testctx.T) {
 		conn.Close()
 		require.NoError(t, err)
 		require.Equal(t, "web\n", string(out))
+
+		// Older API versions still bind to all interfaces.
+		_, port, err := net.SplitHostPort(addr)
+		require.NoError(t, err)
+		conn, err = net.DialTimeout("tcp4", net.JoinHostPort(nonLoopbackIPv4(t), port), 3*time.Second)
+		require.NoError(t, err)
+		conn.Close()
 	})
 
 	t.Run("v1.0.0-beta.31 endpoint(port) works on a direct service", func(ctx context.Context, t *testctx.T) {
@@ -1249,6 +1300,49 @@ func (ServiceEndpointSuite) TestBackendExit(ctx context.Context, t *testctx.T) {
 	})
 }
 
+// A container and a service with port mappings use the legacy forwarding path.
+func (ServiceEndpointSuite) TestUpLoopback(ctx context.Context, t *testctx.T) {
+	host := nonLoopbackIPv4(t)
+	for _, kind := range []string{"container", "service"} {
+		t.Run(kind, func(ctx context.Context, t *testctx.T) {
+			c := connect(ctx, t)
+			ctr := socatContainer(c).WithExposedPort(80).
+				WithDefaultArgs([]string{"socat", "TCP-LISTEN:80,fork,reuseaddr", "SYSTEM:echo web"})
+			port := freeHostPort(t)
+			ports := []core.PortForward{{Frontend: port, Backend: 80, Protocol: core.NetworkProtocolTcp}}
+			upCtx, cancel := context.WithCancel(ctx)
+			defer cancel()
+			done := make(chan error, 1)
+			go func() {
+				if kind == "container" {
+					done <- ctr.Up(upCtx, core.ContainerUpOpts{Ports: ports})
+				} else {
+					done <- ctr.AsService().Up(upCtx, core.ServiceUpOpts{Ports: ports})
+				}
+			}()
+			require.Eventually(t, func() bool {
+				conn, err := net.DialTimeout("tcp4", fmt.Sprintf("127.0.0.1:%d", port), time.Second)
+				if err != nil {
+					return false
+				}
+				conn.Close()
+				return true
+			}, time.Minute, time.Second)
+			conn, err := net.DialTimeout("tcp4", fmt.Sprintf("%s:%d", host, port), 3*time.Second)
+			if conn != nil {
+				conn.Close()
+			}
+			require.Error(t, err)
+			cancel()
+			select {
+			case <-done:
+			case <-time.After(30 * time.Second):
+				t.Fatal("up did not return after cancel")
+			}
+		})
+	}
+}
+
 // 10. Service.up with a composite service.
 
 func (ServiceEndpointSuite) TestUpComposite(ctx context.Context, t *testctx.T) {
@@ -1268,7 +1362,7 @@ func (ServiceEndpointSuite) TestUpComposite(ctx context.Context, t *testctx.T) {
 		defer cancel()
 		done := make(chan error, 1)
 		go func() { done <- svc.Up(upCtx) }()
-		addr := fmt.Sprintf("localhost:%d", port)
+		addr := fmt.Sprintf("127.0.0.1:%d", port)
 		var out []byte
 		require.Eventually(t, func() bool {
 			conn, err := net.DialTimeout("tcp", addr, time.Second)

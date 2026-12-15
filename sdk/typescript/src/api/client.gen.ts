@@ -2843,6 +2843,13 @@ export type HostServiceOpts = {
   host?: string
 }
 
+export type HostTunnelOpts = {
+  /**
+   * Listen on all host interfaces (0.0.0.0). Other machines can then connect to the TCP endpoints.
+   */
+  allInterfaces?: boolean
+}
+
 /**
  * A unique identifier for an object.
  */
@@ -13397,13 +13404,14 @@ export class Host extends BaseClient {
   /**
    * Make the TCP endpoints of a service available on the host, at their TCP ports.
    *
-   * The tunnel listens on all network interfaces of the host. An endpoint with the TCP port 0 gets a random port.
+   * The tunnel listens on 127.0.0.1 by default. Port 0 selects a free host port.
    *
    * It fails for an endpoint at the forward level IP. It skips UDP endpoints.
    * @param service The service.
+   * @param opts.allInterfaces Listen on all host interfaces (0.0.0.0). Other machines can then connect to the TCP endpoints.
    */
-  tunnel = (service: Service): HostTunnel => {
-    const ctx = this._ctx.select("tunnel", { service })
+  tunnel = (service: Service, opts?: HostTunnelOpts): HostTunnel => {
+    const ctx = this._ctx.select("tunnel", { service, ...opts })
     return new HostTunnel(ctx)
   }
 
@@ -13460,7 +13468,7 @@ export class HostTunnel extends BaseClient {
   }
 
   /**
-   * The address of an endpoint on the host, for example "localhost:54112". The tunnel starts if it does not run.
+   * The local address of an endpoint, for example "127.0.0.1:54112", even when the tunnel listens on all interfaces. This starts the tunnel if needed.
    * @param endpoint The name of the endpoint.
    */
   address = async (endpoint: string): Promise<string> => {

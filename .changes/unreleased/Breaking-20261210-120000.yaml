@@ -1,5 +1,5 @@
 kind: Breaking
-body: 'In the new API version, `Service.endpoint(port, scheme): String!` becomes `endpoint(name): ServiceEndpoint!`, and `Host.tunnel(service, native, ports): Service!` becomes `tunnel(service): HostTunnel!`. Use the alias in the URL, or `withServiceEndpointVariable`. Older clients keep the old form. `dagger start` forwards only TCP endpoints: it no longer forwards UDP ports.'
+body: 'In the new API version, `Service.endpoint(port, scheme): String!` becomes `endpoint(name): ServiceEndpoint!`, and `Host.tunnel(service, native, ports): Service!` becomes `tunnel(service, allInterfaces: Boolean = false): HostTunnel!`. Use the alias in the URL, or `withServiceEndpointVariable`. Host tunnels and `dagger start` now listen on 127.0.0.1 by default. To allow connections from other machines, set `allInterfaces: true` or use `dagger start --all-interfaces`. Older API versions still listen on all interfaces. `dagger start` forwards only TCP endpoints.'
 time: 2026-12-10T12:00:01Z
 custom:
   Author: shykes

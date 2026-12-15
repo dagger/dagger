@@ -88,14 +88,17 @@ class Host extends Client\AbstractObject implements Client\IdAble, Node
     /**
      * Make the TCP endpoints of a service available on the host, at their TCP ports.
      *
-     * The tunnel listens on all network interfaces of the host. An endpoint with the TCP port 0 gets a random port.
+     * The tunnel listens on 127.0.0.1 by default. Port 0 selects a free host port.
      *
      * It fails for an endpoint at the forward level IP. It skips UDP endpoints.
      */
-    public function tunnel(Service $service): HostTunnel
+    public function tunnel(Service $service, ?bool $allInterfaces = false): HostTunnel
     {
         $innerQueryBuilder = new \Dagger\Client\QueryBuilder('tunnel');
         $innerQueryBuilder->setArgument('service', $service);
+        if (null !== $allInterfaces) {
+        $innerQueryBuilder->setArgument('allInterfaces', $allInterfaces);
+        }
         return new \Dagger\HostTunnel($this->client, $this->queryBuilderChain->chain($innerQueryBuilder));
     }
 
