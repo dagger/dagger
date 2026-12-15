@@ -448,6 +448,10 @@ func (w *storedSizeWalk) visit(res *sharedResult) {
 	before := w.size.Bytes
 	w.size.Records++
 	w.addOutputs(res)
+	// The records the Cloud keeps of what the entry's calls read go beside its
+	// record, and the record's measured size has none: a record kept changes
+	// neither of what the measure depends on.
+	w.size.Bytes += storedReadsSize(w.c.keptReads[res.id])
 	if bytes, ok := storedValueMeasuredLocked(res); ok {
 		w.size.Bytes += bytes
 	} else {
@@ -519,7 +523,7 @@ func (w *storedSizeWalk) noteCall(chosen *keptCall, entry *sharedResult, places 
 	if w.cut == nil {
 		return
 	}
-	w.cut.callBytes += storedCallSize(chosen, len(places))
+	w.cut.callBytes += storedCallSize(chosen, len(places)) + storedReadsSize(chosen.reads)
 	w.cut.named[entry.id] = true
 	for _, place := range places {
 		if place != nil {
@@ -1173,6 +1177,46 @@ var storedCallEncoding = func() (enc struct{ base, first, input int64 }) {
 	enc.input = size(2) - size(1)
 	return enc
 }()
+
+// storedReadsEncoding is what a list of reads adds to the message of the value
+// or the call that carries it (TransferredValue.Reads, TransferredCall.Reads)
+// beside the reads: its field, and the separator before each read after the
+// first.
+var storedReadsEncoding = func() (enc struct{ field, separator int64 }) {
+	read := TransferredRead{Base: "a", Plan: "b", Steps: json.RawMessage("1")}
+	one, err := json.Marshal(read)
+	if err != nil {
+		panic(err)
+	}
+	size := func(reads int) int64 {
+		data, err := json.Marshal(TransferredCall{Value: storedWireReference, Reads: slices.Repeat([]TransferredRead{read}, reads)})
+		if err != nil {
+			panic(err)
+		}
+		return int64(len(data))
+	}
+	enc.field = size(1) - size(0) - int64(len(one))
+	enc.separator = size(2) - size(1) - int64(len(one))
+	return enc
+}()
+
+// storedReadsSize is what the records the Cloud keeps for an entry or a call
+// add to a bundle's message: each record's JSON, and the list they are in. A
+// record that can't be read adds nothing, since a bundle leaves it out.
+func storedReadsSize(reads []*keptRead) int64 {
+	var size int64
+	count := 0
+	for _, r := range reads {
+		if wire := r.wireBytes(); wire > 0 {
+			size += wire
+			count++
+		}
+	}
+	if count == 0 {
+		return 0
+	}
+	return size + storedReadsEncoding.field + int64(count-1)*storedReadsEncoding.separator
+}
 
 // storedCallSize is what a bundle's call kept adds to its message, with
 // inputs inputs.
