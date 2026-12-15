@@ -81,6 +81,10 @@ func (m *cacheVolumeTestSnapshotManager) SnapshotSize(ctx context.Context, snaps
 	return size, nil
 }
 
+func (*cacheVolumeTestSnapshotManager) SnapshotParent(context.Context, string) (string, error) {
+	return "", nil
+}
+
 func (*cacheVolumeTestSnapshotManager) SnapshotRecordMetadata(context.Context, string) (bkcache.SnapshotRecordMetadata, bool, error) {
 	panic("unexpected SnapshotRecordMetadata call")
 }
@@ -650,3 +654,7 @@ var _ bkcache.ImmutableRef = (*cacheVolumeTestImmutableRef)(nil)
 var _ bkcache.MutableRef = (*cacheVolumeTestMutableRef)(nil)
 var _ bkcache.SnapshotManager = (*cacheVolumeTestSnapshotManager)(nil)
 var _ dagql.PersistedObject = (*CacheVolume)(nil)
+
+func (*cacheVolumeTestSnapshotManager) LeaseExistingSnapshot(context.Context, string) (bkcache.ImmutableRef, error) {
+	panic("unexpected LeaseExistingSnapshot")
+}

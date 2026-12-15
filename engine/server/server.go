@@ -92,6 +92,7 @@ type Server struct {
 
 	containerdMetaBoltDB *bolt.DB
 	containerdMetaDB     *ctdmetadata.DB
+	snapshotGarbage      *snapshotGarbage
 	localContentStore    content.Store
 	contentStore         *containerdsnapshot.Store
 	builtinContentStore  content.Store
@@ -540,14 +541,8 @@ func (srv *Server) initLocalCacheStateOnce(ctx context.Context, cfg config.Confi
 	srv.workerDefaultGCPolicy = getDefaultDagqlGCPolicy(cfg, ociCfg.GCConfig, srv.rootDir)
 
 	dagqlCacheDBPath := filepath.Join(srv.rootDir, "dagql-cache.db")
-	snapshotGC := func(ctx context.Context) error {
-		stats, err := srv.containerdMetaDB.GarbageCollect(ctx)
-		if err != nil {
-			return err
-		}
-		slog.Debug("containerd garbage collect after dagql prune", "stats", stats)
-		return nil
-	}
+	srv.snapshotGarbage = newSnapshotGarbage(srv.containerdMetaDB)
+	snapshotGC := srv.snapshotGarbage.Collect
 	srv.engineCache, err = dagql.NewCache(ctx, dagqlCacheDBPath, srv.workerCache, snapshotGC)
 	if err != nil {
 		return localCacheStateResetDagqlOpenFailed, fmt.Errorf("failed to create dagql cache: %w", err)
@@ -555,10 +550,17 @@ func (srv *Server) initLocalCacheStateOnce(ctx context.Context, cfg config.Confi
 	if resetReason := srv.engineCache.PersistenceResetReason(); resetReason != dagql.CachePersistenceResetNone {
 		return localCacheStateResetReason("dagql_" + string(resetReason)), nil
 	}
+	// NewCache has restored durable snapshot owners, and this server has not
+	// admitted any new work yet. A lease left behind only keeps its data on
+	// disk until a later restart releases it, so a failure here doesn't stop
+	// the engine from starting.
+	if err := bkcache.ReleaseOperationLeasesAfterRestart(ctx, srv.leaseManager); err != nil {
+		slog.Error("failed to release previous operation leases", "error", err)
+	}
 	// No new work has been admitted yet, so every image pull lease left in
 	// the store belongs to a previous process.
 	if err := resolver.ReleasePullLeasesAfterRestart(ctx, srv.leaseManager); err != nil {
-		return localCacheStateResetNone, fmt.Errorf("release previous image pull leases: %w", err)
+		slog.Error("failed to release previous image pull leases", "error", err)
 	}
 
 	return localCacheStateResetNone, nil
@@ -598,6 +600,7 @@ func (srv *Server) closeLocalCacheStateForReset() error {
 	srv.snapshotterName = ""
 	srv.localContentStore = nil
 	srv.containerdMetaDB = nil
+	srv.snapshotGarbage = nil
 	srv.leaseManager = nil
 	srv.contentStore = nil
 	srv.workerGCPolicies = nil

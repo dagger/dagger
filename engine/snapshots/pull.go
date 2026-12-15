@@ -142,7 +142,7 @@ func (cm *snapshotManager) importImageLayer(
 		existingSnapshotID, ok := cm.importedLayerByBlob[blobKey]
 		cm.mu.Unlock()
 		if ok {
-			ref, err := cm.GetBySnapshotID(ctx, existingSnapshotID, NoUpdateLastUsed)
+			ref, err := cm.leaseImportedLayer(ctx, existingSnapshotID, NoUpdateLastUsed)
 			if err == nil {
 				imported, ok := ref.(*immutableRef)
 				if !ok {
@@ -176,7 +176,7 @@ func (cm *snapshotManager) importImageLayer(
 	existingSnapshotID, ok := cm.importedLayerByDiff[diffKey]
 	cm.mu.Unlock()
 	if ok {
-		ref, err := cm.GetBySnapshotID(ctx, existingSnapshotID, NoUpdateLastUsed)
+		ref, err := cm.leaseImportedLayer(ctx, existingSnapshotID, NoUpdateLastUsed)
 		if err == nil {
 			imported, ok := ref.(*immutableRef)
 			if !ok {
@@ -313,6 +313,54 @@ func (cm *snapshotManager) importImageLayer(
 	cm.mu.Unlock()
 
 	return ref, nil
+}
+
+// leaseImportedLayer reopens a snapshot an earlier import made for the same
+// layer, after adding it and the layer blobs recorded for it to the context's
+// lease, as a fresh import's are. The earlier import's owner can release them
+// at any time, so without the lease a collection could delete the snapshot,
+// or the blob an export of it reuses, before the caller's own owner lease
+// holds them. A missing snapshot reports not found, as GetBySnapshotID does.
+func (cm *snapshotManager) leaseImportedLayer(ctx context.Context, snapshotID string, opts ...RefOption) (ImmutableRef, error) {
+	ctx, err := EnsureLease(ctx)
+	if err != nil {
+		return nil, errors.Wrap(err, "ensure lease for imported layer")
+	}
+	if leaseID, ok := leases.FromContext(ctx); ok && leaseID != "" {
+		if err := cm.LeaseManager.AddResource(ctx, leases.Lease{ID: leaseID}, leases.Resource{
+			ID:   snapshotID,
+			Type: "snapshots/" + cm.Snapshotter.Name(),
+		}); err != nil && !cerrdefs.IsAlreadyExists(err) {
+			return nil, errors.Wrapf(err, "attach snapshot %s to lease %s", snapshotID, leaseID)
+		}
+		cm.mu.Lock()
+		blobs := make([]digest.Digest, 0, len(cm.snapshotContentDigests[snapshotID]))
+		for dgst := range cm.snapshotContentDigests[snapshotID] {
+			blobs = append(blobs, dgst)
+		}
+		cm.mu.Unlock()
+		for _, dgst := range blobs {
+			if err := cm.LeaseManager.AddResource(ctx, leases.Lease{ID: leaseID}, leases.Resource{
+				ID:   dgst.String(),
+				Type: "content",
+			}); err != nil && !cerrdefs.IsAlreadyExists(err) {
+				return nil, errors.Wrapf(err, "attach content %s for snapshot %s to lease %s", dgst, snapshotID, leaseID)
+			}
+			// AddResource accepts absent targets. A blob collected before
+			// the lease held it would leave the snapshot's export pointing
+			// at nothing, so treat it like a collected snapshot: the import
+			// applies its own layer instead.
+			if _, err := cm.ContentStore.Info(ctx, dgst); err != nil {
+				if cerrdefs.IsNotFound(err) {
+					return nil, errors.Wrapf(errNotFound, "blob %s of imported layer %s", dgst, snapshotID)
+				}
+				return nil, errors.Wrapf(err, "check blob %s of imported layer %s", dgst, snapshotID)
+			}
+		}
+	}
+	// GetBySnapshotID checks the snapshot still exists, now that the lease
+	// holds it.
+	return cm.GetBySnapshotID(ctx, snapshotID, opts...)
 }
 
 func (cm *snapshotManager) linkContentToContextLease(ctx context.Context, desc ocispecs.Descriptor) error {
