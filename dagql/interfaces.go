@@ -286,7 +286,13 @@ func expectedIDTarget(arg InputSpec) string {
 
 func idTargetsCompatible(ifaceArgs, objArgs InputSpecs, view call.View, checker ImplementsChecker) bool {
 	for _, arg := range ifaceArgs.inputs(view) {
-		want := expectedIDTarget(arg)
+		// Only a typed ID[T] on a core interface fixes a concrete target.
+		// Module interfaces can refer to structurally compatible types
+		// under different names in the caller and dependency schemas.
+		if arg.Type.Type().Name() != "ID" {
+			continue
+		}
+		want := findExpectedTypeName(arg.Type)
 		if want == "" {
 			continue
 		}
