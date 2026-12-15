@@ -1010,3 +1010,153 @@ type Helper {
 	require.Equal(t, strings.TrimSpace(compatMain), strings.TrimSpace(migratedMain))
 	require.Equal(t, strings.TrimSpace(compatHelper), strings.TrimSpace(migratedHelper))
 }
+
+// TestCompatDotEnvMigration checks that migration moves the defaults of the
+// root .env to dagger.toml, so calls return what they returned before.
+func (WorkspaceCompatSuite) TestCompatDotEnvMigration(ctx context.Context, t *testctx.T) {
+	c := connect(ctx, t)
+	base := func(dotEnv string) *core.Container {
+		return legacyWorkspaceBase(t, c, `{
+  "name": "myapp",
+  "blueprint": {"name": "greeter", "source": "./greeter"},
+  "toolchains": [{"name": "helper", "source": "./helper"}]
+}`, func(ctr *core.Container) *core.Container {
+			return ctr.
+				WithNewFile(".env", dotEnv).
+				WithNewFile("greeter/dagger.json", `{"name":"greeter","sdk":{"source":"dang"}}`).
+				WithNewFile("greeter/main.dang", `
+type Greeter {
+  let greeting: String! = "hello"
+
+  new(greeting: String! = "hello") {
+    self.greeting = greeting
+    self
+  }
+
+  pub greet(name: String! = "world"): String! {
+    greeting + ", " + name
+  }
+}
+`).
+				WithNewFile("helper/dagger.json", `{"name":"helper","sdk":{"source":"dang"}}`).
+				WithNewFile("helper/main.dang", `
+type Helper {
+  pub shout(word: String! = "hey"): String! {
+    word + "!"
+  }
+}
+`)
+		})
+	}
+	calls := func(ctr *core.Container) []string {
+		greet, err := ctr.With(compatDaggerCall("greet")).Stdout(ctx)
+		require.NoError(t, err)
+		shout, err := ctr.With(compatDaggerCall("helper", "shout")).Stdout(ctx)
+		require.NoError(t, err)
+		return []string{strings.TrimSpace(greet), strings.TrimSpace(shout)}
+	}
+	defaults := "GREETING=bonjour\nGREET_NAME=monde\nHELPER_SHOUT_WORD=hey-you\n"
+
+	t.Run("every variable migrates", func(ctx context.Context, t *testctx.T) {
+		legacy := base(defaults)
+		require.Equal(t, []string{"bonjour, monde", "hey-you!"}, calls(legacy))
+
+		migrated := legacy.With(compatDaggerExec("workspace", "migrate", "--auto-apply"))
+		stderr, err := migrated.Stderr(ctx)
+		require.NoError(t, err)
+		require.Contains(t, stderr, "moved values from .env, which is usually untracked, to dagger.toml, which is committed")
+		config, err := migrated.File("dagger.toml").Contents(ctx)
+		require.NoError(t, err)
+		require.Contains(t, config, "[modules.greeter.settings]\ngreeting = \"bonjour\"")
+		require.Contains(t, config, `[[modules.greeter.schema-overlay]]
+object = "Greeter"
+function = "greet"
+argument = "name"
+default-value = "monde"`)
+		require.Contains(t, config, `[[modules.helper.schema-overlay]]
+object = "Helper"
+function = "shout"
+argument = "word"
+default-value = "hey-you"`)
+		_, err = migrated.WithExec([]string{"test", "!", "-e", ".env"}).Sync(ctx)
+		require.NoError(t, err, ".env must be removed")
+		_, err = migrated.WithExec([]string{"test", "!", "-e", ".dagger/migration-report.md"}).Sync(ctx)
+		require.NoError(t, err, "a fully migrated .env needs no report")
+		require.Equal(t, calls(legacy), calls(migrated))
+	})
+
+	t.Run("a variable that does not migrate keeps .env", func(ctx context.Context, t *testctx.T) {
+		legacy := base(defaults + "UNRELATED=1\n")
+		migrate := legacy.With(compatDaggerExec("workspace", "migrate", "--auto-apply"))
+		stderr, err := migrate.Stderr(ctx)
+		require.NoError(t, err)
+		require.Contains(t, stderr, "some .env variables did not migrate, so .env stays; see .dagger/migration-report.md")
+		report, err := migrate.File(".dagger/migration-report.md").Contents(ctx)
+		require.NoError(t, err)
+		require.Contains(t, report, "- no installed module reads `UNRELATED`")
+		dotEnv, err := migrate.File(".env").Contents(ctx)
+		require.NoError(t, err)
+		require.Equal(t, defaults+"UNRELATED=1\n", dotEnv)
+		config, err := migrate.File("dagger.toml").Contents(ctx)
+		require.NoError(t, err)
+		require.Contains(t, config, "[modules.greeter.settings]\ngreeting = \"bonjour\"")
+		require.Equal(t, calls(legacy), calls(migrate))
+	})
+
+	t.Run("a linked .env stays", func(ctx context.Context, t *testctx.T) {
+		legacy := base(defaults).WithExec([]string{"sh", "-c", "mv .env defaults.env && ln -s defaults.env .env"})
+		migrate := legacy.With(compatDaggerExec("workspace", "migrate", "--auto-apply"))
+		stderr, err := migrate.Stderr(ctx)
+		require.NoError(t, err)
+		require.Contains(t, stderr, "some .env variables did not migrate, so .env stays")
+		link, err := migrate.WithExec([]string{"readlink", ".env"}).Stdout(ctx)
+		require.NoError(t, err)
+		require.Equal(t, "defaults.env\n", link)
+		config, err := migrate.File("dagger.toml").Contents(ctx)
+		require.NoError(t, err)
+		require.NotContains(t, config, "bonjour")
+	})
+
+	t.Run("a generated Go client uses the migrated defaults", func(ctx context.Context, t *testctx.T) {
+		migrated := base(defaults).With(compatDaggerExec("workspace", "migrate", "--auto-apply"))
+		config, err := migrated.File("dagger.toml").Contents(ctx)
+		require.NoError(t, err)
+		ctr := migrated.
+			WithNewFile("dagger.toml", config+strings.Replace(clientSettingsGoScope, `["./shop"]`, `["./greeter", "./helper"]`, 1)).
+			WithNewFile("app/go.mod", "module app\n\ngo 1.23\n").
+			WithNewFile("app/main.go", "package main\n\nfunc main() {}\n").
+			WithExec([]string{"dagger", "generate", "-y"})
+		_, err = ctr.WithExec([]string{"sh", "-c", "grep -rlE 'bonjour|monde|hey-you' app; test $? -eq 1"}).Sync(ctx)
+		require.NoError(t, err, "generated code must hold no migrated value")
+		out, err := ctr.
+			With(goCache(c)).
+			WithNewFile("app/main.go", `package main
+
+import (
+	"context"
+	"fmt"
+
+	"app/internal/dagger/clients/greeter"
+	"app/internal/dagger/clients/helper"
+)
+
+func main() {
+	ctx := context.Background()
+	greet, err := greeter.New().Greet(ctx)
+	if err != nil {
+		panic(err)
+	}
+	shout, err := helper.New().Shout(ctx)
+	if err != nil {
+		panic(err)
+	}
+	fmt.Println(greet, shout)
+}
+`).
+			WithWorkdir("/work/app").
+			WithExec([]string{"dagger", "api", "with-session", "go", "run", "."}).
+			Stdout(ctx)
+		require.NoError(t, err)
+		require.Equal(t, "bonjour, monde hey-you!\n", out)
+	})
+}
