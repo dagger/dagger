@@ -4,6 +4,8 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+
+	"github.com/dagger/dagger/engine"
 )
 
 // TestSessionCmdWorkspaceFlag verifies that phase 1 exposes workspace selection
@@ -113,4 +115,31 @@ func TestSessionClientParamsRejectConflictingWorkspaceModuleFlags(t *testing.T) 
 
 	_, err := sessionClientParams("secret")
 	require.ErrorContains(t, err, "mutually exclusive")
+}
+
+func TestSessionExtraModules(t *testing.T) {
+	old := sessionExtraModules
+	t.Cleanup(func() { sessionExtraModules = old })
+	cmd := sessionCmd()
+	require.NoError(t, cmd.ParseFlags([]string{
+		"--extra-module", `{"ref":"./foo,bar","name":"foo"}`,
+		"--extra-module", `{"ref":"./baz","main":true}`,
+	}))
+	params, err := sessionClientParams("secret")
+	require.NoError(t, err)
+	require.Equal(t, []engine.ExtraModule{
+		{Ref: "./foo,bar", Name: "foo"},
+		{Ref: "./baz", Main: true},
+	}, params.ExtraModules)
+	require.False(t, params.LoadWorkspaceModules)
+}
+
+func TestSessionRejectsInvalidExtraModules(t *testing.T) {
+	old := sessionExtraModules
+	t.Cleanup(func() { sessionExtraModules = old })
+	for _, raw := range []string{`{`, `{}`, `{"name":"foo"}`, `{"ref":"foo","main":true,"entrypoint":false}`} {
+		sessionExtraModules = []string{raw}
+		_, err := sessionClientParams("secret")
+		require.ErrorContains(t, err, "--extra-module")
+	}
 }

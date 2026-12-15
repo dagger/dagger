@@ -14,6 +14,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/spf13/cobra"
 
+	"github.com/dagger/dagger/engine"
 	"github.com/dagger/dagger/engine/client"
 	enginetel "github.com/dagger/dagger/engine/telemetry"
 )
@@ -21,6 +22,7 @@ import (
 var (
 	sessionLabels               = enginetel.NewLabelFlag()
 	sessionVersion              string
+	sessionExtraModules         []string
 	sessionLoadWorkspaceModules bool
 	sessionSkipWorkspaceModules bool
 	sessionWorkspace            string
@@ -50,6 +52,7 @@ func newSessionCmd(hidden bool) *cobra.Command {
 			progressDefaultKey: "plain",
 		},
 	}
+	cmd.Flags().StringArrayVar(&sessionExtraModules, "extra-module", nil, "load a module for this client (one JSON object per flag)")
 	cmd.Flags().StringVar(&sessionVersion, "version", "", "")
 	// This is not used by kept for backward compatibility.
 	// We don't want SDKs failing because this flag is not defined.
@@ -156,6 +159,16 @@ func sessionClientParams(secretToken string) (client.Params, error) {
 	}
 	if sessionWorkspace != "" {
 		params.Workspace = &sessionWorkspace
+	}
+	for _, raw := range sessionExtraModules {
+		var module engine.ExtraModule
+		if err := json.Unmarshal([]byte(raw), &module); err != nil {
+			return client.Params{}, fmt.Errorf("invalid --extra-module: %w", err)
+		}
+		if module.Ref == "" {
+			return client.Params{}, fmt.Errorf("--extra-module requires a module ref")
+		}
+		params.ExtraModules = append(params.ExtraModules, module)
 	}
 	if err := applyWorkspaceClientParams(&params); err != nil {
 		return client.Params{}, err
