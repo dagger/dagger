@@ -170,13 +170,15 @@ func TestServerHalfClose(t *testing.T) {
 	_, err = conn.Write([]byte("reply"))
 	require.NoError(t, err)
 	require.NoError(t, conn.CloseWrite())
+	// No out-of-band acknowledgment. Close must deliver the last write.
+	require.NoError(t, conn.Close())
 	select {
 	case reply := <-got:
 		require.Equal(t, "reply", reply)
 	case <-time.After(5 * time.Second):
 		t.Fatal("missing reply after half-close")
 	}
-	// Forward waits for gRPC to finish before it closes the connection.
+	// Both halves are closed. The engine has acknowledged the reply.
 	select {
 	case <-conn.stream.Context().Done():
 	case <-time.After(5 * time.Second):
@@ -235,4 +237,24 @@ func TestCloseInterruptsWrite(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("Close did not unblock Write")
 	}
+}
+
+func TestCloseAfterHalfCloseHonorsDeadline(t *testing.T) {
+	client := testClient(t, func(_ string, stream streams.Socket_ConnectServer) error {
+		if err := connected(stream); err != nil {
+			return err
+		}
+		if err := stream.Send(&streams.ConnectionData{CloseWrite: true}); err != nil {
+			return err
+		}
+		<-stream.Context().Done()
+		return stream.Context().Err()
+	})
+	conn, err := dial(t.Context(), client, "stalled")
+	require.NoError(t, err)
+	_, err = io.ReadAll(conn)
+	require.NoError(t, err)
+	require.NoError(t, conn.CloseWrite())
+	require.NoError(t, conn.SetWriteDeadline(time.Now().Add(100*time.Millisecond)))
+	require.ErrorIs(t, conn.Close(), os.ErrDeadlineExceeded)
 }

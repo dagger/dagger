@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"time"
 
 	"dagger.io/dagger/core"
 	"dagger.io/dagger/engineconn/streams"
@@ -97,6 +98,17 @@ func (l *listener) Connect(stream streams.Socket_ConnectServer) error {
 	// Close woke any blocked Write. Flush its last accepted chunk before the
 	// handler returns and gRPC closes the stream.
 	_ = c.CloseWrite()
-	<-c.sendDone
-	return nil
+	// Send uses the parent RPC context. If the peer stops reading, only
+	// returning from this handler can release the blocked sender.
+	timer := time.NewTimer(closeTimeout)
+	defer timer.Stop()
+	select {
+	case <-c.sendDone:
+		return nil
+	case <-stream.Context().Done():
+		return stream.Context().Err()
+	case <-c.writeDeadline.wait():
+	case <-timer.C:
+	}
+	return status.Error(codes.DeadlineExceeded, "socket: timed out flushing accepted connection")
 }
