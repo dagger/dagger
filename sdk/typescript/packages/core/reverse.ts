@@ -116,7 +116,7 @@ async function open(session: Session, service: grpc.ServiceDefinition) {
     const server = new grpc.Server()
     server.addService(service, {
       Connect(call: Call) {
-        const key = call.metadata.get("dagger-socket-listener-id")[0]
+        const key = call.metadata.get("dagger-object-id")[0]
         const handler = typeof key === "string" && handlers.get(key)
         if (!handler) {
           call.emit("error", {

@@ -121,7 +121,7 @@ func (s *sessionStreams) RegisterSocketListener(ctx context.Context, id string, 
 }
 
 func (s *reverseServer) Connect(stream streams.Socket_ConnectServer) error {
-	ids := metadata.ValueFromIncomingContext(stream.Context(), streams.ListenerIDMetaKey)
+	ids := metadata.ValueFromIncomingContext(stream.Context(), streams.ObjectIDMetaKey)
 	if len(ids) == 1 {
 		if h, ok := s.handlers.Load(ids[0]); ok {
 			return h.(streams.SocketServer).Connect(stream)

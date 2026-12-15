@@ -67,10 +67,10 @@ container -> engine ---------------------> SDK
                         upgraded connection
 ```
 
-A client dials with the socket ID in `dagger-socket-id`. For the reverse
+A client dials with the socket ID in `dagger-object-id`. For the reverse
 call, the engine looks up the active registration. The CLI selects the SDK
 process by `dagger-socket-server`. The SDK selects the listener by
-`dagger-socket-listener-id`. Inside an exec the engine owns
+`dagger-object-id`. Inside an exec the engine owns
 the session port and calls the SDK directly. Existing host services stay
 on the session attachables.
 

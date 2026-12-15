@@ -88,9 +88,9 @@ func (s *socketServer) Listen(stream streams.SocketListener_ListenServer) error 
 
 func (s *socketServer) Connect(stream streams.Socket_ConnectServer) (rerr error) {
 	ctx := stream.Context()
-	ids := metadata.ValueFromIncomingContext(ctx, streams.SocketIDMetaKey)
+	ids := metadata.ValueFromIncomingContext(ctx, streams.ObjectIDMetaKey)
 	if len(ids) != 1 || ids[0] == "" {
-		return status.Errorf(codes.InvalidArgument, "expected one %s header", streams.SocketIDMetaKey)
+		return status.Errorf(codes.InvalidArgument, "expected one %s header", streams.ObjectIDMetaKey)
 	}
 	client, err := s.srv.executableClientFromContext(ctx)
 	if err != nil {

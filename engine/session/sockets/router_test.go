@@ -70,9 +70,9 @@ func TestReverseRouting(t *testing.T) {
 	var created atomic.Int32
 	nodeID := regexp.MustCompile(`node\(id:\s*"([^"]+)"`)
 	mux.HandleFunc("/query", func(w http.ResponseWriter, r *http.Request) {
-		require.Empty(t, r.Header.Get(streams.SocketIDMetaKey))
+		require.Empty(t, r.Header.Get(streams.ObjectIDMetaKey))
 		w.Header().Set("Content-Type", "application/json")
-		require.Empty(t, r.Header.Get(streams.ListenerIDMetaKey))
+
 		var body struct{ Query string }
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
