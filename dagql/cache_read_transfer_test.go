@@ -309,6 +309,62 @@ func TestAnEntryMergedWithItsReadsIsUnchangedAtTheNextMerge(t *testing.T) {
 	require.Equal(t, 1, again.Rows.Unchanged, "the same record at the same stamp teaches nothing again")
 }
 
+// An entry whose expired value is replaced in place keeps none of the read
+// records of the value it replaces: they answered a call at another commit
+// with that value, and the entry holds another one. It has those of the calls
+// that made or returned the new value, which a merge brings and a call that
+// runs again records.
+func TestAnEntryReplacedInPlaceKeepsNoReadsOfTheValueItReplaced(t *testing.T) {
+	t.Parallel()
+	// expired is an entry with the records of a call that made it and of a call
+	// that returned it, released and expired, so that nothing uses it.
+	expired := func(t *testing.T) *readTransferTest {
+		h := newReadTransferTest(t)
+		h.index(true, "old")
+		h.index(false, "old, of a call that returned it")
+		require.NoError(t, h.a.ReleaseSession(h.ctx, "test-session"))
+		mergeTestExpire(h.a, h.target())
+		return h
+	}
+	t.Run("a merge replaces it", func(t *testing.T) {
+		t.Parallel()
+		sender := newReadTransferTest(t)
+		sender.index(true, "new")
+		bundle := exportTestBundle(t, sender.ctx, sender.a, sender.value)
+
+		h := expired(t)
+		reply, err := h.a.MergeValues(h.ctx, cloudCacheID, bundle)
+		require.NoError(t, err)
+		require.Equal(t, 1, reply.Rows.Replaced)
+		require.Len(t, h.find(h.a, "new"), 1, "the records the merge brings")
+		require.Empty(t, h.find(h.a, "old"))
+		require.Empty(t, h.find(h.a, "old, of a call that returned it"))
+		h.a.egraphMu.RLock()
+		defer h.a.egraphMu.RUnlock()
+		require.Empty(t, h.a.readIndexErrorsLocked())
+	})
+	t.Run("a call that runs again replaces it", func(t *testing.T) {
+		t.Parallel()
+		h := expired(t)
+		// The call runs again in a session of its own, as the entry's recipe is
+		// asked for after its value expired.
+		value := &transferTestValue{Text: "run again"}
+		frame := &ResultCall{Kind: ResultCallKindField, Field: "reader", Type: NewResultCallType(value.Type()), FollowsFromInputs: true}
+		again, err := h.a.GetOrInitCall(h.ctx, "session-b", h.srv, &CallRequest{ResultCall: frame, IsPersistable: true}, func(context.Context) (AnyResult, error) {
+			return NewResultForCall(value, frame)
+		})
+		require.NoError(t, err)
+		require.Equal(t, h.target().id, again.cacheSharedResult().id, "the entry is replaced in place")
+		require.Empty(t, h.find(h.a, "old"))
+		require.Empty(t, h.find(h.a, "old, of a call that returned it"))
+		h.index(true, "new")
+		require.Len(t, h.find(h.a, "new"), 1)
+		h.a.egraphMu.RLock()
+		defer h.a.egraphMu.RUnlock()
+		require.Empty(t, h.a.readIndexErrorsLocked())
+	})
+}
+
 // An engine merges only the bundles of its own version: a bundle that is the
 // version before, which has no reads, is refused.
 func TestAVersionOfAnotherBundleIsRefused(t *testing.T) {
