@@ -221,6 +221,12 @@ type decodedRead struct {
 	plan            *ReadPlan
 	ret             ReadReturn
 	nonRev, answers [][]string
+	// steps and retRaw are the plan's steps and the return as they were sent,
+	// which the Cloud keeps as they are (kept).
+	steps, retRaw json.RawMessage
+	// kept is the record as the Cloud keeps it, made when the merge's cache is
+	// the Cloud's.
+	kept *preparedKeptRead
 }
 
 // decodeTransferredRead makes the plan and the return of a record again, as a
@@ -239,7 +245,7 @@ func (c *Cache) decodeTransferredRead(read TransferredRead, plans map[digest.Dig
 		}
 		plans[read.Plan] = plan
 	}
-	out := &decodedRead{base: read.Base, plan: plan, nonRev: read.NonRev, answers: read.Answers}
+	out := &decodedRead{base: read.Base, plan: plan, nonRev: read.NonRev, answers: read.Answers, steps: read.Steps, retRaw: read.Return}
 	if len(read.Return) > 0 {
 		ret, err := decodeReadReturn(read.Return, plan)
 		if err != nil {
@@ -270,17 +276,19 @@ func (c *Cache) decodeTransferredRead(read TransferredRead, plans map[digest.Dig
 // call its record. A record that can't be made, or has an entry no
 // merge will land, is left out with a log: what a function read is a
 // cache of what it does, and one record is no reason to refuse a bundle.
-// Only an engine merges reads.
+// An engine takes the records of the calls too. The Cloud takes only those of
+// the entries, and keeps them as they were sent (decodedRead.kept).
 func (c *Cache) prepareMergedReads(bundle ValueBundle, calls []mergedCall) map[uint64][]*decodedRead {
-	if c.blobBacked {
-		return nil
-	}
 	var (
 		plans   = map[digest.Digest]*ReadPlan{}
+		packed  map[digest.Digest][]byte
 		reads   map[uint64][]*decodedRead
 		refused int
 		cause   error
 	)
+	if c.blobBacked {
+		packed = map[digest.Digest][]byte{}
+	}
 	refuse := func(err error) {
 		if refused == 0 {
 			cause = err
@@ -291,6 +299,9 @@ func (c *Cache) prepareMergedReads(bundle ValueBundle, calls []mergedCall) map[u
 		value := &bundle.Values[i]
 		for _, read := range value.Reads {
 			decoded, err := c.decodeTransferredRead(read, plans)
+			if err == nil && c.blobBacked {
+				decoded.kept, err = prepareKeptRead(decoded, packed)
+			}
 			if err != nil {
 				refuse(err)
 				continue
@@ -302,7 +313,9 @@ func (c *Cache) prepareMergedReads(bundle ValueBundle, calls []mergedCall) map[u
 		}
 	}
 	for i, call := range bundle.Calls {
-		if call.Reads == nil || i >= len(calls) {
+		// The Cloud keeps what a call that returned an entry read from the
+		// spans of its engines (keptCall.reads), not from a bundle.
+		if c.blobBacked || call.Reads == nil || i >= len(calls) {
 			continue
 		}
 		decoded, err := c.decodeTransferredRead(*call.Reads, plans)

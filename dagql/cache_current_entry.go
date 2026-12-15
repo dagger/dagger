@@ -136,6 +136,7 @@ func (c *Cache) replaceResultValueInPlaceLocked(ctx context.Context, cur, fresh 
 	// answer a call at another commit with it, and the entry is another value
 	// now: the calls that made or returned the new one record their own.
 	c.removeReadTermsOfResultLocked(cur.id)
+	c.replaceKeptReadsLocked(cur)
 	// The stored parts, like the offers, belonged to the old value, and so
 	// did its normalized record and its place in a list's items
 	// (cache_list_items.go).

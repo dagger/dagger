@@ -128,6 +128,10 @@ type persistRead struct {
 	terms     []persistTermRead
 	classes   []persistClassRead
 	readTerms []persistReadTermRead
+	// keptPlans are, on the Cloud, the plans its kept records read by, by
+	// digest, as of the save's last hold (captureKeptReadPlansLocked). An
+	// engine has none.
+	keptPlans []*internedReadPlan
 	// again holds the reads made after the walk, in the order made, and
 	// rereading says that reads go there.
 	again struct {
@@ -142,6 +146,7 @@ type persistRead struct {
 	deps      []persistdb.MirrorResultDep
 	classRows []persistdb.MirrorResultOutputEqClass
 	calls     []persistdb.MirrorResultCall
+	reads     []persistdb.MirrorResultRead
 	taught    []persistdb.MirrorResultTaught
 	inputs    []persistdb.MirrorTermInput
 	inputIDs  []eqClassID
@@ -349,6 +354,27 @@ func (c *Cache) readEntryLocked(rd *persistRead, id sharedResultID, res *sharedR
 	next.calls = callsPrint.value(seed)
 	rd.calls = calls
 
+	// The records kept for the calls that made the entry, and for each call
+	// that returned it (cache_kept_reads.go), by their keys: a record is
+	// fixed once it is kept, so its key stands for its row.
+	reads := rd.reads[:0]
+	var readsPrint rowsPrint
+	addRead := func(request string, r *keptRead) {
+		row := persistdb.MirrorResultRead{ResultID: int64(id), CallRequest: request, ReadKey: r.key.String(), PlanDigest: r.plan.digest.String(), Reads: r.record}
+		readsPrint.add(rowPrint(seed, keptReadRow{ResultID: row.ResultID, CallRequest: row.CallRequest, ReadKey: row.ReadKey, PlanDigest: row.PlanDigest}))
+		reads = append(reads, row)
+	}
+	for _, r := range c.keptReads[id] {
+		addRead("", r)
+	}
+	for request, call := range res.keptCallsLocked() {
+		for _, r := range call.reads {
+			addRead(request.String(), r)
+		}
+	}
+	next.reads = readsPrint.value(seed)
+	rd.reads = reads
+
 	taught := rd.taught[:0]
 	var taughtPrint rowsPrint
 	if tc := res.taughtContent; tc != nil {
@@ -436,6 +462,9 @@ func (c *Cache) readEntryLocked(rd *persistRead, id sharedResultID, res *sharedR
 	if !held || next.calls != prev.calls {
 		writes |= persistWriteCalls
 	}
+	if !held || next.reads != prev.reads {
+		writes |= persistWriteReads
+	}
 	if !held || next.taught != prev.taught {
 		writes |= persistWriteTaught
 	}
@@ -458,6 +487,9 @@ func (c *Cache) readEntryLocked(rd *persistRead, id sharedResultID, res *sharedR
 		}
 		if writes&persistWriteCalls != 0 {
 			result.calls = slices.Clone(calls)
+		}
+		if writes&persistWriteReads != 0 {
+			result.reads = slices.Clone(reads)
 		}
 		if writes&persistWriteTaught != 0 {
 			result.taught = slices.Clone(taught)
@@ -778,6 +810,7 @@ func (c *Cache) readStore() (rd *persistRead, walk persistWalk, nextResultID sha
 	if walk.last, err = c.readNotedLocked(rd, notes, nil); err != nil {
 		return fail(err)
 	}
+	c.captureKeptReadPlansLocked(rd)
 	// Every entry the save keeps was installed under egraphMu, so its number
 	// is below this, whatever a merge reserves meanwhile (takeResultIDs). A
 	// write applies its stamps before it lets go of egraphMu
@@ -792,6 +825,7 @@ func (c *Cache) readStore() (rd *persistRead, walk persistWalk, nextResultID sha
 		if err := c.walkStoreLocked(full, nil); err != nil {
 			return fail(err)
 		}
+		c.captureKeptReadPlansLocked(full)
 	}
 	c.persistNotes.reading = false
 	if rd.prints != nil {
@@ -823,7 +857,7 @@ func newPersistPrints() *persistPrints {
 // persistEntryPrint is an entry's fingerprints but its record's, with its
 // results row's taken without its last use.
 type persistEntryPrint struct {
-	Row, RecordInputs, Deps, Classes, Calls, Taught, Edge uint64
+	Row, RecordInputs, Deps, Classes, Calls, Reads, Taught, Edge uint64
 }
 
 // noteEntry keeps an entry read's fingerprints without its last use, which a
@@ -837,6 +871,7 @@ func (p *persistPrints) noteEntry(seed maphash.Seed, e *persistEntryRead, row pe
 		Deps:         e.next.deps,
 		Classes:      e.next.classes,
 		Calls:        e.next.calls,
+		Reads:        e.next.reads,
 		Taught:       e.next.taught,
 		Edge:         e.next.edge,
 	}
