@@ -315,7 +315,16 @@ func (c *Client) ListenHostToContainer(
 
 	conns := map[string]net.Conn{}
 	connsL := &sync.Mutex{}
-	sendL := &sync.Mutex{}
+	var sendL sync.Mutex
+	closing := false
+	send := func(req *h2c.ListenRequest) error {
+		sendL.Lock()
+		defer sendL.Unlock()
+		if closing {
+			return nil
+		}
+		return listener.Send(req)
+	}
 
 	wg := new(sync.WaitGroup)
 	wg.Add(2)
@@ -376,12 +385,7 @@ func (c *Client) ListenHostToContainer(
 				conn, err = c.Dialer.DialContext(ctx, proto, upstream)
 				if err != nil {
 					slog.WarnContext(ctx, "failed to dial", "proto", proto, "upstream", upstream, "err", err)
-					sendL.Lock()
-					err = listener.Send(&h2c.ListenRequest{
-						ConnId: connID,
-						Close:  true,
-					})
-					sendL.Unlock()
+					err = send(&h2c.ListenRequest{ConnId: connID, Close: true})
 					if err != nil {
 						return
 					}
@@ -410,9 +414,7 @@ func (c *Client) ListenHostToContainer(
 						delete(conns, connID)
 						connsL.Unlock()
 
-						sendL.Lock()
-						err := listener.Send(&h2c.ListenRequest{ConnId: connID, Close: true})
-						sendL.Unlock()
+						err := send(&h2c.ListenRequest{ConnId: connID, Close: true})
 						if err != nil {
 							cancel(fmt.Errorf("send tunnel close: %w", err))
 						}
@@ -422,9 +424,7 @@ func (c *Client) ListenHostToContainer(
 					for {
 						n, readErr := conn.Read(data)
 						if n > 0 {
-							sendL.Lock()
-							err := listener.Send(&h2c.ListenRequest{ConnId: connID, Data: data[:n]})
-							sendL.Unlock()
+							err := send(&h2c.ListenRequest{ConnId: connID, Data: data[:n]})
 							if err != nil {
 								cancel(fmt.Errorf("send tunnel data: %w", err))
 								return
@@ -448,11 +448,21 @@ func (c *Client) ListenHostToContainer(
 		}
 	}()
 
-	return listenRes, func() error {
-		cancel(errors.New("listen host to container done"))
+	return listenRes, sync.OnceValue(func() error {
+		// EOF tells the host to close its listener. Its reply ends the
+		// receive loop only after the port is free. Bound the wait in case
+		// either side is blocked writing to an unresponsive peer.
+		timer := time.AfterFunc(time.Second, func() {
+			cancel(errors.New("timed out closing host listener"))
+		})
+		defer timer.Stop()
+		sendL.Lock()
+		closing = true
+		_ = listener.CloseSend()
+		sendL.Unlock()
 		wg.Wait()
 		return nil
-	}, nil
+	}), nil
 }
 
 func (c *Client) GetCredential(ctx context.Context, protocol, host, path string) (*git.CredentialInfo, error) {

@@ -132,7 +132,9 @@ func (t *HostTunnel) Start(ctx context.Context, running *RunningService, _ diges
 		proxies.Go(func(ctx context.Context) error {
 			return backends.serve(ctx, l, ep)
 		})
-		res, closeListener, err := bk.ListenHostToContainer(svcCtx, net.JoinHostPort(bindHost, strconv.Itoa(port)), "tcp", l.Addr().String())
+		// Cleanup closes the stream and waits for the host to release the port.
+		// Canceling it with the proxies would skip that handshake.
+		res, closeListener, err := bk.ListenHostToContainer(context.WithoutCancel(svcCtx), net.JoinHostPort(bindHost, strconv.Itoa(port)), "tcp", l.Addr().String())
 		if err != nil {
 			return fmt.Errorf("endpoint %q: listen on host port %d: %w", ep.Name, port, err)
 		}
