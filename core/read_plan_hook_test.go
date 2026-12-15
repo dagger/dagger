@@ -61,6 +61,46 @@ func TestAReadLiteralIsKeyedByWhatItSays(t *testing.T) {
 	}
 }
 
+// The implicit inputs of a call, which the engine adds to the call's key, are
+// part of the key of the record of its function by name and by what they say,
+// so a call whose implicit input differs has no record of another's, and a call
+// with an input that holds a result has none at all.
+func TestTheImplicitInputsOfACallKeyItsRecord(t *testing.T) {
+	t.Parallel()
+	input := func(name string, value *dagql.ResultCallLiteral) *dagql.ResultCallArg {
+		return &dagql.ResultCallArg{Name: name, Value: value}
+	}
+	key := func(inputs ...*dagql.ResultCallArg) (string, bool) {
+		h, keyable := appendReadImplicitInputs(hashutil.NewHasher(), inputs)
+		return h.DigestAndClose(), keyable
+	}
+	same, ok := key(input("a", readTestString("x")), nil, input("b", readTestInt(1)))
+	require.True(t, ok)
+	again, _ := key(input("a", readTestString("x")), input("b", readTestInt(1)))
+	require.Equal(t, same, again, "an absent input is no input")
+	for name, other := range map[string][]*dagql.ResultCallArg{
+		"no input":         {},
+		"another value":    {input("a", readTestString("y")), input("b", readTestInt(1))},
+		"another name":     {input("c", readTestString("x")), input("b", readTestInt(1))},
+		"another kind":     {input("a", readTestInt(1)), input("b", readTestInt(1))},
+		"another order":    {input("b", readTestInt(1)), input("a", readTestString("x"))},
+		"one input fewer":  {input("a", readTestString("x"))},
+		"one input joined": {input("a", readTestString("x")), input("b", readTestInt(1)), input("c", readTestInt(1))},
+	} {
+		got, ok := key(other...)
+		require.True(t, ok, name)
+		require.NotEqual(t, same, got, name)
+	}
+	for name, unkeyable := range map[string]*dagql.ResultCallArg{
+		"a result":                   input("a", readTestResult()),
+		"a list that holds a result": input("a", readTestList(readTestString("x"), readTestResult())),
+		"no value":                   input("a", nil),
+	} {
+		_, ok := key(unkeyable)
+		require.False(t, ok, name)
+	}
+}
+
 // A call given a result anywhere inside its arguments has no record keyed by
 // that argument, since a record is keyed by the results a call is given as any
 // call is.
