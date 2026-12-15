@@ -21,9 +21,10 @@ func keptReadsTestState(t *testing.T, c *Cache) map[string][]string {
 	c.egraphMu.RLock()
 	defer c.egraphMu.RUnlock()
 	out := map[string][]string{}
+	plans := map[digest.Digest]json.RawMessage{}
 	add := func(label string, reads []*keptRead) {
 		for _, r := range reads {
-			sent, err := r.transferred()
+			sent, err := r.transferred(plans)
 			require.NoError(t, err)
 			raw, err := json.Marshal(sent)
 			require.NoError(t, err)

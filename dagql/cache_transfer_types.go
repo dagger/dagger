@@ -354,9 +354,10 @@ type TransferredCall struct {
 	// Reads are what the call read, if its function's call is one a cache
 	// records the reads of: a call that returned an existing entry is
 	// answered at another commit by that entry, as the call's own entry is by
-	// its own reads. A merge indexes them with the call, so a call that
-	// expired or that the merge doesn't place brings none.
-	Reads *TransferredRead `json:"reads,omitempty"`
+	// its own reads. A function that reads in more than one way has a record
+	// for each. A merge indexes them with the call, so a call that expired or
+	// that the merge doesn't place brings none.
+	Reads []TransferredRead `json:"reads,omitempty"`
 }
 
 // TransferredRead is one call's reads (ReadRecord), as a bundle carries them
