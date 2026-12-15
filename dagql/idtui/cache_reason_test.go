@@ -3,6 +3,7 @@ package idtui
 import (
 	"context"
 	"encoding/json"
+	"io"
 	"strings"
 	"testing"
 	"time"
@@ -10,6 +11,7 @@ import (
 	"github.com/charmbracelet/x/ansi"
 	"github.com/muesli/termenv"
 	"github.com/stretchr/testify/require"
+	"github.com/vito/tuist"
 	"go.opentelemetry.io/otel/attribute"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
@@ -743,40 +745,44 @@ func plainRows(t *testing.T, verbosity int, spans ...sdktrace.ReadOnlySpan) []st
 	return strings.Split(ansi.Strip(strings.TrimSpace(out.String())), "\n")
 }
 
-func TestPlainRowsEndWithTheReasonAndGainNoLines(t *testing.T) {
+// rowSpan is a finished span for a row test: span 1 is the root and the others
+// hang from the span their parent names.
+func rowSpan(id, parent int, name string, attrs ...attribute.KeyValue) sdktrace.ReadOnlySpan {
 	start := time.Unix(100, 0)
-	span := func(id int, parent int, name string, attrs ...attribute.KeyValue) sdktrace.ReadOnlySpan {
-		stub := tracetest.SpanStub{
-			Name: name,
-			SpanContext: trace.NewSpanContext(trace.SpanContextConfig{
-				TraceID: trace.TraceID{1}, SpanID: trace.SpanID{byte(id)},
-			}),
-			StartTime:  start.Add(time.Duration(id) * time.Millisecond),
-			EndTime:    start.Add(time.Second),
-			Attributes: attrs,
-		}
-		if parent != 0 {
-			stub.Parent = trace.NewSpanContext(trace.SpanContextConfig{
-				TraceID: trace.TraceID{1}, SpanID: trace.SpanID{byte(parent)},
-			})
-		}
-		return stub.Snapshot()
+	stub := tracetest.SpanStub{
+		Name: name,
+		SpanContext: trace.NewSpanContext(trace.SpanContextConfig{
+			TraceID: trace.TraceID{1}, SpanID: trace.SpanID{byte(id)},
+		}),
+		StartTime:  start.Add(time.Duration(id) * time.Millisecond),
+		EndTime:    start.Add(time.Second),
+		Attributes: attrs,
 	}
-	// The same trace with the engine's facts on the first call, or without.
-	build := func(withFacts bool) []sdktrace.ReadOnlySpan {
-		facts := executed([]string{"xxh3:a"})
-		if withFacts {
-			facts = append(facts, fresh("0"))
-		}
-		return []sdktrace.ReadOnlySpan{
-			span(1, 0, "root"),
-			span(2, 1, "first call", append([]attribute.KeyValue{attribute.String(telemetry.DagDigestAttr, "xxh3:first")}, facts...)...),
-			span(3, 1, "second call", append([]attribute.KeyValue{attribute.String(telemetry.DagDigestAttr, "xxh3:second")}, executed([]string{"xxh3:a"})...)...),
-		}
+	if parent != 0 {
+		stub.Parent = trace.NewSpanContext(trace.SpanContextConfig{
+			TraceID: trace.TraceID{1}, SpanID: trace.SpanID{byte(parent)},
+		})
 	}
+	return stub.Snapshot()
+}
 
-	without := plainRows(t, dagui.ShowCompletedVerbosity, build(false)...)
-	with := plainRows(t, dagui.ShowCompletedVerbosity, build(true)...)
+// rowTrace is a root with two calls under it, the first with the engine's facts
+// that it ran because its input was new, or without them.
+func rowTrace(withFacts bool) []sdktrace.ReadOnlySpan {
+	facts := executed([]string{"xxh3:a"})
+	if withFacts {
+		facts = append(facts, fresh("0"))
+	}
+	return []sdktrace.ReadOnlySpan{
+		rowSpan(1, 0, "root"),
+		rowSpan(2, 1, "first call", append([]attribute.KeyValue{attribute.String(telemetry.DagDigestAttr, "xxh3:first")}, facts...)...),
+		rowSpan(3, 1, "second call", append([]attribute.KeyValue{attribute.String(telemetry.DagDigestAttr, "xxh3:second")}, executed([]string{"xxh3:a"})...)...),
+	}
+}
+
+func TestPlainRowsEndWithTheReasonAndGainNoLines(t *testing.T) {
+	without := plainRows(t, dagui.ShowCompletedVerbosity, rowTrace(false)...)
+	with := plainRows(t, dagui.ShowCompletedVerbosity, rowTrace(true)...)
 	require.Len(t, with, len(without), "a reason adds no row:\n%s", strings.Join(with, "\n"))
 
 	var reasons []string
@@ -793,7 +799,48 @@ func TestPlainRowsEndWithTheReasonAndGainNoLines(t *testing.T) {
 	}
 
 	// Below the level completed rows show at, the line is not printed.
-	for _, row := range plainRows(t, dagui.HideCompletedVerbosity, build(true)...) {
+	for _, row := range plainRows(t, dagui.HideCompletedVerbosity, rowTrace(true)...) {
+		require.NotContains(t, row, "ran:")
+	}
+}
+
+// prettyRows renders the spans through the pretty frontend, wide enough that no
+// row wraps, and returns the lines of the frame.
+func prettyRows(t *testing.T, verbosity int, spans ...sdktrace.ReadOnlySpan) []string {
+	t.Helper()
+	db := dagui.NewDB()
+	require.NoError(t, db.ExportSpans(context.Background(), spans))
+	rootID := prettyTestSpanID(1)
+	db.SetPrimarySpan(rootID)
+
+	fe := newWithTerminal(io.Discard, db, tuist.NewHeadlessTerminal(300, 30))
+	fe.FrontendOpts.Verbosity = verbosity
+	fe.FrontendOpts.GCThreshold = time.Hour
+	fe.FrontendOpts.SpanExpanded = map[dagui.SpanID]bool{rootID: true}
+	fe.recalculateViewLocked()
+	return strings.Split(ansi.Strip(strings.Join(fe.tui.Frame(), "\n")), "\n")
+}
+
+func TestPrettyRowsEndWithTheReasonAndGainNoLines(t *testing.T) {
+	without := prettyRows(t, dagui.ShowCompletedVerbosity, rowTrace(false)...)
+	with := prettyRows(t, dagui.ShowCompletedVerbosity, rowTrace(true)...)
+	require.Len(t, with, len(without), "a reason adds no row:\n%s", strings.Join(with, "\n"))
+
+	var reasons []string
+	for _, row := range with {
+		if strings.Contains(row, "ran:") {
+			reasons = append(reasons, row)
+		}
+	}
+	require.Len(t, reasons, 1, "only the call that has a reason prints one:\n%s", strings.Join(with, "\n"))
+	require.Contains(t, reasons[0], "first call")
+	require.True(t, strings.HasSuffix(strings.TrimRight(reasons[0], " "), " "+Diamond+" ran: an input was new to the cache"), reasons[0])
+	for _, row := range without {
+		require.NotContains(t, row, "ran:")
+	}
+
+	// Below the level completed rows show at, the line is not printed.
+	for _, row := range prettyRows(t, dagui.HideCompletedVerbosity, rowTrace(true)...) {
 		require.NotContains(t, row, "ran:")
 	}
 }
