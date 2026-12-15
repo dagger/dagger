@@ -2,7 +2,6 @@ package daggercmd
 
 import (
 	"bufio"
-	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -21,95 +20,100 @@ import (
 	"github.com/dagger/dagger/engine/client"
 	"github.com/dagger/dagger/engine/session/hostkey"
 	"github.com/dagger/dagger/engine/session/hostshare"
+	"github.com/dagger/dagger/engine/slog"
 )
 
 // Prototype of host sharing: see hack/designs/host-share.md.
 
-// hostFlag is --host: the ID of the shared host that the command runs on.
-var hostFlag string
-
-// selectedHost returns the ID of the shared host that the command runs on,
-// or "" when the command runs on its own host.
-func selectedHost() (string, error) {
-	id := strings.TrimSpace(hostFlag)
-	if id != "" && !hostkey.IsID(id) {
-		return "", fmt.Errorf("--host: %q is not the ID of a shared host (see 'dagger host share')", id)
-	}
-	return id, nil
-}
-
-// applyHostClientParams makes the session run on the selected host.
+// A provider serves its own resources, even if it also has outgoing routes.
 func applyHostClientParams(params *client.Params) error {
-	id, err := selectedHost()
+	if params.OnGuestCall != nil {
+		return nil
+	}
+	cfg, err := loadHostConfig()
 	if err != nil {
 		return err
 	}
-	params.SharedHost = id
-	if id != "" {
-		// The holder of the shared host sees the command of each guest.
-		params.Command = "dagger " + strings.Join(os.Args[1:], " ")
+	if cfg.target == "" {
+		// Also restrict shares opened through the SDK.
+		params.HostAccess = cfg.access
+	} else {
+		params.SharedHost = cfg.target
+		params.SharedHostParts = cfg.parts
+		// Command arguments can contain secrets. Do not send them to a provider.
+		params.Command = "dagger"
 	}
 	return nil
 }
 
 var hostCmd = &cobra.Command{
 	Use:   "host",
-	Short: "Give other clients of the engine access to this host",
-	Long: `Give other clients of the same engine access to this host.
-
-'dagger host share' lends this host (its files, secrets, credentials,
-network and user config file) and prints its host ID. A command that
-runs with --host ID runs on that host.
-
-The host ID does not change. It is the hash of a host key in the user's state
-directory. The engine asks each client to prove its host ID with the key.`,
-	Args: cobra.NoArgs,
+	Short: "Manage access to host resources",
+	Args:  cobra.NoArgs,
 }
 
-var (
-	hostShareOnly []string
-	hostShareYes  bool
-)
+var hostIDCmd = &cobra.Command{
+	Use:   "id",
+	Short: "Print this host's ID without connecting to an engine",
+	Args:  cobra.NoArgs,
+	RunE: func(cmd *cobra.Command, _ []string) error {
+		key := client.LoadHostKey(slog.Default())
+		if key == nil {
+			return errors.New("cannot load this host's key")
+		}
+		_, err := fmt.Fprintln(cmd.OutOrStdout(), key.ID())
+		return err
+	},
+}
+
+var hostShareOnly []string
 
 var hostShareCmd = &cobra.Command{
 	Use:   "share",
-	Short: "Give other clients of the engine access to this host",
-	Long: `Give other clients of the same engine access to this host.
+	Short: "Share selected resources with other hosts on this engine",
+	Long: `Share resources until this command stops. Both hosts must use the same engine.
+Use 'dagger host id' on each host to get its ID.
 
-The command prints the host ID. A command that runs with --host ID is a guest: it uses this host for its files, secrets, credentials, sockets, network
-tunnels, and it uses the user config file of this host. A guest
-keeps its own terminal.
+In the provider's config.toml, allow a consumer to use 1Password:
 
-With --only, the share lends only the given parts of this host. A guest uses
-its own host for the other parts.
+  [[share]]
+  with = "<consumer host ID>"
+  allow = ["op"]
 
-The command asks you before a new guest host uses this host. With --yes, it
-approves every guest host. The command then prints one line for each session
-of a guest, and one line for each thing that a guest host uses: the time, the
-guest host, the part of this host, and the detail.
+In the consumer's config.toml, select the provider for 1Password:
 
-A guest command does not need its own client to continue. When its client
-disconnects, its session continues, and 'dagger host attach' shows it
-again.
+  [[route]]
+  match = "op"
+  to = "<provider host ID>"
 
-The share lasts until this command stops (Ctrl-C).`,
+Start 'dagger host share' on the provider. Run commands as usual on the
+consumer. Other requests, including user configuration, stay local.
+
+For interactive approval, use --only instead of a share rule.`,
 	Example: `  dagger host share
-  dagger host share --only op,docker --yes`,
+  dagger host share --only op,docker`,
 	Args: cobra.NoArgs,
 	Annotations: map[string]string{
 		// The share is long-lived, and what it prints must stay on the screen.
 		progressDefaultKey: "plain",
 	},
 	RunE: func(cmd *cobra.Command, _ []string) error {
-		if !hostShareYes && !stdinIsTTY {
-			return errors.New("this command asks you to approve each guest host, and it has no terminal. To approve every guest host, use --yes")
-		}
-		id, err := selectedHost()
+		cfg, err := loadHostConfig()
 		if err != nil {
 			return err
 		}
-		if id != "" {
-			return fmt.Errorf("this command runs on shared host %s: it cannot share it again", id)
+		only := cfg.offered()
+		if cmd.Flags().Changed("only") {
+			if len(cfg.access) != 0 {
+				return errors.New("--only cannot override configured [[share]] rules")
+			}
+			if !stdinIsTTY {
+				return errors.New("--only needs a terminal for approval. Configure [[share]] for unattended use")
+			}
+			only = hostShareOnly
+		}
+		if len(only) == 0 {
+			return errors.New("configure [[share]] or select resources with --only (see dagger host share --help)")
 		}
 
 		// The command's own output streams reach the screen when the command
@@ -117,23 +121,18 @@ The share lasts until this command stops (Ctrl-C).`,
 		// directly, as `dagger api session` does. The plain progress default
 		// keeps the two from mixing.
 		share := &holderConsole{
-			out:        os.Stdout,
-			in:         bufio.NewReader(os.Stdin),
-			approveAll: hostShareYes,
-			hosts:      map[string]*guestHost{},
+			out:    os.Stdout,
+			in:     bufio.NewReader(os.Stdin),
+			access: cfg.access,
+			hosts:  map[string]*guestHost{},
 		}
 		params := client.Params{
 			SkipWorkspaceModules: true,
+			HostAccess:           cfg.access,
 			OnGuestCall:          share.onGuestCall,
 			OnGuestSession:       share.onGuestSession,
 		}
 		return withEngine(cmd.Context(), params, func(ctx context.Context, engineClient *client.Client) error {
-			// Without --only the variable is null, and the share lends
-			// every part.
-			var only any
-			if cmd.Flags().Changed("only") {
-				only = hostShareOnly
-			}
 			var res struct{ ShareHost string }
 			// The progress of this request is noise in the activity log.
 			if err := engineClient.Dagger().Do(engine.ContextWithTelemetrySuppression(ctx), &dagger.Request{
@@ -144,23 +143,13 @@ The share lasts until this command stops (Ctrl-C).`,
 			}
 
 			out := share.out
-			lent := engine.HostParts
-			if only != nil {
-				lent = hostShareOnly
-			}
-			fmt.Fprintf(out, "Remote access to this host is ON, as host %s.\n", res.ShareHost)
-			fmt.Fprintf(out, "A client of this engine with the ID can use: %s, and your user config file.\n", strings.Join(lent, ", "))
-			if only != nil {
-				fmt.Fprintln(out, "It uses its own host for the rest.")
-			}
-			if hostShareYes {
-				fmt.Fprintln(out, "Every client host with the ID has access (--yes).")
+			fmt.Fprintf(out, "Host %s shares %s.\n", res.ShareHost, strings.Join(only, ", "))
+			if len(cfg.access) == 0 {
+				fmt.Fprintln(out, "You must approve each host before it can use these resources.")
 			} else {
-				fmt.Fprintln(out, "The command asks you before a new client host has access.")
+				fmt.Fprintln(out, "Only hosts in [[share]] can use the resources you allowed.")
 			}
-			fmt.Fprintf(out, "\n  Run a command on it:  dagger --host %s <command>\n\n", res.ShareHost)
-			fmt.Fprintln(out, "Press Ctrl-C to stop the access.")
-			fmt.Fprintln(out)
+			fmt.Fprintln(out, "Press Ctrl-C to stop sharing.")
 
 			return waitSessionLost(ctx, engineClient)
 		})
@@ -183,8 +172,8 @@ const (
 // one time, and it prints what the guest hosts use. Every line has the same
 // columns: time, guest host, part of the holder's host, detail.
 type holderConsole struct {
-	in         *bufio.Reader
-	approveAll bool
+	in     *bufio.Reader
+	access engine.HostAccess
 
 	// mu serializes the approvals.
 	mu    sync.Mutex
@@ -220,16 +209,20 @@ func (s *holderConsole) log(host, part, detail string) {
 func (s *holderConsole) onGuestCall(_ context.Context, call engine.GuestCall) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	hostID := cmp.Or(call.HostID, call.Host)
+	hostID := call.HostID
+	if !hostkey.IsID(hostID) {
+		return errors.New("guest has no valid host ID")
+	}
+	// The client's session service enforces configured grants on every call.
 	host := s.hosts[hostID]
 	if host == nil {
-		host = &guestHost{allowed: s.approveAll || s.ask(call), used: map[string]bool{}}
+		host = &guestHost{allowed: s.access != nil || s.ask(call), used: map[string]bool{}}
 		s.hosts[hostID] = host
 		decision := "refused"
 		if host.allowed {
 			decision = "approved"
 		}
-		s.log(call.Host, "access", decision)
+		s.log(call.Host, "access", decision+" "+hostID)
 	}
 	if !host.allowed {
 		return fmt.Errorf("the holder of the shared host did not approve host %q", call.Host)
@@ -247,7 +240,7 @@ func (s *holderConsole) onGuestCall(_ context.Context, call engine.GuestCall) er
 func (s *holderConsole) ask(call engine.GuestCall) bool {
 	s.outMu.Lock()
 	s.asking = true
-	fmt.Fprintf(s.out, "\nHost %q asks for access to this host. Its command: %s\nAllow host %q? [y/N] ", call.Host, call.Command, call.Host)
+	fmt.Fprintf(s.out, "\nHost %q asks for access to this host. Its command: %s\nAllow host %s? [y/N] ", call.Host, call.Command, call.HostID)
 	s.outMu.Unlock()
 
 	answer, _ := s.in.ReadString('\n')
@@ -336,8 +329,7 @@ var hostAttachList bool
 var hostAttachCmd = &cobra.Command{
 	Use:   "attach [SESSION]",
 	Short: "Show the progress of a detached session on a shared host",
-	Long: `Show the progress of a session that this host started on the shared
-host of --host.
+	Long: `Show the progress of a session that this host started with its configured provider.
 
 A session on a shared host continues when its client disconnects: it is
 then detached. The engine knows which host started each session, so this
@@ -351,12 +343,12 @@ only one session.`,
 		showFinalProgressKey: "true",
 	},
 	RunE: func(cmd *cobra.Command, args []string) error {
-		id, err := selectedHost()
+		cfg, err := loadHostConfig()
 		if err != nil {
 			return err
 		}
-		if id == "" {
-			return errors.New("select a shared host: dagger --host ID host attach")
+		if cfg.target == "" {
+			return errors.New("configure a [[route]] to the shared host first")
 		}
 		params := client.Params{SkipWorkspaceModules: true}
 		// The engine sends this client the events of the other sessions of
@@ -409,7 +401,7 @@ func pickGuestSession(sessions []guestSessionInfo, args []string) (guestSessionI
 		case 1:
 			return sessions[0], nil
 		default:
-			return guestSessionInfo{}, errors.New("there is more than one session: give a SESSION (see dagger --host ID host attach --list)")
+			return guestSessionInfo{}, errors.New("there is more than one session: give a SESSION (see dagger host attach --list)")
 		}
 	}
 	var matches []guestSessionInfo
@@ -420,7 +412,7 @@ func pickGuestSession(sessions []guestSessionInfo, args []string) (guestSessionI
 	}
 	switch len(matches) {
 	case 0:
-		return guestSessionInfo{}, fmt.Errorf("no session starts with %q (see dagger --host ID host attach --list)", args[0])
+		return guestSessionInfo{}, fmt.Errorf("no session starts with %q (see dagger host attach --list)", args[0])
 	case 1:
 		return matches[0], nil
 	default:
@@ -503,13 +495,13 @@ func showGuestSession(ctx context.Context, engineClient *client.Client, target g
 func init() {
 	hostShareCmd.Flags().StringSliceVar(&hostShareOnly, "only", nil,
 		"Lend only these parts of the host: "+strings.Join(engine.HostParts, ", ")+", or a secret provider (op, vault)")
-	hostShareCmd.Flags().BoolVar(&hostShareYes, "yes", false, "Approve every guest host without a question")
 	hostAttachCmd.Flags().BoolVarP(&hostAttachList, "list", "l", false, "List the sessions that this host started on the shared host")
 
 	setCommandCapabilities(hostShareCmd, mayCallEngine, mayRenderPipeline)
 	setCommandCapabilities(hostAttachCmd, mayCallEngine, mayRenderPipeline)
 
 	hostCmd.AddCommand(
+		hostIDCmd,
 		hostShareCmd,
 		hostAttachCmd,
 	)

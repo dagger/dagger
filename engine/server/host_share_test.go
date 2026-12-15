@@ -15,7 +15,7 @@ import (
 // The classification of a host call decides which host serves it, and what
 // the holder logs.
 func TestDescribeHostCall(t *testing.T) {
-	const userConfig = "/home/holder/.config/dagger/config.toml"
+	const userConfig = "/home/guest/.config/dagger/config.toml"
 	read := func(opts engine.LocalImportOpts) context.Context {
 		return opts.AppendToOutgoingContext(t.Context())
 	}
@@ -37,7 +37,7 @@ func TestDescribeHostCall(t *testing.T) {
 			want:   hostCall{part: engine.HostPartFiles},
 		},
 		{
-			name: "the holder's user config file", ctx: read(engine.LocalImportOpts{Path: userConfig, ReadSingleFileOnly: true}),
+			name: "the guest's user config file", ctx: read(engine.LocalImportOpts{Path: userConfig, ReadSingleFileOnly: true}),
 			method: "/moby.filesync.v1.FileSync/DiffCopy",
 			want:   hostCall{part: engine.HostPartConfig, detail: "read " + userConfig},
 		},
@@ -97,25 +97,61 @@ func TestDescribeHostCall(t *testing.T) {
 	}
 }
 
-func TestHostShareLends(t *testing.T) {
-	whole := &hostShare{}
-	partial := &hostShare{parts: map[string]bool{"op": true, engine.HostPartDocker: true}}
-	none := &hostShare{parts: map[string]bool{}}
-	for _, tc := range []struct {
-		part, provider       string
-		whole, partial, none bool
-	}{
-		{engine.HostPartFiles, "", true, false, false},
-		{engine.HostPartDocker, "", true, true, false},
-		{engine.HostPartSecrets, "op", true, true, false},
-		{engine.HostPartSecrets, "env", true, false, false},
-		// Every share lends the holder's user config file.
-		{engine.HostPartConfig, "", true, true, true},
-		// No share lends what has no part.
-		{"", "", false, false, false},
-	} {
-		require.Equal(t, tc.whole, whole.lends(tc.part, tc.provider), "whole: %s %s", tc.part, tc.provider)
-		require.Equal(t, tc.partial, partial.lends(tc.part, tc.provider), "partial: %s %s", tc.part, tc.provider)
-		require.Equal(t, tc.none, none.lends(tc.part, tc.provider), "none: %s %s", tc.part, tc.provider)
+func TestHostShareRoute(t *testing.T) {
+	const guest = "X2FP7MZOX4FBVXKHD63OCCV6EE"
+	const other = "AAAAAAAAAAAAAAAAAAAAAAAAAA"
+	const holder = "BBBBBBBBBBBBBBBBBBBBBBBBBB"
+	sc := &hostShare{
+		id:    holder,
+		parts: engine.HostResources{"secrets", "files", "docker"},
+		holderMD: &engine.ClientMetadata{
+			ClientStableID: holder, UserConfigPath: "/holder/config.toml",
+			HostAccess: engine.HostAccess{guest: {"op", "files"}, other: {"secrets"}},
+		},
 	}
+	for _, tc := range []struct {
+		host  string
+		parts engine.HostResources
+		ok    bool
+	}{
+		{guest, engine.HostResources{"op"}, true},
+		{guest, engine.HostResources{"files", "op"}, true},
+		{guest, engine.HostResources{"env"}, false},
+		{guest, engine.HostResources{"op", "docker"}, false},
+		{guest, engine.HostResources{"secrets"}, false},
+		{guest, engine.HostResources{"config"}, false},
+		{guest, engine.HostResources{"unknown"}, false},
+		{guest, nil, false},
+		{other, engine.HostResources{"env"}, true},
+		{other, engine.HostResources{"files"}, false},
+		{holder, engine.HostResources{"files"}, false},
+		{"unproved name", engine.HostResources{"files"}, false},
+	} {
+		err := sc.checkRoute(tc.host, tc.parts)
+		require.Equal(t, tc.ok, err == nil, "%s %v: %v", tc.host, tc.parts, err)
+	}
+
+	// The consumer requests only op. The provider also grants files. This
+	// must not switch the filesystem, its cache identity or the config.
+	srv := &Server{hostShares: map[string]*hostShare{holder: sc}}
+	md := &engine.ClientMetadata{ClientStableID: guest, SharedHost: holder, SharedHostParts: engine.HostResources{"op"}, UserConfigPath: "/guest/config.toml"}
+	id, err := srv.applyHostShare(md)
+	require.NoError(t, err)
+	require.Equal(t, guest, id)
+	require.Equal(t, guest, md.ClientStableID)
+	require.Equal(t, "/guest/config.toml", md.UserConfigPath)
+	md.SharedHostParts = engine.HostResources{"files"}
+	id, err = srv.applyHostShare(md)
+	require.NoError(t, err)
+	require.Equal(t, guest, id)
+	require.Equal(t, holder, md.ClientStableID)
+	require.Equal(t, "/guest/config.toml", md.UserConfigPath)
+	require.False(t, md.SharedHostParts.Allows(engine.HostPartConfig, ""))
+
+	// A narrow offer cannot satisfy a request for all secret providers.
+	sc.parts = engine.HostResources{"op"}
+	sc.holderMD.HostAccess = nil
+	require.NoError(t, sc.checkRoute(guest, engine.HostResources{"op"}))
+	require.Error(t, sc.checkRoute(guest, engine.HostResources{"secrets"}))
+	require.Error(t, sc.checkRoute(guest, engine.HostResources{"vault"}))
 }

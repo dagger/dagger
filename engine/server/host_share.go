@@ -12,6 +12,7 @@ import (
 	"github.com/dagger/dagger/core"
 	"github.com/dagger/dagger/engine"
 	"github.com/dagger/dagger/engine/archive"
+	"github.com/dagger/dagger/engine/client/secretprovider"
 	"github.com/dagger/dagger/engine/engineutil"
 	"github.com/dagger/dagger/engine/session/hostkey"
 	"github.com/dagger/dagger/engine/session/hostshare"
@@ -20,17 +21,10 @@ import (
 
 // Host sharing (prototype): see hack/designs/host-share.md.
 //
-// A holder is a client that shares its host with Query.shareHost: the
-// session attachables, and its user config file. A guest is a client that
-// asks to run on the shared host, with
-// engine.ClientMetadata.SharedHost. A guest's session differs from other
-// sessions in three ways:
-//
-//   - The holder serves the host requests of the session's main client, for
-//     the parts of its host that the share lends (see sharedHost).
-//   - The host-located parts of the main client's metadata are the holder's.
-//   - The session outlives its main client. It ends with a shutdown, or with
-//     the share.
+// The holder offers resources through Query.shareHost. The guest selects
+// which resources to use. Both sides must agree before the session starts.
+// The session can outlive its main client. It ends with shutdown or when
+// the holder stops sharing.
 //
 // The engine sends the events of each guest session to the clients that
 // watch it (hostshare.Watcher): the holder, and the other guest clients
@@ -55,7 +49,7 @@ type hostShare struct {
 	holderMD *engine.ClientMetadata
 	// parts are the parts of the holder's host that the share lends: names
 	// of engine.HostParts and of secret providers. Nil lends every part.
-	parts map[string]bool
+	parts engine.HostResources
 
 	mu     sync.Mutex
 	guests map[string]*guestSession // by session ID
@@ -67,7 +61,9 @@ type hostShare struct {
 
 // guestSession is a session that runs on a shared host.
 type guestSession struct {
-	sess *daggerSession
+	sess           *daggerSession
+	routes         engine.HostResources
+	userConfigPath string
 	// hostID is the stable host ID that the session's client declared. The
 	// session's own metadata can carry the holder's instead.
 	hostID    string
@@ -210,16 +206,30 @@ func (sess *daggerSession) notifyIdle() {
 	}
 }
 
-// lends reports whether the holder serves a part of its host, or the secrets
-// of one provider.
-func (sc *hostShare) lends(part, provider string) bool {
-	switch part {
-	case "":
-		return false
-	case engine.HostPartConfig:
-		return true
+// checkRoute checks the requested route before using any provider metadata.
+// The host ID is still a claim here. sharedHost.route requires proof before
+// it forwards a call. A failed match must never fall back to local resources.
+func (sc *hostShare) checkRoute(id string, parts engine.HostResources) error {
+	if !hostkey.IsID(id) {
+		return errors.New("a host route requires a guest host ID")
 	}
-	return sc.parts == nil || sc.parts[part] || sc.parts[provider]
+	if len(parts) == 0 {
+		return errors.New("a host route must select at least one resource")
+	}
+	for _, name := range parts {
+		part, provider := name, ""
+		if !slices.Contains(engine.HostParts, name) {
+			if !slices.Contains(secretprovider.Schemes(), name) {
+				return fmt.Errorf("unknown host resource %q", name)
+			}
+			part, provider = engine.HostPartSecrets, name
+		}
+		if (sc.parts != nil && !sc.parts.Allows(part, provider)) ||
+			(sc.holderMD.HostAccess != nil && !sc.holderMD.HostAccess[id].Allows(part, provider)) {
+			return fmt.Errorf("host %s does not share %q with host %s", sc.id, name, id)
+		}
+	}
+	return nil
 }
 
 // guestOf returns the share that the session runs on, or nil.
@@ -271,14 +281,9 @@ func (srv *Server) ShareHost(ctx context.Context, only []string) (string, error)
 		id:       holderMD.ClientStableID,
 		holder:   record,
 		holderMD: holderMD,
+		parts:    slices.Clone(only),
 		guests:   map[string]*guestSession{},
 		events:   make(chan *hostshare.GuestSessionEvent, guestSessionEventBuffer),
-	}
-	if only != nil {
-		sc.parts = make(map[string]bool, len(only))
-		for _, part := range only {
-			sc.parts[part] = true
-		}
 	}
 
 	srv.hostSharesMu.Lock()
@@ -336,10 +341,10 @@ func (srv *Server) applyHostShare(md *engine.ClientMetadata) (guestHostID string
 	}
 
 	guestHostID = md.ClientStableID
-	// The holder's user config file. Every share lends it
-	// (engine.HostPartConfig).
-	md.UserConfigPath = sc.holderMD.UserConfigPath
-	if sc.lends(engine.HostPartFiles, "") {
+	if err := sc.checkRoute(guestHostID, md.SharedHostParts); err != nil {
+		return "", err
+	}
+	if md.SharedHostParts.Allows(engine.HostPartFiles, "") {
 		// The stable ID keys what the engine keeps of a host's files.
 		md.ClientStableID = sc.holderMD.ClientStableID
 		// The engine refreshes Cloud credentials through the client's host.
@@ -347,12 +352,8 @@ func (srv *Server) applyHostShare(md *engine.ClientMetadata) (guestHostID string
 		md.CredentialsPath = ""
 		md.CloudTelemetryPublisher = ""
 	}
-	if sc.lends(engine.HostPartNetwork, "") {
+	if md.SharedHostParts.Allows(engine.HostPartNetwork, "") {
 		md.SSHAuthSocketPath = sc.holderMD.SSHAuthSocketPath
-	}
-	if sc.lends(engine.HostPartSecrets, "") {
-		// The LLM configuration names secrets of the host that serves them.
-		md.LLMConfig = sc.holderMD.LLMConfig.Clone()
 	}
 	return guestHostID, nil
 }
@@ -365,13 +366,20 @@ func (srv *Server) bindGuestSession(sess *daggerSession, md *engine.ClientMetada
 	if err != nil {
 		return nil, err
 	}
+	// The holder could have restarted with different permissions since
+	// applyHostShare. Check the share that will serve this session.
+	if err := sc.checkRoute(guestHostID, md.SharedHostParts); err != nil {
+		return nil, err
+	}
 	// The holder prints what the guest declares about itself.
 	guest := &guestSession{
-		sess:      sess,
-		hostID:    archive.SanitizeTitle(guestHostID),
-		hostname:  archive.SanitizeTitle(md.ClientHostname),
-		command:   archive.SanitizeTitle(md.Command),
-		startedAt: time.Now(),
+		sess:           sess,
+		routes:         slices.Clone(md.SharedHostParts),
+		userConfigPath: md.UserConfigPath,
+		hostID:         guestHostID,
+		hostname:       archive.SanitizeTitle(md.ClientHostname),
+		command:        archive.SanitizeTitle(md.Command),
+		startedAt:      time.Now(),
 	}
 	host, err := newSharedHost(sess, sc, guest)
 	if err != nil {

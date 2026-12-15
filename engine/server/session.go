@@ -2735,6 +2735,8 @@ func nestedClientMetadataForRequest(h http.Header, nestedClientMetadata *engine.
 	clientMetadata.UserConfigPath = userConfigPath
 	// Only a session's main client can ask for a shared host.
 	clientMetadata.SharedHost = ""
+	clientMetadata.SharedHostParts = nil
+	clientMetadata.HostAccess = nil
 	clientMetadata.LLMConfig = llmConfig
 	return &clientMetadata
 }
@@ -3049,6 +3051,9 @@ func (srv *Server) serveSessionAttachables(w http.ResponseWriter, r *http.Reques
 	}
 	resp.Header.Set("Connection", "Upgrade")
 	resp.Header.Set("Upgrade", "h2c")
+	if sc := record.daggerSession.guestOf(); sc != nil && record.clientID == record.daggerSession.mainClientCallerID {
+		resp.Header.Set(engine.HostRouteHeader, sc.id)
+	}
 	if err := resp.Write(conn); err != nil {
 		return fmt.Errorf("failed to write response: %w", err)
 	}

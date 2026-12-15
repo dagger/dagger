@@ -18,7 +18,7 @@ import (
 )
 
 // sharedHost is the host of a guest session's main client. The holder serves
-// the parts that the share lends. The guest's own client serves the rest, and
+// resources the guest selected. The guest's own client serves the rest, and
 // in every share its terminal, its prompts and its standard streams. conn
 // sends each call to one of the two.
 type sharedHost struct {
@@ -67,7 +67,7 @@ func (h *sharedHost) Conn() *grpc.ClientConn { return h.conn }
 
 func (h *sharedHost) Supports(method string) bool {
 	var caller engineutil.SessionCaller
-	if h.sc.lends(describeHostCall(context.Background(), method, nil, "").part, "") {
+	if h.self.routes.Allows(describeHostCall(context.Background(), method, nil, "").part, "") {
 		caller, _ = h.sc.holderCaller()
 	} else {
 		caller, _ = h.sess.attachables.Lookup(h.sess.mainClientCallerID)
@@ -79,12 +79,12 @@ func (h *sharedHost) Supports(method string) bool {
 // client. A call for the holder carries the description of the guest, which
 // the holder uses to approve the guest and to log the call.
 func (h *sharedHost) route(ctx context.Context, method string, req any) (context.Context, engineutil.SessionCaller, error) {
-	call := describeHostCall(ctx, method, req, h.sc.holderMD.UserConfigPath)
-	if !h.sc.lends(call.part, call.provider) {
+	call := describeHostCall(ctx, method, req, h.self.userConfigPath)
+	if !h.self.routes.Allows(call.part, call.provider) {
 		caller, err := h.guestCaller(ctx)
 		if err != nil {
 			return nil, nil, status.Errorf(codes.Unavailable,
-				"%s: shared host %s does not lend this part, and the client of this session is not connected",
+				"%s: this request is local to the guest of %s, but its client is not connected",
 				strings.TrimPrefix(method, "/"), h.sc.id)
 		}
 		return ctx, caller, nil
@@ -98,7 +98,7 @@ func (h *sharedHost) route(ctx context.Context, method string, req any) (context
 		return nil, nil, err
 	}
 	guest := h.guest
-	guest.Part, guest.Detail = call.part, archive.SanitizeTitle(call.detail)
+	guest.Part, guest.Provider, guest.Detail = call.part, call.provider, archive.SanitizeTitle(call.detail)
 	return guest.AppendToOutgoingContext(ctx), caller, nil
 }
 
@@ -127,7 +127,7 @@ type hostCall struct {
 }
 
 // describeHostCall classifies a call to a client's host services. req is nil
-// for a stream. userConfigPath is the holder's user config file.
+// for a stream. userConfigPath is the guest's user config file.
 //
 // A service that the function does not name stays with the calling client.
 func describeHostCall(ctx context.Context, method string, req any, userConfigPath string) hostCall {

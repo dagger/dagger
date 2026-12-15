@@ -17436,13 +17436,11 @@ class Query(Root):
     async def share_host(self, *, only: list[str] | None = None) -> str:
         """Share the calling client's host with other clients of this engine.
 
-        The host of a client is its machine: files, secrets, sockets, network
-        tunnels, credentials, and its user-level configuration. The engine
-        returns the calling client's host ID, which the client proves with its
-        host key. A client that connects with this ID runs on the shared host,
-        as a guest: the calling client serves the host requests of the guest.
-        The share ends when the calling client's session ends. Only a
-        session's main client may share its host, and only one time.
+        The engine returns the provider's host ID. The provider controls
+        which resources each guest can use. The guest selects which requests
+        to send to this provider. The guest keeps its own user configuration
+        and terminal. Only the main client can share once per session. The
+        share ends with the session.
 
         .. caution::
             Experimental: Host sharing APIs are likely to change.

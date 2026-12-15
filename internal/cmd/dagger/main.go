@@ -488,7 +488,6 @@ var engineFlagUsage = fmt.Sprintf(
 func installMayCallEngineFlags(flags *pflag.FlagSet) {
 	engineFlags := pflag.NewFlagSet(string(mayCallEngine), pflag.ContinueOnError)
 	engineFlags.StringVar(&engineFlag, "engine", "", engineFlagUsage)
-	engineFlags.StringVar(&hostFlag, "host", "", "Run on the shared host with this ID (see 'dagger host share')")
 	engineFlags.BoolVar(&cloudFlag, "cloud", false, "")
 	_ = engineFlags.MarkDeprecated("cloud", "use --engine=cloud instead")
 	engineFlags.Lookup("cloud").Hidden = true

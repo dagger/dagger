@@ -172,9 +172,11 @@ type Params struct {
 	// file, read by the engine for user-level workspace overrides.
 	UserConfigPath string
 
-	// SharedHost is the ID of a shared host that this client asks to run
-	// on. See engine.ClientMetadata.SharedHost.
-	SharedHost string
+	// SharedHost and SharedHostParts select a provider for these resources.
+	SharedHost      string
+	SharedHostParts engine.HostResources
+	// HostAccess limits the resources this client shares per guest host ID.
+	HostAccess engine.HostAccess
 
 	// Command is the command line that this client runs, for listings of the
 	// guest sessions of a shared host.
@@ -182,8 +184,8 @@ type Params struct {
 
 	// OnGuestCall approves and records each call that the engine makes on
 	// this host for a guest of the host share that this client holds
-	// (Query.shareHost). An error refuses the call. Without it, the
-	// client serves every guest.
+	// (Query.shareHost). An error refuses the call. Without this callback
+	// or explicit HostAccess the client refuses guest requests.
 	OnGuestCall func(context.Context, engine.GuestCall) error
 
 	// OnGuestSession receives the events of guest sessions: of every guest
@@ -795,9 +797,13 @@ func (c *Client) startSession(ctx context.Context) (rerr error) {
 		}
 	}()
 
+	headers := c.AppendHTTPRequestHeaders(http.Header{})
+	if c.SharedHost != "" {
+		headers.Set(engine.HostRouteHeader, c.SharedHost)
+	}
 	c.sessionSrv, err = ConnectSessionAttachables(ctx,
 		sessionConn,
-		c.AppendHTTPRequestHeaders(http.Header{}),
+		headers,
 		attachables...,
 	)
 	if err != nil {
@@ -920,6 +926,7 @@ func (c *Client) startE2ESession(ctx context.Context, callerSessionConn *grpc.Cl
 // other cleanup; Close stops them after the engine acknowledges shutdown.
 func (c *Client) runSessionAttachables() {
 	c.sessionSrv.OnGuestCall = c.Params.OnGuestCall
+	c.sessionSrv.hostAccess = c.Params.HostAccess
 	c.eg.Go(func() error {
 		ctx, cancel, err := c.withClientCloseCancel(c.internalCtx)
 		if err != nil {
@@ -1031,6 +1038,12 @@ func ConnectSessionAttachables(
 		return nil, fmt.Errorf("unexpected status %d: %s", resp.StatusCode, string(respBody))
 	}
 
+	// Older engines can silently ignore the route in client metadata.
+	// Do not start a local session when a provider was requested.
+	if want := headers.Get(engine.HostRouteHeader); want != "" && resp.Header.Get(engine.HostRouteHeader) != want {
+		return nil, fmt.Errorf("engine did not confirm the route to host %s", want)
+	}
+
 	// We tell the server that we have fully read the response and will now switch to serving gRPC
 	// by sending a single byte ack. This prevents the server from starting to send gRPC client
 	// traffic while we are still reading the previous HTTP response.
@@ -1089,7 +1102,8 @@ type SessionAttachablesServer struct {
 	// this client holds. An error refuses the call.
 	OnGuestCall func(context.Context, engine.GuestCall) error
 
-	health *healthCheckObserver
+	hostAccess engine.HostAccess
+	health     *healthCheckObserver
 }
 
 // checkGuestCall runs before every call to the server.
@@ -1098,7 +1112,17 @@ func (s *SessionAttachablesServer) checkGuestCall(ctx context.Context) error {
 	if err != nil {
 		return status.Error(codes.InvalidArgument, err.Error())
 	}
-	if !ok || s.OnGuestCall == nil {
+	if !ok {
+		return nil
+	}
+	// A raw shareHost call cannot grant access on its own. Enforce the
+	// provider's local grant on every request, including after approval.
+	if s.hostAccess != nil || s.OnGuestCall == nil {
+		if !s.hostAccess[call.HostID].Allows(call.Part, call.Provider) {
+			return status.Errorf(codes.PermissionDenied, "host %s has no access to %s", call.HostID, call.Part)
+		}
+	}
+	if s.OnGuestCall == nil {
 		return nil
 	}
 	if err := s.OnGuestCall(ctx, call); err != nil {
@@ -2364,6 +2388,8 @@ func (c *Client) clientMetadata() engine.ClientMetadata {
 		md.UserConfigPath = c.UserConfigPath
 	}
 	md.SharedHost = c.SharedHost
+	md.SharedHostParts = c.SharedHostParts
+	md.HostAccess = c.HostAccess
 	md.Command = c.Command
 	if !c.LLMConfig.IsEmpty() {
 		md.LLMConfig = c.LLMConfig

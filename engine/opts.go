@@ -21,6 +21,9 @@ import (
 const (
 	EngineVersionMetaKey = "X-Dagger-Engine"
 
+	// HostRouteHeader confirms the provider bound to a guest session.
+	HostRouteHeader = "X-Dagger-Host-Route"
+
 	ClientMetadataMetaKey = "X-Dagger-Client-Metadata"
 	// ChildClientMetadataMetaKey carries the client metadata of a Dagger client
 	// that another client serves to its own child processes, as `dagger api
@@ -246,12 +249,14 @@ type ClientMetadata struct {
 	// no user-level config is consulted.
 	UserConfigPath string `json:"user_config_path,omitempty"`
 
-	// SharedHost is the ID of a shared host (Query.shareHost) that this
-	// client asks to run on, as a guest. The holder of the host then serves
-	// its user config file and the parts of its host that it lends (files,
-	// secrets, sockets, tunnels, credentials). This client serves the rest.
-	// Only a session's main client may set it.
-	SharedHost string `json:"shared_host,omitempty"`
+	// SharedHost is the provider selected by the main client. Only requests
+	// for SharedHostParts go there. The engine rejects an unavailable part.
+	SharedHost      string        `json:"shared_host,omitempty"`
+	SharedHostParts HostResources `json:"shared_host_parts,omitempty"`
+
+	// HostAccess restricts a provider's share to specific guest host IDs.
+	// When absent the provider can approve requests interactively.
+	HostAccess HostAccess `json:"host_access,omitempty"`
 
 	// Command is the command line that this client runs, for listings of the
 	// guest sessions of a shared host. Nothing functional.

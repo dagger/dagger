@@ -2,6 +2,7 @@ package engine
 
 import (
 	"context"
+	"slices"
 
 	"google.golang.org/grpc/metadata"
 )
@@ -15,7 +16,7 @@ const (
 	HostPartGit     = "git"
 	HostPartDocker  = "docker"
 
-	// HostPartConfig is the holder's user config file. Every share lends it.
+	// The consumer always reads its own user configuration.
 	HostPartConfig = "config"
 )
 
@@ -23,6 +24,21 @@ const (
 var HostParts = []string{
 	HostPartFiles, HostPartSecrets, HostPartNetwork, HostPartGit, HostPartDocker,
 }
+
+// HostResources names host services or individual secret providers.
+// An empty list grants nothing. A provider name matches only a secret request.
+type HostResources []string
+
+func (r HostResources) Allows(part, provider string) bool {
+	if part == "" || part == HostPartConfig {
+		return false
+	}
+	return slices.Contains(r, part) ||
+		(part == HostPartSecrets && provider != "" && slices.Contains(r, provider))
+}
+
+// HostAccess maps a proved host ID to the resources it may use.
+type HostAccess map[string]HostResources
 
 // GuestCall describes a call that a guest (a client that runs on a shared
 // host) makes on the host of the holder (the client that shares). The
@@ -39,8 +55,9 @@ type GuestCall struct {
 	// Part is the part of the holder's host that the call uses. Detail says
 	// what the call does there ("read /src/app"). It is empty for a lookup
 	// that is not worth a log line.
-	Part   string `json:"part"`
-	Detail string `json:"detail,omitempty"`
+	Part     string `json:"part"`
+	Provider string `json:"provider,omitempty"`
+	Detail   string `json:"detail,omitempty"`
 }
 
 const guestCallMetaKey = "X-Dagger-Guest-Call"

@@ -28,6 +28,9 @@ import (
 	commonv1 "go.opentelemetry.io/proto/otlp/common/v1"
 	logsv1 "go.opentelemetry.io/proto/otlp/logs/v1"
 	"golang.org/x/sync/errgroup"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/encoding/protojson"
 )
 
@@ -688,6 +691,40 @@ func TestConnectSessionAttachablesStopsWhenContextIsCanceled(t *testing.T) {
 			require.ErrorIs(t, err, context.Canceled)
 		})
 	}
+}
+
+func TestHostRouteRequiresEngineConfirmation(t *testing.T) {
+	addr := listen(t, func(conn net.Conn) {
+		if _, err := http.ReadRequest(bufio.NewReader(conn)); err != nil {
+			return
+		}
+		// An older engine accepts a session but ignores the host route.
+		io.WriteString(conn, "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: h2c\r\n\r\n")
+	})
+	headers := http.Header{}
+	headers.Set(engine.HostRouteHeader, "X2FP7MZOX4FBVXKHD63OCCV6EE")
+	_, err := ConnectSessionAttachables(t.Context(), dial(t, addr), headers)
+	require.ErrorContains(t, err, "did not confirm the route")
+}
+
+func TestHostAccessPerCall(t *testing.T) {
+	const guest = "X2FP7MZOX4FBVXKHD63OCCV6EE"
+	srv := &SessionAttachablesServer{}
+	call := engine.GuestCall{HostID: guest, Host: "runner", Part: engine.HostPartSecrets, Provider: "op"}
+	check := func() codes.Code {
+		md, _ := metadata.FromOutgoingContext(call.AppendToOutgoingContext(t.Context()))
+		return status.Code(srv.checkGuestCall(metadata.NewIncomingContext(t.Context(), md)))
+	}
+	require.NoError(t, srv.checkGuestCall(t.Context()))
+	require.Equal(t, codes.PermissionDenied, check())
+	srv.hostAccess = engine.HostAccess{guest: {"op"}}
+	require.Equal(t, codes.OK, check())
+	srv.OnGuestCall = func(context.Context, engine.GuestCall) error { return nil }
+	call.Provider = "env"
+	require.Equal(t, codes.PermissionDenied, check())
+	call.Provider = "op"
+	call.HostID = "AAAAAAAAAAAAAAAAAAAAAAAAAA"
+	require.Equal(t, codes.PermissionDenied, check())
 }
 
 func TestConnectSessionAttachablesConnOutlivesHandshake(t *testing.T) {
