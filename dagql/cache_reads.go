@@ -506,6 +506,7 @@ func (c *Cache) indexReadTermLocked(rec ReadRecord, target *sharedResult, now in
 			if term := r.terms[id]; term != nil && term.targetID == target.id && term.slot == slot && slices.Equal(term.inputEqIDs, inputs) && term.nonRev == nonRev {
 				if rec.OwnCall && !term.ownCall {
 					term.ownCall = true
+					target.transferRevision++
 					c.noteSavedReadTermLocked(term.id)
 				}
 				return term, nil
@@ -569,6 +570,12 @@ func (c *Cache) indexReadTermLocked(rec ReadRecord, target *sharedResult, now in
 	r.termsByResult.Insert(target.id, term.id)
 	r.termsBySlot.Insert(slot, term.id)
 	r.bytes += readTermBytes(term)
+	if term.ownCall {
+		// A bundle carries the reads of the calls that made an entry with it
+		// (TransferredValue.Reads): a recipient that knows the entry at an
+		// earlier revision is sent them.
+		target.transferRevision++
+	}
 	c.noteSavedReadTermLocked(term.id)
 	return term, nil
 }
@@ -611,6 +618,9 @@ func (c *Cache) removeReadTermLocked(term *ReadTerm) {
 		r.inputEqClassToTerms.Remove(in, term.id)
 	}
 	delete(r.terms, term.id)
+	if target := c.resultsByID[term.targetID]; target != nil && term.ownCall {
+		target.transferRevision++
+	}
 	c.noteSavedReadTermLocked(term.id)
 	r.bytes -= readTermBytes(term)
 	for _, in := range term.inputEqIDs {

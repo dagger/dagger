@@ -495,15 +495,22 @@ func (a *readRecipesAttach) literal(lit *ResultCallLiteral) error {
 // which must have the digest the row is saved under, and refer to no result
 // by its number.
 func (c *Cache) decodeReadPlan(row persistdb.MirrorReadPlan) (*ReadPlan, error) {
+	return c.decodeReadPlanJSON(row.Digest, row.PlanJSON)
+}
+
+// decodeReadPlanJSON makes the plan of steps in the form a plan is saved in
+// (encodeReadPlan), which must have the digest planDigest. A plan a bundle
+// carries is made the same way.
+func (c *Cache) decodeReadPlanJSON(planDigest string, raw []byte) (*ReadPlan, error) {
 	var steps []ReadStep
-	if err := json.Unmarshal(row.PlanJSON, &steps); err != nil {
+	if err := json.Unmarshal(raw, &steps); err != nil {
 		return nil, fmt.Errorf("its steps can't be read: %w", err)
 	}
 	plan, err := NewReadPlan(steps, c.readRefDigest)
 	if err != nil {
 		return nil, err
 	}
-	if plan.Digest.String() != row.Digest {
+	if plan.Digest.String() != planDigest {
 		return nil, fmt.Errorf("its steps have digest %s", plan.Digest)
 	}
 	return plan, nil
