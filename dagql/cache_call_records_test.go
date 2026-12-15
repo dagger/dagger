@@ -405,6 +405,9 @@ type receiverCallTest struct {
 	receiver AnyResult
 	// receiverNumber is the Cloud's number for A.
 	receiverNumber uint64
+	// reads is what cache-b's span of its call reports of what it read
+	// (RemoteHolding.Reads), if anything.
+	reads string
 }
 
 func newReceiverCallTest(t *testing.T) *receiverCallTest {
@@ -678,7 +681,9 @@ func (test *receiverCallTest) attachCallOnB(t *testing.T, stored bool, expiresAt
 		_, err = cloud.MergeValues(test.ctx, "cache-b", exportTestBundle(t, bctx, b, inner, receiverB))
 		require.NoError(t, err)
 		bTest := &callRecordTest{ctx: bctx, producer: b, frame: callB, inner: inner, cloud: cloud}
-		_, err = cloud.AttachRemoteHolding(test.ctx, HolderKey{Cache: "cache-b", Number: uint64(inner.cacheSharedResult().id)}, bTest.span(t, true, expiresAtUnix))
+		span := bTest.span(t, true, expiresAtUnix)
+		span.Reads = test.reads
+		_, err = cloud.AttachRemoteHolding(test.ctx, HolderKey{Cache: "cache-b", Number: uint64(inner.cacheSharedResult().id)}, span)
 		require.NoError(t, err)
 		return requestB, encodedB
 	}
@@ -692,7 +697,7 @@ func (test *receiverCallTest) attachCallOnB(t *testing.T, stored bool, expiresAt
 		RemoteHolding{Recipe: receiverB, Field: "receiver", ContentDigest: digest.FromString("receiver content")})
 	require.NoError(t, err)
 	_, err = cloud.AttachRemoteHolding(test.ctx, HolderKey{Cache: "cache-b", Number: 2},
-		RemoteHolding{Recipe: inner, Request: requestB, Field: "outer", Call: encodedB, Term: &RemoteTerm{Self: selfB}, ExpiresAtUnix: expiresAtUnix})
+		RemoteHolding{Recipe: inner, Request: requestB, Field: "outer", Call: encodedB, Term: &RemoteTerm{Self: selfB}, ExpiresAtUnix: expiresAtUnix, Reads: test.reads})
 	require.NoError(t, err)
 	return requestB, encodedB
 }

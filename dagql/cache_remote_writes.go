@@ -67,7 +67,7 @@ func (w *RemoteWrites) AttachPreparedRemoteHolding(ctx context.Context, key Hold
 	if prepared.err != nil {
 		return RemoteChange{}, prepared.err
 	}
-	return w.c.attachRemoteHoldingLocked(ctx, key, desc, prepared.parts, prepared.kept), nil
+	return w.c.attachRemoteHoldingLocked(ctx, key, desc, prepared.parts, prepared.kept, prepared.read), nil
 }
 
 // UpdateRemoteHolding is Cache.UpdateRemoteHolding, in the hold.
