@@ -33,8 +33,9 @@ func (r renderer) renderCacheReason(out TermOutput, span *dagui.Span) {
 
 // cacheReason is the one-line reason a call ran, from the facts its own span
 // recorded about its cache lookup: "ran: argument `ws` was new to the cache".
-// It reads no other call's facts and walks nothing, so a row that carries no
-// reason costs next to nothing and prints nothing.
+// It walks nothing: a row that carries no reason costs next to nothing and
+// prints nothing, and naming a call that made an input costs one lookup by that
+// input's digest (producerCause).
 //
 // The engine records these facts on the span of a call that ran. They are
 // string attributes ("true", or a decimal index), though a trace read back
@@ -68,7 +69,7 @@ func cacheReason(db *dagui.DB, span *dagui.Span) string {
 	if raw, ok := attrs.Get(telemetryattrs.CacheStructuralInputsAttr); ok {
 		structural = attrTokens(raw)
 	}
-	return "ran: " + describeNewInputs(db, call, indices, structural)
+	return "ran: " + describeNewInputs(db, span, call, indices, structural)
 }
 
 // ownCacheReason is why a cached result that matched the call went unused,
@@ -115,61 +116,126 @@ func newInputIndices(attrs dagui.SpanAttributes) []int {
 	return slices.Compact(indices)
 }
 
-// newInput is one input of a call that was new to the cache, named by where the
-// call received it.
-type newInput struct {
+// inputPlace is a place where a call received inputs that were new to the cache:
+// its receiver, its module, an implicit input or an argument. A place can hold
+// several of them (the elements of a list), and one input can fill several
+// places (a value passed as the receiver and as an argument).
+type inputPlace struct {
 	receiver bool
 	module   bool
-	// argument is the name of the argument, or of the implicit input, that
-	// carried it.
-	argument string
 	implicit bool
-	// digest is the input's structural digest, which finds the call that
-	// returned it.
-	digest string
+	// name is the name of the argument, or of the implicit input.
+	name string
+	// digests are the new inputs the place holds, once each, in the order they
+	// were recorded.
+	digests []string
 }
 
-// describeNewInputs says which inputs were new. It matches each recorded
+func (p *inputPlace) key() string {
+	switch {
+	case p.receiver:
+		return "receiver"
+	case p.module:
+		return "module"
+	case p.implicit:
+		return "implicit:" + p.name
+	}
+	return "argument:" + p.name
+}
+
+// rerunCause is a call that runs again whenever it is asked, and how often.
+type rerunCause struct {
+	call string
+	runs string
+}
+
+// describeNewInputs says which inputs were new, and when a call that runs
+// again whenever it is asked made one, which. It matches each recorded
 // structural-input digest against the digests the call's own payload holds, so
 // it never depends on where an input falls in the list. An input no part of
 // the payload matches is counted and left unnamed, never guessed at.
-func describeNewInputs(db *dagui.DB, call *callpbv1.Call, indices []int, structural []string) string {
-	var inputs []newInput
+//
+// Each place is named once, whatever the number of inputs it holds. A place is
+// credited to a call that runs again only when every input it holds came from
+// that same call.
+func describeNewInputs(db *dagui.DB, consumer *dagui.Span, call *callpbv1.Call, indices []int, structural []string) string {
+	var places []*inputPlace
+	byKey := map[string]*inputPlace{}
 	unnamed := 0
 	for _, i := range indices {
-		if i >= len(structural) {
-			unnamed++
-			continue
+		dig := ""
+		if i < len(structural) {
+			dig = structural[i]
 		}
-		matched := matchInput(call, structural[i])
+		matched := matchInput(call, dig)
 		if len(matched) == 0 {
 			unnamed++
 			continue
 		}
-		inputs = append(inputs, matched...)
+		for _, m := range matched {
+			place, ok := byKey[m.key()]
+			if !ok {
+				place = m
+				byKey[m.key()] = place
+				places = append(places, place)
+			}
+			if !slices.Contains(place.digests, dig) {
+				place.digests = append(place.digests, dig)
+			}
+		}
 	}
 
-	var subjects []string
-	var arguments []string
-	var because []string
-	seenBecause := map[string]bool{}
-	for _, in := range inputs {
-		switch {
-		case in.receiver:
-			subjects = append(subjects, receiverPhrase(db, call))
-		case in.module:
-			subjects = append(subjects, "its module")
-		case in.implicit:
-			subjects = append(subjects, "implicit input `"+in.argument+"`")
-		default:
-			arguments = append(arguments, in.argument)
+	subjects, things := inputSubjects(db, call, places, unnamed)
+	verb := "was"
+	if things > 1 {
+		verb = "were"
+	}
+	text := joinAnd(subjects) + " " + verb + " new to the cache"
+
+	// Group the places by the call that made their inputs and runs again, in
+	// the order the first of each appears.
+	var causes []rerunCause
+	fed := map[rerunCause][]*inputPlace{}
+	covered := 0
+	for _, place := range places {
+		cause, ok := placeCause(db, consumer, place)
+		if !ok {
+			continue
 		}
-		if why := producerRerunReason(db, in.digest); why != "" && !seenBecause[why] {
-			seenBecause[why] = true
-			because = append(because, why)
+		if _, seen := fed[cause]; !seen {
+			causes = append(causes, cause)
+		}
+		fed[cause] = append(fed[cause], place)
+		covered++
+	}
+	if len(causes) == 1 && covered == len(places)+unnamed {
+		return text + ", because `" + causes[0].call + "` " + causes[0].runs
+	}
+	for _, cause := range causes {
+		subjects, _ := inputSubjects(db, call, fed[cause], 0)
+		text += "; " + joinAnd(subjects) + " came from `" + cause.call + "`, which " + cause.runs
+	}
+	return text
+}
+
+// inputSubjects names what the places and the unnamed inputs are, and counts
+// them: the receiver (with its type), the module, implicit inputs, one phrase
+// for all the arguments, and the inputs the payload does not place.
+func inputSubjects(db *dagui.DB, call *callpbv1.Call, places []*inputPlace, unnamed int) (subjects []string, things int) {
+	var arguments []string
+	for _, place := range places {
+		switch {
+		case place.receiver:
+			subjects = append(subjects, receiverPhrase(db, call))
+		case place.module:
+			subjects = append(subjects, "its module")
+		case place.implicit:
+			subjects = append(subjects, "implicit input `"+place.name+"`")
+		default:
+			arguments = append(arguments, place.name)
 		}
 	}
-	arguments = uniqueStrings(arguments)
+	things = len(subjects) + len(arguments) + unnamed
 	switch len(arguments) {
 	case 0:
 	case 1:
@@ -187,41 +253,32 @@ func describeNewInputs(db *dagui.DB, call *callpbv1.Call, indices []int, structu
 	case unnamed > 1:
 		subjects = append(subjects, fmt.Sprintf("%d inputs", unnamed))
 	}
-
-	verb := "was"
-	if len(inputs)+unnamed > 1 {
-		verb = "were"
-	}
-	text := joinAnd(subjects) + " " + verb + " new to the cache"
-	if len(because) > 0 {
-		text += ", because " + strings.Join(because, "; ")
-	}
-	return text
+	return subjects, things
 }
 
 // matchInput finds where the call received the input with this digest. One
 // value can be passed twice, as the receiver and as an argument, so it can
 // match more than once.
-func matchInput(call *callpbv1.Call, dig string) []newInput {
+func matchInput(call *callpbv1.Call, dig string) []*inputPlace {
 	if call == nil || dig == "" {
 		return nil
 	}
-	var matched []newInput
+	var matched []*inputPlace
 	if call.GetReceiverDigest() == dig {
-		matched = append(matched, newInput{receiver: true, digest: dig})
+		matched = append(matched, &inputPlace{receiver: true})
 	}
 	for _, arg := range call.GetArgs() {
 		if literalHolds(arg.GetValue(), dig) {
-			matched = append(matched, newInput{argument: arg.GetName(), digest: dig})
+			matched = append(matched, &inputPlace{name: arg.GetName()})
 		}
 	}
 	for _, arg := range call.GetImplicitInputs() {
 		if literalHolds(arg.GetValue(), dig) {
-			matched = append(matched, newInput{argument: arg.GetName(), implicit: true, digest: dig})
+			matched = append(matched, &inputPlace{name: arg.GetName(), implicit: true})
 		}
 	}
 	if call.GetModule().GetCallDigest() == dig {
-		matched = append(matched, newInput{module: true, digest: dig})
+		matched = append(matched, &inputPlace{module: true})
 	}
 	return matched
 }
@@ -262,44 +319,59 @@ func receiverPhrase(db *dagui.DB, call *callpbv1.Call) string {
 }
 
 // receiverType is the type of the object a call was made on, from the call
-// that returned it, or empty when the trace does not hold that call.
+// payload of its receiver, or empty when the trace does not hold that payload.
 func receiverType(db *dagui.DB, call *callpbv1.Call) string {
 	dig := call.GetReceiverDigest()
 	if dig == "" {
 		return ""
 	}
-	return db.Call(dig).GetType().GetNamedType()
+	return db.Calls[dig].GetType().GetNamedType()
 }
 
-// producerRerunReason says why the call that returned an input runs again
-// whenever it is asked, when it does: a new input that came from such a call
-// is no mystery, the call making it is made again every time. It resolves the
-// digest to a call the trace holds (by the call's own digest, or by the digest
-// of the value it returned), and reports nothing for one it cannot find.
-func producerRerunReason(db *dagui.DB, dig string) string {
-	producer := db.Call(dig)
-	if producer == nil {
-		return ""
-	}
-	phrase := rerunPhrase(producer)
-	if phrase == "" && ranUncached(db, producer.GetDigest()) {
-		phrase = "runs again on every call"
-	}
-	if phrase == "" {
-		return ""
-	}
-	return "`" + callLabel(db, producer) + "` " + phrase
-}
-
-// ranUncached reports whether a call of this digest ran without a cache lookup,
-// which its policy asks for, so that it runs again whenever it is made.
-func ranUncached(db *dagui.DB, dig string) bool {
-	for _, span := range db.Intervals[dig] {
-		if attrToken(span.ExtraAttributes, telemetryattrs.CacheOutcomeAttr) == telemetryattrs.CacheOutcomeUncached {
-			return true
+// placeCause is the call that runs again whenever it is asked and made every
+// input of a place, when there is one. It is empty for a place whose inputs
+// came from different calls, or from a call that doesn't qualify.
+func placeCause(db *dagui.DB, consumer *dagui.Span, place *inputPlace) (rerunCause, bool) {
+	var cause rerunCause
+	for i, dig := range place.digests {
+		c, ok := producerCause(db, consumer, dig)
+		if !ok || (i > 0 && c != cause) {
+			return rerunCause{}, false
 		}
+		cause = c
 	}
-	return false
+	return cause, len(place.digests) > 0
+}
+
+// producerCause says that the call that made an input runs again whenever it
+// is asked, when it does: a new input that came from such a call is no
+// mystery, the call making it is made again every time.
+//
+// It is one lookup of the call by its own digest, never of a call that only
+// shares an output with it, and it says nothing unless the trace holds a span
+// of that call that began no later than the call that took its result. The
+// trace can hold several spans of one call, one for each client that made it,
+// and any of them tells the same story.
+func producerCause(db *dagui.DB, consumer *dagui.Span, dig string) (rerunCause, bool) {
+	call := db.Calls[dig]
+	if call == nil {
+		return rerunCause{}, false
+	}
+	spans := db.Intervals[dig]
+	i := slices.IndexFunc(spans, func(span *dagui.Span) bool { return !span.StartTime.After(consumer.StartTime) })
+	if i < 0 {
+		return rerunCause{}, false
+	}
+	runs := rerunPhrase(call)
+	if runs == "" && attrToken(spans[i].ExtraAttributes, telemetryattrs.CacheOutcomeAttr) == telemetryattrs.CacheOutcomeUncached {
+		// A call that ran without a cache lookup, as its policy asks, runs
+		// whenever it is made.
+		runs = runsEveryCall
+	}
+	if runs == "" {
+		return rerunCause{}, false
+	}
+	return rerunCause{call: callLabel(db, call), runs: runs}, true
 }
 
 // callLabel is the call as a row names it: its type and field.
@@ -309,6 +381,12 @@ func callLabel(db *dagui.DB, call *callpbv1.Call) string {
 	}
 	return call.GetField()
 }
+
+const (
+	runsEveryCall    = "runs again on every call"
+	runsEverySession = "runs again in every session"
+	runsEveryClient  = "runs again for every client"
+)
 
 // rerunPhrase says how often a call runs again, from the implicit inputs that
 // key it to its client, session or call and the arguments that decide their
@@ -323,32 +401,27 @@ func callLabel(db *dagui.DB, call *callpbv1.Call) string {
 // own when it is true. An input with an empty value keys the call to nothing (a
 // git lookup of a full commit), so it is no scope.
 func rerunPhrase(call *callpbv1.Call) string {
-	const (
-		everyCall    = "runs again on every call"
-		everySession = "runs again in every session"
-		everyClient  = "runs again for every client"
-	)
 	for _, input := range call.GetImplicitInputs() {
 		name := input.GetName()
 		set := input.GetValue().GetString_() != ""
 		phrase := ""
 		switch {
 		case name == "cachePerCall":
-			return everyCall
+			return runsEveryCall
 		case name == "cachePerSession", name == "fromSessionScope" && set:
-			return everySession
+			return runsEverySession
 		case name == "cachePerClient", strings.HasPrefix(name, "cachePerClientLock:") && set:
-			phrase = everyClient
+			phrase = runsEveryClient
 		case strings.HasPrefix(name, "cacheAsRequested:"):
-			phrase = everyClient
+			phrase = runsEveryClient
 			if argTrue(call, strings.TrimPrefix(name, "cacheAsRequested:")) {
-				phrase = everyCall
+				phrase = runsEveryCall
 			}
 		default:
 			continue
 		}
-		if phrase == everyClient && argTrue(call, "noLock") {
-			phrase = everyCall
+		if phrase == runsEveryClient && argTrue(call, "noLock") {
+			phrase = runsEveryCall
 		}
 		return phrase
 	}
@@ -391,18 +464,6 @@ func attrTokens(raw json.RawMessage) []string {
 	out := make([]string, len(elems))
 	for i, elem := range elems {
 		out[i] = strings.Trim(string(elem), `"`)
-	}
-	return out
-}
-
-func uniqueStrings(s []string) []string {
-	seen := make(map[string]bool, len(s))
-	var out []string
-	for _, v := range s {
-		if !seen[v] {
-			seen[v] = true
-			out = append(out, v)
-		}
 	}
 	return out
 }

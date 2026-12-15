@@ -55,6 +55,12 @@ func listArg(name string, digs ...string) *callpbv1.Argument {
 	}}}
 }
 
+func objectArg(name, field, dig string) *callpbv1.Argument {
+	return &callpbv1.Argument{Name: name, Value: &callpbv1.Literal{Value: &callpbv1.Literal_Object{
+		Object: &callpbv1.Object{Values: []*callpbv1.Argument{refArg(field, dig)}},
+	}}}
+}
+
 func implicitArg(name, value string) *callpbv1.Argument {
 	return &callpbv1.Argument{Name: name, Value: &callpbv1.Literal{Value: &callpbv1.Literal_String_{String_: value}}}
 }
@@ -230,6 +236,30 @@ func TestCacheReasonNamesTheNewInputs(t *testing.T) {
 			},
 			fresh: []string{"1"},
 			want:  "ran: argument `files` was new to the cache",
+		},
+		{
+			name: "a field of an object names its argument",
+			build: func(f *reasonFixture) ([]string, *callpbv1.Call) {
+				return []string{"xxh3:a"}, f.call("xxh3:op", "Container", "withOptions", "", objectArg("options", "source", "xxh3:a"))
+			},
+			fresh: []string{"0"},
+			want:  "ran: argument `options` was new to the cache",
+		},
+		{
+			name: "every element of a list is new",
+			build: func(f *reasonFixture) ([]string, *callpbv1.Call) {
+				return []string{"xxh3:a", "xxh3:b"}, f.call("xxh3:op", "Directory", "withFiles", "", listArg("files", "xxh3:a", "xxh3:b"))
+			},
+			fresh: []string{"0", "1"},
+			want:  "ran: argument `files` was new to the cache",
+		},
+		{
+			name: "one value passed twice, new at both positions",
+			build: func(f *reasonFixture) ([]string, *callpbv1.Call) {
+				return []string{"xxh3:a", "xxh3:a"}, f.call("xxh3:op", "Directory", "diff", "xxh3:a", refArg("other", "xxh3:a"))
+			},
+			fresh: []string{"0", "1"},
+			want:  "ran: the object it was called on and argument `other` were new to the cache",
 		},
 		{
 			name: "the module",
@@ -473,6 +503,7 @@ func TestCacheReasonSaysWhyAnInputFromAScopedCallWasNew(t *testing.T) {
 			f := newReasonFixture(t)
 			f.call("xxh3:ws", "Workspace", "currentWorkspace", "")
 			tc.producer(f.call("xxh3:dir", "Directory", "resolve", "xxh3:ws"))
+			f.span("Directory.resolve", "xxh3:dir")
 			f.call("xxh3:op", "Directory", "entries", "xxh3:dir")
 			span := f.span("Directory.entries", "xxh3:op", executed([]string{"xxh3:dir"}, fresh("0"))...)
 			want := "ran: the Directory it was called on was new to the cache"
@@ -502,6 +533,182 @@ func TestCacheReasonSaysWhyAnInputFromAScopedCallWasNew(t *testing.T) {
 		span := f.span("Directory.entries", "xxh3:op", executed([]string{"xxh3:dir"}, fresh("0"))...)
 		require.Equal(t, "ran: the object it was called on was new to the cache", cacheReason(f.db, span))
 	})
+
+	// The clause names the call whose digest the input has, and only when the
+	// trace holds a span of it that began no later than the call it fed.
+	const entries = "ran: the Directory it was called on was new to the cache"
+	scopedDir := func(f *reasonFixture) {
+		f.call("xxh3:ws", "Workspace", "currentWorkspace", "")
+		dir := f.call("xxh3:dir", "Directory", "resolve", "xxh3:ws")
+		dir.ImplicitInputs = []*callpbv1.Argument{implicitArg("cachePerClient", "client-1")}
+		f.call("xxh3:op", "Directory", "entries", "xxh3:dir")
+	}
+	consume := func(f *reasonFixture) *dagui.Span {
+		return f.span("Directory.entries", "xxh3:op", executed([]string{"xxh3:dir"}, fresh("0"))...)
+	}
+
+	t.Run("a producer with a payload but no span", func(t *testing.T) {
+		f := newReasonFixture(t)
+		scopedDir(f)
+		require.Equal(t, entries, cacheReason(f.db, consume(f)))
+	})
+
+	t.Run("a producer that began after the call it fed", func(t *testing.T) {
+		f := newReasonFixture(t)
+		scopedDir(f)
+		span := consume(f)
+		f.span("Directory.resolve", "xxh3:dir")
+		require.Equal(t, entries, cacheReason(f.db, span))
+	})
+
+	t.Run("a producer the trace holds twice", func(t *testing.T) {
+		// One call made by two clients is still the one call.
+		f := newReasonFixture(t)
+		scopedDir(f)
+		f.span("Directory.resolve", "xxh3:dir")
+		f.span("Directory.resolve", "xxh3:dir")
+		require.Len(t, f.db.Intervals["xxh3:dir"], 2)
+		require.Equal(t, entries+", because `Workspace.resolve` runs again for every client", cacheReason(f.db, consume(f)))
+	})
+
+	t.Run("a producer of which only one span began first", func(t *testing.T) {
+		f := newReasonFixture(t)
+		scopedDir(f)
+		f.span("Directory.resolve", "xxh3:dir")
+		span := consume(f)
+		f.span("Directory.resolve", "xxh3:dir")
+		require.Equal(t, entries+", because `Workspace.resolve` runs again for every client", cacheReason(f.db, span))
+	})
+
+	t.Run("a scoped call that only shares the output", func(t *testing.T) {
+		// The input's digest is the output of an ordinary call and of a scoped
+		// one. Neither is the call the digest names, so neither is credited.
+		f := newReasonFixture(t)
+		f.call("xxh3:ws", "Workspace", "currentWorkspace", "")
+		f.call("xxh3:ordinary", "Directory", "directory", "")
+		scoped := f.call("xxh3:scoped", "Directory", "resolve", "xxh3:ws")
+		scoped.ImplicitInputs = []*callpbv1.Argument{implicitArg("cachePerCall", "call-1")}
+		f.span("Query.directory", "xxh3:ordinary", attribute.String(telemetry.DagOutputAttr, "xxh3:dir"))
+		f.span("Directory.resolve", "xxh3:scoped", attribute.String(telemetry.DagOutputAttr, "xxh3:dir"))
+		f.call("xxh3:op", "Directory", "entries", "xxh3:dir")
+		require.Equal(t, "ran: the object it was called on was new to the cache", cacheReason(f.db, consume(f)))
+	})
+}
+
+// Each clause names the inputs its call made, and only those.
+func TestCacheReasonBindsEachCauseToTheInputsItFed(t *testing.T) {
+	// scoped records a call that runs again, and the span that ran it.
+	scoped := func(f *reasonFixture, dig, typ, field, scope string) {
+		f.call("xxh3:r-"+dig, typ, "make", "")
+		c := f.call(dig, "Secret", field, "xxh3:r-"+dig)
+		c.ImplicitInputs = []*callpbv1.Argument{implicitArg(scope, "x")}
+		f.span(typ+"."+field, dig)
+	}
+	ordinary := func(f *reasonFixture, dig string) {
+		f.call(dig, "Directory", "directory", "")
+		f.span("Query.directory", dig)
+	}
+
+	cases := []struct {
+		name       string
+		setup      func(f *reasonFixture)
+		structural []string
+		fresh      []string
+		// list makes the call withSecrets(files: [a, b]) and not
+		// withSecrets(ws, key).
+		list bool
+		want string
+	}{
+		{
+			name: "one input of two came from a call that runs again",
+			setup: func(f *reasonFixture) {
+				ordinary(f, "xxh3:ws")
+				scoped(f, "xxh3:key", "Address", "secret", "cachePerCall")
+			},
+			structural: []string{"xxh3:ws", "xxh3:key"},
+			fresh:      []string{"0", "1"},
+			want: "ran: arguments `ws` and `key` were new to the cache; " +
+				"argument `key` came from `Address.secret`, which runs again on every call",
+		},
+		{
+			name: "every input came from the same call",
+			setup: func(f *reasonFixture) {
+				scoped(f, "xxh3:ws", "Address", "secret", "cachePerCall")
+				scoped(f, "xxh3:key", "Address", "secret", "cachePerCall")
+			},
+			structural: []string{"xxh3:ws", "xxh3:key"},
+			fresh:      []string{"0", "1"},
+			want:       "ran: arguments `ws` and `key` were new to the cache, because `Address.secret` runs again on every call",
+		},
+		{
+			name: "each input came from a different call",
+			setup: func(f *reasonFixture) {
+				scoped(f, "xxh3:ws", "Host", "directory", "cachePerClient")
+				scoped(f, "xxh3:key", "Address", "secret", "cachePerCall")
+			},
+			structural: []string{"xxh3:ws", "xxh3:key"},
+			fresh:      []string{"0", "1"},
+			want: "ran: arguments `ws` and `key` were new to the cache; " +
+				"argument `ws` came from `Host.directory`, which runs again for every client; " +
+				"argument `key` came from `Address.secret`, which runs again on every call",
+		},
+		{
+			name: "an input that is not placed is not credited to the call",
+			setup: func(f *reasonFixture) {
+				scoped(f, "xxh3:key", "Address", "secret", "cachePerCall")
+			},
+			structural: []string{"xxh3:key", "xxh3:elsewhere"},
+			fresh:      []string{"0", "1"},
+			want: "ran: argument `key` and an input were new to the cache; " +
+				"argument `key` came from `Address.secret`, which runs again on every call",
+		},
+		{
+			name: "a list whose elements came from different calls",
+			setup: func(f *reasonFixture) {
+				ordinary(f, "xxh3:a")
+				scoped(f, "xxh3:b", "Address", "secret", "cachePerCall")
+			},
+			structural: []string{"xxh3:a", "xxh3:b"},
+			fresh:      []string{"0", "1"},
+			list:       true,
+			want:       "ran: argument `files` was new to the cache",
+		},
+		{
+			name: "a list whose elements came from two calls that run again",
+			setup: func(f *reasonFixture) {
+				scoped(f, "xxh3:a", "Host", "directory", "cachePerClient")
+				scoped(f, "xxh3:b", "Address", "secret", "cachePerCall")
+			},
+			structural: []string{"xxh3:a", "xxh3:b"},
+			fresh:      []string{"0", "1"},
+			list:       true,
+			want:       "ran: argument `files` was new to the cache",
+		},
+		{
+			name: "a list whose elements came from the same call",
+			setup: func(f *reasonFixture) {
+				scoped(f, "xxh3:a", "Address", "secret", "cachePerCall")
+				scoped(f, "xxh3:b", "Address", "secret", "cachePerCall")
+			},
+			structural: []string{"xxh3:a", "xxh3:b"},
+			fresh:      []string{"0", "1"},
+			list:       true,
+			want:       "ran: argument `files` was new to the cache, because `Address.secret` runs again on every call",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newReasonFixture(t)
+			tc.setup(f)
+			args := []*callpbv1.Argument{refArg("ws", "xxh3:ws"), refArg("key", "xxh3:key")}
+			if tc.list {
+				args = []*callpbv1.Argument{listArg("files", "xxh3:a", "xxh3:b")}
+			}
+			f.call("xxh3:op", "Container", "withSecrets", "", args...)
+			span := f.span("Container.withSecrets", "xxh3:op", executed(tc.structural, fresh(tc.fresh...))...)
+			require.Equal(t, tc.want, cacheReason(f.db, span))
+		})
+	}
 }
 
 func TestRenderCacheReasonShowsFromTheLevelCompletedRowsShow(t *testing.T) {
