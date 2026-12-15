@@ -12252,6 +12252,12 @@ pub struct HostFindUpOpts {
     pub no_cache: Option<bool>,
 }
 #[derive(Builder, Debug, PartialEq)]
+pub struct HostTunnelOpts {
+    /// Listen on all host interfaces (0.0.0.0). Other machines can then connect to the TCP endpoints.
+    #[builder(setter(into, strip_option), default)]
+    pub all_interfaces: Option<bool>,
+}
+#[derive(Builder, Debug, PartialEq)]
 pub struct HostServiceOpts<'a> {
     /// Upstream host to forward traffic to.
     #[builder(setter(into, strip_option), default)]
@@ -12409,12 +12415,13 @@ impl Host {
         }
     }
     /// Make the TCP endpoints of a service available on the host, at their TCP ports.
-    /// The tunnel listens on all network interfaces of the host. An endpoint with the TCP port 0 gets a random port.
+    /// The tunnel listens on 127.0.0.1 by default. Port 0 selects a free host port.
     /// It fails for an endpoint at the forward level IP. It skips UDP endpoints.
     ///
     /// # Arguments
     ///
     /// * `service` - The service.
+    /// * `opt` - optional argument, see inner type for documentation, use <func>_opts to use
     pub fn tunnel(&self, service: impl IntoID<Id>) -> HostTunnel {
         let mut query = self.selection.select("tunnel");
         query = query.arg_lazy(
@@ -12424,6 +12431,32 @@ impl Host {
                 Box::pin(async move { service.into_id().await.unwrap().quote() })
             }),
         );
+        HostTunnel {
+            proc: self.proc.clone(),
+            selection: query,
+            graphql_client: self.graphql_client.clone(),
+        }
+    }
+    /// Make the TCP endpoints of a service available on the host, at their TCP ports.
+    /// The tunnel listens on 127.0.0.1 by default. Port 0 selects a free host port.
+    /// It fails for an endpoint at the forward level IP. It skips UDP endpoints.
+    ///
+    /// # Arguments
+    ///
+    /// * `service` - The service.
+    /// * `opt` - optional argument, see inner type for documentation, use <func>_opts to use
+    pub fn tunnel_opts(&self, service: impl IntoID<Id>, opts: HostTunnelOpts) -> HostTunnel {
+        let mut query = self.selection.select("tunnel");
+        query = query.arg_lazy(
+            "service",
+            Box::new(move || {
+                let service = service.clone();
+                Box::pin(async move { service.into_id().await.unwrap().quote() })
+            }),
+        );
+        if let Some(all_interfaces) = opts.all_interfaces {
+            query = query.arg("allInterfaces", all_interfaces);
+        }
         HostTunnel {
             proc: self.proc.clone(),
             selection: query,
@@ -12528,7 +12561,7 @@ impl HostTunnel {
         let query = self.selection.select("id");
         query.execute(self.graphql_client.clone()).await
     }
-    /// The address of an endpoint on the host, for example "localhost:54112". The tunnel starts if it does not run.
+    /// The local address of an endpoint, for example "127.0.0.1:54112", even when the tunnel listens on all interfaces. This starts the tunnel if needed.
     ///
     /// # Arguments
     ///

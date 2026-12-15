@@ -133,7 +133,7 @@ func (s *serviceEndpointSchema) Install(srv *dagql.Server) {
 	dagql.Fields[*core.HostTunnel]{
 		dagql.NodeFunc("address", s.tunnelAddress).
 			DoNotCache("The address changes each time the tunnel starts.").
-			Doc(`The address of an endpoint on the host, for example "localhost:54112". The tunnel starts if it does not run.`).
+			Doc(`The local address of an endpoint, for example "127.0.0.1:54112", even when the tunnel listens on all interfaces. This starts the tunnel if needed.`).
 			Args(dagql.Arg("endpoint").Doc(`The name of the endpoint.`)),
 
 		dagql.NodeFunc("start", s.tunnelStart).

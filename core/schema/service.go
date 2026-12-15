@@ -652,6 +652,10 @@ func (s *serviceSchema) up(ctx context.Context, svc dagql.ObjectResult[*core.Ser
 
 	slog := slog.SpanLogger(ctx, InstrumentationLibrary)
 
+	host := "localhost"
+	if serviceEndpointsView.Contains(srv.View) {
+		host = "127.0.0.1"
+	}
 	for _, port := range runningSvc.Ports {
 		httpKey, httpMsg := "http_url", "http://%s:%d"
 		if port.Port == 443 {
@@ -661,7 +665,7 @@ func (s *serviceSchema) up(ctx context.Context, svc dagql.ObjectResult[*core.Ser
 			"tunnel started",
 			"port", port.Port,
 			"protocol", port.Protocol.Network(),
-			httpKey, fmt.Sprintf(httpMsg, "localhost", port.Port),
+			httpKey, fmt.Sprintf(httpMsg, host, port.Port),
 			"description", *port.Description,
 		)
 	}

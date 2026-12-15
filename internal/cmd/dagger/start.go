@@ -23,11 +23,15 @@ import (
 	"golang.org/x/sync/errgroup"
 )
 
-var startListMode bool
+var (
+	startListMode      bool
+	startAllInterfaces bool
+)
 
 func init() {
 	registerCommandArtifactFlags(startCmd)
 	startCmd.Flags().BoolVarP(&startListMode, "list", "l", false, "List available services")
+	startCmd.Flags().BoolVar(&startAllInterfaces, "all-interfaces", false, "Listen on all host interfaces (default 127.0.0.1)")
 }
 
 var startCmd = &cobra.Command{
@@ -155,7 +159,7 @@ func runServices(ctx context.Context, dag *dagger.Client, services *core.Artifac
 		jobs.Go(func() (err error) {
 			serviceCtx, span := Tracer().Start(runCtx, result.Artifact.URI, trace.WithAttributes(attribute.String(telemetryattrs.ServiceNameAttr, result.Artifact.URI), attribute.Bool(telemetry.UIRollUpLogsAttr, true)))
 			defer telemetry.EndWithCause(span, &err)
-			tunnel, err := core.NewQuery(dag).Host().Tunnel(tunnels[i]).Start(serviceCtx)
+			tunnel, err := core.NewQuery(dag).Host().Tunnel(tunnels[i], core.HostTunnelOpts{AllInterfaces: startAllInterfaces}).Start(serviceCtx)
 			if err != nil {
 				return err
 			}
@@ -305,7 +309,11 @@ func serviceEndpoints(ctx context.Context, dag *dagger.Client, id core.ID) ([]st
 
 // hostPortFree reports whether a TCP port of the host is free.
 func hostPortFree(port int) bool {
-	l, err := net.Listen("tcp", fmt.Sprintf(":%d", port))
+	host := "127.0.0.1"
+	if startAllInterfaces {
+		host = "0.0.0.0"
+	}
+	l, err := net.Listen("tcp", net.JoinHostPort(host, strconv.Itoa(port)))
 	if err != nil {
 		return false
 	}

@@ -13491,14 +13491,26 @@ func (r *Host) Service(ports []PortForward, opts ...HostServiceOpts) *Service {
 	}
 }
 
+// HostTunnelOpts contains options for Host.Tunnel
+type HostTunnelOpts struct {
+	// Listen on all host interfaces (0.0.0.0). Other machines can then connect to the TCP endpoints.
+	AllInterfaces bool
+}
+
 // Make the TCP endpoints of a service available on the host, at their TCP ports.
 //
-// The tunnel listens on all network interfaces of the host. An endpoint with the TCP port 0 gets a random port.
+// The tunnel listens on 127.0.0.1 by default. Port 0 selects a free host port.
 //
 // It fails for an endpoint at the forward level IP. It skips UDP endpoints.
-func (r *Host) Tunnel(service *Service) *HostTunnel {
+func (r *Host) Tunnel(service *Service, opts ...HostTunnelOpts) *HostTunnel {
 	assertNotNil("service", service)
 	q := r.query.Select("tunnel")
+	for i := len(opts) - 1; i >= 0; i-- {
+		// `allInterfaces` optional argument
+		if !querybuilder.IsZeroValue(opts[i].AllInterfaces) {
+			q = q.Arg("allInterfaces", opts[i].AllInterfaces)
+		}
+	}
 	q = q.Arg("service", service)
 
 	return &HostTunnel{
@@ -13556,7 +13568,7 @@ func (r *HostTunnel) withLoadedID(q *querybuilder.Selection, id ID) *HostTunnel 
 	return &HostTunnel{query: q, id: &id}
 }
 
-// The address of an endpoint on the host, for example "localhost:54112". The tunnel starts if it does not run.
+// The local address of an endpoint, for example "127.0.0.1:54112", even when the tunnel listens on all interfaces. This starts the tunnel if needed.
 func (r *HostTunnel) Address(ctx context.Context, endpoint string) (string, error) {
 	if r.address != nil {
 		return *r.address, nil

@@ -23,7 +23,7 @@ class HostTunnel extends Client\AbstractObject implements Client\IdAble, Node
     }
 
     /**
-     * The address of an endpoint on the host, for example "localhost:54112". The tunnel starts if it does not run.
+     * The local address of an endpoint, for example "127.0.0.1:54112", even when the tunnel listens on all interfaces. This starts the tunnel if needed.
      */
     public function address(string $endpoint): string
     {

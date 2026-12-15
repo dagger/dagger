@@ -20,7 +20,8 @@ import (
 // HostTunnel makes the TCP endpoints of a service available on the host of
 // the client, at their TCP ports.
 type HostTunnel struct {
-	Service dagql.ObjectResult[*Service]
+	Service       dagql.ObjectResult[*Service]
+	AllInterfaces bool
 }
 
 func (*HostTunnel) Type() *ast.Type {
@@ -32,6 +33,13 @@ func (*HostTunnel) TypeDescription() string {
 }
 
 var _ Startable = (*HostTunnel)(nil)
+
+func tunnelBindHost(allInterfaces bool) string {
+	if allInterfaces {
+		return "0.0.0.0"
+	}
+	return "127.0.0.1"
+}
 
 // Start listens on the host for each TCP endpoint. Each connection goes to
 // a new connection to the socket of the endpoint, through a listener in the
@@ -108,8 +116,9 @@ func (t *HostTunnel) Start(ctx context.Context, running *RunningService, _ diges
 		cleanups = append(cleanups, func() { svcs.Detach(context.WithoutCancel(svcCtx), b) })
 	}
 
-	const bindHost = "0.0.0.0"
-	const dialHost = "localhost"
+	bindHost := tunnelBindHost(t.AllInterfaces)
+	// A client may resolve localhost to ::1, where the IPv4 listener is unreachable.
+	const dialHost = "127.0.0.1"
 	proxies := pool.New().WithContext(svcCtx)
 	addrs := map[string]string{}
 	ports := make([]Port, 0, len(tcp))
@@ -178,6 +187,7 @@ func (t *HostTunnel) Start(ctx context.Context, running *RunningService, _ diges
 
 type persistedHostTunnelPayload struct {
 	ServiceResultID uint64 `json:"serviceResultID,omitempty"`
+	AllInterfaces   bool   `json:"allInterfaces,omitempty"`
 }
 
 var _ dagql.PersistedObject = (*HostTunnel)(nil)
@@ -189,7 +199,7 @@ func (t *HostTunnel) EncodePersistedObject(ctx context.Context, enc *dagql.Persi
 	if err != nil {
 		return dagql.PersistedObjectEncoding{}, err
 	}
-	return encodePersistedObjectPayload(persistedHostTunnelPayload{ServiceResultID: id})
+	return encodePersistedObjectPayload(persistedHostTunnelPayload{ServiceResultID: id, AllInterfaces: t.AllInterfaces})
 }
 
 func (*HostTunnel) DecodePersistedObject(ctx context.Context, dec *dagql.PersistDecodeContext, payload json.RawMessage) (dagql.Typed, error) {
@@ -201,7 +211,7 @@ func (*HostTunnel) DecodePersistedObject(ctx context.Context, dec *dagql.Persist
 	if err != nil {
 		return nil, err
 	}
-	return &HostTunnel{Service: svc}, nil
+	return &HostTunnel{Service: svc, AllInterfaces: persisted.AllInterfaces}, nil
 }
 
 func (t *HostTunnel) AttachDependencyResults(ctx context.Context, _ dagql.AnyResult, attach func(dagql.AnyResult) (dagql.AnyResult, error)) ([]dagql.AnyResult, error) {
