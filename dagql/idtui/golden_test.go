@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"path"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -131,6 +132,28 @@ func dropPortNotReadyWarnings(out string) string {
 		}
 	}
 	return strings.Join(kept, "")
+}
+
+// cacheReasonSuffix matches the reason a row ends with when its call ran
+// (see renderCacheReason). The goldens leave it out: it reads the engine's
+// cache at the time of the lookup, and the tests share one engine, so what was
+// already cached when a call ran depends on what ran before it. The reason's
+// text, its level and its place at the end of the row are tested without a
+// shared engine (cache_reason_test.go).
+var cacheReasonSuffix = regexp.MustCompile(`(?m) ` + idtui.Diamond + ` ran: .*$`)
+
+func dropCacheReasons(out string) string {
+	return cacheReasonSuffix.ReplaceAllString(out, "")
+}
+
+func TestDropCacheReasons(t *testing.T) {
+	in := "✔ .fn(): String! 0.1s ◆ ran: argument `ws` was new to the cache\n" +
+		"  ✔ Directory.entries 0.0s ◆ Disk Read: 1 B ◆ ran: the Directory it was called on was new to the cache, because `Address.directory` runs again on every call\n" +
+		"  $ viztest: Viztest! 0.0s CACHED\n"
+	want := "✔ .fn(): String! 0.1s\n" +
+		"  ✔ Directory.entries 0.0s ◆ Disk Read: 1 B\n" +
+		"  $ viztest: Viztest! 0.0s CACHED\n"
+	require.Equal(t, want, dropCacheReasons(in))
 }
 
 const daggerBinEnv = "_EXPERIMENTAL_DAGGER_CLI_BIN"
@@ -696,7 +719,7 @@ func (ex Example) Run(ctx context.Context, t *testctx.T, s TelemetrySuite) (stri
 
 	nativePlatform := os.Getenv("_DAGGER_TESTS_ENGINE_PLATFORM")
 	out := normalizeTelemetryNativePlatform(
-		scrub.Stabilize(dropPortNotReadyWarnings(expected)),
+		scrub.Stabilize(dropCacheReasons(dropPortNotReadyWarnings(expected))),
 		nativePlatform,
 	)
 	if ex.NormalizeSDK {
