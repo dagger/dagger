@@ -12352,12 +12352,17 @@ class Host(Type):
         _ctx = self._select("service", _args)
         return Service(_ctx)
 
-    def tunnel(self, service: "Service") -> "HostTunnel":
+    def tunnel(
+        self,
+        service: "Service",
+        *,
+        all_interfaces: bool | None = False,
+    ) -> "HostTunnel":
         """Make the TCP endpoints of a service available on the host, at their
         TCP ports.
 
-        The tunnel listens on all network interfaces of the host. An endpoint
-        with the TCP port 0 gets a random port.
+        The tunnel listens on 127.0.0.1 by default. Port 0 selects a free host
+        port.
 
         It fails for an endpoint at the forward level IP. It skips UDP
         endpoints.
@@ -12366,9 +12371,13 @@ class Host(Type):
         ----------
         service:
             The service.
+        all_interfaces:
+            Listen on all host interfaces (0.0.0.0). Other machines can then
+            connect to the TCP endpoints.
         """
         _args = [
             Arg("service", service),
+            Arg("allInterfaces", all_interfaces, False),
         ]
         _ctx = self._select("tunnel", _args)
         return HostTunnel(_ctx)
@@ -12394,8 +12403,9 @@ class HostTunnel(Type):
     client."""
 
     async def address(self, endpoint: str) -> str:
-        """The address of an endpoint on the host, for example "localhost:54112".
-        The tunnel starts if it does not run.
+        """The local address of an endpoint, for example "127.0.0.1:54112", even
+        when the tunnel listens on all interfaces. This starts the tunnel if
+        needed.
 
         Parameters
         ----------

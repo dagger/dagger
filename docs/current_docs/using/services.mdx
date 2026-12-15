@@ -12,7 +12,9 @@ Start all services defined in your workspace:
 dagger start
 ```
 
-Services run in ephemeral containers. Dagger tunnels their ports to your local machine. Stop with Ctrl+C.
+Dagger listens on `127.0.0.1` by default. Only programs on your machine can connect through the tunnel. Press Ctrl+C to stop the services.
+
+To let other machines connect to the `web` service, run `dagger start web --all-interfaces`. This opens the forwarded TCP ports on all host interfaces. Dagger still displays a `127.0.0.1` URL for local use.
 
 ## Listing and filtering services
 
@@ -70,7 +72,7 @@ A service defined in a module can be exposed to your local machine:
 ```shell
 # Start an HTTP service and access it locally
 dagger start web
-curl http://localhost:80
+curl http://127.0.0.1:80
 ```
 
 ## Host-to-container networking

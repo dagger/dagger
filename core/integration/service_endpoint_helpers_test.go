@@ -63,7 +63,7 @@ func serviceEndpointURL(ctx context.Context, svc *core.Service, port int, scheme
 
 // startTunnel makes TCP ports of the service available on the host, at random
 // host ports, as Host.tunnel(service) did. With no ports, it tunnels each TCP
-// endpoint of the service. It returns the address ("localhost:<port>") of each
+// endpoint of the service. It returns the address ("127.0.0.1:<port>") of each
 // port, in order, and the tunnel. Stop the tunnel with tunnel.Stop.
 func startTunnel(ctx context.Context, q *core.Query, svc *core.Service, ports ...int) (*core.HostTunnel, []string, error) {
 	var names []string
