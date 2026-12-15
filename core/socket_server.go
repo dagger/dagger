@@ -105,7 +105,13 @@ func runSocketServer(ctx context.Context, running *RunningService, owner string,
 	serveCtx, cancel := context.WithCancelCause(ctx)
 	done := make(chan struct{})
 	var exitErr error
-	binding := sockets.NewServerBinding(owner, func() { cancel(errSocketListenerLost) })
+	binding := sockets.NewServerBinding(owner, func(sessionClosing bool) {
+		if sessionClosing {
+			cancel(errSocketServerStopped)
+			return
+		}
+		cancel(errSocketListenerLost)
+	})
 	go func() {
 		defer close(done)
 		err := serve(serveCtx, binding)

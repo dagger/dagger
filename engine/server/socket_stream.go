@@ -72,7 +72,9 @@ func (s *socketServer) Listen(stream streams.SocketListener_ListenServer) error 
 	if err != nil {
 		return err
 	}
-	defer release()
+	// Session shutdown can close the registration stream before the
+	// service manager has called Stop. Check at release time.
+	defer func() { release(client.daggerSession.closingCtx.Err() != nil) }()
 	if err := stream.Send(&streams.Listening{}); err != nil {
 		return err
 	}

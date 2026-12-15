@@ -25,7 +25,7 @@ func TestSocketServerLifecycle(t *testing.T) {
 		if err != nil {
 			return err
 		}
-		defer release()
+		defer release(false)
 		<-ctx.Done()
 		return context.Cause(ctx)
 	})
@@ -84,6 +84,12 @@ func TestSocketServerSignature(t *testing.T) {
 }
 
 func TestSocketServerRegistrationLoss(t *testing.T) {
+	t.Run("unexpected", func(t *testing.T) { testSocketServerUnregister(t, false, errSocketListenerLost) })
+	t.Run("session shutdown", func(t *testing.T) { testSocketServerUnregister(t, true, nil) })
+}
+
+func testSocketServerUnregister(t *testing.T, sessionClosing bool, want error) {
+	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 	running := &RunningService{Host: "web.serve"}
@@ -94,14 +100,14 @@ func TestSocketServerRegistrationLoss(t *testing.T) {
 			return err
 		}
 		<-drop
-		release()
+		release(sessionClosing)
 		// The module is still running after the registration stream ends.
 		<-ctx.Done()
 		return context.Cause(ctx)
 	})
 	require.NoError(t, err)
 	close(drop)
-	require.ErrorIs(t, running.Wait(ctx), errSocketListenerLost)
+	require.ErrorIs(t, running.Wait(ctx), want)
 	require.NoError(t, ctx.Err())
 }
 
@@ -128,7 +134,7 @@ func TestSocketServerReleasesListener(t *testing.T) {
 			if err != nil {
 				return err
 			}
-			defer unregister()
+			defer unregister(false)
 			<-ctx.Done()
 			return context.Cause(ctx)
 		})

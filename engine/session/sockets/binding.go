@@ -18,7 +18,7 @@ type Binding struct {
 	mu        sync.Mutex
 	active    *route
 	ready     chan struct{}
-	onRelease func()
+	onRelease func(sessionClosing bool)
 }
 
 type route struct {
@@ -30,7 +30,7 @@ func NewBinding(owner string) *Binding { return &Binding{owner: owner} }
 
 // NewServerBinding ties a single registration to a module invocation.
 // Client-created listeners instead allow successive registrations.
-func NewServerBinding(owner string, onRelease func()) *Binding {
+func NewServerBinding(owner string, onRelease func(sessionClosing bool)) *Binding {
 	return &Binding{owner: owner, ready: make(chan struct{}), onRelease: onRelease}
 }
 
@@ -39,7 +39,7 @@ func (b *Binding) Ready() <-chan struct{} { return b.ready }
 
 // Register atomically claims the socket and returns a release function
 // scoped to this registration. A socket ID only permits dialing.
-func (b *Binding) Register(owner string, cc *grpc.ClientConn, listenerID, serverID string) (func(), error) {
+func (b *Binding) Register(owner string, cc *grpc.ClientConn, listenerID, serverID string) (func(sessionClosing bool), error) {
 	if b == nil || owner != b.owner {
 		return nil, status.Error(codes.PermissionDenied, "only the creating module or client can serve this socket")
 	}
@@ -60,7 +60,7 @@ func (b *Binding) Register(owner string, cc *grpc.ClientConn, listenerID, server
 	if b.ready != nil {
 		close(b.ready)
 	}
-	return func() {
+	return func(sessionClosing bool) {
 		b.mu.Lock()
 		if b.active != r {
 			b.mu.Unlock()
@@ -69,7 +69,7 @@ func (b *Binding) Register(owner string, cc *grpc.ClientConn, listenerID, server
 		b.active = nil
 		b.mu.Unlock()
 		if b.onRelease != nil {
-			b.onRelease()
+			b.onRelease(sessionClosing)
 		}
 	}, nil
 }

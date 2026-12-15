@@ -17,25 +17,25 @@ func TestBindingOwnership(t *testing.T) {
 	require.NoError(t, err)
 	_, err = b.Register("module:one", nil, "socket", "second")
 	require.Equal(t, codes.AlreadyExists, status.Code(err))
-	release()
+	release(false)
 
 	next, err := b.Register("module:one", nil, "socket", "second")
 	require.NoError(t, err)
-	release() // A late close cannot release the next process's listener.
+	release(false) // A late close cannot release the next process's listener.
 	_, err = b.Register("module:one", nil, "socket", "third")
 	require.Equal(t, codes.AlreadyExists, status.Code(err))
-	next()
+	next(false)
 	_, err = b.Open(t.Context())
 	require.ErrorContains(t, err, "no server")
 }
 
 func TestServerBindingEndsWithRegistration(t *testing.T) {
 	releases := 0
-	b := NewServerBinding("web", func() { releases++ })
+	b := NewServerBinding("web", func(bool) { releases++ })
 	release, err := b.Register("web", nil, "listener", "server")
 	require.NoError(t, err)
-	release()
-	release()
+	release(false)
+	release(false)
 	require.Equal(t, 1, releases)
 	_, err = b.Register("web", nil, "listener", "other")
 	require.Equal(t, codes.FailedPrecondition, status.Code(err))

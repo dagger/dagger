@@ -116,7 +116,7 @@ func (l *SocketListener) Socket() *Socket {
 
 // RegisterListener claims the socket until the registration stream ends.
 // Resolving the session resource first also rejects handles from other sessions.
-func (l *SocketListener) RegisterListener(ctx context.Context, cc *grpc.ClientConn, id, server string) (func(), error) {
+func (l *SocketListener) RegisterListener(ctx context.Context, cc *grpc.ClientConn, id, server string) (func(sessionClosing bool), error) {
 	bound, err := ResolveSessionSocket(ctx, l.Socket())
 	if err != nil {
 		return nil, err

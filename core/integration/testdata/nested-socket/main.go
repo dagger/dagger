@@ -144,7 +144,10 @@ func client(ctx context.Context, direct bool) error {
 		}
 	}
 	app := q.Service().WithEndpoint("web", sock.AsServiceEndpoint().WithTCPPort(8000))
+	// Give each start path a distinct exec cache key. Otherwise a parallel
+	// test can supply both replies without contacting this server.
 	out, err := q.Container().From("alpine").WithServiceBinding("app", app).
+		WithEnvVariable("DIRECT_FIRST", fmt.Sprint(direct)).
 		WithExec([]string{"sh", "-ec", "wget -qO- http://app:8000; wget -qO- http://app:8000"}).Stdout(ctx)
 	if err != nil {
 		return err
