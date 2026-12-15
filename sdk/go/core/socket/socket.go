@@ -19,6 +19,7 @@ import (
 	"net"
 	"os"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	dagger "dagger.io/dagger"
@@ -34,7 +35,9 @@ import (
 // connection. Any other error from Read means that the connection was
 // aborted: for a stdio server, the process failed.
 //
-// Deadlines apply to pending and future reads and writes.
+// Deadlines apply to pending and future reads and writes. After Read
+// returns EOF and CloseWrite is called, Close waits up to five seconds
+// for the final status, or until the write deadline if it comes first.
 type Conn interface {
 	net.Conn
 	// CloseWrite closes the write direction of the connection: the other side
@@ -117,12 +120,12 @@ func Forward(ctx context.Context, ln net.Listener, sock *core.Socket, opts ...Op
 			if err != nil {
 				return
 			}
-			defer remote.Close()
 			stop := context.AfterFunc(ctx, func() {
 				local.Close()
-				remote.Close()
+				remote.cancel()
 			})
 			defer stop()
+			defer remote.Close()
 			pipe(local, remote)
 		})
 	}
@@ -154,9 +157,6 @@ func pipe(local net.Conn, remote *conn) {
 			return
 		}
 	}
-	// If the server closed its write side first, CloseWrite may still
-	// have bytes in flight. Let the engine finish before Close cancels it.
-	<-remote.stream.Context().Done()
 }
 
 func dial(ctx context.Context, client *dagger.Client, id string) (*conn, error) {
@@ -186,6 +186,7 @@ func dial(ctx context.Context, client *dagger.Client, id string) (*conn, error) 
 		cancel:        cancel,
 		closed:        connCtx.Done(),
 		msgs:          make(chan message),
+		recvDone:      make(chan struct{}),
 		writes:        make(chan []byte),
 		sendDone:      make(chan struct{}),
 		readDeadline:  newDeadline(),
@@ -217,15 +218,18 @@ type conn struct {
 	cancel context.CancelFunc
 	closed <-chan struct{}
 
-	msgs   chan message
-	readMu sync.Mutex
-	buf    []byte
-	end    error
+	msgs     chan message
+	recvDone chan struct{}
+	finalErr error // set before recvDone closes
+	readEOF  atomic.Bool
+	readMu   sync.Mutex
+	buf      []byte
+	end      error
 
 	writes      chan []byte
 	sendDone    chan struct{}
 	writeMu     sync.Mutex
-	writeClosed bool
+	writeClosed atomic.Bool
 
 	readDeadline  *deadline
 	writeDeadline *deadline
@@ -237,6 +241,7 @@ type message struct {
 }
 
 func (c *conn) receive() {
+	defer close(c.recvDone)
 	for {
 		data, err := c.stream.Recv()
 		msg := message{data: data.GetData(), end: socketError(err)}
@@ -252,7 +257,10 @@ func (c *conn) receive() {
 			// Read has seen EOF, but the RPC stays open for writes.
 			// Receive the final status so gRPC can release the stream
 			// when the engine has consumed the last write.
-			_, _ = c.stream.Recv()
+			_, err = c.stream.Recv()
+			if !errors.Is(err, io.EOF) {
+				c.finalErr = socketError(err)
+			}
 			return
 		}
 		if err != nil {
@@ -266,6 +274,9 @@ func (c *conn) Read(p []byte) (int, error) {
 	defer c.readMu.Unlock()
 	for len(c.buf) == 0 {
 		if c.end != nil {
+			if c.end == io.EOF {
+				c.readEOF.Store(true)
+			}
 			return 0, c.end
 		}
 		select {
@@ -310,7 +321,7 @@ const maxWrite = 64 << 10
 func (c *conn) Write(p []byte) (int, error) {
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
-	if c.writeClosed {
+	if c.writeClosed.Load() {
 		return 0, io.ErrClosedPipe
 	}
 	var n int
@@ -341,16 +352,39 @@ func (c *conn) Write(p []byte) (int, error) {
 func (c *conn) CloseWrite() error {
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
-	if !c.writeClosed {
-		c.writeClosed = true
+	if !c.writeClosed.Swap(true) {
 		close(c.writes)
 	}
 	return nil
 }
 
+// A peer that stops reading must not hold a closing connection forever.
+const closeTimeout = 5 * time.Second
+
 func (c *conn) Close() error {
-	c.cancel()
-	return nil
+	defer c.cancel()
+	// Close normally aborts outstanding I/O. After both half-closes, wait
+	// for the engine to consume the last write and report the RPC status.
+	if !c.readEOF.Load() || !c.writeClosed.Load() {
+		return nil
+	}
+	select {
+	case <-c.recvDone:
+		return c.finalErr
+	default:
+	}
+	timer := time.NewTimer(closeTimeout)
+	defer timer.Stop()
+	select {
+	case <-c.recvDone:
+		return c.finalErr
+	case <-c.closed:
+		return net.ErrClosed
+	case <-c.writeDeadline.wait():
+		return os.ErrDeadlineExceeded
+	case <-timer.C:
+		return os.ErrDeadlineExceeded
+	}
 }
 
 func (c *conn) LocalAddr() net.Addr  { return addr{} }

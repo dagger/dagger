@@ -999,6 +999,16 @@ func (ServiceEndpointSuite) TestHostTunnel(ctx context.Context, t *testctx.T) {
 		}
 	})
 
+	t.Run("unknown endpoint leaves host port free", func(ctx context.Context, t *testctx.T) {
+		port := freeHostPort(t)
+		tunnel := q.Host().Tunnel(newWeb().WithTCPPort("tcp-80", port))
+		_, err := tunnel.Address(ctx, "nope")
+		requireErrOut(t, err, `no TCP endpoint "nope"`)
+		ln, err := net.Listen("tcp", fmt.Sprintf("0.0.0.0:%d", port))
+		require.NoError(t, err)
+		require.NoError(t, ln.Close())
+	})
+
 	t.Run("unknown endpoint fails", func(ctx context.Context, t *testctx.T) {
 		web := newWeb()
 		svc := web.WithEndpoint("tcp-80", web.Endpoint("tcp-80").WithTCPPort(0))
