@@ -18,6 +18,7 @@ import (
 	"github.com/dagger/dagger/dagql"
 	"github.com/dagger/dagger/engine/cachevolumedir"
 	"github.com/dagger/dagger/engine/engineutil"
+	"github.com/dagger/dagger/engine/snapshots/testutil"
 	"github.com/dagger/dagger/engine/telemetryattrs"
 	"github.com/dagger/dagger/internal/buildkit/solver/pb"
 	"github.com/dagger/dagger/internal/buildkit/util/network"
@@ -142,59 +143,117 @@ func TestGracefulStopWithDiscardedStateKeepsWhatOutlivesTheEngine(t *testing.T) 
 	require.ElementsMatch(t, []string{"mid", "new"}, keys, "the next engine doesn't get the volumes within their capacity")
 }
 
-func TestDiscardedStateStopDoesntWaitForCacheVolumeDeletions(t *testing.T) {
-	// with state.discarded, the stop collects the cache volume directory
-	// within its capacity but doesn't wait for the deletions it starts: the
-	// directory's next owner finishes them in the background
-	srv := newGracefulStopServer(t, filepath.Join(t.TempDir(), "cache.db"))
-	srv.stateDiscarded = true
+func TestStopDoesntWaitForCacheVolumeDeletions(t *testing.T) {
+	// the stop collects the cache volume directory within its capacity,
+	// whether it keeps its state or not, but doesn't wait for the deletions it
+	// starts: the directory's next owner finishes them in the background
+	for _, discarded := range []bool{true, false} {
+		t.Run(fmt.Sprintf("discarded=%t", discarded), func(t *testing.T) {
+			srv := newGracefulStopServer(t, filepath.Join(t.TempDir(), "cache.db"))
+			srv.stateDiscarded = discarded
+			srv.localCacheGCEnabled = true
+
+			const mib = 1 << 20
+			dir := filepath.Join(t.TempDir(), "cache-volumes")
+			held := make(chan struct{})
+			t.Cleanup(func() { close(held) })
+			var clock atomic.Int64
+			store, err := cachevolumedir.Open(dir, cachevolumedir.Options{
+				EngineVersion: "test",
+				Now:           func() time.Time { return time.Unix(clock.Add(60), 0) },
+				RemoveAll: func(path string) error {
+					<-held
+					return os.RemoveAll(path)
+				},
+			})
+			require.NoError(t, err)
+			srv.cacheVolumeDir = store
+			srv.cacheVolumesCfg.CapacityBytes = 3 * mib
+			for _, key := range []string{"old", "mid", "new"} {
+				pin, err := store.Acquire(t.Context(), cachevolumedir.Identity{Key: key}, true, func(context.Context, string) error { return nil })
+				require.NoError(t, err)
+				require.NoError(t, os.WriteFile(filepath.Join(pin.Path(), "f"), make([]byte, mib), 0o644))
+				pin.Release()
+			}
+
+			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+			defer cancel()
+			srv.BeginGracefulStop()
+			start := time.Now()
+			require.NoError(t, srv.GracefulStop(ctx))
+			require.Less(t, time.Since(start), 5*time.Second, "the stop waited for the deletion it started")
+			require.True(t, store.Closed(), "the directory wasn't given up")
+
+			next, err := cachevolumedir.Open(dir, cachevolumedir.Options{EngineVersion: "test"})
+			require.NoError(t, err)
+			defer func() { require.NoError(t, next.Close()) }()
+			entries, _, err := next.Usage(t.Context())
+			require.NoError(t, err)
+			var keys []string
+			for _, e := range entries {
+				keys = append(keys, e.Identity.Key)
+			}
+			require.ElementsMatch(t, []string{"mid", "new"}, keys, "the stop didn't collect the directory within its capacity")
+			require.NoError(t, next.WaitRemovals(t.Context()))
+			trash, err := os.ReadDir(filepath.Join(dir, "v1", "trash"))
+			require.NoError(t, err)
+			require.Empty(t, trash, "the next owner didn't finish the deletion")
+		})
+	}
+}
+
+// A stop that keeps its state neither prunes the dagql cache nor collects
+// snapshot garbage: either can take longer than the stop's whole budget (the
+// prune sizes what the sessions wrote first), and a stop out of time saves
+// nothing. The next engine's first pass does both.
+func TestGracefulStopWithKeptStateDoesntPruneOrCollectGarbage(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "cache.db")
+	srv := newGracefulStopServer(t, path)
 	srv.localCacheGCEnabled = true
-
-	const mib = 1 << 20
-	dir := filepath.Join(t.TempDir(), "cache-volumes")
-	held := make(chan struct{})
-	t.Cleanup(func() { close(held) })
-	var clock atomic.Int64
-	store, err := cachevolumedir.Open(dir, cachevolumedir.Options{
-		EngineVersion: "test",
-		Now:           func() time.Time { return time.Unix(clock.Add(60), 0) },
-		RemoveAll: func(path string) error {
-			<-held
-			return os.RemoveAll(path)
-		},
-	})
-	require.NoError(t, err)
-	srv.cacheVolumeDir = store
-	srv.cacheVolumesCfg.CapacityBytes = 3 * mib
-	for _, key := range []string{"old", "mid", "new"} {
-		pin, err := store.Acquire(t.Context(), cachevolumedir.Identity{Key: key}, true, func(context.Context, string) error { return nil })
-		require.NoError(t, err)
-		require.NoError(t, os.WriteFile(filepath.Join(pin.Path(), "f"), make([]byte, mib), 0o644))
-		pin.Release()
+	// the disk policy prunes everything released, and the dagql cache is over
+	// its maximum
+	srv.workerGCPolicies = []dagqlCachePrunePolicy{{All: true}}
+	srv.dagqlCacheMaxEstimatedBytes = 2
+	srv.dagqlCacheTargetEstimatedBytes = 1
+	// a prune sizes this result for as long as its context allows
+	walk := &blockingSize{Int: dagql.NewInt(1), started: make(chan struct{}), release: make(chan struct{})}
+	t.Cleanup(func() { walk.releaseOnce.Do(func() { close(walk.release) }) })
+	for i, value := range []dagql.Typed{walk, dagql.NewInt(2)} {
+		session := fmt.Sprintf("released-%d", i)
+		ctx := addGCTestPersistable(t, srv.engineCache, session, fmt.Sprintf("releasedRoot%d", i), value)
+		require.NoError(t, srv.engineCache.ReleaseSession(ctx, session))
 	}
+	retained := srv.engineCache.EntryStats().RetainedCalls
 
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-	defer cancel()
-	srv.BeginGracefulStop()
+	store := testutil.NewStore(t)
+	garbage := newSnapshotGarbage(store.DB, store.Manager)
+	require.NoError(t, garbage.CollectIfPending(t.Context()))
+	released, owner := store.Build(t, nil, "released", "released data")
+	releasedID := released.SnapshotID()
+	require.NoError(t, released.Release(t.Context()))
+	require.NoError(t, store.Manager.RemoveLease(t.Context(), owner))
+	require.True(t, garbage.pending.Load())
+	srv.snapshotGarbage = garbage
+
 	start := time.Now()
-	require.NoError(t, srv.GracefulStop(ctx))
-	require.Less(t, time.Since(start), 5*time.Second, "the stop waited for the deletion it started")
-	require.True(t, store.Closed(), "the directory wasn't given up")
+	require.NoError(t, srv.GracefulStop(boundedContext(t)))
+	require.Less(t, time.Since(start), 5*time.Second, "the stop took as long as a prune")
 
-	next, err := cachevolumedir.Open(dir, cachevolumedir.Options{EngineVersion: "test"})
-	require.NoError(t, err)
-	defer func() { require.NoError(t, next.Close()) }()
-	entries, _, err := next.Usage(t.Context())
-	require.NoError(t, err)
-	var keys []string
-	for _, e := range entries {
-		keys = append(keys, e.Identity.Key)
+	select {
+	case <-walk.started:
+		t.Fatal("the stop sized what a prune would remove")
+	default:
 	}
-	require.ElementsMatch(t, []string{"mid", "new"}, keys, "the stop didn't collect the directory within its capacity")
-	require.NoError(t, next.WaitRemovals(t.Context()))
-	trash, err := os.ReadDir(filepath.Join(dir, "v1", "trash"))
+	require.True(t, garbage.pending.Load(), "the stop collected snapshot garbage")
+	requireSnapshotExists(t, store, releasedID)
+
+	// what the stop saved holds everything the cache retained, so the next
+	// engine reads it
+	require.GreaterOrEqual(t, srv.engineCache.PersistedResults(), retained, "the stop pruned the cache")
+	reopened, err := dagql.NewCache(t.Context(), path, nil, nil)
 	require.NoError(t, err)
-	require.Empty(t, trash, "the next owner didn't finish the deletion")
+	defer func() { require.NoError(t, reopened.CloseDiscardingPersistence()) }()
+	require.Equal(t, dagql.CachePersistenceResetNone, reopened.PersistenceResetReason())
 }
 
 func TestGracefulStopEndsTheRunningGC(t *testing.T) {

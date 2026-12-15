@@ -34,7 +34,6 @@ type localCacheGCReason uint8
 const (
 	localCacheGCScheduled localCacheGCReason = iota
 	localCacheGCMonitor
-	localCacheGCGracefulShutdown
 )
 
 // resolveDagqlCacheGCConfig resolves the ceiling of the dagql cache's memory
@@ -418,30 +417,21 @@ func (srv *Server) gcIfLocalCachePressure() {
 }
 
 func (srv *Server) gcLocked(ctx context.Context, reason localCacheGCReason) error {
-	if srv.isShuttingDown() && reason != localCacheGCGracefulShutdown {
+	if srv.isShuttingDown() {
 		return nil
 	}
 
-	var rerr error
-	if reason == localCacheGCGracefulShutdown {
-		// The directory goes first at shutdown: it's cheap, and it decides
-		// whether the directory handed to the next engine stays under its
-		// cap.
-		rerr = srv.collectCacheVolumeDirAtShutdown(ctx)
-	}
-
 	srv.releaseIdleSharedMounts(ctx)
-	rerr = errors.Join(rerr, srv.pruneLocalCacheLocked(ctx, reason))
-	if reason != localCacheGCGracefulShutdown && srv.localCacheGCEnabled {
+	rerr := srv.pruneLocalCacheLocked(ctx, reason)
+	if srv.localCacheGCEnabled {
 		if _, err := srv.collectCacheVolumeDir(ctx, false); err != nil {
 			bklog.G(ctx).Errorf("cache volume directory gc error: %+v", err)
 			rerr = errors.Join(rerr, err)
 		}
 	}
 
-	// An abandoned pass, or a stop out of time, doesn't start collecting
-	// garbage: containerd removes directories to the end once it starts,
-	// whatever the context.
+	// A pass the stop abandoned doesn't start collecting garbage: containerd
+	// removes directories to the end once it starts, whatever the context.
 	if err := ctx.Err(); err != nil {
 		return errors.Join(rerr, err)
 	}
@@ -523,11 +513,10 @@ func (srv *Server) pruneLocalCacheLocked(ctx context.Context, reason localCacheG
 		dagql.WithRemovableOnly(),
 	)
 	srv.emitPruneEvent(report.DroppedEdges)
-	if report.RemovedPersistedRootCount > 0 && reason != localCacheGCGracefulShutdown && ctx.Err() == nil {
+	if report.RemovedPersistedRootCount > 0 && ctx.Err() == nil {
 		// This pass already runs in the background. The engine is about to
-		// exit when the pass runs for the shutdown, or when a stop has
-		// abandoned it, and the stop waits for gcmu, which the return holds
-		// while it copies databases.
+		// exit when a stop has abandoned it, and the stop waits for gcmu,
+		// which the return holds while it copies databases.
 		srv.memoryReturner.returnNow()
 	}
 	if err != nil {

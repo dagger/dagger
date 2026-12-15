@@ -1095,12 +1095,21 @@ func (srv *Server) Clients() []string {
 // directories: containerd finishes those whatever the context, and a stop
 // that keeps its state waits for them.
 //
+// The stop runs no collection of its own beyond the cache volume directory's:
+// it neither prunes the dagql cache nor collects snapshot garbage. A pass can
+// take longer than the stop's whole budget (it sizes what the sessions wrote
+// before it removes anything), and a stop that overran its budget would save
+// nothing, so the next engine would discard the state. The cost is that the
+// stop can save a cache above its limits and leave snapshot garbage on disk.
+// They stay until the next engine's first pass, which runs a second after it
+// starts, prunes the cache and collects the snapshot garbage.
+//
 // When the state directory is discarded (stateDiscarded), nothing reads it
 // again, so the stop does only what outlives the engine: the remote cache
 // exports, the sessions' end and the telemetry flushes, and the cache volume
 // directory's collection and close. It doesn't wait for the abandoned
-// collection to let go, and it neither prunes, saves the cache, closes the
-// DBs, releases read-only mounts nor releases the network namespaces.
+// collection to let go, and it doesn't save the cache, close the DBs, release
+// read-only mounts nor release the network namespaces.
 func (srv *Server) GracefulStop(ctx context.Context) error {
 	srv.BeginGracefulStop()
 
@@ -1219,8 +1228,7 @@ func (srv *Server) GracefulStop(ctx context.Context) error {
 	}
 
 	// Shared read-only mounts nobody is using, and the releases running in
-	// the background, are released before the final collection and before
-	// the metadata DBs close.
+	// the background, are released before the metadata DBs close.
 	if releaser, ok := srv.workerCache.(bkcache.ReadOnlyMountReleaser); ok && !discard {
 		stopPhase("wait for read-only mount releases", releaser.WaitForBackgroundReleases)
 	}
@@ -1323,27 +1331,21 @@ func (srv *Server) GracefulStop(ctx context.Context) error {
 }
 
 // collectAtStop runs the stop's garbage collection, as one stop phase: the
-// prune, or, with the state discarded, only the part of it that outlives the
-// engine, the cache volume directory's collection, which keeps the volumes
-// handed to the next engine within their capacity.
+// cache volume directory's collection, which keeps the volumes handed to the
+// next engine within their capacity. It's cheap, and it has to happen at the
+// stop, since no later pass runs in this engine.
+//
+// The stop neither prunes the dagql cache nor collects snapshot garbage,
+// whether it keeps its state or not (see GracefulStop).
 func (srv *Server) collectAtStop(ctx context.Context, stopPhase func(string, func())) (err error) {
-	if !srv.localCacheGCEnabled {
+	if !srv.localCacheGCEnabled || srv.cacheVolumeDir == nil {
 		return nil
 	}
-	switch {
-	case !srv.stateDiscarded && srv.engineCache != nil:
-		stopPhase("prune local cache", func() {
-			if gcErr := srv.gcLocked(ctx, localCacheGCGracefulShutdown); gcErr != nil {
-				err = fmt.Errorf("failed to prune local cache during graceful shutdown: %w", gcErr)
-			}
-		})
-	case srv.stateDiscarded && srv.cacheVolumeDir != nil:
-		stopPhase("collect cache volume directory", func() {
-			if gcErr := srv.collectCacheVolumeDirAtShutdown(ctx); gcErr != nil {
-				err = fmt.Errorf("failed to collect cache volume directory during graceful shutdown: %w", gcErr)
-			}
-		})
-	}
+	stopPhase("collect cache volume directory", func() {
+		if gcErr := srv.collectCacheVolumeDirAtShutdown(ctx); gcErr != nil {
+			err = fmt.Errorf("failed to collect cache volume directory during graceful shutdown: %w", gcErr)
+		}
+	})
 	return err
 }
 

@@ -875,26 +875,21 @@ func TestMetadataPruneMonitorBlockSuppressesOnlyStructuralStage(t *testing.T) {
 }
 
 func TestLifecycleGCIgnoresMetadataPruneBlock(t *testing.T) {
-	for _, reason := range []localCacheGCReason{localCacheGCScheduled, localCacheGCGracefulShutdown} {
-		reason := reason
-		t.Run(fmt.Sprintf("reason-%d", reason), func(t *testing.T) {
-			cache := newGCTestCache(t)
-			ctx := addGCTestPersistable(t, cache, "metadata-lifecycle", "metadataLifecycle", dagql.NewInt(1))
-			require.NoError(t, cache.ReleaseSession(ctx, "metadata-lifecycle"))
-			estimate := cache.MetadataEstimate()
-			srv := &Server{
-				rootDir:                        t.TempDir(),
-				engineCache:                    cache,
-				localCacheGCEnabled:            true,
-				dagqlCacheMaxEstimatedBytes:    estimate.EstimatedBytes - 1,
-				dagqlCacheTargetEstimatedBytes: 1,
-			}
-			srv.metadataPruneMonitorBlocked.Store(true)
-			require.NoError(t, srv.gcLocked(t.Context(), reason))
-			require.Zero(t, cache.EntryStats().RetainedCalls)
-			require.False(t, srv.metadataPruneMonitorBlocked.Load())
-		})
+	cache := newGCTestCache(t)
+	ctx := addGCTestPersistable(t, cache, "metadata-lifecycle", "metadataLifecycle", dagql.NewInt(1))
+	require.NoError(t, cache.ReleaseSession(ctx, "metadata-lifecycle"))
+	estimate := cache.MetadataEstimate()
+	srv := &Server{
+		rootDir:                        t.TempDir(),
+		engineCache:                    cache,
+		localCacheGCEnabled:            true,
+		dagqlCacheMaxEstimatedBytes:    estimate.EstimatedBytes - 1,
+		dagqlCacheTargetEstimatedBytes: 1,
 	}
+	srv.metadataPruneMonitorBlocked.Store(true)
+	require.NoError(t, srv.gcLocked(t.Context(), localCacheGCScheduled))
+	require.Zero(t, cache.EntryStats().RetainedCalls)
+	require.False(t, srv.metadataPruneMonitorBlocked.Load())
 }
 
 func TestGCSessionCompletionClearsMetadataPruneBlock(t *testing.T) {
@@ -1244,16 +1239,6 @@ func TestAutomaticMetadataPruneReturnsMemoryOnlyAfterRemovingRoots(t *testing.T)
 		require.NoError(t, srv.gcLocked(t.Context(), localCacheGCScheduled))
 		require.Zero(t, cache.EntryStats().RetainedCalls)
 		require.Equal(t, int32(1), returns.Load())
-	})
-
-	// The engine is about to exit.
-	t.Run("at graceful shutdown", func(t *testing.T) {
-		t.Parallel()
-		srv, cache := newMetadataPressureServer(t, 2, false)
-		returns := countMemoryReturns(srv)
-		require.NoError(t, srv.gcLocked(t.Context(), localCacheGCGracefulShutdown))
-		require.Zero(t, cache.EntryStats().RetainedCalls)
-		require.Zero(t, returns.Load())
 	})
 }
 
