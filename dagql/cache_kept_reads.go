@@ -1,8 +1,11 @@
 package dagql
 
 import (
+	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"math"
 	"slices"
 
 	persistdb "github.com/dagger/dagger/dagql/persistdb"
@@ -83,22 +86,41 @@ type preparedKeptRead struct {
 	record []byte
 }
 
-// compressKeptRead compresses what the Cloud keeps of the read index.
+// compressKeptRead compresses what the Cloud keeps of the read index: the
+// length of raw, as a uvarint, and raw compressed with zstd. The length is how
+// much of a bundle's JSON raw is, which a price of the bundle
+// (keptRead.wireBytes) takes without decompressing anything: zstd leaves the
+// length of an input of less than 256 bytes out of its frame.
 func compressKeptRead(raw []byte) ([]byte, error) {
 	enc, _, err := storedBodyCodec()
 	if err != nil {
 		return nil, err
 	}
-	return enc.EncodeAll(raw, make([]byte, 0, len(raw)/2+16)), nil
+	out := binary.AppendUvarint(make([]byte, 0, len(raw)/2+16), uint64(len(raw)))
+	return enc.EncodeAll(raw, out), nil
+}
+
+// keptReadRawBytes returns the length compressKeptRead put before what it
+// compressed, and where the compressed bytes begin.
+func keptReadRawBytes(packed []byte) (int64, int, error) {
+	length, n := binary.Uvarint(packed)
+	if n <= 0 || length > math.MaxInt64 {
+		return 0, 0, errors.New("it has no length")
+	}
+	return int64(length), n, nil
 }
 
 // decompressKeptRead is compressKeptRead's inverse.
-func decompressKeptRead(raw []byte) ([]byte, error) {
+func decompressKeptRead(packed []byte) ([]byte, error) {
+	_, n, err := keptReadRawBytes(packed)
+	if err != nil {
+		return nil, err
+	}
 	_, dec, err := storedBodyCodec()
 	if err != nil {
 		return nil, err
 	}
-	return dec.DecodeAll(raw, nil)
+	return dec.DecodeAll(packed[n:], nil)
 }
 
 // prepareKeptRead makes a record of a bundle, decoded already, as the Cloud
@@ -241,8 +263,10 @@ func (c *Cache) replaceKeptReadsLocked(entry *sharedResult) {
 
 // transferred makes the record a bundle carries of a kept one: what an engine
 // sent, which is what a bundle of the Cloud sends it. A record that can't be
-// read is an error of that record alone.
-func (r *keptRead) transferred() (TransferredRead, error) {
+// read is an error of that record alone. plans holds the steps of the plans
+// already read, by digest, which the records of a bundle share: a plan that
+// many records read by is decompressed once.
+func (r *keptRead) transferred(plans map[digest.Digest]json.RawMessage) (TransferredRead, error) {
 	raw, err := decompressKeptRead(r.record)
 	if err != nil {
 		return TransferredRead{}, fmt.Errorf("read record %s: %w", r.key, err)
@@ -254,11 +278,58 @@ func (r *keptRead) transferred() (TransferredRead, error) {
 	if rec.Plan != r.plan.digest {
 		return TransferredRead{}, fmt.Errorf("read record %s: reads by plan %s, kept with %s", r.key, rec.Plan, r.plan.digest)
 	}
-	steps, err := decompressKeptRead(r.plan.steps)
-	if err != nil {
-		return TransferredRead{}, fmt.Errorf("read plan %s: %w", r.plan.digest, err)
+	steps, ok := plans[r.plan.digest]
+	if !ok {
+		if steps, err = decompressKeptRead(r.plan.steps); err != nil {
+			return TransferredRead{}, fmt.Errorf("read plan %s: %w", r.plan.digest, err)
+		}
+		plans[r.plan.digest] = steps
 	}
 	return TransferredRead{Base: rec.Base, Plan: rec.Plan, Steps: steps, Return: rec.Return, NonRev: rec.NonRev, Answers: rec.Answers}, nil
+}
+
+// transferredKeptReads makes the records a bundle carries of those the Cloud
+// keeps for an entry or a call, in the order every bundle of them has. A
+// record that can't be read is left out with a log: what a function read is a
+// cache of what it does, and one record is no reason to fail a bundle.
+func (build *storedBundleBuild) transferredKeptReads(reads []*keptRead) []TransferredRead {
+	if len(reads) == 0 {
+		return nil
+	}
+	if build.readPlans == nil {
+		build.readPlans = make(map[digest.Digest]json.RawMessage)
+	}
+	var out []TransferredRead
+	for _, r := range reads {
+		sent, err := r.transferred(build.readPlans)
+		if err != nil {
+			slog.Warn("a read record is left out of a bundle: it can't be read", "record", r.key, "err", err)
+			continue
+		}
+		out = append(out, sent)
+	}
+	sortTransferredReads(out)
+	return out
+}
+
+// keptReadStepsField is what a record adds to a bundle beside what it keeps
+// (keptReadRecord) and the plan's steps: the field they are in, and its comma.
+const keptReadStepsField = int64(len(`"steps":,`))
+
+// wireBytes is the length of the record's JSON in a bundle (transferred): what
+// it keeps and its plan's steps, which are the lengths compressKeptRead put
+// before them. A record that can't be read has none, and a bundle leaves it
+// out.
+func (r *keptRead) wireBytes() int64 {
+	record, _, err := keptReadRawBytes(r.record)
+	if err != nil {
+		return 0
+	}
+	steps, _, err := keptReadRawBytes(r.plan.steps)
+	if err != nil {
+		return 0
+	}
+	return record + steps + keptReadStepsField
 }
 
 // keptReadForRow makes the record a saved row holds, to be kept with plan, the
