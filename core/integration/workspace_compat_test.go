@@ -913,7 +913,7 @@ func (WorkspaceCompatSuite) TestCompatMigrationPortMappings(ctx context.Context,
 	require.Contains(t, configOut, "backendPort = 80")
 
 	out, err := ctr.
-		With(daggerUpVerify("", "http://localhost:3000", "nginx",
+		With(daggerUpVerify("", "http://127.0.0.1:3000", "nginx",
 			"OK: port mapping works", 120)).
 		CombinedOutput(ctx)
 	require.NoError(t, err)
@@ -955,7 +955,7 @@ func (WorkspaceCompatSuite) TestCompatUpSkipsAndPortMappingsBeforeMigration(ctx 
 	require.Equal(t, "dag://#HelloWithServices.web", strings.TrimSpace(listOut))
 
 	out, err := ctr.
-		With(daggerUpVerify("", "http://localhost:3000", "nginx",
+		With(daggerUpVerify("", "http://127.0.0.1:3000", "nginx",
 			"OK: compat port mapping works", 120)).
 		CombinedOutput(ctx)
 	require.NoError(t, err)

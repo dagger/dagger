@@ -1351,11 +1351,17 @@ func (svc *Service) startTunnel(ctx context.Context, running *RunningService, _ 
 		return fmt.Errorf("failed to get engine client: %w", err)
 	}
 
+	// Service.up and Container.up use this tunnel for port mappings even in
+	// the new API. Only older client views default to all interfaces.
+	srv, err := CurrentDagqlServer(ctx)
+	if err != nil {
+		return err
+	}
+	bindHost := tunnelBindHost(BeforeVersion(engine.ServiceEndpointsVersion).Contains(srv.View))
 	upstream, err := svcs.StartResult(svcCtx, svc.TunnelUpstream, svc.TunnelUpstream.Self().TunnelUpstream.Self() != nil)
 	if err != nil {
 		return fmt.Errorf("start upstream: %w", err)
 	}
-	const bindHost = "0.0.0.0"
 	const dialHost = "127.0.0.1"
 	stopErr := errors.New("service stop called")
 	upstreamExitedErr := errors.New("upstream exited")

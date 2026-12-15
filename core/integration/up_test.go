@@ -122,7 +122,7 @@ func (UpSuite) TestUpPortCollision(ctx context.Context, t *testctx.T) {
 		WithExec([]string{"sh", "-c", `
 dagger --progress=plain start > /tmp/start.log 2>&1 &
 PID=$!
-urls() { grep -o 'ready http://localhost:[0-9]*' /tmp/start.log | cut -d' ' -f2 | sort -u; }
+urls() { grep -o 'ready http://127\.0\.0\.1:[0-9]*' /tmp/start.log | cut -d' ' -f2 | sort -u; }
 i=0
 while [ "$(urls | wc -l)" -lt 2 ] && [ $i -lt 150 ]; do sleep 2; i=$((i+1)); done
 for u in $(urls); do echo "URL $u $(wget -qO- "$u")"; done
@@ -133,10 +133,10 @@ wait $PID 2>/dev/null
 		CombinedOutput(ctx)
 	require.NoError(t, err)
 	require.NotContains(t, out, "FAIL", out)
-	require.Contains(t, out, "URL http://localhost:8080 ", out)
+	require.Contains(t, out, "URL http://127.0.0.1:8080 ", out)
 	require.Contains(t, out, "first", out)
 	require.Contains(t, out, "second", out)
-	require.Equal(t, 2, strings.Count(out, "URL http://localhost:"), out)
+	require.Equal(t, 2, strings.Count(out, "URL http://127.0.0.1:"), out)
 }
 
 func (UpSuite) TestUpEndpoints(ctx context.Context, t *testctx.T) {
@@ -144,30 +144,45 @@ func (UpSuite) TestUpEndpoints(ctx context.Context, t *testctx.T) {
 	modGen, err := upTestEnv(t, c)
 	require.NoError(t, err)
 
-	t.Run("IP endpoints are skipped", func(ctx context.Context, t *testctx.T) {
-		// The service has a TCP endpoint and an IP endpoint. A host tunnel
-		// forwards only TCP: dagger start forwards the TCP endpoint.
-		out, err := modGen.
-			WithWorkdir("endpoints-start").
-			WithExec([]string{"sh", "-c", `
-dagger --progress=plain start > /tmp/start.log 2>&1 &
+	for _, tc := range []struct {
+		name         string
+		flag         string
+		wantExternal bool
+	}{
+		{"IP endpoints are skipped", "", false},
+		{"all interfaces", "--all-interfaces", true},
+	} {
+		t.Run(tc.name, func(ctx context.Context, t *testctx.T) {
+			// The service has a TCP endpoint and an IP endpoint. A host tunnel
+			// forwards only TCP: dagger start forwards the TCP endpoint.
+			out, err := modGen.
+				WithWorkdir("endpoints-start").
+				WithExec([]string{"sh", "-c", `
+dagger --progress=plain start ${1:+"$1"} > /tmp/start.log 2>&1 &
 PID=$!
 i=0
 while ! grep -q 'ready http://' /tmp/start.log && kill -0 $PID 2>/dev/null && [ $i -lt 150 ]; do sleep 2; i=$((i+1)); done
 READY=$(grep -o 'ready http://.*' /tmp/start.log | head -n1)
 echo "READY $READY"
-for u in $(echo "$READY" | grep -o 'http://localhost:[0-9]*'); do echo "URL $u $(wget -qO- "$u")"; done
+for u in $(echo "$READY" | grep -o 'http://127\.0\.0\.1:[0-9]*'); do echo "URL $u $(wget -qO- "$u")"; done
+host=$(ip -4 addr show scope global | awk '$1 == "inet" {split($2, a, "/"); print a[1]; exit}')
+[ -n "$host" ] || echo "FAIL: missing host address"
+if wget -T 3 -qO /tmp/external "http://$host:8080"; then
+    echo "EXTERNAL $(cat /tmp/external)"
+fi
 kill $PID 2>/dev/null
 wait $PID 2>/dev/null
 [ -n "$READY" ] || { echo "FAIL: not ready"; tail -50 /tmp/start.log; }
-`}).
-			CombinedOutput(ctx)
-		require.NoError(t, err)
-		require.NotContains(t, out, "FAIL", out)
-		require.Equal(t, 1, strings.Count(out, "URL http://localhost:"), out)
-		require.Contains(t, out, "URL http://localhost:8080 endpoint-web", out)
-		require.NotContains(t, out, "endpoint-raw", out)
-	})
+`, "sh", tc.flag}).
+				CombinedOutput(ctx)
+			require.NoError(t, err)
+			require.NotContains(t, out, "FAIL", out)
+			require.Equal(t, 1, strings.Count(out, "URL http://127.0.0.1:"), out)
+			require.Contains(t, out, "URL http://127.0.0.1:8080 endpoint-web", out)
+			require.NotContains(t, out, "endpoint-raw", out)
+			require.Equal(t, tc.wantExternal, strings.Contains(out, "EXTERNAL endpoint-web"), out)
+		})
+	}
 
 	t.Run("a taken mapped port fails", func(ctx context.Context, t *testctx.T) {
 		out, err := modGen.
@@ -243,7 +258,7 @@ func (UpSuite) TestUpServiceBinding(ctx context.Context, t *testctx.T) {
 		// (redis:6379) via withServiceBinding. Backend starts as an internal
 		// service binding. Only frontend gets a host tunnel on port 80.
 		out, err := modGen.
-			With(daggerUpVerify("frontend", "http://localhost:80", "nginx",
+			With(daggerUpVerify("frontend", "http://127.0.0.1:80", "nginx",
 				"OK: single service with binding works", 120)).
 			CombinedOutput(ctx)
 		require.NoError(t, err)
@@ -255,7 +270,7 @@ func (UpSuite) TestUpServiceBinding(ctx context.Context, t *testctx.T) {
 		// standalone +up service AND a service binding inside frontend
 		// (nginx:80). Dagql dedup ensures only one backend instance runs.
 		out, err := modGen.
-			With(daggerUpVerify("", "http://localhost:80", "nginx",
+			With(daggerUpVerify("", "http://127.0.0.1:80", "nginx",
 				"OK: all services with dedup works", 180)).
 			CombinedOutput(ctx)
 		require.NoError(t, err)
@@ -737,7 +752,7 @@ func (UpSuite) TestUpRunService(ctx context.Context, t *testctx.T) {
 	// Run "dagger start web" in the background, wait for the tunneled port to
 	// respond, verify the nginx welcome page, then stop.
 	out, err := modGen.
-		With(daggerUpVerify("web", "http://localhost:80", "nginx",
+		With(daggerUpVerify("web", "http://127.0.0.1:80", "nginx",
 			"OK: service responded", 120)).
 		CombinedOutput(ctx)
 	require.NoError(t, err)
@@ -776,7 +791,7 @@ backendPort = 80
 `)
 
 	out, err := ctr.
-		With(daggerUpVerify("", "http://localhost:3000", "nginx",
+		With(daggerUpVerify("", "http://127.0.0.1:3000", "nginx",
 			"OK: port mapping works", 120)).
 		CombinedOutput(ctx)
 	require.NoError(t, err)

@@ -117,14 +117,18 @@ defmodule Dagger.Host do
   @doc """
   Make the TCP endpoints of a service available on the host, at their TCP ports.
 
-  The tunnel listens on all network interfaces of the host. An endpoint with the TCP port 0 gets a random port.
+  The tunnel listens on 127.0.0.1 by default. Port 0 selects a free host port.
 
   It fails for an endpoint at the forward level IP. It skips UDP endpoints.
   """
-  @spec tunnel(t(), Dagger.Service.t()) :: Dagger.HostTunnel.t()
-  def tunnel(%__MODULE__{} = host, service) do
+  @spec tunnel(t(), Dagger.Service.t(), [{:all_interfaces, boolean() | nil}]) ::
+          Dagger.HostTunnel.t()
+  def tunnel(%__MODULE__{} = host, service, optional_args \\ []) do
     query_builder =
-      host.query_builder |> QB.select("tunnel") |> QB.put_arg("service", Dagger.ID.id!(service))
+      host.query_builder
+      |> QB.select("tunnel")
+      |> QB.put_arg("service", Dagger.ID.id!(service))
+      |> QB.maybe_put_arg("allInterfaces", optional_args[:all_interfaces])
 
     %Dagger.HostTunnel{
       query_builder: query_builder,
