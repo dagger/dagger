@@ -6871,6 +6871,12 @@ func (c *Cache) runLazyTask(ctx context.Context, res AnyResult, shared *sharedRe
 			lz.mu.Unlock()
 			return fmt.Errorf("acquire lazy client scope: %w", err)
 		}
+		// The deferred work is the value's, which an earlier call made, and not
+		// the read of whichever function forces it: a function that syncs a
+		// container runs the container's execs under its own read state, and
+		// they would mark it as having read the commit from outside its inputs,
+		// and take the calls they make as its own steps.
+		attemptBase = WithoutReadState(attemptBase)
 		attemptCtx, cancel := context.WithCancelCause(attemptBase)
 		attemptOp, err := c.beginContextOperation(attemptCtx)
 		if err != nil {

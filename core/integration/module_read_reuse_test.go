@@ -64,6 +64,8 @@ type moduleReadReuse struct {
 	// answered them: the calls a module loads and a workspace reads, which are
 	// counted and not listed. The route is "" for a call that ran.
 	inside func(field, outcome, route string) int
+	// insideAny is how many calls of a field the engine made, of any outcome.
+	insideAny func(field string) int
 
 	answeredByRecord         func(t *testctx.T, s span, steps string)
 	answeredByReplayedRecord func(t *testctx.T, s span)
@@ -433,6 +435,15 @@ func newModuleReadReuse(ctx context.Context, t *testctx.T, c *dagger.Client, opt
 		answeredByRecord: answeredByRecord, answeredByReplayedRecord: answeredByReplayedRecord,
 		ranKept: ranKept, ranUnrecorded: ranUnrecorded,
 		inside: func(field, outcome, route string) int { return insideCounts[field+"/"+outcome+"/"+route] },
+		insideAny: func(field string) int {
+			n := 0
+			for key, count := range insideCounts {
+				if strings.HasPrefix(key, field+"/") {
+					n += count
+				}
+			}
+			return n
+		},
 	}
 }
 
@@ -1328,7 +1339,7 @@ func (ModuleSuite) TestGitModuleCallsThatCatchErrorsReturnChangesetsOrPin(ctx co
 	c := connect(ctx, t)
 
 	h := newModuleReadReuse(ctx, t, c)
-	sha := h.sha
+	sha, image := h.sha, h.image
 	call := h.call
 	answeredByRecord := h.answeredByRecord
 	ranKept, ranUnrecorded := h.ranKept, h.ranUnrecorded
@@ -1407,6 +1418,58 @@ func (ModuleSuite) TestGitModuleCallsThatCatchErrorsReturnChangesetsOrPin(ctx co
 	_, spans = call("b", "changes-of-generator")
 	ranUnrecorded(t, spans["Probe.changesOfGenerator"], "resolver_not_cached", "Dep.generated")
 	answeredByRecord(t, spans["Dep.generated"], "0")
+
+	// a function that waits for a process runs the container's deferred work
+	// under its own call, and that work is the container's: it is no read of the
+	// commit by the function, which has a record that is answered at another
+	// commit, whether the process succeeds or fails, and whether the container
+	// was given a directory of the workspace or not
+	//
+	// a process that succeeds
+	runA, spans := call("a", "sync-run", "--image="+image)
+	ranKept(t, spans["Probe.syncRun"])
+	runB, spans := call("b", "sync-run", "--image="+image)
+	answeredByRecord(t, spans["Probe.syncRun"], "0")
+	require.Equal(t, runA, runB)
+	// a process that fails
+	failedRunA, spans := call("a", "catches-failed-run", "--image="+image)
+	ranKept(t, spans["Probe.catchesFailedRun"])
+	require.True(t, strings.HasSuffix(failedRunA, ":true"), failedRunA)
+	failedRunB, spans := call("b", "catches-failed-run", "--image="+image)
+	answeredByRecord(t, spans["Probe.catchesFailedRun"], "0")
+	require.Equal(t, failedRunA, failedRunB)
+	// a process that reads a directory of the workspace: where the directory is
+	// the same, the function's one read is the directory, found by its files, and
+	// no process was made or asked for (the module is the same at d and e, where
+	// only the readme differs, and at a and b, where the file the process reads
+	// does)
+	syncA, spans := call("a", "sync-notes", "--image="+image)
+	ranKept(t, spans["Probe.syncNotes"])
+	require.True(t, strings.HasSuffix(syncA, ":a"), syncA)
+	syncB, spans := call("b", "sync-notes", "--image="+image)
+	ranKept(t, spans["Probe.syncNotes"])
+	require.True(t, strings.HasSuffix(syncB, ":b"), syncB)
+	syncD, spans := call("d", "sync-notes", "--image="+image)
+	ranKept(t, spans["Probe.syncNotes"])
+	require.True(t, strings.HasSuffix(syncD, ":b"), syncD)
+	syncE, spans := call("e", "sync-notes", "--image="+image)
+	answeredByRecord(t, spans["Probe.syncNotes"], "1")
+	require.Equal(t, syncD, syncE)
+	require.Zero(t, h.insideAny("Container.withExec"), "a process was made or asked for")
+	// a container that holds a directory of the workspace, which the function
+	// returns and its caller runs
+	builtA, spans := call("a", "built", "--image="+image, "stdout")
+	ranKept(t, spans["Probe.built"])
+	require.True(t, strings.HasSuffix(builtA, ":a"), builtA)
+	builtB, spans := call("b", "built", "--image="+image, "stdout")
+	ranKept(t, spans["Probe.built"])
+	require.True(t, strings.HasSuffix(builtB, ":b"), builtB)
+	builtD, spans := call("d", "built", "--image="+image, "stdout")
+	ranKept(t, spans["Probe.built"])
+	require.True(t, strings.HasSuffix(builtD, ":b"), builtD)
+	builtE, spans := call("e", "built", "--image="+image, "stdout")
+	answeredByRecord(t, spans["Probe.built"], "1")
+	require.Equal(t, builtD, builtE)
 
 	// a read through the root of the workspace, which has no filter, is a read
 	// of the whole tree: it is answered only where the whole tree is the same
