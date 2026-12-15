@@ -39,7 +39,7 @@ describe("Socket transport", function () {
       {
         Connect(call: grpc.ServerDuplexStream<Message, Message>) {
           assert.equal(call.metadata.get("authorization")[0], "Basic dGVzdDo=")
-          const id = call.metadata.get("dagger-socket-id")[0]
+          const id = call.metadata.get("dagger-object-id")[0]
           if (id === "reject") {
             call.emit("error", {
               code: grpc.status.UNAVAILABLE,

@@ -9,8 +9,8 @@ option go_package = "dagger.io/dagger/engineconn/streams";
 
 // Socket connects to a Socket object.
 service Socket {
-  // Connect opens one connection to the socket that the request names in the
-  // "dagger-socket-id" header. The data goes in both directions. When the
+  // Connect opens a connection. Send the socket ID in the
+  // "dagger-object-id" header. The data goes in both directions. When the
   // connection is open, the response headers include
   // "dagger-socket-connected: true".
   //

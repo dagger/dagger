@@ -114,7 +114,7 @@ class _Target:
         token = base64.b64encode(f"{session.conn.session_token}:".encode()).decode()
         self._headers = {
             "authorization": f"Basic {token}",
-            "dagger-socket-id": socket_id,
+            "dagger-object-id": socket_id,
         }
 
     async def dial(self) -> ByteStream:

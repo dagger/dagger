@@ -126,7 +126,7 @@ class Target {
     signal?.throwIfAborted()
     const metadata = new grpc.Metadata()
     metadata.set("authorization", this.authorization)
-    metadata.set("dagger-socket-id", this.id)
+    metadata.set("dagger-object-id", this.id)
     propagation.inject(context.active(), metadata, {
       set: (headers, key, value) => headers.set(key, value),
     })

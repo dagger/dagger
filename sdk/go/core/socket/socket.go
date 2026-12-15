@@ -168,7 +168,7 @@ func dial(ctx context.Context, client *dagger.Client, id string) (*conn, error) 
 	// the connection, Close owns the lifetime of the RPC.
 	connCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
 	stop := context.AfterFunc(ctx, cancel)
-	rpcCtx := metadata.AppendToOutgoingContext(connCtx, streams.SocketIDMetaKey, id)
+	rpcCtx := metadata.AppendToOutgoingContext(connCtx, streams.ObjectIDMetaKey, id)
 	stream, err := streams.NewSocketClient(cc).Connect(rpcCtx)
 	if err == nil {
 		err = waitConnected(stream)

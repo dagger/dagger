@@ -20,7 +20,7 @@ class _Server(SocketServicer):
         headers = dict(context.invocation_metadata())
         if headers.get("authorization") != "Basic dGVzdDo=":
             await context.abort(grpc.StatusCode.UNAUTHENTICATED, "invalid token")
-        target = headers["dagger-socket-id"]
+        target = headers["dagger-object-id"]
         if target == "reject":
             await context.abort(grpc.StatusCode.UNAVAILABLE, "refused")
         if target == "wait":
