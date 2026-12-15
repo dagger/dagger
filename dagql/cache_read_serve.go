@@ -278,6 +278,11 @@ func (c *Cache) replayReadStep(ctx context.Context, sessionID string, call *Read
 	}
 	takes = takes || meta.AmbientHandle || meta.ClientEffect
 	sel.ReadVerifyNoExec = !takes || meta.PlanHook != nil
+	// A step whose field gave it a manifest digest is answered from the cache
+	// alone, even where it takes what the commit changes. One that finds no
+	// result would read files that no read the cache knows has, so the plan is
+	// not made again, and the function reads them itself if it needs them.
+	sel.ReadVerifyManifest = true
 	if meta.readsCovered() {
 		// What the field reads of the commit from outside its inputs is what
 		// it declares, which the plan holds as its step. It leaves no mark,

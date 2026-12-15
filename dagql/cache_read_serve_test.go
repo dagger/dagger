@@ -12,6 +12,7 @@ import (
 	"github.com/opencontainers/go-digest"
 	"github.com/stretchr/testify/require"
 
+	"github.com/dagger/dagger/dagql/call"
 	"github.com/dagger/dagger/engine"
 )
 
@@ -33,6 +34,9 @@ type serveWorld struct {
 	slots map[sharedResultID]AnyResult
 
 	reads, subs, fns, builds, parents, children, dirs, derives atomic.Int32
+	// manifests is how many reads of a file by its manifest digest ran, and
+	// replayed how many of them a plan made again.
+	manifests, replayed atomic.Int32
 
 	// evidence is the carrier the next call of fnEvidence reports into.
 	evidence *CacheDecision
@@ -301,7 +305,29 @@ func newServeWorld(t *testing.T) *serveWorld {
 	}))
 	child.Spec.ReadMetadata.PlanHook.(*serveHook).stamps = true
 
+	// manifested is a read of a file by a field that knows what it reads
+	// before it runs, as a read of a Git workspace's file does: its digest is
+	// the file's value, and none when the commit has no such file.
+	manifested := NodeFuncWithDynamicInputs("manifested", func(ctx context.Context, self ObjectResult[*cacheTestObject], args pathed) (Int, error) {
+		w.manifests.Add(1)
+		if _, replaying := ctx.Value(activeCommit{}).(int); replaying {
+			w.replayed.Add(1)
+		}
+		return NewInt(w.file(self.Self().Value, args.Path)), nil
+	}, func(_ context.Context, self ObjectResult[*cacheTestObject], args pathed, req *CallRequest) error {
+		if v := w.file(self.Self().Value, args.Path); v >= 0 {
+			req.ExtraDigests = append(req.ExtraDigests, call.ExtraDigest{
+				Label:  call.ExtraDigestLabelManifest,
+				Digest: digest.FromString(fmt.Sprintf("file %s %d", args.Path, v)),
+			})
+		}
+		req.CacheEvidence = w.evidence
+		req.CacheReported = w.evidence != nil
+		return nil
+	})
+
 	Fields[*cacheTestObject]{
+		manifested,
 		Func("read", func(_ context.Context, self *cacheTestObject, args pathed) (Int, error) {
 			w.reads.Add(1)
 			return NewInt(w.file(self.Value, args.Path)), nil
@@ -317,6 +343,15 @@ func newServeWorld(t *testing.T) *serveWorld {
 				return 0, err
 			}
 			return NewInt(run*1000 + a), nil
+		})),
+		// a function that reads its file by the field that knows what it reads
+		module("fnManifest", NodeFunc("fnManifest", func(ctx context.Context, self ObjectResult[*cacheTestObject], _ tagged) (Int, error) {
+			run := int(w.fns.Add(1))
+			res, err := self.Select(ctx, w.srv, Selector{Field: "manifested", Args: []NamedInput{{Name: "path", Value: NewString("a")}}})
+			if err != nil {
+				return 0, err
+			}
+			return NewInt(run*1000 + int(res.Unwrap().(Int))), nil
 		})),
 		// a function that reports what the cache decided for its call
 		module("fnEvidence", NodeFuncWithDynamicInputs("fnEvidence", func(ctx context.Context, self ObjectResult[*cacheTestObject], _ tagged) (Int, error) {
@@ -926,6 +961,104 @@ func TestAModuleFunctionAskedForFromTheCacheAloneThatIsNotAnsweredIsNotExecuted(
 	require.EqualValues(t, 1, w.fns.Load())
 	require.Equal(t, CacheOutcomeHit, w.evidence.Outcome)
 	require.Equal(t, CacheHitRouteReadRecord, w.evidence.HitRoute)
+}
+
+// A call whose field names its result by the files it reads is found by that
+// name from a call on another commit, and runs only when no call read the same.
+// A caller that asks to be answered by the name alone gets a miss, not a run,
+// when nothing has it; a call whose field gives no name is not asked for it.
+func TestACallThatNamesItsFilesIsFoundByThemFromAnotherCommit(t *testing.T) {
+	t.Parallel()
+	w := newServeWorld(t)
+	w.set(1, map[string]int{"a": 5, "b": 1})
+	w.set(2, map[string]int{"a": 5, "b": 2})
+	w.set(3, map[string]int{"a": 6})
+	ask := func(commit int, path string, byManifest bool) (AnyResult, error) {
+		return w.commit(commit).Select(w.ctx, w.srv, Selector{
+			Field:              "manifested",
+			Args:               []NamedInput{{Name: "path", Value: NewString(path)}},
+			ReadVerifyManifest: byManifest,
+		})
+	}
+
+	_, err := ask(1, "a", true)
+	require.ErrorIs(t, err, ErrReadVerifyMiss, "no call has read the file")
+	require.EqualValues(t, 0, w.manifests.Load())
+
+	w.evidence = NewCacheDecision()
+	res, err := ask(1, "a", false)
+	require.NoError(t, err)
+	require.EqualValues(t, 5, res.Unwrap())
+	require.EqualValues(t, 1, w.manifests.Load())
+	require.Equal(t, CacheOutcomeExecuted, w.evidence.Outcome)
+
+	w.evidence = NewCacheDecision()
+	res, err = ask(2, "a", true)
+	require.NoError(t, err, "the commit has the file the first read")
+	require.EqualValues(t, 5, res.Unwrap())
+	require.True(t, res.HitCache())
+	require.EqualValues(t, 1, w.manifests.Load(), "nothing ran")
+	require.Equal(t, CacheOutcomeHit, w.evidence.Outcome)
+	require.Equal(t, CacheHitRouteDigest, w.evidence.HitRoute)
+
+	_, err = ask(3, "a", true)
+	require.ErrorIs(t, err, ErrReadVerifyMiss, "the commit's file is one no call has read")
+	require.EqualValues(t, 1, w.manifests.Load())
+
+	_, err = ask(2, "b", true)
+	require.ErrorIs(t, err, ErrReadVerifyMiss, "another file of the commit has no read either")
+
+	res, err = ask(2, "b", false)
+	require.NoError(t, err)
+	require.EqualValues(t, 2, res.Unwrap())
+	require.EqualValues(t, 2, w.manifests.Load())
+
+	_, err = ask(3, "none", true)
+	require.NoError(t, err, "a file the commit lacks has no name to be looked for by, so the call runs")
+	require.EqualValues(t, 3, w.manifests.Load())
+
+	// a call whose field gives no name is no call to be asked for by it
+	w.set(4, map[string]int{"a": 7})
+	read, err := w.commit(4).Select(w.ctx, w.srv, Selector{
+		Field:              "read",
+		Args:               []NamedInput{{Name: "path", Value: NewString("a")}},
+		ReadVerifyManifest: true,
+	})
+	require.NoError(t, err)
+	require.EqualValues(t, 7, read.Unwrap())
+	require.EqualValues(t, 1, w.reads.Load())
+}
+
+// A plan whose step reads a file by a name the cache knows is made again
+// without running the read, and a plan whose step finds none is dropped without
+// running it: the function runs, and the one read that runs is its own.
+func TestAPlanStepThatNamesItsFilesIsMadeAgainFromTheCacheAlone(t *testing.T) {
+	t.Parallel()
+	w := newServeWorld(t)
+	w.set(1, map[string]int{"a": 5})
+	w.set(2, map[string]int{"a": 5, "noise": 1})
+	w.set(3, map[string]int{"a": 6})
+
+	atA, _ := w.value(1, "fnManifest", "t")
+	require.Equal(t, 1005, atA)
+	require.EqualValues(t, 1, w.fns.Load())
+	require.EqualValues(t, 1, w.manifests.Load())
+
+	atB, resB := w.value(2, "fnManifest", "t")
+	require.Equal(t, atA, atB, "the function's record answers it")
+	require.True(t, resB.HitCache())
+	require.EqualValues(t, 1, w.fns.Load())
+	require.EqualValues(t, 1, w.manifests.Load(), "the plan's read found its files by their name, and ran nothing")
+
+	atC, resC := w.value(3, "fnManifest", "t")
+	require.Equal(t, 2006, atC, "the function ran at the commit whose file differs")
+	require.False(t, resC.HitCache())
+	require.EqualValues(t, 2, w.fns.Load())
+	require.EqualValues(t, 2, w.manifests.Load(), "only the function's own read ran")
+	// The function's read is the same call as the step's, so it would find what
+	// a step that ran had read: the count that tells the two apart is the
+	// reads that the plan made.
+	require.Zero(t, w.replayed.Load(), "the plan's read found no files by their name, and was not run")
 }
 
 // The steps of a plan that take what the commit changes are made as the
