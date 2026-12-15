@@ -147,7 +147,7 @@ func newModuleReadReuse(ctx context.Context, t *testctx.T, c *dagger.Client) *mo
 		t.Helper()
 		raw, err := cloud.reader.
 			WithEnvVariable("CACHEBUSTER", rand.Text()).
-			WithExec([]string{"sh", "-c", `grep -E '"name":"((Probe|Dep|Ctor|Marked|Unmarked|Test|Holder|ProbeBuilder)\.|(ModuleSource\.asModule|Workspace\.file|Workspace\.directory)"|Query\.(test|holder|ctor)")' /events/` + cloud.eventsID + `/v1/traces.json.spans | grep dagger.io/cache.outcome || true`}).
+			WithExec([]string{"sh", "-c", `grep -E '"name":"((Probe|Dep|Ctor|Marked|Unmarked|Test|Holder|ProbeBuilder)\.|(ModuleSource\.asModule|Workspace\.(file|directory|glob|findUp|findRoots))"|Query\.(test|holder|ctor)")' /events/` + cloud.eventsID + `/v1/traces.json.spans | grep dagger.io/cache.outcome || true`}).
 			Stdout(ctx)
 		require.NoError(t, err)
 		var spans []span
@@ -213,7 +213,7 @@ func newModuleReadReuse(ctx context.Context, t *testctx.T, c *dagger.Client) *mo
 		// The calls the engine makes for the function, which a module loads and a
 		// workspace reads, are counted and not listed: there are many.
 		counted := func(name string) bool {
-			return name == "ModuleSource.asModule" || name == "Workspace.file" || name == "Workspace.directory"
+			return name == "ModuleSource.asModule" || strings.HasPrefix(name, "Workspace.")
 		}
 		inside := map[string]int{}
 		insideCounts = map[string]int{}
@@ -237,8 +237,11 @@ func newModuleReadReuse(ctx context.Context, t *testctx.T, c *dagger.Client) *mo
 			t.Logf("%s at %s: %d x %s", want, label, n, what)
 		}
 		delete(decided, "ModuleSource.asModule")
-		delete(decided, "Workspace.file")
-		delete(decided, "Workspace.directory")
+		for name := range decided {
+			if strings.HasPrefix(name, "Workspace.") {
+				delete(decided, name)
+			}
+		}
 		return strings.TrimSpace(out), decided
 	}
 	// callAt runs a function of an object of a module from a client container,
@@ -844,13 +847,22 @@ func (ModuleSuite) TestGitModuleCallsThatShareAWorkspace(ctx context.Context, t 
 // plan makes again find what they read by the files' manifest, which names a
 // read by the files it selects, so none of them reads the commit: they are hits
 // by the route "digest". Where the files differ the function runs, and the only
-// read that runs is its own.
+// read that runs is its own. A function that lists paths of its workspace, with
+// a glob, a search up the tree or a search for roots, is answered the same
+// way where the paths are the same, and its plan checks the list by making the
+// read again, which runs it.
 func (ModuleSuite) TestGitModuleCallsThatReadFilesOfAWorkspace(ctx context.Context, t *testctx.T) {
 	c := connect(ctx, t)
 
 	h := newModuleReadReuse(ctx, t, c)
 	call, inside := h.call, h.inside
 	answeredByReplayedRecord, ranKept := h.answeredByReplayedRecord, h.ranKept
+
+	// A list of paths is checked by running its read, as the files of a read
+	// are found by their manifest.
+	listing := func(field string) bool {
+		return field == "Workspace.glob" || field == "Workspace.findUp" || field == "Workspace.findRoots"
+	}
 
 	for _, tc := range []struct {
 		name     string
@@ -866,6 +878,10 @@ func (ModuleSuite) TestGitModuleCallsThatReadFilesOfAWorkspace(ctx context.Conte
 		{"a copy", "copy-note", "Workspace.directory", []string{"a2"}, "b"},
 		{"a view of files no commit changes", "ctor-files", "Workspace.directory", []string{"a2", "b"}, ""},
 		{"a view of files a commit changes", "notes-files", "Workspace.directory", nil, "a2"},
+		{"a glob of files no commit changes", "glob-config", "Workspace.glob", []string{"a2", "b"}, ""},
+		{"a glob of files a commit changes", "glob-notes", "Workspace.glob", nil, "a2"},
+		{"a search up the tree", "find-config", "Workspace.findUp", []string{"a2", "b"}, ""},
+		{"a search for roots", "roots-of-config", "Workspace.findRoots", []string{"a2", "b"}, ""},
 	} {
 		// one call after the other: the harness reads what the cache decided for
 		// the last command, which another running at the same time would mix
@@ -881,6 +897,10 @@ func (ModuleSuite) TestGitModuleCallsThatReadFilesOfAWorkspace(ctx context.Conte
 			again, spans := call(tag, tc.function)
 			require.Equal(t, first, again, "%s: the files it read did not change at %s", tc.name, tag)
 			answeredByReplayedRecord(t, spans[object])
+			if listing(tc.field) {
+				require.Equal(t, 1, inside(tc.field, "executed", ""), "%s: the plan's read at %s ran, as a list of paths is checked, and the function did not", tc.name, tag)
+				continue
+			}
 			require.Positive(t, inside(tc.field, "hit", "digest"), "%s: the plan's read at %s found its files by their manifest", tc.name, tag)
 			require.Zero(t, inside(tc.field, "executed", ""), "%s: no read ran at %s", tc.name, tag)
 		}
@@ -890,7 +910,7 @@ func (ModuleSuite) TestGitModuleCallsThatReadFilesOfAWorkspace(ctx context.Conte
 		other, spans := call(tc.differs, tc.function)
 		require.NotEqual(t, first, other, "%s: the files it read differ at %s", tc.name, tc.differs)
 		ranKept(t, spans[object])
-		require.Equal(t, 1, inside(tc.field, "executed", ""), "%s: at %s the one read that ran is the function's own", tc.name, tc.differs)
+		require.Equal(t, 1, inside(tc.field, "executed", ""), "%s: at %s the one read that ran is the function's own, or the plan's for a list of paths", tc.name, tc.differs)
 	}
 }
 
