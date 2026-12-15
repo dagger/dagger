@@ -823,6 +823,12 @@ func (r ObjectResult[T]) preselect(ctx context.Context, srv *Server, sel Selecto
 		req.ImplicitInputs = implicitInputs
 	}
 
+	if sel.ReadVerifyManifest && slices.ContainsFunc(req.ExtraDigests, func(extra call.ExtraDigest) bool {
+		return extra.Label == call.ExtraDigestLabelManifest && extra.Digest != ""
+	}) {
+		req.ReadVerifyNoExec = true
+	}
+
 	return r, &preselectResult{
 		inputArgs: inputArgs,
 		request:   req,

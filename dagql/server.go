@@ -2899,6 +2899,14 @@ type Selector struct {
 	// copied onto the call's request only (CallRequest.ReadVerifyNoExec), never
 	// onto the context, so nothing that does run inherits it.
 	ReadVerifyNoExec bool
+
+	// ReadVerifyManifest asks for the same, but only for a call whose field
+	// gave it a manifest digest (call.ExtraDigestLabelManifest). Such a call
+	// is found by that digest when any call has read the same files. When none
+	// has, the files differ from every read the cache knows, and running the
+	// call would read them to find that out, which a caller checking a record
+	// against them has no need of.
+	ReadVerifyManifest bool
 }
 
 func (sel Selector) String() string {

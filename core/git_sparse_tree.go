@@ -24,6 +24,7 @@ import (
 	"github.com/dagger/dagger/util/gitutil"
 	"github.com/dagger/dagger/util/hashutil"
 	"github.com/dagger/dagger/util/layercopy"
+	"github.com/opencontainers/go-digest"
 )
 
 // A sparse tree's snapshot holds its files under gitSparseTreeDir, beside the
@@ -46,8 +47,10 @@ const (
 )
 
 const (
-	gitModeSymlink = "120000"
-	gitModeGitlink = "160000"
+	gitModeFile       = "100644"
+	gitModeExecutable = "100755"
+	gitModeSymlink    = "120000"
+	gitModeGitlink    = "160000"
 )
 
 const gitignoreFile = ".gitignore"
@@ -658,7 +661,17 @@ type gitSparseManifest struct {
 	submodules bool
 	// objects holds each path's mode and object ID, for readFiles; nil for a
 	// tree written before sparse trees listed them.
-	objects map[string]gitTreeEntry
+	objects *gitSparseObjects
+}
+
+// gitSparseObjects is a sparse tree's list of each path's mode and object ID.
+// It also names the attribute and ignore files, found as the list is parsed:
+// identifying a read asks for them each time, and finding them in the list
+// would walk every path of the commit for it.
+type gitSparseObjects struct {
+	byPath         map[string]gitTreeEntry
+	attributeFiles []string
+	ignoreFiles    []string
 }
 
 // gitSparseListKind is one of the two lists a sparse tree's snapshot holds.
@@ -719,7 +732,7 @@ func loadGitSparseManifestWithObjects(ctx context.Context, root dagql.ObjectResu
 	if err != nil {
 		return nil, err
 	}
-	objects, err := loadGitSparseList(ctx, root, gitSparseListObjects, func(data []byte) map[string]gitTreeEntry {
+	objects, err := loadGitSparseList(ctx, root, gitSparseListObjects, func(data []byte) *gitSparseObjects {
 		if data == nil {
 			return nil
 		}
@@ -762,8 +775,8 @@ func readGitSparseList(ctx context.Context, root dagql.ObjectResult[*Directory],
 	return data, nil
 }
 
-func parseGitSparseObjects(data []byte) map[string]gitTreeEntry {
-	objects := map[string]gitTreeEntry{}
+func parseGitSparseObjects(data []byte) *gitSparseObjects {
+	objects := &gitSparseObjects{byPath: map[string]gitTreeEntry{}}
 	for rec := range bytes.SplitSeq(data, []byte{0}) {
 		mode, rest, ok := bytes.Cut(rec, []byte{' '})
 		if !ok {
@@ -773,7 +786,13 @@ func parseGitSparseObjects(data []byte) map[string]gitTreeEntry {
 		if !ok {
 			continue
 		}
-		objects[string(p)] = gitTreeEntry{mode: string(mode), oid: string(oid)}
+		objects.byPath[string(p)] = gitTreeEntry{mode: string(mode), oid: string(oid)}
+		switch path.Base(string(p)) {
+		case ".gitattributes":
+			objects.attributeFiles = append(objects.attributeFiles, string(p))
+		case gitignoreFile:
+			objects.ignoreFiles = append(objects.ignoreFiles, string(p))
+		}
 	}
 	return objects
 }
@@ -889,6 +908,9 @@ func (t *GitSparseTree) ReadFiles(ctx context.Context, dir string, filter CopyFi
 }
 
 func (m *gitSparseManifest) readFiles(dir string, filter CopyFilter) (*GitSparseReadFiles, error) {
+	if m.objects == nil {
+		return nil, errors.New("sparse read files: the tree lists no objects")
+	}
 	dir = strings.TrimPrefix(path.Clean("/"+dir), "/")
 	selected, selectedDirs, err := m.tree.SelectedPaths(dir, layercopy.Filter{Include: filter.Include, Exclude: filter.Exclude})
 	if err != nil {
@@ -916,25 +938,28 @@ func (m *gitSparseManifest) readFiles(dir string, filter CopyFilter) (*GitSparse
 	// Attributes apply to a file from its own directory and every directory
 	// above it; a gitignore filter reads ignore files at, below and above dir.
 	under := func(p, d string) bool { return d == "" || p == d || strings.HasPrefix(p, d+"/") }
-	for p := range m.objects {
-		base := path.Base(p)
+	for _, p := range m.objects.attributeFiles {
 		parent := path.Dir(p)
 		if parent == "." {
 			parent = ""
 		}
-		switch {
-		case base == ".gitattributes":
-			if under(dir, parent) {
+		if under(dir, parent) {
+			paths[p] = struct{}{}
+			continue
+		}
+		for d := range dirs {
+			if under(d, parent) {
 				paths[p] = struct{}{}
-				continue
+				break
 			}
-			for d := range dirs {
-				if under(d, parent) {
-					paths[p] = struct{}{}
-					break
-				}
+		}
+	}
+	if filter.Gitignore {
+		for _, p := range m.objects.ignoreFiles {
+			parent := path.Dir(p)
+			if parent == "." {
+				parent = ""
 			}
-		case base == gitignoreFile && filter.Gitignore:
 			if under(dir, parent) || under(p, dir) {
 				paths[p] = struct{}{}
 			}
@@ -942,7 +967,7 @@ func (m *gitSparseManifest) readFiles(dir string, filter CopyFilter) (*GitSparse
 	}
 	files := make([]string, 0, len(paths))
 	for p := range paths {
-		obj, ok := m.objects[p]
+		obj, ok := m.objects.byPath[p]
 		if !ok {
 			return nil, fmt.Errorf("sparse read files: no object for %q", p)
 		}
@@ -955,6 +980,174 @@ func (m *gitSparseManifest) readFiles(dir string, filter CopyFilter) (*GitSparse
 	}
 	slices.Sort(dirList)
 	return &GitSparseReadFiles{Files: files, Dirs: dirList}, nil
+}
+
+// The domains of the digests that identify a read of a Git workspace by the
+// files it selects. Each is a function of those files and of where the read is
+// rooted, and of no commit, so a read whose files no commit changed has one
+// digest on every commit.
+const (
+	gitSparseDigestFile = "ws-git-file"
+	gitSparseDigestCopy = "ws-git-dir-copy"
+	gitSparseDigestView = "ws-git-dir-view"
+)
+
+// FileDigest identifies a read of the file at p, as Workspace.file makes it, by
+// its mode and object ID and the attribute files that apply to it. It is false
+// where the read has no such identity: p isn't a regular file reached through
+// directories only, or the tree's lists aren't held (see heldManifest).
+func (t *GitSparseTree) FileDigest(ctx context.Context, p string) (digest.Digest, bool) {
+	m, ok := t.heldManifest(ctx)
+	if !ok {
+		return "", false
+	}
+	return m.fileDigest(p)
+}
+
+// CopyDigest identifies a filtered read of the directory dir, a copy of the
+// files it selects rooted at /, by those files and the attribute and ignore
+// files that apply to them. It is false where the read has no such identity:
+// dir isn't a directory of the tree, a gitignore filter would read an ignore
+// file that is a symlink, or the tree's lists aren't held.
+func (t *GitSparseTree) CopyDigest(ctx context.Context, dir string, filter CopyFilter, gitignore bool) (digest.Digest, bool) {
+	m, ok := t.heldManifest(ctx)
+	if !ok {
+		return "", false
+	}
+	return m.copyDigest(dir, filter, gitignore)
+}
+
+// ViewDigest identifies an unfiltered read of the directory dir, a view into
+// the whole tree, by the files under dir and the attribute files that apply to
+// them. A view reaches everything its symlinks lead to, which the list doesn't
+// hold, so it is false wherever the view could reach more than those files: a
+// symlink or submodule at, above or under dir. It is also false for the root,
+// which is the tree itself, and where the tree's lists aren't held.
+func (t *GitSparseTree) ViewDigest(ctx context.Context, dir string) (digest.Digest, bool) {
+	m, ok := t.heldManifest(ctx)
+	if !ok {
+		return "", false
+	}
+	return m.viewDigest(dir)
+}
+
+// heldManifest is the tree's manifest and objects list, where this engine
+// holds the tree's snapshot, so that reading them waits on nothing. A tree
+// that is only another engine's record, or a record restored and not yet
+// evaluated, has its files fetched or made before the lists can be read, and
+// the identity of a read is not worth waiting for that: such a read has no
+// digest and runs as it does without one.
+func (t *GitSparseTree) heldManifest(ctx context.Context) (*gitSparseManifest, bool) {
+	if t == nil || t.Root.Self() == nil {
+		return nil, false
+	}
+	if _, held := t.Root.Self().Snapshot.Peek(); !held {
+		return nil, false
+	}
+	m, err := loadGitSparseManifestWithObjects(ctx, t.Root)
+	if err != nil {
+		slog.Debug("reading the sparse tree's lists failed; the read has no manifest digest", "error", err)
+		return nil, false
+	}
+	return m, true
+}
+
+// identifiable is whether a read's files can be told from the lists: a tree
+// with submodules holds none of the files inside them, and one written before
+// sparse trees listed their objects holds no object IDs.
+func (m *gitSparseManifest) identifiable() bool {
+	return !m.submodules && m.objects != nil
+}
+
+func (m *gitSparseManifest) fileDigest(p string) (digest.Digest, bool) {
+	if !m.identifiable() {
+		return "", false
+	}
+	p = strings.TrimPrefix(path.Clean("/"+p), "/")
+	obj, ok := m.objects.byPath[p]
+	if !ok || (obj.mode != gitModeFile && obj.mode != gitModeExecutable) {
+		return "", false
+	}
+	parent := path.Dir(p)
+	if parent == "." {
+		parent = ""
+	}
+	// The list holds only paths that no symlink leads through. A name with
+	// glob characters selects other files than its own, and then the read is
+	// not the file's.
+	files, err := m.readFiles(parent, CopyFilter{Include: []string{path.Base(p)}})
+	if err != nil || !slices.Contains(files.Files, obj.mode+" "+obj.oid+" "+p) {
+		return "", false
+	}
+	return hashGitSparseRead(gitSparseDigestFile, []string{p}, files), true
+}
+
+func (m *gitSparseManifest) copyDigest(dir string, filter CopyFilter, gitignore bool) (digest.Digest, bool) {
+	dir = strings.TrimPrefix(path.Clean("/"+dir), "/")
+	// A read that filters nothing isn't a copy, but a view into the tree.
+	if !m.identifiable() || !m.tree.IsDir(dir) || (filter.IsEmpty() && !gitignore) {
+		return "", false
+	}
+	read := filter
+	read.Gitignore = gitignore
+	files, err := m.readFiles(dir, read)
+	if err != nil {
+		return "", false
+	}
+	if gitignore {
+		// A gitignore filter follows no ignore file that is a symlink, which
+		// no list of ours tells the target of (see gitignoresHeld).
+		for _, entry := range files.Files {
+			mode, _, p := splitGitSparseReadFile(entry)
+			if mode == gitModeSymlink && path.Base(p) == gitignoreFile {
+				return "", false
+			}
+		}
+	}
+	head := []string{dir, strconv.Itoa(len(filter.Include))}
+	head = append(head, filter.Include...)
+	head = append(head, strconv.Itoa(len(filter.Exclude)))
+	head = append(head, filter.Exclude...)
+	head = append(head, strconv.FormatBool(gitignore))
+	return hashGitSparseRead(gitSparseDigestCopy, head, files), true
+}
+
+func (m *gitSparseManifest) viewDigest(dir string) (digest.Digest, bool) {
+	dir = strings.TrimPrefix(path.Clean("/"+dir), "/")
+	if !m.identifiable() || dir == "" || !m.tree.IsDir(dir) {
+		return "", false
+	}
+	files, err := m.readFiles(dir, CopyFilter{})
+	if err != nil {
+		return "", false
+	}
+	for _, entry := range files.Files {
+		if mode, _, _ := splitGitSparseReadFile(entry); mode == gitModeSymlink || mode == gitModeGitlink {
+			return "", false
+		}
+	}
+	return hashGitSparseRead(gitSparseDigestView, []string{dir}, files), true
+}
+
+// splitGitSparseReadFile splits an entry of GitSparseReadFiles.Files, "mode oid
+// path", into its parts.
+func splitGitSparseReadFile(entry string) (mode, oid, p string) {
+	mode, rest, _ := strings.Cut(entry, " ")
+	oid, p, _ = strings.Cut(rest, " ")
+	return mode, oid, p
+}
+
+// hashGitSparseRead hashes what identifies a read: its domain, what roots it
+// (head), and the files and directories it holds. The count of files says
+// where they end and the directories begin.
+func hashGitSparseRead(domain string, head []string, files *GitSparseReadFiles) digest.Digest {
+	parts := make([]string, 0, 2+len(head)+len(files.Files)+len(files.Dirs))
+	parts = append(parts, domain)
+	parts = append(parts, head...)
+	parts = append(parts, strconv.Itoa(len(files.Files)))
+	parts = append(parts, files.Files...)
+	parts = append(parts, files.Dirs...)
+	return hashutil.HashStrings(parts...)
 }
 
 // gitignoresHeld reports whether the sparse tree holds every .gitignore a

@@ -44,6 +44,42 @@ func (m *Probe) Note(ctx context.Context) (string, error) {
 	return rand.Text() + ":" + strings.TrimSpace(note), nil
 }
 
+// CopyNote reads a file through a directory of the workspace its module is
+// loaded from that it reads with a filter, a copy of the files it selects.
+func (m *Probe) CopyNote(ctx context.Context) (string, error) {
+	var note string
+	q := dag.QueryBuilder().Select("currentWorkspace").
+		Select("directory").Arg("path", "notes").Arg("include", []string{"unrelated.md"}).
+		Select("file").Arg("path", "unrelated.md").Select("contents").Bind(&note)
+	if err := q.Execute(ctx); err != nil {
+		return "", err
+	}
+	return rand.Text() + ":" + strings.TrimSpace(note), nil
+}
+
+// filesOf lists the files of a directory of the workspace its module is loaded
+// from, which it reads without a filter, a view into the whole tree.
+func filesOf(ctx context.Context, dir string) (string, error) {
+	var entries []string
+	q := dag.QueryBuilder().Select("currentWorkspace").
+		Select("directory").Arg("path", dir).
+		Select("entries").Bind(&entries)
+	if err := q.Execute(ctx); err != nil {
+		return "", err
+	}
+	return rand.Text() + ":" + strings.Join(entries, ","), nil
+}
+
+// CtorFiles lists the files of a directory that no commit changes.
+func (m *Probe) CtorFiles(ctx context.Context) (string, error) {
+	return filesOf(ctx, ".dagger/modules/ctor")
+}
+
+// NotesFiles lists the files of a directory that a commit changes.
+func (m *Probe) NotesFiles(ctx context.Context) (string, error) {
+	return filesOf(ctx, "notes")
+}
+
 // Stamp reads the commit of the workspace its module is loaded from through
 // the workspace of the session, without being given the workspace.
 func (m *Probe) Stamp(ctx context.Context) (string, error) {

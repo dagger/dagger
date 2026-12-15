@@ -218,7 +218,7 @@ func (s *workspaceSchema) Install(srv *dagql.Server) {
 		dagql.Func("initialized", s.legacyInitialized).
 			View(BeforeVersion("v1.0.0-0")).
 			Doc("Whether .dagger/config.toml exists."),
-		dagql.NodeFuncWithDynamicInputs("directory", s.directory, workspaceFilesReadCacheKey[workspaceDirectoryArgs]).
+		dagql.NodeFuncWithDynamicInputs("directory", s.directory, workspaceDirectoryReadCacheKey).
 			Doc(`Returns a Directory from the workspace.`,
 				`Relative paths resolve from the workspace cwd. Absolute paths resolve from the workspace root.`).
 			Args(
@@ -227,7 +227,7 @@ func (s *workspaceSchema) Install(srv *dagql.Server) {
 				dagql.Arg("include").Doc(`Include only artifacts that match the given pattern (e.g., ["app/", "package.*"]).`),
 				dagql.Arg("gitignore").Doc(`Apply .gitignore filter rules inside the directory.`),
 			),
-		dagql.NodeFuncWithDynamicInputs("file", s.file, workspaceFilesReadCacheKey[workspaceFileArgs]).
+		dagql.NodeFuncWithDynamicInputs("file", s.file, workspaceFileReadCacheKey).
 			Doc(`Returns a File from the workspace.`,
 				`Relative paths resolve from the workspace cwd. Absolute paths resolve from the workspace root.`).
 			Args(
@@ -1761,6 +1761,99 @@ func workspaceFilesReadCacheKey[A any](ctx context.Context, parent dagql.ObjectR
 		if _, mounted := ws.MountsDir(); !mounted {
 			req.ResultCall.FollowsFromInputs = true
 		}
+	}
+	return nil
+}
+
+// gitWorkspaceSparseTree is the sparse tree of a Git workspace whose reads come
+// from its commit's files alone, as workspaceFilesReadCacheKey says: one with no
+// edits and no mounts.
+func gitWorkspaceSparseTree(ws *core.Workspace) (*core.GitSparseTree, bool) {
+	if _, mounted := ws.MountsDir(); mounted {
+		return nil, false
+	}
+	return ws.GitSparseTree()
+}
+
+// withManifestDigest names the call's result by the files its read selects
+// (call.ExtraDigestLabelManifest), so that the same read at another commit
+// finds it before anything runs.
+func withManifestDigest(req *dagql.CallRequest, dgst digest.Digest) {
+	req.ExtraDigests = append(req.ExtraDigests, call.ExtraDigest{
+		Label:  call.ExtraDigestLabelManifest,
+		Digest: dgst,
+	})
+}
+
+// workspaceFileReadCacheKey keys a read of a file like
+// workspaceFilesReadCacheKey, and also names a read of a Git workspace by the
+// file it selects (core.GitSparseTree.FileDigest). A commit that doesn't change
+// the file, or any attribute file that applies to it, reads what the commit
+// before it did, so the call finds that result where it was read. A path the
+// digest can't be made for runs as it does without one.
+func workspaceFileReadCacheKey(
+	ctx context.Context,
+	parent dagql.ObjectResult[*core.Workspace],
+	args workspaceFileArgs,
+	req *dagql.CallRequest,
+) error {
+	if err := workspaceFilesReadCacheKey(ctx, parent, args, req); err != nil {
+		return err
+	}
+	ws := parent.Self()
+	sparse, ok := gitWorkspaceSparseTree(ws)
+	if !ok {
+		return nil
+	}
+	// A path that escapes the workspace is the call's error to report.
+	resolvedPath, err := resolveWorkspacePath(args.Path, ws.Cwd)
+	if err != nil {
+		return nil
+	}
+	if dgst, ok := sparse.FileDigest(ctx, resolvedPath); ok {
+		withManifestDigest(req, dgst)
+	}
+	return nil
+}
+
+// workspaceDirectoryReadCacheKey keys a read of a directory like
+// workspaceFilesReadCacheKey, and also names a read of a Git workspace by the
+// files it selects (core.GitSparseTree.CopyDigest and ViewDigest). A read that
+// filters is a copy of those files, which another commit that holds the same
+// ones makes the same. A read of a subdirectory that filters nothing is a view
+// into the whole tree, which the commit's other files can't change as long as
+// no symlink lets it reach them. The root without a filter is the tree itself,
+// and has no digest.
+func workspaceDirectoryReadCacheKey(
+	ctx context.Context,
+	parent dagql.ObjectResult[*core.Workspace],
+	args workspaceDirectoryArgs,
+	req *dagql.CallRequest,
+) error {
+	if err := workspaceFilesReadCacheKey(ctx, parent, args, req); err != nil {
+		return err
+	}
+	ws := parent.Self()
+	sparse, ok := gitWorkspaceSparseTree(ws)
+	if !ok {
+		return nil
+	}
+	resolvedPath, err := resolveWorkspacePath(args.Path, ws.Cwd)
+	if err != nil {
+		return nil
+	}
+	var (
+		dgst  digest.Digest
+		found bool
+	)
+	switch {
+	case !args.CopyFilter.IsEmpty() || args.Gitignore:
+		dgst, found = sparse.CopyDigest(ctx, resolvedPath, args.CopyFilter, args.Gitignore)
+	case resolvedPath != "." && resolvedPath != "":
+		dgst, found = sparse.ViewDigest(ctx, resolvedPath)
+	}
+	if found {
+		withManifestDigest(req, dgst)
 	}
 	return nil
 }

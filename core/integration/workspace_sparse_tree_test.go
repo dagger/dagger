@@ -466,11 +466,12 @@ func (WorkspaceSuite) TestGitWorkspaceSparseReadsMatchFullReads(ctx context.Cont
 }
 
 // TestGitWorkspaceSparseReadsAcrossCommits asserts that a read of a Git
-// workspace's files a commit didn't change is the same call at that commit as
-// at the one before, for a workspace named by its full commit SHA, as CI names
-// one; and that a read of a file the commit changed reads the new commit's
-// file. Two sessions of one engine read the workspace, at base and then at
-// moved, and the engine reports each read's cache outcome to Cloud.
+// workspace's files a commit didn't change is answered at that commit by the
+// read at the one before, found by the files it selects before anything runs,
+// for a workspace named by its full commit SHA, as CI names one; and that a read
+// of a file the commit changed reads the new commit's file. Two sessions of one
+// engine read the workspace, at base and then at moved, and the engine reports
+// each read's cache outcome to Cloud.
 func (WorkspaceSuite) TestGitWorkspaceSparseReadsAcrossCommits(ctx context.Context, t *testctx.T) {
 	c := connect(ctx, t)
 
@@ -539,19 +540,24 @@ func (WorkspaceSuite) TestGitWorkspaceSparseReadsAcrossCommits(ctx context.Conte
 		}
 	}
 	outcomes := map[string][]string{}
+	// the routes of the workspace's reads that were answered
+	routes := map[string][]string{}
 	for _, s := range spans {
-		if s.Name != "GitRepository.__sparseFiles" || s.Attrs["dagger.io/cache.outcome"] == "" {
-			continue
-		}
 		sha := commitOf[s.Session]
-		outcomes[sha] = append(outcomes[sha], s.Attrs["dagger.io/cache.outcome"])
+		switch {
+		case s.Name == "GitRepository.__sparseFiles" && s.Attrs["dagger.io/cache.outcome"] != "":
+			outcomes[sha] = append(outcomes[sha], s.Attrs["dagger.io/cache.outcome"])
+		case s.Name == "Workspace.directory" && s.Attrs["dagger.io/cache.outcome"] == "hit":
+			routes[sha] = append(routes[sha], s.Attrs["dagger.io/cache.hit.route"])
+		}
 	}
-	t.Logf("sparse read outcomes: base %v, moved %v, other %v", outcomes[base], outcomes[moved], outcomes[""])
+	t.Logf("sparse read outcomes: base %v, moved %v, other %v; answered reads: base %v, moved %v", outcomes[base], outcomes[moved], outcomes[""], routes[base], routes[moved])
 	require.NotEmpty(t, outcomes[base], "the first session's reads must be found by their session")
 	require.NotEmpty(t, outcomes[moved], "the second session's reads must be found by their session")
 	require.NotContains(t, outcomes[base], "hit", "the first session's reads have nothing to reuse")
-	require.Contains(t, outcomes[moved], "hit", "a read of files the commit didn't change must be the same call as at the commit before")
-	require.Contains(t, outcomes[moved], "executed", "a read of a file the commit changed must be made again")
+	require.NotContains(t, routes[base], "digest", "the first session's reads have nothing to reuse")
+	require.Contains(t, routes[moved], "digest", "a read of files the commit didn't change must be found by the files it selects, as at the commit before")
+	require.Equal(t, []string{"executed"}, outcomes[moved], "only the read of a file the commit changed makes a sparse tree, which it makes again")
 }
 
 // TestGitWorkspaceFullReadsReachOutsideASparseRead asserts that a read of a

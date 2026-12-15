@@ -53,6 +53,11 @@ type moduleReadReuse struct {
 	// pattern, and says what the cache decided for the calls it made, of the
 	// function of the object that the pattern names.
 	checkOn func(tag, pattern, object, field string) map[string]span
+	// inside is how many calls of a field the engine made for the last
+	// command, with the outcome the cache decided for them and the route that
+	// answered them: the calls a module loads and a workspace reads, which are
+	// counted and not listed. The route is "" for a call that ran.
+	inside func(field, outcome, route string) int
 
 	answeredByRecord         func(t *testctx.T, s span, steps string)
 	answeredByReplayedRecord func(t *testctx.T, s span)
@@ -142,7 +147,7 @@ func newModuleReadReuse(ctx context.Context, t *testctx.T, c *dagger.Client) *mo
 		t.Helper()
 		raw, err := cloud.reader.
 			WithEnvVariable("CACHEBUSTER", rand.Text()).
-			WithExec([]string{"sh", "-c", `grep -E '"name":"((Probe|Dep|Ctor|Marked|Unmarked|Test|Holder|ProbeBuilder)\.|(ModuleSource\.asModule|Workspace\.file)"|Query\.(test|holder|ctor)")' /events/` + cloud.eventsID + `/v1/traces.json.spans | grep dagger.io/cache.outcome || true`}).
+			WithExec([]string{"sh", "-c", `grep -E '"name":"((Probe|Dep|Ctor|Marked|Unmarked|Test|Holder|ProbeBuilder)\.|(ModuleSource\.asModule|Workspace\.file|Workspace\.directory)"|Query\.(test|holder|ctor)")' /events/` + cloud.eventsID + `/v1/traces.json.spans | grep dagger.io/cache.outcome || true`}).
 			Stdout(ctx)
 		require.NoError(t, err)
 		var spans []span
@@ -156,6 +161,8 @@ func newModuleReadReuse(ctx context.Context, t *testctx.T, c *dagger.Client) *mo
 		}
 		return spans
 	}
+	// insideCounts are the calls of the last command that readSpans counts.
+	var insideCounts map[string]int
 	// runAt runs a command of the client container and returns what it printed
 	// and what the cache decided for the calls it made, by span name. The label
 	// says where the workspace is, and want is the span of the call it makes
@@ -205,15 +212,20 @@ func newModuleReadReuse(ctx context.Context, t *testctx.T, c *dagger.Client) *mo
 		}, time.Minute, time.Second, "no span of %s at %s reported what the cache decided", want, label)
 		// The calls the engine makes for the function, which a module loads and a
 		// workspace reads, are counted and not listed: there are many.
+		counted := func(name string) bool {
+			return name == "ModuleSource.asModule" || name == "Workspace.file" || name == "Workspace.directory"
+		}
 		inside := map[string]int{}
+		insideCounts = map[string]int{}
 		for _, s := range fresh {
 			seen[s.SpanID] = true
-			if s.Name == "ModuleSource.asModule" || s.Name == "Workspace.file" {
+			if counted(s.Name) {
 				inside[s.Name+": outcome "+s.Attrs["dagger.io/cache.outcome"]+", route "+strconv.Quote(s.Attrs["dagger.io/cache.hit.route"])]++
+				insideCounts[s.Name+"/"+s.Attrs["dagger.io/cache.outcome"]+"/"+s.Attrs["dagger.io/cache.hit.route"]]++
 			}
 		}
 		for name, s := range decided {
-			if name == "ModuleSource.asModule" || name == "Workspace.file" {
+			if counted(name) {
 				continue
 			}
 			t.Logf("%s at %s: %s: internal %t, outcome %s, route %q, plans checked %q, steps checked %q, unrecorded %q by %q", want, label, name,
@@ -226,6 +238,7 @@ func newModuleReadReuse(ctx context.Context, t *testctx.T, c *dagger.Client) *mo
 		}
 		delete(decided, "ModuleSource.asModule")
 		delete(decided, "Workspace.file")
+		delete(decided, "Workspace.directory")
 		return strings.TrimSpace(out), decided
 	}
 	// callAt runs a function of an object of a module from a client container,
@@ -316,6 +329,7 @@ func newModuleReadReuse(ctx context.Context, t *testctx.T, c *dagger.Client) *mo
 		callAt: callAt, callOn: callOn, call: call, checkOn: checkOn,
 		answeredByRecord: answeredByRecord, answeredByReplayedRecord: answeredByReplayedRecord,
 		ranKept: ranKept, ranUnrecorded: ranUnrecorded,
+		inside: func(field, outcome, route string) int { return insideCounts[field+"/"+outcome+"/"+route] },
 	}
 }
 
@@ -822,6 +836,61 @@ func (ModuleSuite) TestGitModuleCallsThatShareAWorkspace(ctx context.Context, t 
 		ranUnrecorded(t, spans["Probe.modules"], "ambient_revision", "Workspace.artifacts")
 		_, spans = call(tag, "modules-of")
 		ranUnrecorded(t, spans["Probe.modulesOf"], "ambient_revision", "Workspace.artifacts")
+	}
+}
+
+// A function that reads a file of its workspace, a directory it filters or one
+// it doesn't, is answered at a commit that holds the same files. The calls its
+// plan makes again find what they read by the files' manifest, which names a
+// read by the files it selects, so none of them reads the commit: they are hits
+// by the route "digest". Where the files differ the function runs, and the only
+// read that runs is its own.
+func (ModuleSuite) TestGitModuleCallsThatReadFilesOfAWorkspace(ctx context.Context, t *testctx.T) {
+	c := connect(ctx, t)
+
+	h := newModuleReadReuse(ctx, t, c)
+	call, inside := h.call, h.inside
+	answeredByReplayedRecord, ranKept := h.answeredByReplayedRecord, h.ranKept
+
+	for _, tc := range []struct {
+		name     string
+		function string
+		// field is the workspace read the function makes
+		field string
+		// answered are the commits that hold the files the function read at a,
+		// and differs the first that does not, if there is one
+		answered []string
+		differs  string
+	}{
+		{"a file", "note", "Workspace.file", []string{"a2"}, "b"},
+		{"a copy", "copy-note", "Workspace.directory", []string{"a2"}, "b"},
+		{"a view of files no commit changes", "ctor-files", "Workspace.directory", []string{"a2", "b"}, ""},
+		{"a view of files a commit changes", "notes-files", "Workspace.directory", nil, "a2"},
+	} {
+		// one call after the other: the harness reads what the cache decided for
+		// the last command, which another running at the same time would mix
+		words := strings.Split(tc.function, "-")
+		field := words[0]
+		for _, word := range words[1:] {
+			field += strings.ToUpper(word[:1]) + word[1:]
+		}
+		object := "Probe." + field
+		first, spans := call("a", tc.function)
+		ranKept(t, spans[object])
+		for _, tag := range tc.answered {
+			again, spans := call(tag, tc.function)
+			require.Equal(t, first, again, "%s: the files it read did not change at %s", tc.name, tag)
+			answeredByReplayedRecord(t, spans[object])
+			require.Positive(t, inside(tc.field, "hit", "digest"), "%s: the plan's read at %s found its files by their manifest", tc.name, tag)
+			require.Zero(t, inside(tc.field, "executed", ""), "%s: no read ran at %s", tc.name, tag)
+		}
+		if tc.differs == "" {
+			continue
+		}
+		other, spans := call(tc.differs, tc.function)
+		require.NotEqual(t, first, other, "%s: the files it read differ at %s", tc.name, tc.differs)
+		ranKept(t, spans[object])
+		require.Equal(t, 1, inside(tc.field, "executed", ""), "%s: at %s the one read that ran is the function's own", tc.name, tc.differs)
 	}
 }
 

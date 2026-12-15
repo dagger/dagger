@@ -322,6 +322,274 @@ func TestGitSparseReadFiles(t *testing.T) {
 	}, got.Files)
 }
 
+// gitSparseTestEntry is a path of a commit's tree for a test.
+type gitSparseTestEntry struct{ mode, oid, path string }
+
+// gitSparseTestManifest is the manifest and objects list of a sparse tree
+// holding entries, as the engine reads them.
+func gitSparseTestManifest(entries ...gitSparseTestEntry) *gitSparseManifest {
+	var objects, manifest strings.Builder
+	for _, e := range entries {
+		objects.WriteString(e.mode + " " + e.oid + " " + e.path + "\x00")
+		mark := byte(gitSparseEntryAbsent)
+		switch e.mode {
+		case gitModeSymlink:
+			mark = gitSparseEntrySymlink
+		case gitModeGitlink:
+			mark = gitSparseEntryGitlink
+		}
+		manifest.WriteByte(mark)
+		manifest.WriteString(e.path + "\x00")
+	}
+	m := parseGitSparseManifest([]byte(manifest.String()))
+	m.objects = parseGitSparseObjects([]byte(objects.String()))
+	return m
+}
+
+// TestGitSparseReadDigests checks what names a read of a Git workspace by its
+// files: two commits that give a read the same files give it one digest, and
+// anything that can change what the read returns changes it. A digest that
+// left something out would give a commit another commit's files.
+func TestGitSparseReadDigests(t *testing.T) {
+	const reg, exe, link = gitModeFile, gitModeExecutable, gitModeSymlink
+	base := []gitSparseTestEntry{
+		{reg, "a0", ".gitattributes"},
+		{reg, "a1", "docs/.gitattributes"},
+		{reg, "a2", "other/.gitattributes"},
+		{reg, "i0", ".gitignore"},
+		{reg, "i1", "docs/sub/.gitignore"},
+		{reg, "r0", "docs/README.md"},
+		{reg, "r0", "a/README.md"},
+		{exe, "s0", "docs/run.sh"},
+		{reg, "k0", "docs/sub/keep.txt"},
+		{reg, "x0", "other/x.txt"},
+		{reg, "m0", "main.go"},
+	}
+	// with returns the entries with the changes, which replace the entry of
+	// their path or add one, or remove it when the oid is "-".
+	with := func(changes ...gitSparseTestEntry) *gitSparseManifest {
+		var out []gitSparseTestEntry
+		for _, e := range base {
+			keep := true
+			for _, c := range changes {
+				keep = keep && c.path != e.path
+			}
+			if keep {
+				out = append(out, e)
+			}
+		}
+		for _, c := range changes {
+			if c.oid != "-" {
+				out = append(out, c)
+			}
+		}
+		return gitSparseTestManifest(out...)
+	}
+	same := with()
+
+	type digestOf func(m *gitSparseManifest) (string, bool)
+	file := func(p string) digestOf {
+		return func(m *gitSparseManifest) (string, bool) {
+			d, ok := m.fileDigest(p)
+			return d.String(), ok
+		}
+	}
+	copied := func(dir string, filter CopyFilter, gitignore bool) digestOf {
+		return func(m *gitSparseManifest) (string, bool) {
+			d, ok := m.copyDigest(dir, filter, gitignore)
+			return d.String(), ok
+		}
+	}
+	view := func(dir string) digestOf {
+		return func(m *gitSparseManifest) (string, bool) {
+			d, ok := m.viewDigest(dir)
+			return d.String(), ok
+		}
+	}
+	// differs asserts that the read has a digest from each tree and that they
+	// differ.
+	differs := func(t *testing.T, read digestOf, a, b *gitSparseManifest) {
+		t.Helper()
+		da, ok := read(a)
+		require.True(t, ok)
+		db, ok := read(b)
+		require.True(t, ok)
+		require.NotEqual(t, da, db)
+	}
+	// equal asserts that the read has one digest from both trees.
+	equal := func(t *testing.T, read digestOf, a, b *gitSparseManifest) {
+		t.Helper()
+		da, ok := read(a)
+		require.True(t, ok)
+		db, ok := read(b)
+		require.True(t, ok)
+		require.Equal(t, da, db)
+	}
+	none := func(t *testing.T, read digestOf, m *gitSparseManifest) {
+		t.Helper()
+		d, ok := read(m)
+		require.False(t, ok, "digest %q", d)
+	}
+
+	t.Run("a file", func(t *testing.T) {
+		read := file("docs/run.sh")
+		equal(t, read, same, with(gitSparseTestEntry{reg, "m1", "main.go"}))
+		equal(t, read, same, with(gitSparseTestEntry{reg, "x1", "other/x.txt"}))
+		// attributes apply from a file's directory and the ones above it, not
+		// from another directory or one below
+		equal(t, read, same, with(gitSparseTestEntry{reg, "a9", "other/.gitattributes"}))
+		equal(t, read, same, with(gitSparseTestEntry{reg, "a9", "docs/sub/.gitattributes"}))
+		differs(t, read, same, with(gitSparseTestEntry{exe, "s1", "docs/run.sh"}))
+		differs(t, read, same, with(gitSparseTestEntry{reg, "s0", "docs/run.sh"}))
+		differs(t, read, same, with(gitSparseTestEntry{reg, "a9", ".gitattributes"}))
+		differs(t, read, same, with(gitSparseTestEntry{reg, "a9", "docs/.gitattributes"}))
+	})
+	t.Run("a file's attributes decide by the file's path", func(t *testing.T) {
+		// two paths of one blob read the same bytes only if the attributes
+		// that apply to each do, so neither digest can stand for the other
+		docs, other := file("docs/README.md"), file("a/README.md")
+		dd, ok := docs(same)
+		require.True(t, ok)
+		do, ok := other(same)
+		require.True(t, ok)
+		require.NotEqual(t, dd, do)
+		differs(t, other, same, with(gitSparseTestEntry{reg, "a9", "a/.gitattributes"}))
+		equal(t, docs, same, with(gitSparseTestEntry{reg, "a9", "a/.gitattributes"}))
+	})
+	t.Run("a file with no digest", func(t *testing.T) {
+		none(t, file("no/such/file"), same)
+		none(t, file("docs"), same)
+		none(t, file("docs/run.sh/under"), same)
+		none(t, file("link"), with(gitSparseTestEntry{link, "l0", "link"}))
+		none(t, file("link/x.txt"), with(gitSparseTestEntry{link, "l0", "link"}, gitSparseTestEntry{reg, "x9", "real/x.txt"}))
+		none(t, file("sub"), with(gitSparseTestEntry{gitModeGitlink, "g0", "sub"}))
+		none(t, file("main.go"), with(gitSparseTestEntry{gitModeGitlink, "g0", "vendor/sub"}))
+		none(t, file("main.go"), &gitSparseManifest{tree: same.tree, entries: same.entries})
+	})
+
+	t.Run("a copy", func(t *testing.T) {
+		goFiles := CopyFilter{Include: []string{"*.md", "*.sh"}}
+		read := copied("docs", goFiles, false)
+		equal(t, read, same, with(gitSparseTestEntry{reg, "m1", "main.go"}))
+		equal(t, read, same, with(gitSparseTestEntry{reg, "x1", "docs/sub/keep.txt"}))
+		equal(t, read, same, with(gitSparseTestEntry{reg, "i9", "docs/sub/.gitignore"}))
+		differs(t, read, same, with(gitSparseTestEntry{reg, "r1", "docs/README.md"}))
+		differs(t, read, same, with(gitSparseTestEntry{reg, "z0", "docs/new.md"}))
+		differs(t, read, same, with(gitSparseTestEntry{reg, "s0", "docs/run.sh"}))
+		differs(t, read, same, with(gitSparseTestEntry{reg, "-", "docs/README.md"}))
+		differs(t, read, same, with(gitSparseTestEntry{reg, "a9", ".gitattributes"}))
+		// what roots and filters the read is part of its digest
+		dd, _ := read(same)
+		for name, other := range map[string]digestOf{
+			"another directory": copied("docs/sub", goFiles, false),
+			"another include":   copied("docs", CopyFilter{Include: []string{"*.md"}}, false),
+			"an exclude":        copied("docs", CopyFilter{Include: goFiles.Include, Exclude: []string{"**/sub"}}, false),
+			"gitignore":         copied("docs", goFiles, true),
+		} {
+			do, ok := other(same)
+			require.True(t, ok, name)
+			require.NotEqual(t, dd, do, name)
+		}
+	})
+	t.Run("a copy with gitignore reads the ignore files", func(t *testing.T) {
+		read := copied("docs", CopyFilter{Include: []string{"*.md"}}, true)
+		equal(t, read, same, with(gitSparseTestEntry{reg, "m1", "main.go"}))
+		differs(t, read, same, with(gitSparseTestEntry{reg, "i9", ".gitignore"}))
+		differs(t, read, same, with(gitSparseTestEntry{reg, "i9", "docs/sub/.gitignore"}))
+		equal(t, read, same, with(gitSparseTestEntry{reg, "i9", "other/.gitignore"}))
+		none(t, read, with(gitSparseTestEntry{link, "i9", ".gitignore"}))
+		none(t, read, with(gitSparseTestEntry{link, "i9", "docs/sub/.gitignore"}))
+		// without gitignore, no ignore file is read
+		equal(t, copied("docs", CopyFilter{Include: []string{"*.md"}}, false), same, with(gitSparseTestEntry{reg, "i9", ".gitignore"}))
+		// a symlink in the files the copy selects is a link in it, and the same one
+		withLink := with(gitSparseTestEntry{link, "l0", "docs/link"})
+		differs(t, copied("docs", CopyFilter{Include: []string{"link"}}, false), withLink, with(gitSparseTestEntry{link, "l1", "docs/link"}))
+	})
+	t.Run("a copy with no digest", func(t *testing.T) {
+		filter := CopyFilter{Include: []string{"*.md"}}
+		none(t, copied("no/such/dir", filter, false), same)
+		none(t, copied("main.go", filter, false), same)
+		none(t, copied("link/docs", filter, false), with(gitSparseTestEntry{link, "l0", "link"}))
+		none(t, copied("docs", CopyFilter{}, false), same)
+		none(t, copied("docs", filter, false), with(gitSparseTestEntry{gitModeGitlink, "g0", "vendor/sub"}))
+		d, ok := copied("", filter, false)(same)
+		require.True(t, ok, "the root has a digest %q", d)
+		d2, ok := copied(".", filter, false)(same)
+		require.True(t, ok)
+		require.Equal(t, d, d2, "the root is one directory however it is spelled")
+	})
+
+	t.Run("a view", func(t *testing.T) {
+		read := view("docs")
+		equal(t, read, same, with(gitSparseTestEntry{reg, "m1", "main.go"}))
+		equal(t, read, same, with(gitSparseTestEntry{reg, "x1", "other/x.txt"}))
+		equal(t, read, same, with(gitSparseTestEntry{reg, "a9", "other/.gitattributes"}))
+		equal(t, read, same, with(gitSparseTestEntry{reg, "i9", ".gitignore"}))
+		differs(t, read, same, with(gitSparseTestEntry{reg, "k1", "docs/sub/keep.txt"}))
+		differs(t, read, same, with(gitSparseTestEntry{exe, "k0", "docs/sub/keep.txt"}))
+		differs(t, read, same, with(gitSparseTestEntry{reg, "z0", "docs/sub/new.txt"}))
+		differs(t, read, same, with(gitSparseTestEntry{reg, "-", "docs/sub/keep.txt"}))
+		differs(t, read, same, with(gitSparseTestEntry{reg, "a9", ".gitattributes"}))
+		// it is rooted where it is, as a view's content digest is
+		dd, _ := read(same)
+		ds, _ := view("docs/sub")(same)
+		require.NotEqual(t, dd, ds)
+		// and is no copy of the same files
+		dc, _ := copied("docs", CopyFilter{Include: []string{"**"}}, false)(same)
+		require.NotEqual(t, dd, dc)
+	})
+	t.Run("a view with no digest", func(t *testing.T) {
+		none(t, view("docs"), with(gitSparseTestEntry{link, "l1", "docs/out"}))
+		none(t, view("docs"), with(gitSparseTestEntry{link, "l1", "docs/sub/out"}))
+		none(t, view("docs"), with(gitSparseTestEntry{gitModeGitlink, "g0", "docs/vendor"}))
+		none(t, view("docs"), with(gitSparseTestEntry{gitModeGitlink, "g0", "vendor/sub"}))
+		none(t, view("docs"), with(gitSparseTestEntry{link, "a9", "docs/.gitattributes"}))
+		none(t, view("docs"), with(gitSparseTestEntry{link, "a9", ".gitattributes"}))
+		none(t, view("no/such/dir"), same)
+		none(t, view("main.go"), same)
+		none(t, view("link/docs"), with(gitSparseTestEntry{link, "l0", "link"}))
+		none(t, view(""), same)
+		none(t, view("."), same)
+		// a symlink somewhere the view can't reach changes nothing
+		d, ok := view("docs")(with(gitSparseTestEntry{link, "l1", "other/out"}))
+		require.True(t, ok)
+		dd, _ := view("docs")(same)
+		require.Equal(t, dd, d)
+	})
+	t.Run("a name that selects other files than its own", func(t *testing.T) {
+		// the read of a file includes its name as a pattern, which here
+		// selects the file that has no brackets
+		m := with(gitSparseTestEntry{reg, "b0", "docs/a[1].txt"}, gitSparseTestEntry{reg, "b1", "docs/a1.txt"})
+		none(t, file("docs/a[1].txt"), m)
+		_, ok := file("docs/a1.txt")(m)
+		require.True(t, ok)
+	})
+	t.Run("a directory is rooted where it is", func(t *testing.T) {
+		// docs holds only sub, so the two directories select the same files,
+		// and the trees they make differ in where those files are
+		only := gitSparseTestManifest(gitSparseTestEntry{reg, "k0", "docs/sub/keep.txt"})
+		dd, ok := view("docs")(only)
+		require.True(t, ok)
+		ds, ok := view("docs/sub")(only)
+		require.True(t, ok)
+		require.NotEqual(t, dd, ds)
+		everything := CopyFilter{Include: []string{"**"}}
+		cd, ok := copied("docs", everything, false)(only)
+		require.True(t, ok)
+		cs, ok := copied("docs/sub", everything, false)(only)
+		require.True(t, ok)
+		require.NotEqual(t, cd, cs)
+	})
+	t.Run("both spellings of a path are one read", func(t *testing.T) {
+		a, _ := view("docs")(same)
+		b, _ := view("/docs/")(same)
+		require.Equal(t, a, b)
+		fa, _ := file("docs/run.sh")(same)
+		fb, _ := file("/docs/run.sh")(same)
+		require.Equal(t, fa, fb)
+	})
+}
+
 // TestFetchPooled checks that a reader fetching for the readers waiting with
 // it isn't failed by their objects: a pooled fetch that fails is retried with
 // the reader's own objects, and with none when the mirror holds them all.
