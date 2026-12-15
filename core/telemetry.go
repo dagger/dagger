@@ -265,10 +265,22 @@ func aroundFuncTelemetry(
 			"digest", callDigest.String(),
 		)
 
-		defer telemetry.EndWithCause(span, err)
+		defer EndCallSpan(ctx, span, err)
 		span.SetAttributes(callEndAttrs(ctx, span, req, res, cached)...)
 		logResult(ctx, res, req.ResultCall)
 	}
+}
+
+// EndCallSpan keeps normal socket server shutdown out of error traces.
+// Preserve the error for the caller and cache: the call was canceled, so
+// it did not produce a result. Unexpected cancellation still fails the span.
+func EndCallSpan(ctx context.Context, span trace.Span, err *error) {
+	if err != nil && *err != nil && (errors.Is(*err, errSocketServerStopped) || errors.Is(context.Cause(ctx), errSocketServerStopped)) {
+		span.SetAttributes(attribute.Bool(telemetry.CanceledAttr, true))
+		span.End()
+		return
+	}
+	telemetry.EndWithCause(span, err)
 }
 
 // hiddenCallEvidence reports the cache decision of a call hidden from the
@@ -328,7 +340,7 @@ func hiddenCallEvidence(ctx context.Context, req *dagql.CallRequest) (context.Co
 	ctx, span := Tracer(ctx).Start(ctx, spanName, trace.WithAttributes(attrs...))
 	initCacheEvidence(span, req)
 	return ctx, func(res dagql.AnyResult, cached bool, err *error) {
-		defer telemetry.EndWithCause(span, err)
+		defer EndCallSpan(ctx, span, err)
 		end := callEndAttrs(ctx, span, req, res, cached)
 		for i, attr := range end {
 			if attr.Key == telemetry.DagOutputAttr {

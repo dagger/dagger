@@ -166,7 +166,7 @@ func (r *entrypointRuntime) Call(
 			span.End()
 			return
 		}
-		telemetry.EndWithCause(span, &rerr)
+		core.EndCallSpan(ctx, span, &rerr)
 	}()
 	fnCall.SetPlumbingSpanContext(span.SpanContext())
 
