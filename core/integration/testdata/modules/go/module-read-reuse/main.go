@@ -80,6 +80,50 @@ func (m *Probe) NotesFiles(ctx context.Context) (string, error) {
 	return filesOf(ctx, "notes")
 }
 
+// listOf runs a read of the workspace its module is loaded from that lists
+// paths, as a function's plan makes it again at another commit.
+func listOf(ctx context.Context, field string, args map[string]any, listed *[]string) (string, error) {
+	q := dag.QueryBuilder().Select("currentWorkspace").Select(field)
+	for name, value := range args {
+		q = q.Arg(name, value)
+	}
+	if err := q.Bind(listed).Execute(ctx); err != nil {
+		return "", err
+	}
+	return rand.Text() + ":" + strings.Join(*listed, ","), nil
+}
+
+// GlobConfig lists the files at the root of the workspace that no commit
+// changes.
+func (m *Probe) GlobConfig(ctx context.Context) (string, error) {
+	var listed []string
+	return listOf(ctx, "glob", map[string]any{"pattern": "*.toml"}, &listed)
+}
+
+// GlobNotes lists the notes, which a commit changes.
+func (m *Probe) GlobNotes(ctx context.Context) (string, error) {
+	var listed []string
+	return listOf(ctx, "glob", map[string]any{"pattern": "notes/*.md"}, &listed)
+}
+
+// FindConfig finds the workspace's config file from the notes.
+func (m *Probe) FindConfig(ctx context.Context) (string, error) {
+	var found string
+	q := dag.QueryBuilder().Select("currentWorkspace").Select("findUp").
+		Arg("name", "dagger.toml").Arg("from", "notes").Bind(&found)
+	if err := q.Execute(ctx); err != nil {
+		return "", err
+	}
+	return rand.Text() + ":" + found, nil
+}
+
+// RootsOfConfig finds the directories that hold the workspace's config file,
+// from the notes.
+func (m *Probe) RootsOfConfig(ctx context.Context) (string, error) {
+	var listed []string
+	return listOf(ctx, "findRoots", map[string]any{"start": "notes", "markers": []string{"dagger.toml"}}, &listed)
+}
+
 // Stamp reads the commit of the workspace its module is loaded from through
 // the workspace of the session, without being given the workspace.
 func (m *Probe) Stamp(ctx context.Context) (string, error) {
