@@ -159,6 +159,7 @@ func TestMetadataPrunePlanningStepsEndWhenCancelled(t *testing.T) {
 	}}
 	require.ErrorIs(t, snapshot.prorateExternalBytesCancelable(1000, newPruneCancellationChecker(ctx)), context.Canceled)
 
-	_, _, _, err := prunePlanPrefixCancelable([]prunePlanEntry{{reclaimBytes: 1}}, 1, newPruneCancellationChecker(ctx))
+	kept, _, _, err := prunePlanPrefixCancelable([]prunePlanEntry{{reclaimBytes: 1}}, 1, newPruneCancellationChecker(ctx))
 	require.ErrorIs(t, err, context.Canceled)
+	require.Nil(t, kept)
 }

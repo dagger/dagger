@@ -729,43 +729,10 @@ func (c *Cache) prune(ctx context.Context, policies []CachePrunePolicy) (CachePr
 		if err != nil {
 			return report, err
 		}
-		policyReclaimed := int64(0)
-		policyApplied := 0
-		for _, planEntry := range plan {
-			if err := ctx.Err(); err != nil {
-				return report, err
-			}
-			snapRes, ok := snapshot.results[planEntry.candidate.resultID]
-			if ok {
-				c.tracePruneCandidateSelected(ctx, policyIdx, planEntry.candidate, snapRes, planEntry.reclaimBytes)
-			}
-			droppedAt, removed, droppedValues, err := c.removePrunedEdge(ctx, planEntry.candidate.resultID)
-			report.DroppedValues += droppedValues
-			if removed {
-				report.DroppedEdges = append(report.DroppedEdges, CacheRetentionDrop{ResultID: uint64(planEntry.candidate.resultID), DroppedAt: droppedAt})
-			}
-			if err != nil {
-				return report, err
-			}
-			if !removed {
-				continue
-			}
-			if ok {
-				c.tracePrunePersistedEdgeRemoved(ctx, policyIdx, planEntry.candidate, snapRes, planEntry.reclaimBytes)
-			}
-			policyApplied++
-			label := labels[planEntry.candidate.resultID]
-			if ok {
-				c.logPrunedResult(planEntry, snapRes, label)
-			}
-			selectedEntry := planEntry.candidate.entry
-			selectedEntry.DagqlCall = label
-			selectedEntry.SizeBytes = planEntry.reclaimBytes
-			report.Entries = append(report.Entries, selectedEntry)
-			report.ReclaimedBytes += planEntry.reclaimBytes
-			policyReclaimed += planEntry.reclaimBytes
+		policyReclaimed, policyApplied, err := c.removePrunePlan(ctx, policyIdx, snapshot, plan, labels, &report)
+		if err != nil {
+			return report, err
 		}
-
 		if policyApplied > 0 {
 			measured = false
 			slog.Debug("dagql prune applied plan",
@@ -794,6 +761,56 @@ func (c *Cache) prune(ctx context.Context, policies []CachePrunePolicy) (CachePr
 	}
 
 	return report, nil
+}
+
+// removePrunePlan removes the entries of a policy's plan one at a time and
+// adds what it removes to report. It returns the bytes it reclaimed and the
+// number of entries it removed. It ends with the error of the context before
+// it removes the next entry: what it removed stays removed, and stays in
+// report.
+func (c *Cache) removePrunePlan(
+	ctx context.Context,
+	policyIdx int,
+	snapshot pruneSnapshot,
+	plan []prunePlanEntry,
+	labels map[sharedResultID]string,
+	report *CachePruneReport,
+) (reclaimed int64, applied int, _ error) {
+	for _, planEntry := range plan {
+		if err := ctx.Err(); err != nil {
+			return reclaimed, applied, err
+		}
+		snapRes, ok := snapshot.results[planEntry.candidate.resultID]
+		if ok {
+			c.tracePruneCandidateSelected(ctx, policyIdx, planEntry.candidate, snapRes, planEntry.reclaimBytes)
+		}
+		droppedAt, removed, droppedValues, err := c.removePrunedEdge(ctx, planEntry.candidate.resultID)
+		report.DroppedValues += droppedValues
+		if removed {
+			report.DroppedEdges = append(report.DroppedEdges, CacheRetentionDrop{ResultID: uint64(planEntry.candidate.resultID), DroppedAt: droppedAt})
+		}
+		if err != nil {
+			return reclaimed, applied, err
+		}
+		if !removed {
+			continue
+		}
+		if ok {
+			c.tracePrunePersistedEdgeRemoved(ctx, policyIdx, planEntry.candidate, snapRes, planEntry.reclaimBytes)
+		}
+		applied++
+		label := labels[planEntry.candidate.resultID]
+		if ok {
+			c.logPrunedResult(planEntry, snapRes, label)
+		}
+		selectedEntry := planEntry.candidate.entry
+		selectedEntry.DagqlCall = label
+		selectedEntry.SizeBytes = planEntry.reclaimBytes
+		report.Entries = append(report.Entries, selectedEntry)
+		report.ReclaimedBytes += planEntry.reclaimBytes
+		reclaimed += planEntry.reclaimBytes
+	}
+	return reclaimed, applied, nil
 }
 
 func (c *Cache) snapshotPruneState(mode pruneSnapshotMode, directResultBytes int64) pruneSnapshot {
