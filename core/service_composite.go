@@ -204,55 +204,53 @@ func (placement *endpointPlacement) validate(eps []NamedEndpoint) error {
 	return nil
 }
 
+// A listener forwards to the instance acquired at startup. A late connection
+// must not start a new instance after the original one stops.
+type endpointBackends struct {
+	services []*RunningService
+	byName   map[string]*RunningService
+}
+
 // startEndpointBackends starts each container and module server once. On failure, release
 // every reference acquired before the failed start.
-func (ss *Services) startEndpointBackends(ctx context.Context, eps []NamedEndpoint) (_ []*RunningService, rerr error) {
-	var backends []*RunningService
+func (ss *Services) startEndpointBackends(ctx context.Context, eps []NamedEndpoint) (_ *endpointBackends, rerr error) {
+	backends := &endpointBackends{byName: make(map[string]*RunningService)}
 	defer func() {
 		if rerr != nil {
-			for _, b := range backends {
+			for _, b := range backends.services {
 				ss.Detach(context.WithoutCancel(ctx), b)
 			}
 		}
 	}()
-	started := map[digest.Digest]bool{}
+	started := map[digest.Digest]*RunningService{}
 	for _, ep := range eps {
+		var key digest.Digest
+		var start func() (*RunningService, error)
+		var err error
 		if sock := ep.Endpoint.Socket; sock.Kind == SocketKindModule {
 			server := moduleSocketServer{sock.Server}
-			key, err := server.key(ctx)
-			if err != nil {
-				return nil, err
-			}
-			if started[key] {
-				continue
-			}
-			b, err := ss.Start(ctx, key, server, false)
-			if err != nil {
-				return nil, fmt.Errorf("start endpoint %q: %w", ep.Name, err)
-			}
-			started[key] = true
-			backends = append(backends, b)
+			key, err = server.key(ctx)
+			start = func() (*RunningService, error) { return ss.Start(ctx, key, server, false) }
+		} else if backend, ok := ep.Endpoint.ContainerService(); ok {
+			key, err = backend.ContentPreferredDigest(ctx)
+			start = func() (*RunningService, error) { return ss.StartResult(ctx, backend, false) }
+		} else {
 			continue
 		}
-		backend, ok := ep.Endpoint.ContainerService()
-		if !ok {
-			continue
-		}
-		bdig, err := backend.ContentPreferredDigest(ctx)
 		if err != nil {
 			return nil, err
 		}
-		if started[bdig] {
-			continue
+		b := started[key]
+		if b == nil {
+			b, err = start()
+			if err != nil {
+				return nil, fmt.Errorf("start endpoint %q: %w", ep.Name, err)
+			}
+			started[key] = b
+			backends.services = append(backends.services, b)
 		}
-		b, err := ss.StartResult(ctx, backend, false)
-		if err != nil {
-			return nil, fmt.Errorf("start endpoint %q: %w", ep.Name, err)
-		}
-		started[bdig] = true
-		backends = append(backends, b)
+		backends.byName[ep.Name] = b
 	}
-
 	return backends, nil
 }
 
@@ -321,7 +319,7 @@ func (svc *Service) startComposite(ctx context.Context, running *RunningService,
 			closeListeners()
 			_ = listeners.Wait()
 			release(context.WithoutCancel(ctx))
-			for _, b := range backends {
+			for _, b := range backends.services {
 				svcs.Detach(context.WithoutCancel(ctx), b)
 			}
 		}
@@ -329,7 +327,7 @@ func (svc *Service) startComposite(ctx context.Context, running *RunningService,
 	var host string
 	if placement.direct.Self() != nil {
 		// Direct placement has exactly one container.
-		host = backends[0].Host
+		host = backends.services[0].Host
 	} else {
 		name, err := svc.Hostname(ctx, dig)
 		if err != nil {
@@ -360,9 +358,8 @@ func (svc *Service) startComposite(ctx context.Context, running *RunningService,
 				return fmt.Errorf("endpoint %q: listen on TCP port %d: %w", ep.Name, *port, err)
 			}
 			listening = append(listening, l)
-			sock := ep.Endpoint.Socket
 			listeners.Go(func(ctx context.Context) error {
-				return ServeSocket(ctx, l, sock)
+				return backends.serve(ctx, l, ep)
 			})
 		}
 	}
@@ -372,7 +369,7 @@ func (svc *Service) startComposite(ctx context.Context, running *RunningService,
 		return err
 	}
 
-	watchEndpointBackends(svcCtx, stop, backends)
+	watchEndpointBackends(svcCtx, stop, backends.services)
 
 	stopErr := errors.New("service stop called")
 	exited := make(chan struct{})
@@ -398,7 +395,7 @@ func (svc *Service) startComposite(ctx context.Context, running *RunningService,
 			case <-waitCtx.Done():
 			}
 			release(waitCtx)
-			for _, b := range backends {
+			for _, b := range backends.services {
 				svcs.Detach(waitCtx, b)
 			}
 		})
@@ -422,9 +419,27 @@ func (svc *Service) startComposite(ctx context.Context, running *RunningService,
 	return nil
 }
 
+func (backends *endpointBackends) serve(ctx context.Context, l net.Listener, ep NamedEndpoint) error {
+	sock := ep.Endpoint.Socket
+	if running := backends.byName[ep.Name]; running != nil {
+		if sock.Kind == SocketKindModule {
+			return serveSocket(ctx, l, sock.Kind, running.moduleSocket.connectNative)
+		}
+		return serveSocket(ctx, l, sock.Kind, func(ctx context.Context) (SocketConn, error) {
+			// The tunnel or composite service owns the reference.
+			return sock.dialRunningService(ctx, running, func() {})
+		})
+	}
+	return ServeSocket(ctx, l, sock)
+}
+
 // ServeSocket accepts connections on the listener, and forwards each one to a
 // new connection to the socket. It returns when the listener closes.
 func ServeSocket(ctx context.Context, l net.Listener, sock *Socket) error {
+	return serveSocket(ctx, l, sock.Kind, sock.Connect)
+}
+
+func serveSocket(ctx context.Context, l net.Listener, kind SocketKind, connect func(context.Context) (SocketConn, error)) error {
 	stop := context.AfterFunc(ctx, func() { l.Close() })
 	defer stop()
 	for {
@@ -436,9 +451,9 @@ func ServeSocket(ctx context.Context, l net.Listener, sock *Socket) error {
 			return fmt.Errorf("accept: %w", err)
 		}
 		go func() {
-			remote, err := sock.Connect(ctx)
+			remote, err := connect(ctx)
 			if err != nil {
-				slog.WarnContext(ctx, "failed to connect to socket", "kind", sock.Kind, "err", err)
+				slog.WarnContext(ctx, "failed to connect to socket", "kind", kind, "err", err)
 				_ = conn.Close()
 				return
 			}
