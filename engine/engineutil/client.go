@@ -420,20 +420,7 @@ func (c *Client) ListenHostToContainer(
 						}
 					}()
 
-					data := make([]byte, 32*1024)
-					for {
-						n, readErr := conn.Read(data)
-						if n > 0 {
-							err := send(&h2c.ListenRequest{ConnId: connID, Data: data[:n]})
-							if err != nil {
-								cancel(fmt.Errorf("send tunnel data: %w", err))
-								return
-							}
-						}
-						if readErr != nil {
-							return
-						}
-					}
+					sendTunnelData(conn, connID, send, cancel)
 				}()
 			}
 
@@ -463,6 +450,23 @@ func (c *Client) ListenHostToContainer(
 		wg.Wait()
 		return nil
 	}), nil
+}
+
+// A read error ends only this connection. A send error breaks the shared stream.
+func sendTunnelData(conn net.Conn, connID string, send func(*h2c.ListenRequest) error, cancel context.CancelCauseFunc) {
+	data := make([]byte, 32*1024)
+	for {
+		n, readErr := conn.Read(data)
+		if n > 0 {
+			if err := send(&h2c.ListenRequest{ConnId: connID, Data: data[:n]}); err != nil {
+				cancel(fmt.Errorf("send tunnel data: %w", err))
+				return
+			}
+		}
+		if readErr != nil {
+			return
+		}
+	}
 }
 
 func (c *Client) GetCredential(ctx context.Context, protocol, host, path string) (*git.CredentialInfo, error) {
