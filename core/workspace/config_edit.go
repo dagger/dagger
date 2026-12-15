@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/creachadair/tomledit/parser"
 	"github.com/creachadair/tomledit/scanner"
@@ -519,6 +520,9 @@ func renderConfigLiteral(value any) (string, error) {
 		}
 		return renderConfigLiteral(n)
 	case string:
+		if !utf8.ValidString(v) {
+			return "", fmt.Errorf("a TOML string must be valid UTF-8")
+		}
 		return "\"" + string(scanner.Escape(v)) + "\"", nil
 	case bool:
 		return strconv.FormatBool(v), nil
