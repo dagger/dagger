@@ -389,6 +389,27 @@ func TestMemoryBytesSumsTheManagersMapsAndWaitsForNoLock(t *testing.T) {
 	cm.mu.Unlock()
 }
 
+// The records that Merge and ApplySnapshotDiff make are counted like every other
+// record: after each call, the count of the records' map is what recounting the
+// map gives.
+func TestRecordsOfMergesAndDiffsAreCounted(t *testing.T) {
+	t.Parallel()
+
+	cm := newApplySnapshotDiffTestManager(t)
+	lower := addApplySnapshotDiffTestImmutable(t, cm, "lower-snapshot")
+	upper := addApplySnapshotDiffTestImmutable(t, cm, "upper-snapshot")
+	require.Equal(t, recountManagerMaps(cm).records, cm.mem.records.Load(), "before")
+
+	_, err := cm.Merge(context.Background(), []ImmutableRef{lower, upper})
+	require.NoError(t, err)
+	require.Equal(t, recountManagerMaps(cm).records, cm.mem.records.Load(), "after Merge")
+
+	_, err = cm.ApplySnapshotDiff(context.Background(), lower, upper)
+	require.NoError(t, err)
+	require.Equal(t, recountManagerMaps(cm).records, cm.mem.records.Load(), "after ApplySnapshotDiff")
+	require.Len(t, cm.records, 4)
+}
+
 // liveHeapBytes is the heap the program holds after two collections.
 func liveHeapBytes() uint64 {
 	runtime.GC()

@@ -336,10 +336,10 @@ func addApplySnapshotDiffTestImmutable(t *testing.T, cm *snapshotManager, snapsh
 	require.NoError(t, md.queueSnapshotID(snapshotID))
 	require.NoError(t, md.queueCommitted(true))
 	require.NoError(t, md.commitMetadata())
-	cm.records[snapshotID] = &cacheRecord{
+	cm.setRecordLocked(snapshotID, &cacheRecord{
 		cm: cm,
 		md: md,
-	}
+	})
 	cm.Snapshotter.(*applySnapshotDiffTestSnapshotter).snapshots[snapshotID] = ctdsnapshots.Info{Name: snapshotID}
 	return &immutableRef{
 		cm:          cm,
