@@ -2,6 +2,7 @@ package engineconn
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net"
@@ -18,6 +19,25 @@ type EngineConn interface {
 	Close() error
 }
 
+// ExtraModule describes one additional module in the client's API.
+type ExtraModule struct {
+	// Ref is a local path or a remote module reference.
+	Ref string `json:"ref"`
+	// Name overrides the module's name in the API.
+	Name string `json:"name,omitempty"`
+	// Main also makes the module's functions available on the query root.
+	Main bool `json:"main,omitempty"`
+}
+
+// MarshalJSON also sends the old name for Main to older engines.
+func (m ExtraModule) MarshalJSON() ([]byte, error) {
+	type module ExtraModule
+	return json.Marshal(struct {
+		module
+		Entrypoint bool `json:"entrypoint,omitempty"`
+	}{module(m), m.Main})
+}
+
 type Config struct {
 	Workdir         string
 	Workspace       string
@@ -31,6 +51,7 @@ type Config struct {
 	// is applied afterwards and may explicitly reintroduce a removed variable.
 	// It does not affect selection of an existing session by Get.
 	UnsetEnv             []string
+	ExtraModules         []ExtraModule
 	LoadWorkspaceModules bool
 	SkipWorkspaceModules bool
 }
@@ -53,7 +74,13 @@ func Get(ctx context.Context, cfg *Config) (EngineConn, error) {
 	if err != nil {
 		return nil, err
 	}
+	for _, m := range cfg.ExtraModules {
+		if m.Ref == "" {
+			return nil, fmt.Errorf("extra module requires a module ref")
+		}
+	}
 	cfg = &Config{
+		ExtraModules:         cfg.ExtraModules,
 		Workdir:              cfg.Workdir,
 		Workspace:            cfg.Workspace,
 		LogOutput:            cfg.LogOutput,

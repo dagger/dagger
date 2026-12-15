@@ -115,12 +115,38 @@ func TestGetPreservesUnsetEnvironment(t *testing.T) {
 	require.Equal(t, "secret", os.Getenv("REMOVE_ME"), "parent environment is untouched")
 }
 
+func sessionArgs(t *testing.T, cfg *Config) []string {
+	t.Helper()
+	args, err := cliSessionArgs(cfg)
+	require.NoError(t, err)
+	return args
+}
+
+func TestCLISessionArgsExtraModules(t *testing.T) {
+	t.Parallel()
+	require.NotContains(t, sessionArgs(t, &Config{}), "--extra-module")
+	args := sessionArgs(t, &Config{ExtraModules: []ExtraModule{
+		{Ref: "./a,b", Name: "foo"},
+		{Ref: "./bar", Main: true},
+	}})
+	var modules []string
+	for i, arg := range args {
+		if arg == "--extra-module" {
+			modules = append(modules, args[i+1])
+		}
+	}
+	require.Len(t, modules, 2)
+	require.JSONEq(t, `{"ref":"./a,b","name":"foo"}`, modules[0])
+	require.JSONEq(t, `{"ref":"./bar","main":true,"entrypoint":true}`, modules[1])
+	require.NotContains(t, args, "--load-workspace-modules")
+}
+
 // TestCLISessionArgsIncludeWorkspace verifies that session provisioning forwards
 // workspace selection as a dedicated CLI flag.
 func TestCLISessionArgsIncludeWorkspace(t *testing.T) {
 	t.Parallel()
 
-	args := cliSessionArgs(&Config{
+	args := sessionArgs(t, &Config{
 		Workspace: "github.com/acme/ws",
 	})
 
@@ -131,7 +157,7 @@ func TestCLISessionArgsIncludeWorkspace(t *testing.T) {
 func TestCLISessionArgsIncludeLoadWorkspaceModules(t *testing.T) {
 	t.Parallel()
 
-	args := cliSessionArgs(&Config{
+	args := sessionArgs(t, &Config{
 		LoadWorkspaceModules: true,
 	})
 
@@ -274,7 +300,7 @@ func flagArg(args []string, flag string) (string, bool) {
 func TestCLISessionArgsAnnounceLibraryVersionByDefault(t *testing.T) {
 	t.Parallel()
 
-	value, ok := flagArg(cliSessionArgs(&Config{}), "--version")
+	value, ok := flagArg(sessionArgs(t, &Config{}), "--version")
 	require.True(t, ok, "session args announce a version by default")
 	require.Equal(t, CLIVersion, value, "the announced version is the library's own release")
 }
@@ -282,8 +308,8 @@ func TestCLISessionArgsAnnounceLibraryVersionByDefault(t *testing.T) {
 func TestCLISessionArgsVersionOverrideWins(t *testing.T) {
 	t.Parallel()
 
-	value, ok := flagArg(cliSessionArgs(&Config{VersionOverride: "v9.9.9"}), "--version")
+	value, ok := flagArg(sessionArgs(t, &Config{VersionOverride: "v9.9.9"}), "--version")
 	require.True(t, ok)
 	require.Equal(t, "v9.9.9", value, "an explicit override wins over the default")
-	require.NotContains(t, cliSessionArgs(&Config{VersionOverride: "v9.9.9"}), CLIVersion)
+	require.NotContains(t, sessionArgs(t, &Config{VersionOverride: "v9.9.9"}), CLIVersion)
 }

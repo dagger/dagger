@@ -53,6 +53,12 @@ func TestInheritedSessionOptions(t *testing.T) {
 		require.NoError(t, json.Unmarshal(data, &md))
 		return md
 	}
+	_, err = Get(t.Context(), &Config{ExtraModules: []ExtraModule{{}}})
+	require.ErrorContains(t, err, "module ref")
+	modules := decode(query(connect(&Config{ExtraModules: []ExtraModule{{Ref: "./foo", Name: "bar"}}})))
+	require.Equal(t, []any{map[string]any{"ref": "./foo", "name": "bar"}}, modules["extra_modules"])
+	require.NotContains(t, modules, "load_workspace_modules")
+
 	defaults := decode(query(connect(&Config{LoadWorkspaceModules: true})))
 	require.Equal(t, CLIVersion, defaults["client_version"])
 

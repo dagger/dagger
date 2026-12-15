@@ -36,13 +36,20 @@ func fromSessionEnv(cfg *Config) (EngineConn, bool, error) {
 	// Keep the delegated client when no options were requested. Otherwise
 	// give this connection its own identity, shared by all its requests.
 	var metadata string
-	if cfg.Workspace != "" || cfg.LoadWorkspaceModules || cfg.VersionOverride != "" {
+	if cfg.Workspace != "" || cfg.LoadWorkspaceModules || cfg.VersionOverride != "" || len(cfg.ExtraModules) > 0 {
 		data, err := json.Marshal(struct {
-			ClientID             string `json:"client_id"`
-			Workspace            string `json:"workspace,omitempty"`
-			LoadWorkspaceModules bool   `json:"load_workspace_modules,omitempty"`
-			ClientVersion        string `json:"client_version,omitempty"`
-		}{rand.Text(), cfg.Workspace, cfg.LoadWorkspaceModules, cfg.clientVersion()})
+			ClientID             string        `json:"client_id"`
+			Workspace            string        `json:"workspace,omitempty"`
+			LoadWorkspaceModules bool          `json:"load_workspace_modules,omitempty"`
+			ClientVersion        string        `json:"client_version,omitempty"`
+			ExtraModules         []ExtraModule `json:"extra_modules,omitempty"`
+		}{
+			ClientID:             rand.Text(),
+			Workspace:            cfg.Workspace,
+			LoadWorkspaceModules: cfg.LoadWorkspaceModules,
+			ClientVersion:        cfg.clientVersion(),
+			ExtraModules:         cfg.ExtraModules,
+		})
 		if err != nil {
 			return nil, false, err
 		}
