@@ -141,3 +141,50 @@ CREATE TABLE IF NOT EXISTS imported_layer_diff_index (
     snapshot_id TEXT NOT NULL,
     PRIMARY KEY(parent_snapshot_id, diff_id)
 ) STRICT, WITHOUT ROWID;
+
+-- read_plans are the plans calls of module functions read by
+-- (dagql.ReadPlan): the steps as JSON, by the plan's digest, which is of the
+-- steps alone. A plan is saved once, whatever number of bases read by it.
+CREATE TABLE IF NOT EXISTS read_plans (
+    digest TEXT PRIMARY KEY,
+    plan_json BLOB NOT NULL
+) STRICT, WITHOUT ROWID;
+
+-- read_plan_slots are the plans a base holds, with when the base last used
+-- each: the use is the base's, and the plan is shared.
+CREATE TABLE IF NOT EXISTS read_plan_slots (
+    base_self_digest TEXT NOT NULL,
+    plan_digest TEXT NOT NULL,
+    last_used_at_unix_nano INTEGER NOT NULL,
+    PRIMARY KEY(base_self_digest, plan_digest),
+    FOREIGN KEY(plan_digest) REFERENCES read_plans(digest) ON DELETE CASCADE
+) STRICT, WITHOUT ROWID;
+
+-- read_terms are what calls of module functions read: the result a call
+-- returned, the plan it read by, and the classes of its answers
+-- (read_term_inputs). They are not terms of the e-graph (terms): two with the
+-- same plan and classes are two answers to one question. return_json is how a
+-- call at another commit is given the target, empty when it is given the
+-- target itself, and own_call whether the call made its target's entry.
+CREATE TABLE IF NOT EXISTS read_terms (
+    id INTEGER PRIMARY KEY,
+    target_result_id INTEGER NOT NULL,
+    base_self_digest TEXT NOT NULL,
+    plan_digest TEXT NOT NULL,
+    non_rev_count INTEGER NOT NULL,
+    return_json BLOB NOT NULL DEFAULT X'',
+    own_call INTEGER NOT NULL DEFAULT 0,
+    FOREIGN KEY(target_result_id) REFERENCES results(id) ON DELETE CASCADE,
+    FOREIGN KEY(base_self_digest, plan_digest) REFERENCES read_plan_slots(base_self_digest, plan_digest) ON DELETE CASCADE
+) STRICT;
+
+-- read_term_inputs are a read term's classes in order: those of the call's
+-- inputs that don't carry the commit, then those of the answers.
+CREATE TABLE IF NOT EXISTS read_term_inputs (
+    read_term_id INTEGER NOT NULL,
+    position INTEGER NOT NULL,
+    input_eq_class_id INTEGER NOT NULL,
+    PRIMARY KEY(read_term_id, position),
+    FOREIGN KEY(read_term_id) REFERENCES read_terms(id) ON DELETE CASCADE,
+    FOREIGN KEY(input_eq_class_id) REFERENCES eq_classes(id) ON DELETE CASCADE
+) STRICT, WITHOUT ROWID;

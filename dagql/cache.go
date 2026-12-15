@@ -468,7 +468,13 @@ type persistedEdge struct {
 // (result_records), apart from its results row, which holds its change stamp
 // too; a save writes only the rows that changed (persistKept). Older stores
 // keep the record in the results row, so they are wiped on import.
-const cachePersistenceSchemaVersion = "27"
+//
+// 28: the read index is saved (read_plans, read_plan_slots, read_terms and
+// read_term_inputs), so that what a function read, and the results that
+// answer a call of it at another commit, are back after a restart. A store of
+// an older version has none, and is wiped on import as any store of another
+// version is.
+const cachePersistenceSchemaVersion = "28"
 
 // blobBackedStoreFormat names the format a blob-backed cache saves its stored
 // records in (encodeStoredRow), on top of the schema: it saves in a format of
@@ -8296,7 +8302,7 @@ func (c *Cache) getOrInitCallInner(
 		if req.ResultCall.SessionBound() {
 			unrecorded = readUnrecorded{code: ReadUnrecordedKeyedToSession}
 		} else {
-			readCollector, unrecorded = c.beginReadRecord(ctx, req)
+			readCollector, unrecorded = c.beginReadRecord(ctx, req, callDigest)
 		}
 	}
 
