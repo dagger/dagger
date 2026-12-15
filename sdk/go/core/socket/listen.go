@@ -18,7 +18,8 @@ import (
 // Close or cancel ctx to stop accepting connections. After Close returns,
 // another invocation of the same module can serve the listener.
 //
-//	listener := dag.SocketListener()
+//	listener, err := dag.SocketListener(ctx)
+//	if err != nil { return err }
 //	ln, err := socket.Listen(ctx, listener)
 //	if err != nil { return err }
 //	go http.Serve(ln, handler)

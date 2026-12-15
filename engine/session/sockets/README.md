@@ -4,7 +4,10 @@ Keep the `SocketListener` to serve connections. Give its `Socket` to clients
 that need to connect. A client cannot get a listener from a socket.
 
 ```go
-listener := dag.SocketListener()
+listener, err := dag.SocketListener(ctx)
+if err != nil {
+    return err
+}
 ln, err := socket.Listen(ctx, listener)
 if err != nil {
     return err
@@ -15,15 +18,15 @@ sock := listener.Socket()
 
 ## Create a listener
 
-Each GraphQL evaluation of `socketListener { id }` creates a listener in
-the current session. It opens no connections. The engine records the
+Each call to `Query.socketListener` creates a listener in the current
+session and returns its ID. It opens no connections. The engine records the
 module implementation as the owner. Outside a module, the Dagger client
 owns the listener.
 
-The SDK resolves the listener ID on first use. It uses that same ID for
-registration and for `listener.socket`, in either order. The two objects
-have distinct IDs. A module can save its listener in a constructor and
-serve it in a later method.
+The SDK uses `@expectedType(name: "SocketListener")` to return a typed
+listener immediately. Registration and `listener.socket` use the same
+listener ID in either order. The socket has its own ID. A module can save
+its listener in a constructor and serve it in a later method.
 
 ```text
 Query.socketListener ──► SocketListener ──► SocketListener.Listen

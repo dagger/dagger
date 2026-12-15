@@ -20,7 +20,8 @@ func (ServiceSuite) TestSocketListen(ctx context.Context, t *testctx.T) {
 	q := core.NewQuery(c)
 	listen := func(reply string) *core.Socket {
 		t.Helper()
-		target := q.SocketListener()
+		target, err := q.SocketListener(ctx)
+		require.NoError(t, err)
 		ln, err := socket.Listen(ctx, target, socket.WithClient(c))
 		require.NoError(t, err)
 		server := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -51,7 +52,8 @@ func (ServiceSuite) TestSocketListen(ctx context.Context, t *testctx.T) {
 func (ServiceSuite) TestSocketListenHalfClose(ctx context.Context, t *testctx.T) {
 	c := connect(ctx, t)
 	opts := socket.WithClient(c)
-	target := core.NewQuery(c).SocketListener()
+	target, err := core.NewQuery(c).SocketListener(ctx)
+	require.NoError(t, err)
 	sock := target.Socket()
 	before, err := sock.ID(ctx)
 	require.NoError(t, err)
@@ -108,7 +110,9 @@ func (ServiceSuite) TestSocketListenHalfClose(ctx context.Context, t *testctx.T)
 
 func (ServiceSuite) TestSocketNoServer(ctx context.Context, t *testctx.T) {
 	c := connect(ctx, t)
-	_, err := socket.Dial(ctx, core.NewQuery(c).SocketListener().Socket(), socket.WithClient(c))
+	listener, err := core.NewQuery(c).SocketListener(ctx)
+	require.NoError(t, err)
+	_, err = socket.Dial(ctx, listener.Socket(), socket.WithClient(c))
 	require.ErrorContains(t, err, "native socket: no server")
 }
 

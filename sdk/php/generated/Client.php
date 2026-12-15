@@ -311,12 +311,13 @@ class Client extends Client\AbstractClient implements Client\IdAble, Node
     }
 
     /**
-     * Create a new socket listener. The SDK registers a server for its ID separately.
+     * Allocate a socket listener and return its ID. The SDK registers the server separately.
      */
     public function socketListener(): SocketListener
     {
-        $innerQueryBuilder = new \Dagger\Client\QueryBuilder('socketListener');
-        return new \Dagger\SocketListener($this->client, $this->queryBuilderChain->chain($innerQueryBuilder));
+        $leafQueryBuilder = new \Dagger\Client\QueryBuilder('socketListener');
+        $id = $this->queryLeaf($leafQueryBuilder, 'socketListener');
+        return $this->client->loadObjectFromId(\Dagger\SocketListener::class, new \Dagger\Id((string)$id), 'SocketListener');
     }
 
     /**

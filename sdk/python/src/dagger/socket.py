@@ -189,7 +189,7 @@ async def listen(listener: SocketListener) -> SocketServer:
 
     Example::
 
-        listener = dag.socket_listener()
+        listener = await dag.socket_listener()
         async with await socket.listen(listener) as server:
             async with anyio.create_task_group() as group:
                 group.start_soon(server.serve, handle_request)
