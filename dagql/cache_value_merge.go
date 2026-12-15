@@ -785,9 +785,9 @@ type mergedCall struct {
 	value  uint64
 	id     callIdentity
 	inputs []uint64
-	// read is what the call read, made again, or nil when the call came with
-	// no record or its record can't be made (prepareMergedReads).
-	read *decodedRead
+	// reads are what the call read, made again: the records of the call that
+	// can be made (prepareMergedReads).
+	reads []*decodedRead
 }
 
 // mergeStaleError is planValueMergeLocked's answer when a held row doesn't
@@ -3421,8 +3421,10 @@ func (c *Cache) applyMergedIdentitiesLocked(ctx context.Context, commit *valueMe
 			}
 		}
 		c.teachCallIdentityLocked(ctx, res, merged.id)
-		if merged.read != nil && !c.blobBacked {
-			c.indexMergedReadLocked(ctx, res, merged.read, false)
+		if !c.blobBacked {
+			for _, read := range merged.reads {
+				c.indexMergedReadLocked(ctx, res, read, false)
+			}
 		}
 	}
 }

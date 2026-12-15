@@ -155,13 +155,13 @@ func TestReadsOfACallTravelWithTheCall(t *testing.T) {
 	bundle.Calls = []TransferredCall{{
 		Call:  encoded,
 		Value: bundle.Values[0].Ordinal,
-		Reads: &TransferredRead{
+		Reads: []TransferredRead{{
 			Base:    h.base,
 			Plan:    h.plan.Digest,
 			Steps:   steps,
 			NonRev:  [][]string{{h.inputDigest}},
 			Answers: [][]string{{readTransferAnswer("the call's")}},
-		},
+		}},
 	}}
 
 	b, number := h.merge(bundle)

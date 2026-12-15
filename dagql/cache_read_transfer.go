@@ -203,7 +203,14 @@ func (c *Cache) transferredReads(reads []capturedRead, steps map[*ReadPlan]json.
 		}
 		out = append(out, sent)
 	}
-	slices.SortFunc(out, func(a, b TransferredRead) int {
+	sortTransferredReads(out)
+	return out
+}
+
+// sortTransferredReads puts the records of a bundle's entry or call in the
+// order every bundle of the same records has, an engine's or the Cloud's.
+func sortTransferredReads(reads []TransferredRead) {
+	slices.SortFunc(reads, func(a, b TransferredRead) int {
 		return cmp.Or(
 			cmp.Compare(a.Base, b.Base),
 			cmp.Compare(a.Plan, b.Plan),
@@ -211,7 +218,6 @@ func (c *Cache) transferredReads(reads []capturedRead, steps map[*ReadPlan]json.
 			slices.Compare(flatReadClasses(a.Answers), flatReadClasses(b.Answers)),
 		)
 	})
-	return out
 }
 
 // decodedRead is a TransferredRead whose plan and return are made again, which
@@ -273,7 +279,7 @@ func (c *Cache) decodeTransferredRead(read TransferredRead, plans map[digest.Dig
 
 // prepareMergedReads makes the records of a bundle's values and of its
 // calls (calls, merged already, in the bundle's order) again, and gives each
-// call its record. A record that can't be made, or has an entry no
+// call its records. A record that can't be made, or has an entry no
 // merge will land, is left out with a log: what a function read is a
 // cache of what it does, and one record is no reason to refuse a bundle.
 // An engine takes the records of the calls too. The Cloud takes only those of
@@ -315,15 +321,17 @@ func (c *Cache) prepareMergedReads(bundle ValueBundle, calls []mergedCall) map[u
 	for i, call := range bundle.Calls {
 		// The Cloud keeps what a call that returned an entry read from the
 		// spans of its engines (keptCall.reads), not from a bundle.
-		if c.blobBacked || call.Reads == nil || i >= len(calls) {
+		if c.blobBacked || i >= len(calls) {
 			continue
 		}
-		decoded, err := c.decodeTransferredRead(*call.Reads, plans)
-		if err != nil {
-			refuse(err)
-			continue
+		for _, read := range call.Reads {
+			decoded, err := c.decodeTransferredRead(read, plans)
+			if err != nil {
+				refuse(err)
+				continue
+			}
+			calls[i].reads = append(calls[i].reads, decoded)
 		}
-		calls[i].read = decoded
 	}
 	if refused > 0 {
 		slog.Warn("a merge leaves out read records that can't be made again", "count", refused, "first", cause)

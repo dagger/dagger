@@ -133,6 +133,9 @@ type aloneNode struct {
 	// not yet measured is miss, measured after the walk, -1 for none.
 	bytes int64
 	miss  int32
+	// reads is what the records the Cloud keeps of what its calls read add to
+	// the message (storedReadsSize), which its record's size doesn't have.
+	reads int64
 	// parts are its parts, in key order: what each adds to the message but
 	// its layers, and its layers.
 	parts []aloneNodePart
@@ -245,6 +248,7 @@ func (w *aloneWalk) reach(res *sharedResult) int32 {
 	}
 	node := &w.nodes[at]
 	node.counted = true
+	node.reads = storedReadsSize(w.c.keptReads[res.id])
 	if bytes, ok := storedValueMeasuredLocked(res); ok {
 		node.bytes = bytes
 	} else {
@@ -522,6 +526,7 @@ func (s *aloneSum) visit(at int32, mark int32) {
 			continue
 		}
 		s.size.Records++
+		s.size.Bytes += node.reads
 		if node.miss >= 0 {
 			s.size.Bytes += s.missBytes[node.miss]
 		} else {

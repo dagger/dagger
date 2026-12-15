@@ -360,7 +360,7 @@ func (c *Cache) storedBundleCallsLocked(build *storedBundleBuild, start, passedS
 				}
 				inputs[k] = build.ordinals[place.id]
 			}
-			build.bundle.Calls = append(build.bundle.Calls, TransferredCall{Call: chosen.encoded, Value: build.ordinals[res.id], Inputs: inputs})
+			build.bundle.Calls = append(build.bundle.Calls, TransferredCall{Call: chosen.encoded, Value: build.ordinals[res.id], Inputs: inputs, Reads: build.transferredKeptReads(chosen.reads)})
 		}
 	}
 	return nil
