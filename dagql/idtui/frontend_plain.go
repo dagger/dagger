@@ -683,6 +683,7 @@ func (fe *frontendPlain) renderStep(span *dagui.Span, depth int, done bool) {
 		}
 		fmt.Fprint(fe.output, fe.output.String(fmt.Sprintf(" [%s]", durText)).Foreground(termenv.ANSIBrightBlack))
 		r.renderMetrics(fe.output, span)
+		r.renderCacheReason(fe.output, span)
 
 		if span.IsFailed() && span.Status.Description != "" {
 			fmt.Fprintln(fe.output)

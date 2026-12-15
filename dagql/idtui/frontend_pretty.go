@@ -9811,6 +9811,10 @@ func (fe *frontendPretty) renderStepTitle(ctx tuist.Context, out TermOutput, r *
 					out.String(strconv.Itoa(count)).Faint())
 			}
 		}
+
+		// Last on the row, so it reads as the end of the row's story and a
+		// golden test can drop it from the end of the line.
+		r.renderCacheReason(out, span)
 	}
 
 	return nil
