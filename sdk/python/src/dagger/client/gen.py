@@ -1695,6 +1695,44 @@ class AgentMessage(Type):
         _ctx = self._select("delivery", _args)
         return await _ctx.execute(AgentMessageDelivery)
 
+    async def edit(self, message: str) -> bool:
+        """Replace the text of a message you sent, keeping its ref, queue
+        position and content blocks.
+
+        Returns true if edited, false if the agent already took the message
+        from its mailbox or discarded it. Edits never enqueue another message.
+        Conversation history and already resolved replies are unchanged.
+
+        Only the original sender can edit pending mail. Non-agent callers
+        share the user identity. Lifecycle events cannot be edited.
+
+        .. caution::
+            Experimental: Agent APIs are likely to change.
+
+        Parameters
+        ----------
+        message:
+            Replacement for the message argument of send. Pass an empty string
+            to clear the text.
+
+        Returns
+        -------
+        bool
+            The `Boolean` scalar type represents `true` or `false`.
+
+        Raises
+        ------
+        ExecuteTimeoutError
+            If the time to execute the query exceeds the configured timeout.
+        QueryError
+            If the API returns an error.
+        """
+        _args = [
+            Arg("message", message),
+        ]
+        _ctx = self._select("edit", _args)
+        return await _ctx.execute(bool)
+
     async def id(self) -> str:
         """A unique identifier for this AgentMessage.
 

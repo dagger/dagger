@@ -5522,6 +5522,7 @@ export class Agent extends BaseClient {
 export class AgentMessage extends BaseClient {
   private readonly _id?: ID = undefined
   private readonly _delivery?: AgentMessageDelivery = undefined
+  private readonly _edit?: boolean = undefined
   private readonly _ref?: string = undefined
   private readonly _response?: string = undefined
 
@@ -5532,6 +5533,7 @@ export class AgentMessage extends BaseClient {
     ctx?: Context,
     _id?: ID,
     _delivery?: AgentMessageDelivery,
+    _edit?: boolean,
     _ref?: string,
     _response?: string,
   ) {
@@ -5539,6 +5541,7 @@ export class AgentMessage extends BaseClient {
 
     this._id = _id
     this._delivery = _delivery
+    this._edit = _edit
     this._ref = _ref
     this._response = _response
   }
@@ -5574,6 +5577,27 @@ export class AgentMessage extends BaseClient {
     const response: Awaited<AgentMessageDelivery> = await ctx.execute()
 
     return AgentMessageDeliveryNameToValue(response)
+  }
+
+  /**
+   * Replace the text of a message you sent, keeping its ref, queue position and content blocks.
+   *
+   * Returns true if edited, false if the agent already took the message from its mailbox or discarded it. Edits never enqueue another message. Conversation history and already resolved replies are unchanged.
+   *
+   * Only the original sender can edit pending mail. Non-agent callers share the user identity. Lifecycle events cannot be edited.
+   * @param message Replacement for the message argument of send. Pass an empty string to clear the text.
+   * @experimental
+   */
+  edit = async (message: string): Promise<boolean> => {
+    if (this._edit) {
+      return this._edit
+    }
+
+    const ctx = this._ctx.select("edit", { message })
+
+    const response: Awaited<boolean> = await ctx.execute()
+
+    return response
   }
 
   /**

@@ -36,6 +36,20 @@ class AgentMessage extends Client\AbstractObject implements Client\IdAble, Node
     }
 
     /**
+     * Replace the text of a message you sent, keeping its ref, queue position and content blocks.
+     *
+     * Returns true if edited, false if the agent already took the message from its mailbox or discarded it. Edits never enqueue another message. Conversation history and already resolved replies are unchanged.
+     *
+     * Only the original sender can edit pending mail. Non-agent callers share the user identity. Lifecycle events cannot be edited.
+     */
+    public function edit(string $message): bool
+    {
+        $leafQueryBuilder = new \Dagger\Client\QueryBuilder('edit');
+        $leafQueryBuilder->setArgument('message', $message);
+        return (bool)$this->queryLeaf($leafQueryBuilder, 'edit');
+    }
+
+    /**
      * The message's short ref within the receiving agent's runtime, e.g. "#3".
      *
      * This is the deterministic token the recipient's attribution header shows and a reply's replyTo names — quote it when telling the recipient what to answer.
