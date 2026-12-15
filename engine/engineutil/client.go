@@ -360,7 +360,7 @@ func (c *Client) ListenHostToContainer(
 			}
 
 			if res.GetCloseWrite() {
-				if cw, ok := conn.(interface{ CloseWrite() error }); found && ok {
+				if cw, ok := conn.(interface{ CloseWrite() error }); ok {
 					_ = cw.CloseWrite()
 				}
 				continue

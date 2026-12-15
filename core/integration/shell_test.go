@@ -856,7 +856,7 @@ func (ShellSuite) TestStdlibStateArgs(ctx context.Context, t *testctx.T) {
 	contents := rand.Text()
 	script := fmt.Sprintf(`
 svc=$(container | from %s | with-mounted-directory /srv . | with-workdir /srv | with-exposed-port 8000 | as-service --args="python,-m,http.server")
-http http://$($svc | endpoint)/index.html --experimental-service-host $svc | contents
+http http://$($svc | hostname):8000/index.html --experimental-service-host $svc | contents
 `, pythonImage)
 
 	c := connect(ctx, t)
