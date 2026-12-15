@@ -1655,6 +1655,36 @@ func workspaceRootfs(ws *core.Workspace) (dagql.ObjectResult[*core.Directory], e
 	return rootfs, nil
 }
 
+// gitWorkspaceLists returns the lists of paths and objects of a Git workspace
+// with no edits, which answer questions of its tree without making the full
+// checkout. They are for a read that runs: it is false where they can't
+// answer, and the read goes to the full tree.
+func gitWorkspaceLists(ctx context.Context, ws *core.Workspace) (*core.GitSparseLists, bool) {
+	sparse, ok := ws.GitSparseTree()
+	if !ok {
+		return nil, false
+	}
+	return sparse.Lists(ctx)
+}
+
+// listedExistsFS answers whether a path exists from a Git workspace's lists
+// where they decide it, and from its full tree where they don't.
+type listedExistsFS struct {
+	lists *core.GitSparseLists
+	full  core.StatFS
+}
+
+func (fs *listedExistsFS) Stat(ctx context.Context, p string) (string, *core.Stat, error) {
+	return fs.full.Stat(ctx, p)
+}
+
+func (fs *listedExistsFS) Exists(ctx context.Context, p string) (string, bool, error) {
+	if exists, decided := fs.lists.PathExists(p); decided {
+		return path.Dir(p), exists, nil
+	}
+	return core.StatFSExists(ctx, fs.full, p)
+}
+
 func (s *workspaceSchema) workspaceOverlayRootfs(ctx context.Context, ws *core.Workspace) (dagql.ObjectResult[*core.Directory], error) {
 	if ws == nil {
 		return dagql.ObjectResult[*core.Directory]{}, fmt.Errorf("workspace is required")
@@ -2371,13 +2401,19 @@ func (s *workspaceSchema) glob(
 			matches = mergeGlobMatches(matches, overlayMatches, ws.OverlayPathTouched)
 		}
 	} else {
-		rootfs, err := workspaceRootfs(ws)
-		if err != nil {
-			return nil, err
+		listed := false
+		if lists, ok := gitWorkspaceLists(ctx, ws); ok {
+			matches, listed = lists.Glob(ctx, args.Pattern)
 		}
-		matches, err = globDirectoryTree(ctx, rootfs, args.Pattern)
-		if err != nil {
-			return nil, fmt.Errorf("glob: %w", err)
+		if !listed {
+			rootfs, err := workspaceRootfs(ws)
+			if err != nil {
+				return nil, err
+			}
+			matches, err = globDirectoryTree(ctx, rootfs, args.Pattern)
+			if err != nil {
+				return nil, fmt.Errorf("glob: %w", err)
+			}
 		}
 	}
 
@@ -5075,6 +5111,9 @@ func (s *workspaceSchema) findUp(
 			return none, err
 		}
 		statFS = &core.DirectoryStatFS{Dir: rootfs}
+		if lists, ok := gitWorkspaceLists(ctx, ws); ok {
+			statFS = &listedExistsFS{lists: lists, full: statFS}
+		}
 	}
 
 	// Mounted content is visible to findUp like any other workspace read: the
@@ -5248,33 +5287,70 @@ func (s *workspaceSchema) descendantRoots(
 	for i, name := range markers {
 		include[i] = "**/" + name
 	}
-	dir, err := s.directoryAt(ctx, ws, start, workspaceDirectoryArgs{
-		Path: ".",
-		CopyFilter: core.CopyFilter{
-			Include: include,
-			Exclude: exclude,
-		},
-	})
-	if err != nil {
-		return nil, err
+	filter := core.CopyFilter{
+		Include: include,
+		Exclude: exclude,
 	}
-	srv, err := core.CurrentDagqlServer(ctx)
-	if err != nil {
-		return nil, err
+	// A Git workspace's lists name the files the copy of the markers holds, so
+	// where they decide the glob of the copy, the copy is not made, and the
+	// markers are not read. A copy under mounts holds their content too, which
+	// the lists don't.
+	var (
+		lists  *core.GitSparseLists
+		listed bool
+	)
+	if _, mounted := ws.MountsDir(); !mounted {
+		lists, listed = gitWorkspaceLists(ctx, ws)
 	}
-	var dirs []string
-	for _, name := range markers {
-		var matches dagql.Array[dagql.String]
-		if err := srv.Select(ctx, dir, &matches, dagql.Selector{
+	var (
+		dir  dagql.ObjectResult[*core.Directory]
+		made bool
+	)
+	globCopy := func(name string) ([]string, error) {
+		pattern := "**/" + name
+		if listed {
+			if matches, ok := lists.GlobCopy(ctx, start, filter, pattern); ok {
+				return matches, nil
+			}
+		}
+		if !made {
+			var err error
+			dir, err = s.directoryAt(ctx, ws, start, workspaceDirectoryArgs{
+				Path:       ".",
+				CopyFilter: filter,
+			})
+			if err != nil {
+				return nil, err
+			}
+			made = true
+		}
+		srv, err := core.CurrentDagqlServer(ctx)
+		if err != nil {
+			return nil, err
+		}
+		var selected dagql.Array[dagql.String]
+		if err := srv.Select(ctx, dir, &selected, dagql.Selector{
 			Field: "glob",
 			Args: []dagql.NamedInput{
-				{Name: "pattern", Value: dagql.NewString("**/" + name)},
+				{Name: "pattern", Value: dagql.NewString(pattern)},
 			},
 		}); err != nil {
 			return nil, fmt.Errorf("glob %s: %w", name, err)
 		}
+		matches := make([]string, len(selected))
+		for i, match := range selected {
+			matches[i] = match.String()
+		}
+		return matches, nil
+	}
+	var dirs []string
+	for _, name := range markers {
+		matches, err := globCopy(name)
+		if err != nil {
+			return nil, err
+		}
 		for _, match := range matches {
-			descendant := path.Dir(match.String())
+			descendant := path.Dir(match)
 			if descendant == "/" || descendant == "" {
 				descendant = "."
 			}

@@ -1784,10 +1784,21 @@ func patternWithoutTrailingGlob(p *patternmatcher.Pattern) string {
 	return strings.TrimSuffix(patStr, string(filepath.Separator)+"*")
 }
 
-// Glob returns a list of files that matches the given pattern.
-func (dir *Directory) Glob(ctx context.Context, self dagql.ObjectResult[*Directory], pattern string) ([]string, error) {
-	paths := []string{}
+// globMatcher decides what a glob selects of the entries a walk of a tree
+// visits, in the order it visits them. A directory's glob and the evaluation of
+// a glob from a Git tree's list of paths (GitSparseLists.Glob) both walk with
+// it, so they select by one rule.
+type globMatcher struct {
+	pat                *patternmatcher.Pattern
+	onlyPrefixIncludes bool
+	useSlash           bool
+}
 
+func newGlobMatcher(ctx context.Context, pattern string) (*globMatcher, error) {
+	return newGlobMatcherWithSlash(pattern, SupportsDirSlash(ctx))
+}
+
+func newGlobMatcherWithSlash(pattern string, useSlash bool) (*globMatcher, error) {
 	pat, err := patternmatcher.NewPattern(pattern)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create glob pattern matcher: %w", err)
@@ -1798,9 +1809,51 @@ func (dir *Directory) Glob(ctx context.Context, self dagql.ObjectResult[*Directo
 	if filepath.Separator != '\\' {
 		patternChars += `\`
 	}
-	onlyPrefixIncludes := !strings.ContainsAny(patternWithoutTrailingGlob(pat), patternChars)
+	return &globMatcher{
+		pat:                pat,
+		onlyPrefixIncludes: !strings.ContainsAny(patternWithoutTrailingGlob(pat), patternChars),
+		useSlash:           useSlash,
+	}, nil
+}
 
-	useSlash := SupportsDirSlash(ctx)
+// visit says what the walk does at the entry at path, relative to the root of
+// the walk: the path to report if the entry matches, with a slash after a
+// directory's where the view has one, and whether the walk skips what is below
+// a directory.
+func (g *globMatcher) visit(path string, isDir bool) (reported string, matched, skipDir bool, _ error) {
+	match, err := g.pat.Match(path)
+	if err != nil {
+		return "", false, false, err
+	}
+	if match {
+		if g.useSlash && isDir {
+			path += "/"
+		}
+		return path, true, false, nil
+	}
+	if isDir && g.onlyPrefixIncludes {
+		// fsutils Optimization: we can skip walking this dir if no include
+		// patterns could match anything inside it.
+		dirSlash := path + string(filepath.Separator)
+		if !g.pat.Exclusion() {
+			patStr := patternWithoutTrailingGlob(g.pat) + string(filepath.Separator)
+			if !strings.HasPrefix(patStr, dirSlash) {
+				return "", false, true, nil
+			}
+		}
+	}
+	return "", false, false, nil
+}
+
+// Glob returns a list of files that matches the given pattern.
+func (dir *Directory) Glob(ctx context.Context, self dagql.ObjectResult[*Directory], pattern string) ([]string, error) {
+	paths := []string{}
+
+	matcher, err := newGlobMatcher(ctx, pattern)
+	if err != nil {
+		return nil, err
+	}
+
 	snapshot, err := dir.Snapshot.GetOrEval(ctx, self.Result)
 	if err != nil {
 		return nil, err
@@ -1839,28 +1892,16 @@ func (dir *Directory) Glob(ctx context.Context, self dagql.ObjectResult[*Directo
 					break
 				}
 
-				match, err := pat.Match(path)
+				reported, matched, skipDir, err := matcher.visit(path, d.IsDir())
 				if err != nil {
 					return err
 				}
-
-				if match {
-					if useSlash && d.IsDir() {
-						path += "/"
-					}
-					paths = append(paths, path)
-				} else if d.IsDir() && onlyPrefixIncludes {
-					// fsutils Optimization: we can skip walking this dir if no include
-					// patterns could match anything inside it.
-					dirSlash := path + string(filepath.Separator)
-					if !pat.Exclusion() {
-						patStr := patternWithoutTrailingGlob(pat) + string(filepath.Separator)
-						if !strings.HasPrefix(patStr, dirSlash) {
-							return filepath.SkipDir
-						}
-					}
+				if matched {
+					paths = append(paths, reported)
 				}
-
+				if skipDir {
+					return filepath.SkipDir
+				}
 				return nil
 			})
 		}, mountRefAsReadOnly)

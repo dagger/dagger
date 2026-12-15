@@ -5,6 +5,8 @@ import (
 	"crypto/rand"
 	"encoding/json"
 	"fmt"
+	"path"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -25,8 +27,19 @@ import (
 // returns refs without a version for the complete and partial servers.
 func sparseWorkspaceRepo(ctx context.Context, t *testctx.T, c *dagger.Client, moduleBody string) (complete, partial string) {
 	t.Helper()
+	return serveLossyGitRepo(ctx, t, c, sparseWorkspaceContent(c, moduleBody), "outside/lost.txt", sparseWorkspaceMove)
+}
+
+// sparseWorkspaceMove is what the commit moved of a sparseWorkspaceRepo
+// changes.
+const sparseWorkspaceMove = `echo changed > .dagger/modules/probe/sub/keep.txt
+echo moved > outside/also.txt`
+
+// sparseWorkspaceContent is the files of a sparseWorkspaceRepo at its base
+// commit.
+func sparseWorkspaceContent(c *dagger.Client, moduleBody string) *core.Directory {
 	nonce := rand.Text()
-	content := core.NewQuery(c).Directory().
+	return core.NewQuery(c).Directory().
 		// Files .gitignore lists, committed anyway: a read with gitignore
 		// drops them, from a sparse tree as from the full one.
 		WithNewFile(".gitignore", "*.skip\n").
@@ -72,8 +85,6 @@ source = "./settings/base.toml"
 		WithNewFile("unplanned/sub/deep.txt", "deep\n").
 		WithNewFile("unplanned/dropped.skip", "dropped\n").
 		WithSymlink("../outside/also.txt", "unplanned/escape")
-	return serveLossyGitRepo(ctx, t, c, content, "outside/lost.txt", `echo changed > .dagger/modules/probe/sub/keep.txt
-echo moved > outside/also.txt`)
 }
 
 // serveLossyGitRepo commits content, tagged base, then runs move and commits
@@ -465,6 +476,235 @@ func (WorkspaceSuite) TestGitWorkspaceSparseReadsMatchFullReads(ctx context.Cont
 	}
 }
 
+// TestGitWorkspaceListsMatchFullReads asserts that the glob, findUp and
+// findRoots of a Git workspace give what the same reads of its full tree give,
+// the same paths in the same order. A server that has lost a file of the commit
+// can't serve its full tree, so a read it answers is one that the lists of the
+// workspace's sparse tree decided. A read the lists can't decide, the path of a
+// symlink, goes to the full tree, and is read on the complete server alone.
+func (WorkspaceSuite) TestGitWorkspaceListsMatchFullReads(ctx context.Context, t *testctx.T) {
+	c := connect(ctx, t)
+
+	content := sparseWorkspaceContent(c, "type Probe { pub name: String! { \"probe\" } }\n").
+		WithNewFile("package.json", "{}\n").
+		WithNewFile("app/package.json", "{}\n").
+		WithNewFile("app/web/package.json", "{}\n").
+		WithNewFile("app/web/src/index.js", "//\n").
+		WithNewFile("app/web/src/.hidden.js", "//\n").
+		WithNewFile("app/node_modules/dep/package.json", "{}\n").
+		// A symlink to a directory, and a marker that is a symlink to nothing.
+		WithSymlink("web", "app/link").
+		WithSymlink("../nowhere", "app/dangling/package.json").
+		WithNewFile("libs/a/go.mod", "module a\n").
+		WithNewFile("libs/b/go.mod", "module b\n").
+		WithNewFile("libs/b/vendor/x/go.mod", "module x\n").
+		// A marker that is a symlink to a file.
+		WithSymlink("a/go.mod", "libs/go.mod").
+		WithNewFile("docs/a b/package.json", "{}\n").
+		WithNewFile(".hidden/package.json", "{}\n")
+	complete, partial := serveLossyGitRepo(ctx, t, c, content, "outside/lost.txt", sparseWorkspaceMove)
+
+	globs := []string{
+		"*", "**/*", "**/package.json", "**/go.mod", "**/dagger.json", "app/*", "app/**/*.js", "libs/**", ".hidden/*",
+		"**/node_modules", "docs/a b/*", "outside/*", "**/*.skip", "**/link", "app/web", "app/web/", "!app", "nothing",
+	}
+	ups := []listsUpRead{
+		{"package.json", "app/web/src"}, {"package.json", "libs/a"}, {"package.json", "."}, {"go.mod", "libs/b/vendor/x"},
+		{"go.mod", "libs/b"}, {"dagger.toml", "app/web"}, {"nothing.json", "app/web"}, {"web", "app/web/src"},
+		{"lost.txt", "outside/nested"},
+	}
+	roots := []listsRootsRead{
+		{".", []string{"package.json"}, nil},
+		{".", []string{"package.json"}, []string{"**/node_modules/**"}},
+		{".", []string{"package.json", "go.mod"}, []string{"**/node_modules/**", "**/vendor/**"}},
+		{"app/web/src", []string{"package.json"}, nil},
+		{"libs/b/vendor", []string{"go.mod"}, nil},
+		{".dagger", []string{"dagger.json"}, nil},
+		{"app", []string{"package.json"}, []string{"web/**"}},
+		{".", []string{"nothing.json"}, nil},
+		{"docs", []string{"package.json"}, nil},
+		{".dagger/modules/probe/sub", []string{"package.json", "dagger.json"}, nil},
+		// a marker whose file the server lost: the lists name it, and a copy
+		// of it would fetch it
+		{".", []string{"lost.txt"}, nil},
+		{"outside", []string{"also.txt", "lost.txt"}, nil},
+	}
+	// Reads of a symlink at a path the walk looks at: only the full tree says
+	// whether it leads to something.
+	fullUps := []listsUpRead{{"go.mod", "libs"}, {"package.json", "app/dangling"}, {"linkdir", "outside/nested"}, {"link", "app/web/src"}, {"package.json", "app/link"}}
+	fullRoots := []listsRootsRead{{"libs", []string{"go.mod"}, nil}, {"app/dangling", []string{"package.json"}, nil}, {"app/link", []string{"package.json"}, nil}}
+
+	tree := core.NewQuery(c).Git(complete).Ref("base").Tree(core.GitRefTreeOpts{DiscardGitDir: true})
+	requireWorkspaceListsMatch(ctx, t, c, tree, partial+"@base", globs, ups, roots)
+	requireWorkspaceListsMatch(ctx, t, c, tree, complete+"@base", globs, slices.Concat(ups, fullUps), slices.Concat(roots, fullRoots))
+
+	// A pattern that can't be matched is the glob of the full tree's error to
+	// report, as the glob of the lists leaves it to.
+	_, err := tree.Glob(ctx, "[")
+	require.Error(t, err)
+	_, err = workspaceQuery(ctx, t, c, complete+"@base", `{currentWorkspace{glob(pattern: "[")}}`)
+	require.Error(t, err)
+
+	// Content mounted below the start holds markers too, which the lists of the
+	// commit don't list.
+	mounted, err := core.NewQuery(c).Directory().WithNewFile("extra/package.json", "{}\n").ID(ctx)
+	require.NoError(t, err)
+	out, err := workspaceQuery(ctx, t, c, complete+"@base", fmt.Sprintf(
+		`{currentWorkspace{withMountedDirectory(path: "mounted", source: %s){findRoots(markers: ["package.json"])}}}`, listsQuoted(t, mounted)))
+	require.NoError(t, err)
+	var res struct {
+		CurrentWorkspace struct {
+			WithMountedDirectory struct {
+				FindRoots []string
+			}
+		}
+	}
+	require.NoError(t, json.Unmarshal([]byte(out), &res))
+	reference := listsReference{ctx: ctx, t: t, tree: tree}
+	require.ElementsMatch(t,
+		append(reference.findRoots(listsRootsRead{".", []string{"package.json"}, nil}), "mounted/extra"),
+		res.CurrentWorkspace.WithMountedDirectory.FindRoots)
+}
+
+// listsUpRead is a findUp of name from a directory.
+type listsUpRead struct{ name, from string }
+
+// listsRootsRead is a findRoots from start.
+type listsRootsRead struct {
+	start            string
+	markers, exclude []string
+}
+
+// listsReference gives what the glob, findUp and findRoots of a Git workspace
+// give, from the full checkout of its commit: the Directory.glob and
+// Directory.exists of its tree, walked as the resolvers walk.
+type listsReference struct {
+	ctx  context.Context
+	t    *testctx.T
+	tree *core.Directory
+}
+
+func (r listsReference) glob(dir *core.Directory, pattern string) []string {
+	r.t.Helper()
+	matches, err := dir.Glob(r.ctx, pattern)
+	require.NoError(r.t, err)
+	return append([]string{}, matches...)
+}
+
+// findUp is the path findUp finds, or "".
+func (r listsReference) findUp(name, from string) string {
+	r.t.Helper()
+	for dir := path.Clean(from); ; dir = path.Dir(dir) {
+		candidate := path.Join(dir, name)
+		exists, err := r.tree.Exists(r.ctx, candidate)
+		require.NoError(r.t, err)
+		if exists {
+			return "/" + candidate
+		}
+		if dir == "." {
+			return ""
+		}
+	}
+}
+
+// findRoots is the nearest ancestor of start that holds a marker, then the
+// directories at and below start that do, from a copy of the markers' files.
+func (r listsReference) findRoots(read listsRootsRead) []string {
+	r.t.Helper()
+	var dirs []string
+	add := func(dir string) {
+		if !slices.Contains(dirs, dir) {
+			dirs = append(dirs, dir)
+		}
+	}
+	depth := func(dir string) int {
+		if dir == "." {
+			return 0
+		}
+		return strings.Count(dir, "/") + 1
+	}
+	bestDir, bestDepth := "", -1
+	for _, marker := range read.markers {
+		if hit := r.findUp(marker, read.start); hit != "" {
+			dir := strings.TrimPrefix(path.Dir(hit), "/")
+			if dir == "" {
+				dir = "."
+			}
+			if depth(dir) > bestDepth {
+				bestDir, bestDepth = dir, depth(dir)
+			}
+		}
+	}
+	if bestDepth >= 0 && bestDir != path.Clean(read.start) {
+		add(bestDir)
+	}
+	include := make([]string, len(read.markers))
+	for i, marker := range read.markers {
+		include[i] = "**/" + marker
+	}
+	held := r.tree.Directory(read.start).Filter(core.DirectoryFilterOpts{Include: include, Exclude: read.exclude})
+	for _, marker := range read.markers {
+		for _, match := range r.glob(held, "**/"+marker) {
+			add(path.Join(read.start, path.Dir(match)))
+		}
+	}
+	return append([]string{}, dirs...)
+}
+
+func listsQuoted(t *testctx.T, v any) string {
+	t.Helper()
+	bs, err := json.Marshal(v)
+	require.NoError(t, err)
+	return string(bs)
+}
+
+// requireWorkspaceListsMatch reads the globs, the findUps and the findRoots in
+// one query of the workspace at ref, and requires each to be what the full tree
+// gives, in the same order.
+func requireWorkspaceListsMatch(ctx context.Context, t *testctx.T, c *dagger.Client, tree *core.Directory, ref string, globs []string, ups []listsUpRead, roots []listsRootsRead) {
+	t.Helper()
+	var fields []string
+	for i, pattern := range globs {
+		fields = append(fields, fmt.Sprintf("glob%d: glob(pattern: %s)", i, listsQuoted(t, pattern)))
+	}
+	for i, up := range ups {
+		fields = append(fields, fmt.Sprintf("up%d: findUp(name: %s, from: %s)", i, listsQuoted(t, up.name), listsQuoted(t, up.from)))
+	}
+	for i, r := range roots {
+		fields = append(fields, fmt.Sprintf("roots%d: findRoots(start: %s, markers: %s, exclude: %s)", i,
+			listsQuoted(t, r.start), listsQuoted(t, r.markers), listsQuoted(t, append([]string{}, r.exclude...))))
+	}
+	out, err := workspaceQuery(ctx, t, c, ref, "{currentWorkspace{"+strings.Join(fields, "\n")+"}}")
+	require.NoError(t, err)
+	var res struct {
+		CurrentWorkspace map[string]json.RawMessage
+	}
+	require.NoError(t, json.Unmarshal([]byte(out), &res))
+	list := func(field string) []string {
+		var got []string
+		require.NoError(t, json.Unmarshal(res.CurrentWorkspace[field], &got), field)
+		return append([]string{}, got...)
+	}
+	reference := listsReference{ctx: ctx, t: t, tree: tree}
+	for i, pattern := range globs {
+		require.Equal(t, reference.glob(tree, pattern), list(fmt.Sprintf("glob%d", i)), "%s: glob %q", ref, pattern)
+	}
+	for i, up := range ups {
+		var got *string
+		require.NoError(t, json.Unmarshal(res.CurrentWorkspace[fmt.Sprintf("up%d", i)], &got))
+		want := reference.findUp(up.name, up.from)
+		if want == "" {
+			require.Nil(t, got, "%s: findUp %q from %q", ref, up.name, up.from)
+			continue
+		}
+		require.NotNil(t, got, "%s: findUp %q from %q", ref, up.name, up.from)
+		require.Equal(t, want, *got, "%s: findUp %q from %q", ref, up.name, up.from)
+	}
+	for i, r := range roots {
+		require.Equal(t, reference.findRoots(r), list(fmt.Sprintf("roots%d", i)), "%s: findRoots %v", ref, r)
+	}
+}
+
 // TestGitWorkspaceSparseReadsAcrossCommits asserts that a read of a Git
 // workspace's files a commit didn't change is answered at that commit by the
 // read at the one before, found by the files it selects before anything runs,
@@ -704,6 +944,14 @@ git -C /served/sub.git update-server-info
 	out, err = workspaceQuery(ctx, t, c, repo+"@main", `{currentWorkspace{file(path: "/vendor/sub/needed.txt"){contents}}}`)
 	require.NoError(t, err)
 	require.Contains(t, out, "needed")
+
+	// The paths of the commit's own tree hold only the submodule's path, so the
+	// listing reads find its files in the full tree.
+	tree := core.NewQuery(c).Git(repo).Ref("main").Tree(core.GitRefTreeOpts{DiscardGitDir: true})
+	requireWorkspaceListsMatch(ctx, t, c, tree, repo+"@main",
+		[]string{"*", "**/*", "**/needed.txt", "vendor/**", "vendor/sub/*"},
+		[]listsUpRead{{"needed.txt", "vendor/sub"}, {"dagger.toml", "vendor/sub"}, {"needed.txt", "."}, {"sub", "vendor"}},
+		[]listsRootsRead{{".", []string{"needed.txt"}, nil}, {"vendor", []string{"needed.txt", "dagger.toml"}, nil}, {"vendor/sub", []string{"dagger.toml"}, nil}})
 }
 
 // TestGitWorkspaceModuleReadsOutsideItsFiles asserts that a module can still

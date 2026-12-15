@@ -65,6 +65,24 @@ func (t *PathTree) IsDir(rel string) bool {
 	return ok
 }
 
+// PathTreeEntry is an entry of one of a PathTree's directories.
+type PathTreeEntry struct {
+	Name  string
+	IsDir bool
+}
+
+// Children returns the entries of the directory rel, sorted by name, as a walk
+// of a directory on disk visits them.
+func (t *PathTree) Children(rel string) []PathTreeEntry {
+	entries := t.children[strings.TrimPrefix(path.Clean("/"+rel), "/")]
+	out := make([]PathTreeEntry, len(entries))
+	for i, entry := range entries {
+		out[i] = PathTreeEntry{Name: entry.name, IsDir: entry.isDir}
+	}
+	slices.SortFunc(out, func(a, b PathTreeEntry) int { return strings.Compare(a.Name, b.Name) })
+	return out
+}
+
 // SelectedFiles returns what a Copy of the directory root with this filter
 // selects other than directories, as paths from the tree's root. It visits the
 // tree as the copy does, with the copy's own matcher, so the two can't disagree

@@ -1150,6 +1150,142 @@ func hashGitSparseRead(domain string, head []string, files *GitSparseReadFiles) 
 	return hashutil.HashStrings(parts...)
 }
 
+// GitSparseLists answers questions of a Git workspace's full checkout from the
+// lists of paths and objects its sparse tree holds, without making the
+// checkout. Each answer is what the same question of the full tree gives, and a
+// question the lists can't answer for certain is reported as not decided, to be
+// asked of the full tree.
+type GitSparseLists struct {
+	m *gitSparseManifest
+}
+
+// Lists reads the tree's lists, which an engine that holds the tree only as
+// another engine's record fetches first. It is for a question that would
+// otherwise make the full checkout, which costs more than the lists. It is
+// false where the lists can't answer: a tree with submodules, one written
+// before sparse trees listed their objects, or lists that can't be read.
+func (t *GitSparseTree) Lists(ctx context.Context) (*GitSparseLists, bool) {
+	if t == nil || t.Root.Self() == nil {
+		return nil, false
+	}
+	m, err := loadGitSparseManifestWithObjects(ctx, t.Root)
+	if err != nil {
+		slog.Warn("reading the sparse tree's lists failed; reading the full tree", "error", err)
+		return nil, false
+	}
+	if !m.identifiable() {
+		return nil, false
+	}
+	return &GitSparseLists{m: m}, true
+}
+
+// PathExists is whether p exists in the full checkout, as Directory.exists says
+// it of a path that no symlink is followed to. It isn't decided for a path that
+// is a symlink, whose target the lists don't hold, and for one in a directory
+// that isn't one of the tree's.
+func (l *GitSparseLists) PathExists(p string) (exists, decided bool) {
+	p = strings.TrimPrefix(path.Clean("/"+p), "/")
+	if obj, ok := l.m.objects.byPath[p]; ok {
+		switch obj.mode {
+		case gitModeFile, gitModeExecutable:
+			return true, true
+		default:
+			return false, false
+		}
+	}
+	if l.m.tree.IsDir(p) {
+		return true, true
+	}
+	parent := path.Dir(p)
+	if parent == "." {
+		parent = ""
+	}
+	if !l.m.tree.IsDir(parent) {
+		return false, false
+	}
+	return false, true
+}
+
+// Glob is what Directory.glob returns for the full checkout, in the same order.
+// It isn't decided where the pattern can't be matched, which the glob of the
+// full tree reports as its own error.
+func (l *GitSparseLists) Glob(ctx context.Context, pattern string) ([]string, bool) {
+	matcher, err := newGlobMatcher(ctx, pattern)
+	if err != nil {
+		return nil, false
+	}
+	return walkGitSparseGlob(ctx, l.m.tree, matcher)
+}
+
+// GlobCopy is what Directory.glob returns for a copy of the directory dir with
+// filter, which is rooted at /, as a read of a workspace's directory with a
+// filter makes it. It isn't decided where dir isn't a directory of the tree,
+// where the filter reads ignore files, and where the pattern can't be matched.
+func (l *GitSparseLists) GlobCopy(ctx context.Context, dir string, filter CopyFilter, pattern string) ([]string, bool) {
+	matcher, err := newGlobMatcher(ctx, pattern)
+	if err != nil {
+		return nil, false
+	}
+	return l.globCopyWith(ctx, dir, filter, matcher)
+}
+
+func (l *GitSparseLists) globCopyWith(ctx context.Context, dir string, filter CopyFilter, matcher *globMatcher) ([]string, bool) {
+	dir = strings.TrimPrefix(path.Clean("/"+dir), "/")
+	if filter.Gitignore || !l.m.tree.IsDir(dir) {
+		return nil, false
+	}
+	files, dirs, err := l.m.tree.SelectedPaths(dir, layercopy.Filter{Include: filter.Include, Exclude: filter.Exclude})
+	if err != nil {
+		return nil, false
+	}
+	// What the copy holds, as paths from its root: the files it selects and
+	// the directories it selects itself, which it writes even when it selects
+	// nothing in them.
+	relative := func(p string) string { return strings.TrimPrefix(strings.TrimPrefix(p, dir), "/") }
+	held := make([]string, 0, len(files)+len(dirs))
+	for _, p := range files {
+		held = append(held, relative(p))
+	}
+	for _, p := range dirs {
+		held = append(held, relative(p)+"/")
+	}
+	return walkGitSparseGlob(ctx, layercopy.NewPathTree(held), matcher)
+}
+
+// walkGitSparseGlob walks tree as a walk of the directory on disk that holds
+// its paths does, in the order of its entries' names, and selects by the rule
+// Directory.glob does. A symlink is an entry that is no directory, which the
+// walk doesn't enter.
+func walkGitSparseGlob(ctx context.Context, tree *layercopy.PathTree, matcher *globMatcher) ([]string, bool) {
+	paths := []string{}
+	var walk func(dir string) error
+	walk = func(dir string) error {
+		for _, entry := range tree.Children(dir) {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			p := path.Join(dir, entry.Name)
+			reported, matched, skipDir, err := matcher.visit(p, entry.IsDir)
+			if err != nil {
+				return err
+			}
+			if matched {
+				paths = append(paths, reported)
+			}
+			if entry.IsDir && !skipDir {
+				if err := walk(p); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	}
+	if err := walk(""); err != nil {
+		return nil, false
+	}
+	return paths, true
+}
+
 // gitignoresHeld reports whether the sparse tree holds every .gitignore a
 // gitignore filter on dir can read: those in dir and below it, and those in the
 // directories above it. A tree written before sparse trees held them doesn't.
