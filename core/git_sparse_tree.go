@@ -299,9 +299,34 @@ func (files *GitTreeFiles) writeSparseDirs(snapshotRoot string) error {
 	return nil
 }
 
-// SparseTree writes the files plan picks from this commit's tree into a new
-// snapshot, fetching only them. It holds the blobless mirror for all of it,
-// since reading the mirror is all it does, and for few files.
+// SparseTree gives the caller a snapshot holding the files plan picks from this
+// commit's tree, fetching only them.
+//
+// Sessions that ask for the same tree at the same moment share one build, which
+// key identifies. A build repeats the commit's whole listing, plan and
+// checkout under the blobless mirror's lock, which costs more the more paths
+// the commit has, so builds made one after another made the sessions' waits
+// grow with the square of their number.
+//
+// The key holds no session, unlike the cached listing of a remote
+// (remoteCacheKey), whose answer moves with the remote's refs and the caller's
+// credentials, so each session asks again. A commit fixes what its sparse tree
+// holds, and the dagql cache already gives a later session the finished call of
+// the same digest. This extends that sharing to a build still running.
+//
+// key must name everything the tree depends on. The ref's content digest does
+// (gitRefResult): it holds the repository, the handles of its credentials and
+// the commit. The workspace directory comes with it. A session with that key
+// has the ref the call is on, which it can't make without holding the
+// credentials' session resources, so it gets nothing the cache's finished
+// result would not give it (sessionSatisfiesResourceRequirementsLocked).
+//
+// The build runs with the first caller's Query and credentials. Its spans
+// appear in that session's trace only, and a failure reaches every session
+// that waited for it. The dagql cache's entry holds the built snapshot until
+// every session that took part is released, so the session that built it
+// ending releases nothing another still reads. Each caller reads a reference of
+// its own, since releasing a result's directory releases its snapshot.
 //
 // The result has no content digest, since it holds only part of the commit's
 // files: what a view into it holds, and what a symlink in it leads to, isn't
@@ -310,13 +335,77 @@ func (files *GitTreeFiles) writeSparseDirs(snapshotRoot string) error {
 func (ref *RemoteGitRef) SparseTree(
 	ctx context.Context,
 	dag *dagql.Server,
+	key string,
 	plan func(context.Context, *GitTreeFiles) ([]string, error),
-) (_ *Directory, rerr error) {
+) (*Directory, error) {
 	query, err := CurrentQuery(ctx)
 	if err != nil {
 		return nil, err
 	}
+	// Selected by every caller, not only the one that builds, so that each
+	// session holds the mirror its joined build reads from.
 	repo, err := ref.repo.withBloblessMirror(ctx, dag)
+	if err != nil {
+		return nil, err
+	}
+	cache, err := dagql.EngineCache(ctx)
+	if err != nil {
+		return nil, err
+	}
+	metadata, err := engine.ClientMetadataFromContext(ctx)
+	if err != nil {
+		return nil, err
+	}
+	res, err := cache.GetOrInitArbitrary(ctx, metadata.SessionID, "git sparse tree build "+key, func(ctx context.Context) (any, error) {
+		snapshot, err := ref.buildSparseTree(ctx, repo, plan)
+		if err != nil {
+			return nil, err
+		}
+		return &gitSparseTreeBuild{snapshot: snapshot}, nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	build, ok := res.Value().(*gitSparseTreeBuild)
+	if !ok {
+		return nil, fmt.Errorf("sparse tree build: unexpected %T", res.Value())
+	}
+	snap, err := query.SnapshotManager().GetBySnapshotID(ctx, build.snapshot.SnapshotID(), bkcache.NoUpdateLastUsed)
+	if err != nil {
+		return nil, fmt.Errorf("open sparse tree snapshot: %w", err)
+	}
+	dir := &Directory{
+		Platform: query.Platform(),
+		Dir:      new(LazyAccessor[string, *Directory]),
+		Snapshot: new(LazyAccessor[bkcache.ImmutableRef, *Directory]),
+	}
+	dir.SetPath("/" + gitSparseTreeDir)
+	dir.SetSnapshot(snap)
+	return dir, nil
+}
+
+// gitSparseTreeBuild is the snapshot of a sparse tree that the sessions asking
+// for it share, held by the dagql cache's entry for the build.
+type gitSparseTreeBuild struct {
+	snapshot bkcache.ImmutableRef
+}
+
+var _ dagql.OnReleaser = (*gitSparseTreeBuild)(nil)
+
+func (build *gitSparseTreeBuild) OnRelease(ctx context.Context) error {
+	return build.snapshot.Release(ctx)
+}
+
+// buildSparseTree writes the files plan picks from this commit's tree into a
+// new snapshot, fetching only them. It holds the blobless mirror repo reads
+// from for all of it, since reading the mirror is all it does, and for few
+// files.
+func (ref *RemoteGitRef) buildSparseTree(
+	ctx context.Context,
+	repo *RemoteGitRepository,
+	plan func(context.Context, *GitTreeFiles) ([]string, error),
+) (_ bkcache.ImmutableRef, rerr error) {
+	query, err := CurrentQuery(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -381,14 +470,7 @@ func (ref *RemoteGitRef) SparseTree(
 		return nil, err
 	}
 	checkoutRef = nil
-	dir := &Directory{
-		Platform: query.Platform(),
-		Dir:      new(LazyAccessor[string, *Directory]),
-		Snapshot: new(LazyAccessor[bkcache.ImmutableRef, *Directory]),
-	}
-	dir.SetPath("/" + gitSparseTreeDir)
-	dir.SetSnapshot(snap)
-	return dir, nil
+	return snap, nil
 }
 
 // GitSparseTree is the part of a Git workspace's tree that module loading
