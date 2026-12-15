@@ -263,6 +263,10 @@ Currently used for:
 - `eq_class_digests`
 - `terms`
 - `term_inputs`
+- `read_plans`
+- `read_plan_slots`
+- `read_terms`
+- `read_term_inputs`
 - `result_output_eq_classes`
 - `result_deps`
 - `persisted_edges`
@@ -287,7 +291,13 @@ On graceful shutdown, the cache snapshots and writes:
 
 - complete, clean result dependency closures reachable from persisted edges
 - terms whose output eq-classes contain those retained results
-- the eq-classes and digests referenced by retained results and terms
+- read records (`read_terms`) whose target is a retained result, with the
+  plans they read by (`read_plans`) and each base's last use of each plan
+  (`read_plan_slots`): what a module function read, and the result that
+  answers a call of it at another commit
+- the eq-classes and digests referenced by retained results, terms and read
+  records; a read record names the classes of its answers, which no result or
+  term need name (a scalar, a lock)
 - result-to-output-eq-class associations
 - exact result dependency edges
 - persisted root edges
@@ -301,6 +311,23 @@ its closure is still attaching, finished attachment with an error, or is missing
 
 In other words, persistence is trying to serialize the current cache state, not
 just enough information to reconstruct everything later.
+
+### Read records
+
+A restart makes each read record again under the number it was saved under, so
+that the next save compares each row with what the database holds. A plan is
+saved as the JSON of its steps, and the steps made again must have the digest
+the row is saved under. A step's literal that refers to a result holds the
+result's recipe as frames that share one another, which JSON writes once for
+each way a frame is reached. A literal is therefore saved without its
+reference, with the recipe beside it as a `call.ID` (`ReadStepRef.MarshalJSON`),
+whose digest-keyed DAG holds each call once. The restart makes the frames that
+share one another again, and no more than `maxReadRecipeCalls` of them.
+
+A row the restart can't make a record of (a plan that is not JSON or has other
+steps than its digest is of, a record whose target, plan or class the cache
+doesn't have) is left out with a log. The next save deletes it or, when a record
+that reads by the same plan has been made since, writes the plan again.
 
 ## What Is Not Persisted
 

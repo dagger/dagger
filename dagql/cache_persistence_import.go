@@ -40,6 +40,10 @@ func (c *Cache) importPersistedStateFrom(ctx context.Context, q *persistdb.Queri
 		eqClassDigestRows       []persistdb.MirrorEqClassDigest
 		termRows                []persistdb.MirrorTerm
 		termInputRows           []persistdb.MirrorTermInput
+		readPlanRows            []persistdb.MirrorReadPlan
+		readPlanSlotRows        []persistdb.MirrorReadPlanSlot
+		readTermRows            []persistdb.MirrorReadTerm
+		readTermInputRows       []persistdb.MirrorReadTermInput
 		resultOutputEqClassRows []persistdb.MirrorResultOutputEqClass
 		persistedEdgeRows       []persistdb.MirrorPersistedEdge
 		resultCallRows          []persistdb.MirrorResultCall
@@ -63,6 +67,10 @@ func (c *Cache) importPersistedStateFrom(ctx context.Context, q *persistdb.Queri
 	listMirrorRows(lists, listCtx, "eq_class_digests", &eqClassDigestRows, q.ListMirrorEqClassDigests)
 	listMirrorRows(lists, listCtx, "terms", &termRows, q.ListMirrorTerms)
 	listMirrorRows(lists, listCtx, "term_inputs", &termInputRows, q.ListMirrorTermInputs)
+	listMirrorRows(lists, listCtx, "read_plans", &readPlanRows, q.ListMirrorReadPlans)
+	listMirrorRows(lists, listCtx, "read_plan_slots", &readPlanSlotRows, q.ListMirrorReadPlanSlots)
+	listMirrorRows(lists, listCtx, "read_terms", &readTermRows, q.ListMirrorReadTerms)
+	listMirrorRows(lists, listCtx, "read_term_inputs", &readTermInputRows, q.ListMirrorReadTermInputs)
 	listMirrorRows(lists, listCtx, "result_output_eq_classes", &resultOutputEqClassRows, q.ListMirrorResultOutputEqClasses)
 	listMirrorRows(lists, listCtx, "persisted_edges", &persistedEdgeRows, q.ListMirrorPersistedEdges)
 	listMirrorRows(lists, listCtx, "result_calls", &resultCallRows, q.ListMirrorResultCalls)
@@ -80,6 +88,9 @@ func (c *Cache) importPersistedStateFrom(ctx context.Context, q *persistdb.Queri
 	if len(resultRows) == 0 && len(eqClassRows) == 0 && len(termRows) == 0 {
 		return c.reconcileEmptyOwnerLeases(ctx)
 	}
+	// A plan is made again from its steps and must have the digest it was
+	// saved under, which takes no lock of the cache's.
+	readPlans := c.decodeReadPlans(readPlanRows)
 	// A blob-backed cache counts its writes on from where its last save
 	// read them, as each restored entry takes back its change stamp, so a
 	// stored bundle's position taken before the restart compares after it
@@ -186,6 +197,11 @@ func (c *Cache) importPersistedStateFrom(ctx context.Context, q *persistdb.Queri
 			}
 		}
 
+		// The classes and the entries are back, which the read index names.
+		if restored, dropped := c.restoreReadIndexLocked(readPlans, readPlanSlotRows, readTermRows, readTermInputRows); restored+dropped > 0 {
+			slog.Debug("dagql persistence: restored the read index", "records", restored, "left out", dropped)
+		}
+
 		for _, row := range resultDepRows {
 			if err := c.installResultDepLocked(ctx, importRunID, row); err != nil {
 				return err
@@ -214,6 +230,15 @@ func (c *Cache) importPersistedStateFrom(ctx context.Context, q *persistdb.Queri
 		if c.nextEgraphTermID == 0 {
 			c.nextEgraphTermID = 1
 		}
+		// A class that nothing restored uses has ended, as one made and never
+		// used has: the collector frees it. A save names only classes that
+		// something it saves uses, so only a record or an entry the restore left
+		// out leaves one.
+		for _, row := range eqClassRows {
+			if id := eqClassID(row.ID); c.egraphParents[id] == id && c.egraphUses[id] == 0 {
+				c.endedEqClasses = append(c.endedEqClasses, id)
+			}
+		}
 		// The restore wrote every entry at once, outside the pool's kept
 		// measure: it is counted once, from the walk.
 		c.poolRecountLocked()
@@ -228,7 +253,8 @@ func (c *Cache) importPersistedStateFrom(ctx context.Context, q *persistdb.Queri
 	// with it, so what the restore's own work changes from here on, such as
 	// an offer it settles, is written then.
 	kept := keptFromImportedRows(c.persistSeed, resultRows, eqClassRows, eqClassDigestRows, termRows, termInputRows,
-		resultOutputEqClassRows, persistedEdgeRows, resultCallRows, resultTaughtRows, resultDepRows, resultSnapshotRows)
+		resultOutputEqClassRows, persistedEdgeRows, resultCallRows, resultTaughtRows, resultDepRows, resultSnapshotRows,
+		readPlanRows, readPlanSlotRows, readTermRows, readTermInputRows, readPlans)
 	if err := c.indexRestoredEntries(indexed); err != nil {
 		return err
 	}

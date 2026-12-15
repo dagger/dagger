@@ -76,6 +76,12 @@ type persistKept struct {
 	entries []keptEntry
 	terms   []keptUnit
 	classes []keptUnit
+	// readTerms are the read terms (persistReadTermRead), by number, readPlans
+	// the plans they read by, sorted by digest, and readSlots each base's use
+	// of a plan, sorted by base and plan.
+	readTerms []keptUnit
+	readPlans []keptReadPlan
+	readSlots []keptReadSlot
 	// edges counts the ownership edges of the entries the save that made
 	// this table read: the next save sizes its read by it. The database
 	// doesn't hold it.
@@ -279,6 +285,11 @@ func keptFromImportedRows(
 	resultTaughtRows []persistdb.MirrorResultTaught,
 	resultDepRows []persistdb.MirrorResultDep,
 	resultSnapshotRows []persistdb.MirrorResultSnapshotLink,
+	readPlanRows []persistdb.MirrorReadPlan,
+	readSlotRows []persistdb.MirrorReadPlanSlot,
+	readTermRows []persistdb.MirrorReadTerm,
+	readTermInputRows []persistdb.MirrorReadTermInput,
+	readPlans map[string]*ReadPlan,
 ) persistKept {
 	var kept persistKept
 	kept.entries = make([]keptEntry, len(resultRows))
@@ -379,5 +390,6 @@ func keptFromImportedRows(
 	for i := range kept.classes {
 		kept.classes[i].fp = classDigests[i].value(seed)
 	}
+	keptReadsFromImportedRows(seed, &kept, readPlanRows, readPlans, readSlotRows, readTermRows, readTermInputRows)
 	return kept
 }
