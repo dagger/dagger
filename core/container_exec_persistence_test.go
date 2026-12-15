@@ -39,12 +39,17 @@ func TestContainerExecPersistsInputMetadata(t *testing.T) {
 
 			// Use the actual runtime metadata preparation. No command is run.
 			runtimeContainer := NewContainer(platform)
-			runtimeContainer.Services = ServiceBindings{{Hostname: "service", Aliases: AliasSet{"run-alias"}}}
+			backend, err := NewContainer(platform).WithExposedPort(Port{Port: 80, Protocol: NetworkProtocolTCP})
+			require.NoError(t, err)
+			ctr := env.attach(t, ctx, cache, srv, "exec-service-container", backend).(dagql.ObjectResult[*Container])
+			svc := env.attach(t, ctx, cache, srv, "exec-service", &Service{Container: ctr}).(dagql.ObjectResult[*Service])
+			runtimeContainer.Services = ServiceBindings{{Service: svc, Hostname: "service", Aliases: AliasSet{"run-alias"}}}
 			runtimeContainer.Secrets = []ContainerSecret{{EnvName: "RUN_SECRET"}}
 			runtimeContainer.SystemEnvNames = []string{"RUN_ENV"}
 			recipe.State.ExecMD, err = runtimeContainer.execMeta(ctx, opts, recipe.State.ExecMD, recipe.State.ModuleContext)
 			require.NoError(t, err)
 			require.Contains(t, recipe.State.ExecMD.HostAliases["service"], "run-alias")
+			require.Contains(t, recipe.State.ExecMD.HostAliases["service"], "tcp-80.run-alias")
 			require.Equal(t, "/run-output", recipe.State.ExecMD.RedirectStdoutPath)
 
 			enc := dagql.NewPersistEncodeContext(cache, childID, frame)
