@@ -71,7 +71,7 @@ type moduleReadReuse struct {
 	ranUnrecorded            func(t *testctx.T, s span, reason, by string)
 }
 
-type moduleReadReuseOptions struct{ lock bool }
+type moduleReadReuseOptions struct{ lock, python bool }
 
 type moduleReadReuseOption func(*moduleReadReuseOptions)
 
@@ -81,6 +81,12 @@ type moduleReadReuseOption func(*moduleReadReuseOptions)
 // pins t at another commit, j has no lock, k changes a file again, and l and m
 // have the locks of g and of i again.
 func withWorkspaceLock(o *moduleReadReuseOptions) { o.lock = true }
+
+// withPythonProbe makes the repository a workspace of one module written in
+// Python, with the commits p1 to p3: p1 adds the module and a file under sub, p2
+// edits a file that is not under sub, and p3 edits the file under sub. It has no
+// Go module, so a call loads only the Python one.
+func withPythonProbe(o *moduleReadReuseOptions) { o.python = true }
 
 // newModuleReadReuse makes the repository, starts the engine and connects the
 // client. A test makes its own, so that what one test's modules return is not
@@ -191,6 +197,27 @@ func newModuleReadReuse(ctx context.Context, t *testctx.T, c *dagger.Client, opt
 			WithExec([]string{"sh", "-c", "git add -A && git commit -qm m && git tag m"})
 		tags = append(tags, "g", "h", "i", "j", "k", "l", "m")
 	}
+	if options.python {
+		// The Go modules above are not built: the container is a plan that
+		// nothing evaluates.
+		work = core.NewQuery(c).Container().From(alpineImage).
+			WithExec([]string{"apk", "add", "git"}).
+			With(gitUserConfig).
+			WithWorkdir("/work").
+			WithNewFile("dagger.toml", "[modules.pyprobe]\nsource = \".dagger/modules/pyprobe\"\nmain = true\n").
+			WithDirectory(".dagger/modules/pyprobe", core.NewQuery(c).Host().Directory(testDataPath(t, "modules", "python", "module-read-reuse-python"))).
+			// the module is this test's own, so what it returns is not shared
+			// with another test's
+			WithNewFile(".dagger/modules/pyprobe/src/pyprobe/nonce.py", "NONCE = \""+rand.Text()+"\"\n").
+			WithNewFile("sub/x.txt", "one\n").
+			WithNewFile("notes/unrelated.md", "p1\n").
+			WithExec([]string{"sh", "-c", "git init -q -b main && git add -A && git commit -qm p1 && git tag p1"}).
+			WithNewFile("notes/unrelated.md", "p2\n").
+			WithExec([]string{"sh", "-c", "git add -A && git commit -qm p2 && git tag p2"}).
+			WithNewFile("sub/x.txt", "three\n").
+			WithExec([]string{"sh", "-c", "git add -A && git commit -qm p3 && git tag p3"})
+		tags = []string{"p1", "p2", "p3"}
+	}
 	repoDir := work.Directory("/work")
 	repo := workspaceSelectionRemoteRepo(ctx, t, c, makeGitDir(c, repoDir, "main"))
 	sha := map[string]string{}
@@ -218,7 +245,7 @@ func newModuleReadReuse(ctx context.Context, t *testctx.T, c *dagger.Client, opt
 		t.Helper()
 		raw, err := cloud.reader.
 			WithEnvVariable("CACHEBUSTER", rand.Text()).
-			WithExec([]string{"sh", "-c", `grep -E '"name":"((Probe|Dep|Ctor|Marked|Unmarked|Test|Holder|ProbeBuilder)\.|(ModuleSource\.asModule|Workspace\.(file|directory|glob|findUp|findRoots))"|Query\.(test|holder|ctor)")' /events/` + cloud.eventsID + `/v1/traces.json.spans | grep dagger.io/cache.outcome || true`}).
+			WithExec([]string{"sh", "-c", `grep -E '"name":"((Probe|Dep|Ctor|Marked|Unmarked|Test|Holder|ProbeBuilder|Pyprobe)\.|(Container\.withExec|ModuleSource\.asModule|Workspace\.(file|directory|glob|findUp|findRoots))"|Query\.(test|holder|ctor)")' /events/` + cloud.eventsID + `/v1/traces.json.spans | grep dagger.io/cache.outcome || true`}).
 			Stdout(ctx)
 		require.NoError(t, err)
 		var spans []span
@@ -284,7 +311,7 @@ func newModuleReadReuse(ctx context.Context, t *testctx.T, c *dagger.Client, opt
 		// The calls the engine makes for the function, which a module loads and a
 		// workspace reads, are counted and not listed: there are many.
 		counted := func(name string) bool {
-			return name == "ModuleSource.asModule" || strings.HasPrefix(name, "Workspace.")
+			return name == "ModuleSource.asModule" || name == "Container.withExec" || strings.HasPrefix(name, "Workspace.")
 		}
 		inside := map[string]int{}
 		insideCounts = map[string]int{}
@@ -1238,4 +1265,158 @@ func (ModuleSuite) TestGitModuleCallsThatReadTheWorkspaceLock(ctx context.Contex
 	_, spans = callAt(checkout, "/checkout", "a checkout on the client's disk, with a module from Git", "Probe",
 		[]string{"-m", repo + "/.dagger/modules/probe@" + sha["g"]}, "locked")
 	ranUnrecorded(t, spans["Probe.locked"], "uncheckable_read", "GitRepository.tag")
+}
+
+// A module written in Python is answered at another commit as a Go one is: its
+// function and its check read a file under a directory of the workspace they are
+// given, and are answered at a commit that edits a file elsewhere, and run at
+// the one that edits the file they read. What the Python SDK does in the process
+// it starts for a function is not among what the plan holds, so a call answered
+// by a record has the one step of its own read, and that read finds its
+// directory by the files it selects. The function returns a random value ahead
+// of what it read, so that a call answered by a record is told from one that ran.
+func (ModuleSuite) TestGitModuleCheckOfAPythonModule(ctx context.Context, t *testctx.T) {
+	c := connect(ctx, t)
+
+	h := newModuleReadReuse(ctx, t, c, withPythonProbe)
+
+	// at the commit that adds the module: the function and the check run, and
+	// keep a record of what they read
+	first, spans := h.callOn("Pyprobe", nil, "p1", "sub")
+	h.ranKept(t, spans["Pyprobe.sub"])
+	require.True(t, strings.HasSuffix(first, ":one"), first)
+	spans = h.checkOn("p1", "sub-check", "Pyprobe", "__check_subCheck")
+	h.ranKept(t, spans["Pyprobe.__check_subCheck"])
+
+	// at a commit that edits a file outside the directory they read, the record
+	// of each answers, after the one read of its plan was made again, and the
+	// function returns what it returned at the first commit. The read of the
+	// plan found its directory by its files, and the one read that ran in the
+	// session is the call's own, which the command makes of the whole tree.
+	second, spans := h.callOn("Pyprobe", nil, "p2", "sub")
+	h.answeredByRecord(t, spans["Pyprobe.sub"], "1")
+	require.Equal(t, first, second, "the function did not run at the second commit")
+	require.Equal(t, 1, h.inside("Workspace.directory", "executed", ""), "the only directory read that ran is the call's own")
+	require.Positive(t, h.inside("Workspace.directory", "hit", "digest"), "the plan's read found its directory by its files")
+	spans = h.checkOn("p2", "sub-check", "Pyprobe", "__check_subCheck")
+	h.answeredByRecord(t, spans["Pyprobe.__check_subCheck"], "1")
+
+	// at the commit that edits the file they read, the plan does not hold, so
+	// they run, and the function returns what the file holds there
+	third, spans := h.callOn("Pyprobe", nil, "p3", "sub")
+	h.ranKept(t, spans["Pyprobe.sub"])
+	require.True(t, strings.HasSuffix(third, ":three"), third)
+	require.NotEqual(t, first, third)
+	spans = h.checkOn("p3", "sub-check", "Pyprobe", "__check_subCheck")
+	h.ranKept(t, spans["Pyprobe.__check_subCheck"])
+}
+
+// What a function did that a plan cannot make again at another commit, or that
+// runs module functions in a resolver, leaves it without a record, and the span of
+// its call says which. What the function did besides is still answered: a
+// function that catches the error of a read of the commit has no record, while
+// the functions it calls that did not fail are answered where their own reads are
+// the same, as the functions that a check or a generator it runs are. An error
+// of a call that no commit decides is no read of it, and the function that
+// catches one has a record. The type definitions of a module are the module's and
+// are read for nothing, while the link of a source map names the commit. Changes
+// are answered like any other value: where nothing of the commit made them, or
+// where the directory that made them is found by its files, and where the whole
+// tree is the same if it is the root of the workspace, which has nothing to find
+// it by.
+func (ModuleSuite) TestGitModuleCallsThatCatchErrorsReturnChangesetsOrPin(ctx context.Context, t *testctx.T) {
+	c := connect(ctx, t)
+
+	h := newModuleReadReuse(ctx, t, c)
+	sha := h.sha
+	call := h.call
+	answeredByRecord := h.answeredByRecord
+	ranKept, ranUnrecorded := h.ranKept, h.ranUnrecorded
+
+	// the type definitions of the module are the module's, which no commit
+	// decides, and the link of a source map names the commit
+	typesA, spans := call("a", "type-names")
+	ranKept(t, spans["Probe.typeNames"])
+	require.Contains(t, typesA, "Probe")
+	typesB, spans := call("b", "type-names")
+	answeredByRecord(t, spans["Probe.typeNames"], "0")
+	require.Equal(t, typesA, typesB, "the type definitions are the same at the second commit")
+	linkA, spans := call("a", "source-link")
+	ranUnrecorded(t, spans["Probe.sourceLink"], "ambient_revision", "SourceMap.url")
+	linkB, spans := call("b", "source-link")
+	ranUnrecorded(t, spans["Probe.sourceLink"], "ambient_revision", "SourceMap.url")
+	require.Contains(t, linkA, sha["a"])
+	require.Contains(t, linkB, sha["b"])
+	require.NotContains(t, linkB, sha["a"])
+
+	// an error of a call that takes the commit is caught by the function, which
+	// keeps no record, and the call it makes of its dependency is answered
+	_, spans = call("a", "catches-missing")
+	ranUnrecorded(t, spans["Probe.catchesMissing"], "call_failed", "Workspace.file")
+	ranKept(t, spans["Dep.pure"])
+	missingB, spans := call("b", "catches-missing")
+	ranUnrecorded(t, spans["Probe.catchesMissing"], "call_failed", "Workspace.file")
+	answeredByRecord(t, spans["Dep.pure"], "0")
+	require.Contains(t, missingB, ":missing:")
+
+	// an error that no commit decides is no read of it
+	failedA, spans := call("a", "catches-untainted")
+	ranKept(t, spans["Probe.catchesUntainted"])
+	require.Contains(t, failedA, ":true")
+	failedB, spans := call("b", "catches-untainted")
+	answeredByRecord(t, spans["Probe.catchesUntainted"], "0")
+	require.Equal(t, failedA, failedB)
+
+	// changes that nothing of the commit makes are answered. Changes that make a
+	// directory of the workspace are answered where its files are the same, as
+	// the directory is found by them, and changes that make the root of the
+	// workspace only where the whole tree is the same, which no two commits of
+	// the repository have, as the root has nothing to find it by.
+	_, spans = call("a", "changes-untainted", "is-empty")
+	ranKept(t, spans["Probe.changesUntainted"])
+	_, spans = call("b", "changes-untainted", "is-empty")
+	answeredByRecord(t, spans["Probe.changesUntainted"], "0")
+	// (the module is the same at d and e, where only the readme differs)
+	_, spans = call("d", "changes-of-notes", "is-empty")
+	ranKept(t, spans["Probe.changesOfNotes"])
+	_, spans = call("e", "changes-of-notes", "is-empty")
+	answeredByRecord(t, spans["Probe.changesOfNotes"], "1")
+	_, spans = call("d", "changes-of-root", "is-empty")
+	ranKept(t, spans["Probe.changesOfRoot"])
+	_, spans = call("e", "changes-of-root", "is-empty")
+	ranKept(t, spans["Probe.changesOfRoot"])
+
+	// a secret is the session's
+	_, spans = call("a", "secret")
+	ranUnrecorded(t, spans["Probe.secret"], "ambient_revision", "Query.setSecret")
+	_, spans = call("b", "secret")
+	ranUnrecorded(t, spans["Probe.secret"], "ambient_revision", "Query.setSecret")
+
+	// a function that runs a check or a generator of its dependency keeps no
+	// record, and the function of the dependency that is the check, or the
+	// generator, is answered where its own reads are the same
+	_, spans = call("a", "pass-of")
+	ranUnrecorded(t, spans["Probe.passOf"], "pin_caller", "Check.__run")
+	ranKept(t, spans["Dep.__check_verified"])
+	_, spans = call("b", "pass-of")
+	ranUnrecorded(t, spans["Probe.passOf"], "pin_caller", "Check.__run")
+	answeredByRecord(t, spans["Dep.__check_verified"], "0")
+	_, spans = call("a", "changes-of-generator")
+	ranUnrecorded(t, spans["Probe.changesOfGenerator"], "resolver_not_cached", "Dep.generated")
+	ranKept(t, spans["Dep.generated"])
+	_, spans = call("b", "changes-of-generator")
+	ranUnrecorded(t, spans["Probe.changesOfGenerator"], "resolver_not_cached", "Dep.generated")
+	answeredByRecord(t, spans["Dep.generated"], "0")
+
+	// a read through the root of the workspace, which has no filter, is a read
+	// of the whole tree: it is answered only where the whole tree is the same
+	rootA, spans := call("a", "root-note")
+	ranKept(t, spans["Probe.rootNote"])
+	require.True(t, strings.HasSuffix(rootA, ":a"), rootA)
+	rootA2, spans := call("a2", "root-note")
+	ranKept(t, spans["Probe.rootNote"])
+	require.True(t, strings.HasSuffix(rootA2, ":a"), "the file did not change at the second commit: %s", rootA2)
+	rootB, spans := call("b", "root-note")
+	ranKept(t, spans["Probe.rootNote"])
+	require.True(t, strings.HasSuffix(rootB, ":b"), rootB)
 }

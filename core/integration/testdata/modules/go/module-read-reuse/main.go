@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/json"
+	"strconv"
 	"strings"
 
 	"dagger/probe/internal/dagger"
@@ -486,4 +487,144 @@ func (m *Builder) Compare(ctx context.Context, ws *dagger.Workspace) (string, er
 		return "", err
 	}
 	return rand.Text() + ":" + strings.TrimSpace(given) + ":" + strings.TrimSpace(kept), nil
+}
+
+// TypeNames lists the objects the module defines, from the type definitions the
+// engine holds for it, which no commit decides.
+func (m *Probe) TypeNames(ctx context.Context) (string, error) {
+	defs, err := dag.CurrentTypeDefs(ctx)
+	if err != nil {
+		return "", err
+	}
+	var names []string
+	for _, def := range defs {
+		obj, err := def.AsObject(ctx)
+		if err != nil {
+			return "", err
+		}
+		if obj == nil {
+			continue
+		}
+		name, err := obj.Name(ctx)
+		if err != nil {
+			return "", err
+		}
+		names = append(names, name)
+	}
+	return rand.Text() + ":" + strings.Join(names, ","), nil
+}
+
+// SourceLink is the link to the file that declares an object of the module,
+// which names the commit the module is loaded from.
+func (m *Probe) SourceLink(ctx context.Context) (string, error) {
+	defs, err := dag.CurrentTypeDefs(ctx)
+	if err != nil {
+		return "", err
+	}
+	for _, def := range defs {
+		obj, err := def.AsObject(ctx)
+		if err != nil {
+			return "", err
+		}
+		if obj == nil {
+			continue
+		}
+		sourceMap, err := obj.SourceMap(ctx)
+		if err != nil {
+			return "", err
+		}
+		if sourceMap == nil {
+			continue
+		}
+		link, err := sourceMap.URL(ctx)
+		if err != nil {
+			return "", err
+		}
+		if link != "" {
+			return rand.Text() + ":" + link, nil
+		}
+	}
+	return rand.Text() + ":", nil
+}
+
+// CatchesMissing reads a file that its commit does not have, goes on, and calls
+// a function of its dependency.
+func (m *Probe) CatchesMissing(ctx context.Context) (string, error) {
+	var note string
+	missing := "found"
+	q := dag.QueryBuilder().Select("currentWorkspace").Select("file").Arg("path", "notes/missing.md").Select("contents").Bind(&note)
+	if err := q.Execute(ctx); err != nil {
+		missing = "missing"
+	}
+	dep, err := dag.Dep().Pure(ctx)
+	if err != nil {
+		return "", err
+	}
+	return rand.Text() + ":" + missing + ":" + dep, nil
+}
+
+// CatchesUntainted reads a file that a directory made here does not have, which
+// no commit decides, and goes on.
+func (m *Probe) CatchesUntainted(ctx context.Context) (string, error) {
+	_, err := dag.Directory().WithNewFile("present.txt", "x").File("absent.txt").Contents(ctx)
+	return rand.Text() + ":" + strconv.FormatBool(err != nil), nil
+}
+
+// ChangesUntainted returns changes that no commit decides.
+func (m *Probe) ChangesUntainted() *dagger.Changeset {
+	return dag.Directory().WithNewFile("n.txt", rand.Text()).Changes(dag.Directory())
+}
+
+// ChangesOfNotes returns the changes that make a directory of the workspace it
+// is given, which the commit decides through the files it holds.
+func (m *Probe) ChangesOfNotes(ws *dagger.Workspace) *dagger.Changeset {
+	return ws.Directory("notes").Changes(dag.Directory())
+}
+
+// ChangesOfRoot returns the changes that make the root of the workspace it is
+// given, which is the whole tree.
+func (m *Probe) ChangesOfRoot(ws *dagger.Workspace) *dagger.Changeset {
+	return ws.Directory(".").Changes(dag.Directory())
+}
+
+// Secret sets a secret and reads it. Its result changes whenever its body runs.
+func (m *Probe) Secret(ctx context.Context) (string, error) {
+	plaintext, err := dag.SetSecret("probe-secret", "value").Plaintext(ctx)
+	if err != nil {
+		return "", err
+	}
+	return rand.Text() + ":" + plaintext, nil
+}
+
+// PassOf runs a check of its dependency and reads whether it passes.
+func (m *Probe) PassOf(ctx context.Context) (string, error) {
+	var pass bool
+	q := dag.QueryBuilder().Select("dep").Select("verified").Select("pass").Bind(&pass)
+	if err := q.Execute(ctx); err != nil {
+		return "", err
+	}
+	return rand.Text() + ":" + strconv.FormatBool(pass), nil
+}
+
+// ChangesOfGenerator runs a generator of its dependency and reads whether it
+// changes nothing.
+func (m *Probe) ChangesOfGenerator(ctx context.Context) (string, error) {
+	var empty bool
+	q := dag.QueryBuilder().Select("dep").Select("generated").Select("changeset").Select("isEmpty").Bind(&empty)
+	if err := q.Execute(ctx); err != nil {
+		return "", err
+	}
+	return rand.Text() + ":" + strconv.FormatBool(empty), nil
+}
+
+// RootNote reads a file through the root of the workspace its module is loaded
+// from, without a filter, which is the whole tree.
+func (m *Probe) RootNote(ctx context.Context) (string, error) {
+	var note string
+	q := dag.QueryBuilder().Select("currentWorkspace").Select("directory").Arg("path", ".").
+		Select("file").Arg("path", "notes/unrelated.md").Select("contents").Bind(&note)
+	if err := q.Execute(ctx); err != nil {
+		return "", err
+	}
+	return rand.Text() + ":" + strings.TrimSpace(note), nil
 }

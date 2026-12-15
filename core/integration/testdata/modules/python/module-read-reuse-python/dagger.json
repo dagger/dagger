@@ -1,0 +1,7 @@
+{
+  "name": "pyprobe",
+  "engineVersion": "latest",
+  "sdk": {
+    "source": "python"
+  }
+}
