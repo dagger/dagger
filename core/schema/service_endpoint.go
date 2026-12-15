@@ -433,6 +433,16 @@ func (s *serviceEndpointSchema) tunnelAddress(ctx context.Context, parent dagql.
 	}
 	running, err := svcs.Get(ctx, dig, true)
 	if err != nil {
+		// Do not expose any host ports for an invalid address request.
+		eps, lookupErr := core.ServiceEndpoints(ctx, parent.Self().Service)
+		if lookupErr != nil {
+			return "", lookupErr
+		}
+		if !slices.ContainsFunc(eps, func(ep core.NamedEndpoint) bool {
+			return ep.Name == args.Endpoint && ep.Endpoint.EffectiveTCPPort() != nil
+		}) {
+			return "", fmt.Errorf("host tunnel has no TCP endpoint %q", args.Endpoint)
+		}
 		running, err = startHostTunnel(ctx, parent)
 		if err != nil {
 			return "", err

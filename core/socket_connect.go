@@ -208,9 +208,15 @@ func dialContainerUnix(ctx context.Context, running *RunningService, path string
 			return nil
 		},
 	}
-	// The helper says when it is connected.
+	// The dial context owns the helper until it confirms the connection.
+	stop := context.AfterFunc(ctx, func() { cancel(context.Cause(ctx)) })
 	var ready [1]byte
-	if _, err := io.ReadFull(stdoutR, ready[:]); err != nil || ready[0] != distconsts.InitDialUnixReady {
+	_, err = io.ReadFull(stdoutR, ready[:])
+	if !stop() || ctx.Err() != nil {
+		conn.Close()
+		return nil, context.Cause(ctx)
+	}
+	if err != nil || ready[0] != distconsts.InitDialUnixReady {
 		conn.Close()
 		if execErr != nil {
 			err = execErr
