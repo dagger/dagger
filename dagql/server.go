@@ -1334,7 +1334,8 @@ func (s *Server) typeConditionMatchesObject(condition string, objectType ObjectT
 
 func interfaceFieldsPresent(iface *Interface, objectType ObjectType, view call.View) bool {
 	for _, ifaceField := range iface.FieldSpecs(view) {
-		if _, ok := objectType.FieldSpec(ifaceField.Name, view); !ok {
+		field, ok := objectType.FieldSpec(ifaceField.Name, view)
+		if !ok || !idTargetsCompatible(ifaceField.Args, field.Args, view, nil) {
 			return false
 		}
 	}
