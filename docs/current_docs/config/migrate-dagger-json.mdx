@@ -173,6 +173,29 @@ is-module = true
 
 `legacy-default-path` resolves the toolchain's `+defaultPath` arguments against the workspace, as 0.x did for toolchains.
 
+### `.env` defaults
+
+In Dagger 0.x, a `.env` file next to `dagger.json` could set argument defaults. The variable `HELPER_GREETING=hello` set the constructor argument `greeting` of the `helper` module, and `HELPER_SHOUT_WORD=hey` set the argument `word` of its `shout` function.
+
+The migration moves these defaults to `dagger.toml`. It reads the `.env` next to the root `dagger.json`, and only when it migrates that `dagger.json`. The default of a constructor argument becomes a module setting, and the default of a function argument becomes a [schema-overlay entry](../reference/config-files/dagger-toml.mdx#modulesnameschema-overlay). For the two variables above, the migration adds:
+
+```toml
+[modules.helper.settings]
+greeting = "hello"
+
+[[modules.helper.schema-overlay]]
+object = "Helper"
+function = "shout"
+argument = "word"
+default-value = "hey"
+```
+
+When every variable moves or has no effect, the migration removes `.env` and writes no report. A variable has no effect when it sets a constructor argument of a module that has settings, since Dagger then reads none of that module's constructor arguments from `.env`.
+
+Otherwise `.env` stays as it is, and `.dagger/migration-report.md` lists each variable that stays, with the reason. A variable stays, for example, when it sets no module argument, or when its value expands another variable such as `${HOME}`. A secret stays when its value is plain text, or a `file://`, `cmd://`, `libsecret://` or `llmconfig://` reference, which reads the host. A variable also stays when the `.env` in the module's own directory sets the same argument, or, for a constructor argument, any constructor argument of that module. A `.env` that is a symbolic link stays as it is.
+
+`dagger.toml` is committed, and `.env` usually is not. Check the moved values before committing `dagger.toml`.
+
 ### Migrate one module
 
 To migrate a single module from `dagger.json` to `dagger-module.toml`, without migrating the workspace around it:
