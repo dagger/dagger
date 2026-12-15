@@ -10,6 +10,7 @@ import (
 	"runtime"
 	"slices"
 	"strconv"
+	"strings"
 	"time"
 	"unicode/utf8"
 
@@ -18,6 +19,7 @@ import (
 	ocispecs "github.com/opencontainers/image-spec/specs-go/v1"
 	"golang.org/x/sync/semaphore"
 
+	"github.com/dagger/dagger/core"
 	"github.com/dagger/dagger/dagql"
 	"github.com/dagger/dagger/engine/remotecache"
 	"github.com/dagger/dagger/engine/remotecache/protocol"
@@ -428,6 +430,7 @@ func exportLogAttrs(req protocol.Export, skipped []protocol.SkippedRoot, values 
 		attrs = append(attrs, "skipped_roots", named)
 	}
 	attrs = append(attrs, busy.attrs()...)
+	attrs = append(attrs, execOutputAttrs()...)
 	// Why the export left out none of the known rows nothing stands on,
 	// though it could have: only ever a bug (dagql's keepNeededRows).
 	if keptEveryRow != "" {
@@ -461,6 +464,8 @@ func exportLogAttrs(req protocol.Export, skipped []protocol.SkippedRoot, values 
 		"contents", stats.Contents,
 		"layers_reused", stats.LayersReused,
 		"layers_diffed", stats.LayersDiffed,
+		"files_built", stats.FilesBuilt,
+		"files_reused", stats.FilesReused,
 		"raw_bytes", stats.RawBytes,
 		"blob_bytes", stats.BlobBytes,
 		"diff_time", stats.DiffTime,
@@ -474,6 +479,26 @@ func exportLogAttrs(req protocol.Export, skipped []protocol.SkippedRoot, values 
 		"content_preferred", carried.records,
 		"content_preferred_bytes", carried.bytes,
 		"services_without_content_preferred", carried.servicesWithout)
+}
+
+// execOutputAttrs are the engine's counts of what became of the outputs of the
+// execs it ran, by the kind of mount, since it started: exec_kept_<kind>
+// outputs that are their input, exec_written_<kind> outputs of a mount the
+// process wrote to, exec_root_differs_<kind> outputs of a mount whose prepared
+// root differs from its input's, and exec_unknown_<kind> outputs of a mount the
+// engine couldn't tell about (core.ExecOutputStats).
+func execOutputAttrs() []any {
+	stats := core.ReadExecOutputStats()
+	attrs := make([]any, 0, 8*len(core.ExecOutputKindNames))
+	for _, count := range []struct {
+		name   string
+		values [len(core.ExecOutputKindNames)]uint64
+	}{{"kept", stats.Kept}, {"written", stats.Written}, {"root_differs", stats.RootDiffers}, {"unknown", stats.Unknown}} {
+		for i, kind := range core.ExecOutputKindNames {
+			attrs = append(attrs, "exec_"+count.name+"_"+kind, count.values[i])
+		}
+	}
+	return attrs
 }
 
 // offerLogAttrs are an offered part's log attributes: the entry offered to,
@@ -666,8 +691,10 @@ func (a *RemoteCacheAdapter) CheckRestorePart(part dagql.ValueBundle) (*dagql.Ch
 // part that commits is answered even
 // when a release after the commit failed, as a merge is; one refused for
 // stale held rows, such as a later part naming an earlier part's record the
-// engine no longer has, is an error, and holds nothing. source names the set
-// file, for the log of a record whose payload fails at its first use.
+// engine no longer has, is a remotecache.RefusedError and holds nothing, and
+// its reply carries only the time its preparation and its commit took. source
+// names the set file, for the log of a record whose payload fails at its
+// first use.
 func (a *RemoteCacheAdapter) RestorePart(ctx context.Context, part dagql.ValueBundle, checked *dagql.CheckedValues, unretained []dagql.TransferOrdinal, known *dagql.KnownRows, source string) (dagql.MergeReply, time.Duration, error) {
 	if a.stopped.Load() {
 		return dagql.MergeReply{}, 0, ErrRemoteCacheAdapterClosed
@@ -689,7 +716,10 @@ func (a *RemoteCacheAdapter) RestorePart(ctx context.Context, part dagql.ValueBu
 		"priority_wait", priorityWait,
 		"error", err)
 	if err == nil && len(reply.Stale) > 0 {
-		return dagql.MergeReply{}, priorityWait, fmt.Errorf("%d held rows are stale", len(reply.Stale))
+		// The part committed nothing, but its preparation and its commit's
+		// check took the time they took: the reply keeps that for the file's
+		// totals.
+		return dagql.MergeReply{Prepare: reply.Prepare, Commit: reply.Commit}, priorityWait, &remotecache.RefusedError{Err: staleRowsError(part, reply)}
 	}
 	if !reply.Committed {
 		return dagql.MergeReply{}, priorityWait, err
@@ -699,6 +729,37 @@ func (a *RemoteCacheAdapter) RestorePart(ctx context.Context, part dagql.ValueBu
 	}
 	knowMerged(known, reply)
 	return reply, priorityWait, nil
+}
+
+// staleRowsNamed is how many of a refused part's stale rows its error names.
+const staleRowsNamed = 3
+
+// staleRowsError is the error of a restore's part refused for stale held
+// rows. It says how many rows are stale, and names the first few by their
+// ordinal in the part and the recipe the part holds them for, with the check
+// that found each stale (dagql.MergeReply.StaleWhy): the count alone doesn't
+// say which of the engine's entries a row stands for, or what it lacks.
+func staleRowsError(part dagql.ValueBundle, reply dagql.MergeReply) error {
+	recipes := map[dagql.TransferOrdinal]digest.Digest{}
+	for _, value := range part.Values {
+		if value.Held != "" {
+			recipes[value.Ordinal] = value.Held
+		}
+	}
+	named := min(len(reply.Stale), staleRowsNamed)
+	rows := make([]string, named)
+	for i, ordinal := range reply.Stale[:named] {
+		why := "no reason given"
+		if i < len(reply.StaleWhy) {
+			why = reply.StaleWhy[i]
+		}
+		rows[i] = fmt.Sprintf("row %d, recipe %s: %s", ordinal, recipes[ordinal], why)
+	}
+	msg := fmt.Sprintf("%d held rows are stale: %s", len(reply.Stale), strings.Join(rows, "; "))
+	if more := len(reply.Stale) - named; more > 0 {
+		msg += fmt.Sprintf("; and %d more", more)
+	}
+	return errors.New(msg)
 }
 
 // Landing marks a whole set landing on the cache (dagql.Cache.Landing).

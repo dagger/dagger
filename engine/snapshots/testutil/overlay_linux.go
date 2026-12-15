@@ -10,6 +10,7 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/containerd/containerd/v2/core/mount"
 	ctdsnapshots "github.com/containerd/containerd/v2/core/snapshots"
@@ -76,6 +77,38 @@ func (s *Store) CanMakeOpaque() error {
 // an opaque directory everything below it.
 func OverlayTree(t testing.TB, ref bkcache.ImmutableRef) map[string]string {
 	t.Helper()
+	return overlayTree(t, ref, func(kind string, _ string, info os.FileInfo, detail string) string {
+		if kind == "dir" {
+			return fmt.Sprintf("dir %o", info.Mode().Perm())
+		}
+		if kind == "symlink" {
+			return "symlink " + detail
+		}
+		return fmt.Sprintf("%s %o %s", kind, info.Mode().Perm(), detail)
+	})
+}
+
+// OverlayDetailTree is OverlayTree with each entry's owner, its mode bits
+// (setuid, setgid and sticky included), and its user.* extended attributes
+// and POSIX ACLs as well: what a pull and a restore of one chain must show
+// alike.
+func OverlayDetailTree(t testing.TB, ref bkcache.ImmutableRef) map[string]string {
+	t.Helper()
+	return overlayTree(t, ref, func(kind string, path string, info os.FileInfo, detail string) string {
+		st := info.Sys().(*syscall.Stat_t)
+		entry := fmt.Sprintf("%s uid=%d gid=%d mode=%04o%s", kind, st.Uid, st.Gid, st.Mode&07777, detailXattrs(t, path))
+		if detail != "" {
+			entry += " " + detail
+		}
+		return entry
+	})
+}
+
+// overlayTree is OverlayTree's merge of the snapshot's layers, with describe
+// giving each entry's text: its kind, its path in its layer, its info and, for
+// a file its content and for a symlink its target.
+func overlayTree(t testing.TB, ref bkcache.ImmutableRef, describe func(kind, path string, info os.FileInfo, detail string) string) map[string]string {
+	t.Helper()
 	mounted, err := ref.Mount(context.Background(), true)
 	require.NoError(t, err)
 	mounts, release, err := mounted.Mount()
@@ -111,21 +144,21 @@ func OverlayTree(t testing.TB, ref bkcache.ImmutableRef) map[string]string {
 				} else if opaque {
 					hide()
 				}
-				tree[rel] = fmt.Sprintf("dir %o", mode.Perm())
+				tree[rel] = describe("dir", path, info, "")
 			case mode&os.ModeSymlink != 0:
 				target, err := os.Readlink(path)
 				if err != nil {
 					return err
 				}
 				hide()
-				tree[rel] = "symlink " + target
+				tree[rel] = describe("symlink", path, info, target)
 			case mode.IsRegular():
 				data, err := os.ReadFile(path)
 				if err != nil {
 					return err
 				}
 				hide()
-				tree[rel] = fmt.Sprintf("file %o %s", mode.Perm(), data)
+				tree[rel] = describe("file", path, info, string(data))
 			default:
 				return fmt.Errorf("unexpected %s in layer %s", mode.Type(), layer)
 			}
@@ -133,6 +166,77 @@ func OverlayTree(t testing.TB, ref bkcache.ImmutableRef) map[string]string {
 		}))
 	}
 	return tree
+}
+
+// CanSetXattr reports why the store can't hold the extended attribute name
+// with value on a directory, or nil when it can.
+func (s *Store) CanSetXattr(name string, value []byte) error {
+	dir, err := os.MkdirTemp(s.root, "xattr-probe")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(dir)
+	return unix.Setxattr(dir, name, value, 0)
+}
+
+// OverlayModTime returns the mtime of path in the topmost layer of ref's view
+// that has it.
+func OverlayModTime(t testing.TB, ref bkcache.ImmutableRef, path string) time.Time {
+	t.Helper()
+	mounted, err := ref.Mount(context.Background(), true)
+	require.NoError(t, err)
+	mounts, release, err := mounted.Mount()
+	require.NoError(t, err)
+	if release != nil {
+		defer func() { require.NoError(t, release()) }()
+	}
+	layers := overlayLayers(t, mounts)
+	for i := len(layers) - 1; i >= 0; i-- {
+		fi, err := os.Lstat(filepath.Join(layers[i], path))
+		if err == nil {
+			return fi.ModTime()
+		}
+		require.ErrorIs(t, err, os.ErrNotExist)
+	}
+	t.Fatalf("no layer of the view has %s", path)
+	return time.Time{}
+}
+
+// detailXattrs lists path's user.* extended attributes and its POSIX ACLs as
+// " name=value" each, sorted by name: a user's value as it is, and an ACL's
+// in hex.
+func detailXattrs(t testing.TB, path string) string {
+	t.Helper()
+	size, err := unix.Llistxattr(path, nil)
+	if errors.Is(err, unix.ENOTSUP) {
+		return ""
+	}
+	require.NoError(t, err)
+	if size == 0 {
+		return ""
+	}
+	buf := make([]byte, size)
+	size, err = unix.Llistxattr(path, buf)
+	require.NoError(t, err)
+	var names []string
+	for _, name := range strings.Split(string(buf[:size]), "\x00") {
+		if strings.HasPrefix(name, "user.") || strings.HasPrefix(name, "system.posix_acl_") {
+			names = append(names, name)
+		}
+	}
+	slices.Sort(names)
+	var out strings.Builder
+	for _, name := range names {
+		value := make([]byte, 256)
+		n, err := unix.Lgetxattr(path, name, value)
+		require.NoError(t, err)
+		if strings.HasPrefix(name, "user.") {
+			fmt.Fprintf(&out, " %s=%s", name, value[:n])
+		} else {
+			fmt.Fprintf(&out, " %s=%x", name, value[:n])
+		}
+	}
+	return out.String()
 }
 
 // overlayLayers returns the directories of an overlay snapshot's view,

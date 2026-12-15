@@ -17,20 +17,21 @@ import (
 )
 
 const (
-	// partStreams is how many requests a large blob is read with at once,
-	// the first included.
-	partStreams = 4
+	// partStreams is the most requests a large blob is read with at once, the
+	// first included: a blob of fewer chunks is read with as many as it has.
+	partStreams = 8
 	// partParallelMinBlob is the smallest blob read in parallel, and
 	// partChunkSize the range each request reads.
 	partParallelMinBlob = 32 << 20
 	partChunkSize       = 8 << 20
 	// maxPartExtraStreams bounds the requests beyond each blob's first,
 	// across the engine.
-	maxPartExtraStreams = 16
+	maxPartExtraStreams = 64
 	// partWindowChunks is how many chunks past the read offset a blob's
 	// streams fetch into memory: a slow response at the read offset doesn't
-	// stop the other streams until the window is full. At the streams' rate,
-	// 24 chunks hide most of one request the store answers about 2 s late.
+	// stop the other streams until the window is full. At four streams, 24
+	// chunks hid most of one request the store answered about 2 s late; at the
+	// same rate per stream, eight fill the window in half the time.
 	partWindowChunks = 24
 	// maxPartHeldChunks bounds the chunks held in memory across the engine,
 	// fetched or being fetched and not yet read: 256 MiB. A stream that finds
@@ -122,7 +123,8 @@ func (p *partContentProvider) get(ctx context.Context, url string, start, end in
 
 // rangeReader returns a reader that reads desc in parallel ranged chunks, or
 // nil when desc is read on one stream: below the size threshold, with
-// parallel reads off, or with no spare stream in the engine.
+// parallel reads off, with no more than one chunk, or with no spare stream in
+// the engine. A blob takes no more streams than it has chunks.
 func (p *partContentProvider) rangeReader(ctx context.Context, desc ocispecs.Descriptor, url string, renewed bool) *partRangeReader {
 	if p.source == nil {
 		return nil
@@ -131,8 +133,11 @@ func (p *partContentProvider) rangeReader(ctx context.Context, desc ocispecs.Des
 	if cfg.streams <= 1 || cfg.extra == nil || cfg.held == nil || desc.Size < cfg.minBlob || cfg.chunk <= 0 {
 		return nil
 	}
+	// A stream past the blob's last chunk would make no request, and would
+	// hold one of the engine's spare streams other blobs could read with.
+	chunks := (desc.Size + cfg.chunk - 1) / cfg.chunk
 	extra := 0
-	for extra < cfg.streams-1 && cfg.extra.TryAcquire(1) {
+	for int64(extra) < min(int64(cfg.streams), chunks)-1 && cfg.extra.TryAcquire(1) {
 		extra++
 	}
 	if extra == 0 {
@@ -149,7 +154,7 @@ func (p *partContentProvider) rangeReader(ctx context.Context, desc ocispecs.Des
 		workCtx:  workCtx,
 		stop:     stop,
 		chunk:    cfg.chunk,
-		chunks:   (desc.Size + cfg.chunk - 1) / cfg.chunk,
+		chunks:   chunks,
 		workers:  1 + extra,
 		window:   cfg.window,
 		slots:    cfg.held,
@@ -450,10 +455,7 @@ func (r *partRangeReader) work() {
 		last := r.next == r.chunks
 		c := r.chunkLocked(idx)
 		r.mu.Unlock()
-		if last {
-			r.provider.claimedBlob(r.desc.Digest)
-		}
-		data, err := r.fetch(idx)
+		data, err := r.fetch(idx, last)
 		c.data, c.err = data, err
 		close(c.done)
 		if err != nil {
@@ -464,7 +466,7 @@ func (r *partRangeReader) work() {
 
 // fetch reads chunk idx. A network error fails the chunk; a retry status
 // renews the address as partHTTPReader does.
-func (r *partRangeReader) fetch(idx int64) ([]byte, error) {
+func (r *partRangeReader) fetch(idx int64, last bool) ([]byte, error) {
 	start := idx * r.chunk
 	end := min(start+r.chunk, r.desc.Size) - 1
 	for {
@@ -474,6 +476,13 @@ func (r *partRangeReader) fetch(idx int64) ([]byte, error) {
 		stream, resp, err := r.provider.get(r.workCtx, url, start, end) //nolint:bodyclose // The stream wrapper closes the body.
 		if err != nil {
 			return nil, r.chunkError("provider", err)
+		}
+		// The blob's last chunk has its response, so the blob's requests are
+		// all made or running: the job's next blob may start. Signaling when
+		// the chunk is claimed instead lets a job start blob after blob while
+		// their requests still wait for the job's bound, each taking streams.
+		if last {
+			r.provider.claimedBlob(r.desc.Digest)
 		}
 		if _, renew := renewalRetryStatuses[resp.StatusCode]; renew {
 			stream.close()

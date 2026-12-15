@@ -24,8 +24,10 @@ type importedTraces struct {
 	mu      sync.Mutex
 	reg     *DBs
 	dir     string
-	ready   map[string]string // trace ID -> the import's store in reg
+	ready   map[string]string // trace ID -> readable store in reg (including streams)
 	loading map[string]chan struct{}
+	streams map[string]*TraceImport
+	workers sync.WaitGroup
 	next    int
 	closed  bool
 
@@ -42,6 +44,9 @@ func (s *DB) importRegistryLocked() (*DBs, error) {
 		return nil, errStoreClosed
 	}
 	if s.imports.reg == nil {
+		s.imports.ready = make(map[string]string)
+		s.imports.loading = make(map[string]chan struct{})
+		s.imports.streams = make(map[string]*TraceImport)
 		dir, err := os.MkdirTemp("", "dagger-trace-")
 		if err != nil {
 			return nil, err
@@ -68,11 +73,6 @@ func (s *DB) ImportTrace(ctx context.Context, id string, load func(*DB) error) (
 			return nil, err
 		}
 		s.imports.mu.Lock()
-		if key, ok := s.imports.ready[id]; ok {
-			reg := s.imports.reg
-			s.imports.mu.Unlock()
-			return reg.OpenHeld(ctx, key)
-		}
 		if done := s.imports.loading[id]; done != nil {
 			s.imports.mu.Unlock()
 			select {
@@ -87,9 +87,11 @@ func (s *DB) ImportTrace(ctx context.Context, id string, load func(*DB) error) (
 			s.imports.mu.Unlock()
 			return nil, err
 		}
-		if s.imports.loading == nil {
-			s.imports.loading = map[string]chan struct{}{}
+		if key, ok := s.imports.ready[id]; ok {
+			s.imports.mu.Unlock()
+			return reg.OpenHeld(ctx, key)
 		}
+		delete(s.imports.streams, id) // supersede any failed stream
 		done := make(chan struct{})
 		s.imports.loading[id] = done
 		// Store names are the registry's own: a trace ID is not a file name.
@@ -122,9 +124,6 @@ func (s *DB) ImportTrace(ctx context.Context, id string, load func(*DB) error) (
 		}
 		s.imports.mu.Lock()
 		if err == nil {
-			if s.imports.ready == nil {
-				s.imports.ready = map[string]string{}
-			}
 			s.imports.ready[id] = key
 		}
 		delete(s.imports.loading, id)
@@ -161,8 +160,17 @@ func (s *DB) InspectionStores(ctx context.Context) (stores []*DB, release func()
 			_ = store.Close()
 		}
 	}
-	for _, key := range keys {
+	for i, key := range keys {
 		store, err := reg.OpenHeld(ctx, key)
+		// A stream may have failed (and even been retried) during the
+		// open. Don't expose retired data or fail unrelated inspections.
+		s.imports.mu.Lock()
+		current := s.imports.ready[ids[i]] == key
+		s.imports.mu.Unlock()
+		if !current {
+			_ = store.Close()
+			continue
+		}
 		if err != nil {
 			release()
 			return nil, nil, fmt.Errorf("open imported trace: %w", err)
@@ -182,11 +190,17 @@ func (s *DB) HasImports() bool {
 func (s *DB) closeImports() error {
 	s.imports.mu.Lock()
 	s.imports.closed = true
+	for _, stream := range s.imports.streams {
+		if stream.cancel != nil {
+			stream.cancel()
+		}
+	}
 	reg, dir := s.imports.reg, s.imports.dir
 	s.imports.mu.Unlock()
 	if reg == nil {
 		return nil
 	}
+	s.imports.workers.Wait()
 	// Releases the idle holds; a reader still holding an import keeps its
 	// open files, which outlive the directory.
 	return errors.Join(reg.Close(), os.RemoveAll(dir))

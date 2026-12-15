@@ -83,9 +83,8 @@ func load() map[catwalk.InferenceProvider]map[string]catwalk.Model {
 var modelDateSuffix = regexp.MustCompile(`-20\d{6}$`)
 
 // NormalizeModelID reduces a model name to a catalog key so user-supplied
-// variants ("claude-sonnet-4-5-20250929", "claude-sonnet-4-5",
-// "anthropic/claude-sonnet-4-5", "claude-fable-5[1m]") all resolve to the
-// same entry.
+// variants ("claude-haiku-4-5-20251001", "claude-haiku-4-5",
+// "anthropic/claude-haiku-4-5") all resolve to the same entry.
 func NormalizeModelID(id string) string {
 	if i := strings.LastIndexByte(id, '/'); i >= 0 {
 		id = id[i+1:]

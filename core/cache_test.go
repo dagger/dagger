@@ -342,6 +342,14 @@ func (*cacheVolumeTestMutableRef) InvalidateSize(context.Context) error {
 	return nil
 }
 
+func (*cacheVolumeTestMutableRef) StampUpper(context.Context) error {
+	return nil
+}
+
+func (*cacheVolumeTestMutableRef) UpperStatus(context.Context) (bkcache.UpperStatus, error) {
+	return bkcache.UpperUnknown, nil
+}
+
 type cacheVolumeTestPersistedObjectCache struct {
 	resultID uint64
 	seen     []dagql.AnyResult

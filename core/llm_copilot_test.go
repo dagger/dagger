@@ -268,7 +268,8 @@ func TestCopilotContextWindow(t *testing.T) {
 	require.True(t, ok)
 	assert.Equal(t, m.ContextWindow, known.ContextWindow)
 	assert.NotZero(t, known.ContextWindow)
-	unknown, err := r.Route("claude-sonnet-4-5", "github-copilot")
+	// Anthropic's spelling must not borrow a context window for Copilot.
+	unknown, err := r.Route("claude-sonnet-4-6", "github-copilot")
 	require.NoError(t, err)
 	assert.Zero(t, unknown.ContextWindow)
 }

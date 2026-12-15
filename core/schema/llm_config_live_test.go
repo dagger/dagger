@@ -19,10 +19,12 @@ type liveDefaultLLMServer struct {
 	*llmAuthSchemaServer
 	revision        string
 	sessionContexts atomic.Int64
+	moduleLookups   atomic.Int64
 }
 
-func (s *liveDefaultLLMServer) CurrentModule(context.Context) (dagql.ObjectResult[*core.Module], error) {
-	return dagql.ObjectResult[*core.Module]{}, core.ErrNoCurrentModule
+func (s *liveDefaultLLMServer) CurrentModule(ctx context.Context) (dagql.ObjectResult[*core.Module], error) {
+	s.moduleLookups.Add(1)
+	return s.llmAuthSchemaServer.CurrentModule(ctx)
 }
 
 func (s *liveDefaultLLMServer) SessionScopedContext(ctx context.Context) (context.Context, error) {
@@ -96,6 +98,7 @@ func TestLLMStepsRetainCredentialSource(t *testing.T) {
 					dagql.Selector{Field: "step"}))
 				llm = stepped
 				require.EqualValues(t, i+1, requests.Load())
+				require.EqualValues(t, i+1, srv.moduleLookups.Load(), "one live access check per step, including on a warm endpoint")
 				require.EqualValues(t, 1, srv.sessionContexts.Load(), "materialized responses retain the first step's credential lifetime")
 				env.mu.Lock()
 				reads := env.reads
@@ -114,7 +117,7 @@ func TestLLMMetadataWithoutCredentials(t *testing.T) {
 	for _, nested := range []bool{false, true} {
 		t.Run(fmt.Sprintf("nested=%t", nested), func(t *testing.T) {
 			config := &engine.LLMConfig{
-				DefaultProvider: "anthropic", DefaultModel: "claude-sonnet-4-5",
+				DefaultProvider: "anthropic", DefaultModel: "claude-sonnet-4-6",
 				Providers: map[string]*engine.LLMProviderConfig{
 					"anthropic": {APIKey: "file:///missing-key", ReasoningEffort: "high"},
 				},
@@ -122,7 +125,7 @@ func TestLLMMetadataWithoutCredentials(t *testing.T) {
 			ctx, dag, _ := newLiveLLMMetadataTest(t, nested, config, &llmAuthSecrets{err: fmt.Errorf("open /missing-key: no such file or directory")})
 			var llm dagql.ObjectResult[*core.LLM]
 			require.NoError(t, dag.Select(ctx, dag.Root(), &llm, dagql.Selector{Field: "llm"}))
-			for field, want := range map[string]string{"model": "claude-sonnet-4-5", "provider": "anthropic", "reasoningEffort": "high"} {
+			for field, want := range map[string]string{"model": "claude-sonnet-4-6", "provider": "anthropic", "reasoningEffort": "high"} {
 				var got string
 				require.NoError(t, dag.Select(ctx, llm, &got, dagql.Selector{Field: field}))
 				require.Equal(t, want, got)

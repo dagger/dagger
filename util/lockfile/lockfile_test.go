@@ -303,3 +303,34 @@ func TestComments(t *testing.T) {
 		require.Equal(t, string(output), string(again))
 	})
 }
+
+func TestCloneIsIndependent(t *testing.T) {
+	inputs := []any{"alpine:latest", []any{"platform", "linux/amd64"}}
+	lock := New()
+	require.NoError(t, lock.Set("", "oci-sha", inputs, "original"))
+
+	clone := lock.Clone()
+	require.NoError(t, clone.Set("", "oci-sha", inputs, "changed"))
+	require.NoError(t, clone.Set("", "oci-sha", []any{"golang:latest"}, "added"))
+	value, ok := lock.Get("", "oci-sha", inputs)
+	require.True(t, ok)
+	require.Equal(t, "original", value)
+	require.Len(t, lock.Entries(), 1)
+
+	// The inputs a lockfile returns are the caller's own, nested ones too.
+	returned := lock.Clone().Entries()[0].Inputs
+	returned[0] = "changed"
+	returned[1].([]any)[1] = "changed"
+	require.Equal(t, inputs, lock.Entries()[0].Inputs)
+}
+
+func TestMarshalWritesInputsCanonically(t *testing.T) {
+	lock, err := Parse([]byte(`[["version","2"]]
+["", "lookup", ["a<b>&c", 9007199254740993, 1.50, null, ["x"], ["z", true], ["a", "b"]], "value"]`))
+	require.NoError(t, err)
+
+	output, err := lock.Marshal()
+	require.NoError(t, err)
+	lines := strings.Split(string(output), "\n")
+	require.Equal(t, `["","lookup",["a\u003cb\u003e\u0026c",9007199254740993,1.50,null,["x"],["a","b"],["z",true]],"value"]`, lines[len(lines)-1])
+}

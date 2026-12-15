@@ -62,6 +62,11 @@ type ExportStats struct {
 	// LayersDiffed those whose blob was computed.
 	LayersReused int
 	LayersDiffed int
+	// FilesBuilt counts the Files' chains whose own snapshot ExportFileChain
+	// built, copying the file out of the snapshot it is in, and FilesReused
+	// those it exported from a copy an earlier export made.
+	FilesBuilt  int
+	FilesReused int
 	// RawBytes is the on-disk usage of the diffed layers' snapshots, and
 	// BlobBytes the size of the blobs computed from them.
 	RawBytes  int64
@@ -80,7 +85,8 @@ type ExportStats struct {
 	// adds as DiffTime does.
 	CompressTime time.Duration
 	// LockWait is the wait for the per-snapshot export lock, held by another
-	// export of the same layer.
+	// export of the same layer, and for the lock on a file's chain, held by
+	// another export of the same file of one snapshot (ExportFileChain).
 	LockWait time.Duration
 	// BuildWait is the wait for a build slot, shared with other exports, to
 	// build the diffed layers' blobs.
@@ -102,6 +108,8 @@ func (s *ExportStats) Add(o ExportStats) {
 	s.Contents += o.Contents
 	s.LayersReused += o.LayersReused
 	s.LayersDiffed += o.LayersDiffed
+	s.FilesBuilt += o.FilesBuilt
+	s.FilesReused += o.FilesReused
 	s.RawBytes += o.RawBytes
 	s.BlobBytes += o.BlobBytes
 	s.DiffTime += o.DiffTime
@@ -144,6 +152,11 @@ type ImportTiming struct {
 	// listing's tar is rebuilt. A layer applied from its own tar counts none.
 	Files     int64
 	FileBytes int64
+	// Reapplied counts the layers applied apart that the import applied again
+	// onto their parents, in order, because the directories their entries
+	// made, with nothing below them, differ from those the apply onto the
+	// parent makes.
+	Reapplied int
 }
 
 // add adds o to t.
@@ -156,6 +169,7 @@ func (t *ImportTiming) add(o ImportTiming) {
 	t.Packed += o.Packed
 	t.Files += o.Files
 	t.FileBytes += o.FileBytes
+	t.Reapplied += o.Reapplied
 }
 
 // Release ends provider consumption. Copies of a locally exported chain share

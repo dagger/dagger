@@ -382,7 +382,7 @@ func testBundle() *dagql.ValueBundle {
 	return &dagql.ValueBundle{Version: 3, Roots: []dagql.TransferredRoot{{Ordinal: 1}}, Values: []dagql.TransferredValue{{Ordinal: 1, SenderNumber: 12}}}
 }
 
-// Reconnection waits start at a second, double to 30 seconds, move by at
+// Reconnection waits start at a second, double to 3 seconds, move by at
 // most a fifth either way, and start again after a welcome.
 func TestBackoff(t *testing.T) {
 	var b backoff
@@ -391,8 +391,8 @@ func TestBackoff(t *testing.T) {
 		mid = append(mid, b.next(0.5))
 	}
 	require.Equal(t, []time.Duration{
-		time.Second, 2 * time.Second, 4 * time.Second, 8 * time.Second,
-		16 * time.Second, 30 * time.Second, 30 * time.Second, 30 * time.Second,
+		time.Second, 2 * time.Second, 3 * time.Second, 3 * time.Second,
+		3 * time.Second, 3 * time.Second, 3 * time.Second, 3 * time.Second,
 	}, mid)
 	b.reset()
 	require.Equal(t, 800*time.Millisecond, b.next(0))
