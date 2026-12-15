@@ -1348,6 +1348,89 @@ func TestWhatTheResolverOfACachedCallReadsIsNoMark(t *testing.T) {
 	require.Len(t, plans, 1)
 }
 
+// A call that forces a value's deferred work, as the sync of a container does,
+// runs the work under the context of its caller. The work is the value's, which
+// an earlier call made, and the same whichever function forces it, so what it
+// reads of the commit and the calls it makes are no reads of the function that
+// happens to wait for it: the function keeps its record, with the steps of its
+// own calls, whether the work reads the commit, makes a call that takes it, or
+// fails.
+func TestTheDeferredWorkOfAValueIsNoReadOfTheFunctionThatForcesIt(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name string
+		work func(h *collectorTest, ctx context.Context, ws AnyResult) error
+		// fails is whether the call that forces the work fails with its error
+		fails bool
+	}{
+		{
+			name: "work that reads the commit from outside its inputs",
+			work: func(h *collectorTest, ctx context.Context, ws AnyResult) error {
+				MarkAmbientRevision(ctx)
+				return nil
+			},
+		},
+		{
+			name: "work that makes a call that takes the commit",
+			work: func(h *collectorTest, ctx context.Context, ws AnyResult) error {
+				h.call(ctx, h.request("contents", ws, strArg("path", "under-deferred")), 6)
+				return nil
+			},
+		},
+		{
+			name: "work that fails after reading the commit",
+			work: func(h *collectorTest, ctx context.Context, ws AnyResult) error {
+				MarkAmbientRevision(ctx)
+				return errors.New("boom")
+			},
+			fails: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			h := newCollectorTest(t)
+			ws := h.published("ws", 1)
+			other := h.published("other", 2)
+			hook := newReadHook("fn", ws)
+
+			_, decided := h.functionDecided(hook, "fn", func(ctx context.Context) AnyResult {
+				h.call(ctx, h.request("contents", ws, strArg("path", "direct")), 4)
+				// a value made by a call of the function, with work deferred
+				made := object(h.request("deferred", other))
+				deferred, err := h.callWith(ctx, made, func(context.Context) (AnyResult, error) {
+					return cacheTestObjectResultWithValue(t, h.srv, made.ResultCall, &cacheTestObject{
+						Value:    1,
+						lazyEval: func(ctx context.Context) error { return tc.work(h, ctx, ws) },
+					}), nil
+				})
+				require.NoError(t, err)
+				// the call that forces it is not cached, as the sync of a
+				// container is
+				force := h.request("force", deferred)
+				force.DoNotCache = true
+				_, err = h.callWith(ctx, force, func(ctx context.Context) (AnyResult, error) {
+					if err := h.c.Evaluate(ctx, deferred); err != nil {
+						return nil, err
+					}
+					return cacheTestIntResult(force.ResultCall, 1), nil
+				})
+				if tc.fails {
+					require.ErrorContains(t, err, "boom")
+				} else {
+					require.NoError(t, err)
+				}
+				return nil
+			})
+
+			require.Empty(t, decided.ReadUnrecorded, "the work of the value is no read of the function that forces it")
+			plans, _ := h.plans(hook.base)
+			require.Len(t, plans, 1)
+			require.Len(t, plans[0].Steps, 1, "the calls of the work are no steps of the function")
+			require.Equal(t, "direct", plans[0].Steps[0].Args[0].Value.Lit.StringValue)
+		})
+	}
+}
+
 // A function whose calls are made from several goroutines has the record of
 // all of them, and one step for the calls made twice. The calls return in an
 // order of their own each time, and the plan is the same: it is what the
