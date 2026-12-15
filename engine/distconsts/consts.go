@@ -3,25 +3,25 @@
 //
 // These are kept separate from all other code to avoid breakage from
 // backwards-incompatible changes (dev/ uses stable SDK, core/ uses dev).
+//
+// The settings of the engine's build that this code reads too are in
+// build_settings.gen.go. The build generates that file from its settings,
+// .dagger/modules/engine-dev/build-settings.toml, which describes each value.
 package distconsts
 
 const (
 	EngineContainerName = "dagger-engine.dev"
-
-	DefaultEngineSockAddr = "unix:///run/dagger/engine.sock"
 )
 
 const (
 	// RuntimePath is the container runtime, crun, from the engine image's
 	// Wolfi package.
-	RuntimePath    = "/usr/bin/crun"
-	DaggerInitPath = "/usr/local/bin/dagger-init"
+	RuntimePath = "/usr/bin/crun"
 	// RuntimeStateRoot is where the runtime keeps each container's state, in
 	// a directory named by the container's ID.
 	RuntimeStateRoot = "/run/crun"
-	// DaggerInitSessionPath is the session-attachables helper of nested
-	// clients, mounted into their containers at InitSessionContainerPath.
-	DaggerInitSessionPath    = "/usr/local/bin/dagger-init-session"
+	// InitSessionContainerPath is where the session-attachables helper of
+	// nested clients (DaggerInitSessionPath) is mounted into their containers.
 	InitSessionContainerPath = "/.init-session"
 	// InitTimingFDEnv names the fd on which the injected /.init reports
 	// when it started, spawned the command and reaped it, as CLOCK_MONOTONIC
@@ -32,32 +32,9 @@ const (
 	// reports that a nested exec's session helper failed to start or exited
 	// ("start-failed <error>\n" or "exited <status>\n").
 	SessionHelperStatusFDEnv = "_DAGGER_SESSION_HELPER_STATUS_FD"
-	DaggerCLIPath            = "/usr/local/bin/dagger"
-	TiniPath                 = "/usr/local/bin/tini"
-
-	EngineDefaultStateDir = "/var/lib/dagger"
-
-	// The built-in SDKs' files reach the engine as directories its image's
-	// entries hold (EngineContainerImageEntriesDir), each named by its
-	// content digest (Directory.digest), which these variables of the engine
-	// image give.
-	GoSDKDigestEnvName         = "DAGGER_GO_SDK_DIGEST"
-	PythonSDKDigestEnvName     = "DAGGER_PYTHON_SDK_DIGEST"
-	TypescriptSDKDigestEnvName = "DAGGER_TYPESCRIPT_SDK_DIGEST"
-
-	// EngineContainerImageEntriesDir holds the entries the engine image ships,
-	// which the engine merges into its cache at start: their bundle and its
-	// blobs.
-	EngineContainerImageEntriesDir = "/usr/local/share/dagger/entries"
 )
 
 const (
-	AlpineVersion = "3.22.1"
-	AlpineImage   = "alpine:" + AlpineVersion
-
-	GolangVersion = "1.27"
-	GolangImage   = "golang:" + GolangVersion + "-alpine"
-
 	BusyboxVersion = "1.37.0"
 	BusyboxImage   = "busybox:" + BusyboxVersion
 )
@@ -80,12 +57,6 @@ func GoSDKBuildFlags() []string {
 // cmd/engine-image-entries fails when dagger/go names another, so move them
 // together.
 const GoSDKGolangImage = "golang:1.27-alpine@sha256:d200d2dd76b03a99b52651fd1325aff7dcd35422c35c01bac56571b0507f3deb"
-
-// GoSDKBasePackages are the Alpine packages the built-in Go SDK's container
-// adds to the Go toolchain image, for downloads of private modules: git and
-// SSH. The engine image's build installs them, and ships what they add with
-// the Go SDK's files.
-var GoSDKBasePackages = []string{"git", "openssh", "openssl"}
 
 const (
 	OCIVersionAnnotation = "org.opencontainers.image.version"

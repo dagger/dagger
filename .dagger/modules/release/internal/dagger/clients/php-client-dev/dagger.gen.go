@@ -19,6 +19,7 @@ type Changeset = core.Changeset
 type Check = core.Check
 type Container = core.Container
 type Directory = core.Directory
+type Engine = core.Engine
 type ID = core.ID
 type Node = core.Node
 type NodeClient = core.NodeClient

@@ -5,8 +5,8 @@ engineVersion = "v0.21.9"
   source = "dang"
 
 [[dependencies]]
-  name = "dagger-engine"
-  source = "../engine-dev"
+  name = "engine-schema"
+  source = "../engine-schema"
 
 [[dependencies]]
   name = "ruby-sdk"

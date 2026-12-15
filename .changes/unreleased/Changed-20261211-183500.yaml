@@ -1,0 +1,6 @@
+kind: Changed
+body: |
+  `Artifacts.asChecks` evaluates each collection once for all the checks under it, instead of once for each check, so it takes less time when many checks share collections. A collection's function that is never cached now runs once for each `asChecks` call.
+time: 2026-12-11T18:35:00Z
+custom:
+  Author: sipsma

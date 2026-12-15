@@ -82,7 +82,7 @@ var generateCmd = &cobra.Command{
 				if err != nil {
 					return err
 				}
-				generators, err := commandArtifactTargets(ctx, dag, cmd, all)
+				generators, err := commandArtifactTargets(ctx, dag, ws, cmd, all)
 				if err != nil {
 					return err
 				}

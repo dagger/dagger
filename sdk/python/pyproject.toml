@@ -27,12 +27,13 @@ classifiers = [
 ]
 requires-python = ">=3.10"
 dependencies = [
-    "anyio>=3.6.2",
+    "anyio>=4.14.2",
     "cattrs>=25.1.0",
+    "certifi>=2026.10.19",
     "gql[httpx]>=4.0",
     # Avoid a broken release with only cp310 wheels.
     "yarl!=1.24.1",
-    "httpcore>=1.0.8",
+    "httpcore>=1.0.9",
     "beartype>=0.22.0",
     "platformdirs>=2.6.2",
     "typing_extensions>=4.13.0",
@@ -59,7 +60,7 @@ dev = [
     "ruff>=0.3.4",
     "mypy>=1.8.0",
     # test
-    "aiohttp>=3.9.3",
+    "aiohttp>=3.14.4",
     "pytest>=8.0.2",
     "pytest-httpx>=0.30.0",
     "pytest-mock>=3.12.0",

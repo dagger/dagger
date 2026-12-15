@@ -254,7 +254,7 @@ type ResultCall struct {
 	recipeDigestDerived atomic.Bool
 
 	// moduleResultIDs memoizes ModuleResultIDs for this frame, valid only for the
-	// frame generation it was computed in (see resultCallFrameGeneration).
+	// value of registeredFrameReplacements it was computed in.
 	moduleResultIDs atomic.Pointer[moduleResultIDsMemo]
 
 	// contentPreferredTelemetryDigest memoizes ContentPreferredDigestForTelemetry

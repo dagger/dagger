@@ -76,8 +76,8 @@ This will:
 #### Integration testing
 
 - Run all core tests: `dagger check test-split:*`
-- Run available core tests: `dagger api call engine-dev tests`
-- Run a specific core test (eg. `TestNamespacing` in the `TestModule` suite): `dagger api call engine-dev test --pkg="./core/integration" --run="^TestModule/TestNamespacing$"`
+- List available core tests: `dagger api call engine-tests tests`
+- Run a specific core test (eg. `TestNamespacing` in the `TestModule` suite): `dagger api call engine-tests test --pkg="./core/integration" --run="^TestModule/TestNamespacing$"`
 - Run SDK tests: `dagger check *sdk:*test*`
 
 #### Linting

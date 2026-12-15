@@ -13,10 +13,10 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/json"
+	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
-	"regexp"
-	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -28,8 +28,10 @@ import (
 	"github.com/creack/pty"
 	workspacecfg "github.com/dagger/dagger/core/workspace"
 	"github.com/dagger/dagger/dagql/dagui"
+	"github.com/dagger/dagger/internal/testutil"
 	"github.com/dagger/dagger/util/lockfile"
 	"github.com/dagger/testctx"
+	"github.com/iancoleman/strcase"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -125,7 +127,7 @@ func (GeneratorsSuite) TestGenerateDoesNotUploadGitignoredFiles(ctx context.Cont
 	var logs safeBuffer
 	sink := newAgentTraceSink(t)
 	c := connect(ctx, t, append(sink.clientOpts(), dagger.WithWorkdir(workdir), dagger.WithLogOutput(&logs), dagger.WithVerbosity(2))...)
-	empty, err := core.NewQuery(c).CurrentWorkspace().SDK("test").Generate().IsEmpty(ctx)
+	empty, err := core.NewQuery(c).CurrentWorkspace().SDK("test").Generate().Changeset().IsEmpty(ctx)
 	require.NoError(t, err)
 	require.False(t, empty)
 	require.NoError(t, c.Close())
@@ -173,11 +175,11 @@ func (GeneratorsSuite) TestGeneratorsDirectSDK(ctx context.Context, t *testctx.T
 					With(daggerExec("generate", "-l", "-f=link")).
 					CombinedOutput(ctx)
 				require.NoError(t, err)
-				require.Contains(t, out, "generate-files")
-				require.Contains(t, out, "generate-other-files")
-				require.Contains(t, out, "empty-changeset")
-				require.Contains(t, out, "changeset-failure")
-				require.Contains(t, out, "other-generators/gen-things")
+				require.Contains(t, out, "generateFiles")
+				require.Contains(t, out, "generateOtherFiles")
+				require.Contains(t, out, "emptyChangeset")
+				require.Contains(t, out, "changesetFailure")
+				require.Contains(t, out, "otherGenerators.genThings")
 			})
 
 			t.Run("generate single", func(ctx context.Context, t *testctx.T) {
@@ -190,9 +192,7 @@ func (GeneratorsSuite) TestGeneratorsDirectSDK(ctx context.Context, t *testctx.T
 					With(daggerExec("generate", "generate-files", "-y", "--progress=plain"))
 				out, err := modGen.
 					CombinedOutput(ctx)
-				// require.ErrorContains(t, err, "plop")
 				require.NoError(t, err)
-				// there's no specific message when changes are applied
 				require.NotContains(t, out, "no changes to apply")
 
 				exists, err = modGen.Exists(ctx, "foo")
@@ -239,7 +239,7 @@ func (GeneratorsSuite) TestGeneratorsDirectSDK(ctx context.Context, t *testctx.T
 					}).
 					CombinedOutput(ctx)
 				require.NoError(t, err)
-				require.Regexp(t, `dag://\?name=changesetFailure.*ERROR`, out)
+				require.Regexp(t, strcase.ToCamel(tc.path)+`\.changesetFailure.*ERROR`, out)
 				require.Contains(t, out, "could not generate the changeset")
 			})
 		})
@@ -312,7 +312,7 @@ func (GeneratorsSuite) TestGenerateApplyDisposition(ctx context.Context, t *test
 			With(daggerExec("generate", "-l", "-f=link")).
 			CombinedOutput(ctx)
 		require.NoError(t, err, out)
-		require.Contains(t, out, "generate-files")
+		require.Contains(t, out, "generateFiles")
 	})
 
 	t.Run("no apply previews without exporting", func(ctx context.Context, t *testctx.T) {
@@ -387,8 +387,8 @@ func (GeneratorsSuite) TestGeneratorsViaLegacyBlueprintConfig(ctx context.Contex
 					With(daggerExec("generate", "-l", "-f=link")).
 					CombinedOutput(ctx)
 				require.NoError(t, err)
-				require.Contains(t, out, "generate-files")
-				require.Contains(t, out, "generate-other-files")
+				require.Contains(t, out, "generateFiles")
+				require.Contains(t, out, "generateOtherFiles")
 			})
 
 			t.Run("generate", func(ctx context.Context, t *testctx.T) {
@@ -442,8 +442,9 @@ func (GeneratorsSuite) TestGeneratorsInstalledInWorkspace(ctx context.Context, t
 					With(daggerExec("generate", "-l", "-f=link")).
 					CombinedOutput(ctx)
 				require.NoError(t, err)
-				require.Contains(t, out, "dag+generator://"+tc.path+"/generate-files")
-				require.Contains(t, out, "dag+generator://"+tc.path+"/generate-other-files")
+				prefix := "dag://#" + strcase.ToCamel(tc.path) + "."
+				require.Contains(t, out, prefix+"generateFiles")
+				require.Contains(t, out, prefix+"generateOtherFiles")
 			})
 
 			t.Run("generate", func(ctx context.Context, t *testctx.T) {
@@ -548,8 +549,12 @@ func (m *Consumer) SyncGenerators(ctx context.Context, workspace *core.Workspace
 		With(daggerNonNestedExec("generate", "-l", "-f=link")).
 		Stdout(ctx)
 	require.NoError(t, err)
-	goSDKGenerators := slices.Compact(slices.Sorted(slices.Values(
-		regexp.MustCompile(`go-sdk/[\w/-]+`).FindAllString(listOut, -1))))
+	var goSDKGenerators []string
+	for _, path := range listedItemPaths(ctx, t, modGen.Directory("/work").AsWorkspace(), listOut) {
+		if strings.HasPrefix(path, "go-sdk/") {
+			goSDKGenerators = append(goSDKGenerators, path)
+		}
+	}
 	require.Equal(t, []string{"go-sdk/generate"}, goSDKGenerators)
 
 	synced := modGen.With(daggerNonNestedExec("call", "sync-generators"))
@@ -1255,9 +1260,16 @@ module = "bad"
 
 	out, err := workspace.
 		With(daggerNonNestedExec("generate", "-l", "-f=link")).
-		CombinedOutput(ctx)
+		Stdout(ctx)
 	require.NoError(t, err, out)
-	require.Contains(t, out, "bad/generate")
+	require.Contains(t, strings.Fields(out), "dag://#WorkspaceSDK.generate")
+
+	out, err = workspace.
+		WithNewFile(".dagger/modules/bad/main.dang", `type Bad { pub info: String! { "healthy provider" } }`).
+		With(daggerNonNestedExec("generate", "-l", "-f=link", "--by-bad")).
+		Stdout(ctx)
+	require.NoError(t, err)
+	require.Equal(t, "dag://#WorkspaceSDK.generate\n", out)
 }
 
 func (GeneratorsSuite) TestWorkspaceGenerateNarrowsToRequestedModule(ctx context.Context, t *testctx.T) {
@@ -1286,11 +1298,13 @@ func (GeneratorsSuite) TestWorkspaceGenerateNarrowsToRequestedModule(ctx context
 	})
 
 	t.Run("listing across all modules enumerates the healthy generators despite a broken module", func(ctx context.Context, t *testctx.T) {
-		out, err := base.
-			With(daggerExec("generate", "-l", "-f=link")).
-			CombinedOutput(ctx)
+		listed := base.
+			With(daggerExec("generate", "-l", "-f=link"))
+		out, err := listed.Stdout(ctx)
 		require.NoError(t, err)
-		require.Contains(t, out, "good/generate")
+		require.Contains(t, listedItemPaths(ctx, t, base.Directory("/work").AsWorkspace(), out), "good/generate")
+		out, err = listed.Stderr(ctx)
+		require.NoError(t, err)
 		require.Contains(t, out, "SKIPPED MODULES")
 	})
 
@@ -1347,11 +1361,11 @@ func (GeneratorsSuite) TestWorkspaceGenerateSkipsBrokenMain(ctx context.Context,
 	base := workspaceFixture(t, c, "generators-broken-entrypoint")
 
 	t.Run("listing enumerates healthy generators despite a broken main", func(ctx context.Context, t *testctx.T) {
-		out, err := base.
-			With(daggerExec("generate", "-l", "-f=link")).
-			CombinedOutput(ctx)
+		listed := base.
+			With(daggerExec("generate", "-l", "-f=link"))
+		out, err := listed.Stdout(ctx)
 		require.NoError(t, err, out)
-		require.Contains(t, out, "good/generate")
+		require.Contains(t, listedItemPaths(ctx, t, base.Directory("/work").AsWorkspace(), out), "good/generate")
 	})
 
 	t.Run("unscoped generate runs healthy generators despite a broken main", func(ctx context.Context, t *testctx.T) {
@@ -1428,7 +1442,7 @@ func (GeneratorsSuite) TestWorkspaceGenerateReportsLoadFailureDetail(ctx context
 			With(daggerExec("generate", "--no-apply")).
 			CombinedOutput(ctx)
 		require.NoError(t, err, out)
-		require.Contains(t, out, "good/generate")
+		require.Contains(t, out, "Good.generate")
 		require.Contains(t, out, "SKIPPED MODULES")
 		requireSkipDetail(t, out)
 		// Only the skipped-module rows describe the failures, and they never
@@ -1447,11 +1461,13 @@ func (GeneratorsSuite) TestWorkspaceGenerateReportsLoadFailureDetail(ctx context
 	})
 
 	t.Run("listing cannot classify, so it reports every skip", func(ctx context.Context, t *testctx.T) {
-		out, err := base.
-			With(daggerExec("generate", "-l", "-f=link")).
-			CombinedOutput(ctx)
+		listed := base.
+			With(daggerExec("generate", "-l", "-f=link"))
+		out, err := listed.Stdout(ctx)
 		require.NoError(t, err, out)
-		require.Contains(t, out, "good/generate")
+		require.Contains(t, listedItemPaths(ctx, t, base.Directory("/work").AsWorkspace(), out), "good/generate")
+		out, err = listed.Stderr(ctx)
+		require.NoError(t, err)
 		require.Contains(t, out, "modules/stale-build")
 		require.Equal(t, 2, strings.Count(out, "undefined: intentionallyUndefinedSymbol"), out)
 		require.Contains(t, out, "fixableUndefinedSymbol")
@@ -1695,9 +1711,9 @@ generate.skip = ["generate-other-files", "other-generators:*"]
 
 	listOut, err := ctr.With(daggerExec("generate", "-l", "-f=link")).CombinedOutput(ctx)
 	require.NoError(t, err)
-	require.Contains(t, listOut, "hello-with-generators/generate-files")
-	require.NotContains(t, listOut, "hello-with-generators/generate-other-files")
-	require.NotContains(t, listOut, "hello-with-generators/other-generators/gen-things")
+	require.Contains(t, listOut, "generateFiles")
+	require.NotContains(t, listOut, "generateOtherFiles")
+	require.NotContains(t, listOut, "otherGenerators.genThings")
 }
 
 func (GeneratorsSuite) TestWorkspaceGeneratorsVisibleFromModule(ctx context.Context, t *testctx.T) {
@@ -1731,6 +1747,90 @@ func (GeneratorsSuite) TestGeneratorArtifactEvaluation(ctx context.Context, t *t
 }`)).Stdout(ctx)
 	require.NoError(t, err)
 	require.JSONEq(t, `{"currentWorkspace":{"artifacts":{"filterTypes":{"items":[{"value":{"changeset":{"isEmpty":false}}}]}}}}`, out)
+}
+
+func (GeneratorsSuite) TestCollectionAndItemGenerators(ctx context.Context, t *testctx.T) {
+	c := connect(ctx, t)
+	base := artifactViewWorkspace(t, c, `type View {
+  packages: Pkgs! { Pkgs(names: ["a", "b", "c"]) }
+}
+type Pkgs @collection {
+  pub names: [String!]! @keys
+  lookup(name: String!): Pkg! @get { Pkg(name: name) }
+  generate: Changeset! @generate {
+    directory.withNewFile("batch-" + names.join("-") + ".txt", "x").changes(directory)
+  }
+}
+type Pkg {
+  pub name: String!
+  generate: Changeset! @generate {
+    directory.withNewFile("item-" + name + ".txt", "x").changes(directory)
+  }
+}`).WithNewFile("view/dagger-module.toml", `name = "view"
+engineVersion = "v1.0.0-beta.21"
+[runtime]
+source = "dang"
+`)
+	files, err := base.With(daggerExec("generate", "-y")).Directory(".").Entries(ctx)
+	require.NoError(t, err)
+	require.Subset(t, files, []string{"batch-a-b-c.txt", "item-a.txt", "item-b.txt", "item-c.txt"})
+
+	checks, err := base.Directory(".").AsWorkspace().Artifacts().FilterTypes([]string{"Check"}).AsChecks(ctx)
+	require.NoError(t, err)
+	require.Len(t, checks, 4)
+}
+
+func (GeneratorsSuite) TestGeneratorCollectionField(ctx context.Context, t *testctx.T) {
+	c, sink := connectWithTrace(ctx, t)
+	fixture := artifactViewWorkspace(t, c, `type View {
+   other: Other! { Other }
+   packages: Packages! { Packages(names: ["sample"]) }
+ }
+ type Other { packages: Packages! { Packages(names: ["sample"]) } }
+ type Packages @collection {
+   pub names: [String!]! @keys
+   lookup(name: String!): Package! @get { Package(name: name) }
+ }
+ interface Writer { pub generate(text: String! = "fail"): Changeset! }
+ type Package implements Writer {
+   pub name: String!
+   pub generate(text: String! = "fail"): Changeset! @generate {
+     if (text == "fail") { raise "generator ran early" }
+     let before = directory
+     before.withNewFile(name, text).changes(before)
+   }
+ }`).WithNewFile("view/dagger-module.toml", "name = \"view\"\nengineVersion = \"v1.0.0-beta.26\"\n[runtime]\nsource = \"dang\"\n")
+	out, err := fixture.With(daggerQuery(`{
+   currentWorkspace { artifacts { filterUri(uri:"packages/generate/stale") { one {
+      value(arguments:"{\"text\":\"via artifact\"}") { ... on Check { error {message} } }
+   } } } }
+   packages { get(key: "sample") {
+     deferred: generate { __typename stale { __typename } }
+     generate(text: "provided") { changeset { layer { file(path: "sample") { contents } } } stale { pass } }
+   } }
+ }`)).Stdout(ctx)
+	require.NoError(t, err)
+	require.JSONEq(t, `{"currentWorkspace":{"artifacts":{"filterUri":{"one":{"value":{"error":{"message":"generated files are not up to date"}}}}}},"packages":{"get":{"deferred":{"__typename":"Generator","stale":{"__typename":"Check"}},"generate":{"changeset":{"layer":{"file":{"contents":"provided"}}},"stale":{"pass":false}}}}}`, out)
+
+	var fix string
+	require.Eventually(t, func() bool {
+		sink.read(func(db *dagui.DB) {
+			for _, span := range db.Spans.Order {
+				if span.CheckGenerator != "" {
+					fix = span.CheckGenerator
+				}
+			}
+		})
+		return fix != ""
+	}, time.Minute, 100*time.Millisecond)
+	out, err = fixture.With(daggerQuery(`{currentWorkspace{artifacts{filterUri(uri:%q){one{path uri}}}}}`, fix)).Stdout(ctx)
+	require.NoError(t, err)
+	require.JSONEq(t, fmt.Sprintf(`{"currentWorkspace":{"artifacts":{"filterUri":{"one":{"path":["packages","generate"],"uri":%q}}}}}`, fix), out)
+
+	out, err = fixture.WithEnvVariable("_EXPERIMENTAL_DAGGER_VERSION", "v1.0.0-beta.31").
+		With(daggerQuery(`{ packages { get(key:"sample") { ... on ViewWriter { generate(text:"legacy") {layer {file(path:"sample") {contents}}} } } } }`)).Stdout(ctx)
+	require.NoError(t, err)
+	require.JSONEq(t, `{"packages":{"get":{"generate":{"layer":{"file":{"contents":"legacy"}}}}}}`, out)
 }
 
 // TestGeneratorChangesetSpanIsVisible covers the changeset Generator.sync
@@ -1917,7 +2017,7 @@ func (GeneratorsSuite) TestGenerateRecreatesRemovedScope(ctx context.Context, t 
 				ws = ws.WithoutDirectory("nested").WithNewFile("nested/new.txt", "new")
 				want = []string{"new.txt"}
 			}
-			previous, err := ws.SDK("test").Generate().Layer().File(scope + "/previous.txt").Contents(ctx)
+			previous, err := ws.SDK("test").Generate().Changeset().Layer().File(scope + "/previous.txt").Contents(ctx)
 			require.NoError(t, err)
 			var entries []string
 			require.NoError(t, json.Unmarshal([]byte(previous), &entries))
@@ -1960,4 +2060,159 @@ name = "foo"
 	nested, err := generated.Exists(ctx, moduleDir+"/.dagger")
 	require.NoError(t, err)
 	require.False(t, nested, "export must not prefix the module directory twice")
+}
+
+// generatorViewWorkspace connects a client to a checkout that installs a module
+// with source as its entrypoint, and returns the ID of its current workspace.
+func generatorViewWorkspace(ctx context.Context, t *testctx.T, source string, files map[string]string) (*dagger.Client, string) {
+	t.Helper()
+	workdir := t.TempDir()
+	initGitRepo(ctx, t, workdir)
+	all := map[string]string{
+		"dagger.toml":             "[modules.view]\nsource = \"./view\"\nentrypoint = true\n",
+		"view/dagger-module.toml": "name = \"view\"\nengineVersion = \"v1.0.0\"\n[runtime]\nsource = \"dang\"\n",
+		"view/main.dang":          source,
+	}
+	maps.Copy(all, files)
+	for path, contents := range all {
+		path = filepath.Join(workdir, path)
+		require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o755))
+		require.NoError(t, os.WriteFile(path, []byte(contents), 0o644))
+	}
+	c := connect(ctx, t, dagger.WithWorkdir(workdir))
+	res, err := testutil.QueryWithClient[struct{ CurrentWorkspace struct{ ID string } }](c, t, `{ currentWorkspace { id } }`, nil)
+	require.NoError(t, err)
+	return c, res.CurrentWorkspace.ID
+}
+
+// writtenIn returns a copy of the workspace ws with one file written.
+func writtenIn(t *testctx.T, c *dagger.Client, ws, path, contents string) string {
+	t.Helper()
+	res, err := testutil.QueryWithClient[struct {
+		Node struct{ WithNewFile struct{ ID string } }
+	}](c, t, `query($ws: ID!, $path: String!, $contents: String!) {
+  node(id: $ws) { ... on Workspace { withNewFile(path: $path, contents: $contents) { id } } }
+}`, &testutil.QueryOptions{Variables: map[string]any{"ws": ws, "path": path, "contents": contents}})
+	require.NoError(t, err)
+	return res.Node.WithNewFile.ID
+}
+
+// madeAlike reports whether the engine holds the two objects to be made by the
+// same calls, as a change's selection compares them: the workspaces their calls
+// are bound to aside.
+func madeAlike(t *testctx.T, c *dagger.Client, a, b string) bool {
+	t.Helper()
+	pairs, raw := recipeDifferences(t, c, []string{a}, []string{b})
+	require.Len(t, pairs, 1, raw)
+	require.Empty(t, pairs[0].Error, raw)
+	return pairs[0].Same
+}
+
+// generatorIDs plans the generator named generate in the workspace ws, and
+// returns its ID and its staleness check's. IDs compare only within a session.
+func generatorIDs(t *testctx.T, c *dagger.Client, ws string) (generator, stale string) {
+	t.Helper()
+	type items struct {
+		Items []struct{ Value struct{ ID string } }
+	}
+	res, err := testutil.QueryWithClient[struct {
+		Node struct {
+			Artifacts struct{ Generator, Stale items }
+		}
+	}](c, t, `query($ws: ID!) { node(id: $ws) { ... on Workspace { artifacts(include: ["generate"]) {
+  generator: filterTypes(types: ["Generator"]) { items { value { id } } }
+  stale: filterTypes(types: ["Check"]) { items { value { id } } }
+} } } }`, &testutil.QueryOptions{Variables: map[string]any{"ws": ws}})
+	require.NoError(t, err)
+	planned := res.Node.Artifacts
+	require.Len(t, planned.Generator.Items, 1)
+	require.Len(t, planned.Stale.Items, 1)
+	return planned.Generator.Items[0].Value.ID, planned.Stale.Items[0].Value.ID
+}
+
+// A module's generation function is planned as a call on its receiver, so
+// workspaces that make the same call give a Generator and a staleness check
+// made alike, and another receiver or argument gives others.
+func (GeneratorsSuite) TestGeneratorIdentity(ctx context.Context, t *testctx.T) {
+	const source = `type View {
+  generate(content: String! = "generated"): Changeset! @generate {
+    directory.withNewFile("generated.txt", content).changes(directory)
+  }
+}`
+	c, ws := generatorViewWorkspace(ctx, t, source, map[string]string{"unrelated.txt": "one"})
+	generator, stale := generatorIDs(t, c, ws)
+
+	sameGenerator, sameStale := generatorIDs(t, c, writtenIn(t, c, ws, "unrelated.txt", "two"))
+	require.True(t, madeAlike(t, c, generator, sameGenerator), "the same call in a copy of the workspace")
+	require.True(t, madeAlike(t, c, stale, sameStale), "the same call in a copy of the workspace")
+
+	otherGenerator, otherStale := generatorIDs(t, c,
+		writtenIn(t, c, ws, "view/main.dang", strings.Replace(source, `"generated"`, `"changed"`, 1)))
+	require.False(t, madeAlike(t, c, generator, otherGenerator), "generator with another receiver")
+	require.False(t, madeAlike(t, c, stale, otherStale), "staleness check with another receiver")
+
+	// A staleness check takes no arguments of its own, so only the Generator is
+	// planned with one.
+	res, err := testutil.QueryWithClient[struct {
+		Node struct {
+			Artifacts struct {
+				FilterTypes struct {
+					Items []struct{ Value struct{ ID string } }
+				}
+			}
+		}
+	}](c, t, `query($ws: ID!) { node(id: $ws) { ... on Workspace { artifacts(include: ["generate"]) {
+  filterTypes(types: ["Generator"]) { items { value(arguments: "{\"content\":\"other\"}") { id } } }
+} } } }`, &testutil.QueryOptions{Variables: map[string]any{"ws": ws}})
+	require.NoError(t, err)
+	require.Len(t, res.Node.Artifacts.FilterTypes.Items, 1)
+	require.False(t, madeAlike(t, c, generator, res.Node.Artifacts.FilterTypes.Items[0].Value.ID), "generator with another argument")
+}
+
+// A generator's identity covers the arguments the engine fills in: of two
+// copies of the workspace, a change under a +defaultPath directory gives
+// another Generator and staleness check, and a change outside it does not.
+func (GeneratorsSuite) TestGeneratorIdentityDefaultPath(ctx context.Context, t *testctx.T) {
+	c, ws := generatorViewWorkspace(ctx, t, `type View {
+  generate(source: Directory! @defaultPath(path: "/data")): Changeset! @generate {
+    source.withNewFile("generated.txt", "generated").changes(source)
+  }
+}`, map[string]string{"data/input.txt": "one", "unrelated.txt": "one"})
+	copied := writtenIn(t, c, ws, "unrelated.txt", "two")
+	generator, stale := generatorIDs(t, c, copied)
+
+	insideGenerator, insideStale := generatorIDs(t, c, writtenIn(t, c, copied, "data/input.txt", "two"))
+	require.False(t, madeAlike(t, c, generator, insideGenerator), "generator with a changed default directory")
+	require.False(t, madeAlike(t, c, stale, insideStale), "staleness check with a changed default directory")
+
+	outsideGenerator, outsideStale := generatorIDs(t, c, writtenIn(t, c, ws, "unrelated.txt", "three"))
+	require.True(t, madeAlike(t, c, generator, outsideGenerator), "a change outside the default directory")
+	require.True(t, madeAlike(t, c, stale, outsideStale), "a change outside the default directory")
+}
+
+// A generator whose receiver cannot be constructed is still listed, and fails
+// with the constructor's error when it runs.
+func (GeneratorsSuite) TestGeneratorBelowFailingReceiver(ctx context.Context, t *testctx.T) {
+	c := connect(ctx, t)
+	fixture := artifactViewWorkspace(t, c, `type View {
+  broken: Broken! { raise "receiver is broken" }
+  fine: Changeset! @generate { directory.changes(directory) }
+}
+type Broken {
+  generate: Changeset! @generate { directory.changes(directory) }
+}`)
+
+	out, err := fixture.With(daggerExec("check", "-l")).Stdout(ctx)
+	require.NoError(t, err)
+	require.Contains(t, out, "broken")
+	require.Contains(t, out, "fine")
+
+	out, err = fixture.With(daggerExecFail("--progress=report", "check")).CombinedOutput(ctx)
+	require.NoError(t, err)
+	require.Contains(t, out, "receiver is broken")
+	require.Regexp(t, `fine\.stale.*OK`, out)
+
+	out, err = fixture.With(daggerExecFail("--progress=report", "generate", "broken/generate", "-y")).CombinedOutput(ctx)
+	require.NoError(t, err)
+	require.Contains(t, out, "receiver is broken")
 }

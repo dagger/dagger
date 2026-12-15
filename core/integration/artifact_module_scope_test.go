@@ -29,10 +29,18 @@ source = "dang"
 				args := append(slices.Clone(command), "-l", "-f=link", selector)
 				out, err := listing.With(daggerExec(args...)).Stdout(ctx)
 				require.NoError(t, err, strings.Join(args, " "))
-				require.Contains(t, out, "://good/")
-				require.NotContains(t, out, "bad/load")
+				paths := listedItemPaths(ctx, t, listing.Directory("/work").AsWorkspace(), out)
+				require.NotEmpty(t, paths)
+				for _, path := range paths {
+					require.True(t, strings.HasPrefix(path, "good/"), path)
+				}
 			}
-			if command[0] != "check" {
+			if command[0] == "check" {
+				out, err := listing.With(daggerExec("check", "-l", "--generated=false")).Stdout(ctx)
+				require.NoError(t, err)
+				require.Regexp(t, `(?m)^Good\.verify +1\b`, out)
+				require.Regexp(t, `(?m)^bad +load:`, out)
+			} else {
 				args := append(slices.Clone(command), "-l", "--module=bad")
 				out, err := listing.With(daggerExecFail(args...)).CombinedOutput(ctx)
 				require.NoError(t, err, out)
@@ -60,16 +68,15 @@ source = "dang"
 		{"--good"},
 		{"--good", "--check=verify"},
 		{"--module=good", "--check=verify"},
-		// The listing names its rows' flags.
-		{"--good", "-l"},
-		{"--good", "--check=verify", "-l", "--all"},
+		{"--good", "-l", "-f=link"},
+		{"--good", "--check=verify", "-l", "--all", "-f=link"},
 	} {
 		t.Run(strings.Join(selector, " ")+" excludes unrelated module failures", func(ctx context.Context, t *testctx.T) {
 			args := append([]string{"check"}, selector...)
 			args = append(args, "--generated=false", "--progress=report", "-vv")
 			out, err := base.With(daggerExec(args...)).CombinedOutput(ctx)
 			require.NoError(t, err, out)
-			require.Contains(t, out, "verify")
+			require.Contains(t, out, "Good.verify")
 			require.NotContains(t, out, "intentionally invalid")
 			require.NotContains(t, out, "modules/bad")
 		})

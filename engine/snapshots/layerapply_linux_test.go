@@ -60,7 +60,8 @@ func tarOf(t *testing.T, entries ...tarEntry) []byte {
 	tw := tar.NewWriter(&buf)
 	for _, e := range entries {
 		hdr := e.hdr
-		if hdr.ModTime.IsZero() {
+		// A global header has no mtime of its own.
+		if hdr.ModTime.IsZero() && hdr.Typeflag != tar.TypeXGlobalHeader {
 			hdr.ModTime = layerTime
 		}
 		hdr.Format = tar.FormatPAX
@@ -614,4 +615,266 @@ func TestLayerApplyDirectoryAfterItsFiles(t *testing.T) {
 			}
 		})
 	}
+}
+
+// posixACL returns the value of an ACL xattr: owner rwx, user 1234 r, group
+// r-x, mask r-x, other r-x.
+func posixACL() []byte {
+	acl := []byte{2, 0, 0, 0}
+	for _, e := range []struct {
+		tag, perm uint16
+		id        uint32
+	}{{0x01, 7, 0xffffffff}, {0x02, 4, 1234}, {0x04, 5, 0xffffffff}, {0x10, 5, 0xffffffff}, {0x20, 5, 0xffffffff}} {
+		acl = binary.LittleEndian.AppendUint16(acl, e.tag)
+		acl = binary.LittleEndian.AppendUint16(acl, e.perm)
+		acl = binary.LittleEndian.AppendUint32(acl, e.id)
+	}
+	return acl
+}
+
+// A layer applied apart, with nothing below it, is the tree containerd makes
+// applying the layer with the layers below as its parents, as a pull does,
+// whenever the commit's check (sameAsInOrder) says so. Where it says the two
+// differ, they do, except for the rows marked as the check being cautious.
+func TestLayerApplyApartMatchesContainerd(t *testing.T) {
+	// lowerDir makes a directory of a lower layer: its owner, mode and an
+	// extended attribute, user.lower or the named one.
+	lowerDir := func(t *testing.T, lower, name string, mode os.FileMode, uid, gid int, xattrs map[string][]byte) {
+		t.Helper()
+		dir := filepath.Join(lower, name)
+		require.NoError(t, os.MkdirAll(dir, 0755))
+		require.NoError(t, os.Chown(dir, uid, gid))
+		require.NoError(t, os.Chmod(dir, mode))
+		for name, value := range xattrs {
+			if err := unix.Lsetxattr(dir, name, value, 0); err != nil {
+				if errors.Is(err, unix.ENOTSUP) {
+					t.Skipf("no %s on this file system: %v", name, err)
+				}
+				require.NoError(t, err)
+			}
+		}
+		require.NoError(t, os.Chtimes(dir, layerTime, layerTime))
+	}
+	owned := map[string][]byte{"user.lower": []byte("x")}
+	late := tarDir("late", 0750)
+	late.hdr.Uid = 7
+	removedAndMade := tarDir("r", 0750)
+	setgidParent := tarDir("a", 02775)
+	setgidParent.hdr.Gid = 1000
+	opaque := tarEntry{hdr: tar.Header{Typeflag: tar.TypeReg, Name: "d/.wh..wh..opq"}}
+	whiteout := func(name string) tarEntry { return tarEntry{hdr: tar.Header{Typeflag: tar.TypeReg, Name: name}} }
+
+	for _, tc := range []struct {
+		name    string
+		entries []tarEntry
+		// lowers makes the layers below, topmost first.
+		lowers func(t *testing.T, lowers []string)
+		// same is what the check says, and cautious says the check
+		// rejects a layer whose trees are equal.
+		same, cautious bool
+	}{
+		{
+			name:    "a lower directory with other attributes",
+			entries: []tarEntry{tarFile("from-lower/deep/file", "in a lower directory", 0644)},
+			lowers: func(t *testing.T, lowers []string) {
+				lowerDir(t, lowers[0], "from-lower", 0700, 1234, 5678, owned)
+			},
+		},
+		{
+			name:    "a lower directory the layer's own equals, with an entry made in it",
+			entries: []tarEntry{tarFile("same/file", "file", 0644)},
+			lowers: func(t *testing.T, lowers []string) {
+				lowerDir(t, lowers[0], "same", 0755, 0, 0, nil)
+			},
+			same: true,
+		},
+		{
+			name:    "no directory below",
+			entries: []tarEntry{tarFile("fresh/a/b/file", "file", 0644)},
+			lowers:  func(t *testing.T, lowers []string) {},
+			same:    true,
+		},
+		{
+			name:    "a file below",
+			entries: []tarEntry{tarFile("f/x", "x", 0644)},
+			lowers: func(t *testing.T, lowers []string) {
+				require.NoError(t, os.WriteFile(filepath.Join(lowers[0], "f"), []byte("file"), 0644))
+				lowerDir(t, lowers[1], "f", 0700, 25, 26, nil)
+			},
+			same: true,
+		},
+		{
+			name: "a directory after its files",
+			entries: []tarEntry{
+				tarFile("late/a", "a", 0644), tarFile("late/sub/b", "b", 0644), tarDir("late/sub", 0555), late,
+			},
+			lowers: func(t *testing.T, lowers []string) {
+				lowerDir(t, lowers[0], "late", 0700, 1234, 5678, owned)
+				lowerDir(t, lowers[0], "late/sub", 0711, 1235, 5679, owned)
+			},
+		},
+		{
+			name: "the topmost layer that has the path",
+			entries: []tarEntry{
+				tarFile("d/x", "x", 0644), tarFile("e/y", "y", 0644),
+			},
+			lowers: func(t *testing.T, lowers []string) {
+				lowerDir(t, lowers[0], "d", 0750, 11, 12, owned)
+				lowerDir(t, lowers[1], "d", 0700, 21, 22, owned)
+				lowerDir(t, lowers[1], "e", 0711, 23, 24, owned)
+			},
+		},
+		{
+			name:    "a symlink below",
+			entries: []tarEntry{tarFile("link/file", "file", 0644)},
+			lowers: func(t *testing.T, lowers []string) {
+				lowerDir(t, lowers[0], "real", 0700, 31, 32, owned)
+				require.NoError(t, os.Symlink("real", filepath.Join(lowers[0], "link")))
+			},
+		},
+		{
+			name:    "made again after a whiteout removed it",
+			entries: []tarEntry{tarFile("r/f", "f", 0644), whiteout(".wh.r"), tarFile("r/g", "g", 0644)},
+			lowers: func(t *testing.T, lowers []string) {
+				lowerDir(t, lowers[0], "r", 0700, 41, 42, owned)
+			},
+		},
+		{
+			// The header makes the directory anew, with nothing from below.
+			name:    "made by a header after a whiteout removed it",
+			entries: []tarEntry{tarFile("r/f", "f", 0644), whiteout(".wh.r"), removedAndMade},
+			lowers: func(t *testing.T, lowers []string) {
+				lowerDir(t, lowers[0], "r", 0700, 41, 42, owned)
+			},
+			// Removed, then made by the header: the apply onto the parent
+			// has the same directory.
+			cautious: true,
+		},
+		{
+			name:    "replaced by a symlink",
+			entries: []tarEntry{tarFile("s/f", "f", 0644), tarSymlink("s", "elsewhere")},
+			lowers: func(t *testing.T, lowers []string) {
+				lowerDir(t, lowers[0], "s", 0700, 51, 52, owned)
+			},
+			cautious: true,
+		},
+		{
+			name:    "a new directory in a setgid directory below",
+			entries: []tarEntry{tarFile("a/new/file", "file", 0644)},
+			lowers: func(t *testing.T, lowers []string) {
+				lowerDir(t, lowers[0], "a", os.ModeSetgid|0775, 0, 1000, nil)
+			},
+		},
+		{
+			// The lower directory is root's and 0755, as the directory
+			// the layer made would be: but the layer's setgid parent makes
+			// it group 1000.
+			name:    "a directory below a setgid directory the layer has a header for",
+			entries: []tarEntry{setgidParent, tarFile("a/b/file", "file", 0644)},
+			lowers: func(t *testing.T, lowers []string) {
+				lowerDir(t, lowers[0], "a/b", 0755, 0, 0, nil)
+			},
+		},
+		{
+			name:    "an access ACL below, and a header after the files",
+			entries: []tarEntry{tarFile("d/f", "f", 0644), tarDir("d", 0700)},
+			lowers: func(t *testing.T, lowers []string) {
+				lowerDir(t, lowers[0], "d", 0755, 0, 0, map[string][]byte{"system.posix_acl_access": posixACL()})
+			},
+		},
+		{
+			name:    "a default ACL below, and a new directory",
+			entries: []tarEntry{tarFile("d/new/f", "f", 0644)},
+			lowers: func(t *testing.T, lowers []string) {
+				lowerDir(t, lowers[0], "d", 0755, 0, 0, map[string][]byte{"system.posix_acl_default": posixACL()})
+			},
+		},
+		{
+			// A PAX global header with a name under d makes d, and the
+			// extraction ignores the header, so it creates nothing in d.
+			name:    "a PAX global header and nothing else",
+			entries: []tarEntry{{hdr: tar.Header{Typeflag: tar.TypeXGlobalHeader, Name: "d/GlobalHead.0.0"}}},
+			lowers: func(t *testing.T, lowers []string) {
+				lowerDir(t, lowers[0], "d", 0755, 0, 0, nil)
+			},
+		},
+		{
+			// Nothing is made in the directory but the opaque marker,
+			// which sets no mtime: a pull gives it the one below.
+			name:    "an opaque marker and nothing else",
+			entries: []tarEntry{opaque},
+			lowers: func(t *testing.T, lowers []string) {
+				lowerDir(t, lowers[0], "d", 0755, 0, 0, nil)
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			lowers := []string{t.TempDir(), t.TempDir()}
+			tc.lowers(t, lowers)
+			tarball := tarOf(t, tc.entries...)
+
+			want := t.TempDir()
+			_, err := archive.Apply(ctx, want, bytes.NewReader(tarball), archive.WithParents(lowers))
+			require.NoError(t, err)
+
+			got := t.TempDir()
+			implicit := &implicitDirs{}
+			require.NoError(t, applyLayerTar(ctx, layerTarget{root: got, implicit: implicit}, bytes.NewReader(tarball)))
+			same, err := sameAsInOrder(lowers, implicit.dirs)
+			require.NoError(t, err)
+			require.Equal(t, tc.same, same, "the check, for the directories %+v", implicit.dirs)
+			if same || tc.cautious {
+				require.Equal(t, describeTree(t, want), describeTree(t, got))
+			} else {
+				require.NotEqual(t, describeTree(t, want), describeTree(t, got))
+			}
+		})
+	}
+}
+
+// An extraction with parents has copied the attributes of the directories it
+// made, as it makes them, and collects none; one with none collects each one
+// it made, in the order it made them, a directory's parent before it, with
+// the attributes it had right after, and whether the layer then created an
+// entry in it.
+func TestLayerApplyCollectsImplicitDirs(t *testing.T) {
+	ctx := context.Background()
+	layer := tarOf(t,
+		tarDir("headed", 0750),
+		tarFile("headed/file", "file", 0644),
+		tarFile("a/b/c/file", "file", 0644),
+		tarFile("later/file", "file", 0644),
+		tarDir("later", 0700),
+		tarFile("r/f", "f", 0644),
+		tarEntry{hdr: tar.Header{Typeflag: tar.TypeReg, Name: ".wh.r"}},
+		tarFile("r/g", "g", 0644),
+		tarEntry{hdr: tar.Header{Typeflag: tar.TypeReg, Name: "o/.wh..wh..opq"}},
+		tarEntry{hdr: tar.Header{Typeflag: tar.TypeReg, Name: "w/.wh.gone"}},
+	)
+	dir := os.ModeDir | 0755
+	t.Run("no parents", func(t *testing.T) {
+		implicit := &implicitDirs{}
+		require.NoError(t, applyLayerTar(ctx, layerTarget{root: t.TempDir(), implicit: implicit}, bytes.NewReader(layer)))
+		require.Equal(t, []implicitDir{
+			{path: "/a", mode: dir, entries: true},
+			{path: "/a/b", mode: dir, entries: true},
+			{path: "/a/b/c", mode: dir, entries: true},
+			{path: "/later", mode: dir, entries: true},
+			// Made twice: the whiteout removed the first.
+			{path: "/r", mode: dir, entries: true},
+			{path: "/r", mode: dir, entries: true},
+			// The opaque marker is no entry, and a whiteout is.
+			{path: "/o", mode: dir},
+			{path: "/w", mode: dir, entries: true},
+		}, implicit.dirs)
+	})
+	t.Run("parents", func(t *testing.T) {
+		implicit := &implicitDirs{}
+		require.NoError(t, applyLayerTar(ctx, layerTarget{root: t.TempDir(), parents: []string{t.TempDir()}, implicit: implicit}, bytes.NewReader(layer)))
+		require.Empty(t, implicit.dirs)
+	})
+	t.Run("not collecting", func(t *testing.T) {
+		require.NoError(t, applyLayerTar(ctx, layerTarget{root: t.TempDir()}, bytes.NewReader(layer)))
+	})
 }

@@ -68,6 +68,7 @@
     "node": ">=20.0"
   },
   "resolutions": {
+    "markdownlint-cli/js-yaml": "4.3.2",
     "**/webpack-dev-server/**/path-to-regexp": "^0.1.12"
   }
 }

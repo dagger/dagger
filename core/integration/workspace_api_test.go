@@ -225,6 +225,30 @@ func (WorkspaceAPISuite) TestWorkspaceFindUp(ctx context.Context, t *testctx.T) 
 	})
 }
 
+// TestWorkspaceCopyFindUp verifies that Workspace.findUp on a copy of a host
+// workspace sees what the copy added and removed.
+func (WorkspaceAPISuite) TestWorkspaceCopyFindUp(ctx context.Context, t *testctx.T) {
+	workdir := t.TempDir()
+	initGitRepo(ctx, t, workdir)
+	require.NoError(t, os.MkdirAll(filepath.Join(workdir, "sub", "deep"), 0o755))
+	for _, file := range []string{"marker.txt", "sub/marker.txt", "sub/deep/keep.txt"} {
+		require.NoError(t, os.WriteFile(filepath.Join(workdir, file), []byte(file), 0o600))
+	}
+	c := connect(ctx, t, dagger.WithWorkdir(workdir))
+	ws := core.NewQuery(c).CurrentWorkspace()
+
+	find := func(ws *core.Workspace) string {
+		found, err := ws.FindUp(ctx, "marker.txt", core.WorkspaceFindUpOpts{From: "sub/deep"})
+		require.NoError(t, err)
+		return found
+	}
+	require.Equal(t, "/sub/marker.txt", find(ws))
+	require.Equal(t, "/sub/marker.txt", find(ws.WithNewFile("other.txt", "other")))
+	require.Equal(t, "/sub/deep/marker.txt", find(ws.WithNewFile("sub/deep/marker.txt", "new")))
+	require.Equal(t, "/marker.txt", find(ws.WithoutFile("sub/marker.txt")))
+	require.Equal(t, "/marker.txt", find(ws.WithoutDirectory("sub").WithNewFile("sub/deep/keep.txt", "keep")))
+}
+
 // TestWorkspaceGlob verifies that Workspace.glob matches files and
 // directories on the host filesystem without syncing them into the engine.
 func (WorkspaceAPISuite) TestWorkspaceGlob(ctx context.Context, t *testctx.T) {

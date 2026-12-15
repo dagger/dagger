@@ -1,0 +1,132 @@
+"""
+The Python client payload: the files that the engine image ships for Python.
+"""
+type PythonClientPayload {
+  """
+  The repository that holds the Python client library, in sdk/python.
+  """
+  let ws: Workspace!
+
+  """
+  The client payload for a platform.
+
+  It holds the files of the Python client library that a module needs, and
+  in dist the uv binaries and codegen.
+  """
+  payload(
+    """
+    Platform of the uv binaries. Default: the engine's platform.
+    """
+    platform: Platform = null,
+  ): Directory! {
+    source
+      # bundle the uv binaries
+      .withDirectory("dist", uv(platform).rootfs, include: ["uv*"])
+      .withFile("dist/codegen", codegen(""))
+  }
+
+  """
+  Fails if two separate builds of codegen differ.
+
+  codegen is the only file of the client payload that a build step makes.
+  The other files are copies from the repository and from the uv image.
+  """
+  reproducible: Void {
+    if (codegen("1").digest != codegen("2").digest) {
+      raise "two builds of the Python client payload differ: dist/codegen"
+    }
+    null
+  }
+
+  """
+  The codegen script and its dependencies in a single executable. A run
+  value other than "" goes into the build's environment, so builds with
+  different values run apart in one engine.
+  """
+  let codegen(run: String!): File! {
+    let base = ws.directory("/sdk/python/runtime/images/base").dockerBuild(target: "base")
+    let runBase = if (run == "") { base } else { base.withEnvVariable("CLIENT_PAYLOAD_BUILD_RUN", run) }
+    runBase
+      .withDirectory("/usr/local/bin", uv(null).rootfs, include: ["uv*"])
+      # mount the whole uv workspace so the export honors uv.lock instead of
+      # resolving the latest versions of codegen's dependencies
+      .withMountedDirectory("/src", source)
+      .withWorkdir("/src")
+      .withEnvVariable("UV_NATIVE_TLS", "true")
+      .withExec([
+        "uv", "export",
+        "--frozen",
+        "--no-hashes",
+        "--no-editable",
+        "--package", "codegen",
+        "-o", "/requirements.txt",
+      ])
+      .withExec([
+        "uvx", "shiv==1.0.8", # this version doesn't need to be constantly updated
+        "--reproducible",
+        "--compressed",
+        "-e", "codegen.cli:main",
+        "-o", "/codegen",
+        "-r", "/requirements.txt",
+      ])
+      # shiv adds its bootstrap module's files in the order their directory
+      # lists them, which differs from one build to the next, so the same
+      # files made different bytes. Its members go in name order, each with
+      # the contents and date shiv gave it, after the launcher line.
+      .withExec(["python3", "-c", sortZipMembers, "/codegen"])
+      .file("/codegen")
+  }
+
+  """
+  A Python program that rewrites the zip application at its first argument
+  with its members in name order. It keeps what comes before the archive
+  (the launcher line), each member's contents and date, and the file's mode.
+  """
+  let sortZipMembers: String! = '''py
+    import os, sys, zipfile
+    path = sys.argv[1]
+    with open(path, "rb") as f:
+        data = f.read()
+    with zipfile.ZipFile(path) as src, open(path + ".sorted", "wb") as out:
+        out.write(data[:data.index(b"PK\x03\x04")])
+        with zipfile.ZipFile(out, "w") as dst:
+            for info in sorted(src.infolist(), key=lambda i: i.filename):
+                dst.writestr(info, src.read(info))
+    os.chmod(path + ".sorted", os.stat(path).st_mode)
+    os.replace(path + ".sorted", path)
+    '''
+
+  """
+  The uv image of sdk/python for a platform, which holds the uv
+  binaries in its root directory. With no platform, it is the image for
+  the engine's platform.
+  """
+  let uv(platform: Platform): Container! {
+    ws.directory("/sdk/python/runtime/images/uv").dockerBuild(platform: platform ?? defaultPlatform, target: "uv")
+  }
+
+  """
+  The files of sdk/python that the client payload ships. They are also
+  the uv workspace that codegen is built from.
+  """
+  let source: Directory! {
+    ws.directory(
+      "/sdk/python",
+      include: [
+        "pyproject.toml",
+        "uv.lock",
+        "src/**/*.py",
+        "src/**/*.typed",
+        "codegen/",
+        "runtime/",
+        "LICENSE",
+        "README.md",
+      ],
+      # These components are not needed in modules
+      exclude: [
+        "src/dagger/_engine/",
+        "src/dagger/provisioning/",
+      ],
+    )
+  }
+}

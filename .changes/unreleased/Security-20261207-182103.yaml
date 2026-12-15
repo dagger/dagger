@@ -1,0 +1,6 @@
+kind: Security
+body: Update golang.org/x/image to v0.41.0 to address CVE-2026-46599.
+time: 2026-12-07T18:21:03.745Z
+custom:
+    Author: matipan
+    PR: "15390"

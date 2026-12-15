@@ -1,0 +1,96 @@
+"""
+The sshfs of the engine image, built from a release of its source.
+"""
+type Sshfs {
+  """
+  sshfs release to build.
+  """
+  version: String! = "3.7.6"
+
+  """
+  Checksum of the release's tarball, sshfs-<version>.tar.xz. It must start
+  with "sha256:".
+  """
+  checksum: String! = "sha256:6a1bcb31450a077e9cb1b7ff158c71de34db697c3c0da6cb362502131e495893"
+
+  """
+  The sshfs binary, built from the release's tarball with meson in a Wolfi
+  container of the platform's architecture.
+
+  It loads Wolfi's libraries when it runs: it needs Wolfi's fuse3 and glib
+  packages. The build's packages are the current ones of Wolfi, not pinned
+  by version, so the bytes can change when Wolfi updates a package. When
+  the platform's architecture is not the engine's, the build runs under
+  emulation.
+  """
+  binary(
+    """
+    Platform the binary runs on. Default: the engine's platform. The OS
+    must be linux, and the architecture amd64 or arm64.
+    """
+    platform: Platform = null,
+  ): File! {
+    if (!checksum.hasPrefix("sha256:")) {
+      raise "checksum must start with sha256: but is \"" + checksum + "\""
+    }
+    let binaryPlatform = platform ?? defaultPlatform
+    if (osOf(binaryPlatform) != "linux") {
+      raise "sshfs is built for linux only, not for " + osOf(binaryPlatform)
+    }
+    let arch = archOf(binaryPlatform)
+    if (arch != "amd64" and arch != "arm64") {
+      raise "cannot build sshfs for " + arch + ": Wolfi has packages for amd64 and arm64 only"
+    }
+    wolfi.container(
+      packages: ["build-base", "ca-certificates-bundle", "coreutils", "fuse3-dev", "glib-dev", "meson"],
+      arch: arch,
+    )
+      .withMountedDirectory("/src", source)
+      .withWorkdir("/src")
+      .withExec(["meson", "setup", "build", "--buildtype=release"])
+      .withExec(["meson", "compile", "-C", "build"])
+      .file("/src/build/sshfs")
+  }
+
+  """
+  The source tree of the release, from its tarball on github.com.
+
+  The download is an exec, not http(): http() asks the server again in
+  every session, and GitHub limits how often a client may ask. An exec's
+  result stays cached, so an engine that has it does not contact GitHub.
+  """
+  let source: Directory! {
+    container
+      .from("alpine:3.22.1")
+      .withExec([
+        "sh", "-ec", '''sh
+          wget -q -O /src.tar "$1"
+          echo "${2#sha256:}  /src.tar" | sha256sum -c -
+          mkdir /src
+          tar xf /src.tar --strip-components=1 -C /src
+          ''',
+        "sh",
+        "https://github.com/libfuse/sshfs/releases/download/sshfs-" + version + "/sshfs-" + version + ".tar.xz",
+        checksum,
+      ])
+      .directory("/src")
+  }
+
+  """
+  The OS of a platform, for example "linux" for "linux/arm64/v8".
+  """
+  let osOf(platform: String!): String! {
+    platform.split("/")[0]!
+  }
+
+  """
+  The architecture of a platform, for example "arm64" for "linux/arm64/v8".
+  """
+  let archOf(platform: String!): String! {
+    let parts = platform.split("/")
+    if (parts.length < 2) {
+      raise "no architecture in platform " + platform
+    }
+    parts[1]!
+  }
+}

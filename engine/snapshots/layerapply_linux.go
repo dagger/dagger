@@ -66,6 +66,10 @@ type layerTarget struct {
 	root    string
 	parents []string
 	overlay bool
+	// implicit, when set, collects the directories the extraction makes for
+	// entries the layer has no header for, when it has no parents to copy
+	// their attributes from.
+	implicit *implicitDirs
 }
 
 // layerApplyTarget follows containerd's core/diff/apply: an overlay mount is
@@ -138,6 +142,7 @@ func (a *layerApplier) Apply(ctx context.Context, desc ocispecs.Descriptor, moun
 	if !ok {
 		return a.fallback.Apply(ctx, desc, mounts, opts...)
 	}
+	target.implicit = implicitDirsFrom(ctx)
 	var config diff.ApplyConfig
 	for _, o := range opts {
 		if err := o(ctx, desc, &config); err != nil {
@@ -403,6 +408,10 @@ type layerExtraction struct {
 	fresh bool
 	made  map[string]struct{}
 
+	// implicit records the directories made for entries with no header, when
+	// the extraction collects them: nil when it doesn't.
+	implicit *implicitRecorder
+
 	writers *layerFileWriters
 }
 
@@ -419,6 +428,7 @@ func applyLayerTar(ctx context.Context, t layerTarget, r io.Reader) (rerr error)
 		made:     map[string]struct{}{},
 		writers:  startLayerFileWriters(ctx),
 	}
+	x.implicit = newImplicitRecorder(t, x.root)
 	x.fresh = len(t.parents) == 0 && emptyDir(x.root)
 	defer func() {
 		if err := x.writers.stop(); rerr == nil {
@@ -512,6 +522,7 @@ func applyLayerTar(ctx context.Context, t layerTarget, r io.Reader) (rerr error)
 		if err := x.create(path, hdr, tr); err != nil {
 			return err
 		}
+		x.implicit.created(ppath, hdr.Typeflag)
 		x.made[path] = struct{}{}
 
 		// Directory mtimes must be handled at the end to avoid further
@@ -534,6 +545,7 @@ func applyLayerTar(ctx context.Context, t layerTarget, r io.Reader) (rerr error)
 			return err
 		}
 	}
+	x.implicit.finish(t.implicit)
 	return nil
 }
 
@@ -640,6 +652,9 @@ func (x *layerExtraction) convertWhiteout(hdr *tar.Header, path string) (bool, e
 	if err := x.removing(); err != nil {
 		return false, err
 	}
+	if x.implicit != nil && base != whiteoutOpaqueDir {
+		x.implicit.entryIn(filepath.Dir(path))
+	}
 	if x.overlay {
 		return archive.OverlayConvertWhiteout(hdr, path)
 	}
@@ -729,6 +744,9 @@ func (x *layerExtraction) makeParent(path string) error {
 		return err
 	}
 	x.made[path] = struct{}{}
+	if err := x.implicit.madeFor(path); err != nil {
+		return err
+	}
 
 	for _, p := range x.parents {
 		ppath, err := layerRootPath(p, path[len(x.root):])
@@ -754,6 +772,70 @@ func (x *layerExtraction) makeParent(path string) error {
 	log.G(x.ctx).Debugf("parent directory %q not found: default permissions(0755) used", path)
 
 	return nil
+}
+
+// implicitRecorder records, for one extraction, each directory makeParent made
+// for entries the layer has no header for, while there were no parents to copy
+// their attributes from. A nil recorder records nothing.
+type implicitRecorder struct {
+	root string
+	dirs []implicitDir
+	// latest is the index in dirs of the last time the extraction made the
+	// directory at a path.
+	latest map[string]int
+}
+
+// newImplicitRecorder returns the recorder of an extraction of t, whose root
+// is cleaned, or nil when t has parents to take attributes from or no
+// collector to hand the directories to.
+func newImplicitRecorder(t layerTarget, root string) *implicitRecorder {
+	if t.implicit == nil || len(t.parents) > 0 {
+		return nil
+	}
+	return &implicitRecorder{root: root, latest: map[string]int{}}
+}
+
+// madeFor records the directory at path, which makeParent has just made. It
+// is an entry made in its own directory.
+func (r *implicitRecorder) madeFor(path string) error {
+	if r == nil {
+		return nil
+	}
+	fi, err := os.Lstat(path)
+	if err != nil {
+		return err
+	}
+	st := fi.Sys().(*syscall.Stat_t)
+	r.entryIn(filepath.Dir(path))
+	r.latest[path] = len(r.dirs)
+	r.dirs = append(r.dirs, implicitDir{path: path[len(r.root):], uid: st.Uid, gid: st.Gid, mode: fi.Mode()})
+	return nil
+}
+
+// created records that the layer created an entry of type typeflag in the
+// directory dir, which sets the directory's mtime. A PAX global header
+// creates nothing.
+func (r *implicitRecorder) created(dir string, typeflag byte) {
+	if r == nil || typeflag == tar.TypeXGlobalHeader {
+		return
+	}
+	r.entryIn(dir)
+}
+
+// entryIn records that the layer created an entry in the directory dir, or
+// removed one: either sets the directory's mtime.
+func (r *implicitRecorder) entryIn(dir string) {
+	if i, ok := r.latest[dir]; ok {
+		r.dirs[i].entries = true
+	}
+}
+
+// finish hands the recorded directories to the collector c of the extracted
+// layer, once the extraction has succeeded.
+func (r *implicitRecorder) finish(c *implicitDirs) {
+	if r != nil {
+		c.dirs = r.dirs
+	}
 }
 
 // create is containerd's createTarFile, with a regular file of at most
@@ -954,6 +1036,136 @@ func writeLayerFile(ctx context.Context, path string, mode os.FileMode, reader i
 		err = err1
 	}
 	return err
+}
+
+// appliedApartMatches reports whether a layer applied apart, whose extraction
+// made dirs for entries it has no header for, is the tree its extraction makes
+// when it is applied onto parent, as a pull does, in the owner, group and mode
+// of those directories, their extended attributes and the mtime a pull fixes.
+// A caller that gets false, or an error, applies the layer onto parent instead.
+//
+// Applied onto parent, makeParent gives a directory it makes the owner, mode,
+// times and extended attributes of the first directory below that has its
+// path, and the kernel hands what is made under a directory some of its
+// attributes (the group and set-group-ID bit of a setgid directory, the ACLs
+// of one with a default ACL) at the time. Applied apart, there was nothing
+// below. So each directory the extraction made passes only if what the apply
+// onto parent gives it is what it already has:
+//
+//   - No directory below has its path, or the first that has it is no
+//     directory: the apply onto parent leaves the directory as mkdir made it.
+//     Its own directory is the same in both trees, because it is either a
+//     header of the layer or another of dirs that passed.
+//   - A directory below has it: the owner, group and mode of the one below
+//     are those the directory has, it has no extended attributes other than
+//     trusted ones, and the layer created an entry in the directory, which
+//     sets its mtime in both applies, as the apply onto parent would set that
+//     of the one below it copied.
+//
+// The directories of parent come from its mount spec, which no mount is made
+// for.
+func (cm *snapshotManager) appliedApartMatches(ctx context.Context, parent ImmutableRef, dirs []implicitDir) (bool, error) {
+	view, err := parent.Mount(ctx, true)
+	if err != nil {
+		return false, err
+	}
+	viewMounts, release, err := view.Mount()
+	if err != nil {
+		return false, err
+	}
+	lowers, ok := parentLowerDirs(viewMounts)
+	if release != nil {
+		if err := release(); err != nil {
+			return false, fmt.Errorf("release the view of the layer's parent: %w", err)
+		}
+	}
+	if !ok {
+		return false, fmt.Errorf("the directories of the layer's parent are unknown: mounts %+v", viewMounts)
+	}
+	return sameAsInOrder(lowers, dirs)
+}
+
+// sameAsInOrder is appliedApartMatches over the lower directories lowers,
+// topmost first.
+func sameAsInOrder(lowers []string, dirs []implicitDir) (bool, error) {
+	for _, d := range dirs {
+		lpath, below, err := firstLowerDir(lowers, d.path)
+		if err != nil {
+			return false, err
+		}
+		if below == nil {
+			continue
+		}
+		st := below.Sys().(*syscall.Stat_t)
+		if st.Uid != d.uid || st.Gid != d.gid || below.Mode() != d.mode || !d.entries {
+			return false, nil
+		}
+		if xattrs, err := hasXattrs(lpath); err != nil || xattrs {
+			return false, err
+		}
+	}
+	return true, nil
+}
+
+// firstLowerDir is makeParent's lookup of path in the lower directories
+// lowers, topmost first: the first that has it, which is the answer when it is
+// a directory (its path in that lower and its info), and nothing when it is
+// not, which makeParent takes as a replaced path, or when none has it.
+func firstLowerDir(lowers []string, path string) (string, os.FileInfo, error) {
+	for _, lower := range lowers {
+		lpath, err := layerRootPath(lower, path)
+		if err != nil {
+			return "", nil, err
+		}
+		fi, err := layerLstat(lpath)
+		if err == nil {
+			if !fi.IsDir() {
+				return "", nil, nil
+			}
+			return lpath, fi, nil
+		} else if !os.IsNotExist(err) {
+			return "", nil, err
+		}
+	}
+	return "", nil, nil
+}
+
+// hasXattrs reports whether the directory at path has an extended attribute
+// that is not a trusted one, which copyUpXAttrs doesn't copy either.
+func hasXattrs(path string) (bool, error) {
+	names, err := sysx.LListxattr(path)
+	if err != nil {
+		if err == unix.ENOTSUP || err == sysx.ENODATA {
+			return false, nil
+		}
+		return false, fmt.Errorf("failed to list xattrs on %s: %w", path, err)
+	}
+	for _, name := range names {
+		if !strings.HasPrefix(name, "trusted.") {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+// parentLowerDirs returns the directories of a snapshot's view, topmost
+// first: one bind mount's source, or an overlay mount's lower directories, as
+// the extraction of a layer onto the snapshot has them as its parents.
+func parentLowerDirs(mounts []mount.Mount) ([]string, bool) {
+	if len(mounts) != 1 {
+		return nil, false
+	}
+	switch mounts[0].Type {
+	case "bind":
+		return []string{mounts[0].Source}, mounts[0].Source != ""
+	case "overlay":
+		for _, o := range mounts[0].Options {
+			if lower, ok := strings.CutPrefix(o, "lowerdir="); ok {
+				return strings.Split(lower, ":"), true
+			}
+		}
+	}
+	return nil, false
 }
 
 // The rest is containerd v2.2.5's pkg/archive (Apache License 2.0), which

@@ -89,12 +89,12 @@ func legacyIDObjectView(class dagql.ObjectType) dagql.ViewFilter {
 	if !ok || viewFiltered.ViewFilter() == nil {
 		return legacyIDView
 	}
-	return legacyIDAndView{legacyIDView, viewFiltered.ViewFilter()}
+	return intersectViews{legacyIDView, viewFiltered.ViewFilter()}
 }
 
-type legacyIDAndView []dagql.ViewFilter
+type intersectViews []dagql.ViewFilter
 
-func (filters legacyIDAndView) Contains(view call.View) bool {
+func (filters intersectViews) Contains(view call.View) bool {
 	for _, filter := range filters {
 		if filter != nil && !filter.Contains(view) {
 			return false

@@ -125,6 +125,28 @@ class ModernCaptureTest(unittest.TestCase):
             ],
         }
 
+    def test_public_items_preserve_routed_keys(self):
+        routes = ['before', 'after']
+        schema = metadata([
+            {'moduleName': 'app', 'uri': f'dag+check://app/{route}/health-check',
+             'dimensions': ['module', 'name', 'AppItems']} for route in routes
+        ], {'App': [field(route, 'AppItems') for route in routes],
+            'AppItem': [field('healthCheck', 'Check')]},
+            [{'identifier': 'AppItems', 'kind': 'COLLECTION', 'name': 'app-item',
+              'itemType': 'AppItem'}])
+        schema['types'] = [{'name': 'Check'}]
+        items = [{'moduleName': 'app', 'uri': 'dag+check://?app-item=before.x.y',
+                  'path': ['app', 'before', 'health-check'],
+                  'dimensionKeys': [{'dimension': 'AppItems', 'key': 'before.x.y'}]}]
+        schema['pathDefinitions'].append({'moduleName': 'broken', 'uri': 'dag+check://broken/load',
+                                          'dimensions': ['module', 'name'], 'loadError': 'invalid module'})
+        first, second, broken = capture_entries(schema, items)
+        self.assertEqual(['load'], broken['LocalPath'])
+        self.assertEqual(['healthCheck'], first['LocalPath'])
+        self.assertEqual(['before'], first['Collections'][0]['Fields'])
+        self.assertEqual(['x.y'], first['Items'][0]['Keys'])
+        self.assertEqual([], second['Items'])
+
     def test_type_ids_use_exact_projection_and_raw_keys(self):
         metadata = self.schema()
         before = copy.deepcopy(metadata)

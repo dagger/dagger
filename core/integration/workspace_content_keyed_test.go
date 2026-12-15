@@ -119,6 +119,102 @@ func (WorkspaceSuite) TestFilteredReadsAreContentKeyed(ctx context.Context, t *t
 	}
 }
 
+// TestFilteredReadsOfEditedWorkspace asserts that a filtered read of an edited
+// workspace holds what the same read of the edited tree does, whichever tree
+// the engine makes it from: a read that selects nothing the edits touch is made
+// from the unedited one.
+func (WorkspaceSuite) TestFilteredReadsOfEditedWorkspace(ctx context.Context, t *testctx.T) {
+	c := connect(ctx, t)
+	nonce := rand.Text()
+	src := core.NewQuery(c).Directory().
+		WithNewFile("app/main.txt", nonce).
+		WithNewFile("app/other.txt", "other").
+		WithNewFile("docs/guide.md", "guide").
+		WithNewFile("docs/old/page.md", "page").
+		WithNewFile(".gitignore", "*.log\n")
+
+	gitDaemon, repoURL := gitService(ctx, t, c, src)
+	head := core.NewQuery(c).Git(repoURL, core.GitOpts{ExperimentalServiceHost: gitDaemon}).Head()
+
+	type edit struct {
+		name string
+		// ws edits the workspace and tree its files, in the same way.
+		ws   func(*core.Workspace, *core.Directory) *core.Workspace
+		tree func(*core.Directory) *core.Directory
+	}
+	changing := func(name string, tree func(*core.Directory) *core.Directory) edit {
+		return edit{name, func(ws *core.Workspace, base *core.Directory) *core.Workspace {
+			return ws.WithChanges(tree(base).Changes(base))
+		}, tree}
+	}
+	edits := []edit{
+		changing("modified file", func(d *core.Directory) *core.Directory {
+			return d.WithNewFile("app/main.txt", "changed")
+		}),
+		changing("removed directory", func(d *core.Directory) *core.Directory {
+			return d.WithoutDirectory("docs/old")
+		}),
+		changing("added files", func(d *core.Directory) *core.Directory {
+			return d.WithNewFile("added/new.txt", "new").WithNewFile("app/debug.log", "log").WithNewDirectory("added/empty")
+		}),
+		changing("file to symlink", func(d *core.Directory) *core.Directory {
+			return d.WithoutFile("app/other.txt").WithSymlink("main.txt", "app/other.txt")
+		}),
+		changing("gitignore", func(d *core.Directory) *core.Directory {
+			return d.WithNewFile(".gitignore", "*.md\n")
+		}),
+		// A change Git does not see, which a copy of the file carries.
+		{
+			"permissions",
+			func(ws *core.Workspace, _ *core.Directory) *core.Workspace {
+				return ws.WithNewFile("app/main.txt", nonce, core.WorkspaceWithNewFileOpts{Permissions: 0o600})
+			},
+			func(d *core.Directory) *core.Directory {
+				return d.WithNewFile("app/main.txt", nonce, core.DirectoryWithNewFileOpts{Permissions: 0o600})
+			},
+		},
+	}
+	filters := []core.WorkspaceDirectoryOpts{
+		{Include: []string{"app/main.txt"}},
+		{Include: []string{"app/other.txt"}},
+		{Include: []string{"app"}},
+		{Include: []string{"app/**", "!app/main.txt"}},
+		{Include: []string{"**/*.txt"}},
+		{Include: []string{"docs/**"}},
+		{Include: []string{"added/**"}},
+		{Exclude: []string{"app"}},
+		{Exclude: []string{"*", "!docs"}},
+		{Exclude: []string{"app/main.txt", "added"}},
+		{Include: []string{"app/**", "docs/**"}, Gitignore: true},
+		{Gitignore: true},
+	}
+
+	for _, backend := range []struct {
+		name string
+		tree *core.Directory
+		ws   *core.Workspace
+	}{
+		{"directory", src, src.AsWorkspace()},
+		{"git", head.Tree(core.GitRefTreeOpts{DiscardGitDir: true}), head.AsWorkspace()},
+	} {
+		t.Run(backend.name, func(ctx context.Context, t *testctx.T) {
+			for _, edit := range edits {
+				t.Run(edit.name, func(ctx context.Context, t *testctx.T) {
+					edited := edit.ws(backend.ws, backend.tree)
+					plain := edit.tree(backend.tree).AsWorkspace()
+					for _, filter := range filters {
+						want, err := plain.Directory("/", filter).Digest(ctx)
+						require.NoError(t, err)
+						got, err := edited.Directory("/", filter).Digest(ctx)
+						require.NoError(t, err)
+						require.Equal(t, want, got, "include %v exclude %v gitignore %v", filter.Include, filter.Exclude, filter.Gitignore)
+					}
+				})
+			}
+		})
+	}
+}
+
 // uncachedDirectoryToken mounts dir into an exec whose output is random, so two
 // calls return the same token only when the second was a cache hit.
 func uncachedDirectoryToken(ctx context.Context, t *testctx.T, c *dagger.Client, dir *core.Directory) string {

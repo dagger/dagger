@@ -80,10 +80,9 @@ func TestArtifactViewKeepsDistinctCollectionStates(t *testing.T) {
 			var forwardKey string
 			for _, reverse := range []bool{false, true} {
 				values := []struct {
-					name     string
-					value    dagql.ObjectResult[*ModuleObject]
-					receiver *Artifact
-					want     []string
+					name  string
+					value dagql.ObjectResult[*ModuleObject]
+					want  []string
 				}{
 					{name: "unit", value: makeValue(tc.name+"-unit", tc.unit, tc.unitState), want: tc.wantUnit},
 					{name: "integration", value: makeValue(tc.name+"-integration", tc.integration, tc.otherState), want: tc.wantOther},
@@ -92,16 +91,14 @@ func TestArtifactViewKeepsDistinctCollectionStates(t *testing.T) {
 					slices.Reverse(values)
 				}
 				discovery := &artifactViewDiscovery{
-					rules:     []artifactViewRule{{Dimension: "Items", Type: "Items", Keys: tc.selected, UniqueType: true}},
-					originals: map[string]artifactCollectionSnapshot{},
+					rules: []artifactViewRule{{Dimension: "Items", Type: "Items", Keys: tc.selected, UniqueType: true}},
 				}
 				for i := range values {
 					value := &values[i]
-					value.receiver = &Artifact{ModuleName: "app", Node: &ModTreeNode{Name: value.name, Parent: &ModTreeNode{Name: "app"}}}
 					node := &ModTreeNode{CollectionDimension: &ArtifactDimension{Identifier: "Items", CollectionType: "Items"}, CollectionRoute: []string{value.name}}
 					keys, err := value.value.Self().collectionKeys(ctx)
 					require.NoError(t, err)
-					require.NoError(t, discovery.record(ctx, value.receiver, value.value, node, keys))
+					require.NoError(t, discovery.record(ctx, value.value, node, keys))
 				}
 				view, err := discovery.buildView(ctx, nil)
 				require.NoError(t, err)
@@ -148,7 +145,6 @@ func TestArtifactViewKeepsDistinctCollectionStates(t *testing.T) {
 							got = append(got, key.text)
 						}
 						require.Equal(t, value.want, got, "route=%s replay=%v reverse=%v", value.name, replay, reverse)
-						require.NoError(t, discovery.validate(value.receiver, keys))
 					}
 				}
 			}

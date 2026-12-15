@@ -1496,6 +1496,7 @@ func (GitSuite) TestAuthProviders(ctx context.Context, t *testctx.T) {
 	// })
 
 	t.Run("authentication error", func(ctx context.Context, t *testctx.T) {
+		skipBitbucketWorkspaceDeactivated(t, "https://bitbucket.org/dagger-modules/private-modules-test.git")
 		_, err := core.NewQuery(c).Git("https://bitbucket.org/dagger-modules/private-modules-test.git").
 			Branch("main").
 			Tree().
@@ -2928,6 +2929,7 @@ func (GitSuite) TestIsRemotePublic(ctx context.Context, t *testctx.T) {
 
 	for _, v := range vc {
 		t.Run(v.name, func(ctx context.Context, t *testctx.T) {
+			skipBitbucketWorkspaceDeactivated(t, v.expectedBaseHTMLURL)
 			remoteURL := v.expectedBaseHTMLURL
 			if !strings.Contains(remoteURL, "://") {
 				remoteURL = "https://" + remoteURL

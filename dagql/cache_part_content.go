@@ -215,8 +215,11 @@ type partContentProvider struct {
 	// requests, when set, bounds the requests in flight across the blobs
 	// read through the provider: a prefetch job's streams.
 	requests *semaphore.Weighted
-	// claimed, when set, is told when a blob read through the provider starts
-	// its last request: nothing more of it is to be requested.
+	// claimed, when set, is told when a blob read through the provider has made
+	// its last request: nothing more of it is to be requested. A read on one
+	// stream tells as it starts the request, and a read on parallel ranges when
+	// the last range has its response, so that a job's blobs don't all start,
+	// and take streams, before the requests of the ones ahead of them can run.
 	claimed func(digest.Digest)
 	// packs maps the layers stored in packs to their packs.
 	packs map[digest.Digest]digest.Digest

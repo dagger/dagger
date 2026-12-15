@@ -11,6 +11,7 @@ package core
 
 import (
 	"context"
+	"encoding/base64"
 	"os"
 	"path/filepath"
 	"strings"
@@ -21,6 +22,7 @@ import (
 	"github.com/dagger/dagger/internal/testutil"
 	"github.com/dagger/testctx"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/crypto/ssh"
 )
 
 func (ModuleSuite) TestCurrentModuleAPI(ctx context.Context, t *testctx.T) {
@@ -163,6 +165,11 @@ const currentModuleGitRefProbe = `type Probe {
   }
 
   @cache(policy: FunctionCachePolicy.NEVER)
+  pub commit: String {
+    currentModule.gitRef.commitSha
+  }
+
+  @cache(policy: FunctionCachePolicy.NEVER)
   pub git: String! {
     let ref = currentModule.gitRef
     if (ref == null) {
@@ -220,6 +227,50 @@ func (ModuleSuite) TestCurrentModuleGitRef(ctx context.Context, t *testctx.T) {
 			Stdout(ctx)
 		require.NoError(t, err)
 		require.Equal(t, pinned+" head="+pinned+" modified= added= removed= dirty=v0", out)
+	})
+
+	// A private remote named without a scheme, as github.com/org/repo usually
+	// is: loading the module tries HTTPS, then SSH, with the CLI's
+	// credentials. The module's own client has none, and its commit needs none.
+	t.Run("private git without a scheme", func(ctx context.Context, t *testctx.T) {
+		c := connect(ctx, t)
+		sockPath, cleanup := setupPrivateRepoSSHAgent(t)
+		t.Cleanup(cleanup)
+		decodedKey, err := base64.StdEncoding.DecodeString(base64EncodedPrivateKey)
+		require.NoError(t, err)
+		signer, err := ssh.ParsePrivateKey(decodedKey)
+		require.NoError(t, err)
+
+		repo, pinned := committedRepo(ctx, t, c, "")
+		// SSH on its default port: a ref without a scheme names no port. HTTPS
+		// to the same address is refused, so loading falls back to SSH.
+		sshSvc := core.NewQuery(c).Container().
+			From(alpineImage).
+			WithExec([]string{"apk", "add", "git", "openssh"}).
+			WithExec([]string{"ssh-keygen", "-t", "ed25519", "-f", "/etc/ssh/host_key", "-N", ""}).
+			// A locked account ("!") cannot log in over SSH, even with a key.
+			WithExec([]string{"sh", "-c", "adduser -D git && sed -i 's/^git:!/git:*/' /etc/shadow"}).
+			WithNewFile("/home/git/.ssh/authorized_keys", string(ssh.MarshalAuthorizedKey(signer.PublicKey()))).
+			WithDirectory("/dagger/repo.git", repo).
+			WithExec([]string{"sh", "-c", `set -e
+chown -R git:git /home/git /dagger
+chmod 700 /home/git/.ssh
+chmod 600 /home/git/.ssh/authorized_keys`}).
+			WithExposedPort(22).
+			WithDefaultArgs([]string{"/usr/sbin/sshd", "-D", "-e", "-h", "/etc/ssh/host_key"}).
+			AsService()
+		// The host CLI's engine reaches the service by address, not by its
+		// session-scoped name. The .git suffix marks the repository root, as a
+		// known host's path layout does for github.com/org/repo.
+		modRef := startedServiceIP(ctx, t, c, sshSvc) + "/dagger/repo.git/m@" + pinned
+
+		cmd := hostDaggerCommandRaw(ctx, t, t.TempDir(), "--silent", "call", "-m", modRef, "commit")
+		cmd.Env = append(cmd.Env, "SSH_AUTH_SOCK="+sockPath)
+		var stderr strings.Builder
+		cmd.Stderr = &stderr
+		out, err := cmd.Output()
+		require.NoError(t, err, stderr.String())
+		require.Equal(t, pinned, strings.TrimSpace(string(out)))
 	})
 
 	t.Run("local", func(ctx context.Context, t *testctx.T) {

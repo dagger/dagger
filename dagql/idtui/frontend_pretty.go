@@ -45,6 +45,7 @@ import (
 	"github.com/dagger/dagger/dagql/idtui/multiprefixw"
 	"github.com/dagger/dagger/engine/agentcontrol"
 	"github.com/dagger/dagger/engine/slog"
+	"github.com/dagger/dagger/internal/shellarg"
 	"github.com/dagger/dagger/util/cleanups"
 	telemetry "github.com/dagger/otel-go"
 
@@ -198,13 +199,18 @@ type frontendPretty struct {
 	focusInFlight bool
 	// agentRosterState is what the strip last rendered, so the trace can push
 	// updates into it without re-rendering every frame.
-	agentRosterState []AgentRosterEntry
+	agentRosterState AgentRosterView
 	// agentRosterInputs is what agentRosterState was built from. The roster
 	// is pushed on every span and log batch, and rebuilding it per batch
 	// just to find it unchanged was most of the UI loop's time (and nearly
 	// all of its garbage) once a session held many agents; while these
 	// match, the entries cannot have changed and the rebuild is skipped.
 	agentRosterInputs agentRosterInputs
+	// agentRosterMemo is the roster model as of agentRosterMemoInputs: the
+	// strip reads it several times per render, and every roster key reads it
+	// too, so it is only rebuilt when an input changes.
+	agentRosterMemo       *agentRosterModel
+	agentRosterMemoInputs agentRosterInputs
 	// lastRosterFocus is the focused agent as of the last roster update, so a
 	// change of FOCUS can invalidate the view without the state flags -- which
 	// also feed the roster above, and change far more often -- doing so too.
@@ -411,6 +417,22 @@ type frontendPretty struct {
 	// exact component that was focused before it was presented.
 	activeForm   *activePromptForm
 	pendingForms []*promptFormRequest
+
+	// Pending approvals, oldest first. Unlike forms they are not serialized
+	// and only take focus with the row they render under: each renders under
+	// the call that requested it (see approval.go).
+	approvals    []*pendingApproval
+	approvalSeq  uint64
+	approvalsGen uint64
+	// approvalsLeftAt is the row whose approvals the user left with esc (or
+	// whose row a search landed on): they stay folded, and the row keeps its
+	// own keys, until the cursor moves to another row.
+	approvalsLeftAt dagui.SpanID
+	// progressWindow is the [start, end) range of the last rendered progress
+	// lines that is on screen, and progressTopGaps the gaps between its top
+	// trees: together they tell whether an approval's row scrolled away.
+	progressWindow  [2]int
+	progressTopGaps []int
 
 	// track whether we've already spawned the run function
 	spawned bool
@@ -725,6 +747,9 @@ type SpanTreeView struct {
 	selfLineCount   int   // lines from self content (before children)
 	childGapCounts  []int // gap line count before each child
 	childLineCounts []int // total line count from each child's RenderChild
+	// approvalLines records where each inline approval's first line sits,
+	// relative to this tree's first line.
+	approvalLines map[*pendingApproval]int
 }
 
 var _ tuist.Component = (*SpanTreeView)(nil)
@@ -811,6 +836,13 @@ func (s *SpanTreeView) Render(ctx tuist.Context) {
 		// still renders (collapsed the same way), so the rows navigation
 		// walks are the rows on screen.
 		s.renderRowExtras(ctx, r, row, visualFocused)
+
+		// A pending approval this row's call is blocked on sits right
+		// beneath it, where the user navigates to answer it.
+		if approvals := s.renderInlineApprovals(ctx, r, row, s.selfLineCount); len(approvals) > 0 {
+			s.selfLineCount += len(approvals)
+			ctx.Lines(approvals...)
+		}
 	}
 
 	// Render children (already synced by syncSpanTreeState).
@@ -1746,7 +1778,7 @@ func (fe *frontendPretty) startShell(ctx context.Context, handler ShellHandler) 
 	// output → error → queued → prompt → statusLine (with agent roster) → keymap
 	fe.promptErrLabel = NewErrorLabel()
 	fe.queuedMsgLabel = NewQueuedMessageLabel(fe.profile)
-	fe.agentRoster = NewAgentRoster(fe.profile, fe.agentRosterEntries)
+	fe.agentRoster = NewAgentRoster(fe.profile, fe.agentRosterView)
 	// The focused agent's tab takes the prompt card's shade and border, so it
 	// reads as part of the prompt addressing that agent -- only while the card
 	// itself is shaded (prompt mode), not beneath a bare shell input.
@@ -2054,7 +2086,7 @@ func (fe *frontendPretty) reportHeartbeatLine(elapsed time.Duration) string {
 		switch {
 		case running:
 			runningChecks = append(runningChecks,
-				fmt.Sprintf("%s (%s)", span.CheckName, dagui.FormatDuration(displayDuration(span, now))))
+				fmt.Sprintf("%s (%s)", surfacedArtifactLabel(span.CheckName, span), dagui.FormatDuration(displayDuration(span, now))))
 		case span.IsFailed():
 			checksDone++
 			checksFailed++
@@ -2302,6 +2334,8 @@ func (fe *frontendPretty) completePromptForm(active *activePromptForm, invokeRes
 	fe.tui.RemoveChild(active.spacer)
 	fe.tui.RemoveChild(active.trailer)
 	fe.activeForm = nil
+	// The form may have opened over an approval that has since gone away.
+	fe.repairFocus()
 	fe.syncHardwareCursor()
 
 	req := active.request
@@ -3311,6 +3345,10 @@ func (fe *frontendPretty) navigationFocused() bool {
 	if focused == fe {
 		return true
 	}
+	if v, ok := focused.(*ApprovalView); ok && !v.approval.finished {
+		// An approval holds focus only while navigating onto it.
+		return true
+	}
 	for _, tree := range fe.spanTrees {
 		if focused == tree {
 			return true
@@ -3319,7 +3357,16 @@ func (fe *frontendPretty) navigationFocused() bool {
 	return false
 }
 
+// navigationTarget is the component navigation hands keyboard focus to: the
+// approval on the cursor's row, if any -- which it arms, as focus is about to
+// land on it -- else the row.
 func (fe *frontendPretty) navigationTarget() tuist.Component {
+	if a := fe.focusableApproval(); a != nil {
+		if !a.armed {
+			fe.armApproval(a)
+		}
+		return a.view
+	}
 	if fe.FocusedSpan.IsValid() {
 		if tree := fe.spanTrees[fe.FocusedSpan]; tree != nil {
 			return tree
@@ -3739,8 +3786,27 @@ func (fe FrontendMetricExporter) Export(ctx context.Context, resourceMetrics *me
 	fe.dispatch(func() {
 		fe.db.MetricExporter().Export(ctx, metricsCopy)
 		fe.Update()
+		// The status line reads its token totals from the metrics at render
+		// time, but renders only when updated: a turn's last request reports
+		// its usage after the turn's final render.
+		if fe.statusLine != nil && hasLLMTokenMetrics(metricsCopy) {
+			fe.statusLine.Update()
+		}
 	})
 	return nil
+}
+
+// hasLLMTokenMetrics reports whether rm carries any of the metrics the status
+// line's token totals sum.
+func hasLLMTokenMetrics(rm *metricdata.ResourceMetrics) bool {
+	for _, sm := range rm.ScopeMetrics {
+		for _, m := range sm.Metrics {
+			if slices.Contains(dagui.LLMTokenMetricNames, m.Name) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // cloneResourceMetrics returns a shallow-enough copy of rm so that the
@@ -3839,6 +3905,9 @@ func (fe *frontendPretty) Background(cmd ExecCommand, raw bool) error {
 func (fe *frontendPretty) keys(out *termenv.Output) []key.Binding { //nolint:gocyclo
 	if fe.formFocused() {
 		return fe.activeForm.model.KeyBinds()
+	}
+	if binds := fe.approvalKeys(); binds != nil {
+		return binds
 	}
 	if view, ok := fe.commandView.(interface{ HideKeymap() bool }); ok && view.HideKeymap() {
 		return nil
@@ -3955,6 +4024,11 @@ func (fe *frontendPretty) keys(out *termenv.Output) []key.Binding { //nolint:goc
 		// Roster focus is shown only once there is more than one agent to
 		// switch between. A single-agent roster remains a state display.
 		bnds = append(bnds, fe.promptAgentBindings()...)
+		if len(fe.approvals) > 0 {
+			// First, so a truncated keymap still names it.
+			bnds = append([]key.Binding{key.NewBinding(key.WithKeys(approvalJumpKey),
+				key.WithHelp("alt+a", "answer approval"))}, bnds...)
+		}
 		if fe.acceptsPromptImages() {
 			bnds = append(bnds, key.NewBinding(key.WithKeys("ctrl+v"), key.WithHelp("ctrl+v", "paste image")))
 		}
@@ -4030,6 +4104,12 @@ func (fe *frontendPretty) keys(out *termenv.Output) []key.Binding { //nolint:goc
 		key.NewBinding(key.WithKeys("N"),
 			key.WithHelp("N", "prev"),
 			KeyEnabled(fe.searchQuery != "")),
+	}
+	if len(fe.approvals) > 0 {
+		// First, so a truncated keymap still says how to reach a blocked
+		// agent's approval.
+		binds = append([]key.Binding{key.NewBinding(key.WithKeys(approvalNavKey, approvalJumpKey),
+			key.WithHelp(approvalNavKey, "answer approval"))}, binds...)
 	}
 	// Roster focus uses unmodified keys because nav mode is the one place they
 	// are free, and is shown only once there is more than one agent to switch.
@@ -4221,16 +4301,7 @@ func (fe *frontendPretty) Render(ctx tuist.Context) {
 	// progress rows, so cropping it away entirely would leave a failing test's
 	// detail rendered nowhere -- suppressed in the tree by a section that never
 	// appears.
-	var chrome []string
-	if len(logsLines) > 0 {
-		chrome = append(chrome, logsLines...)
-	}
-	if len(globalTestLines) > 0 {
-		if len(chrome) > 0 {
-			chrome = append(chrome, "")
-		}
-		chrome = append(chrome, globalTestLines...)
-	}
+	chrome := joinSections(logsLines, globalTestLines)
 	chromeReserve := 0
 	if h := ctx.ScreenHeight(); h > 0 && len(chrome) > 0 {
 		if avail := h - reserved - len(zoomHeader); avail > 0 {
@@ -4238,17 +4309,24 @@ func (fe *frontendPretty) Render(ctx tuist.Context) {
 			chromeReserve = min(len(chrome)+1, avail/2)
 		}
 	}
-	progressLines := fe.renderProgressLines(r, ctx, reserved+len(zoomHeader)+chromeReserve)
-	var body []string
-	if len(progressLines) > 0 {
-		body = append(body, progressLines...)
-		if len(chrome) > 0 {
-			body = append(body, "") // separate tree from logs/tests
-		}
+	// Approvals with no row to sit under yet render right below the rows,
+	// ahead of the chrome, so cropping never hides them.
+	floating := fe.renderFloatingApprovals(ctx)
+	progressReserve := reserved + len(zoomHeader) + chromeReserve + len(floating)
+	progressLines := fe.renderProgressLines(r, ctx, progressReserve)
+	// An approval whose row the window left off screen gets a one-line cue
+	// in the same place, so nothing blocked goes unseen. The cues take room
+	// from the rows, so render them again around it.
+	if cues := fe.renderApprovalCues(); len(cues) > 0 {
+		progressLines = fe.renderProgressLines(r, ctx, progressReserve+len(cues)+1)
 	}
 	// The keymap supplies its own leading gap; content sections only need
 	// separators between them, not a trailing blank line.
-	body = append(body, chrome...)
+	body := joinSections(
+		progressLines,
+		joinSections(fe.renderApprovalCues(), floating),
+		chrome,
+	)
 
 	// Crop the bottom to the rows available for the body: the screen minus the
 	// always-shown siblings and the pinned zoom header. A non-positive
@@ -4272,6 +4350,22 @@ func (fe *frontendPretty) Render(ctx tuist.Context) {
 	// NOTE: textInput, active forms, and keymapBar are rendered as siblings in the
 	// TUI container, not here (accounted for in reserved above). Their cursors
 	// propagate through tuist automatically.
+}
+
+// joinSections joins the non-empty sections in order, separated by one blank
+// line each.
+func joinSections(sections ...[]string) []string {
+	var out []string
+	for _, section := range sections {
+		if len(section) == 0 {
+			continue
+		}
+		if len(out) > 0 {
+			out = append(out, "")
+		}
+		out = append(out, section...)
+	}
+	return out
 }
 
 // renderZoomHeader renders the zoomed span as a full-width title bar, matching
@@ -4802,7 +4896,7 @@ func (fe *frontendPretty) renderRerunSection(zoomed *dagui.Span) []string {
 	// Native CI reports a collection as its group check, so a CI re-run
 	// targets the group. Locally, each failed item is its own re-runnable
 	// check, named by the address that selects it; the group itself is only
-	// suggested when no item failed (e.g. it was cancelled before any ran).
+	// suggested for legacy groups when no item failed.
 	var ciNames []string
 	seenCI := map[string]bool{}
 	add := func(n *dagui.CheckNode) {
@@ -4813,7 +4907,10 @@ func (fe *frontendPretty) renderRerunSection(zoomed *dagui.Span) []string {
 		if group := collectionGroupOf(n.Span); group != nil {
 			ciName = group.CheckName
 		}
-		if !seenCI[ciName] {
+		if strings.HasPrefix(ciName, "dag://#") {
+			ciName = fe.traceID
+		}
+		if ciName != "" && !seenCI[ciName] {
 			seenCI[ciName] = true
 			ciNames = append(ciNames, ciName)
 		}
@@ -4826,6 +4923,15 @@ func (fe *frontendPretty) renderRerunSection(zoomed *dagui.Span) []string {
 				}
 			}
 			if failedItem {
+				return
+			}
+			if strings.HasPrefix(n.Name, "dag://#") {
+				// A cancelled group may represent only part of a matrix.
+				for _, item := range n.Children {
+					if strings.HasPrefix(item.Name, n.Name+"&") {
+						addLocal(item)
+					}
+				}
 				return
 			}
 		}
@@ -4853,22 +4959,37 @@ func (fe *frontendPretty) renderRerunSection(zoomed *dagui.Span) []string {
 		}
 	}
 
-	if len(names) == 0 {
+	if len(ciNames) == 0 && len(names) == 0 {
 		return nil
 	}
 
 	out := NewOutput(io.Discard, termenv.WithProfile(fe.profile))
 	var lines []string
 
+	appendCommand := func(lines []string, command string, args ...string) []string {
+		for _, arg := range args {
+			word, err := shellarg.Quote(arg)
+			if err != nil {
+				return lines
+			}
+			command += " " + word
+		}
+		return append(lines, command)
+	}
+
 	// Re-run the check in CI (Dagger native CI only, scoped to the trace's
 	// commit). A distinct section from the local reproduce: it kicks off a fresh
 	// Cloud run, it doesn't run anything here.
-	if fe.ciMeta != nil && fe.ciMeta.isNativeCI && fe.ciMeta.commit != "" {
+	if len(ciNames) > 0 && fe.ciMeta != nil && fe.ciMeta.isNativeCI && fe.ciMeta.commit != "" {
 		body := make([]string, 0, len(ciNames))
 		for _, name := range ciNames {
-			body = append(body, fmt.Sprintf("dagger cloud checks rerun --commit %s --check %q", fe.ciMeta.commit, name))
+			body = appendCommand(body, "dagger cloud checks rerun", "--commit", fe.ciMeta.commit, "--check", name)
 		}
 		lines = append(lines, reportSectionLines(out, fe.agentStyle(), "RE-RUN IN CI", body)...)
+	}
+
+	if len(names) == 0 {
+		return lines
 	}
 
 	// Run the check locally to reproduce (and then fix) the failure against your
@@ -4877,7 +4998,7 @@ func (fe *frontendPretty) renderRerunSection(zoomed *dagui.Span) []string {
 	heading := "RUN LOCALLY"
 	body := make([]string, 0, len(names))
 	for _, name := range names {
-		body = append(body, fmt.Sprintf("dagger check %q", name))
+		body = appendCommand(body, "dagger check", name)
 	}
 	if hook := fe.RerunSuggestion; hook != nil {
 		hookHeading, hookBody := hook(names)
@@ -4905,7 +5026,7 @@ func (fe *frontendPretty) renderRerunSection(zoomed *dagui.Span) []string {
 		}
 		body := make([]string, 0, len(generators))
 		for _, gen := range generators {
-			body = append(body, fmt.Sprintf("%s %q", cmd, gen))
+			body = appendCommand(body, cmd, gen)
 		}
 		if len(lines) > 0 {
 			lines = append(lines, "")
@@ -5115,6 +5236,8 @@ func (fe *frontendPretty) formHeight() int {
 //nolint:gocyclo // sequential view-rebuild steps; splitting obscures the order dependencies
 func (fe *frontendPretty) recalculateViewLocked() {
 	fe.viewDirty = false // clear in case called directly from event handlers
+	// The rows (and their trees) decide where each pending approval renders.
+	defer fe.resolveApprovals()
 	if !fe.reportScopedSubtree && fe.RootFilter == nil {
 		// Promotion reshapes the trace around what the whole run was about: it
 		// hangs the surfaced checks/conversation/generators off the zoomed span
@@ -5360,36 +5483,81 @@ func (fe *frontendPretty) reportServices() []*dagui.ServiceNode {
 	return fe.db.SurfacedServicesForSpan(fe.surfaceRoot())
 }
 
-// agentRosterEntries sources the roster strip from the session's published
-// agents. Unlike the surfaced views above it is NOT relative to the zoom
-// root: the roster answers "who is in this session", a question the current
-// zoom has no bearing on — and an agent spawned deep inside a module call is
-// exactly the one worth surfacing.
+// agentRosterEntries is the roster strip's tabs: the agents it shows, in the
+// order jump numbers address them. See buildAgentRosterModel for which those
+// are.
 func (fe *frontendPretty) agentRosterEntries() []AgentRosterEntry {
-	if fe.db == nil {
-		return nil
+	return fe.agentRosterView().Tabs
+}
+
+// agentRosterView is what the roster strip shows.
+func (fe *frontendPretty) agentRosterView() AgentRosterView {
+	return fe.rosterModel().view
+}
+
+// agentRosterOrder is every agent on the roster, tabs or not, in tree order:
+// what [/] walks, and where an agent named by ID is looked up.
+func (fe *frontendPretty) agentRosterOrder() []AgentRosterEntry {
+	return fe.rosterModel().order
+}
+
+// rosterModel sources the roster from the session's published agents. Unlike
+// the surfaced views above it is NOT relative to the zoom root: the roster
+// answers "who is in this session", a question the current zoom has no
+// bearing on — and an agent spawned deep inside a module call is exactly the
+// one worth surfacing. It is relative to FOCUS instead (see
+// buildAgentRosterModel).
+//
+// The strip reads it several times per render, so it is memoized on
+// everything it is built from.
+func (fe *frontendPretty) rosterModel() *agentRosterModel {
+	inputs := fe.currentAgentRosterInputs()
+	if fe.agentRosterMemo != nil && inputs.same(fe.agentRosterMemoInputs) {
+		return fe.agentRosterMemo
 	}
-	focused := fe.focusedAgentID()
-	agents := fe.db.Agents()
-	entries := make([]AgentRosterEntry, 0, len(agents))
-	for _, agent := range agents {
+	awaiting := fe.approvalAgents()
+	// Tabs stay put while focus does: whatever had one under this focus
+	// keeps it if it stops, and folds when focus next moves.
+	var keep map[string]bool
+	if prev := fe.agentRosterMemo; prev != nil && fe.agentRosterMemoInputs.focused == inputs.focused {
+		keep = make(map[string]bool, len(prev.view.Tabs))
+		for _, tab := range prev.view.Tabs {
+			keep[tab.ID] = true
+		}
+	}
+	model := buildAgentRosterModel(inputs.agents, inputs.focused, keep, func(agent *dagui.AgentNode) AgentRosterEntry {
 		name := agent.Name
 		if name == "" {
 			name = "agent"
 		}
-		entries = append(entries, AgentRosterEntry{
-			ID:      agent.ID,
-			Name:    name,
-			State:   agent.State,
-			Focused: agent.ID != "" && agent.ID == focused,
+		return AgentRosterEntry{
+			ID:    agent.ID,
+			Name:  name,
+			State: agent.State,
 			// An agent whose loop span carries no call digest was never
 			// addressable, and one whose handle failed to rebuild has been
 			// proven not to be. Either way the entry is watch-only, and says
 			// so rather than pretending it can be spoken to.
-			ReadOnly: agent.CallDigest == "" || fe.unaddressableAgents[agent.ID],
-		})
+			ReadOnly:         agent.CallDigest == "" || fe.unaddressableAgents[agent.ID],
+			AwaitingApproval: agent.ID != "" && awaiting[agent.ID],
+		}
+	})
+	fe.agentRosterMemo, fe.agentRosterMemoInputs = &model, inputs
+	return fe.agentRosterMemo
+}
+
+// currentAgentRosterInputs is what the roster would be built from now.
+func (fe *frontendPretty) currentAgentRosterInputs() agentRosterInputs {
+	inputs := agentRosterInputs{
+		init:          true,
+		focused:       fe.focusedAgentID(),
+		unaddressable: fe.unaddressableGen,
+		approvals:     fe.approvalsGen,
 	}
-	return entries
+	if fe.db != nil {
+		inputs.agents = fe.db.Agents()
+	}
+	return inputs
 }
 
 // targetAgentID is the runtime handle of the agent the prompt addresses, as
@@ -5439,6 +5607,7 @@ func (fe *frontendPretty) focusAgentIndex(n int) bool {
 // last-window, because the two-agent ping-pong is the common case and a
 // next/prev cycle is the wrong verb for it. (Nav mode does bind a cycle as
 // well; see cycleAgent for why that does not make this key redundant.)
+// The previous agent need not have a tab: focusing it gives it one.
 // Returns focusAgent's (claimed, moved) pair.
 func (fe *frontendPretty) focusLastAgent() (claimed, moved bool) {
 	return fe.focusLastAgentThen(nil)
@@ -5449,7 +5618,7 @@ func (fe *frontendPretty) focusLastAgentThen(onMoved func()) (claimed, moved boo
 	if fe.lastFocusedAgent == "" {
 		return false, false
 	}
-	for _, entry := range fe.agentRosterEntries() {
+	for _, entry := range fe.agentRosterOrder() {
 		if entry.ID == fe.lastFocusedAgent {
 			return fe.focusAgentThen(entry, onMoved)
 		}
@@ -5457,8 +5626,9 @@ func (fe *frontendPretty) focusLastAgentThen(onMoved func()) (claimed, moved boo
 	return false, false
 }
 
-// navRosterEntries returns entries only when the roster can switch focus.
-// The single-agent roster stays visible as state but must not claim nav keys.
+// navRosterEntries returns the strip's tabs only when the roster can switch
+// focus. The single-agent roster stays visible as state but must not claim
+// nav keys.
 func (fe *frontendPretty) navRosterEntries() []AgentRosterEntry {
 	if fe.agentRoster == nil || !fe.agentRoster.Switchable() {
 		return nil
@@ -5466,13 +5636,22 @@ func (fe *frontendPretty) navRosterEntries() []AgentRosterEntry {
 	return fe.agentRoster.Entries()
 }
 
-// addressableAgentCount is how many roster entries focus can actually move
-// between. An entry the client holds no handle for can be watched but not
-// spoken to, so it is not a cycle target; the count is what tells the help
-// line whether [/] has anywhere to go.
+// navRosterOrder is navRosterEntries for the cycle: every agent, tabs or
+// not, in tree order.
+func (fe *frontendPretty) navRosterOrder() []AgentRosterEntry {
+	if fe.agentRoster == nil || !fe.agentRoster.Switchable() {
+		return nil
+	}
+	return fe.agentRosterOrder()
+}
+
+// addressableAgentCount is how many agents focus can actually move between.
+// An entry the client holds no handle for can be watched but not spoken to,
+// so it is not a cycle target; the count is what tells the help line whether
+// [/] has anywhere to go.
 func (fe *frontendPretty) addressableAgentCount() int {
 	var n int
-	for _, entry := range fe.navRosterEntries() {
+	for _, entry := range fe.navRosterOrder() {
 		if entry.ID != "" && !entry.ReadOnly {
 			n++
 		}
@@ -5526,9 +5705,15 @@ func (fe *frontendPretty) navFocusAgent(n int) bool {
 // an agent the user never asked for -- once per press, all the way along. An
 // entry is only PROVEN unaddressable by a rebuild that failed, so the cycle
 // can still walk onto one the first time and report it; from then on the
-// strip has it marked and the cycle passes it by.
+// strip has it marked and the cycle passes it by -- until the payloads it
+// was missing arrive and its handle rebuilds, when the cycle takes it again.
+// That matters for a STOPPED agent the strip has folded: with no tab there is
+// no number to retry it by, so the cycle is the way back to it.
 func (fe *frontendPretty) cycleAgent(delta int) bool {
-	entries := fe.navRosterEntries()
+	// The whole roster in tree order, not just the strip's tabs: the strip
+	// shows only the neighborhood of focus, and the cycle is how the rest is
+	// reached -- landing on an agent focuses it, which gives it a tab.
+	entries := fe.navRosterOrder()
 	n := len(entries)
 	if n == 0 {
 		return false
@@ -5551,7 +5736,7 @@ func (fe *frontendPretty) cycleAgent(delta int) bool {
 	}
 	for i := 1; i <= n; i++ {
 		entry := entries[((start+i*delta)%n+n)%n]
-		if entry.Focused || entry.ReadOnly || entry.ID == "" {
+		if entry.Focused || entry.ID == "" || (entry.ReadOnly && !fe.agentRebuilds(entry.ID)) {
 			continue
 		}
 		// Nothing left for focusAgent to refuse but a handler that cannot
@@ -5762,7 +5947,7 @@ func (fe *frontendPretty) settleFocus(requested string) {
 		fe.pendingFocusAgent = ""
 		return
 	}
-	for _, entry := range fe.agentRosterEntries() {
+	for _, entry := range fe.agentRosterOrder() {
 		if entry.ID != fe.pendingFocusAgent {
 			continue
 		}
@@ -5781,6 +5966,21 @@ func (fe *frontendPretty) settleFocus(requested string) {
 	}
 	// The agent left the roster while the request was out.
 	fe.pendingFocusAgent = ""
+}
+
+// agentRebuilds reports whether an agent marked unaddressable by a failed
+// rebuild would rebuild now: its handle's payloads may have arrived since.
+// An agent with no call digest never does.
+func (fe *frontendPretty) agentRebuilds(agentID string) bool {
+	if !fe.unaddressableAgents[agentID] {
+		return false
+	}
+	digest := fe.agentCallDigest(agentID)
+	if digest == "" {
+		return false
+	}
+	_, err := encodedIDForCallDigest(fe.db, digest)
+	return err == nil
 }
 
 // agentCallDigest is the digest the engine advertised for an agent's value.
@@ -5913,25 +6113,20 @@ func (fe *frontendPretty) updateAgentRoster() {
 		}
 	}
 	// This runs on every span and log batch, almost always with nothing new
-	// for the strip: skip the rebuild unless something agentRosterEntries
+	// for the strip: skip the rebuild unless something the roster model
 	// reads has changed.
-	inputs := agentRosterInputs{
-		init:          true,
-		focused:       focused,
-		unaddressable: fe.unaddressableGen,
-	}
-	if fe.db != nil {
-		inputs.agents = fe.db.Agents()
-	}
+	inputs := fe.currentAgentRosterInputs()
 	if inputs.same(fe.agentRosterInputs) {
 		return
 	}
 	fe.agentRosterInputs = inputs
-	entries := fe.agentRosterEntries()
-	if slices.Equal(entries, fe.agentRosterState) {
+	view := fe.agentRosterView()
+	if view.Done == fe.agentRosterState.Done &&
+		view.Total == fe.agentRosterState.Total &&
+		slices.Equal(view.Tabs, fe.agentRosterState.Tabs) {
 		return
 	}
-	fe.agentRosterState = entries
+	fe.agentRosterState = view
 	if fe.statusLine != nil {
 		fe.statusLine.Update()
 	}
@@ -5940,8 +6135,8 @@ func (fe *frontendPretty) updateAgentRoster() {
 	}
 }
 
-// agentRosterInputs is everything agentRosterEntries reads: the published
-// agents, the focused agent, and the read-only marks.
+// agentRosterInputs is everything the roster model reads: the published
+// agents, the focused agent, the read-only marks, and the pending approvals.
 type agentRosterInputs struct {
 	init bool
 	// agents is compared by identity, not content: db.Agents() returns the
@@ -5950,13 +6145,15 @@ type agentRosterInputs struct {
 	agents        []*dagui.AgentNode
 	focused       string
 	unaddressable uint64
+	approvals     uint64
 }
 
 func (in agentRosterInputs) same(other agentRosterInputs) bool {
 	return in.init == other.init &&
 		sameAgentNodes(in.agents, other.agents) &&
 		in.focused == other.focused &&
-		in.unaddressable == other.unaddressable
+		in.unaddressable == other.unaddressable &&
+		in.approvals == other.approvals
 }
 
 // sameAgentNodes reports whether two db.Agents() results are the same
@@ -6549,6 +6746,7 @@ func (fe *frontendPretty) syncTreeNodeInScope(st *SpanTreeView, newPrefix treePr
 // components and returns the output as lines. Truncates below the focused
 // item so it stays onscreen.
 func (fe *frontendPretty) renderProgressLines(r *renderer, ctx tuist.Context, chromeHeight int) []string {
+	fe.progressTopGaps = nil
 	if fe.rowsView == nil {
 		return nil
 	}
@@ -6581,6 +6779,11 @@ func (fe *frontendPretty) renderProgressLines(r *renderer, ctx tuist.Context, ch
 	if len(allLines) == 0 {
 		return nil
 	}
+	// Until a crop below says otherwise, every line is on screen. The window
+	// is what lets an approval whose row scrolled away be cued (see
+	// offscreenApprovals).
+	fe.progressTopGaps = topGapCounts
+	fe.progressWindow = [2]int{0, len(allLines)}
 
 	// Find the focused line by walking up from the focused node.
 	focusLine := -1
@@ -6622,8 +6825,14 @@ func (fe *frontendPretty) renderProgressLines(r *renderer, ctx tuist.Context, ch
 				// here, since the focus sits more than a viewport above the end.
 				end := flowingCropEnd(fe, focusLine, max(viewportHeight-1, 1), len(allLines))
 				below := len(allLines) - end
+				fe.progressWindow = [2]int{max(0, end-(viewportHeight-1)), end}
 				return append(allLines[:end:end], fe.cropHintLine(below))
 			}
+		}
+		if h := ctx.ScreenHeight(); h > 0 {
+			// Tuist shows the bottom of the flowing output; the rest has
+			// scrolled into the terminal's scrollback.
+			fe.progressWindow[0] = max(0, len(allLines)-max(h-chromeHeight, 1))
 		}
 		return allLines
 	}
@@ -6651,6 +6860,7 @@ func (fe *frontendPretty) renderProgressLines(r *renderer, ctx tuist.Context, ch
 		focusHeight = focused.selfLineCount
 	}
 	end := cropEnd(len(allLines), viewportHeight, focusLine, focusHeight)
+	fe.progressWindow = [2]int{max(0, end-viewportHeight), end}
 	return allLines[max(0, end-viewportHeight):end]
 }
 
@@ -6752,7 +6962,13 @@ func (s *SpanTreeView) totalLineCount() int {
 // through the entire tree (O(nodes)), it walks up from the focused
 // SpanTreeView to the root, accumulating offsets (O(depth × siblings)).
 func (fe *frontendPretty) findFocusLine(topGapCounts []int) int {
-	focused, ok := fe.spanTrees[fe.FocusedSpan]
+	return fe.findSpanLine(fe.FocusedSpan, topGapCounts)
+}
+
+// findSpanLine returns the line offset of a rendered span's tree within the
+// rendered progress output, or -1 if not found.
+func (fe *frontendPretty) findSpanLine(spanID dagui.SpanID, topGapCounts []int) int {
+	focused, ok := fe.spanTrees[spanID]
 	if !ok {
 		return -1
 	}
@@ -6899,6 +7115,19 @@ func (fe *frontendPretty) focus(row *dagui.TraceRow) {
 		newSpan = row.Span.ID
 		fe.FocusedSpan = newSpan
 	}
+	if newSpan != fe.approvalsLeftAt {
+		// The cursor left the row whose approvals were left: coming back
+		// unfolds them again.
+		fe.approvalsLeftAt = dagui.SpanID{}
+	}
+	// An approval holds focus only while the cursor is on its row: one under
+	// another row loses it, and so does a floating one once the cursor moves
+	// at all (a search jump, say).
+	fe.disarmApprovals(newSpan, oldSpan != newSpan)
+	if oldSpan != newSpan {
+		// Folded approvals say how to reach them from where the cursor is.
+		fe.updateApprovalViews()
+	}
 	if moveKeyboard {
 		fe.focusNavigationTarget()
 	}
@@ -6918,6 +7147,11 @@ func (fe *frontendPretty) focus(row *dagui.TraceRow) {
 // manualFocus is like focus but also deselects the current search match
 // so that n/N seek relative to the new position.
 func (fe *frontendPretty) manualFocus(row *dagui.TraceRow) {
+	// Navigating to a row leaves any approval the cursor was on; one under
+	// the new row takes focus afresh, on its default choice.
+	for _, a := range fe.approvals {
+		fe.disarmApproval(a)
+	}
 	fe.focus(row)
 	if fe.searchQuery != "" {
 		fe.searchIdx = -1
@@ -6948,6 +7182,12 @@ func (fe *frontendPretty) interceptEditlineKey(ctx tuist.Context, ev uv.KeyPress
 
 	// Let the completion menu handle keys when visible (up/down/esc/tab).
 	if fe.completionMenu != nil && fe.completionMenu.HandleKeyPress(ctx, ev) {
+		return true
+	}
+
+	// Answering an approval is a detour: focus returns here after. Only
+	// claimed while one is pending.
+	if keyStr == approvalJumpKey && fe.jumpToApproval() {
 		return true
 	}
 
@@ -7198,6 +7438,12 @@ func (fe *frontendPretty) handleNavKeyUV(ev uv.KeyPressEvent) {
 				fe.terminal()
 			}
 		}
+		return
+	}
+
+	if (keyStr == approvalNavKey || keyStr == approvalJumpKey) && fe.jumpToApproval() {
+		// Only claimed while an approval is pending; otherwise the key
+		// falls through to the shell like any unbound one.
 		return
 	}
 
@@ -7699,6 +7945,8 @@ func (fe *frontendPretty) exitSearchMode() {
 	fe.tui.RemoveChild(fe.searchInput)
 	fe.searchInput = nil
 	fe.searchFocus = nil
+	// Search may have opened over an approval that has since gone away.
+	fe.repairFocus()
 	fe.syncHardwareCursor()
 	fe.refreshKeymap()
 }
@@ -7736,6 +7984,12 @@ func (fe *frontendPretty) interceptSearchKey(_ tuist.Context, ev uv.KeyPressEven
 
 func (fe *frontendPretty) enterInsertMode() {
 	if fe.textInput != nil {
+		// Leaving for the prompt leaves any approval the cursor was on.
+		for _, a := range fe.approvals {
+			if a.armed {
+				fe.leaveApproval(a)
+			}
+		}
 		fe.syncPrompt()
 		fe.tui.SetFocus(fe.textInput)
 		fe.syncHardwareCursor()
@@ -8431,6 +8685,9 @@ func (fe *frontendPretty) goEnd() {
 
 func (fe *frontendPretty) goUp() {
 	fe.autoFocus = false
+	if fe.stepApproval(-1) {
+		return
+	}
 	newIdx := fe.focusedIndex() - 1
 	if newIdx < 0 || newIdx >= len(fe.rows.Order) {
 		return
@@ -8440,6 +8697,9 @@ func (fe *frontendPretty) goUp() {
 
 func (fe *frontendPretty) goDown() {
 	fe.autoFocus = false
+	if fe.stepApproval(1) {
+		return
+	}
 	newIdx := fe.focusedIndex() + 1
 	if newIdx >= len(fe.rows.Order) {
 		// at bottom
@@ -10756,11 +11016,14 @@ type TermOutput interface {
 }
 
 // The engine's git push approval (engine/server/git_push.go) asks "Allow
-// force-push to <remote> @ <ref>?" for forced updates. Matching only the
-// prefix keeps a remote or ref that happens to contain the phrase unflagged.
+// force-push to <remote> @ <ref>?" for forced updates, and its bare question
+// (what approvals render) reads "Force-push to <remote> @ <ref>?". Matching
+// only the prefix keeps a remote or ref that happens to contain the phrase
+// unflagged.
 const (
 	forcePushPhrase       = "force-push"
 	forcePushPromptPrefix = "Allow " + forcePushPhrase + " "
+	forcePushAction       = "Force-push"
 )
 
 func (fe *frontendPretty) handlePromptBool(ctx context.Context, title, message string, dest *bool) error {

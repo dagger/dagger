@@ -124,23 +124,25 @@ func artifactReservedFlags(cmd *cobra.Command) map[string]bool {
 	return reserved
 }
 
-func artifactModuleFlagNames(cmd *cobra.Command, dimensions artifact.Dimensions, paths []artifactListPath) map[string]string {
+func artifactModuleFlagNames(cmd *cobra.Command, dimensions artifact.Dimensions, modules []string) map[string]string {
 	reserved := artifactReservedFlags(cmd)
 	reserved[artifact.ModuleDimension] = true
 	reserved[artifact.NameDimension] = true
 	for _, names := range artifactDimensionFlagNames(cmd, dimensions) {
 		reserved[names.Key], reserved[names.Presence] = true, true
 	}
-	modules := map[string]bool{}
+	modules = slices.Clone(modules)
+	slices.Sort(modules)
+	modules = slices.Compact(modules)
 	counts := map[string]int{}
-	for _, path := range paths {
-		if path.ModuleName != "" && !modules[path.ModuleName] {
-			modules[path.ModuleName] = true
-			counts[cliName(path.ModuleName)]++
-		}
+	for _, module := range modules {
+		counts[cliName(module)]++
 	}
 	names := map[string]string{}
-	for module := range modules {
+	for _, module := range modules {
+		if module == "" {
+			continue
+		}
 		alias := cliName(module)
 		names[module] = "by-" + module
 		if alias != "" && !reserved[alias] && !strings.HasPrefix(alias, "by-") && counts[alias] == 1 {
@@ -161,27 +163,22 @@ func artifactSelectorDimensions(dimensions artifact.Dimensions) artifact.Dimensi
 	return dimensions
 }
 
-func registerArtifactModuleFlags(cmd *cobra.Command, dimensions, selected artifact.Dimensions, paths []artifactListPath) {
-	names := artifactModuleFlagNames(cmd, dimensions, paths)
-	for _, path := range paths {
-		if path.ModuleName == "" || !slices.ContainsFunc(selected, func(d *artifact.Dimension) bool {
-			return d.Kind == "TYPE" && slices.Contains(path.Dimensions, d.Identifier)
-		}) {
-			continue
-		}
-		qualified := "by-" + path.ModuleName
+func registerArtifactModuleFlags(cmd *cobra.Command, dimensions artifact.Dimensions, modules, selected []string) {
+	names := artifactModuleFlagNames(cmd, dimensions, modules)
+	for _, module := range selected {
+		qualified := "by-" + module
 		if cmd.Flag(qualified) != nil {
 			continue
 		}
-		name := names[path.ModuleName]
-		usage := "Select artifacts from module " + path.ModuleName
+		name := names[module]
+		usage := "Select artifacts from module " + module
 		if name != qualified {
 			usage += " (alias: --" + qualified + ")"
 		}
 		cmd.Flags().Bool(qualified, false, usage)
 		flag := cmd.Flags().Lookup(qualified)
 		flag.Hidden = name != qualified
-		flag.Annotations = map[string][]string{artifactDimensionFlag: {artifact.ModuleDimension}, artifactSelectorKeyFlag: {path.ModuleName}}
+		flag.Annotations = map[string][]string{artifactDimensionFlag: {artifact.ModuleDimension}, artifactSelectorKeyFlag: {module}}
 		if name != qualified {
 			alias := *flag
 			alias.Name, alias.Hidden = name, false

@@ -6,7 +6,8 @@ import (
 )
 
 // walkInlineValues reads only held values and declared list/nullable structure.
-// Separately attached items are ownership boundaries, not inline values.
+// Separately attached items are ownership boundaries, not inline values. The
+// items of a list of plain values are not visited (plainValueList).
 func walkInlineValues(res AnyResult, frame *ResultCall, path PersistedRefPath, root bool, visit func(AnyResult, PersistedRefPath) error) error {
 	if res == nil {
 		return nil
@@ -21,6 +22,10 @@ func walkInlineValues(res AnyResult, frame *ResultCall, path PersistedRefPath, r
 	if list, ok := value.Unwrap().(Enumerable); ok {
 		if frame == nil || frame.Type == nil || frame.Type.Elem == nil {
 			return fmt.Errorf("inline list: missing authoritative list call")
+		}
+		if plainValueList(list) {
+			// No item of it has anything to visit.
+			return nil
 		}
 		for i := 1; i <= list.Len(); i++ {
 			item, err := list.NthValue(i, frame)

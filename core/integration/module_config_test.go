@@ -73,6 +73,7 @@ func (ModuleConfigSuite) TestConfigs(ctx context.Context, t *testctx.T) {
 			})
 
 			testOnMultipleVCS(t, func(ctx context.Context, t *testctx.T, tc vcsTestCase) {
+				skipBitbucketWorkspaceDeactivated(t, tc.gitTestRepoRef)
 				t.Run("git", func(ctx context.Context, t *testctx.T) {
 					c := connect(ctx, t)
 					privateSetup, cleanup := privateRepoSetup(c, t, tc)
@@ -153,6 +154,7 @@ func (ModuleConfigSuite) TestConfigs(ctx context.Context, t *testctx.T) {
 			})
 
 			testOnMultipleVCS(t, func(ctx context.Context, t *testctx.T, tc vcsTestCase) {
+				skipBitbucketWorkspaceDeactivated(t, tc.gitTestRepoRef)
 				t.Run("git", func(ctx context.Context, t *testctx.T) {
 					c := connect(ctx, t)
 					privateSetup, cleanup := privateRepoSetup(c, t, tc)
@@ -813,6 +815,7 @@ func testGitModuleRef(tc vcsTestCase, subpath string) string {
 
 func (ModuleConfigSuite) TestDaggerGitRefs(ctx context.Context, t *testctx.T) {
 	testOnMultipleVCS(t, func(ctx context.Context, t *testctx.T, tc vcsTestCase) {
+		skipBitbucketWorkspaceDeactivated(t, tc.gitTestRepoRef)
 		c := connect(ctx, t)
 
 		repoSetup, done := privateRepoSetup(c, t, tc)
@@ -887,6 +890,7 @@ func (ModuleConfigSuite) TestDaggerGitRefs(ctx context.Context, t *testctx.T) {
 
 func (ModuleConfigSuite) TestDaggerGitWithSources(ctx context.Context, t *testctx.T) {
 	testOnMultipleVCS(t, func(ctx context.Context, t *testctx.T, tc vcsTestCase) {
+		skipBitbucketWorkspaceDeactivated(t, tc.gitTestRepoRef)
 		for _, modSubpath := range []string{"samedir", "subdir"} {
 			t.Run(modSubpath, func(ctx context.Context, t *testctx.T) {
 				c := connect(ctx, t)

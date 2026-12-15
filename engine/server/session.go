@@ -273,16 +273,32 @@ type daggerSession struct {
 
 	allowedLLMModules []string
 
-	gitPushApprovals gitPushApprovals
-	gitReadApprovals gitReadApprovals
+	// approvals remembers the owners' session grants (see requestApproval)
+	approvals approvalGrants
 
 	lockFiles  map[workspaceLockKey]*workspaceLockState
 	lockFileMu sync.RWMutex
+	// remoteLocks is guarded by lockFileMu.
+	remoteLocks map[remoteLockKey]*remoteLockState
 }
 
 type workspaceLockKey struct {
 	ownerClientID string
 	lockPath      string
+}
+
+// remoteLockKey names the lock of a remote Git workspace.
+type remoteLockKey struct {
+	// root is the result ID of the tree that holds the lock.
+	root     uint64
+	lockPath string
+}
+
+type remoteLockState struct {
+	// mu is held while the lock is read, so lookups made at once read it once.
+	mu sync.Mutex
+	// lock is nil until it has been read, and is not changed after that.
+	lock *workspace.Lock
 }
 
 type workspaceLockState struct {
@@ -993,22 +1009,46 @@ func (sess *daggerSession) StoreTelemetrySeenKey(key string) {
 }
 
 // inflightSessionTelemetryFlushes counts engine-wide concurrent session-level
-// telemetry flushes. Every flush fans out to every client in its session, so
-// concurrent flushes multiply pressure on the same client stores; the gauge makes
-// that amplification visible next to each flush's duration.
+// telemetry flushes. A flush that includes metrics fans out to every live
+// client runtime in its session, so concurrent flushes multiply pressure on
+// the same client stores; the gauge makes that amplification visible next to
+// each flush's duration.
 var inflightSessionTelemetryFlushes atomic.Int64
 
+// FlushTelemetry flushes the session's traces and logs, then the metrics of
+// every live client runtime. It is the barrier for callers that read or hand
+// out everything the session recorded so far: the CLI's end barrier, archive
+// lookups, the telemetry store's readers and client shutdown.
 func (sess *daggerSession) FlushTelemetry(ctx context.Context, reason string) error {
+	return sess.flushTelemetry(ctx, reason, "session", true)
+}
+
+// FlushTracesAndLogs flushes the session's trace and log providers and no
+// client's metrics. A caller that only needs the spans and logs it produced
+// stored uses it, because the metric flush fans out to every live client
+// runtime in the session, which grows with the session's concurrent calls.
+func (sess *daggerSession) FlushTracesAndLogs(ctx context.Context, reason string) error {
+	return sess.flushTelemetry(ctx, reason, "traces and logs", false)
+}
+
+// flushTelemetry flushes the session's trace and log providers, and the
+// metrics of every live client runtime when withMetrics is set. scope says
+// which kind of flush it is in the logs.
+func (sess *daggerSession) flushTelemetry(ctx context.Context, reason, scope string, withMetrics bool) error {
 	inflight := inflightSessionTelemetryFlushes.Add(1)
 	defer inflightSessionTelemetryFlushes.Add(-1)
 
-	clients := sess.clientMetricRuntimes()
+	var clients []*clientRuntime
+	if withMetrics {
+		clients = sess.clientMetricRuntimes()
+	}
 	sess.clientMu.RLock()
 	records := len(sess.clientRecords)
 	sess.clientMu.RUnlock()
 
 	lg := slog.With(
 		"sessionID", sess.sessionID,
+		"scope", scope,
 		"reason", reason,
 		"clients", records,
 		"inflightSessionFlushes", inflight)
@@ -1026,9 +1066,11 @@ func (sess *daggerSession) FlushTelemetry(ctx context.Context, reason string) er
 	if sess.loggerProvider != nil {
 		logDur = timedProviderOp(ctx, &errs, sess.loggerProvider.ForceFlush)
 	}
-	metricStart := time.Now()
-	errs = errors.Join(errs, runClientMetricOp(ctx, clients, "flush metrics", (*clientRuntime).flushMetrics))
-	metricDur = time.Since(metricStart)
+	if withMetrics {
+		metricStart := time.Now()
+		errs = errors.Join(errs, runClientMetricOp(ctx, clients, "flush metrics", (*clientRuntime).flushMetrics))
+		metricDur = time.Since(metricStart)
+	}
 	logClientTelemetryOp(lg, "session telemetry flush", start, traceDur, logDur, metricDur, errs)
 	return errs
 }
@@ -2004,7 +2046,7 @@ func (srv *Server) clientRecordFromIDs(sessID, clientID string) (*clientRecord, 
 	record, ok := sess.clientRecords[clientID]
 	sess.clientMu.RUnlock()
 	if !ok {
-		return nil, fmt.Errorf("client record %q not found", clientID)
+		return nil, fmt.Errorf("client record %q %w", clientID, core.ErrClientRecordNotFound)
 	}
 	if sess.state.Load() == sessionStateRemoved {
 		return nil, flightcontrol.RetryableError{Err: fmt.Errorf("session %q %w", sessID, errSessionNotFound)}
@@ -3652,7 +3694,7 @@ func (srv *Server) CurrentWorkspaceLock(ctx context.Context, requireWritable boo
 		return nil, false, err
 	}
 	if !requireWritable {
-		lock, ok, err := readRemoteWorkspaceLock(ctx, client.workspace)
+		lock, ok, err := client.daggerSession.remoteWorkspaceLock(ctx, client.workspace)
 		if err != nil || ok {
 			return lock, ok, err
 		}
@@ -3864,12 +3906,13 @@ func readWorkspaceLockState(ctx context.Context, bk interface {
 	return lock, nil
 }
 
-// readRemoteWorkspaceLock reads the lock committed with a remote Git
+// remoteWorkspaceLock returns a copy of the lock committed with a remote Git
 // workspace. The workspace's tree, config and lock all come from the one
 // commit its selector resolved to when the session loaded it, so the lock
 // applies whether the selector named that commit or a branch or tag. Nothing
-// writes back to it.
-func readRemoteWorkspaceLock(ctx context.Context, ws *core.Workspace) (*workspace.Lock, bool, error) {
+// writes back to it, so the session reads it once for each tree. ok is false
+// for any other workspace.
+func (sess *daggerSession) remoteWorkspaceLock(ctx context.Context, ws *core.Workspace) (_ *workspace.Lock, ok bool, _ error) {
 	if ws == nil || ws.LockFile == "" {
 		return nil, false, nil
 	}
@@ -3881,6 +3924,50 @@ func readRemoteWorkspaceLock(ctx context.Context, ws *core.Workspace) (*workspac
 	if root.Self() == nil {
 		return nil, true, fmt.Errorf("remote Git workspace has no root filesystem")
 	}
+	rootID, err := root.ID()
+	if err != nil {
+		return nil, true, fmt.Errorf("remote Git workspace root filesystem: %w", err)
+	}
+	key := remoteLockKey{root: rootID.EngineResultID(), lockPath: ws.LockFile}
+	lock, err := sess.keptRemoteLock(key, func() (*workspace.Lock, error) {
+		return readRemoteWorkspaceLock(ctx, ws, root)
+	})
+	return lock, true, err
+}
+
+// keptRemoteLock returns a copy of the session's lock for key, loading it if
+// the session has none. A failed load keeps nothing: the next lookup loads
+// again. load reads the tree through dagql, so it runs without lockFileMu,
+// which a lookup made on the way would take again.
+func (sess *daggerSession) keptRemoteLock(key remoteLockKey, load func() (*workspace.Lock, error)) (*workspace.Lock, error) {
+	sess.lockFileMu.Lock()
+	state := sess.remoteLocks[key]
+	if state == nil {
+		state = &remoteLockState{}
+		if sess.remoteLocks == nil {
+			sess.remoteLocks = make(map[remoteLockKey]*remoteLockState)
+		}
+		sess.remoteLocks[key] = state
+	}
+	sess.lockFileMu.Unlock()
+
+	state.mu.Lock()
+	lock := state.lock
+	if lock == nil {
+		var err error
+		if lock, err = load(); err != nil {
+			state.mu.Unlock()
+			return nil, err
+		}
+		state.lock = lock
+	}
+	state.mu.Unlock()
+	return lock.Clone()
+}
+
+// readRemoteWorkspaceLock reads the lock from the tree of a remote Git
+// workspace, root.
+func readRemoteWorkspaceLock(ctx context.Context, ws *core.Workspace, root dagql.ObjectResult[*core.Directory]) (*workspace.Lock, error) {
 	var statFS core.StatFS = &core.DirectoryStatFS{Dir: root}
 	readFile := func(ctx context.Context, path string) ([]byte, error) {
 		return core.DirectoryReadFile(ctx, root, path)
@@ -3888,8 +3975,7 @@ func readRemoteWorkspaceLock(ctx context.Context, ws *core.Workspace) (*workspac
 	if fs, ok := ws.GitSparseTreeFS(); ok {
 		statFS, readFile = fs, fs.ReadFile
 	}
-	lock, err := readWorkspaceLockFromTree(ctx, statFS, readFile, ws.LockFile)
-	return lock, true, err
+	return readWorkspaceLockFromTree(ctx, statFS, readFile, ws.LockFile)
 }
 
 func readWorkspaceLockFromTree(
@@ -4912,13 +4998,14 @@ func (srv *Server) SecretSalt() []byte {
 	return srv.secretSalt
 }
 
-// Provides access to the client's telemetry database.
-func (srv *Server) FlushSessionTelemetry(ctx context.Context) error {
+// FlushSessionTracesAndLogs stores the session's spans and logs recorded so
+// far, as core.Server documents. It flushes no client's metrics.
+func (srv *Server) FlushSessionTracesAndLogs(ctx context.Context) error {
 	record, err := srv.clientRecordFromContext(ctx)
 	if err != nil {
 		return err
 	}
-	return record.daggerSession.FlushTelemetry(ctx, "FlushSessionTelemetry API")
+	return record.daggerSession.FlushTracesAndLogs(ctx, "FlushSessionTracesAndLogs API")
 }
 
 func (srv *Server) ClientTelemetry(ctx context.Context, sessID, clientID string) (*clientdb.DB, error) {

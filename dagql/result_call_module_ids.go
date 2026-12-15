@@ -6,15 +6,37 @@ import (
 	"sync/atomic"
 )
 
-// resultCallFrameGeneration counts replacements of a result's call frame
-// (storeResultCall swapping one frame for another, or for none). Removing a
-// result from the cache isn't one (dropResultCall). A frame's own fields don't
-// change once it is stored, but the frames of the results it references can
-// be replaced, and an equivalent replacement can reference different Module
-// results: canonicalization goes by e-graph class, not result identity. So a
-// frame's memoized module result IDs hold only for the generation they were
-// computed in.
+// Two counters count replacements of a result's call frame (storeResultCall
+// swapping one frame for another, or for none). Removing a result from the
+// cache isn't one (dropResultCall). A frame's own fields don't change once it
+// is stored, but the frames of the results it references can be replaced, and
+// an equivalent replacement can reference different Module results:
+// canonicalization goes by e-graph class, not result identity. So what a frame
+// memoizes about the frames it references holds only for a value of the
+// counter its memo is for.
+
+// resultCallFrameGeneration counts every replacement, of a registered result's
+// frame or not. The content-preferred digest's memos are for it
+// (contentPreferredDigestTraversal): that walk reads a ref's frame through the
+// ref's own pointer to the shared result (ResultCallRef.loadSharedCall) as well
+// as through the cache, and a ref carries the ID of a result that isn't in the
+// cache yet, so it can reach a frame that the module-ID walk never reads.
 var resultCallFrameGeneration atomic.Uint64
+
+// registeredFrameReplacements counts the replacements of the frame of a
+// registered result: one that is, or once was, in the cache's resultsByID
+// (sharedResult.registered). The module-ID memos are for it. The module-ID walk
+// reaches a frame only through an inline ref.Call, which belongs to an immutable
+// frame, or through resultCallByResultID, which finds a result by ID in
+// resultsByID. A result enters resultsByID in putResultLocked, which sets its
+// registered flag first, under resultCallMu, so no memo can hold an answer taken
+// from the frame of a result that isn't registered, and replacing that frame
+// can't make a memo stale. storeResultCall reads the flag under the same lock: a
+// walk that read the old frame did so after the result was registered and
+// before the swap, so the swap finds the flag set and the memos the walk made
+// are for an earlier value. A result removed from the cache stays registered
+// here, so its later replacements still count.
+var registeredFrameReplacements atomic.Uint64
 
 type moduleResultIDsMemo struct {
 	gen uint64
@@ -23,15 +45,15 @@ type moduleResultIDsMemo struct {
 
 // ModuleResultIDs returns the result IDs of the Module results that rootCall's
 // call graph references, each once, in the order WalkResultCall visits them.
-// Each frame's answer is memoized on the frame for the current frame
-// generation, built from the answers of the frames it references, so repeated
-// calls over shared call graphs don't walk them again. It stops with ctx's
-// error once ctx is done.
+// Each frame's answer is memoized on the frame for the current value of
+// registeredFrameReplacements, built from the answers of the frames it
+// references, so repeated calls over shared call graphs don't walk them again.
+// It stops with ctx's error once ctx is done.
 func (c *Cache) ModuleResultIDs(ctx context.Context, rootCall *ResultCall) ([]uint64, error) {
 	if rootCall == nil {
 		return nil, nil
 	}
-	r := newModuleIDsRebuild(ctx, resultCallFrameGeneration.Load())
+	r := newModuleIDsRebuild(ctx, registeredFrameReplacements.Load())
 	ids, _, err := c.moduleResultIDs(rootCall, r)
 	return ids, err
 }

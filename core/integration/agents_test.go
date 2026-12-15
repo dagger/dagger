@@ -66,16 +66,14 @@ func (AgentsSuite) TestListAcrossModules(ctx context.Context, t *testctx.T) {
 	modGen, err := installAgents(t, c, "editor", "godoc")
 	require.NoError(t, err)
 
-	out, err := modGen.With(daggerExec("agent", "-l", "-f=link")).CombinedOutput(ctx)
+	out, err := modGen.With(daggerExec("agent", "-l", "-f=link")).Stdout(ctx)
 	require.NoError(t, err)
-	require.Contains(t, out, "dag+expertise://editor/agent")
-	// godoc's base argument is named `llm`, not `base`; it must still be
-	// discovered, since the base is matched by type rather than name.
-	require.Contains(t, out, "dag+expertise://godoc/agent")
+	want := []string{"editor/agent", "godoc/agent"}
+	ws := agentFixtureWorkspace(modGen)
+	require.ElementsMatch(t, want, listedItemPaths(ctx, t, ws, out))
 	out, err = modGen.With(daggerExec("list", "expertise", "-f=link")).Stdout(ctx)
 	require.NoError(t, err)
-	require.Contains(t, out, "dag+expertise://editor/agent")
-	require.Contains(t, out, "dag+expertise://godoc/agent")
+	require.ElementsMatch(t, want, listedItemPaths(ctx, t, ws, out))
 }
 
 // TestSDKAgents covers the @agent marker in the SDKs that carry their own
@@ -96,9 +94,9 @@ func (AgentsSuite) TestSDKAgents(ctx context.Context, t *testctx.T) {
 			modGen, err := installAgents(t, c, tc.module)
 			require.NoError(t, err)
 
-			out, err := modGen.With(daggerExec("agent", "-l", "-f=link")).CombinedOutput(ctx)
+			out, err := modGen.With(daggerExec("agent", "-l", "-f=link")).Stdout(ctx)
 			require.NoError(t, err)
-			require.Contains(t, out, "dag+expertise://"+tc.module+"/agent")
+			require.Equal(t, []string{tc.module + "/agent"}, listedItemPaths(ctx, t, agentFixtureWorkspace(modGen), out))
 
 			out, err = agentFixtureTools(ctx, t, c, agentFixtureWorkspace(modGen), nil)
 			require.NoError(t, err)
@@ -114,10 +112,9 @@ func (AgentsSuite) TestSelection(ctx context.Context, t *testctx.T) {
 	modGen, err := installAgents(t, c, "editor", "godoc")
 	require.NoError(t, err)
 
-	out, err := modGen.With(daggerExec("agent", "-l", "-f=link", "editor")).CombinedOutput(ctx)
+	out, err := modGen.With(daggerExec("agent", "-l", "-f=link", "editor")).Stdout(ctx)
 	require.NoError(t, err)
-	require.Contains(t, out, "dag+expertise://editor/agent")
-	require.NotContains(t, out, "dag+expertise://godoc/agent")
+	require.Equal(t, []string{"editor/agent"}, listedItemPaths(ctx, t, agentFixtureWorkspace(modGen), out))
 }
 
 func (AgentsSuite) TestNestedDiscovery(ctx context.Context, t *testctx.T) {
@@ -127,9 +124,9 @@ func (AgentsSuite) TestNestedDiscovery(ctx context.Context, t *testctx.T) {
 
 	// The @agent lives on NestedTools, reached via the object-returning function
 	// Nested.tools; the rollup recurses through functions, so it is discoverable.
-	out, err := modGen.With(daggerExec("agent", "-l", "-f=link")).CombinedOutput(ctx)
+	out, err := modGen.With(daggerExec("agent", "-l", "-f=link")).Stdout(ctx)
 	require.NoError(t, err)
-	require.Contains(t, out, "dag+expertise://nested/tools/agent")
+	require.Equal(t, []string{"nested/tools/agent"}, listedItemPaths(ctx, t, agentFixtureWorkspace(modGen), out))
 }
 
 func (AgentsSuite) TestValidationRejectsExtraRequiredArg(ctx context.Context, t *testctx.T) {

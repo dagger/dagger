@@ -126,6 +126,14 @@ type RemoteHolding struct {
 	// such a row's computation doesn't, though it still says the run ran
 	// (holding.ran).
 	BeforeLastDrop bool
+	// AppliedBeforeSave reports that the cache already holds this row's
+	// effect on its entry: the row was applied before the latest save of the
+	// cache's state, which a restart restored. An entry holding a record has
+	// then what the row says of it, which later changes of the entry, an
+	// upload's expiry, a collection's removed terms, may have replaced, so the
+	// row would bring it back. The row adds its holding, which no save has,
+	// and leaves the entry's own state as the save has it.
+	AppliedBeforeSave bool
 	// UsedAtUnixNano is when the span was recorded where the service read
 	// it, a use of the entry (0: unknown). The entry's last use never moves
 	// back.
@@ -150,6 +158,10 @@ type RemoteHoldingUpdate struct {
 	// (holding.ran). A part shared from another entry, or installed from an
 	// offer, says nothing of it.
 	Evaluated bool
+	// AppliedBeforeSave is RemoteHolding.AppliedBeforeSave for a lazy row's
+	// update: the entry's content digests, taught in the order the rows
+	// arrived, are left as the save has them.
+	AppliedBeforeSave bool
 }
 
 // RemoteChange is what one operation on the Cloud cache's holdings changed,
@@ -357,6 +369,13 @@ type HeldValueState struct {
 	OfferedParts  []PersistedPartAddress
 	ExpiresAtUnix int64
 	ContentDigest digest.Digest
+	// AppliedBeforeSave reports that the observation is of a row the cache
+	// applied before the save it was restored from (RemoteHolding.
+	// AppliedBeforeSave). The content digest is then not taught to an entry
+	// that holds a record: the entry's taught digests are an ordered list,
+	// which a second application of rows that taught A and then B would
+	// extend with A and B again.
+	AppliedBeforeSave bool
 }
 
 // RetentionObservation is one observation of an entry's retention edge in its
@@ -857,8 +876,10 @@ func (c *Cache) attachRemoteHoldingLocked(ctx context.Context, key HolderKey, de
 		entry, h = c.newHoldingLocked(ctx, state, key, desc)
 		change.Candidates = []HolderKey{key}
 	}
-	c.teachRemoteIdentityLocked(ctx, entry, desc.Field, desc.Recipe, desc.Request, desc.ContentDigest, desc.Term)
-	change.Saved = c.keepCallLocked(entry, desc, kept)
+	if !desc.AppliedBeforeSave || entry.noValueLocked() {
+		c.teachRemoteIdentityLocked(ctx, entry, desc.Field, desc.Recipe, desc.Request, desc.ContentDigest, desc.Term)
+		change.Saved = c.keepCallLocked(entry, desc, kept)
+	}
 	if desc.TypeName != "" && desc.TypeName != handleString(h.typeName) {
 		h.typeName = internString(desc.TypeName)
 		c.markHoldingLocked(key)
@@ -874,10 +895,11 @@ func (c *Cache) attachRemoteHoldingLocked(ctx context.Context, key HolderKey, de
 	}
 	touchSharedResultLastUsed(entry, desc.UsedAtUnixNano)
 	candidates := c.applyHeldValueStateLocked(ctx, state, key, entry, h, HeldValueState{
-		Replacements:  desc.Replacements,
-		Deps:          desc.Deps,
-		ExpiresAtUnix: desc.ExpiresAtUnix,
-		ContentDigest: desc.ContentDigest,
+		Replacements:      desc.Replacements,
+		Deps:              desc.Deps,
+		ExpiresAtUnix:     desc.ExpiresAtUnix,
+		ContentDigest:     desc.ContentDigest,
+		AppliedBeforeSave: desc.AppliedBeforeSave,
 	}, parts, nil)
 	change.Candidates = append(change.Candidates, candidates...)
 	// An executed or joined call that reported a part besides its metadata
@@ -1246,9 +1268,10 @@ func (c *Cache) updateRemoteHoldingLocked(ctx context.Context, key HolderKey, up
 		return change, false
 	}
 	change.Candidates = c.applyHeldValueStateLocked(ctx, c.remoteCacheLocked(key.Cache), key, entry, h, HeldValueState{
-		Replacements:  update.Replacements,
-		Deps:          update.Deps,
-		ContentDigest: update.ContentDigest,
+		Replacements:      update.Replacements,
+		Deps:              update.Deps,
+		ContentDigest:     update.ContentDigest,
+		AppliedBeforeSave: update.AppliedBeforeSave,
 	}, parts, nil)
 	// An evaluation that reported a part complete ran the value at its
 	// count.
@@ -1277,7 +1300,7 @@ func (c *Cache) updateRemoteHoldingLocked(ctx context.Context, key HolderKey, up
 // keys. It returns the dropped dependencies' holdings. Requires egraphMu for
 // writing.
 func (c *Cache) applyHeldValueStateLocked(ctx context.Context, state *remoteCacheState, key HolderKey, entry *sharedResult, h *holding, obs HeldValueState, parts, offered []string) []HolderKey {
-	if obs.ContentDigest != "" && string(obs.ContentDigest) != handleString(h.contentDigestLocked()) {
+	if obs.ContentDigest != "" && string(obs.ContentDigest) != handleString(h.contentDigestLocked()) && (!obs.AppliedBeforeSave || entry.noValueLocked()) {
 		// The class learns a content digest from every observation, whatever
 		// its count: a union is never undone, and gating it by count would
 		// only make the class depend on arrival order. The holding's own

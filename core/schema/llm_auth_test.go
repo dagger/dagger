@@ -272,6 +272,10 @@ type llmAuthSchemaServer struct {
 	attachables map[string]*grpc.ClientConn
 }
 
+func (*llmAuthSchemaServer) CurrentModule(context.Context) (dagql.ObjectResult[*core.Module], error) {
+	return dagql.ObjectResult[*core.Module]{}, core.ErrNoCurrentModule
+}
+
 func (s *llmAuthSchemaServer) NonModuleParentClientMetadata(context.Context) (*engine.ClientMetadata, error) {
 	return s.parent, nil
 }

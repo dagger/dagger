@@ -1,0 +1,6 @@
+kind: Security
+body: Update go-git/v5 to v5.19.2 to address CVE-2026-71556.
+time: 2026-12-07T18:21:13.429Z
+custom:
+    Author: matipan
+    PR: "15391"

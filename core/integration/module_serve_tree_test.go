@@ -370,6 +370,67 @@ func serveTreeModules(c *dagger.Client) *core.Directory {
 		WithNewFile("modules/hello/main.dang", serveModuleHelloSource)
 }
 
+// serveTreeStamped is what the stamp function of serveTreeStampHelloSource
+// prints when it runs. The function puts it together, so that its source does
+// not hold it.
+const serveTreeStamped = "HELLO_RAN"
+
+// serveTreeStampHelloSource is a sibling whose stamp function says when it
+// runs. note makes it a module of the test's own, which nothing has run.
+func serveTreeStampHelloSource(note string) string {
+	return fmt.Sprintf(`# %s
+type Hello {
+  pub stamp: String! {
+    print("HELLO_" + "RAN")
+    "stamped"
+  }
+}
+`, note)
+}
+
+// serveTreeStampCallerSource has the caller serve its sibling and call stamp.
+// The token makes each call of the caller run.
+const serveTreeStampCallerSource = `package main
+
+import "context"
+
+func (m *Caller) Stamp(ctx context.Context, token string) (string, error) {
+	if err := dag.ServeModule(ctx, "../hello"); err != nil {
+		return "", err
+	}
+	var stamp string
+	q := dag.QueryBuilder().Select("hello").Select("stamp").Bind(&stamp)
+	err := q.Execute(ctx)
+	return stamp + " " + token, err
+}
+`
+
+// serveTreeWorkspaceScript loads the caller through the workspace $1 names and
+// sends it the query $2.
+const serveTreeWorkspaceScript = `set -e
+q() { curl -sS -u "$DAGGER_SESSION_TOKEN:" -H 'Content-Type: application/json' -d "$1" "http://127.0.0.1:$DAGGER_SESSION_PORT/query"; echo; }
+case "$1" in
+host) q '{"query":"{currentWorkspace{moduleSource(path: \"/modules/caller\"){asModule{serve}}}}"}' ;;
+directory) q '{"query":"{host{directory(path: \".\"){asWorkspace{moduleSource(path: \"modules/caller\"){asModule{serve}}}}}}"}' ;;
+esac
+q "$2"
+`
+
+// serveTreeWorkspaceCall calls a function of the caller loaded through a
+// workspace: the host's own, or one made of the directory, as `dagger check`
+// loads a workspace's modules to compare two trees.
+func serveTreeWorkspaceCall(workspace, field string) core.WithContainerFunc {
+	return func(ctr *core.Container) *core.Container {
+		return ctr.
+			WithExec([]string{"apk", "add", "curl"}).
+			WithNewFile("/call.sh", serveTreeWorkspaceScript).
+			WithExec([]string{
+				"dagger", "--progress=plain", "-vvv", "api", "with-session",
+				"sh", "/call.sh", workspace, fmt.Sprintf(`{"query":%q}`, "{caller{"+field+"}}"),
+			}, core.ContainerWithExecOpts{UseEntrypoint: true})
+	}
+}
+
 // serveTreeProcessRun finds the line serveTreeEntrypointScript prints with a
 // value new to each run of the process.
 var serveTreeProcessRun = regexp.MustCompile(`process-run-[0-9a-f-]+`)
@@ -615,6 +676,53 @@ source = "modules/gitctx"
 			Stdout(ctx)
 		require.NoError(t, err)
 		require.Equal(t, commit, out, "served from the caller's tree")
+	})
+
+	// A sibling served from the tree of a module loaded through a workspace
+	// is the module of its own files, as a dependency is, so what it computed
+	// holds across edits to the rest of the workspace.
+	for _, workspace := range []string{"host", "directory"} {
+		t.Run("sibling served from a "+workspace+" workspace's module is the same after an edit outside it", func(ctx context.Context, t *testctx.T) {
+			c := connect(ctx, t)
+			hello := serveTreeStampHelloSource(serveTreeToken())
+			ctr := goGitBase(t, c).
+				WithNewFile("dagger.toml", "\n").
+				WithDirectory(".", serveTreeModules(c)).
+				WithNewFile("modules/caller/stamp.go", serveTreeStampCallerSource).
+				WithNewFile("modules/hello/main.dang", hello).
+				WithNewFile("README.md", "readme")
+
+			// ran calls stamp through the caller, and says whether hello's
+			// function ran.
+			ran := func(ctr *core.Container) bool {
+				token := serveTreeToken()
+				out, err := ctr.
+					With(serveTreeWorkspaceCall(workspace, fmt.Sprintf("stamp(token: %q)", token))).
+					CombinedOutput(ctx)
+				require.NoError(t, err)
+				require.Contains(t, out, "stamped "+token)
+				return strings.Contains(out, serveTreeStamped)
+			}
+			require.True(t, ran(ctr), "first call")
+			require.False(t, ran(ctr.WithNewFile("README.md", serveTreeToken())), "after an edit outside hello")
+			require.True(t, ran(ctr.WithNewFile("modules/hello/main.dang", hello+"# edited\n")), "after an edit to hello")
+		})
+	}
+
+	t.Run("symlink leaving the tree of a host workspace's module is refused", func(ctx context.Context, t *testctx.T) {
+		c := connect(ctx, t)
+
+		out, err := goGitBase(t, c).
+			WithNewFile("dagger.toml", "\n").
+			WithDirectory(".", serveTreeModules(c)).
+			WithNewFile("/outside/hello/dagger-module.toml", serveModuleHelloManifest).
+			WithNewFile("/outside/hello/main.dang", serveTreeDecoySource).
+			WithExec([]string{"ln", "-s", "/outside/hello", "modules/escape"}).
+			With(serveTreeWorkspaceCall("host", `message(address: "/modules/escape")`)).
+			CombinedOutput(ctx)
+		require.NoError(t, err)
+		require.Contains(t, out, "leaves the module's own tree through a symlink")
+		require.NotContains(t, out, "hi from the caller's workspace")
 	})
 
 	t.Run("directory module serves a sibling from its own directory", func(ctx context.Context, t *testctx.T) {

@@ -64,12 +64,12 @@ func (r *ArtifactDimensionKey) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
-func (r *ArtifactPath) UnmarshalJSON(data []byte) error {
+func (r *ArtifactMatrix) UnmarshalJSON(data []byte) error {
 	var id string
 	if err := json.Unmarshal(data, &id); err != nil {
 		return err
 	}
-	*r = ArtifactPath{query: selectNode(initRoot().QueryBuilder(), id, "ArtifactPath")}
+	*r = ArtifactMatrix{query: selectNode(initRoot().QueryBuilder(), id, "ArtifactMatrix")}
 	return nil
 }
 

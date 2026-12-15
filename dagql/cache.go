@@ -622,7 +622,7 @@ func NewCache(
 		db = c.sqlDB
 	}
 	if err := c.importPersistedState(ctx); err != nil {
-		if errors.Is(err, errOwnerLeaseReconciliation) {
+		if keepStoreAfterImportError(ctx, err) {
 			return nil, errors.Join(err, closeCacheDBs(db, c.pdb))
 		}
 		c.persistenceResetReason = CachePersistenceResetImportFailure
@@ -659,14 +659,18 @@ func NewCache(
 		}
 		return nil, fmt.Errorf("set persistence schema version: %w", err)
 	}
+	if err := c.openIdentity(ctx); err != nil {
+		return nil, errors.Join(err, closeCacheDBs(db, c.pdb))
+	}
+	// The store is marked in use only now, once nothing in the open can fail:
+	// an engine's next open wipes a store marked in use (uncleanStore), so an
+	// open that fails before this point, a cancelled one included, leaves
+	// the mark as the last close left it.
 	if err := c.markStoreDirty(ctx); err != nil {
 		if closeErr := closeCacheDBs(db, c.pdb); closeErr != nil {
 			return nil, errors.Join(fmt.Errorf("mark clean_shutdown=0 at startup: %w", err), closeErr)
 		}
 		return nil, fmt.Errorf("mark clean_shutdown=0 at startup: %w", err)
-	}
-	if err := c.openIdentity(ctx); err != nil {
-		return nil, errors.Join(err, closeCacheDBs(db, c.pdb))
 	}
 	c.countBootRestored()
 	// The import changed every entry it restored, and no reader keeps answers
@@ -679,6 +683,25 @@ func NewCache(
 		c.queueRestoredTaughtContent()
 	}
 	return c, nil
+}
+
+// keepStoreAfterImportError reports whether a store whose import failed with
+// err is kept as it is, and the open fails, rather than wiped for a cold
+// start. It is kept when a lease reconciliation failed, and when the caller
+// cancelled the open: the failure then says nothing of the store, and its own
+// error may or may not wrap the cancellation, depending on the call that met
+// it. The import only reads the store, so the next open restores it as the
+// last save left it. The open releases no result of the import, which would
+// remove the owner leases that the store's rows still point at.
+func keepStoreAfterImportError(ctx context.Context, err error) bool {
+	if errors.Is(err, errOwnerLeaseReconciliation) {
+		return true
+	}
+	if ctx.Err() != nil {
+		slog.Warn("dagql persistence import cancelled; keeping the store", "err", err)
+		return true
+	}
+	return false
 }
 
 // uncleanStore reports whether an engine's store was left by a stop that
@@ -3626,6 +3649,17 @@ type sharedResult struct {
 	// first use and was taken back (takeBackRefusedMerged). Guarded by
 	// egraphMu.
 	payloadRefused bool
+	// registered is set by putResultLocked, before the result enters
+	// resultsByID, and never cleared: a result that is, or once was, in the
+	// cache. A walk finds a result's frame by ID only through resultsByID, so
+	// the frame of a result that isn't registered can't be behind anything a
+	// walk memoized. Guarded by resultCallMu, which putResultLocked takes to
+	// set it and storeResultCall holds to read it; id, which putResultLocked's
+	// callers write under egraphMu alone, can't be read there. A plain bool
+	// because it sits in the padding after the bools above, where the entry
+	// has room (TestAnEntryFitsGosSizeClassOf576Bytes); an atomic.Bool is four
+	// bytes and doesn't fit. See registeredFrameReplacements.
+	registered bool
 
 	onRelease OnReleaseFunc
 	// deps tracks exact materialized child-result dependencies used for
@@ -4021,6 +4055,9 @@ func (res *sharedResult) storeResultCall(frame *ResultCall) {
 	res.resultCallMu.Lock()
 	if res.resultCall != nil && res.resultCall != frame {
 		resultCallFrameGeneration.Add(1)
+		if res.registered {
+			registeredFrameReplacements.Add(1)
+		}
 	}
 	res.resultCall = frame
 	if frame != nil {
@@ -6899,6 +6936,10 @@ func (c *Cache) cacheMetadataEstimateLocked() CacheMetadataEstimate {
 
 // putResultLocked registers res under its ID. Requires egraphMu for writing.
 func (c *Cache) putResultLocked(res *sharedResult) {
+	// Before the result can be found by its ID: see registeredFrameReplacements.
+	res.resultCallMu.Lock()
+	res.registered = true
+	res.resultCallMu.Unlock()
 	old := c.resultsByID[res.id]
 	if old == res {
 		return

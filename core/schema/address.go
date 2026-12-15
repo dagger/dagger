@@ -52,7 +52,7 @@ func resolveModuleRef(ctx context.Context, address *core.Address, typeName strin
 	if err != nil {
 		return true, err
 	}
-	if err := artifact.AssertType(parsed.Types); err != nil {
+	if err := artifact.AssertType(ctx, parsed.Types); err != nil {
 		return true, fmt.Errorf("resolve %q: %w", addr, err)
 	}
 	if artifact.TypeName != typeName {
@@ -61,7 +61,7 @@ func resolveModuleRef(ctx context.Context, address *core.Address, typeName strin
 
 	// Detect cycles on the canonical address, so spellings of one artifact
 	// cannot evade the guard during nested module construction.
-	normalized, err := artifact.URI(core.ArtifactURIOpts{DimensionKeys: true, Full: true})
+	normalized, err := artifact.URI(false)
 	if err != nil {
 		return true, err
 	}
@@ -112,14 +112,15 @@ func resolveWorkspaceArtifact(ctx context.Context, ws dagql.ObjectResult[*core.W
 }
 
 func resolveWorkspaceArtifactIn(ctx context.Context, ws dagql.ObjectResult[*core.Workspace], parsed *dagaddress.Address, uri string, include []string) (*core.Artifact, error) {
-	artifacts, err := (&workspaceSchema{}).collectArtifacts(ctx, ws, include)
+	// Share discovery across calls that resolve an address in this session.
+	artifacts, err := (&workspaceSchema{}).sessionArtifacts(ctx, ws, include)
 	if err != nil {
 		return nil, fmt.Errorf("resolve %q: %w", uri, err)
 	}
 	if err := checkArtifactAddressWorkspace(artifacts.Entries, parsed, uri); err != nil {
 		return nil, err
 	}
-	artifact, err := artifacts.ResolveURI(ctx, parsed, expandArtifacts)
+	artifact, err := artifacts.ResolveURI(ctx, parsed)
 	if err != nil {
 		return nil, fmt.Errorf("resolve %q: %w", uri, err)
 	}

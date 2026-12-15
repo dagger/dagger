@@ -188,13 +188,10 @@ func (s IncludeSource) loadLocalInclude(
 		return nil, nil, fmt.Errorf("path includes cannot be resolved here")
 	}
 
-	// The same rule as every other path in a workspace config: a leading "/"
-	// is the workspace root, anything else is relative to the including config.
-	resolved, err := workspace.ResolveSDKManagedPath(s.ConfigDir, include)
+	configPath, err := LocalIncludePath(s.ConfigDir, include)
 	if err != nil {
 		return nil, nil, err
 	}
-	configPath := includeConfigPath(resolved)
 	data, err := s.ReadWorkspaceFile(ctx, configPath)
 	if err != nil {
 		return nil, nil, fmt.Errorf("reading %s: %w", configPath, err)
@@ -204,6 +201,18 @@ func (s IncludeSource) loadLocalInclude(
 		return nil, nil, err
 	}
 	return cfg, pathIncludedModuleAddresser(path.Dir(configPath), s.ConfigDir), nil
+}
+
+// LocalIncludePath is the workspace path of the config file that a path
+// include of a config in configDir names.
+func LocalIncludePath(configDir, include string) (string, error) {
+	// The same rule as every other path in a workspace config: a leading "/"
+	// is the workspace root, anything else is relative to the including config.
+	resolved, err := workspace.ResolveSDKManagedPath(configDir, include)
+	if err != nil {
+		return "", err
+	}
+	return includeConfigPath(resolved), nil
 }
 
 // parseIncludedConfig rejects unknown fields the way loading a workspace's own

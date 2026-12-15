@@ -190,7 +190,7 @@ func planningListingOutcomes(ctx context.Context, t *testctx.T, c *dagger.Client
 	t.Cleanup(func() { _, _ = engine.Stop(ctx) })
 	for range 2 {
 		_, err := telemetrySplitClient(ctx, t, c, daggerCliFile(t, c), engine, cloud).
-			WithNewFile("/query.graphql", `{currentWorkspace{artifacts{__evaluationItems{uri}}}}`).
+			WithNewFile("/query.graphql", `{currentWorkspace{artifacts{items{uri}}}}`).
 			WithEnvVariable("CACHEBUSTER", rand.Text()).
 			WithExec([]string{"/bin/dagger", "query", "--doc", "/query.graphql", "-W", remoteRef}, core.ContainerWithExecOpts{DisableDaggerInDagger: true}).
 			Stdout(ctx)
@@ -202,7 +202,7 @@ func planningListingOutcomes(ctx context.Context, t *testctx.T, c *dagger.Client
 	}
 	var outcomes []string
 	for _, s := range readTelemetrySplitLines[span](ctx, t, cloud, "v1/traces.json.spans") {
-		if strings.HasSuffix(s.Name, ".__evaluationItems") {
+		if s.Name == "Artifacts.items" {
 			outcomes = append(outcomes, s.Attrs["dagger.io/cache.outcome"])
 		}
 	}
@@ -307,7 +307,7 @@ func (ChecksSuite) TestCheckPlanningFromGitAcrossSessions(ctx context.Context, t
 			remoteRef := workspaceSelectionRemoteRef(ctx, t, c, planningCollectionModule(t, c, policy))
 			first := workspaceIdentityExec(ctx, t, ctr, true, "check", "-W", remoteRef, "-l", "--all", "-f=cli")
 			second := workspaceIdentityExec(ctx, t, ctr, true, "check", "-W", remoteRef, "-l", "--all", "-f=cli")
-			require.Contains(t, first, "--probe-batch=")
+			require.Contains(t, first, "dag://#ProbeBatch.verify&probe-batch=")
 			require.NotEqual(t, first, second, "the second session must list the producer's new item")
 		})
 	}

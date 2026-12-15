@@ -41,12 +41,12 @@ defmodule Dagger.WorkspaceSDK do
   @doc """
   Generate the modules and clients managed by this SDK.
   """
-  @spec generate(t()) :: Dagger.Changeset.t()
+  @spec generate(t()) :: Dagger.Generator.t()
   def generate(%__MODULE__{} = workspace_sdk) do
     query_builder =
       workspace_sdk.query_builder |> QB.select("generate")
 
-    %Dagger.Changeset{
+    %Dagger.Generator{
       query_builder: query_builder,
       client: workspace_sdk.client
     }

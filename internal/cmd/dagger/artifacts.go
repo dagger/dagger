@@ -2,8 +2,6 @@ package daggercmd
 
 import (
 	"context"
-	"encoding/json"
-	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -11,7 +9,6 @@ import (
 	"dagger.io/dagger/core"
 
 	"dagger.io/dagger"
-	"github.com/Khan/genqlient/graphql"
 	"github.com/dagger/dagger/core/artifact"
 	"github.com/dagger/dagger/core/dagaddress"
 	"github.com/dagger/dagger/engine/client"
@@ -25,7 +22,7 @@ const artifactSelectorKeyFlag = "dagger.io/artifact-selector-key"
 const artifactDimensionFlag = "dagger.io/artifact-dimension"
 
 const artifactListType = "dagger.io/list-type"
-const artifactListCollection = "dagger.io/list-collection"
+const artifactListMatrix = "dagger.io/list-matrix"
 
 var listCmd = newListCommand()
 
@@ -35,16 +32,11 @@ func init() {
 
 func newListCommand() *cobra.Command {
 	cmd := &cobra.Command{
-		Use:   "list [TYPE | COLLECTION]",
-		Short: "List artifacts or collection items",
-		Long:  "List artifacts by type or collection. Use -a to expand collections.",
-		Args:  cobra.ArbitraryArgs,
-		RunE: func(cmd *cobra.Command, args []string) error {
-			if len(args) == 0 && !cmd.Flags().Changed("type") && len(artifactKeyFlags(cmd)) == 0 {
-				return cmd.Help()
-			}
-			return runArtifacts(cmd, args)
-		},
+		Use:               "list [TYPE | COLLECTION]",
+		Short:             "List artifacts or collection items",
+		Long:              "List artifact matrices by result type. Use -a to list their items.",
+		Args:              cobra.ArbitraryArgs,
+		RunE:              runArtifacts,
 		ValidArgsFunction: cobra.NoFileCompletions,
 	}
 	cmd.AddGroup(&cobra.Group{ID: "types", Title: "Types:"}, &cobra.Group{ID: "collections", Title: "Collections:"})
@@ -58,7 +50,7 @@ func newListCommand() *cobra.Command {
 func registerArtifactListFlags(cmd *cobra.Command) {
 	cmd.Flags().StringArray("module", nil, "Select artifacts from module `NAME`")
 	cmd.Flags().Lookup("module").Annotations = map[string][]string{artifactDimensionFlag: {artifact.ModuleDimension}}
-	cmd.Flags().BoolP("all", "a", false, "Expand collections and list each item")
+	cmd.Flags().BoolP("all", "a", false, "Expand matrices and list each item")
 	// Both aliases share one value, including explicit false.
 	absolute := new(bool)
 	cmd.Flags().BoolVar(absolute, "absolute", false, "Show absolute links (alias: --abs)")
@@ -70,13 +62,13 @@ func registerArtifactListFlags(cmd *cobra.Command) {
 func registerArtifactDimensionHelp(cmd *cobra.Command, dimensions, selected artifact.Dimensions) {
 	names := artifactDimensionFlagNames(cmd, dimensions)
 	var types []string
-	collections := map[string]bool{}
+	collections := map[string]*artifact.Dimension{}
 	for _, dimension := range dimensions {
 		if dimension.Kind == "TYPE" {
 			types = append(types, dimension.ItemType)
 		} else if dimension.CollectionType != "" {
 			types = append(types, dimension.CollectionType)
-			collections[dimension.CollectionType] = true
+			collections[dimension.CollectionType] = dimension
 		}
 	}
 	slices.Sort(types)
@@ -101,7 +93,7 @@ func registerArtifactDimensionHelp(cmd *cobra.Command, dimensions, selected arti
 			values := "dagger list " + cliName(dimension.CollectionType) + " -a"
 			if dimension.Kind == "TYPE" {
 				values = "dagger list --type=" + dimension.ItemType
-				if !collections[dimension.ItemType] {
+				if collections[dimension.ItemType] == nil {
 					for name, typ := range typeCommands {
 						if typ == dimension.ItemType {
 							values = "dagger list " + name
@@ -181,6 +173,10 @@ func artifactClientParams(params client.Params, addresses []string) (client.Para
 func artifactPaths(addresses []*dagaddress.Address, keys ...dagaddress.Pair) []string {
 	var paths []string
 	for _, addr := range addresses {
+		if len(addresses) > 1 && addr.Matrix != "" {
+			paths = append(paths, (&dagaddress.Address{Matrix: addr.Matrix}).String())
+			continue
+		}
 		// A type key can be a suffix. Resolve it against schema paths before
 		// narrowing discovery; only an explicit address path is exact here.
 		path := addr.Path
@@ -236,6 +232,9 @@ func applyArtifactFilters(cmd *cobra.Command, addr *dagaddress.Address, artifact
 // filterArtifactAddress applies the type and dimension filters of an address.
 // It does not apply the path: Workspace.artifacts(include:) selects it.
 func filterArtifactAddress(artifacts *core.Artifacts, addr *dagaddress.Address) *core.Artifacts {
+	if addr.Matrix != "" {
+		return artifacts.FilterURI(addr.String())
+	}
 	if len(addr.Types) > 0 {
 		// Only the engine knows which concrete types these names match.
 		artifacts = artifacts.FilterURI((&dagaddress.Address{Types: addr.Types}).String())
@@ -331,28 +330,22 @@ func runArtifacts(cmd *cobra.Command, addresses []string) error {
 		if err := bindArtifactDimensions(flags, defs); err != nil {
 			return err
 		}
-		selected, err := commandArtifacts(ctx, ec.Dagger(), ws, cmd, addresses, false, flags...)
+		selected, err := commandArtifacts(ctx, ec.Dagger(), ws, addresses, false, flags...)
 		if err != nil {
 			return err
 		}
-		selected = listArtifactTargets(selected, cmd, defs)
+		selected = listArtifactTargets(selected, cmd)
 		selected = applyArtifactFilters(cmd, &dagaddress.Address{}, selected)
 		return listArtifactSelection(ctx, ec.Dagger(), selected, cmd)
 	})
 }
 
-func listArtifactTargets(all *core.Artifacts, cmd *cobra.Command, definitions artifact.Dimensions) *core.Artifacts {
+func listArtifactTargets(all *core.Artifacts, cmd *cobra.Command) *core.Artifacts {
 	if typeName := cmd.Annotations[artifactListType]; typeName != "" {
 		return all.FilterTypes([]string{typeName})
 	}
-	if collectionType := cmd.Annotations[artifactListCollection]; collectionType != "" {
-		var dimensions []string
-		for _, dimension := range definitions {
-			if dimension.CollectionType == collectionType {
-				dimensions = append(dimensions, dimension.Identifier)
-			}
-		}
-		return all.FilterDimensions(dimensions)
+	if matrix := cmd.Annotations[artifactListMatrix]; matrix != "" {
+		return all.FilterURI(matrix)
 	}
 	return all
 }
@@ -376,6 +369,9 @@ func artifactDimensions(ctx context.Context, dag *dagger.Client, artifacts *core
 		return nil, err
 	}
 	definitions := res.Node.DimensionDefinitions
+	if !slices.ContainsFunc(definitions, func(d *artifact.Dimension) bool { return d.Identifier == artifact.NameDimension }) {
+		definitions = append(definitions, &artifact.Dimension{Identifier: artifact.NameDimension, Kind: "NAME", Name: "name"})
+	}
 	for _, typ := range res.Node.Types {
 		id := "type:" + typ.Name
 		if !slices.ContainsFunc(definitions, func(d *artifact.Dimension) bool { return d.Identifier == id }) {
@@ -456,65 +452,46 @@ func artifactTypeNames(types []commandListItem) []string {
 
 // artifactURIs prints one address per artifact, in the form filterUri accepts.
 func artifactURIs(ctx context.Context, dag *dagger.Client, artifacts *core.Artifacts, absolute bool) ([]string, error) {
-	items, err := readListedArtifactsMetadata(ctx, dag, artifacts, absolute, false)
+	id, err := artifacts.ID(ctx)
 	if err != nil {
 		return nil, err
 	}
-	lines := make([]string, 0, len(items))
-	for _, item := range items {
-		lines = append(lines, item.URI)
+	var res struct {
+		Node struct{ Items []struct{ URI string } }
+	}
+	err = dag.Do(ctx, &dagger.Request{Query: `query($id: ID!, $absolute: Boolean!) {
+		node(id:$id) { ... on Artifacts { items { uri(absolute:$absolute) } } }
+	}`, Variables: map[string]any{"id": id, "absolute": absolute}}, &dagger.Response{Data: &res})
+	if err != nil {
+		return nil, err
+	}
+	lines := make([]string, len(res.Node.Items))
+	for i, item := range res.Node.Items {
+		lines[i] = item.URI
 	}
 	return lines, nil
 }
 
 type listedArtifact struct {
-	ModuleFlag       string              `json:"-"`
-	OmitTypeKey      bool                `json:"-"`
-	OmitCLITypeKey   bool                `json:"-"`
-	CLIPath          string              `json:"-"`
-	Presence         []string            `json:"presence,omitempty"`
-	CollectionRoutes map[string][]string `json:"collectionRoutes,omitempty"`
-	DisplayKeys      map[string]string   `json:"-"`
-	PresenceNames    map[string]string   `json:"-"`
-	CollectionItem   bool                `json:"-"`
-	URI, Description string
-	ModuleName       string
-	LoadError        string
-	Name             string
-	Coordinates      []struct{ Dimension, Key string }
-	Path             []string
-	DimensionKeys    []struct{ Dimension, Key string }
-}
-
-func (item *listedArtifact) keysFromAddress(definitions artifact.Dimensions) error {
-	if item.DimensionKeys != nil {
-		return nil
-	}
-	address, err := dagaddress.Parse(item.URI)
-	if err != nil {
-		return err
-	}
-	if item.ModuleName != "" {
-		item.DimensionKeys = append(item.DimensionKeys, struct{ Dimension, Key string }{artifact.ModuleDimension, item.ModuleName})
-	}
-	var typeDimension string
-	for _, pair := range address.Query {
-		dimension, err := definitions.Resolve(pair.Dimension)
-		if err != nil {
-			return err
-		}
-		if strings.HasPrefix(dimension, "type:") {
-			typeDimension = dimension
-			continue
-		}
-		if pair.HasKey && dimension != artifact.ModuleDimension {
-			item.DimensionKeys = append(item.DimensionKeys, struct{ Dimension, Key string }{dimension, pair.Key})
-		}
-	}
-	if typeDimension != "" {
-		item.DimensionKeys = append(item.DimensionKeys, struct{ Dimension, Key string }{typeDimension, strings.Join(item.Path, "/")})
-	}
-	return nil
+	Matrix                     *dagaddress.Address `json:"-"`
+	TypeName                   string
+	ModuleFlag                 string            `json:"-"`
+	OmitTypeKey                bool              `json:"-"`
+	OmitCLITypeKey             bool              `json:"-"`
+	CLIPath                    string            `json:"-"`
+	Presence                   []string          `json:"presence,omitempty"`
+	DisplayKeys                map[string]string `json:"-"`
+	PresenceNames              map[string]string `json:"-"`
+	CollectionItem             bool              `json:"-"`
+	URI, GroupURI, Description string
+	ModuleName                 string
+	LoadError                  string
+	Name                       string
+	Coordinates                []struct{ Dimension, Key string }
+	Path                       []string
+	DimensionKeys              []struct{ Dimension, Key string }
+	// Reason says why a check is listed, when it is listed for a change.
+	Reason string `json:"-"`
 }
 
 // fullPath is the full path in the artifact's type key. URI is a projection,
@@ -534,119 +511,14 @@ func (item listedArtifact) fullPath() string {
 	return ""
 }
 
-func readListedArtifacts(ctx context.Context, dag *dagger.Client, selection *core.Artifacts, absolute, typed bool) ([]listedArtifact, error) {
-	id, err := selection.ID(ctx)
-	if err != nil {
-		return nil, err
-	}
-	var response struct {
-		Node struct {
-			Items       []listedArtifact
-			Definitions artifact.Dimensions
-		}
-	}
-	err = dag.Do(ctx, &dagger.Request{Query: `query($id: ID!, $absolute: Boolean!, $typeAssertion: Boolean!) {
-	 node(id: $id) { ... on Artifacts {
-	   definitions: dimensionDefinitions { kind identifier name qualifiedName itemType }
-	   items { uri(absolute: $absolute, typeAssertion: $typeAssertion) description moduleName path }
-	 } }
- }`, Variables: map[string]any{"id": id, "absolute": absolute, "typeAssertion": typed}}, &dagger.Response{Data: &response})
-	if err != nil {
-		return nil, err
-	}
-	for i := range response.Node.Items {
-		if err := response.Node.Items[i].keysFromAddress(response.Node.Definitions); err != nil {
-			return nil, err
-		}
-	}
-	return response.Node.Items, nil
+type artifactListOptions struct {
+	descriptions  bool
+	absolute      bool
+	linksOnly     bool
+	checkIdentity bool
 }
 
-// isMissingArtifactListingField reports whether an older engine rejected the
-// query because it lacks __listing. The client returns validation failures as
-// an HTTP error, before discovery runs. A resolver error must not trigger
-// another query, even if its message quotes the validator.
-func isMissingArtifactListingField(err error) bool {
-	const missing = `Cannot query field "__listing" on type "Artifacts".`
-	var httpErr *graphql.HTTPError
-	if !errors.As(err, &httpErr) || len(httpErr.Response.Errors) != 1 {
-		return false
-	}
-	gqlErr := httpErr.Response.Errors[0]
-	return gqlErr != nil && len(gqlErr.Path) == 0 && gqlErr.Extensions["code"] == "GRAPHQL_VALIDATION_FAILED" && strings.HasPrefix(gqlErr.Message, missing)
-}
-
-func isMissingArtifactSchemaListing(err error) bool {
-	if isMissingArtifactListingField(err) {
-		return true
-	}
-	var httpErr *graphql.HTTPError
-	if !errors.As(err, &httpErr) || len(httpErr.Response.Errors) != 1 {
-		return false
-	}
-	gqlErr := httpErr.Response.Errors[0]
-	return gqlErr != nil && len(gqlErr.Path) == 0 && gqlErr.Extensions["code"] == "GRAPHQL_VALIDATION_FAILED" &&
-		strings.HasPrefix(gqlErr.Message, `Unknown argument "schema" on field "Artifacts.__listing".`)
-}
-
-func readArtifactSchemaListing(ctx context.Context, dag *dagger.Client, selection *core.Artifacts, absolute bool) ([]listedArtifact, bool, error) {
-	id, err := selection.ID(ctx)
-	if err != nil {
-		return nil, false, err
-	}
-	var response struct{ Node struct{ Listing string } }
-	err = dag.Do(ctx, &dagger.Request{Query: `query($id: ID!, $absolute: Boolean!) {
-  node(id:$id) { ... on Artifacts { listing:__listing(schema:true, absolute:$absolute, typeAssertion:true) } }
-}`, Variables: map[string]any{"id": id, "absolute": absolute}}, &dagger.Response{Data: &response})
-	if isMissingArtifactSchemaListing(err) {
-		return nil, false, nil
-	}
-	if err != nil {
-		return nil, false, err
-	}
-	var items []listedArtifact
-	if err := json.Unmarshal([]byte(response.Node.Listing), &items); err != nil {
-		return nil, true, err
-	}
-	return items, true, nil
-}
-
-func readListedArtifactsMetadata(ctx context.Context, dag *dagger.Client, selection *core.Artifacts, absolute, typed bool) ([]listedArtifact, error) {
-	id, err := selection.ID(ctx)
-	if err != nil {
-		return nil, err
-	}
-	var response struct {
-		Node struct {
-			Listing     string
-			Definitions artifact.Dimensions
-		}
-	}
-	err = dag.Do(ctx, &dagger.Request{Query: `query($id: ID!, $absolute: Boolean!, $typeAssertion: Boolean!) {
-	 node(id: $id) { ... on Artifacts {
-	   definitions: dimensionDefinitions { kind identifier name qualifiedName itemType }
-	   listing: __listing(absolute: $absolute, typeAssertion: $typeAssertion)
-	 } }
- }`, Variables: map[string]any{"id": id, "absolute": absolute, "typeAssertion": typed}}, &dagger.Response{Data: &response})
-	if err != nil {
-		if isMissingArtifactListingField(err) {
-			return readListedArtifacts(ctx, dag, selection, absolute, typed)
-		}
-		return nil, err
-	}
-	var items []listedArtifact
-	if err := json.Unmarshal([]byte(response.Node.Listing), &items); err != nil {
-		return nil, fmt.Errorf("decode artifact listing metadata: %w", err)
-	}
-	for i := range items {
-		if err := items[i].keysFromAddress(response.Node.Definitions); err != nil {
-			return nil, err
-		}
-	}
-	return items, nil
-}
-
-func readListedDimensionItems(ctx context.Context, dag *dagger.Client, selection *core.Artifacts, dimension *artifact.Dimension, absolute bool) ([]listedArtifact, error) {
+func readListedArtifacts(ctx context.Context, dag *dagger.Client, selection *core.Artifacts, opts artifactListOptions) ([]listedArtifact, error) {
 	id, err := selection.ID(ctx)
 	if err != nil {
 		return nil, err
@@ -654,38 +526,36 @@ func readListedDimensionItems(ctx context.Context, dag *dagger.Client, selection
 	var response struct {
 		Node struct{ Items []listedArtifact }
 	}
-	query := `query($id: ID!, $dimension: String!, $absolute: Boolean!) {
-  node(id: $id) { ... on Artifacts {
-    items: dimensionItems(dimension: $dimension) { uri(absolute: $absolute, typeAssertion: true) description moduleName path coordinates:dimensionKeys(all:true) { dimension key } }
-  } }
- }`
-	variables := map[string]any{"id": id, "dimension": dimension.Identifier, "absolute": absolute}
-	err = dag.Do(ctx, &dagger.Request{Query: query, Variables: variables}, &dagger.Response{Data: &response})
-	if err != nil && strings.Contains(err.Error(), "Unknown argument") && strings.Contains(err.Error(), "all") {
-		query = strings.Replace(query, "dimensionKeys(all:true)", "dimensionKeys", 1)
-		err = dag.Do(ctx, &dagger.Request{Query: query, Variables: variables}, &dagger.Response{Data: &response})
+	read := func(fields string) error {
+		query := `query($id: ID!, $absolute: Boolean!) { node(id: $id) { ... on Artifacts {
+			items { uri(absolute: $absolute) typeName ` + fields + ` }
+		} } }`
+		return dag.Do(ctx, &dagger.Request{Query: query, Variables: map[string]any{"id": id, "absolute": opts.absolute}}, &dagger.Response{Data: &response})
 	}
-	if err != nil {
+	fields := ""
+	if opts.checkIdentity {
+		fields = "moduleName path loadError description coordinates: dimensionKeys { dimension key }"
+	} else if opts.descriptions {
+		fields = "description"
+	}
+	if err := read(fields); err != nil {
 		return nil, err
+	}
+	if !opts.checkIdentity && !opts.linksOnly && slices.ContainsFunc(response.Node.Items, func(item listedArtifact) bool { return !strings.Contains(item.URI, "#") }) {
+		if err := read("moduleName loadError description"); err != nil {
+			return nil, err
+		}
 	}
 	for i := range response.Node.Items {
 		item := &response.Node.Items[i]
-		item.CollectionItem = true
-		legacy := slices.ContainsFunc(item.Coordinates, func(k struct{ Dimension, Key string }) bool { return strings.HasPrefix(k.Dimension, "type:") })
-		if legacy {
-			item.DimensionKeys = item.Coordinates
-			item.Coordinates = nil
-			continue
+		addr, err := dagaddress.Parse(item.URI)
+		if err != nil {
+			return nil, err
 		}
-		for _, coordinate := range item.Coordinates {
-			if coordinate.Dimension == "name" {
-				item.Name = coordinate.Key
-				continue
-			}
-			item.DimensionKeys = append(item.DimensionKeys, coordinate)
-		}
-		if dimension.ItemType != "" {
-			item.DimensionKeys = append(item.DimensionKeys, struct{ Dimension, Key string }{"type:" + dimension.ItemType, strings.Join(item.Path, "/")})
+		if addr.Matrix == "" {
+			item.CLIPath = item.URI
+		} else {
+			item.Matrix = addr
 		}
 	}
 	return response.Node.Items, nil
@@ -710,10 +580,60 @@ func registerArtifactFilters(ctx context.Context, dag *dagger.Client, cmd *cobra
 		selected = append(selected, &artifact.Dimension{Identifier: artifact.ModuleDimension, Kind: "MODULE", Name: "module"})
 	}
 	registerArtifactDimensionHelp(cmd, dimensions, selected)
-	paths, err := readArtifactListPaths(ctx, dag, all)
+	if len(types) == 0 {
+		types = []string{}
+		for _, dim := range selected {
+			if dim.Kind == "TYPE" {
+				types = append(types, dim.ItemType)
+			}
+		}
+	}
+	id, err := all.ID(ctx)
 	if err != nil {
 		return err
 	}
-	registerArtifactModuleFlags(cmd, dimensions, selected, paths)
+	collections := []string{}
+	for _, d := range dimensions {
+		if d.Kind == "COLLECTION" {
+			collections = append(collections, d.Identifier)
+		}
+	}
+	type scope struct {
+		Modules []struct{ Name string }
+		Static  struct {
+			Items []struct{ ModuleName string }
+		}
+	}
+	var response struct {
+		Node struct {
+			scope
+			FilterTypes scope
+		}
+	}
+	err = dag.Do(ctx, &dagger.Request{Query: `query($id: ID!, $types: [String!]!, $collections: [String!]!) {
+  node(id: $id) { ... on Artifacts { ...moduleFlags filterTypes(types: $types) { ...moduleFlags } } }
+}
+fragment moduleFlags on Artifacts {
+  modules { name }
+  static: filterDimensions(dimensions: $collections, exclude: true) { items { moduleName } }
+}`, Variables: map[string]any{"id": id, "types": types, "collections": collections}}, &dagger.Response{Data: &response})
+	if err != nil {
+		return err
+	}
+	names := func(s scope) []string {
+		var names []string
+		for _, module := range s.Modules {
+			names = append(names, module.Name)
+		}
+		// Static artifacts can name a provider without a loaded Module.
+		for _, item := range s.Static.Items {
+			if item.ModuleName != "" {
+				names = append(names, item.ModuleName)
+			}
+		}
+		slices.Sort(names)
+		return slices.Compact(names)
+	}
+	registerArtifactModuleFlags(cmd, dimensions, names(response.Node.scope), names(response.Node.FilterTypes))
 	return nil
 }

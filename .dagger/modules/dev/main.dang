@@ -77,7 +77,12 @@ type Dev {
     cloudToken: Secret,
     cloudUrl: String! = "",
   ): Directory! {
-    let engine = engineDev(ws: ws).withImageEntries
+    # What is deployed is for a person to use, who reads the version it
+    # reports, so it carries the checkout's commit.
+    let commit = ws.git.head.commitSHA rescue ""
+    let dirty = (!ws.git.uncommitted.isEmpty) rescue false
+
+    let engine = engineDev(ws: ws, vcsCommit: commit, vcsDirty: dirty).withImageEntries
 
     # Bake the dev engine's provisioning URL into the CLI, so a bare `dagger`
     # from ./bin reaches this container instead of provisioning its own.
@@ -90,7 +95,7 @@ type Dev {
     # Parallel: the CLI build is independent of the engine, so the engine is
     # already coming up while the host CLI is still linking.
     let built = {{
-      cli: cliDev(runnerHost: runnerHost, ws: ws)
+      cli: cliDev(runnerHost: runnerHost, vcsCommit: commit, vcsDirty: dirty)
         .devBinaries(platform: platform ?? defaultPlatform),
 
       started: engine

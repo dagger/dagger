@@ -25,6 +25,9 @@ var cliDevSourceIgnore = []string{
 	"!core/sdk/sdkmeta/sdks.json",
 }
 
-func (dev *EngineDev) cliDevSource() *dagger.Directory {
+// The engine's source as cli-dev takes it: what a CLI of this source is built
+// from. A CLI is built from it, rather than from cli-dev's default path, so
+// that a check that builds one holds the source.
+func (dev *EngineDev) CLISource() *dagger.Directory {
 	return dev.Source.Filter(dagger.DirectoryFilterOpts{Exclude: cliDevSourceIgnore})
 }

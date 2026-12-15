@@ -715,6 +715,10 @@ type execMountState struct {
 	CacheDir string
 
 	ApplyOutput func(bkcache.ImmutableRef) error
+	// OutputKind is the kind of mount whose output ApplyOutput installs, when
+	// it has an input snapshot that the output may keep (see
+	// keepUnchangedOutput).
+	OutputKind execOutputKind
 
 	ActiveRef       bkcache.MutableRef
 	OutputMutable   bkcache.MutableRef
@@ -1713,12 +1717,21 @@ func (state *ContainerExecState) evaluateOutputs(ctx context.Context, container 
 				}
 
 				if state.OutputMutable != nil {
-					committed, err := state.OutputMutable.Commit(ctx)
-					if err != nil {
-						return fmt.Errorf("error committing %s: %w", state.OutputMutable.ID(), err)
+					if kept := keepUnchangedOutput(ctx, cache, state); kept != nil {
+						unused := state.OutputMutable
+						state.OutputMutable = nil
+						state.OutputImmutable = kept
+						if err := unused.Release(ctx); err != nil {
+							return fmt.Errorf("error releasing unchanged %s: %w", unused.ID(), err)
+						}
+					} else {
+						committed, err := state.OutputMutable.Commit(ctx)
+						if err != nil {
+							return fmt.Errorf("error committing %s: %w", state.OutputMutable.ID(), err)
+						}
+						state.OutputMutable = nil
+						state.OutputImmutable = committed
 					}
-					state.OutputMutable = nil
-					state.OutputImmutable = committed
 				}
 
 				if state.OutputImmutable == nil {
@@ -1898,6 +1911,7 @@ func (state *ContainerExecState) evaluateOutputs(ctx context.Context, container 
 			Selector:    "/",
 			MountType:   pb.MountType_BIND,
 			ApplyOutput: rootOutputBinding,
+			OutputKind:  execOutputRootfs,
 		}
 		if inputRootFS != nil {
 			if rootfs, ok := inputRootFS.Peek(); ok && rootfs != nil {
@@ -2012,6 +2026,12 @@ func (state *ContainerExecState) evaluateOutputs(ctx context.Context, container 
 
 			if output := mountOutputBindings[i]; output != nil && !mountState.Readonly {
 				mountState.ApplyOutput = output
+				switch {
+				case ctrMount.DirectorySource != nil:
+					mountState.OutputKind = execOutputDirectory
+				case ctrMount.FileSource != nil:
+					mountState.OutputKind = execOutputFile
+				}
 			}
 			if err := materializeState(mountState); err != nil {
 				return failPrepare(err)
@@ -2434,12 +2454,21 @@ func (state *ContainerExecState) evaluateOutputs(ctx context.Context, container 
 				UseRecipeIDsByDefault: execMD != nil && execMD.UseRecipeIDsByDefault,
 				EngineWork:            state.EngineWork,
 			}
+			// A plain exec's clients have no FunctionCall record to carry the
+			// agent this exec runs for, so its metadata does (lineage only;
+			// see inheritedAgentHandle). A function runtime's clients get it
+			// from their own call's record instead.
+			if state.FunctionCall == nil {
+				nestedClientMetadata.LineageAgent = lineageAgentHandle(ctx)
+			}
 		}
 
 		procInfo := executor.ProcessInfo{Meta: meta}
 		if opts.Stdin != "" {
 			procInfo.Stdin = io.NopCloser(strings.NewReader(opts.Stdin))
 		}
+
+		stampUnchangedOutputs(ctx, mountStates)
 
 		execErrCh := make(chan error, 1)
 		go func() {

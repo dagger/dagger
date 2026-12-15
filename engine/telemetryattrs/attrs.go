@@ -258,6 +258,17 @@ const (
 	// provider-reported figure. (int64)
 	LLMToolResultTokensAttr = "dagger.io/llm.tool.result_tokens" //nolint:gosec // attribute name, not a credential
 
+	// LLMRequestIDAttr is set on the LLM token gauges (llm.input_tokens and
+	// friends) with an ID unique to one provider request attempt. A provider
+	// records cumulative usage while a request streams, and every request of
+	// an agent shares the span the gauges also carry, so without it two
+	// requests would form one gauge series: the SDK would keep only the
+	// later one's value per export, and a consumer summing a series'
+	// increases would miss the rest. IDs sort by the request's start, so a
+	// consumer showing one value per span can pick the latest request's
+	// among points exported together. (string)
+	LLMRequestIDAttr = "dagger.io/llm.request.id"
+
 	// LLM message origin (dagger.io/llm.origin.*).
 	//
 	// Stamped on a user-role LLM message span whose message arrived through

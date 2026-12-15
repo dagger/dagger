@@ -1967,6 +1967,13 @@ func (c *Client) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if err != nil && !errors.Is(err, context.Canceled) {
 		panic(err) // don't write header because we already wrote to the body, which isn't allowed
 	}
+	// Forward trailers, such as the status of a gRPC call. They are known
+	// only once the body is read.
+	for k, vs := range resp.Trailer {
+		for _, v := range vs {
+			w.Header().Add(http.TrailerPrefix+k, v)
+		}
+	}
 }
 
 // writeSessionLost answers a request on a session the engine has retired. A

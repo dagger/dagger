@@ -95,8 +95,8 @@ type User {
 		}
 		out, err := base.With(daggerExec("check", "--progress=report")).CombinedOutput(ctx)
 		require.NoError(t, err, out)
-		require.Regexp(t, `one/run.*OK`, out)
-		require.Regexp(t, `two/run.*OK`, out)
+		require.Regexp(t, `One\.run .*OK`, out)
+		require.Regexp(t, `Two\.run .*OK`, out)
 	})
 
 	t.Run("two modules under one name", func(ctx context.Context, t *testctx.T) {
@@ -1757,6 +1757,7 @@ func (DockerfileSuite) TestCrossSessionDockerbuildSockets(ctx context.Context, t
 
 func (ModuleSuite) TestCrossSessionGitSockets(ctx context.Context, t *testctx.T) {
 	tc := getVCSTestCase(t, "git@ssh.bitbucket.org:dagger-modules/private-modules-test.git")
+	skipBitbucketWorkspaceDeactivated(t, tc.gitTestRepoRef)
 	url := tc.gitTestRepoRef
 	ref := tc.gitTestRepoCommit
 

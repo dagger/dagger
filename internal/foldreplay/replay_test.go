@@ -77,7 +77,7 @@ func BenchmarkFoldReplay(b *testing.B) {
 // or of a dagger command run now, whose CLI forwards every span of its
 // session, the engine's included, to the capture:
 //
-//	go test ./internal/foldreplay -run TestFoldCapture -foldreplay.capture run.otlp -foldreplay.cmd "dagger call engine-dev test --run TestFoo"
+//	go test ./internal/foldreplay -run TestFoldCapture -foldreplay.capture run.otlp -foldreplay.cmd "dagger call engine-tests test --run TestFoo"
 //
 // Each flag has an environment variable too (DAGGER_FOLD_CAPTURE, _TRACE,
 // _CMD, _DIR).

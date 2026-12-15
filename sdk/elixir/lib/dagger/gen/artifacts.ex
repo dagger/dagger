@@ -154,32 +154,6 @@ defmodule Dagger.Artifacts do
   end
 
   @doc """
-  List collection items represented in this selection. Retain the source selection's visible dimensions without evaluating item values.
-  """
-  @spec dimension_items(t(), String.t()) :: {:ok, [Dagger.Artifact.t()]} | {:error, term()}
-  def dimension_items(%__MODULE__{} = artifacts, dimension) do
-    query_builder =
-      artifacts.query_builder
-      |> QB.select("dimensionItems")
-      |> QB.put_arg("dimension", dimension)
-      |> QB.select("id")
-
-    with {:ok, items} <- Client.execute(artifacts.client, query_builder) do
-      {:ok,
-       for %{"id" => id} <- items do
-         %Dagger.Artifact{
-           query_builder:
-             QB.query()
-             |> QB.select("node")
-             |> QB.put_arg("id", id)
-             |> QB.inline_fragment("Artifact"),
-           client: artifacts.client
-         }
-       end}
-    end
-  end
-
-  @doc """
   List keys represented in this selection for the given dimension, sorted with no duplicates.
   """
   @spec dimension_keys(t(), String.t()) :: {:ok, [String.t()]} | {:error, term()}
@@ -191,7 +165,7 @@ defmodule Dagger.Artifacts do
   end
 
   @doc """
-  List dimensions whose cells differ across selected rows. Missing cells differ from present keys.
+  List the dimensions of the selected matrix rows.
   """
   @spec dimensions(t(), [{:all, boolean() | nil}]) :: {:ok, [String.t()]} | {:error, term()}
   def dimensions(%__MODULE__{} = artifacts, optional_args \\ []) do
@@ -338,11 +312,7 @@ defmodule Dagger.Artifacts do
   end
 
   @doc """
-  Apply a DAG address as one filter: the chain of path, type, and dimension-key filters it encodes.
-
-  The scheme is optional. The path may be a pattern; an empty path selects all artifacts.
-
-  A module that failed to load keeps its load failure when the module could hold what the address selects, as with every filter (see Artifacts).
+  Select artifacts by matrix, field path, type, and dimension keys.
   """
   @spec filter_uri(t(), String.t()) :: Dagger.Artifacts.t()
   def filter_uri(%__MODULE__{} = artifacts, uri) do
@@ -390,6 +360,29 @@ defmodule Dagger.Artifacts do
   end
 
   @doc """
+  List matrices from the selected schema, including empty collections, without resolving collection keys. Module load failures have no matrix.
+  """
+  @spec matrices(t()) :: {:ok, [Dagger.ArtifactMatrix.t()]} | {:error, term()}
+  def matrices(%__MODULE__{} = artifacts) do
+    query_builder =
+      artifacts.query_builder |> QB.select("matrices") |> QB.select("id")
+
+    with {:ok, items} <- Client.execute(artifacts.client, query_builder) do
+      {:ok,
+       for %{"id" => id} <- items do
+         %Dagger.ArtifactMatrix{
+           query_builder:
+             QB.query()
+             |> QB.select("node")
+             |> QB.put_arg("id", id)
+             |> QB.inline_fragment("ArtifactMatrix"),
+           client: artifacts.client
+         }
+       end}
+    end
+  end
+
+  @doc """
   List the modules represented in this selection without evaluating artifact values.
   """
   @spec modules(t()) :: {:ok, [Dagger.Module.t()]} | {:error, term()}
@@ -424,38 +417,6 @@ defmodule Dagger.Artifacts do
       query_builder: query_builder,
       client: artifacts.client
     }
-  end
-
-  @doc """
-  List selected schema paths, including empty collections. Does not read runtime values. Applies type keys and collection presence; collection key values require items.
-  """
-  @spec path_definitions(t(), [
-          {:absolute, boolean() | nil},
-          {:type_assertion, boolean() | nil},
-          {:dimension, String.t() | nil}
-        ]) :: {:ok, [Dagger.ArtifactPath.t()]} | {:error, term()}
-  def path_definitions(%__MODULE__{} = artifacts, optional_args \\ []) do
-    query_builder =
-      artifacts.query_builder
-      |> QB.select("pathDefinitions")
-      |> QB.maybe_put_arg("absolute", optional_args[:absolute])
-      |> QB.maybe_put_arg("typeAssertion", optional_args[:type_assertion])
-      |> QB.maybe_put_arg("dimension", optional_args[:dimension])
-      |> QB.select("id")
-
-    with {:ok, items} <- Client.execute(artifacts.client, query_builder) do
-      {:ok,
-       for %{"id" => id} <- items do
-         %Dagger.ArtifactPath{
-           query_builder:
-             QB.query()
-             |> QB.select("node")
-             |> QB.put_arg("id", id)
-             |> QB.inline_fragment("ArtifactPath"),
-           client: artifacts.client
-         }
-       end}
-    end
   end
 
   @doc """

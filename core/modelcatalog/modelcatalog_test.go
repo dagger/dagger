@@ -32,7 +32,7 @@ func TestCopilotCatalog(t *testing.T) {
 	// These vendor spellings have metadata in their own catalogs, but not in
 	// Copilot's. Never borrow their windows for an unknown Copilot model.
 	for provider, model := range map[string]string{
-		"anthropic": "claude-sonnet-4-5", "openai": "gpt-5.5-pro", "google": "gemini-2.5-flash",
+		"anthropic": "claude-sonnet-4-6", "openai": "gpt-5.5-pro", "google": "gemini-2.5-flash",
 	} {
 		_, ok := modelcatalog.Lookup(provider, model)
 		require.True(t, ok, model)
@@ -59,9 +59,9 @@ func TestNormalizeModelID(t *testing.T) {
 func TestLookup(t *testing.T) {
 	// Known catalogued model, in a few equivalent spellings.
 	for _, id := range []string{
-		"claude-sonnet-4-5",
-		"claude-sonnet-4-5-20250929",
-		"anthropic/claude-sonnet-4-5",
+		"claude-haiku-4-5",
+		"claude-haiku-4-5-20251001",
+		"anthropic/claude-haiku-4-5",
 	} {
 		m, ok := modelcatalog.Lookup("anthropic", id)
 		require.True(t, ok, "expected %q to resolve", id)
@@ -71,6 +71,14 @@ func TestLookup(t *testing.T) {
 	// openai-codex shares the OpenAI catalog.
 	_, ok := modelcatalog.Lookup("openai-codex", "gpt-5.6-sol")
 	assert.True(t, ok)
+
+	// gpt-6.3-astra is catalogued for both OpenAI providers.
+	for _, provider := range []string{"openai", "openai-codex"} {
+		m, ok := modelcatalog.Lookup(provider, "gpt-6.3-astra")
+		require.True(t, ok, provider)
+		assert.Equal(t, int64(1050000), m.ContextWindow, provider)
+		assert.Equal(t, int64(128000), m.DefaultMaxTokens, provider)
+	}
 
 	// Unknown provider and unknown model both miss.
 	_, ok = modelcatalog.Lookup("local", "qwen3")
@@ -88,6 +96,7 @@ func TestEndpointType(t *testing.T) {
 		{"github-copilot", "claude-sonnet-5.5", catwalk.TypeCompletions},
 		{"github-copilot", "gpt-6-luna-decisions", catwalk.TypeCompletions},
 		{"openai", "gpt-6.2-sol", catwalk.TypeResponses},
+		{"openai", "gpt-6.3-astra", catwalk.TypeResponses},
 		{"anthropic", "claude-sonnet-5-5", catwalk.TypeMessages},
 		{"github-copilot", "unknown", ""},
 		{"unknown", "gpt-6.2-sol", ""},
@@ -127,17 +136,17 @@ func TestDefaultSmallModel(t *testing.T) {
 }
 
 func TestCost(t *testing.T) {
-	// claude-sonnet-4-5: $3/1M in, $15/1M out, $3.75/1M cache-write, $0.30/1M
+	// claude-sonnet-4-6: $3/1M in, $15/1M out, $3.75/1M cache-write, $0.30/1M
 	// cache-read. 1M of each exercises the per-field mapping directly.
 	const M = 1_000_000
-	got := modelcatalog.Cost("anthropic", "claude-sonnet-4-5", M, M, M, M)
+	got := modelcatalog.Cost("anthropic", "claude-sonnet-4-6", M, M, M, M)
 	// 3 (in) + 15 (out) + 0.30 (cache read) + 3.75 (cache write)
 	assert.InDelta(t, 3+15+0.30+3.75, got, 1e-9)
 
 	// Cache reads are far cheaper than cache writes: swapping them changes the
 	// total, proving the read/write fields aren't transposed.
-	readHeavy := modelcatalog.Cost("anthropic", "claude-sonnet-4-5", 0, 0, M, 0)
-	writeHeavy := modelcatalog.Cost("anthropic", "claude-sonnet-4-5", 0, 0, 0, M)
+	readHeavy := modelcatalog.Cost("anthropic", "claude-sonnet-4-6", 0, 0, M, 0)
+	writeHeavy := modelcatalog.Cost("anthropic", "claude-sonnet-4-6", 0, 0, 0, M)
 	assert.InDelta(t, 0.30, readHeavy, 1e-9)
 	assert.InDelta(t, 3.75, writeHeavy, 1e-9)
 	assert.Less(t, readHeavy, writeHeavy)

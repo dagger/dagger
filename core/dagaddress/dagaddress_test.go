@@ -14,6 +14,18 @@ func TestParse(t *testing.T) {
 		str   string
 	}{
 		{
+			value: "dag://#GolangTest.test&golang-test=TestFoo%23bar%0A",
+			want: Address{HasScheme: true, Matrix: "GolangTest.test", Query: []Pair{
+				{Dimension: "golang-test", Key: "TestFoo#bar\n", HasKey: true},
+			}},
+			str: "dag://#GolangTest.test&golang-test=TestFoo%23bar%0A",
+		},
+		{
+			value: "dag://github.com/dagger/dagger@release/v1#GolangPackage",
+			want:  Address{HasScheme: true, Absolute: true, Workspace: "github.com/dagger/dagger", Version: "release/v1", Matrix: "GolangPackage"},
+			str:   "dag://github.com/dagger/dagger@release/v1#GolangPackage",
+		},
+		{
 			value: "",
 			want:  Address{},
 			str:   "dag://",
@@ -127,6 +139,9 @@ func TestParseErrors(t *testing.T) {
 	for _, tc := range []struct{ value, want string }{
 		{"https://github.com/dagger/dagger", "not a DAG address"},
 		{"docker://alpine", "not a DAG address"},
+		{"dag://#Type..field", "invalid matrix name"},
+		{"dag://#", "invalid matrix name"},
+		{"dag://path#Type.field", "a matrix cannot have a field path"},
 		{"dag+://base", "empty type in scheme"},
 		{"dag://github.com/dagger/dagger@main", "tree addresses are not supported"},
 		{"dag://@main:base", "empty workspace or version"},

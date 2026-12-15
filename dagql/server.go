@@ -2574,11 +2574,17 @@ func (s *Server) resolvePath(ctx context.Context, self AnyObjectResult, sel Sele
 			return s.resolveLeafList(ctx, val, enum)
 		}
 
-		// Has subselections - resolve in parallel
+		// Has subselections - resolve in parallel, in the list's start order
+		// (see ScheduledEnumerable). The pool starts tasks in the order they
+		// are given.
 		length := enum.Len()
+		order, err := startOrder(enum, length)
+		if err != nil {
+			return nil, err
+		}
 		results := make([]any, length) // TODO subtle: favor [] over null result
 		p := pool.New().WithErrors().WithMaxGoroutines(maxConcurrentResolvers)
-		for nth := 1; nth <= length; nth++ {
+		for _, nth := range order {
 			p.Go(func() error {
 				elemVal, err := s.loadNthValue(ctx, val, nth, false)
 				if err != nil {

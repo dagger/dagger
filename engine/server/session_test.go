@@ -31,6 +31,7 @@ import (
 	"github.com/dagger/dagger/internal/buildkit/util/flightcontrol"
 	telemetry "github.com/dagger/otel-go"
 	"github.com/opencontainers/go-digest"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/vito/go-sse/sse"
 	"go.opentelemetry.io/otel/attribute"
@@ -960,6 +961,7 @@ func TestClientMetadataBootstrapDeepCloneAndScopeSnapshot(t *testing.T) {
 		WorkspaceEnv:          &workspaceEnv,
 		UseRecipeIDsByDefault: true,
 		SDKEntrypoint:         true,
+		LineageAgent:          "worker",
 	}
 	client := &clientRuntime{clientRecord: &clientRecord{clientID: input.ClientID, accepting: true}}
 	sess := &daggerSession{}
@@ -983,6 +985,7 @@ func TestClientMetadataBootstrapDeepCloneAndScopeSnapshot(t *testing.T) {
 	require.Equal(t, "main", lookupAgain.Labels["branch"])
 	require.Equal(t, "github.com/acme/extra@v1", lookupAgain.ExtraModules[0].Ref)
 	require.True(t, lookupAgain.SDKEntrypoint)
+	require.Equal(t, "worker", lookupAgain.LineageAgent)
 
 	lease := engine.NewClientLifecycleLease(engine.ClientLeaseRequest, "test", func() {}, nil)
 	scope, err := engine.NewClientScope(client.clientMetadata, lease)
@@ -998,6 +1001,7 @@ func TestClientMetadataBootstrapDeepCloneAndScopeSnapshot(t *testing.T) {
 	require.Equal(t, "ci", *first.WorkspaceEnv)
 	require.True(t, first.UseRecipeIDsByDefault)
 	require.True(t, first.SDKEntrypoint)
+	require.Equal(t, "worker", first.LineageAgent)
 
 	first.Labels["branch"] = "lookup-mutated"
 	first.ExtraModules[0].Ref = "lookup-mutated"
@@ -5590,6 +5594,7 @@ func TestNestedClientMetadataForRequest(t *testing.T) {
 			WorkspaceModuleScope:  "parent-scope",
 			UseRecipeIDsByDefault: true,
 			SDKEntrypoint:         true,
+			LineageAgent:          "worker",
 		}
 	}
 
@@ -5616,6 +5621,7 @@ func TestNestedClientMetadataForRequest(t *testing.T) {
 		require.Empty(t, md.WorkspaceModuleScope)
 		require.True(t, md.UseRecipeIDsByDefault)
 		require.True(t, md.SDKEntrypoint)
+		require.Equal(t, "worker", md.LineageAgent)
 
 		base.AllowedLLMModules[0] = "mutated"
 		require.Equal(t, []string{"parent"}, md.AllowedLLMModules)
@@ -5682,16 +5688,19 @@ func TestNestedClientMetadataForRequest(t *testing.T) {
 		base := baseMetadata()
 		base.UseRecipeIDsByDefault = false
 		base.SDKEntrypoint = false
+		base.LineageAgent = ""
 		forwarded := engine.ClientMetadata{
 			ClientVersion:         "v-test",
 			UseRecipeIDsByDefault: true,
 			SDKEntrypoint:         true,
+			LineageAgent:          "forged",
 		}
 
 		md := nestedClientMetadataForRequest(forwarded.AppendToHTTPHeaders(http.Header{}), base)
 
 		require.False(t, md.UseRecipeIDsByDefault)
 		require.False(t, md.SDKEntrypoint)
+		require.Empty(t, md.LineageAgent)
 	})
 }
 
@@ -5984,6 +5993,61 @@ func TestReadWorkspaceLockStateDoesNotWriteInvalidLock(t *testing.T) {
 	require.Empty(t, lock.Entries())
 	require.Contains(t, reader.files, lockPath)
 	require.Equal(t, lockContents, reader.files[lockPath])
+}
+
+func TestSessionKeepsRemoteWorkspaceLocks(t *testing.T) {
+	t.Parallel()
+
+	loads := 0
+	pinned := func(digest string) func() (*workspace.Lock, error) {
+		return func() (*workspace.Lock, error) {
+			loads++
+			lock := workspace.NewLock()
+			return lock, lock.SetLookup("", "oci-sha", []any{"alpine:latest"}, digest)
+		}
+	}
+	digestOf := func(lock *workspace.Lock) string {
+		digest, _ := lock.GetLookup("", "oci-sha", []any{"alpine:latest"})
+		return digest
+	}
+	sess := &daggerSession{}
+	tree := remoteLockKey{lockPath: "dagger.lock", root: 1}
+
+	_, err := sess.keptRemoteLock(tree, func() (*workspace.Lock, error) {
+		return nil, errors.New("tree not readable")
+	})
+	require.ErrorContains(t, err, "tree not readable")
+
+	first, err := sess.keptRemoteLock(tree, pinned("sha256:a"))
+	require.NoError(t, err)
+	require.Equal(t, "sha256:a", digestOf(first))
+	require.NoError(t, first.SetLookup("", "oci-sha", []any{"alpine:latest"}, "sha256:changed"))
+
+	second, err := sess.keptRemoteLock(tree, pinned("sha256:never"))
+	require.NoError(t, err)
+	require.Equal(t, "sha256:a", digestOf(second), "a caller changes only its own copy")
+
+	other, err := sess.keptRemoteLock(remoteLockKey{lockPath: "dagger.lock", root: 2}, pinned("sha256:b"))
+	require.NoError(t, err)
+	require.Equal(t, "sha256:b", digestOf(other))
+	require.Equal(t, 2, loads)
+
+	// Lookups made while the lock is being read wait for it. loads is not
+	// guarded: under the race detector, a second load would fail the test.
+	slow := remoteLockKey{lockPath: "dagger.lock", root: 3}
+	var wg sync.WaitGroup
+	for range 10 {
+		wg.Go(func() {
+			lock, err := sess.keptRemoteLock(slow, func() (*workspace.Lock, error) {
+				time.Sleep(10 * time.Millisecond)
+				return pinned("sha256:c")()
+			})
+			assert.NoError(t, err)
+			assert.Equal(t, "sha256:c", digestOf(lock))
+		})
+	}
+	wg.Wait()
+	require.Equal(t, 3, loads)
 }
 
 type fakeWorkspaceLockStateReader struct {

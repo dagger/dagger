@@ -84,7 +84,7 @@ func TestLiftScopeSelection(t *testing.T) {
 			return a.FilterURI(addr)
 		}),
 		dagql.Func("one", func(_ context.Context, a *Artifacts, _ struct{}) (*Artifact, error) {
-			return a.One()
+			return a.One(t.Context())
 		}),
 	}.Install(srv)
 	// recipe renders the chain of calls that produced a lifted argument.
@@ -179,7 +179,7 @@ func TestLiftScopeSelection(t *testing.T) {
 		// Several matches are an error listing them, pointing to discovery.
 		_, err = call(t, m, "eval", map[string]any{"target": "go/*"})
 		require.ErrorContains(t, err, `"go/*" is not a resolvable Artifact address`)
-		require.ErrorContains(t, err, "dag://go/* matches 2 artifacts:\ndag://?check=go/lint\ndag://?check=go/test")
+		require.ErrorContains(t, err, "dag://go/* matches 2 artifacts:\ndag://go/lint?type:Check=/go/lint\ndag://go/test?type:Check=/go/test")
 		require.ErrorContains(t, err, "FindArtifacts lists what exists")
 	})
 
@@ -296,13 +296,13 @@ func TestQualifyCollidingTrees(t *testing.T) {
 		return selected
 	}
 	// A qualified address names one artifact.
-	one, err := filter("dag://staff/staff-pull-tools/members/head").One()
+	one, err := filter("dag://staff/staff-pull-tools/members/head").One(t.Context())
 	require.NoError(t, err)
 	require.Equal(t, []string{"staff", "staff-pull-tools", "members", "head"}, one.Path)
 	// The plain address selects the artifact of every colliding object; where
 	// one is required, the error lists addresses that tell them apart.
-	_, err = filter("dag://staff/members/head").One()
-	require.ErrorContains(t, err, "matches 2 artifacts:\ndag://?directory=staff/staff-view/members/head\ndag://?directory=staff/staff-pull-tools/members/head")
+	_, err = filter("dag://staff/members/head").One(t.Context())
+	require.ErrorContains(t, err, "matches 2 artifacts:\ndag://staff/staff-view/members/head?type:Directory=/staff/staff-view/members/head\ndag://staff/staff-pull-tools/members/head?type:Directory=/staff/staff-pull-tools/members/head")
 	require.Len(t, filter("staff/members/*").Entries, 2)
 	require.Len(t, filter("staff/inbox").Entries, 1)
 	// Include patterns match the plain path too.
@@ -320,7 +320,7 @@ func TestMergeScopeArtifacts(t *testing.T) {
 	workspace := []*Artifact{
 		// The workspace's own roster is shadowed by the bound one, including
 		// its load failure and its workspace main shorthand.
-		{ModuleName: "roster", Path: []string{"roster", "members"}, TypeName: "Directory"},
+		{ModuleName: "roster", Path: []string{"roster", "members"}, TypeName: "File"},
 		{ModuleName: "roster", Path: []string{"roster", "load"}, TypeName: "Check", LoadFailure: &ModuleLoadFailure{Name: "roster"}},
 		{ModuleName: "Roster", Path: []string{"lint"}, TypeName: "Check"},
 		{ModuleName: "app", Path: []string{"app", "build"}, TypeName: "Container"},
@@ -338,7 +338,7 @@ func TestMergeScopeArtifacts(t *testing.T) {
 	require.NoError(t, err)
 	require.Nil(t, all.Selector.Paths)
 	require.Equal(t, []string{"app/build", "git-tools/head", "roster/members", "roster/members/dir"}, paths(all))
-	require.Same(t, bound[0], all.Entries[2], "the bound roster wins")
+	require.Equal(t, "Directory", all.Entries[2].TypeName, "the bound roster wins")
 
 	// Workspace.artifacts narrows its entries but keeps all loaded dimensions.
 	narrowedWorkspace := &Artifacts{Entries: workspace[3:], AllDimensions: (&Artifacts{Entries: workspace}).DimensionDefinitions()}
@@ -358,7 +358,7 @@ func TestMergeScopeArtifacts(t *testing.T) {
 	all, err = mergeScopeArtifacts(t.Context(), bound, shadowed, fresh, &Artifacts{Entries: workspace}, nil)
 	require.NoError(t, err)
 	require.Equal(t, []string{"app/build", "git-tools/head", "lint", "roster/load", "roster/members"}, paths(all))
-	require.Same(t, workspace[0], all.Entries[4], "the workspace roster wins")
+	require.Equal(t, "File", all.Entries[4].TypeName, "the workspace roster wins")
 	// Not where the workspace has no roster, nor one that failed to load:
 	// the binding is all there is.
 	for _, ws := range [][]*Artifact{workspace[3:], workspace[1:2]} {

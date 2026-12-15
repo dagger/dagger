@@ -39,6 +39,19 @@ func TestArtifactListFormats(t *testing.T) {
 		require.NotContains(t, out, "GO-MODULE")
 		require.NotContains(t, out, "MODULE")
 	})
+	t.Run("table shows why a check is listed, only when a reason is set", func(t *testing.T) {
+		reasoned := []listedArtifact{items[0], items[1]}
+		reasoned[0].Reason = "depends on `README.md`"
+		out := render("table", reasoned)
+		require.Regexp(t, `(?m)^NAME +DESCRIPTION +REASON +LINK$`, out)
+		require.Regexp(t, "(?m)^generate\\.stale +Check files +depends on `README\\.md` +dag\\+check://go/modules/generate/stale", out)
+		require.Regexp(t, `(?m)^test +Check files +dag\+check://go/modules/test`, out)
+		require.NotContains(t, render("table", items), "REASON")
+		// The reason is for people reading the table: the formats other tools
+		// read stay as they were.
+		require.Equal(t, render("link", items), render("link", reasoned))
+		require.Equal(t, render("cli", items), render("cli", reasoned))
+	})
 	t.Run("cli emits executable commands with full selectors", func(t *testing.T) {
 		out := render("cli", items)
 		require.Regexp(t, `(?m)^dagger check --module=go --go-module=\. --name=generate\.stale +# Check files$`, out)
@@ -132,23 +145,6 @@ func TestArtifactListColumnSelection(t *testing.T) {
 	require.Equal(t, "generate.stale", rows[0].Coordinates[3].Key)
 }
 
-func TestArtifactListCollectionRoutes(t *testing.T) {
-	var rows []listedArtifact
-	for _, route := range []string{"before", "after"} {
-		rows = append(rows, listedArtifact{
-			URI:              "dag+check://app/" + route + "/verify",
-			Coordinates:      []struct{ Dimension, Key string }{{"module", "app"}, {"name", "verify"}},
-			Presence:         []string{"Cases"},
-			CollectionRoutes: map[string][]string{"Cases": {route}},
-		})
-	}
-	var out bytes.Buffer
-	require.NoError(t, writeArtifactTable(&out, rows, map[string]string{"Cases": "case"}))
-	require.Regexp(t, `(?m)^CASE +LINK$`, out.String())
-	require.Regexp(t, `(?m)^before\.\* +dag\+check://app/before/verify$`, out.String())
-	require.Regexp(t, `(?m)^after\.\* +dag\+check://app/after/verify$`, out.String())
-}
-
 func TestArtifactListMixedTypes(t *testing.T) {
 	rows := []listedArtifact{
 		{
@@ -190,7 +186,7 @@ dev   dag+container://?name=dev
 func TestArtifactListCLICommand(t *testing.T) {
 	root := &cobra.Command{Use: "dagger"}
 	list := &cobra.Command{Use: "list"}
-	collection := &cobra.Command{Use: "go-modules", Annotations: map[string]string{artifactListCollection: "GoModules"}}
+	collection := &cobra.Command{Use: "go-modules", Annotations: map[string]string{artifactPreviewCollection: "GoModules"}}
 	root.AddCommand(list)
 	list.AddCommand(collection)
 	collection.Flags().String("format", "cli", "")

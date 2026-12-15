@@ -1,0 +1,25 @@
+kind: Changed
+body: |
+  The embedded Dang moves past vito/dang v2.5.0 to its main branch. The
+  language version stays 2.5, and these changes reach every module:
+  `TOML.encode` no longer indents nested tables unless given `indent`; an
+  object prints as a call to its type (`Toggle(id: 3, on: false)`) rather than
+  as a record; assigning a name to itself (`x = x`) is an error; a bare
+  constructor is now called even where a nullable parameter has no default;
+  top-level `let` initializers run among the statements in source order,
+  unless an earlier read forces them; and an expected enum now settles a bare
+  value name that several enums share, which is ambiguous where no enum is
+  expected and nothing else binds the name. Generating a module again may
+  therefore reindent files written with `TOML.encode`, such as a generated
+  `dang.toml`, with no other change. It adds default blocks for block
+  parameters, the `URL`, `SemVer` and `DateTime` scalars, `groupBy` on lists,
+  `String.bytes` and `String.fromBytes`, and suggestions of close names for
+  ones not found. A dependency whose schema names a type that the module's
+  engine version lacks no longer crashes the engine: the import fails with an
+  error that names the field. In an inline fragment on a value of Dang's own
+  (`... on T {{ field }}`), a method is now called, where its name bound the
+  function itself, and the fields run together, as in other `{{ }}` selections.
+time: 2026-12-08T10:40:00Z
+custom:
+  Author: sipsma
+  PR: ""

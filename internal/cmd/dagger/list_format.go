@@ -12,8 +12,8 @@ import (
 	"github.com/dagger/dagger/core/artifact"
 	"github.com/dagger/dagger/core/artifact/flattening"
 	"github.com/dagger/dagger/core/dagaddress"
+	"github.com/dagger/dagger/internal/shellarg"
 	"github.com/spf13/cobra"
-	"mvdan.cc/sh/v3/syntax"
 )
 
 func validateArtifactListFormat(format string) error {
@@ -144,17 +144,18 @@ func artifactTableCoordinates(item listedArtifact) []flattening.Coordinate {
 		}
 	}
 	for _, id := range item.Presence {
-		coordinates = append(coordinates, flattening.Coordinate{Dimension: id, Key: flattening.RoutedKey(item.CollectionRoutes[id], "*")})
+		coordinates = append(coordinates, flattening.Coordinate{Dimension: id, Key: "*"})
 	}
 	return coordinates
 }
 
 func writeArtifactTable(out io.Writer, items []listedArtifact, names map[string]string) error {
 	canonicalRows := make([][]flattening.Coordinate, len(items))
-	described, absolute := false, false
+	described, absolute, reasoned := false, false, false
 	for i, item := range items {
 		canonicalRows[i] = artifactTableCoordinates(item)
 		described = described || firstDescriptionLine(item.Description) != ""
+		reasoned = reasoned || item.Reason != ""
 		addr, err := dagaddress.Parse(item.URI)
 		if err != nil {
 			return err
@@ -180,6 +181,9 @@ func writeArtifactTable(out io.Writer, items []listedArtifact, names map[string]
 	if described {
 		header = append(header, "DESCRIPTION")
 	}
+	if reasoned {
+		header = append(header, "REASON")
+	}
 	header = append(header, "LINK")
 	writer := tabwriter.NewWriter(out, 0, 4, 2, ' ', 0)
 	if _, err := fmt.Fprintln(writer, strings.Join(header, "\t")); err != nil {
@@ -203,6 +207,9 @@ func writeArtifactTable(out io.Writer, items []listedArtifact, names map[string]
 		}
 		if described {
 			row = append(row, firstDescriptionLine(item.Description))
+		}
+		if reasoned {
+			row = append(row, item.Reason)
 		}
 		row = append(row, item.URI)
 		for i, value := range row {
@@ -281,9 +288,32 @@ func artifactCLIArguments(item listedArtifact, names map[string]string, options 
 	if err != nil {
 		return "", err
 	}
+	if addr.Matrix != "" || item.CLIPath != "" && item.CLIPath == item.URI {
+		addr.Absolute = false
+		replay = append([]string{addr.String()}, replay...)
+	} else {
+		selectors, err := legacyArtifactCLISelectors(item, names, addr)
+		if err != nil {
+			return "", err
+		}
+		args = append(args, selectors...)
+	}
+
+	for _, option := range replay {
+		quoted, err := shellarg.Quote(option)
+		if err != nil {
+			return "", err
+		}
+		args = append(args, quoted)
+	}
+	return strings.Join(args, " "), nil
+}
+
+func legacyArtifactCLISelectors(item listedArtifact, names map[string]string, addr *dagaddress.Address) ([]string, error) {
+	var args []string
 	selector, err := artifactCLIPathArgument(item, addr)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 	if selector != "" {
 		args = append(args, selector)
@@ -308,9 +338,9 @@ func artifactCLIArguments(item listedArtifact, names map[string]string, options 
 				continue
 			}
 			if key.Dimension == artifact.ModuleDimension && item.ModuleFlag != "" {
-				quoted, err := quoteArtifactArgument("--" + item.ModuleFlag)
+				quoted, err := shellarg.Quote("--" + item.ModuleFlag)
 				if err != nil {
-					return "", err
+					return nil, err
 				}
 				args = append(args, quoted)
 				continue
@@ -326,9 +356,9 @@ func artifactCLIArguments(item listedArtifact, names map[string]string, options 
 			if display, ok := item.DisplayKeys[key.Dimension]; !modern && ok {
 				value = display
 			}
-			quoted, err := quoteArtifactArgument(value)
+			quoted, err := shellarg.Quote(value)
 			if err != nil {
-				return "", err
+				return nil, err
 			}
 			args = append(args, "--"+name+"="+quoted)
 		}
@@ -336,21 +366,14 @@ func artifactCLIArguments(item listedArtifact, names map[string]string, options 
 			for _, id := range item.Presence {
 				name := item.PresenceNames[id]
 				if name == "" {
-					return "", fmt.Errorf("no collection flag for %q", id)
+					return nil, fmt.Errorf("no collection flag for %q", id)
 				}
 				args = append(args, "--"+name)
 			}
 		}
 	}
 
-	for _, option := range replay {
-		quoted, err := quoteArtifactArgument(option)
-		if err != nil {
-			return "", err
-		}
-		args = append(args, quoted)
-	}
-	return strings.Join(args, " "), nil
+	return args, nil
 }
 
 func artifactCLIWorkspaceArguments(addr *dagaddress.Address, options []string) ([]string, []string, error) {
@@ -370,7 +393,7 @@ func artifactCLIWorkspaceArguments(addr *dagaddress.Address, options []string) (
 		replay = append(replay, options[i])
 	}
 	if selected {
-		quoted, err := quoteArtifactArgument(workspace)
+		quoted, err := shellarg.Quote(workspace)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -394,20 +417,7 @@ func artifactCLIPathArgument(item listedArtifact, addr *dagaddress.Address) (str
 		}
 	}
 	if item.CLIPath != "" || len(selector.Query) > 0 {
-		return quoteArtifactArgument(selector.String())
+		return shellarg.Quote(selector.String())
 	}
 	return "", nil
-}
-
-func quoteArtifactArgument(value string) (string, error) {
-	// Quote also handles newlines, so every item stays on one physical line.
-	quoted, err := syntax.Quote(value, syntax.LangBash)
-	if err != nil {
-		return "", err
-	}
-	// Protect interactive shell history expansion too.
-	if strings.Contains(value, "!") && !strings.HasPrefix(quoted, "$'") {
-		quoted = "'" + strings.ReplaceAll(value, "'", "'\\''") + "'"
-	}
-	return quoted, nil
 }

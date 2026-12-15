@@ -195,7 +195,7 @@ func (s *currentTypeDefsTestServer) EngineVolumeState() core.EngineVolumeState {
 	return core.EngineVolumeState{}
 }
 
-func (s *currentTypeDefsTestServer) FlushSessionTelemetry(context.Context) error {
+func (s *currentTypeDefsTestServer) FlushSessionTracesAndLogs(context.Context) error {
 	return nil
 }
 

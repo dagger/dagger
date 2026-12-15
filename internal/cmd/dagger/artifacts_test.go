@@ -167,27 +167,19 @@ func TestArtifactSelectorFlags(t *testing.T) {
 		{Identifier: "type:Container", Kind: "TYPE", Name: "container", ItemType: "Container"},
 		{Identifier: "type:Generator", Kind: "TYPE", Name: "generator", ItemType: "Generator"},
 	}
-	path := func(module, typ, name string) artifactListPath {
-		return artifactListPath{URI: "dag://" + module + "/" + name, ModuleName: module, Dimensions: []string{"module", "type:" + typ}}
-	}
-	paths := []artifactListPath{
-		path("go", "Check", "test"), path("playwright", "Check", "test"),
-		path("test", "Check", "all"), path("format", "Check", "test"),
-		path("check", "Check", "lint"), path("go-tests", "Check", "test"),
-		path("docs", "Generator", "docs"), path("go", "Container", "test"),
-	}
+	modules := []string{"go", "playwright", "test", "format", "check", "go-tests", "docs"}
 	root := &cobra.Command{Use: "dagger"}
 	check := &cobra.Command{Use: "check"}
 	registerCommandArtifactFlags(check)
 	list := newListCommand()
 	root.AddCommand(check, list)
 	for _, cmd := range []*cobra.Command{check, list} {
-		selected := defs
+		selected, matching := defs, modules
 		if cmd == check {
-			selected = defs[:3]
+			selected, matching = defs[:3], modules[:6]
 		}
 		registerArtifactDimensionHelp(cmd, defs, selected)
-		registerArtifactModuleFlags(cmd, defs, selected, paths)
+		registerArtifactModuleFlags(cmd, defs, modules, matching)
 		require.Equal(t, "stringArray", cmd.Flag("check").Value.Type())
 		require.Equal(t, "stringArray", cmd.Flag("module").Value.Type())
 		require.Equal(t, "bool", cmd.Flag("test").Value.Type(), "test selects the module, not the check")
