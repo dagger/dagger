@@ -1364,7 +1364,10 @@ func fromLockScope(ctx context.Context, args map[string]dagql.Input) (string, er
 	if err != nil {
 		return "", err
 	}
-	ws, err := query.CurrentWorkspace(ctx)
+	// The scope only says where the lookup is found, and is no read of the
+	// commit: the lock it names is what the lookup itself reads, which marks
+	// that read, so the function above is not pinned by finding the scope.
+	ws, err := query.CurrentWorkspace(dagql.WithoutReadState(ctx))
 	if err != nil && !errors.Is(err, core.ErrNoCurrentWorkspace) {
 		return "", err
 	}

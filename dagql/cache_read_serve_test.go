@@ -65,6 +65,18 @@ type serveWorld struct {
 	// workspaces is how many times the handle that is keyed to its session
 	// was made.
 	workspaces atomic.Int32
+
+	// locks is the workspace lock each commit holds, and pinsAt what that lock
+	// pins for the names a function looks up.
+	locks  map[int]string
+	pinsAt map[int]map[string]int
+	// pinned is how many times the function that looks up a pin ran, pins how
+	// many lookups ran, and lockAsked how many times the lock of a commit was
+	// told apart.
+	pinned, pins, lockAsked atomic.Int32
+	// lockFails is whether the lock of a commit cannot be told apart, and
+	// lockOnRead whether the field readPinned reads the lock too.
+	lockFails, lockOnRead atomic.Bool
 }
 
 // hostCommit is the first number of a commit that is a host's: what is read of
@@ -126,10 +138,11 @@ func (h *serveHook) Prepare(ctx context.Context, req *CallRequest) (*ReadPlanCal
 		inputs = append(inputs, ReadPlanInput{Result: recv})
 	}
 	call := &ReadPlanCall{
-		BaseSelfDigest: h.base,
-		Slots:          slots,
-		NonRevInputs:   inputs,
-		Server:         func(context.Context) (*Server, error) { return h.w.srv, nil },
+		BaseSelfDigest:        h.base,
+		Slots:                 slots,
+		NonRevInputs:          inputs,
+		Server:                func(context.Context) (*Server, error) { return h.w.srv, nil },
+		WorkspaceLockIdentity: h.w.lockIdentity,
 	}
 	commit := -1
 	if slot != nil {
@@ -161,6 +174,8 @@ func newServeWorld(t *testing.T) *serveWorld {
 		collectorTest: newCollectorTest(t),
 		files:         map[int]map[string]int{},
 		slots:         map[sharedResultID]AnyResult{},
+		locks:         map[int]string{},
+		pinsAt:        map[int]map[string]int{},
 		handle:        cacheTestVolatileSessionResourceHandle("SERVE"),
 	}
 	module := func(name string, field Field[*cacheTestObject]) Field[*cacheTestObject] {
@@ -243,9 +258,41 @@ func newServeWorld(t *testing.T) *serveWorld {
 		return commitOf(ctx, commit)
 	}).WithInput(PerCallInput).AmbientHandle()
 
+	// pin is a lookup that the workspace lock of the commit pins, as a
+	// container's tag or a Git ref is: its call is keyed to its session, and its
+	// resolver reads the lock, which a host's commit has no plan to check.
+	pin := NodeFunc("pin", func(ctx context.Context, _ ObjectResult[cacheTestQuery], args tagged) (Int, error) {
+		w.pins.Add(1)
+		commit, ok := ctx.Value(activeCommit{}).(int)
+		if !ok {
+			return 0, fmt.Errorf("no commit is active")
+		}
+		if commit >= hostCommit {
+			MarkUncheckableRead(ctx)
+		} else {
+			MarkWorkspaceLockRead(ctx)
+		}
+		w.mu.Lock()
+		defer w.mu.Unlock()
+		return NewInt(w.pinsAt[commit][args.Tag]), nil
+	}).WithInput(PerSessionInput)
+
+	pinnedFn := func(name string) Field[*cacheTestObject] {
+		return module(name, NodeFunc(name, func(ctx context.Context, self ObjectResult[*cacheTestObject], args tagged) (Int, error) {
+			run := int(w.pinned.Add(1))
+			ctx = context.WithValue(ctx, activeCommit{}, self.Self().Value)
+			res, err := w.srv.Root().Select(ctx, w.srv, Selector{Field: "pin", Args: []NamedInput{{Name: "tag", Value: NewString(args.Tag)}}})
+			if err != nil {
+				return 0, err
+			}
+			return NewInt(run*1000 + int(res.Unwrap().(Int))), nil
+		}))
+	}
+
 	Fields[cacheTestQuery]{
 		current,
 		workspace,
+		pin,
 		NodeFunc("commit", func(ctx context.Context, _ ObjectResult[cacheTestQuery], args struct{ N Int }) (Result[*cacheTestObject], error) {
 			return commitOf(ctx, int(args.N))
 		}),
@@ -332,10 +379,35 @@ func newServeWorld(t *testing.T) *serveWorld {
 			w.reads.Add(1)
 			return NewInt(w.file(self.Value, args.Path)), nil
 		}),
+		// a read of a file whose hook also reads the workspace lock, as the hook of
+		// a read of a module's source does when the lock pins what the module is
+		// made of
+		NodeFuncWithDynamicInputs("readPinned", func(_ context.Context, self ObjectResult[*cacheTestObject], args pathed) (Int, error) {
+			w.reads.Add(1)
+			return NewInt(w.file(self.Self().Value, args.Path)), nil
+		}, func(ctx context.Context, _ ObjectResult[*cacheTestObject], _ pathed, _ *CallRequest) error {
+			if w.lockOnRead.Load() {
+				MarkWorkspaceLockRead(ctx)
+			}
+			return nil
+		}),
 		sub,
 		fixed,
 		volatile,
 		timed,
+		// functions that look up what the lock pins
+		pinnedFn("pinned"),
+		pinnedFn("pinnedToo"),
+		// a function that reads a file by a field that reads the lock too
+		module("viaPinnedRead", NodeFunc("viaPinnedRead", func(ctx context.Context, self ObjectResult[*cacheTestObject], _ tagged) (Int, error) {
+			run := int(w.fns.Add(1))
+			ctx = context.WithValue(ctx, activeCommit{}, self.Self().Value)
+			res, err := self.Select(ctx, w.srv, Selector{Field: "readPinned", Args: []NamedInput{{Name: "path", Value: NewString("a")}}})
+			if err != nil {
+				return 0, err
+			}
+			return NewInt(run*1000 + int(res.Unwrap().(Int))), nil
+		})),
 		module("fn", NodeFunc("fn", func(ctx context.Context, self ObjectResult[*cacheTestObject], _ tagged) (Int, error) {
 			run := int(w.fns.Add(1))
 			a, err := w.readInt(ctx, self, "a")
@@ -601,6 +673,35 @@ func newServeWorld(t *testing.T) *serveWorld {
 	return w
 }
 
+// setLock gives the workspace lock a commit holds, and what it pins.
+func (w *serveWorld) setLock(commit int, lock string, pins map[string]int) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.locks[commit] = lock
+	w.pinsAt[commit] = pins
+}
+
+// lockIdentity tells the workspace lock apart for the commit that is active:
+// the answer of the step of a plan that reads it.
+func (w *serveWorld) lockIdentity(ctx context.Context) (string, error) {
+	w.lockAsked.Add(1)
+	commit, ok := ctx.Value(activeCommit{}).(int)
+	switch {
+	case !ok:
+		return "", fmt.Errorf("no commit is active")
+	case commit >= hostCommit || w.lockFails.Load():
+		return "", fmt.Errorf("the lock of commit %d cannot be told apart", commit)
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return lockAnswer(w.locks[commit]), nil
+}
+
+// lockAnswer is what the step that reads the workspace lock answers for a lock.
+func lockAnswer(lock string) string {
+	return digest.FromString("lock:" + lock).String()
+}
+
 // file is the value of a file at a commit: -1 when the commit has none.
 func (w *serveWorld) file(commit int, path string) int {
 	w.mu.Lock()
@@ -678,6 +779,15 @@ func (w *serveWorld) call(commit int, field, tag string) (AnyResult, error) {
 
 func (w *serveWorld) callWith(ctx context.Context, commit int, field, tag string) (AnyResult, error) {
 	return w.commitIn(ctx, commit).Select(ctx, w.srv, Selector{Field: field, Args: []NamedInput{{Name: "tag", Value: NewString(tag)}}})
+}
+
+// valueIn is value for a call made in a session of its own, as a client of
+// another session is served the workspace of another commit.
+func (w *serveWorld) valueIn(ctx context.Context, commit int, field, tag string) (int, AnyResult) {
+	w.t.Helper()
+	res, err := w.callWith(ctx, commit, field, tag)
+	require.NoError(w.t, err)
+	return int(res.Unwrap().(Int)), res
 }
 
 // value is what a call returned, as the number it holds.
@@ -1687,4 +1797,200 @@ func TestAResultLoadedFromTheIDOfTheCommitIsReadAsTheCommit(t *testing.T) {
 	require.Equal(t, 2006, second, "the read at the second commit is another")
 	require.False(t, res.HitCache())
 	require.EqualValues(t, 2, w.fns.Load())
+}
+
+// A function whose lookups the workspace lock pins is answered at a commit that
+// is served the same lock, and runs where the lock is another, whatever the
+// lookups return: a lock is what the function read, and the plan's step is the
+// one that reads it. A client's workspace is one commit for the whole of its
+// session, so each commit is served in a session of its own.
+func TestACallThatLookedUpWhatTheLockPinsIsAnsweredWhereTheLockIsTheSame(t *testing.T) {
+	t.Parallel()
+	w := newServeWorld(t)
+	for commit, lock := range map[int]string{1: "a", 2: "a", 3: "b", 4: "a", 5: "b"} {
+		w.setLock(commit, lock, map[string]int{"t": 5})
+	}
+	base := digest.FromString("pinned")
+	in := func(commit int) context.Context { return w.session(fmt.Sprint("s", commit), false) }
+
+	first, res := w.valueIn(in(1), 1, "pinned", "t")
+	require.Equal(t, 1005, first)
+	require.False(t, res.HitCache())
+	require.EqualValues(t, 1, w.pins.Load())
+	require.EqualValues(t, 1, w.lockAsked.Load(), "the lock was told apart once, for the lookup")
+
+	plan := w.onlyPlan(&readHook{base: base})
+	require.Len(t, plan.Steps, 1, "the lookup takes no commit: the lock is the one thing the function read of it")
+	require.Equal(t, ReadStepWorkspaceLock, plan.Steps[0].Kind)
+	require.True(t, plan.Steps[0].Frontier)
+	require.Empty(t, plan.Steps[0].Field)
+	tagInput := []string{digest.FromString("t").String()}
+	require.Len(t, w.findWith(base, plan, tagInput, lockAnswer("a")), 1, "the term is the lock it was recorded with")
+	require.Empty(t, w.findWith(base, plan, tagInput, lockAnswer("b")))
+
+	second, res := w.valueIn(in(2), 2, "pinned", "t")
+	require.Equal(t, first, second)
+	require.True(t, res.HitCache(), "the lock at the second commit is the first's")
+	require.EqualValues(t, 1, w.pinned.Load(), "the function did not run")
+	require.EqualValues(t, 1, w.pins.Load(), "no lookup was made")
+	require.EqualValues(t, 2, w.lockAsked.Load(), "the plan told the lock apart once")
+
+	third, res := w.valueIn(in(3), 3, "pinned", "t")
+	require.Equal(t, 2005, third, "the function ran where the lock is another, though its lookup is answered the same")
+	require.False(t, res.HitCache())
+	require.EqualValues(t, 2, w.pinned.Load())
+
+	// each lock's record answers the later commits that are served that lock
+	fourth, res := w.valueIn(in(4), 4, "pinned", "t")
+	require.Equal(t, first, fourth)
+	require.True(t, res.HitCache())
+	fifth, res := w.valueIn(in(5), 5, "pinned", "t")
+	require.Equal(t, third, fifth)
+	require.True(t, res.HitCache())
+	require.EqualValues(t, 2, w.pinned.Load())
+	plans, _ := w.plans(base)
+	require.Len(t, plans, 1, "both locks are terms of one plan")
+	require.NotEmpty(t, w.findWith(base, plans[0], tagInput, lockAnswer("a")))
+	require.NotEmpty(t, w.findWith(base, plans[0], tagInput, lockAnswer("b")))
+}
+
+// A lookup that the session already made leaves the function that finds it
+// the lock it read, as the lookup that made it did: a function that is the
+// second to look up in a session is answered, and run, by the lock as the
+// first is.
+func TestACallThatFoundWhatTheLockPinsAlreadyLookedUpInItsSessionStillReadTheLock(t *testing.T) {
+	t.Parallel()
+	w := newServeWorld(t)
+	for commit, lock := range map[int]string{1: "a", 2: "a", 3: "b"} {
+		w.setLock(commit, lock, map[string]int{"t": 5})
+	}
+	base := digest.FromString("pinnedToo")
+	s1 := w.session("s1", false)
+
+	w.valueIn(s1, 1, "pinned", "t")
+	require.EqualValues(t, 1, w.pins.Load())
+	first, res := w.valueIn(s1, 1, "pinnedToo", "t")
+	require.Equal(t, 2005, first)
+	require.False(t, res.HitCache())
+	require.EqualValues(t, 1, w.pins.Load(), "the session already had the lookup")
+
+	plan := w.onlyPlan(&readHook{base: base})
+	require.Len(t, plan.Steps, 1)
+	require.Equal(t, ReadStepWorkspaceLock, plan.Steps[0].Kind)
+
+	second, res := w.valueIn(w.session("s2", false), 2, "pinnedToo", "t")
+	require.Equal(t, first, second)
+	require.True(t, res.HitCache())
+	require.EqualValues(t, 2, w.pinned.Load())
+
+	third, res := w.valueIn(w.session("s3", false), 3, "pinnedToo", "t")
+	require.Equal(t, 3005, third, "the lock at the third commit is another")
+	require.False(t, res.HitCache())
+	require.EqualValues(t, 3, w.pinned.Load())
+}
+
+// A lock that cannot be told apart, because it is a file of a host or because
+// the engine cannot say, leaves no record, and a record made at another commit
+// is no answer for a commit whose lock cannot be told apart: the function runs
+// and the cache does not fail it.
+func TestACallWhoseLockCannotBeToldApartIsNotAnsweredAndLeavesNoRecord(t *testing.T) {
+	t.Parallel()
+	w := newServeWorld(t)
+	for _, commit := range []int{1, 2, 3, 4, 5, hostCommit} {
+		w.setLock(commit, "a", map[string]int{"t": 5})
+	}
+	base := digest.FromString("pinned")
+	in := func(commit int) context.Context { return w.session(fmt.Sprint("s", commit), false) }
+
+	// the engine cannot tell the lock as the function runs
+	w.lockFails.Store(true)
+	first, _ := w.valueIn(in(1), 1, "pinned", "t")
+	require.Equal(t, 1005, first)
+	plans, _ := w.plans(base)
+	require.Empty(t, plans, "the function has no record")
+	w.lockFails.Store(false)
+
+	second, res := w.valueIn(in(2), 2, "pinned", "t")
+	require.Equal(t, 2005, second, "no record answers the call")
+	require.False(t, res.HitCache())
+	_, terms := w.plans(base)
+	require.Equal(t, []int{1}, terms, "the function that ran where it could be told has one")
+
+	// the engine cannot tell the lock the call is made again for
+	w.lockFails.Store(true)
+	third, res := w.valueIn(in(3), 3, "pinned", "t")
+	require.Equal(t, 3005, third)
+	require.False(t, res.HitCache(), "the plan is not made again, and the function runs")
+	w.lockFails.Store(false)
+	_, terms = w.plans(base)
+	require.Equal(t, []int{1}, terms)
+
+	// a host's lock is no lock a plan can check, as a call records it or finds
+	// it
+	host, res := w.valueIn(in(hostCommit), hostCommit, "pinned", "t")
+	require.Equal(t, 4005, host)
+	require.False(t, res.HitCache())
+	_, terms = w.plans(base)
+	require.Equal(t, []int{1}, terms, "the function that ran at the host's commit left no record")
+
+	// the record there is still answers a commit whose lock it is
+	fourth, res := w.valueIn(in(4), 4, "pinned", "t")
+	require.Equal(t, second, fourth)
+	require.True(t, res.HitCache())
+}
+
+// What a step of a plan reads of the lock is the plan's own step that reads it,
+// so a plan that has one is made again, and one that has none is not: a step
+// that reads the lock at the commit it is made again for reads what the plan did
+// not compare.
+func TestAStepThatReadsTheLockIsMadeAgainOnlyByAPlanThatHasTheLockStep(t *testing.T) {
+	t.Parallel()
+	w := newServeWorld(t)
+	for commit := 1; commit <= 3; commit++ {
+		w.set(commit, map[string]int{"a": 5})
+		w.setLock(commit, "a", nil)
+	}
+	in := func(commit int) context.Context { return w.session(fmt.Sprint("s", commit), false) }
+	base := digest.FromString("viaPinnedRead")
+
+	// a function that read the lock by a step has the plan's step for it, and
+	// the step made again is no read of what the plan did not compare
+	w.lockOnRead.Store(true)
+	first, _ := w.valueIn(in(1), 1, "viaPinnedRead", "t")
+	require.Equal(t, 1005, first)
+	plan := w.onlyPlan(&readHook{base: base})
+	require.Len(t, plan.Steps, 2)
+	kinds := []ReadStepKind{plan.Steps[0].Kind, plan.Steps[1].Kind}
+	require.ElementsMatch(t, []ReadStepKind{ReadStepCall, ReadStepWorkspaceLock}, kinds)
+	second, res := w.valueIn(in(2), 2, "viaPinnedRead", "t")
+	require.Equal(t, first, second)
+	require.True(t, res.HitCache(), "the plan has the step that reads the lock")
+	require.EqualValues(t, 1, w.fns.Load())
+
+	// a plan recorded where the step read none is not made again where it does
+	w2 := newServeWorld(t)
+	for commit := 1; commit <= 3; commit++ {
+		w2.set(commit, map[string]int{"a": 5})
+		w2.setLock(commit, "a", nil)
+	}
+	in2 := func(commit int) context.Context { return w2.session(fmt.Sprint("s", commit), false) }
+	one, _ := w2.valueIn(in2(1), 1, "viaPinnedRead", "t")
+	require.Equal(t, 1005, one)
+	for _, step := range w2.onlyPlan(&readHook{base: base}).Steps {
+		require.Equal(t, ReadStepCall, step.Kind, "the function read no lock")
+	}
+	w2.lockOnRead.Store(true)
+	two, res := w2.valueIn(in2(2), 2, "viaPinnedRead", "t")
+	require.Equal(t, 2005, two, "the step read the lock where the plan has no step for it")
+	require.False(t, res.HitCache())
+	require.EqualValues(t, 2, w2.fns.Load())
+
+	// the function that ran there read it, and its record answers the next
+	three, res := w2.valueIn(in2(3), 3, "viaPinnedRead", "t")
+	require.Equal(t, two, three)
+	require.True(t, res.HitCache())
+	require.EqualValues(t, 2, w2.fns.Load())
+	plans, terms := w2.plans(base)
+	require.Len(t, plans, 2, "the plan with no step for the lock, and the one the run at the second commit recorded")
+	require.ElementsMatch(t, []int{1, 2}, terms, "the call answered at the third commit is a term of the plan that answered it")
 }

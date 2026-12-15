@@ -295,6 +295,49 @@ func (m *Probe) Run(ctx context.Context, image string) (string, error) {
 	return rand.Text() + ":" + strings.TrimSpace(out), nil
 }
 
+// Locked is the commit that a tag of the lock target resolves to, which the lock
+// of the workspace this module is loaded from can pin (the tag t of a
+// repository: see target.go).
+func (m *Probe) Locked(ctx context.Context) (string, error) {
+	sha, err := dag.Git(lockTarget).Tag("t").CommitSHA(ctx)
+	if err != nil {
+		return "", err
+	}
+	return rand.Text() + ":" + sha, nil
+}
+
+// LockedCheckT is Locked as a check.
+// +check
+func (m *Probe) LockedCheckT(ctx context.Context) error {
+	_, err := dag.Git(lockTarget).Tag("t").CommitSHA(ctx)
+	return err
+}
+
+// LockedCheckU is the check that looks up another tag, whose lookup is the
+// second the session makes of the workspace's lock when it runs after
+// LockedCheckT.
+// +check
+func (m *Probe) LockedCheckU(ctx context.Context) error {
+	_, err := dag.Git(lockTarget).Tag("u").CommitSHA(ctx)
+	return err
+}
+
+// FromCheckA pulls an image by its tag, which the lock of the workspace can pin
+// (see target.go).
+// +check
+func (m *Probe) FromCheckA(ctx context.Context) error {
+	_, err := dag.Container().From(lockImage).Sync(ctx)
+	return err
+}
+
+// FromCheckB is FromCheckA, whose lookup is the one the session made already
+// when it runs after FromCheckA.
+// +check
+func (m *Probe) FromCheckB(ctx context.Context) error {
+	_, err := dag.Container().From(lockImage).Sync(ctx)
+	return err
+}
+
 // Volume runs a container that mounts a cache volume of this module.
 func (m *Probe) Volume(ctx context.Context, image string) (string, error) {
 	out, err := dag.Container().From(image).

@@ -213,6 +213,57 @@ func TestReadPlanDigestIsOfItsSteps(t *testing.T) {
 	require.ErrorIs(t, err, ErrReadPlanTooLarge)
 }
 
+// A step that reads the workspace lock takes and names nothing: the lock is
+// its answer. A plan has one at most, and the plan's digest tells a plan that
+// has it from one that does not, wherever it stands in the plan.
+func TestAPlanThatReadsTheWorkspaceLockHasOneStepForIt(t *testing.T) {
+	t.Parallel()
+	read := ReadStep{
+		Kind:     ReadStepCall,
+		Receiver: ReadStepRef{Kind: ReadRefSlot},
+		Field:    "file",
+		Frontier: true,
+	}
+	lock := func(edit func(*ReadStep)) ReadStep {
+		s := ReadStep{Kind: ReadStepWorkspaceLock, Frontier: true}
+		if edit != nil {
+			edit(&s)
+		}
+		return s
+	}
+	plan := func(steps ...ReadStep) *ReadPlan {
+		t.Helper()
+		p, err := NewReadPlan(steps, nil)
+		require.NoError(t, err)
+		return p
+	}
+
+	withLock := plan(read, lock(nil))
+	require.True(t, withLock.lock)
+	require.Equal(t, 2, withLock.frontier, "its answer is one the plan compares")
+	require.False(t, plan(read).lock)
+	require.Equal(t, plan(read, lock(nil)).Digest, withLock.Digest)
+	require.NotEqual(t, plan(read).Digest, withLock.Digest)
+	require.NotEqual(t, plan(lock(nil)).Digest, plan().Digest)
+	require.NotEqual(t, plan(read, lock(nil)).Digest, plan(lock(nil), read).Digest, "the order is part of the plan")
+	require.Greater(t, withLock.bytes, plan(read).bytes, "the step is in the plan's size")
+
+	for _, tc := range []struct {
+		name  string
+		steps []ReadStep
+		err   string
+	}{
+		{"twice", []ReadStep{lock(nil), lock(nil)}, "twice"},
+		{"not a frontier step", []ReadStep{lock(func(s *ReadStep) { s.Frontier = false })}, "frontier step"},
+		{"with a field", []ReadStep{lock(func(s *ReadStep) { s.Field = "file" })}, "frontier step"},
+		{"with an argument", []ReadStep{lock(func(s *ReadStep) { s.Args = []ReadStepArg{{Name: "a", Value: ReadStepRef{Kind: ReadRefRoot}}} })}, "frontier step"},
+		{"with a receiver", []ReadStep{lock(func(s *ReadStep) { s.Receiver = ReadStepRef{Kind: ReadRefRoot} })}, "frontier step"},
+	} {
+		_, err := NewReadPlan(tc.steps, nil)
+		require.ErrorContains(t, err, tc.err, tc.name)
+	}
+}
+
 // A function that reads one file at a hundred commits has one plan and a
 // hundred terms: the base keeps the plan once, and each call is found by what
 // its reads returned.

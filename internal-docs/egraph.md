@@ -727,6 +727,21 @@ collector only decides whether they leave the function a record
   functions. What a resolver read is its call's even when the call fails
   (`CallRequest.resolverReadMarks`). The resolver of any other cached call
   sets none: its key must hold what it read.
+- The workspace lock a call looked something up in (a container's tag, a Git
+  ref, a vanity URL) is what a plan checks by a step of its own, and no pin
+  (`MarkWorkspaceLockRead`). The commit decides the lock of a Git workspace,
+  so the function keeps the one step that reads it (`ReadStepWorkspaceLock`)
+  however many lookups it made, with the identity of the lock as its answer:
+  the hook tells it as the commit gives it (`ReadPlanCall.WorkspaceLockIdentity`),
+  from the workspace's sparse tree for a Git workspace. Two commits that give
+  the same lock answer the same, so a function that read it is answered at
+  another commit with the same lock and runs at one whose lock differs, even
+  where the lookups it made would return the same. A lock that is a file of a
+  client's disk marks the read as uncheckable, and so does a lock the hook
+  cannot tell apart; a hook that gives no way to tell it pins like a read of the
+  commit. The mark is kept on the result of a call keyed to its session as the
+  pin is, so a function that finds a lookup that the session already made has
+  read the lock too. A declaration of a field (`readsCovered`) covers none of it.
 - A module function keyed to its session, and one whose result is bound to its
   session, leave no record.
 - A field that reads the commit from outside its inputs in a way a plan can
@@ -794,6 +809,10 @@ The graph lock is taken for that brief look, and never while a step runs.
   has a singleflight key of its own (`concurrencyKey + "\x00read-verify"`),
   because it may fail where the call that runs it must not, and the two must
   not share their work.
+- The step that reads the workspace lock has no call to make: the plan asks the
+  hook which lock the commit gives, and the answer is compared as any other. A
+  step that reads the lock when it is made again is no read the plan did not
+  compare where the plan has that step, and fails the plan where it has none.
 - A literal in a step is the result of the cache that its recipe is, found by
   the recipe's digest (`resultIDForCall`, a read of the graph). Nothing makes
   a recipe again: a literal the cache does not hold fails the plan, which is

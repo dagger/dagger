@@ -3,6 +3,7 @@ package core
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"path"
 	"path/filepath"
@@ -336,6 +337,35 @@ func (ws *Workspace) GitSparseTree() (*GitSparseTree, bool) {
 		return nil, false
 	}
 	return src.Sparse, true
+}
+
+// LockIdentity identifies the lock that applies to the lookups of a client served
+// this workspace, as a string that is the same for two workspaces that give them
+// the same lock (dagql.ReadPlanCall.WorkspaceLockIdentity). A workspace has none
+// to read when it has no lock path, or is not a Git ref's: its lookups are live.
+// The lock of a Git ref's workspace is the file its commit holds (see
+// GitSparseTree.LockIdentity), and it fails where the lists can't say which.
+// It fails for a host's workspace, whose lock is a file on the client's disk
+// that no commit decides.
+func (ws *Workspace) LockIdentity(ctx context.Context) (string, error) {
+	switch {
+	case ws != nil && ws.HostPath() != "":
+		return "", errors.New("the lock is a file of the client's host")
+	case ws == nil || ws.LockFile == "":
+		return workspaceLockNone, nil
+	}
+	if _, ok := ws.Source().(*WorkspaceSourceGitRef); !ok {
+		return workspaceLockNone, nil
+	}
+	sparse, ok := ws.GitSparseTree()
+	if !ok {
+		return "", errors.New("the workspace has no sparse tree to tell its lock from")
+	}
+	identity, ok := sparse.LockIdentity(ctx, ws.LockFile)
+	if !ok {
+		return "", errors.New("the sparse tree's lists do not tell which lock the workspace holds")
+	}
+	return identity, nil
 }
 
 // GitSparseTreeFS returns where to stat and read this workspace's tree

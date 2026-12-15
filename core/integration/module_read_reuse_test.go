@@ -18,6 +18,7 @@ import (
 
 	"dagger.io/dagger"
 	"dagger.io/dagger/core"
+	"github.com/dagger/dagger/core/workspace"
 	"github.com/dagger/testctx"
 	"github.com/stretchr/testify/require"
 )
@@ -45,6 +46,11 @@ type moduleReadReuse struct {
 	// resolves.
 	image  string
 	client *core.Container
+	// target is a repository whose tag t the lock of the workspace pins at
+	// commits g and i, and targetSHA the commit of each of its tags (p1, t, u
+	// and p3), when the test asked for a lock (withWorkspaceLock).
+	target    string
+	targetSHA map[string]string
 
 	callAt func(ctr *core.Container, workspace, label, object string, path []string, function string, args ...string) (string, map[string]span)
 	callOn func(object string, path []string, tag, function string, args ...string) (string, map[string]span)
@@ -65,19 +71,65 @@ type moduleReadReuse struct {
 	ranUnrecorded            func(t *testctx.T, s span, reason, by string)
 }
 
+type moduleReadReuseOptions struct{ lock bool }
+
+type moduleReadReuseOption func(*moduleReadReuseOptions)
+
+// withWorkspaceLock adds a repository whose tags the workspace's lock pins, and
+// commits g to m of the workspace that hold the lock: commit g pins the tag t
+// at one commit of the repository, h changes a file that is not the lock, i
+// pins t at another commit, j has no lock, k changes a file again, and l and m
+// have the locks of g and of i again.
+func withWorkspaceLock(o *moduleReadReuseOptions) { o.lock = true }
+
 // newModuleReadReuse makes the repository, starts the engine and connects the
 // client. A test makes its own, so that what one test's modules return is not
 // shared with another's.
-func newModuleReadReuse(ctx context.Context, t *testctx.T, c *dagger.Client) *moduleReadReuse {
+func newModuleReadReuse(ctx context.Context, t *testctx.T, c *dagger.Client, opts ...moduleReadReuseOption) *moduleReadReuse {
+	var options moduleReadReuseOptions
+	for _, opt := range opts {
+		opt(&options)
+	}
 	fixture := func(name string) *core.Directory {
 		return core.NewQuery(c).Host().Directory(testDataPath(t, "modules", "go", name))
+	}
+	// The repository whose tags the workspace's lock pins, if the test has a
+	// lock: tag t is the live commit, and p1 and p3 are the commits the lock
+	// pins it at. The probe's code names it.
+	var target string
+	targetSHA := map[string]string{}
+	if options.lock {
+		targetDir := core.NewQuery(c).Container().From(alpineImage).
+			WithExec([]string{"apk", "add", "git"}).
+			With(gitUserConfig).
+			WithWorkdir("/work").
+			WithNewFile("README.md", "1\n").
+			WithExec([]string{"sh", "-c", "git init -q -b main && git add -A && git commit -qm c1 && git tag p1"}).
+			WithNewFile("README.md", "2\n").
+			WithExec([]string{"sh", "-c", "git add -A && git commit -qm c2 && git tag t && git tag u"}).
+			WithNewFile("README.md", "3\n").
+			WithExec([]string{"sh", "-c", "git add -A && git commit -qm c3 && git tag p3"}).
+			Directory("/work")
+		target = workspaceSelectionRemoteRepo(ctx, t, c, makeGitDir(c, targetDir, "main"))
+		for _, tag := range []string{"p1", "t", "u", "p3"} {
+			var err error
+			targetSHA[tag], err = core.NewQuery(c).Git(target).Tag(tag).CommitSHA(ctx)
+			require.NoError(t, err)
+		}
+	}
+	lockPinning := func(commit string) string {
+		lock := workspace.NewLock()
+		require.NoError(t, lock.SetLookup(workspace.CoreLockNamespace, workspace.LockOperationGitSHA, []any{target, "refs/tags/t"}, commit))
+		data, err := lock.Marshal()
+		require.NoError(t, err)
+		return string(data)
 	}
 	// Commit a is the modules and a note. Commit a2 adds a file of the
 	// repository that no module reads, commit b edits the note, commit c adds a
 	// file to the probe, commit d adds one to its dependency, commit e adds a
 	// file to the repository that no module reads, and commit f edits two modules
 	// of the tree that the probe serves.
-	repoDir := core.NewQuery(c).Container().From(alpineImage).
+	work := core.NewQuery(c).Container().From(alpineImage).
 		WithExec([]string{"apk", "add", "git"}).
 		With(gitUserConfig).
 		WithWorkdir("/work").
@@ -92,6 +144,7 @@ func newModuleReadReuse(ctx context.Context, t *testctx.T, c *dagger.Client) *mo
 		WithNewFile(".dagger/modules/dep/nonce.go", "package main\n\nconst nonce = \""+rand.Text()+"\"\n").
 		WithNewFile(".dagger/modules/ctor/nonce.go", "package main\n\nconst nonce = \""+rand.Text()+"\"\n").
 		WithNewFile(".dagger/modules/holder/nonce.go", "package main\n\nconst nonce = \""+rand.Text()+"\"\n").
+		WithNewFile(".dagger/modules/probe/target.go", "package main\n\nconst lockTarget = \""+target+"\"\n\nconst lockImage = \""+alpineImage+"\"\n").
 		// a module with the entrypoint the engine generates for a Go module,
 		// as the modules of dagger/dagger have, and so a module the Go module
 		// it depends on builds
@@ -119,11 +172,29 @@ func newModuleReadReuse(ctx context.Context, t *testctx.T, c *dagger.Client) *mo
 		WithExec([]string{"sh", "-c", "git add -A && git commit -qm d && git tag d"}).
 		WithNewFile("README.md", "e\n").
 		WithExec([]string{"sh", "-c", "git add -A && git commit -qm e && git tag e"}).
-		WithExec([]string{"sh", "-c", "for m in marked aux; do echo '# edited at f' >> .dagger/modules/$m/entrypoint/main.dang; done && git add -A && git commit -qm f && git tag f"}).
-		Directory("/work")
+		WithExec([]string{"sh", "-c", "for m in marked aux; do echo '# edited at f' >> .dagger/modules/$m/entrypoint/main.dang; done && git add -A && git commit -qm f && git tag f"})
+	tags := []string{"a", "a2", "b", "c", "d", "e", "f"}
+	if options.lock {
+		work = work.
+			WithNewFile("dagger.lock", lockPinning(targetSHA["p1"])).
+			WithExec([]string{"sh", "-c", "git add -A && git commit -qm g && git tag g"}).
+			WithNewFile("notes/unrelated.md", "h\n").
+			WithExec([]string{"sh", "-c", "git add -A && git commit -qm h && git tag h"}).
+			WithNewFile("dagger.lock", lockPinning(targetSHA["p3"])).
+			WithExec([]string{"sh", "-c", "git add -A && git commit -qm i && git tag i"}).
+			WithExec([]string{"sh", "-c", "git rm -q dagger.lock && git commit -qm j && git tag j"}).
+			WithNewFile("notes/unrelated.md", "k\n").
+			WithExec([]string{"sh", "-c", "git add -A && git commit -qm k && git tag k"}).
+			WithNewFile("dagger.lock", lockPinning(targetSHA["p1"])).
+			WithExec([]string{"sh", "-c", "git add -A && git commit -qm l && git tag l"}).
+			WithNewFile("dagger.lock", lockPinning(targetSHA["p3"])).
+			WithExec([]string{"sh", "-c", "git add -A && git commit -qm m && git tag m"})
+		tags = append(tags, "g", "h", "i", "j", "k", "l", "m")
+	}
+	repoDir := work.Directory("/work")
 	repo := workspaceSelectionRemoteRepo(ctx, t, c, makeGitDir(c, repoDir, "main"))
 	sha := map[string]string{}
-	for _, tag := range []string{"a", "a2", "b", "c", "d", "e", "f"} {
+	for _, tag := range tags {
 		var err error
 		sha[tag], err = core.NewQuery(c).Git(repo).Ref(tag).CommitSHA(ctx)
 		require.NoError(t, err)
@@ -270,10 +341,11 @@ func newModuleReadReuse(ctx context.Context, t *testctx.T, c *dagger.Client) *mo
 		return callOn("Probe", nil, tag, function, args...)
 	}
 	// checkOn runs the checks of the workspace at a tag's commit that match the
-	// pattern.
-	checkOn := func(tag, pattern, object, field string) map[string]span {
+	// patterns, which are the words of its second argument, in one session.
+	checkOn := func(tag, patterns, object, field string) map[string]span {
 		t.Helper()
-		_, spans := runAt(client, []string{"/bin/dagger", "check", "-W", repo + "@" + sha[tag], pattern}, tag, object+"."+field)
+		command := append([]string{"/bin/dagger", "check", "-W", repo + "@" + sha[tag]}, strings.Fields(patterns)...)
+		_, spans := runAt(client, command, tag, object+"."+field)
 		return spans
 	}
 	// answeredByRecord is a call answered by the one record of the function,
@@ -329,6 +401,7 @@ func newModuleReadReuse(ctx context.Context, t *testctx.T, c *dagger.Client) *mo
 
 	return &moduleReadReuse{
 		fixture: fixture, repoDir: repoDir, repo: repo, sha: sha, image: image, client: client,
+		target: target, targetSHA: targetSHA,
 		callAt: callAt, callOn: callOn, call: call, checkOn: checkOn,
 		answeredByRecord: answeredByRecord, answeredByReplayedRecord: answeredByReplayedRecord,
 		ranKept: ranKept, ranUnrecorded: ranUnrecorded,
@@ -963,12 +1036,14 @@ func (ModuleSuite) TestGitModuleCallsThatServeAModule(ctx context.Context, t *te
 	// A function that serves a module and calls a function of it is answered at a
 	// commit where the module is made of the same, with the call of the module
 	// answered inside the replay, and runs at e and at f, where the module differs
-	// from the one it served at e.
+	// from the one it served at e. Serving this module reads the workspace's
+	// lock, so the plan has the step that reads it besides the three that serve
+	// the module and call it.
 	siblingA, spans := call("a", "call-sibling")
 	ranKept(t, spans["Probe.callSibling"])
 	siblingA2, spans := call("a2", "call-sibling")
 	require.Equal(t, siblingA, siblingA2, "the module did not change")
-	answeredByRecord(t, spans["Probe.callSibling"], "3")
+	answeredByRecord(t, spans["Probe.callSibling"], "4")
 	answeredByRecord(t, spans["Marked.pure"], "0")
 	siblingE, spans := call("e", "call-sibling")
 	ranKept(t, spans["Probe.callSibling"])
@@ -981,7 +1056,8 @@ func (ModuleSuite) TestGitModuleCallsThatServeAModule(ctx context.Context, t *te
 	spans = h.checkOn("a", "sibling-check", "Probe", "__check_siblingCheck")
 	ranKept(t, spans["Probe.__check_siblingCheck"])
 	spans = h.checkOn("a2", "sibling-check", "Probe", "__check_siblingCheck")
-	answeredByRecord(t, spans["Probe.__check_siblingCheck"], "3")
+	// the plan has the step that reads the lock too
+	answeredByRecord(t, spans["Probe.__check_siblingCheck"], "4")
 
 	// A function whose module serves another, which serves a third and calls it,
 	// is answered at a commit where all are made of the same, at both levels, and
@@ -991,8 +1067,9 @@ func (ModuleSuite) TestGitModuleCallsThatServeAModule(ctx context.Context, t *te
 	ranKept(t, spans["Holder.serveMarked"])
 	viaA2, spans := call("a2", "via-holder")
 	require.Equal(t, viaA, viaA2, "none of the modules changed")
-	answeredByRecord(t, spans["Probe.viaHolder"], "3")
-	answeredByRecord(t, spans["Holder.serveMarked"], "3")
+	// both plans have the step that reads the lock
+	answeredByRecord(t, spans["Probe.viaHolder"], "4")
+	answeredByRecord(t, spans["Holder.serveMarked"], "4")
 	viaE, spans := call("e", "via-holder")
 	ranKept(t, spans["Probe.viaHolder"])
 	ranKept(t, spans["Holder.serveMarked"])
@@ -1046,4 +1123,119 @@ func (ModuleSuite) TestGitModuleCallsThatServeAModule(ctx context.Context, t *te
 	noteB, spans := serveAddressThenNote("b")
 	require.True(t, strings.HasSuffix(noteB, ":b"), "the note changed, which the call read: %s", noteB)
 	ranKept(t, spans["Dep.note"])
+}
+
+// A function whose lookups the workspace's lock pins has read the lock, and is
+// answered at another commit that has the same lock and runs at one that has
+// another, whatever else the commit changed. A commit with no lock has the lock
+// that pins nothing, and is answered by a record of another commit with none.
+// The lock of a workspace that is a checkout on the client's disk is a file no
+// commit decides, so a function that reads it keeps no record.
+func (ModuleSuite) TestGitModuleCallsThatReadTheWorkspaceLock(ctx context.Context, t *testctx.T) {
+	c := connect(ctx, t)
+
+	h := newModuleReadReuse(ctx, t, c, withWorkspaceLock)
+	repo, sha, client := h.repo, h.sha, h.client
+	callAt, call := h.callAt, h.call
+	answeredByRecord := h.answeredByRecord
+	ranKept, ranUnrecorded := h.ranKept, h.ranUnrecorded
+	// pinned is the commit a call returned: the part of its value after the
+	// random one.
+	pinned := func(out string) string {
+		t.Helper()
+		_, commit, ok := strings.Cut(out, ":")
+		require.True(t, ok, out)
+		return commit
+	}
+
+	// The lock of commit g pins the tag t at the first commit of the
+	// repository, where the tag itself is at the second: the lookup returns the
+	// pin.
+	atG, spans := call("g", "locked")
+	ranKept(t, spans["Probe.locked"])
+	require.Equal(t, h.targetSHA["p1"], pinned(atG), "the lock's pin applies, not the tag's own commit")
+
+	// Commit h changed a file that is not the lock, so its lock is the one the
+	// function read.
+	atH, spans := call("h", "locked")
+	answeredByRecord(t, spans["Probe.locked"], "1")
+	require.Equal(t, atG, atH)
+
+	// Commit i pins the tag at another commit: the function runs.
+	atI, spans := call("i", "locked")
+	ranKept(t, spans["Probe.locked"])
+	require.Equal(t, h.targetSHA["p3"], pinned(atI), "the lock of the commit applies")
+	require.NotEqual(t, atG, atI)
+
+	// Commit j has no lock, which no record holds: the function runs, and the
+	// lookup resolves the tag live. Commit k, which changed a file again, has no
+	// lock either.
+	atJ, spans := call("j", "locked")
+	ranKept(t, spans["Probe.locked"])
+	require.Equal(t, h.targetSHA["t"], pinned(atJ), "no lock pins the tag")
+	atK, spans := call("k", "locked")
+	answeredByRecord(t, spans["Probe.locked"], "1")
+	require.Equal(t, atJ, atK)
+
+	// The record of each lock answers the later commits that have it: commits l
+	// and m have the locks of g and of i again.
+	atL, spans := call("l", "locked")
+	answeredByRecord(t, spans["Probe.locked"], "1")
+	require.Equal(t, atG, atL)
+	atM, spans := call("m", "locked")
+	answeredByRecord(t, spans["Probe.locked"], "1")
+	require.Equal(t, atI, atM)
+
+	// Checks run in one session, which reads the lock of the workspace once: the
+	// check that looks up the tag after another has read it is not answered by
+	// the record of a commit with another lock. Each of them reads the lock.
+	const checks = "locked-check-t locked-check-u"
+	for _, tc := range []struct {
+		tag      string
+		answered bool
+	}{{"g", false}, {"h", true}, {"i", false}, {"j", false}, {"k", true}, {"l", true}, {"m", true}} {
+		spans = h.checkOn(tc.tag, checks, "Probe", "__check_lockedCheckT")
+		for _, name := range []string{"Probe.__check_lockedCheckT", "Probe.__check_lockedCheckU"} {
+			if tc.answered {
+				answeredByRecord(t, spans[name], "1")
+			} else {
+				ranKept(t, spans[name])
+			}
+		}
+	}
+
+	// An image pulled by its tag is looked up in the lock too, by a call whose key
+	// names the session and the lock, and is found by a call made later in the
+	// session. The function that pulls it is answered as one that looks up a
+	// Git ref is, and so are the two checks that pull it, the second of which
+	// finds the lookup the first made.
+	runG, spans := call("g", "run", "--image="+alpineImage)
+	ranKept(t, spans["Probe.run"])
+	runH, spans := call("h", "run", "--image="+alpineImage)
+	answeredByRecord(t, spans["Probe.run"], "1")
+	require.Equal(t, runG, runH)
+	_, spans = call("i", "run", "--image="+alpineImage)
+	ranKept(t, spans["Probe.run"])
+	for _, tc := range []struct {
+		tag      string
+		answered bool
+	}{{"g", false}, {"h", true}, {"i", false}, {"l", true}} {
+		spans = h.checkOn(tc.tag, "from-check-a from-check-b", "Probe", "__check_fromCheckA")
+		for _, name := range []string{"Probe.__check_fromCheckA", "Probe.__check_fromCheckB"} {
+			if tc.answered {
+				answeredByRecord(t, spans[name], "1")
+			} else {
+				ranKept(t, spans[name])
+			}
+		}
+	}
+
+	// A module loaded from Git and called in a checkout on the client's disk
+	// reads a lock that is the client's file, and not the commit's: the
+	// function has no record, and its span says which call ended its chance of
+	// one.
+	checkout := client.WithDirectory("/checkout", h.repoDir)
+	_, spans = callAt(checkout, "/checkout", "a checkout on the client's disk, with a module from Git", "Probe",
+		[]string{"-m", repo + "/.dagger/modules/probe@" + sha["g"]}, "locked")
+	ranUnrecorded(t, spans["Probe.locked"], "uncheckable_read", "GitRepository.tag")
 }
