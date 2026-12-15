@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"slices"
 	"strconv"
 	"strings"
@@ -115,6 +116,14 @@ func (mod *Module) LegacyCustomizationOverlay(dag *dagql.Server, cust *modules.M
 	if !ok {
 		return workspace.SchemaOverlayEntry{}, fmt.Errorf("%q does not fit type %s", cust.Default, typeDef.ToType())
 	}
+	return mod.OverlayEntryFor(dag, objDef.Self().AsObject.Value.Self(), fn.Self(), arg.Self(), value)
+}
+
+// OverlayEntryFor returns the schema-overlay entry that gives arg, of fn on
+// obj, the default value, as the runtime reads a default: JSON, or a list of
+// strings. It fails where ApplySchemaOverlay would.
+func (mod *Module) OverlayEntryFor(dag *dagql.Server, obj *ObjectTypeDef, fn *Function, arg *FunctionArg, value any) (workspace.SchemaOverlayEntry, error) {
+	typeDef := arg.TypeDef.Self()
 	configValue, err := schemaOverlayConfigValue(typeDef, value)
 	if err == nil {
 		if typeDef.Kind == TypeDefKindObject || isObjectListTypeDef(typeDef) {
@@ -127,9 +136,9 @@ func (mod *Module) LegacyCustomizationOverlay(dag *dagql.Server, cust *modules.M
 		return workspace.SchemaOverlayEntry{}, err
 	}
 	return workspace.SchemaOverlayEntry{
-		Object:       objDef.Self().AsObject.Value.Self().OriginalName,
-		Function:     fn.Self().OriginalName,
-		Argument:     arg.Self().OriginalName,
+		Object:       obj.OriginalName,
+		Function:     fn.OriginalName,
+		Argument:     arg.OriginalName,
 		DefaultValue: configValue,
 	}, nil
 }
@@ -155,6 +164,12 @@ func schemaOverlayConfigValue(typeDef *TypeDef, value any) (any, error) {
 			return nil, err
 		}
 		return schemaOverlayConfigValue(typeDef, decoded)
+	case []string:
+		list := make([]any, len(v))
+		for i, elem := range v {
+			list[i] = elem
+		}
+		return schemaOverlayConfigValue(typeDef, list)
 	case []any:
 		if typeDef.Kind != TypeDefKindList {
 			return v, nil
@@ -167,6 +182,12 @@ func schemaOverlayConfigValue(typeDef *TypeDef, value any) (any, error) {
 			}
 		}
 		return list, nil
+	case int:
+		return int64(v), nil
+	case float64:
+		if typeDef.Kind == TypeDefKindInteger && v == math.Trunc(v) {
+			return int64(v), nil
+		}
 	case json.Number:
 		if n, err := v.Int64(); err == nil && typeDef.Kind != TypeDefKindFloat {
 			return n, nil

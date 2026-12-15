@@ -39,6 +39,9 @@ func (s *workspaceSchema) migrate(ctx context.Context, ws *core.Workspace, args 
 	if err := stage.migrateConfig(ctx); err != nil {
 		return nil, err
 	}
+	if err := s.migrateDotEnv(ctx, ws, stage); err != nil {
+		return nil, err
+	}
 	if err := s.migrateFunctionCustomizations(ctx, ws, stage); err != nil {
 		return nil, err
 	}
