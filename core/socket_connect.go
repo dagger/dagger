@@ -136,6 +136,10 @@ func (socket *Socket) connectService(ctx context.Context) (SocketConn, error) {
 		return nil, fmt.Errorf("start service: %w", err)
 	}
 	detach := sync.OnceFunc(func() { svcs.Detach(context.WithoutCancel(ctx), running) })
+	return socket.dialRunningService(ctx, running, detach)
+}
+
+func (socket *Socket) dialRunningService(ctx context.Context, running *RunningService, detach func()) (SocketConn, error) {
 	if socket.Kind == SocketKindServiceUnix {
 		conn, err := dialContainerUnix(ctx, running, socket.Path, detach)
 		if err != nil {
@@ -143,6 +147,11 @@ func (socket *Socket) connectService(ctx context.Context) (SocketConn, error) {
 			return nil, err
 		}
 		return conn, nil
+	}
+	query, err := CurrentQuery(ctx)
+	if err != nil {
+		detach()
+		return nil, err
 	}
 	bk, err := query.Engine(ctx)
 	if err != nil {
