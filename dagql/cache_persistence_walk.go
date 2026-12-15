@@ -39,16 +39,18 @@ const persistPieceHold = 10 * time.Millisecond
 // pieces what writers noted during its read, before its last hold.
 const persistCatchUpRounds = 3
 
-// persistNotes are the entries, terms and classes whose saved rows a write
-// changed while a save read the store, for the save to read again. Writers
-// note under egraphMu held for writing, and a save takes the notes under it
-// held for reading, which no writer can hold meanwhile. Guarded by egraphMu.
+// persistNotes are the entries, terms, read terms and classes whose saved rows
+// a write changed while a save read the store, for the save to read again.
+// Writers note under egraphMu held for writing, and a save takes the notes
+// under it held for reading, which no writer can hold meanwhile. Guarded by
+// egraphMu.
 type persistNotes struct {
 	// reading is set while a save reads the store.
-	reading bool
-	entries []sharedResultID
-	terms   []egraphTermID
-	classes []eqClassID
+	reading   bool
+	entries   []sharedResultID
+	terms     []egraphTermID
+	classes   []eqClassID
+	readTerms []readTermID
 }
 
 // testPersistNotesAlways, set in tests, has writers note what they change at
@@ -61,13 +63,13 @@ func (n *persistNotes) taking() bool {
 }
 
 func (n *persistNotes) count() int {
-	return len(n.entries) + len(n.terms) + len(n.classes)
+	return len(n.entries) + len(n.terms) + len(n.classes) + len(n.readTerms)
 }
 
 // take returns the notes made so far, and starts afresh.
 func (n *persistNotes) take() persistNotes {
-	taken := persistNotes{entries: n.entries, terms: n.terms, classes: n.classes}
-	n.entries, n.terms, n.classes = nil, nil, nil
+	taken := persistNotes{entries: n.entries, terms: n.terms, classes: n.classes, readTerms: n.readTerms}
+	n.entries, n.terms, n.classes, n.readTerms = nil, nil, nil, nil
 	return taken
 }
 
@@ -75,6 +77,7 @@ func (n *persistNotes) add(o persistNotes) {
 	n.entries = append(n.entries, o.entries...)
 	n.terms = append(n.terms, o.terms...)
 	n.classes = append(n.classes, o.classes...)
+	n.readTerms = append(n.readTerms, o.readTerms...)
 }
 
 // noteSavedEntryLocked notes that a write changed what a save writes of the
@@ -119,17 +122,19 @@ func (c *Cache) savingLocked() bool {
 // lock held. The walk reads each unit once; a unit read again after it
 // (again) replaces its walk's read.
 type persistRead struct {
-	kept    *persistKept
-	seed    maphash.Seed
-	entries []persistEntryRead
-	terms   []persistTermRead
-	classes []persistClassRead
+	kept      *persistKept
+	seed      maphash.Seed
+	entries   []persistEntryRead
+	terms     []persistTermRead
+	classes   []persistClassRead
+	readTerms []persistReadTermRead
 	// again holds the reads made after the walk, in the order made, and
 	// rereading says that reads go there.
 	again struct {
-		entries []persistEntryRead
-		terms   []persistTermRead
-		classes []persistClassRead
+		entries   []persistEntryRead
+		terms     []persistTermRead
+		classes   []persistClassRead
+		readTerms []persistReadTermRead
 	}
 	rereading bool
 	// The scratch rows of the unit being read: a unit whose rows moved
@@ -141,15 +146,17 @@ type persistRead struct {
 	inputs    []persistdb.MirrorTermInput
 	inputIDs  []eqClassID
 	digests   []persistdb.MirrorEqClassDigest
+	// readInputs are the inputs of the read term being read.
+	readInputs []persistdb.MirrorReadTermInput
 	// cursor is where the walk, which reads each kind of unit in number
 	// order, is in kept's list of that kind. A unit read again after the
 	// walk is found in kept by a search.
 	cursor struct {
-		entries, terms, classes int
+		entries, terms, classes, readTerms int
 	}
 	// edges holds each entry read's ownership edges, and ids each entry
-	// read's output classes and each term read's input classes, all
-	// resolved to their roots.
+	// read's output classes and each term's and read term's input classes,
+	// all resolved to their roots.
 	edges []sharedResultID
 	ids   []eqClassID
 	// units counts the units read.
@@ -216,6 +223,7 @@ func (rd *persistRead) sizeFor(c *Cache) {
 	rd.entries = slices.Grow(rd.entries, room(len(c.resultsByID)))
 	rd.terms = slices.Grow(rd.terms, room(len(c.egraphTerms)))
 	rd.classes = slices.Grow(rd.classes, room(c.liveEqClasses))
+	rd.readTerms = slices.Grow(rd.readTerms, room(len(c.reads.terms)))
 	rd.edges = slices.Grow(rd.edges, room(rd.kept.edges))
 }
 
@@ -632,6 +640,16 @@ func (c *Cache) walkStoreLocked(rd *persistRead, r *readPieces) error {
 		}
 		step()
 	}
+	readTermIDs := make([]readTermID, 0, len(c.reads.terms))
+	for id := range c.reads.terms {
+		readTermIDs = append(readTermIDs, id)
+		step()
+	}
+	sorted(func() { slices.Sort(readTermIDs) })
+	for _, id := range readTermIDs {
+		c.readReadTermLocked(rd, id, c.reads.terms[id])
+		step()
+	}
 	for id := eqClassID(1); int(id) < len(c.egraphParents); id++ {
 		if c.egraphParents[id] != id {
 			continue
@@ -662,6 +680,14 @@ func (c *Cache) readNotedLocked(rd *persistRead, notes persistNotes, r *readPiec
 		if err := c.readTermLocked(rd, id, c.egraphTerms[id]); err != nil {
 			return read, err
 		}
+		read++
+		if r != nil {
+			r.step()
+		}
+	}
+	slices.Sort(notes.readTerms)
+	for _, id := range slices.Compact(notes.readTerms) {
+		c.readReadTermLocked(rd, id, c.reads.terms[id])
 		read++
 		if r != nil {
 			r.step()
@@ -777,19 +803,21 @@ func (c *Cache) readStore() (rd *persistRead, walk persistWalk, nextResultID sha
 // persistPrints are, in tests that note always (testPersistNotesAlways),
 // what a save read of each unit that changes only under egraphMu held for
 // writing: each entry's fingerprints without its last use and its record,
-// each term's fingerprint, and each class's that a unit names. noted is what
+// each term's and read term's fingerprint (a base's use of a plan is no part
+// of a read term's), and each class's that a unit names. noted is what
 // was noted since the save before. A test checks each save's prints against
 // the save before's (testPersistNotes): a unit that came, went or changed
 // without a note is a write that doesn't note.
 type persistPrints struct {
-	entries map[sharedResultID]persistEntryPrint
-	terms   map[egraphTermID]uint64
-	classes map[eqClassID]uint64
-	noted   persistNotes
+	entries   map[sharedResultID]persistEntryPrint
+	terms     map[egraphTermID]uint64
+	readTerms map[readTermID]uint64
+	classes   map[eqClassID]uint64
+	noted     persistNotes
 }
 
 func newPersistPrints() *persistPrints {
-	return &persistPrints{entries: map[sharedResultID]persistEntryPrint{}, terms: map[egraphTermID]uint64{}, classes: map[eqClassID]uint64{}}
+	return &persistPrints{entries: map[sharedResultID]persistEntryPrint{}, terms: map[egraphTermID]uint64{}, readTerms: map[readTermID]uint64{}, classes: map[eqClassID]uint64{}}
 }
 
 // persistEntryPrint is an entry's fingerprints but its record's, with its
@@ -834,6 +862,15 @@ func (rd *persistRead) printClasses(entries []persistEntryRead) {
 			continue
 		}
 		named[t.output] = struct{}{}
+		for _, id := range rd.ids[t.inAt : t.inAt+t.inN] {
+			named[id] = struct{}{}
+		}
+	}
+	for i := range rd.readTerms {
+		t := &rd.readTerms[i]
+		if !t.present {
+			continue
+		}
 		for _, id := range rd.ids[t.inAt : t.inAt+t.inN] {
 			named[id] = struct{}{}
 		}
@@ -901,7 +938,8 @@ func (rd *persistRead) assemble(nextResultID sharedResultID, writes uint64) (per
 	rd.entries = readAgain(rd.entries, rd.again.entries, func(e *persistEntryRead) uint64 { return uint64(e.id) })
 	rd.terms = readAgain(rd.terms, rd.again.terms, func(t *persistTermRead) uint64 { return uint64(t.id) })
 	rd.classes = readAgain(rd.classes, rd.again.classes, func(k *persistClassRead) uint64 { return uint64(k.id) })
-	rd.again.entries, rd.again.terms, rd.again.classes = nil, nil, nil
+	rd.readTerms = readAgain(rd.readTerms, rd.again.readTerms, func(t *persistReadTermRead) uint64 { return uint64(t.id) })
+	rd.again.entries, rd.again.terms, rd.again.classes, rd.again.readTerms = nil, nil, nil, nil
 	entries := slices.DeleteFunc(rd.entries, func(e persistEntryRead) bool { return !e.present })
 	if rd.prints != nil {
 		rd.printClasses(entries)
@@ -1021,6 +1059,14 @@ func (rd *persistRead) assemble(nextResultID sharedResultID, writes uint64) (per
 	}
 	snapshot.goneTerms = keptTerms.finish()
 
+	// The read terms whose target is kept, and the classes they name, which
+	// no entry or term of the e-graph need name: those of a scalar, a lock or
+	// a digest a function read.
+	rd.assembleReads(&snapshot, func(id sharedResultID) bool {
+		i, found := index[id]
+		return found && selected[i]
+	}, namedClasses)
+
 	keptClasses := persistKeptCursor[keptUnit]{list: rd.kept.classes, id: func(u keptUnit) uint64 { return u.id }}
 	for i := range rd.classes {
 		k := &rd.classes[i]
@@ -1044,7 +1090,7 @@ func (rd *persistRead) assemble(nextResultID sharedResultID, writes uint64) (per
 
 	// What the read held of edges, classes and terms goes before the next
 	// kept table of entries is made.
-	rd.edges, rd.ids, rd.terms, rd.classes = nil, nil, nil, nil
+	rd.edges, rd.ids, rd.terms, rd.classes, rd.readTerms = nil, nil, nil, nil, nil
 	keptEntries := persistKeptCursor[keptEntry]{list: rd.kept.entries, id: func(e keptEntry) uint64 { return uint64(e.id) }}
 	snapshot.next.entries = make([]keptEntry, 0, kept)
 	for i := range entries {

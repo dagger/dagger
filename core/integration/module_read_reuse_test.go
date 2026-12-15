@@ -66,6 +66,10 @@ type moduleReadReuse struct {
 	inside func(field, outcome, route string) int
 	// insideAny is how many calls of a field the engine made, of any outcome.
 	insideAny func(field string) int
+	// restart stops the engine, which saves its cache, and starts another over
+	// the same state, as a restart of its process does, and binds the client to
+	// it. Only a test that asked for it (withEngineRestart) may call it.
+	restart func()
 
 	answeredByRecord         func(t *testctx.T, s span, steps string)
 	answeredByReplayedRecord func(t *testctx.T, s span)
@@ -73,7 +77,7 @@ type moduleReadReuse struct {
 	ranUnrecorded            func(t *testctx.T, s span, reason, by string)
 }
 
-type moduleReadReuseOptions struct{ lock, python bool }
+type moduleReadReuseOptions struct{ lock, python, restart bool }
 
 type moduleReadReuseOption func(*moduleReadReuseOptions)
 
@@ -89,6 +93,14 @@ func withWorkspaceLock(o *moduleReadReuseOptions) { o.lock = true }
 // edits a file that is not under sub, and p3 edits the file under sub. It has no
 // Go module, so a call loads only the Python one.
 func withPythonProbe(o *moduleReadReuseOptions) { o.python = true }
+
+// withEngineRestart makes the engine one that keeps its cache across a restart
+// (moduleReadReuse.restart).
+func withEngineRestart(o *moduleReadReuseOptions) { o.restart = true }
+
+// readReuseGCThresholdBytes is a size the engine's cache never reaches, so
+// that nothing it saves is pruned before the test restarts it.
+const readReuseGCThresholdBytes = "1000000000000000"
 
 // newModuleReadReuse makes the repository, starts the engine and connects the
 // client. A test makes its own, so that what one test's modules return is not
@@ -234,10 +246,19 @@ func newModuleReadReuse(ctx context.Context, t *testctx.T, c *dagger.Client, opt
 	require.Contains(t, image, "@sha256:")
 
 	cloud := newTelemetrySplitCloud(t, c)
-	engine, err := devEngineContainerAsService(telemetrySplitEngineWithoutCloud(c, devEngineContainer(c))).Start(ctx)
+	var engineOpts []func(*core.Container) *core.Container
+	if options.restart {
+		engineOpts = append(engineOpts, engineWithConfig(ctx, t,
+			engineConfigWithEnabled(true),
+			engineConfigWithGC(readReuseGCThresholdBytes, "0", readReuseGCThresholdBytes, "0"),
+		))
+	}
+	engineCtr := telemetrySplitEngineWithoutCloud(c, devEngineContainer(c, engineOpts...))
+	engine, err := devEngineContainerAsService(engineCtr).Start(ctx)
 	require.NoError(t, err)
 	t.Cleanup(func() { _, _ = engine.Stop(ctx) })
-	client := telemetrySplitClient(ctx, t, c, daggerCliFile(t, c), engine, cloud)
+	cli := daggerCliFile(t, c)
+	client := telemetrySplitClient(ctx, t, c, cli, engine, cloud)
 
 	seen := map[string]bool{}
 	// readSpans reads the calls of the test's own modules that the engine
@@ -428,7 +449,7 @@ func newModuleReadReuse(ctx context.Context, t *testctx.T, c *dagger.Client, opt
 		}
 	}
 
-	return &moduleReadReuse{
+	h := &moduleReadReuse{
 		fixture: fixture, repoDir: repoDir, repo: repo, sha: sha, image: image, client: client,
 		target: target, targetSHA: targetSHA,
 		callAt: callAt, callOn: callOn, call: call, checkOn: checkOn,
@@ -445,6 +466,18 @@ func newModuleReadReuse(ctx context.Context, t *testctx.T, c *dagger.Client, opt
 			return n
 		},
 	}
+	h.restart = func() {
+		t.Helper()
+		_, err := engine.Stop(ctx)
+		require.NoError(t, err, "stop the engine, which saves its cache")
+		// A service of another identity is another process, over the same state
+		// volume.
+		engine, err = devEngineContainerAsService(engineCtr.WithEnvVariable("ENGINE_RESTART", rand.Text())).Start(ctx)
+		require.NoError(t, err)
+		client = telemetrySplitClient(ctx, t, c, cli, engine, cloud)
+		h.client = client
+	}
+	return h
 }
 
 // A function that reads nothing of its commit is answered at another commit
@@ -1023,6 +1056,45 @@ func (ModuleSuite) TestGitModuleCallsThatReadFilesOfAWorkspace(ctx context.Conte
 		ranKept(t, spans[object])
 		require.Equal(t, 1, inside(tc.field, "executed", ""), "%s: at %s the one read that ran is the function's own, or the plan's for a list of paths", tc.name, tc.differs)
 	}
+}
+
+// A call is answered by the record of a call at another commit after the
+// engine restarted: the engine saves what its functions read when it stops, and
+// the record is back when it starts, found by what the plan's reads return
+// there, and with the same result. A function that read a file the next commit
+// changes still runs.
+func (ModuleSuite) TestGitModuleCallAnsweredAfterAnEngineRestart(ctx context.Context, t *testctx.T) {
+	c := connect(ctx, t)
+
+	h := newModuleReadReuse(ctx, t, c, withEngineRestart)
+	call, inside := h.call, h.inside
+	answeredByReplayedRecord, ranKept := h.answeredByReplayedRecord, h.ranKept
+
+	// a function that reads a directory no commit changes, and one that reads a
+	// file the commit b changes
+	files, spans := call("a", "ctor-files")
+	ranKept(t, spans["Probe.ctorFiles"])
+	note, spans := call("a", "note")
+	ranKept(t, spans["Probe.note"])
+	require.True(t, strings.HasSuffix(note, ":a"), note)
+
+	h.restart()
+
+	again, spans := call("b", "ctor-files")
+	require.Equal(t, files, again, "the record the first engine saved answered, with its result")
+	answeredByReplayedRecord(t, spans["Probe.ctorFiles"])
+	require.Positive(t, inside("Workspace.directory", "hit", "digest"), "the plan's read found its files by their manifest")
+	require.Equal(t, 1, inside("Workspace.directory", "executed", ""), "the one read that ran is the unfiltered tree the module is loaded from")
+
+	again, spans = call("a2", "note")
+	require.Equal(t, note, again, "the notes did not change at a2")
+	answeredByReplayedRecord(t, spans["Probe.note"])
+	require.Positive(t, inside("Workspace.file", "hit", "digest"), "the plan's read found its file by its manifest")
+	require.Zero(t, inside("Workspace.file", "executed", ""), "no read of a file ran")
+
+	changed, spans := call("b", "note")
+	ranKept(t, spans["Probe.note"])
+	require.True(t, strings.HasSuffix(changed, ":b"), changed)
 }
 
 // A function that serves a module of its own tree, as a module's generated

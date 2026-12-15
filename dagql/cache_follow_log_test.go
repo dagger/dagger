@@ -44,6 +44,10 @@ var saveLogUnitTables = []struct {
 	{kind: persistdb.SaveLogClass, table: "eq_class_digests", idColumn: "eq_class_id"},
 	{kind: persistdb.SaveLogTerm, table: "terms", idColumn: "id"},
 	{kind: persistdb.SaveLogTerm, table: "term_inputs", idColumn: "term_id"},
+	{kind: persistdb.SaveLogReadTerm, table: "read_terms", idColumn: "id"},
+	{kind: persistdb.SaveLogReadTerm, table: "read_term_inputs", idColumn: "read_term_id"},
+	{kind: persistdb.SaveLogReadPlan, table: "read_plans", keyColumns: []string{"digest"}},
+	{kind: persistdb.SaveLogReadSlot, table: "read_plan_slots", keyColumns: []string{"base_self_digest", "plan_digest"}},
 }
 
 // saveLogUnits reads every unit the store holds, each with all its rows in
@@ -238,17 +242,24 @@ func TestTheSaveLogNamesEveryKindOfUnit(t *testing.T) {
 			{resultID: 9, write: persistWriteRecord, recordWritten: true},
 			{resultID: 10, write: persistWriteDeps | persistWriteRecord},
 		},
-		terms:       []persistTermSnapshot{{row: persistdb.MirrorTerm{ID: 3}}},
-		classes:     []persistClassSnapshot{{id: 4}},
-		goneResults: []int64{1},
-		goneTerms:   []int64{2},
-		goneClasses: []int64{3},
+		terms:         []persistTermSnapshot{{row: persistdb.MirrorTerm{ID: 3}}},
+		classes:       []persistClassSnapshot{{id: 4}},
+		readTerms:     []persistReadTermSnapshot{{row: persistdb.MirrorReadTerm{ID: 5}}},
+		readPlans:     []persistdb.MirrorReadPlan{{Digest: "plan-1"}},
+		readSlots:     []persistdb.MirrorReadPlanSlot{{BaseSelfDigest: "base-1", PlanDigest: "plan-1"}},
+		goneResults:   []int64{1},
+		goneTerms:     []int64{2},
+		goneClasses:   []int64{3},
+		goneReadTerms: []int64{4},
+		goneReadPlans: []string{"plan-0"},
+		goneReadSlots: []persistReadSlotKey{{base: "base-0", plan: "plan-0"}},
 	}
 	tx, err := cloud.sqlDB.BeginTx(ctx, nil)
 	require.NoError(t, err)
 	require.NoError(t, cloud.writeSaveLog(ctx, cloud.pdb.WithTx(tx), &snapshot, true))
 	require.NoError(t, tx.Commit())
 
+	slot := persistdb.SaveLogSlotKey
 	require.Equal(t, []persistdb.SaveLogRow{
 		{Seq: 1, Kind: persistdb.SaveLogSave},
 		{Seq: 1, Kind: persistdb.SaveLogResult, ID: 1, Gone: true},
@@ -259,7 +270,16 @@ func TestTheSaveLogNamesEveryKindOfUnit(t *testing.T) {
 		{Seq: 1, Kind: persistdb.SaveLogTerm, ID: 3},
 		{Seq: 1, Kind: persistdb.SaveLogClass, ID: 3, Gone: true},
 		{Seq: 1, Kind: persistdb.SaveLogClass, ID: 4},
+		{Seq: 1, Kind: persistdb.SaveLogReadTerm, ID: 4, Gone: true},
+		{Seq: 1, Kind: persistdb.SaveLogReadTerm, ID: 5},
+		{Seq: 1, Kind: persistdb.SaveLogReadPlan, Key: "plan-0", Gone: true},
+		{Seq: 1, Kind: persistdb.SaveLogReadPlan, Key: "plan-1"},
+		{Seq: 1, Kind: persistdb.SaveLogReadSlot, Key: slot("base-0", "plan-0"), Gone: true},
+		{Seq: 1, Kind: persistdb.SaveLogReadSlot, Key: slot("base-1", "plan-1")},
 	}, saveLogOf(t, ctx, cloud)[1])
+	base, plan, ok := persistdb.SplitSaveLogSlotKey(slot("base-1", "plan-1"))
+	require.True(t, ok)
+	require.Equal(t, [2]string{"base-1", "plan-1"}, [2]string{base, plan})
 }
 
 // The log is written for as long as a follower is attached. The save after the

@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"strings"
 )
 
 // MetaKeySaveSeq is the number of the last save a blob-backed cache made of the
@@ -28,7 +29,22 @@ const (
 	SaveLogTerm
 	// SaveLogClass is an equivalence class, by its number in id.
 	SaveLogClass
+	// SaveLogReadTerm is a read term, by its number in id.
+	SaveLogReadTerm
+	// SaveLogReadPlan is a read plan, by its digest in key.
+	SaveLogReadPlan
+	// SaveLogReadSlot is a base's use of a read plan, by SaveLogSlotKey in
+	// key.
+	SaveLogReadSlot
 )
+
+// SaveLogSlotKey is the key of a read slot's row in the save log.
+func SaveLogSlotKey(base, plan string) string { return base + "\n" + plan }
+
+// SplitSaveLogSlotKey is SaveLogSlotKey's inverse.
+func SplitSaveLogSlotKey(key string) (base, plan string, ok bool) {
+	return strings.Cut(key, "\n")
+}
 
 // SaveLogRow is one unit one save wrote or deleted.
 type SaveLogRow struct {
