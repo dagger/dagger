@@ -53,7 +53,7 @@ func (s moduleSocketServer) key(ctx context.Context) (digest.Digest, error) {
 
 // The listener belongs to the module that implements serve. The client that
 // starts the service can be a different module, or a standalone client.
-type moduleSocketBindingKey struct{}
+type moduleSocketListenerKey struct{}
 
 func (s moduleSocketServer) Start(ctx context.Context, running *RunningService, _ digest.Digest, _ ServiceStartOpts) error {
 	obj := s.receiver.Self()
@@ -66,19 +66,23 @@ func (s moduleSocketServer) Start(ctx context.Context, running *RunningService, 
 	if err != nil {
 		return err
 	}
-	binding := sockets.NewBinding(owner)
-	var listener dagql.ObjectResult[*SocketListener]
-	listenerCtx := context.WithValue(ctx, moduleSocketBindingKey{}, binding)
-	if err := srv.Select(listenerCtx, srv.Root(), &listener, dagql.Selector{Field: "socketListener"}); err != nil {
-		return fmt.Errorf("create module listener: %w", err)
-	}
-	id, err := listener.ID()
-	if err != nil {
-		return err
-	}
-	running.moduleSocket = listener.Self().Socket()
 	running.Host = s.receiver.Type().Name() + ".serve"
-	return runSocketServer(ctx, running, binding, func(ctx context.Context) error {
+	return runSocketServer(ctx, running, owner, func(ctx context.Context, binding *sockets.Binding) error {
+		target, release, err := bindSocketListener(ctx, binding)
+		if err != nil {
+			return err
+		}
+		defer release()
+		var listener dagql.ObjectResult[*SocketListener]
+		listenerCtx := context.WithValue(ctx, moduleSocketListenerKey{}, target)
+		if err := srv.Select(listenerCtx, srv.Root(), &listener, dagql.Selector{Field: "socketListener"}); err != nil {
+			return fmt.Errorf("create module listener: %w", err)
+		}
+		id, err := listener.ID()
+		if err != nil {
+			return err
+		}
+		running.moduleSocket = target.Socket()
 		var result dagql.AnyResult
 		return srv.Select(ctx, s.receiver, &result, dagql.Selector{
 			Field: "serve",
@@ -87,18 +91,24 @@ func (s moduleSocketServer) Start(ctx context.Context, running *RunningService, 
 	})
 }
 
+var errSocketServerStopped = errors.New("socket server stopped")
+var errSocketListenerLost = errors.New("socket server lost its listener registration")
+
 // Each start passes a fresh listener ID, so a previous invocation cannot
 // satisfy this call. The registration stream signals readiness.
-func runSocketServer(ctx context.Context, running *RunningService, binding *sockets.Binding, serve func(context.Context) error) error {
+func runSocketServer(ctx context.Context, running *RunningService, owner string, serve func(context.Context, *sockets.Binding) error) error {
 	serveCtx, cancel := context.WithCancelCause(ctx)
 	done := make(chan struct{})
 	var exitErr error
-	stop := errors.New("socket server stopped")
+	binding := sockets.NewServerBinding(owner, func() { cancel(errSocketListenerLost) })
 	go func() {
 		defer close(done)
-		err := serve(serveCtx)
-		if errors.Is(context.Cause(serveCtx), stop) {
+		err := serve(serveCtx, binding)
+		switch context.Cause(serveCtx) {
+		case errSocketServerStopped:
 			return
+		case errSocketListenerLost:
+			err = errSocketListenerLost
 		}
 		if err == nil {
 			err = errors.New("returned while the socket was in use")
@@ -114,14 +124,15 @@ func runSocketServer(ctx context.Context, running *RunningService, binding *sock
 		}
 	}
 	running.Stop = func(ctx context.Context, _ bool) error {
-		cancel(stop)
+		cancel(errSocketServerStopped)
 		return running.Wait(ctx)
 	}
 	timer := time.NewTimer(30 * time.Second)
 	defer timer.Stop()
 	select {
 	case <-binding.Ready():
-		return nil
+		// A registration can disappear before the start goroutine wakes up.
+		return context.Cause(serveCtx)
 	case <-done:
 		cancel(exitErr)
 		return exitErr
@@ -129,8 +140,9 @@ func runSocketServer(ctx context.Context, running *RunningService, binding *sock
 		cancel(context.Cause(ctx))
 		return context.Cause(ctx)
 	case <-timer.C:
-		cancel(stop)
-		return fmt.Errorf("%s did not register its listener within 30s", running.Host)
+		err := fmt.Errorf("%s did not register its listener within 30s", running.Host)
+		cancel(err)
+		return err
 	}
 }
 

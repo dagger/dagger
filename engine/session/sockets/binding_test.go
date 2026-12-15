@@ -28,3 +28,15 @@ func TestBindingOwnership(t *testing.T) {
 	_, err = b.Open(t.Context())
 	require.ErrorContains(t, err, "no server")
 }
+
+func TestServerBindingEndsWithRegistration(t *testing.T) {
+	releases := 0
+	b := NewServerBinding("web", func() { releases++ })
+	release, err := b.Register("web", nil, "listener", "server")
+	require.NoError(t, err)
+	release()
+	release()
+	require.Equal(t, 1, releases)
+	_, err = b.Register("web", nil, "listener", "other")
+	require.Equal(t, codes.FailedPrecondition, status.Code(err))
+}

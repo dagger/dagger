@@ -164,5 +164,5 @@ func (ServiceSuite) TestSocketServer(ctx context.Context, t *testctx.T) {
 	out, err := socketTestModule(ctx, t, "server.dang").
 		WithExec([]string{"dagger", "api", "with-session", "./tiny/dispatch", "client"}).Stdout(ctx)
 	require.NoError(t, err)
-	require.Equal(t, "web1web2", strings.TrimSpace(out))
+	require.Equal(t, "web1web2web3", strings.TrimSpace(out))
 }

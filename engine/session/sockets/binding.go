@@ -14,10 +14,11 @@ import (
 // A Binding belongs to the session resource, across module invocations.
 // Only the route changes when a new process serves the same socket.
 type Binding struct {
-	owner  string
-	mu     sync.Mutex
-	active *route
-	ready  chan struct{}
+	owner     string
+	mu        sync.Mutex
+	active    *route
+	ready     chan struct{}
+	onRelease func()
 }
 
 type route struct {
@@ -25,9 +26,15 @@ type route struct {
 	listenerID, serverID string
 }
 
-func NewBinding(owner string) *Binding { return &Binding{owner: owner, ready: make(chan struct{})} }
+func NewBinding(owner string) *Binding { return &Binding{owner: owner} }
 
-// Ready closes on the first successful registration.
+// NewServerBinding ties a single registration to a module invocation.
+// Client-created listeners instead allow successive registrations.
+func NewServerBinding(owner string, onRelease func()) *Binding {
+	return &Binding{owner: owner, ready: make(chan struct{}), onRelease: onRelease}
+}
+
+// Ready closes when a module server registers. It is nil for client listeners.
 func (b *Binding) Ready() <-chan struct{} { return b.ready }
 
 // Register atomically claims the socket and returns a release function
@@ -41,18 +48,28 @@ func (b *Binding) Register(owner string, cc *grpc.ClientConn, listenerID, server
 	if b.active != nil {
 		return nil, status.Error(codes.AlreadyExists, "socket already has a listener")
 	}
+	if b.ready != nil {
+		select {
+		case <-b.ready:
+			return nil, status.Error(codes.FailedPrecondition, "module socket server has stopped")
+		default:
+		}
+	}
 	r := &route{cc, listenerID, serverID}
 	b.active = r
-	select {
-	case <-b.ready:
-	default:
+	if b.ready != nil {
 		close(b.ready)
 	}
 	return func() {
 		b.mu.Lock()
-		defer b.mu.Unlock()
-		if b.active == r {
-			b.active = nil
+		if b.active != r {
+			b.mu.Unlock()
+			return
+		}
+		b.active = nil
+		b.mu.Unlock()
+		if b.onRelease != nil {
+			b.onRelease()
 		}
 	}, nil
 }

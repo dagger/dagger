@@ -75,28 +75,39 @@ func (*SocketListener) DecodePersistedObject(_ context.Context, _ *dagql.Persist
 }
 
 func NewSocketListener(ctx context.Context) (*SocketListener, error) {
+	if listener, ok := ctx.Value(moduleSocketListenerKey{}).(*SocketListener); ok {
+		return listener, nil
+	}
 	md, err := engine.ClientMetadataFromContext(ctx)
 	if err != nil {
 		return nil, err
 	}
-	cache, err := dagql.EngineCache(ctx)
+	owner, err := socketOwner(ctx, md)
 	if err != nil {
 		return nil, err
 	}
-	binding, _ := ctx.Value(moduleSocketBindingKey{}).(*sockets.Binding)
-	if binding == nil {
-		owner, err := socketOwner(ctx, md)
-		if err != nil {
-			return nil, err
-		}
-		binding = sockets.NewBinding(owner)
+	listener, _, err := bindSocketListener(ctx, sockets.NewBinding(owner))
+	return listener, err
+}
+
+// Client listeners live for the session. The engine owns a module listener
+// only for the duration of its Serve call, including failed starts.
+func bindSocketListener(ctx context.Context, binding *sockets.Binding) (*SocketListener, func(), error) {
+	md, err := engine.ClientMetadataFromContext(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
+	cache, err := dagql.EngineCache(ctx)
+	if err != nil {
+		return nil, nil, err
 	}
 	handle := dagql.SessionResourceHandle(hashutil.HashStrings("native-socket", rand.Text()))
 	concrete := &Socket{Kind: SocketKindNative, Native: binding}
 	if err := cache.BindSessionResource(ctx, md.SessionID, md.ClientID, handle, concrete); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	return &SocketListener{Handle: handle}, nil
+	release := func() { cache.ReleaseSessionResource(md.SessionID, md.ClientID, handle) }
+	return &SocketListener{Handle: handle}, release, nil
 }
 
 func (l *SocketListener) Socket() *Socket {

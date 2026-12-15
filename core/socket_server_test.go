@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/dagger/dagger/dagql"
+	"github.com/dagger/dagger/engine"
 	"github.com/dagger/dagger/engine/session/sockets"
 	"github.com/stretchr/testify/require"
 )
@@ -15,9 +16,10 @@ func TestSocketServerLifecycle(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 	server := &RunningService{Host: "web.serve"}
-	binding := sockets.NewBinding("web")
+	var binding *sockets.Binding
 	stopped := make(chan struct{})
-	err := runSocketServer(ctx, server, binding, func(ctx context.Context) error {
+	err := runSocketServer(ctx, server, "web", func(ctx context.Context, b *sockets.Binding) error {
+		binding = b
 		defer close(stopped)
 		release, err := binding.Register("web", nil, "listener", "server")
 		if err != nil {
@@ -43,7 +45,7 @@ func TestSocketServerExit(t *testing.T) {
 	failed := errors.New("cannot serve")
 	for _, err := range []error{nil, failed} {
 		server := &RunningService{Host: "web.serve"}
-		got := runSocketServer(t.Context(), server, sockets.NewBinding("web"), func(context.Context) error { return err })
+		got := runSocketServer(t.Context(), server, "web", func(context.Context, *sockets.Binding) error { return err })
 		require.ErrorContains(t, got, "web.serve")
 		if err != nil {
 			require.ErrorIs(t, got, err)
@@ -78,5 +80,67 @@ func TestSocketServerSignature(t *testing.T) {
 			_, ok := receiver.socketServerField()
 			require.Equal(t, tc.match, ok)
 		})
+	}
+}
+
+func TestSocketServerRegistrationLoss(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	running := &RunningService{Host: "web.serve"}
+	drop := make(chan struct{})
+	err := runSocketServer(ctx, running, "web", func(ctx context.Context, b *sockets.Binding) error {
+		release, err := b.Register("web", nil, "listener", "server")
+		if err != nil {
+			return err
+		}
+		<-drop
+		release()
+		// The module is still running after the registration stream ends.
+		<-ctx.Done()
+		return context.Cause(ctx)
+	})
+	require.NoError(t, err)
+	close(drop)
+	require.ErrorIs(t, running.Wait(ctx), errSocketListenerLost)
+	require.NoError(t, ctx.Err())
+}
+
+func TestSocketServerReleasesListener(t *testing.T) {
+	cache, err := dagql.NewCache(t.Context(), "", nil, nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, cache.CloseDiscardingPersistence()) })
+	ctx := engine.ContextWithClientMetadata(dagql.ContextWithCache(t.Context(), cache), &engine.ClientMetadata{SessionID: "s", ClientID: "c"})
+	for i := range 4 {
+		running := &RunningService{Host: "web.serve"}
+		var handle dagql.SessionResourceHandle
+		failed := errors.New("failed before registration")
+		err := runSocketServer(ctx, running, "web", func(ctx context.Context, b *sockets.Binding) error {
+			l, release, err := bindSocketListener(ctx, b)
+			if err != nil {
+				return err
+			}
+			defer release()
+			handle = l.Handle
+			if i%2 == 0 {
+				return failed
+			}
+			unregister, err := b.Register("web", nil, "listener", "server")
+			if err != nil {
+				return err
+			}
+			defer unregister()
+			<-ctx.Done()
+			return context.Cause(ctx)
+		})
+		if i%2 == 0 {
+			require.ErrorIs(t, err, failed)
+		} else {
+			require.NoError(t, err)
+			_, err = cache.ResolveSessionResource(ctx, "s", "c", handle)
+			require.NoError(t, err)
+			require.NoError(t, running.Stop(ctx, false))
+		}
+		_, err = cache.ResolveSessionResource(ctx, "s", "c", handle)
+		require.ErrorContains(t, err, "no bound resource")
 	}
 }
