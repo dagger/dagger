@@ -47,11 +47,9 @@ func WithWorkdir(path string) ClientOpt {
 	})
 }
 
-// WithWorkspace sets the workspace binding for the engine session.
+// WithWorkspace sets the workspace binding for this client.
 //
 // The ref may be either a local path or a remote git ref.
-//
-// This only has effect when connecting via the CLI.
 func WithWorkspace(ref string) ClientOpt {
 	return clientOptFunc(func(cfg *engineconn.Config) {
 		cfg.Workspace = ref
@@ -65,8 +63,7 @@ func WithLogOutput(writer io.Writer) ClientOpt {
 	})
 }
 
-// WithLoadWorkspaceModules opts this client into loading workspace modules
-// based on the working directory when the session is created via the CLI.
+// WithLoadWorkspaceModules opts this client into loading its workspace modules.
 func WithLoadWorkspaceModules() ClientOpt {
 	return clientOptFunc(func(cfg *engineconn.Config) {
 		cfg.LoadWorkspaceModules = true
@@ -84,8 +81,7 @@ func WithConn(conn engineconn.EngineConn) ClientOpt {
 // Calling this may cause the schema to be out-of-sync from the codegen - this
 // option is likely *not* desirable for most use cases.
 //
-// This only has effect when connecting via the CLI, and is only exposed for
-// testing purposes.
+// This option is intended for testing.
 func WithVersionOverride(version string) ClientOpt {
 	return clientOptFunc(func(cfg *engineconn.Config) {
 		cfg.VersionOverride = version

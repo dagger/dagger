@@ -40,7 +40,11 @@ where
     let client = Query {
         proc: proc.clone(),
         selection: query(),
-        graphql_client: Arc::new(DefaultGraphQLClient::new(&conn, &cfg)),
+        graphql_client: Arc::new(DefaultGraphQLClient::for_session(
+            &conn,
+            &cfg,
+            proc.is_none(),
+        )),
     };
 
     dagger(client).await.map_err(ConnectError::DaggerContext)?;

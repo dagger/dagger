@@ -23,7 +23,7 @@ defmodule Dagger.Core.GraphQLClient do
     request = %{query: query, variables: variables}
 
     headers =
-      []
+      Keyword.get(opts, :headers, [])
       |> with_basic_auth(session_token)
       |> with_traceparent()
 

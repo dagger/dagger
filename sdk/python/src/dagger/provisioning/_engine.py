@@ -85,7 +85,9 @@ class Engine:
             )
             raise ProvisionError(msg)
 
-        if not connect_params:
+        if connect_params:
+            connect_params.load_workspace_modules = self.cfg.load_workspace_modules
+        else:
             self.has_provisioned = True
             # Only start progress if we are provisioning, not on active sessions
             # like `dagger run`.

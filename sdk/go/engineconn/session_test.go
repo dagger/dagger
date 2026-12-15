@@ -1,7 +1,6 @@
 package engineconn
 
 import (
-	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -138,28 +137,6 @@ func TestCLISessionArgsIncludeLoadWorkspaceModules(t *testing.T) {
 
 	require.Contains(t, args, "--load-workspace-modules")
 	require.NotContains(t, args, "--skip-workspace-modules")
-}
-
-// TestGetRejectsWorkspaceForExistingSession verifies that an existing session's
-// workspace binding cannot be overridden by client config.
-func TestGetRejectsWorkspaceForExistingSession(t *testing.T) {
-	t.Setenv("DAGGER_SESSION_PORT", "1234")
-	t.Setenv("DAGGER_SESSION_TOKEN", "secret")
-
-	_, err := Get(context.Background(), &Config{
-		Workspace: "github.com/acme/ws",
-	})
-	require.ErrorContains(t, err, "cannot configure workspace for existing session")
-}
-
-func TestGetRejectsWorkspaceModuleLoadingForExistingSession(t *testing.T) {
-	t.Setenv("DAGGER_SESSION_PORT", "1234")
-	t.Setenv("DAGGER_SESSION_TOKEN", "secret")
-
-	_, err := Get(context.Background(), &Config{
-		LoadWorkspaceModules: true,
-	})
-	require.ErrorContains(t, err, "cannot configure workspace module loading for existing session")
 }
 
 // testSessionParams is a shell command that prints the connect params a test
@@ -309,17 +286,4 @@ func TestCLISessionArgsVersionOverrideWins(t *testing.T) {
 	require.True(t, ok)
 	require.Equal(t, "v9.9.9", value, "an explicit override wins over the default")
 	require.NotContains(t, cliSessionArgs(&Config{VersionOverride: "v9.9.9"}), CLIVersion)
-}
-
-// The existing-session path reuses the session named by DAGGER_SESSION_PORT
-// without spawning a CLI, so it announces no version and the default cannot
-// change what that session was started with.
-func TestGetExistingSessionAnnouncesNoVersion(t *testing.T) {
-	t.Setenv("DAGGER_SESSION_PORT", "1234")
-	t.Setenv("DAGGER_SESSION_TOKEN", "secret")
-
-	conn, err := Get(context.Background(), &Config{})
-	require.NoError(t, err)
-	defer conn.Close()
-	require.IsType(t, &sessionEnvConn{}, conn, "no CLI session is spawned, so no --version is sent")
 }

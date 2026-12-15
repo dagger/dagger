@@ -1,9 +1,12 @@
+import base64
 import io
+import json
 import subprocess
 import sys
 
 import httpx
 import pytest
+from pytest_httpx import HTTPXMock
 from pytest_subprocess.fake_process import FakeProcess
 
 import dagger
@@ -146,3 +149,22 @@ def test_stderr_on_close(fp: FakeProcess):
         match="shutdown session metrics: context canceled",
     ):
         session.Pclose(proc, session=started).__exit__(None, None, None)
+
+
+@pytest.mark.anyio
+async def test_inherited_workspace_modules(
+    monkeypatch: pytest.MonkeyPatch, httpx_mock: HTTPXMock
+):
+    monkeypatch.setenv("DAGGER_SESSION_PORT", "3000")
+    monkeypatch.setenv("DAGGER_SESSION_TOKEN", "secret")
+    httpx_mock.add_exception(httpx.ConnectError("stop after introspection"))
+
+    with pytest.raises(dagger.ClientConnectionError):
+        async with dagger.Connection(dagger.Config(load_workspace_modules=True)):
+            ...
+
+    request = httpx_mock.get_request()
+    assert request
+    metadata = json.loads(base64.b64decode(request.headers["X-Dagger-Client-Metadata"]))
+    assert metadata["client_id"]
+    assert metadata["load_workspace_modules"] is True
