@@ -447,7 +447,7 @@ defmodule Dagger.Client do
   def git_http_auth_provider(%__MODULE__{} = client, socket) do
     query_builder =
       client.query_builder
-      |> QB.select("gitHTTPAuthProvider")
+      |> QB.select("gitHttpAuthProvider")
       |> QB.put_arg("socket", Dagger.ID.id!(socket))
 
     %Dagger.GitHTTPAuthProvider{

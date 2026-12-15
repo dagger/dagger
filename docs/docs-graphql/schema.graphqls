@@ -6713,7 +6713,7 @@ type Query implements Node {
   ): File!
 
   """Use a server on this socket to obtain Git HTTP credentials on demand."""
-  gitHTTPAuthProvider(
+  gitHttpAuthProvider(
     """A socket serving dagger.git.v1.GitHTTPAuth."""
     socket: ID! @expectedType(name: "Socket")
   ): GitHTTPAuthProvider!

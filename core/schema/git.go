@@ -55,7 +55,7 @@ type gitSchema struct {
 func (s *gitSchema) Install(srv *dagql.Server) {
 	srv.InstallObject(dagql.NewClass[*core.GitHTTPAuthProvider](srv).View(serviceEndpointsView))
 	dagql.Fields[*core.Query]{
-		dagql.Func("gitHTTPAuthProvider", gitHTTPAuthProvider).
+		dagql.Func("gitHttpAuthProvider", gitHTTPAuthProvider).
 			View(serviceEndpointsView).
 			Doc("Use a server on this socket to obtain Git HTTP credentials on demand.").
 			Args(dagql.Arg("socket").Doc("A socket serving dagger.git.v1.GitHTTPAuth.")),

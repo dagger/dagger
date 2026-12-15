@@ -134,7 +134,7 @@ return credentials.
 
 | Constructor | Where to pass the provider | RPC |
 | --- | --- | --- |
-| `gitHTTPAuthProvider(socket)` | `git(httpAuthProvider: …)` | [GitHTTPAuth.GetGitCredential](../../../sdk/go/engineconn/streams/git_auth.proto) |
+| `gitHttpAuthProvider(socket)` | `git(httpAuthProvider: …)` | [GitHTTPAuth.GetGitCredential](../../../sdk/go/engineconn/streams/git_auth.proto) |
 | `containerRegistryAuthProvider(socket)` | `Container.from` or `Container.publish` with `registryAuthProvider` | [ContainerRegistryAuth.GetRegistryCredential](../../../sdk/go/engineconn/streams/registry_auth.proto) |
 
 The engine calls the RPC directly on the SDK's reverse connection. The

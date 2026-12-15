@@ -17623,8 +17623,8 @@ export class Client extends BaseClient {
    * Use a server on this socket to obtain Git HTTP credentials on demand.
    * @param socket A socket serving dagger.git.v1.GitHTTPAuth.
    */
-  gitHTTPAuthProvider = (socket: Socket): GitHTTPAuthProvider => {
-    const ctx = this._ctx.select("gitHTTPAuthProvider", { socket })
+  gitHttpAuthProvider = (socket: Socket): GitHTTPAuthProvider => {
+    const ctx = this._ctx.select("gitHttpAuthProvider", { socket })
     return new GitHTTPAuthProvider(ctx)
   }
 

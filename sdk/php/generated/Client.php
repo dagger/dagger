@@ -116,9 +116,9 @@ class Client extends Client\AbstractClient implements Client\IdAble, Node
     /**
      * Use a server on this socket to obtain Git HTTP credentials on demand.
      */
-    public function gitHTTPAuthProvider(Socket $socket): GitHTTPAuthProvider
+    public function gitHttpAuthProvider(Socket $socket): GitHTTPAuthProvider
     {
-        $innerQueryBuilder = new \Dagger\Client\QueryBuilder('gitHTTPAuthProvider');
+        $innerQueryBuilder = new \Dagger\Client\QueryBuilder('gitHttpAuthProvider');
         $innerQueryBuilder->setArgument('socket', $socket);
         return new \Dagger\GitHTTPAuthProvider($this->client, $this->queryBuilderChain->chain($innerQueryBuilder));
     }

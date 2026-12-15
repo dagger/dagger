@@ -16919,7 +16919,7 @@ impl Query {
     ///
     /// * `socket` - A socket serving dagger.git.v1.GitHTTPAuth.
     pub fn git_http_auth_provider(&self, socket: impl IntoID<Id>) -> GitHttpAuthProvider {
-        let mut query = self.selection.select("gitHTTPAuthProvider");
+        let mut query = self.selection.select("gitHttpAuthProvider");
         query = query.arg_lazy(
             "socket",
             Box::new(move || {

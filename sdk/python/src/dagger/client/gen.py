@@ -17284,7 +17284,7 @@ class Query(Root):
         _args = [
             Arg("socket", socket),
         ]
-        _ctx = self._select("gitHTTPAuthProvider", _args)
+        _ctx = self._select("gitHttpAuthProvider", _args)
         return GitHTTPAuthProvider(_ctx)
 
     def host(self) -> Host:

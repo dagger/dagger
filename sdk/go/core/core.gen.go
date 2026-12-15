@@ -19516,7 +19516,7 @@ func (r *Query) Git(url string, opts ...GitOpts) *GitRepository {
 // Use a server on this socket to obtain Git HTTP credentials on demand.
 func (r *Query) GitHTTPAuthProvider(socket *Socket) *GitHTTPAuthProvider {
 	assertNotNil("socket", socket)
-	q := r.query.Select("gitHTTPAuthProvider")
+	q := r.query.Select("gitHttpAuthProvider")
 	q = q.Arg("socket", socket)
 
 	return &GitHTTPAuthProvider{
