@@ -102,6 +102,14 @@ func (q *Queries) ListMirrorResultCallsFor(ctx context.Context, ids []int64) ([]
 		})
 }
 
+// ListMirrorResultReadsFor reads the kept read records of the entries numbered ids.
+func (q *Queries) ListMirrorResultReadsFor(ctx context.Context, ids []int64) ([]MirrorResultRead, error) {
+	return selectFor(ctx, q, `SELECT result_id, call_request, read_key, plan_digest, reads FROM result_reads WHERE result_id IN `+inList, jsonArray(ids),
+		func(r *sql.Rows, row *MirrorResultRead) error {
+			return r.Scan(&row.ResultID, &row.CallRequest, &row.ReadKey, &row.PlanDigest, &row.Reads)
+		})
+}
+
 // ListMirrorResultTaughtFor reads the taught content digests of the entries
 // numbered ids, in order.
 func (q *Queries) ListMirrorResultTaughtFor(ctx context.Context, ids []int64) ([]MirrorResultTaught, error) {

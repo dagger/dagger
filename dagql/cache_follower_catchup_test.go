@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	persistdb "github.com/dagger/dagger/dagql/persistdb"
+	"github.com/opencontainers/go-digest"
 	"github.com/stretchr/testify/require"
 )
 
@@ -428,31 +429,58 @@ func TestAFollowerThatCatchesUpHoldsWhatARestoreWould(t *testing.T) {
 	}
 }
 
-// A follower catches up to a call the Cloud keeps with an entry that the call
-// returned, as the leader adds it, and to the loss of it with its entry.
-func TestAFollowerCatchesUpToTheCallsTheCloudKeeps(t *testing.T) {
+// A follower catches up to the read records the Cloud keeps for an entry and
+// for a call that returned another entry, as the leader adds them, and to the
+// loss of them with their entry.
+func TestAFollowerCatchesUpToTheCallsAndReadRecordsTheCloudKeeps(t *testing.T) {
 	t.Parallel()
 	w := newCatchUpWorld(t)
-	w.merge()
+	h := newReadTransferTest(t)
+	ret := ReadReturn{Reusable: true, Rebind: true, Refs: []ReadStepRef{{Kind: ReadRefStep, Index: 0}}, Binding: []byte("where it goes")}
+	h.index(true, "one", func(rec *ReadRecord) { rec.Return = ret })
+	h.index(true, "two")
+	bundle := exportTestBundle(t, h.ctx, h.a, h.value)
+	number := keptReadsTestMerge(t, w.ctx, w.leader, bundle)
+	w.roots = append(w.roots, number)
 	w.save()
 	w.catchUp()
+	require.Len(t, keptReadsTestState(t, w.follower)[fmt.Sprint(number)], 2, "the follower keeps the records the entry came with")
 
-	called := w.keepCall("cache-call")
-	w.roots = append(w.roots, called)
-	w.save()
-	w.catchUp()
-	for _, c := range []*Cache{w.leader, w.follower} {
-		entry := storedBundleTestEntry(c, called)
-		require.NotNil(t, entry)
-		c.egraphMu.RLock()
-		require.NotEmpty(t, entry.keptCallsLocked(), "each keeps the call")
-		c.egraphMu.RUnlock()
+	// A call that returned another entry, with a record of its own.
+	calledNumber := w.keepCall("cache-call")
+	called := storedBundleTestEntry(w.leader, calledNumber)
+	foreign := bundle.Values[0].Reads[0]
+	foreign.Answers = [][]string{{readTransferAnswer("the call's")}}
+	var request digest.Digest
+	w.leader.egraphMu.Lock()
+	for dig, call := range called.keptCallsLocked() {
+		request = dig
+		require.True(t, w.leader.keepReadLocked(called, call, keptReadsTestPrepared(t, w.leader, foreign)))
 	}
-
-	// The entry goes, with its call.
-	w.prune(len(w.roots) - 1)
+	w.leader.egraphMu.Unlock()
+	require.NotEmpty(t, request)
+	w.roots = append(w.roots, calledNumber)
 	w.save()
 	w.catchUp()
+	require.Equal(t, keptReadsTestState(t, w.leader), keptReadsTestState(t, w.follower), "and those of the call")
+	require.Len(t, keptReadsTestState(t, w.follower)[fmt.Sprintf("%d/%s", calledNumber, request)], 1)
+
+	// One more record of the first entry.
+	more := bundle.Values[0].Reads[0]
+	more.Answers = [][]string{{readTransferAnswer("one more")}}
+	w.leader.egraphMu.Lock()
+	require.True(t, w.leader.keepReadLocked(storedBundleTestEntryLocked(w.leader, number), nil, keptReadsTestPrepared(t, w.leader, more)))
+	w.leader.egraphMu.Unlock()
+	w.save()
+	w.catchUp()
+	require.Equal(t, keptReadsTestState(t, w.leader), keptReadsTestState(t, w.follower))
+	require.Len(t, keptReadsTestState(t, w.follower)[fmt.Sprint(number)], 3)
+
+	// The first entry goes, with its records.
+	w.prune(len(w.roots) - 2)
+	w.save()
+	w.catchUp()
+	require.NotContains(t, keptReadsTestState(t, w.follower), fmt.Sprint(number))
 }
 
 // A store emptied of every entry has no write count a restore takes back, and

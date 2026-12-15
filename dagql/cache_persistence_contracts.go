@@ -56,6 +56,7 @@ type persistResultSnapshot struct {
 	resultDeps            []persistdb.MirrorResultDep
 	outputEqClasses       []persistdb.MirrorResultOutputEqClass
 	calls                 []persistdb.MirrorResultCall
+	reads                 []persistdb.MirrorResultRead
 	taught                []persistdb.MirrorResultTaught
 	edge                  *persistdb.MirrorPersistedEdge
 	resultSnapshotLinks   []persistdb.MirrorResultSnapshotLink
@@ -83,6 +84,7 @@ const (
 	persistWriteDeps
 	persistWriteClasses
 	persistWriteCalls
+	persistWriteReads
 	persistWriteTaught
 	persistWriteEdge
 )

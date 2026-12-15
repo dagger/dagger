@@ -89,6 +89,7 @@ type followedRows struct {
 	outputClasses  []persistdb.MirrorResultOutputEqClass
 	edges          []persistdb.MirrorPersistedEdge
 	calls          []persistdb.MirrorResultCall
+	reads          []persistdb.MirrorResultRead
 	taught         []persistdb.MirrorResultTaught
 	deps           []persistdb.MirrorResultDep
 	snapshots      []persistdb.MirrorResultSnapshotLink
@@ -151,6 +152,7 @@ func (c *Cache) readFollowedRows(ctx context.Context, q *persistdb.Queries, unit
 	})
 	read("retention edges", func() (err error) { rows.edges, err = q.ListMirrorPersistedEdgesFor(ctx, resultIDs); return })
 	read("kept calls", func() (err error) { rows.calls, err = q.ListMirrorResultCallsFor(ctx, resultIDs); return })
+	read("kept reads", func() (err error) { rows.reads, err = q.ListMirrorResultReadsFor(ctx, resultIDs); return })
 	read("taught digests", func() (err error) { rows.taught, err = q.ListMirrorResultTaughtFor(ctx, resultIDs); return })
 	read("dependencies", func() (err error) { rows.deps, err = q.ListMirrorResultDepsFor(ctx, resultIDs); return })
 	read("snapshot links", func() (err error) { rows.snapshots, err = q.ListMirrorResultSnapshotLinksFor(ctx, resultIDs); return })
@@ -179,6 +181,9 @@ func (c *Cache) readFollowedRows(ctx context.Context, q *persistdb.Queries, unit
 	for _, row := range rows.readTerms {
 		plans[row.PlanDigest] = struct{}{}
 		bases[row.BaseSelfDigest] = struct{}{}
+	}
+	for _, row := range rows.reads {
+		plans[row.PlanDigest] = struct{}{}
 	}
 	read("read plans", func() (err error) {
 		rows.readPlans, err = q.ListMirrorReadPlansFor(ctx, slices.Sorted(maps.Keys(plans)))
@@ -420,6 +425,9 @@ func (c *Cache) applyFollowedUnits(ctx context.Context, units *followedUnits, ro
 			return nil, nil, err
 		}
 	}
+	if restored, dropped := c.restoreKeptReadsLocked(rows.reads, rows.readPlans, plans); restored+dropped > 0 {
+		slog.Debug("dagql persistence: restored read records of the Cloud", "restored", restored, "dropped", dropped)
+	}
 	for _, row := range rows.taught {
 		if err := c.installResultTaughtLocked(row); err != nil {
 			return nil, nil, err
@@ -655,7 +663,7 @@ func (c *Cache) settleFollowedClassesLocked() {
 // only what differs from it.
 func (c *Cache) followedKept(units *followedUnits, rows *followedRows) persistKept {
 	added := keptFromImportedRows(c.persistSeed, rows.results, rows.classes, rows.classDigests, rows.terms, rows.termInputs,
-		rows.outputClasses, rows.edges, rows.calls, rows.taught, rows.deps, rows.snapshots,
+		rows.outputClasses, rows.edges, rows.calls, rows.reads, rows.taught, rows.deps, rows.snapshots,
 		rows.readPlans, rows.readSlots, rows.readTerms, rows.readTermInputs, rows.plans)
 	replacedPlans := map[string]struct{}{}
 	for key := range units.readPlans {

@@ -28,7 +28,7 @@ func TestKeptFromImportedRowsGivesEachEntryItsRows(t *testing.T) {
 		links = append(links, persistdb.MirrorResultSnapshotLink{ResultID: id, RefKey: "ref", Role: fmt.Sprint(i % 5)})
 	}
 
-	kept := keptFromImportedRows(seed, results, nil, nil, nil, nil, nil, nil, nil, nil, deps, links, nil, nil, nil, nil, nil)
+	kept := keptFromImportedRows(seed, results, nil, nil, nil, nil, nil, nil, nil, nil, nil, deps, links, nil, nil, nil, nil, nil)
 
 	require.Len(t, kept.entries, len(results))
 	for i, result := range results {

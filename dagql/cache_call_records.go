@@ -33,6 +33,9 @@ import (
 type keptCall struct {
 	encoded string
 	id      callIdentity
+	// reads are what the call read, as its engines reported (cache_kept_reads.go),
+	// which go with the call. Guarded by egraphMu.
+	reads []*keptRead
 }
 
 // newKeptCall derives the call a span reports returning an entry of another
@@ -168,6 +171,11 @@ func (c *Cache) keepTermCallLocked(entry *sharedResult, kept *keptCall) bool {
 	if calls.termIndex == nil {
 		terms, joinedCalls := c.joinedTermCallsLocked(entry)
 		for _, call := range joinedCalls {
+			// The call of a term is one call to the cache: the call that stays
+			// of the term is given what the dropped one read.
+			if stays := terms[c.keptCallTermKeyLocked(call)]; stays != nil {
+				c.moveKeptReadsLocked(call, stays)
+			}
 			c.dropKeptCallLocked(entry, call)
 		}
 		if len(joinedCalls) > 0 {
@@ -185,6 +193,7 @@ func (c *Cache) keepTermCallLocked(entry *sharedResult, kept *keptCall) bool {
 			c.verifyCallTermIndexLocked(entry)
 			return joined
 		}
+		c.moveKeptReadsLocked(other, kept)
 		c.dropKeptCallLocked(entry, other)
 	}
 	cause := StampKeptCallNewTerm
@@ -250,6 +259,8 @@ func (c *Cache) joinedTermCallsLocked(entry *sharedResult) (map[string]*keptCall
 // writing.
 func (c *Cache) dropKeptCallLocked(entry *sharedResult, kept *keptCall) {
 	c.noteSavedEntryLocked(entry.id)
+	c.releaseKeptReadsLocked(kept.reads)
+	kept.reads = nil
 	calls := entry.callsStateLocked()
 	delete(calls.byRequest, kept.id.recipe)
 	if calls.termIndex != nil {

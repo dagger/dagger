@@ -38,6 +38,7 @@ var saveLogUnitTables = []struct {
 	{kind: persistdb.SaveLogResult, table: "persisted_edges", idColumn: "result_id"},
 	{kind: persistdb.SaveLogResult, table: "result_taught", idColumn: "result_id"},
 	{kind: persistdb.SaveLogResult, table: "result_calls", idColumn: "result_id"},
+	{kind: persistdb.SaveLogResult, table: "result_reads", idColumn: "result_id"},
 	{kind: persistdb.SaveLogResult, table: "result_deps", idColumn: "parent_result_id"},
 	{kind: persistdb.SaveLogResult, table: "result_output_eq_classes", idColumn: "result_id"},
 	{kind: persistdb.SaveLogClass, table: "eq_classes", idColumn: "id"},
