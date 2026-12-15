@@ -7,8 +7,11 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strconv"
+	"strings"
 
 	"github.com/dagger/dagger/core/dagaddress"
+	"github.com/dagger/dagger/core/modules"
 	"github.com/dagger/dagger/core/workspace"
 	"github.com/dagger/dagger/dagql"
 	"github.com/dagger/dagger/engine/client/secretprovider"
@@ -24,9 +27,7 @@ func (mod *Module) ApplySchemaOverlay(ctx context.Context, dag *dagql.Server, en
 	var targets []workspace.SchemaOverlayEntry
 	for i, entry := range entries {
 		target, err := mod.applySchemaOverlayEntry(ctx, dag, entry, client)
-		if err == nil && slices.ContainsFunc(targets, func(other workspace.SchemaOverlayEntry) bool {
-			return other.Object == target.Object && other.Function == target.Function && other.Argument == target.Argument
-		}) {
+		if err == nil && slices.ContainsFunc(targets, target.SameTarget) {
 			err = errors.New("another entry targets the same argument")
 		}
 		if err != nil {
@@ -95,6 +96,93 @@ func (mod *Module) applySchemaOverlayEntry(ctx context.Context, dag *dagql.Serve
 		return target, err
 	}
 	return target, mod.replaceFunction(ctx, dag, objDef, updatedFn, false)
+}
+
+// LegacyCustomizationOverlay returns the schema-overlay entry that gives the
+// argument that cust, a dagger.json function customization, targets the
+// default that cust gives it.
+func (mod *Module) LegacyCustomizationOverlay(dag *dagql.Server, cust *modules.ModuleConfigArgument) (workspace.SchemaOverlayEntry, error) {
+	objDef, fn, constructor := mod.customizationTarget(cust.Function)
+	if constructor || objDef.Self() == nil {
+		return workspace.SchemaOverlayEntry{}, fmt.Errorf("function %q not found", strings.Join(cust.Function, "."))
+	}
+	arg, ok := functionArgResultByName(mod.Namer(), fn.Self(), cust.Argument)
+	if !ok {
+		return workspace.SchemaOverlayEntry{}, fmt.Errorf("argument %q not found", cust.Argument)
+	}
+	typeDef := arg.Self().TypeDef.Self()
+	value, ok := legacyArgDefaultValue(typeDef, cust.Default)
+	if !ok {
+		return workspace.SchemaOverlayEntry{}, fmt.Errorf("%q does not fit type %s", cust.Default, typeDef.ToType())
+	}
+	configValue, err := schemaOverlayConfigValue(typeDef, value)
+	if err == nil {
+		if typeDef.Kind == TypeDefKindObject || isObjectListTypeDef(typeDef) {
+			err = checkObjectOverlayValue(dag, typeDef, configValue)
+		} else {
+			_, err = mod.schemaOverlayDefaultValue(typeDef, configValue)
+		}
+	}
+	if err != nil {
+		return workspace.SchemaOverlayEntry{}, err
+	}
+	return workspace.SchemaOverlayEntry{
+		Object:       objDef.Self().AsObject.Value.Self().OriginalName,
+		Function:     fn.Self().OriginalName,
+		Argument:     arg.Self().OriginalName,
+		DefaultValue: configValue,
+	}, nil
+}
+
+// schemaOverlayConfigValue turns value into the TOML value that a
+// schema-overlay entry holds for typeDef: decoded from JSON, with numbers and
+// list elements typed as typeDef has them.
+func schemaOverlayConfigValue(typeDef *TypeDef, value any) (any, error) {
+	switch v := value.(type) {
+	case JSON:
+		// A scalar's default is its string form, as a CLI flag gives it.
+		if typeDef.Kind == TypeDefKindScalar {
+			var text string
+			if json.Unmarshal(v, &text) != nil {
+				text = string(v)
+			}
+			return text, nil
+		}
+		dec := json.NewDecoder(bytes.NewReader(v))
+		dec.UseNumber()
+		var decoded any
+		if err := dec.Decode(&decoded); err != nil {
+			return nil, err
+		}
+		return schemaOverlayConfigValue(typeDef, decoded)
+	case []any:
+		if typeDef.Kind != TypeDefKindList {
+			return v, nil
+		}
+		list := make([]any, len(v))
+		for i, elem := range v {
+			var err error
+			if list[i], err = schemaOverlayConfigValue(typeDef.AsList.Value.Self().ElementTypeDef.Self(), elem); err != nil {
+				return nil, err
+			}
+		}
+		return list, nil
+	case json.Number:
+		if n, err := v.Int64(); err == nil && typeDef.Kind != TypeDefKindFloat {
+			return n, nil
+		}
+		return v.Float64()
+	case string:
+		switch typeDef.Kind {
+		case TypeDefKindInteger:
+			return strconv.ParseInt(v, 10, 64)
+		case TypeDefKindFloat:
+			return strconv.ParseFloat(v, 64)
+		case TypeDefKindBoolean:
+			return strconv.ParseBool(v)
+		}
+	}
+	return value, nil
 }
 
 // checkObjectOverlayValue accepts the string forms that settings and CLI
