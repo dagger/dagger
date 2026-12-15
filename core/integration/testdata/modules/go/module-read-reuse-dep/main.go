@@ -134,3 +134,16 @@ func (m *Dep) KeptRawNote(ctx context.Context) (string, error) {
 	}
 	return rand.Text() + ":" + strings.TrimSpace(note), nil
 }
+
+// Verified is a check that passes.
+// +check
+func (m *Dep) Verified(ctx context.Context) error {
+	return nil
+}
+
+// Generated is a generator whose changes no commit decides. Its result changes
+// whenever its body runs.
+// +generate
+func (m *Dep) Generated() *dagger.Changeset {
+	return dag.Directory().WithNewFile("g.txt", rand.Text()).Changes(dag.Directory())
+}
