@@ -142,6 +142,11 @@ type RemoteHolding struct {
 	// the call returned the entry of another recipe (Request is not
 	// Recipe). The entry keeps it, to send with the entry.
 	Call string
+	// Reads is what the call read, as its span reports it
+	// (dagger.io/dag.call.reads), when the call was of a module function.
+	// The entry keeps it with the call, to send with the call
+	// (cache_call_reads.go).
+	Reads string
 }
 
 // RemoteHoldingUpdate is what a later report adds to an existing holding: the
@@ -829,26 +834,34 @@ func (c *Cache) AttachPreparedRemoteHolding(ctx context.Context, key HolderKey, 
 	}
 	c.lockGraphFor(ctx, workRemote)
 	defer c.egraphMu.Unlock()
-	return c.attachRemoteHoldingLocked(ctx, key, desc, prepared.parts, prepared.kept), nil
+	return c.attachRemoteHoldingLocked(ctx, key, desc, prepared.parts, prepared.kept, prepared.read), nil
 }
 
 // PreparedRemoteHolding is what attaching a holding reads of its key and
-// description without the cache (PrepareRemoteHolding): its parts' keys and
-// the call it keeps, or why it can't attach. A holder that prepares it before
-// it takes the cache's lock, as PrepareMergedReply prepares a merged reply,
-// spends none of that in its hold.
+// description without the cache (PrepareRemoteHolding): its parts'
+// keys, the call it keeps and the record of what the call read, or why it
+// can't attach. A holder that prepares it before it takes the cache's lock,
+// as PrepareMergedReply prepares a merged reply, spends none of that in its
+// hold.
 type PreparedRemoteHolding struct {
 	parts []string
 	kept  *keptCall
+	read  *preparedKeptRead
 	err   error
 }
 
 // PrepareRemoteHolding prepares the holding of key that desc describes, for
 // AttachPreparedRemoteHolding of the same key and description. It reads
-// nothing of the cache, and of desc only its recipe, request, call and parts.
+// nothing of the cache, and of desc only its recipe, request, call,
+// parts and reads.
 func PrepareRemoteHolding(key HolderKey, desc RemoteHolding) PreparedRemoteHolding {
 	parts, kept, err := prepareRemoteHolding(key, desc)
-	return PreparedRemoteHolding{parts: parts, kept: kept, err: err}
+	prepared := PreparedRemoteHolding{parts: parts, kept: kept, err: err}
+	if err == nil && kept != nil {
+		// A record is kept with the call it was reported with.
+		prepared.read = prepareCallReads(key, desc.Reads)
+	}
+	return prepared
 }
 
 // prepareRemoteHolding checks a holding's key and recipe, and derives what
@@ -878,9 +891,9 @@ func prepareRemoteHolding(key HolderKey, desc RemoteHolding) ([]string, *keptCal
 }
 
 // attachRemoteHoldingLocked is AttachRemoteHolding's change, with desc's
-// parts' keys and kept call (prepareRemoteHolding). Requires egraphMu for
-// writing.
-func (c *Cache) attachRemoteHoldingLocked(ctx context.Context, key HolderKey, desc RemoteHolding, parts []string, kept *keptCall) (change RemoteChange) {
+// parts' keys, kept call and its record of what it read
+// (PrepareRemoteHolding). Requires egraphMu for writing.
+func (c *Cache) attachRemoteHoldingLocked(ctx context.Context, key HolderKey, desc RemoteHolding, parts []string, kept *keptCall, read *preparedKeptRead) (change RemoteChange) {
 	defer c.takeChangesLocked(&change)
 	c.initEgraphLocked()
 	state := c.remoteCacheLocked(key.Cache)
@@ -891,7 +904,7 @@ func (c *Cache) attachRemoteHoldingLocked(ctx context.Context, key HolderKey, de
 	}
 	if !desc.AppliedBeforeSave || entry.noValueLocked() {
 		c.teachRemoteIdentityLocked(ctx, entry, desc.Field, desc.Recipe, desc.Request, desc.ContentDigest, desc.Term)
-		change.Saved = c.keepCallLocked(entry, desc, kept)
+		change.Saved = c.keepCallLocked(entry, desc, kept, read)
 	}
 	if desc.TypeName != "" && desc.TypeName != handleString(h.typeName) {
 		h.typeName = internString(desc.TypeName)

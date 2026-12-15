@@ -546,6 +546,15 @@ func appendCacheEvidenceAttrs(ctx context.Context, attrs []attribute.KeyValue, e
 			attrs = append(attrs, attribute.String(telemetryattrs.CacheReadUnrecordedCallAttr, ev.ReadUnrecordedCall))
 		}
 	}
+	// The record of what a function read that a call of it made or was
+	// answered by, when the call returned the entry of another call: the
+	// remote cache keeps it with the call it learns from this span.
+	if ev.CallReads != "" {
+		attrs = append(attrs, attribute.String(telemetryattrs.CallReadsAttr, ev.CallReads))
+	}
+	if ev.CallReadsOmittedBytes > 0 {
+		attrs = append(attrs, attribute.String(telemetryattrs.CacheReadOmittedBytesAttr, strconv.Itoa(ev.CallReadsOmittedBytes)))
+	}
 	attrs = appendAdoptionAttrs(attrs, ev)
 	attrs = appendPersistedAttr(attrs, ev)
 	if ev.LookupAtUnixNano != 0 {

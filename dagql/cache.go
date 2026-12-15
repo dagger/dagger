@@ -4832,6 +4832,10 @@ type ongoingCall struct {
 	// collector when it finished (finishReadWork, in the callback's
 	// goroutine, so read after the call completes).
 	readUnrecorded readUnrecorded
+	// readReport is the record the call made, or was answered by, when the call
+	// returned the entry of another call: it travels with the call
+	// (CacheDecision.CallReads). Set with readUnrecorded.
+	readReport *callReadReport
 	// readServed is the record that answered the call before its callback
 	// ran, when one did (serveFromReads), and readHit is whether one did.
 	// Set in the callback's goroutine, so read after the call completes.
@@ -8840,6 +8844,9 @@ func (c *Cache) wait(
 		if !joined {
 			ev.ReadPlansChecked, ev.ReadStepsChecked = oc.readPlansChecked, oc.readStepsChecked
 			ev.ReadUnrecorded, ev.ReadUnrecordedCall = oc.readUnrecorded.code, oc.readUnrecorded.call
+			if oc.readReport != nil {
+				ev.CallReads, ev.CallReadsOmittedBytes = c.encodeCallReads(*oc.readReport)
+			}
 		}
 		if oc.readHit && !joined {
 			// The call was answered by a record of another commit's, and

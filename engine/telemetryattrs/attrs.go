@@ -843,6 +843,19 @@ const (
 	CacheReadUnrecordedAttr     = "dagger.io/cache.read.unrecorded"
 	CacheReadUnrecordedCallAttr = "dagger.io/cache.read.unrecorded_call"
 
+	// CallReadsAttr (calls of module functions that returned the entry of
+	// another call, absent otherwise) is the record of what the function read
+	// that the call made or was answered by, for the remote cache to send
+	// with the call it keeps (dagger.io/dag.call) to an engine that runs the
+	// function at another commit: a JSON record (dagql.TransferredRead) that
+	// names its classes by digests, compressed with zstd and base64 encoded.
+	// The record is at most 16 KiB compressed. A larger one is left out, and
+	// CacheReadOmittedBytesAttr (a decimal string, as the other cache facts
+	// are) says how large it was compressed, so a trace shows why an engine
+	// that started fresh ran the function.
+	CallReadsAttr             = "dagger.io/dag.call.reads"
+	CacheReadOmittedBytesAttr = "dagger.io/cache.read_omitted_bytes"
+
 	// Remote candidates a miss lost, each "true", executed misses only,
 	// absent otherwise. A remote candidate is a value a Cloud merge installed
 	// (as for CacheHitRemoteAttr).
