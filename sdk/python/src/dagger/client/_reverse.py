@@ -229,7 +229,7 @@ class ReverseServer(SocketServicer):
         await self.stack.aclose()
 
     async def Connect(self, request_iterator, context):  # noqa: N802
-        key = dict(context.invocation_metadata()).get("dagger-socket-listener-id")
+        key = dict(context.invocation_metadata()).get("dagger-object-id")
         target = self.listeners.get(key)
         if target is None:
             await context.abort(grpc.StatusCode.UNAVAILABLE, "native socket: no server")

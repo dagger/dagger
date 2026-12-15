@@ -103,7 +103,7 @@ func (r *Router) Lookup(id string) *grpc.ClientConn {
 }
 
 func (r *Router) Connect(stream streams.Socket_ConnectServer) error {
-	ids := metadata.ValueFromIncomingContext(stream.Context(), streams.ListenerIDMetaKey)
+	ids := metadata.ValueFromIncomingContext(stream.Context(), streams.ObjectIDMetaKey)
 	if len(ids) != 1 {
 		return status.Error(codes.InvalidArgument, "expected a listener ID")
 	}
@@ -159,7 +159,7 @@ func (r *Router) Connect(stream streams.Socket_ConnectServer) error {
 
 // Open starts a call on the owning client's reverse connection.
 func Open(ctx context.Context, cc *grpc.ClientConn, id, server string) (streams.Socket_ConnectClient, error) {
-	ctx = metadata.NewOutgoingContext(ctx, metadata.Pairs(streams.ListenerIDMetaKey, id, streams.ServerIDMetaKey, server))
+	ctx = metadata.NewOutgoingContext(ctx, metadata.Pairs(streams.ObjectIDMetaKey, id, streams.ServerIDMetaKey, server))
 	stream, err := streams.NewSocketClient(cc).Connect(ctx)
 	if err != nil {
 		return nil, err

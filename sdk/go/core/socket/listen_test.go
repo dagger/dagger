@@ -27,7 +27,7 @@ func TestCloseAcceptedBlockedSend(t *testing.T) {
 	})
 	cc, err := client.GRPCConn()
 	require.NoError(t, err)
-	rpcCtx := metadata.AppendToOutgoingContext(ctx, streams.SocketIDMetaKey, "blocked")
+	rpcCtx := metadata.AppendToOutgoingContext(ctx, streams.ObjectIDMetaKey, "blocked")
 	stream, err := streams.NewSocketClient(cc).Connect(rpcCtx)
 	require.NoError(t, err)
 	require.NoError(t, waitConnected(stream))
