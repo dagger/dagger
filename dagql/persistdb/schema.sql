@@ -87,6 +87,22 @@ CREATE TABLE IF NOT EXISTS result_calls (
     FOREIGN KEY(result_id) REFERENCES results(id) ON DELETE CASCADE
 ) STRICT, WITHOUT ROWID;
 
+-- result_reads are, on the Cloud, what the calls that returned an entry read
+-- (the read records of module functions' calls): one row for each record, by
+-- its key, which is a digest of the record. call_request is empty for the
+-- records of the calls that made the entry, and the request digest of the
+-- call (result_calls) for a call that returned it. reads is the record as
+-- compressed JSON, and plan_digest the plan it read by (read_plans).
+CREATE TABLE IF NOT EXISTS result_reads (
+    result_id INTEGER NOT NULL,
+    call_request TEXT NOT NULL,
+    read_key TEXT NOT NULL,
+    plan_digest TEXT NOT NULL,
+    reads BLOB NOT NULL,
+    PRIMARY KEY(result_id, call_request, read_key),
+    FOREIGN KEY(result_id) REFERENCES results(id) ON DELETE CASCADE
+) STRICT, WITHOUT ROWID;
+
 -- result_taught are, on the Cloud, the content digests holdings' spans taught
 -- an entry, in the order they were taught, and whether the entry's frame had
 -- taken each when it was saved. A store from before the table has none, as

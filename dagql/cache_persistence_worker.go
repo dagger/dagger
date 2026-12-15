@@ -295,6 +295,7 @@ func (c *Cache) applyPersistStateSnapshot(ctx context.Context, db *sql.DB, pdb *
 			{"persisted_edges", q.DeleteMirrorPersistedEdge},
 			{"result_taught", q.DeleteMirrorResultTaught},
 			{"result_calls", q.DeleteMirrorResultCalls},
+			{"result_reads", q.DeleteMirrorResultReads},
 			{"result_deps", q.DeleteMirrorResultDeps},
 			{"result_output_eq_classes", q.DeleteMirrorResultOutputEqClasses},
 			{"result_records", q.DeleteMirrorResultRecord},
@@ -456,6 +457,18 @@ func (c *Cache) applyPersistStateSnapshot(ctx context.Context, db *sql.DB, pdb *
 			for _, row := range result.calls {
 				if err := q.InsertMirrorResultCall(ctx, row); err != nil {
 					return fmt.Errorf("insert result_call (%d,%s): %w", row.ResultID, row.RequestDigest, err)
+				}
+			}
+		}
+		if result.write&persistWriteReads != 0 {
+			if result.held {
+				if err := q.DeleteMirrorResultReads(ctx, id); err != nil {
+					return fmt.Errorf("delete result_reads of result %d: %w", id, err)
+				}
+			}
+			for _, row := range result.reads {
+				if err := q.InsertMirrorResultRead(ctx, row); err != nil {
+					return fmt.Errorf("insert result_read (%d,%s,%s): %w", row.ResultID, row.CallRequest, row.ReadKey, err)
 				}
 			}
 		}

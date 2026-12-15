@@ -621,6 +621,7 @@ const (
 	StampKeptCallUnsendable
 	StampKeptCallsJoined
 	StampFrame
+	StampKeptReads
 
 	// StampViaClass marks a stamp of a write to another entry of the
 	// entry's class, widened to it.
@@ -633,7 +634,7 @@ var stampCauseNames = [...]string{
 	StampPartStored: "part stored", StampPartDropped: "part dropped", StampPruned: "pruned", StampMergeExpiry: "merge expiry",
 	StampMergeInstall: "merge install", StampMergeFailed: "merge failed", StampCallExpiry: "call expiry", StampLeft: "left class",
 	StampKeptCallNewTerm: "kept call, new term", StampKeptCallUnsendable: "kept call, unsendable",
-	StampKeptCallsJoined: "kept calls joined", StampFrame: "frame rewritten",
+	StampKeptCallsJoined: "kept calls joined", StampFrame: "frame rewritten", StampKeptReads: "kept reads",
 }
 
 func (s StampCause) String() string {

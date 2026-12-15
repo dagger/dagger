@@ -106,6 +106,7 @@ type keptEntry struct {
 	deps         uint64
 	classes      uint64
 	calls        uint64
+	reads        uint64
 	taught       uint64
 	edge         uint64
 	recordWrites uint32
@@ -282,6 +283,7 @@ func keptFromImportedRows(
 	resultOutputEqClassRows []persistdb.MirrorResultOutputEqClass,
 	persistedEdgeRows []persistdb.MirrorPersistedEdge,
 	resultCallRows []persistdb.MirrorResultCall,
+	resultReadRows []persistdb.MirrorResultRead,
 	resultTaughtRows []persistdb.MirrorResultTaught,
 	resultDepRows []persistdb.MirrorResultDep,
 	resultSnapshotRows []persistdb.MirrorResultSnapshotLink,
@@ -294,7 +296,7 @@ func keptFromImportedRows(
 	var kept persistKept
 	kept.entries = make([]keptEntry, len(resultRows))
 	type entryPrints struct {
-		deps, classes, calls, taught, edge, links rowsPrint
+		deps, classes, calls, reads, taught, edge, links rowsPrint
 	}
 	prints := make([]entryPrints, len(resultRows))
 	at := func(id int64) *entryPrints {
@@ -324,6 +326,11 @@ func keptFromImportedRows(
 			p.calls.add(rowPrint(seed, row))
 		}
 	}
+	for _, row := range resultReadRows {
+		if p := at(row.ResultID); p != nil {
+			p.reads.add(rowPrint(seed, keptReadRow{ResultID: row.ResultID, CallRequest: row.CallRequest, ReadKey: row.ReadKey, PlanDigest: row.PlanDigest}))
+		}
+	}
 	for _, row := range resultTaughtRows {
 		if p := at(row.ResultID); p != nil {
 			p.taught.add(rowPrint(seed, row))
@@ -348,6 +355,7 @@ func keptFromImportedRows(
 		e.deps = p.deps.value(seed)
 		e.classes = p.classes.value(seed)
 		e.calls = p.calls.value(seed)
+		e.reads = p.reads.value(seed)
 		e.taught = p.taught.value(seed)
 		e.edge = p.edge.value(seed)
 	}

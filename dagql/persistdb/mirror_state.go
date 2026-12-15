@@ -110,6 +110,16 @@ type MirrorResultCall struct {
 	Call          string
 }
 
+// MirrorResultRead is a read record kept on an entry (the Cloud's): of the
+// calls that made it when CallRequest is empty, else of the call it names.
+type MirrorResultRead struct {
+	ResultID    int64
+	CallRequest string
+	ReadKey     string
+	PlanDigest  string
+	Reads       []byte
+}
+
 type MirrorResultTaught struct {
 	ResultID int64
 	Position int64
@@ -171,6 +181,7 @@ const (
 	mirrorInsertResultOutputEqClass
 	mirrorInsertResultDep
 	mirrorInsertResultCall
+	mirrorInsertResultRead
 	mirrorInsertResultTaught
 	mirrorInsertPersistedEdge
 	mirrorInsertResultSnapshotLink
@@ -191,6 +202,7 @@ const (
 	mirrorDeleteResultOutputEqClasses
 	mirrorDeleteResultDeps
 	mirrorDeleteResultCalls
+	mirrorDeleteResultReads
 	mirrorDeleteResultTaught
 	mirrorDeletePersistedEdge
 	mirrorDeleteResultSnapshotLinks
@@ -211,6 +223,7 @@ var mirrorWriteSQL = [mirrorWrites]string{
 	mirrorInsertResultOutputEqClass:    insertMirrorResultOutputEqClass,
 	mirrorInsertResultDep:              insertMirrorResultDep,
 	mirrorInsertResultCall:             insertMirrorResultCall,
+	mirrorInsertResultRead:             insertMirrorResultRead,
 	mirrorInsertResultTaught:           insertMirrorResultTaught,
 	mirrorInsertPersistedEdge:          insertMirrorPersistedEdge,
 	mirrorInsertResultSnapshotLink:     insertMirrorResultSnapshotLink,
@@ -231,6 +244,7 @@ var mirrorWriteSQL = [mirrorWrites]string{
 	mirrorDeleteResultOutputEqClasses:  `DELETE FROM result_output_eq_classes WHERE result_id = ?`,
 	mirrorDeleteResultDeps:             `DELETE FROM result_deps WHERE parent_result_id = ?`,
 	mirrorDeleteResultCalls:            `DELETE FROM result_calls WHERE result_id = ?`,
+	mirrorDeleteResultReads:            `DELETE FROM result_reads WHERE result_id = ?`,
 	mirrorDeleteResultTaught:           `DELETE FROM result_taught WHERE result_id = ?`,
 	mirrorDeletePersistedEdge:          `DELETE FROM persisted_edges WHERE result_id = ?`,
 	mirrorDeleteResultSnapshotLinks:    `DELETE FROM result_snapshot_links WHERE result_id = ?`,
@@ -339,6 +353,10 @@ func (q *Queries) DeleteMirrorResultDeps(ctx context.Context, parentResultID int
 
 func (q *Queries) DeleteMirrorResultCalls(ctx context.Context, resultID int64) error {
 	return q.execWrite(ctx, mirrorDeleteResultCalls, resultID)
+}
+
+func (q *Queries) DeleteMirrorResultReads(ctx context.Context, resultID int64) error {
+	return q.execWrite(ctx, mirrorDeleteResultReads, resultID)
 }
 
 func (q *Queries) DeleteMirrorResultTaught(ctx context.Context, resultID int64) error {
@@ -512,6 +530,14 @@ func (q *Queries) InsertMirrorResultCall(ctx context.Context, arg MirrorResultCa
 	return q.execWrite(ctx, mirrorInsertResultCall, arg.ResultID, arg.RequestDigest, arg.Call)
 }
 
+const insertMirrorResultRead = `
+INSERT INTO result_reads (result_id, call_request, read_key, plan_digest, reads) VALUES (?, ?, ?, ?, ?)
+`
+
+func (q *Queries) InsertMirrorResultRead(ctx context.Context, arg MirrorResultRead) error {
+	return q.execWrite(ctx, mirrorInsertResultRead, arg.ResultID, arg.CallRequest, arg.ReadKey, arg.PlanDigest, arg.Reads)
+}
+
 const insertMirrorResultTaught = `
 INSERT INTO result_taught (result_id, position, digest, given) VALUES (?, ?, ?, ?)
 `
@@ -662,6 +688,27 @@ func (q *Queries) ListMirrorResultCalls(ctx context.Context) ([]MirrorResultCall
 	for rows.Next() {
 		var row MirrorResultCall
 		if err := rows.Scan(&row.ResultID, &row.RequestDigest, &row.Call); err != nil {
+			return nil, err
+		}
+		out = append(out, row)
+	}
+	return out, rows.Err()
+}
+
+const listMirrorResultReads = `
+SELECT result_id, call_request, read_key, plan_digest, reads FROM result_reads
+`
+
+func (q *Queries) ListMirrorResultReads(ctx context.Context) ([]MirrorResultRead, error) {
+	rows, err := q.db.QueryContext(ctx, listMirrorResultReads)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []MirrorResultRead
+	for rows.Next() {
+		var row MirrorResultRead
+		if err := rows.Scan(&row.ResultID, &row.CallRequest, &row.ReadKey, &row.PlanDigest, &row.Reads); err != nil {
 			return nil, err
 		}
 		out = append(out, row)

@@ -284,7 +284,8 @@ type CacheMetadataEstimate struct {
 	// depend on how many entries it has held, which these two bound.
 	GraphMapEntries [GraphMapCount]int64
 	GraphMapRemoved [GraphMapCount]int64
-	// ReadIndexBytes is what the read index holds (cache_reads.go).
+	// ReadIndexBytes is what the read index holds (cache_reads.go), or on the
+	// Cloud what it keeps of the read records (cache_kept_reads.go).
 	ReadIndexBytes int64
 	EstimatedBytes int64
 }
@@ -3414,6 +3415,16 @@ type Cache struct {
 	// their calls derive, and so their kept grouping and index
 	// (forgetCallTermsLocked).
 	callInputEntries map[string]map[sharedResultID]int
+
+	// keptReadPlans, keptReads and keptReadBytes are, on the Cloud, what it
+	// keeps of the read records its engines sent (cache_kept_reads.go): the
+	// plans they read by, once each, the records of the calls that made each
+	// entry, and what all of them hold. The records of a call that returned an
+	// entry are on its kept call. An engine keeps none of it (reads). Guarded
+	// by egraphMu.
+	keptReadPlans map[digest.Digest]*internedReadPlan
+	keptReads     map[sharedResultID][]*keptRead
+	keptReadBytes int64
 
 	// the parent of the given eqClassID, slice is index by eqClassID so it's
 	// conceptually a map of eqClassID->parent eqClassID
@@ -7359,7 +7370,7 @@ func (c *Cache) cacheMetadataEstimateLocked(external int64) CacheMetadataEstimat
 		PayloadBytes:    c.resultPayloadBytes.Load(),
 		FrameBytes:      c.resultFrameBytes.Load(),
 		ExternalBytes:   external,
-		ReadIndexBytes:  c.reads.bytes,
+		ReadIndexBytes:  c.reads.bytes + c.keptReadBytes,
 	}
 	for _, owner := range c.offerOwners {
 		estimate.OfferOwnerBytes += offerMetadataBytes(owner)
@@ -7423,6 +7434,7 @@ func (c *Cache) deleteResultLocked(res *sharedResult) {
 	c.noteSavedEntryLocked(res.id)
 	c.forgetListItemLocked(res)
 	c.unindexKeptCallsLocked(res)
+	c.dropKeptReadsLocked(res)
 	c.resultPayloadBytes.Add(-res.payloadBytes.Load())
 	// A frame the entry still holds, as the last entry does, is one holder
 	// fewer.
