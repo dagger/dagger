@@ -100,6 +100,7 @@ public final class Connection {
       JsonObject metadata =
           new JsonObject()
               .put("client_id", UUID.randomUUID().toString())
+              .put("client_version", Provisioning.getCLIVersion())
               .put("load_workspace_modules", true);
       clientBuilder.header(
           "X-Dagger-Client-Metadata",

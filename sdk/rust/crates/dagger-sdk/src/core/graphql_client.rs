@@ -58,6 +58,7 @@ fn session_headers(conn: &ConnectParams, send_workspace_option: bool) -> HashMap
     if send_workspace_option {
         let metadata = serde_json::json!({
             "client_id": hex::encode(rand::random::<[u8; 16]>()),
+            "client_version": crate::core::DAGGER_ENGINE_VERSION,
             "load_workspace_modules": true,
         });
         headers.insert(
@@ -117,6 +118,10 @@ mod tests {
         let data = general_purpose::STANDARD.decode(&headers[key]).unwrap();
         let metadata: serde_json::Value = serde_json::from_slice(&data).unwrap();
         assert!(!metadata["client_id"].as_str().unwrap().is_empty());
+        assert_eq!(
+            metadata["client_version"],
+            crate::core::DAGGER_ENGINE_VERSION
+        );
         assert_eq!(metadata["load_workspace_modules"], true);
     }
 }

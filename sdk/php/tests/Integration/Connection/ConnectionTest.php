@@ -3,6 +3,7 @@
 namespace Dagger\Tests\Integration\Connection;
 
 use Dagger\Connection;
+use Dagger\Connection\Provisioning;
 use PHPUnit\Framework\Attributes\Group;
 use PHPUnit\Framework\TestCase;
 
@@ -63,6 +64,7 @@ class ConnectionTest extends TestCase
         $headers = (new \ReflectionProperty($client, 'httpHeaders'))->getValue($client);
         $metadata = json_decode(base64_decode($headers['X-Dagger-Client-Metadata']), true);
         $this->assertNotEmpty($metadata['client_id']);
+        $this->assertSame(Provisioning::getCliVersion(), $metadata['client_version']);
         $this->assertTrue($metadata['load_workspace_modules']);
     }
 

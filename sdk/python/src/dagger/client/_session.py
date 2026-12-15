@@ -23,6 +23,7 @@ from opentelemetry import propagate
 from typing_extensions import Self
 
 from dagger import ClientConnectionError, telemetry
+from dagger._engine._version import CLI_VERSION
 from dagger._managers import ResourceManager
 from dagger.client._config import ConnectConfig, Retry
 
@@ -78,7 +79,11 @@ class ClientSession(ResourceManager):
 
         headers = {}
         if conn.load_workspace_modules:
-            metadata = {"client_id": uuid.uuid4().hex, "load_workspace_modules": True}
+            metadata = {
+                "client_id": uuid.uuid4().hex,
+                "client_version": CLI_VERSION,
+                "load_workspace_modules": True,
+            }
             headers["X-Dagger-Client-Metadata"] = base64.b64encode(
                 json.dumps(metadata).encode()
             ).decode()

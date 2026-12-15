@@ -5,6 +5,7 @@ namespace Dagger;
 use Dagger\Connection\CliDownloader;
 use Dagger\Connection\EnvSessionConnection;
 use Dagger\Connection\ProcessSessionConnection;
+use Dagger\Connection\Provisioning;
 use GraphQL\Client;
 use InvalidArgumentException;
 
@@ -68,6 +69,7 @@ abstract class Connection
         if ($loadWorkspaceModules) {
             $headers['X-Dagger-Client-Metadata'] = base64_encode(json_encode([
                 'client_id' => bin2hex(random_bytes(16)),
+                'client_version' => Provisioning::getCliVersion(),
                 'load_workspace_modules' => true,
             ], JSON_THROW_ON_ERROR));
         }

@@ -44,6 +44,7 @@ defmodule Dagger.Core.EngineConn do
     if opts[:load_workspace_modules] do
       metadata = %{
         client_id: Base.encode16(:crypto.strong_rand_bytes(16)),
+        client_version: Dagger.Core.Version.engine_version(),
         load_workspace_modules: true
       }
 

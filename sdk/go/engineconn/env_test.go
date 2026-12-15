@@ -45,15 +45,23 @@ func TestInheritedSessionOptions(t *testing.T) {
 	_, err := Get(t.Context(), &Config{Workdir: "/tmp"})
 	require.ErrorContains(t, err, "cannot configure workdir")
 
+	decode := func(header string) map[string]any {
+		t.Helper()
+		data, err := base64.StdEncoding.DecodeString(header)
+		require.NoError(t, err)
+		var md map[string]any
+		require.NoError(t, json.Unmarshal(data, &md))
+		return md
+	}
+	defaults := decode(query(connect(&Config{LoadWorkspaceModules: true})))
+	require.Equal(t, CLIVersion, defaults["client_version"])
+
 	cfg := &Config{Workspace: "github.com/acme/ws", LoadWorkspaceModules: true, VersionOverride: "v0.21.7"}
 	conn := connect(cfg)
 	header := query(conn)
 	require.Equal(t, header, query(conn))
 	require.NotEqual(t, header, query(connect(cfg)))
-	data, err := base64.StdEncoding.DecodeString(header)
-	require.NoError(t, err)
-	var md map[string]any
-	require.NoError(t, json.Unmarshal(data, &md))
+	md := decode(header)
 	require.NotEmpty(t, md["client_id"])
 	require.Equal(t, cfg.Workspace, md["workspace"])
 	require.Equal(t, true, md["load_workspace_modules"])

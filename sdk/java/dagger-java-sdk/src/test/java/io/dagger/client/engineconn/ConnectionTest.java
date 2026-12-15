@@ -60,6 +60,7 @@ public class ConnectionTest {
       conn.getGraphQLClient().executeSync("{version}");
       JsonObject metadata = new JsonObject(new String(Base64.getDecoder().decode(header.get())));
       assertThat(metadata.getString("client_id")).isNotEmpty();
+      assertThat(metadata.getString("client_version")).isEqualTo(Provisioning.getCLIVersion());
       assertThat(metadata.getBoolean("load_workspace_modules")).isTrue();
     } finally {
       conn.close();
