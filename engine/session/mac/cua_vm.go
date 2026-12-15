@@ -348,6 +348,42 @@ func (a *cuaAllocation) dispose(parent context.Context) (rerr error) {
 	return errors.Join(rerr, a.lock.Close())
 }
 
+// Unlike creation, a restore continues in the daemon when its caller goes
+// away. Keep the call open during cancellation so normal cleanup can delete
+// the VM after it starts. A separate lock records a lost reply or CLI exit
+// without preventing the shared pool from starting a replacement.
+func (api *cuaTransport) forkSandbox(ctx context.Context, source, name string) (*CuaRPCSandboxResponse, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	pending, err := lockCua(ctx, filepath.Join(api.stateDir, name+".fork"))
+	if err != nil {
+		return nil, err
+	}
+	defer pending.Close()
+	forkCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
+	defer cancel()
+	stop := context.AfterFunc(ctx, func() {
+		select {
+		case <-forkCtx.Done():
+		case <-time.After(cuaCleanupTimeout):
+			cancel()
+		}
+	})
+	defer stop()
+	var response CuaRPCSandboxResponse
+	request := &CuaRPCForkRequest{Source: source, Name: name}
+	err = api.conn.Invoke(forkCtx, cuaSandboxRPC+"ForkSandbox", request, &response)
+	switch status.Code(err) {
+	case codes.Canceled, codes.DeadlineExceeded, codes.Unavailable:
+		return nil, err
+	}
+	if removeErr := os.Remove(pending.Path()); removeErr != nil {
+		return nil, errors.Join(err, removeErr)
+	}
+	return &response, err
+}
+
 func deleteCuaSandbox(ctx context.Context, api *cuaTransport, name string, cancelCreate bool) error {
 	if cancelCreate {
 		if err := api.CancelCreateSandbox(ctx, name); err != nil && status.Code(err) != codes.NotFound {
@@ -360,8 +396,27 @@ func deleteCuaSandbox(ctx context.Context, api *cuaTransport, name string, cance
 	return nil
 }
 
-// Only lease files in Dagger's private Cua directory name VMs that Dagger
-// owns. The OS releases the lock if an interrupted CLI cannot delete its VM.
+// A restore may not be visible yet. Retry on later allocations for the
+// same interval used for interrupted local clones.
+func (api *cuaTransport) reapFork(ctx context.Context, name string) {
+	record := filepath.Join(api.stateDir, name+".fork")
+	lock := flock.New(record, flock.SetFlag(os.O_RDWR))
+	defer lock.Close()
+	if ok, _ := lock.TryLock(); !ok {
+		return
+	}
+	// The owner removes this record before unlocking on a normal reply.
+	info, err := os.Lstat(record)
+	if err != nil || !info.Mode().IsRegular() {
+		return
+	}
+	err = api.DeleteSandbox(ctx, name)
+	if err == nil || status.Code(err) == codes.NotFound && time.Since(info.ModTime()) >= unsettledLumeCloneAge {
+		_ = os.Remove(record)
+	}
+}
+
+// The OS releases the locks if an interrupted CLI cannot delete its VMs.
 func (c *cuaMachines) reap(parent context.Context, api *cuaTransport, dir string) {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
@@ -372,6 +427,16 @@ func (c *cuaMachines) reap(parent context.Context, api *cuaTransport, dir string
 	for _, entry := range entries {
 		if ctx.Err() != nil {
 			return
+		}
+		if name, ok := strings.CutSuffix(entry.Name(), ".fork"); ok && entry.Type().IsRegular() {
+			id, owned := strings.CutPrefix(name, lumeSharedPrefix)
+			if !owned {
+				id, owned = strings.CutPrefix(name, cuaGuestPrefix)
+			}
+			if owned && affinityID.MatchString(strings.ToUpper(id)) {
+				api.reapFork(ctx, name)
+			}
+			continue
 		}
 		name, matched := strings.CutSuffix(entry.Name(), ".lease")
 		id, prefix := strings.CutPrefix(name, cuaGuestPrefix)

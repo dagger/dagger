@@ -8,6 +8,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -68,8 +69,12 @@ func TestCuaBootCancelsWhileWaitingForCapacity(t *testing.T) {
 		_, err := c.boot(ctx, machine{OS: "macos", Provider: "cua", Arch: "arm64", Image: "test-image"})
 		done <- err
 	}()
-	require.Eventually(t, func() bool { return attempts.Load() >= 2 }, 5*time.Second, 20*time.Millisecond,
-		"Cua must retry after its daemon reports full capacity")
+	// Wait for the second failed boot to finish before canceling the capacity wait.
+	require.Eventually(t, func() bool {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		return attempts.Load() >= 2 && len(c.live) == 0
+	}, 5*time.Second, 20*time.Millisecond)
 	cancel()
 	select {
 	case err := <-done:
@@ -222,15 +227,7 @@ func TestCuaBootChecksMatchingLumeCapacityLog(t *testing.T) {
 
 func mockCuaBootDaemon(t *testing.T, create func(dir, name string) error) *cuaMachines {
 	t.Helper()
-	dir, err := os.MkdirTemp("/tmp", "dagger-cua-capacity-")
-	require.NoError(t, err)
-	t.Cleanup(func() { require.NoError(t, os.RemoveAll(dir)) })
-	require.NoError(t, os.Mkdir(filepath.Join(dir, "shared"), 0700))
-	socket := filepath.Join(dir, "daemon.sock")
-	listener, err := net.Listen("unix", socket)
-	require.NoError(t, err)
-	server := grpc.NewServer(grpc.UnknownServiceHandler(func(_ any, stream grpc.ServerStream) error {
-		method, _ := grpc.MethodFromServerStream(stream)
+	return mockCuaDaemon(t, func(dir, method string, stream grpc.ServerStream) error {
 		switch method {
 		case cuaSandboxRPC + "CreateSandboxStream":
 			var req CuaRPCCreateStreamRequest
@@ -245,6 +242,21 @@ func mockCuaBootDaemon(t *testing.T, create func(dir, name string) error) *cuaMa
 			return stream.SendMsg(&emptypb.Empty{})
 		}
 		return status.Error(codes.Unimplemented, method)
+	})
+}
+
+func mockCuaDaemon(t *testing.T, handle func(dir, method string, stream grpc.ServerStream) error) *cuaMachines {
+	t.Helper()
+	dir, err := os.MkdirTemp("/tmp", "dagger-mac-vm-")
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, os.RemoveAll(dir)) })
+	require.NoError(t, os.Mkdir(filepath.Join(dir, "shared"), 0700))
+	socket := filepath.Join(dir, "daemon.sock")
+	listener, err := net.Listen("unix", socket)
+	require.NoError(t, err)
+	server := grpc.NewServer(grpc.UnknownServiceHandler(func(_ any, stream grpc.ServerStream) error {
+		method, _ := grpc.MethodFromServerStream(stream)
+		return handle(dir, method, stream)
 	}))
 	go func() { _ = server.Serve(listener) }()
 	t.Cleanup(server.Stop)
@@ -254,4 +266,114 @@ func mockCuaBootDaemon(t *testing.T, create func(dir, name string) error) *cuaMa
 	c := &cuaMachines{host: &cuaBootstrap{client: api}, dir: dir, live: make(map[*cuaAllocation]struct{})}
 	t.Cleanup(func() { require.NoError(t, c.close(t.Context())) })
 	return c
+}
+
+func TestMacRestoreCancellation(t *testing.T) {
+	for _, mode := range []string{"shared", "dedicated"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			var published, deleted atomic.Bool
+			c := mockCuaDaemon(t, func(_, method string, stream grpc.ServerStream) error {
+				switch method {
+				case cuaSandboxRPC + "ForkSandbox":
+					var req CuaRPCForkRequest
+					if err := stream.RecvMsg(&req); err != nil {
+						return err
+					}
+					// The runtime continues the restore after the caller cancels.
+					cancel()
+					select {
+					case <-stream.Context().Done():
+						return stream.Context().Err()
+					case <-time.After(30 * time.Millisecond):
+					}
+					published.Store(true)
+					return stream.SendMsg(&CuaRPCSandboxResponse{Sandbox: &CuaRPCSandbox{Name: req.Name, Id: "local:" + req.Name}})
+				case cuaSandboxRPC + "DeleteSandbox":
+					if !published.Load() {
+						return status.Error(codes.NotFound, "restore in progress")
+					}
+					deleted.Store(true)
+				case cuaSandboxRPC + "CancelCreateSandbox":
+				default:
+					return status.Error(codes.Unimplemented, method)
+				}
+				return stream.SendMsg(&emptypb.Empty{})
+			})
+			m := machine{Provider: "cua"}
+			if mode == "shared" {
+				pool := sharedMacPool{dir: filepath.Join(c.dir, "shared"), key: strings.Repeat("a", 64), cua: c}
+				_, _, err := pool.acquire(ctx, &Provider{}, m, "saved")
+				require.ErrorIs(t, err, context.Canceled)
+				require.NoFileExists(t, pool.path())
+			} else {
+				name := cuaGuestPrefix + strings.Repeat("b", 26)
+				_, err := c.forkActionState(ctx, m, "saved", name, "", true)
+				require.ErrorIs(t, err, context.Canceled)
+				require.NoFileExists(t, filepath.Join(c.dir, name+".lease"))
+			}
+			pending, err := filepath.Glob(filepath.Join(c.dir, "*.fork"))
+			require.NoError(t, err)
+			require.Empty(t, pending)
+			require.True(t, deleted.Load(), "the restored VM must be deleted after it becomes visible")
+			require.Empty(t, c.running)
+			require.Empty(t, c.live)
+		})
+	}
+}
+
+func TestMacRestoreLostReply(t *testing.T) {
+	var visible atomic.Bool
+	c := mockCuaDaemon(t, func(_, method string, stream grpc.ServerStream) error {
+		switch method {
+		case cuaSandboxRPC + "ForkSandbox":
+			return status.Error(codes.Unavailable, "lost restore reply")
+		case cuaSandboxRPC + "DeleteSandbox":
+			if !visible.Swap(false) {
+				return status.Error(codes.NotFound, "restore in progress")
+			}
+		case cuaSandboxRPC + "CancelCreateSandbox":
+		default:
+			return status.Error(codes.Unimplemented, method)
+		}
+		return stream.SendMsg(&emptypb.Empty{})
+	})
+	pool := sharedMacPool{dir: filepath.Join(c.dir, "shared"), key: strings.Repeat("c", 64), cua: c}
+	_, _, err := pool.acquire(t.Context(), &Provider{}, machine{Provider: "cua"}, "saved")
+	require.ErrorContains(t, err, "lost restore reply")
+	require.NoFileExists(t, pool.path(), "an interrupted restore must not block the next command")
+	pending, err := filepath.Glob(filepath.Join(c.dir, "*.fork"))
+	require.NoError(t, err)
+	require.Len(t, pending, 1)
+	record := pending[0]
+	c.reap(t.Context(), c.host.client, c.dir)
+	require.FileExists(t, record)
+	visible.Store(true)
+	c.reap(t.Context(), c.host.client, c.dir)
+	require.False(t, visible.Load())
+	require.NoFileExists(t, record)
+}
+
+func TestMacReapInterruptedRestore(t *testing.T) {
+	var attempts atomic.Int32
+	c := mockCuaDaemon(t, func(_, method string, stream grpc.ServerStream) error {
+		if method != cuaSandboxRPC+"DeleteSandbox" {
+			return status.Error(codes.Unimplemented, method)
+		}
+		attempts.Add(1)
+		return status.Error(codes.NotFound, "VM absent")
+	})
+	record := filepath.Join(c.dir, cuaGuestPrefix+strings.Repeat("a", 26)+".fork")
+	lock, err := lockCua(t.Context(), record)
+	require.NoError(t, err)
+	c.reap(t.Context(), c.host.client, c.dir)
+	require.Zero(t, attempts.Load(), "another CLI owns the restore")
+	require.NoError(t, lock.Close())
+
+	old := time.Now().Add(-2 * unsettledLumeCloneAge)
+	require.NoError(t, os.Chtimes(record, old, old))
+	c.reap(t.Context(), c.host.client, c.dir)
+	require.Equal(t, int32(1), attempts.Load())
+	require.NoFileExists(t, record)
 }
