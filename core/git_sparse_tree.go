@@ -357,17 +357,24 @@ func (ref *RemoteGitRef) SparseTree(
 // servicesKey identifies the services the repository's remote is reached
 // through, which its ref's content digest leaves out: the same URL and commit
 // reached through two services are two remotes. It is empty for a repository
-// reached directly. A service is identified as one run is found, by its content
-// digest and the hostname it is bound as.
+// reached directly.
+//
+// A service is identified by its recipe, not its content digest. Two services
+// built from the same content can depend on different session resources, such
+// as the credentials of the directory they mount, and a finished result of the
+// ref checks those on every session that reads it. The recipe keeps what the
+// service depends on, as gitRepositoryWithoutHead does for the repository's
+// service. The cost is that a service whose recipe differs in every session,
+// such as one holding a secret, shares no build.
 func (repo *RemoteGitRepository) servicesKey(ctx context.Context) (string, error) {
 	if len(repo.Services) == 0 {
 		return "", nil
 	}
 	inputs := []string{"services"}
 	for _, binding := range repo.Services {
-		dgst, err := binding.Service.ContentPreferredDigest(ctx)
+		dgst, err := binding.Service.RecipeDigest(ctx)
 		if err != nil {
-			return "", fmt.Errorf("service %q digest: %w", binding.Hostname, err)
+			return "", fmt.Errorf("service %q recipe: %w", binding.Hostname, err)
 		}
 		inputs = append(inputs, binding.Hostname, dgst.String())
 	}

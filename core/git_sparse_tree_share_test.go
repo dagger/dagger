@@ -17,6 +17,7 @@ import (
 	"github.com/dagger/dagger/engine"
 	bkcache "github.com/dagger/dagger/engine/snapshots"
 	"github.com/dagger/dagger/engine/snapshots/testutil"
+	"github.com/opencontainers/go-digest"
 	"github.com/stretchr/testify/require"
 )
 
@@ -199,6 +200,18 @@ func (b *sparseShareBuild) build(ctx context.Context) (_ bkcache.ImmutableRef, r
 	return mutable.Commit(ctx)
 }
 
+// awaitBuildWritten waits until the build has written its files. The call that
+// runs it returns first when the build fails before that, and its error is what
+// failed.
+func awaitBuildWritten(t *testing.T, build *sparseShareBuild, result <-chan sparseShareResult) {
+	t.Helper()
+	select {
+	case <-build.written:
+	case got := <-result:
+		t.Fatalf("the call returned before its build wrote its files: %v", got.err)
+	}
+}
+
 // awaitSharedBuildWaiters waits until n sessions' calls wait for a shared
 // sparse tree build, without relying on a delay. A call that has joined a build
 // is in the cache's wait, which the goroutines' stacks show.
@@ -241,7 +254,7 @@ func TestSharedGitSparseTreeOutlivesTheCallThatStartedIt(t *testing.T) {
 	build := env.newBuild("tree")
 
 	aResult := a.ask(env, "key", build)
-	<-build.written
+	awaitBuildWritten(t, build, aResult)
 	// The build B would run if it didn't join A's, which the test checks it
 	// doesn't.
 	joiner := env.newBuild("joiner")
@@ -287,7 +300,7 @@ func TestSharedGitSparseTreeIsTakenOverFromARemovedSession(t *testing.T) {
 	close(bBuild.proceed)
 
 	aResult := a.ask(env, "key", aBuild)
-	<-aBuild.written
+	awaitBuildWritten(t, aBuild, aResult)
 	bResult := b.ask(env, "key", bBuild)
 	awaitSharedBuildWaiters(t, 2)
 
@@ -320,7 +333,7 @@ func TestSharedGitSparseTreeFailureReachesEverySessionWaiting(t *testing.T) {
 	close(bBuild.proceed)
 
 	aResult := a.ask(env, "key", aBuild)
-	<-aBuild.written
+	awaitBuildWritten(t, aBuild, aResult)
 	bResult := b.ask(env, "key", bBuild)
 	awaitSharedBuildWaiters(t, 2)
 	close(aBuild.proceed)
@@ -345,7 +358,7 @@ func TestSharedGitSparseTreeTakeoverNeedsALiveWaiter(t *testing.T) {
 	close(bBuild.proceed)
 
 	aResult := a.ask(env, "key", aBuild)
-	<-aBuild.written
+	awaitBuildWritten(t, aBuild, aResult)
 	bResult := b.ask(env, "key", bBuild)
 	awaitSharedBuildWaiters(t, 2)
 
@@ -360,11 +373,29 @@ func TestSharedGitSparseTreeTakeoverNeedsALiveWaiter(t *testing.T) {
 
 // Two repositories with the same URL and commit, reached through different
 // services, are different remotes, so their sparse trees are different builds.
+// That holds for services that share a content digest and a hostname: what each
+// depends on, such as its own credentials, is in its recipe.
 func TestGitSparseTreeServicesKey(t *testing.T) {
 	ctx, cache, srv := transferCache(t, testutil.NewStore(t), "", "svc")
 	srv.InstallObject(dagql.NewClass(srv, dagql.ClassOpts[*Service]{}))
 	first := attachTransferObject(t, ctx, cache, srv, "svc", "first", &Service{})
 	second := attachTransferObject(t, ctx, cache, srv, "svc", "second", &Service{})
+	// Two services made from different recipes that have the same content.
+	content := digest.FromString("same content")
+	firstSame, err := first.WithContentDigest(ctx, content)
+	require.NoError(t, err)
+	secondSame, err := second.WithContentDigest(ctx, content)
+	require.NoError(t, err)
+	firstDigest, err := firstSame.ContentPreferredDigest(ctx)
+	require.NoError(t, err)
+	secondDigest, err := secondSame.ContentPreferredDigest(ctx)
+	require.NoError(t, err)
+	require.Equal(t, firstDigest, secondDigest, "the services have one content digest")
+	firstRecipe, err := firstSame.RecipeDigest(ctx)
+	require.NoError(t, err)
+	secondRecipe, err := secondSame.RecipeDigest(ctx)
+	require.NoError(t, err)
+	require.NotEqual(t, firstRecipe, secondRecipe, "the services have two recipes")
 
 	key := func(bindings ...ServiceBinding) string {
 		got, err := (&RemoteGitRepository{Services: bindings}).servicesKey(ctx)
@@ -372,17 +403,17 @@ func TestGitSparseTreeServicesKey(t *testing.T) {
 		return got
 	}
 	require.Empty(t, key(), "a repository reached directly adds nothing to the key")
-	require.NotEmpty(t, key(ServiceBinding{Service: first, Hostname: "git"}))
+	require.NotEmpty(t, key(ServiceBinding{Service: firstSame, Hostname: "git"}))
 	require.Equal(t,
-		key(ServiceBinding{Service: first, Hostname: "git"}),
-		key(ServiceBinding{Service: first, Hostname: "git"}),
+		key(ServiceBinding{Service: firstSame, Hostname: "git"}),
+		key(ServiceBinding{Service: firstSame, Hostname: "git"}),
 		"one service under one name is one key")
 	require.NotEqual(t,
-		key(ServiceBinding{Service: first, Hostname: "git"}),
-		key(ServiceBinding{Service: second, Hostname: "git"}),
-		"two services under one name are two keys")
+		key(ServiceBinding{Service: firstSame, Hostname: "git"}),
+		key(ServiceBinding{Service: secondSame, Hostname: "git"}),
+		"two services of one content under one name are two keys")
 	require.NotEqual(t,
-		key(ServiceBinding{Service: first, Hostname: "git"}),
-		key(ServiceBinding{Service: first, Hostname: "other"}),
+		key(ServiceBinding{Service: firstSame, Hostname: "git"}),
+		key(ServiceBinding{Service: firstSame, Hostname: "other"}),
 		"one service under two names is two keys")
 }
