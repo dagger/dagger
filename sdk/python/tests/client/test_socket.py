@@ -22,7 +22,7 @@ class _Server(SocketServicer):
         headers = dict(context.invocation_metadata())
         if headers.get("authorization") != "Basic dGVzdDo=":
             await context.abort(grpc.StatusCode.UNAUTHENTICATED, "invalid token")
-        target = headers["dagger-socket-id"]
+        target = headers["dagger-object-id"]
         if target == "reject":
             await context.abort(grpc.StatusCode.UNAVAILABLE, "refused")
         if target == "wait":
@@ -176,3 +176,40 @@ async def test_forward(session, stop):
                 await listener.aclose()
         with pytest.raises(anyio.EndOfStream):
             await first.receive()
+
+
+async def test_auth_dispatch():
+    from dagger.client._reverse import ReverseServer, SocketServer
+    from dagger.client.git_auth_pb2 import GitCredentialRequest
+    from dagger.client.registry_auth_pb2 import RegistryCredentialRequest
+
+    server = ReverseServer(ConnectParams(port=1, session_token="test"))
+    context = Mock()
+    context.abort = AsyncMock(side_effect=RuntimeError("denied"))
+    context.invocation_metadata.return_value = (("dagger-object-id", "app"),)
+    git = AsyncMock(return_value=("app", "token"))
+    registry = AsyncMock(return_value=("user", "password"))
+    async with (
+        SocketServer(server, "app", Mock(), "git", git),
+        SocketServer(server, "registry", Mock(), "registry", registry),
+    ):
+        req = GitCredentialRequest(url="https://git.example/org/repo")
+        result = await server.GetGitCredential(req, context)
+        git.assert_awaited_once_with(req.url)
+        assert result.password == "token"
+        reg = RegistryCredentialRequest(
+            host="example.org", repository="image", push=True
+        )
+        with pytest.raises(RuntimeError, match="denied"):
+            await server.GetRegistryCredential(reg, context)
+        registry.assert_not_called()
+        context.invocation_metadata.return_value = (("dagger-object-id", "registry"),)
+        result = await server.GetRegistryCredential(reg, context)
+        registry.assert_awaited_once_with("example.org", "image", True)
+        assert result.username == "user"
+        registry.side_effect = ValueError("sensitive failure")
+        with pytest.raises(RuntimeError, match="denied"):
+            await server.GetRegistryCredential(reg, context)
+        context.abort.assert_awaited_with(
+            grpc.StatusCode.PERMISSION_DENIED, "credential lookup failed"
+        )

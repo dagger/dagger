@@ -74,12 +74,20 @@ func (b *Binding) Register(owner string, cc *grpc.ClientConn, listenerID, server
 	}, nil
 }
 
-func (b *Binding) Open(ctx context.Context) (streams.Socket_ConnectClient, error) {
+// Target selects one active listener for the duration of an RPC.
+func (b *Binding) Target(ctx context.Context) (context.Context, *grpc.ClientConn, error) {
 	b.mu.Lock()
 	r := b.active
 	b.mu.Unlock()
 	if r == nil {
-		return nil, errors.New("native socket: no server")
+		return ctx, nil, errors.New("native socket: no server")
 	}
-	return Open(ctx, r.cc, r.listenerID, r.serverID)
+	return routeContext(ctx, r.listenerID, r.serverID), r.cc, nil
+}
+func (b *Binding) Open(ctx context.Context) (streams.Socket_ConnectClient, error) {
+	ctx, cc, err := b.Target(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return open(ctx, cc)
 }

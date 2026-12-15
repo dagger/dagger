@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"dagger.io/dagger/core"
+	"dagger.io/dagger/core/githttpauth"
 
 	"dagger.io/dagger"
 	"github.com/dagger/testctx"
@@ -190,6 +191,19 @@ func (GitSuite) TestPushHTTPAuth(ctx context.Context, t *testctx.T) {
 	result, err := pushGitRef(ctx, c, ws.Git().Head(), repo, "new", nil)
 	require.NoError(t, err)
 	require.Equal(t, "CREATED", result.Disposition)
+	listener := core.NewQuery(c).SocketListener()
+	srv, err := githttpauth.Serve(ctx, listener, func(_ context.Context, remote string) (string, string, error) {
+		if remote != url {
+			return "", "", fmt.Errorf("unexpected remote")
+		}
+		return "writer", "push-test-password", nil
+	}, githttpauth.WithClient(c))
+	require.NoError(t, err)
+	defer srv.Close()
+	dest := core.NewQuery(c).Git(url, core.GitOpts{ExperimentalServiceHost: service, HTTPAuthProvider: core.NewQuery(c).GitHTTPAuthProvider(listener.Socket())})
+	result, err = pushGitRef(ctx, c, ws.Git().Head(), dest, "provider", nil)
+	require.NoError(t, err)
+	require.Equal(t, "refs/heads/provider", result.Ref)
 	// Defaulting to the original remote retains explicit auth on a remote ref.
 	result, err = pushGitRef(ctx, c, base, nil, "http-default", nil)
 	require.NoError(t, err)

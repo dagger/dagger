@@ -47,8 +47,8 @@ class SocketServicer(object):
     """
 
     def Connect(self, request_iterator, context):
-        """Connect opens one connection to the socket that the request names in the
-        "dagger-socket-id" header. The data goes in both directions. When the
+        """Connect opens a connection. Send the socket or listener ID in the
+        "dagger-object-id" header. The data goes in both directions. When the
         connection is open, the response headers include
         "dagger-socket-connected: true".
 

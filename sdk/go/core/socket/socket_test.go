@@ -28,7 +28,7 @@ type socketServer struct {
 }
 
 func (s *socketServer) Connect(stream streams.Socket_ConnectServer) error {
-	ids := metadata.ValueFromIncomingContext(stream.Context(), streams.SocketIDMetaKey)
+	ids := metadata.ValueFromIncomingContext(stream.Context(), streams.ObjectIDMetaKey)
 	if len(ids) != 1 {
 		return status.Error(codes.InvalidArgument, "missing socket ID")
 	}

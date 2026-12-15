@@ -8,7 +8,12 @@ import { context, propagation } from "@opentelemetry/api"
 import { type ListenOptions, Server, type Socket } from "node:net"
 import { Duplex, finished } from "node:stream"
 
-import { closeReverse, listen } from "./reverse.js"
+import {
+  closeReverse,
+  listen,
+  type Handler,
+  type Credential,
+} from "./reverse.js"
 import { descriptor } from "./stream.gen.js"
 
 interface ConnectionData {
@@ -26,16 +31,16 @@ interface Streams {
 const sessions = new WeakMap<object, Streams>()
 const chunkSize = 64 * 1024
 
-function socketService(name = "Socket") {
+function service(name: string) {
   const services = loadFileDescriptorSetFromBuffer(
     Buffer.from(descriptor, "base64"),
     { keepCase: true },
   )
-  return services["dagger.stream.v1." + name] as ServiceDefinition
+  return services[name] as ServiceDefinition
 }
 
 function connectMethod() {
-  return socketService().Connect
+  return service("dagger.stream.v1.Socket").Connect
 }
 
 let method: ReturnType<typeof connectMethod> | undefined
@@ -81,23 +86,46 @@ export function socketAPI<
     return new Target(transport(session), id, session.authorization)
   }
 
+  async function register(listener: L, handler: Handler) {
+    const id = await listener.id()
+    const session = sessionOf(listener)
+    const close = await listen(
+      session,
+      transport(session).client,
+      service,
+      service("dagger.stream.v1.SocketListener").Listen,
+      id,
+      handler,
+    )
+    return { close }
+  }
+
   return {
+    gitHTTPAuth: {
+      /** Check the remote URL before returning credentials. Throw to deny access. */
+      serve(listener: L, lookup: (url: string) => Promise<Credential>) {
+        return register(listener, { kind: "git", lookup })
+      },
+    },
+    registryAuth: {
+      /** Check the host, repository and operation before returning credentials. */
+      serve(
+        listener: L,
+        lookup: (
+          host: string,
+          repository: string,
+          push: boolean,
+        ) => Promise<Credential>,
+      ) {
+        return register(listener, { kind: "registry", lookup })
+      },
+    },
     /** Serve a socket listener. Await close() before registering it again. */
     async listen(
       listener: L,
       handler: (stream: Duplex) => void | Promise<void>,
     ) {
-      const id = await listener.id()
-      const session = sessionOf(listener)
-      const close = await listen(
-        session,
-        transport(session).client,
-        socketService(),
-        socketService("SocketListener").Listen,
-        id,
-        handler,
-      )
-      return { close }
+      return register(listener, { kind: "socket", handle: handler })
     },
 
     /**
@@ -154,7 +182,7 @@ class Target {
     signal?.throwIfAborted()
     const metadata = new grpc.Metadata()
     metadata.set("authorization", this.authorization)
-    metadata.set("dagger-socket-id", this.id)
+    metadata.set("dagger-object-id", this.id)
     propagation.inject(context.active(), metadata, {
       set: (headers, key, value) => headers.set(key, value),
     })

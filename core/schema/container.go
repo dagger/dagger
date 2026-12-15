@@ -39,6 +39,14 @@ type containerSchema struct{}
 var _ SchemaResolvers = &containerSchema{}
 
 func (s *containerSchema) Install(srv *dagql.Server) {
+	srv.InstallObject(dagql.NewClass[*core.ContainerRegistryAuthProvider](srv).View(serviceEndpointsView))
+	dagql.Fields[*core.Query]{
+		dagql.Func("containerRegistryAuthProvider", containerRegistryAuthProvider).
+			View(serviceEndpointsView).
+			Doc("Use a server on this socket to obtain container registry credentials on demand.").
+			Args(dagql.Arg("socket").Doc("A socket serving dagger.registry.v1.ContainerRegistryAuth.")),
+	}.Install(srv)
+
 	srv.InstallObject(dagql.NewClass[core.Command](srv).View(AfterVersion("v1.0.0-0")))
 	dagql.Fields[core.Command]{}.Install(srv)
 
@@ -117,6 +125,7 @@ func (s *containerSchema) Install(srv *dagql.Server) {
 				dagql.Arg("noLock").
 					View(AfterVersion("v1.0.0-beta.15")).
 					Doc(`Ignore the workspace lockfile for this lookup.`),
+				dagql.Arg("registryAuthProvider").View(serviceEndpointsView).Doc("Use this provider exclusively for registry authentication during this operation."),
 			),
 		dagql.NodeFunc("build", s.build).
 			View(BeforeVersion("v0.19.0")).
@@ -829,6 +838,7 @@ func (s *containerSchema) Install(srv *dagql.Server) {
 					SOURCE_DATE_EPOCH. Every layer is rewritten, so this costs time on each
 					export.`).
 					View(AfterVersion("v1.0.0-beta.22")),
+				dagql.Arg("registryAuthProvider").View(serviceEndpointsView).Doc("Use this provider exclusively for registry authentication during this operation."),
 			),
 
 		dagql.NodeFunc("platform", s.platform).
@@ -1204,6 +1214,18 @@ func (s *containerSchema) container(ctx context.Context, parent *core.Query, arg
 	return core.NewContainer(platform), nil
 }
 
+func containerRegistryAuthProvider(ctx context.Context, _ *core.Query, args struct{ Socket core.SocketID }) (*core.ContainerRegistryAuthProvider, error) {
+	srv, err := core.CurrentDagqlServer(ctx)
+	if err != nil {
+		return nil, err
+	}
+	sock, err := args.Socket.Load(ctx, srv)
+	if err != nil {
+		return nil, err
+	}
+	return &core.ContainerRegistryAuthProvider{AuthProviderSocket: core.AuthProviderSocket{Socket: sock}}, nil
+}
+
 type containerFromArgs struct {
 	Address               string
 	Version               string `default:""`
@@ -1214,6 +1236,7 @@ type containerFromArgs struct {
 	// engine.IdentifierCasingVersion (see insecureSkipTLSVerifyArg).
 	LegacyInsecureSkipTLSVerify bool `name:"insecureSkipTLSVerify" default:"false"`
 	NoLock                      bool `name:"noLock" default:"false"`
+	RegistryAuthProvider        dagql.Optional[core.ContainerRegistryAuthProviderID]
 }
 
 // insecureSkipTLSVerifyArg is Container.from's and publish's
@@ -1412,6 +1435,18 @@ func (s *containerSchema) from(ctx context.Context, parent dagql.ObjectResult[*c
 		}
 	}
 
+	baseTransport := registryTransport
+	var provider dagql.ObjectResult[*core.ContainerRegistryAuthProvider]
+	if args.RegistryAuthProvider.Valid {
+		provider, err = args.RegistryAuthProvider.Value.Load(ctx, srv)
+		if err != nil {
+			return inst, err
+		}
+		registryTransport, err = core.WithRegistryAuth(ctx, registryTransport, provider, refName.String(), false)
+		if err != nil {
+			return inst, err
+		}
+	}
 	if refName, isCanonical := refName.(reference.Canonical); isCanonical {
 		clonedMounts, err := core.CloneContainerMounts(ctx, parent.Self().Mounts)
 		if err != nil {
@@ -1466,15 +1501,16 @@ func (s *containerSchema) from(ctx context.Context, parent dagql.ObjectResult[*c
 		ctr.ImageRef = refStr
 		ctr.Platform = core.Platform(platforms.Normalize(imgSpec.Platform))
 		ctr.Lazy = &core.ContainerFromImageRefLazy{
-			Parent:            parent,
-			LazyState:         core.NewLazyState(),
-			CanonicalRef:      refStr,
-			Config:            core.CloneContainerImageConfig(ctr.Config),
-			ImageRef:          ctr.ImageRef,
-			Platform:          ctr.Platform,
-			ResolveMode:       serverresolver.ResolveModeDefault,
-			RegistryServices:  registryServices,
-			RegistryTransport: registryTransport,
+			Parent:               parent,
+			LazyState:            core.NewLazyState(),
+			CanonicalRef:         refStr,
+			Config:               core.CloneContainerImageConfig(ctr.Config),
+			ImageRef:             ctr.ImageRef,
+			Platform:             ctr.Platform,
+			ResolveMode:          serverresolver.ResolveModeDefault,
+			RegistryServices:     registryServices,
+			RegistryTransport:    baseTransport,
+			RegistryAuthProvider: provider,
 		}
 
 		inst, err = dagql.NewObjectResultForCurrentCall(ctx, srv, ctr)
@@ -1486,7 +1522,7 @@ func (s *containerSchema) from(ctx context.Context, parent dagql.ObjectResult[*c
 		// content-addressed when From is operating on an otherwise untouched
 		// scratch container. Derived containers may carry state that From
 		// preserves, so they must retain their call identity.
-		if parent.Self().CanUseFromContentDigest() {
+		if !args.RegistryAuthProvider.Valid && parent.Self().CanUseFromContentDigest() {
 			var err error
 			inst, err = inst.WithContentDigest(ctx, hashutil.HashStrings(
 				"container.from",
@@ -1665,6 +1701,9 @@ func (s *containerSchema) from(ctx context.Context, parent dagql.ObjectResult[*c
 	// uses the same local registry.
 	fromArgs := []dagql.NamedInput{
 		{Name: "address", Value: dagql.String(refName.String())},
+	}
+	if args.RegistryAuthProvider.Valid {
+		fromArgs = append(fromArgs, dagql.NamedInput{Name: "registryAuthProvider", Value: dagql.Opt(args.RegistryAuthProvider.Value)})
 	}
 	if args.RegistryService.Valid {
 		fromArgs = append(fromArgs, dagql.NamedInput{
@@ -2956,6 +2995,7 @@ type containerPublishArgs struct {
 	// engine.IdentifierCasingVersion (see insecureSkipTLSVerifyArg).
 	LegacyInsecureSkipTLSVerify bool `name:"insecureSkipTLSVerify" default:"false"`
 	SourceDateEpoch             dagql.Optional[dagql.Int]
+	RegistryAuthProvider        dagql.Optional[core.ContainerRegistryAuthProviderID]
 }
 
 func evaluateContainerImageParts(
@@ -2995,6 +3035,16 @@ func (s *containerSchema) publish(ctx context.Context, parent dagql.ObjectResult
 	registryTransport, err := registryTransportFromArgs(args.Protocol, args.InsecureSkipTLSVerify, args.LegacyInsecureSkipTLSVerify)
 	if err != nil {
 		return "", err
+	}
+	if args.RegistryAuthProvider.Valid {
+		provider, err := args.RegistryAuthProvider.Value.Load(ctx, srv)
+		if err != nil {
+			return "", err
+		}
+		registryTransport, err = core.WithRegistryAuth(ctx, registryTransport, provider, args.Address.String(), true)
+		if err != nil {
+			return "", err
+		}
 	}
 	var registryServices core.ServiceBindings
 	if args.RegistryService.Valid {

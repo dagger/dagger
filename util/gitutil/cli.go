@@ -151,6 +151,19 @@ func WithHTTPTokenAuth(remote *GitURL, token, username string) Option {
 	return WithHTTPAuthorizationHeader(remote, header)
 }
 
+// WithRepositoryCredentials limits a provider credential to the requested
+// repository. A redirect must not forward the header to another destination.
+func WithRepositoryCredentials(remote *GitURL, username, password string) Option {
+	if username == "" {
+		username = "x-access-token"
+	}
+	value := base64.StdEncoding.EncodeToString([]byte(username + ":" + password))
+	return WithConfig(map[string]string{
+		"http." + remote.RedactedRemote() + ".extraheader": "Authorization: Basic " + value,
+		"http.followRedirects":                             "false",
+	})
+}
+
 // WithHTTPAuthorizationHeader scopes a prebuilt Authorization header
 // (e.g., "Basic ...") to http.<base>/.extraheader for the given remote.
 func WithHTTPAuthorizationHeader(remote *GitURL, header string) Option {

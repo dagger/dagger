@@ -64,6 +64,10 @@ type GitRefID = dagql.ID[*GitRef]
 
 type GitCommitID = dagql.ID[*GitCommit]
 
+type ContainerRegistryAuthProviderID = dagql.ID[*ContainerRegistryAuthProvider]
+
+type GitHTTPAuthProviderID = dagql.ID[*GitHTTPAuthProvider]
+
 type SocketListenerID = dagql.ID[*SocketListener]
 
 type SocketID = dagql.ID[*Socket]

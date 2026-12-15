@@ -5,7 +5,71 @@ import { Duplex, finished } from "node:stream"
 
 type Message = { data?: Buffer; close_write?: boolean }
 type Call = grpc.ServerDuplexStream<Message, Message>
-type Handler = (stream: Duplex) => void | Promise<void>
+export type Credential = { username: string; password: string }
+type Request = {
+  url?: string
+  host?: string
+  repository?: string
+  push?: boolean
+}
+export type Handler =
+  | { kind: "socket"; handle: (stream: Duplex) => void | Promise<void> }
+  | { kind: "git"; lookup: (url: string) => Promise<Credential> }
+  | {
+      kind: "registry"
+      lookup: (
+        host: string,
+        repository: string,
+        push: boolean,
+      ) => Promise<Credential>
+    }
+
+type Service = (name: string) => grpc.ServiceDefinition
+
+export function credentialHandler(
+  handlers: Map<string, Handler>,
+  kind: "git" | "registry",
+) {
+  return async (
+    call: Pick<
+      grpc.ServerUnaryCall<Request, Credential>,
+      "request" | "metadata"
+    >,
+    reply: grpc.sendUnaryData<Credential>,
+  ) => {
+    const ids = call.metadata.get("dagger-object-id")
+    const handler =
+      ids.length === 1 && typeof ids[0] === "string" && handlers.get(ids[0])
+    if (!handler || handler.kind !== kind) {
+      reply({
+        code: grpc.status.UNAVAILABLE,
+        details: "native socket: no server",
+      })
+      return
+    }
+    const req = call.request
+    try {
+      const result =
+        handler.kind === "git"
+          ? await handler.lookup(req.url ?? "")
+          : await handler.lookup(
+              req.host ?? "",
+              req.repository ?? "",
+              req.push ?? false,
+            )
+      if (result.password) {
+        reply(null, { username: result.username, password: result.password })
+        return
+      }
+    } catch {
+      // The exception may contain credentials.
+    }
+    reply({
+      code: grpc.status.PERMISSION_DENIED,
+      details: "credential lookup failed",
+    })
+  }
+}
 
 interface Session {
   key: object
@@ -106,7 +170,7 @@ function upgrade(session: Session, transport: Socket) {
   })
 }
 
-async function open(session: Session, service: grpc.ServiceDefinition) {
+async function open(session: Session, service: Service) {
   const url = new URL(`http://${session.address}`)
   const transport = connect(Number(url.port), url.hostname)
   try {
@@ -114,11 +178,17 @@ async function open(session: Session, service: grpc.ServiceDefinition) {
     const handlers = new Map<string, Handler>()
     const registrations = new Set<grpc.ClientDuplexStream<object, object>>()
     const server = new grpc.Server()
-    server.addService(service, {
+    server.addService(service("dagger.git.v1.GitHTTPAuth"), {
+      GetGitCredential: credentialHandler(handlers, "git"),
+    })
+    server.addService(service("dagger.registry.v1.ContainerRegistryAuth"), {
+      GetRegistryCredential: credentialHandler(handlers, "registry"),
+    })
+    server.addService(service("dagger.stream.v1.Socket"), {
       Connect(call: Call) {
-        const key = call.metadata.get("dagger-socket-listener-id")[0]
+        const key = call.metadata.get("dagger-object-id")[0]
         const handler = typeof key === "string" && handlers.get(key)
-        if (!handler) {
+        if (!handler || handler.kind !== "socket") {
           call.emit("error", {
             code: grpc.status.UNAVAILABLE,
             details: "native socket: no server",
@@ -131,7 +201,7 @@ async function open(session: Session, service: grpc.ServiceDefinition) {
         const stream = new Accepted(call)
         stream.on("error", () => stream.destroy())
         Promise.resolve()
-          .then(() => handler(stream))
+          .then(() => handler.handle(stream))
           .catch((err) => stream.destroy(err))
       },
     })
@@ -178,7 +248,7 @@ export function closeReverse(key: object) {
 export async function listen(
   session: Session,
   client: grpc.Client,
-  service: grpc.ServiceDefinition,
+  service: Service,
   method: grpc.MethodDefinition<object, object>,
   id: string,
   handler: Handler,

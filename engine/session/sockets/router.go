@@ -23,13 +23,19 @@ import (
 // SDKs register. Each router belongs to one Dagger client.
 type Router struct {
 	streams.UnimplementedSocketServer
+	streams.UnimplementedGitHTTPAuthServer
+	streams.UnimplementedContainerRegistryAuthServer
 	// A session proxy forwards calls to the original client.
 	Upstream *grpc.ClientConn
 	mu       sync.Mutex
 	servers  map[string]*grpc.ClientConn
 }
 
-func (r *Router) Register(s *grpc.Server) { streams.RegisterSocketServer(s, r) }
+func (r *Router) Register(s *grpc.Server) {
+	streams.RegisterSocketServer(s, r)
+	streams.RegisterGitHTTPAuthServer(s, r)
+	streams.RegisterContainerRegistryAuthServer(s, r)
+}
 
 type serverConn struct {
 	net.Conn
@@ -102,25 +108,55 @@ func (r *Router) Lookup(id string) *grpc.ClientConn {
 	return r.servers[id]
 }
 
-func (r *Router) Connect(stream streams.Socket_ConnectServer) error {
-	ids := metadata.ValueFromIncomingContext(stream.Context(), streams.ListenerIDMetaKey)
-	if len(ids) != 1 {
-		return status.Error(codes.InvalidArgument, "expected a listener ID")
+// route forwards only the routing metadata to the selected process.
+func (r *Router) route(ctx context.Context) (context.Context, *grpc.ClientConn, error) {
+	ids := metadata.ValueFromIncomingContext(ctx, streams.ObjectIDMetaKey)
+	if len(ids) != 1 || ids[0] == "" {
+		return ctx, nil, status.Error(codes.InvalidArgument, "expected a listener ID")
 	}
-	servers := metadata.ValueFromIncomingContext(stream.Context(), streams.ServerIDMetaKey)
-	if len(servers) != 1 {
-		return status.Error(codes.InvalidArgument, "expected an SDK server ID")
+	servers := metadata.ValueFromIncomingContext(ctx, streams.ServerIDMetaKey)
+	if len(servers) != 1 || servers[0] == "" {
+		return ctx, nil, status.Error(codes.InvalidArgument, "expected an SDK server ID")
 	}
 	cc := r.Upstream
 	if cc == nil {
 		cc = r.Lookup(servers[0])
 	}
 	if cc == nil {
-		return status.Error(codes.Unavailable, "native socket: no server")
+		return ctx, nil, status.Error(codes.Unavailable, "native socket: no server")
 	}
-	ctx, cancel := context.WithCancel(stream.Context())
+
+	return routeContext(ctx, ids[0], servers[0]), cc, nil
+}
+
+func routeContext(ctx context.Context, id, server string) context.Context {
+	return metadata.NewOutgoingContext(ctx, metadata.Pairs(streams.ObjectIDMetaKey, id, streams.ServerIDMetaKey, server))
+}
+
+func (r *Router) GetGitCredential(ctx context.Context, req *streams.GitCredentialRequest) (*streams.GitCredential, error) {
+	ctx, cc, err := r.route(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return streams.NewGitHTTPAuthClient(cc).GetGitCredential(ctx, req)
+}
+
+func (r *Router) GetRegistryCredential(ctx context.Context, req *streams.RegistryCredentialRequest) (*streams.RegistryCredential, error) {
+	ctx, cc, err := r.route(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return streams.NewContainerRegistryAuthClient(cc).GetRegistryCredential(ctx, req)
+}
+
+func (r *Router) Connect(stream streams.Socket_ConnectServer) error {
+	ctx, cc, err := r.route(stream.Context())
+	if err != nil {
+		return err
+	}
+	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	upstream, err := Open(ctx, cc, ids[0], servers[0])
+	upstream, err := open(ctx, cc)
 	if err != nil {
 		return err
 	}
@@ -159,7 +195,9 @@ func (r *Router) Connect(stream streams.Socket_ConnectServer) error {
 
 // Open starts a call on the owning client's reverse connection.
 func Open(ctx context.Context, cc *grpc.ClientConn, id, server string) (streams.Socket_ConnectClient, error) {
-	ctx = metadata.NewOutgoingContext(ctx, metadata.Pairs(streams.ListenerIDMetaKey, id, streams.ServerIDMetaKey, server))
+	return open(routeContext(ctx, id, server), cc)
+}
+func open(ctx context.Context, cc *grpc.ClientConn) (streams.Socket_ConnectClient, error) {
 	stream, err := streams.NewSocketClient(cc).Connect(ctx)
 	if err != nil {
 		return nil, err

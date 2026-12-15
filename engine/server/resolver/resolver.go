@@ -107,13 +107,23 @@ const (
 	RegistryProtocolHTTP  RegistryProtocol = "http"
 )
 
+type RegistryAuth struct {
+	Scope       string
+	Credentials func(host string) (string, string, error)
+}
+
 type RegistryTransport struct {
+	Auth                  *RegistryAuth `json:"-"`
 	Protocol              RegistryProtocol
 	InsecureSkipTLSVerify bool
 }
 
 func (transport RegistryTransport) CacheKey() string {
-	return fmt.Sprintf("%s:%t", transport.Protocol, transport.InsecureSkipTLSVerify)
+	key := fmt.Sprintf("%s:%t", transport.Protocol, transport.InsecureSkipTLSVerify)
+	if transport.Auth != nil {
+		key += ":" + transport.Auth.Scope
+	}
+	return key
 }
 
 // NetworkConfig carries the Dagger DNS view used by registry operations for a
@@ -1033,7 +1043,7 @@ func (r *Resolver) registryHosts(network NetworkConfig, registryTransport Regist
 			return nil, err
 		}
 		hosts = withRegistryHostNetwork(hosts, network, registryTransport)
-		return r.withRegistryHostAuthorizers(hosts, authorizers), nil
+		return r.withRegistryHostAuthorizers(hosts, authorizers, registryTransport.Auth), nil
 	}
 }
 
@@ -1099,7 +1109,11 @@ func newRegistryHostAuthorizerCache() *registryHostAuthorizerCache {
 	}
 }
 
-func (r *Resolver) withRegistryHostAuthorizers(hosts []docker.RegistryHost, authorizers *registryHostAuthorizerCache) []docker.RegistryHost {
+func (r *Resolver) withRegistryHostAuthorizers(hosts []docker.RegistryHost, authorizers *registryHostAuthorizerCache, auth *RegistryAuth) []docker.RegistryHost {
+	credentials := r.lookupCredentials
+	if auth != nil {
+		credentials = auth.Credentials
+	}
 	out := cloneRegistryHosts(hosts)
 	for i := range out {
 		host := out[i]
@@ -1107,10 +1121,7 @@ func (r *Resolver) withRegistryHostAuthorizers(hosts []docker.RegistryHost, auth
 			return docker.NewDockerAuthorizer(
 				docker.WithAuthClient(host.Client),
 				docker.WithAuthHeader(host.Header),
-				docker.WithAuthCreds(func(host string) (string, string, error) {
-					username, secret, err := r.lookupCredentials(host)
-					return username, secret, err
-				}),
+				docker.WithAuthCreds(credentials),
 			)
 		})
 	}
@@ -1416,7 +1427,7 @@ func (r *Resolver) pushRegistryHosts(registryTransport RegistryTransport, networ
 			return nil, err
 		}
 		hosts = withRegistryHostNetwork(hosts, network, registryTransport)
-		return r.withRegistryHostAuthorizers(hosts, authorizers), nil
+		return r.withRegistryHostAuthorizers(hosts, authorizers, registryTransport.Auth), nil
 	}
 }
 

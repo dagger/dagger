@@ -67,10 +67,10 @@ container -> engine ---------------------> SDK
                         upgraded connection
 ```
 
-A client dials with the socket ID in `dagger-socket-id`. For the reverse
+A client dials with the socket ID in `dagger-object-id`. For the reverse
 call, the engine looks up the active registration. The CLI selects the SDK
 process by `dagger-socket-server`. The SDK selects the listener by
-`dagger-socket-listener-id`. Inside an exec the engine owns
+`dagger-object-id`. Inside an exec the engine owns
 the session port and calls the SDK directly. Existing host services stay
 on the session attachables.
 
@@ -125,3 +125,98 @@ svc := dag.Service().WithEndpoint("web", sock.AsServiceEndpoint().WithTCPPort(80
 a separate call to `Serve` with a fresh listener. The engine waits for
 registration. All connections to the running server share this call.
 The service manager cancels it when the last user releases the server.
+
+## Serve credentials
+
+Pass a socket to one of two constructors. The resulting object lets a
+caller use the provider for that operation. Its GraphQL fields never
+return credentials.
+
+| Constructor | Where to pass the provider | RPC |
+| --- | --- | --- |
+| `gitHTTPAuthProvider(socket)` | `git(httpAuthProvider: …)` | [GitHTTPAuth.GetGitCredential](../../../sdk/go/engineconn/streams/git_auth.proto) |
+| `containerRegistryAuthProvider(socket)` | `Container.from` or `Container.publish` with `registryAuthProvider` | [ContainerRegistryAuth.GetRegistryCredential](../../../sdk/go/engineconn/streams/registry_auth.proto) |
+
+The engine calls the RPC directly on the SDK's reverse connection. The
+`dagger-object-id` header identifies the listener. A listener serves one
+protocol. A standalone server can also implement the RPC on a TCP or Unix
+socket. In that case the engine opens a gRPC connection to that socket.
+
+**Check the destination in your callback.** Anyone with the provider can
+ask Dagger to use it for a different repository. Only return a credential
+for an approved destination and operation. Use a trusted connection to a
+standalone provider. The socket carries the credential in cleartext.
+
+### Go
+
+Use `dagger.io/dagger/core/githttpauth` for Git and
+`dagger.io/dagger/core/registryauth` for registries. A Git callback receives
+the remote URL without a fragment. It can return a token as the password.
+Git pushes use the destination's provider.
+
+```go
+listener := dag.SocketListener()
+srv, err := githttpauth.Serve(ctx, listener, func(ctx context.Context, url string) (string, string, error) {
+    if url != "https://github.com/example/private.git" {
+        return "", "", errors.New("unknown remote")
+    }
+    token, err := app.InstallationToken(ctx)
+    return "x-access-token", token, err
+})
+if err != nil {
+    return err
+}
+defer srv.Close()
+
+provider := dag.GitHTTPAuthProvider(listener.Socket())
+repo := dag.Git("https://github.com/example/private.git", core.GitOpts{HTTPAuthProvider: provider})
+sha, err := repo.Branch("main").CommitSHA(ctx)
+```
+
+### Python
+
+The registry callback receives the host, repository path and a boolean.
+The boolean is true for a push. Both Python helpers take an async function
+that returns a username and password. Use `git_http_auth.serve` for Git.
+
+```python
+from dagger import dag, registry_auth
+
+async def lookup(host: str, repository: str, push: bool) -> tuple[str, str]:
+    if (host, repository, push) != ("registry.example.com", "org/base", False):
+        raise PermissionError
+    return await credentials.for_pull(host, repository)
+
+listener = dag.socket_listener()
+async with registry_auth.serve(listener, lookup):
+    auth = dag.container_registry_auth_provider(listener.socket())
+    image = dag.container().from_("registry.example.com/org/base:v1", registry_auth_provider=auth)
+    await image.file("/etc/os-release").contents()
+```
+
+### TypeScript
+
+Use `gitHTTPAuth.serve` or `registryAuth.serve`. Return a promise for an
+object with `username` and `password`. Throw an error to reject a request.
+
+```ts
+const listener = dag.socketListener()
+const server = await registryAuth.serve(listener, async (host, repository, push) => {
+  if (host !== "registry.example.com" || repository !== "org/app" || !push) {
+    throw new Error("unexpected destination")
+  }
+  return credentials.forPush(host, repository)
+})
+try {
+  const registryAuthProvider = dag.containerRegistryAuthProvider(listener.socket())
+  await image.publish("registry.example.com/org/app:v1", { registryAuthProvider })
+} finally {
+  await server.close()
+}
+```
+
+Keep the registration open until the operation finishes. For a pull this
+includes the first use of the files. A registry can serve public content
+without a challenge. Cached results can also avoid a lookup. An explicit
+lookup failure stops the operation. Omitting a provider keeps the usual
+credential lookup behavior.

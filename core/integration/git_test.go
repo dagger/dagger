@@ -26,6 +26,11 @@ import (
 	"time"
 
 	"dagger.io/dagger/core"
+	"dagger.io/dagger/core/githttpauth"
+	"dagger.io/dagger/engineconn/streams"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	"github.com/dagger/dagger/core/schema"
 	"github.com/dagger/dagger/dagql/dagui"
@@ -1506,6 +1511,59 @@ func (GitSuite) TestAuthProviders(ctx context.Context, t *testctx.T) {
 		requireErrOut(t, err, "git error")
 		requireErrOut(t, err, "authentication failed")
 	})
+}
+
+// An ordinary gRPC server has no SDK listener or Dagger session.
+type gitCredentialService struct {
+	streams.UnimplementedGitHTTPAuthServer
+	remote string
+}
+
+func (s gitCredentialService) GetGitCredential(_ context.Context, req *streams.GitCredentialRequest) (*streams.GitCredential, error) {
+	if req.Url != s.remote {
+		return nil, status.Error(codes.PermissionDenied, "unknown repository")
+	}
+	return &streams.GitCredential{Username: "app", Password: "foobar"}, nil
+}
+
+func (GitSuite) TestHTTPAuthProvider(ctx context.Context, t *testctx.T) {
+	c := connect(ctx, t)
+	dag := core.NewQuery(c)
+	daemon, remote := gitServiceHTTPWithBranch(ctx, t, c, "", dag.Directory().WithNewFile("README.md", "private"), "main", "app", dag.SetSecret("target", "foobar"))
+	serve := func(deny bool) *core.GitHTTPAuthProvider {
+		listener := dag.SocketListener()
+		srv, err := githttpauth.Serve(ctx, listener, func(_ context.Context, url string) (string, string, error) {
+			if deny || url != remote {
+				return "", "", errors.New("sensitive failure")
+			}
+			return "app", "foobar", nil
+		}, githttpauth.WithClient(c))
+		require.NoError(t, err)
+		t.Cleanup(func() { srv.Close() })
+		return dag.GitHTTPAuthProvider(listener.Socket())
+	}
+	opts := core.GitOpts{ExperimentalServiceHost: daemon, HTTPAuthProvider: serve(false)}
+	contents, err := dag.Git(remote, opts).Branch("main").Tree().File("README.md").Contents(ctx)
+	require.NoError(t, err)
+	require.Equal(t, "private", contents)
+	path := filepath.Join(t.TempDir(), "auth.sock")
+	ln, err := net.Listen("unix", path)
+	require.NoError(t, err)
+	server := grpc.NewServer()
+	streams.RegisterGitHTTPAuthServer(server, gitCredentialService{remote: remote})
+	defer server.Stop()
+	go func() { _ = server.Serve(ln) }()
+	opts.HTTPAuthProvider = dag.GitHTTPAuthProvider(dag.Host().UnixSocket(path))
+	_, err = dag.Git(remote, opts).Branch("main").CommitSHA(ctx)
+	require.NoError(t, err)
+
+	opts.HTTPAuthProvider = serve(true)
+	_, err = dag.Git(remote, opts).Branch("main").CommitSHA(ctx)
+	require.ErrorContains(t, err, "credential lookup failed")
+	require.NotContains(t, err.Error(), "sensitive failure")
+	opts.HTTPAuthToken = dag.SetSecret("token", "foobar")
+	_, err = dag.Git(remote, opts).ID(ctx)
+	require.ErrorContains(t, err, "cannot be combined")
 }
 
 func (GitSuite) TestAuth(ctx context.Context, t *testctx.T) {

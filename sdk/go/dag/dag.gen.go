@@ -59,6 +59,13 @@ func Container(opts ...core.ContainerOpts) *core.Container {
 	return core.NewContainer(opts...)
 }
 
+// Use a server on this socket to obtain container registry credentials on demand.
+//
+// Deprecated: use dagger.io/dagger/core.NewContainerRegistryAuthProvider instead.
+func ContainerRegistryAuthProvider(socket *core.Socket) *core.ContainerRegistryAuthProvider {
+	return core.NewContainerRegistryAuthProvider(socket)
+}
+
 // The FunctionCall context that the SDK caller is currently executing in.
 //
 // If the caller is not currently executing in a function, this will return an error.
@@ -173,6 +180,13 @@ func GeneratedCode(code *core.Directory) *core.GeneratedCode {
 // Deprecated: use dagger.io/dagger/core.Git instead.
 func Git(url string, opts ...core.GitOpts) *core.GitRepository {
 	return core.Git(url, opts...)
+}
+
+// Use a server on this socket to obtain Git HTTP credentials on demand.
+//
+// Deprecated: use dagger.io/dagger/core.NewGitHTTPAuthProvider instead.
+func GitHTTPAuthProvider(socket *core.Socket) *core.GitHTTPAuthProvider {
+	return core.NewGitHTTPAuthProvider(socket)
 }
 
 // Queries the host environment.

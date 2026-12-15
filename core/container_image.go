@@ -85,14 +85,15 @@ func containerImageBlobFile(
 
 type ContainerFromImageRefLazy struct {
 	LazyState
-	Parent            dagql.ObjectResult[*Container]
-	CanonicalRef      string
-	Config            dockerspec.DockerOCIImageConfig
-	ImageRef          string
-	Platform          Platform
-	ResolveMode       serverresolver.ResolveMode
-	RegistryServices  ServiceBindings
-	RegistryTransport serverresolver.RegistryTransport
+	Parent               dagql.ObjectResult[*Container]
+	CanonicalRef         string
+	Config               dockerspec.DockerOCIImageConfig
+	ImageRef             string
+	Platform             Platform
+	ResolveMode          serverresolver.ResolveMode
+	RegistryServices     ServiceBindings
+	RegistryTransport    serverresolver.RegistryTransport
+	RegistryAuthProvider dagql.ObjectResult[*ContainerRegistryAuthProvider]
 }
 
 type dockerfileImageMetaResolver struct {
@@ -193,11 +194,15 @@ func (lazy *ContainerFromImageRefLazy) EvaluateContainerGroup(ctx context.Contex
 			}
 			defer detach()
 
+			transport, err := WithRegistryAuth(ctx, lazy.RegistryTransport, lazy.RegistryAuthProvider, lazy.CanonicalRef, false)
+			if err != nil {
+				return err
+			}
 			pulled, err := rslvr.Pull(ctx, lazy.CanonicalRef, serverresolver.PullOpts{
 				Platform:          lazy.Platform.Spec(),
 				ResolveMode:       lazy.ResolveMode,
 				Network:           network,
-				RegistryTransport: lazy.RegistryTransport,
+				RegistryTransport: transport,
 			})
 			if err != nil {
 				return fmt.Errorf("pull image %q: %w", lazy.CanonicalRef, err)
@@ -241,6 +246,18 @@ func (lazy *ContainerFromImageRefLazy) AttachDependencies(ctx context.Context, a
 		return nil, err
 	}
 	attachments := []dagql.AnyResult{parent}
+	if lazy.RegistryAuthProvider.Self() != nil {
+		result, err := attach(lazy.RegistryAuthProvider)
+		if err != nil {
+			return nil, err
+		}
+		typed, ok := result.(dagql.ObjectResult[*ContainerRegistryAuthProvider])
+		if !ok {
+			return nil, fmt.Errorf("attach registry auth provider: unexpected result %T", result)
+		}
+		lazy.RegistryAuthProvider = typed
+		attachments = append(attachments, typed)
+	}
 	// From may run later, so keep the selected registry service with it.
 	for i := range lazy.RegistryServices {
 		binding := &lazy.RegistryServices[i]
@@ -264,14 +281,22 @@ func (lazy *ContainerFromImageRefLazy) EncodePersisted(ctx context.Context, enc 
 	if err != nil {
 		return nil, err
 	}
+	var providerID uint64
+	if lazy.RegistryAuthProvider.Self() != nil {
+		providerID, err = encodePersistedObjectRef(enc, lazy.RegistryAuthProvider, "container registry auth provider")
+		if err != nil {
+			return nil, err
+		}
+	}
 	return json.Marshal(persistedContainerFromLazy{
-		ParentResultID:    parentID,
-		CanonicalRef:      lazy.CanonicalRef,
-		Config:            CloneContainerImageConfig(lazy.Config),
-		ImageRef:          lazy.ImageRef,
-		Platform:          lazy.Platform,
-		RegistryServices:  services,
-		RegistryTransport: lazy.RegistryTransport,
+		RegistryAuthProviderResultID: providerID,
+		ParentResultID:               parentID,
+		CanonicalRef:                 lazy.CanonicalRef,
+		Config:                       CloneContainerImageConfig(lazy.Config),
+		ImageRef:                     lazy.ImageRef,
+		Platform:                     lazy.Platform,
+		RegistryServices:             services,
+		RegistryTransport:            lazy.RegistryTransport,
 	})
 }
 

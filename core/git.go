@@ -608,6 +608,18 @@ func (repo *GitRepository) AttachDependencyResults(
 			backend.AuthHeader = typed
 			owned = append(owned, typed)
 		}
+		if backend.AuthProvider.Self() != nil {
+			attached, err := attach(backend.AuthProvider)
+			if err != nil {
+				return nil, fmt.Errorf("attach git repository auth provider: %w", err)
+			}
+			typed, ok := attached.(dagql.ObjectResult[*GitHTTPAuthProvider])
+			if !ok {
+				return nil, fmt.Errorf("attach git repository auth provider: unexpected result %T", attached)
+			}
+			backend.AuthProvider = typed
+			owned = append(owned, typed)
+		}
 		for i := range backend.Services {
 			if backend.Services[i].Service.Self() == nil {
 				continue
@@ -798,6 +810,7 @@ type persistedRemoteGitRepositoryPayload struct {
 	MirrorResultID        uint64                    `json:"mirrorResultID,omitempty"`
 	SSHAuthSocketResultID uint64                    `json:"sshAuthSocketResultID,omitempty"`
 	AuthTokenResultID     uint64                    `json:"authTokenResultID,omitempty"`
+	AuthProviderResultID  uint64                    `json:"authProviderResultID,omitempty"`
 	AuthHeaderResultID    uint64                    `json:"authHeaderResultID,omitempty"`
 	Services              []persistedServiceBinding `json:"services,omitempty"`
 }
@@ -833,6 +846,11 @@ func encodePersistedRemoteGitRepository(enc *dagql.PersistEncodeContext, backend
 			return nil, err
 		}
 	}
+	if backend.AuthProvider.Self() != nil {
+		if payload.AuthProviderResultID, err = encodePersistedObjectRef(enc, backend.AuthProvider, "git repository auth provider"); err != nil {
+			return nil, err
+		}
+	}
 	if payload.Services, err = encodePersistedServiceBindings(enc, "git repository", backend.Services); err != nil {
 		return nil, err
 	}
@@ -860,6 +878,9 @@ func decodePersistedRemoteGitRepository(ctx context.Context, dec *dagql.PersistD
 		return nil, err
 	}
 	if backend.AuthHeader, err = loadPersistedObjectResultByResultID[*Secret](ctx, dec, persisted.AuthHeaderResultID, "git repository auth header"); err != nil {
+		return nil, err
+	}
+	if backend.AuthProvider, err = loadPersistedObjectResultByResultID[*GitHTTPAuthProvider](ctx, dec, persisted.AuthProviderResultID, "git repository auth provider"); err != nil {
 		return nil, err
 	}
 	if backend.Services, err = decodePersistedServiceBindings(ctx, dec, "git repository", persisted.Services); err != nil {
@@ -2324,6 +2345,9 @@ func visitPersistedRemoteGitRepositoryRefs(w *persistedRefWalker, p *persistedRe
 		return err
 	}
 	if err := w.child("authHeaderResultID", &p.AuthHeaderResultID); err != nil {
+		return err
+	}
+	if err := w.child("authProviderResultID", &p.AuthProviderResultID); err != nil {
 		return err
 	}
 	return w.services("services", p.Services)

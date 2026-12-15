@@ -44,6 +44,7 @@ class Container extends Client\AbstractObject implements Client\IdAble, Exportab
         ?RegistryProtocol $protocol = null,
         ?bool $insecureSkipTlsVerify = false,
         ?bool $noLock = false,
+        ?ContainerRegistryAuthProvider $registryAuthProvider = null,
     ): Container {
         $innerQueryBuilder = new \Dagger\Client\QueryBuilder('from');
         $innerQueryBuilder->setArgument('address', $address);
@@ -61,6 +62,9 @@ class Container extends Client\AbstractObject implements Client\IdAble, Exportab
         }
         if (null !== $noLock) {
         $innerQueryBuilder->setArgument('noLock', $noLock);
+        }
+        if (null !== $registryAuthProvider) {
+        $innerQueryBuilder->setArgument('registryAuthProvider', $registryAuthProvider);
         }
         return new \Dagger\Container($this->client, $this->queryBuilderChain->chain($innerQueryBuilder));
     }
@@ -1051,6 +1055,7 @@ class Container extends Client\AbstractObject implements Client\IdAble, Exportab
         ?RegistryProtocol $protocol = null,
         ?bool $insecureSkipTlsVerify = false,
         ?int $sourceDateEpoch = null,
+        ?ContainerRegistryAuthProvider $registryAuthProvider = null,
     ): string {
         $leafQueryBuilder = new \Dagger\Client\QueryBuilder('publish');
         $leafQueryBuilder->setArgument('address', $address);
@@ -1074,6 +1079,9 @@ class Container extends Client\AbstractObject implements Client\IdAble, Exportab
         }
         if (null !== $sourceDateEpoch) {
         $leafQueryBuilder->setArgument('sourceDateEpoch', $sourceDateEpoch);
+        }
+        if (null !== $registryAuthProvider) {
+        $leafQueryBuilder->setArgument('registryAuthProvider', $registryAuthProvider);
         }
         return (string)$this->queryLeaf($leafQueryBuilder, 'publish');
     }
