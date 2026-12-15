@@ -139,16 +139,10 @@ func (h *moduleReadHook) Prepare(ctx context.Context, req *dagql.CallRequest) (*
 		}
 	}
 	base = base.WithDelim()
-	for _, input := range req.ImplicitInputs {
-		if input == nil {
-			continue
-		}
-		base = base.WithString(input.Name)
-		if input.Value == nil || holdsResultRef(input.Value) || input.Value.Kind == dagql.ResultCallLiteralKindResultRef {
-			base.Close()
-			return nil, nil
-		}
-		base = appendReadLiteral(base, input.Value)
+	base, keyable := appendReadImplicitInputs(base, req.ImplicitInputs)
+	if !keyable {
+		base.Close()
+		return nil, nil
 	}
 
 	deps, err := h.servedDeps(ctx)
@@ -395,6 +389,23 @@ func holdsResultRef(lit *dagql.ResultCallLiteral) bool {
 	default:
 		return false
 	}
+}
+
+// appendReadImplicitInputs adds the implicit inputs of a call to the key of its
+// record, by name and by what they say, as the arguments are. It reports false
+// when an input says nothing or holds a result, which no record is keyed by.
+func appendReadImplicitInputs(h *hashutil.Hasher, inputs []*dagql.ResultCallArg) (*hashutil.Hasher, bool) {
+	for _, input := range inputs {
+		if input == nil {
+			continue
+		}
+		h = h.WithString(input.Name)
+		if input.Value == nil || holdsResultRef(input.Value) {
+			return h, false
+		}
+		h = appendReadLiteral(h, input.Value)
+	}
+	return h, true
 }
 
 // appendReadLiteral adds a literal that holds no result to a hash.
