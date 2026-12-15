@@ -1106,6 +1106,14 @@ func WriteConfigValues(existingData []byte, key string, values []string) ([]byte
 	})
 }
 
+// WriteConfigTypedValue writes value, already typed as TOML holds it, to
+// config TOML at the given dotted key.
+func WriteConfigTypedValue(existingData []byte, key string, value any) ([]byte, error) {
+	return writeConfigValueAtKey(existingData, key, func([]string) any {
+		return value
+	})
+}
+
 func writeConfigValueAtKey(existingData []byte, key string, valueFor func(parts []string) any) ([]byte, error) {
 	if key == "" {
 		return nil, fmt.Errorf("key is required for writing")
