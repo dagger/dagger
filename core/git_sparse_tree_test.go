@@ -860,3 +860,100 @@ func TestGitSparseTreeFilesHaveTheirObjectTimes(t *testing.T) {
 		require.Equal(t, gitCheckoutTime.Unix(), info.ModTime().Unix(), list)
 	}
 }
+
+// The lock a Git workspace holds is identified by the lists of its sparse tree
+// as the engine finds it in the full tree: the file at the canonical path, else
+// the one at the legacy path, else none. A file is identified as any read of it
+// is, so the same lock at two commits is one identity and an edit to it is
+// another; a lock the lists cannot tell is not identified.
+func TestGitSparseLockIdentity(t *testing.T) {
+	t.Parallel()
+	const reg, exe, link = gitModeFile, gitModeExecutable, gitModeSymlink
+	tree := func(entries ...gitSparseTestEntry) *gitSparseManifest {
+		return gitSparseTestManifest(append([]gitSparseTestEntry{
+			{reg, "m0", "main.go"},
+			{reg, "x0", "app/x.go"},
+		}, entries...)...)
+	}
+	identity := func(t *testing.T, m *gitSparseManifest, lock string) string {
+		t.Helper()
+		id, ok := m.lockIdentity(lock)
+		require.True(t, ok, "the lists tell the lock at %q", lock)
+		return id
+	}
+	undecided := func(t *testing.T, m *gitSparseManifest, lock string) {
+		t.Helper()
+		id, ok := m.lockIdentity(lock)
+		require.False(t, ok, "identity %q", id)
+	}
+
+	t.Run("no lock", func(t *testing.T) {
+		t.Parallel()
+		// a workspace that holds none has the same identity whatever else it
+		// holds, whether or not it has the directory a legacy lock sits in
+		require.Equal(t, workspaceLockNone, identity(t, tree(), "dagger.lock"))
+		require.Equal(t, workspaceLockNone, identity(t, tree(gitSparseTestEntry{reg, "c0", "docs/readme"}), "dagger.lock"))
+		require.Equal(t, workspaceLockNone, identity(t, tree(gitSparseTestEntry{reg, "c0", ".dagger/config"}), "dagger.lock"))
+		require.Equal(t, workspaceLockNone, identity(t, tree(), "app/dagger.lock"), "a lock in a directory of the tree")
+		require.Equal(t, workspaceLockNone, identity(t, tree(), "nowhere/dagger.lock"), "a lock in a directory the tree does not have")
+		// a lock elsewhere is none for the workspace that looks at its own path
+		require.Equal(t, workspaceLockNone, identity(t, tree(gitSparseTestEntry{reg, "l0", "app/dagger.lock"}), "dagger.lock"))
+	})
+
+	t.Run("a lock that is a file", func(t *testing.T) {
+		t.Parallel()
+		lock := gitSparseTestEntry{reg, "l0", "dagger.lock"}
+		base := identity(t, tree(lock), "dagger.lock")
+		require.NotEqual(t, workspaceLockNone, base)
+		require.Equal(t, base, identity(t, tree(lock, gitSparseTestEntry{reg, "m1", "main.go"}, gitSparseTestEntry{reg, "n0", "app/new.go"}), "dagger.lock"), "what else a commit holds is not the lock")
+		require.Equal(t, base, identity(t, tree(lock, gitSparseTestEntry{reg, "g0", "other/.gitattributes"}), "dagger.lock"), "attributes of another directory do not apply")
+		require.NotEqual(t, base, identity(t, tree(gitSparseTestEntry{reg, "l1", "dagger.lock"}), "dagger.lock"), "an edited lock")
+		require.NotEqual(t, base, identity(t, tree(gitSparseTestEntry{exe, "l0", "dagger.lock"}), "dagger.lock"), "a lock of another mode")
+		require.NotEqual(t, base, identity(t, tree(lock, gitSparseTestEntry{reg, "g0", ".gitattributes"}), "dagger.lock"), "attributes that apply to it")
+
+		nested := gitSparseTestEntry{reg, "l0", "app/dagger.lock"}
+		inApp := identity(t, tree(nested), "app/dagger.lock")
+		require.NotEqual(t, workspaceLockNone, inApp)
+		require.NotEqual(t, base, inApp, "the same file at another path is another read")
+		require.NotEqual(t, inApp, identity(t, tree(gitSparseTestEntry{reg, "l1", "app/dagger.lock"}), "app/dagger.lock"))
+	})
+
+	t.Run("the legacy lock", func(t *testing.T) {
+		t.Parallel()
+		legacy := gitSparseTestEntry{reg, "l0", ".dagger/lock"}
+		only := identity(t, tree(legacy), "dagger.lock")
+		require.NotEqual(t, workspaceLockNone, only, "the engine reads the legacy file where there is no canonical one")
+		require.NotEqual(t, only, identity(t, tree(gitSparseTestEntry{reg, "l1", ".dagger/lock"}), "dagger.lock"))
+
+		// the canonical file is the one that is read, whatever the legacy one holds
+		both := identity(t, tree(gitSparseTestEntry{reg, "c0", "dagger.lock"}, legacy), "dagger.lock")
+		require.Equal(t, both, identity(t, tree(gitSparseTestEntry{reg, "c0", "dagger.lock"}, gitSparseTestEntry{reg, "l1", ".dagger/lock"}), "dagger.lock"))
+		require.Equal(t, both, identity(t, tree(gitSparseTestEntry{reg, "c0", "dagger.lock"}), "dagger.lock"))
+		require.NotEqual(t, both, only)
+
+		appLegacy := identity(t, tree(gitSparseTestEntry{reg, "l0", "app/.dagger/lock"}), "app/dagger.lock")
+		require.NotEqual(t, workspaceLockNone, appLegacy)
+	})
+
+	t.Run("a lock the lists cannot tell", func(t *testing.T) {
+		t.Parallel()
+		// a symlink or a directory where the lock is, or on the way to it
+		undecided(t, tree(gitSparseTestEntry{link, "s0", "dagger.lock"}), "dagger.lock")
+		undecided(t, tree(gitSparseTestEntry{reg, "d0", "dagger.lock/inside"}), "dagger.lock")
+		undecided(t, tree(gitSparseTestEntry{link, "s0", ".dagger"}), "dagger.lock")
+		undecided(t, tree(gitSparseTestEntry{reg, "d0", ".dagger"}), "dagger.lock")
+		undecided(t, tree(gitSparseTestEntry{link, "s0", "linked"}), "linked/dagger.lock")
+		undecided(t, tree(gitSparseTestEntry{link, "s0", "dagger.lock"}, gitSparseTestEntry{reg, "l0", ".dagger/lock"}), "dagger.lock")
+		// a legacy lock that is a symlink is no file the engine reads, and its
+		// canonical path is absent
+		undecided(t, tree(gitSparseTestEntry{link, "s0", ".dagger/lock"}), "dagger.lock")
+
+		// a tree whose lists do not say what it holds
+		noObjects := tree()
+		noObjects.objects = nil
+		undecided(t, noObjects, "dagger.lock")
+		submodules := tree(gitSparseTestEntry{reg, "l0", "dagger.lock"})
+		submodules.submodules = true
+		undecided(t, submodules, "dagger.lock")
+	})
+}

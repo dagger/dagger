@@ -3793,11 +3793,12 @@ func isSameModuleReference(a *core.ModuleSource, b *core.ModuleSource) bool {
 	return a.Pin() == b.Pin()
 }
 func (srv *Server) CurrentWorkspaceLock(ctx context.Context, requireWritable bool) (*workspace.Lock, bool, error) {
-	dagql.MarkAmbientRevision(ctx)
 	client, err := srv.executableClientFromContext(ctx)
 	if err != nil {
+		dagql.MarkAmbientRevision(ctx)
 		return nil, false, err
 	}
+	markWorkspaceLockRead(ctx, client.workspace)
 	if !requireWritable {
 		lock, ok, err := client.daggerSession.remoteWorkspaceLock(ctx, client.workspace)
 		if err != nil || ok {
@@ -3832,6 +3833,25 @@ func (srv *Server) CurrentWorkspaceLock(ctx context.Context, requireWritable boo
 		return nil, false, err
 	}
 	return cloned, true, nil
+}
+
+// markWorkspaceLockRead notes what a read of the lock of ws is. The mark is the
+// same whether the lock is asked for with a writable binding or not, because
+// both look at the same workspace and the binding only changes which lock
+// they return.
+//
+//   - A workspace of a host has its lock in a file on the client's disk, which
+//     changes between calls whatever the commit is, and which no plan made
+//     again at another commit can check.
+//   - Any other workspace is identified by its content, and so is its lock: the
+//     one committed with a remote Git workspace, or none. A plan checks it with
+//     a step of its own (dagql.ReadStepWorkspaceLock).
+func markWorkspaceLockRead(ctx context.Context, ws *core.Workspace) {
+	if ws != nil && ws.HostPath() != "" {
+		dagql.MarkUncheckableRead(ctx)
+		return
+	}
+	dagql.MarkWorkspaceLockRead(ctx)
 }
 
 func (srv *Server) SetCurrentWorkspaceLookup(

@@ -66,6 +66,12 @@ const (
 	// ReadStepCall selects a field of its receiver, with the arguments the
 	// caller wrote, and returns the result.
 	ReadStepCall ReadStepKind = iota + 1
+	// ReadStepWorkspaceLock reads which workspace lock applies to the client the
+	// function runs in at the commit (ReadPlanCall.WorkspaceLockIdentity). It
+	// has no receiver, field or arguments, and is always a frontier step: the
+	// lock a function's lookups were pinned by is what it read of the commit,
+	// and a call at another commit that reads the same lock reads the same.
+	ReadStepWorkspaceLock
 )
 
 // ReadStepRefKind is what a ReadStepRef names.
@@ -132,6 +138,10 @@ type ReadPlan struct {
 	// estimated size in memory.
 	frontier int
 	bytes    int64
+	// lock is whether the plan has a step that reads the workspace lock
+	// (ReadStepWorkspaceLock), which covers the reads of the lock that the
+	// steps made again at another commit make.
+	lock bool
 }
 
 // NewReadPlan makes the plan of steps. refDigest gives the digest a literal
@@ -152,6 +162,12 @@ func NewReadPlan(steps []ReadStep, refDigest func(*ResultCallRef) (digest.Digest
 		if step.Frontier {
 			plan.frontier++
 		}
+		if step.Kind == ReadStepWorkspaceLock {
+			if plan.lock {
+				return fail(fmt.Errorf("read plan step %d: the plan reads the workspace lock twice", i))
+			}
+			plan.lock = true
+		}
 		plan.Steps[i].Args = slices.Clone(step.Args)
 		var err error
 		h, err = hashReadStep(h.WithDelim(), step, i, true, refDigest, &plan.bytes)
@@ -170,7 +186,16 @@ func NewReadPlan(steps []ReadStep, refDigest func(*ResultCallRef) (digest.Digest
 // reference is one, so that the digest does not depend on the place of the
 // steps in the plan.
 func hashReadStep(h *hashutil.Hasher, step ReadStep, i int, indexed bool, refDigest func(*ResultCallRef) (digest.Digest, error), bytes *int64) (*hashutil.Hasher, error) {
-	if step.Kind != ReadStepCall {
+	switch step.Kind {
+	case ReadStepCall:
+	case ReadStepWorkspaceLock:
+		// It takes nothing and names no field: what it returns is the answer.
+		if !step.Frontier || step.Field != "" || len(step.Args) != 0 || step.Receiver != (ReadStepRef{}) {
+			return h, errors.New("a step that reads the workspace lock is a frontier step with no receiver, field or arguments")
+		}
+		*bytes += cacheMetadataReadStepEstimatedBytes
+		return h.WithByte(byte(step.Kind)).WithByte(1), nil
+	default:
 		return h, fmt.Errorf("unknown kind %d", step.Kind)
 	}
 	*bytes += cacheMetadataReadStepEstimatedBytes + int64(len(step.Field)+len(step.View))

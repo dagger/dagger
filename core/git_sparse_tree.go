@@ -16,6 +16,7 @@ import (
 
 	ctdleases "github.com/containerd/containerd/v2/core/leases"
 	"github.com/containerd/containerd/v2/core/mount"
+	workspacepkg "github.com/dagger/dagger/core/workspace"
 	"github.com/dagger/dagger/dagql"
 	"github.com/dagger/dagger/engine"
 	"github.com/dagger/dagger/engine/slog"
@@ -1029,6 +1030,66 @@ func (t *GitSparseTree) ViewDigest(ctx context.Context, dir string) (digest.Dige
 		return "", false
 	}
 	return m.viewDigest(dir)
+}
+
+// workspaceLockNone is the identity of a workspace that has no lock to read. An
+// identity is a digest, as the answer of any read is.
+var workspaceLockNone = hashutil.HashStrings("workspace-lock", "none").String()
+
+// LockIdentity identifies the lock file the tree holds for a workspace whose
+// canonical lock path is lockPath, as the engine looks for it
+// (readWorkspaceLockFromTree): the canonical path, then its legacy path, and
+// none if neither holds a file. A lock that is a file is identified as any
+// read of it is (FileDigest): by its path, its mode, its object ID and the
+// attribute files that apply to it, so the same lock at two commits has one
+// identity and an edited lock has another. It is false where the lists can't
+// tell: a lock at a path that is a symlink or a directory, whose content or
+// absence only the full tree gives, or where the tree's lists aren't held (see
+// heldManifest).
+func (t *GitSparseTree) LockIdentity(ctx context.Context, lockPath string) (string, bool) {
+	m, ok := t.heldManifest(ctx)
+	if !ok {
+		return "", false
+	}
+	return m.lockIdentity(lockPath)
+}
+
+func (m *gitSparseManifest) lockIdentity(lockPath string) (string, bool) {
+	if !m.identifiable() {
+		return "", false
+	}
+	canonical := filepath.ToSlash(lockPath)
+	for _, candidate := range []string{canonical, filepath.ToSlash(workspacepkg.LegacyLockFilePathForCanonical(canonical))} {
+		p := strings.TrimPrefix(path.Clean("/"+candidate), "/")
+		if dgst, ok := m.fileDigest(p); ok {
+			return dgst.String(), true
+		}
+		// Not a regular file the lists can read: the lock is absent only where
+		// nothing is at the path. Anything else, as a symlink or a directory,
+		// is the full tree's to say.
+		if !m.nothingAt(p) {
+			return "", false
+		}
+	}
+	return workspaceLockNone, true
+}
+
+// nothingAt is whether the full checkout holds nothing at p, which the lists
+// say where p is not listed, is no directory of the tree, and none of its
+// parents that the tree has no directory for is listed. A parent that is
+// listed is a file or a symlink, whose target the lists do not hold; a parent
+// that is not listed does not exist, because the lists hold every path that
+// no symlink leads through.
+func (m *gitSparseManifest) nothingAt(p string) bool {
+	if _, listed := m.objects.byPath[p]; listed || m.tree.IsDir(p) {
+		return false
+	}
+	for dir := path.Dir(p); !m.tree.IsDir(dir); dir = path.Dir(dir) {
+		if _, listed := m.objects.byPath[dir]; listed {
+			return false
+		}
+	}
+	return true
 }
 
 // heldManifest is the tree's manifest and objects list, where this engine
