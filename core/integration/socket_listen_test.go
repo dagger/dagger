@@ -161,8 +161,15 @@ func (ServiceSuite) TestSocketListenAcrossModuleCalls(ctx context.Context, t *te
 }
 
 func (ServiceSuite) TestSocketServer(ctx context.Context, t *testctx.T) {
-	out, err := socketTestModule(ctx, t, "server.dang").
-		WithExec([]string{"dagger", "api", "with-session", "./tiny/dispatch", "client"}).Stdout(ctx)
-	require.NoError(t, err)
-	require.Equal(t, "web1web2web3", strings.TrimSpace(out))
+	for _, tc := range []struct{ first, want string }{
+		{"service", "web1web2"},
+		{"direct", "web1web2web3"},
+	} {
+		t.Run(tc.first, func(ctx context.Context, t *testctx.T) {
+			out, err := socketTestModule(ctx, t, "server.dang").
+				WithExec([]string{"dagger", "api", "with-session", "./tiny/dispatch", "client", tc.first}).Stdout(ctx)
+			require.NoError(t, err)
+			require.Equal(t, tc.want, strings.TrimSpace(out))
+		})
+	}
 }

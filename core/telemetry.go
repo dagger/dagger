@@ -275,7 +275,7 @@ func aroundFuncTelemetry(
 // Preserve the error for the caller and cache: the call was canceled, so
 // it did not produce a result. Unexpected cancellation still fails the span.
 func EndCallSpan(ctx context.Context, span trace.Span, err *error) {
-	if err != nil && *err != nil && (errors.Is(*err, errSocketServerStopped) || errors.Is(context.Cause(ctx), errSocketServerStopped)) {
+	if err != nil && *err != nil && isSocketServerStop(ctx, *err) {
 		span.SetAttributes(attribute.Bool(telemetry.CanceledAttr, true))
 		span.End()
 		return

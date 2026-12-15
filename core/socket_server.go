@@ -94,6 +94,11 @@ func (s moduleSocketServer) Start(ctx context.Context, running *RunningService, 
 var errSocketServerStopped = errors.New("socket server stopped")
 var errSocketListenerLost = errors.New("socket server lost its listener registration")
 
+// The runtime can return the stop cause itself or wrap it in a transport error.
+func isSocketServerStop(ctx context.Context, err error) bool {
+	return errors.Is(err, errSocketServerStopped) || errors.Is(context.Cause(ctx), errSocketServerStopped)
+}
+
 // Each start passes a fresh listener ID, so a previous invocation cannot
 // satisfy this call. The registration stream signals readiness.
 func runSocketServer(ctx context.Context, running *RunningService, owner string, serve func(context.Context, *sockets.Binding) error) error {

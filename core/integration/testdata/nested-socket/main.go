@@ -24,7 +24,7 @@ func main() {
 	target := core.NewSocketListener()
 	if len(os.Args) > 1 {
 		if os.Args[1] == "client" {
-			if err := client(ctx); err != nil {
+			if err := client(ctx, len(os.Args) > 2 && os.Args[2] == "direct"); err != nil {
 				log.Fatal(err)
 			}
 			return
@@ -101,7 +101,7 @@ func main() {
 	}
 }
 
-func client(ctx context.Context) error {
+func client(ctx context.Context, direct bool) error {
 	c, err := dagger.Default(ctx)
 	if err != nil {
 		return err
@@ -118,28 +118,30 @@ func client(ctx context.Context) error {
 	}
 	q := core.NewQuery(c)
 	sock := core.Loaded[*core.Socket](q, result.Tiny.Web.AsSocket.ID)
-	// A direct dial starts Serve. Keep this connection open while the
-	// container binds the same server and opens two more connections.
-	conn, err := socket.Dial(ctx, sock)
-	if err != nil {
-		return err
-	}
-	defer conn.Close()
-	if deadline, ok := ctx.Deadline(); ok {
-		if err := conn.SetDeadline(deadline); err != nil {
+	if direct {
+		// A direct dial starts Serve. Keep this connection open while the
+		// container binds the same server and opens two more connections.
+		conn, err := socket.Dial(ctx, sock)
+		if err != nil {
 			return err
 		}
-	}
-	if _, err := io.WriteString(conn, "GET / HTTP/1.1\r\nHost: app\r\n\r\n"); err != nil {
-		return err
-	}
-	resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
-	if _, err := io.Copy(os.Stdout, resp.Body); err != nil {
-		return err
+		defer conn.Close()
+		if deadline, ok := ctx.Deadline(); ok {
+			if err := conn.SetDeadline(deadline); err != nil {
+				return err
+			}
+		}
+		if _, err := io.WriteString(conn, "GET / HTTP/1.1\r\nHost: app\r\n\r\n"); err != nil {
+			return err
+		}
+		resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+		if err != nil {
+			return err
+		}
+		defer resp.Body.Close()
+		if _, err := io.Copy(os.Stdout, resp.Body); err != nil {
+			return err
+		}
 	}
 	app := q.Service().WithEndpoint("web", sock.AsServiceEndpoint().WithTCPPort(8000))
 	out, err := q.Container().From("alpine").WithServiceBinding("app", app).
