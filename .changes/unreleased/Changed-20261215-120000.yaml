@@ -1,0 +1,6 @@
+kind: Changed
+body: 'Workspace migration now carries the `default` of a `dagger.json` customization of a function argument over to a `[[modules.<name>.schema-overlay]]` entry in `dagger.toml`, so the function keeps its default. Before, the migration listed it in `.dagger/migration-report.md` for a manual check. The sections of that report are no longer numbered.'
+time: 2026-12-15T12:00:00Z
+custom:
+  Author: eunomie
+  PR: "15523"
