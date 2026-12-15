@@ -1,5 +1,8 @@
 # SDK Contribution Guide
 
+> **Note**
+> Parts of this guide are out of date. See [AGENTS.md](./AGENTS.md) for which SDK code is developed in `sdk/` and which in `github.com/dagger/<lang>-sdk`.
+
 This document serves as a guide for creating a new Dagger SDK, but also to help maintain consistency between existing ones.
 
 > **Warning**
