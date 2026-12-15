@@ -161,6 +161,14 @@ type ReadPlanCall struct {
 	// that is made again, so that what a plan's steps change is not what the
 	// next plan starts from.
 	Context func(context.Context) context.Context
+	// WorkspaceLockIdentity, when set, says which workspace lock applies to the
+	// client the function runs in at its commit, as a string that is the same
+	// for two commits that read the same lock: the answer of the step that
+	// reads it (ReadStepWorkspaceLock). It is asked of the call that read the
+	// lock as the function runs, and of a plan made again at another commit,
+	// and fails where no plan can tell the lock apart, as a host's file. A call
+	// with none leaves no record when it reads the lock.
+	WorkspaceLockIdentity func(context.Context) (string, error)
 }
 
 // ReadPlanInput is one of a call's inputs that does not carry the commit. A
@@ -251,6 +259,11 @@ const (
 	// readMarkUncheckable is set by a read of what no plan can check
 	// (MarkUncheckableRead). No declaration of a field covers it.
 	readMarkUncheckable
+	// readMarkWorkspaceLock is set by a read of the workspace lock that applies
+	// to the client the function runs in (MarkWorkspaceLockRead). A plan checks
+	// it by a step of its own (ReadStepWorkspaceLock), which a declaration of
+	// a field does not cover either, so a call that carries it keeps the step.
+	readMarkWorkspaceLock
 )
 
 // The bits of sharedResult.atomicBits. A read mark is the bit that its
@@ -318,6 +331,18 @@ func MarkAmbientRevision(ctx context.Context) {
 // resolve to a value that is no commit.
 func MarkUncheckableRead(ctx context.Context) {
 	readStateFrom(ctx).marks.add(readMarkUncheckable)
+}
+
+// MarkWorkspaceLockRead notes that the work under ctx read the lock of the
+// workspace its client is served, as the lookups that the lock pins do (a
+// container's tag, a Git ref, a vanity URL). The commit decides that lock where
+// the workspace is a Git ref's, and the plan of the function that makes the
+// call has a step that reads it again at another commit
+// (ReadStepWorkspaceLock, ReadPlanCall.WorkspaceLockIdentity), so the function
+// can have a record. A lock that is a file of a host is no lock a plan can
+// check: its reader marks it (MarkUncheckableRead).
+func MarkWorkspaceLockRead(ctx context.Context) {
+	readStateFrom(ctx).marks.add(readMarkWorkspaceLock)
 }
 
 // NoteReadAnswer reports what the call of a ClientEffect field did, as the
@@ -1207,6 +1232,59 @@ func namesRecipe(req *CallRequest, res AnyResult) bool {
 	return false
 }
 
+// workspaceLockStepKey is the key of the step that reads the workspace lock,
+// which a plan has once, whichever calls read it.
+const workspaceLockStepKey = "ReadStepWorkspaceLock"
+
+// noteWorkspaceLock keeps the step that reads the workspace lock, with the
+// identity of the lock the function read, once for the function: a call that
+// reads it again finds the step. The function has no record where the hook
+// gives no way to tell the lock (ReadPlanCall.WorkspaceLockIdentity), or fails
+// to tell it.
+func (rc *ReadCollector) noteWorkspaceLock(ctx context.Context, call string) {
+	rc.mu.Lock()
+	done := rc.closed || rc.pinned != ""
+	_, seen := rc.keys[workspaceLockStepKey]
+	identity := rc.call.WorkspaceLockIdentity
+	rc.mu.Unlock()
+	if done || seen {
+		return
+	}
+	if identity == nil {
+		rc.pin(ReadUnrecordedAmbientRevision, "a call read the workspace lock, and the function's hook gives no way to tell it", call)
+		return
+	}
+	answer, err := identity(ctx)
+	if err != nil || answer == "" {
+		rc.pin(ReadUnrecordedUncheckableRead, fmt.Sprintf("the workspace lock a call read cannot be told apart (%q): %v", answer, err), call)
+		return
+	}
+	step := ReadStep{Kind: ReadStepWorkspaceLock, Frontier: true}
+	var scratch int64
+	h, err := hashReadStep(hashutil.NewHasher().WithString("ReadStep"), step, maxCollectedSteps, false, nil, &scratch)
+	if err != nil {
+		h.Close()
+		rc.pin(ReadUnrecordedUnkeyableStep, fmt.Sprintf("the step that reads the workspace lock cannot be keyed: %v", err), call)
+		return
+	}
+	base := h.DigestAndClose()
+
+	rc.mu.Lock()
+	defer rc.mu.Unlock()
+	if rc.closed || rc.pinned != "" {
+		return
+	}
+	if _, seen := rc.keys[workspaceLockStepKey]; seen {
+		return
+	}
+	if len(rc.steps) >= maxCollectedSteps {
+		rc.pinLocked(ReadUnrecordedPlanTooLarge, ErrReadPlanTooLarge.Error(), call)
+		return
+	}
+	rc.keys[workspaceLockStepKey] = len(rc.steps)
+	rc.steps = append(rc.steps, recordedReadStep{step: step, base: base, answer: answer})
+}
+
 // recordRead is what the collector keeps of a call made directly under it,
 // when it returns res, or callErr (the exit of GetOrInitCall). With pinOnly the
 // call is made by a resolver that is not cached, and is no step: it is only
@@ -1279,6 +1357,15 @@ func (c *Cache) recordRead(ctx context.Context, rc *ReadCollector, req *CallRequ
 	}
 	if direct && meta.readsCovered() && (static || !meta.StaticImplementationField) {
 		marks &^= readMarkAmbientRevision
+	}
+	// What a call read of the workspace lock is the plan's step, which no other
+	// pin outranks: it is kept whatever else the call is, unless the call or
+	// another read ends the function's chance of a record.
+	if marks&readMarkWorkspaceLock != 0 {
+		marks &^= readMarkWorkspaceLock
+		if !meta.PinCaller && marks&(readMarkUncheckable|readMarkAmbientRevision) == 0 {
+			rc.noteWorkspaceLock(ctx, readCallName(req))
+		}
 	}
 
 	reason, code := "", ""

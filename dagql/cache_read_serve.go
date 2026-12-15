@@ -200,8 +200,28 @@ func (c *Cache) replayReadPlan(ctx context.Context, sessionID string, rc *ReadCo
 		marks := &readMarks{}
 		stepCtx := withReadState(ctx, readState{marks: marks, replaying: true})
 		*stepsChecked++
+		if step.Kind == ReadStepWorkspaceLock {
+			// The lock the client is served at this commit is the answer, which
+			// the plan compares as it does the answer of any read.
+			answer, err := c.replayWorkspaceLock(stepCtx, rc.call)
+			if err != nil {
+				slog.Debug("a read plan is not made again", "field", rc.field, "step", i, "err", err)
+				return nil, nil, false
+			}
+			answers = append(answers, answer)
+			if !c.readPrefixHeld(ctx, rc.base, plan, rc.nonRev, answers) {
+				return nil, nil, false
+			}
+			continue
+		}
 		res, resultTainted, noted, err := c.replayReadStep(stepCtx, sessionID, rc.call, step, results, step.takesTainted(tainted))
-		if err == nil && marks.load() != 0 {
+		// What a step reads of the workspace lock is what the plan's step that
+		// reads it compares, so a plan that has one takes no mark for it.
+		read := marks.load()
+		if plan.lock {
+			read &^= readMarkWorkspaceLock
+		}
+		if err == nil && read != 0 {
 			err = errors.New("the step read the commit from outside its inputs")
 		}
 		if err != nil {
@@ -228,6 +248,23 @@ func (c *Cache) replayReadPlan(ctx context.Context, sessionID string, rc *ReadCo
 		}
 	}
 	return answers, results, true
+}
+
+// replayWorkspaceLock is the answer of the step that reads the workspace lock
+// at the commit of the call: which lock applies to the client the function
+// runs in, as the hook tells it.
+func (c *Cache) replayWorkspaceLock(ctx context.Context, call *ReadPlanCall) (string, error) {
+	if call.WorkspaceLockIdentity == nil {
+		return "", errors.New("the call has no way to tell the workspace lock")
+	}
+	answer, err := call.WorkspaceLockIdentity(ctx)
+	switch {
+	case err != nil:
+		return "", fmt.Errorf("the workspace lock cannot be told apart: %w", err)
+	case answer == "":
+		return "", errors.New("the workspace lock has no identity")
+	}
+	return answer, nil
 }
 
 // replayReadStep makes a step again: the call of its field on its receiver,
