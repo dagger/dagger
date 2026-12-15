@@ -617,6 +617,51 @@ func (m *Probe) ChangesOfGenerator(ctx context.Context) (string, error) {
 	return rand.Text() + ":" + strconv.FormatBool(empty), nil
 }
 
+// SyncRun runs a process in a container from the image, which is given by
+// digest, and waits for it. Its result changes whenever its body runs.
+func (m *Probe) SyncRun(ctx context.Context, image string) (string, error) {
+	if _, err := dag.Container().From(image).WithExec([]string{"true"}).Sync(ctx); err != nil {
+		return "", err
+	}
+	return rand.Text() + ":", nil
+}
+
+// CatchesFailedRun waits for a process that fails, which no commit decides, and
+// goes on. Its result changes whenever its body runs.
+func (m *Probe) CatchesFailedRun(ctx context.Context, image string) (string, error) {
+	_, err := dag.Container().From(image).WithExec([]string{"false"}).Sync(ctx)
+	return rand.Text() + ":" + strconv.FormatBool(err != nil), nil
+}
+
+// SyncNotes is a check written as a function: it copies a directory of the
+// workspace it is given into a container, runs a process that reads it, waits
+// for the process and returns what it printed. Its result changes whenever its
+// body runs.
+func (m *Probe) SyncNotes(ctx context.Context, ws *dagger.Workspace, image string) (string, error) {
+	ctr := dag.Container().From(image).
+		WithDirectory("/notes", ws.Directory("notes")).
+		WithExec([]string{"cat", "/notes/unrelated.md"})
+	if _, err := ctr.Sync(ctx); err != nil {
+		return "", err
+	}
+	out, err := ctr.Stdout(ctx)
+	if err != nil {
+		return "", err
+	}
+	return rand.Text() + ":" + strings.TrimSpace(out), nil
+}
+
+// Built returns a container that holds a directory of the workspace it is
+// given, with a process that prints it after a value that changes whenever its
+// body runs. It runs nothing: the process runs where its caller asks for the
+// output.
+func (m *Probe) Built(ws *dagger.Workspace, image string) *dagger.Container {
+	return dag.Container().From(image).
+		WithDirectory("/notes", ws.Directory("notes")).
+		WithEnvVariable("NONCE", rand.Text()).
+		WithExec([]string{"sh", "-c", "echo $NONCE:$(cat /notes/unrelated.md)"})
+}
+
 // RootNote reads a file through the root of the workspace its module is loaded
 // from, without a filter, which is the whole tree.
 func (m *Probe) RootNote(ctx context.Context) (string, error) {
