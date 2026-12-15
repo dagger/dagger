@@ -124,10 +124,9 @@ func (class capturedClass) digests(c *Cache) []string {
 	return digests[:min(len(digests), maxReadClassDigests)]
 }
 
-// captureOwnReadsLocked copies the terms of the calls that made the entry id.
-// Requires egraphMu, for reading or writing.
-func (c *Cache) captureOwnReadsLocked(id sharedResultID, nowUnix int64) []capturedRead {
-	var reads []capturedRead
+// captureReadTermLocked copies a term. Requires egraphMu, for reading or
+// writing.
+func (c *Cache) captureReadTermLocked(term *ReadTerm, nowUnix int64) capturedRead {
 	classes := func(roots []eqClassID) []capturedClass {
 		out := make([]capturedClass, len(roots))
 		for i, root := range roots {
@@ -135,18 +134,25 @@ func (c *Cache) captureOwnReadsLocked(id sharedResultID, nowUnix int64) []captur
 		}
 		return out
 	}
+	return capturedRead{
+		base:    term.baseSelfDigest,
+		plan:    term.slot.plan,
+		ret:     term.rebuild,
+		nonRev:  classes(term.inputEqIDs[:term.nonRev]),
+		answers: classes(term.inputEqIDs[term.nonRev:]),
+	}
+}
+
+// captureOwnReadsLocked copies the terms of the calls that made the entry id.
+// Requires egraphMu, for reading or writing.
+func (c *Cache) captureOwnReadsLocked(id sharedResultID, nowUnix int64) []capturedRead {
+	var reads []capturedRead
 	for termID := range c.reads.termsByResult.All(id) {
 		term := c.reads.terms[termID]
 		if term == nil || !term.ownCall {
 			continue
 		}
-		reads = append(reads, capturedRead{
-			base:    term.baseSelfDigest,
-			plan:    term.slot.plan,
-			ret:     term.rebuild,
-			nonRev:  classes(term.inputEqIDs[:term.nonRev]),
-			answers: classes(term.inputEqIDs[term.nonRev:]),
-		})
+		reads = append(reads, c.captureReadTermLocked(term, nowUnix))
 	}
 	return reads
 }
@@ -235,6 +241,11 @@ type decodedRead struct {
 	kept *preparedKeptRead
 }
 
+// sent is the record as it was sent.
+func (d *decodedRead) sent() TransferredRead {
+	return TransferredRead{Base: d.base, Plan: d.plan.Digest, Steps: d.steps, Return: d.retRaw, NonRev: d.nonRev, Answers: d.answers}
+}
+
 // decodeTransferredRead makes the plan and the return of a record again, as a
 // restart does of a saved one (decodeReadPlanJSON, decodeReadReturn), and
 // checks its classes. plans holds the plans a merge has made already, by their
@@ -262,19 +273,28 @@ func (c *Cache) decodeTransferredRead(read TransferredRead, plans map[digest.Dig
 	if len(read.Answers) != plan.frontier {
 		return nil, fmt.Errorf("it has %d answers for a plan of %d frontier steps", len(read.Answers), plan.frontier)
 	}
+	if err := checkReadClasses(read); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// checkReadClasses checks that each class of a record has the digests of one
+// class, as many as a class travels by.
+func checkReadClasses(read TransferredRead) error {
 	for _, class := range slices.Concat(read.NonRev, read.Answers) {
 		if len(class) == 0 || len(class) > maxReadClassDigests {
-			return nil, fmt.Errorf("a class has %d digests", len(class))
+			return fmt.Errorf("a class has %d digests", len(class))
 		}
 		for _, dig := range class {
 			// An algorithm:encoded form, which go-digest doesn't validate
 			// of the xxh3 digests a recipe has.
 			if algorithm, encoded, ok := strings.Cut(dig, ":"); !ok || algorithm == "" || encoded == "" {
-				return nil, fmt.Errorf("a class has %q, which is not a digest", dig)
+				return fmt.Errorf("a class has %q, which is not a digest", dig)
 			}
 		}
 	}
-	return out, nil
+	return nil
 }
 
 // prepareMergedReads makes the records of a bundle's values and of its
@@ -306,7 +326,7 @@ func (c *Cache) prepareMergedReads(bundle ValueBundle, calls []mergedCall) map[u
 		for _, read := range value.Reads {
 			decoded, err := c.decodeTransferredRead(read, plans)
 			if err == nil && c.blobBacked {
-				decoded.kept, err = prepareKeptRead(decoded, packed)
+				decoded.kept, err = prepareKeptRead(decoded.sent(), packed)
 			}
 			if err != nil {
 				refuse(err)

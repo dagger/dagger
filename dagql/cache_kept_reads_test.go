@@ -89,7 +89,7 @@ func keptReadsTestPrepared(t *testing.T, c *Cache, read TransferredRead) *prepar
 	t.Helper()
 	decoded, err := c.decodeTransferredRead(read, map[digest.Digest]*ReadPlan{})
 	require.NoError(t, err)
-	prepared, err := prepareKeptRead(decoded, map[digest.Digest][]byte{})
+	prepared, err := prepareKeptRead(decoded.sent(), map[digest.Digest][]byte{})
 	require.NoError(t, err)
 	return prepared
 }

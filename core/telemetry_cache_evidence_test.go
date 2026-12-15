@@ -432,6 +432,69 @@ func TestRecordCacheEvidenceMappingReadUnrecorded(t *testing.T) {
 	}
 }
 
+// A call of a module function that returned the entry of another call carries
+// the record of what the function read as dagger.io/dag.call.reads, for the
+// remote cache to keep with the call. A record too large to carry is left out,
+// and the span says how large it was, as a decimal string like the other
+// cache facts. A call with none says neither.
+func TestRecordCacheEvidenceMappingCallReads(t *testing.T) {
+	t.Parallel()
+	selfDig := digest.FromString("evidence-call-reads-self")
+	for _, tc := range []struct {
+		name    string
+		reads   string
+		omitted int
+		want    map[string]string
+		wantCap map[string]string
+	}{
+		{
+			name:  "a record",
+			reads: "cmVjb3Jk",
+			want:  map[string]string{telemetryattrs.CallReadsAttr: "cmVjb3Jk"},
+		},
+		{
+			name:    "a record too large",
+			omitted: 20000,
+			wantCap: map[string]string{telemetryattrs.CacheReadOmittedBytesAttr: "20000"},
+		},
+		{name: "none"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			sr, span := evidenceTestRecordingSpan(t)
+			span.SetAttributes(appendCacheEvidenceAttrs(context.Background(), nil, &dagql.CacheDecision{
+				Outcome:               dagql.CacheOutcomeExecuted,
+				CallReads:             tc.reads,
+				CallReadsOmittedBytes: tc.omitted,
+				MissUnknownInputIndex: -1,
+				SelfDigest:            selfDig,
+				PairingDigest:         selfDig,
+			}, nil)...)
+			attrs := evidenceTestEndedAttrs(t, sr, span)
+
+			got := map[string]string{}
+			for _, kv := range attrs {
+				if string(kv.Key) == telemetryattrs.CallReadsAttr {
+					assert.Equal(t, attribute.STRING, kv.Value.Type())
+					got[string(kv.Key)] = kv.Value.AsString()
+				}
+			}
+			want := map[string]string{}
+			maps.Copy(want, tc.want)
+			assert.DeepEqual(t, got, want)
+			// The cache facts are strings (evidenceTestCacheAttrs).
+			cacheAttrs := evidenceTestCacheAttrs(t, attrs)
+			for key, value := range tc.wantCap {
+				assert.Equal(t, cacheAttrs[key], value)
+			}
+			if tc.omitted == 0 {
+				_, has := cacheAttrs[telemetryattrs.CacheReadOmittedBytesAttr]
+				assert.Assert(t, !has)
+			}
+		})
+	}
+}
+
 // A serve-time miss stamps its reason on the executed call. The remote fact of
 // the hit it gave up rides along only as chosen_remote, never as a hit fact. A
 // call that joined after one stamps neither.

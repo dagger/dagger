@@ -438,6 +438,20 @@ func newServeWorld(t *testing.T) *serveWorld {
 			req.CacheReported = w.evidence != nil
 			return nil
 		})),
+		// a function that reports what the cache decided for its call, and
+		// returns the entry of another call: the directory it reads
+		module("fnForeign", NodeFuncWithDynamicInputs("fnForeign", func(ctx context.Context, self ObjectResult[*cacheTestObject], _ tagged) (ObjectResult[*cacheTestObject], error) {
+			w.fns.Add(1)
+			res, err := self.Select(ctx, w.srv, Selector{Field: "dir", Args: []NamedInput{{Name: "path", Value: NewString("a")}}})
+			if err != nil {
+				return ObjectResult[*cacheTestObject]{}, err
+			}
+			return res.(ObjectResult[*cacheTestObject]), nil
+		}, func(_ context.Context, _ ObjectResult[*cacheTestObject], _ tagged, req *CallRequest) error {
+			req.CacheEvidence = w.evidence
+			req.CacheReported = w.evidence != nil
+			return nil
+		})),
 		// a directory of the commit: a value whose class is its content
 		NodeFunc("dir", func(ctx context.Context, self ObjectResult[*cacheTestObject], args pathed) (Result[*cacheTestObject], error) {
 			w.dirs.Add(1)

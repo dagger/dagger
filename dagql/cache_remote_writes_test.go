@@ -232,7 +232,7 @@ type preparedWrites struct {
 
 func (w preparedWrites) AttachRemoteHolding(ctx context.Context, key HolderKey, desc RemoteHolding) (RemoteChange, error) {
 	prepared := PrepareRemoteHolding(key, desc)
-	desc.Call, desc.Parts = "", nil
+	desc.Call, desc.Parts, desc.Reads = "", nil, ""
 	return w.AttachPreparedRemoteHolding(ctx, key, desc, prepared)
 }
 
