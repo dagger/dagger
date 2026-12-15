@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -12,6 +13,41 @@ import (
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 )
+
+func TestNestedMacAcquisitionRejectsDrainingVM(t *testing.T) {
+	pool := sharedMacPool{dir: t.TempDir(), key: strings.Repeat("a", 64), cua: &cuaMachines{}}
+	vm := sharedMacVM{Name: lumeSharedPrefix + strings.Repeat("b", 26), Ready: true, Draining: true}
+	require.NoError(t, pool.write(vm))
+	parent, err := pool.ref(vm.Name, "op-"+strings.Repeat("C", 26))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = parent.lock.Close() })
+
+	ctx := metadata.NewIncomingContext(t.Context(), metadata.Pairs(NestedMacAncestorHeader, "1"))
+	ctx, cancel := context.WithTimeout(ctx, time.Second)
+	defer cancel()
+	g, ref, err := pool.acquireWhenAvailable(ctx, &Provider{}, machine{Provider: "cua"}, "", nil)
+	require.Equal(t, codes.FailedPrecondition, status.Code(err))
+	require.ErrorContains(t, err, "shared VM is stopping")
+	require.Nil(t, g)
+	require.Nil(t, ref)
+}
+
+func TestMacAcquisitionRetriesDrainingVM(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	wantGuest := &guest{}
+	var attempts int
+	g, err := acquireMacWhenAvailable(ctx, func(context.Context) (*guest, error) {
+		attempts++
+		if attempts == 1 {
+			return nil, errSharedMacDraining
+		}
+		return wantGuest, nil
+	}, nil, nil)
+	require.NoError(t, err)
+	require.Same(t, wantGuest, g)
+	require.Equal(t, 2, attempts)
+}
 
 func TestMacCapacityRetryReportsOtherFailures(t *testing.T) {
 	dir := t.TempDir()

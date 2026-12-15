@@ -9,7 +9,9 @@ import (
 	dagtel "github.com/dagger/otel-go"
 	"github.com/gofrs/flock"
 	"go.opentelemetry.io/otel/trace"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
 )
 
 func reportsMacVMCountLimit(message string) bool {
@@ -60,6 +62,7 @@ func acquireMacWhenAvailable(
 	reclaim func(context.Context) bool,
 	occupied func(context.Context, *macCapacityError) bool,
 ) (*guest, error) {
+	nested := len(metadata.ValueFromIncomingContext(ctx, NestedMacAncestorHeader)) != 0
 	delay := time.Second
 	retriedSSHSetup := false
 	retriedNestedCapacity := false
@@ -80,6 +83,10 @@ func acquireMacWhenAvailable(
 			probe = nil
 		}
 		if errors.Is(err, errSharedMacDraining) {
+			// The parent command may still hold the draining VM.
+			if nested {
+				return nil, status.Error(codes.FailedPrecondition, "cannot start a nested Mac command while the shared VM is stopping")
+			}
 			if err := waitMacRetry(ctx, 100*time.Millisecond); err != nil {
 				return nil, err
 			}
@@ -96,7 +103,7 @@ func acquireMacWhenAvailable(
 			return g, err
 		}
 		// Reclaim an idle VM once. Waiting for capacity could block on the parent command.
-		if len(metadata.ValueFromIncomingContext(ctx, NestedMacAncestorHeader)) != 0 {
+		if nested {
 			if !retriedNestedCapacity && ctx.Err() == nil && reclaim(ctx) {
 				retriedNestedCapacity = true
 				continue
