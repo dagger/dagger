@@ -112,7 +112,7 @@ func (t *HostTunnel) Start(ctx context.Context, running *RunningService, _ diges
 	if err != nil {
 		return err
 	}
-	for _, b := range backends {
+	for _, b := range backends.services {
 		cleanups = append(cleanups, func() { svcs.Detach(context.WithoutCancel(svcCtx), b) })
 	}
 
@@ -129,9 +129,8 @@ func (t *HostTunnel) Start(ctx context.Context, running *RunningService, _ diges
 			return fmt.Errorf("endpoint %q: listen in engine: %w", ep.Name, err)
 		}
 		cleanups = append(cleanups, func() { l.Close() })
-		sock := ep.Endpoint.Socket
 		proxies.Go(func(ctx context.Context) error {
-			return ServeSocket(ctx, l, sock)
+			return backends.serve(ctx, l, ep)
 		})
 		res, closeListener, err := bk.ListenHostToContainer(svcCtx, net.JoinHostPort(bindHost, strconv.Itoa(port)), "tcp", l.Addr().String())
 		if err != nil {
@@ -151,7 +150,7 @@ func (t *HostTunnel) Start(ctx context.Context, running *RunningService, _ diges
 		ports = append(ports, Port{Port: frontend, Protocol: NetworkProtocolTCP, Description: &desc})
 	}
 
-	watchEndpointBackends(svcCtx, stop, backends)
+	watchEndpointBackends(svcCtx, stop, backends.services)
 
 	stopErr := errors.New("host tunnel stop called")
 	var once sync.Once
