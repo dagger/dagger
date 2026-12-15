@@ -1958,7 +1958,8 @@ func (rc *ReadCollector) nameAs(named, resolved sharedResultID) bool {
 // read: it keeps the marks its resolver set on the result when the call is
 // keyed to its session, and indexes the record of the function it ran, or the
 // one that answered it (serveFromReads), and notes on oc why the call has no
-// record when it has none. It fails nothing.
+// record when it has none, or the record to report with the call when the
+// call returned the entry of another call (readReport). It fails nothing.
 func (c *Cache) finishReadWork(ctx context.Context, oc *ongoingCall) {
 	if oc.res == nil {
 		return
@@ -1972,21 +1973,23 @@ func (c *Cache) finishReadWork(ctx context.Context, oc *ongoingCall) {
 	switch {
 	case rc == nil:
 	case oc.readServed != nil:
-		oc.readUnrecorded = c.indexReadRecord(ctx, rc, oc.res, oc.readServed.plan, oc.readServed.answers, oc.readServed.ret)
+		oc.readUnrecorded, oc.readReport = c.indexReadRecord(ctx, rc, oc.res, oc.readServed.plan, oc.readServed.answers, oc.readServed.ret)
 	default:
-		oc.readUnrecorded = c.finishReadRecord(ctx, rc, oc.res)
+		oc.readUnrecorded, oc.readReport = c.finishReadRecord(ctx, rc, oc.res)
 	}
 }
 
 // finishReadRecord indexes the record of the function that returned target:
 // as the term of the target, what the function read and the answers it got. It
-// says why there is none when there is none.
-func (c *Cache) finishReadRecord(ctx context.Context, rc *ReadCollector, target *sharedResult) readUnrecorded {
+// says why there is none when there is none, and returns the record to report
+// with the call when the call returned the entry of another call
+// (indexReadRecord).
+func (c *Cache) finishReadRecord(ctx context.Context, rc *ReadCollector, target *sharedResult) (readUnrecorded, *callReadReport) {
 	if target.boundSession != "" {
 		// A value bound to its session is that session's own outcome, which no
 		// call of another session is given.
 		slog.Debug("a module function's call leaves no read record: its result is bound to its session", "field", rc.field)
-		return readUnrecorded{code: ReadUnrecordedBoundToSession}
+		return readUnrecorded{code: ReadUnrecordedBoundToSession}, nil
 	}
 	ret, err := rc.hook.Returned(ctx, Result[Typed]{shared: target}, rc.holdsCommit, rc.placeOf)
 	if err != nil {
@@ -2002,7 +2005,7 @@ func (c *Cache) finishReadRecord(ctx context.Context, rc *ReadCollector, target 
 	steps, answers, ret, unrecorded := rc.finish(target.id, ret)
 	if unrecorded.code != "" {
 		slog.Debug("a module function's call leaves no read record", "field", rc.field, "reason", unrecorded.detail)
-		return unrecorded
+		return unrecorded, nil
 	}
 	plan, err := NewReadPlan(steps, c.readRefDigest)
 	if err != nil {
@@ -2011,7 +2014,7 @@ func (c *Cache) finishReadRecord(ctx context.Context, rc *ReadCollector, target 
 		if errors.Is(err, ErrReadPlanTooLarge) {
 			code = ReadUnrecordedPlanTooLarge
 		}
-		return readUnrecorded{code: code}
+		return readUnrecorded{code: code}, nil
 	}
 	return c.indexReadRecord(ctx, rc, target, plan, answers, ret)
 }
@@ -2019,12 +2022,17 @@ func (c *Cache) finishReadRecord(ctx context.Context, rc *ReadCollector, target 
 // indexReadRecord indexes target as the result of a call of the collector's
 // function that read by plan and got answers, a digest for each frontier step.
 // The classes are taken in the hold of the graph lock that indexes the record.
-// It says why there is no record when the cache refused it.
-func (c *Cache) indexReadRecord(ctx context.Context, rc *ReadCollector, target *sharedResult, plan *ReadPlan, answers []string, ret ReadReturn) readUnrecorded {
+// It says why there is no record when the cache refused it. A call that
+// returned the entry of another call has a record the entry doesn't carry: it
+// is the call's, and it is returned copied (callReadReport), to be reported with
+// the call. A call whose record is the entry's own (it made the entry, or
+// another commit's call did, which this call's record equals) reports none, and
+// so does one whose request is the entry's recipe (encodeCallReads).
+func (c *Cache) indexReadRecord(ctx context.Context, rc *ReadCollector, target *sharedResult, plan *ReadPlan, answers []string, ret ReadReturn) (readUnrecorded, *callReadReport) {
 	c.lockGraphFor(ctx, workPublication)
 	defer c.egraphMu.Unlock()
 	if c.resultsByID[target.id] != target {
-		return readUnrecorded{}
+		return readUnrecorded{}, nil
 	}
 	classes := func(digests []string) []eqClassID {
 		ids := make([]eqClassID, len(digests))
@@ -2033,7 +2041,7 @@ func (c *Cache) indexReadRecord(ctx context.Context, rc *ReadCollector, target *
 		}
 		return ids
 	}
-	if _, err := c.indexReadRecordLocked(ReadRecord{
+	term, err := c.indexReadRecordLocked(ReadRecord{
 		BaseSelfDigest:   rc.base,
 		Plan:             plan,
 		NonRevInputEqIDs: classes(rc.nonRev),
@@ -2043,9 +2051,17 @@ func (c *Cache) indexReadRecord(ctx context.Context, rc *ReadCollector, target *
 		// call another call's entry answered, or one that returned an entry
 		// of another call, has a recipe of its own.
 		OwnCall: slices.Contains(target.recipeKeys, rc.request),
-	}, target, time.Now().UnixNano()); err != nil {
+	}, target, time.Now().UnixNano())
+	if err != nil {
 		slog.Warn("a module function's call leaves no read record: its record was refused", "field", rc.field, "err", err)
-		return readUnrecorded{code: ReadUnrecordedRecordRefused}
+		return readUnrecorded{code: ReadUnrecordedRecordRefused}, nil
 	}
-	return readUnrecorded{}
+	if term == nil || term.ownCall {
+		return readUnrecorded{}, nil
+	}
+	return readUnrecorded{}, &callReadReport{
+		read:    c.captureReadTermLocked(term, time.Now().Unix()),
+		request: rc.request,
+		entry:   target.entryFrameLocked(),
+	}
 }

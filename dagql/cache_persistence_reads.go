@@ -328,8 +328,13 @@ func (rd *persistRead) assembleReads(snapshot *persistStateSnapshot, targetKept 
 	}
 }
 
-// encodeReadPlan is the form a plan is saved in: the JSON of its steps.
+// encodeReadPlan is the form a plan is saved in: the JSON of its steps. A plan
+// of no steps, which a function that read nothing of the commit has, is the
+// empty list and never null, so that a plan always is a list.
 func encodeReadPlan(plan *ReadPlan) ([]byte, error) {
+	if len(plan.Steps) == 0 {
+		return []byte("[]"), nil
+	}
 	return json.Marshal(plan.Steps)
 }
 

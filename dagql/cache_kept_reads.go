@@ -123,26 +123,26 @@ func decompressKeptRead(packed []byte) ([]byte, error) {
 	return dec.DecodeAll(packed[n:], nil)
 }
 
-// prepareKeptRead makes a record of a bundle, decoded already, as the Cloud
-// keeps it. packed holds the plans the bundle's records read by, compressed,
-// by digest: a plan that many records read by is compressed once.
-func prepareKeptRead(read *decodedRead, packed map[digest.Digest][]byte) (*preparedKeptRead, error) {
-	raw, err := json.Marshal(keptReadRecord{Base: read.base, Plan: read.plan.Digest, Return: read.retRaw, NonRev: read.nonRev, Answers: read.answers})
+// prepareKeptRead makes a record as the Cloud keeps it: as an engine sent it.
+// packed holds the plans the records read by, compressed, by digest: a plan
+// that many records read by is compressed once.
+func prepareKeptRead(read TransferredRead, packed map[digest.Digest][]byte) (*preparedKeptRead, error) {
+	raw, err := json.Marshal(keptReadRecord{Base: read.Base, Plan: read.Plan, Return: read.Return, NonRev: read.NonRev, Answers: read.Answers})
 	if err != nil {
 		return nil, err
 	}
-	steps, ok := packed[read.plan.Digest]
+	steps, ok := packed[read.Plan]
 	if !ok {
-		if steps, err = compressKeptRead(read.steps); err != nil {
+		if steps, err = compressKeptRead(read.Steps); err != nil {
 			return nil, err
 		}
-		packed[read.plan.Digest] = steps
+		packed[read.Plan] = steps
 	}
 	record, err := compressKeptRead(raw)
 	if err != nil {
 		return nil, err
 	}
-	return &preparedKeptRead{key: digest.FromBytes(raw), plan: read.plan.Digest, steps: steps, record: record}, nil
+	return &preparedKeptRead{key: digest.FromBytes(raw), plan: read.Plan, steps: steps, record: record}, nil
 }
 
 // keptReadsOfLocked returns the records kept for the calls that made entry, or
@@ -254,6 +254,12 @@ func (c *Cache) dropKeptReadsLocked(entry *sharedResult) bool {
 // value is replaced, and what its calls read of the value it had does not
 // describe the new one. It stamps the entry if there were records. Requires
 // egraphMu for writing.
+//
+// A record that a call reported while the entry's value was expired, before the
+// new value arrived, goes with the old value: nothing tells it from a record of
+// the old value, and the cache has no order of such events. The call stays,
+// without the record, and reports it at its next run (a limit, and one that
+// repairs itself).
 func (c *Cache) replaceKeptReadsLocked(entry *sharedResult) {
 	if c.dropKeptReadsLocked(entry) {
 		c.noteSavedEntryLocked(entry.id)
