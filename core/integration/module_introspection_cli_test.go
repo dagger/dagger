@@ -44,13 +44,17 @@ func (CLISuite) TestModuleFunctions(ctx context.Context, t *testctx.T) {
 		require.Contains(t, lines, "prim   doc for Prim")
 	})
 
+	// The longest Container function name determines the column width.
+	checkContainerFunctions := func(t *testctx.T, out string) {
+		t.Helper()
+		require.Regexp(t, `(?m)^file[[:blank:]]+Retrieves a file at the given path\.$`, out)
+		require.Regexp(t, `(?m)^as-tarball[[:blank:]]+Package the container state as an OCI image, and return it as a tar archive$`, out)
+	}
+
 	t.Run("return core object", func(ctx context.Context, t *testctx.T) {
 		out, err := ctr.With(daggerFunctions("-m", ".", "fn-a")).Stdout(ctx)
 		require.NoError(t, err)
-		lines := strings.Split(out, "\n")
-		// just verify some of the container funcs are there, too many to be exhaustive
-		require.Contains(t, lines, "file                         Retrieves a file at the given path.")
-		require.Contains(t, lines, "as-tarball                   Package the container state as an OCI image, and return it as a tar archive")
+		checkContainerFunctions(t, out)
 	})
 
 	t.Run("return primitive", func(ctx context.Context, t *testctx.T) {
@@ -61,10 +65,7 @@ func (CLISuite) TestModuleFunctions(ctx context.Context, t *testctx.T) {
 	t.Run("alt casing", func(ctx context.Context, t *testctx.T) {
 		out, err := ctr.With(daggerFunctions("-m", ".", "fnA")).Stdout(ctx)
 		require.NoError(t, err)
-		lines := strings.Split(out, "\n")
-		// just verify some of the container funcs are there, too many to be exhaustive
-		require.Contains(t, lines, "file                         Retrieves a file at the given path.")
-		require.Contains(t, lines, "as-tarball                   Package the container state as an OCI image, and return it as a tar archive")
+		checkContainerFunctions(t, out)
 	})
 
 	t.Run("return user interface", func(ctx context.Context, t *testctx.T) {
