@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -53,7 +52,7 @@ func (c *cuaMachines) bootXcode(ctx context.Context, m machine, name string, ded
 		return nil, errors.Join(err, guard.Close())
 	}
 	entry, err := catalog.read(key)
-	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+	if err != nil && status.Code(err) != codes.NotFound {
 		return nil, errors.Join(err, guard.Close())
 	}
 	ref, pin, err := lockCapturedActionState(ctx, m, key, entry.ID, false)

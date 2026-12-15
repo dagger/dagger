@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -117,15 +116,18 @@ func (c snapshotCatalog) path(key string) string {
 func (c snapshotCatalog) read(key string) (durableState, error) {
 	var state durableState
 	data, err := os.ReadFile(c.path(key))
+	if errors.Is(err, os.ErrNotExist) {
+		return durableState{}, actionStateUnavailable()
+	}
 	if err != nil {
 		return state, err
 	}
 	if err := json.Unmarshal(data, &state); err != nil {
-		return state, err
+		return durableState{}, actionStateUnavailable()
 	}
 	id, valid := strings.CutPrefix(state.ID, durableVMNamePrefix)
 	if !valid || !affinityID.MatchString(strings.ToUpper(id)) {
-		return state, errors.New("invalid VM name in Mac snapshot catalog")
+		return durableState{}, actionStateUnavailable()
 	}
 	return state, nil
 }
@@ -181,7 +183,7 @@ func (p *Provider) prepareDurable(ctx context.Context, m machine, parent string,
 		if err := catalog.evict(ctx, key, previous); err != nil {
 			return nil, err
 		}
-	case !errors.Is(err, fs.ErrNotExist):
+	case status.Code(err) != codes.NotFound:
 		return nil, fmt.Errorf("read Mac snapshot catalog: %w", err)
 	}
 

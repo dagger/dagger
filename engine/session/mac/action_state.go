@@ -196,13 +196,16 @@ func actionStateUnavailable() error {
 
 func readCapturedActionState(c snapshotCatalog, m machine, environment, id string) (durableState, error) {
 	record, err := c.read(id)
-	if errors.Is(err, fs.ErrNotExist) || err == nil && (!record.Ready || record.Environment != environment || record.ID != id) {
+	if err != nil {
+		return durableState{}, err
+	}
+	if !record.Ready || record.Environment != environment || record.ID != id {
 		return durableState{}, actionStateUnavailable()
 	}
-	if err == nil && record.RequiresRoot && !m.allowsPrivateRoot() {
+	if record.RequiresRoot && !m.allowsPrivateRoot() {
 		return durableState{}, actionRootDenied()
 	}
-	return record, err
+	return record, nil
 }
 
 func findCapturedActionState(m machine, environment, id string) (_ actionStateRef, _ durableState, rerr error) {

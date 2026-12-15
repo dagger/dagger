@@ -23,6 +23,7 @@ import (
 const cuaImageSSHUser = "lume"
 const cuaImageSSHPassword = "lume"
 const cuaGuestUser = "dagger"
+const cuaSSHSetupTimeout = 3 * time.Minute
 
 // The initial credentials are part of the public image. Only use them over
 // the private gateway socket for this allocation. Before opening the regular
@@ -30,7 +31,7 @@ const cuaGuestUser = "dagger"
 func (g *guest) prepareCuaGuest(ctx context.Context, host *cuaBootstrap) (rerr error) {
 	ctx, span := startSpan(ctx, "Prepare Mac SSH")
 	defer endSpan(span, &rerr)
-	ctx, cancel := context.WithTimeoutCause(ctx, 3*time.Minute, errCuaSSHSetupTimeout)
+	ctx, cancel := context.WithTimeoutCause(ctx, cuaSSHSetupTimeout, errCuaSSHSetupTimeout)
 	defer cancel()
 	a := g.cuaAllocation
 	a.keyDir = filepath.Join(a.fleet.dir, a.name)
@@ -88,19 +89,10 @@ func (g *guest) prepareCuaGuest(ctx context.Context, host *cuaBootstrap) (rerr e
 	if err != nil {
 		return fmt.Errorf("reach the Mac VM through its private gateway: %w", err)
 	}
-	defer client.Close()
-	stop := context.AfterFunc(ctx, func() { _ = client.Close() })
-	defer stop()
-	session, err := client.NewSession()
-	if err != nil {
-		return err
-	}
-	defer session.Close()
-	session.Stdin = strings.NewReader(cuaImageSSHPassword + "\n")
-	result, err := session.Output(argv([]string{
+	result, err := runCuaSSHSetup(ctx, client, argv([]string{
 		"/usr/bin/sudo", "-S", "-k", "-p", "", "/bin/sh", "-c",
 		configureCuaSSH, "--", fmt.Sprint(m.AllowRoot), cuaImageSSHUser, cuaImageSSHPassword, cuaGuestUser, a.name, fmt.Sprint(m.usesScopedCuaRoot()),
-	}))
+	}), strings.NewReader(cuaImageSSHPassword+"\n"))
 	stage, confirmation := cuaSSHSetupResult(result)
 	if err != nil {
 		return cuaSSHSetupCommandError(ctx, stage, err)
@@ -116,17 +108,39 @@ func (g *guest) prepareCuaGuest(ctx context.Context, host *cuaBootstrap) (rerr e
 		Auth:            []ssh.AuthMethod{ssh.PublicKeys(clientKey)},
 		HostKeyCallback: ssh.FixedHostKey(hostKey.PublicKey()),
 	}
-	verified, err := waitForCuaSSH(ctx, dial, pinned)
-	if err != nil {
-		return fmt.Errorf("verify new Mac VM SSH credentials: %w", err)
+	if err := verifyCuaSSH(ctx, dial, pinned); err != nil {
+		return err
 	}
-	_ = verified.Close()
 	if err := os.WriteFile(filepath.Join(a.keyDir, "password"), []byte(initialPassword+"\n"), 0600); err != nil {
 		return err
 	}
 	if err := os.WriteFile(filepath.Join(a.keyDir, "username"), []byte(cuaGuestUser+"\n"), 0600); err != nil {
 		return err
 	}
+	return nil
+}
+
+// Run the setup command once on the authenticated connection. A disconnect
+// during key replacement leaves the installed identity uncertain.
+func runCuaSSHSetup(ctx context.Context, client *ssh.Client, command string, stdin io.Reader) ([]byte, error) {
+	defer client.Close()
+	stop := context.AfterFunc(ctx, func() { _ = client.Close() })
+	defer stop()
+	session, err := client.NewSession()
+	if err != nil {
+		return nil, err
+	}
+	defer session.Close()
+	session.Stdin = stdin
+	return session.Output(command)
+}
+
+func verifyCuaSSH(ctx context.Context, dial func(context.Context) (net.Conn, error), conf *ssh.ClientConfig) error {
+	verified, err := waitForCuaSSH(ctx, dial, conf)
+	if err != nil {
+		return fmt.Errorf("verify new Mac VM SSH credentials: %w", err)
+	}
+	_ = verified.Close()
 	return nil
 }
 

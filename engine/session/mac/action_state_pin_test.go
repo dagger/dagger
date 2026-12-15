@@ -5,10 +5,12 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/require"
+	"golang.org/x/crypto/ssh"
 	"golang.org/x/sync/errgroup"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -146,6 +148,68 @@ func TestMacActionStatePinRejectsMissingCheckpointAndChecksRoot(t *testing.T) {
 	require.True(t, locked)
 }
 
+func TestMacActionStatePinRejectsInvalidCuaCheckpoint(t *testing.T) {
+	hostKey, _, err := generateCuaSSHKey()
+	require.NoError(t, err)
+	for _, tt := range []struct {
+		name        string
+		file        string
+		data        string
+		destination string
+	}{
+		{name: "malformed catalog record", file: "catalog", data: "{"},
+		{name: "invalid VM name", file: "catalog", data: `{"ID":"invalid","Ready":true}`},
+		{name: "malformed config", file: "config.json", data: "{"},
+		{name: "empty config", file: "config.json", data: "{}"},
+		{name: "invalid cpu count", file: "config.json", data: `{"os":"macOS","cpuCount":0}`},
+		{name: "malformed host key", file: "known_hosts", data: "vm ssh-ed25519 invalid\n"},
+		{name: "wrong host alias", file: "known_hosts", data: "other-vm " + string(ssh.MarshalAuthorizedKey(hostKey.PublicKey()))},
+		{name: "malformed private key", file: "id_ed25519", data: "invalid\n"},
+		{name: "wrong username", file: "username", data: "admin\n"},
+		{name: "malformed password", file: "password", data: "invalid\n"},
+		{name: "symlink password", file: "password", destination: "username"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			actionPinTestHome(t)
+			p, env := actionPinTestEnvironment(t, "host", actionPinTestCua, true)
+			state := durableState{ID: durableVMNamePrefix + strings.Repeat("a", 26), Environment: env.Id, Ready: true}
+			catalog := makeActionPinTestCheckpoint(t, state)
+			file := filepath.Join(string(catalog), state.ID, tt.file)
+			switch tt.file {
+			case "catalog":
+				file = catalog.path(state.ID)
+			case "config.json":
+				file = filepath.Join(filepath.Dir(string(catalog)), "lume", state.ID, tt.file)
+			}
+			if tt.destination != "" {
+				require.NoError(t, os.Remove(file))
+				require.NoError(t, os.Symlink(tt.destination, file))
+			} else {
+				require.NoError(t, os.WriteFile(file, []byte(tt.data), 0600))
+			}
+
+			_, err := p.PinActionState(t.Context(), &ActionStatePinRequest{Environment: env.Id, State: state.ID})
+			require.Equal(t, codes.NotFound, status.Code(err))
+			require.Empty(t, p.actionStatePins)
+			require.Nil(t, p.cua.host)
+		})
+	}
+}
+
+func TestMacActionStatePinReturnsCheckpointFilesystemError(t *testing.T) {
+	actionPinTestHome(t)
+	p, env := actionPinTestEnvironment(t, "host", actionPinTestCua, true)
+	state := durableState{ID: durableVMNamePrefix + strings.Repeat("a", 26), Environment: env.Id, Ready: true}
+	catalog := makeActionPinTestCheckpoint(t, state)
+	keyDir := filepath.Join(string(catalog), state.ID)
+	require.NoError(t, os.RemoveAll(keyDir))
+	require.NoError(t, os.Symlink(state.ID, keyDir))
+
+	_, err := p.PinActionState(t.Context(), &ActionStatePinRequest{Environment: env.Id, State: state.ID})
+	require.ErrorIs(t, err, syscall.ELOOP)
+	require.Empty(t, p.actionStatePins)
+}
+
 func TestMacActionStatePinLumeUsesStoppedVM(t *testing.T) {
 	home := actionPinTestHome(t)
 	t.Setenv("PATH", home)
@@ -190,15 +254,30 @@ func makeActionPinTestCheckpoint(t *testing.T, state durableState) snapshotCatal
 	require.NoError(t, os.WriteFile(filepath.Join(checkpointDir, state.ID+".json"), checkpoint, 0600))
 	vmDir := filepath.Join(filepath.Dir(string(catalog)), "lume", state.ID)
 	require.NoError(t, os.MkdirAll(vmDir, 0700))
-	for _, file := range []string{"config.json", "disk.img", "nvram.bin"} {
+	require.NoError(t, os.WriteFile(filepath.Join(vmDir, "config.json"), []byte(`{"os":"macOS","cpuCount":4}`), 0600))
+	for _, file := range []string{"disk.img", "nvram.bin"} {
 		require.NoError(t, os.WriteFile(filepath.Join(vmDir, file), []byte("test"), 0600))
 	}
-	keyDir := filepath.Join(string(catalog), state.ID)
-	require.NoError(t, os.MkdirAll(keyDir, 0700))
-	for _, file := range []string{"known_hosts", "id_ed25519", "username", "password"} {
-		require.NoError(t, os.WriteFile(filepath.Join(keyDir, file), []byte("test"), 0600))
-	}
+	writeTestCuaCredentials(t, filepath.Join(string(catalog), state.ID))
 	old := time.Now().Add(-2 * durableStateIdleTime)
 	require.NoError(t, os.Chtimes(catalog.path(state.ID), old, old))
 	return catalog
+}
+
+func writeTestCuaCredentials(t *testing.T, keyDir string) (ssh.Signer, ssh.Signer) {
+	t.Helper()
+	require.NoError(t, os.MkdirAll(keyDir, 0700))
+	clientKey, privateKey, err := generateCuaSSHKey()
+	require.NoError(t, err)
+	hostKey, _, err := generateCuaSSHKey()
+	require.NoError(t, err)
+	for file, data := range map[string]string{
+		"known_hosts": filepath.Base(keyDir) + " " + string(ssh.MarshalAuthorizedKey(hostKey.PublicKey())),
+		"id_ed25519":  string(privateKey),
+		"username":    cuaGuestUser + "\n",
+		"password":    "000102030405060708090a0b0c0d0e0f\n",
+	} {
+		require.NoError(t, os.WriteFile(filepath.Join(keyDir, file), []byte(data), 0600))
+	}
+	return clientKey, hostKey
 }

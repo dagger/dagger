@@ -109,6 +109,10 @@ func defaultMacDirectory(dataHome string) (string, error) {
 	}
 }
 
+type invalidBootstrapFileError string
+
+func (err invalidBootstrapFileError) Error() string { return string(err) }
+
 func readBootstrapFile(dir, name string) (string, error) {
 	const maxSize = 64 << 10
 	path := filepath.Join(dir, name)
@@ -117,7 +121,7 @@ func readBootstrapFile(dir, name string) (string, error) {
 		return "", fmt.Errorf("check default Mac registration file %q: %w", name, err)
 	}
 	if !safeBootstrapFile(info, name) {
-		return "", fmt.Errorf("use a regular user-owned file for default Mac registration file %q", name)
+		return "", invalidBootstrapFileError(fmt.Sprintf("use a regular user-owned file for default Mac registration file %q", name))
 	}
 	f, err := os.Open(path)
 	if err != nil {
@@ -125,12 +129,18 @@ func readBootstrapFile(dir, name string) (string, error) {
 	}
 	defer f.Close()
 	opened, err := f.Stat()
-	if err != nil || !os.SameFile(opened, info) || !safeBootstrapFile(opened, name) {
-		return "", fmt.Errorf("default Mac registration file %q changed while opening it", name)
+	if err != nil {
+		return "", fmt.Errorf("check open default Mac registration file %q: %w", name, err)
+	}
+	if !os.SameFile(opened, info) || !safeBootstrapFile(opened, name) {
+		return "", invalidBootstrapFileError(fmt.Sprintf("default Mac registration file %q changed while opening it", name))
 	}
 	raw, err := io.ReadAll(io.LimitReader(f, maxSize+1))
-	if err != nil || len(raw) > maxSize {
-		return "", fmt.Errorf("cannot read default Mac registration file %q", name)
+	if err != nil {
+		return "", fmt.Errorf("cannot read default Mac registration file %q: %w", name, err)
+	}
+	if len(raw) > maxSize {
+		return "", invalidBootstrapFileError(fmt.Sprintf("cannot read default Mac registration file %q", name))
 	}
 	return string(raw), nil
 }
