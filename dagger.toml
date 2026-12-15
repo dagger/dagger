@@ -266,7 +266,7 @@ is-module = true
 
 [sdks.dang.scopes.".dagger/modules/go-client-dev"]
 is-module = true
-clients = ["./cmd/codegen", "./.dagger/modules/engine-dev", "./.dagger/modules/engine-schema", "./.dagger/modules/engine-tests", "./modules/git-releaser", "github.com/dagger/go@v0.7.0", "github.com/dagger/go-sdk/helpers/core-codegen@v1.13.0"]
+clients = ["./cmd/codegen", "./.dagger/modules/engine-dev", "./.dagger/modules/engine-schema", "./.dagger/modules/engine-tests", "./modules/git-releaser", "github.com/dagger/go@v0.7.0", "github.com/dagger/go-sdk/helpers/core-codegen@80c8d7790ed1745edc4b44628c4ddc1fce34eb3e"]
 
 [sdks.dang.scopes.".dagger/modules/java-client-dev"]
 is-module = true
