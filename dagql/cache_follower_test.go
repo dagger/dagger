@@ -54,6 +54,8 @@ type liveGraph struct {
 	frameBytes      int64
 	restoredTaught  []sharedResultID
 	nextEgraphTerm  egraphTermID
+	keptReadPlans   []string
+	keptReadCounts  map[sharedResultID]int
 	callInputCounts map[string]map[sharedResultID]int
 }
 
@@ -152,6 +154,14 @@ func liveGraphOf(c *Cache) liveGraph {
 	}
 	slices.Sort(g.restoredTaught)
 	g.nextEgraphTerm = c.nextEgraphTermID
+	for dig := range c.keptReadPlans {
+		g.keptReadPlans = append(g.keptReadPlans, string(dig))
+	}
+	slices.Sort(g.keptReadPlans)
+	g.keptReadCounts = map[sharedResultID]int{}
+	for id, reads := range c.keptReads {
+		g.keptReadCounts[id] = len(reads)
+	}
 	g.callInputCounts = map[string]map[sharedResultID]int{}
 	for dig, entries := range c.callInputEntries {
 		g.callInputCounts[dig] = maps.Clone(entries)

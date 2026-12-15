@@ -287,21 +287,42 @@ func (rd *persistRead) assembleReads(snapshot *persistStateSnapshot, targetKept 
 
 	// The plans the kept slots read by. The database holds a plan once it has
 	// a whole row of it, whatever it was last saved for.
-	planDigests := make([]string, len(keys))
+	//
+	// The Cloud keeps no read terms, so none of its plans is a slot's: they are
+	// those its records read by (keptPlans), which are written as the engine's
+	// are, and no cache has both.
+	planDigests := make([]string, len(keys), len(keys)+len(rd.keptPlans))
 	for i, key := range keys {
 		planDigests[i] = key.plan
 	}
+	keptPlans := make(map[string]*internedReadPlan, len(rd.keptPlans))
+	for _, plan := range rd.keptPlans {
+		keptPlans[plan.digest.String()] = plan
+		planDigests = append(planDigests, plan.digest.String())
+	}
 	slices.Sort(planDigests)
 	planDigests = slices.Compact(planDigests)
-	snapshot.next.readPlans = make([]keptReadPlan, len(planDigests))
-	for i, planDigest := range planDigests {
-		snapshot.next.readPlans[i] = keptReadPlan{digest: planDigest, valid: true}
+	snapshot.next.readPlans = make([]keptReadPlan, 0, len(planDigests))
+	kept := planDigests[:0]
+	for _, planDigest := range planDigests {
 		if !rd.kept.holdsReadPlan(planDigest) {
-			snapshot.readPlans = append(snapshot.readPlans, *planRows[planDigest])
+			row := planRows[planDigest]
+			if row == nil {
+				// A plan the Cloud keeps is held compressed.
+				raw, err := decompressKeptRead(keptPlans[planDigest].steps)
+				if err != nil {
+					slog.Warn("dagql persistence: a read plan of the Cloud is not saved, nor the read records that read by it", "plan", planDigest, "err", err)
+					continue
+				}
+				row = &persistdb.MirrorReadPlan{Digest: planDigest, PlanJSON: raw}
+			}
+			snapshot.readPlans = append(snapshot.readPlans, *row)
 		}
+		snapshot.next.readPlans = append(snapshot.next.readPlans, keptReadPlan{digest: planDigest, valid: true})
+		kept = append(kept, planDigest)
 	}
 	for _, plan := range rd.kept.readPlans {
-		if _, kept := slices.BinarySearch(planDigests, plan.digest); !kept {
+		if _, held := slices.BinarySearch(kept, plan.digest); !held {
 			snapshot.goneReadPlans = append(snapshot.goneReadPlans, plan.digest)
 		}
 	}

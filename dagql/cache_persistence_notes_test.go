@@ -84,6 +84,7 @@ func entryPrintChanges(was, is persistEntryPrint) string {
 		{"deps", was.Deps, is.Deps},
 		{"classes", was.Classes, is.Classes},
 		{"calls", was.Calls, is.Calls},
+		{"reads", was.Reads, is.Reads},
 		{"taught", was.Taught, is.Taught},
 		{"edge", was.Edge, is.Edge},
 	} {
