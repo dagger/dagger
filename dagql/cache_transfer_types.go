@@ -111,6 +111,12 @@ type TransferredValue struct {
 	// instead of decoding the record's payload. Nil on a value whose sender
 	// doesn't carry them, an engine's.
 	Parts *TransferredRecordParts `json:"parts,omitempty"`
+	// Reads are what the calls that made this entry read (ReadRecord.OwnCall):
+	// the plan a module function read by and the answers it got, which let a
+	// call of the function at another commit be answered by this entry. They
+	// are beside the record, not in it, because they name classes and a
+	// record's references are only its dependencies. A held row carries none.
+	Reads []TransferredRead `json:"reads,omitempty"`
 
 	// storedEnvelope is, in a bundle a blob-backed cache built, the record's
 	// envelope as the cache holds it, compressed (storedBody), in place of
@@ -168,6 +174,7 @@ func (v TransferredValue) storedJSON() (storedValueJSON, error) {
 		ExpiresAtUnix:      v.ExpiresAtUnix,
 		Held:               v.Held,
 		Parts:              v.Parts,
+		Reads:              v.Reads,
 	}, nil
 }
 
@@ -226,6 +233,7 @@ type storedValueJSON struct {
 	Held               digest.Digest    `json:"held,omitempty"`
 
 	Parts *TransferredRecordParts `json:"parts,omitempty"`
+	Reads []TransferredRead       `json:"reads,omitempty"`
 }
 
 // storedRecordJSON is a PersistedRecord with its envelope and call as
@@ -343,6 +351,39 @@ type TransferredCall struct {
 	Call   string            `json:"call"`
 	Value  TransferOrdinal   `json:"value"`
 	Inputs []TransferOrdinal `json:"inputs,omitempty"`
+	// Reads are what the call read, if its function's call is one a cache
+	// records the reads of: a call that returned an existing entry is
+	// answered at another commit by that entry, as the call's own entry is by
+	// its own reads. A merge indexes them with the call, so a call that
+	// expired or that the merge doesn't place brings none.
+	Reads *TransferredRead `json:"reads,omitempty"`
+}
+
+// TransferredRead is one call's reads (ReadRecord), as a bundle carries them
+// to a cache that doesn't hold the call's classes: the plan the call read by
+// and the classes of what its reads returned, each by digests. An answer is
+// found by digest (readAnswer), so a class that an entry of the sender's is a
+// member of travels as the digests that entry is known by, and the recipient
+// puts them in one class, as a restart does for a class no entry holds.
+type TransferredRead struct {
+	// Base is what fixes the function's own implementation
+	// (ReadRecord.BaseSelfDigest).
+	Base digest.Digest `json:"base"`
+	// Plan is the digest of the plan the call read by, and Steps its steps in
+	// the form a plan is saved in (encodeReadPlan), which must have that
+	// digest.
+	Plan  digest.Digest   `json:"plan"`
+	Steps json.RawMessage `json:"steps"`
+	// Return is how a call at another commit is given the entry the record is
+	// of (ReadReturn), when it is rebuilt: in the form a return is saved in
+	// (encodeReadReturn).
+	Return json.RawMessage `json:"return,omitempty"`
+	// NonRev are the classes of the call's inputs that are results and do not
+	// carry the revision, and Answers those of what each of the plan's
+	// frontier steps returned, in order. Each class has the digests of a
+	// member of it: the answer's own first (readAnswer), then its recipe.
+	NonRev  [][]string `json:"nonRev,omitempty"`
+	Answers [][]string `json:"answers,omitempty"`
 }
 type ImportedValue struct {
 	Ordinal  TransferOrdinal
@@ -365,7 +406,9 @@ type ImportedValue struct {
 // ValueBundle.SenderCache).
 // 13: a call names, for each of its inputs, the row that places it, an
 // entry of the input's class (TransferredCall.Inputs).
-const ValueBundleVersion = 13
+// 14: an entry carries the reads of the calls that made it, and a call those
+// it read (TransferredValue.Reads, TransferredCall.Reads).
+const ValueBundleVersion = 14
 
 // PersistedTransferCodec operates only on encoded copies, without resolving
 // schemas, operations, result references or storage.

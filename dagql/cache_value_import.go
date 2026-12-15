@@ -450,6 +450,9 @@ func validateHeldRow(row TransferredValue) error {
 	if row.Record.Call != nil || len(row.Record.SnapshotLinks) > 0 || !reflect.ValueOf(row.Record.Envelope).IsZero() {
 		return fmt.Errorf("held row carries a record")
 	}
+	if len(row.Reads) > 0 {
+		return fmt.Errorf("held row carries reads")
+	}
 	return nil
 }
 
