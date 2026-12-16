@@ -6,6 +6,7 @@ package core
 
 import (
 	"context"
+	"crypto/rand"
 	"strings"
 	"testing"
 
@@ -132,4 +133,185 @@ func (ChecksAffectedSuite) TestBatchArgumentNotAffected(ctx context.Context, t *
 	// Book a changes, and with it the collection that book b's check takes.
 	_, info := affectedList(ctx, t, base.WithNewFile("books/a/page.md", "edited"), "--uncommitted")
 	require.Contains(t, info, "1 of 4 checks are affected")
+}
+
+// A check that read what a module's context holds, through a call of its own, is
+// affected when the observed directory it was given differs in a file it did not
+// read, though an earlier run's record says that file is not read: the record
+// is no account of what the check's dependency read.
+//
+// The dependency reads config.txt with a +defaultPath argument. A check that
+// reads only the observed directory is the control, and is not affected. An edit
+// of config.txt alone changes no call of either check, so no listing sees it, as
+// before records.
+func (ChecksAffectedSuite) TestObservedReadsOfDependencyContext(ctx context.Context, t *testctx.T) {
+	c := connect(ctx, t)
+	toml := func(name string) string {
+		return "name = \"" + name + "\"\nengineVersion = \"v1.0.0-beta.34\"\n[runtime]\nsource = \"dang\"\n"
+	}
+	const (
+		viaDefault = "Reads data and a default path."
+		plain      = "Reads data alone."
+	)
+	ran := affectedWorkspace(t, c).
+		WithNewFile("dagger.toml", "[modules.reader]\nsource = \"./reader-module\"\n").
+		WithNewFile("stamp-module/dagger-module.toml", toml("stamp")).
+		WithNewFile("stamp-module/main.dang", `type Stamp {
+  pub read(config: File! @defaultPath(path: "/config.txt")): String! { config.contents }
+}`).
+		WithNewFile("reader-module/dagger-module.toml", toml("reader")+"[[dependencies]]\nname = \"stamp\"\nsource = \"../stamp-module\"\n").
+		WithNewFile("reader-module/main.dang", `type Reader {
+  let data: ObservedDirectory!
+  new(ws: Workspace!) {
+    self.data = ws.directory("data").observed
+    self
+  }
+  """`+viaDefault+`"""
+  pub viaDefault: Void @check {
+    container.from("`+alpineImage+`").
+      withMountedObservedDirectory("/src", data).
+      withExec(["cat", "/src/read"]).
+      withExec(["test", stamp.read, "=", "live"]).
+      sync
+    null
+  }
+  """`+plain+`"""
+  pub plain: Void @check {
+    container.from("`+alpineImage+`").
+      withMountedObservedDirectory("/src", data).
+      withExec(["cat", "/src/read"]).
+      sync
+    null
+  }
+}`).
+		WithNewFile("data/read", "one").
+		WithNewFile("data/unread", "one").
+		WithNewFile("config.txt", "live").
+		WithExec([]string{"git", "add", "."}).
+		WithExec([]string{"git", "commit", "-m", "reader"}).
+		With(daggerNonNestedExec("check"))
+	row := func(out, description string) string {
+		for line := range strings.Lines(out) {
+			if strings.Contains(line, description) {
+				return line
+			}
+		}
+		return ""
+	}
+
+	// The observed directory differs in a file no run read, and so does the file
+	// that only the dependency reads. The record of the check that reads the
+	// directory alone holds, and the record of the other does not.
+	out, info := affectedList(ctx, t, ran.WithNewFile("config.txt", "edited").WithNewFile("data/unread", "two"), "--uncommitted")
+	require.Contains(t, info, "1 of 2 checks are affected")
+	require.NotEmpty(t, row(out, viaDefault), "the check that reads the file through a default path is affected")
+	require.Empty(t, row(out, plain))
+
+	// An edit of the file of the directory that no run read alone affects the
+	// check that read context, and not the control.
+	out, info = affectedList(ctx, t, ran.WithNewFile("data/unread", "two"), "--uncommitted")
+	require.Contains(t, info, "1 of 2 checks are affected")
+	require.NotEmpty(t, row(out, viaDefault))
+	require.Empty(t, row(out, plain))
+}
+
+// rawWorkspaceModule is a Go module whose check reads one file of its observed
+// directory, and then the file flag.txt of the workspace by asking the engine for
+// the workspace with a raw query, as module code can with any query. The module
+// has no other way to tell which file it reads: no argument of the check says.
+const rawWorkspaceModule = `package main
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+
+	"dagger/probe/internal/dagger"
+	"github.com/Khan/genqlient/graphql"
+)
+
+type Probe struct {
+	Data *dagger.ObservedDirectory
+}
+
+func New(ws *dagger.Workspace) *Probe {
+	return &Probe{Data: ws.Directory(".", dagger.WorkspaceDirectoryOpts{Include: []string{"data/**"}}).Observed()}
+}
+
+// Reads one file of the observed directory and the flag.
+// +check
+func (m *Probe) Verify(ctx context.Context) error {
+	if _, err := dag.Container().From("` + alpineImage + `").
+		WithMountedObservedDirectory("/src", m.Data).
+		WithExec([]string{"cat", "/src/data/read"}).
+		Sync(ctx); err != nil {
+		return err
+	}
+	var data json.RawMessage
+	if err := dag.GraphQLClient().MakeRequest(ctx,
+		&graphql.Request{Query: "{currentWorkspace{file(path:\"flag.txt\"){contents}}}"},
+		&graphql.Response{Data: &data}); err != nil {
+		return err
+	}
+	var out struct {
+		CurrentWorkspace struct{ File struct{ Contents string } }
+	}
+	if err := json.Unmarshal(data, &out); err != nil {
+		return err
+	}
+	if out.CurrentWorkspace.File.Contents != "one" {
+		return fmt.Errorf("the flag is %q", out.CurrentWorkspace.File.Contents)
+	}
+	return nil
+}
+`
+
+// A check that passed does not give its pass to a run after the file it read
+// with a raw query for the workspace changed, though the observed directory it
+// was given differs only in a file it did not read.
+func (ChecksAffectedSuite) TestObservedPassRawWorkspaceQueryChangesNoRun(ctx context.Context, t *testctx.T) {
+	c := connect(ctx, t)
+	base := gitRepoBase(t, c).
+		WithEnvVariable("_EXPERIMENTAL_DAGGER_CLI_BIN", testCLIBinPath).
+		With(nonNestedDevEngine(c)).
+		// The module's source is in a directory of its own: a module at the root
+		// of the repository holds every file in its implementation.
+		WithNewFile("dagger.json", `{"name":"probe","engineVersion":"latest","sdk":{"source":"go"},"source":"probe-module"}`).
+		// A module no earlier run has seen, so that nothing of it is reused.
+		WithNewFile("probe-module/main.go", "// "+rand.Text()+"\n"+rawWorkspaceModule).
+		WithNewFile("flag.txt", "one").
+		WithNewFile("data/read", "one").
+		WithNewFile("data/unread", "one").
+		WithExec([]string{"git", "add", "."}).
+		WithExec([]string{"git", "commit", "-m", "probe"})
+	verify := func(ctr *core.Container) *core.Container {
+		return ctr.
+			WithEnvVariable("XDG_STATE_HOME", "/tmp").
+			WithMountedTemp("/tmp").
+			WithExec([]string{"dagger", "--progress=report", "check", "verify"}, core.ContainerWithExecOpts{
+				DisableDaggerInDagger: true,
+				Expect:                core.ReturnTypeAny,
+			})
+	}
+	exit := func(ctr *core.Container) (int, string) {
+		t.Helper()
+		code, err := ctr.ExitCode(ctx)
+		require.NoError(t, err)
+		out, err := ctr.CombinedOutput(ctx)
+		require.NoError(t, err)
+		t.Logf("dagger check verify: exit %d\n%s", code, out)
+		return code, out
+	}
+
+	ran := base.With(verify)
+	code, out := exit(ran)
+	require.Zero(t, code, "the check passes while the flag is one: %s", out)
+	edited := ran.WithNewFile("flag.txt", "two").WithNewFile("data/unread", "two").
+		// Another session, which asks again.
+		WithEnvVariable("ASKED_AGAIN", rand.Text())
+	code, out = exit(edited.With(verify))
+	require.NotZero(t, code, "the check fails once the flag is two, and does not take the earlier pass")
+	// The check read the edited file and reported it, so the failure is not
+	// another one, such as an error of the query for the workspace.
+	require.Contains(t, out, `the flag is "two"`)
 }

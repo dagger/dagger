@@ -1638,6 +1638,9 @@ func (fn *ModuleFunction) loadContextualArg(
 	if arg.DefaultPath == "" {
 		return nil, fmt.Errorf("argument %q is not a contextual argument", arg.OriginalName)
 	}
+	// A call made by the work of a check reads the module's context here, which
+	// the check's key does not hold.
+	dagql.MarkReadsContext(ctx)
 
 	switch arg.TypeDef.Self().AsObject.Value.Self().Name {
 	case "Directory":
