@@ -234,6 +234,11 @@ func (*%s) Get(name string) *dagger.File { panic("file must stay deferred") }
     dimensionDefinitions { identifier name kind }
     items { uri dimensionKeys { dimension key } }
   } }
+  betaSource: artifacts(include: ["beta"]) { filterTypes(types: ["File"]) {
+    dimensions(all: true)
+    dimensionDefinitions { identifier name kind }
+    items { uri dimensionKeys { dimension key } }
+  } }
   empty: artifacts { filterDimensionKeys(dimension: "module", keys: []) {
     dimensions(all: true)
     items { uri dimensionKeys { dimension key } }
@@ -246,8 +251,9 @@ func (*%s) Get(name string) *dagger.File { panic("file must stay deferred") }
 			Module struct {
 				FilterURI struct{ FilterTypes selection }
 			}
-			Source struct{ FilterTypes selection }
-			Empty  struct{ FilterDimensionKeys selection }
+			Source     struct{ FilterTypes selection }
+			BetaSource struct{ FilterTypes selection }
+			Empty      struct{ FilterDimensionKeys selection }
 		}
 	}
 	require.NoError(t, json.Unmarshal([]byte(out), &decoded))
@@ -261,6 +267,17 @@ func (*%s) Get(name string) *dagger.File { panic("file must stay deferred") }
 	require.Empty(t, empty.Dimensions)
 	for _, selected := range []selection{module, sourceSelection} {
 		require.Equal(t, []string{"AlphaPackages"}, selected.Dimensions)
+	}
+	// Fields of one query resolve at once. Each includes its own module, and
+	// reads the modules the other loads no more than the workspace's.
+	betaSelection := decoded.CurrentWorkspace.BetaSource.FilterTypes
+	require.Equal(t, []string{"BetaDependencies"}, betaSelection.Dimensions)
+	require.Len(t, betaSelection.Items, 2)
+	for _, item := range betaSelection.Items {
+		require.NotEmpty(t, item.DimensionKeys)
+		for _, key := range item.DimensionKeys {
+			require.Equal(t, "BetaDependencies", key.Dimension)
+		}
 	}
 	for _, selected := range []selection{all, module, sourceSelection} {
 		labels := map[string]string{}
@@ -389,6 +406,69 @@ func (CollectionsSuite) TestIncludedDiscoveryLoadsOnlyTheIncludedModules(ctx con
 	t.Run("no include", func(ctx context.Context, t *testctx.T) {
 		out := discover(ctx, t, `artifacts`)
 		require.Equal(t, []string{"alpha", "beta", "gamma"}, loadedModules(out, "alpha", "beta", "gamma"), out)
+	})
+}
+
+// Two installs of one module supply checks, and the settings skip all the
+// checks of one. The rows that remain are the same whether the whole workspace
+// or only the install that remains is loaded. (A matrix that two installs share
+// qualifies its keys with the install names; that needs a collection type that
+// both installs take from a common dependency, which
+// TestArtifactMatrixShapeIgnoresSkippedInstall covers.)
+func (CollectionsSuite) TestSkippedInstallDoesNotQualifyMatrixKeys(ctx context.Context, t *testctx.T) {
+	c := connect(ctx, t)
+	const source = `package main
+
+type Coll struct{}
+func (*Coll) Samples() *Samples { return &Samples{Keys: []string{"one", "two"}} }
+
+// +collection
+type Samples struct {
+  // +keys
+  Keys []string
+}
+func (*Samples) Get(name string) *Sample { return &Sample{} }
+
+type Sample struct{}
+// +check
+func (*Sample) Verify() error { panic("check must stay deferred") }
+`
+	dir := core.NewQuery(c).Directory().
+		WithNewFile("coll/dagger.json", `{"name":"coll","engineVersion":"v1.0.0-beta.20","sdk":{"source":"go"},"source":"."}`).
+		WithNewFile("coll/go.mod", "module dagger/coll\n\ngo 1.26.6\n").
+		WithNewFile("coll/main.go", source)
+	base := goGitBase(t, c).WithDirectory("/work", dir).WithWorkdir("/work")
+	type listing struct{ Items []struct{ URI string } }
+	rows := func(config string) (full, first listing) {
+		out, err := base.WithNewFile("dagger.toml", config).With(workspaceSelectionDaggerQuery(`{ currentWorkspace {
+  full: artifacts { filterTypes(types: ["Check"]) { items { uri } } }
+  first: artifacts(include: ["first"]) { filterTypes(types: ["Check"]) { items { uri } } }
+} }`, "-m", "core")).Stdout(ctx)
+		require.NoError(t, err)
+		var decoded struct {
+			CurrentWorkspace struct {
+				Full  struct{ FilterTypes listing }
+				First struct{ FilterTypes listing }
+			}
+		}
+		require.NoError(t, json.Unmarshal([]byte(out), &decoded))
+		return decoded.CurrentWorkspace.Full.FilterTypes, decoded.CurrentWorkspace.First.FilterTypes
+	}
+
+	t.Run("both installs supply the matrix", func(ctx context.Context, t *testctx.T) {
+		full, _ := rows("[modules.first]\nsource = \"./coll\"\n[modules.second]\nsource = \"./coll\"\n")
+		require.Len(t, full.Items, 4)
+		for _, item := range full.Items {
+			require.Regexp(t, `^dag://#(First|Second)Sample\.verify&(first|second)-sample=(one|two)$`, item.URI)
+		}
+	})
+	t.Run("one install's checks are skipped", func(ctx context.Context, t *testctx.T) {
+		full, first := rows("[modules.first]\nsource = \"./coll\"\n[modules.second]\nsource = \"./coll\"\ncheck.skip = [\"samples\"]\n")
+		require.Len(t, full.Items, 2)
+		require.Equal(t, full, first)
+		for _, item := range full.Items {
+			require.Regexp(t, `^dag://#FirstSample\.verify&first-sample=(one|two)$`, item.URI)
+		}
 	})
 }
 

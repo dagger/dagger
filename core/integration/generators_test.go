@@ -1740,6 +1740,35 @@ generate.skip = ["generate-other-files", "other-generators:*"]
 	require.NotContains(t, listOut, "otherGenerators.genThings")
 }
 
+// A module whose +defaultPath context is the workspace (legacy-default-path)
+// inherits the generate.skip of the raw install of its source, and replaces it
+// in the workspace's generators. Listing the contextual module alone lists what
+// the whole workspace lists of it.
+func (GeneratorsSuite) TestScopedGenerateKeepsInheritedSkip(ctx context.Context, t *testctx.T) {
+	c := connect(ctx, t)
+
+	modGen, err := generatorsTestEnv(t, c)
+	require.NoError(t, err)
+
+	ctr := modGen.WithNewFile("dagger.toml", `[modules.raw]
+source = "hello-with-generators"
+generate.skip = ["generate-other-files", "other-generators:*"]
+
+[modules.project]
+source = "hello-with-generators"
+legacy-default-path = true
+`)
+
+	full, err := ctr.With(daggerExec("generate", "-l", "-f=link")).Stdout(ctx)
+	require.NoError(t, err)
+	require.Contains(t, full, "generateFiles")
+	require.NotContains(t, full, "generateOtherFiles")
+
+	scoped, err := ctr.With(daggerExec("generate", "-l", "-f=link", "project")).Stdout(ctx)
+	require.NoError(t, err)
+	require.Equal(t, full, scoped)
+}
+
 func (GeneratorsSuite) TestWorkspaceGeneratorsVisibleFromModule(ctx context.Context, t *testctx.T) {
 	c := connect(ctx, t)
 	modGen, err := generatorsTestEnv(t, c)

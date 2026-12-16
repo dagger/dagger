@@ -111,6 +111,16 @@ func (a *Artifacts) SetSchema(ctx context.Context, entries []*Artifact) error {
 	return nil
 }
 
+// ReshapeMatrices compares the schema routes of entries only, for a selection
+// whose other entries are skipped by the workspace's settings. SetSchema
+// compares every loaded route, so that a skipped route still distinguishes the
+// keys of the ones that remain; after the skips, a module no entry of which
+// remains has no say in how a matrix is addressed, and a session that loads
+// only the modules that supply the matrix addresses it as the workspace does.
+func (a *Artifacts) ReshapeMatrices(entries []*Artifact) {
+	setMatrixShapes((&Artifacts{Entries: entries}).PathIndex(), entries)
+}
+
 // ownModules is the entries of the modules the selection holds artifacts
 // of. The columns are named from every module's schema, but another
 // module's collections hold nothing the selection can reach: keeping them
