@@ -519,3 +519,84 @@ func TestImplicitInputsAreMarked(t *testing.T) {
 	require.Equal(t, "path", diff.Differences[0].Arg)
 	require.False(t, diff.Differences[0].Implicit)
 }
+
+// An implicit input that records leave out is in the cache's key for a call,
+// so two calls that differ in it make two results, but it is no difference of
+// recipes: a pair that differs in nothing else is the same.
+func TestInputsLeftOutOfRecordsAreNoDifference(t *testing.T) {
+	const leftOut = "testLeftOutInput"
+	dagql.LeaveOutOfRecords(leftOut)
+
+	c := newCache()
+	call := func(receiver *dagql.ResultCallRef, kind string, args ...*dagql.ResultCallArg) *dagql.ResultCall {
+		frame := field("Docs", "docs", receiver, args...)
+		if kind != "" {
+			frame.ImplicitInputs = []*dagql.ResultCallArg{str(leftOut, kind)}
+		}
+		return frame
+	}
+	root := func(kind, path string) uint64 {
+		return c.add(call(nil, kind, str("path", path)))
+	}
+
+	t.Run("the calls differ in nothing else", func(t *testing.T) {
+		diff := compare(t, c, root("host", "a"), root("git", "a"))
+		require.True(t, diff.Same)
+		require.Empty(t, diff.Differences)
+	})
+
+	t.Run("one call has none", func(t *testing.T) {
+		diff := compare(t, c, root("host", "a"), root("", "a"))
+		require.True(t, diff.Same)
+		require.Empty(t, diff.Differences)
+	})
+
+	t.Run("the receivers differ in nothing else", func(t *testing.T) {
+		a, b := root("host", "a"), root("git", "a")
+		diff := compare(t, c,
+			c.add(call(ref(a), "", str("greeting", "hi"))),
+			c.add(call(ref(b), "", str("greeting", "hi"))))
+		require.True(t, diff.Same)
+		require.Empty(t, diff.Differences)
+	})
+
+	t.Run("an argument differs too", func(t *testing.T) {
+		diff := compare(t, c, root("host", "a"), root("git", "b"))
+		require.False(t, diff.Same)
+		require.Len(t, diff.Differences, 1)
+		require.Equal(t, "path", diff.Differences[0].Arg)
+		require.False(t, diff.Differences[0].Implicit)
+	})
+
+	t.Run("an argument of a receiver differs too", func(t *testing.T) {
+		a, b := root("host", "a"), root("git", "b")
+		diff := compare(t, c,
+			c.add(call(ref(a), "host", str("greeting", "hi"))),
+			c.add(call(ref(b), "git", str("greeting", "hi"))))
+		require.False(t, diff.Same)
+		require.Len(t, diff.Differences, 1)
+		require.Equal(t, "path", diff.Differences[0].Arg)
+		require.Equal(t, []string{"Docs.docs", "Query.docs <receiver>"}, calls(diff.Differences[0]))
+	})
+
+	t.Run("the calls have the same value of it", func(t *testing.T) {
+		// What the recipes show is nothing: that is no reason to call them the same.
+		diff := compare(t, c, root("host", "a"), root("host", "a"))
+		require.False(t, diff.Same)
+		require.Len(t, diff.Differences, 1)
+		require.Equal(t, "the recipes differ in nothing a call records", diff.Differences[0].Note)
+	})
+
+	t.Run("an input that records keep is a difference", func(t *testing.T) {
+		mk := func(implicit string) uint64 {
+			frame := call(nil, "host", str("path", "a"))
+			frame.ImplicitInputs = append(frame.ImplicitInputs, str("declaredClients", implicit))
+			return c.add(frame)
+		}
+		diff := compare(t, c, mk("x"), mk("y"))
+		require.False(t, diff.Same)
+		require.Len(t, diff.Differences, 1)
+		require.Equal(t, "declaredClients", diff.Differences[0].Arg)
+		require.True(t, diff.Differences[0].Implicit)
+	})
+}

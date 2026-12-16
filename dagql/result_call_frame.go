@@ -1102,6 +1102,13 @@ func (frame *ResultCall) derivedRecipeDigest() (digest.Digest, bool, error) {
 
 // Share the byte encoding so content-free graphs have exactly recipe identity.
 func (frame *ResultCall) digestWithInputs(refDigest func(*ResultCallRef) (digest.Digest, error)) (digest.Digest, error) {
+	return frame.digestWithInputsLeaving(refDigest, nil)
+}
+
+// digestWithInputsLeaving is digestWithInputs without the implicit inputs that
+// leaveOut names: their bytes are left out of the hash, so a frame that has
+// none of them, or whose leaveOut names none, hashes as digestWithInputs does.
+func (frame *ResultCall) digestWithInputsLeaving(refDigest func(*ResultCallRef) (digest.Digest, error), leaveOut func(name string) bool) (digest.Digest, error) {
 	field, err := resultCallIdentityField(frame)
 	if err != nil {
 		return "", err
@@ -1149,7 +1156,7 @@ func (frame *ResultCall) digestWithInputs(refDigest func(*ResultCallRef) (digest
 
 	for _, input := range frame.ImplicitInputs {
 		input = redactedCallArgForDigest(input)
-		if input == nil {
+		if input == nil || leaveOut != nil && leaveOut(input.Name) {
 			continue
 		}
 		nextH, err := appendResultCallArgBytes(input, h, refDigest)

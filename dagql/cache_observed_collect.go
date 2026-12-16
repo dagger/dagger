@@ -610,11 +610,11 @@ func (c *Cache) CollectObservedReads(ctx context.Context, collector *ObservedCol
 	// So may what a call with no record of it took. A collection has many runs
 	// over the same inputs, so one walk names them all, as observedRun does
 	// each, and one more finds what those with no record took.
-	names := &contentPreferredDigestTraversal{cache: c, noMemos: true}
+	names := newRecordNamesWalk(c)
 	var uncovered []sharedResultID
 	for _, run := range ran {
 		if run.record != nil {
-			name, err := run.call.digestWithInputs(names.refDigest)
+			name, err := run.call.digestWithInputsLeaving(names.refDigest, names.leaveOut)
 			if err != nil {
 				return nil, false, fmt.Errorf("name call %s: %w", run.call.Field, err)
 			}
