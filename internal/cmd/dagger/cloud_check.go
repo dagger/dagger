@@ -136,7 +136,7 @@ func runCloudCheckSet(enabled bool) func(cmd *cobra.Command, args []string) erro
 			}
 		}
 		var accessErr *repoAccessError
-		if enabled && errors.As(err, &accessErr) {
+		if enabled && cloudTokenOrg(cmd.Context()) == "" && errors.As(err, &accessErr) {
 			// The installation exists but does not grant access to this
 			// repository: offer to open the installation settings page, then
 			// retry once the user has granted access.

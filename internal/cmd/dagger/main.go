@@ -334,6 +334,7 @@ var rootCmd = &cobra.Command{
 			if cloudChecksOrg() == "" {
 				return errors.New("cannot determine organization from DAGGER_CLOUD_TOKEN; specify --org")
 			}
+			cmd.SetContext(context.WithValue(cmd.Context(), cloudTokenOrgKey{}, cloudChecksOrg()))
 		} else if name := commandName(cmd); name != "workspace doctor" && name != "doctor" {
 			if err := checkCloudToken(cmd.Context(), cmd.OutOrStdout()); err != nil {
 				return err
