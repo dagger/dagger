@@ -361,10 +361,11 @@ func (c *Cache) replayReadStep(ctx context.Context, sessionID string, call *Read
 	sel.ReadVerifyNoExec = !takes || meta.PlanHook != nil
 	// A step whose field gave it a manifest digest is answered from the cache
 	// alone, even where it takes what the commit changes. One that finds no
-	// result would read files that no read the cache knows has, so the plan is
-	// not made again, and the function reads them itself if it needs them. The
-	// miss says the digest, for the plan to answer a leaf step with it
-	// (replayReadPlan).
+	// result does not read the files itself. The miss says the digest, for the
+	// plan to answer a leaf step with it (replayReadPlan), and the plan is not
+	// made again unless a record has that answer (readPrefixHeld): files that
+	// no read the cache knows has are not one, and the function reads them
+	// itself if it needs them.
 	sel.ReadVerifyManifest = true
 	if meta.readsCovered() {
 		// What the field reads of the commit from outside its inputs is what
@@ -661,7 +662,7 @@ func (c *Cache) readServedValue(ctx context.Context, target *sharedResult, loade
 	}
 	if _, err := readAnswerLiteral(ctx, deref.Unwrap()); err != nil {
 		// not a value the cache can compare, so one made of results
-		return loaded, false, nil
+		return loaded, false, nil //nolint:nilerr // such a value is the target itself, which the caller gives
 	}
 	copied, err := NewResultForCall(loaded.Unwrap(), CurrentCall(ctx))
 	if err != nil {
