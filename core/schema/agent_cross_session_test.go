@@ -37,6 +37,34 @@ func TestAgentCrossSessionViews(t *testing.T) {
 	}
 }
 
+func TestAgentConversationCacheKeyDuringComposition(t *testing.T) {
+	cache, err := dagql.NewCache(t.Context(), "", nil, nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, cache.Close(context.Background())) })
+	ctx, srv, agents := agentIdentitySession(t, cache, "composing-session")
+	seed := agentIdentityLLM(t, ctx, srv)
+	var agent dagql.ObjectResult[*core.Agent]
+	require.NoError(t, srv.Select(ctx, seed, &agent, dagql.Selector{
+		Field: "agent",
+		Args: []dagql.NamedInput{
+			{Name: "handle", Value: dagql.NewString("composing-handle")},
+			{Name: "name", Value: dagql.NewString("worker")},
+		},
+	}))
+	rt, err := agents.Prepare(ctx, agent, core.AgentStateIdle, "", false, "")
+	require.NoError(t, err)
+
+	// Fail before the resolver: composition may finish between the two
+	// lookups, and an uncached success would have no addressable ID.
+	err = agentConversationCacheKey(ctx, agent, struct{}{}, &dagql.CallRequest{})
+	require.ErrorContains(t, err, "still composing its initial conversation")
+	require.NoError(t, rt.CompleteComposition(ctx, agent, seed))
+	var usage dagql.ObjectResult[*core.LLMTokenUsage]
+	require.NoError(t, srv.Select(ctx, agent, &usage, dagql.Selector{Field: "tokenUsage"}))
+	_, err = usage.ID()
+	require.NoError(t, err)
+}
+
 // TestAgentQueryLookupAcrossSessions drives Query.agent(handle:) and the
 // Agent verbs from one session against an agent spawned in another, with the
 // two sessions sharing an engine cache and an engine-wide agent index, as
@@ -230,7 +258,9 @@ func TestAgentQueryLookupAcrossSessions(t *testing.T) {
 	require.ErrorContains(t, err, "no live agent")
 	err = messages(ctxB, srvB, remote)
 	require.ErrorContains(t, err, "no live agent", "the cached read is not served once the owner has gone")
-	require.NotContains(t, err.Error(), "cache key", "the error reads like transcript's")
+	var usage dagql.ObjectResult[*core.LLMTokenUsage]
+	err = srvB.Select(ctxB, remote, &usage, dagql.Selector{Field: "tokenUsage"})
+	require.ErrorContains(t, err, "no live agent")
 	err = srvB.Select(ctxB, remote, &transcript, dagql.Selector{Field: "transcript"})
 	require.ErrorContains(t, err, "no live agent")
 	var resumed core.AgentID

@@ -526,10 +526,10 @@ const agentConversationInput = "agentConversation"
 
 // agentConversationCacheKey keys a cached conversation read (messages,
 // tokenUsage) by the conversation it reads: the recipe digest of the agent's
-// committed conversation, resolved live before every call. It also checks
-// liveness on every call: a read of an agent whose owner has gone is not
-// cached, so it reaches the resolver and fails rather than hitting an
-// earlier result.
+// committed conversation, resolved live before every call. Lookup failures
+// stop the read before cache lookup or execution. An uncached retry in the
+// resolver could succeed if composition finishes in between, returning
+// detached results with no IDs.
 //
 // The resolver reads the conversation again. A step committing in between
 // stores the newer conversation's answer under the older key, which is only
@@ -542,8 +542,7 @@ func agentConversationCacheKey(ctx context.Context, parent dagql.ObjectResult[*c
 	}
 	conversation, err := agents.Conversation(ctx, parent)
 	if err != nil {
-		req.DoNotCache = true
-		return nil //nolint:nilerr // The resolver reports the error on its own span, not as a cache-key failure.
+		return err
 	}
 	digest, err := conversation.RecipeDigest(ctx)
 	if err != nil {
