@@ -1,5 +1,5 @@
 kind: Added
-body: 'Clients can connect to a `Socket` from native code, with the Go package `dagger.io/dagger/core/socket`. `ServiceEndpoint.socket` gives the socket of an endpoint. `Container.withUnixSocket` mounts it too.'
+body: 'Connect to a `Socket` from Go, Python or TypeScript through the Dagger session. Dial `ServiceEndpoint.socket` without opening a host port, or use `Container.withUnixSocket` to mount the socket in a container.'
 time: 2026-12-09T12:00:00Z
 custom:
   Author: shykes
