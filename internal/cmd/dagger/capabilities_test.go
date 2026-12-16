@@ -206,7 +206,7 @@ func TestEngineFlagHelp(t *testing.T) {
 		require.Regexp(t, `--engine (string|ENGINE)`, help, name)
 		require.Contains(t, help, "dagger help engine", name)
 		// The full catalog must not repeat in every command's usage message.
-		require.NotContains(t, help, "image+nerdctl://IMAGE", name)
+		require.NotContains(t, help, "image+nerdctl://[IMAGE]", name)
 		require.NotContains(t, help, "tcp://HOST:PORT (no authentication)", name)
 	}
 

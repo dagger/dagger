@@ -20,6 +20,9 @@ VALUES
 
 %s
 
+  Without an IMAGE, the image:// values run the engine image that this CLI
+  version ships with.
+
 PRIORITY
 
   The CLI uses the first of these that is set:
