@@ -3,7 +3,6 @@ package dagql
 import (
 	"context"
 	"encoding/json"
-	"slices"
 	"testing"
 	"time"
 
@@ -460,8 +459,7 @@ func TestAReadClassTravelsAsItsDigests(t *testing.T) {
 	root := h.a.eqClassRootLocked(class)
 	h.a.eqClassExtraDigests[root] = withExtraDigests(h.a.eqClassExtraDigests[root], content, manifest)
 	noMember = h.a.captureReadClassLocked(root, now)
-	// the class of an entry has its answer's digest, its recipe's, and the
-	// labeled digests
+	// the class of an entry has its recipe's digest and the labeled digests
 	inputClass := h.a.eqClassRootLocked(h.a.egraphDigestToClass[recipe.String()])
 	h.a.eqClassExtraDigests[inputClass] = withExtraDigests(h.a.eqClassExtraDigests[inputClass], content, manifest)
 	member = h.a.captureReadClassLocked(inputClass, now)
@@ -472,13 +470,60 @@ func TestAReadClassTravelsAsItsDigests(t *testing.T) {
 	require.Len(t, digests, maxReadClassDigests)
 	require.Equal(t, []string{manifest.Digest.String(), content.Digest.String()}, digests[:2], "the manifest digest first, then the content digest")
 
-	answer, err := contentPreferredDigestForCachedResult(h.a, h.input.cacheSharedResult().id, map[sharedResultID]struct{}{})
-	require.NoError(t, err)
-	var want []string
-	for _, dig := range []digest.Digest{answer, recipe, manifest.Digest, content.Digest} {
-		if !slices.Contains(want, dig.String()) {
-			want = append(want, dig.String())
-		}
+	require.Equal(t, []string{recipe.String(), manifest.Digest.String(), content.Digest.String()}, member.digests(h.a),
+		"the recipe digest, which names the entry as an answer, then the manifest digest and the content digest")
+}
+
+// The class of an answer that is an entry of a call with a manifest digest and
+// no content digest, whose receiver has a content digest, travels as the
+// digests the class has: the manifest digest is among them, so an engine that
+// holds none of the entries of the class finds the record by the manifest digest
+// of a call it has not run. Such an entry is named by its recipe digest, which
+// is not the content-preferred digest of its frame: the class holds only the
+// first of them.
+func TestTheManifestDigestOfAnAnswerWithNoContentDigestTravelsWithTheRecord(t *testing.T) {
+	t.Parallel()
+	h := newReadTransferTest(t)
+	receiver := persistedListTestResult(t, h.ctx, h.a, h.srv, "receiver", &transferTestValue{Text: "the receiver"})
+	require.NoError(t, h.a.TeachContentDigest(h.ctx, receiver, digest.FromString("the receiver's content")))
+	manifest := digest.FromString("files")
+	value := &transferTestValue{Text: "the file"}
+	frame := &ResultCall{
+		Kind:              ResultCallKindField,
+		Field:             "file",
+		Receiver:          &ResultCallRef{ResultID: uint64(resultID(receiver))},
+		Type:              NewResultCallType(value.Type()),
+		FollowsFromInputs: true,
+		ExtraDigests:      []call.ExtraDigest{{Label: call.ExtraDigestLabelManifest, Digest: manifest}},
 	}
-	require.Equal(t, want, member.digests(h.a))
+	read, err := h.a.GetOrInitCall(h.ctx, "test-session", h.srv, &CallRequest{ResultCall: frame, IsPersistable: true}, func(context.Context) (AnyResult, error) {
+		return NewResultForCall(value, frame)
+	})
+	require.NoError(t, err)
+	recipe, err := recipeDigestForCachedResult(h.a, resultID(read), map[sharedResultID]struct{}{})
+	require.NoError(t, err)
+	contentPreferred, err := contentPreferredDigestForCachedResult(h.a, resultID(read), map[sharedResultID]struct{}{})
+	require.NoError(t, err)
+	require.NotEqual(t, recipe, contentPreferred, "the frame has no content digest of its own, so its content-preferred digest is not its recipe digest")
+
+	// What the collector records of a read that returns the entry: the class
+	// its answer names.
+	answer, err := h.a.readAnswer(h.ctx, read)
+	require.NoError(t, err)
+	require.Equal(t, recipe.String(), answer)
+	h.index(true, "unused", func(rec *ReadRecord) {
+		rec.AnswerEqIDs = []eqClassID{h.a.ensureEqClassForDigestLocked(h.ctx, answer)}
+	})
+
+	bundle := exportTestBundle(t, h.ctx, h.a, h.value)
+	require.Len(t, bundle.Values[0].Reads, 1)
+	require.Len(t, bundle.Values[0].Reads[0].Answers, 1)
+	require.Equal(t, []string{recipe.String(), manifest.String()}, bundle.Values[0].Reads[0].Answers[0], "the recipe digest of the entry, then the manifest digest")
+
+	b, number := h.merge(bundle)
+	b.egraphMu.RLock()
+	defer b.egraphMu.RUnlock()
+	terms := b.readTermsForDigestsLocked(h.base, h.plan.Digest, []string{h.inputDigest}, []string{manifest.String()})
+	require.Len(t, terms, 1, "the record is found by a manifest digest, with no entry of the class here")
+	require.Equal(t, sharedResultID(number), terms[0].targetID)
 }
