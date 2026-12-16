@@ -204,6 +204,83 @@ func TestCacheObservedKey(t *testing.T) {
 	require.Empty(t, got)
 }
 
+// An implicit input declared by LeaveOutOfRecords is in a call's identity, but
+// not in the names records know a run by: not in the call's own, nor in an
+// input counted by its recipe. Anything else that differs still is.
+func TestCacheRecordNamesLeaveOutInputs(t *testing.T) {
+	const input = "testRecordLeftOut"
+	LeaveOutOfRecords(input)
+	c := &Cache{}
+	typ := NewResultCallType(String("").Type())
+	str := func(name, value string) *ResultCallArg {
+		return &ResultCallArg{Name: name, Value: &ResultCallLiteral{Kind: ResultCallLiteralKindString, StringValue: value}}
+	}
+	// field is a call that has the input when kind is set.
+	field := func(name, kind string, receiver *ResultCall, args ...*ResultCallArg) *ResultCall {
+		frame := &ResultCall{Kind: ResultCallKindField, Field: name, Type: typ, Args: args}
+		if kind != "" {
+			frame.ImplicitInputs = []*ResultCallArg{str(input, kind)}
+		}
+		if receiver != nil {
+			frame.Receiver = &ResultCallRef{Call: receiver}
+		}
+		return frame
+	}
+	// run is a call on a receiver of its own, given another call as an argument:
+	// each counts by its recipe, which has the input where kind is set.
+	run := func(kind, path string) *ResultCall {
+		given := &ResultCallArg{Name: "given", Value: &ResultCallLiteral{Kind: ResultCallLiteralKindResultRef, ResultRef: &ResultCallRef{Call: field("given", kind, nil)}}}
+		return field("run", kind, field("recv", kind, nil, str("path", path)), given)
+	}
+	keep := func(*ResultCallRef) (digest.Digest, bool, error) { return "", false, nil }
+	named := func(frame *ResultCall) digest.Digest {
+		got, err := c.CallDigestReplacing(frame, keep)
+		require.NoError(t, err)
+		return got
+	}
+	identity := func(frame *ResultCall) digest.Digest {
+		got, err := (&contentPreferredDigestTraversal{cache: c, noMemos: true}).digest(frame)
+		require.NoError(t, err)
+		return got
+	}
+
+	t.Run("the name of a call", func(t *testing.T) {
+		want := named(run("host", "a"))
+		require.Equal(t, want, named(run("git", "a")))
+		require.Equal(t, want, named(run("", "a")), "a call that has none is named as one that has")
+		require.NotEqual(t, want, named(run("host", "b")))
+		require.NotEqual(t, identity(run("host", "a")), identity(run("git", "a")), "the identity of a call keeps the input")
+	})
+
+	t.Run("a name counts a call without the input as it was before", func(t *testing.T) {
+		frame := run("", "a")
+		require.Equal(t, identity(frame), named(frame))
+	})
+
+	t.Run("the observed key of a call", func(t *testing.T) {
+		follow := func(frame *ResultCall) bool { return frame.Field != "exec" }
+		replaced := func(frame *ResultCall) string {
+			if frame.Field == "observe" {
+				return "source"
+			}
+			return ""
+		}
+		key := func(kind, path string) digest.Digest {
+			observe := field("observe", kind, field("base", kind, nil), str("owner", path), &ResultCallArg{
+				Name: "source", Value: &ResultCallLiteral{Kind: ResultCallLiteralKindResultRef, ResultRef: &ResultCallRef{Call: field("source", kind, nil)}},
+			})
+			got, err := c.ObservedKey(field("exec", kind, field("env", kind, observe, str("path", path))), follow, replaced)
+			require.NoError(t, err)
+			require.NotEmpty(t, got)
+			return got
+		}
+		want := key("host", "a")
+		require.Equal(t, want, key("git", "a"))
+		require.Equal(t, want, key("", "a"))
+		require.NotEqual(t, want, key("host", "b"))
+	})
+}
+
 const observedTestType = "ObservedTestDirectory"
 
 // What a call's work read of the observed directories among its inputs is what
