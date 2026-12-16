@@ -377,7 +377,7 @@ targetVersion = "v1.0.0-beta.27"
 
 [sdks.go.scopes.".dagger/modules/php-client-dev"]
 is-module = true
-clients = ["./.dagger/modules/engine-dev", "./.dagger/modules/engine-schema", "./modules/git-releaser", "github.com/dagger/php-sdk@v1.4.1"]
+clients = ["./.dagger/modules/engine-dev", "./.dagger/modules/engine-schema", "./modules/git-releaser", "github.com/dagger/php-sdk@a838b9a9fe763b6165da21e457d4f144434266dd"]
 
 [sdks.go.scopes.".dagger/modules/php-client-dev".settings]
 dangEntrypoint = true
