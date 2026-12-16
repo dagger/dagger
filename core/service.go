@@ -741,10 +741,9 @@ func (svc *Service) startContainer(
 	}
 	cleanup.Add("detach deps", cleanups.Infallible(detachDeps))
 
-	// A service binding another module's custom-hostname service hits the same
-	// resolution problem its consumers do; see recordBoundServiceFQDNs. execMD
-	// is cloned above, so this never mutates shared state.
-	recordBoundServiceFQDNs(execMD, ctr.Services, runningDeps)
+	if err := recordServiceAliases(ctx, execMD, ctr.Services, runningDeps); err != nil {
+		return err
+	}
 	SetExecutionIdentity(ctx, execMD)
 	// For the executor's "starting container" line, as for withExec.
 	execMD.CacheMounts = cacheMountCount(ctr.Mounts)
@@ -1810,55 +1809,48 @@ type ServiceBinding struct {
 	Aliases  AliasSet
 }
 
-// recordBoundServiceFQDNs notes, for each freshly started binding, the fully
-// qualified name the running service registered in DNS under, so the executor
-// can resolve it directly instead of re-deriving the bare hostname against the
-// consuming exec's search domains.
-//
-// A service with a custom hostname is namespaced into the domain of whichever
-// module happened to start it (see startContainer), and the running instance is
-// then shared session-wide by content digest without the domain forming part of
-// its identity. A consumer in another module therefore holds a perfectly valid
-// handle to a running service whose only registered name it cannot resolve.
-// Binding a service explicitly is a capability the consumer already has, so it
-// keeps working here; bare-hostname DNS stays namespaced as before.
-//
-// running is index-aligned with bindings, per Services.StartBindings.
-func recordBoundServiceFQDNs(
-	execMD *engineutil.ExecutionMetadata,
-	bindings ServiceBindings,
-	running []*RunningService,
-) {
-	if execMD == nil {
-		return
+// Build aliases only after StartBindings has paired each binding with its
+// running service. Two modules can register the same short hostname in
+// different DNS domains. Only the running service knows which one it used.
+func recordServiceAliases(ctx context.Context, md *engineutil.ExecutionMetadata, bindings ServiceBindings, running []*RunningService) error {
+	if md == nil || len(bindings) == 0 {
+		return nil
 	}
-	// Built locally and assigned once: callers may hand us a shallow clone of an
-	// ExecutionMetadata whose maps are still shared with the original.
-	fqdns := map[string]string{}
-	for i, bnd := range bindings {
-		if i >= len(running) {
-			break
+	aliases := map[string][]string{}
+	for i, b := range bindings {
+		if len(b.Aliases) == 0 || i >= len(running) || running[i] == nil {
+			continue
 		}
 		svc := running[i]
-		if svc == nil {
-			continue
+		host := svc.Host
+		if !strings.HasSuffix(host, network.DomainSuffix) {
+			// A host tunnel reports a host-side address. Resolve its advertised
+			// name through the consumer's normal search domains instead.
+			host = b.Hostname
 		}
-		maps.Copy(fqdns, svc.endpointFQDNs)
-		if svc.Host == "" || svc.Host == bnd.Hostname {
-			continue
+		eps, err := ServiceEndpoints(ctx, b.Service)
+		if err != nil {
+			return fmt.Errorf("service binding %q: %w", b.Hostname, err)
 		}
-		// Only services on the engine network get a name in the engine's DNS
-		// domain. A tunnel service reports a host-side dial address instead,
-		// which is meaningless inside the container and must keep resolving
-		// through the existing search-domain sweep.
-		if !strings.HasSuffix(svc.Host, network.DomainSuffix) {
-			continue
+		for _, alias := range b.Aliases {
+			// The bare alias only exists for services with one address.
+			if len(svc.endpointFQDNs) == 0 {
+				aliases[host] = append(aliases[host], alias)
+			}
+			for _, ep := range eps {
+				if ep.Endpoint.EffectiveTCPPort() == nil && !ep.Endpoint.IsUDP() {
+					continue
+				}
+				target := svc.endpointFQDNs[ep.Name]
+				if target == "" {
+					target = host
+				}
+				aliases[target] = append(aliases[target], ep.Name+"."+alias)
+			}
 		}
-		fqdns[bnd.Hostname] = svc.Host
 	}
-	if len(fqdns) > 0 {
-		execMD.HostAliasFQDNs = fqdns
-	}
+	md.ServiceAliases = aliases
+	return nil
 }
 
 func (bndp ServiceBindings) AttachDependencyResults(
@@ -1902,54 +1894,8 @@ func (set AliasSet) With(alias string) AliasSet {
 	if slices.Contains(set, alias) {
 		return set
 	}
-	return append(set, alias)
-}
-
-func (set AliasSet) Union(other AliasSet) AliasSet {
-	for _, a := range other {
-		set = set.With(a)
-	}
-	return set
-}
-
-func (bndp *ServiceBindings) Merge(other ServiceBindings) {
-	if *bndp == nil {
-		*bndp = ServiceBindings{}
-	}
-
-	merged := *bndp
-
-	// Two composites can share a container address but have different
-	// endpoint names and mounts. Only combine aliases for the same one.
-	type bindingKey struct {
-		hostname  string
-		composite *Service
-	}
-	key := func(b ServiceBinding) bindingKey {
-		k := bindingKey{hostname: b.Hostname}
-		if svc := b.Service.Self(); svc != nil && svc.Composite {
-			k.composite = svc
-		}
-		return k
-	}
-	indices := make(map[bindingKey]int, len(merged))
-	for i, b := range merged {
-		indices[key(b)] = i
-	}
-
-	for _, bnd := range other {
-		k := key(bnd)
-		i, has := indices[k]
-		if !has {
-			indices[k] = len(merged)
-			merged = append(merged, bnd)
-			continue
-		}
-
-		merged[i].Aliases = merged[i].Aliases.Union(bnd.Aliases)
-	}
-
-	*bndp = merged
+	// Child containers can share the backing array with their parent.
+	return append(slices.Clip(set), alias)
 }
 
 // classifyContainerServiceExit keeps expected process status available to Wait,
