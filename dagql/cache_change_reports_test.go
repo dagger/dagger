@@ -263,8 +263,11 @@ func changeTestUnion[K comparable, V any](a, b map[K]V) []K {
 }
 
 // checkTime checks that no part answer changes before the moment it says it
-// holds until, by time alone: at that moment less a second, each answer is
-// the same, and an answer with no bound is the same a year on.
+// holds until, by time alone: at that moment less a second, each answer has
+// the same state and the same end, and an answer with no bound has them a year
+// on. The donor is not among what a reader keeps: it is the lowest-numbered
+// holder as of the read, which changes when any holder expires, the state
+// standing.
 func (w *changeWatch) checkTime(name string) {
 	w.t.Helper()
 	addresses := changeTestAddresses(w.cache)
@@ -280,7 +283,8 @@ func (w *changeWatch) checkTime(name string) {
 			}
 			later, err := w.cache.AvailablePart(number, addresses[key], at)
 			require.NoError(w.t, err)
-			require.Equal(w.t, av, later, "%s: entry %d part %s at %d, before its answer's time", name, number, key, at)
+			require.Equal(w.t, av.State, later.State, "%s: entry %d part %s at %d, before its answer's time", name, number, key, at)
+			require.Equal(w.t, av.ValidUntilUnix, later.ValidUntilUnix, "%s: entry %d part %s at %d, before its answer's time", name, number, key, at)
 		}
 	}
 }
