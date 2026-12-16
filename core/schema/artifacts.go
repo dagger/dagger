@@ -821,19 +821,26 @@ func (s *workspaceSchema) artifactDiscoveryInputs(ctx context.Context, parent da
 	if err != nil {
 		return nil, err
 	}
-	// A contextual module reads the settings of other modules, which the
-	// listing needs but does not report on (see workspacePolicyModules).
-	policy := workspacePolicyModules(cfg, include)
-	if len(policy) > 0 {
-		if _, err := ensureWorkspaceModulesLoaded(ctx, policy, core.ModuleLoadMetadata); err != nil {
-			return nil, err
-		}
-	}
 	mods, failures, err := s.workspaceTargetModules(ctx, parent, include, core.ModuleLoadRepairing)
 	if err != nil {
 		return nil, err
 	}
-	mods = includedWorkspaceModules(cfg, mods, append(slices.Clone(include), policy...))
+	mods = includedWorkspaceModules(cfg, mods, include)
+	// A contextual module reads the settings of other modules (see
+	// workspacePolicyModules). They are loaded as the workspace loads its
+	// modules, from its own tree for a value, and their failures are not the
+	// discovery's, which only reads what their settings say.
+	if policy := workspacePolicyModules(cfg, include); len(policy) > 0 {
+		extra, _, err := s.workspaceTargetModules(ctx, parent, policy, core.ModuleLoadMetadata)
+		if err != nil {
+			return nil, err
+		}
+		for _, mod := range includedWorkspaceModules(cfg, extra, policy) {
+			if !slices.ContainsFunc(mods, func(have dagql.ObjectResult[*core.Module]) bool { return have.Self().Name() == mod.Self().Name() }) {
+				mods = append(mods, mod)
+			}
+		}
+	}
 	mains, err := workspaceMainNames(ctx, parent.Self())
 	if err != nil {
 		return nil, err

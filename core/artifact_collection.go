@@ -973,12 +973,11 @@ func artifactCollectionDimension(node *ModTreeNode, typ string, get *Function) (
 // collection type: the module that defines the collection type also defines
 // item, and defines no other collection type whose items are item. The
 // collection's label then follows from its own module's types alone, whichever
-// other modules a session loads. A collection type of another module is not
-// seen unless its module is this module or one of its dependencies, whose
-// types the tree holds.
+// other modules a session loads. A collection of core items, such as Files, has
+// no module's item type, so its label is its collection type's.
 func (n *ModTreeNode) ownsCollectionItem(collection, item *ObjectTypeDef) bool {
 	module := collection.SourceModuleName
-	if module == "" || item.SourceModuleName != module {
+	if item.SourceModuleName != module {
 		return false
 	}
 	for _, def := range n.types {

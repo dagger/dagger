@@ -343,12 +343,8 @@ func TestArtifactCollectionOwnsItem(t *testing.T) {
 		collection, item, srv := newCollection(t, "app", "app")
 		require.True(t, node(t, srv, collection).ownsCollectionItem(collection, item))
 	})
-	t.Run("another module defines the item type", func(t *testing.T) {
-		collection, item, srv := newCollection(t, "app", "lib")
-		require.False(t, node(t, srv, collection).ownsCollectionItem(collection, item))
-	})
-	t.Run("a type of no module", func(t *testing.T) {
-		collection, item, srv := newCollection(t, "", "")
+	t.Run("a core type is the item type", func(t *testing.T) {
+		collection, item, srv := newCollection(t, "app", "")
 		require.False(t, node(t, srv, collection).ownsCollectionItem(collection, item))
 	})
 	t.Run("a second collection type of the module with the same item type", func(t *testing.T) {

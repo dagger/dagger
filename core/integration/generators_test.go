@@ -1769,6 +1769,43 @@ legacy-default-path = true
 	require.Equal(t, full, scoped)
 }
 
+// The raw install and the contextual module of a value workspace (a Directory
+// or Git ref as a workspace) are loaded from its own tree, and the contextual
+// module inherits the raw install's generate.skip there too.
+func (GeneratorsSuite) TestScopedGenerateKeepsInheritedSkipInAValueWorkspace(ctx context.Context, t *testctx.T) {
+	c := connect(ctx, t)
+
+	modGen, err := generatorsTestEnv(t, c)
+	require.NoError(t, err)
+
+	ws := modGen.Directory("/work/modules").WithNewFile("dagger.toml", `[modules.raw]
+source = "hello-with-generators"
+generate.skip = ["generate-other-files", "other-generators:*"]
+
+[modules.project]
+source = "hello-with-generators"
+legacy-default-path = true
+`).AsWorkspace()
+
+	uris := func(artifacts *core.Artifacts) []string {
+		t.Helper()
+		items, err := artifacts.FilterTypes([]string{"Generator"}).Items(ctx)
+		require.NoError(t, err)
+		uris := make([]string, len(items))
+		for i := range items {
+			uris[i], err = items[i].URI(ctx)
+			require.NoError(t, err)
+		}
+		return uris
+	}
+	full := uris(ws.Artifacts().FilterURI("project/**"))
+	require.NotEmpty(t, full)
+	for _, uri := range full {
+		require.NotContains(t, uri, "generateOtherFiles")
+	}
+	require.ElementsMatch(t, full, uris(ws.Artifacts(core.WorkspaceArtifactsOpts{Include: []string{"project"}})))
+}
+
 // A workspace with a contextual module (legacy-default-path) lists a scoped
 // command for the modules it names, and reports no failure of another module,
 // even when another module has a generate.skip that the listing then reads.
