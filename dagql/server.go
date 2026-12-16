@@ -2370,12 +2370,45 @@ func ChildFieldCall(parent *ResultCall, field string, fieldType *ast.Type) *Resu
 	if parent == nil {
 		return nil
 	}
+	return childFieldCall(parent, &ResultCallRef{Call: parent.clone()}, field, fieldType)
+}
+
+// ChildFieldCallForResult derives the call frame for a child field selection
+// of an attached result, naming the result itself as the receiver. Deriving it
+// from the result's recipe would fail to find a result that has expired, and
+// could find a different one.
+func ChildFieldCallForResult(parent AnyResult, field string, fieldType *ast.Type) (*ResultCall, error) {
+	if parent == nil {
+		return nil, nil
+	}
+	shared := parent.cacheSharedResult()
+	frame := shared.loadResultCall()
+	if frame == nil {
+		return nil, fmt.Errorf("result %T has no call frame", parent)
+	}
+	if shared.id == 0 {
+		return ChildFieldCall(frame, field, fieldType), nil
+	}
+	return childFieldCall(frame, &ResultCallRef{ResultID: uint64(shared.id), shared: shared}, field, fieldType), nil
+}
+
+// ChildFieldCallForRef derives the call frame for a child field selection when
+// a wrapper holds its source as a reference to an attached result: the child
+// keeps that result as its receiver.
+func ChildFieldCallForRef(parent *ResultCall, source *ResultCallRef, field string, fieldType *ast.Type) *ResultCall {
+	if source == nil || source.ResultID == 0 {
+		return ChildFieldCall(parent, field, fieldType)
+	}
+	return childFieldCall(parent, source.cloneWith(newResultCallCloneMemo()), field, fieldType)
+}
+
+func childFieldCall(parent *ResultCall, receiver *ResultCallRef, field string, fieldType *ast.Type) *ResultCall {
 	return &ResultCall{
 		Kind:     ResultCallKindField,
 		Type:     NewResultCallType(fieldType),
 		Field:    field,
 		View:     parent.View,
-		Receiver: &ResultCallRef{Call: parent.clone()},
+		Receiver: receiver,
 		Module:   parent.Module.clone(),
 	}
 }
