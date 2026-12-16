@@ -1,0 +1,8 @@
+kind: Changed
+body: |
+  A version 2 `dagger-module.toml` now ignores its `include` list.
+  The entrypoint's `sources` member returns the files a module builds from outside its directory, and the engine runs it for a manifest that still has the key, so that manifest loads and builds from the same files as before. The `include` of a `dagger.json`, and of a manifest that has pre-version-2 fields, keeps its meaning.
+time: 2026-12-16T19:53:52Z
+custom:
+  Author: sipsma
+  PR: "0"
