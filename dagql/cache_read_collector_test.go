@@ -242,13 +242,30 @@ func (h *collectorTest) answer(v int) string {
 	return dig
 }
 
-// plans are the plans the base keeps, with how many terms each has.
+// plans are the plans the base keeps, the one used last first, with how many
+// terms each has for whatever inputs: a plan that calls with other inputs read
+// by is one plan, held in a slot for each set of inputs.
 func (h *collectorTest) plans(base digest.Digest) (plans []*ReadPlan, terms []int) {
 	h.c.egraphMu.RLock()
 	defer h.c.egraphMu.RUnlock()
-	for _, slot := range h.c.readPlansLocked(base) {
-		plans = append(plans, slot.plan)
-		terms = append(terms, h.c.reads.termsBySlot.Size(slot))
+	var kept []*readPlanSlot
+	for _, members := range h.c.reads.plansByBucket {
+		for _, slot := range members {
+			if slot.base == base {
+				kept = append(kept, slot)
+			}
+		}
+	}
+	at := map[digest.Digest]int{}
+	for _, slot := range readPlanBucket.list(kept, nil, nil) {
+		i, seen := at[slot.plan.Digest]
+		if !seen {
+			i = len(plans)
+			at[slot.plan.Digest] = i
+			plans = append(plans, slot.plan)
+			terms = append(terms, 0)
+		}
+		terms[i] += h.c.reads.termsBySlot.Size(slot)
 	}
 	return plans, terms
 }

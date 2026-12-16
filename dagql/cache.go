@@ -218,6 +218,12 @@ const (
 	cacheMetadataReadFrameEstimatedBytes  int64 = 256
 	cacheMetadataReadDigestEstimatedBytes int64 = 96
 
+	// A plan as a base keeps it for one set of non-revision inputs (a slot),
+	// with its place in the bucket's table, and each class of those inputs,
+	// which the slot and the key of its bucket both hold.
+	cacheMetadataReadSlotEstimatedBytes      int64 = 256
+	cacheMetadataReadSlotInputEstimatedBytes int64 = 16
+
 	// A read term, and each class it names with that class's entries in the
 	// index's tables.
 	cacheMetadataReadTermEstimatedBytes      int64 = 160
@@ -4882,9 +4888,12 @@ type ongoingCall struct {
 	// again before the callback ran or a record answered the call, and how
 	// many steps those made. readStepsByManifest is how many of those steps a
 	// manifest digest answered without a result.
-	readPlansChecked        int
-	readStepsChecked        int
-	readStepsByManifest     int
+	readPlansChecked    int
+	readStepsChecked    int
+	readStepsByManifest int
+	// readPlansEvicted is how many plans the bound evicted as the call's own
+	// record was indexed.
+	readPlansEvicted        int
 	initCompletedResultOnce sync.Once
 	handoffHoldActive       bool
 	initCompletedResultErr  error
@@ -8883,6 +8892,7 @@ func (c *Cache) wait(
 		if !joined {
 			ev.ReadPlansChecked, ev.ReadStepsChecked = oc.readPlansChecked, oc.readStepsChecked
 			ev.ReadStepsByManifest = oc.readStepsByManifest
+			ev.ReadPlansEvicted = oc.readPlansEvicted
 			ev.ReadUnrecorded, ev.ReadUnrecordedCall = oc.readUnrecorded.code, oc.readUnrecorded.call
 			if oc.readReport != nil {
 				ev.CallReads, ev.CallReadsOmittedBytes = c.encodeCallReads(*oc.readReport)

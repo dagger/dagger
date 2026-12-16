@@ -834,6 +834,13 @@ const (
 	// answer the record had. A hit on a record whose steps all found a result
 	// does not have it.
 	CacheReadStepsByManifestAttr = "dagger.io/cache.read.steps_by_manifest"
+	// CacheReadPlansEvictedAttr (a decimal string, present when it is not
+	// zero) is how many plans of what the function read the cache evicted to
+	// keep the record of this call: a base keeps at most eight plans for one
+	// set of the call's inputs, and a record that is one too many evicts the
+	// plan used longest ago, with its records, or is not kept when it is that
+	// plan itself. Without it the call evicted none.
+	CacheReadPlansEvictedAttr = "dagger.io/cache.read.plans_evicted"
 
 	// CacheReadUnrecordedAttr (executed calls of module functions that
 	// succeeded, absent when a record of what the function read was kept and

@@ -636,9 +636,17 @@ e-graph and uses its classes, and its terms are **not** `egraphTerm`s.
 - A `ReadTerm` ties the result a call returned (its target) to a plan and to
   eq-classes: those of the call's non-revision inputs and of what each frontier
   step returned (the answers).
-- A base (`BaseSelfDigest`) keeps at most `maxReadPlansPerBase` plans, the ones
-  used last, by the same `boundedBucket` rule other candidate lists use. A plan
-  leaves when the bound drops it, or with its last term.
+- A base (`BaseSelfDigest`) keeps at most `maxReadPlansPerInputs` plans for each
+  set of non-revision inputs, the ones used last, by the same `boundedBucket`
+  rule other candidate lists use. A call is answered only by a plan that has
+  terms with its own inputs, so those are the plans its lookup tries: a function
+  called on a hundred workspaces keeps the plans of each, and a workspace's
+  plans neither displace another's nor cost its lookup a check. A bucket holds
+  a base's plans for one set of inputs, under the classes of the inputs
+  (`readPlansKey`), and a plan in it is a slot (`readPlanSlot`) that has the
+  terms of that plan and those inputs. The index holds one plan for all the
+  slots that read by it (`heldReadPlan`) and counts its bytes once. A plan
+  leaves when the bound evicts it, or with its last term.
 - Each term is indexed under a key for every count of its answers from none to
   all, so a plan being made again is checked step by step, and the last step
   finds the terms. Lookups only read, so a reader holding `egraphMu` for
@@ -648,7 +656,11 @@ e-graph and uses its classes, and its terms are **not** `egraphTerm`s.
   into another re-keys the term (`joinReadTermsLocked`), and unions nothing:
   two terms that came to share a key are two answers, and their targets'
   classes stay apart. This is why the terms are not e-graph terms, which
-  congruence closure would merge.
+  congruence closure would merge. The union also re-keeps the plans of a base
+  for inputs that named the joined class (`rejoinReadSlotsLocked`): two sets of
+  inputs that became one have one bucket, a plan both had is one slot with the
+  terms of both, and the bound evicts from the bucket as it does when a record
+  is indexed.
 - A term leaves with its target (`removeResultFromEgraphLocked`). A save
   writes the index with the cache (`dagql/cache_persistence_reads.go`:
   `read_terms`, `read_term_inputs`, `read_plans`, `read_plan_slots`), as it
@@ -845,9 +857,10 @@ engine's record needs the lists and not the files to name a read.
 (`serveFromReads`). A call of a module function that misses by its own key,
 and has a collector (its hook prepared it), joins the singleflight as any
 call does. The call that runs, before its callback does, looks at the plans
-the base keeps (`readPlansLocked`, at most eight) and makes each one again at
-the commit of this call: the steps run on `ReadPlanCall.Server`, in the plan's
-order, as the function made them. After every step that returns an answer, the
+the base keeps for the call's non-revision inputs (`readPlansLocked`, at most
+eight) and makes each one again at the commit of this call: the steps run on
+`ReadPlanCall.Server`, in the plan's order, as the function made them. After
+every step that returns an answer, the
 index is asked whether any term has the call's other inputs and the answers so
 far, and a plan that has none is dropped before its remaining steps are made.
 The graph lock is taken for that brief look, and never while a step runs.
@@ -925,7 +938,9 @@ The graph lock is taken for that brief look, and never while a step runs.
   and the merge that installed it). A call that missed by its own key also
   reports how many plans were made again and how many steps they made
   (`ReadPlansChecked`, `ReadStepsChecked`), which is what a check that fails
-  costs.
+  costs. A call whose record the bound on the base's plans for its inputs kept
+  only by evicting plans reports how many (`ReadPlansEvicted`), so that a
+  function whose plans are many shows it where it happens.
 
 Everything that goes wrong (a hook that cannot prepare, a step that fails, a
 target that cannot be loaded) fails nothing: the call runs.

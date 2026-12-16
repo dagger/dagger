@@ -83,6 +83,13 @@ type CacheDecision struct {
 	// had. A trace tells such a hit from one that was made again on a result.
 	ReadStepsByManifest int
 
+	// ReadPlansEvicted is, for a call of a module function whose record was
+	// indexed, how many plans the bound on a base's plans for one set of inputs
+	// (maxReadPlansPerInputs) evicted for it: the plans it displaced, and its
+	// own when the others were used after it. A plan kept for other inputs is
+	// never one of them.
+	ReadPlansEvicted int
+
 	// ReadUnrecorded is, for a call of a module function that ran, why what
 	// it read was not recorded, as one of the fixed codes ReadUnrecorded...:
 	// no call of the function at another commit can be answered from this one.

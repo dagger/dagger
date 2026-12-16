@@ -63,7 +63,7 @@ func (h *readTransferTest) index(own bool, answer string, edit ...func(*ReadReco
 	for _, e := range edit {
 		e(&rec)
 	}
-	term, err := h.a.indexReadRecordLocked(rec, h.target(), time.Now().UnixNano())
+	term, _, err := h.a.indexReadRecordLocked(rec, h.target(), time.Now().UnixNano())
 	require.NoError(h.t, err)
 	require.NotNil(h.t, term)
 	return term

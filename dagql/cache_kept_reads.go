@@ -30,13 +30,14 @@ import (
 //
 // A record is kept under its key, a digest of what it holds, so that two
 // engines that sent the same record keep it once. The records of one call are
-// no more than an engine keeps plans of a function (maxKeptReadsPerCall): a
-// call reads one way, and the second is the call run again, reading otherwise.
+// no more than an engine keeps plans of a function for one set of inputs
+// (maxKeptReadsPerCall): a call reads one way, and the second is the call run
+// again, reading otherwise.
 
 // maxKeptReadsPerCall is the most records the Cloud keeps for the calls that
 // made an entry, or for one call that returned it. A record past it is left
 // out.
-const maxKeptReadsPerCall = maxReadPlansPerBase
+const maxKeptReadsPerCall = maxReadPlansPerInputs
 
 // keptReadOverhead is the bytes a keptRead takes beyond its record: the
 // struct, its key and its place in the slice that holds it. It is counted so

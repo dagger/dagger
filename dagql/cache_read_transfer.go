@@ -386,7 +386,7 @@ func (c *Cache) indexMergedReadLocked(ctx context.Context, target *sharedResult,
 		}
 		return ids
 	}
-	if _, err := c.indexReadRecordLocked(ReadRecord{
+	if _, _, err := c.indexReadRecordLocked(ReadRecord{
 		BaseSelfDigest:   read.base,
 		Plan:             read.plan,
 		NonRevInputEqIDs: classes(read.nonRev),

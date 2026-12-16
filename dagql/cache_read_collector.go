@@ -862,7 +862,7 @@ func (rc *ReadCollector) stepLocked(req *CallRequest) (ReadStep, stepFacts) {
 
 // standaloneStep makes every result the step's literals refer to a recipe of
 // its own, which holds no entry of the cache: a plan that held an entry
-// would keep its value in memory after the cache dropped it, and could not
+// would keep its value in memory after the cache evicted it, and could not
 // make it again in a session that came later, or on another engine.
 func (c *Cache) standaloneStep(ctx context.Context, rc *ReadCollector, step *ReadStep) error {
 	if err := c.standaloneRef(ctx, rc, step.Receiver); err != nil {
@@ -2004,9 +2004,9 @@ func (c *Cache) finishReadWork(ctx context.Context, oc *ongoingCall) {
 	switch {
 	case rc == nil:
 	case oc.readServed != nil:
-		oc.readUnrecorded, oc.readReport = c.indexReadRecord(ctx, rc, oc.res, oc.readServed.plan, oc.readServed.answers, oc.readServed.ret)
+		oc.readUnrecorded, oc.readReport, oc.readPlansEvicted = c.indexReadRecord(ctx, rc, oc.res, oc.readServed.plan, oc.readServed.answers, oc.readServed.ret)
 	default:
-		oc.readUnrecorded, oc.readReport = c.finishReadRecord(ctx, rc, oc.res)
+		oc.readUnrecorded, oc.readReport, oc.readPlansEvicted = c.finishReadRecord(ctx, rc, oc.res)
 	}
 }
 
@@ -2014,13 +2014,13 @@ func (c *Cache) finishReadWork(ctx context.Context, oc *ongoingCall) {
 // as the term of the target, what the function read and the answers it got. It
 // says why there is none when there is none, and returns the record to report
 // with the call when the call returned the entry of another call
-// (indexReadRecord).
-func (c *Cache) finishReadRecord(ctx context.Context, rc *ReadCollector, target *sharedResult) (readUnrecorded, *callReadReport) {
+// (indexReadRecord), and how many plans the bound evicted to index it.
+func (c *Cache) finishReadRecord(ctx context.Context, rc *ReadCollector, target *sharedResult) (readUnrecorded, *callReadReport, int) {
 	if target.boundSession != "" {
 		// A value bound to its session is that session's own outcome, which no
 		// call of another session is given.
 		slog.Debug("a module function's call leaves no read record: its result is bound to its session", "field", rc.field)
-		return readUnrecorded{code: ReadUnrecordedBoundToSession}, nil
+		return readUnrecorded{code: ReadUnrecordedBoundToSession}, nil, 0
 	}
 	ret, err := rc.hook.Returned(ctx, Result[Typed]{shared: target}, rc.holdsCommit, rc.placeOf)
 	if err != nil {
@@ -2036,7 +2036,7 @@ func (c *Cache) finishReadRecord(ctx context.Context, rc *ReadCollector, target 
 	steps, answers, ret, unrecorded := rc.finish(target.id, ret)
 	if unrecorded.code != "" {
 		slog.Debug("a module function's call leaves no read record", "field", rc.field, "reason", unrecorded.detail)
-		return unrecorded, nil
+		return unrecorded, nil, 0
 	}
 	plan, err := NewReadPlan(steps, c.readRefDigest)
 	if err != nil {
@@ -2045,7 +2045,7 @@ func (c *Cache) finishReadRecord(ctx context.Context, rc *ReadCollector, target 
 		if errors.Is(err, ErrReadPlanTooLarge) {
 			code = ReadUnrecordedPlanTooLarge
 		}
-		return readUnrecorded{code: code}, nil
+		return readUnrecorded{code: code}, nil, 0
 	}
 	return c.indexReadRecord(ctx, rc, target, plan, answers, ret)
 }
@@ -2058,12 +2058,15 @@ func (c *Cache) finishReadRecord(ctx context.Context, rc *ReadCollector, target 
 // is the call's, and it is returned copied (callReadReport), to be reported with
 // the call. A call whose record is the entry's own (it made the entry, or
 // another commit's call did, which this call's record equals) reports none, and
-// so does one whose request is the entry's recipe (encodeCallReads).
-func (c *Cache) indexReadRecord(ctx context.Context, rc *ReadCollector, target *sharedResult, plan *ReadPlan, answers []string, ret ReadReturn) (readUnrecorded, *callReadReport) {
+// so does one whose request is the entry's recipe (encodeCallReads). It says
+// how many plans the base's bound evicted for the record, which the call
+// reports: a plan the call's record displaced, or the record's own when the
+// bound would not keep it.
+func (c *Cache) indexReadRecord(ctx context.Context, rc *ReadCollector, target *sharedResult, plan *ReadPlan, answers []string, ret ReadReturn) (readUnrecorded, *callReadReport, int) {
 	c.lockGraphFor(ctx, workPublication)
 	defer c.egraphMu.Unlock()
 	if c.resultsByID[target.id] != target {
-		return readUnrecorded{}, nil
+		return readUnrecorded{}, nil, 0
 	}
 	classes := func(digests []string) []eqClassID {
 		ids := make([]eqClassID, len(digests))
@@ -2072,7 +2075,7 @@ func (c *Cache) indexReadRecord(ctx context.Context, rc *ReadCollector, target *
 		}
 		return ids
 	}
-	term, err := c.indexReadRecordLocked(ReadRecord{
+	term, evicted, err := c.indexReadRecordLocked(ReadRecord{
 		BaseSelfDigest:   rc.base,
 		Plan:             plan,
 		NonRevInputEqIDs: classes(rc.nonRev),
@@ -2085,14 +2088,14 @@ func (c *Cache) indexReadRecord(ctx context.Context, rc *ReadCollector, target *
 	}, target, time.Now().UnixNano())
 	if err != nil {
 		slog.Warn("a module function's call leaves no read record: its record was refused", "field", rc.field, "err", err)
-		return readUnrecorded{code: ReadUnrecordedRecordRefused}, nil
+		return readUnrecorded{code: ReadUnrecordedRecordRefused}, nil, evicted
 	}
 	if term == nil || term.ownCall {
-		return readUnrecorded{}, nil
+		return readUnrecorded{}, nil, evicted
 	}
 	return readUnrecorded{}, &callReadReport{
 		read:    c.captureReadTermLocked(term, time.Now().Unix()),
 		request: rc.request,
 		entry:   target.entryFrameLocked(),
-	}
+	}, evicted
 }
