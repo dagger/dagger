@@ -1,0 +1,22 @@
+kind: Fixed
+body: |
+  An engine that keeps its state can save its cache when it is stopped during a garbage collection
+
+  An engine that keeps its state waited for a running garbage collection when
+  it was stopped. On a large cache the collection could outlast the stop budget
+  (5 minutes by default, set with `--graceful-stop-timeout`), so the engine
+  could not save its cache, and the next start discarded it and started cold.
+  The engine now ends the collection at its next check once the stop begins,
+  which leaves the budget to save its cache, so the next start reads it. A
+  removal of snapshot directories that has already started still runs to its
+  end, and the stop waits for it, so a removal long enough can still use up the
+  budget.
+
+  A stop no longer prunes the cache or collects snapshot garbage either,
+  because sizing a large cache could use up the budget. The next engine's first
+  collection, which starts a second after the engine does, does that work, so a
+  cache saved by a stop can stay above its limits until then.
+time: 2026-12-16T02:33:09.000000000+00:00
+custom:
+    Author: sipsma
+    PR: "15539"

@@ -116,14 +116,17 @@ The engine shutdown path matters here.
 
 `engine/server/server.go:GracefulStop` does the important sequencing:
 
-1. mark the server as gracefully stopping
+1. mark the server as gracefully stopping, which also ends the garbage
+   collection pass that is running, if any (see below)
 2. stop the optional remote cache integration: refuse its control calls,
    detach its renewal bridge, cancel its callback and wait for it within the
    shutdown deadline
-3. remove all Dagger sessions
-4. optionally prune the dagql cache using the normal prune policies
-5. close the dagql cache, which persists current state
-6. only after successful persistence mark `clean_shutdown=1`
+3. wait for the abandoned pass to let go of the lock that serializes
+   collections
+4. remove all Dagger sessions
+5. collect the cache volume directory within its capacity
+6. close the dagql cache, which persists current state
+7. only after successful persistence mark `clean_shutdown=1`
 
 `GracefulStop` joins the integration's stop error into what it returns,
 together with the final database close result.
@@ -144,15 +147,47 @@ That means:
 By the time `Cache.Close()` persists, the cache should reflect the post-session
 retained state rather than some partially attached session state.
 
-One subtle but important detail: graceful shutdown may still prune before
-persistence. So "everything marked persistable gets written" is not quite the
-whole story. More precisely:
+### The Stop Runs No Collection Of Its Own
+
+The shutdown neither prunes the dagql cache nor collects snapshot garbage. A
+pass sizes what the sessions wrote before it removes anything, and that can take
+longer than the whole shutdown budget (`--graceful-stop-timeout`, 5 minutes by
+default). A shutdown out of time saves nothing, and the next start wipes the
+state it didn't save (see [On Startup](#on-startup)).
+
+So what gets saved is everything the persisted-edge-retained graph holds after
+the sessions are released:
 
 - session-owned state is released first
-- the remaining persisted-edge-retained graph is what is eligible for shutdown
-  persistence
-- then shutdown prune may still remove some of that retained graph according to
-  policy before the final flush
+- the remaining persisted-edge-retained graph is what shutdown persistence
+  writes, including entries a prune would have removed
+- the cache can be saved above its limits, and stays above them until the next
+  engine's first pass, which runs a second after it starts and prunes it by
+  the normal policies
+
+Snapshot garbage that the shutdown leaves on disk waits for the same pass: the
+first pass after a start always collects snapshot garbage, because
+containerd's count of deletions doesn't survive a restart (see
+`cache_pruning.md`).
+
+The cache volume directory is the exception, because no later pass runs in the
+engine that owns it: the shutdown collects it within its capacity before it
+gives the directory up. That collection is cheap, and the deletions it starts
+continue in the background and then with the directory's next owner.
+
+### The Shutdown Abandons A Running Pass
+
+A pass that is running when the shutdown begins ends instead of finishing:
+the passes the engine starts on its own (at startup, after sessions end, and
+under disk pressure) run in a context that ends when the shutdown begins, and
+the pass checks it while it sizes, plans and removes. A pass that is sizing or
+planning ends at its next check, and an abandoned sizing publishes nothing. The
+shutdown waits for the pass to let go of the lock that serializes collections
+before it removes the sessions, and holds that lock until it returns, so no
+pass runs while the cache closes.
+
+The exception is a pass already removing snapshot directories. containerd
+finishes a removal whatever the context, and the shutdown waits for it.
 
 ## Best-Effort Failure Handling
 

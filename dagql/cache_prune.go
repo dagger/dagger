@@ -93,9 +93,14 @@ type prunePlanEntry struct {
 // removes is labelled with its receiver's type, as before. Only the entries
 // a pass removes are labelled, since only they are reported and logged. A
 // frame held compressed is decoded first, outside egraphMu.
-func (c *Cache) prunePlanLabels(snapshot pruneSnapshot, plan []prunePlanEntry) map[sharedResultID]string {
+func (c *Cache) prunePlanLabels(snapshot pruneSnapshot, plan []prunePlanEntry, checker *pruneCancellationChecker) (map[sharedResultID]string, error) {
 	frames := make(map[sharedResultID]*ResultCall, len(plan))
 	for _, planEntry := range plan {
+		if checker != nil {
+			if err := checker.check(); err != nil {
+				return nil, err
+			}
+		}
 		snapRes, ok := snapshot.results[planEntry.candidate.resultID]
 		if !ok {
 			continue
@@ -108,9 +113,15 @@ func (c *Cache) prunePlanLabels(snapshot pruneSnapshot, plan []prunePlanEntry) m
 	read := c.readGraphAs(workUpkeep)
 	defer read.Unlock()
 	for id, frame := range frames {
+		// a label can decode its receiver's frame, so this loop checks too
+		if checker != nil {
+			if err := checker.check(); err != nil {
+				return nil, err
+			}
+		}
 		labels[id] = c.cacheUsageDagqlCallOfLocked(frame)
 	}
-	return labels
+	return labels, nil
 }
 
 type pruneSimulationState struct {
@@ -278,7 +289,9 @@ func (c *Cache) PruneMetadataEstimate(ctx context.Context, maximumBytes, targetB
 	if err != nil {
 		return report, err
 	}
-	snapshot.prorateExternalBytes(report.Before.ExternalBytes)
+	if err := snapshot.prorateExternalBytesCancelable(report.Before.ExternalBytes, checker); err != nil {
+		return report, err
+	}
 	activeClosure, err := pruneActiveClosureCancelable(snapshot, activeRoots, checker)
 	if err != nil {
 		return report, err
@@ -334,7 +347,10 @@ func (c *Cache) PruneMetadataEstimate(ctx context.Context, maximumBytes, targetB
 			return report, nil
 		}
 		reclaimTarget = report.RemovableBytes - targetBytes
-		plan, simulatedReclaimed, simulatedCollected = prunePlanPrefix(everything, reclaimTarget)
+		plan, simulatedReclaimed, simulatedCollected, err = prunePlanPrefixCancelable(everything, reclaimTarget, checker)
+		if err != nil {
+			return report, err
+		}
 	} else {
 		if plannedBytes <= maximumBytes {
 			// The state charges, as the snapshot made them, put the estimate
@@ -400,6 +416,10 @@ func (c *Cache) collectSnapshotsAfterPrune(ctx, pruneCtx context.Context, report
 	if report.RemovedPersistedRootCount == 0 || c.snapshotGC == nil {
 		return nil
 	}
+	// A cancelled prune leaves the garbage for a later collection.
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	report.SnapshotGCAttempted = true
 	if err := c.snapshotGC(pruneCtx); err != nil {
 		return fmt.Errorf("snapshot gc after metadata prune: %w", err)
@@ -424,11 +444,23 @@ func (c *Cache) measurePrunedEstimate(ctx context.Context) CacheMetadataEstimate
 // session keeps frees less than its share, which the pass's last measure
 // shows.
 func (snapshot *pruneSnapshot) prorateExternalBytes(external int64) {
+	_ = snapshot.prorateExternalBytesCancelable(external, nil)
+}
+
+// prorateExternalBytesCancelable is prorateExternalBytes that stops, with the
+// error, once checker's context ends. The snapshot is then partly prorated, and
+// the pass that asked abandons it.
+func (snapshot *pruneSnapshot) prorateExternalBytesCancelable(external int64, checker *pruneCancellationChecker) error {
 	if external <= 0 || len(snapshot.results) == 0 {
-		return
+		return nil
 	}
 	holders := 0
 	for _, res := range snapshot.results {
+		if checker != nil {
+			if err := checker.check(); err != nil {
+				return err
+			}
+		}
 		if res.ownsSnapshots {
 			holders++
 		}
@@ -442,13 +474,25 @@ func (snapshot *pruneSnapshot) prorateExternalBytes(external int64) {
 	// every pass the same shares.
 	ids := make([]sharedResultID, 0, sharers)
 	for id, res := range snapshot.results {
+		if checker != nil {
+			if err := checker.check(); err != nil {
+				return err
+			}
+		}
 		if holders == 0 || res.ownsSnapshots {
 			ids = append(ids, id)
 		}
 	}
-	slices.Sort(ids)
+	if err := sortPruneResultIDsCancelable(ids, checker); err != nil {
+		return err
+	}
 	share, remainder := external/int64(sharers), external%int64(sharers)
 	for _, id := range ids {
+		if checker != nil {
+			if err := checker.check(); err != nil {
+				return err
+			}
+		}
 		res := snapshot.results[id]
 		credit := share
 		if remainder > 0 {
@@ -459,6 +503,7 @@ func (snapshot *pruneSnapshot) prorateExternalBytes(external int64) {
 		res.entry.SizeBytes += credit
 		snapshot.results[id] = res
 	}
+	return nil
 }
 
 // metadataPruneEstimateLocked is what the memory stage measures: an engine's
@@ -659,52 +704,35 @@ func (c *Cache) prune(ctx context.Context, policies []CachePrunePolicy) (CachePr
 			continue
 		}
 
-		activeClosure := pruneActiveClosure(snapshot, activeRoots)
-		candidates := c.collectPruneCandidates(ctx, policyIdx, snapshot, activeClosure, policy, now)
+		checker := newPruneCancellationChecker(ctx)
+		activeClosure, err := pruneActiveClosureCancelable(snapshot, activeRoots, checker)
+		if err != nil {
+			return report, err
+		}
+		candidates, err := c.collectPruneCandidatesCancelable(ctx, policyIdx, snapshot, activeClosure, policy, now, checker)
+		if err != nil {
+			return report, err
+		}
 		if len(candidates) == 0 {
 			continue
 		}
 
-		plan, plannedReclaim, _, _ := buildPrunePlanWithAllowanceCancelable(snapshot, candidates, targetBytes, pruneRequiredBytes(policy, snapshot.usedBytes), policy.OvershootAllowance, nil)
+		plan, plannedReclaim, _, err := buildPrunePlanWithAllowanceCancelable(snapshot, candidates, targetBytes, pruneRequiredBytes(policy, snapshot.usedBytes), policy.OvershootAllowance, checker)
+		if err != nil {
+			return report, err
+		}
 		if len(plan) == 0 {
 			continue
 		}
 
-		labels := c.prunePlanLabels(snapshot, plan)
-		policyReclaimed := int64(0)
-		policyApplied := 0
-		for _, planEntry := range plan {
-			snapRes, ok := snapshot.results[planEntry.candidate.resultID]
-			if ok {
-				c.tracePruneCandidateSelected(ctx, policyIdx, planEntry.candidate, snapRes, planEntry.reclaimBytes)
-			}
-			droppedAt, removed, droppedValues, err := c.removePrunedEdge(ctx, planEntry.candidate.resultID)
-			report.DroppedValues += droppedValues
-			if removed {
-				report.DroppedEdges = append(report.DroppedEdges, CacheRetentionDrop{ResultID: uint64(planEntry.candidate.resultID), DroppedAt: droppedAt})
-			}
-			if err != nil {
-				return report, err
-			}
-			if !removed {
-				continue
-			}
-			if ok {
-				c.tracePrunePersistedEdgeRemoved(ctx, policyIdx, planEntry.candidate, snapRes, planEntry.reclaimBytes)
-			}
-			policyApplied++
-			label := labels[planEntry.candidate.resultID]
-			if ok {
-				c.logPrunedResult(planEntry, snapRes, label)
-			}
-			selectedEntry := planEntry.candidate.entry
-			selectedEntry.DagqlCall = label
-			selectedEntry.SizeBytes = planEntry.reclaimBytes
-			report.Entries = append(report.Entries, selectedEntry)
-			report.ReclaimedBytes += planEntry.reclaimBytes
-			policyReclaimed += planEntry.reclaimBytes
+		labels, err := c.prunePlanLabels(snapshot, plan, checker)
+		if err != nil {
+			return report, err
 		}
-
+		policyReclaimed, policyApplied, err := c.removePrunePlan(ctx, policyIdx, snapshot, plan, labels, &report)
+		if err != nil {
+			return report, err
+		}
 		if policyApplied > 0 {
 			measured = false
 			slog.Debug("dagql prune applied plan",
@@ -723,12 +751,66 @@ func (c *Cache) prune(ctx context.Context, policies []CachePrunePolicy) (CachePr
 		report.GraphRebuild = c.rebuildGraphMaps(ctx)
 	}
 	if len(report.Entries) > 0 && c.snapshotGC != nil {
+		// A cancelled prune leaves the garbage for a later collection.
+		if err := ctx.Err(); err != nil {
+			return report, err
+		}
 		if err := c.snapshotGC(ctx); err != nil {
 			return report, fmt.Errorf("snapshot gc after prune: %w", err)
 		}
 	}
 
 	return report, nil
+}
+
+// removePrunePlan removes the entries of a policy's plan one at a time and
+// adds what it removes to report. It returns the bytes it reclaimed and the
+// number of entries it removed. It ends with the error of the context before
+// it removes the next entry: what it removed stays removed, and stays in
+// report.
+func (c *Cache) removePrunePlan(
+	ctx context.Context,
+	policyIdx int,
+	snapshot pruneSnapshot,
+	plan []prunePlanEntry,
+	labels map[sharedResultID]string,
+	report *CachePruneReport,
+) (reclaimed int64, applied int, _ error) {
+	for _, planEntry := range plan {
+		if err := ctx.Err(); err != nil {
+			return reclaimed, applied, err
+		}
+		snapRes, ok := snapshot.results[planEntry.candidate.resultID]
+		if ok {
+			c.tracePruneCandidateSelected(ctx, policyIdx, planEntry.candidate, snapRes, planEntry.reclaimBytes)
+		}
+		droppedAt, removed, droppedValues, err := c.removePrunedEdge(ctx, planEntry.candidate.resultID)
+		report.DroppedValues += droppedValues
+		if removed {
+			report.DroppedEdges = append(report.DroppedEdges, CacheRetentionDrop{ResultID: uint64(planEntry.candidate.resultID), DroppedAt: droppedAt})
+		}
+		if err != nil {
+			return reclaimed, applied, err
+		}
+		if !removed {
+			continue
+		}
+		if ok {
+			c.tracePrunePersistedEdgeRemoved(ctx, policyIdx, planEntry.candidate, snapRes, planEntry.reclaimBytes)
+		}
+		applied++
+		label := labels[planEntry.candidate.resultID]
+		if ok {
+			c.logPrunedResult(planEntry, snapRes, label)
+		}
+		selectedEntry := planEntry.candidate.entry
+		selectedEntry.DagqlCall = label
+		selectedEntry.SizeBytes = planEntry.reclaimBytes
+		report.Entries = append(report.Entries, selectedEntry)
+		report.ReclaimedBytes += planEntry.reclaimBytes
+		reclaimed += planEntry.reclaimBytes
+	}
+	return reclaimed, applied, nil
 }
 
 func (c *Cache) snapshotPruneState(mode pruneSnapshotMode, directResultBytes int64) pruneSnapshot {
@@ -1314,16 +1396,28 @@ func buildPrunePlan(snapshot pruneSnapshot, candidates []pruneCandidate, targetB
 // frees needBytes, with what it frees and the results it collects, or the
 // whole plan when that is not enough.
 func prunePlanPrefix(plan []prunePlanEntry, needBytes int64) ([]prunePlanEntry, int64, int) {
+	prefix, reclaimed, collected, _ := prunePlanPrefixCancelable(plan, needBytes, nil)
+	return prefix, reclaimed, collected
+}
+
+// prunePlanPrefixCancelable is prunePlanPrefix that stops, with the error,
+// once checker's context ends.
+func prunePlanPrefixCancelable(plan []prunePlanEntry, needBytes int64, checker *pruneCancellationChecker) ([]prunePlanEntry, int64, int, error) {
 	var reclaimed int64
 	var collected int
 	for i, entry := range plan {
+		if checker != nil {
+			if err := checker.check(); err != nil {
+				return nil, 0, 0, err
+			}
+		}
 		if reclaimed >= needBytes {
-			return plan[:i], reclaimed, collected
+			return plan[:i], reclaimed, collected, nil
 		}
 		reclaimed += entry.reclaimBytes
 		collected += entry.collected
 	}
-	return plan, reclaimed, collected
+	return plan, reclaimed, collected, nil
 }
 
 // buildPrunePlanWithAllowanceCancelable plans like buildPrunePlanCancelable,

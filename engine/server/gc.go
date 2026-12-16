@@ -34,7 +34,6 @@ type localCacheGCReason uint8
 const (
 	localCacheGCScheduled localCacheGCReason = iota
 	localCacheGCMonitor
-	localCacheGCGracefulShutdown
 )
 
 // resolveDagqlCacheGCConfig resolves the ceiling of the dagql cache's memory
@@ -374,12 +373,12 @@ func (srv *Server) gc() {
 }
 
 // backgroundGCContext is the context of the passes the engine starts on its
-// own: after sessions end, and under disk pressure. With the state discarded,
-// it ends when the stop begins: the stop abandons a running pass, whose
-// collection of the cache volume directory would otherwise hold up the
-// stop's own.
+// own: at startup, after sessions end, and under disk pressure. It ends when
+// the stop begins, so the stop abandons a running pass: a pass can take longer
+// than the stop's whole budget, which a stop that keeps its state needs for
+// saving the cache.
 func (srv *Server) backgroundGCContext() context.Context {
-	if srv.stateDiscarded && srv.shutdownCtx != nil {
+	if srv.shutdownCtx != nil {
 		return srv.shutdownCtx
 	}
 	return context.Background()
@@ -418,25 +417,23 @@ func (srv *Server) gcIfLocalCachePressure() {
 }
 
 func (srv *Server) gcLocked(ctx context.Context, reason localCacheGCReason) error {
-	if srv.isShuttingDown() && reason != localCacheGCGracefulShutdown {
+	if srv.isShuttingDown() {
 		return nil
 	}
 
-	var rerr error
-	if reason == localCacheGCGracefulShutdown {
-		// The directory goes first at shutdown: it's cheap, and it decides
-		// whether the directory handed to the next engine stays under its
-		// cap.
-		rerr = srv.collectCacheVolumeDirAtShutdown(ctx)
-	}
-
 	srv.releaseIdleSharedMounts(ctx)
-	rerr = errors.Join(rerr, srv.pruneLocalCacheLocked(ctx, reason))
-	if reason != localCacheGCGracefulShutdown && srv.localCacheGCEnabled {
+	rerr := srv.pruneLocalCacheLocked(ctx, reason)
+	if srv.localCacheGCEnabled {
 		if _, err := srv.collectCacheVolumeDir(ctx, false); err != nil {
 			bklog.G(ctx).Errorf("cache volume directory gc error: %+v", err)
 			rerr = errors.Join(rerr, err)
 		}
+	}
+
+	// A pass the stop abandoned doesn't start collecting garbage: containerd
+	// removes directories to the end once it starts, whatever the context.
+	if err := ctx.Err(); err != nil {
+		return errors.Join(rerr, err)
 	}
 
 	// A prune collects garbage itself when it removes entries, but leases
@@ -516,9 +513,10 @@ func (srv *Server) pruneLocalCacheLocked(ctx context.Context, reason localCacheG
 		dagql.WithRemovableOnly(),
 	)
 	srv.emitPruneEvent(report.DroppedEdges)
-	if report.RemovedPersistedRootCount > 0 && reason != localCacheGCGracefulShutdown {
-		// This pass already runs in the background, and the engine is about
-		// to exit when it runs for the shutdown.
+	if report.RemovedPersistedRootCount > 0 && ctx.Err() == nil {
+		// This pass already runs in the background. The engine is about to
+		// exit when a stop has abandoned it, and the stop waits for gcmu,
+		// which the return holds while it copies databases.
 		srv.memoryReturner.returnNow()
 	}
 	if err != nil {
