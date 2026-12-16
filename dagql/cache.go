@@ -2105,6 +2105,37 @@ func (c *Cache) ReleaseSession(ctx context.Context, sessionID string) error {
 	return cleanupErr
 }
 
+// CancelOnSessionRelease calls cancel when the session that ctx runs in is
+// released (ReleaseSession), or at once when it already is. It is for work that
+// outlives the request that starts it but not its session: the release of a
+// session finishes only when the session's operations have (WaitSessionRelease),
+// so work that waits on something slow would hold the session's teardown. stop
+// ends the watch, which the work calls when it ends. A context that has no
+// cache or no session is never released, and its stop does nothing.
+func CancelOnSessionRelease(ctx context.Context, cancel context.CancelFunc) (stop func()) {
+	cache, err := EngineCache(ctx)
+	if err != nil {
+		return func() {}
+	}
+	sessionID := ""
+	if clientMetadata, err := engine.ClientMetadataFromContext(ctx); err == nil {
+		sessionID = clientMetadata.SessionID
+	}
+	state := cache.sessionLifecycle(sessionID)
+	if state == nil {
+		return func() {}
+	}
+	done := make(chan struct{})
+	go func() {
+		select {
+		case <-state.released:
+			cancel()
+		case <-done:
+		}
+	}()
+	return sync.OnceFunc(func() { close(done) })
+}
+
 // WaitSessionRelease waits for cleanup started by ReleaseSession to finish.
 // Unlike ReleaseSession, its return is a completion barrier: all per-session
 // cleanup hooks have returned and no cache operation can produce more work for

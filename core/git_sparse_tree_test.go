@@ -12,15 +12,19 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/containerd/containerd/v2/core/content"
 	"github.com/containerd/containerd/v2/core/mount"
 	"github.com/dagger/dagger/dagql"
+	"github.com/dagger/dagger/engine"
 	"github.com/dagger/dagger/engine/snapshots/config"
 	"github.com/dagger/dagger/engine/snapshots/testutil"
 	"github.com/dagger/dagger/internal/buildkit/util/compression"
 	"github.com/dagger/dagger/util/gitutil"
+	"github.com/opencontainers/go-digest"
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
 	"github.com/stretchr/testify/require"
 )
@@ -38,8 +42,8 @@ func (s *sparseManifestTestServer) Server(context.Context) (*dagql.Server, error
 	return s.srv, nil
 }
 
-// TestGitSparseTreeManifestOfAMergedRecord reads the manifest of a sparse tree
-// this engine holds only as another engine's record, as a question about it
+// TestGitSparseTreeManifestOfAMergedRecord reads the manifest of the lists of a
+// sparse tree this engine holds only as another engine's record, as a question about it
 // that misses does when loading a workspace asks it: from a context with no
 // dagql server. Failing here leaves the workspace reading its full checkout,
 // whatever the sparse tree holds.
@@ -49,7 +53,7 @@ func TestGitSparseTreeManifestOfAMergedRecord(t *testing.T) {
 	bctx, b, bsrv := transferCache(t, bStore, filepath.Join(t.TempDir(), "b.db"), "b")
 
 	ref, _ := aStore.Build(t, nil, gitSparseManifestFile, "fdagger.toml\x00agone.txt\x00")
-	original := attachTransferObject(t, actx, a, asrv, "a", "sparseTree", partTestDirectory(ref, "/"+gitSparseTreeDir))
+	original := attachTransferObject(t, actx, a, asrv, "a", "sparseLists", partTestDirectory(ref, "/"))
 	require.NoError(t, a.Evaluate(actx, original))
 
 	require.NoError(t, a.WithExportedValues(actx, dagql.ValueSelection{
@@ -81,19 +85,63 @@ func TestGitSparseTreeManifestOfAMergedRecord(t *testing.T) {
 	}))
 }
 
+// partPathContentSource serves each part an offer names from the provider of
+// the directory path its value has, so that a test whose parts are directories
+// at different paths counts what is read of each.
+type partPathContentSource map[string]content.InfoReaderProvider
+
+func (partPathContentSource) Available(dagql.PersistedPartOffer, time.Time) bool { return true }
+
+func (s partPathContentSource) Provider(_ context.Context, offer dagql.PersistedPartOffer, _ *dagql.PartDemandState) content.InfoReaderProvider {
+	return s[offer.Value.Path]
+}
+
+// mergedGitWorkspace is what serves the sparse tree of a Git workspace merged
+// from another cache: a provider of the lists' content and one of the tree's
+// files, each counting its reads, and failing them while its flag is set.
+type mergedGitWorkspace struct {
+	Lists, Tree         *testutil.Provider
+	ListsDown, TreeDown atomic.Bool
+	// ListsBlocked makes a read of the lists wait until its context is done.
+	ListsBlocked atomic.Bool
+}
+
+// mergedGitEnv is the engine that merged a Git workspace, and the workspace as
+// that engine loaded it.
+type mergedGitEnv struct {
+	Ctx   context.Context
+	Store *testutil.Store
+	Cache *dagql.Cache
+	Srv   *dagql.Server
+	Ws    *Workspace
+	// ID is the workspace's result number in the engine, and Path the file of
+	// the engine's persistence.
+	ID   uint64
+	Path string
+}
+
+// The commit's tree as a merged Git workspace's lists hold it: dagger.toml is in
+// the sparse tree and gone.txt only in the full one.
+const (
+	mergedGitManifest = "fdagger.toml\x00agone.txt\x00"
+	mergedGitObjects  = "100644 1111111111111111111111111111111111111111 dagger.toml\x00100644 2222222222222222222222222222222222222222 gone.txt\x00"
+)
+
 // withMergedGitWorkspace merges a Git workspace's record, with its sparse tree,
 // from one cache into another, and passes use the workspace as the receiving
-// engine loads it. Its sparse tree's content comes through the provider
-// wrapProvider makes.
+// engine loads it. The lists and the files of the sparse tree are two
+// directories, each served by a provider of m, which may fail its reads from
+// the start.
 func withMergedGitWorkspace(
 	t *testing.T,
-	wrapProvider func(content.InfoReaderProvider) content.InfoReaderProvider,
-	use func(ctx context.Context, bStore *testutil.Store, cache *dagql.Cache, srv *dagql.Server, ws *Workspace),
+	m *mergedGitWorkspace,
+	use func(env *mergedGitEnv),
 ) {
 	t.Helper()
 	aStore, bStore := testutil.NewStore(t), testutil.NewStore(t)
 	actx, a, asrv := transferCache(t, aStore, filepath.Join(t.TempDir(), "a.db"), "a")
-	bctx, b, bsrv := transferCache(t, bStore, filepath.Join(t.TempDir(), "b.db"), "b")
+	bPath := filepath.Join(t.TempDir(), "b.db")
+	bctx, b, bsrv := transferCache(t, bStore, bPath, "b")
 	for _, srv := range []*dagql.Server{asrv, bsrv} {
 		srv.InstallObject(dagql.NewClass(srv, dagql.ClassOpts[*GitRepository]{}))
 		srv.InstallObject(dagql.NewClass(srv, dagql.ClassOpts[*GitRef]{}))
@@ -107,26 +155,57 @@ func withMergedGitWorkspace(
 	gitRef := &gitutil.Ref{SHA: strings.Repeat("a", 40)}
 	ref := attachTransferObject(t, actx, a, asrv, "a", "ref", &GitRef{Repo: repo, Ref: gitRef, Backend: &RemoteGitRef{Ref: gitRef, repo: remote}})
 
-	snapshot, _ := aStore.Build(t, nil, gitSparseManifestFile, "fdagger.toml\x00agone.txt\x00")
-	root := attachTransferObject(t, actx, a, asrv, "a", "sparseTree", partTestDirectory(snapshot, "/"+gitSparseTreeDir))
+	listsSnapshot, _ := aStore.BuildWith(t, nil, func(root string) {
+		require.NoError(t, os.WriteFile(filepath.Join(root, gitSparseManifestFile), []byte(mergedGitManifest), 0o644))
+		require.NoError(t, os.WriteFile(filepath.Join(root, gitSparseObjectsFile), []byte(mergedGitObjects), 0o644))
+	})
+	treeSnapshot, _ := aStore.BuildWith(t, nil, func(root string) {
+		require.NoError(t, os.MkdirAll(filepath.Join(root, gitSparseTreeDir), 0o755))
+		require.NoError(t, os.WriteFile(filepath.Join(root, gitSparseTreeDir, "dagger.toml"), []byte("from the sparse tree"), 0o644))
+	})
+	lists := attachTransferObject(t, actx, a, asrv, "a", "sparseLists", partTestDirectory(listsSnapshot, "/"))
+	root := attachTransferObject(t, actx, a, asrv, "a", "sparseTree", partTestDirectory(treeSnapshot, "/"+gitSparseTreeDir))
+	require.NoError(t, a.Evaluate(actx, lists))
 	require.NoError(t, a.Evaluate(actx, root))
 
 	ws := &Workspace{Address: "https://example.com/repo.git", Cwd: "."}
-	ws.SetSource(&WorkspaceSourceGitRef{Ref: ref.Result, Sparse: &GitSparseTree{Root: root}})
+	ws.SetSource(&WorkspaceSourceGitRef{Ref: ref.Result, Sparse: &GitSparseTree{Root: root, ListsDir: lists}})
 	original := attachTransferObject(t, actx, a, asrv, "a", "workspace", ws)
 
 	require.NoError(t, a.WithExportedValues(actx, dagql.ValueSelection{
-		Roots:   []dagql.AnyResult{original},
-		Outputs: []dagql.SelectedValueOutput{{Result: root, Address: dagql.PersistedPartAddress{Part: "snapshot"}}},
+		Roots: []dagql.AnyResult{original},
+		Outputs: []dagql.SelectedValueOutput{
+			{Result: root, Address: dagql.PersistedPartAddress{Part: "snapshot"}},
+			{Result: lists, Address: dagql.PersistedPartAddress{Part: "snapshot"}},
+		},
 	}, config.RefConfig{Compression: compression.New(compression.Uncompressed)}, func(_ context.Context, exported *dagql.ExportedValues) error {
-		require.Len(t, exported.Chains.Entries, 1)
-		b.SetPartContentSource(partTestContentSource{wrapProvider(exported.Chains.Entries[0].Provider)})
+		require.Len(t, exported.Chains.Entries, 2, "the tree's chain and the lists' are offered")
+		down := func(flag *atomic.Bool) func(context.Context, ocispec.Descriptor) error {
+			return func(context.Context, ocispec.Descriptor) error {
+				if flag.Load() {
+					return errPartInjectedProvider
+				}
+				return nil
+			}
+		}
+		// The entries are in the order of the outputs.
+		m.Tree = &testutil.Provider{InfoReaderProvider: exported.Chains.Entries[0].Provider, BeforeRead: down(&m.TreeDown)}
+		m.Lists = &testutil.Provider{InfoReaderProvider: exported.Chains.Entries[1].Provider, BeforeRead: func(ctx context.Context, desc ocispec.Descriptor) error {
+			if m.ListsBlocked.Load() {
+				<-ctx.Done()
+				return context.Cause(ctx)
+			}
+			return down(&m.ListsDown)(ctx, desc)
+		}}
+		b.SetPartContentSource(partPathContentSource{"/" + gitSparseTreeDir: m.Tree, "/": m.Lists})
 		reply, err := b.MergeValues(bctx, dagql.CloudCacheID, exported.Bundle)
 		require.NoError(t, err)
 		imported := reply.Imported()
-		loaded, err := b.LoadResultByResultID(bctx, "", bsrv, imported[0].ResultID)
+		// A result is decoded on the server it is given, and the context of the
+		// load may carry none.
+		loaded, err := b.LoadResultByResultID(dagql.ContextWithServer(bctx, nil), "", bsrv, imported[0].ResultID)
 		require.NoError(t, err)
-		use(bctx, bStore, b, bsrv, loaded.(dagql.ObjectResult[*Workspace]).Self())
+		use(&mergedGitEnv{Ctx: bctx, Store: bStore, Cache: b, Srv: bsrv, Ws: loaded.(dagql.ObjectResult[*Workspace]).Self(), ID: imported[0].ResultID, Path: bPath})
 		return nil
 	}))
 }
@@ -137,34 +216,33 @@ func withMergedGitWorkspace(
 // tree, the workspace reads its config from the full tree, which checks the
 // whole repository out.
 func TestGitWorkspaceKeepsItsSparseTreeInAMergedRecord(t *testing.T) {
-	withMergedGitWorkspace(t, func(provider content.InfoReaderProvider) content.InfoReaderProvider {
-		return provider
-	}, func(ctx context.Context, _ *testutil.Store, _ *dagql.Cache, _ *dagql.Server, ws *Workspace) {
-		sparse, ok := ws.GitSparseTree()
+	t.Parallel()
+	withMergedGitWorkspace(t, &mergedGitWorkspace{}, func(env *mergedGitEnv) {
+		ctx := env.Ctx
+		sparse, ok := env.Ws.GitSparseTree()
 		require.True(t, ok, "a merged Git workspace must keep its sparse tree")
-		covered, err := GitSparseTreeCovers(ctx, sparse.Root, "dagger.toml")
+		covered, err := GitSparseTreeCovers(ctx, sparse.ListsDir, "dagger.toml")
 		require.NoError(t, err)
 		require.True(t, covered)
-		covered, err = GitSparseTreeCovers(ctx, sparse.Root, "gone.txt")
+		covered, err = GitSparseTreeCovers(ctx, sparse.ListsDir, "gone.txt")
 		require.NoError(t, err)
 		require.False(t, covered)
 	})
 }
 
 // TestGitWorkspaceReadsFullTreeWithoutSparseContent checks a merged workspace
-// whose sparse tree's content can't be had: its reads must come from the full
-// tree, with its files, and not fail. The record promises content the engine
-// doesn't hold yet, so this is where a merged sparse tree can let a read down.
+// whose sparse tree's content can't be had, its lists or its files: its reads
+// must come from the full tree, with its files, and not fail. The record
+// promises content the engine doesn't hold yet, so this is where a merged
+// sparse tree can let a read down.
 func TestGitWorkspaceReadsFullTreeWithoutSparseContent(t *testing.T) {
-	withMergedGitWorkspace(t, func(provider content.InfoReaderProvider) content.InfoReaderProvider {
-		return &testutil.Provider{
-			InfoReaderProvider: provider,
-			BeforeRead: func(context.Context, ocispec.Descriptor) error {
-				return errPartInjectedProvider
-			},
-		}
-	}, func(ctx context.Context, bStore *testutil.Store, cache *dagql.Cache, srv *dagql.Server, ws *Workspace) {
-		sparse, ok := ws.GitSparseTree()
+	t.Parallel()
+	m := &mergedGitWorkspace{}
+	m.ListsDown.Store(true)
+	m.TreeDown.Store(true)
+	withMergedGitWorkspace(t, m, func(env *mergedGitEnv) {
+		ctx, bStore, cache, srv := env.Ctx, env.Store, env.Cache, env.Srv
+		sparse, ok := env.Ws.GitSparseTree()
 		require.True(t, ok, "a merged Git workspace must keep its sparse tree")
 		installGitSparseTreeQuestions(srv)
 
@@ -192,6 +270,216 @@ func TestGitWorkspaceReadsFullTreeWithoutSparseContent(t *testing.T) {
 			_, err := sparse.ReadSource(ctx, ".", CopyFilter{Include: []string{"dagger.toml"}})
 			require.ErrorIs(t, err, errPartInjectedProvider)
 		}
+	})
+}
+
+// listsHeld is whether the engine holds the lists' snapshot of sparse.
+func listsHeld(sparse *GitSparseTree) bool {
+	_, held := sparse.ListsDir.Self().Snapshot.Peek()
+	return held
+}
+
+// treeHeld is whether the engine holds the files' snapshot of sparse.
+func treeHeld(sparse *GitSparseTree) bool {
+	_, held := sparse.Root.Self().Snapshot.Peek()
+	return held
+}
+
+// mergedGitFileDigest is what names a read of dagger.toml by its file, as the
+// lists of the merged workspaces hold it.
+func mergedGitFileDigest(t *testing.T) digest.Digest {
+	t.Helper()
+	want, ok := gitSparseTestManifest(
+		gitSparseTestEntry{gitModeFile, strings.Repeat("1", 40), "dagger.toml"},
+		gitSparseTestEntry{gitModeFile, strings.Repeat("2", 40), "gone.txt"},
+	).fileDigest("dagger.toml")
+	require.True(t, ok)
+	return want
+}
+
+// A Git workspace merged from another cache is loaded as a session loads it,
+// and loading asks for the lists of its sparse tree in the background. The
+// lists are small compared with the tree's files, so the engine comes to hold them
+// without reading any of the files, and names a read of the workspace by the
+// files it selects as the engine that made the record did. Until the lists
+// are held, a read has no such name and runs as it does without one.
+func TestGitWorkspaceHoldsItsListsWithoutItsFilesAfterAMerge(t *testing.T) {
+	t.Parallel()
+	m := &mergedGitWorkspace{}
+	withMergedGitWorkspace(t, m, func(env *mergedGitEnv) {
+		ctx := env.Ctx
+		sparse, ok := env.Ws.GitSparseTree()
+		require.True(t, ok)
+		require.Eventually(t, func() bool { return listsHeld(sparse) }, 30*time.Second, 5*time.Millisecond, "the lists are asked for when the workspace is loaded")
+		require.Positive(t, m.Lists.Reads.Load(), "they came from the record's content")
+		require.False(t, treeHeld(sparse), "the tree's files are not held")
+
+		got, ok := sparse.FileDigest(ctx, "dagger.toml")
+		require.True(t, ok, "a read is named by the files it selects once the lists are held")
+		require.Equal(t, mergedGitFileDigest(t), got)
+		_, ok = sparse.CopyDigest(ctx, "", CopyFilter{Include: []string{"*.toml"}}, false)
+		require.True(t, ok)
+		require.Zero(t, m.Tree.Reads.Load(), "naming reads read none of the tree's files")
+		require.False(t, treeHeld(sparse))
+	})
+}
+
+// The lists are asked for once. A call that finds them not held starts no
+// second fetch, which a workspace's every read would make, and one that can't
+// get them leaves the reads that ask unnamed. A fetch that failed doesn't
+// stop a tree that is loaded again from asking: it is not held, and the next
+// load asks.
+func TestGitWorkspaceAsksForItsListsOnce(t *testing.T) {
+	t.Parallel()
+	m := &mergedGitWorkspace{}
+	m.ListsDown.Store(true)
+	withMergedGitWorkspace(t, m, func(env *mergedGitEnv) {
+		ctx := env.Ctx
+		sparse, ok := env.Ws.GitSparseTree()
+		require.True(t, ok)
+		require.Eventually(t, func() bool { return m.Lists.Reads.Load() > 0 }, 30*time.Second, 5*time.Millisecond, "loading asked for the lists")
+		// Wait until the attempt that failed has stopped reading.
+		var last int64
+		var still int
+		require.Eventually(t, func() bool {
+			now := m.Lists.Reads.Load()
+			if now == last {
+				still++
+			} else {
+				still = 0
+			}
+			last = now
+			return still >= 3
+		}, 30*time.Second, 100*time.Millisecond)
+		attempts := m.Lists.Reads.Load()
+		require.False(t, listsHeld(sparse))
+		_, ok = sparse.FileDigest(ctx, "dagger.toml")
+		require.False(t, ok, "a read has no name where the lists are not held")
+
+		for range 5 {
+			sparse.DemandLists(ctx, env.Srv)
+			_, ok = sparse.FileDigest(ctx, "dagger.toml")
+			require.False(t, ok)
+		}
+		require.Never(t, func() bool { return m.Lists.Reads.Load() > attempts }, 500*time.Millisecond, 10*time.Millisecond, "the lists were asked for again")
+
+		// The tree as another load makes it asks again, and gets them now.
+		m.ListsDown.Store(false)
+		reloaded := &GitSparseTree{Root: sparse.Root, ListsDir: sparse.ListsDir}
+		reloaded.DemandLists(ctx, env.Srv)
+		require.Eventually(t, func() bool { return listsHeld(reloaded) }, 30*time.Second, 5*time.Millisecond)
+		got, ok := reloaded.FileDigest(ctx, "dagger.toml")
+		require.True(t, ok)
+		require.Equal(t, mergedGitFileDigest(t), got)
+		require.Zero(t, m.Tree.Reads.Load())
+	})
+}
+
+// requestScopeContext is ctx as a request of the engine has it: under a scope
+// that holds a lease of the request, which the caller releases when the request
+// returns.
+func requestScopeContext(t *testing.T, ctx context.Context, session string) (context.Context, *engine.ClientLifecycleLease) {
+	t.Helper()
+	var newLease func(engine.ClientLeaseKind, string) *engine.ClientLifecycleLease
+	newLease = func(kind engine.ClientLeaseKind, owner string) *engine.ClientLifecycleLease {
+		return engine.NewClientLifecycleLease(kind, owner, nil, func(kind engine.ClientLeaseKind, owner string) (*engine.ClientLifecycleLease, error) {
+			return newLease(kind, owner), nil
+		})
+	}
+	request := newLease(engine.ClientLeaseRequest, "request")
+	scope, err := engine.NewClientScope(&engine.ClientMetadata{ClientID: session, SessionID: session}, request)
+	require.NoError(t, err)
+	scoped, err := engine.ContextWithClientScope(ctx, scope)
+	require.NoError(t, err)
+	return scoped, request
+}
+
+// The request that loads a workspace returns before the lists are fetched, and
+// releases its lease of the client's scope. The fetch holds one of its own, which
+// it took while the request's was held, so that the lists are had all the same.
+func TestGitWorkspaceAsksForItsListsAfterItsRequestReturns(t *testing.T) {
+	t.Parallel()
+	m := &mergedGitWorkspace{}
+	m.ListsDown.Store(true)
+	withMergedGitWorkspace(t, m, func(env *mergedGitEnv) {
+		sparse, ok := env.Ws.GitSparseTree()
+		require.True(t, ok)
+		// The load's own attempt has failed and stopped.
+		var last int64
+		var still int
+		require.Eventually(t, func() bool {
+			now := m.Lists.Reads.Load()
+			if now > 0 && now == last {
+				still++
+			} else {
+				still = 0
+			}
+			last = now
+			return still >= 3
+		}, 30*time.Second, 100*time.Millisecond)
+		require.False(t, listsHeld(sparse))
+		m.ListsDown.Store(false)
+
+		ctx, request := requestScopeContext(t, env.Ctx, "b")
+		fresh := &GitSparseTree{Root: sparse.Root, ListsDir: sparse.ListsDir}
+		fresh.DemandLists(ctx, env.Srv)
+		request.Release()
+		require.Eventually(t, func() bool { return listsHeld(fresh) }, 30*time.Second, 5*time.Millisecond, "the fetch outlives the request that asked for it")
+	})
+}
+
+// A fetch of the lists that has stalled doesn't hold the release of its
+// session: the release waits for every operation of the session, so the fetch
+// ends when the release starts.
+func TestGitWorkspaceDoesNotHoldItsSessionForItsLists(t *testing.T) {
+	t.Parallel()
+	m := &mergedGitWorkspace{}
+	m.ListsBlocked.Store(true)
+	withMergedGitWorkspace(t, m, func(env *mergedGitEnv) {
+		require.Eventually(t, func() bool { return m.Lists.Reads.Load() > 0 }, 30*time.Second, 5*time.Millisecond, "loading asked for the lists, and the fetch stalls")
+		require.NoError(t, env.Cache.ReleaseSession(env.Ctx, "b"))
+		waitCtx, cancel := context.WithTimeout(env.Ctx, 10*time.Second)
+		defer cancel()
+		require.NoError(t, env.Cache.WaitSessionRelease(waitCtx, "b"), "the release of the session waits for a fetch of the lists that stalls")
+	})
+}
+
+// A Git workspace restored after the engine restarts has the lists of its
+// sparse tree as it had them, restored lazily like any directory, and asks for
+// them when it is loaded: the lists' result is part of the workspace's record,
+// so a restart keeps it, and the files' snapshot is still not held.
+func TestGitWorkspaceAsksForItsRestoredLists(t *testing.T) {
+	t.Parallel()
+	m := &mergedGitWorkspace{}
+	withMergedGitWorkspace(t, m, func(env *mergedGitEnv) {
+		sparse, ok := env.Ws.GitSparseTree()
+		require.True(t, ok)
+		require.Eventually(t, func() bool { return listsHeld(sparse) }, 30*time.Second, 5*time.Millisecond)
+
+		require.NoError(t, env.Cache.ReleaseSession(env.Ctx, "b"))
+		require.NoError(t, env.Cache.Close(env.Ctx))
+		env.Store.Reload(t)
+		bctx, b, bsrv := transferCache(t, env.Store, env.Path, "restart")
+		require.Equal(t, dagql.CachePersistenceResetNone, b.PersistenceResetReason())
+		for _, class := range []func(*dagql.Server){
+			func(srv *dagql.Server) { srv.InstallObject(dagql.NewClass(srv, dagql.ClassOpts[*GitRepository]{})) },
+			func(srv *dagql.Server) { srv.InstallObject(dagql.NewClass(srv, dagql.ClassOpts[*GitRef]{})) },
+			func(srv *dagql.Server) { srv.InstallObject(dagql.NewClass(srv, dagql.ClassOpts[*Workspace]{})) },
+		} {
+			class(bsrv)
+		}
+		b.SetPartContentSource(partPathContentSource{"/" + gitSparseTreeDir: m.Tree, "/": m.Lists})
+		loaded, err := b.LoadResultByResultID(dagql.ContextWithServer(bctx, nil), "restart", bsrv, env.ID)
+		require.NoError(t, err)
+		restored, ok := loaded.(dagql.ObjectResult[*Workspace]).Self().GitSparseTree()
+		require.True(t, ok)
+		require.NotNil(t, restored.ListsDir.Self(), "the lists are part of the restored record")
+		require.Eventually(t, func() bool { return listsHeld(restored) }, 30*time.Second, 5*time.Millisecond, "loading the restored workspace asks for its lists")
+		require.False(t, treeHeld(restored))
+		require.Zero(t, m.Tree.Reads.Load())
+		got, ok := restored.FileDigest(bctx, "dagger.toml")
+		require.True(t, ok)
+		require.Equal(t, mergedGitFileDigest(t), got)
 	})
 }
 
@@ -769,9 +1057,9 @@ func TestGitSparseDirs(t *testing.T) {
 	require.Empty(t, gitSparseDirs([]string{"only.txt"}))
 }
 
-// A sparse tree's lists beside its files are written in path order, so two
-// runs of one commit write the same bytes: __sparseWorkspaceTree declares
-// that its content follows from its inputs. A tree of many paths ranged in
+// A sparse tree's lists are written in path order, so two runs of one commit
+// write the same bytes: __sparseWorkspaceLists declares that its content
+// follows from its inputs. A tree of many paths ranged in
 // map order would write them in another order nearly every time.
 func TestGitSparseTreeListsAreInPathOrder(t *testing.T) {
 	t.Parallel()
@@ -795,16 +1083,12 @@ func TestGitSparseTreeListsAreInPathOrder(t *testing.T) {
 	}
 	require.Equal(t, objects.String(), string(files.objectList()))
 
-	root := t.TempDir()
-	require.NoError(t, files.writeSubmodulesManifest(root))
-	manifest, err := os.ReadFile(filepath.Join(root, gitSparseManifestFile))
-	require.NoError(t, err)
-	require.Equal(t, gitlinks.String(), string(manifest))
+	require.Equal(t, gitlinks.String(), string(files.submodulesManifest()))
 }
 
 // A sparse tree's files have the times a full checkout of the commit gives the
 // same paths, those of their object IDs, so what a read selects is the same
-// from either. Its lists beside tree/, and every directory, keep the fixed time.
+// from either. Its lists, and every directory, keep the fixed time.
 func TestGitSparseTreeFilesHaveTheirObjectTimes(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()
@@ -827,12 +1111,16 @@ func TestGitSparseTreeFilesHaveTheirObjectTimes(t *testing.T) {
 	git := gitutil.NewGitCLI(gitutil.WithGitDir(filepath.Join(source, ".git")))
 	files, err := loadGitTreeFiles(ctx, &RemoteGitRepository{URL: &gitutil.GitURL{Scheme: "file", Path: source}}, git, sha)
 	require.NoError(t, err)
+	// The lists and the tree are two snapshots, as __sparseWorkspaceLists and
+	// __sparseWorkspaceTree write them.
+	manifest := files.sparseManifest([]string{"a.txt", "dir/deeper/c.txt"})
+	lists := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(lists, gitSparseObjectsFile), files.objectList(), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(lists, gitSparseManifestFile), manifest, 0o600))
+	require.NoError(t, normalizeGitCheckoutTimes(ctx, lists, "", nil))
 	root := t.TempDir()
-	manifest, err := files.writeSparseTree(ctx, root, []string{"a.txt", "dir/deeper/c.txt"})
-	require.NoError(t, err)
+	require.NoError(t, files.writeSparseTree(ctx, root, parseGitSparseManifest(manifest).entries))
 	require.NoError(t, files.writeSparseDirs(root))
-	require.NoError(t, os.WriteFile(filepath.Join(root, gitSparseObjectsFile), files.objectList(), 0o600))
-	require.NoError(t, os.WriteFile(filepath.Join(root, gitSparseManifestFile), manifest, 0o600))
 	require.NoError(t, normalizeGitCheckoutTimes(ctx, root, "", files.checkoutObjects()))
 
 	// The paths written are the two selected, and the symlink every sparse tree holds.
@@ -855,7 +1143,7 @@ func TestGitSparseTreeFilesHaveTheirObjectTimes(t *testing.T) {
 	}
 
 	for _, list := range []string{gitSparseObjectsFile, gitSparseManifestFile} {
-		info, err := os.Lstat(filepath.Join(root, list))
+		info, err := os.Lstat(filepath.Join(lists, list))
 		require.NoError(t, err)
 		require.Equal(t, gitCheckoutTime.Unix(), info.ModTime().Unix(), list)
 	}

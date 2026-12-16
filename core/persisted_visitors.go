@@ -692,6 +692,9 @@ func visitPersistedWorkspaceSourceRefs(w *persistedRefWalker, src *persistedWork
 	if err := w.child("sparseResultID", &src.SparseResultID); err != nil {
 		return err
 	}
+	if err := w.child("sparseListsResultID", &src.SparseListsResultID); err != nil {
+		return err
+	}
 	if err := w.child("changesID", &src.ChangesID); err != nil {
 		return err
 	}

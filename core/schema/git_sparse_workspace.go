@@ -22,27 +22,68 @@ type sparseWorkspaceTreeArgs struct {
 	Cwd string
 }
 
+// pinnedSparseWorkspaceRef reports, for a field of the sparse workspace tree,
+// the ref it is selected on, or the selection that makes it so. It is pinned
+// like a tree without .git: the commit alone decides these files, so a later
+// selection by SHA must not reuse a mutable branch's recipe. A remote ref with
+// no name was already looked up by a full SHA through a pinned recipe, as tree
+// keeps it, so its sparse tree is its own.
+func pinnedSparseWorkspaceRef(ctx context.Context, srv *dagql.Server, parent dagql.ObjectResult[*core.GitRef], field string, args sparseWorkspaceTreeArgs, inst *dagql.ObjectResult[*core.Directory]) (done bool, _ error) {
+	ref := parent.Self()
+	_, remote := ref.Repo.Self().Backend.(*core.RemoteGitRepository)
+	if ref.Ref.Name == ref.Ref.SHA || (ref.Ref.Name == "" && remote) {
+		return false, nil
+	}
+	err := srv.Select(ctx, ref.Repo, inst,
+		dagql.Selector{Field: "ref", Args: []dagql.NamedInput{{Name: "name", Value: dagql.NewString(ref.Ref.SHA)}}},
+		dagql.Selector{Field: field, Args: []dagql.NamedInput{{Name: "cwd", Value: dagql.NewString(args.Cwd)}}},
+	)
+	return true, err
+}
+
+// sparseWorkspaceLists is the manifest and objects lists of a commit's tree:
+// what loading a workspace at it reads, and all a read needs to be identified by
+// the files it selects. The files themselves are __sparseWorkspaceTree's.
+func (s *gitSchema) sparseWorkspaceLists(ctx context.Context, parent dagql.ObjectResult[*core.GitRef], args sparseWorkspaceTreeArgs) (inst dagql.ObjectResult[*core.Directory], _ error) {
+	srv, err := core.CurrentDagqlServer(ctx)
+	if err != nil {
+		return inst, err
+	}
+	if done, err := pinnedSparseWorkspaceRef(ctx, srv, parent, "__sparseWorkspaceLists", args, &inst); done {
+		return inst, err
+	}
+	backend, ok := parent.Self().Backend.(*core.RemoteGitRef)
+	if !ok {
+		return inst, fmt.Errorf("sparse workspace lists: %T is not a remote ref", parent.Self().Backend)
+	}
+	// The same key as the tree's, apart from its first word, which is the
+	// lists': the two builds are not one.
+	refDigest, err := parent.ContentPreferredDigest(ctx)
+	if err != nil {
+		return inst, err
+	}
+	dir, err := backend.SparseWorkspaceLists(ctx, srv, hashutil.HashStrings("lists", refDigest.String(), args.Cwd).String(), func(ctx context.Context, files *core.GitTreeFiles) ([]string, error) {
+		return planGitWorkspaceFiles(ctx, files, args.Cwd)
+	})
+	if err != nil {
+		return inst, err
+	}
+	return dagql.NewObjectResultForCurrentCall(ctx, srv, dir)
+}
+
+// sparseWorkspaceTree is the files of a commit that the lists
+// (__sparseWorkspaceLists) mark as held, with only those fetched.
 func (s *gitSchema) sparseWorkspaceTree(ctx context.Context, parent dagql.ObjectResult[*core.GitRef], args sparseWorkspaceTreeArgs) (inst dagql.ObjectResult[*core.Directory], _ error) {
 	srv, err := core.CurrentDagqlServer(ctx)
 	if err != nil {
 		return inst, err
 	}
-	// Pinned like a tree without .git: the commit alone decides these files, so
-	// a later selection by SHA must not reuse a mutable branch's recipe. A
-	// remote ref with no name was already looked up by a full SHA through a
-	// pinned recipe, as tree keeps it, so its sparse tree is its own.
-	ref := parent.Self()
-	_, remote := ref.Repo.Self().Backend.(*core.RemoteGitRepository)
-	if ref.Ref.Name != ref.Ref.SHA && (ref.Ref.Name != "" || !remote) {
-		err := srv.Select(ctx, ref.Repo, &inst,
-			dagql.Selector{Field: "ref", Args: []dagql.NamedInput{{Name: "name", Value: dagql.NewString(ref.Ref.SHA)}}},
-			dagql.Selector{Field: "__sparseWorkspaceTree", Args: []dagql.NamedInput{{Name: "cwd", Value: dagql.NewString(args.Cwd)}}},
-		)
+	if done, err := pinnedSparseWorkspaceRef(ctx, srv, parent, "__sparseWorkspaceTree", args, &inst); done {
 		return inst, err
 	}
-	backend, ok := ref.Backend.(*core.RemoteGitRef)
+	backend, ok := parent.Self().Backend.(*core.RemoteGitRef)
 	if !ok {
-		return inst, fmt.Errorf("sparse workspace tree: %T is not a remote ref", ref.Backend)
+		return inst, fmt.Errorf("sparse workspace tree: %T is not a remote ref", parent.Self().Backend)
 	}
 	// What the tree holds follows from the ref and the directory. The ref's
 	// content digest is the same in every session that holds the same
@@ -52,9 +93,14 @@ func (s *gitSchema) sparseWorkspaceTree(ctx context.Context, parent dagql.Object
 	if err != nil {
 		return inst, err
 	}
-	dir, err := backend.SparseTree(ctx, srv, hashutil.HashStrings(refDigest.String(), args.Cwd).String(), func(ctx context.Context, files *core.GitTreeFiles) ([]string, error) {
-		return planGitWorkspaceFiles(ctx, files, args.Cwd)
-	})
+	var lists dagql.ObjectResult[*core.Directory]
+	if err := srv.Select(ctx, parent, &lists, dagql.Selector{
+		Field: "__sparseWorkspaceLists",
+		Args:  []dagql.NamedInput{{Name: "cwd", Value: dagql.NewString(args.Cwd)}},
+	}); err != nil {
+		return inst, err
+	}
+	dir, err := backend.SparseTree(ctx, srv, hashutil.HashStrings(refDigest.String(), args.Cwd).String(), lists)
 	if err != nil {
 		return inst, err
 	}
@@ -242,17 +288,17 @@ func gitWorkspaceModuleConfig(ctx context.Context, files *core.GitTreeFiles, dir
 // sparseTreeFields are the questions about a sparse workspace tree that
 // sessions ask under no cached call: whether looking a path up in it answers
 // as the full checkout does, which workspace detection and the config readers
-// ask in every session (core.GitSparseTree). Each is a call on the tree, so a
-// hit answers it from the call's record without the tree's files. It's a
-// function of the tree alone, whose recipe holds its commit and workspace
-// directory. On a directory that isn't a sparse workspace tree, which has no
-// list beside it, it fails.
+// ask in every session (core.GitSparseTree). Each is a call on the tree's lists,
+// so a hit answers it from the call's record without the lists or the tree's
+// files. It's a function of the lists alone, whose recipe holds its commit and
+// workspace directory. On a directory that isn't a sparse workspace tree's
+// lists, it fails.
 func (s *gitSchema) sparseTreeFields() dagql.Fields[*core.Directory] {
 	return dagql.Fields[*core.Directory]{
 		dagql.NodeFunc("__gitSparseCovers", s.gitSparseCovers).
 			View(AfterVersion("v1.0.0-beta.26")).
 			IsPersistable().
-			Doc(`(Internal-only) Whether looking the path up in this sparse workspace tree answers as the full checkout does.`).
+			Doc(`(Internal-only) Whether looking the path up in the sparse workspace tree these lists belong to answers as the full checkout does.`).
 			Args(dagql.Arg("path").Doc("The path, from the repository's root.")),
 	}
 }

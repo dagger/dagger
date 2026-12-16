@@ -1175,10 +1175,9 @@ type FieldSpec struct {
 	// declare it: two runs of it over the same inputs give the same result,
 	// every byte of what an engine stores and sends of it, file times left
 	// out. For a directory that is its whole snapshot, not only the path the
-	// directory names, which is all core's content digest covers: a sparse
-	// tree keeps its lists beside its files. Nothing it writes may come from
-	// the order of a map's walk or of goroutines finishing, from a clock or a
-	// random id, or from the engine's own state. Another
+	// directory names, which is all core's content digest covers. Nothing it
+	// writes may come from the order of a map's walk or of goroutines finishing,
+	// from a clock or a random id, or from the engine's own state. Another
 	// cache's run of such a call is then the same result as this cache's own
 	// wherever their inputs are, and the next run gives the content a stored
 	// run has: a stored value over it goes out without its content
