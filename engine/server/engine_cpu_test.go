@@ -22,12 +22,16 @@ func spin(d time.Duration) {
 
 // spinUntil keeps one goroutine busy until stop closes.
 func spinUntil(stop <-chan struct{}) {
-	for {
-		select {
-		case <-stop:
-			return
-		default:
-		}
+	for !isClosed(stop) {
+	}
+}
+
+func isClosed(c <-chan struct{}) bool {
+	select {
+	case <-c:
+		return true
+	default:
+		return false
 	}
 }
 
