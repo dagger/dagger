@@ -21,15 +21,20 @@ import (
 func main() {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	target := core.NewSocketListener()
-	if len(os.Args) > 1 {
-		if os.Args[1] == "client" {
-			if err := client(ctx, len(os.Args) > 2 && os.Args[2] == "direct"); err != nil {
-				log.Fatal(err)
-			}
-			return
+	if len(os.Args) > 1 && os.Args[1] == "client" {
+		if err := client(ctx, len(os.Args) > 2 && os.Args[2] == "direct"); err != nil {
+			log.Fatal(err)
 		}
-		if os.Args[1] == "" {
+		return
+	}
+	var target *core.SocketListener
+	if len(os.Args) == 1 || os.Args[1] == "" {
+		var err error
+		target, err = core.NewSocketListener(ctx)
+		if err != nil {
+			log.Fatal(err)
+		}
+		if len(os.Args) > 1 {
 			id, err := target.ID(ctx)
 			if err != nil {
 				log.Fatal(err)
@@ -39,6 +44,7 @@ func main() {
 			}
 			return
 		}
+	} else {
 		// The entrypoint passes the JSON scalar as a string of JSON text.
 		var payload string
 		if err := json.NewDecoder(os.Stdin).Decode(&payload); err != nil {

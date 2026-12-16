@@ -4160,7 +4160,8 @@ func (ContainerSuite) TestRegistryAuthProvider(ctx context.Context, t *testctx.T
 	dag := sdkcore.NewQuery(c)
 	const repo = "registry-auth-provider"
 	ref := privateRegistryRef(repo)
-	listener := dag.SocketListener()
+	listener, err := dag.SocketListener(ctx)
+	require.NoError(t, err)
 	var pulled, pushed atomic.Bool
 	srv, err := registryauth.Serve(ctx, listener, func(_ context.Context, host, path string, push bool) (string, string, error) {
 		if host != privateRegistryHost || path != repo {

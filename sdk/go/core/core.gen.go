@@ -19049,6 +19049,7 @@ type Query struct {
 	id               *ID
 	serveModule      *Void
 	setSessionTitle  *Void
+	socketListener   *ID
 	version          *string
 }
 
@@ -19868,14 +19869,18 @@ func (r *Query) SetSessionTitle(ctx context.Context, title string) error {
 	return q.Execute(ctx)
 }
 
-// Create a new socket listener. The SDK registers a server for its ID separately.
-func (r *Query) SocketListener() *SocketListener {
-	q := selectNode(r.query.Root(), &SocketListener{query: r.query.Select("socketListener")}, "SocketListener")
+// Allocate a socket listener and return its ID. The SDK registers the server separately.
+func (r *Query) SocketListener(ctx context.Context) (*SocketListener, error) {
+	q := r.query.Select("socketListener")
 
-	return &SocketListener{
-		query:     q,
-		refetchID: true,
+	var id ID
+	if err := q.Bind(&id).Execute(ctx); err != nil {
+		return nil, err
 	}
+	return &SocketListener{
+		query: selectNode(q.Root(), id, "SocketListener"),
+		id:    &id,
+	}, nil
 }
 
 // Creates source map metadata.
@@ -28253,10 +28258,10 @@ func SetSessionTitle(ctx context.Context, title string) error {
 	return root.SetSessionTitle(ctx, title)
 }
 
-// Create a new socket listener. The SDK registers a server for its ID separately.
-func NewSocketListener() *SocketListener {
+// Allocate a socket listener and return its ID. The SDK registers the server separately.
+func NewSocketListener(ctx context.Context) (*SocketListener, error) {
 	root := initRoot()
-	return root.SocketListener()
+	return root.SocketListener(ctx)
 }
 
 // Creates source map metadata.

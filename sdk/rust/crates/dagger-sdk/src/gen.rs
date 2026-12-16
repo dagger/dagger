@@ -17308,14 +17308,19 @@ impl Query {
         let query = self.selection.select("defaultPlatform");
         query.execute(self.graphql_client.clone()).await
     }
-    /// Create a new socket listener. The SDK registers a server for its ID separately.
-    pub fn socket_listener(&self) -> SocketListener {
+    /// Allocate a socket listener and return its ID. The SDK registers the server separately.
+    pub async fn socket_listener(&self) -> Result<SocketListener, DaggerError> {
         let query = self.selection.select("socketListener");
-        SocketListener {
+        let id: Id = query.execute(self.graphql_client.clone()).await?;
+        Ok(SocketListener {
             proc: self.proc.clone(),
-            selection: query,
+            selection: query
+                .root()
+                .select("node")
+                .arg("id", &id.0)
+                .inline_fragment("SocketListener"),
             graphql_client: self.graphql_client.clone(),
-        }
+        })
     }
     /// A service with no endpoints. Add endpoints with Service.withEndpoint.
     pub fn service(&self) -> Service {

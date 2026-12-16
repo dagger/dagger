@@ -51,7 +51,7 @@ func Connect(connections ...*dagger.Client) *Client {
 	if len(connections) == 1 {
 		connection = connections[0]
 	}
-	q := querybuilder.Query().Client(dagger.ModuleGraphQLClient(connection, "github.com/dagger/python-sdk@v1.11.0", "566ab9a0ad384ac135546e66e506bd1e825e0bc2"))
+	q := querybuilder.Query().Client(dagger.ModuleGraphQLClient(connection, "github.com/dagger/python-sdk@e533b08fdeaf2df4b96b072e736eec05d70ce111", "e533b08fdeaf2df4b96b072e736eec05d70ce111"))
 	return &Client{Query: &Query{query: q}}
 }
 

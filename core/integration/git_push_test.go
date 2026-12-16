@@ -191,7 +191,8 @@ func (GitSuite) TestPushHTTPAuth(ctx context.Context, t *testctx.T) {
 	result, err := pushGitRef(ctx, c, ws.Git().Head(), repo, "new", nil)
 	require.NoError(t, err)
 	require.Equal(t, "CREATED", result.Disposition)
-	listener := core.NewQuery(c).SocketListener()
+	listener, err := core.NewQuery(c).SocketListener(ctx)
+	require.NoError(t, err)
 	srv, err := githttpauth.Serve(ctx, listener, func(_ context.Context, remote string) (string, string, error) {
 		if remote != url {
 			return "", "", fmt.Errorf("unexpected remote")

@@ -1531,7 +1531,8 @@ func (GitSuite) TestHTTPAuthProvider(ctx context.Context, t *testctx.T) {
 	dag := core.NewQuery(c)
 	daemon, remote := gitServiceHTTPWithBranch(ctx, t, c, "", dag.Directory().WithNewFile("README.md", "private"), "main", "app", dag.SetSecret("target", "foobar"))
 	serve := func(deny bool) *core.GitHTTPAuthProvider {
-		listener := dag.SocketListener()
+		listener, err := dag.SocketListener(ctx)
+		require.NoError(t, err)
 		srv, err := githttpauth.Serve(ctx, listener, func(_ context.Context, url string) (string, string, error) {
 			if deny || url != remote {
 				return "", "", errors.New("sensitive failure")

@@ -17322,6 +17322,7 @@ export class Client extends BaseClient {
   private readonly _defaultPlatform?: Platform = undefined
   private readonly _serveModule?: Void = undefined
   private readonly _setSessionTitle?: Void = undefined
+  private readonly _socketListener?: ID = undefined
   private readonly _version?: string = undefined
 
   /**
@@ -17334,6 +17335,7 @@ export class Client extends BaseClient {
     _defaultPlatform?: Platform,
     _serveModule?: Void,
     _setSessionTitle?: Void,
+    _socketListener?: ID,
     _version?: string,
   ) {
     super(ctx)
@@ -17343,6 +17345,7 @@ export class Client extends BaseClient {
     this._defaultPlatform = _defaultPlatform
     this._serveModule = _serveModule
     this._setSessionTitle = _setSessionTitle
+    this._socketListener = _socketListener
     this._version = _version
   }
 
@@ -17817,11 +17820,14 @@ export class Client extends BaseClient {
   }
 
   /**
-   * Create a new socket listener. The SDK registers a server for its ID separately.
+   * Allocate a socket listener and return its ID. The SDK registers the server separately.
    */
-  socketListener = (): SocketListener => {
+  socketListener = async (): Promise<SocketListener> => {
     const ctx = this._ctx.select("socketListener")
-    return new SocketListener(ctx)
+
+    const response: Awaited<ID> = await ctx.execute()
+
+    return new SocketListener(ctx.copy().selectNode(response, "SocketListener"))
   }
 
   /**

@@ -32,11 +32,17 @@ func (s *serviceEndpointSchema) Install(srv *dagql.Server) {
 	}.Install(srv)
 
 	dagql.Fields[*core.Query]{
-		dagql.Func("socketListener", newSocketListener).
+		dagql.Func("__newSocketListener", newSocketListener).
 			View(serviceEndpointsView).
 			WithInput(dagql.PerCallInput).
 			NotReplayable("A socket listener belongs to the session that created it").
-			Doc(`Create a new socket listener. The SDK registers a server for its ID separately.`),
+			Doc("Allocate the session object whose ID socketListener returns."),
+
+		dagql.Func("socketListener", socketListener).
+			View(serviceEndpointsView).
+			WithInput(dagql.PerCallInput).
+			NotReplayable("A socket listener belongs to the session that created it").
+			Doc(`Allocate a socket listener and return its ID. The SDK registers the server separately.`),
 
 		dagql.Func("service", s.service).
 			View(serviceEndpointsView).
