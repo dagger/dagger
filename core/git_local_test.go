@@ -67,6 +67,9 @@ func TestLocalGitTreeCheckout(t *testing.T) {
 			actual := t.TempDir()
 			require.NoError(t, doLocalGitTreeCheckout(ctx, gitutil.NewGitCLI(gitutil.WithDir(tc.dir)), localTreeCheckoutCLI(actual), nil, tc.dir, ref))
 			require.Equal(t, localTreeSnapshot(t, baseline), localTreeSnapshot(t, actual))
+			objects := gitTreeObjects(t, tc.dir, tc.sha, "")
+			requireGitObjectTimes(t, baseline, objects)
+			requireGitObjectTimes(t, actual, objects)
 			require.NoDirExists(t, filepath.Join(actual, ".git"))
 			require.Equal(t, before, historySnapshot(t, tc.dir), "source must remain immutable")
 		})
@@ -144,8 +147,13 @@ func TestLocalGitTreeCheckoutFailure(t *testing.T) {
 
 func TestLocalGitTreeCheckoutSubmodules(t *testing.T) {
 	ctx := context.Background()
+	// The submodule has one of its own, so that a nested one is checked too.
+	inner := historyRepo(t, "sha1")
+	historyCommit(t, inner, "file", "inner submodule")
 	sub := historyRepo(t, "sha1")
 	historyCommit(t, sub, "file", "submodule")
+	gitMirrorTestRun(t, sub, "-c", "protocol.file.allow=always", "submodule", "add", inner, "inner")
+	gitMirrorTestRun(t, sub, "commit", "-am", "add inner submodule")
 	source := historyRepo(t, "sha1")
 	historyCommit(t, source, "file", "parent")
 	gitMirrorTestRun(t, source, "-c", "protocol.file.allow=always", "submodule", "add", sub, "sub")
@@ -172,6 +180,23 @@ func TestLocalGitTreeCheckoutSubmodules(t *testing.T) {
 	data, err := os.ReadFile(filepath.Join(actual, "sub", "file"))
 	require.NoError(t, err)
 	require.Equal(t, "submodule", string(data))
+	data, err = os.ReadFile(filepath.Join(actual, "sub", "inner", "file"))
+	require.NoError(t, err)
+	require.Equal(t, "inner submodule", string(data))
+
+	// A submodule's files get the times of their object IDs in their own
+	// repository, read here from each repository's commit. The submodules' own
+	// .git files are no objects: they keep the fixed time.
+	objects := gitTreeObjects(t, source, ref.SHA, "")
+	for p, oid := range gitTreeObjects(t, sub, "HEAD", "sub") {
+		objects[p] = oid
+	}
+	for p, oid := range gitTreeObjects(t, inner, "HEAD", "sub/inner") {
+		objects[p] = oid
+	}
+	require.Contains(t, objects, "sub/inner/file")
+	requireGitObjectTimes(t, baseline, objects)
+	requireGitObjectTimes(t, actual, objects)
 }
 
 func assertLocalTreeCheckout(t *testing.T, dir string, err error) {

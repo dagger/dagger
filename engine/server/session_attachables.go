@@ -31,6 +31,9 @@ type sessionAttachableManager struct {
 	// that know their attachables come from an exec's helper treat a missing
 	// entry as the exec having ended (see Wait).
 	expected map[string]*expectedAttachables
+	// healthInterval is how often the engine checks that registered
+	// attachables still answer.
+	healthInterval time.Duration
 }
 
 type expectedAttachables struct {
@@ -41,6 +44,10 @@ type expectedAttachables struct {
 // over.
 var errExecEnded = errors.New("the exec ended before its Dagger session helper connected")
 
+// errHealthChecksFailed is why the engine closes a client's attachables
+// connection when they fail its health checks.
+var errHealthChecksFailed = errors.New("its health checks failed twice")
+
 type sessionAttachableCaller struct {
 	ctx       context.Context
 	conn      *grpc.ClientConn
@@ -49,9 +56,10 @@ type sessionAttachableCaller struct {
 
 func newSessionAttachableManager() *sessionAttachableManager {
 	return &sessionAttachableManager{
-		callers:  map[string]*sessionAttachableCaller{},
-		waiters:  map[string][]chan struct{}{},
-		expected: map[string]*expectedAttachables{},
+		callers:        map[string]*sessionAttachableCaller{},
+		waiters:        map[string][]chan struct{}{},
+		expected:       map[string]*expectedAttachables{},
+		healthInterval: 5 * time.Second,
 	}
 }
 
@@ -59,7 +67,17 @@ func (m *sessionAttachableManager) Register(ctx context.Context, clientID string
 	ctx, cancel := context.WithCancelCause(ctx)
 	defer cancel(context.Canceled)
 
-	ctx, cc, err := attachableClientConn(ctx, conn)
+	// A nested exec's session helper exits once the engine closes its
+	// connection, and /.init then reports only that it exited, with status 0.
+	// Waits get why the engine closed it instead, kept before the connection
+	// closes so that the helper's report can't come first.
+	ctx, cc, err := attachableClientConn(ctx, conn, m.healthInterval, func(cause error) {
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		if exp := m.expected[clientID]; exp != nil && exp.err == nil {
+			exp.err = fmt.Errorf("the engine closed its connection to the Dagger session helper in this container: %w", cause)
+		}
+	})
 	if err != nil {
 		return err
 	}
@@ -230,7 +248,11 @@ func (caller *sessionAttachableCaller) Conn() *grpc.ClientConn {
 	return caller.conn
 }
 
-func attachableClientConn(ctx context.Context, conn net.Conn) (context.Context, *grpc.ClientConn, error) {
+// attachableClientConn makes a gRPC client of the attachables served on conn,
+// and returns a context that ends with them. They end, after failHealth is
+// called with why, when they fail its health checks (see
+// monitorAttachableHealth).
+func attachableClientConn(ctx context.Context, conn net.Conn, healthInterval time.Duration, failHealth func(error)) (context.Context, *grpc.ClientConn, error) {
 	var dialCount int64
 	dialer := grpc.WithContextDialer(func(ctx context.Context, addr string) (net.Conn, error) {
 		if c := atomic.AddInt64(&dialCount, 1); c > 1 {
@@ -255,20 +277,28 @@ func attachableClientConn(ctx context.Context, conn net.Conn) (context.Context, 
 	cc.Connect()
 
 	ctx, cancel := context.WithCancelCause(ctx)
-	go monitorAttachableHealth(ctx, cc, cancel)
+	go monitorAttachableHealth(ctx, cc, cancel, healthInterval, failHealth)
 
 	return ctx, cc, nil
 }
 
-func monitorAttachableHealth(ctx context.Context, cc *grpc.ClientConn, cancelConn func(error)) {
-	defer cancelConn(context.Canceled)
-	defer cc.Close()
+// monitorAttachableHealth checks every interval that cc's attachables
+// answer, and ends them when a check fails after another has, with fewer than
+// five passing between them. It first calls failHealth with why, wrapping
+// errHealthChecksFailed, before anything closes their connection.
+func monitorAttachableHealth(ctx context.Context, cc *grpc.ClientConn, cancelConn func(error), interval time.Duration, failHealth func(error)) {
+	cause := context.Canceled
+	defer func() {
+		cancelConn(cause)
+		cc.Close()
+	}()
 
-	ticker := time.NewTicker(5 * time.Second)
+	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 	healthClient := grpc_health_v1.NewHealthClient(cc)
 
 	failedBefore := false
+	var firstFailure error
 	consecutiveSuccessful := 0
 	defaultHealthcheckDuration := 30 * time.Second
 	lastHealthcheckDuration := time.Duration(0)
@@ -295,16 +325,26 @@ func monitorAttachableHealth(ctx context.Context, cc *grpc.ClientConn, cancelCon
 					return
 				default:
 				}
+				failure := fmt.Errorf("after %s (limit %s): %w",
+					lastHealthcheckDuration.Round(time.Millisecond), timeout.Round(time.Millisecond), err)
 				if failedBefore {
-					slog.DebugContext(ctx, "healthcheck failed fatally")
+					slog.DebugContext(ctx, "healthcheck failed fatally",
+						"timeout", timeout,
+						"actualDuration", lastHealthcheckDuration,
+						"error", err,
+					)
+					cause = fmt.Errorf("%w: first %w; then %w", errHealthChecksFailed, firstFailure, failure)
+					failHealth(cause)
 					return
 				}
 
 				failedBefore = true
+				firstFailure = failure
 				consecutiveSuccessful = 0
 				slog.DebugContext(ctx, "healthcheck failed",
 					"timeout", timeout,
 					"actualDuration", lastHealthcheckDuration,
+					"error", err,
 				)
 			} else {
 				consecutiveSuccessful++

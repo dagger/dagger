@@ -254,6 +254,18 @@ type cacheTestObject struct {
 	lazyEval          LazyEvalFunc
 	dependencyResults []AnyResult
 	snapshotLinks     []PersistedSnapshotRefLink
+	// payloadSize, when set, is what the object reports as its payload
+	// (CachePayloadSizer).
+	payloadSize func() int64
+}
+
+var _ CachePayloadSizer = (*cacheTestObject)(nil)
+
+func (obj *cacheTestObject) CachePayloadBytes() int64 {
+	if obj == nil || obj.payloadSize == nil {
+		return 0
+	}
+	return obj.payloadSize()
 }
 
 func (obj *cacheTestObject) PersistedSnapshotRefLinks() []PersistedSnapshotRefLink {

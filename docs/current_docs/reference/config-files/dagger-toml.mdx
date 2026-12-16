@@ -10,6 +10,8 @@ A workspace is configured by a `dagger.toml` file at its root. It records the mo
 
 The machine-readable schema is published at [dagger-workspace.schema.json](/reference/dagger-workspace.schema.json).
 
+The adjacent [`dagger.lock`](./dagger-lock.mdx) records the resolved references used by the workspace.
+
 ## Top level
 
 | Key | Type | Description |
@@ -22,37 +24,6 @@ The machine-readable schema is published at [dagger-workspace.schema.json](/refe
 | `defaults_from_dotenv` | bool | Read module constructor defaults from a `.env` file. |
 | `check-generated` | bool | Run generators as checks during `dagger check`, failing when generated files are stale. Defaults to `true`; CLI flags override it. |
 | `include` | array of tables | Another config file whose contents are merged underneath this one. See [`[[include]]`](#include). |
-
-## `dagger.lock`
-
-Resolved image, Git, and vanity URL lookups are pinned in `dagger.lock` alongside the config. A workspace with multiple `dagger.toml` files can therefore contain multiple lockfiles.
-
-A remote Git workspace, such as `dagger check -W github.com/org/repo@main` or a Dagger Cloud check, uses the `dagger.lock` committed with it. Its pins apply as they do locally, but Dagger never changes the committed file: a lookup that has no entry resolves live and is not recorded.
-
-Run `dagger lock update` without selectors to refresh every supported entry in the selected lockfile. Selectors refresh matching resources:
-
-```shell
-dagger lock update node
-dagger lock update 'node:lts*'
-dagger lock update 'dagger@m*'
-dagger lock update github.com/dagger/dagger@refs/heads/main
-```
-
-The `node` selector matches OCI references whose repository name is `node`, including `docker.io/library/node:lts-alpine`. The `node:lts*` pattern also matches the tag without requiring the registry path. Git identities omit the transport scheme and `.git` suffix. The `dagger@m*` pattern matches both `refs/heads/main` and `refs/tags/main` in repositories named `dagger`. A fully qualified ref selects only that branch or tag.
-
-Shell-style patterns can match the full resource identity, and `*` spans `/`. Multiple selectors are ORed together, but each selector must match at least one entry. Quote patterns to keep the shell from expanding them:
-
-```shell
-dagger lock update '*node*' '*python*'
-```
-
-Use `dagger lock list` to print matching canonical identities without resolving or changing the lockfile. `dagger lock update --list` produces the same output, so an update can be checked and then applied by removing `--list`:
-
-```shell
-dagger lock list dagger
-dagger lock update --list dagger
-dagger lock update dagger
-```
 
 ## `[[include]]`
 
@@ -81,7 +52,7 @@ packageManager = "yarn"
 | --- | --- | --- |
 | `source` | string | Module address — a workspace-relative path, or a Git ref such as `github.com/org/mod@version`. |
 | `pin` | string | Resolved version for `source`. |
-| `settings` | table | Module settings. Keys are defined by the module; set them with `dagger module settings`. |
+| `settings` | table | Module settings. Keys are defined by the module; set them with `dagger module settings`. For a `Secret` setting, use a [provider URI](../../config/secrets.mdx#configure-a-module-in-daggertoml) instead of a credential. |
 | `main` | bool | Marks this module as the workspace main. |
 | `legacy-default-path` | bool | Compatibility flag recorded by workspace migration. |
 | `check` | table | `skip = [...]` — check functions to exclude from `dagger check`. |

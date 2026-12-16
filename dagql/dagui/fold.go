@@ -748,6 +748,10 @@ func (f *Fold) ingest(info foldInfo, fill bool) bool { //nolint:gocyclo // one p
 		// not asked for: a read of more than the DB needs
 		return false
 	}
+	if info.end.Before(info.start) && f.holdsOwnEnd(i) {
+		// as the DB ignores it (see Span.hasOwnEnd)
+		return false
+	}
 	first := st&foldReceived == 0
 	f.state[i] |= foldReceived | info.flags
 	if first || !info.end.Before(info.start) {
@@ -1253,6 +1257,15 @@ func (f *Fold) expand(i uint32) {
 	for c := f.firstChild[i]; c != 0; c = f.nextSib[c-1] {
 		f.promote(c-1, noSpan)
 	}
+}
+
+// holdsOwnEnd reports whether stub i holds the span's own end, rather than
+// none, or the root's, which a span left running is given (see endRoot).
+func (f *Fold) holdsOwnEnd(i uint32) bool {
+	if f.end[i] == 0 {
+		return false
+	}
+	return !f.rootEnded || f.end[i] != f.rootEnd || f.state[i].cat() != stateCanceled
 }
 
 // endRoot cancels the folded spans still running, as the DB cancels its

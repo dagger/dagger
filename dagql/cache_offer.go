@@ -116,7 +116,7 @@ func (c *Cache) OfferParts(ctx context.Context, receiver AnyResult, offers []Clo
 // scope, including outputs whose topology is not known until metadata exists.
 func offerGateOutcomeLocked(gate *PartWriterGate, address PersistedPartAddress) OfferOutcome {
 	key, _ := partAddressKey(address)
-	switch gate.outputs[key].phase {
+	switch gate.outputs.get(key).phase {
 	case PartComplete:
 		return OfferAlreadyComplete
 	case PartOutputInstalled:
@@ -126,7 +126,8 @@ func offerGateOutcomeLocked(gate *PartWriterGate, address PersistedPartAddress) 
 		// complete yet, so the offer is retried.
 		return OfferExecutionStarted
 	}
-	for key, group := range gate.groups {
+	for _, entry := range gate.groups {
+		key, group := entry.key, entry.state
 		overlaps := containsPart(group.writeSet, address)
 		if !overlaps {
 			// LazyGroupAddress keys are canonical; this also covers empty write sets.

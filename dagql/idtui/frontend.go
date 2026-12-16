@@ -1064,7 +1064,7 @@ func renderSpanDuration(out TermOutput, span *dagui.Span, now time.Time, final b
 	if !final && !span.IsFailedOrCausedFailure() && !span.IsCanceled() {
 		blocked, blockedNow = hb.BlockedNow(now)
 	}
-	shown := span.Activity.Duration(now)
+	shown := span.ActiveDuration(now)
 	if hb.Material || blockedNow {
 		shown = hb.Self
 	}
@@ -1498,5 +1498,5 @@ func displayDuration(span *dagui.Span, now time.Time) time.Duration {
 	if _, blockedNow := hb.BlockedNow(now); hb.Material || blockedNow {
 		return hb.Self
 	}
-	return span.Activity.Duration(now)
+	return span.ActiveDuration(now)
 }

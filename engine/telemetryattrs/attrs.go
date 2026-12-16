@@ -99,6 +99,11 @@ const (
 	// instead of the plumbing's. (bool)
 	UIFunctionPlumbingAttr = "dagger.io/ui.function_plumbing"
 
+	// QueryRequestSpanAttr marks the span the engine opens for a client's query
+	// request. What the query runs sits under it, a check's span included, so
+	// the engine doesn't drop it. (bool)
+	QueryRequestSpanAttr = "dagger.io/query.request"
+
 	// Dagger Cloud's /v1/traces stream stamps these on every span it emits
 	// when asked for view=dagui (api/otlp/stream.go in dagger.io). They are
 	// egress-only: nothing publishes them, and a live session never sees

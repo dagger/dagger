@@ -1900,6 +1900,8 @@ export type DirectorySearchOpts = {
 
   /**
    * The text to match.
+   *
+   * A pattern matching too much fails the search: more than 2000 results without a limit, or results over about 8 MiB with or without one (see limit).
    */
   pattern: string
 
@@ -1939,7 +1941,9 @@ export type DirectorySearchOpts = {
   filesOnly?: boolean
 
   /**
-   * Limit the number of results to return
+   * Limit the number of results to return.
+   *
+   * Without a limit, a search matching more than 2000 results fails; a limit replaces that cap, truncating the results instead. Either way, a search whose results (paths, matched lines and submatches) exceed about 8 MiB fails.
    */
   limit?: number
 }
@@ -2263,7 +2267,9 @@ export type FileSearchOpts = {
   filesOnly?: boolean
 
   /**
-   * Limit the number of results to return
+   * Limit the number of results to return.
+   *
+   * Without a limit, a search matching more than 2000 results fails; a limit replaces that cap, truncating the results instead. Either way, a search whose results (paths, matched lines and submatches) exceed about 8 MiB fails.
    */
   limit?: number
   paths?: string[]
@@ -4453,6 +4459,8 @@ export type WorkspaceSearchOpts = {
 
   /**
    * The text to match.
+   *
+   * A pattern matching too much fails the search: more than 2000 results without a limit, or results over about 8 MiB with or without one (see limit).
    */
   pattern: string
 
@@ -4492,7 +4500,9 @@ export type WorkspaceSearchOpts = {
   filesOnly?: boolean
 
   /**
-   * Limit the number of results to return
+   * Limit the number of results to return.
+   *
+   * Without a limit, a search matching more than 2000 results fails; a limit replaces that cap, truncating the results instead. Either way, a search whose results (paths, matched lines and submatches) exceed about 8 MiB fails.
    */
   limit?: number
 }
@@ -4511,12 +4521,12 @@ export type WorkspaceWithClientOpts = {
 
 export type WorkspaceWithCommitOpts = {
   /**
-   * Author and committer name. Defaults to git config user.name in the calling client's working directory, otherwise Dagger.
+   * Author and committer name. Defaults to git config user.name in the calling client's working directory, otherwise Dagger. A module or agent gets that default only with the owner's approval, otherwise the asking agent's name.
    */
   authorName?: string
 
   /**
-   * Author and committer email. Defaults to git config user.email in the calling client's working directory, otherwise dagger@localhost.
+   * Author and committer email. Defaults to git config user.email in the calling client's working directory, otherwise dagger@localhost. A module or agent gets that default only with the owner's approval, otherwise <agent>@<trace ID>.
    */
   authorEmail?: string
 
@@ -5016,6 +5026,7 @@ export class Agent extends BaseClient {
   private readonly _id?: ID = undefined
   private readonly _error?: string = undefined
   private readonly _handle?: string = undefined
+  private readonly _lastReply?: string = undefined
   private readonly _name?: string = undefined
   private readonly _notify?: ID = undefined
   private readonly _pause?: ID = undefined
@@ -5024,6 +5035,7 @@ export class Agent extends BaseClient {
   private readonly _send?: ID = undefined
   private readonly _state?: AgentState = undefined
   private readonly _stop?: ID = undefined
+  private readonly _transcript?: string = undefined
   private readonly _wait?: ID = undefined
 
   /**
@@ -5034,6 +5046,7 @@ export class Agent extends BaseClient {
     _id?: ID,
     _error?: string,
     _handle?: string,
+    _lastReply?: string,
     _name?: string,
     _notify?: ID,
     _pause?: ID,
@@ -5042,6 +5055,7 @@ export class Agent extends BaseClient {
     _send?: ID,
     _state?: AgentState,
     _stop?: ID,
+    _transcript?: string,
     _wait?: ID,
   ) {
     super(ctx)
@@ -5049,6 +5063,7 @@ export class Agent extends BaseClient {
     this._id = _id
     this._error = _error
     this._handle = _handle
+    this._lastReply = _lastReply
     this._name = _name
     this._notify = _notify
     this._pause = _pause
@@ -5057,6 +5072,7 @@ export class Agent extends BaseClient {
     this._send = _send
     this._state = _state
     this._stop = _stop
+    this._transcript = _transcript
     this._wait = _wait
   }
 
@@ -5097,6 +5113,8 @@ export class Agent extends BaseClient {
    * The opaque runtime handle minted by the spawn that created this agent.
    *
    * It is the same value the agent's loop span publishes as dagger.io/agent.id, so a client can correlate the agent with what it discovers in the trace. Two spawns of an identical composition have different handles; a display name is shared freely.
+   *
+   * The handle is a capability: any client of the engine that holds it can address the live agent with the top-level agent(handle:) lookup.
    * @experimental
    */
   handle = async (): Promise<string> => {
@@ -5105,6 +5123,24 @@ export class Agent extends BaseClient {
     }
 
     const ctx = this._ctx.select("handle")
+
+    const response: Awaited<string> = await ctx.execute()
+
+    return response
+  }
+
+  /**
+   * The text of the model's most recent reply as of the last committed step: what snapshot's lastReply would return.
+   *
+   * Readable from any session that holds the agent, like messages.
+   * @experimental
+   */
+  lastReply = async (): Promise<string> => {
+    if (this._lastReply) {
+      return this._lastReply
+    }
+
+    const ctx = this._ctx.select("lastReply")
 
     const response: Awaited<string> = await ctx.execute()
 
@@ -5123,6 +5159,28 @@ export class Agent extends BaseClient {
   message = (ref: string): AgentMessage => {
     const ctx = this._ctx.select("message", { ref })
     return new AgentMessage(ctx)
+  }
+
+  /**
+   * The conversation's message history as of the last committed step, as structured messages: what snapshot's messages would return.
+   *
+   * The seed conversation's messages if the agent never stepped. Unlike snapshot, readable from any session that holds the agent, including one that looked it up with the top-level agent(handle:).
+   *
+   * Not to be confused with message(ref:), which looks up one message sent to the agent's mailbox.
+   * @experimental
+   */
+  messages = async (): Promise<LLMMessage[]> => {
+    type messages = {
+      id: ID
+    }
+
+    const ctx = this._ctx.select("messages").select("id")
+
+    const response: Awaited<messages[]> = await ctx.execute()
+
+    return response.map(
+      (r) => new LLMMessage(ctx.copy().selectNode(r.id, "LLMMessage")),
+    )
   }
 
   /**
@@ -5239,6 +5297,8 @@ export class Agent extends BaseClient {
    * Fixed by the spawn; stepping does not move it (see snapshot for the latest committed step). Its workspace is the baseline the agent's own changes are measured from.
    *
    * For an agent restored under a handle, this is the conversation it was restored from.
+   *
+   * Only the session that owns the agent may read it: the conversation is bound to that session's resources. Another session can read the agent's current conversation, not its seed, with messages or transcript.
    * @experimental
    */
   seed = (): LLM => {
@@ -5276,6 +5336,8 @@ export class Agent extends BaseClient {
    * The seed conversation if the agent never stepped.
    *
    * Branching from it does not affect the agent.
+   *
+   * Only the session that owns the agent may read it: the conversation is bound to that session's resources. From another session, read the conversation's data with messages or transcript instead.
    * @experimental
    */
   snapshot = (): LLM => {
@@ -5312,6 +5374,35 @@ export class Agent extends BaseClient {
     const response: Awaited<ID> = await ctx.execute()
 
     return new Agent(ctx.copy().selectNode(response, "Agent"))
+  }
+
+  /**
+   * The cumulative token usage of the conversation as of the last committed step, summed across every API call: what snapshot's tokenUsage would return.
+   *
+   * Readable from any session that holds the agent, like messages.
+   * @experimental
+   */
+  tokenUsage = (): LLMTokenUsage => {
+    const ctx = this._ctx.select("tokenUsage")
+    return new LLMTokenUsage(ctx)
+  }
+
+  /**
+   * The message history as of the last committed step, rendered as a plain-text transcript: what snapshot's transcript would return.
+   *
+   * Readable from any session that holds the agent, like messages.
+   * @experimental
+   */
+  transcript = async (): Promise<string> => {
+    if (this._transcript) {
+      return this._transcript
+    }
+
+    const ctx = this._ctx.select("transcript")
+
+    const response: Awaited<string> = await ctx.execute()
+
+    return response
   }
 
   /**
@@ -9239,6 +9330,8 @@ export class Directory extends BaseClient {
    * @param opts.paths Directory or file paths to search
    * @param opts.globs Glob patterns to match (e.g., "*.md")
    * @param opts.pattern The text to match.
+   *
+   * A pattern matching too much fails the search: more than 2000 results without a limit, or results over about 8 MiB with or without one (see limit).
    * @param opts.literal Interpret the pattern as a literal string instead of a regular expression.
    * @param opts.multiline Enable searching across multiple lines.
    * @param opts.dotall Allow the . pattern to match newlines in multiline mode.
@@ -9246,7 +9339,9 @@ export class Directory extends BaseClient {
    * @param opts.skipIgnored Honor .gitignore, .ignore, and .rgignore files.
    * @param opts.skipHidden Skip hidden files (files starting with .).
    * @param opts.filesOnly Only return matching files, not lines and content
-   * @param opts.limit Limit the number of results to return
+   * @param opts.limit Limit the number of results to return.
+   *
+   * Without a limit, a search matching more than 2000 results fails; a limit replaces that cap, truncating the results instead. Either way, a search whose results (paths, matched lines and submatches) exceed about 8 MiB fails.
    */
   search = async (opts?: DirectorySearchOpts): Promise<SearchResult[]> => {
     type search = {
@@ -11012,6 +11107,8 @@ export class File extends BaseClient {
    *
    * Uses Rust regex syntax; escape literal ., [, ], {, }, | with backslashes.
    * @param pattern The text to match.
+   *
+   * A pattern matching too much fails the search: more than 2000 results without a limit, or results over about 8 MiB with or without one (see limit).
    * @param opts.literal Interpret the pattern as a literal string instead of a regular expression.
    * @param opts.multiline Enable searching across multiple lines.
    * @param opts.dotall Allow the . pattern to match newlines in multiline mode.
@@ -11019,7 +11116,9 @@ export class File extends BaseClient {
    * @param opts.skipIgnored Honor .gitignore, .ignore, and .rgignore files.
    * @param opts.skipHidden Skip hidden files (files starting with .).
    * @param opts.filesOnly Only return matching files, not lines and content
-   * @param opts.limit Limit the number of results to return
+   * @param opts.limit Limit the number of results to return.
+   *
+   * Without a limit, a search matching more than 2000 results fails; a limit replaces that cap, truncating the results instead. Either way, a search whose results (paths, matched lines and submatches) exceed about 8 MiB fails.
    */
   search = async (
     pattern: string,
@@ -17297,6 +17396,22 @@ export class Client extends BaseClient {
   }
 
   /**
+   * Look up a live agent by its runtime handle, in this session or any other session of the engine.
+   *
+   * The handle is the capability: any client of the engine that holds an agent's handle may address it, as published on its loop span as dagger.io/agent.id. Fails if the handle names no live agent: one that was never spawned or restored, or whose owning session has ended. An agent of this session is found first; otherwise a handle restored into more than one other session is ambiguous, and refused.
+   *
+   * The agent still lives in, and dies with, the session that spawned it: messages sent from here are consumed by its loop in that session, and traced there. The returned agent stays bound to that one instance; once its session ends, it names no live agent, even if another session restores the same handle. Verbs that exchange session-bound values with an agent of another session (seed, snapshot, reseed, notify across sessions) are not supported yet: read its conversation with messages, transcript, lastReply and tokenUsage instead. Blocking waits across sessions are not checked for deadlock cycles.
+   *
+   * Unlike LLM.agent, which reconstructs an agent value without checking it, this is the checked lookup.
+   * @param handle The opaque runtime handle minted by the spawn that created the agent.
+   * @experimental
+   */
+  agent = (handle: string): Agent => {
+    const ctx = this._ctx.select("agent", { handle })
+    return new Agent(ctx)
+  }
+
+  /**
    * Creates a file from arbitrary binary contents.
    * @param name Name of the new file. Example: "archive.tar"
    * @param contents Binary contents of the new file, encoded as base64 at the GraphQL boundary.
@@ -20000,6 +20115,8 @@ export class Workspace extends BaseClient {
    * @param opts.paths Directory or file paths to search
    * @param opts.globs Glob patterns to match (e.g., "*.md")
    * @param opts.pattern The text to match.
+   *
+   * A pattern matching too much fails the search: more than 2000 results without a limit, or results over about 8 MiB with or without one (see limit).
    * @param opts.literal Interpret the pattern as a literal string instead of a regular expression.
    * @param opts.multiline Enable searching across multiple lines.
    * @param opts.dotall Allow the . pattern to match newlines in multiline mode.
@@ -20007,7 +20124,9 @@ export class Workspace extends BaseClient {
    * @param opts.skipIgnored Honor .gitignore, .ignore, and .rgignore files.
    * @param opts.skipHidden Skip hidden files (files starting with .).
    * @param opts.filesOnly Only return matching files, not lines and content
-   * @param opts.limit Limit the number of results to return
+   * @param opts.limit Limit the number of results to return.
+   *
+   * Without a limit, a search matching more than 2000 results fails; a limit replaces that cap, truncating the results instead. Either way, a search whose results (paths, matched lines and submatches) exceed about 8 MiB fails.
    */
   search = async (opts?: WorkspaceSearchOpts): Promise<SearchResult[]> => {
     type search = {
@@ -20072,12 +20191,12 @@ export class Workspace extends BaseClient {
    *
    * A local workspace is snapshotted automatically before committing; untracked files require interactive approval. The host checkout is not modified.
    *
-   * Missing author fields are resolved from Git config in the calling client's working directory at commit time, then recorded explicitly for reproducible commits. Unconfigured fields default to Dagger and dagger@localhost.
+   * Missing author fields are resolved from Git config in the calling client's working directory at commit time, then recorded explicitly for reproducible commits. Unconfigured fields default to Dagger and dagger@localhost. When a module or an agent commits, that identity is used only with the owner's approval; if it is denied or cannot be asked, the commit is attributed to the agent that asked, as <agent>@<trace ID> named for the agent (for a module without an agent, the module's name; otherwise dagger), or as Dagger <dagger@localhost> outside a trace.
    * @param changes Changeset to commit, for example git.uncommitted.filter(...). Paths are rooted at the repository; rename sides are determined by the changeset. Git metadata (.git) is ignored; metadata-only changes fail with nothing to commit.
    * @param message Commit message.
    * @param date RFC3339 author and committer date. Required for reproducible commits.
-   * @param opts.authorName Author and committer name. Defaults to git config user.name in the calling client's working directory, otherwise Dagger.
-   * @param opts.authorEmail Author and committer email. Defaults to git config user.email in the calling client's working directory, otherwise dagger@localhost.
+   * @param opts.authorName Author and committer name. Defaults to git config user.name in the calling client's working directory, otherwise Dagger. A module or agent gets that default only with the owner's approval, otherwise the asking agent's name.
+   * @param opts.authorEmail Author and committer email. Defaults to git config user.email in the calling client's working directory, otherwise dagger@localhost. A module or agent gets that default only with the owner's approval, otherwise <agent>@<trace ID>.
    * @param opts.signoff Add a Signed-off-by trailer using the commit author's name and email.
    */
   withCommit = (
@@ -20102,7 +20221,7 @@ export class Workspace extends BaseClient {
    *
    * A local receiver is snapshotted automatically; untracked files require interactive approval. The checkout is not modified. Export the result with an explicit path to write it to a checkout.
    *
-   * Cherry-picks preserve the source author and author date, use the calling client's Git config for committer identity, and reuse the source committer date for reproducible hashes. Origin trailers track cherry-picked commits. Divergent merge commits require manual integration.
+   * Cherry-picks preserve the source author and author date, use the calling client's Git config for committer identity, and reuse the source committer date for reproducible hashes. When a module or an agent pulls, that identity is used only with the owner's approval, otherwise the commits are attributed to the agent that asked (see withCommit); a fast-forward commits nothing and needs no committer. Origin trailers track cherry-picked commits. Divergent merge commits require manual integration.
    * @param source Git-backed source workspace. For a local checkout, call snapshot on the source first and pass the returned workspace.
    * @param opts.commits Full lowercase commit hashes or unambiguous lowercase hex prefixes (4-40 characters) to select, in any order. Prefixes resolve against the frozen source's Git objects and are recorded as full hashes; duplicate selections after resolution are rejected. Empty selects all new source commits. Selected commits must be within the source's latest 10000 commits.
    * @param opts.maxCommits Maximum commits in either differing history, from 1 to 1000. Exceeding the limit fails; nothing is silently omitted.

@@ -114,6 +114,11 @@ func (base *GitCheckoutBase) validateTree(ctx context.Context) error {
 	if frame == nil || frame.Field != "tree" || frame.Receiver == nil {
 		return fmt.Errorf("git checkout base tree must be the canonical parent tree")
 	}
+	// A tree an older engine saved has the same field and arguments. Its files
+	// carry the fixed time, which the unchanged files of a child would keep.
+	if !hasGitCheckoutTimesInput(frame) {
+		return fmt.Errorf("git checkout base tree does not time its files by object ID")
+	}
 	discard := false
 	for _, arg := range frame.Args {
 		if arg.Name == "discardGitDir" && arg.Value != nil && arg.Value.Kind == dagql.ResultCallLiteralKindBool {

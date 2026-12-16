@@ -1421,6 +1421,14 @@ func (s *containerSchema) from(ctx context.Context, parent dagql.ObjectResult[*c
 		if err != nil {
 			return inst, err
 		}
+		// The image's configuration is merged over the parent's below, and its
+		// strings are the ones this container made, so the configuration is not
+		// marked as the parent's (CloneConfigOf) and the size counts it. The merge
+		// keeps the parent's strings that the image does not replace, and the size
+		// counts those again, which the parent counts: an over-count that exists
+		// only when the parent's configuration has strings, as it does not in the
+		// usual Query.container().from(...). It is at most the bytes of those
+		// strings.
 		ctr := &core.Container{
 			FS:                 new(core.LazyAccessor[*core.Directory, *core.Container]),
 			MetaSnapshot:       clonedMeta,
@@ -1787,7 +1795,6 @@ func (s *containerSchema) withRootfs(ctx context.Context, parent dagql.ObjectRes
 	ctr := &core.Container{
 		FS:                 new(core.LazyAccessor[*core.Directory, *core.Container]),
 		MetaSnapshot:       clonedMeta,
-		Config:             core.CloneContainerImageConfig(parent.Self().Config),
 		EnabledGPUs:        slices.Clone(parent.Self().EnabledGPUs),
 		Mounts:             clonedMounts,
 		Platform:           parent.Self().Platform,
@@ -1807,6 +1814,7 @@ func (s *containerSchema) withRootfs(ctx context.Context, parent dagql.ObjectRes
 			Source:    dir,
 		},
 	}
+	ctr.CloneConfigOf(parent.Self())
 	return ctr, nil
 }
 
@@ -3131,17 +3139,9 @@ func (s *containerSchema) withMountedFiles(ctx context.Context, parent dagql.Obj
 	if err != nil {
 		return nil, err
 	}
-	ctr.Lazy = &core.ContainerWithMountedFilesLazy{
-		LazyState: core.NewLazyState(),
-		Parent:    parent,
-		Target:    target,
-		Files:     mounted,
-	}
-	ctr.Mounts = ctr.Mounts.With(core.ContainerMount{
-		Target:      target,
-		Readonly:    true,
-		FilesSource: &core.FilesMountSource{Files: mounted},
-	})
+	lazy, mount := core.NewContainerWithMountedFiles(parent, target, mounted)
+	ctr.Lazy = lazy
+	ctr.Mounts = ctr.Mounts.With(mount)
 	if err := evaluateOverBuiltParent(ctx, ctr, parentPendingLazy); err != nil {
 		return nil, err
 	}
@@ -3891,7 +3891,6 @@ func cloneContainerForSchemaChild(ctx context.Context, parent dagql.ObjectResult
 		// children: any container transformation may carry state through From.
 		FS:                 clonedFS,
 		MetaSnapshot:       clonedMeta,
-		Config:             core.CloneContainerImageConfig(parent.Self().Config),
 		EnabledGPUs:        slices.Clone(parent.Self().EnabledGPUs),
 		Mounts:             clonedMounts,
 		Platform:           parent.Self().Platform,
@@ -3906,6 +3905,7 @@ func cloneContainerForSchemaChild(ctx context.Context, parent dagql.ObjectResult
 		VolatileEnv:        slices.Clone(parent.Self().VolatileEnv),
 		DefaultArgs:        parent.Self().DefaultArgs,
 	}
+	ctr.CloneConfigOf(parent.Self())
 	return ctr, parentPendingLazy, nil
 }
 

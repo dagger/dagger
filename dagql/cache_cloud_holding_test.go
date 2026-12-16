@@ -335,10 +335,7 @@ func TestOfferAlreadyCompleteRecordsTheCloudCounterpart(t *testing.T) {
 				require.NoError(t, err)
 				gate := row.partGateCell().loadOrCreate()
 				gate.mu.Lock()
-				if gate.outputs == nil {
-					gate.outputs = map[string]partOutputState{}
-				}
-				gate.outputs[key] = partOutputState{phase: PartComplete}
+				gate.outputs.set(key, partOutputState{phase: PartComplete})
 				gate.mu.Unlock()
 			}
 			for _, counterpart := range []struct {
@@ -466,7 +463,7 @@ func TestOfferAlreadyCompleteOnAReferencedRowRecordsItsCounterpart(t *testing.T)
 	require.NoError(t, err)
 	gate := leafRow.partGateCell().loadOrCreate()
 	gate.mu.Lock()
-	phase := gate.outputs[key].phase
+	phase := gate.outputs.get(key).phase
 	gate.mu.Unlock()
 	require.Equal(t, PartComplete, phase, "the native evaluation settled the leaf's part")
 
@@ -554,7 +551,7 @@ func TestOfferDispositionCarriesTheReceiversValueState(t *testing.T) {
 		res := persistedListTestResult(t, ctx, c, srv, "offered-started", &transferTestValue{Text: "pending"})
 		dep := persistedListTestResult(t, ctx, c, srv, "offered-started-dep", String("dep"))
 		transferTestDependency(c, ctx, res, dep)
-		res.cacheSharedResult().partGateCell().loadOrCreate().groups[lazyGroupAddressKey(LazyGroupAddress{Group: "exec"})] = &partLazyEvaluationState{phase: LazyEvaluationRunning, writeSet: []PersistedPartAddress{{Part: "snapshot"}}}
+		res.cacheSharedResult().partGateCell().loadOrCreate().groups.set(lazyGroupAddressKey(LazyGroupAddress{Group: "exec"}), &partLazyEvaluationState{phase: LazyEvaluationRunning, writeSet: []PersistedPartAddress{{Part: "snapshot"}}})
 		out, err := c.testOfferParts(ctx, res, []PersistedPartOffer{testLiveOffer()})
 		require.NoError(t, err)
 		require.Equal(t, OfferExecutionStarted, out[0].Outcome)

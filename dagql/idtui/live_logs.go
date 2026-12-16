@@ -311,10 +311,10 @@ func (fe *frontendPretty) liveLogActivity(id dagui.SpanID) LogActivity {
 		return LogActivity{Active: true}
 	}
 	// RunningSpans holds the running descendants a roll-up shows; Activity
-	// (in IsRunningOrEffectsRunning) the effects and lazy evaluations linked
-	// to it or its descendants, a service's included.
+	// (in WorkRunning) the effects and lazy evaluations linked to it or its
+	// descendants, a service's included. Those keep logging after a check ends.
 	activity := LogActivity{
-		Active:  span.IsRunningOrEffectsRunning() || span.RunningSpans.Len() > 0,
+		Active:  span.WorkRunning() || span.RunningSpans.Len() > 0,
 		Through: span.EndTime,
 	}
 	// Merged and ordered by start, so the last interval ends last.
