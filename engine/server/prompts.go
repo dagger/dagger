@@ -42,7 +42,9 @@ import (
 // owner's client beyond the session, under a key namespaced by the asking
 // module (see promptPersistentKey). The calling function calls are marked as
 // depending on the answer, so their results are never reused for another
-// call.
+// call. Every question, remembered or not, marks the work that collects the
+// requests of the asking client, such as an exec's, as told what no record of
+// its reads holds (see dagql.MarkWorkTold).
 func (srv *Server) Prompt(ctx context.Context, spec *core.PromptRequest) (*core.PromptAnswer, error) {
 	req, err := askRequest(spec)
 	if err != nil {
@@ -68,6 +70,10 @@ func (srv *Server) Prompt(ctx context.Context, spec *core.PromptRequest) (*core.
 	ask := func(ctx context.Context) (*prompt.AskResponse, error) {
 		return srv.promptAsk(ctx, owner, req, spec)
 	}
+	// Whatever the answer, or none, and whether or not it is remembered, what
+	// the work does after asking may depend on it, which no record of what the
+	// work read holds, such as an exec's.
+	dagql.MarkWorkTold(ctx)
 	var resp *prompt.AskResponse
 	if spec.Remember {
 		// Whatever the answer, or none, a result computed after asking

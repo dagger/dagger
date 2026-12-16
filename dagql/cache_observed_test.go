@@ -481,6 +481,52 @@ func TestMarkReadsContext(t *testing.T) {
 	require.False(t, none.ReadsContext())
 }
 
+// Work that was told what no record holds, as by a user's answer to a question
+// it asked, reports unknown with no result handed to it that says so, as does
+// the work of every call it is made under, up to the outermost, and no other
+// work. A call made with no work collecting marks none.
+func TestCacheObservedWorkTold(t *testing.T) {
+	t.Parallel()
+
+	ctx, c, _ := transferTestCache(t)
+	outer := NewObservedCollector(ctx, nil)
+	inner := NewObservedCollector(WithObservedCollector(ctx, outer), nil)
+	sibling := NewObservedCollector(WithObservedCollector(ctx, outer), nil)
+	// unknown reports what both ways to collect the reads of the work say.
+	unknown := func(collector *ObservedCollector) (handed, collected bool) {
+		t.Helper()
+		_, handed, err := c.HandedObservedReads(ctx, collector, nil)
+		require.NoError(t, err)
+		_, collected, err = c.CollectObservedReads(ctx, collector, nil)
+		require.NoError(t, err)
+		return handed, collected
+	}
+	requireUnknown := func(want bool, collectors ...*ObservedCollector) {
+		t.Helper()
+		for _, collector := range collectors {
+			handed, collected := unknown(collector)
+			require.Equal(t, want, handed, "HandedObservedReads")
+			require.Equal(t, want, collected, "CollectObservedReads")
+		}
+	}
+
+	MarkWorkTold(ctx)
+	requireUnknown(false, outer, inner, sibling)
+
+	MarkWorkTold(WithObservedCollector(ctx, inner))
+	requireUnknown(true, inner, outer)
+	requireUnknown(false, sibling)
+
+	// A collector that its owner released keeps nothing, but the work above it
+	// was told all the same.
+	other := NewObservedCollector(ctx, nil)
+	released := NewObservedCollector(WithObservedCollector(ctx, other), nil)
+	released.Release()
+	MarkWorkTold(WithObservedCollector(ctx, released))
+	requireUnknown(false, released)
+	requireUnknown(true, other)
+}
+
 // A lookup finds one result for each distinct record, in at most
 // maxObservedRecords of them, and the ones least recently used drop out of it,
 // however many results share one. Every result keeps its record: what its run

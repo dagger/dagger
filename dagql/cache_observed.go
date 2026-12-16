@@ -56,9 +56,11 @@ type ObservedRecord struct {
 	Run digest.Digest   `json:"run,omitempty"`
 	Of  []digest.Digest `json:"of,omitempty"`
 	// ReadsUnknown is set where a service of the session ran during the work
-	// that returned the result, or made a result it took (ServiceStarted). The
-	// work may then have learned anything of any observed directory, so work
-	// that reaches the record counts as having read all of every one it took.
+	// that returned the result, or made a result it took (ServiceStarted), or
+	// where the work was told what no record holds, as by the user's answer to a
+	// question it asked (MarkWorkTold). The work may then have learned anything
+	// of any observed directory, so work that reaches the record counts as
+	// having read all of every one it took.
 	ReadsUnknown bool `json:"readsUnknown,omitempty"`
 	// ReadsContext is set where the work that returned the result read what a
 	// module's context holds through a call it made itself (MarkReadsContext),
