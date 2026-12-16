@@ -46,60 +46,47 @@ source = "./entrypoint"
 	require.Nil(t, cfg.SDK)
 }
 
-// A version 2 manifest names the files outside the module directory that its
-// build reads, and writes them back in the same place.
-func TestModuleManifestV2Include(t *testing.T) {
+// A version 2 manifest accepts an include key and ignores it, so a manifest
+// written for an engine that read it still loads, and the engine writes none
+// back: the entrypoint's sources member returns the files outside the module.
+func TestModuleManifestV2IncludeIgnored(t *testing.T) {
 	t.Parallel()
 
-	src := `name = "tiny"
-include = ["../../../go.mod", "../../../util/parallel/*.go", "!../../../util/parallel/*_test.go"]
+	for name, include := range map[string]string{
+		"patterns": `["../../../go.mod", "../../../util/parallel/*.go", "!../../../util/parallel/*_test.go"]`,
+		"empty":    `[]`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			cfg, err := ParseModuleConfigForFilename([]byte(`name = "tiny"
+include = `+include+`
 
 [entrypoint]
   kind = "dang"
   source = "./entrypoint"
-`
-	cfg, err := ParseModuleConfigForFilename([]byte(src), Filename)
-	require.NoError(t, err)
-	require.Equal(t, []string{"../../../go.mod", "../../../util/parallel/*.go", "!../../../util/parallel/*_test.go"}, cfg.Include)
+`), Filename)
+			require.NoError(t, err)
+			require.NotNil(t, cfg.Entrypoint)
+			require.Empty(t, cfg.Include)
 
-	out, err := MarshalModuleConfigForFilename(cfg, Filename)
-	require.NoError(t, err)
-	require.Equal(t, src, string(out))
+			out, err := MarshalModuleConfigForFilename(cfg, Filename)
+			require.NoError(t, err)
+			require.Equal(t, `name = "tiny"
+
+[entrypoint]
+  kind = "dang"
+  source = "./entrypoint"
+`, string(out))
+		})
+	}
 }
 
-// A version 2 manifest that declares include replaces its entrypoint's
-// sources member, even with an empty list, so an empty include is read as
-// declared and written back; one without include stays without.
-func TestModuleManifestV2IncludeDeclared(t *testing.T) {
+// A fat manifest's include also serves the pre-v2 format, so a version 2 read
+// still takes it, and the manifest is not written back with it.
+func TestFatModuleManifestKeepsInclude(t *testing.T) {
 	t.Parallel()
 
-	empty := `name = "tiny"
-include = []
-
-[entrypoint]
-  kind = "dang"
-  source = "./entrypoint"
-`
-	cfg, err := ParseModuleConfigForFilename([]byte(empty), Filename)
-	require.NoError(t, err)
-	require.True(t, cfg.IncludeDeclared)
-	require.Empty(t, cfg.Include)
-	out, err := MarshalModuleConfigForFilename(cfg, Filename)
-	require.NoError(t, err)
-	require.Equal(t, empty, string(out))
-
-	without := `name = "tiny"
-
-[entrypoint]
-  kind = "dang"
-  source = "./entrypoint"
-`
-	cfg, err = ParseModuleConfigForFilename([]byte(without), Filename)
-	require.NoError(t, err)
-	require.False(t, cfg.IncludeDeclared)
-
-	// A fat manifest's include also serves the pre-v2 format, whose include
-	// never had to list what sources returns, so it doesn't replace sources.
 	fat, err := ParseModuleConfigForFilename([]byte(`name = "tiny"
 include = ["../shared/*.txt"]
 
@@ -113,10 +100,6 @@ source = "go"
 	require.NoError(t, err)
 	require.NotNil(t, fat.Entrypoint)
 	require.Equal(t, []string{"../shared/*.txt"}, fat.Include)
-	require.False(t, fat.IncludeDeclared)
-	out, err = MarshalModuleConfigForFilename(cfg, Filename)
-	require.NoError(t, err)
-	require.Equal(t, without, string(out))
 }
 
 // A fat manifest's include applies to both formats, so a version 2 read takes

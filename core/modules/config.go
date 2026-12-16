@@ -131,17 +131,19 @@ func parseModuleManifestV2TOML(tree *toml.Tree) (*ModuleConfigWithUserFields, er
 		return nil, fmt.Errorf("%s manifest version 2 requires entrypoint.source", Filename)
 	}
 
+	// A version 2 manifest's own include is ignored: the entrypoint's sources
+	// member returns what the module builds from. A fat manifest's include
+	// also serves the pre-v2 format, so it is read.
 	var include []string
-	if manifest.Include != nil {
-		include = append([]string{}, *manifest.Include...)
+	if hasPreV2Fields(tree) {
+		include = append(include, manifest.Include...)
 	}
 	return &ModuleConfigWithUserFields{
 		ModuleConfig: ModuleConfig{
-			Name:            manifest.Name,
-			Entrypoint:      &manifest.Entrypoint,
-			Include:         append(include, fatManifestExclusions(tree)...),
-			IncludeDeclared: manifest.Include != nil && !hasPreV2Fields(tree),
-			Dependencies:    moduleConfigDependenciesFromCurrent(manifest.Dependencies),
+			Name:         manifest.Name,
+			Entrypoint:   &manifest.Entrypoint,
+			Include:      append(include, fatManifestExclusions(tree)...),
+			Dependencies: moduleConfigDependenciesFromCurrent(manifest.Dependencies),
 		},
 	}, nil
 }
@@ -192,14 +194,8 @@ func MarshalModuleConfigForFormat(modCfg *ModuleConfigWithUserFields, format Con
 		var buf bytes.Buffer
 		encoder := toml.NewEncoder(&buf).Order(toml.OrderPreserve)
 		if modCfg.Entrypoint != nil {
-			var include *[]string
-			if modCfg.IncludeDeclared || len(modCfg.Include) > 0 {
-				declared := append([]string{}, modCfg.Include...)
-				include = &declared
-			}
 			err = encoder.Encode(&ModuleManifestV2{
 				Name:         modCfg.Name,
-				Include:      include,
 				Entrypoint:   *modCfg.Entrypoint,
 				Dependencies: currentModuleConfigDependencies(modCfg.Dependencies),
 			})
@@ -254,10 +250,6 @@ type ModuleConfig struct {
 
 	// Paths to explicitly include from the module, relative to the configuration file.
 	Include []string `json:"include,omitempty"`
-
-	// IncludeDeclared reports that a version 2 manifest declares include, even
-	// empty, which replaces its entrypoint's sources member.
-	IncludeDeclared bool `json:"-"`
 
 	// The modules this module depends on.
 	Dependencies []*ModuleConfigDependency `json:"dependencies,omitempty"`
