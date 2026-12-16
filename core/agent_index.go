@@ -260,7 +260,7 @@ func (ars *AgentRuntimes) Conversation(ctx context.Context, agent dagql.ObjectRe
 		}
 		return res, fmt.Errorf("agent %q has no runtime entry in this session", agent.Self().Handle)
 	}
-	snapshot, err := rt.ComposedSnapshot()
+	snapshot, err := rt.ComposedSnapshot(ctx)
 	if err != nil {
 		return res, err
 	}

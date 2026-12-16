@@ -519,9 +519,10 @@ func (c *Cache) DebugOwnership() CacheDebugOwnership {
 	if c == nil {
 		return CacheDebugOwnership{}
 	}
+	external := c.readExternalBytes()
 	read := c.readGraphAs(workOther)
 	total := len(c.resultsByID)
-	estimate := c.cacheMetadataEstimateLocked()
+	estimate := c.cacheMetadataEstimateLocked(external)
 	// Each entry's frame is read here and walked once the lock is let go:
 	// a frame is replaced, never changed in place (entryFrame).
 	type decodedFrame struct {
