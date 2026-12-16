@@ -5,6 +5,7 @@ import (
 	"errors"
 	"testing"
 
+	"github.com/dagger/dagger/internal/buildkit/session/secrets"
 	"google.golang.org/grpc/metadata"
 )
 
@@ -61,7 +62,11 @@ func TestEnvProviderRedactsName(t *testing.T) {
 	if err == nil {
 		t.Fatal("envProvider() succeeded for a missing variable")
 	}
-	if got, want := err.Error(), `secret env var not found: "DAG..."`; got != want {
+	if got, want := err.Error(), `secret env var not found: "DAG...": not found`; got != want {
 		t.Errorf("error = %q, want %q", got, want)
+	}
+	// The engine reads NotFound as an unset variable (see core.Host.LookupEnv).
+	if !errors.Is(err, secrets.ErrNotFound) {
+		t.Errorf("error = %v, want secrets.ErrNotFound", err)
 	}
 }

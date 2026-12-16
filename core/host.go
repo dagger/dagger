@@ -13,6 +13,8 @@ import (
 	"github.com/dagger/dagger/engine"
 	"github.com/dagger/dagger/engine/engineutil"
 	"github.com/vektah/gqlparser/v2/ast"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 type Host struct{}
@@ -37,19 +39,29 @@ func (*Host) DecodePersistedObject(context.Context, *dagql.PersistDecodeContext,
 }
 
 // Lookup an environment variable in the host system from the current context
-func (Host) GetEnv(ctx context.Context, name string) string {
+func (h Host) GetEnv(ctx context.Context, name string) string {
+	value, _, _ := h.LookupEnv(ctx, name)
+	return value
+}
+
+// LookupEnv is GetEnv that tells an unset variable from an empty one, and
+// reports failures to read it.
+func (Host) LookupEnv(ctx context.Context, name string) (string, bool, error) {
 	clientMetadata, err := engine.ClientMetadataFromContext(ctx)
 	if err != nil {
-		return ""
+		return "", false, err
 	}
 	plaintext, err := (&Secret{
 		URIVal:         "env://" + name,
 		SourceClientID: clientMetadata.ClientID,
 	}).Plaintext(ctx)
-	if err != nil {
-		return ""
+	if status.Code(err) == codes.NotFound {
+		return "", false, nil
 	}
-	return string(plaintext)
+	if err != nil {
+		return "", false, err
+	}
+	return string(plaintext), true, nil
 }
 
 // find-up a given soughtName in curDirPath and its parent directories,

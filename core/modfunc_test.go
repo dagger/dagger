@@ -341,3 +341,38 @@ func TestModuleFunctionReceiverConvertedPerArtifactView(t *testing.T) {
 		require.Equal(t, []any{key}, direct["Keys"])
 	}
 }
+
+func TestEnvSettingName(t *testing.T) {
+	dag := newTypeDefTestDag(t)
+	arg := func(name string, def *TypeDef) *FunctionArg {
+		return &FunctionArg{Name: name, TypeDef: newTypeDefDetachedResult(t, dag, name, def)}
+	}
+	listOf := func(name string, elem *FunctionArg) *FunctionArg {
+		list := newTypeDefDetachedResult(t, dag, name+"Elem", &ListTypeDef{ElementTypeDef: elem.TypeDef})
+		return arg(name, (&TypeDef{}).WithListOf(list))
+	}
+	str := arg("str", (&TypeDef{}).WithKind(TypeDefKindString))
+	secret := arg("secret", (&TypeDef{}).WithObjectTypeDef(
+		newTypeDefDetachedResult(t, dag, "secretObj", NewObjectTypeDef("Secret", "", nil)),
+	))
+
+	for _, tc := range []struct {
+		arg  *FunctionArg
+		val  any
+		want string
+	}{
+		{str, "env://REGION", "REGION"},
+		{listOf("strs", str), "env://TAGS", "TAGS"},
+		{str, "eu", ""},
+		{str, "env://", ""},
+		{str, int64(3), ""},
+		{str, nil, ""},
+		// Object settings keep reading env:// as a secret address.
+		{secret, "env://TOKEN", ""},
+		{listOf("secrets", secret), "env://TOKEN", ""},
+	} {
+		name, ok := envSettingName(tc.arg, tc.val)
+		require.Equal(t, tc.want, name, "%s = %v", tc.arg.Name, tc.val)
+		require.Equal(t, tc.want != "", ok, "%s = %v", tc.arg.Name, tc.val)
+	}
+}
