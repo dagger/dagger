@@ -174,7 +174,7 @@ func (h *serveHook) Rebind(context.Context, *ReadPlanCall, ReadReturn, AnyResult
 	return nil, errors.New("the hook rebuilds nothing")
 }
 
-func newServeWorld(t *testing.T) *serveWorld {
+func newServeWorld(t *testing.T) *serveWorld { //nolint:gocyclo // a fixture that sets up one step after another
 	t.Helper()
 	w := &serveWorld{
 		collectorTest: newCollectorTest(t),
@@ -942,17 +942,14 @@ func (w *serveWorld) older(n int) AnyResult {
 
 // lose makes the cache hold no result of the read of the file a at the commit,
 // as an engine that was sent what the function read and not what its reads
-// returned holds none, and returns the entry that held it. What names the read,
-// its class and its digests, stays: the records that have the read as an answer
+// returned holds none. What names the read, its class and its digests, stays: the records that have the read as an answer
 // hold the class.
-func (w *serveWorld) lose(commit int) *sharedResult {
+func (w *serveWorld) lose(commit int) {
 	w.t.Helper()
 	res, err := w.commit(commit).Select(w.ctx, w.srv, Selector{Field: "manifestedObj", Args: []NamedInput{{Name: "path", Value: NewString("a")}}})
 	require.NoError(w.t, err)
 	require.True(w.t, res.HitCache(), "the read was made")
-	shared := res.cacheSharedResult()
-	mergeTestExpire(w.c, shared)
-	return shared
+	mergeTestExpire(w.c, res.cacheSharedResult())
 }
 
 // call is the call of a function on a commit.

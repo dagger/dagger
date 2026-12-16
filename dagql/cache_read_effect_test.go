@@ -488,6 +488,6 @@ func TestAClientEffectStepIsMadeAgainWithTheAnswerItReports(t *testing.T) {
 	require.Equal(t, digest.FromString("serve:m:1").String(), noted)
 
 	w.silent.Store(true)
-	_, _, _, err = w.c.replayReadStep(call.Context(w.ctx), "test-session", call, step, results, false)
+	_, _, _, err = w.c.replayReadStep(call.Context(w.ctx), "test-session", call, step, results, false) //nolint:dogsled // only the refusal is checked
 	require.ErrorContains(t, err, "reported no answer")
 }

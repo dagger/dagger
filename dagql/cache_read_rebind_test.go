@@ -77,7 +77,7 @@ func (h *rebindHook) Rebind(ctx context.Context, call *ReadPlanCall, ret ReadRet
 	return h.rebind(ctx, call, ret, target, at)
 }
 
-func newRebindWorld(t *testing.T) *rebindWorld {
+func newRebindWorld(t *testing.T) *rebindWorld { //nolint:gocyclo // a fixture that sets up one step after another
 	t.Helper()
 	w := &rebindWorld{serveWorld: newServeWorld(t)}
 	hooked := func(name string, h *rebindHook, field Field[*cacheTestObject]) Field[*cacheTestObject] {

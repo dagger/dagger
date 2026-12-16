@@ -485,7 +485,7 @@ func (c *Cache) indexReadRecordLocked(rec ReadRecord, target *sharedResult, now 
 // indexReadTermLocked is indexReadRecordLocked, which gives the term a number
 // of its own. A restore (restoreReadIndexLocked) gives it the number it was
 // saved under, so that what a save wrote of it is still its row.
-func (c *Cache) indexReadTermLocked(rec ReadRecord, target *sharedResult, now int64, id readTermID) (*ReadTerm, error) {
+func (c *Cache) indexReadTermLocked(rec ReadRecord, target *sharedResult, now int64, id readTermID) (*ReadTerm, error) { //nolint:gocyclo // the record is checked, found or indexed in one hold of the graph lock
 	switch {
 	case rec.BaseSelfDigest == "":
 		return nil, errors.New("read record has no base")

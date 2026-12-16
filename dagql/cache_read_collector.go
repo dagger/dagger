@@ -343,7 +343,7 @@ func MarkUncheckableRead(ctx context.Context) {
 // call has a step that reads it again at another commit
 // (ReadStepWorkspaceLock, ReadPlanCall.WorkspaceLockIdentity), so the function
 // can have a record. A lock that is a file of a host is no lock a plan can
-// check: its reader marks it (MarkUncheckableRead).
+// check: the hook fails to identify it, and the function has no record.
 func MarkWorkspaceLockRead(ctx context.Context) {
 	readStateFrom(ctx).marks.add(readMarkWorkspaceLock)
 }
@@ -829,19 +829,16 @@ func literalSensitive(lit *ResultCallLiteral) bool {
 func (rc *ReadCollector) stepLocked(req *CallRequest) (ReadStep, stepFacts) {
 	step := ReadStep{Kind: ReadStepCall, Field: req.Field, View: req.View, Nth: req.Nth}
 	facts := stepFacts{expressible: true}
-	switch {
-	case req.Receiver == nil:
+	if req.Receiver == nil {
 		step.Receiver = ReadStepRef{Kind: ReadRefRoot}
-	default:
-		if place, tainted, ok := rc.placeLocked(req.Receiver); ok {
-			step.Receiver = place
-			facts.tainted, facts.placed = facts.tainted || tainted, true
-		} else {
-			step.Receiver = ReadStepRef{Kind: ReadRefLiteral, Lit: &ResultCallLiteral{
-				Kind:      ResultCallLiteralKindResultRef,
-				ResultRef: req.Receiver.cloneWith(newResultCallCloneMemo()),
-			}}
-		}
+	} else if place, tainted, ok := rc.placeLocked(req.Receiver); ok {
+		step.Receiver = place
+		facts.tainted, facts.placed = facts.tainted || tainted, true
+	} else {
+		step.Receiver = ReadStepRef{Kind: ReadRefLiteral, Lit: &ResultCallLiteral{
+			Kind:      ResultCallLiteralKindResultRef,
+			ResultRef: req.Receiver.cloneWith(newResultCallCloneMemo()),
+		}}
 	}
 	for _, arg := range req.AuthoredArgs {
 		if arg == nil {
@@ -991,7 +988,7 @@ func (c *Cache) standaloneReadRef(ctx context.Context, rc *ReadCollector, ref *R
 // was made from does not change, and no result that is placed later is one it
 // was made from: a result is placed, or reached, only when the call that
 // returned it exits, before any call that takes it is made.
-func (c *Cache) checkReachesNoPlace(rc *ReadCollector, frame *ResultCall) error {
+func (c *Cache) checkReachesNoPlace(rc *ReadCollector, frame *ResultCall) error { //nolint:gocyclo // a walk by three closures that call one another and share what they have seen
 	var (
 		seenFrames  = map[*ResultCall]struct{}{}
 		seenResults = map[sharedResultID]struct{}{}
@@ -1327,7 +1324,7 @@ func (rc *ReadCollector) noteWorkspaceLock(ctx context.Context, call string) {
 // place of its own in the plan. A derivation that cannot be made again leaves
 // no step and pins nothing: a later call that takes its result finds it has
 // no place, and its recipe reaches one that has (errReachesPlaced).
-func (c *Cache) recordRead(ctx context.Context, rc *ReadCollector, req *CallRequest, res AnyResult, callErr error, pinOnly bool) {
+func (c *Cache) recordRead(ctx context.Context, rc *ReadCollector, req *CallRequest, res AnyResult, callErr error, pinOnly bool) { //nolint:gocyclo // one decision list for the kinds of a call a plan can hold; splitting it hides the order the cases are tried in
 	if req == nil || req.ResultCall == nil {
 		return
 	}
@@ -1411,7 +1408,7 @@ func (c *Cache) recordRead(ctx context.Context, rc *ReadCollector, req *CallRequ
 		// other value is a literal there.
 		rc.reach(shared)
 		return
-	case (req.DoNotCache && !effect) || (sessionBound && (module || !(meta.AmbientHandle || effect))):
+	case (req.DoNotCache && !effect) || (sessionBound && (module || (!meta.AmbientHandle && !effect))):
 		// A handle to the commit that is keyed to its session still is a step:
 		// a plan makes the call again at the other commit, in the session it
 		// is called in. A module function is not made again by a plan, but

@@ -763,3 +763,45 @@ func TestCacheLazySpanPrefersCallSpan(t *testing.T) {
 	c.captureSessionLazySpanContext(request, sessionID, res)
 	assert.Equal(t, recorded(), spanCtx(2).SpanID(), "the first call span stays")
 }
+
+// Work that outlives its request but not its session is cancelled when the
+// session is released, and at once, before the call returns, when it already
+// is: the watch of a session that has ended starts nothing to wait for it.
+func TestCancelOnSessionReleaseCancelsAtOnceWhereTheSessionIsReleased(t *testing.T) {
+	t.Parallel()
+
+	baseCtx := cacheTestContext(t.Context())
+	c, err := NewCache(baseCtx, "", nil, nil)
+	assert.NilError(t, err)
+	ctx := ContextWithCache(baseCtx, c)
+
+	var live atomic.Bool
+	stop := CancelOnSessionRelease(ctx, func() { live.Store(true) })
+	assert.Assert(t, !live.Load(), "the session is not released")
+	cacheTestReleaseSession(t, c, ctx)
+	assert.Assert(t, waitForCancel(&live), "the release of the session cancels the watched work")
+	stop()
+
+	var released atomic.Bool
+	stop = CancelOnSessionRelease(ctx, func() { released.Store(true) })
+	assert.Assert(t, released.Load(), "the work of a session that is released is cancelled before the call returns")
+	stop()
+
+	// a context with no session is never released
+	var none atomic.Bool
+	stop = CancelOnSessionRelease(ContextWithCache(t.Context(), c), func() { none.Store(true) })
+	stop()
+	assert.Assert(t, !none.Load())
+}
+
+// waitForCancel is whether cancelled becomes true soon.
+func waitForCancel(cancelled *atomic.Bool) bool {
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		if cancelled.Load() {
+			return true
+		}
+		time.Sleep(time.Millisecond)
+	}
+	return cancelled.Load()
+}

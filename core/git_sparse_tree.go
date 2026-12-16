@@ -1157,12 +1157,13 @@ func (t *GitSparseTree) CopyDigest(ctx context.Context, dir string, filter CopyF
 	return m.copyDigest(dir, filter, gitignore)
 }
 
-// ViewDigest identifies an unfiltered read of the directory dir, a view into
-// the whole tree, by the files under dir and the attribute files that apply to
-// them. A view reaches everything its symlinks lead to, which the list doesn't
-// hold, so it is false wherever the view could reach more than those files: a
-// symlink or submodule at, above or under dir. It is also false for the root,
-// which is the tree itself, and where the tree's lists aren't held.
+// ViewDigest identifies an unfiltered read of the directory dir by the files
+// under dir and the attribute files that apply to them. It is false where a
+// symlink or submodule is at, above or under dir: a submodule's files are not
+// in the lists, and while a subdirectory view stays confined to its own root,
+// ViewDigest still leaves directories with symlinks to the full read. It is
+// also false for the root, which is the tree itself, and where the tree's
+// lists aren't held.
 func (t *GitSparseTree) ViewDigest(ctx context.Context, dir string) (digest.Digest, bool) {
 	m, ok := t.heldManifest(ctx)
 	if !ok {
@@ -1438,8 +1439,10 @@ func (t *GitSparseTree) Lists(ctx context.Context) (*GitSparseLists, bool) {
 
 // PathExists is whether p exists in the full checkout, as Directory.exists says
 // it of a path that no symlink is followed to. It isn't decided for a path that
-// is a symlink, whose target the lists don't hold, and for one in a directory
-// that isn't one of the tree's.
+// is a symlink, whose target the lists don't hold, and for one under a file or a
+// symlink. A path under a directory the tree lacks has nothing there
+// (nothingAt): a search upward from a directory the commit doesn't have asks
+// for such paths, and the full checkout isn't made for them.
 func (l *GitSparseLists) PathExists(p string) (exists, decided bool) {
 	p = strings.TrimPrefix(path.Clean("/"+p), "/")
 	if obj, ok := l.m.objects.byPath[p]; ok {
@@ -1453,14 +1456,7 @@ func (l *GitSparseLists) PathExists(p string) (exists, decided bool) {
 	if l.m.tree.IsDir(p) {
 		return true, true
 	}
-	parent := path.Dir(p)
-	if parent == "." {
-		parent = ""
-	}
-	if !l.m.tree.IsDir(parent) {
-		return false, false
-	}
-	return false, true
+	return false, l.m.nothingAt(p)
 }
 
 // Glob is what Directory.glob returns for the full checkout, in the same order.

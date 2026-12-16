@@ -191,7 +191,7 @@ func TestAroundFuncReportsACallAskedForFromTheCacheAloneApartFromTheCallThatRuns
 	require.Len(t, spans, 2, "one span for the probes, and one for the calls that run")
 	probeSpan, runSpan := spans[0], spans[1]
 	require.True(t, otelprofAttrBool(probeSpan, telemetry.UIInternalAttr), "the view does not show a probe")
-	require.True(t, otelprofAttrBool(probeSpan, telemetry.UIPassthroughAttr), "the calls under a probe are shown")
+	require.True(t, otelprofAttrBool(probeSpan, telemetry.UIPassthroughAttr), "a probe's span is never a row of its own")
 	require.NotEqual(t, codes.Error, probeSpan.Status().Code, "a miss is an answer, not a failure")
 	require.False(t, otelprofAttrBool(runSpan, telemetry.UIInternalAttr))
 	require.False(t, otelprofAttrBool(runSpan, telemetry.UIPassthroughAttr))
