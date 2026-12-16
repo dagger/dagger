@@ -430,6 +430,43 @@ func TestAcquireWaitsForAFillAndLeavingEndsOnlyItsWait(t *testing.T) {
 	require.FileExists(t, filepath.Join(r.pin.Path(), "file"))
 }
 
+// UnmountedFills is what is left of the store's record of its fills: a volume
+// that a pin was taken on, a fill that failed, and a volume that a collection
+// removed are not in it.
+func TestUnmountedFillsCountsTheFillsNoStepHasMounted(t *testing.T) {
+	s := openStore(t, t.TempDir(), nil)
+	require.Zero(t, s.UnmountedFills())
+	fillVolume := func(ident Identity) {
+		t.Helper()
+		fill, ok := s.ReserveFill(ident, "run 1")
+		require.True(t, ok)
+		require.NoError(t, fill.Run(t.Context(), fillFiles(t, "s")))
+	}
+	mounted, unmounted := Identity{Key: "mounted"}, Identity{Key: "unmounted"}
+	fillVolume(mounted)
+	fillVolume(unmounted)
+	require.Equal(t, 2, s.UnmountedFills())
+
+	failed, ok := s.ReserveFill(Identity{Key: "failed"}, "run 1")
+	require.True(t, ok)
+	require.Error(t, failed.Run(t.Context(), func(context.Context, string) ([]byte, error) { return nil, errors.New("boom") }))
+	require.Equal(t, 2, s.UnmountedFills(), "a fill that failed leaves no volume")
+
+	pin, err := s.Acquire(t.Context(), mounted, true, emptyPopulate)
+	require.NoError(t, err)
+	require.Equal(t, 1, s.UnmountedFills(), "the first pin takes the volume's record")
+	pin.Release()
+	pin, err = s.Acquire(t.Context(), mounted, true, emptyPopulate)
+	require.NoError(t, err)
+	pin.Release()
+	require.Equal(t, 1, s.UnmountedFills())
+
+	_, err = s.Collect(t.Context(), Policy{All: true})
+	require.NoError(t, err)
+	require.NoError(t, s.WaitRemovals(t.Context()))
+	require.Zero(t, s.UnmountedFills(), "a collection takes the record of the volume it removes")
+}
+
 func TestFailedFillLeavesNoVolume(t *testing.T) {
 	dir := t.TempDir()
 	s := openStore(t, dir, nil)

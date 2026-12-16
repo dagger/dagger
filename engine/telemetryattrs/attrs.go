@@ -1355,6 +1355,33 @@ type EngineStopEvent struct {
 	// had not reached the service when the engine gave up on them, over its
 	// life.
 	StopCuts EngineStopCuts `json:"stopCuts,omitzero"`
+	// VolumeFills are what the remote cache service offered the engine's
+	// cache volumes, and what the engine did with the offers, over its life.
+	VolumeFills EngineVolumeFills `json:"volumeFills,omitzero"`
+}
+
+// EngineVolumeFills counts, over the engine's life, the cache volumes the
+// remote cache service offered the engine and what became of them. The engine
+// fills a volume from its copy when it connects, before a step mounts it, so a
+// volume that no step mounts is downloaded for nothing. An engine that was
+// offered no volume has none of these counts.
+type EngineVolumeFills struct {
+	// Offered counts the volumes the service sent copies of, each once however
+	// often the service offered it, such as again after the engine
+	// reconnected, and those already on the engine included.
+	Offered int `json:"offered"`
+	// Started counts the fills begun. A volume that was on the engine already,
+	// or was being created, starts none.
+	Started int `json:"started"`
+	// Unmounted counts the volumes the engine filled that no step mounted
+	// before it stopped. A fill that failed or was cancelled leaves no volume,
+	// and is not counted, and nor is a volume that garbage collection removed
+	// before a step mounted it.
+	Unmounted int `json:"unmounted"`
+	// DownloadedBytes is the bytes the fills read from the service's store,
+	// counted as each read ends, those of a fill that failed or was cancelled
+	// included.
+	DownloadedBytes int64 `json:"downloadedBytes"`
 }
 
 // EngineStopCuts counts the remote cache exports and cache volume copies that

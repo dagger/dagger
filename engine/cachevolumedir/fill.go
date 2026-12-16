@@ -66,6 +66,16 @@ func (f *Fill) Run(ctx context.Context, fill func(ctx context.Context, fsDir str
 	})
 }
 
+// UnmountedFills counts the volumes this process filled that no pin has been
+// taken on since, which is what is left of the store's record of its fills:
+// the first pin takes a volume's record, a fill that fails leaves no volume and
+// so no record, and a collection takes the record of a volume it removes.
+func (s *Store) UnmountedFills() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.filled)
+}
+
 // Cancel ends the reservation. A fill that has run has ended it already.
 func (f *Fill) Cancel() {
 	f.once.Do(func() {

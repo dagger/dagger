@@ -452,6 +452,25 @@ func (c *logCapture) find(t *testing.T, msg, key string) []map[string]any {
 	return found
 }
 
+// records returns the records with the message, whichever volume they are for.
+func (c *logCapture) records(t *testing.T, msg string) []map[string]any {
+	t.Helper()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	var found []map[string]any
+	for _, line := range strings.Split(c.buf.String(), "\n") {
+		if line == "" {
+			continue
+		}
+		var rec map[string]any
+		require.NoError(t, json.Unmarshal([]byte(line), &rec))
+		if rec["msg"] == msg {
+			found = append(found, rec)
+		}
+	}
+	return found
+}
+
 // hookHandler tells hook each message before it logs it.
 type hookHandler struct {
 	stdslog.Handler
