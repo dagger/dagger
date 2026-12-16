@@ -134,14 +134,24 @@ func (ev *CacheDecision) setHitOrigin(origin hitOrigin) {
 // checked. A digest of no class has no term. Requires egraphMu, for reading
 // or writing.
 func (c *Cache) readTermsForDigestsLocked(base, plan digest.Digest, nonRev, answers []string) []*ReadTerm {
-	classes := func(digests []string) []eqClassID {
-		ids := make([]eqClassID, len(digests))
-		for i, dig := range digests {
-			ids[i] = c.egraphDigestToClass[dig]
-		}
-		return ids
+	return c.readTermsLocked(base, plan, c.classesOfDigestsLocked(nonRev), c.classesOfDigestsLocked(answers))
+}
+
+// readPlansForDigestsLocked is readPlansLocked for the non-revision inputs of a
+// call being checked, known by their digests. A digest of no class has no
+// plans. Requires egraphMu, for reading or writing.
+func (c *Cache) readPlansForDigestsLocked(base digest.Digest, nonRev []string) []*readPlanSlot {
+	return c.readPlansLocked(base, c.classesOfDigestsLocked(nonRev))
+}
+
+// classesOfDigestsLocked are the classes the digests name: 0 for a digest of
+// none. Requires egraphMu, for reading or writing.
+func (c *Cache) classesOfDigestsLocked(digests []string) []eqClassID {
+	ids := make([]eqClassID, len(digests))
+	for i, dig := range digests {
+		ids[i] = c.egraphDigestToClass[dig]
 	}
-	return c.readTermsLocked(base, plan, classes(nonRev), classes(answers))
+	return ids
 }
 
 // readPrefixHeld reports whether any term of the plan has these inputs and
@@ -174,7 +184,7 @@ func (c *Cache) serveFromReads(oc *ongoingCall, sessionID string, resolver TypeR
 	ctx = context.WithValue(ctx, expiryLimitKey{}, (*expiryLimit)(nil))
 	ctx = context.WithValue(ctx, borrowedResultsKey{}, (*borrowedResults)(nil))
 	hold := c.lookupReadLockGraph(ctx)
-	slots := c.readPlansLocked(rc.base)
+	slots := c.readPlansForDigestsLocked(rc.base, rc.nonRev)
 	hold.Unlock()
 	for _, slot := range slots {
 		if err := ctx.Err(); err != nil {
