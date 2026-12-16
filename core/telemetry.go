@@ -83,6 +83,16 @@ func noteModuleCallResult(ctx context.Context, res dagql.AnyResult) error {
 	return nil
 }
 
+func callSpanName(req *dagql.CallRequest, receiver *dagql.ResultCall) string {
+	base := "Unknown"
+	if receiver != nil && receiver.Type != nil {
+		base = receiver.Type.NamedType
+	} else if req.Receiver == nil {
+		base = "Query"
+	}
+	return fmt.Sprintf("%s.%s", base, req.Field)
+}
+
 func aroundFuncTelemetry(
 	ctx context.Context,
 	req *dagql.CallRequest,
@@ -126,28 +136,8 @@ func aroundFuncTelemetry(
 		// dagops are all self calls, no need to emit additional spans here
 		return ctx, dagql.NoopDone
 	}
-	if !trace.SpanContextFromContext(ctx).IsValid() {
-		// An untraced call, e.g. one of a request that carried no
-		// traceparent (serveQuery starts no span for it), has nowhere to
-		// emit to: its span would be a noop, and its payload logs would
-		// carry no trace, so nothing that reads a trace (Cloud, an
-		// archive, a resumed session) ever receives them. It must not
-		// spend the session's span dedupe or claim payloads on its route
-		// either, or the traced calls that later build on the same frames
-		// would skip them as already delivered, leaving their trace with
-		// frames it can never rebuild. A traced call that names these
-		// frames delivers them itself, in its own trace.
-		return ctx, dagql.NoopDone
-	}
 
-	base := "Unknown"
-	if receiver != nil && receiver.Type != nil {
-		base = receiver.Type.NamedType
-	} else if req.Receiver == nil {
-		base = "Query"
-	}
-	spanName := fmt.Sprintf("%s.%s", base, req.Field)
-
+	spanName := callSpanName(req, receiver)
 	callDigest, err := req.RecipeDigest(ctx)
 	if err != nil {
 		slog.WarnContext(ctx, "failed to derive call digest", "field", spanName, "err", err)
@@ -160,6 +150,14 @@ func aroundFuncTelemetry(
 	// A repeat of a call already reported in this session is reported too:
 	// the service knows it from its first span.
 	req.CacheReported = !req.ResultCall.ProfileSkip
+	if !trace.SpanContextFromContext(ctx).IsValid() {
+		// An untraced call can still ask the remote cache, but no trace
+		// reader receives its spans or payload logs. Leave the session's
+		// span dedupe and payload claims untouched so a later traced call
+		// can deliver these frames in its own trace.
+		return ctx, dagql.NoopDone
+	}
+
 	var q *Query
 	var payloadKeys dagql.CallPayloadSeenKeyStore
 	if currentQuery, currentQueryErr := CurrentQuery(ctx); currentQueryErr == nil {

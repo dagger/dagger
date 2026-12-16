@@ -189,7 +189,7 @@ func runBareNested(ctx context.Context, t *testctx.T, c *dagger.Client, query st
 	out, err := ctr.
 		WithEnvVariable("CACHEBUSTER", rand.Text()).
 		WithEnvVariable("QUERY", body).
-		WithExec([]string{"sh", "-c", bareNestedQuery}, core.ContainerWithExecOpts{ExperimentalPrivilegedNesting: true}).
+		WithExec([]string{"sh", "-c", bareNestedQuery}).
 		Stdout(ctx)
 	require.NoError(t, err)
 	require.Contains(t, out, `"data"`)
