@@ -99,6 +99,31 @@ func TestChangeHookGetsTheBlobsAndPacksAWriteLeftUnnamed(t *testing.T) {
 	requireTheHookGot(t, change, calls[len(calls)-1])
 }
 
+// A take that has only objects marked unnamed, and no entry, holding or
+// candidate, is a change all the same: the running change carries the
+// objects, and the hook gets them in the take's own part. Without them the
+// service, which notes what the hook gets, would never hold them.
+func TestChangeHookGetsATakeThatOnlyHasUnnamedObjects(t *testing.T) {
+	t.Parallel()
+	log := &changeHookLog{}
+	_, cloud := storedPartTestCache(t, WithBlobStore(), WithChangeHook(log.add))
+	cloud.egraphMu.Lock()
+	cloud.initEgraphLocked()
+	cloud.unnamedLocked(false, testDigest("lone-blob"))
+	cloud.unnamedLocked(true, testDigest("lone-pack"))
+	var total RemoteChange
+	cloud.takeChangesLocked(&total)
+	cloud.egraphMu.Unlock()
+
+	require.Equal(t, unnamedDigests("lone-blob"), total.UnnamedBlobs)
+	require.Equal(t, unnamedDigests("lone-pack"), total.UnnamedPacks)
+	calls := log.all()
+	require.Len(t, calls, 1, "the take reached the hook")
+	require.Equal(t, unnamedDigests("lone-blob"), calls[0].UnnamedBlobs)
+	require.Equal(t, unnamedDigests("lone-pack"), calls[0].UnnamedPacks)
+	require.Zero(t, calls[0].At, "no entry, holding or candidate was marked")
+}
+
 // The packs a part's layers are stored in are reported as the blobs are: a
 // pack goes with the last entry of the pool that names it, whether a part
 // drops for its blob or for its pack.
