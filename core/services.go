@@ -91,6 +91,9 @@ type RunningService struct {
 	// Host is the hostname used to reach the service.
 	Host string
 
+	// Hostnames of IP-level endpoints that keep a separate backend.
+	endpointFQDNs map[string]string
+
 	// Ports lists the ports bound by the service.
 	//
 	// For a Container service, this is simply the list of exposed ports.

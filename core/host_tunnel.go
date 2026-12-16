@@ -22,6 +22,8 @@ import (
 type HostTunnel struct {
 	Service       dagql.ObjectResult[*Service]
 	AllInterfaces bool
+	Ports         []PortForward
+	Random        bool
 }
 
 func (*HostTunnel) Type() *ast.Type {
@@ -41,6 +43,62 @@ func tunnelBindHost(allInterfaces bool) string {
 	return "127.0.0.1"
 }
 
+// Endpoints returns the TCP mapping candidates for this tunnel.
+// Explicit mappings select a backend by port. They never change the service
+// itself or lift a forwarding restriction from an endpoint.
+func (t *HostTunnel) Endpoints(ctx context.Context) ([]NamedEndpoint, error) {
+	eps, err := ServiceEndpoints(ctx, t.Service)
+	if err != nil {
+		return nil, err
+	}
+	if len(t.Ports) == 0 {
+		if t.Random {
+			for _, ep := range eps {
+				if ep.Endpoint.EffectiveTCPPort() != nil {
+					ep.Endpoint.TCPPort = new(int)
+				}
+			}
+		}
+		return eps, nil
+	}
+	mapped := make([]NamedEndpoint, 0, len(t.Ports))
+	seen := map[int]bool{}
+	for _, pf := range t.Ports {
+		if pf.Protocol != "" && pf.Protocol != NetworkProtocolTCP {
+			return nil, fmt.Errorf("host tunnel supports TCP mappings only")
+		}
+		front := 0
+		if pf.Frontend != nil {
+			front = *pf.Frontend
+		}
+		if front < 0 || front > 65535 || pf.Backend < 1 || pf.Backend > 65535 {
+			return nil, fmt.Errorf("invalid TCP mapping %d:%d", front, pf.Backend)
+		}
+		if seen[front] {
+			return nil, fmt.Errorf("duplicate mapped frontend port %d", front)
+		}
+		seen[front] = true
+		var endpoint *ServiceEndpoint
+		for _, ep := range eps {
+			if p := ep.Endpoint.EffectiveTCPPort(); p != nil && *p == pf.Backend {
+				if endpoint != nil {
+					return nil, fmt.Errorf("multiple TCP endpoints on port %d", pf.Backend)
+				}
+				endpoint = ep.Endpoint.Clone()
+			}
+		}
+		if endpoint == nil {
+			if t.Service.Self().Container.Self() == nil {
+				return nil, fmt.Errorf("no TCP endpoint on port %d", pf.Backend)
+			}
+			endpoint = NewServiceEndpoint(&Socket{Kind: SocketKindServiceTCP, Service: t.Service, Port: pf.Backend})
+		}
+		endpoint.TCPPort = &front
+		mapped = append(mapped, NamedEndpoint{Name: "tcp-" + strconv.Itoa(front), Endpoint: endpoint})
+	}
+	return mapped, nil
+}
+
 // Start listens on the host for each TCP endpoint. Each connection goes to
 // a new connection to the socket of the endpoint, through a listener in the
 // engine. The container backends run as long as the tunnel runs.
@@ -48,7 +106,7 @@ func (t *HostTunnel) Start(ctx context.Context, running *RunningService, _ diges
 	if running == nil {
 		return fmt.Errorf("running service is nil")
 	}
-	eps, err := ServiceEndpoints(ctx, t.Service)
+	eps, err := t.Endpoints(ctx)
 	if err != nil {
 		return err
 	}
@@ -187,8 +245,10 @@ func (t *HostTunnel) Start(ctx context.Context, running *RunningService, _ diges
 }
 
 type persistedHostTunnelPayload struct {
-	ServiceResultID uint64 `json:"serviceResultID,omitempty"`
-	AllInterfaces   bool   `json:"allInterfaces,omitempty"`
+	Ports           []PortForward `json:"ports,omitempty"`
+	Random          bool          `json:"random,omitempty"`
+	ServiceResultID uint64        `json:"serviceResultID,omitempty"`
+	AllInterfaces   bool          `json:"allInterfaces,omitempty"`
 }
 
 var _ dagql.PersistedObject = (*HostTunnel)(nil)
@@ -200,7 +260,7 @@ func (t *HostTunnel) EncodePersistedObject(ctx context.Context, enc *dagql.Persi
 	if err != nil {
 		return dagql.PersistedObjectEncoding{}, err
 	}
-	return encodePersistedObjectPayload(persistedHostTunnelPayload{ServiceResultID: id, AllInterfaces: t.AllInterfaces})
+	return encodePersistedObjectPayload(persistedHostTunnelPayload{ServiceResultID: id, AllInterfaces: t.AllInterfaces, Ports: t.Ports, Random: t.Random})
 }
 
 func (*HostTunnel) DecodePersistedObject(ctx context.Context, dec *dagql.PersistDecodeContext, payload json.RawMessage) (dagql.Typed, error) {
@@ -212,7 +272,7 @@ func (*HostTunnel) DecodePersistedObject(ctx context.Context, dec *dagql.Persist
 	if err != nil {
 		return nil, err
 	}
-	return &HostTunnel{Service: svc, AllInterfaces: persisted.AllInterfaces}, nil
+	return &HostTunnel{Service: svc, AllInterfaces: persisted.AllInterfaces, Ports: persisted.Ports, Random: persisted.Random}, nil
 }
 
 func (t *HostTunnel) AttachDependencyResults(ctx context.Context, _ dagql.AnyResult, attach func(dagql.AnyResult) (dagql.AnyResult, error)) ([]dagql.AnyResult, error) {

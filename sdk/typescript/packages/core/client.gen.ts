@@ -1056,6 +1056,11 @@ export type ContainerTerminalOpts = {
 
 export type ContainerUpOpts = {
   /**
+   * Listen on all host interfaces (0.0.0.0). Other machines can then connect to the forwarded ports.
+   */
+  allInterfaces?: boolean
+
+  /**
    * Bind each tunnel port to a random port on the host.
    */
   random?: boolean
@@ -2839,6 +2844,11 @@ export type HostServiceOpts = {
 
 export type HostTunnelOpts = {
   /**
+   * Forward only these TCP ports. A container service can receive traffic on an undeclared port. Use tcp-<frontend> as the endpoint name for an explicit mapping.
+   */
+  ports?: PortForward[]
+
+  /**
    * Listen on all host interfaces (0.0.0.0). Other machines can then connect to the TCP endpoints.
    */
   allInterfaces?: boolean
@@ -4019,6 +4029,11 @@ export type ServiceUpOpts = {
    * Frontend is the port accepting traffic on the host, backend is the service port.
    */
   ports?: PortForward[]
+
+  /**
+   * Listen on all host interfaces (0.0.0.0). Other machines can then connect to the forwarded ports.
+   */
+  allInterfaces?: boolean
 
   /**
    * Bind each tunnel port to a random port on the host.
@@ -8292,6 +8307,7 @@ export class Container extends BaseClient {
    * Starts a Service and creates a tunnel that forwards traffic from the caller's network to that service.
    * 
    * Be sure to set any exposed ports before calling this api.
+   * @param opts.allInterfaces Listen on all host interfaces (0.0.0.0). Other machines can then connect to the forwarded ports.
    * @param opts.random Bind each tunnel port to a random port on the host.
    * @param opts.ports List of frontend/backend port mappings to forward.
    * 
@@ -14921,6 +14937,7 @@ export class Host extends BaseClient {
    * 
    * It fails for an endpoint at the forward level IP. It skips UDP endpoints.
    * @param service The service.
+   * @param opts.ports Forward only these TCP ports. A container service can receive traffic on an undeclared port. Use tcp-<frontend> as the endpoint name for an explicit mapping.
    * @param opts.allInterfaces Listen on all host interfaces (0.0.0.0). Other machines can then connect to the TCP endpoints.
    */
   tunnel = (service: Service, opts?: HostTunnelOpts): HostTunnel => {
@@ -20981,6 +20998,7 @@ export class Service extends BaseClient {
    * @param opts.ports List of frontend/backend port mappings to forward.
    * 
    * Frontend is the port accepting traffic on the host, backend is the service port.
+   * @param opts.allInterfaces Listen on all host interfaces (0.0.0.0). Other machines can then connect to the forwarded ports.
    * @param opts.random Bind each tunnel port to a random port on the host.
    */
   up = async (

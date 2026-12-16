@@ -49,6 +49,38 @@ func (ServiceSuite) TestSocketListen(ctx context.Context, t *testctx.T) {
 	require.Contains(t, out, "two")
 }
 
+func (ServiceSuite) TestSocketListenClientHalfCloseFirst(ctx context.Context, t *testctx.T) {
+	c := connect(ctx, t)
+	opts := socket.WithClient(c)
+	listener, err := core.NewQuery(c).SocketListener(ctx)
+	require.NoError(t, err)
+	ln, err := socket.Listen(ctx, listener, opts)
+	require.NoError(t, err)
+	defer ln.Close()
+	client, err := socket.Dial(ctx, listener.Socket(), opts)
+	require.NoError(t, err)
+	defer client.Close()
+	conn, err := ln.Accept()
+	require.NoError(t, err)
+	server := conn.(socket.Conn)
+	defer server.Close()
+	deadline := time.Now().Add(10 * time.Second)
+	require.NoError(t, client.SetDeadline(deadline))
+	require.NoError(t, server.SetDeadline(deadline))
+	require.NoError(t, client.CloseWrite())
+	_, err = io.ReadAll(server)
+	require.NoError(t, err)
+	_, err = io.WriteString(server, "reply")
+	require.NoError(t, err)
+	require.NoError(t, server.CloseWrite())
+	// The server still owns its connection until after the client sees EOF.
+	b, err := io.ReadAll(client)
+	require.NoError(t, err)
+	require.Equal(t, "reply", string(b))
+	require.NoError(t, server.Close())
+	require.NoError(t, client.Close())
+}
+
 func (ServiceSuite) TestSocketListenHalfClose(ctx context.Context, t *testctx.T) {
 	c := connect(ctx, t)
 	opts := socket.WithClient(c)

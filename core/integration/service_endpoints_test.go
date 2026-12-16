@@ -888,6 +888,29 @@ func (ServiceEndpointSuite) TestServiceEndpointVariable(ctx context.Context, t *
 
 // 8. Host.tunnel.
 
+func (ServiceEndpointSuite) TestMappedTunnel(ctx context.Context, t *testctx.T) {
+	c := connect(ctx, t)
+	q := core.NewQuery(c)
+	svc := socatContainer(c).AsService(core.ContainerAsServiceOpts{Args: []string{"socat", "TCP-LISTEN:8080,fork,reuseaddr", "SYSTEM:echo web"}})
+	names, err := svc.Endpoints(ctx)
+	require.NoError(t, err)
+	require.NotContains(t, names, "tcp-8080")
+	tun := q.Host().Tunnel(svc, core.HostTunnelOpts{Ports: []core.PortForward{{Backend: 8080, Protocol: core.NetworkProtocolTcp}}})
+	defer tun.Stop(ctx)
+	addr, err := tun.Address(ctx, "tcp-0")
+	require.NoError(t, err)
+	require.Eventually(t, func() bool {
+		conn, err := net.DialTimeout("tcp", addr, time.Second)
+		if err != nil {
+			return false
+		}
+		defer conn.Close()
+		conn.SetDeadline(time.Now().Add(time.Second))
+		b, err := io.ReadAll(conn)
+		return err == nil && string(b) == "web\n"
+	}, time.Minute, time.Second)
+}
+
 func (ServiceEndpointSuite) TestHostTunnel(ctx context.Context, t *testctx.T) {
 	c := connect(ctx, t)
 	q := core.NewQuery(c)
@@ -1054,6 +1077,8 @@ func (ServiceEndpointSuite) TestHostTunnel(ctx context.Context, t *testctx.T) {
 		svc := web.WithEndpoint("tcp-80", web.Endpoint("tcp-80").WithForwardLevel(core.ForwardLevelIp))
 		_, err := q.Host().Tunnel(svc).Start(ctx)
 		requireErrOut(t, err, "forward level IP")
+		_, err = q.Host().Tunnel(svc, core.HostTunnelOpts{Ports: []core.PortForward{{Backend: 80, Frontend: 80, Protocol: core.NetworkProtocolTcp}}}).Start(ctx)
+		requireErrOut(t, err, "forward level IP")
 	})
 
 	t.Run("one client starts one tunnel for one service", func(ctx context.Context, t *testctx.T) {
@@ -1210,6 +1235,19 @@ func (ServiceEndpointSuite) TestOldAPIView(ctx context.Context, t *testctx.T) {
 		}, &dagger.Response{Data: &res})
 		require.NoError(t, err)
 		require.Equal(t, "http://"+hn+":80", res.Node.Endpoint)
+
+		// With two backends, IP endpoints do not listen on the composite host.
+		mixed := core.NewQuery(c).Service().
+			WithEndpoint("web", web.Endpoint("tcp-80").WithForwardLevel(core.ForwardLevelIp)).
+			WithEndpoint("other", textService(c, 81, "other").Endpoint("tcp-81"))
+		mixedID, err := mixed.ID(ctx)
+		require.NoError(t, err)
+		err = old.Do(ctx, &dagger.Request{
+			Query:     `query($id: ID!) { node(id: $id) { ... on Service { endpoint(port: 80, scheme: "http") } } }`,
+			Variables: map[string]any{"id": mixedID},
+		}, &dagger.Response{Data: &res})
+		require.NoError(t, err)
+		require.Equal(t, "http://"+hn+":80", res.Node.Endpoint)
 	})
 
 	// v1.0.0-beta.32 is a release: its clients and modules know the old form.
@@ -1304,76 +1342,106 @@ func (ServiceEndpointSuite) TestBackendExit(ctx context.Context, t *testctx.T) {
 func (ServiceEndpointSuite) TestUpLoopback(ctx context.Context, t *testctx.T) {
 	host := nonLoopbackIPv4(t)
 	for _, kind := range []string{"container", "service"} {
-		t.Run(kind, func(ctx context.Context, t *testctx.T) {
-			c := connect(ctx, t)
-			ctr := socatContainer(c).WithExposedPort(80).
-				WithDefaultArgs([]string{"socat", "TCP-LISTEN:80,fork,reuseaddr", "SYSTEM:echo web"})
-			port := freeHostPort(t)
-			ports := []core.PortForward{{Frontend: port, Backend: 80, Protocol: core.NetworkProtocolTcp}}
-			upCtx, cancel := context.WithCancel(ctx)
-			defer cancel()
-			done := make(chan error, 1)
-			go func() {
-				if kind == "container" {
-					done <- ctr.Up(upCtx, core.ContainerUpOpts{Ports: ports})
+		for _, all := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/all=%t", kind, all), func(ctx context.Context, t *testctx.T) {
+				c := connect(ctx, t)
+				ctr := socatContainer(c).WithExposedPort(80).
+					WithDefaultArgs([]string{"socat", "TCP-LISTEN:80,fork,reuseaddr", "SYSTEM:echo web"})
+				port := freeHostPort(t)
+				ports := []core.PortForward{{Frontend: port, Backend: 80, Protocol: core.NetworkProtocolTcp}}
+				upCtx, cancel := context.WithCancel(ctx)
+				defer cancel()
+				done := make(chan error, 1)
+				go func() {
+					if kind == "container" {
+						done <- ctr.Up(upCtx, core.ContainerUpOpts{Ports: ports, AllInterfaces: all})
+					} else {
+						done <- ctr.AsService().Up(upCtx, core.ServiceUpOpts{Ports: ports, AllInterfaces: all})
+					}
+				}()
+				require.Eventually(t, func() bool {
+					conn, err := net.DialTimeout("tcp4", fmt.Sprintf("127.0.0.1:%d", port), time.Second)
+					if err != nil {
+						return false
+					}
+					conn.Close()
+					return true
+				}, time.Minute, time.Second)
+				conn, err := net.DialTimeout("tcp4", fmt.Sprintf("%s:%d", host, port), 3*time.Second)
+				if conn != nil {
+					conn.Close()
+				}
+				if all {
+					require.NoError(t, err)
 				} else {
-					done <- ctr.AsService().Up(upCtx, core.ServiceUpOpts{Ports: ports})
+					require.Error(t, err)
 				}
-			}()
-			require.Eventually(t, func() bool {
-				conn, err := net.DialTimeout("tcp4", fmt.Sprintf("127.0.0.1:%d", port), time.Second)
-				if err != nil {
-					return false
+				cancel()
+				select {
+				case <-done:
+				case <-time.After(30 * time.Second):
+					t.Fatal("up did not return after cancel")
 				}
-				conn.Close()
-				return true
-			}, time.Minute, time.Second)
-			conn, err := net.DialTimeout("tcp4", fmt.Sprintf("%s:%d", host, port), 3*time.Second)
-			if conn != nil {
-				conn.Close()
-			}
-			require.Error(t, err)
-			cancel()
-			select {
-			case <-done:
-			case <-time.After(30 * time.Second):
-				t.Fatal("up did not return after cancel")
-			}
-		})
+			})
+		}
 	}
+
 }
 
 // 10. Service.up with a composite service.
 
 func (ServiceEndpointSuite) TestUpComposite(ctx context.Context, t *testctx.T) {
-	c := connect(ctx, t)
-	q := core.NewQuery(c)
-	web := textService(c, 80, "web")
-	port := freeHostPort(t)
-	svc := q.Service().WithEndpoint("web", web.Endpoint("tcp-80").WithTCPPort(port))
+	// Each subtest cancels its own Up call. Keep the clients and service
+	// lifetimes independent, and choose the port when the subtest starts.
+	webService := func(ctx context.Context, t *testctx.T, port int) *core.Service {
+		c := connect(ctx, t)
+		web := textService(c, 80, "web")
+		return core.NewQuery(c).Service().WithEndpoint("web", web.Endpoint("tcp-80").WithTCPPort(port))
+	}
 
-	t.Run("ports or random fail", func(ctx context.Context, t *testctx.T) {
-		err := svc.Up(ctx, core.ServiceUpOpts{Random: true})
-		requireErrOut(t, err, "does not take ports or random")
+	t.Run("random", func(ctx context.Context, t *testctx.T) {
+		svc := webService(ctx, t, 80)
+		upCtx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		done := make(chan error, 1)
+		go func() { done <- svc.Up(upCtx, core.ServiceUpOpts{Random: true}) }()
+		select {
+		case err := <-done:
+			t.Fatalf("unexpected return: %v", err)
+		case <-time.After(time.Second):
+		}
+		cancel()
+		require.Error(t, <-done)
 	})
 
 	t.Run("endpoint ports on the host", func(ctx context.Context, t *testctx.T) {
+		port := freeHostPort(t)
+		svc := webService(ctx, t, port)
 		upCtx, cancel := context.WithCancel(ctx)
 		defer cancel()
 		done := make(chan error, 1)
 		go func() { done <- svc.Up(upCtx) }()
 		addr := fmt.Sprintf("127.0.0.1:%d", port)
-		var out []byte
-		require.Eventually(t, func() bool {
-			conn, err := net.DialTimeout("tcp", addr, time.Second)
-			if err != nil {
-				return false
+		deadline := time.NewTimer(2 * time.Minute)
+		defer deadline.Stop()
+		tick := time.NewTicker(250 * time.Millisecond)
+		defer tick.Stop()
+		var conn net.Conn
+		var err error
+		for conn == nil {
+			select {
+			case err := <-done:
+				t.Fatalf("Service.up returned before accepting connections: %v", err)
+			case <-deadline.C:
+				t.Fatalf("dial %s: %v", addr, err)
+			case <-tick.C:
+				conn, err = net.DialTimeout("tcp", addr, time.Second)
 			}
-			defer conn.Close()
-			conn.SetDeadline(time.Now().Add(10 * time.Second))
-			out, err = io.ReadAll(conn)
-			return err == nil && len(out) > 0
-		}, 2*time.Minute, time.Second)
+		}
+		defer conn.Close()
+		require.NoError(t, conn.SetDeadline(time.Now().Add(10*time.Second)))
+		out, err := io.ReadAll(conn)
+		require.NoError(t, err)
 		require.Equal(t, "web\n", string(out))
 		cancel()
 		select {

@@ -169,13 +169,17 @@ defmodule Dagger.Service do
   @doc """
   Creates a tunnel that forwards traffic from the caller's network to this service.
   """
-  @spec up(t(), [{:ports, [Dagger.PortForward.t()]}, {:random, boolean() | nil}]) ::
-          :ok | {:error, term()}
+  @spec up(t(), [
+          {:ports, [Dagger.PortForward.t()]},
+          {:all_interfaces, boolean() | nil},
+          {:random, boolean() | nil}
+        ]) :: :ok | {:error, term()}
   def up(%__MODULE__{} = service, optional_args \\ []) do
     query_builder =
       service.query_builder
       |> QB.select("up")
       |> QB.maybe_put_arg("ports", optional_args[:ports])
+      |> QB.maybe_put_arg("allInterfaces", optional_args[:all_interfaces])
       |> QB.maybe_put_arg("random", optional_args[:random])
 
     case Client.execute(service.client, query_builder) do

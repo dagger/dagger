@@ -111,6 +111,7 @@ func (s *hostSchema) Install(srv *dagql.Server) {
 				`It fails for an endpoint at the forward level IP. It skips UDP endpoints.`).
 			Args(
 				dagql.Arg("service").Doc(`The service.`),
+				dagql.Arg("ports").Doc(`Forward only these TCP ports. A container service can receive traffic on an undeclared port. Use tcp-<frontend> as the endpoint name for an explicit mapping.`),
 				dagql.Arg("allInterfaces").Doc(`Listen on all host interfaces (0.0.0.0). Other machines can then connect to the TCP endpoints.`),
 			),
 
@@ -753,14 +754,17 @@ func (s *hostSchema) findUp(ctx context.Context, host dagql.ObjectResult[*core.H
 }
 
 type hostTunnelArgs struct {
-	Service core.ServiceID
-	Ports   []dagql.InputObject[core.PortForward] `default:"[]"`
-	Native  bool                                  `default:"false"`
+	AllInterfaces bool `default:"false" internal:"true"`
+	Service       core.ServiceID
+	Ports         []dagql.InputObject[core.PortForward] `default:"[]"`
+	Native        bool                                  `default:"false"`
 }
 
 func (s *hostSchema) tunnelEndpoints(ctx context.Context, parent *core.Host, args struct {
 	Service       core.ServiceID
-	AllInterfaces bool `default:"false"`
+	AllInterfaces bool                                  `default:"false"`
+	Ports         []dagql.InputObject[core.PortForward] `default:"[]"`
+	Random        bool                                  `default:"false" internal:"true"`
 }) (*core.HostTunnel, error) {
 	srv, err := core.CurrentDagqlServer(ctx)
 	if err != nil {
@@ -770,7 +774,7 @@ func (s *hostSchema) tunnelEndpoints(ctx context.Context, parent *core.Host, arg
 	if err != nil {
 		return nil, err
 	}
-	return &core.HostTunnel{Service: inst, AllInterfaces: args.AllInterfaces}, nil
+	return &core.HostTunnel{Service: inst, AllInterfaces: args.AllInterfaces, Ports: collectInputsSlice(args.Ports), Random: args.Random}, nil
 }
 
 func (s *hostSchema) tunnel(ctx context.Context, parent *core.Host, args hostTunnelArgs) (*core.Service, error) {
@@ -822,8 +826,9 @@ func (s *hostSchema) tunnel(ctx context.Context, parent *core.Host, args hostTun
 	}
 
 	return &core.Service{
-		TunnelUpstream: inst,
-		TunnelPorts:    ports,
+		TunnelUpstream:      inst,
+		TunnelPorts:         ports,
+		TunnelAllInterfaces: args.AllInterfaces,
 	}, nil
 }
 

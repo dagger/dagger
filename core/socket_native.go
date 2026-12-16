@@ -7,7 +7,9 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"sync"
 	"sync/atomic"
+	"time"
 
 	"dagger.io/dagger/engineconn/streams"
 	"github.com/dagger/dagger/dagql"
@@ -128,11 +130,13 @@ func (socket *Socket) connectNative(ctx context.Context) (SocketConn, error) {
 }
 
 type nativeConn struct {
-	stream     streams.Socket_ConnectClient
-	cancel     context.CancelFunc
-	buf        []byte
-	eof        bool
-	halfClosed atomic.Bool
+	stream              streams.Socket_ConnectClient
+	cancel              context.CancelFunc
+	buf                 []byte
+	eof                 bool
+	readDone, writeDone atomic.Bool
+	closeOnce           sync.Once
+	closeErr            error
 }
 
 func (c *nativeConn) Read(p []byte) (int, error) {
@@ -146,9 +150,7 @@ func (c *nativeConn) Read(p []byte) (int, error) {
 		}
 		c.buf, c.eof = msg.Data, msg.CloseWrite
 		if c.eof {
-			if err := c.finishHalf(); err != nil {
-				return 0, err
-			}
+			c.readDone.Store(true)
 		}
 	}
 	n := copy(p, c.buf)
@@ -167,20 +169,24 @@ func (c *nativeConn) CloseWrite() error {
 	if err := c.stream.CloseSend(); err != nil {
 		return err
 	}
-	return c.finishHalf()
+	c.writeDone.Store(true)
+	return nil
 }
 
-// Once both sides have sent EOF, wait for the SDK to consume the last
-// write. Otherwise Close can cancel the RPC while the data is in flight.
-func (c *nativeConn) finishHalf() error {
-	if !c.halfClosed.Swap(true) {
-		return nil
-	}
-	_, err := c.stream.Recv()
-	if errors.Is(err, io.EOF) {
-		return nil
-	}
-	return err
+// Expose each half-close immediately. Only a graceful full close waits for
+// final status, so a peer can wait for EOF before closing its connection.
+func (c *nativeConn) Close() error {
+	c.closeOnce.Do(func() {
+		defer c.cancel()
+		if !c.readDone.Load() || !c.writeDone.Load() {
+			return
+		}
+		timer := time.AfterFunc(5*time.Second, c.cancel)
+		defer timer.Stop()
+		_, err := c.stream.Recv()
+		if !errors.Is(err, io.EOF) {
+			c.closeErr = err
+		}
+	})
+	return c.closeErr
 }
-
-func (c *nativeConn) Close() error { c.cancel(); return nil }

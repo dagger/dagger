@@ -68,7 +68,8 @@ type Service struct {
 	// TunnelUpstream is the service that this service is tunnelling to.
 	TunnelUpstream dagql.ObjectResult[*Service]
 	// TunnelPorts configures the port forwarding rules for the tunnel.
-	TunnelPorts []PortForward
+	TunnelPorts         []PortForward
+	TunnelAllInterfaces bool
 
 	// The sockets on the host to reverse tunnel
 	HostSockets []*Socket
@@ -111,6 +112,7 @@ type persistedServicePayload struct {
 	ModuleContextResultID         uint64                        `json:"moduleContextResultID,omitempty"`
 	ExecMeta                      *executor.Meta                `json:"execMeta,omitempty"`
 	TunnelUpstreamResultID        uint64                        `json:"tunnelUpstreamResultID,omitempty"`
+	TunnelAllInterfaces           bool                          `json:"tunnelAllInterfaces,omitempty"`
 	TunnelPorts                   []PortForward                 `json:"tunnelPorts,omitempty"`
 	HostSockets                   []persistedServiceHostSocket  `json:"hostSockets,omitempty"`
 	Composite                     bool                          `json:"composite,omitempty"`
@@ -146,6 +148,7 @@ func (svc *Service) EncodePersistedObject(ctx context.Context, enc *dagql.Persis
 		ExecMD:                        svc.ExecMD,
 		ExecMeta:                      svc.ExecMeta,
 		TunnelPorts:                   slices.Clone(svc.TunnelPorts),
+		TunnelAllInterfaces:           svc.TunnelAllInterfaces,
 		HostSockets:                   make([]persistedServiceHostSocket, 0, len(svc.HostSockets)),
 	}
 	var err error
@@ -244,6 +247,7 @@ func (*Service) DecodePersistedObject(ctx context.Context, dec *dagql.PersistDec
 		ExecMeta:                      persisted.ExecMeta,
 		TunnelUpstream:                tunnelUpstream,
 		TunnelPorts:                   slices.Clone(persisted.TunnelPorts),
+		TunnelAllInterfaces:           persisted.TunnelAllInterfaces,
 		HostSockets:                   hostSockets,
 	}, nil
 }
@@ -503,6 +507,22 @@ func (svc *Service) Endpoint(ctx context.Context, dig digest.Digest, port int, s
 			}
 			port = ports[0].Port
 		}
+		// A legacy caller needs the address that actually serves this port.
+		placement, err := placeEndpoints(ctx, svc)
+		if err != nil {
+			return "", err
+		}
+		for _, ep := range svc.Endpoints {
+			if backend, ok := placement.own[ep.Name]; ok {
+				if p, ok := ep.Endpoint.ServerPort(); ok && p == port {
+					host, err = backendHostname(ctx, backend)
+					if err != nil {
+						return "", err
+					}
+					break
+				}
+			}
+		}
 	default:
 		return "", fmt.Errorf("unknown service type")
 	}
@@ -608,6 +628,25 @@ func (svc *Service) Start(
 	}
 }
 
+func (svc *Service) networkDomain(ctx context.Context, query *Query, session string) (string, error) {
+	if svc.CustomHostname != "" {
+		if mod, err := query.ModuleParent(ctx); err == nil {
+			scoped, err := ImplementationScopedModule(ctx, mod)
+			if err != nil {
+				return "", fmt.Errorf("get implementation-scoped module: %w", err)
+			}
+			dig, err := scoped.ContentPreferredDigest(ctx)
+			if err != nil {
+				return "", fmt.Errorf("get implementation-scoped module digest: %w", err)
+			}
+			return network.ModuleDomain(dig, session), nil
+		} else if !errors.Is(err, ErrNoCurrentModule) {
+			return "", err
+		}
+	}
+	return network.SessionDomain(session), nil
+}
+
 //nolint:gocyclo
 func (svc *Service) startContainer(
 	ctx context.Context,
@@ -654,11 +693,10 @@ func (svc *Service) startContainer(
 	if !ok {
 		return fmt.Errorf("attach service container: expected %T, got %T", svc.Container, attachedAny)
 	}
-	svc.Container = attached
-	if err := cacheCtr.Evaluate(ctx, svc.Container); err != nil {
+	if err := cacheCtr.Evaluate(ctx, attached); err != nil {
 		return err
 	}
-	ctr := svc.Container.Self()
+	ctr := attached.Self()
 	if ctr == nil {
 		return fmt.Errorf("service container is nil")
 	}
@@ -679,6 +717,7 @@ func (svc *Service) startContainer(
 		}
 	} else {
 		cloned := *execMD
+		cloned.ExtraSearchDomains = slices.Clone(execMD.ExtraSearchDomains)
 		execMD = &cloned
 	}
 	if opts.IO != nil && opts.IO.Interactive {
@@ -720,26 +759,13 @@ func (svc *Service) startContainer(
 		cleanup.Add("stop dependent service monitors", cleanups.Infallible(stopDependencyMonitors))
 	}
 
-	var domain string
-	if mod, err := query.ModuleParent(ctx); err == nil && svc.CustomHostname != "" {
-		implementationScopedMod, err := ImplementationScopedModule(ctx, mod)
-		if err != nil {
-			return fmt.Errorf("failed to get implementation-scoped module: %w", err)
-		}
-		modDigest, err := implementationScopedMod.ContentPreferredDigest(ctx)
-		if err != nil {
-			return fmt.Errorf("failed to get implementation-scoped module digest: %w", err)
-		}
-		domain = network.ModuleDomain(modDigest, clientMetadata.SessionID)
-		if !slices.Contains(execMD.ExtraSearchDomains, domain) {
-			// ensure a service can reach other services in the module that started
-			// it, to support services returned by modules and re-configured with
-			// local hostnames. otherwise, the service is "stuck" in the installing
-			// module's domain.
-			execMD.ExtraSearchDomains = append(execMD.ExtraSearchDomains, domain)
-		}
-	} else {
-		domain = network.SessionDomain(clientMetadata.SessionID)
+	domain, err := svc.networkDomain(ctx, query, clientMetadata.SessionID)
+	if err != nil {
+		return err
+	}
+	if domain != network.SessionDomain(clientMetadata.SessionID) && !slices.Contains(execMD.ExtraSearchDomains, domain) {
+		// A returned service can receive a new custom hostname in its caller.
+		execMD.ExtraSearchDomains = append(execMD.ExtraSearchDomains, domain)
 	}
 
 	fullHost := host + "." + domain
@@ -820,6 +846,10 @@ func (svc *Service) startContainer(
 			return err
 		}
 		meta.Hostname = fullHost
+	} else {
+		cloned := *meta
+		cloned.Env = slices.Clone(meta.Env)
+		meta = &cloned
 	}
 	if opts.IO != nil && opts.IO.Interactive {
 		meta.Tty = true
@@ -1162,7 +1192,7 @@ func (svc *Service) startContainer(
 	execSvc := func(ctx context.Context, cmd []string, env []string, sio *ServiceIO) error {
 		meta := *meta
 		meta.Args = cmd
-		meta.Env = append(meta.Env, env...)
+		meta.Env = append(slices.Clone(meta.Env), env...)
 		if sio != nil && sio.Interactive {
 			meta.Tty = true
 			meta.Env = addDefaultEnvvar(meta.Env, "TERM", "xterm")
@@ -1357,7 +1387,7 @@ func (svc *Service) startTunnel(ctx context.Context, running *RunningService, _ 
 	if err != nil {
 		return err
 	}
-	bindHost := tunnelBindHost(BeforeVersion(engine.ServiceEndpointsVersion).Contains(srv.View))
+	bindHost := tunnelBindHost(svc.TunnelAllInterfaces || BeforeVersion(engine.ServiceEndpointsVersion).Contains(srv.View))
 	upstream, err := svcs.StartResult(svcCtx, svc.TunnelUpstream, svc.TunnelUpstream.Self().TunnelUpstream.Self() != nil)
 	if err != nil {
 		return fmt.Errorf("start upstream: %w", err)
@@ -1810,7 +1840,11 @@ func recordBoundServiceFQDNs(
 			break
 		}
 		svc := running[i]
-		if svc == nil || svc.Host == "" || svc.Host == bnd.Hostname {
+		if svc == nil {
+			continue
+		}
+		maps.Copy(fqdns, svc.endpointFQDNs)
+		if svc.Host == "" || svc.Host == bnd.Hostname {
 			continue
 		}
 		// Only services on the engine network get a name in the engine's DNS
