@@ -585,7 +585,7 @@ func (c *Cache) followReadSlotUsesLocked(units *followedUnits, rows *followedRow
 	if len(want) == 0 {
 		return
 	}
-	for _, slots := range c.reads.plansByBaseSelf {
+	for _, slots := range c.reads.plansByBucket {
 		for _, slot := range slots {
 			if last, ok := want[persistReadSlotKey{base: string(slot.base), plan: string(slot.plan.Digest)}]; ok {
 				slot.lastUsedAtUnixNano.Store(last)
