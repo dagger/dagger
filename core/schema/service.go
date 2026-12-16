@@ -681,12 +681,85 @@ func (s *serviceSchema) up(ctx context.Context, svc dagql.ObjectResult[*core.Ser
 	return void, nil
 }
 
+// upService translates the existing Service.up flags into endpoint selections.
+// With --random and no mappings, change every TCP binding to port zero.
+func upService(ctx context.Context, srv *dagql.Server, source dagql.ObjectResult[*core.Service], ports []core.PortForward) (dagql.ObjectResult[*core.Service], error) {
+	var result dagql.ObjectResult[*core.Service]
+	eps, err := core.ServiceEndpoints(ctx, source)
+	if err != nil {
+		return result, err
+	}
+	if len(ports) == 0 {
+		result = source
+		for _, ep := range eps {
+			if ep.Endpoint.EffectiveTCPPort() == nil {
+				continue
+			}
+			if err := srv.Select(ctx, result, &result, dagql.Selector{Field: "withTcpPort", Args: []dagql.NamedInput{
+				{Name: "name", Value: dagql.String(ep.Name)}, {Name: "port", Value: dagql.Int(0)},
+			}}); err != nil {
+				return result, err
+			}
+		}
+		return result, nil
+	}
+	if err := srv.Select(ctx, srv.Root(), &result, dagql.Selector{Field: "service"}); err != nil {
+		return result, err
+	}
+	for _, ep := range eps {
+		if ep.Endpoint.ForwardLevel == core.ForwardLevelIP {
+			if err := srv.Select(ctx, source, &source, dagql.Selector{Field: "withoutEndpoint", Args: []dagql.NamedInput{{Name: "name", Value: dagql.String(ep.Name)}}}); err != nil {
+				return result, err
+			}
+		}
+	}
+	seen := map[int]bool{}
+	for i, pf := range ports {
+		if pf.Protocol != "" && pf.Protocol != core.NetworkProtocolTCP {
+			return result, fmt.Errorf("only TCP ports can be forwarded")
+		}
+		port := 0
+		if pf.Frontend != nil {
+			port = *pf.Frontend
+		}
+		if port != 0 && seen[port] {
+			return result, fmt.Errorf("duplicate mapped frontend port %d", port)
+		}
+		seen[port] = true
+		var endpoint dagql.ObjectResult[*core.ServiceEndpoint]
+		if err := srv.Select(ctx, source, &endpoint,
+			dagql.Selector{Field: "endpointByPort", Args: []dagql.NamedInput{{Name: "port", Value: dagql.Int(pf.Backend)}}},
+			dagql.Selector{Field: "withTcpPort", Args: []dagql.NamedInput{{Name: "port", Value: dagql.Int(port)}}},
+		); err != nil {
+			return result, err
+		}
+		id, err := endpoint.ID()
+		if err != nil {
+			return result, err
+		}
+		// A backend may have several bindings, including several free ports.
+		if err := srv.Select(ctx, result, &result, dagql.Selector{Field: "withEndpoint", Args: []dagql.NamedInput{
+			{Name: "name", Value: dagql.String(fmt.Sprintf("binding-%d", i))},
+			{Name: "endpoint", Value: dagql.NewID[*core.ServiceEndpoint](id)},
+		}}); err != nil {
+			return result, err
+		}
+	}
+	return result, nil
+}
+
 // upEndpoints makes the TCP endpoints of a service available on the host,
 // with a HostTunnel, until the request is canceled.
 func (s *serviceSchema) upEndpoints(ctx context.Context, svc dagql.ObjectResult[*core.Service], args UpArgs) (res dagql.Nullable[core.Void], _ error) {
 	srv, err := core.CurrentDagqlServer(ctx)
 	if err != nil {
 		return res, err
+	}
+	if len(args.Ports) > 0 || args.Random {
+		svc, err = upService(ctx, srv, svc, collectInputsSlice(args.Ports))
+		if err != nil {
+			return res, err
+		}
 	}
 	svcID, err := svc.ID()
 	if err != nil {
@@ -701,8 +774,6 @@ func (s *serviceSchema) upEndpoints(ctx context.Context, svc dagql.ObjectResult[
 			Args: []dagql.NamedInput{
 				{Name: "service", Value: dagql.NewID[*core.Service](svcID)},
 				{Name: "allInterfaces", Value: dagql.Boolean(args.AllInterfaces)},
-				{Name: "ports", Value: dagql.ArrayInput[dagql.InputObject[core.PortForward]](args.Ports)},
-				{Name: "random", Value: dagql.Boolean(args.Random)},
 			},
 		},
 	); err != nil {

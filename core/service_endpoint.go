@@ -346,19 +346,58 @@ func ServiceEndpoints(ctx context.Context, svc dagql.ObjectResult[*Service]) ([]
 
 // LookupServiceEndpoint returns the endpoint with this name.
 func LookupServiceEndpoint(ctx context.Context, svc dagql.ObjectResult[*Service], name string) (*ServiceEndpoint, error) {
+	return lookupServiceEndpoint(ctx, svc, fmt.Sprintf("%q", name), func(ep NamedEndpoint) bool {
+		return ep.Name == name
+	})
+}
+
+// LookupServiceEndpointByPort matches the TCP binding, even when it differs
+// from the port on the original server.
+func LookupServiceEndpointByPort(ctx context.Context, svc dagql.ObjectResult[*Service], port int) (*ServiceEndpoint, error) {
+	if port < 0 || port > 65535 {
+		return nil, fmt.Errorf("invalid TCP port %d", port)
+	}
+	return lookupServiceEndpoint(ctx, svc, fmt.Sprintf("on TCP port %d", port), func(ep NamedEndpoint) bool {
+		p := ep.Endpoint.EffectiveTCPPort()
+		return p != nil && *p == port
+	})
+}
+
+// LookupServiceEndpointByPath matches the Unix binding on the service.
+func LookupServiceEndpointByPath(ctx context.Context, svc dagql.ObjectResult[*Service], socketPath string) (*ServiceEndpoint, error) {
+	if !path.IsAbs(socketPath) {
+		return nil, fmt.Errorf("unix path %q is not absolute", socketPath)
+	}
+	socketPath = path.Clean(socketPath)
+	return lookupServiceEndpoint(ctx, svc, fmt.Sprintf("at Unix socket %q", socketPath), func(ep NamedEndpoint) bool {
+		p := ep.Endpoint.UnixPath
+		return p != nil && *p == socketPath
+	})
+}
+
+func lookupServiceEndpoint(ctx context.Context, svc dagql.ObjectResult[*Service], description string, matches func(NamedEndpoint) bool) (*ServiceEndpoint, error) {
 	eps, err := ServiceEndpoints(ctx, svc)
 	if err != nil {
 		return nil, err
 	}
+	var found *ServiceEndpoint
+	var name string
 	for _, ep := range eps {
-		if ep.Name == name {
-			if svc.Self().Composite {
-				ep.Endpoint.Socket.Owner = svc
-			}
-			return ep.Endpoint, nil
+		if !matches(ep) {
+			continue
 		}
+		if found != nil {
+			return nil, fmt.Errorf("service has multiple endpoints %s (%q and %q)", description, name, ep.Name)
+		}
+		found, name = ep.Endpoint, ep.Name
 	}
-	return nil, fmt.Errorf("service has no endpoint %q (endpoints: %s)", name, joinEndpointNames(eps))
+	if found == nil {
+		return nil, fmt.Errorf("service has no endpoint %s (endpoints: %s)", description, joinEndpointNames(eps))
+	}
+	if svc.Self().Composite {
+		found.Socket.Owner = svc
+	}
+	return found, nil
 }
 
 // WithServiceEndpoints returns a service with these endpoints. A service with

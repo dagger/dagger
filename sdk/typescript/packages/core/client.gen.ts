@@ -2844,11 +2844,6 @@ export type HostServiceOpts = {
 
 export type HostTunnelOpts = {
   /**
-   * Forward only these TCP ports. A container service can receive traffic on an undeclared port. Use tcp-<frontend> as the endpoint name for an explicit mapping.
-   */
-  ports?: PortForward[]
-
-  /**
    * Listen on all host interfaces (0.0.0.0). Other machines can then connect to the TCP endpoints.
    */
   allInterfaces?: boolean
@@ -14937,7 +14932,6 @@ export class Host extends BaseClient {
    * 
    * It fails for an endpoint at the forward level IP. It skips UDP endpoints.
    * @param service The service.
-   * @param opts.ports Forward only these TCP ports. A container service can receive traffic on an undeclared port. Use tcp-<frontend> as the endpoint name for an explicit mapping.
    * @param opts.allInterfaces Listen on all host interfaces (0.0.0.0). Other machines can then connect to the TCP endpoints.
    */
   tunnel = (service: Service, opts?: HostTunnelOpts): HostTunnel => {
@@ -20876,11 +20870,37 @@ export class Service extends BaseClient {
    * The endpoint with this name.
    * @param name The name of the endpoint. Example: "tcp-80"
    */
-  endpoint = (name: string): ServiceEndpoint => {
+  endpointByName = (name: string): ServiceEndpoint => {
 
     const ctx = this._ctx.select(
-      "endpoint",
+      "endpointByName",
       { name },
+    )
+    return new ServiceEndpoint(ctx)
+  }
+
+  /**
+   * The endpoint with this Unix socket binding path. Fails if no endpoint or more than one endpoint matches.
+   * @param path The absolute path of the Unix socket on the service.
+   */
+  endpointByPath = (path: string): ServiceEndpoint => {
+
+    const ctx = this._ctx.select(
+      "endpointByPath",
+      { path },
+    )
+    return new ServiceEndpoint(ctx)
+  }
+
+  /**
+   * The endpoint with this TCP binding port. Fails if no endpoint or more than one endpoint matches.
+   * @param port The TCP port on the service.
+   */
+  endpointByPort = (port: number): ServiceEndpoint => {
+
+    const ctx = this._ctx.select(
+      "endpointByPort",
+      { port },
     )
     return new ServiceEndpoint(ctx)
   }

@@ -40,7 +40,7 @@ func serviceEndpointURL(ctx context.Context, svc *core.Service, port int, scheme
 				return "", err
 			}
 			for _, name := range names {
-				p, err := svc.Endpoint(name).TCPPort(ctx)
+				p, err := svc.EndpointByName(name).TCPPort(ctx)
 				if err != nil {
 					return "", err
 				}
@@ -84,7 +84,7 @@ func startTunnel(ctx context.Context, q *core.Query, svc *core.Service, ports ..
 	}
 	random := q.Service()
 	for _, name := range names {
-		random = random.WithEndpoint(name, svc.Endpoint(name).WithTCPPort(0))
+		random = random.WithEndpoint(name, svc.EndpointByName(name).WithTCPPort(0))
 	}
 	tunnel, err := q.Host().Tunnel(random).Start(ctx)
 	if err != nil {

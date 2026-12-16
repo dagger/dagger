@@ -23,6 +23,18 @@ Choose a connection based on where the client runs.
 
 The examples use a `Service` named `web` with one HTTP server on TCP port 8080. The default endpoint name is `tcp-8080`. Call [`Service.endpoints`](#endpoints) to list the endpoint names. If the service gives the port a name such as `http`, use that name in place of `tcp-8080`.
 
+## Select an endpoint
+
+Use the name, TCP port, or Unix socket path that the service exposes.
+
+| What you know | Go | Python | TypeScript |
+| --- | --- | --- | --- |
+| Name | `web.EndpointByName("http")` | `web.endpoint_by_name("http")` | `web.endpointByName("http")` |
+| TCP port | `web.EndpointByPort(8080)` | `web.endpoint_by_port(8080)` | `web.endpointByPort(8080)` |
+| Unix socket path | `web.EndpointByPath("/run/web.sock")` | `web.endpoint_by_path("/run/web.sock")` | `web.endpointByPath("/run/web.sock")` |
+
+Each lookup must match exactly one endpoint. If two endpoints use the same port or path, select one by name. If the service exposes port `3000` for a server that listens on `8080`, look up `3000`.
+
 ## Connect from a container
 
 Bind `web` to the `client` container with the alias `api`. Then set `API_URL` to the URL of the bound endpoint. A test in the container can now read `API_URL` and send requests to `http://tcp-8080.api:8080`.
@@ -72,7 +84,7 @@ The following example sends an HTTP request and prints the response headers.
 Import `dagger.io/dagger/core/socket`, `io` and `os`. This example uses the default Dagger client. For an explicit client `c`, pass `socket.WithClient(c)` to `socket.Dial`.
 
 ```go
-conn, err := socket.Dial(ctx, web.Endpoint("tcp-8080").Socket())
+conn, err := socket.Dial(ctx, web.EndpointByPort(8080).Socket())
 if err != nil {
     return err
 }
@@ -91,7 +103,7 @@ return err
 ```python
 from dagger import socket
 
-async with await socket.dial(web.endpoint("tcp-8080").socket()) as conn:
+async with await socket.dial(web.endpoint_by_port(8080).socket()) as conn:
     await conn.send(b"HEAD / HTTP/1.0\r\nHost: web\r\n\r\n")
     async for chunk in conn:
         print(chunk.decode("latin-1"), end="")
@@ -103,7 +115,7 @@ async with await socket.dial(web.endpoint("tcp-8080").socket()) as conn:
 ```typescript
 import { socket } from "@dagger.io/core"
 
-const conn = await socket.dial(web.endpoint("tcp-8080").socket())
+const conn = await socket.dial(web.endpointByPort(8080).socket())
 try {
   conn.write("HEAD / HTTP/1.0\r\nHost: web\r\n\r\n")
   for await (const chunk of conn) {
@@ -164,7 +176,19 @@ try {
 </TabItem>
 </Tabs>
 
-To forward only selected TCP ports, pass `ports` to `Host.tunnel`. For example, `ports: [{frontend: 3000, backend: 8080}]` forwards host port 3000 to service port 8080. Use `address(endpoint: "tcp-3000")` for that mapping. A tunnel skips UDP endpoints and rejects endpoints that require their own IP address.
+To forward only one endpoint, create a service with that endpoint. For example, this maps host port `3000` to the server on port `8080`.
+
+```python
+http = web.endpoint_by_port(8080).with_tcp_port(3000)
+tunnel = dag.host().tunnel(dag.service().with_endpoint("http", http))
+addr = await tunnel.address("http")
+try:
+    await check("http://" + addr)
+finally:
+    await tunnel.stop()
+```
+
+The endpoint name stays the same when you change its port. A tunnel skips UDP endpoints and rejects endpoints that require their own IP address.
 
 By default, only local clients can connect. Set `allInterfaces: true` on `Host.tunnel`, `Service.up` or `Container.up` to listen on all host interfaces. `HostTunnel.address` still returns the local address.
 

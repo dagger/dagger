@@ -6,7 +6,6 @@ package core
 import (
 	"context"
 	"errors"
-	"fmt"
 	"io"
 	"net"
 	"os"
@@ -23,7 +22,7 @@ func (ServiceSuite) TestSocketConnectRefused(ctx context.Context, t *testctx.T) 
 	c := connect(ctx, t)
 	port := freeHostPort(t)
 	service := core.NewQuery(c).Host().Service([]core.PortForward{{Backend: port, Protocol: core.NetworkProtocolTcp}})
-	sock := service.Endpoint(fmt.Sprintf("tcp-%d", port)).Socket()
+	sock := service.EndpointByPort(port).Socket()
 	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
 	conn, err := socket.Dial(ctx, sock, socket.WithClient(c))
@@ -38,7 +37,7 @@ func (ServiceSuite) TestSocketConnectImagePort(ctx context.Context, t *testctx.T
 	q := core.NewQuery(c)
 	image := q.Container().From(busyboxImage).WithExposedPort(8080).AsTarball()
 	svc := q.Container().Import(image).AsService(core.ContainerAsServiceOpts{Args: []string{"sh", "-c", "sleep 1; exec httpd -f -p 8080"}})
-	conn, err := socket.Dial(ctx, svc.Endpoint("tcp-8080").Socket(), socket.WithClient(c))
+	conn, err := socket.Dial(ctx, svc.EndpointByPort(8080).Socket(), socket.WithClient(c))
 	require.NoError(t, err)
 	require.NoError(t, conn.Close())
 }
@@ -50,7 +49,7 @@ func (ServiceSuite) TestSocketConnectServiceTCP(ctx context.Context, t *testctx.
 		WithExec([]string{"apk", "add", "--no-cache", "socat"}).
 		WithExposedPort(7000).
 		AsService(core.ContainerAsServiceOpts{Args: []string{"socat", "TCP-LISTEN:7000,fork,reuseaddr", "EXEC:cat"}}).
-		Endpoint("tcp-7000").
+		EndpointByPort(7000).
 		Socket()
 
 	for range 2 {

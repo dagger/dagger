@@ -121,16 +121,13 @@ defmodule Dagger.Host do
 
   It fails for an endpoint at the forward level IP. It skips UDP endpoints.
   """
-  @spec tunnel(t(), Dagger.Service.t(), [
-          {:ports, [Dagger.PortForward.t()]},
-          {:all_interfaces, boolean() | nil}
-        ]) :: Dagger.HostTunnel.t()
+  @spec tunnel(t(), Dagger.Service.t(), [{:all_interfaces, boolean() | nil}]) ::
+          Dagger.HostTunnel.t()
   def tunnel(%__MODULE__{} = host, service, optional_args \\ []) do
     query_builder =
       host.query_builder
       |> QB.select("tunnel")
       |> QB.put_arg("service", Dagger.ID.id!(service))
-      |> QB.maybe_put_arg("ports", optional_args[:ports])
       |> QB.maybe_put_arg("allInterfaces", optional_args[:all_interfaces])
 
     %Dagger.HostTunnel{
