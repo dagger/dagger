@@ -106,7 +106,7 @@ func TestArtifactCollectionNameAliasReservesStaticName(t *testing.T) {
 func TestArtifactNameEntriesUsesCompleteSchema(t *testing.T) {
 	module := &ModTreeNode{Name: "app", Parent: &ModTreeNode{}}
 	entry := func(field, collectionType, itemType string) *Artifact {
-		dimension := (*ArtifactDimension)((flattening.Collection{Type: collectionType, ItemType: itemType}).CanonicalDimension())
+		dimension := (*ArtifactDimension)((flattening.Collection{Type: collectionType, ItemType: itemType, OwnItem: true}).CanonicalDimension())
 		collection := &ModTreeNode{Name: field, Parent: module}
 		item := &ModTreeNode{Name: "get", Parent: collection, CollectionDimension: dimension}
 		return &Artifact{ModuleName: "app", TypeName: "Check", Path: []string{"app", field, "check"}, Node: &ModTreeNode{Name: "check", Parent: item}}

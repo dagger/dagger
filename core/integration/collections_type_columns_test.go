@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strings"
 
+	"dagger.io/dagger/core"
 	"github.com/dagger/testctx"
 	"github.com/stretchr/testify/require"
 	"mvdan.cc/sh/v3/shell"
@@ -313,6 +314,93 @@ func (*%s) Get(name string) *dagger.File { panic("file must stay deferred") }
 		require.Len(t, lines, 3)
 		require.ElementsMatch(t, tc.columns, strings.Fields(lines[1]))
 	}
+
+	// A workspace of alpha alone labels and addresses the collection as the
+	// workspace of alpha and beta does: installing beta renames nothing.
+	alone := base.WithNewFile("dagger.toml", "[modules.alpha]\nsource = \"./alpha\"\n")
+	out, err = alone.With(daggerExec("list", "alpha-packages", "-f=link")).Stdout(ctx)
+	require.NoError(t, err)
+	require.Equal(t, link, strings.TrimSpace(out))
+	out, err = alone.With(daggerExec("list", "alpha-packages", "-a", "-f=link")).Stdout(ctx)
+	require.NoError(t, err)
+	require.ElementsMatch(t, strings.Fields(rows), strings.Fields(out))
+	out, err = alone.With(daggerExec("list", "files", "-a")).Stdout(ctx)
+	require.NoError(t, err)
+	lines := strings.SplitN(out, "\n", 3)
+	require.Len(t, lines, 3)
+	require.ElementsMatch(t, []string{"ALPHA-PACKAGES"}, strings.Fields(lines[1]))
+}
+
+// A collection is labelled by its item type only when its own module defines
+// both types and defines no other collection type of that item type. Two
+// collection types of one module that share an item type are each labelled by
+// their collection type.
+func (CollectionsSuite) TestCollectionsSharingAnItemTypeKeepTheirTypeLabels(ctx context.Context, t *testctx.T) {
+	c := connect(ctx, t)
+	const members = `package main
+
+type Staff struct{}
+func (*Staff) Members() *Members { return &Members{Keys: []string{"one"}} }
+
+// +collection
+type Members struct {
+  // +keys
+  Keys []string
+}
+func (*Members) Get(name string) *Member { return &Member{} }
+
+type Member struct{}
+// +check
+func (*Member) Verify() error { panic("check must stay deferred") }
+`
+	const peers = `
+func (*Staff) Peers() *PeerMembers { return &PeerMembers{Keys: []string{"two"}} }
+
+// +collection
+type PeerMembers struct {
+  // +keys
+  Keys []string
+}
+func (*PeerMembers) Get(name string) *Member { return &Member{} }
+`
+	labels := func(ctx context.Context, t *testctx.T, source string) map[string]string {
+		t.Helper()
+		dir := collectionSource(c).
+			WithNewFile("dagger.toml", "[modules.staff]\nsource = \"./staff\"\n").
+			WithNewFile("staff/dagger.json", `{"name":"staff","engineVersion":"v1.0.0-beta.20","sdk":{"source":"go"},"source":"."}`).
+			WithNewFile("staff/go.mod", "module dagger/staff\n\ngo 1.26.6\n").
+			WithNewFile("staff/main.go", source)
+		out, err := goGitBase(t, c).WithDirectory("/work", dir).WithWorkdir("/work").
+			With(workspaceSelectionDaggerQuery(`{ currentWorkspace { artifacts {
+  dimensionDefinitions { identifier name kind }
+} } }`, "-m", "core")).Stdout(ctx)
+		require.NoError(t, err)
+		var decoded struct {
+			CurrentWorkspace struct {
+				Artifacts struct {
+					DimensionDefinitions []struct{ Identifier, Name, Kind string }
+				}
+			}
+		}
+		require.NoError(t, json.Unmarshal([]byte(out), &decoded))
+		got := map[string]string{}
+		for _, definition := range decoded.CurrentWorkspace.Artifacts.DimensionDefinitions {
+			if definition.Kind == "COLLECTION" {
+				got[definition.Identifier] = definition.Name
+			}
+		}
+		return got
+	}
+
+	t.Run("one collection type of the item type", func(ctx context.Context, t *testctx.T) {
+		require.Equal(t, map[string]string{"StaffMembers": "staff-member"}, labels(ctx, t, members))
+	})
+	t.Run("two collection types of the item type", func(ctx context.Context, t *testctx.T) {
+		require.Equal(t, map[string]string{
+			"StaffMembers":     "staff-members",
+			"StaffPeerMembers": "staff-peer-members",
+		}, labels(ctx, t, members+peers))
+	})
 }
 
 func (CollectionsSuite) TestFullSchemaIncludesExcludeUnrelatedLoadFailure(ctx context.Context, t *testctx.T) {

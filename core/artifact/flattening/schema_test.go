@@ -9,22 +9,22 @@ import (
 )
 
 func TestSchemaCoordinates(t *testing.T) {
-	project := flattening.Collection{Fields: []string{"compose", "projects"}, Type: "DockerProjects", ItemType: "DockerProject"}
-	service := flattening.Collection{Fields: []string{"services"}, Type: "DockerServices", ItemType: "DockerService"}
+	project := flattening.Collection{Fields: []string{"compose", "projects"}, Type: "DockerProjects", ItemType: "DockerProject", OwnItem: true}
+	service := flattening.Collection{Fields: []string{"services"}, Type: "DockerServices", ItemType: "DockerService", OwnItem: true}
 	moduleRoot := flattening.Field{Module: "docker", Type: "Docker"}
 	staticCheck := flattening.Field{Module: "docker", Type: "Check", LocalPath: []string{"unit", "healthCheck"}}
 	serviceItem := flattening.Field{Module: "docker", Type: "DockerService", Collections: []flattening.Collection{project, service}}
 	serviceCheck := flattening.Field{Module: "docker", Type: "Check", LocalPath: []string{"healthCheck", "run"}, Collections: []flattening.Collection{project, service}}
 	collectionFunction := flattening.Field{Module: "docker", Type: "Service", LocalPath: []string{"services", "all", "up"}, Collections: []flattening.Collection{project}}
-	emptyItem := flattening.Field{Module: "docker", Type: "Task", Collections: []flattening.Collection{{Fields: []string{"empty"}, Type: "Tasks", ItemType: "Task"}}}
+	emptyItem := flattening.Field{Module: "docker", Type: "Task", Collections: []flattening.Collection{{Fields: []string{"empty"}, Type: "Tasks", ItemType: "Task", OwnItem: true}}}
 	fields := []flattening.Field{moduleRoot, staticCheck, serviceItem, serviceCheck, collectionFunction, emptyItem}
 
 	schema, err := flattening.NewSchema(fields)
 	require.NoError(t, err)
 	require.Equal(t, flattening.Dimensions{
-		{Kind: "COLLECTION", Identifier: "DockerProjects", CollectionType: "DockerProjects", Name: "docker-project", QualifiedName: "DockerProjects", ItemType: "DockerProject"},
-		{Kind: "COLLECTION", Identifier: "DockerServices", CollectionType: "DockerServices", Name: "docker-service", QualifiedName: "DockerServices", ItemType: "DockerService"},
-		{Kind: "COLLECTION", Identifier: "Tasks", CollectionType: "Tasks", Name: "task", QualifiedName: "Tasks", ItemType: "Task"},
+		{Kind: "COLLECTION", Identifier: "DockerProjects", CollectionType: "DockerProjects", Name: "docker-project", QualifiedName: "DockerProjects", ItemType: "DockerProject", OwnItem: true},
+		{Kind: "COLLECTION", Identifier: "DockerServices", CollectionType: "DockerServices", Name: "docker-service", QualifiedName: "DockerServices", ItemType: "DockerService", OwnItem: true},
+		{Kind: "COLLECTION", Identifier: "Tasks", CollectionType: "Tasks", Name: "task", QualifiedName: "Tasks", ItemType: "Task", OwnItem: true},
 		{Kind: "MODULE", Identifier: "module", Name: "module", QualifiedName: "module", KeyName: "name"},
 		{Kind: "NAME", Identifier: "name", Name: "name", QualifiedName: "name", KeyName: "name"},
 	}, schema.Dimensions())
@@ -148,12 +148,12 @@ func TestSchemaLookupNeedsNoLookupMetadata(t *testing.T) {
 }
 
 func TestSchemaSameTypeAtDifferentFields(t *testing.T) {
-	left := flattening.Field{Type: "Check", Collections: []flattening.Collection{{Type: "Cases", ItemType: "Case", Fields: []string{"left"}}}}
-	right := flattening.Field{Type: "Check", Collections: []flattening.Collection{{Type: "Cases", ItemType: "Case", Fields: []string{"right"}}}}
+	left := flattening.Field{Type: "Check", Collections: []flattening.Collection{{Type: "Cases", ItemType: "Case", Fields: []string{"left"}, OwnItem: true}}}
+	right := flattening.Field{Type: "Check", Collections: []flattening.Collection{{Type: "Cases", ItemType: "Case", Fields: []string{"right"}, OwnItem: true}}}
 	schema, err := flattening.NewSchema([]flattening.Field{left, right})
 	require.NoError(t, err)
 	require.Equal(t, flattening.Dimensions{
-		{Kind: "COLLECTION", Identifier: "Cases", CollectionType: "Cases", ItemType: "Case", Name: "case", QualifiedName: "Cases"},
+		{Kind: "COLLECTION", Identifier: "Cases", CollectionType: "Cases", ItemType: "Case", Name: "case", QualifiedName: "Cases", OwnItem: true},
 		{Kind: "NAME", Identifier: "name", Name: "name", QualifiedName: "name", KeyName: "name"},
 	}, schema.Dimensions())
 	for _, field := range []flattening.Field{left, right} {
@@ -165,11 +165,11 @@ func TestSchemaSameTypeAtDifferentFields(t *testing.T) {
 
 	nested := func(parent, route string) flattening.Field {
 		return flattening.Field{Type: "Check", Collections: []flattening.Collection{
-			{Type: parent, ItemType: "Suite", Fields: []string{"suites"}},
-			{Type: "Cases", ItemType: "Case", Fields: []string{route}},
+			{Type: parent, ItemType: "Suite", Fields: []string{"suites"}, OwnItem: true},
+			{Type: "Cases", ItemType: "Case", Fields: []string{route}, OwnItem: true},
 		}}
 	}
-	root := flattening.Field{Type: "Check", Collections: []flattening.Collection{{Type: "Cases", ItemType: "Case", Fields: []string{"cases"}}}}
+	root := flattening.Field{Type: "Check", Collections: []flattening.Collection{{Type: "Cases", ItemType: "Case", Fields: []string{"cases"}, OwnItem: true}}}
 	inFast, inSlow := nested("FastSuites", "cases"), nested("SlowSuites", "other")
 	schema, err = flattening.NewSchema([]flattening.Field{root, inFast, inSlow})
 	require.NoError(t, err)

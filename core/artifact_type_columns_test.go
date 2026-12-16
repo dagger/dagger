@@ -147,7 +147,7 @@ func TestArtifactScopeKeepsCompiledDimensions(t *testing.T) {
 		root := &ModTreeNode{Name: module, Parent: &ModTreeNode{}}
 		return &Artifact{ModuleName: module, TypeName: "File", Path: []string{module, field},
 			Node: &ModTreeNode{Name: "get", Parent: &ModTreeNode{Name: field, Parent: root},
-				CollectionDimension: &ArtifactDimension{Identifier: collection, CollectionType: collection, ItemType: "File", Kind: "COLLECTION"}},
+				CollectionDimension: &ArtifactDimension{Identifier: collection, CollectionType: collection, ItemType: "File", Kind: "COLLECTION", OwnItem: true}},
 		}
 	}
 	bound := []*Artifact{item("tools", "dependencies", "Dependencies")}
@@ -181,7 +181,7 @@ func TestArtifactSchemaKeepsOnlySelectedModulesCollections(t *testing.T) {
 		root := &ModTreeNode{Name: module, Parent: &ModTreeNode{}}
 		return &Artifact{ModuleName: module, TypeName: "File", Path: []string{module, field},
 			Node: &ModTreeNode{Name: "get", Parent: &ModTreeNode{Name: field, Parent: root},
-				CollectionDimension: &ArtifactDimension{Identifier: collection, CollectionType: collection, ItemType: "File", Kind: "COLLECTION"}},
+				CollectionDimension: &ArtifactDimension{Identifier: collection, CollectionType: collection, ItemType: "File", Kind: "COLLECTION", OwnItem: true}},
 		}
 	}
 	app := item("app", "packages", "Packages")
@@ -220,7 +220,7 @@ func TestArtifactMatrixSelectsInstallAndRoute(t *testing.T) {
 			collection := &ModTreeNode{Name: field, Parent: module}
 			key := "same"
 			item := &ModTreeNode{Parent: collection, Name: "get", CollectionKey: &key, CollectionDimension: &ArtifactDimension{
-				Kind: "COLLECTION", Identifier: "Samples", CollectionType: "Samples", ItemType: "Sample", KeyName: "name",
+				Kind: "COLLECTION", Identifier: "Samples", CollectionType: "Samples", ItemType: "Sample", KeyName: "name", OwnItem: true,
 			}}
 			entries = append(entries, &Artifact{ModuleName: install, TypeName: "File", Path: []string{install, field, "test-file"}, Node: &ModTreeNode{Name: "testFile", Parent: item}})
 		}

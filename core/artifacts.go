@@ -1135,7 +1135,7 @@ type persistedArtifact struct {
 	View             *persistedArtifactView `json:",omitempty"`
 }
 
-const artifactSnapshotVersion = 6
+const artifactSnapshotVersion = 7
 
 type persistedArtifacts struct {
 	Version         int

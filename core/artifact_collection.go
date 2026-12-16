@@ -955,16 +955,50 @@ func walkArtifactNodes(ctx context.Context, node *ModTreeNode, visit func(*ModTr
 
 // artifactCollectionDimension builds a collection dimension with current CLI names.
 func artifactCollectionDimension(node *ModTreeNode, typ string, get *Function) (*ArtifactDimension, error) {
+	item := get.ReturnType.Self().AsObject.Value.Self()
 	collection := flattening.Collection{
 		Type:           typ,
-		ItemType:       get.ReturnType.Self().AsObject.Value.Self().Name,
+		ItemType:       item.Name,
 		KeyName:        get.Args[0].Self().Name,
 		KeyDescription: get.Args[0].Self().Description,
+		OwnItem:        node.ownsCollectionItem(node.ObjectType(), item),
 	}
 	if err := validateArtifactCollectionRoute(node, collection.Type); err != nil {
 		return nil, err
 	}
 	return (*ArtifactDimension)(collection.CanonicalDimension()), nil
+}
+
+// ownsCollectionItem reports whether item is the own item type of the
+// collection type: the module that defines the collection type also defines
+// item, and defines no other collection type whose items are item. The
+// collection's label then follows from its own module's types alone, whichever
+// other modules a session loads. A collection type of another module is not
+// seen unless its module is this module or one of its dependencies, whose
+// types the tree holds.
+func (n *ModTreeNode) ownsCollectionItem(collection, item *ObjectTypeDef) bool {
+	module := collection.SourceModuleName
+	if module == "" || item.SourceModuleName != module {
+		return false
+	}
+	for _, def := range n.types {
+		if !def.Self().AsObject.Valid {
+			continue
+		}
+		other := def.Self().AsObject.Value.Self()
+		if other.Name == collection.Name || other.SourceModuleName != module {
+			continue
+		}
+		// A type that is no valid collection has no items to share.
+		members, err := other.CollectionMembers()
+		if err != nil || members == nil {
+			continue
+		}
+		if members.Get.ReturnType.Self().AsObject.Value.Self().Name == item.Name {
+			return false
+		}
+	}
+	return true
 }
 
 // validateArtifactCollectionRoute rejects repeated item lookups for one collection type.

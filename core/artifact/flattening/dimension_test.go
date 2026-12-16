@@ -26,8 +26,8 @@ func TestStaticDimensionNames(t *testing.T) {
 }
 
 func TestCanonicalItemNamesPrecedeCollectionAliases(t *testing.T) {
-	rows := (Collection{Type: "Rows", ItemType: "Row"}).CanonicalDimension()
-	cells := (Collection{Type: "Row", ItemType: "Cell"}).CanonicalDimension()
+	rows := (Collection{Type: "Rows", ItemType: "Row", OwnItem: true}).CanonicalDimension()
+	cells := (Collection{Type: "Row", ItemType: "Cell", OwnItem: true}).CanonicalDimension()
 	dimensions := Dimensions{rows, cells}
 	for _, tc := range []struct{ name, identifier string }{{"row", "Rows"}, {"cell", "Row"}, {"Rows", "Rows"}, {"Row", "Row"}} {
 		identifier, err := dimensions.Resolve(tc.name)
@@ -127,16 +127,16 @@ func TestDimensionNamesInputOrder(t *testing.T) {
 
 func TestNameDimensionsWholeSchema(t *testing.T) {
 	input := Dimensions{
-		(Collection{Type: "Packages", ItemType: "Package"}).CanonicalDimension(),
-		(Collection{Type: "Dependencies", ItemType: "Package"}).CanonicalDimension(),
-		(Collection{Type: "Tests", ItemType: "Test"}).CanonicalDimension(),
+		(Collection{Type: "Packages", ItemType: "Package", OwnItem: true}).CanonicalDimension(),
+		(Collection{Type: "Dependencies", ItemType: "Package", OwnItem: true}).CanonicalDimension(),
+		(Collection{Type: "Tests", ItemType: "Test", OwnItem: true}).CanonicalDimension(),
 	}
 	got, err := NameDimensions(input)
 	require.NoError(t, err)
 	require.Equal(t, Dimensions{
-		{Kind: "COLLECTION", Identifier: "Dependencies", CollectionType: "Dependencies", ItemType: "Package", Name: "dependencies", QualifiedName: "Dependencies"},
-		{Kind: "COLLECTION", Identifier: "Packages", CollectionType: "Packages", ItemType: "Package", Name: "packages", QualifiedName: "Packages"},
-		{Kind: "COLLECTION", Identifier: "Tests", CollectionType: "Tests", ItemType: "Test", Name: "test", QualifiedName: "Tests"},
+		{Kind: "COLLECTION", Identifier: "Dependencies", CollectionType: "Dependencies", ItemType: "Package", Name: "dependencies", QualifiedName: "Dependencies", OwnItem: true},
+		{Kind: "COLLECTION", Identifier: "Packages", CollectionType: "Packages", ItemType: "Package", Name: "packages", QualifiedName: "Packages", OwnItem: true},
+		{Kind: "COLLECTION", Identifier: "Tests", CollectionType: "Tests", ItemType: "Test", Name: "test", QualifiedName: "Tests", OwnItem: true},
 	}, got)
 	require.Equal(t, "package", input[0].Name)
 	require.Equal(t, "package", input[1].Name)
@@ -153,9 +153,9 @@ func TestNameDimensionsWholeSchema(t *testing.T) {
 
 func TestNameDimensionsCascadingCollision(t *testing.T) {
 	got, err := NameDimensions(Dimensions{
-		(Collection{Type: "Packages", ItemType: "Package"}).CanonicalDimension(),
-		(Collection{Type: "Dependencies", ItemType: "Package"}).CanonicalDimension(),
-		(Collection{Type: "Groups", ItemType: "Packages"}).CanonicalDimension(),
+		(Collection{Type: "Packages", ItemType: "Package", OwnItem: true}).CanonicalDimension(),
+		(Collection{Type: "Dependencies", ItemType: "Package", OwnItem: true}).CanonicalDimension(),
+		(Collection{Type: "Groups", ItemType: "Packages", OwnItem: true}).CanonicalDimension(),
 	})
 	require.NoError(t, err)
 	require.Equal(t, []string{"dependencies", "groups", "packages"}, []string{got[0].Name, got[1].Name, got[2].Name})
@@ -163,8 +163,8 @@ func TestNameDimensionsCascadingCollision(t *testing.T) {
 
 func TestNameDimensionsStaticNames(t *testing.T) {
 	got, err := NameDimensions(Dimensions{
-		(Collection{Type: "Names", ItemType: "Name"}).CanonicalDimension(),
-		(Collection{Type: "Modules", ItemType: "Module"}).CanonicalDimension(),
+		(Collection{Type: "Names", ItemType: "Name", OwnItem: true}).CanonicalDimension(),
+		(Collection{Type: "Modules", ItemType: "Module", OwnItem: true}).CanonicalDimension(),
 	})
 	require.NoError(t, err)
 	require.Equal(t, []string{"modules", "names"}, []string{got[0].Name, got[1].Name})
@@ -178,8 +178,8 @@ func TestNameDimensionsStaticNames(t *testing.T) {
 
 func TestNameDimensionsRejectsUnresolvableTypeNames(t *testing.T) {
 	_, err := NameDimensions(Dimensions{
-		(Collection{Type: "HTTPTests", ItemType: "Test"}).CanonicalDimension(),
-		(Collection{Type: "HttpTests", ItemType: "Test"}).CanonicalDimension(),
+		(Collection{Type: "HTTPTests", ItemType: "Test", OwnItem: true}).CanonicalDimension(),
+		(Collection{Type: "HttpTests", ItemType: "Test", OwnItem: true}).CanonicalDimension(),
 	})
 	require.ErrorContains(t, err, "conflicting dimension names")
 	require.ErrorContains(t, err, "http-tests")
@@ -187,8 +187,8 @@ func TestNameDimensionsRejectsUnresolvableTypeNames(t *testing.T) {
 
 func TestNameDimensionsRejectsAnotherColumnIdentifier(t *testing.T) {
 	_, err := NameDimensions(Dimensions{
-		(Collection{Type: "FooTests", ItemType: "Row"}).CanonicalDimension(),
-		(Collection{Type: "row", ItemType: "Cell"}).CanonicalDimension(),
+		(Collection{Type: "FooTests", ItemType: "Row", OwnItem: true}).CanonicalDimension(),
+		(Collection{Type: "row", ItemType: "Cell", OwnItem: true}).CanonicalDimension(),
 	})
 	require.ErrorContains(t, err, `dimension name "row" conflicts with collection identifier row`)
 }
@@ -204,8 +204,8 @@ func TestNameDimensionsKeepsLegacyMetadata(t *testing.T) {
 
 func TestCanonicalDimensionAliasesResolveOwnColumn(t *testing.T) {
 	input := Dimensions{
-		{Kind: "COLLECTION", Identifier: "Tests", CollectionType: "Tests", ItemType: "Thing", QualifiedName: "tests"},
-		{Kind: "COLLECTION", Identifier: "Other", CollectionType: "Other", ItemType: "Tests", QualifiedName: "other"},
+		{Kind: "COLLECTION", Identifier: "Tests", CollectionType: "Tests", ItemType: "Thing", QualifiedName: "tests", OwnItem: true},
+		{Kind: "COLLECTION", Identifier: "Other", CollectionType: "Other", ItemType: "Tests", QualifiedName: "other", OwnItem: true},
 	}
 	dimensions, err := NameDimensions(input)
 	require.NoError(t, err)
@@ -217,4 +217,41 @@ func TestCanonicalDimensionAliasesResolveOwnColumn(t *testing.T) {
 			require.Equal(t, dimension.Identifier, identifier, alias)
 		}
 	}
+}
+
+// A collection whose item type is not its own is labeled by its collection
+// type, whichever other collections exist.
+func TestNameDimensionsLabelsByOwnItem(t *testing.T) {
+	alpha := (Collection{Type: "AlphaPackages", ItemType: "File"}).CanonicalDimension()
+	beta := (Collection{Type: "BetaDependencies", ItemType: "File"}).CanonicalDimension()
+	staff := (Collection{Type: "StaffMembers", ItemType: "StaffMember", OwnItem: true}).CanonicalDimension()
+	labels := func(dimensions ...*Dimension) map[string]string {
+		t.Helper()
+		named, err := NameDimensions(dimensions)
+		require.NoError(t, err)
+		result := map[string]string{}
+		for _, dimension := range named {
+			result[dimension.Identifier] = dimension.Name
+		}
+		return result
+	}
+	require.Equal(t, "alpha-packages", labels(alpha)["AlphaPackages"])
+	require.Equal(t, "alpha-packages", labels(alpha, beta)["AlphaPackages"])
+	require.Equal(t, "beta-dependencies", labels(alpha, beta)["BetaDependencies"])
+	require.Equal(t, "alpha-packages", labels(alpha, beta, staff)["AlphaPackages"])
+	require.Equal(t, "staff-member", labels(staff)["StaffMembers"])
+	require.Equal(t, "staff-member", labels(alpha, beta, staff)["StaffMembers"])
+}
+
+// A collection with its own item type keeps the item label unless another
+// label holds it, and the conflict is settled as before: by the collection
+// types.
+func TestNameDimensionsOwnItemConflictsFallBack(t *testing.T) {
+	got, err := NameDimensions(Dimensions{
+		(Collection{Type: "StaffMembers", ItemType: "StaffMember", OwnItem: true}).CanonicalDimension(),
+		(Collection{Type: "StaffPeerMembers", ItemType: "StaffMember", OwnItem: true}).CanonicalDimension(),
+		(Collection{Type: "OtherThings", ItemType: "Thing"}).CanonicalDimension(),
+	})
+	require.NoError(t, err)
+	require.Equal(t, []string{"other-things", "staff-members", "staff-peer-members"}, []string{got[0].Name, got[1].Name, got[2].Name})
 }

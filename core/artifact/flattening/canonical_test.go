@@ -89,13 +89,13 @@ func TestCanonicalReplacesStaticCoordinates(t *testing.T) {
 func TestCanonicalDimensions(t *testing.T) {
 	collection := &flattening.Dimension{
 		Kind: "COLLECTION", Identifier: "/tests/cases", Name: "tests-case", QualifiedName: "tests-cases-case",
-		CollectionType: "TestsCases", ItemType: "TestsCase", KeyName: "testName", KeyDescription: "Test to run",
+		CollectionType: "TestsCases", ItemType: "TestsCase", KeyName: "testName", KeyDescription: "Test to run", OwnItem: true,
 	}
 	legacy := flattening.ArtifactDimensions("tests", "Check", flattening.Dimensions{collection, {Kind: "COLLECTION", Identifier: "/other/route", CollectionType: "TestsCases", ItemType: "TestsCase"}})
 	got := flattening.CanonicalDimensions("tests", legacy)
 	require.Equal(t, flattening.Dimensions{
 		{Kind: "MODULE", Identifier: "module", Name: "module", QualifiedName: "module", KeyName: "name"},
-		{Kind: "COLLECTION", Identifier: "TestsCases", CollectionType: "TestsCases", ItemType: "TestsCase", Name: "tests-case", QualifiedName: "TestsCases", KeyName: "testName", KeyDescription: "Test to run"},
+		{Kind: "COLLECTION", Identifier: "TestsCases", CollectionType: "TestsCases", ItemType: "TestsCase", Name: "tests-case", QualifiedName: "TestsCases", KeyName: "testName", KeyDescription: "Test to run", OwnItem: true},
 		{Kind: "NAME", Identifier: "name", Name: "name", QualifiedName: "name", KeyName: "name"},
 	}, got)
 	require.Len(t, flattening.CanonicalDimensions("", nil), 1)

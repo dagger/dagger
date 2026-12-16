@@ -827,6 +827,12 @@ func collectionCommandDimension(collectionType *modTypeDef, collection *modColle
 		return nil, errors.New("collection command is missing selector metadata")
 	}
 	c := flattening.Collection{Type: collectionType.Name(), ItemType: collection.ValueType.Name(), KeyName: "key"}
+	// The engine's own dimensions, which carry the module-wide rule, replace
+	// this one wherever it lists the collection (see addCollectionSelectorFlags).
+	if collectionType.AsObject != nil && collection.ValueType.AsObject != nil {
+		module := collectionType.AsObject.SourceModuleName
+		c.OwnItem = module != "" && module == collection.ValueType.AsObject.SourceModuleName
+	}
 	return (*artifact.Dimension)(c.CanonicalDimension()), nil
 }
 
