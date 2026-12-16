@@ -16,9 +16,14 @@ import (
 // is done. Runtime insertions stay local to the digest. Removal is only used
 // when a result is collected globally, so it also removes the result from the
 // shared snapshot. All access is protected by Cache.egraphMu.
+//
+// Each of the two maps counts the keys deleted from it since it was made
+// (mapSlack), as an idSetIndex does.
 type digestPostings struct {
 	one  map[string]sharedResultID
 	rest map[string]*digestPosting
+
+	oneSlack, restSlack mapSlack
 }
 
 // digestPosting is the postings of a digest that has more than one exact
@@ -47,7 +52,7 @@ func (p *digestPostings) Insert(dig string, id sharedResultID) bool {
 		if only == id {
 			return false
 		}
-		delete(p.one, dig)
+		deleteCounted(p.one, dig, &p.oneSlack)
 		p.putRest(dig, &digestPosting{exact: idSetOf(only, id)})
 		return true
 	}
@@ -71,7 +76,7 @@ func (p *digestPostings) Insert(dig string, id sharedResultID) bool {
 func (p *digestPostings) Remove(dig string, id sharedResultID) {
 	if only, ok := p.one[dig]; ok {
 		if only == id {
-			delete(p.one, dig)
+			deleteCounted(p.one, dig, &p.oneSlack)
 		}
 		return
 	}
@@ -93,7 +98,7 @@ func (p *digestPostings) settle(dig string, posting *digestPosting) {
 	switch {
 	case posting.imported != nil || posting.exact.Size() > 1:
 	case posting.exact.Size() == 1:
-		delete(p.rest, dig)
+		deleteCounted(p.rest, dig, &p.restSlack)
 		for only := range posting.exact.All() {
 			if p.one == nil {
 				p.one = make(map[string]sharedResultID)
@@ -101,7 +106,7 @@ func (p *digestPostings) settle(dig string, posting *digestPosting) {
 			p.one[dig] = only
 		}
 	default:
-		delete(p.rest, dig)
+		deleteCounted(p.rest, dig, &p.restSlack)
 	}
 }
 
@@ -211,7 +216,7 @@ func (c *Cache) restoreDigestPostingsLocked() {
 		}
 		for dig := range c.eqClassToDigests[outputEqID].All() {
 			// A digest's postings become its class's snapshot alone.
-			delete(c.egraphResultsByDigest.one, dig)
+			deleteCounted(c.egraphResultsByDigest.one, dig, &c.egraphResultsByDigest.oneSlack)
 			c.egraphResultsByDigest.putRest(dig, &digestPosting{imported: group.members})
 			group.digests = append(group.digests, dig)
 		}

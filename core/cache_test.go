@@ -191,6 +191,8 @@ func (*cacheVolumeTestSnapshotManager) PersistentMetadataRows() bkcache.Persiste
 	return bkcache.PersistentMetadataRows{}
 }
 
+func (*cacheVolumeTestSnapshotManager) MemoryBytes() int64 { return 0 }
+
 func (m *cacheVolumeTestSnapshotManager) DeleteStaleDaggerOwnerLeases(ctx context.Context, keep map[string]struct{}) error {
 	_ = ctx
 	m.deleteStaleKeep = make(map[string]struct{}, len(keep))

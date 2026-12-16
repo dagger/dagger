@@ -48,7 +48,7 @@ func TestOfferPartsBeforeStart(t *testing.T) {
 			r := persistedListTestResult(t, ctx, c, srv, "receiver", &transferTestValue{Text: "pending"})
 			row := r.cacheSharedResult()
 			gate := row.partGateCell().loadOrCreate()
-			gate.groups[lazyGroupAddressKey(LazyGroupAddress{Group: "exec"})] = &partLazyEvaluationState{phase: phase, writeSet: []PersistedPartAddress{{Part: "snapshot"}}}
+			gate.groups.set(lazyGroupAddressKey(LazyGroupAddress{Group: "exec"}), &partLazyEvaluationState{phase: phase, writeSet: []PersistedPartAddress{{Part: "snapshot"}}})
 			out, err := c.testOfferParts(ctx, r, []PersistedPartOffer{testLiveOffer()})
 			require.NoError(t, err)
 			if phase == LazyEvaluationRunning || phase == LazyEvaluationEvaluated {
@@ -67,7 +67,7 @@ func TestOfferPartsBeforeStart(t *testing.T) {
 		if whole {
 			group = LazyGroupWhole
 		}
-		r.cacheSharedResult().partGateCell().loadOrCreate().groups[lazyGroupAddressKey(LazyGroupAddress{Group: group})] = &partLazyEvaluationState{phase: LazyEvaluationRunning, writeSet: []PersistedPartAddress{{Part: "other"}}}
+		r.cacheSharedResult().partGateCell().loadOrCreate().groups.set(lazyGroupAddressKey(LazyGroupAddress{Group: group}), &partLazyEvaluationState{phase: LazyEvaluationRunning, writeSet: []PersistedPartAddress{{Part: "other"}}})
 		out, err := c.testOfferParts(ctx, r, []PersistedPartOffer{testLiveOffer()})
 		require.NoError(t, err)
 		if whole {
@@ -179,7 +179,7 @@ func TestOfferPartsResourcesAndSettlement(t *testing.T) {
 	gate := row.partGateCell().loadOrCreate()
 	key, _ := partAddressKey(offer.Address)
 	token := &PartTaskToken{row: row, generation: 1}
-	gate.outputs[key] = partOutputState{phase: PartOutputInstalled, task: token, installation: 1}
+	gate.outputs.set(key, partOutputState{phase: PartOutputInstalled, task: token, installation: 1})
 	out, err = c.testOfferParts(ctx, r, []PersistedPartOffer{offer})
 	require.NoError(t, err)
 	require.Equal(t, OfferExecutionStarted, out[0].Outcome, "an installed output is not complete before it settles")

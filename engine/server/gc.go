@@ -37,14 +37,25 @@ const (
 	localCacheGCGracefulShutdown
 )
 
-func resolveDagqlCacheGCConfig(gcCfg config.GCConfig, bkCfg bkconfig.GCConfig) (enabled bool, maximumBytes, targetBytes int64, _ error) {
+// resolveDagqlCacheGCConfig resolves the ceiling of the dagql cache's memory
+// estimate, and the size a prune brings it down to. An operator's value is
+// used as it is. A field the operator left unset takes the fixed default, so
+// that every configuration that is valid with the fixed defaults stays so.
+// Only when the operator set neither field are the limits shares of memory,
+// the engine's memory (engineMemory), and only when it is known (not 0).
+func resolveDagqlCacheGCConfig(gcCfg config.GCConfig, bkCfg bkconfig.GCConfig, memory int64) (enabled bool, maximumBytes, targetBytes int64, _ error) {
+	defaultMaximum, defaultTarget := dagqlCacheDefaultMaxEstimatedBytes, dagqlCacheDefaultTargetEstimatedBytes
+	if memory > 0 && gcCfg.DagqlCache.MaxEstimatedBytes == 0 && gcCfg.DagqlCache.TargetEstimatedBytes == 0 {
+		defaultMaximum = percentOf(memory, dagqlCacheMaxMemoryPercent)
+		defaultTarget = percentOf(memory, dagqlCacheTargetMemoryPercent)
+	}
 	maximumBytes = gcCfg.DagqlCache.MaxEstimatedBytes
 	if maximumBytes == 0 {
-		maximumBytes = dagqlCacheDefaultMaxEstimatedBytes
+		maximumBytes = defaultMaximum
 	}
 	targetBytes = gcCfg.DagqlCache.TargetEstimatedBytes
 	if targetBytes == 0 {
-		targetBytes = dagqlCacheDefaultTargetEstimatedBytes
+		targetBytes = defaultTarget
 	}
 	if maximumBytes <= 0 {
 		return false, 0, 0, fmt.Errorf(
@@ -156,6 +167,12 @@ func (srv *Server) PruneEngineLocalCacheEntries(ctx context.Context, opts core.E
 	if pruneMetadata {
 		metadataReport, err := srv.engineCache.PruneMetadataEstimate(ctx, maximumEstimatedBytes, targetEstimatedBytes)
 		srv.emitPruneEvent(metadataReport.DroppedEdges)
+		if metadataReport.RemovedPersistedRootCount > 0 {
+			// The caller doesn't wait for the return, which starts once
+			// the call is over, the snapshot cleanup and the response
+			// built, and whether it ended in an error or not.
+			defer srv.memoryReturner.returnLater()
+		}
 		if err != nil {
 			rerr = errors.Join(rerr, fmt.Errorf("failed to prune dagql cache metadata: %w", err))
 		}
@@ -487,12 +504,23 @@ func (srv *Server) pruneLocalCacheLocked(ctx context.Context, reason localCacheG
 		return rerr
 	}
 
+	// Only what the pass can remove counts: what a running session holds is
+	// in the estimate but can't be pruned, and removing everything else for
+	// it would empty the cache. A pass that finds the removable bytes under
+	// the maximum removes nothing and blocks the monitor, as any pass that
+	// can't lower the estimate does.
 	report, err := srv.engineCache.PruneMetadataEstimate(
 		ctx,
 		srv.dagqlCacheMaxEstimatedBytes,
 		srv.dagqlCacheTargetEstimatedBytes,
+		dagql.WithRemovableOnly(),
 	)
 	srv.emitPruneEvent(report.DroppedEdges)
+	if report.RemovedPersistedRootCount > 0 && reason != localCacheGCGracefulShutdown {
+		// This pass already runs in the background, and the engine is about
+		// to exit when it runs for the shutdown.
+		srv.memoryReturner.returnNow()
+	}
 	if err != nil {
 		bklog.G(ctx).Errorf("dagql metadata gc error: %+v", err)
 		return errors.Join(rerr, fmt.Errorf("prune dagql cache metadata: %w", err))

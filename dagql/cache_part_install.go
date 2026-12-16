@@ -505,17 +505,17 @@ func (c *Cache) CommitReadyPart(ctx context.Context, p *PreparedReadyPart) (_ *R
 	}
 	for _, address := range addresses {
 		key, _ := partAddressKey(address)
-		if gate.outputs[key].phase != PartPending {
+		if gate.outputs.get(key).phase != PartPending {
 			return nil, PartInstallAlreadyInstalled, nil
 		}
 	}
 	if p.original != nil {
-		group := gate.groups[lazyGroupAddressKey(p.original.group)]
+		group := gate.groups.get(lazyGroupAddressKey(p.original.group))
 		if group == nil || group.phase != LazyEvaluationRunning || group.task != p.permit.task {
 			return nil, PartInstallRefused, partRefused("commit: own group not running")
 		}
 	}
-	if gate.writers[p.permit.ticket] != p.permit {
+	if !gate.writers.has(p.permit) {
 		return nil, PartInstallRefused, partRefused("commit: own permit gone")
 	}
 	if gate.revision == math.MaxUint64 {
@@ -563,7 +563,7 @@ func (c *Cache) CommitReadyPart(ctx context.Context, p *PreparedReadyPart) (_ *R
 	installation := gate.revision
 	for _, address := range addresses {
 		key, _ := partAddressKey(address)
-		gate.outputs[key] = partOutputState{phase: PartOutputInstalled, task: token, installation: installation}
+		gate.outputs.set(key, partOutputState{phase: PartOutputInstalled, task: token, installation: installation})
 	}
 	previous := token.installed.Load()
 	installed := &InstalledOutputs{}

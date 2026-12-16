@@ -32,7 +32,10 @@ type pruneSnapshotResult struct {
 	deps              []sharedResultID
 	offers            []offerOwnerID
 	directResultBytes int64
-	usageIdentities   []string
+	// ownsSnapshots is that the entry has snapshot owner links, which the
+	// engine's memory for snapshots is shared among (prorateExternalBytes).
+	ownsSnapshots   bool
+	usageIdentities []string
 	// entry is the entry's usage, without its call label, which only the
 	// entries a pass removes take (prunePlanLabels). frame is its call frame
 	// as the snapshot read it, which the label and the log of a removed
@@ -59,11 +62,29 @@ type pruneSnapshot struct {
 	results         map[sharedResultID]pruneSnapshotResult
 	usageIdentities map[string]pruneUsageIdentityState
 	usedBytes       int64
+	// stateBytes is the sum of the state charges the snapshot made as it visited
+	// the entries, which each entry's directResultBytes holds its own of. A
+	// metadata snapshot's alone.
+	stateBytes int64
+	// usageBytes is what the entries' usage maps are charged as the snapshot
+	// read it, under the same hold of the graph lock as the entries' credits, which
+	// hold each its own maps' bytes. A pass plans from it and not from the first
+	// reading's, because a publication of the usage measurements can change the
+	// maps between the two holds of the lock.
+	usageBytes int64
+	// chainBytes is what the memo of snapshot chains takes, as the snapshot read it.
+	// A usage pass keeps a memo outside the graph lock, so it can change between the
+	// first reading and the snapshot, and the plan uses this one. No entry is
+	// credited with it.
+	chainBytes int64
 }
 
 type prunePlanEntry struct {
 	candidate    pruneCandidate
 	reclaimBytes int64
+	// collected counts the results the simulation collected once this entry
+	// was removed.
+	collected int
 }
 
 // prunePlanLabels returns the call label of each entry the plan removes,
@@ -142,7 +163,9 @@ func metadataDirectResultBytes(estimate CacheMetadataEstimate) int64 {
 		return 0
 	}
 	sharedGraphBytes := cacheMetadataTermEstimatedBytes*int64(estimate.TermCount) +
-		cacheMetadataClassSlotEstimatedBytes*int64(estimate.ClassSlotCount)
+		cacheMetadataClassSlotEstimatedBytes*int64(estimate.ClassSlotCount) +
+		cacheMetadataDigestEstimatedBytes*int64(estimate.DigestCount) +
+		cacheMetadataEdgeEstimatedBytes*int64(estimate.EdgeCount)
 	return cacheMetadataResultEstimatedBytes +
 		(sharedGraphBytes+int64(estimate.ResultCount)-1)/int64(estimate.ResultCount)
 }
@@ -152,6 +175,7 @@ type MetadataPruneOption func(*metadataPruneOptions)
 
 type metadataPruneOptions struct {
 	overshootAllowance int64
+	removableOnly      bool
 }
 
 // WithOvershootAllowance gives a metadata prune the allowance that
@@ -160,6 +184,18 @@ type metadataPruneOptions struct {
 // allowance, unless that leaves the estimate over its maximum.
 func WithOvershootAllowance(allowance int64) MetadataPruneOption {
 	return func(o *metadataPruneOptions) { o.overshootAllowance = allowance }
+}
+
+// WithRemovableOnly makes a metadata prune count only what it can remove. A
+// result a session holds, and what it keeps alive, can't be removed, yet the
+// estimate counts it: against the estimate, a prune would remove
+// everything else for bytes it can't free. With this option the prune
+// simulates removing every candidate, oldest first, and takes the bytes that
+// frees as the removable bytes. It removes nothing unless they are over the
+// maximum, and then plans the shortest run of candidates that brings them to
+// the target. The overshoot allowance doesn't apply to such a plan.
+func WithRemovableOnly() MetadataPruneOption {
+	return func(o *metadataPruneOptions) { o.removableOnly = true }
 }
 
 // PruneMetadataEstimate removes cold persisted roots when the coarse DAGQL
@@ -201,14 +237,22 @@ func (c *Cache) PruneMetadataEstimate(ctx context.Context, maximumBytes, targetB
 		return report, err
 	}
 
+	external := c.readExternalBytes()
 	step := c.lockGraphAs(ctx, "dagql.prune.metadataEstimate")
 	// Classes that ended since the last collection, joined into another or
 	// made and never used, hold no entry: they are freed before the
 	// estimate counts them, as the next collection would free them.
 	c.freeEndedEqClassesLocked()
-	report.Before = c.metadataPruneEstimateLocked()
+	report.Before = c.metadataPruneEstimateLocked(external)
 	report.AfterPrune = report.Before
-	if report.Before.EstimatedBytes <= maximumBytes {
+	// The estimate's state term is the total of the charges recorded, which a
+	// structure that an entry made after it joined is not in until a pass that
+	// visits every entry charges it. A pass that is asked for explicitly does not
+	// stop at that reading unless the entries could not make up the difference:
+	// with every entry holding every structure the estimate would still be
+	// within its maximum. Otherwise the snapshot charges the entries, and the
+	// pass decides from what it charged.
+	if report.Before.EstimatedBytes-report.Before.StateBytes+c.stateUpperBoundLocked() <= maximumBytes {
 		c.unlockGraphAs(step)
 		return report, nil
 	}
@@ -220,6 +264,9 @@ func (c *Cache) PruneMetadataEstimate(ctx context.Context, maximumBytes, targetB
 		return report, err
 	}
 
+	if c.pruneBeforeSnapshot != nil {
+		c.pruneBeforeSnapshot()
+	}
 	pruneCtx := withMetadataPruneContext(ctx)
 	checker := newPruneCancellationChecker(pruneCtx)
 	activeRoots, err := c.snapshotSessionResultIDsCancelable(checker)
@@ -231,6 +278,7 @@ func (c *Cache) PruneMetadataEstimate(ctx context.Context, maximumBytes, targetB
 	if err != nil {
 		return report, err
 	}
+	snapshot.prorateExternalBytes(report.Before.ExternalBytes)
 	activeClosure, err := pruneActiveClosureCancelable(snapshot, activeRoots, checker)
 	if err != nil {
 		return report, err
@@ -249,20 +297,88 @@ func (c *Cache) PruneMetadataEstimate(ctx context.Context, maximumBytes, targetB
 	}
 	report.CandidateCount = len(candidates)
 
-	reclaimTarget := report.Before.EstimatedBytes - targetBytes
-	required := report.Before.EstimatedBytes - maximumBytes
-	plan, simulatedReclaimed, simulatedCollected, err := buildPrunePlanWithAllowanceCancelable(snapshot, candidates, reclaimTarget, required, options.overshootAllowance, checker)
-	if err != nil {
-		return report, err
+	// A pass that plans from the estimate's total plans from it with the state
+	// term as the snapshot charged it: the entries' credits hold the charges the
+	// snapshot made as it visited them, and the total the pass measured against
+	// held the charges recorded before, which the snapshot has since brought up to
+	// date, and an entry that joined or left may have moved between the two holds
+	// of the graph lock. The usage maps' term is replaced the same way, by what
+	// the snapshot read under its own hold, because a publication between the two
+	// holds can change the maps, and so is the memo of snapshot chains, which a
+	// usage pass keeps outside the lock. The estimate stays the report's reading
+	// of what triggered the pass.
+	plannedBytes := report.Before.EstimatedBytes - report.Before.StateBytes - report.Before.UsageBytes - report.Before.UsageChainBytes +
+		snapshot.stateBytes + snapshot.usageBytes + snapshot.chainBytes
+	reclaimTarget := plannedBytes - targetBytes
+	required := plannedBytes - maximumBytes
+	var (
+		plan               []prunePlanEntry
+		simulatedReclaimed int64
+		simulatedCollected int
+	)
+	if options.removableOnly {
+		var everything []prunePlanEntry
+		everything, report.RemovableBytes, _, err = buildPrunePlanCancelable(snapshot, candidates, math.MaxInt64, checker)
+		if err != nil {
+			return report, err
+		}
+		if plannedBytes <= maximumBytes || report.RemovableBytes <= maximumBytes {
+			// Either the estimate, with the state charges as the snapshot made
+			// them, is not over its maximum (the removable bytes can run over it by
+			// the rounding of each result's share of the graph), or what sessions
+			// hold keeps it over its maximum and no removal lowers that. Nothing is
+			// removed, and the report keeps the removable bytes it measured and ends
+			// with the estimate as it is now, which a charge may have moved since the
+			// first reading.
+			report.AfterPrune = c.measurePrunedEstimate(ctx)
+			return report, nil
+		}
+		reclaimTarget = report.RemovableBytes - targetBytes
+		plan, simulatedReclaimed, simulatedCollected = prunePlanPrefix(everything, reclaimTarget)
+	} else {
+		if plannedBytes <= maximumBytes {
+			// The state charges, as the snapshot made them, put the estimate
+			// under its maximum: nothing is owed, and the report ends with the
+			// estimate as it is now.
+			report.AfterPrune = c.measurePrunedEstimate(ctx)
+			return report, nil
+		}
+		plan, simulatedReclaimed, simulatedCollected, err = buildPrunePlanWithAllowanceCancelable(snapshot, candidates, reclaimTarget, required, options.overshootAllowance, checker)
+		if err != nil {
+			return report, err
+		}
 	}
 	report.PlannedRootCount = len(plan)
 	report.SimulatedStructuralBytes = simulatedReclaimed
 	report.SimulatedCollectedResultCount = simulatedCollected
 	report.CandidatesExhausted = len(plan) == len(candidates) && simulatedReclaimed < reclaimTarget
 
+	if err := c.removePlannedRoots(ctx, pruneCtx, plan, &report); err != nil {
+		return report, err
+	}
+
+	if report.RemovedPersistedRootCount > 0 {
+		// The maps of the graph keep the tables of their peak: the passes
+		// above removed keys, so copy the maps that lost enough into maps made
+		// at their length before the pass measures what it freed.
+		report.GraphRebuild = c.rebuildGraphMaps(ctx)
+	}
+	report.AfterPrune = c.measurePrunedEstimate(ctx)
+
+	if err := c.collectSnapshotsAfterPrune(ctx, pruneCtx, &report); err != nil {
+		return report, err
+	}
+
+	return report, nil
+}
+
+// removePlannedRoots drops the roots of a prune's plan, one after another, and
+// counts what each drop removed in the report. It stops at the first error or when
+// ctx ends.
+func (c *Cache) removePlannedRoots(ctx, pruneCtx context.Context, plan []prunePlanEntry, report *CacheMetadataPruneReport) error {
 	for _, planEntry := range plan {
 		if err := ctx.Err(); err != nil {
-			return report, err
+			return err
 		}
 		droppedAt, removed, droppedValues, err := c.removePrunedEdge(pruneCtx, planEntry.candidate.resultID)
 		report.DroppedValues += droppedValues
@@ -271,33 +387,88 @@ func (c *Cache) PruneMetadataEstimate(ctx context.Context, maximumBytes, targetB
 			report.DroppedEdges = append(report.DroppedEdges, CacheRetentionDrop{ResultID: uint64(planEntry.candidate.resultID), DroppedAt: droppedAt})
 		}
 		if err != nil {
-			return report, err
+			return err
 		}
 	}
+	return nil
+}
 
-	step = c.lockGraphAs(ctx, "dagql.prune.metadataMeasure")
-	report.AfterPrune = c.metadataPruneEstimateLocked()
-	c.unlockGraphAs(step)
-
-	if report.RemovedPersistedRootCount > 0 && c.snapshotGC != nil {
-		report.SnapshotGCAttempted = true
-		if err := c.snapshotGC(pruneCtx); err != nil {
-			return report, fmt.Errorf("snapshot gc after metadata prune: %w", err)
-		}
-		report.SnapshotGCSucceeded = true
+// collectSnapshotsAfterPrune collects the snapshots that a prune that removed
+// roots released, and measures the estimate again, because collecting them frees
+// what the engine holds for them.
+func (c *Cache) collectSnapshotsAfterPrune(ctx, pruneCtx context.Context, report *CacheMetadataPruneReport) error {
+	if report.RemovedPersistedRootCount == 0 || c.snapshotGC == nil {
+		return nil
 	}
+	report.SnapshotGCAttempted = true
+	if err := c.snapshotGC(pruneCtx); err != nil {
+		return fmt.Errorf("snapshot gc after metadata prune: %w", err)
+	}
+	report.SnapshotGCSucceeded = true
+	report.AfterPrune = c.measurePrunedEstimate(ctx)
+	return nil
+}
 
-	return report, nil
+// measurePrunedEstimate is the memory stage's measure as a pass finds it now.
+func (c *Cache) measurePrunedEstimate(ctx context.Context) CacheMetadataEstimate {
+	external := c.readExternalBytes()
+	step := c.lockGraphAs(ctx, "dagql.prune.metadataMeasure")
+	defer c.unlockGraphAs(step)
+	return c.metadataPruneEstimateLocked(external)
+}
+
+// prorateExternalBytes shares the bytes the engine holds for the cache's
+// snapshots among the results that own snapshots, each of which frees its share
+// when a pass removes it. A cache none of whose results owns a snapshot shares
+// them among all its results. A result whose snapshot another result or a
+// session keeps frees less than its share, which the pass's last measure
+// shows.
+func (snapshot *pruneSnapshot) prorateExternalBytes(external int64) {
+	if external <= 0 || len(snapshot.results) == 0 {
+		return
+	}
+	holders := 0
+	for _, res := range snapshot.results {
+		if res.ownsSnapshots {
+			holders++
+		}
+	}
+	sharers := holders
+	if sharers == 0 {
+		sharers = len(snapshot.results)
+	}
+	// The shares add up to the bytes: the sharers with the lowest IDs take one
+	// more byte each until the remainder is spent, so the same snapshot gives
+	// every pass the same shares.
+	ids := make([]sharedResultID, 0, sharers)
+	for id, res := range snapshot.results {
+		if holders == 0 || res.ownsSnapshots {
+			ids = append(ids, id)
+		}
+	}
+	slices.Sort(ids)
+	share, remainder := external/int64(sharers), external%int64(sharers)
+	for _, id := range ids {
+		res := snapshot.results[id]
+		credit := share
+		if remainder > 0 {
+			credit++
+			remainder--
+		}
+		res.directResultBytes += credit
+		res.entry.SizeBytes += credit
+		snapshot.results[id] = res
+	}
 }
 
 // metadataPruneEstimateLocked is what the memory stage measures: an engine's
 // structural estimate, or a blob-backed cache's pool (poolEstimateLocked).
 // Requires egraphMu.
-func (c *Cache) metadataPruneEstimateLocked() CacheMetadataEstimate {
+func (c *Cache) metadataPruneEstimateLocked(external int64) CacheMetadataEstimate {
 	if c.blobBacked {
 		return c.poolEstimateLocked()
 	}
-	return c.cacheMetadataEstimateLocked()
+	return c.cacheMetadataEstimateLocked(external)
 }
 
 func metadataPruneLog(ctx context.Context, report CacheMetadataPruneReport, err error) {
@@ -305,21 +476,46 @@ func metadataPruneLog(ctx context.Context, report CacheMetadataPruneReport, err 
 		"triggered", report.Triggered,
 		"maximumEstimatedBytes", report.MaximumEstimatedBytes,
 		"targetEstimatedBytes", report.TargetEstimatedBytes,
+		// Every term of the estimate, before the prune and after it, so that the
+		// estimate under any weights can be worked out from the records.
 		"beforeEstimatedBytes", report.Before.EstimatedBytes,
 		"beforeResults", report.Before.ResultCount,
 		"beforeTerms", report.Before.TermCount,
 		"beforeClassSlots", report.Before.ClassSlotCount,
+		"beforeDigests", report.Before.DigestCount,
+		"beforeEdges", report.Before.EdgeCount,
+		"beforeOfferOwnerBytes", report.Before.OfferOwnerBytes,
+		"beforePayloadBytes", report.Before.PayloadBytes,
+		"beforeFrameBytes", report.Before.FrameBytes,
+		"beforeStateBytes", report.Before.StateBytes,
+		"beforeUsageBytes", report.Before.UsageBytes,
+		"beforeUsageChainBytes", report.Before.UsageChainBytes,
+		"beforeExternalBytes", report.Before.ExternalBytes,
 		"afterPruneEstimatedBytes", report.AfterPrune.EstimatedBytes,
 		"afterPruneResults", report.AfterPrune.ResultCount,
 		"afterPruneTerms", report.AfterPrune.TermCount,
 		"afterPruneClassSlots", report.AfterPrune.ClassSlotCount,
+		"afterPruneDigests", report.AfterPrune.DigestCount,
+		"afterPruneEdges", report.AfterPrune.EdgeCount,
+		"afterPruneOfferOwnerBytes", report.AfterPrune.OfferOwnerBytes,
+		"afterPrunePayloadBytes", report.AfterPrune.PayloadBytes,
+		"afterPruneFrameBytes", report.AfterPrune.FrameBytes,
+		"afterPruneStateBytes", report.AfterPrune.StateBytes,
+		"afterPruneUsageBytes", report.AfterPrune.UsageBytes,
+		"afterPruneUsageChainBytes", report.AfterPrune.UsageChainBytes,
+		"afterPruneExternalBytes", report.AfterPrune.ExternalBytes,
 		"candidateCount", report.CandidateCount,
+		"removableBytes", report.RemovableBytes,
 		"plannedRootCount", report.PlannedRootCount,
 		"simulatedCollectedResultCount", report.SimulatedCollectedResultCount,
 		"simulatedStructuralBytes", report.SimulatedStructuralBytes,
 		"removedPersistedRootCount", report.RemovedPersistedRootCount,
 		"droppedValues", report.DroppedValues,
 		"candidatesExhausted", report.CandidatesExhausted,
+		"graphRebuildMaps", report.GraphRebuild.Maps,
+		"graphRebuildEntries", report.GraphRebuild.Entries,
+		"graphRebuildDuration", report.GraphRebuild.Duration,
+		"graphRebuildLongestHold", report.GraphRebuild.LongestHold,
 		"snapshotGCAttempted", report.SnapshotGCAttempted,
 		"snapshotGCSucceeded", report.SnapshotGCSucceeded,
 		"duration", report.Duration,
@@ -521,6 +717,11 @@ func (c *Cache) prune(ctx context.Context, policies []CachePrunePolicy) (CachePr
 		}
 	}
 
+	if len(report.Entries) > 0 {
+		// The maps of the graph keep the tables of their peak: copy the ones
+		// that lost enough keys into maps made at their length.
+		report.GraphRebuild = c.rebuildGraphMaps(ctx)
+	}
 	if len(report.Entries) > 0 && c.snapshotGC != nil {
 		if err := c.snapshotGC(ctx); err != nil {
 			return report, fmt.Errorf("snapshot gc after prune: %w", err)
@@ -557,6 +758,13 @@ func (c *Cache) snapshotPruneStateCancelable(
 				rerr = errors.Join(rerr, err)
 			}
 		}()
+	}
+	if mode == pruneSnapshotMetadata && c.countsState() {
+		// This snapshot charges the entries as it visits them, and holds the graph
+		// only for reading, where another could do the same at once and each would
+		// read what the other had charged. One at a time, taken before the graph.
+		c.chargeSnapMu.Lock()
+		defer c.chargeSnapMu.Unlock()
 	}
 	if usage != nil {
 		step := c.lockGraphAs(ctx, "dagql.prune.snapshot")
@@ -598,6 +806,7 @@ func (c *Cache) pruneUsageIdentitiesLocked(usage *cacheUsageSnapshot) (map[share
 	return identities, nil
 }
 
+//nolint:gocyclo // One pass over the cache's entries under one hold of the graph lock, which reads each entry for both modes of the snapshot; splitting it would hide what that hold covers.
 func (c *Cache) snapshotPruneStateLocked(
 	activeRoots map[sharedResultID]struct{},
 	mode pruneSnapshotMode,
@@ -610,6 +819,12 @@ func (c *Cache) snapshotPruneStateLocked(
 		results:         make(map[sharedResultID]pruneSnapshotResult, len(c.resultsByID)),
 		owners:          make(map[offerOwnerID]pruneSnapshotOwner, len(c.offerOwners)),
 		usageIdentities: make(map[string]pruneUsageIdentityState),
+	}
+	// The maps' charge is exact and changes only under the graph write lock, which
+	// this snapshot excludes: it is the credits' sum of the maps' bytes.
+	snapshot.usageBytes = c.readState().usageBytes
+	if c.countsState() {
+		snapshot.chainBytes = c.usageChainBytes.Load()
 	}
 	if err := checker.checkNow(); err != nil {
 		return pruneSnapshot{}, err
@@ -636,6 +851,19 @@ func (c *Cache) snapshotPruneStateLocked(
 		}
 	}
 
+	// A metadata pass charges each entry for the structures it has as the loop
+	// reaches it, every entry and not only the ones it can remove, and credits an
+	// entry with that charge: the structures an entry makes outside the graph lock
+	// cannot be credited that the total does not hold, because the charge and the
+	// credit are one reading of the entry's pointers, and the total changes with
+	// the charge. Another pass cannot charge in between (chargeSnapMu, and the
+	// graph's write lock for the others), and no entry joins or leaves, so the
+	// charges add up to the total when the loop ends. The sums are published only
+	// when it has visited every entry.
+	charging := mode == pruneSnapshotMetadata && c.countsState()
+	var refresh stateRefresh
+	visited := 0
+
 	for resID, res := range c.resultsByID {
 		if checker != nil {
 			if err := checker.check(); err != nil {
@@ -644,6 +872,18 @@ func (c *Cache) snapshotPruneStateLocked(
 		}
 		if res == nil {
 			continue
+		}
+		var charge int64
+		if charging {
+			code := c.chargeRow(res)
+			refresh.add(code)
+			charge = code.bytes()
+			visited++
+			if c.snapshotChargeStep != nil {
+				if err := c.snapshotChargeStep(res, visited); err != nil {
+					return pruneSnapshot{}, err
+				}
+			}
 		}
 		state := res.loadPayloadState()
 		incoming, prunable := c.pruneIncomingLocked(res, state)
@@ -690,9 +930,15 @@ func (c *Cache) snapshotPruneStateLocked(
 			persistedEdgeUnpruneable: edge.unpruneable,
 			imageHeld:                image != nil,
 			expiresAtUnix:            edge.expiresAtUnix,
+			ownsSnapshots:            len(state.snapshotOwnerLinks) > 0,
 		}
 		if mode == pruneSnapshotMetadata {
-			direct := c.pruneDirectBytesLocked(res, directResultBytes)
+			// The usage maps' bytes are exact, so the entry's credit holds them
+			// whether or not this snapshot charged it.
+			if c.countsState() {
+				charge += res.usageMapsBytes()
+			}
+			direct := c.pruneDirectBytesLocked(res, directResultBytes, charge)
 			snapshotResult.directResultBytes = direct
 			snapshotResult.entry.SizeBytes = direct
 		} else {
@@ -736,6 +982,10 @@ func (c *Cache) snapshotPruneStateLocked(
 	if err := checker.checkNow(); err != nil {
 		return pruneSnapshot{}, err
 	}
+	if charging {
+		snapshot.stateBytes = refresh.bytes
+		c.publishRefresh(&refresh)
+	}
 	return snapshot, nil
 }
 
@@ -766,13 +1016,14 @@ func (c *Cache) pruneIncomingLocked(res *sharedResult, state sharedResultPayload
 }
 
 // pruneDirectBytesLocked is what the memory stage frees with res: an
-// engine's uniform share and its payload, or a blob-backed cache's value's
-// own bytes. Requires egraphMu.
-func (c *Cache) pruneDirectBytesLocked(res *sharedResult, uniform int64) int64 {
+// engine's uniform share, the state it is charged (state, as the snapshot
+// copied it), its payload and the frame it pays for, or a blob-backed cache's
+// value's own bytes. Requires egraphMu.
+func (c *Cache) pruneDirectBytesLocked(res *sharedResult, uniform, state int64) int64 {
 	if c.blobBacked {
 		return res.storedValueBytes()
 	}
-	return uniform + res.payloadBytes.Load()
+	return uniform + state + res.payloadBytes.Load() + res.paidFrameBytes()
 }
 
 // measuredSizes returns the disk stage's sizes of res's usage identities: its
@@ -1059,6 +1310,22 @@ func buildPrunePlan(snapshot pruneSnapshot, candidates []pruneCandidate, targetB
 	return plan, reclaimed, collected
 }
 
+// prunePlanPrefix returns the shortest run of a plan's first entries that
+// frees needBytes, with what it frees and the results it collects, or the
+// whole plan when that is not enough.
+func prunePlanPrefix(plan []prunePlanEntry, needBytes int64) ([]prunePlanEntry, int64, int) {
+	var reclaimed int64
+	var collected int
+	for i, entry := range plan {
+		if reclaimed >= needBytes {
+			return plan[:i], reclaimed, collected
+		}
+		reclaimed += entry.reclaimBytes
+		collected += entry.collected
+	}
+	return plan, reclaimed, collected
+}
+
 // buildPrunePlanWithAllowanceCancelable plans like buildPrunePlanCancelable,
 // oldest first until needBytes are freed, but passes over a candidate whose
 // removal would take what the plan has freed past needBytes plus allowance,
@@ -1102,7 +1369,7 @@ func buildPrunePlanWithAllowanceCancelable(
 			undo.rollback()
 			continue
 		}
-		plan = append(plan, prunePlanEntry{candidate: candidate, reclaimBytes: immediateReclaim})
+		plan = append(plan, prunePlanEntry{candidate: candidate, reclaimBytes: immediateReclaim, collected: immediateCollected})
 		reclaimed += immediateReclaim
 		collected += immediateCollected
 	}
@@ -1147,6 +1414,7 @@ func buildPrunePlanCancelable(
 		plan = append(plan, prunePlanEntry{
 			candidate:    candidate,
 			reclaimBytes: immediateReclaim,
+			collected:    immediateCollected,
 		})
 		reclaimed += immediateReclaim
 		collected += immediateCollected
