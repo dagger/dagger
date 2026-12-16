@@ -4,7 +4,7 @@
 // of a service, a stdio server, or a socket of the host. Each connection is a
 // new, live stream of bytes in both directions.
 //
-//	sock := dag.Container().From("redis").WithExposedPort(6379).AsService().Endpoint("tcp-6379").Socket()
+//	sock := dag.Container().From("redis").WithExposedPort(6379).AsService().EndpointByPort(6379).Socket()
 //	conn, err := socket.Dial(ctx, sock)
 //
 // A connection is a gRPC stream on the session port of the engine connection.

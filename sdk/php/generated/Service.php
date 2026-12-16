@@ -64,16 +64,6 @@ class Service extends Client\AbstractObject implements Client\IdAble, Node, Sync
     }
 
     /**
-     * The endpoint with this name.
-     */
-    public function endpoint(string $name): ServiceEndpoint
-    {
-        $innerQueryBuilder = new \Dagger\Client\QueryBuilder('endpoint');
-        $innerQueryBuilder->setArgument('name', $name);
-        return new \Dagger\ServiceEndpoint($this->client, $this->queryBuilderChain->chain($innerQueryBuilder));
-    }
-
-    /**
      * Start the service and wait for its health checks to succeed.
      *
      * Services bound to a Container do not need to be manually started.
@@ -132,6 +122,36 @@ class Service extends Client\AbstractObject implements Client\IdAble, Node, Sync
     {
         $leafQueryBuilder = new \Dagger\Client\QueryBuilder('endpoints');
         return (array)$this->queryLeaf($leafQueryBuilder, 'endpoints');
+    }
+
+    /**
+     * The endpoint with this name.
+     */
+    public function endpointByName(string $name): ServiceEndpoint
+    {
+        $innerQueryBuilder = new \Dagger\Client\QueryBuilder('endpointByName');
+        $innerQueryBuilder->setArgument('name', $name);
+        return new \Dagger\ServiceEndpoint($this->client, $this->queryBuilderChain->chain($innerQueryBuilder));
+    }
+
+    /**
+     * The endpoint with this TCP binding port. Fails if no endpoint or more than one endpoint matches.
+     */
+    public function endpointByPort(int $port): ServiceEndpoint
+    {
+        $innerQueryBuilder = new \Dagger\Client\QueryBuilder('endpointByPort');
+        $innerQueryBuilder->setArgument('port', $port);
+        return new \Dagger\ServiceEndpoint($this->client, $this->queryBuilderChain->chain($innerQueryBuilder));
+    }
+
+    /**
+     * The endpoint with this Unix socket binding path. Fails if no endpoint or more than one endpoint matches.
+     */
+    public function endpointByPath(string $path): ServiceEndpoint
+    {
+        $innerQueryBuilder = new \Dagger\Client\QueryBuilder('endpointByPath');
+        $innerQueryBuilder->setArgument('path', $path);
+        return new \Dagger\ServiceEndpoint($this->client, $this->queryBuilderChain->chain($innerQueryBuilder));
     }
 
     /**

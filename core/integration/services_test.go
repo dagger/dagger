@@ -2013,7 +2013,7 @@ func (ServiceSuite) TestHostToContainer(ctx context.Context, t *testctx.T) {
 			AsService()
 
 		tunnel, err := core.NewQuery(c).Host().Tunnel(
-			srv.WithEndpoint("tcp-32764", srv.Endpoint("tcp-32764").WithTCPPort(32764)),
+			srv.WithEndpoint("tcp-32764", srv.EndpointByName("tcp-32764").WithTCPPort(32764)),
 		).Start(ctx)
 		require.NoError(t, err)
 
@@ -2181,7 +2181,7 @@ func (ServiceSuite) TestSearchDomainAlwaysSet(ctx context.Context, t *testctx.T)
 	})
 
 	hostSvc, err := core.NewQuery(c).Host().Tunnel(
-		devEngineSvc.WithEndpoint("tcp-1234", devEngineSvc.Endpoint("tcp-1234").WithTCPPort(32132)),
+		devEngineSvc.WithEndpoint("tcp-1234", devEngineSvc.EndpointByName("tcp-1234").WithTCPPort(32132)),
 	).Start(ctx)
 	require.NoError(t, err)
 	t.Cleanup(func() {

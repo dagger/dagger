@@ -5044,13 +5044,6 @@ type Host implements Node {
     service: ID! @expectedType(name: "Service")
 
     """
-    Forward only these TCP ports. A container service can receive traffic on an
-    undeclared port. Use tcp-<frontend> as the endpoint name for an explicit
-    mapping.
-    """
-    ports: [PortForward!] = []
-
-    """
     Listen on all host interfaces (0.0.0.0). Other machines can then connect to the TCP endpoints.
     """
     allInterfaces: Boolean = false
@@ -7383,14 +7376,6 @@ type Service implements Node & Syncer {
     declared: Boolean = false
   ): [Port!]! @reevaluate
 
-  """The endpoint with this name."""
-  endpoint(
-    """
-    The name of the endpoint. Example: "tcp-80"
-    """
-    name: String!
-  ): ServiceEndpoint!
-
   """
   Start the service and wait for its health checks to succeed.
 
@@ -7428,6 +7413,30 @@ type Service implements Node & Syncer {
 
   """The names of the endpoints."""
   endpoints: [String!]!
+
+  """The endpoint with this name."""
+  endpointByName(
+    """
+    The name of the endpoint. Example: "tcp-80"
+    """
+    name: String!
+  ): ServiceEndpoint!
+
+  """
+  The endpoint with this TCP binding port. Fails if no endpoint or more than one endpoint matches.
+  """
+  endpointByPort(
+    """The TCP port on the service."""
+    port: Int!
+  ): ServiceEndpoint!
+
+  """
+  The endpoint with this Unix socket binding path. Fails if no endpoint or more than one endpoint matches.
+  """
+  endpointByPath(
+    """The absolute path of the Unix socket on the service."""
+    path: String!
+  ): ServiceEndpoint!
 
   """
   Add an endpoint, or replace the endpoint with this name.

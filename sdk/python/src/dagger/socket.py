@@ -2,7 +2,7 @@ r"""Connect to Dagger sockets through the active session.
 
 from dagger import socket
 
-async with await socket.dial(service.endpoint("tcp-80").socket()) as stream:
+async with await socket.dial(service.endpoint_by_port(80).socket()) as stream:
     await stream.send(b"GET / HTTP/1.0\r\n\r\n")
     await stream.send_eof()
     async for chunk in stream:
