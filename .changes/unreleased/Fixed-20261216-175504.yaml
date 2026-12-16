@@ -1,0 +1,6 @@
+kind: Fixed
+body: '`dagger cloud checks list --watch` now exits non-zero immediately if a poll finds no Cloud checks for the target.'
+time: 2026-12-16T17:55:04.861444013Z
+custom:
+    Author: ""
+    PR: ""

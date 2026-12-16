@@ -73,7 +73,7 @@ var cloudCheckStatusCmd = &cobra.Command{
 
 func init() {
 	cloudCheckListCmd.Flags().BoolVar(&cloudCheckListFailed, "failed", false, "Only list failed checks")
-	cloudCheckListCmd.Flags().BoolVar(&cloudCheckListWatch, "watch", false, "Wait until all checks have finished; exit non-zero if any check did not succeed")
+	cloudCheckListCmd.Flags().BoolVar(&cloudCheckListWatch, "watch", false, "Wait until all checks have finished. Exit non-zero if any check did not succeed or if no checks are found")
 	cloudCheckListCmd.Flags().BoolVar(&cloudCheckListFailFast, "fail-fast", false, "When watching, stop as soon as a check is not successful")
 	cloudCheckListCmd.Flags().DurationVar(&cloudCheckListInterval, "interval", cloudCheckWatchInterval, "Polling interval used while watching")
 	requireCloudFeatures(cloudCheckOnCmd, cloudChecksRequiredFeatures...)
@@ -413,10 +413,9 @@ func runCloudCheckList(cmd *cobra.Command, args []string) error {
 }
 
 // watchCloudCheckList polls the Cloud checks for the workspace until every
-// check has finished (none pending), then renders the result. It exits with a
-// non-zero status (a returned error) if any check did not succeed. With
-// --fail-fast it stops and fails as soon as a non-successful check is seen,
-// without waiting for the remaining checks to finish.
+// check has finished, then renders the result. It returns an error if any
+// check did not succeed or if a poll finds no checks. With --fail-fast it
+// stops as soon as a non-successful check is seen.
 func watchCloudCheckList(cmd *cobra.Command, remote workspaceRemoteAddress, address string) error {
 	return watchCloudCheckListLoop(cmd, address, cloudCheckListInterval, func(ctx context.Context) ([]groupedCloudListRow, error) {
 		return loadGroupedCloudCheckRows(ctx, remote)
@@ -437,6 +436,9 @@ func watchCloudCheckListLoop(cmd *cobra.Command, address string, interval time.D
 		grouped, err := fetch(ctx)
 		if err != nil {
 			return err
+		}
+		if len(grouped) == 0 {
+			return fmt.Errorf("no Cloud checks found for %s", address)
 		}
 
 		// Visual feedback on progress, written to stderr to keep the final

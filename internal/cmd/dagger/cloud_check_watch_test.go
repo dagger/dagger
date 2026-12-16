@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/spf13/cobra"
@@ -141,6 +142,60 @@ func fetchSequence(states ...[]groupedCloudListRow) func(context.Context) ([]gro
 		}
 		return state, nil
 	}
+}
+
+func TestWatchCloudCheckListNoChecks(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		polls [][]groupedCloudListRow
+	}{
+		{name: "empty first poll", polls: [][]groupedCloudListRow{nil}},
+		{name: "checks disappear", polls: [][]groupedCloudListRow{
+			{groupedRowStatus("lint", "pending", "queued")},
+			{groupedRowStatus("lint", "pending", "running")},
+			nil,
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				cmd := newWatchTestCmd(t)
+				var out, errOut bytes.Buffer
+				cmd.SetOut(&out)
+				cmd.SetErr(&errOut)
+				var calls int
+				var fetchedAt time.Time
+				fetch := func(context.Context) ([]groupedCloudListRow, error) {
+					require.Less(t, calls, len(tc.polls), "unexpected poll after empty result")
+					fetchedAt = time.Now()
+					calls++
+					return tc.polls[calls-1], nil
+				}
+
+				err := watchCloudCheckListLoop(cmd, "github.com/example/project", time.Hour, fetch)
+				require.EqualError(t, err, "no Cloud checks found for github.com/example/project")
+				require.Equal(t, len(tc.polls), calls)
+				require.Zero(t, time.Since(fetchedAt))
+				require.Empty(t, out.String())
+				if calls == 1 {
+					require.Empty(t, errOut.String())
+				}
+			})
+		})
+	}
+}
+
+func TestWatchCloudCheckListFailedFilterAllGreen(t *testing.T) {
+	oldFailed := cloudCheckListFailed
+	cloudCheckListFailed = true
+	t.Cleanup(func() { cloudCheckListFailed = oldFailed })
+
+	cmd := newWatchTestCmd(t)
+	var out bytes.Buffer
+	cmd.SetOut(&out)
+	fetch := fetchSequence([]groupedCloudListRow{groupedRow("lint", "green")})
+	err := watchCloudCheckListLoop(cmd, "github.com/example/project", time.Millisecond, fetch)
+	require.NoError(t, err)
+	require.Equal(t, "No failed Cloud checks found for github.com/example/project.\n", out.String())
 }
 
 func TestWatchCloudCheckListWaitsUntilFinishedSuccess(t *testing.T) {
