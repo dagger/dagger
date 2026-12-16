@@ -1,5 +1,5 @@
 kind: Added
-body: 'A `Service` is now a set of named endpoints: `Service.endpoints`, `endpoint(name)`, `withEndpoint` and `withoutEndpoint`, and `Query.service`. An endpoint can be a container port, a unix socket (`Container.withExposedUnixSocket`), a stdio server or any `Socket`, with a TCP port, a unix path and a forward level. `Container.withServiceEndpointVariable` sets a variable to the URL of a bound endpoint.'
+body: 'Combine named endpoints in a single `Service` with `Service.withEndpoint`. Each endpoint can expose a container port, a Unix socket, a server that uses standard input and output, or another `Socket`.'
 time: 2026-12-10T12:00:00Z
 custom:
   Author: shykes

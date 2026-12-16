@@ -1,127 +1,31 @@
 ---
 title: "Running services"
 slug: /using/services
-description: "Start dev services and expose them locally"
+description: "Connect to a Dagger service from a container, native code or a tool on the host."
 ---
 
 # Running services
 
-Start all services defined in your workspace:
+A [`Service`](../reference/api/service.mdx) has named [endpoints](../reference/api/service-endpoint.mdx). Each endpoint identifies a server and specifies how clients can reach it. To start all workspace services locally, run `dagger start`.
 
-```shell
-dagger start
-```
+Choose a connection based on where the client runs.
 
-Dagger listens on `127.0.0.1` by default. Only programs on your machine can connect through the tunnel. Press Ctrl+C to stop the services.
+| Client | Connection | Opens a host port |
+| --- | --- | --- |
+| A test in a Dagger container | [Bind the service](#connect-from-a-container) | No |
+| A Go, Python or TypeScript program | [Dial the socket](#connect-from-native-code) | No |
+| A browser or command such as `curl` | [Open a host tunnel](#expose-a-service-on-the-host) | Yes |
 
-To let other machines connect to the `web` service, run `dagger start web --all-interfaces`. This opens the forwarded TCP ports on all host interfaces. Dagger still displays a `127.0.0.1` URL for local use.
+The examples use a `Service` named `web` with one HTTP server on TCP port 8080. The default endpoint name is `tcp-8080`. Call `Service.endpoints` to list the endpoint names. If the service gives the port a name such as `http`, use that name in place of `tcp-8080`.
 
-## Listing and filtering services
+## Connect from a container
 
-```shell
-dagger start -l                    # list available services
-dagger start web                   # start only the 'web' service
-dagger start web api redis         # start multiple services
-```
-
-## Use cases
-
-- Running a database for local development or testing
-- Running end-to-end integration tests against a service
-- Running sidecars (proxies, caches, queues)
-
-## How services work
-
-Service containers have three key properties:
-
-- **Content-addressed hostnames.** Each service gets a canonical hostname derived from its definition. Same definition, same hostname, so no port conflicts.
-- **Just-in-time lifecycle.** Services start when first needed. If several clients request the same service, they share one instance. Services stop when nothing references them anymore.
-- **Health checks.** Dagger health-checks a service before any client can connect, so there is no race between service startup and test execution.
-
-## Wiring a service into another module
-
-Generic modules can compose through workspace settings. If a module's constructor accepts an optional `Service`, you can wire another module's service into it with a DAG address. No glue module required.
-
-For example, a `docusaurus` module knows how to serve a documentation site, and a `playwright` module knows how to run browser tests against any web app it's given. Connect them in `dagger.toml`:
-
-```toml
-[modules.docusaurus]
-source = "github.com/example/docusaurus@v1.0"
-
-[modules.playwright]
-source = "github.com/example/playwright@v1.0"
-
-[modules.playwright.settings]
-app = "dag://docusaurus/serve"
-```
-
-The setting selects a `Service` artifact by its `dag://` address. In this example, `docusaurus` is the module's install name, the `[modules.docusaurus]` key in `dagger.toml`. The selected function must return a non-null `Service` and be reachable without required user input. Use `dagger list services` to find the services available to wire. When Dagger constructs `playwright`, it evaluates that artifact and passes the service as the `app` argument.
-
-This also works for `Container` constructor arguments. Select a `Container` artifact to share a common base image across modules.
-
-Because a module reference is an ordinary address string, the same value works as a CLI flag with no `dagger.toml` entry:
-
-```shell
-dagger api call playwright --app=dag://docusaurus/serve test
-```
-
-## Container-to-host networking
-
-A service defined in a module can be exposed to your local machine:
-
-```shell
-# Start an HTTP service and access it locally
-dagger start web
-curl http://127.0.0.1:80
-```
-
-## Host-to-container networking
-
-Containers running in Dagger can also connect to services on your host machine. This is useful for testing against a locally running database or API.
-
-A function exposes a host service by accepting it as an argument, using the `tcp://` or `udp://` provider to point at a host port:
-
-```shell
-# Make a database running on the host reachable from the function
-dagger api call integration-test --db=tcp://localhost:5432
-```
-
-Inside the function the argument is an ordinary `Service`, so the same code works whether the upstream runs on your host or in another container.
-
-## Migrate services to beta.33 {#migrate-to-beta33}
-
-When updating client bindings from `v1.0.0-beta.32` to `v1.0.0-beta.33`, check calls to `Service.endpoint` and `Host.tunnel`. Clients that still use the earlier API keep the old signatures.
-
-The examples use a service named `web` that exposes one HTTP server on TCP port 8080. The default endpoint name is `tcp-8080`. If the service declares a name such as `http`, use that name instead. Call `Service.endpoints` to list the names.
-
-### Replace a service URL
-
-Previously, `web.endpoint(port: 8080, scheme: "http")` returned a URL. Now `web.endpoint(name: "tcp-8080")` returns a [`ServiceEndpoint`](../reference/api/service-endpoint.mdx). Choose the next step based on where the client runs.
-
-| Client | How to connect |
-| --- | --- |
-| A Dagger container | Bind the service and set an environment variable with the URL |
-| A program connected to Dagger | [Dial the socket directly](#dial-a-service-socket) without opening a host port |
-| A host tool such as `curl` | [Open a host tunnel](#migrate-host-tunnel) and use its local address |
-
-### Set a URL in a container
-
-For a container named `client`, replace the code that copies the URL into `API_URL`. Bind the service as `api` first. Dagger sets `API_URL` to `http://tcp-8080.api:8080` inside the container.
+Bind `web` to the `client` container with the alias `api`. Then set `API_URL` to the URL of the bound endpoint. A test in the container can now read `API_URL` and send requests to `http://tcp-8080.api:8080`.
 
 <Tabs groupId="language" queryString="sdk">
 <TabItem value="go" label="Go">
 
 ```go
-// Before
-url, err := web.Endpoint(ctx, core.ServiceEndpointOpts{Port: 8080, Scheme: "http"})
-if err != nil {
-    return err
-}
-client = client.WithServiceBinding("api", web).WithEnvVariable("API_URL", url)
-```
-
-```go
-// After
 client = client.WithServiceBinding("api", web).
     WithServiceEndpointVariable("API_URL", "api", "tcp-8080",
         core.ContainerWithServiceEndpointVariableOpts{Scheme: "http"})
@@ -131,13 +35,6 @@ client = client.WithServiceBinding("api", web).
 <TabItem value="python" label="Python">
 
 ```python
-# Before
-url = await web.endpoint(port=8080, scheme="http")
-client = client.with_service_binding("api", web).with_env_variable("API_URL", url)
-```
-
-```python
-# After
 client = client.with_service_binding("api", web).with_service_endpoint_variable(
     "API_URL", "api", "tcp-8080", scheme="http"
 )
@@ -147,13 +44,6 @@ client = client.with_service_binding("api", web).with_service_endpoint_variable(
 <TabItem value="typescript" label="TypeScript">
 
 ```typescript
-// Before
-const url = await web.endpoint({ port: 8080, scheme: "http" })
-client = client.withServiceBinding("api", web).withEnvVariable("API_URL", url)
-```
-
-```typescript
-// After
 client = client.withServiceBinding("api", web)
   .withServiceEndpointVariable("API_URL", "api", "tcp-8080", { scheme: "http" })
 ```
@@ -161,25 +51,97 @@ client = client.withServiceBinding("api", web)
 </TabItem>
 </Tabs>
 
-If the endpoint declares an application protocol, Dagger uses it as the default scheme. Without a scheme or an application protocol, the value is `host:port`.
+The arguments to `withServiceEndpointVariable` identify the variable, the service alias and the endpoint. The URL scheme defaults to the endpoint's application protocol. If neither is set, the value is `host:port`.
 
-### Dial a service socket {#dial-a-service-socket}
+Dagger starts the service when the container needs it. For container services, Dagger waits for the configured health checks to pass. Clients that bind the same service share a running instance. Dagger stops the service when the last client releases it.
 
-If the program can use a byte stream, open a connection to the endpoint's [`Socket`](../reference/api/socket.mdx) through the Dagger session. Each call opens a new connection. Close the connection after use.
+### Connect to a server already running on the host {#host-to-container-networking}
 
-| SDK | Import | Open a connection |
-| --- | --- | --- |
-| Go | `import "dagger.io/dagger/core/socket"` | `conn, err := socket.Dial(ctx, web.Endpoint("tcp-8080").Socket())` |
-| Python | `from dagger import socket` | `conn = await socket.dial(web.endpoint("tcp-8080").socket())` |
-| TypeScript | `import { socket } from "@dagger.io/core"` | `const conn = await socket.dial(web.endpoint("tcp-8080").socket())` |
+A function that takes a `Service` can also use a server on the client's machine. Pass a `tcp://` or `udp://` address. For example, to test against a local database, run this command.
 
-### Replace a host tunnel {#migrate-host-tunnel}
+```shell
+dagger api call integration-test --db=tcp://localhost:5432
+```
 
-Previously, `Host.tunnel` returned a `Service`. Code called `start`, then `endpoint` to get a URL. Now it returns a [`HostTunnel`](../reference/api/host-tunnel.mdx). Calling `address` starts the tunnel and returns a local address such as `127.0.0.1:49152`. Add the scheme if the tool needs a URL.
+The function can bind `db` in the same way as any other service.
 
-The tunnel forwards TCP connections. It skips UDP endpoints and rejects endpoints that require their own IP address.
+## Connect from native code
 
-The default host port changed from a free port to the endpoint port. To keep the old behavior, set the binding port to `0`. The server still listens on 8080, and the endpoint name stays `tcp-8080`. Here `check` runs a test against the URL while the tunnel is open.
+Use the [`Socket`](../reference/api/socket.mdx) of an endpoint when a program can work with a byte stream. Each dial opens a connection through the active Dagger session. The endpoint must allow native connections.
+
+The following example sends an HTTP request and prints the response headers.
+
+<Tabs groupId="language" queryString="sdk">
+<TabItem value="go" label="Go">
+
+Import `dagger.io/dagger/core/socket`, `io` and `os`. This example uses the default Dagger client. For an explicit client `c`, pass `socket.WithClient(c)` to `socket.Dial`.
+
+```go
+conn, err := socket.Dial(ctx, web.Endpoint("tcp-8080").Socket())
+if err != nil {
+    return err
+}
+defer conn.Close()
+
+if _, err := io.WriteString(conn, "HEAD / HTTP/1.0\r\nHost: web\r\n\r\n"); err != nil {
+    return err
+}
+_, err = io.Copy(os.Stdout, conn)
+return err
+```
+
+</TabItem>
+<TabItem value="python" label="Python">
+
+```python
+from dagger import socket
+
+async with await socket.dial(web.endpoint("tcp-8080").socket()) as conn:
+    await conn.send(b"HEAD / HTTP/1.0\r\nHost: web\r\n\r\n")
+    async for chunk in conn:
+        print(chunk.decode("latin-1"), end="")
+```
+
+</TabItem>
+<TabItem value="typescript" label="TypeScript">
+
+```typescript
+import { socket } from "@dagger.io/core"
+
+const conn = await socket.dial(web.endpoint("tcp-8080").socket())
+try {
+  conn.write("HEAD / HTTP/1.0\r\nHost: web\r\n\r\n")
+  for await (const chunk of conn) {
+    process.stdout.write(chunk)
+  }
+} finally {
+  conn.destroy()
+}
+```
+
+</TabItem>
+</Tabs>
+
+## Expose a service on the host
+
+### Start a workspace service {#listing-and-filtering-services}
+
+List the services in the workspace and start `web`.
+
+```shell
+dagger start -l
+dagger start web
+```
+
+Use the address that Dagger prints. For example, if Dagger selects port 8080, run `curl http://127.0.0.1:8080` in another terminal. Press Ctrl+C in the first terminal to stop the service.
+
+Run `dagger start` to start all workspace services, or `dagger start web api redis` to start a selection. If a port is busy, Dagger can choose a free port when the endpoint permits a port change. To select a fixed host port, configure [port mappings in `dagger.toml`](../reference/config-files/dagger-toml.mdx#portsport).
+
+### Open a tunnel from an SDK {#container-to-host-networking}
+
+Use [`Host.tunnel`](../reference/api/host.mdx) when a tool needs a local address. [`HostTunnel.address`](../reference/api/host-tunnel.mdx) starts the tunnel and returns a value such as `127.0.0.1:49152`. Add the URL scheme if the tool needs one.
+
+By default, the tunnel uses the endpoint port. For parallel tests, set the host port to `0` to select a free port. The server still listens on 8080. Here `check` runs a test against the URL before the tunnel closes.
 
 <Tabs groupId="language" queryString="sdk">
 <TabItem value="go" label="Go">
@@ -222,11 +184,33 @@ try {
 </TabItem>
 </Tabs>
 
-| Previous configuration | Equivalent port selection in beta.33 |
-| --- | --- |
-| `native: true` | Omit `native`. Each TCP endpoint keeps its port |
-| `native: false` or omitted | Set the binding port to `0` for each endpoint that needs a free host port |
-| `ports: [{frontend: 3000, backend: 8080}]` | Keep the mapping and call `address(endpoint: "tcp-3000")` |
-| `native: true` with additional mappings | List all required mappings in `ports`. An explicit list forwards only the selected ports |
+To forward only selected TCP ports, pass `ports` to `Host.tunnel`. For example, `ports: [{frontend: 3000, backend: 8080}]` forwards host port 3000 to service port 8080. Use `address(endpoint: "tcp-3000")` for that mapping. A tunnel skips UDP endpoints and rejects endpoints that require their own IP address.
 
-Tunnels now listen on `127.0.0.1` by default. Set `allInterfaces: true` only if other machines need access. This opens the forwarded ports on all host interfaces. The address for local use stays on `127.0.0.1`.
+### Allow connections from other machines
+
+Dagger listens on `127.0.0.1` by default. To let other machines connect, run `dagger start web --all-interfaces` or set `allInterfaces: true` on `Host.tunnel`, `Service.up` or `Container.up`. This opens the forwarded ports on all host interfaces. Other machines must use a reachable address of the host. Dagger still reports the local address for use on the host.
+
+## Pass a service to another module {#wiring-a-service-into-another-module}
+
+Use a `dag://` address to pass a service to a module that accepts a `Service` constructor argument. For example, the following `dagger.toml` passes the site from the `docusaurus` module to the browser tests in the `playwright` module.
+
+```toml
+[modules.docusaurus]
+source = "github.com/example/docusaurus@v1.0"
+
+[modules.playwright]
+source = "github.com/example/playwright@v1.0"
+
+[modules.playwright.settings]
+app = "dag://docusaurus/serve"
+```
+
+Here `docusaurus` is the install name and `serve` is the function that returns the service. The function must return a non-null `Service` and require no arguments. Run `dagger list services` to find available services.
+
+The same address works on the command line.
+
+```shell
+dagger api call playwright --app=dag://docusaurus/serve test
+```
+
+This also works for a `Container` constructor argument. Select a `Container` artifact to share a base image across modules.
