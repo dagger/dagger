@@ -15,6 +15,7 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"os"
 	"path"
 	"path/filepath"
 	"slices"
@@ -98,8 +99,93 @@ func Load() (*Tracer, error) {
 		t.Close()
 		return nil, err
 	}
+	preemption, from := kernelPreemption()
+	logged := []any{"kernel", kernelRelease(), "preemption", preemption, "preemptionFrom", from}
+	if cmdline, err := os.ReadFile("/proc/cmdline"); err == nil {
+		if preempt := preemptParam(string(cmdline)); preempt != "" {
+			logged = append(logged, "preemptParam", preempt)
+		}
+	}
+	slog.Info("readtracer: loaded", logged...)
 	go t.read()
 	return t, nil
+}
+
+// kernelRelease is the kernel's release, as uname -r says it.
+func kernelRelease() string {
+	release, err := os.ReadFile("/proc/sys/kernel/osrelease")
+	if err != nil {
+		return "unknown"
+	}
+	return strings.TrimSpace(string(release))
+}
+
+// kernelPreemption says how the kernel preempts a task that runs kernel code,
+// and where it read that. It matters here because a task preempted inside a
+// program leaves the program running on its CPU, and the kernel then skips the
+// program for the next task that enters it there, which the observations count
+// as a miss (see misses). The mode in force is in debugfs, where that is
+// mounted; the flags in the kernel's version string name only the build's.
+func kernelPreemption() (model, from string) {
+	const debugfs = "/sys/kernel/debug/sched/preempt"
+	if modes, err := os.ReadFile(debugfs); err == nil {
+		if model := preemptionInForce(string(modes)); model != "" {
+			return model, debugfs
+		}
+	}
+	version, _ := os.ReadFile("/proc/sys/kernel/version")
+	return preemptionOfBuild(string(version)), "uname -v"
+}
+
+// preemptParam is the value of the preempt= parameter on the kernel's command
+// line, which sets the mode a kernel built with PREEMPT_DYNAMIC boots in. It is
+// "" when there is none. It is logged because debugfs, where the mode in force
+// is, is often not mounted where the engine runs, and the flags of the build
+// don't give the mode.
+func preemptParam(cmdline string) string {
+	var value string
+	for _, field := range strings.Fields(cmdline) {
+		if v, ok := strings.CutPrefix(field, "preempt="); ok {
+			value = v
+		}
+	}
+	return value
+}
+
+// preemptionInForce reads the modes of a kernel built with PREEMPT_DYNAMIC,
+// which lists them and puts the one in force in parentheses: "none (voluntary)
+// full". It returns "" for anything else.
+func preemptionInForce(modes string) string {
+	start := strings.IndexByte(modes, '(')
+	end := strings.IndexByte(modes, ')')
+	if start < 0 || end < start {
+		return ""
+	}
+	return modes[start+1 : end]
+}
+
+// preemptionOfBuild reads the PREEMPT flags in the kernel's version string, as
+// in "#1 SMP PREEMPT_DYNAMIC Debian 6.12.121-1". A build without one is
+// non-preemptible or voluntary, which the string doesn't tell apart, and with
+// PREEMPT_DYNAMIC the mode is set when the kernel boots. An empty string, which
+// is what an unreadable file gives, says nothing, so the mode is unknown.
+func preemptionOfBuild(version string) string {
+	if strings.TrimSpace(version) == "" {
+		return "unknown"
+	}
+	var flags []string
+	for _, field := range strings.Fields(version) {
+		if strings.HasPrefix(field, "PREEMPT") {
+			flags = append(flags, field)
+		}
+	}
+	switch {
+	case len(flags) == 0:
+		return "none or voluntary (no PREEMPT flag)"
+	case slices.Contains(flags, "PREEMPT_DYNAMIC"):
+		return strings.Join(flags, " ") + " (the mode is set at boot)"
+	}
+	return strings.Join(flags, " ")
 }
 
 // load attaches the programs whose names begin with prefix.
@@ -153,18 +239,30 @@ func (t *Tracer) Close() error {
 	return errors.Join(errs...)
 }
 
-// misses counts the events the kernel ran no program for, as when one program
-// would have run inside itself on a CPU.
-func (t *Tracer) misses() (uint64, error) {
-	var total uint64
+// misses counts, for each program, the events the kernel ran it for none, as
+// when it would have run inside itself on a CPU.
+func (t *Tracer) misses() (map[string]uint64, error) {
+	counts := make(map[string]uint64, len(t.coll.Programs))
 	for name, prog := range t.coll.Programs {
 		stats, err := prog.Stats()
 		if err != nil {
-			return 0, fmt.Errorf("statistics of %s: %w", name, err)
+			return nil, fmt.Errorf("statistics of %s: %w", name, err)
 		}
-		total += stats.RecursionMisses
+		counts[name] = stats.RecursionMisses
 	}
-	return total, nil
+	return counts, nil
+}
+
+// missedSince says how many events each program skipped since before: "" when
+// none.
+func missedSince(before, now map[string]uint64) string {
+	var parts []string
+	for _, name := range slices.Sorted(maps.Keys(now)) {
+		if skipped := now[name] - before[name]; skipped != 0 {
+			parts = append(parts, fmt.Sprintf("%s %d", name, skipped))
+		}
+	}
+	return strings.Join(parts, ", ")
 }
 
 type observation struct {
@@ -173,7 +271,7 @@ type observation struct {
 	dev    uint32
 	root   string
 	marker string
-	misses uint64
+	misses map[string]uint64
 	// drained is closed once the marker's event is read.
 	drained chan struct{}
 
@@ -233,12 +331,38 @@ func (o *observation) forget() {
 	delete(o.t.live, o.id)
 }
 
-func (o *observation) lost() (bool, error) {
+// skipped says which programs skipped events of the machine since the
+// observation began, and how many each: "" when none did.
+func (o *observation) skipped() (string, error) {
+	misses, err := o.t.misses()
+	if err != nil {
+		return "", err
+	}
+	return missedSince(o.misses, misses), nil
+}
+
+// notDrained is the error for an observation of root whose events didn't all
+// arrive in time. The lookup of the end marker, if a program skipped it, leaves
+// no other trace, so the error lists the programs that skipped events, as
+// missedSince does, when any did.
+func notDrained(root, skipped string) error {
+	if skipped == "" {
+		return fmt.Errorf("%w: events of %s didn't drain", observer.ErrIncomplete, root)
+	}
+	return fmt.Errorf("%w: events of %s didn't drain, and programs skipped events of the machine meanwhile: %s", observer.ErrIncomplete, root, skipped)
+}
+
+// checkLost fails with ErrIncomplete if a program marked the observation lost,
+// which it does when it can't report a read or the mount's directory is renamed.
+func (o *observation) checkLost() error {
 	var value observationValue
 	if err := o.t.coll.Maps["observations"].Lookup(o.dev, &value); err != nil {
-		return false, err
+		return fmt.Errorf("%w: lost flag of %s: %w", observer.ErrIncomplete, o.root, err)
 	}
-	return value.Lost != 0, nil
+	if value.Lost != 0 {
+		return fmt.Errorf("%w: a program marked the observation of %s lost", observer.ErrIncomplete, o.root)
+	}
+	return nil
 }
 
 // Stop ends the observation. It looks up a name of its own in the mount: the
@@ -268,23 +392,27 @@ func (o *observation) Stop(ctx context.Context) (_ observer.Reads, rerr error) {
 			drained = true
 		case <-poll.C:
 			// A marker whose event was dropped never arrives.
-			if lost, err := o.lost(); err != nil || lost {
-				return observer.Reads{}, errors.Join(observer.ErrIncomplete, err)
+			if err := o.checkLost(); err != nil {
+				return observer.Reads{}, err
 			}
 		case <-timeout:
-			return observer.Reads{}, fmt.Errorf("%w: events of %s didn't drain", observer.ErrIncomplete, o.root)
+			// The marker's lookup, skipped, ends here too.
+			skipped, _ := o.skipped()
+			return observer.Reads{}, notDrained(o.root, skipped)
 		case <-ctx.Done():
 			return observer.Reads{}, context.Cause(ctx)
 		}
 	}
 
-	lost, err := o.lost()
-	if err != nil || lost {
-		return observer.Reads{}, errors.Join(observer.ErrIncomplete, err)
+	if err := o.checkLost(); err != nil {
+		return observer.Reads{}, err
 	}
-	misses, err := o.t.misses()
-	if err != nil || misses != o.misses {
-		return observer.Reads{}, errors.Join(observer.ErrIncomplete, err)
+	skipped, err := o.skipped()
+	if err != nil {
+		return observer.Reads{}, fmt.Errorf("%w: %w", observer.ErrIncomplete, err)
+	}
+	if skipped != "" {
+		return observer.Reads{}, fmt.Errorf("%w: programs skipped events of the machine while %s was observed: %s", observer.ErrIncomplete, o.root, skipped)
 	}
 	o.mu.Lock()
 	defer o.mu.Unlock()
