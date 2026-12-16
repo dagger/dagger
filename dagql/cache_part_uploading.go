@@ -90,6 +90,7 @@ func (c *Cache) StartPartUploads(starts []PartStartQuery, nowUnix int64) ([]Part
 	}
 	slices.Sort(change.Entries)
 	change.Entries = slices.Compact(change.Entries)
+	c.changeHandedLocked(change)
 	return out, change
 }
 
@@ -197,20 +198,26 @@ func (c *Cache) EndPartUploads(ends []PartUpload) (RemoteChange, error) {
 	read := c.readGraphAs(workPart)
 	defer read.Unlock()
 	change = c.classChangeLocked(numbers)
-	c.uploadsMu.Lock()
-	defer c.uploadsMu.Unlock()
-	for i, end := range ends {
-		id, key := sharedResultID(end.Number), keys[i]
-		if key == "" || c.uploads[id][key] <= 0 {
-			continue
+	func() {
+		c.uploadsMu.Lock()
+		defer c.uploadsMu.Unlock()
+		for i, end := range ends {
+			id, key := sharedResultID(end.Number), keys[i]
+			if key == "" || c.uploads[id][key] <= 0 {
+				continue
+			}
+			if c.uploads[id][key]--; c.uploads[id][key] == 0 {
+				delete(c.uploads[id], key)
+			}
+			if len(c.uploads[id]) == 0 {
+				delete(c.uploads, id)
+			}
 		}
-		if c.uploads[id][key]--; c.uploads[id][key] == 0 {
-			delete(c.uploads[id], key)
-		}
-		if len(c.uploads[id]) == 0 {
-			delete(c.uploads, id)
-		}
-	}
+	}()
+	// The hook gets the end once the counts have changed: a reader that
+	// asks again on hearing of it, in a hold of the lock for reading beside
+	// this one, would otherwise read the count of the upload that ended.
+	c.changeHandedLocked(change)
 	return change, errs
 }
 
@@ -232,6 +239,14 @@ func (c *Cache) PartUploading(number uint64, address PersistedPartAddress) bool 
 	c.uploadsMu.Lock()
 	defer c.uploadsMu.Unlock()
 	return c.uploads[sharedResultID(number)][key] > 0
+}
+
+// changeHandedLocked hands the change hook a change that names entries and no
+// hand-back: an upload's start or end. Requires egraphMu, for reading at least.
+func (c *Cache) changeHandedLocked(change RemoteChange) {
+	if c.changeHook != nil && len(change.Entries) > 0 {
+		c.changeHook(change)
+	}
 }
 
 // classChangeLocked names, for a reader, each entry numbered numbers and
