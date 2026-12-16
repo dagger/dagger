@@ -94,6 +94,14 @@ func TestRecordBoundServiceFQDNs(t *testing.T) {
 		require.Equal(t, map[string]string{"svc-host": daggerFQDN}, execMD.HostAliasFQDNs)
 	})
 
+	t.Run("keeps a composite endpoint in the module that started its backend", func(t *testing.T) {
+		t.Parallel()
+		const backend = "db.other.abc123.def456.dagger.local"
+		execMD := &engineutil.ExecutionMetadata{}
+		recordBoundServiceFQDNs(execMD, ServiceBindings{{Hostname: "svc-host"}}, []*RunningService{{Host: daggerFQDN, endpointFQDNs: map[string]string{"db": backend}}})
+		require.Equal(t, map[string]string{"svc-host": daggerFQDN, "db": backend}, execMD.HostAliasFQDNs)
+	})
+
 	t.Run("skips hosts outside the engine's DNS domain", func(t *testing.T) {
 		t.Parallel()
 

@@ -421,7 +421,7 @@ func (s *serviceEndpointSchema) tunnelAddress(ctx context.Context, parent dagql.
 	running, err := svcs.Get(ctx, dig, true)
 	if err != nil {
 		// Do not expose any host ports for an invalid address request.
-		eps, lookupErr := core.ServiceEndpoints(ctx, parent.Self().Service)
+		eps, lookupErr := parent.Self().Endpoints(ctx)
 		if lookupErr != nil {
 			return "", lookupErr
 		}

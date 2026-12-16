@@ -101,7 +101,7 @@ class _Connection(ByteStream):
             # After a server half-close, allow the last write to reach the
             # engine before cancelling the call.
             if self._sent_eof and self._eof and not self._call.done():
-                with _rpc_errors():
+                with anyio.fail_after(5), _rpc_errors():
                     await self._call.read()
         finally:
             self._call.cancel()

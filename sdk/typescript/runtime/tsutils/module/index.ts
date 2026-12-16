@@ -1,4 +1,5 @@
 export {
+  socket,
   connection,
   connect,
   Context,

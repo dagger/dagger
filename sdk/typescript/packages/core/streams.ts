@@ -213,9 +213,16 @@ class Connection extends Duplex {
     // If the server finished writing first, let it consume our last writes
     // before closing the RPC.
     if (!this.ended && !error && this.readableEnded && this.writableFinished) {
-      this.call.once("status", (status: grpc.StatusObject) =>
-        done(status.code === grpc.status.OK ? null : new Error(status.details)),
-      )
+      const onStatus = (status: grpc.StatusObject) => {
+        clearTimeout(timer)
+        done(status.code === grpc.status.OK ? null : new Error(status.details))
+      }
+      const timer = setTimeout(() => {
+        this.call.off("status", onStatus)
+        this.call.cancel()
+        done(new Error("Timed out waiting for socket close"))
+      }, 5000)
+      this.call.once("status", onStatus)
       return
     }
     if (!this.ended) this.call.cancel()

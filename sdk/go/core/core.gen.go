@@ -4755,6 +4755,8 @@ func (r *Container) Terminal(opts ...ContainerTerminalOpts) *Container {
 
 // ContainerUpOpts contains options for Container.Up
 type ContainerUpOpts struct {
+	// Listen on all host interfaces (0.0.0.0). Other machines can then connect to the forwarded ports.
+	AllInterfaces bool
 	// Bind each tunnel port to a random port on the host.
 	Random bool
 	// List of frontend/backend port mappings to forward.
@@ -4797,6 +4799,10 @@ func (r *Container) Up(ctx context.Context, opts ...ContainerUpOpts) error {
 	}
 	q := r.query.Select("up")
 	for i := len(opts) - 1; i >= 0; i-- {
+		// `allInterfaces` optional argument
+		if !querybuilder.IsZeroValue(opts[i].AllInterfaces) {
+			q = q.Arg("allInterfaces", opts[i].AllInterfaces)
+		}
 		// `random` optional argument
 		if !querybuilder.IsZeroValue(opts[i].Random) {
 			q = q.Arg("random", opts[i].Random)
@@ -13592,6 +13598,8 @@ func (r *Host) Service(ports []PortForward, opts ...HostServiceOpts) *Service {
 
 // HostTunnelOpts contains options for Host.Tunnel
 type HostTunnelOpts struct {
+	// Forward only these TCP ports. A container service can receive traffic on an undeclared port. Use tcp-<frontend> as the endpoint name for an explicit mapping.
+	Ports []PortForward
 	// Listen on all host interfaces (0.0.0.0). Other machines can then connect to the TCP endpoints.
 	AllInterfaces bool
 }
@@ -13605,6 +13613,10 @@ func (r *Host) Tunnel(service *Service, opts ...HostTunnelOpts) *HostTunnel {
 	assertNotNil("service", service)
 	q := r.query.Select("tunnel")
 	for i := len(opts) - 1; i >= 0; i-- {
+		// `ports` optional argument
+		if !querybuilder.IsZeroValue(opts[i].Ports) {
+			q = q.Arg("ports", opts[i].Ports)
+		}
 		// `allInterfaces` optional argument
 		if !querybuilder.IsZeroValue(opts[i].AllInterfaces) {
 			q = q.Arg("allInterfaces", opts[i].AllInterfaces)
@@ -20961,6 +20973,8 @@ type ServiceUpOpts struct {
 	//
 	// Frontend is the port accepting traffic on the host, backend is the service port.
 	Ports []PortForward
+	// Listen on all host interfaces (0.0.0.0). Other machines can then connect to the forwarded ports.
+	AllInterfaces bool
 	// Bind each tunnel port to a random port on the host.
 	Random bool
 }
@@ -20975,6 +20989,10 @@ func (r *Service) Up(ctx context.Context, opts ...ServiceUpOpts) error {
 		// `ports` optional argument
 		if !querybuilder.IsZeroValue(opts[i].Ports) {
 			q = q.Arg("ports", opts[i].Ports)
+		}
+		// `allInterfaces` optional argument
+		if !querybuilder.IsZeroValue(opts[i].AllInterfaces) {
+			q = q.Arg("allInterfaces", opts[i].AllInterfaces)
 		}
 		// `random` optional argument
 		if !querybuilder.IsZeroValue(opts[i].Random) {
