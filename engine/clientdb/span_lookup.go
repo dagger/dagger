@@ -36,7 +36,8 @@ type spanLookup struct {
 	// current state -- so the last row alone reconstructs the state that
 	// sequential processing of every snapshot would end with. This is what
 	// lets a scoped reader materialize a span subtree without reprocessing
-	// the whole stream.
+	// the whole stream. A running snapshot can be written after the span's
+	// end, though: it was taken before it, so it is never the newest.
 	lastRow []int64
 	// firstRow is the first row of the span in firstTrace (the first trace
 	// it was seen in); otherFirstRows holds its first row in any other
@@ -60,8 +61,8 @@ type spanLookup struct {
 	// same span ID in another trace, keeps it in extraChildren.
 	childHead, childTail, childNext, childOf []uint32
 	extraChildren                            map[uint32][]uint32
-	// marks holds markCheck, markTest and markAgent: spans whose attributes
-	// mark them as named checks or tests (telemetry.CheckNameAttr, semconv
+	// marks holds markEnded, set for spans with an ended row, and markCheck,
+	// markTest and markAgent: spans whose attributes mark them as named checks or tests (telemetry.CheckNameAttr, semconv
 	// test.case.name / test.suite.name) or agent loops (telemetryattrs
 	// AgentIDAttr). Detected with a raw byte scan of the encoded attributes
 	// -- no decode -- so check/test span selection answers from the index
@@ -116,6 +117,7 @@ const (
 	markCheck uint8 = 1 << iota
 	markTest
 	markAgent
+	markEnded
 )
 
 // spanTraceKey is a span in a trace, by interned IDs.
@@ -202,7 +204,12 @@ func (l *spanLookup) addLocked(row Span, causalTargets []string) {
 	// current state, and check/test markers may only appear on a snapshot
 	// taken after the attribute was set.
 	seen := l.lastRow[span] != 0
-	l.lastRow[span] = row.ID
+	if row.EndTime.Valid {
+		l.marks[span] |= markEnded
+	}
+	if row.EndTime.Valid || l.marks[span]&markEnded == 0 {
+		l.lastRow[span] = row.ID
+	}
 	l.markLocked(span, row.Attributes)
 	var parentKnown bool
 	var parent uint32

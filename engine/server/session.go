@@ -1160,10 +1160,12 @@ func (srv *Server) initializeSessionTelemetry(sess *daggerSession, clientMetadat
 		tracerOpts = append(tracerOpts, sdktrace.WithResource(tracerResource))
 	}
 	// A call span is the only carrier of its call's frame (see
-	// core/telemetry.go), and a cache span is how the remote cache learns the
-	// cache and is counted for the session's end, so they take a lossless,
-	// retrying lane of their own, like call payload logs; the bounded live
-	// processor carries every other span and may drop them on overflow.
+	// core/telemetry.go), a cache span is how the remote cache learns the
+	// cache and is counted for the session's end, and a check is only reported
+	// with its own span and the request span above it, so they take a
+	// lossless, retrying lane of their own, like call payload logs; the
+	// bounded live processor carries every other span and may drop them on
+	// overflow.
 	protectedSpans := enginetel.NewProtectedSpanProcessor(spanExporter)
 	sess.protectedSpans = protectedSpans
 	tracerOpts = append(tracerOpts,
@@ -3113,6 +3115,7 @@ func beginServeQueryOp(ctx context.Context, clientID string) (context.Context, *
 func queryRequestSpanAttrs(ctx context.Context, md *engine.ClientMetadata) []attribute.KeyValue {
 	attrs := []attribute.KeyValue{
 		attribute.Bool(telemetry.UIPassthroughAttr, true),
+		attribute.Bool(telemetryattrs.QueryRequestSpanAttr, true),
 	}
 	if engineID := md.CloudScaleOutEngineID; engineID != "" {
 		attrs = append(attrs, attribute.String(telemetry.EngineIDAttr, engineID))
