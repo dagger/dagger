@@ -7,6 +7,7 @@ import (
 
 	"charm.land/lipgloss/v2"
 	"github.com/muesli/termenv"
+	"golang.org/x/term"
 )
 
 // NewOutput returns a termenv.Output that will always use color, regardless of
@@ -133,6 +134,11 @@ func HasDarkBackground() bool {
 		} else if os.Getenv("FORCE_DARK_MODE") != "" ||
 			os.Getenv("THEME_MODE") == "dark" ||
 			os.Getenv("DARK") != "" {
+			hasDarkBG = true
+		} else if !term.IsTerminal(int(os.Stdin.Fd())) || !term.IsTerminal(int(os.Stdout.Fd())) {
+			// On Windows Lip Gloss reopens the console for redirected streams.
+			// Reading from CONIN$ can then block during package initialization.
+			// Use the same dark fallback as a failed background query.
 			hasDarkBG = true
 		} else {
 			hasDarkBG = lipgloss.HasDarkBackground(os.Stdin, os.Stdout)

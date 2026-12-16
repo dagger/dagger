@@ -1,0 +1,6 @@
+kind: Fixed
+body: The Windows CLI skips the terminal background color query at startup when stdin or stdout is redirected, so commands such as `dagger version` can run without waiting for a console response.
+time: 2026-12-16T06:33:54.367968967Z
+custom:
+    Author: Jiayze
+    PR: "0"
