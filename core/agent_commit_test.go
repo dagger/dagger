@@ -78,6 +78,10 @@ func TestAgentCommitLetsGoOfTheConversationItReplaces(t *testing.T) {
 	observed, err := agents.Conversation(ctx, handleOnly(t, rt.key, rt.name))
 	require.NoError(t, err)
 	require.Same(t, first.Self(), observed.Self())
+	key, err := agents.ConversationDigest(ctx, handleOnly(t, rt.key, rt.name))
+	require.NoError(t, err)
+	want, err := first.RecipeDigest(ctx)
+	require.NoError(t, err)
 	require.True(t, env.inCache(resultID(scratch)))
 	finish()
 	require.False(t, env.inCache(resultID(scratch)))
@@ -85,6 +89,7 @@ func TestAgentCommitLetsGoOfTheConversationItReplaces(t *testing.T) {
 	response2, second := step("step-2")
 	require.False(t, env.inCache(resultID(response2)))
 	require.False(t, env.inCache(resultID(first)), "the conversation replaced is gone")
+	require.Equal(t, want.String(), key, "the observer has its key even after collection")
 	require.True(t, env.inCache(resultID(second)))
 	require.True(t, env.inCache(resultID(seed)))
 

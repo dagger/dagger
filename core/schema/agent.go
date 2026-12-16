@@ -540,15 +540,11 @@ func agentConversationCacheKey(ctx context.Context, parent dagql.ObjectResult[*c
 	if err != nil {
 		return err
 	}
-	conversation, err := agents.Conversation(ctx, parent)
+	digest, err := agents.ConversationDigest(ctx, parent)
 	if err != nil {
 		return err
 	}
-	digest, err := conversation.RecipeDigest(ctx)
-	if err != nil {
-		return fmt.Errorf("agent %q conversation digest: %w", parent.Self().Name, err)
-	}
-	return req.SetImplicitInput(ctx, agentConversationInput, dagql.NewString(digest.String()))
+	return req.SetImplicitInput(ctx, agentConversationInput, dagql.NewString(digest))
 }
 
 func (s agentSchema) messages(ctx context.Context, parent dagql.ObjectResult[*core.Agent], _ struct{}) ([]*core.LLMMessage, error) {
