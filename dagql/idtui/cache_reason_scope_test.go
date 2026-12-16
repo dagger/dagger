@@ -81,106 +81,149 @@ func (f scopeFile) text(t *testing.T, node ast.Node) string {
 //     argument or case reads (X.Name).
 func listScopeSites(t *testing.T, files []scopeFile) []string {
 	t.Helper()
-	var sites []string
-	named := map[string]bool{}
+	r := &scopeReader{t: t, named: map[string]bool{}}
 	for _, f := range files {
-		// register finds the sites in one function body or variable initializer.
-		register := func(where string, root ast.Node) {
-			passed := map[string]bool{}
-			readName := func(expr ast.Expr) {
-				switch expr := expr.(type) {
-				case *ast.Ident:
-					passed[expr.Name] = true
-				case *ast.SelectorExpr:
-					if x, ok := expr.X.(*ast.Ident); ok && expr.Sel.Name == "Name" {
-						named[x.Name] = true
-					}
-				}
+		r.readFile(f)
+	}
+	r.readNames(files)
+	return r.sites
+}
+
+// scopeReader collects the sites of one package.
+type scopeReader struct {
+	t     *testing.T
+	sites []string
+	// named are the variables whose Name a registrar argument or case reads.
+	named map[string]bool
+}
+
+// readFile finds the sites in each function body and variable initializer of f.
+func (r *scopeReader) readFile(f scopeFile) {
+	for _, decl := range f.file.Decls {
+		switch decl := decl.(type) {
+		case *ast.FuncDecl:
+			if decl.Body != nil {
+				r.register(f, decl.Name.Name, decl.Body)
 			}
-			ast.Inspect(root, func(n ast.Node) bool {
-				switch n := n.(type) {
-				case *ast.CallExpr:
-					var name string
-					switch fn := n.Fun.(type) {
-					case *ast.Ident:
-						name = fn.Name
-					case *ast.SelectorExpr:
-						name = fn.Sel.Name
-					}
-					if slices.Contains(scopeRegistrars, name) && len(n.Args) > 0 {
-						sites = append(sites, f.label+": "+where+" -> "+name+"("+f.text(t, n.Args[0])+")")
-						readName(n.Args[0])
-					}
-				case *ast.CaseClause:
-					if where == "sessionBoundInputs" {
-						for _, expr := range n.List {
-							sites = append(sites, f.label+": "+where+" -> case "+f.text(t, expr))
-							readName(expr)
-						}
-					}
-				}
-				return true
-			})
-			if len(passed) == 0 {
-				return
-			}
-			// The statements that give a variable passed to a registrar its value.
-			seen := map[string]bool{}
-			ast.Inspect(root, func(n ast.Node) bool {
-				var stmt ast.Stmt
-				var assigned []string
-				switch n := n.(type) {
-				case *ast.AssignStmt:
-					stmt = n
-					for _, lhs := range n.Lhs {
-						if id, ok := lhs.(*ast.Ident); ok {
-							assigned = append(assigned, id.Name)
-						}
-					}
-				case *ast.DeclStmt:
-					if gen, ok := n.Decl.(*ast.GenDecl); ok && gen.Tok == token.VAR {
-						stmt = n
-						for _, spec := range gen.Specs {
-							for _, id := range spec.(*ast.ValueSpec).Names {
-								assigned = append(assigned, id.Name)
-							}
-						}
-					}
-				}
-				if stmt != nil && slices.ContainsFunc(assigned, func(name string) bool { return passed[name] }) {
-					if line := f.label + ": " + where + " -> " + f.text(t, stmt); !seen[line] {
-						seen[line] = true
-						sites = append(sites, line)
-					}
-				}
-				return true
-			})
-		}
-		for _, decl := range f.file.Decls {
-			switch decl := decl.(type) {
-			case *ast.FuncDecl:
-				if decl.Body != nil {
-					register(decl.Name.Name, decl.Body)
-				}
-			case *ast.GenDecl:
-				for _, spec := range decl.Specs {
-					if value, ok := spec.(*ast.ValueSpec); ok {
-						for i, expr := range value.Values {
-							// Each value belongs to the variable at its own
-							// position, unless one call gives them all.
-							holder := value.Names[0]
-							if len(value.Values) == len(value.Names) {
-								holder = value.Names[i]
-							}
-							register(holder.Name, expr)
-						}
-					}
+		case *ast.GenDecl:
+			for _, spec := range decl.Specs {
+				if value, ok := spec.(*ast.ValueSpec); ok {
+					r.registerValues(f, value)
 				}
 			}
 		}
 	}
+}
 
-	// The Name of each variable a registrar reads the name from.
+// registerValues finds the sites in the initializers of a variable declaration.
+// Each value belongs to the variable at its own position, unless one call gives
+// them all.
+func (r *scopeReader) registerValues(f scopeFile, value *ast.ValueSpec) {
+	for i, expr := range value.Values {
+		holder := value.Names[0]
+		if len(value.Values) == len(value.Names) {
+			holder = value.Names[i]
+		}
+		r.register(f, holder.Name, expr)
+	}
+}
+
+// register finds the sites in one function body or variable initializer.
+func (r *scopeReader) register(f scopeFile, where string, root ast.Node) {
+	passed := map[string]bool{}
+	ast.Inspect(root, func(n ast.Node) bool {
+		switch n := n.(type) {
+		case *ast.CallExpr:
+			if name := calleeName(n); slices.Contains(scopeRegistrars, name) && len(n.Args) > 0 {
+				r.sites = append(r.sites, f.label+": "+where+" -> "+name+"("+f.text(r.t, n.Args[0])+")")
+				r.readName(n.Args[0], passed)
+			}
+		case *ast.CaseClause:
+			if where == "sessionBoundInputs" {
+				for _, expr := range n.List {
+					r.sites = append(r.sites, f.label+": "+where+" -> case "+f.text(r.t, expr))
+					r.readName(expr, passed)
+				}
+			}
+		}
+		return true
+	})
+	if len(passed) > 0 {
+		r.assignments(f, where, root, passed)
+	}
+}
+
+// calleeName is the name of the function a call calls, without its package.
+func calleeName(call *ast.CallExpr) string {
+	switch fn := call.Fun.(type) {
+	case *ast.Ident:
+		return fn.Name
+	case *ast.SelectorExpr:
+		return fn.Sel.Name
+	}
+	return ""
+}
+
+// readName notes what a registrar argument or case reads its name from: a
+// variable, whose assignments are listed (passed), or the Name of a package
+// variable, which is listed (named).
+func (r *scopeReader) readName(expr ast.Expr, passed map[string]bool) {
+	switch expr := expr.(type) {
+	case *ast.Ident:
+		passed[expr.Name] = true
+	case *ast.SelectorExpr:
+		if x, ok := expr.X.(*ast.Ident); ok && expr.Sel.Name == "Name" {
+			r.named[x.Name] = true
+		}
+	}
+}
+
+// assignments lists the statements that give a variable passed to a registrar
+// its value.
+func (r *scopeReader) assignments(f scopeFile, where string, root ast.Node, passed map[string]bool) {
+	seen := map[string]bool{}
+	ast.Inspect(root, func(n ast.Node) bool {
+		stmt, assigned := assignment(n)
+		if stmt != nil && slices.ContainsFunc(assigned, func(name string) bool { return passed[name] }) {
+			if line := f.label + ": " + where + " -> " + f.text(r.t, stmt); !seen[line] {
+				seen[line] = true
+				r.sites = append(r.sites, line)
+			}
+		}
+		return true
+	})
+}
+
+// assignment is the node when it is a statement that gives variables a value,
+// and the names of those variables.
+func assignment(n ast.Node) (ast.Stmt, []string) {
+	var assigned []string
+	switch n := n.(type) {
+	case *ast.AssignStmt:
+		for _, lhs := range n.Lhs {
+			if id, ok := lhs.(*ast.Ident); ok {
+				assigned = append(assigned, id.Name)
+			}
+		}
+		return n, assigned
+	case *ast.DeclStmt:
+		gen, ok := n.Decl.(*ast.GenDecl)
+		if !ok || gen.Tok != token.VAR {
+			return nil, nil
+		}
+		for _, spec := range gen.Specs {
+			for _, id := range spec.(*ast.ValueSpec).Names {
+				assigned = append(assigned, id.Name)
+			}
+		}
+		return n, assigned
+	}
+	return nil, nil
+}
+
+// readNames lists the Name of each variable a registrar reads the name from,
+// and each such variable that has none.
+func (r *scopeReader) readNames(files []scopeFile) {
 	defined := map[string]bool{}
 	for _, f := range files {
 		for _, decl := range f.file.Decls {
@@ -189,30 +232,36 @@ func listScopeSites(t *testing.T, files []scopeFile) []string {
 				continue
 			}
 			for _, spec := range gen.Specs {
-				value := spec.(*ast.ValueSpec)
-				for i, id := range value.Names {
-					lit, ok := valueAt(value, i).(*ast.CompositeLit)
-					if !named[id.Name] || !ok {
-						continue
-					}
-					for _, elt := range lit.Elts {
-						if kv, ok := elt.(*ast.KeyValueExpr); ok {
-							if key, ok := kv.Key.(*ast.Ident); ok && key.Name == "Name" {
-								sites = append(sites, f.label+": var "+id.Name+" -> Name: "+f.text(t, kv.Value))
-								defined[id.Name] = true
-							}
-						}
-					}
-				}
+				r.nameOf(f, spec.(*ast.ValueSpec), defined)
 			}
 		}
 	}
-	for name := range named {
+	for name := range r.named {
 		if !defined[name] {
-			sites = append(sites, "?: "+name+".Name is read, and no package variable of that name has a Name field")
+			r.sites = append(r.sites, "?: "+name+".Name is read, and no package variable of that name has a Name field")
 		}
 	}
-	return sites
+}
+
+// nameOf lists the Name of each variable of a declaration that a registrar
+// reads the name from, and notes it in defined.
+func (r *scopeReader) nameOf(f scopeFile, value *ast.ValueSpec, defined map[string]bool) {
+	for i, id := range value.Names {
+		lit, ok := valueAt(value, i).(*ast.CompositeLit)
+		if !r.named[id.Name] || !ok {
+			continue
+		}
+		for _, elt := range lit.Elts {
+			kv, ok := elt.(*ast.KeyValueExpr)
+			if !ok {
+				continue
+			}
+			if key, ok := kv.Key.(*ast.Ident); ok && key.Name == "Name" {
+				r.sites = append(r.sites, f.label+": var "+id.Name+" -> Name: "+f.text(r.t, kv.Value))
+				defined[id.Name] = true
+			}
+		}
+	}
 }
 
 func valueAt(spec *ast.ValueSpec, i int) ast.Expr {

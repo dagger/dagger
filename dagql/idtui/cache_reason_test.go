@@ -27,10 +27,9 @@ import (
 // them, built the way the frontends receive them: calls by digest, spans with
 // the attributes the engine records.
 type reasonFixture struct {
-	t     *testing.T
-	db    *dagui.DB
-	spans []sdktrace.ReadOnlySpan
-	next  uint64
+	t    *testing.T
+	db   *dagui.DB
+	next uint64
 }
 
 func newReasonFixture(t *testing.T) *reasonFixture {
