@@ -69,7 +69,7 @@ func replaySavedTestServer(t *testing.T, session string, cache *dagql.Cache) (co
 				if bound.object != nil {
 					continue
 				}
-				obj, err := LoadBoundObject(ctx, srv, bound.id)
+				obj, err := srv.Load(ctx, bound.id)
 				if err != nil {
 					return nil, err
 				}

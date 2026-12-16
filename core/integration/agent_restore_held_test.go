@@ -29,10 +29,9 @@ import (
 //     the nonce its tool wrote;
 //   - the module object's worker is the worker restored in the new session:
 //     asking it through the chief's tool continues its conversation;
-//   - the container is asked for where a tool is called on it, as a restored
-//     binding is: the owner cannot be prompted here, so that call is refused,
-//     and nothing else is. Once the session holds the secret, read by its own
-//     client, the tool works on the object the conversation held all along.
+//   - only the tool call on the container is refused until the session's
+//     own client binds the secret. Then the tool works on the object the
+//     conversation held all along.
 func (AgentRestoreSuite) TestArchiveResumeFindsConversationWhateverItsToolsHold(ctx context.Context, t *testctx.T) {
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Minute)
 	defer cancel()
@@ -58,7 +57,7 @@ func (AgentRestoreSuite) TestArchiveResumeFindsConversationWhateverItsToolsHold(
 		nextTask     = "second task"
 		nextReply    = "helper did the second task"
 		readMarker   = "secret-read-42"
-		refused      = "for a restored agent requires approval"
+		refused      = "resources not bound in this session"
 	)
 	conversationCall := func(name string) bool { return strings.HasPrefix(name, "LLM.with") }
 
