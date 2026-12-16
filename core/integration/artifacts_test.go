@@ -110,6 +110,49 @@ func (ArtifactsSuite) TestSettingLinks(ctx context.Context, t *testctx.T) {
 	}
 }
 
+func (ArtifactsSuite) TestSharedSettingLink(ctx context.Context, t *testctx.T) {
+	c := connect(ctx, t)
+	src := artifactSource(c).
+		WithNewFile("consumer/main.dang", `type Consumer {
+  pub input: File!
+  pub copy: File!
+  pub both: String! { input.contents + copy.contents }
+}`)
+	const config = `[modules.provider]
+source = "./provider"
+main = true
+settings.label = "configured"
+[modules.consumer]
+source = "./consumer"
+settings.input = "dag://provider/marker"
+settings.copy = "dag://provider/marker"
+`
+	for _, broken := range []bool{false, true} {
+		cfg := config
+		if broken {
+			cfg += `[modules.unrelated]
+source = "./not-installed"
+`
+		}
+		run := nativeWorkspaceBase(t, c).WithDirectory(".", src).
+			WithNewFile("dagger.toml", cfg).
+			With(daggerCall("consumer", "both"))
+		out, err := run.Stdout(ctx)
+		require.NoError(t, err)
+		require.Equal(t, "configured:originalconfigured:original", strings.TrimSpace(out))
+		logs, err := run.Stderr(ctx)
+		require.NoError(t, err)
+		require.Equal(t, 2, strings.Count(logs, "deprecated DAG link"), logs)
+		require.Regexp(t, `(dagger.toml:7|modules.consumer.settings.input): deprecated DAG link`, logs)
+		require.Regexp(t, `(dagger.toml:8|modules.consumer.settings.copy): deprecated DAG link`, logs)
+		if broken {
+			require.NotContains(t, logs, "unrelated")
+			require.Contains(t, logs, "dagger list -a -f link")
+			require.NotContains(t, logs, "Use \"dag://#Provider.marker\"")
+		}
+	}
+}
+
 func (ArtifactsSuite) TestContainerFilterIncludesNewArtifacts(ctx context.Context, t *testctx.T) {
 	c := connect(ctx, t)
 	base := nativeWorkspaceBase(t, c)
@@ -764,18 +807,18 @@ func (ArtifactsSuite) TestLegacyAddress(ctx context.Context, t *testctx.T) {
 	out, err = base.With(daggerExecFail("call", "-m", "./legacy", "missing-service", "hostname")).CombinedOutput(ctx)
 	require.NoError(t, err, out)
 	require.Contains(t, out, `no installed module matches "missing"`)
-	require.NotContains(t, out, "run 'dagger list -f link'")
+	require.NotContains(t, out, "run 'dagger list -a -f link'")
 }
 
 func (ArtifactsSuite) TestAddressHints(ctx context.Context, t *testctx.T) {
 	c := connect(ctx, t)
 	ws := core.NewQuery(c).Directory().AsWorkspace()
 	_, err := ws.Resolve("missing:serve").Service().ID(ctx)
-	require.ErrorContains(t, err, "run 'dagger list -f link'")
+	require.ErrorContains(t, err, "run 'dagger list -a -f link'")
 
 	_, err = core.NewQuery(c).Address("missing:serve").Service().ID(ctx)
 	require.Error(t, err)
-	require.NotContains(t, err.Error(), "run 'dagger list -f link'")
+	require.NotContains(t, err.Error(), "run 'dagger list -a -f link'")
 	require.NotContains(t, err.Error(), "no installed module matches")
 
 	_, err = ws.Resolve("missing:workspace").Workspace().ID(ctx)

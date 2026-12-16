@@ -35,9 +35,10 @@ linters:
           files:
             - "$all"
             - "!**/core/schema/address.go"
+            - "!**/core/modfunc.go"
           deny:
-            - pkg: github.com/dagger/dagger/core/schema/internal/legacyref
-              desc: Only the Address input handler may accept legacy DAG references.
+            - pkg: github.com/dagger/dagger/core/internal/legacyref
+              desc: Only address and setting inputs may handle legacy DAG references.
     errorlint:
       errorf: true
       errorf-multi: true

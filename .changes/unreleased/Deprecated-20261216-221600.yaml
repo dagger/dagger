@@ -5,7 +5,7 @@ body: |
   `dag://provider/marker` can become `dag://#Provider.marker`. Update shared
   settings after all readers use beta.33 or later.
 
-  Use `dagger list -f link` to find links. Keep filters such as
+  Use `dagger list -a -f link` to find links. Keep filters such as
   `dag+container://` to include future matches.
 time: 2026-12-16T22:16:00Z
 custom:

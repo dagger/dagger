@@ -15,7 +15,7 @@ import (
 
 	"github.com/dagger/dagger/core"
 	"github.com/dagger/dagger/core/dagaddress"
-	"github.com/dagger/dagger/core/schema/internal/legacyref"
+	"github.com/dagger/dagger/core/internal/legacyref"
 	"github.com/dagger/dagger/core/workspace"
 	"github.com/dagger/dagger/dagql"
 	"github.com/dagger/dagger/engine"
@@ -49,14 +49,11 @@ func resolveModuleRef(ctx context.Context, address *core.Address, typeName strin
 		return true, err
 	}
 	ctx = core.WorkspaceToContext(ctx, ws)
-	lookup := func(ref *dagaddress.Address, include []string) (*core.Artifact, error) {
-		return resolveWorkspaceArtifactIn(ctx, ws, ref, addr, include)
-	}
-	var artifact *core.Artifact
-	if parsed.Matrix == "" {
-		artifact, err = legacyref.Resolve(parsed, lookup)
-	} else {
-		artifact, err = lookup(parsed, nil)
+	old := legacyref.From(addr, parsed)
+	include := old.Include()
+	artifact, schema, err := resolveWorkspaceArtifactIn(ctx, ws, parsed, addr, include)
+	if include != nil && errors.Is(err, core.ErrNoArtifactMatch) {
+		artifact, schema, err = resolveWorkspaceArtifactIn(ctx, ws, parsed, addr, nil)
 	}
 	if err != nil {
 		return true, err
@@ -82,8 +79,13 @@ func resolveModuleRef(ctx context.Context, address *core.Address, typeName strin
 	if err := artifact.Evaluate(ctx, dest); err != nil {
 		return true, fmt.Errorf("resolve %q: %w", addr, err)
 	}
-	if parsed.Matrix == "" {
-		legacyref.Warn(ctx, address, parsed, artifact, lookup, readConfigBytes)
+	if old != nil {
+		old.Warn(ctx, ws.Self().Address, func(path []string) string {
+			data, _ := readConfigBytes(ctx, ws.Self())
+			return old.Location(ws.Self().ConfigFile, data, path)
+		}, func() string {
+			return old.Message(normalized, schema.AllPaths, schema.CompleteSchema, typeName)
+		})
 	}
 	return true, nil
 }
@@ -106,20 +108,20 @@ func hasModuleRefScope(address *core.Address) bool {
 	return address.BoundWorkspace.Self() != nil || dagaddress.IsAddress(address.Value)
 }
 
-func resolveWorkspaceArtifactIn(ctx context.Context, ws dagql.ObjectResult[*core.Workspace], parsed *dagaddress.Address, uri string, include []string) (*core.Artifact, error) {
+func resolveWorkspaceArtifactIn(ctx context.Context, ws dagql.ObjectResult[*core.Workspace], parsed *dagaddress.Address, uri string, include []string) (*core.Artifact, *core.Artifacts, error) {
 	// Share discovery across calls that resolve an address in this session.
 	artifacts, err := (&workspaceSchema{}).sessionArtifacts(ctx, ws, include)
 	if err != nil {
-		return nil, fmt.Errorf("resolve %q: %w", uri, err)
+		return nil, nil, fmt.Errorf("resolve %q: %w", uri, err)
 	}
 	if err := checkArtifactAddressWorkspace(artifacts.Entries, parsed, uri); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	artifact, err := artifacts.ResolveURI(ctx, parsed)
 	if err != nil {
-		return nil, fmt.Errorf("resolve %q: %w", uri, err)
+		return nil, nil, fmt.Errorf("resolve %q: %w", uri, err)
 	}
-	return artifact, nil
+	return artifact, artifacts, nil
 }
 
 // resolveLegacyModuleRef retains the current-client lookup and single-field
@@ -321,7 +323,7 @@ func moduleRefHint(address *core.Address) string {
 	if address.BoundWorkspace.Self() == nil {
 		return fmt.Sprintf("no installed module matches %q; check the [modules.X] keys in dagger.toml", module)
 	}
-	return "to use another module's output, run 'dagger list -f link' and copy its DAG link"
+	return "to use another module's output, run 'dagger list -a -f link' and copy its DAG link"
 }
 
 type addressSchema struct{}

@@ -306,8 +306,10 @@ func normalizeMainFunctionRef(ctx context.Context, dag *dagger.Client, setting w
 	}
 	if containsFieldName(functions.CurrentWorkspace.Module.Functions, value) {
 		// Only the engine knows the installed type and field names.
-		return core.NewQuery(dag).CurrentWorkspace().Artifacts().
-			FilterPathPattern(main + "/" + value).One().URI(ctx)
+		path := main + "/" + value
+		return core.NewQuery(dag).CurrentWorkspace().
+			Artifacts(core.WorkspaceArtifactsOpts{Include: []string{path}}).
+			FilterPathPattern(path).One().URI(ctx)
 	}
 	return value, nil
 }

@@ -9,9 +9,10 @@ var linksHelpCmd = &cobra.Command{
 An absolute link specifies a workspace and revision.
 
 SETTINGS
-  Use dagger list -f link to find a link to one artifact, such as
+  Use dagger list -a -f link to find a link to one artifact, such as
   'dag://#Provider.image'. Older path links still work. Update shared
-  settings after all readers use beta.33 or later.
+  settings after all readers use beta.33 or later. For a pinned link,
+  use --absolute and keep the original workspace and revision.
 
 FILTERS
   dag://go/test                              Relative path

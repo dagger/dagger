@@ -462,9 +462,8 @@ settings.app = "dag://hello-with-services/web"
 		require.NoError(t, err)
 		require.Regexp(t, `ServiceRefConsumer\.checkService .*OK`, out)
 
-		// Filtered: only the named module loads up front; the referenced
-		// module (hello-with-services) must be loaded when the wiring
-		// resolves (see resolveWorkspaceArtifact in core/schema/address.go).
+		// The filter loads only the consumer. Resolving the service must
+		// also load its provider (hello-with-services).
 		out, err = ctr.
 			With(daggerExec("check", "service-ref-consumer:check-service")).
 			CombinedOutput(ctx)
@@ -580,7 +579,7 @@ settings.app = "secret:foo"
 `).
 			With(daggerExec("call", "service-ref-consumer", "has-service")).
 			Sync(ctx)
-		requireErrOut(t, err, "run 'dagger list -f link'")
+		requireErrOut(t, err, "run 'dagger list -a -f link'")
 	})
 
 	t.Run("old module reference form gives hint", func(ctx context.Context, t *testctx.T) {
@@ -595,7 +594,7 @@ settings.app = "docusarus:serve"
 `).
 			With(daggerExec("call", "service-ref-consumer", "has-service")).
 			Sync(ctx)
-		requireErrOut(t, err, "run 'dagger list -f link'")
+		requireErrOut(t, err, "run 'dagger list -a -f link'")
 	})
 
 	t.Run("rejects two-module reference cycle", func(ctx context.Context, t *testctx.T) {

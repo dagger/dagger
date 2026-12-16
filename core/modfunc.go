@@ -22,6 +22,7 @@ import (
 	"golang.org/x/sync/errgroup"
 
 	"github.com/dagger/dagger/analytics"
+	"github.com/dagger/dagger/core/internal/legacyref"
 	"github.com/dagger/dagger/core/workspace"
 	"github.com/dagger/dagger/dagql"
 	"github.com/dagger/dagger/dagql/call"
@@ -439,15 +440,6 @@ type UserDefault struct {
 	settingPath []string
 }
 
-type addressSettingKey struct{}
-
-// AddressSettingPath identifies the workspace setting being decoded, if any.
-// The source is diagnostic information and does not affect the address's ID.
-func AddressSettingPath(ctx context.Context) []string {
-	path, _ := ctx.Value(addressSettingKey{}).([]string)
-	return path
-}
-
 func (ud *UserDefault) DisplayInput() string {
 	if ud.IsPlaintextSecret() {
 		return "*****"
@@ -527,7 +519,7 @@ func (ud *UserDefault) Value(ctx context.Context) (any, error) {
 		return nil, fmt.Errorf("get main client schema: %w", err)
 	}
 
-	mainCtx = context.WithValue(mainCtx, addressSettingKey{}, ud.settingPath)
+	mainCtx = legacyref.WithSetting(mainCtx, ud.settingPath)
 	resolveOne := func(userInput, typename string) (any, error) {
 		addr, err := resolveUserAddress(mainCtx, srv, userInput)
 		if err != nil {
@@ -544,6 +536,10 @@ func (ud *UserDefault) Value(ctx context.Context) (any, error) {
 			},
 		); err != nil {
 			return nil, ud.errorf(err, "resolve object (%q)", typename)
+		}
+
+		if ws := addr.Self().BoundWorkspace.Self(); ws != nil && len(ud.settingPath) > 0 && result.HitCache() {
+			legacyref.WarnCachedSetting(mainCtx, userInput, ws.Address)
 		}
 
 		id, err := result.Select(mainCtx, srv, dagql.Selector{
