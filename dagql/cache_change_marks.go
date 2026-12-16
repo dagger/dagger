@@ -457,7 +457,8 @@ func (c *Cache) handBackLocked(total, part *RemoteChange) {
 			}
 			held = append(held, h)
 		}
-		total.Holdings = append(held, older...)
+		held = append(held, older...)
+		total.Holdings = held
 	}
 	if c.changeHook != nil && (part.At != 0 || part.Saved || len(part.UnheldCandidates) > 0 || len(part.UnnamedBlobs) > 0 || len(part.UnnamedPacks) > 0) {
 		c.changeHook(*part)
