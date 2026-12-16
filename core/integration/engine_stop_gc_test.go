@@ -102,7 +102,7 @@ func (CachePersistenceSuite) TestStopDuringSlowGC(ctx context.Context, t *testct
 			WithMountedCache("/var/lib/dagger", core.NewQuery(c).CacheVolume(stateKey)).
 			WithEnvVariable("CACHEBUST", rand.Text()).
 			WithExec([]string{"sh", "-c",
-				`grep -E 'graceful stop (phase done|done)|graceful stop phase is slow|failed to persist|dagql cache close|clean shutdown|wiping and cold-starting|local cache state invalid|gc abandoned|disk gc error' ` + logPath +
+				`grep -E 'graceful stop (phase done|done)|graceful stop phase is slow|failed to persist|dagql cache close|clean shutdown|wiping and cold-starting|local cache state invalid|gc abandoned|disk gc error|stopping server|http server did not drain' ` + logPath +
 					` | cut -c1-220; : > ` + logPath}).
 			Stdout(ctx)
 		require.NoError(t, err)
@@ -126,28 +126,54 @@ func (CachePersistenceSuite) TestStopDuringSlowGC(ctx context.Context, t *testct
 		assert.NotContains(t, log, "local cache state invalid", "the start reset the cache")
 	}
 
-	// awaitWalk waits until the engine is sizing a snapshot's directory.
-	awaitWalk := func(ctx context.Context, t *testctx.T, c *dagger.Client, e engine) {
+	// passOf names what started the garbage collection pass whose goroutine
+	// is g, from the engine's functions in its stack. It's empty for a
+	// goroutine that runs no pass.
+	passOf := func(g string) string {
+		switch {
+		case !strings.Contains(g, "(*Server).gcLocked("):
+			return ""
+		case strings.Contains(g, "(*Server).gcAfterSessionCompletion("):
+			return "a session's end"
+		case strings.Contains(g, "(*Server).gcIfLocalCachePressure("):
+			return "the pressure monitor"
+		case strings.Contains(g, "(*Server).gc("):
+			return "the engine's start"
+		}
+		return "something else"
+	}
+
+	// awaitWalk waits until the engine is sizing a snapshot's directory, and
+	// requires that the pass doing so was started by startedBy: two passes can
+	// walk the same volume, and the engine runs one at a time.
+	awaitWalk := func(ctx context.Context, t *testctx.T, c *dagger.Client, e engine, startedBy string) {
 		t.Helper()
 		reader := core.NewQuery(c).Container().From(alpineImage).WithServiceBinding("stop-engine", e.upstream)
+		var dump string
 		for range 30 {
-			dump, err := reader.
+			var err error
+			dump, err = reader.
 				WithEnvVariable("CACHEBUST", rand.Text()).
 				WithExec([]string{"wget", "-qO-", "http://stop-engine:6060/debug/pprof/goroutine?debug=2"}).
 				Stdout(ctx)
 			require.NoError(t, err)
 			if strings.Contains(dump, "(*usageWalker).dir") {
 				for _, g := range strings.Split(dump, "\n\n") {
-					if strings.Contains(g, "(*usageWalker).dir") {
-						t.Logf("the walk:\n%s", g)
-						break
+					if pass := passOf(g); pass != "" {
+						t.Logf("the pass that %s started is walking:\n%s", pass, g)
+						require.Equal(t, startedBy, pass, "the walk belongs to another pass")
+						return
 					}
 				}
-				return
 			}
 			time.Sleep(time.Second)
 		}
-		t.Fatal("the engine never walked a snapshot")
+		for _, g := range strings.Split(dump, "\n\n") {
+			if strings.Contains(g, "(*Server).gc") {
+				t.Logf("a goroutine of a pass in the last dump:\n%s", g)
+			}
+		}
+		t.Fatal("the engine never walked a snapshot in a pass")
 	}
 
 	cached := func(ctx context.Context, t *testctx.T, client *dagger.Client) string {
@@ -177,7 +203,7 @@ func (CachePersistenceSuite) TestStopDuringSlowGC(ctx context.Context, t *testct
 		before := cached(ctx, t, a.client)
 		fillVolume(ctx, t, a.client)
 		require.NoError(t, a.client.Close())
-		awaitWalk(ctx, t, c, a)
+		awaitWalk(ctx, t, c, a, "a session's end")
 		took, log := stop(ctx, t, c, stateKey, a)
 		requireClosedCleanly(t, took, log)
 
@@ -219,11 +245,13 @@ func (CachePersistenceSuite) TestStopDuringSlowGC(ctx context.Context, t *testct
 		require.NoError(t, a.client.Close())
 		_, _ = stop(ctx, t, c, stateKey, a)
 
-		// nothing writes the volume on b: only its first pass walks it
+		// Nothing writes the volume on b, so the pass that b starts for itself
+		// walks it. The session of b ends first, which starts a second pass,
+		// and awaitWalk checks that the walk is the first one's.
 		b := start(ctx, t, c, stateKey, true)
 		require.Equal(t, before, cached(ctx, t, b.client), "the first restart didn't read the cache")
 		require.NoError(t, b.client.Close())
-		awaitWalk(ctx, t, c, b)
+		awaitWalk(ctx, t, c, b, "the engine's start")
 		took, log := stop(ctx, t, c, stateKey, b)
 		requireStartedFromTheCache(t, log)
 		requireClosedCleanly(t, took, log)
