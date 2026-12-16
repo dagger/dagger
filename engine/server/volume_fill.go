@@ -135,7 +135,7 @@ func (f *volumeFiller) run(reservation *cachevolumedir.Fill, ident cachevolumedi
 	// The copies the fill reads: the first, and the others that can be.
 	var used []protocol.VolumeCopy
 	err := reservation.Run(f.ctx, func(ctx context.Context, fsDir string) ([]byte, error) {
-		fetcher := copyFetcher{addresses: map[digest.Digest]dagql.BlobAddress{}, get: get, downloaded: &f.downloaded}
+		fetcher := copyFetcher{addresses: map[digest.Digest]dagql.BlobAddress{}, get: get, downloaded: &f.downloaded, fill: reservation}
 		var lists [][]volumecopy.Object
 		for i, c := range copies {
 			objects := make([]volumecopy.Object, len(c.Objects))
@@ -220,7 +220,8 @@ func (f *volumeFiller) stop(ctx context.Context) error {
 		f.final = &c
 		f.mu.Unlock()
 		slog.Info("cache volume copies at the engine's stop",
-			"offered", c.Offered, "unmounted", c.Unmounted, "started", c.Started, "downloadedBytes", c.DownloadedBytes)
+			"offered", c.Offered, "unmounted", c.Unmounted, "started", c.Started,
+			"downloadedBytes", c.DownloadedBytes, "unmountedBytes", c.UnmountedBytes)
 	})
 	return err
 }
@@ -229,9 +230,10 @@ func (f *volumeFiller) stop(ctx context.Context) error {
 // stop, what the stop line said: the stop line and the engine.stop event say
 // it. Offered counts the volumes the service sent copies of, each once.
 // Started counts the fills begun, those of volumes that were there already
-// excluded. Unmounted counts the volumes filled that no step has mounted since
-// (Store.UnmountedFills): a fill that failed leaves no volume to count.
-// DownloadedBytes counts the bytes the fills read, as each read ends.
+// excluded. Unmounted counts the fills that no step has mounted the volume of
+// since, and UnmountedBytes the bytes they read (Store.UnmountedFills): a fill
+// that failed leaves no volume to count. DownloadedBytes counts the bytes all
+// the fills read, those that failed included, as each read ends.
 func (f *volumeFiller) counts() telemetryattrs.EngineVolumeFills {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -243,10 +245,12 @@ func (f *volumeFiller) counts() telemetryattrs.EngineVolumeFills {
 
 // countsLocked is the counts so far, f.mu held.
 func (f *volumeFiller) countsLocked() telemetryattrs.EngineVolumeFills {
+	unmounted := f.store.UnmountedFills()
 	return telemetryattrs.EngineVolumeFills{
 		Offered:         len(f.offered),
 		Started:         f.started,
-		Unmounted:       f.store.UnmountedFills(),
+		Unmounted:       unmounted.Fills,
+		UnmountedBytes:  unmounted.DownloadedBytes,
 		DownloadedBytes: f.downloaded.Load(),
 	}
 }
@@ -271,8 +275,10 @@ func (f *volumeFiller) wait(ctx context.Context) error {
 type copyFetcher struct {
 	addresses map[digest.Digest]dagql.BlobAddress
 	get       remotecache.VolumeGetter
-	// downloaded counts the bytes of the reads that ended without an error.
+	// downloaded counts the bytes of the reads that ended without an error, for
+	// all the fills, and fill for the fill of this copy.
 	downloaded *atomic.Int64
+	fill       *cachevolumedir.Fill
 }
 
 func (f copyFetcher) Fetch(ctx context.Context, obj volumecopy.Object, off int64, p []byte) error {
@@ -284,5 +290,6 @@ func (f copyFetcher) Fetch(ctx context.Context, obj volumecopy.Object, off int64
 		return err
 	}
 	f.downloaded.Add(int64(len(p)))
+	f.fill.AddDownloaded(int64(len(p)))
 	return nil
 }

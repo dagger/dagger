@@ -1373,11 +1373,15 @@ type EngineVolumeFills struct {
 	// Started counts the fills begun. A volume that was on the engine already,
 	// or was being created, starts none.
 	Started int `json:"started"`
-	// Unmounted counts the volumes the engine filled that no step mounted
-	// before it stopped. A fill that failed or was cancelled leaves no volume,
-	// and is not counted, and nor is a volume that garbage collection removed
-	// before a step mounted it.
+	// Unmounted counts the fills that no step mounted the volume of before the
+	// engine stopped, among them those whose volume garbage collection removed
+	// before a step mounted it. A fill that failed or was cancelled leaves no
+	// volume, and is not counted.
 	Unmounted int `json:"unmounted"`
+	// UnmountedBytes is the bytes the fills counted in Unmounted downloaded,
+	// which were downloaded for nothing. The bytes of a fill that failed or was
+	// cancelled are in DownloadedBytes only.
+	UnmountedBytes int64 `json:"unmountedBytes"`
 	// DownloadedBytes is the bytes the fills read from the service's store,
 	// counted as each read ends, those of a fill that failed or was cancelled
 	// included.

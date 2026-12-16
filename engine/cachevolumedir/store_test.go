@@ -430,41 +430,79 @@ func TestAcquireWaitsForAFillAndLeavingEndsOnlyItsWait(t *testing.T) {
 	require.FileExists(t, filepath.Join(r.pin.Path(), "file"))
 }
 
-// UnmountedFills is what is left of the store's record of its fills: a volume
-// that a pin was taken on, a fill that failed, and a volume that a collection
-// removed are not in it.
+// UnmountedFills counts the fills that no pin was taken on, and the bytes they
+// downloaded: a volume that a pin was taken on and a fill that failed are not in
+// it, and a volume that a collection removed first is.
 func TestUnmountedFillsCountsTheFillsNoStepHasMounted(t *testing.T) {
 	s := openStore(t, t.TempDir(), nil)
 	require.Zero(t, s.UnmountedFills())
-	fillVolume := func(ident Identity) {
+	fillVolume := func(ident Identity, downloaded int64) {
 		t.Helper()
 		fill, ok := s.ReserveFill(ident, "run 1")
 		require.True(t, ok)
+		fill.AddDownloaded(downloaded)
 		require.NoError(t, fill.Run(t.Context(), fillFiles(t, "s")))
 	}
+	// The fills differ in size, so that the totals say which of them they
+	// count.
 	mounted, unmounted := Identity{Key: "mounted"}, Identity{Key: "unmounted"}
-	fillVolume(mounted)
-	fillVolume(unmounted)
-	require.Equal(t, 2, s.UnmountedFills())
+	fillVolume(mounted, 1000)
+	fillVolume(unmounted, 20)
+	require.Equal(t, FillTotals{Fills: 2, DownloadedBytes: 1020}, s.UnmountedFills())
 
 	failed, ok := s.ReserveFill(Identity{Key: "failed"}, "run 1")
 	require.True(t, ok)
+	failed.AddDownloaded(7)
 	require.Error(t, failed.Run(t.Context(), func(context.Context, string) ([]byte, error) { return nil, errors.New("boom") }))
-	require.Equal(t, 2, s.UnmountedFills(), "a fill that failed leaves no volume")
+	require.Equal(t, FillTotals{Fills: 2, DownloadedBytes: 1020}, s.UnmountedFills(), "a fill that failed leaves no volume")
 
 	pin, err := s.Acquire(t.Context(), mounted, true, emptyPopulate)
 	require.NoError(t, err)
-	require.Equal(t, 1, s.UnmountedFills(), "the first pin takes the volume's record")
+	require.Equal(t, FillTotals{Fills: 1, DownloadedBytes: 20}, s.UnmountedFills(), "the first pin takes the volume's fill out of the totals")
 	pin.Release()
 	pin, err = s.Acquire(t.Context(), mounted, true, emptyPopulate)
 	require.NoError(t, err)
 	pin.Release()
-	require.Equal(t, 1, s.UnmountedFills())
+	require.Equal(t, FillTotals{Fills: 1, DownloadedBytes: 20}, s.UnmountedFills())
 
+	// A collection removes both volumes. The mounted one's download was of use
+	// and the other's was not, so that one stays in the totals.
 	_, err = s.Collect(t.Context(), Policy{All: true})
 	require.NoError(t, err)
 	require.NoError(t, s.WaitRemovals(t.Context()))
-	require.Zero(t, s.UnmountedFills(), "a collection takes the record of the volume it removes")
+	require.Equal(t, FillTotals{Fills: 1, DownloadedBytes: 20}, s.UnmountedFills(), "a collection leaves an unused fill in the totals")
+
+	// Filled again after the collection, and mounted: the new fill is of use,
+	// and the first one is still counted as it was.
+	fillVolume(unmounted, 3)
+	require.Equal(t, FillTotals{Fills: 2, DownloadedBytes: 23}, s.UnmountedFills())
+	pin, err = s.Acquire(t.Context(), unmounted, true, emptyPopulate)
+	require.NoError(t, err)
+	pin.Release()
+	require.Equal(t, FillTotals{Fills: 1, DownloadedBytes: 20}, s.UnmountedFills())
+}
+
+// The totals are read without the store's mutex: a fill that publishes its
+// volume holds it across the move, and a reader that waited would hold the
+// engine's stop past its deadline.
+func TestUnmountedFillsDoesNotWaitForTheStore(t *testing.T) {
+	s := openStore(t, t.TempDir(), nil)
+	fill, ok := s.ReserveFill(Identity{Key: "k"}, "run 1")
+	require.True(t, ok)
+	fill.AddDownloaded(5)
+	require.NoError(t, fill.Run(t.Context(), fillFiles(t, "s")))
+
+	s.mu.Lock()
+	done := make(chan FillTotals, 1)
+	go func() { done <- s.UnmountedFills() }()
+	select {
+	case n := <-done:
+		s.mu.Unlock()
+		require.Equal(t, FillTotals{Fills: 1, DownloadedBytes: 5}, n)
+	case <-time.After(10 * time.Second):
+		s.mu.Unlock()
+		t.Fatal("UnmountedFills waited for the store's mutex")
+	}
 }
 
 func TestFailedFillLeavesNoVolume(t *testing.T) {

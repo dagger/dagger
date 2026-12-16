@@ -149,9 +149,15 @@ type Store struct {
 	// while pinned and never pinned while half-moved.
 	mu   sync.Mutex
 	pins map[string]*pinState
-	// filled says, for a volume this process filled that no pin has been
-	// taken on since, what it was filled from (Fill).
-	filled map[string]string
+	// filled has a record, for a volume this process filled that no pin has
+	// been taken on since, of what it was filled from and what the fill
+	// downloaded (Fill). A collection that removes the volume removes it.
+	filled map[string]filledVolume
+	// unmounted is what UnmountedFills reads, without s.mu, so that a reader
+	// never waits for a move: a snapshot that is replaced, never changed, with
+	// s.mu held, when a fill publishes its volume and when the first pin takes
+	// its record. A collection does not change it.
+	unmounted atomic.Pointer[FillTotals]
 	// used are the volumes each session mounted writable (NoteUse), by session
 	// ID and volume ID, and service the volumes a service mounted writable on
 	// this engine, which stay marked until it exits.
@@ -231,7 +237,7 @@ func Open(dir string, opts Options) (*Store, error) {
 		opts:       opts,
 		lock:       lock,
 		pins:       map[string]*pinState{},
-		filled:     map[string]string{},
+		filled:     map[string]filledVolume{},
 		used:       map[string]map[string]Identity{},
 		service:    map[string]struct{}{},
 		removeAll:  opts.RemoveAll,
@@ -434,8 +440,13 @@ func (s *Store) Acquire(ctx context.Context, ident Identity, writable bool, popu
 	var filled bool
 	if first {
 		st.acquired = true
-		filledFrom, filled = s.filled[id]
+		var record filledVolume
+		record, filled = s.filled[id]
+		filledFrom = record.from
 		delete(s.filled, id)
+		if filled {
+			s.addUnmountedLocked(-1, -record.downloaded)
+		}
 	}
 	st.count++
 	if writable {
