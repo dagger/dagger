@@ -254,11 +254,19 @@ func (socket *Socket) PortForward(ctx context.Context) (PortForward, error) {
 }
 
 func (socket *Socket) ForwardAgentClient(ctx context.Context) (sshforward.SSH_ForwardAgentClient, error) {
+	return socket.openHostStream(ctx, func(ctx context.Context, client sshforward.SSHClient) (sshforward.SSH_ForwardAgentClient, error) {
+		return client.ForwardAgent(ctx)
+	})
+}
+
+type openHostStreamFunc func(context.Context, sshforward.SSHClient) (sshforward.SSH_ForwardAgentClient, error)
+
+func (socket *Socket) openHostStream(ctx context.Context, open openHostStreamFunc) (sshforward.SSH_ForwardAgentClient, error) {
 	if socket == nil {
 		return nil, errors.New("socket is nil")
 	}
 	if socket.Handle == "" {
-		return socket.forwardAgentClient(ctx)
+		return socket.forwardAgentClient(ctx, open)
 	}
 
 	clientMetadata, err := engine.ClientMetadataFromContext(ctx)
@@ -286,7 +294,7 @@ func (socket *Socket) ForwardAgentClient(ctx context.Context) (sshforward.SSH_Fo
 		if !ok {
 			return nil, fmt.Errorf("resolve session socket %q: bound value for client %q is %T", socket.Handle, candidate.ClientID, candidate.Value)
 		}
-		stream, retry, err := resolved.forwardAgentClientFromSessionResourceCandidate(ctx)
+		stream, retry, err := resolved.forwardAgentClientFromSessionResourceCandidate(ctx, open)
 		if err == nil {
 			return stream, nil
 		}
@@ -302,7 +310,7 @@ func (socket *Socket) ForwardAgentClient(ctx context.Context) (sshforward.SSH_Fo
 	return nil, fmt.Errorf("resolve session socket %q: no available client binding", socket.Handle)
 }
 
-func (socket *Socket) forwardAgentClient(ctx context.Context) (sshforward.SSH_ForwardAgentClient, error) {
+func (socket *Socket) forwardAgentClient(ctx context.Context, open openHostStreamFunc) (sshforward.SSH_ForwardAgentClient, error) {
 	if socket == nil {
 		return nil, errors.New("socket is nil")
 	}
@@ -323,14 +331,14 @@ func (socket *Socket) forwardAgentClient(ctx context.Context) (sshforward.SSH_Fo
 	outgoingMD, _ := metadata.FromOutgoingContext(ctx)
 	outgoingMD = outgoingMD.Copy()
 	outgoingMD.Set(engine.SocketURLEncodedKey, socket.URLVal)
-	stream, err := sshforward.NewSSHClient(conn).ForwardAgent(metadata.NewOutgoingContext(ctx, outgoingMD))
+	stream, err := open(metadata.NewOutgoingContext(ctx, outgoingMD), sshforward.NewSSHClient(conn))
 	if err != nil {
 		return nil, err
 	}
 	return stream, nil
 }
 
-func (socket *Socket) forwardAgentClientFromSessionResourceCandidate(ctx context.Context) (sshforward.SSH_ForwardAgentClient, bool, error) {
+func (socket *Socket) forwardAgentClientFromSessionResourceCandidate(ctx context.Context, open openHostStreamFunc) (sshforward.SSH_ForwardAgentClient, bool, error) {
 	if socket == nil {
 		return nil, false, errors.New("socket is nil")
 	}
@@ -356,7 +364,7 @@ func (socket *Socket) forwardAgentClientFromSessionResourceCandidate(ctx context
 	outgoingMD, _ := metadata.FromOutgoingContext(ctx)
 	outgoingMD = outgoingMD.Copy()
 	outgoingMD.Set(engine.SocketURLEncodedKey, socket.URLVal)
-	stream, err := sshforward.NewSSHClient(conn).ForwardAgent(metadata.NewOutgoingContext(ctx, outgoingMD))
+	stream, err := open(metadata.NewOutgoingContext(ctx, outgoingMD), sshforward.NewSSHClient(conn))
 	if err != nil {
 		_, active, lookupErr := query.SpecificClientAttachableConn(ctx, socket.SourceClientID, SpecificClientAttachableConnOpts{
 			IfAvailable: true,

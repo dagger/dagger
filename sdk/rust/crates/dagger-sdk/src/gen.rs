@@ -3468,8 +3468,6 @@ pub struct ContainerAsStdioServerOpts<'a> {
     /// Replace "${VAR}" or "$VAR" in the args according to the current environment variables defined in the container (e.g. "/$VAR/foo").
     #[builder(setter(into, strip_option), default)]
     pub expand: Option<bool>,
-    #[builder(setter(into, strip_option), default)]
-    pub experimental_privileged_nesting: Option<bool>,
     /// Execute the command with all root capabilities. This is similar to running a command with "sudo" or executing "docker run" with the "--privileged" flag. Containerization does not provide any security guarantees when using this option. It should only be used when absolutely necessary and only with trusted commands.
     #[builder(setter(into, strip_option), default)]
     pub insecure_root_capabilities: Option<bool>,
@@ -6310,12 +6308,6 @@ impl Container {
         }
         if let Some(disable_dagger_in_dagger) = opts.disable_dagger_in_dagger {
             query = query.arg("disableDaggerInDagger", disable_dagger_in_dagger);
-        }
-        if let Some(experimental_privileged_nesting) = opts.experimental_privileged_nesting {
-            query = query.arg(
-                "experimentalPrivilegedNesting",
-                experimental_privileged_nesting,
-            );
         }
         if let Some(dagger_in_dagger_new_session) = opts.dagger_in_dagger_new_session {
             query = query.arg("daggerInDaggerNewSession", dagger_in_dagger_new_session);

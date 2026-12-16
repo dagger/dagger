@@ -10,6 +10,7 @@ import (
 
 	engineclient "github.com/dagger/dagger/engine/client"
 	"github.com/dagger/dagger/engine/distconsts"
+	"github.com/dagger/dagger/internal/buildkit/session/sshforward"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
 )
@@ -91,6 +92,62 @@ func TestSocketUnixDialCancellation(t *testing.T) {
 			default:
 				t.Fatal("helper still running")
 			}
+		})
+	}
+}
+
+// A legacy client only implements ForwardAgent. It can wait for the first
+// request or send a greeting immediately. Neither is a dial acknowledgement.
+type legacySocketProvider struct {
+	sshforward.UnimplementedSSHServer
+	serverFirst bool
+}
+
+func (p *legacySocketProvider) ForwardAgent(stream sshforward.SSH_ForwardAgentServer) error {
+	if p.serverFirst {
+		return stream.Send(&sshforward.BytesMessage{Data: []byte("hello")})
+	}
+	msg, err := stream.Recv()
+	if err != nil {
+		return err
+	}
+	return stream.Send(msg)
+}
+
+func TestSocketConnectLegacyClient(t *testing.T) {
+	for _, tc := range []struct {
+		name               string
+		serverFirst, proxy bool
+	}{
+		{"client first", false, false},
+		{"server first", true, false},
+		{"proxy, client first", false, true},
+		{"proxy, server first", true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			source := newTestAttachableConn(t, func(server *grpc.Server) {
+				sshforward.RegisterSSHServer(server, &legacySocketProvider{serverFirst: tc.serverFirst})
+			})
+			if tc.proxy {
+				proxy := engineclient.NewSocketSessionProxy(sshforward.NewSSHClient(source))
+				source = newTestAttachableConn(t, proxy.Register)
+			}
+			ctx, _ := newSessionResourceFallbackTestContext(t, map[string]*grpc.ClientConn{"source": source})
+			ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+			defer cancel()
+
+			socket := &Socket{URLVal: "tcp://localhost:5432", SourceClientID: "source"}
+			conn, err := socket.Connect(ctx)
+			require.NoError(t, err)
+			defer conn.Close()
+			if !tc.serverFirst {
+				_, err = io.WriteString(conn, "hello")
+				require.NoError(t, err)
+			}
+			got := make([]byte, 5)
+			_, err = io.ReadFull(conn, got)
+			require.NoError(t, err)
+			require.Equal(t, "hello", string(got))
 		})
 	}
 }
