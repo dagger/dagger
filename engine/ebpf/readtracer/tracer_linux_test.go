@@ -96,6 +96,7 @@ func TestReadTracer(t *testing.T) {
 		require.NoError(t, os.Rename(filepath.Join(root, "made"), filepath.Join(root, "moved")))
 		_, err = o.Stop(ctx)
 		require.ErrorIs(t, err, observer.ErrIncomplete)
+		require.ErrorContains(t, err, "; kernel ", "the error names the kernel")
 	})
 
 	t.Run("more paths than are recorded", func(t *testing.T) {
@@ -108,6 +109,7 @@ func TestReadTracer(t *testing.T) {
 		}
 		_, err = o.Stop(ctx)
 		require.ErrorIs(t, err, observer.ErrIncomplete)
+		require.ErrorContains(t, err, "; kernel ", "the error names the kernel")
 	})
 
 	t.Run("not an overlay", func(t *testing.T) {
@@ -133,6 +135,30 @@ func TestNotDrained(t *testing.T) {
 	require.ErrorIs(t, err, observer.ErrIncomplete)
 	require.ErrorContains(t, err, "events of /m didn't drain")
 	require.ErrorContains(t, err, "programs skipped events of the machine meanwhile: a 2, c 1")
+}
+
+func TestIncompleteNamesTheKernel(t *testing.T) {
+	require.Equal(t, "kernel 6.12.121, preemption PREEMPT_DYNAMIC (the mode is set at boot) (from uname -v), preempt=full on its command line",
+		describeKernel("6.12.121", "PREEMPT_DYNAMIC (the mode is set at boot)", "uname -v", "full"))
+	kernel := describeKernel("6.12.121", "full", "/sys/kernel/debug/sched/preempt", "")
+	require.Equal(t, "kernel 6.12.121, preemption full (from /sys/kernel/debug/sched/preempt)", kernel)
+
+	// The kernel is described when the error is made, so a mode that changed
+	// meanwhile is the mode the error names.
+	described := kernel
+	describe := func() string { return described }
+	err := withKernel(notDrained("/m", "a 2"), describe)
+	require.ErrorIs(t, err, observer.ErrIncomplete)
+	require.Equal(t, "observation may have missed reads: events of /m didn't drain, and programs skipped events of the machine meanwhile: a 2; "+kernel, err.Error())
+	described = "kernel 6.12.121, preemption none (from /sys/kernel/debug/sched/preempt)"
+	err = withKernel(notDrained("/m", ""), describe)
+	require.Equal(t, "observation may have missed reads: events of /m didn't drain; "+described, err.Error())
+
+	// An error that isn't about missed reads is not about the kernel, and the
+	// kernel is not read for it.
+	asked := false
+	require.Equal(t, context.Canceled, withKernel(context.Canceled, func() string { asked = true; return kernel }))
+	require.False(t, asked)
 }
 
 func TestPreemption(t *testing.T) {
