@@ -3,6 +3,7 @@ package dagql
 import (
 	"context"
 	"fmt"
+	"runtime"
 	"slices"
 	"sync"
 	"testing"
@@ -43,15 +44,24 @@ var (
 // a replaced value's dropped dependency,
 // a whole engine cache released, collections, refused operations, and the
 // reads between them.
+//
+// What it returns is text, and a change's text prints each interned string it
+// holds (a unique.Handle) as the address of the string. A string keeps its
+// address only while some handle to it lives, so the script keeps every value
+// it printed until the test ends: a later script that prints the same string
+// then prints the same address, even if a collection ran between the two.
 func remoteWritesScript(t *testing.T, ctx context.Context, ops remoteWriteOps) []string {
 	t.Helper()
 	var out []string
+	var printed []any
+	t.Cleanup(func() { runtime.KeepAlive(printed) })
 	note := func(name string, v ...any) {
 		for i, x := range v {
 			if change, ok := x.(RemoteChange); ok {
 				v[i] = unorderedChange(change)
 			}
 		}
+		printed = append(printed, v...)
 		out = append(out, fmt.Sprintf("%s: %+v", name, v))
 	}
 	attach := func(key HolderKey, desc RemoteHolding) {
@@ -175,6 +185,13 @@ func remoteWritesScript(t *testing.T, ctx context.Context, ops remoteWriteOps) [
 	return out
 }
 
+// collectInternedStrings runs the collections that drop an interned string no
+// handle holds, as any collection of the process may between two scripts.
+func collectInternedStrings() {
+	runtime.GC()
+	runtime.GC()
+}
+
 // unorderedChange is change with its Candidates sorted: a change lists them
 // in no order of its own, such as a session's holdings, which it releases
 // in its map's order.
@@ -194,6 +211,7 @@ func TestRemoteWritesApplyAsTheCacheDoes(t *testing.T) {
 	_, held := storedPartTestCache(t, WithBlobStore())
 
 	want := remoteWritesScript(t, ctx, each)
+	collectInternedStrings()
 	w := held.HoldRemoteWrites()
 	got := remoteWritesScript(t, ctx, w)
 	require.NoError(t, w.Release(ctx))
@@ -233,6 +251,7 @@ func TestPreparedRemoteWritesApplyAsTheCacheDoes(t *testing.T) {
 	_, held := storedPartTestCache(t, WithBlobStore())
 
 	want := remoteWritesScript(t, ctx, each)
+	collectInternedStrings()
 	w := held.HoldRemoteWrites()
 	got := remoteWritesScript(t, ctx, preparedWrites{w})
 	require.NoError(t, w.Release(ctx))
