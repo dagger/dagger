@@ -182,6 +182,9 @@ type ObservedCollector struct {
 	// readsContext is set when the work read what a module's context holds
 	// through a call of its own (MarkReadsContext).
 	readsContext bool
+	// told is set when the work was told what no record of what it read can
+	// hold, as by a user's answer to a question it asked (MarkWorkTold).
+	told bool
 }
 
 // MarkReadsContext says that the call under ctx reads what a module's context
@@ -213,6 +216,26 @@ func (col *ObservedCollector) ReadsContext() bool {
 	col.mu.Lock()
 	defer col.mu.Unlock()
 	return col.readsContext
+}
+
+// MarkWorkTold says that the work collected under ctx was told something that
+// no read of an observed directory holds, as by the answer to a question it
+// asked the user. What the work did may depend on that, which nothing in its
+// key says, so what it read of its observed directories can't stand for it:
+// HandedObservedReads and CollectObservedReads report unknown for it, and for
+// the work of every call that this one is made under, up to the outermost.
+//
+// A call made with no work collecting does nothing.
+func MarkWorkTold(ctx context.Context) {
+	observedCollectorFrom(ctx).markTold()
+}
+
+// markTold says that the work col collects, and the work of every collector
+// above it, was told what no record holds.
+func (col *ObservedCollector) markTold() {
+	for ; col != nil; col = col.parent {
+		col.collect(func() { col.told = true })
+	}
 }
 
 // foldReadsContext says that the work col collects read what a module's
@@ -400,11 +423,14 @@ type observedWork struct {
 	held []sharedResultID
 	// borrowed are the results that the work only borrowed.
 	borrowed map[sharedResultID]observedBorrowed
+	// told is set if the work was told what no record holds (MarkWorkTold).
+	told bool
 }
 
 func (col *ObservedCollector) collected() (work observedWork) {
 	col.mu.Lock()
 	defer col.mu.Unlock()
+	work.told = col.told
 	for id := range col.handed {
 		work.handed = append(work.handed, id)
 		// A call that answered with the result says how the work got it by
@@ -625,6 +651,7 @@ func ReadAllObserved(ctx context.Context, results ...AnyResult) {
 // was handed or answered with says was read. Those are marked ByID.
 func (c *Cache) HandedObservedReads(ctx context.Context, collector *ObservedCollector, sources []digest.Digest) (_ []ObservedReads, unknown bool, _ error) {
 	work := collector.collected()
+	unknown = work.told
 	ids := slices.Concat(work.handed, work.failed)
 	for _, answer := range work.answers {
 		ids = append(ids, answer.result)
@@ -666,11 +693,13 @@ func (c *Cache) HandedObservedReads(ctx context.Context, collector *ObservedColl
 // those results, and of what they depend on, say. A directory's reads are not
 // complete if any run that observed it didn't see them all, a call that took
 // it has no record, or a call that took it failed. None are, and unknown is
-// set, if one of those results says reads are unknown. If one says its work
-// read what a module's context holds, so did the work of collector
+// set, if one of those results says reads are unknown, or if the work was told
+// what no record holds (MarkWorkTold). If one says its work read what a
+// module's context holds, so did the work of collector
 // (ObservedCollector.ReadsContext).
 func (c *Cache) CollectObservedReads(ctx context.Context, collector *ObservedCollector, sources []digest.Digest) (_ []ObservedReads, unknown bool, _ error) {
 	work := collector.collected()
+	unknown = work.told
 	var found []ObservedReads
 	// ran are the calls that may read, each with its result and the record that
 	// has to name it.

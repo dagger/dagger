@@ -6,13 +6,18 @@ package core
 import (
 	"context"
 	"crypto/rand"
+	"encoding/json"
 	"fmt"
+	"net/http"
 	"strconv"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/dagger/testctx"
 	"github.com/stretchr/testify/require"
 
+	"dagger.io/dagger"
 	sdkcore "dagger.io/dagger/core"
 )
 
@@ -186,6 +191,185 @@ func (ObservedSuite) TestNestedSessionReadsAreRecorded(ctx context.Context, t *t
 	require.Contains(t, first, "one")
 	require.Equal(t, first, run(src.WithNewFile("unread", "two")))
 	require.Contains(t, run(src.WithNewFile("read", "two")), "two")
+}
+
+// askerModule is a Dang module whose function runs an exec over an observed
+// directory.
+const askerModule = `type Asker {
+  ask(source: Directory!, image: String!, script: String!): String! {
+    container.from(address: image).withMountedObservedDirectory(path: "/src", source: source.observed).withExec(args: ["sh", "-c", script], experimentalPrivilegedNesting: true).stdout
+  }
+}
+`
+
+// askingScript reads a file of the observed directory at /src, and prints the
+// answer to a question that a Dagger client in the exec asks the user.
+const askingScript = `set -e
+cat /src/read
+auth=$(printf '%s:' "$DAGGER_SESSION_TOKEN" | base64 | tr -d '\n')
+wget -qO- --header "Authorization: Basic $auth" --header 'Content-Type: application/json' \
+	--post-data '{"query": "{ prompt(message: \"Which one?\") { string } }"}' "http://127.0.0.1:$DAGGER_SESSION_PORT/query"
+`
+
+// A Dagger client in an exec of a module may ask the user a question
+// (Query.prompt), and what the exec then does may depend on the answer. No
+// record holds that, as it holds no read of the mount, so an exec that was
+// answered a question is taken for no other run: another one that differs from
+// it only in a file it didn't read asks again, and gets its own answer.
+func (ObservedSuite) TestExecAnsweredAPromptIsNotReused(ctx context.Context, t *testctx.T) {
+	script := "# " + rand.Text() + "\n" + askingScript
+	// Each run is a session of its own, whose owner answers over its queue.
+	run := func(unread, answer string) (stdout string, asked int) {
+		queue := startQueueSession(ctx, t, t.TempDir())
+		c := connect(ctx, t, dagger.WithConn(queue))
+		query := sdkcore.NewQuery(c)
+		require.NoError(t, query.Directory().
+			WithNewFile("dagger.json", `{"name":"asker","sdk":"dang","engineVersion":"v1.0.0-beta.34"}`).
+			WithNewFile("main.dang", askerModule).
+			AsModule().Serve(ctx))
+		source, err := query.Directory().
+			WithNewFile("read", "one").
+			WithNewFile("unread", unread).
+			ID(ctx)
+		require.NoError(t, err)
+
+		// The wait for the query is bounded as the wait for a question is
+		// (queueSession.awaitPrompt), and a failure of it cancels the query and
+		// waits for it to return.
+		waitCtx, cancel := context.WithTimeout(ctx, 5*time.Minute)
+		defer cancel()
+		done := make(chan struct{})
+		var response struct{ Asker struct{ Ask string } }
+		var asking error
+		go func() {
+			defer close(done)
+			asking = c.Do(waitCtx, &dagger.Request{
+				Query:     `query($source: ID!, $image: String!, $script: String!) { asker { ask(source: $source, image: $image, script: $script) } }`,
+				Variables: map[string]any{"source": source, "image": alpineImage, "script": script},
+			}, &dagger.Response{Data: &response})
+		}()
+		asked, err = queue.answerStringsUntil(waitCtx, done, answer)
+		if err != nil {
+			cancel()
+			<-done
+			require.NoError(t, err)
+		}
+		require.NoError(t, asking)
+		return response.Asker.Ask, asked
+	}
+
+	first, asked := run("one", "first")
+	require.Contains(t, first, "first")
+	require.Equal(t, 1, asked, "the first run asks once")
+
+	second, asked := run("two", "second")
+	require.Contains(t, second, "second", "an unread file changed: the answer is the second session's")
+	require.NotContains(t, second, "first")
+	require.Equal(t, 1, asked, "the second run asks once")
+}
+
+// answerStringsUntil answers the questions of the session for a text, with
+// each of answers in turn, as they are queued, until done is closed. It
+// returns how many it answered, and fails on a question of another kind, on
+// one more than answers has, and when ctx ends first.
+func (s *queueSession) answerStringsUntil(ctx context.Context, done <-chan struct{}, answers ...string) (int, error) {
+	answered := map[any]bool{}
+	call := func(method, path, body string) (*http.Response, error) {
+		req, err := http.NewRequestWithContext(ctx, method, "http://"+s.Host()+path, strings.NewReader(body))
+		if err != nil {
+			return nil, err
+		}
+		return s.Do(req)
+	}
+	for {
+		select {
+		case <-done:
+			return len(answered), nil
+		case <-ctx.Done():
+			return len(answered), fmt.Errorf("the query did not return: %w", context.Cause(ctx))
+		case <-time.After(100 * time.Millisecond):
+		}
+		resp, err := call(http.MethodGet, "/v1/prompts", "")
+		if err != nil {
+			return len(answered), err
+		}
+		var queued struct {
+			Prompts []map[string]any `json:"prompts"`
+		}
+		err = json.NewDecoder(resp.Body).Decode(&queued)
+		resp.Body.Close()
+		if err != nil {
+			return len(answered), err
+		}
+		for _, p := range queued.Prompts {
+			if answered[p["id"]] {
+				continue
+			}
+			if p["type"] != "string" {
+				return len(answered), fmt.Errorf("asked a question of kind %v: %v", p["type"], p["message"])
+			}
+			if len(answered) == len(answers) {
+				return len(answered), fmt.Errorf("asked again: %v", p["message"])
+			}
+			answer, err := json.Marshal(answers[len(answered)])
+			if err != nil {
+				return len(answered), err
+			}
+			resp, err := call(http.MethodPost, fmt.Sprintf("/v1/prompts/%s", p["id"]), `{"string":`+string(answer)+`}`)
+			if err != nil {
+				return len(answered), err
+			}
+			resp.Body.Close()
+			if resp.StatusCode != http.StatusNoContent {
+				return len(answered), fmt.Errorf("answering %v: status %d", p["message"], resp.StatusCode)
+			}
+			answered[p["id"]] = true
+		}
+	}
+}
+
+// A nested CLI in an exec of a module asks its own console what to do with the
+// untracked files of a workspace checkpoint (see
+// WorkspaceSuite.TestNestedCLISnapshotApprovalUnderModule), and the answer
+// decides what the exec prints. That question is not remembered, but it is
+// asked of the user all the same, so the exec is taken for no other run: one
+// that differs from it only in a file it didn't read runs again.
+func (ObservedSuite) TestExecAnsweredACheckpointIsNotReused(ctx context.Context, t *testctx.T) {
+	c := connect(ctx, t)
+	query := sdkcore.NewQuery(c)
+	ctr, err := nestedCLISnapshotApproval(ctx, t, c).ID(ctx)
+	require.NoError(t, err)
+	require.NoError(t, query.Directory().
+		WithNewFile("dagger.json", `{"name":"runner","engineVersion":"latest","sdk":{"source":"dang"}}`).
+		WithNewFile("main.dang", `
+type Runner {
+  pub run(ctr: Container!, source: Directory!): String! {
+    ctr.withMountedObservedDirectory(path: "/src", source: source.observed).withExec(["sh", "-ec", "cat /src/read; python3 /drive-console.py; head -c 16 /dev/urandom | od -An -tx1"], experimentalPrivilegedNesting: true).stdout
+  }
+}
+`).
+		AsModule().Serve(ctx))
+
+	// The output ends with random bytes, so two equal outputs are one run's. The
+	// exec stops at the first command that fails: the bytes are no sign that the
+	// console driver succeeded.
+	run := func(unread string) string {
+		t.Helper()
+		source, err := query.Directory().
+			WithNewFile("read", "one").
+			WithNewFile("unread", unread).
+			ID(ctx)
+		require.NoError(t, err)
+		var res struct{ Runner struct{ Run string } }
+		require.NoError(t, c.Do(ctx, &dagger.Request{
+			Query:     `query($ctr: ID!, $source: ID!) { runner { run(ctr: $ctr, source: $source) } }`,
+			Variables: map[string]any{"ctr": ctr, "source": source},
+		}, &dagger.Response{Data: &res}))
+		require.Contains(t, res.Runner.Run, `"contents": "approved"`)
+		return res.Runner.Run
+	}
+	first := run("one")
+	require.NotEqual(t, first, run("two"), "an unread file changed, and the exec was answered a question")
 }
 
 // preemptWord is a format of one argument, the path of a kernel command line.
