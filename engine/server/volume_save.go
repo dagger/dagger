@@ -128,12 +128,22 @@ const (
 
 func (v *volumeSaver) start(ident cachevolumedir.Identity, claim string, share saveShare) {
 	a := v.adapter
-	if a.stopped.Load() || !a.exports.tryBegin() {
+	if a.stopped.Load() {
+		// A copy refused because the integration ended is lost with its
+		// connection; the engine did not give it up.
+		if cause := a.closedBy.Load(); cause == nil || !errors.Is(*cause, errRemoteCacheIntegrationExited) {
+			a.paused.copyNotBegun()
+		}
 		return
 	}
-	ctx, release, ok := a.paused.begin(v.ctx)
+	if !a.exports.tryBegin() {
+		a.paused.copyNotBegun()
+		return
+	}
+	ctx, op, ok := a.paused.begin(v.ctx, opVolumeCopy)
 	if !ok {
 		a.exports.end()
+		a.paused.copyNotBegun()
 		return
 	}
 	if claim != "" {
@@ -141,8 +151,8 @@ func (v *volumeSaver) start(ident cachevolumedir.Identity, claim string, share s
 	}
 	go func() {
 		defer a.exports.end()
-		defer release()
-		v.save(ctx, ident, share)
+		defer op.release()
+		v.save(ctx, op, ident, share)
 	}()
 }
 
@@ -194,7 +204,7 @@ func (v *volumeSaver) turn(id string) chan struct{} {
 // it to the service's connection. A save that does not end well leaves the
 // volume's state as it was, except one for which the service lacks an object
 // of an earlier copy: the next save is then of the whole volume.
-func (v *volumeSaver) save(ctx context.Context, ident cachevolumedir.Identity, share saveShare) {
+func (v *volumeSaver) save(ctx context.Context, op *pausedOp, ident cachevolumedir.Identity, share saveShare) {
 	log := slog.With("key", ident.Key, "namespace", ident.Namespace)
 	turn := v.turn(ident.ID())
 	select {
@@ -294,8 +304,11 @@ func (v *volumeSaver) save(ctx context.Context, ident cachevolumedir.Identity, s
 		log.Info("no connection to the remote cache took the cache volume's copy before the engine gave up", "cause", context.Cause(ctx))
 		return
 	}
-	// The connection ends every save it takes.
-	switch err := <-done; {
+	// The connection ends every save it takes. Its answer ends the copy's
+	// transfer: what follows is the engine's own state.
+	err = <-done
+	op.transferEnded()
+	switch {
 	case err == nil:
 		if err := v.store.WriteState(ident, res.State.Marshal()); err != nil {
 			log.Warn("keeping the state of a cache volume's copy failed; the next save is of the whole volume", "error", err)

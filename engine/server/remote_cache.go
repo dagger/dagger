@@ -18,6 +18,7 @@ import (
 	"github.com/dagger/dagger/dagql"
 	"github.com/dagger/dagger/engine/remotecache"
 	"github.com/dagger/dagger/engine/remotecache/protocol"
+	"github.com/dagger/dagger/engine/telemetryattrs"
 	"github.com/dagger/dagger/engine/volumecopy"
 )
 
@@ -60,7 +61,9 @@ type RemoteCacheAdapter struct {
 	cache   *dagql.Cache
 	bridge  *dagql.RemoteCacheBridge
 	stopped atomic.Bool
-	cancel  context.CancelCauseFunc
+	// closedBy is the first cause close was called with, set before stopped.
+	closedBy atomic.Pointer[error]
+	cancel   context.CancelCauseFunc
 	// runDone is owned by the server and closes when Run returns.
 	runDone  chan struct{}
 	stopOnce sync.Once
@@ -164,45 +167,140 @@ func (a *RemoteCacheAdapter) Settled(period uint64, sessions []protocol.SettleSe
 	}
 }
 
+// opKind is what an operation that exportPause admits is, for the count of
+// what the engine gave up.
+type opKind int
+
+const (
+	// opExport is an export of results the service asked for.
+	opExport opKind = iota
+	// opVolumeCopy is the save of a cache volume's copy.
+	opVolumeCopy
+)
+
+// pausedOp is an operation exportPause admitted and that has not ended.
+type pausedOp struct {
+	pause  *exportPause
+	id     uint64
+	cancel context.CancelCauseFunc
+	kind   opKind
+	// cut is set once the engine gave the operation up, so that giving it up
+	// again does not count it again. ended is set once the operation's
+	// transfer to the service ended: what is left of the operation is the
+	// engine's own cleanup, which giving up does not count.
+	cut, ended bool
+}
+
+// release ends the operation.
+func (op *pausedOp) release() {
+	op.pause.mu.Lock()
+	delete(op.pause.running, op.id)
+	op.pause.mu.Unlock()
+	op.cancel(nil)
+}
+
+// transferEnded records that the operation's transfer to the service ended,
+// because the service has the data or the transfer failed. Giving the
+// operation up later does not count it. An operation given up before is
+// counted still.
+func (op *pausedOp) transferEnded() {
+	p := op.pause
+	p.mu.Lock()
+	op.ended = true
+	hook := p.afterTransfer
+	p.mu.Unlock()
+	if hook != nil {
+		hook(op.kind)
+	}
+}
+
 // exportPause refuses exports while paused, and cancels the exports in
-// progress when it pauses.
+// progress when it pauses. It counts the exports and the volume copies the
+// engine gave up while they were in progress, which the engine's stop event
+// reports.
 type exportPause struct {
 	mu      sync.Mutex
 	paused  bool
 	next    uint64
-	running map[uint64]context.CancelCauseFunc
+	running map[uint64]*pausedOp
+	cuts    telemetryattrs.EngineStopCuts
+	// afterTransfer, set by a test, runs in the goroutine of an operation
+	// whose transfer ended, so that the test can give the engine up while the
+	// operation cleans up.
+	afterTransfer func(opKind)
 }
 
-// begin admits an export unless paused, under a context pause cancels;
-// release ends it.
-func (p *exportPause) begin(ctx context.Context) (_ context.Context, release func(), ok bool) {
+// begin admits an operation of kind unless paused, under a context pause
+// cancels; the operation's release ends it.
+func (p *exportPause) begin(ctx context.Context, kind opKind) (_ context.Context, _ *pausedOp, ok bool) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.paused {
-		return ctx, func() {}, false
+		return ctx, nil, false
 	}
 	ctx, cancel := context.WithCancelCause(ctx)
 	id := p.next
 	p.next++
 	if p.running == nil {
-		p.running = map[uint64]context.CancelCauseFunc{}
+		p.running = map[uint64]*pausedOp{}
 	}
-	p.running[id] = cancel
-	return ctx, func() {
-		p.mu.Lock()
-		delete(p.running, id)
-		p.mu.Unlock()
-		cancel(nil)
-	}, true
+	op := &pausedOp{pause: p, id: id, cancel: cancel, kind: kind}
+	p.running[id] = op
+	return ctx, op, true
 }
 
+// cutLocked counts op as given up, once, unless its transfer to the service
+// ended.
+func (p *exportPause) cutLocked(op *pausedOp) {
+	if op.cut || op.ended {
+		return
+	}
+	op.cut = true
+	switch op.kind {
+	case opExport:
+		p.cuts.Exports++
+	case opVolumeCopy:
+		p.cuts.VolumeCopies++
+	}
+}
+
+// pause gives up the operations in progress: it counts those whose transfer to
+// the service has not ended, cancels them all, and refuses new ones until
+// resume.
 func (p *exportPause) pause() {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.paused = true
-	for _, cancel := range p.running {
-		cancel(errRemoteCacheTimedOut)
+	for _, op := range p.running {
+		p.cutLocked(op)
+		op.cancel(errRemoteCacheTimedOut)
 	}
+}
+
+// giveUp counts the operations in progress, whose transfer to the service has
+// not ended, that the engine's stop gives up waiting for. It cancels none: the
+// adapter's close does.
+func (p *exportPause) giveUp() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for _, op := range p.running {
+		p.cutLocked(op)
+	}
+}
+
+// copyNotBegun counts a volume copy the engine did not begin because it had
+// given up or stopped.
+func (p *exportPause) copyNotBegun() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.cuts.VolumeCopies++
+}
+
+// stopCuts is what the engine gave up so far.
+func (p *exportPause) stopCuts() telemetryattrs.EngineStopCuts {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.cuts
 }
 
 func (p *exportPause) resume() {
@@ -358,6 +456,9 @@ func (p *inProgress) closeWhenIdle(ctx context.Context) error {
 // close refuses later control calls, detaches this adapter's bridge and
 // cancels Run. It does not wait for Run.
 func (a *RemoteCacheAdapter) close(cause error) {
+	// The stop closes the adapter, and so does Run's return: the first cause
+	// stays.
+	a.closedBy.CompareAndSwap(nil, &cause)
 	a.stopped.Store(true)
 	a.uncounted.Store(max(a.uncounted.Load(), a.cache.TrimmedRemoteMisses()))
 	a.cache.DetachRemoteCacheBridge(a.bridge)
@@ -438,6 +539,7 @@ func (a *RemoteCacheAdapter) drainExports(ctx context.Context) bool {
 	}
 	start := time.Now()
 	if err := a.exports.closeWhenIdle(ctx); err != nil {
+		a.paused.giveUp()
 		slog.Warn("remote cache exports did not finish before the engine stopped", "waited", time.Since(start), "error", err)
 		return false
 	}

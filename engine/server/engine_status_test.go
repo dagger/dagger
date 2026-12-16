@@ -352,8 +352,8 @@ func TestSessionStartingAsTheEngineTimesOutResumes(t *testing.T) {
 	close(release)
 	<-paused
 	<-started
-	_, done, ok := p.begin(context.Background())
-	defer done()
+	_, op, ok := p.begin(context.Background(), opExport)
+	defer op.release()
 	require.True(t, ok, "the engine takes exports while a session is live")
 }
 
@@ -362,17 +362,17 @@ func TestSessionStartingAsTheEngineTimesOutResumes(t *testing.T) {
 func TestExportPause(t *testing.T) {
 	t.Parallel()
 	var p exportPause
-	ctx, release, ok := p.begin(context.Background())
+	ctx, op, ok := p.begin(context.Background(), opExport)
 	require.True(t, ok)
-	defer release()
+	defer op.release()
 	p.pause()
 	require.ErrorIs(t, context.Cause(ctx), errRemoteCacheTimedOut)
-	_, _, ok = p.begin(context.Background())
+	_, _, ok = p.begin(context.Background(), opExport)
 	require.False(t, ok)
 	p.resume()
-	_, release2, ok := p.begin(context.Background())
+	_, op2, ok := p.begin(context.Background(), opExport)
 	require.True(t, ok)
-	release2()
+	op2.release()
 }
 
 // An adapter whose engine gave up its remote-cache work answers an export at
