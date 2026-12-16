@@ -7,8 +7,35 @@ import (
 
 	"github.com/dagger/dagger/core"
 	"github.com/dagger/dagger/dagql"
+	"github.com/dagger/dagger/dagql/call"
 	"github.com/stretchr/testify/require"
 )
+
+func TestAgentCrossSessionViews(t *testing.T) {
+	for _, view := range []call.View{"v1.0.0-beta.32", "v1.0.0-beta.33"} {
+		_, srv := newNestingTestServer(t, view)
+		schema := srv.SchemaForView(view)
+		available := view == "v1.0.0-beta.33"
+		require.Equal(t, available, schema.Query.Fields.ForName("agent") != nil, "%s Query.agent", view)
+		fields := schema.Types["Agent"].Fields
+		for _, name := range []string{"messages", "transcript", "lastReply", "tokenUsage"} {
+			require.Equal(t, available, fields.ForName(name) != nil, "%s Agent.%s", view, name)
+		}
+		for name, text := range map[string]string{
+			"handle":   "The handle is a capability",
+			"seed":     "Only the session that owns the agent",
+			"snapshot": "Only the session that owns the agent",
+		} {
+			field := fields.ForName(name)
+			require.NotNil(t, field, "%s Agent.%s", view, name)
+			if available {
+				require.Contains(t, field.Description, text, name)
+			} else {
+				require.NotContains(t, field.Description, text, name)
+			}
+		}
+	}
+}
 
 // TestAgentQueryLookupAcrossSessions drives Query.agent(handle:) and the
 // Agent verbs from one session against an agent spawned in another, with the

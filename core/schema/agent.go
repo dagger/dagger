@@ -22,6 +22,8 @@ type agentSchema struct{}
 var _ SchemaResolvers = &agentSchema{}
 
 func (s agentSchema) Install(srv *dagql.Server) {
+	const crossSessionVersion = "v1.0.0-beta.33"
+
 	// Agents are v1+ API surface; installing the classes with a view gate also
 	// gates their generated ID/load fields.
 	srv.InstallObject(dagql.NewClass[*core.Agent](srv).View(AfterVersion("v1.0.0-0")))
@@ -48,11 +50,11 @@ func (s agentSchema) Install(srv *dagql.Server) {
 				return dagql.ObjectResult[*core.Agent]{}, err
 			}
 			return agents.LookupReference(ctx, args.Handle, args.Incarnation)
-		}).View(AfterVersion("v1.0.0-0")),
+		}).View(AfterVersion(crossSessionVersion)),
 		dagql.NodeFunc("agent", s.lookup).
 			Experimental("Agent APIs are likely to change.").
 			DoNotCache("Checks the engine's live agent runtimes on every call.").
-			View(AfterVersion("v1.0.0-0")).
+			View(AfterVersion(crossSessionVersion)).
 			Doc(`Look up a live agent by its runtime handle, in this session or any other session of the engine.`,
 				`The handle is the capability: any client of the engine that holds an agent's handle may address it, as published on its loop span as dagger.io/agent.id. Fails if the handle names no live agent: one that was never spawned or restored, or whose owning session has ended. An agent of this session is found first; otherwise a handle restored into more than one other session is ambiguous, and refused.`,
 				`The agent still lives in, and dies with, the session that spawned it: messages sent from here are consumed by its loop in that session, and traced there. The returned agent stays bound to that one instance; once its session ends, it names no live agent, even if another session restores the same handle. Verbs that exchange session-bound values with an agent of another session (seed, snapshot, reseed, notify across sessions) are not supported yet: read its conversation with messages, transcript, lastReply and tokenUsage instead. Blocking waits across sessions are not checked for deadlock cycles.`,
@@ -79,6 +81,13 @@ func (s agentSchema) Install(srv *dagql.Server) {
 			Experimental("Agent APIs are likely to change.").
 			Doc(`Display label for the agent; carries no identity.`),
 
+		// Views before Query.agent retain the original field descriptions.
+		dagql.Func("handle", s.handle).
+			View(BeforeVersion(crossSessionVersion)).
+			Experimental("Agent APIs are likely to change.").
+			Doc(`The opaque runtime handle minted by the spawn that created this agent.`,
+				`It is the same value the agent's loop span publishes as dagger.io/agent.id, so a client can correlate the agent with what it discovers in the trace. Two spawns of an identical composition have different handles; a display name is shared freely.`),
+
 		// The runtime handle is already public: it rides every loop span as
 		// dagger.io/agent.id, which is how a client's roster keys its
 		// entries (design §9). Reading it off a handle is what lets that
@@ -88,6 +97,7 @@ func (s agentSchema) Install(srv *dagql.Server) {
 		// The handle IS that capability: Query.agent(handle:) addresses the
 		// live agent from any session of the engine.
 		dagql.Func("handle", s.handle).
+			View(AfterVersion(crossSessionVersion)).
 			Experimental("Agent APIs are likely to change.").
 			Doc(`The opaque runtime handle minted by the spawn that created this agent.`,
 				`It is the same value the agent's loop span publishes as dagger.io/agent.id, so a client can correlate the agent with what it discovers in the trace. Two spawns of an identical composition have different handles; a display name is shared freely.`,
@@ -111,6 +121,14 @@ func (s agentSchema) Install(srv *dagql.Server) {
 		// up the same runtime, and only the owner may read its seed, so the
 		// answer depends on the caller, not just the receiver.
 		dagql.NodeFunc("seed", s.seed).
+			View(BeforeVersion(crossSessionVersion)).
+			Experimental("Agent APIs are likely to change.").
+			DoNotCache("Only the owning session may read the seed of an agent looked up across sessions.").
+			Doc(`The conversation the agent was spawned from: the tools, workspace and message history its loop started with.`,
+				`Fixed by the spawn; stepping does not move it (see snapshot for the latest committed step). Its workspace is the baseline the agent's own changes are measured from.`,
+				`For an agent restored under a handle, this is the conversation it was restored from.`),
+		dagql.NodeFunc("seed", s.seed).
+			View(AfterVersion(crossSessionVersion)).
 			Experimental("Agent APIs are likely to change.").
 			DoNotCache("Only the owning session may read the seed of an agent looked up across sessions.").
 			Doc(`The conversation the agent was spawned from: the tools, workspace and message history its loop started with.`,
@@ -119,6 +137,14 @@ func (s agentSchema) Install(srv *dagql.Server) {
 				`Only the session that owns the agent may read it: the conversation is bound to that session's resources. Another session can read the agent's current conversation, not its seed, with messages or transcript.`),
 
 		dagql.NodeFunc("snapshot", s.snapshot).
+			View(BeforeVersion(crossSessionVersion)).
+			Experimental("Agent APIs are likely to change.").
+			DoNotCache("Reflects the loop's last committed step, which advances as the agent runs.").Reevaluate().
+			Doc(`The conversation as of the last committed step: immutable, branchable, persistable.`,
+				`The seed conversation if the agent never stepped.`,
+				`Branching from it does not affect the agent.`),
+		dagql.NodeFunc("snapshot", s.snapshot).
+			View(AfterVersion(crossSessionVersion)).
 			Experimental("Agent APIs are likely to change.").
 			DoNotCache("Reflects the loop's last committed step, which advances as the agent runs.").Reevaluate().
 			Doc(`The conversation as of the last committed step: immutable, branchable, persistable.`,
@@ -140,6 +166,7 @@ func (s agentSchema) Install(srv *dagql.Server) {
 		// unchanged conversation share one cached result rather than
 		// piling up a copy of the history per poll.
 		dagql.NodeFuncWithDynamicInputs("messages", s.messages, agentConversationCacheKey).
+			View(AfterVersion(crossSessionVersion)).
 			Experimental("Agent APIs are likely to change.").
 			Reevaluate().
 			Doc(`The conversation's message history as of the last committed step, as structured messages: what snapshot's messages would return.`,
@@ -147,18 +174,21 @@ func (s agentSchema) Install(srv *dagql.Server) {
 				`Not to be confused with message(ref:), which looks up one message sent to the agent's mailbox.`),
 
 		dagql.NodeFunc("transcript", s.transcript).
+			View(AfterVersion(crossSessionVersion)).
 			Experimental("Agent APIs are likely to change.").
 			DoNotCache("Reflects the loop's last committed step, which advances as the agent runs.").
 			Doc(`The message history as of the last committed step, rendered as a plain-text transcript: what snapshot's transcript would return.`,
 				`Readable from any session that holds the agent, like messages.`),
 
 		dagql.NodeFunc("lastReply", s.lastReply).
+			View(AfterVersion(crossSessionVersion)).
 			Experimental("Agent APIs are likely to change.").
 			DoNotCache("Reflects the loop's last committed step, which advances as the agent runs.").
 			Doc(`The text of the model's most recent reply as of the last committed step: what snapshot's lastReply would return.`,
 				`Readable from any session that holds the agent, like messages.`),
 
 		dagql.NodeFuncWithDynamicInputs("tokenUsage", s.tokenUsage, agentConversationCacheKey).
+			View(AfterVersion(crossSessionVersion)).
 			Experimental("Agent APIs are likely to change.").
 			Reevaluate().
 			Doc(`The cumulative token usage of the conversation as of the last committed step, summed across every API call: what snapshot's tokenUsage would return.`,
@@ -512,11 +542,8 @@ func agentConversationCacheKey(ctx context.Context, parent dagql.ObjectResult[*c
 	}
 	conversation, err := agents.Conversation(ctx, parent)
 	if err != nil {
-		// Leave the error to the resolver, which meets it again, so it
-		// reaches the caller as plainly as transcript's, from the call's
-		// own span, rather than wrapped as a cache-key failure.
 		req.DoNotCache = true
-		return nil
+		return nil //nolint:nilerr // The resolver reports the error on its own span, not as a cache-key failure.
 	}
 	digest, err := conversation.RecipeDigest(ctx)
 	if err != nil {
