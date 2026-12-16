@@ -497,9 +497,13 @@ func TestApplySnapshotDiffNilContract(t *testing.T) {
 		lower := addApplySnapshotDiffTestImmutable(t, cm, "lower-snapshot")
 		upper := addApplySnapshotDiffTestImmutable(t, cm, "upper-snapshot")
 
-		ref, err := cm.ApplySnapshotDiff(context.Background(), lower, upper)
+		ref, err := cm.ApplySnapshotDiff(context.Background(), lower, upper, WithDescription("snapshot diff"))
 		require.NoError(t, err)
 		require.NotNil(t, ref)
+		md, found, err := cm.SnapshotRecordMetadata(t.Context(), ref.SnapshotID())
+		require.NoError(t, err)
+		require.True(t, found)
+		require.Equal(t, "snapshot diff", md.Description)
 		require.Len(t, cm.Snapshotter.(*applySnapshotDiffTestSnapshotter).mergeCalls, 1)
 		require.Equal(t, []Diff{{
 			Lower:      "lower-snapshot",
@@ -547,9 +551,13 @@ func TestMergeContract(t *testing.T) {
 		lower := addApplySnapshotDiffTestImmutable(t, cm, "lower-snapshot")
 		upper := addApplySnapshotDiffTestImmutable(t, cm, "upper-snapshot")
 
-		ref, err := cm.Merge(context.Background(), []ImmutableRef{lower, upper})
+		ref, err := cm.Merge(context.Background(), []ImmutableRef{lower, upper}, WithDescription("snapshot merge"))
 		require.NoError(t, err)
 		require.NotNil(t, ref)
+		md, found, err := cm.SnapshotRecordMetadata(t.Context(), ref.SnapshotID())
+		require.NoError(t, err)
+		require.True(t, found)
+		require.Equal(t, "snapshot merge", md.Description)
 		require.NotEqual(t, lower.SnapshotID(), ref.SnapshotID())
 		require.NotEqual(t, upper.SnapshotID(), ref.SnapshotID())
 		require.Len(t, cm.Snapshotter.(*applySnapshotDiffTestSnapshotter).mergeCalls, 1)
