@@ -5090,10 +5090,12 @@ type ongoingCall struct {
 	readHit    bool
 	// readPlansChecked and readStepsChecked are how many plans the check made
 	// again before the callback ran or a record answered the call, and how
-	// many steps those made.
-	readPlansChecked  int
-	readStepsChecked  int
-	handoffHoldActive bool
+	// many steps those made. readStepsByManifest is how many of those steps a
+	// manifest digest answered without a result.
+	readPlansChecked    int
+	readStepsChecked    int
+	readStepsByManifest int
+	handoffHoldActive   bool
 	// initCompletedResultErr is why the run's publication failed. Set by the
 	// run before it closes waitCh, read by waiters after it.
 	initCompletedResultErr error
@@ -8679,7 +8681,7 @@ func (c *Cache) getOrInitCallInner(
 		// of it is looked for elsewhere, as it is for a call that runs. A call
 		// of a module function goes on, for a record of another commit's may
 		// still answer it (serveFromReads).
-		return nil, ErrReadVerifyMiss
+		return nil, readVerifyMissFor(req)
 	}
 	if lookup := c.noteRemoteMiss(req, callDigest, requestSelf, requestInputs); ev != nil {
 		ev.MissRemoteLookup = lookup
@@ -9599,6 +9601,7 @@ func (c *Cache) wait(
 		ev.KeptOverRemoteMergedAtUnixNano = oc.keptOverRemoteMergedAt
 		if !joined {
 			ev.ReadPlansChecked, ev.ReadStepsChecked = oc.readPlansChecked, oc.readStepsChecked
+			ev.ReadStepsByManifest = oc.readStepsByManifest
 			ev.ReadUnrecorded, ev.ReadUnrecordedCall = oc.readUnrecorded.code, oc.readUnrecorded.call
 			if oc.readReport != nil {
 				ev.CallReads, ev.CallReadsOmittedBytes = c.encodeCallReads(*oc.readReport)

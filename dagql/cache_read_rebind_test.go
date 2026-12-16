@@ -277,6 +277,21 @@ func newRebindWorld(t *testing.T) *rebindWorld {
 		return NewResultForCurrentCall(ctx, &cacheTestObject{Value: run*1000 + a})
 	}))
 
+	// A function that reads a file by the field that knows what it reads, and
+	// returns an object that holds that read: what the record returned names
+	// the step of the read as the place it takes it from.
+	outputHook := output.Spec.ReadMetadata.PlanHook.(*rebindHook)
+	leafRef := hooked("rebuiltLeafRef", &rebindHook{returned: outputHook.returned, rebind: outputHook.rebind},
+		NodeFunc("rebuiltLeafRef", func(ctx context.Context, self ObjectResult[*cacheTestObject], _ rebindTagged) (Result[*cacheTestObject], error) {
+			run := int(w.rebuilds.Add(1))
+			leaf, err := self.Select(ctx, w.srv, Selector{Field: "manifestedObj", Args: []NamedInput{{Name: "path", Value: NewString("a")}}})
+			if err != nil {
+				return Result[*cacheTestObject]{}, err
+			}
+			w.held.Store(&leaf)
+			return NewResultForCurrentCall(ctx, &cacheTestObject{Value: run*1000 + leaf.Unwrap().(*cacheTestObject).Value})
+		}))
+
 	// A function that calls the constructor and reads through its result.
 	viaCtor := hooked("viaCtor", &rebindHook{}, NodeFunc("viaCtor", func(ctx context.Context, self ObjectResult[*cacheTestObject], args rebindTagged) (Int, error) {
 		run := int(w.uses.Add(1))
@@ -306,7 +321,7 @@ func newRebindWorld(t *testing.T) *rebindWorld {
 		return NewInt(run*1000 + a), nil
 	}))
 
-	Fields[*cacheTestObject]{bare, holds, slotted, fromInput, bound, output, viaCtor, useCtor}.Install(w.srv)
+	Fields[*cacheTestObject]{bare, holds, slotted, fromInput, bound, output, leafRef, viaCtor, useCtor}.Install(w.srv)
 
 	// The constructor of the module a function is served from: a call with no
 	// receiver, which returns an object of the commit the module is served
@@ -595,4 +610,37 @@ func TestACopyIsGivenTheResultOfAReadWhereThePlanPutsIt(t *testing.T) {
 	require.True(t, second.HitCache(), "the call was answered, not run")
 	require.EqualValues(t, 1, w.rebuilds.Load())
 	require.Equal(t, 3001005, second.Unwrap().(*cacheTestObject).Value, "the copy holds the directory read at the second commit")
+}
+
+// A step that a manifest digest answers has no result, so a record whose return
+// takes the result of that step is not served: the call is not answered by it,
+// and the function runs. The same record is served while the cache holds the
+// result.
+func TestAStepNoResultHoldsIsNoPlaceTheReturnOfARecordCanTake(t *testing.T) {
+	t.Parallel()
+	w := newRebindWorld(t)
+	w.set(1, map[string]int{"a": 5})
+	w.set(2, map[string]int{"a": 5, "noise": 1})
+	w.set(3, map[string]int{"a": 5, "noise": 2})
+	base := digest.FromString("rebuiltLeafRef")
+
+	first, err := w.call(1, "rebuiltLeafRef", "t")
+	require.NoError(t, err)
+	require.Equal(t, 1005, first.Unwrap().(*cacheTestObject).Value)
+	plan := w.onlyPlan(&readHook{base: base})
+	require.Len(t, plan.Steps, 1)
+	require.True(t, plan.isLeaf(0), "no later step takes the read")
+
+	second, err := w.call(2, "rebuiltLeafRef", "t")
+	require.NoError(t, err)
+	require.True(t, second.HitCache(), "the cache holds the result of the read, and the return takes it")
+	require.EqualValues(t, 1, w.rebuilds.Load())
+	require.Equal(t, 5001005, second.Unwrap().(*cacheTestObject).Value)
+
+	w.lose(1)
+	third, err := w.call(3, "rebuiltLeafRef", "t")
+	require.NoError(t, err)
+	require.False(t, third.HitCache(), "no result of the read can be taken")
+	require.EqualValues(t, 2, w.rebuilds.Load(), "the function ran")
+	require.Equal(t, 2005, third.Unwrap().(*cacheTestObject).Value)
 }
