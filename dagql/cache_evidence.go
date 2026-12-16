@@ -77,6 +77,11 @@ type CacheDecision struct {
 	// many steps those made: what a check that fails costs.
 	ReadPlansChecked int
 	ReadStepsChecked int
+	// ReadStepsByManifest is how many of those steps were answered by their
+	// manifest digest alone (call.ExtraDigestLabelManifest): the cache held no
+	// result of the step, and the class of its digest was the answer a record
+	// had. A trace tells such a hit from one that was made again on a result.
+	ReadStepsByManifest int
 
 	// ReadUnrecorded is, for a call of a module function that ran, why what
 	// it read was not recorded, as one of the fixed codes ReadUnrecorded...:
