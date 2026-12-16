@@ -19,6 +19,14 @@ var (
 
 var errCloudNotAuthenticated = errors.New("not authenticated; run 'dagger login' or set DAGGER_CLOUD_TOKEN")
 
+func cloudChecksOrg() string {
+	if cloudOrgFlag != "" {
+		return cloudOrgFlag
+	}
+	token, _ := cloudauth.ParseDaggerToken(os.Getenv("DAGGER_CLOUD_TOKEN"))
+	return token.OrgName()
+}
+
 func (cli *CloudCLI) cloudClient(ctx context.Context) (*cloudapi.Client, *cloudauth.Cloud, error) {
 	return cli.cloudClientWithLogin(ctx, true)
 }

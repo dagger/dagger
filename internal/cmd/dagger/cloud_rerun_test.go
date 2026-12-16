@@ -446,6 +446,16 @@ func TestCloudRerunTargetsRemoteWorkspace(t *testing.T) {
 	}
 }
 
+func TestCloudRerunTokenOrg(t *testing.T) {
+	t.Chdir(t.TempDir())
+	reruns := newRerunCloud(t, rerunCloudOrg{id: "acme-id", name: "acme", commits: []cloudapi.CheckCommit{rerunPRCommit("0123456789abcdef0123456789abcdef01234567", rerunMergeSHA)}})
+	t.Setenv("DAGGER_CLOUD_TOKEN", "dag_acme_secret")
+	setCloudRerunTarget(t, "github.com/acme/mono", "", "7", "", false)
+	_, err := runCloudRerun(t)
+	require.NoError(t, err)
+	require.Equal(t, []rerunCloudCall{{org: "acme-id", checkIDs: []string{"lint-id"}}}, *reruns)
+}
+
 // The user-scoped check search only covers orgs the user is a member of; --org
 // reaches checks in any org the user can see, and the rerun goes to that org.
 func TestCloudRerunOrgFlag(t *testing.T) {

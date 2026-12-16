@@ -615,15 +615,12 @@ func loadWorkspaceModuleCheckRows(ctx context.Context, remote workspaceRemoteAdd
 	if err != nil {
 		return nil, err
 	}
-	// When --org is set, query just that org. Otherwise we'd probe every org
-	// the user belongs to with a serial request each, which is pathologically
-	// slow for accounts in thousands of orgs.
-	if cloudOrgFlag != "" {
-		commits, err := client.ModuleChecks(ctx, cloudOrgFlag, remote.BaseAddress, remote.Version)
+	if org := cloudChecksOrg(); org != "" {
+		commits, err := client.ModuleChecks(ctx, org, remote.BaseAddress, remote.Version)
 		if err != nil {
 			return nil, err
 		}
-		return cloudCheckRows(cloudOrgFlag, commits), nil
+		return cloudCheckRows(org, commits), nil
 	}
 	user, err := client.User(ctx)
 	if err != nil {
