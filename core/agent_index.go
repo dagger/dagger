@@ -6,6 +6,8 @@ import (
 	"slices"
 	"sync"
 
+	"github.com/google/uuid"
+
 	"github.com/dagger/dagger/dagql"
 )
 
@@ -265,9 +267,11 @@ func (ars *AgentRuntimes) Conversation(ctx context.Context, agent dagql.ObjectRe
 	// reading its identity; RecipeDigest memoizes it on the frame, so even
 	// a concurrent commit cannot leave the cache-key reader needing parents
 	// that are no longer in the graph.
-	readCtx, release := rt.workScope(ctx)
-	defer release()
-	snapshot, err := rt.ComposedSnapshot(readCtx)
+	// The reader may have its own runtime with the same handle and work
+	// sequence. Never borrow the observed runtime's step scope here.
+	scope := "agent-read/" + uuid.NewString()
+	defer releaseOwnerScope(ctx, scope)
+	snapshot, err := rt.ComposedSnapshot(dagql.WithOwnerScope(ctx, scope))
 	if err != nil {
 		return res, err
 	}
@@ -275,7 +279,7 @@ func (ars *AgentRuntimes) Conversation(ctx context.Context, agent dagql.ObjectRe
 		return res, fmt.Errorf("agent %q has no committed conversation", rt.name)
 	}
 	if _, cached := dagql.CacheResultNumber(snapshot); cached {
-		if _, err := snapshot.RecipeDigest(readCtx); err != nil {
+		if _, err := snapshot.RecipeDigest(ctx); err != nil {
 			return res, fmt.Errorf("agent %q conversation digest: %w", rt.name, err)
 		}
 	}

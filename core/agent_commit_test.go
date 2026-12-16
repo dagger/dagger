@@ -69,11 +69,18 @@ func TestAgentCommitLetsGoOfTheConversationItReplaces(t *testing.T) {
 	require.True(t, env.inCache(resultID(first)))
 	require.True(t, env.inCache(resultID(seed)), "the session holds the seed")
 
-	// An observer polling message data must not keep an old revision alive.
+	// A reader may have a local step running under the same handle as
+	// the observed agent. Polling must release only the read's own hold.
+	local := &AgentRuntime{key: rt.key}
+	localCtx, finish := local.workScope(ctx)
+	scratch := on(dagql.CurrentOwnerScope(localCtx), nil, "scratch")
 	agents := &AgentRuntimes{entries: map[string]*AgentRuntime{rt.key: rt}}
 	observed, err := agents.Conversation(ctx, handleOnly(t, rt.key, rt.name))
 	require.NoError(t, err)
 	require.Same(t, first.Self(), observed.Self())
+	require.True(t, env.inCache(resultID(scratch)))
+	finish()
+	require.False(t, env.inCache(resultID(scratch)))
 
 	response2, second := step("step-2")
 	require.False(t, env.inCache(resultID(response2)))
