@@ -1,8 +1,8 @@
 kind: Breaking
 body: |
-  Select service endpoints by name and use `HostTunnel.address` for local connections.
+  Select service endpoints by name, TCP port, or Unix socket path. Use `HostTunnel.address` for local connections.
 
-  When updating to the 1.0 API, replace `Service.endpoint(port, scheme)` with `Service.endpoint(name)`. It returns a `ServiceEndpoint`. Use `Service.endpoints` to list names. The default name for TCP port 8080 is `tcp-8080`.
+  Replace `Service.endpoint(port, scheme)` with `endpointByPort(port)`, `endpointByName(name)`, or `endpointByPath(path)`. Each returns a `ServiceEndpoint` and fails if the lookup matches zero or multiple endpoints. Use `Service.endpoints` to list names. The default name for TCP port 8080 is `tcp-8080`.
 
   **In a container**, bind the service and let Dagger set the URL. The following examples use Python.
 
@@ -35,8 +35,10 @@ body: |
   | --- | --- |
   | `native: true` | Omit `native`. Each TCP endpoint keeps its port by default |
   | `native: false` or omitted | Set the binding port to `0` for each endpoint that needs a free host port |
-  | `ports: [{frontend: 3000, backend: 8080}]` | Keep the mapping. Look up `address(endpoint: "tcp-3000")` |
-  | `native: true` with extra mappings | List all required mappings in `ports`. An explicit list forwards only those ports |
+  | `ports: [{frontend: 3000, backend: 8080}]` | Pass `dag.service().with_endpoint("http", web.endpoint_by_port(8080).with_tcp_port(3000))` to `tunnel`. Use `address("http")` |
+  | `native: true` with extra mappings | Keep the original service and add each extra binding with `web.with_endpoint("extra", web.endpoint_by_port(8080).with_tcp_port(3000))` |
+
+  **Workspace mappings** still use an integer `backendPort` in `dagger.toml`. If you mapped an undeclared port, expose it before calling `asService`. For example, use `ctr.with_exposed_port(8080).as_service()` in Python. The CLI must find exactly one TCP endpoint it can forward on that port.
 
   **Network access** now defaults to `127.0.0.1`. To accept connections from other machines, set `allInterfaces: true` on `Host.tunnel`, `Service.up` or `Container.up`, or use `dagger start --all-interfaces`. This exposes the forwarded TCP ports on all host interfaces.
 

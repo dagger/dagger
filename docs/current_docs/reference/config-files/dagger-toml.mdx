@@ -114,7 +114,17 @@ Each table is keyed by the host port it opens, such as `[ports.3000]`. `dagger s
 | Key | Type | Description |
 | --- | --- | --- |
 | `backendService` | string | Service that backs this host port, as `<module>:<service>`. |
-| `backendPort` | int | Port on the backing service. |
+| `backendPort` | int | TCP port exposed by the service. |
+
+For example, to forward host port `3000` to port `8080` on the `web` service in the `shop` module, use the following configuration.
+
+```toml
+[ports.3000]
+backendService = "shop:web"
+backendPort = 8080
+```
+
+The endpoint can have any name. `dagger start` skips UDP and IP-only endpoints. Exactly one remaining endpoint must expose TCP port `8080`. If none does, expose the port in the module or change `backendPort` to a port the service exposes.
 
 ## `[env.<name>]`
 

@@ -41,12 +41,22 @@ func (s *serviceEndpointSchema) Install(srv *dagql.Server) {
 			View(serviceEndpointsView).
 			Doc(`The names of the endpoints.`),
 
-		dagql.NodeFunc("endpoint", s.endpoint).
+		dagql.NodeFunc("endpointByName", s.endpointByName).
 			View(serviceEndpointsView).
 			Doc(`The endpoint with this name.`).
 			Args(
 				dagql.Arg("name").Doc(`The name of the endpoint. Example: "tcp-80"`),
 			),
+
+		dagql.NodeFunc("endpointByPort", s.endpointByPort).
+			View(serviceEndpointsView).
+			Doc(`The endpoint with this TCP binding port. Fails if no endpoint or more than one endpoint matches.`).
+			Args(dagql.Arg("port").Doc(`The TCP port on the service.`)),
+
+		dagql.NodeFunc("endpointByPath", s.endpointByPath).
+			View(serviceEndpointsView).
+			Doc(`The endpoint with this Unix socket binding path. Fails if no endpoint or more than one endpoint matches.`).
+			Args(dagql.Arg("path").Doc(`The absolute path of the Unix socket on the service.`)),
 
 		dagql.NodeFunc("withEndpoint", s.withEndpoint).
 			View(serviceEndpointsView).
@@ -165,10 +175,22 @@ func (s *serviceEndpointSchema) endpoints(ctx context.Context, parent dagql.Obje
 	return names, nil
 }
 
-func (s *serviceEndpointSchema) endpoint(ctx context.Context, parent dagql.ObjectResult[*core.Service], args struct {
+func (s *serviceEndpointSchema) endpointByName(ctx context.Context, parent dagql.ObjectResult[*core.Service], args struct {
 	Name string
 }) (*core.ServiceEndpoint, error) {
 	return core.LookupServiceEndpoint(ctx, parent, args.Name)
+}
+
+func (s *serviceEndpointSchema) endpointByPort(ctx context.Context, parent dagql.ObjectResult[*core.Service], args struct {
+	Port int
+}) (*core.ServiceEndpoint, error) {
+	return core.LookupServiceEndpointByPort(ctx, parent, args.Port)
+}
+
+func (s *serviceEndpointSchema) endpointByPath(ctx context.Context, parent dagql.ObjectResult[*core.Service], args struct {
+	Path string
+}) (*core.ServiceEndpoint, error) {
+	return core.LookupServiceEndpointByPath(ctx, parent, args.Path)
 }
 
 func (s *serviceEndpointSchema) withEndpoint(ctx context.Context, parent dagql.ObjectResult[*core.Service], args struct {
@@ -421,7 +443,7 @@ func (s *serviceEndpointSchema) tunnelAddress(ctx context.Context, parent dagql.
 	running, err := svcs.Get(ctx, dig, true)
 	if err != nil {
 		// Do not expose any host ports for an invalid address request.
-		eps, lookupErr := parent.Self().Endpoints(ctx)
+		eps, lookupErr := core.ServiceEndpoints(ctx, parent.Self().Service)
 		if lookupErr != nil {
 			return "", lookupErr
 		}

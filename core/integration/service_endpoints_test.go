@@ -115,19 +115,19 @@ func (ServiceEndpointSuite) TestDefaultEndpoints(ctx context.Context, t *testctx
 		require.NoError(t, err)
 		require.Equal(t, []string{"docker", "my-api", "tcp-80", "udp-53"}, names)
 
-		info, err := getEndpointInfo(ctx, c, svc.Endpoint("tcp-80"))
+		info, err := getEndpointInfo(ctx, c, svc.EndpointByName("tcp-80"))
 		require.NoError(t, err)
 		require.Equal(t, endpointInfo{TCPPort: ptr(80), ForwardLevel: "ANY_PROTOCOL"}, info)
 
-		info, err = getEndpointInfo(ctx, c, svc.Endpoint("udp-53"))
+		info, err = getEndpointInfo(ctx, c, svc.EndpointByName("udp-53"))
 		require.NoError(t, err)
 		require.Equal(t, endpointInfo{ForwardLevel: "IP"}, info)
 
-		info, err = getEndpointInfo(ctx, c, svc.Endpoint("docker"))
+		info, err = getEndpointInfo(ctx, c, svc.EndpointByName("docker"))
 		require.NoError(t, err)
 		require.Equal(t, endpointInfo{UnixPath: ptr("/run/docker.sock"), ForwardLevel: "ANY_PROTOCOL"}, info)
 
-		_, err = svc.Endpoint("tcp-81").ID(ctx)
+		_, err = svc.EndpointByName("tcp-81").ID(ctx)
 		requireErrOut(t, err, `no endpoint "tcp-81"`)
 	})
 
@@ -157,9 +157,50 @@ func (ServiceEndpointSuite) TestDefaultEndpoints(ctx context.Context, t *testctx
 		names, err := svc.Endpoints(ctx)
 		require.NoError(t, err)
 		require.Equal(t, []string{"tcp-8000", "tcp-9001"}, names)
-		info, err := getEndpointInfo(ctx, c, svc.Endpoint("tcp-8000"))
+		info, err := getEndpointInfo(ctx, c, svc.EndpointByName("tcp-8000"))
 		require.NoError(t, err)
 		require.Equal(t, endpointInfo{TCPPort: ptr(8000), ForwardLevel: "ANY_PROTOCOL"}, info)
+	})
+}
+
+func (ServiceEndpointSuite) TestEndpointLookup(ctx context.Context, t *testctx.T) {
+	c := connect(ctx, t)
+	q := core.NewQuery(c)
+	web := q.Container().From(alpineImage).WithExposedPort(8080, core.ContainerWithExposedPortOpts{Name: "http"}).AsService()
+	http := web.EndpointByName("http").WithTCPPort(3000).WithUnixPath("/run/api.sock").WithAppProtocol("http")
+	svc := q.Service().WithEndpoint("api", http)
+	t.Run("same endpoint by name, binding port and path", func(ctx context.Context, t *testctx.T) {
+		for _, ep := range []*core.ServiceEndpoint{svc.EndpointByName("api"), svc.EndpointByPort(3000), svc.EndpointByPath("/run/api.sock")} {
+			info, err := getEndpointInfo(ctx, c, ep)
+			require.NoError(t, err)
+			require.Equal(t, endpointInfo{TCPPort: ptr(3000), UnixPath: ptr("/run/api.sock"), AppProtocol: ptr("http"), ForwardLevel: "ANY_PROTOCOL"}, info)
+		}
+		_, err := svc.EndpointByPort(8080).ID(ctx)
+		requireErrOut(t, err, "no endpoint on TCP port 8080")
+	})
+	t.Run("missing bindings are not created", func(ctx context.Context, t *testctx.T) {
+		empty := q.Container().From(alpineImage).AsService()
+		_, err := empty.EndpointByPort(8080).ID(ctx)
+		requireErrOut(t, err, "no endpoint on TCP port 8080")
+		_, err = empty.EndpointByPath("/run/api.sock").ID(ctx)
+		requireErrOut(t, err, "no endpoint at Unix socket")
+	})
+	t.Run("ambiguous bindings require a name", func(ctx context.Context, t *testctx.T) {
+		both := svc.WithEndpoint("other", http)
+		_, err := both.EndpointByPort(3000).ID(ctx)
+		requireErrOut(t, err, "multiple endpoints on TCP port 3000")
+		_, err = both.EndpointByPath("/run/api.sock").ID(ctx)
+		requireErrOut(t, err, "multiple endpoints at Unix socket")
+		_, err = both.EndpointByName("other").ID(ctx)
+		require.NoError(t, err)
+	})
+	t.Run("protocol default and removed binding", func(ctx context.Context, t *testctx.T) {
+		ep := q.Container().From(alpineImage).WithExposedUnixSocket("/run/test.sock").AsService().EndpointByName("test").WithAppProtocol("http")
+		service := q.Service().WithEndpoint("web", ep)
+		_, err := service.EndpointByPort(80).ID(ctx)
+		require.NoError(t, err)
+		_, err = service.WithEndpoint("web", ep.WithoutTCPPort()).EndpointByPort(80).ID(ctx)
+		requireErrOut(t, err, "no endpoint on TCP port 80")
 	})
 }
 
@@ -242,7 +283,7 @@ func (ServiceEndpointSuite) TestExposedUnixSocket(ctx context.Context, t *testct
 		// The socket appears 3 seconds after the start. /var/run is a link
 		// to /run in alpine.
 		svc := unixTextService(c, "/var/run/late.sock", "late", 3)
-		conn, err := socket.Dial(ctx, svc.Endpoint("late").Socket(), socket.WithClient(c))
+		conn, err := socket.Dial(ctx, svc.EndpointByName("late").Socket(), socket.WithClient(c))
 		require.NoError(t, err)
 		defer conn.Close()
 		out, err := io.ReadAll(conn)
@@ -283,9 +324,9 @@ func (ServiceEndpointSuite) TestEndpointSettings(ctx context.Context, t *testctx
 		WithExposedPort(53, core.ContainerWithExposedPortOpts{Protocol: core.NetworkProtocolUdp}).
 		WithExposedUnixSocket("/run/api.sock").
 		AsService()
-	tcp := svc.Endpoint("tcp-80")
-	udp := svc.Endpoint("udp-53")
-	unix := svc.Endpoint("api")
+	tcp := svc.EndpointByName("tcp-80")
+	udp := svc.EndpointByName("udp-53")
+	unix := svc.EndpointByName("api")
 	stdio := q.Container().From(alpineImage).AsStdioServer(core.ContainerAsStdioServerOpts{Args: []string{"cat"}})
 
 	info := func(t *testctx.T, ep *core.ServiceEndpoint) endpointInfo {
@@ -411,14 +452,14 @@ func (ServiceEndpointSuite) TestEndpointSocket(ctx context.Context, t *testctx.T
 
 	t.Run("tcp", func(ctx context.Context, t *testctx.T) {
 		svc := textService(c, 7000, "tcp")
-		require.Equal(t, "tcp\n", dialText(ctx, t, svc.Endpoint("tcp-7000").Socket(), ""))
+		require.Equal(t, "tcp\n", dialText(ctx, t, svc.EndpointByName("tcp-7000").Socket(), ""))
 		// The settings of the endpoint do not change its backend.
-		require.Equal(t, "tcp\n", dialText(ctx, t, svc.Endpoint("tcp-7000").WithTCPPort(9999).Socket(), ""))
+		require.Equal(t, "tcp\n", dialText(ctx, t, svc.EndpointByName("tcp-7000").WithTCPPort(9999).Socket(), ""))
 	})
 
 	t.Run("unix", func(ctx context.Context, t *testctx.T) {
 		svc := unixTextService(c, "/run/echo.sock", "unix", 0)
-		require.Equal(t, "unix\n", dialText(ctx, t, svc.Endpoint("echo").Socket(), ""))
+		require.Equal(t, "unix\n", dialText(ctx, t, svc.EndpointByName("echo").Socket(), ""))
 	})
 
 	t.Run("stdio server", func(ctx context.Context, t *testctx.T) {
@@ -426,7 +467,7 @@ func (ServiceEndpointSuite) TestEndpointSocket(ctx context.Context, t *testctx.T
 		require.Equal(t, "HELLO", dialText(ctx, t, ep.Socket(), "hello"))
 		// Through a composite service.
 		svc := q.Service().WithEndpoint("upper", ep)
-		require.Equal(t, "HELLO", dialText(ctx, t, svc.Endpoint("upper").Socket(), "hello"))
+		require.Equal(t, "HELLO", dialText(ctx, t, svc.EndpointByName("upper").Socket(), "hello"))
 	})
 
 	t.Run("host unix socket", func(ctx context.Context, t *testctx.T) {
@@ -437,18 +478,18 @@ func (ServiceEndpointSuite) TestEndpointSocket(ctx context.Context, t *testctx.T
 
 	t.Run("fails at IP", func(ctx context.Context, t *testctx.T) {
 		svc := textService(c, 7000, "tcp")
-		_, err := svc.Endpoint("tcp-7000").WithForwardLevel(core.ForwardLevelIp).Socket().ID(ctx)
+		_, err := svc.EndpointByName("tcp-7000").WithForwardLevel(core.ForwardLevelIp).Socket().ID(ctx)
 		requireErrOut(t, err, "forward level IP")
 		_, err = q.Container().From(alpineImage).
 			WithExposedPort(53, core.ContainerWithExposedPortOpts{Protocol: core.NetworkProtocolUdp}).
-			AsService().Endpoint("udp-53").Socket().ID(ctx)
+			AsService().EndpointByName("udp-53").Socket().ID(ctx)
 		requireErrOut(t, err, "forward level IP")
 	})
 
 	t.Run("mount with withUnixSocket", func(ctx context.Context, t *testctx.T) {
 		svc := textService(c, 7000, "mounted")
 		out, err := socatContainer(c).
-			WithUnixSocket("/tmp/web.sock", svc.Endpoint("tcp-7000").Socket()).
+			WithUnixSocket("/tmp/web.sock", svc.EndpointByName("tcp-7000").Socket()).
 			WithExec([]string{"socat", "-u", "UNIX-CONNECT:/tmp/web.sock", "-"}).
 			Stdout(ctx)
 		require.NoError(t, err)
@@ -508,7 +549,7 @@ func (ServiceEndpointSuite) TestComposition(ctx context.Context, t *testctx.T) {
 		names, err = svc.Endpoints(ctx)
 		require.NoError(t, err)
 		require.Equal(t, []string{"count", "tcp-80"}, names)
-		port, err := svc.Endpoint("count").TCPPort(ctx)
+		port, err := svc.EndpointByName("count").TCPPort(ctx)
 		require.NoError(t, err)
 		require.Equal(t, 7001, port)
 	})
@@ -560,8 +601,8 @@ func (ServiceEndpointSuite) TestComposition(ctx context.Context, t *testctx.T) {
 			WithEnvVariable("BUST", rand.Text()).
 			AsService(core.ContainerAsServiceOpts{Args: []string{"sh", "-c",
 				"cat /proc/sys/kernel/random/uuid > /id; exec socat TCP-LISTEN:80,fork,reuseaddr 'SYSTEM:cat /id'"}})
-		a := q.Service().WithEndpoint("a", shared.Endpoint("tcp-80"))
-		b := q.Service().WithEndpoint("b", shared.Endpoint("tcp-80").WithTCPPort(81))
+		a := q.Service().WithEndpoint("a", shared.EndpointByName("tcp-80"))
+		b := q.Service().WithEndpoint("b", shared.EndpointByName("tcp-80").WithTCPPort(81))
 		out, err := socatContainer(c).
 			WithServiceBinding("a", a).
 			WithServiceBinding("b", b).
@@ -600,7 +641,7 @@ func (ServiceEndpointSuite) TestBindings(ctx context.Context, t *testctx.T) {
 	t.Run("a changed port in one container", func(ctx context.Context, t *testctx.T) {
 		// The container does not serve port 8080: the service gets a new
 		// address, with a listener on port 8080.
-		svc := one.WithEndpoint("tcp-80", one.Endpoint("tcp-80").WithTCPPort(8080))
+		svc := one.WithEndpoint("tcp-80", one.EndpointByName("tcp-80").WithTCPPort(8080))
 		out, err := bindingOutput(ctx, c, "app", svc, "socat -u TCP:app:8080 -; socat -u TCP:tcp-80.app:8080 -")
 		require.NoError(t, err, out)
 		require.Equal(t, "one\none\n", out)
@@ -608,8 +649,8 @@ func (ServiceEndpointSuite) TestBindings(ctx context.Context, t *testctx.T) {
 
 	t.Run("two containers share a new address", func(ctx context.Context, t *testctx.T) {
 		svc := q.Service().
-			WithEndpoint("one", one.Endpoint("tcp-80")).
-			WithEndpoint("two", two.Endpoint("tcp-80").WithTCPPort(81))
+			WithEndpoint("one", one.EndpointByName("tcp-80")).
+			WithEndpoint("two", two.EndpointByName("tcp-80").WithTCPPort(81))
 		out, err := bindingOutput(ctx, c, "app", svc, `
 			socat -u TCP:app:80 -
 			socat -u TCP:app:81 -
@@ -622,8 +663,8 @@ func (ServiceEndpointSuite) TestBindings(ctx context.Context, t *testctx.T) {
 
 	t.Run("an IP endpoint keeps its own address", func(ctx context.Context, t *testctx.T) {
 		svc := q.Service().
-			WithEndpoint("one", one.Endpoint("tcp-80").WithForwardLevel(core.ForwardLevelIp)).
-			WithEndpoint("two", two.Endpoint("tcp-80").WithTCPPort(81))
+			WithEndpoint("one", one.EndpointByName("tcp-80").WithForwardLevel(core.ForwardLevelIp)).
+			WithEndpoint("two", two.EndpointByName("tcp-80").WithTCPPort(81))
 		out, err := bindingOutput(ctx, c, "app", svc, `
 			socat -u TCP:one.app:80 -
 			socat -u TCP:two.app:81 -
@@ -638,8 +679,8 @@ func (ServiceEndpointSuite) TestBindings(ctx context.Context, t *testctx.T) {
 			WithExposedPort(53, core.ContainerWithExposedPortOpts{Protocol: core.NetworkProtocolUdp}).
 			AsService(core.ContainerAsServiceOpts{Args: []string{"socat", "UDP-RECVFROM:53,fork", "SYSTEM:echo udp"}})
 		svc := q.Service().
-			WithEndpoint("dns", dns.Endpoint("udp-53")).
-			WithEndpoint("web", one.Endpoint("tcp-80"))
+			WithEndpoint("dns", dns.EndpointByName("udp-53")).
+			WithEndpoint("web", one.EndpointByName("tcp-80"))
 		out, err := bindingOutput(ctx, c, "app", svc, `
 			echo x | socat -t2 - UDP:dns.app:53 2>/dev/null | head -n1
 			socat -u TCP:web.app:80 -`)
@@ -656,14 +697,14 @@ func (ServiceEndpointSuite) TestBindings(ctx context.Context, t *testctx.T) {
 
 	t.Run("a unix endpoint at another path", func(ctx context.Context, t *testctx.T) {
 		svc := unixTextService(c, "/run/api.sock", "unix", 0)
-		svc = svc.WithEndpoint("api", svc.Endpoint("api").WithUnixPath("/tmp/other.sock"))
+		svc = svc.WithEndpoint("api", svc.EndpointByName("api").WithUnixPath("/tmp/other.sock"))
 		out, err := bindingOutput(ctx, c, "app", svc, "socat -u UNIX-CONNECT:/tmp/other.sock -; test -e /run/api.sock || echo none")
 		require.NoError(t, err, out)
 		require.Equal(t, "unix\nnone\n", out)
 	})
 
 	t.Run("a TCP endpoint as a unix socket", func(ctx context.Context, t *testctx.T) {
-		svc := one.WithEndpoint("tcp-80", one.Endpoint("tcp-80").WithUnixPath("/run/web.sock"))
+		svc := one.WithEndpoint("tcp-80", one.EndpointByName("tcp-80").WithUnixPath("/run/web.sock"))
 		out, err := bindingOutput(ctx, c, "app", svc, "socat -u UNIX-CONNECT:/run/web.sock -; socat -u TCP:app:80 -")
 		require.NoError(t, err, out)
 		require.Equal(t, "one\none\n", out)
@@ -671,7 +712,7 @@ func (ServiceEndpointSuite) TestBindings(ctx context.Context, t *testctx.T) {
 
 	t.Run("a unix endpoint as a TCP port", func(ctx context.Context, t *testctx.T) {
 		svc := unixTextService(c, "/run/api.sock", "unix", 0)
-		svc = svc.WithEndpoint("api", svc.Endpoint("api").WithTCPPort(8000).WithoutUnixPath())
+		svc = svc.WithEndpoint("api", svc.EndpointByName("api").WithTCPPort(8000).WithoutUnixPath())
 		out, err := bindingOutput(ctx, c, "app", svc, "socat -u TCP:api.app:8000 -; test -e /run/api.sock || echo none")
 		require.NoError(t, err, out)
 		require.Equal(t, "unix\nnone\n", out)
@@ -731,7 +772,7 @@ func (ServiceEndpointSuite) TestBindings(ctx context.Context, t *testctx.T) {
 	t.Run("a direct service has the host name of its container", func(ctx context.Context, t *testctx.T) {
 		web := newWeb()
 		// The container serves every endpoint at its own port.
-		svc := web.WithEndpoint("http", web.Endpoint("tcp-80").WithAppProtocol("http"))
+		svc := web.WithEndpoint("http", web.EndpointByName("tcp-80").WithAppProtocol("http"))
 		hn, err := svc.Hostname(ctx)
 		require.NoError(t, err)
 		webHn, err := web.Hostname(ctx)
@@ -784,7 +825,7 @@ func (ServiceEndpointSuite) TestBindings(ctx context.Context, t *testctx.T) {
 		require.Equal(t, "extra\nweb\nnamed-web:7000 refused\n", out)
 
 		// A direct service of the container has the name of the container.
-		direct := named.WithEndpoint("http", named.Endpoint("tcp-80").WithAppProtocol("http"))
+		direct := named.WithEndpoint("http", named.EndpointByName("tcp-80").WithAppProtocol("http"))
 		hn, err = direct.Hostname(ctx)
 		require.NoError(t, err)
 		require.Equal(t, "named-web", hn)
@@ -792,8 +833,8 @@ func (ServiceEndpointSuite) TestBindings(ctx context.Context, t *testctx.T) {
 
 	t.Run("port conflict fails", func(ctx context.Context, t *testctx.T) {
 		svc := q.Service().
-			WithEndpoint("one", one.Endpoint("tcp-80")).
-			WithEndpoint("two", two.Endpoint("tcp-80"))
+			WithEndpoint("one", one.EndpointByName("tcp-80")).
+			WithEndpoint("two", two.EndpointByName("tcp-80"))
 		_, err := bindingOutput(ctx, c, "app", svc, "true")
 		requireErrOut(t, err, "same TCP port 80")
 	})
@@ -817,7 +858,7 @@ func (ServiceEndpointSuite) TestBindings(ctx context.Context, t *testctx.T) {
 	})
 
 	t.Run("random port fails", func(ctx context.Context, t *testctx.T) {
-		svc := q.Service().WithEndpoint("one", one.Endpoint("tcp-80").WithTCPPort(0))
+		svc := q.Service().WithEndpoint("one", one.EndpointByName("tcp-80").WithTCPPort(0))
 		_, err := bindingOutput(ctx, c, "app", svc, "true")
 		requireErrOut(t, err, "random port")
 	})
@@ -829,7 +870,7 @@ func (ServiceEndpointSuite) TestServiceEndpointVariable(ctx context.Context, t *
 	c := connect(ctx, t)
 	q := core.NewQuery(c)
 	web := textService(c, 8080, "web")
-	http := web.WithEndpoint("http", web.Endpoint("tcp-8080").WithAppProtocol("http")).WithoutEndpoint("tcp-8080")
+	http := web.WithEndpoint("http", web.EndpointByName("tcp-8080").WithAppProtocol("http")).WithoutEndpoint("tcp-8080")
 	base := socatContainer(c).WithServiceBinding("api", http)
 
 	env := func(t *testctx.T, ctr *core.Container) string {
@@ -891,24 +932,29 @@ func (ServiceEndpointSuite) TestServiceEndpointVariable(ctx context.Context, t *
 func (ServiceEndpointSuite) TestMappedTunnel(ctx context.Context, t *testctx.T) {
 	c := connect(ctx, t)
 	q := core.NewQuery(c)
-	svc := socatContainer(c).AsService(core.ContainerAsServiceOpts{Args: []string{"socat", "TCP-LISTEN:8080,fork,reuseaddr", "SYSTEM:echo web"}})
-	names, err := svc.Endpoints(ctx)
+	// The tunnel uses endpoint names, even when several ports are assigned at startup.
+	web := textService(c, 8080, "web")
+	api := textService(c, 8081, "api")
+	svc := q.Service().
+		WithEndpoint("web", web.EndpointByName("tcp-8080").WithTCPPort(0)).
+		WithEndpoint("api", api.EndpointByName("tcp-8081").WithTCPPort(0))
+	tun, err := q.Host().Tunnel(svc).Start(ctx)
 	require.NoError(t, err)
-	require.NotContains(t, names, "tcp-8080")
-	tun := q.Host().Tunnel(svc, core.HostTunnelOpts{Ports: []core.PortForward{{Backend: 8080, Protocol: core.NetworkProtocolTcp}}})
 	defer tun.Stop(ctx)
-	addr, err := tun.Address(ctx, "tcp-0")
-	require.NoError(t, err)
-	require.Eventually(t, func() bool {
-		conn, err := net.DialTimeout("tcp", addr, time.Second)
-		if err != nil {
-			return false
-		}
+	addrs := map[string]string{}
+	for _, name := range []string{"web", "api"} {
+		addr, err := tun.Address(ctx, name)
+		require.NoError(t, err)
+		addrs[name] = addr
+		conn, err := net.DialTimeout("tcp", addr, 10*time.Second)
+		require.NoError(t, err)
 		defer conn.Close()
-		conn.SetDeadline(time.Now().Add(time.Second))
-		b, err := io.ReadAll(conn)
-		return err == nil && string(b) == "web\n"
-	}, time.Minute, time.Second)
+		require.NoError(t, conn.SetDeadline(time.Now().Add(10*time.Second)))
+		out, err := io.ReadAll(conn)
+		require.NoError(t, err)
+		require.Equal(t, name+"\n", string(out))
+	}
+	require.NotEqual(t, addrs["web"], addrs["api"])
 }
 
 func (ServiceEndpointSuite) TestHostTunnel(ctx context.Context, t *testctx.T) {
@@ -935,9 +981,31 @@ func (ServiceEndpointSuite) TestHostTunnel(ctx context.Context, t *testctx.T) {
 		return string(out), err
 	}
 
+	t.Run("port selection belongs to the service", func(ctx context.Context, t *testctx.T) {
+		var res struct {
+			Host struct {
+				Fields []struct {
+					Name string
+					Args []struct{ Name string }
+				}
+			}
+		}
+		err := c.Do(ctx, &dagger.Request{Query: `{ host: __type(name: "Host") { fields { name args { name } } } }`}, &dagger.Response{Data: &res})
+		require.NoError(t, err)
+		var args []string
+		for _, field := range res.Host.Fields {
+			if field.Name == "tunnel" {
+				for _, arg := range field.Args {
+					args = append(args, arg.Name)
+				}
+			}
+		}
+		require.ElementsMatch(t, []string{"service", "allInterfaces"}, args)
+	})
+
 	t.Run("random port", func(ctx context.Context, t *testctx.T) {
 		web := newWeb()
-		svc := web.WithEndpoint("tcp-80", web.Endpoint("tcp-80").WithTCPPort(0))
+		svc := web.WithEndpoint("tcp-80", web.EndpointByName("tcp-80").WithTCPPort(0))
 		tunnel, err := q.Host().Tunnel(svc).Start(ctx)
 		require.NoError(t, err)
 		addr, err := tunnel.Address(ctx, "tcp-80")
@@ -994,7 +1062,7 @@ func (ServiceEndpointSuite) TestHostTunnel(ctx context.Context, t *testctx.T) {
 	t.Run("endpoint port", func(ctx context.Context, t *testctx.T) {
 		web := newWeb()
 		port := freeHostPort(t)
-		svc := q.Service().WithEndpoint("web", web.Endpoint("tcp-80").WithTCPPort(port))
+		svc := q.Service().WithEndpoint("web", web.EndpointByName("tcp-80").WithTCPPort(port))
 		tunnel, err := q.Host().Tunnel(svc).Start(ctx)
 		require.NoError(t, err)
 		defer tunnel.Stop(ctx)
@@ -1008,7 +1076,7 @@ func (ServiceEndpointSuite) TestHostTunnel(ctx context.Context, t *testctx.T) {
 
 	t.Run("address starts the tunnel", func(ctx context.Context, t *testctx.T) {
 		web := newWeb()
-		svc := web.WithEndpoint("tcp-80", web.Endpoint("tcp-80").WithTCPPort(0))
+		svc := web.WithEndpoint("tcp-80", web.EndpointByName("tcp-80").WithTCPPort(0))
 		tunnel := q.Host().Tunnel(svc)
 		addr, err := tunnel.Address(ctx, "tcp-80")
 		require.NoError(t, err)
@@ -1022,7 +1090,7 @@ func (ServiceEndpointSuite) TestHostTunnel(ctx context.Context, t *testctx.T) {
 		web := newWeb()
 		sockPath := hostEchoSocket(t)
 		svc := q.Service().
-			WithEndpoint("web", web.Endpoint("tcp-80").WithTCPPort(0)).
+			WithEndpoint("web", web.EndpointByName("tcp-80").WithTCPPort(0)).
 			WithEndpoint("echo", q.Host().UnixSocket(sockPath).AsServiceEndpoint().WithTCPPort(0)).
 			WithEndpoint("upper", q.Container().From(alpineImage).
 				AsStdioServer(core.ContainerAsStdioServerOpts{Args: []string{"tr", "a-z", "A-Z"}}).WithTCPPort(0))
@@ -1064,7 +1132,7 @@ func (ServiceEndpointSuite) TestHostTunnel(ctx context.Context, t *testctx.T) {
 
 	t.Run("unknown endpoint fails", func(ctx context.Context, t *testctx.T) {
 		web := newWeb()
-		svc := web.WithEndpoint("tcp-80", web.Endpoint("tcp-80").WithTCPPort(0))
+		svc := web.WithEndpoint("tcp-80", web.EndpointByName("tcp-80").WithTCPPort(0))
 		tunnel, err := q.Host().Tunnel(svc).Start(ctx)
 		require.NoError(t, err)
 		defer tunnel.Stop(ctx)
@@ -1074,16 +1142,14 @@ func (ServiceEndpointSuite) TestHostTunnel(ctx context.Context, t *testctx.T) {
 
 	t.Run("IP level fails", func(ctx context.Context, t *testctx.T) {
 		web := newWeb()
-		svc := web.WithEndpoint("tcp-80", web.Endpoint("tcp-80").WithForwardLevel(core.ForwardLevelIp))
+		svc := web.WithEndpoint("tcp-80", web.EndpointByName("tcp-80").WithForwardLevel(core.ForwardLevelIp))
 		_, err := q.Host().Tunnel(svc).Start(ctx)
-		requireErrOut(t, err, "forward level IP")
-		_, err = q.Host().Tunnel(svc, core.HostTunnelOpts{Ports: []core.PortForward{{Backend: 80, Frontend: 80, Protocol: core.NetworkProtocolTcp}}}).Start(ctx)
 		requireErrOut(t, err, "forward level IP")
 	})
 
 	t.Run("one client starts one tunnel for one service", func(ctx context.Context, t *testctx.T) {
 		web := newWeb()
-		svc := web.WithEndpoint("tcp-80", web.Endpoint("tcp-80").WithTCPPort(0))
+		svc := web.WithEndpoint("tcp-80", web.EndpointByName("tcp-80").WithTCPPort(0))
 		a, err := q.Host().Tunnel(svc).Start(ctx)
 		require.NoError(t, err)
 		addrA, err := a.Address(ctx, "tcp-80")
@@ -1111,7 +1177,7 @@ func (ServiceEndpointSuite) TestHostTunnel(ctx context.Context, t *testctx.T) {
 			WithExposedPort(80).
 			WithExposedPort(53, core.ContainerWithExposedPortOpts{Protocol: core.NetworkProtocolUdp}).
 			AsService(core.ContainerAsServiceOpts{Args: []string{"socat", "TCP-LISTEN:80,fork,reuseaddr", "SYSTEM:echo web"}})
-		svc = svc.WithEndpoint("tcp-80", svc.Endpoint("tcp-80").WithTCPPort(0))
+		svc = svc.WithEndpoint("tcp-80", svc.EndpointByName("tcp-80").WithTCPPort(0))
 		tunnel, err := q.Host().Tunnel(svc).Start(ctx)
 		require.NoError(t, err)
 		defer tunnel.Stop(ctx)
@@ -1218,7 +1284,7 @@ func (ServiceEndpointSuite) TestOldAPIView(ctx context.Context, t *testctx.T) {
 	t.Run("v1.0.0-beta.31 endpoint(port) works on a direct service", func(ctx context.Context, t *testctx.T) {
 		c := connect(ctx, t)
 		web := textService(c, 80, "web")
-		svc := web.WithEndpoint("http", web.Endpoint("tcp-80").WithAppProtocol("http"))
+		svc := web.WithEndpoint("http", web.EndpointByName("tcp-80").WithAppProtocol("http"))
 		id, err := svc.ID(ctx)
 		require.NoError(t, err)
 		hn, err := web.Hostname(ctx)
@@ -1238,8 +1304,8 @@ func (ServiceEndpointSuite) TestOldAPIView(ctx context.Context, t *testctx.T) {
 
 		// With two backends, IP endpoints do not listen on the composite host.
 		mixed := core.NewQuery(c).Service().
-			WithEndpoint("web", web.Endpoint("tcp-80").WithForwardLevel(core.ForwardLevelIp)).
-			WithEndpoint("other", textService(c, 81, "other").Endpoint("tcp-81"))
+			WithEndpoint("web", web.EndpointByName("tcp-80").WithForwardLevel(core.ForwardLevelIp)).
+			WithEndpoint("other", textService(c, 81, "other").EndpointByName("tcp-81"))
 		mixedID, err := mixed.ID(ctx)
 		require.NoError(t, err)
 		err = old.Do(ctx, &dagger.Request{
@@ -1258,15 +1324,15 @@ func (ServiceEndpointSuite) TestOldAPIView(ctx context.Context, t *testctx.T) {
 		require.NoError(t, err)
 	})
 
-	// v1.0.0-beta.33 is the first view with endpoint(name).
+	// The first view with named endpoints no longer has the old URL field.
 	t.Run("v1.0.0-beta.33 has the new form", func(ctx context.Context, t *testctx.T) {
 		_, err := testutil.Query[oldEndpoint](t,
 			"{"+fmt.Sprintf(ctrQuery, `endpoint(port: 80)`)+"}", nil,
 			dagger.WithVersionOverride("v1.0.0-beta.33"))
-		requireErrOut(t, err, `Unknown argument "port"`)
+		requireErrOut(t, err, `Cannot query field "endpoint"`)
 	})
 
-	t.Run("the new view has endpoint(name)", func(ctx context.Context, t *testctx.T) {
+	t.Run("the new view has endpointByName(name)", func(ctx context.Context, t *testctx.T) {
 		_, err := testutil.Query[oldEndpoint](t,
 			"{"+fmt.Sprintf(ctrQuery, `endpoint(port: 80)`)+"}", nil)
 		require.Error(t, err)
@@ -1284,7 +1350,7 @@ func (ServiceEndpointSuite) TestOldAPIView(ctx context.Context, t *testctx.T) {
 			}
 		}
 		res, err := testutil.Query[newEndpoint](t,
-			"{"+fmt.Sprintf(ctrQuery, `endpoint(name: "tcp-80") { tcpPort }`)+"}", nil)
+			"{"+fmt.Sprintf(ctrQuery, `endpoint: endpointByName(name: "tcp-80") { tcpPort }`)+"}", nil)
 		require.NoError(t, err)
 		require.Equal(t, 80, res.Container.From.WithExposedPort.AsService.Endpoint.TCPPort)
 	})
@@ -1396,7 +1462,7 @@ func (ServiceEndpointSuite) TestUpComposite(ctx context.Context, t *testctx.T) {
 	webService := func(ctx context.Context, t *testctx.T, port int) *core.Service {
 		c := connect(ctx, t)
 		web := textService(c, 80, "web")
-		return core.NewQuery(c).Service().WithEndpoint("web", web.Endpoint("tcp-80").WithTCPPort(port))
+		return core.NewQuery(c).Service().WithEndpoint("web", web.EndpointByName("tcp-80").WithTCPPort(port))
 	}
 
 	t.Run("random", func(ctx context.Context, t *testctx.T) {
@@ -1414,13 +1480,11 @@ func (ServiceEndpointSuite) TestUpComposite(ctx context.Context, t *testctx.T) {
 		require.Error(t, <-done)
 	})
 
-	t.Run("endpoint ports on the host", func(ctx context.Context, t *testctx.T) {
-		port := freeHostPort(t)
-		svc := webService(ctx, t, port)
+	checkUp := func(ctx context.Context, t *testctx.T, svc *core.Service, port int, opts ...core.ServiceUpOpts) {
 		upCtx, cancel := context.WithCancel(ctx)
 		defer cancel()
 		done := make(chan error, 1)
-		go func() { done <- svc.Up(upCtx) }()
+		go func() { done <- svc.Up(upCtx, opts...) }()
 		addr := fmt.Sprintf("127.0.0.1:%d", port)
 		deadline := time.NewTimer(2 * time.Minute)
 		defer deadline.Stop()
@@ -1449,5 +1513,17 @@ func (ServiceEndpointSuite) TestUpComposite(ctx context.Context, t *testctx.T) {
 		case <-time.After(30 * time.Second):
 			t.Fatal("Service.up did not return after cancel")
 		}
+	}
+	t.Run("endpoint ports on the host", func(ctx context.Context, t *testctx.T) {
+		port := freeHostPort(t)
+		checkUp(ctx, t, webService(ctx, t, port), port)
+	})
+	t.Run("explicit and automatic bindings of one endpoint", func(ctx context.Context, t *testctx.T) {
+		port := freeHostPort(t)
+		checkUp(ctx, t, webService(ctx, t, 80), port, core.ServiceUpOpts{Ports: []core.PortForward{
+			{Backend: 80, Frontend: port, Protocol: core.NetworkProtocolTcp},
+			{Backend: 80, Protocol: core.NetworkProtocolTcp},
+			{Backend: 80, Protocol: core.NetworkProtocolTcp},
+		}})
 	})
 }

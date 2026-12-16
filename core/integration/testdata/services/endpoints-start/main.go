@@ -21,6 +21,6 @@ func web(body string) *dagger.Service {
 // +up
 func (m *EndpointsStart) App() *dagger.Service {
 	return dag.Service().
-		WithEndpoint("web", web("endpoint-web").Endpoint("tcp-8080").WithAppProtocol("http")).
-		WithEndpoint("raw", web("endpoint-raw").Endpoint("tcp-8080").WithForwardLevel(dagger.ForwardLevelIp))
+		WithEndpoint("web", web("endpoint-web").EndpointByName("tcp-8080").WithAppProtocol("http")).
+		WithEndpoint("raw", web("endpoint-raw").EndpointByName("tcp-8080").WithForwardLevel(dagger.ForwardLevelIp))
 }

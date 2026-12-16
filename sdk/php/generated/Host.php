@@ -92,13 +92,10 @@ class Host extends Client\AbstractObject implements Client\IdAble, Node
      *
      * It fails for an endpoint at the forward level IP. It skips UDP endpoints.
      */
-    public function tunnel(Service $service, ?array $ports = null, ?bool $allInterfaces = false): HostTunnel
+    public function tunnel(Service $service, ?bool $allInterfaces = false): HostTunnel
     {
         $innerQueryBuilder = new \Dagger\Client\QueryBuilder('tunnel');
         $innerQueryBuilder->setArgument('service', $service);
-        if (null !== $ports) {
-        $innerQueryBuilder->setArgument('ports', $ports);
-        }
         if (null !== $allInterfaces) {
         $innerQueryBuilder->setArgument('allInterfaces', $allInterfaces);
         }

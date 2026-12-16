@@ -104,7 +104,6 @@ func runServices(ctx context.Context, dag *dagger.Client, services *core.Artifac
 	// port that a later service needs. Several host ports can map to one
 	// backend port, so keep the host port as the key.
 	tunnels := make([]*core.Service, len(results))
-	forwards := make([][]core.PortForward, len(results))
 	endpoints := make([][]startEndpoint, len(results))
 	claimed := map[int]string{}
 	mappings := make([]map[int]int, len(results))
@@ -144,8 +143,13 @@ func runServices(ctx context.Context, dag *dagger.Client, services *core.Artifac
 			return err
 		}
 		if len(mappings[i]) > 0 {
-			tunnels[i] = service
-			forwards[i], endpoints[i], err = mappedStartService(eps, mappings[i])
+			// A mapping selects among endpoints that can be forwarded over TCP.
+			for _, ep := range eps {
+				if ep.ForwardLevel == core.ForwardLevelIp {
+					service = service.WithoutEndpoint(ep.Name)
+				}
+			}
+			tunnels[i], endpoints[i], err = mappedStartService(ctx, query, service, mappings[i])
 			if err != nil {
 				return fmt.Errorf("%s: %w", result.Artifact.URI, err)
 			}
@@ -161,7 +165,7 @@ func runServices(ctx context.Context, dag *dagger.Client, services *core.Artifac
 		jobs.Go(func() (err error) {
 			serviceCtx, span := Tracer().Start(runCtx, result.Artifact.URI, trace.WithAttributes(attribute.String(telemetryattrs.ServiceNameAttr, result.Artifact.URI), attribute.Bool(telemetry.UIRollUpLogsAttr, true)))
 			defer telemetry.EndWithCause(span, &err)
-			tunnel, err := core.NewQuery(dag).Host().Tunnel(tunnels[i], core.HostTunnelOpts{AllInterfaces: startAllInterfaces, Ports: forwards[i]}).Start(serviceCtx)
+			tunnel, err := core.NewQuery(dag).Host().Tunnel(tunnels[i], core.HostTunnelOpts{AllInterfaces: startAllInterfaces}).Start(serviceCtx)
 			if err != nil {
 				return err
 			}
@@ -224,28 +228,31 @@ func automaticStartService(uri string, service *core.Service, eps []startEndpoin
 	return service, selected, nil
 }
 
-// Explicit workspace mappings can target ports that the container did
-// not declare. The engine validates the backend and its forwarding policy.
-func mappedStartService(eps []startEndpoint, mappings map[int]int) ([]core.PortForward, []startEndpoint, error) {
-	var ports []core.PortForward
-	var selected []startEndpoint
+// mappedStartService exposes only the endpoints the workspace requested.
+// Give each mapping its own name so that HostTunnel.address can report
+// each listener even when they share a backend.
+func mappedStartService(ctx context.Context, query *core.Query, source *core.Service, mappings map[int]int) (*core.Service, []startEndpoint, error) {
+	service := query.Service()
+	selected := make([]startEndpoint, 0, len(mappings))
 	for _, host := range slices.Sorted(maps.Keys(mappings)) {
 		backend := mappings[host]
-		ep := startEndpoint{Name: "tcp-" + strconv.Itoa(backend), TCPPort: &backend}
-		for _, candidate := range eps {
-			if candidate.TCPPort != nil && *candidate.TCPPort == backend {
-				ep = candidate
-				break
-			}
-		}
 		if host != 0 && !hostPortFree(host) {
-			return nil, nil, fmt.Errorf("endpoint %q needs port %d, which another process uses", ep.Name, host)
+			return nil, nil, fmt.Errorf("service needs port %d, which another process uses", host)
 		}
-		ports = append(ports, core.PortForward{Frontend: host, Backend: backend, Protocol: core.NetworkProtocolTcp})
+		endpoint := source.EndpointByPort(backend)
+		protocol, err := endpoint.AppProtocol(ctx)
+		if err != nil {
+			return nil, nil, fmt.Errorf("cannot map host port %d to service port %d: %w", host, backend, err)
+		}
+		ep := startEndpoint{TCPPort: &backend, AppProtocol: &protocol}
+		if host != backend {
+			endpoint = endpoint.WithTCPPort(host)
+		}
 		ep.Name = "tcp-" + strconv.Itoa(host)
+		service = service.WithEndpoint(ep.Name, endpoint)
 		selected = append(selected, ep)
 	}
-	return ports, selected, nil
+	return service, selected, nil
 }
 
 // startEndpoint is an endpoint of a service that dagger start runs.
@@ -290,7 +297,7 @@ func serviceEndpoints(ctx context.Context, dag *dagger.Client, id core.ID) ([]st
 		}
 		err := dag.Do(ctx, &dagger.Request{
 			Query: `query($id: ID!, $name: String!) { node(id: $id) { ... on Service {
-				endpoint(name: $name) { tcpPort appProtocol forwardLevel }
+				endpoint: endpointByName(name: $name) { tcpPort appProtocol forwardLevel }
 			} } }`,
 			Variables: map[string]any{"id": id, "name": name},
 		}, &dagger.Response{Data: &res})
