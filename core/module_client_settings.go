@@ -29,6 +29,10 @@ func (mod *Module) ApplyClientSettingNames(ctx context.Context, dag *dagql.Serve
 		if !mod.isClientSetting(arg.Self()) {
 			continue
 		}
+		_, val, _ := lookupConfigCaseInsensitive(mod.WorkspaceConfig, arg.Self().OriginalName, arg.Self().Name)
+		if _, isEnv := envSettingName(arg.Self(), val); isEnv && !arg.Self().TypeDef.Self().Optional && arg.Self().DefaultValue == nil {
+			mod.RequiredEnvSettings = append(mod.RequiredEnvSettings, arg.Self().Name)
+		}
 		var err error
 		updated, _, err = mod.patchFunctionArg(ctx, dag, updated, arg.Self().Name, func(arg dagql.ObjectResult[*FunctionArg]) (dagql.ObjectResult[*FunctionArg], error) {
 			return optionalWithoutDefault(ctx, dag, arg)

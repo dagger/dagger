@@ -314,6 +314,12 @@ func (ModuleLoadingSuite) TestClientSettings(ctx context.Context, t *testctx.T) 
 		requireErrOut(t, err, missingRegion+`",`)
 	})
 
+	t.Run("a required env:// setting whose variable is unset fails the call", func(ctx context.Context, t *testctx.T) {
+		config := clientSettingsCallerConfig("\n[modules.shop.settings]\nregion = \"env://SHOP_REGION\"\n")
+		_, err := call(workdir(t, config), "describe")
+		requireErrOut(t, err, "(env://SHOP_REGION is not set)")
+	})
+
 	t.Run("a copy of the caller that a module loads itself gets none", func(ctx context.Context, t *testctx.T) {
 		ctr := workdir(t, clientSettingsCallerConfig(clientSettingsAll)).WithNewFile("caller/forge.go", clientForgeSource)
 		for _, route := range clientForgeRoutes {
