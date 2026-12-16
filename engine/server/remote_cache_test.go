@@ -7,6 +7,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/containerd/containerd/v2/core/snapshots/storage"
@@ -316,27 +317,59 @@ func TestRemoteCacheGracefulStopLetsExportsFinish(t *testing.T) {
 // An export that doesn't finish gets until the stop's deadline less the
 // reserve, and is then canceled; the stop still ends cleanly before its
 // deadline.
+//
+// The reserve is what the rest of the stop has after the cutoff, and the rest
+// of the stop takes the longer the more the machine is loaded: closing the
+// dagql cache writes to disk, a few milliseconds on an idle machine and
+// hundreds under the whole package's parallel run. So the reserve is nine
+// seconds, and the export's cutoff is a second after the context began.
+//
+// A run of the whole server on a loaded machine cannot read when the cutoff
+// came, so this test only requires that it came no sooner than the deadline
+// less the reserve, and TestRemoteCacheDrainExportsCutsOffAtTheReserve reads
+// the time itself.
 func TestRemoteCacheGracefulStopCutsOffExportsAtTheReserve(t *testing.T) {
 	t.Parallel()
 	srv := newGracefulStopServer(t, filepath.Join(t.TempDir(), "cache.db"))
 	exported := slowExport(t, srv, nil)
-	srv.remoteCacheAdapter.stopReserve = time.Second
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	srv.remoteCacheAdapter.stopReserve = 9 * time.Second
+	begin := time.Now()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	deadline, _ := ctx.Deadline()
 
 	srv.BeginGracefulStop()
 	stopped := make(chan error, 1)
 	go func() { stopped <- srv.GracefulStop(ctx) }()
-	// The export lives until the cutoff, a second before the deadline.
+	// The export lives until the cutoff, a second after the context began, so
+	// that it ends no sooner than that after begin, however late this test
+	// goes on.
 	select {
 	case err := <-exported:
-		t.Fatalf("the export ended before the cutoff: %v", err)
-	case <-time.After(500 * time.Millisecond):
+		require.ErrorIs(t, err, errServerShuttingDown)
+		require.GreaterOrEqual(t, time.Since(begin), time.Second, "the export ended before the cutoff")
+	case <-time.After(30 * time.Second):
+		t.Fatal("the export was never cut off")
 	}
-	require.ErrorIs(t, <-exported, errServerShuttingDown)
 	require.NoError(t, <-stopped)
 	require.True(t, time.Now().Before(deadline), "the stop ended past its deadline")
+}
+
+// The drain gives up on exports at the deadline less the reserve, no sooner
+// and no later. It runs on virtual time, so it reads the time of the cutoff
+// exactly.
+func TestRemoteCacheDrainExportsCutsOffAtTheReserve(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		a := &RemoteCacheAdapter{bridge: &dagql.RemoteCacheBridge{}, stopReserve: 9 * time.Second}
+		a.exports.begin()
+		defer a.exports.end()
+		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+		defer cancel()
+
+		start := time.Now()
+		require.False(t, a.drainExports(ctx), "an export that never ends was waited for")
+		require.Equal(t, time.Second, time.Since(start), "the exports were cut off at the wrong time")
+	})
 }
 
 // Closing waits for an operation that begins while it waits, and refuses
