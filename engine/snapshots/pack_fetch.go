@@ -25,13 +25,15 @@ import (
 const (
 	// packLeaseTTL is how long a read's lease keeps the pack's members, from
 	// before the read, for the imports that need them; packReadLimit bounds
-	// the read itself, waiting for a slot included, so that the lease always
-	// outlives it.
+	// the read itself, waiting for a slot to read a pack whole included, so
+	// that the lease always outlives it.
 	packLeaseTTL = 10 * time.Minute
-	// packReads is how many packs the engine reads at once, and packMaxBytes
-	// the largest pack it reads: as large as the service packs, 16 MiB, so
-	// that a chain's content blobs and listings, most far smaller than a
-	// layer's tar, travel in as few objects as today's layers.
+	// packReads is how many packs the engine reads whole at once, and
+	// packMaxBytes the largest pack it reads whole: as large as the service
+	// packs, 16 MiB, so that a chain's content blobs and listings, most far
+	// smaller than a layer's tar, travel in as few objects as today's layers.
+	// Reads of a pack's header and spans, which are far smaller, are not
+	// bounded across packs.
 	packReads    = 8
 	packMaxBytes = 16 << 20
 	// packFetchMisses bounds the reads one import makes for a member a read
@@ -70,7 +72,7 @@ func bodyResumes(body io.Closer) int {
 }
 
 // PackProvider is a content provider some of whose blobs are stored in
-// packs: one object holding several small blobs, read whole.
+// packs: one object holding several small blobs.
 type PackProvider interface {
 	// PackOf returns the ID of the pack that holds blob, if one does.
 	PackOf(blob digest.Digest) (digest.Digest, bool)
@@ -78,9 +80,9 @@ type PackProvider interface {
 	OpenPack(ctx context.Context, blob digest.Digest) (io.ReadCloser, error)
 }
 
-// PackRangeProvider is a PackProvider that also reads part of a pack, so a
-// chain that needs a small share of a pack reads only its own members
-// (chainPacks).
+// PackRangeProvider is a PackProvider that also reads part of a pack, so that
+// imports that need a small share of a pack read only their members of it
+// (planPackSpans).
 type PackRangeProvider interface {
 	PackProvider
 	// OpenPackRange opens size bytes of the pack that holds blob, from off.
@@ -166,57 +168,425 @@ func (h *packHeaders) keep(id digest.Digest, members []pack.Member, size int64) 
 	}
 }
 
-// chainPacks is how one chain import reads the packs that hold its blobs: a
-// pack the chain needs at least half the bytes of is read whole, as any
-// import reads a pack (downloadPackedContent), and from any other only the
-// chain's members, in ranges (packPlan). The packs the service fills are an
-// upload's missing blobs, up to 16 MiB, so one chain's members can be a
-// small share of a pack; on the remote cache's bench, reading whole every
-// pack the dev engine's chain touched read 936 MB for its 620 MB.
-type chainPacks struct {
-	mu    sync.Mutex
-	plans map[digest.Digest]*packPlan
-}
-
-func (c *chainPacks) plan(id digest.Digest) *packPlan {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.plans == nil {
-		c.plans = map[digest.Digest]*packPlan{}
-	}
-	p := c.plans[id]
-	if p == nil {
-		p = &packPlan{done: make(chan struct{}), reading: make(chan struct{}, 1)}
-		c.plans[id] = p
-	}
-	return p
-}
-
-// packPlan is how one chain reads one pack, decided once from the pack's
-// header: whole, or by its spans. A pack the header's range held whole is
-// stored from it. Set before done is closed.
+// packFetches reads each pack once for all the imports of an engine that need
+// it. The reads of one pack are rounds, one after another. A round reads what
+// the imports that joined it before it began reading need, together: the
+// union of the members their chains need of the pack, whole when that is at
+// least half the pack's bytes, else by spans of those members. An import that
+// needs the pack while a round reads joins that round if its read covers the
+// import's blob, and else the round after it. A round writes the members it
+// reads into the content store under a lease created before it, which expires
+// packLeaseTTL later: the imports waiting for the round link their members to
+// their own leases once it ends, and the imports that need the other members
+// within that time find them in the store. The lease is labeled as a
+// transfer, so an engine start drops it.
 //
-// The chain reads the pack's spans one after another, through reading: a
-// pack is one read of the blob store in flight however it is read, as a
-// chain's downloads ahead count it (chainAheadWindow).
-type packPlan struct {
-	once    sync.Once
-	done    chan struct{}
-	err     error
-	whole   bool
-	stored  bool
-	spans   map[digest.Digest]*packSpan
-	reading chan struct{}
+// The imports of one chain need a pack through different blobs, and so do the
+// chains that share one, each from its own provider. Without a shared round,
+// each reads the pack's header and its own members of it: an engine that
+// imports hundreds of chains at once sends the object store hundreds of
+// requests for one pack.
+type packFetches struct {
+	mu     sync.Mutex
+	queues map[digest.Digest]*packQueue
+	// slots bounds the rounds that read a pack whole at once, packReads.
+	slots chan struct{}
+	// headers are the headers of the packs read, kept for later reads.
+	headers packHeaders
 }
 
-// packSpan is a range of a pack holding some of a chain's members, read
-// once; done is closed once err is set.
+// packQueue is the rounds of one pack that have not ended: the one that reads,
+// once it has claimed the imports that joined it, and the one that follows,
+// which collects the imports that need the pack until its read begins. One
+// goroutine runs them in turn (runPackQueue). Under packFetches.mu.
+type packQueue struct {
+	running *packRound
+	filling *packRound
+}
+
+// packRound is one read of a pack, for the imports that joined it.
+type packRound struct {
+	id     digest.Digest
+	ctx    context.Context
+	cancel context.CancelCauseFunc
+	done   chan struct{}
+
+	// provider and blob are what the round reads the pack through: the
+	// provider of the oldest import still waiting when the round begins to
+	// read, and the member that import needs, whose address is the pack's.
+	// Only the round's own goroutine uses them.
+	provider PackProvider
+	blob     digest.Digest
+
+	// Set before done is closed: the round's error, and the members the
+	// pack's header listed, which stays nil when the round found every blob
+	// it was to read stored already.
+	err    error
+	listed map[digest.Digest]bool
+
+	// Under packFetches.mu. waiters are the imports that joined, oldest first,
+	// those that left included. refs counts the imports waiting on the round
+	// and joined every one that ever did. What the round reads is set once,
+	// when it claims, from the waiters that still wait then: needs is their
+	// blobs and their chains' other blobs of the pack, and wantWhole is whether
+	// one of them needs the pack whole, as a prefetch does, which relies on the
+	// first blob it downloads to bring the pack's others. whole is set once
+	// the round reads every member of the pack, which then covers any blob. An
+	// import that joins after the claim is covered by what the round reads, and
+	// is a waiter the round may read through until its first request. Once
+	// abandoned, no import joins the round, and once finished it has ended.
+	waiters      []*packWaiter
+	refs, joined int
+	needs        map[digest.Digest]struct{}
+	wantWhole    bool
+	whole        bool
+	abandoned    bool
+	finished     bool
+}
+
+// packWaiter is one import's hold of a round: the provider it reads the pack
+// through, the member it needs, and the chain it needs it for, whose other
+// members of the pack it needs too (need), or no chain for a prefetch. Under
+// packFetches.mu, left is set once the import stops waiting.
+type packWaiter struct {
+	round    *packRound
+	provider PackProvider
+	blob     digest.Digest
+	owner    *ExportChain
+	need     []digest.Digest
+	left     bool
+}
+
+// packContentError is a read's failure that is the pack's content: its
+// provider, its bytes, or a member's digest. Other failures, of the local
+// store or leases, are the engine's own and are returned as they are.
+type packContentError struct {
+	stage string
+	err   error
+}
+
+func (e *packContentError) Error() string { return e.err.Error() }
+func (e *packContentError) Unwrap() error { return e.err }
+
+// providerError is err, a failure of the provider's request for the pack, as
+// the pack's content failure. The provider names the layer of the import whose
+// blob it was asked for in the failure it returns, and the imports that share
+// the round each name their own, so the round keeps the stage and the cause.
+func providerError(err error) *packContentError {
+	var contentErr *ChainContentError
+	if errors.As(err, &contentErr) {
+		return &packContentError{stage: contentErr.Stage, err: contentErr.Err}
+	}
+	return &packContentError{stage: "provider", err: err}
+}
+
+// beforeJoinPackFetch runs as a download of a packed blob looks for a round of
+// its pack to join; tests set it to hold the download there.
+var beforeJoinPackFetch = func() {}
+
+// downloadPackedContent puts desc's blob, a member of the pack id, in the
+// content store, linked to ctx's lease, by joining a round of the pack's reads
+// or by finding it stored by a round that ended (joinPackRound). owner is the
+// chain import the download is for, whose other blobs in the pack the round
+// reads with it. After each round it links the blob and checks for it,
+// whoever read it. A round that fails fails every import that joined it,
+// whoever started it, and none of them reads the pack again: an import that
+// joined while the round read what it needs, and that the round failed, has
+// the round's error, as it would have if it had read the pack itself.
+func (cm *snapshotManager) downloadPackedContent(ctx context.Context, desc ocispecs.Descriptor, provider PackProvider, id digest.Digest, owner *ExportChain) error {
+	need := packNeeds(provider, id, desc.Digest, owner)
+	misses := 0
+	for {
+		w := cm.joinPackRound(ctx, id, provider, desc.Digest, owner, need)
+		if w == nil {
+			// A read of the pack that ended stored the blob: link it.
+			if ok, err := cm.pinContent(ctx, desc); err != nil || ok {
+				return err
+			}
+			continue
+		}
+		r := w.round
+		select {
+		case <-r.done:
+		case <-ctx.Done():
+			cm.leavePackRound(w)
+			return context.Cause(ctx)
+		}
+		cm.leavePackRound(w)
+		// Linked first, then checked, whichever round stored it.
+		if ok, err := cm.pinContent(ctx, desc); err != nil || ok {
+			return err
+		}
+		var err error
+		switch {
+		case r.err != nil:
+			err = r.err
+		case r.listed != nil && !r.listed[desc.Digest]:
+			err = &packContentError{stage: "provider", err: fmt.Errorf("pack %s does not hold blob %s", id, desc.Digest)}
+		default:
+			// The round stored it, or found it stored, and it went before
+			// this import linked it.
+			if misses++; misses < packFetchMisses {
+				continue
+			}
+			err = &packContentError{stage: "provider", err: fmt.Errorf("pack %s's blob %s is gone after %d reads", id, desc.Digest, misses)}
+		}
+		var contentErr *packContentError
+		if errors.As(err, &contentErr) {
+			return chainError(ctx, true, desc, contentErr.stage, contentErr.err)
+		}
+		return err
+	}
+}
+
+// chainPackNeeds is the blobs of each pack that one chain import needs, found
+// once however many of the chain's blobs of a pack are downloaded together: a
+// chain with N members in a pack has N downloads, which would each scan the
+// chain.
+type chainPackNeeds struct {
+	mu     sync.Mutex
+	byPack map[digest.Digest]*packNeeded
+}
+
+type packNeeded struct {
+	once  sync.Once
+	blobs []digest.Digest
+}
+
+// of returns the blobs of the pack id that owner needs, which scan finds the
+// first time.
+func (c *chainPackNeeds) of(id digest.Digest, scan func() []digest.Digest) []digest.Digest {
+	c.mu.Lock()
+	needed := c.byPack[id]
+	if needed == nil {
+		if c.byPack == nil {
+			c.byPack = map[digest.Digest]*packNeeded{}
+		}
+		needed = &packNeeded{}
+		c.byPack[id] = needed
+	}
+	c.mu.Unlock()
+	needed.once.Do(func() { needed.blobs = scan() })
+	return needed.blobs
+}
+
+// packNeeds is the blobs a round reads for a download of blob, a member of the
+// pack id: blob, and owner's other members of the pack when provider reads
+// ranges, so that the round plans one read of what the chain needs. A
+// download with no owner needs the pack whole.
+func packNeeds(provider PackProvider, id, blob digest.Digest, owner *ExportChain) []digest.Digest {
+	if _, ranges := provider.(PackRangeProvider); !ranges || owner == nil {
+		return []digest.Digest{blob}
+	}
+	scan := func() []digest.Digest {
+		var need []digest.Digest
+		for _, layer := range owner.Layers {
+			if at, ok := provider.PackOf(layer.Descriptor.Digest); ok && at == id {
+				need = append(need, layer.Descriptor.Digest)
+			}
+		}
+		return need
+	}
+	if owner.packNeeds == nil {
+		return scan()
+	}
+	return owner.packNeeds.of(id, scan)
+}
+
+// joinPackRound holds a place for a download of blob, a member of the pack id,
+// in the round that reads the pack now when that round covers it, else in the
+// round that follows, which it starts when the pack has none. The download is
+// served by the first read that holds it. With no round to join it returns nil
+// instead when the content store has blob: a round that ended stored it.
+func (cm *snapshotManager) joinPackRound(ctx context.Context, id digest.Digest, provider PackProvider, blob digest.Digest, owner *ExportChain, need []digest.Digest) *packWaiter {
+	beforeJoinPackFetch()
+	ps := &cm.packs
+	ps.mu.Lock()
+	defer ps.mu.Unlock()
+	q := ps.queues[id]
+	if q == nil {
+		// A round writes its members before its queue goes under this lock,
+		// so a queue that is gone has stored what its rounds read.
+		if cm.storedLocked(ctx, blob) {
+			return nil
+		}
+		if ps.queues == nil {
+			ps.queues = map[digest.Digest]*packQueue{}
+			ps.slots = make(chan struct{}, packReads)
+		}
+		q = &packQueue{}
+		ps.queues[id] = q
+		go cm.runPackQueue(id, q, ps.slots)
+	}
+	// An import with no chain needs the pack whole.
+	wantWhole := owner == nil
+	r := q.running
+	if r == nil || !r.covers(blob, wantWhole) {
+		if q.filling == nil {
+			// The round runs detached from the import that started it, while
+			// others may wait for it.
+			rctx, cancel := context.WithCancelCause(context.WithoutCancel(ctx))
+			q.filling = &packRound{
+				id:     id,
+				ctx:    rctx,
+				cancel: cancel,
+				done:   make(chan struct{}),
+			}
+		}
+		r = q.filling
+	}
+	w := &packWaiter{round: r, provider: provider, blob: blob, owner: owner, need: need}
+	r.refs++
+	r.joined++
+	r.waiters = append(r.waiters, w)
+	return w
+}
+
+// covers reports whether a download of blob that joins the round, which has
+// claimed its needs, is served by it: the round reads blob, or finds it
+// stored, or reads the whole pack. A download that needs the pack whole is
+// served only by a round that reads it whole. Under packFetches.mu.
+func (r *packRound) covers(blob digest.Digest, wantWhole bool) bool {
+	if r.abandoned || r.finished {
+		return false
+	}
+	if r.whole {
+		return true
+	}
+	if wantWhole {
+		return false
+	}
+	_, ok := r.needs[blob]
+	return ok
+}
+
+// storedLocked reports whether the content store has blob. Requires the
+// packs' lock: a round writes its members before its queue leaves the packs
+// under that lock, so a queue that is gone has stored what its rounds read.
+func (cm *snapshotManager) storedLocked(ctx context.Context, blob digest.Digest) bool {
+	_, err := cm.ContentStore.Info(ctx, blob)
+	return err == nil
+}
+
+// leavePackRound drops one import's hold of its round. The last hold of a
+// round still running abandons it: no import joins it after, and it's
+// canceled.
+func (cm *snapshotManager) leavePackRound(w *packWaiter) {
+	ps := &cm.packs
+	r := w.round
+	ps.mu.Lock()
+	w.left = true
+	r.refs--
+	abandon := r.refs == 0 && !r.finished
+	if abandon {
+		r.abandoned = true
+		if q := ps.queues[r.id]; q != nil && q.filling == r {
+			q.filling = nil
+		}
+	}
+	ps.mu.Unlock()
+	if abandon {
+		r.cancel(errFetchAbandoned)
+	}
+}
+
+// chooseProvider sets the provider and the blob r reads the pack through, the
+// oldest import's that still waits, one that joined after the round claimed
+// included: a round does not read through an import that left while it queued,
+// whose address may have expired. The read does not change providers once its
+// first request has begun.
+func (cm *snapshotManager) chooseProvider(r *packRound) {
+	ps := &cm.packs
+	ps.mu.Lock()
+	defer ps.mu.Unlock()
+	for _, w := range r.waiters {
+		if !w.left {
+			r.provider, r.blob = w.provider, w.blob
+			return
+		}
+	}
+	// Every import left: the round is canceled, and reads nothing.
+	r.provider, r.blob = r.waiters[0].provider, r.waiters[0].blob
+}
+
+// wholeWanted reports whether an import that needs the pack whole waits for r.
+func (cm *snapshotManager) wholeWanted(r *packRound) bool {
+	ps := &cm.packs
+	ps.mu.Lock()
+	defer ps.mu.Unlock()
+	for _, w := range r.waiters {
+		if !w.left && w.owner == nil {
+			return true
+		}
+	}
+	return false
+}
+
+// runPackQueue runs the rounds of the pack id, one after another, until none
+// is left to read.
+func (cm *snapshotManager) runPackQueue(id digest.Digest, q *packQueue, slots chan struct{}) {
+	ps := &cm.packs
+	for {
+		ps.mu.Lock()
+		r := q.filling
+		if r == nil {
+			delete(ps.queues, id)
+			ps.mu.Unlock()
+			return
+		}
+		ps.mu.Unlock()
+		cm.runPackRound(q, r, slots)
+	}
+}
+
+// claimPackRound ends the joining of what r reads: the blobs the imports
+// still waiting need, which it returns, and whether one needs the pack whole.
+// The imports that join after cover only the blobs the round reads, and the
+// round that follows collects the others.
+func (cm *snapshotManager) claimPackRound(q *packQueue, r *packRound) map[digest.Digest]struct{} {
+	ps := &cm.packs
+	ps.mu.Lock()
+	defer ps.mu.Unlock()
+	if q.filling == r {
+		q.filling = nil
+	}
+	q.running = r
+	r.needs = map[digest.Digest]struct{}{}
+	r.wantWhole = false
+	owners := map[*ExportChain]struct{}{}
+	for _, w := range r.waiters {
+		if w.left {
+			continue
+		}
+		r.needs[w.blob] = struct{}{}
+		if w.owner == nil {
+			r.wantWhole = true
+			continue
+		}
+		// A chain's blobs of the pack are all in each of its imports' needs.
+		if _, seen := owners[w.owner]; !seen {
+			owners[w.owner] = struct{}{}
+			for _, d := range w.need {
+				r.needs[d] = struct{}{}
+			}
+		}
+	}
+	return r.needs
+}
+
+// publishWholePack tells the imports that look for a round to join that r
+// reads the whole pack, whichever blob they need of it.
+func (cm *snapshotManager) publishWholePack(r *packRound) {
+	ps := &cm.packs
+	ps.mu.Lock()
+	r.whole = true
+	ps.mu.Unlock()
+}
+
+// packSpan is a range of a pack holding some of the blobs a round reads.
 type packSpan struct {
 	off, end int64
 	members  []spanMember
-	once     sync.Once
-	done     chan struct{}
-	err      error
 }
 
 type spanMember struct {
@@ -224,155 +594,37 @@ type spanMember struct {
 	off int64
 }
 
-// downloadPackedRange puts desc's blob, a member of the pack id, in the
-// content store, linked to ctx's lease, by reading only owner's members of
-// the pack, when owner needs less than half of it, unless the store has it. It reports false, and
-// reads nothing but the pack's header, when the pack is read whole instead.
-// The header and the spans are read detached from ctx, under their own
-// deadline: other imports of the chain may wait on them.
-func (cm *snapshotManager) downloadPackedRange(ctx context.Context, desc ocispecs.Descriptor, provider PackRangeProvider, id digest.Digest, owner *ExportChain) (bool, error) {
-	// A read of the pack another import made may have stored it already.
-	if ok, err := cm.pinContent(ctx, desc); err != nil || ok {
-		return true, err
-	}
-	plan := owner.packs.plan(id)
-	plan.once.Do(func() {
-		go func() {
-			defer close(plan.done)
-			dctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), packReadLimit)
-			defer cancel()
-			plan.err = cm.planPack(dctx, plan, provider, id, desc.Digest, owner)
-		}()
-	})
-	select {
-	case <-plan.done:
-	case <-ctx.Done():
-		return true, context.Cause(ctx)
-	}
-	if plan.err != nil {
-		var contentErr *packContentError
-		if errors.As(plan.err, &contentErr) {
-			return true, chainError(ctx, true, desc, contentErr.stage, contentErr.err)
-		}
-		return true, plan.err
-	}
-	if plan.stored {
-		if ok, err := cm.pinContent(ctx, desc); err != nil || ok {
-			return true, err
-		}
-		return true, chainError(ctx, true, desc, "provider", fmt.Errorf("pack %s does not hold blob %s", id, desc.Digest))
-	}
-	span := plan.spans[desc.Digest]
-	if plan.whole || span == nil {
-		return false, nil
-	}
-	span.once.Do(func() {
-		go func() {
-			defer close(span.done)
-			dctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), packReadLimit)
-			defer cancel()
-			// The wait for the pack's other spans counts in the span's
-			// deadline, as a pack read's wait for its slot does.
-			select {
-			case plan.reading <- struct{}{}:
-				defer func() { <-plan.reading }()
-			case <-dctx.Done():
-				span.err = &packContentError{stage: "provider", err: context.Cause(dctx)}
-				return
-			}
-			span.err = cm.readPackSpan(dctx, span, provider, id, desc.Digest)
-		}()
-	})
-	select {
-	case <-span.done:
-	case <-ctx.Done():
-		return true, context.Cause(ctx)
-	}
-	if ok, err := cm.pinContent(ctx, desc); err != nil || ok {
-		return true, err
-	}
-	// A provider that reads no ranges, which a kept header spared asking,
-	// has the pack read whole.
-	if errors.Is(span.err, ErrNoPackRanges) {
-		return false, nil
-	}
-	err := span.err
-	if err == nil {
-		err = &packContentError{stage: "provider", err: fmt.Errorf("pack %s's blob %s is gone after its range was read", id, desc.Digest)}
-	}
-	var contentErr *packContentError
-	if errors.As(err, &contentErr) {
-		return true, chainError(ctx, true, desc, contentErr.stage, contentErr.err)
-	}
-	return true, err
-}
-
-// planPack takes the pack's header, kept from an earlier read or read now by
-// range, and decides how owner reads it: whole when owner's members are at
-// least half its bytes, else by spans of them, merged across gaps under
-// packSpanGap. A pack the header's range held whole is stored from it, as a
-// whole read stores it.
-func (cm *snapshotManager) planPack(ctx context.Context, plan *packPlan, provider PackRangeProvider, id, blob digest.Digest, owner *ExportChain) error {
-	list, headerSize, data, err := cm.packHeader(ctx, provider, id, blob)
-	if errors.Is(err, ErrNoPackRanges) {
-		plan.whole = true
-		return nil
-	}
-	if err != nil {
-		return err
-	}
-	size, err := pack.Size(list)
-	if err != nil {
-		return err
-	}
-	if int64(len(data)) >= size {
-		if err := cm.storePackMembers(ctx, id, list, bytes.NewReader(data[headerSize:size])); err != nil {
-			return err
-		}
-		plan.stored = true
-		return nil
-	}
-	need := map[digest.Digest]bool{}
-	for _, layer := range owner.Layers {
-		if at, ok := provider.PackOf(layer.Descriptor.Digest); ok && at == id {
-			need[layer.Descriptor.Digest] = true
-		}
-	}
-	var members []spanMember
+// planPackSpans decides how a pack is read for the members in want: whole when
+// they are at least half its bytes, else by spans of them, merged across gaps
+// under packSpanGap. members is the pack's header, headerSize its length and
+// size the pack's, in bytes.
+func planPackSpans(members []pack.Member, headerSize, size int64, want map[digest.Digest]struct{}) (spans []*packSpan, whole bool) {
 	var needed int64
+	var span *packSpan
 	off := headerSize
-	for _, m := range list {
-		if need[m.Digest] {
-			members = append(members, spanMember{Member: m, off: off})
+	for _, m := range members {
+		if _, ok := want[m.Digest]; ok {
 			needed += m.Size
+			if span == nil || off-span.end >= packSpanGap {
+				span = &packSpan{off: off}
+				spans = append(spans, span)
+			}
+			span.members = append(span.members, spanMember{Member: m, off: off})
+			span.end = off + m.Size
 		}
 		off += m.Size
 	}
-	if 2*needed >= size {
-		plan.whole = true
-		return nil
-	}
-	plan.spans = map[digest.Digest]*packSpan{}
-	var span *packSpan
-	for _, m := range members {
-		if span == nil || m.off-span.end >= packSpanGap {
-			span = &packSpan{off: m.off, done: make(chan struct{})}
-		}
-		span.members = append(span.members, m)
-		span.end = m.off + m.Size
-		plan.spans[m.Digest] = span
-	}
-	return nil
+	return spans, 2*needed >= size
 }
 
 // packHeader returns the pack id's header as readPackHeader does: the one the
 // engine keeps from an earlier read, with no bytes read, or one read now by
 // range, which it keeps.
-func (cm *snapshotManager) packHeader(ctx context.Context, provider PackRangeProvider, id, blob digest.Digest) ([]pack.Member, int64, []byte, error) {
+func (cm *snapshotManager) packHeader(ctx context.Context, provider PackRangeProvider, id, blob digest.Digest, st *packRoundStats) ([]pack.Member, int64, []byte, error) {
 	if members, size, ok := cm.packs.headers.get(id); ok {
 		return members, size, nil, nil
 	}
-	members, size, data, err := readPackHeader(ctx, provider, id, blob)
+	members, size, data, err := readPackHeader(ctx, provider, id, blob, st)
 	if err == nil {
 		if total, err := pack.Size(members); err == nil && !headerReadHolds(size, total) {
 			cm.packs.headers.keep(id, members, size)
@@ -394,20 +646,24 @@ func headerReadHolds(headerSize, total int64) bool {
 
 // readPackHeader reads a pack's header by range, checked against its ID,
 // and returns its members, its size in bytes, and the bytes the range read,
-// which hold the whole pack when it is no larger than the range.
-func readPackHeader(ctx context.Context, provider PackRangeProvider, id, blob digest.Digest) ([]pack.Member, int64, []byte, error) {
+// which hold the whole pack when it is no larger than the range. Each request
+// it makes counts in st.
+func readPackHeader(ctx context.Context, provider PackRangeProvider, id, blob digest.Digest, st *packRoundStats) ([]pack.Member, int64, []byte, error) {
 	for _, n := range []int64{packHeaderRange, pack.MaxHeaderBytes} {
 		body, err := provider.OpenPackRange(ctx, blob, 0, n)
 		if errors.Is(err, ErrNoPackRanges) {
 			return nil, 0, nil, err
 		}
+		st.opened++
 		if err != nil {
-			return nil, 0, nil, &packContentError{stage: "provider", err: err}
+			return nil, 0, nil, providerError(err)
 		}
 		data, err := io.ReadAll(io.LimitReader(body, n))
+		st.bytes += int64(len(data))
+		st.resumes += bodyResumes(body)
 		_ = body.Close()
 		if err != nil {
-			return nil, 0, nil, &packContentError{stage: "provider", err: err}
+			return nil, 0, nil, providerError(err)
 		}
 		list, err := pack.ReadHeader(bufio.NewReaderSize(bytes.NewReader(data), pack.MaxHeaderBytes), id)
 		if errors.Is(err, io.ErrUnexpectedEOF) && int64(len(data)) == n && n < pack.MaxHeaderBytes {
@@ -426,34 +682,284 @@ func readPackHeader(ctx context.Context, provider PackRangeProvider, id, blob di
 	return nil, 0, nil, &packContentError{stage: "provider", err: fmt.Errorf("pack %s header is over %d bytes", id, pack.MaxHeaderBytes)}
 }
 
-// storePackMembers writes every member of the pack id, read in order from
-// r, into the content store, each checked against its digest, under a lease
-// of its own that keeps them for packLeaseTTL, as a whole read does.
-func (cm *snapshotManager) storePackMembers(ctx context.Context, id digest.Digest, list []pack.Member, r io.Reader) error {
+// packRoundStats is what one round did, for its log line.
+type packRoundStats struct {
+	// plan is how the round read the pack: "stored" when every blob it was to
+	// read was in the store already, "header" when the range its header was
+	// read by held the whole pack, "whole", or "spans".
+	plan  string
+	spans int
+	// queued is how long the round waited for a slot to read the pack whole.
+	queued  time.Duration
+	members int
+	// stored counts the members the round wrote or found in the store, and
+	// written those it wrote.
+	stored, written int
+	// opened counts the requests the round made for the pack's bytes, those
+	// that failed included, bytes what they read, and resumes the requests
+	// that asked for the rest of a response that ended early.
+	opened  int
+	bytes   int64
+	resumes int
+}
+
+func (st *packRoundStats) addMember(wrote bool) {
+	st.stored++
+	if wrote {
+		st.written++
+	}
+}
+
+// runPackRound reads the pack of r with its provider, within the round's
+// deadline, and writes what it reads into the content store under a lease of
+// its own. It ends the round: the imports waiting on it go on once it has.
+func (cm *snapshotManager) runPackRound(q *packQueue, r *packRound, slots chan struct{}) {
+	ctx, unlabel := wcprof.WithCPUKind(r.ctx, wcprof.CPUKindFetch)
+	defer unlabel()
+	start := time.Now()
+	st := &packRoundStats{}
+	err := func() error {
+		// The read's own deadline is the source's: too slow to answer. Waiting
+		// for a slot to read the pack whole is part of it, so that the lease the
+		// round's members are written under always outlives it.
+		ctx, cancel := context.WithDeadline(ctx, start.Add(packReadLimit))
+		defer cancel()
+		return cm.readPackRound(ctx, q, r, slots, st)
+	}()
+	if cause := context.Cause(ctx); cause != nil {
+		err = cause
+	}
+	r.err = err
+
+	outcome := "done"
+	switch {
+	case errors.Is(err, errFetchAbandoned):
+		outcome = "abandoned"
+	case err != nil:
+		outcome = "error"
+	}
+	ps := &cm.packs
+	ps.mu.Lock()
+	r.finished = true
+	if q.running == r {
+		q.running = nil
+	}
+	if q.filling == r {
+		q.filling = nil
+	}
+	joined := r.joined
+	ps.mu.Unlock()
+	args := []any{"pack", r.id.String(), "plan", st.plan, "waiters", joined, "members", st.members, "spans", st.spans, "written", st.written, "present", st.stored - st.written, "opens", st.opened, "bytes", st.bytes, "resumes", st.resumes, "duration", time.Since(start), "queued", st.queued, "outcome", outcome}
+	level := slog.LevelInfo
+	if outcome == "error" {
+		level = slog.LevelWarn
+	}
+	if err != nil {
+		args = append(args, "error", err.Error())
+	}
+	slog.FromContext(ctx).Log(ctx, level, "remote cache pack fetched", args...)
+	r.cancel(nil)
+	close(r.done)
+}
+
+// readPackRound is the round's read. It takes the pack's header (the engine's
+// kept one, or one read by range), then claims the imports that joined
+// meanwhile, and reads what they need and the store lacks: the whole pack,
+// which takes one of the engine's slots for whole reads, or its spans of those
+// blobs, which take none.
+func (cm *snapshotManager) readPackRound(ctx context.Context, q *packQueue, r *packRound, slots chan struct{}, st *packRoundStats) error {
+	// The lease is made before the read and expires after it: the imports that
+	// wait for the round link what they need before it does.
 	l, err := cm.LeaseManager.Create(ctx, leases.WithRandomID(), leases.WithExpiration(packLeaseTTL), leases.WithLabels(map[string]string{snapshotTransferLeaseLabel: "true"}))
 	if err != nil {
 		return err
 	}
+	defer func() {
+		if st.stored == 0 {
+			_ = cm.LeaseManager.Delete(context.WithoutCancel(ctx), l)
+		}
+	}()
 	ctx = leases.WithLease(ctx, l.ID)
-	for _, m := range list {
-		if _, err := cm.writePackMember(ctx, r, m); err != nil {
+
+	cm.chooseProvider(r)
+	ranges, _ := r.provider.(PackRangeProvider)
+	var (
+		members    []pack.Member
+		headerSize int64
+		data       []byte
+		haveHeader bool
+	)
+	readHeader := func() error {
+		var err error
+		members, headerSize, data, err = cm.packHeader(ctx, ranges, r.id, r.blob, st)
+		if errors.Is(err, ErrNoPackRanges) {
+			ranges = nil
+			return nil
+		}
+		haveHeader = err == nil
+		return err
+	}
+	// An import that needs the pack whole has no use for its header.
+	if ranges != nil && !cm.wholeWanted(r) {
+		if err := readHeader(); err != nil {
 			return err
 		}
 	}
-	slog.FromContext(ctx).Info("remote cache pack fetched with its header", "pack", id.String(), "members", len(list))
+	// The imports that joined while the header was read are in the round.
+	missing := cm.missingPackBlobs(ctx, cm.claimPackRound(q, r))
+	if len(missing) == 0 {
+		st.plan = "stored"
+		return nil
+	}
+	if ranges != nil && !haveHeader && !r.wantWhole {
+		// The import that needed the pack whole left before the round claimed.
+		if err := readHeader(); err != nil {
+			return err
+		}
+	}
+	if haveHeader {
+		size, err := pack.Size(members)
+		if err != nil {
+			return &packContentError{stage: "provider", err: err}
+		}
+		st.members = len(members)
+		r.listed = listedMembers(members)
+		if int64(len(data)) >= size {
+			// The header's range held the whole pack, whatever the round
+			// reads for.
+			cm.publishWholePack(r)
+			st.plan = "header"
+			return cm.storePackMembers(ctx, members, bytes.NewReader(data[headerSize:size]), st)
+		}
+		if !r.wantWhole {
+			spans, whole := planPackSpans(members, headerSize, size, missing)
+			if !whole {
+				return cm.readPackSpans(ctx, r, slots, ranges, spans, st)
+			}
+		}
+	}
+	return cm.readWholePack(ctx, r, slots, st)
+}
+
+// readPackSpans reads the spans of r's pack, one request at a time, and writes
+// their members into the content store. A provider that reads no ranges, which
+// a kept header spared asking, has the pack read whole.
+func (cm *snapshotManager) readPackSpans(ctx context.Context, r *packRound, slots chan struct{}, ranges PackRangeProvider, spans []*packSpan, st *packRoundStats) error {
+	st.plan, st.spans = "spans", len(spans)
+	for _, span := range spans {
+		err := cm.readPackSpan(ctx, span, ranges, r.id, r.blob, st)
+		if errors.Is(err, ErrNoPackRanges) {
+			return cm.readWholePack(ctx, r, slots, st)
+		}
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// missingPackBlobs returns the blobs of need that the content store lacks.
+func (cm *snapshotManager) missingPackBlobs(ctx context.Context, need map[digest.Digest]struct{}) map[digest.Digest]struct{} {
+	missing := map[digest.Digest]struct{}{}
+	for blob := range need {
+		if _, err := cm.ContentStore.Info(ctx, blob); err != nil {
+			missing[blob] = struct{}{}
+		}
+	}
+	return missing
+}
+
+func listedMembers(members []pack.Member) map[digest.Digest]bool {
+	listed := make(map[digest.Digest]bool, len(members))
+	for _, m := range members {
+		listed[m.Digest] = true
+	}
+	return listed
+}
+
+// readWholePack reads the whole pack of r, checks its header against the
+// pack's ID, and writes every member into the content store. It reads once one
+// of the engine's slots for whole reads is free, which it holds until the pack
+// is stored. Reads by range take no slot: the reads that sharing saves are the
+// requests for one pack, and the packs an engine reads at once stay as many as
+// they were.
+func (cm *snapshotManager) readWholePack(ctx context.Context, r *packRound, slots chan struct{}, st *packRoundStats) error {
+	cm.publishWholePack(r)
+	st.plan = "whole"
+	waited := time.Now()
+	select {
+	case slots <- struct{}{}:
+		st.queued = time.Since(waited)
+		defer func() { <-slots }()
+	case <-ctx.Done():
+		st.queued = time.Since(waited)
+		return &packContentError{stage: "provider", err: context.Cause(ctx)}
+	}
+	if st.opened == 0 {
+		// The imports that waited for the round while it waited for the slot
+		// are the ones it reads for: not through one that left meanwhile, whose
+		// address may have expired.
+		cm.chooseProvider(r)
+	}
+	st.opened++
+	body, err := r.provider.OpenPack(ctx, r.blob)
+	if err != nil {
+		return providerError(err)
+	}
+	read := &countingReader{r: body}
+	defer func() {
+		st.bytes += read.n
+		st.resumes += bodyResumes(body)
+		body.Close()
+	}()
+	br := bufio.NewReaderSize(read, 64<<10)
+	members, err := pack.ReadHeader(br, r.id)
+	if err != nil {
+		return &packContentError{stage: "provider", err: err}
+	}
+	size, err := pack.Size(members)
+	if err != nil || size > packMaxBytes {
+		return &packContentError{stage: "provider", err: fmt.Errorf("pack %s is over %d bytes", r.id, packMaxBytes)}
+	}
+	// The header, checked against the ID, is kept for later reads by range, as
+	// one read by range is.
+	if header, err := pack.Header(members); err == nil && !headerReadHolds(int64(len(header)), size) {
+		cm.packs.headers.keep(r.id, members, int64(len(header)))
+	}
+	st.members = len(members)
+	r.listed = listedMembers(members)
+	return cm.storePackMembers(ctx, members, br, st)
+}
+
+// storePackMembers writes every member of a pack, read in order from r, into
+// the content store, each checked against its digest, under ctx's lease.
+func (cm *snapshotManager) storePackMembers(ctx context.Context, members []pack.Member, r io.Reader, st *packRoundStats) error {
+	for _, m := range members {
+		wrote, err := cm.writePackMember(ctx, r, m)
+		if err != nil {
+			return err
+		}
+		st.addMember(wrote)
+	}
 	return nil
 }
 
 // readPackSpan reads a span of the pack id by range and writes its members
-// into the content store, each checked against its digest, under a lease of
-// its own that keeps them for packLeaseTTL, as a whole read's does.
-func (cm *snapshotManager) readPackSpan(ctx context.Context, span *packSpan, provider PackRangeProvider, id, blob digest.Digest) (rerr error) {
+// into the content store, each checked against its digest, under ctx's lease.
+func (cm *snapshotManager) readPackSpan(ctx context.Context, span *packSpan, provider PackRangeProvider, id, blob digest.Digest, st *packRoundStats) (rerr error) {
 	start := time.Now()
 	read := &countingReader{}
 	stored := 0
 	var body io.ReadCloser
 	defer func() {
-		args := []any{"pack", id.String(), "members", len(span.members), "stored", stored, "bytes", read.n, "resumes", bodyResumes(body), "duration", time.Since(start)}
+		if errors.Is(rerr, ErrNoPackRanges) {
+			// The provider reads no ranges: the pack is read whole.
+			return
+		}
+		resumes := bodyResumes(body)
+		st.bytes += read.n
+		st.resumes += resumes
+		args := []any{"pack", id.String(), "members", len(span.members), "stored", stored, "bytes", read.n, "resumes", resumes, "duration", time.Since(start)}
 		level := slog.LevelInfo
 		if rerr != nil {
 			level = slog.LevelWarn
@@ -461,14 +967,13 @@ func (cm *snapshotManager) readPackSpan(ctx context.Context, span *packSpan, pro
 		}
 		slog.FromContext(ctx).Log(ctx, level, "remote cache pack range fetched", args...)
 	}()
-	l, err := cm.LeaseManager.Create(ctx, leases.WithRandomID(), leases.WithExpiration(packLeaseTTL), leases.WithLabels(map[string]string{snapshotTransferLeaseLabel: "true"}))
-	if err != nil {
+	body, err := provider.OpenPackRange(ctx, blob, span.off, span.end-span.off)
+	if errors.Is(err, ErrNoPackRanges) {
 		return err
 	}
-	ctx = leases.WithLease(ctx, l.ID)
-	body, err = provider.OpenPackRange(ctx, blob, span.off, span.end-span.off)
+	st.opened++
 	if err != nil {
-		return &packContentError{stage: "provider", err: err}
+		return providerError(err)
 	}
 	defer body.Close()
 	read.r = body
@@ -478,293 +983,15 @@ func (cm *snapshotManager) readPackSpan(ctx context.Context, span *packSpan, pro
 		if _, err := io.CopyN(io.Discard, r, m.off-at); err != nil {
 			return packReadError(err)
 		}
-		if _, err := cm.writePackMember(ctx, r, m.Member); err != nil {
+		wrote, err := cm.writePackMember(ctx, r, m.Member)
+		if err != nil {
 			return err
 		}
+		st.addMember(wrote)
 		stored++
 		at = m.off + m.Size
 	}
 	return nil
-}
-
-// packFetches reads packs one at a time per pack: an import that needs a
-// member of a pack another import is reading joins that read. A read writes
-// every member of the pack into the content store under a lease created
-// before it, which expires packLeaseTTL later: the imports waiting for the
-// read link their members to their own leases once it ends, and the imports
-// that need the other members within that time find them in the store. The
-// lease is labeled as a transfer, so an engine start drops it.
-type packFetches struct {
-	mu       sync.Mutex
-	inflight map[digest.Digest]*packFetch
-	slots    chan struct{}
-	// headers are the headers of the packs read, kept for later reads.
-	headers packHeaders
-}
-
-// packFetch is one read of a pack.
-type packFetch struct {
-	id digest.Digest
-	// blob is the member the read was started for, whose address it reads.
-	blob     digest.Digest
-	provider PackProvider
-	lease    leases.Lease
-	deadline time.Time
-	done     chan struct{}
-	cancel   context.CancelCauseFunc
-
-	// Set before done is closed: the read's error, and the members its
-	// header listed.
-	err    error
-	listed map[digest.Digest]bool
-
-	// Under packFetches.mu: the imports waiting on the read, and whether it
-	// ended.
-	refs     int
-	finished bool
-}
-
-// packContentError is a read's failure that is the pack's content: its
-// provider, its bytes, or a member's digest. Other failures, of the local
-// store or leases, are the engine's own and are returned as they are.
-type packContentError struct {
-	stage string
-	err   error
-}
-
-func (e *packContentError) Error() string { return e.err.Error() }
-func (e *packContentError) Unwrap() error { return e.err }
-
-// beforeJoinPackFetch runs as a download of a packed blob looks for a read
-// of its pack to join; tests set it to hold the download there.
-var beforeJoinPackFetch = func() {}
-
-// downloadPackedContent puts desc's blob, a member of the pack id, in the
-// content store, linked to ctx's lease, by joining a read of the pack in
-// progress or by reading it from provider, or by finding it stored by a read
-// that ended (joinPackFetch). After each read it links the blob and checks
-// for it, whoever read it. A read that fails fails every import that waited
-// on it, whoever started it: none reads the pack again.
-func (cm *snapshotManager) downloadPackedContent(ctx context.Context, desc ocispecs.Descriptor, provider PackProvider, id digest.Digest) error {
-	misses := 0
-	for {
-		f, present, err := cm.joinPackFetch(ctx, id, provider, desc.Digest)
-		if err != nil {
-			return err
-		}
-		if present {
-			// A read of the pack that ended stored the blob: link it.
-			if ok, err := cm.pinContent(ctx, desc); err != nil || ok {
-				return err
-			}
-			continue
-		}
-		select {
-		case <-f.done:
-		case <-ctx.Done():
-			cm.leavePackFetch(f)
-			return context.Cause(ctx)
-		}
-		cm.leavePackFetch(f)
-		// Linked first, then checked, whichever read stored it.
-		if ok, err := cm.pinContent(ctx, desc); err != nil || ok {
-			return err
-		}
-		switch {
-		case f.err != nil:
-			err = f.err
-		case !f.listed[desc.Digest]:
-			err = &packContentError{stage: "provider", err: fmt.Errorf("pack %s does not hold blob %s", id, desc.Digest)}
-		default:
-			// The read stored it, and it went before this import linked it.
-			if misses++; misses < packFetchMisses {
-				continue
-			}
-			err = &packContentError{stage: "provider", err: fmt.Errorf("pack %s's blob %s is gone after %d reads", id, desc.Digest, misses)}
-		}
-		var contentErr *packContentError
-		if errors.As(err, &contentErr) {
-			return chainError(ctx, true, desc, contentErr.stage, contentErr.err)
-		}
-		return err
-	}
-}
-
-// joinPackFetch holds the read of the pack id in progress, or starts one with
-// provider, at blob's address. With no read to join it reports present
-// instead when the content store has blob: a read of the pack that ended
-// stored it.
-func (cm *snapshotManager) joinPackFetch(ctx context.Context, id digest.Digest, provider PackProvider, blob digest.Digest) (_ *packFetch, present bool, _ error) {
-	beforeJoinPackFetch()
-	ps := &cm.packs
-	ps.mu.Lock()
-	if f := ps.inflight[id]; f != nil {
-		f.refs++
-		ps.mu.Unlock()
-		return f, false, nil
-	}
-	if cm.storedLocked(ctx, blob) {
-		ps.mu.Unlock()
-		return nil, true, nil
-	}
-	ps.mu.Unlock()
-	deadline := time.Now().Add(packReadLimit)
-	l, err := cm.LeaseManager.Create(ctx, leases.WithRandomID(), leases.WithExpiration(packLeaseTTL), leases.WithLabels(map[string]string{snapshotTransferLeaseLabel: "true"}))
-	if err != nil {
-		return nil, false, err
-	}
-	// The read runs detached from the import that started it, while another
-	// may wait for it.
-	fctx, cancel := context.WithCancelCause(leases.WithLease(context.WithoutCancel(ctx), l.ID))
-	read := &packFetch{id: id, blob: blob, provider: provider, lease: l, deadline: deadline, done: make(chan struct{}), cancel: cancel, listed: map[digest.Digest]bool{}, refs: 1}
-	ps.mu.Lock()
-	if f := ps.inflight[id]; f != nil {
-		f.refs++
-		ps.mu.Unlock()
-		cancel(nil)
-		_ = cm.LeaseManager.Delete(context.WithoutCancel(ctx), l)
-		return f, false, nil
-	}
-	if cm.storedLocked(ctx, blob) {
-		ps.mu.Unlock()
-		cancel(nil)
-		_ = cm.LeaseManager.Delete(context.WithoutCancel(ctx), l)
-		return nil, true, nil
-	}
-	if ps.inflight == nil {
-		ps.inflight = map[digest.Digest]*packFetch{}
-		ps.slots = make(chan struct{}, packReads)
-	}
-	ps.inflight[id] = read
-	slots := ps.slots
-	ps.mu.Unlock()
-	go cm.runPackFetch(fctx, read, slots)
-	return read, false, nil
-}
-
-// storedLocked reports whether the content store has blob. Requires the
-// packs' lock: a read of a pack writes its members before it leaves
-// inflight under that lock, so a read that ended without a successor to
-// join has stored what it read.
-func (cm *snapshotManager) storedLocked(ctx context.Context, blob digest.Digest) bool {
-	_, err := cm.ContentStore.Info(ctx, blob)
-	return err == nil
-}
-
-// leavePackFetch drops one import's hold of f. The last hold of a read still
-// running abandons it: no import joins it after, and it's canceled.
-func (cm *snapshotManager) leavePackFetch(f *packFetch) {
-	ps := &cm.packs
-	ps.mu.Lock()
-	f.refs--
-	abandon := f.refs == 0 && !f.finished
-	if abandon && ps.inflight[f.id] == f {
-		delete(ps.inflight, f.id)
-	}
-	ps.mu.Unlock()
-	if abandon {
-		f.cancel(errFetchAbandoned)
-	}
-}
-
-// runPackFetch reads the pack f names with its provider, within its deadline
-// and once a slot is free, and writes every member into the content store
-// under f's lease.
-func (cm *snapshotManager) runPackFetch(ctx context.Context, f *packFetch, slots chan struct{}) {
-	ctx, unlabel := wcprof.WithCPUKind(ctx, wcprof.CPUKindFetch)
-	defer unlabel()
-	start := time.Now()
-	// queued is how long the read waited for a slot.
-	var queued time.Duration
-	read := &countingReader{}
-	members, stored, written, present, resumes := 0, 0, 0, 0, 0
-	err := func() error {
-		ctx, cancel := context.WithDeadline(ctx, f.deadline)
-		defer cancel()
-		select {
-		case slots <- struct{}{}:
-			queued = time.Since(start)
-			defer func() { <-slots }()
-		case <-ctx.Done():
-			queued = time.Since(start)
-			// The read's own deadline is the source's: too slow to answer.
-			return &packContentError{stage: "provider", err: context.Cause(ctx)}
-		}
-		body, err := f.provider.OpenPack(ctx, f.blob)
-		if err != nil {
-			return &packContentError{stage: "provider", err: err}
-		}
-		defer func() {
-			resumes = bodyResumes(body)
-			body.Close()
-		}()
-		read.r = body
-		r := bufio.NewReaderSize(read, 64<<10)
-		list, err := pack.ReadHeader(r, f.id)
-		if err != nil {
-			return &packContentError{stage: "provider", err: err}
-		}
-		size, err := pack.Size(list)
-		if err != nil || size > packMaxBytes {
-			return &packContentError{stage: "provider", err: fmt.Errorf("pack %s is over %d bytes", f.id, packMaxBytes)}
-		}
-		// The header, checked against the ID, is kept for later reads by
-		// range, as one read by range is.
-		if header, err := pack.Header(list); err == nil && !headerReadHolds(int64(len(header)), size) {
-			cm.packs.headers.keep(f.id, list, int64(len(header)))
-		}
-		members = len(list)
-		for _, m := range list {
-			f.listed[m.Digest] = true
-		}
-		for _, m := range list {
-			wrote, err := cm.writePackMember(ctx, r, m)
-			if err != nil {
-				return err
-			}
-			stored++
-			if wrote {
-				written++
-			} else {
-				present++
-			}
-		}
-		return nil
-	}()
-	if cause := context.Cause(ctx); cause != nil {
-		err = cause
-	}
-	f.err = err
-	if stored == 0 {
-		_ = cm.LeaseManager.Delete(context.WithoutCancel(ctx), f.lease)
-	}
-
-	outcome := "done"
-	switch {
-	case errors.Is(err, errFetchAbandoned):
-		outcome = "abandoned"
-	case err != nil:
-		outcome = "error"
-	}
-	args := []any{"pack", f.id.String(), "members", members, "written", written, "present", present, "bytes", read.n, "resumes", resumes, "duration", time.Since(start), "queued", queued, "outcome", outcome}
-	level := slog.LevelInfo
-	if outcome == "error" {
-		level = slog.LevelWarn
-	}
-	if err != nil {
-		args = append(args, "error", err.Error())
-	}
-	slog.FromContext(ctx).Log(ctx, level, "remote cache pack fetched", args...)
-
-	ps := &cm.packs
-	ps.mu.Lock()
-	f.finished = true
-	if ps.inflight[f.id] == f {
-		delete(ps.inflight, f.id)
-	}
-	ps.mu.Unlock()
-	f.cancel(nil)
-	close(f.done)
 }
 
 // writePackMember writes the member m, read from r, into the content store
