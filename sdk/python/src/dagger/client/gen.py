@@ -4583,7 +4583,6 @@ class Container(Type):
     async def up(
         self,
         *,
-        all_interfaces: bool | None = False,
         random: bool | None = False,
         ports: list[PortForward] | None = None,
         args: list[str] | None = None,
@@ -4594,6 +4593,7 @@ class Container(Type):
         insecure_root_capabilities: bool | None = False,
         expand: bool | None = False,
         no_init: bool | None = False,
+        all_interfaces: bool | None = False,
     ) -> Void | None:
         """Starts a Service and creates a tunnel that forwards traffic from the
         caller's network to that service.
@@ -4602,9 +4602,6 @@ class Container(Type):
 
         Parameters
         ----------
-        all_interfaces:
-            Listen on all host interfaces (0.0.0.0). Other machines can then
-            connect to the forwarded ports.
         random:
             Bind each tunnel port to a random port on the host.
         ports:
@@ -4647,6 +4644,9 @@ class Container(Type):
             This should only be used if the user requires that their exec
             process be the pid 1 process in the container. Otherwise it may
             result in unexpected behavior.
+        all_interfaces:
+            Listen on all host interfaces (0.0.0.0). Other machines can then
+            connect to the forwarded ports.
 
         Returns
         -------
@@ -4662,7 +4662,6 @@ class Container(Type):
             If the API returns an error.
         """
         _args = [
-            Arg("allInterfaces", all_interfaces, False),
             Arg("random", random, False),
             Arg("ports", [] if ports is None else ports, []),
             Arg("args", [] if args is None else args, []),
@@ -4675,6 +4674,7 @@ class Container(Type):
             Arg("insecureRootCapabilities", insecure_root_capabilities, False),
             Arg("expand", expand, False),
             Arg("noInit", no_init, False),
+            Arg("allInterfaces", all_interfaces, False),
         ]
         _ctx = self._select("up", _args)
         await _ctx.execute()
@@ -18501,8 +18501,8 @@ class Service(Type):
         self,
         *,
         ports: list[PortForward] | None = None,
-        all_interfaces: bool | None = False,
         random: bool | None = False,
+        all_interfaces: bool | None = False,
     ) -> Void | None:
         """Creates a tunnel that forwards traffic from the caller's network to
         this service.
@@ -18513,11 +18513,11 @@ class Service(Type):
             List of frontend/backend port mappings to forward.
             Frontend is the port accepting traffic on the host, backend is the
             service port.
+        random:
+            Bind each tunnel port to a random port on the host.
         all_interfaces:
             Listen on all host interfaces (0.0.0.0). Other machines can then
             connect to the forwarded ports.
-        random:
-            Bind each tunnel port to a random port on the host.
 
         Returns
         -------
@@ -18534,8 +18534,8 @@ class Service(Type):
         """
         _args = [
             Arg("ports", [] if ports is None else ports, []),
-            Arg("allInterfaces", all_interfaces, False),
             Arg("random", random, False),
+            Arg("allInterfaces", all_interfaces, False),
         ]
         _ctx = self._select("up", _args)
         await _ctx.execute()

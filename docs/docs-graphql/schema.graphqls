@@ -2744,11 +2744,6 @@ type Container implements Exportable & Node & Syncer {
   Be sure to set any exposed ports before calling this api.
   """
   up(
-    """
-    Listen on all host interfaces (0.0.0.0). Other machines can then connect to the forwarded ports.
-    """
-    allInterfaces: Boolean = false
-
     """Bind each tunnel port to a random port on the host."""
     random: Boolean = false
 
@@ -2812,6 +2807,11 @@ type Container implements Exportable & Node & Syncer {
     behavior.
     """
     noInit: Boolean = false
+
+    """
+    Listen on all host interfaces (0.0.0.0). Other machines can then connect to the forwarded ports.
+    """
+    allInterfaces: Boolean = false
   ): Void
 
   """
@@ -7346,13 +7346,13 @@ type Service implements Node & Syncer {
     """
     ports: [PortForward!] = []
 
+    """Bind each tunnel port to a random port on the host."""
+    random: Boolean = false
+
     """
     Listen on all host interfaces (0.0.0.0). Other machines can then connect to the forwarded ports.
     """
     allInterfaces: Boolean = false
-
-    """Bind each tunnel port to a random port on the host."""
-    random: Boolean = false
   ): Void
 
   """Stop the service."""
