@@ -112,13 +112,7 @@ type {{ $field | FieldOptionsStructName }} struct {
         {{- end }}
     }
     {{- end }}
-	{{- /* SocketListener allocates once per SDK object. The shared node
-	       argument resolves its ID once, before querying any child. */}}
-	{{- if and (eq $.Name "Query") (eq $field.Name "socketListener") (eq ($field.TypeRef | FormatOutputType) "SocketListener") }}
-	q := selectNode(r.query.Root(), &SocketListener{query: r.query.Select("socketListener")}, "SocketListener")
-	{{- else }}
 	q := r.query.Select("{{ $field.Name }}")
-	{{- end }}
 	{{- $refetchWhen := and MemoizeIDs (not $convertID) (not (IsNullableObject $field.TypeRef)) (or (IsInterfaceRef $field.TypeRef) $field.TypeRef.IsObject) $field.Directives.ReevaluateWhen }}
 	{{- if $refetchWhen }}
 	refetchID := r.refetchID

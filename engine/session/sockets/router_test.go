@@ -80,7 +80,7 @@ func TestReverseRouting(t *testing.T) {
 		}
 		if strings.Contains(body.Query, "socketListener") {
 			created.Add(1)
-			fmt.Fprintf(w, `{"data":{"socketListener":{"id":%q}}}`, rand.Text())
+			fmt.Fprintf(w, `{"data":{"socketListener":%q}}`, rand.Text())
 			return
 		}
 		m := nodeID.FindStringSubmatch(body.Query)
@@ -115,7 +115,8 @@ func TestReverseRouting(t *testing.T) {
 	defer a.Close()
 	defer b.Close()
 	listen := func(c *dagger.Client, msg string) string {
-		s := core.NewQuery(c).SocketListener()
+		s, err := core.NewQuery(c).SocketListener(ctx)
+		require.NoError(t, err)
 		ln, err := socket.Listen(ctx, s, socket.WithClient(c))
 		require.NoError(t, err)
 		t.Cleanup(func() { ln.Close() })
@@ -175,7 +176,8 @@ func TestReverseRouting(t *testing.T) {
 
 	// Hold one call open without accepting it. Calls on the same channel
 	// and on a second SDK must still complete.
-	stalled := core.NewQuery(a).SocketListener()
+	stalled, err := core.NewQuery(a).SocketListener(ctx)
+	require.NoError(t, err)
 	ln, err := socket.Listen(ctx, stalled, socket.WithClient(a))
 	require.NoError(t, err)
 	defer ln.Close()

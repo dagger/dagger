@@ -17523,13 +17523,21 @@ class Query(Root):
         _ctx = self._select("setSessionTitle", _args)
         await _ctx.execute()
 
-    def socket_listener(self) -> "SocketListener":
-        """Create a new socket listener. The SDK registers a server for its ID
-        separately.
+    async def socket_listener(self) -> "SocketListener":
+        """Allocate a socket listener and return its ID. The SDK registers the
+        server separately.
+
+        Raises
+        ------
+        ExecuteTimeoutError
+            If the time to execute the query exceeds the configured timeout.
+        QueryError
+            If the API returns an error.
         """
         _args: list[Arg] = []
-        _ctx = self._select("socketListener", _args)
-        return SocketListener(_ctx)
+        return await self._ctx.execute_sync(
+            self, "socketListener", _args, SocketListener
+        )
 
     def source_map(
         self,

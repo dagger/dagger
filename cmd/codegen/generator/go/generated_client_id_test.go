@@ -82,8 +82,8 @@ func TestObjectIDFetchedOnceConcurrently(t *testing.T) {
 	require.Equal(t, 1, conn.count("directory.file.id"))
 }
 
-// A listener and its socket can be evaluated in either order. They must
-// reference the same allocation, even when both queries run at once.
+// Creating the listener resolves its ID immediately. Neither the listener
+// nor a query derived from it should repeat the allocation.
 func TestSocketListenerAllocatedOnce(t *testing.T) {
 	ctx := context.Background()
 	conn := &fakeIDConn{}
@@ -91,28 +91,22 @@ func TestSocketListenerAllocatedOnce(t *testing.T) {
 	require.NoError(t, err)
 	defer c.Close()
 	q := core.NewQuery(c)
-	listener := q.SocketListener()
-	socket := listener.Socket()
-	require.Zero(t, conn.total())
-
-	errs := make(chan error, 2)
-	go func() {
-		_, err := listener.ID(ctx)
-		errs <- err
-	}()
-	go func() {
-		_, err := socket.ID(ctx)
-		errs <- err
-	}()
-	require.NoError(t, <-errs)
-	require.NoError(t, <-errs)
-	require.Equal(t, 1, conn.count("socketListener.id"))
-	require.Contains(t, conn.last("node.id"), `id:"socketListener.id"`)
-	require.Contains(t, conn.last("node.socket.id"), `id:"socketListener.id"`)
-
-	_, err = q.SocketListener().ID(ctx)
+	listener, err := q.SocketListener(ctx)
 	require.NoError(t, err)
-	require.Equal(t, 2, conn.count("socketListener.id"))
+	require.Equal(t, 1, conn.count("socketListener"))
+	id, err := listener.ID(ctx)
+	require.NoError(t, err)
+	require.Equal(t, core.ID("socketListener"), id)
+	require.Equal(t, 1, conn.total())
+
+	_, err = listener.Socket().ID(ctx)
+	require.NoError(t, err)
+	require.Contains(t, conn.last("node.socket.id"), `id:"socketListener"`)
+	require.Equal(t, 1, conn.count("socketListener"))
+
+	_, err = q.SocketListener(ctx)
+	require.NoError(t, err)
+	require.Equal(t, 2, conn.count("socketListener"))
 }
 
 // TestObjectIDFetchErrorNotRemembered verifies that a failed ID fetch is

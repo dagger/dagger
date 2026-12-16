@@ -47,7 +47,7 @@ all active connections when the callback ends.
 import { connect, socket } from "@dagger.io/core"
 
 await connect(async (dag) => {
-  const listener = dag.socketListener()
+  const listener = await dag.socketListener()
   const server = await socket.listen(listener, (stream) => {
     stream.pipe(stream)
   })

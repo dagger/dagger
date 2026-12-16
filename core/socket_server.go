@@ -75,7 +75,7 @@ func (s moduleSocketServer) Start(ctx context.Context, running *RunningService, 
 		defer release()
 		var listener dagql.ObjectResult[*SocketListener]
 		listenerCtx := context.WithValue(ctx, moduleSocketListenerKey{}, target)
-		if err := srv.Select(listenerCtx, srv.Root(), &listener, dagql.Selector{Field: "socketListener"}); err != nil {
+		if err := srv.Select(listenerCtx, srv.Root(), &listener, dagql.Selector{Field: "__newSocketListener"}); err != nil {
 			return fmt.Errorf("create module listener: %w", err)
 		}
 		id, err := listener.ID()

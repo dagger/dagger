@@ -305,8 +305,8 @@ async def test_socket_listen(alpine_image: str):
             assert b"".join([data async for data in conn]) == b"reply"
 
     with anyio.fail_after(45):
-        web = dag.socket_listener()
-        other = dag.socket_listener()
+        web = await dag.socket_listener()
+        other = await dag.socket_listener()
         sock = web.socket()
         before = await sock.id()
         listener_id = await web.id()

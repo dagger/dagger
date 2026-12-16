@@ -95,14 +95,14 @@ describe("Socket transport", function () {
     server.forceShutdown()
   })
 
-  it("allocates one listener for concurrent lazy selections", async () => {
+  it("allocates immediately and reuses the ID for concurrent queries", async () => {
     let created = 0
     const gql = new GraphQLClient("http://session/query", {
       fetch: async (_, init) => {
         const { query } = JSON.parse(String(init?.body))
         if (query.includes("socketListener")) {
           return Response.json({
-            data: { socketListener: { id: `l${++created}` } },
+            data: { socketListener: `l${++created}` },
           })
         }
         assert.match(query, /node\s*\(id:\s*"l1"\)/)
@@ -112,11 +112,10 @@ describe("Socket transport", function () {
         return Response.json({ data: { node } })
       },
     })
-    const listener = new Client(
-      new Context([], new Connection(gql)),
-    ).socketListener()
+    const client = new Client(new Context([], new Connection(gql)))
+    const listener = await client.socketListener()
+    assert.equal(created, 1)
     const sock = listener.socket()
-    assert.equal(created, 0)
     const results = await Promise.all([
       sock.id(),
       listener.id(),
@@ -242,8 +241,8 @@ describe("Native socket integration", function () {
   this.timeout(60000)
   it("serves a container and another socket over one session", async () => {
     await connection(async () => {
-      const listener = dag.socketListener()
-      const second = dag.socketListener()
+      const listener = await dag.socketListener()
+      const second = await dag.socketListener()
       const sock = listener.socket()
       const [before, id, again] = await Promise.all([
         sock.id(),
