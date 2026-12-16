@@ -42,6 +42,19 @@ type contentTestFault struct {
 	truncateFirst int
 	// hold, when set, delays each response until it is closed.
 	hold <-chan struct{}
+	// earlyEnd, when set, is asked about each ranged response of the URL, with
+	// its number among the URL's requests (from 1), its first byte and its
+	// length. When it reports a cut short of the response's end, the body
+	// serves that many bytes and then fails with io.ErrUnexpectedEOF, as
+	// net/http's client does when a response ends before its Content-Length.
+	earlyEnd func(n int, start, length int64) (after int64, cut bool)
+	// statusAt answers the URL's n-th request (from 1) with that status and a
+	// short refusal as its body.
+	statusAt map[int]int
+	// errWithData makes an earlyEnd cut return its last bytes and the error in
+	// one read, as the TLS connection does when the close arrives with them,
+	// instead of the error in the read after.
+	errWithData bool
 }
 
 // contentTestTransport is an in-process RoundTripper over byte slices. It
@@ -68,6 +81,8 @@ type contentTestTransport struct {
 	rangeHolds map[string]<-chan struct{}
 	// delay, when set, holds every response's headers that long.
 	delay time.Duration
+	// served counts the bytes the bodies returned.
+	served atomic.Int64
 }
 
 func newContentTestTransport() *contentTestTransport {
@@ -134,6 +149,9 @@ func (tr *contentTestTransport) RoundTrip(req *http.Request) (*http.Response, er
 	if served <= fault.truncateFirst {
 		fault.truncate = true
 	}
+	if status, ok := fault.statusAt[served]; ok {
+		fault.status = status
+	}
 	if tr.delay > 0 {
 		select {
 		case <-time.After(tr.delay):
@@ -193,6 +211,11 @@ func (tr *contentTestTransport) RoundTrip(req *http.Request) (*http.Response, er
 	}
 	body := tr.body(req.Context(), data, fault.stallAfter)
 	body.closeDelay = fault.closeDelay
+	if fault.earlyEnd != nil && req.Header.Get("Range") != "" {
+		if after, cut := fault.earlyEnd(served, start, int64(len(data))); cut && after < int64(len(data)) {
+			body.cutAt, body.cut, body.cutWithData = int(after), true, fault.errWithData
+		}
+	}
 	resp.Body = body
 	return resp, nil
 }
@@ -219,6 +242,12 @@ type contentTestBody struct {
 	closeOnce  sync.Once
 	closed     chan struct{}
 	mu         sync.Mutex
+
+	// cut, when set, ends the body with io.ErrUnexpectedEOF once cutAt bytes
+	// are read, in the read that returns the last of them if cutWithData.
+	cut         bool
+	cutAt       int
+	cutWithData bool
 }
 
 func (b *contentTestBody) done() chan struct{} {
@@ -252,6 +281,9 @@ func (b *contentTestBody) Read(p []byte) (int, error) {
 	if err := context.Cause(b.ctx); err != nil {
 		return 0, err
 	}
+	if b.cut && b.read >= b.cutAt {
+		return 0, io.ErrUnexpectedEOF
+	}
 	if b.read >= len(b.data) {
 		return 0, io.EOF
 	}
@@ -259,7 +291,14 @@ func (b *contentTestBody) Read(p []byte) (int, error) {
 	if b.stallAfter >= 0 && b.read < b.stallAfter {
 		n = min(n, b.stallAfter-b.read)
 	}
+	if b.cut {
+		n = min(n, b.cutAt-b.read)
+	}
 	b.read += n
+	b.transport.served.Add(int64(n))
+	if b.cut && b.cutWithData && b.read >= b.cutAt {
+		return n, io.ErrUnexpectedEOF
+	}
 	return n, nil
 }
 

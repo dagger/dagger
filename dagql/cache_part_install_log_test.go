@@ -77,7 +77,7 @@ func (l offerLine) duration(t *testing.T, key string) time.Duration {
 
 // offerTimingFields are the timing fields of both install lines, in order,
 // after duration; commit follows them.
-var offerTimingFields = []string{"layers", "requests", "ttfb", "conns_new", "renew", "read_wait", "idle_max", "layer_wait", "fetch", "apply", "import"}
+var offerTimingFields = []string{"layers", "requests", "resumes", "ttfb", "conns_new", "renew", "read_wait", "idle_max", "layer_wait", "fetch", "apply", "import"}
 
 // requireOfferTiming checks the identities every install line's timing
 // holds: the request wait is part of the read wait, the import's three sums

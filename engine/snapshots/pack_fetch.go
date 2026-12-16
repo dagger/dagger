@@ -39,8 +39,35 @@ const (
 	packFetchMisses = 3
 )
 
+// MaxPackResumes is the most times one response of a provider's to a request
+// for a pack's bytes resumes after it ends early, from the byte where it broke.
+// A pack is at most packMaxBytes, and packSpanGap is the distance below which
+// the engine already judges that reading on through bytes it drops is cheaper
+// than another request, so a read that needs more than one request for each
+// packSpanGap of the largest pack is not making usable progress. Whether
+// resumes read anything is the other bound: the provider gives an early end up
+// after it has resumed three times in a row without reading a byte, as
+// containerd's registry fetcher does (maxRetry in
+// core/remotes/docker/httpreadseeker.go). Neither number comes from how a
+// particular store ends its responses, which is not known.
+const MaxPackResumes = packMaxBytes / packSpanGap
+
 // packReadLimit is half the lease's time; tests shorten it.
 var packReadLimit = packLeaseTTL / 2
+
+// resumer is a body that resumes after its response ends early, and counts
+// its resumes.
+type resumer interface {
+	Resumes() int
+}
+
+// bodyResumes is how many times body resumed, if it counts them.
+func bodyResumes(body io.Closer) int {
+	if r, ok := body.(resumer); ok {
+		return r.Resumes()
+	}
+	return 0
+}
 
 // PackProvider is a content provider some of whose blobs are stored in
 // packs: one object holding several small blobs, read whole.
@@ -424,8 +451,9 @@ func (cm *snapshotManager) readPackSpan(ctx context.Context, span *packSpan, pro
 	start := time.Now()
 	read := &countingReader{}
 	stored := 0
+	var body io.ReadCloser
 	defer func() {
-		args := []any{"pack", id.String(), "members", len(span.members), "stored", stored, "bytes", read.n, "duration", time.Since(start)}
+		args := []any{"pack", id.String(), "members", len(span.members), "stored", stored, "bytes", read.n, "resumes", bodyResumes(body), "duration", time.Since(start)}
 		level := slog.LevelInfo
 		if rerr != nil {
 			level = slog.LevelWarn
@@ -438,7 +466,7 @@ func (cm *snapshotManager) readPackSpan(ctx context.Context, span *packSpan, pro
 		return err
 	}
 	ctx = leases.WithLease(ctx, l.ID)
-	body, err := provider.OpenPackRange(ctx, blob, span.off, span.end-span.off)
+	body, err = provider.OpenPackRange(ctx, blob, span.off, span.end-span.off)
 	if err != nil {
 		return &packContentError{stage: "provider", err: err}
 	}
@@ -649,7 +677,7 @@ func (cm *snapshotManager) runPackFetch(ctx context.Context, f *packFetch, slots
 	// queued is how long the read waited for a slot.
 	var queued time.Duration
 	read := &countingReader{}
-	members, stored, written, present := 0, 0, 0, 0
+	members, stored, written, present, resumes := 0, 0, 0, 0, 0
 	err := func() error {
 		ctx, cancel := context.WithDeadline(ctx, f.deadline)
 		defer cancel()
@@ -666,7 +694,10 @@ func (cm *snapshotManager) runPackFetch(ctx context.Context, f *packFetch, slots
 		if err != nil {
 			return &packContentError{stage: "provider", err: err}
 		}
-		defer body.Close()
+		defer func() {
+			resumes = bodyResumes(body)
+			body.Close()
+		}()
 		read.r = body
 		r := bufio.NewReaderSize(read, 64<<10)
 		list, err := pack.ReadHeader(r, f.id)
@@ -715,7 +746,7 @@ func (cm *snapshotManager) runPackFetch(ctx context.Context, f *packFetch, slots
 	case err != nil:
 		outcome = "error"
 	}
-	args := []any{"pack", f.id.String(), "members", members, "written", written, "present", present, "bytes", read.n, "duration", time.Since(start), "queued", queued, "outcome", outcome}
+	args := []any{"pack", f.id.String(), "members", members, "written", written, "present", present, "bytes", read.n, "resumes", resumes, "duration", time.Since(start), "queued", queued, "outcome", outcome}
 	level := slog.LevelInfo
 	if outcome == "error" {
 		level = slog.LevelWarn

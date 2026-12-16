@@ -66,6 +66,45 @@ type PartContentSource struct {
 	// ranges is how large blobs are read in parallel. Fixed once the
 	// source is in use.
 	ranges partRangeConfig
+	// resumed counts how many times a read of a pack resumed after its
+	// response ended early, and resumeGaveUp how many early ends it gave up on,
+	// over the source's life (PackReads).
+	resumed, resumeGaveUp atomic.Uint64
+}
+
+// countPackResume counts a read of a pack that resumed after its response
+// ended early, or that gave the early end up. A nil source counts nothing.
+func (s *PartContentSource) countPackResume(resumed bool) {
+	if s == nil {
+		return
+	}
+	if resumed {
+		s.resumed.Add(1)
+	} else {
+		s.resumeGaveUp.Add(1)
+	}
+}
+
+// PackReads counts, over the source's life, what the reads of packs did after
+// a response ended early: "resumed" for each time a read asked for the rest
+// from the byte where the response broke, and "resume_gave_up" for each early
+// end it did not resume, because it was out of resumes or the request for the
+// rest failed. It is nil when there were none.
+func (s *PartContentSource) PackReads() map[string]uint64 {
+	if s == nil {
+		return nil
+	}
+	reads := map[string]uint64{}
+	if n := s.resumed.Load(); n > 0 {
+		reads["resumed"] = n
+	}
+	if n := s.resumeGaveUp.Load(); n > 0 {
+		reads["resume_gave_up"] = n
+	}
+	if len(reads) == 0 {
+		return nil
+	}
+	return reads
 }
 
 // NewPartContentSource performs no I/O. In-package fixtures supply their
@@ -731,6 +770,9 @@ type partInstallStats struct {
 	connsNew atomic.Int64
 	// renewNS sums the time getting fresh addresses, in nanoseconds.
 	renewNS atomic.Int64
+	// resumes counts the times a read of a pack asked for the rest of its
+	// response from the byte where it ended early.
+	resumes atomic.Int64
 	// streams is the most requests one of the install's blobs had open at
 	// once.
 	streams atomic.Int64
@@ -751,6 +793,14 @@ func (s *partInstallStats) request(sent time.Time) {
 	}
 	s.requests.Add(1)
 	s.ttfb.Add(int64(time.Since(sent)))
+}
+
+// resumed counts a resume. A nil stats counts nothing.
+func (s *partInstallStats) resumed() {
+	if s == nil {
+		return
+	}
+	s.resumes.Add(1)
 }
 
 // renewed adds a renewal from start to end. A nil stats counts nothing.
@@ -785,11 +835,13 @@ type partInstallTiming struct {
 	layers int
 	// requests and ttfb are the content requests and their summed wait for
 	// response headers, connsNew those on a new connection, and renew the
-	// time getting fresh addresses. readWait is the time blocked in content
-	// reads, and idleMax the longest any request waited without progress:
-	// one wait, not a sum, so it says how close the install came to
-	// partContentIdleTimeout.
+	// time getting fresh addresses. resumes counts the requests made to
+	// resume a pack's response from the byte where it ended early. readWait
+	// is the time blocked in content reads, and idleMax the longest any
+	// request waited without progress: one wait, not a sum, so it says how
+	// close the install came to partContentIdleTimeout.
 	requests int
+	resumes  int
 	ttfb     time.Duration
 	connsNew int
 	renew    time.Duration
@@ -812,6 +864,7 @@ type partInstallTiming struct {
 
 func (t *partInstallTiming) count(stats *partInstallStats, downloaded *countingProvider) {
 	t.requests = int(stats.requests.Load())
+	t.resumes = int(stats.resumes.Load())
 	t.ttfb = time.Duration(stats.ttfb.Load())
 	t.connsNew = int(stats.connsNew.Load())
 	t.renew = time.Duration(stats.renewNS.Load())
@@ -825,6 +878,7 @@ func (t partInstallTiming) fields() []any {
 	return []any{
 		"layers", t.layers,
 		"requests", t.requests,
+		"resumes", t.resumes,
 		"ttfb", t.ttfb,
 		"conns_new", t.connsNew,
 		"renew", t.renew,
