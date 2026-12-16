@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net/url"
+	"slices"
 	"strings"
 
 	"github.com/dagger/dagger/core"
@@ -44,8 +45,20 @@ func gitPushApproval(remote, ref string, force bool) approvalSpec {
 	return spec
 }
 
+// AuthorizeGitPush resolves the destination of a push of ref to remote and
+// returns the owner whose credentials it may use. A direct call by the owner
+// is its own authorization; a module's or an agent's push asks the owner
+// first, about the exact ref for the remote's default branch, a tag or any
+// other non-branch ref, or an unleased force-push, and otherwise about the
+// remote, once (see git_push_policy.go).
+//
+// lease is the exact SHA a force-push expects the remote ref to have
+// (--force-with-lease), "" for none. The authorization carries it back, and
+// is only valid for a push enforcing that same lease: the policy let a leased
+// force-push through as a plain push.
+//
 //nolint:gocyclo // keep owner routing, destination validation, and approval in one auditable flow
-func (srv *Server) AuthorizeGitPush(ctx context.Context, remote, ref string, force, resolveURL bool) (*core.GitPushAuthorization, error) {
+func (srv *Server) AuthorizeGitPush(ctx context.Context, remote, ref string, force bool, lease string, resolveURL bool) (*core.GitPushAuthorization, error) {
 	client, err := srv.executableClientFromContext(ctx)
 	if err != nil {
 		return nil, err
@@ -101,14 +114,27 @@ func (srv *Server) AuthorizeGitPush(ctx context.Context, remote, ref string, for
 		if err != nil {
 			return nil, err
 		}
-		return &core.GitPushAuthorization{Owner: md, Remote: remote}, nil
+		return &core.GitPushAuthorization{Owner: md, Remote: remote, Lease: lease}, nil
 	}
 	// Calling push directly is implicit authorization for this exact operation.
 	// Tool execution in the owner's context is not a direct user API call.
 	if !delegated && !core.IsAgentToolCall(ctx) {
 		return authorized()
 	}
-	allowed, err := srv.requestApproval(ctx, client, owner, gitPushApproval(remote, ref, force))
+	// The default branch and non-branch refs ask about the exact ref; other
+	// branches only need the remote approved (see git_push_policy.go).
+	var remoteDefault gitRemoteDefault
+	if !gitPushRefAlwaysAsks(ref) {
+		remoteDefault = srv.gitRemoteDefault(ctx, owner, remote)
+	}
+	spec := gitPushApproval(remote, ref, force)
+	if !gitPushNeedsRefApproval(ref, force, lease != "", remoteDefault) {
+		if srv.gitPushToOwnerOrigin(ctx, owner, remote) {
+			return authorized()
+		}
+		spec = gitPushRemoteApproval(remote, remoteDefault)
+	}
+	allowed, err := srv.requestApproval(ctx, client, owner, spec)
 	if err != nil {
 		return nil, fmt.Errorf("git push requires approval: %w", err)
 	}
@@ -122,29 +148,44 @@ func (srv *Server) AuthorizeGitPush(ctx context.Context, remote, ref string, for
 	return authorized()
 }
 
-// A module cannot regain implicit authorization by spawning a non-module
-// nested client. Use the trusted caller immediately before the first module
-// boundary, not the nearest non-module client after that boundary.
+// gitPushOwner returns the trusted client whose host and authority client's
+// request is made with, and whether client acts on its behalf (delegated), so
+// the request needs the owner's approval.
+//
+// Walking the ancestry root first, the owner is the last client before the
+// first boundary, where a boundary is a module client or an inert client (one
+// without a host of its own, see clientRecord.inertAttachables, inherited by
+// its nested clients). It is not the nearest client with a host: a module
+// cannot regain implicit authorization by spawning a non-module nested client,
+// so no client after the first boundary ever counts.
+//
+// An inert client, e.g. an in-engine SDK client evaluating an agent's snippet,
+// is a boundary even when it serves no module: its host access ends there, so
+// it cannot be its own owner (prompting it, or reading through it, could only
+// be denied). Escalating to the client that started it is deliberate, and is
+// gated as a module's request is: by the owner's approval, or for routine
+// pushes by the policy that stands in for it (see git_push_policy.go).
 func gitPushOwner(client *clientRuntime) (*clientRuntime, bool, error) {
-	var owner *clientRuntime
-	parents, err := client.daggerSession.ancestorRuntimes(client.clientRecord)
+	sess := client.daggerSession
+	parents, err := sess.ancestorRuntimes(client.clientRecord)
 	if err != nil {
 		return nil, false, err
 	}
-	for _, parent := range parents {
-		if parent.mod.Self() != nil {
-			if owner == nil {
-				return nil, true, fmt.Errorf("no owning client for git push")
-			}
-			return owner, true, nil
-		}
-		owner = parent
+	chain := append(slices.Clip(parents), client)
+	boundary := make([]bool, len(chain))
+	sess.scopeMu.Lock()
+	for i, c := range chain {
+		boundary[i] = c.inertAttachables
 	}
-	if client.mod.Self() != nil {
-		if owner == nil {
+	sess.scopeMu.Unlock()
+	for i, c := range chain {
+		if c.mod.Self() == nil && !boundary[i] {
+			continue
+		}
+		if i == 0 {
 			return nil, true, fmt.Errorf("no owning client for git push")
 		}
-		return owner, true, nil
+		return chain[i-1], true, nil
 	}
 	return client, false, nil
 }

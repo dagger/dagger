@@ -155,6 +155,10 @@ func (ref *LocalGitRef) contentsCheckoutTree(ctx context.Context, srv *dagql.Ser
 //     receiver's uncommitted edits and rewritten timestamps: the receiver's
 //     checkout itself, kind "pull-receiver".
 //
+// A checkout whose call lacks GitCheckoutTimesInput was saved by an older
+// engine, and its files carry the fixed time: it is no base, with the kind
+// "checkout-without-object-id-times".
+//
 // Anything else returns no base, with a reason. The recipe is only a hint:
 // the checkout's HEAD and layout are verified once mounted.
 func gitContentsCheckoutBase(ctx context.Context, srv *dagql.Server, contents dagql.ObjectResult[*Directory]) (base dagql.ObjectResult[*Directory], worktree, kind string, _ error) {
@@ -166,8 +170,15 @@ func gitContentsCheckoutBase(ctx context.Context, srv *dagql.Server, contents da
 		return base, "", "contents-recipe", nil //nolint:nilerr // deliberate: an unreadable recipe means no base, not a failure
 	}
 	isCheckout := func(field string) bool { return field == "__fullCheckout" || field == "__checkout" }
+	// A checkout an older engine saved has the same field and arguments, and
+	// files that carry the fixed time. A child keeps the files it does not
+	// change as the parent has them, so such a parent is no base.
+	const withoutTimes = "checkout-without-object-id-times"
 	switch {
 	case isCheckout(frame.Field):
+		if !hasGitCheckoutTimesInput(frame) {
+			return base, "", withoutTimes, nil
+		}
 		selector, err := contents.Self().Dir.GetOrEval(ctx, contents.Result)
 		if err != nil {
 			return base, "", "", err
@@ -186,6 +197,9 @@ func gitContentsCheckoutBase(ctx context.Context, srv *dagql.Server, contents da
 		receiver, err := frame.ReceiverCall(ctx)
 		if err != nil || receiver == nil || !isCheckout(receiver.Field) {
 			return base, "", "contents-not-checkout", nil //nolint:nilerr // deliberate: an unreadable recipe means no base, not a failure
+		}
+		if !hasGitCheckoutTimesInput(receiver) {
+			return base, "", withoutTimes, nil
 		}
 		selector, err := contents.Self().Dir.GetOrEval(ctx, contents.Result)
 		if err != nil {

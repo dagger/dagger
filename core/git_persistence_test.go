@@ -79,17 +79,19 @@ func TestRemoteGitCheckoutBasePersistence(t *testing.T) {
 	ref := &gitutil.Ref{SHA: strings.Repeat("a", 40)}
 	parent := env.attach(t, ctx, cache, srv, "remote-ref", &GitRef{Repo: repo, Ref: ref, Backend: &RemoteGitRef{Ref: ref, repo: remote}}).(dagql.ObjectResult[*GitRef])
 	seed := env.directory(t, ctx, cache, srv, "canonical-seed", "canonical-snapshot")
-	dagql.Fields[*GitRef]{dagql.Func("tree", func(context.Context, *GitRef, struct{ DiscardGitDir bool }) (*Directory, error) {
-		return seed.Self(), nil
-	}).IsPersistable()}.Install(srv)
+	installGitRefTreeForTest(srv, seed)
 	var tree dagql.ObjectResult[*Directory]
 	require.NoError(t, srv.Select(ctx, parent, &tree, dagql.Selector{Field: "tree", Args: []dagql.NamedInput{{Name: "discardGitDir", Value: dagql.Boolean(true)}}}))
 	other := env.attach(t, ctx, cache, srv, "different-remote-recipe", &GitRef{Repo: repo, Ref: ref, Backend: &RemoteGitRef{Ref: ref, repo: remote}}).(dagql.ObjectResult[*GitRef])
 	var otherTree, retainedGitTree dagql.ObjectResult[*Directory]
 	require.NoError(t, srv.Select(ctx, other, &otherTree, dagql.Selector{Field: "tree", Args: []dagql.NamedInput{{Name: "discardGitDir", Value: dagql.Boolean(true)}}}))
 	require.NoError(t, srv.Select(ctx, parent, &retainedGitTree, dagql.Selector{Field: "tree", Args: []dagql.NamedInput{{Name: "discardGitDir", Value: dagql.Boolean(false)}}}))
+	// The same parent's tree as an older engine saved it: same field and
+	// arguments, and files that carry the fixed time.
+	var olderTree dagql.ObjectResult[*Directory]
+	require.NoError(t, srv.Select(context.WithValue(ctx, savedByOlderEngine{}, true), parent, &olderTree, dagql.Selector{Field: "tree", Args: []dagql.NamedInput{{Name: "discardGitDir", Value: dagql.Boolean(true)}}}))
 	otherID := persistedRowID(t, cache, other)
-	otherTreeID, retainedTreeID := persistedRowID(t, cache, otherTree), persistedRowID(t, cache, retainedGitTree)
+	otherTreeID, retainedTreeID, olderTreeID := persistedRowID(t, cache, otherTree), persistedRowID(t, cache, retainedGitTree), persistedRowID(t, cache, olderTree)
 	dir := env.directory(t, ctx, cache, srv, "owned-child", "owned-child-snapshot")
 	sha := strings.Repeat("b", 40)
 	child := env.attach(t, ctx, cache, srv, "child", &GitRepository{Backend: &LocalGitRepository{Directory: dir, HistorySource: parent, CheckoutBase: &GitCheckoutBase{Parent: parent, Tree: tree, CommitSHA: sha}}, Remote: &gitutil.Remote{}})
@@ -142,7 +144,7 @@ func TestRemoteGitCheckoutBasePersistence(t *testing.T) {
 	}
 	// A loadable tree that cannot prove this parent is only an optimization
 	// lost: the repository decodes without it and checks out in full.
-	for _, unproven := range []uint64{dirID, otherTreeID, retainedTreeID} {
+	for _, unproven := range []uint64{dirID, otherTreeID, retainedTreeID, olderTreeID} {
 		var payload persistedGitRepositoryPayload
 		require.NoError(t, json.Unmarshal(encoding.Envelope.ObjectJSON, &payload))
 		payload.Local.CheckoutBase.TreeResultID = unproven
@@ -180,9 +182,7 @@ func TestGitCheckoutBaseContentEquivalentParentTree(t *testing.T) {
 	b, err = b.WithContentDigest(ctx, same)
 	require.NoError(t, err)
 	seed := env.directory(t, ctx, cache, srv, "canonical-seed", "canonical-snapshot")
-	dagql.Fields[*GitRef]{dagql.Func("tree", func(context.Context, *GitRef, struct{ DiscardGitDir bool }) (*Directory, error) {
-		return seed.Self(), nil
-	}).IsPersistable()}.Install(srv)
+	installGitRefTreeForTest(srv, seed)
 	sel := dagql.Selector{Field: "tree", Args: []dagql.NamedInput{{Name: "discardGitDir", Value: dagql.Boolean(true)}}}
 	var treeA, treeB dagql.ObjectResult[*Directory]
 	require.NoError(t, srv.Select(ctx, a, &treeA, sel))

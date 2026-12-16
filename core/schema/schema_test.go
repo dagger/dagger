@@ -73,6 +73,30 @@ func TestReevaluateDirectiveGatedByView(t *testing.T) {
 	}
 }
 
+func TestSearchArgumentDocsViews(t *testing.T) {
+	for _, view := range []call.View{"v1.0.0-beta.32", "v1.0.0-beta.33"} {
+		_, srv := newNestingTestServer(t, view)
+		schema := srv.SchemaForView(view)
+		for _, name := range []string{"Directory", "File", "Workspace"} {
+			search := schema.Types[name].Fields.ForName("search")
+			require.NotNil(t, search, "%s %s", view, name)
+			pattern := search.Arguments.ForName("pattern")
+			limit := search.Arguments.ForName("limit")
+			require.NotNil(t, pattern, "%s %s", view, name)
+			require.NotNil(t, limit, "%s %s", view, name)
+			if view == "v1.0.0-beta.32" {
+				require.Equal(t, "The text to match.", pattern.Description, name)
+				require.Equal(t, "Limit the number of results to return", limit.Description, name)
+			} else {
+				for _, arg := range []*ast.ArgumentDefinition{pattern, limit} {
+					require.Contains(t, arg.Description, "2000 results", "%s %s", name, arg.Name)
+					require.Contains(t, arg.Description, "8 MiB", "%s %s", name, arg.Name)
+				}
+			}
+		}
+	}
+}
+
 // File.sync's keyByContent is in views from v1.0.0-beta.26, the version
 // gobuild's generated entrypoint declares for its calls.
 func TestFileSyncKeyByContentView(t *testing.T) {
@@ -895,6 +919,23 @@ func TestCurrentTypeDefsAccessorsNotCached(t *testing.T) {
 		var loadedName string
 		require.NoError(t, dagB.Select(ctxB, loaded, &loadedName, dagql.Selector{Field: "name"}))
 		require.Equal(t, name, loadedName)
+	}
+}
+
+func TestWorkspaceCommitIdentityDocsViews(t *testing.T) {
+	for _, view := range []call.View{"v1.0.0-beta.32", "v1.0.0-beta.33"} {
+		_, srv := newNestingTestServer(t, view)
+		fields := srv.SchemaForView(view).Types["Workspace"].Fields
+		for _, name := range []string{"withCommit", "withCommitsFrom"} {
+			field := fields.ForName(name)
+			require.NotNil(t, field)
+			require.Equal(t, view == "v1.0.0-beta.33", strings.Contains(field.Description, "owner's approval"), "%s %s", view, name)
+		}
+		for _, name := range []string{"authorName", "authorEmail"} {
+			arg := fields.ForName("withCommit").Arguments.ForName(name)
+			require.NotNil(t, arg)
+			require.Equal(t, view == "v1.0.0-beta.33", strings.Contains(arg.Description, "owner's approval"), "%s %s", view, name)
+		}
 	}
 }
 

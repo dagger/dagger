@@ -168,7 +168,7 @@ func TestPartSettlementRetiresReplacement(t *testing.T) {
 	key, _ := partAddressKey(address)
 	c.egraphMu.Lock()
 	gate.mu.Lock()
-	gate.outputs[key] = partOutputState{phase: PartOutputInstalled, task: task, installation: 9}
+	gate.outputs.set(key, partOutputState{phase: PartOutputInstalled, task: task, installation: 9})
 	record := PersistedPartOffer{Address: address, Value: SnapshotValue{Kind: "directory"}, Owner: PersistedOfferOwner{DependencyIDs: []uint64{uint64(second.cacheSharedResult().id)}}}
 	owner, err := c.newOfferOwnerLocked(ctx, record.Owner)
 	var queue []*sharedResult
@@ -191,7 +191,7 @@ func TestPartSettlementRetiresReplacement(t *testing.T) {
 	require.Zero(t, offerCount)
 	require.Zero(t, ownerCount)
 	gate.mu.Lock()
-	phase := gate.outputs[key].phase
+	phase := gate.outputs.get(key).phase
 	gate.mu.Unlock()
 	require.Equal(t, PartComplete, phase)
 }
@@ -325,7 +325,7 @@ func TestPartNativeCompletionRetiresOffer(t *testing.T) {
 	gate := row.partGateCell().loadOrCreate()
 	gate.mu.Lock()
 	key, _ := partAddressKey(address)
-	phase := gate.outputs[key].phase
+	phase := gate.outputs.get(key).phase
 	gate.mu.Unlock()
 	require.Equal(t, PartComplete, phase)
 }

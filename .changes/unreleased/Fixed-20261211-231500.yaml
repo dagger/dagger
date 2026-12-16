@@ -1,0 +1,7 @@
+kind: Fixed
+body: |
+  `dagger check` no longer leaves checks out of its report when the engine is too busy to deliver all of its telemetry. Finished checks, failed ones included, could be missing, with only their group shown.
+time: 2026-12-11T23:15:00Z
+custom:
+  Author: sipsma
+  PR: "15532"

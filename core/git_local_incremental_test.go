@@ -61,6 +61,7 @@ func TestIncrementalGitCheckout(t *testing.T) {
 			dest := t.TempDir()
 			cli := gitutil.NewGitCLI(gitutil.WithDir(source))
 			require.NoError(t, doLocalGitTreeCheckout(ctx, cli, localTreeCheckoutCLI(dest), nil, source, &gitutil.Ref{SHA: parent}))
+			requireGitObjectTimes(t, dest, gitTreeObjects(t, source, parent, ""))
 			unchanged, err := os.Stat(filepath.Join(dest, "keep/unchanged"))
 			require.NoError(t, err)
 			for _, p := range []string{"file-to-dir", "dir-to-file", "delete", "link-to-dir", "dir-to-link", "dir-to-outside"} {
@@ -109,6 +110,8 @@ func TestIncrementalGitCheckout(t *testing.T) {
 			require.NoError(t, err)
 			require.Empty(t, reason)
 			require.NoError(t, applyIncrementalGitCheckout(ctx, cli, dest, child, plan))
+			// The files the delta wrote and the ones it left are timed alike.
+			requireGitObjectTimes(t, dest, gitTreeObjects(t, source, child, ""))
 			outsideInfo, err := os.Stat(filepath.Join(outside, "deep"))
 			require.NoError(t, err)
 			require.Equal(t, int64(42), outsideInfo.ModTime().Unix(), "never normalize through a replacement symlink")

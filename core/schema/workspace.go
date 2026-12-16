@@ -19,9 +19,9 @@ import (
 	"github.com/dagger/dagger/engine"
 	"github.com/dagger/dagger/engine/client/pathutil"
 	"github.com/dagger/dagger/engine/engineutil"
+	"github.com/dagger/dagger/engine/ripgrep"
 	"github.com/dagger/dagger/engine/slog"
 	"github.com/dagger/dagger/util/layercopy"
-	telemetry "github.com/dagger/otel-go"
 	"github.com/opencontainers/go-digest"
 	"github.com/vektah/gqlparser/v2/ast"
 	"golang.org/x/mod/semver"
@@ -77,6 +77,42 @@ func (s *workspaceSchema) Install(srv *dagql.Server) {
 			dagql.Arg("here").Doc("Write to the workspace config directory at the workspace cwd."),
 		)
 
+	// From v1.0.0-beta.33 on, withCommitsFrom and withCommit document how a
+	// module's or agent's commit identity is approved; earlier views keep the
+	// docs they were released with. Each field is installed once per view,
+	// with the same implementation.
+	beforeAgentIdentityDocsView := core.WithinView(AfterVersion("v1.0.0-0"), BeforeVersion("v1.0.0-beta.33"))
+	agentIdentityDocsView := AfterVersion("v1.0.0-beta.33")
+	withCommitsFromField := func(view dagql.ViewFilter, identityDoc string) dagql.Field[*core.Workspace] {
+		return dagql.NodeFunc("withCommitsFrom", s.withCommitsFrom).
+			View(view).
+			DoNotCache("Captures local receivers before integrating commits").Reevaluate().
+			Doc("Integrate source commits into this workspace and return the result, preserving this workspace's uncommitted changes and metadata.",
+				"Fast-forward when the selected commits include all new ancestors of their tip; otherwise cherry-pick them oldest first. Already integrated commits and patches already present are skipped. Any conflict fails the operation. Source uncommitted changes are not transferred; merge them explicitly if needed. Use compareCommitsFrom to preview the integration.",
+				"A local receiver is snapshotted automatically; untracked files require interactive approval. The checkout is not modified. Export the result with an explicit path to write it to a checkout.",
+				identityDoc).
+			Args(dagql.Arg("source").Doc("Git-backed source workspace. For a local checkout, call snapshot on the source first and pass the returned workspace."),
+				dagql.Arg("commits").Doc("Full lowercase commit hashes or unambiguous lowercase hex prefixes (4-40 characters) to select, in any order. Prefixes resolve against the frozen source's Git objects and are recorded as full hashes; duplicate selections after resolution are rejected. Empty selects all new source commits. Selected commits must be within the source's latest 10000 commits."),
+				dagql.Arg("maxCommits").Doc("Maximum commits in either differing history, from 1 to 1000. Exceeding the limit fails; nothing is silently omitted."))
+	}
+	withCommitField := func(view dagql.ViewFilter, identityDoc, authorNameDoc, authorEmailDoc string) dagql.Field[*core.Workspace] {
+		return dagql.NodeFunc("withCommit", s.withCommit).
+			View(view).
+			DoNotCache("Freezes host-backed receivers before committing").Reevaluate().
+			Doc("Create a Git commit from a changeset and return a stable workspace with HEAD advanced.",
+				"The changeset is three-way merged into both HEAD and the frozen working tree. Compatible unselected edits remain uncommitted; incoming changes need not already be in the working tree. Conflicts with either tree fail without modifying the workspace. Empty changesets, or changes already present in HEAD, fail with nothing to commit.",
+				"A local workspace is snapshotted automatically before committing; untracked files require interactive approval. The host checkout is not modified.",
+				identityDoc).
+			Args(
+				dagql.Arg("changes").Doc("Changeset to commit, for example git.uncommitted.filter(...). Paths are rooted at the repository; rename sides are determined by the changeset. Git metadata (.git) is ignored; metadata-only changes fail with nothing to commit."),
+				dagql.Arg("message").Doc("Commit message."),
+				dagql.Arg("date").Doc("RFC3339 author and committer date. Required for reproducible commits."),
+				dagql.Arg("authorName").Doc(authorNameDoc),
+				dagql.Arg("authorEmail").Doc(authorEmailDoc),
+				dagql.Arg("signoff").Doc("Add a Signed-off-by trailer using the commit author's name and email."),
+			)
+	}
+
 	identifyModuleSourceResults(identifyWorkspaceResults(dagql.Fields[*core.Workspace]{
 		dagql.NodeFunc("resolve", s.resolve).
 			View(AfterVersion("v1.0.0-0")).
@@ -108,34 +144,21 @@ func (s *workspaceSchema) Install(srv *dagql.Server) {
 			Args(dagql.Arg("source").Doc("Git-backed source workspace. For a local checkout, call snapshot on the source first and pass the returned workspace."),
 				dagql.Arg("commits").Doc("Full lowercase commit hashes or unambiguous lowercase hex prefixes (4-40 characters) to select, in any order. Prefixes resolve against the frozen source's Git objects and are recorded as full hashes; duplicate selections after resolution are rejected. Empty selects all new source commits. Selected commits must be within the source's latest 10000 commits."),
 				dagql.Arg("maxCommits").Doc("Maximum commits in either differing history, from 1 to 1000. Exceeding the limit fails; nothing is silently omitted.")),
-		dagql.NodeFunc("withCommitsFrom", s.withCommitsFrom).
-			View(AfterVersion("v1.0.0-0")).
-			DoNotCache("Captures local receivers before integrating commits").Reevaluate().
-			Doc("Integrate source commits into this workspace and return the result, preserving this workspace's uncommitted changes and metadata.",
-				"Fast-forward when the selected commits include all new ancestors of their tip; otherwise cherry-pick them oldest first. Already integrated commits and patches already present are skipped. Any conflict fails the operation. Source uncommitted changes are not transferred; merge them explicitly if needed. Use compareCommitsFrom to preview the integration.",
-				"A local receiver is snapshotted automatically; untracked files require interactive approval. The checkout is not modified. Export the result with an explicit path to write it to a checkout.",
-				"Cherry-picks preserve the source author and author date, use the calling client's Git config for committer identity, and reuse the source committer date for reproducible hashes. Origin trailers track cherry-picked commits. Divergent merge commits require manual integration.").
-			Args(dagql.Arg("source").Doc("Git-backed source workspace. For a local checkout, call snapshot on the source first and pass the returned workspace."),
-				dagql.Arg("commits").Doc("Full lowercase commit hashes or unambiguous lowercase hex prefixes (4-40 characters) to select, in any order. Prefixes resolve against the frozen source's Git objects and are recorded as full hashes; duplicate selections after resolution are rejected. Empty selects all new source commits. Selected commits must be within the source's latest 10000 commits."),
-				dagql.Arg("maxCommits").Doc("Maximum commits in either differing history, from 1 to 1000. Exceeding the limit fails; nothing is silently omitted.")),
+		withCommitsFromField(beforeAgentIdentityDocsView,
+			"Cherry-picks preserve the source author and author date, use the calling client's Git config for committer identity, and reuse the source committer date for reproducible hashes. Origin trailers track cherry-picked commits. Divergent merge commits require manual integration."),
+		withCommitsFromField(agentIdentityDocsView,
+			"Cherry-picks preserve the source author and author date, use the calling client's Git config for committer identity, and reuse the source committer date for reproducible hashes. When a module or an agent pulls, that identity is used only with the owner's approval, otherwise the commits are attributed to the agent that asked (see withCommit); a fast-forward commits nothing and needs no committer. Origin trailers track cherry-picked commits. Divergent merge commits require manual integration."),
 		dagql.NodeFunc("__pullDirectory", s.pullDirectory).View(AfterVersion("v1.0.0-0")).IsPersistable().Doc("(Internal-only) Apply a bounded pull in a scratch repository."),
 		dagql.NodeFunc("__pullRepository", s.pullRepository).View(AfterVersion("v1.0.0-0")).IsPersistable().Doc("(Internal-only) Preserve pull provenance for incremental source checkouts."),
 		dagql.NodeFunc("__saveDirectory", s.saveDirectory).View(AfterVersion("v1.0.0-0")).NotReplayable("Export destination is session-local").Doc("(Internal-only) Integrate source work into a captured destination and bundle the result."),
-		dagql.NodeFunc("withCommit", s.withCommit).
-			View(AfterVersion("v1.0.0-0")).
-			DoNotCache("Freezes host-backed receivers before committing").Reevaluate().
-			Doc("Create a Git commit from a changeset and return a stable workspace with HEAD advanced.",
-				"The changeset is three-way merged into both HEAD and the frozen working tree. Compatible unselected edits remain uncommitted; incoming changes need not already be in the working tree. Conflicts with either tree fail without modifying the workspace. Empty changesets, or changes already present in HEAD, fail with nothing to commit.",
-				"A local workspace is snapshotted automatically before committing; untracked files require interactive approval. The host checkout is not modified.",
-				"Missing author fields are resolved from Git config in the calling client's working directory at commit time, then recorded explicitly for reproducible commits. Unconfigured fields default to Dagger and dagger@localhost.").
-			Args(
-				dagql.Arg("changes").Doc("Changeset to commit, for example git.uncommitted.filter(...). Paths are rooted at the repository; rename sides are determined by the changeset. Git metadata (.git) is ignored; metadata-only changes fail with nothing to commit."),
-				dagql.Arg("message").Doc("Commit message."),
-				dagql.Arg("date").Doc("RFC3339 author and committer date. Required for reproducible commits."),
-				dagql.Arg("authorName").Doc("Author and committer name. Defaults to git config user.name in the calling client's working directory, otherwise Dagger."),
-				dagql.Arg("authorEmail").Doc("Author and committer email. Defaults to git config user.email in the calling client's working directory, otherwise dagger@localhost."),
-				dagql.Arg("signoff").Doc("Add a Signed-off-by trailer using the commit author's name and email."),
-			),
+		withCommitField(beforeAgentIdentityDocsView,
+			"Missing author fields are resolved from Git config in the calling client's working directory at commit time, then recorded explicitly for reproducible commits. Unconfigured fields default to Dagger and dagger@localhost.",
+			"Author and committer name. Defaults to git config user.name in the calling client's working directory, otherwise Dagger.",
+			"Author and committer email. Defaults to git config user.email in the calling client's working directory, otherwise dagger@localhost."),
+		withCommitField(agentIdentityDocsView,
+			"Missing author fields are resolved from Git config in the calling client's working directory at commit time, then recorded explicitly for reproducible commits. Unconfigured fields default to Dagger and dagger@localhost. When a module or an agent commits, that identity is used only with the owner's approval; if it is denied or cannot be asked, the commit is attributed to the agent that asked, as <agent>@<trace ID> named for the agent (for a module without an agent, the module's name; otherwise dagger), or as Dagger <dagger@localhost> outside a trace.",
+			"Author and committer name. Defaults to git config user.name in the calling client's working directory, otherwise Dagger. A module or agent gets that default only with the owner's approval, otherwise the asking agent's name.",
+			"Author and committer email. Defaults to git config user.email in the calling client's working directory, otherwise dagger@localhost. A module or agent gets that default only with the owner's approval, otherwise <agent>@<trace ID>."),
 		dagql.NodeFunc("withReset", s.withReset).
 			View(AfterVersion("v1.0.0-0")).
 			DoNotCache("Freezes host-backed receivers before resetting").Reevaluate().
@@ -633,6 +656,7 @@ func (s *workspaceSchema) Install(srv *dagql.Server) {
 		dagql.NodeFunc("head", s.workspaceGitHead).
 			Doc("The checked-out HEAD of this workspace."),
 		dagql.NodeFunc("__checkout", s.workspaceGitFullCheckout).
+			WithInput(core.GitCheckoutTimesInput).
 			IsPersistable().
 			Doc("(Internal-only) Materialize a clean full-history checkout with Git metadata retained."),
 		dagql.NodeFunc("directory", s.workspaceGitDirectory).
@@ -1901,7 +1925,14 @@ func (s *workspaceSchema) search(
 		if err != nil {
 			return nil, err
 		}
-		results, err = rootfs.Self().Search(ctx, rootfs, sourceArgs.SearchOpts, false, sourceArgs.Paths, sourceArgs.Globs)
+		opts := sourceArgs.SearchOpts
+		if len(ws.MountPoints()) > 0 {
+			// What the mounts shadow is dropped from the merge below: drop it
+			// as it's read, so it counts against neither the limit nor the
+			// budget.
+			opts.KeepPath = func(p string) bool { return !ws.MountedPath(path.Clean(p)) }
+		}
+		results, err = rootfs.Self().Search(ctx, rootfs, opts, false, sourceArgs.Paths, sourceArgs.Globs)
 		if err != nil {
 			return nil, fmt.Errorf("search: %w", err)
 		}
@@ -1926,16 +1957,39 @@ func (s *workspaceSchema) search(
 	// points, mirroring resolveReadRootfs's shadowing, and explicit search
 	// paths under mounts — withheld from the source side above — are honored
 	// here via searchDirectoryTree's post-filter.
-	if mounts, ok := ws.MountsDir(); ok {
+	if mounts, ok := ws.MountsDir(); ok && searchReachesMounts(ws, args.Paths) {
 		mountResults, err := searchDirectoryTree(ctx, mounts, args)
 		if err != nil {
 			return nil, fmt.Errorf("search: mounts: %w", err)
 		}
 		results = mergeSearchResults(results, mountResults, ws.MountedPath, args.Limit)
 	}
+	// Each side kept within the budget; together they must too.
+	if maxResults := ripgrep.DefaultMaxResults; args.Limit == nil && len(results) > maxResults {
+		unit := "lines"
+		if args.FilesOnly {
+			unit = "files"
+		}
+		return nil, fmt.Errorf("search: %w", &ripgrep.BudgetError{Unit: unit, MaxResults: maxResults})
+	}
 
-	emitSearchResults(ctx, results, args.FilesOnly)
+	core.EmitSearchResults(ctx, results, args.FilesOnly)
 	return dagql.Array[*core.SearchResult](results), nil
+}
+
+// searchReachesMounts reports whether a search of the given paths (none: the
+// whole workspace) covers any mounted content.
+func searchReachesMounts(ws *core.Workspace, paths []string) bool {
+	if len(paths) == 0 {
+		return true
+	}
+	for _, p := range paths {
+		scope := cleanSearchScope(p)
+		if ws.MountedPath(scope) || ws.HasMountsUnder(scope) {
+			return true
+		}
+	}
+	return false
 }
 
 // searchSourcePaths filters explicit search paths down to the operands the
@@ -2076,29 +2130,28 @@ func (s *workspaceSchema) overlaySearchResults(
 // searchDirectoryTree runs the search against a sparse in-engine tree (the
 // overlay's delta root or the mounts tree). The tree lacks paths that only
 // exist elsewhere in the workspace, so explicit search paths are applied as a
-// post-filter instead of being passed to ripgrep (which errors on missing
-// path operands).
+// filter of ripgrep's results instead of being passed to it (it errors on
+// missing path operands). The filter applies as they are read, before they
+// count against the limit and the search's budgets, so a large tree outside
+// the requested paths neither crowds them out nor fails the search.
+//
+// The limit applies to this side as it does to the source side. This side's
+// results win the merge (none of them is dropped by it), so capping them at
+// limit still leaves the merge as many results as the limit allows when this
+// side has that many. Which ones, like a limited ripgrep search's, depends on
+// the order ripgrep finds them in.
 func searchDirectoryTree(
 	ctx context.Context,
 	tree dagql.ObjectResult[*core.Directory],
 	args workspaceSearchArgs,
 ) ([]*core.SearchResult, error) {
 	opts := args.SearchOpts
-	opts.Limit = nil // the limit caps the merged results, not each side
-	results, err := tree.Self().Search(ctx, tree, opts, false, nil, args.Globs)
-	if err != nil {
-		return nil, err
-	}
-	if len(args.Paths) == 0 {
-		return results, nil
-	}
-	scoped := results[:0]
-	for _, r := range results {
-		if searchPathInScopes(r.FilePath, args.Paths) {
-			scoped = append(scoped, r)
+	if len(args.Paths) > 0 {
+		opts.KeepPath = func(p string) bool {
+			return searchPathInScopes(p, args.Paths)
 		}
 	}
-	return scoped, nil
+	return tree.Self().Search(ctx, tree, opts, false, nil, args.Globs)
 }
 
 // mergeSearchResults combines two sides of a workspace search with per-file
@@ -2148,24 +2201,6 @@ func searchPathInScopes(filePath string, scopes []string) bool {
 		}
 	}
 	return false
-}
-
-// emitSearchResults writes search results to the span's stdio so they show up
-// in progress output (and are visible to an LLM driving the search).
-func emitSearchResults(ctx context.Context, results []*core.SearchResult, filesOnly bool) {
-	stdio := telemetry.SpanStdio(ctx, core.InstrumentationLibrary)
-	defer stdio.Close()
-	for _, result := range results {
-		if filesOnly {
-			fmt.Fprintln(stdio.Stdout, result.FilePath)
-		} else {
-			ensureLn := result.MatchedLines
-			if !strings.HasSuffix(ensureLn, "\n") {
-				ensureLn += "\n"
-			}
-			fmt.Fprintf(stdio.Stdout, "%s:%d:%s", result.FilePath, result.LineNumber, ensureLn)
-		}
-	}
 }
 
 type workspaceGlobArgs struct {

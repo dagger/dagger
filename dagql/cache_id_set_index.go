@@ -14,9 +14,15 @@ import (
 // back to one member moves back into a slot. A key is in one of the two maps
 // at most. The zero value is empty and ready for use. Like the e-graph, it is
 // guarded by egraphMu.
+//
+// Each of the two maps counts the keys deleted from it since it was made
+// (mapSlack): a Go map keeps the tables it grew to, so after a prune the cache
+// rebuilds one that has lost enough of its keys (rebuildGraphMaps).
 type idSetIndex[K comparable, V cmp.Ordered] struct {
 	one  map[K]V
 	many map[K]*idSet[V]
+
+	oneSlack, manySlack mapSlack
 }
 
 // idMembers are one key's members, as Members finds them, for reading with
@@ -95,7 +101,7 @@ func (x *idSetIndex[K, V]) Insert(k K, v V) bool {
 		if only == v {
 			return false
 		}
-		delete(x.one, k)
+		deleteCounted(x.one, k, &x.oneSlack)
 		if x.many == nil {
 			x.many = make(map[K]*idSet[V])
 		}
@@ -118,7 +124,7 @@ func (x *idSetIndex[K, V]) Remove(k K, v V) bool {
 		if only != v {
 			return false
 		}
-		delete(x.one, k)
+		deleteCounted(x.one, k, &x.oneSlack)
 		return true
 	}
 	set := x.many[k]
@@ -128,7 +134,7 @@ func (x *idSetIndex[K, V]) Remove(k K, v V) bool {
 	if set.Size() > 1 {
 		return true
 	}
-	delete(x.many, k)
+	deleteCounted(x.many, k, &x.manySlack)
 	for last := range set.All() {
 		if x.one == nil {
 			x.one = make(map[K]V)
@@ -146,7 +152,7 @@ func (x *idSetIndex[K, V]) Move(src, dst K) {
 		return
 	}
 	if only, ok := x.one[src]; ok {
-		delete(x.one, src)
+		deleteCounted(x.one, src, &x.oneSlack)
 		x.Insert(dst, only)
 		return
 	}
@@ -154,13 +160,13 @@ func (x *idSetIndex[K, V]) Move(src, dst K) {
 	if set == nil {
 		return
 	}
-	delete(x.many, src)
+	deleteCounted(x.many, src, &x.manySlack)
 	if dstSet := x.many[dst]; dstSet != nil {
 		dstSet.InsertAll(set)
 		return
 	}
 	if only, ok := x.one[dst]; ok {
-		delete(x.one, dst)
+		deleteCounted(x.one, dst, &x.oneSlack)
 		set.Insert(only)
 	}
 	x.many[dst] = set
@@ -185,7 +191,7 @@ func (x *idSetIndex[K, V]) Rename(k K, from, to V) (hadTo bool) {
 			x.one[k] = to
 			return false
 		default:
-			delete(x.one, k)
+			deleteCounted(x.one, k, &x.oneSlack)
 			if x.many == nil {
 				x.many = make(map[K]*idSet[V])
 			}
@@ -200,7 +206,7 @@ func (x *idSetIndex[K, V]) Rename(k K, from, to V) (hadTo bool) {
 	set.Remove(from)
 	hadTo = !set.Insert(to)
 	if set.Size() == 1 {
-		delete(x.many, k)
+		deleteCounted(x.many, k, &x.manySlack)
 		if x.one == nil {
 			x.one = make(map[K]V)
 		}
@@ -211,8 +217,8 @@ func (x *idSetIndex[K, V]) Rename(k K, from, to V) (hadTo bool) {
 
 // Delete removes k and all its members.
 func (x *idSetIndex[K, V]) Delete(k K) {
-	delete(x.one, k)
-	delete(x.many, k)
+	deleteCounted(x.one, k, &x.oneSlack)
+	deleteCounted(x.many, k, &x.manySlack)
 }
 
 // Contains reports whether k has v.
