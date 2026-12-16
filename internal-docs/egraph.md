@@ -730,6 +730,25 @@ collector only decides whether they leave the function a record
   slots the collector can tell apart: what is read through the second would
   be recorded through the first. Such a call has no collector. Two inputs that
   are one result are compared by what they are, so they are no hazard.
+- A call the function makes twice, with the same results taken from the same
+  places, is one step. Calls that run together on a cold cache each make an
+  entry, because the cache keeps one current entry per recipe and a read made
+  through two results of one class has two recipes, so a step seen again can
+  return another result. The step is the same when the two agree. A frontier
+  read agrees when its answers are equal. A read that returned an object, a
+  derivation and a handle agree when the entries are of one class of the graph
+  (`readResultsAgree`: the entries are the output of classes, and one of them is
+  the same), which the cache holds as interchangeable. The later result takes
+  the place of the step, a result of a frontier read or a derivation among the
+  step's outputs and a handle's among the places it carries the commit, so a
+  call that takes either takes it from the step. An entry that has the step's
+  place already, which the cache returns for a later call (the same call made
+  again hits by its own recipe, and a call through another handle of the class
+  hits by the lowest entry of the class, which need not be the first recorded),
+  is the step's. A value read twice with two answers pins the function
+  (`read_differs_when_repeated`), whatever the graph says of the entries: two
+  calls of one step take results of one class, so their entries are of one
+  class whatever they returned. So does an effect whose answers differ.
 - The steps are in the same order for the same reads, whatever order the calls
   returned in (`finish`): by depth, and by the digests of the steps within it.
 - Anything else the function does that a plan cannot make again pins the

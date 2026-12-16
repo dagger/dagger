@@ -84,6 +84,108 @@ type serveWorld struct {
 	// lockFails is whether the lock of a commit cannot be told apart, and
 	// lockOnRead whether the field readPinned reads the lock too.
 	lockFails, lockOnRead atomic.Bool
+
+	// gates hold the first calls of a field, by its name, until all of the
+	// gate's calls are in (readGate), so that calls a function makes together
+	// overlap whichever way the scheduler goes.
+	gates sync.Map
+
+	// readHook, when set, is given each read that runs and the value it read,
+	// and returns the value it returns.
+	readHook func(path string, value int) int
+}
+
+// readGate holds the first n calls that reach it until all n are in, as calls
+// that a function makes together on a cold cache are when the scheduler lets
+// them overlap: each of them has missed, and none has returned. A call after
+// those passes at once.
+type readGate struct {
+	n   int
+	mu  sync.Mutex
+	in  int
+	all chan struct{}
+}
+
+// gateWait is how long a gate waits for its calls, which are all in at once
+// when the calls overlap. Calls that do not are let go, and the gate says so
+// (met), so that a test fails on it and not by a deadlock.
+const gateWait = 20 * time.Second
+
+func newReadGate(n int) *readGate {
+	return &readGate{n: n, all: make(chan struct{})}
+}
+
+func (g *readGate) pass() {
+	g.mu.Lock()
+	g.in++
+	if g.in == g.n {
+		close(g.all)
+	}
+	held := g.in <= g.n
+	g.mu.Unlock()
+	if !held {
+		return
+	}
+	select {
+	case <-g.all:
+	case <-time.After(gateWait):
+	}
+}
+
+// met is whether all the gate's calls were in at once.
+func (g *readGate) met() bool {
+	select {
+	case <-g.all:
+		return true
+	default:
+		return false
+	}
+}
+
+// gate makes the first n calls of a field wait for each other, and returns
+// the gate to ask whether they did.
+func (w *serveWorld) gate(field string, n int) *readGate {
+	g := newReadGate(n)
+	w.gates.Store(field, g)
+	return g
+}
+
+// hold is called by a field as it runs, to wait at its gate if it has one.
+func (w *serveWorld) hold(field string) {
+	if g, ok := w.gates.Load(field); ok {
+		g.(*readGate).pass()
+	}
+}
+
+// togetherPair is how many calls the functions that make two of a step at once
+// make.
+const togetherPair = 2
+
+// together runs do in n goroutines released together, as the parallel tasks of
+// a module are, and returns the sum of what they returned and their errors.
+func together(n int, do func(i int) (int, error)) (int, error) {
+	var (
+		start = make(chan struct{})
+		wg    sync.WaitGroup
+		mu    sync.Mutex
+		sum   int
+		errs  []error
+	)
+	for i := range n {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			x, err := do(i)
+			mu.Lock()
+			defer mu.Unlock()
+			sum += x
+			errs = append(errs, err)
+		}()
+	}
+	close(start)
+	wg.Wait()
+	return sum, errors.Join(errs...)
 }
 
 // hostCommit is the first number of a commit that is a host's: what is read of
@@ -195,6 +297,70 @@ func newServeWorld(t *testing.T) *serveWorld { //nolint:gocyclo // a fixture tha
 	}
 	type tagged struct{ Tag string }
 	type pathed struct{ Path string }
+
+	// reportsEvidence is the dynamic inputs of a field whose call reports what the
+	// cache decided for it into the world's evidence.
+	reportsEvidence := func(_ context.Context, _ ObjectResult[*cacheTestObject], _ tagged, req *CallRequest) error { //nolint:unparam // signature fixed by the dynamic inputs of a field
+		req.CacheEvidence = w.evidence
+		req.CacheReported = w.evidence != nil
+		return nil
+	}
+
+	// dirsTogether is a function that finds the commit it runs at by the handle
+	// keyed to its session in two goroutines at once, and reads the file a as a
+	// directory through each: two directories of one class, each the result of a
+	// call of its own. It makes a value from each, in the goroutines when
+	// deriveTogether, and one after another once they are back otherwise.
+	dirsTogether := func(name string, deriveTogether bool) Field[*cacheTestObject] {
+		return NodeFuncWithDynamicInputs(name, func(ctx context.Context, self ObjectResult[*cacheTestObject], args tagged) (Int, error) {
+			run := int(w.fns.Add(1))
+			ctx = context.WithValue(ctx, activeCommit{}, self.Self().Value)
+			tag := []NamedInput{{Name: "tag", Value: NewString(args.Tag)}}
+			// a derivation is kept in the plan when a call the plan makes takes
+			// its result, so the value is read from it by a function of a module
+			derive := func(dir AnyResult) (int, error) {
+				derived, err := dir.(AnyObjectResult).Select(ctx, w.srv, Selector{Field: "derive", Args: tag})
+				if err != nil {
+					return 0, err
+				}
+				taken, err := derived.(AnyObjectResult).Select(ctx, w.srv, Selector{Field: "take", Args: tag})
+				if err != nil {
+					return 0, err
+				}
+				return int(taken.Unwrap().(Int)), nil
+			}
+			dirs := make([]AnyResult, togetherPair)
+			sum, err := together(togetherPair, func(i int) (int, error) {
+				ws, err := w.srv.Root().Select(ctx, w.srv, Selector{Field: "workspace"})
+				if err != nil {
+					return 0, err
+				}
+				dir, err := ws.(AnyObjectResult).Select(ctx, w.srv, Selector{Field: "dir", Args: []NamedInput{{Name: "path", Value: NewString("a")}}})
+				if err != nil {
+					return 0, err
+				}
+				if deriveTogether {
+					return derive(dir)
+				}
+				dirs[i] = dir
+				return 0, nil
+			})
+			if err != nil {
+				return 0, err
+			}
+			for _, dir := range dirs {
+				if dir == nil {
+					continue
+				}
+				x, err := derive(dir)
+				if err != nil {
+					return 0, err
+				}
+				sum += x
+			}
+			return NewInt(run*1000 + sum), nil
+		}, reportsEvidence)
+	}
 
 	// current is the handle to the commit the work under the context runs at,
 	// as Query.currentModule is: its key holds the commit, which its hook reads.
@@ -322,6 +488,7 @@ func newServeWorld(t *testing.T) *serveWorld { //nolint:gocyclo // a fixture tha
 	}.Install(w.srv)
 
 	sub := NodeFunc("sub", func(ctx context.Context, self ObjectResult[*cacheTestObject], _ pathed) (Result[*cacheTestObject], error) {
+		w.hold("sub")
 		w.subs.Add(1)
 		return NewResultForCurrentCall(ctx, &cacheTestObject{Value: self.Self().Value})
 	})
@@ -462,8 +629,13 @@ func newServeWorld(t *testing.T) *serveWorld { //nolint:gocyclo // a fixture tha
 			return NewResultForCurrentCall[Typed](ctx, String(fmt.Sprintf("v%d", a)))
 		}),
 		Func("read", func(_ context.Context, self *cacheTestObject, args pathed) (Int, error) {
+			w.hold("read")
 			w.reads.Add(1)
-			return NewInt(w.file(self.Value, args.Path)), nil
+			value := w.file(self.Value, args.Path)
+			if w.readHook != nil {
+				value = w.readHook(args.Path, value)
+			}
+			return NewInt(value), nil
 		}),
 		// a read of a file whose hook also reads the workspace lock, as the hook of
 		// a read of a module's source does when the lock pins what the module is
@@ -652,6 +824,7 @@ func newServeWorld(t *testing.T) *serveWorld { //nolint:gocyclo // a fixture tha
 		})),
 		// a directory of the commit: a value whose class is its content
 		NodeFunc("dir", func(ctx context.Context, self ObjectResult[*cacheTestObject], args pathed) (Result[*cacheTestObject], error) {
+			w.hold("dir")
 			w.dirs.Add(1)
 			v := w.file(self.Self().Value, args.Path)
 			res, err := NewResultForCurrentCall(ctx, &cacheTestObject{Value: v})
@@ -662,6 +835,7 @@ func newServeWorld(t *testing.T) *serveWorld { //nolint:gocyclo // a fixture tha
 		}),
 		// a value made from another, by a call that takes nothing of the commit
 		NodeFunc("derive", func(ctx context.Context, self ObjectResult[*cacheTestObject], _ tagged) (Result[*cacheTestObject], error) {
+			w.hold("derive")
 			w.derives.Add(1)
 			return NewResultForCurrentCall(ctx, &cacheTestObject{Value: self.Self().Value * 2})
 		}),
@@ -717,6 +891,10 @@ func newServeWorld(t *testing.T) *serveWorld { //nolint:gocyclo // a fixture tha
 				return 0, err
 			}
 			return NewInt(run*1000 + a), nil
+		})),
+		// a function of a module that returns the value of the object it is called on
+		slotless("take", NodeFunc("take", func(_ context.Context, self ObjectResult[*cacheTestObject], _ tagged) (Int, error) {
+			return NewInt(self.Self().Value), nil
 		})),
 		slotless("child2", NodeFunc("child2", func(_ context.Context, self ObjectResult[*cacheTestObject], _ tagged) (Int, error) {
 			run := int(w.children.Add(1))
@@ -791,39 +969,84 @@ func newServeWorld(t *testing.T) *serveWorld { //nolint:gocyclo // a fixture tha
 		// keyed to its session in several goroutines released together, and
 		// reads a file through each handle: each call is a result of its own, of
 		// one class, made while another call makes the step
-		module("viaWorkspaceTogether", NodeFunc("viaWorkspaceTogether", func(ctx context.Context, self ObjectResult[*cacheTestObject], _ tagged) (Int, error) {
+		module("viaWorkspaceTogether", NodeFuncWithDynamicInputs("viaWorkspaceTogether", func(ctx context.Context, self ObjectResult[*cacheTestObject], _ tagged) (Int, error) {
 			run := int(w.fns.Add(1))
 			ctx = context.WithValue(ctx, activeCommit{}, self.Self().Value)
-			var (
-				start = make(chan struct{})
-				wg    sync.WaitGroup
-				mu    sync.Mutex
-				sum   int
-				errs  []error
-			)
-			for range handlesTogether {
-				wg.Add(1)
-				go func() {
-					defer wg.Done()
-					<-start
-					ws, err := w.srv.Root().Select(ctx, w.srv, Selector{Field: "workspace"})
-					var x int
-					if err == nil {
-						x, err = w.readInt(ctx, ws.(AnyObjectResult), "a")
-					}
-					mu.Lock()
-					defer mu.Unlock()
-					sum += x
-					errs = append(errs, err)
-				}()
-			}
-			close(start)
-			wg.Wait()
-			if err := errors.Join(errs...); err != nil {
+			sum, err := together(handlesTogether, func(int) (int, error) {
+				ws, err := w.srv.Root().Select(ctx, w.srv, Selector{Field: "workspace"})
+				if err != nil {
+					return 0, err
+				}
+				return w.readInt(ctx, ws.(AnyObjectResult), "a")
+			})
+			if err != nil {
 				return 0, err
 			}
 			return NewInt(run*1000 + sum), nil
-		})),
+		}, reportsEvidence)),
+		// functions that read a file as a directory through the handle that is
+		// keyed to its session in two goroutines released together, and make a
+		// value from each directory: one in the goroutines, one after them
+		module("viaDirsTogether", dirsTogether("viaDirsTogether", false)),
+		module("deriveDirsTogether", dirsTogether("deriveDirsTogether", true)),
+		// a function that finds a handle of the handle that is keyed to its
+		// session in two goroutines released together, which is no handle keyed
+		// to its session itself, and reads a file through each
+		module("viaSubsTogether", NodeFuncWithDynamicInputs("viaSubsTogether", func(ctx context.Context, self ObjectResult[*cacheTestObject], _ tagged) (Int, error) {
+			run := int(w.fns.Add(1))
+			ctx = context.WithValue(ctx, activeCommit{}, self.Self().Value)
+			sum, err := together(togetherPair, func(int) (int, error) {
+				ws, err := w.srv.Root().Select(ctx, w.srv, Selector{Field: "workspace"})
+				if err != nil {
+					return 0, err
+				}
+				d, err := ws.(AnyObjectResult).Select(ctx, w.srv, Selector{Field: "sub", Args: []NamedInput{{Name: "path", Value: NewString("d")}}})
+				if err != nil {
+					return 0, err
+				}
+				return w.readInt(ctx, d.(AnyObjectResult), "x")
+			})
+			if err != nil {
+				return 0, err
+			}
+			return NewInt(run*1000 + sum), nil
+		}, reportsEvidence)),
+		// the same, which then finds the handle again through each of the two
+		// handles of the commit, and reads through it: the cache returns the entry
+		// each call made, and one of them is not the entry the step was made with
+		module("viaSubsAgain", NodeFuncWithDynamicInputs("viaSubsAgain", func(ctx context.Context, self ObjectResult[*cacheTestObject], _ tagged) (Int, error) {
+			run := int(w.fns.Add(1))
+			ctx = context.WithValue(ctx, activeCommit{}, self.Self().Value)
+			sub := []NamedInput{{Name: "path", Value: NewString("d")}}
+			workspaces := make([]AnyResult, togetherPair)
+			sum, err := together(togetherPair, func(i int) (int, error) {
+				ws, err := w.srv.Root().Select(ctx, w.srv, Selector{Field: "workspace"})
+				if err != nil {
+					return 0, err
+				}
+				workspaces[i] = ws
+				d, err := ws.(AnyObjectResult).Select(ctx, w.srv, Selector{Field: "sub", Args: sub})
+				if err != nil {
+					return 0, err
+				}
+				return w.readInt(ctx, d.(AnyObjectResult), "x")
+			})
+			if err != nil {
+				return 0, err
+			}
+			for _, ws := range workspaces {
+				d, err := ws.(AnyObjectResult).Select(ctx, w.srv, Selector{Field: "sub", Args: sub})
+				if err != nil {
+					return 0, err
+				}
+				x, err := w.readInt(ctx, d.(AnyObjectResult), "x")
+				if err != nil {
+					return 0, err
+				}
+				sum += x
+			}
+			return NewInt(run*1000 + sum), nil
+		}, reportsEvidence)),
 		// a function that finds the commit it runs at by that handle again
 		// where the commit is another, as when a module is served between the
 		// two
@@ -2243,28 +2466,151 @@ const handlesTogether = 8
 // several goroutines at once, as parallel tasks of a module do, has a record as
 // one that finds it one call after another does: whichever call makes the
 // step, the others are results of its class, and each takes the step. Each
-// function call is made at the first commit and answered at the second. It is
-// made many times, since whether two calls overlap in the collector is the
-// scheduler's.
+// function call is made at the first commit and answered at the second. The
+// first function reads on a cold cache, where the reads through the handles
+// are made together (the gate holds them until all are in), and the others
+// find the reads made, so the functions are many, as the calls of a module are.
 func TestCallsOfAHandleKeyedToItsSessionMadeAtOnceAreAnsweredWhenTheReadsAreTheSame(t *testing.T) {
 	t.Parallel()
 	w := newServeWorld(t)
 	w.set(1, map[string]int{"a": 5})
 	w.set(2, map[string]int{"a": 5})
+	gate := w.gate("read", handlesTogether)
 
 	const functions = 40
 	var unanswered []int
 	for i := range functions {
 		tag := fmt.Sprintf("t%d", i)
+		w.evidence = NewCacheDecision()
 		first, _ := w.value(1, "viaWorkspaceTogether", tag)
 		ran := w.fns.Load()
 		require.Equal(t, int(ran)*1000+5*handlesTogether, first, "the function ran, and every handle read the file")
+		require.Empty(t, w.evidence.ReadUnrecorded, "function %d: its record is kept (the call that ended it: %q)", i, w.evidence.ReadUnrecordedCall)
 		_, res := w.value(2, "viaWorkspaceTogether", tag)
 		if !res.HitCache() || w.fns.Load() != ran {
 			unanswered = append(unanswered, i)
 		}
 	}
+	require.True(t, gate.met(), "the reads of the first function were made together")
 	require.Empty(t, unanswered, "the function calls with no record: a read of the handle returned differently when the calls were made at once")
+}
+
+// A step that the calls of a function made twice together, and that returned
+// two entries, is one step when the entries are of one class: the cache keeps
+// an entry for each recipe, and a call made through each of two results of one
+// class has a recipe of its own, so calls that run together on a cold cache
+// each make one. The function keeps its record whichever kind of step it is,
+// and a call at the other commit that reads the same is answered by it. Each
+// field's gate holds its calls until both are in, so that the calls overlap in
+// every run.
+func TestAStepMadeTwiceTogetherThatReturnedTwoEntriesOfOneClassIsOneStep(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name   string
+		field  string
+		gates  map[string]int
+		value  int
+		fields []string
+	}{
+		{
+			name:   "a read of a value",
+			field:  "viaWorkspaceTogether",
+			gates:  map[string]int{"read": handlesTogether},
+			value:  1*1000 + 5*handlesTogether,
+			fields: []string{"workspace", "read"},
+		},
+		{
+			name:   "a read of an object, taken by the step that derives from it",
+			field:  "viaDirsTogether",
+			gates:  map[string]int{"dir": togetherPair},
+			value:  1*1000 + 10*togetherPair,
+			fields: []string{"workspace", "dir", "derive", "take"},
+		},
+		{
+			name:   "a derivation, made from the objects two reads returned",
+			field:  "deriveDirsTogether",
+			gates:  map[string]int{"dir": togetherPair, "derive": togetherPair},
+			value:  1*1000 + 10*togetherPair,
+			fields: []string{"workspace", "dir", "derive", "take"},
+		},
+		{
+			name:   "a handle that is not keyed to its session",
+			field:  "viaSubsTogether",
+			gates:  map[string]int{"sub": togetherPair},
+			value:  1*1000 + 7*togetherPair,
+			fields: []string{"workspace", "sub", "read"},
+		},
+		{
+			name:   "a handle that the cache returns again after the calls that made it",
+			field:  "viaSubsAgain",
+			gates:  map[string]int{"sub": togetherPair},
+			value:  1*1000 + 7*2*togetherPair,
+			fields: []string{"workspace", "sub", "read"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			w := newServeWorld(t)
+			for _, commit := range []int{1, 2} {
+				w.set(commit, map[string]int{"a": 5, "x": 7})
+			}
+			gates := map[string]*readGate{}
+			for field, n := range tc.gates {
+				gates[field] = w.gate(field, n)
+			}
+
+			w.evidence = NewCacheDecision()
+			first, _ := w.value(1, tc.field, "t")
+			require.Equal(t, tc.value, first)
+			for field, gate := range gates {
+				require.True(t, gate.met(), "the calls of %s were made together", field)
+			}
+			require.Empty(t, w.evidence.ReadUnrecorded, "the function keeps its record (the call that ended it: %q)", w.evidence.ReadUnrecordedCall)
+			plan := w.onlyPlan(&readHook{base: digest.FromString(tc.field)})
+			var fields []string
+			for _, step := range plan.Steps {
+				fields = append(fields, step.Field)
+			}
+			require.Equal(t, tc.fields, fields, "each step of the plan is one, however many calls made it")
+
+			w.evidence = NewCacheDecision()
+			second, res := w.value(2, tc.field, "t")
+			require.Equal(t, first, second)
+			require.True(t, res.HitCache(), "the call at the second commit is answered by the record")
+			require.Equal(t, CacheHitRouteReadRecord, w.evidence.HitRoute)
+			require.EqualValues(t, 1, w.fns.Load(), "the function did not run again")
+		})
+	}
+}
+
+// A value that a step read two ways in one function is two reads, however its
+// entries are held: the calls of one step take results of one class, so their
+// entries are of one class whatever they returned, and the plan has one answer
+// for the step.
+func TestAReadThatReturnedTwoValuesWhenMadeTwiceTogetherLeavesNoRecord(t *testing.T) {
+	t.Parallel()
+	w := newServeWorld(t)
+	w.set(1, map[string]int{"a": 5})
+	w.set(2, map[string]int{"a": 5})
+	gate := w.gate("read", handlesTogether)
+	var reads atomic.Int32
+	w.readHook = func(path string, value int) int {
+		// the first of the reads that run together reads another value
+		if reads.Add(1) == 1 {
+			return value + 1
+		}
+		return value
+	}
+
+	w.evidence = NewCacheDecision()
+	w.value(1, "viaWorkspaceTogether", "t")
+	require.True(t, gate.met(), "the reads were made together")
+	require.Equal(t, ReadUnrecordedReadDiffersWhenRepeated, w.evidence.ReadUnrecorded)
+	require.Equal(t, "CacheTestObject.read", w.evidence.ReadUnrecordedCall)
+
+	_, res := w.value(2, "viaWorkspaceTogether", "t")
+	require.False(t, res.HitCache(), "the function has no record to answer by")
+	require.EqualValues(t, 2, w.fns.Load())
 }
 
 // Two calls of the handle that return the commit of another class, as they do
