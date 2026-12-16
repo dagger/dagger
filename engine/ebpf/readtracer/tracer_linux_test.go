@@ -115,3 +115,39 @@ func TestReadTracer(t *testing.T) {
 		require.ErrorContains(t, err, "not an overlay")
 	})
 }
+
+func TestMissedSince(t *testing.T) {
+	require.Empty(t, missedSince(map[string]uint64{"a": 4, "b": 0}, map[string]uint64{"a": 4, "b": 0}))
+	require.Equal(t, "a 2, c 1", missedSince(
+		map[string]uint64{"a": 4, "b": 7},
+		map[string]uint64{"a": 6, "b": 7, "c": 1},
+	))
+}
+
+func TestNotDrained(t *testing.T) {
+	err := notDrained("/m", "")
+	require.ErrorIs(t, err, observer.ErrIncomplete)
+	require.Equal(t, "observation may have missed reads: events of /m didn't drain", err.Error())
+
+	err = notDrained("/m", "a 2, c 1")
+	require.ErrorIs(t, err, observer.ErrIncomplete)
+	require.ErrorContains(t, err, "events of /m didn't drain")
+	require.ErrorContains(t, err, "programs skipped events of the machine meanwhile: a 2, c 1")
+}
+
+func TestPreemption(t *testing.T) {
+	require.Equal(t, "", preemptParam("console=ttyS0 quiet"))
+	require.Equal(t, "full", preemptParam("console=ttyS0 preempt=full quiet\n"))
+	require.Equal(t, "voluntary", preemptParam("preempt=none preempt=voluntary\n"))
+	require.Equal(t, "", preemptParam("nopreempt=full"))
+
+	require.Equal(t, "voluntary", preemptionInForce("none (voluntary) full\n"))
+	require.Equal(t, "full", preemptionInForce("none voluntary (full)\n"))
+	require.Equal(t, "", preemptionInForce("none voluntary full\n"))
+
+	require.Equal(t, "unknown", preemptionOfBuild(""))
+	require.Equal(t, "none or voluntary (no PREEMPT flag)", preemptionOfBuild("#1 SMP Debian 6.1.0-1 (2026-01-01)"))
+	require.Equal(t, "PREEMPT", preemptionOfBuild("#1 SMP PREEMPT Fri Jan 1 00:00:00 UTC 2026"))
+	require.Equal(t, "PREEMPT_RT", preemptionOfBuild("#1 SMP PREEMPT_RT Fri Jan 1 00:00:00 UTC 2026"))
+	require.Equal(t, "PREEMPT_DYNAMIC (the mode is set at boot)", preemptionOfBuild("#1 SMP PREEMPT_DYNAMIC Debian 6.12.121-1 (2026-12-06)"))
+}
