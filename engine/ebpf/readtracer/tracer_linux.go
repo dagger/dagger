@@ -101,16 +101,34 @@ func Load() (*Tracer, error) {
 		t.Close()
 		return nil, err
 	}
-	preemption, from := kernelPreemption()
-	logged := []any{"kernel", kernelRelease(), "preemption", preemption, "preemptionFrom", from}
-	if cmdline, err := os.ReadFile("/proc/cmdline"); err == nil {
-		if preempt := preemptParam(string(cmdline)); preempt != "" {
-			logged = append(logged, "preemptParam", preempt)
-		}
+	release, preemption, from, param := kernelFacts()
+	logged := []any{"kernel", release, "preemption", preemption, "preemptionFrom", from}
+	if param != "" {
+		logged = append(logged, "preemptParam", param)
 	}
 	slog.Info("readtracer: loaded", logged...)
 	go t.read()
 	return t, nil
+}
+
+// kernelFacts reads what the kernel is and how it preempts: its release, the
+// preemption kernelPreemption found and where it read that, and the preempt=
+// parameter of its command line, if it has one.
+func kernelFacts() (release, preemption, from, param string) {
+	release = kernelRelease()
+	preemption, from = kernelPreemption()
+	if cmdline, err := os.ReadFile("/proc/cmdline"); err == nil {
+		param = preemptParam(string(cmdline))
+	}
+	return release, preemption, from, param
+}
+
+// currentKernel describes the kernel as it is when it is asked, because the
+// mode of a kernel built with PREEMPT_DYNAMIC can change while the engine
+// runs, and an error must not give the mode of the engine's start for the
+// mode of the failure.
+func currentKernel() string {
+	return describeKernel(kernelFacts())
 }
 
 // kernelRelease is the kernel's release, as uname -r says it.
@@ -136,6 +154,30 @@ func kernelPreemption() (model, from string) {
 	}
 	version, _ := os.ReadFile("/proc/sys/kernel/version")
 	return preemptionOfBuild(string(version)), "uname -v"
+}
+
+// describeKernel says what the kernel is and how it preempts, in the words of
+// an error: the release, the preemption that kernelPreemption found and where
+// it read that, and the preempt= parameter of the kernel's command line, if it
+// has one. A reader of a trace needs it where the engine's log, with the same
+// facts, isn't.
+func describeKernel(release, preemption, from, param string) string {
+	described := fmt.Sprintf("kernel %s, preemption %s (from %s)", release, preemption, from)
+	if param != "" {
+		described += ", preempt=" + param + " on its command line"
+	}
+	return described
+}
+
+// withKernel adds to an incomplete observation's error the kernel it happened
+// on, as describe says it when the error is made, since whether a kernel
+// preempts inside kernel code decides whether the programs can skip events.
+// Other errors are left as they are, and describe is not asked for them.
+func withKernel(err error, describe func() string) error {
+	if !errors.Is(err, observer.ErrIncomplete) {
+		return err
+	}
+	return fmt.Errorf("%w; %s", err, describe())
 }
 
 // preemptParam is the value of the preempt= parameter on the kernel's command
@@ -363,6 +405,8 @@ func (o *observation) checkLost() error {
 // ring buffer keeps events in order, so once that lookup's event is read,
 // every event before it is too.
 func (o *observation) Stop(ctx context.Context) (_ observer.Reads, rerr error) {
+	// It runs last, so it names the kernel in whichever error ends Stop.
+	defer func() { rerr = withKernel(rerr, currentKernel) }()
 	defer o.forget()
 	defer func() {
 		if err := o.t.coll.Maps["observations"].Delete(o.dev); err != nil {
