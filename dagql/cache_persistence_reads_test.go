@@ -118,7 +118,7 @@ func (h *readPersistTest) index(base string, plan *ReadPlan, nonRev, answers []s
 	for _, e := range edit {
 		e(&rec)
 	}
-	term, err := h.c.indexReadRecordLocked(rec, target, now)
+	term, _, err := h.c.indexReadRecordLocked(rec, target, now)
 	require.NoError(h.t, err)
 	require.NotNil(h.t, term)
 	return term
@@ -276,6 +276,40 @@ func TestReadRecordsAreBackAfterARestart(t *testing.T) {
 	fresh := h.index("fn-files", files, []string{"input-1"}, []string{"answer-a", "answer-d"}, h.target("again", 4), 400)
 	for _, saved := range []*ReadTerm{ownTerm, foreignTerm, lockTerm} {
 		require.Greater(t, fresh.id, saved.id)
+	}
+}
+
+// A base keeps the plans of each set of non-revision inputs, and a restart
+// restores them under the inputs they were saved for: nine sets of inputs of
+// one base, each with a plan of its own, are all back, though a base keeps
+// eight plans for one set, and a call finds each by the inputs it has.
+func TestAFunctionsPlansForEachSetOfInputsAreBackAfterARestart(t *testing.T) {
+	t.Parallel()
+	h := newReadPersistTest(t)
+	base := digest.FromString("fn")
+	plans := make([]*ReadPlan, 9)
+	terms := make([]*ReadTerm, 9)
+	for i := range plans {
+		plans[i] = h.plan(readFileStep(ReadStepRef{Kind: ReadRefSlot}, fmt.Sprintf("notes/%d.md", i)))
+		terms[i] = h.index("fn", plans[i], []string{fmt.Sprint("input-", i)}, []string{fmt.Sprint("answer-", i)}, h.target(fmt.Sprint("target-", i), i), int64(100+i))
+	}
+
+	h.reopen()
+	for i, plan := range plans {
+		found := h.find("fn", plan, []string{fmt.Sprint("input-", i)}, []string{fmt.Sprint("answer-", i)})
+		require.Len(t, found, 1, "the call of inputs %d is answered by its record", i)
+		require.Equal(t, terms[i].id, found[0].id, "a record is back under its number")
+		require.EqualValues(t, 100+i, found[0].slot.lastUsedAtUnixNano.Load())
+	}
+	h.c.egraphMu.Lock()
+	defer h.c.egraphMu.Unlock()
+	require.Empty(t, h.c.readIndexErrorsLocked())
+	require.Len(t, h.c.reads.terms, 9, "none was left out")
+	require.Len(t, h.c.reads.plansByBucket, 9)
+	for i, plan := range plans {
+		slots := h.c.readPlansLocked(base, h.classesLocked([]string{fmt.Sprint("input-", i)}))
+		require.Len(t, slots, 1, "the plans a call of inputs %d tries", i)
+		require.Equal(t, plan.Digest, slots[0].plan.Digest)
 	}
 }
 

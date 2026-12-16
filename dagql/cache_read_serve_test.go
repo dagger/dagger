@@ -524,6 +524,39 @@ func newServeWorld(t *testing.T) *serveWorld { //nolint:gocyclo // a fixture tha
 			req.CacheReported = w.evidence != nil
 			return nil
 		})),
+		// a function that reads the file its tag names, so that the plan of
+		// each tag is another, and reports what the cache decided for its call
+		module("readsTag", NodeFuncWithDynamicInputs("readsTag", func(ctx context.Context, self ObjectResult[*cacheTestObject], args tagged) (Int, error) {
+			run := int(w.fns.Add(1))
+			a, err := w.readInt(ctx, self, args.Tag)
+			if err != nil {
+				return 0, err
+			}
+			return NewInt(run*1000 + a), nil
+		}, func(_ context.Context, _ ObjectResult[*cacheTestObject], _ tagged, req *CallRequest) error {
+			req.CacheEvidence = w.evidence
+			req.CacheReported = w.evidence != nil
+			return nil
+		})),
+		// a function that reads the file its commit's mode names, so that it
+		// reads by another plan at each mode, and reports what the cache decided
+		// for its call
+		module("readsMode", NodeFuncWithDynamicInputs("readsMode", func(ctx context.Context, self ObjectResult[*cacheTestObject], _ tagged) (Int, error) {
+			run := int(w.fns.Add(1))
+			mode, err := w.readInt(ctx, self, "mode")
+			if err != nil {
+				return 0, err
+			}
+			a, err := w.readInt(ctx, self, fmt.Sprint("f", mode))
+			if err != nil {
+				return 0, err
+			}
+			return NewInt(run*1000 + a), nil
+		}, func(_ context.Context, _ ObjectResult[*cacheTestObject], _ tagged, req *CallRequest) error {
+			req.CacheEvidence = w.evidence
+			req.CacheReported = w.evidence != nil
+			return nil
+		})),
 		// a function that reads a file by the field that knows what it reads,
 		// and returns what it holds: the read is a leaf of its plan
 		module("fnLeaf", NodeFuncWithDynamicInputs("fnLeaf", func(ctx context.Context, self ObjectResult[*cacheTestObject], _ tagged) (Int, error) {
@@ -1274,6 +1307,74 @@ func TestACopyOfAListOfScalarsHoldsNothingOfTheList(t *testing.T) {
 
 	_, err = copyReadServedValue(source, nil)
 	require.Error(t, err, "a call with no frame has nothing to frame the items by")
+}
+
+// A function called with many sets of inputs that read by another plan each is
+// answered at the next commit for every one of them. The plans a call tries are
+// those of its own inputs, so a ninth set of inputs displaces no other's plan,
+// and each call checks the one plan it has.
+func TestACallIsAnsweredByThePlanOfItsOwnInputsWhateverOtherInputsHave(t *testing.T) {
+	t.Parallel()
+	w := newServeWorld(t)
+	files := map[string]int{}
+	for i := range 9 {
+		files[fmt.Sprint("k", i)] = i + 1
+	}
+	w.set(1, files)
+	w.set(2, files)
+
+	for i := range 9 {
+		w.evidence = NewCacheDecision()
+		w.value(1, "readsTag", fmt.Sprint("k", i))
+		require.Zero(t, w.evidence.ReadPlansEvicted, "tag %d", i)
+	}
+	require.EqualValues(t, 9, w.fns.Load())
+
+	for i := range 9 {
+		w.evidence = NewCacheDecision()
+		_, res := w.value(2, "readsTag", fmt.Sprint("k", i))
+		require.True(t, res.HitCache(), "the call of tag %d is answered by its record", i)
+		require.Equal(t, CacheHitRouteReadRecord, w.evidence.HitRoute)
+		require.Equal(t, 1, w.evidence.ReadPlansChecked, "the one plan of tag %d", i)
+		require.Zero(t, w.evidence.ReadPlansEvicted)
+	}
+	require.EqualValues(t, 9, w.fns.Load(), "none ran at the second commit")
+}
+
+// A function that reads otherwise at each commit has a plan for each, and keeps
+// the eight used last for the same inputs. The call whose record is one too many
+// says that it evicted a plan, and the commit that read as the evicted plan's
+// did is not answered.
+func TestACallThatMadeOneRecordTooManyReportsThePlanItEvicted(t *testing.T) {
+	t.Parallel()
+	w := newServeWorld(t)
+	for i := 1; i <= 9; i++ {
+		w.set(i, map[string]int{"mode": i, fmt.Sprint("f", i): i * 10})
+	}
+	w.set(12, map[string]int{"mode": 1, "f1": 10})
+	w.set(13, map[string]int{"mode": 5, "f5": 50})
+
+	var evicted []int
+	for i := 1; i <= 9; i++ {
+		w.evidence = NewCacheDecision()
+		w.value(i, "readsMode", "t")
+		evicted = append(evicted, w.evidence.ReadPlansEvicted)
+	}
+	require.Equal(t, []int{0, 0, 0, 0, 0, 0, 0, 0, 1}, evicted, "the ninth plan evicted the first")
+	require.EqualValues(t, 9, w.fns.Load())
+
+	w.evidence = NewCacheDecision()
+	_, res := w.value(13, "readsMode", "t")
+	require.True(t, res.HitCache(), "the plan of mode 5 is held")
+	require.Equal(t, CacheHitRouteReadRecord, w.evidence.HitRoute)
+	require.Zero(t, w.evidence.ReadPlansEvicted, "the call's own record is the one held, whose plan answered it")
+	require.EqualValues(t, 9, w.fns.Load())
+
+	w.evidence = NewCacheDecision()
+	_, res = w.value(12, "readsMode", "t")
+	require.False(t, res.HitCache(), "the plan of mode 1 was evicted with its record")
+	require.EqualValues(t, 10, w.fns.Load())
+	require.Equal(t, 1, w.evidence.ReadPlansEvicted, "and its record evicted the plan used longest ago")
 }
 
 // A function that read the same at another commit is not run there: its call

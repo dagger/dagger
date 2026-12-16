@@ -22,11 +22,14 @@ import (
 // classes of its answers. A save writes the terms whose target it keeps
 // (read_terms and read_term_inputs), each plan one of them reads by once,
 // whatever number of bases read by it (read_plans), and each base's last use
-// of each of its plans (read_plan_slots). The classes the terms name are kept
-// with them, so that a term names the same class after a restart: the classes
-// of a scalar, a lock or a digest that no entry or term of the e-graph names.
-// A restart restores each term under the number it was saved under, so that
-// the save after it compares each with its row.
+// of each of its plans (read_plan_slots), the latest for any set of
+// non-revision inputs. A restore places each term under the inputs it names,
+// where the bound keeps a base's plans for them, so that a plan's use decides
+// only which plan of one set of inputs the bound drops. The classes the terms
+// name are kept with them, so that a term names the same class after a
+// restart: the classes of a scalar, a lock or a digest that no entry or term
+// of the e-graph names. A restart restores each term under the number it was
+// saved under, so that the save after it compares each with its row.
 //
 // What a term holds is fixed when it is indexed but its classes, which a union
 // of classes changes (joinReadTermsLocked), and what a base used last, which
@@ -60,7 +63,9 @@ type persistReadTermRead struct {
 	target  sharedResultID
 	base    digest.Digest
 	plan    *ReadPlan
-	// lastUsed is when the term's base last used its plan, as of the read.
+	// lastUsed is when the term's base last used its plan for the term's
+	// non-revision inputs, as of the read. A save writes the latest of the
+	// uses of the terms that read by one plan of one base.
 	lastUsed int64
 	// inAt and inN are where the classes the term names are, in the read's
 	// ids, resolved to their roots.
@@ -672,12 +677,12 @@ func (c *Cache) restoreReadTermLocked(row persistdb.MirrorReadTerm, inputRows []
 		}
 		rec.Return = *ret
 	}
-	term, err := c.indexReadTermLocked(rec, target, lastUsed[persistReadSlotKey{base: row.BaseSelfDigest, plan: row.PlanDigest}], readTermID(row.ID))
+	term, _, err := c.indexReadTermLocked(rec, target, lastUsed[persistReadSlotKey{base: row.BaseSelfDigest, plan: row.PlanDigest}], readTermID(row.ID))
 	if err != nil {
 		return err
 	}
 	if term == nil {
-		return errors.New("its base keeps the plans it used last")
+		return errors.New("its base keeps the plans it used last for its inputs")
 	}
 	if term.id != readTermID(row.ID) {
 		return errors.New("it repeats a record")

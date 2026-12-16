@@ -300,6 +300,67 @@ func TestRecordCacheEvidenceMappingRemoteHit(t *testing.T) {
 	})
 }
 
+// A call of a module function whose record the cache could keep only by
+// evicting plans says how many it evicted. A call that evicted none does not
+// say so.
+func TestRecordCacheEvidenceMappingReadPlansEvicted(t *testing.T) {
+	t.Parallel()
+	selfDig := digest.FromString("evidence-read-plans-evicted-self")
+	for _, tc := range []struct {
+		name     string
+		outcome  dagql.CacheOutcome
+		route    dagql.CacheHitRoute
+		evicted  int
+		expected map[string]string
+	}{
+		{
+			name:    "a call that ran evicted a plan",
+			outcome: dagql.CacheOutcomeExecuted,
+			evicted: 1,
+			expected: map[string]string{
+				telemetryattrs.CacheReadPlansEvictedAttr: "1",
+			},
+		},
+		{
+			name:    "a call answered by a record evicted several",
+			outcome: dagql.CacheOutcomeHit,
+			route:   dagql.CacheHitRouteReadRecord,
+			evicted: 3,
+			expected: map[string]string{
+				telemetryattrs.CacheHitRouteAttr:         "read-record",
+				telemetryattrs.CacheReadPlansEvictedAttr: "3",
+			},
+		},
+		{
+			name:    "none evicted",
+			outcome: dagql.CacheOutcomeExecuted,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			sr, span := evidenceTestRecordingSpan(t)
+			span.SetAttributes(appendCacheEvidenceAttrs(context.Background(), nil, &dagql.CacheDecision{
+				Outcome:               tc.outcome,
+				HitRoute:              tc.route,
+				ReadPlansEvicted:      tc.evicted,
+				MissUnknownInputIndex: -1,
+				SelfDigest:            selfDig,
+				PairingDigest:         selfDig,
+			}, nil)...)
+
+			got := evidenceTestCacheAttrs(t, evidenceTestEndedAttrs(t, sr, span))
+			want := map[string]string{
+				telemetryattrs.CacheContractAttr:      telemetryattrs.CacheContractV1,
+				telemetryattrs.CacheOutcomeAttr:       string(tc.outcome),
+				telemetryattrs.CacheSelfDigestAttr:    selfDig.String(),
+				telemetryattrs.CachePairingDigestAttr: selfDig.String(),
+			}
+			maps.Copy(want, tc.expected)
+			assert.DeepEqual(t, got, want)
+		})
+	}
+}
+
 // A call of a module function that checked plans of what the function read at
 // other commits says how many it made again and how many steps those made,
 // whether a record answered it or the function ran, and how many of those a

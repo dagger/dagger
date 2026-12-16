@@ -219,7 +219,7 @@ func (w *catchUpWorld) read(i, n int) {
 	w.now++
 	if n%2 == 0 {
 		w.leader.egraphMu.Lock()
-		_, err := w.leader.indexReadRecordLocked(ReadRecord{
+		_, _, err := w.leader.indexReadRecordLocked(ReadRecord{
 			BaseSelfDigest:   testDigest("fn-files"),
 			Plan:             w.plans[0],
 			NonRevInputEqIDs: w.reader.classesLocked([]string{"input-" + strconv.Itoa(n%3)}),
@@ -231,7 +231,7 @@ func (w *catchUpWorld) read(i, n int) {
 		return
 	}
 	w.leader.egraphMu.Lock()
-	_, err := w.leader.indexReadRecordLocked(ReadRecord{
+	_, _, err := w.leader.indexReadRecordLocked(ReadRecord{
 		BaseSelfDigest: testDigest("fn-lock"),
 		Plan:           w.plans[1],
 		AnswerEqIDs:    w.reader.classesLocked([]string{"lock-" + strconv.Itoa(n%3)}),

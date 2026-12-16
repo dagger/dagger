@@ -20,6 +20,9 @@ type readIndexTest struct {
 	t   *testing.T
 	ctx context.Context
 	c   *Cache
+	// evicted is how many plans the bound evicted for the record the last
+	// index indexed.
+	evicted int
 }
 
 func newReadIndexTest(t *testing.T) *readIndexTest {
@@ -75,14 +78,20 @@ func (h *readIndexTest) plan(fields ...string) *ReadPlan {
 
 func (h *readIndexTest) index(base string, plan *ReadPlan, nonRev, answers []string, target *sharedResult, now int64) *ReadTerm {
 	h.t.Helper()
-	term, err := h.c.indexReadRecordLocked(ReadRecord{
+	term, evicted, err := h.c.indexReadRecordLocked(ReadRecord{
 		BaseSelfDigest:   digest.FromString(base),
 		Plan:             plan,
 		NonRevInputEqIDs: h.classes(nonRev...),
 		AnswerEqIDs:      h.classes(answers...),
 	}, target, now)
 	require.NoError(h.t, err)
+	h.evicted = evicted
 	return term
+}
+
+// plans are the plans the base keeps for the inputs, the one used last first.
+func (h *readIndexTest) plans(base string, nonRev ...string) []*readPlanSlot {
+	return h.c.readPlansLocked(digest.FromString(base), h.classes(nonRev...))
 }
 
 // find returns the numbers of the results the terms with these answers
@@ -276,9 +285,10 @@ func TestOnePlanServesEveryCallOfAFunction(t *testing.T) {
 		targets[i] = h.entry(fmt.Sprint("result-", i))
 		h.index("fn", plan, []string{"the-argument"}, []string{fmt.Sprint("commit-", i)}, targets[i], int64(i+1))
 	}
-	require.Len(t, h.c.reads.plansByBaseSelf[digest.FromString("fn")], 1, "the 100 calls share one plan")
+	require.Len(t, h.c.reads.plansByBucket, 1, "the 100 calls share one plan")
+	require.Len(t, h.plans("fn", "the-argument"), 1)
+	require.Empty(t, h.plans("fn", "another-argument"), "and it is not the plan of other inputs")
 	require.Len(t, h.c.reads.terms, 100)
-	require.Len(t, h.c.readPlansLocked(digest.FromString("fn")), 1)
 	for i, target := range targets {
 		require.Equal(t, []sharedResultID{target.id}, h.find("fn", plan, []string{"the-argument"}, fmt.Sprint("commit-", i)))
 	}
@@ -295,8 +305,9 @@ func TestOnePlanServesEveryCallOfAFunction(t *testing.T) {
 	h.check()
 }
 
-// A base keeps the eight plans used last: a ninth drops the one used longest
-// ago with its terms, and a plan used again is not the one dropped.
+// A base keeps the eight plans used last for one set of inputs: a ninth drops
+// the one used longest ago with its terms, and a plan used again is not the one
+// dropped.
 func TestABaseKeepsTheEightPlansUsedLast(t *testing.T) {
 	t.Parallel()
 	h := newReadIndexTest(t)
@@ -312,13 +323,15 @@ func TestABaseKeepsTheEightPlansUsedLast(t *testing.T) {
 	for i := range 8 {
 		add(i, int64(i+1))
 	}
-	require.Len(t, h.c.readPlansLocked(base), 8)
+	require.Len(t, h.c.readPlansLocked(base, nil), 8)
 
 	// Plan 0 is used again, so the ninth plan drops plan 1.
 	add(0, 20)
+	require.Zero(t, h.evicted, "a plan used again displaces none")
 	add(8, 21)
+	require.Equal(t, 1, h.evicted, "the ninth displaced plan 1")
 	var held []digest.Digest
-	for _, slot := range h.c.readPlansLocked(base) {
+	for _, slot := range h.c.readPlansLocked(base, nil) {
 		held = append(held, slot.plan.Digest)
 	}
 	require.Equal(t, []digest.Digest{plans[8].Digest, plans[0].Digest, plans[7].Digest, plans[6].Digest, plans[5].Digest, plans[4].Digest, plans[3].Digest, plans[2].Digest}, held,
@@ -328,8 +341,8 @@ func TestABaseKeepsTheEightPlansUsedLast(t *testing.T) {
 	for i := 9; i < 12; i++ {
 		add(i, int64(30+i))
 	}
-	require.Len(t, h.c.readPlansLocked(base), 8)
-	require.Len(t, h.c.reads.plansByBaseSelf[base], 8)
+	require.Len(t, h.c.readPlansLocked(base, nil), 8)
+	require.Len(t, h.c.reads.plansByBucket[readPlansKey(base, nil)], 8)
 
 	h.check()
 	require.False(t, h.hasClass("answer-1"), "the class only the dropped plan's term used is freed")
@@ -338,17 +351,180 @@ func TestABaseKeepsTheEightPlansUsedLast(t *testing.T) {
 	// Another base keeps plans of its own, whatever the first holds.
 	other := h.entry("other-result")
 	h.index("other", plans[1], nil, []string{"answer-1"}, other, 1)
-	require.Len(t, h.c.readPlansLocked(digest.FromString("other")), 1)
-	require.Len(t, h.c.readPlansLocked(base), 8)
+	require.Len(t, h.c.readPlansLocked(digest.FromString("other"), nil), 1)
+	require.Len(t, h.c.readPlansLocked(base, nil), 8)
 
 	// A plan the bound would drop at once, because it was used before the
 	// rest, is not indexed.
 	old := h.entry("old-result")
-	term, err := h.c.indexReadRecordLocked(ReadRecord{BaseSelfDigest: base, Plan: plans[1], AnswerEqIDs: h.classes("answer-1")}, old, 0)
+	term, evicted, err := h.c.indexReadRecordLocked(ReadRecord{BaseSelfDigest: base, Plan: plans[1], AnswerEqIDs: h.classes("answer-1")}, old, 0)
 	require.NoError(t, err)
 	require.Nil(t, term)
+	require.Equal(t, 1, evicted, "it is the plan the bound evicted")
 	require.Empty(t, h.find("fn", plans[1], nil, "answer-1"))
 	h.check()
+}
+
+// The bound is on the plans a call's lookup tries, which are those of its own
+// inputs: a function called on a hundred workspaces keeps the plan each of them
+// read by, and none of them displaces another's. A ninth set of inputs, each
+// with a plan of its own, evicts nothing.
+func TestAFunctionKeepsItsPlansForEachSetOfInputs(t *testing.T) {
+	t.Parallel()
+	h := newReadIndexTest(t)
+	targets := make([]*sharedResult, 9)
+	for i := range targets {
+		targets[i] = h.entry(fmt.Sprint("result-", i))
+		h.index("fn", h.plan(fmt.Sprint("field-", i)), []string{fmt.Sprint("input-", i)}, []string{fmt.Sprint("answer-", i)}, targets[i], int64(i+1))
+		require.Zero(t, h.evicted, "set of inputs %d", i)
+	}
+	require.Len(t, h.c.reads.plansByBucket, 9)
+	for i, target := range targets {
+		slots := h.plans("fn", fmt.Sprint("input-", i))
+		require.Len(t, slots, 1, "the inputs of call %d are tried against their own plan", i)
+		require.Equal(t, []sharedResultID{target.id}, h.find("fn", slots[0].plan, []string{fmt.Sprint("input-", i)}, fmt.Sprint("answer-", i)))
+	}
+	require.Empty(t, h.plans("fn", "input-9"), "inputs that were never read have no plans")
+	require.Empty(t, h.plans("another-fn", "input-0"))
+	require.Empty(t, h.plans("fn", "input-0", "input-1"), "nor have the same classes in other places")
+	h.check()
+}
+
+// A plan that many sets of inputs read by is one plan: the index holds it once,
+// whatever number of slots read by it, and counts its bytes once.
+func TestAPlanManySetsOfInputsReadByIsHeldOnce(t *testing.T) {
+	t.Parallel()
+	h := newReadIndexTest(t)
+	targets := make([]*sharedResult, 9)
+	for i := range targets {
+		targets[i] = h.entry(fmt.Sprint("result-", i))
+		// each record is made with a plan of its own, which has the digest the
+		// others have
+		h.index("fn", h.plan("commit"), []string{fmt.Sprint("input-", i)}, []string{fmt.Sprint("answer-", i)}, targets[i], int64(i+1))
+	}
+	plan := h.plan("commit")
+	held := h.c.reads.plans[plan.Digest]
+	require.NotNil(t, held)
+	require.Equal(t, 9, held.refs)
+	require.Len(t, h.c.reads.plans, 1)
+	for i := range targets {
+		require.Same(t, held.plan, h.plans("fn", fmt.Sprint("input-", i))[0].plan, "every slot reads by the plan the index holds")
+	}
+	terms := int64(0)
+	for _, term := range h.c.reads.terms {
+		terms += readTermBytes(term)
+	}
+	slot := h.plans("fn", "input-0")[0]
+	require.Equal(t, plan.bytes+9*readSlotBytes(slot)+terms, h.c.reads.bytes, "the plan is counted once, and each slot and term with it")
+	h.check()
+
+	for i, target := range targets {
+		h.c.removeReadTermsOfResultLocked(target.id)
+		if i < len(targets)-1 {
+			require.Equal(t, len(targets)-1-i, h.c.reads.plans[plan.Digest].refs)
+			require.Positive(t, h.c.reads.bytes)
+		}
+		h.check()
+	}
+	require.Empty(t, h.c.reads.plans)
+	require.Empty(t, h.c.reads.plansByBucket)
+	require.Zero(t, h.c.reads.bytes)
+}
+
+// Two sets of inputs that a union of classes makes one are one set: the plans a
+// base kept for each are kept for the one set. A plan that both had is one slot
+// with the terms of both and the use of the later, and the rest are held under
+// the bound as plans indexed for the set, so the plans used longest ago leave
+// with their terms. It is so whichever class the union keeps.
+func TestSetsOfInputsThatAUnionJoinsKeepTheirPlansTogether(t *testing.T) {
+	t.Parallel()
+	for _, order := range []string{"in-1 into in-2", "in-2 into in-1"} {
+		merge := func(h *readIndexTest) {
+			first, second := h.class("in-1"), h.class("in-2")
+			if order == "in-2 into in-1" {
+				first, second = second, first
+			}
+			h.c.mergeEqClassesLocked(h.ctx, first, second)
+		}
+
+		t.Run("the same plan, "+order, func(t *testing.T) {
+			t.Parallel()
+			h := newReadIndexTest(t)
+			plan := h.plan("commit")
+			one, two := h.entry("result-1"), h.entry("result-2")
+			h.index("fn", plan, []string{"x", "in-1"}, []string{"a1"}, one, 10)
+			h.index("fn", plan, []string{"x", "in-2"}, []string{"a2"}, two, 20)
+			require.Len(t, h.c.reads.plansByBucket, 2)
+			require.Equal(t, 2, h.c.reads.plans[plan.Digest].refs)
+			before := h.c.reads.bytes
+
+			merge(h)
+			require.Len(t, h.c.reads.plansByBucket, 1, "one set of inputs")
+			require.Equal(t, 1, h.c.reads.plans[plan.Digest].refs)
+			require.Less(t, h.c.reads.bytes, before, "a slot's bytes are gone with the slot")
+			slots := h.plans("fn", "x", "in-1")
+			require.Len(t, slots, 1)
+			require.Equal(t, slots, h.plans("fn", "x", "in-2"), "found by either class")
+			require.EqualValues(t, 20, slots[0].lastUsedAtUnixNano.Load(), "the use of the later of the two")
+			require.Equal(t, 2, h.c.reads.termsBySlot.Size(slots[0]), "with the terms of both")
+			require.Equal(t, []sharedResultID{one.id}, h.find("fn", plan, []string{"x", "in-2"}, "a1"))
+			require.Equal(t, []sharedResultID{two.id}, h.find("fn", plan, []string{"x", "in-1"}, "a2"))
+			h.check()
+
+			h.c.removeReadTermsOfResultLocked(one.id)
+			h.c.removeReadTermsOfResultLocked(two.id)
+			require.Empty(t, h.c.reads.plans)
+			require.Zero(t, h.c.reads.bytes)
+			h.check()
+		})
+
+		t.Run("other plans, "+order, func(t *testing.T) {
+			t.Parallel()
+			h := newReadIndexTest(t)
+			plans := map[string][]*ReadPlan{}
+			targets := map[string][]*sharedResult{}
+			for _, input := range []string{"in-1", "in-2"} {
+				for i := range 5 {
+					field := fmt.Sprint(input, "-field-", i)
+					plans[input] = append(plans[input], h.plan(field))
+					targets[input] = append(targets[input], h.entry(fmt.Sprint(input, "-result-", i)))
+					// the first set's plans are used at 1 to 5, the second's at 6 to 10
+					now := int64(i + 1)
+					if input == "in-2" {
+						now += 5
+					}
+					h.index("fn", plans[input][i], []string{input}, []string{fmt.Sprint(input, "-answer-", i)}, targets[input][i], now)
+					require.Zero(t, h.evicted)
+				}
+			}
+			require.Len(t, h.c.reads.plansByBucket, 2)
+
+			merge(h)
+			require.Len(t, h.c.reads.plansByBucket, 1)
+			slots := h.plans("fn", "in-1")
+			require.Len(t, slots, maxReadPlansPerInputs, "the eight used last of the ten")
+			var digests []digest.Digest
+			for _, slot := range slots {
+				digests = append(digests, slot.plan.Digest)
+			}
+			var want []digest.Digest
+			for i := 4; i >= 0; i-- {
+				want = append(want, plans["in-2"][i].Digest)
+			}
+			for i := 4; i >= 2; i-- {
+				want = append(want, plans["in-1"][i].Digest)
+			}
+			require.Equal(t, want, digests, "the plans, the one used last first")
+			require.Len(t, h.c.reads.terms, 8, "the evicted plans went with their terms")
+			for i := range 2 {
+				require.Empty(t, h.find("fn", plans["in-1"][i], []string{"in-2"}, fmt.Sprint("in-1-answer-", i)))
+				require.Zero(t, h.c.reads.termsByResult.Size(targets["in-1"][i].id))
+			}
+			h.check()
+			require.False(t, h.hasClass("in-1-answer-0"), "the class only an evicted plan's term used is freed")
+			require.True(t, h.hasClass("in-1-answer-2"))
+		})
+	}
 }
 
 // A plan stays while any result is the target of a term that reads by it, and
@@ -365,14 +541,14 @@ func TestAPlanLeavesWithItsLastTerm(t *testing.T) {
 	require.Positive(t, h.c.reads.bytes)
 
 	h.c.removeReadTermsOfResultLocked(first.id)
-	require.Len(t, h.c.readPlansLocked(base), 1, "the plan the first result carried is still held")
+	require.Len(t, h.c.readPlansLocked(base, nil), 1, "the plan the first result carried is still held")
 	require.Empty(t, h.find("fn", plan, nil, "answer-1"))
 	require.Equal(t, []sharedResultID{second.id}, h.find("fn", plan, nil, "answer-2"), "and the second result's call is still found by it")
 	h.check()
 
 	h.c.removeReadTermsOfResultLocked(second.id)
-	require.Empty(t, h.c.readPlansLocked(base))
-	require.Empty(t, h.c.reads.plansByBaseSelf)
+	require.Empty(t, h.c.readPlansLocked(base, nil))
+	require.Empty(t, h.c.reads.plansByBucket)
 	require.Empty(t, h.c.reads.terms)
 	require.Zero(t, h.c.reads.bytes)
 	h.check()
@@ -461,12 +637,12 @@ func TestReadTermsLeaveWithTheirResult(t *testing.T) {
 	require.True(t, h.hasClass("answer-kept"))
 	require.Empty(t, h.find("fn", plan, nil, "answer-gone"))
 	require.Equal(t, []sharedResultID{kept.id}, h.find("fn", plan, nil, "answer-kept"))
-	require.Len(t, h.c.readPlansLocked(base), 2, "both plans are still read by a term")
+	require.Len(t, h.c.readPlansLocked(base, nil), 2, "both plans are still read by a term")
 	h.check()
 
 	_, err = h.c.collectUnownedResultsLocked(h.ctx, []*sharedResult{other})
 	require.NoError(t, err)
-	require.Len(t, h.c.readPlansLocked(base), 1, "the plan the result was the last to read by is gone")
+	require.Len(t, h.c.readPlansLocked(base, nil), 1, "the plan the result was the last to read by is gone")
 	h.check()
 
 	// The last result: the cache is emptied, and the index with it.
@@ -513,7 +689,7 @@ func TestReadRecordsAreChecked(t *testing.T) {
 	whole := ReadRecord{BaseSelfDigest: base, Plan: plan, AnswerEqIDs: answer}
 
 	index := func(rec ReadRecord, target *sharedResult) error {
-		term, err := h.c.indexReadRecordLocked(rec, target, 1)
+		term, _, err := h.c.indexReadRecordLocked(rec, target, 1)
 		require.Nil(t, term)
 		return err
 	}
@@ -538,17 +714,17 @@ func TestReadRecordsAreChecked(t *testing.T) {
 	require.ErrorContains(t, index(whole, nil), "not in the cache")
 	require.ErrorContains(t, index(whole, &sharedResult{id: h.c.takeResultIDs(1)}), "not in the cache")
 	require.Empty(t, h.c.reads.terms)
-	require.Empty(t, h.c.reads.plansByBaseSelf, "nothing is held for a record that was not indexed")
+	require.Empty(t, h.c.reads.plansByBucket, "nothing is held for a record that was not indexed")
 	require.Zero(t, h.c.reads.bytes)
 
 	// The same record again is the term it made, and no more.
-	first, err := h.c.indexReadRecordLocked(whole, target, 1)
+	first, _, err := h.c.indexReadRecordLocked(whole, target, 1)
 	require.NoError(t, err)
-	again, err := h.c.indexReadRecordLocked(whole, target, 2)
+	again, _, err := h.c.indexReadRecordLocked(whole, target, 2)
 	require.NoError(t, err)
 	require.Same(t, first, again)
 	require.Len(t, h.c.reads.terms, 1)
-	require.EqualValues(t, 2, h.c.readPlansLocked(base)[0].lastUsedAtUnixNano.Load(), "though it is a use of the plan")
+	require.EqualValues(t, 2, h.c.readPlansLocked(base, nil)[0].lastUsedAtUnixNano.Load(), "though it is a use of the plan")
 	h.check()
 }
 
@@ -562,7 +738,7 @@ func TestReadIndexLookupsMayRunTogether(t *testing.T) {
 	h := &readIndexTest{t: t, ctx: ctx, c: c}
 	c.egraphMu.Lock()
 	c.initEgraphLocked()
-	plans := make([]*ReadPlan, maxReadPlansPerBase)
+	plans := make([]*ReadPlan, maxReadPlansPerInputs)
 	for p := range plans {
 		plans[p] = h.plan(fmt.Sprint("field-", p))
 		for i := range 20 {
@@ -572,7 +748,7 @@ func TestReadIndexLookupsMayRunTogether(t *testing.T) {
 	// Two answers joined, so that a lookup follows a union.
 	c.mergeEqClassesLocked(ctx, h.class("answer-1"), h.class("answer-2"))
 	nonRev, answers := h.classes("arg"), h.classes("answer-2")
-	require.Len(t, c.readPlansLocked(digest.FromString("fn")), maxReadPlansPerBase)
+	require.Len(t, c.readPlansLocked(digest.FromString("fn"), nonRev), maxReadPlansPerInputs)
 	c.egraphMu.Unlock()
 
 	base := digest.FromString("fn")
@@ -584,7 +760,7 @@ func TestReadIndexLookupsMayRunTogether(t *testing.T) {
 			plan := plans[g]
 			for i := range 200 {
 				c.egraphMu.RLock()
-				listed := c.readPlansLocked(base)
+				listed := c.readPlansLocked(base, nonRev)
 				found := c.readTermsLocked(base, plan.Digest, nonRev, answers)
 				for _, slot := range listed {
 					if slot.plan == plan && len(found) > 0 {
@@ -592,8 +768,8 @@ func TestReadIndexLookupsMayRunTogether(t *testing.T) {
 					}
 				}
 				c.egraphMu.RUnlock()
-				if len(listed) != maxReadPlansPerBase {
-					t.Errorf("listed %d plans, want %d", len(listed), maxReadPlansPerBase)
+				if len(listed) != maxReadPlansPerInputs {
+					t.Errorf("listed %d plans, want %d", len(listed), maxReadPlansPerInputs)
 					return
 				}
 				if len(found) != 2 {
