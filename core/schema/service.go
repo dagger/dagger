@@ -65,8 +65,9 @@ func (s *serviceSchema) Install(srv *dagql.Server) {
 				dagql.Arg("useEntrypoint").Doc(
 					`If the container has an entrypoint, prepend it to the args.`),
 				disableNestingArg,
+				// Keep the shared asService field confined to legacy views.
+				// asStdioServer exists only in newer views.
 				legacyNestingArg,
-				deprecatedNestingArg,
 				newSessionNestingArg,
 				dagql.Arg("insecureRootCapabilities").Doc(
 					`Execute the command with all root capabilities. This is similar to
