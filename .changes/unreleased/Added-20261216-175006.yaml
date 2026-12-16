@@ -1,0 +1,6 @@
+kind: Added
+body: '`dagger call` again prints `user default: <module>(<argument>)` for each constructor or function argument whose default comes from a `.env` file. The line names the argument, never its value.'
+time: 2026-12-16T17:50:06Z
+custom:
+  Author: eunomie
+  PR: "15572"
