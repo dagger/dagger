@@ -149,9 +149,14 @@ type Server struct {
 	contentStore         *containerdsnapshot.Store
 
 	// cacheVolumeDir is the cache volume directory this engine owns, when
-	// cache volumes are directories (cacheVolumes.dir); nil otherwise.
+	// cache volumes are directories (cacheVolumes.dir, or the engine has the
+	// remote cache); nil otherwise.
 	cacheVolumeDir  *cachevolumedir.Store
 	cacheVolumesCfg config.CacheVolumesConfig
+	// cacheVolumeDirInState says the directory is the one the engine made in
+	// its state root, because it has the remote cache and no directory was
+	// configured.
+	cacheVolumeDirInState bool
 	// cacheVolumeDirDiskStat overrides disk.GetDiskStat for the cache volume
 	// directory when set, for tests.
 	cacheVolumeDirDiskStat func(string) (disk.DiskStat, error)
@@ -367,7 +372,7 @@ func NewServer(ctx context.Context, opts *NewServerOpts) (*Server, error) {
 	// setup directories and paths
 	//
 
-	if err := srv.initStateLocations(cfg.CacheVolumes); err != nil {
+	if err := srv.initStateLocations(cfg.CacheVolumes, opts.RemoteCacheIntegration != nil); err != nil {
 		return nil, err
 	}
 
@@ -626,12 +631,18 @@ func NewServer(ctx context.Context, opts *NewServerOpts) (*Server, error) {
 }
 
 // initStateLocations sets up where the engine keeps its state: the state root
-// and its paths, and the cache volume directory when one is configured.
-func (srv *Server) initStateLocations(cacheVolumes config.CacheVolumesConfig) error {
+// and its paths, and the cache volume directory when one is configured, or
+// when the engine has the remote cache, which fills the directory's volumes
+// from other engines' copies.
+func (srv *Server) initStateLocations(cacheVolumes config.CacheVolumesConfig, remoteCache bool) error {
 	if err := srv.initRootPaths(); err != nil {
 		return err
 	}
 	logStateFilesystem(srv.rootDir)
+	if remoteCache && cacheVolumes.Dir == "" {
+		srv.initDefaultCacheVolumeDir(cacheVolumes)
+		return nil
+	}
 	return srv.initCacheVolumeDir(cacheVolumes)
 }
 
@@ -1342,12 +1353,13 @@ func (srv *Server) GracefulStop(ctx context.Context) error {
 // collectAtStop runs the stop's garbage collection, as one stop phase: the
 // cache volume directory's collection, which keeps the volumes handed to the
 // next engine within their capacity. It's cheap, and it has to happen at the
-// stop, since no later pass runs in this engine.
+// stop, since no later pass runs in this engine. A directory in the state that
+// the engine discards goes to no next engine, so the stop doesn't collect it.
 //
 // The stop neither prunes the dagql cache nor collects snapshot garbage,
 // whether it keeps its state or not (see GracefulStop).
 func (srv *Server) collectAtStop(ctx context.Context, stopPhase func(string, func())) (err error) {
-	if !srv.localCacheGCEnabled || srv.cacheVolumeDir == nil {
+	if !srv.localCacheGCEnabled || !srv.cacheVolumeDirOutlivesEngine() {
 		return nil
 	}
 	stopPhase("collect cache volume directory", func() {

@@ -112,7 +112,7 @@ func (a *RemoteCacheAdapter) Export(ctx context.Context, req protocol.Export, kn
 		return ErrRemoteCacheAdapterClosed
 	}
 	defer a.exports.end()
-	ctx, release, ok := a.paused.begin(ctx)
+	ctx, op, ok := a.paused.begin(ctx, opExport)
 	if !ok {
 		// The engine has given up its remote-cache work until a session
 		// starts: every root is refused.
@@ -122,7 +122,14 @@ func (a *RemoteCacheAdapter) Export(ctx context.Context, req protocol.Export, kn
 		}
 		return consume(ctx, remotecache.Export{Skipped: skipped})
 	}
-	defer release()
+	defer op.release()
+	// The export's transfer to the service ends when consume returns. The
+	// release of the chains and holds that follows is the engine's own.
+	transfer := consume
+	consume = func(ctx context.Context, exp remotecache.Export) error {
+		defer op.transferEnded()
+		return transfer(ctx, exp)
+	}
 	start := time.Now()
 	var local exportCapture
 	holds := entryHolds{cache: a.cache, held: map[uint64]dagql.AnyResult{}}

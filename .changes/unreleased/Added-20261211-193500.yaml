@@ -1,0 +1,12 @@
+kind: Added
+body: |
+  Engines with the remote cache carry cache volumes between engines, and `cacheVolume` has a new `mergeable` argument
+
+  On an engine with Dagger Cloud's remote cache, a check starts with the cache
+  volumes that its last run left, instead of empty ones. A volume marked
+  `mergeable` is filled with the files of every engine that saved it, as when a
+  check is split over several engines.
+time: 2026-12-11T19:35:00.000000000+00:00
+custom:
+    Author: sipsma
+    PR: "15470"

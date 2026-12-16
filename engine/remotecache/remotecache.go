@@ -182,6 +182,15 @@ type Adapter interface {
 	// TakeReadyRoots waits until some of the roots exports left out busy can
 	// be captured, and returns their numbers, for Ready.
 	TakeReadyRoots(ctx context.Context) ([]uint64, error)
+	// FillVolumes starts filling the engine's cache volumes from the copies
+	// the service sent (protocol.FillVolumes), and returns at once: the
+	// fills go on in the background, as long as the engine's integration
+	// does. get downloads ranges of the copies' objects.
+	FillVolumes(copies []protocol.VolumeCopy, get VolumeGetter)
+	// TakeVolumeSave waits for the next copy of a cache volume the engine
+	// wants the service to keep. The connection sends it, and ends the save
+	// with its Done.
+	TakeVolumeSave(ctx context.Context) (*VolumeSave, error)
 }
 
 // SettleState is where the engine stands in settling with the service.
@@ -238,6 +247,7 @@ type settings struct {
 	dial       func(context.Context) (wsConn, error)
 	put        func(ctx context.Context, url string, body io.Reader, size int64) error
 	getFile    func(context.Context, protocol.SetFileSegment) ([]byte, fetchTiming, error)
+	getVolume  VolumeGetter
 	decode     func([]byte) (dagql.ValueBundle, error)
 	peakRSS    func() int64
 	maxMessage int
@@ -260,6 +270,7 @@ func newSettings(cfg Config) *settings {
 		Config:        cfg,
 		put:           httpPut(uploadClient(uploadResponseTimeout), uploadIdleTimeout),
 		getFile:       getSetFile(&http.Client{}, restoreIdleTimeout),
+		getVolume:     getVolumeRange(volumeClient(), volumeIdleTimeout),
 		decode:        decodePart,
 		peakRSS:       PeakResident,
 		maxMessage:    protocol.MaxMessageBytes,

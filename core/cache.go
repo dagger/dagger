@@ -49,6 +49,12 @@ type CacheVolume struct {
 	Source               dagql.Nullable[dagql.ObjectResult[*Directory]]
 	Sharing              CacheSharingMode
 	Owner                string
+	// Mergeable says that the pipeline marked the volume mergeable: a file of
+	// one copy of it may be added to a volume that lacks it, when a volume is
+	// filled from several copies. It names the volume as Sharing and Owner do:
+	// the volume marked and the volume with the same key without the mark are
+	// two volumes.
+	Mergeable bool
 
 	// backingMu is EnsureBackingSnapshot's lock; see backingSnapshotMu.
 	backingMu       sync.Mutex
@@ -346,6 +352,7 @@ type persistedCacheVolumePayload struct {
 	SourceResultID uint64           `json:"sourceResultID,omitempty"`
 	Sharing        CacheSharingMode `json:"sharing,omitempty"`
 	Owner          string           `json:"owner,omitempty"`
+	Mergeable      bool             `json:"mergeable,omitempty"`
 	Selector       string           `json:"selector,omitempty"`
 }
 
@@ -386,6 +393,7 @@ func (cache *CacheVolume) EncodePersistedObject(ctx context.Context, enc *dagql.
 		SourceResultID: sourceResultID,
 		Sharing:        cache.Sharing,
 		Owner:          cache.Owner,
+		Mergeable:      cache.Mergeable,
 		Selector:       selector,
 	})
 	if err != nil {
@@ -426,6 +434,7 @@ func (cache *CacheVolume) lockKey() (string, error) {
 		SourceID  string           `json:"sourceID,omitempty"`
 		Sharing   CacheSharingMode `json:"sharing,omitempty"`
 		Owner     string           `json:"owner,omitempty"`
+		Mergeable bool             `json:"mergeable,omitempty"`
 		Selector  string           `json:"selector,omitempty"`
 	}{
 		Key:       cache.Key,
@@ -433,6 +442,7 @@ func (cache *CacheVolume) lockKey() (string, error) {
 		SourceID:  sourceID,
 		Sharing:   cache.Sharing,
 		Owner:     cache.Owner,
+		Mergeable: cache.Mergeable,
 		Selector:  selector,
 	})
 	if err != nil {
@@ -466,6 +476,7 @@ func (*CacheVolume) DecodePersistedObject(ctx context.Context, dec *dagql.Persis
 		persisted.Owner,
 	)
 	cache.foreignUninitialized = persisted.Form == foreignUninitialized
+	cache.Mergeable = persisted.Mergeable
 	cache.selector = persisted.Selector
 	if cache.selector == "" {
 		cache.selector = "/"
@@ -683,6 +694,7 @@ func (cache *CacheVolume) dirIdentity(ctx context.Context) (cachevolumedir.Ident
 		Key:       cache.Key,
 		Sharing:   string(cache.Sharing),
 		Owner:     cache.Owner,
+		Mergeable: cache.Mergeable,
 	}
 	if cache.Source.Valid && cache.Source.Value.Self() != nil {
 		dgst, err := cache.Source.Value.RecipeDigest(ctx)
@@ -774,33 +786,39 @@ func mountCacheVolume(ctx context.Context, vol dagql.ObjectResult[*CacheVolume],
 
 // reportCacheVolumeDirMount reports a mount at target of a directory-backed
 // cache volume, as pinned for it (see reportCacheVolumeMount). The first pin
-// this engine takes on the volume reports how the engine got it: created, or
-// found in the directory.
+// this engine takes on the volume reports how the engine got it: created,
+// filled from a copy, or found in the directory.
 func reportCacheVolumeDirMount(ctx context.Context, cache *CacheVolume, target, dirID string, pin *cachevolumedir.Pin) {
 	state := telemetryattrs.CacheVolumeStateReused
+	var extra []attribute.KeyValue
+	from, filled := pin.FilledFrom()
 	switch {
 	case pin.Created() && cache.Source.Valid:
 		state = telemetryattrs.CacheVolumeStateSeeded
 	case pin.Created():
 		state = telemetryattrs.CacheVolumeStateNew
+	case filled:
+		state = telemetryattrs.CacheVolumeStateFilled
+		extra = append(extra, attribute.String(telemetryattrs.CacheVolumeFromAttr, from))
 	case pin.FirstPin():
 		state = telemetryattrs.CacheVolumeStateReopened
 	}
-	reportCacheVolumeMount(ctx, cache, target, state, telemetryattrs.CacheVolumeDirAttr, dirID)
+	reportCacheVolumeMount(ctx, cache, target, state, telemetryattrs.CacheVolumeDirAttr, dirID, extra...)
 }
 
 // reportCacheVolumeMount reports a prepared mount of a cache volume at target
 // as an event on the current span (see telemetryattrs.CacheVolumeMountEvent),
-// with the volume's storage as idAttr: its snapshot or its directory.
-func reportCacheVolumeMount(ctx context.Context, cache *CacheVolume, target, state, idAttr, id string) {
-	trace.SpanFromContext(ctx).AddEvent(telemetryattrs.CacheVolumeMountEvent, trace.WithAttributes(
+// with the volume's storage as idAttr: its snapshot or its directory, and any
+// attributes the state adds.
+func reportCacheVolumeMount(ctx context.Context, cache *CacheVolume, target, state, idAttr, id string, extra ...attribute.KeyValue) {
+	trace.SpanFromContext(ctx).AddEvent(telemetryattrs.CacheVolumeMountEvent, trace.WithAttributes(append([]attribute.KeyValue{
 		attribute.String(telemetryattrs.CacheVolumeKeyAttr, cache.Key),
 		attribute.String(telemetryattrs.CacheVolumeNamespaceAttr, cache.Namespace),
 		attribute.String(telemetryattrs.CacheVolumeSharingAttr, string(cache.Sharing)),
 		attribute.String(telemetryattrs.CacheVolumeTargetAttr, target),
 		attribute.String(idAttr, id),
 		attribute.String(telemetryattrs.CacheVolumeStateAttr, state),
-	))
+	}, extra...)...))
 }
 
 type CacheSharingMode string

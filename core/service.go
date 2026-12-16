@@ -681,7 +681,7 @@ func (svc *Service) startContainer(
 	running.setResourceLease(cache, serviceResourceLeaseID)
 	ctx = ctdleases.WithLease(ctx, serviceResourceLeaseID)
 
-	releaseLockedCaches, err := lockMountedCaches(ctx, ctr.Mounts)
+	releaseLockedCaches, err := lockMountedCaches(ctx, ctr.Mounts, true)
 	if err != nil {
 		return fmt.Errorf("lock mounted caches: %w", err)
 	}

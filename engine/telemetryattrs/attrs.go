@@ -1167,6 +1167,15 @@ const (
 	// since it got its snapshot; with cacheVolumes.dir, this engine already
 	// mounted the volume.
 	CacheVolumeStateReused = "reused"
+	// CacheVolumeStateFilled: with cacheVolumes.dir, the engine filled the
+	// directory from a copy of the volume that the remote cache service sent,
+	// before its first mount of it. CacheVolumeFromAttr says which run saved
+	// the copy.
+	CacheVolumeStateFilled = "filled"
+	// CacheVolumeFromAttr says which run saved the copy that the volume was
+	// filled from, as the remote cache service names it, on a mount that
+	// reports CacheVolumeStateFilled. (string)
+	CacheVolumeFromAttr = "dagger.io/cache_volume.from"
 )
 
 // Engine cache events (dagger.io/engine.cache).
@@ -1308,6 +1317,42 @@ type EngineStopEvent struct {
 	// LookupLockWaits are the calls' lookups' waits for the cache's graph
 	// lock (dagql.Cache.LookupLockWaits).
 	LookupLockWaits EngineLookupLockWaits `json:"lookupLockWaits,omitzero"`
+	// StopCuts counts the remote cache exports and cache volume copies that
+	// had not reached the service when the engine gave up on them, over its
+	// life.
+	StopCuts EngineStopCuts `json:"stopCuts,omitzero"`
+}
+
+// EngineStopCuts counts the remote cache exports and cache volume copies that
+// had not reached the service when the engine gave up on them, over its life.
+// The engine gives up when no session has run for 20 seconds and work is
+// still in progress, and again when its stop waits too long for the work in
+// progress.
+//
+// An export counts until the engine has sent the end of its upload to the
+// service. A copy counts until the service's answer to it reaches the
+// engine. What the engine does after that, such as releasing what an export
+// held and writing a copy's state, is not counted. Work that ended on its own
+// before the engine gave up, with or without an error, is not counted, and
+// neither is an export the engine refused because it had already given up.
+//
+// Two windows remain in the count of copies. A copy whose acknowledgment had
+// just arrived can count, though the service has it. A copy whose upload had
+// already failed for another reason, and whose failure the engine was still
+// reporting to the service, can count too, though the engine's giving up did
+// not keep it from the service.
+type EngineStopCuts struct {
+	// Exports counts the exports whose upload had not ended when the engine
+	// gave up on them, including those still capturing the results to
+	// upload. Each export counts once, however many roots it held.
+	Exports int `json:"exports"`
+	// VolumeCopies counts the copies of cache volumes that had not reached
+	// the service when the engine gave up on them, whether waiting for their
+	// turn, packing, waiting for a connection or uploading, and the copies it
+	// did not begin because it had already given up or was stopping. Copies
+	// that ended for any other reason, and copies refused because the
+	// connection to the service had already ended, are not counted.
+	VolumeCopies int `json:"volumeCopies"`
 }
 
 // EngineLookupLockWaits are the calls' lookups' waits for the cache's graph
