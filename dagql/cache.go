@@ -2125,6 +2125,12 @@ func CancelOnSessionRelease(ctx context.Context, cancel context.CancelFunc) (sto
 	if state == nil {
 		return func() {}
 	}
+	select {
+	case <-state.released:
+		cancel()
+		return func() {}
+	default:
+	}
 	done := make(chan struct{})
 	go func() {
 		select {

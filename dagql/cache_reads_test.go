@@ -305,10 +305,9 @@ func TestABaseKeepsTheEightPlansUsedLast(t *testing.T) {
 	for i := range plans {
 		plans[i] = h.plan(fmt.Sprint("field-", i))
 	}
-	add := func(i int, now int64) *sharedResult {
+	add := func(i int, now int64) {
 		target := h.entry(fmt.Sprint("result-", i, "-", now))
 		h.index("fn", plans[i], nil, []string{fmt.Sprint("answer-", i)}, target, now)
-		return target
 	}
 	for i := range 8 {
 		add(i, int64(i+1))

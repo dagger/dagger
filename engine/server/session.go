@@ -3798,7 +3798,15 @@ func (srv *Server) CurrentWorkspaceLock(ctx context.Context, requireWritable boo
 		dagql.MarkAmbientRevision(ctx)
 		return nil, false, err
 	}
-	markWorkspaceLockRead(ctx, client.workspace)
+	// The read is of the lock of the workspace the client is served, whether it
+	// is asked for with a writable binding or not, since both look at the same
+	// workspace and the binding only changes which lock they return. A plan
+	// checks it with a step of its own (dagql.ReadStepWorkspaceLock), whose
+	// answer is the identity of the lock the commit gives
+	// (core.Workspace.LockIdentity). That identity is also what refuses a host's
+	// workspace, whose lock is a file on the client's disk that changes between
+	// calls whatever the commit is: the function that read it has no record.
+	dagql.MarkWorkspaceLockRead(ctx)
 	if !requireWritable {
 		lock, ok, err := client.daggerSession.remoteWorkspaceLock(ctx, client.workspace)
 		if err != nil || ok {
@@ -3833,25 +3841,6 @@ func (srv *Server) CurrentWorkspaceLock(ctx context.Context, requireWritable boo
 		return nil, false, err
 	}
 	return cloned, true, nil
-}
-
-// markWorkspaceLockRead notes what a read of the lock of ws is. The mark is the
-// same whether the lock is asked for with a writable binding or not, because
-// both look at the same workspace and the binding only changes which lock
-// they return.
-//
-//   - A workspace of a host has its lock in a file on the client's disk, which
-//     changes between calls whatever the commit is, and which no plan made
-//     again at another commit can check.
-//   - Any other workspace is identified by its content, and so is its lock: the
-//     one committed with a remote Git workspace, or none. A plan checks it with
-//     a step of its own (dagql.ReadStepWorkspaceLock).
-func markWorkspaceLockRead(ctx context.Context, ws *core.Workspace) {
-	if ws != nil && ws.HostPath() != "" {
-		dagql.MarkUncheckableRead(ctx)
-		return
-	}
-	dagql.MarkWorkspaceLockRead(ctx)
 }
 
 func (srv *Server) SetCurrentWorkspaceLookup(

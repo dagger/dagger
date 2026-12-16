@@ -236,16 +236,7 @@ func aroundFuncTelemetry(
 		attrs = append(attrs, attribute.StringSlice(telemetry.DagInputsAttr, inputs))
 	}
 
-	// A call asked to be answered from the cache alone is the cache's own
-	// question, which a function's plan makes to see whether another commit's
-	// record answers it. The session's view shows the calls the function
-	// makes, not these, so it is internal, and a row of the calls under it.
-	if isUIInternal(ctx, internalRoot) || req.ReadVerifyNoExec {
-		attrs = append(attrs, attribute.Bool(telemetry.UIInternalAttr, true))
-	}
-	if req.PassthroughTelemetry || req.ReadVerifyNoExec {
-		attrs = append(attrs, attribute.Bool(telemetry.UIPassthroughAttr, true))
-	}
+	attrs = appendUIAttrs(ctx, attrs, req, internalRoot)
 
 	// Claim the root's payload before starting the span: Start hands the
 	// span's live snapshot to the export pipeline, whose exporter settles this
@@ -378,14 +369,31 @@ func readVerifySeenKey(callDigest string) string {
 }
 
 // spanEndError is the error a call's span ends with. A call asked to be
-// answered from the cache alone that is not has failed no work, so its span is
-// not a failed one, which a view would show as a failure of the call that made it.
+// answered from the cache alone that is not has failed no work, so its span
+// does not end with the miss, which would show the call asked for as failed.
 func spanEndError(err *error) *error {
 	if err != nil && errors.Is(*err, dagql.ErrReadVerifyMiss) {
 		var none error
 		return &none
 	}
 	return err
+}
+
+// appendUIAttrs marks the span of a call internal, passthrough, or both, for
+// the views that show it. A call asked to be answered from the cache alone is
+// the cache's own question, which a function's plan makes to see whether
+// another commit's record answers it. The session's view shows the calls the
+// function makes, not these, so its span is internal, hidden below
+// dagui.ShowInternalVerbosity, and passthrough, never a row of its own at any
+// verbosity.
+func appendUIAttrs(ctx context.Context, attrs []attribute.KeyValue, req *dagql.CallRequest, internalRoot bool) []attribute.KeyValue {
+	if isUIInternal(ctx, internalRoot) || req.ReadVerifyNoExec {
+		attrs = append(attrs, attribute.Bool(telemetry.UIInternalAttr, true))
+	}
+	if req.PassthroughTelemetry || req.ReadVerifyNoExec {
+		attrs = append(attrs, attribute.Bool(telemetry.UIPassthroughAttr, true))
+	}
+	return attrs
 }
 
 // isUIInternal reports whether a call's span is internal machinery rather
@@ -535,29 +543,7 @@ func appendCacheEvidenceAttrs(ctx context.Context, attrs []attribute.KeyValue, e
 			attrs = append(attrs, attribute.String(telemetryattrs.CacheMissRemoteLookupAttr, ev.MissRemoteLookup))
 		}
 	}
-	if ev.ReadPlansChecked > 0 {
-		attrs = append(attrs,
-			attribute.String(telemetryattrs.CacheReadPlansCheckedAttr, strconv.Itoa(ev.ReadPlansChecked)),
-			attribute.String(telemetryattrs.CacheReadStepsCheckedAttr, strconv.Itoa(ev.ReadStepsChecked)))
-		if ev.ReadStepsByManifest > 0 {
-			attrs = append(attrs, attribute.String(telemetryattrs.CacheReadStepsByManifestAttr, strconv.Itoa(ev.ReadStepsByManifest)))
-		}
-	}
-	if ev.Outcome == dagql.CacheOutcomeExecuted && ev.ReadUnrecorded != "" {
-		attrs = append(attrs, attribute.String(telemetryattrs.CacheReadUnrecordedAttr, ev.ReadUnrecorded))
-		if ev.ReadUnrecordedCall != "" {
-			attrs = append(attrs, attribute.String(telemetryattrs.CacheReadUnrecordedCallAttr, ev.ReadUnrecordedCall))
-		}
-	}
-	// The record of what a function read that a call of it made or was
-	// answered by, when the call returned the entry of another call: the
-	// remote cache keeps it with the call it learns from this span.
-	if ev.CallReads != "" {
-		attrs = append(attrs, attribute.String(telemetryattrs.CallReadsAttr, ev.CallReads))
-	}
-	if ev.CallReadsOmittedBytes > 0 {
-		attrs = append(attrs, attribute.String(telemetryattrs.CacheReadOmittedBytesAttr, strconv.Itoa(ev.CallReadsOmittedBytes)))
-	}
+	attrs = appendReadEvidenceAttrs(attrs, ev)
 	attrs = appendAdoptionAttrs(attrs, ev)
 	attrs = appendPersistedAttr(attrs, ev)
 	if ev.LookupAtUnixNano != 0 {
@@ -666,6 +652,35 @@ func appendRemoteMissAttrs(attrs []attribute.KeyValue, ev *dagql.CacheDecision) 
 			fresh[i] = strconv.Itoa(idx)
 		}
 		attrs = append(attrs, attribute.StringSlice(telemetryattrs.CacheMissFreshInputsAttr, fresh))
+	}
+	return attrs
+}
+
+// appendReadEvidenceAttrs stamps what a call read of the commit that the cache
+// decided: the plans a call that missed made again, why a call that ran has no
+// record, and the record of what a function read that a call of it made or was
+// answered by, when the call returned the entry of another call, which the
+// remote cache keeps with the call it learns from this span.
+func appendReadEvidenceAttrs(attrs []attribute.KeyValue, ev *dagql.CacheDecision) []attribute.KeyValue {
+	if ev.ReadPlansChecked > 0 {
+		attrs = append(attrs,
+			attribute.String(telemetryattrs.CacheReadPlansCheckedAttr, strconv.Itoa(ev.ReadPlansChecked)),
+			attribute.String(telemetryattrs.CacheReadStepsCheckedAttr, strconv.Itoa(ev.ReadStepsChecked)))
+		if ev.ReadStepsByManifest > 0 {
+			attrs = append(attrs, attribute.String(telemetryattrs.CacheReadStepsByManifestAttr, strconv.Itoa(ev.ReadStepsByManifest)))
+		}
+	}
+	if ev.Outcome == dagql.CacheOutcomeExecuted && ev.ReadUnrecorded != "" {
+		attrs = append(attrs, attribute.String(telemetryattrs.CacheReadUnrecordedAttr, ev.ReadUnrecorded))
+		if ev.ReadUnrecordedCall != "" {
+			attrs = append(attrs, attribute.String(telemetryattrs.CacheReadUnrecordedCallAttr, ev.ReadUnrecordedCall))
+		}
+	}
+	if ev.CallReads != "" {
+		attrs = append(attrs, attribute.String(telemetryattrs.CallReadsAttr, ev.CallReads))
+	}
+	if ev.CallReadsOmittedBytes > 0 {
+		attrs = append(attrs, attribute.String(telemetryattrs.CacheReadOmittedBytesAttr, strconv.Itoa(ev.CallReadsOmittedBytes)))
 	}
 	return attrs
 }

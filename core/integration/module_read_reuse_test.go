@@ -144,8 +144,8 @@ func newModuleReadReuse(ctx context.Context, t *testctx.T, c *dagger.Client, opt
 		require.NoError(t, err)
 		return string(data)
 	}
-	// Commit a is the modules and a note. Commit a2 adds a file of the
-	// repository that no module reads, commit b edits the note, commit c adds a
+	// Commit a is the modules and a note. Commit a2 adds notes/other.md beside
+	// the note, a file that no module reads, commit b edits the note, commit c adds a
 	// file to the probe, commit d adds one to its dependency, commit e adds a
 	// file to the repository that no module reads, and commit f edits two modules
 	// of the tree that the probe serves.
@@ -1375,11 +1375,12 @@ func (ModuleSuite) TestGitModuleCheckOfAPythonModule(ctx context.Context, t *tes
 	// of each answers, after the one read of its plan was made again, and the
 	// function returns what it returned at the first commit. The read of the
 	// plan found its directory by its files, and the one read that ran in the
-	// session is the call's own, which the command makes of the whole tree.
+	// session is the load of the module's source, which the command makes of
+	// the whole tree.
 	second, spans := h.callOn("Pyprobe", nil, "p2", "sub")
 	h.answeredByRecord(t, spans["Pyprobe.sub"], "1")
 	require.Equal(t, first, second, "the function did not run at the second commit")
-	require.Equal(t, 1, h.inside("Workspace.directory", "executed", ""), "the only directory read that ran is the call's own")
+	require.Equal(t, 1, h.inside("Workspace.directory", "executed", ""), "the only directory read that ran is the load of the module's source")
 	require.Positive(t, h.inside("Workspace.directory", "hit", "digest"), "the plan's read found its directory by its files")
 	spans = h.checkOn("p2", "sub-check", "Pyprobe", "__check_subCheck")
 	h.answeredByRecord(t, spans["Pyprobe.__check_subCheck"], "1")
@@ -1524,6 +1525,7 @@ func (ModuleSuite) TestGitModuleCallsThatCatchErrorsReturnChangesetsOrPin(ctx co
 	syncD, spans := call("d", "sync-notes", "--image="+image)
 	ranKept(t, spans["Probe.syncNotes"])
 	require.True(t, strings.HasSuffix(syncD, ":b"), syncD)
+	require.Equal(t, 1, h.insideAny("Container.withExec"), "the function's own process ran at d, and no other")
 	syncE, spans := call("e", "sync-notes", "--image="+image)
 	answeredByRecord(t, spans["Probe.syncNotes"], "1")
 	require.Equal(t, syncD, syncE)

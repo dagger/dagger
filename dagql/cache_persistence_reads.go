@@ -441,9 +441,11 @@ func detachReadLiteral(lit *ResultCallLiteral, recipes *[]*call.ID, memo *recipe
 // UnmarshalJSON makes a step's reference of what MarshalJSON saved. The
 // recipes of a literal are made into frames of one recipeCallMemo, so that the
 // frames of a recipe that is reached in more than one way are shared, as they
-// were when it was saved, and are at most maxReadRecipeCalls. A literal that
-// refers to a result by its reference, or by the number of one, was not saved
-// by MarshalJSON and is refused (errReadNamesResult).
+// were when it was saved. Each recipe has at most maxReadRecipeCalls calls that
+// no recipe before it has, since each was taken within that limit by itself
+// (standaloneReadRef). A literal that refers to a result by its reference, or
+// by the number of one, was not saved by MarshalJSON and is refused
+// (errReadNamesResult).
 func (ref *ReadStepRef) UnmarshalJSON(data []byte) error {
 	var in readStepRefJSON
 	if err := json.Unmarshal(data, &in); err != nil {
@@ -456,9 +458,6 @@ func (ref *ReadStepRef) UnmarshalJSON(data []byte) error {
 	}
 	if attach.used != len(in.Recipes) {
 		return fmt.Errorf("it has %d recipes for %d literals that refer to a result", len(in.Recipes), attach.used)
-	}
-	if len(attach.memo) > maxReadRecipeCalls {
-		return fmt.Errorf("its recipes have %d calls, more than %d", len(attach.memo), maxReadRecipeCalls)
 	}
 	*ref = out
 	return nil
@@ -493,12 +492,16 @@ func (a *readRecipesAttach) literal(lit *ResultCallLiteral) error {
 		case id.IsHandle():
 			return errReadNamesResult
 		}
+		before := len(a.memo)
 		ref, err := resultCallRefFromIDInput(context.Background(), id, a.memo)
 		if err != nil {
 			return fmt.Errorf("its recipe: %w", err)
 		}
 		if ref == nil {
 			return errors.New("a recipe is empty")
+		}
+		if added := len(a.memo) - before; added > maxReadRecipeCalls {
+			return fmt.Errorf("its recipe has %d calls, more than %d", added, maxReadRecipeCalls)
 		}
 		lit.ResultRef = ref
 	}

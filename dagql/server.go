@@ -2902,10 +2902,11 @@ type Selector struct {
 
 	// ReadVerifyManifest asks for the same, but only for a call whose field
 	// gave it a manifest digest (call.ExtraDigestLabelManifest). Such a call
-	// is found by that digest when any call has read the same files. When none
-	// has, the files differ from every read the cache knows, and running the
-	// call would read them to find that out, which a caller checking a record
-	// against them has no need of.
+	// is found by that digest when the cache holds a result of the same files.
+	// When it holds none, running the call would read the files to find out
+	// whether they are those of a record, which a caller checking a record
+	// against them has no need of: the miss carries the digest, which a record
+	// holds or does not.
 	ReadVerifyManifest bool
 }
 

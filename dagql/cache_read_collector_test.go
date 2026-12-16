@@ -1654,14 +1654,13 @@ func TestAValueDerivedFromAResultOfThePlanIsTakenFromItsStep(t *testing.T) {
 		t.Parallel()
 		h, ws, build := setup(t)
 		hook := newReadHook("fn", ws)
-		var results []AnyResult
 		for _, v := range []int{5, 6} {
 			src := h.published(fmt.Sprint("input-", v), v)
 			hook.nonRev = []ReadPlanInput{{Result: src}}
-			results = append(results, h.function(hook, "fn", func(ctx context.Context) AnyResult {
+			h.function(hook, "fn", func(ctx context.Context) AnyResult {
 				build(ctx, h.callObject(ctx, h.request("directory", src, strArg("path", "cmd")), 20+v))
 				return nil
-			}, strArg("input", fmt.Sprint(v))))
+			}, strArg("input", fmt.Sprint(v)))
 		}
 
 		plans, terms := h.plans(hook.base)

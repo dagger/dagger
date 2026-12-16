@@ -585,6 +585,49 @@ func TestARecipeOfMoreCallsThanAPlanMayTakeIsRefused(t *testing.T) {
 	}
 }
 
+// The limit on the calls of a recipe (maxReadRecipeCalls) is each recipe's own,
+// as it is when the recipe is taken (standaloneReadRef): a literal that names
+// two values with a recipe of the most calls each is saved and restored, and
+// one whose second recipe has more is refused.
+func TestTheRecipesOfOneLiteralAreEachWithinTheLimit(t *testing.T) {
+	t.Parallel()
+	_, c := storedPartTestCache(t)
+	typ := Int(0).Type()
+	chain := func(name string, calls int) *call.ID {
+		id := call.New().Append(typ, name)
+		for i := 1; i < calls; i++ {
+			id = id.Append(typ, fmt.Sprintf("%s%d", name, i))
+		}
+		return id
+	}
+	for _, tc := range []struct {
+		name   string
+		second int
+		ok     bool
+	}{
+		{"two recipes of the most calls", maxReadRecipeCalls, true},
+		{"a second recipe of more", maxReadRecipeCalls + 1, false},
+	} {
+		items := make([]*ResultCallLiteral, 0, 2)
+		for _, id := range []*call.ID{chain("first", maxReadRecipeCalls), chain("second", tc.second)} {
+			ref, err := resultCallRefFromIDInput(t.Context(), id, recipeCallMemo{})
+			require.NoError(t, err)
+			items = append(items, &ResultCallLiteral{Kind: ResultCallLiteralKindResultRef, ResultRef: ref})
+		}
+		plan, err := NewReadPlan([]ReadStep{readFileStep(ReadStepRef{Kind: ReadRefSlot}, "a.md",
+			ReadStepArg{Name: "from", Value: ReadStepRef{Kind: ReadRefLiteral, Lit: &ResultCallLiteral{Kind: ResultCallLiteralKindList, ListItems: items}}})}, c.readRefDigest)
+		require.NoError(t, err)
+		raw, err := encodeReadPlan(plan)
+		require.NoError(t, err)
+		_, err = c.decodeReadPlan(persistdb.MirrorReadPlan{Digest: plan.Digest.String(), PlanJSON: raw})
+		if tc.ok {
+			require.NoError(t, err, tc.name)
+		} else {
+			require.ErrorContains(t, err, "more than", tc.name)
+		}
+	}
+}
+
 // What a save writes of the read index follows the index: a term whose class
 // a union joined is written with the class it names now, a base's use of a
 // plan with its last use, and a term that left, with the plan and the use

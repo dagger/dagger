@@ -649,8 +649,13 @@ e-graph and uses its classes, and its terms are **not** `egraphTerm`s.
   two terms that came to share a key are two answers, and their targets'
   classes stay apart. This is why the terms are not e-graph terms, which
   congruence closure would merge.
-- A term leaves with its target (`removeResultFromEgraphLocked`). The index
-  is in memory only, and is counted in `CacheMetadataEstimate.ReadIndexBytes`.
+- A term leaves with its target (`removeResultFromEgraphLocked`). A save
+  writes the index with the cache (`dagql/cache_persistence_reads.go`:
+  `read_terms`, `read_term_inputs`, `read_plans`, `read_plan_slots`), as it
+  follows the index's changes, and a restart makes each record again from its
+  plan's steps. What the cache keeps of it is counted in
+  `CacheMetadataEstimate.ReadIndexBytes`, and in
+  `BlobCacheUsage.ReadIndexBytes` for a cache that keeps its values in blobs.
 
 ### Recording What A Function Read
 
@@ -776,6 +781,64 @@ collector only decides whether they leave the function a record
   since the recipe of a result of the commit names the commit it was made at
   (`namesRecipe`).
 
+### Naming A Read By The Files It Selects
+
+A read of a Git workspace that nothing but its commit's files decides, one with
+no edits and no mounts (`Workspace.file`, and `Workspace.directory` with or
+without a filter), is named by the files it selects, so that the same read at
+another commit finds the result before anything runs. Its field's cache key
+gives the call a manifest digest (`call.ExtraDigestLabelManifest`,
+`withManifestDigest` in `core/schema/workspace.go`). The call is found by it as
+by any other digest of its class, and it is a digest of the same class as the
+call's recipe: two reads whose files are the same are one class, whichever
+commit made them.
+
+- The digest is a function of the selected files (each one's mode and object
+  ID), of the attribute and ignore files that apply to them, and of where the
+  read is rooted, and of no commit (`core/git_sparse_tree.go`). Its domain says
+  what the read is: `ws-git-file` for a file, `ws-git-dir-copy` for a directory
+  read with a filter, which copies the files that select, and `ws-git-dir-view`
+  for one with none, a view into the whole tree.
+- A read has no digest where the lists of the commit's tree can't tell what it
+  selects: the lists are not held by this engine (`heldManifest`), the tree has
+  submodules or was written without its objects' IDs, the path is not a regular
+  file reached through directories only (for a file) or not a directory of the
+  tree (for a directory), a gitignore filter would read an ignore file that is a
+  symlink, or the read is a view of the root, which is the tree itself. Such a
+  read runs as it did without one.
+- A view's digest names the files under its directory, and applies in fewer
+  cases than the view's content digest: it has none where the tree has a symlink
+  or submodule at, above or under the directory. That does not close the view. A
+  path with `..` leaves it, and so does a symlink added to it with
+  `withSymlink`, and the content digest of two views that hold the same files is
+  the same wherever those lead.
+- A call that carries a manifest digest may be asked for with
+  `Selector.ReadVerifyManifest`, which makes it a `ReadVerifyNoExec` call, and
+  has no effect on a call that carries none. A plan that is made again asks each
+  of its steps this way: where the cache holds no result of those files, the
+  call does not run to read them, and the plan learns that from the miss
+  (`readVerifyMiss`).
+
+The lists of a commit's tree (its manifest and the list of its objects) are a
+directory of their own, `GitRef.__sparseWorkspaceLists`, small compared with
+the files, which `GitRef.__sparseWorkspaceTree` fetches (`GitSparseTree.ListsDir`
+and `GitSparseTree.Root`). An engine that holds the tree only as another
+engine's record needs the lists and not the files to name a read.
+
+- Whether a lookup of a path answers as the full tree does is a call on the lists
+  (`__gitSparseCovers`), which workspace detection and the config readers ask in
+  every session under no cached call: a hit answers it from the call's record
+  without the lists, and a miss reads the manifest from the lists' snapshot.
+- A read asks for the digest only where this engine already holds the lists'
+  snapshot (`Snapshot.Peek()`), so it never waits for them. When loading the
+  workspace finds them not held, it asks for them in the background, once,
+  bounded in time and by the session (`GitSparseTree.DemandLists`). A read made
+  before they arrive has no digest, and runs.
+- A part of a value that its sender left out, which no source supplies and no
+  operation of the value makes, is made by running the call of its entry again
+  (`runCallForPart`, `dagql/cache_part_demand.go`): for the lists, a fetch from
+  Git.
+
 ### Answering A Call From Another Commit's Record
 
 `dagql/cache_read_serve.go` is the only reader of the records
@@ -816,6 +879,21 @@ The graph lock is taken for that brief look, and never while a step runs.
   hook which lock the commit gives, and the answer is compared as any other. A
   step that reads the lock when it is made again is no read the plan did not
   compare where the plan has that step, and fails the plan where it has none.
+- Each step is asked for with `Selector.ReadVerifyManifest`, which has an effect
+  only on a step whose call names its result by a manifest digest (see
+  [Naming A Read By The Files It Selects](#naming-a-read-by-the-files-it-selects)).
+  Where the cache holds a result of that digest, the step is answered as any
+  other is. Where it holds none, a step that is a leaf of the plan
+  (`ReadPlan.isLeaf`) is answered by the digest the miss carries
+  (`readVerifyMiss`): a call that carries a digest returns a result of its
+  class whether it hits or runs, so the digest is the answer the step would
+  have had. That answer has to be one that a record holds (`readPrefixHeld`):
+  where the cache holds no class for the digest, the files differ from every
+  read it knows, and the plan is not made again. Such a step has no result,
+  which nothing needs, except to name it as a place of what the function
+  returned: `replayReadRef` refuses that, and a record that does is not served.
+  A call reports how many steps a digest answered this way as
+  `ReadStepsByManifest`, summed over the plans it checked.
 - A literal in a step is the result of the cache that its recipe is, found by
   the recipe's digest (`resultIDForCall`, a read of the graph). Nothing makes
   a recipe again: a literal the cache does not hold fails the plan, which is
@@ -845,6 +923,31 @@ The graph lock is taken for that brief look, and never while a step runs.
 
 Everything that goes wrong (a hook that cannot prepare, a step that fails, a
 target that cannot be loaded) fails nothing: the call runs.
+
+### Sending What A Function Read To Another Engine
+
+The remote cache moves a record between engines as digests, since the classes a
+record names mean nothing to a cache that doesn't hold them
+(`TransferredRead`: the base, the plan's digest and steps, how a call at
+another commit is given the entry, and for the call's other inputs and for each
+answer the digests of a member of its class, recipe first).
+
+- An entry carries the records of the calls that made it
+  (`TransferredValue.Reads`), so a cache that merges the entry indexes them
+  with it.
+- A call that returned an entry another call made has a record of its own, which
+  the entry does not carry. The call's span reports it as
+  `dagger.io/cache.call.reads` (`dagql/cache_call_reads.go`): the record as JSON,
+  compressed with zstd and base64 encoded, at most `maxCallReadsBytes` (16 KiB)
+  compressed. A larger record is left out, and the span says how large it was
+  (`dagger.io/cache.read_omitted_bytes`). The remote cache keeps the record
+  with the call it keeps, and sends it with the call
+  (`TransferredCall.Reads`). A call whose record is its entry's own reports none.
+- The bundles of an engine that carries these are `ValueBundleVersion` 14.
+  An engine merges only its own version.
+- The Cloud runs no module function and keeps each record as an engine sent it,
+  compressed, with the entry or the call it came with (`dagql/cache_kept_reads.go`),
+  each plan once by its digest, and counts the bytes in `ReadIndexBytes`.
 
 ## Why Input Provenance Exists
 

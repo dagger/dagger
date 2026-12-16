@@ -2455,9 +2455,9 @@ func (s *moduleSchema) serveModule(ctx context.Context, self *core.Query, args s
 
 // reportServe says what a call of serveModule did, for the plan of the function
 // that made it (dagql.ReadMetadata.ClientEffect): the static implementation of
-// the module it served, which what the call read of the commit decided, so that
-// a plan made again at another commit is answered only where it serves the same
-// module. A call that no plan can make again marks what it read instead.
+// the module it served, which is decided by what the call read of the commit, so
+// that a plan made again at another commit is answered only where it serves the
+// same module. A call that no plan can make again marks what it read instead.
 func reportServe(ctx context.Context, mod dagql.ObjectResult[*core.Module], replayable bool) {
 	if !replayable {
 		dagql.MarkUncheckableRead(ctx)
