@@ -466,7 +466,7 @@ func (o *checkObservation) record(ctx context.Context) {
 	}
 	// A service may have told the check's function what it read itself.
 	served := o.services.Overlapped()
-	record := &dagql.ObservedRecord{Key: o.key, ReadsUnknown: unknown || served}
+	record := &dagql.ObservedRecord{Key: o.key, ReadsUnknown: unknown || served, ReadsContext: o.collector.ReadsContext()}
 	for i, input := range o.inputs {
 		j := slices.IndexFunc(collected, func(reads dagql.ObservedReads) bool { return reads.Source == input.source })
 		reads := collected[j]
