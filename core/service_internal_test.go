@@ -6,6 +6,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/dagger/dagger/dagql"
 	"github.com/dagger/dagger/engine/engineutil"
 	"github.com/dagger/dagger/internal/buildkit/executor"
 	bkgw "github.com/dagger/dagger/internal/buildkit/frontend/gateway/client"
@@ -78,90 +79,62 @@ func TestConvertResizeChannel(t *testing.T) {
 	}
 }
 
-func TestRecordBoundServiceFQDNs(t *testing.T) {
+func TestRecordServiceAliases(t *testing.T) {
 	t.Parallel()
 
-	const daggerFQDN = "svc-host.abc123.def456.dagger.local"
+	const primary = "db.a.session.dagger.local"
+	const replica = "db.b.session.dagger.local"
+	binding := func(name, alias string, svc *Service) ServiceBinding {
+		t.Helper()
+		b := ServiceBinding{Hostname: name, Aliases: AliasSet{alias}}
+		result, err := dagql.NewResultForCall(svc, moduleObjectTestSyntheticCall(alias, svc))
+		require.NoError(t, err)
+		b.Service.Result = result
+		return b
+	}
 
-	t.Run("records the name the running service registered under", func(t *testing.T) {
-		t.Parallel()
-
-		execMD := &engineutil.ExecutionMetadata{}
-		recordBoundServiceFQDNs(execMD,
-			ServiceBindings{{Hostname: "svc-host", Aliases: AliasSet{"svc-host"}}},
-			[]*RunningService{{Host: daggerFQDN}},
-		)
-		require.Equal(t, map[string]string{"svc-host": daggerFQDN}, execMD.HostAliasFQDNs)
+	t.Run("separate bindings with the same short name", func(t *testing.T) {
+		md := &engineutil.ExecutionMetadata{}
+		err := recordServiceAliases(t.Context(), md, ServiceBindings{
+			binding("db", "primary", &Service{}),
+			binding("db", "replica", &Service{}),
+		}, []*RunningService{{Host: primary}, {Host: replica}})
+		require.NoError(t, err)
+		require.Equal(t, map[string][]string{primary: {"primary"}, replica: {"replica"}}, md.ServiceAliases)
 	})
 
-	t.Run("keeps a composite endpoint in the module that started its backend", func(t *testing.T) {
-		t.Parallel()
-		const backend = "db.other.abc123.def456.dagger.local"
-		execMD := &engineutil.ExecutionMetadata{}
-		recordBoundServiceFQDNs(execMD, ServiceBindings{{Hostname: "svc-host"}}, []*RunningService{{Host: daggerFQDN, endpointFQDNs: map[string]string{"db": backend}}})
-		require.Equal(t, map[string]string{"svc-host": daggerFQDN, "db": backend}, execMD.HostAliasFQDNs)
+	t.Run("IP endpoints with the same short name", func(t *testing.T) {
+		web := NewServiceEndpoint(&Socket{Kind: SocketKindServiceTCP, Port: 80})
+		web.ForwardLevel = ForwardLevelIP
+		pair := &Service{Composite: true, Endpoints: []NamedEndpoint{
+			{Name: "primary", Endpoint: web},
+			{Name: "replica", Endpoint: web},
+		}}
+		md := &engineutil.ExecutionMetadata{}
+		err := recordServiceAliases(t.Context(), md, ServiceBindings{binding("svc", "pair", pair)},
+			[]*RunningService{{Host: "svc.session.dagger.local", endpointFQDNs: map[string]string{
+				"primary": primary, "replica": replica,
+			}}})
+		require.NoError(t, err)
+		require.Equal(t, map[string][]string{primary: {"primary.pair"}, replica: {"replica.pair"}}, md.ServiceAliases)
 	})
 
-	t.Run("skips hosts outside the engine's DNS domain", func(t *testing.T) {
-		t.Parallel()
-
-		// A tunnel service reports a host-side dial address, which would be
-		// meaningless written into the container's hosts file.
-		execMD := &engineutil.ExecutionMetadata{}
-		recordBoundServiceFQDNs(execMD,
-			ServiceBindings{{Hostname: "tunnel-host"}},
-			[]*RunningService{{Host: "127.0.0.1"}},
-		)
-		require.Nil(t, execMD.HostAliasFQDNs)
+	t.Run("tunnels use their advertised name", func(t *testing.T) {
+		md := &engineutil.ExecutionMetadata{}
+		err := recordServiceAliases(t.Context(), md, ServiceBindings{binding("tunnel", "app", &Service{})},
+			[]*RunningService{{Host: "127.0.0.1"}})
+		require.NoError(t, err)
+		require.Equal(t, map[string][]string{"tunnel": {"app"}}, md.ServiceAliases)
 	})
 
-	t.Run("skips a host already equal to the bound hostname", func(t *testing.T) {
-		t.Parallel()
-
-		execMD := &engineutil.ExecutionMetadata{}
-		recordBoundServiceFQDNs(execMD,
-			ServiceBindings{{Hostname: daggerFQDN}},
-			[]*RunningService{{Host: daggerFQDN}},
-		)
-		require.Nil(t, execMD.HostAliasFQDNs)
-	})
-
-	t.Run("skips unstarted and missing entries", func(t *testing.T) {
-		t.Parallel()
-
-		execMD := &engineutil.ExecutionMetadata{}
-		recordBoundServiceFQDNs(execMD,
-			ServiceBindings{
-				{Hostname: "nil-svc"},
-				{Hostname: "empty-host"},
-				{Hostname: "past-the-end"},
-			},
-			[]*RunningService{nil, {Host: ""}},
-		)
-		require.Nil(t, execMD.HostAliasFQDNs)
-	})
-
-	t.Run("does not write through a map shared with a shallow clone", func(t *testing.T) {
-		t.Parallel()
-
-		shared := map[string]string{"pre-existing": "other.dagger.local"}
-		execMD := &engineutil.ExecutionMetadata{HostAliasFQDNs: shared}
-		recordBoundServiceFQDNs(execMD,
-			ServiceBindings{{Hostname: "svc-host"}},
-			[]*RunningService{{Host: daggerFQDN}},
-		)
-		require.Equal(t, map[string]string{"svc-host": daggerFQDN}, execMD.HostAliasFQDNs)
-		require.Equal(t, map[string]string{"pre-existing": "other.dagger.local"}, shared)
-	})
-
-	t.Run("tolerates absent metadata", func(t *testing.T) {
-		t.Parallel()
-
-		require.NotPanics(t, func() {
-			recordBoundServiceFQDNs(nil,
-				ServiceBindings{{Hostname: "svc-host"}},
-				[]*RunningService{{Host: daggerFQDN}},
-			)
-		})
+	t.Run("does not mutate shared metadata or include missing services", func(t *testing.T) {
+		shared := map[string][]string{"other": {"other-alias"}}
+		md := &engineutil.ExecutionMetadata{ServiceAliases: shared}
+		b := binding(primary, "db", &Service{})
+		err := recordServiceAliases(t.Context(), md, ServiceBindings{b, b, b}, []*RunningService{{Host: primary}, nil})
+		require.NoError(t, err)
+		require.Equal(t, map[string][]string{primary: {"db"}}, md.ServiceAliases)
+		require.Equal(t, map[string][]string{"other": {"other-alias"}}, shared)
+		require.NoError(t, recordServiceAliases(t.Context(), nil, ServiceBindings{b}, nil))
 	})
 }

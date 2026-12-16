@@ -53,3 +53,36 @@ func (m *Consumer) get(ctx context.Context, hostname string, svc *dagger.Service
 	}
 	return nil
 }
+
+// The producer has already started its server in its own DNS domain.
+// Start a different server with the same short name in this module.
+func (m *Consumer) SameHostname(ctx context.Context, composite bool) (string, error) {
+	reg := dag.Producer().Serve()
+	name, err := reg.Hostname(ctx)
+	if err != nil {
+		return "", err
+	}
+	remote := reg.Svc()
+	local := dag.Container().From("busybox:1.37.0").
+		WithNewFile("/www/index.html", "local").
+		WithExposedPort(80).
+		AsService(dagger.ContainerAsServiceOpts{Args: []string{"httpd", "-f", "-h", "/www"}}).
+		WithHostname(name)
+
+	client := dag.Container().From("busybox:1.37.0")
+	if composite {
+		pair := dag.Service().
+			WithEndpoint("remote", remote.EndpointByPort(80).WithForwardLevel(dagger.ForwardLevelIp)).
+			WithEndpoint("local", local.EndpointByPort(80).WithForwardLevel(dagger.ForwardLevelIp))
+		client = client.WithServiceBinding("pair", pair)
+	} else {
+		client = client.WithServiceBinding("remote", remote).WithServiceBinding("local", local)
+	}
+	suffix := ""
+	if composite {
+		suffix = ".pair"
+	}
+	return client.
+		WithExec([]string{"sh", "-ec", `wget -qO- "http://remote$1"; echo; wget -qO- "http://local$1"`, "sh", suffix}).
+		Stdout(ctx)
+}
