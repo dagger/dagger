@@ -3605,7 +3605,6 @@ class Container(Type):
         args: list[str] | None = None,
         use_entrypoint: bool | None = False,
         disable_dagger_in_dagger: bool | None = False,
-        experimental_privileged_nesting: bool | None = False,
         dagger_in_dagger_new_session: bool | None = False,
         insecure_root_capabilities: bool | None = False,
         expand: bool | None = False,
@@ -3631,9 +3630,6 @@ class Container(Type):
         disable_dagger_in_dagger:
             Disable Dagger API access for the executed command. By default,
             commands can connect to the current Dagger engine.
-        experimental_privileged_nesting:
-            .. deprecated:: Commands can access Dagger by default. Use
-            "disableDaggerInDagger" to opt out.
         dagger_in_dagger_new_session:
             Connect Dagger clients started by the command to the current
             engine as new sessions, instead of as clients of the current
@@ -3660,9 +3656,6 @@ class Container(Type):
             Arg("args", [] if args is None else args, []),
             Arg("useEntrypoint", use_entrypoint, False),
             Arg("disableDaggerInDagger", disable_dagger_in_dagger, False),
-            Arg(
-                "experimentalPrivilegedNesting", experimental_privileged_nesting, False
-            ),
             Arg("daggerInDaggerNewSession", dagger_in_dagger_new_session, False),
             Arg("insecureRootCapabilities", insecure_root_capabilities, False),
             Arg("expand", expand, False),

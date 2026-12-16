@@ -450,6 +450,10 @@ func (p policyDeniedSockets) CheckAgent(ctx context.Context, req *sshforward.Che
 	return nil, p.policy.deny("host socket %s is not allowed", req.ID)
 }
 
+func (p policyDeniedSockets) Dial(stream sshforward.SSH_DialServer) error {
+	return p.ForwardAgent(stream)
+}
+
 func (p policyDeniedSockets) ForwardAgent(stream sshforward.SSH_ForwardAgentServer) error {
 	socket := "connection"
 	if md, ok := metadata.FromIncomingContext(stream.Context()); ok {

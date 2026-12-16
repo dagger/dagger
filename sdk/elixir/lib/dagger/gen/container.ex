@@ -66,7 +66,6 @@ defmodule Dagger.Container do
           {:args, [String.t()]},
           {:use_entrypoint, boolean() | nil},
           {:disable_dagger_in_dagger, boolean() | nil},
-          {:experimental_privileged_nesting, boolean() | nil},
           {:dagger_in_dagger_new_session, boolean() | nil},
           {:insecure_root_capabilities, boolean() | nil},
           {:expand, boolean() | nil},
@@ -79,10 +78,6 @@ defmodule Dagger.Container do
       |> QB.maybe_put_arg("args", optional_args[:args])
       |> QB.maybe_put_arg("useEntrypoint", optional_args[:use_entrypoint])
       |> QB.maybe_put_arg("disableDaggerInDagger", optional_args[:disable_dagger_in_dagger])
-      |> QB.maybe_put_arg(
-        "experimentalPrivilegedNesting",
-        optional_args[:experimental_privileged_nesting]
-      )
       |> QB.maybe_put_arg(
         "daggerInDaggerNewSession",
         optional_args[:dagger_in_dagger_new_session]
