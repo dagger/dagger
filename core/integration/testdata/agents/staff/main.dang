@@ -34,6 +34,6 @@ type Peers {
     llm.withWorkspace(ws).compose(expertise: llm.expertise.{{ id, artifact.{{ uri }} }}.map { e =>
       let found = ws.artifacts.filterUri(uri: e.artifact.uri).asExpertise.{{ id }}.map { f => f.id }
       node(id: found[0] ?? e.id).{{ ... on Expertise! }}
-    })
+    }).withModel("__RELOADED_WORKER_MODEL__")
   }
 }

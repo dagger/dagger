@@ -73,6 +73,28 @@ func TestReevaluateDirectiveGatedByView(t *testing.T) {
 	}
 }
 
+func TestLLMSystemPromptViews(t *testing.T) {
+	const released = "v1.0.0-beta.32"
+	ctx, srv := newNestingTestServer(t, released)
+	fields := srv.SchemaForView(released).Types["LLM"].Fields
+	require.NotNil(t, fields.ForName("withoutDefaultSystemPrompt"))
+	require.Equal(t, "Clear the user-added system prompts, keeping only the default system prompt.", fields.ForName("withoutSystemPrompts").Description)
+
+	// The legacy toggle must leave explicit prompts intact.
+	var llm dagql.ObjectResult[*core.LLM]
+	require.NoError(t, srv.Select(ctx, srv.Root(), &llm,
+		dagql.Selector{Field: "llm", View: released, Args: []dagql.NamedInput{{Name: "model", Value: dagql.Opt(dagql.NewString("test"))}}},
+		dagql.Selector{Field: "withSystemPrompt", View: released, Args: []dagql.NamedInput{{Name: "prompt", Value: dagql.NewString("explicit")}}},
+		dagql.Selector{Field: "withoutDefaultSystemPrompt", View: released},
+	))
+	require.Len(t, llm.Self().Messages, 1)
+	require.Equal(t, "explicit", llm.Self().Messages[0].TextContent())
+
+	fields = srv.SchemaForView("v1.0.0-beta.33").Types["LLM"].Fields
+	require.Nil(t, fields.ForName("withoutDefaultSystemPrompt"))
+	require.Equal(t, "Clear all system prompts.", fields.ForName("withoutSystemPrompts").Description)
+}
+
 func TestSearchArgumentDocsViews(t *testing.T) {
 	for _, view := range []call.View{"v1.0.0-beta.32", "v1.0.0-beta.33"} {
 		_, srv := newNestingTestServer(t, view)

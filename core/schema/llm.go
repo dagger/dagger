@@ -70,6 +70,7 @@ func (s llmSchema) Install(srv *dagql.Server) {
 			dagql.Arg("name").Doc("The name of the MCP server"),
 			dagql.Arg("service").Doc("The MCP service to run and communicate with over stdio"),
 		)
+	const removeDefaultPromptVersion = "v1.0.0-beta.33"
 	identifyWorkspaceResults(dagql.Fields[*core.LLM]{
 		dagql.Func("__withOwnerAgent", func(_ context.Context, llm *core.LLM, args struct{ Handle string }) (*core.LLM, error) {
 			return llm.WithOwnerAgent(args.Handle), nil
@@ -143,7 +144,11 @@ func (s llmSchema) Install(srv *dagql.Server) {
 		dagql.Func("withoutMessageHistory", s.withoutMessageHistory).
 			Doc("Clear the message history, keeping only the system prompts."),
 		dagql.Func("withoutSystemPrompts", s.withoutSystemPrompts).
+			View(BeforeVersion(removeDefaultPromptVersion)).
 			Doc("Clear the user-added system prompts, keeping only the default system prompt."),
+		dagql.Func("withoutSystemPrompts", s.withoutSystemPrompts).
+			View(AfterVersion(removeDefaultPromptVersion)).
+			Doc("Clear all system prompts."),
 		dagql.Func("lastReply", s.lastReply).
 			Doc("The text of the model's most recent reply."),
 		dagql.Func("withWorkspace", s.withWorkspace).
@@ -271,7 +276,10 @@ func (s llmSchema) Install(srv *dagql.Server) {
 				dagql.Arg("except").Doc("Method names to exclude from the toolset (e.g. constructors, entrypoints)."),
 				dagql.Arg("version").Doc("Version of this binding's state contract. Recomposition preserves compatible state when the version is unchanged and resets to the newly bound object's defaults when it differs. Change this when the state layout changes incompatibly. Same-type tool returns retain the version. Module identity and ownership checks still apply."),
 			),
-		dagql.Func("withoutDefaultSystemPrompt", s.withoutDefaultSystemPrompt).
+		// The default prompt was empty, so the legacy toggle is a no-op.
+		dagql.Func("withoutDefaultSystemPrompt", func(_ context.Context, llm *core.LLM, _ struct{}) (*core.LLM, error) {
+			return llm.Clone(), nil
+		}).View(BeforeVersion(removeDefaultPromptVersion)).
 			Doc("Disable the default system prompt"),
 		casedField(withMCPServerField),
 		legacyField(withMCPServerField, "withMCPServer"),
@@ -738,10 +746,6 @@ func (s *llmSchema) withTools(ctx context.Context, llm *core.LLM, args struct {
 		return nil, fmt.Errorf("bind object to its defining type: %w", err)
 	}
 	return llm.WithToolsOwner(obj, definingServer.Schema(), args.Except, owner, args.Version), nil
-}
-
-func (s *llmSchema) withoutDefaultSystemPrompt(ctx context.Context, llm *core.LLM, args struct{}) (*core.LLM, error) {
-	return llm.WithoutDefaultSystemPrompt(), nil
 }
 
 func (s *llmSchema) withMCPServer(ctx context.Context, llm *core.LLM, args struct {

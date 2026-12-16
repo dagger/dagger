@@ -274,16 +274,10 @@ func (llm *LLM) MCP(ctx context.Context, dag *dagql.Server, self dagql.ObjectRes
 		return fmt.Errorf("open pipe error: %w", err)
 	}
 
-	instructions, err := llm.mcp.DefaultSystemPrompt(ctx)
-	if err != nil {
-		return err
-	}
-
 	standalone := llm.mcp.Standalone()
 	standalone.scopeBase = scopeBase
 	s := mcpServer{
-		mcpserver.NewMCPServer("Dagger", "0.0.1",
-			mcpserver.WithInstructions(instructions)),
+		mcpserver.NewMCPServer("Dagger", "0.0.1"),
 		dag,
 		standalone,
 		rwc,
