@@ -20,8 +20,6 @@ import (
 // SDK and module listeners already have a reverse gRPC connection. Only
 // ordinary endpoints (for example a container port) need a new gRPC client.
 func (p *AuthProviderSocket) lookup(ctx context.Context, call func(context.Context, grpc.ClientConnInterface) error) error {
-	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
-	defer cancel()
 	ctx = metadata.NewOutgoingContext(ctx, nil)
 	socket := p.Socket.Self()
 	if socket.Kind == SocketKindModule {
@@ -32,6 +30,9 @@ func (p *AuthProviderSocket) lookup(ctx context.Context, call func(context.Conte
 		defer release()
 		socket = native
 	}
+	// The caller bounds module startup. Give the credential RPC its own deadline.
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
 	if socket.Kind == SocketKindNative {
 		bound, err := ResolveSessionSocket(ctx, socket)
 		if err != nil {

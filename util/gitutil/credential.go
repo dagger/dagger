@@ -46,7 +46,9 @@ func WithCredentialProvider(ctx context.Context, lookup CredentialLookup) (Optio
 			}
 			go func() {
 				defer conn.Close()
-				conn.SetDeadline(time.Now().Add(time.Minute))
+				if err := conn.SetReadDeadline(time.Now().Add(time.Minute)); err != nil {
+					return
+				}
 				var remote string
 				if json.NewDecoder(io.LimitReader(conn, 65536)).Decode(&remote) != nil {
 					return
@@ -57,6 +59,9 @@ func WithCredentialProvider(ctx context.Context, lookup CredentialLookup) (Optio
 				}
 				if user == "" {
 					user = "x-access-token"
+				}
+				if err := conn.SetWriteDeadline(time.Now().Add(time.Minute)); err != nil {
+					return
 				}
 				_ = json.NewEncoder(conn).Encode(credentialReply{user, password})
 			}()
