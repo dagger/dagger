@@ -90,8 +90,8 @@ func (s *serviceSchema) Install(srv *dagql.Server) {
 			Args(
 				dagql.Arg("ports").Doc(`List of frontend/backend port mappings to forward.`,
 					`Frontend is the port accepting traffic on the host, backend is the service port.`),
-				dagql.Arg("allInterfaces").View(serviceEndpointsView).Doc(`Listen on all host interfaces (0.0.0.0). Other machines can then connect to the forwarded ports.`),
 				dagql.Arg("random").Doc(`Bind each tunnel port to a random port on the host.`),
+				dagql.Arg("allInterfaces").View(serviceEndpointsView).Doc(`Listen on all host interfaces (0.0.0.0). Other machines can then connect to the forwarded ports.`),
 			),
 
 		dagql.NodeFunc("up", s.containerUp).
@@ -100,7 +100,6 @@ func (s *serviceSchema) Install(srv *dagql.Server) {
 			Doc(`Starts a Service and creates a tunnel that forwards traffic from the caller's network to that service.`,
 				`Be sure to set any exposed ports before calling this api.`).
 			Args(
-				dagql.Arg("allInterfaces").View(serviceEndpointsView).Doc(`Listen on all host interfaces (0.0.0.0). Other machines can then connect to the forwarded ports.`),
 				dagql.Arg("random").Doc(`Bind each tunnel port to a random port on the host.`),
 				dagql.Arg("ports").Doc(`List of frontend/backend port mappings to forward.`,
 					`Frontend is the port accepting traffic on the host, backend is the service port.`),
@@ -127,6 +126,7 @@ func (s *serviceSchema) Install(srv *dagql.Server) {
 					`This should only be used if the user requires that their exec process be the
 					pid 1 process in the container. Otherwise it may result in unexpected behavior.`,
 				),
+				dagql.Arg("allInterfaces").View(serviceEndpointsView).Doc(`Listen on all host interfaces (0.0.0.0). Other machines can then connect to the forwarded ports.`),
 			),
 	}.Install(srv)
 
@@ -170,8 +170,8 @@ func (s *serviceSchema) Install(srv *dagql.Server) {
 			Args(
 				dagql.Arg("ports").Doc(`List of frontend/backend port mappings to forward.`,
 					`Frontend is the port accepting traffic on the host, backend is the service port.`),
-				dagql.Arg("allInterfaces").View(serviceEndpointsView).Doc(`Listen on all host interfaces (0.0.0.0). Other machines can then connect to the forwarded ports.`),
 				dagql.Arg("random").Doc(`Bind each tunnel port to a random port on the host.`),
+				dagql.Arg("allInterfaces").View(serviceEndpointsView).Doc(`Listen on all host interfaces (0.0.0.0). Other machines can then connect to the forwarded ports.`),
 			),
 
 		dagql.NodeFunc("stop", s.stop).

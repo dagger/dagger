@@ -6454,9 +6454,6 @@ impl Container {
     /// * `opt` - optional argument, see inner type for documentation, use <func>_opts to use
     pub async fn up_opts<'a>(&self, opts: ContainerUpOpts<'a>) -> Result<Void, DaggerError> {
         let mut query = self.selection.select("up");
-        if let Some(all_interfaces) = opts.all_interfaces {
-            query = query.arg("allInterfaces", all_interfaces);
-        }
         if let Some(random) = opts.random {
             query = query.arg("random", random);
         }
@@ -6489,6 +6486,9 @@ impl Container {
         }
         if let Some(no_init) = opts.no_init {
             query = query.arg("noInit", no_init);
+        }
+        if let Some(all_interfaces) = opts.all_interfaces {
+            query = query.arg("allInterfaces", all_interfaces);
         }
         query.execute(self.graphql_client.clone()).await
     }
@@ -18414,11 +18414,11 @@ impl Service {
         if let Some(ports) = opts.ports {
             query = query.arg("ports", ports);
         }
-        if let Some(all_interfaces) = opts.all_interfaces {
-            query = query.arg("allInterfaces", all_interfaces);
-        }
         if let Some(random) = opts.random {
             query = query.arg("random", random);
+        }
+        if let Some(all_interfaces) = opts.all_interfaces {
+            query = query.arg("allInterfaces", all_interfaces);
         }
         query.execute(self.graphql_client.clone()).await
     }

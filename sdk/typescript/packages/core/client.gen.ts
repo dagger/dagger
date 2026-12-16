@@ -1061,11 +1061,6 @@ export type ContainerTerminalOpts = {
 
 export type ContainerUpOpts = {
   /**
-   * Listen on all host interfaces (0.0.0.0). Other machines can then connect to the forwarded ports.
-   */
-  allInterfaces?: boolean
-
-  /**
    * Bind each tunnel port to a random port on the host.
    */
   random?: boolean
@@ -1124,6 +1119,11 @@ export type ContainerUpOpts = {
    * This should only be used if the user requires that their exec process be the pid 1 process in the container. Otherwise it may result in unexpected behavior.
    */
   noInit?: boolean
+
+  /**
+   * Listen on all host interfaces (0.0.0.0). Other machines can then connect to the forwarded ports.
+   */
+  allInterfaces?: boolean
 }
 
 export type ContainerWithDefaultTerminalCmdOpts = {
@@ -4036,14 +4036,14 @@ export type ServiceUpOpts = {
   ports?: PortForward[]
 
   /**
-   * Listen on all host interfaces (0.0.0.0). Other machines can then connect to the forwarded ports.
-   */
-  allInterfaces?: boolean
-
-  /**
    * Bind each tunnel port to a random port on the host.
    */
   random?: boolean
+
+  /**
+   * Listen on all host interfaces (0.0.0.0). Other machines can then connect to the forwarded ports.
+   */
+  allInterfaces?: boolean
 }
 
 export type TypeDefWithEnumOpts = {
@@ -8314,7 +8314,6 @@ export class Container extends BaseClient {
    * Starts a Service and creates a tunnel that forwards traffic from the caller's network to that service.
    * 
    * Be sure to set any exposed ports before calling this api.
-   * @param opts.allInterfaces Listen on all host interfaces (0.0.0.0). Other machines can then connect to the forwarded ports.
    * @param opts.random Bind each tunnel port to a random port on the host.
    * @param opts.ports List of frontend/backend port mappings to forward.
    * 
@@ -8334,6 +8333,7 @@ export class Container extends BaseClient {
    * @param opts.noInit If set, skip the automatic init process injected into containers by default.
    * 
    * This should only be used if the user requires that their exec process be the pid 1 process in the container. Otherwise it may result in unexpected behavior.
+   * @param opts.allInterfaces Listen on all host interfaces (0.0.0.0). Other machines can then connect to the forwarded ports.
    */
   up = async (
     opts?: ContainerUpOpts): Promise<void> => {
@@ -21131,8 +21131,8 @@ export class Service extends BaseClient {
    * @param opts.ports List of frontend/backend port mappings to forward.
    * 
    * Frontend is the port accepting traffic on the host, backend is the service port.
-   * @param opts.allInterfaces Listen on all host interfaces (0.0.0.0). Other machines can then connect to the forwarded ports.
    * @param opts.random Bind each tunnel port to a random port on the host.
+   * @param opts.allInterfaces Listen on all host interfaces (0.0.0.0). Other machines can then connect to the forwarded ports.
    */
   up = async (
     opts?: ServiceUpOpts): Promise<void> => {
