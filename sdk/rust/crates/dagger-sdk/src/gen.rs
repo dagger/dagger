@@ -12316,9 +12316,6 @@ pub struct HostTunnelOpts {
     /// Listen on all host interfaces (0.0.0.0). Other machines can then connect to the TCP endpoints.
     #[builder(setter(into, strip_option), default)]
     pub all_interfaces: Option<bool>,
-    /// Forward only these TCP ports. A container service can receive traffic on an undeclared port. Use tcp-<frontend> as the endpoint name for an explicit mapping.
-    #[builder(setter(into, strip_option), default)]
-    pub ports: Option<Vec<PortForward>>,
 }
 #[derive(Builder, Debug, PartialEq)]
 pub struct HostServiceOpts<'a> {
@@ -12517,9 +12514,6 @@ impl Host {
                 Box::pin(async move { service.into_id().await.unwrap().quote() })
             }),
         );
-        if let Some(ports) = opts.ports {
-            query = query.arg("ports", ports);
-        }
         if let Some(all_interfaces) = opts.all_interfaces {
             query = query.arg("allInterfaces", all_interfaces);
         }
@@ -18150,20 +18144,6 @@ impl Service {
             })
             .collect())
     }
-    /// The endpoint with this name.
-    ///
-    /// # Arguments
-    ///
-    /// * `name` - The name of the endpoint. Example: "tcp-80"
-    pub fn endpoint(&self, name: impl Into<String>) -> ServiceEndpoint {
-        let mut query = self.selection.select("endpoint");
-        query = query.arg("name", name.into());
-        ServiceEndpoint {
-            proc: self.proc.clone(),
-            selection: query,
-            graphql_client: self.graphql_client.clone(),
-        }
-    }
     /// Start the service and wait for its health checks to succeed.
     /// Services bound to a Container do not need to be manually started.
     pub async fn start(&self) -> Result<Service, DaggerError> {
@@ -18276,6 +18256,48 @@ impl Service {
     pub async fn endpoints(&self) -> Result<Vec<String>, DaggerError> {
         let query = self.selection.select("endpoints");
         query.execute(self.graphql_client.clone()).await
+    }
+    /// The endpoint with this name.
+    ///
+    /// # Arguments
+    ///
+    /// * `name` - The name of the endpoint. Example: "tcp-80"
+    pub fn endpoint_by_name(&self, name: impl Into<String>) -> ServiceEndpoint {
+        let mut query = self.selection.select("endpointByName");
+        query = query.arg("name", name.into());
+        ServiceEndpoint {
+            proc: self.proc.clone(),
+            selection: query,
+            graphql_client: self.graphql_client.clone(),
+        }
+    }
+    /// The endpoint with this TCP binding port. Fails if no endpoint or more than one endpoint matches.
+    ///
+    /// # Arguments
+    ///
+    /// * `port` - The TCP port on the service.
+    pub fn endpoint_by_port(&self, port: isize) -> ServiceEndpoint {
+        let mut query = self.selection.select("endpointByPort");
+        query = query.arg("port", port);
+        ServiceEndpoint {
+            proc: self.proc.clone(),
+            selection: query,
+            graphql_client: self.graphql_client.clone(),
+        }
+    }
+    /// The endpoint with this Unix socket binding path. Fails if no endpoint or more than one endpoint matches.
+    ///
+    /// # Arguments
+    ///
+    /// * `path` - The absolute path of the Unix socket on the service.
+    pub fn endpoint_by_path(&self, path: impl Into<String>) -> ServiceEndpoint {
+        let mut query = self.selection.select("endpointByPath");
+        query = query.arg("path", path.into());
+        ServiceEndpoint {
+            proc: self.proc.clone(),
+            selection: query,
+            graphql_client: self.graphql_client.clone(),
+        }
     }
     /// Add an endpoint, or replace the endpoint with this name.
     /// The endpoint keeps its backend: services that share endpoints of one container start that container one time.

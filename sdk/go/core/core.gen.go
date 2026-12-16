@@ -13598,8 +13598,6 @@ func (r *Host) Service(ports []PortForward, opts ...HostServiceOpts) *Service {
 
 // HostTunnelOpts contains options for Host.Tunnel
 type HostTunnelOpts struct {
-	// Forward only these TCP ports. A container service can receive traffic on an undeclared port. Use tcp-<frontend> as the endpoint name for an explicit mapping.
-	Ports []PortForward
 	// Listen on all host interfaces (0.0.0.0). Other machines can then connect to the TCP endpoints.
 	AllInterfaces bool
 }
@@ -13613,10 +13611,6 @@ func (r *Host) Tunnel(service *Service, opts ...HostTunnelOpts) *HostTunnel {
 	assertNotNil("service", service)
 	q := r.query.Select("tunnel")
 	for i := len(opts) - 1; i >= 0; i-- {
-		// `ports` optional argument
-		if !querybuilder.IsZeroValue(opts[i].Ports) {
-			q = q.Arg("ports", opts[i].Ports)
-		}
 		// `allInterfaces` optional argument
 		if !querybuilder.IsZeroValue(opts[i].AllInterfaces) {
 			q = q.Arg("allInterfaces", opts[i].AllInterfaces)
@@ -20782,9 +20776,31 @@ func (r *Service) withLoadedID(q *querybuilder.Selection, id ID) *Service {
 }
 
 // The endpoint with this name.
-func (r *Service) Endpoint(name string) *ServiceEndpoint {
-	q := r.query.Select("endpoint")
+func (r *Service) EndpointByName(name string) *ServiceEndpoint {
+	q := r.query.Select("endpointByName")
 	q = q.Arg("name", name)
+
+	return &ServiceEndpoint{
+		query:     q,
+		refetchID: r.refetchID,
+	}
+}
+
+// The endpoint with this Unix socket binding path. Fails if no endpoint or more than one endpoint matches.
+func (r *Service) EndpointByPath(path string) *ServiceEndpoint {
+	q := r.query.Select("endpointByPath")
+	q = q.Arg("path", path)
+
+	return &ServiceEndpoint{
+		query:     q,
+		refetchID: r.refetchID,
+	}
+}
+
+// The endpoint with this TCP binding port. Fails if no endpoint or more than one endpoint matches.
+func (r *Service) EndpointByPort(port int) *ServiceEndpoint {
+	q := r.query.Select("endpointByPort")
+	q = q.Arg("port", port)
 
 	return &ServiceEndpoint{
 		query:     q,

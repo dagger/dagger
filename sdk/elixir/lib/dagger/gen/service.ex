@@ -18,10 +18,38 @@ defmodule Dagger.Service do
   @doc """
   The endpoint with this name.
   """
-  @spec endpoint(t(), String.t()) :: Dagger.ServiceEndpoint.t()
-  def endpoint(%__MODULE__{} = service, name) do
+  @spec endpoint_by_name(t(), String.t()) :: Dagger.ServiceEndpoint.t()
+  def endpoint_by_name(%__MODULE__{} = service, name) do
     query_builder =
-      service.query_builder |> QB.select("endpoint") |> QB.put_arg("name", name)
+      service.query_builder |> QB.select("endpointByName") |> QB.put_arg("name", name)
+
+    %Dagger.ServiceEndpoint{
+      query_builder: query_builder,
+      client: service.client
+    }
+  end
+
+  @doc """
+  The endpoint with this Unix socket binding path. Fails if no endpoint or more than one endpoint matches.
+  """
+  @spec endpoint_by_path(t(), String.t()) :: Dagger.ServiceEndpoint.t()
+  def endpoint_by_path(%__MODULE__{} = service, path) do
+    query_builder =
+      service.query_builder |> QB.select("endpointByPath") |> QB.put_arg("path", path)
+
+    %Dagger.ServiceEndpoint{
+      query_builder: query_builder,
+      client: service.client
+    }
+  end
+
+  @doc """
+  The endpoint with this TCP binding port. Fails if no endpoint or more than one endpoint matches.
+  """
+  @spec endpoint_by_port(t(), integer()) :: Dagger.ServiceEndpoint.t()
+  def endpoint_by_port(%__MODULE__{} = service, port) do
+    query_builder =
+      service.query_builder |> QB.select("endpointByPort") |> QB.put_arg("port", port)
 
     %Dagger.ServiceEndpoint{
       query_builder: query_builder,

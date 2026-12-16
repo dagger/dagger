@@ -12321,7 +12321,6 @@ class Host(Type):
         self,
         service: "Service",
         *,
-        ports: list[PortForward] | None = None,
         all_interfaces: bool | None = False,
     ) -> "HostTunnel":
         """Make the TCP endpoints of a service available on the host, at their
@@ -12337,17 +12336,12 @@ class Host(Type):
         ----------
         service:
             The service.
-        ports:
-            Forward only these TCP ports. A container service can receive
-            traffic on an undeclared port. Use tcp-<frontend> as the endpoint
-            name for an explicit mapping.
         all_interfaces:
             Listen on all host interfaces (0.0.0.0). Other machines can then
             connect to the TCP endpoints.
         """
         _args = [
             Arg("service", service),
-            Arg("ports", [] if ports is None else ports, []),
             Arg("allInterfaces", all_interfaces, False),
         ]
         _ctx = self._select("tunnel", _args)
@@ -18338,7 +18332,7 @@ class Service(Type):
     when a client needs one of its endpoints, and stops when no client
     needs it."""
 
-    def endpoint(self, name: str) -> "ServiceEndpoint":
+    def endpoint_by_name(self, name: str) -> "ServiceEndpoint":
         """The endpoint with this name.
 
         Parameters
@@ -18349,7 +18343,37 @@ class Service(Type):
         _args = [
             Arg("name", name),
         ]
-        _ctx = self._select("endpoint", _args)
+        _ctx = self._select("endpointByName", _args)
+        return ServiceEndpoint(_ctx)
+
+    def endpoint_by_path(self, path: str) -> "ServiceEndpoint":
+        """The endpoint with this Unix socket binding path. Fails if no endpoint
+        or more than one endpoint matches.
+
+        Parameters
+        ----------
+        path:
+            The absolute path of the Unix socket on the service.
+        """
+        _args = [
+            Arg("path", path),
+        ]
+        _ctx = self._select("endpointByPath", _args)
+        return ServiceEndpoint(_ctx)
+
+    def endpoint_by_port(self, port: int) -> "ServiceEndpoint":
+        """The endpoint with this TCP binding port. Fails if no endpoint or more
+        than one endpoint matches.
+
+        Parameters
+        ----------
+        port:
+            The TCP port on the service.
+        """
+        _args = [
+            Arg("port", port),
+        ]
+        _ctx = self._select("endpointByPort", _args)
         return ServiceEndpoint(_ctx)
 
     async def endpoints(self) -> list[str]:

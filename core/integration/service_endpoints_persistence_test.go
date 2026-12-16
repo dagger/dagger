@@ -57,7 +57,7 @@ func (CachePersistenceSuite) TestServiceEndpointsSurviveRestart(ctx context.Cont
 			WithTCPPort(7000).
 			WithAppProtocol("count")
 		return web.
-			WithEndpoint("http", web.Endpoint("tcp-8080").WithAppProtocol("http")).
+			WithEndpoint("http", web.EndpointByName("tcp-8080").WithAppProtocol("http")).
 			WithoutEndpoint("tcp-8080").
 			WithEndpoint("count", count)
 	}
@@ -88,7 +88,7 @@ func (CachePersistenceSuite) TestServiceEndpointsSurviveRestart(ctx context.Cont
 		t.Helper()
 		q := core.NewQuery(engineClient)
 		svc := composite(q)
-		svc = svc.WithEndpoint("http", svc.Endpoint("http").WithTCPPort(0))
+		svc = svc.WithEndpoint("http", svc.EndpointByName("http").WithTCPPort(0))
 		svc = svc.WithoutEndpoint("count")
 		tunnel, err := q.Host().Tunnel(svc).Start(ctx)
 		require.NoError(t, err)
@@ -128,7 +128,7 @@ func (CachePersistenceSuite) TestServiceEndpointsSurviveRestart(ctx context.Cont
 		t.Helper()
 		q := core.NewQuery(engineClient)
 		hostSvc := q.Host().Service([]core.PortForward{{Backend: hostPort, Frontend: 9000}})
-		svc := composite(q).WithEndpoint("host", hostSvc.Endpoint("tcp-9000"))
+		svc := composite(q).WithEndpoint("host", hostSvc.EndpointByName("tcp-9000"))
 		out, err := q.Container().From(alpineImage).
 			WithServiceBinding("app", svc).
 			WithEnvVariable("BUST", rand.Text()).
@@ -157,7 +157,7 @@ func (CachePersistenceSuite) TestServiceEndpointsSurviveRestart(ctx context.Cont
 	names, err := composite(core.NewQuery(clientB)).Endpoints(ctx)
 	require.NoError(t, err)
 	require.Equal(t, []string{"count", "http"}, names)
-	proto, err := composite(core.NewQuery(clientB)).Endpoint("count").AppProtocol(ctx)
+	proto, err := composite(core.NewQuery(clientB)).EndpointByName("count").AppProtocol(ctx)
 	require.NoError(t, err)
 	require.Equal(t, "count", proto)
 }

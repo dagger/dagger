@@ -184,15 +184,20 @@ wait $PID 2>/dev/null
 		})
 	}
 
-	t.Run("a taken mapped port fails", func(ctx context.Context, t *testctx.T) {
-		out, err := modGen.
-			WithNewFile("dagger.toml", `[modules.endpoints-start]
+	mapped := modGen.WithNewFile("dagger.toml", `[modules.endpoints-start]
 source = "endpoints-start"
 
 [ports.3000]
 backendService = "endpoints-start/app"
 backendPort = 8080
-`).
+`)
+	t.Run("backendPort selects a named TCP endpoint", func(ctx context.Context, t *testctx.T) {
+		out, err := mapped.With(daggerUpVerify("", "http://127.0.0.1:3000", "endpoint-web", "OK: named endpoint", 120)).CombinedOutput(ctx)
+		require.NoError(t, err)
+		require.Contains(t, out, "OK: named endpoint", out)
+	})
+	t.Run("a taken mapped port fails", func(ctx context.Context, t *testctx.T) {
+		out, err := mapped.
 			WithExec([]string{"sh", "-c", `
 nc -l -p 3000 >/dev/null 2>&1 &
 NC=$!
