@@ -898,6 +898,15 @@ func walkArtifactNodes(ctx context.Context, node *ModTreeNode, visit func(*ModTr
 	node = projectArtifactNode(node)
 	obj = node.ObjectType()
 	visit(node)
+	// A collection of core objects, such as Files, contributes its items and
+	// nothing under them. A module's type definition can spell out functions of
+	// a core object (the SDKs emit the name only), but they are not the core
+	// object's, so that the matrices that start with a core type can come from
+	// the engine's own trees (WorkspaceSDK.generate) and from a module's items
+	// alike, whichever module that is.
+	if node.CollectionDimension != nil && obj.SourceModuleName == "" {
+		return nil
+	}
 	if visiting[obj.Name] {
 		if node.CollectionDimension != nil {
 			return validateArtifactCollectionRoute(node, obj.Name)
