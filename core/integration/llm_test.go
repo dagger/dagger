@@ -788,7 +788,7 @@ ThreadingHTTPServer(("", 8080), Handler).serve_forever()
 	t.Run("noninteractive prompt fail", func(ctx context.Context, t *testctx.T) {
 		args := []string{modelFlag, "prompt", "--string-arg", "greet me", "--cache-buster", rand.Text()}
 		_, err := live.With(daggerCallAt(directModuleRef, args...)).Stdout(ctx)
-		requireErrOut(t, err, "failed to prompt user for LLM API access from "+directModuleSymbolic)
+		requireErrOut(t, err, "module "+directModuleSymbolic+" requires approval to access the LLM")
 	})
 
 	t.Run("environment variable", func(ctx context.Context, t *testctx.T) {
