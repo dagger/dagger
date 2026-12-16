@@ -95,7 +95,9 @@ func (r *Router) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	if _, err := fmt.Fprintf(rw, "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: %s\r\n%s: %s\r\n\r\n", streams.ServerProtocol, streams.ServerIDMetaKey, id); err != nil || rw.Flush() != nil {
 		return
 	}
-	if ack, err := rw.ReadByte(); err != nil || ack != 0 {
+	// Reading through rw could also consume the first HTTP/2 frame.
+	var ack [1]byte
+	if _, err := io.ReadFull(conn, ack[:]); err != nil || ack[0] != 0 {
 		return
 	}
 	cc.Connect()

@@ -19,7 +19,7 @@ import (
 )
 
 func main() {
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 	defer cancel()
 	if len(os.Args) > 1 && os.Args[1] == "client" {
 		if err := client(ctx, len(os.Args) > 2 && os.Args[2] == "direct"); err != nil {

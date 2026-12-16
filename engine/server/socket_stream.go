@@ -121,8 +121,12 @@ func (s *socketServer) Connect(stream streams.Socket_ConnectServer) (rerr error)
 	return serveSocketConn(stream, conn)
 }
 
-func serveSocketConn(stream streams.Socket_ConnectServer, conn core.SocketConn) error {
-	defer conn.Close()
+func serveSocketConn(stream streams.Socket_ConnectServer, conn core.SocketConn) (rerr error) {
+	defer func() {
+		if err := conn.Close(); rerr == nil {
+			rerr = err
+		}
+	}()
 	ctx := stream.Context()
 	stop := context.AfterFunc(ctx, func() { conn.Close() })
 	defer stop()

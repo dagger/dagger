@@ -104,6 +104,7 @@ func runServices(ctx context.Context, dag *dagger.Client, services *core.Artifac
 	// port that a later service needs. Several host ports can map to one
 	// backend port, so keep the host port as the key.
 	tunnels := make([]*core.Service, len(results))
+	forwards := make([][]core.PortForward, len(results))
 	endpoints := make([][]startEndpoint, len(results))
 	claimed := map[int]string{}
 	mappings := make([]map[int]int, len(results))
@@ -143,7 +144,8 @@ func runServices(ctx context.Context, dag *dagger.Client, services *core.Artifac
 			return err
 		}
 		if len(mappings[i]) > 0 {
-			tunnels[i], endpoints[i], err = mappedStartService(query, service, eps, mappings[i])
+			tunnels[i] = service
+			forwards[i], endpoints[i], err = mappedStartService(eps, mappings[i])
 			if err != nil {
 				return fmt.Errorf("%s: %w", result.Artifact.URI, err)
 			}
@@ -159,7 +161,7 @@ func runServices(ctx context.Context, dag *dagger.Client, services *core.Artifac
 		jobs.Go(func() (err error) {
 			serviceCtx, span := Tracer().Start(runCtx, result.Artifact.URI, trace.WithAttributes(attribute.String(telemetryattrs.ServiceNameAttr, result.Artifact.URI), attribute.Bool(telemetry.UIRollUpLogsAttr, true)))
 			defer telemetry.EndWithCause(span, &err)
-			tunnel, err := core.NewQuery(dag).Host().Tunnel(tunnels[i], core.HostTunnelOpts{AllInterfaces: startAllInterfaces}).Start(serviceCtx)
+			tunnel, err := core.NewQuery(dag).Host().Tunnel(tunnels[i], core.HostTunnelOpts{AllInterfaces: startAllInterfaces, Ports: forwards[i]}).Start(serviceCtx)
 			if err != nil {
 				return err
 			}
@@ -222,33 +224,28 @@ func automaticStartService(uri string, service *core.Service, eps []startEndpoin
 	return service, selected, nil
 }
 
-// mappedStartService exposes only the endpoints the workspace requested.
-// Give each mapping its own name so that HostTunnel.address can report
-// each listener even when they share a backend.
-func mappedStartService(query *core.Query, source *core.Service, eps []startEndpoint, mappings map[int]int) (*core.Service, []startEndpoint, error) {
-	service := query.Service()
-	selected := make([]startEndpoint, 0, len(mappings))
+// Explicit workspace mappings can target ports that the container did
+// not declare. The engine validates the backend and its forwarding policy.
+func mappedStartService(eps []startEndpoint, mappings map[int]int) ([]core.PortForward, []startEndpoint, error) {
+	var ports []core.PortForward
+	var selected []startEndpoint
 	for _, host := range slices.Sorted(maps.Keys(mappings)) {
 		backend := mappings[host]
-		idx := slices.IndexFunc(eps, func(ep startEndpoint) bool {
-			return ep.TCPPort != nil && *ep.TCPPort == backend && ep.ForwardLevel != core.ForwardLevelIp
-		})
-		if idx < 0 {
-			return nil, nil, fmt.Errorf("cannot map host port %d: no forwardable TCP endpoint on port %d", host, backend)
+		ep := startEndpoint{Name: "tcp-" + strconv.Itoa(backend), TCPPort: &backend}
+		for _, candidate := range eps {
+			if candidate.TCPPort != nil && *candidate.TCPPort == backend {
+				ep = candidate
+				break
+			}
 		}
-		ep := eps[idx]
 		if host != 0 && !hostPortFree(host) {
 			return nil, nil, fmt.Errorf("endpoint %q needs port %d, which another process uses", ep.Name, host)
 		}
-		endpoint := source.Endpoint(ep.Name)
-		if host != backend {
-			endpoint = endpoint.WithTCPPort(host)
-		}
+		ports = append(ports, core.PortForward{Frontend: host, Backend: backend, Protocol: core.NetworkProtocolTcp})
 		ep.Name = "tcp-" + strconv.Itoa(host)
-		service = service.WithEndpoint(ep.Name, endpoint)
 		selected = append(selected, ep)
 	}
-	return service, selected, nil
+	return ports, selected, nil
 }
 
 // startEndpoint is an endpoint of a service that dagger start runs.

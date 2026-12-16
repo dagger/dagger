@@ -4163,7 +4163,7 @@ func (ContainerSuite) TestRegistryAuthProvider(ctx context.Context, t *testctx.T
 	listener, err := dag.SocketListener(ctx)
 	require.NoError(t, err)
 	var pulled, pushed atomic.Bool
-	srv, err := registryauth.Serve(ctx, listener, func(_ context.Context, host, path string, push bool) (string, string, error) {
+	lookup := func(_ context.Context, host, path string, push bool) (string, string, error) {
 		if host != privateRegistryHost || path != repo {
 			return "", "", fmt.Errorf("unknown destination")
 		}
@@ -4173,7 +4173,8 @@ func (ContainerSuite) TestRegistryAuthProvider(ctx context.Context, t *testctx.T
 			pulled.Store(true)
 		}
 		return "john", "xFlejaPdjrt25Dvr", nil
-	}, registryauth.WithClient(c))
+	}
+	srv, err := registryauth.Serve(ctx, listener, lookup, registryauth.WithClient(c))
 	require.NoError(t, err)
 	defer srv.Close()
 	auth := dag.ContainerRegistryAuthProvider(listener.Socket())
@@ -4185,6 +4186,21 @@ func (ContainerSuite) TestRegistryAuthProvider(ctx context.Context, t *testctx.T
 	require.NoError(t, err)
 	require.Equal(t, ref, out)
 	require.True(t, pulled.Load())
+	// A fresh listener must not invalidate operations on the same image.
+	cached := func(provider *sdkcore.ContainerRegistryAuthProvider) string {
+		out, err := dag.Container().From(ref, sdkcore.ContainerFromOpts{RegistryAuthProvider: provider}).
+			WithExec([]string{"sh", "-c", "head -c 12 /dev/urandom | od -An -tx1"}).Stdout(ctx)
+		require.NoError(t, err)
+		require.NotEmpty(t, out)
+		return out
+	}
+	first := cached(auth)
+	next, err := dag.SocketListener(ctx)
+	require.NoError(t, err)
+	second, err := registryauth.Serve(ctx, next, lookup, registryauth.WithClient(c))
+	require.NoError(t, err)
+	defer second.Close()
+	require.Equal(t, first, cached(dag.ContainerRegistryAuthProvider(next.Socket())))
 	// The provider must not change the session's default credentials.
 	_, err = image.Publish(ctx, privateRegistryRef(repo))
 	require.Error(t, err)

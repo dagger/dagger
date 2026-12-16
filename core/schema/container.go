@@ -1520,6 +1520,15 @@ func (s *containerSchema) from(ctx context.Context, parent dagql.ObjectResult[*c
 			RegistryTransport:    baseTransport,
 			RegistryAuthProvider: provider,
 		}
+		// A provider is an operation-scoped capability. Finish the pull before
+		// sharing the image by digest so a later caller cannot inherit a deferred
+		// download that still needs this caller's listener.
+		if args.RegistryAuthProvider.Valid && parent.Self().CanUseFromContentDigest() {
+			if err := ctr.Lazy.Evaluate(ctx, ctr); err != nil {
+				return inst, err
+			}
+			ctr.Lazy = nil
+		}
 
 		inst, err = dagql.NewObjectResultForCurrentCall(ctx, srv, ctr)
 		if err != nil {
@@ -1530,7 +1539,7 @@ func (s *containerSchema) from(ctx context.Context, parent dagql.ObjectResult[*c
 		// content-addressed when From is operating on an otherwise untouched
 		// scratch container. Derived containers may carry state that From
 		// preserves, so they must retain their call identity.
-		if !args.RegistryAuthProvider.Valid && parent.Self().CanUseFromContentDigest() {
+		if parent.Self().CanUseFromContentDigest() {
 			var err error
 			inst, err = inst.WithContentDigest(ctx, hashutil.HashStrings(
 				"container.from",

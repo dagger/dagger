@@ -155,7 +155,10 @@ standalone provider. The socket carries the credential in cleartext.
 Use `dagger.io/dagger/core/githttpauth` for Git and
 `dagger.io/dagger/core/registryauth` for registries. A Git callback receives
 the remote URL without a fragment. It can return a token as the password.
-Git pushes use the destination's provider.
+Git asks for credentials on an HTTP authentication challenge. Each private
+submodule or redirected fetch URL gets its own lookup. Git pushes use the
+destination's provider and do not follow redirects. A registry mirror gets
+a separate lookup for its own host.
 
 ```go
 listener, err := dag.SocketListener(ctx)
@@ -221,8 +224,9 @@ try {
 }
 ```
 
-Keep the registration open until the operation finishes. For a pull this
-includes the first use of the files. A registry can serve public content
+Keep the registration open until the operation finishes. A pull into an
+empty container completes before the engine shares the image by digest.
+A registry can serve public content
 without a challenge. Cached results can also avoid a lookup. An explicit
 lookup failure stops the operation. Omitting a provider keeps the usual
 credential lookup behavior.

@@ -93,6 +93,9 @@ type RunningService struct {
 	// Host is the hostname used to reach the service.
 	Host string
 
+	// Hostnames of IP-level endpoints that keep a separate backend.
+	endpointFQDNs map[string]string
+
 	// Ports lists the ports bound by the service.
 	//
 	// For a Container service, this is simply the list of exposed ports.
@@ -587,6 +590,10 @@ type Startable interface {
 }
 
 type ServiceStartOpts struct {
+	// The service context is detached. Observe caller cancellation only
+	// until the server has registered its listener.
+	startupDone <-chan struct{}
+
 	ClientSpecific bool
 	IO             *ServiceIO
 
@@ -1373,6 +1380,7 @@ func (ss *Services) startWithKey(
 
 			defer close(start.done)
 
+			opts.startupDone = ctx.Done()
 			if err := svc.Start(svcCtx, running, key.Digest, opts); err != nil {
 				start.err = err
 				profOp.End(wcprof.OutcomeError)

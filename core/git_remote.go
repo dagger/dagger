@@ -577,11 +577,12 @@ func (repo *RemoteGitRepository) setupWithSSHAuthSock(ctx context.Context, sshAu
 	}
 
 	if provider := repo.AuthProvider.Self(); provider != nil {
-		username, password, err := provider.gitCredentials(ctx, repo.URL.RedactedRemote())
+		option, cleanup, err := gitutil.WithCredentialProvider(ctx, provider.gitCredentials)
 		if err != nil {
 			return nil, nil, err
 		}
-		opts = append(opts, gitutil.WithRepositoryCredentials(repo.URL, username, password))
+		cleanups.Add("close Git credential helper", cleanup)
+		opts = append(opts, option)
 	} else if repo.AuthToken.Self() != nil {
 		password, err := repo.AuthToken.Self().Plaintext(ctx)
 		if err != nil {

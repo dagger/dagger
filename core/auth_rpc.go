@@ -72,7 +72,7 @@ func (p *GitHTTPAuthProvider) gitCredentials(ctx context.Context, url string) (s
 	if err != nil {
 		return "", "", fmt.Errorf("git HTTP credential lookup failed (%s)", status.Code(err))
 	}
-	if cred.GetPassword() == "" || strings.Contains(cred.GetUsername(), ":") {
+	if cred.GetPassword() == "" || strings.ContainsAny(cred.GetUsername(), ":\r\n\x00") || strings.ContainsAny(cred.GetPassword(), "\r\n\x00") {
 		return "", "", fmt.Errorf("invalid Git HTTP credentials")
 	}
 	return cred.Username, cred.Password, nil
@@ -94,14 +94,16 @@ func WithRegistryAuth(ctx context.Context, transport serverresolver.RegistryTran
 	}
 	domain := reference.Domain(named)
 	transport.Auth = &serverresolver.RegistryAuth{Scope: scope.String(), Credentials: func(host string) (string, string, error) {
-		dockerHub := domain == "docker.io" && host == "registry-1.docker.io"
-		if host != domain && !dockerHub {
-			return "", "", fmt.Errorf("registry auth provider for %q cannot authenticate to %q", domain, host)
+		// Ask for the actual destination. Never send origin credentials to
+		// a mirror. Docker Hub uses a well-known alias for its registry.
+		destination := host
+		if domain == "docker.io" && host == "registry-1.docker.io" {
+			destination = domain
 		}
 		var cred *streams.RegistryCredential
 		err := provider.Self().lookup(ctx, func(ctx context.Context, cc grpc.ClientConnInterface) error {
 			var err error
-			cred, err = streams.NewContainerRegistryAuthClient(cc).GetRegistryCredential(ctx, &streams.RegistryCredentialRequest{Host: domain, Repository: reference.Path(named), Push: push})
+			cred, err = streams.NewContainerRegistryAuthClient(cc).GetRegistryCredential(ctx, &streams.RegistryCredentialRequest{Host: destination, Repository: reference.Path(named), Push: push})
 			return err
 		})
 		if err != nil {

@@ -31,6 +31,7 @@ import (
 	bkconfig "github.com/dagger/dagger/internal/buildkit/cmd/buildkitd/config"
 	"github.com/dagger/dagger/internal/buildkit/util/bklog"
 	"github.com/dagger/dagger/internal/buildkit/util/disk"
+	"github.com/dagger/dagger/util/gitutil"
 	"github.com/gofrs/flock"
 	"github.com/google/uuid"
 	"github.com/moby/sys/reexec"
@@ -357,6 +358,14 @@ func signalContext() context.Context {
 }
 
 func main() { //nolint:gocyclo
+	if len(os.Args) == 3 && os.Args[1] == "git-credential" {
+		if err := gitutil.GitCredential(os.Args[2], os.Stdin, os.Stdout); err != nil {
+			// Do not ask any subsequent helper or include the provider error.
+			fmt.Fprintln(os.Stderr, "git HTTP credential lookup failed")
+			fmt.Fprintln(os.Stdout, "quit=true")
+		}
+		return
+	}
 	engineVersion := fmt.Sprintf("%s %s %s", engine.Version, engine.Tag, platforms.DefaultString())
 	cli.VersionPrinter = func(c *cli.Context) {
 		fmt.Println(engineVersion)

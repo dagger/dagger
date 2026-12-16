@@ -1,6 +1,8 @@
 package templates
 
 import (
+	"go/token"
+	"go/types"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -185,4 +187,21 @@ func TestParsePragmaComment(t *testing.T) {
 			require.Equal(t, test.rest, rest)
 		})
 	}
+}
+
+func TestClientObjectArgument(t *testing.T) {
+	core := types.NewPackage("dagger.io/dagger/core", "core")
+	file := types.NewNamed(types.NewTypeName(token.NoPos, core, "File", nil), types.NewStruct(nil, nil), nil)
+	ptr := types.NewPointer(file)
+	recv := types.NewVar(token.NoPos, core, "r", ptr)
+	id := types.NewFunc(token.NoPos, core, "XXX_GraphQLID", types.NewSignatureType(recv, nil, nil, nil, nil, false))
+	file.AddMethod(id)
+	ps := &parseState{}
+	require.True(t, ps.isDaggerGenerated(file.Obj()))
+	require.True(t, ps.isDaggerGenerated(id))
+	require.Equal(t, "*daggercore.File", ps.renderNameOrStruct(ptr))
+
+	opts := types.NewNamed(types.NewTypeName(token.NoPos, core, "FileOpts", nil), types.NewStruct(nil, nil), nil)
+	require.False(t, isClientObject(opts.Obj()))
+	require.False(t, isClientObject(types.NewTypeName(token.NoPos, types.NewPackage("example.org/core", "core"), "File", file)))
 }

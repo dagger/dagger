@@ -43,7 +43,8 @@ const (
 	GitIgnoreOverridesHeader = "dagger-gitignore-overrides"
 
 	// socket session attachable keys
-	SocketURLEncodedKey = "X-Dagger-Socket-URLEncoded"
+	SocketWaitForDialKey = "dagger-socket-wait-for-dial"
+	SocketURLEncodedKey  = "X-Dagger-Socket-URLEncoded"
 
 	// SuppressTelemetryHeader opts a single /query request out of telemetry
 	// when set to "true": no per-request wrapper span, and no dagql call

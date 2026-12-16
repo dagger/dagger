@@ -1810,7 +1810,8 @@ func (GitSuite) TestSubmoduleAuth(ctx context.Context, t *testctx.T) {
 	c := connect(ctx, t)
 	t.Cleanup(func() { _ = c.Close() })
 
-	authToken := core.NewQuery(c).SetSecret("submodule-test-token", "test-token-"+rand.Text())
+	password := "test-token-" + rand.Text()
+	authToken := core.NewQuery(c).SetSecret("submodule-test-token", password)
 
 	submoduleContent := core.NewQuery(c).Directory().WithNewFile("submodule.txt", "This is the submodule content")
 	parentContent := core.NewQuery(c).Directory().WithNewFile("parent.txt", "This is the parent content")
@@ -1856,6 +1857,32 @@ git --git-dir=/srv/parent.git    update-server-info
 	t.Run("smart-http", func(ctx context.Context, t *testctx.T) {
 		gitSrv, base := gitSmartHTTPServiceDirAuth(ctx, t, c, "", gitReposDir, "", authToken)
 		parentURL := base + "/parent.git"
+		t.Run("provider checks the submodule URL", func(ctx context.Context, t *testctx.T) {
+			q := core.NewQuery(c)
+			listener, err := q.SocketListener(ctx)
+			require.NoError(t, err)
+			requested := make(chan struct{}, 1)
+			server, err := githttpauth.Serve(ctx, listener, func(_ context.Context, remote string) (string, string, error) {
+				switch remote {
+				case parentURL:
+				case base + "/submodule.git":
+					select {
+					case requested <- struct{}{}:
+					default:
+					}
+				default:
+					return "", "", errors.New("unknown repository")
+				}
+				return "x-access-token", password, nil
+			}, githttpauth.WithClient(c))
+			require.NoError(t, err)
+			defer server.Close()
+			tree := q.Git(parentURL, core.GitOpts{ExperimentalServiceHost: gitSrv, HTTPAuthProvider: q.GitHTTPAuthProvider(listener.Socket())}).Branch("main").Tree()
+			contents, err := tree.File("sub/submodule.txt").Contents(ctx)
+			require.NoError(t, err)
+			require.Equal(t, "This is the submodule content", contents)
+			require.NotEmpty(t, requested)
+		})
 
 		t.Run("with auth", func(ctx context.Context, t *testctx.T) {
 			tree := core.NewQuery(c).Git(parentURL, core.GitOpts{

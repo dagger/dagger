@@ -3585,6 +3585,9 @@ pub struct ContainerAsStdioServerOpts<'a> {
 }
 #[derive(Builder, Debug, PartialEq)]
 pub struct ContainerUpOpts<'a> {
+    /// Listen on all host interfaces (0.0.0.0). Other machines can then connect to the forwarded ports.
+    #[builder(setter(into, strip_option), default)]
+    pub all_interfaces: Option<bool>,
     /// Command to run instead of the container's default command (e.g., ["go", "run", "main.go"]).
     /// If empty, the container's default command is used.
     #[builder(setter(into, strip_option), default)]
@@ -6459,6 +6462,9 @@ impl Container {
     /// * `opt` - optional argument, see inner type for documentation, use <func>_opts to use
     pub async fn up_opts<'a>(&self, opts: ContainerUpOpts<'a>) -> Result<Void, DaggerError> {
         let mut query = self.selection.select("up");
+        if let Some(all_interfaces) = opts.all_interfaces {
+            query = query.arg("allInterfaces", all_interfaces);
+        }
         if let Some(random) = opts.random {
             query = query.arg("random", random);
         }
@@ -12505,6 +12511,9 @@ pub struct HostTunnelOpts {
     /// Listen on all host interfaces (0.0.0.0). Other machines can then connect to the TCP endpoints.
     #[builder(setter(into, strip_option), default)]
     pub all_interfaces: Option<bool>,
+    /// Forward only these TCP ports. A container service can receive traffic on an undeclared port. Use tcp-<frontend> as the endpoint name for an explicit mapping.
+    #[builder(setter(into, strip_option), default)]
+    pub ports: Option<Vec<PortForward>>,
 }
 #[derive(Builder, Debug, PartialEq)]
 pub struct HostServiceOpts<'a> {
@@ -12703,6 +12712,9 @@ impl Host {
                 Box::pin(async move { service.into_id().await.unwrap().quote() })
             }),
         );
+        if let Some(ports) = opts.ports {
+            query = query.arg("ports", ports);
+        }
         if let Some(all_interfaces) = opts.all_interfaces {
             query = query.arg("allInterfaces", all_interfaces);
         }
@@ -18253,6 +18265,9 @@ pub struct ServicePortsOpts {
 }
 #[derive(Builder, Debug, PartialEq)]
 pub struct ServiceUpOpts {
+    /// Listen on all host interfaces (0.0.0.0). Other machines can then connect to the forwarded ports.
+    #[builder(setter(into, strip_option), default)]
+    pub all_interfaces: Option<bool>,
     /// List of frontend/backend port mappings to forward.
     /// Frontend is the port accepting traffic on the host, backend is the service port.
     #[builder(setter(into, strip_option), default)]
@@ -18426,6 +18441,9 @@ impl Service {
         let mut query = self.selection.select("up");
         if let Some(ports) = opts.ports {
             query = query.arg("ports", ports);
+        }
+        if let Some(all_interfaces) = opts.all_interfaces {
+            query = query.arg("allInterfaces", all_interfaces);
         }
         if let Some(random) = opts.random {
             query = query.arg("random", random);

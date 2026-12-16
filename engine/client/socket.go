@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"os"
 
+	"dagger.io/dagger/engineconn/streams"
 	"github.com/dagger/dagger/engine"
 	"github.com/dagger/dagger/internal/buildkit/session/sshforward"
 	"github.com/dagger/dagger/util/grpcutil"
@@ -108,6 +109,12 @@ func (p *socketProxy) ForwardAgent(stream sshforward.SSH_ForwardAgentServer) err
 		return fmt.Errorf("dialer failed: %w", err)
 	}
 
+	// A successful stream open only means that the RPC exists. A dial
+	// completes after the host has connected, even for a silent peer.
+	if err := stream.SendHeader(metadata.Pairs(streams.SocketConnectedMetaKey, "true")); err != nil {
+		conn.Close()
+		return err
+	}
 	err = sshforward.Copy(context.TODO(), conn, stream, nil)
 	if err != nil {
 		return fmt.Errorf("copy failed: %w", err)
@@ -144,5 +151,16 @@ func (p *SocketSessionProxy) ForwardAgent(stream sshforward.SSH_ForwardAgentServ
 		return fmt.Errorf("create client stream: %w", err)
 	}
 
+	if len(metadata.ValueFromIncomingContext(ctx, engine.SocketWaitForDialKey)) > 0 {
+		header, err := clientStream.Header()
+		if err != nil {
+			return err
+		}
+		if len(header.Get(streams.SocketConnectedMetaKey)) > 0 {
+			if err := stream.SendHeader(header); err != nil {
+				return err
+			}
+		}
+	}
 	return grpcutil.ProxyStream[anypb.Any](ctx, clientStream, stream)
 }
