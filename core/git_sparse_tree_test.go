@@ -533,3 +533,62 @@ func TestGitSparseTreeListsAreInPathOrder(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, gitlinks.String(), string(manifest))
 }
+
+// A sparse tree's files have the times a full checkout of the commit gives the
+// same paths, those of their object IDs, so what a read selects is the same
+// from either. Its lists beside tree/, and every directory, keep the fixed time.
+func TestGitSparseTreeFilesHaveTheirObjectTimes(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	source := historyRepo(t, "sha1")
+	for p, content := range map[string]string{
+		"a.txt":              "a",
+		"dir/b.txt":          "b",
+		"dir/deeper/c.txt":   "c",
+		"unselected.txt":     "not written to the sparse tree",
+		"dir/also-not-there": "nor this",
+	} {
+		require.NoError(t, os.MkdirAll(filepath.Join(source, filepath.Dir(p)), 0o755))
+		require.NoError(t, os.WriteFile(filepath.Join(source, p), []byte(content), 0o644))
+	}
+	require.NoError(t, os.Symlink("b.txt", filepath.Join(source, "dir", "link")))
+	gitMirrorTestRun(t, source, "add", "-A")
+	gitMirrorTestRun(t, source, "commit", "-m", "base")
+	sha := gitMirrorTestRun(t, source, "rev-parse", "HEAD")
+
+	git := gitutil.NewGitCLI(gitutil.WithGitDir(filepath.Join(source, ".git")))
+	files, err := loadGitTreeFiles(ctx, &RemoteGitRepository{URL: &gitutil.GitURL{Scheme: "file", Path: source}}, git, sha)
+	require.NoError(t, err)
+	root := t.TempDir()
+	manifest, err := files.writeSparseTree(ctx, root, []string{"a.txt", "dir/deeper/c.txt"})
+	require.NoError(t, err)
+	require.NoError(t, files.writeSparseDirs(root))
+	require.NoError(t, os.WriteFile(filepath.Join(root, gitSparseObjectsFile), files.objectList(), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(root, gitSparseManifestFile), manifest, 0o600))
+	require.NoError(t, normalizeGitCheckoutTimes(ctx, root, "", files.checkoutObjects()))
+
+	// The paths written are the two selected, and the symlink every sparse tree holds.
+	all := gitTreeObjects(t, source, sha, "")
+	written := gitCheckoutObjects{}
+	for _, p := range []string{"a.txt", "dir/deeper/c.txt", "dir/link"} {
+		written[p] = all[p]
+	}
+	tree := filepath.Join(root, gitSparseTreeDir)
+	requireGitObjectTimes(t, tree, written)
+
+	full := t.TempDir()
+	require.NoError(t, doLocalGitTreeCheckout(ctx, gitutil.NewGitCLI(gitutil.WithDir(source)), localTreeCheckoutCLI(full), nil, source, &gitutil.Ref{SHA: sha}))
+	for p := range written {
+		sparse, err := os.Lstat(filepath.Join(tree, p))
+		require.NoError(t, err)
+		whole, err := os.Lstat(filepath.Join(full, p))
+		require.NoError(t, err)
+		require.Equal(t, whole.ModTime().Unix(), sparse.ModTime().Unix(), "time of %s in a sparse tree and in a full checkout", p)
+	}
+
+	for _, list := range []string{gitSparseObjectsFile, gitSparseManifestFile} {
+		info, err := os.Lstat(filepath.Join(root, list))
+		require.NoError(t, err)
+		require.Equal(t, gitCheckoutTime.Unix(), info.ModTime().Unix(), list)
+	}
+}
