@@ -7815,18 +7815,29 @@ func (container *Container) WithServiceBinding(ctx context.Context, svc dagql.Ob
 		return nil, err
 	}
 
-	var aliases AliasSet
-	if alias != "" {
-		aliases = AliasSet{alias}
+	// Use the same identity as Services.StartResult. A hostname can refer
+	// to distinct services started in different modules.
+	for i, binding := range container.Services {
+		if binding.Hostname != host {
+			continue
+		}
+		dig, err := binding.Service.ContentPreferredDigest(ctx)
+		if err != nil {
+			return nil, err
+		}
+		if dig != svcDig {
+			continue
+		}
+		if alias != "" {
+			container.Services[i].Aliases = binding.Aliases.With(alias)
+		}
+		return container, nil
 	}
-
-	container.Services.Merge(ServiceBindings{
-		{
-			Service:  svc,
-			Hostname: host,
-			Aliases:  aliases,
-		},
-	})
+	binding := ServiceBinding{Service: svc, Hostname: host}
+	if alias != "" {
+		binding.Aliases = AliasSet{alias}
+	}
+	container.Services = append(container.Services, binding)
 
 	return container, nil
 }

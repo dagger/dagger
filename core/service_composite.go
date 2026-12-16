@@ -111,41 +111,6 @@ func backendHostname(ctx context.Context, backend dagql.ObjectResult[*Service]) 
 	return backend.Self().Hostname(ctx, dig)
 }
 
-// EndpointHostAliases returns the extra host names that a binding of the
-// service under alias gives, by target host name: <endpoint>.<alias> for each
-// endpoint with a TCP port. single is false if the endpoints have more than
-// one address: then the alias alone does not resolve.
-func EndpointHostAliases(ctx context.Context, svc dagql.ObjectResult[*Service], serviceHost, alias string) (_ map[string][]string, single bool, _ error) {
-	eps, err := ServiceEndpoints(ctx, svc)
-	if err != nil {
-		return nil, false, err
-	}
-	aliases := map[string][]string{}
-	single = true
-	placement := &endpointPlacement{}
-	if svc.Self().Composite {
-		placement, err = placeEndpoints(ctx, svc.Self())
-		if err != nil {
-			return nil, false, err
-		}
-	}
-	for _, ep := range eps {
-		if ep.Endpoint.EffectiveTCPPort() == nil && !ep.Endpoint.IsUDP() {
-			continue
-		}
-		target := serviceHost
-		if own, ok := placement.own[ep.Name]; ok {
-			target, err = backendHostname(ctx, own)
-			if err != nil {
-				return nil, false, err
-			}
-			single = false
-		}
-		aliases[target] = append(aliases[target], ep.Name+"."+alias)
-	}
-	return aliases, single, nil
-}
-
 // UnixEndpointMounts returns the unix socket bindings of the service: a
 // socket for each endpoint with a unix path, by path.
 func UnixEndpointMounts(ctx context.Context, svc dagql.ObjectResult[*Service]) (map[string]*Socket, error) {
@@ -363,12 +328,8 @@ func (svc *Service) startComposite(ctx context.Context, running *RunningService,
 		host = name + "." + domain
 		if len(placement.own) > 0 {
 			running.endpointFQDNs = make(map[string]string, len(placement.own))
-			for endpoint, backend := range placement.own {
-				name, err := backendHostname(ctx, backend)
-				if err != nil {
-					return err
-				}
-				running.endpointFQDNs[name] = backends.byName[endpoint].Host
+			for endpoint := range placement.own {
+				running.endpointFQDNs[endpoint] = backends.byName[endpoint].Host
 			}
 		}
 		netNS, err := bk.NewNetworkNamespace(ctx, host)

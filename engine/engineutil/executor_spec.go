@@ -346,7 +346,7 @@ func (c *Client) setupNetwork(ctx context.Context, state *execState) error {
 		}
 	}
 
-	if len(state.execMD.HostAliases) == 0 {
+	if len(state.execMD.HostAliases) == 0 && len(state.execMD.ServiceAliases) == 0 {
 		return nil
 	}
 
@@ -379,50 +379,43 @@ func (c *Client) setupNetwork(ctx context.Context, state *execState) error {
 		return fmt.Errorf("copy base hosts file: %w", err)
 	}
 
-	for target, aliases := range state.execMD.HostAliases {
-		var ips []net.IP
-		var errs error
-		// The FQDN the running service actually registered under, when core
-		// knew it (see ExecutionMetadata.HostAliasFQDNs). It is tried first
-		// because a service scoped to another module's domain is unreachable
-		// via the search domains installed for this exec.
-		candidates := []string{}
-		if fqdn := state.execMD.HostAliasFQDNs[target]; fqdn != "" {
-			candidates = append(candidates, fqdn)
-		}
-		for _, domain := range append([]string{""}, extraSearchDomains...) {
-			qualified := target
-			if domain != "" {
-				qualified += "." + domain
-			}
-			candidates = append(candidates, qualified)
-		}
-
-		for _, qualified := range candidates {
-			var err error
-			ips, err = net.LookupIP(qualified)
-			if err == nil {
-				errs = nil // ignore prior failures
-				break
+	for _, hosts := range []map[string][]string{state.execMD.HostAliases, state.execMD.ServiceAliases} {
+		for target, aliases := range hosts {
+			var ips []net.IP
+			var errs error
+			candidates := []string{target}
+			if !strings.HasSuffix(target, network.DomainSuffix) {
+				for _, domain := range extraSearchDomains {
+					candidates = append(candidates, target+"."+domain)
+				}
 			}
 
-			errs = errors.Join(errs, err)
-		}
-		if errs != nil {
-			if !state.execMD.SkipUnresolvableHostAliases {
-				return fmt.Errorf("lookup %s for hosts file: %w", target, errs)
-			}
-			bklog.G(ctx).WithError(errs).Warnf("skipping unresolvable host aliases %v for %s", aliases, target)
-			if state.procInfo.Stderr != nil {
-				fmt.Fprintf(state.procInfo.Stderr, "warning: could not resolve bound service %s; skipping its host aliases\r\n", strings.Join(aliases, ", "))
-			}
-			continue
-		}
+			for _, qualified := range candidates {
+				var err error
+				ips, err = net.LookupIP(qualified)
+				if err == nil {
+					errs = nil // ignore prior failures
+					break
+				}
 
-		for _, ip := range ips {
-			for _, alias := range aliases {
-				if _, err := fmt.Fprintf(ctrHostsFile, "\n%s\t%s\n", ip, alias); err != nil {
-					return fmt.Errorf("write hosts file: %w", err)
+				errs = errors.Join(errs, err)
+			}
+			if errs != nil {
+				if !state.execMD.SkipUnresolvableHostAliases {
+					return fmt.Errorf("lookup %s for hosts file: %w", target, errs)
+				}
+				bklog.G(ctx).WithError(errs).Warnf("skipping unresolvable host aliases %v for %s", aliases, target)
+				if state.procInfo.Stderr != nil {
+					fmt.Fprintf(state.procInfo.Stderr, "warning: could not resolve bound service %s; skipping its host aliases\r\n", strings.Join(aliases, ", "))
+				}
+				continue
+			}
+
+			for _, ip := range ips {
+				for _, alias := range aliases {
+					if _, err := fmt.Fprintf(ctrHostsFile, "\n%s\t%s\n", ip, alias); err != nil {
+						return fmt.Errorf("write hosts file: %w", err)
+					}
 				}
 			}
 		}
