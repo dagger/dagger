@@ -2858,7 +2858,7 @@ func (srv *Server) serveHTTPToClient(w http.ResponseWriter, r *http.Request, opt
 
 	var mux *http.ServeMux
 	switch path := r.URL.Path; {
-	case len(childMetadata) == 0 && (path == "/v1/traces" || path == "/v1/logs" || path == "/v1/metrics" || path == "/v1/logs/query" || path == "/v1/logs/search" || path == enginetel.LiveFlushPath || path == enginetel.LiveSpanQueryPath):
+	case len(childMetadata) == 0 && isClientTelemetryPath(path):
 		// Telemetry subscriptions require only the stable client record.
 		record, err := srv.clientRecordFromIDs(clientMetadata.SessionID, clientMetadata.ClientID)
 		if err != nil {
@@ -2941,6 +2941,16 @@ func (srv *Server) serveHTTPToClient(w http.ResponseWriter, r *http.Request, opt
 
 	mux.ServeHTTP(w, r)
 	return nil
+}
+
+func isClientTelemetryPath(path string) bool {
+	switch path {
+	case "/v1/traces", "/v1/logs", "/v1/metrics", "/v1/logs/query", "/v1/logs/search",
+		enginetel.LiveFlushPath, enginetel.LiveSpanQueryPath:
+		return true
+	default:
+		return false
+	}
 }
 
 func (srv *Server) serveClientEndpoints(w http.ResponseWriter, r *http.Request, client *clientRuntime) {
