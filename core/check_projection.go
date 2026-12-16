@@ -14,13 +14,10 @@ import (
 
 // runFunction runs the author function only when a check result is
 // requested. It selects the check's hidden run field, which is cached like
-// the function itself, so an unchanged check is a cache hit.
+// the function itself, so an unchanged check is a cache hit. It runs in ctx as
+// it is: Check.sync binds the caller's workspace first.
 func (c *Check) runFunction(ctx context.Context) error {
 	ctx = dagql.WithResultScope(ctx, c.ResultScope())
-	ctx, err := withPlanningWorkspace(ctx, c.Workspace)
-	if err != nil {
-		return err
-	}
 	receiver := c.Receiver.Self()
 	srv, err := dagqlServerForModule(ctx, receiver.Module)
 	if err != nil {

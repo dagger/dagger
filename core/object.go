@@ -1753,9 +1753,11 @@ func (obj *ModuleObject) functions(ctx context.Context, dag *dagql.Server) ([]da
 			fields = append(fields, dagql.Field[*ModuleObject]{
 				Spec: &spec,
 				Func: func(ctx context.Context, receiver dagql.ObjectResult[*ModuleObject], args map[string]dagql.Input, _ call.View) (dagql.AnyResult, error) {
-					workspace, _ := WorkspaceFromContext(ctx)
+					// The generator holds no workspace: equal calls share it, so
+					// it would hold the first planner's. A caller's label of it
+					// holds that caller's (see Generator.__withWorkspace).
 					return dagql.NewObjectResultForCurrentCall(ctx, installed.orCurrent(ctx), &Generator{
-						Receiver: receiver, Function: fun.Name, Workspace: workspace, Inputs: callInputs(args),
+						Receiver: receiver, Function: fun.Name, Inputs: callInputs(args),
 					})
 				},
 			})
@@ -1806,10 +1808,13 @@ func (obj *ModuleObject) functions(ctx context.Context, dag *dagql.Server) ([]da
 		fields = append(fields, dagql.Field[*ModuleObject]{
 			Spec: &projectionSpec,
 			Func: func(ctx context.Context, receiver dagql.ObjectResult[*ModuleObject], args map[string]dagql.Input, _ call.View) (dagql.AnyResult, error) {
-				workspace, _ := WorkspaceFromContext(ctx)
 				// A check is planned again in a later session unless its
 				// workspace is identified by its content and its function is
-				// cached across sessions.
+				// cached across sessions. The check holds no workspace: equal
+				// calls share it, so it would hold the first planner's. A
+				// caller's label of it holds that caller's (see
+				// Check.__withAddress).
+				workspace, _ := WorkspaceFromContext(ctx)
 				if workspace.Self() == nil || !workspace.Self().HasContentIdentity() || dagql.CurrentCall(ctx).SessionBound() {
 					dagql.DeclinePersistence(ctx)
 				}
@@ -1818,7 +1823,7 @@ func (obj *ModuleObject) functions(ctx context.Context, dag *dagql.Server) ([]da
 				// wrap it.
 				return dagql.NewObjectResultForCurrentCall(ctx, installed.orCurrent(ctx), &Check{
 					Assertion: dagql.NonNull(dagql.String(fun.Description)),
-					Receiver:  receiver, Function: fun.Name, Inputs: inputs, Workspace: workspace, CacheTTL: field.Spec.TTL,
+					Receiver:  receiver, Function: fun.Name, Inputs: inputs, CacheTTL: field.Spec.TTL,
 				})
 			},
 		})

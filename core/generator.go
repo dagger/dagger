@@ -10,12 +10,18 @@ import (
 )
 
 // Generator retains a generation function without running it.
+//
+// The Generator a module function plans holds no workspace, so every client
+// that plans the same function shares it. A caller's own label of it (see
+// Generator.__withWorkspace) holds that caller's Workspace, and the plan under
+// it as Unlabelled.
 type Generator struct {
-	Receiver  dagql.AnyObjectResult
-	Function  string
-	Inputs    []CallInput
-	Workspace dagql.ObjectResult[*Workspace]
-	Result    dagql.ObjectResult[*Changeset]
+	Receiver   dagql.AnyObjectResult
+	Function   string
+	Inputs     []CallInput
+	Workspace  dagql.ObjectResult[*Workspace]
+	Unlabelled dagql.ObjectResult[*Generator]
+	Result     dagql.ObjectResult[*Changeset]
 }
 
 func (*Generator) Type() *ast.Type { return &ast.Type{NamedType: "Generator", NonNull: true} }
@@ -36,7 +42,7 @@ func (g *Generator) Changeset(ctx context.Context) (dagql.ObjectResult[*Changese
 	}
 	var out dagql.ObjectResult[*Changeset]
 	ctx = dagql.WithResultScope(ctx, g.ResultScope())
-	ctx, err := withPlanningWorkspace(ctx, g.Workspace)
+	ctx, err := WithPlanningWorkspace(ctx, g.Workspace)
 	if err != nil {
 		return out, err
 	}
@@ -80,6 +86,14 @@ func (g *Generator) AttachDependencyResults(ctx context.Context, _ dagql.AnyResu
 			return nil, err
 		}
 		g.Workspace = value.(dagql.ObjectResult[*Workspace])
+		owned = append(owned, value)
+	}
+	if g.Unlabelled.Self() != nil {
+		value, err := attach(g.Unlabelled)
+		if err != nil {
+			return nil, err
+		}
+		g.Unlabelled = value.(dagql.ObjectResult[*Generator])
 		owned = append(owned, value)
 	}
 	if g.Result.Self() != nil {

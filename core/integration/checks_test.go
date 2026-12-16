@@ -213,8 +213,87 @@ func specificTestEnv(t *testctx.T, c *dagger.Client, subfolder string) (*core.Co
 		WithDirectory("app", core.NewQuery(c).Directory()), nil
 }
 
+// failedCheckStatuses returns the status message of each failed check span
+// under the CLI command span named command, by the entry of checks that ends
+// the check's name. It waits until every entry has a failed span.
+//
+// The report of `dagger check` cannot say why a check failed. It prints a failed
+// exec's stderr only the first time that exec runs on an engine, and a later
+// `dagger query` is another client, which can succeed where the command failed.
+// The check's span, which Check.sync ends with the check's error, is the
+// command's own record of it.
+func failedCheckStatuses(ctx context.Context, t *testctx.T, sink *agentTraceSink, command string, checks ...string) map[string][]string {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(ctx, time.Minute)
+	defer cancel()
+	for {
+		sink.mu.Lock()
+		spans := map[string]*tracepb.Span{}
+		for _, req := range sink.traces {
+			for _, resource := range req.ResourceSpans {
+				for _, scope := range resource.ScopeSpans {
+					for _, span := range scope.Spans {
+						key := string(span.TraceId) + string(span.SpanId)
+						if previous := spans[key]; previous == nil || span.EndTimeUnixNano >= previous.EndTimeUnixNano {
+							spans[key] = span
+						}
+					}
+				}
+			}
+		}
+		statuses := map[string][]string{}
+		for _, span := range spans {
+			if span.EndTimeUnixNano <= span.StartTimeUnixNano || span.GetStatus().GetCode() != tracepb.Status_STATUS_CODE_ERROR {
+				continue
+			}
+			name := ""
+			for _, attr := range span.Attributes {
+				if attr.Key == telemetry.CheckNameAttr {
+					name = attr.GetValue().GetStringValue()
+				}
+			}
+			underCommand := false
+			for parent := span; parent != nil; parent = spans[string(parent.TraceId)+string(parent.ParentSpanId)] {
+				if parent.Name == command {
+					underCommand = true
+					break
+				}
+			}
+			if name == "" || !underCommand {
+				continue
+			}
+			for _, check := range checks {
+				if strings.HasSuffix(name, check) {
+					statuses[check] = append(statuses[check], span.GetStatus().GetMessage())
+				}
+			}
+		}
+		changed := sink.changed
+		sink.mu.Unlock()
+		if len(statuses) == len(checks) {
+			return statuses
+		}
+		select {
+		case <-ctx.Done():
+			require.NoError(t, ctx.Err(), "no failed span for every check of %q, got %v", command, statuses)
+		case <-changed:
+		}
+	}
+}
+
+// requireExecFailures asserts that each check failed because its exec exited
+// with 1, as its fixture's command does, and not for another reason, such as
+// the engine refusing to run it.
+func requireExecFailures(t *testctx.T, statuses map[string][]string) {
+	t.Helper()
+	for check, messages := range statuses {
+		for _, message := range messages {
+			require.Regexp(t, `^exit code: 1\b`, message, "check %s", check)
+		}
+	}
+}
+
 func (ChecksSuite) TestChecksDirectSDK(ctx context.Context, t *testctx.T) {
-	c := connect(ctx, t)
 	for _, tc := range []struct {
 		name string
 		path string
@@ -225,6 +304,7 @@ func (ChecksSuite) TestChecksDirectSDK(ctx context.Context, t *testctx.T) {
 		{"java", "hello-with-checks-java"},
 	} {
 		t.Run(tc.name, func(ctx context.Context, t *testctx.T) {
+			c, sink := connectWithTrace(ctx, t)
 			modGen, err := checksTestEnv(t, c)
 			require.NoError(t, err)
 			modGen = modGen.
@@ -248,22 +328,32 @@ func (ChecksSuite) TestChecksDirectSDK(ctx context.Context, t *testctx.T) {
 			require.NoError(t, err)
 			require.Regexp(t, typ+`\.passingCheck .*OK`, out)
 			require.Regexp(t, typ+`\.passingContainer .*OK`, out)
+			// A failing command exits 1, which is a result the engine caches, so a
+			// repeat of the test on one engine would not run it, and its spans
+			// would never arrive.
+			failing := modGen.WithEnvVariable("CACHEBUSTER", rand.Text())
 			// run a specific failing check
-			out, err = modGen.
+			out, err = failing.
 				With(daggerExecFail("--progress=report", "check", "failing-*")).
 				CombinedOutput(ctx)
 			require.Regexp(t, typ+`\.failingCheck .*ERROR`, out)
 			require.Regexp(t, typ+`\.failingContainer .*ERROR`, out)
+			require.NotContains(t, out, "workspace owner client")
 			require.NoError(t, err)
+			requireExecFailures(t, failedCheckStatuses(ctx, t, sink,
+				"dagger --progress=report check failing-*", typ+".failingCheck", typ+".failingContainer"))
 			// run all checks
-			out, err = modGen.
+			out, err = failing.
 				With(daggerExecFail("--progress=report", "check")).
 				CombinedOutput(ctx)
 			require.Regexp(t, typ+`\.passingCheck .*OK`, out)
 			require.Regexp(t, typ+`\.passingContainer .*OK`, out)
 			require.Regexp(t, typ+`\.failingCheck .*ERROR`, out)
 			require.Regexp(t, typ+`\.failingContainer .*ERROR`, out)
+			require.NotContains(t, out, "workspace owner client")
 			require.NoError(t, err)
+			requireExecFailures(t, failedCheckStatuses(ctx, t, sink,
+				"dagger --progress=report check", typ+".failingCheck", typ+".failingContainer"))
 		})
 	}
 }
@@ -317,7 +407,6 @@ func (ChecksSuite) TestChecksNoMatch(ctx context.Context, t *testctx.T) {
 }
 
 func (ChecksSuite) TestChecksViaLegacyBlueprintConfig(ctx context.Context, t *testctx.T) {
-	c := connect(ctx, t)
 	for _, tc := range []struct {
 		name string
 		path string
@@ -328,6 +417,7 @@ func (ChecksSuite) TestChecksViaLegacyBlueprintConfig(ctx context.Context, t *te
 		{"java", "hello-with-checks-java"},
 	} {
 		t.Run(tc.name, func(ctx context.Context, t *testctx.T) {
+			c, sink := connectWithTrace(ctx, t)
 			modGen, err := checksTestEnv(t, c)
 			require.NoError(t, err)
 			modGen = modGen.WithWorkdir("app").
@@ -345,19 +435,29 @@ func (ChecksSuite) TestChecksViaLegacyBlueprintConfig(ctx context.Context, t *te
 				CombinedOutput(ctx)
 			require.NoError(t, err)
 			require.Regexp(t, `Blueprint\.passingCheck .*OK`, out)
+			// A failing command exits 1, which is a result the engine caches, so a
+			// repeat of the test on one engine would not run it, and its spans
+			// would never arrive.
+			failing := modGen.WithEnvVariable("CACHEBUSTER", rand.Text())
 			// run a specific failing check
-			out, err = modGen.
+			out, err = failing.
 				With(daggerExecFail("--progress=report", "check", "failing-check")).
 				CombinedOutput(ctx)
 			require.Regexp(t, `Blueprint\.failingCheck .*ERROR`, out)
+			require.NotContains(t, out, "workspace owner client")
 			require.NoError(t, err)
+			requireExecFailures(t, failedCheckStatuses(ctx, t, sink,
+				"dagger --progress=report check failing-check", "Blueprint.failingCheck"))
 			// run all checks
-			out, err = modGen.
+			out, err = failing.
 				With(daggerExecFail("--progress=report", "check")).
 				CombinedOutput(ctx)
 			require.Regexp(t, `Blueprint\.passingCheck .*OK`, out)
 			require.Regexp(t, `Blueprint\.failingCheck .*ERROR`, out)
+			require.NotContains(t, out, "workspace owner client")
 			require.NoError(t, err)
+			requireExecFailures(t, failedCheckStatuses(ctx, t, sink,
+				"dagger --progress=report check", "Blueprint.failingCheck", "Blueprint.failingContainer"))
 		})
 	}
 }

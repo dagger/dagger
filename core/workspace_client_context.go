@@ -20,13 +20,15 @@ func withWorkspaceForEvaluation(ctx context.Context, ws dagql.ObjectResult[*Work
 	return WorkspaceToContext(ctx, ws), nil
 }
 
-// withPlanningWorkspace restores into ctx, for a run, the workspace a check or
-// generator was planned in, and that workspace's client.
+// WithPlanningWorkspace binds into ctx, for a run, the workspace that a caller
+// planned a check or generator in, and that workspace's client. A zero
+// workspace binds nothing, so the run uses ctx as it is.
 //
-// Equal inputs make one object, so a session can run one that another session
-// planned, whose client it has no record of. It then runs the object in its
-// own context.
-func withPlanningWorkspace(ctx context.Context, ws dagql.ObjectResult[*Workspace]) (context.Context, error) {
+// Only an object labelled for one caller holds a workspace (see
+// Check.__withAddress and Generator.__withWorkspace). A session can load the
+// label of another session by its ID, and has no record of that label's
+// client. It then runs the object in its own context.
+func WithPlanningWorkspace(ctx context.Context, ws dagql.ObjectResult[*Workspace]) (context.Context, error) {
 	planned, err := withWorkspaceForEvaluation(ctx, ws)
 	if errors.Is(err, ErrClientRecordNotFound) {
 		return ctx, nil

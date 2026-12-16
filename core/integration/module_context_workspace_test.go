@@ -49,7 +49,11 @@ func contextReader(ctx context.Context, t *testctx.T, source string) (workdir st
 }
 
 // plannedReport plans the check reader:report in ws and runs it. It returns
-// the planned check's ID and the failure it reports.
+// the ID of the check as the caller holds it, and the failure it reports. That
+// ID is of a label that holds ws over the plan, which equal calls share (see
+// Check.__withAddress). The labels of two workspaces made by different calls
+// are different even when the plans under them are one, so compare two of these
+// IDs with madeAlike, which looks through the label, and never as strings.
 func plannedReport(ctx context.Context, t *testctx.T, c *dagger.Client, ws *core.Workspace) (id, failure string) {
 	t.Helper()
 	wsID, err := ws.ID(ctx)
@@ -123,8 +127,10 @@ func (ModuleSuite) TestContextFileOfBoundTool(ctx context.Context, t *testctx.T)
 }
 
 // A +defaultPath file outside its module is read from the workspace a check is
-// planned in, as a +defaultPath directory is, and identifies the check by its
-// content.
+// planned in, as a +defaultPath directory is, and identifies the plan of the
+// check by its content: the plans in two workspaces are the same when that
+// file's content is, and differ when it isn't. The plans are compared through
+// their labels (see plannedReport).
 func (ModuleSuite) TestContextFileOfWorkspaceCopy(ctx context.Context, t *testctx.T) {
 	workdir, _ := contextReader(ctx, t, `type Reader {
   let x: File!
@@ -153,21 +159,25 @@ func (ModuleSuite) TestContextFileOfWorkspaceCopy(ctx context.Context, t *testct
 			base, failure := plannedReport(ctx, t, c, side.base)
 			require.Contains(t, failure, "committed x")
 
-			same, _ := plannedReport(ctx, t, c, side.same)
-			require.Equal(t, base, same, "an edit that changes nothing")
+			same, failure := plannedReport(ctx, t, c, side.same)
+			require.Contains(t, failure, "committed x")
+			require.True(t, madeAlike(t, c, base, same), "an edit that changes nothing")
 
-			other, _ := plannedReport(ctx, t, c, side.base.WithNewFile("other.txt", "edited other"))
-			require.Equal(t, base, other, "an edit of another file")
+			other, failure := plannedReport(ctx, t, c, side.base.WithNewFile("other.txt", "edited other"))
+			require.Contains(t, failure, "committed x")
+			require.True(t, madeAlike(t, c, base, other), "an edit of another file")
 
 			edited, failure := plannedReport(ctx, t, c, side.base.WithNewFile("x.txt", "edited x"))
-			require.NotEqual(t, base, edited, "an edit of the file")
 			require.Contains(t, failure, "edited x")
+			require.False(t, madeAlike(t, c, base, edited), "an edit of the file")
 		})
 	}
 }
 
 // A module of a workspace made from a checkout's commit gets that commit's
-// repository for a +defaultPath git argument.
+// repository for a +defaultPath git argument. The plan of a check changes with
+// the commit and not with an uncommitted edit. The plans are compared through
+// their labels (see plannedReport).
 func (ModuleSuite) TestContextGitOfWorkspaceCommit(ctx context.Context, t *testctx.T) {
 	workdir, commit := contextReader(ctx, t, `type Reader {
   pub report(ref: GitRef! @defaultPath(path: "/")): Void @check { raise ref.commitSha }
@@ -186,11 +196,11 @@ func (ModuleSuite) TestContextGitOfWorkspaceCommit(ctx context.Context, t *testc
 
 	parentID, failure := plannedReport(ctx, t, c, atParent)
 	require.Contains(t, failure, parentSHA)
-	require.NotEqual(t, headID, parentID, "another commit")
+	require.False(t, madeAlike(t, c, headID, parentID), "another commit")
 
 	editedID, failure := plannedReport(ctx, t, c, atHead.WithNewFile("other.txt", "edited"))
-	require.Equal(t, headID, editedID, "an uncommitted edit leaves the ref alone")
 	require.Contains(t, failure, headSHA)
+	require.True(t, madeAlike(t, c, headID, editedID), "an uncommitted edit leaves the ref alone")
 }
 
 // Planning the checks of HEAD's workspace, as a comparison does for a side,

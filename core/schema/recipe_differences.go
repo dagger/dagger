@@ -84,9 +84,14 @@ func (s *querySchema) compareRecipes(ctx context.Context, srv *dagql.Server, wal
 		}
 		// A check's address only labels it, and the shortest one depends on the
 		// other checks of its workspace. What runs is the check without it (see
-		// checkSchema.sync), so that is what is compared.
+		// checkSchema.sync), so that is what is compared. The label also holds
+		// the workspace its caller planned the check in, and the label of a
+		// generator holds just that: two callers' labels differ by their
+		// workspaces, which the plan under each leaves out.
 		if check, ok := dagql.UnwrapAs[*core.Check](res); ok && check.Unaddressed.Self() != nil {
 			res = check.Unaddressed
+		} else if generator, ok := dagql.UnwrapAs[*core.Generator](res); ok && generator.Unlabelled.Self() != nil {
+			res = generator.Unlabelled
 		}
 		loaded, err := res.ID()
 		if err != nil {

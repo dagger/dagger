@@ -15,6 +15,11 @@ import (
 )
 
 // Check is a deferred assertion and its outcome.
+//
+// The Check a module function plans holds no Workspace, so every client that
+// plans the same function shares it. A caller's label of it (see
+// Check.__withAddress) holds the workspace that caller planned it in, and the
+// plan under it as Unaddressed.
 type Check struct {
 	Assertion       dagql.Nullable[dagql.String]                   `field:"true" doc:"The assertion that is false when this check fails."`
 	Report          dagql.Nullable[dagql.ObjectResult[*Directory]] `field:"true" doc:"An optional report produced by the check."`

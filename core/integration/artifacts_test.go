@@ -1617,10 +1617,12 @@ func (ArtifactsSuite) TestChecksOfOverlaysReadTheirOwnFiles(ctx context.Context,
 }
 
 // Two sessions, each with a checkout of its own bound to the same tool, plan
-// one and the same check and generator. The session that runs one must not need
-// the session that planned it.
+// one and the same check and generator. Each gets a label of its own, which
+// holds its checkout, over the plan the two share. The session that runs one
+// must not need the session that planned it.
 func (ArtifactsSuite) TestSessionsRunTheChecksTheyShare(ctx context.Context, t *testctx.T) {
 	type planned struct {
+		client    *dagger.Client
 		check     *core.Check
 		generator *core.Generator
 		ids       []core.ID
@@ -1641,6 +1643,7 @@ func (ArtifactsSuite) TestSessionsRunTheChecksTheyShare(ctx context.Context, t *
 		tools := artifactValue[*core.LLM](ctx, t, c, source.AsWorkspace().Artifacts().FilterURI("dag://tool/tools").One())
 		bound := tools.WithWorkspace(dag.CurrentWorkspace()).Artifacts()
 		p := planned{
+			client:    c,
 			check:     artifactValue[*core.Check](ctx, t, c, bound.FilterURI("dag://tool/verify").One()),
 			generator: artifactValue[*core.Generator](ctx, t, c, bound.FilterURI("dag://tool/generate").One()),
 		}
@@ -1653,12 +1656,100 @@ func (ArtifactsSuite) TestSessionsRunTheChecksTheyShare(ctx context.Context, t *
 	}
 	first := plan()
 	second := plan()
-	require.Equal(t, first.ids, second.ids, "the two sessions share the check and the generator")
+	for i, what := range []string{"check", "generator"} {
+		require.NotEqual(t, first.ids[i], second.ids[i], "the two sessions label the %s with their own checkouts", what)
+	}
+	pairs, raw := recipeDifferences(t, second.client, []string{string(first.ids[0]), string(first.ids[1])}, []string{string(second.ids[0]), string(second.ids[1])})
+	require.Len(t, pairs, 2, raw)
+	for i, what := range []string{"check", "generator"} {
+		require.Empty(t, pairs[i].Error, raw)
+		require.True(t, pairs[i].Same, "the two sessions plan different %ss: %s", what, raw)
+	}
 
 	requireCheckPasses(ctx, t, second.check)
 	empty, err := second.generator.Changeset().IsEmpty(ctx)
 	require.NoError(t, err)
 	require.False(t, empty)
+
+	// The second session loads the labels of the first by their IDs, which hold
+	// the first's checkout. It has no record of the client that supplied that
+	// checkout, so it runs them in its own context.
+	requireCheckPasses(ctx, t, core.Ref[*core.Check](core.NewQuery(second.client), first.ids[0]))
+	empty, err = core.Ref[*core.Generator](core.NewQuery(second.client), first.ids[1]).Changeset().IsEmpty(ctx)
+	require.NoError(t, err)
+	require.False(t, empty)
+}
+
+// Sibling clients of one session plan one and the same check and generator of
+// a module that runs as a container. One client plans and exits. Another plans
+// them too, to compare, and later clients run them first. A client that runs them
+// must run them as itself, though the first planned them.
+func (ArtifactsSuite) TestSiblingClientsRunThePlansTheyShare(ctx context.Context, t *testctx.T) {
+	c := connect(ctx, t)
+	env, err := checksTestEnv(t, c)
+	require.NoError(t, err)
+	checkout := env.WithWorkdir("hello-with-generate-checks")
+	// Each exec is a client of its own, and the env variable keeps two execs
+	// that are otherwise equal from sharing one result.
+	client := func(name string) *core.Container { return checkout.WithEnvVariable("CLIENT", name) }
+	type planned struct{ Check, Generator string }
+	plan := func(ctr *core.Container) planned {
+		t.Helper()
+		out, err := ctr.With(daggerQuery(`{currentWorkspace{artifacts{
+  check: filterUri(uri:"dag://#HelloWithGenerateChecks.passingCheck"){one{value{id}}}
+  generator: filterUri(uri:"dag://#HelloWithGenerateChecks.nonEmptyGenerate"){one{value{id}}}
+}}}`)).Stdout(ctx)
+		require.NoError(t, err)
+		var res struct {
+			CurrentWorkspace struct {
+				Artifacts struct {
+					Check, Generator struct {
+						One struct{ Value struct{ ID string } }
+					}
+				}
+			}
+		}
+		require.NoError(t, json.Unmarshal([]byte(out), &res))
+		artifacts := res.CurrentWorkspace.Artifacts
+		return planned{Check: artifacts.Check.One.Value.ID, Generator: artifacts.Generator.One.Value.ID}
+	}
+	first := plan(client("first"))
+	second := plan(client("second"))
+
+	// Each client labels the plans with its own workspace, and the plans are one.
+	require.NotEqual(t, first.Check, second.Check, "the two clients label the check with their own workspaces")
+	require.NotEqual(t, first.Generator, second.Generator, "the two clients label the generator with their own workspaces")
+	pairs, raw := recipeDifferences(t, c, []string{first.Check, first.Generator}, []string{second.Check, second.Generator})
+	require.Len(t, pairs, 2, raw)
+	for _, pair := range pairs {
+		require.Empty(t, pair.Error, raw)
+		require.True(t, pair.Same, "the two clients plan different checks or generators: %s", raw)
+	}
+
+	// run is a nested dagger command that must succeed, and says why when it
+	// does not: its output, which the exec's own error leaves out.
+	run := func(ctx context.Context, t *testctx.T, ctr *core.Container, args ...string) (*core.Container, string) {
+		t.Helper()
+		ran := ctr.WithExec(append([]string{"dagger"}, args...), core.ContainerWithExecOpts{Expect: core.ReturnTypeAny})
+		out, err := ran.CombinedOutput(ctx)
+		require.NoError(t, err)
+		code, err := ran.ExitCode(ctx)
+		require.NoError(t, err)
+		require.Zero(t, code, out)
+		return ran, out
+	}
+
+	t.Run("check", func(ctx context.Context, t *testctx.T) {
+		_, out := run(ctx, t, client("second"), "--progress=report", "check", "passing-check")
+		require.Regexp(t, `HelloWithGenerateChecks\.passingCheck .*OK`, out)
+	})
+
+	t.Run("generator", func(ctx context.Context, t *testctx.T) {
+		generated, _ := run(ctx, t, client("second"), "generate", "non-empty-generate", "-y")
+		contents, err := generated.File("generated.txt").Contents(ctx)
+		require.NoError(t, err)
+		require.Equal(t, "this file was generated", contents)
+	})
 }
 
 // A check's run sees what its planning saw: an optional Git argument that the
