@@ -147,6 +147,9 @@ func TestPlanDotEnv(t *testing.T) {
 			"`GREETING`: another constructor argument of the module stays in .env",
 		}},
 		{"PORT=8080\nDB_URL=x\n", greeter(loaded(""), nil), []string{"no installed module reads `DB_URL`, `PORT`"}},
+		{"GREETING=env://LANG\n", greeter(loaded(""), nil), []string{
+			"`GREETING`: a setting reads an env:// value from the caller's environment, where .env passed the text",
+		}},
 	} {
 		p := plan(tc.contents, tc.module)
 		require.Equal(t, tc.kept, p.kept, tc.contents)

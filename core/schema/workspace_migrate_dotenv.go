@@ -445,6 +445,11 @@ func (t *dotEnvTarget) convert(dag *dagql.Server, mod *core.Module) string {
 	if t.elemTypeDef().Kind == core.TypeDefKindObject && isHostPath(t.entry.DefaultValue) {
 		return "it is an absolute or home path on the host"
 	}
+	if s, ok := t.entry.DefaultValue.(string); ok && t.Function == nil && t.elemTypeDef().Kind != core.TypeDefKindObject {
+		if name, isEnv := strings.CutPrefix(s, "env://"); isEnv && name != "" {
+			return "a setting reads an env:// value from the caller's environment, where .env passed the text"
+		}
+	}
 	return ""
 }
 
