@@ -920,6 +920,15 @@ func (fn *ModuleFunction) DynamicInputsForCall(
 		}
 	}
 
+	// The kind of source the module reads its context from keys every call of
+	// it: a function reads that context through its own contextual arguments
+	// and through the functions it calls (see contextKindInput).
+	if kind := contextKind(fn.mod.Self()); kind != "" {
+		if err := req.SetImplicitInput(ctx, contextKindInput, dagql.NewString(kind)); err != nil {
+			return err
+		}
+	}
+
 	return setDeclaredClientsInputs(ctx, fn.mod.Self(), req)
 }
 
