@@ -52,9 +52,16 @@ func resolveModuleRef(ctx context.Context, address *core.Address, typeName strin
 	ctx = core.WorkspaceToContext(ctx, ws)
 	old := legacyref.From(addr, parsed)
 	include := old.Include()
-	artifact, schema, err := resolveWorkspaceArtifactIn(ctx, ws, parsed, addr, include)
-	if include != nil && errors.Is(err, core.ErrNoArtifactMatch) {
-		artifact, schema, err = resolveWorkspaceArtifactIn(ctx, ws, parsed, addr, nil)
+	// A matrix without a path loads only the modules that can supply it. A
+	// short type key names no module, so when a narrowed load matches nothing,
+	// resolve against every module.
+	var matrices []string
+	if parsed.Path == "" && parsed.Matrix != "" {
+		matrices = []string{parsed.Matrix}
+	}
+	artifact, schema, err := resolveWorkspaceArtifactIn(ctx, ws, parsed, addr, include, matrices)
+	if (include != nil || matrices != nil) && errors.Is(err, core.ErrNoArtifactMatch) {
+		artifact, schema, err = resolveWorkspaceArtifactIn(ctx, ws, parsed, addr, nil, nil)
 	}
 	if err != nil {
 		return true, err
@@ -104,9 +111,12 @@ func hasModuleRefScope(address *core.Address) bool {
 	return address.BoundWorkspace.Self() != nil || dagaddress.IsAddress(address.Value)
 }
 
-func resolveWorkspaceArtifactIn(ctx context.Context, ws dagql.ObjectResult[*core.Workspace], parsed *dagaddress.Address, uri string, include []string) (*core.Artifact, *core.Artifacts, error) {
+// resolveWorkspaceArtifactIn is Workspace.artifacts(include: include,
+// matrices).filterUri(uri).one(). A matrix include narrows module loading to
+// the modules that can supply it (core.MatrixSuppliers).
+func resolveWorkspaceArtifactIn(ctx context.Context, ws dagql.ObjectResult[*core.Workspace], parsed *dagaddress.Address, uri string, include, matrices []string) (*core.Artifact, *core.Artifacts, error) {
 	// Share discovery across calls that resolve an address in this session.
-	artifacts, err := (&workspaceSchema{}).sessionArtifacts(ctx, ws, include)
+	artifacts, err := (&workspaceSchema{}).sessionArtifacts(ctx, ws, include, matrices)
 	if err != nil {
 		return nil, nil, fmt.Errorf("resolve %q: %w", uri, err)
 	}

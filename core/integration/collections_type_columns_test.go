@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 
+	"dagger.io/dagger"
 	"dagger.io/dagger/core"
 	"github.com/dagger/testctx"
 	"github.com/stretchr/testify/require"
@@ -763,6 +764,11 @@ func (*Cell) Check() { panic("cell check must stay deferred") }
 // cannot, so the address of a row depends on what the session loads. A skipped
 // install does not change that: its checks leave the listing, and the other
 // install's keys keep their qualifier in the whole workspace.
+//
+// A matrix include loads both installs, because the names of both begin the
+// matrix's type, so its rows are the whole workspace's. A matrix of the type
+// that alpha's nested collection of Parts holds starts with alpha only: it
+// loads alpha alone, and lists the outer key without the install's qualifier.
 func (CollectionsSuite) TestCollidingInstallNamesQualifyKeysOnlyInTheWholeWorkspace(ctx context.Context, t *testctx.T) {
 	c := connect(ctx, t)
 	const source = `package main
@@ -780,53 +786,342 @@ func (*%[2]s) Get(name string) *%[3]s { return &%[3]s{} }
 type %[3]s struct{}
 // +check
 func (*%[3]s) Verify() error { panic("check must stay deferred") }
+%[4]s`
+	const parts = `
+func (*TeamSample) Parts() *Parts { return &Parts{Keys: []string{"x", "y"}} }
+
+// +collection
+type Parts struct {
+  // +keys
+  Keys []string
+}
+func (*Parts) Get(name string) *Part { return &Part{} }
+
+type Part struct{}
+// +check
+func (*Part) Verify() error { panic("check must stay deferred") }
 `
-	base := goGitBase(t, c).WithWorkdir("/work")
-	for _, module := range []struct{ name, root, collection, item string }{
-		{"alpha", "Alpha", "TeamSamples", "TeamSample"},
-		{"alpha-team", "AlphaTeam", "Samples", "Sample"},
+	base := goGitBase(t, c).WithDirectory("/work", core.NewQuery(c).Directory()).WithWorkdir("/work")
+	for _, module := range []struct{ name, root, collection, item, extra string }{
+		{"alpha", "Alpha", "TeamSamples", "TeamSample", parts},
+		{"alpha-team", "AlphaTeam", "Samples", "Sample", ""},
 	} {
 		base = base.
 			WithNewFile(module.name+"/dagger.json", fmt.Sprintf(`{"name":%q,"engineVersion":"v1.0.0-beta.20","sdk":{"source":"go"},"source":"."}`, module.name)).
 			WithNewFile(module.name+"/go.mod", "module dagger/"+module.name+"\n\ngo 1.26.6\n").
-			WithNewFile(module.name+"/main.go", fmt.Sprintf(source, module.root, module.collection, module.item))
+			WithNewFile(module.name+"/main.go", fmt.Sprintf(source, module.root, module.collection, module.item, module.extra))
 	}
-	type listing struct{ Items []struct{ URI string } }
-	rows := func(config string) (full, alpha, team []string) {
+	// rows lists the checks of the whole workspace and of each install, and the
+	// matrices of the sample and of the part, with the module the session loaded.
+	type rowSet struct{ full, alpha, team, matrix, nested []string }
+	rows := func(config string) rowSet {
 		out, err := base.WithNewFile("dagger.toml", config).With(workspaceSelectionDaggerQuery(`{ currentWorkspace {
   full: artifacts { filterTypes(types: ["Check"]) { items { uri } } }
   alpha: artifacts(include: ["alpha"]) { filterTypes(types: ["Check"]) { items { uri } } }
   team: artifacts(include: ["alpha-team"]) { filterTypes(types: ["Check"]) { items { uri } } }
+  matrix: artifacts(include: ["dag://#AlphaTeamSample.verify"]) { items { uri } }
+  nested: artifacts(include: ["dag://#AlphaPart.verify"]) { items { uri } }
 } }`, "-m", "core")).Stdout(ctx)
 		require.NoError(t, err)
-		var decoded struct {
-			CurrentWorkspace struct {
-				Full, Alpha, Team struct{ FilterTypes listing }
+		uris := matrixURIs(t, out)
+		return rowSet{uris["full"], uris["alpha"], uris["team"], uris["matrix"], uris["nested"]}
+	}
+	// samples keeps the rows of the sample matrix, as the parts' rows are
+	// listed beside them.
+	samples := func(uris []string) []string {
+		kept := []string{}
+		for _, uri := range uris {
+			if strings.HasPrefix(uri, "dag://#AlphaTeamSample.verify") {
+				kept = append(kept, uri)
 			}
 		}
-		require.NoError(t, json.Unmarshal([]byte(out), &decoded))
-		uris := func(l listing) []string {
-			uris := []string{}
-			for _, item := range l.Items {
-				uris = append(uris, item.URI)
+		return kept
+	}
+	partRows := func(uris []string) []string {
+		kept := []string{}
+		for _, uri := range uris {
+			if strings.HasPrefix(uri, "dag://#AlphaPart.verify") {
+				kept = append(kept, uri)
 			}
-			return uris
 		}
-		return uris(decoded.CurrentWorkspace.Full.FilterTypes), uris(decoded.CurrentWorkspace.Alpha.FilterTypes), uris(decoded.CurrentWorkspace.Team.FilterTypes)
+		return kept
 	}
 	const row = "dag://#AlphaTeamSample.verify&alpha-team-sample="
 	bare := []string{row + "one", row + "two"}
 
 	t.Run("both installs", func(ctx context.Context, t *testctx.T) {
-		full, alpha, team := rows("[modules.alpha]\nsource = \"./alpha\"\n[modules.alpha-team]\nsource = \"./alpha-team\"\n")
-		require.ElementsMatch(t, []string{row + "alpha.one", row + "alpha.two", row + "alpha-team.one", row + "alpha-team.two"}, full)
-		require.ElementsMatch(t, bare, alpha)
-		require.ElementsMatch(t, bare, team)
+		got := rows("[modules.alpha]\nsource = \"./alpha\"\n[modules.alpha-team]\nsource = \"./alpha-team\"\n")
+		qualified := []string{row + "alpha.one", row + "alpha.two", row + "alpha-team.one", row + "alpha-team.two"}
+		require.ElementsMatch(t, qualified, samples(got.full))
+		require.ElementsMatch(t, bare, samples(got.alpha))
+		require.ElementsMatch(t, bare, samples(got.team))
+		require.ElementsMatch(t, qualified, got.matrix, "the matrix loads both installs, as the whole workspace does")
+
+		// The nested matrix starts with alpha's name only, so it loads alpha
+		// alone and its outer key has no qualifier. The whole workspace's has it.
+		require.Len(t, partRows(got.full), 4)
+		for _, uri := range partRows(got.full) {
+			require.Regexp(t, `alpha-team-sample=alpha\.(one|two)&`, uri)
+		}
+		require.Len(t, got.nested, 4)
+		for _, uri := range got.nested {
+			require.Regexp(t, `alpha-team-sample=(one|two)&`, uri)
+		}
+		require.ElementsMatch(t, partRows(got.alpha), got.nested)
 	})
 	t.Run("one install's checks are skipped", func(ctx context.Context, t *testctx.T) {
-		full, alpha, team := rows("[modules.alpha]\nsource = \"./alpha\"\n[modules.alpha-team]\nsource = \"./alpha-team\"\ncheck.skip = [\"samples\"]\n")
-		require.ElementsMatch(t, []string{row + "alpha.one", row + "alpha.two"}, full)
-		require.ElementsMatch(t, bare, alpha)
-		require.Empty(t, team)
+		got := rows("[modules.alpha]\nsource = \"./alpha\"\n[modules.alpha-team]\nsource = \"./alpha-team\"\ncheck.skip = [\"samples\"]\n")
+		require.ElementsMatch(t, []string{row + "alpha.one", row + "alpha.two"}, samples(got.full))
+		require.ElementsMatch(t, bare, samples(got.alpha))
+		require.Empty(t, got.team)
+		require.ElementsMatch(t, samples(got.full), got.matrix)
 	})
+}
+
+// matrixModule is a Go module of a workspace for the discovery tests.
+type matrixModule struct{ name, source string }
+
+// matrixWorkspace is a workspace that installs each module from its own
+// directory, with config after the installs.
+func matrixWorkspace(t *testctx.T, c *dagger.Client, config string, modules ...matrixModule) *core.Container {
+	t.Helper()
+	dir := core.NewQuery(c).Directory()
+	toml := ""
+	for _, module := range modules {
+		toml += fmt.Sprintf("[modules.%s]\nsource = \"./%[1]s\"\n", module.name)
+		dir = dir.
+			WithNewFile(module.name+"/dagger.json", fmt.Sprintf(`{"name":%q,"engineVersion":"v1.0.0-beta.20","sdk":{"source":"go"},"source":"."}`, module.name)).
+			WithNewFile(module.name+"/go.mod", "module dagger/"+module.name+"\n\ngo 1.26.6\n").
+			WithNewFile(module.name+"/main.go", module.source)
+	}
+	dir = dir.WithNewFile("dagger.toml", toml+config)
+	return goGitBase(t, c).WithDirectory("/work", dir).WithWorkdir("/work").WithEnvVariable("NO_COLOR", "1")
+}
+
+// matrixDiscovery runs the query in a new session of ctr, and returns its
+// result and its plain progress, which lists the modules the session loads.
+func matrixDiscovery(ctx context.Context, t *testctx.T, ctr *core.Container, query string, args ...string) (result, progress string) {
+	t.Helper()
+	ran := ctr.WithExec(append([]string{"dagger", "--progress=plain", "-vvv", "query", "-m", "core"}, args...), core.ContainerWithExecOpts{Stdin: query})
+	result, err := ran.Stdout(ctx)
+	require.NoError(t, err)
+	progress, err = ran.Stderr(ctx)
+	require.NoError(t, err)
+	return result, progress
+}
+
+// matrixURIs decodes the uris of the listings that a discovery query aliases.
+func matrixURIs(t *testctx.T, result string) map[string][]string {
+	t.Helper()
+	var decoded struct {
+		CurrentWorkspace map[string]json.RawMessage
+	}
+	require.NoError(t, json.Unmarshal([]byte(result), &decoded), result)
+	uris := map[string][]string{}
+	for alias, raw := range decoded.CurrentWorkspace {
+		var listing struct {
+			FilterTypes *struct{ Items []struct{ URI string } }
+			Items       []struct{ URI string }
+		}
+		require.NoError(t, json.Unmarshal(raw, &listing), alias)
+		items := listing.Items
+		if listing.FilterTypes != nil {
+			items = listing.FilterTypes.Items
+		}
+		uris[alias] = []string{}
+		for _, item := range items {
+			uris[alias] = append(uris[alias], item.URI)
+		}
+	}
+	return uris
+}
+
+// A discovery of a matrix loads the installs that can supply it: every type of
+// a module starts with the module's name, so the matrix of AlphaSample can
+// come from an install named alpha, and from none that the type's name does not
+// begin with. A broken install that cannot supply it is neither loaded nor
+// reported, so the rows are the ones that the install's own discovery lists.
+func (CollectionsSuite) TestMatrixIncludeLoadsOnlyTheModulesThatCanSupplyIt(ctx context.Context, t *testctx.T) {
+	c := connect(ctx, t)
+	const alpha = `package main
+
+type Alpha struct{}
+func (*Alpha) Samples() *Samples { return &Samples{Keys: []string{"one", "two"}} }
+
+// +collection
+type Samples struct {
+  // +keys
+  Keys []string
+}
+func (*Samples) Get(name string) *Sample { return &Sample{} }
+
+type Sample struct{}
+// +check
+func (*Sample) Verify() error { panic("check must stay deferred") }
+`
+	const gamma = `package main
+
+type Gamma struct{}
+// +check
+func (*Gamma) Verify() error { panic("check must stay deferred") }
+`
+	base := matrixWorkspace(t, c, "",
+		matrixModule{"alpha", alpha},
+		matrixModule{"beta", "package main\ntype Beta struct{}\nthis is invalid Go\n"},
+		matrixModule{"gamma", gamma})
+	all := []string{"alpha", "beta", "gamma"}
+	want := []string{"dag://#AlphaSample.verify&alpha-sample=one", "dag://#AlphaSample.verify&alpha-sample=two"}
+
+	t.Run("a matrix of one module", func(ctx context.Context, t *testctx.T) {
+		query := `{ currentWorkspace {
+  matrix: artifacts(include: ["dag://#AlphaSample.verify"]) { items { uri } }
+  scoped: artifacts(include: ["alpha"]) { filterTypes(types: ["Check"]) { items { uri } } }
+} }`
+		result, progress := matrixDiscovery(ctx, t, base, query)
+		require.Equal(t, []string{"alpha"}, loadedModules(progress, all...), progress)
+		require.NotContains(t, progress, "this is invalid Go")
+		uris := matrixURIs(t, result)
+		require.ElementsMatch(t, want, uris["matrix"])
+		require.ElementsMatch(t, want, uris["scoped"], "the rows are the install's own")
+
+		// A second session lists the same rows, from the same loads.
+		result, progress = matrixDiscovery(ctx, t, base, query)
+		require.Equal(t, []string{"alpha"}, loadedModules(progress, all...), progress)
+		require.ElementsMatch(t, want, matrixURIs(t, result)["matrix"])
+	})
+	t.Run("a matrix and the path of another module", func(ctx context.Context, t *testctx.T) {
+		_, progress := matrixDiscovery(ctx, t, base, `{ currentWorkspace {
+  artifacts(include: ["gamma", "dag://#AlphaSample.verify"]) { items { path } }
+} }`)
+		require.Equal(t, []string{"alpha", "gamma"}, loadedModules(progress, all...), progress)
+	})
+	t.Run("a matrix that no install supplies loads every module", func(ctx context.Context, t *testctx.T) {
+		result, progress := matrixDiscovery(ctx, t, base, `{ currentWorkspace {
+  artifacts(include: ["dag://#Typo.verify"]) { items { path loadError } }
+} }`)
+		require.Equal(t, all, loadedModules(progress, all...), progress)
+		var decoded struct {
+			CurrentWorkspace struct {
+				Artifacts struct{ Items []struct{ LoadError *string } }
+			}
+		}
+		require.NoError(t, json.Unmarshal([]byte(result), &decoded), result)
+		require.True(t, slices.ContainsFunc(decoded.CurrentWorkspace.Artifacts.Items, func(item struct{ LoadError *string }) bool {
+			return item.LoadError != nil && *item.LoadError != ""
+		}), "the broken module's failure is listed, as it is in the whole workspace: %s", result)
+	})
+}
+
+// A matrix that starts with a core type can come from any module, whatever the
+// installs are named: a module named fi has the name that File starts with, and
+// supplies none of the Files. Every module loads, so the Files of the other
+// modules are listed as the whole workspace lists them.
+func (CollectionsSuite) TestMatrixIncludeOfACoreTypeLoadsEveryModule(ctx context.Context, t *testctx.T) {
+	c := connect(ctx, t)
+	const files = `package main
+
+import "dagger/%s/internal/dagger"
+
+type %s struct{}
+func (*%s) %s() *%s { return &%s{Keys: []string{"one", "two"}} }
+
+// +collection
+type %s struct {
+  // +keys
+  Keys []string
+}
+func (*%s) Get(name string) *dagger.File {
+	return dag.Directory().WithNewFile(name+".txt", name).File(name + ".txt")
+}
+`
+	const fi = `package main
+
+type Fi struct{}
+// +check
+func (*Fi) Verify() error { panic("check must stay deferred") }
+`
+	base := matrixWorkspace(t, c, "",
+		matrixModule{"alpha", fmt.Sprintf(files, "alpha", "Alpha", "Alpha", "Packages", "Packages", "Packages", "Packages", "Packages")},
+		matrixModule{"beta", fmt.Sprintf(files, "beta", "Beta", "Beta", "Dependencies", "Dependencies", "Dependencies", "Dependencies", "Dependencies")},
+		matrixModule{"fi", fi})
+	result, progress := matrixDiscovery(ctx, t, base, `{ currentWorkspace {
+  matrix: artifacts(include: ["dag://#File"]) { items { uri } }
+  whole: artifacts { filterTypes(types: ["File"]) { items { uri } } }
+} }`)
+	require.Equal(t, []string{"alpha", "beta", "fi"}, loadedModules(progress, "alpha", "beta", "fi"), progress)
+	uris := matrixURIs(t, result)
+	require.Len(t, uris["matrix"], 4)
+	require.ElementsMatch(t, uris["whole"], uris["matrix"])
+}
+
+// A module the client serves beside the workspace's installs (dagger -m) is no
+// install of the workspace. A matrix of its types still lists it, when an
+// install's name also begins the type's name.
+func (CollectionsSuite) TestMatrixIncludeKeepsTheModulesOfTheClient(ctx context.Context, t *testctx.T) {
+	c := connect(ctx, t)
+	module := func(name, typeName string) *core.Directory {
+		return core.NewQuery(c).Directory().
+			WithNewFile("dagger.json", `{"name":"`+name+`","sdk":{"source":"dang"}}`).
+			WithNewFile("main.dang", "\ntype "+typeName+" {\n  pub verify: Void @check {\n    null\n  }\n}\n")
+	}
+	base := goGitBase(t, c).
+		WithDirectory("/work", core.NewQuery(c).Directory().
+			WithNewFile("dagger.toml", "[modules.extra]\nsource = \"./extra\"\n").
+			WithDirectory("extra", module("extra", "Extra"))).
+		WithDirectory("/extra-a", module("extra-a", "ExtraA")).
+		WithWorkdir("/work").WithEnvVariable("NO_COLOR", "1")
+	// The client's module is the main module of the session, so its paths are
+	// short (verify), and its address names it.
+	ran := base.WithExec([]string{"dagger", "--progress=plain", "-vvv", "query", "-m", "/extra-a"}, core.ContainerWithExecOpts{
+		Stdin: `{ currentWorkspace {
+  matrix: artifacts(include: ["dag://#ExtraA.verify"]) { items { uri } }
+  whole: artifacts { items { uri } }
+} }`,
+	})
+	result, err := ran.Stdout(ctx)
+	require.NoError(t, err)
+	uris := matrixURIs(t, result)
+	require.Contains(t, uris["whole"], "dag://#ExtraA.verify", "the whole workspace lists the client's module")
+	require.Equal(t, []string{"dag://#ExtraA.verify"}, uris["matrix"])
+}
+
+// A setting names a File by the item type that the module's own collection
+// of Files was labelled by: ?file=one binds to the only collection of Files,
+// and the module that reads the setting evaluates it to the file's contents.
+func (CollectionsSuite) TestItemTypeNameAliasResolvesInASetting(ctx context.Context, t *testctx.T) {
+	c := connect(ctx, t)
+	const alpha = `package main
+
+import "dagger/alpha/internal/dagger"
+
+type Alpha struct{}
+func (*Alpha) Packages() *Packages { return &Packages{Keys: []string{"one", "two"}} }
+
+// +collection
+type Packages struct {
+  // +keys
+  Keys []string
+}
+func (*Packages) Get(name string) *dagger.File {
+	return dag.Directory().WithNewFile(name+".txt", name).File(name + ".txt")
+}
+`
+	for _, tc := range []struct{ name, address string }{
+		{"a path with the item type name", "dag+file://alpha/packages?file=one"},
+		{"a matrix of the core type", "dag://#File&alpha-packages=one"},
+	} {
+		t.Run(tc.name, func(ctx context.Context, t *testctx.T) {
+			dir := core.NewQuery(c).Directory().
+				WithNewFile("dagger.toml", "[modules.alpha]\nsource = \"./alpha\"\n[modules.consumer]\nsource = \"./consumer\"\nsettings.input = \""+tc.address+"\"\n").
+				WithNewFile("alpha/dagger.json", `{"name":"alpha","engineVersion":"v1.0.0-beta.20","sdk":{"source":"go"},"source":"."}`).
+				WithNewFile("alpha/go.mod", "module dagger/alpha\n\ngo 1.26.6\n").
+				WithNewFile("alpha/main.go", alpha).
+				WithNewFile("consumer/dagger-module.toml", "name = \"consumer\"\nengineVersion = \"v1.0.0-beta.20\"\n[runtime]\nsource = \"dang\"\n").
+				WithNewFile("consumer/main.dang", "type Consumer {\n  pub input: File!\n  pub contents: String! { input.contents }\n}\n")
+			out, err := goGitBase(t, c).WithDirectory("/work", dir).WithWorkdir("/work").
+				With(daggerExec("call", "consumer", "contents")).Stdout(ctx)
+			require.NoError(t, err)
+			require.Equal(t, "one", strings.TrimSpace(out))
+		})
+	}
 }

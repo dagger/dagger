@@ -1157,6 +1157,74 @@ source = "../%s"
 	}
 }
 
+// The matrices of the workspace's SDKs, WorkspaceSDK.generate and its stale
+// check, are built from the [sdks.*] configuration, and no module supplies
+// them: a module's collection of WorkspaceSDK items contributes the items and
+// nothing under them. A discovery of one of them loads no module, and lists the
+// rows the whole workspace lists for it.
+func (ChecksSuite) TestChecksSyntheticSDKGenerateMatrixLoadsNoModule(ctx context.Context, t *testctx.T) {
+	c := connect(ctx, t)
+	const config = `[modules.alpha-sdk]
+source = ".dagger/modules/alpha-sdk"
+
+[sdks.alpha]
+module = "alpha-sdk"
+
+[sdks.alpha.scopes."alpha"]
+is-module = true
+name = "alpha"
+
+[modules.beta-sdk]
+source = ".dagger/modules/beta-sdk"
+
+[sdks.beta]
+module = "beta-sdk"
+
+[sdks.beta.scopes."beta"]
+clients = ["./alpha"]
+`
+	base := workspaceFixture(t, c, "sdk-generate-check").
+		WithNewFile("dagger.toml", config).
+		WithEnvVariable("NO_COLOR", "1")
+	discover := func(ctx context.Context, t *testctx.T, artifacts string) (uris []string, progress string) {
+		t.Helper()
+		ran := base.WithExec([]string{"dagger", "--progress=plain", "-vvv", "query", "-m", "core"}, core.ContainerWithExecOpts{
+			Stdin: `{ currentWorkspace { artifacts` + artifacts + ` { items { uri } } } }`,
+		})
+		out, err := ran.Stdout(ctx)
+		require.NoError(t, err)
+		progress, err = ran.Stderr(ctx)
+		require.NoError(t, err)
+		var decoded struct {
+			CurrentWorkspace struct {
+				Artifacts struct{ Items []struct{ URI string } }
+			}
+		}
+		require.NoError(t, json.Unmarshal([]byte(out), &decoded), out)
+		for _, item := range decoded.CurrentWorkspace.Artifacts.Items {
+			uris = append(uris, item.URI)
+		}
+		return uris, progress
+	}
+	rows := func(matrix string) []string {
+		return []string{matrix + "&module=alpha-sdk", matrix + "&module=beta-sdk"}
+	}
+	for _, matrix := range []string{"dag://#WorkspaceSDK.generate.stale", "dag://#WorkspaceSDK.generate"} {
+		t.Run(matrix, func(ctx context.Context, t *testctx.T) {
+			uris, progress := discover(ctx, t, `(include: ["`+matrix+`"])`)
+			require.Empty(t, loadedModules(progress, "alpha-sdk", "beta-sdk"), progress)
+			require.ElementsMatch(t, rows(matrix), uris)
+		})
+	}
+	t.Run("the whole workspace loads the SDKs' modules and lists the same rows", func(ctx context.Context, t *testctx.T) {
+		whole, progress := discover(ctx, t, ``)
+		require.Equal(t, []string{"alpha-sdk", "beta-sdk"}, loadedModules(progress, "alpha-sdk", "beta-sdk"), progress)
+		for _, uri := range rows("dag://#WorkspaceSDK.generate.stale") {
+			require.Contains(t, whole, uri)
+		}
+	})
+}
+
 // TestChecksSyntheticSDKGenerateAsCheck covers the check `dagger check`
 // derives from an engine-injected SDK generator. A module-declared +generate
 // function has always produced such a check; a workspace that moved to its

@@ -753,9 +753,9 @@ func (s *workspaceSchema) artifacts(ctx context.Context, parent dagql.ObjectResu
 		return nil, err
 	}
 	if len(matrices) == 0 {
-		return s.collectArtifacts(ctx, parent, include)
+		return s.collectArtifacts(ctx, parent, include, nil)
 	}
-	all, err := s.collectArtifacts(ctx, parent, nil)
+	all, err := s.collectArtifacts(ctx, parent, paths, matrices)
 	if err != nil {
 		return nil, err
 	}
@@ -781,14 +781,16 @@ func (s *workspaceSchema) artifactsCacheKey(ctx context.Context, parent dagql.Ob
 		return err
 	}
 	include := workspaceIncludePatterns(args.Include)
-	_, matrices, err := core.ArtifactIncludes(include)
+	paths, matrices, err := core.ArtifactIncludes(include)
 	if err != nil {
 		return err
 	}
 	if len(matrices) > 0 {
-		include = nil
+		// The matrices narrow the modules the discovery loads, as they do for
+		// artifacts, so its key covers the same modules.
+		include = paths
 	}
-	inputs, err := s.artifactDiscoveryInputs(ctx, parent, artifactModuleIncludes(include))
+	inputs, err := s.artifactDiscoveryInputs(ctx, parent, artifactModuleIncludes(include), matrices)
 	if err != nil {
 		return err
 	}
@@ -816,26 +818,57 @@ type artifactDiscoveryInputs struct {
 
 // artifactDiscoveryInputs reads them with ctx already in the workspace's
 // client context (see withWorkspaceClientContext).
-func (s *workspaceSchema) artifactDiscoveryInputs(ctx context.Context, parent dagql.ObjectResult[*core.Workspace], include []string) (*artifactDiscoveryInputs, error) {
+func (s *workspaceSchema) artifactDiscoveryInputs(ctx context.Context, parent dagql.ObjectResult[*core.Workspace], include, matrices []string) (*artifactDiscoveryInputs, error) {
 	cfg, err := workspaceEffectiveConfig(ctx, parent.Self())
 	if err != nil {
 		return nil, err
 	}
-	mods, failures, err := s.workspaceTargetModules(ctx, parent, include, core.ModuleLoadRepairing)
+	// The matrices narrow the modules to load to the installs that can supply
+	// them, besides the modules the include patterns name (see
+	// core.MatrixSuppliers). When none can, as for a typo, every module loads.
+	load := include
+	var supplies func(name string) bool
+	if len(matrices) > 0 {
+		suppliers := core.NewMatrixSuppliers(matrices, coreObjectType(ctx))
+		var installs []string
+		for name := range cfg.Modules {
+			if suppliers.Can(name) {
+				installs = append(installs, name)
+			}
+		}
+		slices.Sort(installs)
+		switch {
+		case suppliers.None():
+			// The rows of the workspace's SDKs come from the configuration.
+			if len(include) == 0 {
+				mains, err := workspaceMainNames(ctx, parent.Self())
+				if err != nil {
+					return nil, err
+				}
+				return &artifactDiscoveryInputs{cfg: cfg, mains: mains}, nil
+			}
+		case suppliers.Any() || len(installs) == 0:
+			load = nil
+		default:
+			load = append(slices.Clone(include), installs...)
+			supplies = suppliers.Can
+		}
+	}
+	mods, failures, err := s.workspaceTargetModules(ctx, parent, load, core.ModuleLoadRepairing)
 	if err != nil {
 		return nil, err
 	}
-	mods = includedWorkspaceModules(cfg, mods, include)
+	mods = includedWorkspaceModules(cfg, mods, load, supplies)
 	// A contextual module reads the settings of other modules (see
 	// workspacePolicyModules). They are loaded as the workspace loads its
 	// modules, from its own tree for a value, and their failures are not the
 	// discovery's, which only reads what their settings say.
-	if policy := workspacePolicyModules(cfg, include); len(policy) > 0 {
+	if policy := workspacePolicyModules(cfg, load); len(policy) > 0 {
 		extra, _, err := s.workspaceTargetModules(ctx, parent, policy, core.ModuleLoadMetadata)
 		if err != nil {
 			return nil, err
 		}
-		for _, mod := range includedWorkspaceModules(cfg, extra, policy) {
+		for _, mod := range includedWorkspaceModules(cfg, extra, policy, nil) {
 			if !slices.ContainsFunc(mods, func(have dagql.ObjectResult[*core.Module]) bool { return have.Self().Name() == mod.Self().Name() }) {
 				mods = append(mods, mod)
 			}
@@ -883,15 +916,37 @@ func workspacePolicyModules(cfg *workspace.Config, include []string) []string {
 // discovery with an include reads, and nothing the session served for another
 // call, so that the discovery and its key cover the same modules whatever else
 // is served. Patterns that name no module of the workspace, such as an item of
-// a workspace main, select every module.
-func includedWorkspaceModules(cfg *workspace.Config, mods []dagql.ObjectResult[*core.Module], include []string) []dagql.ObjectResult[*core.Module] {
+// a workspace main, select every module. supplies, when set, adds the modules
+// that can supply the matrices of the discovery: the client's own modules
+// (dagger -m) are no install of the workspace, and the loader serves them
+// whatever it loads.
+func includedWorkspaceModules(cfg *workspace.Config, mods []dagql.ObjectResult[*core.Module], include []string, supplies func(name string) bool) []dagql.ObjectResult[*core.Module] {
 	keep := includedModuleFilter(cfg, include)
 	if keep == nil {
 		return mods
 	}
 	return slices.DeleteFunc(slices.Clone(mods), func(mod dagql.ObjectResult[*core.Module]) bool {
-		return !keep(mod.Self().Name())
+		name := mod.Self().Name()
+		return !keep(name) && (supplies == nil || !supplies(name))
 	})
+}
+
+// coreObjectType reports whether a name is an object type of the core API, and
+// not one a module defines. A matrix that starts with a core type can come from
+// any module (see core.MatrixSuppliers).
+func coreObjectType(ctx context.Context) func(name string) bool {
+	dag, err := core.CurrentDagqlServer(ctx)
+	if err != nil {
+		return nil
+	}
+	return func(name string) bool {
+		class, ok := dag.ObjectType(name)
+		if !ok {
+			return false
+		}
+		_, module := class.Typed().(*core.ModuleObject)
+		return !module
+	}
 }
 
 // includedModuleFilter reports whether a module is one the include patterns
@@ -963,28 +1018,39 @@ func artifactModuleIncludes(include []string) []string {
 	return patterns
 }
 
-func (s *workspaceSchema) collectArtifacts(ctx context.Context, parent dagql.ObjectResult[*core.Workspace], include []string) (*core.Artifacts, error) {
+// collectArtifacts lists the artifacts that the include patterns select. For a
+// matrix include, include holds the module patterns that come with the
+// matrices, which only decide the modules loaded: the listing selects every
+// entry of the modules loaded, and the matrices select among them afterwards
+// (Artifacts.IncludeMatrices).
+func (s *workspaceSchema) collectArtifacts(ctx context.Context, parent dagql.ObjectResult[*core.Workspace], include, matrices []string) (*core.Artifacts, error) {
 	ctx, err := s.withWorkspaceClientContext(ctx, parent.Self())
 	if err != nil {
 		return nil, err
 	}
-	inputs, err := s.artifactDiscoveryInputs(ctx, parent, artifactModuleIncludes(include))
+	inputs, err := s.artifactDiscoveryInputs(ctx, parent, artifactModuleIncludes(include), matrices)
 	if err != nil {
 		return nil, err
+	}
+	if len(matrices) > 0 {
+		include = nil
 	}
 	return s.listArtifacts(ctx, parent, include, inputs)
 }
 
 // sessionArtifacts is collectArtifacts with its listing shared in a session by
 // the calls that read the same discovery inputs for the same workspace.
-func (s *workspaceSchema) sessionArtifacts(ctx context.Context, parent dagql.ObjectResult[*core.Workspace], include []string) (*core.Artifacts, error) {
+func (s *workspaceSchema) sessionArtifacts(ctx context.Context, parent dagql.ObjectResult[*core.Workspace], include, matrices []string) (*core.Artifacts, error) {
 	ctx, err := s.withWorkspaceClientContext(ctx, parent.Self())
 	if err != nil {
 		return nil, err
 	}
-	inputs, err := s.artifactDiscoveryInputs(ctx, parent, artifactModuleIncludes(include))
+	inputs, err := s.artifactDiscoveryInputs(ctx, parent, artifactModuleIncludes(include), matrices)
 	if err != nil {
 		return nil, err
+	}
+	if len(matrices) > 0 {
+		include = nil
 	}
 	list := func(ctx context.Context) (*core.Artifacts, error) {
 		return s.listArtifacts(ctx, parent, include, inputs)
@@ -1013,7 +1079,7 @@ func (s *workspaceSchema) sessionArtifacts(ctx context.Context, parent dagql.Obj
 		client = clientMD.ClientID
 	}
 	// The arbitrary cache's keys are not scoped by session, so the key is.
-	key := fmt.Sprintf("workspace-artifacts:%s:%s:%d:%#v:%s", clientMD.SessionID, client, wsID.EngineResultID(), include, discovery)
+	key := fmt.Sprintf("workspace-artifacts:%s:%s:%d:%#v:%#v:%s", clientMD.SessionID, client, wsID.EngineResultID(), include, matrices, discovery)
 	res, err := cache.GetOrInitArbitrary(ctx, clientMD.SessionID, key, func(ctx context.Context) (any, error) {
 		return list(ctx)
 	})
