@@ -228,3 +228,82 @@ func TestABlobStoredAgainBesideAPruneIsNotReported(t *testing.T) {
 	require.Equal(t, 1, got.report.RemovedPersistedRootCount)
 	require.Empty(t, got.report.Change.UnnamedBlobs, "the prune's own hand-back has nothing to report")
 }
+
+// A sweep's live read keeps what a write left named by no entry of the pool
+// until a change has reported it. A prune that has dropped a root and not yet
+// handed its marks back leaves the root's blob and pack named by no stored
+// part, and a read of the stored parts alone would give them to a sweep as
+// free before the caller of the prune has the change that tells it to hold
+// them. Once the prune hands the change back, the objects are in the change,
+// and not in the live read.
+func TestTheLiveReadKeepsWhatAWriteLeftUnnamedUntilItsChangeIsHandedBack(t *testing.T) {
+	t.Parallel()
+	held, release := make(chan struct{}), make(chan struct{})
+	var holdOnce, releaseOnce sync.Once
+	ctx := cacheTestContext(t.Context())
+	cloud, err := NewCache(ctx, "", nil, func(ctx context.Context) error {
+		holdOnce.Do(func() { close(held) })
+		select {
+		case <-release:
+		case <-ctx.Done():
+		}
+		return nil
+	}, WithBlobStore())
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, cloud.CloseDiscardingPersistence()) })
+	releaseAfter := func() { releaseOnce.Do(func() { close(release) }) }
+	t.Cleanup(releaseAfter)
+
+	older := storedPruneTestRoot(t, ctx, cloud, "unnamed-live-older")
+	newer := storedPruneTestRoot(t, ctx, cloud, "unnamed-live-newer")
+	unnamedTestSet(t, ctx, cloud, older, []string{"base", "older-top"}, map[string]string{"base": "pack-shared", "older-top": "pack-older"})
+	unnamedTestSet(t, ctx, cloud, newer, []string{"base"}, map[string]string{"base": "pack-shared"})
+	storedPruneTestUse(cloud, older, time.Now().Add(-2*time.Hour))
+	storedPruneTestUse(cloud, newer, time.Now().Add(-time.Hour))
+	usage, err := cloud.BlobCacheUsage()
+	require.NoError(t, err)
+
+	type pruned struct {
+		report CacheMetadataPruneReport
+		err    error
+	}
+	done := make(chan pruned, 1)
+	go func() {
+		report, err := cloud.PruneMetadataEstimate(ctx, usage.PoolBytes-1, usage.PoolBytes-2)
+		done <- pruned{report, err}
+	}()
+	select {
+	case <-held:
+	case <-time.After(30 * time.Second):
+		t.Fatal("the prune never reached its snapshot collection")
+	}
+
+	// The prune has dropped the older root and not handed its marks back: no
+	// stored part names the root's top or its pack, and the live read keeps
+	// them with what the newer root names.
+	blobs, err := cloud.LiveBlobs()
+	require.NoError(t, err)
+	require.Equal(t, unnamedDigests("base", "older-top"), blobs)
+	packs, err := cloud.LivePacks()
+	require.NoError(t, err)
+	require.Equal(t, unnamedDigests("pack-older", "pack-shared"), packs)
+
+	releaseAfter()
+	var got pruned
+	select {
+	case got = <-done:
+	case <-time.After(30 * time.Second):
+		t.Fatal("the prune never returned")
+	}
+	require.NoError(t, got.err)
+	require.Equal(t, unnamedDigests("older-top"), got.report.Change.UnnamedBlobs)
+	require.Equal(t, unnamedDigests("pack-older"), got.report.Change.UnnamedPacks)
+
+	// The change has been handed back: the objects are its caller's to hold.
+	blobs, err = cloud.LiveBlobs()
+	require.NoError(t, err)
+	require.Equal(t, unnamedDigests("base"), blobs)
+	packs, err = cloud.LivePacks()
+	require.NoError(t, err)
+	require.Equal(t, unnamedDigests("pack-shared"), packs)
+}
