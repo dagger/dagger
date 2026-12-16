@@ -1592,7 +1592,6 @@ class Container extends Client\AbstractObject implements Client\IdAble, Exportab
      * Be sure to set any exposed ports before calling this api.
      */
     public function up(
-        ?bool $allInterfaces = false,
         ?bool $random = false,
         ?array $ports = null,
         ?array $args = [],
@@ -1603,11 +1602,9 @@ class Container extends Client\AbstractObject implements Client\IdAble, Exportab
         ?bool $insecureRootCapabilities = false,
         ?bool $expand = false,
         ?bool $noInit = false,
+        ?bool $allInterfaces = false,
     ): void {
         $leafQueryBuilder = new \Dagger\Client\QueryBuilder('up');
-        if (null !== $allInterfaces) {
-        $leafQueryBuilder->setArgument('allInterfaces', $allInterfaces);
-        }
         if (null !== $random) {
         $leafQueryBuilder->setArgument('random', $random);
         }
@@ -1637,6 +1634,9 @@ class Container extends Client\AbstractObject implements Client\IdAble, Exportab
         }
         if (null !== $noInit) {
         $leafQueryBuilder->setArgument('noInit', $noInit);
+        }
+        if (null !== $allInterfaces) {
+        $leafQueryBuilder->setArgument('allInterfaces', $allInterfaces);
         }
         $this->queryLeaf($leafQueryBuilder, 'up');
     }
