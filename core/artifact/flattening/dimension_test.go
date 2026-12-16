@@ -255,3 +255,52 @@ func TestNameDimensionsOwnItemConflictsFallBack(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, []string{"other-things", "staff-members", "staff-peer-members"}, []string{got[0].Name, got[1].Name, got[2].Name})
 }
+
+// A collection labelled by its collection type answers to its item type's name
+// too, as it did when it took that name as its label, so that an input such as
+// ?file=one binds to it and not to the File type. A name that two collections
+// share, or that an own item holds, is not an alias.
+func TestResolveAcceptsAnItemTypeNameAsAliasOfTheOnlyCollection(t *testing.T) {
+	typeFile := &Dimension{Kind: "TYPE", Identifier: "type:File", Name: "file", QualifiedName: "type:File", ItemType: "File"}
+	resolve := func(name string, collections ...Collection) (string, error) {
+		t.Helper()
+		dimensions := Dimensions{typeFile}
+		for _, collection := range collections {
+			dimensions = append(dimensions, collection.CanonicalDimension())
+		}
+		named, err := NameDimensions(dimensions)
+		require.NoError(t, err)
+		return named.Resolve(name)
+	}
+	alpha := Collection{Type: "AlphaPackages", ItemType: "File"}
+	beta := Collection{Type: "BetaDependencies", ItemType: "File"}
+
+	// The label is the collection type's, and the item type's name binds to it.
+	named, err := NameDimensions(Dimensions{alpha.CanonicalDimension()})
+	require.NoError(t, err)
+	require.Equal(t, "alpha-packages", named[0].Name)
+	got, err := resolve("file", alpha)
+	require.NoError(t, err)
+	require.Equal(t, "AlphaPackages", got)
+	got, err = resolve("alpha-packages", alpha)
+	require.NoError(t, err)
+	require.Equal(t, "AlphaPackages", got)
+
+	// Two collections have the name, so it is the type's.
+	got, err = resolve("file", alpha, beta)
+	require.NoError(t, err)
+	require.Equal(t, "type:File", got)
+
+	// A collection with its own item type keeps its label, whatever else is loaded.
+	staff := Collection{Type: "StaffMembers", ItemType: "StaffMember", OwnItem: true}
+	got, err = resolve("staff-member", staff)
+	require.NoError(t, err)
+	require.Equal(t, "StaffMembers", got)
+
+	// A sibling collection of the same item type that is not reachable leaves
+	// the other the only one that has the name.
+	peers := Collection{Type: "StaffPeers", ItemType: "StaffMember"}
+	got, err = resolve("staff-member", peers)
+	require.NoError(t, err)
+	require.Equal(t, "StaffPeers", got)
+}

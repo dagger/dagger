@@ -469,6 +469,71 @@ func (*Sample) Verify() error { panic("check must stay deferred") }
 	})
 }
 
+// A collection of core items, such as Files, is labelled by its collection
+// type. Its item type's name still binds as an input to the collection, as it
+// did when that name labelled it: ?file=one selects the key one of the only
+// collection of Files, and does not bind to the File type, which expects a path.
+func (CollectionsSuite) TestItemTypeNameBindsToTheOnlyCollectionOfThatItem(ctx context.Context, t *testctx.T) {
+	c := connect(ctx, t)
+	const source = `package main
+
+import "dagger/alpha/internal/dagger"
+
+type Alpha struct{}
+func (*Alpha) Packages() *Packages { return &Packages{Keys: []string{"one", "two"}} }
+
+// +collection
+type Packages struct {
+  // +keys
+  Keys []string
+}
+func (*Packages) Get(name string) *dagger.File {
+	return dag.Directory().WithNewFile(name+".txt", name).File(name + ".txt")
+}
+`
+	base := goGitBase(t, c).WithDirectory("/work", core.NewQuery(c).Directory().
+		WithNewFile("dagger.toml", "[modules.alpha]\nsource = \"./alpha\"\n").
+		WithNewFile("alpha/dagger.json", `{"name":"alpha","engineVersion":"v1.0.0-beta.20","sdk":{"source":"go"},"source":"."}`).
+		WithNewFile("alpha/go.mod", "module dagger/alpha\n\ngo 1.26.6\n").
+		WithNewFile("alpha/main.go", source)).WithWorkdir("/work")
+	out, err := base.With(workspaceSelectionDaggerQuery(`{ currentWorkspace { artifacts { filterTypes(types: ["File"]) {
+  dimensionDefinitions { identifier name kind }
+  all: items { uri }
+  bound: filterUri(uri: "?file=one") { items { uri dimensionKeys { dimension key } } }
+} } } }`, "-m", "core")).Stdout(ctx)
+	require.NoError(t, err)
+	var decoded struct {
+		CurrentWorkspace struct {
+			Artifacts struct {
+				FilterTypes struct {
+					DimensionDefinitions []struct{ Identifier, Name, Kind string }
+					All                  []struct{ URI string }
+					Bound                struct {
+						Items []struct {
+							URI           string
+							DimensionKeys []struct{ Dimension, Key string }
+						}
+					}
+				}
+			}
+		}
+	}
+	require.NoError(t, json.Unmarshal([]byte(out), &decoded))
+	selection := decoded.CurrentWorkspace.Artifacts.FilterTypes
+	labels := map[string]string{}
+	for _, definition := range selection.DimensionDefinitions {
+		if definition.Kind == "COLLECTION" {
+			labels[definition.Identifier] = definition.Name
+		}
+	}
+	require.Equal(t, map[string]string{"AlphaPackages": "alpha-packages"}, labels, "the label stays the collection type's")
+	require.Len(t, selection.All, 2)
+	require.Len(t, selection.Bound.Items, 1, "file=one binds to the collection, not to the File type")
+	require.Len(t, selection.Bound.Items[0].DimensionKeys, 1)
+	require.Equal(t, "AlphaPackages", selection.Bound.Items[0].DimensionKeys[0].Dimension)
+	require.Equal(t, "one", selection.Bound.Items[0].DimensionKeys[0].Key)
+}
+
 // A collection is labelled by its item type only when its own module defines
 // both types and defines no other collection type of that item type. Two
 // collection types of one module that share an item type are each labelled by
