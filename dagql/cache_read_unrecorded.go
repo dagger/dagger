@@ -65,9 +65,6 @@ const (
 	ReadUnrecordedUnkeyableStep = "unkeyable_step"
 	// ReadUnrecordedUnkeepableAnswer: the answer of a read cannot be kept.
 	ReadUnrecordedUnkeepableAnswer = "unkeepable_answer"
-	// ReadUnrecordedUnkeepableClass: the class of a handle keyed to its session
-	// cannot be kept.
-	ReadUnrecordedUnkeepableClass = "unkeepable_class"
 	// ReadUnrecordedReadDiffersWhenRepeated: a read returned differently when
 	// the function made it twice.
 	ReadUnrecordedReadDiffersWhenRepeated = "read_differs_when_repeated"
