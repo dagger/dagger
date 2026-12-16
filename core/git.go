@@ -1744,55 +1744,57 @@ func finishGitCheckout(
 		}
 	}
 
+	checkoutDir, err := checkoutGit.WorkTree(ctx)
+	if err != nil {
+		return fmt.Errorf("could not find worktree: %w", err)
+	}
+	// Each file's time comes from its object ID, which the index holds, and a
+	// submodule's files' from the submodule's own index below .git. So the
+	// listing is read before .git is removed. An inherited worktree was timed
+	// when its own checkout was made: only the metadata just written needs it.
+	var objects gitCheckoutObjects
+	if reuse != gitCheckoutInheritedWorktree {
+		objects, err = readGitCheckoutObjects(ctx, checkoutGit.New(gitutil.WithDir(checkoutDir)))
+		if err != nil {
+			return err
+		}
+	}
+
 	if discardGitDir {
 		if err := os.RemoveAll(checkoutDirGit); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return fmt.Errorf("failed to remove .git: %w", err)
 		}
 	}
 
-	checkoutDir, err := checkoutGit.WorkTree(ctx)
-	if err != nil {
-		return fmt.Errorf("could not find worktree: %w", err)
-	}
 	switch reuse {
 	case gitCheckoutInheritedObjects:
 		if !discardGitDir {
-			return normalizeGitCheckoutTimes(ctx, checkoutDir, filepath.Join(checkoutDirGit, "objects"))
+			return normalizeGitCheckoutTimes(ctx, checkoutDir, filepath.Join(checkoutDirGit, "objects"), objects)
 		}
 	case gitCheckoutInheritedWorktree:
-		// The worktree's timestamps are already normalized; only the
-		// metadata just written needs it.
 		if discardGitDir {
 			return nil
 		}
-		return normalizeGitCheckoutTimes(ctx, checkoutDirGit, filepath.Join(checkoutDirGit, "objects"))
+		return normalizeGitCheckoutTimes(ctx, checkoutDirGit, filepath.Join(checkoutDirGit, "objects"), nil)
 	}
-	return normalizeGitCheckoutTimes(ctx, checkoutDir, "")
-}
-
-// gitCheckoutTime is the timestamp of every path a checkout writes, so that a
-// checkout is the same however and whenever it is made. It is not the Unix
-// epoch: some build tools treat missing outputs as epoch and skip initial
-// copies when sources are also epoch. It is the first day ZIP can store in
-// every time zone (ZIP dates start at 1980-01-01 local time): tools that zip
-// checked-out files, such as Python's zipfile, refuse anything earlier.
-var gitCheckoutTime = time.Date(1980, time.January, 2, 0, 0, 0, 0, time.UTC)
-
-// gitCheckoutTimes is gitCheckoutTime as the access and modification times
-// UtimesNanoAt takes.
-func gitCheckoutTimes() []unix.Timespec {
-	ts := unix.Timespec{Sec: gitCheckoutTime.Unix()}
-	return []unix.Timespec{ts, ts}
+	return normalizeGitCheckoutTimes(ctx, checkoutDir, "", objects)
 }
 
 // normalizeGitCheckoutTimes sets every timestamp below checkoutDir, except
-// below skip, to gitCheckoutTime.
-func normalizeGitCheckoutTimes(ctx context.Context, checkoutDir, skip string) (rerr error) {
+// below skip, to gitCheckoutTime, except those of the files and symlinks that
+// objects names: each of those gets the time of its object ID (gitObjectTime).
+// The keys of objects are paths relative to checkoutDir.
+func normalizeGitCheckoutTimes(ctx context.Context, checkoutDir, skip string, objects gitCheckoutObjects) (rerr error) {
 	_, span := Tracer(ctx).Start(ctx, "normalize checkout timestamps", telemetry.Internal())
 	defer telemetry.EndWithCause(span, &rerr)
-	normalizedTime := gitCheckoutTimes()
-	var paths int
-	defer func() { span.SetAttributes(attribute.Int("dagger.git.checkout.normalized_paths", paths)) }()
+	fixedTime := gitCheckoutTimes()
+	var paths, objectPaths int
+	defer func() {
+		span.SetAttributes(
+			attribute.Int("dagger.git.checkout.normalized_paths", paths),
+			attribute.Int("dagger.git.checkout.object_time_paths", objectPaths),
+		)
+	}()
 	// Identify the skipped directory by inode, not by spelling: a path
 	// mismatch here would silently copy every inherited pack up.
 	var skipInfo os.FileInfo
@@ -1817,7 +1819,21 @@ func normalizeGitCheckoutTimes(ctx context.Context, checkoutDir, skip string) (r
 			}
 		}
 		paths++
-		return unix.UtimesNanoAt(unix.AT_FDCWD, path, normalizedTime, unix.AT_SYMLINK_NOFOLLOW)
+		times := fixedTime
+		if len(objects) > 0 && !entry.IsDir() {
+			rel, err := filepath.Rel(checkoutDir, path)
+			if err != nil {
+				return err
+			}
+			rel = filepath.ToSlash(rel)
+			if _, ok := objects[rel]; ok {
+				if times, err = objects.timesOf(rel); err != nil {
+					return err
+				}
+				objectPaths++
+			}
+		}
+		return unix.UtimesNanoAt(unix.AT_FDCWD, path, times, unix.AT_SYMLINK_NOFOLLOW)
 	}); err != nil {
 		return fmt.Errorf("failed to normalize checkout timestamps: %w", err)
 	}

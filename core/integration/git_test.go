@@ -11,7 +11,9 @@ package core
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha1"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -591,19 +593,21 @@ func (GitSuite) TestDiscardGitDir(ctx context.Context, t *testctx.T) {
 	})
 }
 
-// Every checked-out file gets the same fixed time, 1980-01-02T00:00:00Z: ZIP
-// cannot store anything earlier in every time zone, and tools such as Python's
-// zipfile refuse to archive files with such times.
+// Every checked-out file gets a time that follows from its Git object ID:
+// 1980-01-02T00:00:00Z plus the first 4 bytes of the ID, as a big-endian
+// unsigned integer, modulo 2^30 seconds. ZIP cannot store a time before
+// 1980-01-02 in every time zone, and tools such as Python's zipfile refuse to
+// archive files with such times.
 func (GitSuite) TestGitTreeNormalizesTimestamps(ctx context.Context, t *testctx.T) {
-	const checkoutTime = 315619200
-
 	t.Run("remote", func(ctx context.Context, t *testctx.T) {
 		c := connect(ctx, t)
 		commit := core.NewQuery(c).Git("https://github.com/dagger/dagger").
 			Commit("7bed576fbc61fff0015f5bf9c85f17c43102a4a3")
 		for _, discard := range []bool{true, false} {
 			file := commit.Tree(core.GitCommitTreeOpts{DiscardGitDir: discard}).File("README.md")
-			require.Equal(t, checkoutTime, getFileTimestamp(ctx, t, c, file), "discardGitDir=%v", discard)
+			contents, err := file.Contents(ctx)
+			require.NoError(t, err)
+			require.Equal(t, gitBlobTime(contents), getFileTimestamp(ctx, t, c, file), "discardGitDir=%v", discard)
 		}
 	})
 
@@ -616,8 +620,58 @@ func (GitSuite) TestGitTreeNormalizesTimestamps(ctx context.Context, t *testctx.
 			WithExec([]string{"git", "commit", "-m", "init"}).
 			Directory(".").AsGit()
 		file := repo.Head().Tree().File("file")
-		require.Equal(t, checkoutTime, getFileTimestamp(ctx, t, c, file))
+		require.Equal(t, gitBlobTime("content"), getFileTimestamp(ctx, t, c, file))
 	})
+}
+
+// gitBlobTime is the time of a checked-out file with these contents, and no
+// attributes that change them: 1980-01-02T00:00:00Z plus the first 4 bytes of
+// the SHA-1 object ID of its blob, as a big-endian unsigned integer, modulo
+// 2^30 seconds.
+func gitBlobTime(contents string) int {
+	sum := sha1.Sum(fmt.Appendf(nil, "blob %d\x00%s", len(contents), contents))
+	const fixedTime = 315619200
+	return fixedTime + int(binary.BigEndian.Uint32(sum[:4])%(1<<30))
+}
+
+// A file's time changes exactly when its content does: between two commits, the
+// file one of them changed has another time, and a file neither changed has the
+// same time, with or without .git. Tools that keep their state in a cache
+// volume, and judge a file by its time, rely on it.
+func (GitSuite) TestGitTreeTimesFollowContent(ctx context.Context, t *testctx.T) {
+	c := connect(ctx, t)
+	repo := core.NewQuery(c).Container().From(alpineImage).
+		WithExec([]string{"apk", "add", "git"}).With(gitUserConfig).
+		WithWorkdir("/repo").WithExec([]string{"git", "init"}).
+		WithNewFile("changed.txt", "first\n").
+		WithNewFile("unchanged.txt", "the same in both commits\n").
+		WithNewFile("dir/deep.txt", "also unchanged\n").
+		WithExec([]string{"git", "add", "."}).
+		WithExec([]string{"git", "commit", "-m", "first"}).
+		WithExec([]string{"git", "tag", "first"}).
+		// The same size, so that a tool that compares sizes as well cannot tell.
+		WithNewFile("changed.txt", "FIRST\n").
+		WithExec([]string{"git", "add", "."}).
+		WithExec([]string{"git", "commit", "-m", "second"}).
+		WithExec([]string{"git", "tag", "second"}).
+		Directory(".").AsGit()
+
+	for _, discard := range []bool{true, false} {
+		first := repo.Tag("first").Tree(core.GitRefTreeOpts{DiscardGitDir: discard})
+		second := repo.Tag("second").Tree(core.GitRefTreeOpts{DiscardGitDir: discard})
+		timeOf := func(dir *core.Directory, path string) int {
+			return getFileTimestamp(ctx, t, c, dir.File(path))
+		}
+
+		require.NotEqual(t, timeOf(first, "changed.txt"), timeOf(second, "changed.txt"), "discardGitDir=%v: a changed file's time changes", discard)
+		for _, path := range []string{"unchanged.txt", "dir/deep.txt"} {
+			require.Equal(t, timeOf(first, path), timeOf(second, path), "discardGitDir=%v: the time of %s, which neither commit changed", discard, path)
+		}
+		require.Equal(t, gitBlobTime("first\n"), timeOf(first, "changed.txt"))
+		require.Equal(t, gitBlobTime("FIRST\n"), timeOf(second, "changed.txt"))
+		require.Equal(t, gitBlobTime("the same in both commits\n"), timeOf(second, "unchanged.txt"))
+		require.Equal(t, gitBlobTime("also unchanged\n"), timeOf(second, "dir/deep.txt"))
+	}
 }
 
 func (GitSuite) TestKeepGitDir(ctx context.Context, t *testctx.T) {

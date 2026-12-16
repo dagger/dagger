@@ -94,6 +94,7 @@ func (s *gitSchema) Install(srv *dagql.Server) {
 
 	identifyWorkspaceResults(dagql.Fields[*core.GitRepository]{
 		dagql.NodeFunc("__sparseFiles", s.sparseFiles).FollowsFromInputs().
+			WithInput(core.GitCheckoutTimesInput).
 			View(AfterVersion("v1.0.0-beta.26")).
 			IsPersistable().
 			Doc(`(Internal-only) The given files of this repository, by object ID, with only those fetched.`).
@@ -353,9 +354,11 @@ func (s *gitSchema) Install(srv *dagql.Server) {
 		// Not declared to follow from its inputs: a full checkout holds every
 		// tag that points into its history (gitTreeFollowsFromInputs).
 		dagql.NodeFunc("__fullCheckout", s.fullCheckout).
+			WithInput(core.GitCheckoutTimesInput).
 			IsPersistable().
 			Doc(`(Internal-only) Materialize full history and Git metadata regardless of keepGitDir.`),
 		dagql.NodeFunc("__sparseWorkspaceTree", s.sparseWorkspaceTree).FollowsFromInputs().
+			WithInput(core.GitCheckoutTimesInput).
 			View(AfterVersion("v1.0.0-beta.26")).
 			IsPersistable().
 			Doc(`(Internal-only) The files of this ref that loading a workspace at it reads, with only those fetched.`).
@@ -363,6 +366,7 @@ func (s *gitSchema) Install(srv *dagql.Server) {
 				dagql.Arg("cwd").Doc("The workspace directory, from the repository's root."),
 			),
 		dagql.NodeFuncWithDynamicInputs("tree", s.tree, s.treeCacheKey).FollowsFromInputs().
+			WithInput(core.GitCheckoutTimesInput).
 			IsPersistable().
 			View(AllVersion).
 			Doc(`The filesystem tree at this ref.`).
@@ -521,6 +525,7 @@ func (s *gitSchema) Install(srv *dagql.Server) {
 				dagql.Arg("includePreRelease").Doc(`Include pre-release tags when choosing the latest tag.`),
 			),
 		dagql.NodeFuncWithDynamicInputs("tree", s.commitTree, s.commitTreeCacheKey).FollowsFromInputs().
+			WithInput(core.GitCheckoutTimesInput).
 			IsPersistable().
 			Doc(`The filesystem tree at this commit.`).
 			Args(
@@ -1543,6 +1548,11 @@ func calcGitContentDigest(gitRef *core.GitRef, args treeArgs) (digest.Digest, er
 		// The returned Directory may include or exclude .git based on both the
 		// repository keepGitDir option and tree(discardGitDir: ...).
 		strconv.FormatBool(keepsGitDir),
+
+		// How the checkout times its files. The same commit checked out by an
+		// engine that gave every file one fixed time has other times, and must
+		// not share a content digest, and so an equivalence class, with this one.
+		core.GitCheckoutTimesDigestEntry,
 	}
 
 	if keepsGitDir {

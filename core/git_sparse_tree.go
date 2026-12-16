@@ -137,6 +137,20 @@ func (files *GitTreeFiles) objectList() []byte {
 	return list.Bytes()
 }
 
+// checkoutObjects names each file and symlink of the tree by its path in a
+// sparse snapshot, below gitSparseTreeDir, with its object ID, for the times of
+// what is written (normalizeGitCheckoutTimes). It lists the whole tree: a path
+// that was not written is not there to stamp.
+func (files *GitTreeFiles) checkoutObjects() gitCheckoutObjects {
+	objects := make(gitCheckoutObjects, len(files.entries))
+	for p, entry := range files.entries {
+		if entry.mode != gitModeGitlink {
+			objects[path.Join(gitSparseTreeDir, p)] = entry.oid
+		}
+	}
+	return objects
+}
+
 // Has reports whether p is in the tree and isn't a directory.
 func (files *GitTreeFiles) Has(p string) bool {
 	_, ok := files.entries[p]
@@ -603,7 +617,11 @@ func (ref *RemoteGitRef) buildSparseTree(
 				return err
 			}
 		}
-		return normalizeGitCheckoutTimes(ctx, root, "")
+		var objects gitCheckoutObjects
+		if written != nil {
+			objects = written.checkoutObjects()
+		}
+		return normalizeGitCheckoutTimes(ctx, root, "", objects)
 	})
 	if err != nil {
 		return nil, fmt.Errorf("sparse checkout of %s in %s: %w", ref.Name, repo.URL.Remote(), err)
@@ -1144,6 +1162,8 @@ func (repo *RemoteGitRepository) SparseFiles(ctx context.Context, dag *dagql.Ser
 	}
 	var index bytes.Buffer
 	oids := make([]string, 0, len(files))
+	// The files are timed by their object IDs, as a full checkout times them.
+	objects := make(gitCheckoutObjects, len(files))
 	for _, f := range files {
 		mode, rest, ok1 := strings.Cut(f, " ")
 		oid, p, ok2 := strings.Cut(rest, " ")
@@ -1152,6 +1172,7 @@ func (repo *RemoteGitRepository) SparseFiles(ctx context.Context, dag *dagql.Ser
 		}
 		if mode != gitModeGitlink {
 			oids = append(oids, oid)
+			objects[path.Join(gitSparseTreeDir, filepath.ToSlash(p))] = oid
 		}
 		fmt.Fprintf(&index, "%s %s\t%s\x00", mode, oid, p)
 	}
@@ -1212,7 +1233,7 @@ func (repo *RemoteGitRepository) SparseFiles(ctx context.Context, dag *dagql.Ser
 		if err != nil {
 			return err
 		}
-		return normalizeGitCheckoutTimes(ctx, root, "")
+		return normalizeGitCheckoutTimes(ctx, root, "", objects)
 	})
 	if err != nil {
 		return nil, fmt.Errorf("sparse files from %s: %w", repo.URL.Remote(), err)
