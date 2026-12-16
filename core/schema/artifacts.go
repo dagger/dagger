@@ -821,17 +821,19 @@ func (s *workspaceSchema) artifactDiscoveryInputs(ctx context.Context, parent da
 	if err != nil {
 		return nil, err
 	}
-	if workspaceHasContextualModules(cfg) {
-		// A contextual module inherits generate.skip from the raw install of
-		// its source, and replaces that install's generators, so what it lists
-		// depends on every install of the workspace.
-		include = nil
+	// A contextual module reads the settings of other modules, which the
+	// listing needs but does not report on (see workspacePolicyModules).
+	policy := workspacePolicyModules(cfg, include)
+	if len(policy) > 0 {
+		if _, err := ensureWorkspaceModulesLoaded(ctx, policy, core.ModuleLoadMetadata); err != nil {
+			return nil, err
+		}
 	}
 	mods, failures, err := s.workspaceTargetModules(ctx, parent, include, core.ModuleLoadRepairing)
 	if err != nil {
 		return nil, err
 	}
-	mods = includedWorkspaceModules(cfg, mods, include)
+	mods = includedWorkspaceModules(cfg, mods, append(slices.Clone(include), policy...))
 	mains, err := workspaceMainNames(ctx, parent.Self())
 	if err != nil {
 		return nil, err
@@ -839,15 +841,34 @@ func (s *workspaceSchema) artifactDiscoveryInputs(ctx context.Context, parent da
 	return &artifactDiscoveryInputs{cfg: cfg, mods: mods, failures: failures, mains: mains}, nil
 }
 
-// workspaceHasContextualModules reports whether the workspace has a module
-// whose +defaultPath context is the workspace (legacy-default-path).
-func workspaceHasContextualModules(cfg *workspace.Config) bool {
-	for _, entry := range cfg.Modules {
-		if entry.LegacyDefaultPath {
-			return true
+// workspacePolicyModules names the modules, besides the included ones, whose
+// settings the listing of the included modules reads. A contextual module (one
+// whose +defaultPath context is the workspace, legacy-default-path) inherits
+// generate.skip from the raw install of its source. The modules that can be
+// that install are the ones with a generate.skip of their own, so a
+// workspace with no such module reads nothing besides the included modules.
+func workspacePolicyModules(cfg *workspace.Config, include []string) []string {
+	wanted := overlayIncludedModuleNames(slices.Collect(maps.Keys(cfg.Modules)), include)
+	if wanted == nil {
+		return nil
+	}
+	contextual := false
+	for name, entry := range cfg.Modules {
+		if _, ok := wanted[canonicalOverlayModuleName(name)]; ok && entry.LegacyDefaultPath {
+			contextual = true
 		}
 	}
-	return false
+	if !contextual {
+		return nil
+	}
+	var names []string
+	for name, entry := range cfg.Modules {
+		if _, ok := wanted[canonicalOverlayModuleName(name)]; !ok && len(entry.Generate.Skip) > 0 {
+			names = append(names, name)
+		}
+	}
+	slices.Sort(names)
+	return names
 }
 
 // includedWorkspaceModules keeps the served modules that the include patterns
@@ -857,18 +878,26 @@ func workspaceHasContextualModules(cfg *workspace.Config) bool {
 // is served. Patterns that name no module of the workspace, such as an item of
 // a workspace main, select every module.
 func includedWorkspaceModules(cfg *workspace.Config, mods []dagql.ObjectResult[*core.Module], include []string) []dagql.ObjectResult[*core.Module] {
-	names := make([]string, 0, len(cfg.Modules))
-	for name := range cfg.Modules {
-		names = append(names, name)
-	}
-	wanted := overlayIncludedModuleNames(names, include)
-	if wanted == nil {
+	keep := includedModuleFilter(cfg, include)
+	if keep == nil {
 		return mods
 	}
 	return slices.DeleteFunc(slices.Clone(mods), func(mod dagql.ObjectResult[*core.Module]) bool {
-		_, ok := wanted[canonicalOverlayModuleName(mod.Self().Name())]
-		return !ok
+		return !keep(mod.Self().Name())
 	})
+}
+
+// includedModuleFilter reports whether a module is one the include patterns
+// name. It is nil when they select every module.
+func includedModuleFilter(cfg *workspace.Config, include []string) func(name string) bool {
+	wanted := overlayIncludedModuleNames(slices.Collect(maps.Keys(cfg.Modules)), include)
+	if wanted == nil {
+		return nil
+	}
+	return func(name string) bool {
+		_, ok := wanted[canonicalOverlayModuleName(name)]
+		return ok
+	}
 }
 
 // digest identifies the inputs. A module counts by its implementation,
@@ -1067,24 +1096,13 @@ func (s *workspaceSchema) listArtifacts(ctx context.Context, parent dagql.Object
 	if err := result.SetSchema(ctx, loaded); err != nil {
 		return nil, err
 	}
-	// The settings' skips apply to every loaded entry, not only the selected
-	// ones, so that what remains does not depend on the include.
-	all := &core.Artifacts{Entries: loaded, AllDimensions: result.AllDimensions, AllPaths: result.AllPaths, CompleteSchema: result.CompleteSchema}
-	if err := all.NameEntries(); err != nil {
-		return nil, err
-	}
-	skipped, err := workspaceSkippedPaths(ctx, all, mods, cfg)
+	skipped, err := workspaceSkippedPaths(ctx, result, mods, cfg)
 	if err != nil {
 		return nil, err
 	}
-	isSkipped := func(entry *core.Artifact) bool {
+	result.Entries = slices.DeleteFunc(result.Entries, func(entry *core.Artifact) bool {
 		return entry.LoadFailure == nil && skipped[strings.Join(entry.Path, "/")]
-	}
-	result.Entries = slices.DeleteFunc(result.Entries, isSkipped)
-	// The routes that remain decide how a matrix is addressed (install
-	// qualifiers, absent dimensions), so that a session that loads only the
-	// modules whose entries remain addresses it as the workspace does.
-	result.ReshapeMatrices(slices.DeleteFunc(slices.Clone(loaded), isSkipped))
+	})
 	slices.SortFunc(result.Entries, func(a, b *core.Artifact) int { return slices.Compare(a.Path, b.Path) })
 	if err := validateArtifactPaths(result.Entries); err != nil {
 		return nil, err

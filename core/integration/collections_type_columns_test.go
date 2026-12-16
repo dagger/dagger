@@ -411,11 +411,8 @@ func (CollectionsSuite) TestIncludedDiscoveryLoadsOnlyTheIncludedModules(ctx con
 
 // Two installs of one module supply checks, and the settings skip all the
 // checks of one. The rows that remain are the same whether the whole workspace
-// or only the install that remains is loaded. (A matrix that two installs share
-// qualifies its keys with the install names; that needs a collection type that
-// both installs take from a common dependency, which
-// TestArtifactMatrixShapeIgnoresSkippedInstall covers.)
-func (CollectionsSuite) TestSkippedInstallDoesNotQualifyMatrixKeys(ctx context.Context, t *testctx.T) {
+// or only the install that remains is loaded.
+func (CollectionsSuite) TestSkippedInstallLeavesTheScopedListingEqualToTheWholeWorkspaces(ctx context.Context, t *testctx.T) {
 	c := connect(ctx, t)
 	const source = `package main
 
@@ -692,4 +689,79 @@ func (*Cell) Check() { panic("cell check must stay deferred") }
 			require.ElementsMatch(t, links, replayed)
 		})
 	}
+}
+
+// Two installs whose names join at a word boundary share a schema type name:
+// alpha's TeamSamples and alpha-team's Samples are both AlphaTeamSamples. The
+// engine does not detect it. The whole workspace then qualifies the keys of the
+// collection with the install names, and a listing that loads one install
+// cannot, so the address of a row depends on what the session loads. A skipped
+// install does not change that: its checks leave the listing, and the other
+// install's keys keep their qualifier in the whole workspace.
+func (CollectionsSuite) TestCollidingInstallNamesQualifyKeysOnlyInTheWholeWorkspace(ctx context.Context, t *testctx.T) {
+	c := connect(ctx, t)
+	const source = `package main
+
+type %[1]s struct{}
+func (*%[1]s) Samples() *%[2]s { return &%[2]s{Keys: []string{"one", "two"}} }
+
+// +collection
+type %[2]s struct {
+  // +keys
+  Keys []string
+}
+func (*%[2]s) Get(name string) *%[3]s { return &%[3]s{} }
+
+type %[3]s struct{}
+// +check
+func (*%[3]s) Verify() error { panic("check must stay deferred") }
+`
+	base := goGitBase(t, c).WithWorkdir("/work")
+	for _, module := range []struct{ name, root, collection, item string }{
+		{"alpha", "Alpha", "TeamSamples", "TeamSample"},
+		{"alpha-team", "AlphaTeam", "Samples", "Sample"},
+	} {
+		base = base.
+			WithNewFile(module.name+"/dagger.json", fmt.Sprintf(`{"name":%q,"engineVersion":"v1.0.0-beta.20","sdk":{"source":"go"},"source":"."}`, module.name)).
+			WithNewFile(module.name+"/go.mod", "module dagger/"+module.name+"\n\ngo 1.26.6\n").
+			WithNewFile(module.name+"/main.go", fmt.Sprintf(source, module.root, module.collection, module.item))
+	}
+	type listing struct{ Items []struct{ URI string } }
+	rows := func(config string) (full, alpha, team []string) {
+		out, err := base.WithNewFile("dagger.toml", config).With(workspaceSelectionDaggerQuery(`{ currentWorkspace {
+  full: artifacts { filterTypes(types: ["Check"]) { items { uri } } }
+  alpha: artifacts(include: ["alpha"]) { filterTypes(types: ["Check"]) { items { uri } } }
+  team: artifacts(include: ["alpha-team"]) { filterTypes(types: ["Check"]) { items { uri } } }
+} }`, "-m", "core")).Stdout(ctx)
+		require.NoError(t, err)
+		var decoded struct {
+			CurrentWorkspace struct {
+				Full, Alpha, Team struct{ FilterTypes listing }
+			}
+		}
+		require.NoError(t, json.Unmarshal([]byte(out), &decoded))
+		uris := func(l listing) []string {
+			uris := []string{}
+			for _, item := range l.Items {
+				uris = append(uris, item.URI)
+			}
+			return uris
+		}
+		return uris(decoded.CurrentWorkspace.Full.FilterTypes), uris(decoded.CurrentWorkspace.Alpha.FilterTypes), uris(decoded.CurrentWorkspace.Team.FilterTypes)
+	}
+	const row = "dag://#AlphaTeamSample.verify&alpha-team-sample="
+	bare := []string{row + "one", row + "two"}
+
+	t.Run("both installs", func(ctx context.Context, t *testctx.T) {
+		full, alpha, team := rows("[modules.alpha]\nsource = \"./alpha\"\n[modules.alpha-team]\nsource = \"./alpha-team\"\n")
+		require.ElementsMatch(t, []string{row + "alpha.one", row + "alpha.two", row + "alpha-team.one", row + "alpha-team.two"}, full)
+		require.ElementsMatch(t, bare, alpha)
+		require.ElementsMatch(t, bare, team)
+	})
+	t.Run("one install's checks are skipped", func(ctx context.Context, t *testctx.T) {
+		full, alpha, team := rows("[modules.alpha]\nsource = \"./alpha\"\n[modules.alpha-team]\nsource = \"./alpha-team\"\ncheck.skip = [\"samples\"]\n")
+		require.ElementsMatch(t, []string{row + "alpha.one", row + "alpha.two"}, full)
+		require.ElementsMatch(t, bare, alpha)
+		require.Empty(t, team)
+	})
 }

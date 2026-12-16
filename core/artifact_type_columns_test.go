@@ -3,7 +3,6 @@ package core
 import (
 	"encoding/json"
 	"fmt"
-	"slices"
 	"testing"
 
 	"github.com/dagger/dagger/core/artifact/flattening"
@@ -282,41 +281,4 @@ func TestArtifactMatrixSelectsInstallAndRoute(t *testing.T) {
 		require.Len(t, keys, 1)
 		require.Equal(t, row.ModuleName+"."+row.Node.Parent.Parent.Name+".same", keys[0].Key)
 	}
-}
-
-// Two installs that supply a matrix qualify its keys with their install names,
-// as the whole workspace addresses it. When the settings skip every entry of
-// one install, the matrix is no longer supplied by two, and the install that
-// remains addresses it with no qualifier, in a session that loads it alone and
-// in one that loads both.
-func TestArtifactMatrixShapeIgnoresSkippedInstall(t *testing.T) {
-	ctx := dagql.ContextWithCall(t.Context(), &dagql.ResultCall{View: call.View("v1.0.0-beta.32")})
-	var entries []*Artifact
-	for _, install := range []string{"first", "second"} {
-		module := &ModTreeNode{Name: install, Parent: &ModTreeNode{}}
-		collection := &ModTreeNode{Name: "samples", Parent: module}
-		key := "same"
-		item := &ModTreeNode{Parent: collection, Name: "get", CollectionKey: &key, CollectionDimension: &ArtifactDimension{
-			Kind: "COLLECTION", Identifier: "Samples", CollectionType: "Samples", ItemType: "Sample", KeyName: "name", OwnItem: true,
-		}}
-		entries = append(entries, &Artifact{ModuleName: install, TypeName: "File", Path: []string{install, "samples", "test-file"}, Node: &ModTreeNode{Name: "testFile", Parent: item}})
-	}
-	uri := func(entry *Artifact) string {
-		t.Helper()
-		uri, err := entry.URI(false)
-		require.NoError(t, err)
-		return uri
-	}
-
-	all := &Artifacts{Entries: slices.Clone(entries), CompleteSchema: true}
-	require.NoError(t, all.SetSchema(ctx, entries))
-	require.Equal(t, "dag://#Sample.testFile&sample=first.same", uri(entries[0]))
-	require.Equal(t, "dag://#Sample.testFile&sample=second.same", uri(entries[1]))
-
-	all.ReshapeMatrices(entries[:1])
-	require.Equal(t, "dag://#Sample.testFile&sample=same", uri(entries[0]))
-
-	alone := &Artifacts{Entries: entries[:1], CompleteSchema: true}
-	require.NoError(t, alone.SetSchema(ctx, entries[:1]))
-	require.Equal(t, "dag://#Sample.testFile&sample=same", uri(entries[0]), "the install alone and the workspace without the skipped install agree")
 }

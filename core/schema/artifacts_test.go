@@ -11,6 +11,7 @@ import (
 	"github.com/dagger/dagger/dagql"
 
 	"github.com/dagger/dagger/core"
+	"github.com/dagger/dagger/core/workspace"
 	"github.com/stretchr/testify/require"
 )
 
@@ -311,4 +312,49 @@ func TestArtifactGettersAreNotCached(t *testing.T) {
 		}
 	}
 	require.Equal(t, before, cache.EntryStats(), "nothing was added to the cache")
+}
+
+// A discovery that includes modules keeps those the patterns name, whatever
+// else the session served, and every module when a pattern names none.
+func TestIncludedModuleFilter(t *testing.T) {
+	cfg := &workspace.Config{Modules: map[string]workspace.ModuleEntry{"alpha": {}, "beta-two": {}, "gamma": {}}}
+	for _, test := range []struct {
+		include []string
+		keep    map[string]bool
+	}{
+		{include: []string{"alpha"}, keep: map[string]bool{"alpha": true, "beta-two": false, "gamma": false}},
+		{include: []string{"alpha", "gamma:item"}, keep: map[string]bool{"alpha": true, "beta-two": false, "gamma": true}},
+		{include: []string{"betaTwo"}, keep: map[string]bool{"alpha": false, "beta-two": true, "gamma": false}},
+	} {
+		keep := includedModuleFilter(cfg, test.include)
+		require.NotNil(t, keep, test.include)
+		for name, want := range test.keep {
+			require.Equal(t, want, keep(name), "%v keeps %s", test.include, name)
+		}
+	}
+	for _, include := range [][]string{nil, {"main-item"}, {"alpha", "unknown"}} {
+		require.Nil(t, includedModuleFilter(cfg, include), "%v selects every module", include)
+	}
+}
+
+// A contextual module inherits the generate.skip of the raw install of its
+// source. Only a workspace where another module has a generate.skip needs
+// that module besides the included ones.
+func TestWorkspacePolicyModules(t *testing.T) {
+	skip := workspace.ModuleSkip{Skip: []string{"generate-files"}}
+	cfg := &workspace.Config{Modules: map[string]workspace.ModuleEntry{
+		"raw":     {Generate: skip},
+		"project": {LegacyDefaultPath: true},
+		"other":   {Generate: skip},
+		"plain":   {},
+	}}
+	require.Equal(t, []string{"other", "raw"}, workspacePolicyModules(cfg, []string{"project"}))
+	require.Equal(t, []string{"other"}, workspacePolicyModules(cfg, []string{"project", "raw"}))
+	require.Empty(t, workspacePolicyModules(cfg, []string{"raw"}), "a module that is not contextual reads no other module's settings")
+	require.Empty(t, workspacePolicyModules(cfg, []string{"plain"}))
+	require.Empty(t, workspacePolicyModules(cfg, nil), "no include loads every module")
+	require.Empty(t, workspacePolicyModules(cfg, []string{"unknown"}), "a pattern that names no module loads every module")
+
+	noSkips := &workspace.Config{Modules: map[string]workspace.ModuleEntry{"project": {LegacyDefaultPath: true}, "plain": {}}}
+	require.Empty(t, workspacePolicyModules(noSkips, []string{"project"}), "no module has a skip to inherit")
 }

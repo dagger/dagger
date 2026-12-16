@@ -42,6 +42,11 @@ const (
 	// unloadable modules, `dagger generate`, whose failure messages must not
 	// advise running the command already running.
 	ModuleLoadRepairing
+	// ModuleLoadMetadata is best-effort for a load of the modules whose
+	// settings and identity another module's listing reads. A module that
+	// cannot load is skipped without being reported, because the operation
+	// did not ask for it.
+	ModuleLoadMetadata
 )
 
 // BestEffort reports whether a module that cannot load is skipped rather than

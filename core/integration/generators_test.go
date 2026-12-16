@@ -1769,6 +1769,46 @@ legacy-default-path = true
 	require.Equal(t, full, scoped)
 }
 
+// A workspace with a contextual module (legacy-default-path) lists a scoped
+// command for the modules it names, and reports no failure of another module,
+// even when another module has a generate.skip that the listing then reads.
+func (GeneratorsSuite) TestScopedGenerateWithAContextualInstallIgnoresABrokenSibling(ctx context.Context, t *testctx.T) {
+	c := connect(ctx, t)
+	base := workspaceFixture(t, c, "call-narrowing")
+
+	for name, config := range map[string]string{
+		"no skip anywhere": `[modules.goodMod]
+source = ".dagger/modules/goodMod"
+legacy-default-path = true
+
+[modules.entry]
+source = ".dagger/modules/entry"
+entrypoint = true
+
+[modules.bad]
+source = ".dagger/modules/bad"
+`,
+		"a sibling with a skip": `[modules.goodMod]
+source = ".dagger/modules/goodMod"
+legacy-default-path = true
+
+[modules.entry]
+source = ".dagger/modules/entry"
+entrypoint = true
+generate.skip = ["anything"]
+
+[modules.bad]
+source = ".dagger/modules/bad"
+`,
+	} {
+		t.Run(name, func(ctx context.Context, t *testctx.T) {
+			out, err := base.WithNewFile("dagger.toml", config).With(daggerExec("generate", "-l", "good-mod")).CombinedOutput(ctx)
+			require.NoError(t, err)
+			require.NotContains(t, out, "intentionally invalid")
+		})
+	}
+}
+
 func (GeneratorsSuite) TestWorkspaceGeneratorsVisibleFromModule(ctx context.Context, t *testctx.T) {
 	c := connect(ctx, t)
 	modGen, err := generatorsTestEnv(t, c)
