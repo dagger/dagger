@@ -449,7 +449,7 @@ func TestRecordCacheEvidenceMappingReadUnrecorded(t *testing.T) {
 }
 
 // A call of a module function that returned the entry of another call carries
-// the record of what the function read as dagger.io/dag.call.reads, for the
+// the record of what the function read as dagger.io/cache.call.reads, for the
 // remote cache to keep with the call. A record too large to carry is left out,
 // and the span says how large it was, as a decimal string like the other
 // cache facts. A call with none says neither.
