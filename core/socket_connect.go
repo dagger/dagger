@@ -15,11 +15,8 @@ import (
 	"syscall"
 	"time"
 
-	"dagger.io/dagger/engineconn/streams"
-	"github.com/dagger/dagger/engine"
 	"github.com/dagger/dagger/engine/distconsts"
 	"github.com/dagger/dagger/internal/buildkit/session/sshforward"
-	"google.golang.org/grpc/metadata"
 )
 
 // SocketConn is one live connection to a socket. Its data goes in both
@@ -107,20 +104,7 @@ func (socket *Socket) connectBackend(ctx context.Context) (SocketConn, error) {
 	default:
 		// A socket of the client's host, through its session attachables.
 		ctx, cancel := context.WithCancelCause(ctx)
-		ctx = metadata.AppendToOutgoingContext(ctx, engine.SocketWaitForDialKey, "true")
-		stream, err := socket.ForwardAgentClient(ctx)
-		if err != nil {
-			cancel(err)
-			return nil, err
-		}
-		header, err := stream.Header()
-		if err == nil && len(header.Get(streams.SocketConnectedMetaKey)) == 0 {
-			// A trailers-only response carries the dial error on Recv.
-			_, err = stream.Recv()
-			if err == nil {
-				err = errors.New("missing host socket dial acknowledgement")
-			}
-		}
+		stream, err := socket.openHostStream(ctx, sshforward.Dial)
 		if err != nil {
 			cancel(err)
 			return nil, err
