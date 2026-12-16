@@ -247,7 +247,8 @@ func (b *Bucket) log(op byte, key, value []byte, seq uint64) {
 		}
 		depth++
 	}
-	ops := append(tx.ops, op)
+	ops := tx.ops
+	ops = append(ops, op)
 	ops = binary.AppendUvarint(ops, uint64(depth))
 	// The path is written root first: reserve its room, then fill it from
 	// the bucket up.
@@ -291,20 +292,26 @@ func (tx *Tx) journalCommit() error {
 	if err := j.append(tx.ops); err != nil {
 		return fmt.Errorf("append to the journal: %w", err)
 	}
-	if j.size < j.restartAt {
-		return nil
+	if j.size >= j.restartAt {
+		tx.restartJournal()
 	}
+	return nil
+}
+
+// restartJournal is best effort: the append already committed the write.
+func (tx *Tx) restartJournal() {
+	db := tx.db
+	j := db.journal
 	base, err := writeFile(db.path, db.mode, stateInUse, tx.root.data)
 	if err != nil {
 		// The file and the journal are as they were: try again once the
 		// journal has grown as much again.
 		j.restartAt = 2 * j.size
-		return nil
+		return
 	}
 	j.f.Close()
 	if db.journal, err = createJournal(db.path, base, j.token); err != nil {
 		db.journal = nil
 		os.Remove(j.path)
 	}
-	return nil
 }
