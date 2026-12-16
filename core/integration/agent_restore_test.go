@@ -1280,7 +1280,7 @@ type Builder {
 	// resume restores the source session's agent into a session of its own
 	// on the engine at endpoint, from the engine's archive alone, as `dagger
 	// agent -r` does, and returns it with the nonce its workspace holds.
-	resume := func(endpoint, phase string) (*dagger.Client, *agentHandle, string) {
+	resume := func(endpoint, phase string) (*dagger.Client, string) {
 		t.Helper()
 		targetCtx, targetSpan := provider.Tracer("retain-acceptance").Start(ctx, phase, trace.WithNewRoot())
 		t.Cleanup(func() { targetSpan.End() })
@@ -1297,12 +1297,12 @@ type Builder {
 		rebuilt := workspaceFile(targetCtx, restored, "nonce.txt")
 		require.Len(t, rebuilt, 32, "%s: the restored agent's tool did not build", phase)
 		require.NotEqual(t, got, rebuilt, "%s: the restored agent's tool did not run", phase)
-		return target, restored, got
+		return target, got
 	}
 
 	// On the engine that ran the session: the workspace is the one the agent
 	// left, and the build did not run again.
-	target, _, got := resume(endpoint, "resume on the same engine")
+	target, got := resume(endpoint, "resume on the same engine")
 	require.Equal(t, nonce, got, "resuming on the same engine ran the build again instead of finding the conversation in the cache")
 	require.NoError(t, target.Close())
 
@@ -1312,7 +1312,7 @@ type Builder {
 	_, err = first.Stop(ctx)
 	require.NoError(t, err)
 	_, _, endpoint = startArchiveEngine(ctx, t, host, engine.WithEnvVariable("RETAIN_RESTART", rand.Text()))
-	target, _, got = resume(endpoint, "resume after an engine restart")
+	target, got = resume(endpoint, "resume after an engine restart")
 	require.Equal(t, nonce, got, "resuming after an engine restart ran the build again instead of finding the saved conversation")
 	require.NoError(t, target.Close())
 
@@ -1321,7 +1321,7 @@ type Builder {
 	pruner := connect(ctx, t, dagger.WithRunnerHost(endpoint))
 	require.NoError(t, core.NewQuery(pruner).Engine().LocalCache().Prune(ctx))
 	require.NoError(t, pruner.Close())
-	target, _, got = resume(endpoint, "resume after a prune")
+	target, got = resume(endpoint, "resume after a prune")
 	require.Len(t, got, 32, "replaying the recipe did not rebuild the workspace")
 	require.NotEqual(t, nonce, got, "the prune left the conversation in the cache: this phase did not exercise the replay")
 	require.NoError(t, target.Close())

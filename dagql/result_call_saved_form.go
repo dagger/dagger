@@ -105,11 +105,11 @@ func (count *inlineCallCounter) call(frame *ResultCall) int64 {
 // (maxSavedCallIDBytes).
 //
 // It only reads the frame, and nothing of the cache.
-func (frame *ResultCall) savedInlineCallBytes(limit int64) int64 {
+func (frame *ResultCall) savedInlineCallBytes() int64 {
 	if frame == nil {
 		return 0
 	}
-	count := inlineCallCounter{asIDs: true, limit: limit}
+	count := inlineCallCounter{asIDs: true, limit: maxSavedInlineCallBytes}
 	return count.inputs(frame)
 }
 

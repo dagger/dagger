@@ -1325,7 +1325,8 @@ func (s *uiRefreshScopes) begin(plumbing context.Context) context.Context {
 		}
 	}
 	scope := fmt.Sprintf("ui-refresh/%d", uiRefreshPasses.Add(1))
-	s.held = append(held, scope)
+	held = append(held, scope)
+	s.held = held
 	plumbing = engine.ContextWithResultScope(plumbing, scope)
 	if len(release) > 0 {
 		plumbing = engine.ContextWithResultScopeRelease(plumbing, release...)

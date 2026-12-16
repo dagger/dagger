@@ -55,17 +55,17 @@ type persistResultSnapshot struct {
 	row                   persistdb.MirrorResult
 	// recordDeps are the entry's dependencies, for a record the save
 	// checks as a start reads it (checkSavedRecord).
-	recordDeps            []sharedResultID
+	recordDeps []sharedResultID
 	// heldDeps are those of the entry's dependencies it only holds, which
 	// its saved envelope names (PersistedResultEnvelope.HeldDeps).
-	heldDeps              []uint64
-	resultDeps            []persistdb.MirrorResultDep
-	outputEqClasses       []persistdb.MirrorResultOutputEqClass
-	calls                 []persistdb.MirrorResultCall
-	taught                []persistdb.MirrorResultTaught
-	edge                  *persistdb.MirrorPersistedEdge
-	resultSnapshotLinks   []persistdb.MirrorResultSnapshotLink
-	write                 persistEntryWrites
+	heldDeps            []uint64
+	resultDeps          []persistdb.MirrorResultDep
+	outputEqClasses     []persistdb.MirrorResultOutputEqClass
+	calls               []persistdb.MirrorResultCall
+	taught              []persistdb.MirrorResultTaught
+	edge                *persistdb.MirrorPersistedEdge
+	resultSnapshotLinks []persistdb.MirrorResultSnapshotLink
+	write               persistEntryWrites
 	// kept is the entry's place in the save's next kept table, whose
 	// record fingerprint the write fills once it encodes the record. held
 	// says whether the database holds the entry, and keptRecord is then the

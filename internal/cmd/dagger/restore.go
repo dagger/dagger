@@ -104,16 +104,7 @@ func executeRestoreGraph(ctx context.Context, src agentRestoreSource, dst restor
 		return err
 	}
 	plan, leftOut := reachableAgents(src, plan, req.agent)
-	if len(leftOut) > 0 {
-		restoreNotice(ctx, leftOutNotice(leftOut))
-	}
-	for _, entry := range leftOut {
-		// A record the trace cannot restore from is still worth naming:
-		// it is a producer fault, whoever could have addressed the agent.
-		if !entry.Restorable() {
-			warnAgentNotRestored(entry, entry.Err)
-		}
-	}
+	reportLeftOutAgents(ctx, leftOut)
 
 	// Resolve every anchor, validate every edge and check focus before creating
 	// any runtime. Restore is best-effort: an agent the trace does not carry
@@ -239,6 +230,19 @@ func executeRestoreGraph(ctx context.Context, src agentRestoreSource, dst restor
 		restoreNotice(ctx, notice)
 	}
 	return dst.Focus(ctx, focus.entry, focus.agentID)
+}
+
+func reportLeftOutAgents(ctx context.Context, leftOut map[string]dagui.AgentRestore) {
+	if len(leftOut) > 0 {
+		restoreNotice(ctx, leftOutNotice(leftOut))
+	}
+	for _, entry := range leftOut {
+		// A record the trace cannot restore from is still worth naming:
+		// it is a producer fault, whoever could have addressed the agent.
+		if !entry.Restorable() {
+			warnAgentNotRestored(entry, entry.Err)
+		}
+	}
 }
 
 // warnAgentNotRestored reports an agent a best-effort restore skipped.

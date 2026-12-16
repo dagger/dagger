@@ -788,13 +788,7 @@ func NewCache(
 	c.countsFrames = !c.blobBacked
 
 	if dbPath == "" {
-		if err := c.reconcileEmptyOwnerLeases(ctx); err != nil {
-			return nil, err
-		}
-		if c.blobBacked {
-			c.startStoredBodyWorker()
-		}
-		return c, nil
+		return c.initMemoryCache(ctx)
 	}
 
 	db, persistDB, err := prepareCacheDBs(ctx, dbPath, c.blobBacked)
@@ -919,6 +913,16 @@ func NewCache(
 	}
 	c.persistDBPath = dbPath
 	c.openRetainedStore(ctx, dbPath)
+	return c, nil
+}
+
+func (c *Cache) initMemoryCache(ctx context.Context) (*Cache, error) {
+	if err := c.reconcileEmptyOwnerLeases(ctx); err != nil {
+		return nil, err
+	}
+	if c.blobBacked {
+		c.startStoredBodyWorker()
+	}
 	return c, nil
 }
 
@@ -9887,6 +9891,10 @@ func (c *Cache) attachDependencyResults(ctx context.Context, sessionID string, r
 		return nil
 	}
 
+	return c.linkAttachedDependencies(ctx, sessionID, parent, attachedSelf, deps)
+}
+
+func (c *Cache) linkAttachedDependencies(ctx context.Context, sessionID string, parent *sharedResult, attachedSelf AnyResult, deps []DependencyResult) error {
 	seen := make(map[sharedResultID]bool, len(deps))
 	edges := make([]AnyResult, 0, len(deps))
 	var owned, held []AnyResult

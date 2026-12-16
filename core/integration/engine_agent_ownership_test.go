@@ -21,7 +21,7 @@ import (
 type engineHoldings struct {
 	// Results is how many results the session holds, InstallSpans and
 	// LazySpans how many of its records of them.
-	Results      int
+	Results int
 	// CacheResults is how many results the engine's cache holds in all,
 	// whoever holds them: the session's, and those kept as cache entries.
 	CacheResults int

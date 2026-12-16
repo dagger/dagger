@@ -156,7 +156,7 @@ func TestSavedFormWritesArgumentCallAsItsID(t *testing.T) {
 	require.Contains(t, string(before), `"call":`, "a frame's JSON alone writes the call out")
 
 	// The save's count of what the frame writes out has none of it.
-	require.Zero(t, holder.savedInlineCallBytes(maxSavedInlineCallBytes))
+	require.Zero(t, holder.savedInlineCallBytes())
 	require.Equal(t, int64(maxSavedInlineCallBytes+1), holder.inlineCallBytes(maxSavedInlineCallBytes))
 
 	read := &ResultCall{}
@@ -259,7 +259,7 @@ func TestSavedFormWritesNestedWhatNoIDStandsFor(t *testing.T) {
 			saved, err := json.Marshal(written)
 			require.NoError(t, err)
 			require.Equal(t, tc.ids, strings.Count(string(saved), `"callID":`))
-			nested := tc.holder.savedInlineCallBytes(maxSavedInlineCallBytes)
+			nested := tc.holder.savedInlineCallBytes()
 			if tc.ids == 0 {
 				require.Equal(t, string(plain), string(saved))
 				require.Equal(t, tc.holder.inlineCallBytes(maxSavedInlineCallBytes), nested)
@@ -299,17 +299,17 @@ func TestSavedFrameTooLarge(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			holder := savedFrameTestHolder("holder", tc.object)
-			require.Equal(t, tc.tooLarge, holder.savedInlineCallBytes(limit) > limit)
+			require.Equal(t, tc.tooLarge, holder.savedInlineCallBytes() > limit)
 			if !tc.tooLarge {
 				_, err := holder.savedForm(context.Background())
 				require.NoError(t, err)
 			}
 		})
 	}
-	require.Zero(t, (*ResultCall)(nil).savedInlineCallBytes(limit))
+	require.Zero(t, (*ResultCall)(nil).savedInlineCallBytes())
 
 	holder := savedFrameTestHolder("holder", savedFrameTestSharedCall(2, maxSavedCallIDBytes))
-	require.Zero(t, holder.savedInlineCallBytes(limit), "the read expects an ID")
+	require.Zero(t, holder.savedInlineCallBytes(), "the read expects an ID")
 	_, err := holder.savedForm(context.Background())
 	require.ErrorContains(t, err, "whose ID takes")
 
@@ -327,7 +327,7 @@ func TestSavedFrameTooLarge(t *testing.T) {
 		Args: []*ResultCallArg{{Name: "other", Value: &ResultCallLiteral{Kind: ResultCallLiteralKindResultRef, ResultRef: &ResultCallRef{Call: twin("b")}}}},
 	}
 	holder = savedFrameTestHolder("holder", object)
-	require.Zero(t, holder.savedInlineCallBytes(limit), "the read expects an ID")
+	require.Zero(t, holder.savedInlineCallBytes(), "the read expects an ID")
 	_, err = holder.savedForm(context.Background())
 	require.ErrorContains(t, err, "no ID gives back")
 	small := &ResultCall{

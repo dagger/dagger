@@ -2848,14 +2848,8 @@ func ResolveDepToSource(
 	depPin string,
 	depName string,
 ) (inst dagql.ObjectResult[*ModuleSource], err error) {
-	// sanity checks
-	if parentSrc != nil {
-		if parentSrc.SourceRootSubpath == "" {
-			return inst, fmt.Errorf("source root path must be set")
-		}
-		if parentSrc.ModuleName == "" {
-			return inst, fmt.Errorf("module name must be set")
-		}
+	if err := validateDepParent(parentSrc); err != nil {
+		return inst, err
 	}
 
 	parsedDepRef, err := ParseRefString(
@@ -3050,6 +3044,19 @@ func ResolveDepToSource(
 	default:
 		return inst, fmt.Errorf("unsupported module source kind: %s", parsedDepRef.Kind)
 	}
+}
+
+func validateDepParent(parentSrc *ModuleSource) error {
+	// sanity checks
+	if parentSrc != nil {
+		if parentSrc.SourceRootSubpath == "" {
+			return fmt.Errorf("source root path must be set")
+		}
+		if parentSrc.ModuleName == "" {
+			return fmt.Errorf("module name must be set")
+		}
+	}
+	return nil
 }
 
 type StatFS interface {

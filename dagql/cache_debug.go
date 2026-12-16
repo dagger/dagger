@@ -627,9 +627,9 @@ func (c *Cache) DebugOwnership() CacheDebugOwnership {
 		}
 	}
 	out := CacheDebugOwnership{
-		Results:     total,
-		InlineCalls: walk.counts,
-		Sessions:    make([]CacheDebugSessionOwnership, 0, len(bySession)),
+		Results:          total,
+		InlineCalls:      walk.counts,
+		Sessions:         make([]CacheDebugSessionOwnership, 0, len(bySession)),
 		Freed:            c.debugFreed(),
 		MetadataEstimate: debugMetadataEstimate(estimate),
 		MetadataPrunes:   c.debugMetadataPrunes(),

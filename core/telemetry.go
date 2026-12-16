@@ -131,13 +131,7 @@ func aroundFuncTelemetry(
 		return ctx, dagql.NoopDone
 	}
 
-	base := "Unknown"
-	if receiver != nil && receiver.Type != nil {
-		base = receiver.Type.NamedType
-	} else if req.Receiver == nil {
-		base = "Query"
-	}
-	spanName := fmt.Sprintf("%s.%s", base, req.Field)
+	spanName := callSpanName(req, receiver)
 
 	callDigest, err := req.RecipeDigest(ctx)
 	if err != nil {
@@ -273,6 +267,16 @@ func aroundFuncTelemetry(
 		span.SetAttributes(callEndAttrs(ctx, span, req, res, cached)...)
 		logResult(ctx, res, req.ResultCall)
 	}
+}
+
+func callSpanName(req *dagql.CallRequest, receiver *dagql.ResultCall) string {
+	base := "Unknown"
+	if receiver != nil && receiver.Type != nil {
+		base = receiver.Type.NamedType
+	} else if req.Receiver == nil {
+		base = "Query"
+	}
+	return fmt.Sprintf("%s.%s", base, req.Field)
 }
 
 // hiddenCallEvidence reports the cache decision of a call hidden from the

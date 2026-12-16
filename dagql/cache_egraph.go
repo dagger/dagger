@@ -1395,11 +1395,8 @@ func (c *Cache) lookupCacheForRequest(
 	requestInputs []digest.Digest,
 	requestInputRefs []ResultCallStructuralInputRef,
 ) (AnyResult, bool, error) {
-	if sessionID == "" {
-		return nil, false, errors.New("lookup cache for request: empty session ID")
-	}
-	if resolver == nil {
-		return nil, false, errors.New("lookup cache for request: type resolver is nil")
+	if err := validateLookupCaller(sessionID, resolver); err != nil {
+		return nil, false, err
 	}
 	if req == nil || req.ResultCall == nil {
 		return nil, false, nil
@@ -1522,6 +1519,16 @@ func (c *Cache) lookupCacheForRequest(
 		c.traceSessionResultTracked(ctx, sessionID, loadedHit, true, trackedCount)
 	}
 	return loadedHit, true, nil
+}
+
+func validateLookupCaller(sessionID string, resolver TypeResolver) error {
+	if sessionID == "" {
+		return errors.New("lookup cache for request: empty session ID")
+	}
+	if resolver == nil {
+		return errors.New("lookup cache for request: type resolver is nil")
+	}
+	return nil
 }
 
 func (c *Cache) TeachCallEquivalentToResult(ctx context.Context, sessionID string, frame *ResultCall, res AnyResult) error {

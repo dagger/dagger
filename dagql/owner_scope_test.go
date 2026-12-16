@@ -373,7 +373,7 @@ func TestOwnerScopeReleaseWaitsForPinnedWork(t *testing.T) {
 		outer := cacheTestIntCall("outer")
 		started, proceed := make(chan struct{}), make(chan struct{})
 		var inner AnyResult
-		work := func(ctx context.Context) (AnyResult, error) {
+		work := func(ctx context.Context) (AnyResult, error) { //nolint:unparam // GetOrInitCall callback signature
 			close(started)
 			<-proceed
 			// The work goes on under the scope of the caller that started it.

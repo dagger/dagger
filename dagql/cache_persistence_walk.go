@@ -332,7 +332,7 @@ func (c *Cache) readEntryLocked(rd *persistRead, id sharedResultID, res *sharedR
 	// with all that owns it, and its frame is not read: the stored roots
 	// that own it are not there after a restart, and their calls run again,
 	// as they did before anything kept them.
-	frameTooLarge := !c.blobBacked && res.loadResultCall().savedInlineCallBytes(maxSavedInlineCallBytes) > maxSavedInlineCallBytes
+	frameTooLarge := !c.blobBacked && res.loadResultCall().savedInlineCallBytes() > maxSavedInlineCallBytes
 	if frameTooLarge {
 		e.valid = false
 		rd.framesTooLarge = append(rd.framesTooLarge, id)
