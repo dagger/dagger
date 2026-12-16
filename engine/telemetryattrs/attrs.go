@@ -859,7 +859,7 @@ const (
 	// CacheReadOmittedBytesAttr (a decimal string, as the other cache facts
 	// are) says how large it was compressed, so a trace shows why an engine
 	// that started fresh ran the function.
-	CallReadsAttr             = "dagger.io/dag.call.reads"
+	CallReadsAttr             = "dagger.io/cache.call.reads"
 	CacheReadOmittedBytesAttr = "dagger.io/cache.read_omitted_bytes"
 
 	// Remote candidates a miss lost, each "true", executed misses only,

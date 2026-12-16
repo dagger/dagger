@@ -94,7 +94,7 @@ type CacheDecision struct {
 
 	// CallReads is, for a call of a module function that returned the entry of
 	// another call, the record of what the function read that the call made or
-	// was answered by, encoded as dagger.io/dag.call.reads carries it
+	// was answered by, encoded as dagger.io/cache.call.reads carries it
 	// (encodeCallReads), for the remote cache to send with the call. When the
 	// record is larger than the attribute may be it is left out, and
 	// CallReadsOmittedBytes says what it compressed to.
