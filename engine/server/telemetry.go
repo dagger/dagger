@@ -797,17 +797,23 @@ const otlpBatchSize = 1000
 const slowTelemetryOp = 1 * time.Second
 
 // logTelemetryWrite records how a client-DB write batch of N rows spent its
-// time. appendDuration is the in-memory append including any hard-cap wait;
-// capWaitDuration isolates that backpressure, while spillLag reports the tail
-// waiting for the background spiller when Append returned.
-func logTelemetryWrite(clientID, what string, rows int, totalStart, appendStart time.Time, stats clientdb.AppendStats, err error) {
+// time. open says where opening the client's store went. appendDuration is the
+// in-memory append including any hard-cap wait, and flushDuration the write of
+// the tails to their files that agent control rows ask for, which is zero for
+// any other write. capWaitDuration isolates the append's backpressure, while
+// spillLag reports the tail waiting for the background spiller when Append
+// returned. A slow write also reports where its time went: the open's waits,
+// the append's wait for the stream's mutex and its index, and the spiller's
+// appends to its file, as of when Append returned (a long one does not say the
+// disk was slow: it also encodes the rows and indexes them).
+func logTelemetryWrite(clientID, what string, rows int, totalStart time.Time, open clientdb.OpenTimings, appendDuration, flushDuration time.Duration, stats clientdb.AppendStats, err error) {
 	total := time.Since(totalStart)
 	lg := slog.With(
 		"client", clientID,
 		"what", what,
 		"rows", rows,
 		"duration", total,
-		"appendDuration", time.Since(appendStart),
+		"appendDuration", appendDuration,
 		"capWaitDuration", stats.CapWaitDuration,
 		"capWaitEngaged", stats.CapWaitDuration > 0,
 		"spillLagRows", stats.SpillLagRows,
@@ -816,7 +822,15 @@ func logTelemetryWrite(clientID, what string, rows int, totalStart, appendStart 
 	)
 	switch {
 	case total > slowTelemetryOp:
-		lg.Warn("slow client DB telemetry write")
+		lg.With(
+			"openLockWait", open.LockWait,
+			"openDuration", open.Open,
+			"streamLockWait", stats.LockWait,
+			"indexDuration", stats.IndexDuration,
+			"flushDuration", flushDuration,
+			"spillAppendRunning", stats.SpillAppendRunning,
+			"spillLastAppend", stats.SpillLastAppend,
+		).Warn("slow client DB telemetry write")
 	case total > 100*time.Millisecond || rows >= 100:
 		lg.Debug("client DB telemetry write")
 	default:
@@ -1118,7 +1132,7 @@ func (ps *PubSub) appendSpans(ctx context.Context, clientID string, rows []clien
 	slog.ExtraDebug("pubsub exporting spans", "client", clientID, "count", len(rows))
 	start := time.Now()
 
-	db, err := ps.srv.clientDBs.OpenForAppend(ctx, clientID)
+	db, open, err := ps.srv.clientDBs.OpenForAppendTimed(ctx, clientID)
 	if err != nil {
 		return fmt.Errorf("get telemetry db: %w", err)
 	}
@@ -1126,7 +1140,7 @@ func (ps *PubSub) appendSpans(ctx context.Context, clientID string, rows []clien
 
 	appendStart := time.Now()
 	stats, appendErr := db.AppendSpans(rows)
-	logTelemetryWrite(clientID, "spans", len(rows), start, appendStart, stats, appendErr)
+	logTelemetryWrite(clientID, "spans", len(rows), start, open, time.Since(appendStart), 0, stats, appendErr)
 	if appendErr != nil {
 		return appendErr
 	}
@@ -1167,7 +1181,7 @@ func (ps *PubSub) appendLogs(ctx context.Context, clientID string, rows []client
 	slog.ExtraDebug("pubsub exporting logs", "client", clientID, "count", len(rows))
 	start := time.Now()
 
-	db, err := ps.srv.clientDBs.OpenForAppend(ctx, clientID)
+	db, open, err := ps.srv.clientDBs.OpenForAppendTimed(ctx, clientID)
 	if err != nil {
 		return fmt.Errorf("get telemetry db: %w", err)
 	}
@@ -1175,6 +1189,8 @@ func (ps *PubSub) appendLogs(ctx context.Context, clientID string, rows []client
 
 	appendStart := time.Now()
 	stats, appendErr := db.AppendLogs(rows)
+	appendDuration := time.Since(appendStart)
+	var flushDuration time.Duration
 	if appendErr == nil && control {
 		// Agent control rows must reach the file before the engine can be
 		// killed, or an unsealed archive has no roster to restore from. A
@@ -1187,9 +1203,11 @@ func (ps *PubSub) appendLogs(ctx context.Context, clientID string, rows []client
 		// and any already appended ahead of a control row are written by its
 		// flush too — the span tail included, since a spanned call's frame
 		// (a snapshot's committed leaf, typically) rides its call span alone.
+		flushStart := time.Now()
 		appendErr = errors.Join(db.FlushSpans(ctx), db.FlushLogs(ctx))
+		flushDuration = time.Since(flushStart)
 	}
-	logTelemetryWrite(clientID, "logs", len(rows), start, appendStart, stats, appendErr)
+	logTelemetryWrite(clientID, "logs", len(rows), start, open, appendDuration, flushDuration, stats, appendErr)
 	return appendErr
 }
 
@@ -1388,7 +1406,7 @@ func (ps clientMetrics) Export(ctx context.Context, metrics *metricdata.Resource
 		return fmt.Errorf("marshal metrics to pb: %w", err)
 	}
 
-	db, err := ps.srv.clientDBs.OpenForAppend(ctx, ps.clientID)
+	db, open, err := ps.srv.clientDBs.OpenForAppendTimed(ctx, ps.clientID)
 	if err != nil {
 		return fmt.Errorf("get telemetry db: %w", err)
 	}
@@ -1396,7 +1414,7 @@ func (ps clientMetrics) Export(ctx context.Context, metrics *metricdata.Resource
 
 	appendStart := time.Now()
 	stats, err := db.AppendMetrics([]clientdb.Metric{{Data: metricsPBBytes}})
-	logTelemetryWrite(ps.clientID, "metrics", 1, start, appendStart, stats, err)
+	logTelemetryWrite(ps.clientID, "metrics", 1, start, open, time.Since(appendStart), 0, stats, err)
 	if err != nil {
 		return fmt.Errorf("append metrics: %w", err)
 	}
