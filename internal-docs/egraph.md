@@ -672,7 +672,10 @@ collector only decides whether they leave the function a record
   a module function, is a step: a handle derivation when its field declares
   `PassthroughHandle` (the plan reads through the result and keeps no
   answer), and otherwise a frontier read, with the answer a call at another
-  commit must return. An object's answer is the class of its content, and a
+  commit must return. An object's answer is the class of its entry, named by
+  the entry's recipe digest, as a term names an input (a content digest or a
+  manifest digest that the entry has is a digest of the same class, so a
+  result of the class has the same answer whichever of them names it), and a
   value's is the class named by a digest of its type and literal.
 - A call that takes a result that has a place in the plan, one a frontier read
   returned or an input of the call, and returns an object, derives a value

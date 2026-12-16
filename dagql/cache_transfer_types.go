@@ -382,7 +382,7 @@ type TransferredRead struct {
 	// NonRev are the classes of the call's inputs that are results and do not
 	// carry the revision, and Answers those of what each of the plan's
 	// frontier steps returned, in order. Each class has the digests of a
-	// member of it: the answer's own first (readAnswer), then its recipe.
+	// member of it: its recipe first, then its labeled digests.
 	NonRev  [][]string `json:"nonRev,omitempty"`
 	Answers [][]string `json:"answers,omitempty"`
 }

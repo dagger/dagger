@@ -1137,14 +1137,32 @@ func (c *Cache) readRefDigest(ref *ResultCallRef) (digest.Digest, error) {
 
 var errReadAnswerHoldsResult = errors.New("the value holds a result")
 
+// readClassesAgree is whether two digests are of one class of the graph.
+func (c *Cache) readClassesAgree(a, b string) bool {
+	if a == "" || b == "" {
+		return false
+	}
+	read := c.readGraphAs(workOther)
+	defer read.Unlock()
+	ca, okA := c.egraphDigestToClass[a]
+	cb, okB := c.egraphDigestToClass[b]
+	if !okA || !okB {
+		return false
+	}
+	root := c.eqClassRootLocked(ca)
+	return root != 0 && root == c.eqClassRootLocked(cb)
+}
+
 // readNullAnswer is the answer of a call that returns no value.
 var readNullAnswer = digest.FromString("dagger.read-null").String()
 
 // readAnswer is the digest of the class a result stands for as the answer of a
-// read. An object stands for the class of its content, or of its recipe
-// when it has no content digest. A value stands for what it is, as a class
-// that every call that returns it joins. A value that is neither has no
-// answer: an error.
+// read. An object stands for the class its entry is in, named by the entry's
+// recipe digest, as a term of the cache names an input: a content digest, a
+// manifest digest or the recipe digest of another result of the class is the
+// same class, whichever of them a record names it by. A value stands for what
+// it is, as a class that every call that returns it joins. A value that is
+// neither has no answer: an error.
 func (c *Cache) readAnswer(ctx context.Context, res AnyResult) (string, error) {
 	if res == nil {
 		return readNullAnswer, nil
@@ -1159,7 +1177,7 @@ func (c *Cache) readAnswer(ctx context.Context, res AnyResult) (string, error) {
 		if shared.id == 0 {
 			return "", errors.New("the object has no entry")
 		}
-		dig, err := contentPreferredDigestForCachedResult(c, shared.id, map[sharedResultID]struct{}{})
+		dig, err := recipeDigestForCachedResult(c, shared.id, map[sharedResultID]struct{}{})
 		if err != nil {
 			return "", err
 		}
@@ -1487,11 +1505,27 @@ func (c *Cache) recordRead(ctx context.Context, rc *ReadCollector, req *CallRequ
 	}
 	if at, seen := rc.keys[stepKey]; seen {
 		prev := rc.steps[at]
+		// A handle made twice in a session is the same when the two are named by
+		// digests of one class: each is a result of its own, with a recipe digest
+		// of its own, and the results that have one content digest are one class.
+		// The classes are compared in the graph, which is not done under the
+		// collector's lock. A step is only added to the collector, and a key is
+		// written once, so the step is the same when the lock is taken again.
+		classesAgree := class != "" && class == prev.class
+		if !classesAgree && class != "" && prev.class != "" && prev.result != result &&
+			prev.step.Frontier == step.Frontier && prev.answer == answer {
+			rc.mu.Unlock()
+			classesAgree = c.readClassesAgree(prev.class, class)
+			rc.mu.Lock()
+			if rc.closed || rc.pinned != "" {
+				return
+			}
+		}
 		switch {
 		case prev.step.Frontier != step.Frontier || prev.answer != answer:
 			rc.pinLocked(ReadUnrecordedReadDiffersWhenRepeated, "a read returned differently when made twice", readCallName(req))
 		case prev.result == result:
-		case class != "" && class == prev.class:
+		case classesAgree:
 			// The handle again, made in the same session as another result of
 			// its class: a call that takes either takes it from the step.
 			_, taken := rc.refs[result]
