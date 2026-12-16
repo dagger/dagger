@@ -48,8 +48,12 @@ func TestContainerExecPersistsInputMetadata(t *testing.T) {
 			runtimeContainer.SystemEnvNames = []string{"RUN_ENV"}
 			recipe.State.ExecMD, err = runtimeContainer.execMeta(ctx, opts, recipe.State.ExecMD, recipe.State.ModuleContext)
 			require.NoError(t, err)
-			require.Contains(t, recipe.State.ExecMD.HostAliases["service"], "run-alias")
-			require.Contains(t, recipe.State.ExecMD.HostAliases["service"], "tcp-80.run-alias")
+			const host = "service.session.dagger.local"
+			require.NoError(t, recordServiceAliases(ctx, recipe.State.ExecMD, runtimeContainer.Services, []*RunningService{{Host: host}}))
+			require.Equal(t, []string{"run-alias", "tcp-80.run-alias"}, recipe.State.ExecMD.ServiceAliases[host])
+			runtimeJSON, err := json.Marshal(recipe.State.ExecMD)
+			require.NoError(t, err)
+			require.NotContains(t, string(runtimeJSON), host)
 			require.Equal(t, "/run-output", recipe.State.ExecMD.RedirectStdoutPath)
 
 			enc := dagql.NewPersistEncodeContext(cache, childID, frame)

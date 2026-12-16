@@ -312,7 +312,6 @@ func (lazy *ContainerExecLazy) persisted(enc *dagql.PersistEncodeContext) (persi
 	}, nil
 }
 
-// execMeta copies the metadata by value, but mutates HostAliases in place.
 func copyExecInputMetadata(input *engineutil.ExecutionMetadata) *engineutil.ExecutionMetadata {
 	if input == nil {
 		return nil
@@ -407,9 +406,6 @@ func (container *Container) execMeta(
 			execMD.CallDigest = callDigest
 		}
 	}
-	if execMD.HostAliases == nil {
-		execMD.HostAliases = make(map[string][]string)
-	}
 	execMD.RedirectStdinPath = opts.RedirectStdin
 	execMD.RedirectStdoutPath = opts.RedirectStdout
 	execMD.RedirectStderrPath = opts.RedirectStderr
@@ -451,21 +447,6 @@ func (container *Container) execMeta(
 	if len(execMD.EnabledGPUs) > 0 {
 		if gpuSupportEnabled := os.Getenv("_EXPERIMENTAL_DAGGER_GPU_SUPPORT"); gpuSupportEnabled == "" {
 			return nil, fmt.Errorf("GPU support is not enabled, set _EXPERIMENTAL_DAGGER_GPU_SUPPORT")
-		}
-	}
-
-	for _, bnd := range container.Services {
-		for _, alias := range bnd.Aliases {
-			epAliases, single, err := EndpointHostAliases(ctx, bnd.Service, bnd.Hostname, alias)
-			if err != nil {
-				return nil, fmt.Errorf("service binding %q: %w", alias, err)
-			}
-			if single {
-				execMD.HostAliases[bnd.Hostname] = append(execMD.HostAliases[bnd.Hostname], alias)
-			}
-			for target, names := range epAliases {
-				execMD.HostAliases[target] = append(execMD.HostAliases[target], names...)
-			}
 		}
 	}
 
@@ -2451,12 +2432,9 @@ func (state *ContainerExecState) evaluateOutputs(ctx context.Context, container 
 		}
 		defer detach()
 
-		// Same in-process pattern as ProfArgs above: the FQDN a bound service
-		// actually registered under is only known once it is running, which is
-		// after every execMD digest is computed. execMD is the same pointer the
-		// executor reads, so recording it here reaches the hosts-file setup
-		// without perturbing a cache key.
-		recordBoundServiceFQDNs(execMD, container.Services, runningSvcs)
+		if err := recordServiceAliases(ctx, execMD, container.Services, runningSvcs); err != nil {
+			return err
+		}
 
 		execCtx := ctx
 		var cancelExec context.CancelCauseFunc

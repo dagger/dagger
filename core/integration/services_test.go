@@ -567,6 +567,18 @@ func (ServiceSuite) TestWithHostnameServiceBindingAcrossModules(ctx context.Cont
 			Sync(ctx)
 		require.NoError(t, err)
 	})
+
+	for _, composite := range []bool{false, true} {
+		t.Run(fmt.Sprintf("same hostname, composite=%t", composite), func(ctx context.Context, t *testctx.T) {
+			c := connect(ctx, t)
+			out, err := moduleFixture(t, c, "go/service-bind-hostname-cross").
+				With(withModuleFixture(t, c, "producer", "go/service-bind-hostname-producer")).
+				With(daggerCall("same-hostname", fmt.Sprintf("--composite=%t", composite))).
+				Stdout(ctx)
+			require.NoError(t, err)
+			require.Equal(t, "hello from the started producer\nlocal", strings.TrimSpace(out))
+		})
+	}
 }
 
 func (ServiceSuite) TestWithHostnameCircular(ctx context.Context, t *testctx.T) {
