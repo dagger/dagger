@@ -2714,8 +2714,6 @@ type Container implements Exportable & Node & Syncer {
     """
     disableDaggerInDagger: Boolean = false
 
-    experimentalPrivilegedNesting: Boolean = false @deprecated(reason: "Commands can access Dagger by default. Use \"disableDaggerInDagger\" to opt out.")
-
     """
     Connect Dagger clients started by the command to the current engine as new
     sessions, instead of as clients of the current session. Each connection gets

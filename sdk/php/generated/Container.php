@@ -1564,7 +1564,6 @@ class Container extends Client\AbstractObject implements Client\IdAble, Exportab
         ?array $args = [],
         ?bool $useEntrypoint = false,
         ?bool $disableDaggerInDagger = false,
-        ?bool $experimentalPrivilegedNesting = false,
         ?bool $daggerInDaggerNewSession = false,
         ?bool $insecureRootCapabilities = false,
         ?bool $expand = false,
@@ -1579,9 +1578,6 @@ class Container extends Client\AbstractObject implements Client\IdAble, Exportab
         }
         if (null !== $disableDaggerInDagger) {
         $innerQueryBuilder->setArgument('disableDaggerInDagger', $disableDaggerInDagger);
-        }
-        if (null !== $experimentalPrivilegedNesting) {
-        $innerQueryBuilder->setArgument('experimentalPrivilegedNesting', $experimentalPrivilegedNesting);
         }
         if (null !== $daggerInDaggerNewSession) {
         $innerQueryBuilder->setArgument('daggerInDaggerNewSession', $daggerInDaggerNewSession);

@@ -743,11 +743,6 @@ export type ContainerAsStdioServerOpts = {
   disableDaggerInDagger?: boolean
 
   /**
-   * @deprecated Commands can access Dagger by default. Use "disableDaggerInDagger" to opt out.
-   */
-  experimentalPrivilegedNesting?: boolean
-
-  /**
    * Connect Dagger clients started by the command to the current engine as new sessions, instead of as clients of the current session. Each connection gets its own session, released when that client closes.
    * 
    * The command reaches the engine through DAGGER_ENGINE, so SDKs run a Dagger CLI: set _EXPERIMENTAL_DAGGER_CLI_BIN to one in the container, or let the SDK download one.

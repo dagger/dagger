@@ -69,6 +69,28 @@ func (ServiceSuite) TestSocketConnectStdioServer(ctx context.Context, t *testctx
 	c := connect(ctx, t)
 	ctr := core.NewQuery(c).Container().From(alpineImage)
 
+	for _, tc := range []struct {
+		name    string
+		disable bool
+		want    string
+	}{
+		{"Dagger access by default", false, "enabled"},
+		{"Dagger access disabled", true, "disabled"},
+	} {
+		t.Run(tc.name, func(ctx context.Context, t *testctx.T) {
+			sock := ctr.AsStdioServer(core.ContainerAsStdioServerOpts{
+				Args:                  []string{"sh", "-c", `if [ -n "$DAGGER_SESSION_PORT" ]; then echo enabled; else echo disabled; fi`},
+				DisableDaggerInDagger: tc.disable,
+			}).Socket()
+			conn, err := socket.Dial(ctx, sock, socket.WithClient(c))
+			require.NoError(t, err)
+			defer conn.Close()
+			out, err := io.ReadAll(conn)
+			require.NoError(t, err)
+			require.Equal(t, tc.want+"\n", string(out))
+		})
+	}
+
 	t.Run("stdin and stdout", func(ctx context.Context, t *testctx.T) {
 		sock := ctr.AsStdioServer(core.ContainerAsStdioServerOpts{Args: []string{"tr", "a-z", "A-Z"}}).Socket()
 		conn, err := socket.Dial(ctx, sock, socket.WithClient(c))
