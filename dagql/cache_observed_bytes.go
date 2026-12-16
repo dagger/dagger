@@ -90,7 +90,7 @@ func observedEntryBytes(entry *observedEntry) int64 {
 	n := heapmodel.AllocBytes(int64(unsafe.Sizeof(observedEntry{})), true) +
 		heapmodel.AllocBytes(int64(unsafe.Sizeof(ObservedRecord{})), true) +
 		observedReadsBytes(record.Reads) + observedReadsBytes(record.Also) +
-		digestsBytes(record.Of) + digestsBytes(entry.lists) +
+		digestsBytes(record.Of) + digestsBytes(record.Executed) + digestsBytes(entry.lists) +
 		stringBytes(record.Key) + stringBytes(record.Run) + stringBytes(entry.identity) +
 		heapmodel.AllocBytes(int64(cap(entry.encoded)), false)
 	if record.Key != "" {

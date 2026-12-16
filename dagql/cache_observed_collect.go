@@ -19,7 +19,11 @@ import (
 // Only a record says what was not read. A call that may read, answered with a
 // result whose record doesn't name it, as one from the remote cache, counts as
 // having read all of every observed directory it took. So does the call that
-// made a result the work depends on.
+// made a result the work depends on. A module call may also have read what a
+// module's context holds, which no input of it says, and only a record of it
+// that names the call as executed here (ObservedRecord.Executed) says it did
+// not: a result from the remote cache has none, and neither does a call the
+// cache learned as another way to get a result.
 //
 // The cache can answer a call with a result that an equal call made from other
 // results, which the work then borrows: another package's empty file, say. The
@@ -67,6 +71,12 @@ func isObservedRun(call *ResultCall) bool {
 	return ok
 }
 
+// isModuleRun reports whether call is a module function's call, which may read
+// what a module's context holds as no other call does.
+func isModuleRun(call *ResultCall) bool {
+	return isObservedRun(call) && call.Module != nil
+}
+
 // stillToRun reports whether the run of call that makes res has yet to happen.
 // A module function has run once it is answered, so only a field that says how
 // to tell can be.
@@ -90,11 +100,12 @@ func isObservedDirectory(res *sharedResult) bool {
 }
 
 // setObservedBelowLocked records whether a walk for observed records goes
-// through res: it is an observed directory, has a record, or depends on a
-// result of which that is so. It reports whether that changed. Requires egraphMu
-// for writing.
+// through res: it is an observed directory, has a record that says what a run
+// read, is a module call's result with no evidence that the call executed in
+// this cache, or depends on a result of which that is so. It reports whether
+// that changed. Requires egraphMu for writing.
 func (c *Cache) setObservedBelowLocked(res *sharedResult) bool {
-	below := isObservedDirectory(res) || c.observedByResult[res.id] != nil || slices.ContainsFunc(res.deps, func(id sharedResultID) bool {
+	below := isObservedDirectory(res) || c.observedToVisitLocked(res) || slices.ContainsFunc(res.deps, func(id sharedResultID) bool {
 		dep := c.resultsByID[id]
 		return dep != nil && dep.observedBelow()
 	})
@@ -103,6 +114,24 @@ func (c *Cache) setObservedBelowLocked(res *sharedResult) bool {
 	}
 	res.setObservedBelow(below)
 	return true
+}
+
+// observedToVisitLocked reports whether a walk for observed records has
+// something to find at res itself: a record that says what a run read, or the
+// result of a module call that no record says executed here, which the work
+// that is handed it may have read context through (CollectObservedReads). Most
+// results of module calls have a record that only says they did. Requires
+// egraphMu.
+func (c *Cache) observedToVisitLocked(res *sharedResult) bool {
+	if entry := c.observedByResult[res.id]; entry != nil {
+		if entry.record.hasFacts() {
+			return true
+		}
+		if entry.record.Made {
+			return false
+		}
+	}
+	return isModuleRun(res.loadResultCall())
 }
 
 // cascadeObservedBelowLocked updates res and every result above it after res
@@ -150,6 +179,50 @@ type ObservedCollector struct {
 	own      map[sharedResultID]struct{}
 	// released is set once the collector holds nothing (Release).
 	released bool
+	// readsContext is set when the work read what a module's context holds
+	// through a call of its own (MarkReadsContext).
+	readsContext bool
+}
+
+// MarkReadsContext says that the call under ctx reads what a module's context
+// holds, through an argument it resolves itself, as a contextual argument. The
+// work of every call that this one is made under, up to the outermost, read it,
+// and its record says so (ObservedRecord.ReadsContext). What it read is in no
+// key, and in none of the directories those calls observe.
+//
+// A call made with no work collecting does nothing: its own arguments are in
+// its key.
+func MarkReadsContext(ctx context.Context) {
+	observedCollectorFrom(ctx).markReadsContext()
+}
+
+// markReadsContext says that the work col collects, and the work of every
+// collector above it, read what a module's context holds.
+func (col *ObservedCollector) markReadsContext() {
+	for ; col != nil; col = col.parent {
+		col.collect(func() { col.readsContext = true })
+	}
+}
+
+// ReadsContext reports whether the work col collects read what a module's
+// context holds (MarkReadsContext).
+func (col *ObservedCollector) ReadsContext() bool {
+	if col == nil {
+		return false
+	}
+	col.mu.Lock()
+	defer col.mu.Unlock()
+	return col.readsContext
+}
+
+// foldReadsContext says that the work col collects read what a module's
+// context holds, if read is set: a result it was handed or answered with, or
+// that one depends on, has a record that says so.
+func (col *ObservedCollector) foldReadsContext(read bool) {
+	if col == nil || !read {
+		return
+	}
+	col.collect(func() { col.readsContext = true })
 }
 
 // Release drops what col collected, and has it keep nothing more. Its owner
@@ -290,9 +363,16 @@ func (col *ObservedCollector) loadedByHandle(res AnyResult) {
 	}
 }
 
-// fail records that call failed.
+// fail records that call failed. A module call that failed may have read what a
+// module's context holds before it did, and no record of its result says so,
+// as it made none: the work that caught the error counts as having read it. So
+// does a caller that joined the call and got the error, though what the call
+// read was marked on the collector of the caller that made it.
 func (col *ObservedCollector) fail(call *ResultCall) {
 	col.readAll(call.inputResultIDs())
+	if isModuleRun(call) {
+		col.markReadsContext()
+	}
 }
 
 // readAll records that all of every observed directory that the results ids
@@ -366,11 +446,13 @@ func (frame *ResultCall) inputResultIDs() []sharedResultID {
 }
 
 // operation returns what call does apart from which results it takes, and those
-// results, sorted: its receiver, its arguments and its module. The digest is
-// empty if the call can't be told.
+// results, sorted: its receiver, its arguments and its module. The implicit
+// inputs that records leave out are no part of it (see LeaveOutOfRecords): a
+// call that differs from another only in one does what the other does, as
+// far as what it reads goes. The digest is empty if the call can't be told.
 func (frame *ResultCall) operation() (digest.Digest, []sharedResultID) {
 	var ids []sharedResultID
-	op, err := frame.DigestWithInputs(func(ref *ResultCallRef) (digest.Digest, error) {
+	op, err := frame.digestWithInputsLeaving(func(ref *ResultCallRef) (digest.Digest, error) {
 		switch {
 		case ref.ResultID != 0:
 			ids = append(ids, sharedResultID(ref.ResultID))
@@ -380,12 +462,32 @@ func (frame *ResultCall) operation() (digest.Digest, []sharedResultID) {
 			return inner, nil
 		}
 		return observedArgDigest, nil
-	})
+	}, LeftOutOfRecords)
 	if err != nil {
 		op = ""
 	}
 	slices.Sort(ids)
 	return op, slices.Compact(ids)
+}
+
+// executionName names the module call frame for the evidence that it executed
+// in this cache (ObservedRecord.Executed): its content-preferred digest, which
+// counts each result the call takes by its content where that is known, and
+// has every implicit input, among them the kind of source its module reads its
+// context from.
+//
+// A call asked again in another session takes results of its own, which the
+// cache finds equal to the first session's by their content, and it has the
+// name of the first. A call on a receiver of other content, or of another
+// kind, has another, so a call that the cache taught as another way to get the
+// result of one that executed has none. It is empty if the call can't be told.
+// It can derive, so it is not called with the graph lock held.
+func (c *Cache) executionName(frame *ResultCall) digest.Digest {
+	name, err := frame.deriveContentPreferredDigest(c)
+	if err != nil {
+		return ""
+	}
+	return name
 }
 
 // walkObservedLocked calls visit once for each result among ids and what they
@@ -543,12 +645,15 @@ func (c *Cache) HandedObservedReads(ctx context.Context, collector *ObservedColl
 	read.Unlock()
 	all := slices.Concat(sources, found)
 	slices.Sort(all)
-	if all = slices.Compact(all); len(all) == 0 {
-		return nil, unknown, nil
-	}
+	all = slices.Compact(all)
+	// Whether the work read what a module's context holds is told the same
+	// way, when it has no observed directory to read.
 	out, _, err := c.CollectObservedReads(ctx, collector, all)
 	if err != nil {
 		return nil, false, err
+	}
+	if len(all) == 0 {
+		return nil, unknown, nil
 	}
 	for i := range out {
 		out[i].ByID = !slices.Contains(sources, out[i].Source)
@@ -561,7 +666,9 @@ func (c *Cache) HandedObservedReads(ctx context.Context, collector *ObservedColl
 // those results, and of what they depend on, say. A directory's reads are not
 // complete if any run that observed it didn't see them all, a call that took
 // it has no record, or a call that took it failed. None are, and unknown is
-// set, if one of those results says reads are unknown.
+// set, if one of those results says reads are unknown. If one says its work
+// read what a module's context holds, so did the work of collector
+// (ObservedCollector.ReadsContext).
 func (c *Cache) CollectObservedReads(ctx context.Context, collector *ObservedCollector, sources []digest.Digest) (_ []ObservedReads, unknown bool, _ error) {
 	work := collector.collected()
 	var found []ObservedReads
@@ -595,9 +702,11 @@ func (c *Cache) CollectObservedReads(ctx context.Context, collector *ObservedCol
 		ran = append(ran, run{call: answer.call, result: c.resultsByID[answer.result], record: recordOf(answer.result)})
 		reached = append(reached, answer.result)
 	}
+	var readsContext bool
 	c.walkWorkLocked(work, reached, func(res *sharedResult) {
 		if record := recordOf(res.id); record != nil {
 			unknown = unknown || record.ReadsUnknown
+			readsContext = readsContext || record.ReadsContext
 		}
 	})
 	read.Unlock()
@@ -613,6 +722,13 @@ func (c *Cache) CollectObservedReads(ctx context.Context, collector *ObservedCol
 	names := newRecordNamesWalk(c)
 	var uncovered []sharedResultID
 	for _, run := range ran {
+		// A module call that no record says executed in this cache may have
+		// read what a module's context holds, as one an imported result, or a
+		// call another cache taught, stands for: neither the key of the work nor
+		// its observed directories hold that.
+		if isModuleRun(run.call) && !readsContext && !run.record.executedBy(c.executionName(run.call)) {
+			readsContext = true
+		}
 		if run.record != nil {
 			name, err := run.call.digestWithInputsLeaving(names.refDigest, names.leaveOut)
 			if err != nil {
@@ -629,6 +745,7 @@ func (c *Cache) CollectObservedReads(ctx context.Context, collector *ObservedCol
 		}
 		uncovered = append(uncovered, run.call.inputResultIDs()...)
 	}
+	collector.foldReadsContext(readsContext)
 	took, err := c.observedDirectories(ctx, work, uncovered)
 	if err != nil {
 		return nil, false, err
