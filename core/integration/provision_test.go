@@ -288,6 +288,24 @@ type containerSetupOpts struct {
 	middleware func(*core.Container) *core.Container
 }
 
+// dockerHubMirror is the mirror that the test engine and the dev engines the
+// tests start pull Docker Hub images through (registry."docker.io" in
+// .dagger/modules/engine-tests/container.go, and engine.json in
+// .dagger/modules/engine-dev/config.go). The daemons that dockerSetup and
+// nerdctlSetup start pull images themselves. Without the mirror those pulls
+// go to Docker Hub, which can answer them with HTTP 429. When the mirror
+// fails, they go on to Docker Hub.
+const dockerHubMirror = "mirror.gcr.io"
+
+// nerdctlDockerHubHosts is the containerd hosts file that makes nerdctl pull
+// from Docker Hub through dockerHubMirror. nerdctl reads
+// /etc/containerd/certs.d/<registry>/hosts.toml by default.
+const nerdctlDockerHubHosts = `server = "https://registry-1.docker.io"
+
+[host."https://` + dockerHubMirror + `"]
+  capabilities = ["pull", "resolve"]
+`
+
 const dockerdKernelCompatEntrypoint = `#!/bin/sh
 set -eu
 
@@ -418,6 +436,7 @@ func dockerSetup(ctx context.Context, t *testctx.T, dag *dagger.Client, opts con
 					"dockerd",
 					"--host=tcp://0.0.0.0:" + strconv.Itoa(port),
 					"--tls=false",
+					"--registry-mirror=https://" + dockerHubMirror,
 				},
 				InsecureRootCapabilities: true,
 			},
@@ -509,6 +528,7 @@ func nerdctlSetup(ctx context.Context, t *testctx.T, dag *dagger.Client, opts co
 		WithMountedCache("/var/lib/buildkit", core.NewQuery(dag).CacheVolume(opts.name+"-buildkit")).
 		WithMountedCache("/var/lib/containerd-stargz-grpc", core.NewQuery(dag).CacheVolume(opts.name+"-containerd-stargz-grpc")).
 		WithMountedCache("/var/lib/nerdctl", core.NewQuery(dag).CacheVolume(opts.name+"-nerdctl")).
+		WithNewFile("/etc/containerd/certs.d/docker.io/hosts.toml", nerdctlDockerHubHosts).
 		WithEnvVariable("CACHEBUST", rand.Text()) // use a new service every test run
 	if opts.middleware != nil {
 		base = base.With(opts.middleware)
