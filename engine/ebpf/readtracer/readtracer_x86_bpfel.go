@@ -70,9 +70,6 @@ type readtracerSpecs struct {
 //
 // It can be passed ebpf.CollectionSpec.Assign.
 type readtracerProgramSpecs struct {
-	FentryIterateDir *ebpf.ProgramSpec `ebpf:"fentry_iterate_dir"`
-	FentryOvlLookup  *ebpf.ProgramSpec `ebpf:"fentry_ovl_lookup"`
-	FentryRename     *ebpf.ProgramSpec `ebpf:"fentry_rename"`
 	KprobeIterateDir *ebpf.ProgramSpec `ebpf:"kprobe_iterate_dir"`
 	KprobeOvlLookup  *ebpf.ProgramSpec `ebpf:"kprobe_ovl_lookup"`
 	KprobeRename     *ebpf.ProgramSpec `ebpf:"kprobe_rename"`
@@ -136,9 +133,6 @@ type readtracerVariables struct {
 //
 // It can be passed to loadReadtracerObjects or ebpf.CollectionSpec.LoadAndAssign.
 type readtracerPrograms struct {
-	FentryIterateDir *ebpf.Program `ebpf:"fentry_iterate_dir"`
-	FentryOvlLookup  *ebpf.Program `ebpf:"fentry_ovl_lookup"`
-	FentryRename     *ebpf.Program `ebpf:"fentry_rename"`
 	KprobeIterateDir *ebpf.Program `ebpf:"kprobe_iterate_dir"`
 	KprobeOvlLookup  *ebpf.Program `ebpf:"kprobe_ovl_lookup"`
 	KprobeRename     *ebpf.Program `ebpf:"kprobe_rename"`
@@ -146,9 +140,6 @@ type readtracerPrograms struct {
 
 func (p *readtracerPrograms) Close() error {
 	return _ReadtracerClose(
-		p.FentryIterateDir,
-		p.FentryOvlLookup,
-		p.FentryRename,
 		p.KprobeIterateDir,
 		p.KprobeOvlLookup,
 		p.KprobeRename,

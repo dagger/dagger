@@ -10,6 +10,14 @@
  *
  * userspace names an overlay by its superblock's device number. Anything that
  * keeps an event from reaching it marks the observation lost.
+ *
+ * The programs are kprobes, not fentry. A kprobe program runs to its end with
+ * preemption disabled, and the kernel skips, and counts, a program of a trace
+ * event that would start on a CPU running another, so no two programs use the
+ * per-CPU scratch event below at once. An fentry program runs with preemption
+ * on: a task preempted inside one makes the kernel skip that program for every
+ * other task on the CPU, which left many observations incomplete under load,
+ * and a preempted program's scratch event can be overwritten by another.
  */
 
 char LICENSE[] SEC("license") = "GPL";
@@ -126,29 +134,6 @@ static __always_inline void renamed(struct dentry *dentry)
 
     if (obs && (BPF_CORE_READ(dentry, d_inode, i_mode) & S_IFMT) == S_IFDIR)
         obs->lost = 1;
-}
-
-SEC("fentry/ovl_lookup")
-int BPF_PROG(fentry_ovl_lookup, struct inode *dir, struct dentry *dentry)
-{
-    lookup(dentry);
-    return 0;
-}
-
-SEC("fentry/iterate_dir")
-int BPF_PROG(fentry_iterate_dir, struct file *file)
-{
-    list(file);
-    return 0;
-}
-
-SEC("fentry/security_inode_rename")
-int BPF_PROG(fentry_rename, struct inode *old_dir, struct dentry *old_dentry,
-             struct inode *new_dir, struct dentry *new_dentry)
-{
-    renamed(old_dentry);
-    renamed(new_dentry);
-    return 0;
 }
 
 SEC("kprobe/ovl_lookup")

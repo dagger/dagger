@@ -69,8 +69,15 @@ type Tracer struct {
 
 var _ observer.Observer = (*Tracer)(nil)
 
-// Load loads and attaches the programs, with fentry where the kernel can and
-// kprobes elsewhere.
+// Load loads and attaches the programs, which are kprobes. A kprobe program
+// runs with preemption disabled. An fentry program doesn't, and the kernel
+// guards it against running inside itself with a flag for each program and
+// CPU: when a task is preempted inside the program, the flag stays set until
+// the task runs again, and the program is skipped for every task that enters it
+// on that CPU meanwhile. A kernel that preempts tasks inside kernel code does
+// that often under load, and since the skips of the whole machine count against
+// every open observation (see misses), a large share of them came out
+// incomplete.
 func Load() (*Tracer, error) {
 	if err := ebpfutil.Prepare(); err != nil {
 		return nil, err
@@ -82,14 +89,9 @@ func Load() (*Tracer, error) {
 	if _, err := rand.Read(nonce); err != nil {
 		return nil, err
 	}
-	t, fentryErr := load("fentry_")
-	if fentryErr != nil {
-		var kprobeErr error
-		t, kprobeErr = load("kprobe_")
-		if kprobeErr != nil {
-			return nil, errors.Join(fentryErr, kprobeErr)
-		}
-		slog.Debug("readtracer: using kprobes", "fentryError", fentryErr)
+	t, err := load()
+	if err != nil {
+		return nil, err
 	}
 	t.marker = ".dagger-observed-" + hex.EncodeToString(nonce) + "-"
 	t.live = map[uint64]*observation{}
@@ -121,11 +123,10 @@ func kernelRelease() string {
 }
 
 // kernelPreemption says how the kernel preempts a task that runs kernel code,
-// and where it read that. It matters here because a task preempted inside a
-// program leaves the program running on its CPU, and the kernel then skips the
-// program for the next task that enters it there, which the observations count
-// as a miss (see misses). The mode in force is in debugfs, where that is
-// mounted; the flags in the kernel's version string name only the build's.
+// and where it read that. It is logged because the skipped events that
+// observations counted (see misses) came only from kernels that preempt such
+// tasks. The mode in force is in debugfs, where that is mounted; the flags in
+// the kernel's version string name only the build's.
 func kernelPreemption() (model, from string) {
 	const debugfs = "/sys/kernel/debug/sched/preempt"
 	if modes, err := os.ReadFile(debugfs); err == nil {
@@ -188,15 +189,12 @@ func preemptionOfBuild(version string) string {
 	return strings.Join(flags, " ")
 }
 
-// load attaches the programs whose names begin with prefix.
-func load(prefix string) (_ *Tracer, rerr error) {
+// load attaches the programs.
+func load() (_ *Tracer, rerr error) {
 	spec, err := loadReadtracer()
 	if err != nil {
 		return nil, fmt.Errorf("load spec: %w", err)
 	}
-	maps.DeleteFunc(spec.Programs, func(name string, _ *ebpf.ProgramSpec) bool {
-		return !strings.HasPrefix(name, prefix)
-	})
 	coll, err := ebpf.NewCollection(spec)
 	if err != nil {
 		return nil, ebpfutil.WrapVerifierError(err, "load programs")
@@ -208,12 +206,7 @@ func load(prefix string) (_ *Tracer, rerr error) {
 		}
 	}()
 	for name, prog := range coll.Programs {
-		var attached link.Link
-		if prog.Type() == ebpf.Kprobe {
-			attached, err = link.Kprobe(spec.Programs[name].AttachTo, prog, nil)
-		} else {
-			attached, err = link.AttachTracing(link.TracingOptions{Program: prog})
-		}
+		attached, err := link.Kprobe(spec.Programs[name].AttachTo, prog, nil)
 		if err != nil {
 			return nil, fmt.Errorf("attach %s: %w", name, err)
 		}
@@ -239,8 +232,9 @@ func (t *Tracer) Close() error {
 	return errors.Join(errs...)
 }
 
-// misses counts, for each program, the events the kernel ran it for none, as
-// when it would have run inside itself on a CPU.
+// misses counts, for each program, the events the kernel skipped it for. It
+// skips a kprobe program for an event that arrives while its CPU is already
+// running a program of a trace event.
 func (t *Tracer) misses() (map[string]uint64, error) {
 	counts := make(map[string]uint64, len(t.coll.Programs))
 	for name, prog := range t.coll.Programs {
