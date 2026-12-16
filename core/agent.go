@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/dagger/dagger/engine/agentcontrol"
+	"github.com/dagger/dagger/engine/slog"
 	"github.com/google/uuid"
 
 	"github.com/vektah/gqlparser/v2/ast"

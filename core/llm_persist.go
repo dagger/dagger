@@ -441,7 +441,11 @@ func (llm *LLM) DecodedDependencyResults() []dagql.AnyResult {
 	defer llm.mcp.mu.Unlock()
 	var deps []dagql.AnyResult
 	for _, bound := range llm.mcp.boundTools {
-		if mod, ok := ModuleObjectTypeModule(bound.objType); ok && mod.Self() != nil && dagql.CacheBacked(mod) {
+		mod, ok := ModuleObjectTypeModule(bound.objType)
+		if !ok || mod.Self() == nil {
+			continue
+		}
+		if _, cached := dagql.CacheResultNumber(mod); cached {
 			deps = append(deps, mod)
 		}
 	}
