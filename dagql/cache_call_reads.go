@@ -19,7 +19,7 @@ import (
 // the entry doesn't carry, since another call's entry would give a check that
 // never made the call the record. The remote cache learns the call from the
 // call's span (RemoteHolding.Call), and learns the record the same way: the
-// span reports it as dagger.io/dag.call.reads, and the remote cache keeps it
+// span reports it as dagger.io/cache.call.reads, and the remote cache keeps it
 // with the call it keeps, to send it with the call (TransferredCall.Reads).
 // A call whose record is its entry's own (it made the entry, or its record is
 // the one the call that did has, as a call answered by that record has)

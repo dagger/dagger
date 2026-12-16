@@ -143,7 +143,7 @@ type RemoteHolding struct {
 	// Recipe). The entry keeps it, to send with the entry.
 	Call string
 	// Reads is what the call read, as its span reports it
-	// (dagger.io/dag.call.reads), when the call was of a module function.
+	// (dagger.io/cache.call.reads), when the call was of a module function.
 	// The entry keeps it with the call, to send with the call
 	// (cache_call_reads.go).
 	Reads string
