@@ -71,7 +71,7 @@ A setting for a string, number, boolean, enum or list argument can read an envir
 region = "env://AWS_REGION"
 ```
 
-Dagger reads `AWS_REGION` from the caller's environment on each call. It treats the value as sensitive and shows `***` in traces. If the variable is unset, the setting doesn't apply: the module's default is used, and a required argument with no default is reported as missing. The module still receives the value as plain text, so pass credentials as a `Secret` argument instead — see [Secrets](../../config/secrets.mdx).
+Dagger reads `AWS_REGION` from the caller's environment on each call. If the variable is unset, the setting doesn't apply: the module's default is used, and a required argument with no default is reported as missing. The value is a plain argument: it shows in traces and is stored in the cache, so pass credentials as a `Secret` argument instead — see [Secrets](../../config/secrets.mdx).
 
 ## `[sdks.<name>]`
 

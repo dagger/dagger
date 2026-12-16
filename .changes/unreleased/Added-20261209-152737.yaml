@@ -5,8 +5,8 @@ body: |
   `env://NAME`, for example `region = "env://AWS_REGION"`.
 
   The variable is read from the caller's environment on each call, so a changed
-  value is never served from the cache. Dagger treats the value as sensitive
-  and shows `***` in traces and call output. An unset variable counts as no
+  value is never served from the cache. The value is not a secret: use a
+  `Secret` argument for credentials. An unset variable counts as no
   setting: the module's default applies, and a required argument with no
   default is reported as missing.
 time: 2026-12-09T15:27:37.000000000+00:00

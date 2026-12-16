@@ -983,18 +983,17 @@ func New(
 		require.Equal(t, "ap-south-1", out)
 	})
 
-	t.Run("an invalid value fails without quoting it", func(ctx context.Context, t *testctx.T) {
-		_, err := call(t, []string{"ENVMOD_REGION=eu-west-1", "ENVMOD_REPLICAS=hunter2"}, "call", "replicas")
+	t.Run("an invalid value fails", func(ctx context.Context, t *testctx.T) {
+		_, err := call(t, []string{"ENVMOD_REGION=eu-west-1", "ENVMOD_REPLICAS=three"}, "call", "replicas")
 		require.ErrorContains(t, err, `setting "replicas": env://ENVMOD_REPLICAS is not a valid Int`)
-		require.NotContains(t, err.Error(), "hunter2")
 	})
 
-	t.Run("values stay out of progress output", func(ctx context.Context, t *testctx.T) {
+	t.Run("values show in progress output", func(ctx context.Context, t *testctx.T) {
 		cmd := hostDaggerCommand(ctx, t, workdir, "--progress=plain", "call", "replicas")
-		cmd.Env = append(cmd.Env, "ENVMOD_REGION=hunter2-region")
+		cmd.Env = append(cmd.Env, "ENVMOD_REGION=visible-region")
 		out, err := cmd.CombinedOutput()
 		require.NoError(t, err, string(out))
-		require.NotContains(t, string(out), "hunter2-region")
+		require.Contains(t, string(out), "visible-region")
 	})
 }
 

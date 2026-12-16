@@ -37,11 +37,6 @@ const MinFunctionCacheTTLSeconds = 1
 // the cache lookup, so nothing else in the key changes when they do.
 const declaredClientsInput = "declaredClients"
 
-// envSettingsInput puts the values of a constructor's env:// settings into
-// its cache identity. They are sensitive arguments, which the call digest
-// redacts, so a salted hash of them stands in.
-const envSettingsInput = "envSettings"
-
 // declaredGitClientsInput puts the git clients a module's governing config
 // declares into the cache identity of its function calls. They decide whether
 // its code may borrow the session's git credentials, and the config can sit
@@ -896,7 +891,7 @@ func (fn *ModuleFunction) envSetting(arg *FunctionArg) (string, bool) {
 }
 
 // setEnvSettingArgs sets each env:// setting from the main client's
-// environment, as a sensitive arg. An unset variable leaves the arg to the
+// environment. An unset variable leaves the arg to the
 // module's default, as if there were no setting.
 func (fn *ModuleFunction) setEnvSettingArgs(ctx context.Context, envArgs []*FunctionArg, args map[string]dagql.Input, req *dagql.CallRequest) error {
 	if len(envArgs) == 0 {
@@ -911,7 +906,6 @@ func (fn *ModuleFunction) setEnvSettingArgs(ctx context.Context, envArgs []*Func
 		return fmt.Errorf("access main client: %w", err)
 	}
 	mainCtx := engine.ContextWithClientMetadata(ctx, mainClient)
-	values := map[string]string{}
 	for _, arg := range envArgs {
 		name, _ := fn.envSetting(arg)
 		value, ok, err := Host{}.LookupEnv(mainCtx, name)
@@ -930,24 +924,14 @@ func (fn *ModuleFunction) setEnvSettingArgs(ctx context.Context, envArgs []*Func
 			input, err = decodeArgJSON(arg, callInput.Value)
 		}
 		if err != nil {
-			// Not wrapped: parse errors quote the value.
-			return fmt.Errorf("setting %q: env://%s is not a valid %s", arg.Name, name, arg.TypeDef.Self().ToType())
+			return fmt.Errorf("setting %q: env://%s is not a valid %s: %w", arg.Name, name, arg.TypeDef.Self().ToType(), err)
 		}
 		args[arg.Name] = input
-		if err := req.SetArgInput(ctx, arg.Name, input, true); err != nil {
+		if err := req.SetArgInput(ctx, arg.Name, input, false); err != nil {
 			return err
 		}
-		values[arg.Name] = value
 	}
-	if len(values) == 0 {
-		return nil
-	}
-	encoded, err := json.Marshal(values)
-	if err != nil {
-		return err
-	}
-	handle := SecretHandleFromPlaintext(query.SecretSalt(), encoded)
-	return req.SetImplicitInput(ctx, envSettingsInput, dagql.NewString(string(handle)))
+	return nil
 }
 
 // declaresGitClients reports whether call, a module function's, is keyed on
