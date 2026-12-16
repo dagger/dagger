@@ -687,7 +687,7 @@ class MyModule {
 dagger check
 ```
 
-This example uses Node's built-in test runner. The `test` check calls `sync()` with a successful test exit required, so a failing test throws. The separate `testReport` function accepts any exit from the test runner, not from `npm ci`. If the runner wrote a JUnit file before exiting, the caller can still retrieve it:
+This example uses Node's built-in test runner. The `test` check calls `sync()` with a successful test exit required, so a failing test throws. When tests fail, `testReport` can still return the JUnit file if the runner wrote it. A failed `npm ci` still stops the build. To retrieve the report:
 
 ```shell
 dagger api call my-module test-report --output=./junit.xml

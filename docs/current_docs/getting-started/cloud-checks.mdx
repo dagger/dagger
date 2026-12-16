@@ -72,7 +72,7 @@ From the checkout, run `git remote get-url origin` and `dagger cloud checks stat
 
 ### A run failed
 
-Find the trace for the commit Cloud checked. For a pull request, use `dagger cloud traces list --pr NUMBER` if the tested SHA differs from the local HEAD.
+Find the trace for the commit Cloud checked. For a pull request, use `dagger cloud traces list --repo github.com/ORG/REPO --pr NUMBER` if the tested SHA differs from the local HEAD.
 
 ```shell
 dagger cloud traces list --commit "$(git rev-parse HEAD)"
