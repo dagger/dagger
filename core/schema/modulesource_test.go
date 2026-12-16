@@ -611,31 +611,93 @@ func TestDangVersionConfigProvenance(t *testing.T) {
 	}
 }
 
-// A rewritten version 2 manifest keeps an include it declares, which replaces
-// sources, and drops a fat manifest's, like the fat manifest's other pre-v2
-// fields, so the rewrite never turns that include into a replacement.
-func TestBuildModuleConfigKeepsOnlyADeclaredInclude(t *testing.T) {
+// A rewritten version 2 manifest has no include: the engine ignores the key,
+// and a fat manifest's include, like its other pre-v2 fields, is not written.
+func TestBuildModuleConfigWritesNoInclude(t *testing.T) {
 	entrypoint := &modules.ModuleEntrypointConfig{Kind: modules.ModuleEntrypointKindDang, Source: "./entrypoint"}
 	s := &moduleSourceSchema{}
 
-	declared, err := s.buildModuleConfig(&core.ModuleSource{
-		ModuleOriginalName: "tiny",
-		Entrypoint:         entrypoint,
-		IncludePaths:       []string{},
-		IncludeDeclared:    true,
-	})
-	require.NoError(t, err)
-	out, err := modules.MarshalModuleConfigForFilename(declared, modules.Filename)
-	require.NoError(t, err)
-	require.Contains(t, string(out), "include = []")
+	for name, include := range map[string][]string{
+		"empty":    {},
+		"patterns": {"../shared/*.txt"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			cfg, err := s.buildModuleConfig(&core.ModuleSource{
+				ModuleOriginalName: "tiny",
+				Entrypoint:         entrypoint,
+				IncludePaths:       include,
+			})
+			require.NoError(t, err)
+			out, err := modules.MarshalModuleConfigForFilename(cfg, modules.Filename)
+			require.NoError(t, err)
+			require.NotContains(t, string(out), "include")
+		})
+	}
+}
 
-	fat, err := s.buildModuleConfig(&core.ModuleSource{
+// A rewritten version 2 manifest keeps the dependencies it declares, and only
+// those. The engine rewrites the manifest of a module's generated context,
+// which a function reads with CurrentModule.source, and a module loaded from
+// that directory type-checks the entrypoint against the dependencies before it
+// runs sources: without them the load fails with a name the entrypoint calls
+// missing. A dependency that the source holds but the manifest does not
+// declare is not the manifest's to list.
+func TestBuildModuleConfigKeepsEntrypointDependencies(t *testing.T) {
+	t.Parallel()
+
+	dag, err := dagql.NewServer(t.Context(), &core.Query{})
+	require.NoError(t, err)
+	dag.InstallObject(dagql.NewClass(dag, dagql.ClassOpts[*core.ModuleSource]{Typed: &core.ModuleSource{}}))
+
+	sibling := &core.ModuleSource{
+		Kind:              core.ModuleSourceKindLocal,
+		ModuleName:        "sibling",
+		SourceRootSubpath: "sibling",
+		Local: &core.LocalModuleSource{
+			ContextDirectoryPath: "/work/parent",
+		},
+	}
+	elsewhere := &core.ModuleSource{
+		Kind:              core.ModuleSourceKindLocal,
+		ModuleName:        "elsewhere",
+		SourceRootSubpath: "elsewhere",
+		Local: &core.LocalModuleSource{
+			ContextDirectoryPath: "/work/parent",
+		},
+	}
+	parent := &core.ModuleSource{
+		Kind:               core.ModuleSourceKindLocal,
+		ConfigFilename:     modules.Filename,
 		ModuleOriginalName: "tiny",
-		Entrypoint:         entrypoint,
-		IncludePaths:       []string{"../shared/*.txt"},
-	})
+		SourceRootSubpath:  ".",
+		Entrypoint:         &modules.ModuleEntrypointConfig{Kind: modules.ModuleEntrypointKindDang, Source: "./entrypoint"},
+		Local: &core.LocalModuleSource{
+			ContextDirectoryPath: "/work/parent",
+		},
+		ManifestDependencies: []*modules.ModuleConfigDependency{
+			{Name: "sibling", Source: "./sibling"},
+			{Name: "dep", Source: "https://github.com/acme/dep/sdk@v1.2", Pin: "1234567890abcdef"},
+		},
+		Dependencies: dagql.ObjectResultArray[*core.ModuleSource]{
+			moduleSourceObjectResult(t, dag, "sibling", sibling),
+			moduleSourceObjectResult(t, dag, "elsewhere", elsewhere),
+		},
+	}
+
+	cfg, err := (&moduleSourceSchema{}).buildModuleConfig(parent)
 	require.NoError(t, err)
-	out, err = modules.MarshalModuleConfigForFilename(fat, modules.Filename)
+	out, err := modules.MarshalModuleConfigForFilename(cfg, modules.Filename)
 	require.NoError(t, err)
-	require.NotContains(t, string(out), "include")
+
+	// The manifest reads back with the dependencies it declared, in order.
+	read, err := modules.ParseModuleConfigForFilename(out, modules.Filename)
+	require.NoError(t, err)
+	require.NotNil(t, read.Entrypoint)
+	require.Len(t, read.Dependencies, 2)
+	require.Equal(t, "sibling", read.Dependencies[0].Name)
+	require.Equal(t, "./sibling", read.Dependencies[0].Source)
+	require.Equal(t, "dep", read.Dependencies[1].Name)
+	require.Equal(t, "https://github.com/acme/dep/sdk@v1.2", read.Dependencies[1].Source)
+	require.Equal(t, "1234567890abcdef", read.Dependencies[1].Pin)
+	require.NotContains(t, string(out), "elsewhere")
 }

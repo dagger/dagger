@@ -624,7 +624,6 @@ ENV PLATFORM=${OS}/${ARCH}
 		require.NoError(t, err)
 		require.Equal(t, strings.Join([]string{
 			".dagger-generated.json",
-			".git/",
 			"dagger-module.toml",
 			"dagger.dispatch.gen.go",
 			"dagger.gen.go",
@@ -639,7 +638,6 @@ ENV PLATFORM=${OS}/${ARCH}
 		require.NoError(t, err)
 		require.Equal(t, strings.Join([]string{
 			".dagger-generated.json",
-			".git/",
 			"dagger-module.toml",
 			"dagger.dispatch.gen.go",
 			"dagger.gen.go",
