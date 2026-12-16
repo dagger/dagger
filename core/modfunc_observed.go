@@ -59,7 +59,8 @@ func (o *functionObservation) release() {
 // record keeps with the call's result what its work read of its observed
 // inputs, which a caller of it reads too. If that can't be told, it says each
 // may have been read anywhere. If a service may have told the work what it read
-// itself, it says that reads are unknown.
+// itself, it says that reads are unknown. If its work read what a module's
+// context holds, it says that.
 func (o *functionObservation) record(ctx context.Context) {
 	if o == nil {
 		return
@@ -75,5 +76,12 @@ func (o *functionObservation) record(ctx context.Context) {
 	dagql.AddObservedReads(ctx, reads)
 	if unknown || o.services.Overlapped() {
 		dagql.MarkReadsUnknown(ctx)
+	}
+	// The collector says so if a call under the function read what a module's
+	// context holds, or if it was handed a result whose record says it did. A
+	// caller handed this function's result, as a cached answer too, reads it
+	// as well.
+	if o.collector.ReadsContext() {
+		dagql.MarkResultReadsContext(ctx)
 	}
 }

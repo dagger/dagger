@@ -824,6 +824,11 @@ func (s *workspaceSchema) currentWorkspace(
 	parent dagql.ObjectResult[*core.Query],
 	_ struct{},
 ) (inst dagql.ObjectResult[*core.Workspace], _ error) {
+	// A call made by the work of a check that asks for the workspace, as module
+	// code does with a raw query, reads files that neither the check's key nor
+	// its observed directories hold.
+	dagql.MarkReadsContext(ctx)
+
 	// Prefer a Workspace explicitly bound into the context (an LLM operating on
 	// its own, possibly overlaid, Workspace; a generator/check group threading
 	// the workspace it was rolled up from) over the session's frozen current
