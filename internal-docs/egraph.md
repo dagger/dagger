@@ -905,13 +905,19 @@ The graph lock is taken for that brief look, and never while a step runs.
   that cannot be given leaves the next. An object, and a value made of results
   (a list of objects, a nullable object), is the target itself, as a hit on it
   is. A scalar or a list of scalars is a copy, published under the call's own
-  frame, so that the call keeps nothing of the commit it was recorded at. A
-  null is given as no value, as a resolver that returned none gives it. What
-  the call is given in either of those two cases is its own result, so it
-  requires the session resources its target does (`RequireSessionResourcesOf`)
-  and is not persisted if its target was not (`DeclinePersistence`). The call's
-  session owns the target before the lock is let go, as it does for a hit, and
-  the call has the target's expiry.
+  frame, so that the call keeps nothing of the commit it was recorded at. The
+  copy is the value the call's own resolver would have returned
+  (`copyReadServedValue`): the value without the nullable view that a decoded
+  row of a nullable type holds it through, which the cache attaches nothing
+  of, and a list made again, with a result of its own for each item, framed as
+  an item of the call. Publishing it attaches those items as rows of the call,
+  so the call depends on its own items and on none of the call that made the
+  target. A null is given as no value, as a resolver that returned none gives
+  it. What the call is given in either of those two cases is its own result, so
+  it requires the session resources its target does
+  (`RequireSessionResourcesOf`) and is not persisted if its target was not
+  (`DeclinePersistence`). The call's session owns the target before the lock is
+  let go, as it does for a hit, and the call has the target's expiry.
 - The call that was answered is indexed as a record of its own, by the plan
   it matched and the answers it got, so a call at a third commit finds it as
   well. It is a hit: `HitCache()` is true, and a call with cache evidence
