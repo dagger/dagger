@@ -1163,10 +1163,10 @@ func (c *Cache) lookupCacheForRequestLocked(
 	res := hitRes
 	// A TTL-bearing call can alias an existing result on lookup; apply the same
 	// conservative expiry merge policy here so TTL remains effective on hits.
-	res.expiresAtUnix = mergeSharedResultExpiryUnix(
+	c.setExpiryLocked(res, mergeSharedResultExpiryUnix(
 		res.expiresAtUnix,
 		persistedEdgeExpiresAtUnix,
-	)
+	))
 	c.markEntryClassLocked(res.id, StampEdgeExpiry)
 	touchSharedResultLastUsed(res, now.UnixNano())
 	if err := c.teachResultIdentityLocked(ctx, res, req.ResultCall, requestDigest, requestSelf, requestInputs, requestInputRefs); err != nil {
@@ -1851,10 +1851,16 @@ func (c *Cache) addResultOutputEqClassLocked(resID sharedResultID, outputEqID eq
 		return
 	}
 
-	if c.resultOutputEqClasses.Insert(resID, outputEqID) {
+	inserted := c.resultOutputEqClasses.Insert(resID, outputEqID)
+	if inserted {
 		c.useEqClassLocked(outputEqID)
 	}
 	c.outputEqClassResults.Insert(outputEqID, resID)
+	if inserted {
+		// The class's members answer from what the entry holds now, and the
+		// entry from theirs.
+		c.holderInsertedLocked(c.resultsByID[resID], outputEqID)
+	}
 }
 
 // removeResultOutputEqClassesLocked requires egraphMu and an e-graph initialized
@@ -2396,7 +2402,8 @@ func (c *Cache) maybeResetEgraphLocked() {
 		// The classes this hold's marks walked, or a join marked, are gone
 		// with the rest.
 		c.changes.left = nil
-		c.changes.leftNamed = nil
+		c.changes.named = nil
+		c.changes.removals = nil
 		c.changes.joined = nil
 	}
 	c.nextEgraphTermID = 0

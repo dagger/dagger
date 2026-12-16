@@ -129,7 +129,7 @@ func (c *Cache) keepCallLocked(entry *sharedResult, desc RemoteHolding, kept *ke
 	}
 	changed := false
 	if expires := mergeSharedResultExpiryUnix(entry.expiresAtUnix, desc.ExpiresAtUnix); expires != entry.expiresAtUnix {
-		entry.expiresAtUnix = expires
+		c.setExpiryLocked(entry, expires)
 		c.markEntryClassLocked(entry.id, StampCallExpiry)
 		changed = true
 	}

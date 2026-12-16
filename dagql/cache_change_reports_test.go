@@ -229,9 +229,18 @@ func handedForTest(c *Cache) uint64 {
 	return c.handedLocked()
 }
 
+// partKeptStale reports whether a reader that kept the answer b, read before
+// a write, is wrong after it, when it reads a: the state differs, or the
+// moment the state can next change by time alone is sooner, so that the
+// reader would not ask again in time. A later moment is no change: the reader
+// asks at the earlier one, and finds it. The donor is not kept.
+func partKeptStale(b, a PartAvailability) bool {
+	return b.State != a.State || endsSooner(a.ValidUntilUnix, b.ValidUntilUnix)
+}
+
 // changeTestEntryEqual compares two readings of an entry, its part answers
-// over the addresses known before the write: a part address the write added
-// has no answer before it.
+// over the addresses known before the write, as a reader keeps them
+// (partKeptStale): a part address the write added has no answer before it.
 func changeTestEntryEqual(b, a changeTestEntry, addresses map[string]PersistedPartAddress) bool {
 	bp, ap := b.Parts, a.Parts
 	b.Parts, a.Parts = nil, nil
@@ -244,7 +253,7 @@ func changeTestEntryEqual(b, a changeTestEntry, addresses map[string]PersistedPa
 			// too.
 			continue
 		}
-		if !reflect.DeepEqual(bp[key], ap[key]) {
+		if partKeptStale(bp[key], ap[key]) {
 			return false
 		}
 	}

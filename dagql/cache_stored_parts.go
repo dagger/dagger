@@ -158,8 +158,10 @@ func (c *Cache) setStoredPartLocked(ctx context.Context, number uint64, key stri
 	if !ok {
 		return false, nil
 	}
+	before := c.holderBeforeLocked(res)
 	c.changeStoredPartsLocked(res, func() { res.storedParts = res.storedParts.with(key, stored) })
 	c.markEntryClassLocked(res.id, StampPartStored)
+	c.holderChangedLocked(res, before)
 	// The Cloud serves no sessions, so there are no requirements to carry.
 	c.applyPartDependenciesLocked(ctx, res, named, nil)
 	return true, nil
@@ -315,6 +317,7 @@ func (c *Cache) dropStoredParts(drop func(storedPart) bool) (dropped []StoredPar
 		if !slices.ContainsFunc(res.storedParts, func(part keyedStoredPart) bool { return drop(part.storedPart) }) {
 			continue
 		}
+		before := c.holderBeforeLocked(res)
 		c.changeStoredPartsLocked(res, func() {
 			var kept storedPartList
 			for _, part := range res.storedParts {
@@ -327,6 +330,7 @@ func (c *Cache) dropStoredParts(drop func(storedPart) bool) (dropped []StoredPar
 			}
 			res.storedParts = slices.Clip(kept)
 		})
+		c.holderChangedLocked(res, before)
 	}
 	slices.SortFunc(dropped, func(a, b StoredPart) int {
 		return cmp.Or(cmp.Compare(a.Number, b.Number), comparePartAddresses(a.Address, b.Address))

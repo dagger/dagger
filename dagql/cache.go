@@ -2299,7 +2299,7 @@ func (c *Cache) upsertPersistedEdgeLocked(ctx context.Context, res *sharedResult
 	if unpruneable {
 		edge.unpruneable = true
 		edge.expiresAtUnix = 0
-		res.expiresAtUnix = 0
+		c.setExpiryLocked(res, 0)
 		c.markEntryClassLocked(res.id, StampUnpruneable)
 	} else if !edge.unpruneable {
 		edge.expiresAtUnix = mergeSharedResultExpiryUnix(edge.expiresAtUnix, expiresAtUnix)
@@ -7343,9 +7343,12 @@ func (c *Cache) putResultLocked(res *sharedResult) {
 	}
 	c.resultPayloadBytes.Add(res.payloadBytes.Load())
 	c.chargeFrameLocked(res.loadResultCall())
+	// What the entry held is what the result it replaces held.
+	before := c.holderBeforeLocked(old)
 	c.resultsByID[res.id] = res
 	c.chargeJoinedLocked(res, old)
 	c.markEntryClassLocked(res.id, StampValue)
+	c.holderChangedLocked(res, before)
 }
 
 // deleteResultLocked unregisters res. Requires egraphMu for writing.
@@ -8438,10 +8441,10 @@ func (c *Cache) lookupCacheForDigests(
 	}
 
 	c.markEntryClassLocked(hitRes.id, StampLookupHit)
-	hitRes.expiresAtUnix = mergeSharedResultExpiryUnix(
+	c.setExpiryLocked(hitRes, mergeSharedResultExpiryUnix(
 		hitRes.expiresAtUnix,
 		candidateSharedResultExpiryUnix(nowUnix, 0),
-	)
+	))
 	touchSharedResultLastUsed(hitRes, now.UnixNano())
 	retRes := Result[Typed]{
 		shared:   hitRes,
@@ -9184,7 +9187,7 @@ func (c *Cache) initCompletedResult(ctx context.Context, resolver TypeResolver, 
 				// The record expires at this decision, so it is an expired
 				// entry in every respect: replaced in place when nothing uses
 				// it, otherwise retired, serving its users only and no lookup.
-				cur.expiresAtUnix = now.Unix()
+				c.setExpiryLocked(cur, now.Unix())
 				oc.keptOverRemote = true
 				oc.keptOverRemoteMergedAt = cur.merged.mergedAt()
 			} else {
@@ -9239,10 +9242,10 @@ func (c *Cache) initCompletedResult(ctx context.Context, resolver TypeResolver, 
 	// - if any writer provides TTL, we keep the earliest non-zero expiry.
 	// - 0 only remains when all writers are 0.
 	c.markEntryClassLocked(oc.res.id, StampCallReturned)
-	oc.res.expiresAtUnix = mergeSharedResultExpiryUnix(
+	c.setExpiryLocked(oc.res, mergeSharedResultExpiryUnix(
 		oc.res.expiresAtUnix,
 		oc.candidateExpiryUnix(now.Unix()),
-	)
+	))
 	resultCall := oc.res.loadResultCall()
 	indexErr := c.indexWaitResultInEgraphLocked(
 		ctx,

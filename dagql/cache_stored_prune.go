@@ -103,6 +103,7 @@ func (c *Cache) dropValueLocked(ctx context.Context, res *sharedResult) ([]*shar
 	}
 	// The cache takes the value back only from a cache that computes it
 	// after the drop.
+	before := c.holderBeforeLocked(res)
 	c.markEntryClassLocked(res.id, StampPruned)
 	for _, ref := range res.holderRefsLocked() {
 		if ref.h.is(heldExecuted) {
@@ -159,6 +160,7 @@ func (c *Cache) dropValueLocked(ctx context.Context, res *sharedResult) ([]*shar
 	res.payloadMu.Unlock()
 	c.setResultPayloadBytesLocked(res, 0)
 	c.poolSettleLocked(res)
+	c.holderChangedLocked(res, before)
 	return deps, rerr
 }
 
