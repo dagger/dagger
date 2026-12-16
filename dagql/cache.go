@@ -3142,9 +3142,10 @@ type Cache struct {
 	// testStoredSizesAloneMarks runs as StoredSizesAlone marks the roots
 	// that reach an entry and what it reaches.
 	testStoredSizesAloneMarks func()
-	// storedPartClock, nil but in tests, is the clock SetStoredParts
-	// admits parts at (time.Now when nil). It is read under egraphMu.
-	storedPartClock func() time.Time
+	// clock, nil unless WithClock sets it, is the clock the cache judges
+	// expiry by inside its writes (time.Now when nil): the admission of a
+	// stored part (SetStoredParts). It is read under egraphMu.
+	clock func() time.Time
 	// testCallTermsBuilt runs each time an entry's kept calls are grouped
 	// by term (keptCallTermsLocked).
 	testCallTermsBuilt func()

@@ -159,6 +159,27 @@ func TestReplacementDropsStoredParts(t *testing.T) {
 	require.NoError(t, c.ReleaseSession(ctx, "b"))
 }
 
+// A cache made with a clock judges a stored part's admission by it, not by
+// the wall clock: a copy that has not expired at the cache's moment is
+// admitted, though the wall clock is long past its expiry, and one that has is
+// refused for a value that is live.
+func TestWithClockJudgesAStoredPartsAdmission(t *testing.T) {
+	t.Parallel()
+	at := time.Unix(1_000, 0)
+	ctx, c := storedPartTestCache(t, WithBlobStore(), WithClock(func() time.Time { return at }))
+	res := storedPartTestPublish(t, ctx, c, "s", "stored-part-with-clock", &captureTestValue{text: "live"})
+	t.Cleanup(func() { require.NoError(t, c.ReleaseSession(context.Background(), "s")) })
+	number := uint64(res.cacheSharedResult().id)
+
+	stored, _, err := c.SetStoredPart(ctx, number, testLiveOffer(), at.Unix()+1_000)
+	require.NoError(t, err)
+	require.True(t, stored, "a copy that expires after the cache's moment is admitted")
+
+	stored, _, err = c.SetStoredPart(ctx, number, testLiveOffer(), at.Unix()-1)
+	require.NoError(t, err)
+	require.False(t, stored, "a copy that expired before it is not, for a value that is live")
+}
+
 // Admission reads the clock under the graph lock: a copy that expires while
 // SetStoredPart waits for the lock gives no part to an entry whose value is
 // still live, although it had not expired when the call started. The cache's
@@ -173,7 +194,7 @@ func TestSetStoredPartAdmitsUnderTheGraphLock(t *testing.T) {
 	now := time.Now()
 	expires := now.Unix() + 2
 	c.egraphMu.Lock()
-	c.storedPartClock = func() time.Time { return now }
+	c.clock = func() time.Time { return now }
 	locked := true
 	defer func() {
 		if locked {

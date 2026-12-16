@@ -26,6 +26,27 @@ func WithBlobStore() CacheOption {
 	}
 }
 
+// WithClock sets the clock a blob-backed cache judges expiry by inside its
+// writes: the admission of a stored part (SetStoredParts). A reader passes its
+// own moment to the cache's answers (AvailablePart), so that a write and the
+// reads after it judge expiry alike only if the cache's clock is theirs: it is
+// wall time unless set, which is what a reader's is in production, and the
+// service sets it to its own, which its tests move.
+func WithClock(now func() time.Time) CacheOption {
+	return func(c *Cache) {
+		c.clock = now
+	}
+}
+
+// clockNow is the moment the cache judges expiry at inside its writes
+// (WithClock). A write reads it with egraphMu held for writing.
+func (c *Cache) clockNow() time.Time {
+	if c.clock != nil {
+		return c.clock()
+	}
+	return time.Now()
+}
+
 // SetStoredPart records that part's layer chain is in the cache's blob store,
 // for the entry with the number. The part was uploaded from a copy of the
 // entry's recipe that expires at copyExpiresAtUnix (0: never). It is admitted
@@ -109,11 +130,7 @@ func (c *Cache) SetStoredParts(ctx context.Context, parts []StoredPartWrite) (_ 
 	defer c.takeChangesLocked(&change)
 	// Admission is against the value the entry holds now, so the clock is
 	// read once the graph lock is held, not while waiting for it.
-	clock := c.storedPartClock
-	if clock == nil {
-		clock = time.Now
-	}
-	now := clock().Unix()
+	now := c.clockNow().Unix()
 	for i, w := range parts {
 		if ready[i] == nil {
 			continue
