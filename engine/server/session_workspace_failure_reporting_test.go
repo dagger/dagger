@@ -13,7 +13,7 @@ import (
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 )
 
-func TestCachedMetadataModuleFailureReportsWhenSelected(t *testing.T) {
+func TestRecordedModuleFailureReportsOnce(t *testing.T) {
 	for _, mode := range []core.ModuleLoadMode{core.ModuleLoadBestEffort, core.ModuleLoadRepairing} {
 		t.Run(map[core.ModuleLoadMode]string{core.ModuleLoadBestEffort: "check", core.ModuleLoadRepairing: "generate"}[mode], func(t *testing.T) {
 			recorder := tracetest.NewSpanRecorder()
@@ -27,25 +27,17 @@ func TestCachedMetadataModuleFailureReportsWhenSelected(t *testing.T) {
 			client := &clientRuntime{pendingModules: []pendingModule{mod}}
 			client.modulesMu.Lock()
 			client.recordFailedModule(mod, loadErr)
-			client.reportFailedModuleLocked(ctx, mod, loadErr, core.ModuleLoadMetadata)
 			client.modulesMu.Unlock()
 			require.Empty(t, recorder.Ended())
 
+			// Each load lists the failure, and only the first reports it.
 			srv := &Server{}
-			for _, step := range []struct {
-				mode    core.ModuleLoadMode
-				reports int
-			}{
-				{core.ModuleLoadMetadata, 0},
-				{mode, 1},
-				{mode, 1},
-				{core.ModuleLoadMetadata, 1},
-			} {
-				failures, err := srv.ensureModulesLoadedMode(ctx, client, nil, step.mode)
+			for range 2 {
+				failures, err := srv.ensureModulesLoadedMode(ctx, client, nil, mode)
 				require.NoError(t, err)
 				require.Len(t, failures, 1)
 				require.Equal(t, "broken", failures[0].Name)
-				require.Len(t, recorder.Ended(), step.reports)
+				require.Len(t, recorder.Ended(), 1)
 			}
 			span := recorder.Ended()[0]
 			require.Equal(t, "broken", span.Name())

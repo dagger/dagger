@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"regexp"
 	"slices"
 	"strings"
 
@@ -329,6 +330,66 @@ func (*%s) Get(name string) *dagger.File { panic("file must stay deferred") }
 	lines := strings.SplitN(out, "\n", 3)
 	require.Len(t, lines, 3)
 	require.ElementsMatch(t, []string{"ALPHA-PACKAGES"}, strings.Fields(lines[1]))
+}
+
+var loadedModulePattern = regexp.MustCompile(`load module: (\S+)`)
+
+// loadedModules lists the workspace modules that the session of a plain
+// progress output loaded, once each and sorted.
+func loadedModules(out string, modules ...string) []string {
+	var loaded []string
+	for _, match := range loadedModulePattern.FindAllStringSubmatch(out, -1) {
+		if slices.Contains(modules, match[1]) && !slices.Contains(loaded, match[1]) {
+			loaded = append(loaded, match[1])
+		}
+	}
+	slices.Sort(loaded)
+	return loaded
+}
+
+// A discovery with an include loads only the modules it includes. A module that
+// the include does not name is neither loaded nor reported when it is broken,
+// and a discovery with no include loads every module.
+func (CollectionsSuite) TestIncludedDiscoveryLoadsOnlyTheIncludedModules(ctx context.Context, t *testctx.T) {
+	c := connect(ctx, t)
+	check := func(name string) string {
+		return fmt.Sprintf("package main\ntype %s struct{}\n// +check\nfunc (*%s) Verify() error { panic(\"check must stay deferred\") }\n", name, name)
+	}
+	dir := collectionSource(c).
+		WithNewFile("dagger.toml", "[modules.alpha]\nsource = \"./alpha\"\n[modules.beta]\nsource = \"./beta\"\n[modules.gamma]\nsource = \"./gamma\"\n")
+	for _, module := range []struct{ name, source string }{
+		{"alpha", check("Alpha")},
+		{"beta", "package main\ntype Beta struct{}\nthis is invalid Go\n"},
+		{"gamma", check("Gamma")},
+	} {
+		dir = dir.
+			WithNewFile(module.name+"/dagger.json", fmt.Sprintf(`{"name":%q,"engineVersion":"v1.0.0-beta.26","sdk":{"source":"go"},"source":"."}`, module.name)).
+			WithNewFile(module.name+"/go.mod", "module dagger/"+module.name+"\n\ngo 1.26.6\n").
+			WithNewFile(module.name+"/main.go", module.source)
+	}
+	base := goGitBase(t, c).WithDirectory("/work", dir).WithWorkdir("/work").WithEnvVariable("NO_COLOR", "1")
+	discover := func(ctx context.Context, t *testctx.T, artifacts string) string {
+		t.Helper()
+		out, err := base.WithExec([]string{"dagger", "--progress=plain", "-vvv", "query", "-m", "core"}, core.ContainerWithExecOpts{
+			Stdin: `{ currentWorkspace { ` + artifacts + ` { items { path loadError } } } }`,
+		}).CombinedOutput(ctx)
+		require.NoError(t, err, out)
+		return out
+	}
+
+	t.Run("one module", func(ctx context.Context, t *testctx.T) {
+		out := discover(ctx, t, `artifacts(include: ["alpha"])`)
+		require.Equal(t, []string{"alpha"}, loadedModules(out, "alpha", "beta", "gamma"), out)
+		require.NotContains(t, out, "this is invalid Go")
+	})
+	t.Run("two modules", func(ctx context.Context, t *testctx.T) {
+		out := discover(ctx, t, `artifacts(include: ["alpha", "gamma"])`)
+		require.Equal(t, []string{"alpha", "gamma"}, loadedModules(out, "alpha", "beta", "gamma"), out)
+	})
+	t.Run("no include", func(ctx context.Context, t *testctx.T) {
+		out := discover(ctx, t, `artifacts`)
+		require.Equal(t, []string{"alpha", "beta", "gamma"}, loadedModules(out, "alpha", "beta", "gamma"), out)
+	})
 }
 
 // A collection is labelled by its item type only when its own module defines

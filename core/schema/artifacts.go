@@ -8,7 +8,6 @@ import (
 	"slices"
 	"strings"
 
-	telemetry "github.com/dagger/otel-go"
 	"golang.org/x/sync/errgroup"
 
 	"github.com/dagger/dagger/core"
@@ -826,15 +825,6 @@ func (s *workspaceSchema) artifactDiscoveryInputs(ctx context.Context, parent da
 	if err != nil {
 		return nil, err
 	}
-	if include != nil {
-		metadataCtx, span := telemetry.Tracer(ctx, InstrumentationLibrary).Start(ctx, "load workspace schema",
-			telemetry.Internal(), telemetry.Encapsulate())
-		mods, failures, err = s.workspaceTargetModules(metadataCtx, parent, nil, core.ModuleLoadMetadata)
-		telemetry.EndWithCause(span, &err)
-		if err != nil {
-			return nil, err
-		}
-	}
 	mains, err := workspaceMainNames(ctx, parent.Self())
 	if err != nil {
 		return nil, err
@@ -854,7 +844,7 @@ func (inputs *artifactDiscoveryInputs) digest(ctx context.Context) (string, erro
 	if err != nil {
 		return "", err
 	}
-	parts := []string{artifactDiscoveryInput + "/v10", "config", string(cfg)}
+	parts := []string{artifactDiscoveryInput + "/v11", "config", string(cfg)}
 	mods := make([]string, 0, len(inputs.mods))
 	for _, mod := range inputs.mods {
 		var scoped dagql.ObjectResult[*core.Module]

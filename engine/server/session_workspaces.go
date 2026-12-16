@@ -1389,7 +1389,7 @@ func (client *clientRuntime) recordFailedModule(mod pendingModule, err error) {
 }
 
 func (client *clientRuntime) reportFailedModuleLocked(ctx context.Context, mod pendingModule, err error, mode core.ModuleLoadMode) {
-	if mode == core.ModuleLoadMetadata || !mode.BestEffort() {
+	if !mode.BestEffort() {
 		return
 	}
 	name := moduleProgressName(mod)
