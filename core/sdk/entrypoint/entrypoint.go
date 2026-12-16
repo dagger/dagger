@@ -55,6 +55,7 @@ func SourceForDirectory(src *core.ModuleSource, directory dagql.ObjectResult[*co
 	entrySrc.IncludePaths = nil
 	entrySrc.RebasedIncludePaths = nil
 	entrySrc.ConfigDependencies = nil
+	entrySrc.ManifestDependencies = nil
 	entrySrc.Dependencies = nil
 	entrySrc.ConfigBlueprint = nil
 	entrySrc.Blueprint = dagql.ObjectResult[*core.ModuleSource]{}

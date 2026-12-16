@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/dagger/dagger/core/gitref"
+	"github.com/dagger/dagger/core/modules"
 
 	"github.com/stretchr/testify/require"
 
@@ -135,8 +136,11 @@ func TestModuleSourceVersionProvenancePersistence(t *testing.T) {
 			DangVersion:                         "2.0",
 			DangVersionDeclared:                 true,
 			ConfigDisableDefaultFunctionCaching: explicit,
+			ManifestDependencies:                []*modules.ModuleConfigDependency{{Name: "go", Source: "github.com/acme/go@v1", Pin: "1234567890abcdef"}},
 		}
 		clone := src.Clone()
+		clone.ManifestDependencies[0] = &modules.ModuleConfigDependency{Name: "other"}
+		require.Equal(t, "go", src.ManifestDependencies[0].Name, "clone owns its manifest dependencies")
 		if explicit != nil {
 			*clone.ConfigDisableDefaultFunctionCaching = !*explicit
 			require.Equal(t, *explicit, *src.ConfigDisableDefaultFunctionCaching, "clone owns its optional config setting")
@@ -152,6 +156,7 @@ func TestModuleSourceVersionProvenancePersistence(t *testing.T) {
 		require.Equal(t, explicit, got.ConfigDisableDefaultFunctionCaching)
 		require.Equal(t, src.DangVersion, got.DangVersion)
 		require.True(t, got.DangVersionDeclared)
+		require.Equal(t, src.ManifestDependencies, got.ManifestDependencies)
 	}
 }
 

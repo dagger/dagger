@@ -238,6 +238,13 @@ type ModuleSource struct {
 	// NOTE: this is currently not updated by withDependencies and related APIs, only Dependencies will be updated
 	ConfigDependencies []*modules.ModuleConfigDependency
 
+	// ManifestDependencies are the dependencies a version 2 manifest declares
+	// itself, as read from the manifest. They are what the engine writes back
+	// to that manifest: a dependency that comes from elsewhere is not the
+	// manifest's to list. Like ConfigDependencies, withDependencies and related
+	// APIs do not update it.
+	ManifestDependencies []*modules.ModuleConfigDependency
+
 	// Dependencies are the loaded sources for the module's dependencies
 	Dependencies dagql.ObjectResultArray[*ModuleSource] `field:"true" name:"dependencies" doc:"The dependencies of the module source."`
 
@@ -329,6 +336,9 @@ func (src ModuleSource) Clone() *ModuleSource {
 	origConfigDependencies := src.ConfigDependencies
 	src.ConfigDependencies = make([]*modules.ModuleConfigDependency, len(origConfigDependencies))
 	copy(src.ConfigDependencies, origConfigDependencies)
+	origManifestDependencies := src.ManifestDependencies
+	src.ManifestDependencies = make([]*modules.ModuleConfigDependency, len(origManifestDependencies))
+	copy(src.ManifestDependencies, origManifestDependencies)
 	origDependencies := src.Dependencies
 	src.Dependencies = make([]dagql.ObjectResult[*ModuleSource], len(origDependencies))
 	copy(src.Dependencies, origDependencies)
@@ -569,6 +579,7 @@ type persistedModuleSourcePayload struct {
 	IncludePaths                        []string                              `json:"includePaths,omitempty"`
 	RebasedIncludePaths                 []string                              `json:"rebasedIncludePaths,omitempty"`
 	ConfigDependencies                  []*modules.ModuleConfigDependency     `json:"configDependencies,omitempty"`
+	ManifestDependencies                []*modules.ModuleConfigDependency     `json:"manifestDependencies,omitempty"`
 	DependencyResultIDs                 []uint64                              `json:"dependencyResultIDs,omitempty"`
 	ConfigBlueprint                     *modules.ModuleConfigDependency       `json:"configBlueprint,omitempty"`
 	BlueprintResultID                   uint64                                `json:"blueprintResultID,omitempty"`
@@ -937,6 +948,7 @@ func (src *ModuleSource) persistedPayload(ref func(res dagql.AnyResult, label st
 		IncludePaths:                        slices.Clone(src.IncludePaths),
 		RebasedIncludePaths:                 slices.Clone(src.RebasedIncludePaths),
 		ConfigDependencies:                  slices.Clone(src.ConfigDependencies),
+		ManifestDependencies:                slices.Clone(src.ManifestDependencies),
 		ConfigBlueprint:                     src.ConfigBlueprint,
 		ConfigToolchains:                    slices.Clone(src.ConfigToolchains),
 		UserDefaults:                        src.UserDefaults,
@@ -1190,6 +1202,7 @@ func (*ModuleSource) DecodePersistedObject(ctx context.Context, dec *dagql.Persi
 		IncludePaths:                        slices.Clone(persisted.IncludePaths),
 		RebasedIncludePaths:                 slices.Clone(persisted.RebasedIncludePaths),
 		ConfigDependencies:                  slices.Clone(persisted.ConfigDependencies),
+		ManifestDependencies:                slices.Clone(persisted.ManifestDependencies),
 		Dependencies:                        dependencies,
 		ConfigBlueprint:                     persisted.ConfigBlueprint,
 		Blueprint:                           blueprint,

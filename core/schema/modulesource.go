@@ -1263,6 +1263,7 @@ func (s *moduleSourceSchema) initFromModConfig(configBytes []byte, src *core.Mod
 	src.CodegenConfig = modCfg.Codegen
 	src.ModuleConfigUserFields = modCfg.ModuleConfigUserFields
 	src.ConfigDependencies = modCfg.Dependencies
+	src.ManifestDependencies = slices.Clone(modCfg.Dependencies)
 	src.ConfigBlueprint = modCfg.Blueprint
 	src.ConfigToolchains = modCfg.Toolchains
 	src.ConfigClients = modCfg.Clients
@@ -3089,10 +3090,15 @@ func (s *moduleSourceSchema) buildModuleConfig(
 	if src.Entrypoint != nil {
 		// A version 2 manifest has no include to write: it ignores one, and a
 		// fat manifest's include, like its other pre-v2 fields, is not written.
+		// Its own dependencies stay: the entrypoint calls them, so a module that
+		// loads this manifest type-checks the entrypoint against them before it
+		// runs sources. The others in src.Dependencies come from elsewhere and
+		// are not the manifest's to list.
 		return &modules.ModuleConfigWithUserFields{
 			ModuleConfig: modules.ModuleConfig{
-				Name:       src.ModuleOriginalName,
-				Entrypoint: src.Entrypoint,
+				Name:         src.ModuleOriginalName,
+				Entrypoint:   src.Entrypoint,
+				Dependencies: slices.Clone(src.ManifestDependencies),
 			},
 		}, nil
 	}
