@@ -49,6 +49,38 @@ func (ServiceSuite) TestSocketListen(ctx context.Context, t *testctx.T) {
 	require.Contains(t, out, "two")
 }
 
+func (ServiceSuite) TestSocketListenClientHalfCloseFirst(ctx context.Context, t *testctx.T) {
+	c := connect(ctx, t)
+	opts := socket.WithClient(c)
+	listener, err := core.NewQuery(c).SocketListener(ctx)
+	require.NoError(t, err)
+	ln, err := socket.Listen(ctx, listener, opts)
+	require.NoError(t, err)
+	defer ln.Close()
+	client, err := socket.Dial(ctx, listener.Socket(), opts)
+	require.NoError(t, err)
+	defer client.Close()
+	conn, err := ln.Accept()
+	require.NoError(t, err)
+	server := conn.(socket.Conn)
+	defer server.Close()
+	deadline := time.Now().Add(10 * time.Second)
+	require.NoError(t, client.SetDeadline(deadline))
+	require.NoError(t, server.SetDeadline(deadline))
+	require.NoError(t, client.CloseWrite())
+	_, err = io.ReadAll(server)
+	require.NoError(t, err)
+	_, err = io.WriteString(server, "reply")
+	require.NoError(t, err)
+	require.NoError(t, server.CloseWrite())
+	// The server still owns its connection until after the client sees EOF.
+	b, err := io.ReadAll(client)
+	require.NoError(t, err)
+	require.Equal(t, "reply", string(b))
+	require.NoError(t, server.Close())
+	require.NoError(t, client.Close())
+}
+
 func (ServiceSuite) TestSocketListenHalfClose(ctx context.Context, t *testctx.T) {
 	c := connect(ctx, t)
 	opts := socket.WithClient(c)
@@ -145,6 +177,63 @@ func socketTestModule(ctx context.Context, t *testctx.T, entrypoint string) *cor
 		WithMountedDirectory("/src", code).WithWorkdir("/src").
 		WithEnvVariable("CGO_ENABLED", "0").
 		WithExec([]string{"go", "build", "-o", "/dispatch", "./core/integration/testdata/nested-socket/"}).File("/dispatch")
+	if entrypoint == "go" || entrypoint == "builtin" {
+		// Use the client library under test until the next release includes it.
+		base := goGitBase(t, c).WithFile("dispatch", binary).
+			WithDirectory("tiny/client", code.Directory("sdk/go")).
+			WithNewFile("tiny/go.mod", `module dagger/tiny
+
+go 1.27
+
+require dagger.io/dagger v1.0.0-beta.33
+replace dagger.io/dagger => ./client
+`).
+			WithNewFile("tiny/main.go", `package main
+
+import (
+	"context"
+	"fmt"
+	"net/http"
+	"sync/atomic"
+
+	"dagger.io/dagger/core"
+	"dagger.io/dagger/core/socket"
+)
+
+type Tiny struct{}
+
+func (*Tiny) Web() *Simulator { return &Simulator{Prefix: "web"} }
+
+type Simulator struct{ Prefix string }
+
+func (s *Simulator) Serve(ctx context.Context, listener *core.SocketListener) error {
+	ln, err := socket.Listen(ctx, listener)
+	if err != nil {
+		return err
+	}
+	defer ln.Close()
+	var calls atomic.Int32
+	return http.Serve(ln, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		fmt.Fprintf(w, "%s%d", s.Prefix, calls.Add(1))
+	}))
+}
+`)
+		if entrypoint == "builtin" {
+			return base.WithNewFile("dagger.toml", "[modules.tiny]\nsource = \"tiny\"\n").
+				WithNewFile("tiny/dagger.json", `{"name":"tiny","engineVersion":"v1.0.0-beta.33","sdk":{"source":"go"}}`)
+		}
+		return base.WithNewFile("dagger.toml", `[modules.go-sdk]
+source = "github.com/dagger/go-sdk@v1.13.0"
+[sdks.go]
+module = "go-sdk"
+[sdks.go.scopes.tiny]
+is-module = true
+[sdks.go.scopes.tiny.settings]
+targetVersion = "v1.0.0-beta.33"
+[modules.tiny]
+source = "tiny"
+`).WithExec([]string{"dagger", "generate", "-y"})
+	}
 	// Dang entrypoints select their API version in dang.toml. The default
 	// predates SocketListener.
 	return goGitBase(t, c).
@@ -162,6 +251,16 @@ func (ServiceSuite) TestSocketListenAcrossModuleCalls(ctx context.Context, t *te
 		With(daggerCallAt("tiny", "serve")).Stdout(ctx)
 	require.NoError(t, err)
 	require.Equal(t, "nested", strings.TrimSpace(out))
+}
+
+func (ServiceSuite) TestSocketServerGoModule(ctx context.Context, t *testctx.T) {
+	for _, sdk := range []string{"go", "builtin"} {
+		t.Run(sdk, func(ctx context.Context, t *testctx.T) {
+			out, err := socketTestModule(ctx, t, sdk).WithExec([]string{"dagger", "api", "with-session", "./dispatch", "client", "direct"}).Stdout(ctx)
+			require.NoError(t, err)
+			require.Equal(t, "web1web2web3", strings.TrimSpace(out))
+		})
+	}
 }
 
 func (ServiceSuite) TestSocketServer(ctx context.Context, t *testctx.T) {

@@ -4665,6 +4665,7 @@ class Container(Type):
     async def up(
         self,
         *,
+        all_interfaces: bool | None = False,
         random: bool | None = False,
         ports: list[PortForward] | None = None,
         args: list[str] | None = None,
@@ -4683,6 +4684,9 @@ class Container(Type):
 
         Parameters
         ----------
+        all_interfaces:
+            Listen on all host interfaces (0.0.0.0). Other machines can then
+            connect to the forwarded ports.
         random:
             Bind each tunnel port to a random port on the host.
         ports:
@@ -4740,6 +4744,7 @@ class Container(Type):
             If the API returns an error.
         """
         _args = [
+            Arg("allInterfaces", all_interfaces, False),
             Arg("random", random, False),
             Arg("ports", [] if ports is None else ports, []),
             Arg("args", [] if args is None else args, []),
@@ -12391,6 +12396,7 @@ class Host(Type):
         self,
         service: "Service",
         *,
+        ports: list[PortForward] | None = None,
         all_interfaces: bool | None = False,
     ) -> "HostTunnel":
         """Make the TCP endpoints of a service available on the host, at their
@@ -12406,12 +12412,17 @@ class Host(Type):
         ----------
         service:
             The service.
+        ports:
+            Forward only these TCP ports. A container service can receive
+            traffic on an undeclared port. Use tcp-<frontend> as the endpoint
+            name for an explicit mapping.
         all_interfaces:
             Listen on all host interfaces (0.0.0.0). Other machines can then
             connect to the TCP endpoints.
         """
         _args = [
             Arg("service", service),
+            Arg("ports", [] if ports is None else ports, []),
             Arg("allInterfaces", all_interfaces, False),
         ]
         _ctx = self._select("tunnel", _args)
@@ -18564,6 +18575,7 @@ class Service(Type):
         self,
         *,
         ports: list[PortForward] | None = None,
+        all_interfaces: bool | None = False,
         random: bool | None = False,
     ) -> Void | None:
         """Creates a tunnel that forwards traffic from the caller's network to
@@ -18575,6 +18587,9 @@ class Service(Type):
             List of frontend/backend port mappings to forward.
             Frontend is the port accepting traffic on the host, backend is the
             service port.
+        all_interfaces:
+            Listen on all host interfaces (0.0.0.0). Other machines can then
+            connect to the forwarded ports.
         random:
             Bind each tunnel port to a random port on the host.
 
@@ -18593,6 +18608,7 @@ class Service(Type):
         """
         _args = [
             Arg("ports", [] if ports is None else ports, []),
+            Arg("allInterfaces", all_interfaces, False),
             Arg("random", random, False),
         ]
         _ctx = self._select("up", _args)

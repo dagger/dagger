@@ -172,8 +172,9 @@ func TestServiceEndpointValidate(t *testing.T) {
 
 func TestExposedUnixSocketLabels(t *testing.T) {
 	t.Parallel()
-	ctr := &Container{}
+	ctr := &Container{ImageRef: "example.org/service:latest"}
 	require.NoError(t, ctr.WithExposedUnixSocket("/run/docker.sock", false))
+	require.Empty(t, ctr.ImageRef)
 	require.Equal(t, map[string]string{"docker": "/run/docker.sock"}, ctr.ExposedUnixSockets())
 	require.Equal(t, "/run/docker.sock", ctr.Config.Labels["io.dagger.unix-socket.docker"])
 

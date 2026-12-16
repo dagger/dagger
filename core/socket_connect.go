@@ -8,12 +8,18 @@ import (
 	"io"
 	"net"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
+	"time"
 
+	"dagger.io/dagger/engineconn/streams"
+	"github.com/dagger/dagger/engine"
 	"github.com/dagger/dagger/engine/distconsts"
 	"github.com/dagger/dagger/internal/buildkit/session/sshforward"
+	"google.golang.org/grpc/metadata"
 )
 
 // SocketConn is one live connection to a socket. Its data goes in both
@@ -105,7 +111,20 @@ func (socket *Socket) connectBackend(ctx context.Context) (SocketConn, error) {
 	default:
 		// A socket of the client's host, through its session attachables.
 		ctx, cancel := context.WithCancelCause(ctx)
+		ctx = metadata.AppendToOutgoingContext(ctx, engine.SocketWaitForDialKey, "true")
 		stream, err := socket.ForwardAgentClient(ctx)
+		if err != nil {
+			cancel(err)
+			return nil, err
+		}
+		header, err := stream.Header()
+		if err == nil && len(header.Get(streams.SocketConnectedMetaKey)) == 0 {
+			// A trailers-only response carries the dial error on Recv.
+			_, err = stream.Recv()
+			if err == nil {
+				err = errors.New("missing host socket dial acknowledgement")
+			}
+		}
 		if err != nil {
 			cancel(err)
 			return nil, err
@@ -160,12 +179,35 @@ func (socket *Socket) dialRunningService(ctx context.Context, running *RunningSe
 		detach()
 		return nil, err
 	}
-	conn, err := bk.Dialer.DialContext(ctx, "tcp", net.JoinHostPort(running.Host, strconv.Itoa(socket.Port)))
+	addr := net.JoinHostPort(running.Host, strconv.Itoa(socket.Port))
+	conn, err := bk.Dialer.DialContext(ctx, "tcp", addr)
+	// Only explicitly declared ports run startup health checks. Retry a
+	// refused image-only port here, without probing unused EXPOSE entries.
+	if errors.Is(err, syscall.ECONNREFUSED) && socket.imagePort() {
+		wait, cancel := context.WithTimeout(ctx, 30*time.Second)
+		defer cancel()
+		for errors.Is(err, syscall.ECONNREFUSED) && wait.Err() == nil {
+			select {
+			case <-wait.Done():
+			case <-time.After(portCheckInterval):
+				conn, err = bk.Dialer.DialContext(wait, "tcp", addr)
+			}
+		}
+	}
 	if err != nil {
 		detach()
 		return nil, err
 	}
 	return &serviceConn{Conn: conn, detach: detach}, nil
+}
+
+func (socket *Socket) imagePort() bool {
+	ctr := socket.Service.Self().Container.Self()
+	if ctr == nil || slices.ContainsFunc(ctr.Ports, func(p Port) bool { return p.Protocol == NetworkProtocolTCP && p.Port == socket.Port }) {
+		return false
+	}
+	_, ok := ctr.Config.ExposedPorts[strconv.Itoa(socket.Port)+"/tcp"]
+	return ok
 }
 
 // dialContainerUnix connects to a unix socket in the container of a running

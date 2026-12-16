@@ -18,7 +18,7 @@ func TestSocketServerLifecycle(t *testing.T) {
 	server := &RunningService{Host: "web.serve"}
 	var binding *sockets.Binding
 	stopped := make(chan struct{})
-	err := runSocketServer(ctx, server, "web", func(ctx context.Context, b *sockets.Binding) error {
+	err := runSocketServer(ctx, nil, server, "web", func(ctx context.Context, b *sockets.Binding) error {
 		binding = b
 		defer close(stopped)
 		release, err := binding.Register("web", nil, "listener", "server")
@@ -41,11 +41,47 @@ func TestSocketServerLifecycle(t *testing.T) {
 	<-stopped
 }
 
+func TestSocketServerCancelBeforeReady(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	stopped := make(chan struct{})
+	err := runSocketServer(t.Context(), ctx.Done(), &RunningService{}, "web", func(ctx context.Context, _ *sockets.Binding) error {
+		defer close(stopped)
+		cancel()
+		<-ctx.Done()
+		return ctx.Err()
+	})
+	require.ErrorIs(t, err, context.Canceled)
+	select {
+	case <-stopped:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Serve did not stop")
+	}
+}
+
+func TestSocketServerCancelNestedStartup(t *testing.T) {
+	caller, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	parent := ServiceStartOpts{startupDone: caller.Done()}
+	startup, release := parent.backendStartupContext(context.WithoutCancel(caller))
+	defer release()
+	// The nested service has its own detached lifetime.
+	lifetime, stop := context.WithTimeout(t.Context(), 5*time.Second)
+	defer stop()
+	err := runSocketServer(lifetime, startup.Done(), &RunningService{}, "web", func(ctx context.Context, _ *sockets.Binding) error {
+		cancel()
+		<-ctx.Done()
+		return ctx.Err()
+	})
+	require.ErrorIs(t, err, context.Canceled)
+	require.NoError(t, lifetime.Err())
+}
+
 func TestSocketServerExit(t *testing.T) {
 	failed := errors.New("cannot serve")
 	for _, err := range []error{nil, failed} {
 		server := &RunningService{Host: "web.serve"}
-		got := runSocketServer(t.Context(), server, "web", func(context.Context, *sockets.Binding) error { return err })
+		got := runSocketServer(t.Context(), nil, server, "web", func(context.Context, *sockets.Binding) error { return err })
 		require.ErrorContains(t, got, "web.serve")
 		if err != nil {
 			require.ErrorIs(t, got, err)
@@ -94,7 +130,7 @@ func testSocketServerUnregister(t *testing.T, sessionClosing bool, want error) {
 	defer cancel()
 	running := &RunningService{Host: "web.serve"}
 	drop := make(chan struct{})
-	err := runSocketServer(ctx, running, "web", func(ctx context.Context, b *sockets.Binding) error {
+	err := runSocketServer(ctx, nil, running, "web", func(ctx context.Context, b *sockets.Binding) error {
 		release, err := b.Register("web", nil, "listener", "server")
 		if err != nil {
 			return err
@@ -120,7 +156,7 @@ func TestSocketServerReleasesListener(t *testing.T) {
 		running := &RunningService{Host: "web.serve"}
 		var handle dagql.SessionResourceHandle
 		failed := errors.New("failed before registration")
-		err := runSocketServer(ctx, running, "web", func(ctx context.Context, b *sockets.Binding) error {
+		err := runSocketServer(ctx, nil, running, "web", func(ctx context.Context, b *sockets.Binding) error {
 			l, release, err := bindSocketListener(ctx, b)
 			if err != nil {
 				return err

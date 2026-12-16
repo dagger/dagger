@@ -7796,6 +7796,7 @@ func (container *Container) WithExposedUnixSocket(sockPath string, remove bool) 
 		labels[key] = sockPath
 	}
 	container.Config.Labels = labels
+	container.ImageRef = ""
 	return nil
 }
 

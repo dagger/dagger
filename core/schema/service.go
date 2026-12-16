@@ -89,6 +89,7 @@ func (s *serviceSchema) Install(srv *dagql.Server) {
 			Args(
 				dagql.Arg("ports").Doc(`List of frontend/backend port mappings to forward.`,
 					`Frontend is the port accepting traffic on the host, backend is the service port.`),
+				dagql.Arg("allInterfaces").View(serviceEndpointsView).Doc(`Listen on all host interfaces (0.0.0.0). Other machines can then connect to the forwarded ports.`),
 				dagql.Arg("random").Doc(`Bind each tunnel port to a random port on the host.`),
 			),
 
@@ -98,6 +99,7 @@ func (s *serviceSchema) Install(srv *dagql.Server) {
 			Doc(`Starts a Service and creates a tunnel that forwards traffic from the caller's network to that service.`,
 				`Be sure to set any exposed ports before calling this api.`).
 			Args(
+				dagql.Arg("allInterfaces").View(serviceEndpointsView).Doc(`Listen on all host interfaces (0.0.0.0). Other machines can then connect to the forwarded ports.`),
 				dagql.Arg("random").Doc(`Bind each tunnel port to a random port on the host.`),
 				dagql.Arg("ports").Doc(`List of frontend/backend port mappings to forward.`,
 					`Frontend is the port accepting traffic on the host, backend is the service port.`),
@@ -167,6 +169,7 @@ func (s *serviceSchema) Install(srv *dagql.Server) {
 			Args(
 				dagql.Arg("ports").Doc(`List of frontend/backend port mappings to forward.`,
 					`Frontend is the port accepting traffic on the host, backend is the service port.`),
+				dagql.Arg("allInterfaces").View(serviceEndpointsView).Doc(`Listen on all host interfaces (0.0.0.0). Other machines can then connect to the forwarded ports.`),
 				dagql.Arg("random").Doc(`Bind each tunnel port to a random port on the host.`),
 			),
 
@@ -590,8 +593,9 @@ func (s *serviceSchema) terminal(ctx context.Context, parent dagql.ObjectResult[
 }
 
 type UpArgs struct {
-	Ports  []dagql.InputObject[core.PortForward] `default:"[]"`
-	Random bool                                  `default:"false"`
+	AllInterfaces bool                                  `default:"false"`
+	Ports         []dagql.InputObject[core.PortForward] `default:"[]"`
+	Random        bool                                  `default:"false"`
 }
 
 const InstrumentationLibrary = "dagger.io/engine.schema"
@@ -627,6 +631,7 @@ func (s *serviceSchema) up(ctx context.Context, svc dagql.ObjectResult[*core.Ser
 				{Name: "service", Value: dagql.NewID[*core.Service](svcID)},
 				{Name: "ports", Value: dagql.ArrayInput[dagql.InputObject[core.PortForward]](args.Ports)},
 				{Name: "native", Value: dagql.Boolean(useNative)},
+				{Name: "allInterfaces", Value: dagql.Boolean(args.AllInterfaces)},
 			},
 		},
 	)
@@ -679,9 +684,6 @@ func (s *serviceSchema) up(ctx context.Context, svc dagql.ObjectResult[*core.Ser
 // upEndpoints makes the TCP endpoints of a service available on the host,
 // with a HostTunnel, until the request is canceled.
 func (s *serviceSchema) upEndpoints(ctx context.Context, svc dagql.ObjectResult[*core.Service], args UpArgs) (res dagql.Nullable[core.Void], _ error) {
-	if len(args.Ports) > 0 || args.Random {
-		return res, fmt.Errorf("a service made of endpoints does not take ports or random: set the TCP port of each endpoint")
-	}
 	srv, err := core.CurrentDagqlServer(ctx)
 	if err != nil {
 		return res, err
@@ -696,7 +698,12 @@ func (s *serviceSchema) upEndpoints(ctx context.Context, svc dagql.ObjectResult[
 		dagql.Selector{
 			Field: "tunnel",
 			View:  call.View(engine.ServiceEndpointsVersion),
-			Args:  []dagql.NamedInput{{Name: "service", Value: dagql.NewID[*core.Service](svcID)}},
+			Args: []dagql.NamedInput{
+				{Name: "service", Value: dagql.NewID[*core.Service](svcID)},
+				{Name: "allInterfaces", Value: dagql.Boolean(args.AllInterfaces)},
+				{Name: "ports", Value: dagql.ArrayInput[dagql.InputObject[core.PortForward]](args.Ports)},
+				{Name: "random", Value: dagql.Boolean(args.Random)},
+			},
 		},
 	); err != nil {
 		return res, fmt.Errorf("host tunnel: %w", err)

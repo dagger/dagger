@@ -2746,6 +2746,11 @@ type Container implements Exportable & Node & Syncer {
   Be sure to set any exposed ports before calling this api.
   """
   up(
+    """
+    Listen on all host interfaces (0.0.0.0). Other machines can then connect to the forwarded ports.
+    """
+    allInterfaces: Boolean = false
+
     """Bind each tunnel port to a random port on the host."""
     random: Boolean = false
 
@@ -5015,6 +5020,13 @@ type Host implements Node {
   tunnel(
     """The service."""
     service: ID! @expectedType(name: "Service")
+
+    """
+    Forward only these TCP ports. A container service can receive traffic on an
+    undeclared port. Use tcp-<frontend> as the endpoint name for an explicit
+    mapping.
+    """
+    ports: [PortForward!] = []
 
     """
     Listen on all host interfaces (0.0.0.0). Other machines can then connect to the TCP endpoints.
@@ -7355,6 +7367,11 @@ type Service implements Node & Syncer {
     Frontend is the port accepting traffic on the host, backend is the service port.
     """
     ports: [PortForward!] = []
+
+    """
+    Listen on all host interfaces (0.0.0.0). Other machines can then connect to the forwarded ports.
+    """
+    allInterfaces: Boolean = false
 
     """Bind each tunnel port to a random port on the host."""
     random: Boolean = false

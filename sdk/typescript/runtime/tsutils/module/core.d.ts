@@ -1,3 +1,5 @@
+export const socket: unknown
+
 export type ConnectOpts = {
   Workdir?: string
   LogOutput?: unknown

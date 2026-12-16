@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"time"
 
 	"github.com/dagger/dagger/dagql"
 	"github.com/dagger/dagger/dagql/call"
@@ -55,7 +54,7 @@ func (s moduleSocketServer) key(ctx context.Context) (digest.Digest, error) {
 // starts the service can be a different module, or a standalone client.
 type moduleSocketListenerKey struct{}
 
-func (s moduleSocketServer) Start(ctx context.Context, running *RunningService, _ digest.Digest, _ ServiceStartOpts) error {
+func (s moduleSocketServer) Start(ctx context.Context, running *RunningService, _ digest.Digest, opts ServiceStartOpts) error {
 	obj := s.receiver.Self()
 	ctx = dagql.WithResultScope(ctx, obj.ResultScope())
 	srv, err := dagqlServerForModule(ctx, obj.Module)
@@ -67,7 +66,7 @@ func (s moduleSocketServer) Start(ctx context.Context, running *RunningService, 
 		return err
 	}
 	running.Host = s.receiver.Type().Name() + ".serve"
-	return runSocketServer(ctx, running, owner, func(ctx context.Context, binding *sockets.Binding) error {
+	return runSocketServer(ctx, opts.startupDone, running, owner, func(ctx context.Context, binding *sockets.Binding) error {
 		target, release, err := bindSocketListener(ctx, binding)
 		if err != nil {
 			return err
@@ -101,7 +100,7 @@ func isSocketServerStop(ctx context.Context, err error) bool {
 
 // Each start passes a fresh listener ID, so a previous invocation cannot
 // satisfy this call. The registration stream signals readiness.
-func runSocketServer(ctx context.Context, running *RunningService, owner string, serve func(context.Context, *sockets.Binding) error) error {
+func runSocketServer(ctx context.Context, startupDone <-chan struct{}, running *RunningService, owner string, serve func(context.Context, *sockets.Binding) error) error {
 	serveCtx, cancel := context.WithCancelCause(ctx)
 	done := make(chan struct{})
 	var exitErr error
@@ -138,9 +137,11 @@ func runSocketServer(ctx context.Context, running *RunningService, owner string,
 		cancel(errSocketServerStopped)
 		return running.Wait(ctx)
 	}
-	timer := time.NewTimer(30 * time.Second)
-	defer timer.Stop()
+	// The caller owns the startup deadline. A cold module may need to build before Serve can register.
 	select {
+	case <-startupDone:
+		cancel(context.Canceled)
+		return context.Canceled
 	case <-binding.Ready():
 		// A registration can disappear before the start goroutine wakes up.
 		return context.Cause(serveCtx)
@@ -150,10 +151,6 @@ func runSocketServer(ctx context.Context, running *RunningService, owner string,
 	case <-ctx.Done():
 		cancel(context.Cause(ctx))
 		return context.Cause(ctx)
-	case <-timer.C:
-		err := fmt.Errorf("%s did not register its listener within 30s", running.Host)
-		cancel(err)
-		return err
 	}
 }
 

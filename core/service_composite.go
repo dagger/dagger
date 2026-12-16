@@ -15,7 +15,7 @@ import (
 	"github.com/dagger/dagger/engine/engineutil"
 	"github.com/dagger/dagger/engine/slog"
 	"github.com/dagger/dagger/internal/buildkit/solver/pb"
-	"github.com/dagger/dagger/network"
+
 	"github.com/opencontainers/go-digest"
 	"github.com/sourcegraph/conc/pool"
 )
@@ -99,12 +99,16 @@ func (svc *Service) directHostname(ctx context.Context) (string, bool, error) {
 	if placement.direct.Self() == nil {
 		return "", false, nil
 	}
-	dig, err := placement.direct.ContentPreferredDigest(ctx)
-	if err != nil {
-		return "", false, err
-	}
-	host, err := placement.direct.Self().Hostname(ctx, dig)
+	host, err := backendHostname(ctx, placement.direct)
 	return host, true, err
+}
+
+func backendHostname(ctx context.Context, backend dagql.ObjectResult[*Service]) (string, error) {
+	dig, err := backend.ContentPreferredDigest(ctx)
+	if err != nil {
+		return "", err
+	}
+	return backend.Self().Hostname(ctx, dig)
 }
 
 // EndpointHostAliases returns the extra host names that a binding of the
@@ -131,11 +135,7 @@ func EndpointHostAliases(ctx context.Context, svc dagql.ObjectResult[*Service], 
 		}
 		target := serviceHost
 		if own, ok := placement.own[ep.Name]; ok {
-			dig, err := own.ContentPreferredDigest(ctx)
-			if err != nil {
-				return nil, false, err
-			}
-			target, err = own.Self().Hostname(ctx, dig)
+			target, err = backendHostname(ctx, own)
 			if err != nil {
 				return nil, false, err
 			}
@@ -211,9 +211,28 @@ type endpointBackends struct {
 	byName   map[string]*RunningService
 }
 
+// A composite or tunnel already has a detached service context. Restore
+// caller cancellation while acquiring its backends, including when waiting
+// for another caller to finish starting a module server.
+func (opts ServiceStartOpts) backendStartupContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithCancel(ctx)
+	if opts.startupDone != nil {
+		go func() {
+			select {
+			case <-opts.startupDone:
+				cancel()
+			case <-ctx.Done():
+			}
+		}()
+	}
+	return ctx, cancel
+}
+
 // startEndpointBackends starts each container and module server once. On failure, release
 // every reference acquired before the failed start.
-func (ss *Services) startEndpointBackends(ctx context.Context, eps []NamedEndpoint) (_ *endpointBackends, rerr error) {
+func (ss *Services) startEndpointBackends(ctx context.Context, eps []NamedEndpoint, opts ServiceStartOpts) (_ *endpointBackends, rerr error) {
+	ctx, cancel := opts.backendStartupContext(ctx)
+	defer cancel()
 	backends := &endpointBackends{byName: make(map[string]*RunningService)}
 	defer func() {
 		if rerr != nil {
@@ -273,7 +292,7 @@ func watchEndpointBackends(svcCtx context.Context, stop context.CancelCauseFunc,
 	}
 }
 
-func (svc *Service) startComposite(ctx context.Context, running *RunningService, dig digest.Digest) (rerr error) {
+func (svc *Service) startComposite(ctx context.Context, running *RunningService, dig digest.Digest, opts ServiceStartOpts) (rerr error) {
 	if running == nil {
 		return fmt.Errorf("running service is nil")
 	}
@@ -297,7 +316,7 @@ func (svc *Service) startComposite(ctx context.Context, running *RunningService,
 	if err := placement.validate(svc.Endpoints); err != nil {
 		return err
 	}
-	backends, err := svcs.startEndpointBackends(ctx, svc.Endpoints)
+	backends, err := svcs.startEndpointBackends(ctx, svc.Endpoints, opts)
 	if err != nil {
 		return err
 	}
@@ -337,7 +356,21 @@ func (svc *Service) startComposite(ctx context.Context, running *RunningService,
 		if err != nil {
 			return err
 		}
-		host = name + "." + network.SessionDomain(clientMetadata.SessionID)
+		domain, err := svc.networkDomain(ctx, query, clientMetadata.SessionID)
+		if err != nil {
+			return err
+		}
+		host = name + "." + domain
+		if len(placement.own) > 0 {
+			running.endpointFQDNs = make(map[string]string, len(placement.own))
+			for endpoint, backend := range placement.own {
+				name, err := backendHostname(ctx, backend)
+				if err != nil {
+					return err
+				}
+				running.endpointFQDNs[name] = backends.byName[endpoint].Host
+			}
+		}
 		netNS, err := bk.NewNetworkNamespace(ctx, host)
 		if err != nil {
 			return fmt.Errorf("new network namespace: %w", err)
