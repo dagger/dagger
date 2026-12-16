@@ -252,6 +252,21 @@ func (dec *PersistDecodeContext) ResultRef(ctx context.Context, resultID uint64)
 	return cache.loadResultByResultID(ctx, "", dec.server, resultID)
 }
 
+// HeldResultRef returns a reference to a held dependency without decoding
+// it. Use only to retain the row and check session requirements, never as
+// a loaded value. A session still has to load it before use.
+func (dec *PersistDecodeContext) HeldResultRef(ctx context.Context, resultID uint64) (AnyResult, error) {
+	cache, err := EngineCache(ctx)
+	if err != nil {
+		return nil, err
+	}
+	lookup, err := cache.sharedResultByResultID(ctx, "", sharedResultID(resultID), sharedResultLookupExact)
+	if err != nil {
+		return nil, err
+	}
+	return Result[Typed]{shared: lookup.res}, nil
+}
+
 // ResultCall returns the recorded call of the exact local row named by
 // resultID, without decoding the row's value: a decoder that needs only what
 // a referenced row's call says, such as its type and the module that defines

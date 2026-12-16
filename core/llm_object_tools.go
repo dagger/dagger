@@ -59,6 +59,9 @@ type boundTool struct {
 	// object is the loaded receiver. It is nil for a lazy binding until the
 	// first dispatch loads it (see MCP.loadBoundTool).
 	object dagql.AnyObjectResult
+	// A persisted, formerly loaded binding still holds its row. Check the
+	// row's requirements before loading the recipe, even after a restart.
+	heldRef dagql.AnyResult
 	// id is the recipe ID of the bound object, used to load it lazily. Always
 	// set (both for eager and lazy bindings) so the binding can be re-emitted.
 	id *call.ID
@@ -173,39 +176,21 @@ func (m *MCP) boundToolObject(ctx context.Context, srv *dagql.Server, typeName s
 	// in the same batch is visible. If it needs loading, release the lock first:
 	// srv.Load can be slow and may re-enter MCP, so it must not run under m.mu.
 	m.mu.Lock()
-	var (
-		toLoad *call.ID
-		held   dagql.AnyObjectResult
-	)
+	var binding boundTool
 	for _, b := range m.boundTools {
-		if b.typeName() != typeName {
-			continue
-		}
-		if b.object != nil {
-			held = b.object
+		if b.typeName() == typeName {
+			binding = b
 			break
 		}
-		if b.id == nil {
-			m.mu.Unlock()
-			return nil, false, fmt.Errorf("bound object of type %q has neither a loaded value nor an ID", typeName)
-		}
-		toLoad = b.id
-		break
 	}
 	m.mu.Unlock()
-
-	var (
-		obj dagql.AnyObjectResult
-		err error
-	)
-	switch {
-	case held != nil:
-		obj, err = loadHeldBoundObject(ctx, srv, held)
-	case toLoad != nil:
-		obj, err = LoadBoundObject(ctx, srv, toLoad)
-	default:
+	if binding.object == nil && binding.id == nil {
+		if binding.objType != nil {
+			return nil, false, fmt.Errorf("bound object of type %q has neither a loaded value nor an ID", typeName)
+		}
 		return nil, false, nil
 	}
+	obj, err := binding.loadObject(ctx, srv)
 	if err != nil {
 		return nil, true, fmt.Errorf("load bound object of type %q: %w", typeName, err)
 	}
@@ -217,7 +202,7 @@ func (m *MCP) boundToolObject(ctx context.Context, srv *dagql.Server, typeName s
 	// session holds what the load bound.
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	heldID, wasHeld := engineResultID(held)
+	heldID, wasHeld := engineResultID(binding.object)
 	for i, b := range m.boundTools {
 		if b.typeName() != typeName {
 			continue
@@ -306,10 +291,20 @@ func IsRestoredBindingLoad(ctx context.Context) bool {
 // resolve against this session's runtime table, so reload their recipe to
 // find a restored worker. Other missing resources (such as secrets) must
 // already have been bound by this session: don't replay to acquire them.
-func loadHeldBoundObject(ctx context.Context, srv *dagql.Server, held dagql.AnyObjectResult) (dagql.AnyObjectResult, error) {
+func (b boundTool) loadObject(ctx context.Context, srv *dagql.Server) (dagql.AnyObjectResult, error) {
+	held := b.heldRef
+	if b.object != nil {
+		held = b.object
+	}
+	if held == nil {
+		return LoadBoundObject(ctx, srv, b.id)
+	}
+	if _, cached := dagql.CacheResultNumber(held); !cached {
+		return b.object, nil
+	}
 	cache, err := dagql.EngineCache(ctx)
 	if err != nil {
-		return held, nil // outside an engine cache
+		return nil, err
 	}
 	md, err := engine.ClientMetadataFromContext(ctx)
 	if err != nil || md.SessionID == "" {
@@ -317,7 +312,10 @@ func loadHeldBoundObject(ctx context.Context, srv *dagql.Server, held dagql.AnyO
 	}
 	missing := cache.MissingSessionResources(ctx, md.SessionID, held)
 	if len(missing) == 0 {
-		return held, nil
+		if b.object != nil {
+			return b.object, nil
+		}
+		return LoadBoundObject(ctx, srv, b.id)
 	}
 	for _, handle := range missing {
 		if !strings.HasPrefix(string(handle), agentReferencePrefix) {
@@ -328,7 +326,10 @@ func loadHeldBoundObject(ctx context.Context, srv *dagql.Server, held dagql.AnyO
 	if err != nil {
 		return nil, fmt.Errorf("recipe of an object another session loaded: %w", err)
 	}
-	return srv.Load(ctx, recipe)
+	// This recipe was rebuilt from a different session's row, so it
+	// cannot match the original binding ID by pointer. Load it host-less
+	// just as we would the original restored binding.
+	return LoadBoundObject(withRestoredBindings(ctx, map[*call.ID]struct{}{recipe: {}}), srv, recipe)
 }
 
 // engineResultID is the number of the cache entry behind res, if it has one.

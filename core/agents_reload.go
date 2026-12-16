@@ -106,13 +106,7 @@ func recomposeToolReceiver(ctx context.Context, srv *dagql.Server, previous, can
 // lazy bindings (which may no longer be reproducible) must stay lazy. Do not
 // populate the old LLM's lazy receiver cache while preparing a candidate.
 func loadRecomposeBinding(ctx context.Context, srv *dagql.Server, binding boundTool) (dagql.AnyObjectResult, error) {
-	obj := binding.object
-	var err error
-	if obj == nil {
-		obj, err = LoadBoundObject(ctx, srv, binding.id)
-	} else {
-		obj, err = loadHeldBoundObject(ctx, srv, obj)
-	}
+	obj, err := binding.loadObject(ctx, srv)
 	if err != nil {
 		return nil, fmt.Errorf("load current state for %q: %w", binding.typeName(), err)
 	}

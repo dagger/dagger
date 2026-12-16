@@ -79,7 +79,12 @@ func (f *heldToolFixture) session(t *testing.T, session string) (context.Context
 // where a tool is called on it. Only that call fails, until the session
 // binds the token itself.
 func TestConversationIsServedWithoutWhatItsToolObjectsRequire(t *testing.T) {
-	cache, err := dagql.NewCache(t.Context(), "", nil, nil)
+	t.Run("in memory", func(t *testing.T) { testHeldTool(t, "") })
+	t.Run("after restart", func(t *testing.T) { testHeldTool(t, t.TempDir()+"/cache.db") })
+}
+
+func testHeldTool(t *testing.T, path string) {
+	cache, err := dagql.NewCache(t.Context(), path, nil, nil)
 	require.NoError(t, err)
 	f := &heldToolFixture{cache: cache, query: &mockServer{}}
 	ctx, srv := f.session(t, "source")
@@ -116,6 +121,13 @@ func TestConversationIsServedWithoutWhatItsToolObjectsRequire(t *testing.T) {
 	require.NoError(t, cache.ReleaseSession(ctx, "source"))
 	require.NoError(t, cache.WaitSessionRelease(ctx, "source"))
 
+	if path != "" {
+		require.NoError(t, cache.Close(t.Context()))
+		cache, err = dagql.NewCache(t.Context(), path, nil, nil)
+		require.NoError(t, err)
+		f.cache = cache
+	}
+	t.Cleanup(func() { require.NoError(t, cache.Close(context.Background())) })
 	ctx, srv = f.session(t, "resumed")
 	ran := f.ran
 	loaded, err := srv.Load(ctx, recipe)

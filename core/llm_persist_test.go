@@ -211,7 +211,7 @@ func TestLLMDetachedConversationPersistsOnItsOwn(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "cache.db")
 			cache, err := dagql.NewCache(t.Context(), path, nil, nil)
 			require.NoError(t, err)
-			ctx, srv, ran := llmPersistTestServer(t, "source", cache)
+			ctx, srv, _ := llmPersistTestServer(t, "source", cache)
 
 			var toolObject dagql.ObjectResult[*LLM]
 			require.NoError(t, srv.Select(ctx, srv.Root(), &toolObject,
@@ -276,7 +276,7 @@ func TestLLMDetachedConversationPersistsOnItsOwn(t *testing.T) {
 			t.Cleanup(func() { require.NoError(t, cache.Close(context.Background())) })
 			require.Equal(t, dagql.CachePersistenceResetNone, cache.PersistenceResetReason())
 			require.Equal(t, kept, cache.Size(), "what the store restores is what was kept")
-			ctx, srv, ran = llmPersistTestServer(t, "resumed", cache)
+			ctx, srv, ran := llmPersistTestServer(t, "resumed", cache)
 
 			loaded, err := srv.Load(ctx, recipe)
 			require.NoError(t, err)

@@ -1375,8 +1375,11 @@ func (llm *LLM) AttachDependencyResultsKinds(
 			kinds = append(kinds, owned(attached))
 		}
 		if bound.object == nil {
-			// A lazy binding (restored from a persisted session) has no loaded
-			// object to attach; it is loaded on first dispatch instead.
+			// A decoded held binding still owns its row, even when this
+			// conversation detaches from the one it came from.
+			if bound.heldRef != nil {
+				kinds = append(kinds, dagql.DependencyResult{Result: bound.heldRef, Owned: true, Held: true})
+			}
 			continue
 		}
 		attached, err := attach(bound.object)

@@ -53,10 +53,10 @@ type persistedLLMPayload struct {
 	WorkspaceResultID  uint64   `json:"workspaceResultID,omitempty"`
 
 	// BaseTools says the tool bindings are the receiver's.
-	BaseTools  bool                     `json:"baseTools,omitempty"`
-	Tools      []persistedLLMTool       `json:"tools,omitempty"`
-	SkillDirs  []persistedLLMSkillDir   `json:"skillDirs,omitempty"`
-	MCPServers []persistedLLMMCPServer  `json:"mcpServers,omitempty"`
+	BaseTools  bool                    `json:"baseTools,omitempty"`
+	Tools      []persistedLLMTool      `json:"tools,omitempty"`
+	SkillDirs  []persistedLLMSkillDir  `json:"skillDirs,omitempty"`
+	MCPServers []persistedLLMMCPServer `json:"mcpServers,omitempty"`
 }
 
 // persistedLLMTool is one tool binding. A bound object that was loaded is
@@ -189,22 +189,9 @@ func (llm *LLM) EncodePersistedObject(ctx context.Context, enc *dagql.PersistEnc
 	}
 	if !payload.BaseTools {
 		for _, bound := range tools {
-			tool := persistedLLMTool{Except: bound.Except, Owner: bound.Owner, Version: bound.Version}
-			switch {
-			case bound.object != nil:
-				id, err := encodePersistedObjectRef(enc, bound.object, "LLM tool object")
-				if err != nil {
-					return dagql.PersistedObjectEncoding{}, err
-				}
-				tool.ObjectResultID = id
-			case bound.id != nil && !bound.id.IsHandle():
-				encoded, err := encodePersistedCallID(enc, bound.id)
-				if err != nil {
-					return dagql.PersistedObjectEncoding{}, err
-				}
-				tool.ObjectID = encoded
-			default:
-				return dagql.PersistedObjectEncoding{}, fmt.Errorf("encode persisted LLM: tool binding %q has neither a loaded object nor a recipe", bound.typeName())
+			tool, err := encodePersistedLLMTool(enc, bound)
+			if err != nil {
+				return dagql.PersistedObjectEncoding{}, err
 			}
 			payload.Tools = append(payload.Tools, tool)
 		}
@@ -228,6 +215,24 @@ func (llm *LLM) EncodePersistedObject(ctx context.Context, enc *dagql.PersistEnc
 		payload.MCPServers = append(payload.MCPServers, persistedLLMMCPServer{Name: name, ServiceResultID: id})
 	}
 	return encodePersistedObjectPayload(payload)
+}
+
+func encodePersistedLLMTool(enc *dagql.PersistEncodeContext, bound boundTool) (persistedLLMTool, error) {
+	tool := persistedLLMTool{Except: bound.Except, Owner: bound.Owner, Version: bound.Version}
+	held := bound.heldRef
+	if bound.object != nil {
+		held = bound.object
+	}
+	var err error
+	switch {
+	case held != nil:
+		tool.ObjectResultID, err = encodePersistedObjectRef(enc, held, "LLM tool object")
+	case bound.id != nil && !bound.id.IsHandle():
+		tool.ObjectID, err = encodePersistedCallID(enc, bound.id)
+	default:
+		err = fmt.Errorf("encode persisted LLM: tool binding %q has neither a loaded object nor a recipe", bound.typeName())
+	}
+	return tool, err
 }
 
 // sharedLLMMessagePrefix counts the messages two histories share from the
@@ -318,7 +323,8 @@ func (*LLM) DecodePersistedObject(ctx context.Context, dec *dagql.PersistDecodeC
 		}
 		messages := make([]*LLMMessage, 0, payload.BaseMessages+len(payload.Messages))
 		messages = append(messages, base.Messages[:payload.BaseMessages]...)
-		llm.Messages = append(messages, payload.Messages...)
+		messages = append(messages, payload.Messages...)
+		llm.Messages = messages
 	}
 	for i, message := range llm.Messages {
 		if message == nil {
@@ -385,8 +391,8 @@ func (*LLM) DecodePersistedObject(ctx context.Context, dec *dagql.PersistDecodeC
 // object's recipe, and the type and schema its module defines, which is all
 // the toolset needs. The object's value is not decoded here. It is loaded
 // when a tool is first called on it (MCP.boundToolObject), through the
-// loading session's own checks: a session that has not been given what the
-// object was built with, a secret say, is asked for it then.
+// loading session's own checks. Keep a held row distinct from a lazy
+// recipe so a missing resource is refused rather than acquired on replay.
 func decodePersistedLLMTool(ctx context.Context, dec *dagql.PersistDecodeContext, tool persistedLLMTool) (boundTool, error) {
 	srv := dec.Server()
 	if srv == nil {
@@ -395,6 +401,11 @@ func decodePersistedLLMTool(ctx context.Context, dec *dagql.PersistDecodeContext
 	bound := boundTool{Except: tool.Except, Owner: tool.Owner, Version: tool.Version}
 	switch {
 	case tool.ObjectResultID != 0:
+		ref, err := dec.HeldResultRef(ctx, tool.ObjectResultID)
+		if err != nil {
+			return boundTool{}, fmt.Errorf("held tool object row %d: %w", tool.ObjectResultID, err)
+		}
+		bound.heldRef = ref
 		frame, err := dec.ResultCall(ctx, tool.ObjectResultID)
 		if err != nil {
 			return boundTool{}, fmt.Errorf("tool object row %d: %w", tool.ObjectResultID, err)
