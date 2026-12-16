@@ -935,11 +935,18 @@ git rev-parse HEAD > /sha
 	read := func(s *session, name, token string) error {
 		id, err := core.NewQuery(s.client).SetSecret(name, token).ID(ctx)
 		require.NoError(t, err)
-		var res struct{ Git struct{ Ref struct{ Tree struct{ ID string } } } }
-		return s.client.Do(ctx, &dagger.Request{Query: fmt.Sprintf(
+		var res struct {
+			Git struct {
+				Ref struct {
+					Tree struct{ ID string }
+				}
+			}
+		}
+		query := fmt.Sprintf(
 			`query{git(url: %q, httpAuthToken: %q){ref(name: %q){tree: __sparseWorkspaceTree(cwd: "."){id}}}}`,
 			repoURL, id, sha,
-		)}, &dagger.Response{Data: &res})
+		)
+		return s.client.Do(ctx, &dagger.Request{Query: query}, &dagger.Response{Data: &res})
 	}
 	builds := func(s *session) int {
 		var n int
