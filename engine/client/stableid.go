@@ -2,64 +2,33 @@ package client
 
 import (
 	"crypto/rand"
-	"errors"
-	"fmt"
-	"os"
 	"path/filepath"
 
 	"github.com/adrg/xdg"
+	"github.com/dagger/dagger/engine/session/hostkey"
 	"github.com/dagger/dagger/engine/slog"
 )
 
-const StableIDFileName = "stable_client_id"
-
-// GetHostStableID returns a random ID that's persisted in the caller's XDG state directory.
-// It's currently used to identify clients that are executing on the same host in order to
-// tell buildkit which filesync cache ref to re-use when syncing dirs+files to the engine.
-func GetHostStableID(lg *slog.Logger) string {
-	id, err := internalGetStableID(filepath.Join(xdg.StateHome, "dagger"))
+// LoadHostKey returns the host key in the caller's XDG state directory. It
+// makes the key if there is none. Its ID is the client's stable ID: it
+// identifies the host across sessions. The engine uses it to reuse what it
+// keeps of the host's files, and host sharing uses it to identify hosts.
+//
+// If the key cannot be read or made, LoadHostKey returns nil. The client then
+// has a random stable ID, and cannot prove it.
+func LoadHostKey(lg *slog.Logger) *hostkey.Key {
+	key, err := hostkey.Load(filepath.Join(xdg.StateHome, "dagger"))
 	if err != nil {
-		lg.Warn("failed to get stable ID, defaulting to random value", "error", err)
-		return rand.Text()
+		lg.Warn("failed to load host key, using a random host ID", "error", err)
+		return nil
 	}
-	return id
+	return key
 }
 
-func internalGetStableID(parentDirPath string) (string, error) {
-	if parentDirPath == "" {
-		return "", errors.New("parentDirPath is not set")
+// GetHostStableID returns the ID of the host key, or a random ID.
+func GetHostStableID(lg *slog.Logger) string {
+	if key := LoadHostKey(lg); key != nil {
+		return key.ID()
 	}
-
-	stableIDPath := filepath.Join(parentDirPath, StableIDFileName)
-	if stableID, err := os.ReadFile(stableIDPath); err == nil {
-		// already exists
-		return string(stableID), nil
-	} else if !os.IsNotExist(err) {
-		return "", fmt.Errorf("failed to read stable ID: %w", err)
-	}
-
-	if err := os.MkdirAll(parentDirPath, 0o700); err != nil {
-		return "", fmt.Errorf("failed to create parent directory: %w", err)
-	}
-
-	// there's a race in the (obscure) case of clients concurrently running here,
-	// but the worst case is some of the clients using different IDs, which is
-	// just a temporary mild performance deficiency, so not worth more complication
-	tmpFile, err := os.CreateTemp(parentDirPath, StableIDFileName)
-	if err != nil {
-		return "", fmt.Errorf("failed to create stable ID temp file: %w", err)
-	}
-	defer os.Remove(tmpFile.Name())
-	defer tmpFile.Close()
-
-	stableID := rand.Text()
-	if _, err := tmpFile.WriteString(stableID); err != nil {
-		return "", fmt.Errorf("failed to write stable ID: %w", err)
-	}
-
-	if err := os.Rename(tmpFile.Name(), stableIDPath); err != nil {
-		return "", fmt.Errorf("failed to rename stable ID temp file: %w", err)
-	}
-
-	return stableID, nil
+	return rand.Text()
 }

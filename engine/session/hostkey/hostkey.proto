@@ -1,0 +1,20 @@
+syntax = "proto3";
+
+package dagger.hostkey;
+
+option go_package = "hostkey";
+
+// HostKey proves the host ID of a client. The engine sends a random
+// challenge. The client signs it with its host key.
+service HostKey {
+  rpc Prove(ProveRequest) returns (ProveResponse);
+}
+
+message ProveRequest {
+  bytes challenge = 1;
+}
+
+message ProveResponse {
+  bytes public_key = 1;
+  bytes signature = 2;
+}

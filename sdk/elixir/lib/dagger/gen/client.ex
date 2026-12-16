@@ -440,6 +440,35 @@ defmodule Dagger.Client do
   end
 
   @doc """
+  List the guest sessions of the calling client's shared host.
+
+  The client that shares its host sees every guest session. A guest sees the other sessions that its own host started on the shared host, so that it can attach to them.
+
+  > #### Experimental {: .warning}
+  >
+  > "Host sharing APIs are likely to change."
+  """
+  @spec guest_sessions(t()) :: {:ok, [Dagger.GuestSession.t()]} | {:error, term()}
+  def guest_sessions(%__MODULE__{} = client) do
+    query_builder =
+      client.query_builder |> QB.select("guestSessions") |> QB.select("id")
+
+    with {:ok, items} <- Client.execute(client.client, query_builder) do
+      {:ok,
+       for %{"id" => id} <- items do
+         %Dagger.GuestSession{
+           query_builder:
+             QB.query()
+             |> QB.select("node")
+             |> QB.put_arg("id", id)
+             |> QB.inline_fragment("GuestSession"),
+           client: client.client
+         }
+       end}
+    end
+  end
+
+  @doc """
   Queries the host environment.
   """
   @spec host(t()) :: Dagger.Host.t()
@@ -731,6 +760,25 @@ defmodule Dagger.Client do
       {:ok, _} -> :ok
       error -> error
     end
+  end
+
+  @doc """
+  Share the calling client's host with other clients of this engine.
+
+  The engine returns the provider's host ID. The provider controls which resources each guest can use. The guest selects which requests to send to this provider. The guest keeps its own user configuration and terminal. Only the main client can share once per session. The share ends with the session.
+
+  > #### Experimental {: .warning}
+  >
+  > "Host sharing APIs are likely to change."
+  """
+  @spec share_host(t(), [{:only, [String.t()]}]) :: {:ok, String.t()} | {:error, term()}
+  def share_host(%__MODULE__{} = client, optional_args \\ []) do
+    query_builder =
+      client.query_builder
+      |> QB.select("shareHost")
+      |> QB.maybe_put_arg("only", optional_args[:only])
+
+    Client.execute(client.client, query_builder)
   end
 
   @doc """

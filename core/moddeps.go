@@ -27,6 +27,9 @@ var FieldsToIgnoreForModuleIntrospection = []string{
 	"Query.sshfsVolume",
 	// Only a session's main client may name it.
 	"Query.setSessionTitle",
+	// Only a session's main client has a host to share.
+	"Query.shareHost",
+	"Query.guestSessions",
 	"Address.volume",
 }
 

@@ -68,6 +68,31 @@ class Client extends Client\AbstractClient implements Client\IdAble, Node
     }
 
     /**
+     * Share the calling client's host with other clients of this engine.
+     *
+     * The engine returns the provider's host ID. The provider controls which resources each guest can use. The guest selects which requests to send to this provider. The guest keeps its own user configuration and terminal. Only the main client can share once per session. The share ends with the session.
+     */
+    public function shareHost(?array $only = null): string
+    {
+        $leafQueryBuilder = new \Dagger\Client\QueryBuilder('shareHost');
+        if (null !== $only) {
+        $leafQueryBuilder->setArgument('only', $only);
+        }
+        return (string)$this->queryLeaf($leafQueryBuilder, 'shareHost');
+    }
+
+    /**
+     * List the guest sessions of the calling client's shared host.
+     *
+     * The client that shares its host sees every guest session. A guest sees the other sessions that its own host started on the shared host, so that it can attach to them.
+     */
+    public function guestSessions(): array
+    {
+        $leafQueryBuilder = new \Dagger\Client\QueryBuilder('guestSessions');
+        return (array)$this->queryLeaf($leafQueryBuilder, 'guestSessions');
+    }
+
+    /**
      * Creates an empty directory.
      */
     public function directory(): Directory

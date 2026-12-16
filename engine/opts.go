@@ -21,6 +21,9 @@ import (
 const (
 	EngineVersionMetaKey = "X-Dagger-Engine"
 
+	// HostRouteHeader confirms the provider bound to a guest session.
+	HostRouteHeader = "X-Dagger-Host-Route"
+
 	ClientMetadataMetaKey = "X-Dagger-Client-Metadata"
 	// ChildClientMetadataMetaKey carries the client metadata of a Dagger client
 	// that another client serves to its own child processes, as `dagger api
@@ -245,6 +248,19 @@ type ClientMetadata struct {
 	// caller host session to apply user-level workspace overrides. When unset,
 	// no user-level config is consulted.
 	UserConfigPath string `json:"user_config_path,omitempty"`
+
+	// SharedHost is the provider selected by the main client. Only requests
+	// for SharedHostParts go there. The engine rejects an unavailable part.
+	SharedHost      string        `json:"shared_host,omitempty"`
+	SharedHostParts HostResources `json:"shared_host_parts,omitempty"`
+
+	// HostAccess restricts a provider's share to specific guest host IDs.
+	// When absent the provider can approve requests interactively.
+	HostAccess HostAccess `json:"host_access,omitempty"`
+
+	// Command is the command line that this client runs, for listings of the
+	// guest sessions of a shared host. Nothing functional.
+	Command string `json:"command,omitempty"`
 
 	// LLMConfig is this client's LLM routing configuration, assembled by the
 	// client from its config file, environment and .env. Credentials in it

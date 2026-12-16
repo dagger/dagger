@@ -190,6 +190,17 @@ func Git(url string, opts ...core.GitOpts) *core.GitRepository {
 	return core.Git(url, opts...)
 }
 
+// List the guest sessions of the calling client's shared host.
+//
+// The client that shares its host sees every guest session. A guest sees the other sessions that its own host started on the shared host, so that it can attach to them.
+//
+// Experimental: Host sharing APIs are likely to change.
+//
+// Deprecated: use dagger.io/dagger/core.GuestSessions instead.
+func GuestSessions(ctx context.Context) ([]core.GuestSession, error) {
+	return core.GuestSessions(ctx)
+}
+
 // Queries the host environment.
 //
 // Deprecated: use dagger.io/dagger/core.NewHost instead.
@@ -309,6 +320,17 @@ func SetSecret(name string, plaintext string) *core.Secret {
 // Deprecated: use dagger.io/dagger/core.SetSessionTitle instead.
 func SetSessionTitle(ctx context.Context, title string) error {
 	return core.SetSessionTitle(ctx, title)
+}
+
+// Share the calling client's host with other clients of this engine.
+//
+// The engine returns the provider's host ID. The provider controls which resources each guest can use. The guest selects which requests to send to this provider. The guest keeps its own user configuration and terminal. Only the main client can share once per session. The share ends with the session.
+//
+// Experimental: Host sharing APIs are likely to change.
+//
+// Deprecated: use dagger.io/dagger/core.ShareHost instead.
+func ShareHost(ctx context.Context, opts ...core.ShareHostOpts) (string, error) {
+	return core.ShareHost(ctx, opts...)
 }
 
 // Creates source map metadata.

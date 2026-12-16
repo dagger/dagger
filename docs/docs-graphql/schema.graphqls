@@ -4778,6 +4778,33 @@ type GitRepository implements Node {
   url: String
 }
 
+"""A session that runs on a shared host."""
+type GuestSession implements Node {
+  """A unique identifier for this GuestSession."""
+  id: ID!
+
+  """The ID of the session."""
+  sessionId: String!
+
+  """The ID of the session's main client."""
+  clientId: String!
+
+  """The command line that started the session."""
+  command: String!
+
+  """The hostname of the client that started the session."""
+  hostname: String!
+
+  """When the session started, in RFC3339 format."""
+  startedAt: String!
+
+  """A client is connected to the session."""
+  attached: Boolean!
+
+  """The session has requests in flight."""
+  running: Boolean!
+}
+
 """An internal persistent HTTP state."""
 type HTTPState implements Node {
   """A unique identifier for this HTTPState."""
@@ -6575,6 +6602,33 @@ type Query implements Node {
     """The title, sanitized to a single printable line."""
     title: String!
   ): Void @experimental(reason: "Session APIs are likely to change.")
+
+  """
+  Share the calling client's host with other clients of this engine.
+
+  The engine returns the provider's host ID. The provider controls which
+  resources each guest can use. The guest selects which requests to send to this
+  provider. The guest keeps its own user configuration and terminal. Only the
+  main client can share once per session. The share ends with the session.
+  """
+  shareHost(
+    """
+    Lend only these parts of the host: "files", "secrets", "network", "git",
+    "docker", or the name of a secret provider ("op", "vault"). A guest uses its
+    own host for the other parts. In every share, a guest keeps its own
+    terminal, prompts and standard streams.
+    """
+    only: [String!]
+  ): String! @experimental(reason: "Host sharing APIs are likely to change.")
+
+  """
+  List the guest sessions of the calling client's shared host.
+
+  The client that shares its host sees every guest session. A guest sees the
+  other sessions that its own host started on the shared host, so that it can
+  attach to them.
+  """
+  guestSessions: [GuestSession!]! @experimental(reason: "Host sharing APIs are likely to change.") @reevaluate
 
   """Creates an empty directory."""
   directory: Directory!

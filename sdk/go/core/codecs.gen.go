@@ -433,6 +433,15 @@ func (r *GitRepository) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
+func (r *GuestSession) UnmarshalJSON(data []byte) error {
+	var id string
+	if err := json.Unmarshal(data, &id); err != nil {
+		return err
+	}
+	*r = GuestSession{query: selectNode(initRoot().QueryBuilder(), id, "GuestSession")}
+	return nil
+}
+
 func (r *HTTPState) UnmarshalJSON(data []byte) error {
 	var id string
 	if err := json.Unmarshal(data, &id); err != nil {

@@ -3760,6 +3760,13 @@ export type ClientServeModuleOpts = {
   refPin?: string
 }
 
+export type ClientShareHostOpts = {
+  /**
+   * Lend only these parts of the host: "files", "secrets", "network", "git", "docker", or the name of a secret provider ("op", "vault"). A guest uses its own host for the other parts. In every share, a guest keeps its own terminal, prompts and standard streams.
+   */
+  only?: string[]
+}
+
 export type ClientSSHFSVolumeOpts = {
   /**
    * known_hosts material used to verify the remote host key. Required unless insecureSkipHostKeyCheck is true.
@@ -14401,6 +14408,190 @@ export class GitRepository extends BaseClient {
 }
 
 /**
+ * A session that runs on a shared host.
+ */
+export class GuestSession extends BaseClient {
+  private readonly _id?: ID | undefined = undefined
+  private readonly _attached?: boolean | undefined = undefined
+  private readonly _clientId?: string | undefined = undefined
+  private readonly _command?: string | undefined = undefined
+  private readonly _hostname?: string | undefined = undefined
+  private readonly _running?: boolean | undefined = undefined
+  private readonly _sessionId?: string | undefined = undefined
+  private readonly _startedAt?: string | undefined = undefined
+
+  /**
+   * Constructor is used for internal usage only, do not create object from it.
+   */
+   constructor(
+    ctx?: Context,
+     _id?: ID,
+     _attached?: boolean,
+     _clientId?: string,
+     _command?: string,
+     _hostname?: string,
+     _running?: boolean,
+     _sessionId?: string,
+     _startedAt?: string,
+   ) {
+     super(ctx)
+
+     this._id = _id
+     this._attached = _attached
+     this._clientId = _clientId
+     this._command = _command
+     this._hostname = _hostname
+     this._running = _running
+     this._sessionId = _sessionId
+     this._startedAt = _startedAt
+   }
+
+  /**
+   * A unique identifier for this GuestSession.
+   */
+  id = async (): Promise<ID> => {
+    if (this._id) {
+      return this._id
+    }
+
+    const ctx = this._ctx.select(
+      "id",
+    )
+
+    const response: Awaited<ID> = await ctx.execute()
+
+    
+    return response
+  }
+
+  /**
+   * A client is connected to the session.
+   */
+  attached = async (): Promise<boolean> => {
+    if (this._attached) {
+      return this._attached
+    }
+
+    const ctx = this._ctx.select(
+      "attached",
+    )
+
+    const response: Awaited<boolean> = await ctx.execute()
+
+    
+    return response
+  }
+
+  /**
+   * The ID of the session's main client.
+   */
+  clientId = async (): Promise<string> => {
+    if (this._clientId) {
+      return this._clientId
+    }
+
+    const ctx = this._ctx.select(
+      "clientId",
+    )
+
+    const response: Awaited<string> = await ctx.execute()
+
+    
+    return response
+  }
+
+  /**
+   * The command line that started the session.
+   */
+  command = async (): Promise<string> => {
+    if (this._command) {
+      return this._command
+    }
+
+    const ctx = this._ctx.select(
+      "command",
+    )
+
+    const response: Awaited<string> = await ctx.execute()
+
+    
+    return response
+  }
+
+  /**
+   * The hostname of the client that started the session.
+   */
+  hostname = async (): Promise<string> => {
+    if (this._hostname) {
+      return this._hostname
+    }
+
+    const ctx = this._ctx.select(
+      "hostname",
+    )
+
+    const response: Awaited<string> = await ctx.execute()
+
+    
+    return response
+  }
+
+  /**
+   * The session has requests in flight.
+   */
+  running = async (): Promise<boolean> => {
+    if (this._running) {
+      return this._running
+    }
+
+    const ctx = this._ctx.select(
+      "running",
+    )
+
+    const response: Awaited<boolean> = await ctx.execute()
+
+    
+    return response
+  }
+
+  /**
+   * The ID of the session.
+   */
+  sessionId = async (): Promise<string> => {
+    if (this._sessionId) {
+      return this._sessionId
+    }
+
+    const ctx = this._ctx.select(
+      "sessionId",
+    )
+
+    const response: Awaited<string> = await ctx.execute()
+
+    
+    return response
+  }
+
+  /**
+   * When the session started, in RFC3339 format.
+   */
+  startedAt = async (): Promise<string> => {
+    if (this._startedAt) {
+      return this._startedAt
+    }
+
+    const ctx = this._ctx.select(
+      "startedAt",
+    )
+
+    const response: Awaited<string> = await ctx.execute()
+
+    
+    return response
+  }
+}
+
+/**
  * An internal persistent HTTP state.
  */
 export class HTTPState extends BaseClient {
@@ -19214,6 +19405,7 @@ export class Client extends BaseClient {
   private readonly _defaultPlatform?: Platform | undefined = undefined
   private readonly _serveModule?: Void | undefined = undefined
   private readonly _setSessionTitle?: Void | undefined = undefined
+  private readonly _shareHost?: string | undefined = undefined
   private readonly _version?: string | undefined = undefined
 
   /**
@@ -19226,6 +19418,7 @@ export class Client extends BaseClient {
      _defaultPlatform?: Platform,
      _serveModule?: Void,
      _setSessionTitle?: Void,
+     _shareHost?: string,
      _version?: string,
    ) {
      super(ctx)
@@ -19235,6 +19428,7 @@ export class Client extends BaseClient {
      this._defaultPlatform = _defaultPlatform
      this._serveModule = _serveModule
      this._setSessionTitle = _setSessionTitle
+     this._shareHost = _shareHost
      this._version = _version
    }
 
@@ -19594,6 +19788,27 @@ export class Client extends BaseClient {
   }
 
   /**
+   * List the guest sessions of the calling client's shared host.
+   * 
+   * The client that shares its host sees every guest session. A guest sees the other sessions that its own host started on the shared host, so that it can attach to them.
+   * @experimental
+   */
+  guestSessions = async (): Promise<GuestSession[]> => {
+    type guestSessions = {
+      id: ID
+    }
+
+    const ctx = this._ctx.select(
+      "guestSessions",
+    ).select("id")
+
+    const response: Awaited<guestSessions[]> = await ctx.execute()
+
+    
+    return response.map((r) => new GuestSession(ctx.copy().selectNode(r.id, "GuestSession")))
+  }
+
+  /**
    * Queries the host environment.
    */
   host = (): Host => {
@@ -19812,6 +20027,26 @@ export class Client extends BaseClient {
     await ctx.execute()
 
     
+  }
+
+  /**
+   * Share the calling client's host with other clients of this engine.
+   * 
+   * The engine returns the provider's host ID. The provider controls which resources each guest can use. The guest selects which requests to send to this provider. The guest keeps its own user configuration and terminal. Only the main client can share once per session. The share ends with the session.
+   * @param opts.only Lend only these parts of the host: "files", "secrets", "network", "git", "docker", or the name of a secret provider ("op", "vault"). A guest uses its own host for the other parts. In every share, a guest keeps its own terminal, prompts and standard streams.
+   * @experimental
+   */
+  shareHost = async (
+    opts?: ClientShareHostOpts): Promise<string> => {
+    const ctx = this._ctx.select(
+      "shareHost",
+      { ...opts},
+    )
+
+    const response: Awaited<string> = await ctx.execute()
+
+    
+    return response
   }
 
   /**

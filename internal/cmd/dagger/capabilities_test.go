@@ -258,6 +258,8 @@ func TestMayCallEngineCommands(t *testing.T) {
 		"dagger core",
 		"dagger functions",
 		"dagger generate",
+		"dagger host attach",
+		"dagger host share",
 		"dagger init",
 		"dagger install",
 		"dagger listen",
@@ -357,15 +359,15 @@ func TestMaySelectWorkspaceCommands(t *testing.T) {
 		"dagger workspace activity",
 		"dagger workspace remote",
 	)
-	// 'dagger trace' reads the engine's store without selecting a workspace.
+	// Trace and host commands operate on engine state without a workspace.
 	expected = slices.DeleteFunc(expected, func(name string) bool {
-		return name == "dagger trace"
+		return name == "dagger trace" || name == "dagger host share" || name == "dagger host attach"
 	})
 	require.ElementsMatch(t, expected, commandsDeclaringCapability(rootCmd, maySelectWorkspace))
 
 	var visit func(*cobra.Command)
 	visit = func(cmd *cobra.Command) {
-		if commandHasCapability(cmd, mayCallEngine) && cmd != traceCmd {
+		if commandHasCapability(cmd, mayCallEngine) && cmd != traceCmd && cmd != hostShareCmd && cmd != hostAttachCmd {
 			require.True(t, commandHasCapability(cmd, maySelectWorkspace), cmd.CommandPath())
 		}
 		for _, child := range cmd.Commands() {
@@ -674,6 +676,8 @@ func TestMayRenderPipelineCommands(t *testing.T) {
 		"dagger check",
 		"dagger core",
 		"dagger generate",
+		"dagger host attach",
+		"dagger host share",
 		"dagger init",
 		"dagger listen",
 		"dagger mcp",

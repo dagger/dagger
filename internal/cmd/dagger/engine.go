@@ -704,6 +704,9 @@ func applyWorkspaceClientParams(params *client.Params) error {
 		// user-level workspace overrides.
 		params.UserConfigPath = llmconfig.ConfigFile
 	}
+	if err := applyHostClientParams(params); err != nil {
+		return err
+	}
 	if params.LLMConfig == nil {
 		// Assembled from the process's cwd, which --workdir has already
 		// changed, so ./.env is read from where the command runs.

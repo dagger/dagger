@@ -185,6 +185,7 @@ func init() {
 	apiCmd.GroupID = "toolbox"
 	cloudCmd.GroupID = "toolbox"
 	workspaceCmd.GroupID = "toolbox"
+	hostCmd.GroupID = "toolbox"
 	listCmd.GroupID = "toolbox"
 	listCmd.SetHelpFunc(listHelp)
 
@@ -206,6 +207,7 @@ func init() {
 		agentCmd,
 		generateCmd,
 		workspaceCmd,
+		hostCmd,
 		doctorAliasCmd,
 		lockCmd,
 		listCmd,

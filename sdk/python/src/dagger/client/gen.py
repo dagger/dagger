@@ -11762,6 +11762,182 @@ class GitRepository(Type):
 
 
 @typecheck
+class GuestSession(Type):
+    """A session that runs on a shared host."""
+
+    async def attached(self) -> bool:
+        """A client is connected to the session.
+
+        Returns
+        -------
+        bool
+            The `Boolean` scalar type represents `true` or `false`.
+
+        Raises
+        ------
+        ExecuteTimeoutError
+            If the time to execute the query exceeds the configured timeout.
+        QueryError
+            If the API returns an error.
+        """
+        _args: list[Arg] = []
+        _ctx = self._select("attached", _args)
+        return await _ctx.execute(bool)
+
+    async def client_id(self) -> str:
+        """The ID of the session's main client.
+
+        Returns
+        -------
+        str
+            The `String` scalar type represents textual data, represented as
+            UTF-8 character sequences. The String type is most often used by
+            GraphQL to represent free-form human-readable text.
+
+        Raises
+        ------
+        ExecuteTimeoutError
+            If the time to execute the query exceeds the configured timeout.
+        QueryError
+            If the API returns an error.
+        """
+        _args: list[Arg] = []
+        _ctx = self._select("clientId", _args)
+        return await _ctx.execute(str)
+
+    async def command(self) -> str:
+        """The command line that started the session.
+
+        Returns
+        -------
+        str
+            The `String` scalar type represents textual data, represented as
+            UTF-8 character sequences. The String type is most often used by
+            GraphQL to represent free-form human-readable text.
+
+        Raises
+        ------
+        ExecuteTimeoutError
+            If the time to execute the query exceeds the configured timeout.
+        QueryError
+            If the API returns an error.
+        """
+        _args: list[Arg] = []
+        _ctx = self._select("command", _args)
+        return await _ctx.execute(str)
+
+    async def hostname(self) -> str:
+        """The hostname of the client that started the session.
+
+        Returns
+        -------
+        str
+            The `String` scalar type represents textual data, represented as
+            UTF-8 character sequences. The String type is most often used by
+            GraphQL to represent free-form human-readable text.
+
+        Raises
+        ------
+        ExecuteTimeoutError
+            If the time to execute the query exceeds the configured timeout.
+        QueryError
+            If the API returns an error.
+        """
+        _args: list[Arg] = []
+        _ctx = self._select("hostname", _args)
+        return await _ctx.execute(str)
+
+    async def id(self) -> str:
+        """A unique identifier for this GuestSession.
+
+        Note
+        ----
+        This is lazily evaluated, no operation is actually run.
+
+        Returns
+        -------
+        str
+            The `ID` scalar type represents a unique identifier, often used to
+            refetch an object or as key for a cache. The ID type appears in a
+            JSON response as a String; however, it is not intended to be
+            human-readable. When expected as an input type, any string (such
+            as `"4"`) or integer (such as `4`) input value will be accepted as
+            an ID.
+
+        Raises
+        ------
+        ExecuteTimeoutError
+            If the time to execute the query exceeds the configured timeout.
+        QueryError
+            If the API returns an error.
+        """
+        _args: list[Arg] = []
+        _ctx = self._select("id", _args)
+        return await _ctx.execute(str)
+
+    async def running(self) -> bool:
+        """The session has requests in flight.
+
+        Returns
+        -------
+        bool
+            The `Boolean` scalar type represents `true` or `false`.
+
+        Raises
+        ------
+        ExecuteTimeoutError
+            If the time to execute the query exceeds the configured timeout.
+        QueryError
+            If the API returns an error.
+        """
+        _args: list[Arg] = []
+        _ctx = self._select("running", _args)
+        return await _ctx.execute(bool)
+
+    async def session_id(self) -> str:
+        """The ID of the session.
+
+        Returns
+        -------
+        str
+            The `String` scalar type represents textual data, represented as
+            UTF-8 character sequences. The String type is most often used by
+            GraphQL to represent free-form human-readable text.
+
+        Raises
+        ------
+        ExecuteTimeoutError
+            If the time to execute the query exceeds the configured timeout.
+        QueryError
+            If the API returns an error.
+        """
+        _args: list[Arg] = []
+        _ctx = self._select("sessionId", _args)
+        return await _ctx.execute(str)
+
+    async def started_at(self) -> str:
+        """When the session started, in RFC3339 format.
+
+        Returns
+        -------
+        str
+            The `String` scalar type represents textual data, represented as
+            UTF-8 character sequences. The String type is most often used by
+            GraphQL to represent free-form human-readable text.
+
+        Raises
+        ------
+        ExecuteTimeoutError
+            If the time to execute the query exceeds the configured timeout.
+        QueryError
+            If the API returns an error.
+        """
+        _args: list[Arg] = []
+        _ctx = self._select("startedAt", _args)
+        return await _ctx.execute(str)
+
+
+@typecheck
 class HTTPState(Type):
     """An internal persistent HTTP state."""
 
@@ -16988,6 +17164,20 @@ class Query(Root):
         _ctx = self._select("git", _args)
         return GitRepository(_ctx)
 
+    async def guest_sessions(self) -> list[GuestSession]:
+        """List the guest sessions of the calling client's shared host.
+
+        The client that shares its host sees every guest session. A guest sees
+        the other sessions that its own host started on the shared host, so
+        that it can attach to them.
+
+        .. caution::
+            Experimental: Host sharing APIs are likely to change.
+        """
+        _args: list[Arg] = []
+        _ctx = self._select("guestSessions", _args)
+        return await _ctx.execute_object_list(GuestSession)
+
     def host(self) -> Host:
         """Queries the host environment."""
         _args: list[Arg] = []
@@ -17330,6 +17520,46 @@ class Query(Root):
         ]
         _ctx = self._select("setSessionTitle", _args)
         await _ctx.execute()
+
+    async def share_host(self, *, only: list[str] | None = None) -> str:
+        """Share the calling client's host with other clients of this engine.
+
+        The engine returns the provider's host ID. The provider controls
+        which resources each guest can use. The guest selects which requests
+        to send to this provider. The guest keeps its own user configuration
+        and terminal. Only the main client can share once per session. The
+        share ends with the session.
+
+        .. caution::
+            Experimental: Host sharing APIs are likely to change.
+
+        Parameters
+        ----------
+        only:
+            Lend only these parts of the host: "files", "secrets", "network",
+            "git", "docker", or the name of a secret provider ("op", "vault").
+            A guest uses its own host for the other parts. In every share, a
+            guest keeps its own terminal, prompts and standard streams.
+
+        Returns
+        -------
+        str
+            The `String` scalar type represents textual data, represented as
+            UTF-8 character sequences. The String type is most often used by
+            GraphQL to represent free-form human-readable text.
+
+        Raises
+        ------
+        ExecuteTimeoutError
+            If the time to execute the query exceeds the configured timeout.
+        QueryError
+            If the API returns an error.
+        """
+        _args = [
+            Arg("only", only, None),
+        ]
+        _ctx = self._select("shareHost", _args)
+        return await _ctx.execute(str)
 
     def source_map(
         self,
@@ -21743,6 +21973,7 @@ __all__ = [
     "GitRef",
     "GitRemote",
     "GitRepository",
+    "GuestSession",
     "HTTPState",
     "HealthcheckConfig",
     "Host",

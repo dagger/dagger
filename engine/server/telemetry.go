@@ -886,8 +886,19 @@ func fetchLogRows(ctx context.Context, db *clientdb.DB, since int64, limit int, 
 	return logs[len(logs)-1].ID, keptRows(logs, keep), len(logs), nil
 }
 
+// observed reports whether a telemetry subscription asks for every row of the
+// client's store, the ones ingested from the client itself included. A client
+// streams its own telemetry without them: it has them already. An observer
+// (engineclient.Client.ObserveClient) is another process, and has none.
+func observed(r *http.Request) bool {
+	return r.URL.Query().Has(enginetel.LiveObserverParam)
+}
+
 func (ps *PubSub) TracesSubscribeHandler(w http.ResponseWriter, r *http.Request, record *clientRecord) error {
 	keep := streamedSpanRow(record.clientID)
+	if observed(r) {
+		keep = nil
+	}
 	return ps.streamHandler(w, r, record, func(ctx context.Context, db *clientdb.DB, since int64, limit int) (int64, streamEncoder, int, error) {
 		return fetchTraceStreamBatchFiltered(ctx, db, since, limit, keep)
 	})
@@ -917,6 +928,9 @@ func fetchTraceStreamBatchFiltered(ctx context.Context, db *clientdb.DB, since i
 
 func (ps *PubSub) LogsSubscribeHandler(w http.ResponseWriter, r *http.Request, record *clientRecord) error {
 	keep := streamedLogRow(record.clientID)
+	if observed(r) {
+		keep = nil
+	}
 	if r.URL.Query().Get(enginetel.LiveDisplayParam) == enginetel.LiveDisplayPresence {
 		return ps.serveLiveStream(w, r, record, presenceLogFetcher(keep), enginetel.MaxLivePayloadSize, liveStreamOptions{indexed: true})
 	}
