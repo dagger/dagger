@@ -650,8 +650,9 @@ func (c *Cache) claimReadTarget(ctx context.Context, oc *ongoingCall, sessionID 
 // that a resolver returns from the cache, and the hook has said it holds
 // nothing of the commit it was made at. A scalar and a list of scalars are
 // copied, as values of the call's own, so that the call does not keep the
-// other commit's inputs alive. A null is no value at all, as a resolver that
-// returned none returns it.
+// other commit's inputs alive: the copy is the value the call's own resolver
+// would have returned (copyReadServedValue). A null is no value at all, as a
+// resolver that returned none returns it.
 func (c *Cache) readServedValue(ctx context.Context, target *sharedResult, loaded AnyResult) (AnyResult, bool, error) {
 	if target.isObject {
 		return loaded, false, nil
@@ -660,14 +661,49 @@ func (c *Cache) readServedValue(ctx context.Context, target *sharedResult, loade
 	if !ok || deref == nil || deref.Unwrap() == nil {
 		return nil, true, nil
 	}
-	if _, err := readAnswerLiteral(ctx, deref.Unwrap()); err != nil {
+	val := deref.Unwrap()
+	if _, err := readAnswerLiteral(ctx, val); err != nil {
 		// not a value the cache can compare, so one made of results
 		return loaded, false, nil //nolint:nilerr // such a value is the target itself, which the caller gives
 	}
-	copied, err := NewResultForCall(loaded.Unwrap(), CurrentCall(ctx))
+	copied, err := copyReadServedValue(val, CurrentCall(ctx))
 	if err != nil {
 		return nil, false, err
 	}
 	copied.hitCache = true
 	return copied, true, nil
+}
+
+// copyReadServedValue is a result of call for a scalar, or a list of scalars,
+// that another call returned, made as the resolver of call would have made it.
+// val is the value without the nullable view a decoded row presents it
+// through, which a resolver's result never has: the view hides a list from the
+// cache, which then attaches nothing of it, and a record of the list names its
+// items all the same. A list is made again, one result of its own for each
+// item (a nested list the same), framed as the items of call and not of the
+// call that returned val: publishing the list attaches them as rows of its
+// own, so that the list depends on its items and on nothing of the other call.
+// A copy that shared the list's results would hold the other call's rows, and
+// attaching them would write to the list of the row they came from. A missing
+// item stays missing.
+func copyReadServedValue(val Typed, call *ResultCall) (Result[Typed], error) {
+	if call == nil {
+		return Result[Typed]{}, errors.New("a copy of a served value needs the frame of its call")
+	}
+	list, ok := val.(DynamicResultArrayOutput)
+	if !ok {
+		return NewResultForCall(val, call)
+	}
+	items := make([]AnyResult, len(list.Values))
+	for i, item := range list.Values {
+		if item == nil || item.Unwrap() == nil {
+			continue
+		}
+		own, err := copyReadServedValue(item.Unwrap(), persistedListItemCall(call, i+1))
+		if err != nil {
+			return Result[Typed]{}, fmt.Errorf("item %d: %w", i+1, err)
+		}
+		items[i] = own
+	}
+	return NewResultForCall[Typed](DynamicResultArrayOutput{Elem: list.Elem, Values: items}, call)
 }
