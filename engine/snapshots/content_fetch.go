@@ -17,7 +17,7 @@ const (
 	// chainAheadWindow is how many downloads a chain import holds ahead of
 	// the layers importing. A download is one read of the blob store in
 	// flight: a blob's own, or its pack's, which brings the chain's members
-	// of the pack, whole or one span after another (packPlan), so the
+	// of the pack, whole or one span after another (packRound), so the
 	// chain's layers whose blobs one pack holds are one download. A
 	// chain with no more downloads to make than that pays about one round
 	// of request latency instead of one per layer, and one long chain can't
@@ -289,16 +289,11 @@ func (cm *snapshotManager) aheadSlots() *semaphore.Weighted {
 // downloadChainContent copies desc's blob from provider into the content
 // store, under ctx's lease. It reports whether it read the provider: a blob
 // another writer stored meanwhile needs no read. A blob stored in a pack
-// comes from a read of the whole pack.
+// comes from a read of its pack, shared with the other imports that need it.
 func (cm *snapshotManager) downloadChainContent(ctx context.Context, desc ocispecs.Descriptor, provider content.Provider, owner *ExportChain) (_ bool, rerr error) {
 	if packs, ok := provider.(PackProvider); ok {
 		if id, ok := packs.PackOf(desc.Digest); ok {
-			if ranges, ok := provider.(PackRangeProvider); ok && owner != nil && owner.packs != nil {
-				if done, err := cm.downloadPackedRange(ctx, desc, ranges, id, owner); done || err != nil {
-					return true, err
-				}
-			}
-			return true, cm.downloadPackedContent(ctx, desc, packs, id)
+			return true, cm.downloadPackedContent(ctx, desc, packs, id, owner)
 		}
 	}
 	ref := "snapshot-import-" + rand.Text()

@@ -16,20 +16,43 @@ func DownloadChainContent(ctx context.Context, m SnapshotManager, desc ocispecs.
 	return err
 }
 
-// PackWaiters returns how many imports hold m's read of the pack id in
-// progress, or 0 when none runs.
+// PackWaiters returns how many imports wait on m's reads of the pack id, in
+// the round that reads it and the one after, or 0 when none runs.
 func PackWaiters(m SnapshotManager, id digest.Digest) int {
 	ps := &m.(*snapshotManager).packs
 	ps.mu.Lock()
 	defer ps.mu.Unlock()
-	if f := ps.inflight[id]; f != nil {
-		return f.refs
+	q := ps.queues[id]
+	if q == nil {
+		return 0
 	}
-	return 0
+	n := 0
+	if q.running != nil {
+		n += q.running.refs
+	}
+	if q.filling != nil {
+		n += q.filling.refs
+	}
+	return n
 }
 
+// PackRoundReadsWhole reports whether m's round that reads the pack id has
+// begun to read it whole, which it does once it has claimed its imports, even
+// if it waits for a slot to open the pack.
+func PackRoundReadsWhole(m SnapshotManager, id digest.Digest) bool {
+	ps := &m.(*snapshotManager).packs
+	ps.mu.Lock()
+	defer ps.mu.Unlock()
+	q := ps.queues[id]
+	return q != nil && q.running != nil && q.running.whole
+}
+
+// ErrFetchAbandoned is the cause of a download or a pack's read that no import
+// waits for anymore.
+var ErrFetchAbandoned = errFetchAbandoned
+
 // PackLeaseTTL is how long a pack read's lease lasts, and PackReads how
-// many packs are read at once.
+// many packs are read whole at once.
 const (
 	PackLeaseTTL = packLeaseTTL
 	PackReads    = packReads

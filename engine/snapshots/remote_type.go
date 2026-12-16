@@ -44,9 +44,9 @@ type ExportChain struct {
 	// Stats are what exporting the chain took.
 	Stats ExportStats
 	pin   *resourcePin
-	// packs is how its import reads the packs that hold its blobs, set
-	// when ImportChain starts.
-	packs *chainPacks
+	// packNeeds is the blobs of each pack that its import needs, set when
+	// ImportChain starts.
+	packNeeds *chainPackNeeds
 }
 
 // ExportStats sum what exporting chains took, over their layers.
