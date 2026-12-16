@@ -475,11 +475,6 @@ type recordedReadStep struct {
 	// the digest of the class a frontier step must return.
 	result sharedResultID
 	answer string
-	// class is the digest of the class of the result of a handle that is keyed
-	// to its session. Each call of such a field makes a result of its own, so a
-	// function that calls it again gets another result of one class, which has
-	// the place of the first.
-	class string
 }
 
 // ReadCollector collects what the calls a module function makes directly
@@ -1134,20 +1129,28 @@ func (c *Cache) readRefDigest(ref *ResultCallRef) (digest.Digest, error) {
 
 var errReadAnswerHoldsResult = errors.New("the value holds a result")
 
-// readClassesAgree is whether two digests are of one class of the graph.
-func (c *Cache) readClassesAgree(a, b string) bool {
-	if a == "" || b == "" {
+// readResultsAgree is whether two entries are of one class of the graph: one
+// of the classes each is the output of is the same class, which the cache holds
+// as interchangeable. Two calls of one step that ran together each made an entry
+// of their own, which the graph has joined by the time the second returned.
+func (c *Cache) readResultsAgree(a, b sharedResultID) bool {
+	if a == 0 || b == 0 {
 		return false
 	}
 	read := c.readGraphAs(workOther)
 	defer read.Unlock()
-	ca, okA := c.egraphDigestToClass[a]
-	cb, okB := c.egraphDigestToClass[b]
-	if !okA || !okB {
-		return false
+	for id := range c.resultOutputEqClasses.All(a) {
+		root := c.eqClassRootLocked(id)
+		if root == 0 {
+			continue
+		}
+		for other := range c.resultOutputEqClasses.All(b) {
+			if c.eqClassRootLocked(other) == root {
+				return true
+			}
+		}
 	}
-	root := c.eqClassRootLocked(ca)
-	return root != 0 && root == c.eqClassRootLocked(cb)
+	return false
 }
 
 // readNullAnswer is the answer of a call that returns no value.
@@ -1487,13 +1490,6 @@ func (c *Cache) recordRead(ctx context.Context, rc *ReadCollector, req *CallRequ
 	if hasEntry {
 		result = shared.id
 	}
-	var class string
-	if handle && hasEntry && sessionBound {
-		if class, err = c.readAnswer(ctx, res); err != nil {
-			rc.pin(ReadUnrecordedUnkeepableClass, fmt.Sprintf("the class of a handle cannot be kept: %v", err), readCallName(req))
-			return
-		}
-	}
 
 	rc.mu.Lock()
 	defer rc.mu.Unlock()
@@ -1502,38 +1498,79 @@ func (c *Cache) recordRead(ctx context.Context, rc *ReadCollector, req *CallRequ
 	}
 	if at, seen := rc.keys[stepKey]; seen {
 		prev := rc.steps[at]
-		// A handle made twice in a session is the same when the two are named by
-		// digests of one class: each is a result of its own, with a recipe digest
-		// of its own, and the results that have one content digest are one class.
-		// The classes are compared in the graph, which is not done under the
-		// collector's lock. A step is only added to the collector, and a key is
-		// written once, so the step is the same when the lock is taken again.
-		classesAgree := class != "" && class == prev.class
-		if !classesAgree && class != "" && prev.class != "" && prev.result != result &&
-			prev.step.Frontier == step.Frontier && prev.answer == answer {
+		differs := func() {
+			rc.pinLocked(ReadUnrecordedReadDiffersWhenRepeated, "a read returned differently when made twice", readCallName(req))
+		}
+		switch {
+		case prev.step.Frontier != step.Frontier:
+			differs()
+			return
+		case prev.result == result:
+			if prev.answer != answer {
+				differs()
+			}
+			return
+		}
+		// The call was made twice and returned two entries: calls made together,
+		// each with a recipe of its own, as a read through two handles of one
+		// class is, run twice on a cold cache, and the cache keeps an entry for
+		// each. The step is the same when the entries are of one class, which
+		// the cache holds as interchangeable. A frontier read agrees when its
+		// answers are equal, and a read that returned an object, or a call that
+		// derives or hands one through, agrees when the entries of the two are
+		// one class in the graph: the answer of an object is the recipe digest
+		// of its entry, and two entries of a class have two. A value that was
+		// read differently is two reads, whatever the graph says of the entries
+		// (two calls with one step key take results of one class, so their
+		// entries are of one whatever they returned), and so is an effect whose
+		// answers differ. The graph is read without the collector's lock; a step
+		// is only added to the collector, and a key is written once, so the step
+		// is the same when the lock is taken again.
+		agree := step.Frontier && prev.answer == answer
+		if !agree && !effect && prev.result != 0 && result != 0 && (!step.Frontier || shared.isObject) {
 			rc.mu.Unlock()
-			classesAgree = c.readClassesAgree(prev.class, class)
+			agree = c.readResultsAgree(prev.result, result)
 			rc.mu.Lock()
 			if rc.closed || rc.pinned != "" {
 				return
 			}
 		}
+		if !agree {
+			differs()
+			return
+		}
+		if result == 0 {
+			return
+		}
+		// The result takes the place of the step, as the first took it: a call
+		// that takes either takes it from the step.
+		here := ReadStepRef{Kind: ReadRefStep, Index: uint16(at)}
+		place, taken := rc.refs[result]
+		_, output := rc.outputs[result]
 		switch {
-		case prev.step.Frontier != step.Frontier || prev.answer != answer:
-			rc.pinLocked(ReadUnrecordedReadDiffersWhenRepeated, "a read returned differently when made twice", readCallName(req))
-		case prev.result == result:
-		case classesAgree:
-			// The handle again, made in the same session as another result of
-			// its class: a call that takes either takes it from the step.
-			_, taken := rc.refs[result]
-			_, output := rc.outputs[result]
+		case handle:
+			if taken && place == here {
+				// The cache returned an entry of the step again: the same call made
+				// again hits by its own recipe, and a call through another handle of
+				// the class hits by the lowest entry of the class, which need not be
+				// the one that was recorded first. It has the step's place already.
+				return
+			}
 			if taken || output {
 				rc.pinLocked(ReadUnrecordedTwoReadsOneResult, "two reads returned one result", readCallName(req))
 				return
 			}
-			rc.refs[result] = ReadStepRef{Kind: ReadRefStep, Index: uint16(at)}
+			rc.refs[result] = here
+		case taken:
+			rc.pinLocked(ReadUnrecordedTwoReadsOneResult, "two reads returned one result", readCallName(req))
 		default:
-			rc.pinLocked(ReadUnrecordedReadDiffersWhenRepeated, "a read returned differently when made twice", readCallName(req))
+			if _, input := rc.inputs[result]; derives && (output || input) {
+				// the plan has a place for it already
+				return
+			}
+			if !output {
+				rc.outputs[result] = uint16(at)
+			}
 		}
 		return
 	}
@@ -1566,7 +1603,7 @@ func (c *Cache) recordRead(ctx context.Context, rc *ReadCollector, req *CallRequ
 	}
 	at := len(rc.steps)
 	rc.keys[stepKey] = at
-	rc.steps = append(rc.steps, recordedReadStep{step: step, base: base, module: module, effect: effect, result: result, answer: answer, class: class})
+	rc.steps = append(rc.steps, recordedReadStep{step: step, base: base, module: module, effect: effect, result: result, answer: answer})
 	switch {
 	case result == 0:
 	case handle:
