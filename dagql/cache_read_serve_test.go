@@ -52,6 +52,9 @@ type serveWorld struct {
 	// commit it is called on, as the hook of a field that gives a call an
 	// argument from the commit does.
 	planRead atomic.Bool
+	// leafStamp is whether manifestedObj notes, as its call is built, that it
+	// reads the commit from outside the call's inputs.
+	leafStamp atomic.Bool
 	// stepContext, when set, is shown the context the steps of a plan are made
 	// again under.
 	stepContext func(context.Context)
@@ -373,8 +376,36 @@ func newServeWorld(t *testing.T) *serveWorld {
 		return nil
 	})
 
+	// manifestedObj is manifested for an object, as a read of a Git workspace's
+	// directory or file is: the object's class is its content's, which the
+	// manifest digest joins.
+	manifestedObj := NodeFuncWithDynamicInputs("manifestedObj", func(ctx context.Context, self ObjectResult[*cacheTestObject], args pathed) (Result[*cacheTestObject], error) {
+		w.manifests.Add(1)
+		if _, replaying := ctx.Value(activeCommit{}).(int); replaying {
+			w.replayed.Add(1)
+		}
+		v := w.file(self.Self().Value, args.Path)
+		res, err := NewResultForCurrentCall(ctx, &cacheTestObject{Value: v})
+		if err != nil {
+			return Result[*cacheTestObject]{}, err
+		}
+		return res.WithContentDigest(ctx, digest.FromString(fmt.Sprintf("file:%s:%d", args.Path, v)))
+	}, func(ctx context.Context, self ObjectResult[*cacheTestObject], args pathed, req *CallRequest) error {
+		if w.leafStamp.Load() {
+			MarkAmbientRevision(ctx)
+		}
+		if v := w.file(self.Self().Value, args.Path); v >= 0 {
+			req.ExtraDigests = append(req.ExtraDigests, call.ExtraDigest{
+				Label:  call.ExtraDigestLabelManifest,
+				Digest: digest.FromString(fmt.Sprintf("file %s %d", args.Path, v)),
+			})
+		}
+		return nil
+	})
+
 	Fields[*cacheTestObject]{
 		manifested,
+		manifestedObj,
 		Func("read", func(_ context.Context, self *cacheTestObject, args pathed) (Int, error) {
 			w.reads.Add(1)
 			return NewInt(w.file(self.Value, args.Path)), nil
@@ -433,6 +464,61 @@ func newServeWorld(t *testing.T) *serveWorld {
 				return 0, err
 			}
 			return NewInt(run*1000 + a), nil
+		}, func(_ context.Context, _ ObjectResult[*cacheTestObject], _ tagged, req *CallRequest) error {
+			req.CacheEvidence = w.evidence
+			req.CacheReported = w.evidence != nil
+			return nil
+		})),
+		// a function that reads a file by the field that knows what it reads,
+		// and returns what it holds: the read is a leaf of its plan
+		module("fnLeaf", NodeFuncWithDynamicInputs("fnLeaf", func(ctx context.Context, self ObjectResult[*cacheTestObject], _ tagged) (Int, error) {
+			run := int(w.fns.Add(1))
+			leaf, err := self.Select(ctx, w.srv, Selector{Field: "manifestedObj", Args: []NamedInput{{Name: "path", Value: NewString("a")}}})
+			if err != nil {
+				return 0, err
+			}
+			return NewInt(run*1000 + leaf.Unwrap().(*cacheTestObject).Value), nil
+		}, func(_ context.Context, _ ObjectResult[*cacheTestObject], _ tagged, req *CallRequest) error {
+			req.CacheEvidence = w.evidence
+			req.CacheReported = w.evidence != nil
+			return nil
+		})),
+		// a function that reads a file the same way and then makes a value from
+		// the object that returned and calls a function with it: the read is
+		// taken by the step that derives the value
+		module("fnLeafTaken", NodeFuncWithDynamicInputs("fnLeafTaken", func(ctx context.Context, self ObjectResult[*cacheTestObject], args tagged) (Int, error) {
+			run := int(w.fns.Add(1))
+			leaf, err := self.Select(ctx, w.srv, Selector{Field: "manifestedObj", Args: []NamedInput{{Name: "path", Value: NewString("a")}}})
+			if err != nil {
+				return 0, err
+			}
+			tag := []NamedInput{{Name: "tag", Value: NewString(args.Tag)}}
+			derived, err := leaf.(AnyObjectResult).Select(ctx, w.srv, Selector{Field: "derive", Args: tag})
+			if err != nil {
+				return 0, err
+			}
+			res, err := derived.(AnyObjectResult).Select(ctx, w.srv, Selector{Field: "child2", Args: tag})
+			if err != nil {
+				return 0, err
+			}
+			return NewInt(run*1000000 + int(res.Unwrap().(Int))), nil
+		}, func(_ context.Context, _ ObjectResult[*cacheTestObject], _ tagged, req *CallRequest) error {
+			req.CacheEvidence = w.evidence
+			req.CacheReported = w.evidence != nil
+			return nil
+		})),
+		// a function that reads a file by that field, and returns the entry of
+		// another call: the directory it also reads
+		module("fnLeafForeign", NodeFuncWithDynamicInputs("fnLeafForeign", func(ctx context.Context, self ObjectResult[*cacheTestObject], _ tagged) (ObjectResult[*cacheTestObject], error) {
+			w.fns.Add(1)
+			if _, err := self.Select(ctx, w.srv, Selector{Field: "manifestedObj", Args: []NamedInput{{Name: "path", Value: NewString("a")}}}); err != nil {
+				return ObjectResult[*cacheTestObject]{}, err
+			}
+			res, err := self.Select(ctx, w.srv, Selector{Field: "dir", Args: []NamedInput{{Name: "path", Value: NewString("a")}}})
+			if err != nil {
+				return ObjectResult[*cacheTestObject]{}, err
+			}
+			return res.(ObjectResult[*cacheTestObject]), nil
 		}, func(_ context.Context, _ ObjectResult[*cacheTestObject], _ tagged, req *CallRequest) error {
 			req.CacheEvidence = w.evidence
 			req.CacheReported = w.evidence != nil
@@ -784,6 +870,21 @@ func (w *serveWorld) older(n int) AnyResult {
 	res, err := w.srv.Root().Select(w.ctx, w.srv, Selector{Field: "again", Args: []NamedInput{{Name: "n", Value: NewInt(n)}}})
 	require.NoError(w.t, err)
 	return res
+}
+
+// lose makes the cache hold no result of the read of the file a at the commit,
+// as an engine that was sent what the function read and not what its reads
+// returned holds none, and returns the entry that held it. What names the read,
+// its class and its digests, stays: the records that have the read as an answer
+// hold the class.
+func (w *serveWorld) lose(commit int) *sharedResult {
+	w.t.Helper()
+	res, err := w.commit(commit).Select(w.ctx, w.srv, Selector{Field: "manifestedObj", Args: []NamedInput{{Name: "path", Value: NewString("a")}}})
+	require.NoError(w.t, err)
+	require.True(w.t, res.HitCache(), "the read was made")
+	shared := res.cacheSharedResult()
+	mergeTestExpire(w.c, shared)
+	return shared
 }
 
 // call is the call of a function on a commit.

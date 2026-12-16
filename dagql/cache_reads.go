@@ -146,7 +146,17 @@ type ReadPlan struct {
 	// (ReadStepWorkspaceLock), which covers the reads of the lock that the
 	// steps made again at another commit make.
 	lock bool
+	// leaf is for each step whether it is a leaf: a call that is a frontier
+	// step, whose answer the plan compares, and that no later step takes. What
+	// the call returned has no other place in the plan, though a record's
+	// return may still name it (ReadReturn.Refs). A step that is not a leaf and
+	// has no result stops the plan where it is, before the steps between it and
+	// the step that takes it are made.
+	leaf []bool
 }
+
+// isLeaf is whether step i is a leaf of the plan (ReadPlan.leaf).
+func (p *ReadPlan) isLeaf(i int) bool { return i >= 0 && i < len(p.leaf) && p.leaf[i] }
 
 // NewReadPlan makes the plan of steps. refDigest gives the digest a literal
 // that refers to a result is made with, which the plan's digest must not take
@@ -180,6 +190,17 @@ func NewReadPlan(steps []ReadStep, refDigest func(*ResultCallRef) (digest.Digest
 		}
 	}
 	plan.Digest = digest.Digest(h.DigestAndClose())
+	plan.leaf = make([]bool, len(plan.Steps))
+	for i, step := range plan.Steps {
+		plan.leaf[i] = step.Kind == ReadStepCall && step.Frontier
+	}
+	for _, step := range plan.Steps {
+		for _, at := range readStepRefs(step) {
+			if int(at) < len(plan.leaf) {
+				plan.leaf[at] = false
+			}
+		}
+	}
 	return plan, nil
 }
 

@@ -828,6 +828,12 @@ const (
 	// costs them as one that answers.
 	CacheReadPlansCheckedAttr = "dagger.io/cache.read.plans_checked"
 	CacheReadStepsCheckedAttr = "dagger.io/cache.read.steps_checked"
+	// CacheReadStepsByManifestAttr (a decimal string, present when it is not
+	// zero) is how many of those steps a manifest digest answered alone: the
+	// cache held no result of the step, and the class of its digest was the
+	// answer the record had. A hit on a record whose steps all found a result
+	// does not have it.
+	CacheReadStepsByManifestAttr = "dagger.io/cache.read.steps_by_manifest"
 
 	// CacheReadUnrecordedAttr (executed calls of module functions that
 	// succeeded, absent when a record of what the function read was kept and

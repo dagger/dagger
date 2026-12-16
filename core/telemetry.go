@@ -539,6 +539,9 @@ func appendCacheEvidenceAttrs(ctx context.Context, attrs []attribute.KeyValue, e
 		attrs = append(attrs,
 			attribute.String(telemetryattrs.CacheReadPlansCheckedAttr, strconv.Itoa(ev.ReadPlansChecked)),
 			attribute.String(telemetryattrs.CacheReadStepsCheckedAttr, strconv.Itoa(ev.ReadStepsChecked)))
+		if ev.ReadStepsByManifest > 0 {
+			attrs = append(attrs, attribute.String(telemetryattrs.CacheReadStepsByManifestAttr, strconv.Itoa(ev.ReadStepsByManifest)))
+		}
 	}
 	if ev.Outcome == dagql.CacheOutcomeExecuted && ev.ReadUnrecorded != "" {
 		attrs = append(attrs, attribute.String(telemetryattrs.CacheReadUnrecordedAttr, ev.ReadUnrecorded))
