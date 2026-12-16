@@ -60,6 +60,44 @@ type ObservedRecord struct {
 	// work may then have learned anything of any observed directory, so work
 	// that reaches the record counts as having read all of every one it took.
 	ReadsUnknown bool `json:"readsUnknown,omitempty"`
+	// ReadsContext is set where the work that returned the result read what a
+	// module's context holds through a call it made itself (MarkReadsContext),
+	// as a contextual argument does, which neither the run's key nor the
+	// directories it observed hold. No lookup finds such a record, whatever its
+	// Key, so no later run takes it for its own, and work that is handed the
+	// result read the context too (CollectObservedReads).
+	ReadsContext bool `json:"readsContext,omitempty"`
+	// Made is set where the module call that made the result executed in this
+	// cache, and Executed names, each by its execution name
+	// (Cache.executionName), the module calls that executed here and were
+	// answered with it. A module call answered with a result that names it in
+	// neither has no evidence here of how it ran: it may have read what a
+	// module's context holds, as one that another cache ran, or that a cache
+	// taught as another way to get the result, may have (CollectObservedReads).
+	// A result that nothing but the calls' names says anything of (no reads, no
+	// flags) has no key either.
+	Made     bool            `json:"made,omitempty"`
+	Executed []digest.Digest `json:"executed,omitempty"`
+}
+
+// indexed reports whether a lookup by the record's key may find it. A record
+// with no key is not, and neither is one that says its run read what a module's
+// context holds, which no other run's directories can stand for.
+func (record *ObservedRecord) indexed() bool {
+	return record.Key != "" && !record.ReadsContext
+}
+
+// hasFacts reports whether record says anything of what a run read, apart from
+// which calls executed here.
+func (record *ObservedRecord) hasFacts() bool {
+	return record.Key != "" || len(record.Reads) > 0 || len(record.Also) > 0 ||
+		record.Run != "" || len(record.Of) > 0 || record.ReadsUnknown || record.ReadsContext
+}
+
+// executedBy reports whether record has evidence that the module call with the
+// execution name call executed in this cache and was answered with its result.
+func (record *ObservedRecord) executedBy(call digest.Digest) bool {
+	return record != nil && call != "" && slices.Contains(record.Executed, call)
 }
 
 // covers reports whether record holds what the call named call read.
@@ -159,6 +197,9 @@ type savedObservedRecord struct {
 	Run          digest.Digest        `json:"run,omitempty"`
 	Of           []digest.Digest      `json:"of,omitempty"`
 	ReadsUnknown bool                 `json:"readsUnknown,omitempty"`
+	ReadsContext bool                 `json:"readsContext,omitempty"`
+	Made         bool                 `json:"made,omitempty"`
+	Executed     []digest.Digest      `json:"executed,omitempty"`
 }
 
 // observedEntry is an entry's record. Immutable once the cache holds it
@@ -202,7 +243,7 @@ func newObservedEntry(record *ObservedRecord) (*observedEntry, error) {
 		}
 		return named, nil
 	}
-	saved := savedObservedRecord{Key: own.Key, Run: own.Run, Of: own.Of, ReadsUnknown: own.ReadsUnknown}
+	saved := savedObservedRecord{Key: own.Key, Run: own.Run, Of: own.Of, ReadsUnknown: own.ReadsUnknown, ReadsContext: own.ReadsContext, Made: own.Made, Executed: own.Executed}
 	var err error
 	if saved.Reads, err = name(own.Reads); err != nil {
 		return nil, err
@@ -222,7 +263,7 @@ func decodeObservedEntry(encoded []byte, lists map[digest.Digest]*observedList) 
 	if err := json.Unmarshal(encoded, &saved); err != nil {
 		return nil, err
 	}
-	record := &ObservedRecord{Key: saved.Key, Run: saved.Run, Of: saved.Of, ReadsUnknown: saved.ReadsUnknown}
+	record := &ObservedRecord{Key: saved.Key, Run: saved.Run, Of: saved.Of, ReadsUnknown: saved.ReadsUnknown, ReadsContext: saved.ReadsContext, Made: saved.Made, Executed: saved.Executed}
 	entry := &observedEntry{record: record, encoded: encoded}
 	read := func(named []savedObservedReads) ([]ObservedReads, error) {
 		var all []ObservedReads
@@ -474,15 +515,20 @@ type observedSink struct {
 	// unknown says that what the call's work read is not known
 	// (MarkReadsUnknown).
 	unknown bool
+	// readsContext says that the call's work read what a module's context
+	// holds (MarkResultReadsContext).
+	readsContext bool
 }
 
-func (s *observedSink) load() (record *ObservedRecord, also []ObservedReads, ran digest.Digest, unknown bool) {
+func (s *observedSink) load() (record *ObservedRecord, also []ObservedReads, ran digest.Digest, unknown, readsContext bool) {
 	if s == nil {
-		return nil, nil, "", false
+		return nil, nil, "", false, false
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.record, s.also, s.ran, s.unknown || s.record != nil && s.record.ReadsUnknown
+	return s.record, s.also, s.ran,
+		s.unknown || s.record != nil && s.record.ReadsUnknown,
+		s.readsContext || s.record != nil && s.record.ReadsContext
 }
 
 // noteObservedRun records, for the publication of its result, that call ran:
@@ -578,6 +624,19 @@ func MarkReadsUnknown(ctx context.Context) {
 	}
 }
 
+// MarkResultReadsContext says that the work of the call whose resolver runs
+// under ctx read what a module's context holds (ObservedRecord.ReadsContext),
+// as the collector of that work says when it was marked (MarkReadsContext) or
+// was handed a result whose record says it. It is kept with the call's result
+// once it succeeds. Outside a resolver, it does nothing.
+func MarkResultReadsContext(ctx context.Context) {
+	if sink, _ := ctx.Value(observedSinkKey{}).(*observedSink); sink != nil {
+		sink.mu.Lock()
+		defer sink.mu.Unlock()
+		sink.readsContext = true
+	}
+}
+
 // setObserved gives res the record of its own call's run, if any.
 func (c *Cache) setObserved(ctx context.Context, res *sharedResult, record *ObservedRecord) {
 	if res == nil || record == nil {
@@ -593,17 +652,21 @@ func (c *Cache) setObserved(ctx context.Context, res *sharedResult, record *Obse
 	}
 	c.lockGraphForCtx(ctx, workPublication)
 	defer c.egraphMu.Unlock()
-	c.setObservedLocked(res, &named, nil, nil, named.ReadsUnknown)
+	c.setObservedLocked(res, &named, nil, nil, named.ReadsUnknown, named.ReadsContext, nil, false)
 }
 
 // setObservedLocked gives res the record, or keeps the one it has when record
 // is nil, and adds also to it, with the calls of that were read by. Past
 // maxObservedCalls the record starts over from the new ones: a call it no
 // longer names counts as having read all it took. The reads marked ByID stay,
-// as does that reads are unknown, which unknown says.
+// as do that reads are unknown, which unknown says, and that the work read a
+// module's context, which readsContext says. executed are the module calls
+// that executed in this cache and were answered with res, by execution name, and made
+// says that the one that made res was among them; past maxObservedCalls the
+// names start over too, and a call no longer named has no evidence.
 // Requires egraphMu for writing.
-func (c *Cache) setObservedLocked(res *sharedResult, record *ObservedRecord, also []ObservedReads, of []digest.Digest, unknown bool) {
-	if (record == nil && len(also) == 0 && len(of) == 0 && !unknown) || c.resultsByID[res.id] != res {
+func (c *Cache) setObservedLocked(res *sharedResult, record *ObservedRecord, also []ObservedReads, of []digest.Digest, unknown, readsContext bool, executed []digest.Digest, made bool) {
+	if (record == nil && len(also) == 0 && len(of) == 0 && !unknown && !readsContext && len(executed) == 0 && !made) || c.resultsByID[res.id] != res {
 		return
 	}
 	var next, held ObservedRecord
@@ -624,6 +687,16 @@ func (c *Cache) setObservedLocked(res *sharedResult, record *ObservedRecord, als
 	}
 	next.Also, next.Of = mergeObservedReads(held.Also, also), all
 	next.ReadsUnknown = unknown || next.ReadsUnknown || held.ReadsUnknown
+	next.ReadsContext = readsContext || next.ReadsContext || held.ReadsContext
+	heldMade := held.Made
+	names := slices.Concat(held.Executed, executed)
+	slices.Sort(names)
+	if names = slices.Compact(names); len(names) > maxObservedCalls {
+		fresh := slices.Clone(executed)
+		slices.Sort(fresh)
+		names, heldMade = slices.Compact(fresh), false
+	}
+	next.Executed, next.Made = names, made || heldMade
 	entry, err := newObservedEntry(&next)
 	if err != nil {
 		return
@@ -648,7 +721,7 @@ func (c *Cache) holdObservedLocked(res *sharedResult, entry *observedEntry) {
 	// A walk for records goes through every result that has one.
 	c.cascadeObservedBelowLocked(res)
 	key := entry.record.Key
-	if key == "" {
+	if !entry.record.indexed() {
 		return
 	}
 	if c.observedByKey == nil {
@@ -699,7 +772,7 @@ func (c *Cache) dropObservedLocked(res *sharedResult) {
 		}
 	}
 	key := entry.record.Key
-	if key == "" {
+	if !entry.record.indexed() {
 		return
 	}
 	left := slices.DeleteFunc(c.observedByKey[key], func(other *sharedResult) bool { return other == res })
@@ -732,10 +805,10 @@ func (c *Cache) dropObservedRunLocked(res *sharedResult) {
 	if len(of) == 0 {
 		also = byIDReads(also)
 	}
-	if len(of) == 0 && len(also) == 0 && !entry.record.ReadsUnknown {
+	if len(of) == 0 && len(also) == 0 && !entry.record.ReadsUnknown && !entry.record.ReadsContext {
 		return
 	}
-	if left, err := newObservedEntry(&ObservedRecord{Also: also, Of: of, ReadsUnknown: entry.record.ReadsUnknown}); err == nil {
+	if left, err := newObservedEntry(&ObservedRecord{Also: also, Of: of, ReadsUnknown: entry.record.ReadsUnknown, ReadsContext: entry.record.ReadsContext}); err == nil {
 		c.holdObservedLocked(res, left)
 	}
 }

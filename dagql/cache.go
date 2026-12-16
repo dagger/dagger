@@ -7320,7 +7320,7 @@ func (c *Cache) runLazyTask(ctx context.Context, res AnyResult, shared *sharedRe
 				completeStep.End(err)
 			}
 			if err == nil {
-				record, _, _, _ := observed.load()
+				record, _, _, _, _ := observed.load()
 				c.setObserved(context.WithoutCancel(callbackCtx), shared, record)
 			}
 
@@ -9837,6 +9837,15 @@ func (c *Cache) initCompletedResult(ctx context.Context, resolver TypeResolver, 
 			return fmt.Errorf("derive result digest: %w", err)
 		}
 	}
+	// What names a module call that executed here, derived before the lock
+	// (see executionName).
+	var requestName, madeName digest.Digest
+	if isModuleRun(req.ResultCall) {
+		requestName = c.executionName(req.ResultCall)
+		if made := oc.res.loadResultCall(); isModuleRun(made) {
+			madeName = c.executionName(made)
+		}
+	}
 	type resultCallDep struct {
 		resultID sharedResultID
 		path     string
@@ -10247,7 +10256,7 @@ func (c *Cache) initCompletedResult(ctx context.Context, resolver TypeResolver, 
 		return failPartialPublication(err)
 	}
 	// A result the call took from the cache keeps its own run's record.
-	record, also, ran, unknown := oc.observed.load()
+	record, also, ran, unknown, readsContext := oc.observed.load()
 	if resWasCacheBacked {
 		record = nil
 	} else if record != nil {
@@ -10267,7 +10276,18 @@ func (c *Cache) initCompletedResult(ctx context.Context, resolver TypeResolver, 
 	if ran != "" && (req.ResultCall.Module != nil || oc.observed.readsNone()) {
 		of = []digest.Digest{ran}
 	}
-	c.setObservedLocked(oc.res, record, also, of, unknown)
+	// A module call that executed here leaves the evidence of it, whichever way
+	// it ran, as a call that reads context may be answered from the cache later
+	// with no run of its own (CollectObservedReads). The result is named for
+	// the call that made it too, unless it was already there.
+	var executed []digest.Digest
+	if requestName != "" {
+		executed = append(executed, requestName)
+	}
+	if !resWasCacheBacked && madeName != "" {
+		executed = append(executed, madeName)
+	}
+	c.setObservedLocked(oc.res, record, also, of, unknown, readsContext, executed, len(executed) > 0 && !resWasCacheBacked)
 	// The cache-backed path already took the handoff hold when it adopted the
 	// canonical result above; only fresh results take it here.
 	if !oc.handoffHoldActive {
