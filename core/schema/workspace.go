@@ -1864,7 +1864,7 @@ func workspaceFileReadCacheKey(
 	// A path that escapes the workspace is the call's error to report.
 	resolvedPath, err := resolveWorkspacePath(args.Path, ws.Cwd)
 	if err != nil {
-		return nil
+		return nil //nolint:nilerr // the call has no digest, and reports the error when it runs
 	}
 	if dgst, ok := sparse.FileDigest(ctx, resolvedPath); ok {
 		withManifestDigest(req, dgst)
@@ -1876,10 +1876,11 @@ func workspaceFileReadCacheKey(
 // workspaceFilesReadCacheKey, and also names a read of a Git workspace by the
 // files it selects (core.GitSparseTree.CopyDigest and ViewDigest). A read that
 // filters is a copy of those files, which another commit that holds the same
-// ones makes the same. A read of a subdirectory that filters nothing is a view
-// into the whole tree, which the commit's other files can't change as long as
-// no symlink lets it reach them. The root without a filter is the tree itself,
-// and has no digest.
+// ones makes the same. An unfiltered read of a subdirectory is confined to its
+// own root and named by its files unless a symlink or submodule is at, above
+// or under it; a submodule's files are not in the lists, and directories with
+// symlinks are still left to the full read. The root without a filter is the
+// tree itself, and has no digest.
 func workspaceDirectoryReadCacheKey(
 	ctx context.Context,
 	parent dagql.ObjectResult[*core.Workspace],
@@ -1894,9 +1895,10 @@ func workspaceDirectoryReadCacheKey(
 	if !ok {
 		return nil
 	}
+	// A path that escapes the workspace is the call's error to report.
 	resolvedPath, err := resolveWorkspacePath(args.Path, ws.Cwd)
 	if err != nil {
-		return nil
+		return nil //nolint:nilerr // the call has no digest, and reports the error when it runs
 	}
 	var (
 		dgst  digest.Digest

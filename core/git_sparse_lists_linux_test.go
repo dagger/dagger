@@ -225,14 +225,21 @@ func TestGitSparseListsPathExists(t *testing.T) {
 		{"missing", false, true},
 		{"sub/missing", false, true},
 		{"sub/deep/missing", false, true},
+		// a path under a directory the tree lacks has nothing there
+		{"missing/x", false, true},
+		{"missing/a/b/c", false, true},
+		{"sub/missing/x", false, true},
+		{"sub/deep/missing/x/y", false, true},
 		// a symlink's target isn't in the lists
 		{"link", false, false},
 		{"sub/flink", false, false},
-		// a path under a file or a symlink isn't in a directory of the tree
+		// a path under a file or a symlink isn't in a directory of the tree, and
+		// a symlink can lead anywhere, whether or not the path below it is listed
 		{"go.mod/x", false, false},
 		{"link/go.mod", false, false},
+		{"link/no/such", false, false},
+		{"sub/flink/x/y", false, false},
 		{"sub/deep/x.txt/y", false, false},
-		{"missing/x", false, false},
 	} {
 		exists, decided := tree.lists.PathExists(tc.path)
 		require.Equal(t, tc.decided, decided, "decided %q", tc.path)
@@ -241,10 +248,40 @@ func TestGitSparseListsPathExists(t *testing.T) {
 		}
 	}
 	// what the lists decide is what the tree on disk says, where it follows no symlink
-	for _, p := range []string{"go.mod", "sub", "sub/deep", "missing", "sub/missing", "bin/run.sh"} {
+	for _, p := range []string{"go.mod", "sub", "sub/deep", "missing", "sub/missing", "bin/run.sh", "missing/x", "sub/missing/x/y"} {
 		exists, decided := tree.lists.PathExists(p)
 		require.True(t, decided, p)
 		_, err := os.Stat(filepath.Join(tree.root, p))
 		require.Equal(t, err == nil, exists, p)
+	}
+}
+
+// TestGitSparseListsPathExistsOfASearchUpwardFromAnAbsentDirectory checks a search
+// for a file in each directory above one the commit doesn't have, as a module
+// source's search for its configuration does: the lists answer every step of it,
+// so that no full checkout is made to look for what is not there.
+func TestGitSparseListsPathExistsOfASearchUpwardFromAnAbsentDirectory(t *testing.T) {
+	t.Parallel()
+	tree := newGitSparseListsTree(t, []string{"go.mod", "sub/go.mod"}, nil, map[string]string{"link": "sub"})
+	for _, start := range []string{"missing/dir/deep", "sub/missing/dir"} {
+		var found string
+		for dir := start; ; dir = path.Dir(dir) {
+			candidate := path.Join(dir, "go.mod")
+			if dir == "." {
+				candidate = "go.mod"
+			}
+			exists, decided := tree.lists.PathExists(candidate)
+			require.True(t, decided, "%q, from %q", candidate, start)
+			_, err := os.Stat(filepath.Join(tree.root, candidate))
+			require.Equal(t, err == nil, exists, "%q, from %q", candidate, start)
+			if exists {
+				found = candidate
+				break
+			}
+			if dir == "." {
+				break
+			}
+		}
+		require.NotEmpty(t, found, "from %q", start)
 	}
 }
