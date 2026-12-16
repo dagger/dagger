@@ -52,6 +52,9 @@ type serveWorld struct {
 	// commit it is called on, as the hook of a field that gives a call an
 	// argument from the commit does.
 	planRead atomic.Bool
+	// leafNoContent is whether manifestedObj returns an object with no content
+	// digest, whose receiver has one.
+	leafNoContent atomic.Bool
 	// leafStamp is whether manifestedObj notes, as its call is built, that it
 	// reads the commit from outside the call's inputs.
 	leafStamp atomic.Bool
@@ -377,8 +380,9 @@ func newServeWorld(t *testing.T) *serveWorld {
 	})
 
 	// manifestedObj is manifested for an object, as a read of a Git workspace's
-	// directory or file is: the object's class is its content's, which the
-	// manifest digest joins.
+	// directory or file is: the manifest digest of its call is a digest of the
+	// class of the entry it returns. The entry has a content digest, unless
+	// leafNoContent is set.
 	manifestedObj := NodeFuncWithDynamicInputs("manifestedObj", func(ctx context.Context, self ObjectResult[*cacheTestObject], args pathed) (Result[*cacheTestObject], error) {
 		w.manifests.Add(1)
 		if _, replaying := ctx.Value(activeCommit{}).(int); replaying {
@@ -388,6 +392,9 @@ func newServeWorld(t *testing.T) *serveWorld {
 		res, err := NewResultForCurrentCall(ctx, &cacheTestObject{Value: v})
 		if err != nil {
 			return Result[*cacheTestObject]{}, err
+		}
+		if w.leafNoContent.Load() {
+			return res, nil
 		}
 		return res.WithContentDigest(ctx, digest.FromString(fmt.Sprintf("file:%s:%d", args.Path, v)))
 	}, func(ctx context.Context, self ObjectResult[*cacheTestObject], args pathed, req *CallRequest) error {
@@ -478,6 +485,30 @@ func newServeWorld(t *testing.T) *serveWorld {
 				return 0, err
 			}
 			return NewInt(run*1000 + leaf.Unwrap().(*cacheTestObject).Value), nil
+		}, func(_ context.Context, _ ObjectResult[*cacheTestObject], _ tagged, req *CallRequest) error {
+			req.CacheEvidence = w.evidence
+			req.CacheReported = w.evidence != nil
+			return nil
+		})),
+		// a function that reads a file by that field twice, giving what it returned a
+		// content digest between the reads
+		module("fnLeafTaught", NodeFuncWithDynamicInputs("fnLeafTaught", func(ctx context.Context, self ObjectResult[*cacheTestObject], _ tagged) (Int, error) {
+			run := int(w.fns.Add(1))
+			read := func() (AnyResult, error) {
+				return self.Select(ctx, w.srv, Selector{Field: "manifestedObj", Args: []NamedInput{{Name: "path", Value: NewString("a")}}})
+			}
+			leaf, err := read()
+			if err != nil {
+				return 0, err
+			}
+			if err := w.c.TeachContentDigest(ctx, leaf, digest.FromString("taught")); err != nil {
+				return 0, err
+			}
+			again, err := read()
+			if err != nil {
+				return 0, err
+			}
+			return NewInt(run*1000 + again.Unwrap().(*cacheTestObject).Value), nil
 		}, func(_ context.Context, _ ObjectResult[*cacheTestObject], _ tagged, req *CallRequest) error {
 			req.CacheEvidence = w.evidence
 			req.CacheReported = w.evidence != nil
@@ -672,6 +703,43 @@ func newServeWorld(t *testing.T) *serveWorld {
 					return 0, err
 				}
 				sum += x
+			}
+			return NewInt(run*1000 + sum), nil
+		})),
+		// a function that finds the commit it runs at by the handle that is
+		// keyed to its session in several goroutines released together, and
+		// reads a file through each handle: each call is a result of its own, of
+		// one class, made while another call makes the step
+		module("viaWorkspaceTogether", NodeFunc("viaWorkspaceTogether", func(ctx context.Context, self ObjectResult[*cacheTestObject], _ tagged) (Int, error) {
+			run := int(w.fns.Add(1))
+			ctx = context.WithValue(ctx, activeCommit{}, self.Self().Value)
+			var (
+				start = make(chan struct{})
+				wg    sync.WaitGroup
+				mu    sync.Mutex
+				sum   int
+				errs  []error
+			)
+			for range handlesTogether {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					<-start
+					ws, err := w.srv.Root().Select(ctx, w.srv, Selector{Field: "workspace"})
+					var x int
+					if err == nil {
+						x, err = w.readInt(ctx, ws.(AnyObjectResult), "a")
+					}
+					mu.Lock()
+					defer mu.Unlock()
+					sum += x
+					errs = append(errs, err)
+				}()
+			}
+			close(start)
+			wg.Wait()
+			if err := errors.Join(errs...); err != nil {
+				return 0, err
 			}
 			return NewInt(run*1000 + sum), nil
 		})),
@@ -1770,6 +1838,37 @@ func TestACallThatMakesAHandleKeyedToItsSessionTwiceIsAnsweredWhenTheReadIsTheSa
 	require.Equal(t, 2012, third)
 	require.False(t, res.HitCache())
 	require.EqualValues(t, 2, w.fns.Load())
+}
+
+// handlesTogether is how many calls of the handle a function makes at once.
+const handlesTogether = 8
+
+// A function that finds the commit by the handle keyed to its session in
+// several goroutines at once, as parallel tasks of a module do, has a record as
+// one that finds it one call after another does: whichever call makes the
+// step, the others are results of its class, and each takes the step. Each
+// function call is made at the first commit and answered at the second. It is
+// made many times, since whether two calls overlap in the collector is the
+// scheduler's.
+func TestCallsOfAHandleKeyedToItsSessionMadeAtOnceAreAnsweredWhenTheReadsAreTheSame(t *testing.T) {
+	t.Parallel()
+	w := newServeWorld(t)
+	w.set(1, map[string]int{"a": 5})
+	w.set(2, map[string]int{"a": 5})
+
+	const functions = 40
+	var unanswered []int
+	for i := range functions {
+		tag := fmt.Sprintf("t%d", i)
+		first, _ := w.value(1, "viaWorkspaceTogether", tag)
+		ran := w.fns.Load()
+		require.Equal(t, int(ran)*1000+5*handlesTogether, first, "the function ran, and every handle read the file")
+		_, res := w.value(2, "viaWorkspaceTogether", tag)
+		if !res.HitCache() || w.fns.Load() != ran {
+			unanswered = append(unanswered, i)
+		}
+	}
+	require.Empty(t, unanswered, "the function calls with no record: a read of the handle returned differently when the calls were made at once")
 }
 
 // Two calls of the handle that return the commit of another class, as they do

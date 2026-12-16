@@ -213,3 +213,62 @@ func TestAMissSaysTheManifestDigestOnlyWhenTheCallHasOne(t *testing.T) {
 		require.Equal(t, ErrReadVerifyMiss, err)
 	}
 }
+
+// An object with no content digest is named by its recipe digest as the answer
+// of a read, which is a digest of the class its entry is in. So the record's
+// answer is the class of the read's entry, with the manifest digest of the
+// call that made it, and a step with no result is answered by the manifest
+// digest. The object is an entry with no content digest whose receiver has one.
+func TestAReadOfAnObjectWithNoContentDigestAnswersByTheClassOfItsEntry(t *testing.T) {
+	t.Parallel()
+	w := newServeWorld(t)
+	w.leafNoContent.Store(true)
+	w.set(1, map[string]int{"a": 5})
+	w.set(2, map[string]int{"a": 5, "noise": 1})
+	base := digest.FromString("fnLeaf")
+	nonRev := []string{digest.FromString("t").String()}
+	manifest := digest.FromString("file a 5").String()
+
+	atA, resA := w.value(1, "fnLeaf", "t")
+	plan := w.onlyPlan(&readHook{base: base})
+	leaf, err := w.commit(1).Select(w.ctx, w.srv, Selector{Field: "manifestedObj", Args: []NamedInput{{Name: "path", Value: NewString("a")}}})
+	require.NoError(t, err)
+	recipe, err := recipeDigestForCachedResult(w.c, resultID(leaf), map[sharedResultID]struct{}{})
+	require.NoError(t, err)
+	answered := w.findWith(base, plan, nonRev, recipe.String())
+	require.Equal(t, []sharedResultID{resA.cacheSharedResult().id}, answered, "the class of the read's entry is the record's answer")
+	require.Equal(t, answered, w.findWith(base, plan, nonRev, manifest), "and the manifest digest is of it")
+
+	w.lose(1)
+	w.evidence = NewCacheDecision()
+	atB, resB := w.value(2, "fnLeaf", "t")
+	require.Equal(t, atA, atB)
+	require.True(t, resB.HitCache())
+	require.EqualValues(t, 1, w.fns.Load())
+	require.Equal(t, 1, w.evidence.ReadStepsByManifest)
+}
+
+// An object that is given a content digest after it was read is the same
+// answer: its entry stays in its class, which the digest joins. A function that
+// reads it again is not a function that read two things, and a call at another
+// commit is answered.
+func TestAReadOfAnObjectThatLaterGainsAContentDigestIsOneAnswer(t *testing.T) {
+	t.Parallel()
+	w := newServeWorld(t)
+	w.leafNoContent.Store(true)
+	w.set(1, map[string]int{"a": 5})
+	w.set(2, map[string]int{"a": 5, "noise": 1})
+
+	first, _ := w.value(1, "fnLeafTaught", "t")
+	require.Equal(t, 1005, first)
+	plan := w.onlyPlan(&readHook{base: digest.FromString("fnLeafTaught")})
+	require.Len(t, plan.Steps, 1, "the function read once: the second read is the first again")
+
+	w.lose(1)
+	w.evidence = NewCacheDecision()
+	second, res := w.value(2, "fnLeafTaught", "t")
+	require.Equal(t, first, second)
+	require.True(t, res.HitCache())
+	require.EqualValues(t, 1, w.fns.Load())
+	require.Equal(t, 1, w.evidence.ReadStepsByManifest)
+}

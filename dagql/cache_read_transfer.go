@@ -26,8 +26,8 @@ import (
 // A term names its classes by number, which no other cache's numbers stand
 // for. A class travels as digests, which the recipient puts in a class of its
 // own: a call is found by the digests of its answers (readTermsForDigestsLocked),
-// and the digest of an answer, the content-preferred digest of its entry
-// (readAnswer), is in the class from the first of them. What a class holds
+// and the digest of an answer, the recipe digest of its entry (readAnswer), is
+// in the class from the first of them. What a class holds
 // besides digests, its entries, is not a part of what a record means: a
 // record whose entries have gone is found as one whose entries are there
 // (restoreReadIndexLocked keeps the classes that no entry holds).
@@ -100,11 +100,13 @@ func (c *Cache) captureReadClassLocked(root eqClassID, nowUnix int64) capturedCl
 	return class
 }
 
-// digests are the digests a class of a term travels by, in this order: those
-// of its member, the answer's digest (the one a call is found by) and then its
-// recipe's; the labeled digests of the class, which name a workspace read by
-// its files before its content is known; and, for a class no member holds,
-// such as a scalar's or a lock's, the digests it has. There are no more than
+// digests are the digests a class of a term travels by, in this order: the
+// recipe digest of its member; the labeled digests of the class, which name a
+// workspace read by its files before its content is known, and by its content
+// once it is; and, for a class no member holds, such as a scalar's or a
+// lock's, the digests it has. Every one is a digest the class has, which the
+// receiver puts in a class of its own (readClassForDigestsLocked), and the
+// digest of an answer is among them (readAnswer). There are no more than
 // maxReadClassDigests, and a manifest digest is never the one left out. It
 // reads the cache, so the caller holds no lock.
 func (class capturedClass) digests(c *Cache) []string {
@@ -114,8 +116,7 @@ func (class capturedClass) digests(c *Cache) []string {
 			digests = append(digests, dig.String())
 		}
 	}
-	if frame, err := class.frame.decode(); err == nil && frame != nil {
-		add(frame.contentPreferredDigestWithVisiting(c, map[sharedResultID]struct{}{}))
+	if class.frame.ok() {
 		add(class.frame.recipeDigest(c))
 	}
 	for _, dig := range slices.Concat(class.labeled, class.others) {
