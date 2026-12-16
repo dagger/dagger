@@ -517,7 +517,7 @@ sleep 5 # wait for gnome-keyring-daemon to be ready
 	}
 
 	ctr := core.NewQuery(c).Container().
-		From("alpine").
+		From(alpineImage).
 		WithMountedFile(testCLIBinPath, daggerCliFile(t, c)).
 		// use a non-nested dev engine, so that the `dagger query` later starts
 		// a new session using the environment variable `DBUS_SESSION_BUS_ADDRESS`
