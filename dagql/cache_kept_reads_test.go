@@ -131,6 +131,9 @@ func TestTheCloudKeepsTheReadRecordsOfTheEntriesItMerges(t *testing.T) {
 
 	ctx, cloud := storedPersistenceTestCloud(t, filepath.Join(t.TempDir(), "cloud.db"))
 	t.Cleanup(func() { require.NoError(t, cloud.CloseDiscardingPersistence()) })
+	empty, err := cloud.BlobCacheUsage()
+	require.NoError(t, err)
+	require.Zero(t, empty.ReadIndexBytes)
 	number := storedPersistenceTestMerge(t, ctx, cloud, bundle)[0]
 
 	state := keptReadsTestState(t, cloud)
@@ -146,6 +149,9 @@ func TestTheCloudKeepsTheReadRecordsOfTheEntriesItMerges(t *testing.T) {
 	estimate := keptReadsTestEstimate(cloud)
 	require.Positive(t, estimate)
 	require.Equal(t, keptReadsTestBytes(cloud), estimate)
+	usage, err := cloud.BlobCacheUsage()
+	require.NoError(t, err)
+	require.Equal(t, estimate, usage.ReadIndexBytes, "the usage the service reads says what the cache keeps of records")
 
 	// The same entry again has the same records.
 	storedPersistenceTestMerge(t, ctx, cloud, bundle)
