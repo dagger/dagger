@@ -69,6 +69,12 @@ func TestAgentCommitLetsGoOfTheConversationItReplaces(t *testing.T) {
 	require.True(t, env.inCache(resultID(first)))
 	require.True(t, env.inCache(resultID(seed)), "the session holds the seed")
 
+	// An observer polling message data must not keep an old revision alive.
+	agents := &AgentRuntimes{entries: map[string]*AgentRuntime{rt.key: rt}}
+	observed, err := agents.Conversation(ctx, handleOnly(t, rt.key, rt.name))
+	require.NoError(t, err)
+	require.Same(t, first.Self(), observed.Self())
+
 	response2, second := step("step-2")
 	require.False(t, env.inCache(resultID(response2)))
 	require.False(t, env.inCache(resultID(first)), "the conversation replaced is gone")

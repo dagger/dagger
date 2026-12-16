@@ -260,12 +260,24 @@ func (ars *AgentRuntimes) Conversation(ctx context.Context, agent dagql.ObjectRe
 		}
 		return res, fmt.Errorf("agent %q has no runtime entry in this session", agent.Self().Handle)
 	}
-	snapshot, err := rt.ComposedSnapshot(ctx)
+	// Data-only reads need the immutable message data, not a session-long
+	// hold on every revision an observer polls. Keep the row alive while
+	// reading its identity; RecipeDigest memoizes it on the frame, so even
+	// a concurrent commit cannot leave the cache-key reader needing parents
+	// that are no longer in the graph.
+	readCtx, release := rt.workScope(ctx)
+	defer release()
+	snapshot, err := rt.ComposedSnapshot(readCtx)
 	if err != nil {
 		return res, err
 	}
 	if snapshot.Self() == nil {
 		return res, fmt.Errorf("agent %q has no committed conversation", rt.name)
+	}
+	if _, cached := dagql.CacheResultNumber(snapshot); cached {
+		if _, err := snapshot.RecipeDigest(readCtx); err != nil {
+			return res, fmt.Errorf("agent %q conversation digest: %w", rt.name, err)
+		}
 	}
 	return snapshot, nil
 }
