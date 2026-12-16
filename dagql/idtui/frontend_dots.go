@@ -18,7 +18,6 @@ import (
 	"github.com/dagger/dagger/dagql/idtui/multiprefixw"
 	"github.com/dagger/dagger/util/cleanups"
 	"github.com/muesli/termenv"
-	"github.com/vito/go-interact/interact"
 	"go.opentelemetry.io/otel/codes"
 	sdklog "go.opentelemetry.io/otel/sdk/log"
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
@@ -226,7 +225,7 @@ func (fe *frontendDots) Shell(ctx context.Context, handler ShellHandler) {
 }
 
 func (fe *frontendDots) HandlePrompt(ctx context.Context, _, prompt string, dest any) error {
-	return interact.NewInteraction(prompt).Resolve(dest)
+	return resolveInteraction(prompt, dest)
 }
 
 func (fe *frontendDots) HandleForm(ctx context.Context, form *huh.Form) error {

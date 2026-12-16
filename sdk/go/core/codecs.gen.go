@@ -667,6 +667,24 @@ func (r *Port) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
+func (r *Prompt) UnmarshalJSON(data []byte) error {
+	var id string
+	if err := json.Unmarshal(data, &id); err != nil {
+		return err
+	}
+	*r = Prompt{query: selectNode(initRoot().QueryBuilder(), id, "Prompt")}
+	return nil
+}
+
+func (r *PromptAnswer) UnmarshalJSON(data []byte) error {
+	var id string
+	if err := json.Unmarshal(data, &id); err != nil {
+		return err
+	}
+	*r = PromptAnswer{query: selectNode(initRoot().QueryBuilder(), id, "PromptAnswer")}
+	return nil
+}
+
 func (r *Query) UnmarshalJSON(data []byte) error {
 	var id string
 	if err := json.Unmarshal(data, &id); err != nil {

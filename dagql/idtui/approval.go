@@ -81,6 +81,11 @@ type approvalChoice struct {
 	// id is the choice an ask answers with (see ask.go); approvals answer
 	// with decision.
 	id string
+	// description and recommended describe a selection's choice; other
+	// marks the row answering in one's own words (see ask.go).
+	description string
+	recommended bool
+	other       bool
 }
 
 type pendingApproval struct {
@@ -94,6 +99,11 @@ type pendingApproval struct {
 	answer *prompt.AskResponse
 	// input is what has been typed into a text or secret ask.
 	input []rune
+	// editing is the field of a selection being typed into, if any: its
+	// answer in one's own words (other) or its notes (see ask.go).
+	editing askField
+	other   []rune
+	notes   []rune
 
 	done     chan struct{}
 	decision prompt.ApprovalDecision
@@ -464,6 +474,7 @@ func (fe *frontendPretty) focusableApproval() *pendingApproval {
 func (fe *frontendPretty) armApproval(a *pendingApproval) {
 	a.armed = true
 	a.selected = a.defaultChoice
+	a.editing = askFieldNone // drafts are kept, but each visit starts on the choices
 	if fe.autoFocus {
 		fe.autoFocus = false
 		a.followOutput = true
@@ -934,7 +945,7 @@ func (v *ApprovalView) SetFocused(_ tuist.Context, focused bool) {
 }
 
 func (v *ApprovalView) HandleKeyPress(_ tuist.Context, ev uv.KeyPressEvent) bool {
-	if v.approval.ask != nil && askTakesText(v.approval.ask) {
+	if v.approval.ask != nil && askTyping(v.approval) {
 		// Typed text is not echoed to the keymap: it may be a secret.
 		if !v.fe.handleAskTextKey(v.approval, uv.Key(ev)) {
 			return false
@@ -955,7 +966,7 @@ func (v *ApprovalView) HandleKeyPress(_ tuist.Context, ev uv.KeyPressEvent) bool
 // ask; anything else ignores it.
 func (v *ApprovalView) HandlePaste(_ tuist.Context, ev uv.PasteEvent) bool {
 	a := v.approval
-	if a.finished || a.ask == nil || !askTakesText(a.ask) {
+	if a.finished || a.ask == nil || !askTyping(a) {
 		return true
 	}
 	v.fe.pasteAsk(a, ev.Content)

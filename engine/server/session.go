@@ -275,6 +275,12 @@ type daggerSession struct {
 
 	// approvals remembers the owners' session grants (see requestApproval)
 	approvals approvalGrants
+	// promptAnswers remembers the answers to prompts asked to be remembered
+	// (see Server.Prompt)
+	promptAnswers promptAnswers
+	// promptQueues holds the prompts queued for the clients that answer
+	// them over HTTP (see prompt_queue.go)
+	promptQueues promptQueues
 	// gitRemoteDefaults remembers push destinations' default branches, and
 	// ownerOrigins the origins of the owners' workspace checkouts (see
 	// git_push_policy.go).
@@ -417,6 +423,14 @@ type clientRecord struct {
 	// SDK clients execute inside the engine and have no host-side attachables.
 	// Reject their attachable lookups instead of waiting or proxying to an ancestor.
 	inertAttachables bool
+
+	// ownsAttachables says that this nested client registers attachables of
+	// its own and owns the host they serve, as a root client owns its: an
+	// interactive CLI in an exec (see RegisterNestedCLITransportForExec). It
+	// is then a root of ownership for gitPushOwner, unless it serves a
+	// module. Sealed at transport registration by the engine, from how the
+	// client first connected, never taken from client metadata.
+	ownsAttachables bool
 
 	// children are the nested clients this client serves to its own child
 	// processes, by client ID (see serveChildClient). A closed child stays, so
@@ -2700,6 +2714,9 @@ func nestedClientMetadataForRequest(h http.Header, nestedClientMetadata *engine.
 		clientMetadata.ClientVersion = engine.Version
 	}
 	clientMetadata.Labels = map[string]string{}
+	// Only a root client opts in to answering its prompts from a queue: a
+	// nested client (a module's, or a container's) never does.
+	clientMetadata.PromptQueue = false
 
 	var extraModules []engine.ExtraModule
 	var loadWorkspaceModules bool
@@ -2829,9 +2846,19 @@ func (srv *Server) serveHTTPToClient(w http.ResponseWriter, r *http.Request, opt
 
 	childMetadata := r.Header.Values(engine.ChildClientMetadataMetaKey)
 
+	if len(childMetadata) == 0 && (r.URL.Path == promptQueuePath || strings.HasPrefix(r.URL.Path, promptQueuePath+"/")) {
+		// Like telemetry, the queue needs only the stable client record:
+		// a stream may stay open for as long as the client.
+		record, err := srv.promptQueueRecord(clientMetadata.ClientID, clientMetadata.SessionID, clientMetadata.ClientSecretToken)
+		if err != nil {
+			return err
+		}
+		return srv.servePromptQueueHTTP(w, r.WithContext(ctx), record)
+	}
+
 	var mux *http.ServeMux
 	switch path := r.URL.Path; {
-	case len(childMetadata) == 0 && (path == "/v1/traces" || path == "/v1/logs" || path == "/v1/metrics" || path == "/v1/logs/query" || path == "/v1/logs/search" || path == enginetel.LiveFlushPath || path == enginetel.LiveSpanQueryPath):
+	case len(childMetadata) == 0 && isClientTelemetryPath(path):
 		// Telemetry subscriptions require only the stable client record.
 		record, err := srv.clientRecordFromIDs(clientMetadata.SessionID, clientMetadata.ClientID)
 		if err != nil {
@@ -2914,6 +2941,16 @@ func (srv *Server) serveHTTPToClient(w http.ResponseWriter, r *http.Request, opt
 
 	mux.ServeHTTP(w, r)
 	return nil
+}
+
+func isClientTelemetryPath(path string) bool {
+	switch path {
+	case "/v1/traces", "/v1/logs", "/v1/metrics", "/v1/logs/query", "/v1/logs/search",
+		enginetel.LiveFlushPath, enginetel.LiveSpanQueryPath:
+		return true
+	default:
+		return false
+	}
 }
 
 func (srv *Server) serveClientEndpoints(w http.ResponseWriter, r *http.Request, client *clientRuntime) {

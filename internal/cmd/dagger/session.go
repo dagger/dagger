@@ -57,8 +57,25 @@ func newSessionCmd(hidden bool) *cobra.Command {
 	cmd.Flags().StringVarP(&sessionWorkspace, "workspace", "W", "", "select the workspace to load")
 	cmd.Flags().BoolVar(&sessionLoadWorkspaceModules, "load-workspace-modules", false, "load workspace modules")
 	cmd.Flags().BoolVar(&sessionSkipWorkspaceModules, "skip-workspace-modules", false, "skip loading workspace modules")
+	cmd.Flags().BoolVar(&sessionPromptQueue, "prompt-queue", false, sessionPromptQueueUsage)
 	return cmd
 }
+
+// sessionPromptQueueUsage documents the prompt queue protocol for the
+// processes that start `dagger session`; engine/server/prompt_queue.go has
+// the full JSON shapes.
+const sessionPromptQueueUsage = `answer this session's prompts over HTTP instead of failing them for lack of a terminal.
+Approvals (e.g. an agent's git push) and questions (Query.prompt) wait, however long, until answered or canceled.
+On the session port, with the session token as the basic auth username:
+  GET /v1/prompts: {"prompts":[{"id","type","kind","title","message","requester","traceId","spanId","persistentKey","createdAt",<type>:{...}}]};
+    type is boolean, string, secret, choice or approval. With "Accept: text/event-stream", SSE "added" (data: a prompt)
+    and "removed" (data: {"id","reason"}) events, starting with the pending prompts.
+  POST /v1/prompts/{id}: {"boolean":true} | {"string":"..."} | {"secret":"..."} | {"choice":{"id","other","notes"}} |
+    {"approval":"deny"|"once"|"session"|"forever"}; 204 accepted, 400 invalid, 404 unknown, 409 already answered or canceled.
+"forever" lasts the session: remembering it beyond is the caller's, under persistentKey`
+
+// sessionPromptQueue is --prompt-queue (see sessionPromptQueueUsage).
+var sessionPromptQueue bool
 
 type connectParams struct {
 	Port         int    `json:"port"`
@@ -148,11 +165,17 @@ func sessionClientParams(secretToken string) (client.Params, error) {
 	if sessionLoadWorkspaceModules && sessionSkipWorkspaceModules {
 		return client.Params{}, fmt.Errorf("--load-workspace-modules and --skip-workspace-modules are mutually exclusive")
 	}
+	if sessionPromptQueue && client.NestedSession() {
+		// The engine never queues a nested client's prompts: they go
+		// where the session it joins asks them.
+		return client.Params{}, fmt.Errorf("--prompt-queue needs a session of its own, not one joining the session of DAGGER_SESSION_PORT")
+	}
 
 	params := client.Params{
 		SecretToken:          secretToken,
 		Version:              sessionVersion,
 		LoadWorkspaceModules: sessionLoadWorkspaceModules,
+		PromptQueue:          sessionPromptQueue,
 	}
 	if sessionWorkspace != "" {
 		params.Workspace = &sessionWorkspace

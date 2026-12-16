@@ -91,15 +91,25 @@ type approvalGrants struct {
 }
 
 func (g *approvalGrants) check(ctx context.Context, key approvalKey, ask func(context.Context) (prompt.ApprovalDecision, error)) (prompt.ApprovalDecision, error) {
-	g.mu.Lock()
-	if pending, ok := g.decisions[key]; ok {
+	for {
+		g.mu.Lock()
+		pending, ok := g.decisions[key]
+		if !ok {
+			break
+		}
 		g.mu.Unlock()
 		select {
 		case <-ctx.Done():
 			return prompt.APPROVAL_DENY, ctx.Err()
 		case <-pending.done:
-			return pending.decision, pending.err
 		}
+		if pending.err != nil && isCanceled(pending.err) && ctx.Err() == nil {
+			// The asker gave up, not the owner: ask for this caller, as
+			// promptAnswers does. A queued prompt can wait for days, which
+			// makes this likely.
+			continue
+		}
+		return pending.decision, pending.err
 	}
 	pending := &pendingApproval{done: make(chan struct{})}
 	if g.decisions == nil {
@@ -193,6 +203,10 @@ func (srv *Server) requestApproval(ctx context.Context, client, owner *clientRun
 // the same question as a yes/no prompt, where yes allows for the session, as
 // it did before approvals had a grant scope.
 func (srv *Server) promptApproval(ctx context.Context, owner *clientRuntime, req *prompt.ApprovalRequest) (prompt.ApprovalDecision, error) {
+	if q := owner.promptQueue(); q != nil {
+		// The owner answers from its queue (see prompt_queue.go).
+		return q.approve(ctx, req)
+	}
 	conn, available, err := srv.SpecificClientAttachableConn(ctx, owner.clientID, core.SpecificClientAttachableConnOpts{IfAvailable: true})
 	if err != nil {
 		return prompt.APPROVAL_DENY, err
@@ -294,17 +308,22 @@ func resolveApprovalRequester(ctx context.Context, client *clientRuntime) (appro
 // caller itself, or the closest ancestor serving a module): the module whose
 // code drives the request, even from a container's nested API client. Nil
 // when no module is involved.
+//
+// The search ends where ownership starts (see ownershipChain): a module above
+// a client that owns its own host, such as one running an interactive CLI in
+// its container, does not drive what that client and its agents ask for, so
+// it is neither named to the owner nor scopes the owner's grants.
 func nearestModuleClient(client *clientRuntime) (*clientRuntime, error) {
 	if client.mod.Self() != nil {
 		return client, nil
 	}
-	parents, err := client.daggerSession.ancestorRuntimes(client.clientRecord)
+	chain, root, err := ownershipChain(client)
 	if err != nil {
 		return nil, err
 	}
-	for i := len(parents) - 1; i >= 0; i-- {
-		if parents[i].mod.Self() != nil {
-			return parents[i], nil
+	for i := len(chain) - 1; i >= root; i-- {
+		if chain[i].mod.Self() != nil {
+			return chain[i], nil
 		}
 	}
 	return nil, nil
@@ -387,6 +406,22 @@ func approvalPrompt(question string, r approvalRequester) string {
 // grants for a whole remote are their own kind (git-push-remote), keyed by
 // the remote alone.
 func approvalPersistentKey(kind string, module dagql.ObjectResult[*core.Module], subject string) string {
+	identity := foreverModuleIdentity(module)
+	if identity == "" {
+		return ""
+	}
+	return "approval:v2:" + strings.Join([]string{
+		strconv.Quote(kind),
+		strconv.Quote(identity),
+		strconv.Quote(subject),
+	}, ":")
+}
+
+// foreverModuleIdentity is how a module is named in what its owner's client
+// remembers beyond the session (see approvalPersistentKey): its git source
+// without its pin, and its name; "" for a module not loaded from git, or no
+// module, which nothing is remembered for.
+func foreverModuleIdentity(module dagql.ObjectResult[*core.Module]) string {
 	mod := module.Self()
 	if mod == nil {
 		return ""
@@ -399,9 +434,5 @@ func approvalPersistentKey(kind string, module dagql.ObjectResult[*core.Module],
 	if ref == "" {
 		return ""
 	}
-	return "approval:v2:" + strings.Join([]string{
-		strconv.Quote(kind),
-		strconv.Quote(ref + "|" + canonicalWorkspaceModuleName(mod.Name())),
-		strconv.Quote(subject),
-	}, ":")
+	return ref + "|" + canonicalWorkspaceModuleName(mod.Name())
 }
