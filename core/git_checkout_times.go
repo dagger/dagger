@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/dagger/dagger/dagql"
 	"github.com/dagger/dagger/util/gitutil"
 	"golang.org/x/sys/unix"
 )
@@ -115,4 +116,49 @@ func parseGitCheckoutObjects(listing []byte) (gitCheckoutObjects, error) {
 		objects[string(p)] = string(fields[1])
 	}
 	return objects, nil
+}
+
+const (
+	gitCheckoutTimesInputName  = "gitCheckoutTimes"
+	gitCheckoutTimesInputValue = "object-id"
+)
+
+// GitCheckoutTimesInput is the implicit input of every field that makes a Git
+// checkout whose files are timed by their object IDs (gitObjectTime). Its
+// value is constant: it exists to change the recipe digest of those calls, so
+// that a checkout an older engine saved, whose files all carry the fixed time,
+// is never served for one of them, by the engine's own cache or by a remote
+// cache. Change the value if the times a checkout gives its files change
+// again.
+var GitCheckoutTimesInput = dagql.ImplicitInput{
+	Name: gitCheckoutTimesInputName,
+	Resolver: func(context.Context, map[string]dagql.Input) (dagql.Input, error) {
+		return dagql.NewString(gitCheckoutTimesInputValue), nil
+	},
+}
+
+// GitCheckoutTimesDigestEntry is the entry that a Git checkout's content
+// digest takes from its times (see calcGitContentDigest), so that a checkout
+// timed by object IDs never joins the equivalence class of one that an older
+// engine made, which has the same files with other times.
+const GitCheckoutTimesDigestEntry = "times: " + gitCheckoutTimesInputValue
+
+// hasGitCheckoutTimesInput reports whether frame, the call that made a
+// checkout, carries GitCheckoutTimesInput: the checkout's files are timed by
+// their object IDs. A checkout made by an older engine does not. The field and
+// arguments of a call do not tell them apart, so a parent checkout that
+// keeps its unchanged files in a child, whose times are not written again,
+// must be checked with this.
+func hasGitCheckoutTimesInput(frame *dagql.ResultCall) bool {
+	if frame == nil {
+		return false
+	}
+	for _, input := range frame.ImplicitInputs {
+		if input != nil && input.Name == gitCheckoutTimesInputName &&
+			input.Value != nil && input.Value.Kind == dagql.ResultCallLiteralKindString &&
+			input.Value.StringValue == gitCheckoutTimesInputValue {
+			return true
+		}
+	}
+	return false
 }

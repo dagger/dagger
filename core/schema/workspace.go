@@ -633,6 +633,7 @@ func (s *workspaceSchema) Install(srv *dagql.Server) {
 		dagql.NodeFunc("head", s.workspaceGitHead).
 			Doc("The checked-out HEAD of this workspace."),
 		dagql.NodeFunc("__checkout", s.workspaceGitFullCheckout).
+			WithInput(core.GitCheckoutTimesInput).
 			IsPersistable().
 			Doc("(Internal-only) Materialize a clean full-history checkout with Git metadata retained."),
 		dagql.NodeFunc("directory", s.workspaceGitDirectory).
