@@ -128,8 +128,11 @@ type Server interface {
 	ModuleParentHostClientMetadata(context.Context) (*engine.ClientMetadata, error)
 
 	// AuthorizeGitPush resolves optional owner URL routing and checks permission
-	// before any destination credentials are used. Its result stays operation-local.
-	AuthorizeGitPush(context.Context, string, string, bool, bool) (*GitPushAuthorization, error)
+	// before any destination credentials are used, for a push of a ref to a
+	// remote, forced or not, with the exact SHA the remote ref must have
+	// (--force-with-lease) or "" for none. Its result stays operation-local,
+	// and is only valid for a push enforcing its Lease.
+	AuthorizeGitPush(ctx context.Context, remote, ref string, force bool, lease string, resolveURL bool) (*GitPushAuthorization, error)
 
 	// AuthorizeGitRead returns the client whose Git credentials may
 	// authenticate a read of the remote that an agent's model supplied as a
@@ -144,6 +147,25 @@ type Server interface {
 	// secrets take that same approval, never allowed forever there (see
 	// IsRestoredBindingLoad): no approval carries over a resume.
 	AuthorizeSecret(context.Context, string) (*engine.ClientMetadata, error)
+
+	// AuthorizeGitIdentity returns the Git identity (user.name, user.email)
+	// of the owning client at its working directory, for attributing a commit
+	// made without an explicit author. When an agent or module asks, the owner
+	// approves sharing it first; if they do not, it returns an error wrapping
+	// ErrGitIdentityNotShared. An unconfigured identity is returned empty,
+	// without asking.
+	AuthorizeGitIdentity(context.Context) (GitIdentity, error)
+
+	// AuthorizeLLM checks that the module calling the LLM API, loaded from
+	// moduleURL (a git module's unpinned source), may use it, asking the
+	// owning client to approve when no --allow-llm policy did already.
+	AuthorizeLLM(ctx context.Context, moduleURL string) error
+
+	// Prompt asks the user a question on behalf of the calling code, through
+	// the trusted client owning the call, naming who asks as the engine
+	// resolved it. An error wrapping ErrPromptNotInteractive means nobody
+	// could be asked.
+	Prompt(context.Context, *PromptRequest) (*PromptAnswer, error)
 
 	// The cached workspace result from ensureWorkspaceLoaded.
 	CurrentWorkspace(context.Context) (*Workspace, error)

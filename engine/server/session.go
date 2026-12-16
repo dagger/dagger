@@ -275,6 +275,12 @@ type daggerSession struct {
 
 	// approvals remembers the owners' session grants (see requestApproval)
 	approvals approvalGrants
+	// gitRemoteDefaults remembers push destinations' default branches, and
+	// ownerOrigins the origins of the owners' workspace checkouts (see
+	// git_push_policy.go).
+	gitRemoteDefaults gitRemoteDefaults
+	ownerOrigins      ownerOrigins
+	checkoutOrigins   checkoutOrigins
 
 	lockFiles  map[workspaceLockKey]*workspaceLockState
 	lockFileMu sync.RWMutex
@@ -462,6 +468,10 @@ type clientRuntime struct {
 	// If the client is itself from a function call in a user module, this is set with the
 	// metadata of that ongoing function call
 	fnCall *core.FunctionCall
+
+	// gitIdentityDecisions remembers the owner's answers to Git identity
+	// requests by the call that asked (see gitIdentityMemoKey).
+	gitIdentityDecisions sync.Map
 
 	cloudArtifactMu         sync.Mutex
 	cloudArtifactClients    map[string]*engineclient.Client

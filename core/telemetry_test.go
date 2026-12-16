@@ -57,7 +57,7 @@ func (*mockServer) CurrentClientModules(context.Context) ([]WorkspaceClientModul
 	return nil, nil
 }
 
-func (*mockServer) AuthorizeGitPush(context.Context, string, string, bool, bool) (*GitPushAuthorization, error) {
+func (*mockServer) AuthorizeGitPush(context.Context, string, string, bool, string, bool) (*GitPushAuthorization, error) {
 	panic("unexpected AuthorizeGitPush")
 }
 
@@ -67,6 +67,18 @@ func (*mockServer) AuthorizeGitRead(context.Context, string) (*engine.ClientMeta
 
 func (*mockServer) AuthorizeSecret(context.Context, string) (*engine.ClientMetadata, error) {
 	return nil, nil
+}
+
+func (*mockServer) AuthorizeGitIdentity(context.Context) (GitIdentity, error) {
+	panic("unexpected AuthorizeGitIdentity")
+}
+
+func (*mockServer) AuthorizeLLM(context.Context, string) error {
+	panic("unexpected AuthorizeLLM")
+}
+
+func (*mockServer) Prompt(context.Context, *PromptRequest) (*PromptAnswer, error) {
+	panic("unexpected Prompt")
 }
 
 func (ms *mockServer) RegisterNestedClientTransport(context.Context, *engine.ClientMetadata, string) (*engine.NestedClientTransport, error) {

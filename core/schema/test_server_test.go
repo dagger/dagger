@@ -41,7 +41,7 @@ func (*currentTypeDefsTestServer) SharedCloudArtifactClient(context.Context, str
 	panic("unexpected SharedCloudArtifactClient")
 }
 
-func (*currentTypeDefsTestServer) AuthorizeGitPush(context.Context, string, string, bool, bool) (*core.GitPushAuthorization, error) {
+func (*currentTypeDefsTestServer) AuthorizeGitPush(context.Context, string, string, bool, string, bool) (*core.GitPushAuthorization, error) {
 	panic("unexpected AuthorizeGitPush")
 }
 
@@ -51,6 +51,18 @@ func (*currentTypeDefsTestServer) AuthorizeGitRead(context.Context, string) (*en
 
 func (*currentTypeDefsTestServer) AuthorizeSecret(context.Context, string) (*engine.ClientMetadata, error) {
 	return nil, nil
+}
+
+func (*currentTypeDefsTestServer) AuthorizeGitIdentity(context.Context) (core.GitIdentity, error) {
+	panic("unexpected AuthorizeGitIdentity")
+}
+
+func (*currentTypeDefsTestServer) AuthorizeLLM(context.Context, string) error {
+	panic("unexpected AuthorizeLLM")
+}
+
+func (*currentTypeDefsTestServer) Prompt(context.Context, *core.PromptRequest) (*core.PromptAnswer, error) {
+	panic("unexpected Prompt")
 }
 
 func (s *currentTypeDefsTestServer) ServeModule(context.Context, dagql.ObjectResult[*core.Module], bool, bool) error {
