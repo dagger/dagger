@@ -767,22 +767,42 @@ git rev-parse HEAD:data/secret.txt > /oid
 
 // sparseTreeBuilds counts the sparse trees a session's trace shows built from
 // the Git repository at url: each is a hold of the repository's mirror lock
-// that lists a commit's tree. It reports whether the trace holds the session's
-// finished sparse tree call, whose children have all ended by then.
-func sparseTreeBuilds(db *dagui.DB, url string) (builds int, finished bool) {
+// that lists a commit's tree.
+//
+// A trace holds what has reached the sink, and no span says that all of a
+// call's spans have. The engine exports a call's own span at once, and the
+// spans of the work under it in batches every 100ms, so a trace can hold the
+// call's finished span, and even its finished resolver, before the lock hold or
+// its git ls-tree. A count of 0 is therefore never read as "no build" on its
+// own: a test waits for the build it expects (awaitSparseTreeBuilds), and counts
+// again after the sessions have ended, for builds it doesn't expect. A batch
+// the sink never gets can then only hide a duplicate build. It can't fail a
+// run that was right, except by hiding the one expected build's own spans,
+// which makes the wait time out.
+func sparseTreeBuilds(db *dagui.DB, url string) (builds int) {
 	for _, span := range db.Spans.Order {
-		switch {
-		case strings.Contains(span.Name, "__sparseWorkspaceTree") && !span.IsRunning():
-			finished = true
-		case span.Name == "holding git mirror lock: "+url:
-			for _, child := range span.ChildSpans.Spans() {
-				if strings.HasPrefix(child.Name, "git ls-tree") {
-					builds++
-				}
+		if span.Name != "holding git mirror lock: "+url {
+			continue
+		}
+		for _, child := range span.ChildSpans.Spans() {
+			if strings.HasPrefix(child.Name, "git ls-tree") {
+				builds++
 			}
 		}
 	}
-	return builds, finished
+	return builds
+}
+
+// awaitSparseTreeBuilds waits for the session's trace to show a build of the
+// sparse tree from the repository at url, and returns the builds it shows by
+// then.
+func awaitSparseTreeBuilds(t *testctx.T, sink *agentTraceSink, url string) (builds int) {
+	t.Helper()
+	require.EventuallyWithT(t, func(ct *assert.CollectT) {
+		sink.read(func(db *dagui.DB) { builds = sparseTreeBuilds(db, url) })
+		assert.NotZero(ct, builds, "the session's trace shows no build of the sparse tree")
+	}, time.Minute, 100*time.Millisecond)
+	return builds
 }
 
 // TestGitWorkspaceSparseTreeBuiltOnceAcrossSessions asserts that sessions on
@@ -852,27 +872,20 @@ func (WorkspaceSuite) TestGitWorkspaceSparseTreeBuiltOnceAcrossSessions(ctx cont
 		require.Equal(t, reads[0].Git.Ref.Tree.Entries, reads[i].Git.Ref.Tree.Entries, "session %d", i)
 	}
 
-	// Count the builds once every session's trace holds its finished call, which
-	// follows the call's children.
-	builds := make([]int, len(sessions))
+	// The reads have returned, so the tree is built, but the spans of its build
+	// may still be on their way: wait for them to show in a trace.
+	var builder *session
 	require.EventuallyWithT(t, func(ct *assert.CollectT) {
-		for i, s := range sessions {
+		builder = nil
+		for _, s := range sessions {
 			s.sink.read(func(db *dagui.DB) {
-				var finished bool
-				builds[i], finished = sparseTreeBuilds(db, url)
-				assert.True(ct, finished, "session %d's trace holds its finished sparse tree call", i)
+				if sparseTreeBuilds(db, url) > 0 {
+					builder = s
+				}
 			})
 		}
-	}, time.Minute, 200*time.Millisecond)
-	var builder *session
-	total := 0
-	for i, n := range builds {
-		total += n
-		if n > 0 {
-			builder = sessions[i]
-		}
-	}
-	require.Equal(t, 1, total, "sparse trees built by %d sessions that asked for it at the same moment, per session: %v", len(sessions), builds)
+		assert.NotNil(ct, builder, "no session's trace shows a build of the sparse tree")
+	}, time.Minute, 100*time.Millisecond)
 
 	// The session that built the tree ends, and the others still read theirs.
 	require.NoError(t, builder.client.Close())
@@ -884,6 +897,21 @@ func (WorkspaceSuite) TestGitWorkspaceSparseTreeBuiltOnceAcrossSessions(ctx cont
 		require.NoError(t, err, "session %d after the builder ended", i)
 		require.Contains(t, res.Git.Ref.Tree.File.Contents, "probe")
 	}
+
+	// Then the others end, which delivers what their traces still hold, and every
+	// trace is counted again: the tree was built once, by one session.
+	for _, s := range sessions {
+		if s != builder {
+			require.NoError(t, s.client.Close())
+		}
+	}
+	builds := make([]int, len(sessions))
+	total := 0
+	for i, s := range sessions {
+		s.sink.read(func(db *dagui.DB) { builds[i] = sparseTreeBuilds(db, url) })
+		total += builds[i]
+	}
+	require.Equal(t, 1, total, "sparse trees built by %d sessions that asked for it at the same moment, per session: %v", len(sessions), builds)
 }
 
 // TestGitWorkspaceSparseTreeNotSharedAcrossCredentials asserts that a session
@@ -948,17 +976,6 @@ git rev-parse HEAD > /sha
 		)
 		return s.client.Do(ctx, &dagger.Request{Query: query}, &dagger.Response{Data: &res})
 	}
-	builds := func(s *session) int {
-		var n int
-		require.EventuallyWithT(t, func(ct *assert.CollectT) {
-			s.sink.read(func(db *dagui.DB) {
-				var finished bool
-				n, finished = sparseTreeBuilds(db, repoURL)
-				assert.True(ct, finished, "the session's trace holds its finished sparse tree call")
-			})
-		}, time.Minute, 200*time.Millisecond)
-		return n
-	}
 	newSession := func() *session {
 		sink := newAgentTraceSink(t)
 		return &session{sink: sink, client: connect(ctx, t, sink.clientOpts()...)}
@@ -966,8 +983,12 @@ git rev-parse HEAD > /sha
 
 	holder, other := newSession(), newSession()
 	require.NoError(t, read(holder, "sparse-token-holder", token))
-	require.Equal(t, 1, builds(holder), "the session with the token builds the tree")
+	require.Equal(t, 1, awaitSparseTreeBuilds(t, holder.sink, repoURL), "the session with the token builds the tree")
 
+	// A read that succeeds built its tree, and the trace shows the build once its
+	// spans arrive. A session handed the first session's tree shows none.
 	err = read(other, "sparse-token-other", token+"-wrong")
-	require.True(t, err != nil || builds(other) == 1, "a session with another token must be refused or build its own tree, not be handed the first session's (error: %v)", err)
+	if err == nil {
+		require.Equal(t, 1, awaitSparseTreeBuilds(t, other.sink, repoURL), "a session with another token must be refused or build its own tree, not be handed the first session's")
+	}
 }

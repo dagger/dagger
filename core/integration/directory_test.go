@@ -1072,11 +1072,15 @@ func (DirectorySuite) TestWithFiles(ctx context.Context, t *testctx.T) {
 		require.NoError(t, err)
 		require.Equal(t, chainDigest, bulkDigest)
 
+		// A directory's size is left out of the listing, because it depends on
+		// the engine's filesystem. On XFS, a mounted directory reports the
+		// bytes of the entries in its top layer only, so a withFile chain,
+		// which adds one file per layer, reports a smaller size than withFiles.
 		listing := func(dir *sdkcore.Directory) string {
 			out, err := sdkcore.NewQuery(c).Container().From(alpineImage).
 				WithMountedDirectory("/m", dir).
 				WithWorkdir("/m").
-				WithExec([]string{"sh", "-c", `find . -exec stat -c '%n %F %a %u:%g %s' {} + | sort; find . -type f | sort | xargs cat`}).
+				WithExec([]string{"sh", "-c", `{ find . -type d -exec stat -c '%n %F %a %u:%g' {} +; find . ! -type d -exec stat -c '%n %F %a %u:%g %s' {} +; } | sort; find . -type f | sort | xargs cat`}).
 				Stdout(ctx)
 			require.NoError(t, err)
 			return out
@@ -3451,9 +3455,10 @@ func (DirectorySuite) TestStat(ctx context.Context, t *testctx.T) {
 		require.NoError(t, err)
 		require.Equal(t, "d", name)
 
-		size, err := stat.Size(ctx)
+		// A directory's size is whatever the engine's filesystem reports: 4096
+		// on ext4, and the bytes of its entries on XFS.
+		_, err = stat.Size(ctx)
 		require.NoError(t, err)
-		require.Equal(t, 4096, size)
 
 		fileType, err := stat.FileType(ctx)
 		require.NoError(t, err)

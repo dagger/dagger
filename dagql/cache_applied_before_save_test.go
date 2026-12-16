@@ -13,7 +13,7 @@ import (
 func taughtDigestsForTest(cloud *Cache, number uint64) []digest.Digest {
 	cloud.egraphMu.RLock()
 	defer cloud.egraphMu.RUnlock()
-	entry := storedBundleTestEntry(cloud, number)
+	entry := storedBundleTestEntryLocked(cloud, number)
 	if entry.taughtContent == nil {
 		return nil
 	}

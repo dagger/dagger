@@ -1257,9 +1257,10 @@ func blocksOf(t *testing.T, path string) int64 {
 func TestTreeWalkCountsEachInodeOnce(t *testing.T) {
 	t.Parallel()
 	root := filepath.Join(t.TempDir(), "fs")
-	var want, entries int64
+	var paths []string
+	var entries int64
 	add := func(path string) {
-		want += blocksOf(t, path)
+		paths = append(paths, path)
 		entries++
 	}
 	require.NoError(t, os.Mkdir(root, 0o755))
@@ -1291,6 +1292,15 @@ func TestTreeWalkCountsEachInodeOnce(t *testing.T) {
 	}
 	require.NoError(t, os.Symlink("leaf", filepath.Join(deep, "symlink")))
 	add(filepath.Join(deep, "symlink"))
+
+	// Measure each inode once the tree is complete, because a directory can
+	// take more space as entries are added to it: on XFS an empty directory
+	// takes no block, and fs takes one of 4096 bytes once it holds its 64
+	// subdirectories.
+	var want int64
+	for _, path := range paths {
+		want += blocksOf(t, path)
+	}
 
 	size, files, err := treeWalk(t.Context(), root)
 	require.NoError(t, err)
