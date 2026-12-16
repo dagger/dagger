@@ -94,6 +94,7 @@ func (s *gitSchema) Install(srv *dagql.Server) {
 
 	identifyWorkspaceResults(dagql.Fields[*core.GitRepository]{
 		dagql.NodeFunc("__sparseFiles", s.sparseFiles).FollowsFromInputs().
+			WithInput(core.GitCheckoutTimesInput).
 			View(AfterVersion("v1.0.0-beta.26")).
 			IsPersistable().
 			Doc(`(Internal-only) The given files of this repository, by object ID, with only those fetched.`).
@@ -353,9 +354,11 @@ func (s *gitSchema) Install(srv *dagql.Server) {
 		// Not declared to follow from its inputs: a full checkout holds every
 		// tag that points into its history (gitTreeFollowsFromInputs).
 		dagql.NodeFunc("__fullCheckout", s.fullCheckout).
+			WithInput(core.GitCheckoutTimesInput).
 			IsPersistable().
 			Doc(`(Internal-only) Materialize full history and Git metadata regardless of keepGitDir.`),
 		dagql.NodeFunc("__sparseWorkspaceTree", s.sparseWorkspaceTree).FollowsFromInputs().
+			WithInput(core.GitCheckoutTimesInput).
 			View(AfterVersion("v1.0.0-beta.26")).
 			IsPersistable().
 			Doc(`(Internal-only) The files of this ref that loading a workspace at it reads, with only those fetched.`).
@@ -363,6 +366,7 @@ func (s *gitSchema) Install(srv *dagql.Server) {
 				dagql.Arg("cwd").Doc("The workspace directory, from the repository's root."),
 			),
 		dagql.NodeFuncWithDynamicInputs("tree", s.tree, s.treeCacheKey).FollowsFromInputs().
+			WithInput(core.GitCheckoutTimesInput).
 			IsPersistable().
 			View(AllVersion).
 			Doc(`The filesystem tree at this ref.`).
@@ -521,6 +525,7 @@ func (s *gitSchema) Install(srv *dagql.Server) {
 				dagql.Arg("includePreRelease").Doc(`Include pre-release tags when choosing the latest tag.`),
 			),
 		dagql.NodeFuncWithDynamicInputs("tree", s.commitTree, s.commitTreeCacheKey).FollowsFromInputs().
+			WithInput(core.GitCheckoutTimesInput).
 			IsPersistable().
 			Doc(`The filesystem tree at this commit.`).
 			Args(
@@ -804,83 +809,22 @@ func (s *gitSchema) git(ctx context.Context, parent dagql.ObjectResult[*core.Que
 			remote.User = url.User("git")
 		}
 
-		if args.SSHAuthSocket.Valid {
-			// A scoped socket is already an explicit, client-independent
-			// input; it is loaded by __gitRepository below.
-			if !args.SSHAuthSocketScoped {
-				var scopedSock dagql.ObjectResult[*core.Socket]
-				if err := srv.Select(ctx, srv.Root(), &scopedSock,
-					dagql.Selector{
-						Field: "host",
-					},
-					dagql.Selector{
-						Field: "_sshAuthSocket",
-						Args: []dagql.NamedInput{
-							{
-								Name:  "source",
-								Value: dagql.Opt(dagql.NewID[*core.Socket](sshAuthSocketID)),
-							},
-						},
-					},
-				); err != nil {
-					return inst, fmt.Errorf("failed to scope SSH auth socket: %w", err)
-				}
-				scopedSockID, err := scopedSock.ID()
-				if err != nil {
-					return inst, fmt.Errorf("scoped ssh auth socket ID: %w", err)
-				}
+		if args.SSHAuthSocket.Valid && args.SSHAuthSocketScoped {
+			break
+		}
 
-				// reinvoke this API with the scoped socket as an explicit arg so it shows up in the DAG
-				selectArgs := []dagql.NamedInput{
-					{
-						Name:  "url",
-						Value: dagql.NewString(remote.String()),
+		var scopedSock dagql.ObjectResult[*core.Socket]
+		if args.SSHAuthSocket.Valid {
+			if err := srv.Select(ctx, srv.Root(), &scopedSock,
+				dagql.Selector{Field: "host"},
+				dagql.Selector{
+					Field: "_sshAuthSocket",
+					Args: []dagql.NamedInput{
+						{Name: "source", Value: dagql.Opt(dagql.NewID[*core.Socket](sshAuthSocketID))},
 					},
-					{
-						Name:  "sshAuthSocket",
-						Value: dagql.Opt(dagql.NewID[*core.Socket](scopedSockID)),
-					},
-					{
-						Name:  "sshAuthSocketScoped",
-						Value: dagql.NewBoolean(true),
-					},
-				}
-				if args.Commit != "" {
-					selectArgs = append(selectArgs, dagql.NamedInput{
-						Name:  "commit",
-						Value: dagql.NewString(args.Commit),
-					})
-				}
-				if args.Ref != "" {
-					selectArgs = append(selectArgs, dagql.NamedInput{
-						Name:  "ref",
-						Value: dagql.NewString(args.Ref),
-					})
-				}
-				if args.KeepGitDir.Valid {
-					selectArgs = append(selectArgs, dagql.NamedInput{
-						Name:  "keepGitDir",
-						Value: dagql.Opt(args.KeepGitDir.Value),
-					})
-				}
-				if args.ExperimentalServiceHost.Valid {
-					selectArgs = append(selectArgs, dagql.NamedInput{
-						Name:  "experimentalServiceHost",
-						Value: dagql.Opt(dagql.NewID[*core.Service](experimentalServiceHostID)),
-					})
-				}
-				if args.SSHKnownHosts != "" {
-					selectArgs = append(selectArgs, dagql.NamedInput{
-						Name:  "sshKnownHosts",
-						Value: dagql.NewString(args.SSHKnownHosts),
-					})
-				}
-				err = srv.Select(ctx, parent, &inst, dagql.Selector{
-					Field: "git",
-					Args:  selectArgs,
-					View:  curCall.View,
-				})
-				return inst, err
+				},
+			); err != nil {
+				return inst, fmt.Errorf("failed to scope SSH auth socket: %w", err)
 			}
 		} else {
 			// No explicit socket: scope a default SSH auth socket from a client that
@@ -906,75 +850,45 @@ func (s *gitSchema) git(ctx context.Context, parent dagql.ObjectResult[*core.Que
 				break
 			}
 
-			// Scope that client's default SSH auth socket and reinvoke so it appears in the DAG.
-			var scopedSock dagql.ObjectResult[*core.Socket]
 			if err := srv.Select(sshSocketCtx, srv.Root(), &scopedSock,
-				dagql.Selector{
-					Field: "host",
-				},
-				dagql.Selector{
-					Field: "_sshAuthSocket",
-				},
+				dagql.Selector{Field: "host"},
+				dagql.Selector{Field: "_sshAuthSocket"},
 			); err != nil {
 				return inst, fmt.Errorf("failed to select SSH auth socket: %w", err)
 			}
-			scopedSockID, err := scopedSock.ID()
-			if err != nil {
-				return inst, fmt.Errorf("scoped ssh auth socket ID: %w", err)
-			}
-
-			// reinvoke this API with the socket as an explicit arg so it shows up in the DAG
-			selectArgs := []dagql.NamedInput{
-				{
-					Name:  "url",
-					Value: dagql.NewString(remote.String()),
-				},
-				{
-					Name:  "sshAuthSocket",
-					Value: dagql.Opt(dagql.NewID[*core.Socket](scopedSockID)),
-				},
-				{
-					Name:  "sshAuthSocketScoped",
-					Value: dagql.NewBoolean(true),
-				},
-			}
-			if args.Commit != "" {
-				selectArgs = append(selectArgs, dagql.NamedInput{
-					Name:  "commit",
-					Value: dagql.NewString(args.Commit),
-				})
-			}
-			if args.Ref != "" {
-				selectArgs = append(selectArgs, dagql.NamedInput{
-					Name:  "ref",
-					Value: dagql.NewString(args.Ref),
-				})
-			}
-			if args.KeepGitDir.Valid {
-				selectArgs = append(selectArgs, dagql.NamedInput{
-					Name:  "keepGitDir",
-					Value: dagql.Opt(args.KeepGitDir.Value),
-				})
-			}
-			if args.ExperimentalServiceHost.Valid {
-				selectArgs = append(selectArgs, dagql.NamedInput{
-					Name:  "experimentalServiceHost",
-					Value: dagql.Opt(dagql.NewID[*core.Service](experimentalServiceHostID)),
-				})
-			}
-			if args.SSHKnownHosts != "" {
-				selectArgs = append(selectArgs, dagql.NamedInput{
-					Name:  "sshKnownHosts",
-					Value: dagql.NewString(args.SSHKnownHosts),
-				})
-			}
-			err = srv.Select(ctx, parent, &inst, dagql.Selector{
-				Field: "git",
-				Args:  selectArgs,
-				View:  curCall.View,
-			})
-			return inst, err
 		}
+
+		scopedSockID, err := scopedSock.ID()
+		if err != nil {
+			return inst, fmt.Errorf("scoped ssh auth socket ID: %w", err)
+		}
+
+		selectArgs := []dagql.NamedInput{
+			{Name: "url", Value: dagql.NewString(remote.String())},
+			{Name: "sshAuthSocket", Value: dagql.Opt(dagql.NewID[*core.Socket](scopedSockID))},
+			{Name: "sshAuthSocketScoped", Value: dagql.NewBoolean(true)},
+		}
+		if args.Commit != "" {
+			selectArgs = append(selectArgs, dagql.NamedInput{Name: "commit", Value: dagql.NewString(args.Commit)})
+		}
+		if args.Ref != "" {
+			selectArgs = append(selectArgs, dagql.NamedInput{Name: "ref", Value: dagql.NewString(args.Ref)})
+		}
+		if args.KeepGitDir.Valid {
+			selectArgs = append(selectArgs, dagql.NamedInput{Name: "keepGitDir", Value: dagql.Opt(args.KeepGitDir.Value)})
+		}
+		if args.ExperimentalServiceHost.Valid {
+			selectArgs = append(selectArgs, dagql.NamedInput{Name: "experimentalServiceHost", Value: dagql.Opt(dagql.NewID[*core.Service](experimentalServiceHostID))})
+		}
+		if args.SSHKnownHosts != "" {
+			selectArgs = append(selectArgs, dagql.NamedInput{Name: "sshKnownHosts", Value: dagql.NewString(args.SSHKnownHosts)})
+		}
+		err = srv.Select(ctx, parent, &inst, dagql.Selector{
+			Field: "git",
+			Args:  selectArgs,
+			View:  curCall.View,
+		})
+		return inst, err
 	case gitutil.HTTPProtocol, gitutil.HTTPSProtocol, gitutil.EntireProtocol:
 		if !args.HTTPAuthToken.Valid && !args.HTTPAuthHeader.Valid {
 			// For HTTP and Entire refs, try to load client credentials from the git helper.
@@ -1175,7 +1089,12 @@ func (creds implicitGitCredentials) repository(ctx context.Context) (inst dagql.
 // argument, so that it shows in the DAG.
 func (creds implicitGitCredentials) repositoryWithSecret(ctx context.Context, secretName string) (inst dagql.ObjectResult[*core.GitRepository], _ error) {
 	var authToken dagql.ObjectResult[*core.Secret]
-	if err := creds.srv.Select(creds.authCtx, creds.srv.Root(), &authToken,
+	// The client that gave the credentials is never a module, so the secret is
+	// made in the namespace of a client that is not one, as that client's own
+	// setSecret is. Without the mark, a module's call that asked for the
+	// repository would give it the module's namespace, which holds the commit
+	// the module was loaded at, since authCtx replaces only the metadata.
+	if err := creds.srv.Select(core.ContextWithNonModuleClientResource(creds.authCtx), creds.srv.Root(), &authToken,
 		dagql.Selector{
 			Field: "setSecret",
 			Args: []dagql.NamedInput{
@@ -1543,6 +1462,11 @@ func calcGitContentDigest(gitRef *core.GitRef, args treeArgs) (digest.Digest, er
 		// The returned Directory may include or exclude .git based on both the
 		// repository keepGitDir option and tree(discardGitDir: ...).
 		strconv.FormatBool(keepsGitDir),
+
+		// How the checkout times its files. The same commit checked out by an
+		// engine that gave every file one fixed time has other times, and must
+		// not share a content digest, and so an equivalence class, with this one.
+		core.GitCheckoutTimesDigestEntry,
 	}
 
 	if keepsGitDir {

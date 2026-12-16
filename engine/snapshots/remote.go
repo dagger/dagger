@@ -424,8 +424,8 @@ func (cm *snapshotManager) registerExportLayer(parentSnapshotID, snapshotID stri
 	}
 	cm.mu.Lock()
 	defer cm.mu.Unlock()
-	cm.importedLayerByBlob[ImportedLayerBlobKey{ParentSnapshotID: parentSnapshotID, BlobDigest: desc.Digest}] = snapshotID
-	cm.importedLayerByDiff[ImportedLayerDiffKey{ParentSnapshotID: parentSnapshotID, DiffID: diffID}] = snapshotID
+	cm.setImportedByBlobLocked(ImportedLayerBlobKey{ParentSnapshotID: parentSnapshotID, BlobDigest: desc.Digest}, snapshotID)
+	cm.setImportedByDiffLocked(ImportedLayerDiffKey{ParentSnapshotID: parentSnapshotID, DiffID: diffID}, snapshotID)
 	cm.layerImportedLocked()
 	return nil
 }

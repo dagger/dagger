@@ -114,6 +114,13 @@ type Server struct {
 	// cloudReach remembers whether this engine reaches the Cloud URLs clients
 	// hand it, so each session need not probe.
 	cloudReach cloudReachability
+	// gitRemoteHead overrides core.GitRemoteHead when set, for tests.
+	gitRemoteHead func(ctx context.Context, remote string) (string, error)
+
+	// agentIndex is the engine-wide index of live agents by handle, shared by
+	// every session's agent registry so any client holding a handle can
+	// address the agent (Query.agent). Nil disables cross-session lookup.
+	agentIndex *core.AgentIndex
 
 	//
 	// state directory/db paths
@@ -233,6 +240,7 @@ type Server struct {
 	dagqlCacheMaxEstimatedBytes    int64
 	dagqlCacheTargetEstimatedBytes int64
 	metadataPruneMonitorBlocked    atomic.Bool
+	memoryReturner                 memoryReturner
 
 	shutdownCtx    context.Context
 	shutdownCancel context.CancelCauseFunc
@@ -331,6 +339,8 @@ func NewServer(ctx context.Context, opts *NewServerOpts) (*Server, error) {
 		stateDiscarded: cfg.State.Discarded,
 
 		locker: locker.New(),
+
+		agentIndex: core.NewAgentIndex(),
 	}
 	if opts.EngineEvents != nil {
 		srv.engineEventExport = opts.EngineEvents
@@ -340,7 +350,7 @@ func NewServer(ctx context.Context, opts *NewServerOpts) (*Server, error) {
 	srv.shutdownCtx, srv.shutdownCancel = context.WithCancelCause(context.Background())
 
 	var err error
-	if err := srv.configureLocalCacheGC(cfg.GC, ociCfg.GCConfig); err != nil {
+	if err := srv.configureLocalCacheGC(cfg.GC, ociCfg.GCConfig, configureEngineMemory()); err != nil {
 		return nil, err
 	}
 
@@ -687,8 +697,8 @@ func loadSecretSalt(rootDir string) ([]byte, error) {
 	return secretSalt, nil
 }
 
-func (srv *Server) configureLocalCacheGC(gcConfig config.GCConfig, workerGCConfig bkconfig.GCConfig) error {
-	enabled, maximum, target, err := resolveDagqlCacheGCConfig(gcConfig, workerGCConfig)
+func (srv *Server) configureLocalCacheGC(gcConfig config.GCConfig, workerGCConfig bkconfig.GCConfig, memory int64) error {
+	enabled, maximum, target, err := resolveDagqlCacheGCConfig(gcConfig, workerGCConfig, memory)
 	if err != nil {
 		return err
 	}
@@ -847,7 +857,11 @@ func (srv *Server) initLocalCacheStateOnce(ctx context.Context, cfg config.Confi
 
 	srv.snapshotGarbage = newSnapshotGarbage(srv.containerdMetaDB, srv.workerCache)
 	snapshotGC := srv.snapshotGarbage.Collect
-	cacheOpts := []dagql.CacheOption{dagql.WithEngineInstanceID(srv.engineInstanceID), dagql.WithPartPrefetchRoom(srv.partPrefetchRoom)}
+	cacheOpts := []dagql.CacheOption{
+		dagql.WithEngineInstanceID(srv.engineInstanceID),
+		dagql.WithPartPrefetchRoom(srv.partPrefetchRoom),
+		dagql.WithExternalBytes(snapshotMemoryBytes(srv.workerCache)),
+	}
 	if srv.engineEvents != nil {
 		cacheOpts = append(cacheOpts, dagql.WithOwedPartReport(srv.emitPartsEvent))
 		cacheOpts = append(cacheOpts, dagql.WithPartReadReport(srv.emitReadEvent))
@@ -1090,13 +1104,26 @@ func (srv *Server) Clients() []string {
 // NoFreelistSync/NoGrowSync, SQLite synchronous=OFF) for performance, and the
 // stop does not sync them either; see the comment at the end.
 //
+// The stop abandons a garbage collection that's running
+// (backgroundGCContext). The exception is one already removing snapshot
+// directories: containerd finishes those whatever the context, and a stop
+// that keeps its state waits for them.
+//
+// The stop runs no collection of its own beyond the cache volume directory's:
+// it neither prunes the dagql cache nor collects snapshot garbage. A pass can
+// take longer than the stop's whole budget (it sizes what the sessions wrote
+// before it removes anything), and a stop that overran its budget would save
+// nothing, so the next engine would discard the state. The cost is that the
+// stop can save a cache above its limits and leave snapshot garbage on disk.
+// They stay until the next engine's first pass, which runs a second after it
+// starts, prunes the cache and collects the snapshot garbage.
+//
 // When the state directory is discarded (stateDiscarded), nothing reads it
 // again, so the stop does only what outlives the engine: the remote cache
 // exports, the sessions' end and the telemetry flushes, and the cache volume
-// directory's collection and close. It doesn't wait for a garbage collection
-// that's running, which is abandoned, and it neither prunes, saves the cache,
-// closes the DBs, releases read-only mounts nor releases the network
-// namespaces.
+// directory's collection and close. It doesn't wait for the abandoned
+// collection to let go, and it doesn't save the cache, close the DBs, release
+// read-only mounts nor release the network namespaces.
 func (srv *Server) GracefulStop(ctx context.Context) error {
 	srv.BeginGracefulStop()
 
@@ -1171,7 +1198,8 @@ func (srv *Server) GracefulStop(ctx context.Context) error {
 
 	discard := srv.stateDiscarded
 	if srv.engineCache != nil && !discard {
-		// A scheduled garbage collection holds gcmu while it runs.
+		// A garbage collection holds gcmu while it runs, an abandoned one
+		// until it reaches its next check of its context.
 		stopPhase("wait for garbage collection", srv.gcmu.Lock)
 		defer srv.gcmu.Unlock()
 	}
@@ -1214,8 +1242,7 @@ func (srv *Server) GracefulStop(ctx context.Context) error {
 	}
 
 	// Shared read-only mounts nobody is using, and the releases running in
-	// the background, are released before the final collection and before
-	// the metadata DBs close.
+	// the background, are released before the metadata DBs close.
 	if releaser, ok := srv.workerCache.(bkcache.ReadOnlyMountReleaser); ok && !discard {
 		stopPhase("wait for read-only mount releases", releaser.WaitForBackgroundReleases)
 	}
@@ -1318,27 +1345,21 @@ func (srv *Server) GracefulStop(ctx context.Context) error {
 }
 
 // collectAtStop runs the stop's garbage collection, as one stop phase: the
-// prune, or, with the state discarded, only the part of it that outlives the
-// engine, the cache volume directory's collection, which keeps the volumes
-// handed to the next engine within their capacity.
+// cache volume directory's collection, which keeps the volumes handed to the
+// next engine within their capacity. It's cheap, and it has to happen at the
+// stop, since no later pass runs in this engine.
+//
+// The stop neither prunes the dagql cache nor collects snapshot garbage,
+// whether it keeps its state or not (see GracefulStop).
 func (srv *Server) collectAtStop(ctx context.Context, stopPhase func(string, func())) (err error) {
-	if !srv.localCacheGCEnabled {
+	if !srv.localCacheGCEnabled || srv.cacheVolumeDir == nil {
 		return nil
 	}
-	switch {
-	case !srv.stateDiscarded && srv.engineCache != nil:
-		stopPhase("prune local cache", func() {
-			if gcErr := srv.gcLocked(ctx, localCacheGCGracefulShutdown); gcErr != nil {
-				err = fmt.Errorf("failed to prune local cache during graceful shutdown: %w", gcErr)
-			}
-		})
-	case srv.stateDiscarded && srv.cacheVolumeDir != nil:
-		stopPhase("collect cache volume directory", func() {
-			if gcErr := srv.collectCacheVolumeDirAtShutdown(ctx); gcErr != nil {
-				err = fmt.Errorf("failed to collect cache volume directory during graceful shutdown: %w", gcErr)
-			}
-		})
-	}
+	stopPhase("collect cache volume directory", func() {
+		if gcErr := srv.collectCacheVolumeDirAtShutdown(ctx); gcErr != nil {
+			err = fmt.Errorf("failed to collect cache volume directory during graceful shutdown: %w", gcErr)
+		}
+	})
 	return err
 }
 
@@ -1416,11 +1437,13 @@ func (srv *Server) DagqlCacheEntries() int {
 	return srv.engineCache.Size()
 }
 
-func (srv *Server) DagqlCacheMetadataEstimatedBytes() int64 {
+// DagqlCacheMetadataEstimate returns the engine cache's metadata estimate: the
+// counts it is built from, each byte term and the total, read together.
+func (srv *Server) DagqlCacheMetadataEstimate() dagql.CacheMetadataEstimate {
 	if srv.engineCache == nil {
-		return 0
+		return dagql.CacheMetadataEstimate{}
 	}
-	return srv.engineCache.MetadataEstimate().EstimatedBytes
+	return srv.engineCache.MetadataEstimate()
 }
 
 func (srv *Server) DagqlCacheEntryStats() dagql.CacheEntryStats {
@@ -1510,4 +1533,43 @@ func (srv *Server) activeClientIDs() map[string]bool {
 	}
 
 	return keep
+}
+
+// snapshotMemoryBytes returns the function that reports what the engine holds in
+// memory for its snapshots, which the dagql cache counts in its estimate: the
+// metadata databases of containerd, which are in memory (internal/fastbolt),
+// and the maps of the snapshot manager.
+func snapshotMemoryBytes(manager bkcache.SnapshotManager) func() int64 {
+	return func() int64 {
+		return bolt.TotalMemoryBytes() + manager.MemoryBytes()
+	}
+}
+
+// ExternalMemory is what the engine holds in memory for its snapshots, by
+// source: the maps of the snapshot manager, in the groups that add up to them,
+// and the metadata databases of containerd.
+type ExternalMemory struct {
+	SnapshotManagerParts []bkcache.MemoryPart
+	MetadataDB           int64
+}
+
+// SnapshotManager returns the sum of the parts of the snapshot manager's maps.
+func (m ExternalMemory) SnapshotManager() int64 {
+	var n int64
+	for _, part := range m.SnapshotManagerParts {
+		n += part.Bytes
+	}
+	return n
+}
+
+// ExternalMemory returns the two sources of what snapshotMemoryBytes reports,
+// the snapshot manager with its parts, and the metadata databases of containerd,
+// each read once.
+func (srv *Server) ExternalMemory() ExternalMemory {
+	var m ExternalMemory
+	if parter, ok := srv.workerCache.(interface{ MemoryParts() []bkcache.MemoryPart }); ok {
+		m.SnapshotManagerParts = parter.MemoryParts()
+	}
+	m.MetadataDB = bolt.TotalMemoryBytes()
+	return m
 }

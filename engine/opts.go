@@ -313,6 +313,14 @@ type ClientMetadata struct {
 	// headers.
 	InertAttachables bool `json:"-"`
 
+	// NoSecretPlaintext, set on a DangEval snippet's nested client, refuses
+	// its Secret.plaintext selections, so a snippet can't read a secret
+	// into the open (a file, its output) by accident. Passing the Secret
+	// itself (withSecretVariable, withMountedSecret, ...) still works: the
+	// engine reads those plaintexts internally, not through the API field.
+	// Engine-internal: never read from client headers.
+	NoSecretPlaintext bool `json:"-"`
+
 	// Profile enables engine wall-clock profiling (wcprof) for the duration
 	// of this client's work. Experimental; the recorded events are retrieved
 	// via the engine debug endpoints.

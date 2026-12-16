@@ -136,10 +136,11 @@ func TestProtectedSpanProcessorSplitsSpansWithLiveProcessor(t *testing.T) {
 
 // A span that ends reporting cache state, as a lazy evaluation's span and a
 // call's span do, is how the remote cache learns the cache, and the session
-// declares how many it ended. So it takes the protected lane from its start,
-// however full the ordinary queue is, even when its call's frame was too large
-// to ride on the span.
-func TestCacheSpansSurviveOrdinaryQueueOverflow(t *testing.T) {
+// declares how many it ended. A check's span carries its verdict at its end: a
+// lost one leaves a finished check reading as running. So each takes the
+// protected lane from its start, however full the ordinary queue is, even when
+// its call's frame was too large to ride on the span.
+func TestProtectedSpansSurviveOrdinaryQueueOverflow(t *testing.T) {
 	t.Parallel()
 	calls := &spanCapture{}
 	others := &spanCapture{gate: make(chan struct{})}
@@ -163,6 +164,9 @@ func TestCacheSpansSurviveOrdinaryQueueOverflow(t *testing.T) {
 		attribute.String(otelgo.DagDigestAttr, "xxh3:blob"),
 		attribute.StringSlice(otelgo.DagInputsAttr, []string{"xxh3:contents"}),
 	))
+	_, check := tracer.Start(t.Context(), "go:test", trace.WithAttributes(
+		attribute.String(otelgo.CheckNameAttr, "go:test"),
+	))
 	// Export the start snapshots before the ends exist: a batch holding both
 	// would coalesce them into the end alone.
 	require.NoError(t, protected.ForceFlush(t.Context()))
@@ -171,17 +175,20 @@ func TestCacheSpansSurviveOrdinaryQueueOverflow(t *testing.T) {
 	lazy.End()
 	call.SetAttributes(attribute.String(telemetryattrs.CacheResultIDAttr, "8"))
 	call.End()
+	check.End()
 	close(others.gate)
 	require.NoError(t, tp.Shutdown(t.Context()))
 
 	_, got := calls.snapshot()
 	live := map[string]int{}
+	ends := map[string]int{}
 	ended := map[string]string{}
 	for _, span := range got {
 		if span.EndTime().Before(span.StartTime()) {
 			live[span.Name()]++
 			continue
 		}
+		ends[span.Name()]++
 		for _, kv := range span.Attributes() {
 			if kv.Key == telemetryattrs.CacheResultIDAttr {
 				ended[span.Name()] = kv.Value.AsString()
@@ -189,11 +196,12 @@ func TestCacheSpansSurviveOrdinaryQueueOverflow(t *testing.T) {
 		}
 	}
 	require.Equal(t, map[string]string{"resume withExec": "7", "Query.blob": "8"}, ended)
-	require.Equal(t, map[string]int{"resume withExec": 1, "Query.blob": 1}, live,
+	require.Equal(t, map[string]int{"resume withExec": 1, "Query.blob": 1, "go:test": 1}, ends)
+	require.Equal(t, map[string]int{"resume withExec": 1, "Query.blob": 1, "go:test": 1}, live,
 		"the start snapshots take the same lane, so none can land after the end")
 	_, ordinary := others.snapshot()
 	for _, span := range ordinary {
-		require.Equal(t, "Glob", span.Name(), "cache spans must not reach the ordinary processor")
+		require.Equal(t, "Glob", span.Name(), "protected spans must not reach the ordinary processor")
 	}
 }
 

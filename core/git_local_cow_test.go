@@ -371,8 +371,12 @@ func TestCleanGitWorktree(t *testing.T) {
 	require.NoError(t, os.WriteFile(filepath.Join(checkout, ".git", "info", "exclude"), []byte("*.log\n"), 0644))
 	edit := func(dir string) {
 		file := filepath.Join(dir, "file")
+		// The checkout times the file by its object ID: put that time back on
+		// the edit, so that only its content tells it from the original.
+		info, err := os.Stat(file)
+		require.NoError(t, err)
 		require.NoError(t, os.WriteFile(file, []byte("TIP"), 0644)) // same size as "tip"
-		require.NoError(t, unix.UtimesNanoAt(unix.AT_FDCWD, file, gitCheckoutTimes(), 0))
+		require.NoError(t, os.Chtimes(file, info.ModTime(), info.ModTime()))
 		require.NoError(t, os.Remove(filepath.Join(dir, "executable")))
 		require.NoError(t, os.WriteFile(filepath.Join(dir, "untracked"), []byte("untracked"), 0644))
 		require.NoError(t, os.MkdirAll(filepath.Join(dir, "new", "dir"), 0755))

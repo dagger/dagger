@@ -23,6 +23,13 @@ func (s *agentIdentityTestServer) Agents(context.Context) (*core.AgentRuntimes, 
 
 func agentIdentitySession(t *testing.T, cache *dagql.Cache, name string) (context.Context, *dagql.Server, *core.AgentRuntimes) {
 	t.Helper()
+	return agentIdentitySessionWithIndex(t, cache, name, nil)
+}
+
+// agentIdentitySessionWithIndex is agentIdentitySession for one of several
+// sessions sharing an engine-wide agent index.
+func agentIdentitySessionWithIndex(t *testing.T, cache *dagql.Cache, name string, index *core.AgentIndex) (context.Context, *dagql.Server, *core.AgentRuntimes) {
+	t.Helper()
 	md := &engine.ClientMetadata{ClientID: name, SessionID: name}
 	var newLease func(engine.ClientLeaseKind, string) *engine.ClientLifecycleLease
 	newLease = func(kind engine.ClientLeaseKind, owner string) *engine.ClientLifecycleLease {
@@ -37,7 +44,7 @@ func agentIdentitySession(t *testing.T, cache *dagql.Cache, name string) (contex
 	ctx, err := engine.ContextWithClientScope(t.Context(), scope)
 	require.NoError(t, err)
 	ctx = dagql.ContextWithCache(ctx, cache)
-	agents := core.NewAgentRuntimes()
+	agents := core.NewAgentRuntimesWithIndex(index)
 	t.Cleanup(func() { require.NoError(t, agents.KillAll(context.Background(), fmt.Errorf("test complete"))) })
 	server := &agentIdentityTestServer{
 		compositionTestServer: &compositionTestServer{currentTypeDefsTestServer: &currentTypeDefsTestServer{mainClient: md}},

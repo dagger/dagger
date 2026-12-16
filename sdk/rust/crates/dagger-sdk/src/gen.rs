@@ -819,6 +819,7 @@ impl Agent {
     }
     /// The opaque runtime handle minted by the spawn that created this agent.
     /// It is the same value the agent's loop span publishes as dagger.io/agent.id, so a client can correlate the agent with what it discovers in the trace. Two spawns of an identical composition have different handles; a display name is shared freely.
+    /// The handle is a capability: any client of the engine that holds it can address the live agent with the top-level agent(handle:) lookup.
     pub async fn handle(&self) -> Result<String, DaggerError> {
         let query = self.selection.select("handle");
         query.execute(self.graphql_client.clone()).await
@@ -838,6 +839,7 @@ impl Agent {
     /// The conversation the agent was spawned from: the tools, workspace and message history its loop started with.
     /// Fixed by the spawn; stepping does not move it (see snapshot for the latest committed step). Its workspace is the baseline the agent's own changes are measured from.
     /// For an agent restored under a handle, this is the conversation it was restored from.
+    /// Only the session that owns the agent may read it: the conversation is bound to that session's resources. Another session can read the agent's current conversation, not its seed, with messages or transcript.
     pub fn seed(&self) -> Llm {
         let query = self.selection.select("seed");
         Llm {
@@ -849,9 +851,51 @@ impl Agent {
     /// The conversation as of the last committed step: immutable, branchable, persistable.
     /// The seed conversation if the agent never stepped.
     /// Branching from it does not affect the agent.
+    /// Only the session that owns the agent may read it: the conversation is bound to that session's resources. From another session, read the conversation's data with messages or transcript instead.
     pub fn snapshot(&self) -> Llm {
         let query = self.selection.select("snapshot");
         Llm {
+            proc: self.proc.clone(),
+            selection: query,
+            graphql_client: self.graphql_client.clone(),
+        }
+    }
+    /// The conversation's message history as of the last committed step, as structured messages: what snapshot's messages would return.
+    /// The seed conversation's messages if the agent never stepped. Unlike snapshot, readable from any session that holds the agent, including one that looked it up with the top-level agent(handle:).
+    /// Not to be confused with message(ref:), which looks up one message sent to the agent's mailbox.
+    pub async fn messages(&self) -> Result<Vec<LlmMessage>, DaggerError> {
+        let query = self.selection.select("messages");
+        let query = query.select("id");
+        let ids: Vec<Id> = query.execute(self.graphql_client.clone()).await?;
+        Ok(ids
+            .into_iter()
+            .map(|id| LlmMessage {
+                proc: self.proc.clone(),
+                selection: crate::querybuilder::query()
+                    .select("node")
+                    .arg("id", &id.0)
+                    .inline_fragment("LLMMessage"),
+                graphql_client: self.graphql_client.clone(),
+            })
+            .collect())
+    }
+    /// The message history as of the last committed step, rendered as a plain-text transcript: what snapshot's transcript would return.
+    /// Readable from any session that holds the agent, like messages.
+    pub async fn transcript(&self) -> Result<String, DaggerError> {
+        let query = self.selection.select("transcript");
+        query.execute(self.graphql_client.clone()).await
+    }
+    /// The text of the model's most recent reply as of the last committed step: what snapshot's lastReply would return.
+    /// Readable from any session that holds the agent, like messages.
+    pub async fn last_reply(&self) -> Result<String, DaggerError> {
+        let query = self.selection.select("lastReply");
+        query.execute(self.graphql_client.clone()).await
+    }
+    /// The cumulative token usage of the conversation as of the last committed step, summed across every API call: what snapshot's tokenUsage would return.
+    /// Readable from any session that holds the agent, like messages.
+    pub fn token_usage(&self) -> LlmTokenUsage {
+        let query = self.selection.select("tokenUsage");
+        LlmTokenUsage {
             proc: self.proc.clone(),
             selection: query,
             graphql_client: self.graphql_client.clone(),
@@ -6828,7 +6872,8 @@ pub struct DirectorySearchOpts<'a> {
     /// Enable case-insensitive matching.
     #[builder(setter(into, strip_option), default)]
     pub insensitive: Option<bool>,
-    /// Limit the number of results to return
+    /// Limit the number of results to return.
+    /// Without a limit, a search matching more than 2000 results fails; a limit replaces that cap, truncating the results instead. Either way, a search whose results (paths, matched lines and submatches) exceed about 8 MiB fails.
     #[builder(setter(into, strip_option), default)]
     pub limit: Option<isize>,
     /// Interpret the pattern as a literal string instead of a regular expression.
@@ -7100,6 +7145,8 @@ impl Directory {
     /// # Arguments
     ///
     /// * `pattern` - The text to match.
+    ///
+    /// A pattern matching too much fails the search: more than 2000 results without a limit, or results over about 8 MiB with or without one (see limit).
     /// * `opt` - optional argument, see inner type for documentation, use <func>_opts to use
     pub async fn search(
         &self,
@@ -7127,6 +7174,8 @@ impl Directory {
     /// # Arguments
     ///
     /// * `pattern` - The text to match.
+    ///
+    /// A pattern matching too much fails the search: more than 2000 results without a limit, or results over about 8 MiB with or without one (see limit).
     /// * `opt` - optional argument, see inner type for documentation, use <func>_opts to use
     pub async fn search_opts<'a>(
         &self,
@@ -9296,7 +9345,8 @@ pub struct FileSearchOpts<'a> {
     /// Enable case-insensitive matching.
     #[builder(setter(into, strip_option), default)]
     pub insensitive: Option<bool>,
-    /// Limit the number of results to return
+    /// Limit the number of results to return.
+    /// Without a limit, a search matching more than 2000 results fails; a limit replaces that cap, truncating the results instead. Either way, a search whose results (paths, matched lines and submatches) exceed about 8 MiB fails.
     #[builder(setter(into, strip_option), default)]
     pub limit: Option<isize>,
     /// Interpret the pattern as a literal string instead of a regular expression.
@@ -9508,6 +9558,8 @@ impl File {
     /// # Arguments
     ///
     /// * `pattern` - The text to match.
+    ///
+    /// A pattern matching too much fails the search: more than 2000 results without a limit, or results over about 8 MiB with or without one (see limit).
     /// * `opt` - optional argument, see inner type for documentation, use <func>_opts to use
     pub async fn search(
         &self,
@@ -9535,6 +9587,8 @@ impl File {
     /// # Arguments
     ///
     /// * `pattern` - The text to match.
+    ///
+    /// A pattern matching too much fails the search: more than 2000 results without a limit, or results over about 8 MiB with or without one (see limit).
     /// * `opt` - optional argument, see inner type for documentation, use <func>_opts to use
     pub async fn search_opts<'a>(
         &self,
@@ -17499,6 +17553,23 @@ impl Query {
             graphql_client: self.graphql_client.clone(),
         }
     }
+    /// Look up a live agent by its runtime handle, in this session or any other session of the engine.
+    /// The handle is the capability: any client of the engine that holds an agent's handle may address it, as published on its loop span as dagger.io/agent.id. Fails if the handle names no live agent: one that was never spawned or restored, or whose owning session has ended. An agent of this session is found first; otherwise a handle restored into more than one other session is ambiguous, and refused.
+    /// The agent still lives in, and dies with, the session that spawned it: messages sent from here are consumed by its loop in that session, and traced there. The returned agent stays bound to that one instance; once its session ends, it names no live agent, even if another session restores the same handle. Verbs that exchange session-bound values with an agent of another session (seed, snapshot, reseed, notify across sessions) are not supported yet: read its conversation with messages, transcript, lastReply and tokenUsage instead. Blocking waits across sessions are not checked for deadlock cycles.
+    /// Unlike LLM.agent, which reconstructs an agent value without checking it, this is the checked lookup.
+    ///
+    /// # Arguments
+    ///
+    /// * `handle` - The opaque runtime handle minted by the spawn that created the agent.
+    pub fn agent(&self, handle: impl Into<String>) -> Agent {
+        let mut query = self.selection.select("agent");
+        query = query.arg("handle", handle.into());
+        Agent {
+            proc: self.proc.clone(),
+            selection: query,
+            graphql_client: self.graphql_client.clone(),
+        }
+    }
     /// Initialize a JSON value
     pub fn json(&self) -> JsonValue {
         let query = self.selection.select("json");
@@ -19577,10 +19648,10 @@ pub struct WorkspaceWithCommitsFromOpts<'a> {
 }
 #[derive(Builder, Debug, PartialEq)]
 pub struct WorkspaceWithCommitOpts<'a> {
-    /// Author and committer email. Defaults to git config user.email in the calling client's working directory, otherwise dagger@localhost.
+    /// Author and committer email. Defaults to git config user.email in the calling client's working directory, otherwise dagger@localhost. A module or agent gets that default only with the owner's approval, otherwise <agent>@<trace ID>.
     #[builder(setter(into, strip_option), default)]
     pub author_email: Option<&'a str>,
-    /// Author and committer name. Defaults to git config user.name in the calling client's working directory, otherwise Dagger.
+    /// Author and committer name. Defaults to git config user.name in the calling client's working directory, otherwise Dagger. A module or agent gets that default only with the owner's approval, otherwise the asking agent's name.
     #[builder(setter(into, strip_option), default)]
     pub author_name: Option<&'a str>,
     /// Add a Signed-off-by trailer using the commit author's name and email.
@@ -19619,7 +19690,8 @@ pub struct WorkspaceSearchOpts<'a> {
     /// Enable case-insensitive matching.
     #[builder(setter(into, strip_option), default)]
     pub insensitive: Option<bool>,
-    /// Limit the number of results to return
+    /// Limit the number of results to return.
+    /// Without a limit, a search matching more than 2000 results fails; a limit replaces that cap, truncating the results instead. Either way, a search whose results (paths, matched lines and submatches) exceed about 8 MiB fails.
     #[builder(setter(into, strip_option), default)]
     pub limit: Option<isize>,
     /// Interpret the pattern as a literal string instead of a regular expression.
@@ -20001,7 +20073,7 @@ impl Workspace {
     /// Integrate source commits into this workspace and return the result, preserving this workspace's uncommitted changes and metadata.
     /// Fast-forward when the selected commits include all new ancestors of their tip; otherwise cherry-pick them oldest first. Already integrated commits and patches already present are skipped. Any conflict fails the operation. Source uncommitted changes are not transferred; merge them explicitly if needed. Use compareCommitsFrom to preview the integration.
     /// A local receiver is snapshotted automatically; untracked files require interactive approval. The checkout is not modified. Export the result with an explicit path to write it to a checkout.
-    /// Cherry-picks preserve the source author and author date, use the calling client's Git config for committer identity, and reuse the source committer date for reproducible hashes. Origin trailers track cherry-picked commits. Divergent merge commits require manual integration.
+    /// Cherry-picks preserve the source author and author date, use the calling client's Git config for committer identity, and reuse the source committer date for reproducible hashes. When a module or an agent pulls, that identity is used only with the owner's approval, otherwise the commits are attributed to the agent that asked (see withCommit); a fast-forward commits nothing and needs no committer. Origin trailers track cherry-picked commits. Divergent merge commits require manual integration.
     ///
     /// # Arguments
     ///
@@ -20025,7 +20097,7 @@ impl Workspace {
     /// Integrate source commits into this workspace and return the result, preserving this workspace's uncommitted changes and metadata.
     /// Fast-forward when the selected commits include all new ancestors of their tip; otherwise cherry-pick them oldest first. Already integrated commits and patches already present are skipped. Any conflict fails the operation. Source uncommitted changes are not transferred; merge them explicitly if needed. Use compareCommitsFrom to preview the integration.
     /// A local receiver is snapshotted automatically; untracked files require interactive approval. The checkout is not modified. Export the result with an explicit path to write it to a checkout.
-    /// Cherry-picks preserve the source author and author date, use the calling client's Git config for committer identity, and reuse the source committer date for reproducible hashes. Origin trailers track cherry-picked commits. Divergent merge commits require manual integration.
+    /// Cherry-picks preserve the source author and author date, use the calling client's Git config for committer identity, and reuse the source committer date for reproducible hashes. When a module or an agent pulls, that identity is used only with the owner's approval, otherwise the commits are attributed to the agent that asked (see withCommit); a fast-forward commits nothing and needs no committer. Origin trailers track cherry-picked commits. Divergent merge commits require manual integration.
     ///
     /// # Arguments
     ///
@@ -20059,7 +20131,7 @@ impl Workspace {
     /// Create a Git commit from a changeset and return a stable workspace with HEAD advanced.
     /// The changeset is three-way merged into both HEAD and the frozen working tree. Compatible unselected edits remain uncommitted; incoming changes need not already be in the working tree. Conflicts with either tree fail without modifying the workspace. Empty changesets, or changes already present in HEAD, fail with nothing to commit.
     /// A local workspace is snapshotted automatically before committing; untracked files require interactive approval. The host checkout is not modified.
-    /// Missing author fields are resolved from Git config in the calling client's working directory at commit time, then recorded explicitly for reproducible commits. Unconfigured fields default to Dagger and dagger@localhost.
+    /// Missing author fields are resolved from Git config in the calling client's working directory at commit time, then recorded explicitly for reproducible commits. Unconfigured fields default to Dagger and dagger@localhost. When a module or an agent commits, that identity is used only with the owner's approval; if it is denied or cannot be asked, the commit is attributed to the agent that asked, as <agent>@<trace ID> named for the agent (for a module without an agent, the module's name; otherwise dagger), or as Dagger <dagger@localhost> outside a trace.
     ///
     /// # Arguments
     ///
@@ -20092,7 +20164,7 @@ impl Workspace {
     /// Create a Git commit from a changeset and return a stable workspace with HEAD advanced.
     /// The changeset is three-way merged into both HEAD and the frozen working tree. Compatible unselected edits remain uncommitted; incoming changes need not already be in the working tree. Conflicts with either tree fail without modifying the workspace. Empty changesets, or changes already present in HEAD, fail with nothing to commit.
     /// A local workspace is snapshotted automatically before committing; untracked files require interactive approval. The host checkout is not modified.
-    /// Missing author fields are resolved from Git config in the calling client's working directory at commit time, then recorded explicitly for reproducible commits. Unconfigured fields default to Dagger and dagger@localhost.
+    /// Missing author fields are resolved from Git config in the calling client's working directory at commit time, then recorded explicitly for reproducible commits. Unconfigured fields default to Dagger and dagger@localhost. When a module or an agent commits, that identity is used only with the owner's approval; if it is denied or cannot be asked, the commit is attributed to the agent that asked, as <agent>@<trace ID> named for the agent (for a module without an agent, the module's name; otherwise dagger), or as Dagger <dagger@localhost> outside a trace.
     ///
     /// # Arguments
     ///
@@ -20316,6 +20388,8 @@ impl Workspace {
     /// # Arguments
     ///
     /// * `pattern` - The text to match.
+    ///
+    /// A pattern matching too much fails the search: more than 2000 results without a limit, or results over about 8 MiB with or without one (see limit).
     /// * `opt` - optional argument, see inner type for documentation, use <func>_opts to use
     pub async fn search(
         &self,
@@ -20344,6 +20418,8 @@ impl Workspace {
     /// # Arguments
     ///
     /// * `pattern` - The text to match.
+    ///
+    /// A pattern matching too much fails the search: more than 2000 results without a limit, or results over about 8 MiB with or without one (see limit).
     /// * `opt` - optional argument, see inner type for documentation, use <func>_opts to use
     pub async fn search_opts<'a>(
         &self,

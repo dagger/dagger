@@ -815,6 +815,11 @@ func (row *importedResultRow) decode(layers *storedLayers, seed maphash.Seed) {
 	if row.CallFrameJSON != "" {
 		row.frame = &ResultCall{}
 		row.frameErr = json.Unmarshal([]byte(row.CallFrameJSON), row.frame)
+		if row.frameErr == nil && layers == nil {
+			// An engine's cache counts the frames it holds, and counts this
+			// one here, outside the lock that registers it.
+			row.frame.sealBytes()
+		}
 	}
 	switch {
 	case len(row.SelfPayload) == 0:

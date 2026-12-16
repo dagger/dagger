@@ -10,9 +10,11 @@ import (
 	"path"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 
+	ctdleases "github.com/containerd/containerd/v2/core/leases"
 	"github.com/containerd/containerd/v2/core/mount"
 	"github.com/dagger/dagger/dagql"
 	"github.com/dagger/dagger/engine"
@@ -20,6 +22,7 @@ import (
 	bkcache "github.com/dagger/dagger/engine/snapshots"
 	bkclient "github.com/dagger/dagger/internal/buildkit/client"
 	"github.com/dagger/dagger/util/gitutil"
+	"github.com/dagger/dagger/util/hashutil"
 	"github.com/dagger/dagger/util/layercopy"
 )
 
@@ -132,6 +135,20 @@ func (files *GitTreeFiles) objectList() []byte {
 		list.WriteByte(0)
 	}
 	return list.Bytes()
+}
+
+// checkoutObjects names each file and symlink of the tree by its path in a
+// sparse snapshot, below gitSparseTreeDir, with its object ID, for the times of
+// what is written (normalizeGitCheckoutTimes). It lists the whole tree: a path
+// that was not written is not there to stamp.
+func (files *GitTreeFiles) checkoutObjects() gitCheckoutObjects {
+	objects := make(gitCheckoutObjects, len(files.entries))
+	for p, entry := range files.entries {
+		if entry.mode != gitModeGitlink {
+			objects[path.Join(gitSparseTreeDir, p)] = entry.oid
+		}
+	}
+	return objects
 }
 
 // Has reports whether p is in the tree and isn't a directory.
@@ -299,9 +316,28 @@ func (files *GitTreeFiles) writeSparseDirs(snapshotRoot string) error {
 	return nil
 }
 
-// SparseTree writes the files plan picks from this commit's tree into a new
-// snapshot, fetching only them. It holds the blobless mirror for all of it,
-// since reading the mirror is all it does, and for few files.
+// SparseTree gives the caller a snapshot holding the files plan picks from this
+// commit's tree, fetching only them.
+//
+// Sessions that ask for the same tree at the same moment share one build, which
+// key identifies. A build repeats the commit's whole listing, plan and
+// checkout under the blobless mirror's lock, which costs more the more paths
+// the commit has, so builds made one after another made the sessions' waits
+// grow with the square of their number.
+//
+// The key holds no session, unlike the cached listing of a remote
+// (remoteCacheKey), whose answer moves with the remote's refs and the caller's
+// credentials, so each session asks again. A commit fixes what its sparse tree
+// holds, and the dagql cache already gives a later session the finished call of
+// the same digest. This extends that sharing to a build still running.
+//
+// key must name everything the tree depends on. The ref's content digest does
+// (gitRefResult), except for the services the repository is reached through,
+// which SparseTree adds itself: the digest holds the repository, the handles of
+// its credentials and the commit. The workspace directory comes with it. A
+// session with that key has the ref the call is on, which it can't make without
+// holding the credentials' session resources, so it gets nothing the cache's
+// finished result would not give it (sessionSatisfiesResourceRequirementsLocked).
 //
 // The result has no content digest, since it holds only part of the commit's
 // files: what a view into it holds, and what a symlink in it leads to, isn't
@@ -310,13 +346,223 @@ func (files *GitTreeFiles) writeSparseDirs(snapshotRoot string) error {
 func (ref *RemoteGitRef) SparseTree(
 	ctx context.Context,
 	dag *dagql.Server,
+	key string,
 	plan func(context.Context, *GitTreeFiles) ([]string, error),
-) (_ *Directory, rerr error) {
+) (*Directory, error) {
 	query, err := CurrentQuery(ctx)
 	if err != nil {
 		return nil, err
 	}
+	// Selected by every caller, not only the one that builds, so that each
+	// session holds the mirror its joined build reads from.
 	repo, err := ref.repo.withBloblessMirror(ctx, dag)
+	if err != nil {
+		return nil, err
+	}
+	services, err := repo.servicesKey(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return shareGitSparseTree(ctx, query, key+services, func(ctx context.Context) (bkcache.ImmutableRef, error) {
+		return ref.buildSparseTree(ctx, repo, plan)
+	})
+}
+
+// servicesKey identifies the services the repository's remote is reached
+// through, which its ref's content digest leaves out: the same URL and commit
+// reached through two services are two remotes. It is empty for a repository
+// reached directly.
+//
+// A service is identified by its recipe, not its content digest. Two services
+// built from the same content can depend on different session resources, such
+// as the credentials of the directory they mount, and a finished result of the
+// ref checks those on every session that reads it. The recipe keeps what the
+// service depends on, as gitRepositoryWithoutHead does for the repository's
+// service. The cost is that a service whose recipe differs in every session,
+// such as one holding a secret, shares no build.
+func (repo *RemoteGitRepository) servicesKey(ctx context.Context) (string, error) {
+	if len(repo.Services) == 0 {
+		return "", nil
+	}
+	inputs := []string{"services"}
+	for _, binding := range repo.Services {
+		dgst, err := binding.Service.RecipeDigest(ctx)
+		if err != nil {
+			return "", fmt.Errorf("service %q recipe: %w", binding.Hostname, err)
+		}
+		inputs = append(inputs, binding.Hostname, dgst.String())
+	}
+	return " " + hashutil.HashStrings(inputs...).String(), nil
+}
+
+// maxGitSparseTreeTakeovers bounds how many times one call takes a build over
+// from a removed session's, as dagql's maxSharedCallTakeovers does for calls.
+const maxGitSparseTreeTakeovers = 3
+
+// shareGitSparseTree gives the caller a directory of its own over the snapshot
+// that build makes for key, which every session asking for key at the same
+// moment shares: one session builds, with the others waiting on it.
+//
+// The build runs detached from the session that started it, with that
+// session's Query and credentials, so its spans appear in that session's trace
+// only. It goes on while any session waits for it, whichever sessions leave,
+// and a failure reaches every session that waited for it. Each session that
+// takes part owns the build until it is released, and the build's snapshot is
+// released with the last of them, so a session ending releases nothing another
+// still reads. The directory each caller gets holds a reference of its own,
+// since releasing a result's directory releases its snapshot.
+func shareGitSparseTree(
+	ctx context.Context,
+	query *Query,
+	key string,
+	build func(context.Context) (bkcache.ImmutableRef, error),
+) (*Directory, error) {
+	shared, err := joinGitSparseTreeBuild(ctx, query, key, build)
+	if err != nil {
+		return nil, err
+	}
+	snap, err := query.SnapshotManager().GetBySnapshotID(ctx, shared.snapshot.SnapshotID(), bkcache.NoUpdateLastUsed)
+	if err != nil {
+		return nil, fmt.Errorf("open sparse tree snapshot: %w", err)
+	}
+	dir := &Directory{
+		Platform: query.Platform(),
+		Dir:      new(LazyAccessor[string, *Directory]),
+		Snapshot: new(LazyAccessor[bkcache.ImmutableRef, *Directory]),
+	}
+	dir.SetPath("/" + gitSparseTreeDir)
+	dir.SetSnapshot(snap)
+	return dir, nil
+}
+
+// joinGitSparseTreeBuild returns the build for key that the caller's session
+// owns from now on, starting it with build if no session is running it.
+//
+// A build whose session was removed fails when it next reaches for what the
+// session held, such as its credentials. A caller still waiting then runs the
+// build again with its own session: the first to do so starts it, and the
+// others join. dagql takes a shared call over the same way (sharedWorkTakeover).
+// The cache keeps a failed build for the sessions waiting on it, so each run is
+// a build of its own, under a key of its own, which only the sessions taking
+// over share.
+func joinGitSparseTreeBuild(
+	ctx context.Context,
+	query *Query,
+	key string,
+	build func(context.Context) (bkcache.ImmutableRef, error),
+) (*gitSparseTreeBuild, error) {
+	cache, err := dagql.EngineCache(ctx)
+	if err != nil {
+		return nil, err
+	}
+	metadata, err := engine.ClientMetadataFromContext(ctx)
+	if err != nil {
+		return nil, err
+	}
+	for takeovers := 0; ; takeovers++ {
+		callKey := "git sparse tree build " + key
+		if takeovers > 0 {
+			callKey += " takeover " + strconv.Itoa(takeovers)
+		}
+		res, err := cache.GetOrInitArbitrary(ctx, metadata.SessionID, callKey, func(ctx context.Context) (any, error) {
+			return startGitSparseTreeBuild(ctx, query, build)
+		})
+		var removed *gitSparseProducerRemovedError
+		if errors.As(err, &removed) && ctx.Err() == nil {
+			if takeovers == maxGitSparseTreeTakeovers {
+				return nil, fmt.Errorf("sparse tree build takeover budget exhausted after %d takeovers from removed sessions: %w", maxGitSparseTreeTakeovers, removed.err)
+			}
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		shared, ok := res.Value().(*gitSparseTreeBuild)
+		if !ok {
+			return nil, fmt.Errorf("sparse tree build: unexpected %T", res.Value())
+		}
+		return shared, nil
+	}
+}
+
+// gitSparseTreeBuild is the snapshot of a sparse tree that the sessions asking
+// for it share, held by the dagql cache's entry for the build.
+type gitSparseTreeBuild struct {
+	snapshot bkcache.ImmutableRef
+	// releaseLease ends the snapshot lease the build ran under, which holds
+	// the snapshot until its last owner releases it.
+	releaseLease func(context.Context) error
+}
+
+var _ dagql.OnReleaser = (*gitSparseTreeBuild)(nil)
+
+func (build *gitSparseTreeBuild) OnRelease(ctx context.Context) error {
+	err := build.snapshot.Release(ctx)
+	return errors.Join(err, build.releaseLease(ctx))
+}
+
+// gitSparseProducerRemovedError marks a build that failed after the session
+// running it was removed, which its waiters take over.
+type gitSparseProducerRemovedError struct {
+	err error
+}
+
+func (e *gitSparseProducerRemovedError) Error() string { return e.err.Error() }
+func (e *gitSparseProducerRemovedError) Unwrap() error { return e.err }
+
+// startGitSparseTreeBuild runs build under a snapshot lease of its own, which
+// the result holds until it's released.
+//
+// The context it's given carries the operation lease of the call that started
+// the build: the shared work is detached from that call's cancellation, but not
+// from its lease. That lease ends with the call, whichever of the waiting
+// sessions' calls is still running, so a snapshot made under it would be
+// deleted from under them, or could no longer be committed.
+func startGitSparseTreeBuild(
+	ctx context.Context,
+	query *Query,
+	build func(context.Context) (bkcache.ImmutableRef, error),
+) (_ *gitSparseTreeBuild, rerr error) {
+	defer func() {
+		if rerr == nil {
+			return
+		}
+		// Session removal closes its scope before it tears down anything the
+		// work reads, so a failure after that may be any error the teardown
+		// causes. A failure before it is the build's own, which every waiter
+		// shares.
+		if scope, ok := engine.ClientScopeFromContext(ctx); ok && scope.Lease().SessionClosed() {
+			rerr = &gitSparseProducerRemovedError{err: rerr}
+		}
+	}()
+	withoutLease := ctx
+	if leaseID, ok := ctdleases.FromContext(ctx); ok && leaseID != "" {
+		withoutLease = ctdleases.WithLease(ctx, "")
+	}
+	leaseCtx, releaseLease, err := bkcache.WithLazyLease(bkcache.WithoutLazyLease(withoutLease), query.LeaseManager(), bkcache.MakeTemporary)
+	if err != nil {
+		return nil, fmt.Errorf("sparse tree snapshot lease: %w", err)
+	}
+	snapshot, err := build(leaseCtx)
+	if err != nil {
+		if releaseErr := releaseLease(context.WithoutCancel(ctx)); releaseErr != nil {
+			slog.WarnContext(ctx, "release the snapshot lease of a failed sparse tree build", "error", releaseErr)
+		}
+		return nil, err
+	}
+	return &gitSparseTreeBuild{snapshot: snapshot, releaseLease: releaseLease}, nil
+}
+
+// buildSparseTree writes the files plan picks from this commit's tree into a
+// new snapshot, fetching only them. It holds the blobless mirror repo reads
+// from for all of it, since reading the mirror is all it does, and for few
+// files.
+func (ref *RemoteGitRef) buildSparseTree(
+	ctx context.Context,
+	repo *RemoteGitRepository,
+	plan func(context.Context, *GitTreeFiles) ([]string, error),
+) (_ bkcache.ImmutableRef, rerr error) {
+	query, err := CurrentQuery(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -371,7 +617,11 @@ func (ref *RemoteGitRef) SparseTree(
 				return err
 			}
 		}
-		return normalizeGitCheckoutTimes(ctx, root, "")
+		var objects gitCheckoutObjects
+		if written != nil {
+			objects = written.checkoutObjects()
+		}
+		return normalizeGitCheckoutTimes(ctx, root, "", objects)
 	})
 	if err != nil {
 		return nil, fmt.Errorf("sparse checkout of %s in %s: %w", ref.Name, repo.URL.Remote(), err)
@@ -381,14 +631,7 @@ func (ref *RemoteGitRef) SparseTree(
 		return nil, err
 	}
 	checkoutRef = nil
-	dir := &Directory{
-		Platform: query.Platform(),
-		Dir:      new(LazyAccessor[string, *Directory]),
-		Snapshot: new(LazyAccessor[bkcache.ImmutableRef, *Directory]),
-	}
-	dir.SetPath("/" + gitSparseTreeDir)
-	dir.SetSnapshot(snap)
-	return dir, nil
+	return snap, nil
 }
 
 // GitSparseTree is the part of a Git workspace's tree that module loading
@@ -919,6 +1162,8 @@ func (repo *RemoteGitRepository) SparseFiles(ctx context.Context, dag *dagql.Ser
 	}
 	var index bytes.Buffer
 	oids := make([]string, 0, len(files))
+	// The files are timed by their object IDs, as a full checkout times them.
+	objects := make(gitCheckoutObjects, len(files))
 	for _, f := range files {
 		mode, rest, ok1 := strings.Cut(f, " ")
 		oid, p, ok2 := strings.Cut(rest, " ")
@@ -927,6 +1172,7 @@ func (repo *RemoteGitRepository) SparseFiles(ctx context.Context, dag *dagql.Ser
 		}
 		if mode != gitModeGitlink {
 			oids = append(oids, oid)
+			objects[path.Join(gitSparseTreeDir, filepath.ToSlash(p))] = oid
 		}
 		fmt.Fprintf(&index, "%s %s\t%s\x00", mode, oid, p)
 	}
@@ -987,7 +1233,7 @@ func (repo *RemoteGitRepository) SparseFiles(ctx context.Context, dag *dagql.Ser
 		if err != nil {
 			return err
 		}
-		return normalizeGitCheckoutTimes(ctx, root, "")
+		return normalizeGitCheckoutTimes(ctx, root, "", objects)
 	})
 	if err != nil {
 		return nil, fmt.Errorf("sparse files from %s: %w", repo.URL.Remote(), err)

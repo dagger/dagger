@@ -612,7 +612,8 @@ func (fe *frontendPlain) renderRow(tree *dagui.TraceTree) {
 		}
 		fe.renderLogs(tree, depth)
 	}
-	if !spanDt.ended && !tree.IsRunningOrChildRunning {
+	// An ended check has finished, whatever still runs beneath it.
+	if !spanDt.ended && (span.CheckEnded() || !tree.IsRunningOrChildRunning) {
 		// render! this span has finished
 		// this renders last, so that we have the chance to render logs and
 		// finished children first - this ensures we get a LIFO structure
@@ -679,7 +680,7 @@ func (fe *frontendPlain) renderStep(span *dagui.Span, depth int, done bool) {
 				durText += ", waited on " + hb.DominantLabel
 			}
 		} else {
-			durText = dagui.FormatDuration(span.Activity.Duration(time.Now()))
+			durText = dagui.FormatDuration(span.ActiveDuration(time.Now()))
 		}
 		fmt.Fprint(fe.output, fe.output.String(fmt.Sprintf(" [%s]", durText)).Foreground(termenv.ANSIBrightBlack))
 		r.renderMetrics(fe.output, span)

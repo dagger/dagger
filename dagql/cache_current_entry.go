@@ -165,7 +165,7 @@ func (c *Cache) replaceResultValueInPlaceLocked(ctx context.Context, cur, fresh 
 	cur.expiresAtUnix = 0
 	cur.recordType = fresh.recordType
 	cur.description = fresh.description
-	cur.storeResultCall(fresh.loadResultCall())
+	c.storeResultCallLocked(cur, fresh.loadResultCall())
 
 	cur.payloadMu.Lock()
 	// A capture reads these with the value (loadPayloadState), outside
@@ -190,8 +190,7 @@ func (c *Cache) replaceResultValueInPlaceLocked(ctx context.Context, cur, fresh 
 	cur.onRelease = joinOnRelease(c.resultSnapshotLeaseCleanup(cur), fresh.onRelease)
 	cur.createdAtUnixNano = fresh.createdAtUnixNano
 	cur.lastUsedAtUnixNano = fresh.lastUsedAtUnixNano
-	cur.cacheUsageSizeByIdentity = nil
-	cur.cacheUsageRecordTypeByID = nil
+	c.setUsageMapsLocked(cur, nil, nil)
 	cur.payloadMu.Unlock()
 	c.poolSettleLocked(cur)
 
@@ -232,6 +231,7 @@ func (c *Cache) finishValueReplacement(ctx context.Context, res *sharedResult, r
 		lz.mu.Lock()
 		lz.whole = lazyGroupState{}
 		lz.partGroups = nil
+		lz.groupsMade.Store(false)
 		lz.evalComplete = false
 		lz.mu.Unlock()
 	}

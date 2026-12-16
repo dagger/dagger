@@ -114,7 +114,7 @@ func (host *PartHost) RunNative(ctx context.Context, group LazyGroupKey, parts [
 			return ErrLazyTaskBusy
 		}
 	}
-	gate.groups[key] = &partLazyEvaluationState{phase: LazyEvaluationRunning, task: token, writeSet: writes}
+	gate.groups.set(key, &partLazyEvaluationState{phase: LazyEvaluationRunning, task: token, writeSet: writes})
 	gate.revision++
 	gate.mu.Unlock()
 	c.egraphMu.Unlock()
@@ -122,14 +122,14 @@ func (host *PartHost) RunNative(ctx context.Context, group LazyGroupKey, parts [
 	// Native core callbacks have released their latches before this publication.
 	c.lockGraphForCtx(ctx, workPart)
 	gate.mu.Lock()
-	current := gate.groups[key]
+	current := gate.groups.get(key)
 	if current.task == token {
 		if err == nil {
 			current.phase = LazyEvaluationEvaluated
 			installed := &InstalledOutputs{}
 			for _, address := range writes {
 				output, _ := partAddressKey(address)
-				gate.outputs[output] = partOutputState{phase: PartOutputInstalled, task: token, installation: token.generation}
+				gate.outputs.set(output, partOutputState{phase: PartOutputInstalled, task: token, installation: token.generation})
 				installed.outputs = append(installed.outputs, installedPartOutput{address: clonePartAddress(address), installation: token.generation})
 			}
 			token.installed.Store(installed)

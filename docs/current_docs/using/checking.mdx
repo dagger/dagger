@@ -10,7 +10,7 @@ description: "Run automated checks to validate code quality, security, and stand
 dagger check
 ```
 
-Runs all checks in your workspace in parallel. Exits non-zero if any check fails. Results are identical on your laptop, in CI, and in the cloud.
+Runs all checks in your workspace in parallel. Exits non-zero if any check fails. Use the same command locally and in CI.
 
 ## List checks
 
@@ -207,7 +207,4 @@ The flag overrides the workspace's `check-generated` setting. Use `--generated=t
 
 ## In CI
 
-```yaml
-# GitHub Actions
-- run: dagger check
-```
+[Set up Dagger Cloud Checks](../getting-started/cloud-checks.mdx) to run workspace checks automatically on pushes and review updates. Cloud Checks responds directly to Git events; no CI workflow file is needed.

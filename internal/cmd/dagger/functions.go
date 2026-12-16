@@ -1482,6 +1482,13 @@ type interactivePromptModeOpts struct {
 	// exitedResumable, when set, is called with the session's trace ID once
 	// the prompt exits, if the session left agents behind to resume.
 	exitedResumable func(traceID string)
+	// resumable, when set, is called with the session's trace ID whenever the
+	// session may have become resumable: at start and after each prompt,
+	// once it holds an agent runtime. It must be cheap and idempotent.
+	resumable func(traceID string)
+	// exited, when set, is called once the prompt exits; deliberate when the
+	// user asked to leave (Ctrl+D on an empty prompt, exit, /exit).
+	exited func(deliberate bool)
 }
 
 func newInteractivePromptHandler(dag *dagger.Client, opts interactivePromptModeOpts) *shellCallHandler {
@@ -1555,15 +1562,35 @@ func startInteractivePromptModeWithResume(ctx context.Context, dag *dagger.Clien
 		defer cleanup()
 	}
 
+	traceID := trace.SpanContextFromContext(ctx).TraceID()
+	if opts.resumable != nil && traceID.IsValid() {
+		checkResumable := func() {
+			if s, _ := handler.llmMaybe(); s != nil && s.Resumable() {
+				opts.resumable(traceID.String())
+			}
+		}
+		handler.afterPrompt = checkResumable
+		checkResumable()
+	}
+
 	// Start interactive mode
 	err := handler.runInteractive(ctx)
+	if opts.exited != nil {
+		opts.exited(exitedDeliberately(ctx, handler))
+	}
 	if opts.exitedResumable != nil {
-		traceID := trace.SpanContextFromContext(ctx).TraceID()
 		if s, _ := handler.llmMaybe(); s != nil && s.Resumable() && traceID.IsValid() {
 			opts.exitedResumable(traceID.String())
 		}
 	}
 	return err
+}
+
+// exitedDeliberately reports whether the user left the prompt on purpose:
+// exit or /exit, or Ctrl+D on an empty prompt, which ends the run with
+// ErrShellExited. An interrupt, an error or a lost terminal is not.
+func exitedDeliberately(ctx context.Context, handler *shellCallHandler) bool {
+	return handler.exitRequested.Load() || errors.Is(context.Cause(ctx), idtui.ErrShellExited)
 }
 
 func printID(w io.Writer, response any, typeDef *modTypeDef) error {

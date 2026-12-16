@@ -369,25 +369,48 @@ func gitFullCheckoutOracle(ref *core.GitRef) *core.Directory {
 	return ref.AsWorkspace().Git().Directory().WithNewFile("description", "oracle\n").AsGit().Head().Tree(core.GitRefTreeOpts{DiscardGitDir: true})
 }
 
-// Manifests intentionally exclude times. Source-only Git checkouts normalize
-// every path to 1980-01-02T00:00:00Z. Container mounting/copying replaces the
-// root's mtime even for the legacy oracle, so inspect its descendants here;
-// backend tests check the snapshot root directly, before this consumer wrapper
-// changes it.
+// Manifests intentionally exclude times. Source-only Git checkouts time every
+// file and symlink by its object ID, 1980-01-02T00:00:00Z plus the first 4 bytes
+// of the ID modulo 2^30 seconds, and every directory with 1980-01-02T00:00:00Z.
+// Container mounting/copying replaces the root's mtime even for the legacy
+// oracle, so inspect its descendants here; backend tests check the snapshot
+// root directly, before this consumer wrapper changes it.
+//
+// The expected time comes from the object ID that Git itself computes for the
+// path as the commit stored it: hash-object applies the checkout's attributes
+// in reverse (end-of-line conversion, ident), as git add does, and a symlink
+// is the blob of its target.
 func requireGitCheckoutTimes(ctx context.Context, t *testctx.T, inspector *core.Container, dir *core.Directory) {
 	t.Helper()
 	out, err := inspector.WithDirectory("/inspect", dir).
 		WithExec([]string{"python3", "-c", `
-import os, stat
-bad = []
+import os, stat, subprocess
+fixed = 315619200
+def blob(*args, data=None):
+    return subprocess.run(['git', 'hash-object', *args], check=True, capture_output=True, input=data, cwd='/inspect').stdout.decode().strip()
+subprocess.run(['git', 'init', '-q', '/inspect'], check=True)
+bad, files = [], 0
 def visit(path):
+    global files
     s = os.lstat(path)
-    if path != '/inspect' and s.st_mtime_ns != 315619200000000000:
-        bad.append((path, s.st_mtime_ns))
     if stat.S_ISDIR(s.st_mode):
+        if path != '/inspect' and s.st_mtime_ns != fixed * 10**9:
+            bad.append((path, 'directory', s.st_mtime_ns))
         for name in sorted(os.listdir(path)):
+            if path == '/inspect' and name == '.git':
+                continue
             visit(os.path.join(path, name))
+        return
+    files += 1
+    if stat.S_ISLNK(s.st_mode):
+        oid = blob('--stdin', data=os.readlink(path).encode())
+    else:
+        oid = blob('--', os.path.relpath(path, '/inspect'))
+    want = (fixed + int(oid[:8], 16) % (1 << 30)) * 10**9
+    if s.st_mtime_ns != want:
+        bad.append((path, oid, s.st_mtime_ns, want))
 visit('/inspect')
+assert files > 0
 assert not bad, bad
 print('all paths normalized')
 `}).Stdout(ctx)

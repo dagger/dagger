@@ -5,3 +5,15 @@ The `CacheVolume` type represents a directory whose contents persist across Dagg
 A cache volume is only a cache, and Dagger fills it on a best-effort basis. Its contents can be absent on any run and on any engine. A new engine starts with empty cache volumes, and an engine can remove a cache volume to free space. An engine can also reuse a cached result of a step without running that step, and what the step wrote into a cache volume is not part of that result. A pipeline must give the same result with every cache volume empty and every cached step run again.
 
 Mount a cache volume where a tool keeps data it can recreate, such as a package manager's download cache or a compiler's build cache. Keep anything a later step needs in the container's own filesystem, including installed tools, `node_modules` and build output.
+
+## Tool state when the source is a Git checkout
+
+An engine that checks out a Git repository gives each file and symlink a modification time that depends only on its content. The time is 1980-01-02 plus a number of seconds taken from the file's Git object ID, so a file gets a new time when its content changes. Every such time is earlier than the time of any build, and none says when the checkout was made. A directory uploaded from the host keeps the host's own times.
+
+Whether a tool's state can sit in a cache volume when the source is such a checkout depends on how the tool decides that a source file changed.
+
+- **Safe, downloads and state keyed by content**: package manager download caches, such as Cargo's registry, the Go module cache, and the pip and uv caches, and caches keyed by file contents, such as the Go build cache and, by default, ccache and sccache
+- **Safe, state that compares a file's time with the value saved at the last run**: ruff, mypy, `eslint --cache`, webpack 5, jest, and Gradle's file hash cache. A changed file gets a new time, so these tools see the change. Some of them also compare the file's size
+- **Not safe, outputs that are rebuilt when a source is newer than the output**: the project's own crates in Cargo's `target` directory, GNU make outputs, the Maven compiler and resources plugins, and `tsc --build`. The output carries the time of the build that wrote it, which is later than the time of every file in the checkout. After a source changes, the tool still finds the output newer than the source and keeps the output of the previous commit
+
+For the last kind, keep in the volume only what does not come from the checkout, and remove the project's own outputs before each run, not after it, because a run that is cancelled never reaches a cleanup after it. A Cargo build, for example, can keep downloaded crates and compiled dependencies in cache volumes, because Cargo judges a crate from a registry by its version. Before each Cargo command, `cargo clean -p` for each crate that comes from a path in the project removes the project's own crates from `target`. Where a tool has a mode that compares contents, use it.
