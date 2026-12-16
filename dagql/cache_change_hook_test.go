@@ -37,6 +37,8 @@ func requireTheHookGot(t *testing.T, change, got RemoteChange) {
 	require.Equal(t, change.Entries, got.Entries)
 	require.Equal(t, change.Holdings, got.Holdings)
 	require.Equal(t, change.UnheldCandidates, got.UnheldCandidates)
+	require.Equal(t, change.UnnamedBlobs, got.UnnamedBlobs)
+	require.Equal(t, change.UnnamedPacks, got.UnnamedPacks)
 	require.Equal(t, change.Saved, got.Saved)
 }
 

@@ -2,8 +2,11 @@ package dagql
 
 import (
 	"cmp"
+	"maps"
 	"slices"
 	"strings"
+
+	"github.com/opencontainers/go-digest"
 )
 
 // changeMarks are the holdings and entries a blob-backed cache's writes have
@@ -99,6 +102,11 @@ type changeMarks struct {
 	// has named.
 	left      map[eqClassID]bool
 	leftNamed map[eqClassID]bool
+	// unnamedBlobs and unnamedPacks are the layer blobs and the packs that
+	// the pool's stored parts stopped naming since the last hand-back and
+	// have not named again (unnamedLocked, namedAgainLocked), handed back
+	// with the marks (RemoteChange.UnnamedBlobs).
+	unnamedBlobs, unnamedPacks map[digest.Digest]struct{}
 }
 
 // markEntryLocked marks the entry numbered id: its own facts changed.
@@ -295,6 +303,7 @@ func (c *Cache) takeChangesLocked(total *RemoteChange) {
 	change := &RemoteChange{Saved: total.Saved}
 	defer c.handBackLocked(total, change)
 	c.takeUnheldCandidatesLocked(change)
+	c.takeUnnamedLocked(change)
 	if !c.changesPendingLocked() {
 		return
 	}
@@ -352,6 +361,57 @@ func (c *Cache) takeChangesLocked(total *RemoteChange) {
 	marks.leftNamed = nil
 }
 
+// unnamedLocked marks that the last entry of the pool naming the blob, or the
+// pack, stopped naming it: the next hand-back reports it. Requires egraphMu
+// for writing.
+func (c *Cache) unnamedLocked(pack bool, id digest.Digest) {
+	if c.changes == nil {
+		return
+	}
+	set := &c.changes.unnamedBlobs
+	if pack {
+		set = &c.changes.unnamedPacks
+	}
+	if *set == nil {
+		*set = map[digest.Digest]struct{}{}
+	}
+	(*set)[id] = struct{}{}
+}
+
+// namedAgainLocked takes back the mark of unnamedLocked for an object that an
+// entry of the pool names again before the marks are handed back: it is
+// named when they are, so there is nothing to report. Requires egraphMu for
+// writing.
+func (c *Cache) namedAgainLocked(pack bool, id digest.Digest) {
+	if c.changes == nil {
+		return
+	}
+	if pack {
+		delete(c.changes.unnamedPacks, id)
+		return
+	}
+	delete(c.changes.unnamedBlobs, id)
+}
+
+// takeUnnamedLocked hands back, in change, the blobs and the packs marked
+// unnamed since the last hand-back, sorted, and clears the marks. It runs on
+// every take, whatever else is marked, as takeUnheldCandidatesLocked does.
+// Requires egraphMu for writing.
+func (c *Cache) takeUnnamedLocked(change *RemoteChange) {
+	marks := c.changes
+	if marks == nil {
+		return
+	}
+	if len(marks.unnamedBlobs) > 0 {
+		change.UnnamedBlobs = slices.Sorted(maps.Keys(marks.unnamedBlobs))
+		marks.unnamedBlobs = nil
+	}
+	if len(marks.unnamedPacks) > 0 {
+		change.UnnamedPacks = slices.Sorted(maps.Keys(marks.unnamedPacks))
+		marks.unnamedPacks = nil
+	}
+}
+
 // WithChangeHook has the cache call hook with each change its writes hand
 // back, as the change is taken, in the hold of the lock that made it: the
 // order of the calls is the order of the hand-backs (RemoteChange.At), which a
@@ -379,6 +439,8 @@ func (c *Cache) handBackLocked(total, part *RemoteChange) {
 	}
 	total.Saved = total.Saved || part.Saved
 	total.UnheldCandidates = foldSorted(total.UnheldCandidates, part.UnheldCandidates, compareHolderKeys)
+	total.UnnamedBlobs = foldSorted(total.UnnamedBlobs, part.UnnamedBlobs, cmp.Compare[digest.Digest])
+	total.UnnamedPacks = foldSorted(total.UnnamedPacks, part.UnnamedPacks, cmp.Compare[digest.Digest])
 	total.Entries = foldSorted(total.Entries, part.Entries, cmp.Compare[uint64])
 	if len(part.Holdings) > 0 {
 		// A change handed back before names a holding as it was then: this
@@ -397,7 +459,7 @@ func (c *Cache) handBackLocked(total, part *RemoteChange) {
 		}
 		total.Holdings = append(held, older...)
 	}
-	if c.changeHook != nil && (part.At != 0 || part.Saved || len(part.UnheldCandidates) > 0) {
+	if c.changeHook != nil && (part.At != 0 || part.Saved || len(part.UnheldCandidates) > 0 || len(part.UnnamedBlobs) > 0 || len(part.UnnamedPacks) > 0) {
 		c.changeHook(*part)
 	}
 }
