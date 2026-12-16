@@ -78,17 +78,17 @@ class Service extends Client\AbstractObject implements Client\IdAble, Node, Sync
     /**
      * Creates a tunnel that forwards traffic from the caller's network to this service.
      */
-    public function up(?array $ports = null, ?bool $allInterfaces = false, ?bool $random = false): void
+    public function up(?array $ports = null, ?bool $random = false, ?bool $allInterfaces = false): void
     {
         $leafQueryBuilder = new \Dagger\Client\QueryBuilder('up');
         if (null !== $ports) {
         $leafQueryBuilder->setArgument('ports', $ports);
         }
-        if (null !== $allInterfaces) {
-        $leafQueryBuilder->setArgument('allInterfaces', $allInterfaces);
-        }
         if (null !== $random) {
         $leafQueryBuilder->setArgument('random', $random);
+        }
+        if (null !== $allInterfaces) {
+        $leafQueryBuilder->setArgument('allInterfaces', $allInterfaces);
         }
         $this->queryLeaf($leafQueryBuilder, 'up');
     }
