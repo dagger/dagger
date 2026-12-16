@@ -165,8 +165,14 @@ func listScopeSites(t *testing.T, files []scopeFile) []string {
 			case *ast.GenDecl:
 				for _, spec := range decl.Specs {
 					if value, ok := spec.(*ast.ValueSpec); ok {
-						for _, expr := range value.Values {
-							register(value.Names[0].Name, expr)
+						for i, expr := range value.Values {
+							// Each value belongs to the variable at its own
+							// position, unless one call gives them all.
+							holder := value.Names[0]
+							if len(value.Values) == len(value.Names) {
+								holder = value.Names[i]
+							}
+							register(holder.Name, expr)
 						}
 					}
 				}
@@ -378,7 +384,8 @@ var scopedVar = dagql.ImplicitInput{Name: "varScope", Resolver: nil}
 
 var live = dagql.PerCallWhen("refresh", dagql.PerClientInput)
 var wrapped = wrap(dagql.RequestedCacheInput("noCache"))
-var multi, other = dagql.PerCallWhen("second", x), 1
+var multi, other = dagql.PerCallWhen("first", x), dagql.PerCallWhen("second", y)
+var one, two = dagql.PerCallWhen("tuple", z)
 
 func init() { dagql.SessionScopedInput(scopedVar.Name) }
 
@@ -419,7 +426,9 @@ func elsewhere() {
 	want := []string{
 		`x.go: live -> PerCallWhen("refresh")`,
 		`x.go: wrapped -> RequestedCacheInput("noCache")`,
-		`x.go: multi -> PerCallWhen("second")`,
+		`x.go: multi -> PerCallWhen("first")`,
+		`x.go: other -> PerCallWhen("second")`,
+		`x.go: one -> PerCallWhen("tuple")`,
 		`x.go: init -> SessionScopedInput(scopedVar.Name)`,
 		`x.go: Install -> RequestedCacheInput("fromMethod")`,
 		`x.go: closure -> SessionScopedInput(name)`,
