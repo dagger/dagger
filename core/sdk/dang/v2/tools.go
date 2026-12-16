@@ -94,6 +94,9 @@ func (dangTools) Eval(ctx context.Context, env core.DangToolEnv, args core.DangE
 		if caller, ok := core.CallerAgent(ctx); ok {
 			nestedClientMetadata.CallerAgent = caller
 		}
+		// The snippet's output goes straight back to the model, so it can't
+		// read a secret's plaintext, only pass the Secret along.
+		nestedClientMetadata.NoSecretPlaintext = true
 		// The report goes to the tool call's span, as a module function's
 		// prints go to its call's: printed output as it is printed, the
 		// rest once it is known.
