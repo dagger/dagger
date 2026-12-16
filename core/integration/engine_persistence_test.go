@@ -31,6 +31,7 @@ import (
 	bkconfig "github.com/dagger/dagger/internal/buildkit/cmd/buildkitd/config"
 	"github.com/dagger/dagger/internal/testutil"
 	"github.com/dagger/testctx"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/sync/errgroup"
 
@@ -2768,5 +2769,78 @@ grep -q 'var versionAnnotation = ocispecs.AnnotationVersion + "-test"' /app/.dag
 			})
 		}
 		require.NoError(t, eg.Wait())
+	})
+
+	// A function that returns a list of lists must return the same items on
+	// the first call, on a repeat call from the engine's own memory and on a
+	// call after a restart, from what the first engine saved. Every item
+	// differs from every other, so an item answered with another's value
+	// shows. The module returns strings, its own objects and core files,
+	// which the cache treats as items of different kinds.
+	t.Run("a list of lists a module returns keeps its items across a repeat call and a restart", func(ctx context.Context, t *testctx.T) {
+		c := connect(ctx, t)
+		stateKey := "persist-nested-list-state-" + rand.Text()
+		opts := snapshotTestOptions(ctx, t)
+
+		reads := []struct{ name, query, want string }{
+			{"strings", `{ strs }`, `{"strs": [["a", "b"], ["c"]]}`},
+			{"module objects", `{ objs { name } }`, `{"objs": [[{"name": "a"}, {"name": "b"}], [{"name": "c"}]]}`},
+			{"core files", `{ files { name contents } }`, `{"files": [[{"name": "a.txt", "contents": "a"}, {"name": "b.txt", "contents": "b"}], [{"name": "c.txt", "contents": "c"}]]}`},
+		}
+		// Each read is a new session, so a repeat is answered by the cache,
+		// not by the session's own state. A failed read is reported with the
+		// others, so one run shows every function at every step.
+		readAll := func(step string, client *dagger.Client) {
+			t.Helper()
+			for _, read := range reads {
+				out, err := moduleFixture(t, client, "go/nested-lists").
+					WithEnvVariable("CACHE_BUST", rand.Text()).
+					With(daggerQueryAt(".", read.query)).
+					Stdout(ctx)
+				if !assert.NoError(t, err, "%s: a list of lists of %s", step, read.name) {
+					continue
+				}
+				assert.JSONEq(t, read.want, out, "%s: a list of lists of %s", step, read.name)
+			}
+		}
+		// logItems prints the call of every item the engine holds: the
+		// function it came from, its position and its receiver.
+		logItems := func(step string, svc *core.Service) {
+			t.Helper()
+			rows := readSnapshotRows(ctx, t, c, svc)
+			ids := make([]uint64, 0, len(rows))
+			for id := range rows {
+				ids = append(ids, id)
+			}
+			sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
+			for _, id := range ids {
+				call := rows[id].Call
+				if call == nil || call.Nth == 0 || (call.Field != "strs" && call.Field != "objs" && call.Field != "files") {
+					continue
+				}
+				var receiver uint64
+				if call.Receiver != nil {
+					receiver = call.Receiver.ResultID
+				}
+				typ, err := json.Marshal(call.Type)
+				require.NoError(t, err)
+				t.Logf("%s: result %d is item %d of %s, type %s, receiver result %d", step, id, call.Nth, call.Field, typ, receiver)
+			}
+		}
+
+		upstreamSvcA, engineSvcA, engineClientA := startEngine(c, ctx, t, stateKey, opts...)
+		t.Cleanup(func() { stopEngine(ctx, t, upstreamSvcA, engineSvcA, engineClientA) })
+		readAll("first call", engineClientA)
+		readAll("repeat call", engineClientA)
+		logItems("before the restart", upstreamSvcA)
+		stopEngine(ctx, t, upstreamSvcA, engineSvcA, engineClientA)
+		upstreamSvcA = nil
+		engineSvcA = nil
+		engineClientA = nil
+
+		upstreamSvcB, engineSvcB, engineClientB := startEngine(c, ctx, t, stateKey, opts...)
+		t.Cleanup(func() { stopEngine(ctx, t, upstreamSvcB, engineSvcB, engineClientB) })
+		readAll("call after the restart", engineClientB)
+		logItems("after the restart", upstreamSvcB)
 	})
 }
