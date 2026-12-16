@@ -6,6 +6,7 @@ package core
 import (
 	"context"
 	"crypto/rand"
+	"fmt"
 	"strconv"
 	"testing"
 
@@ -185,4 +186,48 @@ func (ObservedSuite) TestNestedSessionReadsAreRecorded(ctx context.Context, t *t
 	require.Contains(t, first, "one")
 	require.Equal(t, first, run(src.WithNewFile("unread", "two")))
 	require.Contains(t, run(src.WithNewFile("read", "two")), "two")
+}
+
+// preemptWord is a format of one argument, the path of a kernel command line.
+// It prints the value of the last preempt= word of the line, and nothing else
+// of it, which holds words that nobody asked for. Any whitespace separates the
+// words, as the kernel reads the line.
+const preemptWord = `tr -s '[:space:]' '\n' <%s | sed -n 's/^preempt=//p' | tail -n 1`
+
+// The tracer that records an exec's reads skips events on a kernel that
+// preempts tasks inside kernel code (see engine/ebpf/readtracer), so a failure
+// of this suite that comes from the machine is read against the kernel it ran
+// on. This test runs an exec that prints the kernel's release and build, the
+// preempt= parameter of its command line, and the mode in force, which only
+// debugfs shows and which the exec mounts for that. The output of an exec is
+// in the trace of the run, which the log of a passing test is not, and a
+// container shares its host's kernel.
+func (ObservedSuite) TestKernelPreemptionIsInTheTrace(ctx context.Context, t *testctx.T) {
+	c := connect(ctx, t)
+
+	// Only the value is printed, though other words follow it, separated by a
+	// tab or a space.
+	out, err := sdkcore.NewQuery(c).Container().From(alpineImage).
+		WithNewFile("/cmdline", "ro preempt=voluntary\tsecond=marker preempt=full\tthird=marker\n").
+		WithExec([]string{"sh", "-c", fmt.Sprintf(preemptWord, "/cmdline")}).
+		Stdout(ctx)
+	require.NoError(t, err)
+	require.Equal(t, "full\n", out)
+
+	script := `echo "kernel: $(uname -rv)"
+echo "preempt parameter: $(` + fmt.Sprintf(preemptWord, "/proc/cmdline") + `)"
+mount -t debugfs none /sys/kernel/debug 2>/dev/null
+if [ -r /sys/kernel/debug/sched/preempt ]; then
+  echo "preempt in force: $(cat /sys/kernel/debug/sched/preempt)"
+else
+  echo "preempt in force: unavailable"
+fi`
+	out, err = sdkcore.NewQuery(c).Container().From(alpineImage).
+		WithEnvVariable("ONCE", rand.Text()).
+		WithExec([]string{"sh", "-c", script}, sdkcore.ContainerWithExecOpts{InsecureRootCapabilities: true}).
+		Stdout(ctx)
+	require.NoError(t, err)
+	require.Regexp(t, `(?m)^kernel: \S`, out)
+	require.Contains(t, out, "\npreempt parameter:")
+	require.Contains(t, out, "\npreempt in force:")
 }
