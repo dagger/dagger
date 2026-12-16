@@ -66,19 +66,11 @@ func RebindModuleObjectState(ctx context.Context, srv *dagql.Server, initial, pr
 // Equivalent implementation-scoped modules may still have distinct cache result
 // handles. Compare their canonical content identities, including module variants.
 func sameModuleImplementation(ctx context.Context, left, right dagql.ObjectResult[*Module]) (bool, error) {
-	leftScoped, err := ImplementationScopedModule(ctx, left)
+	leftDigest, err := moduleImplementationDigest(ctx, left)
 	if err != nil {
 		return false, err
 	}
-	rightScoped, err := ImplementationScopedModule(ctx, right)
-	if err != nil {
-		return false, err
-	}
-	leftDigest, err := leftScoped.ContentPreferredDigest(ctx)
-	if err != nil {
-		return false, err
-	}
-	rightDigest, err := rightScoped.ContentPreferredDigest(ctx)
+	rightDigest, err := moduleImplementationDigest(ctx, right)
 	if err != nil {
 		return false, err
 	}

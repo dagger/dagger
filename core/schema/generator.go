@@ -20,17 +20,19 @@ func (s generatorSchema) Install(srv *dagql.Server) {
 		// Each completed generator has its own identity. Its source function
 		// still controls whether generation itself is cached.
 		dagql.NodeFunc("sync", s.sync).WithInput(dagql.PerCallInput).Doc("Run the generator and retain its result."),
-		dagql.NodeFunc("__withWorkspace", s.withWorkspace).Doc("A label of this generator for the caller that planned it in a workspace. Running the label binds that workspace and its client. The generator under it, which equal plans share, holds neither."),
+		dagql.NodeFunc("__withWorkspace", s.withWorkspace).Doc("A label of this generator for the caller that planned it in a workspace, and through a module load. Running the label binds that workspace and its client, and that load. The generator under it, which equal plans share, holds none of them."),
 		stale,
 	}.Install(srv)
 }
 
 // withWorkspace labels a generator for the caller that planned it in
-// args.Workspace. The generator under the label holds no workspace, so every
-// client that plans the same function shares it, and a run of the label binds
-// its caller's own workspace and client (see core.Generator.Changeset).
+// args.Workspace, and through the module load args.Module, if it names one.
+// The generator under the label holds neither, so every client that plans the
+// same function shares it, and a run of the label binds its caller's own
+// workspace and client, and module load (see core.Generator.Changeset).
 func (generatorSchema) withWorkspace(ctx context.Context, parent dagql.ObjectResult[*core.Generator], args struct {
 	Workspace dagql.ID[*core.Workspace]
+	Module    dagql.Optional[dagql.ID[*core.Module]]
 }) (*core.Generator, error) {
 	srv, err := core.CurrentDagqlServer(ctx)
 	if err != nil {
@@ -42,6 +44,13 @@ func (generatorSchema) withWorkspace(ctx context.Context, parent dagql.ObjectRes
 	}
 	label := *parent.Self()
 	label.Workspace = workspace
+	label.Module = dagql.ObjectResult[*core.Module]{}
+	if args.Module.Valid {
+		label.Module, err = args.Module.Value.Load(ctx, srv)
+		if err != nil {
+			return nil, fmt.Errorf("load the module of a generator label: %w", err)
+		}
+	}
 	if label.Unlabelled.Self() == nil {
 		label.Unlabelled = parent
 	}

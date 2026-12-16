@@ -492,6 +492,11 @@ func (s *artifactsSchema) value(ctx context.Context, parent dagql.AnyResult, arg
 		return nil, err
 	}
 	labelArgs = append(labelArgs, workspaceArg...)
+	moduleArg, err := moduleLabelArg(artifact)
+	if err != nil {
+		return nil, err
+	}
+	labelArgs = append(labelArgs, moduleArg...)
 	var check dagql.ObjectResult[*core.Check]
 	// This engine-owned call uses the new signature even for older clients.
 	// Record its version so saved calls can keep using that signature later.
@@ -504,9 +509,10 @@ func (s *artifactsSchema) value(ctx context.Context, parent dagql.AnyResult, arg
 }
 
 // labelGenerator labels a generator for its caller. The generator a module
-// function plans holds no workspace, so every client that plans the same call
-// shares it. The label holds the workspace the artifact was planned in, and a
-// run of it binds that workspace and its client. An artifact with no such
+// function plans holds no workspace and no module load, so every client that
+// plans the same call shares it. The label holds the workspace the artifact was
+// planned in, and the module load it was discovered through, and a run of it
+// binds that workspace and its client, and that load. An artifact with no such
 // workspace, such as a generator an LLM's tool object exposes, has none to
 // hold, and the generator runs in its caller's context.
 func (s *artifactsSchema) labelGenerator(ctx context.Context, artifact *core.Artifact, generator dagql.AnyObjectResult) (dagql.AnyResult, error) {
@@ -514,12 +520,16 @@ func (s *artifactsSchema) labelGenerator(ctx context.Context, artifact *core.Art
 	if err != nil || len(workspaceArg) == 0 {
 		return generator, err
 	}
+	moduleArg, err := moduleLabelArg(artifact)
+	if err != nil {
+		return nil, err
+	}
 	srv, err := core.CurrentDagqlServer(ctx)
 	if err != nil {
 		return nil, err
 	}
 	var label dagql.ObjectResult[*core.Generator]
-	err = srv.Select(ctx, generator, &label, dagql.Selector{Field: "__withWorkspace", Args: workspaceArg})
+	err = srv.Select(ctx, generator, &label, dagql.Selector{Field: "__withWorkspace", Args: append(workspaceArg, moduleArg...)})
 	return label, err
 }
 
@@ -536,6 +546,21 @@ func workspaceLabelArg(artifact *core.Artifact) ([]dagql.NamedInput, error) {
 		return nil, err
 	}
 	return []dagql.NamedInput{{Name: "workspace", Value: dagql.Opt(dagql.NewID[*core.Workspace](id))}}, nil
+}
+
+// moduleLabelArg is the module argument of a label of what the artifact
+// evaluates to: the module load that its tree was discovered through, which
+// evaluation selects its values in (see core.Artifact.Evaluate), or no argument
+// for an artifact with none.
+func moduleLabelArg(artifact *core.Artifact) ([]dagql.NamedInput, error) {
+	if artifact.Node == nil || artifact.Node.Module.Self() == nil {
+		return nil, nil
+	}
+	id, err := artifact.Node.Module.ID()
+	if err != nil {
+		return nil, err
+	}
+	return []dagql.NamedInput{{Name: "module", Value: dagql.Opt(dagql.NewID[*core.Module](id))}}, nil
 }
 
 func (*artifactsSchema) evaluateValue(ctx context.Context, parent dagql.AnyResult, args map[string]dagql.Input) (dagql.AnyResult, error) {

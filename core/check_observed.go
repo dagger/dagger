@@ -111,7 +111,7 @@ func CompareCheckRuns(ctx context.Context, a, b dagql.AnyResult) (same bool, rea
 	}
 	var runs [2]*checkObservation
 	for i, check := range checks {
-		runCtx, srv, selector, err := check.runSelection(ctx)
+		runCtx, srv, _, selector, err := check.runSelection(ctx)
 		if err != nil {
 			return false, nil, err
 		}

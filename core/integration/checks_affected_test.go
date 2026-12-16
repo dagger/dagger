@@ -1057,6 +1057,40 @@ func (ChecksAffectedSuite) TestItemsKeyedByContent(ctx context.Context, t *testc
 	require.Equal(t, []string{"book-a", "book-a", "book-b", "chapter-a", "chapter-b"}, shelvesRuns(ctx, t, base))
 }
 
+// A listing plans checks in the engine's copy of the commit, which has no file
+// Git ignores. A check run after it reads the checkout's files, those too.
+func (ChecksAffectedSuite) TestCheckAfterListing(ctx context.Context, t *testctx.T) {
+	c := connect(ctx, t)
+	toml := func(name string) string {
+		return "name = \"" + name + "\"\nengineVersion = \"v1.0.0-beta.22\"\n[runtime]\nsource = \"dang\"\n"
+	}
+	base := affectedWorkspace(t, c).
+		WithNewFile("dagger.toml", "[modules.reader]\nsource = \"./reader-module\"\n").
+		WithNewFile("stamp-module/dagger-module.toml", toml("stamp")).
+		WithNewFile("stamp-module/main.dang", `type Stamp {
+  pub read(config: File! @defaultPath(path: "/config.log")): String! { config.contents }
+}`).
+		WithNewFile("reader-module/dagger-module.toml", toml("reader")+"[[dependencies]]\nname = \"stamp\"\nsource = \"../stamp-module\"\n").
+		WithNewFile("reader-module/main.dang", `type Reader {
+  """Reads a file Git ignores, through a dependency's default."""
+  pub verify: Void @check {
+    container.from("`+alpineImage+`").withExec(["test", stamp.read, "=", "live"]).sync
+    null
+  }
+}`).
+		WithExec([]string{"git", "add", "."}).
+		WithExec([]string{"git", "commit", "-m", "reader"}).
+		WithNewFile("config.log", "live")
+
+	affectedList(ctx, t, base.WithNewFile("README.md", "edited"), "--uncommitted")
+	out, err := base.
+		WithExec([]string{"git", "commit", "--allow-empty", "-m", "moved"}).
+		With(daggerNonNestedExec("--progress=report", "check")).
+		CombinedOutput(ctx)
+	require.NoError(t, err)
+	t.Logf("dagger check\n%s", out)
+}
+
 // checkShelves runs every check of a shelvesWorkspace.
 func checkShelves(ctx context.Context, t *testctx.T, ctr *core.Container) {
 	t.Helper()
