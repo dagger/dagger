@@ -270,6 +270,7 @@ func TestFieldsThatFollowFromInputsDeclareIt(t *testing.T) {
 		{"Container", "withMountedCache", true},
 		{"Container", "__withSystemEnvVariable", true},
 		{"GitRepository", "__sparseFiles", true},
+		{"GitRef", "__sparseWorkspaceLists", true},
 		{"GitRef", "__sparseWorkspaceTree", true},
 		{"Query", "__httpFile", true},
 		{"Container", "withExec", false},
