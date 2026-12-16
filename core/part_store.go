@@ -480,6 +480,7 @@ func (s *containerPartStore) Publish() {
 	r, n := s.receiver, s.next
 	if slices.Contains(s.parts, ContainerPartMetadata) || s.part == ContainerPartMetadata {
 		r.Config = n.Config
+		r.configShared = n.configShared
 		r.EnabledGPUs = n.EnabledGPUs
 		r.Platform = n.Platform
 		r.Annotations = n.Annotations

@@ -166,7 +166,10 @@ type ClientScope struct {
 	callerAgent any
 	// lineageAgent is ClientMetadata.LineageAgent, also off the wire.
 	lineageAgent string
-	lease        *ClientLifecycleLease
+	// noSecretPlaintext is ClientMetadata.NoSecretPlaintext, also off the
+	// wire.
+	noSecretPlaintext bool
+	lease             *ClientLifecycleLease
 }
 
 // NewClientScope snapshots metadata so later bootstrap mutations cannot change
@@ -194,6 +197,7 @@ func NewClientScope(metadata *ClientMetadata, lease *ClientLifecycleLease) (Clie
 		inertAttachables:      metadata.InertAttachables,
 		callerAgent:           metadata.CallerAgent,
 		lineageAgent:          metadata.LineageAgent,
+		noSecretPlaintext:     metadata.NoSecretPlaintext,
 		lease:                 lease,
 	}, nil
 }
@@ -223,6 +227,7 @@ func (scope ClientScope) Metadata() (*ClientMetadata, error) {
 	metadata.InertAttachables = scope.inertAttachables
 	metadata.CallerAgent = scope.callerAgent
 	metadata.LineageAgent = scope.lineageAgent
+	metadata.NoSecretPlaintext = scope.noSecretPlaintext
 	return &metadata, nil
 }
 

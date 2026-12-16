@@ -3,7 +3,6 @@ package dangv2
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"fmt"
 	"io"
 	"slices"
@@ -80,8 +79,10 @@ type dangWriter func(context.Context, []dangWrite) (string, error)
 // The whole report goes to output too, as a module function's prints go to
 // its call's logs: printed output as it is printed, under the report's
 // heading for it, and the rest of the report once it is known, so the logs
-// read line for line as the report does. Secret plaintexts are scrubbed
-// from both.
+// read line for line as the report does. Neither is scrubbed of secrets:
+// DangEval's client is refused Secret.plaintext (see
+// engine.ClientMetadata.NoSecretPlaintext), though a module function it
+// calls runs on its own client and may still return one.
 //
 // Assignment is the write: when source succeeds, the scope's bound values
 // (`ws`, `chat`, the bound tool objects) it reassigned are handed to write
@@ -100,8 +101,8 @@ func evalDang(ctx context.Context, sc *dangScope, source string, client graphql.
 	printedEnd := 0
 	done := func(rejected bool) core.DangReport {
 		report := r.String()
-		logs.WriteRest(calls.secrets.scrub(report[printedEnd:]))
-		return core.DangReport{Text: calls.secrets.scrub(report), Rejected: rejected}
+		logs.WriteRest(report[printedEnd:])
+		return core.DangReport{Text: report, Rejected: rejected}
 	}
 
 	// Check first: a type error runs nothing.
@@ -127,7 +128,7 @@ func evalDang(ctx context.Context, sc *dangScope, source string, client graphql.
 		Name: "Dagger", Client: calls, Schema: sc.schema, AutoImport: true,
 	})
 	var printed tailBuffer
-	sink := io.Writer(&scrubWriter{w: io.MultiWriter(&printed, logs), secrets: &calls.secrets})
+	sink := io.MultiWriter(&printed, logs)
 	ctx = ioctx.StdoutToContext(ctx, sink)
 	ctx = ioctx.StderrToContext(ctx, sink)
 
@@ -186,7 +187,7 @@ func evalDang(ctx context.Context, sc *dangScope, source string, client graphql.
 
 	writeOutput()
 	wroteWS := slices.ContainsFunc(writes, func(w dangWrite) bool { return w.name == core.DangWorkspaceBinding })
-	unwritten := reportEvalResult(ctx, &r, calls, val, ran.Type, wroteWS, endsWithWrite(a, snippet, assigned))
+	unwritten := reportEvalResult(ctx, &r, val, ran.Type, wroteWS, endsWithWrite(a, snippet, assigned))
 	r.linef("%s", footer("ok"))
 	switch {
 	case len(writes) > 0 && write != nil:
@@ -288,7 +289,7 @@ func endsWithWrite(a *analysis.Analysis, snippet string, assigned []boundAssignm
 // how to write it; reportEvalResult reports whether it was one. A result that
 // is the value the snippet just wrote (wroteResult) lists no members: the
 // write's summary says what came of it.
-func reportEvalResult(ctx context.Context, r *dangReport, calls *countingClient, val dang.Value, typ hm.Type, wroteWS, wroteResult bool) (unwritten bool) {
+func reportEvalResult(ctx context.Context, r *dangReport, val dang.Value, typ hm.Type, wroteWS, wroteResult bool) (unwritten bool) {
 	// Dang leaves out its "(not evaluated…)" hint for a snippet ending in an
 	// assignment to any binding from before it. Only a bound value's write
 	// does something, though: reassigning a module's own binding ran nothing
@@ -297,7 +298,7 @@ func reportEvalResult(ctx context.Context, r *dangReport, calls *countingClient,
 		g.Assigned = false
 		val = g
 	}
-	r.linef("%s", calls.secrets.scrub(describeResult(ctx, val, typ)))
+	r.linef("%s", describeResult(ctx, val, typ))
 	if typ == nil {
 		return false
 	}
@@ -461,75 +462,15 @@ func formatDuration(d time.Duration) string {
 	}
 }
 
-// countingClient counts the queries a snippet sends, and remembers the
-// secret plaintexts they return, to scrub them from what is shown.
+// countingClient counts the queries a snippet sends.
 type countingClient struct {
-	inner   graphql.Client
-	count   atomic.Int64
-	secrets secretSet
+	inner graphql.Client
+	count atomic.Int64
 }
 
 func (c *countingClient) MakeRequest(ctx context.Context, req *graphql.Request, resp *graphql.Response) error {
 	c.count.Add(1)
-	err := c.inner.MakeRequest(ctx, req, resp)
-	if err == nil && req != nil && resp != nil && strings.Contains(req.Query, "plaintext") {
-		// Secret.plaintext is the one way a snippet reads a secret: every
-		// string such a query returns is treated as one.
-		if data, err := json.Marshal(resp.Data); err == nil {
-			var decoded any
-			if json.Unmarshal(data, &decoded) == nil {
-				c.secrets.addStrings(decoded)
-			}
-		}
-	}
-	return err
-}
-
-// secretSet holds the secret plaintexts seen, to scrub from output.
-type secretSet struct {
-	mu     sync.Mutex
-	values []string
-}
-
-func (s *secretSet) addStrings(v any) {
-	switch v := v.(type) {
-	case string:
-		if v != "" {
-			s.mu.Lock()
-			s.values = append(s.values, v)
-			s.mu.Unlock()
-		}
-	case []any:
-		for _, e := range v {
-			s.addStrings(e)
-		}
-	case map[string]any:
-		for _, e := range v {
-			s.addStrings(e)
-		}
-	}
-}
-
-func (s *secretSet) scrub(text string) string {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	for _, secret := range s.values {
-		text = strings.ReplaceAll(text, secret, "***")
-	}
-	return text
-}
-
-// scrubWriter scrubs secrets from what it writes.
-type scrubWriter struct {
-	w       io.Writer
-	secrets *secretSet
-}
-
-func (s *scrubWriter) Write(p []byte) (int, error) {
-	if _, err := io.WriteString(s.w, s.secrets.scrub(string(p))); err != nil {
-		return 0, err
-	}
-	return len(p), nil
+	return c.inner.MakeRequest(ctx, req, resp)
 }
 
 // tailBuffer keeps the last dangOutputMax bytes written to it.

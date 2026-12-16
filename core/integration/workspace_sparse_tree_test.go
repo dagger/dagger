@@ -6,11 +6,15 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+	"sync"
+	"time"
 
 	"dagger.io/dagger/core"
 
 	"dagger.io/dagger"
+	"github.com/dagger/dagger/dagql/dagui"
 	"github.com/dagger/testctx"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -759,4 +763,211 @@ git rev-parse HEAD:data/secret.txt > /oid
 	got, err = read(token + "-wrong")
 	require.Error(t, err, "a wrong token must not be served files another caller fetched")
 	require.NotContains(t, got, secret)
+}
+
+// sparseTreeBuilds counts the sparse trees a session's trace shows built from
+// the Git repository at url: each is a hold of the repository's mirror lock
+// that lists a commit's tree. It reports whether the trace holds the session's
+// finished sparse tree call, whose children have all ended by then.
+func sparseTreeBuilds(db *dagui.DB, url string) (builds int, finished bool) {
+	for _, span := range db.Spans.Order {
+		switch {
+		case strings.Contains(span.Name, "__sparseWorkspaceTree") && !span.IsRunning():
+			finished = true
+		case span.Name == "holding git mirror lock: "+url:
+			for _, child := range span.ChildSpans.Spans() {
+				if strings.HasPrefix(child.Name, "git ls-tree") {
+					builds++
+				}
+			}
+		}
+	}
+	return builds, finished
+}
+
+// TestGitWorkspaceSparseTreeBuiltOnceAcrossSessions asserts that sessions on
+// one engine that ask for one commit's sparse workspace tree at the same moment
+// don't each build it under the repository's Git mirror lock, one after
+// another: the tree is built once, and every session gets a tree of its own to
+// read, which outlives the session that built it.
+func (WorkspaceSuite) TestGitWorkspaceSparseTreeBuiltOnceAcrossSessions(ctx context.Context, t *testctx.T) {
+	c := connect(ctx, t)
+	url, _ := sparseWorkspaceRepo(ctx, t, c, "type Probe { pub name: String! { \"probe\" } }\n")
+	sha, err := core.NewQuery(c).Git(url).Tag("base").CommitSHA(ctx)
+	require.NoError(t, err)
+
+	type session struct {
+		sink   *agentTraceSink
+		client *dagger.Client
+	}
+	sessions := make([]*session, 6)
+	for i := range sessions {
+		sink := newAgentTraceSink(t)
+		client := connect(ctx, t, sink.clientOpts()...)
+		// Each session resolves the commit first, so that the calls below start
+		// together.
+		_, err := core.NewQuery(client).Git(url).Ref(sha).CommitSHA(ctx)
+		require.NoError(t, err)
+		sessions[i] = &session{sink: sink, client: client}
+	}
+
+	type treeRead struct {
+		Git struct {
+			Ref struct {
+				Tree struct {
+					Entries []string
+					File    struct{ Contents string }
+				} `json:"tree"`
+			}
+		}
+	}
+	read := func(s *session, selection string) (treeRead, error) {
+		var res treeRead
+		err := s.client.Do(ctx, &dagger.Request{
+			Query: `query($url: String!, $sha: String!) {
+				git(url: $url) { ref(name: $sha) { tree: __sparseWorkspaceTree(cwd: ".") { ` + selection + ` } } }
+			}`,
+			Variables: map[string]any{"url": url, "sha": sha},
+		}, &dagger.Response{Data: &res})
+		return res, err
+	}
+
+	reads := make([]treeRead, len(sessions))
+	errs := make([]error, len(sessions))
+	gate := make(chan struct{})
+	var wg sync.WaitGroup
+	for i, s := range sessions {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-gate
+			reads[i], errs[i] = read(s, "entries")
+		}()
+	}
+	close(gate)
+	wg.Wait()
+	for i := range sessions {
+		require.NoError(t, errs[i], "session %d", i)
+		require.Contains(t, reads[i].Git.Ref.Tree.Entries, "dagger.toml")
+		require.Equal(t, reads[0].Git.Ref.Tree.Entries, reads[i].Git.Ref.Tree.Entries, "session %d", i)
+	}
+
+	// Count the builds once every session's trace holds its finished call, which
+	// follows the call's children.
+	builds := make([]int, len(sessions))
+	require.EventuallyWithT(t, func(ct *assert.CollectT) {
+		for i, s := range sessions {
+			s.sink.read(func(db *dagui.DB) {
+				var finished bool
+				builds[i], finished = sparseTreeBuilds(db, url)
+				assert.True(ct, finished, "session %d's trace holds its finished sparse tree call", i)
+			})
+		}
+	}, time.Minute, 200*time.Millisecond)
+	var builder *session
+	total := 0
+	for i, n := range builds {
+		total += n
+		if n > 0 {
+			builder = sessions[i]
+		}
+	}
+	require.Equal(t, 1, total, "sparse trees built by %d sessions that asked for it at the same moment, per session: %v", len(sessions), builds)
+
+	// The session that built the tree ends, and the others still read theirs.
+	require.NoError(t, builder.client.Close())
+	for i, s := range sessions {
+		if s == builder {
+			continue
+		}
+		res, err := read(s, `file(path: "dagger.toml") { contents }`)
+		require.NoError(t, err, "session %d after the builder ended", i)
+		require.Contains(t, res.Git.Ref.Tree.File.Contents, "probe")
+	}
+}
+
+// TestGitWorkspaceSparseTreeNotSharedAcrossCredentials asserts that a session
+// holding another token for a repository doesn't share the sparse tree that a
+// session with the right token asked for at the same moment: it builds a tree of
+// its own, or is refused, and is never handed the first session's. The secrets
+// have different names, which is what sets their handles apart: the handle of a
+// setSecret secret is made from its name, not its value.
+func (WorkspaceSuite) TestGitWorkspaceSparseTreeNotSharedAcrossCredentials(ctx context.Context, t *testctx.T) {
+	c := connect(ctx, t)
+
+	srv := core.NewQuery(c).Container().
+		From(alpineImage).
+		WithExec([]string{"apk", "add", "git"}).
+		WithNewFile("/repo/dagger.toml", "# "+rand.Text()+"\n").
+		WithWorkdir("/repo").
+		WithExec([]string{"sh", "-c", `set -e
+git init -q -b main
+git add -A
+git -c user.email=root@localhost -c user.name=Test commit -qm base
+git clone -q --bare /repo /served/repo.git
+git -C /served/repo.git config uploadpack.allowFilter true
+git -C /served/repo.git config uploadpack.allowAnySHA1InWant true
+git -C /served/repo.git update-server-info
+git rev-parse HEAD > /sha
+`})
+	sha, err := srv.File("/sha").Contents(ctx)
+	require.NoError(t, err)
+	sha = strings.TrimSpace(sha)
+	token := "token-" + rand.Text()
+	gitSrv, _ := gitSmartHTTPServiceDirAuth(ctx, t, c, "", srv.Directory("/served"), "", core.NewQuery(c).SetSecret("sparse-token-"+rand.Text(), token))
+	gitSrv, err = gitSrv.Start(ctx)
+	require.NoError(t, err)
+	t.Cleanup(func() { _, _ = gitSrv.Stop(ctx) })
+	host, err := gitSrv.Hostname(ctx)
+	require.NoError(t, err)
+	out, err := core.NewQuery(c).Container().From(alpineImage).
+		WithExec([]string{"getent", "hosts", host}).
+		Stdout(ctx)
+	require.NoError(t, err)
+	fields := strings.Fields(out)
+	require.NotEmpty(t, fields, "unexpected getent output: %q", out)
+	repoURL := "http://" + fields[0] + "/repo.git"
+
+	type session struct {
+		sink   *agentTraceSink
+		client *dagger.Client
+	}
+	read := func(s *session, name, token string) error {
+		id, err := core.NewQuery(s.client).SetSecret(name, token).ID(ctx)
+		require.NoError(t, err)
+		var res struct {
+			Git struct {
+				Ref struct {
+					Tree struct{ ID string }
+				}
+			}
+		}
+		query := fmt.Sprintf(
+			`query{git(url: %q, httpAuthToken: %q){ref(name: %q){tree: __sparseWorkspaceTree(cwd: "."){id}}}}`,
+			repoURL, id, sha,
+		)
+		return s.client.Do(ctx, &dagger.Request{Query: query}, &dagger.Response{Data: &res})
+	}
+	builds := func(s *session) int {
+		var n int
+		require.EventuallyWithT(t, func(ct *assert.CollectT) {
+			s.sink.read(func(db *dagui.DB) {
+				var finished bool
+				n, finished = sparseTreeBuilds(db, repoURL)
+				assert.True(ct, finished, "the session's trace holds its finished sparse tree call")
+			})
+		}, time.Minute, 200*time.Millisecond)
+		return n
+	}
+	newSession := func() *session {
+		sink := newAgentTraceSink(t)
+		return &session{sink: sink, client: connect(ctx, t, sink.clientOpts()...)}
+	}
+
+	holder, other := newSession(), newSession()
+	require.NoError(t, read(holder, "sparse-token-holder", token))
+	require.Equal(t, 1, builds(holder), "the session with the token builds the tree")
+
+	err = read(other, "sparse-token-other", token+"-wrong")
+	require.True(t, err != nil || builds(other) == 1, "a session with another token must be refused or build its own tree, not be handed the first session's (error: %v)", err)
 }

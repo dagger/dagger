@@ -89,6 +89,13 @@ func (g *Group[T]) do(ctx context.Context, key string, fn func(ctx context.Conte
 		<-c.ready
 		g.mu.Lock()
 		delete(g.m, key)
+		if len(g.m) == 0 {
+			// A map keeps the table it grew to hold its first key after
+			// the key is deleted. Every immutableRef has a Group, and most
+			// run one call, so the empty map is dropped here and made again
+			// by the next call.
+			g.m = nil
+		}
 		g.mu.Unlock()
 		close(c.cleaned)
 	}()

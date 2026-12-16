@@ -66,7 +66,7 @@ func (cell *PartGateCell) loadOrCreate() *PartWriterGate {
 	if gate := cell.gate.Load(); gate != nil {
 		return gate
 	}
-	gate := &PartWriterGate{outputs: make(map[string]partOutputState), groups: make(map[string]*partLazyEvaluationState), writers: make(map[*writerTicket]*PartPermit)}
+	gate := &PartWriterGate{}
 	if cell.gate.CompareAndSwap(nil, gate) {
 		return gate
 	}
@@ -344,9 +344,9 @@ func (res *sharedResult) settledPartKeys() []string {
 	gate.mu.Lock()
 	defer gate.mu.Unlock()
 	var keys []string
-	for key, state := range gate.outputs {
-		if state.phase == PartComplete {
-			keys = append(keys, key)
+	for _, entry := range gate.outputs {
+		if entry.state.phase == PartComplete {
+			keys = append(keys, entry.key)
 		}
 	}
 	slices.Sort(keys)
@@ -385,10 +385,16 @@ const (
 )
 
 type PartWriterGate struct {
-	mu       sync.Mutex
-	outputs  map[string]partOutputState
-	groups   map[string]*partLazyEvaluationState
-	writers  map[*writerTicket]*PartPermit
+	mu sync.Mutex
+	// outputs, groups and writers are slices because a row's gate holds a few of
+	// each: a map takes a table of eight slots (200 to 350 bytes) for its first
+	// entry, and a gate made for a row that has no writer holds none at rest.
+	// They are searched in order, and a row holds the outputs of its parts (a
+	// container's metadata, its snapshot and its mounts), the groups that ran on
+	// it and the writers of the parts being installed.
+	outputs  gateOutputs
+	groups   gateGroups
+	writers  gateWriters
 	revision uint64
 	managed  bool
 	// reusable holds the parts and scopes a demand found complete and
@@ -400,6 +406,87 @@ type partOutputState struct {
 	task         *PartTaskToken
 	installation uint64
 }
+
+// gateOutputs are a gate's outputs by the key of their address. A key that has
+// no output reads as the zero state, a pending part with no task.
+type gateOutputs []gateOutputEntry
+type gateOutputEntry struct {
+	key   string
+	state partOutputState
+}
+
+func (outputs gateOutputs) get(key string) partOutputState {
+	for i := range outputs {
+		if outputs[i].key == key {
+			return outputs[i].state
+		}
+	}
+	return partOutputState{}
+}
+
+func (outputs *gateOutputs) set(key string, state partOutputState) {
+	for i := range *outputs {
+		if (*outputs)[i].key == key {
+			(*outputs)[i].state = state
+			return
+		}
+	}
+	*outputs = append(*outputs, gateOutputEntry{key: key, state: state})
+}
+
+// gateGroups are a gate's lazy evaluation groups by the key of their address.
+// A state is a pointer, which callers keep while they hold the gate's lock, so
+// that appending a group moves no state.
+type gateGroups []gateGroupEntry
+type gateGroupEntry struct {
+	key   string
+	state *partLazyEvaluationState
+}
+
+// get returns the state of the group at key, or nil.
+func (groups gateGroups) get(key string) *partLazyEvaluationState {
+	for i := range groups {
+		if groups[i].key == key {
+			return groups[i].state
+		}
+	}
+	return nil
+}
+
+// set puts state at key, in place of the group there if it has one.
+func (groups *gateGroups) set(key string, state *partLazyEvaluationState) {
+	for i := range *groups {
+		if (*groups)[i].key == key {
+			(*groups)[i].state = state
+			return
+		}
+	}
+	*groups = append(*groups, gateGroupEntry{key: key, state: state})
+}
+
+// gateWriters are the permits that writers of a gate's parts hold now. A gate
+// has none at rest, and a few while parts are installed.
+type gateWriters []*PartPermit
+
+func (writers gateWriters) has(permit *PartPermit) bool {
+	return slices.Contains(writers, permit)
+}
+
+// remove takes permit out and reports whether it was in. A gate that has no
+// writer left holds no array.
+func (writers *gateWriters) remove(permit *PartPermit) bool {
+	i := slices.Index(*writers, permit)
+	if i < 0 {
+		return false
+	}
+	if len(*writers) == 1 {
+		*writers = nil
+		return true
+	}
+	*writers = slices.Delete(*writers, i, i+1)
+	return true
+}
+
 type partLazyEvaluationState struct {
 	phase    LazyEvaluationPhase
 	task     *PartTaskToken
@@ -487,10 +574,11 @@ func (c *Cache) TryAcquire(ctx context.Context, receiver AnyResult, address Pers
 	gate := row.partGateCell().loadOrCreate()
 	gate.mu.Lock()
 	defer gate.mu.Unlock()
-	if gate.outputs[key].phase != PartPending {
+	if gate.outputs.get(key).phase != PartPending {
 		return nil, GateAlreadyInstalled, nil
 	}
-	for _, group := range gate.groups {
+	for _, entry := range gate.groups {
+		group := entry.state
 		if !containsPart(group.writeSet, address) {
 			continue
 		}
@@ -513,7 +601,7 @@ func (c *Cache) TryAcquire(ctx context.Context, receiver AnyResult, address Pers
 func (gate *PartWriterGate) newPermit(task *PartTaskToken, address PersistedPartAddress, decision bool) *PartPermit {
 	ticket := &writerTicket{done: make(chan struct{})}
 	permit := &PartPermit{gate: gate, task: task, address: clonePartAddress(address), ticket: ticket, decision: decision}
-	gate.writers[ticket] = permit
+	gate.writers = append(gate.writers, permit)
 	gate.revision++
 	return permit
 }
@@ -526,10 +614,9 @@ func (permit *PartPermit) Release() {
 	permit.releaseLocked()
 }
 func (permit *PartPermit) releaseLocked() {
-	if _, ok := permit.gate.writers[permit.ticket]; !ok {
+	if !permit.gate.writers.remove(permit) {
 		return
 	}
-	delete(permit.gate.writers, permit.ticket)
 	close(permit.ticket.done)
 	permit.gate.revision++
 }
@@ -554,7 +641,8 @@ func (c *Cache) PrepareOriginal(ctx context.Context, receiver AnyResult, group L
 	gate := row.partGateCell().loadOrCreate()
 	gate.mu.Lock()
 	defer gate.mu.Unlock()
-	for _, current := range gate.groups {
+	for _, entry := range gate.groups {
+		current := entry.state
 		if current.phase != LazyEvaluationOpen && overlapsParts(current.writeSet, writeSet) {
 			if current.task == task && current.phase == LazyEvaluationPreparing {
 				return current.drain, GateGranted, nil
@@ -569,12 +657,12 @@ func (c *Cache) PrepareOriginal(ctx context.Context, receiver AnyResult, group L
 	for _, address := range writeSet {
 		drain.writeSet = append(drain.writeSet, clonePartAddress(address))
 	}
-	for ticket, writer := range gate.writers {
+	for _, writer := range gate.writers {
 		if containsPart(writeSet, writer.address) {
-			drain.writers = append(drain.writers, ticket.done)
+			drain.writers = append(drain.writers, writer.ticket.done)
 		}
 	}
-	gate.groups[lazyGroupAddressKey(group)] = &partLazyEvaluationState{phase: LazyEvaluationPreparing, task: task, writeSet: drain.writeSet, drain: drain}
+	gate.groups.set(lazyGroupAddressKey(group), &partLazyEvaluationState{phase: LazyEvaluationPreparing, task: task, writeSet: drain.writeSet, drain: drain})
 	gate.revision++
 	return drain, GateGranted, nil
 }
@@ -592,7 +680,7 @@ func (drain *DrainTicket) Wait(ctx context.Context) error {
 	return context.Cause(ctx)
 }
 func (drain *DrainTicket) currentLocked() bool {
-	current := drain.gate.groups[lazyGroupAddressKey(drain.group)]
+	current := drain.gate.groups.get(lazyGroupAddressKey(drain.group))
 	return current != nil && current.drain == drain && current.task == drain.task && current.phase == LazyEvaluationPreparing && drain.task.active.Load()
 }
 func (drain *DrainTicket) drainedLocked() bool {
@@ -620,7 +708,7 @@ func (c *Cache) TryAcquireForDecision(ctx context.Context, receiver AnyResult, a
 	gate.mu.Lock()
 	defer gate.mu.Unlock()
 	key, _ := partAddressKey(address)
-	if gate.outputs[key].phase != PartPending {
+	if gate.outputs.get(key).phase != PartPending {
 		return nil, GateAlreadyInstalled, nil
 	}
 	if !drain.currentLocked() || !drain.drainedLocked() {
@@ -650,7 +738,7 @@ func (c *Cache) BeginOriginal(ctx context.Context, check *SourceCheck) (*Origina
 	if !drain.currentLocked() || !drain.drainedLocked() || gate.revision != check.gateRevision {
 		return nil, GateReselect, nil
 	}
-	gate.groups[lazyGroupAddressKey(drain.group)].phase = LazyEvaluationRunning
+	gate.groups.get(lazyGroupAddressKey(drain.group)).phase = LazyEvaluationRunning
 	gate.revision++
 	return &OriginalPermit{task: drain.task, group: drain.group, writeSet: drain.writeSet, gate: gate}, GateGranted, nil
 }
@@ -667,19 +755,64 @@ func (c *Cache) endPartTaskBody(ctx context.Context, task *PartTaskToken, succes
 	}
 	c.lockGraphForCtx(ctx, workPart)
 	gate.mu.Lock()
-	for _, group := range gate.groups {
+	for _, entry := range gate.groups {
+		group := entry.state
 		if group.task != task {
 			continue
 		}
 		if success && (group.phase == LazyEvaluationRunning || group.phase == LazyEvaluationEvaluated) {
 			group.phase = LazyEvaluationEvaluated
+			// Only a group that is preparing reads its drain ticket
+			// (currentLocked, PrepareOriginal, the decision's reacquire), and
+			// this one has run. Its task and write set stay: TryAcquire,
+			// PrepareOriginal, the offer outcome and joinLazyEvaluation read
+			// them for a part the group declared and did not produce.
+			group.drain = nil
 		} else {
 			group.phase = LazyEvaluationOpen
 			group.writeSet = nil
 			group.drain = nil
+			if success {
+				// The body returned while the group was preparing, after a
+				// source installed the part (runLazyOperationDecision), so the
+				// group never ran. An open group is skipped by TryAcquire,
+				// PrepareOriginal and joinLazyEvaluation, and the installed
+				// part names its own task. A failed body keeps its task, which
+				// the refusal's text reads (ownGroupState).
+				group.task = nil
+			}
 		}
 		gate.revision++
 	}
 	gate.mu.Unlock()
 	c.egraphMu.Unlock()
+}
+
+// retirePartTasks lets the row's gate go of the tokens of tasks whose attempt
+// succeeded, bookkeeping included: the parts they installed are complete, so no
+// settlement or joiner reads the token of one again. It clears the task of each
+// group that ended evaluated and of each output that is complete, and nothing
+// else, so a part that is installed and not yet settled still names the task
+// that joinPartInstallation waits for. A token that nothing else holds is then
+// collected, with the channel and the installed outputs it keeps.
+func retirePartTasks(row *sharedResult, tasks ...*PartTaskToken) {
+	gate := row.writerGate()
+	if gate == nil {
+		return
+	}
+	gate.mu.Lock()
+	defer gate.mu.Unlock()
+	retired := func(task *PartTaskToken) bool {
+		return task != nil && slices.Contains(tasks, task)
+	}
+	for _, entry := range gate.groups {
+		if group := entry.state; group.phase == LazyEvaluationEvaluated && retired(group.task) {
+			group.task = nil
+		}
+	}
+	for i := range gate.outputs {
+		if state := &gate.outputs[i].state; state.phase == PartComplete && retired(state.task) {
+			state.task = nil
+		}
+	}
 }

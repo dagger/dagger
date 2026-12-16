@@ -1385,20 +1385,10 @@ type valueEnumerable interface {
 
 // detachedListItem is the i-th (1-based) item of the list recorded as call,
 // as a detached result. The result holds the one copy of the list's call made
-// for it, with the item's position and type.
+// for it (cloneElement), with the item's position and type, and the bytes
+// recorded for the copy are what one walk of it finds.
 func detachedListItem[T Typed](call *ResultCall, i int, item T) Result[T] {
-	itemCall := call.clone()
-	itemCall.Nth = int64(i)
-	if itemCall.Type != nil {
-		itemCall.Type = itemCall.Type.Elem
-	}
-	return Result[T]{
-		shared: &sharedResult{
-			self:       item,
-			resultCall: itemCall,
-			hasValue:   true,
-		},
-	}
+	return newResultWithFrame(call.cloneElement(i), item)
 }
 
 // plainValueList reports whether list is a list of strings, integers or

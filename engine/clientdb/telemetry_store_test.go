@@ -405,3 +405,28 @@ func logIDs(logs []Log) []int64 {
 	}
 	return ids
 }
+
+// A running snapshot can be written after a span's end, such as one a nested
+// client posts late. The ended row stays the newest.
+func TestRunningSnapshotDoesNotReplaceEndedRow(t *testing.T) {
+	store, err := openStore(t.Context(), t.TempDir(), "client", 256)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, store.closeStreams()) }()
+
+	running := Span{TraceID: "trace-a", SpanID: "leaf", StartTime: 1}
+	ended := Span{TraceID: "trace-a", SpanID: "leaf", StartTime: 1, EndTime: sql.NullInt64{Int64: 2, Valid: true}}
+	latest := func() []int64 {
+		rows, err := store.SelectSpansLatest(t.Context(), setOf("leaf"))
+		require.NoError(t, err)
+		return spanRowIDs(rows)
+	}
+
+	_, err = store.AppendSpans([]Span{running, ended, running})
+	require.NoError(t, err)
+	require.Equal(t, []int64{2}, latest())
+
+	// A later ended row still replaces it.
+	_, err = store.AppendSpans([]Span{ended})
+	require.NoError(t, err)
+	require.Equal(t, []int64{4}, latest())
+}

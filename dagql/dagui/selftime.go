@@ -78,6 +78,9 @@ type TimeBreakdown struct {
 	// unresolved marks a breakdown that reads as working because what the
 	// row waited on isn't loaded.
 	unresolved bool
+	// settled marks the breakdown of an ended check, which is blocked on
+	// nothing now (see Span.CheckEnded).
+	settled bool
 }
 
 // Materiality thresholds: decompose only when the row waited at least
@@ -210,6 +213,14 @@ func (span *Span) timeBreakdown(clk *breakdownClock, below *rowWaitsState) *Time
 	if span == nil || span.db == nil {
 		return hb
 	}
+	if span.CheckEnded() {
+		hb.settled = true
+		if clk.now.After(span.EndTime) {
+			// Nothing counts past the check's end, so the result doesn't
+			// depend on the caller's clock: don't mark it live.
+			clk = &breakdownClock{now: span.EndTime}
+		}
+	}
 
 	painted := span.paintedIntervals(clk)
 	if len(painted) == 0 {
@@ -312,7 +323,7 @@ func (span *Span) paintedIntervals(clk *breakdownClock) []Interval {
 	if !span.Activity.EarliestRunning.IsZero() {
 		clk.live = true
 	}
-	for ival := range span.Activity.Intervals(clk.now) {
+	for ival := range span.activeIntervals(clk.now) {
 		painted = append(painted, ival)
 	}
 	for _, child := range span.ChildSpans.Spans() {
@@ -329,7 +340,7 @@ func (span *Span) paintedIntervals(clk *breakdownClock) []Interval {
 		// and the children a folding DB holds as stubs
 		painted = span.db.fold.foldedWork(span, clk, false, painted)
 	}
-	return mergeSpanIntervals(painted)
+	return span.untilCheckEnd(mergeSpanIntervals(painted))
 }
 
 // resolvedWaits returns the row's own waits, each resolved to the op working
@@ -828,7 +839,7 @@ func (span *Span) WaitingNow(now time.Time) (*Span, bool) {
 // BlockedNow returns the waiting segment covering now, if any: the row is
 // blocked right now on that segment's target.
 func (hb *TimeBreakdown) BlockedNow(now time.Time) (TimeSegment, bool) {
-	if n := len(hb.Segments); n > 0 {
+	if n := len(hb.Segments); n > 0 && !hb.settled {
 		last := hb.Segments[n-1]
 		if last.Waiting && !last.End.Before(now.Add(-time.Second)) {
 			return last, true

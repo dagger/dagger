@@ -10,18 +10,19 @@ import (
 	"github.com/dagger/dagger/engine"
 )
 
-// A nested client's served schema, host inertness and caller agent are
-// engine-internal metadata: they never cross the wire, so they must survive
-// the JSON round trip that snapshots a client's metadata.
+// A nested client's served schema, host inertness, caller agent and
+// plaintext refusal are engine-internal metadata: they never cross the wire,
+// so they must survive the JSON round trip that snapshots a client's metadata.
 func TestClientMetadataKeepsEngineInternalFields(t *testing.T) {
 	t.Parallel()
 	deps := &core.SchemaBuilder{}
 	agent := dagql.ObjectResult[*core.Agent]{}
-	cloned, err := cloneClientMetadata(&engine.ClientMetadata{ClientID: "nested", ServedDeps: deps, InertAttachables: true, CallerAgent: agent})
+	cloned, err := cloneClientMetadata(&engine.ClientMetadata{ClientID: "nested", ServedDeps: deps, InertAttachables: true, CallerAgent: agent, NoSecretPlaintext: true})
 	require.NoError(t, err)
 	require.Same(t, deps, nestedServedDeps(cloned))
 	require.True(t, cloned.InertAttachables)
 	require.Equal(t, any(agent), cloned.CallerAgent)
+	require.True(t, cloned.NoSecretPlaintext)
 	require.Nil(t, nestedServedDeps(&engine.ClientMetadata{}))
 	require.Nil(t, nestedServedDeps(nil))
 }
@@ -40,6 +41,21 @@ func TestClientScopeKeepsInertAttachables(t *testing.T) {
 	md, err := engine.ClientMetadataFromContext(ctx)
 	require.NoError(t, err)
 	require.True(t, md.InertAttachables)
+}
+
+// Likewise a DangEval snippet's requests must still be refused
+// Secret.plaintext.
+func TestClientScopeKeepsNoSecretPlaintext(t *testing.T) {
+	t.Parallel()
+	lease := engine.NewClientLifecycleLease(engine.ClientLeaseRequest, "test", func() {}, nil)
+	t.Cleanup(lease.Release)
+	scope, err := engine.NewClientScope(&engine.ClientMetadata{SessionID: "session", ClientID: "snippet", NoSecretPlaintext: true}, lease)
+	require.NoError(t, err)
+	ctx, err := engine.ContextWithClientScope(t.Context(), scope)
+	require.NoError(t, err)
+	md, err := engine.ClientMetadataFromContext(ctx)
+	require.NoError(t, err)
+	require.True(t, md.NoSecretPlaintext)
 }
 
 // A client nested under an inert one inherits the server's denial without

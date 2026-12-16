@@ -314,10 +314,10 @@ func (c *Cache) probePart(ctx context.Context, row *sharedResult, address Persis
 	if gate := row.writerGate(); gate != nil {
 		gate.mu.Lock()
 		if probe != nil {
-			state := gate.outputs[key]
+			state := gate.outputs.get(key)
 			probe.Busy = state.phase == PartOutputInstalled
-			for _, group := range gate.groups {
-				if group.phase == LazyEvaluationRunning && containsPart(group.writeSet, address) {
+			for _, entry := range gate.groups {
+				if group := entry.state; group.phase == LazyEvaluationRunning && containsPart(group.writeSet, address) {
 					probe.Busy = true
 				}
 			}
