@@ -1451,7 +1451,6 @@ func (ServiceEndpointSuite) TestUpLoopback(ctx context.Context, t *testctx.T) {
 			})
 		}
 	}
-
 }
 
 // 10. Service.up with a composite service.
