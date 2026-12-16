@@ -1,5 +1,46 @@
 kind: Breaking
-body: 'In the new API version, `Service.endpoint(port, scheme): String!` becomes `endpoint(name): ServiceEndpoint!`, and `Host.tunnel(service, native, ports): Service!` becomes `tunnel(service, allInterfaces: Boolean = false): HostTunnel!`. Use the alias in the URL, or `withServiceEndpointVariable`. Host tunnels and `dagger start` now listen on 127.0.0.1 by default. To allow connections from other machines, set `allInterfaces: true` or use `dagger start --all-interfaces`. Older API versions still listen on all interfaces. `dagger start` forwards only TCP endpoints.'
+body: |
+  Select service endpoints by name and use `HostTunnel.address` for local connections.
+
+  When updating to the 1.0 API, replace `Service.endpoint(port, scheme)` with `Service.endpoint(name)`. It returns a `ServiceEndpoint`. Use `Service.endpoints` to list names. The default name for TCP port 8080 is `tcp-8080`.
+
+  **In a container**, bind the service and let Dagger set the URL. The following examples use Python.
+
+  ```python
+  # Before
+  url = await web.endpoint(port=8080, scheme="http")
+  client = client.with_service_binding("api", web).with_env_variable("API_URL", url)
+
+  # After
+  client = client.with_service_binding("api", web).with_service_endpoint_variable(
+      "API_URL", "api", "tcp-8080", scheme="http"
+  )
+  ```
+
+  **On the host**, `Host.tunnel` now returns a `HostTunnel`. Calling `address` starts the tunnel and returns `host:port`. Add the scheme for a URL. For a service with one TCP port, use port `0` to keep the previous free-port behavior.
+
+  ```python
+  # Before
+  tunnel = await dag.host().tunnel(web).start()
+  url = await tunnel.endpoint(scheme="http")
+
+  # After
+  tunnel = dag.host().tunnel(web.with_tcp_port("tcp-8080", 0))
+  url = "http://" + await tunnel.address("tcp-8080")
+  ```
+
+  Keep the tunnel open while using the URL. Call `await tunnel.stop()` when done.
+
+  | Previous port selection | 1.0 port selection |
+  | --- | --- |
+  | `native: true` | Omit `native`. Each TCP endpoint keeps its port by default |
+  | `native: false` or omitted | Set the binding port to `0` for each endpoint that needs a free host port |
+  | `ports: [{frontend: 3000, backend: 8080}]` | Keep the mapping. Look up `address(endpoint: "tcp-3000")` |
+  | `native: true` with extra mappings | List all required mappings in `ports`. An explicit list forwards only those ports |
+
+  **Network access** now defaults to `127.0.0.1`. To accept connections from other machines, set `allInterfaces: true` on `Host.tunnel`, `Service.up` or `Container.up`, or use `dagger start --all-interfaces`. This exposes the forwarded TCP ports on all host interfaces.
+
+  See [Running services](https://docs.dagger.io/using/services) for Go, Python and TypeScript examples.
 time: 2026-12-10T12:00:01Z
 custom:
   Author: shykes
