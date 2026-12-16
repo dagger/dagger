@@ -8,6 +8,7 @@ import (
 	"slices"
 	"time"
 
+	"github.com/dagger/dagger/dagql/call"
 	"github.com/dagger/dagger/engine/slog"
 	"github.com/opencontainers/go-digest"
 )
@@ -40,7 +41,9 @@ import (
 // asked to be answered from the cache alone (Selector.ReadVerifyNoExec), and
 // so is a step that is a module function's call, which may be answered by a
 // record of its own. When either is not answered, the plan is dropped and
-// nothing ran for it.
+// nothing ran for it. A step that no later step takes and that reads files by
+// a manifest digest is answered by the digest when no result holds it, as the
+// class of the digest is what the record compares (replayReadPlan).
 //
 // A term answers the call when its target can be served: it has not expired,
 // the call's session has the resources it requires, and its value can be given
@@ -55,6 +58,28 @@ import (
 // call is a question, and the answer is no, so what reports calls does not
 // report it as a failure.
 var ErrReadVerifyMiss = errors.New("the call is not answered by what the cache holds")
+
+// readVerifyMiss is the miss of a call that named its result by a manifest
+// digest (call.ExtraDigestLabelManifest), and says which. It is
+// ErrReadVerifyMiss to errors.Is, and a plan that is made again reads the
+// digest off it (replayReadPlan).
+type readVerifyMiss struct {
+	manifest digest.Digest
+}
+
+func (*readVerifyMiss) Error() string { return ErrReadVerifyMiss.Error() }
+func (*readVerifyMiss) Unwrap() error { return ErrReadVerifyMiss }
+
+// readVerifyMissFor is the miss of a call that is answered by nothing the cache
+// holds: one that names its result by a manifest digest says which.
+func readVerifyMissFor(req *CallRequest) error {
+	for _, extra := range req.ExtraDigests {
+		if extra.Label == call.ExtraDigestLabelManifest && extra.Digest != "" {
+			return &readVerifyMiss{manifest: extra.Digest}
+		}
+	}
+	return ErrReadVerifyMiss
+}
 
 // readServed is the record a call was answered by: what the call at its
 // commit read, and got. The call is indexed as that record, so a call at a
@@ -163,7 +188,7 @@ func (c *Cache) serveFromReads(oc *ongoingCall, sessionID string, resolver TypeR
 			planCtx = rc.call.Context(ctx)
 		}
 		oc.readPlansChecked++
-		answers, results, ok := c.replayReadPlan(planCtx, sessionID, rc, slot.plan, &oc.readStepsChecked)
+		answers, results, ok := c.replayReadPlan(planCtx, sessionID, rc, slot.plan, &oc.readStepsChecked, &oc.readStepsByManifest)
 		if !ok {
 			continue
 		}
@@ -182,7 +207,16 @@ func (c *Cache) serveFromReads(oc *ongoingCall, sessionID string, resolver TypeR
 // and returns the answers they got, one for each frontier step, and the
 // results of the steps, or false if no term of the plan can have them: a step
 // that cannot be made again, or answers that no term has.
-func (c *Cache) replayReadPlan(ctx context.Context, sessionID string, rc *ReadCollector, plan *ReadPlan, stepsChecked *int) ([]string, []AnyResult, bool) {
+//
+// A step that is a leaf of the plan (ReadPlan.isLeaf) and names its result by
+// a manifest digest, which nothing the cache holds can give it, is answered by
+// that digest: the cache holds the class of the digest, since it is found by
+// it, and a call that carries a digest returns a result of its class whether it
+// hits or runs (indexWaitResultInEgraphLocked). The step has no result, which
+// nothing needs: a record that names it as a place of what the function
+// returned is not served (replayReadRef). stepsChecked counts the steps made,
+// and byManifest those of them that a manifest digest answered.
+func (c *Cache) replayReadPlan(ctx context.Context, sessionID string, rc *ReadCollector, plan *ReadPlan, stepsChecked, byManifest *int) ([]string, []AnyResult, bool) {
 	if !c.readPrefixHeld(ctx, rc.base, plan, rc.nonRev, nil) {
 		return nil, nil, false
 	}
@@ -215,6 +249,13 @@ func (c *Cache) replayReadPlan(ctx context.Context, sessionID string, rc *ReadCo
 			continue
 		}
 		res, resultTainted, noted, err := c.replayReadStep(stepCtx, sessionID, rc.call, step, results, step.takesTainted(tainted))
+		var manifest *readVerifyMiss
+		answeredByManifest := err != nil && plan.isLeaf(i) && errors.As(err, &manifest)
+		if answeredByManifest {
+			// What the step read is checked as that of any other: its marks
+			// are below.
+			noted, err = manifest.manifest.String(), nil
+		}
 		// What a step reads of the workspace lock is what the plan's step that
 		// reads it compares, so a plan that has one takes no mark for it.
 		read := marks.load()
@@ -245,6 +286,9 @@ func (c *Cache) replayReadPlan(ctx context.Context, sessionID string, rc *ReadCo
 		answers = append(answers, answer)
 		if !c.readPrefixHeld(ctx, rc.base, plan, rc.nonRev, answers) {
 			return nil, nil, false
+		}
+		if answeredByManifest {
+			*byManifest++
 		}
 	}
 	return answers, results, true
@@ -318,7 +362,9 @@ func (c *Cache) replayReadStep(ctx context.Context, sessionID string, call *Read
 	// A step whose field gave it a manifest digest is answered from the cache
 	// alone, even where it takes what the commit changes. One that finds no
 	// result would read files that no read the cache knows has, so the plan is
-	// not made again, and the function reads them itself if it needs them.
+	// not made again, and the function reads them itself if it needs them. The
+	// miss says the digest, for the plan to answer a leaf step with it
+	// (replayReadPlan).
 	sel.ReadVerifyManifest = true
 	if meta.readsCovered() {
 		// What the field reads of the commit from outside its inputs is what

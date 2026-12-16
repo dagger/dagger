@@ -302,17 +302,32 @@ func TestRecordCacheEvidenceMappingRemoteHit(t *testing.T) {
 
 // A call of a module function that checked plans of what the function read at
 // other commits says how many it made again and how many steps those made,
-// whether a record answered it or the function ran.
+// whether a record answered it or the function ran, and how many of those a
+// manifest digest answered without a result.
 func TestRecordCacheEvidenceMappingReadPlansChecked(t *testing.T) {
 	t.Parallel()
 	selfDig := digest.FromString("evidence-read-plans-self")
 	for _, tc := range []struct {
-		name     string
-		outcome  dagql.CacheOutcome
-		route    dagql.CacheHitRoute
-		checked  [2]int
-		expected map[string]string
+		name       string
+		outcome    dagql.CacheOutcome
+		route      dagql.CacheHitRoute
+		checked    [2]int
+		byManifest int
+		expected   map[string]string
 	}{
+		{
+			name:       "answered by a record, a step by its manifest digest",
+			outcome:    dagql.CacheOutcomeHit,
+			route:      dagql.CacheHitRouteReadRecord,
+			checked:    [2]int{1, 3},
+			byManifest: 2,
+			expected: map[string]string{
+				telemetryattrs.CacheHitRouteAttr:            "read-record",
+				telemetryattrs.CacheReadPlansCheckedAttr:    "1",
+				telemetryattrs.CacheReadStepsCheckedAttr:    "3",
+				telemetryattrs.CacheReadStepsByManifestAttr: "2",
+			},
+		},
 		{
 			name:    "answered by a record",
 			outcome: dagql.CacheOutcomeHit,
@@ -346,6 +361,7 @@ func TestRecordCacheEvidenceMappingReadPlansChecked(t *testing.T) {
 				HitRoute:              tc.route,
 				ReadPlansChecked:      tc.checked[0],
 				ReadStepsChecked:      tc.checked[1],
+				ReadStepsByManifest:   tc.byManifest,
 				MissUnknownInputIndex: -1,
 				SelfDigest:            selfDig,
 				PairingDigest:         selfDig,
