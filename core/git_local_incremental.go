@@ -447,14 +447,19 @@ func applyIncrementalGitCheckout(ctx context.Context, source *gitutil.GitCLI, de
 			return err
 		}
 	}
+	// The leaves just written are timed by their object IDs, as a full checkout
+	// times them; the directories above them keep the fixed time.
+	objects := make(gitCheckoutObjects, len(plan.checkout))
 	for _, entry := range plan.checkout {
 		touched[entry.path] = true
+		objects[entry.path] = entry.sha
 	}
-	return normalizeIncrementalGitCheckout(ctx, root, dest, touched)
+	return normalizeIncrementalGitCheckout(ctx, root, dest, touched, objects)
 }
 
-func normalizeIncrementalGitCheckout(ctx context.Context, root *os.Root, dest string, touched map[string]bool) error {
-	times := gitCheckoutTimes()
+// normalizeIncrementalGitCheckout stamps every touched path below dest: those
+// objects names with their object ID's time, the rest with the fixed one.
+func normalizeIncrementalGitCheckout(ctx context.Context, root *os.Root, dest string, touched map[string]bool, objects gitCheckoutObjects) error {
 normalize:
 	for p := range touched {
 		if err := ctx.Err(); err != nil {
@@ -479,6 +484,10 @@ normalize:
 		if _, err := root.Lstat(filepath.FromSlash(p)); errors.Is(err, os.ErrNotExist) || errors.Is(err, unix.ENOTDIR) {
 			continue
 		} else if err != nil {
+			return err
+		}
+		times, err := objects.timesOf(p)
+		if err != nil {
 			return err
 		}
 		// Ancestors were verified before checkout; the only symlinks just created
