@@ -426,7 +426,7 @@ func (udp *UserDefaultPrimitive) DagqlInput() (dagql.Input, error) {
 
 func (fn *ModuleFunction) newUserDefault(arg *FunctionArg, userInput string) *UserDefault {
 	return &UserDefault{
-		UserDefaultPrimitive{
+		UserDefaultPrimitive: UserDefaultPrimitive{
 			Function:  fn,
 			Arg:       arg,
 			UserInput: userInput,
@@ -436,6 +436,16 @@ func (fn *ModuleFunction) newUserDefault(arg *FunctionArg, userInput string) *Us
 
 type UserDefault struct {
 	UserDefaultPrimitive
+	settingPath []string
+}
+
+type addressSettingKey struct{}
+
+// AddressSettingPath identifies the workspace setting being decoded, if any.
+// The source is diagnostic information and does not affect the address's ID.
+func AddressSettingPath(ctx context.Context) []string {
+	path, _ := ctx.Value(addressSettingKey{}).([]string)
+	return path
 }
 
 func (ud *UserDefault) DisplayInput() string {
@@ -517,6 +527,7 @@ func (ud *UserDefault) Value(ctx context.Context) (any, error) {
 		return nil, fmt.Errorf("get main client schema: %w", err)
 	}
 
+	mainCtx = context.WithValue(mainCtx, addressSettingKey{}, ud.settingPath)
 	resolveOne := func(userInput, typename string) (any, error) {
 		addr, err := resolveUserAddress(mainCtx, srv, userInput)
 		if err != nil {
@@ -625,7 +636,9 @@ func (fn *ModuleFunction) UserDefault(ctx context.Context, argName string) (*Use
 		val, ok := lookupConfigCaseInsensitive(fn.mod.Self().WorkspaceConfig, arg.Self().OriginalName, arg.Self().Name)
 		// env:// settings are the caller's, so DynamicInputsForCall sets them.
 		if _, isEnv := envSettingName(arg.Self(), val); ok && !isEnv {
-			return fn.newUserDefault(arg.Self(), configValueToString(val)), true, nil
+			ud := fn.newUserDefault(arg.Self(), configValueToString(val))
+			ud.settingPath = []string{"modules", fn.mod.Self().Name(), "settings", arg.Self().Name}
+			return ud, true, nil
 		}
 		// Not in workspace config — only fall through to .env if enabled
 		if !fn.mod.Self().DefaultsFromDotEnv {

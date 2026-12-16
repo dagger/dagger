@@ -262,7 +262,7 @@ func workspaceSettingDisplayValue(setting workspaceSetting) string {
 
 // normalizeMainFunctionRef rewrites a short-form main function
 // reference ("image") to the DAG address the config stores
-// ("dag://provider/image"). Only object-typed settings are candidates, so a
+// ("dag://#Provider.image"). Only object-typed settings are candidates, so a
 // string setting whose value matches a function name is left alone.
 func normalizeMainFunctionRef(ctx context.Context, dag *dagger.Client, setting workspaceSetting, value string) (string, error) {
 	if !setting.IsObject || !workspacepkg.IsShortFormModuleRef(value) {
@@ -305,7 +305,9 @@ func normalizeMainFunctionRef(ctx context.Context, dag *dagger.Client, setting w
 		return "", err
 	}
 	if containsFieldName(functions.CurrentWorkspace.Module.Functions, value) {
-		return "dag://" + main + "/" + value, nil
+		// Only the engine knows the installed type and field names.
+		return core.NewQuery(dag).CurrentWorkspace().Artifacts().
+			FilterPathPattern(main + "/" + value).One().URI(ctx)
 	}
 	return value, nil
 }

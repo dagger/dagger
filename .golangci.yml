@@ -6,6 +6,7 @@ linters:
   default: none
   enable:
     - bodyclose
+    - depguard
     - dogsled
     - dupl
     - errorlint
@@ -28,6 +29,15 @@ linters:
     - unused
     - whitespace
   settings:
+    depguard:
+      rules:
+        legacy-dag-references:
+          files:
+            - "$all"
+            - "!**/core/schema/address.go"
+          deny:
+            - pkg: github.com/dagger/dagger/core/schema/internal/legacyref
+              desc: Only the Address input handler may accept legacy DAG references.
     errorlint:
       errorf: true
       errorf-multi: true

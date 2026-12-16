@@ -8,9 +8,14 @@ var linksHelpCmd = &cobra.Command{
 	Long: `A DAG link selects artifacts. A relative link uses the current workspace.
 An absolute link specifies a workspace and revision.
 
-FORMS
-  dag://go/test                              Relative link
-  dag://github.com/acme/project@main:go/test  Absolute link
+SETTINGS
+  Use dagger list -f link to find a link to one artifact, such as
+  'dag://#Provider.image'. Older path links still work. Update shared
+  settings after all readers use beta.33 or later.
+
+FILTERS
+  dag://go/test                              Relative path
+  dag://github.com/acme/project@main:go/test  Absolute path
   dag+check://go/test                        Filter by artifact type
 
 SELECTION

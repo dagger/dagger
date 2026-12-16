@@ -28,6 +28,10 @@ func TestArtifacts(t *testing.T) {
 }
 
 func artifactSource(c *dagger.Client) *core.Directory {
+	return artifactSourceWithInput(c, "dag://#Provider.marker")
+}
+
+func artifactSourceWithInput(c *dagger.Client, input string) *core.Directory {
 	return core.NewQuery(c).Directory().
 		WithNewFile("dagger.toml", `[modules.provider]
 source = "./provider"
@@ -35,7 +39,7 @@ main = true
 settings.label = "configured"
 [modules.consumer]
 source = "./consumer"
-settings.input = "dag://#Provider.marker"
+settings.input = "`+input+`"
 `).
 		WithNewFile("marker.txt", "original").
 		WithNewFile("provider/dagger-module.toml", `name = "provider"
@@ -75,6 +79,59 @@ source = "dang"
   pub resolve(ws: Workspace!, address: String!): Address! { ws.resolve(address) }
 
 }`)
+}
+
+func (ArtifactsSuite) TestSettingLinks(ctx context.Context, t *testctx.T) {
+	c := connect(ctx, t)
+	base := nativeWorkspaceBase(t, c)
+	const current = "dag://#Provider.marker"
+	for _, link := range []string{"dag://provider/marker", "dag+file://provider/marker", "dag://provider:marker", "dag://?file=marker", current} {
+		t.Run(link, func(ctx context.Context, t *testctx.T) {
+			run := base.WithDirectory(".", artifactSourceWithInput(c, link)).
+				With(daggerCall("consumer", "base", "file", "--path=/marker", "contents"))
+			out, err := run.Stdout(ctx)
+			require.NoError(t, err)
+			require.Equal(t, "configured:original", strings.TrimSpace(out))
+			logs, err := run.Stderr(ctx)
+			require.NoError(t, err)
+			if link == current {
+				require.NotContains(t, logs, "deprecated DAG link")
+				return
+			}
+			require.Equal(t, 1, strings.Count(logs, "deprecated DAG link"))
+			require.Contains(t, logs, "dagger.toml:7")
+			if strings.Contains(link, "?") {
+				require.NotContains(t, logs, link)
+			} else {
+				require.Contains(t, logs, link)
+			}
+			require.Contains(t, logs, current)
+		})
+	}
+}
+
+func (ArtifactsSuite) TestContainerFilterIncludesNewArtifacts(ctx context.Context, t *testctx.T) {
+	c := connect(ctx, t)
+	base := nativeWorkspaceBase(t, c)
+	for _, extra := range []bool{false, true} {
+		src := artifactSource(c)
+		want := "dag://#Consumer.base\ndag://#Provider.base\ndag://#Provider.broken\n"
+		if extra {
+			src = src.WithNewFile("consumer/main.dang", `type Consumer {
+  pub input: File!
+  pub base: Container! { container.withFile("/marker", input) }
+  pub added: Container! { container }
+}`)
+			want = "dag://#Consumer.added\n" + want
+		}
+		run := base.WithDirectory(".", src).With(daggerExec("list", "-a", "-f=link", "dag+container://"))
+		out, err := run.Stdout(ctx)
+		require.NoError(t, err)
+		require.Equal(t, want, out)
+		logs, err := run.Stderr(ctx)
+		require.NoError(t, err)
+		require.NotContains(t, logs, "deprecated DAG link")
+	}
 }
 
 func (ArtifactsSuite) TestMetadataAndFilters(ctx context.Context, t *testctx.T) {
@@ -707,22 +764,22 @@ func (ArtifactsSuite) TestLegacyAddress(ctx context.Context, t *testctx.T) {
 	out, err = base.With(daggerExecFail("call", "-m", "./legacy", "missing-service", "hostname")).CombinedOutput(ctx)
 	require.NoError(t, err, out)
 	require.Contains(t, out, `no installed module matches "missing"`)
-	require.NotContains(t, out, "write it as a DAG address")
+	require.NotContains(t, out, "run 'dagger list -f link'")
 }
 
 func (ArtifactsSuite) TestAddressHints(ctx context.Context, t *testctx.T) {
 	c := connect(ctx, t)
 	ws := core.NewQuery(c).Directory().AsWorkspace()
 	_, err := ws.Resolve("missing:serve").Service().ID(ctx)
-	require.ErrorContains(t, err, "write it as a DAG address: dag://missing/serve")
+	require.ErrorContains(t, err, "run 'dagger list -f link'")
 
 	_, err = core.NewQuery(c).Address("missing:serve").Service().ID(ctx)
 	require.Error(t, err)
-	require.NotContains(t, err.Error(), "write it as a DAG address")
+	require.NotContains(t, err.Error(), "run 'dagger list -f link'")
 	require.NotContains(t, err.Error(), "no installed module matches")
 
 	_, err = ws.Resolve("missing:workspace").Workspace().ID(ctx)
-	require.ErrorContains(t, err, "must be a DAG address such as dag://<module>/<function>")
+	require.ErrorContains(t, err, "must be a DAG address such as dag://#Provider.workspace")
 }
 
 func (ArtifactsSuite) TestWorkspaceHelpDiscoveryFailures(ctx context.Context, t *testctx.T) {

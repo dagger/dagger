@@ -342,7 +342,7 @@ source = "../service-ref-consumer"
 
 		cfg, err := ctr.File("dagger.toml").Contents(ctx)
 		require.NoError(t, err)
-		require.Contains(t, cfg, `base = "dag://container-provider/image"`)
+		require.Contains(t, cfg, `base = "dag://#ContainerProvider.image"`)
 		require.Contains(t, cfg, `label = "image"`)
 
 		out, err := ctr.
@@ -571,8 +571,7 @@ settings.base = "git:2.40"
 	t.Run("core field is not a module ref (service, gives hint)", func(ctx context.Context, t *testctx.T) {
 		// "secret:foo" has no dag:// scheme, so it is a service URL, which fails
 		// to parse. Because it is shaped like the old module reference form,
-		// the hint shows the dag:// spelling rather than a raw "missing port in
-		// address".
+		// the hint explains how to find the DAG link.
 		_, err := modGen.
 			WithWorkdir("app").
 			WithNewFile("dagger.toml", `[modules.service-ref-consumer]
@@ -581,13 +580,13 @@ settings.app = "secret:foo"
 `).
 			With(daggerExec("call", "service-ref-consumer", "has-service")).
 			Sync(ctx)
-		requireErrOut(t, err, "write it as a DAG address: dag://secret/foo")
+		requireErrOut(t, err, "run 'dagger list -f link'")
 	})
 
 	t.Run("old module reference form gives hint", func(ctx context.Context, t *testctx.T) {
 		// "docusarus:serve" is shaped like the old module reference form but
 		// has no dag:// scheme, so it is a service URL. The fallback error is
-		// wrapped with a hint showing the dag:// spelling.
+		// wrapped with a hint about how to find the DAG link.
 		_, err := modGen.
 			WithWorkdir("app").
 			WithNewFile("dagger.toml", `[modules.service-ref-consumer]
@@ -596,7 +595,7 @@ settings.app = "docusarus:serve"
 `).
 			With(daggerExec("call", "service-ref-consumer", "has-service")).
 			Sync(ctx)
-		requireErrOut(t, err, "write it as a DAG address: dag://docusarus/serve")
+		requireErrOut(t, err, "run 'dagger list -f link'")
 	})
 
 	t.Run("rejects two-module reference cycle", func(ctx context.Context, t *testctx.T) {
