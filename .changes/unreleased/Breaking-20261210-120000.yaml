@@ -40,7 +40,7 @@ body: |
 
   **Network access** now defaults to `127.0.0.1`. To accept connections from other machines, set `allInterfaces: true` on `Host.tunnel`, `Service.up` or `Container.up`, or use `dagger start --all-interfaces`. This exposes the forwarded TCP ports on all host interfaces.
 
-  See [Running services](https://docs.dagger.io/using/services) for Go, Python and TypeScript examples.
+  See the [Service API reference](https://docs.dagger.io/reference/api/service) for Go, Python and TypeScript examples. See [Running services](https://docs.dagger.io/using/services) for CLI commands.
 time: 2026-12-10T12:00:01Z
 custom:
   Author: shykes
