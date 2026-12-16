@@ -14,11 +14,13 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/opencontainers/go-digest"
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/otel/attribute"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/trace"
 
+	"github.com/dagger/dagger/engine/remotecache/pack"
 	"github.com/dagger/dagger/engine/slog"
 	"github.com/dagger/dagger/engine/snapshots"
 	"github.com/dagger/dagger/engine/telemetryattrs"
@@ -178,6 +180,55 @@ func TestOfferInstallLogged(t *testing.T) {
 	}
 }
 
+// An install that reads its layers from a pack whose response ends early
+// resumes it, and says so: the install's log line counts the resume among its
+// requests and by itself, and the cache's content source counts it for the
+// engine's stop.
+func TestOfferInstallLogsPackResumes(t *testing.T) {
+	t.Parallel()
+	chain := newChainFixture(t, "install-resumes")
+	f := newExhaustionFixture(t, chain)
+	members := make([]pack.Member, len(chain.blobs))
+	var body []byte
+	for i, blob := range chain.blobs {
+		members[i] = pack.Member{Digest: chain.digest(i), Size: int64(len(blob))}
+		body = append(body, blob...)
+	}
+	header, err := pack.Header(members)
+	require.NoError(t, err)
+	id, err := pack.ID(members)
+	require.NoError(t, err)
+	const url = "https://fixed.invalid/install-resumes/pack"
+	f.transport.serve(url, append(header, body...))
+	// The pack's first response, the read of its header, ends after 100 bytes.
+	f.transport.fault(url, contentTestFault{stallAfter: -1, earlyEnd: cutAfter(map[int]int64{1: 100})})
+	offer := exhaustionOffer(chain, "", true)
+	offer.Chain.Packs = map[digest.Digest]digest.Digest{}
+	for i := range chain.blobs {
+		offer.Chain.Addresses[chain.digest(i)] = BlobAddress{URL: url}
+		offer.Chain.Packs[chain.digest(i)] = id
+	}
+	f.attach(t, f.receiver, offer)
+
+	require.NoError(t, f.run())
+	require.True(t, f.installed(), "the part installed from its offer")
+	installs := f.logs.lines(t, "remote cache part installed")
+	require.Len(t, installs, 1)
+	line := installs[0]
+	require.EqualValues(t, 1, line.int(t, "resumes"))
+	require.EqualValues(t, 2, line.int(t, "requests"), "the header's read, and its resume")
+	require.EqualValues(t, 2, f.transport.count(url))
+	require.Equal(t, map[string]uint64{"resumed": 1}, f.cache.PartContentSource().PackReads())
+	// The round that read the pack says so too: the header's request and its
+	// resume, and the bytes both read.
+	rounds := f.logs.lines(t, "remote cache pack fetched")
+	require.Len(t, rounds, 1)
+	require.Equal(t, "header", rounds[0].fields["plan"])
+	require.EqualValues(t, 1, rounds[0].int(t, "resumes"))
+	require.EqualValues(t, 1, rounds[0].int(t, "opens"), "the header's one request, whose resume the provider counts")
+	require.EqualValues(t, len(header)+len(body), rounds[0].int(t, "bytes"))
+}
+
 // Over a real keep-alive transport, an install's layers download at once,
 // so a cold transport opens one connection per layer, and a later install
 // reuses them.
@@ -309,6 +360,7 @@ func TestOfferInstallOnItsSpan(t *testing.T) {
 				telemetryattrs.CacheOfferWaitedAttr:    "waited",
 				telemetryattrs.CacheOfferLayersAttr:    "layers",
 				telemetryattrs.CacheOfferRequestsAttr:  "requests",
+				telemetryattrs.CacheOfferResumesAttr:   "resumes",
 				telemetryattrs.CacheOfferTTFBAttr:      "ttfb",
 				telemetryattrs.CacheOfferConnsNewAttr:  "conns_new",
 				telemetryattrs.CacheOfferRenewAttr:     "renew",

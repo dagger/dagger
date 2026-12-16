@@ -237,6 +237,7 @@ func (srv *Server) stopEngineEvents(ctx context.Context, clean bool) {
 			PeakResident:       remotecache.PeakResident(),
 			Restores:           srv.restoreEvents(),
 			PartsWithoutSource: srv.engineCache.PartsWithoutSource(),
+			PackReads:          srv.engineCache.PartContentSource().PackReads(),
 			UncountedMisses:    srv.uncountedMisses(),
 			FirstUse:           engineFirstUse(srv.engineCache.FirstUse()),
 			LookupLockWaits:    engineLookupLockWaits(srv.engineCache.LookupLockWaits()),

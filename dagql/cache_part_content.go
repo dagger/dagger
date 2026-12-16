@@ -698,6 +698,7 @@ func logOfferInstall(ctx context.Context, receiver AnyResult, source *PartSource
 		attribute.String(telemetryattrs.CacheOfferWaitedAttr, ns(timing.waited)),
 		attribute.String(telemetryattrs.CacheOfferLayersAttr, strconv.Itoa(timing.layers)),
 		attribute.String(telemetryattrs.CacheOfferRequestsAttr, strconv.Itoa(timing.requests)),
+		attribute.String(telemetryattrs.CacheOfferResumesAttr, strconv.Itoa(timing.resumes)),
 		attribute.String(telemetryattrs.CacheOfferTTFBAttr, ns(timing.ttfb)),
 		attribute.String(telemetryattrs.CacheOfferConnsNewAttr, strconv.Itoa(timing.connsNew)),
 		attribute.String(telemetryattrs.CacheOfferRenewAttr, ns(timing.renew)),

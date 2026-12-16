@@ -1040,6 +1040,10 @@ const (
 	// CacheOfferRequestsAttr is the decimal-string count of HTTP requests
 	// made for the part's content, reopened and renewed ones included.
 	CacheOfferRequestsAttr = "dagger.io/cache.offer.requests"
+	// CacheOfferResumesAttr is the decimal-string count of those requests
+	// that resumed a response of a pack that ended before its end, from the
+	// byte where it broke.
+	CacheOfferResumesAttr = "dagger.io/cache.offer.resumes"
 	// CacheOfferTTFBAttr is the decimal-string count of nanoseconds, summed
 	// over those requests, from sending each to its response headers.
 	CacheOfferTTFBAttr = "dagger.io/cache.offer.ttfb_ns"
@@ -1306,6 +1310,13 @@ type EngineStopEvent struct {
 	// an operation of the value, or by running its call again (call_run)
 	// (dagql.Cache.PartsWithoutSource).
 	PartsWithoutSource map[string]uint64 `json:"partsWithoutSource,omitempty"`
+	// PackReads counts, over the engine's life, what its reads of packs did
+	// when a response ended before its end: resumed, each request for the rest
+	// of the range from the byte where the response broke, and resume_gave_up,
+	// each early end a read did not resume because it was out of resumes or the
+	// request for the rest failed, which fails the read
+	// (dagql.PartContentSource.PackReads).
+	PackReads map[string]uint64 `json:"packReads,omitempty"`
 	// UncountedMisses counts the lookup misses the engine dropped before a
 	// restored part could count them as late (EngineRestorePart.Late): a
 	// run with any undercounts its late lookups.
