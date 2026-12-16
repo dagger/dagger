@@ -11,15 +11,17 @@ import (
 
 // Generator retains a generation function without running it.
 //
-// The Generator a module function plans holds no workspace, so every client
-// that plans the same function shares it. A caller's own label of it (see
-// Generator.__withWorkspace) holds that caller's Workspace, and the plan under
-// it as Unlabelled.
+// The Generator a module function plans holds no workspace and no module load
+// of its own, so every client that plans the same function shares it. A
+// caller's own label of it (see Generator.__withWorkspace) holds the Workspace
+// and the module load that caller planned it in, and the plan under it as
+// Unlabelled.
 type Generator struct {
 	Receiver   dagql.AnyObjectResult
 	Function   string
 	Inputs     []CallInput
 	Workspace  dagql.ObjectResult[*Workspace]
+	Module     dagql.ObjectResult[*Module]
 	Unlabelled dagql.ObjectResult[*Generator]
 	Result     dagql.ObjectResult[*Changeset]
 }
@@ -46,15 +48,23 @@ func (g *Generator) Changeset(ctx context.Context) (dagql.ObjectResult[*Changese
 	if err != nil {
 		return out, err
 	}
+	// A label also holds the module load its caller planned the generator
+	// through, which the run goes through in place of the plan's own (see
+	// WithPlanningModule). A plan reached by a direct call, or a generator's
+	// staleness check, runs in the load that its caller's context holds.
+	ctx = WithPlanningModule(ctx, g.Module)
 	srv, err := CurrentDagqlServer(ctx)
 	if err != nil {
 		return out, err
 	}
-	if receiver, ok := g.Receiver.(dagql.ObjectResult[*ModuleObject]); ok {
-		srv, err = dagqlServerForModule(ctx, receiver.Self().Module)
+	receiver := g.Receiver
+	if module, ok := g.Receiver.(dagql.ObjectResult[*ModuleObject]); ok {
+		var bound dagql.ObjectResult[*ModuleObject]
+		srv, bound, err = planningServer(ctx, module)
 		if err != nil {
 			return out, err
 		}
+		receiver = bound
 	}
 	args := make([]dagql.NamedInput, 0, len(g.Inputs))
 	for _, input := range g.Inputs {
@@ -65,7 +75,7 @@ func (g *Generator) Changeset(ctx context.Context) (dagql.ObjectResult[*Changese
 		args = append(args, dagql.NamedInput{Name: input.Name, Value: value})
 	}
 	// The authored field returns Changeset in the view before Generator projection.
-	err = srv.Select(dagql.WithNonInternalTelemetry(ctx), g.Receiver, &out, dagql.Selector{
+	err = srv.Select(dagql.WithNonInternalTelemetry(ctx), receiver, &out, dagql.Selector{
 		Field: g.Function, View: call.View("v1.0.0-beta.31"), Args: args,
 	})
 	return out, err
@@ -86,6 +96,14 @@ func (g *Generator) AttachDependencyResults(ctx context.Context, _ dagql.AnyResu
 			return nil, err
 		}
 		g.Workspace = value.(dagql.ObjectResult[*Workspace])
+		owned = append(owned, value)
+	}
+	if g.Module.Self() != nil {
+		value, err := attach(g.Module)
+		if err != nil {
+			return nil, err
+		}
+		g.Module = value.(dagql.ObjectResult[*Module])
 		owned = append(owned, value)
 	}
 	if g.Unlabelled.Self() != nil {

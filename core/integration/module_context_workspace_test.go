@@ -294,6 +294,69 @@ clients = ["./reader"]
 	}
 }
 
+// Planning the generators of HEAD's workspace leaves a generator of the
+// checkout to run on the checkout, as it does a check, even one whose module
+// reads the changed file only through a dependency's +defaultPath.
+func (ModuleSuite) TestContextSideGeneratorPlanChangesNoRun(ctx context.Context, t *testctx.T) {
+	workdir, commit := contextReader(ctx, t, `type Reader {
+  pub generate(ws: Workspace!): Changeset! @generate {
+    let before = ws.directory(".")
+    before.withNewFile("generated.txt", dep.value).changes(before)
+  }
+}
+`)
+	commit(map[string]string{
+		"reader/dagger.json": `{"name":"reader","engineVersion":"latest","sdk":{"source":"dang"},"dependencies":[{"name":"dep","source":"../dep"}]}`,
+		"dep/dagger.json":    `{"name":"dep","engineVersion":"latest","sdk":{"source":"dang"}}`,
+		"dep/main.dang": `type Dep {
+  let dir: Directory!
+
+  new(dir: Directory! @defaultPath(path: "/data")) {
+    self.dir = dir
+    self
+  }
+
+  pub value: String! { dir.file("x").contents }
+}
+`,
+		"data/x": "HEAD's data",
+	})
+	// A session reads a file it has read once: edit before it reads anything.
+	require.NoError(t, os.WriteFile(filepath.Join(workdir, "data", "x"), []byte("the checkout's data"), 0o644))
+	c := connect(ctx, t, dagger.WithWorkdir(workdir))
+	generator := func(ws *core.Workspace, fields string) (id, contents string) {
+		t.Helper()
+		wsID, err := ws.ID(ctx)
+		require.NoError(t, err)
+		res, err := testutil.QueryWithClient[struct {
+			Node struct {
+				Artifacts struct {
+					FilterTypes struct {
+						One struct {
+							Value struct {
+								ID        string
+								Changeset struct {
+									After struct{ File struct{ Contents string } }
+								}
+							}
+						}
+					}
+				}
+			}
+		}](c, t, `query($ws: ID!) { node(id: $ws) { ... on Workspace {
+  artifacts(include: ["reader/generate"]) { filterTypes(types: ["Generator"]) { one { value { ... on Generator { `+fields+` } } } } }
+} } }`, &testutil.QueryOptions{Variables: map[string]any{"ws": wsID}})
+		require.NoError(t, err)
+		value := res.Node.Artifacts.FilterTypes.One.Value
+		return value.ID, value.Changeset.After.File.Contents
+	}
+
+	sideID, _ := generator(core.NewQuery(c).CurrentWorkspace().Git().Head().AsWorkspace(), "id")
+	require.NotEmpty(t, sideID, "the side is planned")
+	_, generated := generator(core.NewQuery(c).CurrentWorkspace(), `changeset { after { file(path: "generated.txt") { contents } } }`)
+	require.Equal(t, "the checkout's data", generated)
+}
+
 type plannedStaleCheck struct {
 	ID    string
 	Reads struct{ ID string }

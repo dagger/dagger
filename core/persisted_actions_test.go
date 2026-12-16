@@ -229,6 +229,7 @@ func TestPersistedCheckKeepsInputsThroughRestart(t *testing.T) {
 	addressed := planned.Self().Clone()
 	addressed.Address, addressed.Unaddressed = "dag://cold/lint", planned
 	addressed.Workspace = wsRes
+	addressed.Module = modRes
 	addressed.CollectionItem = true
 	addressedRes := env.attach(t, ctx, cache, srv, "addressed-check", addressed)
 	ids := map[string]uint64{}
@@ -277,8 +278,10 @@ func TestPersistedCheckKeepsInputsThroughRestart(t *testing.T) {
 		require.Equal(t, int64(60), restored.CacheTTL)
 		require.Equal(t, receiverID, persistedRowID(t, cache, restored.Receiver))
 		require.Nil(t, restored.Workspace.Self(), "round %d: a plan holds no workspace", round)
+		require.Nil(t, restored.Module.Self(), "round %d: a plan holds no module load", round)
 		restoredAddressed := load("addressed")
 		require.Equal(t, wsID, persistedRowID(t, cache, restoredAddressed.Workspace), "round %d: a label keeps its workspace", round)
+		require.Equal(t, modID, persistedRowID(t, cache, restoredAddressed.Module), "round %d: a label keeps its module load", round)
 		require.Equal(t, "dag://cold/lint", restoredAddressed.Address)
 		require.True(t, restoredAddressed.CollectionItem, "round %d: a collection item stays one", round)
 		require.Equal(t, ids["planned"], persistedRowID(t, cache, restoredAddressed.Unaddressed))
