@@ -2,10 +2,17 @@ package engineutil
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"slices"
+	"strings"
 	"sync"
 
+	"go.opentelemetry.io/otel/attribute"
+
+	"github.com/dagger/dagger/engine/observer"
 	"github.com/dagger/dagger/engine/slog"
+	"github.com/dagger/dagger/engine/telemetryattrs"
 	"github.com/dagger/dagger/internal/buildkit/executor"
 )
 
@@ -31,6 +38,15 @@ func (c *Client) observeMount(ctx context.Context, state *execState, target, dst
 		reads, err := recording.Stop(ctx)
 		if err != nil {
 			slog.WarnContext(ctx, "reads of the mount were not all recorded", "mount", target, "error", err)
+			if errors.Is(err, observer.ErrIncomplete) {
+				// The engine's log is not in a trace. A person whose exec runs again
+				// when they expected it to be reused reads this on the exec's span.
+				// The recording names the mount by where the engine put it.
+				reason := strings.ReplaceAll(err.Error(), dstPath, target)
+				slog.SpanLogger(ctx, InstrumentationLibrary, attribute.Bool(telemetryattrs.LogHumanOnlyAttr, true)).Warn(
+					fmt.Sprintf("the reads of %s were not all recorded, so this exec's result won't be reused after %s changes", target, target),
+					"reason", reason)
+			}
 			return
 		}
 		into.Complete, into.Looked, into.Listed = true, reads.Looked, reads.Listed
