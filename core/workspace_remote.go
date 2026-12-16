@@ -213,8 +213,8 @@ func CloneWorkspaceGitTree(
 }
 
 // LoadGitWorkspaceSparseTree loads the files of a workspace's commit that
-// loading it reads. It's nil for a repository that isn't remote, which has its
-// objects at hand.
+// loading it reads, and the lists of its tree. It's nil for a repository that
+// isn't remote, which has its objects at hand.
 func LoadGitWorkspaceSparseTree(
 	ctx context.Context,
 	dag *dagql.Server,
@@ -224,14 +224,19 @@ func LoadGitWorkspaceSparseTree(
 	if _, ok := gitRef.Self().Backend.(*RemoteGitRef); !ok {
 		return nil, nil
 	}
-	var root dagql.ObjectResult[*Directory]
-	if err := dag.Select(ctx, gitRef, &root, dagql.Selector{
-		Field: "__sparseWorkspaceTree",
-		Args:  []dagql.NamedInput{{Name: "cwd", Value: dagql.String(cwd)}},
-	}); err != nil {
+	// The lists first: the tree is made from them, and a workspace needs only
+	// them to be identified by what it reads.
+	var lists, root dagql.ObjectResult[*Directory]
+	args := []dagql.NamedInput{{Name: "cwd", Value: dagql.String(cwd)}}
+	if err := dag.Select(ctx, gitRef, &lists, dagql.Selector{Field: "__sparseWorkspaceLists", Args: args}); err != nil {
 		return nil, err
 	}
-	return &GitSparseTree{Root: root}, nil
+	if err := dag.Select(ctx, gitRef, &root, dagql.Selector{Field: "__sparseWorkspaceTree", Args: args}); err != nil {
+		return nil, err
+	}
+	sparse := &GitSparseTree{Root: root, ListsDir: lists}
+	sparse.DemandLists(ctx, dag)
+	return sparse, nil
 }
 
 // LoadGitSparseFiles loads a sparse tree holding exactly files, identified by
