@@ -357,6 +357,59 @@ func (ModuleSuite) TestContextSideGeneratorPlanChangesNoRun(ctx context.Context,
 	require.Equal(t, "the checkout's data", generated)
 }
 
+// A check that passed on HEAD's workspace does not give its pass to a label of
+// the checkout whose module reads the changed file only through a dependency's
+// +defaultPath: the checkout runs it again and sees its own data.
+func (ModuleSuite) TestContextSidePassChangesNoRun(ctx context.Context, t *testctx.T) {
+	workdir, commit := contextReader(ctx, t, `type Reader {
+  pub report: Void @check {
+    container.from("`+alpineImage+`").withExec(["test", dep.value, "=", "HEAD's data"]).sync
+    null
+  }
+}
+`)
+	commit(map[string]string{
+		"reader/dagger.json": `{"name":"reader","engineVersion":"latest","sdk":{"source":"dang"},"dependencies":[{"name":"dep","source":"../dep"}]}`,
+		"dep/dagger.json":    `{"name":"dep","engineVersion":"latest","sdk":{"source":"dang"}}`,
+		"dep/main.dang": `type Dep {
+  let dir: Directory!
+
+  new(dir: Directory! @defaultPath(path: "/data")) {
+    self.dir = dir
+    self
+  }
+
+  pub value: String! { dir.file("x").contents }
+}
+`,
+		"data/x": "HEAD's data",
+	})
+	// A session reads a file it has read once: edit before it reads anything.
+	require.NoError(t, os.WriteFile(filepath.Join(workdir, "data", "x"), []byte("the checkout's data"), 0o644))
+	c := connect(ctx, t, dagger.WithWorkdir(workdir))
+	passes := func(ws *core.Workspace) bool {
+		t.Helper()
+		wsID, err := ws.ID(ctx)
+		require.NoError(t, err)
+		res, err := testutil.QueryWithClient[struct {
+			Node struct {
+				Artifacts struct {
+					One struct {
+						Value struct{ Pass bool }
+					}
+				}
+			}
+		}](c, t, `query($ws: ID!) { node(id: $ws) { ... on Workspace {
+  artifacts(include: ["reader/report"]) { one { value { ... on Check { pass } } } }
+} } }`, &testutil.QueryOptions{Variables: map[string]any{"ws": wsID}})
+		require.NoError(t, err)
+		return res.Node.Artifacts.One.Value.Pass
+	}
+
+	require.True(t, passes(core.NewQuery(c).CurrentWorkspace().Git().Head().AsWorkspace()), "HEAD's data passes")
+	require.False(t, passes(core.NewQuery(c).CurrentWorkspace()), "the checkout's data fails, and does not take HEAD's pass")
+}
+
 type plannedStaleCheck struct {
 	ID    string
 	Reads struct{ ID string }
@@ -380,4 +433,105 @@ func staleSDKCheck(t *testctx.T, c *dagger.Client, wsID core.ID, fields string) 
 } } }`, &testutil.QueryOptions{Variables: map[string]any{"ws": wsID}})
 	require.NoError(t, err)
 	return res.Node.Artifacts.One.Value
+}
+
+// A generator that ran on HEAD's workspace does not give its changeset to a
+// label of the checkout, whose module reads the changed file only through a
+// dependency's +defaultPath.
+func (ModuleSuite) TestContextSideGeneratorRunChangesNoRun(ctx context.Context, t *testctx.T) {
+	workdir, commit := contextReader(ctx, t, `type Reader {
+  pub generate: Changeset! @generate {
+    directory.withNewFile("generated.txt", dep.value).changes(directory)
+  }
+}
+`)
+	commit(map[string]string{
+		"reader/dagger.json": `{"name":"reader","engineVersion":"latest","sdk":{"source":"dang"},"dependencies":[{"name":"dep","source":"../dep"}]}`,
+		"dep/dagger.json":    `{"name":"dep","engineVersion":"latest","sdk":{"source":"dang"}}`,
+		"dep/main.dang": `type Dep {
+  let dir: Directory!
+
+  new(dir: Directory! @defaultPath(path: "/data")) {
+    self.dir = dir
+    self
+  }
+
+  pub value: String! { dir.file("x").contents }
+}
+`,
+		"data/x": "HEAD's data",
+	})
+	// A session reads a file it has read once: edit before it reads anything.
+	require.NoError(t, os.WriteFile(filepath.Join(workdir, "data", "x"), []byte("the checkout's data"), 0o644))
+	c := connect(ctx, t, dagger.WithWorkdir(workdir))
+	generated := func(ws *core.Workspace) string {
+		t.Helper()
+		wsID, err := ws.ID(ctx)
+		require.NoError(t, err)
+		res, err := testutil.QueryWithClient[struct {
+			Node struct {
+				Artifacts struct {
+					FilterTypes struct {
+						One struct {
+							Value struct {
+								Changeset struct {
+									After struct{ File struct{ Contents string } }
+								}
+							}
+						}
+					}
+				}
+			}
+		}](c, t, `query($ws: ID!) { node(id: $ws) { ... on Workspace {
+  artifacts(include: ["reader/generate"]) { filterTypes(types: ["Generator"]) { one { value { ... on Generator { changeset { after { file(path: "generated.txt") { contents } } } } } } } }
+} } }`, &testutil.QueryOptions{Variables: map[string]any{"ws": wsID}})
+		require.NoError(t, err)
+		return res.Node.Artifacts.FilterTypes.One.Value.Changeset.After.File.Contents
+	}
+
+	require.Equal(t, "HEAD's data", generated(core.NewQuery(c).CurrentWorkspace().Git().Head().AsWorkspace()))
+	require.Equal(t, "the checkout's data", generated(core.NewQuery(c).CurrentWorkspace()))
+}
+
+// A plain function that reads a changed file only through a dependency's
+// +defaultPath answers for the checkout with the checkout's file, though the
+// same function was called on HEAD's workspace before, in another session as
+// dagger call would.
+func (ModuleSuite) TestContextPlainCallChangesNoRun(ctx context.Context, t *testctx.T) {
+	workdir, commit := contextReader(ctx, t, `type Reader {
+  pub value: String! { dep.value }
+}
+`)
+	commit(map[string]string{
+		"reader/dagger.json": `{"name":"reader","engineVersion":"latest","sdk":{"source":"dang"},"dependencies":[{"name":"dep","source":"../dep"}]}`,
+		"dep/dagger.json":    `{"name":"dep","engineVersion":"latest","sdk":{"source":"dang"}}`,
+		"dep/main.dang": `type Dep {
+  let dir: Directory!
+
+  new(dir: Directory! @defaultPath(path: "/data")) {
+    self.dir = dir
+    self
+  }
+
+  pub value: String! { dir.file("x").contents }
+}
+`,
+		"data/x": "HEAD's data",
+	})
+	// A session reads a file it has read once: edit before it reads anything.
+	require.NoError(t, os.WriteFile(filepath.Join(workdir, "data", "x"), []byte("the checkout's data"), 0o644))
+	valueOf := func(workspace func(*core.Query) *core.Workspace) string {
+		t.Helper()
+		c := connect(ctx, t, dagger.WithWorkdir(workdir))
+		defer c.Close()
+		require.NoError(t, workspace(core.NewQuery(c)).ModuleSource("/reader").AsModule().Serve(ctx))
+		res, err := testutil.QueryWithClient[struct {
+			Reader struct{ Value string }
+		}](c, t, `{ reader { value } }`, nil)
+		require.NoError(t, err)
+		return res.Reader.Value
+	}
+
+	require.Equal(t, "HEAD's data", valueOf(func(q *core.Query) *core.Workspace { return q.CurrentWorkspace().Git().Head().AsWorkspace() }))
+	require.Equal(t, "the checkout's data", valueOf(func(q *core.Query) *core.Workspace { return q.CurrentWorkspace() }))
 }
