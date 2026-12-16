@@ -4,6 +4,7 @@ import (
 	"context"
 	"strconv"
 	"strings"
+	"unicode"
 
 	"github.com/charmbracelet/bubbles/key"
 	uv "github.com/charmbracelet/ultraviolet"
@@ -291,6 +292,28 @@ func (fe *frontendPretty) askKeys(a *pendingApproval) []key.Binding {
 	return append(binds, leave, next)
 }
 
+// askInputDisplay escapes controls only for display. The default can come
+// from a module, but Enter must still submit the original text if unedited.
+func askInputDisplay(a *pendingApproval) string {
+	secret := a.ask.GetSecret() != nil
+	multiline := askMultiline(a.ask)
+	var b strings.Builder
+	for _, r := range a.input {
+		switch {
+		case r == '\n' && multiline:
+			b.WriteRune(r)
+		case secret:
+			b.WriteRune('•')
+		case unicode.IsControl(r), unicode.Is(unicode.Bidi_Control, r):
+			quoted := strconv.QuoteRuneToASCII(r)
+			b.WriteString(quoted[1 : len(quoted)-1])
+		default:
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
+}
+
 // askLines renders an ask: its question headed like an approval's, who asks,
 // then -- when focused -- the message and the input, or a fold to two lines
 // when not.
@@ -353,19 +376,7 @@ func (fe *frontendPretty) askLines(a *pendingApproval, focused bool, width int) 
 
 	lines = append(lines, "")
 	if askTakesText(req) {
-		value := string(a.input)
-		if req.GetSecret() != nil {
-			// Only a mask: one bullet per character typed, never the text.
-			var masked strings.Builder
-			for _, r := range a.input {
-				if r == '\n' {
-					masked.WriteRune('\n')
-				} else {
-					masked.WriteString("•")
-				}
-			}
-			value = masked.String()
-		}
+		value := askInputDisplay(a)
 		cursor := out.String(" ").Reverse().String()
 		for i, l := range strings.Split(value, "\n") {
 			prefix := "  "

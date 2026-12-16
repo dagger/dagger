@@ -207,6 +207,19 @@ func TestAskText(t *testing.T) {
 	require.Equal(t, "v1.2 jx y", res.resp.GetText())
 }
 
+func TestAskTextEscapesDefaultOnlyForDisplay(t *testing.T) {
+	fe := approvalTestFrontend(t)
+	const def = "hé\x1b[31m\u202e\u0085\nend"
+	_, results := startAsk(t, fe, t.Context(), testAsk(approvalPushID, &prompt.AskText{Default: def}))
+	pressKeys(fe, "a")
+	require.Contains(t, frameText(fe.tui.Step()), `▶ hé\x1b[31m\u202e\u0085\nend`)
+
+	pressKeys(fe, "enter")
+	res := awaitAsk(t, fe, results)
+	require.NoError(t, res.err)
+	require.Equal(t, def, res.resp.GetText())
+}
+
 func TestAskMultilineText(t *testing.T) {
 	fe := approvalTestFrontend(t)
 	a, results := startAsk(t, fe, t.Context(), testAsk(approvalPushID, &prompt.AskText{Multiline: true}))
