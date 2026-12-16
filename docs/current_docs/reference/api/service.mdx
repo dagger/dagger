@@ -1,7 +1,7 @@
 ---
 title: "Service"
 slug: /reference/api/service
-description: "Learn about the Service object in Dagger and how to use it in your workflows."
+description: "Bind a service to a container, dial a socket or open a host tunnel from Go, Python or TypeScript."
 sidebar_position: 5
 toc_max_heading_level: 2
 ---
@@ -11,7 +11,162 @@ import ApiType from "@site/src/components/api/ApiType";
 
 <ServiceType />
 
-See [Running services](../../using/services.mdx) for examples in Go, Python and TypeScript.
+To start a workspace service from the CLI, see [Running services](../../using/services.mdx).
+
+Choose a connection based on where the client runs.
+
+| Client | Connection | Opens a host port |
+| --- | --- | --- |
+| A test in a Dagger container | [Bind the service](#connect-from-a-container) | No |
+| A Go, Python or TypeScript program | [Dial the socket](#connect-from-native-code) | No |
+| A tool that needs a local address | [Open a host tunnel](#expose-a-service-on-the-host) | Yes |
+
+The examples use a `Service` named `web` with one HTTP server on TCP port 8080. The default endpoint name is `tcp-8080`. Call [`Service.endpoints`](#endpoints) to list the endpoint names. If the service gives the port a name such as `http`, use that name in place of `tcp-8080`.
+
+## Connect from a container
+
+Bind `web` to the `client` container with the alias `api`. Then set `API_URL` to the URL of the bound endpoint. A test in the container can now read `API_URL` and send requests to `http://tcp-8080.api:8080`.
+
+<Tabs groupId="language" queryString="sdk">
+<TabItem value="go" label="Go">
+
+```go
+client = client.WithServiceBinding("api", web).
+    WithServiceEndpointVariable("API_URL", "api", "tcp-8080",
+        core.ContainerWithServiceEndpointVariableOpts{Scheme: "http"})
+```
+
+</TabItem>
+<TabItem value="python" label="Python">
+
+```python
+client = client.with_service_binding("api", web).with_service_endpoint_variable(
+    "API_URL", "api", "tcp-8080", scheme="http"
+)
+```
+
+</TabItem>
+<TabItem value="typescript" label="TypeScript">
+
+```typescript
+client = client.withServiceBinding("api", web)
+  .withServiceEndpointVariable("API_URL", "api", "tcp-8080", { scheme: "http" })
+```
+
+</TabItem>
+</Tabs>
+
+The arguments to `withServiceEndpointVariable` identify the variable, the service alias and the endpoint. The URL scheme defaults to the endpoint's application protocol. If neither is set, the value is `host:port`.
+
+Dagger starts the service when the container needs it. For container services, Dagger waits for the configured health checks to pass. Clients that bind the same service share a running instance. Dagger stops the service when the last client releases it.
+
+## Connect from native code
+
+Use the [`Socket`](./socket.mdx) of an endpoint when a program can work with a byte stream. Each dial opens a connection through the active Dagger session. The endpoint must allow native connections.
+
+The following example sends an HTTP request and prints the response headers.
+
+<Tabs groupId="language" queryString="sdk">
+<TabItem value="go" label="Go">
+
+Import `dagger.io/dagger/core/socket`, `io` and `os`. This example uses the default Dagger client. For an explicit client `c`, pass `socket.WithClient(c)` to `socket.Dial`.
+
+```go
+conn, err := socket.Dial(ctx, web.Endpoint("tcp-8080").Socket())
+if err != nil {
+    return err
+}
+defer conn.Close()
+
+if _, err := io.WriteString(conn, "HEAD / HTTP/1.0\r\nHost: web\r\n\r\n"); err != nil {
+    return err
+}
+_, err = io.Copy(os.Stdout, conn)
+return err
+```
+
+</TabItem>
+<TabItem value="python" label="Python">
+
+```python
+from dagger import socket
+
+async with await socket.dial(web.endpoint("tcp-8080").socket()) as conn:
+    await conn.send(b"HEAD / HTTP/1.0\r\nHost: web\r\n\r\n")
+    async for chunk in conn:
+        print(chunk.decode("latin-1"), end="")
+```
+
+</TabItem>
+<TabItem value="typescript" label="TypeScript">
+
+```typescript
+import { socket } from "@dagger.io/core"
+
+const conn = await socket.dial(web.endpoint("tcp-8080").socket())
+try {
+  conn.write("HEAD / HTTP/1.0\r\nHost: web\r\n\r\n")
+  for await (const chunk of conn) {
+    process.stdout.write(chunk)
+  }
+} finally {
+  conn.destroy()
+}
+```
+
+</TabItem>
+</Tabs>
+
+## Expose a service on the host
+
+Use [`Host.tunnel`](./host.mdx#tunnel) when a tool needs a local address. [`HostTunnel.address`](./host-tunnel.mdx#address) starts the tunnel and returns a value such as `127.0.0.1:49152`. Add the URL scheme if the tool needs one.
+
+By default, the tunnel uses the endpoint port. For parallel tests, set the host port to `0` to select a free port. The server still listens on 8080. Here `check` runs a test against the URL before the tunnel closes.
+
+<Tabs groupId="language" queryString="sdk">
+<TabItem value="go" label="Go">
+
+```go
+tunnel := dag.Host().Tunnel(web.WithTCPPort("tcp-8080", 0))
+addr, err := tunnel.Address(ctx, "tcp-8080")
+if err != nil {
+    return err
+}
+defer tunnel.Stop(ctx)
+return check("http://" + addr)
+```
+
+</TabItem>
+<TabItem value="python" label="Python">
+
+```python
+tunnel = dag.host().tunnel(web.with_tcp_port("tcp-8080", 0))
+addr = await tunnel.address("tcp-8080")
+try:
+    await check("http://" + addr)
+finally:
+    await tunnel.stop()
+```
+
+</TabItem>
+<TabItem value="typescript" label="TypeScript">
+
+```typescript
+const tunnel = dag.host().tunnel(web.withTcpPort("tcp-8080", 0))
+const addr = await tunnel.address("tcp-8080")
+try {
+  await check("http://" + addr)
+} finally {
+  await tunnel.stop()
+}
+```
+
+</TabItem>
+</Tabs>
+
+To forward only selected TCP ports, pass `ports` to `Host.tunnel`. For example, `ports: [{frontend: 3000, backend: 8080}]` forwards host port 3000 to service port 8080. Use `address(endpoint: "tcp-3000")` for that mapping. A tunnel skips UDP endpoints and rejects endpoints that require their own IP address.
+
+By default, only local clients can connect. Set `allInterfaces: true` on `Host.tunnel`, `Service.up` or `Container.up` to listen on all host interfaces. `HostTunnel.address` still returns the local address.
 
 ## API reference
 
