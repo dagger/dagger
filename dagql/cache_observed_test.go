@@ -6,7 +6,9 @@ import (
 	"fmt"
 	"path/filepath"
 	"strconv"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/opencontainers/go-digest"
 	"github.com/stretchr/testify/require"
@@ -75,6 +77,408 @@ func TestCacheObservedRecordSurvivesRestart(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, removed)
 	require.Empty(t, observedTestIDs(ctx, c))
+}
+
+// A result whose work read what a module's context holds says so, and so does
+// every call that is handed it, though it ran no work of its own. No lookup by
+// the record's key finds it. All of it outlives the engine.
+func TestCacheObservedReadsContextIsKept(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "cache.db")
+	ctx, c, srv := persistedListTestCache(t, path)
+	session := currentEntryTestSession(ctx, c, "session")
+	get := func(ctx context.Context, field string, work func(context.Context)) AnyResult {
+		t.Helper()
+		frame := &ResultCall{Kind: ResultCallKindField, Field: field, Type: NewResultCallType(String("").Type())}
+		res, err := c.GetOrInitCall(ctx, "session", srv, &CallRequest{ResultCall: frame, IsPersistable: true}, func(ctx context.Context) (AnyResult, error) {
+			if work != nil {
+				work(ctx)
+			}
+			return NewResultForCall(String(field), frame)
+		})
+		require.NoError(t, err)
+		return res
+	}
+	// takes reports whether a call that is handed the result of field reads
+	// context, when that result is cached already and so runs no work.
+	takes := func(ctx context.Context, field string) bool {
+		t.Helper()
+		collector := NewObservedCollector(ctx, nil)
+		get(WithObservedCollector(ctx, collector), field, func(context.Context) {
+			t.Errorf("%s ran again", field)
+		})
+		_, _, err := c.HandedObservedReads(ctx, collector, nil)
+		require.NoError(t, err)
+		return collector.ReadsContext()
+	}
+
+	// A call says that its work read context, with a record of reads or none.
+	get(session, "says so", func(ctx context.Context) { MarkResultReadsContext(ctx) })
+	get(session, "says so with a record", func(ctx context.Context) {
+		SetObservedRecord(ctx, observedTestRecord("go.mod"))
+		MarkResultReadsContext(ctx)
+	})
+	get(session, "reads nothing", nil)
+	// A record that says it is not found by its key, which another does.
+	get(session, "keyed and says so", func(ctx context.Context) {
+		record := observedTestRecord("go.mod")
+		record.ReadsContext = true
+		SetObservedRecord(ctx, record)
+	})
+	other := get(session, "keyed", func(ctx context.Context) { SetObservedRecord(ctx, observedTestRecord("other")) })
+	require.Equal(t, []uint64{uint64(other.cacheSharedResult().id)}, observedTestIDs(session, c))
+
+	check := func(ctx context.Context) {
+		t.Helper()
+		require.True(t, takes(ctx, "says so"))
+		require.True(t, takes(ctx, "says so with a record"))
+		require.True(t, takes(ctx, "keyed and says so"))
+		require.False(t, takes(ctx, "keyed"))
+		require.False(t, takes(ctx, "reads nothing"))
+	}
+	check(session)
+
+	require.NoError(t, c.ReleaseSession(session, "session"))
+	require.NoError(t, c.WaitSessionRelease(session, "session"))
+	require.NoError(t, c.Close(ctx))
+	ctx, c, srv = persistedListTestCache(t, path)
+	session = currentEntryTestSession(ctx, c, "session")
+	check(session)
+	require.Len(t, observedTestIDs(session, c), 1, "the record that doesn't say so is found, and no other")
+}
+
+// A module call may read what a module's context holds, which no input of it
+// says, so work that is handed its result counts as having read it unless the
+// cache has evidence that the call executed here and read none. A result
+// another cache sent, and a call the cache learned as another way to get a
+// result, have none, however they are reached.
+func TestCacheObservedModuleCallNeedsEvidence(t *testing.T) {
+	t.Parallel()
+
+	type env struct {
+		ctx context.Context
+		c   *Cache
+		srv *Server
+	}
+	setup := func(t *testing.T) (env, uint64) {
+		t.Helper()
+		ctx, c, srv := transferTestCache(t)
+		module := persistedListTestResult(t, ctx, c, srv, "module", String("module"))
+		return env{currentEntryTestSession(ctx, c, "test-session"), c, srv}, uint64(module.cacheSharedResult().id)
+	}
+	moduleCall := func(moduleID uint64, field string) *ResultCall {
+		return &ResultCall{
+			Kind: ResultCallKindField, Field: field, Type: NewResultCallType(String("").Type()), FollowsFromInputs: true,
+			Module: &ResultCallModule{Name: "helper", ResultRef: &ResultCallRef{ResultID: moduleID}},
+		}
+	}
+	// get answers frame in e's cache, with the work run when it has to. Each
+	// takes the test t that is using it, as the subtests run in parallel.
+	get := func(t *testing.T, e env, frame *ResultCall, work func(context.Context)) AnyResult {
+		t.Helper()
+		res, err := e.c.GetOrInitCall(e.ctx, "test-session", e.srv, &CallRequest{ResultCall: frame, IsPersistable: true}, func(ctx context.Context) (AnyResult, error) {
+			if work == nil {
+				t.Errorf("%s ran again", frame.Field)
+			} else {
+				work(ctx)
+			}
+			return NewResultForCall(String(frame.Field), frame)
+		})
+		require.NoError(t, err)
+		return res
+	}
+	// takes reports whether work handed the result that frame answers with,
+	// which is cached and so runs nothing, reads context.
+	takes := func(t *testing.T, e env, frame *ResultCall) bool {
+		t.Helper()
+		collector := NewObservedCollector(e.ctx, nil)
+		get(t, env{WithObservedCollector(e.ctx, collector), e.c, e.srv}, frame, nil)
+		_, _, err := e.c.HandedObservedReads(e.ctx, collector, nil)
+		require.NoError(t, err)
+		return collector.ReadsContext()
+	}
+	// export sends res to a cache of its own, as the remote cache does, and
+	// returns it there with the frame its call has in that cache.
+	export := func(t *testing.T, from env, res AnyResult) (env, AnyResult, *ResultCall) {
+		t.Helper()
+		bctx, b, bsrv := transferTestCache(t)
+		reply, err := b.MergeValues(bctx, cloudCacheID, exportTestBundle(t, from.ctx, from.c, res))
+		require.NoError(t, err)
+		require.True(t, reply.Committed)
+		imported := reply.Imported()
+		require.Len(t, imported, 1)
+		got, err := b.LoadResultByResultID(bctx, "test-session", bsrv, imported[0].ResultID)
+		require.NoError(t, err)
+		require.True(t, IsImportedResult(got))
+		return env{currentEntryTestSession(bctx, b, "test-session"), b, bsrv}, got, got.cacheSharedResult().loadResultCall().clone()
+	}
+
+	t.Run("a call that executed here and read nothing", func(t *testing.T) {
+		t.Parallel()
+		e, moduleID := setup(t)
+		clean := moduleCall(moduleID, "clean")
+		get(t, e, clean, func(context.Context) {})
+		require.False(t, takes(t, e, clean.clone()), "answered from the cache, with the evidence of its own run")
+	})
+
+	t.Run("a call that executed here and read context", func(t *testing.T) {
+		t.Parallel()
+		e, moduleID := setup(t)
+		reads := moduleCall(moduleID, "reads")
+		get(t, e, reads, func(ctx context.Context) { MarkResultReadsContext(ctx) })
+		require.True(t, takes(t, e, reads.clone()))
+	})
+
+	t.Run("a result another cache sent", func(t *testing.T) {
+		t.Parallel()
+		a, moduleID := setup(t)
+		clean := moduleCall(moduleID, "clean")
+		sent := get(t, a, clean, func(context.Context) {})
+		require.False(t, takes(t, a, clean.clone()), "the cache that ran it has the evidence")
+
+		b, _, frame := export(t, a, sent)
+		require.True(t, takes(t, b, frame), "asked for directly")
+	})
+
+	t.Run("a call that depends on a result another cache sent", func(t *testing.T) {
+		t.Parallel()
+		a, moduleID := setup(t)
+		sent := get(t, a, moduleCall(moduleID, "sent"), func(context.Context) {})
+		b, imported, _ := export(t, a, sent)
+		// Nothing asks the module call: the work is handed an object made from
+		// its result.
+		uses := &ResultCall{Kind: ResultCallKindField, Field: "uses", Type: NewResultCallType(String("").Type()), Receiver: &ResultCallRef{ResultID: uint64(imported.cacheSharedResult().id)}}
+		get(t, b, uses, func(context.Context) {})
+		require.True(t, takes(t, b, uses.clone()), "reached through the call that depends on it")
+	})
+
+	t.Run("a call the cache learned for a result it ran", func(t *testing.T) {
+		t.Parallel()
+		e, moduleID := setup(t)
+		own := moduleCall(moduleID, "own")
+		res := get(t, e, own, func(context.Context) {})
+		learned := moduleCall(moduleID, "learned")
+		require.NoError(t, e.c.TeachCallEquivalentToResult(e.ctx, "test-session", learned, res))
+		require.True(t, takes(t, e, learned.clone()), "the call that no run here answered")
+		require.False(t, takes(t, e, own.clone()), "the call that ran here, still")
+	})
+
+	t.Run("a call learned for a result that was sent", func(t *testing.T) {
+		t.Parallel()
+		a, moduleID := setup(t)
+		sent := get(t, a, moduleCall(moduleID, "sent"), func(context.Context) {})
+		b, imported, _ := export(t, a, sent)
+		learned := moduleCall(imported.cacheSharedResult().loadResultCall().Module.ResultRef.ResultID, "learned")
+		require.NoError(t, b.c.TeachCallEquivalentToResult(b.ctx, "test-session", learned, imported))
+		require.True(t, takes(t, b, learned.clone()))
+	})
+
+	// result makes a result of the content its argument names, which another
+	// result of the same content is equal to.
+	result := func(t *testing.T, e env, field, content string) uint64 {
+		t.Helper()
+		frame := &ResultCall{Kind: ResultCallKindField, Field: field, Type: NewResultCallType(String("").Type()), FollowsFromInputs: true}
+		res, err := e.c.GetOrInitCall(e.ctx, "test-session", e.srv, &CallRequest{ResultCall: frame, IsPersistable: true}, func(ctx context.Context) (AnyResult, error) {
+			made, err := NewResultForCall(String(field), frame)
+			if err != nil {
+				return nil, err
+			}
+			return made.WithContentDigest(ctx, digest.FromString(content))
+		})
+		require.NoError(t, err)
+		return uint64(res.cacheSharedResult().id)
+	}
+	// taking is the module call on the result with the ID id.
+	taking := func(moduleID, id uint64) *ResultCall {
+		frame := moduleCall(moduleID, "helper")
+		frame.Receiver = &ResultCallRef{ResultID: id}
+		return frame
+	}
+	// inKind is the module call of a module whose context is of kind.
+	inKind := func(moduleID uint64, kind string) *ResultCall {
+		frame := moduleCall(moduleID, "helper")
+		frame.ImplicitInputs = []*ResultCallArg{{Name: "contextKind", Value: &ResultCallLiteral{Kind: ResultCallLiteralKindString, StringValue: kind}}}
+		return frame
+	}
+
+	// The session that asks again takes results of its own, made another way
+	// from the first session's and of equal content, so the cache answers the
+	// call with the result it made before. That is the same call, and it
+	// executed here.
+	t.Run("a call asked again with other results that are equal to its inputs", func(t *testing.T) {
+		t.Parallel()
+		e, moduleID := setup(t)
+		first, second := result(t, e, "first", "the same content"), result(t, e, "second", "the same content")
+		require.NotEqual(t, first, second)
+		get(t, e, taking(moduleID, first), func(context.Context) {})
+		require.False(t, takes(t, e, taking(moduleID, second)), "answered with the result of the call that executed")
+	})
+
+	// A call on a receiver of other content than the one that executed is
+	// another call, though its field, arguments and kind are the same. The
+	// remote cache teaches a call it is sent as another way to get a result
+	// that the other cache made, which says nothing of the receivers.
+	t.Run("a call learned for a result, on a receiver of other content", func(t *testing.T) {
+		t.Parallel()
+		e, moduleID := setup(t)
+		one, other := result(t, e, "one", "content one"), result(t, e, "other", "content two")
+		res := get(t, e, taking(moduleID, one), func(context.Context) {})
+		require.NoError(t, e.c.TeachCallEquivalentToResult(e.ctx, "test-session", taking(moduleID, other), res))
+		require.True(t, takes(t, e, taking(moduleID, other)), "the call that no run here answered")
+		require.False(t, takes(t, e, taking(moduleID, one)), "the call that ran here, still")
+	})
+
+	// A call of a module whose context is of another kind reads other files.
+	t.Run("a call learned for a result, of another kind", func(t *testing.T) {
+		t.Parallel()
+		e, moduleID := setup(t)
+		res := get(t, e, inKind(moduleID, "git-local"), func(context.Context) {})
+		require.NoError(t, e.c.TeachCallEquivalentToResult(e.ctx, "test-session", inKind(moduleID, "host"), res))
+		require.True(t, takes(t, e, inKind(moduleID, "host")), "the call of the other kind")
+		require.False(t, takes(t, e, inKind(moduleID, "git-local")), "the call that ran here, still")
+	})
+
+	t.Run("evidence outlives the engine", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "cache.db")
+		ctx, c, srv := persistedListTestCache(t, path)
+		srv.InstallObject(NewClass(srv, ClassOpts[*transferTestValue]{}))
+		module := persistedListTestResult(t, ctx, c, srv, "module", String("module"))
+		clean := moduleCall(uint64(module.cacheSharedResult().id), "clean")
+		e := env{currentEntryTestSession(ctx, c, "test-session"), c, srv}
+		get(t, e, clean, func(context.Context) {})
+		require.False(t, takes(t, e, clean.clone()))
+		require.NoError(t, c.ReleaseSession(e.ctx, "test-session"))
+		require.NoError(t, c.WaitSessionRelease(e.ctx, "test-session"))
+		require.NoError(t, c.Close(ctx))
+
+		ctx, c, srv = persistedListTestCache(t, path)
+		srv.InstallObject(NewClass(srv, ClassOpts[*transferTestValue]{}))
+		e = env{currentEntryTestSession(ctx, c, "test-session"), c, srv}
+		require.False(t, takes(t, e, clean.clone()), "answered from what the earlier engine saved")
+	})
+}
+
+// A module call that fails may have read what a module's context holds before
+// it did, and the work that catches the error can't tell. That holds as well
+// for a caller that joined the call another was making, which gets the error
+// though what the call read was marked on the other's collector alone.
+func TestCacheObservedFailedModuleCallMarksEveryCaller(t *testing.T) {
+	t.Parallel()
+
+	ctx, c, srv := transferTestCache(t)
+	module := persistedListTestResult(t, ctx, c, srv, "module", String("module"))
+	session := currentEntryTestSession(ctx, c, "test-session")
+	const concurrencyKey = "test-session"
+	frame := &ResultCall{
+		Kind: ResultCallKindField, Field: "helper", Type: NewResultCallType(String("").Type()), FollowsFromInputs: true,
+		Module: &ResultCallModule{Name: "helper", ResultRef: &ResultCallRef{ResultID: uint64(module.cacheSharedResult().id)}},
+	}
+
+	type caller struct {
+		collector *ObservedCollector
+		done      chan error
+	}
+	// start makes the call of frame under a collector of its own, as the work
+	// of one check does.
+	start := func(frame *ResultCall, work func(context.Context) error) *caller {
+		started := &caller{collector: NewObservedCollector(session, nil), done: make(chan error, 1)}
+		go func() {
+			_, err := c.GetOrInitCall(WithObservedCollector(session, started.collector), "test-session", srv, &CallRequest{ResultCall: frame, ConcurrencyKey: concurrencyKey},
+				func(ctx context.Context) (AnyResult, error) { return nil, work(ctx) })
+			started.done <- err
+		}()
+		return started
+	}
+
+	// The maker's callback waits for release, which the cleanup gives too, so a
+	// failed assertion never leaves it parked.
+	entered, release := make(chan struct{}), make(chan struct{})
+	var releaseOnce sync.Once
+	releaseMaker := func() { releaseOnce.Do(func() { close(release) }) }
+	t.Cleanup(releaseMaker)
+	// outcome is what a caller returned, once it has returned, within a time
+	// that a failure of the cache to answer at all does not outlast.
+	outcome := func(who *caller) error {
+		select {
+		case err := <-who.done:
+			return err
+		case <-time.After(10 * time.Second):
+			return errors.New("the call did not return")
+		}
+	}
+	maker := start(frame, func(ctx context.Context) error {
+		close(entered)
+		// The helper calls a dependency that reads a file through a +defaultPath
+		// argument, and then fails on what it read.
+		MarkReadsContext(ctx)
+		<-release
+		return errors.New("the flag is one")
+	})
+	select {
+	case <-entered:
+	case err := <-maker.done:
+		require.FailNow(t, "the call returned before its callback ran", "%v", err)
+	case <-time.After(10 * time.Second):
+		require.FailNow(t, "the call's callback did not run")
+	}
+	joiner := start(frame.clone(), func(context.Context) error {
+		t.Error("the call that the joiner asked for ran again")
+		return errors.New("ran again")
+	})
+	// Whether the second caller joined is told once both callers have
+	// returned, so that a caller that did not still lets the first go.
+	joined := false
+	for deadline := time.Now().Add(10 * time.Second); !joined && time.Now().Before(deadline); time.Sleep(time.Millisecond) {
+		c.callsMu.Lock()
+		for keys, ongoing := range c.ongoingCalls {
+			if keys.concurrencyKey == concurrencyKey && ongoing.waiters == 2 {
+				joined = true
+			}
+		}
+		c.callsMu.Unlock()
+		if len(joiner.done) > 0 {
+			break
+		}
+	}
+	releaseMaker()
+	makerErr, joinerErr := outcome(maker), outcome(joiner)
+	require.True(t, joined, "the second caller joined the call")
+	require.ErrorContains(t, makerErr, "the flag is one")
+	require.ErrorContains(t, joinerErr, "the flag is one")
+
+	for name, caller := range map[string]*caller{"the caller that made the call": maker, "the caller that joined it": joiner} {
+		_, _, err := c.HandedObservedReads(session, caller.collector, nil)
+		require.NoError(t, err)
+		require.True(t, caller.collector.ReadsContext(), name)
+	}
+}
+
+// What a call reads of a module's context marks the work it is made under, up
+// to the outermost, and no other work. A call made with no work collecting
+// marks none.
+func TestMarkReadsContext(t *testing.T) {
+	outer := &ObservedCollector{}
+	inner := &ObservedCollector{parent: outer}
+	sibling := &ObservedCollector{parent: outer}
+
+	MarkReadsContext(t.Context())
+	require.False(t, outer.ReadsContext())
+
+	MarkReadsContext(WithObservedCollector(t.Context(), inner))
+	require.True(t, inner.ReadsContext())
+	require.True(t, outer.ReadsContext())
+	require.False(t, sibling.ReadsContext())
+
+	// A collector that its owner released keeps nothing, but the work above it
+	// still has what was read.
+	other := &ObservedCollector{}
+	released := &ObservedCollector{parent: other}
+	released.Release()
+	MarkReadsContext(WithObservedCollector(t.Context(), released))
+	require.False(t, released.ReadsContext())
+	require.True(t, other.ReadsContext())
+
+	var none *ObservedCollector
+	require.False(t, none.ReadsContext())
 }
 
 // A lookup finds one result for each distinct record, in at most
@@ -250,6 +654,19 @@ func TestCacheRecordNamesLeaveOutInputs(t *testing.T) {
 		require.Equal(t, want, named(run("", "a")), "a call that has none is named as one that has")
 		require.NotEqual(t, want, named(run("host", "b")))
 		require.NotEqual(t, identity(run("host", "a")), identity(run("git", "a")), "the identity of a call keeps the input")
+	})
+
+	t.Run("the operation of a call", func(t *testing.T) {
+		// What the collector takes two calls to do alike, where one answers with
+		// the result of the other.
+		want, _ := run("host", "a").operation()
+		require.NotEmpty(t, want)
+		got, _ := run("git", "a").operation()
+		require.Equal(t, want, got)
+		got, _ = run("", "a").operation()
+		require.Equal(t, want, got)
+		got, _ = run("host", "b").operation()
+		require.NotEqual(t, want, got)
 	})
 
 	t.Run("a name counts a call without the input as it was before", func(t *testing.T) {
@@ -525,7 +942,7 @@ func TestCacheObservedCallsBounded(t *testing.T) {
 	// What was read by ID stays: no call is counted for it once forgotten.
 	byID := ObservedReads{Source: "by ID", Complete: true, ByID: true}
 	c.egraphMu.Lock()
-	c.setObservedLocked(res.cacheSharedResult(), nil, []ObservedReads{byID}, nil, true)
+	c.setObservedLocked(res.cacheSharedResult(), nil, []ObservedReads{byID}, nil, true, false, nil, false)
 	c.egraphMu.Unlock()
 	var named []digest.Digest
 	var read []ObservedReads
@@ -533,7 +950,7 @@ func TestCacheObservedCallsBounded(t *testing.T) {
 		call := digest.FromString(strconv.Itoa(i))
 		named, read = []digest.Digest{call}, []ObservedReads{{Source: call, Complete: true}}
 		c.egraphMu.Lock()
-		c.setObservedLocked(res.cacheSharedResult(), nil, read, named, false)
+		c.setObservedLocked(res.cacheSharedResult(), nil, read, named, false, false, nil, false)
 		c.egraphMu.Unlock()
 	}
 	record := c.ObservedRecordOf(session, res)
