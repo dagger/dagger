@@ -80,7 +80,8 @@ type fakeCloudChecks struct {
 	variables  map[string]map[string]any
 }
 
-const featuresActive = `{"org":{"id":"org","name":"example","createdAt":"","subscription":{"status":"","subscriptionID":"","planID":"","hasCaching":false},"features":[{"name":"CLOUD_CHECKS","status":"ACTIVE"}]}}`
+const checksAllowed = `{"org":{"cloudChecksAccess":{"allowed":true,"message":null}}}`
+const checksDenied = `{"org":{"cloudChecksAccess":{"allowed":false,"message":"Contact support for access."}}}`
 
 func startFakeCloudChecks(t *testing.T, respond func(operation string, variables map[string]any) string) *fakeCloudChecks {
 	t.Helper()
@@ -132,7 +133,6 @@ func runCloudChecksOn(t *testing.T, enabled bool, repo string) (string, error) {
 	t.Helper()
 	cmd := &cobra.Command{}
 	cmd.SetContext(t.Context())
-	requireCloudFeatures(cmd, cloudChecksRequiredFeatures...)
 	var out bytes.Buffer
 	cmd.SetOut(&out)
 	err := runCloudCheckSet(enabled)(cmd, []string{repo})
@@ -155,7 +155,7 @@ func TestCloudChecksOnGitHub(t *testing.T) {
 		name         string
 		repositories string
 		sources      string
-		features     string
+		access       string
 		wantError    string
 		wantQueries  []string
 		wantSetting  map[string]any
@@ -168,38 +168,51 @@ func TestCloudChecksOnGitHub(t *testing.T) {
 			wantQueries:  []string{"GetUserRepositories", "GetSources", "GetGithubConnection"},
 		},
 		{
-			name:         "claims an unclaimed repository on a Cloud Checks trial without Cloud Modules",
-			features:     `{"org":{"id":"org","name":"example","features":[{"name":"CLOUD_CHECKS","status":"IN_TRIAL"}]}}`,
+			name:         "claims an unclaimed repository when Cloud allows checks",
 			repositories: `{"user":{"repositories":[]}}`,
 			sources:      `{"sources":[{"id":"installation","name":"example","orgId":"org","orgName":"example"}]}`,
-			wantQueries:  []string{"GetUserRepositories", "GetSources", "User", "GetOrgDetails", "UpdateOrgRepoSettings"},
+			wantQueries:  []string{"GetUserRepositories", "GetSources", "User", "GetCloudChecksAccess", "UpdateOrgRepoSettings"},
 			wantSetting:  map[string]any{"repo": "github.com/example/project", "sourceId": "installation", "runChecksOnDefaultBranch": true, "runChecksOnPullRequest": true},
 		},
 		{
 			name:         "already running default branch and pull request checks",
 			repositories: fmt.Sprintf(claimed, `{"repo":"github.com/example/project","effectiveRunChecksOnDefaultBranch":true,"effectiveRunChecksOnPullRequest":true}`),
-			wantQueries:  []string{"GetUserRepositories", "GetOrgDetails"},
+			wantQueries:  []string{"GetUserRepositories", "GetCloudChecksAccess"},
 		},
 		{
 			name:         "turns on the triggers of a claimed repository",
 			repositories: fmt.Sprintf(claimed, `{"repo":"github.com/example/project","effectiveRunChecksOnDefaultBranch":false,"effectiveRunChecksOnPullRequest":false}`),
-			wantQueries:  []string{"GetUserRepositories", "GetOrgDetails", "UpdateOrgRepoSettings"},
+			wantQueries:  []string{"GetUserRepositories", "GetCloudChecksAccess", "UpdateOrgRepoSettings"},
 			wantSetting:  map[string]any{"repo": "github.com/example/project", "runChecksOnDefaultBranch": true, "runChecksOnPullRequest": true},
 		},
 		{
 			name:         "claimed repository whose org lacks Cloud Checks",
 			repositories: fmt.Sprintf(claimed, `{"repo":"github.com/example/project","effectiveRunChecksOnDefaultBranch":true,"effectiveRunChecksOnPullRequest":true}`),
-			features:     `{"org":{"id":"org","name":"example","createdAt":"","subscription":{"status":"","subscriptionID":"","planID":"","hasCaching":false},"features":[{"name":"CLOUD_CHECKS","status":"UNUSED"}]}}`,
-			wantError:    `CLOUD_CHECKS is not enabled for organization "example"`,
-			wantQueries:  []string{"GetUserRepositories", "GetOrgDetails"},
+			access:       checksDenied,
+			wantError:    "Contact support for access.",
+			wantQueries:  []string{"GetUserRepositories", "GetCloudChecksAccess"},
 		},
 		{
-			name:         "Cloud Checks is required before claiming",
+			name:         "missing decision cannot enable checks",
+			repositories: fmt.Sprintf(claimed, `{"repo":"github.com/example/project"}`),
+			access:       `{"org":{}}`,
+			wantError:    "could not confirm Cloud Checks access",
+			wantQueries:  []string{"GetUserRepositories", "GetCloudChecksAccess"},
+		},
+		{
+			name:         "a query error cannot enable checks",
+			repositories: fmt.Sprintf(claimed, `{"repo":"github.com/example/project"}`),
+			access:       `{"errors":[{"message":"access lookup failed"}]}`,
+			wantError:    "access lookup failed",
+			wantQueries:  []string{"GetUserRepositories", "GetCloudChecksAccess"},
+		},
+		{
+			name:         "billing instructions are shown before claiming",
 			repositories: `{"user":{"repositories":[]}}`,
 			sources:      `{"sources":[{"id":"installation","name":"example","orgId":"org","orgName":"example"}]}`,
-			features:     `{"org":{"id":"org","name":"example","createdAt":"","subscription":{"status":"","subscriptionID":"","planID":"","hasCaching":false},"features":[]}}`,
-			wantError:    `CLOUD_CHECKS is not enabled for organization "example"`,
-			wantQueries:  []string{"GetUserRepositories", "GetSources", "User", "GetOrgDetails"},
+			access:       `{"org":{"cloudChecksAccess":{"allowed":false,"message":"Trial expired.\n\n  dagger cloud billing"}}}`,
+			wantError:    "Trial expired.\n\n  dagger cloud billing",
+			wantQueries:  []string{"GetUserRepositories", "GetSources", "User", "GetCloudChecksAccess"},
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -214,11 +227,11 @@ func TestCloudChecksOnGitHub(t *testing.T) {
 					return `{"githubConnection":{"githubLogin":"octocat","connectedAt":""}}`
 				case "User":
 					return `{"user":{"id":"user","orgs":[{"id":"org","name":"example"}]}}`
-				case "GetOrgDetails":
-					if tc.features != "" {
-						return tc.features
+				case "GetCloudChecksAccess":
+					if tc.access != "" {
+						return tc.access
 					}
-					return featuresActive
+					return checksAllowed
 				case "UpdateOrgRepoSettings":
 					return `{"updateOrgRepoSettings":true}`
 				}
@@ -227,12 +240,18 @@ func TestCloudChecksOnGitHub(t *testing.T) {
 			out, err := runCloudChecksOn(t, true, "github.com/example/project")
 			if tc.wantError != "" {
 				require.ErrorContains(t, err, tc.wantError)
+				if tc.access == checksDenied || strings.Contains(tc.wantError, "dagger cloud billing") {
+					require.EqualError(t, err, tc.wantError)
+				}
 				require.Empty(t, out)
 			} else {
 				require.NoError(t, err)
 				require.Equal(t, "checks for repo github.com/example/project enabled\n", out)
 			}
 			require.Equal(t, tc.wantQueries, fake.operations)
+			if vars := fake.variables["GetCloudChecksAccess"]; vars != nil {
+				require.Equal(t, "example", vars["org"])
+			}
 			if tc.wantSetting != nil {
 				requireRepoSetting(t, fake, "org", tc.wantSetting)
 			}
@@ -251,8 +270,8 @@ func TestCloudChecksOnRepoNotGrantedPointsAtInstallationSettings(t *testing.T) {
 			return `{"sources":[{"id":"161781848","name":"marcosnils","orgId":"org","orgName":"marcosnils","configUrl":"https://github.com/settings/installations/161781848"}]}`
 		case "User":
 			return `{"user":{"id":"user","orgs":[{"id":"org","name":"marcosnils"}]}}`
-		case "GetOrgDetails":
-			return featuresActive
+		case "GetCloudChecksAccess":
+			return checksAllowed
 		case "UpdateOrgRepoSettings":
 			return `{"errors":[{"message":"github.com/marcosnils/bin is not available through this GitHub installation"}]}`
 		}
@@ -270,7 +289,7 @@ func TestCloudChecksOnEntire(t *testing.T) {
 		name          string
 		installations string
 		repositories  string
-		features      string
+		access        string
 		wantError     []string
 		wantQueries   []string
 		wantSetting   map[string]any
@@ -279,7 +298,7 @@ func TestCloudChecksOnEntire(t *testing.T) {
 			name:          "claims the repository through the installation of its project",
 			installations: installations,
 			repositories:  `{"sourceRepositories":[{"repository":"entire.com/et/acme/web","selected":false,"eligible":true},{"repository":"entire.com/et/acme/api","selected":false,"eligible":true}]}`,
-			wantQueries:   []string{"GetUserRepositories", "OrgByName", "GetOrgDetails", "GetEntireInstallations", "GetSourceRepositories", "UpdateOrgRepoSettings"},
+			wantQueries:   []string{"GetUserRepositories", "OrgByName", "GetCloudChecksAccess", "GetEntireInstallations", "GetSourceRepositories", "UpdateOrgRepoSettings"},
 			wantSetting:   map[string]any{"repo": "entire.com/et/acme/api", "sourceId": "entire:7", "runChecksOnDefaultBranch": true, "runChecksOnPullRequest": true},
 		},
 		{
@@ -290,20 +309,20 @@ func TestCloudChecksOnEntire(t *testing.T) {
 				"https://entire.com/plugins/dagger/install?state=signed",
 				"dagger cloud checks on " + repo + " --org example",
 			},
-			wantQueries: []string{"GetUserRepositories", "OrgByName", "GetOrgDetails", "GetEntireInstallations", "GetEntireInstallURL"},
+			wantQueries: []string{"GetUserRepositories", "OrgByName", "GetCloudChecksAccess", "GetEntireInstallations", "GetEntireInstallURL"},
 		},
 		{
 			name:          "repository claimed by another organization",
 			installations: installations,
 			repositories:  `{"sourceRepositories":[{"repository":"entire.com/et/acme/api","selected":false,"eligible":false,"claimedByOrgName":"other"}]}`,
 			wantError:     []string{`entire.com/et/acme/api already runs checks in the "other" Dagger Cloud organization`},
-			wantQueries:   []string{"GetUserRepositories", "OrgByName", "GetOrgDetails", "GetEntireInstallations", "GetSourceRepositories"},
+			wantQueries:   []string{"GetUserRepositories", "OrgByName", "GetCloudChecksAccess", "GetEntireInstallations", "GetSourceRepositories"},
 		},
 		{
 			name:        "organization without Cloud Checks",
-			features:    `{"org":{"id":"org","name":"example","createdAt":"","subscription":{"status":"","subscriptionID":"","planID":"","hasCaching":false},"features":[]}}`,
-			wantError:   []string{`CLOUD_CHECKS is not enabled for organization "example"`},
-			wantQueries: []string{"GetUserRepositories", "OrgByName", "GetOrgDetails"},
+			access:      checksDenied,
+			wantError:   []string{"Contact support for access."},
+			wantQueries: []string{"GetUserRepositories", "OrgByName", "GetCloudChecksAccess"},
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -316,11 +335,11 @@ func TestCloudChecksOnEntire(t *testing.T) {
 					return `{"user":{"repositories":[]}}`
 				case "OrgByName":
 					return `{"org":{"id":"org","name":"example"}}`
-				case "GetOrgDetails":
-					if tc.features != "" {
-						return tc.features
+				case "GetCloudChecksAccess":
+					if tc.access != "" {
+						return tc.access
 					}
-					return featuresActive
+					return checksAllowed
 				case "GetEntireInstallations":
 					return tc.installations
 				case "GetSourceRepositories":
@@ -347,6 +366,9 @@ func TestCloudChecksOnEntire(t *testing.T) {
 				require.Equal(t, "checks for repo entire.com/et/acme/api enabled\n", out)
 			}
 			require.Equal(t, tc.wantQueries, fake.operations)
+			if vars := fake.variables["GetCloudChecksAccess"]; vars != nil {
+				require.Equal(t, "example", vars["org"])
+			}
 			if tc.wantSetting != nil {
 				requireRepoSetting(t, fake, "org", tc.wantSetting)
 			}

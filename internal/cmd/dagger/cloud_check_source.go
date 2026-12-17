@@ -8,8 +8,6 @@ import (
 	"os"
 	"strings"
 
-	"github.com/spf13/cobra"
-
 	cloudapi "github.com/dagger/dagger/internal/cloud"
 	cloudauth "github.com/dagger/dagger/internal/cloud/auth"
 )
@@ -103,8 +101,7 @@ func loadWorkspaceAutocheckState(ctx context.Context, remote workspaceRemoteAddr
 // repository. On runs checks on the default branch and on pull requests (Entire
 // trails), claiming the repository for an organization when needed. Off turns
 // every trigger off, which releases the claim.
-func setWorkspaceAutocheckState(cmd *cobra.Command, remote workspaceRemoteAddress, enabled bool) (workspaceAutocheckState, error) {
-	ctx := cmd.Context()
+func setWorkspaceAutocheckState(ctx context.Context, remote workspaceRemoteAddress, enabled bool) (workspaceAutocheckState, error) {
 	client, err := workspaceAutocheckClient(ctx, true)
 	if err != nil {
 		return workspaceAutocheckState{}, err
@@ -132,15 +129,14 @@ func setWorkspaceAutocheckState(cmd *cobra.Command, remote workspaceRemoteAddres
 
 	setting := cloudapi.RepoSettingInput{Repo: current.Repo}
 	if claimed {
-		// Enabling checks on a claimed repository must still ensure the org
-		// has the required features, otherwise checks silently never run.
-		if err := ensureCloudCheckFeatures(cmd, client, current.OrgName); err != nil {
-			return workspaceAutocheckState{}, err
-		}
+		// Check access even when both triggers are already on. GitLab checks
+		// it during source discovery, before it can grant account access.
 		if current.Provider == cloudCheckGitLab {
-			if err := findGitLabCheckSource(cmd, client, &current); err != nil {
+			if err := findGitLabCheckSource(ctx, client, &current); err != nil {
 				return workspaceAutocheckState{}, err
 			}
+		} else if err := client.EnsureCloudChecksAccess(ctx, current.OrgName); err != nil {
+			return workspaceAutocheckState{}, err
 		}
 		if current.Triggers && current.DefaultBranch && current.PullRequest {
 			return current, nil
@@ -148,11 +144,11 @@ func setWorkspaceAutocheckState(cmd *cobra.Command, remote workspaceRemoteAddres
 	} else {
 		switch current.Provider {
 		case cloudCheckEntire:
-			err = findEntireCheckSource(cmd, client, &current)
+			err = findEntireCheckSource(ctx, client, &current)
 		case cloudCheckGitLab, "":
-			err = findGitLabCheckSource(cmd, client, &current)
+			err = findGitLabCheckSource(ctx, client, &current)
 		default:
-			err = findGitHubCheckSource(cmd, client, &current)
+			err = findGitHubCheckSource(ctx, client, &current)
 		}
 		if err != nil {
 			return workspaceAutocheckState{}, err
@@ -177,8 +173,7 @@ func setWorkspaceAutocheckState(cmd *cobra.Command, remote workspaceRemoteAddres
 // state's repository by matching its owner against the user's Cloud sources,
 // and the organization that claims it: the installation's organization, or
 // the current one when the installation is not mapped yet.
-func findGitHubCheckSource(cmd *cobra.Command, client *cloudapi.Client, state *workspaceAutocheckState) error {
-	ctx := cmd.Context()
+func findGitHubCheckSource(ctx context.Context, client *cloudapi.Client, state *workspaceAutocheckState) error {
 	sources, err := client.Sources(ctx)
 	if err != nil {
 		return fmt.Errorf("lookup Cloud sources: %w", err)
@@ -212,7 +207,7 @@ func findGitHubCheckSource(cmd *cobra.Command, client *cloudapi.Client, state *w
 			return err
 		}
 	}
-	if err := ensureCloudCheckFeatures(cmd, client, org.Name); err != nil {
+	if err := client.EnsureCloudChecksAccess(ctx, org.Name); err != nil {
 		return err
 	}
 	state.OrgID, state.OrgName = org.ID, org.Name
@@ -223,8 +218,7 @@ func findGitHubCheckSource(cmd *cobra.Command, client *cloudapi.Client, state *w
 // Use saved organization access first, including a token or a grant from
 // another admin. The explicit checks-on action may also grant access through
 // the caller's own connected account, matching the Sources UI.
-func findGitLabCheckSource(cmd *cobra.Command, client *cloudapi.Client, state *workspaceAutocheckState) error {
-	ctx := cmd.Context()
+func findGitLabCheckSource(ctx context.Context, client *cloudapi.Client, state *workspaceAutocheckState) error {
 	org := &cloudauth.Org{ID: state.OrgID, Name: state.OrgName}
 	if org.ID == "" {
 		var err error
@@ -233,7 +227,7 @@ func findGitLabCheckSource(cmd *cobra.Command, client *cloudapi.Client, state *w
 			return err
 		}
 	}
-	if err := ensureCloudCheckFeatures(cmd, client, org.Name); err != nil {
+	if err := client.EnsureCloudChecksAccess(ctx, org.Name); err != nil {
 		return err
 	}
 	settings, err := cloudIntegrationURL(org.Name, "gitlab")
@@ -326,13 +320,12 @@ func cloudFrontendURL() (*url.URL, error) {
 
 // findEntireCheckSource locates the Entire installation of the current
 // organization that reaches state's repository.
-func findEntireCheckSource(cmd *cobra.Command, client *cloudapi.Client, state *workspaceAutocheckState) error {
-	ctx := cmd.Context()
+func findEntireCheckSource(ctx context.Context, client *cloudapi.Client, state *workspaceAutocheckState) error {
 	org, err := currentCloudOrg(ctx, client)
 	if err != nil {
 		return err
 	}
-	if err := ensureCloudCheckFeatures(cmd, client, org.Name); err != nil {
+	if err := client.EnsureCloudChecksAccess(ctx, org.Name); err != nil {
 		return err
 	}
 	state.OrgID, state.OrgName = org.ID, org.Name
@@ -378,14 +371,6 @@ func (e *entirePluginNotInstalledError) Error() string {
 }
 
 func (e *entirePluginNotInstalledError) Unwrap() error { return errCloudSourceNotConfigured }
-
-// Check the organization before enabling checks or requesting provider access.
-func ensureCloudCheckFeatures(cmd *cobra.Command, client *cloudapi.Client, orgName string) error {
-	if orgName == "" {
-		return nil
-	}
-	return ensureCloudFeatures(cmd, client, orgName, commandCloudFeatures(cmd))
-}
 
 // currentCloudOrg resolves the org to claim an unclaimed repository for: the
 // --org flag when set, otherwise the currently selected Cloud org.

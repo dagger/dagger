@@ -76,27 +76,15 @@ func init() {
 	cloudCheckListCmd.Flags().BoolVar(&cloudCheckListWatch, "watch", false, "Wait until all checks have finished. Exit non-zero if any check did not succeed or if no checks are found")
 	cloudCheckListCmd.Flags().BoolVar(&cloudCheckListFailFast, "fail-fast", false, "When watching, stop as soon as a check is not successful")
 	cloudCheckListCmd.Flags().DurationVar(&cloudCheckListInterval, "interval", cloudCheckWatchInterval, "Polling interval used while watching")
-	requireCloudFeatures(cloudCheckOnCmd, cloudChecksRequiredFeatures...)
 	cloudCheckCmd.AddCommand(cloudCheckOnCmd, cloudCheckOffCmd, cloudCheckListCmd, cloudCheckStatusCmd)
 	cloudCmd.AddCommand(cloudCheckCmd)
 }
-
-// Repository checks work independently of the optional Cloud Modules catalog.
-var cloudChecksRequiredFeatures = []cloudFeature{featureCloudChecks}
 
 // runCloudCheckSet returns a RunE that turns Cloud checks on or off for the
 // selected remote's repository, on GitHub, GitLab or Entire. The optional name arg
 // selects the repository instead of the workspace remote.
 func runCloudCheckSet(enabled bool) func(cmd *cobra.Command, args []string) error {
 	return func(cmd *cobra.Command, args []string) error {
-		// The feature requirements are declared as annotations on the
-		// checks-on command itself. This flow can also run under a different
-		// command — e.g. the `dagger init` next-steps offer invokes it with
-		// init's cobra command — so carry the requirements over, otherwise
-		// the gate silently no-ops.
-		if enabled && len(commandCloudFeatures(cmd)) == 0 {
-			requireCloudFeatures(cmd, cloudChecksRequiredFeatures...)
-		}
 		var remote workspaceRemoteAddress
 		if len(args) > 0 {
 			remote.CloneRef = args[0]
@@ -112,7 +100,7 @@ func runCloudCheckSet(enabled bool) func(cmd *cobra.Command, args []string) erro
 				return err
 			}
 		}
-		state, err := setWorkspaceAutocheckState(cmd, remote, enabled)
+		state, err := setWorkspaceAutocheckState(cmd.Context(), remote, enabled)
 		if enabled && errors.Is(err, errCloudSourceNotConfigured) {
 			prepare := prepareCloudChecksIntegration
 			var entireErr *entirePluginNotInstalledError
@@ -125,7 +113,7 @@ func runCloudCheckSet(enabled bool) func(cmd *cobra.Command, args []string) erro
 				return setupErr
 			}
 			// Re-read Cloud state after the user completes the browser step.
-			state, err = setWorkspaceAutocheckState(cmd, remote, enabled)
+			state, err = setWorkspaceAutocheckState(cmd.Context(), remote, enabled)
 			if errors.Is(err, errCloudSourceNotConfigured) {
 				// Already actionable: names the owner and the app install page.
 				return err
@@ -139,7 +127,7 @@ func runCloudCheckSet(enabled bool) func(cmd *cobra.Command, args []string) erro
 			if promptErr := prepareCloudChecksRepoAccess(cmd, accessErr); promptErr != nil {
 				return promptErr
 			}
-			state, err = setWorkspaceAutocheckState(cmd, remote, enabled)
+			state, err = setWorkspaceAutocheckState(cmd.Context(), remote, enabled)
 		}
 		if errors.Is(err, errCloudNotAuthenticated) {
 			return fmt.Errorf("not authenticated; run 'dagger cloud login' to update Cloud checks")

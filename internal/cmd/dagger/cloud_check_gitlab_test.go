@@ -2,7 +2,6 @@ package daggercmd
 
 import (
 	"slices"
-	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -12,8 +11,8 @@ func TestCloudChecksOnGitLab(t *testing.T) {
 	const repo = "gitlab.com/Team/Subgroup/PrivateProject"
 	const sources = `{"gitlabOrganizationSources":[{"id":"gitlab:42","instanceURL":"https://gitlab.com","namespacePath":"Team/Subgroup"}]}`
 	for _, tc := range []struct {
-		name, sources, available, repositories, features, grantError, writeError, wantError string
-		wantGrant                                                                           bool
+		name, sources, available, repositories, access, grantError, writeError, wantError string
+		wantGrant                                                                         bool
 	}{
 		{name: "uses the organization's saved namespace access", sources: sources, repositories: `{"sourceRepositories":[{"repository":"` + repo + `","eligible":true}]}`},
 		{name: "uses the connected account when explicitly enabling a repository", sources: `{"gitlabOrganizationSources":[]}`, available: `{"gitlabSources":[{"id":"gitlab:42","instanceURL":"https://gitlab.com","namespacePath":"Team/Subgroup","access":null}]}`, repositories: `{"sourceRepositories":[{"repository":"` + repo + `","eligible":true}]}`, wantGrant: true},
@@ -23,7 +22,7 @@ func TestCloudChecksOnGitLab(t *testing.T) {
 		{name: "does not treat a parent group as the subgroup source", sources: `{"gitlabOrganizationSources":[{"id":"gitlab:42","instanceURL":"https://gitlab.com","namespacePath":"Team"}]}`, wantError: "/example/integrations/gitlab"},
 		{name: "namespace spelling is preserved", sources: `{"gitlabOrganizationSources":[{"id":"gitlab:42","instanceURL":"https://gitlab.com","namespacePath":"team/subgroup"}]}`, wantError: "/example/integrations/gitlab"},
 		{name: "does not select a repository the API marks ineligible", sources: sources, repositories: `{"sourceRepositories":[{"repository":"` + repo + `","eligible":false}]}`, wantError: "already enabled through another Cloud source or organization"},
-		{name: "normal checks entitlement is still required", features: strings.Replace(featuresActive, `"CLOUD_CHECKS","status":"ACTIVE"`, `"CLOUD_CHECKS","status":"UNUSED"`, 1), wantError: "CLOUD_CHECKS is not enabled"},
+		{name: "refused checks access stops before any grant", access: checksDenied, wantError: "Contact support for access."},
 		{name: "an API access refusal cannot enable checks", sources: sources, repositories: `{"errors":[{"message":"set up GitLab access for this source before enabling checks"}]}`, wantError: "set up GitLab access for this source before enabling checks"},
 		{name: "a missing repository opens Cloud settings", sources: sources, repositories: `{"sourceRepositories":[]}`, wantError: "/example/integrations/gitlab"},
 		{name: "reports an API authorization rejection", sources: sources, repositories: `{"sourceRepositories":[{"repository":"` + repo + `","eligible":true}]}`, writeError: `{"errors":[{"message":"only organization admins can configure GitLab"}]}`, wantError: "only organization admins"},
@@ -35,11 +34,11 @@ func TestCloudChecksOnGitLab(t *testing.T) {
 					return `{"user":{"repositories":[]}}`
 				case "OrgByName":
 					return `{"org":{"id":"org","name":"example"}}`
-				case "GetOrgDetails":
-					if tc.features != "" {
-						return tc.features
+				case "GetCloudChecksAccess":
+					if tc.access != "" {
+						return tc.access
 					}
-					return featuresActive
+					return checksAllowed
 				case "GetGitLabOrganizationSources":
 					require.Equal(t, "org", variables["org"])
 					return tc.sources
