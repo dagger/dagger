@@ -1015,11 +1015,16 @@ func declaresGitClients(call *dagql.ResultCall) bool {
 // denial, without being asked about. Only joins are kept apart: the agent is
 // not part of the call's cache key, so recipes and cached results are
 // unchanged (see declineOwnerSecretReuse for those).
+//
+// The agent is found under no read state: the call's planning marks what it
+// reads of the commit its caller runs at, and the caller's function call, which
+// the agent is looked up from, is not that read. With it marked, every call of
+// a module function that a function made would leave the function no record.
 func agentConcurrencyKey(ctx context.Context, req *dagql.CallRequest) {
 	if req == nil || req.ConcurrencyKey == "" {
 		return
 	}
-	if agent, ok := CallerAgent(ctx); ok && agent.Self().Handle != "" {
+	if agent, ok := CallerAgent(dagql.WithoutReadState(ctx)); ok && agent.Self().Handle != "" {
 		req.ConcurrencyKey += "\x00agent:" + agent.Self().Handle
 	}
 }
