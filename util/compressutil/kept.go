@@ -7,10 +7,7 @@ import "weak"
 // would from a sync.Pool, and no more are kept than the capacity, whichever
 // core gave them back. A sync.Pool keeps one item in a slot of each core's
 // own, which no other core takes, and what it held before the last collection
-// besides, so each core makes its own: on a 16-core engine filling the remote
-// cache, 35 to 41 zstd encoders were alive at once, 284 to 333 MB of their
-// history, and as many frame buffers and outputs, whether 4 frames could
-// compress at once or 16.
+// besides, so each core makes its own.
 type Kept[T any] struct {
 	idle chan weak.Pointer[T]
 }
