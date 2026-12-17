@@ -359,11 +359,14 @@ func TestPromptQueueChildCLI(t *testing.T) {
 
 func TestPromptQueueList(t *testing.T) {
 	s, q := newPromptQueueTestSession(t)
-	for _, msg := range []string{"first?", "second?"} {
+	for i, msg := range []string{"first?", "second?"} {
 		_ = async(func() (*core.PromptAnswer, error) {
 			return s.srv.Prompt(s.ctx(s.owner), &core.PromptRequest{Message: msg, Boolean: &core.PromptBoolean{}})
 		})
-		awaitPrompts(t, q, len(q.list())+1)
+		// Each pass waits for its own prompt before it asks the next, so
+		// i+1 prompts are pending. The count must not come from the queue:
+		// the prompt may already be queued when it is read.
+		awaitPrompts(t, q, i+1)
 	}
 	w := httptest.NewRecorder()
 	httpHandlerFunc(s.srv.servePromptQueueHTTP, s.owner.clientRecord).ServeHTTP(w, httptest.NewRequest(http.MethodGet, promptQueuePath, nil))
