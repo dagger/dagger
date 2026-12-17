@@ -48,8 +48,16 @@ func (c *Cache) Checkpoint(ctx context.Context) error {
 	if err := c.persistCurrentState(ctx); err != nil {
 		return err
 	}
+	// A follower's read transaction keeps the log from being truncated, and a
+	// TRUNCATE checkpoint then waits for it: with a follower attached the
+	// checkpoint only copies what it can, and the log grows until the
+	// follower's transaction ends (AttachFollower).
+	mode := "TRUNCATE"
+	if c.followers.Load() > 0 {
+		mode = "PASSIVE"
+	}
 	var busy, logFrames, copied int
-	if err := c.sqlDB.QueryRowContext(ctx, "PRAGMA wal_checkpoint(TRUNCATE)").Scan(&busy, &logFrames, &copied); err != nil {
+	if err := c.sqlDB.QueryRowContext(ctx, "PRAGMA wal_checkpoint("+mode+")").Scan(&busy, &logFrames, &copied); err != nil {
 		return fmt.Errorf("checkpoint: saved, but truncating the write-ahead log failed: %w", err)
 	}
 	if busy != 0 {
@@ -538,6 +546,9 @@ func (c *Cache) applyPersistStateSnapshot(ctx context.Context, db *sql.DB, pdb *
 		if err := q.InsertMirrorImportedLayerDiffIndex(ctx, row); err != nil {
 			return fmt.Errorf("insert imported_layer_diff_index (%s,%s,%s): %w", row.ParentSnapshotID, row.DiffID, row.SnapshotID, err)
 		}
+	}
+	if err := c.writeSaveLog(ctx, q, snapshot); err != nil {
+		return err
 	}
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("commit persistence mirror tx: %w", err)
