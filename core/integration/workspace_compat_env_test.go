@@ -648,6 +648,9 @@ type Test struct{}
 		Stderr(ctx)
 	require.NoError(t, err)
 	require.NotContains(t, out, "topsecret")
+	require.NotContains(t, out, "somevalue")
+	require.Contains(t, out, "user default: test(password)")
+	require.Contains(t, out, "user default: test(somekey)")
 }
 
 func (WorkspaceCompatSuite) TestConstructorExplicitArgKeepsUserDefaults(ctx context.Context, t *testctx.T) {
