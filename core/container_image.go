@@ -85,6 +85,7 @@ func containerImageBlobFile(
 
 type ContainerFromImageRefLazy struct {
 	LazyState
+	ContentDigest        digest.Digest
 	Parent               dagql.ObjectResult[*Container]
 	CanonicalRef         string
 	Config               dockerspec.DockerOCIImageConfig
@@ -182,6 +183,11 @@ func (lazy *ContainerFromImageRefLazy) EvaluateContainerGroup(ctx context.Contex
 			return nil
 		})
 	case ContainerLazyGroupWrite:
+		if host := container.PartHostBinding(); host != nil && lazy.ContentDigest != "" {
+			if err := host.SetContentDigestAfterEvaluation(ctx, lazy.ContentDigest); err != nil {
+				return err
+			}
+		}
 		return lazy.LazyState.EvaluateGroup(ctx, "Container.from", group, func(ctx context.Context) error {
 			query, err := CurrentQuery(ctx)
 			if err != nil {
@@ -212,35 +218,40 @@ func (lazy *ContainerFromImageRefLazy) EvaluateContainerGroup(ctx context.Contex
 			}
 			defer pulled.Release(context.WithoutCancel(ctx))
 
-			rootfs, err := query.SnapshotManager().ImportImage(ctx, &bkcache.ImportedImage{
-				Ref:          pulled.Ref,
-				ManifestDesc: pulled.ManifestDesc,
-				ConfigDesc:   pulled.ConfigDesc,
-				Layers:       pulled.Layers,
-				Nonlayers:    pulled.Nonlayers,
-			}, bkcache.ImportImageOpts{
-				ImageRef:   pulled.Ref,
-				RecordType: bkclient.UsageRecordTypeRegular,
-			})
-			if err != nil {
-				return fmt.Errorf("import image %q: %w", lazy.CanonicalRef, err)
-			}
-			rootfsDir := &Directory{
-				Platform: container.Platform,
-				Services: slices.Clone(container.Services),
-				Dir:      new(LazyAccessor[string, *Directory]),
-				Snapshot: new(LazyAccessor[bkcache.ImmutableRef, *Directory]),
-			}
-			rootfsDir.SetPath("/")
-			rootfsDir.SetSnapshot(rootfs)
-			container.ensureFSAccessor().setValue(rootfsDir)
-			return nil
+			return container.ImportImage(ctx, query, pulled)
 		})
 	default:
 		return lazy.LazyState.EvaluateGroup(ctx, "Container.from", group, func(ctx context.Context) error {
 			return delegateContainerPart(ctx, container, lazy.Parent, dagql.PartKey(group))
 		})
 	}
+}
+
+// ImportImage installs the root filesystem while the caller holds the image lease.
+func (container *Container) ImportImage(ctx context.Context, query *Query, pulled *serverresolver.PulledImage) error {
+	rootfs, err := query.SnapshotManager().ImportImage(ctx, &bkcache.ImportedImage{
+		Ref:          pulled.Ref,
+		ManifestDesc: pulled.ManifestDesc,
+		ConfigDesc:   pulled.ConfigDesc,
+		Layers:       pulled.Layers,
+		Nonlayers:    pulled.Nonlayers,
+	}, bkcache.ImportImageOpts{
+		ImageRef:   pulled.Ref,
+		RecordType: bkclient.UsageRecordTypeRegular,
+	})
+	if err != nil {
+		return fmt.Errorf("import image %q: %w", pulled.Ref, err)
+	}
+	rootfsDir := &Directory{
+		Platform: container.Platform,
+		Services: slices.Clone(container.Services),
+		Dir:      new(LazyAccessor[string, *Directory]),
+		Snapshot: new(LazyAccessor[bkcache.ImmutableRef, *Directory]),
+	}
+	rootfsDir.SetPath("/")
+	rootfsDir.SetSnapshot(rootfs)
+	container.ensureFSAccessor().setValue(rootfsDir)
+	return nil
 }
 
 func (lazy *ContainerFromImageRefLazy) AttachDependencies(ctx context.Context, attach func(dagql.AnyResult) (dagql.AnyResult, error)) ([]dagql.AnyResult, error) {
@@ -292,6 +303,7 @@ func (lazy *ContainerFromImageRefLazy) EncodePersisted(ctx context.Context, enc 
 		}
 	}
 	return json.Marshal(persistedContainerFromLazy{
+		ContentDigest:                lazy.ContentDigest,
 		RegistryAuthProviderResultID: providerID,
 		ParentResultID:               parentID,
 		CanonicalRef:                 lazy.CanonicalRef,

@@ -871,6 +871,7 @@ type persistedContainerWithDefaultTerminalCmdLazy struct {
 }
 
 type persistedContainerFromLazy struct {
+	ContentDigest                digest.Digest                    `json:"contentDigest,omitempty"`
 	ParentResultID               uint64                           `json:"parentResultID"`
 	CanonicalRef                 string                           `json:"canonicalRef"`
 	Config                       dockerspec.DockerOCIImageConfig  `json:"config"`
@@ -5483,6 +5484,7 @@ func decodePersistedContainerRecipe(
 			return nil, err
 		}
 		lazy := &ContainerFromImageRefLazy{
+			ContentDigest:     persisted.ContentDigest,
 			Parent:            parent,
 			LazyState:         NewLazyState(),
 			CanonicalRef:      persisted.CanonicalRef,

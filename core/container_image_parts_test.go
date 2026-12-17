@@ -4,6 +4,7 @@ import (
 	"context"
 	"testing"
 
+	"github.com/opencontainers/go-digest"
 	"github.com/stretchr/testify/require"
 
 	"github.com/dagger/dagger/dagql"
@@ -89,12 +90,13 @@ func TestContainerFromMetadataDoesNotPullImage(t *testing.T) {
 		FS:           new(LazyAccessor[*Directory, *Container]),
 		MetaSnapshot: new(LazyAccessor[bkcache.ImmutableRef, *Container]),
 		Lazy: &ContainerFromImageRefLazy{
-			LazyState:    NewLazyState(),
-			Parent:       parentRes,
-			CanonicalRef: imageRef,
-			Config:       CloneContainerImageConfig(config),
-			ImageRef:     imageRef,
-			Platform:     platform,
+			LazyState:     NewLazyState(),
+			Parent:        parentRes,
+			CanonicalRef:  imageRef,
+			ContentDigest: digest.FromString(imageRef),
+			Config:        CloneContainerImageConfig(config),
+			ImageRef:      imageRef,
+			Platform:      platform,
 		},
 	}
 	childRes := attachContainerPartsTestResult(t, ctx, cache, srv, sessionID, "from-parts-child", child)
@@ -105,8 +107,15 @@ func TestContainerFromMetadataDoesNotPullImage(t *testing.T) {
 	require.Equal(t, platform, child.Platform)
 	require.True(t, dagql.HasPendingLazyEvaluation(childRes))
 
-	err := cache.EvaluateParts(ctx, childRes, ContainerPartFS)
+	frame, err := childRes.ResultCall()
+	require.NoError(t, err)
+	require.Empty(t, frame.ContentDigest(), "metadata alone must not share a pending pull")
+
+	err = cache.EvaluateParts(ctx, childRes, ContainerPartFS)
 	require.Error(t, err)
+	frame, err = childRes.ResultCall()
+	require.NoError(t, err)
+	require.Empty(t, frame.ContentDigest(), "a failed pull must not be shared")
 	require.Equal(t, config, child.Config)
 	require.Equal(t, imageRef, child.ImageRef)
 	require.Equal(t, platform, child.Platform)

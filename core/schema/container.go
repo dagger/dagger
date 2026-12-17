@@ -1508,7 +1508,7 @@ func (s *containerSchema) from(ctx context.Context, parent dagql.ObjectResult[*c
 		ctr.Config = core.MergeImageConfig(ctr.Config, imgSpec.Config)
 		ctr.ImageRef = refStr
 		ctr.Platform = core.Platform(platforms.Normalize(imgSpec.Platform))
-		ctr.Lazy = &core.ContainerFromImageRefLazy{
+		lazy := &core.ContainerFromImageRefLazy{
 			Parent:               parent,
 			LazyState:            core.NewLazyState(),
 			CanonicalRef:         refStr,
@@ -1520,38 +1520,37 @@ func (s *containerSchema) from(ctx context.Context, parent dagql.ObjectResult[*c
 			RegistryTransport:    baseTransport,
 			RegistryAuthProvider: provider,
 		}
-		// A provider is an operation-scoped capability. Finish the pull before
-		// sharing the image by digest so a later caller cannot inherit a deferred
-		// download that still needs this caller's listener.
-		if args.RegistryAuthProvider.Valid && parent.Self().CanUseFromContentDigest() {
-			if err := ctr.Lazy.Evaluate(ctx, ctr); err != nil {
+		ctr.Lazy = lazy
+
+		// Derived containers can carry state that From preserves.
+		if !parent.Self().CanUseFromContentDigest() {
+			return dagql.NewObjectResultForCurrentCall(ctx, srv, ctr)
+		}
+
+		content := hashutil.HashStrings("container.from", refName.Digest().String(), ctr.Platform.Format())
+		if args.RegistryAuthProvider.Valid {
+			// Never share a pending pull that needs this caller's credentials.
+			// A local image can be shared immediately, so commands on it can
+			// hit the cache even when the caller has a new listener.
+			local, err := rslvr.LocalImage(ctx, refName, ctr.Platform.Spec(), nil)
+			if err != nil {
+				return inst, err
+			}
+			if local == nil {
+				lazy.ContentDigest = content
+				return dagql.NewObjectResultForCurrentCall(ctx, srv, ctr)
+			}
+			defer local.Release(context.WithoutCancel(ctx))
+			if err := ctr.ImportImage(ctx, query, local); err != nil {
 				return inst, err
 			}
 			ctr.Lazy = nil
 		}
-
 		inst, err = dagql.NewObjectResultForCurrentCall(ctx, srv, ctr)
 		if err != nil {
 			return inst, err
 		}
-
-		// Detach identity from the :tag and make the result purely
-		// content-addressed when From is operating on an otherwise untouched
-		// scratch container. Derived containers may carry state that From
-		// preserves, so they must retain their call identity.
-		if parent.Self().CanUseFromContentDigest() {
-			var err error
-			inst, err = inst.WithContentDigest(ctx, hashutil.HashStrings(
-				"container.from",
-				refName.Digest().String(),
-				ctr.Platform.Format(),
-			))
-			if err != nil {
-				return inst, fmt.Errorf("failed to set content digest: %w", err)
-			}
-		}
-
-		return inst, nil
+		return inst.WithContentDigest(ctx, content)
 	}
 
 	var lookupLock *workspaceLookupLock
