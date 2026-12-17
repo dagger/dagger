@@ -231,6 +231,34 @@ func (d DynamicResultArrayOutput) AttachDependencyResults(
 	return owned, nil
 }
 
+var _ HasHeldResults = DynamicResultArrayOutput{}
+
+// HeldResults reports the results AttachDependencyResults attached and the
+// list owns, without attaching anything. An item with a row is held as it is.
+// An item that stays inline holds what the item reports, at any depth of
+// inner lists. An inline item that reports none holds none.
+func (d DynamicResultArrayOutput) HeldResults() []AnyResult {
+	var held []AnyResult
+	for _, child := range d.Values {
+		if child == nil {
+			continue
+		}
+		inner, present := child.DerefValue()
+		present = present && inner != nil
+		switch {
+		case resultHasRow(child):
+			held = append(held, child)
+		case present && resultHasRow(inner):
+			held = append(held, inner)
+		case present:
+			if item, ok := UnwrapAs[HasHeldResults](inner); ok {
+				held = append(held, item.HeldResults()...)
+			}
+		}
+	}
+	return held
+}
+
 // resultHasRow reports whether a result has a cache row of its own.
 func resultHasRow(res AnyResult) bool {
 	shared := res.cacheSharedResult()

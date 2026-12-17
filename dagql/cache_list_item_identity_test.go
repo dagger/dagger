@@ -122,6 +122,10 @@ func moduleStyleItem(ctx context.Context, typ Typed, item any) (AnyResult, error
 		return NewObjectResultForCall(x, CurrentDagqlServer(ctx), CurrentCall(ctx))
 	case *persistedSelfReference:
 		return NewObjectResultForCall(x, CurrentDagqlServer(ctx), CurrentCall(ctx))
+	case *persistChildLoadObj:
+		return NewObjectResultForCall(x, CurrentDagqlServer(ctx), CurrentCall(ctx))
+	case *persistDecodeOwnerObj:
+		return NewObjectResultForCall(x, CurrentDagqlServer(ctx), CurrentCall(ctx))
 	case []any:
 		return moduleStyleList(ctx, typ.(DynamicResultArrayOutput).Elem, x)
 	case presentItem:
