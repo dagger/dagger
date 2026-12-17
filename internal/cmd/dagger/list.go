@@ -125,6 +125,10 @@ func prepareArtifactCommands(ctx context.Context, root *cobra.Command, args, raw
 		return nil, nil
 	}
 	params, err := artifactClientParams(client.Params{SkipWorkspaceModules: true}, commandArgs)
+	if cmd == agentCmd {
+		// Discover the filters of the modules the agent loads with -m too.
+		params, err = agentClientParams(commandArgs, agentCommandLoadModules(cmd, rawCommandArgs))
+	}
 	if err != nil {
 		return nil, err
 	}
