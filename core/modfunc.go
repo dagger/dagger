@@ -1260,6 +1260,7 @@ func (fn *ModuleFunction) Call(ctx context.Context, opts *CallOpts) (t dagql.Any
 	})
 	fnCall.ResultScope = dagql.CurrentResultScope(ctx)
 	fnCall.declineReuseWhenPrompted(ctx)
+	defer func() { declineReuseOfFailedCall(ctx, fnCall, rerr) }()
 	fnCall.composingAgentHandle = composingAgentHandle(ctx)
 	fnCall.inheritedAgentHandle = inheritedAgentHandle(ctx)
 	if fn.objDef != nil {
@@ -1436,6 +1437,17 @@ func declineOwnerSecretReuse(ctx context.Context, fnCall *FunctionCall, result d
 	dagql.DeclinePersistence(ctx)
 	if !dagql.CacheBacked(result) {
 		dagql.DeclineReuse(ctx)
+	}
+}
+
+// declineReuseOfFailedCall has a call that failed decline reuse as one that
+// succeeded would (declineOwnerSecretReuse), when it asked the user or read a
+// secret through its owner's host first: the error may say what it read, and
+// the caller that catches it, or the calls waiting on this one, must know that
+// the call stands alone.
+func declineReuseOfFailedCall(ctx context.Context, fnCall *FunctionCall, err error) {
+	if err != nil {
+		declineOwnerSecretReuse(ctx, fnCall, nil)
 	}
 }
 

@@ -2,6 +2,7 @@ package schema
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync"
 	"testing"
@@ -67,6 +68,56 @@ func TestResolverOverCallsThatDeclinedReuseIsNotReused(t *testing.T) {
 		dagql.NodeFunc("reads", func(ctx context.Context, _ dagql.ObjectResult[*core.Query], _ struct{}) (dagql.ObjectResult[*core.Agent], error) {
 			return object(ctx, "reads")
 		}),
+		// asksThenFails declines reuse and then fails, as a prompt that is
+		// cancelled does.
+		dagql.NodeFunc("asksThenFails", func(ctx context.Context, _ dagql.ObjectResult[*core.Query], _ struct{}) (dagql.ObjectResult[*core.Agent], error) {
+			dagql.DeclineReuse(ctx)
+			return dagql.ObjectResult[*core.Agent]{}, errors.New("the prompt was cancelled")
+		}),
+		dagql.NodeFunc("fails", func(ctx context.Context, _ dagql.ObjectResult[*core.Query], _ struct{}) (dagql.ObjectResult[*core.Agent], error) {
+			return dagql.ObjectResult[*core.Agent]{}, errors.New("the read failed")
+		}),
+		// expandsAndFails lists over a call that declined reuse and failed, and
+		// fails itself.
+		dagql.NodeFunc("expandsAndFails", func(ctx context.Context, _ dagql.ObjectResult[*core.Query], _ struct{}) (dagql.ObjectResult[*core.Agent], error) {
+			return keptExpansion(ctx, func(ctx context.Context) (dagql.ObjectResult[*core.Agent], error) {
+				return dagql.ObjectResult[*core.Agent]{}, read(ctx, "asksThenFails")
+			})
+		}),
+		dagql.NodeFunc("loadsAndFails", func(ctx context.Context, _ dagql.ObjectResult[*core.Query], _ struct{}) (res dagql.ObjectResult[*core.Agent], err error) {
+			resolverCtx := ctx
+			ctx, scopes := dagql.WithCallScopes(ctx)
+			defer func() { keepWithWhatItRead(resolverCtx, scopes, "test load", err) }()
+			return res, read(ctx, "asksThenFails")
+		}),
+		// catchesFailedAsk and catchesFailedRead keep a fallback when the call
+		// they read fails, one that declined reuse or one that didn't.
+		dagql.NodeFunc("expandsFailedAsk", func(ctx context.Context, _ dagql.ObjectResult[*core.Query], _ struct{}) (dagql.ObjectResult[*core.Agent], error) {
+			return keptExpansion(ctx, func(ctx context.Context) (dagql.ObjectResult[*core.Agent], error) {
+				_ = read(ctx, "asksThenFails")
+				return object(ctx, "expandsFailedAsk")
+			})
+		}),
+		dagql.NodeFunc("expandsFailedRead", func(ctx context.Context, _ dagql.ObjectResult[*core.Query], _ struct{}) (dagql.ObjectResult[*core.Agent], error) {
+			return keptExpansion(ctx, func(ctx context.Context) (dagql.ObjectResult[*core.Agent], error) {
+				_ = read(ctx, "fails")
+				return object(ctx, "expandsFailedRead")
+			})
+		}),
+		dagql.NodeFunc("loadsFailedAsk", func(ctx context.Context, _ dagql.ObjectResult[*core.Query], _ struct{}) (res dagql.ObjectResult[*core.Agent], err error) {
+			resolverCtx := ctx
+			ctx, scopes := dagql.WithCallScopes(ctx)
+			defer func() { keepWithWhatItRead(resolverCtx, scopes, "test load", err) }()
+			_ = read(ctx, "asksThenFails")
+			return object(ctx, "loadsFailedAsk")
+		}),
+		dagql.NodeFunc("loadsFailedRead", func(ctx context.Context, _ dagql.ObjectResult[*core.Query], _ struct{}) (res dagql.ObjectResult[*core.Agent], err error) {
+			resolverCtx := ctx
+			ctx, scopes := dagql.WithCallScopes(ctx)
+			defer func() { keepWithWhatItRead(resolverCtx, scopes, "test load", err) }()
+			_ = read(ctx, "fails")
+			return object(ctx, "loadsFailedRead")
+		}),
 		dagql.NodeFunc("expandsAsks", func(ctx context.Context, _ dagql.ObjectResult[*core.Query], _ struct{}) (dagql.ObjectResult[*core.Agent], error) {
 			return keptExpansion(ctx, func(ctx context.Context) (dagql.ObjectResult[*core.Agent], error) {
 				if err := read(ctx, "asks"); err != nil {
@@ -111,6 +162,12 @@ func TestResolverOverCallsThatDeclinedReuseIsNotReused(t *testing.T) {
 		{"loadsAsks", false},
 		{"expandsReads", true},
 		{"loadsReads", true},
+		// A resolver that catches the failure of a call that declined reuse,
+		// and keeps a fallback, doesn't keep it for other calls.
+		{"expandsFailedAsk", false},
+		{"loadsFailedAsk", false},
+		{"expandsFailedRead", true},
+		{"loadsFailedRead", true},
 	} {
 		t.Run(tc.field, func(t *testing.T) {
 			for range 2 {
@@ -125,4 +182,17 @@ func TestResolverOverCallsThatDeclinedReuseIsNotReused(t *testing.T) {
 	}
 	require.Equal(t, 4, count("asks"), "the call that declined reuse ran every time it was read")
 	require.Equal(t, 1, count("reads"), "a call that didn't is read once")
+
+	// A resolver that fails over a call that declined reuse, and fails, still
+	// stands for it: the caller that catches its error learns it.
+	for _, field := range []string{"expandsAndFails", "loadsAndFails"} {
+		t.Run(field, func(t *testing.T) {
+			scoped, scopes := dagql.WithCallScopes(ctx)
+			require.Error(t, read(scoped, field))
+			require.True(t, scopes.ReuseDeclined(), "the failed resolver declined reuse")
+		})
+	}
+	scoped, scopes := dagql.WithCallScopes(ctx)
+	require.Error(t, read(scoped, "fails"))
+	require.False(t, scopes.ReuseDeclined(), "a failed call that didn't decline reuse says nothing")
 }
