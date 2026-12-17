@@ -1,5 +1,4 @@
 name = "caller"
-include = []
 
 [entrypoint]
 kind = "dang"

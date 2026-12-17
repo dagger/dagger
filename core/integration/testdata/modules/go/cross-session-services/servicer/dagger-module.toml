@@ -1,5 +1,4 @@
 name = "servicer"
-include = []
 
 [entrypoint]
 kind = "dang"

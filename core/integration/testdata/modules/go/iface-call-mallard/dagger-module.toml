@@ -1,5 +1,4 @@
 name = "mallard"
-include = []
 
 [entrypoint]
 kind = "dang"

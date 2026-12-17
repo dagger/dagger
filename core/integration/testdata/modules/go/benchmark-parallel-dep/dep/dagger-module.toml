@@ -1,5 +1,4 @@
 name = "dep"
-include = []
 
 [entrypoint]
 kind = "dang"

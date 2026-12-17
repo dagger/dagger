@@ -1,5 +1,4 @@
 name = "bar"
-include = []
 
 [entrypoint]
 kind = "dang"

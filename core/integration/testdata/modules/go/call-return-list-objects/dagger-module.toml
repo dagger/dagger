@@ -1,5 +1,4 @@
 name = "minimal"
-include = []
 
 [entrypoint]
 kind = "dang"

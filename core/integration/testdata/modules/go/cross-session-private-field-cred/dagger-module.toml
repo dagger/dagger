@@ -1,5 +1,4 @@
 name = "cred"
-include = []
 
 [entrypoint]
 kind = "dang"

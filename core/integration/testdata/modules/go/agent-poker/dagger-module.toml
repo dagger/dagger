@@ -1,5 +1,4 @@
 name = "poker"
-include = []
 
 [entrypoint]
 kind = "dang"

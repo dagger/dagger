@@ -1,5 +1,4 @@
 name = "fresh"
-include = []
 
 [entrypoint]
 kind = "dang"
