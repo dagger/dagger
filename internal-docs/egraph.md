@@ -758,14 +758,18 @@ collector only decides whether they leave the function a record
   of each answer is taken in the hold of the cache that indexes the record
   (`finishReadRecord`), as no class number may be kept across a hold.
 - What a call reads of the commit outside its inputs (`MarkAmbientRevision`)
-  pins the function. The marks of a call's planning, and of its resolver when
-  the call is not cached, are set on its request. Those of the resolver of a
+  pins the function. The marks of a call's planning are set on its request,
+  and so are those of its resolver when the call is not cached, unless the
+  request has none and a function is collecting: the resolver's are then kept
+  in the call's own `callReads` (`callReads.marks`). Those of the resolver of a
   call keyed to its session are kept on its result (`sharedResult.readMarks`),
   so a later call that the result answers has read the same, and the calls
   made inside that resolver tell it, as marks, that they ran module
   functions. What a resolver read is its call's even when the call fails
-  (`CallRequest.resolverReadMarks`). The resolver of any other cached call
-  sets none: its key must hold what it read.
+  (`callReads.resolver`, which the run sets from `ongoingCall.resolverMarks`,
+  so the call that ran the resolver and every call that joined it have it).
+  The resolver of any other cached call sets none: its key must hold what it
+  read.
 - The workspace lock a call looked something up in (a container's tag, a Git
   ref, a vanity URL) is what a plan checks by a step of its own, and no pin
   (`MarkWorkspaceLockRead`). The commit decides the lock of a Git workspace,

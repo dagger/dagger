@@ -6423,7 +6423,7 @@ func TestCacheLatePersistableJoinCommitsBeforeHandoffRelease(t *testing.T) {
 					ResultCall:     key,
 					ConcurrencyKey: concurrencyKey,
 					IsPersistable:  true,
-				}, true, nil)
+				}, true, nil, &callReads{})
 				assert.ErrorIs(t, err, context.Canceled)
 			} else {
 				for range tc.lateWaiters {
@@ -6431,7 +6431,7 @@ func TestCacheLatePersistableJoinCommitsBeforeHandoffRelease(t *testing.T) {
 						ResultCall:     key,
 						ConcurrencyKey: concurrencyKey,
 						IsPersistable:  true,
-					}, true, nil)
+					}, true, nil, &callReads{})
 					assert.NilError(t, err)
 					assert.Equal(t, 42, unwrapValue(res))
 				}
