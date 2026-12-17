@@ -365,7 +365,19 @@ func forwardRemoteDesktopViewer(ctx context.Context, machines MachinesClient, vi
 	}
 	stopStream := context.AfterFunc(stream.Context(), cancel)
 	defer stopStream()
-	return sshforward.Copy(ctx, desktopViewerConn{viewer, cancel}, stream, stream.CloseSend)
+	if err := sshforward.Copy(ctx, desktopViewerConn{viewer, cancel}, stream, stream.CloseSend); err != nil {
+		return err
+	}
+	// An in-band EOF closes only the provider's write side. CloseSend queues
+	// the viewer's final writes. Wait for the RPC to finish before canceling it.
+	_, err = stream.Recv()
+	if errors.Is(err, io.EOF) {
+		return nil
+	}
+	if err == nil {
+		return errors.New("remote desktop sent data after EOF")
+	}
+	return err
 }
 
 type desktopViewerConn struct {
