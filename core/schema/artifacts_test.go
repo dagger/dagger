@@ -358,3 +358,104 @@ func TestWorkspacePolicyModules(t *testing.T) {
 	noSkips := &workspace.Config{Modules: map[string]workspace.ModuleEntry{"project": {LegacyDefaultPath: true}, "plain": {}}}
 	require.Empty(t, workspacePolicyModules(noSkips, []string{"project"}), "no module has a skip to inherit")
 }
+
+func TestMatrixModuleLoad(t *testing.T) {
+	skip := workspace.ModuleSkip{Skip: []string{"generate"}}
+	coreTypes := map[string]bool{"File": true}
+	isCore := func(name string) bool { return coreTypes[name] }
+	cfg := &workspace.Config{
+		Modules: map[string]workspace.ModuleEntry{
+			"alpha":      {},
+			"alpha-team": {},
+			"go":         {Source: "go"}, // a built-in SDK, the install of an SDK
+			"go-tests":   {Source: "./go-tests"},
+			"fi":         {},
+			"sdk":        {Source: "./sdk"},
+		},
+		SDKs: map[string]workspace.SDKEntry{"go": {Module: "go"}, "sdk": {Module: "sdk"}},
+	}
+	load := func(cfg *workspace.Config, include []string, matrices ...string) ([]string, bool) {
+		load, _, none := matrixModuleLoad(cfg, include, matrices, isCore)
+		return load, none
+	}
+
+	t.Run("an install that begins the type", func(t *testing.T) {
+		got, none := load(cfg, nil, "AlphaSample.verify")
+		require.Equal(t, []string{"alpha"}, got)
+		require.False(t, none)
+		got, _ = load(cfg, nil, "AlphaTeamSample.verify")
+		require.Equal(t, []string{"alpha", "alpha-team"}, got, "two installs of one name's prefix both supply it")
+	})
+	t.Run("a built-in SDK install is no module to load", func(t *testing.T) {
+		got, _ := load(cfg, nil, "GoTests.verify")
+		require.Equal(t, []string{"go-tests"}, got)
+	})
+	t.Run("every module loads", func(t *testing.T) {
+		for name, tc := range map[string]struct {
+			include  []string
+			matrices []string
+		}{
+			"a core type that an install prefixes": {nil, []string{"File.verify"}},
+			"no install supplies the matrix":       {nil, []string{"Typo.verify"}},
+			"only a built-in SDK install does":     {nil, []string{"GoThing.verify"}},
+			"a path with the matrix":               {[]string{"docs:source"}, []string{"AlphaSample.verify"}},
+		} {
+			got, none := load(cfg, tc.include, tc.matrices...)
+			require.Nil(t, got, name)
+			require.False(t, none, name)
+		}
+	})
+	t.Run("the workspace SDKs' matrices load nothing", func(t *testing.T) {
+		got, none := load(cfg, nil, "WorkspaceSDK.generate", "WorkspaceSDK.generate.stale")
+		require.Nil(t, got)
+		require.True(t, none)
+		got, none = load(cfg, nil, "WorkspaceSDK.generate.stale", "AlphaSample.verify")
+		require.Equal(t, []string{"alpha"}, got)
+		require.False(t, none)
+	})
+	t.Run("a contextual SDK provider reads the skips of other installs", func(t *testing.T) {
+		contextual := &workspace.Config{
+			Modules: map[string]workspace.ModuleEntry{
+				"sdk": {Source: "./sdk", LegacyDefaultPath: true},
+				"raw": {Source: "./sdk", Generate: skip},
+			},
+			SDKs: map[string]workspace.SDKEntry{"sdk": {Module: "sdk"}},
+		}
+		got, none := load(contextual, nil, "WorkspaceSDK.generate.stale")
+		require.Equal(t, []string{"sdk"}, got, "the provider loads, and the discovery loads the install with the skip")
+		require.False(t, none)
+		require.Equal(t, []string{"raw"}, workspacePolicyModules(contextual, got))
+
+		contextual.Modules["raw"] = workspace.ModuleEntry{Source: "./sdk"}
+		got, none = load(contextual, nil, "WorkspaceSDK.generate.stale")
+		require.Nil(t, got, "no install has a skip to inherit")
+		require.True(t, none)
+	})
+	t.Run("no matrix is the include", func(t *testing.T) {
+		got, _ := load(cfg, []string{"alpha"})
+		require.Equal(t, []string{"alpha"}, got)
+	})
+}
+
+func TestWithPendingProviderMains(t *testing.T) {
+	cfg := &workspace.Config{
+		Modules: map[string]workspace.ModuleEntry{
+			"sdk":     {Source: "./sdk", Main: true},
+			"builtin": {Source: "go", Main: true},
+			"other":   {Source: "./other", Main: true},
+		},
+		SDKs: map[string]workspace.SDKEntry{"alpha": {Module: "sdk"}, "go": {Module: "builtin"}},
+	}
+	mains := map[string]bool{}
+	withPendingProviderMains(cfg, mains)
+	require.Equal(t, map[string]bool{"sdk": true}, mains, "a provider that is main and pending; not a built-in one, nor a module that is no provider")
+
+	mains = map[string]bool{"client": true}
+	withPendingProviderMains(cfg, mains)
+	require.Equal(t, map[string]bool{"client": true}, mains, "another main served first leaves the install no main")
+
+	cfg.Modules["sdk"] = workspace.ModuleEntry{Source: "./sdk"}
+	mains = map[string]bool{}
+	withPendingProviderMains(cfg, mains)
+	require.Empty(t, mains)
+}

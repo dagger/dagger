@@ -25,6 +25,7 @@ func TestMatrixSuppliers(t *testing.T) {
 		matrices []string
 		any      bool
 		none     bool
+		sdk      bool
 		names    []string
 	}{
 		{name: "a type of one module", matrices: []string{"BetaThing.verify"}, names: []string{"beta"}},
@@ -37,13 +38,14 @@ func TestMatrixSuppliers(t *testing.T) {
 		{name: "a core type among others", matrices: []string{"BetaThing.verify", "Directory.verify"}, any: true},
 		{name: "the bare matrix of a core type", matrices: []string{"WorkspaceSDK"}, any: true},
 		{name: "another matrix of a core type", matrices: []string{"WorkspaceSDK.generate.other"}, any: true},
-		{name: "the workspace SDK matrices need no module", matrices: []string{"WorkspaceSDK.generate", "WorkspaceSDK.generate.stale"}, none: true},
-		{name: "the workspace SDK matrices beside a module's", matrices: []string{"WorkspaceSDK.generate.stale", "BetaThing.verify"}, names: []string{"beta"}},
+		{name: "the workspace SDK matrices need no module", matrices: []string{"WorkspaceSDK.generate", "WorkspaceSDK.generate.stale"}, none: true, sdk: true},
+		{name: "the workspace SDK matrices beside a module's", matrices: []string{"WorkspaceSDK.generate.stale", "BetaThing.verify"}, sdk: true, names: []string{"beta"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			suppliers, names := supplying(tc.matrices...)
 			require.Equal(t, tc.any, suppliers.Any())
 			require.Equal(t, tc.none, suppliers.None())
+			require.Equal(t, tc.sdk, suppliers.WorkspaceSDK())
 			if tc.any {
 				// The names are not read when every module can supply.
 				return

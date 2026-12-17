@@ -204,6 +204,7 @@ var workspaceSDKMatrices = []string{"WorkspaceSDK.generate", "WorkspaceSDK.gener
 type MatrixSuppliers struct {
 	roots []string // the flattened first types that need a module
 	any   bool     // a matrix starts with a core type
+	sdk   bool     // a matrix is one of the workspace SDKs'
 }
 
 // NewMatrixSuppliers reads the first types of matrices. coreType reports
@@ -212,6 +213,7 @@ func NewMatrixSuppliers(matrices []string, coreType func(name string) bool) Matr
 	var suppliers MatrixSuppliers
 	for _, matrix := range matrices {
 		if slices.Contains(workspaceSDKMatrices, matrix) {
+			suppliers.sdk = true
 			continue
 		}
 		root, _, _ := strings.Cut(matrix, ".")
@@ -231,6 +233,9 @@ func (s MatrixSuppliers) Any() bool { return s.any }
 // None reports whether no module is needed: the matrices are the workspace
 // SDKs'.
 func (s MatrixSuppliers) None() bool { return !s.any && len(s.roots) == 0 }
+
+// WorkspaceSDK reports whether one of the matrices is the workspace SDKs'.
+func (s MatrixSuppliers) WorkspaceSDK() bool { return s.sdk }
 
 // Can reports whether the module of the given name can supply one of the
 // matrices that start with a module's type. It is false for a module no

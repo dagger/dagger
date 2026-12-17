@@ -929,6 +929,30 @@ func (ArtifactsSuite) TestInclude(ctx context.Context, t *testctx.T) {
 	}
 }
 
+// An include of paths and a matrix selects what each selects of the whole
+// workspace. A path can name an item of the workspace main, here docs/source of
+// provider, whose first segment is another install, docs.
+func (ArtifactsSuite) TestMixedPathAndMatrixInclude(ctx context.Context, t *testctx.T) {
+	c := connect(ctx, t)
+	source := artifactSource(c)
+	config, err := source.File("dagger.toml").Contents(ctx)
+	require.NoError(t, err)
+	ws := source.
+		WithNewFile("dagger.toml", config+"[modules.docs]\nsource = \"./docs\"\n").
+		WithNewFile("docs/dagger-module.toml", "name = \"docs\"\nengineVersion = \"v1.0.0-beta.20\"\n[runtime]\nsource = \"dang\"\n").
+		WithNewFile("docs/main.dang", "type Docs {\n  pub verify: Void @check {\n    null\n  }\n}\n").
+		AsWorkspace()
+	items, err := ws.Artifacts(core.WorkspaceArtifactsOpts{Include: []string{"docs/source", "dag://#Consumer.base"}}).Items(ctx)
+	require.NoError(t, err)
+	got := []string{}
+	for i := range items {
+		uri, err := items[i].URI(ctx)
+		require.NoError(t, err)
+		got = append(got, uri)
+	}
+	require.ElementsMatch(t, []string{"dag://#Provider.docs.source", "dag://#Consumer.base"}, got)
+}
+
 func (ArtifactsSuite) TestWorkspaceBindingAndIDs(ctx context.Context, t *testctx.T) {
 	c := connect(ctx, t)
 	for _, address := range []string{"base", "consumer/base"} {

@@ -13,6 +13,7 @@ import (
 	"github.com/dagger/dagger/core"
 	"github.com/dagger/dagger/core/artifact"
 	"github.com/dagger/dagger/core/dagaddress"
+	coresdk "github.com/dagger/dagger/core/sdk"
 	"github.com/dagger/dagger/core/workspace"
 	"github.com/dagger/dagger/dagql"
 	"github.com/dagger/dagger/dagql/call"
@@ -823,36 +824,15 @@ func (s *workspaceSchema) artifactDiscoveryInputs(ctx context.Context, parent da
 	if err != nil {
 		return nil, err
 	}
-	// The matrices narrow the modules to load to the installs that can supply
-	// them, besides the modules the include patterns name (see
-	// core.MatrixSuppliers). When none can, as for a typo, every module loads.
-	load := include
-	var supplies func(name string) bool
-	if len(matrices) > 0 {
-		suppliers := core.NewMatrixSuppliers(matrices, coreObjectType(ctx))
-		var installs []string
-		for name := range cfg.Modules {
-			if suppliers.Can(name) {
-				installs = append(installs, name)
-			}
+	load, supplies, none := matrixModuleLoad(cfg, include, matrices, coreObjectType(ctx))
+	if none {
+		// The rows of the workspace's SDKs come from the configuration.
+		mains, err := workspaceMainNames(ctx, parent.Self())
+		if err != nil {
+			return nil, err
 		}
-		slices.Sort(installs)
-		switch {
-		case suppliers.None():
-			// The rows of the workspace's SDKs come from the configuration.
-			if len(include) == 0 {
-				mains, err := workspaceMainNames(ctx, parent.Self())
-				if err != nil {
-					return nil, err
-				}
-				return &artifactDiscoveryInputs{cfg: cfg, mains: mains}, nil
-			}
-		case suppliers.Any() || len(installs) == 0:
-			load = nil
-		default:
-			load = append(slices.Clone(include), installs...)
-			supplies = suppliers.Can
-		}
+		withPendingProviderMains(cfg, mains)
+		return &artifactDiscoveryInputs{cfg: cfg, mains: mains}, nil
 	}
 	mods, failures, err := s.workspaceTargetModules(ctx, parent, load, core.ModuleLoadRepairing)
 	if err != nil {
@@ -878,7 +858,103 @@ func (s *workspaceSchema) artifactDiscoveryInputs(ctx context.Context, parent da
 	if err != nil {
 		return nil, err
 	}
+	withPendingProviderMains(cfg, mains)
 	return &artifactDiscoveryInputs{cfg: cfg, mods: mods, failures: failures, mains: mains}, nil
+}
+
+// matrixModuleLoad is what a discovery loads for matrices, with the include
+// patterns it has: the patterns for the loader, nil to load every module, and
+// the test of the served modules that it keeps besides (the client's own, which
+// the loader serves whatever it loads). none is set when no module is needed.
+//
+// A matrix that starts with type T has suppliers only among the installs that
+// core.MatrixSuppliers finds. A built-in SDK provider is no install the loader
+// has (it is no module), so it is not one of them: naming it would make the
+// loader load every module.
+//
+// Every module loads when:
+//   - the include has paths too. A path can name an item of a workspace main
+//     whose first segment is another install, and the loader leaves the main
+//     out when it names that install;
+//   - a matrix starts with a core type, or no install can supply a matrix.
+//
+// The matrices of the workspace's SDKs need no module, unless an SDK provider is
+// contextual (legacy-default-path) and another install has a generate.skip: the
+// provider inherits it from that install (workspacePolicyModules), which needs
+// both modules.
+func matrixModuleLoad(cfg *workspace.Config, include, matrices []string, coreType func(name string) bool) (load []string, supplies func(name string) bool, none bool) {
+	if len(matrices) == 0 {
+		return include, nil, false
+	}
+	if len(include) > 0 {
+		return nil, nil, false
+	}
+	suppliers := core.NewMatrixSuppliers(matrices, coreType)
+	if suppliers.Any() {
+		return nil, nil, false
+	}
+	providers := sdkProviderInstalls(cfg)
+	var installs []string
+	for name := range cfg.Modules {
+		if suppliers.Can(name) && !slices.Contains(providers.builtin, name) {
+			installs = append(installs, name)
+		}
+	}
+	if len(installs) == 0 && !suppliers.None() {
+		return nil, nil, false
+	}
+	load = installs
+	if suppliers.WorkspaceSDK() && len(workspacePolicyModules(cfg, providers.loadable)) > 0 {
+		load = append(load, providers.loadable...)
+	}
+	slices.Sort(load)
+	load = slices.Compact(load)
+	if len(load) == 0 {
+		return nil, nil, true
+	}
+	return load, suppliers.Can, false
+}
+
+// sdkProviderSet is the installs that provide the workspace's SDKs.
+type sdkProviderSet struct {
+	// loadable are the providers that are modules the loader loads.
+	loadable []string
+	// builtin are the installs of a built-in SDK, whose source is a runtime
+	// name and not a module (workspaceConfigPendingModules).
+	builtin []string
+}
+
+func sdkProviderInstalls(cfg *workspace.Config) sdkProviderSet {
+	var providers sdkProviderSet
+	for _, sdk := range cfg.SDKs {
+		entry, ok := cfg.Modules[sdk.Module]
+		switch {
+		case !ok:
+		case coresdk.IsBuiltinSDKName(entry.Source):
+			providers.builtin = append(providers.builtin, sdk.Module)
+		default:
+			providers.loadable = append(providers.loadable, sdk.Module)
+		}
+	}
+	slices.Sort(providers.loadable)
+	slices.Sort(providers.builtin)
+	return providers
+}
+
+// withPendingProviderMains records, as main, an SDK provider that is a main
+// install and is not served: the discovery's SDK rows take their path from it
+// (reparentWorkspaceTreeRoot), and the path of a provider that is main is
+// without the module's name, as it is when the provider is served. Another
+// main served first, such as a client's, leaves the install no main.
+func withPendingProviderMains(cfg *workspace.Config, mains map[string]bool) {
+	if slices.Contains(slices.Collect(maps.Values(mains)), true) {
+		return
+	}
+	for _, name := range sdkProviderInstalls(cfg).loadable {
+		if cfg.Modules[name].Main {
+			mains[name] = true
+		}
+	}
 }
 
 // workspacePolicyModules names the modules, besides the included ones, whose

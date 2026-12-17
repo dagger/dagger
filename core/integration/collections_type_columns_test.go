@@ -983,17 +983,25 @@ func (*Gamma) Verify() error { panic("check must stay deferred") }
 		uris := matrixURIs(t, result)
 		require.ElementsMatch(t, want, uris["matrix"])
 		require.ElementsMatch(t, want, uris["scoped"], "the rows are the install's own")
-
-		// A second session lists the same rows, from the same loads.
-		result, progress = matrixDiscovery(ctx, t, base, query)
-		require.Equal(t, []string{"alpha"}, loadedModules(progress, all...), progress)
-		require.ElementsMatch(t, want, matrixURIs(t, result)["matrix"])
 	})
-	t.Run("a matrix and the path of another module", func(ctx context.Context, t *testctx.T) {
+	t.Run("the command line", func(ctx context.Context, t *testctx.T) {
+		// dagger check includes the matrix of its address, and filters the
+		// rows of the address after.
+		ran := base.WithExec([]string{"dagger", "--progress=plain", "-vvv", "check", "-l", "--all", "-f=link", "dag://#AlphaSample.verify"})
+		out, err := ran.Stdout(ctx)
+		require.NoError(t, err)
+		progress, err := ran.Stderr(ctx)
+		require.NoError(t, err)
+		require.Equal(t, []string{"alpha"}, loadedModules(progress, all...), progress)
+		require.ElementsMatch(t, want, strings.Fields(out))
+	})
+	t.Run("a matrix and a path load every module", func(ctx context.Context, t *testctx.T) {
+		// A path can name an item of a workspace main, whose module the loader
+		// leaves out when the path's first segment is another install.
 		_, progress := matrixDiscovery(ctx, t, base, `{ currentWorkspace {
   artifacts(include: ["gamma", "dag://#AlphaSample.verify"]) { items { path } }
 } }`)
-		require.Equal(t, []string{"alpha", "gamma"}, loadedModules(progress, all...), progress)
+		require.Equal(t, all, loadedModules(progress, all...), progress)
 	})
 	t.Run("a matrix that no install supplies loads every module", func(ctx context.Context, t *testctx.T) {
 		result, progress := matrixDiscovery(ctx, t, base, `{ currentWorkspace {
@@ -1052,6 +1060,37 @@ func (*Fi) Verify() error { panic("check must stay deferred") }
 	uris := matrixURIs(t, result)
 	require.Len(t, uris["matrix"], 4)
 	require.ElementsMatch(t, uris["whole"], uris["matrix"])
+}
+
+// A built-in SDK is installed as a module of the workspace whose source is a
+// runtime name, and it provides an SDK. It is no module to load, and it has no
+// types: a matrix of GoTests names go-tests as a candidate, and not the install
+// named go, which would make the loader load every module.
+func (CollectionsSuite) TestMatrixIncludeIgnoresABuiltinSDKInstall(ctx context.Context, t *testctx.T) {
+	c := connect(ctx, t)
+	const goTests = `package main
+
+type GoTests struct{}
+// +check
+func (*GoTests) Verify() error { panic("check must stay deferred") }
+`
+	base := matrixWorkspace(t, c, `
+[modules.go]
+source = "go"
+
+[sdks.go]
+module = "go"
+
+[sdks.go.scopes."go-tests"]
+is-module = true
+`,
+		matrixModule{"go-tests", goTests},
+		matrixModule{"broken", "package main\ntype Broken struct{}\nthis is invalid Go\n"})
+	result, progress := matrixDiscovery(ctx, t, base, `{ currentWorkspace {
+  matrix: artifacts(include: ["dag://#GoTests.verify"]) { items { uri } }
+} }`)
+	require.Equal(t, []string{"go-tests"}, loadedModules(progress, "go-tests", "broken"), progress)
+	require.Equal(t, []string{"dag://#GoTests.verify"}, matrixURIs(t, result)["matrix"])
 }
 
 // A module the client serves beside the workspace's installs (dagger -m) is no
