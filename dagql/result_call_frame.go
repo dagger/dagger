@@ -2,6 +2,8 @@ package dagql
 
 import (
 	"context"
+	"encoding/base64"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -21,6 +23,14 @@ type ResultCallKind string
 const (
 	ResultCallKindField     ResultCallKind = "field"
 	ResultCallKindSynthetic ResultCallKind = "synthetic"
+	// ResultCallKindRecipe is a call known only by its recipe digest
+	// (ResultCall.Recipe) and type: what a frame names as an input once
+	// its result no longer depends on that input (Cache.DetachReceiver).
+	// It has that identity wherever a digest of the input is asked for,
+	// and names no result. The call itself, its field, arguments and own
+	// inputs, is not known: a recipe ID cannot be rebuilt through it
+	// (ErrDetachedInput), and it has no payload of its own.
+	ResultCallKindRecipe ResultCallKind = "recipe"
 )
 
 // A frame built from a client's request holds its field and argument names, and
@@ -39,6 +49,11 @@ const (
 // frames. The sharing may end at a collection: the copy is never a slice of
 // anything larger, and that is all the caller may rely on.
 func internedString(s string) string { return handleString(internString(s)) }
+
+// ErrDetachedInput reports that a call's recipe cannot be rebuilt in full
+// because it runs through an input known only by its recipe digest
+// (ResultCallKindRecipe).
+var ErrDetachedInput = errors.New("input is known only by its recipe digest")
 
 type ResultCallType struct {
 	NamedType string          `json:"namedType,omitempty"`
@@ -164,6 +179,14 @@ type ResultCallArg struct {
 	Name        string             `json:"name,omitempty"`
 	IsSensitive bool               `json:"isSensitive,omitempty"`
 	Value       *ResultCallLiteral `json:"value,omitempty"`
+
+	// lazyRef says the argument is one its field takes by lazy reference
+	// (InputSpec.LazyRef): the call does not need the value it names to be
+	// what it is. A result the argument names is then a dependency the
+	// call's result only holds (sharedResult.heldDeps). It is known where
+	// the call is made, and not saved: a saved entry names its held
+	// dependencies itself (PersistedResultEnvelope.HeldDeps).
+	lazyRef bool
 }
 
 func (arg *ResultCallArg) cloneWith(memo *resultCallCloneMemo) *ResultCallArg {
@@ -174,6 +197,7 @@ func (arg *ResultCallArg) cloneWith(memo *resultCallCloneMemo) *ResultCallArg {
 		Name:        memo.name(arg.Name),
 		IsSensitive: arg.IsSensitive,
 		Value:       arg.Value.cloneWith(memo),
+		lazyRef:     arg.lazyRef,
 	}
 	memo.bytes += cp.nodeBytes()
 	return cp
@@ -211,6 +235,18 @@ type ResultCallLiteral struct {
 	ResultRef    *ResultCallRef       `json:"resultRef,omitempty"`
 	ListItems    []*ResultCallLiteral `json:"listItems,omitempty"`
 	ObjectFields []*ResultCallArg     `json:"objectFields,omitempty"`
+
+	// CallID is, in a frame as an engine's save writes it
+	// (ResultCall.savedForm), a call the literal names inline, as its
+	// encoded recipe ID (call.ID.Encode), in place of ResultRef.Call. The
+	// ID holds each of the call's frames once, where the JSON of the call
+	// writes one for every path to it. ResultRef is then unset: an engine
+	// that does not read the ID does not read the store
+	// (cachePersistenceSchemaVersion). Nothing else holds one: the frame a
+	// start reads back names the call by ResultRef again
+	// (ResultCall.loadCallIDs). A pointer, so that it fits in what a
+	// literal took without it.
+	CallID *string `json:"callID,omitempty"`
 }
 
 func (lit *ResultCallLiteral) cloneWith(memo *resultCallCloneMemo) *ResultCallLiteral {
@@ -228,6 +264,7 @@ func (lit *ResultCallLiteral) cloneWith(memo *resultCallCloneMemo) *ResultCallLi
 		DigestedStringValue:  memo.text(lit.DigestedStringValue),
 		DigestedStringDigest: lit.DigestedStringDigest,
 		ResultRef:            lit.ResultRef.cloneWith(memo),
+		CallID:               lit.CallID,
 	}
 	if len(lit.ListItems) > 0 {
 		cp.ListItems = make([]*ResultCallLiteral, 0, len(lit.ListItems))
@@ -302,6 +339,10 @@ type ResultCall struct {
 	// recipe leaves it unused; a fork, which derives a new frame, drops it.
 	// It enters no digest.
 	ContentPreferred *ResultCallContentPreferred `json:"contentPreferred,omitempty"`
+
+	// Recipe is the recipe digest of a call known only by it
+	// (ResultCallKindRecipe), and unset otherwise.
+	Recipe digest.Digest `json:"recipe,omitempty"`
 
 	// recipeDigest is memoized once the frame has reached its finalized
 	// semantic shape. Do not mutate the frame after calling RecipeDigest.
@@ -442,6 +483,7 @@ func (frame *ResultCall) cloneWith(memo *resultCallCloneMemo) *ResultCall {
 		FollowsFromInputs: frame.FollowsFromInputs,
 		// Immutable once set, so the clone shares it.
 		ContentPreferred: frame.carriedContentPreferred(),
+		Recipe:           frame.Recipe,
 	}
 	// Register before recursing so a shared (or, defensively, cyclic) sub-DAG
 	// resolves to this same clone instead of being re-expanded into a tree.
@@ -671,6 +713,9 @@ func (frame *ResultCall) callPB(c *Cache) (*callpbv1.Call, error) {
 	if frame == nil {
 		return nil, fmt.Errorf("nil result call")
 	}
+	if frame.Kind == ResultCallKindRecipe {
+		return nil, fmt.Errorf("call %s: %w", frame.Recipe, ErrDetachedInput)
+	}
 	field, err := resultCallIdentityField(frame)
 	if err != nil {
 		return nil, err
@@ -748,7 +793,10 @@ func (frame *ResultCall) callPB(c *Cache) (*callpbv1.Call, error) {
 // asked about every digest but the root's; a skipped digest is left out, and
 // so is whatever part of the DAG is reachable only through it. Skipped
 // subtrees are never visited, so a walk that skips what an earlier walk
-// covered costs only the frames that are new.
+// covered costs only the frames that are new. An input known only by its
+// recipe digest (ResultCallKindRecipe) has no call to return, and the walk
+// ends there: the calls below it were returned by the walks made while the
+// result still depended on them.
 //
 // Each call is encoded by callPB, so one shape differs from ToProto: a
 // sensitive field inside an object literal is redacted here, where the
@@ -790,6 +838,9 @@ type recipeCallsWalk struct {
 func (walk *recipeCallsWalk) visit(frame *ResultCall) error {
 	if frame == nil {
 		return fmt.Errorf("rebuild recipe calls: nil frame")
+	}
+	if frame.Kind == ResultCallKindRecipe {
+		return nil
 	}
 	dgst, err := frame.deriveRecipeDigest(walk.c)
 	if err != nil {
@@ -1095,6 +1146,13 @@ func (frame *ResultCall) derivedRecipeDigest() (digest.Digest, bool, error) {
 
 // Share the byte encoding so content-free graphs have exactly recipe identity.
 func (frame *ResultCall) digestWithInputs(refDigest func(*ResultCallRef) (digest.Digest, error)) (digest.Digest, error) {
+	if frame.Kind == ResultCallKindRecipe {
+		// The one digest known of it stands for every digest of it.
+		if frame.Recipe == "" {
+			return "", fmt.Errorf("recipe result call frame missing recipe digest")
+		}
+		return frame.Recipe, nil
+	}
 	field, err := resultCallIdentityField(frame)
 	if err != nil {
 		return "", err
@@ -1194,6 +1252,12 @@ func (frame *ResultCall) contentPreferredDigestWithVisiting(c *Cache, visiting m
 		if carried := frame.ContentPreferred; carried != nil && recipeErr == nil && carried.Recipe == recipe {
 			frame.contentPreferredDigest = carried.Digest
 			frame.contentPreferredComputed.Store(carried)
+			return
+		}
+		if frame.Kind == ResultCallKindRecipe {
+			// It carries the value computed for the call it stands for
+			// when that was known; its recipe digest otherwise.
+			frame.contentPreferredDigest, frame.contentPreferredDigestErr = recipe, recipeErr
 			return
 		}
 
@@ -1481,6 +1545,117 @@ func (ref *ResultCallRef) Validate() error {
 	default:
 		return nil
 	}
+}
+
+// inlineCallBytes estimates how many bytes of frame's JSON are the calls it
+// names inline (ResultCallRef.Call), and returns more than limit once they
+// are more than limit.
+//
+// A frame names by its call an input that has no result: an argument its
+// field takes by lazy reference, given as a recipe, is carried through as it
+// is and never evaluated (recipeLoadState.loadedResultCallFromRecipeID). The
+// call's frames are shared wherever its recipe shares them (recipeCallMemo),
+// and every walk of them visits each once. Their JSON has no way to say that
+// a call was already written: it writes a call once for every path to it,
+// which is as many times as the recipe's shape allows, not as many as it has
+// calls. So the estimate counts a call for every path too, by visiting each
+// once and adding what it counted for it wherever it is named again.
+//
+// It only reads the frame, and nothing of the cache.
+func (frame *ResultCall) inlineCallBytes(limit int64) int64 {
+	if frame == nil {
+		return 0
+	}
+	count := inlineCallCounter{limit: limit}
+	return count.inputs(frame)
+}
+
+// ownWrittenBytes estimates the length of frame's JSON without the calls it
+// names inline: its names and literal values, and some bytes for each field
+// the encoding names.
+func (frame *ResultCall) ownWrittenBytes() int64 {
+	const perField = 16
+	n := 4*perField + len(frame.Kind) + len(frame.Field) + len(frame.SyntheticOp) + len(frame.View) + len(frame.Recipe)
+	for typ := frame.Type; typ != nil; typ = typ.Elem {
+		n += perField + len(typ.NamedType)
+	}
+	for _, effect := range frame.EffectIDs {
+		n += perField + len(effect)
+	}
+	for _, extra := range frame.ExtraDigests {
+		n += 2*perField + len(extra.Digest) + len(extra.Label)
+	}
+	if mod := frame.Module; mod != nil {
+		n += 4*perField + len(mod.Name) + len(mod.Ref) + len(mod.Pin)
+	}
+	var literal func(lit *ResultCallLiteral)
+	args := func(args []*ResultCallArg) {
+		for _, arg := range args {
+			if arg != nil {
+				n += 2*perField + len(arg.Name)
+				literal(arg.Value)
+			}
+		}
+	}
+	literal = func(lit *ResultCallLiteral) {
+		if lit == nil {
+			return
+		}
+		n += 2*perField + len(lit.Kind) + len(lit.StringValue) + len(lit.EnumValue) +
+			len(lit.DigestedStringValue) + len(lit.DigestedStringDigest) +
+			base64.StdEncoding.EncodedLen(len(lit.BytesValue))
+		for _, item := range lit.ListItems {
+			literal(item)
+		}
+		args(lit.ObjectFields)
+	}
+	args(frame.Args)
+	args(frame.ImplicitInputs)
+	return int64(n)
+}
+
+// inlineCalls calls visit with each call frame itself names inline: its
+// receiver's and its module's, and, with the literal naming it, each one in
+// its arguments and implicit inputs. It stops, and returns false, once visit
+// does.
+func (frame *ResultCall) inlineCalls(visit func(call *ResultCall, arg *ResultCallLiteral) bool) bool {
+	if ref := frame.Receiver; ref != nil && ref.Call != nil && !visit(ref.Call, nil) {
+		return false
+	}
+	if mod := frame.Module; mod != nil && mod.ResultRef != nil && mod.ResultRef.Call != nil && !visit(mod.ResultRef.Call, nil) {
+		return false
+	}
+	for _, arg := range frame.Args {
+		if arg != nil && !arg.Value.inlineCalls(visit) {
+			return false
+		}
+	}
+	for _, input := range frame.ImplicitInputs {
+		if input != nil && !input.Value.inlineCalls(visit) {
+			return false
+		}
+	}
+	return true
+}
+
+func (lit *ResultCallLiteral) inlineCalls(visit func(call *ResultCall, arg *ResultCallLiteral) bool) bool {
+	if lit == nil {
+		return true
+	}
+	if ref := lit.ResultRef; ref != nil && ref.Call != nil && !visit(ref.Call, lit) {
+		return false
+	}
+	for _, item := range lit.ListItems {
+		if !item.inlineCalls(visit) {
+			return false
+		}
+	}
+	for _, field := range lit.ObjectFields {
+		if field != nil && !field.Value.inlineCalls(visit) {
+			return false
+		}
+	}
+	return true
 }
 
 func resultCallIdentityField(frame *ResultCall) (string, error) {
@@ -1923,6 +2098,9 @@ func (frame *ResultCall) recipeIDWithVisiting(ctx context.Context, c *Cache, vis
 		if cached, ok := memo.byFrame[frame]; ok {
 			return cached, nil
 		}
+	}
+	if frame.Kind == ResultCallKindRecipe {
+		return nil, fmt.Errorf("rebuild recipe ID of %s: %w", frame.Recipe, ErrDetachedInput)
 	}
 	field := frame.Field
 	if frame.Kind == ResultCallKindSynthetic {

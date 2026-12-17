@@ -19,6 +19,7 @@ import (
 	sdklog "go.opentelemetry.io/otel/sdk/log"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
+	"go.opentelemetry.io/otel/trace"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/dagger/dagger/dagql"
@@ -285,6 +286,61 @@ func TestAroundFuncLogsOnlyPayloadsMissingFromSpans(t *testing.T) {
 	require.Equal(t, 4, recorder.emissionCount())
 	require.Nil(t, recorder.get(nextDigest.String()))
 	requireSpanCarriesCall(t, spans.Started(), nextDigest.String(), "withResponse")
+}
+
+// A recipe whose load found its result in the cache makes no call, and the
+// cache's frame of that result may no longer reach the calls beneath (a
+// conversation detached from its history). The loader hands telemetry the
+// recipe it was given: every call of it is logged for the loader's route,
+// the root included, no span is started, and nothing of the cache is read
+// (the test's cache is nil). A client that has them already costs nothing.
+func TestAroundFuncLogsALoadedRecipeWithoutASpan(t *testing.T) {
+	agent, withSkills, dir := skillsChain()
+	recorder, ctx := payloadRecorderCtx(t)
+	spans := tracetest.NewSpanRecorder()
+	tp := sdktrace.NewTracerProvider(sdktrace.WithSampler(sdktrace.AlwaysSample()), sdktrace.WithSpanProcessor(spans))
+	ctx, root := tp.Tracer("call-span-test").Start(ctx, "root")
+	t.Cleanup(func() {
+		root.End()
+		require.NoError(t, tp.Shutdown(context.Background()))
+	})
+	payloads := &testSeenKeys{}
+	ctx = ContextWithQuery(ctx, &Query{Server: &payloadRoutingTestServer{
+		mockServer:   &mockServer{},
+		payloadStore: payloads,
+		spanStore:    &testSpanSeenKeys{},
+	}})
+	started := len(spans.Started())
+
+	var callErr error
+	for range 2 {
+		loadCtx, done := AroundFunc(ctx, &dagql.CallRequest{ResultCall: agent, Loaded: true})
+		done(nil, true, &callErr)
+		require.Equal(t, trace.SpanContextFromContext(ctx).SpanID(), trace.SpanContextFromContext(loadCtx).SpanID())
+	}
+	require.Len(t, spans.Started(), started, "a load that found its result shows nothing")
+	require.Equal(t, 5, recorder.emissionCount(), "every call of the loaded recipe is logged, once")
+	for _, frame := range []*dagql.ResultCall{agent, withSkills, dir} {
+		dgst, err := frame.RecipeDigest(ctx)
+		require.NoError(t, err)
+		require.NotNil(t, recorder.get(dgst.String()), "the %s call is delivered", frame.Field)
+	}
+
+	// A call made on the loaded result afterwards finds its closure there.
+	_, done := AroundFunc(ctx, &dagql.CallRequest{ResultCall: testResultCall("withResponse", &Void{}, agent)})
+	done(nil, false, &callErr)
+	require.Equal(t, 5, recorder.emissionCount())
+
+	// An untraced load has nowhere to deliver to, and claims nothing.
+	untraced := &testSeenKeys{}
+	untracedCtx := ContextWithQuery(dagql.ContextWithCache(context.Background(), nil), &Query{Server: &payloadRoutingTestServer{
+		mockServer:   &mockServer{},
+		payloadStore: untraced,
+	}})
+	AroundFunc(untracedCtx, &dagql.CallRequest{ResultCall: agent, Loaded: true})
+	rootDigest, err := agent.RecipeDigest(ctx)
+	require.NoError(t, err)
+	require.True(t, untraced.ClaimCallPayload(rootDigest.String()))
 }
 
 // A span that does not record is exported nowhere, so its root must fall back

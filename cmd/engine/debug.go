@@ -96,34 +96,7 @@ func setupDebugHandlers(addr string, eng *server.Server) error {
 		debug.FreeOSMemory()
 		logrus.Debugf("triggered GC from debug endpoint")
 	}))
-	m.Handle("/debug/dagql/egraph", http.HandlerFunc(func(rw http.ResponseWriter, req *http.Request) {
-		if eng == nil {
-			http.Error(rw, "engine server not available", http.StatusServiceUnavailable)
-			return
-		}
-		snapshot := eng.DagqlDebugSnapshot()
-		if snapshot == nil {
-			http.Error(rw, "dagql cache not available", http.StatusServiceUnavailable)
-			return
-		}
-		rw.Header().Set("Content-Type", "application/json")
-		enc := json.NewEncoder(rw)
-		enc.SetIndent("", "  ")
-		if err := enc.Encode(snapshot); err != nil {
-			http.Error(rw, err.Error(), http.StatusInternalServerError)
-			return
-		}
-	}))
-	m.Handle("/debug/dagql/cache", http.HandlerFunc(func(rw http.ResponseWriter, req *http.Request) {
-		if eng == nil {
-			http.Error(rw, "engine server not available", http.StatusServiceUnavailable)
-			return
-		}
-		rw.Header().Set("Content-Type", "application/json")
-		if err := eng.WriteDagqlCacheDebugSnapshot(rw); err != nil {
-			logrus.WithError(err).Warn("failed streaming dagql cache debug snapshot")
-		}
-	}))
+	setupDagqlDebugHandlers(m, eng)
 	m.Handle("/debug/client-lifecycle", http.HandlerFunc(func(rw http.ResponseWriter, req *http.Request) {
 		if eng == nil {
 			http.Error(rw, "engine server not available", http.StatusServiceUnavailable)
@@ -253,6 +226,93 @@ func setupDebugHandlers(addr string, eng *server.Server) error {
 	logrus.Debugf("debug handlers listening at %s", addr)
 	go http.Serve(l, m)
 	return nil
+}
+
+func setupDagqlDebugHandlers(m *http.ServeMux, eng *server.Server) {
+	m.Handle("/debug/dagql/egraph", http.HandlerFunc(func(rw http.ResponseWriter, req *http.Request) {
+		if eng == nil {
+			http.Error(rw, "engine server not available", http.StatusServiceUnavailable)
+			return
+		}
+		snapshot := eng.DagqlDebugSnapshot()
+		if snapshot == nil {
+			http.Error(rw, "dagql cache not available", http.StatusServiceUnavailable)
+			return
+		}
+		rw.Header().Set("Content-Type", "application/json")
+		enc := json.NewEncoder(rw)
+		enc.SetIndent("", "  ")
+		if err := enc.Encode(snapshot); err != nil {
+			http.Error(rw, err.Error(), http.StatusInternalServerError)
+			return
+		}
+	}))
+	m.Handle("/debug/dagql/cache", http.HandlerFunc(func(rw http.ResponseWriter, req *http.Request) {
+		if eng == nil {
+			http.Error(rw, "engine server not available", http.StatusServiceUnavailable)
+			return
+		}
+		rw.Header().Set("Content-Type", "application/json")
+		if err := eng.WriteDagqlCacheDebugSnapshot(rw); err != nil {
+			logrus.WithError(err).Warn("failed streaming dagql cache debug snapshot")
+		}
+	}))
+	// What each live session holds in the dagql cache, as counts, and the
+	// frames its entries hold for the calls their frames name inline
+	// (inline_calls), counted as it is read; what the cache freed since the
+	// engine started, by cause (freed); its metadata estimate and prunes,
+	// and its retained store's saves. With
+	// ?scoped_release=off (or on), it first turns off (or on) the release of
+	// a function call client's results when the client is reclaimed, for the
+	// clients started from then on: for measuring one engine both ways.
+	m.Handle("/debug/dagql/ownership", http.HandlerFunc(func(rw http.ResponseWriter, req *http.Request) {
+		if eng == nil {
+			http.Error(rw, "engine server not available", http.StatusServiceUnavailable)
+			return
+		}
+		switch req.URL.Query().Get("scoped_release") {
+		case "":
+		case "on":
+			server.SetScopedResultRelease(true)
+		case "off":
+			server.SetScopedResultRelease(false)
+		default:
+			http.Error(rw, "scoped_release must be on or off", http.StatusBadRequest)
+			return
+		}
+		// Likewise ?conversation_detach, for the agent conversations
+		// committed from then on.
+		switch req.URL.Query().Get("conversation_detach") {
+		case "":
+		case "on":
+			server.SetConversationDetach(true)
+		case "off":
+			server.SetConversationDetach(false)
+		default:
+			http.Error(rw, "conversation_detach must be on or off", http.StatusBadRequest)
+			return
+		}
+		// ?claim_sites=on counts, from then on, where sessions claim results
+		// under their own scope, which they hold until they end; the
+		// snapshot reports the counts (session_claim_sites) until
+		// ?claim_sites=off clears them. Off by default.
+		switch req.URL.Query().Get("claim_sites") {
+		case "":
+		case "on":
+			eng.SetDagqlClaimSites(true)
+		case "off":
+			eng.SetDagqlClaimSites(false)
+		default:
+			http.Error(rw, "claim_sites must be on or off", http.StatusBadRequest)
+			return
+		}
+		rw.Header().Set("Content-Type", "application/json")
+		enc := json.NewEncoder(rw)
+		enc.SetIndent("", "  ")
+		if err := enc.Encode(eng.DagqlOwnershipDebugSnapshot()); err != nil {
+			http.Error(rw, err.Error(), http.StatusInternalServerError)
+		}
+	}))
 }
 
 // wcprofWatchHandler serves /debug/wcprof/watch, the session watch's switch.

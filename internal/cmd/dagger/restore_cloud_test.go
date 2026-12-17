@@ -56,17 +56,23 @@ func cloudControlFixture(t *testing.T) (agentcontrol.Agent, agentcontrol.Agent, 
 	_, chief, worker, edge := canonicalArchive()
 	root := call.New().Append(&ast.Type{NamedType: "LLM", NonNull: true}, "llm")
 	child := root.Append(&ast.Type{NamedType: "LLM", NonNull: true}, "withPrompt", call.WithArgs(call.NewArgument("prompt", call.NewLiteralString("worker"), false)))
-	chief.Digest, worker.Digest = root.Digest().String(), child.Digest().String()
-	pb, err := child.ToProto()
-	require.NoError(t, err)
+	// The chief's conversation holds its worker, as a chief's staff tool
+	// object does: that is what makes the worker one a restore keeps.
+	workerRef := call.New().Append(&ast.Type{NamedType: "Agent", NonNull: true}, "agent", call.WithArgs(call.NewArgument("handle", call.NewLiteralString(worker.Handle), false)))
+	chiefConv := root.Append(&ast.Type{NamedType: "LLM", NonNull: true}, "withTools", call.WithArgs(call.NewArgument("object", call.NewLiteralID(workerRef), false)))
+	chief.Digest, worker.Digest = chiefConv.Digest().String(), child.Digest().String()
 	var records []log.Record
-	for _, frame := range pb.GetRecipe().CallsByDigest {
-		data, err := proto.Marshal(frame)
+	for _, id := range []*call.ID{child, chiefConv} {
+		pb, err := id.ToProto()
 		require.NoError(t, err)
-		var rec log.Record
-		rec.SetBody(attribute.ByteSliceValue(data))
-		rec.AddAttributes(attribute.String(telemetry.ContentTypeAttr, telemetryattrs.CallPayloadContentType), attribute.String(telemetryattrs.CallPayloadDigestAttr, frame.Digest))
-		records = append(records, rec)
+		for _, frame := range pb.GetRecipe().CallsByDigest {
+			data, err := proto.Marshal(frame)
+			require.NoError(t, err)
+			var rec log.Record
+			rec.SetBody(attribute.ByteSliceValue(data))
+			rec.AddAttributes(attribute.String(telemetry.ContentTypeAttr, telemetryattrs.CallPayloadContentType), attribute.String(telemetryattrs.CallPayloadDigestAttr, frame.Digest))
+			records = append(records, rec)
+		}
 	}
 	return chief, worker, edge, records
 }

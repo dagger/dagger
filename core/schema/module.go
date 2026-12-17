@@ -3488,7 +3488,10 @@ func (s *moduleSchema) moduleImplementationScoped(
 		// can carry edits or mounts on top of the commit; the workspace's
 		// content identity covers them. Any overlay counts as an edit, even one
 		// that changes nothing; a workspace without one keeps the commit's key.
-		if ws := src.Workspace.Self(); ws != nil {
+		// A call-anchored module is loaded once for every version of its
+		// workspace, so each of its calls holds the identity of the
+		// workspace it acts in instead (ModuleFunction.callWorkspaceDigest).
+		if ws := src.Workspace.Self(); ws != nil && !src.SharedByWorkspaceVersions() {
 			_, edited := ws.OverlayChanges()
 			if _, mounted := ws.MountsDir(); edited || mounted {
 				identity, ok, err := ws.ContentIdentity(ctx)

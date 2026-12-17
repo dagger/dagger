@@ -170,6 +170,11 @@ type InstalledWorkspaceModules struct {
 	// session serves that its pending edits uninstall or break: those its
 	// dagger.toml no longer installs, and those that failed to load.
 	Removed []string
+
+	// heldBy is the owner scope under which the session holds Loaded for
+	// as long as its memo keeps these modules (installedWorkspaceModules);
+	// empty when nothing holds them on the memo's account.
+	heldBy string
 }
 
 // workspaceModulesLoader loads the modules installed in a workspace; see

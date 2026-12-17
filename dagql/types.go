@@ -274,6 +274,17 @@ type DependencyResult struct {
 	// before the parent's lazy callback, but failures in the dep do not
 	// short-circuit attribution onto the parent's install span.
 	Owned bool
+	// Held is true when the parent only keeps the dep alive: it owns the
+	// dep, which lives and is saved with it, but being served the parent
+	// does not require the session resources the dep requires. It is for a
+	// value that carries a reference it does not need in order to be what it
+	// is, as a conversation carries the objects bound to it as tools:
+	// whatever then uses the dep through the parent must check that its own
+	// session may (Cache.SessionMayUse), and load the dep by its recipe when
+	// it may not. A lazy-reference argument's result is held the same way.
+	// An ordinary edge to the same dep, from this value or its call, makes
+	// it an ordinary dependency.
+	Held bool
 }
 
 // HasDependencyResultsKinds is the kind-aware variant of HasDependencyResults.

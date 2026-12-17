@@ -60,9 +60,10 @@ func (s *workspaceSchema) workspacePrimaryModules(
 // through artifact agent functions. This resolves the affected entries from
 // workspaceOverlayRootfs, which is host + the overlay's changeset, so the
 // self-repair loop (edit module -> reload -> new behavior) closes fully
-// in-session. The resulting module identity is keyed on the overlay directory's
-// ID, so a further edit yields a further reload and an unchanged overlay is a
-// cache hit.
+// in-session. A live workspace's module is keyed on the overlay it was read
+// through, so a further edit yields a further reload and an unchanged overlay
+// is a cache hit. A value workspace's module is keyed on what its load read
+// (core.ModuleSource.CallAnchored): an edit outside it is a cache hit too.
 //
 // Only entries the overlay actually touches are re-resolved; everything else
 // keeps using the served module, so a clean workspace (or one whose edits are
@@ -247,11 +248,32 @@ func (s *workspaceSchema) workspaceOverlayContextSource(
 	srv *dagql.Server,
 	parent dagql.ObjectResult[*core.Workspace],
 ) (none dagql.Optional[core.ModuleSourceID], _ error) {
+	var src dagql.ObjectResult[*core.ModuleSource]
+	if _, ok := parent.Self().BaseSource().(*core.WorkspaceSourceGitRef); ok && parent.Self().IsValueWorkspace() {
+		// A Git workspace's root is read through the workspace, as the
+		// session reads its own (gitWorkspaceModuleSource), and by the
+		// workspace each call acts in: the tree is no part of the source, so
+		// an edit doesn't make every legacy module another module.
+		if err := srv.Select(ctx, parent, &src, dagql.Selector{
+			Field: "moduleSource",
+			Args: []dagql.NamedInput{
+				{Name: "path", Value: dagql.String("/")},
+				{Name: "allowNotExists", Value: dagql.Boolean(true)},
+				{Name: "callAnchored", Value: dagql.Boolean(true)},
+			},
+		}); err != nil {
+			return none, err
+		}
+		id, err := src.ID()
+		if err != nil {
+			return none, err
+		}
+		return dagql.Opt(dagql.NewID[*core.ModuleSource](id)), nil
+	}
 	root, err := s.resolveRootfs(ctx, parent.Self(), ".", core.CopyFilter{}, false)
 	if err != nil {
 		return none, err
 	}
-	var src dagql.ObjectResult[*core.ModuleSource]
 	if err := srv.Select(ctx, root, &src, dagql.Selector{
 		Field: "asModuleSource",
 		Args: []dagql.NamedInput{
@@ -294,11 +316,19 @@ func (s *workspaceSchema) workspaceOverlayModuleSource(
 			if !configTouched && !overlayTouchesTree(ws, resolved) {
 				return src, false, nil
 			}
+			args := []dagql.NamedInput{
+				{Name: "path", Value: dagql.String(workspaceAPIPath(resolved))},
+			}
+			if ws.IsValueWorkspace() {
+				// Every version of a value workspace loads all its modules
+				// here, and its callers bind the workspace each call acts
+				// in: a module whose files an edit leaves alone is the one
+				// the version before loaded.
+				args = append(args, dagql.NamedInput{Name: "callAnchored", Value: dagql.Boolean(true)})
+			}
 			if err := srv.Select(ctx, parent, &src, dagql.Selector{
 				Field: "moduleSource",
-				Args: []dagql.NamedInput{
-					{Name: "path", Value: dagql.String(workspaceAPIPath(resolved))},
-				},
+				Args:  args,
 			}); err != nil {
 				return src, false, err
 			}

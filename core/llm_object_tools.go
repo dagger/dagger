@@ -12,6 +12,7 @@ import (
 	"github.com/dagger/dagger/core/dagaddress"
 	"github.com/dagger/dagger/dagql"
 	"github.com/dagger/dagger/dagql/call"
+	"github.com/dagger/dagger/engine"
 	"github.com/dagger/dagger/util/gitutil"
 	"github.com/vektah/gqlparser/v2/ast"
 	"go.opentelemetry.io/otel/trace"
@@ -58,6 +59,9 @@ type boundTool struct {
 	// object is the loaded receiver. It is nil for a lazy binding until the
 	// first dispatch loads it (see MCP.loadBoundTool).
 	object dagql.AnyObjectResult
+	// A persisted, formerly loaded binding still holds its row. Check the
+	// row's requirements before loading the recipe, even after a restart.
+	heldRef dagql.AnyResult
 	// id is the recipe ID of the bound object, used to load it lazily. Always
 	// set (both for eager and lazy bindings) so the binding can be re-emitted.
 	id *call.ID
@@ -172,43 +176,41 @@ func (m *MCP) boundToolObject(ctx context.Context, srv *dagql.Server, typeName s
 	// in the same batch is visible. If it needs loading, release the lock first:
 	// srv.Load can be slow and may re-enter MCP, so it must not run under m.mu.
 	m.mu.Lock()
-	var toLoad *call.ID
+	var binding boundTool
 	for _, b := range m.boundTools {
-		if b.typeName() != typeName {
-			continue
+		if b.typeName() == typeName {
+			binding = b
+			break
 		}
-		if b.object != nil {
-			obj := b.object
-			m.mu.Unlock()
-			return obj, true, nil
-		}
-		if b.id == nil {
-			m.mu.Unlock()
-			return nil, false, fmt.Errorf("bound object of type %q has neither a loaded value nor an ID", typeName)
-		}
-		toLoad = b.id
-		break
 	}
 	m.mu.Unlock()
-	if toLoad == nil {
+	if binding.object == nil && binding.id == nil {
+		if binding.objType != nil {
+			return nil, false, fmt.Errorf("bound object of type %q has neither a loaded value nor an ID", typeName)
+		}
 		return nil, false, nil
 	}
-
-	obj, err := LoadBoundObject(ctx, srv, toLoad)
+	obj, err := binding.loadObject(ctx, srv)
 	if err != nil {
 		return nil, true, fmt.Errorf("load bound object of type %q: %w", typeName, err)
 	}
 
 	// Store the loaded object back, unless another caller already did (or the
-	// binding was rebound in the meantime — then keep the newer value).
+	// binding was rebound in the meantime — then keep the newer value). Like
+	// a lazy binding's load, this lands on the step's own copy of the
+	// bindings and records nothing: the next step asks again, and by then the
+	// session holds what the load bound.
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	heldID, wasHeld := engineResultID(binding.object)
 	for i, b := range m.boundTools {
 		if b.typeName() != typeName {
 			continue
 		}
 		if b.object != nil {
-			return b.object, true, nil
+			if curID, ok := engineResultID(b.object); !wasHeld || !ok || curID != heldID {
+				return b.object, true, nil
+			}
 		}
 		// Loading through the caller's server can wrap the value in an older
 		// class with the same name. The binding's composition-time class is
@@ -282,6 +284,64 @@ func ContextWithRestoredBindingLoad(ctx context.Context) context.Context {
 func IsRestoredBindingLoad(ctx context.Context) bool {
 	restored, _ := ctx.Value(restoredBindingLoadKey{}).(bool)
 	return restored
+}
+
+// The conversation only holds its tool objects. Check their requirements
+// where they are used, not when serving the conversation. Agent references
+// resolve against this session's runtime table, so reload their recipe to
+// find a restored worker. Other missing resources (such as secrets) must
+// already have been bound by this session: don't replay to acquire them.
+func (b boundTool) loadObject(ctx context.Context, srv *dagql.Server) (dagql.AnyObjectResult, error) {
+	held := b.heldRef
+	if b.object != nil {
+		held = b.object
+	}
+	if held == nil {
+		return LoadBoundObject(ctx, srv, b.id)
+	}
+	if _, cached := dagql.CacheResultNumber(held); !cached {
+		return b.object, nil
+	}
+	cache, err := dagql.EngineCache(ctx)
+	if err != nil {
+		return nil, err
+	}
+	md, err := engine.ClientMetadataFromContext(ctx)
+	if err != nil || md.SessionID == "" {
+		return nil, errors.New("no session to check bound object resources")
+	}
+	missing := cache.MissingSessionResources(ctx, md.SessionID, held)
+	if len(missing) == 0 {
+		if b.object != nil {
+			return b.object, nil
+		}
+		return LoadBoundObject(ctx, srv, b.id)
+	}
+	for _, handle := range missing {
+		if !strings.HasPrefix(string(handle), agentReferencePrefix) {
+			return nil, errors.New("bound object requires resources not bound in this session")
+		}
+	}
+	recipe, err := held.RecipeID(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("recipe of an object another session loaded: %w", err)
+	}
+	// This recipe was rebuilt from a different session's row, so it
+	// cannot match the original binding ID by pointer. Load it host-less
+	// just as we would the original restored binding.
+	return LoadBoundObject(withRestoredBindings(ctx, map[*call.ID]struct{}{recipe: {}}), srv, recipe)
+}
+
+// engineResultID is the number of the cache entry behind res, if it has one.
+func engineResultID(res dagql.AnyResult) (uint64, bool) {
+	if res == nil {
+		return 0, false
+	}
+	id, err := res.ID()
+	if err != nil || id == nil || !id.IsHandle() {
+		return 0, false
+	}
+	return id.EngineResultID(), true
 }
 
 // rebindBoundTool replaces the object for typeName's binding with newObj — the

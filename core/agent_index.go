@@ -6,6 +6,8 @@ import (
 	"slices"
 	"sync"
 
+	"github.com/google/uuid"
+
 	"github.com/dagger/dagger/dagql"
 )
 
@@ -238,15 +240,44 @@ func ErrForeignAgent(what string) error {
 // Conversation returns the agent's live conversation as of its last committed
 // step, for data-only reads (Agent.messages, transcript, lastReply,
 // tokenUsage). Unlike Agent.snapshot, it works for an agent owned by another
-// session: callers read only the plain message data off the returned LLM (and
-// its recipe digest, to key those reads) and never hand the value itself,
+// session: callers read only the plain message data off the returned LLM
+// (use ConversationDigest for cache keys) and never hand the value itself,
 // which is bound to the owner's session resources (workspace, tool objects,
 // secrets, sockets), across.
 //
 // An agent value with no runtime entry projects its seed, the conversation
 // it would start from, as snapshot does; a value from the checked lookup
 // whose owning session has ended names no live agent and fails.
-func (ars *AgentRuntimes) Conversation(ctx context.Context, agent dagql.ObjectResult[*Agent]) (res dagql.ObjectResult[*LLM], _ error) {
+func (ars *AgentRuntimes) Conversation(ctx context.Context, agent dagql.ObjectResult[*Agent]) (dagql.ObjectResult[*LLM], error) {
+	readCtx, release := conversationReadScope(ctx)
+	defer release()
+	return ars.conversation(readCtx, agent)
+}
+
+// ConversationDigest reads the digest while the row is held. Unlike message
+// data, the call frame can disappear as soon as the observer releases it.
+func (ars *AgentRuntimes) ConversationDigest(ctx context.Context, agent dagql.ObjectResult[*Agent]) (string, error) {
+	readCtx, release := conversationReadScope(ctx)
+	defer release()
+	snapshot, err := ars.conversation(readCtx, agent)
+	if err != nil {
+		return "", err
+	}
+	dgst, err := snapshot.RecipeDigest(readCtx)
+	if err != nil {
+		return "", fmt.Errorf("agent %q conversation digest: %w", agent.Self().Name, err)
+	}
+	return dgst.String(), nil
+}
+
+// A reader may have its own runtime with the same handle and work sequence.
+// Never borrow the observed runtime's step scope for a data-only read.
+func conversationReadScope(ctx context.Context) (context.Context, func()) {
+	scope := "agent-read/" + uuid.NewString()
+	return dagql.WithOwnerScope(ctx, scope), func() { releaseOwnerScope(ctx, scope) }
+}
+
+func (ars *AgentRuntimes) conversation(ctx context.Context, agent dagql.ObjectResult[*Agent]) (res dagql.ObjectResult[*LLM], _ error) {
 	rt, found, err := ars.Get(ctx, agent)
 	if err != nil {
 		return res, err
@@ -260,7 +291,7 @@ func (ars *AgentRuntimes) Conversation(ctx context.Context, agent dagql.ObjectRe
 		}
 		return res, fmt.Errorf("agent %q has no runtime entry in this session", agent.Self().Handle)
 	}
-	snapshot, err := rt.ComposedSnapshot()
+	snapshot, err := rt.ComposedSnapshot(ctx)
 	if err != nil {
 		return res, err
 	}

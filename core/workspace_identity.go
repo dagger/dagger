@@ -27,6 +27,18 @@ import (
 // holds. Live remote reads, such as a Git remote's current tags, are not part
 // of the workspace and are not covered.
 func (ws *Workspace) ContentIdentity(ctx context.Context) (_ digest.Digest, ok bool, _ error) {
+	return ws.contentIdentity(ctx, true)
+}
+
+// BaseContentIdentity is the ContentIdentity of ws without its pending edits:
+// that of the workspace the edits were made on. Every version of a workspace
+// an agent edits has the same one, and it is the ContentIdentity of a
+// workspace that has no edits. ok is false when ws has no ContentIdentity.
+func (ws *Workspace) BaseContentIdentity(ctx context.Context) (_ digest.Digest, ok bool, _ error) {
+	return ws.contentIdentity(ctx, false)
+}
+
+func (ws *Workspace) contentIdentity(ctx context.Context, withEdits bool) (_ digest.Digest, ok bool, _ error) {
 	if ws == nil || !contentIdentifiableSource(ws.source) {
 		return "", false, nil
 	}
@@ -65,6 +77,9 @@ func (ws *Workspace) ContentIdentity(ctx context.Context) (_ digest.Digest, ok b
 			parts = append(parts, label, "directory")
 			return addResult(label+".root", src.Root, src.Root.Self() != nil)
 		case *WorkspaceSourceOverlay:
+			if !withEdits {
+				return addSource(label, src.Base)
+			}
 			parts = append(parts, label, "overlay")
 			if err := addSource(label+".base", src.Base); err != nil {
 				return err

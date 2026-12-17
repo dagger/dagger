@@ -84,9 +84,18 @@ func TestLazyEvaluationsLinkTheirAnchor(t *testing.T) {
 		return ids
 	}
 
+	// A result keeps the latest spans that installed it
+	// (sessionResultInstalls).
+	kept := func(installs []trace.SpanContext) []trace.SpanContext {
+		if most := 1 + maxFewInstallSpans; len(installs) > most {
+			return installs[len(installs)-most:]
+		}
+		return installs
+	}
+
 	producer, installs := startSession("session-a", 50)
 	anchor := evaluate("session-a", "metadata")
-	assert.DeepEqual(t, linked(anchor), ids(append([]trace.SpanContext{producer}, installs...)...))
+	assert.DeepEqual(t, linked(anchor), ids(append([]trace.SpanContext{producer}, kept(installs)...)...))
 	assert.Assert(t, isAnchor(anchor), "the first evaluation is marked as the anchor")
 	for _, group := range []LazyGroupKey{"execOutputs", "metadata", LazyGroupWhole, "execOutputs"} {
 		later := evaluate("session-a", group)
@@ -97,7 +106,7 @@ func TestLazyEvaluationsLinkTheirAnchor(t *testing.T) {
 	installs = append(installs, span("Container.stdout"))
 	c.recordSessionResultInstallSpanLocked(t.Context(), "session-a", resultID, installs[len(installs)-1], false)
 	regrown := evaluate("session-a", "execOutputs")
-	assert.DeepEqual(t, linked(regrown), ids(append([]trace.SpanContext{producer}, installs...)...))
+	assert.DeepEqual(t, linked(regrown), ids(append([]trace.SpanContext{producer}, kept(installs)...)...))
 	assert.Assert(t, isAnchor(regrown), "an evaluation that takes the anchor's place is marked")
 	assert.DeepEqual(t, linked(evaluate("session-a", "metadata")), ids(regrown.SpanContext()))
 

@@ -33,6 +33,35 @@ func RestoreEntryFromControl(a agentcontrol.Agent) AgentRestore {
 	}
 }
 
+// AgentHandlesNamedBy lists the agent handles the recipe behind a call digest
+// names: every call in its closure that yields an Agent from a handle
+// (Query.agent, __agentReference, ...). For an agent's committed conversation
+// these are the agents it can address, e.g. the workers its staff tool object
+// holds. It fails like CallRecipe when a frame never reached this client.
+func (db *DB) AgentHandlesNamedBy(digest string) ([]string, error) {
+	recipe, err := db.CallRecipe(digest)
+	if err != nil {
+		return nil, err
+	}
+	var handles []string
+	seen := map[string]bool{}
+	for _, c := range recipe.GetCallsByDigest() {
+		if c.GetType().GetNamedType() != "Agent" {
+			continue
+		}
+		for _, arg := range c.GetArgs() {
+			if arg.GetName() != "handle" {
+				continue
+			}
+			if h := arg.GetValue().GetString_(); h != "" && !seen[h] {
+				seen[h] = true
+				handles = append(handles, h)
+			}
+		}
+	}
+	return handles, nil
+}
+
 func (db *DB) ingestAgentControl(record sdklog.Record) bool {
 	if !agentcontrol.IsRecord(record) {
 		return false

@@ -229,6 +229,16 @@ Releasing the session drops those session edges. If nothing else still owns the 
 
 That ownership model is the reason "just attach it if you really need to" is generally safe, even if it is not always the cheapest thing to do.
 
+### Owner scopes
+
+A session edge belongs to an owner scope within the session. By default that is the session itself, and the edge lasts until the session is released. A context that names another scope (`dagql.WithOwnerScope`) records its edges under that scope, and `Cache.ReleaseOwnerScope` drops one scope's edges while the session lives on, with the same cascade as a session release: what only that scope held is collected, and what another scope, the session, another session, a persisted edge or a dependent result also holds stays. A scope is an opaque key; the cache gives it no meaning.
+
+The engine names a scope for each client that runs a module function call, and releases it when that client's runtime is reclaimed (`engine/server/client_scope.go`). So "whoever obtains a result holds it" has a consequence for code outside dagql: a value kept beyond the call that obtained it must be held by whoever keeps it.
+
+- A function's caller holds what the call returned before the function's clients are released (`core.holdReturnedResults`).
+- A value a session keeps for all of its clients, such as an agent's conversation or a session memo's entry, is held by the session: computed under `dagql.WithSessionOwnerScope`, or held with `Cache.HoldSessionResult`.
+- A bare Go reference to a result keeps nothing.
+
 ## The cache APIs you will actually use
 
 These are the cache APIs that show up most often in `core`, `core/schema`, and `core/sdk`.

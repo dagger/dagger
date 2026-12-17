@@ -87,12 +87,12 @@ func (c *Cache) resultInUseLocked(res *sharedResult) bool {
 	// its records; a recorded session still counts until then.
 	c.sessionMu.Lock()
 	defer c.sessionMu.Unlock()
-	for _, resultIDs := range c.sessionResultIDsBySession {
-		if _, recorded := resultIDs[res.id]; recorded {
-			return true
-		}
-	}
-	return false
+	recorded := false
+	c.eachSessionResultEdgesLocked(func(_, _ string, resultIDs map[sharedResultID]struct{}) bool {
+		_, recorded = resultIDs[res.id]
+		return !recorded
+	})
+	return recorded
 }
 
 // retireResultLocked takes res out of the recipe index. It stays registered
@@ -150,6 +150,8 @@ func (c *Cache) replaceResultValueInPlaceLocked(ctx context.Context, cur, fresh 
 		old.deps = append(old.deps, depID)
 	}
 	cur.deps = nil
+	// The new value's dependencies say for themselves which it only holds.
+	delete(c.heldDeps, cur.id)
 	cur.dependencyOwnershipRevision++
 	cur.transferRevision++
 	if !cur.noValueLocked() {

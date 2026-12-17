@@ -64,6 +64,9 @@ func (f *restoreTestFrontend) AgentRestorePlan() []dagui.AgentRestore { return f
 func (f *restoreTestFrontend) EncodedIDForCallDigest(d string) (string, error) {
 	return "snapshot:" + d, nil
 }
+func (f *restoreTestFrontend) AgentHandlesNamedBy(d string) ([]string, error) {
+	return f.db.AgentHandlesNamedBy(d)
+}
 func (f *restoreTestFrontend) SpanExporter() sdktrace.SpanExporter { return f.db }
 func (f *restoreTestFrontend) LogExporter() sdklog.Exporter        { return f.db.LogExporter() }
 func (f *restoreTestFrontend) MetricExporter() sdkmetric.Exporter  { return f.db.MetricExporter() }

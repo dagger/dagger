@@ -28,6 +28,12 @@ import (
 // (LoadDeclaredGitClients). A git or directory module's tree is an immutable
 // result, so the session reads its declarations once per tree.
 func ModuleDeclaredGitClients(ctx context.Context, dag *dagql.Server, src *ModuleSource) ([]string, error) {
+	// A call-anchored module may have been loaded from another version of
+	// the workspace than the one this call acts in, whose config governs it.
+	src, err := src.AtCallWorkspace(ctx, dag)
+	if err != nil {
+		return nil, err
+	}
 	if src.Kind == ModuleSourceKindLocal {
 		return loadedGitClients(src)
 	}

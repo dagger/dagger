@@ -12,6 +12,7 @@ import (
 	"slices"
 	"time"
 
+	"github.com/dagger/dagger/core"
 	"github.com/dagger/dagger/engine"
 	"github.com/dagger/dagger/engine/slog"
 )
@@ -614,8 +615,74 @@ func (sess *daggerSession) finishClientRuntimeReclamation(reclamation clientRunt
 	sess.clientMu.Unlock()
 	sess.scopeMu.Unlock()
 
+	reclamation.runtime.stateMu.RLock()
+	fnCall, resultOwnerScope := reclamation.runtime.fnCall, reclamation.runtime.resultOwnerScope
+	reclamation.runtime.stateMu.RUnlock()
+
 	reclamation.runtime.releaseHeavyState()
+	sess.releaseClientResults(fnCall, resultOwnerScope)
 	parentLease.Release()
+}
+
+// SetScopedResultRelease turns core.ScopedResultRelease on or off for the
+// clients initialized, and the agent steps started, from now on, and returns
+// what it was.
+func SetScopedResultRelease(enabled bool) bool {
+	return core.SetScopedResultRelease(enabled)
+}
+
+// ScopedResultRelease reports whether core.ScopedResultRelease is on: a
+// client that runs a module function call then holds what it obtains from
+// the dagql cache under an owner scope of its own, released when its runtime
+// is reclaimed, rather than under the session.
+func ScopedResultRelease() bool {
+	return core.ScopedResultRelease()
+}
+
+// SetConversationDetach turns core.ConversationDetach on or off for the
+// agent conversations committed from now on, and returns what it was.
+func SetConversationDetach(enabled bool) bool {
+	return core.SetConversationDetach(enabled)
+}
+
+// ConversationDetach reports whether core.ConversationDetach is on: an
+// agent's committed conversation then lets go of the ones it came from.
+func ConversationDetach() bool {
+	return core.ConversationDetach()
+}
+
+// clientResultOwnerScope is the dagql owner scope client's requests claim
+// results under: its own, named by its ID, when it runs a module function
+// call whose caller takes hold of what the call returns, and the session's
+// otherwise.
+//
+// A function call's client is the one kind of client whose results can go
+// when it does. A long session makes one for every call, most of what such
+// a client touches is of no use once the call has returned, and the one
+// thing that outlives the call, its return, goes through the engine: the
+// caller holds what the return names before the client's results are
+// released (core.FunctionCall.AfterCallerHolds). Any other client may hand a
+// result's ID to another client by means the engine never sees, such as its
+// output or a file, and a CLI's client is such a client's parent as often as
+// not. Their results stay the session's.
+func clientResultOwnerScope(client *clientRuntime) string {
+	if !core.ScopedResultRelease() || len(client.parentClientIDs) == 0 || !client.fnCall.HandsOffReturn() {
+		return ""
+	}
+	return client.clientID
+}
+
+// releaseClientResults releases what a reclaimed client held in the dagql
+// cache under its own owner scope, once the caller of the function call it
+// ran holds what the call returned: before then, only the client's hold
+// keeps those results. A runtime is reclaimed when no request, service,
+// lazy callback, agent loop or descendant client can run as it anymore, so
+// nothing can claim under the scope again.
+func (sess *daggerSession) releaseClientResults(fnCall *core.FunctionCall, scope string) {
+	if scope == "" || sess.releaseResultOwnerScope == nil {
+		return
+	}
+	fnCall.AfterCallerHolds(func() { sess.releaseResultOwnerScope(scope) })
 }
 
 // acquireRootClientScope acquires work directly from a reachable client. Root
