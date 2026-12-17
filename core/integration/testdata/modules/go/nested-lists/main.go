@@ -14,6 +14,25 @@ func (m *Nested) Strs() [][]string {
 	return [][]string{{"a", "b"}, {"c"}}
 }
 
+// Item is one of the module's own objects.
+type Item struct {
+	Name string `json:"name"`
+}
+
+// Objs returns a list of lists of the module's own objects whose items all
+// differ.
+func (m *Nested) Objs() [][]*Item {
+	return [][]*Item{{{Name: "a"}, {Name: "b"}}, {{Name: "c"}}}
+}
+
+// Files returns a list of lists of core files whose items all differ.
+func (m *Nested) Files() [][]*dagger.File {
+	file := func(name string) *dagger.File {
+		return dag.Directory().WithNewFile(name+".txt", name).File(name + ".txt")
+	}
+	return [][]*dagger.File{{file("a"), file("b")}, {file("c")}}
+}
+
 // Pair is one of the module's own objects. It holds a core file, so a list of
 // pairs holds results as well as values.
 type Pair struct {

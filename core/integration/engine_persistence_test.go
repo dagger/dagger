@@ -11,6 +11,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -2775,10 +2776,10 @@ grep -q 'var versionAnnotation = ocispecs.AnnotationVersion + "-test"' /app/.dag
 	// the first call, on a repeat call from the engine's own memory and on a
 	// call after a restart, from what the first engine saved. Every item
 	// differs from every other, so an item answered with another's value
-	// shows. The module returns a list of lists of strings, an owner that
-	// holds lists of its own objects, which hold core files, and a list of
-	// collections. The SDK reads the owner's list of lists and each
-	// collection, from what the engine sends back.
+	// shows. The module returns lists of lists of strings, of its own objects
+	// and of core files, an owner that holds lists of its own objects, which
+	// hold core files, and a list of collections. The SDK reads the owner's
+	// list of lists and each collection, from what the engine sends back.
 	t.Run("a list of lists a module returns keeps its items across a repeat call and a restart", func(ctx context.Context, t *testctx.T) {
 		c := connect(ctx, t)
 		stateKey := "persist-nested-list-state-" + rand.Text()
@@ -2791,6 +2792,8 @@ grep -q 'var versionAnnotation = ocispecs.AnnotationVersion + "-test"' /app/.dag
 		reads := func(step string) []read {
 			return []read{
 				{"strings", `{ strs }`, `{"strs": [["a", "b"], ["c"]]}`},
+				{"module objects", `{ objs { name } }`, `{"objs": [[{"name": "a"}, {"name": "b"}], [{"name": "c"}]]}`},
+				{"core files", `{ files { name contents } }`, `{"files": [[{"name": "a.txt", "contents": "a"}, {"name": "b.txt", "contents": "b"}], [{"name": "c.txt", "contents": "c"}]]}`},
 				{"an owner's list of objects", `{ owner { pairs { name file { contents } } } }`, `{"owner": {"pairs": [{"name": "p", "file": {"contents": "P"}}, {"name": "q", "file": {"contents": "Q"}}]}}`},
 				{"an owner's list of lists of objects, read by the SDK", fmt.Sprintf(`{ owner { describe(step: %q) } }`, step), fmt.Sprintf(`{"owner": {"describe": "%s: a:A,b:B|c:C"}}`, step)},
 				{"collections, read by the SDK", fmt.Sprintf(`{ colls { joined(step: %q) } }`, step), fmt.Sprintf(`{"colls": [{"joined": "%[1]s: a,b"}, {"joined": "%[1]s: c"}]}`, step)},
@@ -2806,6 +2809,10 @@ grep -q 'var versionAnnotation = ocispecs.AnnotationVersion + "-test"' /app/.dag
 					WithEnvVariable("CACHE_BUST", rand.Text()).
 					With(daggerQueryAt(".", read.query)).
 					Stdout(ctx)
+				var execErr *core.ExecError
+				if errors.As(err, &execErr) {
+					err = fmt.Errorf("%w\nstderr: %s", err, execErr.Stderr)
+				}
 				if !assert.NoError(t, err, "%s: %s", step, read.name) {
 					continue
 				}
@@ -2824,7 +2831,7 @@ grep -q 'var versionAnnotation = ocispecs.AnnotationVersion + "-test"' /app/.dag
 			sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
 			for _, id := range ids {
 				call := rows[id].Call
-				if call == nil || call.Nth == 0 || (call.Field != "strs" && call.Field != "pairs" && call.Field != "grid" && call.Field != "colls") {
+				if call == nil || call.Nth == 0 || (call.Field != "strs" && call.Field != "objs" && call.Field != "files" && call.Field != "pairs" && call.Field != "grid" && call.Field != "colls") {
 					continue
 				}
 				var receiver uint64
