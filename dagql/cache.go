@@ -8676,6 +8676,7 @@ func (c *Cache) wait(
 	}
 
 	touchSharedResultLastUsed(oc.res, time.Now().UnixNano())
+	req.ReuseDeclined = oc.persistDecline.isReuseDeclined()
 	if ev := req.CacheEvidence; ev != nil {
 		// The last waiter creates the edge, possibly after this call's span
 		// ends; until then the span reports it as the publication's. The
@@ -8803,6 +8804,9 @@ func (c *Cache) initCompletedResult(ctx context.Context, resolver TypeResolver, 
 	now := time.Now()
 	nowUnix := c.clockNow().Unix()
 	oc.persistedEdgeExpiresAtUnix = oc.candidateExpiryUnix(nowUnix)
+	// One decision for the whole publication: whether the resolver declined
+	// reuse (DeclineReuse) is read once, so the stamp and the indexing agree.
+	reuseDeclined := oc.persistDecline.isReuseDeclined()
 	var (
 		resultTermSelf   digest.Digest
 		resultTermInputs []digest.Digest
@@ -8893,6 +8897,21 @@ func (c *Cache) initCompletedResult(ctx context.Context, resolver TypeResolver, 
 				return fmt.Errorf("bind result to session: %w", err)
 			}
 			oc.res.boundSession = handle
+		}
+		if reuseDeclined {
+			// The result's recipe is its own before anything is derived from
+			// the frame or indexed. A call answered with nothing has no frame
+			// yet, so it takes the request's.
+			frame := oc.res.loadResultCall()
+			if frame == nil {
+				frame = req.ResultCall
+			}
+			stamped, err := declinedReuseFrame(ctx, frame)
+			if err != nil {
+				return fmt.Errorf("stamp result that declined reuse: %w", err)
+			}
+			oc.res.storeResultCall(stamped)
+			c.traceResultCallFrameUpdated(ctx, oc.res, "init_completed_result_declined_reuse_frame", frame, stamped)
 		}
 	}
 	requestForIndex := req
@@ -9250,27 +9269,44 @@ func (c *Cache) initCompletedResult(ctx context.Context, resolver TypeResolver, 
 	// - 0 means "no TTL for this writer", not necessarily "never expire globally".
 	// - if any writer provides TTL, we keep the earliest non-zero expiry.
 	// - 0 only remains when all writers are 0.
-	c.markEntryClassLocked(oc.res.id, StampCallReturned)
-	c.setExpiryLocked(oc.res, mergeSharedResultExpiryUnix(
-		oc.res.expiresAtUnix,
-		oc.candidateExpiryUnix(nowUnix),
-	))
+	//
+	// A result the cache already held, returned by a call that declined reuse,
+	// is left as it is: it is shared with every call that reaches it, so the
+	// call neither lowers its expiry nor is taught to it.
+	heldAfterDeclinedReuse := reuseDeclined && resWasCacheBacked
+	if !heldAfterDeclinedReuse {
+		c.markEntryClassLocked(oc.res.id, StampCallReturned)
+		c.setExpiryLocked(oc.res, mergeSharedResultExpiryUnix(
+			oc.res.expiresAtUnix,
+			oc.candidateExpiryUnix(nowUnix),
+		))
+	}
 	resultCall := oc.res.loadResultCall()
-	indexErr := c.indexWaitResultInEgraphLocked(
-		ctx,
-		requestForIndex.ResultCall,
-		resultCall,
-		requestDigest,
-		responseDigest,
-		requestSelf,
-		requestInputs,
-		requestInputRefs,
-		resultTermSelf,
-		resultTermInputs,
-		resultTermRefs,
-		hasResultTerm,
-		oc.res,
-	)
+	var indexErr error
+	if !heldAfterDeclinedReuse {
+		// A new result that declined reuse is indexed under its own recipe
+		// alone: the request's recipe and term, which another call at the same
+		// request would find it by, are left out (requestFrame nil).
+		indexedRequest := requestForIndex.ResultCall
+		if reuseDeclined {
+			indexedRequest = nil
+		}
+		indexErr = c.indexWaitResultInEgraphLocked(
+			ctx,
+			indexedRequest,
+			resultCall,
+			requestDigest,
+			responseDigest,
+			requestSelf,
+			requestInputs,
+			requestInputRefs,
+			resultTermSelf,
+			resultTermInputs,
+			resultTermRefs,
+			hasResultTerm,
+			oc.res,
+		)
+	}
 	// Indexing registers the fresh result and makes it lookup-visible, but
 	// nothing owns it until the handoff hold below, so a failure anywhere in
 	// this critical section must roll the partial publication back before
@@ -9317,8 +9353,9 @@ func (c *Cache) initCompletedResult(ctx context.Context, resolver TypeResolver, 
 		c.indexRecipeLocked(recipeDigest, oc.res)
 	}
 	// A session that does not cover the recorded item's requirements keeps
-	// its new item beside it, unrecorded.
-	if req.ListItem && !resWasCacheBacked && c.listItemLocked(req, nowUnix) == nil {
+	// its new item beside it, unrecorded, and so does an item whose call
+	// declined reuse: no other read of the position may find it.
+	if req.ListItem && !resWasCacheBacked && !reuseDeclined && c.listItemLocked(req, nowUnix) == nil {
 		c.recordListItemLocked(req, oc.res)
 	}
 	for _, dep := range resultCallDeps {

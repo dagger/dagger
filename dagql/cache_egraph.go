@@ -2199,28 +2199,28 @@ func (c *Cache) indexWaitResultInEgraphLocked(
 	// associate the result with the relevant terms and apply any necessary eq class unions + repairs
 	//
 
-	termsToIndex := []struct {
+	type termToIndex = struct {
 		selfDigest   digest.Digest
 		inputDigests []digest.Digest
 		inputRefs    []ResultCallStructuralInputRef
-	}{
-		{
+	}
+	var termsToIndex []termToIndex
+	if requestFrame != nil {
+		// Without a request frame, the result is indexed as its own call alone
+		// (DeclineReuse): no request term points at it.
+		termsToIndex = append(termsToIndex, termToIndex{
 			selfDigest:   requestSelf,
 			inputDigests: requestInputs,
 			inputRefs:    requestInputRefs,
-		},
+		})
 	}
 	// Only index both input+return terms if they are actually different
 	shouldIndexResultTerm := hasResultTerm
-	if shouldIndexResultTerm && requestSelf == resultTermSelf && slices.Equal(requestInputs, resultTermInputs) {
+	if shouldIndexResultTerm && requestFrame != nil && requestSelf == resultTermSelf && slices.Equal(requestInputs, resultTermInputs) {
 		shouldIndexResultTerm = false
 	}
 	if shouldIndexResultTerm {
-		termsToIndex = append(termsToIndex, struct {
-			selfDigest   digest.Digest
-			inputDigests []digest.Digest
-			inputRefs    []ResultCallStructuralInputRef
-		}{
+		termsToIndex = append(termsToIndex, termToIndex{
 			selfDigest:   resultTermSelf,
 			inputDigests: resultTermInputs,
 			inputRefs:    resultTermInputRefs,
