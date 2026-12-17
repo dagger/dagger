@@ -173,7 +173,11 @@ func artifactClientParams(params client.Params, addresses []string) (client.Para
 func artifactPaths(addresses []*dagaddress.Address, keys ...dagaddress.Pair) []string {
 	var paths []string
 	for _, addr := range addresses {
-		if len(addresses) > 1 && addr.Matrix != "" {
+		// A matrix is included whole, so that the engine loads only the modules
+		// that can supply it; the row selectors stay with the filter that
+		// follows. A single matrix that a module selector scopes keeps that
+		// selector's narrowing below.
+		if addr.Matrix != "" && (len(addresses) > 1 || !selectsModule(addr, keys)) {
 			paths = append(paths, (&dagaddress.Address{Matrix: addr.Matrix}).String())
 			continue
 		}
@@ -209,6 +213,14 @@ func artifactPaths(addresses []*dagaddress.Address, keys ...dagaddress.Pair) []s
 		paths = append(paths, path)
 	}
 	return paths
+}
+
+// selectsModule reports whether the address or the flags select a module by
+// the module dimension.
+func selectsModule(addr *dagaddress.Address, keys []dagaddress.Pair) bool {
+	return slices.ContainsFunc(slices.Concat(addr.Query, keys), func(pair dagaddress.Pair) bool {
+		return pair.Dimension == artifact.ModuleDimension
+	})
 }
 
 func applyArtifactFilters(cmd *cobra.Command, addr *dagaddress.Address, artifacts *core.Artifacts) *core.Artifacts {
