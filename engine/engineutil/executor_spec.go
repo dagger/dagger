@@ -1921,6 +1921,9 @@ func (c *Client) runContainer(ctx context.Context, state *execState) (rerr error
 	readWorkloads := enginetel.HasWorkloadReadings(ctx)
 	hasCallDigest := state.execMD != nil && state.execMD.CallDigest != ""
 	sampleCgroup := cgroupPath != "" && (hasCallDigest || readWorkloads)
+	// setExitMemoryEvents gives the sampler the memory.events that the end of
+	// the container read, for its final sample.
+	var setExitMemoryEvents func(resources.MemoryEvents)
 
 	// Reserve the workload's network counters before runc starts it, so its
 	// first packet counts. Cleanups run in reverse, so the release runs after
@@ -1988,6 +1991,7 @@ func (c *Client) runContainer(ctx context.Context, state *execState) (rerr error
 			cgroupSamplerPool.Wait()
 		})
 		state.stopResourceSampler = stopSampler
+		setExitMemoryEvents = cgroupSampler.SetExitMemoryEvents
 
 		cgroupSamplerPool.Go(func() {
 			ticker := time.NewTicker(cgroupSampleInterval)
@@ -2253,6 +2257,9 @@ func (c *Client) runContainer(ctx context.Context, state *execState) (rerr error
 	}
 	emitOTelExecSplit(ctx, state.id, profStartWall, profStartedWallTime, releasedWall, endWall, runErr, profArgv, phaseOps)
 	state.memoryEvents = readExecMemoryEvents(ctx, state)
+	if setExitMemoryEvents != nil && state.memoryEvents != nil {
+		setExitMemoryEvents(*state.memoryEvents)
+	}
 	return exitError(ctx, state.exitCodePath, state.memoryEvents, runErr, state.procInfo.Meta.ValidExitCodes)
 }
 
