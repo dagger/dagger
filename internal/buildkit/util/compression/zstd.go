@@ -141,7 +141,7 @@ func (p *zstdEncoderPools) put(kept *compressutil.Kept[zstd.Encoder], enc *zstd.
 }
 
 // zstdBuffers keeps a layer writer's buffers of zstdFrameSize between
-// layers: the layer held back, and each frame the writer fills.
+// layers: each frame the writer fills.
 var zstdBuffers = newZstdKept[[]byte]()
 
 func getZstdBuffer() []byte {
@@ -228,7 +228,8 @@ var (
 type zstdLayerWriter struct {
 	encoders *zstdEncoderPools
 	dest     io.Writer
-	// held is the layer so far, while it fits in zstdSizedLimit.
+	// held is the layer so far, while it fits in zstdSizedLimit, in a buffer
+	// that grows with it.
 	held []byte
 	// outgrown is set once the layer outgrows zstdSizedLimit, or ends.
 	// Once it outgrows it, frame is the frame being filled, and
@@ -254,14 +255,14 @@ type zstdFrame struct {
 func (w *zstdLayerWriter) Write(p []byte) (int, error) {
 	if !w.outgrown {
 		if len(w.held)+len(p) <= zstdSizedLimit {
-			if w.held == nil {
-				w.held = getZstdBuffer()
-			}
+			w.growHeld(len(p))
 			w.held = append(w.held, p...)
 			return len(p), nil
 		}
+		// The layer is frames from here, the first with what it held.
 		w.outgrown = true
-		w.frame = w.held
+		w.frame = append(getZstdBuffer(), w.held...)
+		zstdHeld.Put(w.held)
 		w.held = nil
 	}
 	n := len(p)
@@ -279,6 +280,27 @@ func (w *zstdLayerWriter) Write(p []byte) (int, error) {
 		}
 	}
 	return n, nil
+}
+
+// zstdHeld keeps the buffers that hold the layers held back, between layers:
+// those of 64 KiB to zstdSizedLimit, the size a layer has grown to, and no
+// more than 32 MiB of them idle. A layer is held in a buffer of its own size,
+// not in one of zstdFrameSize, and the buffers it grows out of are kept for the
+// next layer, not left as garbage.
+var zstdHeld = compressutil.NewBuffers(16, 23, 32<<20)
+
+// growHeld makes room in the held layer for n more bytes, in the next
+// buffer of zstdHeld that holds it: twice the size of the one it fills, so
+// that it is less than twice the layer, and the buffers it replaced, which go
+// back to zstdHeld, add up to no more than the layer.
+func (w *zstdLayerWriter) growHeld(n int) {
+	if len(w.held)+n <= cap(w.held) {
+		return
+	}
+	grown, _ := zstdHeld.Get(len(w.held) + n)
+	grown = append(grown[:0], w.held...)
+	zstdHeld.Put(w.held)
+	w.held = grown
 }
 
 // compressFrame starts compressing the frame filled so far once it has a
@@ -357,7 +379,7 @@ func (w *zstdLayerWriter) finish() error {
 		held := w.held
 		w.held = nil
 		out, err := w.compressSized(held)
-		putZstdBuffer(held)
+		zstdHeld.Put(held)
 		if err != nil {
 			return err
 		}
