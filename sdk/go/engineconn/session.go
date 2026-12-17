@@ -88,7 +88,7 @@ func (cfg *Config) clientVersion() string {
 	return CLIVersion
 }
 
-func cliSessionArgs(cfg *Config) []string {
+func cliSessionArgs(cfg *Config) ([]string, error) {
 	args := []string{"session"}
 
 	version := getSDKVersion()
@@ -107,6 +107,14 @@ func cliSessionArgs(cfg *Config) []string {
 		}
 	}
 
+	for _, module := range cfg.ExtraModules {
+		raw, err := json.Marshal(module)
+		if err != nil {
+			return nil, fmt.Errorf("encode extra module: %w", err)
+		}
+		args = append(args, "--extra-module", string(raw))
+	}
+
 	if cfg.LoadWorkspaceModules {
 		args = append(args, "--load-workspace-modules")
 	}
@@ -115,7 +123,7 @@ func cliSessionArgs(cfg *Config) []string {
 		args = append(args, "-"+strings.Repeat("v", cfg.Verbosity))
 	}
 
-	return args
+	return args, nil
 }
 
 func cliSessionEnv(inherited []string, cfg *Config) []string {
@@ -142,7 +150,10 @@ func cliSessionEnv(inherited []string, cfg *Config) []string {
 }
 
 func startCLISession(ctx context.Context, binPath string, cfg *Config) (_ EngineConn, rerr error) {
-	args := cliSessionArgs(cfg)
+	args, err := cliSessionArgs(cfg)
+	if err != nil {
+		return nil, err
+	}
 	env := cliSessionEnv(os.Environ(), cfg)
 
 	// detect $TRACEPARENT set by 'dagger run'

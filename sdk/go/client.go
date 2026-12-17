@@ -70,6 +70,18 @@ func WithLoadWorkspaceModules() ClientOpt {
 	})
 }
 
+// ExtraModule describes a module to load when connecting to the engine.
+type ExtraModule = engineconn.ExtraModule
+
+// WithExtraModule loads a module in this client's API. Repeat the option to
+// load more modules. A standalone connection requires a CLI that supports
+// dagger session --extra-module.
+func WithExtraModule(module ExtraModule) ClientOpt {
+	return clientOptFunc(func(cfg *engineconn.Config) {
+		cfg.ExtraModules = append(cfg.ExtraModules, module)
+	})
+}
+
 // WithConn sets the engine connection explicitly
 func WithConn(conn engineconn.EngineConn) ClientOpt {
 	return clientOptFunc(func(cfg *engineconn.Config) {
