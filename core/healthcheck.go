@@ -25,6 +25,10 @@ const (
 	// portNotReadyWarnInterval is how often a port health check repeats the
 	// same "port not ready" warning.
 	portNotReadyWarnInterval = 10 * time.Second
+
+	// unixSocketCheckTimeout is how long a service waits for its unix
+	// sockets: the default limit of the port checks' backoff.
+	unixSocketCheckTimeout = backoff.DefaultMaxElapsedTime
 )
 
 type portHealthChecker struct {

@@ -36,12 +36,11 @@ func startClientEngine(ctx context.Context, t *testctx.T, outer *dagger.Client, 
 		return cfg
 	})(ctr)
 	e := &clientEngine{service: devEngineContainerAsService(ctr)}
-	tunnel, err := core.NewQuery(outer).Host().Tunnel(e.service).Start(ctx)
+	tunnel, endpoint, err := startTunnelURL(ctx, core.NewQuery(outer), e.service, 0, "tcp")
 	require.NoError(t, err)
-	e.endpoint, err = tunnel.Endpoint(ctx, core.ServiceEndpointOpts{Scheme: "tcp"})
-	require.NoError(t, err)
+	e.endpoint = endpoint
 	t.Cleanup(func() {
-		_, _ = tunnel.Stop(context.WithoutCancel(ctx), core.ServiceStopOpts{Kill: true})
+		_ = tunnel.Stop(context.WithoutCancel(ctx))
 		_, _ = e.service.Stop(context.WithoutCancel(ctx))
 	})
 	return e

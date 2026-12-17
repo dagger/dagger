@@ -44,6 +44,11 @@ const (
 	ShutdownEndpoint  = "/shutdown"
 	LLMConfigEndpoint = "/llm-config"
 
+	// StreamPathPrefix starts the path of each gRPC stream that a client opens
+	// on the session port. Like QueryEndpoint, each call runs in the context
+	// of the requesting client.
+	StreamPathPrefix = "/dagger.stream.v1."
+
 	// InterruptEndpoint asks the engine to stop a session's work gracefully:
 	// its services and the execs its cancelled requests leave get SIGTERM,
 	// then SIGKILL after InterruptStopTimeoutParam, or at once when

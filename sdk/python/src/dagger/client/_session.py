@@ -2,6 +2,7 @@ import contextlib
 import logging
 import os
 from dataclasses import dataclass, field
+from functools import cached_property
 from typing import Any
 
 import gql
@@ -72,6 +73,7 @@ class ClientSession(ResourceManager):
         if cfg is None:
             cfg = ConnectConfig()
 
+        self.conn = conn
         transport = HTTPXAsyncTransport(
             conn.url,
             transport=TelemetryTransport(),
@@ -97,6 +99,17 @@ class ClientSession(ResourceManager):
 
         self.client = retrying_client(client, cfg.retry) if cfg.retry else client
         self._session: AsyncClientSession | None = None
+
+    @cached_property
+    def grpc_channel(self):
+        """Open one gRPC channel on the session port when first needed."""
+        import grpc
+
+        channel = grpc.aio.insecure_channel(
+            f"127.0.0.1:{self.conn.port}", options=(("grpc.enable_http_proxy", 0),)
+        )
+        self.stack.push_async_callback(channel.close)
+        return channel
 
     async def __aenter__(self) -> Self:
         await self.start()

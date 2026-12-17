@@ -4,7 +4,9 @@ import {
   Context,
   withGQLClient,
 } from "@dagger.io/session"
+
 import { Client } from "./client.gen.js"
+import { closeStreams } from "./streams.js"
 
 export type CallbackFct = (client: Client) => Promise<void>
 
@@ -29,6 +31,10 @@ export async function connect(
       console.error("failed to check version compatibility:", e)
     }
 
-    return await cb(client)
+    try {
+      return await cb(client)
+    } finally {
+      closeStreams(gqlClient)
+    }
   })
 }

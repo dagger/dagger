@@ -424,7 +424,7 @@ func dockerSetup(ctx context.Context, t *testctx.T, dag *dagger.Client, opts con
 		)
 	dockerd, err := dockerd.Start(ctx)
 	require.NoError(t, err)
-	dockerHost, err := dockerd.Endpoint(ctx, core.ServiceEndpointOpts{Scheme: "tcp"})
+	dockerHost, err := serviceEndpointURL(ctx, dockerd, 0, "tcp")
 	require.NoError(t, err)
 
 	dockerc := core.NewQuery(dag).Container().From("docker:"+dockercTag).
@@ -471,7 +471,7 @@ func podmanSetup(ctx context.Context, t *testctx.T, dag *dagger.Client, opts con
 		)
 	podman, err := podman.Start(ctx)
 	require.NoError(t, err)
-	podmanHost, err := podman.Endpoint(ctx, core.ServiceEndpointOpts{Scheme: "tcp"})
+	podmanHost, err := serviceEndpointURL(ctx, podman, 0, "tcp")
 	require.NoError(t, err)
 
 	dockerc := base.

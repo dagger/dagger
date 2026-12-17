@@ -41,9 +41,7 @@ func (CachePersistenceSuite) TestExecKeepsTheInputOfAnUnchangedMount(ctx context
 		},
 	)
 	upstream := devEngineContainerAsService(engineCtr)
-	tunnel, err := core.NewQuery(c).Host().Tunnel(upstream).Start(ctx)
-	require.NoError(t, err)
-	endpoint, err := tunnel.Endpoint(ctx, core.ServiceEndpointOpts{Scheme: "tcp"})
+	_, endpoint, err := startTunnelURL(ctx, core.NewQuery(c), upstream, 0, "tcp")
 	require.NoError(t, err)
 	engineClient, err := dagger.Connect(ctx,
 		dagger.WithRunnerHost(endpoint),

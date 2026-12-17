@@ -87,17 +87,15 @@ ln -s /outside /data/link
 		},
 	)
 	engineService := devEngineContainerAsService(devEngine)
-	tunneledEngine, err := core.NewQuery(c).Host().Tunnel(engineService).Start(ctx)
+	tunneledEngine, endpoint, err := startTunnelURL(ctx, core.NewQuery(c), engineService, 0, "tcp")
 	require.NoError(t, err)
 	engineStopped := false
 	t.Cleanup(func() {
 		if !engineStopped {
-			_, _ = tunneledEngine.Stop(context.WithoutCancel(ctx))
+			_ = tunneledEngine.Stop(context.WithoutCancel(ctx))
 		}
 	})
 
-	endpoint, err := tunneledEngine.Endpoint(ctx, core.ServiceEndpointOpts{Scheme: "tcp"})
-	require.NoError(t, err)
 	nestedClient, err := dagger.Connect(ctx,
 		dagger.WithRunnerHost(endpoint),
 		dagger.WithLogOutput(testutil.ClientLogOutput(t)),
@@ -373,7 +371,7 @@ ln -s /outside /data/link
 	secondClientClosed = true
 	require.NoError(t, nestedClient.Close())
 	clientClosed = true
-	_, err = tunneledEngine.Stop(ctx)
+	err = tunneledEngine.Stop(ctx)
 	require.NoError(t, err)
 	engineStopped = true
 

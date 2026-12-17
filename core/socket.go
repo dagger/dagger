@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/dagger/dagger/dagql"
+	"github.com/dagger/dagger/dagql/call"
 	"github.com/dagger/dagger/engine"
 	enginetelemetry "github.com/dagger/dagger/engine/telemetry"
 	"github.com/dagger/dagger/internal/buildkit/session/sshforward"
@@ -42,6 +43,14 @@ const (
 	SocketKindSSHHandle  SocketKind = "ssh_handle"
 	SocketKindUnixOpaque SocketKind = "unix_opaque"
 	SocketKindHostIP     SocketKind = "host_ip"
+
+	// SocketKindServiceTCP is a TCP port of a service.
+	SocketKindServiceTCP SocketKind = "service_tcp"
+	// SocketKindServiceUnix is a unix socket in the container of a service.
+	SocketKindServiceUnix SocketKind = "service_unix"
+	// SocketKindStdioServer starts a process for each connection. The
+	// connection is the stdin and the stdout of the process.
+	SocketKindStdioServer SocketKind = "stdio_server"
 )
 
 type Socket struct {
@@ -50,6 +59,17 @@ type Socket struct {
 	URLVal         string
 	PortForwardVal PortForward
 	SourceClientID string
+
+	// Service runs the server of a service_tcp, service_unix or stdio_server
+	// socket.
+	Service dagql.ObjectResult[*Service]
+	// Owner is the composite service from which a client selected this
+	// socket. Its lifetime is separate from that of the backend above.
+	Owner dagql.ObjectResult[*Service]
+	// Port is the port of a service_tcp socket.
+	Port int
+	// Path is the path of a service_unix socket, in the service's container.
+	Path string
 }
 
 func (*Socket) Type() *ast.Type {
@@ -59,8 +79,12 @@ func (*Socket) Type() *ast.Type {
 	}
 }
 
-func (*Socket) TypeDescription() string {
-	return "A Unix or TCP/IP socket that can be mounted into a container."
+func (*Socket) TypeDefinition(view call.View) *ast.Definition {
+	description := "A Unix or TCP/IP socket that can be mounted into a container."
+	if AfterVersion(engine.ServiceEndpointsVersion).Contains(view) {
+		description = "A Unix or TCP/IP socket that can be mounted into a container, or that a client can connect to."
+	}
+	return &ast.Definition{Kind: ast.Object, Name: "Socket", Description: description}
 }
 
 func HostUnixSocketHandle(ctx context.Context, query *Query, path string) (dagql.SessionResourceHandle, error) {
@@ -75,18 +99,53 @@ type persistedSocketPayload struct {
 	Kind        SocketKind                  `json:"kind,omitempty"`
 	Handle      dagql.SessionResourceHandle `json:"handle,omitempty"`
 	PortForward PortForward                 `json:"portForward,omitempty"`
+
+	ServiceResultID uint64 `json:"serviceResultID,omitempty"`
+	OwnerResultID   uint64 `json:"ownerResultID,omitempty"`
+	Port            int    `json:"port,omitempty"`
+	Path            string `json:"path,omitempty"`
+
+	// A host socket of Host.service, as persistedServiceHostSocket keeps it.
+	URL            string `json:"url,omitempty"`
+	SourceClientID string `json:"sourceClientID,omitempty"`
 }
 
 func (socket *Socket) EncodePersistedObject(ctx context.Context, enc *dagql.PersistEncodeContext) (dagql.PersistedObjectEncoding, error) {
+	payload, err := encodeSocketPayload(enc, socket)
+	if err != nil {
+		return dagql.PersistedObjectEncoding{}, err
+	}
+	return encodePersistedObjectPayload(payload)
+}
+
+func encodeSocketPayload(enc *dagql.PersistEncodeContext, socket *Socket) (persistedSocketPayload, error) {
 	payload := persistedSocketPayload{}
 	if socket != nil {
 		payload.Kind = socket.Kind
 		payload.Handle = socket.Handle
 		if socket.Kind == SocketKindHostIP {
 			payload.PortForward = socket.PortForwardVal
+			payload.URL = socket.URLVal
+			payload.SourceClientID = socket.SourceClientID
 		}
+		if socket.Service.Self() != nil {
+			var err error
+			payload.ServiceResultID, err = encodePersistedObjectRef(enc, socket.Service, "socket service")
+			if err != nil {
+				return persistedSocketPayload{}, err
+			}
+		}
+		if socket.Owner.Self() != nil {
+			var err error
+			payload.OwnerResultID, err = encodePersistedObjectRef(enc, socket.Owner, "socket owner")
+			if err != nil {
+				return persistedSocketPayload{}, err
+			}
+		}
+		payload.Port = socket.Port
+		payload.Path = socket.Path
 	}
-	return encodePersistedObjectPayload(payload)
+	return payload, nil
 }
 
 func (*Socket) DecodePersistedObject(ctx context.Context, dec *dagql.PersistDecodeContext, payload json.RawMessage) (dagql.Typed, error) {
@@ -96,11 +155,52 @@ func (*Socket) DecodePersistedObject(ctx context.Context, dec *dagql.PersistDeco
 			return nil, fmt.Errorf("decode persisted socket payload: %w", err)
 		}
 	}
+	return decodeSocketPayload(ctx, dec, persisted)
+}
+
+func decodeSocketPayload(ctx context.Context, dec *dagql.PersistDecodeContext, persisted persistedSocketPayload) (*Socket, error) {
+	svc, err := loadPersistedObjectResultByResultID[*Service](ctx, dec, persisted.ServiceResultID, "socket service")
+	if err != nil {
+		return nil, err
+	}
+	owner, err := loadPersistedObjectResultByResultID[*Service](ctx, dec, persisted.OwnerResultID, "socket owner")
+	if err != nil {
+		return nil, err
+	}
 	return &Socket{
+		Owner:          owner,
 		Kind:           persisted.Kind,
 		Handle:         persisted.Handle,
 		PortForwardVal: persisted.PortForward,
+		URLVal:         persisted.URL,
+		SourceClientID: persisted.SourceClientID,
+		Service:        svc,
+		Port:           persisted.Port,
+		Path:           persisted.Path,
 	}, nil
+}
+
+func (socket *Socket) AttachDependencyResults(
+	_ context.Context,
+	_ dagql.AnyResult,
+	attach func(dagql.AnyResult) (dagql.AnyResult, error),
+) ([]dagql.AnyResult, error) {
+	if socket == nil {
+		return nil, nil
+	}
+	var deps []dagql.AnyResult
+	for _, ref := range []*dagql.ObjectResult[*Service]{&socket.Service, &socket.Owner} {
+		if ref.Self() == nil {
+			continue
+		}
+		svc, err := attachServiceResult(attach, *ref, "attach socket service")
+		if err != nil {
+			return nil, err
+		}
+		*ref = svc
+		deps = append(deps, svc)
+	}
+	return deps, nil
 }
 
 //nolint:dupl // symmetric with resolveSessionSecret; sharing hides Socket vs Secret semantics
@@ -160,11 +260,19 @@ func (socket *Socket) PortForward(ctx context.Context) (PortForward, error) {
 }
 
 func (socket *Socket) ForwardAgentClient(ctx context.Context) (sshforward.SSH_ForwardAgentClient, error) {
+	return socket.openHostStream(ctx, func(ctx context.Context, client sshforward.SSHClient) (sshforward.SSH_ForwardAgentClient, error) {
+		return client.ForwardAgent(ctx)
+	})
+}
+
+type openHostStreamFunc func(context.Context, sshforward.SSHClient) (sshforward.SSH_ForwardAgentClient, error)
+
+func (socket *Socket) openHostStream(ctx context.Context, open openHostStreamFunc) (sshforward.SSH_ForwardAgentClient, error) {
 	if socket == nil {
 		return nil, errors.New("socket is nil")
 	}
 	if socket.Handle == "" {
-		return socket.forwardAgentClient(ctx)
+		return socket.forwardAgentClient(ctx, open)
 	}
 
 	clientMetadata, err := engine.ClientMetadataFromContext(ctx)
@@ -192,7 +300,7 @@ func (socket *Socket) ForwardAgentClient(ctx context.Context) (sshforward.SSH_Fo
 		if !ok {
 			return nil, fmt.Errorf("resolve session socket %q: bound value for client %q is %T", socket.Handle, candidate.ClientID, candidate.Value)
 		}
-		stream, retry, err := resolved.forwardAgentClientFromSessionResourceCandidate(ctx)
+		stream, retry, err := resolved.forwardAgentClientFromSessionResourceCandidate(ctx, open)
 		if err == nil {
 			return stream, nil
 		}
@@ -208,7 +316,7 @@ func (socket *Socket) ForwardAgentClient(ctx context.Context) (sshforward.SSH_Fo
 	return nil, fmt.Errorf("resolve session socket %q: no available client binding", socket.Handle)
 }
 
-func (socket *Socket) forwardAgentClient(ctx context.Context) (sshforward.SSH_ForwardAgentClient, error) {
+func (socket *Socket) forwardAgentClient(ctx context.Context, open openHostStreamFunc) (sshforward.SSH_ForwardAgentClient, error) {
 	if socket == nil {
 		return nil, errors.New("socket is nil")
 	}
@@ -229,14 +337,14 @@ func (socket *Socket) forwardAgentClient(ctx context.Context) (sshforward.SSH_Fo
 	outgoingMD, _ := metadata.FromOutgoingContext(ctx)
 	outgoingMD = outgoingMD.Copy()
 	outgoingMD.Set(engine.SocketURLEncodedKey, socket.URLVal)
-	stream, err := sshforward.NewSSHClient(conn).ForwardAgent(metadata.NewOutgoingContext(ctx, outgoingMD))
+	stream, err := open(metadata.NewOutgoingContext(ctx, outgoingMD), sshforward.NewSSHClient(conn))
 	if err != nil {
 		return nil, err
 	}
 	return stream, nil
 }
 
-func (socket *Socket) forwardAgentClientFromSessionResourceCandidate(ctx context.Context) (sshforward.SSH_ForwardAgentClient, bool, error) {
+func (socket *Socket) forwardAgentClientFromSessionResourceCandidate(ctx context.Context, open openHostStreamFunc) (sshforward.SSH_ForwardAgentClient, bool, error) {
 	if socket == nil {
 		return nil, false, errors.New("socket is nil")
 	}
@@ -262,7 +370,7 @@ func (socket *Socket) forwardAgentClientFromSessionResourceCandidate(ctx context
 	outgoingMD, _ := metadata.FromOutgoingContext(ctx)
 	outgoingMD = outgoingMD.Copy()
 	outgoingMD.Set(engine.SocketURLEncodedKey, socket.URLVal)
-	stream, err := sshforward.NewSSHClient(conn).ForwardAgent(metadata.NewOutgoingContext(ctx, outgoingMD))
+	stream, err := open(metadata.NewOutgoingContext(ctx, outgoingMD), sshforward.NewSSHClient(conn))
 	if err != nil {
 		_, active, lookupErr := query.SpecificClientAttachableConn(ctx, socket.SourceClientID, SpecificClientAttachableConnOpts{
 			IfAvailable: true,
@@ -372,6 +480,9 @@ func (socket *Socket) MountSSHAgent(ctx context.Context) (string, func() error, 
 				cancel(nil)
 			}
 		}()
+		if socket.Service.Self() != nil || socket.Owner.Self() != nil {
+			return ServeSocket(egCtx, l, socket)
+		}
 		for {
 			conn, err := l.Accept()
 			if err != nil {

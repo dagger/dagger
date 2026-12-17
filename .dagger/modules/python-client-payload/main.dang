@@ -116,6 +116,7 @@ type PythonClientPayload {
         "pyproject.toml",
         "uv.lock",
         "src/**/*.py",
+        "src/**/*.pyi",
         "src/**/*.typed",
         "codegen/",
         "runtime/",

@@ -70,6 +70,7 @@ type DaggerDev {
       ]).sync
       plugins: directory
         .withFile("protoc-gen-go", goTool("google.golang.org/protobuf", "v1.34.2", "cmd/protoc-gen-go"))
+        .withFile("protoc-gen-go-grpc", goTool("google.golang.org/grpc/cmd/protoc-gen-go-grpc", "v1.6.2", "."))
         .withFile("protoc-gen-gogo", goTool("github.com/gogo/protobuf", "v1.3.2", "protoc-gen-gogo"))
         .withFile("protoc-gen-gogoslick", goTool("github.com/gogo/protobuf", "v1.3.2", "protoc-gen-gogoslick"))
         .withFile("protoc-gen-gogofaster", goTool("github.com/gogo/protobuf", "v1.3.2", "protoc-gen-gogofaster"))

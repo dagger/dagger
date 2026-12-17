@@ -9,7 +9,7 @@ declare(strict_types=1);
 namespace Dagger;
 
 /**
- * A Unix or TCP/IP socket that can be mounted into a container.
+ * A Unix or TCP/IP socket that can be mounted into a container, or that a client can connect to.
  */
 class Socket extends Client\AbstractObject implements Client\IdAble, Node
 {
@@ -20,5 +20,14 @@ class Socket extends Client\AbstractObject implements Client\IdAble, Node
     {
         $leafQueryBuilder = new \Dagger\Client\QueryBuilder('id');
         return new \Dagger\Id((string)$this->queryLeaf($leafQueryBuilder, 'id'));
+    }
+
+    /**
+     * An endpoint that connects to this socket. Add it to a service with Service.withEndpoint.
+     */
+    public function asServiceEndpoint(): ServiceEndpoint
+    {
+        $innerQueryBuilder = new \Dagger\Client\QueryBuilder('asServiceEndpoint');
+        return new \Dagger\ServiceEndpoint($this->client, $this->queryBuilderChain->chain($innerQueryBuilder));
     }
 }

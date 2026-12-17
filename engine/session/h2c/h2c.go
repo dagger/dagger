@@ -45,10 +45,12 @@ func (s TunnelListenerAttachable) Listen(srv TunnelListener_ListenServer) error 
 	if err != nil {
 		return err
 	}
-	return s.serveListener(srv, l)
+	return s.serveListener(srv, l, req.GetCloseWrite())
 }
 
-func (s TunnelListenerAttachable) serveListener(srv TunnelListener_ListenServer, l net.Listener) error {
+// serveListener serves the connections of l. With closeWrite, it tells the
+// engine when a client closes its write direction.
+func (s TunnelListenerAttachable) serveListener(srv TunnelListener_ListenServer, l net.Listener, closeWrite bool) error {
 	slog := slog.SpanLogger(s.rootCtx, InstrumentationLibrary)
 	defer l.Close()
 	err := srv.Send(&ListenResponse{
@@ -115,8 +117,18 @@ func (s TunnelListenerAttachable) serveListener(srv TunnelListener_ListenServer,
 					data := make([]byte, 1024)
 					n, err := conn.Read(data)
 					if err != nil {
+						if errors.Is(err, io.EOF) && closeWrite {
+							// The client closed its write direction. Tell
+							// the upstream, which can still answer.
+							sendL.Lock()
+							err = srv.Send(&ListenResponse{ConnId: connID, CloseWrite: true})
+							sendL.Unlock()
+							if err != nil {
+								slog.Warn("listener send close write error", "error", err)
+							}
+							return
+						}
 						if errors.Is(err, io.EOF) || errors.Is(err, net.ErrClosed) {
-							// conn closed
 							return
 						}
 

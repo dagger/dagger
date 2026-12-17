@@ -296,8 +296,9 @@ func (c *Client) ListenHostToContainer(
 	}
 
 	err = listener.Send(&h2c.ListenRequest{
-		Addr:     hostListenAddr,
-		Protocol: proto,
+		Addr:       hostListenAddr,
+		Protocol:   proto,
+		CloseWrite: true,
 	})
 	if err != nil {
 		err = fmt.Errorf("failed to send listen request: %w", err)
@@ -314,7 +315,16 @@ func (c *Client) ListenHostToContainer(
 
 	conns := map[string]net.Conn{}
 	connsL := &sync.Mutex{}
-	sendL := &sync.Mutex{}
+	var sendL sync.Mutex
+	closing := false
+	send := func(req *h2c.ListenRequest) error {
+		sendL.Lock()
+		defer sendL.Unlock()
+		if closing {
+			return nil
+		}
+		return listener.Send(req)
+	}
 
 	wg := new(sync.WaitGroup)
 	wg.Add(2)
@@ -358,6 +368,13 @@ func (c *Client) ListenHostToContainer(
 				continue
 			}
 
+			if res.GetCloseWrite() {
+				if cw, ok := conn.(interface{ CloseWrite() error }); ok {
+					_ = cw.CloseWrite()
+				}
+				continue
+			}
+
 			if !found {
 				// Only the initial, empty announcement opens a connection.
 				// Data can still arrive after its upstream has closed; it must
@@ -368,12 +385,7 @@ func (c *Client) ListenHostToContainer(
 				conn, err = c.Dialer.DialContext(ctx, proto, upstream)
 				if err != nil {
 					slog.WarnContext(ctx, "failed to dial", "proto", proto, "upstream", upstream, "err", err)
-					sendL.Lock()
-					err = listener.Send(&h2c.ListenRequest{
-						ConnId: connID,
-						Close:  true,
-					})
-					sendL.Unlock()
+					err = send(&h2c.ListenRequest{ConnId: connID, Close: true})
 					if err != nil {
 						return
 					}
@@ -402,30 +414,13 @@ func (c *Client) ListenHostToContainer(
 						delete(conns, connID)
 						connsL.Unlock()
 
-						sendL.Lock()
-						err := listener.Send(&h2c.ListenRequest{ConnId: connID, Close: true})
-						sendL.Unlock()
+						err := send(&h2c.ListenRequest{ConnId: connID, Close: true})
 						if err != nil {
 							cancel(fmt.Errorf("send tunnel close: %w", err))
 						}
 					}()
 
-					data := make([]byte, 32*1024)
-					for {
-						n, readErr := conn.Read(data)
-						if n > 0 {
-							sendL.Lock()
-							err := listener.Send(&h2c.ListenRequest{ConnId: connID, Data: data[:n]})
-							sendL.Unlock()
-							if err != nil {
-								cancel(fmt.Errorf("send tunnel data: %w", err))
-								return
-							}
-						}
-						if readErr != nil {
-							return
-						}
-					}
+					sendTunnelData(conn, connID, send, cancel)
 				}()
 			}
 
@@ -440,11 +435,38 @@ func (c *Client) ListenHostToContainer(
 		}
 	}()
 
-	return listenRes, func() error {
-		cancel(errors.New("listen host to container done"))
+	return listenRes, sync.OnceValue(func() error {
+		// EOF tells the host to close its listener. Its reply ends the
+		// receive loop only after the port is free. Bound the wait in case
+		// either side is blocked writing to an unresponsive peer.
+		timer := time.AfterFunc(time.Second, func() {
+			cancel(errors.New("timed out closing host listener"))
+		})
+		defer timer.Stop()
+		sendL.Lock()
+		closing = true
+		_ = listener.CloseSend()
+		sendL.Unlock()
 		wg.Wait()
 		return nil
-	}, nil
+	}), nil
+}
+
+// A read error ends only this connection. A send error breaks the shared stream.
+func sendTunnelData(conn net.Conn, connID string, send func(*h2c.ListenRequest) error, cancel context.CancelCauseFunc) {
+	data := make([]byte, 32*1024)
+	for {
+		n, readErr := conn.Read(data)
+		if n > 0 {
+			if err := send(&h2c.ListenRequest{ConnId: connID, Data: data[:n]}); err != nil {
+				cancel(fmt.Errorf("send tunnel data: %w", err))
+				return
+			}
+		}
+		if readErr != nil {
+			return
+		}
+	}
 }
 
 func (c *Client) GetCredential(ctx context.Context, protocol, host, path string) (*git.CredentialInfo, error) {

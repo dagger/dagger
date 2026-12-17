@@ -130,14 +130,11 @@ func (DockerfileSuite) TestDockerBuildSecurityPolicy(ctx context.Context, t *tes
 		}
 		return cfg
 	}))
-	engineSvc, err := core.NewQuery(c).Host().Tunnel(devEngineContainerAsService(engine)).Start(ctx)
+	engineSvc, endpoint, err := startTunnelURL(ctx, core.NewQuery(c), devEngineContainerAsService(engine), 0, "tcp")
 	require.NoError(t, err)
 	t.Cleanup(func() {
-		_, _ = engineSvc.Stop(ctx)
+		_ = engineSvc.Stop(ctx)
 	})
-
-	endpoint, err := engineSvc.Endpoint(ctx, core.ServiceEndpointOpts{Scheme: "tcp"})
-	require.NoError(t, err)
 
 	c2, err := dagger.Connect(
 		ctx,

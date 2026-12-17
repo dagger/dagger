@@ -83,11 +83,9 @@ func withTestregMirror(cfg config.Config, testreg config.RegistryConfig) config.
 }
 
 func testImagePull(ctx context.Context, t *testctx.T, c *dagger.Client, devEngine *core.Container, cacheVolume *core.CacheVolume) {
-	engineSvc, err := core.NewQuery(c).Host().Tunnel(devEngineContainerAsService(devEngine)).Start(ctx)
+	engineSvc, endpoint, err := startTunnelURL(ctx, core.NewQuery(c), devEngineContainerAsService(devEngine), 0, "tcp")
 	require.NoError(t, err)
-	t.Cleanup(func() { _, _ = engineSvc.Stop(ctx) })
-	endpoint, err := engineSvc.Endpoint(ctx, core.ServiceEndpointOpts{Scheme: "tcp"})
-	require.NoError(t, err)
+	t.Cleanup(func() { _ = engineSvc.Stop(ctx) })
 	c2, err := dagger.Connect(
 		ctx,
 		dagger.WithRunnerHost(endpoint),

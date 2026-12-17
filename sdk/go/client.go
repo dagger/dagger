@@ -3,12 +3,14 @@ package dagger
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"sync"
 
 	"github.com/Khan/genqlient/graphql"
 	"github.com/vektah/gqlparser/v2/gqlerror"
+	"google.golang.org/grpc"
 
 	"dagger.io/dagger/engineconn"
 )
@@ -149,6 +151,16 @@ func Connect(ctx context.Context, opts ...ClientOpt) (*Client, error) {
 // GraphQLClient returns the underlying graphql.Client
 func (c *Client) GraphQLClient() graphql.Client {
 	return connectionGraphQLClient{c}
+}
+
+// GRPCConn returns the session connection shared by streaming SDK packages.
+// The client owns the connection and closes it on Close.
+func (c *Client) GRPCConn() (grpc.ClientConnInterface, error) {
+	streams, ok := c.conn.(engineconn.GRPCProvider)
+	if !ok {
+		return nil, fmt.Errorf("engine connection %T does not support streams", c.conn)
+	}
+	return streams.GRPCConn()
 }
 
 // Close the engine connection

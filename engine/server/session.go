@@ -2632,7 +2632,9 @@ func (srv *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 // the client handshake uses, and every other request is a root client, so each
 // client that connects starts its own session.
 func (srv *Server) ServeHTTPToNewSession(w http.ResponseWriter, r *http.Request) {
-	if r.ProtoMajor == 2 && strings.HasPrefix(r.Header.Get("content-type"), "application/grpc") {
+	if r.ProtoMajor == 2 && strings.HasPrefix(r.Header.Get("content-type"), "application/grpc") &&
+		// A client's streams are calls of its session, as its queries are.
+		!strings.HasPrefix(r.URL.Path, engine.StreamPathPrefix) {
 		srv.newSessionGRPCOnce.Do(func() {
 			srv.newSessionGRPC = grpc.NewServer()
 			srv.Register(srv.newSessionGRPC)
@@ -2966,6 +2968,9 @@ func (srv *Server) serveClientEndpoints(w http.ResponseWriter, r *http.Request, 
 	mixedIn := len(sess.endpoints) > 0
 	sess.endpointMu.RUnlock()
 	switch path := r.URL.Path; {
+	case strings.HasPrefix(path, engine.StreamPathPrefix):
+		srv.serveStream(w, r.WithContext(sess.withClosingCancel(r.Context())))
+		return
 	case mixedIn:
 	case path == engine.QueryEndpoint:
 		httpHandlerFunc(srv.serveQuery, client).ServeHTTP(w, r)
@@ -3178,6 +3183,42 @@ func queryRequestSpanAttrs(ctx context.Context, md *engine.ClientMetadata) []att
 	return attrs
 }
 
+// clientRequestContext installs the client state shared by GraphQL queries
+// and socket streams after each handler starts its own request span.
+func (srv *Server) clientRequestContext(ctx context.Context, client *clientRuntime) context.Context {
+	sess := client.daggerSession
+	// Install the session-owned logger and lifecycle-bound client meter provider.
+	ctx = telemetry.WithLoggerProvider(ctx, sess.loggerProvider)
+	ctx = telemetry.WithMeterProvider(ctx, client.meterProvider)
+	ctx = enginetel.WithWorkloadReadings(ctx, client.workloadReadings)
+	ctx = enginetel.WithWorkloadTracer(ctx, sess.workloadTracerProvider)
+	ctx = enginetel.WithWorkloadUses(ctx, sess.workloadUses)
+
+	ctx = dagql.ContextWithOperationLeaseProvider(ctx, dagql.OperationLeaseProviderFunc(func(ctx context.Context) (context.Context, func(context.Context) error, error) {
+		if leaseID, ok := leases.FromContext(ctx); ok && leaseID != "" {
+			return ctx, func(context.Context) error { return nil }, nil
+		}
+		return bkcache.WithLazyLease(ctx, srv.leaseManager, bkcache.MakeTemporary)
+	}))
+
+	// make query available via context to all APIs
+	ctx = core.ContextWithQuery(ctx, client.dagqlRoot)
+	if client.fnCall != nil && client.fnCall.ResultScope != nil {
+		ctx = dagql.WithResultScope(ctx, client.fnCall.ResultScope)
+	}
+	// A module client's calls are made under the function call it answers.
+	if caller := client.fnCall.CallerRecipe(); caller != "" {
+		ctx = dagql.ContextWithCallerRecipe(ctx, caller)
+	}
+	// Its part reads count as reads made under that call.
+	ctx = dagql.ContextWithReadScope(ctx, client.fnCall.ReadScope())
+
+	// A module client's typedef constructors name the module's declarations
+	// by the module's rules, even when the client declared a core view of
+	// its own (see initializeClientRuntime).
+	return client.withModuleNaming(ctx)
+}
+
 func (srv *Server) serveQuery(w http.ResponseWriter, r *http.Request, client *clientRuntime) (rerr error) {
 	sess := client.daggerSession
 
@@ -3263,36 +3304,7 @@ func (srv *Server) serveQuery(w http.ResponseWriter, r *http.Request, client *cl
 		}
 	}
 
-	// Install the session-owned logger and lifecycle-bound client meter provider.
-	ctx = telemetry.WithLoggerProvider(ctx, sess.loggerProvider)
-	ctx = telemetry.WithMeterProvider(ctx, client.meterProvider)
-	ctx = enginetel.WithWorkloadReadings(ctx, client.workloadReadings)
-	ctx = enginetel.WithWorkloadTracer(ctx, sess.workloadTracerProvider)
-	ctx = enginetel.WithWorkloadUses(ctx, sess.workloadUses)
-
-	ctx = dagql.ContextWithOperationLeaseProvider(ctx, dagql.OperationLeaseProviderFunc(func(ctx context.Context) (context.Context, func(context.Context) error, error) {
-		if leaseID, ok := leases.FromContext(ctx); ok && leaseID != "" {
-			return ctx, func(context.Context) error { return nil }, nil
-		}
-		return bkcache.WithLazyLease(ctx, srv.leaseManager, bkcache.MakeTemporary)
-	}))
-
-	// make query available via context to all APIs
-	ctx = core.ContextWithQuery(ctx, client.dagqlRoot)
-	if client.fnCall != nil && client.fnCall.ResultScope != nil {
-		ctx = dagql.WithResultScope(ctx, client.fnCall.ResultScope)
-	}
-	// A module client's calls are made under the function call it answers.
-	if caller := client.fnCall.CallerRecipe(); caller != "" {
-		ctx = dagql.ContextWithCallerRecipe(ctx, caller)
-	}
-	// Its part reads count as reads made under that call.
-	ctx = dagql.ContextWithReadScope(ctx, client.fnCall.ReadScope())
-
-	// A module client's typedef constructors name the module's declarations
-	// by the module's rules, even when the client declared a core view of
-	// its own (see initializeClientRuntime).
-	ctx = client.withModuleNaming(ctx)
+	ctx = srv.clientRequestContext(ctx, client)
 
 	var profServeOp *wcprof.Op
 	if profiling {

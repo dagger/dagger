@@ -34,8 +34,9 @@ func (CachePersistenceSuite) TestStopDuringSlowGC(ctx context.Context, t *testct
 	)
 
 	type engine struct {
-		upstream, tunnel *core.Service
-		client           *dagger.Client
+		upstream *core.Service
+		tunnel   *core.HostTunnel
+		client   *dagger.Client
 	}
 
 	start := func(ctx context.Context, t *testctx.T, c *dagger.Client, stateKey string, slow bool) engine {
@@ -76,9 +77,7 @@ func (CachePersistenceSuite) TestStopDuringSlowGC(ctx context.Context, t *testct
 			},
 		)
 		upstream := devEngineContainerAsService(ctr)
-		tunnel, err := core.NewQuery(c).Host().Tunnel(upstream).Start(ctx)
-		require.NoError(t, err)
-		endpoint, err := tunnel.Endpoint(ctx, core.ServiceEndpointOpts{Scheme: "tcp"})
+		tunnel, endpoint, err := startTunnelURL(ctx, core.NewQuery(c), upstream, 0, "tcp")
 		require.NoError(t, err)
 		client, err := dagger.Connect(ctx,
 			dagger.WithRunnerHost(endpoint),
@@ -96,7 +95,7 @@ func (CachePersistenceSuite) TestStopDuringSlowGC(ctx context.Context, t *testct
 		_, err := e.upstream.Stop(ctx)
 		took := time.Since(began)
 		require.NoError(t, err)
-		_, err = e.tunnel.Stop(ctx, core.ServiceStopOpts{Kill: true})
+		err = e.tunnel.Stop(ctx)
 		require.NoError(t, err)
 		lines, err := core.NewQuery(c).Container().From(alpineImage).
 			WithMountedCache("/var/lib/dagger", core.NewQuery(c).CacheVolume(stateKey)).

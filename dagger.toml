@@ -55,6 +55,7 @@ generate = [
   "internal/**",
   "docs/current_docs/reference/cli",
   "sdk/go/engineconn",
+  "sdk/go/engineconn/streams",
 ]
 test = ["e2e/**", "hack/sdl-diff", "internal/fastbolt"]
 

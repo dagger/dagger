@@ -42,6 +42,8 @@ dependencies = [
     "opentelemetry-exporter-otlp-proto-http>=1.23.0",
     "opentelemetry-instrumentation-logging>=0.54b1",
     "exceptiongroup>=1.3.0",
+    "grpcio>=1.76.0",
+    "protobuf>=6.31.1",
 ]
 
 [project.urls]
@@ -68,6 +70,8 @@ dev = [
     # docs
     "sphinx>=7.2.6",
     "sphinx-rtd-theme>=2.0.0",
+    "types-grpcio>=1.85.0.20261122",
+    "types-protobuf>=7.35.1.20261122",
 ]
 
 [tool.uv.sources]

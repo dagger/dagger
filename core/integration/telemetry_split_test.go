@@ -247,7 +247,7 @@ func telemetrySplitEngineBase(c *dagger.Client, released bool) *core.Container {
 // telemetrySplitClient is a container running cli against the engine, with
 // the fake Cloud as its Dagger Cloud and a token for it.
 func telemetrySplitClient(ctx context.Context, t *testctx.T, c *dagger.Client, cli *core.File, engine *core.Service, cloud telemetrySplitCloud) *core.Container {
-	endpoint, err := engine.Endpoint(ctx, core.ServiceEndpointOpts{Port: 1234, Scheme: "tcp"})
+	endpoint, err := serviceEndpointURL(ctx, engine, 1234, "tcp")
 	require.NoError(t, err)
 	return cloud.bind(core.NewQuery(c).Container().From(alpineImage)).
 		WithServiceBinding("dev-engine", engine).
@@ -680,7 +680,7 @@ func (ClientSuite) TestEngineTelemetryCloudOAuthRefresh(ctx context.Context, t *
 	engine, err := devEngineContainerAsService(telemetrySplitEngine(c, devEngineContainer(c), cloud).
 		WithEnvVariable("DAGGER_CLOUD_AUTH_URL", "http://cloud:8080/"+cloud.eventsID+"/engine")).Start(ctx)
 	require.NoError(t, err)
-	endpoint, err := engine.Endpoint(ctx, core.ServiceEndpointOpts{Port: 1234, Scheme: "tcp"})
+	endpoint, err := serviceEndpointURL(ctx, engine, 1234, "tcp")
 	require.NoError(t, err)
 
 	markerID := rand.Text()

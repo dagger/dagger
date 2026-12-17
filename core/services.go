@@ -91,6 +91,9 @@ type RunningService struct {
 	// Host is the hostname used to reach the service.
 	Host string
 
+	// Endpoint name to the registered DNS name of its separate IP-level backend.
+	endpointFQDNs map[string]string
+
 	// Ports lists the ports bound by the service.
 	//
 	// For a Container service, this is simply the list of exposed ports.
@@ -117,6 +120,10 @@ type RunningService struct {
 
 	// The runc container ID, if any
 	ContainerID string
+
+	// EndpointAddrs is the address of each endpoint of a host tunnel, by
+	// endpoint name.
+	EndpointAddrs map[string]string
 
 	refsMu                sync.Mutex
 	refs                  []bkcache.Ref
