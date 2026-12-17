@@ -20,6 +20,13 @@ func (obj *persistedSelfReference) InitializeResultReference(self AnyResult) {
 		obj.Base = self
 	}
 }
+func (obj *persistedSelfReference) CopyWithoutResultReference() Typed {
+	cp := *obj
+	if obj.Base != nil && obj.Base.Unwrap() == Typed(obj) {
+		cp.Base = nil
+	}
+	return &cp
+}
 func (obj *persistedSelfReference) AttachDependencyResults(_ context.Context, self AnyResult, _ func(AnyResult) (AnyResult, error)) ([]AnyResult, error) {
 	obj.InitializeResultReference(self)
 	return nil, nil
