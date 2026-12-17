@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"strings"
 
+	"dagger.io/dagger/core"
+
 	"github.com/dagger/testctx"
 	"github.com/stretchr/testify/require"
 )
@@ -127,7 +129,43 @@ kind = "dang"
 source = "./entrypoint"
 `).
 		WithNewFile(".dagger/modules/app/entrypoint/main.dang", fmt.Sprintf(dependencyEntrypoint, ""))
+	requireEntrypointOnlyDependency(ctx, t, ctr)
+}
 
+// An entrypoint's dang.toml can declare its dependencies too, as a native
+// module's does, and they feed only the entrypoint. They come from the
+// dang.toml that governs the entrypoint, alone: the modules of a file above
+// it don't leak in. A relative source is relative to the file. A name the
+// manifest declares too is refused.
+func (ModuleSuite) TestDangModuleEntrypointDangTomlDependencies(ctx context.Context, t *testctx.T) {
+	c := connect(ctx, t)
+	const ghost = "[imports.Dagger]\ndagger = \"v1.0.0-beta.32\"\n\n[imports.Dagger.modules.ghost]\nsource = \"./ghost\"\n"
+	const manifest = "name = \"app\"\n\n[entrypoint]\nkind = \"dang\"\nsource = \"./entrypoint\"\n"
+	ctr := goGitBase(t, c).
+		WithNewFile("dagger.toml", "[modules.app]\nsource = \".dagger/modules/app\"\n").
+		WithNewFile(".dagger/modules/dang.toml", ghost).
+		WithNewFile(".dagger/modules/dep/dagger-module.toml", "name = \"dep\"\n\n[runtime]\nsource = \"dang\"\n").
+		WithNewFile(".dagger/modules/dep/main.dang", "type Dep {\n  pub greeting: String! {\n    \"hello from dep\"\n  }\n}\n").
+		WithNewFile(".dagger/modules/app/dagger-module.toml", manifest).
+		WithNewFile(".dagger/modules/app/dang.toml", ghost).
+		WithNewFile(".dagger/modules/app/entrypoint/dang.toml", "[imports.Dagger]\ndagger = \"v1.0.0-beta.32\"\n\n[imports.Dagger.modules.dep]\nsource = \"../../dep\"\n").
+		WithNewFile(".dagger/modules/app/entrypoint/main.dang", fmt.Sprintf(dependencyEntrypoint, ""))
+	requireEntrypointOnlyDependency(ctx, t, ctr)
+
+	t.Run("declared in the manifest too", func(ctx context.Context, t *testctx.T) {
+		_, err := ctr.
+			WithNewFile(".dagger/modules/app/dagger-module.toml", "name = \"app\"\n\n[[dependencies]]\nname = \"dep\"\nsource = \"../dep\"\n\n[entrypoint]\nkind = \"dang\"\nsource = \"./entrypoint\"\n").
+			With(daggerCallAt("app", "greet")).
+			Sync(ctx)
+		requireErrOut(t, err, `dependency "dep" is declared in both dagger-module.toml and`)
+	})
+}
+
+// requireEntrypointOnlyDependency asserts that the app module's entrypoint
+// reaches its dependency dep, which the module's own schema and dependencies
+// leave out.
+func requireEntrypointOnlyDependency(ctx context.Context, t *testctx.T, ctr *core.Container) {
+	t.Helper()
 	out, err := ctr.With(daggerCallAt("app", "greet")).Stdout(ctx)
 	require.NoError(t, err)
 	require.Equal(t, "hello from dep", strings.TrimSpace(out), "the entrypoint reaches its dependency")

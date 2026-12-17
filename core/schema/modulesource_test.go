@@ -496,6 +496,86 @@ func TestDangSDKVersionMutations(t *testing.T) {
 	}
 }
 
+// A native module is written back as a version 2 manifest with a native
+// entrypoint, and stops being native when its SDK changes away from Dang.
+func TestNativeManifestModuleSource(t *testing.T) {
+	ctx, s, src := versionMutationSource(t, nil)
+	src.NativeManifest = true
+
+	got, err := s.moduleSourceWithSDK(ctx, src, struct{ Source string }{"dang"})
+	require.NoError(t, err)
+	require.True(t, got.NativeManifest)
+	cfg, err := s.buildModuleConfig(got)
+	require.NoError(t, err)
+	out, err := modules.MarshalModuleConfigForFilename(cfg, modules.Filename)
+	require.NoError(t, err)
+	require.Equal(t, "name = \"tiny\"\n\n[entrypoint]\n  kind = \"native\"\n", string(out))
+
+	got, err = s.moduleSourceWithSDK(ctx, src, struct{ Source string }{""})
+	require.NoError(t, err)
+	require.False(t, got.NativeManifest)
+}
+
+// The readers that load no module context find a Dang entrypoint's dang.toml
+// as the engine does: the nearest from the entrypoint directory up to the
+// module directory, never asking above it, and none for an entrypoint outside
+// the module.
+func TestEntrypointDangDependenciesFrom(t *testing.T) {
+	declares := func(name, source string) string {
+		return fmt.Sprintf("[imports.Dagger]\ndagger = \"v1.0.0-beta.32\"\n[imports.Dagger.modules.%s]\nsource = %q\n", name, source)
+	}
+	for _, tc := range []struct {
+		name   string
+		source string
+		files  map[string]string
+		want   []*modules.ModuleConfigDependency
+	}{
+		{
+			name:   "the entrypoint directory's own",
+			source: "./entrypoint/dang",
+			files: map[string]string{
+				"entrypoint/dang/dang.toml": declares("dep", "../../../dep"),
+				"dang.toml":                 declares("parent", "../parent"),
+			},
+			want: []*modules.ModuleConfigDependency{{Name: "dep", Source: "../dep"}},
+		},
+		{
+			name:   "the nearest above it",
+			source: "./entrypoint/dang",
+			files:  map[string]string{"entrypoint/dang.toml": declares("dep", "../../dep")},
+			want:   []*modules.ModuleConfigDependency{{Name: "dep", Source: "../dep"}},
+		},
+		{
+			name:   "none above the module directory",
+			source: "./entrypoint",
+			files:  map[string]string{"../dang.toml": declares("dep", "./dep")},
+		},
+		{
+			name:   "an entrypoint outside the module",
+			source: "github.com/dagger/go-sdk/entrypoint@v1",
+			files:  map[string]string{"dang.toml": declares("dep", "../dep")},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var asked []string
+			deps, err := entrypointDangDependenciesFrom(
+				&modules.ModuleEntrypointConfig{Kind: modules.ModuleEntrypointKindDang, Source: tc.source},
+				func(p string) (bool, error) {
+					asked = append(asked, p)
+					_, ok := tc.files[p]
+					return ok, nil
+				},
+				func(p string) ([]byte, error) { return []byte(tc.files[p]), nil },
+			)
+			require.NoError(t, err)
+			require.Equal(t, tc.want, deps)
+			for _, p := range asked {
+				require.True(t, filepath.IsLocal(p), "asked %s, above the module directory", p)
+			}
+		})
+	}
+}
+
 func TestDangVersionOverrideScopedMutation(t *testing.T) {
 	ctx, s, original := versionMutationSource(t, nil)
 	dag, err := core.CurrentDagqlServer(ctx)

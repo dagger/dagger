@@ -46,6 +46,19 @@ source = "./entrypoint"
 	require.Nil(t, cfg.SDK)
 }
 
+func TestParseNativeModuleManifest(t *testing.T) {
+	t.Parallel()
+
+	for _, entrypoint := range []string{"kind = \"native\"\n", "kind = \"native\"\nsource = \"\"\n"} {
+		cfg, err := ParseModuleConfigForFilename([]byte("name = \"ci\"\n\n[entrypoint]\n"+entrypoint), Filename)
+		require.NoError(t, err)
+		require.Equal(t, "ci", cfg.Name)
+		require.Nil(t, cfg.Entrypoint)
+		require.Equal(t, &SDK{Source: "dang"}, cfg.SDK)
+		require.True(t, cfg.NativeManifest)
+	}
+}
+
 // A version 2 manifest accepts an include key and ignores it, so a manifest
 // written for an engine that read it still loads, and the engine writes none
 // back: the entrypoint's sources member returns the files outside the module.
@@ -325,6 +338,16 @@ func TestParseModuleManifestV2RejectsInvalidFields(t *testing.T) {
 			name: "missing source",
 			cfg:  "name = \"tiny\"\n[entrypoint]\nkind = \"dang\"\n",
 			want: "requires entrypoint.source",
+		},
+		{
+			name: "native with source",
+			cfg:  "name = \"tiny\"\n[entrypoint]\nkind = \"native\"\nsource = \".\"\n",
+			want: "does not support entrypoint.source",
+		},
+		{
+			name: "native with dependencies",
+			cfg:  "name = \"tiny\"\n[entrypoint]\nkind = \"native\"\n[[dependencies]]\nname = \"dep\"\nsource = \"../dep\"\n",
+			want: "does not support dependencies",
 		},
 		{
 			name: "unknown field",

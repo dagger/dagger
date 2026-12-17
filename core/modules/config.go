@@ -8,6 +8,7 @@ import (
 	"reflect"
 	"strings"
 
+	"github.com/dagger/dagger/core/sdk/sdkmeta"
 	"github.com/dagger/dagger/engine"
 	toml "github.com/pelletier/go-toml"
 	"github.com/vektah/gqlparser/v2/ast"
@@ -121,13 +122,20 @@ func parseModuleManifestV2TOML(tree *toml.Tree) (*ModuleConfigWithUserFields, er
 		return nil, fmt.Errorf("%s manifest version 2 requires name", Filename)
 	}
 	switch manifest.Entrypoint.Kind {
-	case ModuleEntrypointKindDang:
+	case ModuleEntrypointKindDang, ModuleEntrypointKindNative:
 	case "":
 		return nil, fmt.Errorf("%s manifest version 2 requires entrypoint.kind", Filename)
 	default:
 		return nil, fmt.Errorf("%s manifest version 2 has unsupported entrypoint kind %q", Filename, manifest.Entrypoint.Kind)
 	}
-	if strings.TrimSpace(manifest.Entrypoint.Source) == "" {
+	native := manifest.Entrypoint.Kind == ModuleEntrypointKindNative
+	hasSource := strings.TrimSpace(manifest.Entrypoint.Source) != ""
+	switch {
+	case native && hasSource:
+		return nil, fmt.Errorf("%s entrypoint kind %q does not support entrypoint.source", Filename, ModuleEntrypointKindNative)
+	case native && tree.Has("dependencies"):
+		return nil, fmt.Errorf("%s entrypoint kind %q does not support dependencies: declare them in dang.toml", Filename, ModuleEntrypointKindNative)
+	case !native && !hasSource:
 		return nil, fmt.Errorf("%s manifest version 2 requires entrypoint.source", Filename)
 	}
 
@@ -138,14 +146,22 @@ func parseModuleManifestV2TOML(tree *toml.Tree) (*ModuleConfigWithUserFields, er
 	if hasPreV2Fields(tree) {
 		include = append(include, manifest.Include...)
 	}
-	return &ModuleConfigWithUserFields{
+	modCfg := &ModuleConfigWithUserFields{
 		ModuleConfig: ModuleConfig{
 			Name:         manifest.Name,
 			Entrypoint:   &manifest.Entrypoint,
 			Include:      append(include, fatManifestExclusions(tree)...),
 			Dependencies: moduleConfigDependenciesFromCurrent(manifest.Dependencies),
 		},
-	}, nil
+	}
+	if native {
+		// The engine would load a set Entrypoint as an entrypoint file. A
+		// native module runs on the Dang SDK path instead.
+		modCfg.Entrypoint = nil
+		modCfg.SDK = &SDK{Source: sdkmeta.Dang}
+		modCfg.NativeManifest = true
+	}
+	return modCfg, nil
 }
 
 func parseLegacyModuleConfigJSON(src []byte) (*ModuleConfigWithUserFields, error) {
@@ -250,6 +266,9 @@ type ModuleConfig struct {
 
 	// Paths to explicitly include from the module, relative to the configuration file.
 	Include []string `json:"include,omitempty"`
+
+	// NativeManifest reports a native entrypoint: dang.toml declares the dependencies.
+	NativeManifest bool `json:"-"`
 
 	// The modules this module depends on.
 	Dependencies []*ModuleConfigDependency `json:"dependencies,omitempty"`
