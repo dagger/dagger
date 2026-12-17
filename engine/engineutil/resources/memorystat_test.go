@@ -1,6 +1,7 @@
 package resources
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"testing"
@@ -88,22 +89,7 @@ func TestMemoryStatOnlyInWorkloadExport(t *testing.T) {
 			require.NoError(t, err)
 			require.NoError(t, sampler.sample(ctx))
 
-			scopes, err := readings.Produce(ctx)
-			require.NoError(t, err)
-			got := map[string]int64{}
-			times := map[time.Time]bool{}
-			for _, scope := range scopes {
-				for _, m := range scope.Metrics {
-					for _, point := range m.Data.(metricdata.Gauge[int64]).DataPoints {
-						name := m.Name
-						if source, ok := point.Attributes.Value("source"); ok {
-							name = "available " + source.AsString()
-						}
-						got[name] = point.Value
-						times[point.Time] = true
-					}
-				}
-			}
+			got, times := collectReadings(t, ctx, readings)
 			require.Equal(t, tc.want, got)
 			require.Len(t, times, 1, "the readings of one sample have one time")
 
@@ -119,4 +105,72 @@ func TestMemoryStatOnlyInWorkloadExport(t *testing.T) {
 			require.Equal(t, []string{telemetry.MemoryCurrentBytes}, names)
 		})
 	}
+}
+
+// collectReadings returns the value of each reading, by metric name or, for
+// an availability reading, "available " and its source, and the times of the
+// readings.
+func collectReadings(t *testing.T, ctx context.Context, readings *enginetel.WorkloadReadings) (map[string]int64, map[time.Time]bool) {
+	t.Helper()
+	scopes, err := readings.Produce(ctx)
+	require.NoError(t, err)
+	got := map[string]int64{}
+	times := map[time.Time]bool{}
+	for _, scope := range scopes {
+		for _, m := range scope.Metrics {
+			for _, point := range m.Data.(metricdata.Gauge[int64]).DataPoints {
+				name := m.Name
+				if source, ok := point.Attributes.Value("source"); ok {
+					name = "available " + source.AsString()
+				}
+				got[name] = point.Value
+				times[point.Time] = true
+			}
+		}
+	}
+	return got, times
+}
+
+func memoryEventsSampler(t *testing.T, cgroup string) (*Sampler, context.Context, *enginetel.WorkloadReadings) {
+	t.Helper()
+	readings := enginetel.NewWorkloadReadings(time.Second)
+	ctx := enginetel.WithWorkloadReadings(t.Context(), readings)
+	meter := sdkmetric.NewMeterProvider(sdkmetric.WithReader(sdkmetric.NewManualReader())).Meter("test")
+	memory, err := newMemoryCurrentSampler(cgroup, enginetel.WorkloadReadingMeter(ctx, meter, "test"), attribute.NewSet())
+	require.NoError(t, err)
+	return &Sampler{cgroupPath: cgroup, memoryCurrent: memory}, ctx, readings
+}
+
+// The counts that the executor read when the container ended are the ones the
+// final sample records: it doesn't read the file again, where mount teardown
+// can have changed what it holds.
+func TestMemoryEventsOfTheExitReading(t *testing.T) {
+	cgroup := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(cgroup, memoryCurrentFile), []byte("3000\n"), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(cgroup, memoryEventsFile), []byte("oom 0\noom_kill 9\n"), 0o600))
+	sampler, ctx, readings := memoryEventsSampler(t, cgroup)
+	sampler.SetExitMemoryEvents(MemoryEvents{OOM: 0, OOMKill: 1})
+	require.NoError(t, sampler.memoryCurrent.sample(ctx))
+	got, _ := collectReadings(t, ctx, readings)
+	require.Equal(t, int64(1), got[enginetel.MemoryOOMKillName])
+	require.Equal(t, int64(0), got[enginetel.MemoryOOMName])
+}
+
+// A cgroup whose totals are unavailable, because a mount helper couldn't join
+// it, still shows a kill: a count is true of the container's processes alone,
+// where CPU and memory totals would be too low.
+func TestMemoryEventsWhenTheCgroupIsUnavailable(t *testing.T) {
+	cgroup := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(cgroup, memoryCurrentFile), []byte("3000\n"), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(cgroup, memoryEventsFile), []byte("oom 0\noom_kill 1\n"), 0o600))
+	sampler, ctx, readings := memoryEventsSampler(t, cgroup)
+	sampler.DisableCgroupSamples()
+	require.NoError(t, sampler.SampleUsage(ctx))
+	got, _ := collectReadings(t, ctx, readings)
+	require.Equal(t, map[string]int64{
+		enginetel.MemoryOOMKillName: 1,
+		enginetel.MemoryOOMName:     0,
+		"available cpu.stat":        0,
+		"available memory.current":  0,
+	}, got)
 }

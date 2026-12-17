@@ -107,13 +107,22 @@ func (s *Sampler) SetMountNetwork(mounts BKNetworkSampler) {
 // helper could not join the execution's cgroup.
 func (s *Sampler) DisableCgroupSamples() { s.cgroupUnavailable = true }
 
+// SetExitMemoryEvents gives the sampler the memory.events that the executor
+// read when the container ended. The samples after it record those counts
+// rather than reading the file again.
+func (s *Sampler) SetExitMemoryEvents(events MemoryEvents) {
+	s.memoryCurrent.exitEvents.Store(&events)
+}
+
 // SampleUsage reads total CPU and current memory, the readings workload
 // export copies.
 func (s *Sampler) SampleUsage(ctx context.Context) error {
 	if s.cgroupUnavailable {
 		enginetel.RecordResourceAvailability(ctx, "cpu.stat", false)
 		enginetel.RecordResourceAvailability(ctx, "memory.current", false)
-		return nil
+		// A kill is a positive count, which the container's processes alone
+		// can make true: only totals would be wrong without the mount helpers.
+		return s.memoryCurrent.sampleWorkloadMemoryEvents(ctx)
 	}
 	var eg errgroup.Group
 
