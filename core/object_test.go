@@ -456,6 +456,46 @@ func TestModuleObjectSDKInputInlineChild(t *testing.T) {
 	}
 }
 
+func TestModuleObjectSDKInputExpiredReceiver(t *testing.T) {
+	t.Parallel()
+	f := newModuleOwnershipTest(t)
+	ctx := f.session("producer")
+	batch := f.batchType(ctx)
+	batch.Fields = map[string]any{
+		"items": []any{map[string]any{"message": "first"}, map[string]any{"message": "second"}},
+	}
+	frame := moduleObjectTestSyntheticCall("batch", batch)
+	parent, err := f.cache.GetOrInitCall(ctx, "producer", f.dag, &dagql.CallRequest{ResultCall: frame}, func(ctx context.Context) (dagql.AnyResult, error) {
+		dagql.ExpireBy(ctx, 1)
+		return dagql.NewObjectResultForCall(batch, f.dag, frame)
+	})
+	assert.NilError(t, err)
+
+	// The next method still receives the batch, even though its recipe
+	// can no longer be used to look it up when converting inline items.
+	fields, err := moduleFunctionReceiverFields(ctx, &CallOpts{ParentTyped: parent})
+	assert.NilError(t, err)
+	assert.DeepEqual(t, batch.Fields, fields)
+
+	// A view must keep the source as the receiver of its stored fields.
+	viewCall, err := dagql.ChildFieldCallForResult(parent, artifactViewField, batch.Type())
+	assert.NilError(t, err)
+	view := *batch
+	view.ArtifactView = &ArtifactView{}
+	wrapped, err := dagql.NewObjectResultForCall(&view, f.dag, viewCall)
+	assert.NilError(t, err)
+	scope := &privateCollectionIdentityScope{}
+	fields, err = moduleFunctionReceiverFields(dagql.WithResultScope(ctx, scope), &CallOpts{ParentTyped: wrapped})
+	assert.NilError(t, err)
+	assert.DeepEqual(t, batch.Fields, fields)
+	assert.Equal(t, 3, len(scope.results)) // the wrapper and both items
+	for _, item := range scope.results[1:] {
+		call, err := item.ResultCall()
+		assert.NilError(t, err)
+		assert.Equal(t, resultID(t, parent), call.Receiver.ResultID)
+	}
+}
+
 func TestModuleObjectConvertFromSDKResultOwnsFields(t *testing.T) {
 	obj := NewObjectTypeDef("StoredSelection", "", nil)
 	ctx := dagql.ContextWithCall(t.Context(), moduleObjectTestSyntheticCall("storedSelection", &ModuleObject{TypeDef: obj}))
