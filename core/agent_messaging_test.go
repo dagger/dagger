@@ -138,7 +138,7 @@ func TestAgentSendContent(t *testing.T) {
 			blocks[1].Text = "mutated"
 			blocks[0] = nil
 			rec := rt.messages[msg.Ref]
-			require.Equal(t, want, rec.content)
+			require.Equal(t, want[1:], rec.content)
 			require.Equal(t, msg.Ref, rec.origin.Ref)
 			require.Equal(t, "#9", rec.origin.ReplyTo)
 			hint := AgentMessageStarted
@@ -206,14 +206,117 @@ func TestAgentSendContentValidationBeforeReply(t *testing.T) {
 	msg, err := ars.Send(senderCtx, to, "answer", ref, &LLMContentBlock{Kind: LLMContentText, Text: "details"})
 	require.NoError(t, err)
 	require.True(t, sender.messages[ref].resolved)
-	require.Equal(t, (&LLMMessage{Content: receiver.messages[msg.Ref].content}).TextContent(), sender.messages[ref].reply)
+	require.Equal(t, "answerdetails", sender.messages[ref].reply)
+	// The recipient can still get an edit without changing the answer
+	// already returned to the question's waiters.
+	edited, err := ars.EditMessage(senderCtx, msg, "")
+	require.NoError(t, err)
+	require.True(t, edited)
+	require.Equal(t, "answerdetails", sender.messages[ref].reply)
 	sel, err := receiver.messages[msg.Ref].selector(receiver.key)
 	require.NoError(t, err)
+	inputs := sel.Args[0].Value.(dagql.ArrayInput[dagql.InputObject[LLMContentBlockInput]])
+	require.Len(t, inputs, 1)
+	block, err := inputs[0].Value.Resolve(t.Context())
+	require.NoError(t, err)
+	require.Equal(t, "details", block.Text)
 	origin := sel.Args[1].Value.(dagql.Optional[dagql.InputObject[LLMMessageOriginInput]]).Value.Value.ToLLMMessageOrigin()
 	require.Equal(t, LLMMessageOriginAgent, origin.Kind)
 	require.Equal(t, "chief", origin.AgentName)
 	require.Equal(t, msg.Ref, origin.Ref)
 	require.Equal(t, ref, origin.ReplyTo)
+}
+
+func TestAgentEditMessageDuringDrain(t *testing.T) {
+	ars, _, rt, _, receiverCtx := twoAgentRegistry(t)
+	receiver, ok := AgentFromContext(receiverCtx)
+	require.True(t, ok)
+	// Drive the real drain without a provider. Hold the first Select open
+	// after its mailbox pop but before the snapshot or consumed flag changes.
+	ctx := llmTestContext()
+	cache, err := dagql.NewCache(ctx, "", nil, nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, cache.Close(context.Background())) })
+	srv := newCoreDagqlServerForTest(t, &Query{})
+	ctx = dagql.ContextWithServer(dagql.ContextWithCache(ctx, cache), srv)
+	srv.InstallObject(dagql.NewClass[*LLM](srv))
+	popped, release := make(chan struct{}), make(chan struct{})
+	dagql.Fields[*LLM]{
+		dagql.Func("withPrompt", func(ctx context.Context, llm *LLM, args struct{ Prompt string }) (*LLM, error) {
+			close(popped)
+			<-release
+			return llm.WithPrompt(args.Prompt), nil
+		}),
+	}.Install(srv)
+	base, err := (&Query{}).NewLLM(ctx, "test-model", "")
+	require.NoError(t, err)
+	rt.last = newTypeDefAttachedResult(t, ctx, cache, srv, "seed", base)
+	rt.started = true
+	msg, err := ars.Send(ctx, receiver, "original", "")
+	require.NoError(t, err)
+
+	// Race the pop. Either outcome is valid, but the return value must
+	// tell us exactly which prompt the agent received.
+	drained := make(chan error, 1)
+	go func() { drained <- rt.drainMailbox(ctx) }()
+	edited, err := ars.EditMessage(ctx, msg, "replacement")
+	select {
+	case err := <-drained:
+		t.Fatalf("drain exited before first Select: %v", err)
+	case <-popped:
+	}
+	lateEdit, lateErr := ars.EditMessage(ctx, msg, "late")
+	close(release)
+	require.NoError(t, <-drained)
+	require.NoError(t, lateErr)
+	require.False(t, lateEdit)
+	require.NoError(t, err)
+	want := "original"
+	if edited {
+		want = "replacement"
+	}
+	history := rt.Snapshot().Self().Messages
+	require.Len(t, history, 1)
+	require.Equal(t, want, history[0].TextContent())
+}
+
+func TestAgentEditMessageStop(t *testing.T) {
+	ars, _, rt, _, receiverCtx := twoAgentRegistry(t)
+	receiver, ok := AgentFromContext(receiverCtx)
+	require.True(t, ok)
+	rt.started = true
+	msg, err := ars.Send(t.Context(), receiver, "original", "")
+	require.NoError(t, err)
+	// A graceful stop has blocked further drains, but the step hasn't
+	// returned to settle the queue yet.
+	rt.stopRequested = true
+	edited, err := ars.EditMessage(t.Context(), msg, "late")
+	require.NoError(t, err)
+	require.False(t, edited)
+	require.Equal(t, "original", rt.messages[msg.Ref].text)
+}
+
+func TestAgentEditMessageProvenance(t *testing.T) {
+	ars, sender, rt, senderCtx, receiverCtx := twoAgentRegistry(t)
+	receiver, ok := AgentFromContext(receiverCtx)
+	require.True(t, ok)
+	rt.started = true
+	msg, err := ars.Send(senderCtx, receiver, "original", "")
+	require.NoError(t, err)
+	for _, ctx := range []context.Context{receiverCtx, t.Context()} {
+		edited, err := ars.EditMessage(ctx, msg, "other")
+		require.ErrorContains(t, err, "only the sender")
+		require.False(t, edited)
+	}
+	require.Equal(t, "original", rt.messages[msg.Ref].text)
+	ref, err := rt.enqueue("event", &LLMMessageOrigin{Kind: LLMMessageOriginEvent}, sender.key)
+	require.NoError(t, err)
+	event, err := ars.LookupMessage(senderCtx, receiver, ref)
+	require.NoError(t, err)
+	edited, err := ars.EditMessage(senderCtx, event, "other")
+	require.ErrorContains(t, err, "lifecycle event")
+	require.False(t, edited)
+	require.Equal(t, "event", rt.messages[ref].text)
 }
 
 // TestAgentWaitGuard covers hack/designs/agent-messaging.md §4.5: self-waits

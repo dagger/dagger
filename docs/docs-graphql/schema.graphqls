@@ -477,6 +477,23 @@ type AgentMessage implements Node {
   delivery: AgentMessageDelivery! @experimental(reason: "Agent APIs are likely to change.")
 
   """
+  Replace the text of a message you sent, keeping its ref, queue position and content blocks.
+
+  Returns true if edited, false if the agent already took the message from its
+  mailbox or discarded it. Edits never enqueue another message. Conversation
+  history and already resolved replies are unchanged.
+
+  Only the original sender can edit pending mail. Non-agent callers share the
+  user identity. Lifecycle events cannot be edited.
+  """
+  edit(
+    """
+    Replacement for the message argument of send. Pass an empty string to clear the text.
+    """
+    message: String!
+  ): Boolean! @experimental(reason: "Agent APIs are likely to change.")
+
+  """
   The message's short ref within the receiving agent's runtime, e.g. "#3".
 
   This is the deterministic token the recipient's attribution header shows and a

@@ -290,6 +290,15 @@ func (s agentSchema) Install(srv *dagql.Server) {
 			Doc(`How the message conclusively landed: opened a new turn (STARTED), was absorbed into the running turn at a step boundary (STEERED), or queued behind it (QUEUED).`,
 				`Blocks until provider or native lifecycle evidence is conclusive. Once recorded, the result or cancellation error is immutable.`),
 
+		dagql.Func("edit", s.messageEdit).
+			View(AfterVersion("v1.0.0-beta.33")).
+			Experimental("Agent APIs are likely to change.").
+			DoNotCache("Replaces text in the live mailbox only while pending.").
+			Doc(`Replace the text of a message you sent, keeping its ref, queue position and content blocks.`,
+				`Returns true if edited, false if the agent already took the message from its mailbox or discarded it. Edits never enqueue another message. Conversation history and already resolved replies are unchanged.`,
+				`Only the original sender can edit pending mail. Non-agent callers share the user identity. Lifecycle events cannot be edited.`).
+			Args(dagql.Arg("message").Doc(`Replacement for the message argument of send. Pass an empty string to clear the text.`)),
+
 		dagql.Func("ref", s.messageRef).
 			Experimental("Agent APIs are likely to change.").
 			Doc(`The message's short ref within the receiving agent's runtime, e.g. "#3".`,
@@ -699,6 +708,17 @@ func (s agentSchema) messageDelivery(ctx context.Context, msg *core.AgentMessage
 		return "", err
 	}
 	return agents.MessageDelivery(ctx, msg)
+}
+
+func (s agentSchema) messageEdit(ctx context.Context, msg *core.AgentMessage, args struct {
+	Message string
+}) (dagql.Boolean, error) {
+	agents, err := agentRuntimes(ctx)
+	if err != nil {
+		return false, err
+	}
+	edited, err := agents.EditMessage(ctx, msg, args.Message)
+	return dagql.Boolean(edited), err
 }
 
 func (s agentSchema) messageRef(ctx context.Context, msg *core.AgentMessage, _ struct{}) (string, error) {

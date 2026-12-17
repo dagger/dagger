@@ -318,10 +318,11 @@ func (delivery AgentMessageDelivery) ToLiteral() call.Literal {
 // of the session: canceled readers can retry and concurrent readers share the
 // same immutable evidence and result.
 type agentMessageRecord struct {
-	// text is the legacy message body, recorded as a withPrompt selector.
+	// text can change under rt.mu only until the mailbox pop. The drain
+	// then reads it without the lock, including for content-bearing sends.
 	text string
-	// content is an immutable, resolved copy of user content (including any
-	// leading message text). Nonempty content is recorded with withContent.
+	// content holds only the immutable, resolved blocks supplied separately
+	// from text. The drain prepends the final text for withContent.
 	content []*LLMContentBlock
 	// origin is the message's resolved provenance — who sent it and what it
 	// answers (hack/designs/agent-messaging.md §4.1). Resolved once at the
@@ -329,10 +330,8 @@ type agentMessageRecord struct {
 	// selector for every non-trivial case.
 	origin *LLMMessageOrigin
 	// sender is the runtime key of the agent that sent the message, or empty
-	// for a user or a non-agent caller. Enqueue-time bookkeeping only — it
-	// tells a self-send apart when the origin is recorded on the chain —
-	// and deliberately not part of the origin, which is what the chain
-	// persists.
+	// for a user or a non-agent caller. Used to check edits and identify
+	// self-sends, but deliberately not persisted on the chain.
 	sender string
 	// seq is the record's 1-based enqueue ordinal within this runtime entry.
 	// It IS the message's ref ("#3"): the deterministic, model-facing
@@ -564,7 +563,7 @@ func agentKey(agent dagql.ObjectResult[*Agent]) (string, error) {
 // nested calls), or the user. The message's ref is assigned later, by the
 // receiving runtime's enqueue. The sender's runtime key rides beside the
 // origin rather than in it: the chain records who said what by name, and the
-// key is only needed at enqueue time (self-send detection, reply resolution).
+// key identifies self-sends, resolves replies and checks edits.
 func resolveMessageOrigin(ctx context.Context) (origin *LLMMessageOrigin, senderKey string) {
 	if caller, ok := CallerAgent(ctx); ok {
 		return &LLMMessageOrigin{
@@ -892,7 +891,7 @@ func newAgentRuntime(ars *AgentRuntimes, key string, agent dagql.ObjectResult[*A
 // (hack/designs/agent-messaging.md §4.2).
 func (ars *AgentRuntimes) Send(ctx context.Context, agent dagql.ObjectResult[*Agent], text, replyTo string, content ...*LLMContentBlock) (*AgentMessage, error) {
 	// Validate and freeze content before any reply resolution or mailbox mutation.
-	blocks, err := agentMessageContent(text, content)
+	blocks, err := agentMessageContent(content)
 	if err != nil {
 		return nil, err
 	}
@@ -910,7 +909,7 @@ func (ars *AgentRuntimes) Send(ctx context.Context, agent dagql.ObjectResult[*Ag
 	if replyTo != "" {
 		answer := text
 		if len(blocks) > 0 {
-			answer = (&LLMMessage{Content: blocks}).TextContent()
+			answer = (&LLMMessage{Content: prependMessageText(text, blocks)}).TextContent()
 		}
 		normalized, err := ars.resolveReply(senderKey, origin, replyTo, answer)
 		if err != nil {
@@ -1268,6 +1267,39 @@ func (ars *AgentRuntimes) runtimeForMessage(msg *AgentMessage) (*AgentRuntime, e
 		return nil, fmt.Errorf("agent %q has no runtime entry in this session", msg.AgentName)
 	}
 	return rt, nil
+}
+
+// EditMessage replaces the sender's text in place, racing the mailbox pop
+// under the same lock. Neither delivery nor consumed marks that boundary:
+// QUEUED can already be final, and consumed is set only after the unlocked
+// Select has read the record.
+func (ars *AgentRuntimes) EditMessage(ctx context.Context, msg *AgentMessage, text string) (bool, error) {
+	rt, err := ars.runtimeForMessage(msg)
+	if err != nil {
+		return false, err
+	}
+	_, sender := resolveMessageOrigin(ctx)
+	rt.mu.Lock()
+	defer rt.mu.Unlock()
+	rec, found := rt.messages[msg.Ref]
+	if !found {
+		return false, fmt.Errorf("agent %q has no record of message %q", rt.name, msg.Ref)
+	}
+	// A stopping loop won't drain again, even if it hasn't finished
+	// discarding the queue yet. A failed loop keeps its mail for retry.
+	if rt.closing || (rt.stopRequested && !rt.done) || !slices.Contains(rt.mailbox, msg.Ref) {
+		return false, nil
+	}
+	// A ref can be looked up by anyone holding the recipient. Don't let
+	// an edit put words in another sender's mouth or rewrite an event.
+	if rec.origin != nil && rec.origin.Kind == LLMMessageOriginEvent {
+		return false, errors.New("cannot edit a lifecycle event")
+	}
+	if rec.sender != sender {
+		return false, errors.New("only the sender can edit this message")
+	}
+	rec.text = text
+	return true, nil
 }
 
 // MessageDelivery blocks until the permanent runtime record has conclusive
@@ -1646,7 +1678,7 @@ func (rt *AgentRuntime) ComposedSnapshot() (dagql.ObjectResult[*LLM], error) {
 // agentMessageContent validates user blocks and takes ownership of their data.
 // Empty content deliberately retains the legacy withPrompt recipe, even when
 // text is empty. A content-bearing send is always a single ordered message.
-func agentMessageContent(text string, content []*LLMContentBlock) ([]*LLMContentBlock, error) {
+func agentMessageContent(content []*LLMContentBlock) ([]*LLMContentBlock, error) {
 	if len(content) == 0 {
 		return nil, nil
 	}
@@ -1660,11 +1692,14 @@ func agentMessageContent(text string, content []*LLMContentBlock) ([]*LLMContent
 			return nil, fmt.Errorf("%s is not user content", block.Kind)
 		}
 	}
-	blocks := cloneLLMContent(content)
-	if text != "" {
-		blocks = append([]*LLMContentBlock{{Kind: LLMContentText, Text: text}}, blocks...)
+	return cloneLLMContent(content), nil
+}
+
+func prependMessageText(text string, blocks []*LLMContentBlock) []*LLMContentBlock {
+	if text == "" {
+		return blocks
 	}
-	return blocks, nil
+	return append([]*LLMContentBlock{{Kind: LLMContentText, Text: text}}, blocks...)
 }
 
 // enqueue appends a legacy text message through the common mailbox path.
@@ -1899,7 +1934,7 @@ func (rec *agentMessageRecord) selector(receiverKey string) (dagql.Selector, err
 		Args:  []dagql.NamedInput{{Name: "prompt", Value: dagql.NewString(rec.text)}},
 	}
 	if len(rec.content) > 0 {
-		inputs, err := contentBlockInputs(rec.content)
+		inputs, err := contentBlockInputs(prependMessageText(rec.text, rec.content))
 		if err != nil {
 			return dagql.Selector{}, err
 		}

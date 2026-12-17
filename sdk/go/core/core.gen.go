@@ -994,6 +994,7 @@ type AgentMessage struct {
 	refetchID bool
 
 	delivery *AgentMessageDelivery
+	edit     *bool
 	id       *ID
 	ref      *string
 	response *string
@@ -1026,6 +1027,26 @@ func (r *AgentMessage) Delivery(ctx context.Context) (AgentMessageDelivery, erro
 	q := r.query.Select("delivery")
 
 	var response AgentMessageDelivery
+
+	q = q.Bind(&response)
+	return response, q.Execute(ctx)
+}
+
+// Replace the text of a message you sent, keeping its ref, queue position and content blocks.
+//
+// Returns true if edited, false if the agent already took the message from its mailbox or discarded it. Edits never enqueue another message. Conversation history and already resolved replies are unchanged.
+//
+// Only the original sender can edit pending mail. Non-agent callers share the user identity. Lifecycle events cannot be edited.
+//
+// Experimental: Agent APIs are likely to change.
+func (r *AgentMessage) Edit(ctx context.Context, message string) (bool, error) {
+	if r.edit != nil {
+		return *r.edit, nil
+	}
+	q := r.query.Select("edit")
+	q = q.Arg("message", message)
+
+	var response bool
 
 	q = q.Bind(&response)
 	return response, q.Execute(ctx)

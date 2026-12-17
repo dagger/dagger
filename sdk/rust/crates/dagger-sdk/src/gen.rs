@@ -1230,6 +1230,18 @@ impl AgentMessage {
         let query = self.selection.select("delivery");
         query.execute(self.graphql_client.clone()).await
     }
+    /// Replace the text of a message you sent, keeping its ref, queue position and content blocks.
+    /// Returns true if edited, false if the agent already took the message from its mailbox or discarded it. Edits never enqueue another message. Conversation history and already resolved replies are unchanged.
+    /// Only the original sender can edit pending mail. Non-agent callers share the user identity. Lifecycle events cannot be edited.
+    ///
+    /// # Arguments
+    ///
+    /// * `message` - Replacement for the message argument of send. Pass an empty string to clear the text.
+    pub async fn edit(&self, message: impl Into<String>) -> Result<bool, DaggerError> {
+        let mut query = self.selection.select("edit");
+        query = query.arg("message", message.into());
+        query.execute(self.graphql_client.clone()).await
+    }
     /// The message's short ref within the receiving agent's runtime, e.g. "#3".
     /// This is the deterministic token the recipient's attribution header shows and a reply's replyTo names — quote it when telling the recipient what to answer.
     pub async fn r#ref(&self) -> Result<String, DaggerError> {
