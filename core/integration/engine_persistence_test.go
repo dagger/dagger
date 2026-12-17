@@ -2784,18 +2784,24 @@ grep -q 'var versionAnnotation = ocispecs.AnnotationVersion + "-test"' /app/.dag
 		stateKey := "persist-nested-list-state-" + rand.Text()
 		opts := snapshotTestOptions(ctx, t)
 
-		reads := []struct{ name, query, want string }{
-			{"strings", `{ strs }`, `{"strs": [["a", "b"], ["c"]]}`},
-			{"an owner's list of objects", `{ owner { pairs { name file { contents } } } }`, `{"owner": {"pairs": [{"name": "p", "file": {"contents": "P"}}, {"name": "q", "file": {"contents": "Q"}}]}}`},
-			{"an owner's list of lists of objects, read by the SDK", `{ owner { describe } }`, `{"owner": {"describe": "a:A,b:B|c:C"}}`},
-			{"collections, read by the SDK", `{ colls { joined } }`, `{"colls": [{"joined": "a,b"}, {"joined": "c"}]}`},
+		// The methods that the SDK runs take the step, which the answer echoes,
+		// so that each step runs them in the SDK on what the engine sends back,
+		// and the owner and the collections are read through the cache.
+		type read struct{ name, query, want string }
+		reads := func(step string) []read {
+			return []read{
+				{"strings", `{ strs }`, `{"strs": [["a", "b"], ["c"]]}`},
+				{"an owner's list of objects", `{ owner { pairs { name file { contents } } } }`, `{"owner": {"pairs": [{"name": "p", "file": {"contents": "P"}}, {"name": "q", "file": {"contents": "Q"}}]}}`},
+				{"an owner's list of lists of objects, read by the SDK", fmt.Sprintf(`{ owner { describe(step: %q) } }`, step), fmt.Sprintf(`{"owner": {"describe": "%s: a:A,b:B|c:C"}}`, step)},
+				{"collections, read by the SDK", fmt.Sprintf(`{ colls { joined(step: %q) } }`, step), fmt.Sprintf(`{"colls": [{"joined": "%[1]s: a,b"}, {"joined": "%[1]s: c"}]}`, step)},
+			}
 		}
 		// Each read is a new session, so a repeat is answered by the cache,
 		// not by the session's own state. A failed read is reported with the
 		// others, so one run shows every function at every step.
 		readAll := func(step string, client *dagger.Client) {
 			t.Helper()
-			for _, read := range reads {
+			for _, read := range reads(step) {
 				out, err := moduleFixture(t, client, "go/nested-lists").
 					WithEnvVariable("CACHE_BUST", rand.Text()).
 					With(daggerQueryAt(".", read.query)).

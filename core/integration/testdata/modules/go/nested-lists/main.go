@@ -43,7 +43,10 @@ func (m *Nested) Owner() *Owner {
 
 // Describe reads the owner's list of lists in the SDK, from the owner the
 // engine sends back, and writes each pair as its name and its file's contents.
-func (o *Owner) Describe(ctx context.Context) (string, error) {
+// The step is part of the call's key and the answer starts with it, so that
+// each step of a test reaches the SDK and is not answered from what an earlier
+// step stored.
+func (o *Owner) Describe(ctx context.Context, step string) (string, error) {
 	rows := make([]string, 0, len(o.Grid))
 	for _, row := range o.Grid {
 		cells := make([]string, 0, len(row))
@@ -56,7 +59,7 @@ func (o *Owner) Describe(ctx context.Context) (string, error) {
 		}
 		rows = append(rows, strings.Join(cells, ","))
 	}
-	return strings.Join(rows, "|"), nil
+	return step + ": " + strings.Join(rows, "|"), nil
 }
 
 // Batches is a collection whose items are read from the collection itself.
@@ -72,8 +75,9 @@ func (b *Batches) Batch(name string) *Batch { return &Batch{Name: name} }
 // Batch is one item of a collection.
 type Batch struct{ Name string }
 
-// Joined runs in the SDK, on the collection the engine sends back.
-func (b *Batches) Joined() string { return strings.Join(b.Names, ",") }
+// Joined runs in the SDK, on the collection the engine sends back. The step
+// works as it does for Describe.
+func (b *Batches) Joined(step string) string { return step + ": " + strings.Join(b.Names, ",") }
 
 // Colls returns a list of collections whose keys all differ.
 func (m *Nested) Colls() []*Batches {
