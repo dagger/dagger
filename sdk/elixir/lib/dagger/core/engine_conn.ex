@@ -3,7 +3,7 @@ defmodule Dagger.Core.EngineConn do
 
   alias Dagger.Core.Engine.Downloader
 
-  defstruct [:port, :token, :session_pid]
+  defstruct [:port, :token, :session_pid, headers: []]
 
   @doc false
   def get(opts) do
@@ -31,11 +31,25 @@ defmodule Dagger.Core.EngineConn do
       {:ok,
        %__MODULE__{
          port: port,
-         token: token
+         token: token,
+         headers: session_headers(opts)
        }}
     else
       true -> {:error, :workdir_configure_on_session}
       :error -> {:error, :no_session}
+    end
+  end
+
+  defp session_headers(opts) do
+    if opts[:load_workspace_modules] do
+      metadata = %{
+        client_id: Base.encode16(:crypto.strong_rand_bytes(16)),
+        load_workspace_modules: true
+      }
+
+      [{"x-dagger-client-metadata", Base.encode64(Jason.encode!(metadata))}]
+    else
+      []
     end
   end
 

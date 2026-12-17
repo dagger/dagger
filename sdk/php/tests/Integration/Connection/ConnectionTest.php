@@ -54,6 +54,18 @@ class ConnectionTest extends TestCase
         $this->assertInstanceOf(Connection\EnvSessionConnection::class, $connection);
     }
 
+    public function testInheritedWorkspaceModules(): void
+    {
+        putenv('DAGGER_SESSION_PORT=52037');
+        putenv('DAGGER_SESSION_TOKEN=secret');
+
+        $client = Connection::get(loadWorkspaceModules: true)->connect();
+        $headers = (new \ReflectionProperty($client, 'httpHeaders'))->getValue($client);
+        $metadata = json_decode(base64_decode($headers['X-Dagger-Client-Metadata']), true);
+        $this->assertNotEmpty($metadata['client_id']);
+        $this->assertTrue($metadata['load_workspace_modules']);
+    }
+
     public function testReturnEmptyConnectionWhenEnvNotSet(): void
     {
         $connection = Connection::newEnvSession();

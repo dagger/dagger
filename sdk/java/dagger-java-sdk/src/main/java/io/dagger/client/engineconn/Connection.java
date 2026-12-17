@@ -5,10 +5,12 @@ import io.opentelemetry.context.Context;
 import io.smallrye.graphql.client.dynamic.api.DynamicGraphQLClient;
 import io.smallrye.graphql.client.vertx.dynamic.VertxDynamicGraphQLClientBuilder;
 import io.vertx.core.Vertx;
+import io.vertx.core.json.JsonObject;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.util.Base64;
 import java.util.Optional;
+import java.util.UUID;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -36,14 +38,15 @@ public final class Connection {
     this.daggerRunner.ifPresent(CLIRunner::shutdown);
   }
 
-  static Optional<Connection> fromEnv() {
+  static Optional<Connection> fromEnv(boolean loadWorkspaceModules) {
     LOG.info("Trying initializing connection with engine from environment variables...");
     String portStr = System.getenv("DAGGER_SESSION_PORT");
     String sessionToken = System.getenv("DAGGER_SESSION_TOKEN");
     if (portStr != null && sessionToken != null) {
       try {
         int port = Integer.parseInt(portStr);
-        return Optional.of(getConnection(port, sessionToken, Optional.empty()));
+        return Optional.of(
+            getConnection(port, sessionToken, Optional.empty(), loadWorkspaceModules));
       } catch (NumberFormatException nfe) {
         LOG.error("invalid port value in DAGGER_SESSION_PORT", nfe);
       }
@@ -61,7 +64,7 @@ public final class Connection {
       cliRunner.start();
       ConnectParams connectParams = cliRunner.getConnectionParams();
       return getConnection(
-          connectParams.getPort(), connectParams.getSessionToken(), Optional.of(cliRunner));
+          connectParams.getPort(), connectParams.getSessionToken(), Optional.of(cliRunner), false);
     } catch (IOException ioe) {
       LOG.error(ioe.getMessage(), ioe);
       cliRunner.shutdown();
@@ -74,13 +77,14 @@ public final class Connection {
   }
 
   public static Connection get(String workingDir, boolean loadWorkspaceModules) throws IOException {
-    Optional<Connection> connection = fromEnv();
+    Optional<Connection> connection = fromEnv(loadWorkspaceModules);
     return connection.isPresent()
         ? connection.get()
         : fromCLI(new CLIRunner(workingDir, loadWorkspaceModules, new CLIDownloader()));
   }
 
-  private static Connection getConnection(int port, String token, Optional<CLIRunner> runner) {
+  private static Connection getConnection(
+      int port, String token, Optional<CLIRunner> runner, boolean loadWorkspaceModules) {
     Vertx vertx = Vertx.vertx();
     // Inject Dagger Cloud token
     String encodedToken =
@@ -91,6 +95,16 @@ public final class Connection {
             .vertx(vertx)
             .url(String.format("http://127.0.0.1:%d/query", port))
             .header("authorization", String.format("Basic %s", encodedToken));
+
+    if (loadWorkspaceModules) {
+      JsonObject metadata =
+          new JsonObject()
+              .put("client_id", UUID.randomUUID().toString())
+              .put("load_workspace_modules", true);
+      clientBuilder.header(
+          "X-Dagger-Client-Metadata",
+          Base64.getEncoder().encodeToString(metadata.toBuffer().getBytes()));
+    }
 
     // Inject OpenTelemetry context into headers
     GlobalOpenTelemetry.getPropagators()

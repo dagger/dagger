@@ -1,6 +1,9 @@
+import base64
 import contextlib
+import json
 import logging
 import os
+import uuid
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -32,6 +35,7 @@ class ConnectParams:
 
     port: int
     session_token: str
+    load_workspace_modules: bool = False
     url: httpx.URL = field(init=False)
 
     def __post_init__(self):
@@ -72,9 +76,17 @@ class ClientSession(ResourceManager):
         if cfg is None:
             cfg = ConnectConfig()
 
+        headers = {}
+        if conn.load_workspace_modules:
+            metadata = {"client_id": uuid.uuid4().hex, "load_workspace_modules": True}
+            headers["X-Dagger-Client-Metadata"] = base64.b64encode(
+                json.dumps(metadata).encode()
+            ).decode()
+
         transport = HTTPXAsyncTransport(
             conn.url,
             transport=TelemetryTransport(),
+            headers=headers,
             timeout=cfg.timeout,
             auth=(conn.session_token, ""),
         )

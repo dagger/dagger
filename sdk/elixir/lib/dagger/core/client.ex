@@ -71,6 +71,7 @@ defmodule Dagger.Core.Client do
   def query(%__MODULE__{connect_opts: connect_opts} = client, query)
       when is_binary(query) do
     GraphQLClient.request(client.url, EngineConn.token(client.conn), query, %{},
+      headers: client.conn.headers,
       timeout: connect_opts[:query_timeout] || :timer.minutes(5)
     )
   end

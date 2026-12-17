@@ -7,6 +7,10 @@ use GraphQL\Client;
 
 class EnvSessionConnection extends Connection
 {
+    public function __construct(private readonly bool $loadWorkspaceModules = false)
+    {
+    }
+
     public function connect(): Client
     {
         if (isset($this->client)) {
@@ -18,7 +22,8 @@ class EnvSessionConnection extends Connection
 
         $this->client = self::createGraphQlClient(
             $port,
-            $token
+            $token,
+            $this->loadWorkspaceModules,
         );
 
         return $this->client;

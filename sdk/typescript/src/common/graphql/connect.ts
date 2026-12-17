@@ -1,4 +1,5 @@
 import { GraphQLClient } from "graphql-request"
+import { randomUUID } from "node:crypto"
 
 import { ConnectOpts } from "../../connectOpts.js"
 import { createGQLClient } from "./client.js"
@@ -21,7 +22,18 @@ export async function withGQLClient<T>(
 
     const token = process.env["DAGGER_SESSION_TOKEN"]
 
-    return await cb(createGQLClient(Number(port), token))
+    const client = createGQLClient(Number(port), token)
+    if (connectOpts.LoadWorkspaceModules) {
+      const metadata = JSON.stringify({
+        client_id: randomUUID(),
+        load_workspace_modules: true,
+      })
+      client.setHeader(
+        "X-Dagger-Client-Metadata",
+        Buffer.from(metadata).toString("base64"),
+      )
+    }
+    return await cb(client)
   }
 
   try {

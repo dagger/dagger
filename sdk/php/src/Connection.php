@@ -14,7 +14,7 @@ abstract class Connection
 
     public static function get(string $workingDir = '', bool $loadWorkspaceModules = false): Connection
     {
-        $connection = static::newEnvSession();
+        $connection = static::newEnvSession($loadWorkspaceModules);
 
         if (!empty($workingDir)) {
             throw new InvalidArgumentException(
@@ -30,7 +30,7 @@ abstract class Connection
         return $connection;
     }
 
-    public static function newEnvSession(): ?EnvSessionConnection
+    public static function newEnvSession(bool $loadWorkspaceModules = false): ?EnvSessionConnection
     {
         $port = getenv('DAGGER_SESSION_PORT');
         $token = getenv('DAGGER_SESSION_TOKEN');
@@ -39,7 +39,7 @@ abstract class Connection
             return null;
         }
 
-        return new EnvSessionConnection();
+        return new EnvSessionConnection($loadWorkspaceModules);
     }
 
     /**
@@ -55,12 +55,22 @@ abstract class Connection
         return new ProcessSessionConnection($workDir, $loadWorkspaceModules, $cliDownloader);
     }
 
-    protected static function createGraphQlClient(int $port, string $token): Client
-    {
+    protected static function createGraphQlClient(
+        int $port,
+        string $token,
+        bool $loadWorkspaceModules = false
+    ): Client {
         $encodedToken = base64_encode("{$token}:");
         $headers = [
             'Authorization' => "Basic {$encodedToken}",
         ];
+
+        if ($loadWorkspaceModules) {
+            $headers['X-Dagger-Client-Metadata'] = base64_encode(json_encode([
+                'client_id' => bin2hex(random_bytes(16)),
+                'load_workspace_modules' => true,
+            ], JSON_THROW_ON_ERROR));
+        }
 
         $traceparent = getenv('TRACEPARENT');
         if ($traceparent) {

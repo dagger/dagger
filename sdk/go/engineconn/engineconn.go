@@ -66,20 +66,11 @@ func Get(ctx context.Context, cfg *Config) (EngineConn, error) {
 	}
 
 	// Try DAGGER_SESSION_PORT next
-	conn, ok, err := FromSessionEnv()
+	conn, ok, err := fromSessionEnv(cfg)
 	if err != nil {
 		return nil, err
 	}
 	if ok {
-		if cfg.Workdir != "" {
-			return nil, fmt.Errorf("cannot configure workdir for existing session (please use --workdir or host.directory with absolute paths instead)")
-		}
-		if cfg.Workspace != "" {
-			return nil, fmt.Errorf("cannot configure workspace for existing session")
-		}
-		if cfg.LoadWorkspaceModules {
-			return nil, fmt.Errorf("cannot configure workspace module loading for existing session")
-		}
 		return conn, nil
 	}
 

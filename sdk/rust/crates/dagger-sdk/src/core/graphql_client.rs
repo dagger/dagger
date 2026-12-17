@@ -26,21 +26,46 @@ pub struct DefaultGraphQLClient {
 
 impl DefaultGraphQLClient {
     pub fn new(conn: &ConnectParams, config: &config::Config) -> Self {
-        let token = general_purpose::URL_SAFE.encode(format!("{}:", conn.session_token));
+        Self::for_session(conn, config, false)
+    }
 
-        let mut headers = HashMap::new();
-        headers.insert("Authorization".to_string(), format!("Basic {}", token));
-
+    pub(crate) fn for_session(
+        conn: &ConnectParams,
+        config: &config::Config,
+        inherited: bool,
+    ) -> Self {
         Self {
             client: GQLClient::new_with_config(ClientConfig {
                 endpoint: conn.url(),
                 connect_timeout_ms: Some(config.timeout_ms),
                 execute_timeout_ms: config.execute_timeout_ms,
-                headers: Some(headers),
+                headers: Some(session_headers(
+                    conn,
+                    inherited && config.load_workspace_modules,
+                )),
                 proxy: None,
             }),
         }
     }
+}
+
+fn session_headers(conn: &ConnectParams, send_workspace_option: bool) -> HashMap<String, String> {
+    let token = general_purpose::URL_SAFE.encode(format!("{}:", conn.session_token));
+
+    let mut headers = HashMap::new();
+    headers.insert("Authorization".to_string(), format!("Basic {}", token));
+
+    if send_workspace_option {
+        let metadata = serde_json::json!({
+            "client_id": hex::encode(rand::random::<[u8; 16]>()),
+            "load_workspace_modules": true,
+        });
+        headers.insert(
+            "X-Dagger-Client-Metadata".to_string(),
+            general_purpose::STANDARD.encode(metadata.to_string()),
+        );
+    }
+    headers
 }
 
 #[async_trait]
@@ -77,4 +102,21 @@ pub enum GraphQLError {
         message: String,
         fields: Vec<GraphQLErrorMessage>,
     },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn inherited_workspace_modules() {
+        let conn = ConnectParams::new(1234, "token");
+        let key = "X-Dagger-Client-Metadata";
+        assert!(!session_headers(&conn, false).contains_key(key));
+        let headers = session_headers(&conn, true);
+        let data = general_purpose::STANDARD.decode(&headers[key]).unwrap();
+        let metadata: serde_json::Value = serde_json::from_slice(&data).unwrap();
+        assert!(!metadata["client_id"].as_str().unwrap().is_empty());
+        assert_eq!(metadata["load_workspace_modules"], true);
+    }
 }
