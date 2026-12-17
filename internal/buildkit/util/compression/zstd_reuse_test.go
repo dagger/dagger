@@ -10,6 +10,7 @@ import (
 	"runtime/debug"
 	"testing"
 
+	"github.com/dagger/dagger/util/compressutil"
 	"github.com/klauspost/compress/zstd"
 	"github.com/stretchr/testify/require"
 )
@@ -195,7 +196,7 @@ func TestZstdKeptEncoderHoldsItsLargestInputOnce(t *testing.T) {
 		pools := newZstdEncoderPools(level)
 		for _, c := range []struct {
 			name        string
-			pool        *zstdKept[zstd.Encoder]
+			pool        *compressutil.Kept[zstd.Encoder]
 			concurrency int
 			compress    func(*zstd.Encoder, []byte)
 		}{
