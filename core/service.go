@@ -731,18 +731,23 @@ func (svc *Service) startContainer(
 	if err != nil {
 		return err
 	}
-	svcs, err := query.Services(ctx)
-	if err != nil {
-		return err
-	}
-	detachDeps, runningDeps, err := svcs.StartBindings(ctx, ctr.Services)
-	if err != nil {
-		return fmt.Errorf("start dependent services: %w", err)
-	}
-	cleanup.Add("detach deps", cleanups.Infallible(detachDeps))
-
-	if err := recordServiceAliases(ctx, execMD, ctr.Services, runningDeps); err != nil {
-		return err
+	var runningDeps []*RunningService
+	if len(ctr.Services) > 0 {
+		svcs, err := query.Services(ctx)
+		if err != nil {
+			return err
+		}
+		startup, cancel := opts.backendStartupContext(ctx)
+		var detachDeps func()
+		detachDeps, runningDeps, err = svcs.StartBindings(startup, ctr.Services)
+		cancel()
+		if err != nil {
+			return fmt.Errorf("start dependent services: %w", err)
+		}
+		cleanup.Add("detach deps", cleanups.Infallible(detachDeps))
+		if err := recordServiceAliases(ctx, execMD, ctr.Services, runningDeps); err != nil {
+			return err
+		}
 	}
 	SetExecutionIdentity(ctx, execMD)
 	// For the executor's "starting container" line, as for withExec.
@@ -1350,7 +1355,7 @@ func (mwc multiWriteCloser) Close() error {
 	return errs
 }
 
-func (svc *Service) startTunnel(ctx context.Context, running *RunningService, _ ServiceStartOpts) (rerr error) {
+func (svc *Service) startTunnel(ctx context.Context, running *RunningService, opts ServiceStartOpts) (rerr error) {
 	if running == nil {
 		return fmt.Errorf("running service is nil")
 	}
@@ -1387,7 +1392,9 @@ func (svc *Service) startTunnel(ctx context.Context, running *RunningService, _ 
 		return err
 	}
 	bindHost := tunnelBindHost(svc.TunnelAllInterfaces || BeforeVersion(engine.ServiceEndpointsVersion).Contains(srv.View))
-	upstream, err := svcs.StartResult(svcCtx, svc.TunnelUpstream, svc.TunnelUpstream.Self().TunnelUpstream.Self() != nil)
+	startup, cancel := opts.backendStartupContext(ctx)
+	upstream, err := svcs.StartResult(startup, svc.TunnelUpstream, svc.TunnelUpstream.Self().TunnelUpstream.Self() != nil)
+	cancel()
 	if err != nil {
 		return fmt.Errorf("start upstream: %w", err)
 	}

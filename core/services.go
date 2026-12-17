@@ -590,8 +590,8 @@ type Startable interface {
 }
 
 type ServiceStartOpts struct {
-	// The service context is detached. Observe caller cancellation only
-	// until the server has registered its listener.
+	// Caller cancellation applies while acquiring dependencies or waiting
+	// for a socket listener. A running service has its own lifetime.
 	startupDone <-chan struct{}
 
 	ClientSpecific bool
@@ -603,6 +603,22 @@ type ServiceStartOpts struct {
 	// back to the API span that created the service. The first valid one
 	// also routes the service's stdio logs to its row.
 	OriginSpanContexts []trace.SpanContext
+}
+
+// Restore caller cancellation while starting or waiting for a dependency.
+// Release this context as soon as the dependency has started.
+func (opts ServiceStartOpts) backendStartupContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithCancel(ctx)
+	if opts.startupDone != nil {
+		go func() {
+			select {
+			case <-opts.startupDone:
+				cancel()
+			case <-ctx.Done():
+			}
+		}()
+	}
+	return ctx, cancel
 }
 
 // Start starts the given service, returning the running service. If the
