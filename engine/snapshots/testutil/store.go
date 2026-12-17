@@ -45,7 +45,9 @@ type Store struct {
 	// goroutine and with its context, before the commit returns.
 	AfterCommit func(ctx context.Context, dgst digest.Digest)
 	BeforeApply func(context.Context, ocispecs.Descriptor) error
-	BeforeDiff  func(context.Context) error
+	// AfterApply runs when each apply that BeforeApply let start returns.
+	AfterApply func(context.Context, ocispecs.Descriptor)
+	BeforeDiff func(context.Context) error
 	// BeforeSnapshotUpdate runs before each snapshot label update.
 	BeforeSnapshotUpdate func(context.Context, ctdsnapshots.Info) error
 	// BeforeStat runs before each snapshot Stat the manager makes.
@@ -63,6 +65,10 @@ type Store struct {
 	rawContent     *blobstore.Store
 	// engineApplier makes the manager unpack with the engine's own applier.
 	engineApplier bool
+
+	// DecodeSlots, when set before the manager is (re)opened, is how many
+	// layers it decodes at once (SnapshotManagerOpt.DecodeSlots).
+	DecodeSlots int
 
 	// SharedMountLinger and MaxIdleSharedMounts, when set before the manager
 	// is (re)opened, bound its idle shared read-only mounts.
@@ -167,6 +173,7 @@ func (s *Store) openManager(t testing.TB) {
 		SharedMountLinger:   s.SharedMountLinger,
 		MaxIdleSharedMounts: s.MaxIdleSharedMounts,
 		ContentHashDir:      contentHashDir,
+		DecodeSlots:         s.DecodeSlots,
 	})
 	require.NoError(t, err)
 }
@@ -335,6 +342,9 @@ func (a *observedApplier) Apply(ctx context.Context, desc ocispecs.Descriptor, m
 		if err := a.store.BeforeApply(ctx, desc); err != nil {
 			return ocispecs.Descriptor{}, err
 		}
+	}
+	if a.store.AfterApply != nil {
+		defer a.store.AfterApply(ctx, desc)
 	}
 	return a.Applier.Apply(ctx, desc, mounts, opts...)
 }
