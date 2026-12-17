@@ -1,0 +1,12 @@
+kind: Fixed
+body: |-
+  Go modules on the built-in Go SDK can import `dagger.io/dagger/core/socket`, `core/githttpauth` and `core/registryauth`
+
+  The built-in Go SDK installed the v1.0.0-beta.12 client library in generated
+  Go modules, which has none of these packages. It now installs
+  v1.0.0-beta.33. Regenerating a Go module raises its `go` directive to 1.27
+  when it is lower, the version the library requires.
+time: 2026-12-17T17:38:27.000000000+00:00
+custom:
+    Author: sipsma
+    PR: "15582"
