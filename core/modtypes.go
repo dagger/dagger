@@ -436,24 +436,18 @@ func (t *ListType) ConvertFromSDKResult(ctx context.Context, value any) (dagql.A
 		return nil, fmt.Errorf("ListType.ConvertFromSDKResult: expected []any, got %T", value)
 	}
 	arr.Values = make([]dagql.AnyResult, 0, len(list))
-	for i, item := range list {
-		var err error
-
-		itemCtx := ctx
-		if curCall := dagql.CurrentCall(ctx); curCall != nil {
-			itemCall := cloneResultCall(curCall)
-			itemCall.Nth = int64(i + 1)
-			if itemCall.Type != nil {
-				itemCall.Type = itemCall.Type.Elem
-			}
-			itemCtx = dagql.ContextWithCall(ctx, itemCall)
-		}
-
-		t, err := t.Underlying.ConvertFromSDKResult(itemCtx, item)
+	for _, item := range list {
+		// An item has no call of its own here. It is a detached result, and
+		// it gets a row of its own only when something reads it as a result
+		// (Result.NthValue), which names it by its list's row and its
+		// position. A call built here would name only the position in the
+		// item's innermost list, so the first items of two inner lists would
+		// share one.
+		converted, err := t.Underlying.ConvertFromSDKResult(ctx, item)
 		if err != nil {
 			return nil, err
 		}
-		arr.Values = append(arr.Values, t)
+		arr.Values = append(arr.Values, converted)
 	}
 	return dagql.NewResultForCurrentCall(ctx, arr)
 }
