@@ -8115,13 +8115,19 @@ func (c *Cache) getOrInitCallTakingOver(
 	attempt := req
 	for takeovers := 0; ; {
 		res, err := c.getOrInitCallInner(ctx, sessionID, resolver, attempt, fn, profOp, cr)
-		if errors.Is(err, errJoinedCallDeclinedReuse) {
+		//nolint:errorlint // only the bare signal releases the caller: joined with another failure, it is that failure's to return
+		if err == errJoinedCallDeclinedReuse {
+			if ctx.Err() != nil {
+				// The caller left as well: the call isn't its to make.
+				return nil, context.Cause(ctx)
+			}
 			// The call this one joined declined reuse of its result, which
 			// isn't this caller's own. It makes the call itself: a call that
 			// joins no other, so it can't be released again, and no part of
 			// the budget for the calls a removed session started.
 			own := *req
 			own.ConcurrencyKey = ""
+			own.ReuseDeclined = false
 			attempt = &own
 			if ev := req.CacheEvidence; ev != nil {
 				// The new attempt decides again; the joined outcome was the
