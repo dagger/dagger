@@ -64,8 +64,8 @@ func (s *gitSchema) sparseWorkspaceTree(ctx context.Context, parent dagql.Object
 // planGitWorkspaceFiles picks the files of a commit that loading its workspace
 // reads: the config files, and the context of each module the workspace's config
 // declares and each local module they depend on. It costs two requests, one for
-// the config files and one for the rest, and one more for a config that
-// includes another.
+// the config files and every dang.toml and one for the rest, and one more for a
+// config that includes another.
 //
 // The plan only decides how much of a run avoids the full checkout. Every read
 // checks by itself whether the sparse tree holds what it selects, so a file
@@ -79,7 +79,10 @@ func planGitWorkspaceFiles(ctx context.Context, files *core.GitTreeFiles, cwd st
 	}
 	configNames = append(configNames, modules.ConfigFilenames()...)
 	configs := files.Named(configNames...)
-	if err := files.Fetch(ctx, configs); err != nil {
+	// Every dang.toml comes with the config files. The walk below reads one for
+	// each native module and each Dang entrypoint, and each blob not yet held
+	// would be a request of its own.
+	if err := files.Fetch(ctx, append(slices.Clone(configs), files.Named(dangv2.ConfigFilename)...)); err != nil {
 		return nil, err
 	}
 	planned := map[string]struct{}{}
