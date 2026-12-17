@@ -14,6 +14,7 @@ defmodule Dagger.Core.EngineConnTest do
     assert {:ok, conn} = EngineConn.get(load_workspace_modules: true)
     assert [{"x-dagger-client-metadata", header}] = conn.headers
     metadata = header |> Base.decode64!() |> Jason.decode!()
+    assert metadata["client_version"] == Dagger.Core.Version.engine_version()
     assert metadata["client_id"]
     assert metadata["load_workspace_modules"]
   end

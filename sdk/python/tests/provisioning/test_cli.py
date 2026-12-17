@@ -10,6 +10,7 @@ from pytest_httpx import HTTPXMock
 from pytest_subprocess.fake_process import FakeProcess
 
 import dagger
+from dagger._engine._version import CLI_VERSION
 from dagger.provisioning import _session as session
 
 
@@ -166,5 +167,6 @@ async def test_inherited_workspace_modules(
     request = httpx_mock.get_request()
     assert request
     metadata = json.loads(base64.b64decode(request.headers["X-Dagger-Client-Metadata"]))
+    assert metadata["client_version"] == CLI_VERSION
     assert metadata["client_id"]
     assert metadata["load_workspace_modules"] is True

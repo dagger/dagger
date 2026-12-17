@@ -2,6 +2,7 @@ import { GraphQLClient } from "graphql-request"
 import { randomUUID } from "node:crypto"
 
 import { ConnectOpts } from "../../connectOpts.js"
+import { CLI_VERSION } from "../../provisioning/default.js"
 import { createGQLClient } from "./client.js"
 
 /**
@@ -26,6 +27,7 @@ export async function withGQLClient<T>(
     if (connectOpts.LoadWorkspaceModules) {
       const metadata = JSON.stringify({
         client_id: randomUUID(),
+        client_version: CLI_VERSION,
         load_workspace_modules: true,
       })
       client.setHeader(

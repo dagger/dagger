@@ -1,6 +1,7 @@
 import { describe, it } from "mocha"
 import assert from "node:assert/strict"
 
+import { CLI_VERSION } from "../../provisioning/default.js"
 import { withGQLClient } from "./connect.js"
 
 describe("inherited session", () => {
@@ -21,6 +22,7 @@ describe("inherited session", () => {
           assert(header)
           const metadata = JSON.parse(Buffer.from(header, "base64").toString())
           assert.equal(metadata.load_workspace_modules, true)
+          assert.equal(metadata.client_version, CLI_VERSION)
           assert(metadata.client_id)
           return metadata.client_id
         })

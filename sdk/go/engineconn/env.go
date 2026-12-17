@@ -42,7 +42,7 @@ func fromSessionEnv(cfg *Config) (EngineConn, bool, error) {
 			Workspace            string `json:"workspace,omitempty"`
 			LoadWorkspaceModules bool   `json:"load_workspace_modules,omitempty"`
 			ClientVersion        string `json:"client_version,omitempty"`
-		}{rand.Text(), cfg.Workspace, cfg.LoadWorkspaceModules, cfg.VersionOverride})
+		}{rand.Text(), cfg.Workspace, cfg.LoadWorkspaceModules, cfg.clientVersion()})
 		if err != nil {
 			return nil, false, err
 		}

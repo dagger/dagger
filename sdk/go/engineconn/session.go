@@ -80,27 +80,25 @@ type flagValue struct {
 	value string
 }
 
+// Request the API used to generate the SDK, even if the CLI is a different release.
+func (cfg *Config) clientVersion() string {
+	if cfg.VersionOverride != "" {
+		return cfg.VersionOverride
+	}
+	return CLIVersion
+}
+
 func cliSessionArgs(cfg *Config) []string {
 	args := []string{"session"}
 
 	version := getSDKVersion()
-
-	// Announce this library's own release by default, so a standalone client
-	// is served the API view its generated code was built for even when the
-	// session runs a CLI of a different build (a custom
-	// _EXPERIMENTAL_DAGGER_CLI_BIN or the PATH fallback). An explicit
-	// WithVersionOverride wins.
-	announcedVersion := cfg.VersionOverride
-	if announcedVersion == "" {
-		announcedVersion = CLIVersion
-	}
 
 	flagsAndValues := []flagValue{
 		{"--workdir", cfg.Workdir},
 		{"--workspace", cfg.Workspace},
 		{"--label", "dagger.io/sdk.name:go"},
 		{"--label", fmt.Sprintf("dagger.io/sdk.version:%s", version)},
-		{"--version", announcedVersion},
+		{"--version", cfg.clientVersion()},
 	}
 
 	for _, pair := range flagsAndValues {
