@@ -12,7 +12,7 @@ func findArtifactsFixture() (*Artifacts, func(*Artifact) string) {
 	member := &ArtifactDimension{
 		Kind: "COLLECTION", CollectionType: "RosterMembers", Identifier: "RosterMembers",
 		Name: "roster-member", QualifiedName: "RosterMembers", ItemType: "RosterMember",
-		KeyName: "name", KeyDescription: "The member's name.\n\nUnique on the roster.",
+		KeyName: "name", KeyDescription: "The member's name.\n\nUnique on the roster.", OwnItem: true,
 	}
 	root := &ModTreeNode{Name: "roster"}
 	members := &ModTreeNode{Parent: root, Name: "members", Description: "The roster's members."}

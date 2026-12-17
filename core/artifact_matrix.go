@@ -184,6 +184,66 @@ func ArtifactIncludes(include []string) (paths, matrices []string, err error) {
 	return paths, matrices, nil
 }
 
+// MatrixSuppliers tells which modules can supply a set of matrices, so that a
+// discovery for the matrices loads only those. Every type that a module defines
+// starts with the module's name (Namer.NamespaceObject), and a module cannot
+// expose the type of a dependency. So a matrix that starts with type T has
+// suppliers only among the modules whose flattened name (flatName: lowercase
+// letters and digits) prefixes T flattened.
+//
+// A matrix that starts with a core type, such as File, has no such prefix: any
+// module can supply it with a collection of those items, whatever its name
+// (a module named fi has the prefix of File and supplies none of them). So
+// every module can supply it.
+type MatrixSuppliers struct {
+	roots []string // the flattened first types that need a module
+	any   bool     // a matrix starts with a core type
+	sdk   bool     // a matrix is one of the workspace SDKs'
+}
+
+// NewMatrixSuppliers reads the first types of matrices. coreType reports
+// whether a type name is a type of the core API, not a module's. Without it
+// (nil) nothing tells a core type from a module's, so every module can supply
+// the matrices: an error in finding out must not shrink a listing.
+func NewMatrixSuppliers(matrices []string, coreType func(name string) bool) MatrixSuppliers {
+	var suppliers MatrixSuppliers
+	for _, matrix := range matrices {
+		if artifact.IsWorkspaceSDKMatrix(matrix) {
+			suppliers.sdk = true
+			continue
+		}
+		root, _, _ := strings.Cut(matrix, ".")
+		if coreType == nil || coreType(root) {
+			suppliers.any = true
+			continue
+		}
+		suppliers.roots = append(suppliers.roots, flatName(root))
+	}
+	return suppliers
+}
+
+// Any reports whether every module can supply the matrices: one of them starts
+// with a core type.
+func (s MatrixSuppliers) Any() bool { return s.any }
+
+// None reports whether no module is needed: the matrices are the workspace
+// SDKs'.
+func (s MatrixSuppliers) None() bool { return !s.any && len(s.roots) == 0 }
+
+// WorkspaceSDK reports whether one of the matrices is the workspace SDKs'.
+func (s MatrixSuppliers) WorkspaceSDK() bool { return s.sdk }
+
+// Can reports whether the module of the given name can supply one of the
+// matrices that start with a module's type. It is false for a module no
+// matrix's first type starts with, and for a name that flattens to nothing.
+func (s MatrixSuppliers) Can(module string) bool {
+	prefix := flatName(module)
+	if prefix == "" {
+		return false
+	}
+	return slices.ContainsFunc(s.roots, func(root string) bool { return strings.HasPrefix(root, prefix) })
+}
+
 // An unknown matrix can belong to a module whose schema failed to load.
 func (a *Artifacts) missingMatrix(matrices []string) bool {
 	if a.CompleteSchema {

@@ -25,11 +25,15 @@ An empty `LocalPath` has the name `.`. A name contains no collection `Fields`
 and no synthetic `get` operation. For example, a collection at `tests` with
 local path `check` has the name `check`.
 
-Collection labels use the item type name. If two collection types share that
-name, both labels use their collection type names. For example, collection
+A collection label uses the item type name when the collection has its own
+item type (`OwnItem`): the module that defines the collection type also defines
+the item type, and no other collection type of that module has the same item
+type. Otherwise the label uses the collection type name. For example, collection
 types `Packages` and `Dependencies`, both with item type `Package`, use labels
 `packages` and `dependencies`. Labels are assigned from the complete schema.
 A row filter cannot change them. An unresolved label conflict causes an error.
+`capture.py` does not set `OwnItem`, so a capture it writes labels every
+collection by its collection type name.
 
 This capture format differs from the native input for
 `core/artifact/flattening/cmd/flatten`. That input uses `flattening.Field`:

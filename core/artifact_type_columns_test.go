@@ -147,7 +147,7 @@ func TestArtifactScopeKeepsCompiledDimensions(t *testing.T) {
 		root := &ModTreeNode{Name: module, Parent: &ModTreeNode{}}
 		return &Artifact{ModuleName: module, TypeName: "File", Path: []string{module, field},
 			Node: &ModTreeNode{Name: "get", Parent: &ModTreeNode{Name: field, Parent: root},
-				CollectionDimension: &ArtifactDimension{Identifier: collection, CollectionType: collection, ItemType: "File", Kind: "COLLECTION"}},
+				CollectionDimension: &ArtifactDimension{Identifier: collection, CollectionType: collection, ItemType: "File", Kind: "COLLECTION", OwnItem: true}},
 		}
 	}
 	bound := []*Artifact{item("tools", "dependencies", "Dependencies")}
@@ -181,7 +181,7 @@ func TestArtifactSchemaKeepsOnlySelectedModulesCollections(t *testing.T) {
 		root := &ModTreeNode{Name: module, Parent: &ModTreeNode{}}
 		return &Artifact{ModuleName: module, TypeName: "File", Path: []string{module, field},
 			Node: &ModTreeNode{Name: "get", Parent: &ModTreeNode{Name: field, Parent: root},
-				CollectionDimension: &ArtifactDimension{Identifier: collection, CollectionType: collection, ItemType: "File", Kind: "COLLECTION"}},
+				CollectionDimension: &ArtifactDimension{Identifier: collection, CollectionType: collection, ItemType: "File", Kind: "COLLECTION", OwnItem: true}},
 		}
 	}
 	app := item("app", "packages", "Packages")
@@ -220,7 +220,7 @@ func TestArtifactMatrixSelectsInstallAndRoute(t *testing.T) {
 			collection := &ModTreeNode{Name: field, Parent: module}
 			key := "same"
 			item := &ModTreeNode{Parent: collection, Name: "get", CollectionKey: &key, CollectionDimension: &ArtifactDimension{
-				Kind: "COLLECTION", Identifier: "Samples", CollectionType: "Samples", ItemType: "Sample", KeyName: "name",
+				Kind: "COLLECTION", Identifier: "Samples", CollectionType: "Samples", ItemType: "Sample", KeyName: "name", OwnItem: true,
 			}}
 			entries = append(entries, &Artifact{ModuleName: install, TypeName: "File", Path: []string{install, field, "test-file"}, Node: &ModTreeNode{Name: "testFile", Parent: item}})
 		}
@@ -280,5 +280,43 @@ func TestArtifactMatrixSelectsInstallAndRoute(t *testing.T) {
 		keys := row.MatrixDimensionKeys()
 		require.Len(t, keys, 1)
 		require.Equal(t, row.ModuleName+"."+row.Node.Parent.Parent.Name+".same", keys[0].Key)
+	}
+}
+
+// A module's type definition can spell out functions of a core object (the
+// SDKs emit its name only). They are not the core object's, so a collection of
+// core items contributes the items and nothing under them: only the engine's
+// own trees, such as the workspace SDKs', hold a core object's functions.
+func TestArtifactCollectionOfCoreItemsHasNothingUnderItems(t *testing.T) {
+	for _, tc := range []struct {
+		name, itemModule string
+		visited          []string
+	}{
+		{"a module's own item type has its functions", "app", []string{"Items", "Sdk", "Generator"}},
+		{"a core item type has none of the functions a module spells out", "", []string{"Items", "Sdk"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			collection, srv := collectionTestObject(t, TypeDefKindString, []any{"one"})
+			collection.TypeDef.SourceModuleName = "app"
+			obj := newTypeDefDetachedResult(t, srv, "core-items-object", collection.TypeDef)
+			typ := newTypeDefDetachedResult(t, srv, "core-items-type", (&TypeDef{}).WithObjectTypeDef(obj))
+			members, err := collection.TypeDef.CollectionMembers()
+			require.NoError(t, err)
+			item := members.Get.ReturnType.Self().AsObject.Value.Self()
+			item.Name = "Sdk"
+			item.SourceModuleName = tc.itemModule
+			generator := newTypeDefDetachedResult(t, srv, "core-items-generator-object", NewObjectTypeDef("Generator", "", nil))
+			generatorType := newTypeDefDetachedResult(t, srv, "core-items-generator-type", (&TypeDef{}).WithObjectTypeDef(generator))
+			item.Functions = dagql.ObjectResultArray[*Function]{
+				newTypeDefDetachedResult(t, srv, "core-items-generate", &Function{Name: "generate", OriginalName: "Generate", IsGenerator: true, ReturnType: generatorType}),
+			}
+			ctx := dagql.ContextWithCall(t.Context(), &dagql.ResultCall{View: call.View("v1.0.0-beta.29")})
+			var visited []string
+			err = walkArtifactNodes(ctx, &ModTreeNode{Name: "app", Type: typ, DagqlServer: srv}, func(node *ModTreeNode) {
+				visited = append(visited, node.ObjectType().Name)
+			}, map[string]bool{})
+			require.NoError(t, err)
+			require.Equal(t, tc.visited, visited)
+		})
 	}
 }

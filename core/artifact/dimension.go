@@ -25,6 +25,9 @@ type Dimension struct {
 	ItemType       string `field:"true" doc:"The collection item or artifact type name, or empty for the module dimension."`
 	KeyName        string `field:"true" doc:"The collection key argument name, or name for a static dimension."`
 	KeyDescription string `field:"true" doc:"The collection key argument description, or empty for a static dimension."`
+	// OwnItem is flattening.Dimension.OwnItem: the label rule's input, which
+	// the API does not expose.
+	OwnItem bool
 }
 
 func (*Dimension) Type() *ast.Type {
