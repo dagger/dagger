@@ -6,7 +6,6 @@ import (
 	"errors"
 	"io"
 	"runtime"
-	"sync"
 
 	"github.com/containerd/containerd/v2/pkg/archive/compression"
 	"github.com/klauspost/compress/zstd"
@@ -25,12 +24,17 @@ var decodersKept = 2 * DecodeSlots
 // decoderMade is told of each new decoder, for tests.
 var decoderMade = func(*zstd.Decoder) {}
 
-// zstdDecoders holds zstd decoders between streams. A new decoder allocates
-// its history buffer from the stream's window, about 8 MB for the usual 8 MB
-// window however small the stream is; a decoder reset onto the next stream
-// keeps it. Each stream being decoded has a decoder of its own, so streams
-// decode at once as they would with new decoders.
-var zstdDecoders sync.Pool
+// zstdDecoders keeps the idle zstd decoders between streams, at most
+// decodersKept, by weak pointers: the collector frees those that sit idle. A
+// new decoder allocates its history buffer from the stream's window, about
+// 8 MB for the usual 8 MB window however small the stream is, and its block
+// decoders' buffers besides; a decoder reset onto the next stream keeps them.
+// Each stream being decoded has a decoder of its own, so streams decode at
+// once as they would with new decoders. A sync.Pool kept what an engine's
+// burst of layers had decoding at once, a decoder for each, until the second
+// collection after, and each core kept its own: 240 decoders and 1.3 GB of
+// live heap on an engine restoring a check's layers.
+var zstdDecoders = NewKept[zstd.Decoder](decodersKept)
 
 // DecompressStream is containerd's compression.DecompressStream: it detects
 // whether r is uncompressed, gzip or zstd and returns its decompressed bytes,
@@ -50,7 +54,7 @@ func DecompressStream(r io.Reader) (compression.DecompressReadCloser, error) {
 	if compression.DetectCompression(bs) != compression.Zstd {
 		return compression.DecompressStream(buf)
 	}
-	dec, _ := zstdDecoders.Get().(*zstd.Decoder)
+	dec := zstdDecoders.Get()
 	if dec == nil {
 		dec, err = zstd.NewReader(nil)
 		if err != nil {
