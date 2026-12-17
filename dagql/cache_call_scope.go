@@ -144,19 +144,22 @@ func callScopesFrom(ctx context.Context) *CallScopes {
 	return scopes
 }
 
-// recordCallResultExpiry records when a recorded call's result expires, and
-// whether the call declined reuse of it, which its resolver decides while it
-// runs, after the call is recorded.
-func (c *Cache) recordCallResultExpiry(ctx context.Context, scopes *CallScopes, req *CallRequest, res AnyResult) {
-	if scopes == nil || req == nil || req.DoNotCache {
+// recordCallReuseDeclined records that a call made under scopes declined reuse
+// of its result, which its resolver decides while it runs, after the call is
+// recorded, and whether or not the call then failed. An uncached call is the
+// calls it makes (CallScopes), so its own mark counts for nothing.
+func (s *CallScopes) recordCallReuseDeclined(req *CallRequest) {
+	if s == nil || req == nil || req.DoNotCache || !req.ReuseDeclined {
 		return
 	}
-	if req.ReuseDeclined {
-		scopes.mu.Lock()
-		scopes.reuseDeclined = true
-		scopes.mu.Unlock()
-	}
-	if res == nil {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.reuseDeclined = true
+}
+
+// recordCallResultExpiry records when a recorded call's result expires.
+func (c *Cache) recordCallResultExpiry(ctx context.Context, scopes *CallScopes, req *CallRequest, res AnyResult) {
+	if scopes == nil || req == nil || req.DoNotCache || res == nil {
 		return
 	}
 	shared := res.cacheSharedResult()
