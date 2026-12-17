@@ -91,8 +91,7 @@ func featureNames(features []cloudFeature) []string {
 	return names
 }
 
-// joinFeatures renders a feature list for humans, e.g.
-// "CLOUD_CHECKS + CLOUD_ENTIRE_FORGE".
+// joinFeatures renders a feature list for humans.
 func joinFeatures(features []cloudFeature) string {
 	return strings.Join(featureNames(features), " + ")
 }

@@ -80,7 +80,7 @@ type fakeCloudChecks struct {
 	variables  map[string]map[string]any
 }
 
-const featuresActive = `{"org":{"id":"org","name":"example","createdAt":"","subscription":{"status":"","subscriptionID":"","planID":"","hasCaching":false},"features":[{"name":"CLOUD_CHECKS","status":"ACTIVE"},{"name":"CLOUD_ENTIRE_FORGE","status":"ACTIVE"}]}}`
+const featuresActive = `{"org":{"id":"org","name":"example","createdAt":"","subscription":{"status":"","subscriptionID":"","planID":"","hasCaching":false},"features":[{"name":"CLOUD_CHECKS","status":"ACTIVE"}]}}`
 
 func startFakeCloudChecks(t *testing.T, respond func(operation string, variables map[string]any) string) *fakeCloudChecks {
 	t.Helper()
@@ -300,9 +300,9 @@ func TestCloudChecksOnEntire(t *testing.T) {
 			wantQueries:   []string{"GetUserRepositories", "OrgByName", "GetOrgDetails", "GetEntireInstallations", "GetSourceRepositories"},
 		},
 		{
-			name:        "organization without Entire",
-			features:    `{"org":{"id":"org","name":"example","createdAt":"","subscription":{"status":"","subscriptionID":"","planID":"","hasCaching":false},"features":[{"name":"CLOUD_CHECKS","status":"ACTIVE"}]}}`,
-			wantError:   []string{`CLOUD_ENTIRE_FORGE is not enabled for organization "example"`},
+			name:        "organization without Cloud Checks",
+			features:    `{"org":{"id":"org","name":"example","createdAt":"","subscription":{"status":"","subscriptionID":"","planID":"","hasCaching":false},"features":[]}}`,
+			wantError:   []string{`CLOUD_CHECKS is not enabled for organization "example"`},
 			wantQueries: []string{"GetUserRepositories", "OrgByName", "GetOrgDetails"},
 		},
 	} {

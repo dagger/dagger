@@ -23,8 +23,6 @@ const (
 	cloudCheckEntire cloudCheckProvider = "Entire"
 )
 
-const featureCloudEntireForge cloudFeature = "CLOUD_ENTIRE_FORGE"
-
 // entireRepoSegments is the length of an Entire repository path, such as
 // et/acme/api.
 const entireRepoSegments = 3
@@ -136,7 +134,7 @@ func setWorkspaceAutocheckState(cmd *cobra.Command, remote workspaceRemoteAddres
 	if claimed {
 		// Enabling checks on a claimed repository must still ensure the org
 		// has the required features, otherwise checks silently never run.
-		if err := ensureCloudCheckFeatures(cmd, client, current.Provider, current.OrgName); err != nil {
+		if err := ensureCloudCheckFeatures(cmd, client, current.OrgName); err != nil {
 			return workspaceAutocheckState{}, err
 		}
 		if current.Provider == cloudCheckGitLab {
@@ -214,7 +212,7 @@ func findGitHubCheckSource(cmd *cobra.Command, client *cloudapi.Client, state *w
 			return err
 		}
 	}
-	if err := ensureCloudCheckFeatures(cmd, client, cloudCheckGitHub, org.Name); err != nil {
+	if err := ensureCloudCheckFeatures(cmd, client, org.Name); err != nil {
 		return err
 	}
 	state.OrgID, state.OrgName = org.ID, org.Name
@@ -235,7 +233,7 @@ func findGitLabCheckSource(cmd *cobra.Command, client *cloudapi.Client, state *w
 			return err
 		}
 	}
-	if err := ensureCloudCheckFeatures(cmd, client, cloudCheckGitLab, org.Name); err != nil {
+	if err := ensureCloudCheckFeatures(cmd, client, org.Name); err != nil {
 		return err
 	}
 	settings, err := cloudIntegrationURL(org.Name, "gitlab")
@@ -334,7 +332,7 @@ func findEntireCheckSource(cmd *cobra.Command, client *cloudapi.Client, state *w
 	if err != nil {
 		return err
 	}
-	if err := ensureCloudCheckFeatures(cmd, client, cloudCheckEntire, org.Name); err != nil {
+	if err := ensureCloudCheckFeatures(cmd, client, org.Name); err != nil {
 		return err
 	}
 	state.OrgID, state.OrgName = org.ID, org.Name
@@ -381,17 +379,12 @@ func (e *entirePluginNotInstalledError) Error() string {
 
 func (e *entirePluginNotInstalledError) Unwrap() error { return errCloudSourceNotConfigured }
 
-// ensureCloudCheckFeatures verifies orgName has the features cmd requires,
-// plus Entire support for Entire repositories.
-func ensureCloudCheckFeatures(cmd *cobra.Command, client *cloudapi.Client, provider cloudCheckProvider, orgName string) error {
-	features := commandCloudFeatures(cmd)
-	if provider == cloudCheckEntire {
-		features = append(features, featureCloudEntireForge)
-	}
+// Check the organization before enabling checks or requesting provider access.
+func ensureCloudCheckFeatures(cmd *cobra.Command, client *cloudapi.Client, orgName string) error {
 	if orgName == "" {
 		return nil
 	}
-	return ensureCloudFeatures(cmd, client, orgName, features)
+	return ensureCloudFeatures(cmd, client, orgName, commandCloudFeatures(cmd))
 }
 
 // currentCloudOrg resolves the org to claim an unclaimed repository for: the

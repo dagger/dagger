@@ -87,19 +87,19 @@ func TestEnsureCloudCheckFeatures(t *testing.T) {
 	)
 
 	t.Run("no declared features is a no-op", func(t *testing.T) {
-		require.NoError(t, ensureCloudCheckFeatures(featureTestCmd(), featureTestServer(t, checksUnused), cloudCheckGitHub, "myorg"))
+		require.NoError(t, ensureCloudCheckFeatures(featureTestCmd(), featureTestServer(t, checksUnused), "myorg"))
 	})
 
 	t.Run("active or trial Cloud Checks works without Cloud Modules", func(t *testing.T) {
 		for _, features := range []string{checksActive, checksTrial, checksActive + `,{"name":"CLOUD_MODULES","status":"TRIAL_EXPIRED"}`} {
 			cmd := featureTestCmd(cloudChecksRequiredFeatures...)
-			require.NoError(t, ensureCloudCheckFeatures(cmd, featureTestServer(t, features), cloudCheckGitHub, "myorg"))
+			require.NoError(t, ensureCloudCheckFeatures(cmd, featureTestServer(t, features), "myorg"))
 		}
 	})
 
 	t.Run("an ended trial asks for payment details", func(t *testing.T) {
 		cmd := featureTestCmd(cloudChecksRequiredFeatures...)
-		err := ensureCloudCheckFeatures(cmd, featureTestServer(t, checksExpired+`,{"name":"CLOUD_MODULES","status":"TRIAL_EXPIRED"}`), cloudCheckGitHub, "myorg")
+		err := ensureCloudCheckFeatures(cmd, featureTestServer(t, checksExpired+`,{"name":"CLOUD_MODULES","status":"TRIAL_EXPIRED"}`), "myorg")
 		require.Error(t, err)
 		require.Contains(t, err.Error(), `the free trial of organization "myorg" has ended`)
 		require.Contains(t, err.Error(), "CLOUD_CHECKS is no longer enabled")
@@ -108,7 +108,7 @@ func TestEnsureCloudCheckFeatures(t *testing.T) {
 
 	t.Run("never enabled points at the settings", func(t *testing.T) {
 		cmd := featureTestCmd(cloudChecksRequiredFeatures...)
-		err := ensureCloudCheckFeatures(cmd, featureTestServer(t, checksUnused+","+modulesTrial), cloudCheckGitHub, "myorg")
+		err := ensureCloudCheckFeatures(cmd, featureTestServer(t, checksUnused+","+modulesTrial), "myorg")
 		require.Error(t, err)
 		require.Contains(t, err.Error(), `CLOUD_CHECKS is not enabled for organization "myorg"`)
 		require.Contains(t, err.Error(), "https://dagger.cloud/myorg/settings")
@@ -119,7 +119,7 @@ func TestEnsureCloudCheckFeatures(t *testing.T) {
 		autoApply = true
 		t.Cleanup(func() { autoApply = prev })
 		cmd := featureTestCmd(cloudChecksRequiredFeatures...)
-		require.Error(t, ensureCloudCheckFeatures(cmd, featureTestServer(t, checksUnused), cloudCheckGitHub, "myorg"))
+		require.Error(t, ensureCloudCheckFeatures(cmd, featureTestServer(t, checksUnused), "myorg"))
 	})
 }
 
