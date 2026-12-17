@@ -307,9 +307,17 @@ func normalizeMainFunctionRef(ctx context.Context, dag *dagger.Client, setting w
 	if containsFieldName(functions.CurrentWorkspace.Module.Functions, value) {
 		// Only the engine knows the installed type and field names.
 		path := main + "/" + value
-		return core.NewQuery(dag).CurrentWorkspace().
+		items, err := core.NewQuery(dag).CurrentWorkspace().
 			Artifacts(core.WorkspaceArtifactsOpts{Include: []string{path}}).
-			FilterPathPattern(path).One().URI(ctx)
+			FilterPathPattern(path).Items(ctx)
+		if err != nil {
+			return "", err
+		}
+		// A function can require arguments or describe a collection. Its
+		// name alone does not make the input a reference to one artifact.
+		if len(items) == 1 {
+			return items[0].URI(ctx)
+		}
 	}
 	return value, nil
 }

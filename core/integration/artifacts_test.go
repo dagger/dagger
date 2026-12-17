@@ -81,6 +81,20 @@ source = "dang"
 }`)
 }
 
+func (ArtifactsSuite) TestSettingFunctionName(ctx context.Context, t *testctx.T) {
+	c := connect(ctx, t)
+	base := nativeWorkspaceBase(t, c).WithDirectory(".", artifactSource(c))
+	for _, tc := range []struct{ value, want string }{
+		{"marker", "dag://#Provider.marker"},
+		{"needs-argument", "needs-argument"},
+	} {
+		cfg, err := base.With(daggerExec("settings", "consumer", "input", tc.value)).
+			File("dagger.toml").Contents(ctx)
+		require.NoError(t, err)
+		require.Contains(t, cfg, `input = "`+tc.want+`"`)
+	}
+}
+
 func (ArtifactsSuite) TestSettingLinks(ctx context.Context, t *testctx.T) {
 	c := connect(ctx, t)
 	base := nativeWorkspaceBase(t, c)
