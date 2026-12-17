@@ -53,6 +53,14 @@ type gitSchema struct {
 }
 
 func (s *gitSchema) Install(srv *dagql.Server) {
+	srv.InstallObject(dagql.NewClass[*core.GitHTTPAuthProvider](srv).View(serviceEndpointsView))
+	dagql.Fields[*core.Query]{
+		dagql.Func("gitHttpAuthProvider", gitHTTPAuthProvider).
+			View(serviceEndpointsView).
+			Doc("Use a server on this socket to obtain Git HTTP credentials on demand.").
+			Args(dagql.Arg("socket").Doc("A socket serving dagger.git.v1.GitHTTPAuth.")),
+	}.Install(srv)
+
 	dagql.Fields[*core.Query]{
 		dagql.NodeFunc("git", s.git).
 			WithInput(gitPerClientInput).
@@ -76,6 +84,7 @@ func (s *gitSchema) Install(srv *dagql.Server) {
 				dagql.Arg("httpAuthToken").Doc(`Secret used to populate the password during basic HTTP Authorization`),
 				dagql.Arg("httpAuthHeader").Doc(`Secret used to populate the Authorization HTTP header`),
 				dagql.Arg("experimentalServiceHost").Doc(`A service which must be started before the repo is fetched.`),
+				dagql.Arg("httpAuthProvider").View(serviceEndpointsView).Doc("Ask this provider for HTTP credentials for this remote. Cannot be combined with other authentication options."),
 			),
 		// Query.git is scoped per client because it discovers implicit inputs
 		// (credential helper tokens, the SSH agent socket, remote visibility)
@@ -582,6 +591,18 @@ func (s *gitSchema) Install(srv *dagql.Server) {
 	}.Install(srv)
 }
 
+func gitHTTPAuthProvider(ctx context.Context, _ *core.Query, args struct{ Socket core.SocketID }) (*core.GitHTTPAuthProvider, error) {
+	srv, err := core.CurrentDagqlServer(ctx)
+	if err != nil {
+		return nil, err
+	}
+	sock, err := args.Socket.Load(ctx, srv)
+	if err != nil {
+		return nil, err
+	}
+	return &core.GitHTTPAuthProvider{AuthProviderSocket: core.AuthProviderSocket{Socket: sock}}, nil
+}
+
 type gitArgs struct {
 	URL string
 
@@ -604,7 +625,21 @@ type gitArgs struct {
 	// rather than client-specific paths). For instance, if the user provides an explicit
 	// SSHAuthSocket arg but using Host.unixSocket, this will be false and indicate we
 	// need to scope the cache key of the socket using Host._sshAuthSocket.
-	SSHAuthSocketScoped bool `name:"sshAuthSocketScoped" default:"false" internal:"true"`
+	SSHAuthSocketScoped bool                                       `name:"sshAuthSocketScoped" default:"false" internal:"true"`
+	HTTPAuthProvider    dagql.Optional[core.GitHTTPAuthProviderID] `name:"httpAuthProvider"`
+}
+
+func (args gitArgs) validateAuthProvider(remote *gitutil.GitURL) error {
+	if !args.HTTPAuthProvider.Valid {
+		return nil
+	}
+	if remote.Scheme != gitutil.HTTPProtocol && remote.Scheme != gitutil.HTTPSProtocol {
+		return fmt.Errorf("httpAuthProvider requires HTTP or HTTPS")
+	}
+	if args.HTTPAuthToken.Valid || args.HTTPAuthHeader.Valid || args.HTTPAuthUsername != "" || args.SSHAuthSocket.Valid || remote.User != nil {
+		return fmt.Errorf("httpAuthProvider cannot be combined with other credentials")
+	}
+	return nil
 }
 
 //nolint:gocyclo
@@ -649,6 +684,9 @@ func (s *gitSchema) git(ctx context.Context, parent dagql.ObjectResult[*core.Que
 	}
 
 	remote, err := gitutil.ParseURL(args.URL)
+	if errors.Is(err, gitutil.ErrUnknownProtocol) && args.HTTPAuthProvider.Valid {
+		remote, err = gitutil.ParseURL("https://" + args.URL)
+	}
 	if errors.Is(err, gitutil.ErrUnknownProtocol) {
 		candidates, candErr := gitutil.ParseCloneURL(args.URL)
 		if candErr != nil {
@@ -796,6 +834,9 @@ func (s *gitSchema) git(ctx context.Context, parent dagql.ObjectResult[*core.Que
 		})
 	}
 
+	if err := args.validateAuthProvider(remote); err != nil {
+		return inst, err
+	}
 	if remote.Scheme == gitutil.EntireProtocol && (args.HTTPAuthHeader.Valid || args.HTTPAuthUsername != "") {
 		return inst, fmt.Errorf("entire:// remotes authenticate with httpAuthToken alone; httpAuthHeader and httpAuthUsername are not supported")
 	}
@@ -898,7 +939,7 @@ func (s *gitSchema) git(ctx context.Context, parent dagql.ObjectResult[*core.Que
 		})
 		return inst, err
 	case gitutil.HTTPProtocol, gitutil.HTTPSProtocol, gitutil.EntireProtocol:
-		if !args.HTTPAuthToken.Valid && !args.HTTPAuthHeader.Valid {
+		if !args.HTTPAuthProvider.Valid && !args.HTTPAuthToken.Valid && !args.HTTPAuthHeader.Valid {
 			// For HTTP and Entire refs, try to load client credentials from the git helper.
 			parentClientMetadata, err := parent.Self().NonModuleParentClientMetadata(ctx)
 			if err != nil {
@@ -1278,6 +1319,9 @@ func gitRepositoryNamedInputs(remote *gitutil.GitURL, args gitArgs, serviceID, s
 	if httpAuthTokenID != nil {
 		inputs = append(inputs, dagql.NamedInput{Name: "httpAuthToken", Value: dagql.Opt(dagql.NewID[*core.Secret](httpAuthTokenID))})
 	}
+	if args.HTTPAuthProvider.Valid {
+		inputs = append(inputs, dagql.NamedInput{Name: "httpAuthProvider", Value: dagql.Opt(args.HTTPAuthProvider.Value)})
+	}
 	if httpAuthHeaderID != nil {
 		inputs = append(inputs, dagql.NamedInput{Name: "httpAuthHeader", Value: dagql.Opt(dagql.NewID[*core.Secret](httpAuthHeaderID))})
 	}
@@ -1320,12 +1364,20 @@ func gitRepositoryWithoutHead(ctx context.Context, srv *dagql.Server, repo dagql
 			return inst, fmt.Errorf("http auth token: %w", err)
 		}
 	}
+	args := gitArgs{SSHKnownHosts: remote.SSHKnownHosts, HTTPAuthUsername: remote.AuthUsername}
+	if remote.AuthProvider.Self() != nil {
+		id, err := remote.AuthProvider.RecipeID(ctx)
+		if err != nil {
+			return inst, err
+		}
+		args.HTTPAuthProvider = dagql.Opt(dagql.NewID[*core.GitHTTPAuthProvider](id))
+	}
 	if remote.AuthHeader.Self() != nil {
 		if httpAuthHeaderID, err = remote.AuthHeader.RecipeID(ctx); err != nil {
 			return inst, fmt.Errorf("http auth header: %w", err)
 		}
 	}
-	args := gitArgs{SSHKnownHosts: remote.SSHKnownHosts, HTTPAuthUsername: remote.AuthUsername}
+
 	err = srv.Select(ctx, srv.Root(), &inst, dagql.Selector{
 		Field: "__gitRepository",
 		Args:  gitRepositoryNamedInputs(remote.URL, args, serviceID, sshAuthSocketID, httpAuthTokenID, httpAuthHeaderID),
@@ -1346,6 +1398,9 @@ func (s *gitSchema) gitRepository(ctx context.Context, parent dagql.ObjectResult
 	remote, err := gitutil.ParseURL(args.URL)
 	if err != nil {
 		return inst, fmt.Errorf("failed to parse Git URL: %w", err)
+	}
+	if err := args.validateAuthProvider(remote); err != nil {
+		return inst, err
 	}
 	if remote.Scheme == gitutil.SSHProtocol && remote.User == nil {
 		remote.User = url.User("git")
@@ -1372,9 +1427,10 @@ func (s *gitSchema) gitRepository(ctx context.Context, parent dagql.ObjectResult
 	}
 
 	var (
-		sshAuthSock    dagql.ObjectResult[*core.Socket]
-		httpAuthToken  dagql.ObjectResult[*core.Secret]
-		httpAuthHeader dagql.ObjectResult[*core.Secret]
+		sshAuthSock      dagql.ObjectResult[*core.Socket]
+		httpAuthToken    dagql.ObjectResult[*core.Secret]
+		httpAuthHeader   dagql.ObjectResult[*core.Secret]
+		httpAuthProvider dagql.ObjectResult[*core.GitHTTPAuthProvider]
 	)
 	if args.SSHAuthSocket.Valid {
 		sshAuthSock, err = args.SSHAuthSocket.Value.Load(ctx, srv)
@@ -1384,6 +1440,12 @@ func (s *gitSchema) gitRepository(ctx context.Context, parent dagql.ObjectResult
 	}
 	if args.HTTPAuthToken.Valid {
 		httpAuthToken, err = args.HTTPAuthToken.Value.Load(ctx, srv)
+		if err != nil {
+			return inst, err
+		}
+	}
+	if args.HTTPAuthProvider.Valid {
+		httpAuthProvider, err = args.HTTPAuthProvider.Value.Load(ctx, srv)
 		if err != nil {
 			return inst, err
 		}
@@ -1425,6 +1487,7 @@ func (s *gitSchema) gitRepository(ctx context.Context, parent dagql.ObjectResult
 		AuthUsername:  args.HTTPAuthUsername,
 		AuthToken:     httpAuthToken,
 		AuthHeader:    httpAuthHeader,
+		AuthProvider:  httpAuthProvider,
 		Services:      gitServices,
 		Platform:      parent.Self().Platform(),
 		Mirror:        mirror,
@@ -2211,6 +2274,13 @@ func (s *gitSchema) gitRefResult(ctx context.Context, parent dagql.ObjectResult[
 		if remoteRepo.AuthToken.Self() != nil {
 			dgstInputs = append(dgstInputs, "authToken", string(remoteRepo.AuthToken.Self().Handle))
 		}
+		if remoteRepo.AuthProvider.Self() != nil {
+			scope, err := remoteRepo.AuthProvider.ContentPreferredDigest(ctx)
+			if err != nil {
+				return inst, err
+			}
+			dgstInputs = append(dgstInputs, "authProvider", scope.String())
+		}
 		if remoteRepo.AuthHeader.Self() != nil {
 			dgstInputs = append(dgstInputs, "authHeader", string(remoteRepo.AuthHeader.Self().Handle))
 		}
@@ -2758,6 +2828,9 @@ func (s *gitSchema) withAuthToken(ctx context.Context, parent *core.GitRepositor
 		return nil, err
 	}
 	if remote, ok := parent.Backend.(*core.RemoteGitRepository); ok {
+		if remote.AuthProvider.Self() != nil {
+			return nil, fmt.Errorf("httpAuthProvider cannot be combined with other credentials")
+		}
 		backend := &core.RemoteGitRepository{
 			URL:           remote.URL,
 			SSHKnownHosts: remote.SSHKnownHosts,
@@ -2789,6 +2862,9 @@ func (s *gitSchema) withAuthHeader(ctx context.Context, parent *core.GitReposito
 		return nil, err
 	}
 	if remote, ok := parent.Backend.(*core.RemoteGitRepository); ok {
+		if remote.AuthProvider.Self() != nil {
+			return nil, fmt.Errorf("httpAuthProvider cannot be combined with other credentials")
+		}
 		backend := &core.RemoteGitRepository{
 			URL:           remote.URL,
 			SSHKnownHosts: remote.SSHKnownHosts,
@@ -3026,6 +3102,13 @@ func (s *gitSchema) gitCommitResult(ctx context.Context, parent dagql.ObjectResu
 		}
 		if remoteRepo.AuthToken.Self() != nil {
 			dgstInputs = append(dgstInputs, "authToken", string(remoteRepo.AuthToken.Self().Handle))
+		}
+		if remoteRepo.AuthProvider.Self() != nil {
+			scope, err := remoteRepo.AuthProvider.ContentPreferredDigest(ctx)
+			if err != nil {
+				return inst, err
+			}
+			dgstInputs = append(dgstInputs, "authProvider", scope.String())
 		}
 		if remoteRepo.AuthHeader.Self() != nil {
 			dgstInputs = append(dgstInputs, "authHeader", string(remoteRepo.AuthHeader.Self().Handle))

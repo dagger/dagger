@@ -147,6 +147,23 @@ defmodule Dagger.Client do
   end
 
   @doc """
+  Use a server on this socket to obtain container registry credentials on demand.
+  """
+  @spec container_registry_auth_provider(t(), Dagger.Socket.t()) ::
+          Dagger.ContainerRegistryAuthProvider.t()
+  def container_registry_auth_provider(%__MODULE__{} = client, socket) do
+    query_builder =
+      client.query_builder
+      |> QB.select("containerRegistryAuthProvider")
+      |> QB.put_arg("socket", Dagger.ID.id!(socket))
+
+    %Dagger.ContainerRegistryAuthProvider{
+      query_builder: query_builder,
+      client: client.client
+    }
+  end
+
+  @doc """
   The FunctionCall context that the SDK caller is currently executing in.
 
   If the caller is not currently executing in a function, this will return an error.
@@ -396,7 +413,8 @@ defmodule Dagger.Client do
           {:http_auth_username, String.t() | nil},
           {:http_auth_token, Dagger.Secret.t() | nil},
           {:http_auth_header, Dagger.Secret.t() | nil},
-          {:experimental_service_host, Dagger.Service.t() | nil}
+          {:experimental_service_host, Dagger.Service.t() | nil},
+          {:http_auth_provider, Dagger.GitHTTPAuthProvider.t() | nil}
         ]) :: Dagger.GitRepository.t()
   def git(%__MODULE__{} = client, url, optional_args \\ []) do
     query_builder =
@@ -434,8 +452,31 @@ defmodule Dagger.Client do
           else: nil
         )
       )
+      |> QB.maybe_put_arg(
+        "httpAuthProvider",
+        if(optional_args[:http_auth_provider],
+          do: Dagger.ID.id!(optional_args[:http_auth_provider]),
+          else: nil
+        )
+      )
 
     %Dagger.GitRepository{
+      query_builder: query_builder,
+      client: client.client
+    }
+  end
+
+  @doc """
+  Use a server on this socket to obtain Git HTTP credentials on demand.
+  """
+  @spec git_http_auth_provider(t(), Dagger.Socket.t()) :: Dagger.GitHTTPAuthProvider.t()
+  def git_http_auth_provider(%__MODULE__{} = client, socket) do
+    query_builder =
+      client.query_builder
+      |> QB.select("gitHttpAuthProvider")
+      |> QB.put_arg("socket", Dagger.ID.id!(socket))
+
+    %Dagger.GitHTTPAuthProvider{
       query_builder: query_builder,
       client: client.client
     }

@@ -7,7 +7,7 @@ trap 'rm -f "$descriptor"' EXIT
 uv run --no-project --python 3.12 --with grpcio-tools==1.76.0 python -m grpc_tools.protoc \
     -Idagger/client=go/engineconn/streams --python_out=python/src --pyi_out=python/src \
     --grpc_python_out=python/src --descriptor_set_out="$descriptor" \
-    go/engineconn/streams/stream.proto
+    go/engineconn/streams/stream.proto go/engineconn/streams/git_auth.proto go/engineconn/streams/registry_auth.proto
 
 # Embed the descriptor so the bundled TypeScript client needs no .proto file.
 {

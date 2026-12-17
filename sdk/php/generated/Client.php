@@ -114,6 +114,16 @@ class Client extends Client\AbstractClient implements Client\IdAble, Node
     }
 
     /**
+     * Use a server on this socket to obtain Git HTTP credentials on demand.
+     */
+    public function gitHttpAuthProvider(Socket $socket): GitHTTPAuthProvider
+    {
+        $innerQueryBuilder = new \Dagger\Client\QueryBuilder('gitHttpAuthProvider');
+        $innerQueryBuilder->setArgument('socket', $socket);
+        return new \Dagger\GitHTTPAuthProvider($this->client, $this->queryBuilderChain->chain($innerQueryBuilder));
+    }
+
+    /**
      * Queries a Git repository.
      */
     public function git(
@@ -125,6 +135,7 @@ class Client extends Client\AbstractClient implements Client\IdAble, Node
         ?Secret $httpAuthToken = null,
         ?Secret $httpAuthHeader = null,
         ?Service $experimentalServiceHost = null,
+        ?GitHTTPAuthProvider $httpAuthProvider = null,
     ): GitRepository {
         $innerQueryBuilder = new \Dagger\Client\QueryBuilder('git');
         $innerQueryBuilder->setArgument('url', $url);
@@ -149,7 +160,20 @@ class Client extends Client\AbstractClient implements Client\IdAble, Node
         if (null !== $experimentalServiceHost) {
         $innerQueryBuilder->setArgument('experimentalServiceHost', $experimentalServiceHost);
         }
+        if (null !== $httpAuthProvider) {
+        $innerQueryBuilder->setArgument('httpAuthProvider', $httpAuthProvider);
+        }
         return new \Dagger\GitRepository($this->client, $this->queryBuilderChain->chain($innerQueryBuilder));
+    }
+
+    /**
+     * Use a server on this socket to obtain container registry credentials on demand.
+     */
+    public function containerRegistryAuthProvider(Socket $socket): ContainerRegistryAuthProvider
+    {
+        $innerQueryBuilder = new \Dagger\Client\QueryBuilder('containerRegistryAuthProvider');
+        $innerQueryBuilder->setArgument('socket', $socket);
+        return new \Dagger\ContainerRegistryAuthProvider($this->client, $this->queryBuilderChain->chain($innerQueryBuilder));
     }
 
     /**

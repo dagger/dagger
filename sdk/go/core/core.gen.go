@@ -4262,6 +4262,8 @@ type ContainerFromOpts struct {
 	InsecureSkipTLSVerify bool
 	// Ignore the workspace lockfile for this lookup.
 	NoLock bool
+	// Use this provider exclusively for registry authentication during this operation.
+	RegistryAuthProvider *ContainerRegistryAuthProvider
 }
 
 // Download a container image, and apply it to the container state. All previous state will be lost.
@@ -4287,6 +4289,10 @@ func (r *Container) From(address string, opts ...ContainerFromOpts) *Container {
 		// `noLock` optional argument
 		if !querybuilder.IsZeroValue(opts[i].NoLock) {
 			q = q.Arg("noLock", opts[i].NoLock)
+		}
+		// `registryAuthProvider` optional argument
+		if !querybuilder.IsZeroValue(opts[i].RegistryAuthProvider) {
+			q = q.Arg("registryAuthProvider", opts[i].RegistryAuthProvider)
 		}
 	}
 	q = q.Arg("address", address)
@@ -4549,6 +4555,8 @@ type ContainerPublishOpts struct {
 	//
 	// Formatted in seconds following Unix epoch (e.g., 1672531199). File timestamps in every layer and the image's creation times that are later than this are set to it, as with BuildKit's rewrite-timestamp and SOURCE_DATE_EPOCH. Every layer is rewritten, so this costs time on each export.
 	SourceDateEpoch int
+	// Use this provider exclusively for registry authentication during this operation.
+	RegistryAuthProvider *ContainerRegistryAuthProvider
 }
 
 // Package the container state as an OCI image, and publish it to a registry
@@ -4587,6 +4595,10 @@ func (r *Container) Publish(ctx context.Context, address string, opts ...Contain
 		// `sourceDateEpoch` optional argument
 		if !querybuilder.IsZeroValue(opts[i].SourceDateEpoch) {
 			q = q.Arg("sourceDateEpoch", opts[i].SourceDateEpoch)
+		}
+		// `registryAuthProvider` optional argument
+		if !querybuilder.IsZeroValue(opts[i].RegistryAuthProvider) {
+			q = q.Arg("registryAuthProvider", opts[i].RegistryAuthProvider)
 		}
 	}
 	q = q.Arg("address", address)
@@ -6334,6 +6346,87 @@ func (r *Container) AsNode() Node {
 // This is a local type conversion — no GraphQL call.
 func (r *Container) AsSyncer() Syncer {
 	return &SyncerClient{
+		query:     r.query,
+		refetchID: r.refetchID,
+	}
+}
+
+// A server that supplies credentials for container registries.
+type ContainerRegistryAuthProvider struct {
+	query *querybuilder.Selection
+	// refetchID is set when this object is built through a field marked
+	// @reevaluate: it fetches its ID on every use, so each use evaluates that
+	// field again.
+	refetchID bool
+
+	id *ID
+}
+
+func (r *ContainerRegistryAuthProvider) WithGraphQLQuery(q *querybuilder.Selection) *ContainerRegistryAuthProvider {
+	return &ContainerRegistryAuthProvider{
+		query: q,
+		// The query's origin is unknown: it may go through a field that
+		// must be reevaluated.
+		refetchID: true,
+	}
+}
+
+// withLoadedID is the ContainerRegistryAuthProvider that q, a query of the node whose
+// ID is id, selects, knowing that ID (Loaded).
+func (r *ContainerRegistryAuthProvider) withLoadedID(q *querybuilder.Selection, id ID) *ContainerRegistryAuthProvider {
+	return &ContainerRegistryAuthProvider{query: q, id: &id}
+}
+
+// A unique identifier for this ContainerRegistryAuthProvider.
+func (r *ContainerRegistryAuthProvider) ID(ctx context.Context) (ID, error) {
+	if r.id != nil {
+		return *r.id, nil
+	}
+	q := r.query.Select("id")
+
+	var response ID
+
+	q = q.Bind(&response)
+	if r.refetchID {
+		return response, q.Execute(ctx)
+	}
+	return memoizedID(ctx, r.query, func() (ID, error) {
+		err := q.Execute(ctx)
+		return response, err
+	})
+}
+
+// XXX_GraphQLType is an internal function. It returns the native GraphQL type name
+func (r *ContainerRegistryAuthProvider) XXX_GraphQLType() string {
+	return "ContainerRegistryAuthProvider"
+}
+
+// XXX_GraphQLIDType is an internal function. It returns the native GraphQL type name for the ID of this object
+func (r *ContainerRegistryAuthProvider) XXX_GraphQLIDType() string {
+	return "ID"
+}
+
+// XXX_GraphQLID is an internal function. It returns the underlying type ID
+func (r *ContainerRegistryAuthProvider) XXX_GraphQLID(ctx context.Context) (string, error) {
+	id, err := r.ID(ctx)
+	if err != nil {
+		return "", err
+	}
+	return string(id), nil
+}
+
+func (r *ContainerRegistryAuthProvider) MarshalJSON() ([]byte, error) {
+	id, err := r.ID(marshalCtx)
+	if err != nil {
+		return nil, err
+	}
+	return json.Marshal(id)
+}
+
+// AsNode returns this ContainerRegistryAuthProvider as a Node.
+// This is a local type conversion — no GraphQL call.
+func (r *ContainerRegistryAuthProvider) AsNode() Node {
+	return &NodeClient{
 		query:     r.query,
 		refetchID: r.refetchID,
 	}
@@ -11980,6 +12073,87 @@ func (r *GitCommit) TreeSHA(ctx context.Context) (string, error) {
 // AsNode returns this GitCommit as a Node.
 // This is a local type conversion — no GraphQL call.
 func (r *GitCommit) AsNode() Node {
+	return &NodeClient{
+		query:     r.query,
+		refetchID: r.refetchID,
+	}
+}
+
+// A server that supplies credentials for an HTTP or HTTPS Git remote.
+type GitHTTPAuthProvider struct {
+	query *querybuilder.Selection
+	// refetchID is set when this object is built through a field marked
+	// @reevaluate: it fetches its ID on every use, so each use evaluates that
+	// field again.
+	refetchID bool
+
+	id *ID
+}
+
+func (r *GitHTTPAuthProvider) WithGraphQLQuery(q *querybuilder.Selection) *GitHTTPAuthProvider {
+	return &GitHTTPAuthProvider{
+		query: q,
+		// The query's origin is unknown: it may go through a field that
+		// must be reevaluated.
+		refetchID: true,
+	}
+}
+
+// withLoadedID is the GitHTTPAuthProvider that q, a query of the node whose
+// ID is id, selects, knowing that ID (Loaded).
+func (r *GitHTTPAuthProvider) withLoadedID(q *querybuilder.Selection, id ID) *GitHTTPAuthProvider {
+	return &GitHTTPAuthProvider{query: q, id: &id}
+}
+
+// A unique identifier for this GitHTTPAuthProvider.
+func (r *GitHTTPAuthProvider) ID(ctx context.Context) (ID, error) {
+	if r.id != nil {
+		return *r.id, nil
+	}
+	q := r.query.Select("id")
+
+	var response ID
+
+	q = q.Bind(&response)
+	if r.refetchID {
+		return response, q.Execute(ctx)
+	}
+	return memoizedID(ctx, r.query, func() (ID, error) {
+		err := q.Execute(ctx)
+		return response, err
+	})
+}
+
+// XXX_GraphQLType is an internal function. It returns the native GraphQL type name
+func (r *GitHTTPAuthProvider) XXX_GraphQLType() string {
+	return "GitHTTPAuthProvider"
+}
+
+// XXX_GraphQLIDType is an internal function. It returns the native GraphQL type name for the ID of this object
+func (r *GitHTTPAuthProvider) XXX_GraphQLIDType() string {
+	return "ID"
+}
+
+// XXX_GraphQLID is an internal function. It returns the underlying type ID
+func (r *GitHTTPAuthProvider) XXX_GraphQLID(ctx context.Context) (string, error) {
+	id, err := r.ID(ctx)
+	if err != nil {
+		return "", err
+	}
+	return string(id), nil
+}
+
+func (r *GitHTTPAuthProvider) MarshalJSON() ([]byte, error) {
+	id, err := r.ID(marshalCtx)
+	if err != nil {
+		return nil, err
+	}
+	return json.Marshal(id)
+}
+
+// AsNode returns this GitHTTPAuthProvider as a Node.
+// This is a local type conversion — no GraphQL call.
+func (r *GitHTTPAuthProvider) AsNode() Node {
 	return &NodeClient{
 		query:     r.query,
 		refetchID: r.refetchID,
@@ -19515,6 +19689,18 @@ func (r *Query) Container(opts ...ContainerOpts) *Container {
 	}
 }
 
+// Use a server on this socket to obtain container registry credentials on demand.
+func (r *Query) ContainerRegistryAuthProvider(socket *Socket) *ContainerRegistryAuthProvider {
+	assertNotNil("socket", socket)
+	q := r.query.Select("containerRegistryAuthProvider")
+	q = q.Arg("socket", socket)
+
+	return &ContainerRegistryAuthProvider{
+		query:     q,
+		refetchID: r.refetchID,
+	}
+}
+
 // The FunctionCall context that the SDK caller is currently executing in.
 //
 // If the caller is not currently executing in a function, this will return an error.
@@ -19778,6 +19964,8 @@ type GitOpts struct {
 	HTTPAuthHeader *Secret
 	// A service which must be started before the repo is fetched.
 	ExperimentalServiceHost *Service
+	// Ask this provider for HTTP credentials for this remote. Cannot be combined with other authentication options.
+	HTTPAuthProvider *GitHTTPAuthProvider
 }
 
 // Queries a Git repository.
@@ -19812,10 +20000,26 @@ func (r *Query) Git(url string, opts ...GitOpts) *GitRepository {
 		if !querybuilder.IsZeroValue(opts[i].ExperimentalServiceHost) {
 			q = q.Arg("experimentalServiceHost", opts[i].ExperimentalServiceHost)
 		}
+		// `httpAuthProvider` optional argument
+		if !querybuilder.IsZeroValue(opts[i].HTTPAuthProvider) {
+			q = q.Arg("httpAuthProvider", opts[i].HTTPAuthProvider)
+		}
 	}
 	q = q.Arg("url", url)
 
 	return &GitRepository{
+		query:     q,
+		refetchID: r.refetchID,
+	}
+}
+
+// Use a server on this socket to obtain Git HTTP credentials on demand.
+func (r *Query) GitHTTPAuthProvider(socket *Socket) *GitHTTPAuthProvider {
+	assertNotNil("socket", socket)
+	q := r.query.Select("gitHttpAuthProvider")
+	q = q.Arg("socket", socket)
+
+	return &GitHTTPAuthProvider{
 		query:     q,
 		refetchID: r.refetchID,
 	}
@@ -28406,6 +28610,12 @@ func NewContainer(opts ...ContainerOpts) *Container {
 	return root.Container(opts...)
 }
 
+// Use a server on this socket to obtain container registry credentials on demand.
+func NewContainerRegistryAuthProvider(socket *Socket) *ContainerRegistryAuthProvider {
+	root := initRoot()
+	return root.ContainerRegistryAuthProvider(socket)
+}
+
 // The FunctionCall context that the SDK caller is currently executing in.
 //
 // If the caller is not currently executing in a function, this will return an error.
@@ -28504,6 +28714,12 @@ func NewGeneratedCode(code *Directory) *GeneratedCode {
 func Git(url string, opts ...GitOpts) *GitRepository {
 	root := initRoot()
 	return root.Git(url, opts...)
+}
+
+// Use a server on this socket to obtain Git HTTP credentials on demand.
+func NewGitHTTPAuthProvider(socket *Socket) *GitHTTPAuthProvider {
+	root := initRoot()
+	return root.GitHTTPAuthProvider(socket)
 }
 
 // Queries the host environment.

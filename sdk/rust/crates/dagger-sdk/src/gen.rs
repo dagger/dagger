@@ -2963,6 +2963,9 @@ pub struct ContainerFromOpts<'a> {
     /// Defaults to "HTTPS". Use "HTTP" only for plain HTTP registries.
     #[builder(setter(into, strip_option), default)]
     pub protocol: Option<RegistryProtocol>,
+    /// Use this provider exclusively for registry authentication during this operation.
+    #[builder(setter(into, strip_option), default)]
+    pub registry_auth_provider: Option<Id>,
     /// Service to use as the registry endpoint for the image address.
     /// The service will be started only for this pull.
     #[builder(setter(into, strip_option), default)]
@@ -3343,6 +3346,9 @@ pub struct ContainerPublishOpts {
     /// Defaults to "HTTPS". Use "HTTP" only for plain HTTP registries.
     #[builder(setter(into, strip_option), default)]
     pub protocol: Option<RegistryProtocol>,
+    /// Use this provider exclusively for registry authentication during this operation.
+    #[builder(setter(into, strip_option), default)]
+    pub registry_auth_provider: Option<Id>,
     /// Service to use as the registry endpoint for the image address.
     /// The service will be started only for this push.
     #[builder(setter(into, strip_option), default)]
@@ -3711,6 +3717,9 @@ impl Container {
         }
         if let Some(no_lock) = opts.no_lock {
             query = query.arg("noLock", no_lock);
+        }
+        if let Some(registry_auth_provider) = opts.registry_auth_provider {
+            query = query.arg("registryAuthProvider", registry_auth_provider);
         }
         Container {
             proc: self.proc.clone(),
@@ -5577,6 +5586,9 @@ impl Container {
         if let Some(source_date_epoch) = opts.source_date_epoch {
             query = query.arg("sourceDateEpoch", source_date_epoch);
         }
+        if let Some(registry_auth_provider) = opts.registry_auth_provider {
+            query = query.arg("registryAuthProvider", registry_auth_provider);
+        }
         query.execute(self.graphql_client.clone()).await
     }
     /// The platform this container executes and publishes as.
@@ -6578,6 +6590,49 @@ impl Syncer for Container {
                 graphql_client,
             })
         }
+    }
+}
+#[derive(Clone)]
+pub struct ContainerRegistryAuthProvider {
+    pub proc: Option<Arc<DaggerSessionProc>>,
+    pub selection: Selection,
+    pub graphql_client: DynGraphQLClient,
+}
+impl IntoID<Id> for ContainerRegistryAuthProvider {
+    fn into_id(
+        self,
+    ) -> std::pin::Pin<Box<dyn core::future::Future<Output = Result<Id, DaggerError>> + Send>> {
+        Box::pin(async move { self.id().await })
+    }
+}
+impl Loadable for ContainerRegistryAuthProvider {
+    fn graphql_type() -> &'static str {
+        "ContainerRegistryAuthProvider"
+    }
+    fn from_query(
+        proc: Option<Arc<DaggerSessionProc>>,
+        selection: Selection,
+        graphql_client: DynGraphQLClient,
+    ) -> Self {
+        Self {
+            proc,
+            selection,
+            graphql_client,
+        }
+    }
+}
+impl ContainerRegistryAuthProvider {
+    /// A unique identifier for this ContainerRegistryAuthProvider.
+    pub async fn id(&self) -> Result<Id, DaggerError> {
+        let query = self.selection.select("id");
+        query.execute(self.graphql_client.clone()).await
+    }
+}
+impl Node for ContainerRegistryAuthProvider {
+    fn id(&self) -> impl core::future::Future<Output = Result<Id, DaggerError>> + Send {
+        let query = self.selection.select("id");
+        let graphql_client = self.graphql_client.clone();
+        async move { query.execute(graphql_client).await }
     }
 }
 #[derive(Clone)]
@@ -11083,6 +11138,49 @@ impl GitCommit {
     }
 }
 impl Node for GitCommit {
+    fn id(&self) -> impl core::future::Future<Output = Result<Id, DaggerError>> + Send {
+        let query = self.selection.select("id");
+        let graphql_client = self.graphql_client.clone();
+        async move { query.execute(graphql_client).await }
+    }
+}
+#[derive(Clone)]
+pub struct GitHttpAuthProvider {
+    pub proc: Option<Arc<DaggerSessionProc>>,
+    pub selection: Selection,
+    pub graphql_client: DynGraphQLClient,
+}
+impl IntoID<Id> for GitHttpAuthProvider {
+    fn into_id(
+        self,
+    ) -> std::pin::Pin<Box<dyn core::future::Future<Output = Result<Id, DaggerError>> + Send>> {
+        Box::pin(async move { self.id().await })
+    }
+}
+impl Loadable for GitHttpAuthProvider {
+    fn graphql_type() -> &'static str {
+        "GitHTTPAuthProvider"
+    }
+    fn from_query(
+        proc: Option<Arc<DaggerSessionProc>>,
+        selection: Selection,
+        graphql_client: DynGraphQLClient,
+    ) -> Self {
+        Self {
+            proc,
+            selection,
+            graphql_client,
+        }
+    }
+}
+impl GitHttpAuthProvider {
+    /// A unique identifier for this GitHTTPAuthProvider.
+    pub async fn id(&self) -> Result<Id, DaggerError> {
+        let query = self.selection.select("id");
+        query.execute(self.graphql_client.clone()).await
+    }
+}
+impl Node for GitHttpAuthProvider {
     fn id(&self) -> impl core::future::Future<Output = Result<Id, DaggerError>> + Send {
         let query = self.selection.select("id");
         let graphql_client = self.graphql_client.clone();
@@ -16845,6 +16943,9 @@ pub struct QueryGitOpts<'a> {
     /// Secret used to populate the Authorization HTTP header
     #[builder(setter(into, strip_option), default)]
     pub http_auth_header: Option<Id>,
+    /// Ask this provider for HTTP credentials for this remote. Cannot be combined with other authentication options.
+    #[builder(setter(into, strip_option), default)]
+    pub http_auth_provider: Option<Id>,
     /// Secret used to populate the password during basic HTTP Authorization
     #[builder(setter(into, strip_option), default)]
     pub http_auth_token: Option<Id>,
@@ -17169,6 +17270,26 @@ impl Query {
             graphql_client: self.graphql_client.clone(),
         }
     }
+    /// Use a server on this socket to obtain Git HTTP credentials on demand.
+    ///
+    /// # Arguments
+    ///
+    /// * `socket` - A socket serving dagger.git.v1.GitHTTPAuth.
+    pub fn git_http_auth_provider(&self, socket: impl IntoID<Id>) -> GitHttpAuthProvider {
+        let mut query = self.selection.select("gitHttpAuthProvider");
+        query = query.arg_lazy(
+            "socket",
+            Box::new(move || {
+                let socket = socket.clone();
+                Box::pin(async move { socket.into_id().await.unwrap().quote() })
+            }),
+        );
+        GitHttpAuthProvider {
+            proc: self.proc.clone(),
+            selection: query,
+            graphql_client: self.graphql_client.clone(),
+        }
+    }
     /// Queries a Git repository.
     ///
     /// # Arguments
@@ -17222,7 +17343,33 @@ impl Query {
         if let Some(experimental_service_host) = opts.experimental_service_host {
             query = query.arg("experimentalServiceHost", experimental_service_host);
         }
+        if let Some(http_auth_provider) = opts.http_auth_provider {
+            query = query.arg("httpAuthProvider", http_auth_provider);
+        }
         GitRepository {
+            proc: self.proc.clone(),
+            selection: query,
+            graphql_client: self.graphql_client.clone(),
+        }
+    }
+    /// Use a server on this socket to obtain container registry credentials on demand.
+    ///
+    /// # Arguments
+    ///
+    /// * `socket` - A socket serving dagger.registry.v1.ContainerRegistryAuth.
+    pub fn container_registry_auth_provider(
+        &self,
+        socket: impl IntoID<Id>,
+    ) -> ContainerRegistryAuthProvider {
+        let mut query = self.selection.select("containerRegistryAuthProvider");
+        query = query.arg_lazy(
+            "socket",
+            Box::new(move || {
+                let socket = socket.clone();
+                Box::pin(async move { socket.into_id().await.unwrap().quote() })
+            }),
+        );
+        ContainerRegistryAuthProvider {
             proc: self.proc.clone(),
             selection: query,
             graphql_client: self.graphql_client.clone(),

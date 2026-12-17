@@ -379,6 +379,9 @@ var persistedContainerRecipeVisitors = map[string]persistedLazyVisitor{
 		if err := w.child("parentResultID", &p.ParentResultID); err != nil {
 			return err
 		}
+		if err := w.child("registryAuthProviderResultID", &p.RegistryAuthProviderResultID); err != nil {
+			return err
+		}
 		return w.services("registryServices", p.RegistryServices)
 	}),
 	"withRootfs":                        parentAndSource("sourceResultID", func(p *persistedContainerWithRootFSLazy) *uint64 { return &p.ParentResultID }, func(p *persistedContainerWithRootFSLazy) *uint64 { return &p.SourceResultID }),
@@ -523,6 +526,10 @@ func (w *persistedRefWalker) socket(p *persistedSocketPayload) error {
 
 var persistedSocketVisitor = persistedStructVisitor("", func(p *persistedSocketPayload, w *persistedRefWalker) error {
 	return w.socket(p)
+})
+
+var persistedAuthProviderVisitor = persistedStructVisitor("", func(p *persistedAuthProviderPayload, w *persistedRefWalker) error {
+	return w.child("socketResultID", &p.SocketResultID)
 })
 
 var persistedHostTunnelVisitor = persistedStructVisitor("", func(p *persistedHostTunnelPayload, w *persistedRefWalker) error {

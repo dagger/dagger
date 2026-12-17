@@ -154,26 +154,34 @@ func runSocketServer(ctx context.Context, startupDone <-chan struct{}, running *
 	}
 }
 
-func (socket *Socket) connectModule(ctx context.Context) (SocketConn, error) {
+func (socket *Socket) startModuleSocket(ctx context.Context) (*Socket, func(), error) {
 	q, err := CurrentQuery(ctx)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	svcs, err := q.Services(ctx)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	backend := moduleSocketServer{socket.Server}
 	key, err := backend.key(ctx)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	running, err := svcs.Start(ctx, key, backend, false)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	release := func() { svcs.Detach(context.WithoutCancel(ctx), running) }
-	conn, err := running.moduleSocket.connectNative(ctx)
+	return running.moduleSocket, release, nil
+}
+
+func (socket *Socket) connectModule(ctx context.Context) (SocketConn, error) {
+	native, release, err := socket.startModuleSocket(ctx)
+	if err != nil {
+		return nil, err
+	}
+	conn, err := native.connectNative(ctx)
 	if err != nil {
 		release()
 		return nil, err

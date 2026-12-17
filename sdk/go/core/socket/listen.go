@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"dagger.io/dagger/core"
+	"dagger.io/dagger/core/internal/socketclient"
 	"dagger.io/dagger/engineconn/streams"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
@@ -25,17 +26,9 @@ import (
 //	go http.Serve(ln, handler)
 //	sock := listener.Socket()
 func Listen(ctx context.Context, target *core.SocketListener, opts ...Option) (net.Listener, error) {
-	client, err := clientFor(ctx, opts)
-	if err != nil {
-		return nil, err
-	}
-	id, err := target.ID(ctx)
-	if err != nil {
-		return nil, fmt.Errorf("listener ID: %w", err)
-	}
 	accepting, cancel := context.WithCancel(ctx)
 	ln := &listener{ctx: accepting, cancel: cancel, incoming: make(chan *conn)}
-	reg, err := client.RegisterSocketListener(ctx, string(id), ln)
+	reg, err := socketclient.Register(ctx, target, ln, opts)
 	if err != nil {
 		cancel()
 		return nil, fmt.Errorf("listen: %w", err)

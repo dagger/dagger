@@ -20,6 +20,8 @@ import (
 
 	"dagger.io/dagger"
 	"dagger.io/dagger/core"
+	"dagger.io/dagger/core/githttpauth"
+	"dagger.io/dagger/core/registryauth"
 	"dagger.io/dagger/core/socket"
 	"dagger.io/dagger/engineconn"
 	"dagger.io/dagger/engineconn/streams"
@@ -173,6 +175,43 @@ func TestReverseRouting(t *testing.T) {
 		require.ErrorIs(t, err, io.EOF)
 	}
 	check(first, "one")
+
+	t.Run("typed services share the route but cannot receive each other's calls", func(t *testing.T) {
+		listener := func(id string) *core.SocketListener {
+			return core.Loaded[*core.SocketListener](core.NewQuery(a), core.ID(id))
+		}
+		git, err := githttpauth.Serve(ctx, listener("git"), func(ctx context.Context, url string) (string, string, error) {
+			if url != "https://git.example/repo" {
+				return "", "", errors.New("sensitive upstream failure")
+			}
+			return "app", "token", nil
+		}, githttpauth.WithClient(a))
+		require.NoError(t, err)
+		defer git.Close()
+		registry, err := registryauth.Serve(ctx, listener("registry"), func(ctx context.Context, host, repo string, push bool) (string, string, error) {
+			if host != "example.com" || repo != "org/app" || !push {
+				return "", "", errors.New("unexpected request")
+			}
+			return "user", "password", nil
+		}, registryauth.WithClient(a))
+		require.NoError(t, err)
+		defer registry.Close()
+		gitCtx := routeContext(ctx, "git", firstServer)
+		regCtx := routeContext(ctx, "registry", firstServer)
+		req := &streams.GitCredentialRequest{Url: "https://git.example/repo"}
+		gitClient := streams.NewGitHTTPAuthClient(cc)
+		got, err := gitClient.GetGitCredential(gitCtx, req)
+		require.NoError(t, err)
+		require.Equal(t, "token", got.Password)
+		_, err = gitClient.GetGitCredential(regCtx, req)
+		require.Error(t, err)
+		_, err = gitClient.GetGitCredential(gitCtx, &streams.GitCredentialRequest{})
+		require.Error(t, err)
+		require.NotContains(t, err.Error(), "sensitive upstream failure")
+		cred, err := streams.NewContainerRegistryAuthClient(cc).GetRegistryCredential(regCtx, &streams.RegistryCredentialRequest{Host: "example.com", Repository: "org/app", Push: true})
+		require.NoError(t, err)
+		require.Equal(t, "password", cred.Password)
+	})
 
 	// Hold one call open without accepting it. Calls on the same channel
 	// and on a second SDK must still complete.

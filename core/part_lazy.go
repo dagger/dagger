@@ -99,6 +99,13 @@ func (family foreignFamilyCodec) PrepareLazyOperation(ctx context.Context, dec *
 		ctr.Lazy = lazy
 		run := func(ctx context.Context) error {
 			ctx = dagql.ContextWithCall(ctx, record.Call)
+			// The private receiver has no PartHost. Only a standalone
+			// container can publish a digest on the acquiring task.
+			if dec.ResultID() != 0 {
+				if err := deferPrivateImageContentDigest(ctx, lazy, route.Group.Group); err != nil {
+					return err
+				}
+			}
 			if route.Group.Group == dagql.LazyGroupWhole {
 				return ctr.Evaluate(ctx)
 			}

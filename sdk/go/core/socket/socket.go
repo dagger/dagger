@@ -24,6 +24,7 @@ import (
 
 	dagger "dagger.io/dagger"
 	"dagger.io/dagger/core"
+	"dagger.io/dagger/core/internal/socketclient"
 	"dagger.io/dagger/engineconn/streams"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
@@ -46,17 +47,10 @@ type Conn interface {
 }
 
 // Option configures Dial, Forward and Listen.
-type Option func(*options)
+type Option = socketclient.Option
 
-type options struct {
-	client *dagger.Client
-}
-
-// WithClient connects through client, instead of the default engine
-// connection. Use it when sock comes from client.
-func WithClient(client *dagger.Client) Option {
-	return func(o *options) { o.client = client }
-}
+// WithClient selects the client that created the socket or listener.
+func WithClient(client *dagger.Client) Option { return socketclient.WithClient(client) }
 
 // Dial opens a new connection to sock. Like net.Dialer.DialContext, ctx
 // limits only the time to connect: once Dial returns, the connection lives
@@ -73,19 +67,8 @@ func Dial(ctx context.Context, sock *core.Socket, opts ...Option) (Conn, error) 
 	return c, nil
 }
 
-func clientFor(ctx context.Context, opts []Option) (*dagger.Client, error) {
-	var o options
-	for _, opt := range opts {
-		opt(&o)
-	}
-	if o.client != nil {
-		return o.client, nil
-	}
-	return dagger.Default(ctx)
-}
-
 func resolve(ctx context.Context, sock *core.Socket, opts []Option) (*dagger.Client, string, error) {
-	client, err := clientFor(ctx, opts)
+	client, err := socketclient.Client(ctx, opts)
 	if err != nil {
 		return nil, "", err
 	}

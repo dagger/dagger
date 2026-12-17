@@ -1172,6 +1172,11 @@ type Container implements Exportable & Node & Syncer {
 
     """Ignore the workspace lockfile for this lookup."""
     noLock: Boolean = false
+
+    """
+    Use this provider exclusively for registry authentication during this operation.
+    """
+    registryAuthProvider: ID @expectedType(name: "ContainerRegistryAuthProvider")
   ): Container!
 
   """
@@ -2171,6 +2176,11 @@ type Container implements Exportable & Node & Syncer {
     export.
     """
     sourceDateEpoch: Int
+
+    """
+    Use this provider exclusively for registry authentication during this operation.
+    """
+    registryAuthProvider: ID @expectedType(name: "ContainerRegistryAuthProvider")
   ): String! @reevaluate
 
   """The platform this container executes and publishes as."""
@@ -2832,6 +2842,12 @@ type Container implements Exportable & Node & Syncer {
     """
     scheme: String = ""
   ): Container!
+}
+
+"""A server that supplies credentials for container registries."""
+type ContainerRegistryAuthProvider implements Node {
+  """A unique identifier for this ContainerRegistryAuthProvider."""
+  id: ID!
 }
 
 """Reflective module API provided to functions at runtime."""
@@ -4482,6 +4498,12 @@ type GitCommit implements Node {
 
   """Parent commit SHAs."""
   parentShas: [String!]!
+}
+
+"""A server that supplies credentials for an HTTP or HTTPS Git remote."""
+type GitHTTPAuthProvider implements Node {
+  """A unique identifier for this GitHTTPAuthProvider."""
+  id: ID!
 }
 
 """How a Git push updated the remote ref."""
@@ -6856,6 +6878,12 @@ type Query implements Node {
     permissions: Int = 420
   ): File!
 
+  """Use a server on this socket to obtain Git HTTP credentials on demand."""
+  gitHttpAuthProvider(
+    """A socket serving dagger.git.v1.GitHTTPAuth."""
+    socket: ID! @expectedType(name: "Socket")
+  ): GitHTTPAuthProvider!
+
   """Queries a Git repository."""
   git(
     """
@@ -6887,7 +6915,20 @@ type Query implements Node {
 
     """A service which must be started before the repo is fetched."""
     experimentalServiceHost: ID @expectedType(name: "Service")
+
+    """
+    Ask this provider for HTTP credentials for this remote. Cannot be combined with other authentication options.
+    """
+    httpAuthProvider: ID @expectedType(name: "GitHTTPAuthProvider")
   ): GitRepository!
+
+  """
+  Use a server on this socket to obtain container registry credentials on demand.
+  """
+  containerRegistryAuthProvider(
+    """A socket serving dagger.registry.v1.ContainerRegistryAuth."""
+    socket: ID! @expectedType(name: "Socket")
+  ): ContainerRegistryAuthProvider!
 
   """
   Creates a scratch container, with no image or metadata.

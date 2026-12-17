@@ -4160,6 +4160,7 @@ class Container(Type):
         protocol: RegistryProtocol | None = None,
         insecure_skip_tls_verify: bool | None = False,
         no_lock: bool | None = False,
+        registry_auth_provider: "ContainerRegistryAuthProvider | None" = None,
     ) -> Self:
         """Download a container image, and apply it to the container state. All
         previous state will be lost.
@@ -4186,6 +4187,9 @@ class Container(Type):
             certificate.
         no_lock:
             Ignore the workspace lockfile for this lookup.
+        registry_auth_provider:
+            Use this provider exclusively for registry authentication during
+            this operation.
         """
         _args = [
             Arg("address", address),
@@ -4194,6 +4198,7 @@ class Container(Type):
             Arg("protocol", protocol, None),
             Arg("insecureSkipTlsVerify", insecure_skip_tls_verify, False),
             Arg("noLock", no_lock, False),
+            Arg("registryAuthProvider", registry_auth_provider, None),
         ]
         _ctx = self._select("from", _args)
         return Container(_ctx)
@@ -4429,6 +4434,7 @@ class Container(Type):
         protocol: RegistryProtocol | None = None,
         insecure_skip_tls_verify: bool | None = False,
         source_date_epoch: int | None = None,
+        registry_auth_provider: "ContainerRegistryAuthProvider | None" = None,
     ) -> str:
         """Package the container state as an OCI image, and publish it to a
         registry
@@ -4475,6 +4481,9 @@ class Container(Type):
             later than this are set to it, as with BuildKit's rewrite-
             timestamp and SOURCE_DATE_EPOCH. Every layer is rewritten, so this
             costs time on each export.
+        registry_auth_provider:
+            Use this provider exclusively for registry authentication during
+            this operation.
 
         Returns
         -------
@@ -4503,6 +4512,7 @@ class Container(Type):
             Arg("protocol", protocol, None),
             Arg("insecureSkipTlsVerify", insecure_skip_tls_verify, False),
             Arg("sourceDateEpoch", source_date_epoch, None),
+            Arg("registryAuthProvider", registry_auth_provider, None),
         ]
         _ctx = self._select("publish", _args)
         return await _ctx.execute(str)
@@ -6315,6 +6325,39 @@ class Container(Type):
         This is useful for reusability and readability by not breaking the calling chain.
         """
         return cb(self)
+
+
+@typecheck
+class ContainerRegistryAuthProvider(Type):
+    """A server that supplies credentials for container registries."""
+
+    async def id(self) -> str:
+        """A unique identifier for this ContainerRegistryAuthProvider.
+
+        Note
+        ----
+        This is lazily evaluated, no operation is actually run.
+
+        Returns
+        -------
+        str
+            The `ID` scalar type represents a unique identifier, often used to
+            refetch an object or as key for a cache. The ID type appears in a
+            JSON response as a String; however, it is not intended to be
+            human-readable. When expected as an input type, any string (such
+            as `"4"`) or integer (such as `4`) input value will be accepted as
+            an ID.
+
+        Raises
+        ------
+        ExecuteTimeoutError
+            If the time to execute the query exceeds the configured timeout.
+        QueryError
+            If the API returns an error.
+        """
+        _args: list[Arg] = []
+        _ctx = self._select("id", _args)
+        return await _ctx.execute(str)
 
 
 @typecheck
@@ -10989,6 +11032,40 @@ class GitCommit(Type):
         """
         _args: list[Arg] = []
         _ctx = self._select("treeSha", _args)
+        return await _ctx.execute(str)
+
+
+@typecheck
+class GitHTTPAuthProvider(Type):
+    """A server that supplies credentials for an HTTP or HTTPS Git
+    remote."""
+
+    async def id(self) -> str:
+        """A unique identifier for this GitHTTPAuthProvider.
+
+        Note
+        ----
+        This is lazily evaluated, no operation is actually run.
+
+        Returns
+        -------
+        str
+            The `ID` scalar type represents a unique identifier, often used to
+            refetch an object or as key for a cache. The ID type appears in a
+            JSON response as a String; however, it is not intended to be
+            human-readable. When expected as an input type, any string (such
+            as `"4"`) or integer (such as `4`) input value will be accepted as
+            an ID.
+
+        Raises
+        ------
+        ExecuteTimeoutError
+            If the time to execute the query exceeds the configured timeout.
+        QueryError
+            If the API returns an error.
+        """
+        _args: list[Arg] = []
+        _ctx = self._select("id", _args)
         return await _ctx.execute(str)
 
 
@@ -17367,6 +17444,23 @@ class Query(Root):
         _ctx = self._select("container", _args)
         return Container(_ctx)
 
+    def container_registry_auth_provider(
+        self, socket: "Socket"
+    ) -> ContainerRegistryAuthProvider:
+        """Use a server on this socket to obtain container registry credentials
+        on demand.
+
+        Parameters
+        ----------
+        socket:
+            A socket serving dagger.registry.v1.ContainerRegistryAuth.
+        """
+        _args = [
+            Arg("socket", socket),
+        ]
+        _ctx = self._select("containerRegistryAuthProvider", _args)
+        return ContainerRegistryAuthProvider(_ctx)
+
     def current_function_call(self) -> FunctionCall:
         """The FunctionCall context that the SDK caller is currently executing
         in.
@@ -17603,6 +17697,7 @@ class Query(Root):
         http_auth_token: "Secret | None" = None,
         http_auth_header: "Secret | None" = None,
         experimental_service_host: "Service | None" = None,
+        http_auth_provider: GitHTTPAuthProvider | None = None,
     ) -> GitRepository:
         """Queries a Git repository.
 
@@ -17630,6 +17725,9 @@ class Query(Root):
             Secret used to populate the Authorization HTTP header
         experimental_service_host:
             A service which must be started before the repo is fetched.
+        http_auth_provider:
+            Ask this provider for HTTP credentials for this remote. Cannot be
+            combined with other authentication options.
         """
         _args = [
             Arg("url", url),
@@ -17640,9 +17738,24 @@ class Query(Root):
             Arg("httpAuthToken", http_auth_token, None),
             Arg("httpAuthHeader", http_auth_header, None),
             Arg("experimentalServiceHost", experimental_service_host, None),
+            Arg("httpAuthProvider", http_auth_provider, None),
         ]
         _ctx = self._select("git", _args)
         return GitRepository(_ctx)
+
+    def git_http_auth_provider(self, socket: "Socket") -> GitHTTPAuthProvider:
+        """Use a server on this socket to obtain Git HTTP credentials on demand.
+
+        Parameters
+        ----------
+        socket:
+            A socket serving dagger.git.v1.GitHTTPAuth.
+        """
+        _args = [
+            Arg("socket", socket),
+        ]
+        _ctx = self._select("gitHttpAuthProvider", _args)
+        return GitHTTPAuthProvider(_ctx)
 
     def host(self) -> Host:
         """Queries the host environment."""
@@ -22793,6 +22906,7 @@ __all__ = [
     "CollectionTypeDef",
     "Command",
     "Container",
+    "ContainerRegistryAuthProvider",
     "CurrentModule",
     "DiffStat",
     "DiffStatKind",
@@ -22824,6 +22938,7 @@ __all__ = [
     "GitBundle",
     "GitBundleRef",
     "GitCommit",
+    "GitHTTPAuthProvider",
     "GitPushDisposition",
     "GitPushResult",
     "GitRef",

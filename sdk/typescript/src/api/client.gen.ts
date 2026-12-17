@@ -936,6 +936,11 @@ export type ContainerFromOpts = {
    * Ignore the workspace lockfile for this lookup.
    */
   noLock?: boolean
+
+  /**
+   * Use this provider exclusively for registry authentication during this operation.
+   */
+  registryAuthProvider?: ContainerRegistryAuthProvider
 }
 
 export type ContainerImportOpts = {
@@ -1020,6 +1025,11 @@ export type ContainerPublishOpts = {
    * Formatted in seconds following Unix epoch (e.g., 1672531199). File timestamps in every layer and the image's creation times that are later than this are set to it, as with BuildKit's rewrite-timestamp and SOURCE_DATE_EPOCH. Every layer is rewritten, so this costs time on each export.
    */
   sourceDateEpoch?: number
+
+  /**
+   * Use this provider exclusively for registry authentication during this operation.
+   */
+  registryAuthProvider?: ContainerRegistryAuthProvider
 }
 
 export type ContainerShellOpts = {
@@ -3874,6 +3884,11 @@ export type ClientGitOpts = {
    * A service which must be started before the repo is fetched.
    */
   experimentalServiceHost?: Service
+
+  /**
+   * Ask this provider for HTTP credentials for this remote. Cannot be combined with other authentication options.
+   */
+  httpAuthProvider?: GitHTTPAuthProvider
 }
 
 export type ClientHttpOpts = {
@@ -7640,6 +7655,7 @@ export class Container extends BaseClient {
    * Defaults to "HTTPS". Use "HTTP" only for plain HTTP registries.
    * @param opts.insecureSkipTlsVerify Allow HTTPS registry communication without verifying the server certificate.
    * @param opts.noLock Ignore the workspace lockfile for this lookup.
+   * @param opts.registryAuthProvider Use this provider exclusively for registry authentication during this operation.
    */
   from = (address: string, opts?: ContainerFromOpts): Container => {
     const metadata = {
@@ -7807,6 +7823,7 @@ export class Container extends BaseClient {
    * @param opts.sourceDateEpoch Clamp the image's timestamps to this time, so that rebuilding unchanged files produces identical layers.
    *
    * Formatted in seconds following Unix epoch (e.g., 1672531199). File timestamps in every layer and the image's creation times that are later than this are set to it, as with BuildKit's rewrite-timestamp and SOURCE_DATE_EPOCH. Every layer is rewritten, so this costs time on each export.
+   * @param opts.registryAuthProvider Use this provider exclusively for registry authentication during this operation.
    */
   publish = async (
     address: string,
@@ -8815,6 +8832,37 @@ export class Container extends BaseClient {
    */
   with = (arg: (param: Container) => Container) => {
     return arg(this)
+  }
+}
+
+/**
+ * A server that supplies credentials for container registries.
+ */
+export class ContainerRegistryAuthProvider extends BaseClient {
+  private readonly _id?: ID = undefined
+
+  /**
+   * Constructor is used for internal usage only, do not create object from it.
+   */
+  constructor(ctx?: Context, _id?: ID) {
+    super(ctx)
+
+    this._id = _id
+  }
+
+  /**
+   * A unique identifier for this ContainerRegistryAuthProvider.
+   */
+  id = async (): Promise<ID> => {
+    if (this._id) {
+      return this._id
+    }
+
+    const ctx = this._ctx.select("id")
+
+    const response: Awaited<ID> = await ctx.execute()
+
+    return response
   }
 }
 
@@ -12609,6 +12657,37 @@ export class GitCommit extends BaseClient {
     const ctx = this._ctx.select("treeSha")
 
     const response: Awaited<string> = await ctx.execute()
+
+    return response
+  }
+}
+
+/**
+ * A server that supplies credentials for an HTTP or HTTPS Git remote.
+ */
+export class GitHTTPAuthProvider extends BaseClient {
+  private readonly _id?: ID = undefined
+
+  /**
+   * Constructor is used for internal usage only, do not create object from it.
+   */
+  constructor(ctx?: Context, _id?: ID) {
+    super(ctx)
+
+    this._id = _id
+  }
+
+  /**
+   * A unique identifier for this GitHTTPAuthProvider.
+   */
+  id = async (): Promise<ID> => {
+    if (this._id) {
+      return this._id
+    }
+
+    const ctx = this._ctx.select("id")
+
+    const response: Awaited<ID> = await ctx.execute()
 
     return response
   }
@@ -17775,6 +17854,17 @@ export class Client extends BaseClient {
   }
 
   /**
+   * Use a server on this socket to obtain container registry credentials on demand.
+   * @param socket A socket serving dagger.registry.v1.ContainerRegistryAuth.
+   */
+  containerRegistryAuthProvider = (
+    socket: Socket,
+  ): ContainerRegistryAuthProvider => {
+    const ctx = this._ctx.select("containerRegistryAuthProvider", { socket })
+    return new ContainerRegistryAuthProvider(ctx)
+  }
+
+  /**
    * The FunctionCall context that the SDK caller is currently executing in.
    *
    * If the caller is not currently executing in a function, this will return an error.
@@ -17941,10 +18031,20 @@ export class Client extends BaseClient {
    * @param opts.httpAuthToken Secret used to populate the password during basic HTTP Authorization
    * @param opts.httpAuthHeader Secret used to populate the Authorization HTTP header
    * @param opts.experimentalServiceHost A service which must be started before the repo is fetched.
+   * @param opts.httpAuthProvider Ask this provider for HTTP credentials for this remote. Cannot be combined with other authentication options.
    */
   git = (url: string, opts?: ClientGitOpts): GitRepository => {
     const ctx = this._ctx.select("git", { url, ...opts })
     return new GitRepository(ctx)
+  }
+
+  /**
+   * Use a server on this socket to obtain Git HTTP credentials on demand.
+   * @param socket A socket serving dagger.git.v1.GitHTTPAuth.
+   */
+  gitHttpAuthProvider = (socket: Socket): GitHTTPAuthProvider => {
+    const ctx = this._ctx.select("gitHttpAuthProvider", { socket })
+    return new GitHTTPAuthProvider(ctx)
   }
 
   /**

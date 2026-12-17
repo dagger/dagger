@@ -13,6 +13,12 @@ import anyio
 import grpc
 from anyio.abc import ByteStream, Listener
 
+from dagger.client.git_auth_pb2 import GitCredential
+from dagger.client.git_auth_pb2_grpc import add_GitHTTPAuthServicer_to_server
+from dagger.client.registry_auth_pb2 import RegistryCredential
+from dagger.client.registry_auth_pb2_grpc import (
+    add_ContainerRegistryAuthServicer_to_server,
+)
 from dagger.client.stream_pb2 import ConnectionData, ListenRequest
 from dagger.client.stream_pb2_grpc import (
     SocketListenerStub,
@@ -69,7 +75,11 @@ class _Accepted(ByteStream):
 class SocketServer(Listener[ByteStream]):
     """A listener for connections to a Dagger socket."""
 
-    def __init__(self, server: ReverseServer, key: str, registration):
+    def __init__(
+        self, server: ReverseServer, key: str, registration, kind: str, lookup
+    ):
+        self.kind = kind
+        self.lookup = lookup
         self.server = server
         self.key = key
         self.registration = registration
@@ -121,7 +131,9 @@ class ReverseServer(SocketServicer):
         self.stack = contextlib.AsyncExitStack()
         self.disconnected = False
 
-    async def listen(self, session: ClientSession, key: str) -> SocketServer:
+    async def listen(
+        self, session: ClientSession, key: str, kind: str = "socket", lookup=None
+    ) -> SocketServer:
         async with self.lock:
             if self.disconnected:
                 await self.aclose()
@@ -139,7 +151,7 @@ class ReverseServer(SocketServicer):
             call = SocketListenerStub(session.grpc_channel).Listen(
                 metadata=(("authorization", f"Basic {token}"),)
             )
-            listener = SocketServer(self, key, call)
+            listener = SocketServer(self, key, call, kind, lookup)
             try:
                 await call.write(
                     ListenRequest(listener_id=key, server_id=self.server_id)
@@ -194,6 +206,8 @@ class ReverseServer(SocketServicer):
         path = Path(temp) / "rpc"
         server = grpc.aio.server()
         add_SocketServicer_to_server(self, server)
+        add_GitHTTPAuthServicer_to_server(self, server)
+        add_ContainerRegistryAuthServicer_to_server(self, server)
         server.add_insecure_port(f"unix:{path}")
         await server.start()
         stack.push_async_callback(server.stop, 0)
@@ -228,11 +242,43 @@ class ReverseServer(SocketServicer):
             await listener.aclose()
         await self.stack.aclose()
 
-    async def Connect(self, request_iterator, context):  # noqa: N802
-        key = dict(context.invocation_metadata()).get("dagger-object-id")
-        target = self.listeners.get(key)
-        if target is None:
+    async def _target(self, context, kind: str) -> SocketServer:
+        ids = [
+            value
+            for name, value in context.invocation_metadata()
+            if name == "dagger-object-id"
+        ]
+        target = self.listeners.get(ids[0]) if len(ids) == 1 else None
+        if target is None or target.kind != kind:
             await context.abort(grpc.StatusCode.UNAVAILABLE, "native socket: no server")
+        return target
+
+    async def _credential(self, context, kind, response, *args):
+        target = await self._target(context, kind)
+        # Never forward upstream exceptions. They can include a credential.
+        with contextlib.suppress(Exception):
+            username, password = await target.lookup(*args)
+            if password:
+                return response(username=username, password=password)
+        return await context.abort(
+            grpc.StatusCode.PERMISSION_DENIED, "credential lookup failed"
+        )
+
+    async def GetGitCredential(self, request, context):  # noqa: N802
+        return await self._credential(context, "git", GitCredential, request.url)
+
+    async def GetRegistryCredential(self, request, context):  # noqa: N802
+        return await self._credential(
+            context,
+            "registry",
+            RegistryCredential,
+            request.host,
+            request.repository,
+            request.push,
+        )
+
+    async def Connect(self, request_iterator, context):  # noqa: N802
+        target = await self._target(context, "socket")
         await context.send_initial_metadata((("dagger-socket-connected", "true"),))
         accepted = _Accepted(context)
         try:

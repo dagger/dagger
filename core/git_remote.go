@@ -50,6 +50,7 @@ type RemoteGitRepository struct {
 	AuthUsername string
 	AuthToken    dagql.ObjectResult[*Secret]
 	AuthHeader   dagql.ObjectResult[*Secret]
+	AuthProvider dagql.ObjectResult[*GitHTTPAuthProvider]
 	Mirror       dagql.ObjectResult[*RemoteGitMirror]
 }
 
@@ -233,7 +234,7 @@ func (repo *RemoteGitRepository) PrimePublicRemote(ctx context.Context, remote *
 	if remote == nil || repo.URL == nil || repo.URL.User != nil ||
 		(repo.URL.Scheme != "http" && repo.URL.Scheme != "https") ||
 		repo.AuthUsername != "" || repo.AuthToken.Self() != nil ||
-		repo.AuthHeader.Self() != nil || repo.SSHAuthSocket.Self() != nil || len(repo.Services) != 0 {
+		repo.AuthProvider.Self() != nil || repo.AuthHeader.Self() != nil || repo.SSHAuthSocket.Self() != nil || len(repo.Services) != 0 {
 		return nil
 	}
 	return repo.PrimeRemote(ctx, remote)
@@ -415,6 +416,13 @@ func (repo *RemoteGitRepository) remoteCacheKey(ctx context.Context) (string, er
 	}
 	inputs := []string{clientMetadata.SessionID, repo.URL.Remote()}
 	inputs = append(inputs, repo.remoteCacheScope()...)
+	if repo.AuthProvider.Self() != nil {
+		scope, err := repo.AuthProvider.ContentPreferredDigest(ctx)
+		if err != nil {
+			return "", err
+		}
+		inputs = append(inputs, "provider:"+scope.String())
+	}
 	return hashutil.HashStrings(inputs...).String(), nil
 }
 
@@ -568,7 +576,14 @@ func (repo *RemoteGitRepository) setupWithSSHAuthSock(ctx context.Context, sshAu
 		opts = append(opts, gitutil.WithEntireHelperDirs(repo.URL, configDir, cacheHome))
 	}
 
-	if repo.AuthToken.Self() != nil {
+	if provider := repo.AuthProvider.Self(); provider != nil {
+		option, cleanup, err := gitutil.WithCredentialProvider(ctx, provider.gitCredentials)
+		if err != nil {
+			return nil, nil, err
+		}
+		cleanups.Add("close Git credential helper", cleanup)
+		opts = append(opts, option)
+	} else if repo.AuthToken.Self() != nil {
 		password, err := repo.AuthToken.Self().Plaintext(ctx)
 		if err != nil {
 			return nil, nil, err

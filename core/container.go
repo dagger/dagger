@@ -871,13 +871,15 @@ type persistedContainerWithDefaultTerminalCmdLazy struct {
 }
 
 type persistedContainerFromLazy struct {
-	ParentResultID    uint64                           `json:"parentResultID"`
-	CanonicalRef      string                           `json:"canonicalRef"`
-	Config            dockerspec.DockerOCIImageConfig  `json:"config"`
-	ImageRef          string                           `json:"imageRef,omitempty"`
-	Platform          Platform                         `json:"platform"`
-	RegistryServices  []persistedServiceBinding        `json:"registryServices,omitempty"`
-	RegistryTransport serverresolver.RegistryTransport `json:"registryTransport,omitempty"`
+	ContentDigest                digest.Digest                    `json:"contentDigest,omitempty"`
+	ParentResultID               uint64                           `json:"parentResultID"`
+	CanonicalRef                 string                           `json:"canonicalRef"`
+	Config                       dockerspec.DockerOCIImageConfig  `json:"config"`
+	ImageRef                     string                           `json:"imageRef,omitempty"`
+	Platform                     Platform                         `json:"platform"`
+	RegistryServices             []persistedServiceBinding        `json:"registryServices,omitempty"`
+	RegistryAuthProviderResultID uint64                           `json:"registryAuthProviderResultID,omitempty"`
+	RegistryTransport            serverresolver.RegistryTransport `json:"registryTransport,omitempty"`
 }
 
 type persistedContainerWithRootFSLazy struct {
@@ -5482,6 +5484,7 @@ func decodePersistedContainerRecipe(
 			return nil, err
 		}
 		lazy := &ContainerFromImageRefLazy{
+			ContentDigest:     persisted.ContentDigest,
 			Parent:            parent,
 			LazyState:         NewLazyState(),
 			CanonicalRef:      persisted.CanonicalRef,
@@ -5490,6 +5493,9 @@ func decodePersistedContainerRecipe(
 			Platform:          persisted.Platform,
 			ResolveMode:       serverresolver.ResolveModeDefault,
 			RegistryTransport: persisted.RegistryTransport,
+		}
+		if lazy.RegistryAuthProvider, err = loadPersistedObjectResultByResultID[*ContainerRegistryAuthProvider](ctx, dec, persisted.RegistryAuthProviderResultID, "container registry auth provider"); err != nil {
+			return nil, err
 		}
 		if len(persisted.RegistryServices) > 0 {
 			services, err := decodePersistedServiceBindings(ctx, dec, "container from registry", persisted.RegistryServices)

@@ -17,4 +17,7 @@ function sessionOf(sock: Socket | SocketListener) {
   return { key: client, address: url.host, authorization }
 }
 
-export const socket = socketAPI<Socket, SocketListener>(sessionOf)
+export const { gitHTTPAuth, registryAuth, ...socket } = socketAPI<
+  Socket,
+  SocketListener
+>(sessionOf)

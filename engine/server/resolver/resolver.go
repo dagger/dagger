@@ -107,13 +107,23 @@ const (
 	RegistryProtocolHTTP  RegistryProtocol = "http"
 )
 
+type RegistryAuth struct {
+	Scope       string
+	Credentials func(host string) (string, string, error)
+}
+
 type RegistryTransport struct {
+	Auth                  *RegistryAuth `json:"-"`
 	Protocol              RegistryProtocol
 	InsecureSkipTLSVerify bool
 }
 
 func (transport RegistryTransport) CacheKey() string {
-	return fmt.Sprintf("%s:%t", transport.Protocol, transport.InsecureSkipTLSVerify)
+	key := fmt.Sprintf("%s:%t", transport.Protocol, transport.InsecureSkipTLSVerify)
+	if transport.Auth != nil {
+		key += ":" + transport.Auth.Scope
+	}
+	return key
 }
 
 // NetworkConfig carries the Dagger DNS view used by registry operations for a
@@ -335,6 +345,28 @@ func registryTransfer(
 func registryMetadataIdentity(root digest.Digest) string  { return "metadata:" + root.String() }
 func registryImageIdentity(manifest digest.Digest) string { return "image:" + manifest.String() }
 
+// LocalImage returns a leased image if all its blobs are available locally
+// from the requested source. A miss never contacts the registry.
+func (r *Resolver) LocalImage(ctx context.Context, ref reference.Canonical, platform ocispecs.Platform, layerLimit *int) (*PulledImage, error) {
+	root, found, err := r.localCanonicalRootDescriptor(ctx, ref.Digest())
+	if err != nil || !found {
+		return nil, err
+	}
+	matcher := platforms.Only(platforms.Normalize(platform))
+	closure, found, release, err := r.tryLocalCanonicalClosure(ctx, ref.String(), root, matcher, layerLimit)
+	if err != nil || !found {
+		return nil, err
+	}
+	return &PulledImage{
+		Ref:          ref.String(),
+		ManifestDesc: closure.ManifestDesc,
+		ConfigDesc:   closure.ConfigDesc,
+		Layers:       closure.Layers,
+		Nonlayers:    closure.Nonlayers,
+		release:      release,
+	}, nil
+}
+
 func (r *Resolver) Pull(ctx context.Context, ref string, opts PullOpts) (_ *PulledImage, rerr error) {
 	span, ctx := tracing.StartSpan(ctx, "pulling "+bkcache.DisplayRef(ref), telemetry.Encapsulated(), telemetry.Encapsulate())
 	ctx, profOp := beginRegistryOp(ctx, "image.pull", ref)
@@ -343,34 +375,17 @@ func (r *Resolver) Pull(ctx context.Context, ref string, opts PullOpts) (_ *Pull
 		tracing.FinishWithError(span, rerr)
 	}()
 
-	platformMatcher := platforms.Only(platforms.Normalize(opts.Platform))
 	if opts.ResolveMode == ResolveModeDefault {
 		if parsed, err := reference.ParseNormalizedNamed(ref); err == nil {
 			if canonical, ok := parsed.(reference.Canonical); ok {
-				rootDesc, found, err := r.localCanonicalRootDescriptor(ctx, canonical.Digest())
-				if err != nil {
-					return nil, err
-				}
-				if found {
-					closure, found, release, err := r.tryLocalCanonicalClosure(ctx, canonical.String(), rootDesc, platformMatcher, opts.LayerLimit)
-					if err != nil {
-						return nil, err
-					}
-					if found {
-						return &PulledImage{
-							Ref:          canonical.String(),
-							ManifestDesc: closure.ManifestDesc,
-							ConfigDesc:   closure.ConfigDesc,
-							Layers:       closure.Layers,
-							Nonlayers:    closure.Nonlayers,
-							release:      release,
-						}, nil
-					}
+				if local, err := r.LocalImage(ctx, canonical, opts.Platform, opts.LayerLimit); err != nil || local != nil {
+					return local, err
 				}
 			}
 		}
 	}
 
+	platformMatcher := platforms.Only(platforms.Normalize(opts.Platform))
 	ctx, input := registryTransfer(ctx, ref, opts.Network, enginetelemetry.StartWorkloadInput)
 	var identity string
 	defer func() { input.End(identity, rerr) }()
@@ -1033,7 +1048,7 @@ func (r *Resolver) registryHosts(network NetworkConfig, registryTransport Regist
 			return nil, err
 		}
 		hosts = withRegistryHostNetwork(hosts, network, registryTransport)
-		return r.withRegistryHostAuthorizers(hosts, authorizers), nil
+		return r.withRegistryHostAuthorizers(hosts, authorizers, registryTransport.Auth), nil
 	}
 }
 
@@ -1099,7 +1114,11 @@ func newRegistryHostAuthorizerCache() *registryHostAuthorizerCache {
 	}
 }
 
-func (r *Resolver) withRegistryHostAuthorizers(hosts []docker.RegistryHost, authorizers *registryHostAuthorizerCache) []docker.RegistryHost {
+func (r *Resolver) withRegistryHostAuthorizers(hosts []docker.RegistryHost, authorizers *registryHostAuthorizerCache, auth *RegistryAuth) []docker.RegistryHost {
+	credentials := r.lookupCredentials
+	if auth != nil {
+		credentials = auth.Credentials
+	}
 	out := cloneRegistryHosts(hosts)
 	for i := range out {
 		host := out[i]
@@ -1107,10 +1126,7 @@ func (r *Resolver) withRegistryHostAuthorizers(hosts []docker.RegistryHost, auth
 			return docker.NewDockerAuthorizer(
 				docker.WithAuthClient(host.Client),
 				docker.WithAuthHeader(host.Header),
-				docker.WithAuthCreds(func(host string) (string, string, error) {
-					username, secret, err := r.lookupCredentials(host)
-					return username, secret, err
-				}),
+				docker.WithAuthCreds(credentials),
 			)
 		})
 	}
@@ -1416,7 +1432,7 @@ func (r *Resolver) pushRegistryHosts(registryTransport RegistryTransport, networ
 			return nil, err
 		}
 		hosts = withRegistryHostNetwork(hosts, network, registryTransport)
-		return r.withRegistryHostAuthorizers(hosts, authorizers), nil
+		return r.withRegistryHostAuthorizers(hosts, authorizers, registryTransport.Auth), nil
 	}
 }
 

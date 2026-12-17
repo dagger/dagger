@@ -163,6 +163,15 @@ func (r *Container) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
+func (r *ContainerRegistryAuthProvider) UnmarshalJSON(data []byte) error {
+	var id string
+	if err := json.Unmarshal(data, &id); err != nil {
+		return err
+	}
+	*r = ContainerRegistryAuthProvider{query: selectNode(initRoot().QueryBuilder(), id, "ContainerRegistryAuthProvider")}
+	return nil
+}
+
 func (r *CurrentModule) UnmarshalJSON(data []byte) error {
 	var id string
 	if err := json.Unmarshal(data, &id); err != nil {
@@ -394,6 +403,15 @@ func (r *GitCommit) UnmarshalJSON(data []byte) error {
 		return err
 	}
 	*r = GitCommit{query: selectNode(initRoot().QueryBuilder(), id, "GitCommit")}
+	return nil
+}
+
+func (r *GitHTTPAuthProvider) UnmarshalJSON(data []byte) error {
+	var id string
+	if err := json.Unmarshal(data, &id); err != nil {
+		return err
+	}
+	*r = GitHTTPAuthProvider{query: selectNode(initRoot().QueryBuilder(), id, "GitHTTPAuthProvider")}
 	return nil
 }
 

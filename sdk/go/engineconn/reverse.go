@@ -20,11 +20,13 @@ import (
 // SocketRegistrar shares one reverse gRPC connection across the listeners
 // of a client. Closing the returned registration releases the socket.
 type SocketRegistrar interface {
-	RegisterSocketListener(context.Context, string, streams.SocketServer) (io.Closer, error)
+	RegisterSocketListener(context.Context, string, streams.ListenerHandler) (io.Closer, error)
 }
 
 type reverseServer struct {
 	streams.UnimplementedSocketServer
+	streams.UnimplementedGitHTTPAuthServer
+	streams.UnimplementedContainerRegistryAuthServer
 	net.Conn
 	serverID  string
 	handlers  sync.Map
@@ -54,6 +56,8 @@ func (s *sessionStreams) reverseServer(ctx context.Context) (*reverseServer, err
 		s.reverse = server
 		g := grpc.NewServer()
 		streams.RegisterSocketServer(g, server)
+		streams.RegisterGitHTTPAuthServer(g, server)
+		streams.RegisterContainerRegistryAuthServer(g, server)
 		go func() {
 			_ = g.Serve(server)
 			g.Stop()
@@ -69,7 +73,7 @@ type registration struct {
 
 func (r *registration) Close() error { return r.close() }
 
-func (s *sessionStreams) RegisterSocketListener(ctx context.Context, id string, h streams.SocketServer) (io.Closer, error) {
+func (s *sessionStreams) RegisterSocketListener(ctx context.Context, id string, h streams.ListenerHandler) (io.Closer, error) {
 	cc, err := s.GRPCConn()
 	if err != nil {
 		return nil, err
@@ -120,12 +124,32 @@ func (s *sessionStreams) RegisterSocketListener(ctx context.Context, id string, 
 	return r, nil
 }
 
+func (s *reverseServer) handler(ctx context.Context) any {
+	ids := metadata.ValueFromIncomingContext(ctx, streams.ObjectIDMetaKey)
+	if len(ids) != 1 {
+		return nil
+	}
+	handler, _ := s.handlers.Load(ids[0])
+	return handler
+}
+
+func (s *reverseServer) GetGitCredential(ctx context.Context, req *streams.GitCredentialRequest) (*streams.GitCredential, error) {
+	if provider, ok := s.handler(ctx).(streams.GitHTTPAuthServer); ok {
+		return provider.GetGitCredential(ctx, req)
+	}
+	return nil, status.Error(codes.Unimplemented, "listener does not serve GitHTTPAuth")
+}
+
+func (s *reverseServer) GetRegistryCredential(ctx context.Context, req *streams.RegistryCredentialRequest) (*streams.RegistryCredential, error) {
+	if provider, ok := s.handler(ctx).(streams.ContainerRegistryAuthServer); ok {
+		return provider.GetRegistryCredential(ctx, req)
+	}
+	return nil, status.Error(codes.Unimplemented, "listener does not serve ContainerRegistryAuth")
+}
+
 func (s *reverseServer) Connect(stream streams.Socket_ConnectServer) error {
-	ids := metadata.ValueFromIncomingContext(stream.Context(), streams.ObjectIDMetaKey)
-	if len(ids) == 1 {
-		if h, ok := s.handlers.Load(ids[0]); ok {
-			return h.(streams.SocketServer).Connect(stream)
-		}
+	if server, ok := s.handler(stream.Context()).(streams.SocketServer); ok {
+		return server.Connect(stream)
 	}
 	return status.Error(codes.Unavailable, "native socket: no server")
 }

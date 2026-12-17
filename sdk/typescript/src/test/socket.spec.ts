@@ -8,6 +8,7 @@ import { type AddressInfo, connect } from "node:net"
 import { text } from "node:stream/consumers"
 import { setTimeout as delay } from "node:timers/promises"
 
+import { credentialHandler, type Handler } from "../../packages/core/reverse.js"
 import { descriptor } from "../../packages/core/stream.gen.js"
 import { closeStreams } from "../../packages/core/streams.js"
 import { Client, dag, Socket, type ID } from "../api/client.gen.js"
@@ -24,6 +25,64 @@ interface Message {
 }
 
 describe("Socket transport", function () {
+  it("routes credentials by listener and service, and hides upstream errors", async () => {
+    const handlers = new Map<string, Handler>([
+      [
+        "app",
+        {
+          kind: "git",
+          lookup: async (url) => {
+            if (url !== "https://example.com/repo") throw new Error("sensitive")
+            return { username: "app", password: "token" }
+          },
+        },
+      ],
+      [
+        "image",
+        {
+          kind: "registry",
+          lookup: async (host, repository, push) => ({
+            username: host,
+            password: repository + (push ? ":push" : ":pull"),
+          }),
+        },
+      ],
+    ])
+    const metadata = new grpc.Metadata()
+    metadata.set("dagger-object-id", "app")
+    const request = {
+      url: "https://example.com/repo",
+      host: "example.com",
+      repository: "org/image",
+      push: true,
+    }
+    const git = credentialHandler(handlers, "git")
+    const registry = credentialHandler(handlers, "registry")
+    let result: unknown
+    const reply: grpc.sendUnaryData<unknown> = (err, cred) => {
+      result = err ?? cred
+    }
+    await git({ metadata, request }, reply)
+    assert.deepEqual(result, { username: "app", password: "token" })
+    request.url = "https://other.example"
+    await git({ metadata, request }, reply)
+    assert.deepEqual(result, {
+      code: grpc.status.PERMISSION_DENIED,
+      details: "credential lookup failed",
+    })
+    await registry({ metadata, request }, reply)
+    assert.deepEqual(result, {
+      code: grpc.status.UNAVAILABLE,
+      details: "native socket: no server",
+    })
+    metadata.set("dagger-object-id", "image")
+    await registry({ metadata, request }, reply)
+    assert.deepEqual(result, {
+      username: "example.com",
+      password: "org/image:push",
+    })
+  })
+
   const server = new grpc.Server()
   let ctx: Context
   let reply: Buffer

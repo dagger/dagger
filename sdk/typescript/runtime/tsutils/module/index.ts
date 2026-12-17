@@ -1,4 +1,6 @@
 export {
+  gitHTTPAuth,
+  registryAuth,
   socket,
   connection,
   connect,

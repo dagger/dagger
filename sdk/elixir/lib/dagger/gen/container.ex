@@ -430,7 +430,8 @@ defmodule Dagger.Container do
           {:registry_service, Dagger.Service.t() | nil},
           {:protocol, Dagger.RegistryProtocol.t() | nil},
           {:insecure_skip_tls_verify, boolean() | nil},
-          {:no_lock, boolean() | nil}
+          {:no_lock, boolean() | nil},
+          {:registry_auth_provider, Dagger.ContainerRegistryAuthProvider.t() | nil}
         ]) :: Dagger.Container.t()
   def from(%__MODULE__{} = container, address, optional_args \\ []) do
     query_builder =
@@ -448,6 +449,13 @@ defmodule Dagger.Container do
       |> QB.maybe_put_arg("protocol", optional_args[:protocol])
       |> QB.maybe_put_arg("insecureSkipTlsVerify", optional_args[:insecure_skip_tls_verify])
       |> QB.maybe_put_arg("noLock", optional_args[:no_lock])
+      |> QB.maybe_put_arg(
+        "registryAuthProvider",
+        if(optional_args[:registry_auth_provider],
+          do: Dagger.ID.id!(optional_args[:registry_auth_provider]),
+          else: nil
+        )
+      )
 
     %Dagger.Container{
       query_builder: query_builder,
@@ -607,7 +615,8 @@ defmodule Dagger.Container do
           {:registry_service, Dagger.Service.t() | nil},
           {:protocol, Dagger.RegistryProtocol.t() | nil},
           {:insecure_skip_tls_verify, boolean() | nil},
-          {:source_date_epoch, integer() | nil}
+          {:source_date_epoch, integer() | nil},
+          {:registry_auth_provider, Dagger.ContainerRegistryAuthProvider.t() | nil}
         ]) :: {:ok, String.t()} | {:error, term()}
   def publish(%__MODULE__{} = container, address, optional_args \\ []) do
     query_builder =
@@ -633,6 +642,13 @@ defmodule Dagger.Container do
       |> QB.maybe_put_arg("protocol", optional_args[:protocol])
       |> QB.maybe_put_arg("insecureSkipTlsVerify", optional_args[:insecure_skip_tls_verify])
       |> QB.maybe_put_arg("sourceDateEpoch", optional_args[:source_date_epoch])
+      |> QB.maybe_put_arg(
+        "registryAuthProvider",
+        if(optional_args[:registry_auth_provider],
+          do: Dagger.ID.id!(optional_args[:registry_auth_provider]),
+          else: nil
+        )
+      )
 
     Client.execute(container.client, query_builder)
   end
