@@ -1,7 +1,7 @@
 ---
 title: "Service"
 slug: /reference/api/service
-description: "Learn about the Service object in Dagger and how to use it in your workflows."
+description: "Bind a service to a container, dial a socket or open a host tunnel from Go, Python or TypeScript."
 sidebar_position: 5
 toc_max_heading_level: 2
 ---
@@ -10,6 +10,246 @@ import ServiceType from "@daggerTypes/_service.mdx";
 import ApiType from "@site/src/components/api/ApiType";
 
 <ServiceType />
+
+To start a workspace service from the CLI, see [Running services](../../using/services.mdx).
+
+Choose a connection based on where the client runs.
+
+| Client | Connection | Opens a host port |
+| --- | --- | --- |
+| A test in a Dagger container | [Bind the service](#connect-from-a-container) | No |
+| A Go, Python or TypeScript program | [Dial the socket](#connect-from-native-code) | No |
+| A tool that needs a local address | [Open a host tunnel](#expose-a-service-on-the-host) | Yes |
+
+The examples use a service named `web`. To create it from a container that runs an HTTP server, declare port `8080` with [`Container.withExposedPort`](./container.mdx#withExposedPort), then call [`Container.asService`](./container.mdx#asService).
+
+The default endpoint name is `tcp-8080`. Call [`Service.endpoints`](#endpoints) to list the endpoint names. If the service gives the port a name such as `http`, use that name in place of `tcp-8080`.
+
+## Select an endpoint
+
+Use the name, TCP port, or Unix socket path that the service exposes.
+
+| What you know | Go | Python | TypeScript |
+| --- | --- | --- | --- |
+| Name | `web.EndpointByName("http")` | `web.endpoint_by_name("http")` | `web.endpointByName("http")` |
+| TCP port | `web.EndpointByPort(8080)` | `web.endpoint_by_port(8080)` | `web.endpointByPort(8080)` |
+| Unix socket path | `web.EndpointByPath("/run/web.sock")` | `web.endpoint_by_path("/run/web.sock")` | `web.endpointByPath("/run/web.sock")` |
+
+Each lookup must match exactly one endpoint. If two endpoints use the same port or path, select one by name. If the service exposes port `3000` for a server that listens on `8080`, look up `3000`.
+
+## Connect from a container
+
+Bind `web` to the `client` container with the alias `api`. Then set `API_URL` to the URL of the bound endpoint. A test in the container can now read `API_URL` and send requests to `http://tcp-8080.api:8080`.
+
+<Tabs groupId="language" queryString="sdk">
+<TabItem value="go" label="Go">
+
+```go
+client = client.WithServiceBinding("api", web).
+    WithServiceEndpointVariable("API_URL", "api", "tcp-8080",
+        core.ContainerWithServiceEndpointVariableOpts{Scheme: "http"})
+```
+
+</TabItem>
+<TabItem value="python" label="Python">
+
+```python
+client = client.with_service_binding("api", web).with_service_endpoint_variable(
+    "API_URL", "api", "tcp-8080", scheme="http"
+)
+```
+
+</TabItem>
+<TabItem value="typescript" label="TypeScript">
+
+```typescript
+client = client.withServiceBinding("api", web)
+  .withServiceEndpointVariable("API_URL", "api", "tcp-8080", { scheme: "http" })
+```
+
+</TabItem>
+</Tabs>
+
+The arguments to `withServiceEndpointVariable` identify the variable, the service alias and the endpoint. The URL scheme defaults to the endpoint's application protocol. If neither is set, the value is `host:port`.
+
+Dagger starts the service when the container needs it. For container services, Dagger waits for the configured health checks to pass. Clients that bind the same service share a running instance. Dagger stops the service when the last client releases it.
+
+## Compose a service
+
+Suppose `web` and `admin` each listen on TCP port 8080. Keep the web port and give the admin endpoint a Unix socket path. Both servers keep their original ports.
+
+<Tabs groupId="language" queryString="sdk">
+<TabItem value="go" label="Go">
+
+```go
+control := admin.EndpointByPort(8080).WithoutTCPPort().WithUnixPath("/run/admin.sock")
+app := dag.Service().
+    WithEndpoint("web", web.EndpointByPort(8080)).
+    WithEndpoint("admin", control)
+client = client.WithServiceBinding("app", app)
+```
+
+</TabItem>
+<TabItem value="python" label="Python">
+
+```python
+control = admin.endpoint_by_port(8080).without_tcp_port().with_unix_path("/run/admin.sock")
+app = (
+    dag.service()
+    .with_endpoint("web", web.endpoint_by_port(8080))
+    .with_endpoint("admin", control)
+)
+client = client.with_service_binding("app", app)
+```
+
+</TabItem>
+<TabItem value="typescript" label="TypeScript">
+
+```typescript
+const control = admin.endpointByPort(8080).withoutTcpPort().withUnixPath("/run/admin.sock")
+const app = dag.service()
+  .withEndpoint("web", web.endpointByPort(8080))
+  .withEndpoint("admin", control)
+client = client.withServiceBinding("app", app)
+```
+
+</TabItem>
+</Tabs>
+
+Inside `client`, use `http://web.app:8080` for the web server. To call the admin server, run `curl --unix-socket /run/admin.sock http://localhost/`. Neither endpoint opens a port on the host.
+
+If the server already listens on a Unix socket, declare the path with [`Container.withExposedUnixSocket`](./container.mdx#withExposedUnixSocket) before you call `asService`.
+
+To serve a command over standard input and output (stdio), call [`Container.asStdioServer`](./container.mdx#asStdioServer) with the command and its arguments. Pass the resulting endpoint to `withEndpoint`. Each connection starts a new process. For example, with `["tr", "a-z", "A-Z"]`, a client can write `hello`, close its write side and read `HELLO`. Dagger logs standard error.
+
+Use [`ServiceEndpoint.withForwardLevel`](./service-endpoint.mdx#withForwardLevel) to restrict how Dagger can forward an endpoint.
+
+| What the server needs | Forward level |
+| --- | --- |
+| TCP, Unix sockets or native connections | `ANY_PROTOCOL` (default for TCP) |
+| TCP on any port | `TCP_ANY_PORT` |
+| The original TCP port | `TCP_SAME_PORT` |
+| The original client IP address and all ports | `IP` (required for UDP) |
+
+## Connect from native code
+
+Use the [`Socket`](./socket.mdx) of an endpoint when a program can work with a byte stream. Each dial opens a connection through the active Dagger session. The endpoint must allow native connections.
+
+The following example sends an HTTP request and prints the response headers.
+
+<Tabs groupId="language" queryString="sdk">
+<TabItem value="go" label="Go">
+
+Import `dagger.io/dagger/core/socket`, `io` and `os`. This example uses the default Dagger client. For an explicit client `c`, pass `socket.WithClient(c)` to `socket.Dial`.
+
+```go
+conn, err := socket.Dial(ctx, web.EndpointByPort(8080).Socket())
+if err != nil {
+    return err
+}
+defer conn.Close()
+
+if _, err := io.WriteString(conn, "HEAD / HTTP/1.0\r\nHost: web\r\n\r\n"); err != nil {
+    return err
+}
+_, err = io.Copy(os.Stdout, conn)
+return err
+```
+
+</TabItem>
+<TabItem value="python" label="Python">
+
+```python
+from dagger import socket
+
+async with await socket.dial(web.endpoint_by_port(8080).socket()) as conn:
+    await conn.send(b"HEAD / HTTP/1.0\r\nHost: web\r\n\r\n")
+    async for chunk in conn:
+        print(chunk.decode("latin-1"), end="")
+```
+
+</TabItem>
+<TabItem value="typescript" label="TypeScript">
+
+```typescript
+import { socket } from "@dagger.io/core"
+
+const conn = await socket.dial(web.endpointByPort(8080).socket())
+try {
+  conn.write("HEAD / HTTP/1.0\r\nHost: web\r\n\r\n")
+  for await (const chunk of conn) {
+    process.stdout.write(chunk)
+  }
+} finally {
+  conn.destroy()
+}
+```
+
+</TabItem>
+</Tabs>
+
+## Expose a service on the host
+
+Use [`Host.tunnel`](./host.mdx#tunnel) when a tool needs a local address. [`HostTunnel.address`](./host-tunnel.mdx#address) starts the tunnel and returns a value such as `127.0.0.1:49152`. Add the URL scheme if the tool needs one.
+
+By default, the tunnel uses the endpoint port. For parallel tests, set the host port to `0` to select a free port. The server still listens on 8080. Here `check` runs a test against the URL before the tunnel closes.
+
+<Tabs groupId="language" queryString="sdk">
+<TabItem value="go" label="Go">
+
+```go
+tunnel := dag.Host().Tunnel(web.WithTCPPort("tcp-8080", 0))
+addr, err := tunnel.Address(ctx, "tcp-8080")
+if err != nil {
+    return err
+}
+defer tunnel.Stop(ctx)
+return check("http://" + addr)
+```
+
+</TabItem>
+<TabItem value="python" label="Python">
+
+```python
+tunnel = dag.host().tunnel(web.with_tcp_port("tcp-8080", 0))
+addr = await tunnel.address("tcp-8080")
+try:
+    await check("http://" + addr)
+finally:
+    await tunnel.stop()
+```
+
+</TabItem>
+<TabItem value="typescript" label="TypeScript">
+
+```typescript
+const tunnel = dag.host().tunnel(web.withTcpPort("tcp-8080", 0))
+const addr = await tunnel.address("tcp-8080")
+try {
+  await check("http://" + addr)
+} finally {
+  await tunnel.stop()
+}
+```
+
+</TabItem>
+</Tabs>
+
+To forward only one endpoint, create a service with that endpoint. For example, this maps host port `3000` to the server on port `8080`.
+
+```python
+http = web.endpoint_by_port(8080).with_tcp_port(3000)
+tunnel = dag.host().tunnel(dag.service().with_endpoint("http", http))
+addr = await tunnel.address("http")
+try:
+    await check("http://" + addr)
+finally:
+    await tunnel.stop()
+```
+
+The endpoint name stays the same when you change its port. A tunnel skips UDP endpoints and rejects endpoints that require their own IP address.
+
+By default, only local clients can connect. Set `allInterfaces: true` on `Host.tunnel`, `Service.up` or `Container.up` to listen on all host interfaces. `HostTunnel.address` still returns the local address.
 
 ## API reference
 

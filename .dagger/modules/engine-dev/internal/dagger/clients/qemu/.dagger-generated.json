@@ -2,6 +2,6 @@
   "version": 1,
   "files": {
     "dagger.gen.go": "79be4b65322ba1174ed19b6f818e7cf48b061ad83068968a8700cb69d69f4f38",
-    "qemu.gen.go": "a1c30fdc999c6d4b7acee9dc61737f4a918fb1e96ab663984267280123ee8c6a"
+    "qemu.gen.go": "41d19450a685f53157e7b5912f2d2a7b84c69f6888e9e4fc20e26095c9b48255"
   }
 }
