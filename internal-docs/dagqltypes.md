@@ -92,8 +92,14 @@ first items of two inner lists, so those items would share one row.
 
 A row is made only when something reads the item as a result, through
 `Result.NthValue`. A row made for an item that holds results borrows the list's
-inline value, so the cache doesn't run the hook again. An item that refers to
-its own row (`ListItemReference`) gets a copy of the inline item for each new
+inline value, so the cache doesn't run the hook again. The row's record still
+names the results the item holds, and a row may name only its direct
+dependencies, or the engine refuses to export the row and refuses to open a
+store that holds it. So the item reports what it holds (`HasHeldResults`), and
+the cache adds a dependency edge from the row to each result reported, when it
+makes the row. The report reads the item and changes nothing, so it holds for a
+list that was decoded from a store too, where no hook ran. An item that refers
+to its own row (`ListItemReference`) gets a copy of the inline item for each new
 row, and the cache sets the copy's reference to the row before the row is
 published.
 

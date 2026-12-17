@@ -337,7 +337,18 @@ func listFieldToSDKInput(ctx context.Context, fieldCall *dagql.ResultCall, modTy
 	// Reading an item as a result makes its row in the server's cache.
 	ctx = dagql.ContextWithServer(ctx, srv)
 	list, err := cache.GetOrInitCall(ctx, metadata.SessionID, srv, &dagql.CallRequest{ResultCall: fieldCall}, func(ctx context.Context) (dagql.AnyResult, error) {
-		return modType.ConvertFromSDKResult(dagql.ContextWithCall(ctx, fieldCall), raw)
+		list, err := modType.ConvertFromSDKResult(dagql.ContextWithCall(ctx, fieldCall), raw)
+		if err != nil || list == nil {
+			return list, err
+		}
+		// The cache holds the list itself when the field is an optional that
+		// is present, as it does for a client that selects the field, so the
+		// list's attach hook runs for the row. The call still names the
+		// optional type.
+		if inner, present := list.DerefValue(); present {
+			return inner, nil
+		}
+		return nil, nil
 	})
 	if err != nil {
 		return nil, fmt.Errorf("read list field: %w", err)
@@ -873,6 +884,33 @@ func (obj *ModuleObject) AttachDependencyResults(
 		return nil, err
 	}
 	return append(owned, fieldsOwned...), nil
+}
+
+var _ dagql.HasHeldResults = (*ModuleObject)(nil)
+
+// HeldResults reports the results AttachDependencyResults attached and the
+// object's owner owns, without attaching anything: the sources of its view, its
+// collection base when that is another result, its module, and the results its
+// fields hold at any depth of lists and inline objects. The fields are already
+// in their attached form, as attaching left them. A row that borrows the object
+// from the list that holds it depends on all of them.
+func (obj *ModuleObject) HeldResults() []dagql.AnyResult {
+	if obj == nil {
+		return nil
+	}
+	var held []dagql.AnyResult
+	if obj.ArtifactView != nil {
+		for _, source := range obj.ArtifactView.sources {
+			held = append(held, source)
+		}
+	}
+	if obj.CollectionBase != nil && obj.CollectionBase.Unwrap() != obj {
+		held = append(held, obj.CollectionBase)
+	}
+	if obj.Module.Self() != nil {
+		held = append(held, obj.Module)
+	}
+	return append(held, inlineModuleObjectResults(obj.Fields)...)
 }
 
 // attachFields attaches the results that obj's fields hold, replacing each in
