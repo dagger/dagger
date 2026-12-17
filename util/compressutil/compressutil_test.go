@@ -8,10 +8,12 @@ import (
 	"io"
 	"math/rand"
 	"runtime"
+	"runtime/debug"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+	"weak"
 
 	"github.com/containerd/containerd/v2/pkg/archive/compression"
 	"github.com/klauspost/compress/zstd"
@@ -41,6 +43,19 @@ func zstdStream(t testing.TB, data []byte) []byte {
 	t.Helper()
 	var b bytes.Buffer
 	w, err := zstd.NewWriter(&b)
+	require.NoError(t, err)
+	_, err = w.Write(data)
+	require.NoError(t, err)
+	require.NoError(t, w.Close())
+	return b.Bytes()
+}
+
+// zstdStreamWithWindow is zstdStream with a frame whose window is the given
+// size, so that a decoder of it allocates little.
+func zstdStreamWithWindow(t testing.TB, data []byte, window int) []byte {
+	t.Helper()
+	var b bytes.Buffer
+	w, err := zstd.NewWriter(&b, zstd.WithWindowSize(window))
 	require.NoError(t, err)
 	_, err = w.Write(data)
 	require.NoError(t, err)
@@ -425,4 +440,109 @@ func TestDecompressStreamDecoderHoldsWhatItsStreamNeeds(t *testing.T) {
 	// would hold twice the window and 2.3 MB more per block decoder: about
 	// 28 MB.
 	require.Less(t, held, int64(h.WindowSize)+4<<20)
+}
+
+// decoderWatch is told of each decoder DecompressStream makes and holds it
+// weakly, so that whether it is alive after a collection says whether anything
+// holds it.
+type decoderWatch struct {
+	mu   sync.Mutex
+	made []weak.Pointer[zstd.Decoder]
+}
+
+func watchDecoders(t *testing.T) *decoderWatch {
+	w := &decoderWatch{}
+	prev := decoderMade
+	decoderMade = func(dec *zstd.Decoder) {
+		w.mu.Lock()
+		defer w.mu.Unlock()
+		w.made = append(w.made, weak.Make(dec))
+	}
+	t.Cleanup(func() { decoderMade = prev })
+	return w
+}
+
+func (w *decoderWatch) count() int {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return len(w.made)
+}
+
+func (w *decoderWatch) alive() int {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	n := 0
+	for _, p := range w.made {
+		if p.Value() != nil {
+			n++
+		}
+	}
+	return n
+}
+
+// openAtOnce opens n streams of stream, each read in part so that its decoder
+// is running, and returns a function that closes them all.
+func openAtOnce(t *testing.T, n int, stream []byte) (closeAll func()) {
+	var open []compression.DecompressReadCloser
+	for range n {
+		rc, err := DecompressStream(bytes.NewReader(stream))
+		require.NoError(t, err)
+		_, err = io.ReadFull(rc, make([]byte, 100))
+		require.NoError(t, err)
+		open = append(open, rc)
+	}
+	return func() {
+		for _, rc := range open {
+			require.NoError(t, rc.Close())
+		}
+	}
+}
+
+// emptyKept takes the decoders earlier tests left idle.
+func emptyKept() {
+	for zstdDecoders.Get() != nil {
+	}
+}
+
+// No more decoders are kept idle than decodersKept, however many streams were
+// open at once: with the collector off, the next streams opened at once take
+// those kept and make new ones for the rest, so a burst of layers decoding
+// doesn't leave a decoder for each of them behind it. Not parallel: it counts
+// the decoders made and kept.
+func TestDecompressStreamKeepsNoMoreIdleDecodersThanItsBudget(t *testing.T) {
+	defer debug.SetGCPercent(debug.SetGCPercent(-1))
+	w := watchDecoders(t)
+	emptyKept()
+	stream := zstdStreamWithWindow(t, payload(1, 200_000), 4<<10)
+	n := 3 * decodersKept
+
+	openAtOnce(t, n, stream)()
+	require.Equal(t, n, w.count(), "decoders made by the first %d streams, open at once", n)
+
+	openAtOnce(t, n, stream)()
+	require.Equal(t, n+n-decodersKept, w.count(),
+		"decoders made after the %d the second %d streams, open at once, could take from the %d kept", n, n, decodersKept)
+	emptyKept()
+}
+
+// An idle decoder is freed by the collector: after streams that were open at
+// once are closed and one collection runs, no decoder is alive and none left
+// a goroutine, as an idle decoder of a sync.Pool is freed only by the second
+// collection after it was put. Not parallel: it counts the goroutines.
+func TestDecompressStreamFreesIdleDecodersToTheCollector(t *testing.T) {
+	w := watchDecoders(t)
+	emptyKept()
+	before := runtime.NumGoroutine()
+	stream := zstdStreamWithWindow(t, payload(2, 200_000), 4<<10)
+	n := decodersKept + 8
+
+	openAtOnce(t, n, stream)()
+	require.Equal(t, n, w.count())
+	runtime.GC()
+	require.Zero(t, w.alive(), "decoders alive after the streams closed and the collector ran once: more than the budget kept, %d", decodersKept)
+	deadline := time.Now().Add(10 * time.Second)
+	for runtime.NumGoroutine() > before && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	require.LessOrEqual(t, runtime.NumGoroutine(), before, "goroutines left by decoders of closed streams")
 }

@@ -5,11 +5,25 @@ import (
 	"bufio"
 	"errors"
 	"io"
+	"runtime"
 	"sync"
 
 	"github.com/containerd/containerd/v2/pkg/archive/compression"
 	"github.com/klauspost/compress/zstd"
 )
+
+// DecodeSlots is how many layers an engine decodes at once, and so the most
+// zstd streams it has open at once is a small multiple of it: a layer being
+// applied has its own stream open, and a content blob it copies is read
+// through a second.
+var DecodeSlots = runtime.NumCPU()
+
+// decodersKept is how many idle decoders are kept between streams: as many
+// as the streams open at once.
+var decodersKept = 2 * DecodeSlots
+
+// decoderMade is told of each new decoder, for tests.
+var decoderMade = func(*zstd.Decoder) {}
 
 // zstdDecoders holds zstd decoders between streams. A new decoder allocates
 // its history buffer from the stream's window, about 8 MB for the usual 8 MB
@@ -42,6 +56,7 @@ func DecompressStream(r io.Reader) (compression.DecompressReadCloser, error) {
 		if err != nil {
 			return nil, err
 		}
+		decoderMade(dec)
 	}
 	if err := dec.Reset(buf); err != nil {
 		dec.Close()
