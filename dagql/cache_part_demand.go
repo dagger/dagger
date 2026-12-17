@@ -745,7 +745,8 @@ func (c *Cache) logPartWithoutSource(ctx context.Context, row *sharedResult, add
 // and a body that opens a part saved on this engine (LazyGroupStoredPart),
 // as a restart's restored value does, runs no recipe and logs nothing.
 // The entry, its field and its recipe say what ran again; origin and
-// merged_at are as logPartWithoutSource gives them.
+// merged_at are as logPartWithoutSource gives them. Each entry logged is
+// counted (RecordRerunsNoOffers), so the count equals the lines.
 func (c *Cache) logRecordRunForWantOfOffers(ctx context.Context, row *sharedResult) {
 	if !row.imported || row.recipeRunLogged.Load() {
 		return
@@ -756,6 +757,7 @@ func (c *Cache) logRecordRunForWantOfOffers(ctx context.Context, row *sharedResu
 	if offers || !row.recipeRunLogged.CompareAndSwap(false, true) {
 		return
 	}
+	c.recordRerunsNoOffers.Add(1)
 	origin := "restored"
 	if mergedAt != 0 {
 		origin = "merged"
@@ -773,6 +775,15 @@ func (c *Cache) logRecordRunForWantOfOffers(ctx context.Context, row *sharedResu
 		"merged_at", mergedAt,
 		"field", field,
 		"recipe", recipe.String())
+}
+
+// RecordRerunsNoOffers returns how many entries, over the cache's life,
+// were logged as run again because their record from another engine had no
+// download address for any part (logRecordRunForWantOfOffers). It counts
+// entries, not parts: no part of such an entry is read, so none is in
+// PartsWithoutSource.
+func (c *Cache) RecordRerunsNoOffers() uint64 {
+	return c.recordRerunsNoOffers.Load()
 }
 
 // runCallForPart runs again the call that made res, for res's part key that

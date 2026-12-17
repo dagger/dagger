@@ -3036,6 +3036,9 @@ type Cache struct {
 
 	// partsWithoutSource counts the parts read with no source.
 	partsWithoutSource partsWithoutSource
+	// recordRerunsNoOffers counts the entries logged as run again for
+	// want of any part offer (logRecordRunForWantOfOffers).
+	recordRerunsNoOffers atomic.Uint64
 	// firstUseStats are what first uses prepared of the records merges left
 	// unprepared (FirstUse). Guarded by firstUseMu.
 	firstUseMu    sync.Mutex

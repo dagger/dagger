@@ -1318,6 +1318,12 @@ type EngineStopEvent struct {
 	// an operation of the value, or by running its call again (call_run)
 	// (dagql.Cache.PartsWithoutSource).
 	PartsWithoutSource map[string]uint64 `json:"partsWithoutSource,omitempty"`
+	// RecordRerunsNoOffers counts the entries that ran their recipe
+	// again over the engine's life because their record from another engine
+	// had no download address for any part
+	// (dagql.Cache.RecordRerunsNoOffers). It counts entries, not parts:
+	// no part of such an entry is read, so none is in PartsWithoutSource.
+	RecordRerunsNoOffers uint64 `json:"recordRerunsNoOffers,omitempty"`
 	// PackReads counts, over the engine's life, what its reads of packs did
 	// when a response ended before its end: resumed, each request for the rest
 	// of the range from the byte where the response broke, and resume_gave_up,

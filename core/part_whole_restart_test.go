@@ -69,8 +69,13 @@ func TestPartRecordWithoutAddressesRunAgainIsLoggedOnce(t *testing.T) {
 		result := loaded.(dagql.ObjectResult[*Container])
 		require.NoError(t, b.cache.Evaluate(bctx, result))
 		first := logs.ranAgain(t)
+		require.NotEmpty(t, first)
+		require.EqualValues(t, len(first), b.cache.RecordRerunsNoOffers(), "each entry logged is counted")
 		require.NoError(t, b.cache.Evaluate(bctx, result))
 		require.Equal(t, first, logs.ranAgain(t), "evaluated again, nothing more is logged")
+		require.EqualValues(t, len(first), b.cache.RecordRerunsNoOffers(), "evaluated again, nothing more is counted")
+		require.Zero(t, a.RecordRerunsNoOffers(), "the engine that made the entries ran no record for want of an offer")
+		require.Empty(t, b.cache.PartsWithoutSource(), "no part is read, so none is counted as one")
 		byEntry := map[uint64]ranAgainLine{}
 		for _, line := range first {
 			_, dup := byEntry[line.Entry]
@@ -118,6 +123,7 @@ func TestPartRecordMetadataDemandIsNotLoggedAsRunAgain(t *testing.T) {
 		require.NoError(t, b.EvaluateParts(bctx, result, ContainerPartMetadata))
 		require.Equal(t, "/metadata-carried", ctr.Config.WorkingDir)
 		require.Empty(t, logs.ranAgain(t), "a metadata demand runs nothing")
+		require.Zero(t, b.RecordRerunsNoOffers(), "and counts nothing")
 		require.False(t, ctr.containerPartComputed(bctx, ctr.lazyOpForRouting(), ContainerPartFS), "the filesystem stays pending")
 		return nil
 	}))
