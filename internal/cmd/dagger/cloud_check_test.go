@@ -80,7 +80,7 @@ type fakeCloudChecks struct {
 	variables  map[string]map[string]any
 }
 
-const featuresActive = `{"org":{"id":"org","name":"example","createdAt":"","subscription":{"status":"","subscriptionID":"","planID":"","hasCaching":false},"features":[{"name":"CLOUD_CHECKS","status":"ACTIVE"},{"name":"CLOUD_MODULES","status":"ACTIVE"},{"name":"CLOUD_ENTIRE_FORGE","status":"ACTIVE"}]}}`
+const featuresActive = `{"org":{"id":"org","name":"example","createdAt":"","subscription":{"status":"","subscriptionID":"","planID":"","hasCaching":false},"features":[{"name":"CLOUD_CHECKS","status":"ACTIVE"},{"name":"CLOUD_ENTIRE_FORGE","status":"ACTIVE"}]}}`
 
 func startFakeCloudChecks(t *testing.T, respond func(operation string, variables map[string]any) string) *fakeCloudChecks {
 	t.Helper()
@@ -168,7 +168,8 @@ func TestCloudChecksOnGitHub(t *testing.T) {
 			wantQueries:  []string{"GetUserRepositories", "GetSources", "GetGithubConnection"},
 		},
 		{
-			name:         "claims an unclaimed repository through its installation",
+			name:         "claims an unclaimed repository on a Cloud Checks trial without Cloud Modules",
+			features:     `{"org":{"id":"org","name":"example","features":[{"name":"CLOUD_CHECKS","status":"IN_TRIAL"}]}}`,
 			repositories: `{"user":{"repositories":[]}}`,
 			sources:      `{"sources":[{"id":"installation","name":"example","orgId":"org","orgName":"example"}]}`,
 			wantQueries:  []string{"GetUserRepositories", "GetSources", "User", "GetOrgDetails", "UpdateOrgRepoSettings"},
@@ -186,18 +187,18 @@ func TestCloudChecksOnGitHub(t *testing.T) {
 			wantSetting:  map[string]any{"repo": "github.com/example/project", "runChecksOnDefaultBranch": true, "runChecksOnPullRequest": true},
 		},
 		{
-			name:         "claimed repository whose org lacks the features",
+			name:         "claimed repository whose org lacks Cloud Checks",
 			repositories: fmt.Sprintf(claimed, `{"repo":"github.com/example/project","effectiveRunChecksOnDefaultBranch":true,"effectiveRunChecksOnPullRequest":true}`),
 			features:     `{"org":{"id":"org","name":"example","createdAt":"","subscription":{"status":"","subscriptionID":"","planID":"","hasCaching":false},"features":[{"name":"CLOUD_CHECKS","status":"UNUSED"}]}}`,
-			wantError:    `CLOUD_CHECKS + CLOUD_MODULES are not enabled for organization "example"`,
+			wantError:    `CLOUD_CHECKS is not enabled for organization "example"`,
 			wantQueries:  []string{"GetUserRepositories", "GetOrgDetails"},
 		},
 		{
-			name:         "features are checked before claiming",
+			name:         "Cloud Checks is required before claiming",
 			repositories: `{"user":{"repositories":[]}}`,
 			sources:      `{"sources":[{"id":"installation","name":"example","orgId":"org","orgName":"example"}]}`,
 			features:     `{"org":{"id":"org","name":"example","createdAt":"","subscription":{"status":"","subscriptionID":"","planID":"","hasCaching":false},"features":[]}}`,
-			wantError:    `CLOUD_CHECKS + CLOUD_MODULES are not enabled for organization "example"`,
+			wantError:    `CLOUD_CHECKS is not enabled for organization "example"`,
 			wantQueries:  []string{"GetUserRepositories", "GetSources", "User", "GetOrgDetails"},
 		},
 	} {
@@ -300,7 +301,7 @@ func TestCloudChecksOnEntire(t *testing.T) {
 		},
 		{
 			name:        "organization without Entire",
-			features:    `{"org":{"id":"org","name":"example","createdAt":"","subscription":{"status":"","subscriptionID":"","planID":"","hasCaching":false},"features":[{"name":"CLOUD_CHECKS","status":"ACTIVE"},{"name":"CLOUD_MODULES","status":"ACTIVE"}]}}`,
+			features:    `{"org":{"id":"org","name":"example","createdAt":"","subscription":{"status":"","subscriptionID":"","planID":"","hasCaching":false},"features":[{"name":"CLOUD_CHECKS","status":"ACTIVE"}]}}`,
 			wantError:   []string{`CLOUD_ENTIRE_FORGE is not enabled for organization "example"`},
 			wantQueries: []string{"GetUserRepositories", "OrgByName", "GetOrgDetails"},
 		},

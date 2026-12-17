@@ -90,8 +90,8 @@ func TestEnsureCloudCheckFeatures(t *testing.T) {
 		require.NoError(t, ensureCloudCheckFeatures(featureTestCmd(), featureTestServer(t, checksUnused), cloudCheckGitHub, "myorg"))
 	})
 
-	t.Run("enabled or in trial passes", func(t *testing.T) {
-		for _, features := range []string{checksActive + "," + modulesTrial, checksTrial + "," + modulesTrial} {
+	t.Run("active or trial Cloud Checks works without Cloud Modules", func(t *testing.T) {
+		for _, features := range []string{checksActive, checksTrial, checksActive + `,{"name":"CLOUD_MODULES","status":"TRIAL_EXPIRED"}`} {
 			cmd := featureTestCmd(cloudChecksRequiredFeatures...)
 			require.NoError(t, ensureCloudCheckFeatures(cmd, featureTestServer(t, features), cloudCheckGitHub, "myorg"))
 		}
@@ -102,7 +102,7 @@ func TestEnsureCloudCheckFeatures(t *testing.T) {
 		err := ensureCloudCheckFeatures(cmd, featureTestServer(t, checksExpired+`,{"name":"CLOUD_MODULES","status":"TRIAL_EXPIRED"}`), cloudCheckGitHub, "myorg")
 		require.Error(t, err)
 		require.Contains(t, err.Error(), `the free trial of organization "myorg" has ended`)
-		require.Contains(t, err.Error(), "CLOUD_CHECKS + CLOUD_MODULES are no longer enabled")
+		require.Contains(t, err.Error(), "CLOUD_CHECKS is no longer enabled")
 		require.Contains(t, err.Error(), "dagger cloud billing")
 	})
 
@@ -124,6 +124,5 @@ func TestEnsureCloudCheckFeatures(t *testing.T) {
 }
 
 func TestCloudChecksRequiredFeatures(t *testing.T) {
-	// The features Cloud enables for organizations created from the CLI.
-	require.Equal(t, []cloudFeature{"CLOUD_CHECKS", "CLOUD_MODULES"}, cloudChecksRequiredFeatures)
+	require.Equal(t, []cloudFeature{"CLOUD_CHECKS"}, commandCloudFeatures(cloudCheckOnCmd))
 }

@@ -81,12 +81,8 @@ func init() {
 	cloudCmd.AddCommand(cloudCheckCmd)
 }
 
-// cloudChecksRequiredFeatures are the org features enabling a Cloud check
-// needs: Cloud Checks itself and Cloud Modules (org-scoped source lookups are
-// gated on it). Cloud enables them for organizations created from the CLI.
-// Other commands can declare their own requirements
-// the same way via requireCloudFeatures.
-var cloudChecksRequiredFeatures = []cloudFeature{featureCloudChecks, featureCloudModules}
+// Repository checks work independently of the optional Cloud Modules catalog.
+var cloudChecksRequiredFeatures = []cloudFeature{featureCloudChecks}
 
 // runCloudCheckSet returns a RunE that turns Cloud checks on or off for the
 // selected remote's repository, on GitHub, GitLab or Entire. The optional name arg

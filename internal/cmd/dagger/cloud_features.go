@@ -13,10 +13,7 @@ import (
 // the API's FeatureName enum).
 type cloudFeature string
 
-const (
-	featureCloudChecks  cloudFeature = "CLOUD_CHECKS"
-	featureCloudModules cloudFeature = "CLOUD_MODULES"
-)
+const featureCloudChecks cloudFeature = "CLOUD_CHECKS"
 
 // cloudFeaturesAnnotation stores a command's required Cloud features in its
 // cobra annotations (comma-separated), so requirements are declared next to
@@ -95,7 +92,7 @@ func featureNames(features []cloudFeature) []string {
 }
 
 // joinFeatures renders a feature list for humans, e.g.
-// "CLOUD_CHECKS + CLOUD_MODULES".
+// "CLOUD_CHECKS + CLOUD_ENTIRE_FORGE".
 func joinFeatures(features []cloudFeature) string {
 	return strings.Join(featureNames(features), " + ")
 }
