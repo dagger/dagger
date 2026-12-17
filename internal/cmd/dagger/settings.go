@@ -17,10 +17,9 @@ import (
 )
 
 // workspaceSettingFields lists the setting fields to request, richest first.
-// Older engines lack the later additions (isString, defaultValue, isList,
-// isObject), so loading falls back through this list on "Cannot query field"
-// errors.
+// Retry without newer fields when an older engine reports "Cannot query field".
 var workspaceSettingFields = []string{
+	"key value description defaultValue isString isList isObject typeLabel: __typeLabel",
 	"key value description defaultValue isString isList isObject",
 	"key value description defaultValue isList isObject",
 	"key value description isList isObject",
@@ -232,6 +231,7 @@ func runWorkspaceSettingsSession(cmd *cobra.Command, args []string, envWrite, su
 }
 
 type workspaceSetting struct {
+	TypeLabel    string
 	Module       string
 	Key          string
 	Value        string
@@ -262,7 +262,7 @@ func workspaceSettingDisplayValue(setting workspaceSetting) string {
 
 // normalizeMainFunctionRef rewrites a short-form main function
 // reference ("image") to the DAG address the config stores
-// ("dag://provider/image"). Only object-typed settings are candidates, so a
+// ("dag://#Provider.image"). Only object-typed settings are candidates, so a
 // string setting whose value matches a function name is left alone.
 func normalizeMainFunctionRef(ctx context.Context, dag *dagger.Client, setting workspaceSetting, value string) (string, error) {
 	if !setting.IsObject || !workspacepkg.IsShortFormModuleRef(value) {
@@ -305,7 +305,25 @@ func normalizeMainFunctionRef(ctx context.Context, dag *dagger.Client, setting w
 		return "", err
 	}
 	if containsFieldName(functions.CurrentWorkspace.Module.Functions, value) {
-		return "dag://" + main + "/" + value, nil
+		// Only the engine knows the installed type and field names.
+		path := main + "/" + value
+		candidates := core.NewQuery(dag).CurrentWorkspace().
+			Artifacts(core.WorkspaceArtifactsOpts{Include: []string{path}}).
+			FilterPathPattern(path)
+		// A local file can have the same name as a Container function.
+		// Older engines report only whether the argument is an object.
+		if setting.TypeLabel != "" {
+			candidates = candidates.FilterTypes([]string{setting.TypeLabel})
+		}
+		items, err := candidates.Items(ctx)
+		if err != nil {
+			return "", err
+		}
+		// A function can require arguments or describe a collection. Its
+		// name alone does not make the input a reference to one artifact.
+		if len(items) == 1 {
+			return items[0].URI(ctx)
+		}
 	}
 	return value, nil
 }

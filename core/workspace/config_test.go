@@ -1551,3 +1551,26 @@ func TestParseListValue(t *testing.T) {
 		})
 	}
 }
+
+func TestFindSettingSource(t *testing.T) {
+	data := []byte(`[MODULES.consumer.SETTINGS]
+input = "base"
+[env.dev.modules.consumer.settings]
+input = "dev"
+`)
+	user := &UserWorkspaceOverlay{Modules: map[string]EnvModuleOverlay{
+		"consumer": {Settings: map[string]any{"input": "personal"}},
+	}}
+	const base = "modules.consumer.settings.input"
+	const dev = "env.dev." + base
+	find := func(env string, overlay *UserWorkspaceOverlay) SettingSource {
+		return FindSettingSource(data, overlay, env, "consumer", "input")
+	}
+	require.Equal(t, SettingSource{Path: base, Line: 2, Value: "base"}, find("", nil))
+	require.Equal(t, SettingSource{Path: base, User: true, Value: "personal"}, find("", user))
+	require.Equal(t, SettingSource{Path: dev, Line: 4, Value: "dev"}, find("dev", user))
+	user.Env = map[string]EnvOverlay{"dev": {Modules: map[string]EnvModuleOverlay{
+		"consumer": {Settings: map[string]any{"input": "dev"}},
+	}}}
+	require.Equal(t, SettingSource{Path: dev, User: true, Value: "dev"}, find("dev", user))
+}

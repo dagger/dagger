@@ -61,6 +61,7 @@ func (*WorkspaceModule) DecodePersistedObject(ctx context.Context, dec *dagql.Pe
 
 // WorkspaceModuleSetting describes one constructor-backed module setting.
 type WorkspaceModuleSetting struct {
+	TypeLabel    string `field:"true" name:"__typeLabel" doc:"(Internal-only) The constructor argument type used to check CLI setting references."`
 	Key          string `field:"true" doc:"The setting key."`
 	Value        string `field:"true" doc:"The value stored in workspace config after applying the selected workspace environment, or empty when unset."`
 	Description  string `field:"true" doc:"The constructor argument description."`

@@ -1,0 +1,13 @@
+kind: Deprecated
+body: |
+  Existing DAG links in object settings still work. Dagger warns on stderr
+  and suggests a replacement when it can verify one. For example,
+  `dag://provider/marker` can become `dag://#Provider.marker`. Update shared
+  settings after all readers use beta.33 or later.
+
+  Use `dagger list -a -f link` to find links. Keep filters such as
+  `dag+container://` to include future matches.
+time: 2026-12-16T22:16:00Z
+custom:
+  Author: shykes
+  PR: 15552

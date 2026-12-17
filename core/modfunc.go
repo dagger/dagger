@@ -22,6 +22,7 @@ import (
 	"golang.org/x/sync/errgroup"
 
 	"github.com/dagger/dagger/analytics"
+	"github.com/dagger/dagger/core/internal/legacyref"
 	"github.com/dagger/dagger/core/workspace"
 	"github.com/dagger/dagger/dagql"
 	"github.com/dagger/dagger/dagql/call"
@@ -426,7 +427,7 @@ func (udp *UserDefaultPrimitive) DagqlInput() (dagql.Input, error) {
 
 func (fn *ModuleFunction) newUserDefault(arg *FunctionArg, userInput string) *UserDefault {
 	return &UserDefault{
-		UserDefaultPrimitive{
+		UserDefaultPrimitive: UserDefaultPrimitive{
 			Function:  fn,
 			Arg:       arg,
 			UserInput: userInput,
@@ -434,8 +435,16 @@ func (fn *ModuleFunction) newUserDefault(arg *FunctionArg, userInput string) *Us
 	}
 }
 
+// Both calls and workspace doctor must identify the key as it was written.
+func (fn *ModuleFunction) settingDefault(arg *FunctionArg, key string, value any) *UserDefault {
+	ud := fn.newUserDefault(arg, configValueToString(value))
+	ud.settingKey = key
+	return ud
+}
+
 type UserDefault struct {
 	UserDefaultPrimitive
+	settingKey string
 }
 
 func (ud *UserDefault) DisplayInput() string {
@@ -517,13 +526,20 @@ func (ud *UserDefault) Value(ctx context.Context) (any, error) {
 		return nil, fmt.Errorf("get main client schema: %w", err)
 	}
 
+	var messages legacyref.Messages
+	var ws *Workspace
 	resolveOne := func(userInput, typename string) (any, error) {
 		addr, err := resolveUserAddress(mainCtx, srv, userInput)
 		if err != nil {
 			return nil, ud.errorf(err, "resolve address")
 		}
+		lookupCtx := mainCtx
+		var ref *legacyref.Reference
+		if ud.settingKey != "" {
+			lookupCtx, ref = legacyref.ForSetting(mainCtx, userInput)
+		}
 		var result dagql.AnyObjectResult
-		if err := srv.Select(mainCtx, addr, &result,
+		if err := srv.Select(lookupCtx, addr, &result,
 			dagql.Selector{
 				// The field of the address object that yields a core type
 				// (Secret gives secret, GitRef gives gitRef): core names are
@@ -533,6 +549,11 @@ func (ud *UserDefault) Value(ctx context.Context) (any, error) {
 			},
 		); err != nil {
 			return nil, ud.errorf(err, "resolve object (%q)", typename)
+		}
+
+		if bound := addr.Self().BoundWorkspace; ref != nil && bound.Self() != nil {
+			ws = bound.Self()
+			messages.Add(mainCtx, bound, ws.Address, typename, ref)
 		}
 
 		id, err := result.Select(mainCtx, srv, dagql.Selector{
@@ -563,12 +584,46 @@ func (ud *UserDefault) Value(ctx context.Context) (any, error) {
 			}
 			ids = append(ids, id)
 		}
+		ud.warnSetting(mainCtx, ws, messages)
 		return ids, nil
 	}
 
 	// "Secret" -> "secret", "GitRef" -> "gitRef", etc
 	typename := ud.Arg.TypeDef.Self().ToType().Name()
-	return resolveOne(ud.UserInput, typename)
+	id, err := resolveOne(ud.UserInput, typename)
+	if err == nil {
+		ud.warnSetting(mainCtx, ws, messages)
+	}
+	return id, err
+}
+
+func (ud *UserDefault) warnSetting(ctx context.Context, ws *Workspace, messages legacyref.Messages) {
+	if len(messages) == 0 {
+		return
+	}
+	// The workspace owner supplies the config. The caller gets the warning.
+	var data []byte
+	env := ws.SelectedEnv()
+	if owner, err := WorkspaceClientContext(ctx, ws); err == nil {
+		env, _ = ws.ConfigEnvironment(owner)
+		if ws.ConfigFile != "" {
+			data, _ = ws.ReadConfigFile(owner, ws.ConfigFile)
+		}
+	}
+	source := workspace.FindSettingSource(data, ws.UserConfigOverlay(), env, ud.Function.mod.Self().Name(), ud.settingKey)
+	location := settingLocation(ws.ConfigFile, source, ud.UserInput)
+	messages.Warn(ctx, ws.Address, ws.ConfigFile, source, location)
+}
+
+func settingLocation(filename string, source workspace.SettingSource, value string) string {
+	if source.User {
+		return "user config: " + source.Path
+	}
+	// An include or an edit may have supplied a different value.
+	if source.Line > 0 && configValueToString(source.Value) == value {
+		return fmt.Sprintf("%s:%d", filename, source.Line)
+	}
+	return source.Path
 }
 
 func (ud *UserDefault) DagqlID(ctx context.Context) (dagql.Input, error) {
@@ -622,10 +677,10 @@ func (fn *ModuleFunction) UserDefault(ctx context.Context, argName string) (*Use
 
 	// PATH A: Workspace config (constructor only, no EnvFile)
 	if fn.mod.Self().WorkspaceConfig != nil && isConstructor {
-		val, ok := lookupConfigCaseInsensitive(fn.mod.Self().WorkspaceConfig, arg.Self().OriginalName, arg.Self().Name)
+		key, val, ok := lookupConfigCaseInsensitive(fn.mod.Self().WorkspaceConfig, arg.Self().OriginalName, arg.Self().Name)
 		// env:// settings are the caller's, so DynamicInputsForCall sets them.
 		if _, isEnv := envSettingName(arg.Self(), val); ok && !isEnv {
-			return fn.newUserDefault(arg.Self(), configValueToString(val)), true, nil
+			return fn.settingDefault(arg.Self(), key, val), true, nil
 		}
 		// Not in workspace config — only fall through to .env if enabled
 		if !fn.mod.Self().DefaultsFromDotEnv {
@@ -886,7 +941,7 @@ func (fn *ModuleFunction) envSetting(arg *FunctionArg) (string, bool) {
 	if fn.metadata.Name != "" || fn.mod.Self().WorkspaceConfig == nil {
 		return "", false
 	}
-	val, _ := lookupConfigCaseInsensitive(fn.mod.Self().WorkspaceConfig, arg.OriginalName, arg.Name)
+	_, val, _ := lookupConfigCaseInsensitive(fn.mod.Self().WorkspaceConfig, arg.OriginalName, arg.Name)
 	return envSettingName(arg, val)
 }
 
@@ -1892,15 +1947,15 @@ func jsonListElements(userInput string) ([]any, bool) {
 
 // lookupConfigCaseInsensitive performs a case-insensitive lookup in a workspace
 // config map, trying each of the provided names in order.
-func lookupConfigCaseInsensitive(m map[string]any, names ...string) (any, bool) {
+func lookupConfigCaseInsensitive(m map[string]any, names ...string) (string, any, bool) {
 	for _, name := range names {
 		for k, v := range m {
 			if strings.EqualFold(k, name) {
-				return v, true
+				return k, v, true
 			}
 		}
 	}
-	return nil, false
+	return "", nil, false
 }
 
 // envSettingName returns NAME when val, the setting of arg, is env://NAME and
