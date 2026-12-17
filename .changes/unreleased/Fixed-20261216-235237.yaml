@@ -1,0 +1,7 @@
+kind: Fixed
+body: |
+  Loading child spans from large Dagger Cloud traces in `dagger trace` no longer fails with an oversized request (HTTP 414).
+time: 2026-12-16T23:52:37.424150304Z
+custom:
+    Author: kpenfound
+    PR: ""
