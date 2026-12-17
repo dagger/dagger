@@ -8759,10 +8759,14 @@ func (c *Cache) wait(
 	// What the resolver read of the commit is the call's, even when it ends
 	// in no result: the function that made the call may have caught the error.
 	defer func() { cr.resolver |= oc.resolverMarks.load() }()
-	// The caller reads the mark whatever the call's outcome: a call that
-	// declined reuse and then failed, as a prompt that was cancelled does,
-	// still stands alone, and so does what stands for it (CallScopes).
-	defer func() { req.ReuseDeclined = oc.persistDecline.isReuseDeclined() }()
+	// The caller of the call reads its mark whatever the call's outcome: a call
+	// that declined reuse and then failed, as a prompt that was cancelled does,
+	// still stands alone, and so does what stands for it (CallScopes). A caller
+	// that joined the call never ran it: it reads the mark of the call it makes
+	// itself once released (getOrInitCallTakingOver).
+	if !joined {
+		defer func() { req.ReuseDeclined = oc.persistDecline.isReuseDeclined() }()
+	}
 	var (
 		completionErr error
 		canceledErr   error
