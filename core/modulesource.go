@@ -263,6 +263,11 @@ type ModuleSource struct {
 	// Clients are the clients generated for the module.
 	ConfigClients []*modules.ModuleConfigClient `field:"true" name:"configClients" doc:"The clients generated for the module."`
 
+	// ModuleDefaultsJSON and ModuleDefaultsSignature are the signed module
+	// defaults that a client generated from this source is served with.
+	ModuleDefaultsJSON      string
+	ModuleDefaultsSignature string
+
 	// SourceRootSubpath is the relative path from the context dir to the dir containing the module config.
 	SourceRootSubpath string `field:"true" name:"sourceRootSubpath" doc:"The path, relative to the context directory, that contains the module config."`
 	// SourceSubpath is the relative path from the context dir to the dir containing the module's source code
@@ -369,6 +374,16 @@ func (src ModuleSource) Clone() *ModuleSource {
 	}
 
 	return &src
+}
+
+// EditedClone is Clone for a mutator that may change what code the source
+// runs, so the copy no longer counts as read from its client's filesystem.
+func (src ModuleSource) EditedClone() *ModuleSource {
+	clone := src.Clone()
+	if clone.Local != nil {
+		clone.Local.ClientID = ""
+	}
+	return clone
 }
 
 func (src *ModuleSource) Evaluate(context.Context) error {
@@ -591,6 +606,8 @@ type persistedModuleSourcePayload struct {
 	ToolchainResultIDs                  []uint64                              `json:"toolchainResultIDs,omitempty"`
 	UserDefaults                        *EnvFile                              `json:"userDefaults,omitempty"`
 	ConfigClients                       []*modules.ModuleConfigClient         `json:"configClients,omitempty"`
+	ModuleDefaultsJSON                  string                                `json:"moduleDefaultsJson,omitempty"`
+	ModuleDefaultsSignature             string                                `json:"moduleDefaultsSignature,omitempty"`
 	SourceRootSubpath                   string                                `json:"sourceRootSubpath,omitempty"`
 	SourceSubpath                       string                                `json:"sourceSubpath,omitempty"`
 	OriginalRefString                   string                                `json:"originalRefString,omitempty"`
@@ -958,6 +975,8 @@ func (src *ModuleSource) persistedPayload(ref func(res dagql.AnyResult, label st
 		ConfigToolchains:                    slices.Clone(src.ConfigToolchains),
 		UserDefaults:                        src.UserDefaults,
 		ConfigClients:                       slices.Clone(src.ConfigClients),
+		ModuleDefaultsJSON:                  src.ModuleDefaultsJSON,
+		ModuleDefaultsSignature:             src.ModuleDefaultsSignature,
 		SourceRootSubpath:                   src.SourceRootSubpath,
 		SourceSubpath:                       src.SourceSubpath,
 		OriginalRefString:                   src.OriginalRefString,
@@ -1216,6 +1235,8 @@ func (*ModuleSource) DecodePersistedObject(ctx context.Context, dec *dagql.Persi
 		Toolchains:                          toolchains,
 		UserDefaults:                        persisted.UserDefaults,
 		ConfigClients:                       slices.Clone(persisted.ConfigClients),
+		ModuleDefaultsJSON:                  persisted.ModuleDefaultsJSON,
+		ModuleDefaultsSignature:             persisted.ModuleDefaultsSignature,
 		SourceRootSubpath:                   persisted.SourceRootSubpath,
 		SourceSubpath:                       persisted.SourceSubpath,
 		OriginalRefString:                   persisted.OriginalRefString,
@@ -2465,6 +2486,12 @@ func (src *ModuleSource) LoadContextGit(
 type LocalModuleSource struct {
 	Foreign              bool `json:"foreign,omitempty"`
 	ContextDirectoryPath string
+
+	// ClientID is the client whose filesystem the source was read from, when
+	// nothing else, such as a workspace's edits, changed what was read.
+	// ContextDirectoryPath is a path in that client's filesystem, which is
+	// not necessarily the host's.
+	ClientID string `json:"clientID,omitempty"`
 
 	// GitClients is what reading the git clients declared for the source
 	// found when it was loaded (see LoadDeclaredGitClients), and is nil when

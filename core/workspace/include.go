@@ -164,6 +164,7 @@ func mergeIncludedModules(merged, current *Config, currentKeys map[string]bool) 
 		if currentKeys[prefix+".check.skip"] {
 			entry.Check = ModuleSkip{Skip: append([]string(nil), overlay.Check.Skip...)}
 		}
+		entry.SchemaOverlay = mergeSchemaOverlay(entry.SchemaOverlay, overlay.SchemaOverlay)
 		merged.Modules[name] = entry
 	}
 }
