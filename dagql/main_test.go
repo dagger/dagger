@@ -15,13 +15,21 @@ import (
 	"github.com/opencontainers/go-digest"
 )
 
+// uncheckedCaches holds the caches that TestMain leaves out of its check of
+// the classes of collections, which walks the whole e-graph at a sample of a
+// cache's collections. A test that times a cache's calls adds the cache to it,
+// because the walks' time would be in the calls', and checks the cache itself
+// once the calls have run.
+var uncheckedCaches sync.Map
+
 // TestMain has every merge of the package's tests decided by both the
 // narrowed cycle search and the whole one it replaced, and fails the run if
 // any merge's two decisions differ. It also checks every blob-backed cache's
 // kept measure of its pool against a walk as the cache closes
 // (VerifyPoolMeasure), and every cache's kept uses of its classes against a
 // walk (verifyEqClassUses), every collection's classes as it finishes, which
-// must hold no class it ended (verifyEqClassSlotsLocked), and every save into
+// must hold no class it ended (verifyEqClassSlotsLocked, but not of the caches
+// in uncheckedCaches), and every save into
 // a database that held
 // something against a full save at its hold (checkPersistFullSave), and every
 // frame a merge installed against the recipe the merge landed it by
@@ -68,13 +76,18 @@ func TestMain(m *testing.M) {
 	if flag.Lookup("test.bench").Value.String() == "" {
 		var collections atomic.Uint64
 		testCollected = func(c *Cache) {
+			if _, unchecked := uncheckedCaches.Load(c); unchecked {
+				return
+			}
 			// One collection in 8 is checked, and past 8,192 slots, terms
 			// and entries one in so many more, so that the checks cost
 			// about as much per collection however large the e-graph
-			// grows: a test that times a cache's calls as its e-graph grows
-			// times them too. The package's tests make some 480,000
-			// collections, so a gap that every test's collections leave is
-			// still checked thousands of times.
+			// grows. That keeps a test that times a cache's calls as its
+			// e-graph grows from timing a check that grows with it, but not
+			// from timing the check at all, so a test that compares two such
+			// times leaves its cache out (uncheckedCaches). The package's
+			// tests make some 480,000 collections, so a gap that every
+			// test's collections leave is still checked thousands of times.
 			every := uint64(8)
 			if size := len(c.egraphParents) + len(c.egraphTerms) + len(c.resultsByID); size > 8192 && uint64(size/32) > every {
 				every = uint64(size / 32)
