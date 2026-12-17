@@ -118,7 +118,7 @@ func TestMayCallEngineFlags(t *testing.T) {
 	flags := pflag.NewFlagSet("engine", pflag.ContinueOnError)
 	installMayCallEngineFlags(flags)
 
-	expected := []string{"cloud", "engine", "git-auth-provider", "interactive", "interactive-command", "mac-provider", "profile", "profile-ebpf", "registry-auth-provider", "shell-command-on-error", "shell-on-error", "stop-timeout"}
+	expected := []string{"cloud", "engine", "interactive", "interactive-command", "profile", "profile-ebpf", "shell-command-on-error", "shell-on-error", "stop-timeout"}
 	var count int
 	flags.VisitAll(func(*pflag.Flag) { count++ })
 	require.Equal(t, len(expected), count)

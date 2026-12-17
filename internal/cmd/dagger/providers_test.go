@@ -14,17 +14,22 @@ func TestDefaultProviderFlags(t *testing.T) {
 	root := testRootCommand()
 	check, _, err := root.Find([]string{"check"})
 	require.NoError(t, err)
-	version, _, err := root.Find([]string{"version"})
-	require.NoError(t, err)
+
 	for _, name := range []string{"mac-provider", "git-auth-provider", "registry-auth-provider"} {
 		arg := "--" + name + "=tcp://localhost:4242"
 		require.NoError(t, validateFlagCapabilities(root, []string{arg, "check"}))
 		require.NoError(t, validateFlagCapabilities(root, []string{"check", arg}))
 		require.NoError(t, validateFlagCapabilities(root, []string{"session", arg}))
-		require.Error(t, validateFlagCapabilities(root, []string{arg, "version"}))
-		require.Error(t, validateFlagCapabilities(root, []string{"version", arg}))
+		require.NoError(t, validateFlagCapabilities(root, []string{arg, "-c", "container"}))
+		require.Equal(t, []string{string(maySelectProviders)}, root.PersistentFlags().Lookup(name).Annotations[flagCapabilitiesAnnotation])
 		require.Contains(t, renderHelp(t, check), "--"+name)
-		require.NotContains(t, renderHelp(t, version), "--"+name)
+		for _, args := range [][]string{{"version"}, {"machine", "stop"}, {"machine", "ps"}, {"mac", "desktop"}, {"workspace", "cwd"}, {"settings"}, {"trace"}, {"list"}} {
+			cmd, _, err := root.Find(args)
+			require.NoError(t, err)
+			require.Error(t, validateFlagCapabilities(root, append([]string{arg}, args...)), args)
+			require.Error(t, validateFlagCapabilities(root, append(args, arg)), args)
+			require.NotContains(t, renderHelp(t, cmd), "--"+name)
+		}
 		require.NotContains(t, renderHelp(t, root), "--"+name)
 	}
 }

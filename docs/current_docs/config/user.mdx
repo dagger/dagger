@@ -63,7 +63,8 @@ The `DAGGER_LEAVE_OLD_ENGINE` environment variable, when set, takes precedence o
 
 ## Default providers
 
-Set a provider in the user config file to use it for each new session.
+Default providers apply to commands that run pipelines or serve the Dagger API.
+Other commands ignore these settings.
 Set only the keys you need.
 
 ```toml

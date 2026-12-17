@@ -15,11 +15,15 @@ import (
 )
 
 var providerFlags client.DefaultProviders
+var useProviderSettings bool
 
-func installProviderFlags(flags *pflag.FlagSet) {
+func installProviderFlags(parent *pflag.FlagSet) {
+	flags := pflag.NewFlagSet(string(maySelectProviders), pflag.ContinueOnError)
 	flags.StringVar(&providerFlags.Mac, "mac-provider", "", "Run Mac commands on a trusted provider at `socket` (unix:///path or unencrypted tcp://host:port)")
 	flags.StringVar(&providerFlags.GitAuth, "git-auth-provider", "", "Get Git HTTP credentials from a trusted `socket` (unix:///path or unencrypted tcp://host:port)")
 	flags.StringVar(&providerFlags.RegistryAuth, "registry-auth-provider", "", "Get registry credentials from a trusted `socket` (unix:///path or unencrypted tcp://host:port)")
+	setFlagSetCapabilities(flags, maySelectProviders)
+	parent.AddFlagSet(flags)
 }
 
 func applyProviderDefaults(params *client.Params) error {
