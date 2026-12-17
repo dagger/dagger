@@ -97,6 +97,12 @@ its own row (`ListItemReference`) gets a copy of the inline item for each new
 row, and the cache sets the copy's reference to the row before the row is
 published.
 
+A module object that is sent to an SDK reads its list fields the same way. The
+field's list is the result of the field's call on the object's result, and each
+inline item is read with `NthValue` on it, at every depth. The list is made by
+the call, not by selecting the field, because a collection's fields are not in
+the schema. A client that selects the field gets the same row.
+
 ## Lists of object results preserve child dependencies
 
 `ObjectResultArray[T]` implements `HasDependencyResults`.

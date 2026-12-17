@@ -251,17 +251,149 @@ func (t *ModuleObjectType) objectToSDKInput(ctx context.Context, parent dagql.An
 			// A view's inline fields belong to its source, not the wrapper.
 			fieldCall = dagql.ChildFieldCallForRef(parentCall, source, fieldTypeDef.Name, fieldType)
 		}
-		fieldCtx := ctx
-		if fieldCall != nil {
-			fieldCtx = dagql.ContextWithCall(ctx, fieldCall)
+		var updated any
+		if list, ok := value.([]any); ok && parent != nil && source == nil && holdsModuleObjectList(modType) {
+			// The field's list is a result of the owner, as it is for a client
+			// that selects the field. Its items are read through that result,
+			// so each item at each depth is named by its list and its position.
+			updated, err = listFieldToSDKInput(ctx, fieldCall, modType, list)
+		} else {
+			fieldCtx := ctx
+			if fieldCall != nil {
+				fieldCtx = dagql.ContextWithCall(ctx, fieldCall)
+			}
+			updated, err = moduleObjectValueToSDKInput(fieldCtx, modType, value)
 		}
-		updated, err := moduleObjectValueToSDKInput(fieldCtx, modType, value)
 		if err != nil {
 			return nil, fmt.Errorf("convert field %q: %w", name, err)
 		}
 		converted[name] = updated
 	}
 	return converted, nil
+}
+
+// withoutNullable returns the type of the value of an optional type, at any
+// depth of optionals.
+func withoutNullable(modType ModType) ModType {
+	for {
+		nullable, ok := modType.(*NullableType)
+		if !ok {
+			return modType
+		}
+		modType = nullable.Inner
+	}
+}
+
+// holdsModuleObjectList reports whether modType is a list, optional or not,
+// whose items are, at any depth, objects of a module.
+func holdsModuleObjectList(modType ModType) bool {
+	list, ok := withoutNullable(modType).(*ListType)
+	return ok && holdsModuleObjects(list.Underlying)
+}
+
+// holdsModuleObjects reports whether modType is an object of a module, or a
+// list or optional of them at any depth.
+func holdsModuleObjects(modType ModType) bool {
+	switch modType := modType.(type) {
+	case *NullableType:
+		return holdsModuleObjects(modType.Inner)
+	case *ListType:
+		return holdsModuleObjects(modType.Underlying)
+	case *ModuleObjectType:
+		return true
+	default:
+		return false
+	}
+}
+
+// listFieldToSDKInput converts a list field of an attached object. fieldCall
+// is the call that selects the field on the object's result. The field's list
+// is the result of that call, as it is for a client that selects the field, and
+// the items are read through that result. raw is the field's stored value,
+// which says which items are inline objects and lists, to be read as results,
+// and which are handles or plain values, converted as they are stored.
+//
+// The list is made by the call itself, not by selecting the field, because a
+// collection's fields are not selectable and its lists still need rows.
+func listFieldToSDKInput(ctx context.Context, fieldCall *dagql.ResultCall, modType ModType, raw []any) (any, error) {
+	srv, err := CurrentDagqlServer(ctx)
+	if err != nil {
+		return nil, err
+	}
+	cache, err := dagql.EngineCache(ctx)
+	if err != nil {
+		return nil, err
+	}
+	metadata, err := engine.ClientMetadataFromContext(ctx)
+	if err != nil {
+		return nil, err
+	}
+	// Reading an item as a result makes its row in the server's cache.
+	ctx = dagql.ContextWithServer(ctx, srv)
+	list, err := cache.GetOrInitCall(ctx, metadata.SessionID, srv, &dagql.CallRequest{ResultCall: fieldCall}, func(ctx context.Context) (dagql.AnyResult, error) {
+		return modType.ConvertFromSDKResult(dagql.ContextWithCall(ctx, fieldCall), raw)
+	})
+	if err != nil {
+		return nil, fmt.Errorf("read list field: %w", err)
+	}
+	return moduleObjectListResultToSDKInput(ctx, modType, list, raw)
+}
+
+// moduleObjectListResultToSDKInput converts a list result whose stored form is
+// raw. Each inline item is read with NthValue, so it has the row named by the
+// list's row and its position, and a nested list is read the same way.
+func moduleObjectListResultToSDKInput(ctx context.Context, modType ModType, list dagql.AnyResult, raw []any) (any, error) {
+	// A present optional list is read through its wrapper to the value.
+	if inner, ok := list.DerefValue(); ok && inner != nil {
+		list = inner
+	}
+	listType, ok := withoutNullable(modType).(*ListType)
+	if !ok {
+		return nil, fmt.Errorf("expected a list type, got %T", modType)
+	}
+	items := make([]any, 0, len(raw))
+	for i, stored := range raw {
+		var (
+			converted any
+			err       error
+		)
+		switch stored.(type) {
+		case map[string]any, []any:
+			var item dagql.AnyResult
+			item, err = list.NthValue(ctx, i+1)
+			if err == nil {
+				converted, err = moduleObjectItemResultToSDKInput(ctx, listType.Underlying, item, stored)
+			}
+		default:
+			converted, err = moduleObjectValueToSDKInput(ctx, listType.Underlying, stored)
+		}
+		if err != nil {
+			return nil, fmt.Errorf("item %d: %w", i, err)
+		}
+		items = append(items, converted)
+	}
+	return items, nil
+}
+
+// moduleObjectItemResultToSDKInput converts item, the result of an inline
+// object or list in a list, whose stored form is raw.
+func moduleObjectItemResultToSDKInput(ctx context.Context, modType ModType, item dagql.AnyResult, raw any) (any, error) {
+	// A present optional item is read through its wrapper to the value.
+	if inner, ok := item.DerefValue(); ok && inner != nil {
+		item = inner
+	}
+	switch modType := withoutNullable(modType).(type) {
+	case *ListType:
+		stored, ok := raw.([]any)
+		if !ok {
+			return nil, fmt.Errorf("expected a stored list, got %T", raw)
+		}
+		return moduleObjectListResultToSDKInput(ctx, modType, item, stored)
+	case *ModuleObjectType:
+		return modType.ConvertToSDKInput(ctx, item)
+	default:
+		return nil, fmt.Errorf("unexpected inline item of type %T", modType)
+	}
 }
 
 func moduleObjectValueToSDKInput(ctx context.Context, modType ModType, value any) (any, error) {
