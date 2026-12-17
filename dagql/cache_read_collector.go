@@ -476,6 +476,12 @@ func (c *Cache) passMarksUp(ctx context.Context, caller *readMarks, req *CallReq
 			bits |= c.readMarksOf(ctx, shared)
 		}
 	}
+	if req.ReuseDeclined {
+		// What a plan made again at another commit cannot check: no call is
+		// answered with the call's result, which the resolver's result may come
+		// from.
+		bits |= readMarkUncheckable
+	}
 	meta := req.ReadMetadata
 	if meta.PinCaller || meta.AmbientHandle || meta.ClientEffect || (meta.PlanHook != nil && !readStateFrom(ctx).replaying) {
 		bits |= readMarkAmbientRevision
@@ -1432,6 +1438,14 @@ func (c *Cache) recordRead(ctx context.Context, rc *ReadCollector, req *CallRequ
 		code, reason = ReadUnrecordedAmbientRevision, "a call read the commit it runs at from outside its inputs"
 	case meta.HandleIdentity && namesRecipe(req, res):
 		code, reason = ReadUnrecordedRecipeID, "a call took or returned an ID that names a recipe, and not a handle"
+	case req.ReuseDeclined:
+		// Whether or not the call is a step of the plan: a record answers a call
+		// at another commit with what the function returned, and that value can
+		// come from the result of a call that no call may be answered with. The
+		// exemptions for a call keyed to its session (a call that takes nothing
+		// of the commit, a derivation, a handle) don't hold for it. wait gave
+		// req the mark of the call.
+		code, reason = ReadUnrecordedReuseDeclined, "a call declined reuse of its result"
 	case !kept:
 	case pinOnly:
 		code, reason = ReadUnrecordedResolverNotCached, "a call that takes the commit, or runs a module function, is made by a resolver that is not cached"
@@ -2071,6 +2085,13 @@ func (c *Cache) finishReadWork(ctx context.Context, oc *ongoingCall) {
 	case rc == nil:
 	case oc.readServed != nil:
 		oc.readUnrecorded, oc.readReport, oc.readPlansEvicted = c.indexReadRecord(ctx, rc, oc.res, oc.readServed.plan, oc.readServed.answers, oc.readServed.ret)
+	case oc.persistDecline.isReuseDeclined():
+		// A record answers a call at another commit with its target, a result
+		// that no call may reuse when the function declined reuse of it. The
+		// mark is the call's, and not the target's: a result the cache already
+		// held, which the call returned, is not marked, and is the target.
+		slog.Debug("a module function's call leaves no read record: its call declined reuse", "field", rc.field)
+		oc.readUnrecorded = readUnrecorded{code: ReadUnrecordedReuseDeclined}
 	default:
 		oc.readUnrecorded, oc.readReport, oc.readPlansEvicted = c.finishReadRecord(ctx, rc, oc.res)
 	}
