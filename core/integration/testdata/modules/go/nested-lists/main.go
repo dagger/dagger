@@ -1,29 +1,81 @@
 package main
 
-import "dagger/nested/internal/dagger"
+import (
+	"context"
+	"strings"
+
+	"dagger/nested/internal/dagger"
+)
 
 type Nested struct{}
-
-// Item is one of the module's own objects.
-type Item struct {
-	Name string `json:"name"`
-}
 
 // Strs returns a list of lists of strings whose items all differ.
 func (m *Nested) Strs() [][]string {
 	return [][]string{{"a", "b"}, {"c"}}
 }
 
-// Objs returns a list of lists of the module's own objects whose items all
-// differ.
-func (m *Nested) Objs() [][]*Item {
-	return [][]*Item{{{Name: "a"}, {Name: "b"}}, {{Name: "c"}}}
+// Pair is one of the module's own objects. It holds a core file, so a list of
+// pairs holds results as well as values.
+type Pair struct {
+	Name string       `json:"name"`
+	File *dagger.File `json:"file"`
 }
 
-// Files returns a list of lists of core files whose items all differ.
-func (m *Nested) Files() [][]*dagger.File {
-	file := func(name string) *dagger.File {
-		return dag.Directory().WithNewFile(name+".txt", name).File(name + ".txt")
+func pair(name string) *Pair {
+	file := dag.Directory().WithNewFile(name+".txt", strings.ToUpper(name)).File(name + ".txt")
+	return &Pair{Name: name, File: file}
+}
+
+// Owner holds a list and a list of lists of pairs in its fields. Its pairs all
+// differ.
+type Owner struct {
+	Pairs []*Pair   `json:"pairs"`
+	Grid  [][]*Pair `json:"grid"`
+}
+
+// Owner returns an owner with a list and a list of lists of pairs.
+func (m *Nested) Owner() *Owner {
+	return &Owner{
+		Pairs: []*Pair{pair("p"), pair("q")},
+		Grid:  [][]*Pair{{pair("a"), pair("b")}, {pair("c")}},
 	}
-	return [][]*dagger.File{{file("a"), file("b")}, {file("c")}}
+}
+
+// Describe reads the owner's list of lists in the SDK, from the owner the
+// engine sends back, and writes each pair as its name and its file's contents.
+func (o *Owner) Describe(ctx context.Context) (string, error) {
+	rows := make([]string, 0, len(o.Grid))
+	for _, row := range o.Grid {
+		cells := make([]string, 0, len(row))
+		for _, p := range row {
+			contents, err := p.File.Contents(ctx)
+			if err != nil {
+				return "", err
+			}
+			cells = append(cells, p.Name+":"+contents)
+		}
+		rows = append(rows, strings.Join(cells, ","))
+	}
+	return strings.Join(rows, "|"), nil
+}
+
+// Batches is a collection whose items are read from the collection itself.
+// +collection
+type Batches struct {
+	// +keys
+	Names []string
+}
+
+// +get
+func (b *Batches) Batch(name string) *Batch { return &Batch{Name: name} }
+
+// Batch is one item of a collection.
+type Batch struct{ Name string }
+
+// Joined runs in the SDK, on the collection the engine sends back.
+func (b *Batches) Joined() string { return strings.Join(b.Names, ",") }
+
+// Colls returns a list of collections whose keys all differ.
+func (m *Nested) Colls() []*Batches {
+	return []*Batches{{Names: []string{"a", "b"}}, {Names: []string{"c"}}}
 }
