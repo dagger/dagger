@@ -156,7 +156,7 @@ func runAffectedChecks(ctx context.Context, dag *dagger.Client, ws *core.Workspa
 			// wrong but a --skip that is no address, and there is nothing to
 			// list.
 			for _, skip := range checksSkip {
-				if _, err := dagaddress.Parse(skip); err != nil {
+				if _, err := parseArtifactSelector(skip); err != nil {
 					return err
 				}
 			}
@@ -555,7 +555,7 @@ func listSide(ctx context.Context, dag *dagger.Client, side *core.Workspace, cmd
 		paths[i] = strings.Join(item.Path, "/")
 	}
 	slices.Sort(paths)
-	whole, err := commandArtifactsAt(ctx, dag, side, nil, slices.Compact(paths), false)
+	whole, err := commandArtifactsAt(ctx, dag, side, cmd, nil, slices.Compact(paths), false)
 	if err != nil {
 		return sideChecks{}, err
 	}

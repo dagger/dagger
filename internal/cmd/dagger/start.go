@@ -35,7 +35,7 @@ func init() {
 }
 
 var startCmd = &cobra.Command{
-	Use:     "start [FILTERS] [OPTIONS]",
+	Use:     "start [MATRIX | LINK]... [OPTIONS]",
 	Aliases: []string{"up"},
 	Short:   "Run your project's services for local development — databases, APIs, dev servers, etc.",
 	Args:    cobra.ArbitraryArgs,

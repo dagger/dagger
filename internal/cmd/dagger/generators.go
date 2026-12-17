@@ -40,7 +40,7 @@ func init() {
 }
 
 var generateCmd = &cobra.Command{
-	Use:   "generate [FILTERS] [OPTIONS]",
+	Use:   "generate [MATRIX | LINK]... [OPTIONS]",
 	Short: "Generate derived files for your project — code, SDKs, types, docs, etc.",
 	Args:  cobra.ArbitraryArgs,
 	RunE: func(cmd *cobra.Command, args []string) error {
