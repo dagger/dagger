@@ -67,6 +67,10 @@ type SnapshotManagerOpt struct {
 	// sweep. When it can't make that subdirectory, it keeps the trees in
 	// memory.
 	ContentHashDir string
+	// DecodeSlots is how many layers the manager applies at once, and how many
+	// listings it reads the contents of at once, whatever the imports they
+	// belong to; zero means compressutil.DecodeSlots.
+	DecodeSlots int
 }
 
 type ImportedImage struct {

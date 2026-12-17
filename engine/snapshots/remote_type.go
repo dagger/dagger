@@ -134,6 +134,11 @@ type ImportTiming struct {
 	// LayerWait is the wait for the per-layer import lock, held by another
 	// import of the same layer onto the same parent, or of the same layers.
 	LayerWait time.Duration
+	// SlotWait is the wait for one of the engine's decode slots (decodeSlots),
+	// taken by each layer for its apply and by each listing to name its
+	// contents: the time layers spend waiting because as many layers as the
+	// slots are decoding already, on every import of the engine.
+	SlotWait time.Duration
 	// Fetch is getting blobs into the content store: reading them, writing
 	// and verifying them, and committing them. A reused layer adds nothing.
 	Fetch time.Duration
@@ -162,6 +167,7 @@ type ImportTiming struct {
 // add adds o to t.
 func (t *ImportTiming) add(o ImportTiming) {
 	t.LayerWait += o.LayerWait
+	t.SlotWait += o.SlotWait
 	t.Fetch += o.Fetch
 	t.Apply += o.Apply
 	t.Ahead += o.Ahead
