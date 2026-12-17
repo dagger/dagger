@@ -243,6 +243,131 @@ func TestTraceLoaderListenDefersUntilInitialLoad(t *testing.T) {
 	require.NoError(t, loader.wait())
 }
 
+type listenSource struct {
+	tracesource.Source
+	sels       []cloud.SpanSelection
+	cancel     context.CancelFunc
+	failSecond error
+}
+
+func (s *listenSource) FetchSpans(ctx context.Context, _ string, sel cloud.SpanSelection, cb func(context.Context, *coltracepb.ExportTraceServiceRequest) error) error {
+	s.sels = append(s.sels, sel)
+	if s.cancel != nil {
+		defer s.cancel()
+	}
+	if len(s.sels) == 2 && s.failSecond != nil {
+		return s.failSecond
+	}
+	if len(sel.Listen) == 0 {
+		return errors.New("empty listen selection")
+	}
+	parent, err := trace.SpanIDFromHex(sel.Listen[0])
+	if err != nil {
+		return err
+	}
+	// Each response advances the update time and leaves a child running.
+	n := len(s.sels)
+	return cb(ctx, spanExport(&tracepb.Span{
+		SpanId:            []byte{byte(n), 0, 0, 0, 0, 0, 0, 0},
+		ParentSpanId:      parent[:],
+		StartTimeUnixNano: uint64(n),
+		Attributes:        []*commonpb.KeyValue{intAttr(telemetryattrs.UIUpdateTimeUnixNanoAttr, int64(100+n))},
+	}))
+}
+
+func listenTestSpans(n int) []dagui.SpanID {
+	ids := make([]dagui.SpanID, n)
+	for i := range ids {
+		ids[i] = liveTestSpan(uint16(i + 1))
+	}
+	return ids
+}
+
+func TestTraceLoaderListenAllBatches(t *testing.T) {
+	loader, db, _ := testTraceLoader(t)
+	source := &listenSource{}
+	loader.client = source
+	loader.initialLoaded, loader.partial = true, true
+	before := time.Unix(0, 100)
+	loader.spanUpdateTime = &before
+
+	ids := listenTestSpans(2*archive.MaxListenSpans + 1)
+	var want []string
+	for _, id := range ids {
+		want = append(want, id.String())
+	}
+	loader.listenAll(append(ids, ids[0], ids[archive.MaxListenSpans], dagui.SpanID{}))
+	require.NoError(t, loader.wait())
+
+	require.Len(t, source.sels, 3)
+	var got []string
+	for i, sel := range source.sels {
+		require.NotEmpty(t, sel.Listen)
+		require.LessOrEqual(t, len(sel.Listen), archive.MaxListenSpans)
+		require.True(t, sel.NoRoot && sel.Incremental && sel.DagUIView)
+		require.Equal(t, &before, sel.Before)
+		got = append(got, sel.Listen...)
+
+		child := db.Spans.Map[dagui.SpanID{SpanID: [8]byte{byte(i + 1)}}]
+		require.NotNil(t, child)
+		require.True(t, child.Received)
+		require.Equal(t, time.Unix(0, 3), child.EndTime, "all children seal at the last response's timestamp")
+	}
+	require.ElementsMatch(t, want, got)
+}
+
+func TestTraceLoaderListenAllSmall(t *testing.T) {
+	loader, _, _ := testTraceLoader(t)
+	source := &listenSource{}
+	loader.client = source
+	loader.importedOnly = true
+	a, b, other := liveTestSpan(1), liveTestSpan(2), liveTestSpan(3)
+	loader.imported[a], loader.imported[b] = true, true
+	ids := []dagui.SpanID{a, other, b, a}
+	loader.listenAll(ids)
+	require.NoError(t, loader.wait())
+	require.Empty(t, source.sels)
+
+	loader.abandonInitial()
+	require.NoError(t, loader.wait())
+	require.Len(t, source.sels, 1)
+	require.ElementsMatch(t, []string{a.String(), b.String()}, source.sels[0].Listen)
+
+	loader.listenAll(ids)
+	require.NoError(t, loader.wait())
+	require.Len(t, source.sels, 1, "nothing eligible remains")
+}
+
+func TestTraceLoaderListenAllCancelledBetweenRequests(t *testing.T) {
+	loader, db, _ := testTraceLoader(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	source := &listenSource{cancel: cancel}
+	loader.ctx, loader.client = ctx, source
+	loader.initialLoaded, loader.partial = true, true
+	loader.listenAll(listenTestSpans(archive.MaxListenSpans + 1))
+	require.NoError(t, loader.wait())
+	require.Len(t, source.sels, 1)
+	require.LessOrEqual(t, len(source.sels[0].Listen), archive.MaxListenSpans)
+	child := db.Spans.Map[dagui.SpanID{SpanID: [8]byte{1}}]
+	require.NotNil(t, child)
+	require.Equal(t, time.Unix(0, 1), child.EndTime)
+}
+
+func TestTraceLoaderListenAllFailure(t *testing.T) {
+	warnings := captureRestoreWarnings(t)
+	loader, db, _ := testTraceLoader(t)
+	source := &listenSource{failSecond: errors.New("children unavailable")}
+	loader.client = source
+	loader.initialLoaded, loader.partial = true, true
+	loader.listenAll(listenTestSpans(archive.MaxListenSpans + 1))
+	require.ErrorIs(t, loader.wait(), source.failSecond)
+	require.Contains(t, warnings.String(), "error backfilling span children")
+	child := db.Spans.Map[dagui.SpanID{SpanID: [8]byte{1}}]
+	require.NotNil(t, child)
+	require.Equal(t, time.Unix(0, 1), child.EndTime)
+}
+
 func TestRekeyLogRecords(t *testing.T) {
 	id := dagui.SpanID{}
 	id.SpanID[7] = 4
