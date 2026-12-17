@@ -13,6 +13,7 @@ import (
 	"dagger.io/dagger/core"
 
 	"dagger.io/dagger"
+	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/huh"
 	"github.com/dagger/dagger/dagql/idtui"
 	"github.com/stretchr/testify/require"
@@ -198,4 +199,46 @@ func TestChangesetPreviewDispositionsUnchanged(t *testing.T) {
 			}
 		})
 	}
+}
+
+type changesetDiffTestFrontend struct {
+	*idtui.FrontendMock
+	printed strings.Builder
+}
+
+func (f *changesetDiffTestFrontend) PrintAbove(text string) { f.printed.WriteString(text) }
+
+func TestChangesetPromptShowsDiffThenApplies(t *testing.T) {
+	const patch = "--- a/result.txt\n+++ b/result.txt\n@@ -1 +1,2 @@\n-old\n+new\x1b[1A\rhidden\n+more\r\n"
+	previousFrontend := Frontend
+	t.Cleanup(func() { Frontend = previousFrontend })
+	answers := []tea.KeyMsg{{Type: tea.KeyRight}, {Type: tea.KeyRunes, Runes: []rune("y")}}
+	frontend := &changesetDiffTestFrontend{FrontendMock: &idtui.FrontendMock{
+		HandleFormFunc: func(_ context.Context, form *huh.Form) error {
+			field := form.GetFocusedField()
+			field.Focus()
+			field.Update(answers[0])
+			answers = answers[1:]
+			return nil
+		},
+	}}
+	Frontend = frontend
+	patchJSON, err := json.Marshal(patch)
+	require.NoError(t, err)
+	dag, _ := newChangesetApplyTestClient(t,
+		changesetApplyTestReply{body: changesetApplyTestIDResponse},
+		changesetApplyTestReply{body: changesetApplyTestDiffResponse},
+		changesetApplyTestReply{body: `{"data":{"node":{"asPatch":{"contents":` + string(patchJSON) + `}}}}`},
+	)
+	applies := 0
+	applied, err := handleChangesetResponseWithApply(t.Context(), dag, changesetApplyTestID, changesetDispositionPrompt, nil,
+		func(context.Context, *core.Changeset) error {
+			applies++
+			return nil
+		})
+	require.NoError(t, err)
+	require.True(t, applied)
+	require.Equal(t, 1, applies)
+	require.Equal(t, "--- a/result.txt\n+++ b/result.txt\n@@ -1 +1,2 @@\n-old\n+new\uFFFD[1A\uFFFDhidden\n+more\n", frontend.printed.String())
+	require.Len(t, frontend.HandleFormCalls(), 2, "the prompt returns after the diff")
 }
