@@ -852,3 +852,52 @@ func TestModuleObjectDecodeDeclaresDecodingModule(t *testing.T) {
 	require.Nil(t, (&ModuleObject{TypeDef: objDef}).DecodedDependencyResults())
 	require.Nil(t, (*ModuleObject)(nil).DecodedDependencyResults())
 }
+
+// An inline item of an object that declined reuse when it was published holds a stored
+// handle, and a getter of the item returns that handle, a result the cache
+// already holds. A second session publishes the same recipe with a handle of
+// its own: its getter must return that one, and not the first session's.
+func TestModuleObjectInlineItemStoredHandleOfDeclinedBatch(t *testing.T) {
+	t.Parallel()
+	f := newModuleOwnershipTest(t)
+	installCtx := f.session("install")
+	mod := f.module(installCtx, "item", moduleOwnershipModuleOpts{})
+	itemDef := mod.Self().ObjectDefs[0].Self().AsObject.Value.Self()
+	peerRef := newTypeDefDetachedResult(t, f.dag, "peer-ref", NewObjectTypeDef("item", "", nil))
+	peerType := newTypeDefDetachedResult(t, f.dag, "peer-ref-type", (&TypeDef{}).WithObjectTypeDef(peerRef))
+	itemDef.Fields = append(itemDef.Fields, newTypeDefDetachedResult(t, f.dag, "peer-field", NewFieldTypeDef("peer", peerType, "", nil)))
+	f.install(installCtx, f.dag, mod)
+	itemList := newTypeDefDetachedResult(t, f.dag, "list", &ListTypeDef{ElementTypeDef: mod.Self().ObjectDefs[0]})
+	itemsType := newTypeDefDetachedResult(t, f.dag, "items", (&TypeDef{}).WithListOf(itemList))
+	batchDef := NewObjectTypeDef("Batch", "", nil)
+	batchDef.Fields = append(batchDef.Fields, newTypeDefDetachedResult(t, f.dag, "field", NewFieldTypeDef("items", itemsType, "", nil)))
+	shape := &ModuleObject{Module: mod, TypeDef: batchDef}
+	require.NoError(t, shape.Install(installCtx, f.dag))
+	frame := moduleObjectTestSyntheticCall("batch", shape)
+
+	for _, session := range []string{"first", "second"} {
+		ctx := f.session(session)
+		peer := &ModuleObject{Module: mod, TypeDef: itemDef, Fields: map[string]any{"message": session}}
+		peerResult, err := dagql.NewObjectResultForCall(peer, f.dag, moduleObjectTestSyntheticCall(session, peer))
+		require.NoError(t, err)
+		held, err := f.cache.AttachResult(ctx, session, f.dag, peerResult)
+		require.NoError(t, err)
+		heldID, err := held.ID()
+		require.NoError(t, err)
+		encoded, err := heldID.Encode()
+		require.NoError(t, err)
+		fields := map[string]any{"items": []any{map[string]any{"message": session, "peer": encoded}}}
+		batch, err := f.cache.GetOrInitCall(ctx, session, f.dag, &dagql.CallRequest{ResultCall: frame}, func(ctx context.Context) (dagql.AnyResult, error) {
+			dagql.DeclineReuse(ctx)
+			return dagql.NewObjectResultForCall(&ModuleObject{Module: mod, TypeDef: batchDef, Fields: fields}, f.dag, frame)
+		})
+		require.NoError(t, err)
+
+		var item, selected dagql.ObjectResult[*ModuleObject]
+		require.NoError(t, f.dag.Select(ctx, batch.(dagql.AnyObjectResult), &item, dagql.Selector{Field: "items", Nth: 1}))
+		require.Equal(t, session, item.Self().Fields["message"])
+		require.NoError(t, f.dag.Select(ctx, item, &selected, dagql.Selector{Field: "peer"}))
+		require.Equal(t, resultID(t, held), resultID(t, selected), "the %s session's getter returned a handle of another session", session)
+		require.Equal(t, session, selected.Self().Fields["message"])
+	}
+}
