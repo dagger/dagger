@@ -18,6 +18,7 @@ import (
 	"github.com/dagger/dagger/dagql"
 	"github.com/dagger/dagger/dagql/call"
 	"github.com/dagger/dagger/engine"
+	"github.com/dagger/dagger/engine/session/sockets"
 	"github.com/dagger/dagger/engine/slog"
 	bkcache "github.com/dagger/dagger/engine/snapshots"
 	"github.com/dagger/dagger/engine/sources/netconfhttp"
@@ -54,6 +55,11 @@ type gitSchema struct {
 
 func (s *gitSchema) Install(srv *dagql.Server) {
 	srv.InstallObject(dagql.NewClass[*core.GitHTTPAuthProvider](srv).View(serviceEndpointsView))
+	dagql.Fields[*core.GitHTTPAuthProvider]{
+		dagql.Func("socket", func(ctx context.Context, p *core.GitHTTPAuthProvider, _ struct{}) (dagql.ObjectResult[*core.Socket], error) {
+			return dedicatedProviderSocket(ctx, p.Socket, sockets.GitAuth)
+		}).View(serviceEndpointsView).WithInput(dagql.PerCallInput).Doc("The dedicated socket of this host provider. Custom providers cannot expose their underlying socket."),
+	}.Install(srv)
 	dagql.Fields[*core.Query]{
 		dagql.Func("gitHttpAuthProvider", gitHTTPAuthProvider).
 			View(serviceEndpointsView).

@@ -6397,6 +6397,14 @@ class ContainerRegistryAuthProvider(Type):
         _ctx = self._select("id", _args)
         return await _ctx.execute(str)
 
+    def socket(self) -> "Socket":
+        """The dedicated socket of this host provider. Custom providers cannot
+        expose their underlying socket.
+        """
+        _args: list[Arg] = []
+        _ctx = self._select("socket", _args)
+        return Socket(_ctx)
+
 
 @typecheck
 class CurrentModule(Type):
@@ -11106,6 +11114,14 @@ class GitHTTPAuthProvider(Type):
         _ctx = self._select("id", _args)
         return await _ctx.execute(str)
 
+    def socket(self) -> "Socket":
+        """The dedicated socket of this host provider. Custom providers cannot
+        expose their underlying socket.
+        """
+        _args: list[Arg] = []
+        _ctx = self._select("socket", _args)
+        return Socket(_ctx)
+
 
 @typecheck
 class GitPushResult(Type):
@@ -12472,6 +12488,15 @@ class Host(Type):
         _args: list[Arg] = []
         _ctx = self._select("id", _args)
         return await _ctx.execute(str)
+
+    def providers(self) -> "Service":
+        """The current client's git-auth and registry-auth sockets. Only give
+        these endpoints to trusted code. Each endpoint can read credentials
+        from its host provider.
+        """
+        _args: list[Arg] = []
+        _ctx = self._select("providers", _args)
+        return Service(_ctx)
 
     def service(
         self,

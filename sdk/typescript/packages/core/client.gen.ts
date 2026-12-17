@@ -9434,6 +9434,17 @@ export class ContainerRegistryAuthProvider extends BaseClient {
     
     return response
   }
+
+  /**
+   * The dedicated socket of this host provider. Custom providers cannot expose their underlying socket.
+   */
+  socket = (): Socket => {
+
+    const ctx = this._ctx.select(
+      "socket",
+    )
+    return new Socket(ctx)
+  }
 }
 
 /**
@@ -13957,6 +13968,17 @@ export class GitHTTPAuthProvider extends BaseClient {
     
     return response
   }
+
+  /**
+   * The dedicated socket of this host provider. Custom providers cannot expose their underlying socket.
+   */
+  socket = (): Socket => {
+
+    const ctx = this._ctx.select(
+      "socket",
+    )
+    return new Socket(ctx)
+  }
 }
 
 
@@ -15093,6 +15115,17 @@ export class Host extends BaseClient {
 
     
     return response
+  }
+
+  /**
+   * The current client's git-auth and registry-auth sockets. Only give these endpoints to trusted code. Each endpoint can read credentials from its host provider.
+   */
+  providers = (): Service => {
+
+    const ctx = this._ctx.select(
+      "providers",
+    )
+    return new Service(ctx)
   }
 
   /**

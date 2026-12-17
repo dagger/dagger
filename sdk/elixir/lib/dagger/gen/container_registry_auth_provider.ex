@@ -25,6 +25,20 @@ defmodule Dagger.ContainerRegistryAuthProvider do
 
     Client.execute(container_registry_auth_provider.client, query_builder)
   end
+
+  @doc """
+  The dedicated socket of this host provider. Custom providers cannot expose their underlying socket.
+  """
+  @spec socket(t()) :: Dagger.Socket.t()
+  def socket(%__MODULE__{} = container_registry_auth_provider) do
+    query_builder =
+      container_registry_auth_provider.query_builder |> QB.select("socket")
+
+    %Dagger.Socket{
+      query_builder: query_builder,
+      client: container_registry_auth_provider.client
+    }
+  end
 end
 
 defimpl Jason.Encoder, for: Dagger.ContainerRegistryAuthProvider do

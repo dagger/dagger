@@ -817,22 +817,23 @@ func (c *Client) sessionAttachables(ctx context.Context) ([]SessionAttachable, e
 		return c.hostPolicy.attachables(ctx)
 	}
 
+	gitProvider := git.NewGitAttachable(ctx, git.GitAttachableOpts{
+		PromptHandler:        c.Params.PromptHandler,
+		SSHAskpassExecutable: c.Params.SSHAskpassExecutable,
+	})
+	registryProvider := authprovider.NewDockerAuthProvider(config.LoadDefaultConfigFile(os.Stderr), nil)
+	registryAuth, ok := registryProvider.(bkauth.AuthServer)
+	if !ok {
+		return nil, errors.New("the registry auth provider does not serve credentials")
+	}
+	providers := newHostProviders(gitProvider, registryAuth)
 	attachables := []SessionAttachable{
-		// sockets
-		SocketProvider{EnableHostNetworkAccess: true},
-		// secrets
+		SocketProvider{EnableHostNetworkAccess: true, Providers: providers},
 		secretprovider.NewSecretProvider(),
-		// registry auth
-		authprovider.NewDockerAuthProvider(config.LoadDefaultConfigFile(os.Stderr), nil),
-		// host=>container networking
+		registryProvider,
 		h2c.NewTunnelListenerAttachable(ctx),
-		// terminal
 		terminal.NewTerminalAttachable(ctx, c.Params.WithTerminal),
-		// Git attachable
-		git.NewGitAttachable(ctx, git.GitAttachableOpts{
-			PromptHandler:        c.Params.PromptHandler,
-			SSHAskpassExecutable: c.Params.SSHAskpassExecutable,
-		}),
+		gitProvider,
 	}
 
 	if c.Params.Stdin != nil && c.Params.Stdout != nil {
