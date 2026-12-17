@@ -178,16 +178,21 @@ func socketTestModule(ctx context.Context, t *testctx.T, entrypoint string) *cor
 		WithEnvVariable("CGO_ENABLED", "0").
 		WithExec([]string{"go", "build", "-o", "/dispatch", "./core/integration/testdata/nested-socket/"}).File("/dispatch")
 	if entrypoint == "go" || entrypoint == "builtin" {
-		// Use the client library under test until the next release includes it.
-		base := goGitBase(t, c).WithFile("dispatch", binary).
-			WithDirectory("tiny/client", code.Directory("sdk/go")).
-			WithNewFile("tiny/go.mod", `module dagger/tiny
+		goMod := `module dagger/tiny
 
 go 1.27
 
 require dagger.io/dagger v1.0.0-beta.33
-replace dagger.io/dagger => ./client
-`).
+`
+		base := goGitBase(t, c).WithFile("dispatch", binary)
+		if entrypoint == "go" {
+			// Use the client library under test until the next release includes it.
+			// The built-in SDK takes the library from its own pin, as a user's module does.
+			base = base.WithDirectory("tiny/client", code.Directory("sdk/go"))
+			goMod += "replace dagger.io/dagger => ./client\n"
+		}
+		base = base.
+			WithNewFile("tiny/go.mod", goMod).
 			WithNewFile("tiny/main.go", `package main
 
 import (
