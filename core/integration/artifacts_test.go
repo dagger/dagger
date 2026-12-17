@@ -188,8 +188,10 @@ source = "./not-installed"
 	logs, err := run.Stderr(ctx)
 	require.NoError(t, err)
 	require.Contains(t, logs, "deprecated DAG link")
-	require.Contains(t, logs, "dagger list -a -f link")
-	require.NotContains(t, logs, "dag://#Provider.marker")
+	// The setting's path include loads only provider, which supplies every
+	// route of the Provider matrix, so the broken module neither loads nor
+	// weakens the advice.
+	require.Contains(t, logs, `Use "dag://#Provider.marker"`)
 	require.NotContains(t, logs, "unrelated")
 }
 
