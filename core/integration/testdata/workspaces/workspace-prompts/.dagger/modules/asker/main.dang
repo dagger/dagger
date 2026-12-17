@@ -70,12 +70,20 @@ type Asker {
   }
 
   """
-  Build a directory recording the answer to a yes/no question. Calls on what
-  a function returns are cached by its call, so a function returning an
-  object built from an answer declares itself cached per session at most:
-  another session asks again, and gets its own build.
+  Build a directory recording the answer to a yes/no question, declared
+  cached per session.
   """
   build(message: String!): Directory! @cache(policy: FunctionCachePolicy.PER_SESSION) {
+    let answer = if (prompt(message: message).boolean) { "yes" } else { "no" }
+    directory.withNewFile("answer", answer)
+  }
+
+  """
+  Build a directory recording the answer to a yes/no question, with the
+  default cache policy. A function that asks is never reused, and neither is
+  what it returns: another session asks again, and gets its own build.
+  """
+  buildDefault(message: String!): Directory! {
     let answer = if (prompt(message: message).boolean) { "yes" } else { "no" }
     directory.withNewFile("answer", answer)
   }

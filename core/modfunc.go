@@ -12,7 +12,6 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"time"
 
 	"github.com/dagger/dagger/internal/buildkit/util/bklog"
 	"github.com/dagger/dagger/util/gitutil"
@@ -1268,6 +1267,7 @@ func (fn *ModuleFunction) Call(ctx context.Context, opts *CallOpts) (t dagql.Any
 		InputArgs: callInputs,
 	})
 	fnCall.ResultScope = dagql.CurrentResultScope(ctx)
+	fnCall.declineReuseWhenPrompted(ctx)
 	fnCall.composingAgentHandle = composingAgentHandle(ctx)
 	fnCall.inheritedAgentHandle = inheritedAgentHandle(ctx)
 	if fn.objDef != nil {
@@ -1429,19 +1429,25 @@ func moduleFunctionReceiver(ctx context.Context, mod dagql.ObjectResult[*Module]
 // another session, agent or caller could otherwise get it without asking.
 // It must be called with the resolver's own context.
 //
+// Such a call declines reuse (dagql.DeclineReuse): no other call is answered
+// with its result, and the calls made on the result are its own too. A call
+// that asked the user did so when it first asked (FunctionCall.MarkPrompted),
+// and does so here again, which changes nothing.
+//
 // A result the cache already holds (dagql.CacheBacked), such as a Container
-// the function built or loaded, is the very entry every other call reaching
-// it shares: expiring it would drop that build for everyone, so only a
-// result the call itself produced is expired. A held result that carries the
-// secret requires its session resource, so another session cannot reuse it
-// without holding the secret itself.
+// the function built or loaded, is the very entry every other call reaching it
+// shares. A call that asked the user declines reuse with it as well: the
+// entry stays as it is for the others, and the call isn't taught to it. A
+// call that only read its owner's secret and returns such a result declines
+// persistence alone, as its result carries the secret as a session resource it
+// requires, so another session cannot reuse it without holding the secret
+// itself.
 func declineOwnerSecretReuse(ctx context.Context, fnCall *FunctionCall, result dagql.AnyResult) {
 	if fnCall.Prompted() {
 		// Whatever it returns may encode the user's answer: never reuse
-		// it, even if that expires a result the cache holds for others
-		// (see FunctionCall.MarkPrompted).
-		dagql.DeclinePersistence(ctx)
-		dagql.ExpireBy(ctx, time.Now().Unix())
+		// it, even if it is a result the cache holds for others (see
+		// FunctionCall.MarkPrompted).
+		dagql.DeclineReuse(ctx)
 		return
 	}
 	if !fnCall.OwnerSecretRead() {
@@ -1449,7 +1455,7 @@ func declineOwnerSecretReuse(ctx context.Context, fnCall *FunctionCall, result d
 	}
 	dagql.DeclinePersistence(ctx)
 	if !dagql.CacheBacked(result) {
-		dagql.ExpireBy(ctx, time.Now().Unix())
+		dagql.DeclineReuse(ctx)
 	}
 }
 

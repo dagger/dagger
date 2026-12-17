@@ -5033,8 +5033,9 @@ var eagerRuntimeInput = dagql.ImplicitInput{
 
 // keepWithWhatItRead keeps the result of the resolver running under
 // resolverCtx no wider and no longer than the calls scopes recorded: in its
-// session when one of them was keyed per call, session or client, and not
-// past their earliest expiry. what names the result in the debug log. It
+// session when one of them was keyed per call, session or client, not past
+// their earliest expiry, and not reused at all when one of them declined
+// reuse (dagql.DeclineReuse). what names the result in the debug log. It
 // does nothing when the resolver failed (err).
 func keepWithWhatItRead(resolverCtx context.Context, scopes *dagql.CallScopes, what string, err error) {
 	if err != nil {
@@ -5043,6 +5044,10 @@ func keepWithWhatItRead(resolverCtx context.Context, scopes *dagql.CallScopes, w
 	if bound := scopes.SessionBound(); bound != "" {
 		slog.Debug("result bound to its session", "result", what, "boundBy", bound)
 		dagql.BindToSession(resolverCtx)
+	}
+	if scopes.ReuseDeclined() {
+		// What is read from a result that declined reuse isn't reused either.
+		dagql.DeclineReuse(resolverCtx)
 	}
 	dagql.ExpireBy(resolverCtx, scopes.ExpiresAtUnix())
 }
