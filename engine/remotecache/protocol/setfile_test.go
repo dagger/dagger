@@ -2,6 +2,7 @@ package protocol
 
 import (
 	"bytes"
+	"encoding/json"
 	"testing"
 	"time"
 
@@ -92,4 +93,64 @@ func TestSetFileRefusesAFileOfAnotherLength(t *testing.T) {
 	require.ErrorContains(t, err, "after its last part")
 	_, _, err = ReadSetFile([]byte(`{"version":9}`))
 	require.ErrorContains(t, err, "no header line")
+}
+
+// A part decodes as json.Unmarshal decodes the JSON of its frame, with a
+// decoder of one goroutine, as the restorer makes, or of several: to the same
+// bundle, and it is refused where Unmarshal refuses it, when what follows the
+// JSON is not blank, when the JSON ends early, and when the part is not a
+// frame. A decoder that refused a part decodes the next.
+func TestDecodeSetFilePartDecodesAsUnmarshalDoes(t *testing.T) {
+	t.Parallel()
+	enc, err := zstd.NewWriter(nil)
+	require.NoError(t, err)
+	part, _, err := EncodeSetFilePart(enc, &bytes.Buffer{}, setFileTestBundle(4))
+	require.NoError(t, err)
+	reader, err := zstd.NewReader(nil)
+	require.NoError(t, err)
+	defer reader.Close()
+	raw, err := reader.DecodeAll(part, nil)
+	require.NoError(t, err)
+	var want dagql.ValueBundle
+	require.NoError(t, json.Unmarshal(raw, &want))
+
+	for name, opts := range map[string][]zstd.DOption{"one goroutine": {zstd.WithDecoderConcurrency(1)}, "several": nil} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			dec, err := zstd.NewReader(nil, opts...)
+			require.NoError(t, err)
+			defer dec.Close()
+			frame := func(body string) []byte { return enc.EncodeAll([]byte(body), nil) }
+			for _, bad := range []struct {
+				name string
+				part []byte
+			}{
+				{"data after the value", frame(string(raw) + " x")},
+				{"a second value", frame(string(raw) + string(raw))},
+				{"the JSON ends early", frame(string(raw[:len(raw)/2]))},
+				{"no JSON", frame("")},
+				{"not a frame", []byte("not a zstd frame")},
+			} {
+				_, err := DecodeSetFilePart(dec, bad.part)
+				require.ErrorContains(t, err, "set file part", bad.name)
+				_, unmarshalErr := func() (struct{}, error) {
+					var bundle dagql.ValueBundle
+					decoded, err := reader.DecodeAll(bad.part, nil)
+					if err != nil {
+						return struct{}{}, err
+					}
+					return struct{}{}, json.Unmarshal(decoded, &bundle)
+				}()
+				require.Error(t, unmarshalErr, "%s: Unmarshal refuses it too", bad.name)
+
+				got, err := DecodeSetFilePart(dec, part)
+				require.NoError(t, err, "after %s", bad.name)
+				require.Equal(t, want, got)
+			}
+			// Trailing blanks are not data.
+			got, err := DecodeSetFilePart(dec, frame(string(raw)+" \n"))
+			require.NoError(t, err)
+			require.Equal(t, want, got)
+		})
+	}
 }
