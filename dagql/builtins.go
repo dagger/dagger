@@ -209,7 +209,7 @@ func (d DynamicResultArrayOutput) AttachDependencyResults(
 		}
 		inner, present := child.DerefValue()
 		present = present && inner != nil
-		if !resultHasRow(child) && !(present && resultHasRow(inner)) {
+		if !resultHasRow(child) && (!present || !resultHasRow(inner)) {
 			if present {
 				deps, err := attachInlineListItem(ctx, inner, attach)
 				if err != nil {
