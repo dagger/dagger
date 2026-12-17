@@ -1,6 +1,7 @@
 package workspace
 
 import (
+	"bytes"
 	"fmt"
 	"path"
 	"path/filepath"
@@ -163,7 +164,9 @@ type SchemaOverlayEntry struct {
 	DefaultValue any    `json:"default-value" toml:"default-value"`
 }
 
-func (e SchemaOverlayEntry) sameTarget(other SchemaOverlayEntry) bool {
+// SameTarget reports whether e and other give a default to the same
+// argument, however each spells its names.
+func (e SchemaOverlayEntry) SameTarget(other SchemaOverlayEntry) bool {
 	return sameName(e.Object, other.Object) &&
 		sameName(e.Function, other.Function) &&
 		sameName(e.Argument, other.Argument)
@@ -181,7 +184,7 @@ func sameName(a, b string) bool {
 func mergeSchemaOverlay(base, over []SchemaOverlayEntry) []SchemaOverlayEntry {
 	merged := slices.Clone(base)
 	for _, entry := range over {
-		if i := slices.IndexFunc(merged, entry.sameTarget); i >= 0 {
+		if i := slices.IndexFunc(merged, entry.SameTarget); i >= 0 {
 			merged[i] = entry
 		} else {
 			merged = append(merged, entry)
@@ -817,13 +820,36 @@ func writeModuleEntries(b *strings.Builder, modules map[string]ModuleEntry) bool
 	return true
 }
 
+// AppendSchemaOverlayEntry adds entry to the schema overlay of the module
+// named module in data, a workspace config.
+func AppendSchemaOverlayEntry(data []byte, module string, entry SchemaOverlayEntry) ([]byte, error) {
+	if _, err := renderConfigLiteral(entry.DefaultValue); err != nil {
+		return nil, err
+	}
+	var b strings.Builder
+	b.Write(data)
+	if len(data) > 0 && !bytes.HasSuffix(data, []byte("\n")) {
+		b.WriteString("\n")
+	}
+	writeSchemaOverlay(&b, "modules."+formatConfigPathSegment(module), []SchemaOverlayEntry{entry})
+	updated := []byte(b.String())
+	if _, err := ParseConfig(updated); err != nil {
+		return nil, fmt.Errorf("validate edited config: %w", err)
+	}
+	return updated, nil
+}
+
 func writeSchemaOverlay(b *strings.Builder, modulePath string, entries []SchemaOverlayEntry) {
 	for _, entry := range entries {
 		fmt.Fprintf(b, "\n[[%s.schema-overlay]]\n", modulePath)
 		fmt.Fprintf(b, "object = %q\n", entry.Object)
 		fmt.Fprintf(b, "function = %q\n", entry.Function)
 		fmt.Fprintf(b, "argument = %q\n", entry.Argument)
-		fmt.Fprintf(b, "default-value = %s\n", formatConfigValue(entry.DefaultValue))
+		// An entry read with no default renders with none, so applying the
+		// overlay still reports it.
+		if value, err := renderConfigLiteral(entry.DefaultValue); err == nil {
+			fmt.Fprintf(b, "default-value = %s\n", value)
+		}
 	}
 }
 

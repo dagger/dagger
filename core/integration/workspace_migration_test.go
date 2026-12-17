@@ -1316,7 +1316,15 @@ type Toolchain {
 		require.Contains(t, report, "# Migration Report")
 		require.Contains(t, report, "`toolchain` needs a manual check")
 		require.Contains(t, report, `constructor arg "src" has 'ignore' and 'defaultPath', which workspace settings do not support`)
-		require.Contains(t, report, `function setting "build.tag" is not supported in workspace config`)
+		require.NotContains(t, report, "build.tag")
+
+		config, err := migrate.WithExec([]string{"cat", "dagger.toml"}).Stdout(ctx)
+		require.NoError(t, err)
+		require.Contains(t, config, `[[modules.toolchain.schema-overlay]]
+object = "Toolchain"
+function = "build"
+argument = "tag"
+default-value = "dev"`)
 	})
 }
 

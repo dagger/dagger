@@ -39,6 +39,9 @@ func (s *workspaceSchema) migrate(ctx context.Context, ws *core.Workspace, args 
 	if err := stage.migrateConfig(ctx); err != nil {
 		return nil, err
 	}
+	if err := s.migrateFunctionCustomizations(ctx, ws, stage); err != nil {
+		return nil, err
+	}
 	if err := s.migrateSecretSettings(ctx, ws, stage); err != nil {
 		return nil, err
 	}
@@ -72,6 +75,9 @@ type workspaceMigrationStage struct {
 	configPath       string
 	convertedModules []string
 	legacy           *core.WorkspaceMigration
+	// legacyConfigs are the dagger.json files that the legacy phase replaced,
+	// by path, as base holds them.
+	legacyConfigs map[string]*modules.ModuleConfig
 }
 
 // stageWorkspaceMigration reuses the legacy conversion and resolves its SDK
@@ -115,6 +121,19 @@ func (s *workspaceSchema) stageWorkspaceMigration(ctx context.Context, ws *core.
 	for _, file := range paths.Added {
 		if path.Base(file) == workspace.ModuleConfigFileName {
 			stage.convertedModules = append(stage.convertedModules, path.Dir(file))
+		}
+	}
+	stage.legacyConfigs = map[string]*modules.ModuleConfig{}
+	for _, file := range paths.Removed {
+		if path.Base(file) != workspace.LegacyModuleConfigFileName {
+			continue
+		}
+		data, err := core.DirectoryReadFile(ctx, stage.base, file)
+		if err != nil {
+			return nil, err
+		}
+		if stage.legacyConfigs[file], err = workspace.ParseLegacyModuleConfigTolerant(data); err != nil {
+			return nil, fmt.Errorf("migrate %s: %w", file, err)
 		}
 	}
 	var configs []string

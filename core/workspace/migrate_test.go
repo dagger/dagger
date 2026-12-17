@@ -84,6 +84,11 @@ func TestPlanMigrationWritesMigrationReportForGaps(t *testing.T) {
           "function": ["build"],
           "argument": "tag",
           "default": "dev"
+        },
+        {
+          "function": ["build"],
+          "argument": "src",
+          "defaultPath": "."
         }
       ]
     }
@@ -91,6 +96,7 @@ func TestPlanMigrationWritesMigrationReportForGaps(t *testing.T) {
 }`)
 
 	require.Len(t, plan.Warnings, 2)
+	require.Contains(t, plan.Warnings, `function setting "build.src" has 'defaultPath', which schema-overlay entries do not support`)
 	require.Equal(t, filepath.Join(LockDirName, "migration-report.md"), plan.MigrationReportPath)
 
 	reportData := string(plan.MigrationReportData)
@@ -99,6 +105,7 @@ func TestPlanMigrationWritesMigrationReportForGaps(t *testing.T) {
 	require.Contains(t, reportData, "ACTION: Review each item below")
 	require.Contains(t, reportData, `"defaultPath": "./custom-config.txt"`)
 	require.Contains(t, reportData, `"function": [`)
+	require.NotContains(t, reportData, `"tag"`, "a function default migrates to a schema-overlay entry")
 }
 
 // TestPlanMigrationConvertsModuleConfigInPlace verifies the migrated
