@@ -331,10 +331,13 @@ func TestTheSaveLogIsKeptWhileAFollowerIsAttached(t *testing.T) {
 	storedPersistenceTestMerge(t, ctx, cloud, d)
 	require.NoError(t, cloud.Checkpoint(ctx))
 	require.Contains(t, saveLogOf(t, ctx, cloud), int64(3))
-	again()
+	// The close makes a save of its own, as the last follower to attach, which
+	// has not detached, would read it.
 	require.NoError(t, cloud.Close(ctx))
+	again()
 	ctx, cloud = storedPersistenceTestCloud(t, path)
 	defer func() { require.NoError(t, cloud.Close(ctx)) }()
+	require.Contains(t, saveLogOf(t, ctx, cloud), int64(4), "the save the close made is in the log the next open finds")
 	stale()
 	last, err := cloud.AttachFollower(ctx)
 	require.NoError(t, err)
@@ -342,13 +345,13 @@ func TestTheSaveLogIsKeptWhileAFollowerIsAttached(t *testing.T) {
 	e, _ := mergeTestSource(t, "log-kept-e", "value")
 	storedPersistenceTestMerge(t, ctx, cloud, e)
 	require.NoError(t, cloud.Checkpoint(ctx))
-	require.Equal(t, []int64{4}, slices.Collect(func(yield func(int64) bool) {
+	require.Equal(t, []int64{5}, slices.Collect(func(yield func(int64) bool) {
 		for seq := range saveLogOf(t, ctx, cloud) {
 			if !yield(seq) {
 				return
 			}
 		}
-	}), "the next save has the next number, and the stale rows are gone")
+	}), "the next save has the next number after the close's, and the stale rows are gone")
 }
 
 // An attach waits for a save that is running, which does not write the log:
@@ -443,4 +446,29 @@ func TestASaveDoesNotWaitForAFollowersRead(t *testing.T) {
 	storedPersistenceTestMerge(t, ctx, cloud, c)
 	require.NoError(t, cloud.Checkpoint(ctx))
 	require.Zero(t, walSize(), "the first save after the last detach truncates the log")
+}
+
+// A follower detaches from a cache that is closing without touching the
+// database handles the close releases: a detach that races the close either
+// finishes first, and the close's save is not logged, or finds the cache
+// closing, and leaves the log. Run under the race detector, it fails if a
+// detach reads a handle the close sets to nil.
+func TestDetachingAFollowerRacesTheCachesClose(t *testing.T) {
+	t.Parallel()
+	for i := range 10 {
+		path := filepath.Join(t.TempDir(), "cloud.db")
+		ctx, cloud := storedPersistenceTestCloud(t, path)
+		a, _ := mergeTestSource(t, fmt.Sprintf("log-race-%d", i), "value")
+		storedPersistenceTestMerge(t, ctx, cloud, a)
+		detach, err := cloud.AttachFollower(ctx)
+		require.NoError(t, err)
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			detach()
+		}()
+		require.NoError(t, cloud.Close(ctx))
+		<-done
+		detach()
+	}
 }

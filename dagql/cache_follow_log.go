@@ -29,8 +29,8 @@ import (
 // completing and would stall the save until it ends: the write-ahead log
 // then grows for as long as a follower's transaction holds it.
 //
-// Call detach when the follower is done with the log. The cache's close
-// doesn't wait for it.
+// Call detach when the follower is done with the log. A close of the cache
+// keeps the log, with the save the close makes, for a follower to read.
 func (c *Cache) AttachFollower(ctx context.Context) (detach func(), err error) {
 	if !c.blobBacked {
 		return nil, errors.New("attach a follower: the cache has no blob store")
@@ -62,8 +62,15 @@ func (c *Cache) AttachFollower(ctx context.Context) (detach func(), err error) {
 }
 
 // detachFollower is an attached follower's detach. The last one's deletes the
-// log, which no follower reads.
+// log, which no follower reads. A cache that is closing or closed keeps its
+// log and its count: the save its close makes is a follower's to read, and
+// the cache's database handles are the close's to release (beginCacheOperation).
 func (c *Cache) detachFollower() {
+	op, err := c.beginCacheOperation()
+	if err != nil {
+		return
+	}
+	defer op.finish(false)
 	c.checkpointMu.Lock()
 	defer c.checkpointMu.Unlock()
 	if c.followers.Add(-1) != 0 || c.sqlDB == nil || c.pdb == nil {
