@@ -19,6 +19,13 @@ import (
 // the record. Decompressing the frame first and then unmarshaling it held the
 // whole JSON beside the copies of the payloads in it, a part's size in
 // garbage for every part restored.
+//
+// It decodes with json.Unmarshal's options but one: errors are reported as
+// json v2 reports them, not with the legacy semantics that validate the whole
+// of the next value before unmarshaling any of it, which reads the whole JSON
+// into the decoder's buffer and makes the stream pointless. An input with an
+// error is refused as before, and its bundle is partly decoded, which the
+// caller drops.
 func decodeBundle(dec *zstd.Decoder, part []byte, bundle *dagql.ValueBundle) error {
 	// A bytes.Reader, not a bytes.Buffer: given a bytes.Buffer of this size,
 	// dec decompresses the whole of it before it reads any.
@@ -27,5 +34,5 @@ func decodeBundle(dec *zstd.Decoder, part []byte, bundle *dagql.ValueBundle) err
 	}
 	// dec lets go of the part.
 	defer func() { _ = dec.Reset(nil) }()
-	return jsonv2.UnmarshalRead(dec, bundle, json.DefaultOptionsV1())
+	return jsonv2.UnmarshalRead(dec, bundle, json.DefaultOptionsV1(), json.ReportErrorsWithLegacySemantics(false))
 }
