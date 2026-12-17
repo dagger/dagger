@@ -35,6 +35,9 @@ func (c *Cache) Checkpoint(ctx context.Context) error {
 	if !c.blobBacked {
 		return errors.New("checkpoint: the cache has no blob store")
 	}
+	if c.follower {
+		return errors.New("checkpoint: the cache is a copy of a store another process writes")
+	}
 	op, err := c.beginCacheOperation()
 	if err != nil {
 		return err
@@ -547,7 +550,7 @@ func (c *Cache) applyPersistStateSnapshot(ctx context.Context, db *sql.DB, pdb *
 			return fmt.Errorf("insert imported_layer_diff_index (%s,%s,%s): %w", row.ParentSnapshotID, row.DiffID, row.SnapshotID, err)
 		}
 	}
-	if err := c.writeSaveLog(ctx, q, snapshot); err != nil {
+	if err := c.writeSaveLog(ctx, q, snapshot, db == c.sqlDB); err != nil {
 		return err
 	}
 	if err := tx.Commit(); err != nil {

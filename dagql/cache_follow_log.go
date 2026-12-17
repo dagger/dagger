@@ -38,8 +38,8 @@ func (c *Cache) AttachFollower(ctx context.Context) (detach func(), err error) {
 	if !c.blobBacked {
 		return nil, errors.New("attach a follower: the cache has no blob store")
 	}
-	if !c.hasStore {
-		return nil, errors.New("attach a follower: the cache has no persistence database")
+	if !c.hasStore || c.follower {
+		return nil, errors.New("attach a follower: the cache is not the writer of a persistence database")
 	}
 	op, err := c.beginCacheOperation()
 	if err != nil {
@@ -89,7 +89,14 @@ func (c *Cache) detachFollower() {
 // row for the save and for each unit it wrote or deleted. It runs after the
 // save wrote its rows, so that it names the entries whose records it found
 // unchanged no more than the save names them in its count.
-func (c *Cache) writeSaveLog(ctx context.Context, q *persistdb.Queries, snapshot *persistStateSnapshot) error {
+//
+// own says the transaction is the cache's own database's: a save of the cache's
+// state into another database, as a test makes to compare a full save, writes
+// no log and leaves the cache's flags alone.
+func (c *Cache) writeSaveLog(ctx context.Context, q *persistdb.Queries, snapshot *persistStateSnapshot, own bool) error {
+	if !own {
+		return nil
+	}
 	attached := c.followers.Load() > 0
 	if !attached && !c.saveLogReset {
 		return nil
