@@ -221,40 +221,27 @@ jobs:
           echo "_EXPERIMENTAL_DAGGER_RUNNER_HOST=${RUNNER_HOST}" >> $GITHUB_ENV
         shell: bash
 
-      # setup-docker-macos-action runs an explicit `brew update`, which
-      # refreshes Homebrew and every tap on the runner image, so any one fetch
-      # failing fails this job. No step in the action depends on the update:
-      # Lima and Colima come from GitHub releases, and it installs the Docker
-      # formulae with HOMEBREW_NO_AUTO_UPDATE, so they then install from the
-      # runner image's cached Homebrew data. HOMEBREW_NO_AUTO_UPDATE doesn't
-      # stop an explicit `brew update`, so shadow brew for the action and make
-      # only that subcommand a no-op.
-      - name: "Skip brew update in Install Docker"
-        run: |
-          shim="$RUNNER_TEMP/brew-shim"
-          mkdir -p "$shim"
-          real_brew="$(command -v brew)"
-          printf '%s\n' \
-            '#!/bin/bash' \
-            'if [ "${1:-}" = update ]; then' \
-            '  echo "Skipping brew update: taps are not refreshed in this job."' \
-            '  exit 0' \
-            'fi' \
-            "exec \"$real_brew\" \"\$@\"" > "$shim/brew"
-          chmod +x "$shim/brew"
-          echo "$shim" >> "$GITHUB_PATH"
-        shell: bash
+      # Docker for the provisioning tests: Lima and Colima for the Linux VM,
+      # and the Docker CLI, the only client the engine's image and container
+      # drivers use. All three are prebuilt release downloads. Homebrew no
+      # longer publishes bottles for Intel macOS, so installing the CLI with
+      # it builds Go, the CLI, Compose and Buildx from source: 11 to 20
+      # minutes. The engine image and the VM are both x86_64, so nothing
+      # needs QEMU.
       - name: "Install Docker"
-        uses: douglascamata/setup-docker-macos-action@v1.1.0
-        with:
-          lima: v1.2.2
         env:
-          HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: 1
-      - name: "Restore brew"
-        if: always()
-        run: rm -f "$RUNNER_TEMP/brew-shim/brew"
+          LIMA_VERSION: v1.2.2
+          COLIMA_VERSION: v0.10.3
+          DOCKER_VERSION: 29.10.2
+        run: |
+          set -euo pipefail
+          curl -fsSL "https://github.com/lima-vm/lima/releases/download/${LIMA_VERSION}/lima-${LIMA_VERSION#v}-Darwin-x86_64.tar.gz" | sudo tar -C /usr/local -xzf -
+          sudo curl -fsSLo /usr/local/bin/colima "https://github.com/abiosoft/colima/releases/download/${COLIMA_VERSION}/colima-Darwin-x86_64"
+          sudo chmod +x /usr/local/bin/colima
+          curl -fsSL "https://download.docker.com/mac/static/stable/x86_64/docker-${DOCKER_VERSION}.tgz" | sudo tar -C /usr/local/bin --strip-components=1 -xzf - docker/docker
+          colima start --cpu 4 --memory 14 --arch x86_64 --vm-type=vz --mount-type=virtiofs
+          docker version
         shell: bash
-      - uses: docker/setup-qemu-action@v3
 
       - uses: actions/checkout@v4
 
