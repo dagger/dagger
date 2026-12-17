@@ -74,6 +74,13 @@ func Container(opts ...core.ContainerOpts) *core.Container {
 	return core.NewContainer(opts...)
 }
 
+// Use a server on this socket to obtain container registry credentials on demand.
+//
+// Deprecated: use dagger.io/dagger/core.NewContainerRegistryAuthProvider instead.
+func ContainerRegistryAuthProvider(socket *core.Socket) *core.ContainerRegistryAuthProvider {
+	return core.NewContainerRegistryAuthProvider(socket)
+}
+
 // The FunctionCall context that the SDK caller is currently executing in.
 //
 // If the caller is not currently executing in a function, this will return an error.
@@ -188,6 +195,13 @@ func GeneratedCode(code *core.Directory) *core.GeneratedCode {
 // Deprecated: use dagger.io/dagger/core.Git instead.
 func Git(url string, opts ...core.GitOpts) *core.GitRepository {
 	return core.Git(url, opts...)
+}
+
+// Use a server on this socket to obtain Git HTTP credentials on demand.
+//
+// Deprecated: use dagger.io/dagger/core.NewGitHTTPAuthProvider instead.
+func GitHTTPAuthProvider(socket *core.Socket) *core.GitHTTPAuthProvider {
+	return core.NewGitHTTPAuthProvider(socket)
 }
 
 // Queries the host environment.
@@ -306,6 +320,13 @@ func ServeModule(ctx context.Context, address string, opts ...core.ServeModuleOp
 	return core.ServeModule(ctx, address, opts...)
 }
 
+// A service with no endpoints. Add endpoints with Service.withEndpoint.
+//
+// Deprecated: use dagger.io/dagger/core.NewService instead.
+func Service() *core.Service {
+	return core.NewService()
+}
+
 // Sets a secret given a user defined name to its plaintext and returns the secret.
 //
 // The plaintext value is limited to a size of 128000 bytes.
@@ -324,6 +345,13 @@ func SetSecret(name string, plaintext string) *core.Secret {
 // Deprecated: use dagger.io/dagger/core.SetSessionTitle instead.
 func SetSessionTitle(ctx context.Context, title string) error {
 	return core.SetSessionTitle(ctx, title)
+}
+
+// Allocate a socket listener and return its ID. The SDK registers the server separately.
+//
+// Deprecated: use dagger.io/dagger/core.NewSocketListener instead.
+func SocketListener(ctx context.Context) (*core.SocketListener, error) {
+	return core.NewSocketListener(ctx)
 }
 
 // Creates source map metadata.

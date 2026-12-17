@@ -1358,12 +1358,19 @@ func (AgentRuntimeSuite) TestSendContentMidTurn(ctx context.Context, t *testctx.
 	first, err := agent.Send(ctx, slowToolPrompt)
 	require.NoError(t, err)
 	waitForSlowTool(ctx, t, c, vol)
-	// The gate cannot finish until the content-bearing send has enqueued.
-	steer, err := agent.Send(ctx, "inspect now", sdkcore.AgentSendOpts{Content: []sdkcore.LLMContentBlockInput{
+	// The opener has already been consumed, even though its turn is
+	// still running. The gate holds the steering message in the mailbox.
+	edited, err := first.Edit(ctx, "too late")
+	require.NoError(t, err)
+	require.False(t, edited)
+	steer, err := agent.Send(ctx, "inspect later", sdkcore.AgentSendOpts{Content: []sdkcore.LLMContentBlockInput{
 		{Kind: sdkcore.LLMContentBlockKindImage, Data: mediaPNG, MimeType: "image/png"},
 		{Kind: sdkcore.LLMContentBlockKindText, Text: "then continue"},
 	}})
 	require.NoError(t, err)
+	edited, err = steer.Edit(ctx, "inspect now")
+	require.NoError(t, err)
+	require.True(t, edited)
 	_, err = gate.WithExec([]string{"touch", "/sync/release"}).Sync(ctx)
 	require.NoError(t, err)
 	delivery, err := steer.Delivery(ctx)
@@ -1377,6 +1384,49 @@ func (AgentRuntimeSuite) TestSendContentMidTurn(ctx context.Context, t *testctx.
 	history := mediaHistory(t, c, agent.Snapshot())
 	require.Len(t, history, 5)
 	require.Equal(t, mediaHistory(t, c, expected)[3], history[3])
+}
+
+func (AgentRuntimeSuite) TestEditPendingMessage(ctx context.Context, t *testctx.T) {
+	c := connect(ctx, t)
+	q := sdkcore.NewQuery(c)
+	expected := q.LLM().WithPrompt("first").WithPrompt("replacement").WithPrompt("last").
+		WithResponse([]sdkcore.LLMContentBlockInput{{Kind: sdkcore.LLMContentBlockKindText, Text: "received"}})
+	h := spawnAgent(ctx, t, c, spawnOpts{model: cannedRecordingModel(ctx, t, c, expected)})
+	agent := sdkcore.Ref[*sdkcore.Agent](q, sdkcore.ID(h.agentID))
+	require.Equal(t, "PAUSED", h.mustVerb(ctx, t, "pause"))
+	_, err := agent.Send(ctx, "first")
+	require.NoError(t, err)
+	msg, err := agent.Send(ctx, "draft")
+	require.NoError(t, err)
+	_, err = agent.Send(ctx, "last")
+	require.NoError(t, err)
+
+	edited, err := msg.Edit(ctx, "revision")
+	require.NoError(t, err)
+	require.True(t, edited)
+	ref, err := msg.Ref(ctx)
+	require.NoError(t, err)
+	require.Equal(t, "#2", ref)
+	edited, err = agent.Message(ref).Edit(ctx, "replacement")
+	require.NoError(t, err)
+	require.True(t, edited)
+	delivery, err := msg.Delivery(ctx)
+	require.NoError(t, err)
+	require.Equal(t, sdkcore.AgentMessageDeliveryQueued, delivery)
+	require.Equal(t, "PAUSED", h.state(ctx, t))
+
+	h.mustVerb(ctx, t, "resume")
+	reply, err := msg.Response(ctx)
+	require.NoError(t, err)
+	require.Equal(t, "received", reply)
+	// The exact same selection must not replay a cached success.
+	edited, err = agent.Message(ref).Edit(ctx, "replacement")
+	require.NoError(t, err)
+	require.False(t, edited)
+	edited, err = msg.Edit(ctx, "too late")
+	require.NoError(t, err)
+	require.False(t, edited)
+	require.Equal(t, mediaHistory(t, c, expected), mediaHistory(t, c, agent.Snapshot()))
 }
 
 // TestPauseQueueResume covers the mailbox behind a pause: QUEUED delivery
@@ -1630,6 +1680,10 @@ func (AgentRuntimeSuite) TestInterruptMidStep(ctx context.Context, t *testctx.T)
 	require.Contains(t, transcript, "[Assistant tool calls]: stdout(")
 	require.Contains(t, transcript, "[Tool result ERROR]")
 	require.NotContains(t, transcript, steerPrompt)
+	discarded := sdkcore.Ref[*sdkcore.AgentMessage](sdkcore.NewQuery(c), sdkcore.ID(queuedID))
+	edited, err := discarded.Edit(ctx, "too late")
+	require.NoError(t, err)
+	require.False(t, edited)
 	_, err = h.msgRun(ctx, t, queuedID, `delivery`)
 	require.ErrorContains(t, err, "interrupted before consuming this message")
 	_, err = h.msgRun(ctx, t, queuedID, `response`)

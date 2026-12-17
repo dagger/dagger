@@ -96,7 +96,7 @@ func (ref *GitRef) Push(ctx context.Context, destination *RemoteGitRepository, o
 	// Explicit capabilities are bound to their destination. Do not route them
 	// through the owner's rewrites, which might select a different host.
 	resolveURL := !opts.SkipDestinationRewrite && destination.AuthToken.Self() == nil &&
-		destination.AuthHeader.Self() == nil && destination.SSHAuthSocket.Self() == nil && len(destination.Services) == 0
+		destination.AuthHeader.Self() == nil && destination.AuthProvider.Self() == nil && destination.SSHAuthSocket.Self() == nil && len(destination.Services) == 0
 	// A push with an expected SHA is a force-push with that lease (see
 	// runGitPush); the policy may treat it as a plain push only because the
 	// lease is enforced.
@@ -195,7 +195,7 @@ func (ref *GitRef) Push(ctx context.Context, destination *RemoteGitRepository, o
 	pushGit = pushGit.New(gitPushCLIOptions()...)
 	// Fetch may be public while receive-pack requires authentication. Approval
 	// permits operation-local owner credentials, not a transferable capability.
-	if destination.AuthToken.Self() == nil && destination.AuthHeader.Self() == nil &&
+	if destination.AuthToken.Self() == nil && destination.AuthHeader.Self() == nil && destination.AuthProvider.Self() == nil &&
 		(destination.URL.Scheme == gitutil.HTTPProtocol || destination.URL.Scheme == gitutil.HTTPSProtocol ||
 			destination.URL.Scheme == gitutil.EntireProtocol) {
 		bk, err := query.Engine(authCtx)

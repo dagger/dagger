@@ -1,5 +1,4 @@
 name = "apko"
-include = []
 
 [entrypoint]
 kind = "dang"

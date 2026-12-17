@@ -9,8 +9,6 @@ import (
 	"github.com/dagger/dagger/core"
 	"github.com/dagger/dagger/core/workspace"
 	"github.com/dagger/dagger/dagql"
-	"github.com/dagger/dagger/engine"
-	"github.com/dagger/dagger/engine/engineutil"
 )
 
 const initialWorkspaceConfig = `# Dagger workspace configuration
@@ -20,18 +18,6 @@ const initialWorkspaceConfig = `# Dagger workspace configuration
 
 [modules]
 `
-
-func workspaceBuildkit(ctx context.Context) (*engineutil.Client, error) {
-	query, err := core.CurrentQuery(ctx)
-	if err != nil {
-		return nil, err
-	}
-	bk, err := query.Engine(ctx)
-	if err != nil {
-		return nil, fmt.Errorf("engine client: %w", err)
-	}
-	return bk, nil
-}
 
 func workspaceConfigDirectoryForWrite(ws *core.Workspace, here bool) string {
 	if here {
@@ -100,69 +86,7 @@ func readConfigBytes(ctx context.Context, ws *core.Workspace) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	return readWorkspaceFileBytes(ctx, ws, configFile)
-}
-
-// readWorkspaceFileBytes reads a workspace-relative file whichever way this
-// workspace is backed: a synthetic source directory, a host path (with any
-// overlay edit taking precedence), or a remote rootfs.
-func readWorkspaceFileBytes(ctx context.Context, ws *core.Workspace, wsPath string) ([]byte, error) {
-	if fs, ok := ws.GitSparseTreeFS(); ok {
-		data, err := fs.ReadFile(ctx, wsPath)
-		if err != nil {
-			return nil, fmt.Errorf("reading config: %w", err)
-		}
-		return data, nil
-	}
-	if rootfs, ok := ws.SourceDirectory(); ok && rootfs.Self() != nil {
-		data, err := core.DirectoryReadFile(ctx, rootfs, wsPath)
-		if err != nil {
-			return nil, fmt.Errorf("reading config: %w", err)
-		}
-		return data, nil
-	}
-
-	if ws.HostPath() != "" {
-		// Host overlay edits live only in the changeset's delta side (host
-		// overlays store no full read root — see overlayEdit); untouched files
-		// read straight from the host below.
-		if deltaRoot, ok := ws.OverlayDeltaRoot(); ok && ws.OverlayPathTouched(wsPath) {
-			data, err := core.DirectoryReadFile(ctx, deltaRoot, wsPath)
-			if err != nil {
-				return nil, fmt.Errorf("reading config: %w", err)
-			}
-			return data, nil
-		}
-
-		ctx, err := withWorkspaceClientContext(ctx, ws)
-		if err != nil {
-			return nil, err
-		}
-		hostPath, err := workspaceHostPath(ws, wsPath)
-		if err != nil {
-			return nil, err
-		}
-		bk, err := workspaceBuildkit(ctx)
-		if err != nil {
-			return nil, err
-		}
-
-		data, err := bk.ReadCallerHostFile(ctx, hostPath)
-		if err != nil {
-			return nil, fmt.Errorf("reading config: %w", err)
-		}
-		return data, nil
-	}
-
-	rootfs := ws.Rootfs()
-	if rootfs.Self() == nil {
-		return nil, fmt.Errorf("workspace has no host path or rootfs")
-	}
-	data, err := core.DirectoryReadFile(ctx, rootfs, wsPath)
-	if err != nil {
-		return nil, fmt.Errorf("reading config: %w", err)
-	}
-	return data, nil
+	return ws.ReadConfigFile(ctx, configFile)
 }
 
 func readWorkspaceConfig(ctx context.Context, ws *core.Workspace) (*workspace.Config, error) {
@@ -252,11 +176,9 @@ func workspaceIncludeSource(ws *core.Workspace, dag *dagql.Server) (core.Include
 	}
 
 	return core.IncludeSource{
-		Dag:       dag,
-		ConfigDir: filepath.Dir(configFile),
-		ReadWorkspaceFile: func(ctx context.Context, wsPath string) ([]byte, error) {
-			return readWorkspaceFileBytes(ctx, ws, wsPath)
-		},
+		Dag:               dag,
+		ConfigDir:         filepath.Dir(configFile),
+		ReadWorkspaceFile: ws.ReadConfigFile,
 	}, nil
 }
 
@@ -426,17 +348,7 @@ type workspaceConfigKeyArgs struct {
 }
 
 func selectedWorkspaceEnv(ctx context.Context, ws *core.Workspace) (string, bool) {
-	if ws != nil && ws.IsValueWorkspace() {
-		return ws.SelectedEnv(), ws.SelectedEnv() != ""
-	}
-	clientMetadata, err := engine.ClientMetadataFromContext(ctx)
-	if err == nil && clientMetadata.WorkspaceEnv != nil && *clientMetadata.WorkspaceEnv != "" {
-		return *clientMetadata.WorkspaceEnv, true
-	}
-	if ws != nil && ws.SelectedEnv() != "" {
-		return ws.SelectedEnv(), true
-	}
-	return "", false
+	return ws.ConfigEnvironment(ctx)
 }
 
 func isExplicitEnvConfigKey(key string) bool {

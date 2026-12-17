@@ -512,7 +512,7 @@ func (m *Beta) Greeting() string {
 			{name: "env", key: "password", value: "env://MISSING_PASSWORD", call: []string{"password", "plaintext"}, assert: []string{"password", "secret env var not found"}},
 			{name: "file", key: "file", value: "/foo/missing.txt", call: []string{"file", "contents"}, assert: []string{"file", "missing.txt"}},
 			{name: "directory", key: "dir", value: "/missing-dir", call: []string{"dir", "entries"}, assert: []string{"dir", "missing-dir"}},
-			{name: "service", key: "service", value: "not-a-service-address", call: []string{"service", "endpoint"}, assert: []string{"service", "missing port in address"}},
+			{name: "service", key: "service", value: "not-a-service-address", call: []string{"service", "hostname"}, assert: []string{"service", "missing port in address"}},
 		} {
 			t.Run(tc.name, func(ctx context.Context, t *testctx.T) {
 				settings := map[string]string{

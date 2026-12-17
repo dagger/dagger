@@ -210,12 +210,21 @@
 /* ── signature ──────────────────────────────────────────────────── */
 // On the heading band the signature is the heading itself, so it carries no
 // code-chip background of its own.
-.signature {
+.cardHeading .signature {
   background: var(--color-transparent);
   border: none;
   padding: 0;
   font-size: 0.95rem;
   white-space: normal;
+
+  .typeName,
+  .typeLink {
+    color: var(--syntax-property);
+  }
+
+  .punct {
+    color: var(--color-muted);
+  }
 }
 
 .fieldName {

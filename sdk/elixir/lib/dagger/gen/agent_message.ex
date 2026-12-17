@@ -38,6 +38,25 @@ defmodule Dagger.AgentMessage do
   end
 
   @doc """
+  Replace the text of a message you sent, keeping its ref, queue position and content blocks.
+
+  Returns true if edited, false if the agent already took the message from its mailbox or discarded it. Edits never enqueue another message. Conversation history and already resolved replies are unchanged.
+
+  Only the original sender can edit pending mail. Non-agent callers share the user identity. Lifecycle events cannot be edited.
+
+  > #### Experimental {: .warning}
+  >
+  > "Agent APIs are likely to change."
+  """
+  @spec edit(t(), String.t()) :: {:ok, boolean()} | {:error, term()}
+  def edit(%__MODULE__{} = agent_message, message) do
+    query_builder =
+      agent_message.query_builder |> QB.select("edit") |> QB.put_arg("message", message)
+
+    Client.execute(agent_message.client, query_builder)
+  end
+
+  @doc """
   A unique identifier for this AgentMessage.
   """
   @spec id(t()) :: {:ok, String.t()} | {:error, term()}

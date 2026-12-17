@@ -45,14 +45,14 @@ func ValidateWorkspaceModuleSettings(ctx context.Context, mod dagql.ObjectResult
 			errs = append(errs, fmt.Errorf("unknown setting %q", key))
 			continue
 		}
-		if err := validateWorkspaceSetting(ctx, fn, arg, settings[key]); err != nil {
+		if err := validateWorkspaceSetting(ctx, fn, arg, key, settings[key]); err != nil {
 			errs = append(errs, fmt.Errorf("setting %q: %w", key, err))
 		}
 	}
 	return errs
 }
 
-func validateWorkspaceSetting(ctx context.Context, fn *ModuleFunction, arg *FunctionArg, setting any) error {
+func validateWorkspaceSetting(ctx context.Context, fn *ModuleFunction, arg *FunctionArg, key string, setting any) error {
 	// Its value is the caller's environment at call time.
 	if _, ok := envSettingName(arg, setting); ok {
 		return nil
@@ -64,7 +64,7 @@ func validateWorkspaceSetting(ctx context.Context, fn *ModuleFunction, arg *Func
 	if (arg.TypeDef.Self().Kind == TypeDefKindEnum || arg.TypeDef.Self().Kind == TypeDefKindScalar) && arg.DefaultValue != nil {
 		value = &FunctionCallArgValue{Value: arg.DefaultValue}
 	} else {
-		value, err = fn.newUserDefault(arg, configValueToString(setting)).CallInput(ctx)
+		value, err = fn.settingDefault(arg, key, setting).CallInput(ctx)
 		if err != nil {
 			return err
 		}

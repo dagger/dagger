@@ -163,6 +163,15 @@ func (r *Container) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
+func (r *ContainerRegistryAuthProvider) UnmarshalJSON(data []byte) error {
+	var id string
+	if err := json.Unmarshal(data, &id); err != nil {
+		return err
+	}
+	*r = ContainerRegistryAuthProvider{query: selectNode(initRoot().QueryBuilder(), id, "ContainerRegistryAuthProvider")}
+	return nil
+}
+
 func (r *CurrentModule) UnmarshalJSON(data []byte) error {
 	var id string
 	if err := json.Unmarshal(data, &id); err != nil {
@@ -397,6 +406,15 @@ func (r *GitCommit) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
+func (r *GitHTTPAuthProvider) UnmarshalJSON(data []byte) error {
+	var id string
+	if err := json.Unmarshal(data, &id); err != nil {
+		return err
+	}
+	*r = GitHTTPAuthProvider{query: selectNode(initRoot().QueryBuilder(), id, "GitHTTPAuthProvider")}
+	return nil
+}
+
 func (r *GitPushResult) UnmarshalJSON(data []byte) error {
 	var id string
 	if err := json.Unmarshal(data, &id); err != nil {
@@ -457,6 +475,15 @@ func (r *Host) UnmarshalJSON(data []byte) error {
 		return err
 	}
 	*r = Host{query: selectNode(initRoot().QueryBuilder(), id, "Host")}
+	return nil
+}
+
+func (r *HostTunnel) UnmarshalJSON(data []byte) error {
+	var id string
+	if err := json.Unmarshal(data, &id); err != nil {
+		return err
+	}
+	*r = HostTunnel{query: selectNode(initRoot().QueryBuilder(), id, "HostTunnel")}
 	return nil
 }
 
@@ -766,12 +793,39 @@ func (r *Service) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
+func (r *ServiceEndpoint) UnmarshalJSON(data []byte) error {
+	var id string
+	if err := json.Unmarshal(data, &id); err != nil {
+		return err
+	}
+	*r = ServiceEndpoint{query: selectNode(initRoot().QueryBuilder(), id, "ServiceEndpoint")}
+	return nil
+}
+
 func (r *Socket) UnmarshalJSON(data []byte) error {
 	var id string
 	if err := json.Unmarshal(data, &id); err != nil {
 		return err
 	}
 	*r = Socket{query: selectNode(initRoot().QueryBuilder(), id, "Socket")}
+	return nil
+}
+
+func (r *SocketListener) UnmarshalJSON(data []byte) error {
+	var id string
+	if err := json.Unmarshal(data, &id); err != nil {
+		return err
+	}
+	*r = SocketListener{query: selectNode(initRoot().QueryBuilder(), id, "SocketListener")}
+	return nil
+}
+
+func (r *SocketServerClient) UnmarshalJSON(data []byte) error {
+	var id string
+	if err := json.Unmarshal(data, &id); err != nil {
+		return err
+	}
+	*r = SocketServerClient{query: selectNode(initRoot().QueryBuilder(), id, "SocketServer")}
 	return nil
 }
 

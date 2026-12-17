@@ -316,6 +316,7 @@ func (s *workspaceSchema) moduleSettings(
 			}
 		}
 		settings = append(settings, &core.WorkspaceModuleSetting{
+			TypeLabel:    hint.TypeLabel,
 			Key:          hint.Name,
 			Value:        value,
 			Description:  hint.Description,

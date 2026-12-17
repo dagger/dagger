@@ -39,6 +39,14 @@ type containerSchema struct{}
 var _ SchemaResolvers = &containerSchema{}
 
 func (s *containerSchema) Install(srv *dagql.Server) {
+	srv.InstallObject(dagql.NewClass[*core.ContainerRegistryAuthProvider](srv).View(serviceEndpointsView))
+	dagql.Fields[*core.Query]{
+		dagql.Func("containerRegistryAuthProvider", containerRegistryAuthProvider).
+			View(serviceEndpointsView).
+			Doc("Use a server on this socket to obtain container registry credentials on demand.").
+			Args(dagql.Arg("socket").Doc("A socket serving dagger.registry.v1.ContainerRegistryAuth.")),
+	}.Install(srv)
+
 	srv.InstallObject(dagql.NewClass[core.Command](srv).View(AfterVersion("v1.0.0-0")))
 	dagql.Fields[core.Command]{}.Install(srv)
 
@@ -117,6 +125,7 @@ func (s *containerSchema) Install(srv *dagql.Server) {
 				dagql.Arg("noLock").
 					View(AfterVersion("v1.0.0-beta.15")).
 					Doc(`Ignore the workspace lockfile for this lookup.`),
+				dagql.Arg("registryAuthProvider").View(serviceEndpointsView).Doc("Use this provider exclusively for registry authentication during this operation."),
 			),
 		dagql.NodeFunc("build", s.build).
 			View(BeforeVersion("v0.19.0")).
@@ -829,6 +838,7 @@ func (s *containerSchema) Install(srv *dagql.Server) {
 					SOURCE_DATE_EPOCH. Every layer is rewritten, so this costs time on each
 					export.`).
 					View(AfterVersion("v1.0.0-beta.22")),
+				dagql.Arg("registryAuthProvider").View(serviceEndpointsView).Doc("Use this provider exclusively for registry authentication during this operation."),
 			),
 
 		dagql.NodeFunc("platform", s.platform).
@@ -1012,6 +1022,7 @@ func (s *containerSchema) Install(srv *dagql.Server) {
 				dagql.Arg("protocol").Doc(`Network protocol. Example: "tcp"`),
 				dagql.Arg("description").Doc(`Port description. Example: "payment API endpoint"`),
 				dagql.Arg("experimentalSkipHealthcheck").Doc(`Skip the health check when run as a service.`),
+				dagql.Arg("name").View(serviceEndpointsView).Doc(`The endpoint name when the container runs as a service. Defaults to the protocol and port number, for example "tcp-80".`),
 			),
 
 		dagql.NodeFunc("withoutExposedPort", s.withoutExposedPort).FollowsFromInputs().
@@ -1019,6 +1030,22 @@ func (s *containerSchema) Install(srv *dagql.Server) {
 			Args(
 				dagql.Arg("port").Doc(`Port number to unexpose`),
 				dagql.Arg("protocol").Doc(`Port protocol to unexpose`),
+			),
+
+		dagql.NodeFunc("withExposedUnixSocket", s.withExposedUnixSocket).FollowsFromInputs().
+			View(serviceEndpointsView).
+			Doc(`Expose a unix socket when the container runs as a service. An OCI label keeps it, so that a published image keeps it.`,
+				`The service gets an endpoint for it, named for its file name without extension: "/run/docker.sock" is "docker".`,
+				`The service is ready only when the socket accepts connections.`).
+			Args(
+				dagql.Arg("path").Doc(`Absolute path of the socket in the container. Example: "/run/docker.sock"`),
+			),
+
+		dagql.NodeFunc("withoutExposedUnixSocket", s.withoutExposedUnixSocket).FollowsFromInputs().
+			View(serviceEndpointsView).
+			Doc(`Unexpose a previously exposed unix socket.`).
+			Args(
+				dagql.Arg("path").Doc(`Absolute path of the socket to unexpose.`),
 			),
 
 		dagql.NodeFunc("exposedPorts", s.exposedPorts).
@@ -1187,6 +1214,18 @@ func (s *containerSchema) container(ctx context.Context, parent *core.Query, arg
 	return core.NewContainer(platform), nil
 }
 
+func containerRegistryAuthProvider(ctx context.Context, _ *core.Query, args struct{ Socket core.SocketID }) (*core.ContainerRegistryAuthProvider, error) {
+	srv, err := core.CurrentDagqlServer(ctx)
+	if err != nil {
+		return nil, err
+	}
+	sock, err := args.Socket.Load(ctx, srv)
+	if err != nil {
+		return nil, err
+	}
+	return &core.ContainerRegistryAuthProvider{AuthProviderSocket: core.AuthProviderSocket{Socket: sock}}, nil
+}
+
 type containerFromArgs struct {
 	Address               string
 	Version               string `default:""`
@@ -1197,6 +1236,7 @@ type containerFromArgs struct {
 	// engine.IdentifierCasingVersion (see insecureSkipTLSVerifyArg).
 	LegacyInsecureSkipTLSVerify bool `name:"insecureSkipTLSVerify" default:"false"`
 	NoLock                      bool `name:"noLock" default:"false"`
+	RegistryAuthProvider        dagql.Optional[core.ContainerRegistryAuthProviderID]
 }
 
 // insecureSkipTLSVerifyArg is Container.from's and publish's
@@ -1395,6 +1435,18 @@ func (s *containerSchema) from(ctx context.Context, parent dagql.ObjectResult[*c
 		}
 	}
 
+	baseTransport := registryTransport
+	var provider dagql.ObjectResult[*core.ContainerRegistryAuthProvider]
+	if args.RegistryAuthProvider.Valid {
+		provider, err = args.RegistryAuthProvider.Value.Load(ctx, srv)
+		if err != nil {
+			return inst, err
+		}
+		registryTransport, err = core.WithRegistryAuth(ctx, registryTransport, provider, refName.String(), false)
+		if err != nil {
+			return inst, err
+		}
+	}
 	if refName, isCanonical := refName.(reference.Canonical); isCanonical {
 		clonedMounts, err := core.CloneContainerMounts(ctx, parent.Self().Mounts)
 		if err != nil {
@@ -1456,40 +1508,49 @@ func (s *containerSchema) from(ctx context.Context, parent dagql.ObjectResult[*c
 		ctr.Config = core.MergeImageConfig(ctr.Config, imgSpec.Config)
 		ctr.ImageRef = refStr
 		ctr.Platform = core.Platform(platforms.Normalize(imgSpec.Platform))
-		ctr.Lazy = &core.ContainerFromImageRefLazy{
-			Parent:            parent,
-			LazyState:         core.NewLazyState(),
-			CanonicalRef:      refStr,
-			Config:            core.CloneContainerImageConfig(ctr.Config),
-			ImageRef:          ctr.ImageRef,
-			Platform:          ctr.Platform,
-			ResolveMode:       serverresolver.ResolveModeDefault,
-			RegistryServices:  registryServices,
-			RegistryTransport: registryTransport,
+		lazy := &core.ContainerFromImageRefLazy{
+			Parent:               parent,
+			LazyState:            core.NewLazyState(),
+			CanonicalRef:         refStr,
+			Config:               core.CloneContainerImageConfig(ctr.Config),
+			ImageRef:             ctr.ImageRef,
+			Platform:             ctr.Platform,
+			ResolveMode:          serverresolver.ResolveModeDefault,
+			RegistryServices:     registryServices,
+			RegistryTransport:    baseTransport,
+			RegistryAuthProvider: provider,
+		}
+		ctr.Lazy = lazy
+
+		// Derived containers can carry state that From preserves.
+		if !parent.Self().CanUseFromContentDigest() {
+			return dagql.NewObjectResultForCurrentCall(ctx, srv, ctr)
 		}
 
+		content := hashutil.HashStrings("container.from", refName.Digest().String(), ctr.Platform.Format())
+		if args.RegistryAuthProvider.Valid {
+			// Never share a pending pull that needs this caller's credentials.
+			// A local image can be shared immediately, so commands on it can
+			// hit the cache even when the caller has a new listener.
+			local, err := rslvr.LocalImage(ctx, refName, ctr.Platform.Spec(), nil)
+			if err != nil {
+				return inst, err
+			}
+			if local == nil {
+				lazy.ContentDigest = content
+				return dagql.NewObjectResultForCurrentCall(ctx, srv, ctr)
+			}
+			defer local.Release(context.WithoutCancel(ctx))
+			if err := ctr.ImportImage(ctx, query, local); err != nil {
+				return inst, err
+			}
+			ctr.Lazy = nil
+		}
 		inst, err = dagql.NewObjectResultForCurrentCall(ctx, srv, ctr)
 		if err != nil {
 			return inst, err
 		}
-
-		// Detach identity from the :tag and make the result purely
-		// content-addressed when From is operating on an otherwise untouched
-		// scratch container. Derived containers may carry state that From
-		// preserves, so they must retain their call identity.
-		if parent.Self().CanUseFromContentDigest() {
-			var err error
-			inst, err = inst.WithContentDigest(ctx, hashutil.HashStrings(
-				"container.from",
-				refName.Digest().String(),
-				ctr.Platform.Format(),
-			))
-			if err != nil {
-				return inst, fmt.Errorf("failed to set content digest: %w", err)
-			}
-		}
-
-		return inst, nil
+		return inst.WithContentDigest(ctx, content)
 	}
 
 	var lookupLock *workspaceLookupLock
@@ -1656,6 +1717,9 @@ func (s *containerSchema) from(ctx context.Context, parent dagql.ObjectResult[*c
 	// uses the same local registry.
 	fromArgs := []dagql.NamedInput{
 		{Name: "address", Value: dagql.String(refName.String())},
+	}
+	if args.RegistryAuthProvider.Valid {
+		fromArgs = append(fromArgs, dagql.NamedInput{Name: "registryAuthProvider", Value: dagql.Opt(args.RegistryAuthProvider.Value)})
 	}
 	if args.RegistryService.Valid {
 		fromArgs = append(fromArgs, dagql.NamedInput{
@@ -2947,6 +3011,7 @@ type containerPublishArgs struct {
 	// engine.IdentifierCasingVersion (see insecureSkipTLSVerifyArg).
 	LegacyInsecureSkipTLSVerify bool `name:"insecureSkipTLSVerify" default:"false"`
 	SourceDateEpoch             dagql.Optional[dagql.Int]
+	RegistryAuthProvider        dagql.Optional[core.ContainerRegistryAuthProviderID]
 }
 
 func evaluateContainerImageParts(
@@ -2986,6 +3051,16 @@ func (s *containerSchema) publish(ctx context.Context, parent dagql.ObjectResult
 	registryTransport, err := registryTransportFromArgs(args.Protocol, args.InsecureSkipTLSVerify, args.LegacyInsecureSkipTLSVerify)
 	if err != nil {
 		return "", err
+	}
+	if args.RegistryAuthProvider.Valid {
+		provider, err := args.RegistryAuthProvider.Value.Load(ctx, srv)
+		if err != nil {
+			return "", err
+		}
+		registryTransport, err = core.WithRegistryAuth(ctx, registryTransport, provider, args.Address.String(), true)
+		if err != nil {
+			return "", err
+		}
 	}
 	var registryServices core.ServiceBindings
 	if args.RegistryService.Valid {
@@ -5055,14 +5130,21 @@ type containerWithExposedPortArgs struct {
 	Protocol                    core.NetworkProtocol `default:"TCP"`
 	Description                 *string
 	ExperimentalSkipHealthcheck bool `default:"false"`
+	Name                        *string
 }
 
 func (s *containerSchema) withExposedPort(ctx context.Context, parent dagql.ObjectResult[*core.Container], args containerWithExposedPortArgs) (*core.Container, error) {
+	if args.Name != nil {
+		if err := core.ValidateEndpointName(*args.Name); err != nil {
+			return nil, err
+		}
+	}
 	ctr, parentPendingLazy, err := cloneContainerForSchemaChild(ctx, parent)
 	if err != nil {
 		return nil, err
 	}
 	port := core.Port{
+		EndpointName:                args.Name,
 		Protocol:                    args.Protocol,
 		Port:                        args.Port,
 		Description:                 args.Description,
@@ -5102,6 +5184,42 @@ func (s *containerSchema) withoutExposedPort(ctx context.Context, parent dagql.O
 		Parent:    parent,
 		Port:      args.Port,
 		Protocol:  args.Protocol,
+	}
+	if err := evaluateOverBuiltParent(ctx, ctr, parentPendingLazy); err != nil {
+		return nil, err
+	}
+	return ctr, nil
+}
+
+type containerUnixSocketPathArgs struct {
+	Path string
+}
+
+func (s *containerSchema) withExposedUnixSocket(ctx context.Context, parent dagql.ObjectResult[*core.Container], args containerUnixSocketPathArgs) (*core.Container, error) {
+	return s.exposeUnixSocket(ctx, parent, args.Path, false)
+}
+
+func (s *containerSchema) withoutExposedUnixSocket(ctx context.Context, parent dagql.ObjectResult[*core.Container], args containerUnixSocketPathArgs) (*core.Container, error) {
+	return s.exposeUnixSocket(ctx, parent, args.Path, true)
+}
+
+func (s *containerSchema) exposeUnixSocket(ctx context.Context, parent dagql.ObjectResult[*core.Container], sockPath string, remove bool) (*core.Container, error) {
+	if !path.IsAbs(sockPath) {
+		return nil, fmt.Errorf("unix socket path %q is not absolute", sockPath)
+	}
+	sockPath = path.Clean(sockPath)
+	ctr, parentPendingLazy, err := cloneContainerForSchemaChild(ctx, parent)
+	if err != nil {
+		return nil, err
+	}
+	if err := ctr.WithExposedUnixSocket(sockPath, remove); err != nil {
+		return nil, err
+	}
+	ctr.Lazy = &core.ContainerWithExposedUnixSocketLazy{
+		LazyState: core.NewLazyState(),
+		Parent:    parent,
+		Path:      sockPath,
+		Remove:    remove,
 	}
 	if err := evaluateOverBuiltParent(ctx, ctr, parentPendingLazy); err != nil {
 		return nil, err

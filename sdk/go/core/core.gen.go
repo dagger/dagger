@@ -994,6 +994,7 @@ type AgentMessage struct {
 	refetchID bool
 
 	delivery *AgentMessageDelivery
+	edit     *bool
 	id       *ID
 	ref      *string
 	response *string
@@ -1026,6 +1027,26 @@ func (r *AgentMessage) Delivery(ctx context.Context) (AgentMessageDelivery, erro
 	q := r.query.Select("delivery")
 
 	var response AgentMessageDelivery
+
+	q = q.Bind(&response)
+	return response, q.Execute(ctx)
+}
+
+// Replace the text of a message you sent, keeping its ref, queue position and content blocks.
+//
+// Returns true if edited, false if the agent already took the message from its mailbox or discarded it. Edits never enqueue another message. Conversation history and already resolved replies are unchanged.
+//
+// Only the original sender can edit pending mail. Non-agent callers share the user identity. Lifecycle events cannot be edited.
+//
+// Experimental: Agent APIs are likely to change.
+func (r *AgentMessage) Edit(ctx context.Context, message string) (bool, error) {
+	if r.edit != nil {
+		return *r.edit, nil
+	}
+	q := r.query.Select("edit")
+	q = q.Arg("message", message)
+
+	var response bool
 
 	q = q.Bind(&response)
 	return response, q.Execute(ctx)
@@ -3743,6 +3764,74 @@ func (r *Container) AsService(opts ...ContainerAsServiceOpts) *Service {
 	}
 }
 
+// ContainerAsStdioServerOpts contains options for Container.AsStdioServer
+type ContainerAsStdioServerOpts struct {
+	// Command to run instead of the container's default command (e.g., ["node", "mcp-server.js"]).
+	//
+	// If empty, the container's default command is used.
+	Args []string
+	// If the container has an entrypoint, prepend it to the args.
+	UseEntrypoint bool
+	// Disable Dagger API access for the executed command. By default, commands can connect to the current Dagger engine.
+	DisableDaggerInDagger bool
+	// Connect Dagger clients started by the command to the current engine as new sessions, instead of as clients of the current session. Each connection gets its own session, released when that client closes.
+	//
+	// The command reaches the engine through DAGGER_ENGINE, so SDKs run a Dagger CLI: set _EXPERIMENTAL_DAGGER_CLI_BIN to one in the container, or let the SDK download one.
+	//
+	// Cannot be combined with "disableDaggerInDagger".
+	DaggerInDaggerNewSession bool
+	// Execute the command with all root capabilities. This is similar to running a command with "sudo" or executing "docker run" with the "--privileged" flag. Containerization does not provide any security guarantees when using this option. It should only be used when absolutely necessary and only with trusted commands.
+	InsecureRootCapabilities bool
+	// Replace "${VAR}" or "$VAR" in the args according to the current environment variables defined in the container (e.g. "/$VAR/foo").
+	Expand bool
+	// If set, skip the automatic init process injected into containers by default.
+	NoInit bool
+}
+
+// Turn the container into a stdio server: an endpoint that starts a new process for each connection.
+//
+// The connection is the stdin and the stdout of the process. Its stderr goes to the logs.
+//
+// When the process exits with an error, the connection is aborted with that error.
+func (r *Container) AsStdioServer(opts ...ContainerAsStdioServerOpts) *ServiceEndpoint {
+	q := r.query.Select("asStdioServer")
+	for i := len(opts) - 1; i >= 0; i-- {
+		// `args` optional argument
+		if !querybuilder.IsZeroValue(opts[i].Args) {
+			q = q.Arg("args", opts[i].Args)
+		}
+		// `useEntrypoint` optional argument
+		if !querybuilder.IsZeroValue(opts[i].UseEntrypoint) {
+			q = q.Arg("useEntrypoint", opts[i].UseEntrypoint)
+		}
+		// `disableDaggerInDagger` optional argument
+		if !querybuilder.IsZeroValue(opts[i].DisableDaggerInDagger) {
+			q = q.Arg("disableDaggerInDagger", opts[i].DisableDaggerInDagger)
+		}
+		// `daggerInDaggerNewSession` optional argument
+		if !querybuilder.IsZeroValue(opts[i].DaggerInDaggerNewSession) {
+			q = q.Arg("daggerInDaggerNewSession", opts[i].DaggerInDaggerNewSession)
+		}
+		// `insecureRootCapabilities` optional argument
+		if !querybuilder.IsZeroValue(opts[i].InsecureRootCapabilities) {
+			q = q.Arg("insecureRootCapabilities", opts[i].InsecureRootCapabilities)
+		}
+		// `expand` optional argument
+		if !querybuilder.IsZeroValue(opts[i].Expand) {
+			q = q.Arg("expand", opts[i].Expand)
+		}
+		// `noInit` optional argument
+		if !querybuilder.IsZeroValue(opts[i].NoInit) {
+			q = q.Arg("noInit", opts[i].NoInit)
+		}
+	}
+
+	return &ServiceEndpoint{
+		query:     q,
+		refetchID: r.refetchID,
+	}
+}
+
 // ContainerAsTarballOpts contains options for Container.AsTarball
 type ContainerAsTarballOpts struct {
 	// Identifiers for other platform specific containers.
@@ -4194,6 +4283,8 @@ type ContainerFromOpts struct {
 	InsecureSkipTLSVerify bool
 	// Ignore the workspace lockfile for this lookup.
 	NoLock bool
+	// Use this provider exclusively for registry authentication during this operation.
+	RegistryAuthProvider *ContainerRegistryAuthProvider
 }
 
 // Download a container image, and apply it to the container state. All previous state will be lost.
@@ -4219,6 +4310,10 @@ func (r *Container) From(address string, opts ...ContainerFromOpts) *Container {
 		// `noLock` optional argument
 		if !querybuilder.IsZeroValue(opts[i].NoLock) {
 			q = q.Arg("noLock", opts[i].NoLock)
+		}
+		// `registryAuthProvider` optional argument
+		if !querybuilder.IsZeroValue(opts[i].RegistryAuthProvider) {
+			q = q.Arg("registryAuthProvider", opts[i].RegistryAuthProvider)
 		}
 	}
 	q = q.Arg("address", address)
@@ -4481,6 +4576,8 @@ type ContainerPublishOpts struct {
 	//
 	// Formatted in seconds following Unix epoch (e.g., 1672531199). File timestamps in every layer and the image's creation times that are later than this are set to it, as with BuildKit's rewrite-timestamp and SOURCE_DATE_EPOCH. Every layer is rewritten, so this costs time on each export.
 	SourceDateEpoch int
+	// Use this provider exclusively for registry authentication during this operation.
+	RegistryAuthProvider *ContainerRegistryAuthProvider
 }
 
 // Package the container state as an OCI image, and publish it to a registry
@@ -4519,6 +4616,10 @@ func (r *Container) Publish(ctx context.Context, address string, opts ...Contain
 		// `sourceDateEpoch` optional argument
 		if !querybuilder.IsZeroValue(opts[i].SourceDateEpoch) {
 			q = q.Arg("sourceDateEpoch", opts[i].SourceDateEpoch)
+		}
+		// `registryAuthProvider` optional argument
+		if !querybuilder.IsZeroValue(opts[i].RegistryAuthProvider) {
+			q = q.Arg("registryAuthProvider", opts[i].RegistryAuthProvider)
 		}
 	}
 	q = q.Arg("address", address)
@@ -4711,6 +4812,8 @@ type ContainerUpOpts struct {
 	//
 	// This should only be used if the user requires that their exec process be the pid 1 process in the container. Otherwise it may result in unexpected behavior.
 	NoInit bool
+	// Listen on all host interfaces (0.0.0.0). Other machines can then connect to the forwarded ports.
+	AllInterfaces bool
 }
 
 // Starts a Service and creates a tunnel that forwards traffic from the caller's network to that service.
@@ -4761,6 +4864,10 @@ func (r *Container) Up(ctx context.Context, opts ...ContainerUpOpts) error {
 		// `noInit` optional argument
 		if !querybuilder.IsZeroValue(opts[i].NoInit) {
 			q = q.Arg("noInit", opts[i].NoInit)
+		}
+		// `allInterfaces` optional argument
+		if !querybuilder.IsZeroValue(opts[i].AllInterfaces) {
+			q = q.Arg("allInterfaces", opts[i].AllInterfaces)
 		}
 	}
 
@@ -5149,6 +5256,8 @@ type ContainerWithExposedPortOpts struct {
 	Description string
 	// Skip the health check when run as a service.
 	ExperimentalSkipHealthcheck bool
+	// The endpoint name when the container runs as a service. Defaults to the protocol and port number, for example "tcp-80".
+	Name string
 }
 
 // Expose a network port. Like EXPOSE in Dockerfile (but with healthcheck support)
@@ -5173,8 +5282,27 @@ func (r *Container) WithExposedPort(port int, opts ...ContainerWithExposedPortOp
 		if !querybuilder.IsZeroValue(opts[i].ExperimentalSkipHealthcheck) {
 			q = q.Arg("experimentalSkipHealthcheck", opts[i].ExperimentalSkipHealthcheck)
 		}
+		// `name` optional argument
+		if !querybuilder.IsZeroValue(opts[i].Name) {
+			q = q.Arg("name", opts[i].Name)
+		}
 	}
 	q = q.Arg("port", port)
+
+	return &Container{
+		query:     q,
+		refetchID: r.refetchID,
+	}
+}
+
+// Expose a unix socket when the container runs as a service. An OCI label keeps it, so that a published image keeps it.
+//
+// The service gets an endpoint for it, named for its file name without extension: "/run/docker.sock" is "docker".
+//
+// The service is ready only when the socket accepts connections.
+func (r *Container) WithExposedUnixSocket(path string) *Container {
+	q := r.query.Select("withExposedUnixSocket")
+	q = q.Arg("path", path)
 
 	return &Container{
 		query:     q,
@@ -5741,6 +5869,31 @@ func (r *Container) WithServiceBinding(alias string, service *Service) *Containe
 	}
 }
 
+// ContainerWithServiceEndpointVariableOpts contains options for Container.WithServiceEndpointVariable
+type ContainerWithServiceEndpointVariableOpts struct {
+	// The URL scheme. Default: the appProtocol of the endpoint. With no scheme, the value is "host:port".
+	Scheme string
+}
+
+// Set an environment variable to the URL of an endpoint of a bound service, for example "http://http.api:8080".
+func (r *Container) WithServiceEndpointVariable(name string, alias string, endpoint string, opts ...ContainerWithServiceEndpointVariableOpts) *Container {
+	q := r.query.Select("withServiceEndpointVariable")
+	for i := len(opts) - 1; i >= 0; i-- {
+		// `scheme` optional argument
+		if !querybuilder.IsZeroValue(opts[i].Scheme) {
+			q = q.Arg("scheme", opts[i].Scheme)
+		}
+	}
+	q = q.Arg("name", name)
+	q = q.Arg("alias", alias)
+	q = q.Arg("endpoint", endpoint)
+
+	return &Container{
+		query:     q,
+		refetchID: r.refetchID,
+	}
+}
+
 // ContainerWithShellOpts contains options for Container.WithShell
 type ContainerWithShellOpts struct {
 	// Command arguments for batch use. The script is appended as one argument. Defaults to interactive followed by "-c".
@@ -6008,6 +6161,17 @@ func (r *Container) WithoutExposedPort(port int, opts ...ContainerWithoutExposed
 	}
 }
 
+// Unexpose a previously exposed unix socket.
+func (r *Container) WithoutExposedUnixSocket(path string) *Container {
+	q := r.query.Select("withoutExposedUnixSocket")
+	q = q.Arg("path", path)
+
+	return &Container{
+		query:     q,
+		refetchID: r.refetchID,
+	}
+}
+
 // ContainerWithoutFileOpts contains options for Container.WithoutFile
 type ContainerWithoutFileOpts struct {
 	// Replace "${VAR}" or "$VAR" in the value of path according to the current environment variables defined in the container (e.g. "/$VAR/foo.txt").
@@ -6203,6 +6367,87 @@ func (r *Container) AsNode() Node {
 // This is a local type conversion — no GraphQL call.
 func (r *Container) AsSyncer() Syncer {
 	return &SyncerClient{
+		query:     r.query,
+		refetchID: r.refetchID,
+	}
+}
+
+// A server that supplies credentials for container registries.
+type ContainerRegistryAuthProvider struct {
+	query *querybuilder.Selection
+	// refetchID is set when this object is built through a field marked
+	// @reevaluate: it fetches its ID on every use, so each use evaluates that
+	// field again.
+	refetchID bool
+
+	id *ID
+}
+
+func (r *ContainerRegistryAuthProvider) WithGraphQLQuery(q *querybuilder.Selection) *ContainerRegistryAuthProvider {
+	return &ContainerRegistryAuthProvider{
+		query: q,
+		// The query's origin is unknown: it may go through a field that
+		// must be reevaluated.
+		refetchID: true,
+	}
+}
+
+// withLoadedID is the ContainerRegistryAuthProvider that q, a query of the node whose
+// ID is id, selects, knowing that ID (Loaded).
+func (r *ContainerRegistryAuthProvider) withLoadedID(q *querybuilder.Selection, id ID) *ContainerRegistryAuthProvider {
+	return &ContainerRegistryAuthProvider{query: q, id: &id}
+}
+
+// A unique identifier for this ContainerRegistryAuthProvider.
+func (r *ContainerRegistryAuthProvider) ID(ctx context.Context) (ID, error) {
+	if r.id != nil {
+		return *r.id, nil
+	}
+	q := r.query.Select("id")
+
+	var response ID
+
+	q = q.Bind(&response)
+	if r.refetchID {
+		return response, q.Execute(ctx)
+	}
+	return memoizedID(ctx, r.query, func() (ID, error) {
+		err := q.Execute(ctx)
+		return response, err
+	})
+}
+
+// XXX_GraphQLType is an internal function. It returns the native GraphQL type name
+func (r *ContainerRegistryAuthProvider) XXX_GraphQLType() string {
+	return "ContainerRegistryAuthProvider"
+}
+
+// XXX_GraphQLIDType is an internal function. It returns the native GraphQL type name for the ID of this object
+func (r *ContainerRegistryAuthProvider) XXX_GraphQLIDType() string {
+	return "ID"
+}
+
+// XXX_GraphQLID is an internal function. It returns the underlying type ID
+func (r *ContainerRegistryAuthProvider) XXX_GraphQLID(ctx context.Context) (string, error) {
+	id, err := r.ID(ctx)
+	if err != nil {
+		return "", err
+	}
+	return string(id), nil
+}
+
+func (r *ContainerRegistryAuthProvider) MarshalJSON() ([]byte, error) {
+	id, err := r.ID(marshalCtx)
+	if err != nil {
+		return nil, err
+	}
+	return json.Marshal(id)
+}
+
+// AsNode returns this ContainerRegistryAuthProvider as a Node.
+// This is a local type conversion — no GraphQL call.
+func (r *ContainerRegistryAuthProvider) AsNode() Node {
+	return &NodeClient{
 		query:     r.query,
 		refetchID: r.refetchID,
 	}
@@ -11855,6 +12100,87 @@ func (r *GitCommit) AsNode() Node {
 	}
 }
 
+// A server that supplies credentials for an HTTP or HTTPS Git remote.
+type GitHTTPAuthProvider struct {
+	query *querybuilder.Selection
+	// refetchID is set when this object is built through a field marked
+	// @reevaluate: it fetches its ID on every use, so each use evaluates that
+	// field again.
+	refetchID bool
+
+	id *ID
+}
+
+func (r *GitHTTPAuthProvider) WithGraphQLQuery(q *querybuilder.Selection) *GitHTTPAuthProvider {
+	return &GitHTTPAuthProvider{
+		query: q,
+		// The query's origin is unknown: it may go through a field that
+		// must be reevaluated.
+		refetchID: true,
+	}
+}
+
+// withLoadedID is the GitHTTPAuthProvider that q, a query of the node whose
+// ID is id, selects, knowing that ID (Loaded).
+func (r *GitHTTPAuthProvider) withLoadedID(q *querybuilder.Selection, id ID) *GitHTTPAuthProvider {
+	return &GitHTTPAuthProvider{query: q, id: &id}
+}
+
+// A unique identifier for this GitHTTPAuthProvider.
+func (r *GitHTTPAuthProvider) ID(ctx context.Context) (ID, error) {
+	if r.id != nil {
+		return *r.id, nil
+	}
+	q := r.query.Select("id")
+
+	var response ID
+
+	q = q.Bind(&response)
+	if r.refetchID {
+		return response, q.Execute(ctx)
+	}
+	return memoizedID(ctx, r.query, func() (ID, error) {
+		err := q.Execute(ctx)
+		return response, err
+	})
+}
+
+// XXX_GraphQLType is an internal function. It returns the native GraphQL type name
+func (r *GitHTTPAuthProvider) XXX_GraphQLType() string {
+	return "GitHTTPAuthProvider"
+}
+
+// XXX_GraphQLIDType is an internal function. It returns the native GraphQL type name for the ID of this object
+func (r *GitHTTPAuthProvider) XXX_GraphQLIDType() string {
+	return "ID"
+}
+
+// XXX_GraphQLID is an internal function. It returns the underlying type ID
+func (r *GitHTTPAuthProvider) XXX_GraphQLID(ctx context.Context) (string, error) {
+	id, err := r.ID(ctx)
+	if err != nil {
+		return "", err
+	}
+	return string(id), nil
+}
+
+func (r *GitHTTPAuthProvider) MarshalJSON() ([]byte, error) {
+	id, err := r.ID(marshalCtx)
+	if err != nil {
+		return nil, err
+	}
+	return json.Marshal(id)
+}
+
+// AsNode returns this GitHTTPAuthProvider as a Node.
+// This is a local type conversion — no GraphQL call.
+func (r *GitHTTPAuthProvider) AsNode() Node {
+	return &NodeClient{
+		query:     r.query,
+		refetchID: r.refetchID,
+	}
+}
+
 // A receipt for a completed Git push. Reading or replaying the receipt does not push again.
 type GitPushResult struct {
 	query *querybuilder.Selection
@@ -13460,37 +13786,27 @@ func (r *Host) Service(ports []PortForward, opts ...HostServiceOpts) *Service {
 
 // HostTunnelOpts contains options for Host.Tunnel
 type HostTunnelOpts struct {
-	// Map each service port to the same port on the host, as if the service were running natively.
-	//
-	// Note: enabling may result in port conflicts.
-	Native bool
-	// Configure explicit port forwarding rules for the tunnel.
-	//
-	// If a port's frontend is unspecified or 0, a random port will be chosen by the host.
-	//
-	// If no ports are given, all of the service's ports are forwarded. If native is true, each port maps to the same port on the host. If native is false, each port maps to a random port chosen by the host.
-	//
-	// If ports are given and native is true, the ports are additive.
-	Ports []PortForward
+	// Listen on all host interfaces (0.0.0.0). Other machines can then connect to the TCP endpoints.
+	AllInterfaces bool
 }
 
-// Creates a tunnel that forwards traffic from the host to a service.
-func (r *Host) Tunnel(service *Service, opts ...HostTunnelOpts) *Service {
+// Make the TCP endpoints of a service available on the host, at their TCP ports.
+//
+// The tunnel listens on 127.0.0.1 by default. Port 0 selects a free host port.
+//
+// It fails for an endpoint at the forward level IP. It skips UDP endpoints.
+func (r *Host) Tunnel(service *Service, opts ...HostTunnelOpts) *HostTunnel {
 	assertNotNil("service", service)
 	q := r.query.Select("tunnel")
 	for i := len(opts) - 1; i >= 0; i-- {
-		// `native` optional argument
-		if !querybuilder.IsZeroValue(opts[i].Native) {
-			q = q.Arg("native", opts[i].Native)
-		}
-		// `ports` optional argument
-		if !querybuilder.IsZeroValue(opts[i].Ports) {
-			q = q.Arg("ports", opts[i].Ports)
+		// `allInterfaces` optional argument
+		if !querybuilder.IsZeroValue(opts[i].AllInterfaces) {
+			q = q.Arg("allInterfaces", opts[i].AllInterfaces)
 		}
 	}
 	q = q.Arg("service", service)
 
-	return &Service{
+	return &HostTunnel{
 		query:     q,
 		refetchID: r.refetchID,
 	}
@@ -13510,6 +13826,128 @@ func (r *Host) UnixSocket(path string) *Socket {
 // AsNode returns this Host as a Node.
 // This is a local type conversion — no GraphQL call.
 func (r *Host) AsNode() Node {
+	return &NodeClient{
+		query:     r.query,
+		refetchID: r.refetchID,
+	}
+}
+
+// The TCP endpoints of a service, available on the host of the client.
+type HostTunnel struct {
+	query *querybuilder.Selection
+	// refetchID is set when this object is built through a field marked
+	// @reevaluate: it fetches its ID on every use, so each use evaluates that
+	// field again.
+	refetchID bool
+
+	address *string
+	id      *ID
+	start   *ID
+	stop    *Void
+}
+
+func (r *HostTunnel) WithGraphQLQuery(q *querybuilder.Selection) *HostTunnel {
+	return &HostTunnel{
+		query: q,
+		// The query's origin is unknown: it may go through a field that
+		// must be reevaluated.
+		refetchID: true,
+	}
+}
+
+// withLoadedID is the HostTunnel that q, a query of the node whose
+// ID is id, selects, knowing that ID (Loaded).
+func (r *HostTunnel) withLoadedID(q *querybuilder.Selection, id ID) *HostTunnel {
+	return &HostTunnel{query: q, id: &id}
+}
+
+// The local address of an endpoint, for example "127.0.0.1:54112", even when the tunnel listens on all interfaces. This starts the tunnel if needed.
+func (r *HostTunnel) Address(ctx context.Context, endpoint string) (string, error) {
+	if r.address != nil {
+		return *r.address, nil
+	}
+	q := r.query.Select("address")
+	q = q.Arg("endpoint", endpoint)
+
+	var response string
+
+	q = q.Bind(&response)
+	return response, q.Execute(ctx)
+}
+
+// A unique identifier for this HostTunnel.
+func (r *HostTunnel) ID(ctx context.Context) (ID, error) {
+	if r.id != nil {
+		return *r.id, nil
+	}
+	q := r.query.Select("id")
+
+	var response ID
+
+	q = q.Bind(&response)
+	if r.refetchID {
+		return response, q.Execute(ctx)
+	}
+	return memoizedID(ctx, r.query, func() (ID, error) {
+		err := q.Execute(ctx)
+		return response, err
+	})
+}
+
+// XXX_GraphQLType is an internal function. It returns the native GraphQL type name
+func (r *HostTunnel) XXX_GraphQLType() string {
+	return "HostTunnel"
+}
+
+// XXX_GraphQLIDType is an internal function. It returns the native GraphQL type name for the ID of this object
+func (r *HostTunnel) XXX_GraphQLIDType() string {
+	return "ID"
+}
+
+// XXX_GraphQLID is an internal function. It returns the underlying type ID
+func (r *HostTunnel) XXX_GraphQLID(ctx context.Context) (string, error) {
+	id, err := r.ID(ctx)
+	if err != nil {
+		return "", err
+	}
+	return string(id), nil
+}
+
+func (r *HostTunnel) MarshalJSON() ([]byte, error) {
+	id, err := r.ID(marshalCtx)
+	if err != nil {
+		return nil, err
+	}
+	return json.Marshal(id)
+}
+
+// Start the tunnel.
+func (r *HostTunnel) Start(ctx context.Context) (*HostTunnel, error) {
+	q := r.query.Select("start")
+
+	var id ID
+	if err := q.Bind(&id).Execute(ctx); err != nil {
+		return nil, err
+	}
+	return &HostTunnel{
+		query: selectNode(q.Root(), id, "HostTunnel"),
+		id:    &id,
+	}, nil
+}
+
+// Stop the tunnel.
+func (r *HostTunnel) Stop(ctx context.Context) error {
+	if r.stop != nil {
+		return nil
+	}
+	q := r.query.Select("stop")
+
+	return q.Execute(ctx)
+}
+
+// AsNode returns this HostTunnel as a Node.
+// This is a local type conversion — no GraphQL call.
+func (r *HostTunnel) AsNode() Node {
 	return &NodeClient{
 		query:     r.query,
 		refetchID: r.refetchID,
@@ -19098,6 +19536,7 @@ type Query struct {
 	id               *ID
 	serveModule      *Void
 	setSessionTitle  *Void
+	socketListener   *ID
 	version          *string
 }
 
@@ -19266,6 +19705,18 @@ func (r *Query) Container(opts ...ContainerOpts) *Container {
 	}
 
 	return &Container{
+		query:     q,
+		refetchID: r.refetchID,
+	}
+}
+
+// Use a server on this socket to obtain container registry credentials on demand.
+func (r *Query) ContainerRegistryAuthProvider(socket *Socket) *ContainerRegistryAuthProvider {
+	assertNotNil("socket", socket)
+	q := r.query.Select("containerRegistryAuthProvider")
+	q = q.Arg("socket", socket)
+
+	return &ContainerRegistryAuthProvider{
 		query:     q,
 		refetchID: r.refetchID,
 	}
@@ -19534,6 +19985,8 @@ type GitOpts struct {
 	HTTPAuthHeader *Secret
 	// A service which must be started before the repo is fetched.
 	ExperimentalServiceHost *Service
+	// Ask this provider for HTTP credentials for this remote. Cannot be combined with other authentication options.
+	HTTPAuthProvider *GitHTTPAuthProvider
 }
 
 // Queries a Git repository.
@@ -19568,10 +20021,26 @@ func (r *Query) Git(url string, opts ...GitOpts) *GitRepository {
 		if !querybuilder.IsZeroValue(opts[i].ExperimentalServiceHost) {
 			q = q.Arg("experimentalServiceHost", opts[i].ExperimentalServiceHost)
 		}
+		// `httpAuthProvider` optional argument
+		if !querybuilder.IsZeroValue(opts[i].HTTPAuthProvider) {
+			q = q.Arg("httpAuthProvider", opts[i].HTTPAuthProvider)
+		}
 	}
 	q = q.Arg("url", url)
 
 	return &GitRepository{
+		query:     q,
+		refetchID: r.refetchID,
+	}
+}
+
+// Use a server on this socket to obtain Git HTTP credentials on demand.
+func (r *Query) GitHTTPAuthProvider(socket *Socket) *GitHTTPAuthProvider {
+	assertNotNil("socket", socket)
+	q := r.query.Select("gitHttpAuthProvider")
+	q = q.Arg("socket", socket)
+
+	return &GitHTTPAuthProvider{
 		query:     q,
 		refetchID: r.refetchID,
 	}
@@ -19917,6 +20386,16 @@ func (r *Query) ServeModule(ctx context.Context, address string, opts ...ServeMo
 	return q.Execute(ctx)
 }
 
+// A service with no endpoints. Add endpoints with Service.withEndpoint.
+func (r *Query) Service() *Service {
+	q := r.query.Select("service")
+
+	return &Service{
+		query:     q,
+		refetchID: r.refetchID,
+	}
+}
+
 // Sets a secret given a user defined name to its plaintext and returns the secret.
 //
 // The plaintext value is limited to a size of 128000 bytes.
@@ -19941,6 +20420,20 @@ func (r *Query) SetSessionTitle(ctx context.Context, title string) error {
 	q = q.Arg("title", title)
 
 	return q.Execute(ctx)
+}
+
+// Allocate a socket listener and return its ID. The SDK registers the server separately.
+func (r *Query) SocketListener(ctx context.Context) (*SocketListener, error) {
+	q := r.query.Select("socketListener")
+
+	var id ID
+	if err := q.Bind(&id).Execute(ctx); err != nil {
+		return nil, err
+	}
+	return &SocketListener{
+		query: selectNode(q.Root(), id, "SocketListener"),
+		id:    &id,
+	}, nil
 }
 
 // Creates source map metadata.
@@ -20876,7 +21369,7 @@ func (r *Secret) AsNode() Node {
 	}
 }
 
-// A content-addressed service providing TCP connectivity.
+// A set of named endpoints with one lifecycle. The service starts when a client needs one of its endpoints, and stops when no client needs it.
 type Service struct {
 	query *querybuilder.Selection
 	// refetchID is set when this object is built through a field marked
@@ -20884,7 +21377,6 @@ type Service struct {
 	// field again.
 	refetchID bool
 
-	endpoint *string
 	hostname *string
 	id       *ID
 	start    *ID
@@ -20916,36 +21408,44 @@ func (r *Service) withLoadedID(q *querybuilder.Selection, id ID) *Service {
 	return &Service{query: q, id: &id}
 }
 
-// ServiceEndpointOpts contains options for Service.Endpoint
-type ServiceEndpointOpts struct {
-	// The exposed port number for the endpoint
-	Port int
-	// Return a URL with the given scheme, eg. http for http://
-	Scheme string
+// The endpoint with this name.
+func (r *Service) EndpointByName(name string) *ServiceEndpoint {
+	q := r.query.Select("endpointByName")
+	q = q.Arg("name", name)
+
+	return &ServiceEndpoint{
+		query:     q,
+		refetchID: r.refetchID,
+	}
 }
 
-// Retrieves an endpoint that clients can use to reach this container.
-//
-// If no port is specified, the first exposed port is used. If none exist an error is returned.
-//
-// If a scheme is specified, a URL is returned. Otherwise, a host:port pair is returned.
-func (r *Service) Endpoint(ctx context.Context, opts ...ServiceEndpointOpts) (string, error) {
-	if r.endpoint != nil {
-		return *r.endpoint, nil
-	}
-	q := r.query.Select("endpoint")
-	for i := len(opts) - 1; i >= 0; i-- {
-		// `port` optional argument
-		if !querybuilder.IsZeroValue(opts[i].Port) {
-			q = q.Arg("port", opts[i].Port)
-		}
-		// `scheme` optional argument
-		if !querybuilder.IsZeroValue(opts[i].Scheme) {
-			q = q.Arg("scheme", opts[i].Scheme)
-		}
-	}
+// The endpoint with this Unix socket binding path. Fails if no endpoint or more than one endpoint matches.
+func (r *Service) EndpointByPath(path string) *ServiceEndpoint {
+	q := r.query.Select("endpointByPath")
+	q = q.Arg("path", path)
 
-	var response string
+	return &ServiceEndpoint{
+		query:     q,
+		refetchID: r.refetchID,
+	}
+}
+
+// The endpoint with this TCP binding port. Fails if no endpoint or more than one endpoint matches.
+func (r *Service) EndpointByPort(port int) *ServiceEndpoint {
+	q := r.query.Select("endpointByPort")
+	q = q.Arg("port", port)
+
+	return &ServiceEndpoint{
+		query:     q,
+		refetchID: r.refetchID,
+	}
+}
+
+// The names of the endpoints.
+func (r *Service) Endpoints(ctx context.Context) ([]string, error) {
+	q := r.query.Select("endpoints")
+
+	var response []string
 
 	q = q.Bind(&response)
 	return response, q.Execute(ctx)
@@ -21139,6 +21639,8 @@ type ServiceUpOpts struct {
 	Ports []PortForward
 	// Bind each tunnel port to a random port on the host.
 	Random bool
+	// Listen on all host interfaces (0.0.0.0). Other machines can then connect to the forwarded ports.
+	AllInterfaces bool
 }
 
 // Creates a tunnel that forwards traffic from the caller's network to this service.
@@ -21156,15 +21658,69 @@ func (r *Service) Up(ctx context.Context, opts ...ServiceUpOpts) error {
 		if !querybuilder.IsZeroValue(opts[i].Random) {
 			q = q.Arg("random", opts[i].Random)
 		}
+		// `allInterfaces` optional argument
+		if !querybuilder.IsZeroValue(opts[i].AllInterfaces) {
+			q = q.Arg("allInterfaces", opts[i].AllInterfaces)
+		}
 	}
 
 	return q.Execute(ctx)
+}
+
+// Add an endpoint, or replace the endpoint with this name.
+//
+// The endpoint keeps its backend: services that share endpoints of one container start that container one time.
+func (r *Service) WithEndpoint(name string, endpoint *ServiceEndpoint) *Service {
+	assertNotNil("endpoint", endpoint)
+	q := r.query.Select("withEndpoint")
+	q = q.Arg("name", name)
+	q = q.Arg("endpoint", endpoint)
+
+	return &Service{
+		query:     q,
+		refetchID: r.refetchID,
+	}
+}
+
+// Rename an endpoint. The new name must not belong to another endpoint.
+func (r *Service) WithEndpointName(oldName string, newName string) *Service {
+	q := r.query.Select("withEndpointName")
+	q = q.Arg("oldName", oldName)
+	q = q.Arg("newName", newName)
+
+	return &Service{
+		query:     q,
+		refetchID: r.refetchID,
+	}
 }
 
 // Configures a hostname which can be used by clients within the session to reach this container.
 func (r *Service) WithHostname(hostname string) *Service {
 	q := r.query.Select("withHostname")
 	q = q.Arg("hostname", hostname)
+
+	return &Service{
+		query:     q,
+		refetchID: r.refetchID,
+	}
+}
+
+// Set the TCP binding port of an existing endpoint. The server port stays the same.
+func (r *Service) WithTCPPort(name string, port int) *Service {
+	q := r.query.Select("withTcpPort")
+	q = q.Arg("name", name)
+	q = q.Arg("port", port)
+
+	return &Service{
+		query:     q,
+		refetchID: r.refetchID,
+	}
+}
+
+// Remove the endpoint with this name.
+func (r *Service) WithoutEndpoint(name string) *Service {
+	q := r.query.Select("withoutEndpoint")
+	q = q.Arg("name", name)
 
 	return &Service{
 		query:     q,
@@ -21190,7 +21746,232 @@ func (r *Service) AsSyncer() Syncer {
 	}
 }
 
-// A Unix or TCP/IP socket that can be mounted into a container.
+// One way to connect to a service: a port, a unix socket, a stdio server, or any socket. A backend serves it, and a binding puts it in a network.
+type ServiceEndpoint struct {
+	query *querybuilder.Selection
+	// refetchID is set when this object is built through a field marked
+	// @reevaluate: it fetches its ID on every use, so each use evaluates that
+	// field again.
+	refetchID bool
+
+	appProtocol  *string
+	forwardLevel *ForwardLevel
+	id           *ID
+	tcpPort      *int
+	unixPath     *string
+}
+type WithServiceEndpointFunc func(r *ServiceEndpoint) *ServiceEndpoint
+
+// With calls the provided function with current ServiceEndpoint.
+//
+// This is useful for reusability and readability by not breaking the calling chain.
+func (r *ServiceEndpoint) With(f WithServiceEndpointFunc) *ServiceEndpoint {
+	return f(r)
+}
+
+func (r *ServiceEndpoint) WithGraphQLQuery(q *querybuilder.Selection) *ServiceEndpoint {
+	return &ServiceEndpoint{
+		query: q,
+		// The query's origin is unknown: it may go through a field that
+		// must be reevaluated.
+		refetchID: true,
+	}
+}
+
+// withLoadedID is the ServiceEndpoint that q, a query of the node whose
+// ID is id, selects, knowing that ID (Loaded).
+func (r *ServiceEndpoint) withLoadedID(q *querybuilder.Selection, id ID) *ServiceEndpoint {
+	return &ServiceEndpoint{query: q, id: &id}
+}
+
+// The IANA service name of the protocol, for example "http". It gives the URL scheme and the default TCP port.
+func (r *ServiceEndpoint) AppProtocol(ctx context.Context) (string, error) {
+	if r.appProtocol != nil {
+		return *r.appProtocol, nil
+	}
+	q := r.query.Select("appProtocol")
+
+	var response string
+
+	q = q.Bind(&response)
+	return response, q.Execute(ctx)
+}
+
+// How a binding can forward the endpoint. Default: ANY_PROTOCOL. A UDP port is always IP.
+func (r *ServiceEndpoint) ForwardLevel(ctx context.Context) (ForwardLevel, error) {
+	if r.forwardLevel != nil {
+		return *r.forwardLevel, nil
+	}
+	q := r.query.Select("forwardLevel")
+
+	var response ForwardLevel
+
+	q = q.Bind(&response)
+	return response, q.Execute(ctx)
+}
+
+// A unique identifier for this ServiceEndpoint.
+func (r *ServiceEndpoint) ID(ctx context.Context) (ID, error) {
+	if r.id != nil {
+		return *r.id, nil
+	}
+	q := r.query.Select("id")
+
+	var response ID
+
+	q = q.Bind(&response)
+	if r.refetchID {
+		return response, q.Execute(ctx)
+	}
+	return memoizedID(ctx, r.query, func() (ID, error) {
+		err := q.Execute(ctx)
+		return response, err
+	})
+}
+
+// XXX_GraphQLType is an internal function. It returns the native GraphQL type name
+func (r *ServiceEndpoint) XXX_GraphQLType() string {
+	return "ServiceEndpoint"
+}
+
+// XXX_GraphQLIDType is an internal function. It returns the native GraphQL type name for the ID of this object
+func (r *ServiceEndpoint) XXX_GraphQLIDType() string {
+	return "ID"
+}
+
+// XXX_GraphQLID is an internal function. It returns the underlying type ID
+func (r *ServiceEndpoint) XXX_GraphQLID(ctx context.Context) (string, error) {
+	id, err := r.ID(ctx)
+	if err != nil {
+		return "", err
+	}
+	return string(id), nil
+}
+
+func (r *ServiceEndpoint) MarshalJSON() ([]byte, error) {
+	id, err := r.ID(marshalCtx)
+	if err != nil {
+		return nil, err
+	}
+	return json.Marshal(id)
+}
+
+// The socket of the endpoint. Connect to it from native code, or mount it with Container.withUnixSocket.
+//
+// It fails at the forward level IP.
+func (r *ServiceEndpoint) Socket() *Socket {
+	q := r.query.Select("socket")
+
+	return &Socket{
+		query:     q,
+		refetchID: r.refetchID,
+	}
+}
+
+// The port of a TCP binding. 0 is a random port. Null is no TCP binding.
+//
+// Default: the port of the server, or the port of appProtocol.
+func (r *ServiceEndpoint) TCPPort(ctx context.Context) (int, error) {
+	if r.tcpPort != nil {
+		return *r.tcpPort, nil
+	}
+	q := r.query.Select("tcpPort")
+
+	var response int
+
+	q = q.Bind(&response)
+	return response, q.Execute(ctx)
+}
+
+// The path of a unix socket binding. Null is no unix socket binding.
+//
+// Default: the path of the server, for a unix socket.
+func (r *ServiceEndpoint) UnixPath(ctx context.Context) (string, error) {
+	if r.unixPath != nil {
+		return *r.unixPath, nil
+	}
+	q := r.query.Select("unixPath")
+
+	var response string
+
+	q = q.Bind(&response)
+	return response, q.Execute(ctx)
+}
+
+// Set the IANA service name of the protocol.
+func (r *ServiceEndpoint) WithAppProtocol(protocol string) *ServiceEndpoint {
+	q := r.query.Select("withAppProtocol")
+	q = q.Arg("protocol", protocol)
+
+	return &ServiceEndpoint{
+		query:     q,
+		refetchID: r.refetchID,
+	}
+}
+
+// Set how a binding can forward the endpoint. A setting that breaks the level fails.
+func (r *ServiceEndpoint) WithForwardLevel(level ForwardLevel) *ServiceEndpoint {
+	q := r.query.Select("withForwardLevel")
+	q = q.Arg("level", level)
+
+	return &ServiceEndpoint{
+		query:     q,
+		refetchID: r.refetchID,
+	}
+}
+
+// Set the port of a TCP binding.
+func (r *ServiceEndpoint) WithTCPPort(port int) *ServiceEndpoint {
+	q := r.query.Select("withTcpPort")
+	q = q.Arg("port", port)
+
+	return &ServiceEndpoint{
+		query:     q,
+		refetchID: r.refetchID,
+	}
+}
+
+// Set the path of a unix socket binding.
+func (r *ServiceEndpoint) WithUnixPath(path string) *ServiceEndpoint {
+	q := r.query.Select("withUnixPath")
+	q = q.Arg("path", path)
+
+	return &ServiceEndpoint{
+		query:     q,
+		refetchID: r.refetchID,
+	}
+}
+
+// Remove the TCP binding.
+func (r *ServiceEndpoint) WithoutTCPPort() *ServiceEndpoint {
+	q := r.query.Select("withoutTcpPort")
+
+	return &ServiceEndpoint{
+		query:     q,
+		refetchID: r.refetchID,
+	}
+}
+
+// Remove the unix socket binding.
+func (r *ServiceEndpoint) WithoutUnixPath() *ServiceEndpoint {
+	q := r.query.Select("withoutUnixPath")
+
+	return &ServiceEndpoint{
+		query:     q,
+		refetchID: r.refetchID,
+	}
+}
+
+// AsNode returns this ServiceEndpoint as a Node.
+// This is a local type conversion — no GraphQL call.
+func (r *ServiceEndpoint) AsNode() Node {
+	return &NodeClient{
+		query:     r.query,
+		refetchID: r.refetchID,
+	}
+}
+
+// A Unix or TCP/IP socket that can be mounted into a container, or that a client can connect to.
 type Socket struct {
 	query *querybuilder.Selection
 	// refetchID is set when this object is built through a field marked
@@ -21214,6 +21995,16 @@ func (r *Socket) WithGraphQLQuery(q *querybuilder.Selection) *Socket {
 // ID is id, selects, knowing that ID (Loaded).
 func (r *Socket) withLoadedID(q *querybuilder.Selection, id ID) *Socket {
 	return &Socket{query: q, id: &id}
+}
+
+// An endpoint that connects to this socket. Add it to a service with Service.withEndpoint.
+func (r *Socket) AsServiceEndpoint() *ServiceEndpoint {
+	q := r.query.Select("asServiceEndpoint")
+
+	return &ServiceEndpoint{
+		query:     q,
+		refetchID: r.refetchID,
+	}
 }
 
 // A unique identifier for this Socket.
@@ -21265,6 +22056,97 @@ func (r *Socket) MarshalJSON() ([]byte, error) {
 // AsNode returns this Socket as a Node.
 // This is a local type conversion — no GraphQL call.
 func (r *Socket) AsNode() Node {
+	return &NodeClient{
+		query:     r.query,
+		refetchID: r.refetchID,
+	}
+}
+
+// The right to serve a socket in this session. Share its socket with clients.
+type SocketListener struct {
+	query *querybuilder.Selection
+	// refetchID is set when this object is built through a field marked
+	// @reevaluate: it fetches its ID on every use, so each use evaluates that
+	// field again.
+	refetchID bool
+
+	id *ID
+}
+
+func (r *SocketListener) WithGraphQLQuery(q *querybuilder.Selection) *SocketListener {
+	return &SocketListener{
+		query: q,
+		// The query's origin is unknown: it may go through a field that
+		// must be reevaluated.
+		refetchID: true,
+	}
+}
+
+// withLoadedID is the SocketListener that q, a query of the node whose
+// ID is id, selects, knowing that ID (Loaded).
+func (r *SocketListener) withLoadedID(q *querybuilder.Selection, id ID) *SocketListener {
+	return &SocketListener{query: q, id: &id}
+}
+
+// A unique identifier for this SocketListener.
+func (r *SocketListener) ID(ctx context.Context) (ID, error) {
+	if r.id != nil {
+		return *r.id, nil
+	}
+	q := r.query.Select("id")
+
+	var response ID
+
+	q = q.Bind(&response)
+	if r.refetchID {
+		return response, q.Execute(ctx)
+	}
+	return memoizedID(ctx, r.query, func() (ID, error) {
+		err := q.Execute(ctx)
+		return response, err
+	})
+}
+
+// XXX_GraphQLType is an internal function. It returns the native GraphQL type name
+func (r *SocketListener) XXX_GraphQLType() string {
+	return "SocketListener"
+}
+
+// XXX_GraphQLIDType is an internal function. It returns the native GraphQL type name for the ID of this object
+func (r *SocketListener) XXX_GraphQLIDType() string {
+	return "ID"
+}
+
+// XXX_GraphQLID is an internal function. It returns the underlying type ID
+func (r *SocketListener) XXX_GraphQLID(ctx context.Context) (string, error) {
+	id, err := r.ID(ctx)
+	if err != nil {
+		return "", err
+	}
+	return string(id), nil
+}
+
+func (r *SocketListener) MarshalJSON() ([]byte, error) {
+	id, err := r.ID(marshalCtx)
+	if err != nil {
+		return nil, err
+	}
+	return json.Marshal(id)
+}
+
+// The socket that clients can connect to. It does not grant the right to serve.
+func (r *SocketListener) Socket() *Socket {
+	q := r.query.Select("socket")
+
+	return &Socket{
+		query:     q,
+		refetchID: r.refetchID,
+	}
+}
+
+// AsNode returns this SocketListener as a Node.
+// This is a local type conversion — no GraphQL call.
+func (r *SocketListener) AsNode() Node {
 	return &NodeClient{
 		query:     r.query,
 		refetchID: r.refetchID,
@@ -25280,6 +26162,104 @@ func (r *NodeClient) MarshalJSON() ([]byte, error) {
 	return json.Marshal(id)
 }
 
+// An object whose serve function accepts connections for the lifetime of a socket.
+type SocketServer interface {
+	DaggerObject
+	// Return a socket that starts this object's serve function on demand.
+	AsSocket() *Socket
+
+	ID(ctx context.Context) (ID, error)
+	// Serve connections until the engine stops the server.
+	Serve(ctx context.Context, listener *SocketListener) error
+}
+
+// SocketServerClient is the query-builder for the SocketServer interface.
+type SocketServerClient struct {
+	query *querybuilder.Selection
+	// refetchID is set when this object is built through a field marked
+	// @reevaluate: it fetches its ID on every use, so each use evaluates that
+	// field again.
+	refetchID bool
+
+	id    *ID
+	serve *Void
+}
+
+func (r *SocketServerClient) WithGraphQLQuery(q *querybuilder.Selection) *SocketServerClient {
+	return &SocketServerClient{
+		query: q,
+		// The query's origin is unknown: it may go through a field that
+		// must be reevaluated.
+		refetchID: true,
+	}
+}
+
+// Return a socket that starts this object's serve function on demand.
+func (r *SocketServerClient) AsSocket() *Socket {
+	q := r.query.Select("asSocket")
+
+	return &Socket{
+		query:     q,
+		refetchID: true,
+	}
+}
+
+func (r *SocketServerClient) ID(ctx context.Context) (ID, error) {
+	if r.id != nil {
+		return *r.id, nil
+	}
+	q := r.query.Select("id")
+
+	var response ID
+	q = q.Bind(&response)
+	if r.refetchID {
+		return response, q.Execute(ctx)
+	}
+	return memoizedID(ctx, r.query, func() (ID, error) {
+		err := q.Execute(ctx)
+		return response, err
+	})
+}
+
+// XXX_GraphQLType is an internal function. It returns the native GraphQL type name
+func (r *SocketServerClient) XXX_GraphQLType() string {
+	return "SocketServer"
+}
+
+// XXX_GraphQLIDType is an internal function. It returns the native GraphQL type name for the ID of this object
+func (r *SocketServerClient) XXX_GraphQLIDType() string {
+	return "ID"
+}
+
+// XXX_GraphQLID is an internal function. It returns the underlying type ID
+func (r *SocketServerClient) XXX_GraphQLID(ctx context.Context) (string, error) {
+	id, err := r.ID(ctx)
+	if err != nil {
+		return "", err
+	}
+	return string(id), nil
+}
+
+func (r *SocketServerClient) MarshalJSON() ([]byte, error) {
+	id, err := r.ID(marshalCtx)
+	if err != nil {
+		return nil, err
+	}
+	return json.Marshal(id)
+}
+
+// Serve connections until the engine stops the server.
+func (r *SocketServerClient) Serve(ctx context.Context, listener *SocketListener) error {
+	assertNotNil("listener", listener)
+	if r.serve != nil {
+		return nil
+	}
+	q := r.query.Select("serve")
+	q = q.Arg("listener", listener)
+
+	return q.Execute(ctx)
+}
+
 // An object that can be force-evaluated.
 //
 // Calling sync ensures that the object's entire dependency DAG has been evaluated, returning the object's ID once complete.
@@ -26188,6 +27168,83 @@ const (
 	FileTypeSymlink FileType = "SYMLINK"
 	// symlink file type
 	FileTypeSymlinkType FileType = FileTypeSymlink
+)
+
+// How a binding can forward a service endpoint. Each level permits less forwarding than the level before it.
+type ForwardLevel string
+
+func (ForwardLevel) IsEnum() {}
+
+func (v ForwardLevel) Name() string {
+	switch v {
+	case ForwardLevelAnyProtocol:
+		return "ANY_PROTOCOL"
+	case ForwardLevelTcpAnyPort:
+		return "TCP_ANY_PORT"
+	case ForwardLevelTcpSamePort:
+		return "TCP_SAME_PORT"
+	case ForwardLevelIp:
+		return "IP"
+	default:
+		return ""
+	}
+}
+
+func (v ForwardLevel) Value() string {
+	return string(v)
+}
+
+func (v *ForwardLevel) MarshalJSON() ([]byte, error) {
+	if *v == "" {
+		return []byte(`""`), nil
+	}
+	name := v.Name()
+	if name == "" {
+		return nil, fmt.Errorf("invalid enum value %q", *v)
+	}
+	return json.Marshal(name)
+}
+
+func (v *ForwardLevel) UnmarshalJSON(dt []byte) error {
+	var s string
+	if err := json.Unmarshal(dt, &s); err != nil {
+		return err
+	}
+	switch s {
+	case "":
+		*v = ""
+	case "ANY_PROTOCOL":
+		*v = ForwardLevelAnyProtocol
+	case "IP":
+		*v = ForwardLevelIp
+	case "TCP_ANY_PORT":
+		*v = ForwardLevelTcpAnyPort
+	case "TCP_SAME_PORT":
+		*v = ForwardLevelTcpSamePort
+	default:
+		return fmt.Errorf("invalid enum value %q", s)
+	}
+	return nil
+}
+
+const (
+	// Forwarding is permitted to a unix socket, to any TCP port, or to a native connection.
+	ForwardLevelAnyProtocol ForwardLevel = "ANY_PROTOCOL"
+
+	// Forwarding is permitted only to a TCP port.
+	//
+	// Use this for servers whose clients connect again to the same address, for example to follow URLs.
+	ForwardLevelTcpAnyPort ForwardLevel = "TCP_ANY_PORT"
+
+	// Forwarding is permitted only to a TCP port with the same number.
+	//
+	// Use this for servers that tell clients their port.
+	ForwardLevelTcpSamePort ForwardLevel = "TCP_SAME_PORT"
+
+	// Forwarding is permitted only at the IP layer: all ports, UDP, and the IP address of the client are kept.
+	//
+	// Use this for FTP, SIP, and access control by IP address. Only a port of a container can have this level.
+	ForwardLevelIp ForwardLevel = "IP"
 )
 
 // The behavior configured for function result caching.
@@ -27574,6 +28631,12 @@ func NewContainer(opts ...ContainerOpts) *Container {
 	return root.Container(opts...)
 }
 
+// Use a server on this socket to obtain container registry credentials on demand.
+func NewContainerRegistryAuthProvider(socket *Socket) *ContainerRegistryAuthProvider {
+	root := initRoot()
+	return root.ContainerRegistryAuthProvider(socket)
+}
+
 // The FunctionCall context that the SDK caller is currently executing in.
 //
 // If the caller is not currently executing in a function, this will return an error.
@@ -27672,6 +28735,12 @@ func NewGeneratedCode(code *Directory) *GeneratedCode {
 func Git(url string, opts ...GitOpts) *GitRepository {
 	root := initRoot()
 	return root.Git(url, opts...)
+}
+
+// Use a server on this socket to obtain Git HTTP credentials on demand.
+func NewGitHTTPAuthProvider(socket *Socket) *GitHTTPAuthProvider {
+	root := initRoot()
+	return root.GitHTTPAuthProvider(socket)
 }
 
 // Queries the host environment.
@@ -27776,6 +28845,12 @@ func ServeModule(ctx context.Context, address string, opts ...ServeModuleOpts) e
 	return root.ServeModule(ctx, address, opts...)
 }
 
+// A service with no endpoints. Add endpoints with Service.withEndpoint.
+func NewService() *Service {
+	root := initRoot()
+	return root.Service()
+}
+
 // Sets a secret given a user defined name to its plaintext and returns the secret.
 //
 // The plaintext value is limited to a size of 128000 bytes.
@@ -27792,6 +28867,12 @@ func SetSecret(name string, plaintext string) *Secret {
 func SetSessionTitle(ctx context.Context, title string) error {
 	root := initRoot()
 	return root.SetSessionTitle(ctx, title)
+}
+
+// Allocate a socket listener and return its ID. The SDK registers the server separately.
+func NewSocketListener(ctx context.Context) (*SocketListener, error) {
+	root := initRoot()
+	return root.SocketListener(ctx)
 }
 
 // Creates source map metadata.

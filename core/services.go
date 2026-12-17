@@ -85,11 +85,16 @@ type startingService struct {
 
 // RunningService represents a service that is actively running.
 type RunningService struct {
+	moduleSocket *Socket
+
 	// Key is the unique identifier for the service.
 	Key ServiceKey
 
 	// Host is the hostname used to reach the service.
 	Host string
+
+	// Endpoint name to the registered DNS name of its separate IP-level backend.
+	endpointFQDNs map[string]string
 
 	// Ports lists the ports bound by the service.
 	//
@@ -117,6 +122,10 @@ type RunningService struct {
 
 	// The runc container ID, if any
 	ContainerID string
+
+	// EndpointAddrs is the address of each endpoint of a host tunnel, by
+	// endpoint name.
+	EndpointAddrs map[string]string
 
 	refsMu                sync.Mutex
 	refs                  []bkcache.Ref
@@ -581,6 +590,10 @@ type Startable interface {
 }
 
 type ServiceStartOpts struct {
+	// Caller cancellation applies while acquiring dependencies or waiting
+	// for a socket listener. A running service has its own lifetime.
+	startupDone <-chan struct{}
+
 	ClientSpecific bool
 	IO             *ServiceIO
 
@@ -590,6 +603,22 @@ type ServiceStartOpts struct {
 	// back to the API span that created the service. The first valid one
 	// also routes the service's stdio logs to its row.
 	OriginSpanContexts []trace.SpanContext
+}
+
+// Restore caller cancellation while starting or waiting for a dependency.
+// Release this context as soon as the dependency has started.
+func (opts ServiceStartOpts) backendStartupContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithCancel(ctx)
+	if opts.startupDone != nil {
+		go func() {
+			select {
+			case <-opts.startupDone:
+				cancel()
+			case <-ctx.Done():
+			}
+		}()
+	}
+	return ctx, cancel
 }
 
 // Start starts the given service, returning the running service. If the
@@ -1367,6 +1396,7 @@ func (ss *Services) startWithKey(
 
 			defer close(start.done)
 
+			opts.startupDone = ctx.Done()
 			if err := svc.Start(svcCtx, running, key.Digest, opts); err != nil {
 				start.err = err
 				profOp.End(wcprof.OutcomeError)

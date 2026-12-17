@@ -46,60 +46,60 @@ source = "./entrypoint"
 	require.Nil(t, cfg.SDK)
 }
 
-// A version 2 manifest names the files outside the module directory that its
-// build reads, and writes them back in the same place.
-func TestModuleManifestV2Include(t *testing.T) {
+func TestParseNativeModuleManifest(t *testing.T) {
 	t.Parallel()
 
-	src := `name = "tiny"
-include = ["../../../go.mod", "../../../util/parallel/*.go", "!../../../util/parallel/*_test.go"]
-
-[entrypoint]
-  kind = "dang"
-  source = "./entrypoint"
-`
-	cfg, err := ParseModuleConfigForFilename([]byte(src), Filename)
-	require.NoError(t, err)
-	require.Equal(t, []string{"../../../go.mod", "../../../util/parallel/*.go", "!../../../util/parallel/*_test.go"}, cfg.Include)
-
-	out, err := MarshalModuleConfigForFilename(cfg, Filename)
-	require.NoError(t, err)
-	require.Equal(t, src, string(out))
+	for _, entrypoint := range []string{"kind = \"native\"\n", "kind = \"native\"\nsource = \"\"\n"} {
+		cfg, err := ParseModuleConfigForFilename([]byte("name = \"ci\"\n\n[entrypoint]\n"+entrypoint), Filename)
+		require.NoError(t, err)
+		require.Equal(t, "ci", cfg.Name)
+		require.Nil(t, cfg.Entrypoint)
+		require.Equal(t, &SDK{Source: "dang"}, cfg.SDK)
+		require.True(t, cfg.NativeManifest)
+	}
 }
 
-// A version 2 manifest that declares include replaces its entrypoint's
-// sources member, even with an empty list, so an empty include is read as
-// declared and written back; one without include stays without.
-func TestModuleManifestV2IncludeDeclared(t *testing.T) {
+// A version 2 manifest accepts an include key and ignores it, so a manifest
+// written for an engine that read it still loads, and the engine writes none
+// back: the entrypoint's sources member returns the files outside the module.
+func TestModuleManifestV2IncludeIgnored(t *testing.T) {
 	t.Parallel()
 
-	empty := `name = "tiny"
-include = []
+	for name, include := range map[string]string{
+		"patterns": `["../../../go.mod", "../../../util/parallel/*.go", "!../../../util/parallel/*_test.go"]`,
+		"empty":    `[]`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			cfg, err := ParseModuleConfigForFilename([]byte(`name = "tiny"
+include = `+include+`
 
 [entrypoint]
   kind = "dang"
   source = "./entrypoint"
-`
-	cfg, err := ParseModuleConfigForFilename([]byte(empty), Filename)
-	require.NoError(t, err)
-	require.True(t, cfg.IncludeDeclared)
-	require.Empty(t, cfg.Include)
-	out, err := MarshalModuleConfigForFilename(cfg, Filename)
-	require.NoError(t, err)
-	require.Equal(t, empty, string(out))
+`), Filename)
+			require.NoError(t, err)
+			require.NotNil(t, cfg.Entrypoint)
+			require.Empty(t, cfg.Include)
 
-	without := `name = "tiny"
+			out, err := MarshalModuleConfigForFilename(cfg, Filename)
+			require.NoError(t, err)
+			require.Equal(t, `name = "tiny"
 
 [entrypoint]
   kind = "dang"
   source = "./entrypoint"
-`
-	cfg, err = ParseModuleConfigForFilename([]byte(without), Filename)
-	require.NoError(t, err)
-	require.False(t, cfg.IncludeDeclared)
+`, string(out))
+		})
+	}
+}
 
-	// A fat manifest's include also serves the pre-v2 format, whose include
-	// never had to list what sources returns, so it doesn't replace sources.
+// A fat manifest's include also serves the pre-v2 format, so a version 2 read
+// still takes it, and the manifest is not written back with it.
+func TestFatModuleManifestKeepsInclude(t *testing.T) {
+	t.Parallel()
+
 	fat, err := ParseModuleConfigForFilename([]byte(`name = "tiny"
 include = ["../shared/*.txt"]
 
@@ -113,10 +113,6 @@ source = "go"
 	require.NoError(t, err)
 	require.NotNil(t, fat.Entrypoint)
 	require.Equal(t, []string{"../shared/*.txt"}, fat.Include)
-	require.False(t, fat.IncludeDeclared)
-	out, err = MarshalModuleConfigForFilename(cfg, Filename)
-	require.NoError(t, err)
-	require.Equal(t, without, string(out))
 }
 
 // A fat manifest's include applies to both formats, so a version 2 read takes
@@ -342,6 +338,16 @@ func TestParseModuleManifestV2RejectsInvalidFields(t *testing.T) {
 			name: "missing source",
 			cfg:  "name = \"tiny\"\n[entrypoint]\nkind = \"dang\"\n",
 			want: "requires entrypoint.source",
+		},
+		{
+			name: "native with source",
+			cfg:  "name = \"tiny\"\n[entrypoint]\nkind = \"native\"\nsource = \".\"\n",
+			want: "does not support entrypoint.source",
+		},
+		{
+			name: "native with dependencies",
+			cfg:  "name = \"tiny\"\n[entrypoint]\nkind = \"native\"\n[[dependencies]]\nname = \"dep\"\nsource = \"../dep\"\n",
+			want: "does not support dependencies",
 		},
 		{
 			name: "unknown field",

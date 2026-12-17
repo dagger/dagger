@@ -31,6 +31,7 @@ import (
 	bkconfig "github.com/dagger/dagger/internal/buildkit/cmd/buildkitd/config"
 	"github.com/dagger/dagger/internal/buildkit/util/bklog"
 	"github.com/dagger/dagger/internal/buildkit/util/disk"
+	"github.com/dagger/dagger/util/gitutil"
 	"github.com/gofrs/flock"
 	"github.com/google/uuid"
 	"github.com/moby/sys/reexec"
@@ -357,6 +358,14 @@ func signalContext() context.Context {
 }
 
 func main() { //nolint:gocyclo
+	if len(os.Args) == 3 && os.Args[1] == "git-credential" {
+		if err := gitutil.GitCredential(os.Args[2], os.Stdin, os.Stdout); err != nil {
+			// Do not ask any subsequent helper or include the provider error.
+			fmt.Fprintln(os.Stderr, "git HTTP credential lookup failed")
+			fmt.Fprintln(os.Stdout, "quit=true")
+		}
+		return
+	}
 	engineVersion := fmt.Sprintf("%s %s %s", engine.Version, engine.Tag, platforms.DefaultString())
 	cli.VersionPrinter = func(c *cli.Context) {
 		fmt.Println(engineVersion)
@@ -776,6 +785,7 @@ func newAPIServer(handler http.Handler) *http.Server {
 		// fails with `Post "http://dagger/query": unexpected EOF`.
 		Handler:   handler,
 		Protocols: protocols,
+		HTTP2:     engine.SessionHTTP2Config(),
 	}
 }
 
@@ -1234,7 +1244,9 @@ func setupNetwork(ctx context.Context, netName, netCIDR string, cidrSet bool) (*
 // session, and every other request to a client's session.
 func apiHandler(grpcServer, status, sessions http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.ProtoMajor == 2 && strings.HasPrefix(r.Header.Get("content-type"), "application/grpc") {
+		if r.ProtoMajor == 2 && strings.HasPrefix(r.Header.Get("content-type"), "application/grpc") &&
+			// A client's streams are calls of its session, as its queries are.
+			!strings.HasPrefix(r.URL.Path, engine.StreamPathPrefix) {
 			// The docs on grpcServer.ServeHTTP warn that some features are missing vs. serving fully "native" gRPC,
 			// but in practice it seems to work fine for us and only be relevant for some advanced features we don't use.
 			grpcServer.ServeHTTP(w, r)

@@ -6,6 +6,7 @@ import {
   RequestInit as NodeFetchRequestInit,
 } from "node-fetch"
 
+import { registerSession } from "../../socket.js"
 import { isBun, isDeno } from "../utils.js"
 
 type BunRequestInit = RequestInit & {
@@ -75,13 +76,14 @@ class CustomSetter {
 }
 
 export function createGQLClient(port: number, token: string): GraphQLClient {
+  const authorization = "Basic " + Buffer.from(token + ":").toString("base64")
   const client = new GraphQLClient(`http://127.0.0.1:${port}/query`, {
     // 1 week timeout so we should never hit that one.
     // This is to bypass the current graphql-request timeout, which depends on
     // node-fetch and is 5minutes by default.
     fetch: createFetchWithTimeout(1000 * 60 * 60 * 24 * 7),
     headers: {
-      Authorization: "Basic " + Buffer.from(token + ":").toString("base64"),
+      Authorization: authorization,
     },
     // Inject trace parent into the request headers so it can be correctly linked
     requestMiddleware: async (req) => {
@@ -95,5 +97,6 @@ export function createGQLClient(port: number, token: string): GraphQLClient {
     },
   })
 
+  registerSession(client, port, authorization)
   return client
 }

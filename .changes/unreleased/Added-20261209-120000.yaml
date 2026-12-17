@@ -1,0 +1,6 @@
+kind: Added
+body: 'Connect to a `Socket` from Go, Python or TypeScript through the Dagger session. Dial `ServiceEndpoint.socket` without opening a host port, or use `Container.withUnixSocket` to mount the socket in a container.'
+time: 2026-12-09T12:00:00Z
+custom:
+  Author: shykes
+  PR: "15454"

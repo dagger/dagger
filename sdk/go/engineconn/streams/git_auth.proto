@@ -1,0 +1,18 @@
+syntax = "proto3";
+
+package dagger.git.v1;
+option go_package = "dagger.io/dagger/engineconn/streams";
+
+// Resolves credentials for the exact HTTP(S) remote requested by Git.
+service GitHTTPAuth {
+  rpc GetGitCredential(GitCredentialRequest) returns (GitCredential);
+}
+
+message GitCredentialRequest {
+  string url = 1;
+}
+
+message GitCredential {
+  string username = 1;
+  string password = 2;
+}

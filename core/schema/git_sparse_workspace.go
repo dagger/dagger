@@ -10,6 +10,7 @@ import (
 
 	"github.com/dagger/dagger/core"
 	"github.com/dagger/dagger/core/modules"
+	dangv2 "github.com/dagger/dagger/core/sdk/dang/v2"
 	"github.com/dagger/dagger/core/workspace"
 	"github.com/dagger/dagger/dagql"
 	"github.com/dagger/dagger/engine/slog"
@@ -206,6 +207,33 @@ func gitWorkspaceModuleConfig(ctx context.Context, files *core.GitTreeFiles, dir
 		if err := (&moduleSourceSchema{}).initFromModConfig(data, src); err != nil {
 			return nil, err
 		}
+		if src.NativeManifest {
+			dangConfigPath := path.Join(dir, dangv2.ConfigFilename)
+			if err := files.Fetch(ctx, []string{dangConfigPath}); err != nil {
+				return nil, err
+			}
+			dangConfig, err := files.Read(ctx, dangConfigPath)
+			if err != nil {
+				return nil, err
+			}
+			src.ConfigDependencies, _, err = dangv2.NativeModuleDependencies(dangConfigPath, dangConfig)
+			if err != nil {
+				return nil, err
+			}
+		}
+		entrypointDeps, err := entrypointDangDependenciesFrom(src.Entrypoint,
+			func(p string) (bool, error) { return files.Has(path.Join(dir, p)), nil },
+			func(p string) ([]byte, error) {
+				p = path.Join(dir, p)
+				if err := files.Fetch(ctx, []string{p}); err != nil {
+					return nil, err
+				}
+				return files.Read(ctx, p)
+			})
+		if err != nil {
+			return nil, err
+		}
+		src.ConfigDependencies = append(src.ConfigDependencies, entrypointDeps...)
 		return src, nil
 	}
 	return nil, nil

@@ -23,7 +23,9 @@ import (
 	"sync/atomic"
 	"time"
 
+	"dagger.io/dagger/engineconn/streams"
 	"github.com/Khan/genqlient/graphql"
+	"github.com/dagger/dagger/engine/session/sockets"
 	controlapi "github.com/dagger/dagger/internal/buildkit/api/services/control"
 	bkclient "github.com/dagger/dagger/internal/buildkit/client"
 	bkauth "github.com/dagger/dagger/internal/buildkit/session/auth"
@@ -215,6 +217,7 @@ type Params struct {
 }
 
 type Client struct {
+	nativeServers sockets.Router
 	Params
 
 	eg *errgroup.Group
@@ -791,6 +794,7 @@ func (c *Client) startSession(ctx context.Context) (rerr error) {
 		}
 	}()
 
+	attachables = append(attachables, &c.nativeServers)
 	c.sessionSrv, err = ConnectSessionAttachables(ctx,
 		sessionConn,
 		c.AppendHTTPRequestHeaders(http.Header{}),
@@ -881,6 +885,7 @@ func (c *Client) startE2ESession(ctx context.Context, callerSessionConn *grpc.Cl
 		pipe.NewPipeProxy(pipe.NewPipeClient(callerSessionConn)),
 		prompt.NewPromptProxy(prompt.NewPromptClient(callerSessionConn)),
 		store.NewStoreProxy(callerSessionConn),
+		&sockets.Router{Upstream: callerSessionConn},
 	}
 
 	sessionConn, err := c.DialContext(ctx, "", "")
@@ -1943,6 +1948,11 @@ func (c *Client) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if r.URL.Path == streams.ServerPath {
+		c.nativeServers.ServeHTTP(w, r)
+		return
+	}
+
 	// A child that is a Dagger client itself, such as the CLI, sends its own
 	// client metadata. Pass it on as this client's child, so the engine serves
 	// it as a nested client of this one, with a lifetime of its own, rather
@@ -1993,7 +2003,10 @@ func (c *Client) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	_, err = io.Copy(writeFlusher{w}, resp.Body)
 	if err != nil && !errors.Is(err, context.Canceled) {
-		panic(err) // don't write header because we already wrote to the body, which isn't allowed
+		// The headers are sent already: abort the response, so the client
+		// sees an error rather than a clean end. A stream that its client
+		// resets ends here too, so do not log a stack trace.
+		panic(http.ErrAbortHandler)
 	}
 	// Forward trailers, such as the status of a gRPC call. They are known
 	// only once the body is read.

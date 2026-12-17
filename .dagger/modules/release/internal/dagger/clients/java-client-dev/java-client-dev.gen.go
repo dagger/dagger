@@ -311,6 +311,291 @@ func (r *JavaClientDevEngineChecks) AsNode() Node {
 	return new(NodeClient).WithGraphQLQuery(r.query)
 }
 
+// a DateTime as seen on a clock at a fixed UTC offset: its calendar date and time
+// of day there
+type JavaClientDevLocalDateTime struct { // java-client-dev (../../:0:0)
+	query *querybuilder.Selection
+
+	dateTime      *string
+	day           *int
+	dayKey        *string
+	hour          *int
+	id            *ID
+	millisecond   *int
+	minute        *int
+	month         *int
+	monthName     *string
+	offsetMinutes *int
+	second        *int
+	string_       *string
+	weekday       *int
+	weekdayName   *string
+	year          *int
+}
+type WithJavaClientDevLocalDateTimeFunc func(r *JavaClientDevLocalDateTime) *JavaClientDevLocalDateTime
+
+// With calls the provided function with current JavaClientDevLocalDateTime.
+//
+// This is useful for reusability and readability by not breaking the calling chain.
+func (r *JavaClientDevLocalDateTime) With(f WithJavaClientDevLocalDateTimeFunc) *JavaClientDevLocalDateTime {
+	return f(r)
+}
+
+func (r *JavaClientDevLocalDateTime) WithGraphQLQuery(q *querybuilder.Selection) *JavaClientDevLocalDateTime {
+	return &JavaClientDevLocalDateTime{
+		query: q,
+	}
+}
+
+// the instant
+func (r *JavaClientDevLocalDateTime) DateTime(ctx context.Context) (string, error) { // java-client-dev (../../:0:0)
+	if r.dateTime != nil {
+		return *r.dateTime, nil
+	}
+	q := r.query.Select("dateTime")
+
+	var response string
+
+	q = q.Bind(&response)
+	return response, q.Execute(ctx)
+}
+
+// the day of the month, from 1
+func (r *JavaClientDevLocalDateTime) Day(ctx context.Context) (int, error) { // java-client-dev (../../:0:0)
+	if r.day != nil {
+		return *r.day, nil
+	}
+	q := r.query.Select("day")
+
+	var response int
+
+	q = q.Bind(&response)
+	return response, q.Execute(ctx)
+}
+
+// the date as YYYY-MM-DD: a key for bucketing times by local day
+func (r *JavaClientDevLocalDateTime) DayKey(ctx context.Context) (string, error) { // java-client-dev (../../:0:0)
+	if r.dayKey != nil {
+		return *r.dayKey, nil
+	}
+	q := r.query.Select("dayKey")
+
+	var response string
+
+	q = q.Bind(&response)
+	return response, q.Execute(ctx)
+}
+
+// the hour, 0 through 23
+func (r *JavaClientDevLocalDateTime) Hour(ctx context.Context) (int, error) { // java-client-dev (../../:0:0)
+	if r.hour != nil {
+		return *r.hour, nil
+	}
+	q := r.query.Select("hour")
+
+	var response int
+
+	q = q.Bind(&response)
+	return response, q.Execute(ctx)
+}
+
+// A unique identifier for this JavaClientDevLocalDateTime.
+func (r *JavaClientDevLocalDateTime) ID(ctx context.Context) (ID, error) {
+	if r.id != nil {
+		return *r.id, nil
+	}
+	q := r.query.Select("id")
+
+	var response ID
+
+	q = q.Bind(&response)
+	return response, q.Execute(ctx)
+}
+
+// XXX_GraphQLType is an internal function. It returns the native GraphQL type name
+func (r *JavaClientDevLocalDateTime) XXX_GraphQLType() string {
+	return "JavaClientDevLocalDateTime"
+}
+
+// XXX_GraphQLIDType is an internal function. It returns the native GraphQL type name for the ID of this object
+func (r *JavaClientDevLocalDateTime) XXX_GraphQLIDType() string {
+	return "ID"
+}
+
+// XXX_GraphQLID is an internal function. It returns the underlying type ID
+func (r *JavaClientDevLocalDateTime) XXX_GraphQLID(ctx context.Context) (string, error) {
+	id, err := r.ID(ctx)
+	if err != nil {
+		return "", err
+	}
+	return string(id), nil
+}
+
+func (r *JavaClientDevLocalDateTime) MarshalJSON() ([]byte, error) {
+	id, err := r.ID(marshalCtx)
+	if err != nil {
+		return nil, err
+	}
+	return json.Marshal(id)
+}
+func (r *JavaClientDevLocalDateTime) UnmarshalJSON(bs []byte) error {
+	var id string
+	err := json.Unmarshal(bs, &id)
+	if err != nil {
+		return err
+	}
+	*r = JavaClientDevLocalDateTime{query: selectNode(Connect().QueryBuilder(), id, "JavaClientDevLocalDateTime")}
+	return nil
+}
+
+// the millisecond, 0 through 999
+func (r *JavaClientDevLocalDateTime) Millisecond(ctx context.Context) (int, error) { // java-client-dev (../../:0:0)
+	if r.millisecond != nil {
+		return *r.millisecond, nil
+	}
+	q := r.query.Select("millisecond")
+
+	var response int
+
+	q = q.Bind(&response)
+	return response, q.Execute(ctx)
+}
+
+// the minute, 0 through 59
+func (r *JavaClientDevLocalDateTime) Minute(ctx context.Context) (int, error) { // java-client-dev (../../:0:0)
+	if r.minute != nil {
+		return *r.minute, nil
+	}
+	q := r.query.Select("minute")
+
+	var response int
+
+	q = q.Bind(&response)
+	return response, q.Execute(ctx)
+}
+
+// the month, 1 (January) through 12
+func (r *JavaClientDevLocalDateTime) Month(ctx context.Context) (int, error) { // java-client-dev (../../:0:0)
+	if r.month != nil {
+		return *r.month, nil
+	}
+	q := r.query.Select("month")
+
+	var response int
+
+	q = q.Bind(&response)
+	return response, q.Execute(ctx)
+}
+
+// the month's English name, January through December
+func (r *JavaClientDevLocalDateTime) MonthName(ctx context.Context) (string, error) { // java-client-dev (../../:0:0)
+	if r.monthName != nil {
+		return *r.monthName, nil
+	}
+	q := r.query.Select("monthName")
+
+	var response string
+
+	q = q.Bind(&response)
+	return response, q.Execute(ctx)
+}
+
+// minutes the clock is ahead of UTC, negative behind it; construction raises
+// unless it is within ±23:59 and the local time within the years 0000 through
+// 9999
+func (r *JavaClientDevLocalDateTime) OffsetMinutes(ctx context.Context) (int, error) { // java-client-dev (../../:0:0)
+	if r.offsetMinutes != nil {
+		return *r.offsetMinutes, nil
+	}
+	q := r.query.Select("offsetMinutes")
+
+	var response int
+
+	q = q.Bind(&response)
+	return response, q.Execute(ctx)
+}
+
+// the second, 0 through 59
+func (r *JavaClientDevLocalDateTime) Second(ctx context.Context) (int, error) { // java-client-dev (../../:0:0)
+	if r.second != nil {
+		return *r.second, nil
+	}
+	q := r.query.Select("second")
+
+	var response int
+
+	q = q.Bind(&response)
+	return response, q.Execute(ctx)
+}
+
+// the start of this local day (midnight at this offset), as a LocalDateTime
+func (r *JavaClientDevLocalDateTime) StartOfDay() *JavaClientDevLocalDateTime { // java-client-dev (../../:0:0)
+	q := r.query.Select("startOfDay")
+
+	return &JavaClientDevLocalDateTime{
+		query: q,
+	}
+}
+
+// the time as RFC 3339 text at this offset (Z for UTC), with milliseconds
+// only when there are any
+func (r *JavaClientDevLocalDateTime) String(ctx context.Context) (string, error) { // java-client-dev (../../:0:0)
+	if r.string_ != nil {
+		return *r.string_, nil
+	}
+	q := r.query.Select("string")
+
+	var response string
+
+	q = q.Bind(&response)
+	return response, q.Execute(ctx)
+}
+
+// the day of the week, 0 (Sunday) through 6 (Saturday)
+func (r *JavaClientDevLocalDateTime) Weekday(ctx context.Context) (int, error) { // java-client-dev (../../:0:0)
+	if r.weekday != nil {
+		return *r.weekday, nil
+	}
+	q := r.query.Select("weekday")
+
+	var response int
+
+	q = q.Bind(&response)
+	return response, q.Execute(ctx)
+}
+
+// the weekday's English name, Sunday through Saturday
+func (r *JavaClientDevLocalDateTime) WeekdayName(ctx context.Context) (string, error) { // java-client-dev (../../:0:0)
+	if r.weekdayName != nil {
+		return *r.weekdayName, nil
+	}
+	q := r.query.Select("weekdayName")
+
+	var response string
+
+	q = q.Bind(&response)
+	return response, q.Execute(ctx)
+}
+
+// the year, 0 through 9999
+func (r *JavaClientDevLocalDateTime) Year(ctx context.Context) (int, error) { // java-client-dev (../../:0:0)
+	if r.year != nil {
+		return *r.year, nil
+	}
+	q := r.query.Select("year")
+
+	var response int
+
+	q = q.Bind(&response)
+	return response, q.Execute(ctx)
+}
+
+// AsNode returns this JavaClientDevLocalDateTime as a Node.
+// This is a local type conversion — no GraphQL call.
+func (r *JavaClientDevLocalDateTime) AsNode() Node {
+	return new(NodeClient).WithGraphQLQuery(r.query)
+}
+
 // JavaClientDevOpts contains options for Query.JavaClientDev
 type JavaClientDevOpts struct {
 	//

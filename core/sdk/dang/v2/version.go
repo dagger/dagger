@@ -4,13 +4,17 @@ import (
 	"context"
 	"fmt"
 	"maps"
+	"path"
 	"regexp"
 	"slices"
 	"strconv"
+	"strings"
 
 	"github.com/BurntSushi/toml"
 	"github.com/vito/dang/v2/pkg/dang"
 
+	"github.com/dagger/dagger/core/modules"
+	"github.com/dagger/dagger/core/workspace"
 	"github.com/dagger/dagger/engine"
 )
 
@@ -241,6 +245,85 @@ func resolveVersions(
 	versions.Dang = dang.VersionForConfig(ctx, &cfg)
 	versions.DangDeclared = !cfg.Dang.IsZero()
 	return versions, nil
+}
+
+// NativeModuleDependencies reads a native module's dang.toml, data, at
+// configPath (used in errors): its dependencies (see ModuleDependencies), and
+// the Dagger version it must declare since the manifest declares none.
+func NativeModuleDependencies(configPath string, data []byte) ([]*modules.ModuleConfigDependency, string, error) {
+	versions, err := ResolveModuleVersions(context.Background(), configPath, data, "")
+	if err != nil {
+		return nil, "", err
+	}
+	if versions.DeclaredEngine == "" {
+		return nil, "", fmt.Errorf("%s: a native module must declare its Dagger version, such as dagger = \"vX.Y.Z\" under [imports.Dagger]", configPath)
+	}
+	deps, err := ModuleDependencies(configPath, ".", data)
+	return deps, versions.DeclaredEngine, err
+}
+
+// ModuleDependencies reads the dependencies a dang.toml, data, at configPath
+// (used in errors) declares: the modules tables of the import that declares
+// the Dagger version, each named by its key. A relative source is relative to
+// the file, whose directory is dir relative to the module directory, so it is
+// rebased onto the module directory, as dependency sources are. A file
+// outside the module has no such directory (dir is ""), so a relative source
+// is refused.
+func ModuleDependencies(configPath, dir string, data []byte) ([]*modules.ModuleConfigDependency, error) {
+	var raw struct {
+		Imports map[string]struct {
+			Dagger  dang.DaggerSource `toml:"dagger"`
+			Modules map[string]struct {
+				Source string `toml:"source"`
+				Pin    string `toml:"pin"`
+			} `toml:"modules"`
+		} `toml:"imports"`
+	}
+	if _, err := toml.Decode(string(data), &raw); err != nil {
+		return nil, fmt.Errorf("parse %s: %w", configPath, err)
+	}
+
+	var declaredBy string
+	var deps []*modules.ModuleConfigDependency
+	for _, name := range slices.Sorted(maps.Keys(raw.Imports)) {
+		imp := raw.Imports[name]
+		if len(imp.Modules) == 0 {
+			continue
+		}
+		if declaredBy != "" {
+			return nil, fmt.Errorf("%s: imports %q and %q both declare modules; declare them under one import", configPath, declaredBy, name)
+		}
+		if imp.Dagger.VersionString() == "" {
+			return nil, fmt.Errorf("%s: import %q declares modules but no Dagger version", configPath, name)
+		}
+		declaredBy = name
+		for _, modName := range slices.Sorted(maps.Keys(imp.Modules)) {
+			mod := imp.Modules[modName]
+			if strings.TrimSpace(mod.Source) == "" {
+				return nil, fmt.Errorf("%s: module %q declares no source", configPath, modName)
+			}
+			source := mod.Source
+			if workspace.IsLocalRef(source, mod.Pin) {
+				switch {
+				case path.IsAbs(source):
+					return nil, fmt.Errorf("%s: module %q has an absolute source; use a path relative to the file", configPath, modName)
+				case dir == "":
+					return nil, fmt.Errorf("%s: module %q has a relative source, which only a %s inside the module can declare", configPath, modName, ConfigFilename)
+				case dir != ".":
+					source = path.Join(dir, source)
+					if !strings.HasPrefix(source, "../") {
+						source = "./" + source
+					}
+				}
+			}
+			deps = append(deps, &modules.ModuleConfigDependency{
+				Name:   modName,
+				Source: source,
+				Pin:    mod.Pin,
+			})
+		}
+	}
+	return deps, nil
 }
 
 // dangMajorMinor matches the major.minor of a version as dang.toml writes it.

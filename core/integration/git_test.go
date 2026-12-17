@@ -28,6 +28,11 @@ import (
 	"time"
 
 	"dagger.io/dagger/core"
+	"dagger.io/dagger/core/githttpauth"
+	"dagger.io/dagger/engineconn/streams"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	"github.com/dagger/dagger/core/schema"
 	"github.com/dagger/dagger/dagql/dagui"
@@ -1562,6 +1567,60 @@ func (GitSuite) TestAuthProviders(ctx context.Context, t *testctx.T) {
 	})
 }
 
+// An ordinary gRPC server has no SDK listener or Dagger session.
+type gitCredentialService struct {
+	streams.UnimplementedGitHTTPAuthServer
+	remote string
+}
+
+func (s gitCredentialService) GetGitCredential(_ context.Context, req *streams.GitCredentialRequest) (*streams.GitCredential, error) {
+	if req.Url != s.remote {
+		return nil, status.Error(codes.PermissionDenied, "unknown repository")
+	}
+	return &streams.GitCredential{Username: "app", Password: "foobar"}, nil
+}
+
+func (GitSuite) TestHTTPAuthProvider(ctx context.Context, t *testctx.T) {
+	c := connect(ctx, t)
+	dag := core.NewQuery(c)
+	daemon, remote := gitServiceHTTPWithBranch(ctx, t, c, "", dag.Directory().WithNewFile("README.md", "private"), "main", "app", dag.SetSecret("target", "foobar"))
+	serve := func(deny bool) *core.GitHTTPAuthProvider {
+		listener, err := dag.SocketListener(ctx)
+		require.NoError(t, err)
+		srv, err := githttpauth.Serve(ctx, listener, func(_ context.Context, url string) (string, string, error) {
+			if deny || url != remote {
+				return "", "", errors.New("sensitive failure")
+			}
+			return "app", "foobar", nil
+		}, githttpauth.WithClient(c))
+		require.NoError(t, err)
+		t.Cleanup(func() { srv.Close() })
+		return dag.GitHTTPAuthProvider(listener.Socket())
+	}
+	opts := core.GitOpts{ExperimentalServiceHost: daemon, HTTPAuthProvider: serve(false)}
+	contents, err := dag.Git(remote, opts).Branch("main").Tree().File("README.md").Contents(ctx)
+	require.NoError(t, err)
+	require.Equal(t, "private", contents)
+	path := filepath.Join(t.TempDir(), "auth.sock")
+	ln, err := net.Listen("unix", path)
+	require.NoError(t, err)
+	server := grpc.NewServer()
+	streams.RegisterGitHTTPAuthServer(server, gitCredentialService{remote: remote})
+	defer server.Stop()
+	go func() { _ = server.Serve(ln) }()
+	opts.HTTPAuthProvider = dag.GitHTTPAuthProvider(dag.Host().UnixSocket(path))
+	_, err = dag.Git(remote, opts).Branch("main").CommitSHA(ctx)
+	require.NoError(t, err)
+
+	opts.HTTPAuthProvider = serve(true)
+	_, err = dag.Git(remote, opts).Branch("main").CommitSHA(ctx)
+	require.ErrorContains(t, err, "credential lookup failed")
+	require.NotContains(t, err.Error(), "sensitive failure")
+	opts.HTTPAuthToken = dag.SetSecret("token", "foobar")
+	_, err = dag.Git(remote, opts).ID(ctx)
+	require.ErrorContains(t, err, "cannot be combined")
+}
+
 func (GitSuite) TestAuth(ctx context.Context, t *testctx.T) {
 	c := connect(ctx, t)
 	gitDaemon, repoURL := gitServiceHTTPWithBranch(ctx, t, c, "", core.NewQuery(c).Directory().WithNewFile("README.md", "Hello, world!"), "main", "", core.NewQuery(c).SetSecret("target", "foobar"))
@@ -1751,7 +1810,8 @@ func (GitSuite) TestSubmoduleAuth(ctx context.Context, t *testctx.T) {
 	c := connect(ctx, t)
 	t.Cleanup(func() { _ = c.Close() })
 
-	authToken := core.NewQuery(c).SetSecret("submodule-test-token", "test-token-"+rand.Text())
+	password := "test-token-" + rand.Text()
+	authToken := core.NewQuery(c).SetSecret("submodule-test-token", password)
 
 	submoduleContent := core.NewQuery(c).Directory().WithNewFile("submodule.txt", "This is the submodule content")
 	parentContent := core.NewQuery(c).Directory().WithNewFile("parent.txt", "This is the parent content")
@@ -1797,6 +1857,32 @@ git --git-dir=/srv/parent.git    update-server-info
 	t.Run("smart-http", func(ctx context.Context, t *testctx.T) {
 		gitSrv, base := gitSmartHTTPServiceDirAuth(ctx, t, c, "", gitReposDir, "", authToken)
 		parentURL := base + "/parent.git"
+		t.Run("provider checks the submodule URL", func(ctx context.Context, t *testctx.T) {
+			q := core.NewQuery(c)
+			listener, err := q.SocketListener(ctx)
+			require.NoError(t, err)
+			requested := make(chan struct{}, 1)
+			server, err := githttpauth.Serve(ctx, listener, func(_ context.Context, remote string) (string, string, error) {
+				switch remote {
+				case parentURL:
+				case base + "/submodule.git":
+					select {
+					case requested <- struct{}{}:
+					default:
+					}
+				default:
+					return "", "", errors.New("unknown repository")
+				}
+				return "x-access-token", password, nil
+			}, githttpauth.WithClient(c))
+			require.NoError(t, err)
+			defer server.Close()
+			tree := q.Git(parentURL, core.GitOpts{ExperimentalServiceHost: gitSrv, HTTPAuthProvider: q.GitHTTPAuthProvider(listener.Socket())}).Branch("main").Tree()
+			contents, err := tree.File("sub/submodule.txt").Contents(ctx)
+			require.NoError(t, err)
+			require.Equal(t, "This is the submodule content", contents)
+			require.NotEmpty(t, requested)
+		})
 
 		t.Run("with auth", func(ctx context.Context, t *testctx.T) {
 			tree := core.NewQuery(c).Git(parentURL, core.GitOpts{
@@ -3662,11 +3748,9 @@ func (GitSuite) TestRemoteTreeWithoutGitDirMatchesTreeWithGitDir(ctx context.Con
 	devEngine := devEngineContainer(c, func(ctr *core.Container) *core.Container {
 		return ctr.WithServiceBinding(gitHost, gitSrv)
 	})
-	engineSvc, err := core.NewQuery(c).Host().Tunnel(devEngineContainerAsService(devEngine)).Start(ctx)
+	engineSvc, endpoint, err := startTunnelURL(ctx, core.NewQuery(c), devEngineContainerAsService(devEngine), 0, "tcp")
 	require.NoError(t, err)
-	t.Cleanup(func() { _, _ = engineSvc.Stop(ctx) })
-	endpoint, err := engineSvc.Endpoint(ctx, core.ServiceEndpointOpts{Scheme: "tcp"})
-	require.NoError(t, err)
+	t.Cleanup(func() { _ = engineSvc.Stop(ctx) })
 	client, err := dagger.Connect(ctx, dagger.WithRunnerHost(endpoint), dagger.WithLogOutput(testutil.ClientLogOutput(t)))
 	require.NoError(t, err)
 	t.Cleanup(func() { client.Close() })
@@ -3729,11 +3813,9 @@ func (GitSuite) TestRemoteWorkspaceAndItsModuleShareCheckout(ctx context.Context
 	devEngine := devEngineContainer(c, func(ctr *core.Container) *core.Container {
 		return ctr.WithServiceBinding(gitHost, gitSrv)
 	})
-	engineSvc, err := core.NewQuery(c).Host().Tunnel(devEngineContainerAsService(devEngine)).Start(ctx)
+	engineSvc, endpoint, err := startTunnelURL(ctx, core.NewQuery(c), devEngineContainerAsService(devEngine), 0, "tcp")
 	require.NoError(t, err)
-	t.Cleanup(func() { _, _ = engineSvc.Stop(ctx) })
-	endpoint, err := engineSvc.Endpoint(ctx, core.ServiceEndpointOpts{Scheme: "tcp"})
-	require.NoError(t, err)
+	t.Cleanup(func() { _ = engineSvc.Stop(ctx) })
 
 	plain, err := dagger.Connect(ctx, dagger.WithRunnerHost(endpoint), dagger.WithLogOutput(testutil.ClientLogOutput(t)))
 	require.NoError(t, err)

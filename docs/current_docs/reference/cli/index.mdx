@@ -476,7 +476,7 @@ dagger cloud checks list [version]
       --fail-fast           When watching, stop as soon as a check is not successful
       --failed              Only list failed checks
       --interval duration   Polling interval used while watching (default 5s)
-      --watch               Wait until all checks have finished; exit non-zero if any check did not succeed
+      --watch               Wait until all checks have finished. Exit non-zero if any check did not succeed or if no checks are found
 ```
 
 ### Options inherited from parent commands
@@ -1341,9 +1341,15 @@ How to select artifacts with DAG links
 A DAG link selects artifacts. A relative link uses the current workspace.
 An absolute link specifies a workspace and revision.
 
-FORMS
-  dag://go/test                              Relative link
-  dag://github.com/acme/project@main:go/test  Absolute link
+SETTINGS
+  Use dagger list -a -f link to find a link to one artifact, such as
+  'dag://#Provider.image'. Older path links still work. Update shared
+  settings after all readers use beta.33 or later. For a pinned link,
+  use --absolute and keep the original workspace and revision.
+
+FILTERS
+  dag://go/test                              Relative path
+  dag://github.com/acme/project@main:go/test  Absolute path
   dag+check://go/test                        Filter by artifact type
 
 SELECTION
@@ -2492,11 +2498,12 @@ dagger start [FILTERS] [OPTIONS]
 ### Options
 
 ```
-      --absolute        Show absolute links (alias: --abs)
-  -a, --all             Expand matrices and list each item
-  -f, --format FORMAT   Output FORMAT: table, link, or cli (requires --list) (default "table")
-  -l, --list            List available services
-      --module NAME     Select artifacts from module NAME
+      --absolute         Show absolute links (alias: --abs)
+  -a, --all              Expand matrices and list each item
+      --all-interfaces   Listen on all host interfaces (default 127.0.0.1)
+  -f, --format FORMAT    Output FORMAT: table, link, or cli (requires --list) (default "table")
+  -l, --list             List available services
+      --module NAME      Select artifacts from module NAME
 ```
 
 ### Options inherited from parent commands

@@ -312,7 +312,6 @@ func (lazy *ContainerExecLazy) persisted(enc *dagql.PersistEncodeContext) (persi
 	}, nil
 }
 
-// execMeta copies the metadata by value, but mutates HostAliases in place.
 func copyExecInputMetadata(input *engineutil.ExecutionMetadata) *engineutil.ExecutionMetadata {
 	if input == nil {
 		return nil
@@ -407,9 +406,6 @@ func (container *Container) execMeta(
 			execMD.CallDigest = callDigest
 		}
 	}
-	if execMD.HostAliases == nil {
-		execMD.HostAliases = make(map[string][]string)
-	}
 	execMD.RedirectStdinPath = opts.RedirectStdin
 	execMD.RedirectStdoutPath = opts.RedirectStdout
 	execMD.RedirectStderrPath = opts.RedirectStderr
@@ -451,12 +447,6 @@ func (container *Container) execMeta(
 	if len(execMD.EnabledGPUs) > 0 {
 		if gpuSupportEnabled := os.Getenv("_EXPERIMENTAL_DAGGER_GPU_SUPPORT"); gpuSupportEnabled == "" {
 			return nil, fmt.Errorf("GPU support is not enabled, set _EXPERIMENTAL_DAGGER_GPU_SUPPORT")
-		}
-	}
-
-	for _, bnd := range container.Services {
-		for _, alias := range bnd.Aliases {
-			execMD.HostAliases[bnd.Hostname] = append(execMD.HostAliases[bnd.Hostname], alias)
 		}
 	}
 
@@ -685,7 +675,7 @@ type execSecretMountConfig struct {
 }
 
 type execSSHMountConfig struct {
-	Socket dagql.ObjectResult[*Socket]
+	Socket *Socket
 	UID    int
 	GID    int
 	Mode   fs.FileMode
@@ -1192,13 +1182,23 @@ func prepareMounts(
 			Dest:      socket.ContainerPath,
 			MountType: pb.MountType_SSH,
 			SSH: &execSSHMountConfig{
-				Socket: socket.Source,
+				Socket: socket.Source.Self(),
 				UID:    uid,
 				GID:    gid,
 				Mode:   0o600,
 			},
 		}
 		if err := materializeState(socketState); err != nil {
+			return materialized, err
+		}
+	}
+
+	endpointMounts, err := ServiceUnixMounts(ctx, container.Services)
+	if err != nil {
+		return materialized, err
+	}
+	for _, m := range endpointMounts {
+		if err := materializeState(m.mountState()); err != nil {
 			return materialized, err
 		}
 	}
@@ -1357,7 +1357,7 @@ func prepareExecSSHMount(cfg *execSSHMountConfig) (bkcache.Mountable, error) {
 	if cfg == nil {
 		return nil, fmt.Errorf("invalid ssh mount options")
 	}
-	if cfg.Socket.Self() == nil {
+	if cfg.Socket == nil {
 		return nil, fmt.Errorf("ssh mount missing socket")
 	}
 
@@ -1370,14 +1370,14 @@ func prepareExecSSHMount(cfg *execSSHMountConfig) (bkcache.Mountable, error) {
 }
 
 type execSSHMount struct {
-	socket dagql.ObjectResult[*Socket]
+	socket *Socket
 	uid    int
 	gid    int
 	mode   fs.FileMode
 }
 
 func (ssh *execSSHMount) Mount(ctx context.Context, _ bool) (bkcache.MountableRef, error) {
-	sock, cleanup, err := ssh.socket.Self().MountSSHAgent(ctx)
+	sock, cleanup, err := ssh.socket.MountSSHAgent(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -2078,13 +2078,23 @@ func (state *ContainerExecState) evaluateOutputs(ctx context.Context, container 
 				Dest:      socket.ContainerPath,
 				MountType: pb.MountType_SSH,
 				SSH: &execSSHMountConfig{
-					Socket: socket.Source,
+					Socket: socket.Source.Self(),
 					UID:    uid,
 					GID:    gid,
 					Mode:   0o600,
 				},
 			}
 			if err := materializeState(socketState); err != nil {
+				return failPrepare(err)
+			}
+		}
+
+		endpointMounts, err := ServiceUnixMounts(ctx, container.Services)
+		if err != nil {
+			return failPrepare(err)
+		}
+		for _, m := range endpointMounts {
+			if err := materializeState(m.mountState()); err != nil {
 				return failPrepare(err)
 			}
 		}
@@ -2427,12 +2437,9 @@ func (state *ContainerExecState) evaluateOutputs(ctx context.Context, container 
 		}
 		defer detach()
 
-		// Same in-process pattern as ProfArgs above: the FQDN a bound service
-		// actually registered under is only known once it is running, which is
-		// after every execMD digest is computed. execMD is the same pointer the
-		// executor reads, so recording it here reaches the hosts-file setup
-		// without perturbing a cache key.
-		recordBoundServiceFQDNs(execMD, container.Services, runningSvcs)
+		if err := recordServiceAliases(ctx, execMD, container.Services, runningSvcs); err != nil {
+			return err
+		}
 
 		execCtx := ctx
 		var cancelExec context.CancelCauseFunc

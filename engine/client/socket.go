@@ -15,7 +15,6 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
-	"google.golang.org/protobuf/types/known/anypb"
 )
 
 type SocketProvider struct {
@@ -55,6 +54,14 @@ func (p SocketProvider) CheckAgent(ctx context.Context, req *sshforward.CheckAge
 }
 
 func (p SocketProvider) ForwardAgent(stream sshforward.SSH_ForwardAgentServer) error {
+	return p.forward(stream, false)
+}
+
+func (p SocketProvider) Dial(stream sshforward.SSH_DialServer) error {
+	return p.forward(stream, true)
+}
+
+func (p SocketProvider) forward(stream sshforward.SSH_ForwardAgentServer, acknowledge bool) error {
 	if !p.EnableHostNetworkAccess {
 		return status.Errorf(codes.PermissionDenied, "host access is disabled")
 	}
@@ -72,7 +79,6 @@ func (p SocketProvider) ForwardAgent(stream sshforward.SSH_ForwardAgentServer) e
 	}
 
 	var network, addr string
-	dialer := net.Dial
 	switch connURL.Scheme {
 	case "unix":
 		network = "unix"
@@ -84,39 +90,24 @@ func (p SocketProvider) ForwardAgent(stream sshforward.SSH_ForwardAgentServer) e
 		return status.Errorf(codes.InvalidArgument, "invalid socket url: unsupported scheme %q", connURL.Scheme)
 	}
 
-	return (&socketProxy{
-		network: network,
-		addr:    addr,
-		dialer:  dialer,
-	}).ForwardAgent(stream)
-}
-
-type socketProxy struct {
-	network, addr string
-	dialer        func(network, addr string) (net.Conn, error)
-}
-
-var _ sshforward.SSHServer = &socketProxy{}
-
-func (p *socketProxy) CheckAgent(ctx context.Context, req *sshforward.CheckAgentRequest) (*sshforward.CheckAgentResponse, error) {
-	return &sshforward.CheckAgentResponse{}, nil
-}
-
-func (p *socketProxy) ForwardAgent(stream sshforward.SSH_ForwardAgentServer) error {
-	conn, err := p.dialer(p.network, p.addr)
+	conn, err := (&net.Dialer{}).DialContext(stream.Context(), network, addr)
 	if err != nil {
 		return fmt.Errorf("dialer failed: %w", err)
 	}
-
-	err = sshforward.Copy(context.TODO(), conn, stream, nil)
+	if acknowledge {
+		if err := stream.Send(&sshforward.BytesMessage{}); err != nil {
+			conn.Close()
+			return err
+		}
+	}
+	err = sshforward.Copy(stream.Context(), conn, stream, nil)
 	if err != nil {
 		return fmt.Errorf("copy failed: %w", err)
 	}
 	return nil
 }
 
-// SocketSessionProxy is a proxy of a the grpc session attachable (as opposed to the above
-// socketProxy which proxies to arbitrary net.Conns). It's used for engine scale-out.
+// SocketSessionProxy forwards socket requests to the original client during scale-out.
 type SocketSessionProxy struct {
 	client sshforward.SSHClient
 }
@@ -144,5 +135,16 @@ func (p *SocketSessionProxy) ForwardAgent(stream sshforward.SSH_ForwardAgentServ
 		return fmt.Errorf("create client stream: %w", err)
 	}
 
-	return grpcutil.ProxyStream[anypb.Any](ctx, clientStream, stream)
+	return grpcutil.ProxyStream[sshforward.BytesMessage](ctx, clientStream, stream)
+}
+
+func (p *SocketSessionProxy) Dial(stream sshforward.SSH_DialServer) error {
+	ctx, cancel := context.WithCancel(stream.Context())
+	defer cancel()
+
+	clientStream, err := p.client.Dial(grpcutil.IncomingToOutgoingContext(ctx))
+	if err != nil {
+		return err
+	}
+	return grpcutil.ProxyStream[sshforward.BytesMessage](ctx, clientStream, stream)
 }

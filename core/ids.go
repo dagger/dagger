@@ -12,6 +12,10 @@ type ContainerID = dagql.ID[*Container]
 
 type ServiceID = dagql.ID[*Service]
 
+type ServiceEndpointID = dagql.ID[*ServiceEndpoint]
+
+type HostTunnelID = dagql.ID[*HostTunnel]
+
 type CacheVolumeID = dagql.ID[*CacheVolume]
 
 type VolumeID = dagql.ID[*Volume]
@@ -59,6 +63,12 @@ type GitRepositoryID = dagql.ID[*GitRepository]
 type GitRefID = dagql.ID[*GitRef]
 
 type GitCommitID = dagql.ID[*GitCommit]
+
+type ContainerRegistryAuthProviderID = dagql.ID[*ContainerRegistryAuthProvider]
+
+type GitHTTPAuthProviderID = dagql.ID[*GitHTTPAuthProvider]
+
+type SocketListenerID = dagql.ID[*SocketListener]
 
 type SocketID = dagql.ID[*Socket]
 

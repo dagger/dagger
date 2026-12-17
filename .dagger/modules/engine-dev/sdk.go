@@ -84,6 +84,9 @@ func (build *Builder) typescriptClientPayload() *dagger.Directory {
 	rootfs := core.NewDirectory().WithDirectory("/", build.source.Directory("sdk/typescript"), dagger.DirectoryWithDirectoryOpts{
 		Include: []string{
 			"src/**/*.ts",
+			"packages/core/streams.ts",
+			"packages/core/reverse.ts",
+			"packages/core/stream.gen.ts",
 			"LICENSE",
 			"README.md",
 			"runtime",

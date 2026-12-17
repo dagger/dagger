@@ -116,13 +116,103 @@ func (UpSuite) TestUpPortCollision(ctx context.Context, t *testctx.T) {
 	require.NoError(t, err)
 	modGen = modGen.WithWorkdir("port-collision")
 
-	// Try to run all services — should fail with port collision error
+	// Both services want port 8080 on the host. One gets it, the other gets a
+	// random port.
 	out, err := modGen.
-		With(daggerExecFail("start")).
+		WithExec([]string{"sh", "-c", `
+dagger --progress=plain start > /tmp/start.log 2>&1 &
+PID=$!
+urls() { grep -o 'ready http://127\.0\.0\.1:[0-9]*' /tmp/start.log | cut -d' ' -f2 | sort -u; }
+i=0
+while [ "$(urls | wc -l)" -lt 2 ] && [ $i -lt 150 ]; do sleep 2; i=$((i+1)); done
+for u in $(urls); do echo "URL $u $(wget -qO- "$u")"; done
+kill $PID 2>/dev/null
+wait $PID 2>/dev/null
+[ "$(urls | wc -l)" -ge 2 ] || { echo "FAIL: not ready"; tail -50 /tmp/start.log; }
+`}).
 		CombinedOutput(ctx)
 	require.NoError(t, err)
-	require.Contains(t, out, "port collision")
-	require.Contains(t, out, "8080")
+	require.NotContains(t, out, "FAIL", out)
+	require.Contains(t, out, "URL http://127.0.0.1:8080 ", out)
+	require.Contains(t, out, "first", out)
+	require.Contains(t, out, "second", out)
+	require.Equal(t, 2, strings.Count(out, "URL http://127.0.0.1:"), out)
+}
+
+func (UpSuite) TestUpEndpoints(ctx context.Context, t *testctx.T) {
+	c := connect(ctx, t)
+	modGen, err := upTestEnv(t, c)
+	require.NoError(t, err)
+
+	for _, tc := range []struct {
+		name         string
+		flag         string
+		wantExternal bool
+	}{
+		{"IP endpoints are skipped", "", false},
+		{"all interfaces", "--all-interfaces", true},
+	} {
+		t.Run(tc.name, func(ctx context.Context, t *testctx.T) {
+			// The service has a TCP endpoint and an IP endpoint. A host tunnel
+			// forwards only TCP: dagger start forwards the TCP endpoint.
+			out, err := modGen.
+				WithWorkdir("endpoints-start").
+				WithExec([]string{"sh", "-c", `
+dagger --progress=plain start ${1:+"$1"} > /tmp/start.log 2>&1 &
+PID=$!
+i=0
+while ! grep -q 'ready http://' /tmp/start.log && kill -0 $PID 2>/dev/null && [ $i -lt 150 ]; do sleep 2; i=$((i+1)); done
+READY=$(grep -o 'ready http://.*' /tmp/start.log | head -n1)
+echo "READY $READY"
+for u in $(echo "$READY" | grep -o 'http://127\.0\.0\.1:[0-9]*'); do echo "URL $u $(wget -qO- "$u")"; done
+host=$(ip -4 addr show scope global | awk '$1 == "inet" {split($2, a, "/"); print a[1]; exit}')
+[ -n "$host" ] || echo "FAIL: missing host address"
+if wget -T 3 -qO /tmp/external "http://$host:8080"; then
+    echo "EXTERNAL $(cat /tmp/external)"
+fi
+kill $PID 2>/dev/null
+wait $PID 2>/dev/null
+[ -n "$READY" ] || { echo "FAIL: not ready"; tail -50 /tmp/start.log; }
+`, "sh", tc.flag}).
+				CombinedOutput(ctx)
+			require.NoError(t, err)
+			require.NotContains(t, out, "FAIL", out)
+			require.Equal(t, 1, strings.Count(out, "URL http://127.0.0.1:"), out)
+			require.Contains(t, out, "URL http://127.0.0.1:8080 endpoint-web", out)
+			require.NotContains(t, out, "endpoint-raw", out)
+			require.Equal(t, tc.wantExternal, strings.Contains(out, "EXTERNAL endpoint-web"), out)
+		})
+	}
+
+	mapped := modGen.WithNewFile("dagger.toml", `[modules.endpoints-start]
+source = "endpoints-start"
+
+[ports.3000]
+backendService = "endpoints-start/app"
+backendPort = 8080
+`)
+	t.Run("backendPort selects a named TCP endpoint", func(ctx context.Context, t *testctx.T) {
+		out, err := mapped.With(daggerUpVerify("", "http://127.0.0.1:3000", "endpoint-web", "OK: named endpoint", 120)).CombinedOutput(ctx)
+		require.NoError(t, err)
+		require.Contains(t, out, "OK: named endpoint", out)
+	})
+	t.Run("a taken mapped port fails", func(ctx context.Context, t *testctx.T) {
+		out, err := mapped.
+			WithExec([]string{"sh", "-c", `
+nc -l -p 3000 >/dev/null 2>&1 &
+NC=$!
+sleep 1
+timeout 300 dagger --progress=plain start > /tmp/start.log 2>&1
+echo "EXIT $?"
+kill $NC 2>/dev/null
+tail -30 /tmp/start.log
+`}).
+			CombinedOutput(ctx)
+		require.NoError(t, err)
+		require.NotContains(t, out, "EXIT 0", out)
+		require.NotContains(t, out, "EXIT 143", out, "dagger start did not stop")
+		require.Contains(t, out, "needs port 3000, which another process uses", out)
+	})
 }
 
 func (UpSuite) TestUpValidationRejectsBadSignature(ctx context.Context, t *testctx.T) {
@@ -173,7 +263,7 @@ func (UpSuite) TestUpServiceBinding(ctx context.Context, t *testctx.T) {
 		// (redis:6379) via withServiceBinding. Backend starts as an internal
 		// service binding. Only frontend gets a host tunnel on port 80.
 		out, err := modGen.
-			With(daggerUpVerify("frontend", "http://localhost:80", "nginx",
+			With(daggerUpVerify("frontend", "http://127.0.0.1:80", "nginx",
 				"OK: single service with binding works", 120)).
 			CombinedOutput(ctx)
 		require.NoError(t, err)
@@ -185,7 +275,7 @@ func (UpSuite) TestUpServiceBinding(ctx context.Context, t *testctx.T) {
 		// standalone +up service AND a service binding inside frontend
 		// (nginx:80). Dagql dedup ensures only one backend instance runs.
 		out, err := modGen.
-			With(daggerUpVerify("", "http://localhost:80", "nginx",
+			With(daggerUpVerify("", "http://127.0.0.1:80", "nginx",
 				"OK: all services with dedup works", 180)).
 			CombinedOutput(ctx)
 		require.NoError(t, err)
@@ -342,7 +432,7 @@ source = "../service-ref-consumer"
 
 		cfg, err := ctr.File("dagger.toml").Contents(ctx)
 		require.NoError(t, err)
-		require.Contains(t, cfg, `base = "dag://container-provider/image"`)
+		require.Contains(t, cfg, `base = "dag://#ContainerProvider.image"`)
 		require.Contains(t, cfg, `label = "image"`)
 
 		out, err := ctr.
@@ -462,9 +552,8 @@ settings.app = "dag://hello-with-services/web"
 		require.NoError(t, err)
 		require.Regexp(t, `ServiceRefConsumer\.checkService .*OK`, out)
 
-		// Filtered: only the named module loads up front; the referenced
-		// module (hello-with-services) must be loaded when the wiring
-		// resolves (see resolveWorkspaceArtifact in core/schema/address.go).
+		// The filter loads only the consumer. Resolving the service must
+		// also load its provider (hello-with-services).
 		out, err = ctr.
 			With(daggerExec("check", "service-ref-consumer:check-service")).
 			CombinedOutput(ctx)
@@ -571,8 +660,7 @@ settings.base = "git:2.40"
 	t.Run("core field is not a module ref (service, gives hint)", func(ctx context.Context, t *testctx.T) {
 		// "secret:foo" has no dag:// scheme, so it is a service URL, which fails
 		// to parse. Because it is shaped like the old module reference form,
-		// the hint shows the dag:// spelling rather than a raw "missing port in
-		// address".
+		// the hint explains how to find the DAG link.
 		_, err := modGen.
 			WithWorkdir("app").
 			WithNewFile("dagger.toml", `[modules.service-ref-consumer]
@@ -581,13 +669,13 @@ settings.app = "secret:foo"
 `).
 			With(daggerExec("call", "service-ref-consumer", "has-service")).
 			Sync(ctx)
-		requireErrOut(t, err, "write it as a DAG address: dag://secret/foo")
+		requireErrOut(t, err, "run 'dagger list -a -f link'")
 	})
 
 	t.Run("old module reference form gives hint", func(ctx context.Context, t *testctx.T) {
 		// "docusarus:serve" is shaped like the old module reference form but
 		// has no dag:// scheme, so it is a service URL. The fallback error is
-		// wrapped with a hint showing the dag:// spelling.
+		// wrapped with a hint about how to find the DAG link.
 		_, err := modGen.
 			WithWorkdir("app").
 			WithNewFile("dagger.toml", `[modules.service-ref-consumer]
@@ -596,7 +684,7 @@ settings.app = "docusarus:serve"
 `).
 			With(daggerExec("call", "service-ref-consumer", "has-service")).
 			Sync(ctx)
-		requireErrOut(t, err, "write it as a DAG address: dag://docusarus/serve")
+		requireErrOut(t, err, "run 'dagger list -a -f link'")
 	})
 
 	t.Run("rejects two-module reference cycle", func(ctx context.Context, t *testctx.T) {
@@ -667,7 +755,7 @@ func (UpSuite) TestUpRunService(ctx context.Context, t *testctx.T) {
 	// Run "dagger start web" in the background, wait for the tunneled port to
 	// respond, verify the nginx welcome page, then stop.
 	out, err := modGen.
-		With(daggerUpVerify("web", "http://localhost:80", "nginx",
+		With(daggerUpVerify("web", "http://127.0.0.1:80", "nginx",
 			"OK: service responded", 120)).
 		CombinedOutput(ctx)
 	require.NoError(t, err)
@@ -706,7 +794,7 @@ backendPort = 80
 `)
 
 	out, err := ctr.
-		With(daggerUpVerify("", "http://localhost:3000", "nginx",
+		With(daggerUpVerify("", "http://127.0.0.1:3000", "nginx",
 			"OK: port mapping works", 120)).
 		CombinedOutput(ctx)
 	require.NoError(t, err)

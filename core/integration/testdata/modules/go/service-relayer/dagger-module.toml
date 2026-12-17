@@ -1,5 +1,4 @@
 name = "relayer"
-include = []
 
 [entrypoint]
 kind = "dang"

@@ -82,6 +82,33 @@ func TestObjectIDFetchedOnceConcurrently(t *testing.T) {
 	require.Equal(t, 1, conn.count("directory.file.id"))
 }
 
+// Creating the listener resolves its ID immediately. Neither the listener
+// nor a query derived from it should repeat the allocation.
+func TestSocketListenerAllocatedOnce(t *testing.T) {
+	ctx := context.Background()
+	conn := &fakeIDConn{}
+	c, err := dagger.Connect(ctx, dagger.WithConn(conn))
+	require.NoError(t, err)
+	defer c.Close()
+	q := core.NewQuery(c)
+	listener, err := q.SocketListener(ctx)
+	require.NoError(t, err)
+	require.Equal(t, 1, conn.count("socketListener"))
+	id, err := listener.ID(ctx)
+	require.NoError(t, err)
+	require.Equal(t, core.ID("socketListener"), id)
+	require.Equal(t, 1, conn.total())
+
+	_, err = listener.Socket().ID(ctx)
+	require.NoError(t, err)
+	require.Contains(t, conn.last("node.socket.id"), `id:"socketListener"`)
+	require.Equal(t, 1, conn.count("socketListener"))
+
+	_, err = q.SocketListener(ctx)
+	require.NoError(t, err)
+	require.Equal(t, 2, conn.count("socketListener"))
+}
+
 // TestObjectIDFetchErrorNotRemembered verifies that a failed ID fetch is
 // retried by the next caller.
 func TestObjectIDFetchErrorNotRemembered(t *testing.T) {
@@ -312,7 +339,7 @@ func (c *fakeIDConn) last(path string) string {
 }
 
 // queryFieldPath returns the field names of a single-chain query such as
-// `query{a{b(x:"y"){c}}}`, skipping arguments and quoted strings.
+// `query{a{b(x:"y"){c}}}`, skipping arguments, quoted strings and inline fragments.
 func queryFieldPath(q string) []string {
 	if i := strings.IndexByte(q, '{'); i >= 0 {
 		q = q[i:]
@@ -335,6 +362,13 @@ func queryFieldPath(q string) []string {
 		switch ch {
 		case '"':
 			inString = true
+		case '.':
+			if depth == 0 && strings.HasPrefix(q[i:], "...") {
+				// An inline fragment adds no field to the response.
+				for i < len(q) && q[i] != '{' {
+					i++
+				}
+			}
 		case '(':
 			depth++
 		case ')':

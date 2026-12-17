@@ -1,0 +1,20 @@
+syntax = "proto3";
+
+package dagger.registry.v1;
+option go_package = "dagger.io/dagger/engineconn/streams";
+
+// Resolves credentials for a pull or push to one container repository.
+service ContainerRegistryAuth {
+  rpc GetRegistryCredential(RegistryCredentialRequest) returns (RegistryCredential);
+}
+
+message RegistryCredentialRequest {
+  string host = 1;
+  string repository = 2;
+  bool push = 3;
+}
+
+message RegistryCredential {
+  string username = 1;
+  string password = 2;
+}

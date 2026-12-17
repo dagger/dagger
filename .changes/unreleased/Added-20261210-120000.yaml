@@ -1,0 +1,6 @@
+kind: Added
+body: 'Combine named endpoints in a single `Service` with `Service.withEndpoint`. Each endpoint can expose a container port, a Unix socket, a server that uses standard input and output, or another `Socket`.'
+time: 2026-12-10T12:00:00Z
+custom:
+  Author: shykes
+  PR: "15454"

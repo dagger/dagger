@@ -121,3 +121,56 @@ func configDecoderKeyMatches(key, name string) bool {
 func configDecoderKeys(name string) []string {
 	return []string{name, strings.ToLower(name), strings.ToTitle(name), strings.ToLower(name[:1]) + name[1:]}
 }
+
+// SettingSource identifies the layer that supplied a module setting. A user
+// overlay is a snapshot of the values and has no source line numbers.
+type SettingSource struct {
+	Path  string
+	User  bool
+	Line  int
+	Value any
+}
+
+// FindSettingSource follows ApplyUserOverlay and ApplyEnvOverlay in reverse.
+// Match struct fields as the TOML decoder does, and map keys exactly.
+func FindSettingSource(data []byte, user *UserWorkspaceOverlay, env, module, key string) SettingSource {
+	tree, _ := toml.LoadBytes(data)
+	path := []string{"modules", module, "settings", key}
+	if env != "" {
+		envPath := append([]string{"env", env}, path...)
+		if user != nil {
+			if value, ok := user.Env[env].Modules[module].Settings[key]; ok {
+				return SettingSource{Path: JoinConfigPath(envPath...), User: true, Value: value}
+			}
+		}
+		if source, ok := settingInFile(tree, envPath); ok {
+			return source
+		}
+	}
+	if user != nil {
+		if value, ok := user.Modules[module].Settings[key]; ok {
+			return SettingSource{Path: JoinConfigPath(path...), User: true, Value: value}
+		}
+	}
+	source, _ := settingInFile(tree, path)
+	return source
+}
+
+func settingInFile(tree *toml.Tree, path []string) (SettingSource, bool) {
+	source := SettingSource{Path: JoinConfigPath(path...)}
+	// Each table (env, modules, settings) contains a map.
+	for i := 0; i < len(path); i += 2 {
+		field, ok := configDecoderKey(tree, path[i])
+		if !ok {
+			return source, false
+		}
+		pair := []string{field, path[i+1]}
+		if i+2 == len(path) {
+			source.Value = tree.GetPath(pair)
+			source.Line = tree.GetPositionPath(pair).Line
+			return source, source.Value != nil
+		}
+		tree, _ = tree.GetPath(pair).(*toml.Tree)
+	}
+	return source, false
+}

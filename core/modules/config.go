@@ -8,6 +8,7 @@ import (
 	"reflect"
 	"strings"
 
+	"github.com/dagger/dagger/core/sdk/sdkmeta"
 	"github.com/dagger/dagger/engine"
 	toml "github.com/pelletier/go-toml"
 	"github.com/vektah/gqlparser/v2/ast"
@@ -121,29 +122,46 @@ func parseModuleManifestV2TOML(tree *toml.Tree) (*ModuleConfigWithUserFields, er
 		return nil, fmt.Errorf("%s manifest version 2 requires name", Filename)
 	}
 	switch manifest.Entrypoint.Kind {
-	case ModuleEntrypointKindDang:
+	case ModuleEntrypointKindDang, ModuleEntrypointKindNative:
 	case "":
 		return nil, fmt.Errorf("%s manifest version 2 requires entrypoint.kind", Filename)
 	default:
 		return nil, fmt.Errorf("%s manifest version 2 has unsupported entrypoint kind %q", Filename, manifest.Entrypoint.Kind)
 	}
-	if strings.TrimSpace(manifest.Entrypoint.Source) == "" {
+	native := manifest.Entrypoint.Kind == ModuleEntrypointKindNative
+	hasSource := strings.TrimSpace(manifest.Entrypoint.Source) != ""
+	switch {
+	case native && hasSource:
+		return nil, fmt.Errorf("%s entrypoint kind %q does not support entrypoint.source", Filename, ModuleEntrypointKindNative)
+	case native && tree.Has("dependencies"):
+		return nil, fmt.Errorf("%s entrypoint kind %q does not support dependencies: declare them in dang.toml", Filename, ModuleEntrypointKindNative)
+	case !native && !hasSource:
 		return nil, fmt.Errorf("%s manifest version 2 requires entrypoint.source", Filename)
 	}
 
+	// A version 2 manifest's own include is ignored: the entrypoint's sources
+	// member returns what the module builds from. A fat manifest's include
+	// also serves the pre-v2 format, so it is read.
 	var include []string
-	if manifest.Include != nil {
-		include = append([]string{}, *manifest.Include...)
+	if hasPreV2Fields(tree) {
+		include = append(include, manifest.Include...)
 	}
-	return &ModuleConfigWithUserFields{
+	modCfg := &ModuleConfigWithUserFields{
 		ModuleConfig: ModuleConfig{
-			Name:            manifest.Name,
-			Entrypoint:      &manifest.Entrypoint,
-			Include:         append(include, fatManifestExclusions(tree)...),
-			IncludeDeclared: manifest.Include != nil && !hasPreV2Fields(tree),
-			Dependencies:    moduleConfigDependenciesFromCurrent(manifest.Dependencies),
+			Name:         manifest.Name,
+			Entrypoint:   &manifest.Entrypoint,
+			Include:      append(include, fatManifestExclusions(tree)...),
+			Dependencies: moduleConfigDependenciesFromCurrent(manifest.Dependencies),
 		},
-	}, nil
+	}
+	if native {
+		// The engine would load a set Entrypoint as an entrypoint file. A
+		// native module runs on the Dang SDK path instead.
+		modCfg.Entrypoint = nil
+		modCfg.SDK = &SDK{Source: sdkmeta.Dang}
+		modCfg.NativeManifest = true
+	}
+	return modCfg, nil
 }
 
 func parseLegacyModuleConfigJSON(src []byte) (*ModuleConfigWithUserFields, error) {
@@ -192,14 +210,8 @@ func MarshalModuleConfigForFormat(modCfg *ModuleConfigWithUserFields, format Con
 		var buf bytes.Buffer
 		encoder := toml.NewEncoder(&buf).Order(toml.OrderPreserve)
 		if modCfg.Entrypoint != nil {
-			var include *[]string
-			if modCfg.IncludeDeclared || len(modCfg.Include) > 0 {
-				declared := append([]string{}, modCfg.Include...)
-				include = &declared
-			}
 			err = encoder.Encode(&ModuleManifestV2{
 				Name:         modCfg.Name,
-				Include:      include,
 				Entrypoint:   *modCfg.Entrypoint,
 				Dependencies: currentModuleConfigDependencies(modCfg.Dependencies),
 			})
@@ -255,9 +267,8 @@ type ModuleConfig struct {
 	// Paths to explicitly include from the module, relative to the configuration file.
 	Include []string `json:"include,omitempty"`
 
-	// IncludeDeclared reports that a version 2 manifest declares include, even
-	// empty, which replaces its entrypoint's sources member.
-	IncludeDeclared bool `json:"-"`
+	// NativeManifest reports a native entrypoint: dang.toml declares the dependencies.
+	NativeManifest bool `json:"-"`
 
 	// The modules this module depends on.
 	Dependencies []*ModuleConfigDependency `json:"dependencies,omitempty"`

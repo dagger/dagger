@@ -9,7 +9,7 @@ declare(strict_types=1);
 namespace Dagger;
 
 /**
- * A content-addressed service providing TCP connectivity.
+ * A set of named endpoints with one lifecycle. The service starts when a client needs one of its endpoints, and stops when no client needs it.
  */
 class Service extends Client\AbstractObject implements Client\IdAble, Node, Syncer
 {
@@ -64,25 +64,6 @@ class Service extends Client\AbstractObject implements Client\IdAble, Node, Sync
     }
 
     /**
-     * Retrieves an endpoint that clients can use to reach this container.
-     *
-     * If no port is specified, the first exposed port is used. If none exist an error is returned.
-     *
-     * If a scheme is specified, a URL is returned. Otherwise, a host:port pair is returned.
-     */
-    public function endpoint(?int $port = null, ?string $scheme = ''): string
-    {
-        $leafQueryBuilder = new \Dagger\Client\QueryBuilder('endpoint');
-        if (null !== $port) {
-        $leafQueryBuilder->setArgument('port', $port);
-        }
-        if (null !== $scheme) {
-        $leafQueryBuilder->setArgument('scheme', $scheme);
-        }
-        return (string)$this->queryLeaf($leafQueryBuilder, 'endpoint');
-    }
-
-    /**
      * Start the service and wait for its health checks to succeed.
      *
      * Services bound to a Container do not need to be manually started.
@@ -97,7 +78,7 @@ class Service extends Client\AbstractObject implements Client\IdAble, Node, Sync
     /**
      * Creates a tunnel that forwards traffic from the caller's network to this service.
      */
-    public function up(?array $ports = null, ?bool $random = false): void
+    public function up(?array $ports = null, ?bool $random = false, ?bool $allInterfaces = false): void
     {
         $leafQueryBuilder = new \Dagger\Client\QueryBuilder('up');
         if (null !== $ports) {
@@ -105,6 +86,9 @@ class Service extends Client\AbstractObject implements Client\IdAble, Node, Sync
         }
         if (null !== $random) {
         $leafQueryBuilder->setArgument('random', $random);
+        }
+        if (null !== $allInterfaces) {
+        $leafQueryBuilder->setArgument('allInterfaces', $allInterfaces);
         }
         $this->queryLeaf($leafQueryBuilder, 'up');
     }
@@ -128,6 +112,90 @@ class Service extends Client\AbstractObject implements Client\IdAble, Node, Sync
         if (null !== $cmd) {
         $innerQueryBuilder->setArgument('cmd', $cmd);
         }
+        return new \Dagger\Service($this->client, $this->queryBuilderChain->chain($innerQueryBuilder));
+    }
+
+    /**
+     * The names of the endpoints.
+     */
+    public function endpoints(): array
+    {
+        $leafQueryBuilder = new \Dagger\Client\QueryBuilder('endpoints');
+        return (array)$this->queryLeaf($leafQueryBuilder, 'endpoints');
+    }
+
+    /**
+     * The endpoint with this name.
+     */
+    public function endpointByName(string $name): ServiceEndpoint
+    {
+        $innerQueryBuilder = new \Dagger\Client\QueryBuilder('endpointByName');
+        $innerQueryBuilder->setArgument('name', $name);
+        return new \Dagger\ServiceEndpoint($this->client, $this->queryBuilderChain->chain($innerQueryBuilder));
+    }
+
+    /**
+     * The endpoint with this TCP binding port. Fails if no endpoint or more than one endpoint matches.
+     */
+    public function endpointByPort(int $port): ServiceEndpoint
+    {
+        $innerQueryBuilder = new \Dagger\Client\QueryBuilder('endpointByPort');
+        $innerQueryBuilder->setArgument('port', $port);
+        return new \Dagger\ServiceEndpoint($this->client, $this->queryBuilderChain->chain($innerQueryBuilder));
+    }
+
+    /**
+     * The endpoint with this Unix socket binding path. Fails if no endpoint or more than one endpoint matches.
+     */
+    public function endpointByPath(string $path): ServiceEndpoint
+    {
+        $innerQueryBuilder = new \Dagger\Client\QueryBuilder('endpointByPath');
+        $innerQueryBuilder->setArgument('path', $path);
+        return new \Dagger\ServiceEndpoint($this->client, $this->queryBuilderChain->chain($innerQueryBuilder));
+    }
+
+    /**
+     * Add an endpoint, or replace the endpoint with this name.
+     *
+     * The endpoint keeps its backend: services that share endpoints of one container start that container one time.
+     */
+    public function withEndpoint(string $name, ServiceEndpoint $endpoint): Service
+    {
+        $innerQueryBuilder = new \Dagger\Client\QueryBuilder('withEndpoint');
+        $innerQueryBuilder->setArgument('name', $name);
+        $innerQueryBuilder->setArgument('endpoint', $endpoint);
+        return new \Dagger\Service($this->client, $this->queryBuilderChain->chain($innerQueryBuilder));
+    }
+
+    /**
+     * Rename an endpoint. The new name must not belong to another endpoint.
+     */
+    public function withEndpointName(string $oldName, string $newName): Service
+    {
+        $innerQueryBuilder = new \Dagger\Client\QueryBuilder('withEndpointName');
+        $innerQueryBuilder->setArgument('oldName', $oldName);
+        $innerQueryBuilder->setArgument('newName', $newName);
+        return new \Dagger\Service($this->client, $this->queryBuilderChain->chain($innerQueryBuilder));
+    }
+
+    /**
+     * Set the TCP binding port of an existing endpoint. The server port stays the same.
+     */
+    public function withTcpPort(string $name, int $port): Service
+    {
+        $innerQueryBuilder = new \Dagger\Client\QueryBuilder('withTcpPort');
+        $innerQueryBuilder->setArgument('name', $name);
+        $innerQueryBuilder->setArgument('port', $port);
+        return new \Dagger\Service($this->client, $this->queryBuilderChain->chain($innerQueryBuilder));
+    }
+
+    /**
+     * Remove the endpoint with this name.
+     */
+    public function withoutEndpoint(string $name): Service
+    {
+        $innerQueryBuilder = new \Dagger\Client\QueryBuilder('withoutEndpoint');
+        $innerQueryBuilder->setArgument('name', $name);
         return new \Dagger\Service($this->client, $this->queryBuilderChain->chain($innerQueryBuilder));
     }
 }

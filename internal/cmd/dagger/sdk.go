@@ -15,6 +15,17 @@ import (
 	"github.com/spf13/cobra"
 )
 
+const noSDKsGuidance = `No SDKs installed.
+
+Find existing modules with checks and tools before writing your own
+  dagger module recommend
+
+To write a custom module, search for an SDK
+  dagger module search --sdk
+
+Dang is one example. Install any SDK using its address from the search results.
+  dagger module install dagger.io/sdk/dang`
+
 var sdkCmd = &cobra.Command{
 	Use:   "sdk",
 	Short: "Inspect and configure SDKs",
@@ -162,16 +173,18 @@ func withSDKWorkspaceConfig(
 
 func runSDKList(cmd *cobra.Command, _ []string) error {
 	return withSDKWorkspaceConfig(cmd, false, func(_ context.Context, _ *core.Workspace, state *sdkWorkspaceConfig) error {
-		if state == nil {
-			return nil
+		var cfg *workspace.Config
+		if state != nil {
+			cfg = state.config
 		}
-		return printSDKList(cmd.OutOrStdout(), state.config)
+		return printSDKList(cmd.OutOrStdout(), cmd.ErrOrStderr(), cfg)
 	})
 }
 
-func printSDKList(out io.Writer, cfg *workspace.Config) error {
+func printSDKList(out, stderr io.Writer, cfg *workspace.Config) error {
 	if cfg == nil || len(cfg.SDKs) == 0 {
-		return nil
+		_, err := fmt.Fprintln(stderr, noSDKsGuidance)
+		return err
 	}
 	names := make([]string, 0, len(cfg.SDKs))
 	for name := range cfg.SDKs {

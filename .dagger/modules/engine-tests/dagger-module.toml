@@ -1,5 +1,4 @@
 name = "engine-tests"
-include = []
 
 [entrypoint]
 kind = "dang"

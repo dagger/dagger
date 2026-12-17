@@ -157,12 +157,11 @@ func httpService(ctx context.Context, q *core.Query, dir *core.Directory) (*core
 		WithDefaultArgs([]string{"python", "-m", "http.server"}).
 		AsService()
 
-	httpURL, err := srv.Endpoint(ctx, core.ServiceEndpointOpts{
-		Scheme: "http",
-	})
+	host, err := srv.Hostname(ctx)
 	if err != nil {
 		fatal(err)
 	}
+	httpURL := "http://" + host + ":8000"
 
 	return srv, httpURL
 }
