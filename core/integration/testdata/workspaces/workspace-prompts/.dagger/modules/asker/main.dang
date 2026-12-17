@@ -79,12 +79,32 @@ type Asker {
   }
 
   """
-  Build a directory recording the answer to a yes/no question, with the
+  Ask a yes/no question and return an object recording the answer, with the
   default cache policy. A function that asks is never reused, and neither is
-  what it returns: another session asks again, and gets its own build.
+  what it returns: the calls on the object are made again for each call of
+  the function, so another session asks again, and gets its own verdict.
   """
-  buildDefault(message: String!): Directory! {
-    let answer = if (prompt(message: message).boolean) { "yes" } else { "no" }
-    directory.withNewFile("answer", answer)
+  verdict(message: String!): Verdict! {
+    Verdict(answer: if (prompt(message: message).boolean) { "yes" } else { "no" })
+  }
+}
+
+"""
+An answer, with a call made on it, which the cache keys by the call that
+returned the object.
+"""
+type Verdict {
+  pub answer: String!
+
+  new(answer: String!) {
+    self.answer = answer
+    self
+  }
+
+  """
+  The answer, in a sentence.
+  """
+  pub sentence: String! {
+    "the answer is " + answer
   }
 }
