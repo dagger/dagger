@@ -1,5 +1,4 @@
 name = "hirer"
-include = []
 
 [entrypoint]
 kind = "dang"

@@ -1,5 +1,4 @@
 name = "potato-sack"
-include = []
 
 [entrypoint]
 kind = "dang"

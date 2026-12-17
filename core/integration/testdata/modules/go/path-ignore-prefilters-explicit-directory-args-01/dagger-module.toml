@@ -1,5 +1,4 @@
 name = "test-mod"
-include = []
 
 [entrypoint]
 kind = "dang"
