@@ -1,6 +1,7 @@
 package dagql
 
 import (
+	"bytes"
 	"context"
 	"testing"
 	"time"
@@ -174,4 +175,107 @@ func TestRestoreValuesMergesAPartAfterARefusedPart(t *testing.T) {
 	require.NotEmpty(t, again.Stale, "C names B's record, which the refused part would have landed")
 	require.Equal(t, before+len(partD.Bundle.Values), entries(), "and commits nothing")
 	require.False(t, holdsB())
+}
+
+// restoreTestPayloads are copies of the bytes of every payload of bundle's
+// records, to compare with what a restore leaves of them.
+func restoreTestPayloads(bundle ValueBundle) [][]byte {
+	var copies [][]byte
+	var walk func(env PersistedResultEnvelope)
+	walk = func(env PersistedResultEnvelope) {
+		copies = append(copies, bytes.Clone(env.ObjectJSON), bytes.Clone(env.ScalarJSON))
+		for _, item := range env.Items {
+			walk(item)
+		}
+	}
+	for _, value := range bundle.Values {
+		walk(value.Record.Envelope)
+	}
+	return copies
+}
+
+// sharesBytes reports whether a and b are the same bytes in memory.
+func sharesBytes(a, b []byte) bool {
+	return len(a) > 0 && len(a) == len(b) && &a[0] == &b[0]
+}
+
+// A restore checks a part without copying the bytes of its records' payloads,
+// so that each record's JSON is in memory once: a merge's check copies them,
+// because its caller may change or reuse its input. Nothing writes into the
+// bytes while the part is checked, prepared and committed, which a commit that
+// prepares the part in full a second time does again: the part's bytes are
+// the same after, as the restore's caller, which leaves them to the entries
+// that keep them, needs them to be.
+func TestRestoreCheckSharesPayloadBytes(t *testing.T) {
+	t.Parallel()
+	bundle := splitTestSource(t)
+	want := restoreTestPayloads(bundle)
+
+	t.Run("a restore's check shares and a merge's check copies", func(t *testing.T) {
+		t.Parallel()
+		_, c, _ := transferTestCache(t)
+		checked, err := c.CheckRestoreValues(bundle)
+		require.NoError(t, err)
+		merged, err := c.checkValueMerge(cloudCacheID, bundle, false)
+		require.NoError(t, err)
+		payloads := 0
+		for i, value := range bundle.Values {
+			sent := value.Record.Envelope
+			for _, pair := range []struct{ sent, restored, merged []byte }{
+				{sent.ObjectJSON, checked.prep.bundle.Values[i].Record.Envelope.ObjectJSON, merged.bundle.Values[i].Record.Envelope.ObjectJSON},
+				{sent.ScalarJSON, checked.prep.bundle.Values[i].Record.Envelope.ScalarJSON, merged.bundle.Values[i].Record.Envelope.ScalarJSON},
+			} {
+				if len(pair.sent) == 0 {
+					continue
+				}
+				payloads++
+				require.True(t, sharesBytes(pair.sent, pair.restored), "the restore's check carries the part's bytes")
+				require.False(t, sharesBytes(pair.sent, pair.merged), "a merge's check copies them")
+				require.Equal(t, pair.sent, pair.merged)
+			}
+		}
+		require.NotZero(t, payloads)
+	})
+
+	for _, test := range []struct {
+		name string
+		// full is whether the commit prepares the part in full a second time:
+		// the engine holds an entry of the root's recipe, which the first
+		// preparation keeps, and it expires before the commit.
+		full bool
+	}{{name: "prepared once"}, {name: "prepared in full again", full: true}} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			ctx, c, srv := transferTestCache(t)
+			var local AnyResult
+			if test.full {
+				local = persistedListTestResult(t, ctx, c, srv, "split-root", &transferTestValue{Text: "local"})
+			}
+			prepared := 0
+			c.testTransferPlanPrepared = func(i int) error {
+				if i == 1 {
+					prepared++
+				}
+				return nil
+			}
+			checked, err := c.CheckRestoreValues(bundle)
+			require.NoError(t, err)
+			mctx := withCacheWork(ctx, workRestore)
+			p, err := c.prepareCheckedMerge(mctx, cloudCacheID, checked.input, checked.prep)
+			require.NoError(t, err)
+			p.restore, p.hold = true, true
+			if test.full {
+				mergeTestExpire(c, local.cacheSharedResult())
+			}
+			reply, err := c.CommitValueMerge(mctx, p)
+			require.NoError(t, err)
+			t.Cleanup(func() { require.NoError(t, reply.Release(context.Background())) })
+			require.True(t, reply.Committed)
+			require.NotEmpty(t, reply.Imported(), "the commit installed the part's records")
+			if test.full {
+				require.Equal(t, 2, prepared, "prepared light, then in full")
+			}
+			require.Equal(t, want, restoreTestPayloads(bundle), "the part's bytes are as they were sent")
+		})
+	}
 }

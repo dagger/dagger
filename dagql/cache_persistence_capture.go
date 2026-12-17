@@ -378,6 +378,16 @@ func (c *Cache) capturePartRecord(ctx context.Context, shared *sharedResult, imp
 }
 
 func clonePersistedEnvelope(env PersistedResultEnvelope) (PersistedResultEnvelope, error) {
+	return copyPersistedEnvelope(env, true)
+}
+
+// copyPersistedEnvelope is clonePersistedEnvelope, which also copies the
+// bytes of each payload (ObjectJSON and ScalarJSON) when payloads is true.
+// Without it, the copy shares them with env: everything else, the offers and
+// the items' slice, is still the copy's own, so a copy can be changed, and
+// only a write into a payload's bytes reaches env. Nothing writes into them:
+// each payload is replaced as a whole, never edited in place.
+func copyPersistedEnvelope(env PersistedResultEnvelope, payloads bool) (PersistedResultEnvelope, error) {
 	var err error
 	env.PendingOffers, err = clonePartOffers(env.PendingOffers)
 	if err != nil {
@@ -387,11 +397,13 @@ func clonePersistedEnvelope(env PersistedResultEnvelope) (PersistedResultEnvelop
 	if err != nil {
 		return PersistedResultEnvelope{}, err
 	}
-	env.ObjectJSON = slices.Clone(env.ObjectJSON)
-	env.ScalarJSON = slices.Clone(env.ScalarJSON)
+	if payloads {
+		env.ObjectJSON = slices.Clone(env.ObjectJSON)
+		env.ScalarJSON = slices.Clone(env.ScalarJSON)
+	}
 	env.Items = slices.Clone(env.Items)
 	for i := range env.Items {
-		env.Items[i], err = clonePersistedEnvelope(env.Items[i])
+		env.Items[i], err = copyPersistedEnvelope(env.Items[i], payloads)
 		if err != nil {
 			return PersistedResultEnvelope{}, err
 		}
