@@ -690,12 +690,17 @@ func (c *Cache) readServedValue(ctx context.Context, target *sharedResult, loade
 // through, which a resolver's result never has: the view hides a list from the
 // cache, which then attaches nothing of it, and a record of the list names its
 // items all the same. A list is made again, one result of its own for each
-// item (a nested list the same), framed as the items of call and not of the
-// call that returned val: publishing the list attaches them as rows of its
-// own, so that the list depends on its items and on nothing of the other call.
-// A copy that shared the list's results would hold the other call's rows, and
-// attaching them would write to the list of the row they came from. A missing
-// item stays missing.
+// item (a nested list the same). A missing item stays missing.
+//
+// The items stay inline in the copy, as they do in the list a module's
+// ListType.ConvertFromSDKResult makes: none has a row, and none has a call of
+// its own, so every result of the copy is framed by call. Publishing the list
+// attaches nothing of them. A client that reads an item as a result
+// (Result.NthValue) gives it a row, named by the row of the list that holds it
+// and its place in it, at every depth. A call for each item would name only its
+// place in its innermost list, and the first items of two lists would be one.
+// The copy shares no result with the list it was made from, so a read of the
+// copy never writes to the other call's list.
 func copyReadServedValue(val Typed, call *ResultCall) (Result[Typed], error) {
 	if call == nil {
 		return Result[Typed]{}, errors.New("a copy of a served value needs the frame of its call")
@@ -709,7 +714,7 @@ func copyReadServedValue(val Typed, call *ResultCall) (Result[Typed], error) {
 		if item == nil || item.Unwrap() == nil {
 			continue
 		}
-		own, err := copyReadServedValue(item.Unwrap(), persistedListItemCall(call, i+1))
+		own, err := copyReadServedValue(item.Unwrap(), call)
 		if err != nil {
 			return Result[Typed]{}, fmt.Errorf("item %d: %w", i+1, err)
 		}
