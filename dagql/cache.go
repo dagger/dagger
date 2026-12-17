@@ -8296,7 +8296,8 @@ func (c *Cache) GetOrInitCall(
 	if err != nil {
 		return nil, fmt.Errorf("get or init call: %w", err)
 	}
-	res, callErr := c.getOrInitCall(ctx, sessionID, resolver, req, fn)
+	var cr callReads
+	res, callErr := c.getOrInitCall(ctx, sessionID, resolver, req, fn, &cr)
 	var hit *CacheDecision
 	if callErr == nil {
 		if ev := req.CacheEvidence; ev != nil && ev.Outcome == CacheOutcomeHit && ev.hitLoad != nil {
@@ -8313,9 +8314,9 @@ func (c *Cache) GetOrInitCall(
 	}
 	switch {
 	case reads.collector != nil:
-		c.recordRead(ctx, reads.collector, req, res, callErr, reads.pinOnly)
+		c.recordRead(ctx, reads.collector, req, res, callErr, reads.pinOnly, &cr)
 	case reads.marks != nil:
-		c.passMarksUp(ctx, reads.marks, req, res)
+		c.passMarksUp(ctx, reads.marks, req, res, &cr)
 	}
 	if callErr != nil {
 		return nil, callErr
@@ -8332,6 +8333,7 @@ func (c *Cache) getOrInitCall(
 	resolver TypeResolver,
 	req *CallRequest,
 	fn func(context.Context) (AnyResult, error),
+	cr *callReads,
 ) (AnyResult, error) {
 	// Native wcprof is deliberately NOT filtered by profile-skip: it is opt-in / dev-only,
 	// off the volume-constrained always-on path, and its value is full detail — so it
@@ -8339,7 +8341,7 @@ func (c *Cache) getOrInitCall(
 	// (volume-constrained, always-on) skips that class. ProfileSkip never reaches a
 	// native profiling check.
 	if !wcprof.Enabled(ctx) || req == nil || req.ResultCall == nil {
-		return c.getOrInitCallTakingOver(ctx, sessionID, resolver, req, fn, nil)
+		return c.getOrInitCallTakingOver(ctx, sessionID, resolver, req, fn, nil, cr)
 	}
 	// a call the server's telemetry spanned starts where its span did: the
 	// telemetry's preparation since is the call's
@@ -8364,7 +8366,7 @@ func (c *Cache) getOrInitCall(
 		// parent what they report to wcprof under the call's span.
 		wcprof.MapOTelSpan(ctx, profOp.ID(), sc.TraceID().String(), sc.SpanID().String())
 	}
-	res, err := c.getOrInitCallTakingOver(ctx, sessionID, resolver, req, fn, profOp)
+	res, err := c.getOrInitCallTakingOver(ctx, sessionID, resolver, req, fn, profOp, cr)
 	profLookupFacts(ctx, profOp, req.CacheEvidence, res)
 	if armed {
 		req.CacheEvidence = nil
@@ -8408,11 +8410,12 @@ func (c *Cache) getOrInitCallTakingOver(
 	req *CallRequest,
 	fn func(context.Context) (AnyResult, error),
 	profOp *wcprof.Op,
+	cr *callReads,
 ) (AnyResult, error) {
 	attempt := req
 	ownRun := false
 	for {
-		res, err := c.getOrInitCallInner(ctx, sessionID, resolver, attempt, fn, profOp, ownRun)
+		res, err := c.getOrInitCallInner(ctx, sessionID, resolver, attempt, fn, profOp, ownRun, cr)
 		// Only the bare signals release the caller: joined with another failure,
 		// it is that failure's to return.
 		if err == errJoinedCallDeclinedReuse || err == errRunOwnCall {
@@ -8531,6 +8534,7 @@ func (c *Cache) getOrInitCallInner(
 	fn func(context.Context) (AnyResult, error),
 	profOp *wcprof.Op,
 	ownRun bool,
+	cr *callReads,
 ) (AnyResult, error) {
 	if sessionID == "" {
 		return nil, errors.New("get or init call: empty session ID")
@@ -8563,7 +8567,7 @@ func (c *Cache) getOrInitCallInner(
 
 		// An uncached call runs whenever the call above it does: its reads
 		// count as that call's do.
-		val, err := fn(uncachedReadContext(ctx, req))
+		val, err := fn(uncachedReadContext(ctx, req, cr))
 		if err != nil {
 			return nil, err
 		}
@@ -8819,7 +8823,7 @@ func (c *Cache) getOrInitCallInner(
 			ev.Outcome = CacheOutcomeJoined
 		}
 		profOp.SetOutcomeHint(wcprof.OutcomeJoined)
-		return c.wait(ctx, sessionID, resolver, oc, req, true, foreign)
+		return c.wait(ctx, sessionID, resolver, oc, req, true, foreign, cr)
 	}
 
 	// Intentional tradeoff: we do not perform a second e-graph lookup while
@@ -8968,7 +8972,7 @@ func (c *Cache) getOrInitCallInner(
 		ev.Outcome = CacheOutcomeExecuted
 	}
 	profOp.SetOutcomeHint(wcprof.OutcomeExecuted)
-	return c.wait(ctx, sessionID, resolver, oc, req, false, nil)
+	return c.wait(ctx, sessionID, resolver, oc, req, false, nil, cr)
 }
 
 // runCall is the run of a call: it runs the callback, and publishes the
@@ -9418,11 +9422,12 @@ func (c *Cache) wait(
 	req *CallRequest,
 	joined bool,
 	fw *foreignWaiter,
+	cr *callReads,
 ) (AnyResult, error) {
 	defer c.removeWait(ctx, oc, joined, fw)
 	// What the resolver read of the commit is the call's, even when it ends
 	// in no result: the function that made the call may have caught the error.
-	defer func() { req.resolverReadMarks |= oc.resolverMarks.load() }()
+	defer func() { cr.resolver |= oc.resolverMarks.load() }()
 	// The caller of the call reads its mark whatever the call's outcome: a call
 	// that declined reuse and then failed, as a prompt that was cancelled does,
 	// still stands alone, and so does what stands for it (CallScopes). A caller
