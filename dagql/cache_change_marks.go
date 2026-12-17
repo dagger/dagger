@@ -2,8 +2,11 @@ package dagql
 
 import (
 	"cmp"
+	"maps"
 	"slices"
 	"strings"
+
+	"github.com/opencontainers/go-digest"
 )
 
 // changeMarks are the holdings and entries a blob-backed cache's writes have
@@ -99,6 +102,11 @@ type changeMarks struct {
 	// has named.
 	left      map[eqClassID]bool
 	leftNamed map[eqClassID]bool
+	// unnamedBlobs and unnamedPacks are the layer blobs and the packs that
+	// the pool's stored parts stopped naming since the last hand-back and
+	// have not named again (unnamedLocked, namedAgainLocked), handed back
+	// with the marks (RemoteChange.UnnamedBlobs).
+	unnamedBlobs, unnamedPacks map[digest.Digest]struct{}
 }
 
 // markEntryLocked marks the entry numbered id: its own facts changed.
@@ -277,18 +285,25 @@ func (c *Cache) markHoldingLocked(key HolderKey) {
 	c.changes.holdings = append(c.changes.holdings, key)
 }
 
-// takeChangesLocked hands the marks back in change, sorted, and clears them:
-// each marked holding with its facts as they stand now (changedHoldingLocked),
+// takeChangesLocked hands the marks back, sorted, and clears them: each
+// marked holding with its facts as they stand now (changedHoldingLocked),
 // each marked entry, and every entry of the classes of each class-marked
 // entry that held a part at its mark or holds one now. A write takes them at
 // its end, under the hold that made them, so each is handed back by the write
 // that made it, and a holding's facts are taken under that hold too. Each
 // hand-back raises the cache's count of them, which the change carries
 // (RemoteChange.At). The numbers the write left named by no holding go back
-// with it too, on any cache (takeUnheldCandidatesLocked). Requires egraphMu
-// for writing.
-func (c *Cache) takeChangesLocked(change *RemoteChange) {
+// with it too, on any cache (takeUnheldCandidatesLocked).
+//
+// The take builds its own part of the change, and hands it back twice: to
+// the change hook (WithChangeHook), at the end of the take, as it is taken,
+// and to total, the running change of the write that takes, which a write
+// that takes at several holds returns whole. Requires egraphMu for writing.
+func (c *Cache) takeChangesLocked(total *RemoteChange) {
+	change := &RemoteChange{Saved: total.Saved}
+	defer c.handBackLocked(total, change)
 	c.takeUnheldCandidatesLocked(change)
+	c.takeUnnamedLocked(change)
 	if !c.changesPendingLocked() {
 		return
 	}
@@ -332,21 +347,10 @@ func (c *Cache) takeChangesLocked(change *RemoteChange) {
 	if len(marks.holdings) > 0 {
 		slices.SortFunc(marks.holdings, compareChangedHoldings)
 		keys := slices.Compact(marks.holdings)
-		held := make([]ChangedHolding, 0, len(change.Holdings)+len(keys))
-		// A change handed back before names a holding as it was then: this
-		// hand-back's facts replace it.
-		older := change.Holdings
-		for _, key := range keys {
-			for len(older) > 0 && compareChangedHoldings(older[0].Key, key) < 0 {
-				held = append(held, older[0])
-				older = older[1:]
-			}
-			if len(older) > 0 && older[0].Key == key {
-				older = older[1:]
-			}
-			held = append(held, c.changedHoldingLocked(key, marks.handed))
+		held := make([]ChangedHolding, len(keys))
+		for i, key := range keys {
+			held[i] = c.changedHoldingLocked(key, marks.handed)
 		}
-		held = append(held, older...)
 		change.Holdings = held
 	}
 	marks.entries, marks.classes, marks.causes, marks.lends, marks.holds, marks.holdings = marks.entries[:0], marks.classes[:0], marks.causes[:0], marks.lends[:0], marks.holds[:0], marks.holdings[:0]
@@ -355,6 +359,124 @@ func (c *Cache) takeChangesLocked(change *RemoteChange) {
 	marks.holding = nil
 	marks.left = nil
 	marks.leftNamed = nil
+}
+
+// unnamedLocked marks that the last entry of the pool naming the blob, or the
+// pack, stopped naming it: the next hand-back reports it. Requires egraphMu
+// for writing.
+func (c *Cache) unnamedLocked(pack bool, id digest.Digest) {
+	if c.changes == nil {
+		return
+	}
+	set := &c.changes.unnamedBlobs
+	if pack {
+		set = &c.changes.unnamedPacks
+	}
+	if *set == nil {
+		*set = map[digest.Digest]struct{}{}
+	}
+	(*set)[id] = struct{}{}
+}
+
+// namedAgainLocked takes back the mark of unnamedLocked for an object that an
+// entry of the pool names again before the marks are handed back: it is
+// named when they are, so there is nothing to report. Requires egraphMu for
+// writing.
+func (c *Cache) namedAgainLocked(pack bool, id digest.Digest) {
+	if c.changes == nil {
+		return
+	}
+	if pack {
+		delete(c.changes.unnamedPacks, id)
+		return
+	}
+	delete(c.changes.unnamedBlobs, id)
+}
+
+// takeUnnamedLocked hands back, in change, the blobs and the packs marked
+// unnamed since the last hand-back, sorted, and clears the marks. It runs on
+// every take, whatever else is marked, as takeUnheldCandidatesLocked does.
+// Requires egraphMu for writing.
+func (c *Cache) takeUnnamedLocked(change *RemoteChange) {
+	marks := c.changes
+	if marks == nil {
+		return
+	}
+	if len(marks.unnamedBlobs) > 0 {
+		change.UnnamedBlobs = slices.Sorted(maps.Keys(marks.unnamedBlobs))
+		marks.unnamedBlobs = nil
+	}
+	if len(marks.unnamedPacks) > 0 {
+		change.UnnamedPacks = slices.Sorted(maps.Keys(marks.unnamedPacks))
+		marks.unnamedPacks = nil
+	}
+}
+
+// WithChangeHook has the cache call hook with each change its writes hand
+// back, as the change is taken, in the hold of the lock that made it: the
+// order of the calls is the order of the hand-backs (RemoteChange.At), which a
+// reader that learns of the changes only as the writes return, each in its
+// own time, does not have. A write that takes at several holds calls it for
+// each, with the part that take handed back, not the running change it
+// returns (but for Saved, which the write sets before it takes, and every take
+// of it carries). An upload's start and end call it with what they name
+// (StartPartUploads, EndPartUploads), which has no At: those run in a hold of
+// the lock for reading, so the hook can be called by several at once, and
+// beside no take. The change carries no Candidates, which the writes return.
+// The hook may keep its slices, which nothing changes after. It runs under
+// the cache's lock, so it takes no lock that anything holds while it waits
+// for the cache's, and does little. Only a blob-backed cache makes changes.
+func WithChangeHook(hook func(RemoteChange)) CacheOption {
+	return func(c *Cache) { c.changeHook = hook }
+}
+
+// handBackLocked folds a take's own part of a change into total, the running
+// change of the write that took, and hands the part to the change hook if it
+// names anything. Requires egraphMu for writing.
+func (c *Cache) handBackLocked(total, part *RemoteChange) {
+	if part.At != 0 {
+		total.At = part.At
+	}
+	total.Saved = total.Saved || part.Saved
+	total.UnheldCandidates = foldSorted(total.UnheldCandidates, part.UnheldCandidates, compareHolderKeys)
+	total.UnnamedBlobs = foldSorted(total.UnnamedBlobs, part.UnnamedBlobs, cmp.Compare[digest.Digest])
+	total.UnnamedPacks = foldSorted(total.UnnamedPacks, part.UnnamedPacks, cmp.Compare[digest.Digest])
+	total.Entries = foldSorted(total.Entries, part.Entries, cmp.Compare[uint64])
+	if len(part.Holdings) > 0 {
+		// A change handed back before names a holding as it was then: this
+		// hand-back's facts replace it.
+		held := make([]ChangedHolding, 0, len(total.Holdings)+len(part.Holdings))
+		older := total.Holdings
+		for _, h := range part.Holdings {
+			for len(older) > 0 && compareChangedHoldings(older[0].Key, h.Key) < 0 {
+				held = append(held, older[0])
+				older = older[1:]
+			}
+			if len(older) > 0 && older[0].Key == h.Key {
+				older = older[1:]
+			}
+			held = append(held, h)
+		}
+		held = append(held, older...)
+		total.Holdings = held
+	}
+	if c.changeHook != nil && (part.At != 0 || part.Saved || len(part.UnheldCandidates) > 0 || len(part.UnnamedBlobs) > 0 || len(part.UnnamedPacks) > 0) {
+		c.changeHook(*part)
+	}
+}
+
+// foldSorted returns a and b, each sorted and with no repeat, as one sorted
+// list with none. It returns one of them when the other is empty.
+func foldSorted[T any](a, b []T, compare func(T, T) int) []T {
+	switch {
+	case len(b) == 0:
+		return a
+	case len(a) == 0:
+		return b
+	}
+	all := slices.Concat(a, b)
+	slices.SortFunc(all, compare)
+	return slices.CompactFunc(all, func(x, y T) bool { return compare(x, y) == 0 })
 }
 
 // stampClassMarksLocked applies the stamps of the class marks from the from'th

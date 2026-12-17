@@ -382,8 +382,12 @@ func (c *Cache) StoredParts(number uint64) []PersistedPartAddress {
 }
 
 // LiveBlobs returns every layer blob a stored part names, in the pool or
-// not, sorted: the blobs a sweep of the blob store keeps. Only a blob-backed
-// cache answers.
+// not, and every blob a write left named by no entry of the pool that no
+// change has reported yet (RemoteChange.UnnamedBlobs), sorted: the blobs a
+// sweep of the blob store keeps. A blob that the marks of a write still hold
+// is kept until the change that reports it has been handed back, so that a
+// sweep never reads a blob as free before its caller has the change that
+// tells it to hold the blob. Only a blob-backed cache answers.
 func (c *Cache) LiveBlobs() ([]digest.Digest, error) {
 	if !c.blobBacked {
 		return nil, fmt.Errorf("live blobs: the cache has no blob store")
@@ -398,12 +402,17 @@ func (c *Cache) LiveBlobs() ([]digest.Digest, error) {
 			}
 		}
 	}
+	if c.changes != nil {
+		maps.Copy(live, c.changes.unnamedBlobs)
+	}
 	return slices.Sorted(maps.Keys(live)), nil
 }
 
 // LivePacks returns every pack a stored part's chain names, in the pool or
-// not, sorted: the packs a sweep of the blob store keeps. Only a blob-backed
-// cache answers.
+// not, and every pack a write left named by no entry of the pool that no
+// change has reported yet (RemoteChange.UnnamedPacks), sorted: the packs a
+// sweep of the blob store keeps, for the reason LiveBlobs keeps the blobs of
+// such a write. Only a blob-backed cache answers.
 func (c *Cache) LivePacks() ([]digest.Digest, error) {
 	if !c.blobBacked {
 		return nil, fmt.Errorf("live packs: the cache has no blob store")
@@ -419,6 +428,9 @@ func (c *Cache) LivePacks() ([]digest.Digest, error) {
 				}
 			}
 		}
+	}
+	if c.changes != nil {
+		maps.Copy(live, c.changes.unnamedPacks)
 	}
 	return slices.Sorted(maps.Keys(live)), nil
 }

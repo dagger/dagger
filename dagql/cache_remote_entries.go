@@ -222,6 +222,19 @@ type RemoteChange struct {
 	// writes, beyond the holdings, which aren't saved: a call kept on a
 	// stored entry, the entry's expiry, or that its stored record's run ran.
 	Saved bool
+	// UnnamedBlobs are the layer blobs that the operation left named by no
+	// entry of the cache's pool (the entries whose values a prune can free):
+	// the last of them to name one stopped, because its parts were dropped or
+	// replaced or it left the pool, and none names it again by the time the
+	// change is taken. They are what nothing in the pool needs any more, not
+	// what nothing in the cache needs: an entry outside the pool, which the
+	// pool's measure doesn't count, may still name one, and a caller that
+	// deletes objects asks the cache what it names (LiveBlobs, LivePacks).
+	// Sorted, each once.
+	UnnamedBlobs []digest.Digest
+	// UnnamedPacks are the packs that the operation left named by no entry of
+	// the pool, as UnnamedBlobs are the blobs.
+	UnnamedPacks []digest.Digest
 }
 
 // HoldingKeys are the keys of the holdings the change names, in its order.

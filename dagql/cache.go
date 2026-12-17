@@ -3274,6 +3274,9 @@ type Cache struct {
 	// handed them back, on a blob-backed cache only: nil on any other
 	// (cache_change_marks.go). Guarded by egraphMu.
 	changes *changeMarks
+	// changeHook, if set, is called with each change the writes hand back, as
+	// it is taken (WithChangeHook).
+	changeHook func(RemoteChange)
 	// unheldCandidates are the numbers the writes since the last hand-back
 	// left named by no holding (RemoteChange.UnheldCandidates), handed back
 	// with the marks. Guarded by egraphMu.
