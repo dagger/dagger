@@ -35,6 +35,7 @@ import (
 	"github.com/dagger/dagger/engine"
 	"github.com/dagger/dagger/engine/slog"
 	bkcache "github.com/dagger/dagger/engine/snapshots"
+	"github.com/dagger/dagger/engine/telemetryattrs"
 	"github.com/dagger/dagger/engine/wcprof"
 	"github.com/opencontainers/go-digest"
 	"github.com/vektah/gqlparser/v2/ast"
@@ -6898,7 +6899,9 @@ func (c *Cache) runLazyTask(ctx context.Context, res AnyResult, shared *sharedRe
 		g.attempt = attempt
 		lz.mu.Unlock()
 		if spec == nil && lazyEval != nil && storedPart == "" {
-			c.logRecordRunForWantOfOffers(stackCtx, shared)
+			if c.logRecordRunForWantOfOffers(stackCtx, shared) && lazySpan != nil {
+				lazySpan.SetAttributes(attribute.String(telemetryattrs.CacheValueRerunNoOffersAttr, "true"))
+			}
 		}
 
 		if spec != nil {

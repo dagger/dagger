@@ -746,16 +746,18 @@ func (c *Cache) logPartWithoutSource(ctx context.Context, row *sharedResult, add
 // as a restart's restored value does, runs no recipe and logs nothing.
 // The entry, its field and its recipe say what ran again; origin and
 // merged_at are as logPartWithoutSource gives them. Each entry logged is
-// counted (RecordRerunsNoOffers), so the count equals the lines.
-func (c *Cache) logRecordRunForWantOfOffers(ctx context.Context, row *sharedResult) {
+// counted (RecordRerunsNoOffers), so the count equals the lines. It reports
+// whether this call logged and counted the entry, so its caller can mark the
+// span of the run.
+func (c *Cache) logRecordRunForWantOfOffers(ctx context.Context, row *sharedResult) bool {
 	if !row.imported || row.recipeRunLogged.Load() {
-		return
+		return false
 	}
 	read := c.readGraph(ctx, workPart)
 	offers, mergedAt := row.hasPartOffersLocked(), row.merged.mergedAt()
 	read.Unlock()
 	if offers || !row.recipeRunLogged.CompareAndSwap(false, true) {
-		return
+		return false
 	}
 	c.recordRerunsNoOffers.Add(1)
 	origin := "restored"
@@ -775,6 +777,7 @@ func (c *Cache) logRecordRunForWantOfOffers(ctx context.Context, row *sharedResu
 		"merged_at", mergedAt,
 		"field", field,
 		"recipe", recipe.String())
+	return true
 }
 
 // RecordRerunsNoOffers returns how many entries, over the cache's life,

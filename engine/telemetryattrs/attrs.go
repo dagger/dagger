@@ -887,6 +887,15 @@ const (
 	CacheValueRemoteAttr   = "dagger.io/cache.value.remote"
 	CacheValueMergedAtAttr = "dagger.io/cache.value.merged_at_unix_ns"
 
+	// CacheValueRerunNoOffersAttr ("true", on a lazy-evaluation span, absent
+	// otherwise) marks the run of a value's recipe that the engine counted in
+	// EngineStopEvent.RecordRerunsNoOffers: the value came from another
+	// engine's record with no download address for any of its parts, so the
+	// engine made it again. CacheResultIDAttr on the same span names the
+	// entry, and each entry is marked on one span, the first run that logged
+	// it.
+	CacheValueRerunNoOffersAttr = "dagger.io/cache.value.rerun_no_offers"
+
 	// CacheSelfDigestAttr is the engine-derived structural self digest of the
 	// call: the operation, its literal arguments (sensitive values redacted),
 	// implicit inputs, list selection and schema view — with reference-valued
