@@ -291,7 +291,7 @@ func (s agentSchema) Install(srv *dagql.Server) {
 				`Blocks until provider or native lifecycle evidence is conclusive. Once recorded, the result or cancellation error is immutable.`),
 
 		dagql.Func("edit", s.messageEdit).
-			View(AfterVersion("v1.0.0-beta.33")).
+			View(AfterVersion("v1.0.0-beta.34")).
 			Experimental("Agent APIs are likely to change.").
 			DoNotCache("Replaces text in the live mailbox only while pending.").
 			Doc(`Replace the text of a message you sent, keeping its ref, queue position and content blocks.`,

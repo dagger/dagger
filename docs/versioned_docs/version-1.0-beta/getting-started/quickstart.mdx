@@ -8,9 +8,7 @@ description: "Configure Dagger in your project"
 
 In this guide, you will create a basic Dagger configuration for your project, and run your first Checks locally.
 
-Complete [Try Dagger](./try-dagger.mdx) before you start.
-
-Dagger configures the project that you run it in. Run every command in this guide from your project root.
+Open one of your own projects and run the commands below from the root of its Git repository. To practice in a sample project instead, follow [Try Dagger](./try-dagger.mdx).
 
 ## Install modules
 
@@ -24,19 +22,7 @@ This creates an empty `dagger.toml`, or uses the existing file. This file holds 
 
 In interactive mode, follow the optional setup prompts. Select modules that match your project. Then select **Install selected**.
 
-In non-interactive mode, `init` prints commands to run in order:
-
-```shell
-#!/bin/sh
-
-# 1. Find and install suitable modules
-dagger module recommend
-
-# 2. Enable cloud checks
-dagger cloud checks on
-```
-
-Cloud Checks are optional for this guide. Set them up after your Checks pass locally.
+In non-interactive mode, run `dagger module recommend` after `dagger init`. It prints an install command for each recommended module without installing anything. Run the printed `dagger module install` commands for the tools you want to use. You can leave Cloud Checks until your Checks pass locally.
 
 If `init` detects a legacy workspace, it stops without changing files. Run `dagger workspace migrate` to review the migration. After migration, Dagger offers the same next steps.
 
