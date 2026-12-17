@@ -64,6 +64,10 @@ func keptExpansion[R any](ctx context.Context, resolve func(context.Context) (R,
 		slog.Debug("listing bound to its session", "boundBy", bound)
 		dagql.BindToSession(ctx)
 	}
+	if scopes.ReuseDeclined() {
+		// A listing over a result that declined reuse isn't reused either.
+		dagql.DeclineReuse(ctx)
+	}
 	dagql.ExpireBy(ctx, scopes.ExpiresAtUnix())
 	return result, nil
 }

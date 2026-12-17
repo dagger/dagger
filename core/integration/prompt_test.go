@@ -247,14 +247,17 @@ func (PromptSuite) TestSessionMemory(ctx context.Context, t *testctx.T) {
 	s.answer("n")
 	s.finish("no twice")
 
-	// A function returning an object built from the answer declares itself
-	// cached per session: calls on what it returns are not reused either.
-	for _, tc := range []struct{ answer, want string }{{"y", "yes"}, {"n", "no"}} {
-		s = startPromptSession(ctx, t, workdir, configHome, `asker | build --message="Build?" | file answer | contents`)
-		s.expect(`Build?`)
-		s.expect(`(requested by module "asker", function "Asker.build")`)
-		s.answer(tc.answer)
-		s.finish("\n" + tc.want)
+	// A function returning an object built from the answer is not reused,
+	// and neither are the calls on what it returns, whatever cache policy the
+	// function declares: each session asks, and gets its own build.
+	for _, fn := range []string{"build", "buildDefault"} {
+		for _, tc := range []struct{ answer, want string }{{"y", "yes"}, {"n", "no"}} {
+			s = startPromptSession(ctx, t, workdir, configHome, fmt.Sprintf(`asker | %s --message="Build?" | file answer | contents`, fn))
+			s.expect(`Build?`)
+			s.expect(fmt.Sprintf(`(requested by module "asker", function "Asker.%s")`, fn))
+			s.answer(tc.answer)
+			s.finish("\n" + tc.want)
+		}
 	}
 }
 
