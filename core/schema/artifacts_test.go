@@ -488,8 +488,27 @@ func TestWorkspaceMainInstalls(t *testing.T) {
 		SDKs: map[string]workspace.SDKEntry{"go": {Module: "builtin"}},
 	}
 	require.Equal(t, []string{"app"}, workspaceMainInstalls(cfg, []string{"docs"}), "a main outside the include; a built-in SDK install is no module")
-	require.Equal(t, []string{"app"}, workspaceMainInstalls(cfg, []string{"docs:source"}), "an item of an install")
+	require.Equal(t, []string{"app"}, workspaceMainInstalls(cfg, artifactModuleIncludes([]string{"docs/source"})), "an item of an install")
 	require.Empty(t, workspaceMainInstalls(cfg, []string{"app"}), "a main the include names loads as an included module")
-	require.Empty(t, workspaceMainInstalls(cfg, []string{"docs/source"}), "a path no install names selects every module")
+	require.Empty(t, workspaceMainInstalls(cfg, []string{"typo"}), "a path no install names selects every module")
 	require.Empty(t, workspaceMainInstalls(cfg, nil), "no include selects every module")
+}
+
+func TestDiscoveryQuietModules(t *testing.T) {
+	skip := workspace.ModuleSkip{Skip: []string{"generate"}}
+	cfg := &workspace.Config{
+		Modules: map[string]workspace.ModuleEntry{
+			"project": {Source: "./project", LegacyDefaultPath: true, Main: true},
+			"raw":     {Source: "./project", Generate: skip},
+			"other":   {Source: "./other"},
+		},
+	}
+	require.Equal(t, []string{"project", "raw"}, discoveryQuietModules(cfg, []string{"other"}, true),
+		"a contextual main outside the include reads the skip of the install of its source")
+	require.Equal(t, []string{"project"}, discoveryQuietModules(cfg, []string{"raw"}, true), "the install with the skip is included, so only the main is quiet")
+	require.Empty(t, discoveryQuietModules(cfg, []string{"project", "raw"}, true), "every module is included")
+	require.Empty(t, discoveryQuietModules(cfg, []string{"other"}, false), "a matrix loads no main, and nothing contextual reads a skip")
+
+	cfg.Modules["project"] = workspace.ModuleEntry{Source: "./project", Main: true}
+	require.Equal(t, []string{"project"}, discoveryQuietModules(cfg, []string{"other"}, true), "a main that is no contextual module reads nothing")
 }

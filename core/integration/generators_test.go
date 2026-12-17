@@ -1806,6 +1806,60 @@ legacy-default-path = true
 	require.ElementsMatch(t, full, uris(ws.Artifacts(core.WorkspaceArtifactsOpts{Include: []string{"project"}})))
 }
 
+// A scoped listing keeps the workspace main, whose paths do not begin with its
+// name: the item generate-other-files of the main project is selected by the
+// install of that name. The main is contextual, so it inherits the generate.skip
+// of the raw install of its source, though raw is not included.
+func (GeneratorsSuite) TestScopedGenerateKeepsTheInheritedSkipOfAMainOutsideTheInclude(ctx context.Context, t *testctx.T) {
+	c := connect(ctx, t)
+
+	modGen, err := generatorsTestEnv(t, c)
+	require.NoError(t, err)
+
+	newWorkspace := func(rawSettings string) *core.Workspace {
+		return modGen.Directory("/work/modules").
+			WithNewFile("dagger.toml", `[modules.raw]
+source = "hello-with-generators"
+`+rawSettings+`
+[modules.project]
+source = "hello-with-generators"
+legacy-default-path = true
+main = true
+
+[modules.generate-other-files]
+source = "./generate-other-files"
+`).
+			WithNewFile("generate-other-files/dagger-module.toml", "name = \"generate-other-files\"\nengineVersion = \"v1.0.0-beta.20\"\n[runtime]\nsource = \"dang\"\n").
+			WithNewFile("generate-other-files/main.dang", "type GenerateOtherFiles {\n  pub verify: Void @check {\n    null\n  }\n}\n").
+			AsWorkspace()
+	}
+	uris := func(ws *core.Workspace, include ...string) []string {
+		t.Helper()
+		items, err := ws.Artifacts(core.WorkspaceArtifactsOpts{Include: include}).FilterTypes([]string{"Generator"}).Items(ctx)
+		require.NoError(t, err)
+		uris := []string{}
+		for i := range items {
+			uri, err := items[i].URI(ctx)
+			require.NoError(t, err)
+			uris = append(uris, uri)
+		}
+		return uris
+	}
+
+	t.Run("without the skip the main's item is selected", func(ctx context.Context, t *testctx.T) {
+		got := uris(newWorkspace(""), "generate-other-files")
+		require.Len(t, got, 1)
+		require.Contains(t, got[0], "generateOtherFiles")
+	})
+	t.Run("with the skip of the install of its source", func(ctx context.Context, t *testctx.T) {
+		ws := newWorkspace(`generate.skip = ["generate-other-files", "other-generators:*"]`)
+		for _, uri := range uris(ws) {
+			require.NotContains(t, uri, "generateOtherFiles", "the whole workspace skips it")
+		}
+		require.Empty(t, uris(ws, "generate-other-files"), "so does the scoped listing")
+	})
+}
+
 // A workspace with a contextual module (legacy-default-path) lists a scoped
 // command for the modules it names, and reports no failure of another module,
 // even when another module has a generate.skip that the listing then reads.

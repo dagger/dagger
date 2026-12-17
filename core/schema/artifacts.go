@@ -838,20 +838,9 @@ func (s *workspaceSchema) artifactDiscoveryInputs(ctx context.Context, parent da
 	if err != nil {
 		return nil, err
 	}
-	// Some modules load beside the included ones, quietly (their failures are
-	// not the discovery's):
-	//   - the workspace main, for an include of paths. Its paths do not begin
-	//     with its name, so a path that begins with another install's name can
-	//     be an item of the main. A matrix names its types, which the main's
-	//     paths do not change;
-	//   - the modules whose settings the listing of the included modules reads
-	//     (see workspacePolicyModules). They load as the workspace loads its
-	//     modules, from its own tree for a value.
-	var quiet []string
-	if len(matrices) == 0 {
-		quiet = workspaceMainInstalls(cfg, load)
-	}
-	quiet = append(quiet, workspacePolicyModules(cfg, load)...)
+	// Some modules load beside the included ones, quietly: their failures are
+	// not the discovery's (see discoveryQuietModules).
+	quiet := discoveryQuietModules(cfg, load, len(matrices) == 0)
 	var extra []dagql.ObjectResult[*core.Module]
 	if len(quiet) > 0 {
 		slices.Sort(quiet)
@@ -879,6 +868,25 @@ func (s *workspaceSchema) artifactDiscoveryInputs(ctx context.Context, parent da
 		}
 	}
 	return &artifactDiscoveryInputs{cfg: cfg, mods: mods, failures: failures, mains: mains}, nil
+}
+
+// discoveryQuietModules names the modules that a discovery loads beside the
+// ones its include names, and whose failures it does not report:
+//   - the workspace main, for an include of paths. Its paths do not begin with
+//     its name, so a path that begins with another install's name can be an
+//     item of the main. A matrix names its types, which the main's paths do not
+//     change;
+//   - the modules whose settings the listing of the included modules, and of the
+//     main, reads (see workspacePolicyModules). They load as the workspace loads
+//     its modules, from its own tree for a value.
+func discoveryQuietModules(cfg *workspace.Config, include []string, paths bool) []string {
+	var quiet []string
+	if paths {
+		quiet = workspaceMainInstalls(cfg, include)
+	}
+	quiet = append(quiet, workspacePolicyModules(cfg, slices.Concat(include, quiet))...)
+	slices.Sort(quiet)
+	return slices.Compact(quiet)
 }
 
 // workspaceMainInstalls names the installs that are the workspace main, besides

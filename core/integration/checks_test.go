@@ -1278,7 +1278,10 @@ module = "raw"
 		matrix, progress := discover(ctx, t, config, `(include: ["`+stale+`"])`)
 		whole, _ := discover(ctx, t, config, ``)
 		require.Contains(t, loadedModules(progress, "alpha-sdk", "raw"), "alpha-sdk", progress)
-		require.NotContains(t, whole, stale, "the whole workspace skips both checks")
+		// With two SDKs the rows carry their module key.
+		for uri := range whole {
+			require.False(t, strings.HasPrefix(uri, stale), "the whole workspace skips both checks: %s", uri)
+		}
 		require.Empty(t, matrix, "so does the matrix")
 	})
 	// dagger check prints a row with its module key, which names the provider of
