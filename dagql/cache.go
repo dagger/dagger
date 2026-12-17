@@ -1150,17 +1150,30 @@ func (c *Cache) openIdentity(ctx context.Context) error {
 	if err := c.pdb.UpsertMeta(ctx, persistdb.MetaKeyGeneration, strconv.FormatUint(generation, 10)); err != nil {
 		return fmt.Errorf("set generation metadata: %w", err)
 	}
-	if val, found, err := c.pdb.SelectMetaValue(ctx, persistdb.MetaKeyNextResultID); err != nil {
-		return fmt.Errorf("read next_result_id metadata: %w", err)
-	} else if found {
-		next, err := strconv.ParseUint(val, 10, 64)
-		if err != nil {
-			return fmt.Errorf("parse next_result_id metadata %q: %w", val, err)
-		}
-		c.raiseNextResultID(sharedResultID(next))
+	if err := c.raiseNextResultIDFromStore(ctx, c.pdb); err != nil {
+		return err
 	}
 	c.identity = CacheIdentity{ID: id, Generation: generation}
 	c.openedExisting = found
+	return nil
+}
+
+// raiseNextResultIDFromStore moves the result counter past the numbers the
+// store's last save says were allocated, which no entry the store holds may
+// carry: a number allocated and pruned before the save is not in its rows.
+func (c *Cache) raiseNextResultIDFromStore(ctx context.Context, q *persistdb.Queries) error {
+	val, found, err := q.SelectMetaValue(ctx, persistdb.MetaKeyNextResultID)
+	if err != nil {
+		return fmt.Errorf("read next_result_id metadata: %w", err)
+	}
+	if !found {
+		return nil
+	}
+	next, err := strconv.ParseUint(val, 10, 64)
+	if err != nil {
+		return fmt.Errorf("parse next_result_id metadata %q: %w", val, err)
+	}
+	c.raiseNextResultID(sharedResultID(next))
 	return nil
 }
 
