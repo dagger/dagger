@@ -7,6 +7,7 @@ import (
 	"crypto/rand"
 	"fmt"
 	"io"
+	"math/bits"
 	"slices"
 	"strconv"
 	"strings"
@@ -293,10 +294,52 @@ const (
 	splitWorkers = 4
 	// splitHeld bounds the bytes of a layer's files read ahead of its
 	// listing, while their content blobs are written or earlier ones finish.
-	// A file larger than one frame isn't held: it compresses as it is read.
+	// Each file is held in a buffer of splitBodies, and its buffer's size
+	// counts. A file larger than one frame isn't held: it compresses as it is
+	// read.
 	splitHeld      = 32 << 20
 	splitHeldLarge = splitHeld / splitWorkers
 )
+
+// splitBodies keeps the buffers the split reads files' bodies into, between
+// files and between layers, no more than splitHeld bytes of them idle: the
+// split reads the body of every file of up to splitHeldLarge bytes of a layer
+// ahead of the listing, and each body's buffer is kept for the next, not made
+// new. The body of an entry that isn't a regular file may have more bytes than
+// that, since only a regular file that large streams: it is a plain
+// allocation, as one of no bytes is.
+var splitBodies = compressutil.NewBuffers(splitBodyMinShift, bits.Len(splitHeldLarge-1), splitHeld)
+
+// splitBodyMinShift is the size of the smallest body buffer, 4 KiB, as a
+// power of two.
+const splitBodyMinShift = 12
+
+// splitBodyTaken is told by a test of each buffer the split takes for a
+// file's body, and whether it was kept from an earlier file.
+var splitBodyTaken = func(reused bool) {}
+
+// getSplitBody returns a buffer for a body of n bytes.
+func getSplitBody(n int64) []byte {
+	body, reused := splitBodies.Get(int(n))
+	splitBodyTaken(reused)
+	return body
+}
+
+// writeSplitBody writes a body to w, and gives its buffer back once it is
+// written: a writer doesn't keep what it's given.
+func writeSplitBody(w io.Writer, body []byte) error {
+	if _, err := w.Write(body); err != nil {
+		return err
+	}
+	splitBodies.Put(body)
+	return nil
+}
+
+// splitBodyWeight is what a body of n bytes takes of splitHeld: what its buffer
+// holds, so that the bytes held are no more than splitHeld, and at least one.
+func splitBodyWeight(n int64) int64 {
+	return max(int64(splitBodies.Size(int(n))), 1)
+}
 
 // splitEntry is one entry of a layer's tar on its way into the listing: its
 // body when the listing keeps it, or its content blob, done once compressed.
@@ -356,11 +399,11 @@ func splitLayerTar(ctx context.Context, cs content.Store, r io.Reader, listing i
 					return e.err
 				}
 			} else {
-				e.held = max(hdr.Size, 1)
+				e.held = splitBodyWeight(hdr.Size)
 				if err := held.Acquire(ctx, e.held); err != nil {
 					return err
 				}
-				e.body = make([]byte, hdr.Size)
+				e.body = getSplitBody(hdr.Size)
 				if _, err := io.ReadFull(tr, e.body); err != nil {
 					held.Release(e.held)
 					return errors.Wrapf(err, "read %s", hdr.Name)
@@ -378,8 +421,7 @@ func splitLayerTar(ctx context.Context, cs content.Store, r io.Reader, listing i
 					eg.Go(func() error {
 						defer func() { <-workers }()
 						writeContent(e, func(w io.Writer) error {
-							_, err := w.Write(body)
-							return err
+							return writeSplitBody(w, body)
 						})
 						held.Release(e.held)
 						return e.err
@@ -401,7 +443,7 @@ func splitLayerTar(ctx context.Context, cs content.Store, r io.Reader, listing i
 			if e.done == nil {
 				err := tw.WriteHeader(e.hdr)
 				if err == nil {
-					_, err = tw.Write(e.body)
+					err = writeSplitBody(tw, e.body)
 				}
 				held.Release(e.held)
 				if err != nil {
