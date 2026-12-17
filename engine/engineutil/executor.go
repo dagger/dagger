@@ -25,6 +25,7 @@ import (
 	runc "github.com/containerd/go-runc"
 	"github.com/dagger/dagger/dagql"
 	"github.com/dagger/dagger/engine"
+	"github.com/dagger/dagger/engine/engineutil/resources"
 	enginetel "github.com/dagger/dagger/engine/telemetry"
 	"github.com/dagger/dagger/engine/telemetryattrs"
 	"github.com/dagger/dagger/engine/wcprof"
@@ -321,6 +322,7 @@ func (c *Client) Run(
 	execOp.EndErr(err)
 	if execRunSpan != nil {
 		setExecUsageAttrs(execRunSpan, state)
+		setExecMemoryEventsAttrs(execRunSpan, state)
 		recordExecContentPreferredDigest(execRunSpan, execMD)
 		endOTelExecRun(execRunSpan, &err)
 	}
@@ -559,7 +561,7 @@ func (c *Client) Exec(ctx context.Context, id string, process executor.ProcessIn
 	}
 
 	err = c.exec(ctx, id, spec.Process, process, nil)
-	return exitError(ctx, "", "", err, process.Meta.ValidExitCodes)
+	return exitError(ctx, "", nil, err, process.Meta.ValidExitCodes)
 }
 
 func (c *Client) exec(ctx context.Context, id string, specsProcess *specs.Process, process executor.ProcessInfo, started func()) error {
@@ -588,9 +590,9 @@ func (c *Client) validateEntitlements(meta executor.Meta) error {
 	})
 }
 
-// exitError reports how a process ended. cgroupPath, when set, is the
-// cgroup of the process's execution, where an OOM kill is detected.
-func exitError(ctx context.Context, exitCodePath, cgroupPath string, err error, validExitCodes []int) error {
+// exitError reports how a process ended. memoryEvents, when set, are the
+// memory events of the process's execution, where an OOM kill is detected.
+func exitError(ctx context.Context, exitCodePath string, memoryEvents *resources.MemoryEvents, err error, validExitCodes []int) error {
 	exitErr := &gatewayapi.ExitError{ExitCode: uint32(gatewayapi.UnknownExitStatus), Err: err}
 
 	if err == nil {
@@ -600,7 +602,7 @@ func exitError(ctx context.Context, exitCodePath, cgroupPath string, err error, 
 		if errors.As(err, &runcExitError) {
 			exitErr = &gatewayapi.ExitError{ExitCode: uint32(runcExitError.Status)}
 		}
-		detectOOM(ctx, cgroupPath, exitErr)
+		detectOOM(memoryEvents, exitErr)
 	}
 
 	if exitCodePath != "" {
@@ -636,24 +638,12 @@ func exitError(ctx context.Context, exitCodePath, cgroupPath string, err error, 
 }
 
 // detectOOM says in exitErr when the kernel's OOM killer killed a process of
-// the execution whose cgroup is cgroupPath. memory.events counts the kills in
-// the cgroup and all its descendants, including the container's cgroup the
-// runtime has already removed.
-func detectOOM(ctx context.Context, cgroupPath string, exitErr *gatewayapi.ExitError) {
-	// Systemd cgroup paths aren't filesystem paths.
-	if !filepath.IsAbs(cgroupPath) || strings.Contains(cgroupPath, ":") {
-		return
-	}
-	events, err := os.ReadFile(filepath.Join(cgroupMountpoint, cgroupPath, "memory.events"))
-	if err != nil {
-		bklog.G(ctx).WithError(err).Debug("failed to read execution memory events")
-		return
-	}
-	for line := range strings.Lines(string(events)) {
-		if count, ok := strings.CutPrefix(strings.TrimSpace(line), "oom_kill "); ok && count != "0" {
-			exitErr.Err = fmt.Errorf("exit code: %d: out of memory: the kernel's OOM killer killed a process", exitErr.ExitCode)
-			return
-		}
+// the execution whose memory events are given. They count the kills in the
+// execution's cgroup and all its descendants, including the container's
+// cgroup that the runtime has already removed.
+func detectOOM(memoryEvents *resources.MemoryEvents, exitErr *gatewayapi.ExitError) {
+	if memoryEvents != nil && memoryEvents.OOMKill > 0 {
+		exitErr.Err = fmt.Errorf("exit code: %d: out of memory: the kernel's OOM killer killed a process", exitErr.ExitCode)
 	}
 }
 

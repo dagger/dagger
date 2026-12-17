@@ -144,3 +144,49 @@ func ReadExecStats(cgroupPath string) (ExecStats, error) {
 	}
 	return st, nil
 }
+
+// memoryEventsFile counts the memory events of a cgroup and of every cgroup
+// below it, since the cgroup was created.
+const memoryEventsFile = "memory.events"
+
+// MemoryEvents is what a cgroup's memory.events counted over its life. The
+// counts include the cgroups below it, also those that are gone, so a reading
+// of an exec's cgroup holds its container's kills after the runtime removed
+// the container's cgroup.
+type MemoryEvents struct {
+	// OOM is the number of times that a cgroup in the subtree went over its
+	// own memory limit and reclaim could not bring it back under (oom). The
+	// count rises in the cgroup that hit the limit and in the cgroups above
+	// it, never in those below it. A kill by the machine's memory, or by the
+	// limit of a cgroup above the subtree, doesn't raise it here.
+	OOM int64
+	// OOMKill is the number of processes of the subtree that an OOM killer
+	// killed, whatever limit or shortage made it kill (oom_kill). A kill of a
+	// process that was already exiting isn't counted.
+	OOMKill int64
+}
+
+// ReadMemoryEvents reads a cgroup's MemoryEvents. A cgroup without oom_kill,
+// which the kernel has had since 4.13, is an error: the count would read as
+// "no kill".
+func ReadMemoryEvents(cgroupPath string) (MemoryEvents, error) {
+	file := filepath.Join(cgroupPath, memoryEventsFile)
+	bs, err := os.ReadFile(file)
+	if err != nil {
+		return MemoryEvents{}, err
+	}
+	var ev MemoryEvents
+	found := false
+	for key, value := range flatKeyValuesInt64(bs) {
+		switch key {
+		case "oom":
+			ev.OOM = value
+		case "oom_kill":
+			ev.OOMKill, found = value, true
+		}
+	}
+	if !found {
+		return MemoryEvents{}, fmt.Errorf("%s: no oom_kill", file)
+	}
+	return ev, nil
+}

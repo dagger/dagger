@@ -91,3 +91,38 @@ func TestReadExecStats(t *testing.T) {
 		t.Errorf("missing cgroup: %v, want not exist", err)
 	}
 }
+
+func TestReadMemoryEvents(t *testing.T) {
+	dir := t.TempDir()
+	write := func(body string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(dir, memoryEventsFile), []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// A kill from outside the subtree: oom_kill without oom.
+	write("low 0\nhigh 0\nmax 0\noom 0\noom_kill 2\noom_group_kill 0\n")
+	ev, err := ReadMemoryEvents(dir)
+	if err != nil || ev != (MemoryEvents{OOM: 0, OOMKill: 2}) {
+		t.Fatalf("outside kill: %+v %v", ev, err)
+	}
+	// A limit inside the subtree: both rise.
+	write("low 0\nhigh 0\nmax 7\noom 3\noom_kill 1\noom_group_kill 0\n")
+	ev, err = ReadMemoryEvents(dir)
+	if err != nil || ev != (MemoryEvents{OOM: 3, OOMKill: 1}) {
+		t.Fatalf("limit inside: %+v %v", ev, err)
+	}
+	// No kill: zero is a reading.
+	write("low 0\nhigh 0\nmax 0\noom 0\noom_kill 0\n")
+	if ev, err = ReadMemoryEvents(dir); err != nil || ev != (MemoryEvents{}) {
+		t.Fatalf("no kill: %+v %v", ev, err)
+	}
+	// Without oom_kill the file says nothing about kills.
+	write("low 0\nhigh 0\nmax 0\noom 0\n")
+	if _, err = ReadMemoryEvents(dir); err == nil {
+		t.Error("memory.events without oom_kill: no error")
+	}
+	if _, err = ReadMemoryEvents(filepath.Join(dir, "gone")); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("missing cgroup: %v, want not exist", err)
+	}
+}
