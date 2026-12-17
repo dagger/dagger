@@ -6477,6 +6477,16 @@ func (r *ContainerRegistryAuthProvider) MarshalJSON() ([]byte, error) {
 	return json.Marshal(id)
 }
 
+// The dedicated socket of this host provider. Custom providers cannot expose their underlying socket.
+func (r *ContainerRegistryAuthProvider) Socket() *Socket {
+	q := r.query.Select("socket")
+
+	return &Socket{
+		query:     q,
+		refetchID: true,
+	}
+}
+
 // AsNode returns this ContainerRegistryAuthProvider as a Node.
 // This is a local type conversion — no GraphQL call.
 func (r *ContainerRegistryAuthProvider) AsNode() Node {
@@ -12205,6 +12215,16 @@ func (r *GitHTTPAuthProvider) MarshalJSON() ([]byte, error) {
 	return json.Marshal(id)
 }
 
+// The dedicated socket of this host provider. Custom providers cannot expose their underlying socket.
+func (r *GitHTTPAuthProvider) Socket() *Socket {
+	q := r.query.Select("socket")
+
+	return &Socket{
+		query:     q,
+		refetchID: true,
+	}
+}
+
 // AsNode returns this GitHTTPAuthProvider as a Node.
 // This is a local type conversion — no GraphQL call.
 func (r *GitHTTPAuthProvider) AsNode() Node {
@@ -13819,6 +13839,16 @@ func (r *Host) MachineInventory() *HostMachineInventory {
 	q := r.query.Select("machineInventory")
 
 	return &HostMachineInventory{
+		query:     q,
+		refetchID: true,
+	}
+}
+
+// The current client's git-auth, mac and registry-auth sockets. Only give these endpoints to trusted code. The auth endpoints can read credentials. The mac endpoint grants VM execution and terminal access.
+func (r *Host) Providers() *Service {
+	q := r.query.Select("providers")
+
+	return &Service{
 		query:     q,
 		refetchID: true,
 	}
@@ -17752,6 +17782,97 @@ func (r *MacContainer) AsNode() Node {
 	}
 }
 
+// A server that supplies macOS virtual machines.
+type MacProvider struct {
+	query *querybuilder.Selection
+	// refetchID is set when this object is built through a field marked
+	// @reevaluate: it fetches its ID on every use, so each use evaluates that
+	// field again.
+	refetchID bool
+
+	id *ID
+}
+
+func (r *MacProvider) WithGraphQLQuery(q *querybuilder.Selection) *MacProvider {
+	return &MacProvider{
+		query: q,
+		// The query's origin is unknown: it may go through a field that
+		// must be reevaluated.
+		refetchID: true,
+	}
+}
+
+// withLoadedID is the MacProvider that q, a query of the node whose
+// ID is id, selects, knowing that ID (Loaded).
+func (r *MacProvider) withLoadedID(q *querybuilder.Selection, id ID) *MacProvider {
+	return &MacProvider{query: q, id: &id}
+}
+
+// A unique identifier for this MacProvider.
+func (r *MacProvider) ID(ctx context.Context) (ID, error) {
+	if r.id != nil {
+		return *r.id, nil
+	}
+	q := r.query.Select("id")
+
+	var response ID
+
+	q = q.Bind(&response)
+	if r.refetchID {
+		return response, q.Execute(ctx)
+	}
+	return memoizedID(ctx, r.query, func() (ID, error) {
+		err := q.Execute(ctx)
+		return response, err
+	})
+}
+
+// XXX_GraphQLType is an internal function. It returns the native GraphQL type name
+func (r *MacProvider) XXX_GraphQLType() string {
+	return "MacProvider"
+}
+
+// XXX_GraphQLIDType is an internal function. It returns the native GraphQL type name for the ID of this object
+func (r *MacProvider) XXX_GraphQLIDType() string {
+	return "ID"
+}
+
+// XXX_GraphQLID is an internal function. It returns the underlying type ID
+func (r *MacProvider) XXX_GraphQLID(ctx context.Context) (string, error) {
+	id, err := r.ID(ctx)
+	if err != nil {
+		return "", err
+	}
+	return string(id), nil
+}
+
+func (r *MacProvider) MarshalJSON() ([]byte, error) {
+	id, err := r.ID(marshalCtx)
+	if err != nil {
+		return nil, err
+	}
+	return json.Marshal(id)
+}
+
+// The dedicated execution socket of a host Mac provider. Custom providers cannot expose their underlying socket.
+func (r *MacProvider) Socket() *Socket {
+	q := r.query.Select("socket")
+
+	return &Socket{
+		query:     q,
+		refetchID: true,
+	}
+}
+
+// AsNode returns this MacProvider as a Node.
+// This is a local type conversion — no GraphQL call.
+func (r *MacProvider) AsNode() Node {
+	return &NodeClient{
+		query:     r.query,
+		refetchID: r.refetchID,
+	}
+}
+
 // A Dagger module.
 type Module struct {
 	query *querybuilder.Selection
@@ -21101,8 +21222,10 @@ type MacOpts struct {
 	Arch string
 	// Required macOS version. Leave empty to accept any available version. The built-in image provider accepts 15 or 15.3.1. Other providers match the configured version exactly.
 	MacOSVersion string
-	// Required Xcode version. Configure a VM with this version installed. The built-in image does not supply Xcode. Leave empty if Xcode is optional.
+	// Exact Xcode release, such as 16.4. The managed VM installs it on first use. On the VM host, save the requested archive in ~/Downloads. Dagger opens Apple Developer in your browser if the archive is missing. Omit to skip Xcode setup.
 	XcodeVersion string
+	// Use this trusted VM provider instead of the client default. It receives the workspace, commands, and any secrets and nested session access you give them.
+	Provider *MacProvider
 }
 
 // Create an empty native macOS workspace. Dagger acquires a matching VM when an operation needs it.
@@ -21121,9 +21244,25 @@ func (r *Query) Mac(opts ...MacOpts) *MacContainer {
 		if !querybuilder.IsZeroValue(opts[i].XcodeVersion) {
 			q = q.Arg("xcodeVersion", opts[i].XcodeVersion)
 		}
+		// `provider` optional argument
+		if !querybuilder.IsZeroValue(opts[i].Provider) {
+			q = q.Arg("provider", opts[i].Provider)
+		}
 	}
 
 	return &MacContainer{
+		query:     q,
+		refetchID: r.refetchID,
+	}
+}
+
+// Use a server on this socket to supply macOS VMs on demand.
+func (r *Query) MacProvider(socket *Socket) *MacProvider {
+	assertNotNil("socket", socket)
+	q := r.query.Select("macProvider")
+	q = q.Arg("socket", socket)
+
+	return &MacProvider{
 		query:     q,
 		refetchID: r.refetchID,
 	}
@@ -29724,6 +29863,12 @@ func NewLLMContent() *LLMContent {
 func Mac(opts ...MacOpts) *MacContainer {
 	root := initRoot()
 	return root.Mac(opts...)
+}
+
+// Use a server on this socket to supply macOS VMs on demand.
+func NewMacProvider(socket *Socket) *MacProvider {
+	root := initRoot()
+	return root.MacProvider(socket)
 }
 
 // Create a new module.

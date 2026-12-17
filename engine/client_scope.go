@@ -163,6 +163,7 @@ type ClientScope struct {
 	inertAttachables         bool
 	macProvisioningAuthority string
 	useMacProvisioning       func(context.Context) error
+	nativeMacAncestor        bool
 	// callerAgent is ClientMetadata.CallerAgent, also off the wire: shared,
 	// not copied, as the agent result is immutable.
 	callerAgent any
@@ -228,9 +229,11 @@ func (scope ClientScope) MacProvisioningAuthority() string {
 	return scope.macProvisioningAuthority
 }
 
-// WithMacProvisioningUse links cache hits to the live route and enclosing execs.
-func (scope ClientScope) WithMacProvisioningUse(use func(context.Context) error) ClientScope {
+// WithMacProvisioningRoute links cache hits to enclosing execs and records
+// whether one of them may already hold a VM.
+func (scope ClientScope) WithMacProvisioningRoute(use func(context.Context) error, nativeAncestor bool) ClientScope {
 	scope.useMacProvisioning = use
+	scope.nativeMacAncestor = nativeAncestor
 	return scope
 }
 
@@ -280,6 +283,7 @@ func (scope ClientScope) Clone(kind ClientLeaseKind, ownerID string) (ClientScop
 		inertAttachables:         scope.inertAttachables,
 		macProvisioningAuthority: scope.macProvisioningAuthority,
 		useMacProvisioning:       scope.useMacProvisioning,
+		nativeMacAncestor:        scope.nativeMacAncestor,
 		callerAgent:              scope.callerAgent,
 		lineageAgent:             scope.lineageAgent,
 		lease:                    lease,
@@ -312,6 +316,7 @@ func (scope ClientScope) Delegate(kind ClientLeaseKind, ownerID string) (ClientS
 		inertAttachables:         scope.inertAttachables,
 		macProvisioningAuthority: scope.macProvisioningAuthority,
 		useMacProvisioning:       scope.useMacProvisioning,
+		nativeMacAncestor:        scope.nativeMacAncestor,
 		callerAgent:              scope.callerAgent,
 		lineageAgent:             scope.lineageAgent,
 		lease:                    lease,

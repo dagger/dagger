@@ -9,6 +9,11 @@ import (
 )
 
 func macContainerDesktop(ctx context.Context, c dagql.ObjectResult[*core.MacContainer], _ struct{}) (res dagql.ObjectResult[*core.Service], _ error) {
+	// Desktop returns a port on the default client's loopback interface.
+	// A socket provider can run on a different host.
+	if c.Self().Machine.Self().Provider.Self() != nil {
+		return res, errors.New("Mac desktop requires the default client provider")
+	}
 	if len(c.Self().Services) != 0 {
 		return res, errors.New("Mac desktop does not yet support service bindings")
 	}

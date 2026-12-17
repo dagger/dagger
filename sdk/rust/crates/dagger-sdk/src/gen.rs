@@ -1765,23 +1765,6 @@ impl Artifacts {
             })
             .collect())
     }
-    /// Evaluate the selected artifacts and return their MacContainer values. Fails if a selected artifact has another type or its module cannot load.
-    pub async fn as_mac_containers(&self) -> Result<Vec<MacContainer>, DaggerError> {
-        let query = self.selection.select("asMacContainers");
-        let query = query.select("id");
-        let ids: Vec<Id> = query.execute(self.graphql_client.clone()).await?;
-        Ok(ids
-            .into_iter()
-            .map(|id| MacContainer {
-                proc: self.proc.clone(),
-                selection: crate::querybuilder::query()
-                    .select("node")
-                    .arg("id", &id.0)
-                    .inline_fragment("MacContainer"),
-                graphql_client: self.graphql_client.clone(),
-            })
-            .collect())
-    }
     /// Convert the selection to Services. Fail if any artifact is not a Service; a module load failure fails with its load error. Does not apply command filters or start the services.
     pub async fn as_services(&self) -> Result<Vec<Service>, DaggerError> {
         let query = self.selection.select("asServices");
@@ -1795,6 +1778,23 @@ impl Artifacts {
                     .select("node")
                     .arg("id", &id.0)
                     .inline_fragment("Service"),
+                graphql_client: self.graphql_client.clone(),
+            })
+            .collect())
+    }
+    /// Evaluate the selected artifacts and return their MacContainer values. Fails if a selected artifact has another type or its module cannot load.
+    pub async fn as_mac_containers(&self) -> Result<Vec<MacContainer>, DaggerError> {
+        let query = self.selection.select("asMacContainers");
+        let query = query.select("id");
+        let ids: Vec<Id> = query.execute(self.graphql_client.clone()).await?;
+        Ok(ids
+            .into_iter()
+            .map(|id| MacContainer {
+                proc: self.proc.clone(),
+                selection: crate::querybuilder::query()
+                    .select("node")
+                    .arg("id", &id.0)
+                    .inline_fragment("MacContainer"),
                 graphql_client: self.graphql_client.clone(),
             })
             .collect())
@@ -12592,7 +12592,7 @@ impl Host {
         let query = self.selection.select("id");
         query.execute(self.graphql_client.clone()).await
     }
-    /// The current client's git-auth and registry-auth sockets. Only give these endpoints to trusted code. Each endpoint can read credentials from its host provider.
+    /// The current client's git-auth, mac and registry-auth sockets. Only give these endpoints to trusted code. The auth endpoints can read credentials. The mac endpoint grants VM execution and terminal access.
     pub fn providers(&self) -> Service {
         let query = self.selection.select("providers");
         Service {
@@ -15742,6 +15742,58 @@ impl Node for MacContainer {
     }
 }
 #[derive(Clone)]
+pub struct MacProvider {
+    pub proc: Option<Arc<DaggerSessionProc>>,
+    pub selection: Selection,
+    pub graphql_client: DynGraphQLClient,
+}
+impl IntoID<Id> for MacProvider {
+    fn into_id(
+        self,
+    ) -> std::pin::Pin<Box<dyn core::future::Future<Output = Result<Id, DaggerError>> + Send>> {
+        Box::pin(async move { self.id().await })
+    }
+}
+impl Loadable for MacProvider {
+    fn graphql_type() -> &'static str {
+        "MacProvider"
+    }
+    fn from_query(
+        proc: Option<Arc<DaggerSessionProc>>,
+        selection: Selection,
+        graphql_client: DynGraphQLClient,
+    ) -> Self {
+        Self {
+            proc,
+            selection,
+            graphql_client,
+        }
+    }
+}
+impl MacProvider {
+    /// A unique identifier for this MacProvider.
+    pub async fn id(&self) -> Result<Id, DaggerError> {
+        let query = self.selection.select("id");
+        query.execute(self.graphql_client.clone()).await
+    }
+    /// The dedicated execution socket of a host Mac provider. Custom providers cannot expose their underlying socket.
+    pub fn socket(&self) -> Socket {
+        let query = self.selection.select("socket");
+        Socket {
+            proc: self.proc.clone(),
+            selection: query,
+            graphql_client: self.graphql_client.clone(),
+        }
+    }
+}
+impl Node for MacProvider {
+    fn id(&self) -> impl core::future::Future<Output = Result<Id, DaggerError>> + Send {
+        let query = self.selection.select("id");
+        let graphql_client = self.graphql_client.clone();
+        async move { query.execute(graphql_client).await }
+    }
+}
+#[derive(Clone)]
 pub struct Module {
     pub proc: Option<Arc<DaggerSessionProc>>,
     pub selection: Selection,
@@ -17719,7 +17771,10 @@ pub struct QueryMacOpts<'a> {
     /// Required macOS version. Leave empty to accept any available version. The built-in image provider accepts 15 or 15.3.1. Other providers match the configured version exactly.
     #[builder(setter(into, strip_option), default)]
     pub mac_os_version: Option<&'a str>,
-    /// Required Xcode version. Configure a VM with this version installed. The built-in image does not supply Xcode. Leave empty if Xcode is optional.
+    /// Use this trusted VM provider instead of the client default. It receives the workspace, commands, and any secrets and nested session access you give them.
+    #[builder(setter(into, strip_option), default)]
+    pub provider: Option<Id>,
+    /// Exact Xcode release, such as 16.4. The managed VM installs it on first use. On the VM host, save the requested archive in ~/Downloads. Dagger opens Apple Developer in your browser if the archive is missing. Omit to skip Xcode setup.
     #[builder(setter(into, strip_option), default)]
     pub xcode_version: Option<&'a str>,
 }
@@ -17991,6 +18046,26 @@ impl Query {
             graphql_client: self.graphql_client.clone(),
         }
     }
+    /// Use a server on this socket to supply macOS VMs on demand.
+    ///
+    /// # Arguments
+    ///
+    /// * `socket` - A socket serving dagger.mac.Machines and dagger.mac.Interactive.
+    pub fn mac_provider(&self, socket: impl IntoID<Id>) -> MacProvider {
+        let mut query = self.selection.select("macProvider");
+        query = query.arg_lazy(
+            "socket",
+            Box::new(move || {
+                let socket = socket.clone();
+                Box::pin(async move { socket.into_id().await.unwrap().quote() })
+            }),
+        );
+        MacProvider {
+            proc: self.proc.clone(),
+            selection: query,
+            graphql_client: self.graphql_client.clone(),
+        }
+    }
     /// Create an empty native macOS workspace. Dagger acquires a matching VM when an operation needs it.
     ///
     /// # Arguments
@@ -18019,6 +18094,9 @@ impl Query {
         }
         if let Some(xcode_version) = opts.xcode_version {
             query = query.arg("xcodeVersion", xcode_version);
+        }
+        if let Some(provider) = opts.provider {
+            query = query.arg("provider", provider);
         }
         MacContainer {
             proc: self.proc.clone(),

@@ -23,7 +23,7 @@ class Host extends Client\AbstractObject implements Client\IdAble, Node
     }
 
     /**
-     * The current client's git-auth and registry-auth sockets. Only give these endpoints to trusted code. Each endpoint can read credentials from its host provider.
+     * The current client's git-auth, mac and registry-auth sockets. Only give these endpoints to trusted code. The auth endpoints can read credentials. The mac endpoint grants VM execution and terminal access.
      */
     public function providers(): Service
     {

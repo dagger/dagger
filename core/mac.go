@@ -27,6 +27,7 @@ import (
 // Mac and MacTenant describe work. Live machines and worker connections are
 // owned by a lease and never stored in these objects.
 type Mac struct {
+	Provider       dagql.ObjectResult[*MacProvider]
 	Requirements   mac.Requirements
 	System         []*mac.Command
 	SystemCopies   []MacSystemCopy
@@ -48,10 +49,6 @@ func (m *Mac) HasSystemChanges() bool {
 func (*Mac) Type() *ast.Type         { return &ast.Type{NamedType: "Mac", NonNull: true} }
 func (*Mac) TypeDescription() string { return "An immutable native macOS VM configuration." }
 
-func MacClient(ctx context.Context) (mac.Client, error) {
-	return macClientForMethod(ctx, "/dagger.mac.Machines/Resolve")
-}
-
 func macClientForMethod(ctx context.Context, method string) (mac.Client, error) {
 	q, err := CurrentQuery(ctx)
 	if err != nil {
@@ -67,16 +64,15 @@ func macClientForMethod(ctx context.Context, method string) (mac.Client, error) 
 	return bk.GetMacProvisioningClient(ctx, method)
 }
 
-// ResolveMacState resolves the caller's provider and prepares the required state.
-func ResolveMacState(ctx context.Context, m *Mac) (mac.Client, *mac.LeaseRequest, error) {
-	state, err := resolveMacState(ctx, m)
-	if err == nil {
-		err = state.stageCopies(ctx)
+func (s *resolvedMacState) close() error {
+	if s.release != nil {
+		s.release()
 	}
-	return state.client, state.lease, errors.Join(err, state.closeCopies())
+	return s.closeCopies()
 }
 
 type resolvedMacState struct {
+	release      func()
 	client       mac.Client
 	lease        *mac.LeaseRequest
 	environment  *mac.Environment
@@ -89,16 +85,17 @@ type resolvedMacState struct {
 func resolveMacState(ctx context.Context, m *Mac) (state resolvedMacState, rerr error) {
 	defer func() {
 		if rerr != nil {
-			rerr = errors.Join(rerr, state.closeCopies())
+			rerr = errors.Join(rerr, state.close())
 		}
 	}()
-	c, err := MacClient(ctx)
+	var err error
+	state.client, state.release, err = m.openProvider(ctx)
 	if err != nil {
 		return state, err
 	}
 	requirements := m.Requirements
 	requirements.PrivateMachine = requirements.PrivateMachine || m.privateMachine
-	env, err := c.Resolve(ctx, &requirements)
+	env, err := state.client.Resolve(ctx, &requirements)
 	if err != nil {
 		return state, err
 	}
@@ -108,7 +105,10 @@ func resolveMacState(ctx context.Context, m *Mac) (state resolvedMacState, rerr 
 	if requirements.GetPrivateMachine() && !env.GetPrivateMachine() {
 		return state, errors.New("the Mac provider does not support private VMs")
 	}
-	state = resolvedMacState{client: c, lease: &mac.LeaseRequest{Environment: env.Id}, environment: env, requirements: requirements, recipe: m}
+	state.lease = &mac.LeaseRequest{Environment: env.Id}
+	state.environment = env
+	state.requirements = requirements
+	state.recipe = m
 	if m.capturedState != nil {
 		if m.capturedState.Environment != env.Id || m.capturedState.Scope != "" && m.capturedState.Scope != env.GetActionStateScope() {
 			return state, errors.New("the retained Mac VM state belongs to a different provider environment")
@@ -304,7 +304,7 @@ func (lazy *MacWorkspaceLazy) evaluateAction(ctx context.Context, dir *Directory
 }
 
 func (lazy *MacWorkspaceLazy) runResolvedAction(ctx context.Context, dir *Directory, state *resolvedMacState, values map[string]string) (rerr error) {
-	defer func() { rerr = errors.Join(rerr, state.closeCopies()) }()
+	defer func() { rerr = errors.Join(rerr, state.close()) }()
 	action := lazy.Spec.Action
 	lease := state.lease
 	machine := lazy.Machine.Self()
@@ -315,7 +315,7 @@ func (lazy *MacWorkspaceLazy) runResolvedAction(ctx context.Context, dir *Direct
 		}
 	}
 	copyOnlyReplay := len(lease.Replay) > 0 && len(machine.System) == 0 && state.environment.GetRevision() != ""
-	if !action.SkipCache && !lazy.Spec.Exclusive && len(values) == 0 && (lease.State == "" || state.persistent) && (len(lease.Replay) == 0 || copyOnlyReplay) {
+	if machine.Provider.Self() == nil && !action.SkipCache && !lazy.Spec.Exclusive && len(values) == 0 && (lease.State == "" || state.persistent) && (len(lease.Replay) == 0 || copyOnlyReplay) {
 		private, err := macInputIsPrivate(ctx, lazy.Parent)
 		if err != nil {
 			return err

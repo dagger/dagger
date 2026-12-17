@@ -49,10 +49,18 @@ func (svc *Service) startMacDesktop(ctx context.Context, running *RunningService
 		}()
 		workspaceRoot = container.Root
 	}
-	c, state, err := ResolveMacState(ctx, machine)
+	if machine.Provider.Self() != nil {
+		return errors.New("Mac desktop requires the default client provider")
+	}
+	resolved, err := resolveMacState(ctx, machine)
 	if err != nil {
 		return err
 	}
+	defer func() { rerr = errors.Join(rerr, resolved.close()) }()
+	if err := resolved.stageCopies(ctx); err != nil {
+		return err
+	}
+	c, state := resolved.client, resolved.lease
 	life, cancel := context.WithCancel(context.WithoutCancel(ctx))
 	startup := context.AfterFunc(ctx, cancel)
 	defer func() {

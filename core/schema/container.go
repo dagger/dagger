@@ -1229,7 +1229,7 @@ func containerRegistryAuthProvider(ctx context.Context, _ *core.Query, args stru
 	if err != nil {
 		return nil, err
 	}
-	return &core.ContainerRegistryAuthProvider{AuthProviderSocket: core.AuthProviderSocket{Socket: sock}}, nil
+	return &core.ContainerRegistryAuthProvider{ProviderSocket: core.ProviderSocket{Socket: sock}}, nil
 }
 
 type containerFromArgs struct {

@@ -47,10 +47,15 @@ func MacTerminal(ctx context.Context, id *call.ID, container *MacContainer, args
 			rerr = errors.Join(rerr, workspace.Close())
 		}
 	}()
-	client, lease, err := ResolveMacState(ctx, machine)
+	state, err := resolveMacState(ctx, machine)
 	if err != nil {
 		return err
 	}
+	defer func() { rerr = errors.Join(rerr, state.close()) }()
+	if err := state.stageCopies(ctx); err != nil {
+		return err
+	}
+	client, lease := state.client, state.lease
 	ctx, bindings, detach, err := startMacServiceBindings(ctx, container.Services)
 	if err != nil {
 		return err

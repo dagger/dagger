@@ -15,6 +15,7 @@ import (
 	"github.com/dagger/dagger/dagql/call"
 	"github.com/dagger/dagger/engine/macexec"
 	"github.com/dagger/dagger/engine/session/mac"
+	"github.com/dagger/dagger/engine/session/sockets"
 )
 
 type macSchema struct{}
@@ -38,6 +39,7 @@ func (s macSchema) Install(srv *dagql.Server) {
 		dagql.Arg("timeoutSeconds").Doc("Command timeout in seconds. Zero selects the default of 1800 seconds. Maximum 7200."),
 		dagql.Arg("disableDaggerInDagger").Doc(macNestedSessionDoc),
 	}
+	srv.InstallObject(dagql.NewClass[*core.MacProvider](srv).View(serviceEndpointsView))
 	srv.InstallObject(dagql.NewClass[*core.Mac](srv).View(macMachineInternalView))
 	srv.InstallObject(dagql.NewClass[*core.MacContainer](srv).View(view))
 	dagql.Fields[*core.Query]{
@@ -46,13 +48,22 @@ func (s macSchema) Install(srv *dagql.Server) {
 		dagql.NodeFunc("__macProvisioningResource", core.MacProvisioningResourceMarker).WithInput(dagql.PerCallInput).
 			NotReplayable("Requires a live Mac provisioning authority.").PassthroughTelemetry(),
 		dagql.Func("__macMachine", s.machine).View(macMachineInternalView).WithInput(dagql.PerClientInput).PassthroughTelemetry(),
+		dagql.Func("macProvider", s.provider).View(serviceEndpointsView).
+			Doc("Use a server on this socket to supply macOS VMs on demand.").
+			Args(dagql.Arg("socket").Doc("A socket serving dagger.mac.Machines and dagger.mac.Interactive.")),
 		dagql.FuncWithDynamicInputs("mac", s.container, s.observeContainer).View(view).WithInput(dagql.PerClientInput).
 			Doc("Create an empty native macOS workspace. Dagger acquires a matching VM when an operation needs it.").
 			Args(
 				dagql.Arg("arch").Doc("Required VM CPU architecture, for example arm64. Leave empty to accept any available architecture."),
 				dagql.Arg("macOSVersion").Doc("Required macOS version. Leave empty to accept any available version. The built-in image provider accepts 15 or 15.3.1. Other providers match the configured version exactly."),
 				dagql.Arg("xcodeVersion").Doc("Exact Xcode release, such as 16.4. The managed VM installs it on first use. On the VM host, save the requested archive in ~/Downloads. Dagger opens Apple Developer in your browser if the archive is missing. Omit to skip Xcode setup."),
+				dagql.Arg("provider").View(serviceEndpointsView).Doc("Use this trusted VM provider instead of the client default. It receives the workspace, commands, and any secrets and nested session access you give them."),
 			),
+	}.Install(srv)
+	dagql.Fields[*core.MacProvider]{
+		dagql.Func("socket", func(ctx context.Context, p *core.MacProvider, _ struct{}) (dagql.ObjectResult[*core.Socket], error) {
+			return dedicatedProviderSocket(ctx, p.Socket, sockets.Mac)
+		}).View(serviceEndpointsView).WithInput(dagql.PerCallInput).Doc("The dedicated execution socket of a host Mac provider. Custom providers cannot expose their underlying socket."),
 	}.Install(srv)
 	dagql.Fields[*core.Mac]{
 		dagql.Func("__macWithCopy", s.guestCopy).View(macMachineInternalView).PassthroughTelemetry(),
@@ -116,28 +127,49 @@ func (s macSchema) Install(srv *dagql.Server) {
 	}.Install(srv)
 }
 
+func (macSchema) provider(ctx context.Context, _ *core.Query, args struct{ Socket core.SocketID }) (*core.MacProvider, error) {
+	sock, err := args.Socket.Load(ctx, dagql.CurrentDagqlServer(ctx))
+	if err != nil {
+		return nil, err
+	}
+	return &core.MacProvider{ProviderSocket: core.ProviderSocket{Socket: sock}}, nil
+}
+
 type macArgs struct {
 	Arch         string `default:""`
 	MacOSVersion string `name:"macOSVersion" default:""`
 	XcodeVersion string `default:""`
+	Provider     dagql.Optional[core.MacProviderID]
 }
 
 func (a macArgs) requirements() mac.Requirements {
 	return mac.Requirements{Arch: a.Arch, MacosVersion: a.MacOSVersion, XcodeVersion: a.XcodeVersion}
 }
 
-func (macSchema) machine(_ context.Context, _ *core.Query, a macArgs) (*core.Mac, error) {
-	return &core.Mac{Requirements: a.requirements()}, nil
+func (macSchema) machine(ctx context.Context, _ *core.Query, a macArgs) (*core.Mac, error) {
+	m := &core.Mac{Requirements: a.requirements()}
+	if a.Provider.Valid {
+		provider, err := a.Provider.Value.Load(ctx, dagql.CurrentDagqlServer(ctx))
+		if err != nil {
+			return nil, err
+		}
+		m.Provider = provider
+	}
+	return m, nil
 }
 
 func (macSchema) container(ctx context.Context, _ *core.Query, a macArgs) (*core.MacContainer, error) {
 	srv := dagql.CurrentDagqlServer(ctx)
 	var machine dagql.ObjectResult[*core.Mac]
-	err := srv.Select(ctx, srv.Root(), &machine, dagql.Selector{Field: "__macMachine", View: call.View(macMachineInternalView), Args: []dagql.NamedInput{
+	args := []dagql.NamedInput{
 		{Name: "arch", Value: dagql.String(a.Arch)},
 		{Name: "macOSVersion", Value: dagql.String(a.MacOSVersion)},
 		{Name: "xcodeVersion", Value: dagql.String(a.XcodeVersion)},
-	}})
+	}
+	if a.Provider.Valid {
+		args = append(args, dagql.NamedInput{Name: "provider", Value: a.Provider})
+	}
+	err := srv.Select(ctx, srv.Root(), &machine, dagql.Selector{Field: "__macMachine", View: call.View(macMachineInternalView), Args: args})
 	if err != nil {
 		return nil, err
 	}
@@ -149,6 +181,9 @@ func (macSchema) container(ctx context.Context, _ *core.Query, a macArgs) (*core
 }
 
 func (macSchema) observeContainer(ctx context.Context, _ dagql.ObjectResult[*core.Query], a macArgs, _ *dagql.CallRequest) error {
+	if a.Provider.Valid {
+		return core.ObservePrivateMac(ctx)
+	}
 	requirements := a.requirements()
 	requirements.PrivateMachine = true
 	return core.ObserveMacBase(ctx, &requirements)

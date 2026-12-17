@@ -835,6 +835,9 @@ func (c *Client) sessionAttachables(ctx context.Context) ([]SessionAttachable, e
 	if err != nil {
 		return nil, err
 	}
+	providers[sockets.ProviderURL(sockets.Mac)] = func(s *grpc.Server) {
+		mac.RegisterExecutionServer(s, macProvider)
+	}
 	attachables := []SessionAttachable{
 		macProvider,
 		SocketProvider{EnableHostNetworkAccess: true, Providers: providers},

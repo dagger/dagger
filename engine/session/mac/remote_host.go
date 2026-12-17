@@ -42,7 +42,7 @@ func sshVMHostCommand(ctx context.Context, host string, args ...string) (*exec.C
 
 // VMHostAttachable serves one client's Mac requests until the session ends.
 type VMHostAttachable interface {
-	MachinesServer
+	ExecutionProvider
 	Register(*grpc.Server)
 	io.Closer
 }

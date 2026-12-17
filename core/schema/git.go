@@ -606,7 +606,7 @@ func gitHTTPAuthProvider(ctx context.Context, _ *core.Query, args struct{ Socket
 	if err != nil {
 		return nil, err
 	}
-	return &core.GitHTTPAuthProvider{AuthProviderSocket: core.AuthProviderSocket{Socket: sock}}, nil
+	return &core.GitHTTPAuthProvider{ProviderSocket: core.ProviderSocket{Socket: sock}}, nil
 }
 
 type gitArgs struct {

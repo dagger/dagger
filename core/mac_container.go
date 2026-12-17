@@ -139,7 +139,7 @@ func ObserveMacContainerExec(ctx context.Context, c *MacContainer, a MacContaine
 	if err := ObserveMacContainerOutputs(ctx, c); err != nil {
 		return err
 	}
-	if a.NoCache || len(c.Secrets) != 0 || len(c.Services) != 0 {
+	if c.Machine.Self().Provider.Self() != nil || a.NoCache || len(c.Secrets) != 0 || len(c.Services) != 0 {
 		return ObservePrivateMac(ctx)
 	}
 	machine := c.Machine.Self()
@@ -363,6 +363,11 @@ func MacContainerAction(ctx context.Context, parent dagql.ObjectResult[*Director
 	}
 	if spec.AllowSharedMachine && !spec.canShareMacContainerMachine(machine.Self(), a.SystemState.Valid) {
 		return res, errors.New("invalid shared Mac container action")
+	}
+	// The default provider's cache probes cannot validate a socket provider.
+	// Keep its actions private even if both report the same environment ID.
+	if machine.Self().Provider.Self() != nil {
+		spec.Action.SkipCache = true
 	}
 	lazy := &MacWorkspaceLazy{LazyState: NewLazyState(), Parent: parent, Machine: machine, Spec: spec}
 	if a.SystemState.Valid {
@@ -595,7 +600,7 @@ func (lazy *MacWorkspaceLazy) runMacContainerAction(ctx context.Context, dir *Di
 	if err != nil {
 		return err
 	}
-	defer func() { rerr = errors.Join(rerr, state.closeCopies()) }()
+	defer func() { rerr = errors.Join(rerr, state.close()) }()
 	if lazy.Spec.CaptureMachine && !state.environment.GetCaptureMachine() {
 		return errors.New("the Mac provider cannot retain VM changes. Use withExec to keep only workspace changes")
 	}

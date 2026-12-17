@@ -259,6 +259,13 @@ func Mac(opts ...core.MacOpts) *core.MacContainer {
 	return core.Mac(opts...)
 }
 
+// Use a server on this socket to supply macOS VMs on demand.
+//
+// Deprecated: use dagger.io/dagger/core.NewMacProvider instead.
+func MacProvider(socket *core.Socket) *core.MacProvider {
+	return core.NewMacProvider(socket)
+}
+
 // Create a new module.
 //
 // Deprecated: use dagger.io/dagger/core.NewModule instead.

@@ -4002,9 +4002,14 @@ export type ClientMacOpts = {
   macOSVersion?: string
 
   /**
-   * Required Xcode version. Configure a VM with this version installed. The built-in image does not supply Xcode. Leave empty if Xcode is optional.
+   * Exact Xcode release, such as 16.4. The managed VM installs it on first use. On the VM host, save the requested archive in ~/Downloads. Dagger opens Apple Developer in your browser if the archive is missing. Omit to skip Xcode setup.
    */
   xcodeVersion?: string
+
+  /**
+   * Use this trusted VM provider instead of the client default. It receives the workspace, commands, and any secrets and nested session access you give them.
+   */
+  provider?: MacProvider
 }
 
 export type ClientModuleSourceOpts = {
@@ -8982,6 +8987,14 @@ export class ContainerRegistryAuthProvider extends BaseClient {
 
     return response
   }
+
+  /**
+   * The dedicated socket of this host provider. Custom providers cannot expose their underlying socket.
+   */
+  socket = (): Socket => {
+    const ctx = this._ctx.select("socket")
+    return new Socket(ctx)
+  }
 }
 
 /**
@@ -12809,6 +12822,14 @@ export class GitHTTPAuthProvider extends BaseClient {
 
     return response
   }
+
+  /**
+   * The dedicated socket of this host provider. Custom providers cannot expose their underlying socket.
+   */
+  socket = (): Socket => {
+    const ctx = this._ctx.select("socket")
+    return new Socket(ctx)
+  }
 }
 
 /**
@@ -13788,6 +13809,14 @@ export class Host extends BaseClient {
   machineInventory = (): HostMachineInventory => {
     const ctx = this._ctx.select("machineInventory")
     return new HostMachineInventory(ctx)
+  }
+
+  /**
+   * The current client's git-auth, mac and registry-auth sockets. Only give these endpoints to trusted code. The auth endpoints can read credentials. The mac endpoint grants VM execution and terminal access.
+   */
+  providers = (): Service => {
+    const ctx = this._ctx.select("providers")
+    return new Service(ctx)
   }
 
   /**
@@ -16439,6 +16468,45 @@ export class MacContainer extends BaseClient {
 }
 
 /**
+ * A server that supplies macOS virtual machines.
+ */
+export class MacProvider extends BaseClient {
+  private readonly _id?: ID = undefined
+
+  /**
+   * Constructor is used for internal usage only, do not create object from it.
+   */
+  constructor(ctx?: Context, _id?: ID) {
+    super(ctx)
+
+    this._id = _id
+  }
+
+  /**
+   * A unique identifier for this MacProvider.
+   */
+  id = async (): Promise<ID> => {
+    if (this._id) {
+      return this._id
+    }
+
+    const ctx = this._ctx.select("id")
+
+    const response: Awaited<ID> = await ctx.execute()
+
+    return response
+  }
+
+  /**
+   * The dedicated execution socket of a host Mac provider. Custom providers cannot expose their underlying socket.
+   */
+  socket = (): Socket => {
+    const ctx = this._ctx.select("socket")
+    return new Socket(ctx)
+  }
+}
+
+/**
  * A Dagger module.
  */
 export class Module_ extends BaseClient {
@@ -18831,11 +18899,21 @@ export class Client extends BaseClient {
    * Create an empty native macOS workspace. Dagger acquires a matching VM when an operation needs it.
    * @param opts.arch Required VM CPU architecture, for example arm64. Leave empty to accept any available architecture.
    * @param opts.macOSVersion Required macOS version. Leave empty to accept any available version. The built-in image provider accepts 15 or 15.3.1. Other providers match the configured version exactly.
-   * @param opts.xcodeVersion Required Xcode version. Configure a VM with this version installed. The built-in image does not supply Xcode. Leave empty if Xcode is optional.
+   * @param opts.xcodeVersion Exact Xcode release, such as 16.4. The managed VM installs it on first use. On the VM host, save the requested archive in ~/Downloads. Dagger opens Apple Developer in your browser if the archive is missing. Omit to skip Xcode setup.
+   * @param opts.provider Use this trusted VM provider instead of the client default. It receives the workspace, commands, and any secrets and nested session access you give them.
    */
   mac = (opts?: ClientMacOpts): MacContainer => {
     const ctx = this._ctx.select("mac", { ...opts })
     return new MacContainer(ctx)
+  }
+
+  /**
+   * Use a server on this socket to supply macOS VMs on demand.
+   * @param socket A socket serving dagger.mac.Machines and dagger.mac.Interactive.
+   */
+  macProvider = (socket: Socket): MacProvider => {
+    const ctx = this._ctx.select("macProvider", { socket })
+    return new MacProvider(ctx)
   }
 
   /**

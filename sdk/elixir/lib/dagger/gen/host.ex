@@ -140,6 +140,20 @@ defmodule Dagger.Host do
   end
 
   @doc """
+  The current client's git-auth, mac and registry-auth sockets. Only give these endpoints to trusted code. The auth endpoints can read credentials. The mac endpoint grants VM execution and terminal access.
+  """
+  @spec providers(t()) :: Dagger.Service.t()
+  def providers(%__MODULE__{} = host) do
+    query_builder =
+      host.query_builder |> QB.select("providers")
+
+    %Dagger.Service{
+      query_builder: query_builder,
+      client: host.client
+    }
+  end
+
+  @doc """
   Creates a service that forwards traffic to a specified address via the host.
   """
   @spec service(t(), [Dagger.PortForward.t()], [{:host, String.t() | nil}]) :: Dagger.Service.t()

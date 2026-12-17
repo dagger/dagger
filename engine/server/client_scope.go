@@ -671,8 +671,8 @@ func (sess *daggerSession) acquireRootClientScope(
 
 func (client *clientRuntime) withMacProvisioningScope(scope engine.ClientScope) engine.ClientScope {
 	scope = scope.WithMacProvisioningAuthority(client.cacheMacProvisioningAuthority())
-	if client.macProvisioningCacheRoute != nil {
-		scope = scope.WithMacProvisioningUse(client.macProvisioningCacheRoute.useCachedOutput)
+	if route := client.macProvisioningCacheRoute; route != nil {
+		scope = scope.WithMacProvisioningRoute(route.useCachedOutput, route.nativeAncestor)
 	}
 	return scope
 }

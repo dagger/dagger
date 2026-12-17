@@ -537,7 +537,7 @@ var persistedSocketVisitor = persistedStructVisitor("", func(p *persistedSocketP
 	return w.socket(p)
 })
 
-var persistedAuthProviderVisitor = persistedStructVisitor("", func(p *persistedAuthProviderPayload, w *persistedRefWalker) error {
+var persistedProviderVisitor = persistedStructVisitor("", func(p *persistedProviderPayload, w *persistedRefWalker) error {
 	return w.child("socketResultID", &p.SocketResultID)
 })
 

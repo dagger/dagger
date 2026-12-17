@@ -14,7 +14,8 @@ func WithNativeMacAncestor(ctx context.Context) context.Context {
 
 func HasNativeMacAncestor(ctx context.Context) bool {
 	native, _ := ctx.Value(nativeMacAncestorKey{}).(bool)
-	return native
+	scope, _ := ClientScopeFromContext(ctx)
+	return native || scope.nativeMacAncestor
 }
 
 type nestedMacUseKey struct{}

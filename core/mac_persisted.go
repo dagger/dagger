@@ -37,6 +37,9 @@ var _ dagql.HasDependencyResults = (*Mac)(nil)
 
 func (m *Mac) AttachDependencyResults(_ context.Context, _ dagql.AnyResult, attach func(dagql.AnyResult) (dagql.AnyResult, error)) ([]dagql.AnyResult, error) {
 	var deps []dagql.AnyResult
+	if err := attachMacInput(&m.Provider, &deps, attach); err != nil {
+		return nil, err
+	}
 	m.SystemCopies = slices.Clone(m.SystemCopies)
 	for i := range m.SystemCopies {
 		if err := attachMacInput(&m.SystemCopies[i].Overlay, &deps, attach); err != nil {
@@ -47,6 +50,7 @@ func (m *Mac) AttachDependencyResults(_ context.Context, _ dagql.AnyResult, atta
 }
 
 type persistedMac struct {
+	Provider     uint64 `json:",omitempty"`
 	Requirements mac.Requirements
 	System       []*mac.Command
 	SystemCopies []persistedMacSystemCopy `json:",omitempty"`
@@ -59,6 +63,9 @@ type persistedMacSystemCopy struct {
 }
 
 func (p *persistedMac) visit(w *persistedRefWalker) error {
+	if err := w.child("Provider", &p.Provider); err != nil {
+		return err
+	}
 	for i := range p.SystemCopies {
 		if err := w.at("SystemCopies").index(i).child("Overlay", &p.SystemCopies[i].Overlay); err != nil {
 			return err
@@ -71,6 +78,13 @@ var persistedMacVisitor = persistedStructVisitor("", (*persistedMac).visit)
 
 func (m *Mac) persisted(enc *dagql.PersistEncodeContext) (persistedMac, error) {
 	p := persistedMac{Requirements: m.Requirements, System: m.System}
+	if m.Provider.Self() != nil {
+		id, err := encodePersistedObjectRef(enc, m.Provider, "Mac provider")
+		if err != nil {
+			return persistedMac{}, err
+		}
+		p.Provider = id
+	}
 	for _, group := range m.SystemCopies {
 		overlay, err := encodePersistedObjectRef(enc, group.Overlay, "Mac filesystem copy overlay")
 		if err != nil {
@@ -103,6 +117,13 @@ func (*Mac) DecodePersistedObject(ctx context.Context, dec *dagql.PersistDecodeC
 
 func (p *persistedMac) decode(ctx context.Context, dec *dagql.PersistDecodeContext) (*Mac, error) {
 	m := &Mac{Requirements: p.Requirements, System: p.System}
+	if p.Provider != 0 {
+		provider, err := loadPersistedObjectResultByResultID[*MacProvider](ctx, dec, p.Provider, "Mac provider")
+		if err != nil {
+			return nil, err
+		}
+		m.Provider = provider
+	}
 	for _, group := range p.SystemCopies {
 		overlay, err := loadPersistedObjectResultByResultID[*Directory](ctx, dec, group.Overlay, "Mac filesystem copy overlay")
 		if err != nil {

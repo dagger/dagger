@@ -23,6 +23,7 @@ Out of scope: a public VM orchestration API, a common VM image format, and a sep
 | Term | Meaning |
 |---|---|
 | MacContainer | An immutable description of a macOS execution environment. |
+| MacProvider | A reference to a server that supplies macOS VMs through a Dagger socket. |
 | Container root | The actual VM directory that holds the managed files for a MacContainer. Its absolute path can be generated. |
 | VM state | The persistent VM files and settings outside the container root. |
 | VM host | The Mac that runs the hypervisor and owns the base image cache and allocation records. |
@@ -41,7 +42,9 @@ flowchart TD
     Q --> E[Engine: DAG, cache and scheduling]
     E --> A[VM provider interface]
     A --> P[Engine-native providers]
-    A --> S[Client session attachable]
+    A -->|Default| S[Client session attachable]
+    A -->|Explicit| D[MacProvider]
+    D -->|gRPC over a Dagger socket| G
     S --> C[CLI or Cloud virtual client]
     C --> G[Local provider, managed allocator or gateway]
     P --> H[Allocated Mac VM]
@@ -67,11 +70,17 @@ Core owns the execution contract. Providers do not evaluate the DAG. Modules do 
 
 ```graphql
 extend type Query {
+  macProvider(socket: ID! @expectedType(name: "Socket")): MacProvider!
   mac(
     arch: String = ""
     macOSVersion: String = ""
     xcodeVersion: String = ""
+    provider: ID @expectedType(name: "MacProvider")
   ): MacContainer!
+}
+
+type MacProvider implements Node {
+  id: ID!
 }
 
 type MacContainer implements Node {
@@ -113,7 +122,21 @@ extend type Artifacts {
 
 A call to `mac()` describes a value. Allocate VM capacity on evaluation when necessary. Resolve the requested architecture, macOS version and Xcode version before an environment-dependent cache lookup. A module can return, accept, select or fork any number of these values. A module can expose one as a shell artifact. `dagger shell dev` opens the artifact named `dev`.
 
-A nested Dagger client in a Linux `Container.withExec` uses the Mac provider selected by its parent. This includes a test that opens a fresh session with `daggerInDaggerNewSession`. The engine records the route when it creates the exec endpoint. The route ends when the endpoint closes. Host VM inventory, capacity and stop requests use the requesting client's own connection.
+By default, `dag.Mac()` uses the client's Mac provider. To select a provider for one container and its descendants, pass a socket that serves `dagger.mac.Machines` and `dagger.mac.Interactive`.
+
+```go
+socket := dag.Host().Providers().EndpointByName("mac").Socket()
+provider := dag.MacProvider(socket)
+version, err := dag.Mac(core.MacOpts{Provider: provider}).
+    WithExec([]string{"sw_vers", "-productVersion"}).
+    Stdout(ctx)
+```
+
+Use only a trusted provider. It receives the workspace, commands, secrets and any nested session access. If the provider fails, Dagger returns the error. It does not try another provider.
+
+For now, explicit providers support commands and terminals. Their results stay private to the client and bypass the shared action cache. Desktop access requires the default provider because the desktop service returns a port on the client's loopback interface.
+
+A nested Dagger client in a Linux `Container.withExec` inherits its parent's default Mac provider. This includes a test that opens a fresh session with `daggerInDaggerNewSession`. The engine records the route when it creates the exec endpoint. The route ends when the endpoint closes. Host VM inventory, capacity and stop requests use the requesting client's own connection.
 
 A Linux exec that requests an inherited Mac provider or reads its cached output produces output scoped to the client that owns that provider. Automatic remote cache export excludes this output. If two clients select the same pending exec and one uses its Mac provider, the other may receive a cache access error. The other client can select the exec again to run it with its own provider. Ordinary Linux execs continue to share cached output.
 

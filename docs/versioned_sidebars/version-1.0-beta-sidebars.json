@@ -241,6 +241,7 @@
                 "reference/api/llm-skill",
                 "reference/api/llm-token-usage",
                 "reference/api/mac-container",
+                "reference/api/mac-provider",
                 "reference/api/module",
                 "reference/api/module-config-client",
                 "reference/api/module-naming",

@@ -19,6 +19,7 @@ import (
 // added.
 var persistedLazyPayloadTypes = map[string]map[string]any{
 	"directory": {
+		persistedDirectoryLazyKindMacWorkspace:                  persistedMacWorkspaceLazy{},
 		persistedDirectoryLazyKindGitCommitTree:                 persistedDirectoryGitCommitTreeLazy{},
 		persistedDirectoryLazyKindGitTree:                       persistedDirectoryGitTreeLazy{},
 		persistedDirectoryLazyKindGitFullCheckout:               persistedDirectoryGitTreeLazy{},

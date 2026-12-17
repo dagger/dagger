@@ -295,6 +295,7 @@ func TestMacSchemaViewsAndCodegen(t *testing.T) {
 		{engine.IdentifierCasingVersion, false},
 		{"v1.0.0-beta.31", false},
 		{macAPIViewVersion, true},
+		{engine.ServiceEndpointsVersion, true},
 		{"v1.0.0", true},
 	} {
 		t.Run(test.version, func(t *testing.T) {
@@ -305,6 +306,21 @@ func TestMacSchemaViewsAndCodegen(t *testing.T) {
 			require.NoError(t, err)
 			schema := decodeSchemaResponse(t, encoded).Schema
 			mac := schemaField(schema.Query(), "mac")
+			provider := schemaField(schema.Query(), "macProvider")
+			if serviceEndpointsView.Contains(view) {
+				require.NotNil(t, provider)
+				require.Equal(t, "Socket", schemaArgument(t, provider, "socket").Directives.ExpectedType())
+				require.NotNil(t, schema.Types.Get("MacProvider"))
+				require.NotNil(t, schemaField(schema.Types.Get("MacProvider"), "socket"))
+				require.Equal(t, "MacProvider", schemaArgument(t, mac, "provider").Directives.ExpectedType())
+				require.True(t, schemaArgument(t, mac, "provider").IsOptional())
+			} else {
+				require.Nil(t, provider)
+				require.Nil(t, schema.Types.Get("MacProvider"))
+				if mac != nil {
+					require.False(t, slices.ContainsFunc(mac.Args, func(arg codegenintrospection.InputValue) bool { return arg.Name == "provider" }))
+				}
+			}
 			require.Nil(t, schema.Types.Get("Mac"))
 			require.Nil(t, schema.Types.Get("MacTenant"))
 			require.Nil(t, schema.Types.Get("MacSession"))
@@ -364,4 +380,41 @@ func TestMacSchemaViewsAndCodegen(t *testing.T) {
 			require.NoError(t, err)
 		})
 	}
+}
+
+func TestMacProviderSelection(t *testing.T) {
+	env := &persistedSchemaTestEnv{dbPath: filepath.Join(t.TempDir(), "cache.db")}
+	ctx, _, srv := env.open(t)
+	installMacSyncTestWorkspace(srv)
+	var socket dagql.ObjectResult[*core.Socket]
+	require.NoError(t, srv.Select(ctx, srv.Root(), &socket,
+		dagql.Selector{Field: "__newSocketListener"}, dagql.Selector{Field: "socket"}))
+	socketID, err := socket.ID()
+	require.NoError(t, err)
+	var provider dagql.ObjectResult[*core.MacProvider]
+	require.NoError(t, srv.Select(ctx, srv.Root(), &provider, dagql.Selector{
+		Field: "macProvider", Args: []dagql.NamedInput{{Name: "socket", Value: dagql.NewID[*core.Socket](socketID)}},
+	}))
+	var raw dagql.ObjectResult[*core.Socket]
+	require.ErrorContains(t, srv.Select(ctx, provider, &raw, dagql.Selector{Field: "socket"}), "dedicated mac provider")
+	id, err := provider.ID()
+	require.NoError(t, err)
+	var selected, implicit dagql.ObjectResult[*core.MacContainer]
+	require.NoError(t, srv.Select(ctx, srv.Root(), &selected, dagql.Selector{
+		Field: "mac", Args: []dagql.NamedInput{{Name: "provider", Value: dagql.Opt(dagql.NewID[*core.MacProvider](id))}},
+	}))
+	require.NoError(t, srv.Select(ctx, srv.Root(), &implicit, dagql.Selector{Field: "mac"}))
+	require.Nil(t, implicit.Self().Machine.Self().Provider.Self())
+	require.Same(t, provider.Self(), selected.Self().Machine.Self().Provider.Self())
+
+	// A provider must stay lazy and follow the selected machine into its action.
+	var child dagql.ObjectResult[*core.MacContainer]
+	require.NoError(t, srv.Select(ctx, selected, &child, dagql.Selector{
+		Field: "withExec", Args: []dagql.NamedInput{{Name: "args", Value: dagql.ArrayInput[dagql.String]{"true"}}},
+	}))
+	action := child.Self().LastAction.Self().Lazy.(*core.MacWorkspaceLazy)
+	require.Same(t, provider.Self(), action.Machine.Self().Provider.Self())
+	require.True(t, action.Spec.Action.SkipCache)
+	var desktop dagql.ObjectResult[*core.Service]
+	require.ErrorContains(t, srv.Select(ctx, child, &desktop, dagql.Selector{Field: "desktop"}), "default client provider")
 }

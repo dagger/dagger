@@ -742,17 +742,17 @@ type Artifacts implements Node {
   asChangesets: [Changeset!]!
 
   """
-  Evaluate the selected artifacts and return their MacContainer values. Fails if
-  a selected artifact has another type or its module cannot load.
-  """
-  asMacContainers: [MacContainer!]!
-
-  """
   Convert the selection to Services. Fail if any artifact is not a Service; a
   module load failure fails with its load error. Does not apply command filters
   or start the services.
   """
   asServices: [Service!]!
+
+  """
+  Evaluate the selected artifacts and return their MacContainer values. Fails if
+  a selected artifact has another type or its module cannot load.
+  """
+  asMacContainers: [MacContainer!]!
 
   """
   List dimensions on the selected schema paths, including empty collections. Does not read runtime values.
@@ -5016,9 +5016,9 @@ type Host implements Node {
   id: ID!
 
   """
-  The current client's git-auth and registry-auth sockets. Only give these
-  endpoints to trusted code. Each endpoint can read credentials from its host
-  provider.
+  The current client's git-auth, mac and registry-auth sockets. Only give these
+  endpoints to trusted code. The auth endpoints can read credentials. The mac
+  endpoint grants VM execution and terminal access.
   """
   providers: Service! @reevaluate
 
@@ -6349,6 +6349,17 @@ type MacContainer implements Node {
   stdout: String!
 }
 
+"""A server that supplies macOS virtual machines."""
+type MacProvider implements Node {
+  """A unique identifier for this MacProvider."""
+  id: ID!
+
+  """
+  The dedicated execution socket of a host Mac provider. Custom providers cannot expose their underlying socket.
+  """
+  socket: Socket! @reevaluate
+}
+
 """A Dagger module."""
 type Module implements Node & Syncer {
   """A unique identifier for this Module."""
@@ -7196,6 +7207,12 @@ type Query implements Node {
   """Creates an empty changeset"""
   changeset: Changeset!
 
+  """Use a server on this socket to supply macOS VMs on demand."""
+  macProvider(
+    """A socket serving dagger.mac.Machines and dagger.mac.Interactive."""
+    socket: ID! @expectedType(name: "Socket")
+  ): MacProvider!
+
   """
   Create an empty native macOS workspace. Dagger acquires a matching VM when an operation needs it.
   """
@@ -7213,10 +7230,19 @@ type Query implements Node {
     macOSVersion: String = ""
 
     """
-    Required Xcode version. Configure a VM with this version installed. The
-    built-in image does not supply Xcode. Leave empty if Xcode is optional.
+    Exact Xcode release, such as 16.4. The managed VM installs it on first use.
+    On the VM host, save the requested archive in ~/Downloads. Dagger opens
+    Apple Developer in your browser if the archive is missing. Omit to skip
+    Xcode setup.
     """
     xcodeVersion: String = ""
+
+    """
+    Use this trusted VM provider instead of the client default. It receives the
+    workspace, commands, and any secrets and nested session access you give
+    them.
+    """
+    provider: ID @expectedType(name: "MacProvider")
   ): MacContainer!
 
   """Creates a file with the specified contents."""

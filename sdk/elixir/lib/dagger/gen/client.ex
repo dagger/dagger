@@ -604,7 +604,8 @@ defmodule Dagger.Client do
   @spec mac(t(), [
           {:arch, String.t() | nil},
           {:mac_os_version, String.t() | nil},
-          {:xcode_version, String.t() | nil}
+          {:xcode_version, String.t() | nil},
+          {:provider, Dagger.MacProvider.t() | nil}
         ]) :: Dagger.MacContainer.t()
   def mac(%__MODULE__{} = client, optional_args \\ []) do
     query_builder =
@@ -613,8 +614,28 @@ defmodule Dagger.Client do
       |> QB.maybe_put_arg("arch", optional_args[:arch])
       |> QB.maybe_put_arg("macOSVersion", optional_args[:mac_os_version])
       |> QB.maybe_put_arg("xcodeVersion", optional_args[:xcode_version])
+      |> QB.maybe_put_arg(
+        "provider",
+        if(optional_args[:provider], do: Dagger.ID.id!(optional_args[:provider]), else: nil)
+      )
 
     %Dagger.MacContainer{
+      query_builder: query_builder,
+      client: client.client
+    }
+  end
+
+  @doc """
+  Use a server on this socket to supply macOS VMs on demand.
+  """
+  @spec mac_provider(t(), Dagger.Socket.t()) :: Dagger.MacProvider.t()
+  def mac_provider(%__MODULE__{} = client, socket) do
+    query_builder =
+      client.query_builder
+      |> QB.select("macProvider")
+      |> QB.put_arg("socket", Dagger.ID.id!(socket))
+
+    %Dagger.MacProvider{
       query_builder: query_builder,
       client: client.client
     }
