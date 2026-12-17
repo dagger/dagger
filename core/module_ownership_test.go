@@ -23,6 +23,7 @@ type moduleOwnershipRuntime struct {
 	moduleSourceAttachTestSDK
 
 	selfCalls bool
+	getResult JSON
 
 	mu               sync.Mutex
 	constructorCalls int
@@ -58,6 +59,11 @@ func (sdk *moduleOwnershipRuntime) Call(ctx context.Context, _ *engineutil.Execu
 	switch fnCall.Name {
 	case "", "copy":
 		return fnCall.ReturnValue(ctx, JSON(`{"message":"from runtime"}`))
+	case "Get":
+		if sdk.getResult != nil {
+			return fnCall.ReturnValue(ctx, sdk.getResult)
+		}
+		return fnCall.ReturnValue(ctx, JSON(`{"message":`+string(fnCall.InputArgs[0].Value)+`}`))
 	case "check":
 		for _, arg := range fnCall.InputArgs {
 			if arg.Name == "label" {
@@ -281,6 +287,248 @@ func loadable(ctx context.Context, dag *dagql.Server, res dagql.AnyResult) error
 	}
 	_, err = dag.Load(ctx, id)
 	return err
+}
+
+func (f *moduleOwnershipTest) batchType(ctx context.Context) *ModuleObject {
+	t := f.t
+	mod := f.module(ctx, "item", moduleOwnershipModuleOpts{})
+	f.install(ctx, f.dag, mod)
+	list := newTypeDefDetachedResult(t, f.dag, "list", &ListTypeDef{ElementTypeDef: mod.Self().ObjectDefs[0]})
+	items := newTypeDefDetachedResult(t, f.dag, "items", (&TypeDef{}).WithListOf(list))
+	def := NewObjectTypeDef("Batch", "", nil)
+	def.Fields = append(def.Fields, newTypeDefDetachedResult(t, f.dag, "field", NewFieldTypeDef("items", items, "", nil)))
+	shape := &ModuleObject{Module: mod, TypeDef: def}
+	require.NoError(t, shape.Install(ctx, f.dag))
+	return shape
+}
+
+// A function can expire its result before dependency attachment. It must
+// still be usable as its fields' receiver.
+func TestModuleObjectInlineListExpiredAtPublication(t *testing.T) {
+	t.Parallel()
+	f := newModuleOwnershipTest(t)
+	ctx := f.session("producer")
+	shape := f.batchType(ctx)
+	batch := dagql.NodeFunc("batch", func(ctx context.Context, _ dagql.ObjectResult[*Query], _ struct{}) (dagql.ObjectResult[*ModuleObject], error) {
+		obj := &ModuleObject{Module: shape.Module, TypeDef: shape.TypeDef, Fields: map[string]any{
+			"items": []any{map[string]any{"message": "one"}},
+		}}
+		dagql.ExpireBy(ctx, 1)
+		dagql.DeclinePersistence(ctx)
+		return dagql.NewObjectResultForCurrentCall(ctx, f.dag, obj)
+	}).WithInput(dagql.PerCallInput)
+	batch.Spec.Type = shape
+	dagql.Fields[*Query]{batch}.Install(f.dag)
+	for i := range 4 {
+		t.Run(fmt.Sprint(i), func(t *testing.T) {
+			t.Parallel()
+			var batch dagql.ObjectResult[*ModuleObject]
+			require.NoError(t, f.dag.Select(ctx, f.dag.Root(), &batch, dagql.Selector{Field: "batch"}))
+			require.Equal(t, []any{map[string]any{"message": "one"}}, batch.Self().Fields["items"])
+		})
+	}
+}
+
+// The same recipe can publish different results. Each parent must keep
+// its own inline data, even while the previous session still holds its copy.
+func TestModuleObjectInlineListSameRecipe(t *testing.T) {
+	t.Parallel()
+	f := newModuleOwnershipTest(t)
+	shape := f.batchType(f.session("install"))
+	frame := moduleObjectTestSyntheticCall("batch", shape)
+	for _, session := range []string{"first", "second"} {
+		ctx := f.session(session)
+		published, err := f.cache.GetOrInitCall(ctx, session, f.dag, &dagql.CallRequest{ResultCall: frame}, func(ctx context.Context) (dagql.AnyResult, error) {
+			dagql.DeclineReuse(ctx)
+			return dagql.NewObjectResultForCall(&ModuleObject{Module: shape.Module, TypeDef: shape.TypeDef, Fields: map[string]any{
+				"items": []any{map[string]any{"message": session}},
+			}}, f.dag, frame)
+		})
+		require.NoError(t, err)
+		batch := published.(dagql.ObjectResult[*ModuleObject])
+		require.Equal(t, []any{map[string]any{"message": session}}, batch.Self().Fields["items"])
+
+		viewed, err := (&ArtifactView{}).Apply(ctx, f.dag, batch)
+		require.NoError(t, err)
+		fields, err := moduleFunctionReceiverFields(ctx, &CallOpts{ParentTyped: viewed})
+		require.NoError(t, err)
+		require.Equal(t, batch.Self().Fields, fields)
+
+		var item dagql.ObjectResult[*ModuleObject]
+		require.NoError(t, f.dag.Select(ctx, batch, &item, dagql.Selector{Field: "items", Nth: 1}))
+		require.Equal(t, session, item.Self().Fields["message"])
+	}
+}
+
+// Reading a stored handle must not teach two distinct items the same alias.
+func TestModuleObjectExpiredStoredHandle(t *testing.T) {
+	t.Parallel()
+	f := newModuleOwnershipTest(t)
+	ctx := f.session("producer")
+	mod := f.module(ctx, "item", moduleOwnershipModuleOpts{})
+	f.install(ctx, f.dag, mod)
+	itemType := mod.Self().ObjectDefs[0]
+	def := NewObjectTypeDef("Holder", "", nil)
+	def.Fields = append(def.Fields, newTypeDefDetachedResult(t, f.dag, "field", NewFieldTypeDef("item", itemType, "", nil)))
+	shape := &ModuleObject{Module: mod, TypeDef: def}
+	require.NoError(t, shape.Install(ctx, f.dag))
+	frame := moduleObjectTestSyntheticCall("holder", shape)
+	for _, message := range []string{"first", "second"} {
+		item := &ModuleObject{Module: mod, TypeDef: itemType.Self().AsObject.Value.Self(), Fields: map[string]any{"message": message}}
+		child, err := dagql.NewObjectResultForCall(item, f.dag, moduleObjectTestSyntheticCall(message, item))
+		require.NoError(t, err)
+		attached, err := f.cache.AttachResult(ctx, "producer", f.dag, child)
+		require.NoError(t, err)
+		id, err := attached.ID()
+		require.NoError(t, err)
+		encoded, err := id.Encode()
+		require.NoError(t, err)
+		parent, err := f.cache.GetOrInitCall(ctx, "producer", f.dag, &dagql.CallRequest{ResultCall: frame}, func(ctx context.Context) (dagql.AnyResult, error) {
+			dagql.DeclineReuse(ctx)
+			return dagql.NewObjectResultForCall(&ModuleObject{Module: mod, TypeDef: def, Fields: map[string]any{"item": encoded}}, f.dag, frame)
+		})
+		require.NoError(t, err)
+		var selected dagql.ObjectResult[*ModuleObject]
+		require.NoError(t, f.dag.Select(ctx, parent.(dagql.AnyObjectResult), &selected, dagql.Selector{Field: "item"}))
+		require.Equal(t, message, selected.Self().Fields["message"])
+		loaded, err := f.dag.Load(ctx, id)
+		require.NoError(t, err)
+		require.Equal(t, resultID(t, attached), resultID(t, loaded))
+	}
+}
+
+func (f *moduleOwnershipTest) publishExpired(ctx context.Context, shape *ModuleObject, fields map[string]any) dagql.ObjectResult[*ModuleObject] {
+	f.t.Helper()
+	frame := moduleObjectTestSyntheticCall("expired", shape)
+	published, err := f.cache.GetOrInitCall(ctx, "holder", f.dag, &dagql.CallRequest{ResultCall: frame}, func(ctx context.Context) (dagql.AnyResult, error) {
+		dagql.DeclineReuse(ctx)
+		return dagql.NewObjectResultForCall(&ModuleObject{Module: shape.Module, TypeDef: shape.TypeDef, Fields: fields}, f.dag, frame)
+	})
+	require.NoError(f.t, err)
+	return published.(dagql.ObjectResult[*ModuleObject])
+}
+
+func TestModuleObjectExpiredStateSelectors(t *testing.T) {
+	t.Parallel()
+	f := newModuleOwnershipTest(t)
+	ctx := f.session("holder")
+	shape := f.batchType(ctx)
+	previous, err := dagql.NewObjectResultForCall(shape, f.dag, moduleObjectTestSyntheticCall("previous", shape))
+	require.NoError(t, err)
+	attached, err := f.cache.AttachResult(ctx, "holder", f.dag, previous)
+	require.NoError(t, err)
+	id, err := attached.ID()
+	require.NoError(t, err)
+	value, err := stateValueInput("updated")
+	require.NoError(t, err)
+	for _, message := range []string{"one", "two"} {
+		batch := f.publishExpired(ctx, shape, map[string]any{"default": message})
+		for _, sel := range []dagql.Selector{
+			{Field: rebindModuleObjectStateField, Args: []dagql.NamedInput{{Name: "previous", Value: dagql.NewAnyID(id)}}},
+			{Field: withModuleObjectFieldName, Args: []dagql.NamedInput{{Name: "name", Value: dagql.String("other")}, {Name: "value", Value: value}}},
+		} {
+			t.Run(message+"/"+sel.Field, func(t *testing.T) {
+				var result dagql.ObjectResult[*ModuleObject]
+				require.NoError(t, f.dag.Select(ctx, batch, &result, sel))
+				require.Equal(t, message, result.Self().Fields["default"])
+			})
+		}
+	}
+}
+
+func TestModuleObjectRebindRepublishedPrevious(t *testing.T) {
+	t.Parallel()
+	f := newModuleOwnershipTest(t)
+	ctx := f.session("holder")
+	shape := f.batchType(ctx)
+	target, err := dagql.NewObjectResultForCall(shape, f.dag, moduleObjectTestSyntheticCall("target", shape))
+	require.NoError(t, err)
+	attached, err := f.cache.AttachResult(ctx, "holder", f.dag, target)
+	require.NoError(t, err)
+	for _, message := range []string{"one", "two"} {
+		previous := f.publishExpired(ctx, shape, map[string]any{"other": message})
+		id, err := previous.ID()
+		require.NoError(t, err)
+		var result dagql.ObjectResult[*ModuleObject]
+		require.NoError(t, f.dag.Select(ctx, attached.(dagql.AnyObjectResult), &result, dagql.Selector{
+			Field: rebindModuleObjectStateField, Args: []dagql.NamedInput{{Name: "previous", Value: dagql.NewAnyID(id)}},
+		}))
+		require.Equal(t, message, result.Self().Fields["other"])
+	}
+}
+
+func TestModuleObjectCollectionGetStoredHandle(t *testing.T) {
+	t.Parallel()
+	f := newModuleOwnershipTest(t)
+	ctx := f.session("holder")
+	mod := f.module(ctx, "item", moduleOwnershipModuleOpts{})
+	item := &ModuleObject{Module: mod, TypeDef: f.install(ctx, f.dag, mod), Fields: map[string]any{"message": "one"}}
+	child, err := dagql.NewObjectResultForCall(item, f.dag, moduleObjectTestSyntheticCall("item", item))
+	require.NoError(t, err)
+	attached, err := f.cache.AttachResult(ctx, "holder", f.dag, child)
+	require.NoError(t, err)
+	id, err := attached.ID()
+	require.NoError(t, err)
+	encoded, err := id.Encode()
+	require.NoError(t, err)
+	f.runtime.getResult = JSON(fmt.Sprintf("%q", encoded))
+
+	items, _ := collectionTestObject(t, TypeDefKindString, nil)
+	items.TypeDef.Functions[0].Self().CachePolicy = FunctionCachePolicyPerSession
+	shape := &ModuleObject{Module: mod, TypeDef: items.TypeDef, Fields: map[string]any{"Keys": []any{"one"}}}
+	require.NoError(t, shape.Install(ctx, f.dag))
+	collection, err := dagql.NewObjectResultForCall(shape, f.dag, moduleObjectTestSyntheticCall("collection", shape))
+	require.NoError(t, err)
+	parent, err := f.cache.AttachResult(ctx, "holder", f.dag, collection)
+	require.NoError(t, err)
+	for i, session := range []context.Context{ctx, f.session("other")} {
+		for range 2 {
+			var got dagql.ObjectResult[*ModuleObject]
+			require.NoError(t, f.dag.Select(session, parent.(dagql.AnyObjectResult), &got, dagql.Selector{Field: "get", Args: []dagql.NamedInput{{Name: "key", Value: dagql.String("one")}}}))
+			require.Equal(t, resultID(t, attached), resultID(t, got))
+		}
+		require.Len(t, f.runtime.executed(), i+1)
+	}
+}
+
+func TestModuleObjectExpiredCollectionSelectors(t *testing.T) {
+	t.Parallel()
+	f := newModuleOwnershipTest(t)
+	ctx := f.session("holder")
+	mod := f.module(ctx, "item", moduleOwnershipModuleOpts{})
+	f.install(ctx, f.dag, mod)
+	items, _ := collectionTestObject(t, TypeDefKindString, nil)
+	shape := &ModuleObject{Module: mod, TypeDef: items.TypeDef}
+	require.NoError(t, shape.Install(ctx, f.dag))
+	for _, key := range []string{"first", "second"} {
+		collection := f.publishExpired(ctx, shape, map[string]any{"Keys": []any{"shared", key}, "state": key})
+		t.Run(key+"/keys", func(t *testing.T) {
+			var keys []dagql.String
+			require.NoError(t, f.dag.Select(ctx, collection, &keys, dagql.Selector{Field: "keys"}))
+			require.Equal(t, []dagql.String{"shared", dagql.String(key)}, keys)
+		})
+		t.Run(key+"/subset", func(t *testing.T) {
+			var subset dagql.ObjectResult[*ModuleObject]
+			keys := dagql.DynamicArrayInput{Elem: dagql.String(""), Values: []dagql.Input{dagql.String("shared")}}
+			require.NoError(t, f.dag.Select(ctx, collection, &subset, dagql.Selector{Field: "subset", Args: []dagql.NamedInput{{Name: "keys", Value: keys}}}))
+			require.Equal(t, key, subset.Self().Fields["state"])
+		})
+		t.Run(key+"/get", func(t *testing.T) {
+			var item dagql.ObjectResult[*ModuleObject]
+			err := f.dag.Select(ctx, collection, &item, dagql.Selector{Field: "get", Args: []dagql.NamedInput{{Name: "key", Value: dagql.String("first")}}})
+			if key == "first" {
+				require.NoError(t, err)
+			} else {
+				require.ErrorContains(t, err, "does not contain key")
+			}
+		})
+		t.Run(key+"/list", func(t *testing.T) {
+			var list []dagql.ObjectResult[*ModuleObject]
+			require.NoError(t, f.dag.Select(ctx, collection, &list, dagql.Selector{Field: "list"}))
+			require.Len(t, list, 2)
+			require.Equal(t, key, list[1].Self().Fields["message"])
+		})
+	}
 }
 
 // A class installed in one session keeps dispatching after that session ends,
