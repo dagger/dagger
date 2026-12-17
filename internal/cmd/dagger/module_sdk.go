@@ -44,7 +44,7 @@ var moduleInitCmd = &cobra.Command{
 	Args:  cobra.NoArgs,
 	Annotations: map[string]string{
 		availableSubcommandsTitleAnnotation: "AVAILABLE SDKs",
-		noAvailableSubcommandsAnnotation:    "NO AVAILABLE SDKs. In doubt, try 'dagger mod install github.com/dagger/dang-sdk'",
+		noAvailableSubcommandsAnnotation:    noSDKsGuidance,
 	},
 	RunE: func(cmd *cobra.Command, _ []string) error {
 		return cmd.Help()

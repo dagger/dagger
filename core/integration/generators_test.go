@@ -842,6 +842,7 @@ source = "dang"
 		require.Contains(t, out, "Initialize a new module for development with an SDK")
 		require.Contains(t, out, "dagger module init SDK [flags]")
 		require.Contains(t, out, "AVAILABLE SDKs")
+		require.NotContains(t, out, "dagger module recommend")
 		require.NotContains(t, out, "AVAILABLE COMMANDS")
 		require.Contains(t, out, "go")
 		require.NotContains(t, out, "EXAMPLES")
@@ -854,21 +855,44 @@ source = "dang"
 		require.NotContains(t, out, "EXAMPLES")
 	})
 
+	requireSDKGuidance := func(t *testctx.T, out string) {
+		t.Helper()
+		require.Contains(t, out, "dagger module recommend")
+		require.Contains(t, out, "dagger module search --sdk")
+		require.Contains(t, out, "dagger module install dagger.io/sdk/dang")
+	}
+
+	const configPath = "/work/apps/shop/dagger.toml"
+	empty := base.WithNewFile(configPath, "")
 	t.Run("explains when no SDK is installed", func(ctx context.Context, t *testctx.T) {
-		out, err := base.
-			WithNewFile("/work/apps/shop/dagger.toml", "").
-			With(daggerNonNestedExec("module", "init", "--help")).
-			CombinedOutput(ctx)
-		require.NoError(t, err, out)
-		require.Contains(t, out, "NO AVAILABLE SDKs. In doubt, try 'dagger mod install github.com/dagger/dang-sdk'")
-		require.NotContains(t, out, "AVAILABLE COMMANDS")
+		for _, args := range [][]string{{"module", "init", "--help"}, {"module", "init"}} {
+			out, err := empty.With(daggerNonNestedExec(args...)).CombinedOutput(ctx)
+			require.NoError(t, err, out)
+			requireSDKGuidance(t, out)
+			require.NotContains(t, out, "AVAILABLE COMMANDS")
+		}
+	})
+
+	t.Run("lists no SDKs and explains how to find one on stderr", func(ctx context.Context, t *testctx.T) {
+		for _, workspace := range []*core.Container{base.WithoutFile(configPath), empty} {
+			listed := workspace.With(daggerNonNestedExec("sdk", "list"))
+			out, err := listed.Stdout(ctx)
+			require.NoError(t, err)
+			require.Empty(t, out)
+			stderr, err := listed.Stderr(ctx)
+			require.NoError(t, err)
+			requireSDKGuidance(t, stderr)
+		}
 	})
 
 	t.Run("lists SDK sources", func(ctx context.Context, t *testctx.T) {
-		out, err := base.With(daggerNonNestedExec("sdk", "list")).Stdout(ctx)
+		listed := base.With(daggerNonNestedExec("sdk", "list"))
+		out, err := listed.Stdout(ctx)
 		require.NoError(t, err)
-		require.Regexp(t, `(?m)^SDK\s+SOURCE\s*$`, out)
-		require.Contains(t, out, ".dagger/modules/module-max-lifecycle")
+		require.Equal(t, "SDK  SOURCE\ngo   .dagger/modules/module-max-lifecycle\n", out)
+		stderr, err := listed.Stderr(ctx)
+		require.NoError(t, err)
+		require.NotContains(t, stderr, "dagger module recommend")
 	})
 
 	t.Run("client add prefers a deeper detected scope", func(ctx context.Context, t *testctx.T) {
