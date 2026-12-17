@@ -212,6 +212,11 @@ func TestCompletePartsDescribedFromLiveValues(t *testing.T) {
 		// snapshot's, by describedPartSizes.
 		size    int64
 		encodes int32
+		// readsWithoutCapture is set where the record can't be captured, because
+		// its value fails to encode, but the value is of a family that describes
+		// no parts, so it is never encoded: its read succeeds, with no parts,
+		// where the record's capture reads the parts its gate settled.
+		readsWithoutCapture bool
 	}{
 		{name: "complete", value: func() Typed { return &describedPartValue{done: true, snapshot: "snap"} }, want: []string{key(nil)}, size: 4000},
 		{name: "complete with no snapshot", value: func() Typed { return &describedPartValue{done: true} }, want: []string{key(nil)}},
@@ -237,7 +242,7 @@ func TestCompletePartsDescribedFromLiveValues(t *testing.T) {
 		})},
 		{name: "plain list items", value: func() Typed { return Array[String]{"a", "b"} }},
 		{name: "of a family with no parts", value: func() Typed { return &plainPartValue{} }},
-		{name: "of a family with no parts, failing to encode", value: func() Typed { return &plainPartValue{fail: errors.New("boom")} }},
+		{name: "of a family with no parts, failing to encode", value: func() Typed { return &plainPartValue{fail: errors.New("boom")} }, readsWithoutCapture: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()
@@ -286,11 +291,18 @@ func TestCompletePartsDescribedFromLiveValues(t *testing.T) {
 			reader := describedPartSizes{}
 			row.completeParts.Store(nil)
 			before = encodes()
-			gotKeys, gotSizes, _ := c.completeParts(ctx, row, reader)
+			gotKeys, gotSizes, gotErr := c.completeParts(ctx, row, reader)
 			require.Equal(t, test.encodes, encodes()-before, "objects encoded while their sizes are read")
 			refKeys, refSizes := capturedRecordParts(ctx, c, row, reader)
 			require.Equal(t, refKeys, gotKeys)
-			require.Equal(t, refSizes, gotSizes)
+			if test.readsWithoutCapture {
+				require.NoError(t, gotErr, "the read doesn't capture the record")
+				require.Empty(t, gotKeys)
+				require.Equal(t, []int64{}, gotSizes, "sizes are read, and there are none")
+				require.Nil(t, refSizes, "the capture of the record fails")
+			} else {
+				require.Equal(t, refSizes, gotSizes)
+			}
 			if test.size != 0 {
 				require.Equal(t, []int64{test.size}, gotSizes)
 			}
