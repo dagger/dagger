@@ -2796,7 +2796,14 @@ grep -q 'var versionAnnotation = ocispecs.AnnotationVersion + "-test"' /app/.dag
 				{"core files", `{ files { name contents } }`, `{"files": [[{"name": "a.txt", "contents": "a"}, {"name": "b.txt", "contents": "b"}], [{"name": "c.txt", "contents": "c"}]]}`},
 				{"an owner's list of objects", `{ owner { pairs { name file { contents } } } }`, `{"owner": {"pairs": [{"name": "p", "file": {"contents": "P"}}, {"name": "q", "file": {"contents": "Q"}}]}}`},
 				{"an owner's list of lists of objects, read by the SDK", fmt.Sprintf(`{ owner { describe(step: %q) } }`, step), fmt.Sprintf(`{"owner": {"describe": "%s: a:A,b:B|c:C"}}`, step)},
-				{"collections, read by the SDK", fmt.Sprintf(`{ colls { joined(step: %q) } }`, step), fmt.Sprintf(`{"colls": [{"joined": "%[1]s: a,b"}, {"joined": "%[1]s: c"}]}`, step)},
+				// A collection's stored list has the name of its list operation.
+				// The operation is read first on one list of collections, so
+				// that the SDK's conversion of the stored list comes after it,
+				// and second on the other, so that it comes before.
+				{"a collection's list operation, first", `{ colls { list { name } } }`, `{"colls": [{"list": [{"name": "a"}, {"name": "b"}]}, {"list": [{"name": "c"}]}]}`},
+				{"collections, read by the SDK", fmt.Sprintf(`{ colls { joined(step: %q) } }`, step), fmt.Sprintf(`{"colls": [{"joined": "%[1]s: a,b / stored-ab"}, {"joined": "%[1]s: c / stored-c"}]}`, step)},
+				{"collections read by the SDK, first", fmt.Sprintf(`{ colls2 { joined(step: %q) } }`, step), fmt.Sprintf(`{"colls2": [{"joined": "%s: x,y / stored-xy"}]}`, step)},
+				{"a collection's list operation, second", `{ colls2 { list { name } } }`, `{"colls2": [{"list": [{"name": "x"}, {"name": "y"}]}]}`},
 			}
 		}
 		// Each read is a new session, so a repeat is answered by the cache,
@@ -2831,7 +2838,7 @@ grep -q 'var versionAnnotation = ocispecs.AnnotationVersion + "-test"' /app/.dag
 			sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
 			for _, id := range ids {
 				call := rows[id].Call
-				if call == nil || call.Nth == 0 || (call.Field != "strs" && call.Field != "objs" && call.Field != "files" && call.Field != "pairs" && call.Field != "grid" && call.Field != "colls") {
+				if call == nil || call.Nth == 0 || (call.Field != "strs" && call.Field != "objs" && call.Field != "files" && call.Field != "pairs" && call.Field != "grid" && call.Field != "colls" && call.Field != "colls2") {
 					continue
 				}
 				var receiver uint64

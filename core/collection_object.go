@@ -219,6 +219,12 @@ func (obj *ModuleObject) collectionSDKFields(ctx context.Context) (map[string]an
 // The SDK transports this field as opaque state. It is never a schema field.
 const collectionBaseField = "__daggerCollectionBase"
 
+// A collection keeps its fields for its author's code, and its schema has none
+// of them. Its operations (keys, list, get, subset) may be named like a field,
+// so a call that makes a stored list names the field with this prefix, and
+// never stands for the operation of the same name.
+const collectionStoredFieldPrefix = "__stored_"
+
 func (obj *ModuleObject) InitializeResultReference(self dagql.AnyResult) {
 	if obj.TypeDef != nil && obj.TypeDef.Collection != nil && obj.TypeDef.Collection.Enabled && obj.CollectionBase == nil {
 		obj.CollectionBase = self
