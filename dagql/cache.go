@@ -3868,8 +3868,7 @@ type sharedResult struct {
 	// (callsStateLocked), as on every entry of an engine. Guarded by
 	// egraphMu.
 	calls *entryCalls
-	// list is the entry's place among list items (listLinks), or nil on an
-	// entry that is neither a list whose items were read nor such an item.
+	// list holds lazily allocated links to list items and stored handles.
 	// Not persisted; guarded by egraphMu. See cache_list_items.go.
 	list *listLinks
 
@@ -4994,6 +4993,14 @@ func (c *Cache) normalizePendingResultCallRefs(ctx context.Context, sessionID st
 func (c *Cache) canonicalEquivalentSharedResultLocked(sessionID string, res *sharedResult, nowUnix int64, requireCleanAttachment bool) *sharedResult {
 	if res == nil || res.id == 0 {
 		return nil
+	}
+
+	// An inline handle names a specific publication. Its output class can
+	// contain the same field from other publications of the same recipe.
+	// Keep the requested row; the caller still checks session requirements.
+	frame := res.entryFrameLocked()
+	if (frame.call != nil && frame.call.InlineField) || (frame.body != nil && frame.body.inlineField) {
+		return res
 	}
 
 	candidates := newSharedResultSet()
@@ -8782,6 +8789,12 @@ func (c *Cache) rollbackPartialPublicationLocked(ctx context.Context, res *share
 	return collectReleases, rerr
 }
 
+// A receiver that was never reusable must be distinguished from one whose
+// ordinary TTL elapsed between publication and a later read of its fields.
+func (res *sharedResult) expiredAtCreationLocked() bool {
+	return res != nil && res.expiresAtUnix != 0 && res.expiresAtUnix <= res.createdAtUnixNano/int64(time.Second)
+}
+
 //nolint:gocyclo // intrinsically long state machine; refactoring would hurt clarity
 func (c *Cache) initCompletedResult(ctx context.Context, resolver TypeResolver, oc *ongoingCall, req *CallRequest, sessionID string) error {
 	resWasCacheBacked := false
@@ -9106,7 +9119,20 @@ func (c *Cache) initCompletedResult(ctx context.Context, resolver TypeResolver, 
 		// decision.
 		now = time.Now()
 		oc.persistedEdgeExpiresAtUnix = oc.candidateExpiryUnix(now.Unix())
+		if req.InlineField {
+			// An immediately expired receiver can't supply a reusable field.
+			// Bound retention before replacing any existing edge in place.
+			// Ordinary live TTLs still allow the item to outlive its parent.
+			if receiver := c.resultsByID[sharedResultID(req.Receiver.ResultID)]; receiver.expiredAtCreationLocked() {
+				oc.persistedEdgeExpiresAtUnix = mergeSharedResultExpiryUnix(oc.persistedEdgeExpiresAtUnix, receiver.expiresAtUnix)
+			}
+		}
 		cur := c.currentEntryForRecipeLocked(recipeDigest)
+		if req.InlineField && cur != nil && !req.matchesInlineField(cur) {
+			// As for list items, leave another receiver's entry alone.
+			unindexed = true
+			break
+		}
 		if req.ListItem {
 			// A list item read adopts only the item its list recorded for
 			// the position (cache_list_items.go). Another entry of the
@@ -9237,24 +9263,30 @@ func (c *Cache) initCompletedResult(ctx context.Context, resolver TypeResolver, 
 	c.markEntryClassLocked(oc.res.id, StampCallReturned)
 	oc.res.expiresAtUnix = mergeSharedResultExpiryUnix(
 		oc.res.expiresAtUnix,
-		oc.candidateExpiryUnix(now.Unix()),
+		oc.persistedEdgeExpiresAtUnix,
 	)
 	resultCall := oc.res.loadResultCall()
-	indexErr := c.indexWaitResultInEgraphLocked(
-		ctx,
-		requestForIndex.ResultCall,
-		resultCall,
-		requestDigest,
-		responseDigest,
-		requestSelf,
-		requestInputs,
-		requestInputRefs,
-		resultTermSelf,
-		resultTermInputs,
-		resultTermRefs,
-		hasResultTerm,
-		oc.res,
-	)
+	var indexErr error
+	// An expired receiver can store an independently attached object.
+	// Teaching that object's row the field recipe would make the distinct
+	// objects stored by two publications equivalent.
+	if !req.InlineField || !resWasCacheBacked {
+		indexErr = c.indexWaitResultInEgraphLocked(
+			ctx,
+			requestForIndex.ResultCall,
+			resultCall,
+			requestDigest,
+			responseDigest,
+			requestSelf,
+			requestInputs,
+			requestInputRefs,
+			resultTermSelf,
+			resultTermInputs,
+			resultTermRefs,
+			hasResultTerm,
+			oc.res,
+		)
+	}
 	// Indexing registers the fresh result and makes it lookup-visible, but
 	// nothing owns it until the handoff hold below, so a failure anywhere in
 	// this critical section must roll the partial publication back before
@@ -9353,6 +9385,8 @@ func (c *Cache) initCompletedResult(ctx context.Context, resolver TypeResolver, 
 	}
 	if !resWasCacheBacked {
 		oc.res.openAttachment(newAttachHolder(wcprof.CurrentOpID(ctx), oc.pubSpan))
+	} else if req.InlineField && !adoptedCurrent {
+		c.recordStoredHandleLocked(req, requestDigest, oc.res)
 	}
 	// The first E unlock of this publication, after direct-edge validation,
 	// handoff ownership and attachment-barrier setup are all decided.

@@ -111,12 +111,13 @@ func (obj *ModuleObject) stateRebindField(srv *dagql.Server) (dagql.Field[*Modul
 	installed := newInstalledServer(srv)
 	return dagql.Field[*ModuleObject]{
 		Spec: &dagql.FieldSpec{
-			Name:           rebindModuleObjectStateField,
-			Type:           obj,
-			Module:         module,
-			ModuleProvider: moduleProvider,
-			IsPersistable:  true,
-			Args:           dagql.NewInputSpecs(dagql.InputSpec{Name: "previous", Type: dagql.AnyID{}}),
+			Name:             rebindModuleObjectStateField,
+			Type:             obj,
+			Module:           module,
+			ModuleProvider:   moduleProvider,
+			IsPersistable:    true,
+			StoredOnReceiver: true,
+			Args:             dagql.NewInputSpecs(dagql.InputSpec{Name: "previous", Type: dagql.AnyID{}}),
 		},
 		Func: func(ctx context.Context, self dagql.ObjectResult[*ModuleObject], args map[string]dagql.Input, _ call.View) (dagql.AnyResult, error) {
 			id, ok := args["previous"].(dagql.AnyID)

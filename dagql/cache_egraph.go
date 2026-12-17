@@ -1056,6 +1056,74 @@ func (c *Cache) removeResultDigestsLocked(resID sharedResultID, outputEqClasses 
 	delete(c.broadlyIndexedResults, resID)
 }
 
+// A stored operation such as __rebindState also reads the fields of its
+// object arguments. Distinguish the handles locally, not in the recipe.
+func (frame *ResultCall) storedArgumentIDs() string {
+	var ids string
+	for i, arg := range frame.Args {
+		if arg != nil && arg.Value != nil && arg.Value.ResultRef != nil {
+			ids += fmt.Sprintf(":%d=%d", i, arg.Value.ResultRef.ResultID)
+		}
+	}
+	return ids
+}
+
+// Both lookup and publication must check the receiver entry. A matching
+// field recipe identifies the receiver's recipe, not which value held the field.
+func (req *CallRequest) matchesInlineField(candidate *sharedResult) bool {
+	// A merge may have kept the local receiver and relocated a remote
+	// field's reference onto it. Rebuild from the receiver in that case.
+	if candidate.imported {
+		return false
+	}
+	frame := candidate.loadResultCall()
+	return frame != nil && frame.InlineField && frame.Receiver != nil && frame.Receiver.ResultID == req.Receiver.ResultID &&
+		frame.Field == req.Field && frame.Nth == req.Nth && frame.storedArgumentIDs() == req.storedArgumentIDs()
+}
+
+// A getter may return an existing object, whose own frame doesn't name
+// the getter. Only that receiver's calls may reuse it, and only while the
+// target is still the same value. These links never retain the target.
+type storedHandle struct {
+	id           sharedResultID
+	replacements uint64
+}
+
+func (c *Cache) recordStoredHandleLocked(req *CallRequest, recipe digest.Digest, result *sharedResult) {
+	receiver := c.resultsByID[sharedResultID(req.Receiver.ResultID)]
+	if receiver == nil || receiver.expiredAtCreationLocked() || req.storedArgumentIDs() != "" {
+		return
+	}
+	// Session and client keys already scope the recipe. Only per-call
+	// reads can never reuse their link.
+	for _, input := range req.ImplicitInputs {
+		if input != nil && input.Name == PerCallInput.Name {
+			return
+		}
+	}
+	links := receiver.listLinksLocked()
+	if links.storedHandles == nil {
+		links.storedHandles = make(map[digest.Digest]storedHandle)
+	}
+	links.storedHandles[recipe] = storedHandle{id: result.id, replacements: result.replacements}
+}
+
+func (c *Cache) storedHandleLocked(req *CallRequest, recipe digest.Digest, nowUnix int64) *sharedResult {
+	receiver := c.resultsByID[sharedResultID(req.Receiver.ResultID)]
+	if receiver == nil || receiver.list == nil {
+		return nil
+	}
+	link, ok := receiver.list.storedHandles[recipe]
+	if !ok {
+		return nil
+	}
+	result := c.servableCandidateLocked(link.id, nowUnix, nil)
+	if result == nil || result.replacements != link.replacements {
+		return nil
+	}
+	return result
+}
+
 // lookupCacheForRequestLocked checks if the given call ID has an equivalent result in the cache.
 // It first attempts direct digest lookup using the request recipe/extra digests. If that misses,
 // it falls back to the canonical term lookup using (self, input eq-classes).
@@ -1081,11 +1149,27 @@ func (c *Cache) lookupCacheForRequestLocked(
 	now := time.Now()
 	nowUnix := now.Unix()
 	persistedEdgeExpiresAtUnix = candidateSharedResultExpiryUnix(nowUnix, req.TTL)
+	var target *sharedResult
+	if req.InlineField && !req.ListItem {
+		target = c.storedHandleLocked(req, requestDigest, nowUnix)
+	}
 	var match lookupMatch
 	if req.ListItem {
 		match = c.lookupMatchForListItemLocked(req, nowUnix)
+	} else if target != nil {
+		match = lookupMatch{primaryLookupPossible: true, hitRecipeDigest: true, route: CacheHitRouteRecipe, candidates: newSharedResultSet()}
+		match.candidates.Insert(target)
 	} else {
 		match = c.lookupMatchForCallLocked(req.ResultCall, requestDigest, requestSelf, requestInputs, nowUnix)
+		if req.InlineField && match.candidates != nil {
+			fields := newSharedResultSet()
+			for candidate := range match.candidates.Items() {
+				if req.matchesInlineField(candidate) {
+					fields.Insert(candidate)
+				}
+			}
+			match.candidates = fields
+		}
 	}
 	c.traceLookupAttempt(ctx, requestDigest.String(), match.selfDigest.String(), match.inputDigests, req.IsPersistable)
 	hitRes := c.selectLookupCandidateForSessionLocked(sessionID, match.candidates)
@@ -1132,6 +1216,12 @@ func (c *Cache) lookupCacheForRequestLocked(
 		return nil, false, 0, false, nil
 	}
 
+	// A receiver-local handle hit must never teach a global identity.
+	if target != nil {
+		touchSharedResultLastUsed(hitRes, now.UnixNano())
+		c.traceLookupHit(ctx, requestDigest.String(), hitRes, match.termDigest)
+		return Result[Typed]{shared: hitRes, hitCache: true}, true, persistedEdgeExpiresAtUnix, false, nil
+	}
 	// fast-path: if we got a very simple recipe-digest hit we can skip trying to teach the egraph anything new
 	if requestDigest != "" && len(req.ResultCall.ExtraDigests) == 0 && req.TTL == 0 && !req.IsPersistable && match.hitRecipeDigest {
 		touchSharedResultLastUsed(hitRes, now.UnixNano())

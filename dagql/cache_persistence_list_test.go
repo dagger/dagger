@@ -42,6 +42,47 @@ func persistedListTestEncoding(t *testing.T, ctx context.Context, cache *Cache, 
 	return data
 }
 
+// A merge may keep the local receiver but install a field from the sender's
+// different publication. Both handles keep their own value across a restore.
+func TestInlineFieldHandlesAcrossMergeAndRestore(t *testing.T) {
+	publish := func(ctx context.Context, cache *Cache, srv *Server, text String) AnyResult {
+		t.Helper()
+		parent := persistedListTestResult(t, ctx, cache, srv, "parent", text)
+		frame, err := ChildFieldCallForResult(parent, "field", text.Type())
+		require.NoError(t, err)
+		child, err := cache.GetOrInitCall(ctx, "test-session", srv, &CallRequest{ResultCall: frame, IsPersistable: true}, func(ctx context.Context) (AnyResult, error) {
+			return NewResultForCurrentCall(ctx, text)
+		})
+		require.NoError(t, err)
+		return child
+	}
+	actx, a, asrv := transferTestCache(t)
+	remote := publish(actx, a, asrv, "remote")
+	path := filepath.Join(t.TempDir(), "cache.db")
+	ctx, cache, srv := persistedListTestCache(t, path)
+	persistedListTestResult(t, ctx, cache, srv, "parent", String("local"))
+	reply, err := cache.MergeValues(ctx, cloudCacheID, exportTestBundle(t, actx, a, remote))
+	require.NoError(t, err)
+	remoteID := reply.Imported()[0].ResultID
+	local := publish(ctx, cache, srv, "local")
+	require.Equal(t, String("local"), local.Unwrap())
+	localID, err := cache.PersistedResultID(local)
+	require.NoError(t, err)
+	require.NotEqual(t, remoteID, localID)
+	for i := range 2 {
+		if i > 0 {
+			require.NoError(t, cache.ReleaseSession(ctx, "test-session"))
+			require.NoError(t, cache.Close(ctx))
+			ctx, cache, srv = persistedListTestCache(t, path)
+		}
+		for id, want := range map[uint64]String{remoteID: "remote", localID: "local"} {
+			got, err := cache.LoadResultByResultID(ctx, "test-session", srv, id)
+			require.NoError(t, err)
+			require.Equal(t, want, got.Unwrap())
+		}
+	}
+}
+
 func TestPersistedScalarListSurvivesRepeatedRestore(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "cache.db")
 	ctx, cache, srv := persistedListTestCache(t, path)

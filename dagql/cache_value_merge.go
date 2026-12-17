@@ -3546,6 +3546,9 @@ func (c *Cache) installMergedRecordLocked(res *sharedResult, row *mergeRow, orig
 	// The record's own parts and offers decide its value's sources now.
 	res.unavailableParts = nil
 	res.merged = origin
+	if res.list != nil {
+		res.list.storedHandles = nil
+	}
 	c.setStoredRecordBytesLocked(res, row.recordBytes)
 	res.expiresAtUnix = row.value.ExpiresAtUnix
 	// A capture reads these with the value (loadPayloadState).

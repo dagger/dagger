@@ -387,6 +387,10 @@ func (obj *ModuleObject) collectionFields(ctx context.Context, dag *dagql.Server
 			},
 		},
 	}
+	// The collection operations above all read the receiver's current keys.
+	for _, field := range fields {
+		field.Spec.StoredOnReceiver = true
+	}
 	functions, err := obj.functions(ctx, dag)
 	if err != nil {
 		return nil, err

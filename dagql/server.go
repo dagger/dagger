@@ -2362,19 +2362,72 @@ func CurrentCall(ctx context.Context) *ResultCall {
 	return val.(*ResultCall)
 }
 
+// InlineListItem derives a call for the zero-based index in an inline list.
+// Nested lists share the same field receiver, so save each enclosing position
+// as an implicit input before using Nth for the innermost position.
+func (frame *ResultCall) InlineListItem(index int) *ResultCall {
+	itemCall := frame.fork()
+	if itemCall == nil {
+		return nil
+	}
+	if frame.Nth != 0 {
+		itemCall.ImplicitInputs = append(itemCall.ImplicitInputs, &ResultCallArg{
+			Name:  fmt.Sprintf("inlineListNth%d", len(frame.ImplicitInputs)),
+			Value: &ResultCallLiteral{Kind: ResultCallLiteralKindInt, IntValue: frame.Nth},
+		})
+	}
+	itemCall.Nth = int64(index + 1)
+	if itemCall.Type != nil {
+		itemCall.Type = itemCall.Type.Elem
+	}
+	return itemCall
+}
+
 // ChildFieldCall derives the call frame for a child field selection while
 // preserving the receiver lineage, module, and view from the parent call.
 func ChildFieldCall(parent *ResultCall, field string, fieldType *ast.Type) *ResultCall {
 	if parent == nil {
 		return nil
 	}
+	return childFieldCall(parent, &ResultCallRef{Call: parent.clone()}, field, fieldType)
+}
+
+// ChildFieldCallForResult names the exact receiver when it is attached.
+// During publication the receiver already has an ID, but a lookup of its
+// recipe can miss (e.g. ExpireBy) or select a different result.
+func ChildFieldCallForResult(parent AnyResult, field string, fieldType *ast.Type) (*ResultCall, error) {
+	if parent == nil {
+		return nil, nil
+	}
+	shared := parent.cacheSharedResult()
+	frame := shared.loadResultCall()
+	if frame == nil {
+		return nil, fmt.Errorf("result %T has no call frame", parent)
+	}
+	if shared.id == 0 {
+		return ChildFieldCall(frame, field, fieldType), nil
+	}
+	return childFieldCall(frame, &ResultCallRef{ResultID: uint64(shared.id), shared: shared}, field, fieldType), nil
+}
+
+// ChildFieldCallForRef derives an inline field when a wrapper holds its
+// source as a reference rather than a result.
+func ChildFieldCallForRef(parent *ResultCall, source *ResultCallRef, field string, fieldType *ast.Type) *ResultCall {
+	if source == nil || source.ResultID == 0 {
+		return ChildFieldCall(parent, field, fieldType)
+	}
+	return childFieldCall(parent, source.cloneWith(resultCallCloneMemo{}), field, fieldType)
+}
+
+func childFieldCall(parent *ResultCall, receiver *ResultCallRef, field string, fieldType *ast.Type) *ResultCall {
 	return &ResultCall{
-		Kind:     ResultCallKindField,
-		Type:     NewResultCallType(fieldType),
-		Field:    field,
-		View:     parent.View,
-		Receiver: &ResultCallRef{Call: parent.clone()},
-		Module:   parent.Module.clone(),
+		Kind:        ResultCallKindField,
+		Type:        NewResultCallType(fieldType),
+		Field:       field,
+		View:        parent.View,
+		Receiver:    receiver,
+		Module:      parent.Module.clone(),
+		InlineField: receiver.ResultID != 0,
 	}
 }
 

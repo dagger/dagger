@@ -2,6 +2,7 @@ package dagql
 
 import (
 	set "github.com/hashicorp/go-set/v3"
+	"github.com/opencontainers/go-digest"
 )
 
 // A list whose value holds its items inline is read one position at a time
@@ -32,12 +33,13 @@ import (
 
 // listLinks are an entry's place among list items: on a list entry, the
 // item read at each position of its value, and on such an item, its list
-// and position (CallRequest.ListItem). An entry has them only once it is
-// one of these (sharedResult.list). Guarded by egraphMu.
+// and position (CallRequest.ListItem). Stored getters use the same lazy
+// allocation for weak links so ordinary entries don't grow. Guarded by egraphMu.
 type listLinks struct {
-	items map[int64]*sharedResult
-	of    *sharedResult
-	nth   int64
+	storedHandles map[digest.Digest]storedHandle
+	items         map[int64]*sharedResult
+	of            *sharedResult
+	nth           int64
 }
 
 // listItemAtLocked returns the item res recorded for position nth, or nil.

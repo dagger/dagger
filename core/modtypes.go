@@ -352,15 +352,8 @@ func (t *ListType) ConvertFromSDKResult(ctx context.Context, value any) (dagql.A
 	}
 	arr.Values = make([]dagql.AnyResult, 0, len(list))
 	for i, item := range list {
-		var err error
-
 		itemCtx := ctx
-		if curCall := dagql.CurrentCall(ctx); curCall != nil {
-			itemCall := cloneResultCall(curCall)
-			itemCall.Nth = int64(i + 1)
-			if itemCall.Type != nil {
-				itemCall.Type = itemCall.Type.Elem
-			}
+		if itemCall := dagql.CurrentCall(ctx).InlineListItem(i); itemCall != nil {
 			itemCtx = dagql.ContextWithCall(ctx, itemCall)
 		}
 

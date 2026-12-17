@@ -22,22 +22,24 @@ const artifactViewField = "__withArtifactView"
 // Stored fields belong to the source object. A view wraps that object but does
 // not publish a second tree of its inline fields. Derive their SDK call frames
 // from the source, then apply the active view to each stored reference.
-func artifactViewSourceCall(ctx context.Context, frame *dagql.ResultCall) (*dagql.ResultCall, error) {
+func artifactViewSourceCall(ctx context.Context, frame *dagql.ResultCall) (*dagql.ResultCall, *dagql.ResultCallRef, error) {
+	var source *dagql.ResultCallRef
 	for frame != nil && frame.Field == artifactViewField && frame.Receiver != nil {
-		if frame.Receiver.Call != nil {
-			frame = frame.Receiver.Call
+		source = frame.Receiver
+		if source.Call != nil {
+			frame = source.Call
 			continue
 		}
 		cache, err := dagql.EngineCache(ctx)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
-		frame, err = cache.ResultCallByResultID(ctx, "", frame.Receiver.ResultID)
+		frame, err = cache.ResultCallByResultID(ctx, "", source.ResultID)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 	}
-	return frame, nil
+	return frame, source, nil
 }
 
 type artifactViewRule struct {
@@ -442,6 +444,7 @@ func (obj *ModuleObject) artifactViewField(srv *dagql.Server) (dagql.Field[*Modu
 	return dagql.Field[*ModuleObject]{
 		Spec: &dagql.FieldSpec{
 			Name: artifactViewField, Type: obj, Module: module, ModuleProvider: provider,
+			StoredOnReceiver: true,
 			// Views carry concrete installed SDK types. Equal source content
 			// under another installation name cannot reuse this result.
 			GetDynamicInput: func(ctx context.Context, _ dagql.AnyResult, _ map[string]dagql.Input, _ call.View, req *dagql.CallRequest) error {
