@@ -4,7 +4,6 @@ package legacyref
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"slices"
 	"strings"
@@ -129,91 +128,50 @@ func (r *Reference) Resolved(ctx context.Context, ws dagql.AnyResult, address, t
 	if id, err := ws.ID(); err == nil {
 		w.advice.Store(adviceKey{id.EngineResultID(), typeName, r.raw}, message)
 	}
-	if ctx.Value(settingKey{}) == nil && w.first(ctx, warningKey{path: r.raw}) {
+	if ctx.Value(settingKey{}) != r.raw && w.first(ctx, warningKey{path: r.raw}) {
 		slog.GlobalLogger(ctx, "dagger/workspace").Warn("Workspace.resolve: deprecated DAG link. " + message)
 	}
 }
 
-// Setting collects advice until the whole setting, including every list
-// element, has resolved successfully.
-type Setting struct {
-	module, key string
-	value       string
-	warnings    *warnings
-	source      func() Source
-	messages    []string
-}
-
-func WithSetting(ctx context.Context, module, key, value string) (context.Context, *Setting) {
-	return context.WithValue(ctx, settingKey{}, true), &Setting{module: module, key: key, value: value}
-}
-
-func (s *Setting) Add(ctx context.Context, ws dagql.AnyResult, address, raw, typeName string, source func() Source) {
+// ForSetting defers this link's warning until the entire setting resolves.
+// A nested call that resolves another link still gets its own warning.
+func ForSetting(ctx context.Context, raw string) (context.Context, *Reference) {
 	if !dagaddress.IsAddress(raw) {
-		return
+		return ctx, nil
 	}
 	addr, err := dagaddress.Parse(raw)
 	if err != nil {
-		return
+		return ctx, nil
 	}
 	ref := From(raw, addr)
 	if ref == nil {
-		return
+		return ctx, nil
 	}
-	if s.warnings == nil {
-		s.warnings = workspaceWarnings(ctx, address)
-		s.source = source
-	}
+	return context.WithValue(ctx, settingKey{}, raw), ref
+}
+
+type Messages []string
+
+func (m *Messages) Add(ctx context.Context, ws dagql.AnyResult, address, typeName string, ref *Reference) {
+	// A result from an earlier session has no verification in this one.
 	msg := ref.fallback()
 	if id, err := ws.ID(); err == nil {
-		if verified, ok := s.warnings.advice.Load(adviceKey{id.EngineResultID(), typeName, raw}); ok {
+		key := adviceKey{id.EngineResultID(), typeName, ref.raw}
+		if verified, ok := workspaceWarnings(ctx, address).advice.Load(key); ok {
 			msg = verified.(string)
 		}
 	}
-	if !slices.Contains(s.messages, msg) {
-		s.messages = append(s.messages, msg)
+	if !slices.Contains(*m, msg) {
+		*m = append(*m, msg)
 	}
 }
 
-func (s *Setting) Warn(ctx context.Context) {
-	if s == nil || len(s.messages) == 0 {
-		return
-	}
-	source := s.source()
-	setting := workspace.FindSettingSource(source.Data, source.User, source.Env, s.module, s.key)
-	key := warningKey{file: source.Filename, path: setting.Path, user: setting.User}
+func (m Messages) Warn(ctx context.Context, address, filename string, setting workspace.SettingSource, location string) {
 	if setting.User {
-		key.file = ""
+		filename = ""
 	}
-	if !s.warnings.first(ctx, key) {
-		return
+	key := warningKey{file: filename, path: setting.Path, user: setting.User}
+	if workspaceWarnings(ctx, address).first(ctx, key) {
+		slog.GlobalLogger(ctx, "dagger/workspace").Warn(location + ": deprecated DAG link. " + strings.Join(m, " "))
 	}
-	location := settingLocation(source.Filename, setting, s.value)
-	slog.GlobalLogger(ctx, "dagger/workspace").Warn(location + ": deprecated DAG link. " + strings.Join(s.messages, " "))
-}
-
-// Source contains the same workspace inputs used to look up the setting.
-type Source struct {
-	Filename string
-	Data     []byte
-	Env      string
-	User     *workspace.UserWorkspaceOverlay
-}
-
-func settingLocation(filename string, setting workspace.SettingSource, value string) string {
-	if setting.User {
-		return "user config: " + setting.Path
-	}
-	// Only report a line if the value still matches. Object lists are
-	// passed to the resolver as JSON.
-	existing := setting.Value
-	if list, ok := existing.([]any); ok {
-		if encoded, err := json.Marshal(list); err == nil {
-			existing = string(encoded)
-		}
-	}
-	if setting.Line > 0 && existing == value {
-		return fmt.Sprintf("%s:%d", filename, setting.Line)
-	}
-	return setting.Path
 }

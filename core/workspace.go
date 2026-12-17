@@ -11,6 +11,7 @@ import (
 
 	workspacepkg "github.com/dagger/dagger/core/workspace"
 	"github.com/dagger/dagger/dagql"
+	"github.com/dagger/dagger/engine"
 	"github.com/dagger/dagger/util/gitutil"
 	"github.com/opencontainers/go-digest"
 	"github.com/vektah/gqlparser/v2/ast"
@@ -558,6 +559,63 @@ func (ws *Workspace) ClientModules() []WorkspaceClientModule {
 
 func (ws *Workspace) SetClientModules(mods []WorkspaceClientModule) {
 	ws.clientModules = mods
+}
+
+// ReadConfigFile reads the workspace config or a file it includes.
+// Prefer the workspace overlay to the underlying host file.
+func (ws *Workspace) ReadConfigFile(ctx context.Context, name string) ([]byte, error) {
+	data, err := ws.readConfigFile(ctx, name)
+	if err != nil {
+		return nil, fmt.Errorf("reading config: %w", err)
+	}
+	return data, nil
+}
+
+func (ws *Workspace) readConfigFile(ctx context.Context, name string) ([]byte, error) {
+	if fs, ok := ws.GitSparseTreeFS(); ok {
+		return fs.ReadFile(ctx, name)
+	}
+	if dir, ok := ws.SourceDirectory(); ok && dir.Self() != nil {
+		return DirectoryReadFile(ctx, dir, name)
+	}
+	if ws.HostPath() == "" {
+		root := ws.Rootfs()
+		if root.Self() == nil {
+			return nil, fmt.Errorf("workspace has no host path or rootfs")
+		}
+		return DirectoryReadFile(ctx, root, name)
+	}
+	if delta, ok := ws.OverlayDeltaRoot(); ok && ws.OverlayPathTouched(name) {
+		return DirectoryReadFile(ctx, delta, name)
+	}
+	ctx, err := WorkspaceClientContext(ctx, ws)
+	if err != nil {
+		return nil, err
+	}
+	query, err := CurrentQuery(ctx)
+	if err != nil {
+		return nil, err
+	}
+	bk, err := query.Engine(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("engine client: %w", err)
+	}
+	return bk.ReadCallerHostFile(ctx, filepath.Join(ws.HostPath(), name))
+}
+
+// ConfigEnvironment returns the environment selected for configuration reads.
+func (ws *Workspace) ConfigEnvironment(ctx context.Context) (string, bool) {
+	if ws != nil && ws.IsValueWorkspace() {
+		return ws.SelectedEnv(), ws.SelectedEnv() != ""
+	}
+	clientMetadata, err := engine.ClientMetadataFromContext(ctx)
+	if err == nil && clientMetadata.WorkspaceEnv != nil && *clientMetadata.WorkspaceEnv != "" {
+		return *clientMetadata.WorkspaceEnv, true
+	}
+	if ws != nil && ws.SelectedEnv() != "" {
+		return ws.SelectedEnv(), true
+	}
+	return "", false
 }
 
 func (ws *Workspace) SelectedEnv() string {

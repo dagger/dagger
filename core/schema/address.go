@@ -22,18 +22,6 @@ import (
 	"github.com/dagger/dagger/util/gitutil"
 )
 
-func init() {
-	core.SetWorkspaceSettingSource(func(ctx context.Context, ws *core.Workspace) ([]byte, string) {
-		owner, err := withWorkspaceClientContext(ctx, ws)
-		if err != nil {
-			return nil, ws.SelectedEnv()
-		}
-		data, _ := readConfigBytes(owner, ws)
-		env, _ := selectedWorkspaceEnv(owner, ws)
-		return data, env
-	})
-}
-
 // resolveModuleRef resolves a DAG address in the address's workspace. A value
 // without the dag:// scheme keeps its external meaning: it is never looked up
 // in the workspace. See hack/designs/collections-issue.md, section 4, "Scheme".

@@ -5,7 +5,6 @@ import (
 
 	"github.com/dagger/dagger/core/artifact"
 	"github.com/dagger/dagger/core/dagaddress"
-	"github.com/dagger/dagger/core/workspace"
 	"github.com/dagger/dagger/dagql"
 	"github.com/dagger/dagger/engine"
 	"github.com/stretchr/testify/require"
@@ -42,24 +41,6 @@ func TestPinnedSecretStaysPrivate(t *testing.T) {
 			require.Contains(t, msg, "--absolute")
 		}
 	}
-}
-
-func TestSettingLocation(t *testing.T) {
-	const config = `[modules.consumer.settings]
-go_base = "dag://provider/base"
-files = ["dag://provider/first", "dag://provider/second"]
-[env.dev.modules.consumer.settings]
-go_base = "dag://provider/base"
-`
-	locate := func(env, key, value string) string {
-		source := workspace.FindSettingSource([]byte(config), nil, env, "consumer", key)
-		return settingLocation("dagger.toml", source, value)
-	}
-	require.Equal(t, "dagger.toml:2", locate("", "go_base", "dag://provider/base"))
-	require.Equal(t, "dagger.toml:5", locate("dev", "go_base", "dag://provider/base"))
-	require.Equal(t, "env.dev.modules.consumer.settings.go_base", locate("dev", "go_base", "dag://other/base"))
-	require.Equal(t, "dagger.toml:3", locate("dev", "files", `["dag://provider/first","dag://provider/second"]`))
-	require.Equal(t, "modules.consumer.settings.files", locate("dev", "files", `["dag://provider/second"]`))
 }
 
 func TestWorkspaceWarningClients(t *testing.T) {

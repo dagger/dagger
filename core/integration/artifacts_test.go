@@ -101,6 +101,24 @@ func (ArtifactsSuite) TestSettingFunctionName(ctx context.Context, t *testctx.T)
 	}
 }
 
+func (ArtifactsSuite) TestResolveContainerWarning(ctx context.Context, t *testctx.T) {
+	c := connect(ctx, t)
+	run := nativeWorkspaceBase(t, c).WithDirectory(".", artifactSource(c)).
+		With(daggerQuery(`{ currentWorkspace {
+			resolve(value: "dag://?module=provider&name=base") {
+				container { file(path: "/marker") { contents } }
+			}
+		} }`))
+	out, err := run.Stdout(ctx)
+	require.NoError(t, err)
+	require.Contains(t, out, "configured:original")
+	logs, err := run.Stderr(ctx)
+	require.NoError(t, err)
+	require.Contains(t, logs, "Workspace.resolve: deprecated DAG link")
+	require.Contains(t, logs, "dag://#Provider.base")
+	require.NotContains(t, logs, "?module=provider")
+}
+
 func (ArtifactsSuite) TestSettingLinks(ctx context.Context, t *testctx.T) {
 	c := connect(ctx, t)
 	base := nativeWorkspaceBase(t, c)
