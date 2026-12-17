@@ -1,3 +1,5 @@
+//go:build unix
+
 package dagql
 
 import (
@@ -6,6 +8,7 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -13,6 +16,7 @@ import (
 	"runtime/pprof"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -43,6 +47,9 @@ import (
 // and after it, whose difference is what the restore allocated
 // (go tool pprof -base before after).
 var restoreKeptProfile = flag.String("restorekept.profile", "", "directory for the restore benchmarks' profiles")
+
+// restoreKeptProfiles counts the restores whose profiles were written.
+var restoreKeptProfiles atomic.Int64
 
 // restoreKeptShape is the shape of a set file.
 type restoreKeptShape struct {
@@ -126,7 +133,6 @@ func newRestoreKeptPool(b *testing.B, s restoreKeptShape) *restoreKeptPool {
 	cctx := cacheTestContext(context.Background())
 	cloud, err := NewCache(cctx, "", nil, nil, WithBlobStore())
 	require.NoError(b, err)
-	b.Cleanup(func() { require.NoError(b, cloud.CloseDiscardingPersistence()) })
 	setStored := map[uint64]bool{}
 	rootNumbers := make([][]uint64, s.parts)
 	for p := range s.parts {
@@ -196,6 +202,9 @@ func newRestoreKeptPool(b *testing.B, s restoreKeptShape) *restoreKeptPool {
 		pool.held = append(pool.held, held)
 		pool.heldRecords += heldRecords
 	}
+	// The pool is the encoded parts alone: the Cloud that stored the records
+	// does not stay live under the measured restores.
+	require.NoError(b, cloud.CloseDiscardingPersistence())
 	runtime.GC()
 	return pool
 }
@@ -253,23 +262,25 @@ func restoreKeptCompute(ctx context.Context, b *testing.B, c *Cache, srv *Server
 	}
 }
 
-// restoreStage is what one stage of a restore took: its time, and the bytes
-// and objects the process allocated during it (runtime.MemStats' TotalAlloc
-// and Mallocs, so what the process's other goroutines allocate meanwhile is in
-// it; the benchmark runs nothing else).
+// restoreStage is what one stage of a restore took: its time, the process's
+// CPU time during it (the collector's workers in it), and the bytes and
+// objects the process allocated during it (runtime.MemStats' TotalAlloc and
+// Mallocs). What the process's other goroutines do meanwhile is in them; the
+// benchmark runs nothing else.
 type restoreStage struct {
-	wall    time.Duration
-	alloc   uint64
-	mallocs uint64
+	wall, cpu time.Duration
+	alloc     uint64
+	mallocs   uint64
 }
 
 // run runs f as a stage.
 func (s *restoreStage) run(f func()) {
 	var before, after runtime.MemStats
 	runtime.ReadMemStats(&before)
-	start := time.Now()
+	start, cpuStart := time.Now(), processCPU()
 	f()
 	s.wall += time.Since(start)
+	s.cpu += processCPU() - cpuStart
 	runtime.ReadMemStats(&after)
 	s.alloc += after.TotalAlloc - before.TotalAlloc
 	s.mallocs += after.Mallocs - before.Mallocs
@@ -512,7 +523,9 @@ func startRestoreKeptProfiles(b *testing.B, name string) func() {
 		return func() {}
 	}
 	require.NoError(b, os.MkdirAll(dir, 0o755))
-	name = strings.NewReplacer("/", "_", "=", "").Replace(name)
+	// Every restore of the process has files of its own: a benchmark that
+	// runs again (-count) restores again under the same name.
+	name = fmt.Sprintf("%s-%d", strings.NewReplacer("/", "_", "=", "").Replace(name), restoreKeptProfiles.Add(1))
 	writeAllocs := func(kind string) {
 		runtime.GC()
 		f, err := os.Create(filepath.Join(dir, name+"-allocs-"+kind+".pb.gz"))
@@ -555,6 +568,52 @@ func newRestoreKeptBallast(bytes int64) [][]restoreKeptBallastNode {
 		}
 	}
 	return chunks
+}
+
+// restoreSpreads are figures of a restore, one value for each restore the
+// benchmark made.
+type restoreSpreads struct {
+	// cpu, wall and alloc are a record's CPU time and time in microseconds
+	// and its allocated bytes; peak and retained are the highest heap above
+	// the heap before the restore and the heap it leaves live, in MB; cycles
+	// are the collections; hold is the longest commit hold, in milliseconds.
+	cpu, wall, alloc, peak, cycles, retained, hold []float64
+}
+
+// report reports the lowest and highest value of each figure and its standard
+// deviation, as the unit of the figure's mean with -min, -max and -sd added.
+func (r restoreSpreads) report(b *testing.B) {
+	b.Helper()
+	for _, figure := range []struct {
+		unit   string
+		values []float64
+	}{{"cpu-us/record", r.cpu}, {"wall-us/record", r.wall}, {"alloc-B/record", r.alloc}, {"peak-heap-MB", r.peak}, {"gc-cycles", r.cycles}, {"retained-MB", r.retained}, {"longest-hold-ms", r.hold}} {
+		if len(figure.values) == 0 {
+			continue
+		}
+		lowest, highest, total := figure.values[0], figure.values[0], 0.0
+		for _, v := range figure.values {
+			if v < lowest {
+				lowest = v
+			}
+			if v > highest {
+				highest = v
+			}
+			total += v
+		}
+		mean := total / float64(len(figure.values))
+		var squares float64
+		for _, v := range figure.values {
+			squares += (v - mean) * (v - mean)
+		}
+		var sd float64
+		if len(figure.values) > 1 {
+			sd = math.Sqrt(squares / float64(len(figure.values)-1))
+		}
+		b.ReportMetric(lowest, figure.unit+"-min")
+		b.ReportMetric(highest, figure.unit+"-max")
+		b.ReportMetric(sd, figure.unit+"-sd")
+	}
 }
 
 // BenchmarkRestoreKept restores a set file of the Cloud's stored records into
@@ -612,6 +671,7 @@ func benchmarkRestoreKept(b *testing.B, s restoreKeptShape, into string, ballast
 	var runs int
 	var retained int64
 	var longestHold time.Duration
+	var spreads restoreSpreads
 	for b.Loop() {
 		b.StopTimer()
 		ctx, c, srv := newRestoreKeptEngine(b)
@@ -620,11 +680,16 @@ func benchmarkRestoreKept(b *testing.B, s restoreKeptShape, into string, ballast
 		case "kept80":
 			restoreKeptFile(ctx, b, c, pool.held, &held)
 			require.Equal(b, pool.heldRecords, held.records)
+			// What the seed restore keeps of its file (its holds, its
+			// entries' numbers and parts) goes before the baseline: the
+			// measured restore starts from the cache's entries alone.
+			held.release(ctx, b)
+			held = restoreRun{}
 		case "local80":
 			restoreKeptCompute(ctx, b, c, srv, s)
 		}
 		before := restoreKeptLive()
-		stopProfiles := startRestoreKeptProfiles(b, fmt.Sprintf("%s-%d", b.Name(), runs))
+		stopProfiles := startRestoreKeptProfiles(b, b.Name())
 		watch := watchHeapPeak()
 		cpuBefore := processCPU()
 		var gcBefore, gcAfter runtime.MemStats
@@ -649,14 +714,34 @@ func benchmarkRestoreKept(b *testing.B, s restoreKeptShape, into string, ballast
 			require.Less(b, share, 0.05, "the cache holds none of the file's rows but the parts' shared chain")
 		}
 		run.release(ctx, b)
-		held.release(ctx, b)
-		retained += int64(restoreKeptLive()) - int64(before)
+		left := int64(restoreKeptLive()) - int64(before)
+		retained += left
 		require.NoError(b, c.CloseDiscardingPersistence())
+
+		var allocated uint64
+		var longest time.Duration
+		for _, stage := range []restoreStage{run.decode, run.check, run.restore, run.note, run.pack} {
+			allocated += stage.alloc
+		}
+		for _, hold := range run.holds {
+			if hold > longest {
+				longest = hold
+			}
+		}
+		records := float64(run.records)
+		spreads.cpu = append(spreads.cpu, float64(run.cpu.Nanoseconds())/1000/records)
+		spreads.wall = append(spreads.wall, float64(run.wall.Nanoseconds())/1000/records)
+		spreads.alloc = append(spreads.alloc, float64(allocated)/records)
+		spreads.peak = append(spreads.peak, float64(int64(run.peak)-int64(before))/(1<<20))
+		spreads.cycles = append(spreads.cycles, float64(run.cycles))
+		spreads.retained = append(spreads.retained, float64(left)/(1<<20))
+		spreads.hold = append(spreads.hold, float64(longest.Microseconds())/1000)
 
 		sum.records += run.records
 		sum.parts += run.parts
 		for _, pair := range []struct{ to, from *restoreStage }{{&sum.decode, &run.decode}, {&sum.check, &run.check}, {&sum.restore, &run.restore}, {&sum.note, &run.note}, {&sum.pack, &run.pack}} {
 			pair.to.wall += pair.from.wall
+			pair.to.cpu += pair.from.cpu
 			pair.to.alloc += pair.from.alloc
 			pair.to.mallocs += pair.from.mallocs
 		}
@@ -665,9 +750,7 @@ func benchmarkRestoreKept(b *testing.B, s restoreKeptShape, into string, ballast
 		sum.warm += run.warm
 		sum.wall += run.wall
 		sum.cpu += run.cpu
-		if run.peak > before {
-			sum.peak += run.peak - before
-		}
+		sum.peak += run.peak - min(run.peak, before)
 		sum.goal += run.goal
 		sum.cycles += run.cycles
 		sum.rows.Kept += run.rows.Kept
@@ -706,17 +789,25 @@ func benchmarkRestoreKept(b *testing.B, s restoreKeptShape, into string, ballast
 		s    restoreStage
 	}{{"decode", sum.decode}, {"check", sum.check}, {"restore", sum.restore}, {"note", sum.note}, {"pack", sum.pack}} {
 		b.ReportMetric(perRecord(stage.s.wall), stage.name+"-us/record")
+		b.ReportMetric(perRecord(stage.s.cpu), stage.name+"-cpu-us/record")
 		b.ReportMetric(bytesPerRecord(stage.s.alloc), stage.name+"-B/record")
+		b.ReportMetric(float64(stage.s.mallocs)/n, stage.name+"-allocs/record")
 	}
 	b.ReportMetric(perRecord(sum.prepare), "prepare-us/record")
 	b.ReportMetric(perRecord(sum.commit), "commit-us/record")
-	b.ReportMetric(float64(sum.warm.Microseconds())/1000/float64(sum.parts), "warm-ms/part")
+	// Warm is the commit's warming alone; the preparation warms too
+	// (prepareCheckedMerge), and its time is in prepare-us/record.
+	b.ReportMetric(float64(sum.warm.Microseconds())/1000/float64(sum.parts), "commit-warm-ms/part")
 	b.ReportMetric(float64(holds.Microseconds())/1000/float64(len(sum.holds)), "hold-ms/part")
 	b.ReportMetric(float64(longestHold.Microseconds())/1000, "longest-hold-ms")
 	b.ReportMetric(float64(sum.peak)/float64(runs)/(1<<20), "peak-heap-MB")
 	b.ReportMetric(float64(sum.goal)/float64(runs)/(1<<20), "goal-max-MB")
 	b.ReportMetric(float64(sum.cycles)/float64(runs), "gc-cycles")
 	b.ReportMetric(float64(retained)/float64(runs)/(1<<20), "retained-MB")
+	// The spread over the restores: each figure's lowest, highest and
+	// standard deviation (n-1) beside its mean above.
+	spreads.report(b)
+	b.ReportMetric(float64(runs), "restores")
 	b.Logf("process peak RSS %d MB, GOMAXPROCS %d", processPeakRSS()>>20, runtime.GOMAXPROCS(0))
 	b.Logf("file: %d records in %d parts, %.0f B of JSON and %.0f B encoded a record; rows over %d restores: %d created, %d kept (%d unchanged)",
 		pool.fullRecords, len(pool.full), float64(pool.jsonBytes)/float64(pool.fullRecords), float64(pool.encodedBytes)/float64(pool.fullRecords), runs, sum.rows.Created, sum.rows.Kept, sum.rows.Unchanged)
@@ -726,19 +817,29 @@ func benchmarkRestoreKept(b *testing.B, s restoreKeptShape, into string, ballast
 // stage, and reports the heap that is live after each stage, a collection
 // after it, above what the cache held before the part: what one part in flight
 // holds while the stage after it runs. The bundle stays live to the end as it
-// does in the restorer, which notes the entries from it after the merge.
+// does in the restorer, which notes the entries from it after the merge. Each
+// figure is the mean over the restores the benchmark made.
 func BenchmarkRestoreKeptPartLive(b *testing.B) {
 	s := restoreKeptShapes["file=20k"]
 	for _, into := range []string{"empty", "kept80", "local80"} {
 		b.Run("into="+into, func(b *testing.B) {
 			pool := restoreKeptPoolFor(b, s)
+			// live are the figures of every restore: the records, the part's
+			// encoded bytes a record, and the heap above the baseline after
+			// each stage, in MB.
+			var live struct {
+				records, encoded, decoded, checked, prepared, committed float64
+				decodedB, checkAddsB, prepareAddsB                      float64
+			}
+			var restores float64
 			for b.Loop() {
 				b.StopTimer()
 				ctx, c, srv := newRestoreKeptEngine(b)
-				var held restoreRun
 				switch into {
 				case "kept80":
+					var held restoreRun
 					restoreKeptFile(ctx, b, c, pool.held, &held)
+					held.release(ctx, b)
 				case "local80":
 					restoreKeptCompute(ctx, b, c, srv, s)
 				}
@@ -768,21 +869,37 @@ func BenchmarkRestoreKeptPartLive(b *testing.B) {
 				runtime.KeepAlive(bundle)
 
 				b.StopTimer()
+				if share := float64(reply.Rows.Kept) / records; into == "empty" {
+					require.Less(b, share, 0.05, "the cache holds none of the part's rows but the shared chain")
+				} else {
+					require.Greater(b, share, 0.75, "the cache holds 80% of the part's rows")
+				}
 				mb := func(v uint64) float64 { return float64(int64(v)-int64(base)) / (1 << 20) }
-				b.ReportMetric(records, "records")
-				b.ReportMetric(float64(len(part))/records, "encoded-B/record")
-				b.ReportMetric(mb(afterDecode), "decoded-MB")
-				b.ReportMetric(mb(afterCheck), "checked-MB")
-				b.ReportMetric(mb(afterPrepare), "prepared-MB")
-				b.ReportMetric(mb(afterCommit), "committed-MB")
-				b.ReportMetric(float64(int64(afterDecode)-int64(base))/records, "decoded-B/record")
-				b.ReportMetric(float64(int64(afterCheck)-int64(afterDecode))/records, "check-adds-B/record")
-				b.ReportMetric(float64(int64(afterPrepare)-int64(afterCheck))/records, "prepare-adds-B/record")
+				live.records += records
+				live.encoded += float64(len(part)) / records
+				live.decoded += mb(afterDecode)
+				live.checked += mb(afterCheck)
+				live.prepared += mb(afterPrepare)
+				live.committed += mb(afterCommit)
+				live.decodedB += float64(int64(afterDecode)-int64(base)) / records
+				live.checkAddsB += float64(int64(afterCheck)-int64(afterDecode)) / records
+				live.prepareAddsB += float64(int64(afterPrepare)-int64(afterCheck)) / records
+				restores++
 				require.NoError(b, reply.Release(ctx))
-				held.release(ctx, b)
 				require.NoError(b, c.CloseDiscardingPersistence())
+				// b.Loop wants the timer running when it is called.
 				b.StartTimer()
 			}
+			b.ReportMetric(live.records/restores, "records")
+			b.ReportMetric(live.encoded/restores, "encoded-B/record")
+			b.ReportMetric(live.decoded/restores, "decoded-MB")
+			b.ReportMetric(live.checked/restores, "checked-MB")
+			b.ReportMetric(live.prepared/restores, "prepared-MB")
+			b.ReportMetric(live.committed/restores, "committed-MB")
+			b.ReportMetric(live.decodedB/restores, "decoded-B/record")
+			b.ReportMetric(live.checkAddsB/restores, "check-adds-B/record")
+			b.ReportMetric(live.prepareAddsB/restores, "prepare-adds-B/record")
+			b.ReportMetric(restores, "restores")
 		})
 	}
 }
