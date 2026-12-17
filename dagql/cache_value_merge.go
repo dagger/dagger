@@ -1301,7 +1301,7 @@ func (c *Cache) earlyMergeRows(ctx context.Context, prep *valueMergePrep) *value
 	if !prep.preparesPayloads() {
 		return nil
 	}
-	commit := &valueMergeCommit{prep: prep, byOrdinal: map[uint64]*mergeRow{}, now: time.Now().Unix()}
+	commit := &valueMergeCommit{prep: prep, byOrdinal: map[uint64]*mergeRow{}, now: c.clockNow().Unix()}
 	read := c.readLockGraphGathered(ctx, workMerge)
 	c.decideMergeRowsLocked(commit)
 	read.Unlock()
@@ -1393,7 +1393,7 @@ func (prep *valueMergePrep) checkHeldRecipes() error {
 func (c *Cache) resolveHeldRows(ctx context.Context, prep *valueMergePrep) map[uint64]entryFrame {
 	frames := map[uint64]entryFrame{}
 	read := c.readLockGraphGathered(ctx, workMerge)
-	now := time.Now().Unix()
+	now := c.clockNow().Unix()
 	for _, row := range prep.bundle.Values {
 		if row.Held == "" || prep.callOnly[uint64(row.Ordinal)] {
 			continue
@@ -1594,7 +1594,7 @@ func (prep *valueMergePrep) prepareRecordPayload(id uint64, relocateRecord, relo
 // correctness: planValueMergeLocked refuses to install a light record.
 func (c *Cache) keptMergeRecords(ctx context.Context, prep *valueMergePrep) map[uint64]bool {
 	kept := map[uint64]bool{}
-	now := time.Now().Unix()
+	now := c.clockNow().Unix()
 	read := c.readLockGraphGathered(ctx, workMerge)
 	defer read.Unlock()
 	for _, id := range prep.order {
@@ -1977,7 +1977,7 @@ func (c *Cache) planValueMergeLocked(ctx context.Context, from CacheID, prep *va
 		return nil, err
 	}
 	// Every expiry is judged by the clock read under the lock that decides.
-	now := time.Now().Unix()
+	now := c.clockNow().Unix()
 	commit := &valueMergeCommit{prep: prep, from: from, byOrdinal: map[uint64]*mergeRow{}, now: now, targets: targets}
 
 	// A held row holds when merge would keep its recipe's current entry's
@@ -2506,7 +2506,7 @@ func (c *Cache) prerelocationDecision(ctx context.Context, prep *valueMergePrep)
 	if c.blobBacked && prep.early != nil {
 		return prep.early
 	}
-	commit := &valueMergeCommit{prep: prep, byOrdinal: map[uint64]*mergeRow{}, now: time.Now().Unix()}
+	commit := &valueMergeCommit{prep: prep, byOrdinal: map[uint64]*mergeRow{}, now: c.clockNow().Unix()}
 	read := c.readLockGraphGathered(ctx, workMerge)
 	c.decideMergeRowsLocked(commit)
 	read.Unlock()
@@ -3189,7 +3189,7 @@ func (c *Cache) commitValueMergeLocked(ctx context.Context, commit *valueMergeCo
 				t.frame++
 			}
 			c.queueTaughtContentLocked(row.res)
-			row.res.expiresAtUnix = row.value.ExpiresAtUnix
+			c.setExpiryLocked(row.res, row.value.ExpiresAtUnix)
 			// The old value's release runs after the lock; until it has,
 			// readers wait on the entry's attachment.
 			// A merge has no span of its own to target.
@@ -3395,7 +3395,7 @@ func (c *Cache) applyMergedIdentitiesLocked(ctx context.Context, commit *valueMe
 		if !ok {
 			continue
 		}
-		res.expiresAtUnix = mergeSharedResultExpiryUnix(res.expiresAtUnix, value.ExpiresAtUnix)
+		c.setExpiryLocked(res, mergeSharedResultExpiryUnix(res.expiresAtUnix, value.ExpiresAtUnix))
 		c.markEntryClassLocked(res.id, StampMergeExpiry)
 		for i, place := range places {
 			if place != nil {
@@ -3560,6 +3560,7 @@ type mergeReplacement struct {
 // replacement. Requires egraphMu for writing.
 func (c *Cache) installMergedRecordLocked(res *sharedResult, row *mergeRow, origin *mergeOrigin) {
 	rec := row.rec
+	before := c.holderBeforeLocked(res)
 	// On the Cloud, the stored record names the row's run, which goes with
 	// it, and whether that run ran its step as far as the Cloud knows yet.
 	res.run, res.runRan = nil, runNotRan
@@ -3628,6 +3629,7 @@ func (c *Cache) installMergedRecordLocked(res *sharedResult, row *mergeRow, orig
 	res.transferRevision++
 	if c.resultsByID[res.id] == res {
 		c.markEntryClassLocked(res.id, StampMergeInstall)
+		c.holderChangedLocked(res, before)
 	}
 	c.poolSettleLocked(res)
 }
@@ -3893,6 +3895,7 @@ func completePartKeysCoverageLocked(res *sharedResult) ([]string, bool) {
 // egraphMu for writing.
 func (c *Cache) failMergedEntryLocked(ctx context.Context, res *sharedResult, queue collectionQueue) collectionQueue {
 	if c.blobBacked {
+		before := c.holderBeforeLocked(res)
 		c.markEntryClassLocked(res.id, StampMergeFailed)
 		c.setStoredRecordBytesLocked(res, 0)
 		res.storedTransfer.Store(nil)
@@ -3904,6 +3907,7 @@ func (c *Cache) failMergedEntryLocked(ctx context.Context, res *sharedResult, qu
 		res.payloadMu.Unlock()
 		c.setResultPayloadBytesLocked(res, 0)
 		c.poolSettleLocked(res)
+		c.holderChangedLocked(res, before)
 		return queue
 	}
 	c.unindexRecipesLocked(res)

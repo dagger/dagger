@@ -190,9 +190,9 @@ func (transferTestCodec) MapSnapshotParts(v PersistedPayloadVisit) ([]CapturedCo
 func init() {
 	RegisterPersistedObjectFamily(PersistedObjectFamily{Name: "dagql_test.Transfer", Typed: (*transferTestValue)(nil), Visitor: transferTestCodec{}, Transfer: transferTestCodec{}})
 }
-func transferTestCache(t testing.TB) (context.Context, *Cache, *Server) {
+func transferTestCache(t testing.TB, opts ...CacheOption) (context.Context, *Cache, *Server) {
 	t.Helper()
-	ctx, c, srv := persistedListTestCache(t, filepath.Join(t.TempDir(), "cache.db"))
+	ctx, c, srv := persistedListTestCache(t, filepath.Join(t.TempDir(), "cache.db"), opts...)
 	srv.InstallObject(NewClass(srv, ClassOpts[*transferTestValue]{}))
 	t.Cleanup(func() { require.NoError(t, c.CloseDiscardingPersistence()) })
 	return ctx, c, srv

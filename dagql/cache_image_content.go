@@ -296,7 +296,7 @@ func (c *Cache) ImageEntryByContent(contentDigest digest.Digest, typeName string
 	read := c.readGraphAs(workOther)
 	defer read.Unlock()
 	candidates := newSharedResultSet()
-	c.appendDigestResultsLocked(candidates, contentDigest, time.Now().Unix(), nil)
+	c.appendDigestResultsLocked(candidates, contentDigest, c.clockNow().Unix(), nil)
 	for res := range candidates.Items() {
 		if _, image := res.imageHoldingLocked(); image == nil {
 			continue

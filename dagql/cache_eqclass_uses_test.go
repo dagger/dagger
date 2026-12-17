@@ -379,9 +379,9 @@ func testCompactEqClassesLocked(c *Cache) {
 				delete(c.changes.left, id)
 			}
 		}
-		for id := range c.changes.leftNamed {
+		for id := range c.changes.named {
 			if !live[id] {
-				delete(c.changes.leftNamed, id)
+				delete(c.changes.named, id)
 			}
 		}
 	}

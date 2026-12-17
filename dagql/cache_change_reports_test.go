@@ -229,9 +229,18 @@ func handedForTest(c *Cache) uint64 {
 	return c.handedLocked()
 }
 
+// partKeptStale reports whether a reader that kept the answer b, read before
+// a write, is wrong after it, when it reads a: the state differs, or the
+// moment the state can next change by time alone is sooner, so that the
+// reader would not ask again in time. A later moment is no change: the reader
+// asks at the earlier one, and finds it. The donor is not kept.
+func partKeptStale(b, a PartAvailability) bool {
+	return b.State != a.State || endsSooner(a.ValidUntilUnix, b.ValidUntilUnix)
+}
+
 // changeTestEntryEqual compares two readings of an entry, its part answers
-// over the addresses known before the write: a part address the write added
-// has no answer before it.
+// over the addresses known before the write, as a reader keeps them
+// (partKeptStale): a part address the write added has no answer before it.
 func changeTestEntryEqual(b, a changeTestEntry, addresses map[string]PersistedPartAddress) bool {
 	bp, ap := b.Parts, a.Parts
 	b.Parts, a.Parts = nil, nil
@@ -244,7 +253,7 @@ func changeTestEntryEqual(b, a changeTestEntry, addresses map[string]PersistedPa
 			// too.
 			continue
 		}
-		if !reflect.DeepEqual(bp[key], ap[key]) {
+		if partKeptStale(bp[key], ap[key]) {
 			return false
 		}
 	}
@@ -263,8 +272,11 @@ func changeTestUnion[K comparable, V any](a, b map[K]V) []K {
 }
 
 // checkTime checks that no part answer changes before the moment it says it
-// holds until, by time alone: at that moment less a second, each answer is
-// the same, and an answer with no bound is the same a year on.
+// holds until, by time alone: at that moment less a second, each answer has
+// the same state and the same end, and an answer with no bound has them a year
+// on. The donor is not among what a reader keeps: it is the lowest-numbered
+// holder as of the read, which changes when any holder expires, the state
+// standing.
 func (w *changeWatch) checkTime(name string) {
 	w.t.Helper()
 	addresses := changeTestAddresses(w.cache)
@@ -280,7 +292,8 @@ func (w *changeWatch) checkTime(name string) {
 			}
 			later, err := w.cache.AvailablePart(number, addresses[key], at)
 			require.NoError(w.t, err)
-			require.Equal(w.t, av, later, "%s: entry %d part %s at %d, before its answer's time", name, number, key, at)
+			require.Equal(w.t, av.State, later.State, "%s: entry %d part %s at %d, before its answer's time", name, number, key, at)
+			require.Equal(w.t, av.ValidUntilUnix, later.ValidUntilUnix, "%s: entry %d part %s at %d, before its answer's time", name, number, key, at)
 		}
 	}
 }

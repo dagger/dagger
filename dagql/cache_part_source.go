@@ -187,7 +187,7 @@ func (c *Cache) collectPartCandidatesLocked(receiver *sharedResult, l partLookup
 }
 
 func (c *Cache) collectPartCandidatesWithAdmissionLocked(receiver *sharedResult, l partLookup, allowed func(*sharedResult) bool) []partCandidate {
-	now := time.Now().Unix()
+	now := c.clockNow().Unix()
 	seen := map[sharedResultID]bool{}
 	out := []partCandidate{}
 	add := func(row *sharedResult, route CacheHitRoute) {

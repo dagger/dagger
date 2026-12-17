@@ -26,6 +26,38 @@ func WithBlobStore() CacheOption {
 	}
 }
 
+// WithClock sets the clock the cache judges expiry by. Whether an entry, a
+// holding, a kept call or a record has expired, and the moment a new expiry
+// counts from, are all read from it, wherever the cache decides them: in a
+// write (the admission of a stored part, a merge's planning, a change's
+// naming), a lookup, a capture and a prune. A reader passes its own moment to
+// the cache's answers (AvailablePart), so that a write and the reads after it
+// judge expiry alike only if the cache's clock is theirs: it is wall time
+// unless set, which is what a reader's is in production, and the service sets
+// it to its own, which its tests move.
+//
+// Wall time stays for what is not the cache's own expiry: when an entry was
+// created and last used, durations, deadlines and telemetry timestamps, and
+// whether a blob's signed address still works, which only the object store's
+// clock can say.
+//
+// The cache calls now with or without its locks held, so now takes none the
+// cache could hold.
+func WithClock(now func() time.Time) CacheOption {
+	return func(c *Cache) {
+		c.clock = now
+	}
+}
+
+// clockNow is the moment the cache judges expiry at (WithClock). A decision
+// reads it where it makes the decision, under whichever lock that holds.
+func (c *Cache) clockNow() time.Time {
+	if c.clock != nil {
+		return c.clock()
+	}
+	return time.Now()
+}
+
 // SetStoredPart records that part's layer chain is in the cache's blob store,
 // for the entry with the number. The part was uploaded from a copy of the
 // entry's recipe that expires at copyExpiresAtUnix (0: never). It is admitted
@@ -109,11 +141,7 @@ func (c *Cache) SetStoredParts(ctx context.Context, parts []StoredPartWrite) (_ 
 	defer c.takeChangesLocked(&change)
 	// Admission is against the value the entry holds now, so the clock is
 	// read once the graph lock is held, not while waiting for it.
-	clock := c.storedPartClock
-	if clock == nil {
-		clock = time.Now
-	}
-	now := clock().Unix()
+	now := c.clockNow().Unix()
 	for i, w := range parts {
 		if ready[i] == nil {
 			continue
@@ -141,8 +169,10 @@ func (c *Cache) setStoredPartLocked(ctx context.Context, number uint64, key stri
 	if !ok {
 		return false, nil
 	}
+	before := c.holderBeforeLocked(res)
 	c.changeStoredPartsLocked(res, func() { res.storedParts = res.storedParts.with(key, stored) })
 	c.markEntryClassLocked(res.id, StampPartStored)
+	c.holderChangedLocked(res, before)
 	// The Cloud serves no sessions, so there are no requirements to carry.
 	c.applyPartDependenciesLocked(ctx, res, named, nil)
 	return true, nil
@@ -298,6 +328,7 @@ func (c *Cache) dropStoredParts(drop func(storedPart) bool) (dropped []StoredPar
 		if !slices.ContainsFunc(res.storedParts, func(part keyedStoredPart) bool { return drop(part.storedPart) }) {
 			continue
 		}
+		before := c.holderBeforeLocked(res)
 		c.changeStoredPartsLocked(res, func() {
 			var kept storedPartList
 			for _, part := range res.storedParts {
@@ -310,6 +341,7 @@ func (c *Cache) dropStoredParts(drop func(storedPart) bool) (dropped []StoredPar
 			}
 			res.storedParts = slices.Clip(kept)
 		})
+		c.holderChangedLocked(res, before)
 	}
 	slices.SortFunc(dropped, func(a, b StoredPart) int {
 		return cmp.Or(cmp.Compare(a.Number, b.Number), comparePartAddresses(a.Address, b.Address))

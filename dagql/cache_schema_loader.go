@@ -3,7 +3,6 @@ package dagql
 import (
 	"context"
 	"fmt"
-	"time"
 )
 
 // SchemaModuleCandidate keeps the installed operational Module separate from
@@ -70,7 +69,7 @@ func (c *Cache) schemaModuleLookup(ctx context.Context, sessionID string, record
 		}
 	}
 	if selected == nil {
-		now := time.Now().Unix()
+		now := c.clockNow().Unix()
 		if (recorded.expiresAtUnix == 0 || recorded.expiresAtUnix > now) && c.sessionSatisfiesResourceRequirementsLocked(sessionID, recorded) {
 			selected = recorded
 		} else {

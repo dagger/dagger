@@ -2299,7 +2299,7 @@ func (c *Cache) upsertPersistedEdgeLocked(ctx context.Context, res *sharedResult
 	if unpruneable {
 		edge.unpruneable = true
 		edge.expiresAtUnix = 0
-		res.expiresAtUnix = 0
+		c.setExpiryLocked(res, 0)
 		c.markEntryClassLocked(res.id, StampUnpruneable)
 	} else if !edge.unpruneable {
 		edge.expiresAtUnix = mergeSharedResultExpiryUnix(edge.expiresAtUnix, expiresAtUnix)
@@ -3142,9 +3142,10 @@ type Cache struct {
 	// testStoredSizesAloneMarks runs as StoredSizesAlone marks the roots
 	// that reach an entry and what it reaches.
 	testStoredSizesAloneMarks func()
-	// storedPartClock, nil but in tests, is the clock SetStoredParts
-	// admits parts at (time.Now when nil). It is read under egraphMu.
-	storedPartClock func() time.Time
+	// clock, nil unless WithClock sets it, is the clock the cache judges
+	// expiry by (time.Now when nil), wherever it decides one. Set once, as
+	// the cache is made.
+	clock func() time.Time
 	// testCallTermsBuilt runs each time an entry's kept calls are grouped
 	// by term (keptCallTermsLocked).
 	testCallTermsBuilt func()
@@ -7342,9 +7343,12 @@ func (c *Cache) putResultLocked(res *sharedResult) {
 	}
 	c.resultPayloadBytes.Add(res.payloadBytes.Load())
 	c.chargeFrameLocked(res.loadResultCall())
+	// What the entry held is what the result it replaces held.
+	before := c.holderBeforeLocked(old)
 	c.resultsByID[res.id] = res
 	c.chargeJoinedLocked(res, old)
 	c.markEntryClassLocked(res.id, StampValue)
+	c.holderChangedLocked(res, before)
 }
 
 // deleteResultLocked unregisters res. Requires egraphMu for writing.
@@ -8425,8 +8429,10 @@ func (c *Cache) lookupCacheForDigests(
 	}
 
 	c.lookupLockGraph(ctx)
+	// The hit's use is stamped in wall time; its expiry is judged and counted
+	// by the cache's clock.
 	now := time.Now()
-	nowUnix := now.Unix()
+	nowUnix := c.clockNow().Unix()
 	match := c.lookupMatchForDigestsLocked(recipeDigest, extraDigests, nowUnix)
 	c.traceLookupAttempt(ctx, recipeDigest.String(), "", nil, false)
 	hitRes := c.selectLookupCandidateForSessionLocked(sessionID, match.candidates)
@@ -8437,10 +8443,10 @@ func (c *Cache) lookupCacheForDigests(
 	}
 
 	c.markEntryClassLocked(hitRes.id, StampLookupHit)
-	hitRes.expiresAtUnix = mergeSharedResultExpiryUnix(
+	c.setExpiryLocked(hitRes, mergeSharedResultExpiryUnix(
 		hitRes.expiresAtUnix,
 		candidateSharedResultExpiryUnix(nowUnix, 0),
-	)
+	))
 	touchSharedResultLastUsed(hitRes, now.UnixNano())
 	retRes := Result[Typed]{
 		shared:   hitRes,
@@ -8788,8 +8794,11 @@ func (c *Cache) rollbackPartialPublicationLocked(ctx context.Context, res *share
 //nolint:gocyclo // intrinsically long state machine; refactoring would hurt clarity
 func (c *Cache) initCompletedResult(ctx context.Context, resolver TypeResolver, oc *ongoingCall, req *CallRequest, sessionID string) error {
 	resWasCacheBacked := false
+	// now stamps the entry's creation and use, which are wall time. nowUnix
+	// is the moment expiry is judged at and counted from: the cache's clock.
 	now := time.Now()
-	oc.persistedEdgeExpiresAtUnix = oc.candidateExpiryUnix(now.Unix())
+	nowUnix := c.clockNow().Unix()
+	oc.persistedEdgeExpiresAtUnix = oc.candidateExpiryUnix(nowUnix)
 	var (
 		resultTermSelf   digest.Digest
 		resultTermInputs []digest.Digest
@@ -8814,7 +8823,7 @@ func (c *Cache) initCompletedResult(ctx context.Context, resolver TypeResolver, 
 	if oc.val != nil {
 		if existingRes := oc.val.cacheSharedResult(); existingRes != nil && existingRes.id != 0 {
 			c.lockGraphFor(ctx, workPublication)
-			oc.res = c.canonicalEquivalentSharedResultLocked(sessionID, existingRes, time.Now().Unix(), true)
+			oc.res = c.canonicalEquivalentSharedResultLocked(sessionID, existingRes, c.clockNow().Unix(), true)
 			// Take the publication handoff hold inside the same critical
 			// section as the canonical pick: the adopted result may be owned
 			// only by another session, and a concurrent session release must
@@ -9107,15 +9116,15 @@ func (c *Cache) initCompletedResult(ctx context.Context, resolver TypeResolver, 
 		// entry can expire while this publication waits for the lock or for
 		// an attachment, and the new value's expiries count from the
 		// decision.
-		now = time.Now()
-		oc.persistedEdgeExpiresAtUnix = oc.candidateExpiryUnix(now.Unix())
+		nowUnix = c.clockNow().Unix()
+		oc.persistedEdgeExpiresAtUnix = oc.candidateExpiryUnix(nowUnix)
 		cur := c.currentEntryForRecipeLocked(recipeDigest)
 		if req.ListItem {
 			// A list item read adopts only the item its list recorded for
 			// the position (cache_list_items.go). Another entry of the
 			// item's recipe stays as it is, and the new item registers
 			// beside it.
-			item := c.listItemLocked(req, now.Unix())
+			item := c.listItemLocked(req, nowUnix)
 			if item == nil {
 				unindexed = cur != nil
 				break
@@ -9125,7 +9134,7 @@ func (c *Cache) initCompletedResult(ctx context.Context, resolver TypeResolver, 
 		if cur == nil {
 			break
 		}
-		if !cur.noValueLocked() && !c.resultExpiredAtLocked(cur, now.Unix()) && servableLocked(cur) {
+		if !cur.noValueLocked() && !c.resultExpiredAtLocked(cur, nowUnix) && servableLocked(cur) {
 			// A value bound to its session is that session's own outcome,
 			// which another session's live entry doesn't stand for: it
 			// registers beside the entry, not indexed, and its session hits
@@ -9183,7 +9192,7 @@ func (c *Cache) initCompletedResult(ctx context.Context, resolver TypeResolver, 
 				// The record expires at this decision, so it is an expired
 				// entry in every respect: replaced in place when nothing uses
 				// it, otherwise retired, serving its users only and no lookup.
-				cur.expiresAtUnix = now.Unix()
+				c.setExpiryLocked(cur, nowUnix)
 				oc.keptOverRemote = true
 				oc.keptOverRemoteMergedAt = cur.merged.mergedAt()
 			} else {
@@ -9238,10 +9247,10 @@ func (c *Cache) initCompletedResult(ctx context.Context, resolver TypeResolver, 
 	// - if any writer provides TTL, we keep the earliest non-zero expiry.
 	// - 0 only remains when all writers are 0.
 	c.markEntryClassLocked(oc.res.id, StampCallReturned)
-	oc.res.expiresAtUnix = mergeSharedResultExpiryUnix(
+	c.setExpiryLocked(oc.res, mergeSharedResultExpiryUnix(
 		oc.res.expiresAtUnix,
-		oc.candidateExpiryUnix(now.Unix()),
-	)
+		oc.candidateExpiryUnix(nowUnix),
+	))
 	resultCall := oc.res.loadResultCall()
 	indexErr := c.indexWaitResultInEgraphLocked(
 		ctx,
@@ -9305,7 +9314,7 @@ func (c *Cache) initCompletedResult(ctx context.Context, resolver TypeResolver, 
 	}
 	// A session that does not cover the recorded item's requirements keeps
 	// its new item beside it, unrecorded.
-	if req.ListItem && !resWasCacheBacked && c.listItemLocked(req, now.Unix()) == nil {
+	if req.ListItem && !resWasCacheBacked && c.listItemLocked(req, nowUnix) == nil {
 		c.recordListItemLocked(req, oc.res)
 	}
 	for _, dep := range resultCallDeps {
