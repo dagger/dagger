@@ -690,6 +690,13 @@ func (r ObjectResult[T]) preselect(ctx context.Context, srv *Server, sel Selecto
 			planFailed(callerCtx, r.class.TypeName()+"."+sel.Field)
 		}
 	}()
+	if sel.Nth != 0 {
+		// An item of a list is a result of its own only through
+		// Result.NthValue, which names the item by its list's row. A call
+		// built here would name the list's receiver instead, so items of
+		// different lists would share one call.
+		return r, nil, fmt.Errorf("Select: %s.%s: selecting item %d of a list is not supported, use Server.Select", r.class.TypeName(), sel.Field, sel.Nth)
+	}
 	view := sel.View
 	field, ok := r.class.Field(sel.Field, view)
 	if !ok {
@@ -706,9 +713,6 @@ func (r ObjectResult[T]) preselect(ctx context.Context, srv *Server, sel Selecto
 	}
 
 	astType := field.Spec.Type.Type()
-	if sel.Nth != 0 {
-		astType = astType.Elem
-	}
 	r.sortCallArgsToSchema(field.Spec, view, frameArgs)
 
 	implicitInputs, err := field.Spec.resolveImplicitInputCallArgs(ctx, inputArgs)
@@ -739,7 +743,6 @@ func (r ObjectResult[T]) preselect(ctx context.Context, srv *Server, sel Selecto
 			Field:             sel.Field,
 			FollowsFromInputs: field.Spec.FollowsFromInputs,
 			View:              view,
-			Nth:               int64(sel.Nth),
 			Receiver:          receiverRef,
 			Module:            module,
 			Args:              frameArgs,
@@ -910,18 +913,6 @@ func (r ObjectResult[T]) call(
 		if !ok {
 			return nil, nil
 		}
-		nth := int(req.Nth)
-		if nth != 0 {
-			val, err = val.NthValue(ctx, nth)
-			if err != nil {
-				return nil, fmt.Errorf("cannot get %dth value from %T: %w", nth, val, err)
-			}
-			val, ok = val.DerefValue()
-			if !ok {
-				return nil, nil
-			}
-		}
-
 		return val, nil
 	})
 	if err != nil {

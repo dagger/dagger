@@ -900,6 +900,26 @@ func TestModuleListItemReferenceNamesItsOwnRow(t *testing.T) {
 	}
 }
 
+// ObjectResult.Select doesn't build the call of an item of a list. A call of
+// that form names the list's receiver and not the list, so the items of
+// different lists would share one call; items are read through
+// Result.NthValue, which Server.Select does.
+func TestObjectResultSelectRefusesNth(t *testing.T) {
+	t.Parallel()
+	e := newListItemTestEnv(t)
+	e.field("strs", DynamicResultArrayOutput{Elem: String("")}, 0, func(ctx context.Context) (AnyResult, error) {
+		return moduleStyleList(ctx, String(""), anyStrings("a", "b"))
+	})
+	ctx := e.session("session-1")
+	parent := e.attach(ctx, "session-1")
+	_, err := parent.Select(ctx, e.srv, Selector{Field: "strs", Nth: 2})
+	assert.ErrorContains(t, err, "Server.Select")
+	var item String
+	assert.NilError(t, e.srv.Select(ctx, parent, &item, Selector{Field: "strs", Nth: 2}))
+	assert.Equal(t, "b", item.String())
+	e.requireNoRows("session-1")
+}
+
 // newLoadableEnv is a cache whose server can execute an ID from the root: the
 // root has the parent field that every list field below is installed on. Two of
 // them stand for two engines of one deployment.
