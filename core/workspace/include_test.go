@@ -139,6 +139,23 @@ source = "github.com/acme/base@v1"
 	require.Equal(t, "bbb", merged.Modules["go"].Pin)
 }
 
+func TestLegacyEntrypointOverridesIncludedMain(t *testing.T) {
+	t.Parallel()
+
+	included := `[modules.go]
+source = "github.com/acme/go-toolchain@v1"
+main = true
+`
+	legacy := `[modules.go]
+entrypoint = false # Deprecated spelling of main, for compatibility testing only.
+
+[[include]]
+source = "github.com/acme/base@v1"
+`
+	merged := mustMergeIncluded(t, included, legacy)
+	require.False(t, merged.Modules["go"].Main)
+}
+
 func TestMergeIncludedConfigExplicitZeroOverrides(t *testing.T) {
 	t.Parallel()
 
@@ -159,7 +176,7 @@ defaults_from_dotenv = false
 check-generated = false
 
 [modules.go]
-entrypoint = false
+main = false
 up.skip = []
 generate.skip = []
 

@@ -2639,7 +2639,7 @@ applies a named overlay; dagger.toml is the source of truth.
 * [dagger workspace git](#dagger-workspace-git)	 - Inspect Git metadata for the selected workspace
 * [dagger workspace grep](#dagger-workspace-grep)	 - Search file contents in the selected workspace
 * [dagger workspace ls](#dagger-workspace-ls)	 - List directories or files in the selected workspace
-* [dagger workspace main](#dagger-workspace-main)	 - Get or set the workspace main
+* [dagger workspace main](#dagger-workspace-main)	 - Get or set the workspace main module
 * [dagger workspace migrate](#dagger-workspace-migrate)	 - Migrate the workspace and its installed local modules
 * [dagger workspace remote](#dagger-workspace-remote)	 - Print the selectable remote address for the current workspace
 * [dagger workspace remotes](#dagger-workspace-remotes)	 - List selectable remote workspace addresses
@@ -3274,16 +3274,16 @@ dagger workspace ls [PATH...] [flags]
 
 ## dagger workspace main
 
-Get or set the workspace main
+Get or set the workspace main module
 
 ### Synopsis
 
-Print the installed name of the current workspace main.
-Print nothing if no workspace main is set.
+Print the installed name of the workspace main module.
+Print nothing if the workspace has no main module.
 
-With NAME, select that installed module and clear the previous workspace main.
+With NAME, set main = true for that module in dagger.toml and clear the previous selection.
 Use --unset to clear the selection. NAME must be an exact installed name.
-Changes are written to the selected dagger.toml.
+Call functions of the main module without the module name.
 
 ```
 dagger workspace main [NAME] [flags]
@@ -3292,7 +3292,7 @@ dagger workspace main [NAME] [flags]
 ### Options
 
 ```
-      --unset   Clear the workspace main
+      --unset   Clear the workspace main module selection
 ```
 
 ### Options inherited from parent commands

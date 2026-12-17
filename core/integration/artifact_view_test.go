@@ -15,7 +15,7 @@ import (
 func artifactViewWorkspace(t *testctx.T, c *dagger.Client, source string) *core.Container {
 	t.Helper()
 	return nativeWorkspaceBase(t, c).
-		WithNewFile("dagger.toml", "[modules.view]\nsource = \"./view\"\nentrypoint = true\n").
+		WithNewFile("dagger.toml", "[modules.view]\nsource = \"./view\"\nmain = true\n").
 		WithNewFile("view/dagger-module.toml", "name = \"view\"\nengineVersion = \"v1.0.0\"\n[runtime]\nsource = \"dang\"\n").
 		WithNewFile("view/main.dang", source)
 }

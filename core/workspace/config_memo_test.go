@@ -227,7 +227,7 @@ name = "checkout"
 
 [modules.go]
 source = "go"
-entrypoint = true
+entrypoint = true # Test the deprecation warning. New configs use main.
 `)
 	fresh, err := parseConfigAt(data, ".")
 	require.NoError(t, err)

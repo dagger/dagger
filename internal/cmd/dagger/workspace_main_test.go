@@ -8,6 +8,7 @@ import (
 
 func TestWorkspaceMainArguments(t *testing.T) {
 	require.True(t, workspaceMainCmd.HasAlias("entrypoint"))
+	require.NotContains(t, helpAliases(workspaceMainCmd), "entrypoint")
 	previousUnset := workspaceMainUnset
 	t.Cleanup(func() { workspaceMainUnset = previousUnset })
 	for _, tc := range []struct {

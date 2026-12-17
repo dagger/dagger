@@ -53,14 +53,11 @@ packageManager = "yarn"
 | `source` | string | Module address — a workspace-relative path, or a Git ref such as `github.com/org/mod@version`. |
 | `pin` | string | Resolved version for `source`. |
 | `settings` | table | Module settings. Keys are defined by the module; set them with `dagger module settings`. For a `Secret` setting, use a [provider URI](../../config/secrets.mdx#configure-a-module-in-daggertoml) instead of a credential. |
-| `main` | bool | Marks this module as the workspace main. |
+| `main` | bool | Selects the workspace main module. |
 | `legacy-default-path` | bool | Compatibility flag recorded by workspace migration. |
 | `check` | table | `skip = [...]` — check functions to exclude from `dagger check`. |
 | `generate` | table | `skip = [...]` — generators to exclude from `dagger generate`. |
 | `up` | table | `skip = [...]` — services to exclude from `dagger start`. |
-
-The deprecated `entrypoint` key remains accepted as an alias for `main`.
-Dagger rewrites it to `main` the next time it edits the configuration.
 
 Settings can point at another module's output instead of a literal value — see [Module wiring](../../config/module-wiring.mdx).
 
@@ -72,6 +69,29 @@ region = "env://AWS_REGION"
 ```
 
 Dagger reads `AWS_REGION` from the caller's environment on each call. If the variable is unset, the setting doesn't apply: the module's default is used, and a required argument with no default is reported as missing. The value is a plain argument: it shows in traces and is stored in the cache, so pass credentials as a `Secret` argument instead — see [Secrets](../../config/secrets.mdx).
+
+### Main module
+
+Set `main = true` under `[modules.<name>]` to select the workspace main module.
+A workspace can have one main module or none.
+
+```toml
+[modules.project-dev]
+source = ".dagger/modules/project-dev"
+main = true
+```
+
+Call its functions without the module name. For example, if `project-dev` defines
+`build`, run `dagger api call build`.
+
+Run `dagger workspace main` to see the current selection.
+Run `dagger workspace main project-dev` to select the installed module.
+Use `dagger workspace main --unset` to clear the selection.
+
+**Migration from older versions.** Replace the deprecated `entrypoint` key in
+`dagger.toml` with `main`. Dagger still reads the old key and rewrites it on edit.
+Keep the [`[entrypoint]` table in `dagger-module.toml`](./dagger-module-toml.mdx).
+It tells Dagger how to run the module.
 
 ## `[sdks.<name>]`
 

@@ -14,13 +14,16 @@ var workspaceMainUnset bool
 var workspaceMainCmd = &cobra.Command{
 	Use:     "main [NAME]",
 	Aliases: []string{"entrypoint"},
-	Short:   "Get or set the workspace main",
-	Long: `Print the installed name of the current workspace main.
-Print nothing if no workspace main is set.
+	Annotations: map[string]string{
+		hiddenAliasesAnnotation: "entrypoint",
+	},
+	Short: "Get or set the workspace main module",
+	Long: `Print the installed name of the workspace main module.
+Print nothing if the workspace has no main module.
 
-With NAME, select that installed module and clear the previous workspace main.
+With NAME, set main = true for that module in dagger.toml and clear the previous selection.
 Use --unset to clear the selection. NAME must be an exact installed name.
-Changes are written to the selected dagger.toml.`,
+Call functions of the main module without the module name.`,
 	Args: func(cmd *cobra.Command, args []string) error {
 		if err := cobra.MaximumNArgs(1)(cmd, args); err != nil {
 			return err
@@ -61,7 +64,7 @@ Changes are written to the selected dagger.toml.`,
 }
 
 func init() {
-	workspaceMainCmd.Flags().BoolVar(&workspaceMainUnset, "unset", false, "Clear the workspace main")
+	workspaceMainCmd.Flags().BoolVar(&workspaceMainUnset, "unset", false, "Clear the workspace main module selection")
 	workspaceCmd.AddCommand(workspaceMainCmd)
 }
 
