@@ -72,6 +72,9 @@ type serveWorld struct {
 	// workspaces is how many times the handle that is keyed to its session
 	// was made.
 	workspaces atomic.Int32
+	// asks is how many times the call that declines reuse of its result, made
+	// by the field asksPlain, ran.
+	asks atomic.Int32
 
 	// locks is the workspace lock each commit holds, and pinsAt what that lock
 	// pins for the names a function looks up.
@@ -306,6 +309,37 @@ func newServeWorld(t *testing.T) *serveWorld { //nolint:gocyclo // a fixture tha
 		return nil
 	}
 
+	// declinesReuse is a function that declines reuse of what it returns, as one
+	// that asked its user a question does (core's declineOwnerSecretReuse): its
+	// result is no one else's, and it is not expired.
+	declinesReuse := func(ctx context.Context, self ObjectResult[*cacheTestObject], _ tagged) (Int, error) {
+		DeclineReuse(ctx)
+		run := int(w.fns.Add(1))
+		a, err := w.readInt(ctx, self, "a")
+		if err != nil {
+			return 0, err
+		}
+		return NewInt(run*1000 + a), nil
+	}
+
+	// overAsks is the function of a module that reads the file a of its commit
+	// and makes the call of the root field asked, which no commit reaches, and
+	// returns what the two gave.
+	overAsks := func(name, asked string) Field[*cacheTestObject] {
+		return NodeFuncWithDynamicInputs(name, func(ctx context.Context, self ObjectResult[*cacheTestObject], args tagged) (Int, error) {
+			run := int(w.parents.Add(1))
+			a, err := w.readInt(ctx, self, "a")
+			if err != nil {
+				return 0, err
+			}
+			res, err := w.srv.Root().Select(ctx, w.srv, Selector{Field: asked, Args: []NamedInput{{Name: "tag", Value: NewString(args.Tag)}}})
+			if err != nil {
+				return 0, err
+			}
+			return NewInt(run*1000000 + a*1000 + int(res.Unwrap().(Int))), nil
+		}, reportsEvidence)
+	}
+
 	// dirsTogether is a function that finds the commit it runs at by the handle
 	// keyed to its session in two goroutines at once, and reads the file a as a
 	// directory through each: two directories of one class, each the result of a
@@ -462,10 +496,29 @@ func newServeWorld(t *testing.T) *serveWorld { //nolint:gocyclo // a fixture tha
 		}))
 	}
 
+	// asksPlain is a call that declines reuse of its result, as one that asked
+	// its user a question does, and takes nothing of the commit, which no
+	// function reads it through. Every call of it is answered differently.
+	asksPlain := NodeFunc("asksPlain", func(ctx context.Context, _ ObjectResult[cacheTestQuery], _ tagged) (Int, error) {
+		DeclineReuse(ctx)
+		return NewInt(int(w.asks.Add(1))), nil
+	})
+	// viaSession is a resolver keyed to its session that makes that call and
+	// doesn't decline reuse of its own result.
+	viaSession := NodeFunc("viaSession", func(ctx context.Context, _ ObjectResult[cacheTestQuery], args tagged) (Int, error) {
+		asked, err := w.srv.Root().Select(ctx, w.srv, Selector{Field: "asksPlain", Args: []NamedInput{{Name: "tag", Value: NewString(args.Tag)}}})
+		if err != nil {
+			return 0, err
+		}
+		return asked.Unwrap().(Int), nil
+	}).WithInput(PerSessionInput)
+
 	Fields[cacheTestQuery]{
 		current,
 		workspace,
 		pin,
+		asksPlain,
+		viaSession,
 		NodeFunc("commit", func(ctx context.Context, _ ObjectResult[cacheTestQuery], args struct{ N Int }) (Result[*cacheTestObject], error) {
 			return commitOf(ctx, int(args.N))
 		}),
@@ -900,6 +953,35 @@ func newServeWorld(t *testing.T) *serveWorld { //nolint:gocyclo // a fixture tha
 			}
 			return res.(ObjectResult[*cacheTestObject]), nil
 		}, reportsEvidence)),
+		// a function that declines reuse of what it returns
+		module("declinesReuse", NodeFuncWithDynamicInputs("declinesReuse", declinesReuse, reportsEvidence)),
+		// the same, for a function that is called by another, whose call reports
+		// nothing: the evidence is the call's of the function above
+		module("declinesReuseChild", NodeFunc("declinesReuseChild", declinesReuse)),
+		// the same, for a call that returns the entry of another call
+		module("declinesReuseForeign", NodeFuncWithDynamicInputs("declinesReuseForeign", func(ctx context.Context, self ObjectResult[*cacheTestObject], _ tagged) (ObjectResult[*cacheTestObject], error) {
+			DeclineReuse(ctx)
+			w.fns.Add(1)
+			res, err := self.Select(ctx, w.srv, Selector{Field: "dir", Args: []NamedInput{{Name: "path", Value: NewString("a")}}})
+			if err != nil {
+				return ObjectResult[*cacheTestObject]{}, err
+			}
+			return res.(ObjectResult[*cacheTestObject]), nil
+		}, reportsEvidence)),
+		// a function that calls one that declines reuse of what it returns
+		module("overDeclinedReuse", NodeFuncWithDynamicInputs("overDeclinedReuse", func(ctx context.Context, self ObjectResult[*cacheTestObject], args tagged) (Int, error) {
+			run := int(w.parents.Add(1))
+			child, err := self.Select(ctx, w.srv, Selector{Field: "declinesReuseChild", Args: []NamedInput{{Name: "tag", Value: NewString(args.Tag)}}})
+			if err != nil {
+				return 0, err
+			}
+			return NewInt(run*1000000 + int(child.Unwrap().(Int))), nil
+		}, reportsEvidence)),
+		// a function that reads a file of the commit, and calls what declines reuse
+		// of its result without taking anything of the commit, or by a resolver
+		// that does, and returns what it was answered
+		module("overAsksPlain", overAsks("overAsksPlain", "asksPlain")),
+		module("overViaSession", overAsks("overViaSession", "viaSession")),
 		// a function that declines to persist what it returns, which is the entry
 		// of another call, and expires nothing: a function that read a secret
 		// through its owner's host and returned a build that the cache holds
@@ -2308,14 +2390,13 @@ func TestACallAnsweredByARecordKeepsWhatItsTargetWasBoundTo(t *testing.T) {
 	require.False(t, keptCopy.cacheSharedResult().persistDeclined, "and one that was persisted is")
 }
 
-// A call whose result is never reused is not answered by its record at another
-// commit, whether it returns a value of its own or the entry of another call.
-// Core expires such a result as it is made, as it does for a call that asked
-// its user a question, or read a secret through its owner's host and returned
-// what it built itself, and a record's target is found by the lookup that
-// passes an expired entry by, as an ordinary call's is. The record needs no
-// rule of its own.
-func TestACallWhoseResultIsNeverReusedIsNotAnsweredByARecordAtAnotherCommit(t *testing.T) {
+// A call whose result expires as it is made is not answered by its record at
+// another commit, whether it returns a value of its own or the entry of another
+// call: a record's target is found by the lookup that passes an expired entry
+// by, as an ordinary call's is, so the record needs no rule of its own for it.
+// A call that declines reuse of its result expires nothing, and has a rule of
+// its own (TestACallThatDeclinedReuseIsNotAnsweredByARecordAtAnotherCommit).
+func TestACallWhoseResultExpiresAsItIsMadeIsNotAnsweredByARecordAtAnotherCommit(t *testing.T) {
 	t.Parallel()
 	for _, field := range []string{"prompted", "promptedForeign"} {
 		t.Run(field, func(t *testing.T) {
@@ -2343,6 +2424,91 @@ func TestACallWhoseResultIsNeverReusedIsNotAnsweredByARecordAtAnotherCommit(t *t
 			require.NoError(t, err)
 			require.False(t, third.HitCache())
 			require.EqualValues(t, 3, w.fns.Load())
+		})
+	}
+}
+
+// A call that declines reuse of its result, as one that asked its user a
+// question does, leaves no record of what its function read, whether it returns
+// a value of its own or the entry of another call: its result is live, and a
+// record that named it as its target would answer a call at another commit with
+// what the user answered the first.
+func TestACallThatDeclinedReuseIsNotAnsweredByARecordAtAnotherCommit(t *testing.T) {
+	t.Parallel()
+	for _, field := range []string{"declinesReuse", "declinesReuseForeign"} {
+		t.Run(field, func(t *testing.T) {
+			t.Parallel()
+			w := newServeWorld(t)
+			w.set(1, map[string]int{"a": 5})
+			w.set(2, map[string]int{"a": 5})
+
+			w.evidence = NewCacheDecision()
+			_, err := w.call(1, field, "t")
+			require.NoError(t, err)
+			require.EqualValues(t, 1, w.fns.Load())
+			unrecorded, unrecordedCall, reads := w.evidence.ReadUnrecorded, w.evidence.ReadUnrecordedCall, w.evidence.CallReads
+
+			// the function reads the same at the second commit: there is no record
+			// to check, and it runs again
+			second, err := w.call(2, field, "t")
+			require.NoError(t, err)
+			require.False(t, second.HitCache(), "the call was run, not answered")
+			require.EqualValues(t, 2, w.fns.Load())
+			require.Zero(t, w.evidence.ReadPlansChecked, "there was no record to check")
+
+			// and the same call at the first commit again is no hit either
+			third, err := w.call(1, field, "t")
+			require.NoError(t, err)
+			require.False(t, third.HitCache())
+			require.EqualValues(t, 3, w.fns.Load())
+
+			// the first call said why it left no record, and reported none
+			require.Equal(t, ReadUnrecordedReuseDeclined, unrecorded)
+			require.Empty(t, unrecordedCall, "its own result ended it")
+			require.Empty(t, reads)
+		})
+	}
+}
+
+// A function that made a call that declined reuse of its result keeps no
+// record, whatever the call is: a function of a module, a call that takes
+// nothing of the commit, or a call that a resolver keyed to its session made. A
+// record answers a call at another commit with the value the function
+// returned, which can come from a result that no call may be answered with:
+// the call at the second commit is run, and answered anew.
+func TestAFunctionThatMadeACallThatDeclinedReuseLeavesNoRecord(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name, field string
+		// unrecorded is why the function has no record, and call the call that
+		// ended it.
+		unrecorded, call string
+	}{
+		{"a function of a module", "overDeclinedReuse", ReadUnrecordedReuseDeclined, "declinesReuseChild"},
+		{"a call that takes nothing of the commit", "overAsksPlain", ReadUnrecordedReuseDeclined, "asksPlain"},
+		{"a call that a resolver keyed to its session made", "overViaSession", ReadUnrecordedUncheckableRead, "viaSession"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			w := newServeWorld(t)
+			w.set(1, map[string]int{"a": 5})
+			w.set(2, map[string]int{"a": 5})
+
+			w.evidence = NewCacheDecision()
+			first, _ := w.value(1, tc.field, "t")
+			require.EqualValues(t, 1, w.parents.Load())
+			unrecorded, unrecordedCall := w.evidence.ReadUnrecorded, w.evidence.ReadUnrecordedCall
+
+			// the function reads the same at the second commit, and there is no
+			// record to check
+			second, res := w.value(2, tc.field, "t")
+			require.False(t, res.HitCache(), "the call was run, not answered")
+			require.EqualValues(t, 2, w.parents.Load())
+			require.NotEqual(t, first, second, "and answered anew")
+			require.Zero(t, w.evidence.ReadPlansChecked, "there was no record to check")
+
+			require.Equal(t, tc.unrecorded, unrecorded, "the function has no record")
+			require.Contains(t, unrecordedCall, tc.call, "the call that ended it")
 		})
 	}
 }
