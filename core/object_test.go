@@ -383,6 +383,49 @@ func (s *inlineChildSDKInputScope) Apply(_ context.Context, _ *dagql.Server, val
 	return value, nil
 }
 
+// TestModuleObjectInlineNestedListPositions checks that a list field with
+// lists inside lists reaches the SDK with every item at its own position. The
+// first items of two inner lists must not be named alike: each item is read
+// through the field's list, by the item's position in each list that holds it.
+func TestModuleObjectInlineNestedListPositions(t *testing.T) {
+	t.Parallel()
+	f := newModuleOwnershipTest(t)
+	ctx := f.session("producer")
+	mod := f.module(ctx, "item", moduleOwnershipModuleOpts{})
+	f.install(ctx, f.dag, mod)
+	items := mod.Self().ObjectDefs[0]
+	for _, level := range []string{"row", "plane", "cube"} {
+		list := newTypeDefDetachedResult(t, f.dag, level+"List", &ListTypeDef{ElementTypeDef: items})
+		items = newTypeDefDetachedResult(t, f.dag, level, (&TypeDef{}).WithListOf(list))
+	}
+	def := NewObjectTypeDef("Batch", "", nil)
+	def.Fields = append(def.Fields, newTypeDefDetachedResult(t, f.dag, "field", NewFieldTypeDef("items", items, "", nil)))
+
+	// Each item after the first differs from it in just one list position.
+	want := []any{
+		[]any{
+			[]any{map[string]any{"message": "one"}, map[string]any{"message": "two"}},
+			[]any{map[string]any{"message": "three"}},
+		},
+		[]any{[]any{map[string]any{"message": "four"}}},
+	}
+	obj := &ModuleObject{Module: mod, TypeDef: def, Fields: map[string]any{"items": want}}
+	// The class has no field resolvers: the list field is read through the
+	// field's call, as it must be for a collection, whose fields are not in the
+	// schema.
+	f.dag.InstallObject(dagql.NewClass(f.dag, dagql.ClassOpts[*ModuleObject]{Typed: obj}))
+	parent, err := dagql.NewObjectResultForCall(obj, f.dag, moduleObjectTestSyntheticCall("batch", obj))
+	assert.NilError(t, err)
+	attached, err := f.cache.AttachResult(ctx, "producer", f.dag, parent)
+	assert.NilError(t, err)
+	assert.DeepEqual(t, attached.Unwrap().(*ModuleObject).Fields["items"], want)
+
+	typ := &ModuleObjectType{mod: mod, typeDef: def}
+	input, err := typ.ConvertToSDKInput(ctx, attached)
+	assert.NilError(t, err)
+	assert.DeepEqual(t, input, map[string]any{"items": want})
+}
+
 func TestModuleObjectSDKInputInlineChild(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
