@@ -1053,6 +1053,13 @@ func collectDecodedDependencyResults(decoded AnyResult, deps *[]AnyResult) {
 	if decoded == nil {
 		return
 	}
+	// A present optional is looked through to its value, at every depth of
+	// lists: a list that was decoded as an optional hides what its items hold
+	// behind the wrapper.
+	decoded, present := decoded.DerefValue()
+	if !present || decoded == nil {
+		return
+	}
 	if list, ok := UnwrapAs[DynamicResultArrayOutput](decoded); ok {
 		for _, item := range list.Values {
 			collectDecodedDependencyResults(item, deps)

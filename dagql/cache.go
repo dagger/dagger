@@ -9871,8 +9871,11 @@ func AttachmentResolverServer(ctx context.Context) *Server {
 }
 
 func (c *Cache) attachDependencyResults(ctx context.Context, sessionID string, resolver TypeResolver, parent *sharedResult, val AnyResult) error {
-	if parent == nil || val == nil || parent.inlineBorrow != nil {
+	if parent == nil || val == nil {
 		return nil
+	}
+	if parent.inlineBorrow != nil {
+		return c.retainBorrowedHeldResults(ctx, parent, val)
 	}
 	withKinds, hasKinds := UnwrapAs[HasDependencyResultsKinds](val)
 	withDeps, hasDeps := UnwrapAs[HasDependencyResults](val)
@@ -9963,6 +9966,37 @@ func (c *Cache) attachDependencyResults(ctx context.Context, sessionID string, r
 		c.captureSessionResultInstallSpan(ctx, sessionID, dep)
 	}
 
+	return nil
+}
+
+// retainBorrowedHeldResults adds the explicit dependency edges of a row that
+// borrows its value from its host's inline value (inlineBorrow). The host ran
+// the value's attach hook and owns what it returned, so the hook does not run
+// for the row. The row's record names the results its value holds, though, and
+// a record may name only direct dependencies of its row, so the row depends on
+// each result the value reports (HasHeldResults). A borrowed value that does not
+// report any holds nothing the row has to depend on. The row of a present
+// optional item is the item's own row seen through its optional, so the report
+// is the item's.
+func (c *Cache) retainBorrowedHeldResults(ctx context.Context, row *sharedResult, val AnyResult) error {
+	if row.id == 0 {
+		return nil
+	}
+	item, present := val.DerefValue()
+	if !present || item == nil {
+		return nil
+	}
+	held, ok := UnwrapAs[HasHeldResults](item)
+	if !ok {
+		return nil
+	}
+	deps := held.HeldResults()
+	if len(deps) == 0 {
+		return nil
+	}
+	if err := c.addExplicitDependencies(ctx, Result[Typed]{shared: row}, deps, "borrowed_held_result"); err != nil {
+		return fmt.Errorf("retain the results held by borrowed row %d: %w", row.id, err)
+	}
 	return nil
 }
 

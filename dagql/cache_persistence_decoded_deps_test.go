@@ -9,6 +9,7 @@ import (
 	"github.com/vektah/gqlparser/v2/ast"
 	"gotest.tools/v3/assert"
 
+	"github.com/dagger/dagger/dagql/call"
 	"github.com/dagger/dagger/engine"
 )
 
@@ -53,6 +54,12 @@ func (obj *persistDecodeOwnerObj) DecodedDependencyResults() []AnyResult {
 	return []AnyResult{obj.module}
 }
 
+// HeldResults reports the module, as a module object does when it is an item of
+// a list that a row borrows.
+func (obj *persistDecodeOwnerObj) HeldResults() []AnyResult {
+	return obj.DecodedDependencyResults()
+}
+
 func init() {
 	RegisterPersistedObjectFamily(PersistedObjectFamily{
 		Name:    "dagql_test.PersistDecodeOwnerObj",
@@ -78,6 +85,18 @@ func newPersistDecodeOwnerTestServer(module AnyResult) *Server {
 			}, nil
 		}).IsPersistable(),
 	}.Install(srv)
+	// A list of lists that a module returns, whose inner lists are present
+	// optionals, holding objects that keep the module.
+	inner := DynamicResultArrayOutput{Elem: &persistDecodeOwnerObj{}}
+	optionalInner := DynamicNullable{Elem: inner}
+	Fields[*persistCodecRoot]{{
+		Spec: &FieldSpec{Name: "ownedOptionalLists", Type: DynamicResultArrayOutput{Elem: optionalInner}, IsPersistable: true},
+		Func: func(ctx context.Context, _ ObjectResult[*persistCodecRoot], _ map[string]Input, _ call.View) (AnyResult, error) {
+			return moduleStyleList(ctx, optionalInner, []any{
+				presentItem{[]any{&persistDecodeOwnerObj{Name: "first", module: module}, &persistDecodeOwnerObj{Name: "second", module: module}}},
+			})
+		},
+	}}.Install(srv)
 	return srv
 }
 
@@ -112,7 +131,7 @@ func persistDecodeOwnerModule(t *testing.T, ctx context.Context, cache *Cache, s
 // supplied, which only the decoding session acquired. The row must own that
 // result from the moment the payload is served, and release it with the row.
 func TestCachePersistenceDecodedPayloadOwnsDecoderSuppliedResults(t *testing.T) {
-	for _, field := range []string{"owned", "ownedList"} {
+	for _, field := range []string{"owned", "ownedList", "ownedOptionalLists"} {
 		t.Run(field, func(t *testing.T) {
 			t.Parallel()
 			dbPath := filepath.Join(t.TempDir(), "cache.db")
@@ -159,21 +178,47 @@ func TestCachePersistenceDecodedPayloadOwnsDecoderSuppliedResults(t *testing.T) 
 			assertDecodeOwnerModules := func(t *testing.T, res AnyResult) {
 				t.Helper()
 				var objs []*persistDecodeOwnerObj
-				if list, ok := UnwrapAs[DynamicResultArrayOutput](res); ok {
-					for _, item := range list.Values {
-						obj, ok := UnwrapAs[*persistDecodeOwnerObj](item)
-						assert.Assert(t, ok)
-						objs = append(objs, obj)
+				var collect func(res AnyResult)
+				collect = func(res AnyResult) {
+					if inner, present := res.DerefValue(); present && inner != nil {
+						res = inner
 					}
-				} else {
+					if list, ok := UnwrapAs[DynamicResultArrayOutput](res); ok {
+						for _, item := range list.Values {
+							collect(item)
+						}
+						return
+					}
 					obj, ok := UnwrapAs[*persistDecodeOwnerObj](res)
 					assert.Assert(t, ok)
 					objs = append(objs, obj)
 				}
+				collect(res)
 				assert.Assert(t, len(objs) > 0)
 				for _, obj := range objs {
 					assert.Equal(t, moduleBID, uint64(obj.module.cacheSharedResult().id), "the payload keeps the decoder's module")
 				}
+			}
+			// Reading each item of a list of lists as a result makes its row, which
+			// depends on the module the item holds.
+			readItems := func(ctx context.Context, res AnyResult) {
+				t.Helper()
+				var read func(res AnyResult)
+				read = func(res AnyResult) {
+					if inner, present := res.DerefValue(); present && inner != nil {
+						res = inner
+					}
+					list, ok := UnwrapAs[DynamicResultArrayOutput](res)
+					if !ok {
+						return
+					}
+					for i := range list.Values {
+						item, err := res.NthValue(ctx, i+1)
+						assert.NilError(t, err)
+						read(item)
+					}
+				}
+				read(res)
 			}
 			assertDecodeOwnerModules(t, loaded)
 			cacheB.egraphMu.RLock()
@@ -189,6 +234,9 @@ func TestCachePersistenceDecodedPayloadOwnsDecoderSuppliedResults(t *testing.T) 
 			again, err := cacheB.LoadResultByResultID(laterCtx, "later", srvB, rowID)
 			assert.NilError(t, err)
 			assertDecodeOwnerModules(t, again)
+			if field == "ownedOptionalLists" {
+				readItems(laterCtx, again)
+			}
 			assert.NilError(t, cacheB.ReleaseSession(laterCtx, "later"))
 
 			// Pruning the persisted row releases the module with it: the edge

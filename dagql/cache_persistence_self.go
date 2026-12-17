@@ -136,6 +136,30 @@ type HasDecodedDependencyResults interface {
 	DecodedDependencyResults() []AnyResult
 }
 
+// HasHeldResults is implemented by an item that stays inline in a module's
+// list and holds attached results (a module object with the handle of another
+// object in a field, a list of such objects). It reports every attached result
+// the value holds, as its attach hook returned them when the list attached it,
+// and changes nothing. The row that Result.NthValue makes for the item borrows
+// the list's value, and the cache does not run the item's attach hook for it,
+// because the list ran it once and owns what it returned. The row's record
+// still names those results, and a row may name only its direct dependencies,
+// or the engine refuses to export it and refuses to open a store that holds it.
+// So the cache adds an ordinary explicit dependency edge from the row to each
+// attached result returned here, when it makes the row. A detached result here
+// is an error: it cannot be depended on.
+//
+// This is not HasDecodedDependencyResults, which reports only what the decoding
+// server supplied (the module a module object's class was installed from): a
+// decoded payload's other results are named by its persisted record, and the
+// persisted dependencies of its row restore them. The value of a borrowed row is
+// not decoded from the row's own record, so nothing else gives the row an edge
+// to any result it holds, and the report has to name them all. It reads the
+// value, so it holds for an item of a list that was decoded from a store as well.
+type HasHeldResults interface {
+	HeldResults() []AnyResult
+}
+
 // PersistedSelfCodec is the shared interface used to encode/decode result self
 // payloads for disk persistence.
 type PersistedSelfCodec interface {
