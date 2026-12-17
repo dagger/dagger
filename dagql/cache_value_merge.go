@@ -147,7 +147,11 @@ func (v *CheckedValues) Took() time.Duration {
 // an engine's restore, as RestoreValues begins: its addresses, and the start
 // of its merge's preparation, everything before that reads the cache's
 // state (checkValueMerge). Its caller leaves bundle unchanged until the part
-// is merged.
+// is merged, and never writes into the bytes of its records' payloads: the
+// check copies the records but not those bytes, so that each record's JSON is
+// in memory once. An entry the merge creates from a record that carries its
+// parts keeps that record's bytes, which are bundle's, for as long as it keeps
+// its envelope. The caller may drop bundle once the part is merged.
 func (c *Cache) CheckRestoreValues(bundle ValueBundle) (*CheckedValues, error) {
 	began := time.Now()
 	if c.blobBacked {
@@ -156,7 +160,7 @@ func (c *Cache) CheckRestoreValues(bundle ValueBundle) (*CheckedValues, error) {
 	if err := checkSenderAddresses(cloudCacheID, bundle); err != nil {
 		return nil, err
 	}
-	prep, err := c.checkValueMerge(cloudCacheID, bundle)
+	prep, err := c.checkValueMerge(cloudCacheID, bundle, true)
 	if err != nil {
 		return nil, err
 	}
@@ -315,7 +319,7 @@ func (c *Cache) PrepareValueMerge(ctx context.Context, from CacheID, input Value
 			return nil, err
 		}
 	}
-	prep, err := c.checkValueMerge(from, input)
+	prep, err := c.checkValueMerge(from, input, false)
 	if err != nil {
 		return nil, err
 	}
@@ -448,7 +452,7 @@ func (c *Cache) CommitValueMerge(ctx context.Context, p *PreparedValueMerge) (Me
 		if errors.Is(err, errMergeNeedsFullPrep) {
 			c.egraphMu.Unlock()
 			waited := prep.lockWaits
-			if prep, err = c.prepareValueMerge(ctx, from, input, false); err != nil {
+			if prep, err = c.prepareValueMerge(ctx, from, input, false, restore); err != nil {
 				return MergeReply{}, err
 			}
 			prep.lockWaits.addAll(waited)
@@ -823,8 +827,8 @@ var errMergeNeedsFullPrep = errors.New("merge values: a light record is installe
 //
 // It returns ctx's cause when ctx is cancelled: it checks before each payload
 // and once more at the end.
-func (c *Cache) prepareValueMerge(ctx context.Context, from CacheID, input ValueBundle, skipKept bool) (*valueMergePrep, error) {
-	prep, err := c.checkValueMerge(from, input)
+func (c *Cache) prepareValueMerge(ctx context.Context, from CacheID, input ValueBundle, skipKept, sharePayloads bool) (*valueMergePrep, error) {
+	prep, err := c.checkValueMerge(from, input, sharePayloads)
 	if err != nil {
 		return nil, err
 	}
@@ -838,8 +842,14 @@ func (c *Cache) prepareValueMerge(ctx context.Context, from CacheID, input Value
 // is, an engine's or the Cloud's, so nothing the cache does meanwhile changes
 // what it returns, and the rest of the preparation (prepareCheckedValueMerge)
 // can follow it at any later time.
-func (c *Cache) checkValueMerge(from CacheID, input ValueBundle) (*valueMergePrep, error) {
-	bundle, err := cloneValueBundle(input)
+//
+// With sharePayloads, the clone leaves the bytes of each record's payload
+// shared with input (copyValueBundle), for a caller that never writes into
+// them and leaves them to the entries that keep them: a set file's restore
+// (CheckRestoreValues). The merges of every other caller, which may change or
+// reuse their input once the merge is prepared, copy them.
+func (c *Cache) checkValueMerge(from CacheID, input ValueBundle, sharePayloads bool) (*valueMergePrep, error) {
+	bundle, err := copyValueBundle(input, !sharePayloads)
 	if err != nil {
 		return nil, err
 	}
@@ -1667,6 +1677,13 @@ func (c *Cache) embedMergedParts(bundle *ValueBundle) (map[uint64]map[string][]*
 // than their slices: an offered layer is never written after it's built
 // (clonePartOffer).
 func cloneValueBundle(in ValueBundle) (ValueBundle, error) {
+	return copyValueBundle(in, true)
+}
+
+// copyValueBundle is cloneValueBundle, which also copies the bytes of each
+// record's payload when payloads is true. Without it, the copy's envelopes
+// carry the input's bytes (copyPersistedEnvelope).
+func copyValueBundle(in ValueBundle, payloads bool) (ValueBundle, error) {
 	out := ValueBundle{Version: in.Version, Roots: slices.Clone(in.Roots), Calls: slices.Clone(in.Calls), Layers: slices.Clone(in.Layers), Addresses: maps.Clone(in.Addresses), SenderCache: in.SenderCache}
 	if in.Values != nil {
 		out.Values = make([]TransferredValue, len(in.Values))
@@ -1689,7 +1706,7 @@ func cloneValueBundle(in ValueBundle) (ValueBundle, error) {
 			}
 			value.Record.Call, value.storedCall, value.storedCallBytes = frame, nil, 0
 		}
-		env, err := clonePersistedEnvelope(value.Record.Envelope)
+		env, err := copyPersistedEnvelope(value.Record.Envelope, payloads)
 		if err != nil {
 			return ValueBundle{}, err
 		}
