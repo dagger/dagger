@@ -1305,7 +1305,7 @@ func (c *Cache) claimLookupHitLocked(ctx context.Context, sessionID string, retR
 	if hitShared == nil || hitShared.id == 0 {
 		return nil, 0, 0, fmt.Errorf("lookup cache for request: hit missing shared result ID")
 	}
-	_, trackedCount, err := c.acquireSessionResultLocked(ctx, sessionID, hitShared)
+	_, trackedCount, err := c.acquireAttachmentClaimLocked(ctx, sessionID, hitShared)
 	if err != nil {
 		return nil, 0, 0, err
 	}
