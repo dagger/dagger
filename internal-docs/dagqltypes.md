@@ -75,6 +75,28 @@ For `ResultArray[T]` and `ObjectResultArray[T]`, `NthValue` just returns the alr
 
 That matters because those children may already be attached cache-backed results with their own identity, dependencies, and lifecycle.
 
+### Lists a module returns
+
+`DynamicResultArrayOutput` holds the items a module function returned, as results.
+Attaching the list gives none of its items a row of its own, so an item is
+named only by its list's row and its position, at every depth. A call built
+from the function's call and the item's own `Nth` would be the same for the
+first items of two inner lists, so those items would share one row.
+
+- An item that already has a row, such as a file, is attached and owned by the list.
+- An item that holds results, such as a module object with a file field, gets
+  its `AttachDependencyResults` hook run once, on the item, when the list is
+  attached. The list owns the results the hook returns.
+- A plain value stays inline. A present optional item is looked through, and an
+  absent one stays absent.
+
+A row is made only when something reads the item as a result, through
+`Result.NthValue`. A row made for an item that holds results borrows the list's
+inline value, so the cache doesn't run the hook again. An item that refers to
+its own row (`ListItemReference`) gets a copy of the inline item for each new
+row, and the cache sets the copy's reference to the row before the row is
+published.
+
 ## Lists of object results preserve child dependencies
 
 `ObjectResultArray[T]` implements `HasDependencyResults`.

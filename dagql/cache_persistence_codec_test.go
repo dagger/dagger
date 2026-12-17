@@ -607,13 +607,23 @@ func TestPersistedSecondSaveThroughRestart(t *testing.T) {
 		require.Equal(t, absentID, uint64(items[1].cacheSharedResult().id))
 		_, present := items[1].DerefValue()
 		require.False(t, present)
-		// Publication attached the detached item as its own row.
-		require.NotZero(t, items[2].cacheSharedResult().id)
-		require.Equal(t, Typed(Int(2)), items[2].Unwrap())
+		// A plain item stays inline in its list: it has no row until something
+		// reads it as a result.
+		require.Zero(t, items[2].cacheSharedResult().id)
+		inline, present := items[2].DerefValue()
+		require.True(t, present)
+		require.Equal(t, Typed(Int(2)), inline.Unwrap())
 		require.Nil(t, items[3], "an inline absent item stays nil")
 		child, err := cache.LoadResultByResultID(ctx, "test-session", srv, objID)
 		require.NoError(t, err)
 		require.Equal(t, "child", child.Unwrap().(*persistCodecObj).Name)
+		// Reading the inline item as a result makes its row.
+		read, err := loaded.NthValue(ctx, 3)
+		require.NoError(t, err)
+		require.NotZero(t, read.cacheSharedResult().id)
+		readValue, present := read.DerefValue()
+		require.True(t, present)
+		require.Equal(t, Typed(Int(2)), readValue.Unwrap())
 	}
 
 	// Typed-read middle process: decode before the second save.
