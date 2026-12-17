@@ -252,10 +252,16 @@ func (t *ModuleObjectType) objectToSDKInput(ctx context.Context, parent dagql.An
 			fieldCall = dagql.ChildFieldCallForRef(parentCall, source, fieldTypeDef.Name, fieldType)
 		}
 		var updated any
-		if list, ok := value.([]any); ok && parent != nil && source == nil && holdsModuleObjectList(modType) {
+		if list, ok := value.([]any); ok && parent != nil && holdsModuleObjectList(modType) {
 			// The field's list is a result of the owner, as it is for a client
 			// that selects the field. Its items are read through that result,
 			// so each item at each depth is named by its list and its position.
+			// A view reads the list of its source, as its field call names it,
+			// and each item is scoped as it is converted.
+			if t.typeDef.Collection != nil && t.typeDef.Collection.Enabled {
+				// A collection's fields are not in the schema.
+				fieldCall.Field = collectionStoredFieldPrefix + fieldCall.Field
+			}
 			updated, err = listFieldToSDKInput(ctx, fieldCall, modType, list)
 		} else {
 			fieldCtx := ctx

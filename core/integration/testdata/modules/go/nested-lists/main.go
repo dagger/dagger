@@ -82,10 +82,14 @@ func (o *Owner) Describe(ctx context.Context, step string) (string, error) {
 }
 
 // Batches is a collection whose items are read from the collection itself.
+// Its stored List is named like the collection's list operation, and holds
+// other items than that operation returns.
 // +collection
 type Batches struct {
 	// +keys
 	Names []string
+	// List is stored state, not the collection's list operation.
+	List []*Batch
 }
 
 // +get
@@ -94,11 +98,26 @@ func (b *Batches) Batch(name string) *Batch { return &Batch{Name: name} }
 // Batch is one item of a collection.
 type Batch struct{ Name string }
 
-// Joined runs in the SDK, on the collection the engine sends back. The step
-// works as it does for Describe.
-func (b *Batches) Joined(step string) string { return step + ": " + strings.Join(b.Names, ",") }
+// Joined runs in the SDK, on the collection the engine sends back. It writes
+// the collection's keys and the names of its stored list. The step works as it
+// does for Describe.
+func (b *Batches) Joined(step string) string {
+	stored := make([]string, 0, len(b.List))
+	for _, batch := range b.List {
+		stored = append(stored, batch.Name)
+	}
+	return step + ": " + strings.Join(b.Names, ",") + " / " + strings.Join(stored, ",")
+}
 
 // Colls returns a list of collections whose keys all differ.
 func (m *Nested) Colls() []*Batches {
-	return []*Batches{{Names: []string{"a", "b"}}, {Names: []string{"c"}}}
+	return []*Batches{
+		{Names: []string{"a", "b"}, List: []*Batch{{Name: "stored-ab"}}},
+		{Names: []string{"c"}, List: []*Batch{{Name: "stored-c"}}},
+	}
+}
+
+// Colls2 returns collections of its own, read in the other order than Colls.
+func (m *Nested) Colls2() []*Batches {
+	return []*Batches{{Names: []string{"x", "y"}, List: []*Batch{{Name: "stored-xy"}}}}
 }

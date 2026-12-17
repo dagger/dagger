@@ -383,12 +383,13 @@ func (s *inlineChildSDKInputScope) Apply(_ context.Context, _ *dagql.Server, val
 	return value, nil
 }
 
-// TestModuleObjectInlineNestedListPositions checks that a list field with
-// lists inside lists reaches the SDK with every item at its own position. The
-// first items of two inner lists must not be named alike: each item is read
-// through the field's list, by the item's position in each list that holds it.
-func TestModuleObjectInlineNestedListPositions(t *testing.T) {
-	t.Parallel()
+// newNestedListOwner attaches an owner whose list field holds lists inside
+// lists of objects, and returns what it should send to an SDK. Each item after
+// the first differs from it in just one list position. The owner's class has no
+// field resolvers, as a collection has none, and has the artifact view field
+// that a scope applies.
+func newNestedListOwner(t *testing.T) (context.Context, *ModuleObjectType, dagql.AnyResult, []any) {
+	t.Helper()
 	f := newModuleOwnershipTest(t)
 	ctx := f.session("producer")
 	mod := f.module(ctx, "item", moduleOwnershipModuleOpts{})
@@ -401,7 +402,6 @@ func TestModuleObjectInlineNestedListPositions(t *testing.T) {
 	def := NewObjectTypeDef("Batch", "", nil)
 	def.Fields = append(def.Fields, newTypeDefDetachedResult(t, f.dag, "field", NewFieldTypeDef("items", items, "", nil)))
 
-	// Each item after the first differs from it in just one list position.
 	want := []any{
 		[]any{
 			[]any{map[string]any{"message": "one"}, map[string]any{"message": "two"}},
@@ -410,18 +410,41 @@ func TestModuleObjectInlineNestedListPositions(t *testing.T) {
 		[]any{[]any{map[string]any{"message": "four"}}},
 	}
 	obj := &ModuleObject{Module: mod, TypeDef: def, Fields: map[string]any{"items": want}}
-	// The class has no field resolvers: the list field is read through the
-	// field's call, as it must be for a collection, whose fields are not in the
-	// schema.
-	f.dag.InstallObject(dagql.NewClass(f.dag, dagql.ClassOpts[*ModuleObject]{Typed: obj}))
+	class := dagql.NewClass(f.dag, dagql.ClassOpts[*ModuleObject]{Typed: obj})
+	viewField, err := obj.artifactViewField(f.dag)
+	assert.NilError(t, err)
+	viewField.Spec.Module, viewField.Spec.ModuleProvider = nil, nil
+	class.Install(viewField)
+	f.dag.InstallObject(class)
 	parent, err := dagql.NewObjectResultForCall(obj, f.dag, moduleObjectTestSyntheticCall("batch", obj))
 	assert.NilError(t, err)
 	attached, err := f.cache.AttachResult(ctx, "producer", f.dag, parent)
 	assert.NilError(t, err)
 	assert.DeepEqual(t, attached.Unwrap().(*ModuleObject).Fields["items"], want)
+	return ctx, &ModuleObjectType{mod: mod, typeDef: def}, attached, want
+}
 
-	typ := &ModuleObjectType{mod: mod, typeDef: def}
+// TestModuleObjectInlineNestedListPositions checks that a list field with
+// lists inside lists reaches the SDK with every item at its own position. The
+// first items of two inner lists must not be named alike: each item is read
+// through the field's list, by the item's position in each list that holds it.
+func TestModuleObjectInlineNestedListPositions(t *testing.T) {
+	t.Parallel()
+	ctx, typ, attached, want := newNestedListOwner(t)
 	input, err := typ.ConvertToSDKInput(ctx, attached)
+	assert.NilError(t, err)
+	assert.DeepEqual(t, input, map[string]any{"items": want})
+}
+
+// The same under an artifact view, which sends the owner's copy and reads its
+// fields through the owner it was made from. The one owner is the only live
+// entry, and each item is scoped as it is converted.
+func TestModuleObjectInlineNestedListPositionsUnderAView(t *testing.T) {
+	t.Parallel()
+	ctx, typ, attached, want := newNestedListOwner(t)
+	view := &ArtifactView{state: artifactViewState{Rules: []artifactViewRule{{Dimension: "/cases", Type: typ.typeDef.Name, Keys: []string{"x"}, UniqueType: true}}}}
+	assert.NilError(t, view.setKey())
+	input, err := typ.ConvertToSDKInput(dagql.WithResultScope(ctx, view), attached)
 	assert.NilError(t, err)
 	assert.DeepEqual(t, input, map[string]any{"items": want})
 }
@@ -532,10 +555,18 @@ func TestModuleObjectSDKInputExpiredReceiver(t *testing.T) {
 	assert.NilError(t, err)
 	assert.DeepEqual(t, batch.Fields, fields)
 	assert.Equal(t, 3, len(scope.results)) // the wrapper and both items
+	parentRecipe, err := parent.RecipeID(ctx)
+	assert.NilError(t, err)
 	for _, item := range scope.results[1:] {
-		call, err := item.ResultCall()
+		// An item is read through the batch's list field, and that call's
+		// receiver is the source: not the wrapper.
+		recipe, err := item.RecipeID(ctx)
 		assert.NilError(t, err)
-		assert.Equal(t, resultID(t, parent), call.Receiver.ResultID)
+		list := recipe.Receiver()
+		assert.Assert(t, list != nil)
+		assert.Equal(t, "items", list.Field())
+		assert.Assert(t, list.Receiver() != nil)
+		assert.Equal(t, parentRecipe.Digest(), list.Receiver().Digest())
 	}
 }
 
