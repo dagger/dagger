@@ -1,28 +1,17 @@
 """
-The tini of the engine image: the binary of a release, downloaded from
-github.com. Nothing is built.
+The tini of the engine image: the tini package of Wolfi, the distribution that
+the image's other packages come from. Nothing is built or downloaded from
+github.com.
 """
 type Tini {
   """
-  tini release to download.
-  """
-  version: String! = "v0.19.0"
+  The tini binary, executable: the file /usr/bin/tini of Wolfi's tini package.
 
-  """
-  Checksum of the release's file tini-amd64. It must start with "sha256:".
-  """
-  checksumAmd64: String! = "sha256:93dcc18adc78c65a028a84799ecf8ad40c936fdfc5f2a57b1acda5a8117fa82c"
-
-  """
-  Checksum of the release's file tini-arm64. It must start with "sha256:".
-  """
-  checksumArm64: String! = "sha256:07952557df20bfd2a95f9bef198b445e006171969499a1d361bd9e6f8e5e0e81"
-
-  """
-  The tini binary, executable: the release's file tini-<arch>, checked
-  against its checksum.
-
-  The file is dynamically linked: it needs glibc where it runs.
+  Wolfi builds it from the release of its version, 0.19.0, so it is not the
+  file of the release on github.com, and its bytes differ from that file's.
+  Like the file, it is dynamically linked: it needs glibc where it runs. The
+  package's revision is not pinned: it is the current one of Wolfi, so the
+  bytes can change when Wolfi updates the package.
   """
   binary(
     """
@@ -33,32 +22,13 @@ type Tini {
   ): File! {
     let binaryPlatform = platform ?? defaultPlatform
     if (osOf(binaryPlatform) != "linux") {
-      raise "tini is released for linux only, not for " + osOf(binaryPlatform)
+      raise "tini is packaged for linux only, not for " + osOf(binaryPlatform)
     }
     let arch = archOf(binaryPlatform)
     if (arch != "amd64" and arch != "arm64") {
-      raise "no checksum for tini-" + arch + ": this module has one for amd64 and one for arm64"
+      raise "cannot get tini for " + arch + ": Wolfi has packages for amd64 and arm64 only"
     }
-    let checksum = if (arch == "amd64") { checksumAmd64 } else { checksumArm64 }
-    if (!checksum.hasPrefix("sha256:")) {
-      raise "the checksum for " + arch + " must start with sha256: but is \"" + checksum + "\""
-    }
-    # The download is an exec, not http(): http() asks the server again in
-    # every session, and GitHub limits how often a client may ask. An exec's
-    # result stays cached, so an engine that has it does not contact GitHub.
-    container
-      .from("alpine:3.22.1")
-      .withExec([
-        "sh", "-ec", '''sh
-          wget -q -O /tini "$1"
-          echo "${2#sha256:}  /tini" | sha256sum -c -
-          chmod 755 /tini
-          ''',
-        "sh",
-        "https://github.com/krallin/tini/releases/download/" + version + "/tini-" + arch,
-        checksum,
-      ])
-      .file("/tini")
+    wolfi.container(packages: ["tini"], arch: arch).file("/usr/bin/tini")
   }
 
   """

@@ -9,40 +9,11 @@ import (
 	"github.com/dagger/querybuilder"
 )
 
-// TiniOpts contains options for Query.Tini
-type TiniOpts struct {
-	//
-	// tini release to download.
-	//
-	Version string // tini (../../:0:0)
-	//
-	// Checksum of the release's file tini-amd64. It must start with "sha256:".
-	//
-	ChecksumAmd64 string // tini (../../:0:0)
-	//
-	// Checksum of the release's file tini-arm64. It must start with "sha256:".
-	//
-	ChecksumArm64 string // tini (../../:0:0)
-}
-
-// The tini of the engine image: the binary of a release, downloaded from
-// github.com. Nothing is built.
-func (r *Query) Tini(opts ...TiniOpts) *Tini { // tini (../../:0:0)
+// The tini of the engine image: the tini package of Wolfi, the distribution that
+// the image's other packages come from. Nothing is built or downloaded from
+// github.com.
+func (r *Query) Tini() *Tini { // tini (../../:0:0)
 	q := r.query.Select("tini")
-	for i := len(opts) - 1; i >= 0; i-- {
-		// `version` optional argument
-		if !querybuilder.IsZeroValue(opts[i].Version) {
-			q = q.Arg("version", opts[i].Version)
-		}
-		// `checksumAmd64` optional argument
-		if !querybuilder.IsZeroValue(opts[i].ChecksumAmd64) {
-			q = q.Arg("checksumAmd64", opts[i].ChecksumAmd64)
-		}
-		// `checksumArm64` optional argument
-		if !querybuilder.IsZeroValue(opts[i].ChecksumArm64) {
-			q = q.Arg("checksumArm64", opts[i].ChecksumArm64)
-		}
-	}
 
 	return &Tini{
 		query:     q,
@@ -53,14 +24,16 @@ func (r *Query) Tini(opts ...TiniOpts) *Tini { // tini (../../:0:0)
 // New calls Tini on the default connection.
 // Use Connect(connection).Tini to call it on an explicit connection.
 //
-// The tini of the engine image: the binary of a release, downloaded from
-// github.com. Nothing is built.
-func New(opts ...TiniOpts) *Tini {
-	return Connect().Tini(opts...)
+// The tini of the engine image: the tini package of Wolfi, the distribution that
+// the image's other packages come from. Nothing is built or downloaded from
+// github.com.
+func New() *Tini {
+	return Connect().Tini()
 }
 
-// The tini of the engine image: the binary of a release, downloaded from
-// github.com. Nothing is built.
+// The tini of the engine image: the tini package of Wolfi, the distribution that
+// the image's other packages come from. Nothing is built or downloaded from
+// github.com.
 type Tini struct { // tini (../../:0:0)
 	query *querybuilder.Selection
 	// refetchID is set when this object is built through a field marked
@@ -68,10 +41,7 @@ type Tini struct { // tini (../../:0:0)
 	// field again.
 	refetchID bool
 
-	checksumAmd64 *string
-	checksumArm64 *string
-	id            *ID
-	version       *string
+	id *ID
 }
 
 func (r *Tini) WithGraphQLQuery(q *querybuilder.Selection) *Tini {
@@ -92,10 +62,13 @@ type TiniBinaryOpts struct {
 	Platform string // tini (../../:0:0)
 }
 
-// The tini binary, executable: the release's file tini-<arch>, checked
-// against its checksum.
+// The tini binary, executable: the file /usr/bin/tini of Wolfi's tini package.
 //
-// The file is dynamically linked: it needs glibc where it runs.
+// Wolfi builds it from the release of its version, 0.19.0, so it is not the
+// file of the release on github.com, and its bytes differ from that file's.
+// Like the file, it is dynamically linked: it needs glibc where it runs. The
+// package's revision is not pinned: it is the current one of Wolfi, so the
+// bytes can change when Wolfi updates the package.
 func (r *Tini) Binary(opts ...TiniBinaryOpts) *File { // tini (../../:0:0)
 	q := r.query.Select("binary")
 	for i := len(opts) - 1; i >= 0; i-- {
@@ -106,32 +79,6 @@ func (r *Tini) Binary(opts ...TiniBinaryOpts) *File { // tini (../../:0:0)
 	}
 
 	return new(File).WithGraphQLQuery(q)
-}
-
-// Checksum of the release's file tini-amd64. It must start with "sha256:".
-func (r *Tini) ChecksumAmd64(ctx context.Context) (string, error) { // tini (../../:0:0)
-	if r.checksumAmd64 != nil {
-		return *r.checksumAmd64, nil
-	}
-	q := r.query.Select("checksumAmd64")
-
-	var response string
-
-	q = q.Bind(&response)
-	return response, q.Execute(ctx)
-}
-
-// Checksum of the release's file tini-arm64. It must start with "sha256:".
-func (r *Tini) ChecksumArm64(ctx context.Context) (string, error) { // tini (../../:0:0)
-	if r.checksumArm64 != nil {
-		return *r.checksumArm64, nil
-	}
-	q := r.query.Select("checksumArm64")
-
-	var response string
-
-	q = q.Bind(&response)
-	return response, q.Execute(ctx)
 }
 
 // A unique identifier for this Tini.
@@ -187,19 +134,6 @@ func (r *Tini) UnmarshalJSON(bs []byte) error {
 	}
 	*r = Tini{query: selectNode(Connect().QueryBuilder(), id, "Tini")}
 	return nil
-}
-
-// tini release to download.
-func (r *Tini) Version(ctx context.Context) (string, error) { // tini (../../:0:0)
-	if r.version != nil {
-		return *r.version, nil
-	}
-	q := r.query.Select("version")
-
-	var response string
-
-	q = q.Bind(&response)
-	return response, q.Execute(ctx)
 }
 
 // AsNode returns this Tini as a Node.

@@ -3,6 +3,7 @@ package dagql
 import (
 	"context"
 	"fmt"
+	"hash/maphash"
 	"log/slog"
 	"path/filepath"
 	"runtime"
@@ -10,8 +11,10 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"weak"
 
 	"github.com/dagger/dagger/dagql/persistdb"
+	"golang.org/x/sync/errgroup"
 	"gotest.tools/v3/assert"
 )
 
@@ -64,18 +67,32 @@ func liveHeap() uint64 {
 }
 
 // A restore holds a row's raw bytes only until its batch is decoded, not
-// the whole results table beside the decoded rows: what it holds beyond the
-// restored cache stays far below the table's raw bytes.
+// the whole results table beside the decoded rows: what it holds at the last
+// row stays far below the table's raw bytes.
 //
-// It measures the process's heap, so it runs alone (not parallel), on two
-// cores, which bounds the batches read and not yet decoded.
+// It measures where the listing has read the last row and returns to wait for
+// the decoders. No row arrives then, and nothing allocates but the decoders
+// finishing the last batches, so two collections read the heap without the
+// allocation that a collection during the restore would count as live. It
+// checks both the raw buffers still reachable, which it follows with weak
+// pointers, and the heap, which also sees a copy of a buffer. It runs alone
+// (not parallel), on two cores, which bounds the batches read and not yet
+// decoded.
 func TestCachePersistenceImportHoldsRawRowsOnlyUntilDecoded(t *testing.T) {
 	const (
 		rows     = 3000
 		padBytes = 32 << 10
-		// The table's raw rows are about 96 MiB. Two cores hold at most five
-		// batches of 64 rows, about 10 MiB of them, at once.
-		transitBound = 32 << 20
+		// At the last row, the listing holds at most five batches of 64 rows
+		// by construction: two queued for the decoders (one per core), two being
+		// decoded, and the one being filled. One batch more is slack.
+		maxRawRows = 6 * importResultBatchRows
+		// What the listing holds at the last row, on top of the heap before the
+		// read, is at most the decoded rows (3 MB for 3000 rows) and the raw
+		// buffers of those five batches (13 MB, at 41 KB a row): 16 MB, which a
+		// run with the decoders slowed to 10 ms a row reads. The rows' raw
+		// buffers come to 123 MB, and the bound is a quarter of the 98 MB of
+		// padding that they carry.
+		heapBound = rows * padBytes / 4
 	)
 	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(2))
 
@@ -83,37 +100,57 @@ func TestCachePersistenceImportHoldsRawRowsOnlyUntilDecoded(t *testing.T) {
 	dbPath := filepath.Join(t.TempDir(), "cache.db")
 	importStreamTestStore(t, ctx, dbPath, rows, padBytes)
 
+	db, q, err := prepareCacheDBs(ctx, dbPath, false)
+	assert.NilError(t, err)
+	defer func() { assert.NilError(t, closeCacheDBs(db, q)) }()
+
+	heapBefore := liveHeap()
 	var (
-		peak uint64
-		done = make(chan struct{})
-		wg   sync.WaitGroup
+		raw           []weak.Pointer[byte]
+		rawAtLastRow  int
+		heapAtLastRow uint64
 	)
-	liveHeap()
-	wg.Go(func() {
-		for {
-			if live := liveHeap(); live > peak {
-				peak = live
-			}
-			select {
-			case <-done:
-				return
-			default:
+	each := func(ctx context.Context, fn func(persistdb.MirrorResult) error) error {
+		err := q.EachMirrorResult(ctx, func(row persistdb.MirrorResult) error {
+			raw = append(raw, weak.Make(&row.SelfPayload[0]))
+			return fn(row)
+		})
+		liveHeap()
+		heapAtLastRow = liveHeap()
+		for _, w := range raw {
+			if w.Value() != nil {
+				rawAtLastRow++
 			}
 		}
-	})
-	c, err := NewCache(ctx, dbPath, nil, nil)
-	close(done)
-	wg.Wait()
-	assert.NilError(t, err)
-	assert.Equal(t, CachePersistenceResetNone, c.PersistenceResetReason())
-	assert.Equal(t, rows, len(c.resultsByID))
-	restored := liveHeap()
-	runtime.KeepAlive(c)
-	assert.NilError(t, c.Close(context.Background()))
+		return err
+	}
 
-	transit := int64(peak) - int64(restored)
-	t.Logf("live heap: peak %d during the restore, %d restored, %d in transit", peak, restored, transit)
-	assert.Assert(t, transit < transitBound, "the restore held %d bytes beyond the restored cache, over %d", transit, transitBound)
+	var (
+		lists  errgroup.Group
+		listed []importedResultRow
+	)
+	listImportedResultRows(&lists, ctx, &listed, nil, maphash.MakeSeed(), each)
+	assert.NilError(t, lists.Wait())
+	assert.Equal(t, rows, len(listed))
+	assert.Equal(t, rows, len(raw))
+	heapListed := liveHeap()
+	runtime.KeepAlive(listed)
+
+	// The readings mean something only if the rows were decoded, not
+	// rejected after their raw buffers were dropped.
+	for i := range listed {
+		row := &listed[i]
+		assert.Assert(t, row.env != nil, "row %d has no self payload", i)
+		assert.NilError(t, row.envErr, "row %d self payload", i)
+		assert.Assert(t, row.frame != nil, "row %d has no call frame", i)
+		assert.NilError(t, row.frameErr, "row %d call frame", i)
+	}
+
+	held := int64(heapAtLastRow) - int64(heapBefore)
+	t.Logf("at the last row: %d of %d raw buffers reachable, and the heap %d beyond the %d before the read, of which the rows kept at the end are %d",
+		rawAtLastRow, rows, held, heapBefore, int64(heapListed)-int64(heapBefore))
+	assert.Assert(t, rawAtLastRow <= maxRawRows, "%d raw buffers were reachable when the last row was read, over %d", rawAtLastRow, maxRawRows)
+	assert.Assert(t, held < heapBound, "the heap was %d beyond what it was before the read when the last row was read, over %d", held, int64(heapBound))
 }
 
 // A restore reports the first invalid row in the table's order, wherever

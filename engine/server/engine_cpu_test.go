@@ -20,6 +20,21 @@ func spin(d time.Duration) {
 	}
 }
 
+// spinUntil keeps one goroutine busy until stop closes.
+func spinUntil(stop <-chan struct{}) {
+	for !isClosed(stop) {
+	}
+}
+
+func isClosed(c <-chan struct{}) bool {
+	select {
+	case <-c:
+		return true
+	default:
+		return false
+	}
+}
+
 // engineCPUTest runs srv's engine CPU sampler with short windows while on
 // says, and returns its windows as they come.
 func engineCPUTest(t *testing.T, srv *Server, on func() bool) <-chan engineCPUWindow {
@@ -48,24 +63,36 @@ func engineCPUTest(t *testing.T, srv *Server, on func() bool) <-chan engineCPUWi
 // the kind of remote cache work its goroutines are labeled with, with the
 // CPU of no kind reported as unattributed, and the kinds summing to the
 // process's CPU as the kernel counts it.
+//
+// The goroutines spin until the windows have covered the CPU the test needs,
+// not for a fixed wall time: how much CPU two goroutines get in a second
+// depends on the machine (on one CPU, two of them get one second's worth),
+// and a test that counts on two seconds of CPU in a second and a half fails
+// there.
 func TestEngineCPUByKind(t *testing.T) {
 	srv := &Server{}
 	windows := engineCPUTest(t, srv, func() bool { return true })
 
+	stop := make(chan struct{})
+	stopSpinning := sync.OnceFunc(func() { close(stop) })
 	var wg sync.WaitGroup
+	// A failed assertion leaves the test through here too.
+	defer func() {
+		stopSpinning()
+		wg.Wait()
+	}()
 	wg.Go(func() {
 		_, unlabel := wcprof.WithCPUKind(context.Background(), wcprof.CPUKindMerge)
 		defer unlabel()
 		// A goroutine the labeled one starts counts with it.
 		var inner sync.WaitGroup
-		inner.Go(func() { spin(1500 * time.Millisecond) })
+		inner.Go(func() { spinUntil(stop) })
 		inner.Wait()
 	})
-	wg.Go(func() { spin(1500 * time.Millisecond) })
-	wg.Wait()
+	wg.Go(func() { spinUntil(stop) })
 
 	var merge, unattributed, total int64
-	deadline := time.After(10 * time.Second)
+	deadline := time.After(60 * time.Second)
 	for total < 2_000_000 {
 		select {
 		case w := <-windows:
@@ -78,9 +105,10 @@ func TestEngineCPUByKind(t *testing.T) {
 			unattributed += w.Kinds[unattributedCPU]
 			total += w.ProcessUS
 		case <-deadline:
-			t.Fatalf("windows covered %d µs of CPU, not the 3 s spun", total)
+			t.Fatalf("windows covered %d µs of CPU in 60 s, short of the 2 s the spinning goroutines were to give", total)
 		}
 	}
+	stopSpinning()
 	require.Greater(t, merge, total/5, "the merge goroutines' share: merge %d, unattributed %d, total %d", merge, unattributed, total)
 	require.Greater(t, unattributed, total/5, "the unlabeled goroutine's share: merge %d, unattributed %d, total %d", merge, unattributed, total)
 }

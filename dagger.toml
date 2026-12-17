@@ -305,6 +305,7 @@ clients = ["github.com/dagger/wolfi@fdec349f9aad840f2853bc2e6534f2555788da04"]
 
 [sdks.dang.scopes.".dagger/modules/tini"]
 is-module = true
+clients = ["github.com/dagger/wolfi@fdec349f9aad840f2853bc2e6534f2555788da04"]
 
 [sdks.dang.scopes."cmd/codegen"]
 is-module = true

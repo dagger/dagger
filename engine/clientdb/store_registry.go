@@ -127,7 +127,7 @@ func (r *DBs) OpenHeld(ctx context.Context, clientID string) (*DB, error) {
 }
 
 func (r *DBs) openIndexed(ctx context.Context, clientID string, hold bool) (*DB, error) {
-	store, err := r.openStoreRef(ctx, clientID, hold)
+	store, _, err := r.openStoreRef(ctx, clientID, hold)
 	if err != nil {
 		return nil, err
 	}
@@ -145,13 +145,40 @@ func (r *DBs) openIndexed(ctx context.Context, clientID string, hold bool) (*DB,
 // rows; the selectors that answer from the indexes must not be used through
 // it. Close the reference when done with it.
 func (r *DBs) OpenForAppend(ctx context.Context, clientID string) (*DB, error) {
+	store, _, err := r.openStoreRef(ctx, clientID, false)
+	return store, err
+}
+
+// OpenTimings says where an open spent its time, for a caller that reports
+// slow telemetry writes.
+type OpenTimings struct {
+	// LockWait is the time waiting for the client's store lock, which an
+	// open, close or removal of the same client's store holds.
+	LockWait time.Duration
+	// Open is the rest: the registry's mutex, and opening the files when the
+	// store was not open.
+	Open time.Duration
+}
+
+// OpenForAppendTimed is OpenForAppend, and also says where the open spent its
+// time.
+func (r *DBs) OpenForAppendTimed(ctx context.Context, clientID string) (*DB, OpenTimings, error) {
 	return r.openStoreRef(ctx, clientID, false)
 }
 
-func (r *DBs) openStoreRef(ctx context.Context, clientID string, hold bool) (*DB, error) {
+func (r *DBs) openStoreRef(ctx context.Context, clientID string, hold bool) (*DB, OpenTimings, error) {
+	lockStart := time.Now()
 	r.perStoreLock.Lock(clientID)
 	defer r.perStoreLock.Unlock(clientID)
+	timings := OpenTimings{LockWait: time.Since(lockStart)}
+	openStart := time.Now()
+	store, err := r.openStoreLocked(ctx, clientID, hold)
+	timings.Open = time.Since(openStart)
+	return store, timings, err
+}
 
+// openStoreLocked requires clientID's per-store lock.
+func (r *DBs) openStoreLocked(ctx context.Context, clientID string, hold bool) (*DB, error) {
 	r.mu.Lock()
 	if r.closed {
 		r.mu.Unlock()

@@ -180,9 +180,12 @@ func (build *Builder) goClientPayload(ctx context.Context) (*dagger.Directory, e
 	exportDriver := build.exportDriver()
 
 	// Installed here, for the image's platform, so no engine installs them:
-	// the engine copies in what the install added.
+	// the engine copies in what the install added. --no-cache keeps apk from
+	// storing the indexes it downloads in /var/cache/apk, which the image
+	// leaves empty: two builds could differ whenever Alpine republished an
+	// index between them.
 	toolchain := build.withRerun(core.NewContainer(dagger.ContainerOpts{Platform: build.platform}).From(distconsts.GoSDKGolangImage))
-	withGitAndSSH := toolchain.WithExec(append([]string{"apk", "add"}, settings.GoClientPayloadBasePackages...))
+	withGitAndSSH := toolchain.WithExec(append([]string{"apk", "add", "--no-cache"}, settings.GoClientPayloadBasePackages...))
 
 	return core.NewDirectory().
 		// apk's log records when the install ran, so it would make these

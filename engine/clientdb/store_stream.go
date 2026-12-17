@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"sort"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/dagger/dagger/engine/slog"
@@ -33,6 +34,19 @@ type AppendStats struct {
 	CapWaitDuration time.Duration
 	SpillLagRows    int
 	SpillLagBytes   int64
+
+	// Where the append spent its time, besides the cap wait: taking the
+	// stream's mutex, and running the in-memory index under it. The spiller's
+	// append to the stream's file (encoding the rows, writing and flushing
+	// them, and recording them in the file's index) is not the caller's time,
+	// except under the cap, but a long one explains a stalled spill.
+	// SpillAppendRunning is how long the spiller's current append has run when
+	// Append returned, zero when none runs, and SpillLastAppend how long its
+	// last one took.
+	LockWait           time.Duration
+	IndexDuration      time.Duration
+	SpillAppendRunning time.Duration
+	SpillLastAppend    time.Duration
 }
 
 type logStream[Row any] struct {
@@ -56,6 +70,17 @@ type logStream[Row any] struct {
 	indexed   bool
 	indexMu   sync.Mutex
 	indexedTo int64 // owned by the indexMu holder
+
+	// spillAppendStart is when the spiller's current append to its file began,
+	// in Unix nanoseconds, or 0 when none runs. spillLastAppend is how long the
+	// last one took, in nanoseconds. Both are for AppendStats.
+	spillAppendStart atomic.Int64
+	spillLastAppend  atomic.Int64
+
+	// testBeforeLock is a seam for a test of AppendStats.LockWait: Append calls
+	// it once the wait has begun to be timed, just before it takes mu. Tests
+	// install it while no append runs; production leaves it nil.
+	testBeforeLock func()
 
 	spillReq      chan struct{}
 	checkpointReq chan checkpointRequest
@@ -132,15 +157,20 @@ func (s *logStream[Row]) append(rows []Row) (AppendStats, error) {
 		}
 	}
 
+	lockStart := time.Now()
+	if s.testBeforeLock != nil {
+		s.testBeforeLock()
+	}
 	s.mu.Lock()
-	var capWaitDuration time.Duration
+	lockWait := time.Since(lockStart)
+	var capWaitDuration, indexDuration time.Duration
 	if err := s.stateErrLocked(); err != nil {
-		stats := s.appendStatsLocked(capWaitDuration)
+		stats := s.appendStatsLocked(capWaitDuration, lockWait, indexDuration)
 		s.mu.Unlock()
 		return stats, err
 	}
 	if len(rows) == 0 {
-		stats := s.appendStatsLocked(capWaitDuration)
+		stats := s.appendStatsLocked(capWaitDuration, lockWait, indexDuration)
 		s.mu.Unlock()
 		return stats, nil
 	}
@@ -154,13 +184,13 @@ func (s *logStream[Row]) append(rows []Row) (AppendStats, error) {
 		capWaitDuration += time.Since(waitStart)
 		s.capWaiters--
 		if err := s.stateErrLocked(); err != nil {
-			stats := s.appendStatsLocked(capWaitDuration)
+			stats := s.appendStatsLocked(capWaitDuration, lockWait, indexDuration)
 			s.mu.Unlock()
 			return stats, err
 		}
 	}
 	if int64(len(rows)) > maxStreamID-s.nextID {
-		stats := s.appendStatsLocked(capWaitDuration)
+		stats := s.appendStatsLocked(capWaitDuration, lockWait, indexDuration)
 		s.mu.Unlock()
 		return stats, fmt.Errorf("telemetry row ID space exhausted")
 	}
@@ -169,7 +199,9 @@ func (s *logStream[Row]) append(rows []Row) (AppendStats, error) {
 		s.nextID++
 	}
 	if s.indexed {
+		indexStart := time.Now()
 		s.index(rows)
+		indexDuration = time.Since(indexStart)
 	}
 	s.tail = append(s.tail, rows...)
 	s.tailSizes = append(s.tailSizes, sizes...)
@@ -191,14 +223,14 @@ func (s *logStream[Row]) append(rows []Row) (AppendStats, error) {
 			capWaitDuration += time.Since(waitStart)
 			if err := s.stateErrLocked(); err != nil {
 				s.capWaiters--
-				stats := s.appendStatsLocked(capWaitDuration)
+				stats := s.appendStatsLocked(capWaitDuration, lockWait, indexDuration)
 				s.mu.Unlock()
 				return stats, err
 			}
 		}
 		s.capWaiters--
 	}
-	stats := s.appendStatsLocked(capWaitDuration)
+	stats := s.appendStatsLocked(capWaitDuration, lockWait, indexDuration)
 	s.mu.Unlock()
 
 	if needSpill {
@@ -207,13 +239,26 @@ func (s *logStream[Row]) append(rows []Row) (AppendStats, error) {
 	return stats, nil
 }
 
-func (s *logStream[Row]) appendStatsLocked(capWaitDuration time.Duration) AppendStats {
-	return AppendStats{
+// spillStats says how long the spiller's current append to its file has run,
+// zero when none does, and how long its last one took.
+func (s *logStream[Row]) spillStats() (running, last time.Duration) {
+	if started := s.spillAppendStart.Load(); started != 0 {
+		running = time.Since(time.Unix(0, started))
+	}
+	return running, time.Duration(s.spillLastAppend.Load())
+}
+
+func (s *logStream[Row]) appendStatsLocked(capWaitDuration, lockWait, indexDuration time.Duration) AppendStats {
+	stats := AppendStats{
 		LastID:          s.nextID - 1,
 		CapWaitDuration: capWaitDuration,
 		SpillLagRows:    len(s.tail),
 		SpillLagBytes:   s.tailBytes,
+		LockWait:        lockWait,
+		IndexDuration:   indexDuration,
 	}
+	stats.SpillAppendRunning, stats.SpillLastAppend = s.spillStats()
+	return stats
 }
 
 func (s *logStream[Row]) Since(ctx context.Context, id int64, limit int) ([]Row, error) {
@@ -420,7 +465,12 @@ func (s *logStream[Row]) spillOnce(force bool) (bool, error) {
 	}
 	s.mu.Unlock()
 
-	if err := s.spill.append(rows); err != nil {
+	appendStart := time.Now()
+	s.spillAppendStart.Store(appendStart.UnixNano())
+	err := s.spill.append(rows)
+	s.spillLastAppend.Store(int64(time.Since(appendStart)))
+	s.spillAppendStart.Store(0)
+	if err != nil {
 		s.setFatal(err)
 		return false, err
 	}

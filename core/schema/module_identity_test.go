@@ -2,8 +2,11 @@ package schema
 
 import (
 	"context"
+	"errors"
+	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 
@@ -140,6 +143,10 @@ func TestModuleLoadedLazilyIsNotAnEagerClients(t *testing.T) {
 // module, as the load stops the prebuild it no longer needs, still keeps
 // the module to its session: the load reads what it made only once the
 // prebuild has stopped.
+//
+// A load that stops a prebuild before it has started skips it, and a module
+// without dependencies loads at once, so the module here has a dependency
+// whose load waits for the prebuild to start.
 func TestModuleLoadKeepsAPrebuildsLateReadInItsSession(t *testing.T) {
 	t.Parallel()
 	ctx, cache, srv, _ := prebuildTestEnv(t, "first")
@@ -150,7 +157,20 @@ func TestModuleLoadKeepsAPrebuildsLateReadInItsSession(t *testing.T) {
 			return "read", nil
 		}).WithInput(dagql.PerCallInput),
 	}.Install(srv)
+	prebuildStarted := make(chan struct{})
+	var startOnce sync.Once
+	depSDK := &prebuildTestSDK{runtime: func(ctx context.Context) error {
+		select {
+		case <-prebuildStarted:
+			return nil
+		case <-time.After(30 * time.Second):
+			return errors.New("the dependency finished loading before the module's prebuild started")
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}}
 	sdk := &prebuildTestSDK{prebuild: func(ctx context.Context) error {
+		startOnce.Do(func() { close(prebuildStarted) })
 		<-ctx.Done()
 		var read dagql.String
 		if err := srv.Select(context.WithoutCancel(ctx), srv.Root(), &read, dagql.Selector{Field: "perCallProbe"}); err != nil {
@@ -159,11 +179,13 @@ func TestModuleLoadKeepsAPrebuildsLateReadInItsSession(t *testing.T) {
 		return ctx.Err()
 	}}
 
-	_, err := selectAsModule(ctx, srv, prebuildTestSource(t, ctx, cache, srv, "first", "late", sdk))
+	dep := prebuildTestSource(t, ctx, cache, srv, "first", "dep", depSDK)
+	_, err := selectAsModule(ctx, srv, prebuildTestSource(t, ctx, cache, srv, "first", "late", sdk, dep))
 	require.NoError(t, err)
 	require.EqualValues(t, 1, probes.Load(), "the prebuild read once the load stopped it")
 	later := withClient(ctx, "later", "later")
-	mod, err := selectAsModule(later, srv, prebuildTestSource(t, later, cache, srv, "later", "late", sdk))
+	laterDep := prebuildTestSource(t, later, cache, srv, "later", "dep", depSDK)
+	mod, err := selectAsModule(later, srv, prebuildTestSource(t, later, cache, srv, "later", "late", sdk, laterDep))
 	require.NoError(t, err)
 	require.False(t, mod.HitCache(), "the later session loads the module itself")
 }
