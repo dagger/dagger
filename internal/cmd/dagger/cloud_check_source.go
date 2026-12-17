@@ -135,7 +135,7 @@ func setWorkspaceAutocheckState(ctx context.Context, remote workspaceRemoteAddre
 			if err := findGitLabCheckSource(ctx, client, &current); err != nil {
 				return workspaceAutocheckState{}, err
 			}
-		} else if err := client.EnsureCloudChecksAccess(ctx, current.OrgName); err != nil {
+		} else if err := client.EnsureCloudChecksAccess(ctx, current.OrgID, current.OrgName); err != nil {
 			return workspaceAutocheckState{}, err
 		}
 		if current.Triggers && current.DefaultBranch && current.PullRequest {
@@ -207,7 +207,7 @@ func findGitHubCheckSource(ctx context.Context, client *cloudapi.Client, state *
 			return err
 		}
 	}
-	if err := client.EnsureCloudChecksAccess(ctx, org.Name); err != nil {
+	if err := client.EnsureCloudChecksAccess(ctx, org.ID, org.Name); err != nil {
 		return err
 	}
 	state.OrgID, state.OrgName = org.ID, org.Name
@@ -227,7 +227,7 @@ func findGitLabCheckSource(ctx context.Context, client *cloudapi.Client, state *
 			return err
 		}
 	}
-	if err := client.EnsureCloudChecksAccess(ctx, org.Name); err != nil {
+	if err := client.EnsureCloudChecksAccess(ctx, org.ID, org.Name); err != nil {
 		return err
 	}
 	settings, err := cloudIntegrationURL(org.Name, "gitlab")
@@ -325,7 +325,7 @@ func findEntireCheckSource(ctx context.Context, client *cloudapi.Client, state *
 	if err != nil {
 		return err
 	}
-	if err := client.EnsureCloudChecksAccess(ctx, org.Name); err != nil {
+	if err := client.EnsureCloudChecksAccess(ctx, org.ID, org.Name); err != nil {
 		return err
 	}
 	state.OrgID, state.OrgName = org.ID, org.Name

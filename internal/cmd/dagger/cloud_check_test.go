@@ -80,8 +80,8 @@ type fakeCloudChecks struct {
 	variables  map[string]map[string]any
 }
 
-const checksAllowed = `{"org":{"cloudChecksAccess":{"allowed":true,"message":null}}}`
-const checksDenied = `{"org":{"cloudChecksAccess":{"allowed":false,"message":"Contact support for access."}}}`
+const checksAllowed = `{"org":{"id":"org","cloudChecksAccess":{"allowed":true,"message":null}}}`
+const checksDenied = `{"org":{"id":"org","cloudChecksAccess":{"allowed":false,"message":"Contact support for access."}}}`
 
 func startFakeCloudChecks(t *testing.T, respond func(operation string, variables map[string]any) string) *fakeCloudChecks {
 	t.Helper()
@@ -156,7 +156,9 @@ func TestCloudChecksOnGitHub(t *testing.T) {
 		repositories string
 		sources      string
 		access       string
+		update       string
 		wantError    string
+		exactError   bool
 		wantQueries  []string
 		wantSetting  map[string]any
 	}{
@@ -190,28 +192,44 @@ func TestCloudChecksOnGitHub(t *testing.T) {
 			repositories: fmt.Sprintf(claimed, `{"repo":"github.com/example/project","effectiveRunChecksOnDefaultBranch":true,"effectiveRunChecksOnPullRequest":true}`),
 			access:       checksDenied,
 			wantError:    "Contact support for access.",
+			exactError:   true,
 			wantQueries:  []string{"GetUserRepositories", "GetCloudChecksAccess"},
+		},
+		{
+			name:         "decision for another organization cannot enable checks",
+			repositories: fmt.Sprintf(claimed, `{"repo":"github.com/example/project"}`),
+			access:       `{"org":{"id":"another","cloudChecksAccess":{"allowed":true}}}`,
+			wantError:    "organization ID",
+			wantQueries:  []string{"GetUserRepositories", "GetCloudChecksAccess"},
+		},
+		{
+			name:         "a rejected settings update cannot report success",
+			repositories: fmt.Sprintf(claimed, `{"repo":"github.com/example/project"}`),
+			update:       `{"updateOrgRepoSettings":false}`,
+			wantError:    "did not confirm",
+			wantQueries:  []string{"GetUserRepositories", "GetCloudChecksAccess", "UpdateOrgRepoSettings"},
 		},
 		{
 			name:         "missing decision cannot enable checks",
 			repositories: fmt.Sprintf(claimed, `{"repo":"github.com/example/project"}`),
-			access:       `{"org":{}}`,
+			access:       `{"org":{"id":"org"}}`,
 			wantError:    "could not confirm Cloud Checks access",
 			wantQueries:  []string{"GetUserRepositories", "GetCloudChecksAccess"},
 		},
 		{
-			name:         "a query error cannot enable checks",
+			name:         "an older API cannot confirm access",
 			repositories: fmt.Sprintf(claimed, `{"repo":"github.com/example/project"}`),
-			access:       `{"errors":[{"message":"access lookup failed"}]}`,
-			wantError:    "access lookup failed",
+			access:       `{"errors":[{"message":"Cannot query field cloudChecksAccess on type Org."}]}`,
+			wantError:    "Cannot query field cloudChecksAccess",
 			wantQueries:  []string{"GetUserRepositories", "GetCloudChecksAccess"},
 		},
 		{
 			name:         "billing instructions are shown before claiming",
 			repositories: `{"user":{"repositories":[]}}`,
 			sources:      `{"sources":[{"id":"installation","name":"example","orgId":"org","orgName":"example"}]}`,
-			access:       `{"org":{"cloudChecksAccess":{"allowed":false,"message":"Trial expired.\n\n  dagger cloud billing"}}}`,
+			access:       `{"org":{"id":"org","cloudChecksAccess":{"allowed":false,"message":"Trial expired.\n\n  dagger cloud billing"}}}`,
 			wantError:    "Trial expired.\n\n  dagger cloud billing",
+			exactError:   true,
 			wantQueries:  []string{"GetUserRepositories", "GetSources", "User", "GetCloudChecksAccess"},
 		},
 	} {
@@ -233,15 +251,19 @@ func TestCloudChecksOnGitHub(t *testing.T) {
 					}
 					return checksAllowed
 				case "UpdateOrgRepoSettings":
+					if tc.update != "" {
+						return tc.update
+					}
 					return `{"updateOrgRepoSettings":true}`
 				}
 				return ""
 			})
 			out, err := runCloudChecksOn(t, true, "github.com/example/project")
 			if tc.wantError != "" {
-				require.ErrorContains(t, err, tc.wantError)
-				if tc.access == checksDenied || strings.Contains(tc.wantError, "dagger cloud billing") {
+				if tc.exactError {
 					require.EqualError(t, err, tc.wantError)
+				} else {
+					require.ErrorContains(t, err, tc.wantError)
 				}
 				require.Empty(t, out)
 			} else {

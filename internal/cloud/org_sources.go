@@ -242,6 +242,7 @@ func (c *Client) GitHubOAuthURL(ctx context.Context, redirectURI string) (string
 const getCloudChecksAccessOperation = `
 query GetCloudChecksAccess($org: String!) {
 	org(name: $org) {
+		id
 		cloudChecksAccess {
 			allowed
 			message
@@ -252,9 +253,10 @@ query GetCloudChecksAccess($org: String!) {
 
 // EnsureCloudChecksAccess returns Cloud's instructions if the organization
 // cannot enable checks. Repository access is verified separately.
-func (c *Client) EnsureCloudChecksAccess(ctx context.Context, orgName string) error {
+func (c *Client) EnsureCloudChecksAccess(ctx context.Context, orgID, orgName string) error {
 	var data struct {
 		Org *struct {
+			ID                string `json:"id"`
 			CloudChecksAccess struct {
 				Allowed bool   `json:"allowed"`
 				Message string `json:"message"`
@@ -266,6 +268,10 @@ func (c *Client) EnsureCloudChecksAccess(ctx context.Context, orgName string) er
 	}
 	if data.Org == nil {
 		return fmt.Errorf("lookup Cloud org %q: org %q not found", orgName, orgName)
+	}
+	// The selected name can be stale. The settings update uses the ID.
+	if orgID == "" || data.Org.ID != orgID {
+		return fmt.Errorf("the organization ID for %q does not match the selected organization", orgName)
 	}
 	access := data.Org.CloudChecksAccess
 	if access.Allowed {

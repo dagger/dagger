@@ -1,6 +1,9 @@
 package cloud
 
-import "context"
+import (
+	"context"
+	"errors"
+)
 
 type RepoSetting struct {
 	Repo     string `json:"repo"`
@@ -130,8 +133,14 @@ func (c *Client) UpdateOrgRepoSettings(ctx context.Context, orgID string, settin
 	var data struct {
 		UpdateOrgRepoSettings bool `json:"updateOrgRepoSettings"`
 	}
-	return c.doGraphQL(ctx, "UpdateOrgRepoSettings", updateOrgRepoSettingsOperation, map[string]any{
+	if err := c.doGraphQL(ctx, "UpdateOrgRepoSettings", updateOrgRepoSettingsOperation, map[string]any{
 		"org":      orgID,
 		"settings": settings,
-	}, &data)
+	}, &data); err != nil {
+		return err
+	}
+	if !data.UpdateOrgRepoSettings {
+		return errors.New("the server did not confirm the repository settings update")
+	}
+	return nil
 }
