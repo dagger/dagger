@@ -3,8 +3,11 @@ package schema
 import (
 	"context"
 	"fmt"
+	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"sync"
 	"sync/atomic"
 	"testing"
 
@@ -20,6 +23,12 @@ type liveDefaultLLMServer struct {
 	revision        string
 	sessionContexts atomic.Int64
 	moduleLookups   atomic.Int64
+	serviceLookups  atomic.Int64
+}
+
+func (s *liveDefaultLLMServer) Services(context.Context) (*core.Services, error) {
+	s.serviceLookups.Add(1)
+	return core.NewServices(), nil
 }
 
 func (s *liveDefaultLLMServer) CurrentModule(ctx context.Context) (dagql.ObjectResult[*core.Module], error) {
@@ -111,6 +120,86 @@ func TestLLMStepsRetainCredentialSource(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestCodexStreamResetDuringLoop(t *testing.T) {
+	const (
+		call      = `data: {"type":"response.output_item.done","item":{"type":"function_call","call_id":"call_1","name":"ListServices","arguments":"{}"}}` + "\n\n"
+		completed = `data: {"type":"response.completed","response":{"status":"completed","usage":{"output_tokens":3}}}` + "\n\n"
+	)
+	var mu sync.Mutex
+	var bodies []string
+	provider := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.ProtoMajor != 2 || r.URL.Path != "/backend-api/codex/responses" {
+			t.Errorf("unexpected request: %s %s", r.Proto, r.URL.Path)
+		}
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			t.Error(err)
+		}
+		mu.Lock()
+		bodies = append(bodies, string(body))
+		n := len(bodies)
+		mu.Unlock()
+		w.Header().Set("Content-Type", "text/event-stream")
+		switch n {
+		case 1:
+			// A reset after completion must not replay this tool request.
+			_, _ = io.WriteString(w, call+completed)
+		case 2:
+			// Even a complete tool item is speculative until the response ends.
+			_, _ = io.WriteString(w, `data: {"type":"response.output_text.delta","delta":"discard"}`+"\n\n"+call)
+		case 3:
+			_, _ = io.WriteString(w, `data: {"type":"response.output_text.delta","delta":"done"}`+"\n\n"+completed)
+			return
+		default:
+			http.Error(w, "unexpected retry", http.StatusBadRequest)
+			return
+		}
+		w.(http.Flusher).Flush()
+		// Aborting a flushed HTTP/2 handler sends RST_STREAM(INTERNAL_ERROR).
+		panic(http.ErrAbortHandler)
+	}))
+	provider.EnableHTTP2 = true
+	provider.StartTLS()
+	defer provider.Close()
+
+	config := &engine.LLMConfig{DefaultProvider: "openai-codex", DefaultModel: "gpt-5", Providers: map[string]*engine.LLMProviderConfig{
+		"openai-codex": {AuthToken: "env://OPENAI_CODEX_AUTH_TOKEN"},
+	}}
+	ctx, dag, srv := newLiveLLMMetadataTest(t, false, config, &llmAuthSecrets{vars: map[string]string{"env://OPENAI_CODEX_AUTH_TOKEN": "test"}})
+	var llm dagql.ObjectResult[*core.LLM]
+	require.NoError(t, dag.Select(ctx, dag.Root(), &llm,
+		dagql.Selector{Field: "llm"},
+		dagql.Selector{Field: "withPrompt", Args: []dagql.NamedInput{{Name: "prompt", Value: dagql.NewString("list services")}}},
+	))
+	// Codex has a fixed base URL. Route it to the test peer instead.
+	transport := provider.Client().Transport.(*http.Transport).Clone()
+	transport.TLSClientConfig.ServerName = "example.com"
+	transport.DialContext = func(ctx context.Context, network, _ string) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, network, provider.Listener.Addr().String())
+	}
+	defer transport.CloseIdleConnections()
+	old := http.DefaultTransport
+	http.DefaultTransport = transport
+	defer func() { http.DefaultTransport = old }()
+
+	result, err := llm.Self().Loop(ctx, llm, 2, 0)
+	require.NoError(t, err)
+	mu.Lock()
+	defer mu.Unlock()
+	require.Len(t, bodies, 3)
+	require.EqualValues(t, 1, srv.serviceLookups.Load(), "ListServices must run exactly once")
+	require.Contains(t, bodies[1], "function_call_output")
+	require.JSONEq(t, bodies[1], bodies[2])
+	msgs := result.Self().Messages
+	require.Len(t, msgs, 4)
+	require.Equal(t, core.LLMContentToolCall, msgs[1].Content[0].Kind)
+	require.Equal(t, core.LLMContentToolResult, msgs[2].Content[0].Kind)
+	require.False(t, msgs[2].Content[0].Errored)
+	require.Len(t, msgs[3].Content, 1)
+	require.Equal(t, "done", msgs[3].TextContent())
+	require.EqualValues(t, 3, msgs[3].TokenUsage.OutputTokens)
 }
 
 func TestLLMMetadataWithoutCredentials(t *testing.T) {

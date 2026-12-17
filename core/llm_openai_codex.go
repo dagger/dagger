@@ -18,6 +18,7 @@ import (
 	"github.com/openai/openai-go/v3/responses"
 	"github.com/openai/openai-go/v3/shared"
 	"go.opentelemetry.io/otel/metric"
+	"golang.org/x/net/http2"
 )
 
 // OpenAIResponsesClient uses the OpenAI Responses API, either against
@@ -144,14 +145,21 @@ func newOpenAIResponsesClient(endpoint *LLMEndpoint) *OpenAIResponsesClient {
 
 var _ LLMClient = (*OpenAIResponsesClient)(nil)
 
-// IsRetryable reports whether a failed turn is worth resending. The ChatGPT
-// backend gives no reliable signal to key off, and the SDK already retries
-// OpenAI's own API internally, so nothing is retried here; a rejected
-// credential is the one exception and is handled centrally, since resending
-// only helps once the credential has been re-resolved (see
-// sendQueryWithRetry).
+var errResponsesStreamReset = errors.New("OpenAI Responses stream reset before completion")
+
+// The SDK handles request retries, but not failures reading an established
+// stream. Only retry a peer reset of an unfinished response. Credential
+// rejection is handled separately in sendQueryWithRetry.
 func (c *OpenAIResponsesClient) IsRetryable(err error) bool {
-	return false
+	return errors.Is(err, errResponsesStreamReset)
+}
+
+func isPeerInternalReset(err error) bool {
+	// net/http supports errors.As into x/net/http2.StreamError. Its sentinel
+	// distinguishing a peer RST_STREAM from a local error is unexported.
+	var reset http2.StreamError
+	return errors.As(err, &reset) && reset.Code == http2.ErrCodeInternal &&
+		reset.Cause != nil && reset.Cause.Error() == "received from peer"
 }
 
 //nolint:gocyclo // streaming response handling is clearest as one protocol state machine
@@ -370,6 +378,7 @@ func (c *OpenAIResponsesClient) SendQuery(ctx context.Context, history []*LLMMes
 		if c.codex {
 			c.recordTurnState(cacheKey, turn, httpResp)
 		}
+	streamEvents:
 		for stream.Next() {
 			event := stream.Current()
 			switch event.Type {
@@ -383,11 +392,18 @@ func (c *OpenAIResponsesClient) SendQuery(ctx context.Context, history []*LLMMes
 				return nil, finishedError(event.AsResponseIncomplete().Response)
 			case "response.failed":
 				return nil, finishedError(event.AsResponseFailed().Response)
+			case "error":
+				return nil, fmt.Errorf("OpenAI Responses error: %s", event.AsError().Message)
 			case "response.completed":
 				handleCompleted(event.AsResponseCompleted().Response)
+				// A reset while waiting for EOF must not replay a completed response.
+				break streamEvents
 			}
 		}
 		if err := stream.Err(); err != nil {
+			if httpResp != nil && httpResp.StatusCode == http.StatusOK && isPeerInternalReset(err) {
+				return nil, fmt.Errorf("%w: %w", errResponsesStreamReset, err)
+			}
 			if c.codex {
 				return nil, codexAPIError(err)
 			}
