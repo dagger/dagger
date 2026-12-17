@@ -7979,7 +7979,8 @@ func (c *Cache) getOrInitCallTakingOver(
 	attempt := req
 	for takeovers := 0; ; {
 		res, err := c.getOrInitCallInner(ctx, sessionID, resolver, attempt, fn, profOp)
-		//nolint:errorlint // only the bare signal releases the caller: joined with another failure, it is that failure's to return
+		// Only the bare signal releases the caller: joined with another
+		// failure, it is that failure's to return.
 		if err == errJoinedCallDeclinedReuse {
 			if ctx.Err() != nil {
 				// The caller left as well: the call isn't its to make.
