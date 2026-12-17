@@ -221,61 +221,86 @@ jobs:
           echo "_EXPERIMENTAL_DAGGER_RUNNER_HOST=${RUNNER_HOST}" >> $GITHUB_ENV
         shell: bash
 
-      # setup-docker-macos-action runs an explicit `brew update`, which
-      # refreshes Homebrew and every tap on the runner image, so any one fetch
-      # failing fails this job. No step in the action depends on the update:
-      # Lima and Colima come from GitHub releases, and it installs the Docker
-      # formulae with HOMEBREW_NO_AUTO_UPDATE, so they then install from the
-      # runner image's cached Homebrew data. HOMEBREW_NO_AUTO_UPDATE doesn't
-      # stop an explicit `brew update`, so shadow brew for the action and make
-      # only that subcommand a no-op.
-      - name: "Skip brew update in Install Docker"
-        run: |
-          shim="$RUNNER_TEMP/brew-shim"
-          mkdir -p "$shim"
-          real_brew="$(command -v brew)"
-          printf '%s\n' \
-            '#!/bin/bash' \
-            'if [ "${1:-}" = update ]; then' \
-            '  echo "Skipping brew update: taps are not refreshed in this job."' \
-            '  exit 0' \
-            'fi' \
-            "exec \"$real_brew\" \"\$@\"" > "$shim/brew"
-          chmod +x "$shim/brew"
-          echo "$shim" >> "$GITHUB_PATH"
-        shell: bash
+      # Docker for the provisioning tests: Lima and Colima for the Linux VM,
+      # and the Docker CLI, the only client the engine's image and container
+      # drivers use. All three are prebuilt release downloads. Homebrew no
+      # longer publishes bottles for Intel macOS, so installing the CLI with
+      # it builds Go, the CLI, Compose and Buildx from source: 11 to 20
+      # minutes. The engine image and the VM are both x86_64, so nothing
+      # needs QEMU.
       - name: "Install Docker"
-        uses: douglascamata/setup-docker-macos-action@v1.1.0
-        with:
-          lima: v1.2.2
         env:
-          HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: 1
-      - name: "Restore brew"
-        if: always()
-        run: rm -f "$RUNNER_TEMP/brew-shim/brew"
+          LIMA_VERSION: v1.2.2
+          COLIMA_VERSION: v0.10.3
+          DOCKER_VERSION: 29.10.2
+        run: |
+          set -euo pipefail
+          curl -fsSL "https://github.com/lima-vm/lima/releases/download/${LIMA_VERSION}/lima-${LIMA_VERSION#v}-Darwin-x86_64.tar.gz" | sudo tar -C /usr/local -xzf -
+          sudo curl -fsSLo /usr/local/bin/colima "https://github.com/abiosoft/colima/releases/download/${COLIMA_VERSION}/colima-Darwin-x86_64"
+          sudo chmod +x /usr/local/bin/colima
+          curl -fsSL "https://download.docker.com/mac/static/stable/x86_64/docker-${DOCKER_VERSION}.tgz" | sudo tar -C /usr/local/bin --strip-components=1 -xzf - docker/docker
+          colima start --cpu 4 --memory 14 --arch x86_64 --vm-type=vz --mount-type=virtiofs
+          docker version
         shell: bash
-      - uses: docker/setup-qemu-action@v3
 
-      - uses: actions/checkout@v4
-
-      - uses: actions/setup-go@v5
-        with:
-          go-version: "1.23"
       # The Go SDK waits at most 300s for the CLI to provision the engine, and a
-      # cold pull of the engine image into the Lima Docker VM can take nearly
-      # all of that. Pull the image here, outside that window. The provisioner
-      # skips its own pull when `docker image inspect` finds this exact ref:
-      # it uses the runner host with the docker-image:// scheme removed.
-      - name: "Pull engine image"
+      # cold pull of the engine image into the Lima Docker VM takes longer than
+      # that: about 25s to download, then 6 minutes to unpack 2 GB onto the
+      # VM's disk. Pull the image outside that window, in the background while
+      # the next steps prepare the SDKs, and wait for it before the tests. The
+      # provisioner skips its own pull when `docker image inspect` finds this
+      # exact ref: it uses the runner host with the docker-image:// scheme
+      # removed. The pull outlives this step: the runner stops it at the end of
+      # the job at the latest.
+      - name: "Start pulling engine image"
         run: |
           case "$_EXPERIMENTAL_DAGGER_RUNNER_HOST" in
             docker-image://*) ;;
             *) echo "unexpected runner host: $_EXPERIMENTAL_DAGGER_RUNNER_HOST" >&2; exit 1 ;;
           esac
           image="${_EXPERIMENTAL_DAGGER_RUNNER_HOST#docker-image://}"
-          time docker pull "$image"
-          docker image inspect "$image" --format '{{ .ID }}'
+          echo "ENGINE_IMAGE=$image" >> "$GITHUB_ENV"
+          # The pull must not hold this step's output open, or the step waits for it.
+          nohup sh -c 'start=$(date +%s); docker pull "$1"; rc=$?; echo "pull took $(( $(date +%s) - start ))s"; echo "$rc" > "$2/pull.rc"' \
+            sh "$image" "$RUNNER_TEMP" > "$RUNNER_TEMP/pull.log" 2>&1 < /dev/null &
         shell: bash
+
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.23"
+      - uses: yezz123/setup-uv@v4
+        with:
+          uv-version: "0.10.3"
+      - uses: actions/setup-node@v2
+        with:
+          node-version: 22
+      - uses: oven-sh/setup-bun@v1
+        with:
+          bun-version: 1.3.0
+
+      # Everything the tests need but the engine, while the image is pulled.
+      - name: "Prepare SDK tests"
+        run: |
+          # Builds the Go test binaries and runs no test.
+          (cd sdk/go && go test -count=1 -run '^$' ./...)
+          (cd sdk/python && uv sync)
+          (cd sdk/typescript && yarn install)
+        shell: bash
+
+      - name: "Wait for engine image pull"
+        timeout-minutes: 20
+        run: |
+          until [ -f "$RUNNER_TEMP/pull.rc" ]; do sleep 5; done
+          cat "$RUNNER_TEMP/pull.log"
+          rc=$(cat "$RUNNER_TEMP/pull.rc")
+          if [ "$rc" != 0 ]; then
+            echo "docker pull exited with $rc" >&2
+            exit "$rc"
+          fi
+          docker image inspect "$ENGINE_IMAGE" --format '{{ .ID }}'
+        shell: bash
+
       - name: "Test Go SDK"
         run: |
           cd sdk/go
@@ -284,30 +309,17 @@ jobs:
           # result cache, which setup-go restores: the artifact URLs stay
           # constant on PRs, so a restored test result can skip provisioning.
           go test -v -p 1 -count=1 -run TestProvision ./...
-
-      - uses: yezz123/setup-uv@v4
-        with:
-          uv-version: "0.10.3"
       - name: "Test Python SDK"
         run: |
           cd sdk/python
           uv run pytest -xm provision
-
-      - uses: actions/setup-node@v2
-        with:
-          node-version: 22
-      - uses: oven-sh/setup-bun@v1
-        with:
-          bun-version: 1.3.0
       - name: "Test TypeScript SDK (Node)"
         run: |
           cd sdk/typescript
-          yarn install
           yarn test:node -g 'Automatic Provisioned CLI Binary'
       - name: "Test TypeScript SDK (Bun)"
         run: |
           cd sdk/typescript
-          yarn install
           yarn test:bun -g 'Automatic Provisioned CLI Binary'
 
       - name: "ALWAYS print engine logs - especially useful on failure"
