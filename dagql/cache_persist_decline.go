@@ -10,11 +10,15 @@ import (
 type persistDeclineKey struct{}
 
 // persistDecline records that a call's resolver declined to persist its
-// result, and whether it also bound the result to its session
-// (BindToSession).
-type persistDecline struct{ declined, bound atomic.Bool }
+// result, whether it also bound the result to its session (BindToSession),
+// and whether it declined to have the result reused (DeclineReuse).
+type persistDecline struct {
+	declined, bound, reuseDeclined atomic.Bool
+}
 
 func (d *persistDecline) isDeclined() bool { return d != nil && d.declined.Load() }
+
+func (d *persistDecline) isReuseDeclined() bool { return d != nil && d.reuseDeclined.Load() }
 
 func (d *persistDecline) isBound() bool { return d != nil && d.bound.Load() }
 
@@ -49,4 +53,30 @@ func BindToSession(ctx context.Context) {
 		d.declined.Store(true)
 		d.bound.Store(true)
 	}
+}
+
+// DeclineReuse makes the call whose resolver runs under ctx stand alone: no
+// other call, in this session or another, is answered with its result or reads
+// what is computed from it, and what the call returns is no one's but its
+// caller's. A resolver calls it when its result depends on something the
+// call's key doesn't name, such as an answer the user gave. It implies
+// DeclinePersistence.
+//
+// Unlike a result that expires at once (ExpireBy), the result stays alive, so
+// the calls made on it are cached as any call is, under the result's own
+// recipe, which no other result shares: the recipe of a result that declined
+// reuse is its call's recipe with an input of its own, as PerCallInput gives
+// one to a call before it runs. A result the cache already holds (CacheBacked)
+// keeps its own expiry and recipe for every other caller, and this call isn't
+// taught to it.
+//
+// Like DeclinePersistence, it must be called with the resolver's own context,
+// and does nothing outside a resolver the cache runs.
+func DeclineReuse(ctx context.Context) {
+	d, _ := ctx.Value(persistDeclineKey{}).(*persistDecline)
+	if d == nil {
+		return
+	}
+	d.declined.Store(true)
+	d.reuseDeclined.Store(true)
 }
