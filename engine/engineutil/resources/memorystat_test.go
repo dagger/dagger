@@ -14,16 +14,46 @@ import (
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 )
 
-// memory.stat reaches only the workload export, with the time of memory.current.
+// memory.stat and memory.events reach only the workload export, with the time of
+// memory.current.
 func TestMemoryStatOnlyInWorkloadExport(t *testing.T) {
 	for _, tc := range []struct {
-		name string
-		stat string // empty: the cgroup has no memory.stat
-		want map[string]int64
+		name   string
+		stat   string // empty: the cgroup has no memory.stat
+		events string // empty: the cgroup has no memory.events
+		want   map[string]int64
 	}{
 		{
 			name: "memory.stat",
 			stat: "anon 1000\nfile 1800\nkernel 200\nactive_anon 900\ninactive_anon 100\nactive_file 800\ninactive_file 1000\nfile_dirty 4\n",
+			want: map[string]int64{
+				telemetry.MemoryCurrentBytes:     3000,
+				enginetel.MemoryAnonName:         1000,
+				enginetel.MemoryInactiveFileName: 1000,
+				"available memory.current":       1,
+				"available memory.stat":          1,
+			},
+		},
+		{
+			// A kill reaches the readings, with the counts so far.
+			name:   "memory.events with a kill",
+			stat:   "anon 1000\nfile 1800\ninactive_file 1000\n",
+			events: "low 0\nhigh 0\nmax 4\noom 3\noom_kill 2\noom_group_kill 0\n",
+			want: map[string]int64{
+				telemetry.MemoryCurrentBytes:     3000,
+				enginetel.MemoryAnonName:         1000,
+				enginetel.MemoryInactiveFileName: 1000,
+				enginetel.MemoryOOMName:          3,
+				enginetel.MemoryOOMKillName:      2,
+				"available memory.current":       1,
+				"available memory.stat":          1,
+			},
+		},
+		{
+			// No kill, no reading: the counts of a cgroup that had none add no rows.
+			name:   "memory.events without a kill",
+			stat:   "anon 1000\nfile 1800\ninactive_file 1000\n",
+			events: "low 0\nhigh 0\nmax 0\noom 0\noom_kill 0\n",
 			want: map[string]int64{
 				telemetry.MemoryCurrentBytes:     3000,
 				enginetel.MemoryAnonName:         1000,
@@ -46,6 +76,9 @@ func TestMemoryStatOnlyInWorkloadExport(t *testing.T) {
 			require.NoError(t, os.WriteFile(filepath.Join(cgroup, memoryCurrentFile), []byte("3000\n"), 0o600))
 			if tc.stat != "" {
 				require.NoError(t, os.WriteFile(filepath.Join(cgroup, memoryStatFile), []byte(tc.stat), 0o600))
+			}
+			if tc.events != "" {
+				require.NoError(t, os.WriteFile(filepath.Join(cgroup, memoryEventsFile), []byte(tc.events), 0o600))
 			}
 			reader := sdkmetric.NewManualReader()
 			readings := enginetel.NewWorkloadReadings(time.Second)
