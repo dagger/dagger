@@ -78,7 +78,8 @@ func workloadSpanAttribute(key attribute.Key) bool {
 		telemetryattrs.CacheFollowsFromInputsAttr, telemetryattrs.CacheReuseDeclinedAttr,
 		telemetryattrs.WcprofOpKindAttr, telemetryattrs.WcprofParentAttr,
 		telemetryattrs.TelemetryOriginClientIDAttr, ExecutionInternalAttr,
-		telemetryattrs.ExecutionContentPreferredDigestAttr:
+		telemetryattrs.ExecutionContentPreferredDigestAttr,
+		telemetryattrs.ExecutionMemoryOOMKillAttr, telemetryattrs.ExecutionMemoryOOMAttr:
 		return true
 	default:
 		return false
