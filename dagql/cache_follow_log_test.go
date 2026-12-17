@@ -176,9 +176,10 @@ func TestASaveLogsTheUnitsItWritesAndDeletesWhileAFollowerIsAttached(t *testing.
 	storedPersistenceTestMerge(t, ctx, cloud, a)
 	require.NoError(t, cloud.Checkpoint(ctx))
 	require.Empty(t, saveLogOf(t, ctx, cloud), "no follower is attached: the save writes no log")
-	_, ok, err := cloud.pdb.SelectMetaValue(ctx, persistdb.MetaKeySaveSeq)
+	last, ok, err := cloud.pdb.SelectMetaValue(ctx, persistdb.MetaKeySaveSeq)
 	require.NoError(t, err)
-	require.False(t, ok, "and it numbers no save")
+	require.True(t, ok)
+	require.Equal(t, "1", last, "but it numbers the save: a follower that did not read it finds the log missing it")
 
 	detach, err := cloud.AttachFollower(ctx)
 	require.NoError(t, err)
@@ -193,10 +194,10 @@ func TestASaveLogsTheUnitsItWritesAndDeletesWhileAFollowerIsAttached(t *testing.
 	after := saveLogUnits(t, ctx, cloud.sqlDB)
 	saves := saveLogOf(t, ctx, cloud)
 	require.Len(t, saves, 1)
-	written, gone := checkSaveLog(t, saves[1], 1, before, after)
+	written, gone := checkSaveLog(t, saves[2], 2, before, after)
 	require.NotEmpty(t, written, "the save wrote the new value's units")
 	require.Empty(t, gone)
-	require.Equal(t, cloud.PersistedWritten(), saveLogRowsCount(saves[1], persistdb.SaveLogResult, false), "the log names the entries the save counts as written")
+	require.Equal(t, cloud.PersistedWritten(), saveLogRowsCount(saves[2], persistdb.SaveLogResult, false), "the log names the entries the save counts as written")
 
 	// A value that goes: its entries are collected once the last holding goes.
 	before = after
@@ -208,19 +209,19 @@ func TestASaveLogsTheUnitsItWritesAndDeletesWhileAFollowerIsAttached(t *testing.
 	require.NoError(t, cloud.Checkpoint(ctx))
 	after = saveLogUnits(t, ctx, cloud.sqlDB)
 	saves = saveLogOf(t, ctx, cloud)
-	_, gone = checkSaveLog(t, saves[2], 2, before, after)
+	_, gone = checkSaveLog(t, saves[3], 3, before, after)
 	require.NotEmpty(t, gone, "the save deleted the value's entries")
-	require.Positive(t, saveLogRowsCount(saves[2], persistdb.SaveLogResult, true))
+	require.Positive(t, saveLogRowsCount(saves[3], persistdb.SaveLogResult, true))
 
 	// A save that changes nothing.
-	for seq := int64(3); seq <= 4; seq++ {
+	for seq := int64(4); seq <= 5; seq++ {
 		before = after
 		require.NoError(t, cloud.Checkpoint(ctx))
 		after = saveLogUnits(t, ctx, cloud.sqlDB)
 		saves = saveLogOf(t, ctx, cloud)
 		checkSaveLog(t, saves[seq], seq, before, after)
 	}
-	require.Equal(t, []persistdb.SaveLogRow{{Seq: 4, Kind: persistdb.SaveLogSave}}, saves[4], "a save that changed nothing names itself alone")
+	require.Equal(t, []persistdb.SaveLogRow{{Seq: 5, Kind: persistdb.SaveLogSave}}, saves[5], "a save that changed nothing names itself alone")
 	require.Equal(t, before, after)
 }
 
@@ -332,14 +333,14 @@ func TestTheSaveLogIsKeptWhileAFollowerIsAttached(t *testing.T) {
 	d, _ := mergeTestSource(t, "log-kept-d", "value")
 	storedPersistenceTestMerge(t, ctx, cloud, d)
 	require.NoError(t, cloud.Checkpoint(ctx))
-	require.Equal(t, []int64{3}, saveLogSeqs(t, ctx, cloud))
+	require.Equal(t, []int64{4}, saveLogSeqs(t, ctx, cloud), "the save before it, which logged nothing, has its number")
 	// The close makes a save of its own, as the last follower to attach, which
 	// has not detached, would read it.
 	require.NoError(t, cloud.Close(ctx))
 	again()
 	ctx, cloud = storedPersistenceTestCloud(t, path)
 	defer func() { require.NoError(t, cloud.Close(ctx)) }()
-	require.Equal(t, []int64{3, 4}, saveLogSeqs(t, ctx, cloud), "the save the close made is in the log the next open finds")
+	require.Equal(t, []int64{4, 5}, saveLogSeqs(t, ctx, cloud), "the save the close made is in the log the next open finds")
 	stale()
 	last, err := cloud.AttachFollower(ctx)
 	require.NoError(t, err)
@@ -347,7 +348,7 @@ func TestTheSaveLogIsKeptWhileAFollowerIsAttached(t *testing.T) {
 	e, _ := mergeTestSource(t, "log-kept-e", "value")
 	storedPersistenceTestMerge(t, ctx, cloud, e)
 	require.NoError(t, cloud.Checkpoint(ctx))
-	require.Equal(t, []int64{5}, saveLogSeqs(t, ctx, cloud), "the next save has the next number after the close's, and the rows an earlier open left are gone")
+	require.Equal(t, []int64{6}, saveLogSeqs(t, ctx, cloud), "the next save has the next number after the close's, and the rows an earlier open left are gone")
 }
 
 // saveLogSeqs are the numbers of the saves the log names, in order.

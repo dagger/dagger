@@ -8,9 +8,12 @@ import (
 	"strings"
 )
 
-// MetaKeySaveSeq is the number of the last save that wrote the save log. Only
-// a save that writes the log counts, so a store that never had a follower
-// has none.
+// MetaKeySaveSeq is the number of the last save a blob-backed cache made of the
+// store. Every save counts, whether it wrote the save log or not, so that a
+// reader that holds the store as of one save finds out that a save it has not
+// read left no log: the log names each save it holds (SaveLogSave), and a
+// number without one is a save that wrote none. A store that was never saved
+// by such a cache has none.
 const MetaKeySaveSeq = "save_seq"
 
 // The kinds of unit the save log names.
@@ -18,7 +21,7 @@ const (
 	// SaveLogSave is a save, by its number in the row's seq. Each save that
 	// writes the log writes one, so that a reader finds the saves in a
 	// range of numbers whole, and none missing, even when a save wrote or
-	// deleted no unit.
+	// deleted no unit: a number with none is a save that wrote no log.
 	SaveLogSave = iota
 	// SaveLogResult is an entry, by its number in id.
 	SaveLogResult

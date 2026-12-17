@@ -15,7 +15,9 @@ import (
 // a copy of it in step: the save log (persistdb.SaveLogRow) names, for each
 // save after the attach, the units the save wrote or deleted, in the
 // transaction that wrote them. A save made while no follower is attached
-// writes none, so the cache's saves cost what they did before.
+// writes none of that, and only counts itself, so the cache's saves cost
+// what they did before but for one number: a follower that has not read it
+// finds the log missing the save, and is discarded.
 //
 // It returns once no save is running that would not record: a follower that
 // reads the store after AttachFollower returns finds every later save's units
@@ -83,24 +85,22 @@ func (c *Cache) detachFollower() {
 	}
 }
 
-// writeSaveLog writes the save's log, on the save's transaction q, when a
-// follower is attached, after it deletes what the log holds when it is to
-// (saveLogReset): the next save number (persistdb.MetaKeySaveSeq) and a
-// row for the save and for each unit it wrote or deleted. It runs after the
-// save wrote its rows, so that it names the entries whose records it found
-// unchanged no more than the save names them in its count.
+// writeSaveLog counts the save, on the save's transaction q, and writes its log
+// when a follower is attached, after it deletes what the log holds when it
+// is to (saveLogReset): the next save number (persistdb.MetaKeySaveSeq),
+// and for a save that logs a row for the save and for each unit it wrote or
+// deleted. It runs after the save wrote its rows, so that it names the
+// entries whose records it found unchanged no more than the save names them
+// in its count.
 //
 // own says the transaction is the cache's own database's: a save of the cache's
 // state into another database, as a test makes to compare a full save, writes
 // no log and leaves the cache's flags alone.
 func (c *Cache) writeSaveLog(ctx context.Context, q *persistdb.Queries, snapshot *persistStateSnapshot, own bool) error {
-	if !own {
+	if !own || !c.blobBacked {
 		return nil
 	}
 	attached := c.followers.Load() > 0
-	if !attached && !c.saveLogReset {
-		return nil
-	}
 	if c.saveLogReset {
 		// The first save after an attach, and the first after the last
 		// detach, delete what the log holds. A row an earlier process left
@@ -110,9 +110,6 @@ func (c *Cache) writeSaveLog(ctx context.Context, q *persistdb.Queries, snapshot
 			return fmt.Errorf("delete the save log: %w", err)
 		}
 		snapshot.clearedSaveLog = true
-	}
-	if !attached {
-		return nil
 	}
 	var seq int64
 	last, ok, err := q.SelectMetaValue(ctx, persistdb.MetaKeySaveSeq)
@@ -127,6 +124,9 @@ func (c *Cache) writeSaveLog(ctx context.Context, q *persistdb.Queries, snapshot
 	seq++
 	if err := q.UpsertMeta(ctx, persistdb.MetaKeySaveSeq, strconv.FormatInt(seq, 10)); err != nil {
 		return fmt.Errorf("save the save number: %w", err)
+	}
+	if !attached {
+		return nil
 	}
 	w, err := q.NewSaveLogWriter(ctx)
 	if err != nil {
