@@ -953,6 +953,19 @@ const (
 	// it from the row, as it learns each record, without the schema.
 	CacheFollowsFromInputsAttr = "dagger.io/cache.follows_from_inputs"
 
+	// CacheReuseDeclinedAttr ("true", absent otherwise) is the call's
+	// resolver's declaration that its result is its caller's alone
+	// (dagql.DeclineReuse): no other call may be answered with it, whatever
+	// the call's key says. It rides every call span that ends with the mark,
+	// whether the call made its result or returned one the cache held, and
+	// whether or not the span has cache evidence. The span's request recipe
+	// (dag.digest) is the call's key, which names no result the call
+	// answered: a reader that learns calls from spans, as the remote cache
+	// service does, must not attach the request, its term or the result's
+	// content digest to the result, and must learn the result only under its
+	// own recipe (dag.output).
+	CacheReuseDeclinedAttr = "dagger.io/cache.reuse_declined"
+
 	// CacheResultIDAttr is the decimal-string engine-local result number of
 	// the call's cache-backed result, stamped for any stamped outcome that
 	// returned one. Together with the cache identity resource attribute
