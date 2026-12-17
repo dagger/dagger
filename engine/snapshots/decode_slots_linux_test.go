@@ -10,6 +10,7 @@ import (
 
 	bkcache "github.com/dagger/dagger/engine/snapshots"
 	"github.com/dagger/dagger/engine/snapshots/testutil"
+	"github.com/dagger/dagger/engine/wcprof"
 	"github.com/dagger/dagger/internal/buildkit/util/compression"
 	"github.com/moby/sys/userns"
 	ocispecs "github.com/opencontainers/image-spec/specs-go/v1"
@@ -199,6 +200,41 @@ func TestImportChainsFinishWithOneDecodeSlot(t *testing.T) {
 				requireDecodeTree(t, mode.apart, refs[i], files[i])
 			}
 			require.EqualValues(t, imports*layers, consumer.Applies.Load())
+		})
+	}
+}
+
+// A listing layer takes a decode slot to read the contents its listing names,
+// and gives it back before it waits for any of them, and another for its
+// apply: two waits for a slot, one after the other, which the profile
+// records. A layer that is no listing takes one, for its apply.
+func TestImportChainTakesASlotToReadAListingAndOneToApplyIt(t *testing.T) {
+	t.Parallel()
+	for _, mode := range decodeStores {
+		t.Run(mode.name, func(t *testing.T) {
+			t.Parallel()
+			producer := testutil.NewStore(t)
+			listing, files := decodeChain(t, producer, "two-slots", 1)
+			plain, _ := producer.Build(t, nil, "plain.txt", "no listing")
+			tar := exportChain(t, plain)
+			require.Equal(t, []string{"tar"}, chainKinds(tar))
+			consumer := newDecodeStore(t, mode.apart, 1)
+			for _, test := range []struct {
+				name  string
+				chain *bkcache.ExportChain
+				slots int
+			}{{"listing", listing, 2}, {"tar", tar, 1}} {
+				ctx, root := profiledOp(context.Background(), "test.import")
+				ref, err := consumer.Manager.ImportChain(ctx, supplied(test.chain, test.chain.Provider))
+				require.NoError(t, err)
+				t.Cleanup(func() { require.NoError(t, ref.Release(context.Background())) })
+				root.End(wcprof.OutcomeOK)
+				_, _, _, slotWaits := importPhases(t, root.ID())
+				require.Equal(t, test.slots, slotWaits, "waits for a decode slot in the import of a %s layer", test.name)
+				if test.name == "listing" {
+					requireDecodeTree(t, mode.apart, ref, files)
+				}
+			}
 		})
 	}
 }
