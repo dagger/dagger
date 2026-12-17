@@ -75,6 +75,12 @@ func (build *Builder) pythonClientPayloadReproducible(ctx context.Context) error
 
 const typescriptClientPayloadTSXVersion = "4.15.6"
 
+// typescriptClientPayloadTypeScriptVersion is the TypeScript compiler that
+// builds the client payload's type declarations. It is pinned because a
+// compiler resolved from npm's latest can change, and break the build, between
+// two builds of the same commit.
+const typescriptClientPayloadTypeScriptVersion = "7.0.2"
+
 func (build *Builder) typescriptClientPayload() *dagger.Directory {
 	tsxNodeModule := core.NewContainer(dagger.ContainerOpts{Platform: build.platform}).
 		From(tsdistconsts.DefaultNodeImageRef).
@@ -105,7 +111,7 @@ func (build *Builder) typescriptClientPayload() *dagger.Directory {
 		From(tsdistconsts.DefaultBunImageRef).
 		// Install tsc binary. Like the other Node scripts here, it runs on the
 		// image's fallback node, which is bun.
-		WithExec([]string{"bun", "install", "-g", "typescript"}).
+		WithExec([]string{"bun", "install", "-g", fmt.Sprintf("typescript@%s", typescriptClientPayloadTypeScriptVersion)}).
 		// We cannot mount the directory because bun will struggle with symlinks when compiling
 		// the introspector binary.
 		WithDirectory("/src", rootfs).
