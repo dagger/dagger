@@ -314,128 +314,142 @@ func logTraceMetrics(ctx context.Context) {
 	}
 }
 
-func logMetrics(ctx context.Context, engineStateRootDir string, eng *server.Server) {
-	for range time.Tick(60 * time.Second) {
-		l := bklog.G(ctx)
-
-		// controller stats
-		l = eng.LogMetrics(l)
-
-		// goroutine stats
-		l = l.WithField("goroutine-count", runtime.NumGoroutine())
-
-		// system cpu stats
-		cpuStats, err := cpu.Get()
-		if err == nil {
-			l = withUnsignedIntField(l, "cpu-total", cpuStats.Total)
-			l = withUnsignedIntField(l, "cpu-user", cpuStats.User)
-			l = withUnsignedIntField(l, "cpu-nice", cpuStats.Nice)
-			l = withUnsignedIntField(l, "cpu-system", cpuStats.System)
-			l = withUnsignedIntField(l, "cpu-idle", cpuStats.Idle)
-			l = withUnsignedIntField(l, "cpu-iowait", cpuStats.Iowait)
-			l = withUnsignedIntField(l, "cpu-irq", cpuStats.Irq)
-			l = withUnsignedIntField(l, "cpu-softirq", cpuStats.Softirq)
-			l = withUnsignedIntField(l, "cpu-steal", cpuStats.Steal)
-			l = withSignedIntField(l, "cpu-count", cpuStats.CPUCount)
-		} else {
-			l = l.WithField("cpu-error", err.Error())
+// logMetrics logs the engine's metrics when it starts, so that the first
+// minute has a baseline for the counters, and then every minute until ctx
+// ends. controllerStats adds the engine server's own stats to a line.
+func logMetrics(ctx context.Context, engineStateRootDir string, controllerStats func(*logrus.Entry) *logrus.Entry) {
+	ticker := time.NewTicker(60 * time.Second)
+	defer ticker.Stop()
+	for {
+		logEngineMetrics(ctx, engineStateRootDir, controllerStats)
+		select {
+		case <-ticker.C:
+		case <-ctx.Done():
+			return
 		}
-
-		// system loadavg stats
-		loadAvgStats, err := loadavg.Get()
-		if err == nil {
-			l = withFloatField(l, "loadavg-1", loadAvgStats.Loadavg1)
-			l = withFloatField(l, "loadavg-5", loadAvgStats.Loadavg5)
-			l = withFloatField(l, "loadavg-15", loadAvgStats.Loadavg15)
-		} else {
-			l = l.WithField("loadavg-error", err.Error())
-		}
-
-		// system memory stats
-		memStats, err := memory.Get()
-		if err == nil {
-			l = withUnsignedIntField(l, "mem-total", memStats.Total)
-			l = withUnsignedIntField(l, "mem-free", memStats.Free)
-			l = withUnsignedIntField(l, "mem-available", memStats.Available)
-			l = withUnsignedIntField(l, "mem-buffers", memStats.Buffers)
-			l = withUnsignedIntField(l, "mem-cached", memStats.Cached)
-			l = withUnsignedIntField(l, "mem-active", memStats.Active)
-			l = withUnsignedIntField(l, "mem-inactive", memStats.Inactive)
-			l = withUnsignedIntField(l, "mem-swap-cached", memStats.SwapCached)
-			l = withUnsignedIntField(l, "mem-swap-total", memStats.SwapTotal)
-			l = withUnsignedIntField(l, "mem-swap-free", memStats.SwapFree)
-			l = withUnsignedIntField(l, "mem-mapped", memStats.Mapped)
-			l = withUnsignedIntField(l, "mem-shmem", memStats.Shmem)
-			l = withUnsignedIntField(l, "mem-slab", memStats.Slab)
-			l = withUnsignedIntField(l, "mem-page-tables", memStats.PageTables)
-			l = withUnsignedIntField(l, "mem-committed", memStats.Committed)
-			l = withUnsignedIntField(l, "mem-vmalloc-used", memStats.VmallocUsed)
-		} else {
-			l = l.WithField("mem-error", err.Error())
-		}
-
-		// system uptime
-		uptimeDuration, err := uptime.Get()
-		if err == nil {
-			l = withDurationField(l, "uptime", uptimeDuration)
-		} else {
-			l = l.WithField("uptime-error", err.Error())
-		}
-
-		// self stats
-		procSelf, err := procfs.Self()
-		if err == nil {
-			// self memory stats
-			smapsRollup, err := procSelf.ProcSMapsRollup()
-			if err == nil {
-				l = withUnsignedIntField(l, "proc-self-mem-rss", smapsRollup.Rss)
-				l = withUnsignedIntField(l, "proc-self-mem-pss", smapsRollup.Pss)
-				l = withUnsignedIntField(l, "proc-self-mem-shared-clean", smapsRollup.SharedClean)
-				l = withUnsignedIntField(l, "proc-self-mem-shared-dirty", smapsRollup.SharedDirty)
-				l = withUnsignedIntField(l, "proc-self-mem-private-clean", smapsRollup.PrivateClean)
-				l = withUnsignedIntField(l, "proc-self-mem-private-dirty", smapsRollup.PrivateDirty)
-				l = withUnsignedIntField(l, "proc-self-mem-referenced", smapsRollup.Referenced)
-				l = withUnsignedIntField(l, "proc-self-mem-anonymous", smapsRollup.Anonymous)
-				l = withUnsignedIntField(l, "proc-self-mem-swap", smapsRollup.Swap)
-				l = withUnsignedIntField(l, "proc-self-mem-swap-pss", smapsRollup.SwapPss)
-			} else {
-				l = l.WithField("proc-self-mem-error", err.Error())
-			}
-			// TODO: self cpu stats
-		} else {
-			l = l.WithField("proc-self-error", err.Error())
-		}
-
-		// disk usage stats
-		for _, dir := range []string{"/", engineStateRootDir} {
-			var statfs unix.Statfs_t
-			err := unix.Statfs(dir, &statfs)
-			if err == nil {
-				l = withUnsignedIntField(l, fmt.Sprintf("disk-size-%s", dir), statfs.Blocks*uint64(statfs.Bsize))
-				l = withUnsignedIntField(l, fmt.Sprintf("disk-free-%s", dir), statfs.Bfree*uint64(statfs.Bsize))
-				l = withUnsignedIntField(l, fmt.Sprintf("disk-available-%s", dir), statfs.Bavail*uint64(statfs.Bsize))
-			} else {
-				l = l.WithField(fmt.Sprintf("disk-error-%s", dir), err.Error())
-			}
-		}
-
-		// disk I/O, pressure stall and writeback stats, to tell a slow or
-		// stalled disk apart from a busy workload
-		l = withDiskIOStats(l, engineStateRootDir)
-		procFS, err := procfs.NewDefaultFS()
-		if err == nil {
-			l = withPressureStats(l, procFS)
-			meminfo, err := procFS.Meminfo()
-			if err == nil && meminfo.DirtyBytes != nil && meminfo.WritebackBytes != nil {
-				l = withUnsignedIntField(l, "mem-dirty", *meminfo.DirtyBytes)
-				l = withUnsignedIntField(l, "mem-writeback", *meminfo.WritebackBytes)
-			}
-		} else {
-			l = l.WithField("procfs-error", err.Error())
-		}
-
-		l.Info("engine metrics")
 	}
+}
+
+func logEngineMetrics(ctx context.Context, engineStateRootDir string, controllerStats func(*logrus.Entry) *logrus.Entry) {
+	l := bklog.G(ctx)
+
+	// controller stats
+	l = controllerStats(l)
+
+	// goroutine stats
+	l = l.WithField("goroutine-count", runtime.NumGoroutine())
+
+	// system cpu stats
+	cpuStats, err := cpu.Get()
+	if err == nil {
+		l = withUnsignedIntField(l, "cpu-total", cpuStats.Total)
+		l = withUnsignedIntField(l, "cpu-user", cpuStats.User)
+		l = withUnsignedIntField(l, "cpu-nice", cpuStats.Nice)
+		l = withUnsignedIntField(l, "cpu-system", cpuStats.System)
+		l = withUnsignedIntField(l, "cpu-idle", cpuStats.Idle)
+		l = withUnsignedIntField(l, "cpu-iowait", cpuStats.Iowait)
+		l = withUnsignedIntField(l, "cpu-irq", cpuStats.Irq)
+		l = withUnsignedIntField(l, "cpu-softirq", cpuStats.Softirq)
+		l = withUnsignedIntField(l, "cpu-steal", cpuStats.Steal)
+		l = withSignedIntField(l, "cpu-count", cpuStats.CPUCount)
+	} else {
+		l = l.WithField("cpu-error", err.Error())
+	}
+
+	// system loadavg stats
+	loadAvgStats, err := loadavg.Get()
+	if err == nil {
+		l = withFloatField(l, "loadavg-1", loadAvgStats.Loadavg1)
+		l = withFloatField(l, "loadavg-5", loadAvgStats.Loadavg5)
+		l = withFloatField(l, "loadavg-15", loadAvgStats.Loadavg15)
+	} else {
+		l = l.WithField("loadavg-error", err.Error())
+	}
+
+	// system memory stats
+	memStats, err := memory.Get()
+	if err == nil {
+		l = withUnsignedIntField(l, "mem-total", memStats.Total)
+		l = withUnsignedIntField(l, "mem-free", memStats.Free)
+		l = withUnsignedIntField(l, "mem-available", memStats.Available)
+		l = withUnsignedIntField(l, "mem-buffers", memStats.Buffers)
+		l = withUnsignedIntField(l, "mem-cached", memStats.Cached)
+		l = withUnsignedIntField(l, "mem-active", memStats.Active)
+		l = withUnsignedIntField(l, "mem-inactive", memStats.Inactive)
+		l = withUnsignedIntField(l, "mem-swap-cached", memStats.SwapCached)
+		l = withUnsignedIntField(l, "mem-swap-total", memStats.SwapTotal)
+		l = withUnsignedIntField(l, "mem-swap-free", memStats.SwapFree)
+		l = withUnsignedIntField(l, "mem-mapped", memStats.Mapped)
+		l = withUnsignedIntField(l, "mem-shmem", memStats.Shmem)
+		l = withUnsignedIntField(l, "mem-slab", memStats.Slab)
+		l = withUnsignedIntField(l, "mem-page-tables", memStats.PageTables)
+		l = withUnsignedIntField(l, "mem-committed", memStats.Committed)
+		l = withUnsignedIntField(l, "mem-vmalloc-used", memStats.VmallocUsed)
+	} else {
+		l = l.WithField("mem-error", err.Error())
+	}
+
+	// system uptime
+	uptimeDuration, err := uptime.Get()
+	if err == nil {
+		l = withDurationField(l, "uptime", uptimeDuration)
+	} else {
+		l = l.WithField("uptime-error", err.Error())
+	}
+
+	// self stats
+	procSelf, err := procfs.Self()
+	if err == nil {
+		// self memory stats
+		smapsRollup, err := procSelf.ProcSMapsRollup()
+		if err == nil {
+			l = withUnsignedIntField(l, "proc-self-mem-rss", smapsRollup.Rss)
+			l = withUnsignedIntField(l, "proc-self-mem-pss", smapsRollup.Pss)
+			l = withUnsignedIntField(l, "proc-self-mem-shared-clean", smapsRollup.SharedClean)
+			l = withUnsignedIntField(l, "proc-self-mem-shared-dirty", smapsRollup.SharedDirty)
+			l = withUnsignedIntField(l, "proc-self-mem-private-clean", smapsRollup.PrivateClean)
+			l = withUnsignedIntField(l, "proc-self-mem-private-dirty", smapsRollup.PrivateDirty)
+			l = withUnsignedIntField(l, "proc-self-mem-referenced", smapsRollup.Referenced)
+			l = withUnsignedIntField(l, "proc-self-mem-anonymous", smapsRollup.Anonymous)
+			l = withUnsignedIntField(l, "proc-self-mem-swap", smapsRollup.Swap)
+			l = withUnsignedIntField(l, "proc-self-mem-swap-pss", smapsRollup.SwapPss)
+		} else {
+			l = l.WithField("proc-self-mem-error", err.Error())
+		}
+		// TODO: self cpu stats
+	} else {
+		l = l.WithField("proc-self-error", err.Error())
+	}
+
+	// disk usage stats
+	for _, dir := range []string{"/", engineStateRootDir} {
+		var statfs unix.Statfs_t
+		err := unix.Statfs(dir, &statfs)
+		if err == nil {
+			l = withUnsignedIntField(l, fmt.Sprintf("disk-size-%s", dir), statfs.Blocks*uint64(statfs.Bsize))
+			l = withUnsignedIntField(l, fmt.Sprintf("disk-free-%s", dir), statfs.Bfree*uint64(statfs.Bsize))
+			l = withUnsignedIntField(l, fmt.Sprintf("disk-available-%s", dir), statfs.Bavail*uint64(statfs.Bsize))
+		} else {
+			l = l.WithField(fmt.Sprintf("disk-error-%s", dir), err.Error())
+		}
+	}
+
+	// disk I/O, pressure stall and writeback stats, to tell a slow or
+	// stalled disk apart from a busy workload
+	l = withDiskIOStats(l, engineStateRootDir)
+	procFS, err := procfs.NewDefaultFS()
+	if err == nil {
+		l = withPressureStats(l, procFS)
+		meminfo, err := procFS.Meminfo()
+		if err == nil && meminfo.DirtyBytes != nil && meminfo.WritebackBytes != nil {
+			l = withUnsignedIntField(l, "mem-dirty", *meminfo.DirtyBytes)
+			l = withUnsignedIntField(l, "mem-writeback", *meminfo.WritebackBytes)
+		}
+	} else {
+		l = l.WithField("procfs-error", err.Error())
+	}
+
+	l.Info("engine metrics")
 }
 
 // withDiskIOStats adds the /proc/diskstats stats of the block device that
