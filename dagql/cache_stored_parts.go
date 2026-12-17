@@ -26,20 +26,31 @@ func WithBlobStore() CacheOption {
 	}
 }
 
-// WithClock sets the clock a blob-backed cache judges expiry by inside its
-// writes: the admission of a stored part (SetStoredParts). A reader passes its
-// own moment to the cache's answers (AvailablePart), so that a write and the
-// reads after it judge expiry alike only if the cache's clock is theirs: it is
-// wall time unless set, which is what a reader's is in production, and the
-// service sets it to its own, which its tests move.
+// WithClock sets the clock the cache judges expiry by. Whether an entry, a
+// holding, a kept call or a record has expired, and the moment a new expiry
+// counts from, are all read from it, wherever the cache decides them: in a
+// write (the admission of a stored part, a merge's planning, a change's
+// naming), a lookup, a capture and a prune. A reader passes its own moment to
+// the cache's answers (AvailablePart), so that a write and the reads after it
+// judge expiry alike only if the cache's clock is theirs: it is wall time
+// unless set, which is what a reader's is in production, and the service sets
+// it to its own, which its tests move.
+//
+// Wall time stays for what is not the cache's own expiry: when an entry was
+// created and last used, durations, deadlines and telemetry timestamps, and
+// whether a blob's signed address still works, which only the object store's
+// clock can say.
+//
+// The cache calls now with or without its locks held, so now takes none the
+// cache could hold.
 func WithClock(now func() time.Time) CacheOption {
 	return func(c *Cache) {
 		c.clock = now
 	}
 }
 
-// clockNow is the moment the cache judges expiry at inside its writes
-// (WithClock). A write reads it with egraphMu held for writing.
+// clockNow is the moment the cache judges expiry at (WithClock). A decision
+// reads it where it makes the decision, under whichever lock that holds.
 func (c *Cache) clockNow() time.Time {
 	if c.clock != nil {
 		return c.clock()

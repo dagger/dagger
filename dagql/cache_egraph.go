@@ -1078,8 +1078,10 @@ func (c *Cache) lookupCacheForRequestLocked(
 	if req == nil || req.ResultCall == nil {
 		return nil, false, 0, false, nil
 	}
+	// The evidence's time and the hit's use are wall time; the entry's expiry
+	// is judged and counted by the cache's clock.
 	now := time.Now()
-	nowUnix := now.Unix()
+	nowUnix := c.clockNow().Unix()
 	persistedEdgeExpiresAtUnix = candidateSharedResultExpiryUnix(nowUnix, req.TTL)
 	var match lookupMatch
 	if req.ListItem {
@@ -1762,7 +1764,7 @@ func (c *Cache) resultIDForCall(ctx context.Context, sessionID string, frame *Re
 
 	read := c.readGraph(ctx, workLookup)
 	defer read.Unlock()
-	match := c.lookupMatchForCallLocked(frame, requestDigest, requestSelf, requestInputs, time.Now().Unix())
+	match := c.lookupMatchForCallLocked(frame, requestDigest, requestSelf, requestInputs, c.clockNow().Unix())
 	if res := c.selectLookupCandidateForSessionLocked(sessionID, match.candidates); res != nil {
 		return res.id, nil
 	}
@@ -2321,7 +2323,7 @@ func (c *Cache) removeResultFromEgraphLocked(ctx context.Context, res *sharedRes
 	c.deleteResultLocked(res)
 	c.traceResultRemoved(ctx, res, oldFrame, depCount)
 
-	nowUnix := time.Now().Unix()
+	nowUnix := c.clockNow().Unix()
 	for outputEqID := range affectedOutputEqClasses {
 		if c.hasUnexpiredResultForOutputEqClassLocked(outputEqID, nowUnix) {
 			// still some results in this eq class, nothing to clean up yet

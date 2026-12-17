@@ -298,7 +298,7 @@ func (c *Cache) holdTransferClosure(ctx context.Context, selection ValueSelectio
 	if len(selection.Roots) == 0 {
 		err = fmt.Errorf("transfer capture: no roots")
 	}
-	now := time.Now().Unix()
+	now := c.clockNow().Unix()
 	for _, root := range selection.Roots {
 		if err != nil {
 			break
@@ -507,7 +507,7 @@ func (cp *closureCopy) record(id uint64) (PersistedRecord, bool) {
 // expiry changed is left out.
 func (capture *HeldCapturedClosure) checkCopied(copied []bool, blockRow func(*capturedTransferRow, error)) {
 	c := capture.cache
-	now := time.Now().Unix()
+	now := c.clockNow().Unix()
 	read := c.readGraphAs(workExport)
 	defer read.Unlock()
 	for i, row := range capture.order {

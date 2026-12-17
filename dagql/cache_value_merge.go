@@ -1301,7 +1301,7 @@ func (c *Cache) earlyMergeRows(ctx context.Context, prep *valueMergePrep) *value
 	if !prep.preparesPayloads() {
 		return nil
 	}
-	commit := &valueMergeCommit{prep: prep, byOrdinal: map[uint64]*mergeRow{}, now: time.Now().Unix()}
+	commit := &valueMergeCommit{prep: prep, byOrdinal: map[uint64]*mergeRow{}, now: c.clockNow().Unix()}
 	read := c.readLockGraphGathered(ctx, workMerge)
 	c.decideMergeRowsLocked(commit)
 	read.Unlock()
@@ -1393,7 +1393,7 @@ func (prep *valueMergePrep) checkHeldRecipes() error {
 func (c *Cache) resolveHeldRows(ctx context.Context, prep *valueMergePrep) map[uint64]entryFrame {
 	frames := map[uint64]entryFrame{}
 	read := c.readLockGraphGathered(ctx, workMerge)
-	now := time.Now().Unix()
+	now := c.clockNow().Unix()
 	for _, row := range prep.bundle.Values {
 		if row.Held == "" || prep.callOnly[uint64(row.Ordinal)] {
 			continue
@@ -1594,7 +1594,7 @@ func (prep *valueMergePrep) prepareRecordPayload(id uint64, relocateRecord, relo
 // correctness: planValueMergeLocked refuses to install a light record.
 func (c *Cache) keptMergeRecords(ctx context.Context, prep *valueMergePrep) map[uint64]bool {
 	kept := map[uint64]bool{}
-	now := time.Now().Unix()
+	now := c.clockNow().Unix()
 	read := c.readLockGraphGathered(ctx, workMerge)
 	defer read.Unlock()
 	for _, id := range prep.order {
@@ -1977,7 +1977,7 @@ func (c *Cache) planValueMergeLocked(ctx context.Context, from CacheID, prep *va
 		return nil, err
 	}
 	// Every expiry is judged by the clock read under the lock that decides.
-	now := time.Now().Unix()
+	now := c.clockNow().Unix()
 	commit := &valueMergeCommit{prep: prep, from: from, byOrdinal: map[uint64]*mergeRow{}, now: now, targets: targets}
 
 	// A held row holds when merge would keep its recipe's current entry's
@@ -2506,7 +2506,7 @@ func (c *Cache) prerelocationDecision(ctx context.Context, prep *valueMergePrep)
 	if c.blobBacked && prep.early != nil {
 		return prep.early
 	}
-	commit := &valueMergeCommit{prep: prep, byOrdinal: map[uint64]*mergeRow{}, now: time.Now().Unix()}
+	commit := &valueMergeCommit{prep: prep, byOrdinal: map[uint64]*mergeRow{}, now: c.clockNow().Unix()}
 	read := c.readLockGraphGathered(ctx, workMerge)
 	c.decideMergeRowsLocked(commit)
 	read.Unlock()

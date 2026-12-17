@@ -10,10 +10,10 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func persistedListTestCache(t testing.TB, path string) (context.Context, *Cache, *Server) {
+func persistedListTestCache(t testing.TB, path string, opts ...CacheOption) (context.Context, *Cache, *Server) {
 	t.Helper()
 	ctx := cacheTestContext(t.Context())
-	cache, err := NewCache(ctx, path, nil, nil)
+	cache, err := NewCache(ctx, path, nil, nil, opts...)
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, cache.CloseDiscardingPersistence()) })
 	srv := newDagqlServerForTest(t, &persistCodecRoot{})
