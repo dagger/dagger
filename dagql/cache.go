@@ -481,7 +481,12 @@ type persistedEdge struct {
 // answer a call of it at another commit, are back after a restart. A store of
 // an older version has none, and is wiped on import as any store of another
 // version is.
-const cachePersistenceSchemaVersion = "28"
+//
+// 29: a list a module returns is saved with its items inline, and an item
+// that holds no result of its own has no row. An older store holds a row for
+// each item, and at the second level of a list of lists those rows hold the
+// items of the wrong positions, so older stores are wiped on import.
+const cachePersistenceSchemaVersion = "29"
 
 // blobBackedStoreFormat names the format a blob-backed cache saves its stored
 // records in (encodeStoredRow), on top of the schema: it saves in a format of

@@ -3,6 +3,7 @@ package dagql
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"testing"
 	"time"
 
@@ -364,8 +365,9 @@ func TestAnEntryReplacedInPlaceKeepsNoReadsOfTheValueItReplaced(t *testing.T) {
 	})
 }
 
-// An engine merges only the bundles of its own version: a bundle that is the
-// version before, which has no reads, is refused.
+// An engine merges only the bundles of its own version: a bundle of an earlier
+// one is refused, the version before this one, which has reads, and the one
+// before reads, which has none.
 func TestAVersionOfAnotherBundleIsRefused(t *testing.T) {
 	t.Parallel()
 	h := newReadTransferTest(t)
@@ -373,10 +375,12 @@ func TestAVersionOfAnotherBundleIsRefused(t *testing.T) {
 	bundle := exportTestBundle(t, h.ctx, h.a, h.value)
 	require.Equal(t, ValueBundleVersion, bundle.Version)
 
-	ctx, b, _ := transferTestCache(t)
-	bundle.Version = ValueBundleVersion - 1
-	_, err := b.MergeValues(ctx, cloudCacheID, bundle)
-	require.ErrorContains(t, err, "unsupported value bundle version 13")
+	for _, version := range []int{ValueBundleVersion - 1, 13} {
+		ctx, b, _ := transferTestCache(t)
+		bundle.Version = version
+		_, err := b.MergeValues(ctx, cloudCacheID, bundle)
+		require.ErrorContains(t, err, fmt.Sprintf("unsupported value bundle version %d", version))
+	}
 }
 
 // An entry's reads are part of what an export carries of it, so that a
