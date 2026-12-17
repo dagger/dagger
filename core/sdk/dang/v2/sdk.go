@@ -160,6 +160,9 @@ func (r *runtime) Call(
 	if err != nil {
 		return fmt.Errorf("get schema introspection: %w", err)
 	}
+	// A handle can call a check's body through the nested GraphQL client.
+	// Keep the caller's span across that request, as an entrypoint does.
+	fnCall.SetProcessSpanContext(dagql.UserFacingSpanContext(ctx))
 	outputBytes, err := r.eval(ctx, query, schemaJSONFile, nestedClientMetadata, true /* inert attachables */, fnCall, moduleContext)
 	if err != nil {
 		return err

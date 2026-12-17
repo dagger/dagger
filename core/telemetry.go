@@ -256,6 +256,15 @@ func aroundFuncTelemetry(
 	// and its end never stamps it as an origin (dagql.EndProfSpan).
 	end := telemetry.EndWithCause
 	if req.CallerAttributedTelemetry {
+		// Check.runFunction selects the body internally, under the check.
+		// A Dang handle selects it directly through GraphQL instead: its
+		// caller is the enclosing function, not the POST /query span.
+		if !dagql.IsInternal(ctx) && q != nil {
+			caller, _ := q.CurrentFunctionCall(ctx)
+			if sc := caller.ProcessSpanContext(); sc.IsValid() {
+				prev = sc
+			}
+		}
 		ctx = dagql.MarkProfilingSpan(ctx, prev)
 		end = dagql.EndProfSpan
 	}

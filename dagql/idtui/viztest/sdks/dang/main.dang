@@ -84,6 +84,11 @@ type ViztestDang {
     null
   }
 
+  checkNested: Void @check @cache(policy: FunctionCachePolicy.PER_SESSION) {
+    let me = self
+    me.checkReturnedError
+  }
+
   let failingExec: Container! {
     container
       .from("alpine")

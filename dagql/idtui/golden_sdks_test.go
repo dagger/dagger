@@ -278,6 +278,13 @@ var sdkCheckCases = []sdkCheckCase{
 		langs:    []string{"dang"},
 		db:       assertCheckIsOwnOrigin,
 	},
+	// A call through a Dang handle selects another check's body directly.
+	// Its error must not be attributed to the successful POST /query.
+	{
+		function: "check-nested",
+		langs:    []string{"dang"},
+		db:       assertCheckIsOwnOrigin,
+	},
 	// Runs a withExec that fails, the error unhandled: the exec stays the
 	// origin, with its logs.
 	{
