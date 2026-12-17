@@ -86,9 +86,8 @@ func (r *PhpSDK) GenerateScope(ws *Workspace, isModule bool, name string, client
 	return new(Workspace).WithGraphQLQuery(q)
 }
 
-// Whether a module gets the global client, Dagger\dag(). Unset, a module moved
-// from the built-in PHP runtime, whose code calls dag(), gets it, as does one
-// whose sdk/ already has it; a new module does not.
+// No effect: the published library always defines the global client,
+// Dagger\dag(). Kept so that a dagger.toml that records it still loads.
 func (r *PhpSDK) GlobalClient(ctx context.Context) (bool, error) { // php-sdk (../../:0:0)
 	if r.globalClient != nil {
 		return *r.globalClient, nil
@@ -507,7 +506,8 @@ func (r *PhpSDKMod) OwnsEntrypoint(ctx context.Context) (bool, error) { // php-s
 	return response, q.Execute(ctx)
 }
 
-// Whether sdk/ is the SDK's library, which generation may replace.
+// Whether sdk/ is this SDK's package, or the library an earlier release
+// vendored, which generation may replace.
 func (r *PhpSDKMod) OwnsSDK(ctx context.Context) (bool, error) { // php-sdk (../../:0:0)
 	if r.ownsSdk != nil {
 		return *r.ownsSdk, nil
@@ -542,7 +542,7 @@ func (r *PhpSDKMod) PhpContainer() *Container { // php-sdk (../../:0:0)
 
 // The workspace with this PHP program's clients generated into its sdk/, at the
 // workspace root. A program is a scope without a module: its composer.json gets
-// the path repository ./sdk and requires dagger/dagger, and its composer.lock
+// the path repository ./sdk and requires dagger/module-clients, and its composer.lock
 // follows. A program without clients is left as it is, unless this SDK wrote its
 // sdk/, which is then regenerated without them.
 func (r *PhpSDKMod) ProgramGenerated() *Workspace { // php-sdk (../../:0:0)
@@ -734,9 +734,8 @@ type PhpSDKOpts struct {
 	//
 	Template string // php-sdk (../../:0:0)
 	//
-	// Whether a module gets the global client, Dagger\dag(). Unset, a module moved
-	// from the built-in PHP runtime, whose code calls dag(), gets it, as does one
-	// whose sdk/ already has it; a new module does not.
+	// No effect: the published library always defines the global client,
+	// Dagger\dag(). Kept so that a dagger.toml that records it still loads.
 	//
 	GlobalClient bool // php-sdk (../../:0:0)
 }
