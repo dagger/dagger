@@ -896,15 +896,34 @@ dagger api call my-module self-hello
 
 Generation reads the client's schema from the module's committed entrypoint, which the same generation then rewrites. A new function therefore reaches the client one `dagger generate` after the one that adds it to the module. Add the function and run `dagger generate` twice before you call it through the client.
 
-### Clients on the runtime
+### Move a module off the runtime {#move-off-the-runtime}
 
-An existing module keeps the runtime it has: `github.com/dagger/java-sdk/runtime`, or the engine's builtin `java` runtime for a module configured by `dagger.json`. On the runtime, the client set becomes the module's dependency set. Each client is recorded in the module's manifest, and module code reaches it through `core()`, as `core().shellcheck()`.
+Every Java module runs on its generated Dang entrypoint. The legacy runtime `github.com/dagger/java-sdk/runtime` is removed. A module whose `dagger-module.toml` names it without a version, or at a branch, fails to load. The error says to set `dangEntrypoint = true` and run `dagger generate`. A module that names it at a tag or a commit, such as `github.com/dagger/java-sdk/runtime@v1.6.0`, still loads with the runtime of that version.
 
-:::warning
-On the runtime, the client set is the whole dependency set. A module that recorded dependencies before clients existed has no clients recorded for them, so the first `dagger generate` drops them. Re-register each one with `dagger module client add <module-ref>` first.
-:::
+`dagger generate` moves a module to the entrypoint when its runtime source is `github.com/dagger/java-sdk/runtime`, with or without a version. It also moves a module configured by `dagger.json` whose `sdk` is the engine's builtin `java`. Generation refuses any other runtime source, such as a local path or a fork:
 
-Set `dangEntrypoint = true` in the scope's settings to move a module to the entrypoint. Generation then removes each dependency that a client already covers. It refuses a dependency that has no client.
+```
+dagger-module.toml has settings a Dang entrypoint cannot carry (runtime): remove them
+```
+
+To move such a module, set its runtime source to `github.com/dagger/java-sdk/runtime` first.
+
+The `dangEntrypoint` setting has no effect when `true`, and generation refuses `false`. The `lock` setting has no effect.
+
+Generation refuses a dependency that no client covers, so add the clients first:
+
+1. Run `dagger module client add <module-ref>` for each dependency of the module.
+2. In a workspace that pins an older release of this SDK, set `dangEntrypoint = true` on the module's scope in `dagger.toml`. An older release keeps a module on the runtime unless the setting is `true`.
+
+   ```toml title="dagger.toml"
+   [sdks.java.scopes."path/to/module".settings]
+   dangEntrypoint = true
+   ```
+
+3. Run `dagger generate`.
+4. Commit the files `dagger generate` writes.
+
+A `dagger.json` with a field besides `$schema`, `name`, `engineVersion`, `sdk` and `dependencies`, such as `source`, `include` or `exclude`, blocks the move. Remove those fields first. A `dagger-module.toml` that names the entrypoint replaces the `dagger.json`.
 
 ## Regenerate the SDK and entrypoint {#regenerate-bindings-and-generated-files}
 
