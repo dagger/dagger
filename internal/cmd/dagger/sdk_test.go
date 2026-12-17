@@ -9,6 +9,23 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func requireNoSDKsGuidance(t *testing.T, output string) {
+	t.Helper()
+	require.Regexp(t, `(?s)dagger module recommend.*dagger module search --sdk.*dagger module install dagger\.io/sdk/dang`, output)
+	require.Contains(t, output, "checks and tools")
+	require.Contains(t, output, "custom module")
+	require.Contains(t, output, "Dang is one example")
+}
+
+func TestPrintSDKListWithoutSDKs(t *testing.T) {
+	for _, cfg := range []*workspace.Config{nil, {}} {
+		var out, stderr bytes.Buffer
+		require.NoError(t, printSDKList(&out, &stderr, cfg))
+		require.Empty(t, out.String())
+		requireNoSDKsGuidance(t, stderr.String())
+	}
+}
+
 func TestPrintSDKList(t *testing.T) {
 	cfg := &workspace.Config{
 		Modules: map[string]workspace.ModuleEntry{
@@ -20,8 +37,9 @@ func TestPrintSDKList(t *testing.T) {
 			"go":     {Module: "go-sdk"},
 		},
 	}
-	var out bytes.Buffer
-	require.NoError(t, printSDKList(&out, cfg))
+	var out, stderr bytes.Buffer
+	require.NoError(t, printSDKList(&out, &stderr, cfg))
+	require.Empty(t, stderr.String())
 	require.Equal(t, []string{
 		"SDK", "SOURCE",
 		"go", "./tools/go-sdk",

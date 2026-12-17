@@ -447,6 +447,7 @@ func TestModuleInitHelpListsInstalledSDKs(t *testing.T) {
 	require.Contains(t, help, "Initialize a new module for development with an SDK")
 	require.Contains(t, help, "dagger module init SDK [flags]")
 	require.Contains(t, help, "AVAILABLE SDKs")
+	require.NotContains(t, help, "dagger module recommend")
 	require.NotContains(t, help, "AVAILABLE COMMANDS")
 	require.Contains(t, strings.Fields(help), "go")
 	require.Contains(t, strings.Fields(help), "python")
@@ -504,7 +505,7 @@ func TestModuleInitHelpWithoutInstalledSDKs(t *testing.T) {
 	require.NoError(t, cmd.Help())
 	help := out.String()
 	require.Contains(t, help, "dagger module init SDK [flags]")
-	require.Contains(t, help, "NO AVAILABLE SDKs. In doubt, try 'dagger mod install github.com/dagger/dang-sdk'")
+	requireNoSDKsGuidance(t, help)
 	require.NotContains(t, help, "AVAILABLE COMMANDS")
 }
 

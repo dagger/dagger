@@ -1,0 +1,6 @@
+kind: Changed
+body: When no SDK is installed, `dagger module init` and `dagger sdk list` now show how to find existing checks and tools or choose and install an SDK for a custom module.
+time: 2026-12-16T23:50:57.698312816Z
+custom:
+    Author: kpenfound
+    PR: ""
