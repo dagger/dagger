@@ -1,8 +1,10 @@
 package snapshots
 
 import (
+	"cmp"
 	"context"
 	"fmt"
+	"sync"
 	"time"
 
 	"github.com/containerd/containerd/v2/core/content"
@@ -242,6 +244,34 @@ func (cm *snapshotManager) acquireImportLock(ctx context.Context, key string, cl
 	return unlock, err
 }
 
+// acquireDecodeSlot takes one of the manager's decode slots, adding the wait
+// to the clock's timing and profile, and returns what gives it back, which
+// can be called more than once. A chain import takes one for each layer's
+// apply, and one to read each listing's contents, so that no more layers than
+// the slots hold a decoder and the buffers of an apply at once, whatever the
+// imports they belong to.
+//
+// A holder waits for no other slot, lock or download: it takes its slot with
+// the layer's import lock held and its blob and content blobs in the content
+// store, and gives it back when its decoding ends. An apply reads a listing's
+// content blobs through decoders of their own, one at a time, under the slot
+// it already holds.
+func (cm *snapshotManager) acquireDecodeSlot(ctx context.Context, clock importClock) (func(), error) {
+	waitStart := clock.now()
+	err := cm.decodeSlots.Acquire(ctx, 1)
+	waited := clock.now()
+	if clock.timing != nil {
+		clock.timing.SlotWait += waited.Sub(waitStart)
+	}
+	if clock.prof {
+		wcprof.RecordWaitAt(ctx, "snapshots.decodeSlot", wcprof.WaitReasonLock, waitStart, waited)
+	}
+	if err != nil {
+		return nil, cmp.Or(context.Cause(ctx), err)
+	}
+	return sync.OnceFunc(func() { cm.decodeSlots.Release(1) }), nil
+}
+
 // reuseImportedLayer returns the snapshot the engine already imported for a
 // layer on the same parent, by its blob or its diff, or nil when it has none.
 // Requires the layer's import lock.
@@ -316,7 +346,7 @@ func (cm *snapshotManager) fetchListingContents(ctx context.Context, desc ocispe
 	if !IsListing(desc) {
 		return nil, nil
 	}
-	contents, err := listingContents(ctx, cm.ContentStore, desc)
+	contents, err := cm.readListingContents(ctx, desc, chainMode, clock)
 	if err != nil {
 		return nil, chainError(ctx, chainMode, desc, "apply", err)
 	}
@@ -340,11 +370,38 @@ func (cm *snapshotManager) fetchListingContents(ctx context.Context, desc ocispe
 	return contents, nil
 }
 
+// readListingContents is listingContents, which decodes the listing, and in
+// a chain import holds a decode slot while it does, and no longer: the slot
+// is back before the layer waits for any of its contents.
+func (cm *snapshotManager) readListingContents(ctx context.Context, desc ocispecs.Descriptor, chainMode bool, clock importClock) ([]ocispecs.Descriptor, error) {
+	if chainMode {
+		release, err := cm.acquireDecodeSlot(ctx, clock)
+		if err != nil {
+			return nil, err
+		}
+		defer release()
+	}
+	return listingContents(ctx, cm.ContentStore, desc)
+}
+
 // applyLayer applies desc's blob to mut. apart says mut was prepared with no
 // parent for a rebase on commit (cm.applyLayersApart): its directory is then
 // written in place, with the layer's whiteouts as overlay whiteouts, as it is
 // for a snapshot with parents.
 func (cm *snapshotManager) applyLayer(ctx context.Context, mut MutableRef, desc ocispecs.Descriptor, chainMode bool, clock importClock, apart bool) error {
+	// A chain's layer decodes under one of the decode slots, for the whole of
+	// its apply: its decoder is open from the start, and each content blob
+	// of a listing it applies takes one more in turn, which the same slot
+	// covers. The blob and its contents are in the content store already, so
+	// the apply waits for nothing but the disk and the processor.
+	release := func() {}
+	if chainMode {
+		var err error
+		if release, err = cm.acquireDecodeSlot(ctx, clock); err != nil {
+			return err
+		}
+		defer release()
+	}
 	mountable, err := mut.Mount(ctx, false)
 	if err != nil {
 		return err
@@ -422,6 +479,8 @@ func (cm *snapshotManager) applyLayer(ctx context.Context, mut MutableRef, desc 
 	if listing != nil {
 		listing.Close()
 	}
+	// The decoders are back with the keep.
+	release()
 	applied := clock.now()
 	if clock.timing != nil {
 		clock.timing.Apply += applied.Sub(applyStart)
