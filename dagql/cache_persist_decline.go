@@ -14,6 +14,10 @@ type persistDeclineKey struct{}
 // and whether it declined to have the result reused (DeclineReuse).
 type persistDecline struct {
 	declined, bound, reuseDeclined atomic.Bool
+	// raise runs once, when the resolver first declines reuse: it releases
+	// the callers that joined the call, which can't be answered with a result
+	// of its own. Set before the resolver runs.
+	raise func()
 }
 
 func (d *persistDecline) isDeclined() bool { return d != nil && d.declined.Load() }
@@ -70,6 +74,12 @@ func BindToSession(ctx context.Context) {
 // keeps its own expiry and recipe for every other caller, and this call isn't
 // taught to it.
 //
+// The callers that joined the call before it was made are released at once:
+// each runs the call itself, with its own resolver, as a caller that arrives
+// later does. The earliest moment the resolver knows is the right one: a
+// resolver that waits for an answer declines before it asks, so the callers
+// don't wait for an answer that isn't theirs.
+//
 // Like DeclinePersistence, it must be called with the resolver's own context,
 // and does nothing outside a resolver the cache runs.
 func DeclineReuse(ctx context.Context) {
@@ -78,5 +88,7 @@ func DeclineReuse(ctx context.Context) {
 		return
 	}
 	d.declined.Store(true)
-	d.reuseDeclined.Store(true)
+	if d.reuseDeclined.CompareAndSwap(false, true) && d.raise != nil {
+		d.raise()
+	}
 }
