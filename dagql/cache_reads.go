@@ -472,6 +472,16 @@ type readIndex struct {
 	// bytes is the estimated size of the plans and slots held and the terms
 	// indexed.
 	bytes int64
+	// slack counts the keys deleted from the index's plain maps, as the graph's
+	// do (graphMapSlack). The tables of the indexes count their own.
+	slack readIndexSlack
+}
+
+// readIndexSlack are the counts of the read index's plain maps.
+type readIndexSlack struct {
+	plansByBucket mapSlack
+	plans         mapSlack
+	terms         mapSlack
 }
 
 // holdSlot counts a slot a bucket now keeps: the plan it reads by is the one
@@ -505,7 +515,7 @@ func (r *readIndex) dropSlot(slot *readPlanSlot) {
 	r.bytes -= readSlotBytes(slot)
 	if held := r.plans[slot.plan.Digest]; held != nil {
 		if held.refs--; held.refs == 0 {
-			delete(r.plans, slot.plan.Digest)
+			deleteCounted(r.plans, slot.plan.Digest, &r.slack.plans)
 			r.bytes -= held.plan.bytes
 		}
 	}
@@ -626,7 +636,7 @@ func (c *Cache) indexReadTermLocked(rec ReadRecord, target *sharedResult, now in
 	before := slices.Clone(members)
 	held := readPlanBucket.hold(members, slot)
 	if len(held) == 0 {
-		delete(r.plansByBucket, bucket)
+		deleteCounted(r.plansByBucket, bucket, &r.slack.plansByBucket)
 	} else {
 		if r.plansByBucket == nil {
 			r.plansByBucket = make(map[string][]*readPlanSlot)
@@ -710,7 +720,7 @@ func (c *Cache) leaveReadBucketLocked(slot *readPlanSlot) {
 	r := &c.reads
 	if members := r.plansByBucket[slot.bucket]; slices.Contains(members, slot) {
 		if members = readPlanBucket.remove(members, slot); len(members) == 0 {
-			delete(r.plansByBucket, slot.bucket)
+			deleteCounted(r.plansByBucket, slot.bucket, &r.slack.plansByBucket)
 		} else {
 			r.plansByBucket[slot.bucket] = members
 		}
@@ -730,7 +740,7 @@ func (c *Cache) removeReadTermLocked(term *ReadTerm) {
 	for _, in := range term.inputEqIDs {
 		r.inputEqClassToTerms.Remove(in, term.id)
 	}
-	delete(r.terms, term.id)
+	deleteCounted(r.terms, term.id, &r.slack.terms)
 	if target := c.resultsByID[term.targetID]; target != nil && term.ownCall {
 		target.transferRevision++
 	}

@@ -1513,7 +1513,9 @@ at its length (`rebuildGraphMaps`, `dagql/cache_graph_rebuild.go`):
 - **Which maps.** `resultsByID`, `resultIndexedDigests`, `persistedEdgesByResult`,
   `entriesByRecipe`, `egraphTerms`, `termInputProvenance`, `eqClassToDigests`,
   `egraphDigestToClass`, and both maps of `egraphResultsByDigest` and of each
-  `idSetIndex` of the graph (`graphMaps`). The sets inside the indexes, the
+  `idSetIndex` of the graph (`graphMaps`), and the read index's maps (`plansByBucket`,
+  `plans` and `terms`, and the `termsByKey`, `termsByResult`, `termsBySlot` and
+  `inputEqClassToTerms` indexes). The sets inside the indexes, the
   slices that class numbers index, `eqClassExtraDigests` and the maps that only an
   import fills are left as they are.
 - **When it runs.** At the end of a metadata prune that removed roots and of a disk

@@ -166,6 +166,18 @@ func graphMapPointers(c *Cache) map[string]uintptr {
 		"termResults.many":             p(c.termResults.many),
 		"resultTerms.one":              p(c.resultTerms.one),
 		"resultTerms.many":             p(c.resultTerms.many),
+
+		"readPlansByBucket":            p(c.reads.plansByBucket),
+		"readPlans":                    p(c.reads.plans),
+		"readTerms":                    p(c.reads.terms),
+		"readTermsByKey.one":           p(c.reads.termsByKey.one),
+		"readTermsByKey.many":          p(c.reads.termsByKey.many),
+		"readTermsByResult.one":        p(c.reads.termsByResult.one),
+		"readTermsByResult.many":       p(c.reads.termsByResult.many),
+		"readTermsBySlot.one":          p(c.reads.termsBySlot.one),
+		"readTermsBySlot.many":         p(c.reads.termsBySlot.many),
+		"readInputEqClassToTerms.one":  p(c.reads.inputEqClassToTerms.one),
+		"readInputEqClassToTerms.many": p(c.reads.inputEqClassToTerms.many),
 	}
 }
 
@@ -200,6 +212,18 @@ func graphMapRemoved(c *Cache) map[string]int {
 		"termResults.many":             c.termResults.manySlack.removed,
 		"resultTerms.one":              c.resultTerms.oneSlack.removed,
 		"resultTerms.many":             c.resultTerms.manySlack.removed,
+
+		"readPlansByBucket":            c.reads.slack.plansByBucket.removed,
+		"readPlans":                    c.reads.slack.plans.removed,
+		"readTerms":                    c.reads.slack.terms.removed,
+		"readTermsByKey.one":           c.reads.termsByKey.oneSlack.removed,
+		"readTermsByKey.many":          c.reads.termsByKey.manySlack.removed,
+		"readTermsByResult.one":        c.reads.termsByResult.oneSlack.removed,
+		"readTermsByResult.many":       c.reads.termsByResult.manySlack.removed,
+		"readTermsBySlot.one":          c.reads.termsBySlot.oneSlack.removed,
+		"readTermsBySlot.many":         c.reads.termsBySlot.manySlack.removed,
+		"readInputEqClassToTerms.one":  c.reads.inputEqClassToTerms.oneSlack.removed,
+		"readInputEqClassToTerms.many": c.reads.inputEqClassToTerms.manySlack.removed,
 	}
 }
 
@@ -229,6 +253,14 @@ func graphContents(c *Cache) map[string]any {
 		"outputEqClassResults":    idSetIndexMembers(&c.outputEqClassResults),
 		"termResults":             idSetIndexMembers(&c.termResults),
 		"resultTerms":             idSetIndexMembers(&c.resultTerms),
+
+		"readPlansByBucket":       maps.Clone(c.reads.plansByBucket),
+		"readPlans":               maps.Clone(c.reads.plans),
+		"readTerms":               maps.Clone(c.reads.terms),
+		"readTermsByKey":          idSetIndexMembers(&c.reads.termsByKey),
+		"readTermsByResult":       idSetIndexMembers(&c.reads.termsByResult),
+		"readTermsBySlot":         idSetIndexMembers(&c.reads.termsBySlot),
+		"readInputEqClassToTerms": idSetIndexMembers(&c.reads.inputEqClassToTerms),
 	}
 }
 
@@ -333,6 +365,18 @@ func graphMapLengths(c *Cache) map[string]int {
 		"termResults.many":             len(c.termResults.many),
 		"resultTerms.one":              len(c.resultTerms.one),
 		"resultTerms.many":             len(c.resultTerms.many),
+
+		"readPlansByBucket":            len(c.reads.plansByBucket),
+		"readPlans":                    len(c.reads.plans),
+		"readTerms":                    len(c.reads.terms),
+		"readTermsByKey.one":           len(c.reads.termsByKey.one),
+		"readTermsByKey.many":          len(c.reads.termsByKey.many),
+		"readTermsByResult.one":        len(c.reads.termsByResult.one),
+		"readTermsByResult.many":       len(c.reads.termsByResult.many),
+		"readTermsBySlot.one":          len(c.reads.termsBySlot.one),
+		"readTermsBySlot.many":         len(c.reads.termsBySlot.many),
+		"readInputEqClassToTerms.one":  len(c.reads.inputEqClassToTerms.one),
+		"readInputEqClassToTerms.many": len(c.reads.inputEqClassToTerms.many),
 	}
 }
 
@@ -455,6 +499,57 @@ func TestRebuildKeepsEveryLookupAndReplacesTheMapsThatLostKeys(t *testing.T) {
 	assert.Equal(t, 0, again.Maps)
 	assert.Equal(t, 0, again.Entries)
 	assert.DeepEqual(t, after, graphMapPointers(c))
+}
+
+// The read index's maps are rebuilt as the graph's are: results that records
+// answered for leave with their records, which leaves the index's maps holding the
+// tables of their peak, and a prune copies each that lost enough keys.
+func TestRebuildReplacesTheMapsOfTheReadIndexThatLostKeys(t *testing.T) {
+	t.Parallel()
+	ctx, c := storedPartTestCache(t)
+	c.egraphMu.Lock()
+	c.initEgraphLocked()
+	h := &readIndexTest{t: t, ctx: ctx, c: c}
+	const gone, kept = 2000, 5
+	var targets []*sharedResult
+	for i := range gone + kept {
+		// each record has the inputs, the plan and the target of its own, so
+		// that it is a bucket, a slot and a term of its own
+		target := h.entry(fmt.Sprintf("result-%d", i))
+		h.index("fn", h.plan(fmt.Sprintf("file-%d", i)), []string{fmt.Sprintf("arg-%d", i)}, []string{fmt.Sprintf("answer-%d", i)}, target, 1)
+		targets = append(targets, target)
+	}
+	for _, target := range targets[kept:] {
+		c.removeReadTermsOfResultLocked(target.id)
+	}
+	c.egraphMu.Unlock()
+
+	lost := []string{
+		"readPlansByBucket", "readPlans", "readTerms",
+		"readTermsByKey.one", "readTermsByResult.one", "readTermsBySlot.one", "readInputEqClassToTerms.one",
+	}
+	removed, lengths := graphMapRemoved(c), graphMapLengths(c)
+	for _, name := range lost {
+		assert.Assert(t, removed[name] >= gone, "%s lost %d keys, and a record's removal deletes at least one", name, removed[name])
+	}
+	assert.Equal(t, kept, lengths["readTerms"])
+	assert.Equal(t, kept, lengths["readPlans"])
+	assert.Equal(t, kept, lengths["readPlansByBucket"])
+
+	before, pointers := graphContents(c), graphMapPointers(c)
+	report := c.rebuildGraphMaps(t.Context())
+	assert.Assert(t, report.Maps >= len(lost), "the read index's %d maps that lost their keys were due: %d rebuilt", len(lost), report.Maps)
+
+	after := graphMapPointers(c)
+	for _, name := range lost {
+		assert.Assert(t, pointers[name] != after[name], "%s lost its keys and is the same map", name)
+		assert.Equal(t, 0, graphMapRemoved(c)[name], "%s keeps its count after its rebuild", name)
+	}
+	assert.Assert(t, reflect.DeepEqual(before, graphContents(c)), "a rebuilt map holds something else than it held")
+	c.egraphMu.RLock()
+	errs := c.readIndexErrorsLocked()
+	c.egraphMu.RUnlock()
+	assert.Equal(t, 0, len(errs), "the index is not what it held: %v", errs)
 }
 
 // The graph lock is held for one map at a time: when a map's hold ends, the lock
