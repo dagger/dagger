@@ -44,7 +44,7 @@ func tunnelBindHost(allInterfaces bool) string {
 // Start listens on the host for each TCP endpoint. Each connection goes to
 // a new connection to the socket of the endpoint, through a listener in the
 // engine. The container backends run as long as the tunnel runs.
-func (t *HostTunnel) Start(ctx context.Context, running *RunningService, _ digest.Digest, _ ServiceStartOpts) (rerr error) {
+func (t *HostTunnel) Start(ctx context.Context, running *RunningService, _ digest.Digest, opts ServiceStartOpts) (rerr error) {
 	if running == nil {
 		return fmt.Errorf("running service is nil")
 	}
@@ -108,7 +108,7 @@ func (t *HostTunnel) Start(ctx context.Context, running *RunningService, _ diges
 		return fmt.Errorf("service has no TCP endpoints (endpoints: %s)", joinEndpointNames(eps))
 	}
 
-	backends, err := svcs.startEndpointBackends(svcCtx, tcp)
+	backends, err := svcs.startEndpointBackends(svcCtx, tcp, opts)
 	if err != nil {
 		return err
 	}

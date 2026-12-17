@@ -1244,7 +1244,7 @@ func (fn *ModuleFunction) Call(ctx context.Context, opts *CallOpts) (t dagql.Any
 	bklog.G(ctx).Debug("function call")
 	defer func() {
 		bklog.G(ctx).Debug("function call done")
-		if rerr != nil {
+		if rerr != nil && !isSocketServerStop(ctx, rerr) {
 			bklog.G(ctx).WithError(rerr).Error("function call errored")
 		}
 	}()

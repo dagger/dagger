@@ -1299,6 +1299,30 @@ func (c *Cache) BindSessionResource(_ context.Context, sessionID string, clientI
 	return nil
 }
 
+// ReleaseSessionResource drops a short-lived resource with a unique handle.
+// Do not remove another client's bindings or mutate published handle sets.
+func (c *Cache) ReleaseSessionResource(sessionID, clientID string, handle SessionResourceHandle) {
+	c.sessionMu.Lock()
+	defer c.sessionMu.Unlock()
+	bindings := c.sessionResourcesBySession[sessionID][handle]
+	if bindings == nil {
+		return
+	}
+	delete(bindings.byClientID, clientID)
+	if len(bindings.byClientID) > 0 {
+		if bindings.latestClientID == clientID {
+			bindings.latestClientID = ""
+		}
+		return
+	}
+	delete(c.sessionResourcesBySession[sessionID], handle)
+	if handles := c.sessionHandlesBySession[sessionID]; handles != nil {
+		next := handles.Copy()
+		next.Remove(handle)
+		c.sessionHandlesBySession[sessionID] = next
+	}
+}
+
 // boundSessionHandle returns the handle that only sessionID holds, which
 // requires a result bound to the session (BindToSession), and records that
 // the session holds it. Session release drops it with the session's other

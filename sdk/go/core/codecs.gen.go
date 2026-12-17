@@ -802,6 +802,15 @@ func (r *SocketListener) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
+func (r *SocketServerClient) UnmarshalJSON(data []byte) error {
+	var id string
+	if err := json.Unmarshal(data, &id); err != nil {
+		return err
+	}
+	*r = SocketServerClient{query: selectNode(initRoot().QueryBuilder(), id, "SocketServer")}
+	return nil
+}
+
 func (r *SourceMap) UnmarshalJSON(data []byte) error {
 	var id string
 	if err := json.Unmarshal(data, &id); err != nil {

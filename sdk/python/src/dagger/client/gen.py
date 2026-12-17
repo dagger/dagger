@@ -771,6 +771,81 @@ class _NodeClient(Type):
 
 
 @runtime_checkable
+class SocketServer(Protocol):
+    """An object whose serve function accepts connections for the lifetime
+    of a socket."""
+
+    def as_socket(self) -> "Socket":
+        """Return a socket that starts this object's serve function on demand."""
+
+    async def serve(self, listener: "SocketListener") -> Void | None:
+        """Serve connections until the engine stops the server."""
+
+
+@typecheck
+class _SocketServerClient(Type):
+    """Concrete client for SocketServer interface."""
+
+    @classmethod
+    def _graphql_name(cls) -> str:
+        return "SocketServer"
+
+    def as_socket(self) -> "Socket":
+        """Return a socket that starts this object's serve function on demand."""
+        _args: list[Arg] = []
+        _ctx = self._select("asSocket", _args)
+        return Socket(_ctx)
+
+    async def id(self) -> str:
+        """Note
+        ----
+        This is lazily evaluated, no operation is actually run.
+
+        Returns
+        -------
+        str
+            The `ID` scalar type represents a unique identifier, often used to
+            refetch an object or as key for a cache. The ID type appears in a
+            JSON response as a String; however, it is not intended to be
+            human-readable. When expected as an input type, any string (such
+            as `"4"`) or integer (such as `4`) input value will be accepted as
+            an ID.
+
+        Raises
+        ------
+        ExecuteTimeoutError
+            If the time to execute the query exceeds the configured timeout.
+        QueryError
+            If the API returns an error.
+        """
+        _args: list[Arg] = []
+        _ctx = self._select("id", _args)
+        return await _ctx.execute(str)
+
+    async def serve(self, listener: "SocketListener") -> Void | None:
+        """Serve connections until the engine stops the server.
+
+        Returns
+        -------
+        Void | None
+            The absence of a value.  A Null Void is used as a placeholder for
+            resolvers that do not return anything.
+
+        Raises
+        ------
+        ExecuteTimeoutError
+            If the time to execute the query exceeds the configured timeout.
+        QueryError
+            If the API returns an error.
+        """
+        _args = [
+            Arg("listener", listener),
+        ]
+        _ctx = self._select("serve", _args)
+        await _ctx.execute()
+
+
+@runtime_checkable
 class Syncer(Protocol):
     """An object that can be force-evaluated.  Calling sync ensures that
     the object's entire dependency DAG has been evaluated, returning the
@@ -22811,6 +22886,7 @@ __all__ = [
     "ServiceEndpoint",
     "Socket",
     "SocketListener",
+    "SocketServer",
     "SourceMap",
     "Stat",
     "Syncer",

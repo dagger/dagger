@@ -46,7 +46,7 @@ func placeEndpoints(ctx context.Context, svc *Service) (*endpointPlacement, erro
 	for _, ep := range svc.Endpoints {
 		backend, ok := ep.Endpoint.ContainerService()
 		if !ok {
-			if ep.Endpoint.EffectiveTCPPort() != nil {
+			if ep.Endpoint.Socket.Kind == SocketKindModule || ep.Endpoint.EffectiveTCPPort() != nil {
 				isDirect = false
 			}
 			continue
@@ -176,9 +176,11 @@ type endpointBackends struct {
 	byName   map[string]*RunningService
 }
 
-// startEndpointBackends starts each container once. On failure, release
+// startEndpointBackends starts each container and module server once. On failure, release
 // every reference acquired before the failed start.
-func (ss *Services) startEndpointBackends(ctx context.Context, eps []NamedEndpoint) (_ *endpointBackends, rerr error) {
+func (ss *Services) startEndpointBackends(ctx context.Context, eps []NamedEndpoint, opts ServiceStartOpts) (_ *endpointBackends, rerr error) {
+	ctx, cancel := opts.backendStartupContext(ctx)
+	defer cancel()
 	backends := &endpointBackends{byName: make(map[string]*RunningService)}
 	defer func() {
 		if rerr != nil {
@@ -189,21 +191,29 @@ func (ss *Services) startEndpointBackends(ctx context.Context, eps []NamedEndpoi
 	}()
 	started := map[digest.Digest]*RunningService{}
 	for _, ep := range eps {
-		backend, ok := ep.Endpoint.ContainerService()
-		if !ok {
+		var key digest.Digest
+		var start func() (*RunningService, error)
+		var err error
+		if sock := ep.Endpoint.Socket; sock.Kind == SocketKindModule {
+			server := moduleSocketServer{sock.Server}
+			key, err = server.key(ctx)
+			start = func() (*RunningService, error) { return ss.Start(ctx, key, server, false) }
+		} else if backend, ok := ep.Endpoint.ContainerService(); ok {
+			key, err = backend.ContentPreferredDigest(ctx)
+			start = func() (*RunningService, error) { return ss.StartResult(ctx, backend, false) }
+		} else {
 			continue
 		}
-		bdig, err := backend.ContentPreferredDigest(ctx)
 		if err != nil {
 			return nil, err
 		}
-		b := started[bdig]
+		b := started[key]
 		if b == nil {
-			b, err = ss.StartResult(ctx, backend, false)
+			b, err = start()
 			if err != nil {
 				return nil, fmt.Errorf("start endpoint %q: %w", ep.Name, err)
 			}
-			started[bdig] = b
+			started[key] = b
 			backends.services = append(backends.services, b)
 		}
 		backends.byName[ep.Name] = b
@@ -211,7 +221,7 @@ func (ss *Services) startEndpointBackends(ctx context.Context, eps []NamedEndpoi
 	return backends, nil
 }
 
-// A service or tunnel ends when any of its containers exits.
+// A service or tunnel ends when any of its backends exits.
 func watchEndpointBackends(svcCtx context.Context, stop context.CancelCauseFunc, backends []*RunningService) {
 	for _, b := range backends {
 		if b.Wait == nil {
@@ -230,7 +240,7 @@ func watchEndpointBackends(svcCtx context.Context, stop context.CancelCauseFunc,
 	}
 }
 
-func (svc *Service) startComposite(ctx context.Context, running *RunningService, dig digest.Digest) (rerr error) {
+func (svc *Service) startComposite(ctx context.Context, running *RunningService, dig digest.Digest, opts ServiceStartOpts) (rerr error) {
 	if running == nil {
 		return fmt.Errorf("running service is nil")
 	}
@@ -254,7 +264,7 @@ func (svc *Service) startComposite(ctx context.Context, running *RunningService,
 	if err := placement.validate(svc.Endpoints); err != nil {
 		return err
 	}
-	backends, err := svcs.startEndpointBackends(ctx, svc.Endpoints)
+	backends, err := svcs.startEndpointBackends(ctx, svc.Endpoints, opts)
 	if err != nil {
 		return err
 	}
@@ -389,6 +399,9 @@ func (svc *Service) startComposite(ctx context.Context, running *RunningService,
 func (backends *endpointBackends) serve(ctx context.Context, l net.Listener, ep NamedEndpoint) error {
 	sock := ep.Endpoint.Socket
 	if running := backends.byName[ep.Name]; running != nil {
+		if sock.Kind == SocketKindModule {
+			return serveSocket(ctx, l, sock.Kind, running.moduleSocket.connectNative)
+		}
 		return serveSocket(ctx, l, sock.Kind, func(ctx context.Context) (SocketConn, error) {
 			// The tunnel or composite service owns the reference.
 			return sock.dialRunningService(ctx, running, func() {})

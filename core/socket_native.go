@@ -35,6 +35,10 @@ func socketOwner(ctx context.Context, md *engine.ClientMetadata) (string, error)
 	if m.Self() == nil {
 		return "client:" + md.ClientID, nil
 	}
+	return moduleSocketOwner(ctx, m)
+}
+
+func moduleSocketOwner(ctx context.Context, m dagql.ObjectResult[*Module]) (string, error) {
 	scoped, err := ImplementationScopedModule(ctx, m)
 	if err != nil {
 		return "", err
@@ -73,11 +77,10 @@ func (*SocketListener) DecodePersistedObject(_ context.Context, _ *dagql.Persist
 }
 
 func NewSocketListener(ctx context.Context) (*SocketListener, error) {
-	md, err := engine.ClientMetadataFromContext(ctx)
-	if err != nil {
-		return nil, err
+	if listener, ok := ctx.Value(moduleSocketListenerKey{}).(*SocketListener); ok {
+		return listener, nil
 	}
-	cache, err := dagql.EngineCache(ctx)
+	md, err := engine.ClientMetadataFromContext(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -85,12 +88,28 @@ func NewSocketListener(ctx context.Context) (*SocketListener, error) {
 	if err != nil {
 		return nil, err
 	}
-	handle := dagql.SessionResourceHandle(hashutil.HashStrings("native-socket", rand.Text()))
-	concrete := &Socket{Kind: SocketKindNative, Native: sockets.NewBinding(owner)}
-	if err := cache.BindSessionResource(ctx, md.SessionID, md.ClientID, handle, concrete); err != nil {
-		return nil, err
+	listener, _, err := bindSocketListener(ctx, sockets.NewBinding(owner))
+	return listener, err
+}
+
+// Client listeners live for the session. The engine owns a module listener
+// only for the duration of its Serve call, including failed starts.
+func bindSocketListener(ctx context.Context, binding *sockets.Binding) (*SocketListener, func(), error) {
+	md, err := engine.ClientMetadataFromContext(ctx)
+	if err != nil {
+		return nil, nil, err
 	}
-	return &SocketListener{Handle: handle}, nil
+	cache, err := dagql.EngineCache(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
+	handle := dagql.SessionResourceHandle(hashutil.HashStrings("native-socket", rand.Text()))
+	concrete := &Socket{Kind: SocketKindNative, Native: binding}
+	if err := cache.BindSessionResource(ctx, md.SessionID, md.ClientID, handle, concrete); err != nil {
+		return nil, nil, err
+	}
+	release := func() { cache.ReleaseSessionResource(md.SessionID, md.ClientID, handle) }
+	return &SocketListener{Handle: handle}, release, nil
 }
 
 func (l *SocketListener) Socket() *Socket {
@@ -99,7 +118,7 @@ func (l *SocketListener) Socket() *Socket {
 
 // RegisterListener claims the socket until the registration stream ends.
 // Resolving the session resource first also rejects handles from other sessions.
-func (l *SocketListener) RegisterListener(ctx context.Context, cc *grpc.ClientConn, id, server string) (func(), error) {
+func (l *SocketListener) RegisterListener(ctx context.Context, cc *grpc.ClientConn, id, server string) (func(sessionClosing bool), error) {
 	bound, err := ResolveSessionSocket(ctx, l.Socket())
 	if err != nil {
 		return nil, err

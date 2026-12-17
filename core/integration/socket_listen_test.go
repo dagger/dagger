@@ -165,9 +165,7 @@ func (ServiceSuite) TestSocketListenNested(ctx context.Context, t *testctx.T) {
 	require.Equal(t, "nested", out)
 }
 
-// The constructor and method run in separate processes. The only state
-// passed between them is the listener ID in the module object.
-func (ServiceSuite) TestSocketListenAcrossModuleCalls(ctx context.Context, t *testctx.T) {
+func socketTestModule(ctx context.Context, t *testctx.T, entrypoint string) *core.Container {
 	c := connect(ctx, t)
 	q := core.NewQuery(c)
 	repo, err := filepath.Abs("../..")
@@ -179,15 +177,102 @@ func (ServiceSuite) TestSocketListenAcrossModuleCalls(ctx context.Context, t *te
 		WithMountedDirectory("/src", code).WithWorkdir("/src").
 		WithEnvVariable("CGO_ENABLED", "0").
 		WithExec([]string{"go", "build", "-o", "/dispatch", "./core/integration/testdata/nested-socket/"}).File("/dispatch")
+	if entrypoint == "go" || entrypoint == "builtin" {
+		// Use the client library under test until the next release includes it.
+		base := goGitBase(t, c).WithFile("dispatch", binary).
+			WithDirectory("tiny/client", code.Directory("sdk/go")).
+			WithNewFile("tiny/go.mod", `module dagger/tiny
+
+go 1.27
+
+require dagger.io/dagger v1.0.0-beta.33
+replace dagger.io/dagger => ./client
+`).
+			WithNewFile("tiny/main.go", `package main
+
+import (
+	"context"
+	"fmt"
+	"net/http"
+	"sync/atomic"
+
+	"dagger.io/dagger/core"
+	"dagger.io/dagger/core/socket"
+)
+
+type Tiny struct{}
+
+func (*Tiny) Web() *Simulator { return &Simulator{Prefix: "web"} }
+
+type Simulator struct{ Prefix string }
+
+func (s *Simulator) Serve(ctx context.Context, listener *core.SocketListener) error {
+	ln, err := socket.Listen(ctx, listener)
+	if err != nil {
+		return err
+	}
+	defer ln.Close()
+	var calls atomic.Int32
+	return http.Serve(ln, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		fmt.Fprintf(w, "%s%d", s.Prefix, calls.Add(1))
+	}))
+}
+`)
+		if entrypoint == "builtin" {
+			return base.WithNewFile("dagger.toml", "[modules.tiny]\nsource = \"tiny\"\n").
+				WithNewFile("tiny/dagger.json", `{"name":"tiny","engineVersion":"v1.0.0-beta.33","sdk":{"source":"go"}}`)
+		}
+		return base.WithNewFile("dagger.toml", `[modules.go-sdk]
+source = "github.com/dagger/go-sdk@v1.13.0"
+[sdks.go]
+module = "go-sdk"
+[sdks.go.scopes.tiny]
+is-module = true
+[sdks.go.scopes.tiny.settings]
+targetVersion = "v1.0.0-beta.33"
+[modules.tiny]
+source = "tiny"
+`).WithExec([]string{"dagger", "generate", "-y"})
+	}
 	// Dang entrypoints select their API version in dang.toml. The default
 	// predates SocketListener.
-	out, err := goGitBase(t, c).
+	return goGitBase(t, c).
 		WithNewFile("dagger.toml", "[modules.tiny]\nsource = \"tiny\"\n").
 		WithNewFile("tiny/dagger-module.toml", "name = \"tiny\"\n[entrypoint]\nkind = \"dang\"\nsource = \"entrypoint\"\n").
 		WithNewFile("tiny/entrypoint/dang.toml", "[imports.Dagger]\ndagger = \"v1.0.0-beta.33\"\n").
 		WithFile("tiny/dispatch", binary).
-		WithFile("tiny/entrypoint/main.dang", code.File("core/integration/testdata/nested-socket/main.dang")).
+		WithFile("tiny/entrypoint/main.dang", code.File("core/integration/testdata/nested-socket/"+entrypoint))
+}
+
+// The constructor and method run in separate processes. The only state
+// passed between them is the listener ID in the module object.
+func (ServiceSuite) TestSocketListenAcrossModuleCalls(ctx context.Context, t *testctx.T) {
+	out, err := socketTestModule(ctx, t, "main.dang").
 		With(daggerCallAt("tiny", "serve")).Stdout(ctx)
 	require.NoError(t, err)
 	require.Equal(t, "nested", strings.TrimSpace(out))
+}
+
+func (ServiceSuite) TestSocketServerGoModule(ctx context.Context, t *testctx.T) {
+	for _, sdk := range []string{"go", "builtin"} {
+		t.Run(sdk, func(ctx context.Context, t *testctx.T) {
+			out, err := socketTestModule(ctx, t, sdk).WithExec([]string{"dagger", "api", "with-session", "./dispatch", "client", "direct"}).Stdout(ctx)
+			require.NoError(t, err)
+			require.Equal(t, "web1web2web3", strings.TrimSpace(out))
+		})
+	}
+}
+
+func (ServiceSuite) TestSocketServer(ctx context.Context, t *testctx.T) {
+	for _, tc := range []struct{ first, want string }{
+		{"service", "web1web2"},
+		{"direct", "web1web2web3"},
+	} {
+		t.Run(tc.first, func(ctx context.Context, t *testctx.T) {
+			out, err := socketTestModule(ctx, t, "server.dang").
+				WithExec([]string{"dagger", "api", "with-session", "./tiny/dispatch", "client", tc.first}).Stdout(ctx)
+			require.NoError(t, err)
+			require.Equal(t, tc.want, strings.TrimSpace(out))
+		})
+	}
 }

@@ -270,6 +270,44 @@ func (iface *Interface) SatisfiedByInterface(other *Interface, view call.View, c
 // a given interface (by name). This is used for covariant return type checking.
 type ImplementsChecker func(typeName, ifaceName string) bool
 
+// ID arguments all have the same GraphQL type. Core fields carry the
+// target on ID[T], while modules use @expectedType on an untyped ID.
+func expectedIDTarget(arg InputSpec) string {
+	if arg.Type.Type().Name() != "ID" {
+		return ""
+	}
+	if d := ast.DirectiveList(arg.Directives).ForName("expectedType"); d != nil {
+		if name := d.Arguments.ForName("name"); name != nil && name.Value != nil {
+			return name.Value.Raw
+		}
+	}
+	return findExpectedTypeName(arg.Type)
+}
+
+func idTargetsCompatible(ifaceArgs, objArgs InputSpecs, view call.View, checker ImplementsChecker) bool {
+	for _, arg := range ifaceArgs.inputs(view) {
+		// Only a typed ID[T] on a core interface fixes a concrete target.
+		// Module interfaces can refer to structurally compatible types
+		// under different names in the caller and dependency schemas.
+		if arg.Type.Type().Name() != "ID" {
+			continue
+		}
+		want := findExpectedTypeName(arg.Type)
+		if want == "" {
+			continue
+		}
+		impl, ok := objArgs.Input(arg.Name, view)
+		if !ok {
+			return false
+		}
+		got := expectedIDTarget(impl)
+		if got != want && (checker == nil || !checker(want, got)) {
+			return false
+		}
+	}
+	return true
+}
+
 // argsCompatible checks whether the implementing type's arguments are compatible
 // with the interface's declared arguments.
 //
@@ -280,6 +318,9 @@ type ImplementsChecker func(typeName, ifaceName string) bool
 // Argument types are checked with contravariant rules: the implementing type's
 // argument may accept a wider (more permissive) type than the interface declares.
 func argsCompatible(ifaceArgs, objArgs InputSpecs, view call.View, checker ImplementsChecker) bool {
+	if !idTargetsCompatible(ifaceArgs, objArgs, view, checker) {
+		return false
+	}
 	for _, ifaceArg := range ifaceArgs.inputs(view) {
 		objArg, ok := objArgs.Input(ifaceArg.Name, view)
 		if !ok {
