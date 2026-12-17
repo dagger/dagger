@@ -85,7 +85,9 @@ This example uses a tunnel on the CI runner.
 dagger --mac-provider tcp://127.0.0.1:4242 check
 ```
 
-An explicit provider in an API call takes precedence. Dagger returns provider errors to the caller.
+An explicit provider in an API call takes precedence.
+Otherwise, Dagger uses credentials from `withRegistryAuth` for the target registry.
+It calls the default registry provider only if the session has no credentials for that registry.
 Nested clients on the Mac provisioning route inherit the Mac default. They do not inherit access to credential sockets.
 The Mac socket supports commands and terminals. It does not support desktop access or VM management.
 A host policy blocks provider sockets.

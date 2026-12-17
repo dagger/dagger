@@ -47,6 +47,16 @@ func (s *containerSchema) Install(srv *dagql.Server) {
 		}).View(serviceEndpointsView).WithInput(dagql.PerCallInput).Doc("The dedicated socket of this host provider. Custom providers cannot expose their underlying socket."),
 	}.Install(srv)
 	dagql.Fields[*core.Query]{
+		// Use a separate call identity even when the user explicitly passes
+		// the same socket. An explicit provider is always exclusive.
+		dagql.Func("__defaultRegistryAuthProvider", func(ctx context.Context, q *core.Query, args struct{ Socket core.SocketID }) (*core.ContainerRegistryAuthProvider, error) {
+			p, err := containerRegistryAuthProvider(ctx, q, args)
+			if err != nil {
+				return nil, err
+			}
+			p.Fallback = true
+			return p, nil
+		}).View(hostProviderView),
 		dagql.Func("containerRegistryAuthProvider", containerRegistryAuthProvider).
 			View(serviceEndpointsView).
 			Doc("Use a server on this socket to obtain container registry credentials on demand.").

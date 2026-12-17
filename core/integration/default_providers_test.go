@@ -7,6 +7,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 
 	"dagger.io/dagger"
@@ -72,9 +73,13 @@ func (GitSuite) TestDefaultGitAuthProvider(ctx context.Context, t *testctx.T) {
 
 type defaultRegistryServer struct {
 	streams.UnimplementedContainerRegistryAuthServer
+	privateCalls *atomic.Int32
 }
 
-func (defaultRegistryServer) GetRegistryCredential(_ context.Context, r *streams.RegistryCredentialRequest) (*streams.RegistryCredential, error) {
+func (s defaultRegistryServer) GetRegistryCredential(_ context.Context, r *streams.RegistryCredentialRequest) (*streams.RegistryCredential, error) {
+	if r.Host == privateRegistryHost && s.privateCalls != nil {
+		s.privateCalls.Add(1)
+	}
 	if r.Host != countingRegistryHost+":5000" || r.Repository != "dagger/manifest-cache" || r.Push {
 		return nil, status.Error(codes.PermissionDenied, "unexpected repository or operation")
 	}
@@ -94,4 +99,32 @@ func (ContainerSuite) TestDefaultRegistryAuthProvider(ctx context.Context, t *te
 	data, err := image.File("/marker.txt").Contents(ctx)
 	require.NoError(t, err)
 	require.Equal(t, marker, data)
+}
+
+// The configured provider denies this registry. Only the credentials supplied
+// by the pipeline can authorize its push and pull.
+func (ContainerSuite) TestDefaultRegistryAuthPrecedence(ctx context.Context, t *testctx.T) {
+	c, serve := configuredProvider(ctx, t, "registry-auth")
+	var calls atomic.Int32
+	serve(func(s *grpc.Server) {
+		streams.RegisterContainerRegistryAuthServer(s, defaultRegistryServer{privateCalls: &calls})
+	})
+	dag := core.NewQuery(c)
+	ref := privateRegistryRef("registry-auth-precedence")
+	image := dag.Container().From(alpineImage).WithNewFile("/marker", ref).
+		WithRegistryAuth(privateRegistryHost, "john", dag.SetSecret("password", "xFlejaPdjrt25Dvr"))
+	_, err := image.Publish(ctx, ref)
+	require.NoError(t, err)
+	data, err := dag.Container().From(ref).File("/marker").Contents(ctx)
+	require.NoError(t, err)
+	require.Equal(t, ref, data)
+	require.Zero(t, calls.Load())
+
+	// Selecting the very same socket explicitly makes it exclusive.
+	socket := dag.Host().Providers().EndpointByName("registry-auth").Socket()
+	_, err = image.Publish(ctx, privateRegistryRef("registry-auth-exclusive"), core.ContainerPublishOpts{
+		RegistryAuthProvider: dag.ContainerRegistryAuthProvider(socket),
+	})
+	require.Error(t, err)
+	require.Positive(t, calls.Load())
 }

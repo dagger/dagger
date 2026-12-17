@@ -29,7 +29,7 @@ func defaultGitAuth(ctx context.Context, _ dagql.ObjectResult[*core.Query], a gi
 	if err != nil || remote.User != nil || (remote.Scheme != gitutil.HTTPProtocol && remote.Scheme != gitutil.HTTPSProtocol) {
 		return nil
 	}
-	return setDefaultProvider[*core.GitHTTPAuthProvider](ctx, req, sockets.GitAuth, "gitHttpAuthProvider", "httpAuthProvider")
+	return setDefaultProvider[*core.GitHTTPAuthProvider](ctx, req, sockets.GitAuth, dagql.Selector{Field: "gitHttpAuthProvider", View: call.View(engine.ServiceEndpointsVersion)}, "httpAuthProvider")
 }
 
 func defaultPullAuth(ctx context.Context, _ dagql.ObjectResult[*core.Container], a containerFromArgs, req *dagql.CallRequest) error {
@@ -45,10 +45,10 @@ func defaultRegistryAuth(ctx context.Context, req *dagql.CallRequest, explicit b
 	if explicit || md == nil || !md.DefaultRegistryAuth {
 		return nil
 	}
-	return setDefaultProvider[*core.ContainerRegistryAuthProvider](ctx, req, sockets.RegistryAuth, "containerRegistryAuthProvider", "registryAuthProvider")
+	return setDefaultProvider[*core.ContainerRegistryAuthProvider](ctx, req, sockets.RegistryAuth, dagql.Selector{Field: "__defaultRegistryAuthProvider", View: call.View(hostProviderView)}, "registryAuthProvider")
 }
 
-func setDefaultProvider[T dagql.Typed](ctx context.Context, req *dagql.CallRequest, name, field, arg string) error {
+func setDefaultProvider[T dagql.Typed](ctx context.Context, req *dagql.CallRequest, name string, constructor dagql.Selector, arg string) error {
 	srv, err := core.CurrentDagqlServer(ctx)
 	if err != nil {
 		return err
@@ -67,10 +67,8 @@ func setDefaultProvider[T dagql.Typed](ctx context.Context, req *dagql.CallReque
 		return err
 	}
 	var provider dagql.ObjectResult[T]
-	err = srv.Select(ctx, srv.Root(), &provider, dagql.Selector{
-		Field: field, View: call.View(engine.ServiceEndpointsVersion),
-		Args: []dagql.NamedInput{{Name: "socket", Value: dagql.NewID[*core.Socket](id)}},
-	})
+	constructor.Args = []dagql.NamedInput{{Name: "socket", Value: dagql.NewID[*core.Socket](id)}}
+	err = srv.Select(ctx, srv.Root(), &provider, constructor)
 	if err != nil {
 		return err
 	}
