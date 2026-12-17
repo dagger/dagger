@@ -229,16 +229,7 @@ func aroundFuncTelemetry(
 		attrs = append(attrs, attribute.StringSlice(telemetry.DagInputsAttr, inputs))
 	}
 
-	// Check.runFunction selects the check body internally, but its work is
-	// user-facing. Passthrough hides just the wrapper; UIInternal would also
-	// hide its descendants' logs. Keep dagql.IsInternal for attribution below.
-	checkBody := req.CallerAttributedTelemetry && req.PassthroughTelemetry
-	if !checkBody && isUIInternal(ctx, internalRoot) {
-		attrs = append(attrs, attribute.Bool(telemetry.UIInternalAttr, true))
-	}
-	if req.PassthroughTelemetry {
-		attrs = append(attrs, attribute.Bool(telemetry.UIPassthroughAttr, true))
-	}
+	attrs = appendCallUIAttrs(ctx, attrs, req, internalRoot)
 
 	// Claim the root's payload before starting the span: Start hands the
 	// span's live snapshot to the export pipeline, whose exporter settles this
@@ -260,16 +251,7 @@ func aroundFuncTelemetry(
 	// and its end never stamps it as an origin (dagql.EndProfSpan).
 	end := telemetry.EndWithCause
 	if req.CallerAttributedTelemetry {
-		// Check.runFunction selects the body internally, under the check.
-		// A Dang handle selects it directly through GraphQL instead: its
-		// caller is the enclosing function, not the POST /query span.
-		if !dagql.IsInternal(ctx) && q != nil {
-			caller, _ := q.CurrentFunctionCall(ctx)
-			if sc := caller.ProcessSpanContext(); sc.IsValid() {
-				prev = sc
-			}
-		}
-		ctx = dagql.MarkProfilingSpan(ctx, prev)
+		ctx = dagql.MarkProfilingSpan(ctx, callerAttributionSpan(ctx, q, prev))
 		end = dagql.EndProfSpan
 	}
 	initCacheEvidence(span, req)
@@ -383,6 +365,33 @@ func hiddenCallEvidence(ctx context.Context, req *dagql.CallRequest) (context.Co
 // report, apart from its shown calls' keys (hiddenCallEvidence).
 func hiddenCallSeenKey(callDigest string) string {
 	return "hidden:" + callDigest
+}
+
+func appendCallUIAttrs(ctx context.Context, attrs []attribute.KeyValue, req *dagql.CallRequest, internalRoot bool) []attribute.KeyValue {
+	// Passthrough keeps the check body wrapper from becoming a row.
+	// UIInternal would also hide its descendants from ReadLogs on the check.
+	// Keep dagql.IsInternal for callerAttributionSpan.
+	checkBody := req.CallerAttributedTelemetry && req.PassthroughTelemetry
+	if !checkBody && isUIInternal(ctx, internalRoot) {
+		attrs = append(attrs, attribute.Bool(telemetry.UIInternalAttr, true))
+	}
+	if req.PassthroughTelemetry {
+		attrs = append(attrs, attribute.Bool(telemetry.UIPassthroughAttr, true))
+	}
+	return attrs
+}
+
+func callerAttributionSpan(ctx context.Context, q *Query, parent trace.SpanContext) trace.SpanContext {
+	// Check.runFunction selects the body internally, under the check.
+	// A Dang handle selects it directly through GraphQL instead: its
+	// caller is the enclosing function, not the POST /query span.
+	if !dagql.IsInternal(ctx) && q != nil {
+		caller, _ := q.CurrentFunctionCall(ctx)
+		if sc := caller.ProcessSpanContext(); sc.IsValid() {
+			return sc
+		}
+	}
+	return parent
 }
 
 // isUIInternal reports whether a call's span is internal machinery rather
