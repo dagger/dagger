@@ -23,6 +23,7 @@ import { ConnectOpts, EngineConn, ConnectParams } from "./engineconn.js"
 
 let OVERRIDE_CLI_URL: string = ""
 let OVERRIDE_CHECKSUMS_URL: string = ""
+let OVERRIDE_CACHE_DIR: string = ""
 const CLI_HOST = "dl.dagger.io"
 
 class CLIReleaseUnavailableError extends Error {
@@ -47,7 +48,8 @@ export class Bin implements EngineConn {
   private binPath?: string
   private cliVersion?: string
 
-  private readonly cacheDir = envPaths("dagger", { suffix: "" }).cache
+  private readonly cacheDir =
+    OVERRIDE_CACHE_DIR || envPaths("dagger", { suffix: "" }).cache
 
   private readonly DAGGER_CLI_BIN_PREFIX = "dagger"
 
@@ -617,4 +619,9 @@ export function _overrideCLIURL(url: string): void {
 // Only meant for tests
 export function _overrideCLIChecksumsURL(url: string): void {
   OVERRIDE_CHECKSUMS_URL = url
+}
+
+// Only meant for tests
+export function _overrideCLICacheDir(cacheDir: string): void {
+  OVERRIDE_CACHE_DIR = cacheDir
 }

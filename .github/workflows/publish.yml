@@ -179,6 +179,34 @@ jobs:
           done
           exit 1
 
+  test-client-provision-macos-arm64:
+    name: "Test Client Provisioning / macOS / arm64"
+    needs: publish
+    if: |
+      always() && !cancelled() &&
+      github.repository == 'dagger/dagger' &&
+      vars.MAC_PROVISION_RUNNER != '' &&
+      (needs.publish.result == 'success' || needs.publish.result == 'skipped')
+    runs-on: ${{ vars.MAC_PROVISION_RUNNER }}
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - name: Test client provisioning of the published CLI
+        env:
+          VERSION: ${{ github.ref_type == 'tag' && github.ref_name || github.sha }}
+          RELEASE_FQDN: ${{ vars.RELEASE_FQDN }}
+          ENGINE_IMAGE: ${{ vars.RELEASE_DAGGER_ENGINE_IMAGE }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          dagger --env release module settings e2e-mac version "$VERSION"
+          dagger --env release module settings e2e-mac release-base "https://$RELEASE_FQDN/dagger"
+          dagger --env release module settings e2e-mac engine-image "$ENGINE_IMAGE:$VERSION"
+          # A release retry must download and test the published artifacts again.
+          printf '%s/%s\n' "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" > e2e/mac/testdata/release-run
+          dagger --env=release check --go-package=e2e/mac
+
   # TODO: daggerize provisioning tests
   test-provision-macos:
     name: "Test SDK Provision / macos"

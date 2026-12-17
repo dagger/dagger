@@ -187,8 +187,9 @@ describe("TypeScript sdk Connect", function () {
     before(() => {
       oldEnv = JSON.stringify(process.env)
       tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "dagger-test-"))
-      cacheDir = fs.mkdtempSync(path.join(os.tmpdir(), "dagger-test-cache"))
-      process.env.XDG_CACHE_HOME = cacheDir
+      cacheDir = path.join(tempDir, "cache")
+      fs.mkdirSync(cacheDir)
+      bin._overrideCLICacheDir(cacheDir)
     })
 
     it("Should download and unpack the CLI binary automatically", async function () {
@@ -197,6 +198,9 @@ describe("TypeScript sdk Connect", function () {
 
       // ignore DAGGER_SESSION_PORT
       delete process.env.DAGGER_SESSION_PORT
+
+      const cliBin = process.env._EXPERIMENTAL_DAGGER_CLI_BIN
+      delete process.env._EXPERIMENTAL_DAGGER_CLI_BIN
 
       // If explicitly requested to test against a certain URL, use that
       const cliURL = process.env._INTERNAL_DAGGER_TEST_CLI_URL
@@ -212,9 +216,7 @@ describe("TypeScript sdk Connect", function () {
       }
 
       // Otherwise if _EXPERIMENTAL_DAGGER_CLI_BIN is set, create a mock http server for it
-      const cliBin = process.env._EXPERIMENTAL_DAGGER_CLI_BIN
       if (cliBin && !cliURL) {
-        delete process.env._EXPERIMENTAL_DAGGER_CLI_BIN
         // create a temporary dir and write a tar.gz with the cli_bin in it
         const tempArchivePath = path.join(tempDir, "cli.tar.gz")
         // also write the cli bin there in case it's not named "dagger"
@@ -271,11 +273,27 @@ describe("TypeScript sdk Connect", function () {
         })
       }
 
+      const oldCLIPath = path.join(cacheDir, "dagger-0.0.0")
+      fs.writeFileSync(oldCLIPath, "")
+      const binName =
+        normalizedOS() === "windows"
+          ? `dagger-${CLI_VERSION}.exe`
+          : `dagger-${CLI_VERSION}`
+      const cachedCLIPath = path.join(cacheDir, binName)
+
       await connect(
         async (client) => {
           await client.defaultPlatform()
         },
         { LogOutput: process.stderr },
+      )
+      assert.doesNotThrow(
+        () => fs.accessSync(cachedCLIPath, fs.constants.X_OK),
+        `provisioning did not cache the requested executable CLI at ${cachedCLIPath}`,
+      )
+      assert(
+        !fs.existsSync(oldCLIPath),
+        "provisioning did not remove the old CLI",
       )
     })
 
@@ -283,8 +301,8 @@ describe("TypeScript sdk Connect", function () {
       process.env = JSON.parse(oldEnv)
       bin._overrideCLIURL("")
       bin._overrideCLIChecksumsURL("")
+      bin._overrideCLICacheDir("")
       fs.rmSync(tempDir, { recursive: true })
-      fs.rmSync(cacheDir, { recursive: true })
     })
   })
 })
