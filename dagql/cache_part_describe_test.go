@@ -12,12 +12,13 @@ import (
 	"github.com/vektah/gqlparser/v2/ast"
 )
 
-// describedPartValue has one part, "snapshot", complete once done. It
-// describes its parts from its live value, as its family's codec describes its
-// encoding, and counts its encodings.
+// describedPartValue has one part, "snapshot", complete once done, of the
+// snapshot it names, if any. It describes its parts from its live value, as
+// its family's codec describes its encoding, and counts its encodings.
 type describedPartValue struct {
-	done  bool
-	links []PersistedSnapshotRefLink
+	done     bool
+	snapshot string
+	links    []PersistedSnapshotRefLink
 	// cant makes the live description defer to the encoding.
 	cant bool
 	// fail fails both the encoding and the live description.
@@ -29,7 +30,8 @@ type describedPartValue struct {
 }
 
 type persistedDescribedPartValue struct {
-	Done bool `json:"done"`
+	Done     bool   `json:"done"`
+	Snapshot string `json:"snapshot,omitempty"`
 }
 
 func (*describedPartValue) Type() *ast.Type {
@@ -44,7 +46,7 @@ func (v *describedPartValue) EncodePersistedObject(context.Context, *PersistEnco
 	if v.changes {
 		v.rev.Add(1)
 	}
-	raw, err := json.Marshal(persistedDescribedPartValue{Done: v.done})
+	raw, err := json.Marshal(persistedDescribedPartValue{Done: v.done, Snapshot: v.snapshot})
 	return PersistedObjectEncoding{JSON: raw, SnapshotLinks: cloneSnapshotRefLinks(v.links)}, err
 }
 
@@ -60,7 +62,7 @@ func (v *describedPartValue) DescribePersistedParts(_ context.Context, enc *Pers
 	}
 	desc := PersistedPartsDescription{SnapshotLinks: cloneSnapshotRefLinks(v.links)}
 	if v.done {
-		desc.Complete = []PersistedPartAddress{{OutputPath: enc.path, Part: "snapshot"}}
+		desc.Complete = []PartDescriptor{{Address: PersistedPartAddress{OutputPath: enc.path, Part: "snapshot"}, Value: &SnapshotValue{Kind: "directory"}, SnapshotID: v.snapshot}}
 	}
 	return desc, true, nil
 }
@@ -70,7 +72,7 @@ func (*describedPartValue) DecodePersistedObject(_ context.Context, _ *PersistDe
 	if err := json.Unmarshal(raw, &persisted); err != nil {
 		return nil, err
 	}
-	return &describedPartValue{done: persisted.Done}, nil
+	return &describedPartValue{done: persisted.Done, snapshot: persisted.Snapshot}, nil
 }
 
 func (v *describedPartValue) PersistedOutputRevision() (OutputRevision, error) {
@@ -92,7 +94,7 @@ func (describedPartCodec) MapSnapshotParts(v PersistedPayloadVisit) ([]CapturedC
 	}
 	out := CapturedCodecOutput{Address: PersistedPartAddress{OutputPath: v.Path, Part: "snapshot"}, State: "pending", ValueKind: "directory"}
 	if persisted.Done {
-		out.State = "completed"
+		out.State, out.Value, out.SnapshotID = "completed", &SnapshotValue{Kind: "directory"}, persisted.Snapshot
 	}
 	return []CapturedCodecOutput{out}, nil
 }
@@ -104,9 +106,33 @@ func (describedPartCodec) DescribeParts(v PersistedPayloadVisit) ([]PartProbe, e
 	}
 	probes := make([]PartProbe, 0, len(outputs))
 	for _, out := range outputs {
-		probes = append(probes, PartProbe{Descriptor: PartDescriptor{Address: out.Address}, LocalComplete: out.State == "completed"})
+		probes = append(probes, PartProbe{Descriptor: PartDescriptor{Address: out.Address, Value: out.Value, SnapshotID: out.SnapshotID}, LocalComplete: out.State == "completed"})
 	}
 	return probes, nil
+}
+
+// plainPartValue is of a family that describes no parts, with a payload as
+// large as a record's, and counts its encodings.
+type plainPartValue struct {
+	fail    error
+	encodes atomic.Int32
+}
+
+func (*plainPartValue) Type() *ast.Type {
+	return &ast.Type{NamedType: "PlainPartValue", NonNull: true}
+}
+
+func (v *plainPartValue) EncodePersistedObject(context.Context, *PersistEncodeContext) (PersistedObjectEncoding, error) {
+	v.encodes.Add(1)
+	if v.fail != nil {
+		return PersistedObjectEncoding{}, v.fail
+	}
+	raw, err := json.Marshal(mergeBenchBody("plain", 44))
+	return PersistedObjectEncoding{JSON: raw}, err
+}
+
+func (*plainPartValue) DecodePersistedObject(context.Context, *PersistDecodeContext, json.RawMessage) (Typed, error) {
+	return &plainPartValue{}, nil
 }
 
 func init() {
@@ -114,29 +140,62 @@ func init() {
 		Name: "dagql_test.DescribedPart", Typed: (*describedPartValue)(nil),
 		Visitor: PersistedNoReferences{}, Transfer: describedPartCodec{},
 	})
+	RegisterPersistedObjectFamily(PersistedObjectFamily{
+		Name: "dagql_test.PlainPart", Typed: (*plainPartValue)(nil),
+		Visitor: PersistedNoReferences{},
+	})
 }
 
-// recordPartKeys is what completePartKeys reported before objects described
-// their own parts: the complete parts of the row's captured record, or the
-// parts its gate settled when the record couldn't be captured or described.
-func recordPartKeys(ctx context.Context, c *Cache, row *sharedResult) []string {
+// describedPartSizes is a snapshot manager that reads each snapshot's usage as
+// a number of bytes its name gives, in a chain of its own parents.
+type describedPartSizes map[string]string
+
+func (describedPartSizes) SnapshotUsage(_ context.Context, id string) (int64, error) {
+	return int64(1000 * len(id)), nil
+}
+
+func (parents describedPartSizes) SnapshotParent(_ context.Context, id string) (string, error) {
+	return parents[id], nil
+}
+
+func (describedPartSizes) OwnFileSize(context.Context, string, string) (int64, bool, error) {
+	return 0, false, nil
+}
+
+// capturedRecordParts is what completePartsHeld reported before objects described
+// their own parts, with a reader that reads sizes: the complete parts of the
+// row's captured record, with the sizes of the parts' snapshots, or the parts
+// its gate settled when the record couldn't be captured or described.
+func capturedRecordParts(ctx context.Context, c *Cache, row *sharedResult, reader partSizeReader) ([]string, []int64) {
 	record, err := c.captureRowRecord(ctx, row)
 	if err != nil {
-		return row.settledPartKeys()
+		return row.settledPartKeys(), nil
 	}
 	probes, err := describePartRecord(record)
 	if err != nil {
-		return row.settledPartKeys()
+		return row.settledPartKeys(), nil
 	}
-	return partAddressKeys(completePartAddresses(probes))
+	keys, parts := keyedCompleteParts(completePartDescriptors(probes))
+	if reader == nil {
+		return keys, nil
+	}
+	sizes := make([]int64, len(parts))
+	for i, part := range parts {
+		if sizes[i], err = partRawSize(ctx, reader, part); err != nil {
+			return keys, nil
+		}
+	}
+	return keys, sizes
 }
 
-// A row's complete parts are the same whether its objects describe them from
-// their live values or its record is captured and described, in every case
-// the record's capture and description handle: a value that can't describe
-// itself, a description that fails, links the record would refuse, an output
-// that changes while it is read, and inline list items. A value that
-// describes itself isn't encoded.
+// A row's complete parts, and their sizes when a snapshot manager reads them,
+// are the same whether its objects describe them from their live values or
+// its record is captured and described, in every case the record's capture
+// and description handle: a value that can't describe itself, a description
+// that fails, links the record would refuse, an output that changes while it
+// is read, and inline list items. A value that describes itself isn't
+// encoded, and nor is one of a family that describes no parts, whose record
+// has none either way.
 func TestCompletePartsDescribedFromLiveValues(t *testing.T) {
 	t.Parallel()
 	key := func(path PersistedRefPath) string {
@@ -146,17 +205,21 @@ func TestCompletePartsDescribedFromLiveValues(t *testing.T) {
 	}
 	duplicate := []PersistedSnapshotRefLink{{RefKey: "a", Role: "snapshot"}, {RefKey: "b", Role: "snapshot"}}
 	for _, test := range []struct {
-		name    string
-		value   func() Typed
-		want    []string
+		name  string
+		value func() Typed
+		want  []string
+		// size is the size of the part when there is one part: its
+		// snapshot's, by describedPartSizes.
+		size    int64
 		encodes int32
 	}{
-		{name: "complete", value: func() Typed { return &describedPartValue{done: true} }, want: []string{key(nil)}},
+		{name: "complete", value: func() Typed { return &describedPartValue{done: true, snapshot: "snap"} }, want: []string{key(nil)}, size: 4000},
+		{name: "complete with no snapshot", value: func() Typed { return &describedPartValue{done: true} }, want: []string{key(nil)}},
 		{name: "pending", value: func() Typed { return &describedPartValue{} }},
 		{name: "with its snapshot link", value: func() Typed {
 			return &describedPartValue{done: true, links: []PersistedSnapshotRefLink{{RefKey: "ref", Role: "snapshot"}}}
 		}, want: []string{key(nil)}},
-		{name: "deferring to its encoding", value: func() Typed { return &describedPartValue{done: true, cant: true} }, want: []string{key(nil)}, encodes: 1},
+		{name: "deferring to its encoding", value: func() Typed { return &describedPartValue{done: true, cant: true, snapshot: "snap"} }, want: []string{key(nil)}, size: 4000, encodes: 1},
 		{name: "failing", value: func() Typed { return &describedPartValue{done: true, fail: errors.New("boom")} }},
 		{name: "with a role declared twice", value: func() Typed { return &describedPartValue{done: true, links: duplicate} }},
 		{name: "with a link inside itself", value: func() Typed {
@@ -164,7 +227,7 @@ func TestCompletePartsDescribedFromLiveValues(t *testing.T) {
 		}},
 		{name: "changing while read", value: func() Typed { return &describedPartValue{done: true, changes: true} }},
 		{name: "inline list items", value: func() Typed {
-			return Array[*describedPartValue]{{done: true}, {}, {done: true, cant: true}}
+			return Array[*describedPartValue]{{done: true, snapshot: "first"}, {}, {done: true, cant: true, snapshot: "third"}}
 		}, want: sortedStrings([]string{key(PersistedRefPath{}.Field("items").Index(0)), key(PersistedRefPath{}.Field("items").Index(2))}), encodes: 1},
 		{name: "nested list items", value: func() Typed {
 			return Array[Array[*describedPartValue]]{{{done: true}}, {{}, {done: true}}}
@@ -173,18 +236,23 @@ func TestCompletePartsDescribedFromLiveValues(t *testing.T) {
 			key(PersistedRefPath{}.Field("items").Index(1).Field("items").Index(1)),
 		})},
 		{name: "plain list items", value: func() Typed { return Array[String]{"a", "b"} }},
+		{name: "of a family with no parts", value: func() Typed { return &plainPartValue{} }},
+		{name: "of a family with no parts, failing to encode", value: func() Typed { return &plainPartValue{fail: errors.New("boom")} }},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()
 			ctx, c, srv := statePartCache(t, "")
 			t.Cleanup(func() { require.NoError(t, c.CloseDiscardingPersistence()) })
 			srv.InstallObject(NewClass(srv, ClassOpts[*describedPartValue]{}))
+			srv.InstallObject(NewClass(srv, ClassOpts[*plainPartValue]{}))
 			value := test.value()
 			res := persistedListTestResult(t, ctx, c, srv, "described", value)
 			row := res.cacheSharedResult()
 			encodes := func() int32 {
 				switch value := value.(type) {
 				case *describedPartValue:
+					return value.encodes.Load()
+				case *plainPartValue:
 					return value.encodes.Load()
 				case Array[*describedPartValue]:
 					var n int32
@@ -197,17 +265,39 @@ func TestCompletePartsDescribedFromLiveValues(t *testing.T) {
 			}
 
 			before := encodes()
-			keys, version, err := c.describeRowParts(ctx, row)
+			parts, version, err := c.describeRowParts(ctx, row)
 			described := encodes() - before
+			var keys []string
 			if err != nil {
 				keys = row.settledPartKeys()
 			} else {
 				require.NotNil(t, version)
+				keys, _ = keyedCompleteParts(parts)
 			}
 			require.Equal(t, test.want, keys)
 			require.Equal(t, test.encodes, described, "objects encoded while described")
-			require.Equal(t, recordPartKeys(ctx, c, row), keys)
+			refKeys, _ := capturedRecordParts(ctx, c, row, nil)
+			require.Equal(t, refKeys, keys)
 			require.Equal(t, test.want, c.completePartKeys(ctx, row))
+
+			// With a snapshot manager that reads sizes, the row's parts and
+			// their sizes are the record's, and read from the descriptions
+			// without capturing the record when the objects describe them.
+			reader := describedPartSizes{}
+			row.completeParts.Store(nil)
+			before = encodes()
+			gotKeys, gotSizes, _ := c.completeParts(ctx, row, reader)
+			require.Equal(t, test.encodes, encodes()-before, "objects encoded while their sizes are read")
+			refKeys, refSizes := capturedRecordParts(ctx, c, row, reader)
+			require.Equal(t, refKeys, gotKeys)
+			require.Equal(t, refSizes, gotSizes)
+			if test.size != 0 {
+				require.Equal(t, []int64{test.size}, gotSizes)
+			}
+			cached := row.completeParts.Load()
+			if cached != nil && len(gotKeys) == len(test.want) && len(test.want) > 0 {
+				require.Equal(t, gotSizes, cached.sizes, "the read is kept with its sizes")
+			}
 		})
 	}
 }

@@ -34,20 +34,21 @@ func (c *Cache) captureRowRecord(ctx context.Context, shared *sharedResult) (Per
 	return record, err
 }
 
-// describeRowParts returns the address keys of the row's locally complete
+// describeRowParts returns the descriptors of the row's locally complete
 // parts, as describePartRecord reports them for the record captureRowRecord
 // would capture now, and the revision they describe. The row is held, and
 // refused, as captureRowRecord holds and refuses it, but objects that
-// describe their own parts aren't encoded.
-func (c *Cache) describeRowParts(ctx context.Context, shared *sharedResult) ([]string, *capturedRowRevision, error) {
+// describe their own parts, and those of a family that describes none, aren't
+// encoded.
+func (c *Cache) describeRowParts(ctx context.Context, shared *sharedResult) ([]PartDescriptor, *capturedRowRevision, error) {
 	return c.describeRowPartsHeld(ctx, shared, func(capture captureFunc) (*capturedRowRevision, error) {
 		return c.holdRowForCapture(ctx, shared, capture)
 	})
 }
 
 // describeRowPartsHeld is describeRowParts with the row held by hold.
-func (c *Cache) describeRowPartsHeld(ctx context.Context, shared *sharedResult, hold captureHold) ([]string, *capturedRowRevision, error) {
-	var keys []string
+func (c *Cache) describeRowPartsHeld(ctx context.Context, shared *sharedResult, hold captureHold) ([]PartDescriptor, *capturedRowRevision, error) {
+	var parts []PartDescriptor
 	version, err := hold(func(imported bool, offers []PersistedPartOffer, version *capturedRowRevision) error {
 		// The lazy state's mu keeps an evaluation from starting while the
 		// parts are described.
@@ -58,13 +59,13 @@ func (c *Cache) describeRowPartsHeld(ctx context.Context, shared *sharedResult, 
 			return err
 		}
 		var err error
-		keys, err = c.describeHeldParts(ctx, shared, imported, offers, version)
+		parts, err = c.describeHeldParts(ctx, shared, imported, offers, version)
 		return err
 	})
 	if version == nil {
 		return nil, nil, err
 	}
-	return keys, version, err
+	return parts, version, err
 }
 
 // captureFunc captures a held row's record, or what it needs of it: it is
@@ -266,9 +267,9 @@ func (lz *resultLazy) evaluationInFlightLocked(id sharedResultID) error {
 
 // describeHeldParts is capturePartRecord and then describePartRecord, for a
 // row held for capture, without encoding objects that describe their own
-// parts. An undecoded row, which has only its stored envelope, is captured
-// and its record described.
-func (c *Cache) describeHeldParts(ctx context.Context, shared *sharedResult, imported bool, offers []PersistedPartOffer, version *capturedRowRevision) ([]string, error) {
+// parts or those of a family that describes none. An undecoded row, which has
+// only its stored envelope, is captured and its record described.
+func (c *Cache) describeHeldParts(ctx context.Context, shared *sharedResult, imported bool, offers []PersistedPartOffer, version *capturedRowRevision) ([]PartDescriptor, error) {
 	payload := shared.loadPayloadState()
 	if payload.persistedEnvelope != nil {
 		record, err := c.capturePartRecord(ctx, shared, imported, offers, version)
@@ -279,7 +280,7 @@ func (c *Cache) describeHeldParts(ctx context.Context, shared *sharedResult, imp
 		if err != nil {
 			return nil, err
 		}
-		return partAddressKeys(completePartAddresses(probes)), nil
+		return completePartDescriptors(probes), nil
 	}
 	version.payload = payload
 	// Nothing is retained, so the recorded call isn't copied: encoders only
@@ -301,7 +302,7 @@ func (c *Cache) describeHeldParts(ctx context.Context, shared *sharedResult, imp
 	if err := context.Cause(ctx); err != nil {
 		return nil, err
 	}
-	return partAddressKeys(description.complete), nil
+	return description.complete, nil
 }
 
 // capturedRowValue is the row's value as payload holds it, recorded under
