@@ -880,8 +880,9 @@ func (s *workspaceSchema) artifactDiscoveryInputs(ctx context.Context, parent da
 //
 // The matrices of the workspace's SDKs need no module, unless an SDK provider is
 // contextual (legacy-default-path) and another install has a generate.skip: the
-// provider inherits it from that install (workspacePolicyModules), which needs
-// both modules.
+// provider inherits it from that install (workspacePolicyModules), so the
+// provider loads, and the discovery loads the install with the skip, which can
+// be an SDK provider too.
 func matrixModuleLoad(cfg *workspace.Config, include, matrices []string, coreType func(name string) bool) (load []string, supplies func(name string) bool, none bool) {
 	if len(matrices) == 0 {
 		return include, nil, false
@@ -904,8 +905,17 @@ func matrixModuleLoad(cfg *workspace.Config, include, matrices []string, coreTyp
 		return nil, nil, false
 	}
 	load = installs
-	if suppliers.WorkspaceSDK() && len(workspacePolicyModules(cfg, providers.loadable)) > 0 {
-		load = append(load, providers.loadable...)
+	if suppliers.WorkspaceSDK() {
+		// A provider that inherits a skip needs its module loaded, as the
+		// listing reads whether it is contextual from there. That is decided
+		// for each provider: another provider can be the install that skips
+		// (workspacePolicyModules leaves out the modules it is given), and a
+		// provider that inherits nothing needs no load.
+		for _, provider := range providers.loadable {
+			if len(workspacePolicyModules(cfg, []string{provider})) > 0 {
+				load = append(load, provider)
+			}
+		}
 	}
 	slices.Sort(load)
 	load = slices.Compact(load)

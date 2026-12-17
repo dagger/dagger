@@ -431,6 +431,23 @@ func TestMatrixModuleLoad(t *testing.T) {
 		require.Nil(t, got, "no install has a skip to inherit")
 		require.True(t, none)
 	})
+	t.Run("the install with the skip can provide an SDK too", func(t *testing.T) {
+		contextual := &workspace.Config{
+			Modules: map[string]workspace.ModuleEntry{
+				"sdk": {Source: "./sdk", LegacyDefaultPath: true},
+				"raw": {Source: "./sdk", Generate: skip},
+			},
+			SDKs: map[string]workspace.SDKEntry{"sdk": {Module: "sdk"}, "second": {Module: "raw"}},
+		}
+		got, none := load(contextual, nil, "WorkspaceSDK.generate.stale")
+		require.Equal(t, []string{"sdk"}, got, "the contextual provider loads, and the discovery loads the install with the skip")
+		require.False(t, none)
+
+		contextual.Modules["other"] = workspace.ModuleEntry{Source: "./other"}
+		contextual.SDKs["third"] = workspace.SDKEntry{Module: "other"}
+		got, _ = load(contextual, nil, "WorkspaceSDK.generate.stale")
+		require.Equal(t, []string{"sdk"}, got, "a provider that inherits no skip needs no load")
+	})
 	t.Run("no matrix is the include", func(t *testing.T) {
 		got, _ := load(cfg, []string{"alpha"})
 		require.Equal(t, []string{"alpha"}, got)

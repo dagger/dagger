@@ -184,12 +184,6 @@ func ArtifactIncludes(include []string) (paths, matrices []string, err error) {
 	return paths, matrices, nil
 }
 
-// workspaceSDKMatrices are the matrices of the workspace's SDKs. The engine
-// builds their rows from the [sdks.*] configuration (and walks no module for
-// them), and a module's collection of WorkspaceSDK items contributes only the
-// items (see walkArtifactNodes), so no module supplies them.
-var workspaceSDKMatrices = []string{"WorkspaceSDK.generate", "WorkspaceSDK.generate.stale"}
-
 // MatrixSuppliers tells which modules can supply a set of matrices, so that a
 // discovery for the matrices loads only those. Every type that a module defines
 // starts with the module's name (Namer.NamespaceObject), and a module cannot
@@ -212,7 +206,7 @@ type MatrixSuppliers struct {
 func NewMatrixSuppliers(matrices []string, coreType func(name string) bool) MatrixSuppliers {
 	var suppliers MatrixSuppliers
 	for _, matrix := range matrices {
-		if slices.Contains(workspaceSDKMatrices, matrix) {
+		if artifact.IsWorkspaceSDKMatrix(matrix) {
 			suppliers.sdk = true
 			continue
 		}

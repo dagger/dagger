@@ -176,8 +176,11 @@ func artifactPaths(addresses []*dagaddress.Address, keys ...dagaddress.Pair) []s
 		// A matrix is included whole, so that the engine loads only the modules
 		// that can supply it; the row selectors stay with the filter that
 		// follows. A single matrix that a module selector scopes keeps that
-		// selector's narrowing below.
-		if addr.Matrix != "" && (len(addresses) > 1 || !selectsModule(addr, keys)) {
+		// selector's narrowing below, except a matrix of the workspace's SDKs:
+		// its module key names an SDK provider, which can be a built-in one that
+		// is no module (the engine loads every module for a path that names it),
+		// and the matrix needs no module.
+		if addr.Matrix != "" && (len(addresses) > 1 || !selectsModule(addr, keys) || artifact.IsWorkspaceSDKMatrix(addr.Matrix)) {
 			paths = append(paths, (&dagaddress.Address{Matrix: addr.Matrix}).String())
 			continue
 		}

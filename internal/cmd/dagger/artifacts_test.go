@@ -33,6 +33,8 @@ func TestArtifactPathsUseModuleSelectors(t *testing.T) {
 		{name: "a matrix keeps its row selectors for the filter", addresses: []string{"dag://#Project.lint&suite=go"}, want: []string{"dag://#Project.lint"}},
 		{name: "a matrix with a flag that is no module", addresses: []string{"dag://#Project.lint"}, keys: []dagaddress.Pair{{Dimension: "suite", Key: "go", HasKey: true}}, want: []string{"dag://#Project.lint"}},
 		{name: "a matrix scoped by a module selector", addresses: []string{"dag://#Project.lint&module=go"}, want: []string{"go"}},
+		{name: "an SDK matrix keeps its module key for the filter", addresses: []string{"dag://#WorkspaceSDK.generate.stale&module=go"}, want: []string{"dag://#WorkspaceSDK.generate.stale"}},
+		{name: "an SDK matrix with a module flag", addresses: []string{"dag://#WorkspaceSDK.generate"}, keys: []dagaddress.Pair{{Dimension: "module", Key: "go", HasKey: true}}, want: []string{"dag://#WorkspaceSDK.generate"}},
 		{name: "a matrix scoped by a module flag", addresses: []string{"dag://#Project.lint"}, keys: []dagaddress.Pair{{Dimension: "module", Key: "go", HasKey: true}}, want: []string{"go"}},
 		{name: "type key in the selected modules", addresses: []string{"dag://"}, keys: []dagaddress.Pair{{Dimension: "module", Key: "go", HasKey: true}, {Dimension: "type:Check", Key: "test", HasKey: true}}, want: []string{"go"}},
 	} {

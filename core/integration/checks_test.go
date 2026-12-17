@@ -1253,16 +1253,70 @@ clients = ["./alpha"]
 		require.Equal(t, map[string]string{stale: "generate/stale"}, matrix, "the matrix")
 	})
 	t.Run("a contextual provider inherits the skip of another install", func(ctx context.Context, t *testctx.T) {
-		config := install("legacy-default-path = true\n") + `
+		const raw = `
 [modules.raw]
 ` + alphaSource + `
 generate.skip = ["generate"]
 `
+		config := install("legacy-default-path = true\n") + raw
 		matrix, progress := discover(ctx, t, config, `(include: ["`+stale+`"])`)
 		whole, _ := discover(ctx, t, config, ``)
 		require.Contains(t, loadedModules(progress, "alpha-sdk", "raw"), "alpha-sdk", progress)
 		require.NotContains(t, whole, stale, "the whole workspace skips the check")
 		require.Empty(t, matrix, "so does the matrix")
+	})
+	t.Run("the install that skips can provide an SDK too", func(ctx context.Context, t *testctx.T) {
+		// raw skips its own generator, and alpha-sdk inherits the skip from it.
+		config := install("legacy-default-path = true\n") + `
+[modules.raw]
+` + alphaSource + `
+generate.skip = ["generate"]
+
+[sdks.second]
+module = "raw"
+`
+		matrix, progress := discover(ctx, t, config, `(include: ["`+stale+`"])`)
+		whole, _ := discover(ctx, t, config, ``)
+		require.Contains(t, loadedModules(progress, "alpha-sdk", "raw"), "alpha-sdk", progress)
+		require.NotContains(t, whole, stale, "the whole workspace skips both checks")
+		require.Empty(t, matrix, "so does the matrix")
+	})
+	// dagger check prints a row with its module key, which names the provider of
+	// the SDK, and a replay of it selects that row of the matrix, loading no
+	// module. A built-in provider (go) is no module the engine can load.
+	cli := func(ctx context.Context, t *testctx.T, config, row string) (rows []string, progress string) {
+		t.Helper()
+		ran := workspaceFixture(t, c, "sdk-generate-check").
+			WithNewFile("dagger.toml", config).
+			WithEnvVariable("NO_COLOR", "1").
+			WithExec([]string{"dagger", "--progress=plain", "-vvv", "check", "-l", "--all", "-f=link", row})
+		out, err := ran.Stdout(ctx)
+		require.NoError(t, err)
+		progress, err = ran.Stderr(ctx)
+		require.NoError(t, err)
+		return strings.Fields(out), progress
+	}
+	t.Run("the command line replays a row with its module key", func(ctx context.Context, t *testctx.T) {
+		row := stale + "&module=alpha-sdk"
+		rows, progress := cli(ctx, t, install("")+beta, row)
+		require.Empty(t, loadedModules(progress, "alpha-sdk", "beta-sdk"), progress)
+		require.Equal(t, []string{row}, rows)
+	})
+	t.Run("the command line replays a row of a built-in provider", func(ctx context.Context, t *testctx.T) {
+		row := stale + "&module=go"
+		rows, progress := cli(ctx, t, install("")+beta+`
+[modules.go]
+source = "go"
+
+[sdks.go]
+module = "go"
+
+[sdks.go.scopes."gox"]
+is-module = true
+name = "gox"
+`, row)
+		require.Empty(t, loadedModules(progress, "alpha-sdk", "beta-sdk"), progress)
+		require.Equal(t, []string{row}, rows)
 	})
 }
 
