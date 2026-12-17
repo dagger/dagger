@@ -201,14 +201,16 @@ func sharesBytes(a, b []byte) bool {
 
 // A restore checks a part without copying the bytes of its records' payloads,
 // so that each record's JSON is in memory once: a merge's check copies them,
-// because its caller may change or reuse its input. Nothing writes into the
-// bytes while the part is checked, prepared and committed, which a commit that
-// prepares the part in full a second time does again: the part's bytes are
-// the same after, as the restore's caller, which leaves them to the entries
-// that keep them, needs them to be.
+// because its caller may change or reuse its input. The part is a set a Cloud
+// sends, whose records carry their parts, as a restore's set files' do, so the
+// entries the commit creates keep the part's own bytes, unprepared until their
+// first use. Nothing writes into the bytes while the part is checked, prepared
+// and committed, which a commit that prepares the part in full a second time
+// does again: the part's bytes are the same after, as the restore's caller,
+// which leaves them to the entries that keep them, needs them to be.
 func TestRestoreCheckSharesPayloadBytes(t *testing.T) {
 	t.Parallel()
-	bundle := splitTestSource(t)
+	bundle := relocateTestCloudSets(t).root
 	want := restoreTestPayloads(bundle)
 
 	t.Run("a restore's check shares and a merge's check copies", func(t *testing.T) {
@@ -240,7 +242,7 @@ func TestRestoreCheckSharesPayloadBytes(t *testing.T) {
 	for _, test := range []struct {
 		name string
 		// full is whether the commit prepares the part in full a second time:
-		// the engine holds an entry of the root's recipe, which the first
+		// the engine holds an entry of a record's recipe, which the first
 		// preparation keeps, and it expires before the commit.
 		full bool
 	}{{name: "prepared once"}, {name: "prepared in full again", full: true}} {
@@ -249,7 +251,7 @@ func TestRestoreCheckSharesPayloadBytes(t *testing.T) {
 			ctx, c, srv := transferTestCache(t)
 			var local AnyResult
 			if test.full {
-				local = persistedListTestResult(t, ctx, c, srv, "split-root", &transferTestValue{Text: "local"})
+				local = persistedListTestResult(t, ctx, c, srv, "set-kept", String("kept"))
 			}
 			prepared := 0
 			c.testTransferPlanPrepared = func(i int) error {
@@ -271,11 +273,36 @@ func TestRestoreCheckSharesPayloadBytes(t *testing.T) {
 			require.NoError(t, err)
 			t.Cleanup(func() { require.NoError(t, reply.Release(context.Background())) })
 			require.True(t, reply.Committed)
-			require.NotEmpty(t, reply.Imported(), "the commit installed the part's records")
 			if test.full {
 				require.Equal(t, 2, prepared, "prepared light, then in full")
 			}
 			require.Equal(t, want, restoreTestPayloads(bundle), "the part's bytes are as they were sent")
+
+			// Every entry the commit installed keeps the part's own bytes.
+			c.egraphMu.RLock()
+			defer c.egraphMu.RUnlock()
+			kept := 0
+			for _, landed := range reply.Values {
+				for _, sent := range bundle.Values {
+					if sent.Ordinal != landed.Ordinal {
+						continue
+					}
+					res := c.resultsByID[sharedResultID(landed.Number)]
+					require.NotNil(t, res)
+					require.NotNil(t, res.persistedEnvelope, "the record is installed unprepared")
+					for _, pair := range [][2][]byte{
+						{sent.Record.Envelope.ObjectJSON, res.persistedEnvelope.ObjectJSON},
+						{sent.Record.Envelope.ScalarJSON, res.persistedEnvelope.ScalarJSON},
+					} {
+						if len(pair[0]) == 0 {
+							continue
+						}
+						kept++
+						require.True(t, sharesBytes(pair[0], pair[1]), "the entry keeps the part's bytes")
+					}
+				}
+			}
+			require.NotZero(t, kept)
 		})
 	}
 }
