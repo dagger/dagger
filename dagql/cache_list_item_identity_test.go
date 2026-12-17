@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"path/filepath"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -399,6 +400,67 @@ func TestModuleListEntriesOfOneRecipeDoNotTradeItems(t *testing.T) {
 				}
 			}
 			e.requireNoRows("session-1", "session-2")
+		})
+	}
+}
+
+// A function that declines reuse (DeclineReuse), as one that asked its user a
+// question does, returns a list that is no other call's: two calls at one
+// request each run the function and get a list of their own, in one session or
+// in two. The items of each list are read at their own positions, and the row
+// of an item is made by its read, as the list's item, so the items of the two
+// lists never trade places, whichever list is read first.
+func TestModuleListThatDeclinedReuseKeepsItsItemsToItself(t *testing.T) {
+	t.Parallel()
+	for _, sessions := range []int{1, 2} {
+		t.Run(fmt.Sprintf("%d sessions", sessions), func(t *testing.T) {
+			t.Parallel()
+			e := newListItemTestEnv(t)
+			Fields[*holderObj]{}.Install(e.srv)
+			inner := DynamicResultArrayOutput{Elem: &holderObj{}}
+			orders := [][][]string{{{"a", "b"}, {"c"}}, {{"x"}, {"y", "z"}}}
+			var calls atomic.Int32
+			e.field("holders", DynamicResultArrayOutput{Elem: inner}, 3600, func(ctx context.Context) (AnyResult, error) {
+				DeclineReuse(ctx)
+				order := orders[calls.Add(1)-1]
+				holders := func(names []string) []any {
+					out := make([]any, len(names))
+					for i, name := range names {
+						out[i] = &holderObj{Name: name, ChildName: "child-" + name}
+					}
+					return out
+				}
+				return moduleStyleList(ctx, inner, []any{holders(order[0]), holders(order[1])})
+			})
+			ids := []string{"session-1", "session-1"}
+			if sessions == 2 {
+				ids[1] = "session-2"
+			}
+			var ctxs []context.Context
+			var lists []AnyResult
+			for _, id := range ids {
+				ctx := e.session(id)
+				list, err := e.attach(ctx, id).Select(ctx, e.srv, Selector{Field: "holders"})
+				assert.NilError(t, err)
+				ctxs = append(ctxs, ctx)
+				lists = append(lists, list)
+			}
+			assert.Equal(t, int32(2), calls.Load(), "the second call was answered with the first's list")
+			assert.Assert(t, lists[0].cacheSharedResult() != lists[1].cacheSharedResult())
+			assert.Equal(t, 0, e.itemRows(), "attaching the lists made a row for an item")
+
+			want := [][][]string{
+				{{"a/child-a", "b/child-b"}, {"c/child-c"}},
+				{{"x/child-x"}, {"y/child-y", "z/child-z"}},
+			}
+			// The second list is read between two reads of the first.
+			for _, i := range []int{0, 1, 0} {
+				got, err := holderNames(ctxs[i], lists[i])
+				assert.NilError(t, err)
+				assert.DeepEqual(t, want[i], got)
+			}
+			assert.Equal(t, 10, e.itemRows(), "each list has a row for each of its two inner lists and three items")
+			e.requireNoRows(slices.Compact(ids)...)
 		})
 	}
 }
