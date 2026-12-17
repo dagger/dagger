@@ -1422,9 +1422,9 @@ func TestCallEndAttrsReuseDeclined(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			res := evidenceTestChain(t, 2, content)
-			req := &dagql.CallRequest{ResultCall: evidenceTestFrame("asks"), ReuseDeclined: tc.declined, CacheEvidence: tc.evidence}
+			req := &dagql.CallRequest{ResultCall: evidenceTestFrame("asks"), CacheEvidence: tc.evidence}
 			sr, span := evidenceTestRecordingSpan(t)
-			span.SetAttributes(callEndAttrs(context.Background(), span, req, res, false)...)
+			span.SetAttributes(callEndAttrs(context.Background(), span, req, tc.declined, res, false)...)
 			kvs := evidenceTestEndedAttrs(t, sr, span)
 
 			got := evidenceTestCacheAttrs(t, kvs)

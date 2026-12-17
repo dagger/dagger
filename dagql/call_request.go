@@ -80,12 +80,6 @@ type CallRequest struct {
 	// ReceiverTypeName it is request-only carrier state.
 	CacheReported bool
 
-	// ReuseDeclined is set when the call finishes, if its resolver declined
-	// reuse of its result (DeclineReuse), for what runs after the call to read,
-	// such as the scopes that record it (CallScopes.ReuseDeclined) and its span.
-	// Like CacheEvidence it is per-invocation state, and Clone leaves it out.
-	ReuseDeclined bool
-
 	// CacheEvidence is the per-invocation cache-decision evidence carrier.
 	// Like ReceiverTypeName it is request-only carrier state (never digested,
 	// never persisted); unlike ReceiverTypeName it is additionally scoped to a

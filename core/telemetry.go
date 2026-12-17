@@ -107,7 +107,8 @@ func aroundFuncTelemetry(
 	// the object call site.
 	req.ResultCall.ProfileSkip = profileSkip(req.ReceiverTypeName, req.Field)
 	if dagql.IsSkipped(ctx) {
-		return hiddenCallEvidence(ctx, req)
+		hiddenCtx, report, done := hiddenCallEvidence(ctx, req)
+		return dagql.ContextWithCallReport(hiddenCtx, report), done
 	}
 	if req.NoTelemetry {
 		// A cached call that shows no span of its own is still the cache's:
@@ -117,8 +118,8 @@ func aroundFuncTelemetry(
 		// where they are in the session's spans, which a span between them and
 		// the caller would move (the frontend drops the whole subtree of an
 		// internal call that didn't fail).
-		_, done := hiddenCallEvidence(ctx, req)
-		return ctx, done
+		_, report, done := hiddenCallEvidence(ctx, req)
+		return dagql.ContextWithCallReport(ctx, report), done
 	}
 	introspection, internalRoot, receiver, returnsError := callChainInfo(ctx, req.ResultCall)
 	if introspection {
@@ -251,6 +252,10 @@ func aroundFuncTelemetry(
 	}
 	ctx, span := Tracer(ctx).Start(startCtx, spanName, trace.WithAttributes(attrs...))
 	initCacheEvidence(span, req)
+	// The call tells the span whether it declined reuse of its result when it
+	// returns (dagql.CallReport).
+	report := dagql.NewCallReport()
+	ctx = dagql.ContextWithCallReport(ctx, report)
 
 	// Fill any gaps in this call's recipe closure over the payload log lane.
 	// A recording span carries its own frame, so its root is not logged; the
@@ -268,7 +273,7 @@ func aroundFuncTelemetry(
 		)
 
 		defer EndCallSpan(ctx, span, spanEndError(err))
-		span.SetAttributes(callEndAttrs(ctx, span, req, res, cached)...)
+		span.SetAttributes(callEndAttrs(ctx, span, req, report.ReuseDeclined(), res, cached)...)
 		logResult(ctx, res, req.ResultCall)
 	}
 }
@@ -301,20 +306,24 @@ func EndCallSpan(ctx context.Context, span trace.Span, err *error) {
 // of the entry it returned as telemetryattrs.CacheRecipeAttr.
 // A request whose client opted out of telemetry (dagql.IsTelemetrySuppressed)
 // reports nothing, as before.
-func hiddenCallEvidence(ctx context.Context, req *dagql.CallRequest) (context.Context, func(dagql.AnyResult, bool, *error)) {
+//
+// A call that reports gets the report it tells the span by whether it declined
+// reuse of its result (dagql.CallReport), which the caller puts in the context
+// of the call. A call that reports nothing has no report.
+func hiddenCallEvidence(ctx context.Context, req *dagql.CallRequest) (context.Context, *dagql.CallReport, func(dagql.AnyResult, bool, *error)) {
 	if req.ResultCall.ProfileSkip || dagql.IsTelemetrySuppressed(ctx) {
-		return ctx, dagql.NoopDone
+		return ctx, nil, dagql.NoopDone
 	}
 	callDigest, err := req.RecipeDigest(ctx)
 	if err != nil {
-		return ctx, dagql.NoopDone
+		return ctx, nil, dagql.NoopDone
 	}
 	req.CacheReported = true
 	if q, err := CurrentQuery(ctx); err == nil {
 		if seenKeys, err := q.TelemetrySeenKeyStore(ctx); err == nil {
 			repeat := req.DoNotCache && !req.DeduplicateTelemetry
 			if !dagql.ShouldEmitTelemetry(ctx, seenKeys, hiddenCallSeenKey(callDigest.String()), repeat) {
-				return ctx, dagql.NoopDone
+				return ctx, nil, dagql.NoopDone
 			}
 		}
 	}
@@ -341,9 +350,10 @@ func hiddenCallEvidence(ctx context.Context, req *dagql.CallRequest) (context.Co
 	}
 	ctx, span := Tracer(ctx).Start(ctx, spanName, trace.WithAttributes(attrs...))
 	initCacheEvidence(span, req)
-	return ctx, func(res dagql.AnyResult, cached bool, err *error) {
+	report := dagql.NewCallReport()
+	return ctx, report, func(res dagql.AnyResult, cached bool, err *error) {
 		defer EndCallSpan(ctx, span, spanEndError(err))
-		end := callEndAttrs(ctx, span, req, res, cached)
+		end := callEndAttrs(ctx, span, req, report.ReuseDeclined(), res, cached)
 		for i, attr := range end {
 			if attr.Key == telemetry.DagOutputAttr {
 				end[i] = attribute.String(telemetryattrs.CacheRecipeAttr, attr.Value.AsString())
@@ -870,19 +880,19 @@ func normalizeRef(ref string) string {
 // go on the span in one call: each SetAttributes that outgrows the span's
 // attribute slice copies the whole slice. 16 holds a typical call's status
 // and cache evidence.
-func callEndAttrs(ctx context.Context, span trace.Span, req *dagql.CallRequest, res dagql.AnyResult, cached bool) []attribute.KeyValue {
+func callEndAttrs(ctx context.Context, span trace.Span, req *dagql.CallRequest, reuseDeclined bool, res dagql.AnyResult, cached bool) []attribute.KeyValue {
 	attrs := make([]attribute.KeyValue, 0, 16)
 	attrs = appendStatusAttrs(ctx, attrs, res, cached, req.ResultCall)
 	// A call that declined reuse of its result says nothing of its content:
 	// it would join the request to a result no other call may be answered
 	// with.
-	if span.IsRecording() && !req.ReuseDeclined {
+	if span.IsRecording() && !reuseDeclined {
 		attrs = dagql.AppendContentPreferredDigestAttr(ctx, attrs, req.ResultCall, res)
 	}
 	attrs = appendPendingAttrs(attrs, res)
 	attrs = appendCacheEvidenceAttrs(ctx, attrs, req.CacheEvidence, res)
 	attrs = appendFollowsFromInputsAttr(attrs, req)
-	return appendReuseDeclinedAttr(attrs, req)
+	return appendReuseDeclinedAttr(attrs, reuseDeclined)
 }
 
 // appendReuseDeclinedAttr stamps a call's declaration that its result is its
@@ -890,8 +900,8 @@ func callEndAttrs(ctx context.Context, span trace.Span, req *dagql.CallRequest, 
 // the span reports the request's recipe and the output the call returned
 // whatever the evidence is, and a reader must never read the one as an
 // answer to the other when the call declined reuse.
-func appendReuseDeclinedAttr(attrs []attribute.KeyValue, req *dagql.CallRequest) []attribute.KeyValue {
-	if !req.ReuseDeclined {
+func appendReuseDeclinedAttr(attrs []attribute.KeyValue, reuseDeclined bool) []attribute.KeyValue {
+	if !reuseDeclined {
 		return attrs
 	}
 	return append(attrs, attribute.String(telemetryattrs.CacheReuseDeclinedAttr, "true"))

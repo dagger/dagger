@@ -12,9 +12,10 @@ import (
 )
 
 type joinedCallOutcome struct {
-	res AnyResult
-	req *CallRequest
-	err error
+	res    AnyResult
+	req    *CallRequest
+	report *CallReport
+	err    error
 }
 
 // joinedCallers makes callers calls of one field at once, in one session, so
@@ -55,7 +56,8 @@ func (s *declineReuseTest) joinedCallers(t *testing.T, callers int, decline, fin
 			defer wg.Done()
 			frame := s.frame("prompt")
 			req := &CallRequest{ResultCall: frame, ConcurrencyKey: "session-1", IsPersistable: true, CacheEvidence: &CacheDecision{}}
-			res, err := s.c.GetOrInitCall(s.session("session-1"), "session-1", s.srv, req, func(ctx context.Context) (AnyResult, error) {
+			report := NewCallReport()
+			res, err := s.c.GetOrInitCall(ContextWithCallReport(s.session("session-1"), report), "session-1", s.srv, req, func(ctx context.Context) (AnyResult, error) {
 				n := runs.Add(1)
 				if n == 1 {
 					<-allJoined
@@ -66,7 +68,7 @@ func (s *declineReuseTest) joinedCallers(t *testing.T, callers int, decline, fin
 				<-finish
 				return NewResultForCall(String(fmt.Sprintf("answer %d", n)), frame)
 			})
-			outcomes[i] = joinedCallOutcome{res, req, err}
+			outcomes[i] = joinedCallOutcome{res, req, report, err}
 		}()
 	}
 
@@ -115,7 +117,7 @@ func TestDeclineReuseReleasesTheCallersThatJoined(t *testing.T) {
 			for i, out := range outcomes {
 				answers[out.res.Unwrap()] = true
 				ids[out.res.cacheSharedResult().id] = true
-				require.True(t, out.req.ReuseDeclined, "caller %d learns the call declined reuse", i)
+				require.True(t, out.report.ReuseDeclined(), "caller %d learns the call declined reuse", i)
 				require.Equal(t, CacheOutcomeExecuted, out.req.CacheEvidence.Outcome, "caller %d ran the call, it didn't join it", i)
 				require.False(t, out.res.HitCache(), "caller %d", i)
 			}
@@ -132,7 +134,7 @@ func TestDeclineReuseReleasesTheCallersThatJoined(t *testing.T) {
 		for i, out := range outcomes {
 			ids[out.res.cacheSharedResult().id] = true
 			require.Equal(t, String("answer 1"), out.res.Unwrap(), "caller %d", i)
-			require.False(t, out.req.ReuseDeclined)
+			require.False(t, out.report.ReuseDeclined())
 		}
 		require.Len(t, ids, 1, "every caller has the one result")
 	})

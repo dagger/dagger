@@ -5,8 +5,10 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/opencontainers/go-digest"
 	"github.com/stretchr/testify/require"
@@ -44,27 +46,30 @@ func (s *declineReuseTest) get(ctx context.Context, session string, req *CallReq
 }
 
 // ask makes the call of field that declines reuse, as a function that prompts
-// does once the user answers.
-func (s *declineReuseTest) ask(ctx context.Context, session, field string, runs *atomic.Int64) (AnyResult, *CallRequest) {
+// does once the user answers. The report is the call's.
+func (s *declineReuseTest) ask(ctx context.Context, session, field string, runs *atomic.Int64) (AnyResult, *CallReport) {
 	s.t.Helper()
 	frame := s.frame(field)
 	req := &CallRequest{ResultCall: frame, IsPersistable: true}
-	res := s.get(ctx, session, req, func(ctx context.Context) (AnyResult, error) {
+	report := NewCallReport()
+	res := s.get(ContextWithCallReport(ctx, report), session, req, func(ctx context.Context) (AnyResult, error) {
 		DeclineReuse(ctx)
 		return NewResultForCall(String(fmt.Sprintf("answer %d", runs.Add(1))), frame)
 	})
-	return res, req
+	return res, report
 }
 
-// plain makes the call of field that doesn't decline reuse, with the TTL.
-func (s *declineReuseTest) plain(ctx context.Context, session, field string, ttl int64, runs *atomic.Int64) (AnyResult, *CallRequest) {
+// plain makes the call of field that doesn't decline reuse, with the TTL. The
+// report is the call's.
+func (s *declineReuseTest) plain(ctx context.Context, session, field string, ttl int64, runs *atomic.Int64) (AnyResult, *CallReport) {
 	s.t.Helper()
 	frame := s.frame(field)
 	req := &CallRequest{ResultCall: frame, IsPersistable: true, TTL: ttl}
-	res := s.get(ctx, session, req, func(context.Context) (AnyResult, error) {
+	report := NewCallReport()
+	res := s.get(ContextWithCallReport(ctx, report), session, req, func(context.Context) (AnyResult, error) {
 		return NewResultForCall(String(fmt.Sprintf("plain %d", runs.Add(1))), frame)
 	})
-	return res, req
+	return res, report
 }
 
 func (s *declineReuseTest) recipe(res AnyResult) digest.Digest {
@@ -108,8 +113,8 @@ func TestDeclineReuseKeepsEveryCallApart(t *testing.T) {
 	var runs atomic.Int64
 	s1, s2 := s.session("session-1"), s.session("session-2")
 
-	first, firstReq := s.ask(s1, "session-1", "ask", &runs)
-	second, secondReq := s.ask(s1, "session-1", "ask", &runs)
+	first, firstReport := s.ask(s1, "session-1", "ask", &runs)
+	second, secondReport := s.ask(s1, "session-1", "ask", &runs)
 	third, _ := s.ask(s2, "session-2", "ask", &runs)
 
 	require.EqualValues(t, 3, runs.Load(), "every call runs its resolver")
@@ -132,20 +137,20 @@ func TestDeclineReuseKeepsEveryCallApart(t *testing.T) {
 	}
 	require.Len(t, recipes, 3, "each result has a recipe of its own")
 	require.Len(t, ids, 3, "each call has a result of its own")
-	require.True(t, firstReq.ReuseDeclined)
-	require.True(t, secondReq.ReuseDeclined)
+	require.True(t, firstReport.ReuseDeclined())
+	require.True(t, secondReport.ReuseDeclined())
 
 	requestRecipe, err := s.frame("ask").deriveRecipeDigest(s.c)
 	require.NoError(t, err)
 	require.Zero(t, s.indexedUnder(requestRecipe), "the request's own recipe names no result")
 
 	var plainRuns atomic.Int64
-	plain1, plainReq := s.plain(s1, "session-1", "plain", 0, &plainRuns)
+	plain1, plainReport := s.plain(s1, "session-1", "plain", 0, &plainRuns)
 	plain2, _ := s.plain(s1, "session-1", "plain", 0, &plainRuns)
 	require.EqualValues(t, 1, plainRuns.Load(), "a call that doesn't decline reuse is answered by the first's")
 	require.True(t, plain2.HitCache())
 	require.Equal(t, plain1.cacheSharedResult().id, plain2.cacheSharedResult().id)
-	require.False(t, plainReq.ReuseDeclined)
+	require.False(t, plainReport.ReuseDeclined())
 }
 
 // The calls made on a result that declined reuse are cached as any call is:
@@ -183,20 +188,21 @@ func TestDeclineReuseLeavesAHeldResultAlone(t *testing.T) {
 	require.NotZero(t, expiry)
 	heldRecipe := s.recipe(held)
 
-	ask := func() (AnyResult, *CallRequest) {
+	ask := func() (AnyResult, *CallReport) {
 		frame := s.frame("ask")
 		req := &CallRequest{ResultCall: frame, IsPersistable: true, TTL: 1}
-		res := s.get(s1, "session-1", req, func(ctx context.Context) (AnyResult, error) {
+		report := NewCallReport()
+		res := s.get(ContextWithCallReport(s1, report), "session-1", req, func(ctx context.Context) (AnyResult, error) {
 			asks.Add(1)
 			DeclineReuse(ctx)
 			res, _ := s.plain(ctx, "session-1", "held", 3600, &heldRuns)
 			return res, nil
 		})
-		return res, req
+		return res, report
 	}
-	first, firstReq := ask()
+	first, firstReport := ask()
 	require.Equal(t, held.cacheSharedResult().id, first.cacheSharedResult().id, "the call returns the held result")
-	require.True(t, firstReq.ReuseDeclined, "the call declined reuse, whatever it returned")
+	require.True(t, firstReport.ReuseDeclined(), "the call declined reuse, whatever it returned")
 	require.Equal(t, expiry, s.expiresAt(held), "the declining call's TTL doesn't shorten the held result's expiry")
 	require.Equal(t, heldRecipe, s.recipe(held), "the held result keeps its recipe")
 	require.Equal(t, held.cacheSharedResult().id, s.indexedUnder(heldRecipe))
@@ -215,10 +221,11 @@ func TestDeclineReuseReachesTheCallsThatStandForTheCall(t *testing.T) {
 	s1 := s.session("session-1")
 
 	var asks, wrapperRuns atomic.Int64
-	wrapper := func(ctx context.Context, field string, decline bool) (AnyResult, *CallRequest) {
+	wrapper := func(ctx context.Context, field string, decline bool) (AnyResult, *CallReport) {
 		frame := s.frame(field)
 		req := &CallRequest{ResultCall: frame, IsPersistable: true}
-		res := s.get(ctx, "session-1", req, func(ctx context.Context) (AnyResult, error) {
+		report := NewCallReport()
+		res := s.get(ContextWithCallReport(ctx, report), "session-1", req, func(ctx context.Context) (AnyResult, error) {
 			wrapperRuns.Add(1)
 			scoped, scopes := WithCallScopes(ctx)
 			if decline {
@@ -231,25 +238,138 @@ func TestDeclineReuseReachesTheCallsThatStandForTheCall(t *testing.T) {
 			}
 			return NewResultForCall(String(field), frame)
 		})
-		return res, req
+		return res, report
 	}
 
 	outer, scopes := WithCallScopes(s1)
 	wrapper(outer, "over-asks", true)
 	require.True(t, scopes.ReuseDeclined(), "the caller learns that the call it made declined reuse")
-	second, secondReq := wrapper(s1, "over-asks", true)
+	second, secondReport := wrapper(s1, "over-asks", true)
 	require.EqualValues(t, 2, wrapperRuns.Load(), "a resolver over a call that declined reuse runs for every call")
 	require.False(t, second.HitCache())
-	require.True(t, secondReq.ReuseDeclined)
+	require.True(t, secondReport.ReuseDeclined())
 
 	wrapperRuns.Store(0)
 	outer, scopes = WithCallScopes(s1)
 	wrapper(outer, "over-plain", false)
 	require.False(t, scopes.ReuseDeclined())
-	again, againReq := wrapper(s1, "over-plain", false)
+	again, againReport := wrapper(s1, "over-plain", false)
 	require.EqualValues(t, 1, wrapperRuns.Load(), "a resolver over calls that didn't decline is reused")
 	require.True(t, again.HitCache())
-	require.False(t, againReq.ReuseDeclined)
+	require.False(t, againReport.ReuseDeclined())
+}
+
+// The report of a call is its own: no call made under the call writes it. A call
+// that its resolver makes, with no report of its own, writes none, and nor does
+// one that ends once the caller that owns the report has returned, which
+// happens when another caller joined the call and keeps it running.
+func TestDeclineReuseReportIsOfItsOwnCall(t *testing.T) {
+	t.Run("a call of the resolver that has no report", func(t *testing.T) {
+		s := newDeclineReuseTest(t)
+		s1 := s.session("session-1")
+		for _, outerDeclines := range []bool{false, true} {
+			report := NewCallReport()
+			frame := s.frame(fmt.Sprintf("outer-%t", outerDeclines))
+			s.get(ContextWithCallReport(s1, report), "session-1", &CallRequest{ResultCall: frame, IsPersistable: true}, func(ctx context.Context) (AnyResult, error) {
+				if outerDeclines {
+					DeclineReuse(ctx)
+				}
+				// a call of the resolver that gives no report to the call, and
+				// declines reuse of its own result
+				inner := s.frame("inner")
+				s.get(ctx, "session-1", &CallRequest{ResultCall: inner, IsPersistable: true}, func(ctx context.Context) (AnyResult, error) {
+					DeclineReuse(ctx)
+					return NewResultForCall(String("inner"), inner)
+				})
+				return NewResultForCall(String("outer"), frame)
+			})
+			require.Equal(t, outerDeclines, report.ReuseDeclined(), "outerDeclines=%t: the call above reports its own decision", outerDeclines)
+		}
+	})
+
+	t.Run("a call of the resolver that ends after the caller that owns the report returned", func(t *testing.T) {
+		s := newDeclineReuseTest(t)
+		s1 := s.session("session-1")
+		outer := s.frame("outer")
+		// a call joins another that runs when it has the same concurrency key
+		newOuter := func() *CallRequest {
+			return &CallRequest{ResultCall: s.frame("outer"), IsPersistable: true, ConcurrencyKey: "outer"}
+		}
+
+		var (
+			runs        atomic.Int32
+			started     = make(chan struct{})
+			release     = make(chan struct{})
+			releaseOnce sync.Once
+		)
+		releaseResolver := func() { releaseOnce.Do(func() { close(release) }) }
+		t.Cleanup(releaseResolver)
+
+		// The resolver is the shared work of the call that the first caller
+		// started. It waits until it is released, and then makes a call that
+		// declines reuse and has no report.
+		first, firstDone := NewCallReport(), make(chan error, 1)
+		firstCtx, leaves := context.WithCancel(ContextWithCallReport(s1, first))
+		defer leaves()
+		go func() {
+			_, err := s.c.GetOrInitCall(firstCtx, "session-1", s.srv, newOuter(), func(ctx context.Context) (AnyResult, error) {
+				runs.Add(1)
+				close(started)
+				<-release
+				inner := s.frame("inner")
+				if _, err := s.c.GetOrInitCall(ctx, "session-1", s.srv, &CallRequest{ResultCall: inner, IsPersistable: true}, func(ctx context.Context) (AnyResult, error) {
+					DeclineReuse(ctx)
+					return NewResultForCall(String("inner"), inner)
+				}); err != nil {
+					return nil, err
+				}
+				return NewResultForCall(String("outer"), outer)
+			})
+			firstDone <- err
+		}()
+		select {
+		case <-started:
+		case <-time.After(20 * time.Second):
+			t.Fatal("the first call didn't start")
+		}
+
+		// The second caller joins the call, and the first leaves.
+		secondDone := make(chan error, 1)
+		go func() {
+			_, err := s.c.GetOrInitCall(s1, "session-1", s.srv, newOuter(), func(context.Context) (AnyResult, error) {
+				return nil, errors.New("the caller that joined ran the resolver")
+			})
+			secondDone <- err
+		}()
+		require.Eventually(t, func() bool {
+			s.c.callsMu.Lock()
+			defer s.c.callsMu.Unlock()
+			for _, oc := range s.c.ongoingCalls {
+				if oc.waiters >= 2 {
+					return true
+				}
+			}
+			return false
+		}, 20*time.Second, time.Millisecond, "the second caller joined the call")
+		leaves()
+		select {
+		case err := <-firstDone:
+			require.ErrorIs(t, err, context.Canceled, "the first caller left")
+		case <-time.After(20 * time.Second):
+			t.Fatal("the first caller didn't return")
+		}
+		require.False(t, first.ReuseDeclined())
+
+		releaseResolver()
+		select {
+		case err := <-secondDone:
+			require.NoError(t, err, "the caller that joined has the result")
+		case <-time.After(20 * time.Second):
+			t.Fatal("the second caller didn't return")
+		}
+		require.EqualValues(t, 1, runs.Load(), "the resolver ran once, for both")
+		require.False(t, first.ReuseDeclined(), "the call that ended after the first caller returned wrote no report of it")
+	})
 }
 
 // A result that declined reuse joins no other result by its content: a call
@@ -389,21 +509,23 @@ func TestDeclineReuseOfAFailedCallIsKnownToItsCaller(t *testing.T) {
 
 	frame := s.frame("ask")
 	req := &CallRequest{ResultCall: frame, ConcurrencyKey: "session-1", IsPersistable: true}
-	_, err := s.c.GetOrInitCall(ctx, "session-1", s.srv, req, func(ctx context.Context) (AnyResult, error) {
+	report := NewCallReport()
+	_, err := s.c.GetOrInitCall(ContextWithCallReport(ctx, report), "session-1", s.srv, req, func(ctx context.Context) (AnyResult, error) {
 		DeclineReuse(ctx)
 		return nil, errors.New("the prompt was cancelled")
 	})
 	require.ErrorContains(t, err, "the prompt was cancelled")
-	require.True(t, req.ReuseDeclined, "the caller learns the call declined reuse")
+	require.True(t, report.ReuseDeclined(), "the caller learns the call declined reuse")
 	require.True(t, scopes.ReuseDeclined(), "the scopes that record the call learn it")
 
 	// A call that failed without declining reuse says nothing.
 	ctx, scopes = WithCallScopes(s1)
 	plain := &CallRequest{ResultCall: s.frame("plain"), ConcurrencyKey: "session-1", IsPersistable: true}
-	_, err = s.c.GetOrInitCall(ctx, "session-1", s.srv, plain, func(context.Context) (AnyResult, error) {
+	plainReport := NewCallReport()
+	_, err = s.c.GetOrInitCall(ContextWithCallReport(ctx, plainReport), "session-1", s.srv, plain, func(context.Context) (AnyResult, error) {
 		return nil, errors.New("the call failed")
 	})
 	require.Error(t, err)
-	require.False(t, plain.ReuseDeclined)
+	require.False(t, plainReport.ReuseDeclined())
 	require.False(t, scopes.ReuseDeclined())
 }

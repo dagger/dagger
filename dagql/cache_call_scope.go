@@ -148,8 +148,8 @@ func callScopesFrom(ctx context.Context) *CallScopes {
 // of its result, which its resolver decides while it runs, after the call is
 // recorded, and whether or not the call then failed. An uncached call is the
 // calls it makes (CallScopes), so its own mark counts for nothing.
-func (s *CallScopes) recordCallReuseDeclined(req *CallRequest) {
-	if s == nil || req == nil || req.DoNotCache || !req.ReuseDeclined {
+func (s *CallScopes) recordCallReuseDeclined(req *CallRequest, declined bool) {
+	if s == nil || req == nil || req.DoNotCache || !declined {
 		return
 	}
 	s.mu.Lock()

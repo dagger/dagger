@@ -399,6 +399,11 @@ type callReads struct {
 	// which its result carries (cachedReadContext). The call that ran the
 	// resolver and every call that joined it get them.
 	resolver uint32
+	// reuseDeclined is whether the resolver of the call declined reuse of its
+	// result (DeclineReuse), which the call that ran it learns whatever it
+	// returned. A call that joined the call never ran it: if it is released, it
+	// makes the call itself, into the same callReads.
+	reuseDeclined bool
 }
 
 // callMarks are what the call's planning, and its resolver when it is not
@@ -476,7 +481,7 @@ func (c *Cache) passMarksUp(ctx context.Context, caller *readMarks, req *CallReq
 			bits |= c.readMarksOf(ctx, shared)
 		}
 	}
-	if req.ReuseDeclined {
+	if cr.reuseDeclined {
 		// What a plan made again at another commit cannot check: no call is
 		// answered with the call's result, which the resolver's result may come
 		// from.
@@ -1438,13 +1443,13 @@ func (c *Cache) recordRead(ctx context.Context, rc *ReadCollector, req *CallRequ
 		code, reason = ReadUnrecordedAmbientRevision, "a call read the commit it runs at from outside its inputs"
 	case meta.HandleIdentity && namesRecipe(req, res):
 		code, reason = ReadUnrecordedRecipeID, "a call took or returned an ID that names a recipe, and not a handle"
-	case req.ReuseDeclined:
+	case cr.reuseDeclined:
 		// Whether or not the call is a step of the plan: a record answers a call
 		// at another commit with what the function returned, and that value can
 		// come from the result of a call that no call may be answered with. The
 		// exemptions for a call keyed to its session (a call that takes nothing
 		// of the commit, a derivation, a handle) don't hold for it. wait gave
-		// req the mark of the call.
+		// cr the mark of the call.
 		code, reason = ReadUnrecordedReuseDeclined, "a call declined reuse of its result"
 	case !kept:
 	case pinOnly:

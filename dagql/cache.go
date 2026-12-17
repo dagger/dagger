@@ -7993,6 +7993,12 @@ func (c *Cache) GetOrInitCall(
 	if sessionID == "" {
 		return nil, errors.New("get or init call: empty session ID")
 	}
+	// The report is this invocation's: the calls its resolver makes, whose
+	// shared work may outlive this caller, are made without it.
+	report := callReportFrom(ctx)
+	if report != nil {
+		ctx = withoutCallReport(ctx)
+	}
 	scopes := callScopesFrom(ctx)
 	if scopes != nil {
 		scopes.record(req)
@@ -8004,6 +8010,9 @@ func (c *Cache) GetOrInitCall(
 	}
 	var cr callReads
 	res, callErr := c.getOrInitCall(ctx, sessionID, resolver, req, fn, &cr)
+	if report != nil {
+		report.reuseDeclined.Store(cr.reuseDeclined)
+	}
 	var hit *CacheDecision
 	if callErr == nil {
 		if ev := req.CacheEvidence; ev != nil && ev.Outcome == CacheOutcomeHit && ev.hitLoad != nil {
@@ -8014,7 +8023,7 @@ func (c *Cache) GetOrInitCall(
 		c.recordCallResultExpiry(ctx, scopes, req, res)
 	}
 	// A call that declined reuse and failed stands alone as one that didn't.
-	scopes.recordCallReuseDeclined(req)
+	scopes.recordCallReuseDeclined(req, cr.reuseDeclined)
 	if op.finish(callErr == nil && res != nil) {
 		res, callErr = nil, fmt.Errorf("get or init call: %w: %q", ErrCacheSessionReleased, sessionID)
 	}
@@ -8128,7 +8137,6 @@ func (c *Cache) getOrInitCallTakingOver(
 			// the budget for the calls a removed session started.
 			own := *req
 			own.ConcurrencyKey = ""
-			own.ReuseDeclined = false
 			attempt = &own
 			if ev := req.CacheEvidence; ev != nil {
 				// The new attempt decides again; the joined outcome was the
@@ -8136,10 +8144,6 @@ func (c *Cache) getOrInitCallTakingOver(
 				ev.Outcome = ""
 			}
 			continue
-		}
-		if attempt != req {
-			// What runs after the call reads the caller's request.
-			req.ReuseDeclined = attempt.ReuseDeclined
 		}
 		var takeover *sharedWorkTakeoverError
 		if !errors.As(err, &takeover) {
@@ -8763,7 +8767,7 @@ func (c *Cache) wait(
 	// that joined the call never ran it: it reads the mark of the call it makes
 	// itself once released (getOrInitCallTakingOver).
 	if !joined {
-		defer func() { req.ReuseDeclined = oc.persistDecline.isReuseDeclined() }()
+		defer func() { cr.reuseDeclined = oc.persistDecline.isReuseDeclined() }()
 	}
 	var (
 		completionErr error
