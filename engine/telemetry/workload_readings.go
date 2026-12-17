@@ -25,6 +25,10 @@ const (
 	// minus inactive_file is the working set, and anon is its lower bound.
 	MemoryAnonName         = "dagger.io/metrics.memory.anon"
 	MemoryInactiveFileName = "dagger.io/metrics.memory.inactive_file"
+	// Only workload export has these memory.events readings: the counts of the
+	// exec's cgroup so far, recorded once one of them is above 0.
+	MemoryOOMName     = "dagger.io/metrics.memory.oom"
+	MemoryOOMKillName = "dagger.io/metrics.memory.oom_kill"
 
 	// The scope of the readings that only workload export has.
 	workloadReadingScope = "dagger.io/engine.buildkit"
@@ -169,6 +173,17 @@ func RecordWorkloadMemoryStat(ctx context.Context, anon, inactiveFile int64) {
 	if o, _ := ctx.Value(workloadReadingsKey{}).(*WorkloadReadings); o != nil {
 		o.record(ctx, workloadReadingInstrument{workloadReadingScope, MemoryAnonName, "bytes"}, anon)
 		o.record(ctx, workloadReadingInstrument{workloadReadingScope, MemoryInactiveFileName, "bytes"}, inactiveFile)
+	}
+}
+
+// RecordWorkloadMemoryEvents belongs only to the workload export. The counts
+// are cumulative, so the reading of an exec that is still running, or whose
+// span never ends because the engine stopped, shows a kill that already
+// happened.
+func RecordWorkloadMemoryEvents(ctx context.Context, oom, oomKill int64) {
+	if o, _ := ctx.Value(workloadReadingsKey{}).(*WorkloadReadings); o != nil {
+		o.record(ctx, workloadReadingInstrument{workloadReadingScope, MemoryOOMName, "1"}, oom)
+		o.record(ctx, workloadReadingInstrument{workloadReadingScope, MemoryOOMKillName, "1"}, oomKill)
 	}
 }
 
