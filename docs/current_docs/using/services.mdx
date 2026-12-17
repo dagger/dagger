@@ -22,6 +22,27 @@ dagger start web                   # start only the 'web' service
 dagger start web api redis         # start multiple services
 ```
 
+## Changing host ports
+
+If a host port is already in use, change it for this invocation with `--port HOST:SERVICE`:
+
+```shell
+dagger start --port 16379:6379
+```
+
+This forwards host port `16379` to the selected service that exposes port `6379`. The flag overrides mappings in `dagger.toml`; ports without an override keep their existing mappings. Repeat the flag to change multiple ports, or use host port `0` to select a free port:
+
+```shell
+dagger start --port 8080:80 --port 16379:6379
+dagger start web --port 0:80
+```
+
+If multiple selected services expose the requested service port, Dagger reports an error. Select one service to make the mapping unambiguous:
+
+```shell
+dagger start web --port 8080:80
+```
+
 ## Use cases
 
 - Running a database for local development or testing
