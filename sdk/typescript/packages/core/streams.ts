@@ -8,6 +8,7 @@ import { context, propagation } from "@opentelemetry/api"
 import { type ListenOptions, Server, type Socket } from "node:net"
 import { Duplex, finished } from "node:stream"
 
+import { closeReverse, listen } from "./reverse.js"
 import { descriptor } from "./stream.gen.js"
 
 interface ConnectionData {
@@ -25,17 +26,22 @@ interface Streams {
 const sessions = new WeakMap<object, Streams>()
 const chunkSize = 64 * 1024
 
-function connectMethod() {
+function socketService(name = "Socket") {
   const services = loadFileDescriptorSetFromBuffer(
     Buffer.from(descriptor, "base64"),
     { keepCase: true },
   )
-  return (services["dagger.stream.v1.Socket"] as ServiceDefinition).Connect
+  return services["dagger.stream.v1." + name] as ServiceDefinition
+}
+
+function connectMethod() {
+  return socketService().Connect
 }
 
 let method: ReturnType<typeof connectMethod> | undefined
 
 export function closeStreams(key: object) {
+  closeReverse(key)
   const session = sessions.get(key)
   if (!session) return
   for (const server of session.servers) server.close()
@@ -50,12 +56,11 @@ interface Session {
 }
 
 // A Socket can belong to a different client than the global dag.
-export function socketAPI<S extends { id(): Promise<string> }>(
-  sessionOf: (sock: S) => Session,
-) {
-  async function resolve(sock: S) {
-    const id = await sock.id()
-    const { key, address, authorization } = sessionOf(sock)
+export function socketAPI<
+  S extends { id(): Promise<string> },
+  L extends { id(): Promise<string>; socket(): S },
+>(sessionOf: (target: S | L) => Session) {
+  function transport({ key, address }: Session) {
     let session = sessions.get(key)
     if (!session) {
       const client = new grpc.Client(
@@ -68,10 +73,33 @@ export function socketAPI<S extends { id(): Promise<string> }>(
       session = { client, servers: new Set() }
       sessions.set(key, session)
     }
-    return new Target(session, id, authorization)
+    return session
+  }
+  async function resolve(sock: S) {
+    const id = await sock.id()
+    const session = sessionOf(sock)
+    return new Target(transport(session), id, session.authorization)
   }
 
   return {
+    /** Serve a socket listener. Await close() before registering it again. */
+    async listen(
+      listener: L,
+      handler: (stream: Duplex) => void | Promise<void>,
+    ) {
+      const id = await listener.id()
+      const session = sessionOf(listener)
+      const close = await listen(
+        session,
+        transport(session).client,
+        socketService(),
+        socketService("SocketListener").Listen,
+        id,
+        handler,
+      )
+      return { close }
+    },
+
     /**
      * Open a byte stream. Use end() to finish writing and keep reading.
      * The signal only limits the time to connect. Use destroy() to abort.

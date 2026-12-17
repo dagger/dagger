@@ -95,6 +95,8 @@ func (c *endpointConn) Close() error {
 
 func (socket *Socket) connectBackend(ctx context.Context) (SocketConn, error) {
 	switch socket.Kind {
+	case SocketKindNative:
+		return socket.connectNative(ctx)
 	case SocketKindServiceTCP, SocketKindServiceUnix:
 		return socket.connectService(ctx)
 	case SocketKindStdioServer:

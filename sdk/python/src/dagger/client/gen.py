@@ -17959,6 +17959,22 @@ class Query(Root):
         _ctx = self._select("setSessionTitle", _args)
         await _ctx.execute()
 
+    async def socket_listener(self) -> "SocketListener":
+        """Allocate a socket listener and return its ID. The SDK registers the
+        server separately.
+
+        Raises
+        ------
+        ExecuteTimeoutError
+            If the time to execute the query exceeds the configured timeout.
+        QueryError
+            If the API returns an error.
+        """
+        _args: list[Arg] = []
+        return await self._ctx.execute_sync(
+            self, "socketListener", _args, SocketListener
+        )
+
     def source_map(
         self,
         filename: str,
@@ -19250,6 +19266,48 @@ class Socket(Type):
         _args: list[Arg] = []
         _ctx = self._select("id", _args)
         return await _ctx.execute(str)
+
+
+@typecheck
+class SocketListener(Type):
+    """The right to serve a socket in this session. Share its socket with
+    clients."""
+
+    async def id(self) -> str:
+        """A unique identifier for this SocketListener.
+
+        Note
+        ----
+        This is lazily evaluated, no operation is actually run.
+
+        Returns
+        -------
+        str
+            The `ID` scalar type represents a unique identifier, often used to
+            refetch an object or as key for a cache. The ID type appears in a
+            JSON response as a String; however, it is not intended to be
+            human-readable. When expected as an input type, any string (such
+            as `"4"`) or integer (such as `4`) input value will be accepted as
+            an ID.
+
+        Raises
+        ------
+        ExecuteTimeoutError
+            If the time to execute the query exceeds the configured timeout.
+        QueryError
+            If the API returns an error.
+        """
+        _args: list[Arg] = []
+        _ctx = self._select("id", _args)
+        return await _ctx.execute(str)
+
+    def socket(self) -> Socket:
+        """The socket that clients can connect to. It does not grant the right to
+        serve.
+        """
+        _args: list[Arg] = []
+        _ctx = self._select("socket", _args)
+        return Socket(_ctx)
 
 
 @typecheck
@@ -22752,6 +22810,7 @@ __all__ = [
     "Service",
     "ServiceEndpoint",
     "Socket",
+    "SocketListener",
     "SourceMap",
     "Stat",
     "Syncer",

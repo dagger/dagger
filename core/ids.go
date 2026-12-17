@@ -64,6 +64,8 @@ type GitRefID = dagql.ID[*GitRef]
 
 type GitCommitID = dagql.ID[*GitCommit]
 
+type SocketListenerID = dagql.ID[*SocketListener]
+
 type SocketID = dagql.ID[*Socket]
 
 type LLMID = dagql.ID[*LLM]

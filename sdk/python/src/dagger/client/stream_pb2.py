@@ -24,7 +24,7 @@ _sym_db = _symbol_database.Default()
 
 
 
-DESCRIPTOR = _descriptor_pool.Default().AddSerializedFile(b'\n\x1a\x64\x61gger/client/stream.proto\x12\x10\x64\x61gger.stream.v1\"3\n\x0e\x43onnectionData\x12\x0c\n\x04\x64\x61ta\x18\x01 \x01(\x0c\x12\x13\n\x0b\x63lose_write\x18\x02 \x01(\x08\x32[\n\x06Socket\x12Q\n\x07\x43onnect\x12 .dagger.stream.v1.ConnectionData\x1a .dagger.stream.v1.ConnectionData(\x01\x30\x01\x42%Z#dagger.io/dagger/engineconn/streamsb\x06proto3')
+DESCRIPTOR = _descriptor_pool.Default().AddSerializedFile(b'\n\x1a\x64\x61gger/client/stream.proto\x12\x10\x64\x61gger.stream.v1\"7\n\rListenRequest\x12\x13\n\x0blistener_id\x18\x01 \x01(\t\x12\x11\n\tserver_id\x18\x02 \x01(\t\"\x0b\n\tListening\"3\n\x0e\x43onnectionData\x12\x0c\n\x04\x64\x61ta\x18\x01 \x01(\x0c\x12\x13\n\x0b\x63lose_write\x18\x02 \x01(\x08\x32[\n\x06Socket\x12Q\n\x07\x43onnect\x12 .dagger.stream.v1.ConnectionData\x1a .dagger.stream.v1.ConnectionData(\x01\x30\x01\x32\\\n\x0eSocketListener\x12J\n\x06Listen\x12\x1f.dagger.stream.v1.ListenRequest\x1a\x1b.dagger.stream.v1.Listening(\x01\x30\x01\x42%Z#dagger.io/dagger/engineconn/streamsb\x06proto3')
 
 _globals = globals()
 _builder.BuildMessageAndEnumDescriptors(DESCRIPTOR, _globals)
@@ -32,8 +32,14 @@ _builder.BuildTopDescriptorsAndMessages(DESCRIPTOR, 'dagger.client.stream_pb2', 
 if not _descriptor._USE_C_DESCRIPTORS:
   _globals['DESCRIPTOR']._loaded_options = None
   _globals['DESCRIPTOR']._serialized_options = b'Z#dagger.io/dagger/engineconn/streams'
-  _globals['_CONNECTIONDATA']._serialized_start=48
-  _globals['_CONNECTIONDATA']._serialized_end=99
-  _globals['_SOCKET']._serialized_start=101
-  _globals['_SOCKET']._serialized_end=192
+  _globals['_LISTENREQUEST']._serialized_start=48
+  _globals['_LISTENREQUEST']._serialized_end=103
+  _globals['_LISTENING']._serialized_start=105
+  _globals['_LISTENING']._serialized_end=116
+  _globals['_CONNECTIONDATA']._serialized_start=118
+  _globals['_CONNECTIONDATA']._serialized_end=169
+  _globals['_SOCKET']._serialized_start=171
+  _globals['_SOCKET']._serialized_end=262
+  _globals['_SOCKETLISTENER']._serialized_start=264
+  _globals['_SOCKETLISTENER']._serialized_end=356
 # @@protoc_insertion_point(module_scope)

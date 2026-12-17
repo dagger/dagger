@@ -47,7 +47,7 @@ class SocketServicer(object):
     """
 
     def Connect(self, request_iterator, context):
-        """Connect opens a connection. Send the socket ID in the
+        """Connect opens a connection. Send the socket or listener ID in the
         "dagger-object-id" header. The data goes in both directions. When the
         connection is open, the response headers include
         "dagger-socket-connected: true".
@@ -98,6 +98,86 @@ class Socket(object):
             '/dagger.stream.v1.Socket/Connect',
             dagger_dot_client_dot_stream__pb2.ConnectionData.SerializeToString,
             dagger_dot_client_dot_stream__pb2.ConnectionData.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+
+class SocketListenerStub(object):
+    """A listener has one registration stream for its lifetime. This service
+    runs on the engine only. The SDK serves Socket.Connect in reverse.
+    """
+
+    def __init__(self, channel):
+        """Constructor.
+
+        Args:
+            channel: A grpc.Channel.
+        """
+        self.Listen = channel.stream_stream(
+                '/dagger.stream.v1.SocketListener/Listen',
+                request_serializer=dagger_dot_client_dot_stream__pb2.ListenRequest.SerializeToString,
+                response_deserializer=dagger_dot_client_dot_stream__pb2.Listening.FromString,
+                _registered_method=True)
+
+
+class SocketListenerServicer(object):
+    """A listener has one registration stream for its lifetime. This service
+    runs on the engine only. The SDK serves Socket.Connect in reverse.
+    """
+
+    def Listen(self, request_iterator, context):
+        """Send one registration. The engine acknowledges it after installing the
+        route. End the request stream to unregister. Cancellation also removes it.
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+
+def add_SocketListenerServicer_to_server(servicer, server):
+    rpc_method_handlers = {
+            'Listen': grpc.stream_stream_rpc_method_handler(
+                    servicer.Listen,
+                    request_deserializer=dagger_dot_client_dot_stream__pb2.ListenRequest.FromString,
+                    response_serializer=dagger_dot_client_dot_stream__pb2.Listening.SerializeToString,
+            ),
+    }
+    generic_handler = grpc.method_handlers_generic_handler(
+            'dagger.stream.v1.SocketListener', rpc_method_handlers)
+    server.add_generic_rpc_handlers((generic_handler,))
+    server.add_registered_method_handlers('dagger.stream.v1.SocketListener', rpc_method_handlers)
+
+
+ # This class is part of an EXPERIMENTAL API.
+class SocketListener(object):
+    """A listener has one registration stream for its lifetime. This service
+    runs on the engine only. The SDK serves Socket.Connect in reverse.
+    """
+
+    @staticmethod
+    def Listen(request_iterator,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.stream_stream(
+            request_iterator,
+            target,
+            '/dagger.stream.v1.SocketListener/Listen',
+            dagger_dot_client_dot_stream__pb2.ListenRequest.SerializeToString,
+            dagger_dot_client_dot_stream__pb2.Listening.FromString,
             options,
             channel_credentials,
             insecure,

@@ -16,6 +16,7 @@ import (
 	"github.com/dagger/dagger/dagql"
 	"github.com/dagger/dagger/dagql/call"
 	"github.com/dagger/dagger/engine"
+	"github.com/dagger/dagger/engine/session/sockets"
 	enginetelemetry "github.com/dagger/dagger/engine/telemetry"
 	"github.com/dagger/dagger/internal/buildkit/session/sshforward"
 	"github.com/dagger/dagger/util/hashutil"
@@ -40,6 +41,7 @@ type SSHAgentAuthorization struct {
 type SocketKind string
 
 const (
+	SocketKindNative     SocketKind = "native"
 	SocketKindSSHHandle  SocketKind = "ssh_handle"
 	SocketKindUnixOpaque SocketKind = "unix_opaque"
 	SocketKindHostIP     SocketKind = "host_ip"
@@ -54,6 +56,9 @@ const (
 )
 
 type Socket struct {
+	// Native is present only in the session binding. A persisted handle
+	// cannot reconnect to a process in another session.
+	Native         *sockets.Binding
 	Kind           SocketKind
 	Handle         dagql.SessionResourceHandle
 	URLVal         string
@@ -480,7 +485,7 @@ func (socket *Socket) MountSSHAgent(ctx context.Context) (string, func() error, 
 				cancel(nil)
 			}
 		}()
-		if socket.Service.Self() != nil || socket.Owner.Self() != nil {
+		if socket.Kind == SocketKindNative || socket.Service.Self() != nil || socket.Owner.Self() != nil {
 			return ServeSocket(egCtx, l, socket)
 		}
 		for {

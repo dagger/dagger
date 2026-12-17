@@ -13,6 +13,7 @@ import (
 	"google.golang.org/grpc"
 
 	"dagger.io/dagger/engineconn"
+	"dagger.io/dagger/engineconn/streams"
 )
 
 // Client is a connection to a Dagger Engine.
@@ -161,6 +162,15 @@ func (c *Client) GRPCConn() (grpc.ClientConnInterface, error) {
 		return nil, fmt.Errorf("engine connection %T does not support streams", c.conn)
 	}
 	return streams.GRPCConn()
+}
+
+// RegisterSocketListener registers a handler for core/socket.Listen until ctx ends.
+func (c *Client) RegisterSocketListener(ctx context.Context, id string, h streams.SocketServer) (io.Closer, error) {
+	registrar, ok := c.conn.(engineconn.SocketRegistrar)
+	if !ok {
+		return nil, fmt.Errorf("engine connection %T cannot serve sockets", c.conn)
+	}
+	return registrar.RegisterSocketListener(ctx, id, h)
 }
 
 // Close the engine connection

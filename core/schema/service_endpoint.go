@@ -24,7 +24,26 @@ func (s *serviceEndpointSchema) Install(srv *dagql.Server) {
 	srv.InstallObject(dagql.NewClass[*core.ServiceEndpoint](srv).View(serviceEndpointsView))
 	srv.InstallObject(dagql.NewClass[*core.HostTunnel](srv).View(serviceEndpointsView))
 
+	srv.InstallObject(dagql.NewClass[*core.SocketListener](srv).View(serviceEndpointsView))
+	dagql.Fields[*core.SocketListener]{
+		dagql.Func("socket", listenerSocket).
+			View(serviceEndpointsView).
+			Doc(`The socket that clients can connect to. It does not grant the right to serve.`),
+	}.Install(srv)
+
 	dagql.Fields[*core.Query]{
+		dagql.Func("__newSocketListener", newSocketListener).
+			View(serviceEndpointsView).
+			WithInput(dagql.PerCallInput).
+			NotReplayable("A socket listener belongs to the session that created it").
+			Doc("Allocate the session object whose ID socketListener returns."),
+
+		dagql.Func("socketListener", socketListener).
+			View(serviceEndpointsView).
+			WithInput(dagql.PerCallInput).
+			NotReplayable("A socket listener belongs to the session that created it").
+			Doc(`Allocate a socket listener and return its ID. The SDK registers the server separately.`),
+
 		dagql.Func("service", s.service).
 			View(serviceEndpointsView).
 			Doc(`A service with no endpoints. Add endpoints with Service.withEndpoint.`),

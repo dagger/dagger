@@ -85,6 +85,7 @@ func (build *Builder) typescriptClientPayload() *dagger.Directory {
 		Include: []string{
 			"src/**/*.ts",
 			"packages/core/streams.ts",
+			"packages/core/reverse.ts",
 			"packages/core/stream.gen.ts",
 			"LICENSE",
 			"README.md",

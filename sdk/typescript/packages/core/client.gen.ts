@@ -5455,11 +5455,7 @@ export class Agent extends BaseClient {
    * @experimental
    */
   send = async (message: string, 
-    opts?: AgentSendOpts): Promise<ID> => {
-    if (this._send) {
-      return this._send
-    }
-
+    opts?: AgentSendOpts): Promise<AgentMessage> => {
     const ctx = this._ctx.select(
       "send",
       { message, ...opts},
@@ -5468,7 +5464,7 @@ export class Agent extends BaseClient {
     const response: Awaited<ID> = await ctx.execute()
 
     
-    return response
+    return new AgentMessage(ctx.copy().selectNode(response, "AgentMessage"))
   }
 
   /**
@@ -16165,11 +16161,7 @@ export class LLM extends BaseClient {
    * @experimental
    */
   spawn = async (
-    opts?: LLMSpawnOpts): Promise<ID> => {
-    if (this._spawn) {
-      return this._spawn
-    }
-
+    opts?: LLMSpawnOpts): Promise<Agent> => {
 	const metadata = {
 	    state: { is_enum: true, value_to_name: AgentStateValueToName },
 	}
@@ -16182,7 +16174,7 @@ export class LLM extends BaseClient {
     const response: Awaited<ID> = await ctx.execute()
 
     
-    return response
+    return new Agent(ctx.copy().selectNode(response, "Agent"))
   }
 
   /**
@@ -19815,6 +19807,7 @@ export class Client extends BaseClient {
   private readonly _defaultPlatform?: Platform | undefined = undefined
   private readonly _serveModule?: Void | undefined = undefined
   private readonly _setSessionTitle?: Void | undefined = undefined
+  private readonly _socketListener?: ID | undefined = undefined
   private readonly _version?: string | undefined = undefined
 
   /**
@@ -19827,6 +19820,7 @@ export class Client extends BaseClient {
      _defaultPlatform?: Platform,
      _serveModule?: Void,
      _setSessionTitle?: Void,
+     _socketListener?: ID,
      _version?: string,
    ) {
      super(ctx)
@@ -19836,6 +19830,7 @@ export class Client extends BaseClient {
      this._defaultPlatform = _defaultPlatform
      this._serveModule = _serveModule
      this._setSessionTitle = _setSessionTitle
+     this._socketListener = _socketListener
      this._version = _version
    }
 
@@ -20456,6 +20451,20 @@ export class Client extends BaseClient {
     await ctx.execute()
 
     
+  }
+
+  /**
+   * Allocate a socket listener and return its ID. The SDK registers the server separately.
+   */
+  socketListener = async (): Promise<SocketListener> => {
+    const ctx = this._ctx.select(
+      "socketListener",
+    )
+
+    const response: Awaited<ID> = await ctx.execute()
+
+    
+    return new SocketListener(ctx.copy().selectNode(response, "SocketListener"))
   }
 
   /**
@@ -21725,6 +21734,54 @@ export class Socket extends BaseClient {
       "asServiceEndpoint",
     )
     return new ServiceEndpoint(ctx)
+  }
+}
+
+/**
+ * The right to serve a socket in this session. Share its socket with clients.
+ */
+export class SocketListener extends BaseClient {
+  private readonly _id?: ID | undefined = undefined
+
+  /**
+   * Constructor is used for internal usage only, do not create object from it.
+   */
+   constructor(
+    ctx?: Context,
+     _id?: ID,
+   ) {
+     super(ctx)
+
+     this._id = _id
+   }
+
+  /**
+   * A unique identifier for this SocketListener.
+   */
+  id = async (): Promise<ID> => {
+    if (this._id) {
+      return this._id
+    }
+
+    const ctx = this._ctx.select(
+      "id",
+    )
+
+    const response: Awaited<ID> = await ctx.execute()
+
+    
+    return response
+  }
+
+  /**
+   * The socket that clients can connect to. It does not grant the right to serve.
+   */
+  socket = (): Socket => {
+
+    const ctx = this._ctx.select(
+      "socket",
+    )
+    return new Socket(ctx)
   }
 }
 

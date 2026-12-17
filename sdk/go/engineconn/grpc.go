@@ -20,10 +20,11 @@ type GRPCProvider interface {
 
 // sessionStreams opens one gRPC channel on the session port on first use.
 type sessionStreams struct {
-	params ConnectParams
-	mu     sync.Mutex
-	conn   *grpc.ClientConn
-	closed bool
+	params  ConnectParams
+	mu      sync.Mutex
+	conn    *grpc.ClientConn
+	reverse *reverseServer
+	closed  bool
 }
 
 func (s *sessionStreams) GRPCConn() (grpc.ClientConnInterface, error) {
@@ -51,6 +52,9 @@ func (s *sessionStreams) closeStreams() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.closed = true
+	if s.reverse != nil {
+		s.reverse.Close()
+	}
 	if s.conn != nil {
 		_ = s.conn.Close()
 		s.conn = nil

@@ -17463,6 +17463,20 @@ impl Query {
         let query = self.selection.select("defaultPlatform");
         query.execute(self.graphql_client.clone()).await
     }
+    /// Allocate a socket listener and return its ID. The SDK registers the server separately.
+    pub async fn socket_listener(&self) -> Result<SocketListener, DaggerError> {
+        let query = self.selection.select("socketListener");
+        let id: Id = query.execute(self.graphql_client.clone()).await?;
+        Ok(SocketListener {
+            proc: self.proc.clone(),
+            selection: query
+                .root()
+                .select("node")
+                .arg("id", &id.0)
+                .inline_fragment("SocketListener"),
+            graphql_client: self.graphql_client.clone(),
+        })
+    }
     /// A service with no endpoints. Add endpoints with Service.withEndpoint.
     pub fn service(&self) -> Service {
         let query = self.selection.select("service");
@@ -18924,6 +18938,58 @@ impl Socket {
     }
 }
 impl Node for Socket {
+    fn id(&self) -> impl core::future::Future<Output = Result<Id, DaggerError>> + Send {
+        let query = self.selection.select("id");
+        let graphql_client = self.graphql_client.clone();
+        async move { query.execute(graphql_client).await }
+    }
+}
+#[derive(Clone)]
+pub struct SocketListener {
+    pub proc: Option<Arc<DaggerSessionProc>>,
+    pub selection: Selection,
+    pub graphql_client: DynGraphQLClient,
+}
+impl IntoID<Id> for SocketListener {
+    fn into_id(
+        self,
+    ) -> std::pin::Pin<Box<dyn core::future::Future<Output = Result<Id, DaggerError>> + Send>> {
+        Box::pin(async move { self.id().await })
+    }
+}
+impl Loadable for SocketListener {
+    fn graphql_type() -> &'static str {
+        "SocketListener"
+    }
+    fn from_query(
+        proc: Option<Arc<DaggerSessionProc>>,
+        selection: Selection,
+        graphql_client: DynGraphQLClient,
+    ) -> Self {
+        Self {
+            proc,
+            selection,
+            graphql_client,
+        }
+    }
+}
+impl SocketListener {
+    /// A unique identifier for this SocketListener.
+    pub async fn id(&self) -> Result<Id, DaggerError> {
+        let query = self.selection.select("id");
+        query.execute(self.graphql_client.clone()).await
+    }
+    /// The socket that clients can connect to. It does not grant the right to serve.
+    pub fn socket(&self) -> Socket {
+        let query = self.selection.select("socket");
+        Socket {
+            proc: self.proc.clone(),
+            selection: query,
+            graphql_client: self.graphql_client.clone(),
+        }
+    }
+}
+impl Node for SocketListener {
     fn id(&self) -> impl core::future::Future<Output = Result<Id, DaggerError>> + Send {
         let query = self.selection.select("id");
         let graphql_client = self.graphql_client.clone();

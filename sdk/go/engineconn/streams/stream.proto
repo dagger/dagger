@@ -9,7 +9,7 @@ option go_package = "dagger.io/dagger/engineconn/streams";
 
 // Socket connects to a Socket object.
 service Socket {
-  // Connect opens a connection. Send the socket ID in the
+  // Connect opens a connection. Send the socket or listener ID in the
   // "dagger-object-id" header. The data goes in both directions. When the
   // connection is open, the response headers include
   // "dagger-socket-connected: true".
@@ -20,6 +20,23 @@ service Socket {
   // error status it is an abort.
   rpc Connect(stream ConnectionData) returns (stream ConnectionData);
 }
+
+// A listener has one registration stream for its lifetime. This service
+// runs on the engine only. The SDK serves Socket.Connect in reverse.
+service SocketListener {
+  // Send one registration. The engine acknowledges it after installing the
+  // route. End the request stream to unregister. Cancellation also removes it.
+  rpc Listen(stream ListenRequest) returns (stream Listening);
+}
+
+message ListenRequest {
+  // The ID returned by Query.socketListener.
+  string listener_id = 1;
+  // The SDK connection assigned by the session during upgrade.
+  string server_id = 2;
+}
+
+message Listening {}
 
 message ConnectionData {
   // Bytes of the connection.

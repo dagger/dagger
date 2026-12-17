@@ -32,7 +32,7 @@ const (
 //
 // Socket connects to a Socket object.
 type SocketClient interface {
-	// Connect opens a connection. Send the socket ID in the
+	// Connect opens a connection. Send the socket or listener ID in the
 	// "dagger-object-id" header. The data goes in both directions. When the
 	// connection is open, the response headers include
 	// "dagger-socket-connected: true".
@@ -71,7 +71,7 @@ type Socket_ConnectClient = grpc.BidiStreamingClient[ConnectionData, ConnectionD
 //
 // Socket connects to a Socket object.
 type SocketServer interface {
-	// Connect opens a connection. Send the socket ID in the
+	// Connect opens a connection. Send the socket or listener ID in the
 	// "dagger-object-id" header. The data goes in both directions. When the
 	// connection is open, the response headers include
 	// "dagger-socket-connected: true".
@@ -133,6 +133,112 @@ var Socket_ServiceDesc = grpc.ServiceDesc{
 		{
 			StreamName:    "Connect",
 			Handler:       _Socket_Connect_Handler,
+			ServerStreams: true,
+			ClientStreams: true,
+		},
+	},
+	Metadata: "stream.proto",
+}
+
+const (
+	SocketListener_Listen_FullMethodName = "/dagger.stream.v1.SocketListener/Listen"
+)
+
+// SocketListenerClient is the client API for SocketListener service.
+//
+// For semantics around ctx use and closing/ending streaming RPCs, please refer to https://pkg.go.dev/google.golang.org/grpc/?tab=doc#ClientConn.NewStream.
+//
+// A listener has one registration stream for its lifetime. This service
+// runs on the engine only. The SDK serves Socket.Connect in reverse.
+type SocketListenerClient interface {
+	// Send one registration. The engine acknowledges it after installing the
+	// route. End the request stream to unregister. Cancellation also removes it.
+	Listen(ctx context.Context, opts ...grpc.CallOption) (grpc.BidiStreamingClient[ListenRequest, Listening], error)
+}
+
+type socketListenerClient struct {
+	cc grpc.ClientConnInterface
+}
+
+func NewSocketListenerClient(cc grpc.ClientConnInterface) SocketListenerClient {
+	return &socketListenerClient{cc}
+}
+
+func (c *socketListenerClient) Listen(ctx context.Context, opts ...grpc.CallOption) (grpc.BidiStreamingClient[ListenRequest, Listening], error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	stream, err := c.cc.NewStream(ctx, &SocketListener_ServiceDesc.Streams[0], SocketListener_Listen_FullMethodName, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	x := &grpc.GenericClientStream[ListenRequest, Listening]{ClientStream: stream}
+	return x, nil
+}
+
+// This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
+type SocketListener_ListenClient = grpc.BidiStreamingClient[ListenRequest, Listening]
+
+// SocketListenerServer is the server API for SocketListener service.
+// All implementations must embed UnimplementedSocketListenerServer
+// for forward compatibility.
+//
+// A listener has one registration stream for its lifetime. This service
+// runs on the engine only. The SDK serves Socket.Connect in reverse.
+type SocketListenerServer interface {
+	// Send one registration. The engine acknowledges it after installing the
+	// route. End the request stream to unregister. Cancellation also removes it.
+	Listen(grpc.BidiStreamingServer[ListenRequest, Listening]) error
+	mustEmbedUnimplementedSocketListenerServer()
+}
+
+// UnimplementedSocketListenerServer must be embedded to have
+// forward compatible implementations.
+//
+// NOTE: this should be embedded by value instead of pointer to avoid a nil
+// pointer dereference when methods are called.
+type UnimplementedSocketListenerServer struct{}
+
+func (UnimplementedSocketListenerServer) Listen(grpc.BidiStreamingServer[ListenRequest, Listening]) error {
+	return status.Error(codes.Unimplemented, "method Listen not implemented")
+}
+func (UnimplementedSocketListenerServer) mustEmbedUnimplementedSocketListenerServer() {}
+func (UnimplementedSocketListenerServer) testEmbeddedByValue()                        {}
+
+// UnsafeSocketListenerServer may be embedded to opt out of forward compatibility for this service.
+// Use of this interface is not recommended, as added methods to SocketListenerServer will
+// result in compilation errors.
+type UnsafeSocketListenerServer interface {
+	mustEmbedUnimplementedSocketListenerServer()
+}
+
+func RegisterSocketListenerServer(s grpc.ServiceRegistrar, srv SocketListenerServer) {
+	// If the following call panics, it indicates UnimplementedSocketListenerServer was
+	// embedded by pointer and is nil.  This will cause panics if an
+	// unimplemented method is ever invoked, so we test this at initialization
+	// time to prevent it from happening at runtime later due to I/O.
+	if t, ok := srv.(interface{ testEmbeddedByValue() }); ok {
+		t.testEmbeddedByValue()
+	}
+	s.RegisterService(&SocketListener_ServiceDesc, srv)
+}
+
+func _SocketListener_Listen_Handler(srv interface{}, stream grpc.ServerStream) error {
+	return srv.(SocketListenerServer).Listen(&grpc.GenericServerStream[ListenRequest, Listening]{ServerStream: stream})
+}
+
+// This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
+type SocketListener_ListenServer = grpc.BidiStreamingServer[ListenRequest, Listening]
+
+// SocketListener_ServiceDesc is the grpc.ServiceDesc for SocketListener service.
+// It's only intended for direct use with grpc.RegisterService,
+// and not to be introspected or modified (even as a copy)
+var SocketListener_ServiceDesc = grpc.ServiceDesc{
+	ServiceName: "dagger.stream.v1.SocketListener",
+	HandlerType: (*SocketListenerServer)(nil),
+	Methods:     []grpc.MethodDesc{},
+	Streams: []grpc.StreamDesc{
+		{
+			StreamName:    "Listen",
+			Handler:       _SocketListener_Listen_Handler,
 			ServerStreams: true,
 			ClientStreams: true,
 		},

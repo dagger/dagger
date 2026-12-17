@@ -333,6 +333,13 @@ func SetSessionTitle(ctx context.Context, title string) error {
 	return core.SetSessionTitle(ctx, title)
 }
 
+// Allocate a socket listener and return its ID. The SDK registers the server separately.
+//
+// Deprecated: use dagger.io/dagger/core.NewSocketListener instead.
+func SocketListener(ctx context.Context) (*core.SocketListener, error) {
+	return core.NewSocketListener(ctx)
+}
+
 // Creates source map metadata.
 //
 // Deprecated: use dagger.io/dagger/core.NewSourceMap instead.

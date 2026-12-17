@@ -7086,6 +7086,11 @@ type Query implements Node {
   """The default platform of the engine."""
   defaultPlatform: Platform!
 
+  """
+  Allocate a socket listener and return its ID. The SDK registers the server separately.
+  """
+  socketListener: ID! @expectedType(name: "SocketListener") @reevaluate
+
   """A service with no endpoints. Add endpoints with Service.withEndpoint."""
   service: Service!
 
@@ -7659,6 +7664,19 @@ type Socket implements Node {
   An endpoint that connects to this socket. Add it to a service with Service.withEndpoint.
   """
   asServiceEndpoint: ServiceEndpoint!
+}
+
+"""
+The right to serve a socket in this session. Share its socket with clients.
+"""
+type SocketListener implements Node {
+  """A unique identifier for this SocketListener."""
+  id: ID!
+
+  """
+  The socket that clients can connect to. It does not grant the right to serve.
+  """
+  socket: Socket!
 }
 
 """Source location information."""

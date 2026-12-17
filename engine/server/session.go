@@ -19,9 +19,11 @@ import (
 	"sync/atomic"
 	"time"
 
+	"dagger.io/dagger/engineconn/streams"
 	"github.com/Khan/genqlient/graphql"
 	"github.com/containerd/containerd/v2/core/content"
 	"github.com/containerd/containerd/v2/core/leases"
+	"github.com/dagger/dagger/engine/session/sockets"
 	bkcache "github.com/dagger/dagger/engine/snapshots"
 	"github.com/dagger/dagger/engine/telemetryattrs"
 	"github.com/dagger/dagger/internal/buildkit/executor/oci"
@@ -361,6 +363,8 @@ func (a *atomicSessionState) Store(s daggerSessionState) { a.v.Store(int32(s)) }
 // one client. Records remain published for the entire session independently of
 // retained executable runtimes.
 type clientRecord struct {
+	// SDKs inside an exec reach this session port directly.
+	nativeServers  sockets.Router
 	daggerSession  *daggerSession
 	clientID       string
 	clientVersion  string
@@ -2968,6 +2972,9 @@ func (srv *Server) serveClientEndpoints(w http.ResponseWriter, r *http.Request, 
 	mixedIn := len(sess.endpoints) > 0
 	sess.endpointMu.RUnlock()
 	switch path := r.URL.Path; {
+	case path == streams.ServerPath && client.nestedTransport != nil:
+		client.nativeServers.ServeHTTP(w, r.WithContext(sess.withClosingCancel(r.Context())))
+		return
 	case strings.HasPrefix(path, engine.StreamPathPrefix):
 		srv.serveStream(w, r.WithContext(sess.withClosingCancel(r.Context())))
 		return

@@ -777,6 +777,27 @@ defmodule Dagger.Client do
   end
 
   @doc """
+  Allocate a socket listener and return its ID. The SDK registers the server separately.
+  """
+  @spec socket_listener(t()) :: {:ok, Dagger.SocketListener.t()} | {:error, term()}
+  def socket_listener(%__MODULE__{} = client) do
+    query_builder =
+      client.query_builder |> QB.select("socketListener")
+
+    with {:ok, id} <- Client.execute(client.client, query_builder) do
+      {:ok,
+       %Dagger.SocketListener{
+         query_builder:
+           QB.query()
+           |> QB.select("node")
+           |> QB.put_arg("id", id)
+           |> QB.inline_fragment("SocketListener"),
+         client: client.client
+       }}
+    end
+  end
+
+  @doc """
   Creates source map metadata.
   """
   @spec source_map(t(), String.t(), integer(), integer()) :: Dagger.SourceMap.t()
