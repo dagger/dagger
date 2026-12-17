@@ -984,12 +984,12 @@ func artifactCollectionDimension(node *ModTreeNode, typ string, get *Function) (
 // collection's label then follows from its own module's types alone, whichever
 // other modules a session loads. A collection of core items, such as Files, has
 // no module's item type, so its label is its collection type's.
-func (n *ModTreeNode) ownsCollectionItem(collection, item *ObjectTypeDef) bool {
+func (node *ModTreeNode) ownsCollectionItem(collection, item *ObjectTypeDef) bool {
 	module := collection.SourceModuleName
 	if item.SourceModuleName != module {
 		return false
 	}
-	for _, def := range n.types {
+	for _, def := range node.types {
 		if !def.Self().AsObject.Valid {
 			continue
 		}
