@@ -2612,42 +2612,7 @@ func (s *Server) resolvePath(ctx context.Context, self AnyObjectResult, sel Sele
 			return s.resolveLeafList(ctx, val, enum)
 		}
 
-		// Has subselections - resolve in parallel, in the list's start order
-		// (see ScheduledEnumerable). The pool starts tasks in the order they
-		// are given.
-		length := enum.Len()
-		order, err := startOrder(enum, length)
-		if err != nil {
-			return nil, err
-		}
-		results := make([]any, length) // TODO subtle: favor [] over null result
-		p := pool.New().WithErrors().WithMaxGoroutines(maxConcurrentResolvers)
-		for _, nth := range order {
-			p.Go(func() error {
-				elemVal, err := s.loadNthValue(ctx, val, nth, false)
-				if err != nil {
-					return err
-				}
-				if elemVal == nil {
-					results[nth-1] = nil
-					return nil
-				}
-				node, err := s.toSelectable(ctx, elemVal)
-				if err != nil {
-					return fmt.Errorf("instantiate %dth array element: %w", nth, err)
-				}
-				res, err := s.Resolve(ctx, node, sel.Subselections...)
-				if err != nil {
-					return err
-				}
-				results[nth-1] = res
-				return nil
-			})
-		}
-		if err := p.Wait(); err != nil {
-			return nil, err
-		}
-		return results, nil
+		return s.resolveList(ctx, val, enum, sel.Subselections, true)
 	}
 
 	if len(sel.Subselections) == 0 {
@@ -2671,6 +2636,68 @@ func (s *Server) resolvePath(ctx context.Context, self AnyObjectResult, sel Sele
 	}
 
 	return s.Resolve(ctx, node, sel.Subselections...)
+}
+
+// resolveList resolves the subselections on each item of a list. An item that
+// is a list itself is resolved the same way, so a list of lists of objects can
+// be selected into at any depth. The caller's list resolves its items in
+// parallel, in the list's start order (see ScheduledEnumerable): the pool
+// starts tasks in the order they are given. An inner list resolves its items
+// one after another, in the same order, inside its position's goroutine, so
+// the number of goroutines doesn't multiply with depth.
+func (s *Server) resolveList(ctx context.Context, list AnyResult, enum Enumerable, subselections []Selection, parallel bool) ([]any, error) {
+	length := enum.Len()
+	order, err := startOrder(enum, length)
+	if err != nil {
+		return nil, err
+	}
+	results := make([]any, length) // TODO subtle: favor [] over null result
+	resolveItem := func(nth int) error {
+		elemVal, err := s.loadNthValue(ctx, list, nth, false)
+		if err != nil {
+			return err
+		}
+		if elemVal == nil {
+			results[nth-1] = nil
+			return nil
+		}
+		// An item whose type is a list is a list. An object that also
+		// enumerates is still selected as the object.
+		if innerEnum, ok := elemVal.Unwrap().(Enumerable); ok && elemVal.Type().Elem != nil {
+			res, err := s.resolveList(ctx, elemVal, innerEnum, subselections, false)
+			if err != nil {
+				return err
+			}
+			results[nth-1] = res
+			return nil
+		}
+		node, err := s.toSelectable(ctx, elemVal)
+		if err != nil {
+			return fmt.Errorf("instantiate %dth array element: %w", nth, err)
+		}
+		res, err := s.Resolve(ctx, node, subselections...)
+		if err != nil {
+			return err
+		}
+		results[nth-1] = res
+		return nil
+	}
+	if !parallel {
+		for _, nth := range order {
+			if err := resolveItem(nth); err != nil {
+				return nil, err
+			}
+		}
+		return results, nil
+	}
+	p := pool.New().WithErrors().WithMaxGoroutines(maxConcurrentResolvers)
+	for _, nth := range order {
+		p.Go(func() error { return resolveItem(nth) })
+	}
+	if err := p.Wait(); err != nil {
+		return nil, err
+	}
+	return results, nil
 }
 
 // ToSelectable converts an AnyResult to an AnyObjectResult if possible.
