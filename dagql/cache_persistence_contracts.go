@@ -138,6 +138,9 @@ type persistStateSnapshot struct {
 	writes uint64
 	// written is how many entries the save wrote, once it has committed.
 	written int
+	// clearedSaveLog says the save deleted the save log (writeSaveLog), which
+	// its commit then makes the store's.
+	clearedSaveLog bool
 	// full is, while a test checks saves (testPersistFullSave), the
 	// snapshot of a full save taken in the save's last hold.
 	full *persistStateSnapshot

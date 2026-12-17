@@ -8,7 +8,6 @@ import (
 	"sync"
 
 	"github.com/dagger/dagger/dagql/persistdb"
-	"github.com/dagger/dagger/engine/slog"
 )
 
 // AttachFollower has the cache's saves record what they write in the store, so
@@ -29,50 +28,48 @@ import (
 // completing and would stall the save until it ends: the write-ahead log
 // then grows for as long as a follower's transaction holds it.
 //
-// Call detach when the follower is done with the log. A close of the cache
-// keeps the log, with the save the close makes, for a follower to read.
+// Attaching and detaching touch no database handle: the save that follows the
+// first attach, and the one that follows the last detach, delete the log the
+// store holds (writeSaveLog), so a cache that is closing can release its
+// handles whenever it does. Call detach when the follower is done with the
+// log. A close of the cache keeps the log, with the save the close makes, for
+// a follower to read.
 func (c *Cache) AttachFollower(ctx context.Context) (detach func(), err error) {
 	if !c.blobBacked {
 		return nil, errors.New("attach a follower: the cache has no blob store")
+	}
+	if !c.hasStore {
+		return nil, errors.New("attach a follower: the cache has no persistence database")
 	}
 	op, err := c.beginCacheOperation()
 	if err != nil {
 		return nil, err
 	}
 	defer op.finish(false)
-	if c.sqlDB == nil || c.pdb == nil {
-		return nil, errors.New("attach a follower: the cache has no persistence database")
-	}
 	// A save holds checkpointMu from the start of its read of the store to
 	// the end of its checkpoint, and reads c.followers inside it, so the
 	// attach waits for the save that is running, and every save after it
 	// writes the log.
 	c.checkpointMu.Lock()
 	defer c.checkpointMu.Unlock()
-	if c.followers.Load() == 0 {
+	if c.closing.Load() {
+		// A close that doesn't wait for this operation began while it waited
+		// for the save.
+		return nil, ErrCacheClosed
+	}
+	if c.followers.Add(1) == 1 {
 		// What an earlier attach left, when its process ended before it
 		// detached, is not the log of the saves to come.
-		if err := c.pdb.ClearSaveLog(ctx); err != nil {
-			return nil, fmt.Errorf("attach a follower: clear the save log: %w", err)
-		}
+		c.saveLogReset = true
 	}
-	c.followers.Add(1)
-	// The detach deletes the log through the handle found here, not the
-	// cache's: a close that is cancelled while it waits for operations
-	// releases the cache's handles with this one still running, and a close
-	// that discards doesn't wait at all.
-	pdb := c.pdb
 	var once sync.Once
-	return func() { once.Do(func() { c.detachFollower(pdb) }) }, nil
+	return func() { once.Do(c.detachFollower) }, nil
 }
 
-// detachFollower is an attached follower's detach. The last one's deletes the
-// log, which no follower reads, through pdb, the handle the attach found. A
-// cache that is closing or closed keeps its log and its count: the save its
-// close makes is the follower's to read (beginCacheOperation). A detach that
-// is admitted and finds the handle released by a close that didn't wait for it
-// fails to delete the log, which the close's database no longer holds open.
-func (c *Cache) detachFollower(pdb *persistdb.Queries) {
+// detachFollower is an attached follower's detach. A cache that is closing or
+// closed keeps its count and its log: the save its close makes is the
+// follower's to read (beginCacheOperation).
+func (c *Cache) detachFollower() {
 	op, err := c.beginCacheOperation()
 	if err != nil {
 		return
@@ -80,24 +77,34 @@ func (c *Cache) detachFollower(pdb *persistdb.Queries) {
 	defer op.finish(false)
 	c.checkpointMu.Lock()
 	defer c.checkpointMu.Unlock()
-	if c.followers.Add(-1) != 0 {
-		return
-	}
-	if c.testBeforeFollowerLogClear != nil {
-		c.testBeforeFollowerLogClear()
-	}
-	if err := pdb.ClearSaveLog(context.Background()); err != nil {
-		slog.Warn("dagql: clear the save log after the last follower detached", "err", err)
+	if c.followers.Add(-1) == 0 {
+		// No follower reads the log: the next save deletes it.
+		c.saveLogReset = true
 	}
 }
 
 // writeSaveLog writes the save's log, on the save's transaction q, when a
-// follower is attached: the next save number (persistdb.MetaKeySaveSeq) and a
+// follower is attached, after it deletes what the log holds when it is to
+// (saveLogReset): the next save number (persistdb.MetaKeySaveSeq) and a
 // row for the save and for each unit it wrote or deleted. It runs after the
 // save wrote its rows, so that it names the entries whose records it found
 // unchanged no more than the save names them in its count.
 func (c *Cache) writeSaveLog(ctx context.Context, q *persistdb.Queries, snapshot *persistStateSnapshot) error {
-	if c.followers.Load() == 0 {
+	attached := c.followers.Load() > 0
+	if !attached && !c.saveLogReset {
+		return nil
+	}
+	if c.saveLogReset {
+		// The first save after an attach, and the first after the last
+		// detach, delete what the log holds. A row an earlier process left
+		// names a save no later than the store's save number, which a
+		// follower that reads the store after the attach doesn't read.
+		if err := q.ClearSaveLog(ctx); err != nil {
+			return fmt.Errorf("delete the save log: %w", err)
+		}
+		snapshot.clearedSaveLog = true
+	}
+	if !attached {
 		return nil
 	}
 	var seq int64
