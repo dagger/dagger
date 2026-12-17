@@ -4,8 +4,11 @@ package legacyref
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
+	"sync"
 
 	"github.com/dagger/dagger/core/artifact"
 	"github.com/dagger/dagger/core/dagaddress"
@@ -41,9 +44,9 @@ func (r *Reference) Include() []string {
 
 func (r *Reference) fallback() string {
 	if r.addr.Absolute {
-		return "deprecated DAG link. Run 'dagger list -a -f link --absolute' in the original workspace at the same revision."
+		return "Run 'dagger list -a -f link --absolute' in the original workspace at the same revision."
 	}
-	return "deprecated DAG link. Run 'dagger list -a -f link' to find a replacement."
+	return "Run 'dagger list -a -f link' to find a replacement."
 }
 
 // Message checks the canonical link against the schema already loaded for
@@ -71,23 +74,74 @@ func (r *Reference) Message(link string, paths artifact.Paths, complete bool, ty
 	if !found {
 		return r.fallback()
 	}
-	msg := "deprecated DAG link"
+	msg := fmt.Sprintf("Use %q", link)
 	if len(r.addr.Query) == 0 {
-		msg += fmt.Sprintf(" %q", r.raw)
+		msg += fmt.Sprintf(" for %q", r.raw)
 	}
-	return fmt.Sprintf("%s. Use %q once all readers run beta.33 or later.", msg, link)
+	return msg + " once all readers run beta.33 or later."
+}
+
+// Each client has its own stderr. A new currentWorkspace call can return
+// a new result for the same source file. Deduplicate by source, but reuse
+// verified advice only for the exact result that supplied it.
+type warnings struct {
+	advice  sync.Map // adviceKey -> message
+	emitted sync.Map // setting key or explicit Workspace.resolve link -> bool
+}
+
+type adviceKey struct {
+	resultID uint64
+	typeName string
+	raw      string
+}
+
+func workspaceWarnings(ctx context.Context, address string) *warnings {
+	cache, err := dagql.EngineCache(ctx)
+	md, mdErr := engine.ClientMetadataFromContext(ctx)
+	if err == nil && mdErr == nil && md.SessionID != "" {
+		key := hashutil.HashStrings(md.SessionID, md.ClientID, address)
+		res, err := cache.GetOrInitArbitrary(ctx, md.SessionID, "dag-link:"+key.String(), dagql.ArbitraryValueFunc(&warnings{}))
+		if err == nil {
+			return res.Value().(*warnings)
+		}
+	}
+	return &warnings{}
 }
 
 type settingKey struct{}
 
-func WithSetting(ctx context.Context, path []string) context.Context {
-	return context.WithValue(ctx, settingKey{}, path)
+// Resolved records the advice after successful evaluation. An Address.file
+// cache hit skips this call. The setting still gets the same verified link.
+func (r *Reference) Resolved(ctx context.Context, ws dagql.AnyResult, address, typeName, message string) {
+	w := workspaceWarnings(ctx, address)
+	if id, err := ws.ID(); err == nil {
+		w.advice.Store(adviceKey{id.EngineResultID(), typeName, r.raw}, message)
+	}
+	if ctx.Value(settingKey{}) == nil {
+		if _, seen := w.emitted.LoadOrStore(r.raw, true); !seen {
+			slog.GlobalLogger(ctx, "dagger/workspace").Warn("Workspace.resolve: deprecated DAG link. " + message)
+		}
+	}
 }
 
-// A cached Address.file or Address.service can serve several settings. The
-// resolver supplies detailed advice on a miss. A hit still needs a warning
-// at each new setting. Both use the same client and source key.
-func WarnCachedSetting(ctx context.Context, raw, workspaceID string) {
+// Setting collects advice until the whole setting, including every list
+// element, has resolved successfully.
+type Setting struct {
+	path     []string
+	value    string
+	warnings *warnings
+	source   func() Source
+	messages []string
+}
+
+func WithSetting(ctx context.Context, path []string, value string) (context.Context, *Setting) {
+	if len(path) == 0 {
+		return ctx, nil
+	}
+	return context.WithValue(ctx, settingKey{}, true), &Setting{path: path, value: value}
+}
+
+func (s *Setting) Add(ctx context.Context, ws dagql.AnyResult, address, raw, typeName string, source func() Source) {
 	if !dagaddress.IsAddress(raw) {
 		return
 	}
@@ -95,44 +149,63 @@ func WarnCachedSetting(ctx context.Context, raw, workspaceID string) {
 	if err != nil {
 		return
 	}
-	if ref := From(raw, addr); ref != nil {
-		ref.Warn(ctx, workspaceID, nil, ref.fallback)
-	}
-}
-
-// Warn computes the location and advice only for the first use per source.
-func (r *Reference) Warn(ctx context.Context, workspaceID string, locate func([]string) string, message func() string) {
-	path, _ := ctx.Value(settingKey{}).([]string)
-	key := workspace.JoinConfigPath(path...)
-	emit := func() {
-		location := "Workspace.resolve"
-		if len(path) > 0 {
-			location = key
-			if locate != nil {
-				location = locate(path)
-			}
-		}
-		slog.GlobalLogger(ctx, "dagger/workspace").Warn(location + ": " + message())
-	}
-	cache, err := dagql.EngineCache(ctx)
-	md, mdErr := engine.ClientMetadataFromContext(ctx)
-	if err != nil || mdErr != nil || md.SessionID == "" {
-		emit()
+	ref := From(raw, addr)
+	if ref == nil {
 		return
 	}
-	// Nested CLI invocations share the engine session, but have separate stderr.
-	id := hashutil.HashStrings(md.SessionID, md.ClientID, workspaceID, key, r.raw)
-	_, _ = cache.GetOrInitArbitrary(ctx, md.SessionID, "dag-link-warning:"+id.String(), func(context.Context) (any, error) {
-		emit()
-		return true, nil
-	})
+	if s.warnings == nil {
+		s.warnings = workspaceWarnings(ctx, address)
+		s.source = source
+	}
+	msg := ref.fallback()
+	if id, err := ws.ID(); err == nil {
+		if verified, ok := s.warnings.advice.Load(adviceKey{id.EngineResultID(), typeName, raw}); ok {
+			msg = verified.(string)
+		}
+	}
+	if !slices.Contains(s.messages, msg) {
+		s.messages = append(s.messages, msg)
+	}
 }
 
-// An overlay or include can supply the setting. Only point to a line when
-// the file contains the expected value at that key.
-func (r *Reference) Location(filename string, data []byte, path []string) string {
-	if tree, err := toml.LoadBytes(data); err == nil && tree.GetPath(path) == r.raw {
-		return fmt.Sprintf("%s:%d", filename, tree.GetPositionPath(path).Line)
+func (s *Setting) Warn(ctx context.Context) {
+	if s == nil || len(s.messages) == 0 {
+		return
+	}
+	if _, seen := s.warnings.emitted.LoadOrStore(workspace.JoinConfigPath(s.path...), true); seen {
+		return
+	}
+	location := s.source().location(s.path, s.value)
+	slog.GlobalLogger(ctx, "dagger/workspace").Warn(location + ": deprecated DAG link. " + strings.Join(s.messages, " "))
+}
+
+// Source points to the selected environment's override, or to the base
+// setting it inherits. An include may supply a value absent from this file.
+type Source struct {
+	filename, env string
+	tree          *toml.Tree
+}
+
+func NewSource(filename string, data []byte, env string) Source {
+	tree, _ := toml.LoadBytes(data)
+	return Source{filename, env, tree}
+}
+
+func (s Source) location(path []string, value string) string {
+	if s.tree != nil {
+		if envPath := append([]string{"env", s.env}, path...); s.env != "" && s.tree.HasPath(envPath) {
+			path = envPath
+		}
+		existing := s.tree.GetPath(path)
+		// Object lists are passed to the resolver as JSON.
+		if list, ok := existing.([]any); ok {
+			if encoded, err := json.Marshal(list); err == nil {
+				existing = string(encoded)
+			}
+		}
+		if existing == value {
+			return fmt.Sprintf("%s:%d", s.filename, s.tree.GetPositionPath(path).Line)
+		}
 	}
 	return workspace.JoinConfigPath(path...)
 }

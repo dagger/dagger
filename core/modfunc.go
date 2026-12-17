@@ -435,6 +435,21 @@ func (fn *ModuleFunction) newUserDefault(arg *FunctionArg, userInput string) *Us
 	}
 }
 
+// SetWorkspaceSettingSource installs the schema's reader for the original
+// config and selected environment. Address cache hits bypass the resolver.
+func SetWorkspaceSettingSource(read func(context.Context, *Workspace) ([]byte, string)) {
+	workspaceSettingSource = read
+}
+
+var workspaceSettingSource func(context.Context, *Workspace) ([]byte, string)
+
+// Both calls and workspace doctor must identify the key as it was written.
+func (fn *ModuleFunction) settingDefault(arg *FunctionArg, key string, value any) *UserDefault {
+	ud := fn.newUserDefault(arg, configValueToString(value))
+	ud.settingPath = []string{"modules", fn.mod.Self().Name(), "settings", key}
+	return ud
+}
+
 type UserDefault struct {
 	UserDefaultPrimitive
 	settingPath []string
@@ -519,7 +534,7 @@ func (ud *UserDefault) Value(ctx context.Context) (any, error) {
 		return nil, fmt.Errorf("get main client schema: %w", err)
 	}
 
-	mainCtx = legacyref.WithSetting(mainCtx, ud.settingPath)
+	mainCtx, warnings := legacyref.WithSetting(mainCtx, ud.settingPath, ud.UserInput)
 	resolveOne := func(userInput, typename string) (any, error) {
 		addr, err := resolveUserAddress(mainCtx, srv, userInput)
 		if err != nil {
@@ -538,8 +553,14 @@ func (ud *UserDefault) Value(ctx context.Context) (any, error) {
 			return nil, ud.errorf(err, "resolve object (%q)", typename)
 		}
 
-		if ws := addr.Self().BoundWorkspace.Self(); ws != nil && len(ud.settingPath) > 0 && result.HitCache() {
-			legacyref.WarnCachedSetting(mainCtx, userInput, ws.Address)
+		if ws := addr.Self().BoundWorkspace; warnings != nil && ws.Self() != nil {
+			warnings.Add(mainCtx, ws, ws.Self().Address, userInput, typename, func() legacyref.Source {
+				if workspaceSettingSource == nil {
+					return legacyref.Source{}
+				}
+				data, env := workspaceSettingSource(mainCtx, ws.Self())
+				return legacyref.NewSource(ws.Self().ConfigFile, data, env)
+			})
 		}
 
 		id, err := result.Select(mainCtx, srv, dagql.Selector{
@@ -570,12 +591,17 @@ func (ud *UserDefault) Value(ctx context.Context) (any, error) {
 			}
 			ids = append(ids, id)
 		}
+		warnings.Warn(mainCtx)
 		return ids, nil
 	}
 
 	// "Secret" -> "secret", "GitRef" -> "gitRef", etc
 	typename := ud.Arg.TypeDef.Self().ToType().Name()
-	return resolveOne(ud.UserInput, typename)
+	id, err := resolveOne(ud.UserInput, typename)
+	if err == nil {
+		warnings.Warn(mainCtx)
+	}
+	return id, err
 }
 
 func (ud *UserDefault) DagqlID(ctx context.Context) (dagql.Input, error) {
@@ -629,12 +655,10 @@ func (fn *ModuleFunction) UserDefault(ctx context.Context, argName string) (*Use
 
 	// PATH A: Workspace config (constructor only, no EnvFile)
 	if fn.mod.Self().WorkspaceConfig != nil && isConstructor {
-		val, ok := lookupConfigCaseInsensitive(fn.mod.Self().WorkspaceConfig, arg.Self().OriginalName, arg.Self().Name)
+		key, val, ok := lookupConfigCaseInsensitive(fn.mod.Self().WorkspaceConfig, arg.Self().OriginalName, arg.Self().Name)
 		// env:// settings are the caller's, so DynamicInputsForCall sets them.
 		if _, isEnv := envSettingName(arg.Self(), val); ok && !isEnv {
-			ud := fn.newUserDefault(arg.Self(), configValueToString(val))
-			ud.settingPath = []string{"modules", fn.mod.Self().Name(), "settings", arg.Self().Name}
-			return ud, true, nil
+			return fn.settingDefault(arg.Self(), key, val), true, nil
 		}
 		// Not in workspace config — only fall through to .env if enabled
 		if !fn.mod.Self().DefaultsFromDotEnv {
@@ -895,7 +919,7 @@ func (fn *ModuleFunction) envSetting(arg *FunctionArg) (string, bool) {
 	if fn.metadata.Name != "" || fn.mod.Self().WorkspaceConfig == nil {
 		return "", false
 	}
-	val, _ := lookupConfigCaseInsensitive(fn.mod.Self().WorkspaceConfig, arg.OriginalName, arg.Name)
+	_, val, _ := lookupConfigCaseInsensitive(fn.mod.Self().WorkspaceConfig, arg.OriginalName, arg.Name)
 	return envSettingName(arg, val)
 }
 
@@ -1901,15 +1925,15 @@ func jsonListElements(userInput string) ([]any, bool) {
 
 // lookupConfigCaseInsensitive performs a case-insensitive lookup in a workspace
 // config map, trying each of the provided names in order.
-func lookupConfigCaseInsensitive(m map[string]any, names ...string) (any, bool) {
+func lookupConfigCaseInsensitive(m map[string]any, names ...string) (string, any, bool) {
 	for _, name := range names {
 		for k, v := range m {
 			if strings.EqualFold(k, name) {
-				return v, true
+				return k, v, true
 			}
 		}
 	}
-	return nil, false
+	return "", nil, false
 }
 
 // envSettingName returns NAME when val, the setting of arg, is env://NAME and

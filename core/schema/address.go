@@ -22,6 +22,14 @@ import (
 	"github.com/dagger/dagger/util/gitutil"
 )
 
+func init() {
+	core.SetWorkspaceSettingSource(func(ctx context.Context, ws *core.Workspace) ([]byte, string) {
+		data, _ := readConfigBytes(ctx, ws)
+		env, _ := selectedWorkspaceEnv(ctx, ws)
+		return data, env
+	})
+}
+
 // resolveModuleRef resolves a DAG address in the address's workspace. A value
 // without the dag:// scheme keeps its external meaning: it is never looked up
 // in the workspace. See hack/designs/collections-issue.md, section 4, "Scheme".
@@ -80,12 +88,7 @@ func resolveModuleRef(ctx context.Context, address *core.Address, typeName strin
 		return true, fmt.Errorf("resolve %q: %w", addr, err)
 	}
 	if old != nil {
-		old.Warn(ctx, ws.Self().Address, func(path []string) string {
-			data, _ := readConfigBytes(ctx, ws.Self())
-			return old.Location(ws.Self().ConfigFile, data, path)
-		}, func() string {
-			return old.Message(normalized, schema.AllPaths, schema.CompleteSchema, typeName)
-		})
+		old.Resolved(ctx, ws, ws.Self().Address, typeName, old.Message(normalized, schema.AllPaths, schema.CompleteSchema, typeName))
 	}
 	return true, nil
 }

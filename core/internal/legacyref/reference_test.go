@@ -40,3 +40,21 @@ func TestPinnedSecretStaysPrivate(t *testing.T) {
 		}
 	}
 }
+
+func TestSettingLocation(t *testing.T) {
+	const config = `[modules.consumer.settings]
+go_base = "dag://provider/base"
+files = ["dag://provider/first", "dag://provider/second"]
+[env.dev.modules.consumer.settings]
+go_base = "dag://provider/base"
+`
+	path := []string{"modules", "consumer", "settings", "go_base"}
+	base := NewSource("dagger.toml", []byte(config), "")
+	dev := NewSource("dagger.toml", []byte(config), "dev")
+	require.Equal(t, "dagger.toml:2", base.location(path, "dag://provider/base"))
+	require.Equal(t, "dagger.toml:5", dev.location(path, "dag://provider/base"))
+	require.Equal(t, "env.dev.modules.consumer.settings.go_base", dev.location(path, "dag://other/base"))
+	path[3] = "files"
+	require.Equal(t, "dagger.toml:3", dev.location(path, `["dag://provider/first","dag://provider/second"]`))
+	require.Equal(t, "modules.consumer.settings.files", dev.location(path, `["dag://provider/second"]`))
+}

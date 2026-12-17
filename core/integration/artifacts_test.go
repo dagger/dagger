@@ -157,13 +157,61 @@ source = "./not-installed"
 		logs, err := run.Stderr(ctx)
 		require.NoError(t, err)
 		require.Equal(t, 2, strings.Count(logs, "deprecated DAG link"), logs)
-		require.Regexp(t, `(dagger.toml:7|modules.consumer.settings.input): deprecated DAG link`, logs)
-		require.Regexp(t, `(dagger.toml:8|modules.consumer.settings.copy): deprecated DAG link`, logs)
+		require.Contains(t, logs, "dagger.toml:7: deprecated DAG link")
+		require.Contains(t, logs, "dagger.toml:8: deprecated DAG link")
+		if !broken {
+			require.Equal(t, 2, strings.Count(logs, `Use "dag://#Provider.marker"`), logs)
+		}
 		if broken {
 			require.NotContains(t, logs, "unrelated")
 			require.Contains(t, logs, "dagger list -a -f link")
 			require.NotContains(t, logs, "Use \"dag://#Provider.marker\"")
 		}
+	}
+}
+
+func (ArtifactsSuite) TestSettingWarningSources(ctx context.Context, t *testctx.T) {
+	c := connect(ctx, t)
+	src := artifactSource(c).
+		WithNewFile("provider/main.dang", `type Provider {
+  pub first: File! { directory.withNewFile("a", "a").file("a") }
+  pub second: File! { directory.withNewFile("b", "b").file("b") }
+}`).
+		WithNewFile("consumer/main.dang", `type Consumer {
+  pub input: File!
+  pub copy: File!
+  pub files: [File!]!
+  pub both: String! { input.contents + copy.contents }
+}`).
+		WithNewFile("dagger.toml", `[modules.provider]
+source = "./provider"
+main = true
+[modules.consumer]
+source = "./consumer"
+settings.INPUT = "dag://provider/first"
+settings.copy = "dag://#Provider.second"
+settings.files = ["dag://provider/first", "dag://provider/second", "dag://provider/first"]
+[env.dev.modules.consumer.settings]
+copy = "dag://provider/first"
+`)
+	base := nativeWorkspaceBase(t, c).WithDirectory(".", src)
+	for _, cmd := range [][]string{{"call", "consumer", "both"}, {"workspace", "doctor"}} {
+		t.Run(cmd[0], func(ctx context.Context, t *testctx.T) {
+			run := base.With(daggerExec(append([]string{"--env=dev"}, cmd...)...))
+			out, err := run.Stdout(ctx)
+			require.NoError(t, err)
+			logs, err := run.Stderr(ctx)
+			require.NoError(t, err)
+			if cmd[0] == "call" {
+				require.Equal(t, "aa", strings.TrimSpace(out), logs)
+			}
+			require.Equal(t, 3, strings.Count(logs, "deprecated DAG link"), logs)
+			for _, line := range []int{6, 8, 10} {
+				require.Contains(t, logs, fmt.Sprintf("dagger.toml:%d: deprecated DAG link", line))
+			}
+			require.Equal(t, 3, strings.Count(logs, "dag://#Provider.first"), logs)
+			require.Equal(t, 1, strings.Count(logs, "dag://#Provider.second"), logs)
+		})
 	}
 }
 

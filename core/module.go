@@ -521,7 +521,7 @@ func (mod *Module) ApplyWorkspaceDefaultsToTypeDefs(ctx context.Context, dag *da
 		updatedConstructor := obj.Constructor.Value
 		for _, arg := range obj.Constructor.Value.Self().Args {
 			argSelf := arg.Self()
-			val, ok := lookupConfigCaseInsensitive(mod.WorkspaceConfig, argSelf.OriginalName, argSelf.Name)
+			_, val, ok := lookupConfigCaseInsensitive(mod.WorkspaceConfig, argSelf.OriginalName, argSelf.Name)
 			if !ok {
 				continue
 			}

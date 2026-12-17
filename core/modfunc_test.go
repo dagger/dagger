@@ -376,3 +376,11 @@ func TestEnvSettingName(t *testing.T) {
 		require.Equal(t, tc.want != "", ok, "%s = %v", tc.arg.Name, tc.val)
 	}
 }
+
+func TestLookupConfigPreservesSettingKey(t *testing.T) {
+	settings := map[string]any{"GO_BASE": "original", "goBase": "graphql"}
+	key, value, found := lookupConfigCaseInsensitive(settings, "go_base", "goBase")
+	require.True(t, found)
+	require.Equal(t, "GO_BASE", key)
+	require.Equal(t, "original", value)
+}
