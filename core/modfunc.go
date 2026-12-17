@@ -400,11 +400,33 @@ func (udp *UserDefaultPrimitive) CallInput() (*FunctionCallArgValue, error) {
 }
 
 func (udp *UserDefaultPrimitive) Value() (any, error) {
-	userInput, err := udp.Function.mod.Self().enumUserInput(udp.Arg.TypeDef.Self(), udp.UserInput)
+	value, err := udp.Function.mod.Self().userInputPrimitive(udp.Arg.TypeDef.Self(), udp.UserInput)
 	if err != nil {
-		return nil, udp.errorf(err, "invalid enum member")
+		return nil, udp.errorf(nil, "%v", err)
 	}
-	switch udp.Arg.TypeDef.Self().Kind {
+	return value, nil
+}
+
+// UserInputValue parses userInput, a user default for an argument of
+// typeDef, as the argument gets it: an object stays an address, and an
+// object list becomes a list of addresses.
+func (mod *Module) UserInputValue(typeDef *TypeDef, userInput string) (any, error) {
+	switch {
+	case typeDef.Kind == TypeDefKindObject:
+		return userInput, nil
+	case isObjectListTypeDef(typeDef):
+		return userInputElements(userInput), nil
+	}
+	return mod.userInputPrimitive(typeDef, userInput)
+}
+
+func (mod *Module) userInputPrimitive(typeDef *TypeDef, userInput string) (any, error) {
+	rawInput := userInput
+	userInput, err := mod.enumUserInput(typeDef, userInput)
+	if err != nil {
+		return nil, fmt.Errorf("invalid enum member: %w", err)
+	}
+	switch typeDef.Kind {
 	case TypeDefKindString, TypeDefKindEnum:
 		return userInput, nil
 	case TypeDefKindList:
@@ -413,19 +435,36 @@ func (udp *UserDefaultPrimitive) Value() (any, error) {
 		}
 		return strings.Split(userInput, ","), nil
 	case TypeDefKindInteger:
-		v, err := strconv.Atoi(udp.UserInput)
+		v, err := strconv.Atoi(rawInput)
 		if err != nil {
-			return nil, udp.errorf(err, "parse as integer")
+			return nil, fmt.Errorf("parse as integer: %w", err)
 		}
 		return v, nil
 	case TypeDefKindObject:
 		return nil, fmt.Errorf("can't get primitive value from object default value")
 	}
 	// Default: interpret user input as raw JSON
-	if v := []byte(udp.UserInput); json.Valid(v) {
+	if v := []byte(rawInput); json.Valid(v) {
 		return JSON(v), nil
 	}
-	return nil, udp.errorf(nil, "not valid JSON: '%s'", udp.UserInput)
+	return nil, fmt.Errorf("not valid JSON: '%s'", rawInput)
+}
+
+// userInputElements splits userInput, a user default for a list of objects,
+// into the addresses of its elements.
+func userInputElements(userInput string) []string {
+	var elements []string
+	if list, ok := jsonListElements(userInput); ok {
+		for _, item := range list {
+			elements = append(elements, fmt.Sprint(item))
+		}
+	} else {
+		elements = strings.Split(userInput, ",")
+	}
+	for i, elem := range elements {
+		elements[i] = strings.TrimSpace(elem)
+	}
+	return elements
 }
 
 func (udp *UserDefaultPrimitive) errorf(err error, msg string, args ...any) error {
@@ -593,17 +632,10 @@ func (ud *UserDefault) Value(ctx context.Context) (any, error) {
 	if ud.IsList() {
 		// "Secret" -> "secret", "GitRef" -> "gitRef", etc (from the element type)
 		typename := ud.Arg.TypeDef.Self().AsList.Value.Self().ElementTypeDef.Self().ToType().Name()
-		var elements []string
-		if list, ok := jsonListElements(ud.UserInput); ok {
-			for _, item := range list {
-				elements = append(elements, fmt.Sprint(item))
-			}
-		} else {
-			elements = strings.Split(ud.UserInput, ",")
-		}
+		elements := userInputElements(ud.UserInput)
 		ids := make([]any, 0, len(elements))
 		for _, elem := range elements {
-			id, err := resolveOne(strings.TrimSpace(elem), typename)
+			id, err := resolveOne(elem, typename)
 			if err != nil {
 				return nil, err
 			}

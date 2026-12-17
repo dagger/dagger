@@ -442,11 +442,68 @@ func (mod *Module) ObjectUserDefaults(ctx context.Context, objName string) (*Env
 	if err != nil {
 		return nil, err
 	}
+	return mod.objectUserDefaults(ctx, modDefaults, objName)
+}
+
+func (mod *Module) objectUserDefaults(ctx context.Context, modDefaults *EnvFile, objName string) (*EnvFile, error) {
 	isMainObject := objName == "" || strings.EqualFold(objName, strings.ReplaceAll(mod.OriginalName, "-", ""))
 	if isMainObject {
 		return modDefaults, nil
 	}
 	return modDefaults.Namespace(ctx, objName)
+}
+
+// UserDefaultTarget is an argument that a user default sets. Function is nil
+// for an argument of the module's constructor.
+type UserDefaultTarget struct {
+	Object   *ObjectTypeDef
+	Function *Function
+	Arg      *FunctionArg
+}
+
+// UserDefaultTargets lists the arguments that the variables of modDefaults
+// set as the module's user defaults, found as ModuleFunction.UserDefault
+// finds them.
+func (mod *Module) UserDefaultTargets(ctx context.Context, modDefaults *EnvFile) ([]UserDefaultTarget, error) {
+	var targets []UserDefaultTarget
+	add := func(defaults *EnvFile, obj *ObjectTypeDef, fn *Function, args []dagql.ObjectResult[*FunctionArg]) error {
+		for _, arg := range args {
+			_, ok, err := defaults.LookupCaseInsensitive(ctx, arg.Self().Name)
+			if err != nil {
+				return err
+			}
+			if ok {
+				targets = append(targets, UserDefaultTarget{Object: obj, Function: fn, Arg: arg.Self()})
+			}
+		}
+		return nil
+	}
+	mainObj, _ := mod.MainObject()
+	for _, objDef := range mod.ObjectDefs {
+		if !objDef.Self().AsObject.Valid {
+			continue
+		}
+		obj := objDef.Self().AsObject.Value.Self()
+		objDefaults, err := mod.objectUserDefaults(ctx, modDefaults, obj.OriginalName)
+		if err != nil {
+			return nil, err
+		}
+		if obj == mainObj && obj.Constructor.Valid {
+			if err := add(objDefaults, obj, nil, obj.Constructor.Value.Self().Args); err != nil {
+				return nil, err
+			}
+		}
+		for _, fn := range obj.Functions {
+			fnDefaults, err := objDefaults.Namespace(ctx, fn.Self().OriginalName)
+			if err != nil {
+				return nil, err
+			}
+			if err := add(fnDefaults, obj, fn.Self(), fn.Self().Args); err != nil {
+				return nil, err
+			}
+		}
+	}
+	return targets, nil
 }
 
 func isObjectListTypeDef(typeDef *TypeDef) bool {

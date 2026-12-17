@@ -102,7 +102,8 @@ func TestSchemaOverlayConfigValue(t *testing.T) {
 }
 
 // greeterTestModule is the greeter module. Greeter, its main object, takes a
-// greeting and has hello(name, config).
+// greeting and has hello(name, config); Loud, whose original name is not
+// prefixed with the module's, has shout(name).
 func greeterTestModule(t *testing.T) *Module {
 	t.Helper()
 	dag := newCoreDagqlServerForTest(t, &Query{})
@@ -131,6 +132,11 @@ func greeterTestModule(t *testing.T) *Module {
 				OriginalName: "Greeter",
 				Constructor:  dagql.NonNull(fn("", arg("greeting", str))),
 				Functions:    dagql.ObjectResultArray[*Function]{fn("hello", arg("name", str), arg("config", jsonDef))},
+			}),
+			object(&ObjectTypeDef{
+				Name:         "GreeterLoud",
+				OriginalName: "Loud",
+				Functions:    dagql.ObjectResultArray[*Function]{fn("shout", arg("name", str))},
 			}),
 		},
 	}
