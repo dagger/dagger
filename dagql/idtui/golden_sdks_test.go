@@ -276,9 +276,7 @@ var sdkCheckCases = []sdkCheckCase{
 	{
 		function: "check-returned-error",
 		langs:    []string{"dang"},
-		db: func(t *testctx.T, db *dagui.DB, _ string) {
-			assertCheckIsOwnOrigin(t, db, "check-returned-error")
-		},
+		db:       assertCheckIsOwnOrigin,
 	},
 	// Runs a withExec that fails, the error unhandled: the exec stays the
 	// origin, with its logs.

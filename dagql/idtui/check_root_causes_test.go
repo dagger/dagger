@@ -123,7 +123,7 @@ func TestCheckRootCausesSkipPassthrough(t *testing.T) {
 			span(5, 4, "withExec go build", failed, false),
 		})
 		root := db.Spans.Map[prettyTestSpanID(1)]
-		require.Equal(t, []string{"dag://?check=failing", "withExec go build"}, names(CheckRootCauses(root)))
+		require.Equal(t, []string{"dag://#View.failing", "withExec go build"}, names(CheckRootCauses(root)))
 	})
 
 	t.Run("deeper origin", func(t *testing.T) {
