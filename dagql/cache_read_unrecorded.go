@@ -90,6 +90,11 @@ const (
 	// ReadUnrecordedBoundToSession: the function's result is bound to its
 	// session.
 	ReadUnrecordedBoundToSession = "bound_to_session"
+	// ReadUnrecordedReuseDeclined: the call declined reuse of its result
+	// (DeclineReuse), or the function made a call that did. No call is answered
+	// with such a result: not by the call's own recipe, and not by a record of
+	// what the function read, whose value can come from it.
+	ReadUnrecordedReuseDeclined = "reuse_declined"
 	// ReadUnrecordedPlanUnmakeable: what the function read cannot be made a
 	// plan.
 	ReadUnrecordedPlanUnmakeable = "plan_unmakeable"
