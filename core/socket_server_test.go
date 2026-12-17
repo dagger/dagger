@@ -4,11 +4,13 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/dagger/dagger/dagql"
 	"github.com/dagger/dagger/engine"
 	"github.com/dagger/dagger/engine/session/sockets"
+	"github.com/opencontainers/go-digest"
 	"github.com/stretchr/testify/require"
 )
 
@@ -18,7 +20,9 @@ func TestSocketServerLifecycle(t *testing.T) {
 	server := &RunningService{Host: "web.serve"}
 	var binding *sockets.Binding
 	stopped := make(chan struct{})
-	err := runSocketServer(ctx, nil, server, "web", func(ctx context.Context, b *sockets.Binding) error {
+	caller, cancelCaller := context.WithCancel(ctx)
+	defer cancelCaller()
+	err := runSocketServer(ctx, caller.Done(), server, "web", func(ctx context.Context, b *sockets.Binding) error {
 		binding = b
 		defer close(stopped)
 		release, err := binding.Register("web", nil, "listener", "server")
@@ -35,6 +39,8 @@ func TestSocketServerLifecycle(t *testing.T) {
 	default:
 		t.Fatal("server started before registration")
 	}
+	// After registration the caller no longer owns the server.
+	cancelCaller()
 	require.NoError(t, server.Stop(ctx, false))
 	require.NoError(t, server.Wait(ctx))
 	require.NoError(t, ctx.Err())
@@ -75,6 +81,84 @@ func TestSocketServerCancelNestedStartup(t *testing.T) {
 	})
 	require.ErrorIs(t, err, context.Canceled)
 	require.NoError(t, lifetime.Err())
+}
+
+type bindingStartupServer struct {
+	*mockServer
+	services *Services
+}
+
+func (s *bindingStartupServer) Services(context.Context) (*Services, error) {
+	return s.services, nil
+}
+
+// Simulate Serve blocking before it registers a listener.
+type stalledSocketServer struct{}
+
+func (stalledSocketServer) Start(ctx context.Context, running *RunningService, _ digest.Digest, opts ServiceStartOpts) error {
+	return runSocketServer(ctx, opts.startupDone, running, "db", func(ctx context.Context, _ *sockets.Binding) error {
+		<-ctx.Done()
+		return ctx.Err()
+	})
+}
+
+func TestServiceCancelDuringBindingStartup(t *testing.T) {
+	for _, name := range []string{"container", "tunnel"} {
+		t.Run(name, func(t *testing.T) {
+			services := NewServices()
+			server := &bindingStartupServer{mockServer: &mockServer{}, services: services}
+			ctx, cache, srv, session := newContainerPartsTestCtxWithQueryServer(t, server)
+			ctx = ContextWithQuery(dagql.ContextWithServer(ctx, srv), &Query{Server: server})
+			srv.InstallObject(dagql.NewClass(srv, dagql.ClassOpts[*Service]{}))
+			dep := attachContainerPartsTestObject(t, ctx, cache, srv, session, "dependency", &Service{})
+			key, err := dep.ContentPreferredDigest(ctx)
+			require.NoError(t, err)
+			ctr := NewContainer(Platform{OS: "linux", Architecture: "amd64"})
+			ctr.Services = ServiceBindings{{Service: dep, Hostname: "db"}}
+			parent := &Service{Container: attachContainerPartsTestResult(t, ctx, cache, srv, session, "parent", ctr)}
+			if name == "tunnel" {
+				parent = &Service{TunnelUpstream: attachContainerPartsTestObject(t, ctx, cache, srv, session, "upstream", parent)}
+			}
+
+			synctest.Test(t, func(t *testing.T) {
+				// Let StartBindings finish its delayed detach on the test clock.
+				defer func() {
+					synctest.Wait()
+					time.Sleep(DetachGracePeriod)
+				}()
+
+				// A second caller must be able to stop waiting without
+				// canceling the first caller's start.
+				owner, stop := context.WithCancel(ctx)
+				defer stop()
+				started := make(chan error, 1)
+				go func() {
+					_, err := services.Start(owner, key, stalledSocketServer{}, false)
+					started <- err
+				}()
+				synctest.Wait()
+				require.Empty(t, started)
+
+				caller, cancel := context.WithCancel(ctx)
+				waiter := make(chan error, 1)
+				go func() {
+					_, err := services.Start(caller, digest.FromString("parent"), parent, false)
+					waiter <- err
+				}()
+				synctest.Wait()
+				require.Empty(t, waiter)
+				cancel()
+				synctest.Wait()
+				require.Len(t, waiter, 1, "canceled container is still waiting for the dependency")
+				err := <-waiter
+				require.ErrorIs(t, err, context.Canceled)
+				require.ErrorContains(t, err, "start dependent services")
+				require.Empty(t, started)
+				stop()
+				require.ErrorIs(t, <-started, context.Canceled)
+			})
+		})
+	}
 }
 
 func TestSocketServerExit(t *testing.T) {

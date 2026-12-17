@@ -176,23 +176,6 @@ type endpointBackends struct {
 	byName   map[string]*RunningService
 }
 
-// A composite or tunnel already has a detached service context. Restore
-// caller cancellation while acquiring its backends, including when waiting
-// for another caller to finish starting a module server.
-func (opts ServiceStartOpts) backendStartupContext(ctx context.Context) (context.Context, context.CancelFunc) {
-	ctx, cancel := context.WithCancel(ctx)
-	if opts.startupDone != nil {
-		go func() {
-			select {
-			case <-opts.startupDone:
-				cancel()
-			case <-ctx.Done():
-			}
-		}()
-	}
-	return ctx, cancel
-}
-
 // startEndpointBackends starts each container and module server once. On failure, release
 // every reference acquired before the failed start.
 func (ss *Services) startEndpointBackends(ctx context.Context, eps []NamedEndpoint, opts ServiceStartOpts) (_ *endpointBackends, rerr error) {
