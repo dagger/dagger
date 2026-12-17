@@ -9,7 +9,8 @@ import (
 )
 
 // requireDescribedAsEncoded checks that obj describes its parts from its live
-// value as DescribeParts describes its encoding: the same complete parts and
+// value as DescribeParts describes its encoding: the same complete parts, each
+// with its whole descriptor, which gives the part's size, and the same
 // snapshot links, or a failure where encoding it or describing its encoding
 // fails. It returns whether obj described itself; when it defers, its
 // encoding is described instead, so there is nothing to compare.
@@ -34,10 +35,10 @@ func requireDescribedAsEncoded(t testing.TB, ctx context.Context, enc *dagql.Per
 		return false
 	}
 	require.NoError(t, liveErr)
-	var complete []dagql.PersistedPartAddress
+	var complete []dagql.PartDescriptor
 	for _, probe := range probes {
 		if probe.LocalComplete {
-			complete = append(complete, probe.Descriptor.Address)
+			complete = append(complete, probe.Descriptor)
 		}
 	}
 	require.Equal(t, complete, live.Complete)

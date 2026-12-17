@@ -9,5 +9,9 @@ func (v *completeBenchValue) DescribePersistedParts(_ context.Context, enc *Pers
 	if v.cant {
 		return PersistedPartsDescription{}, false, nil
 	}
-	return PersistedPartsDescription{Complete: []PersistedPartAddress{{OutputPath: enc.path, Part: "snapshot"}}}, true, nil
+	return PersistedPartsDescription{Complete: []PartDescriptor{{
+		Address:    PersistedPartAddress{OutputPath: enc.path, Part: "snapshot"},
+		Value:      &SnapshotValue{Kind: "directory"},
+		SnapshotID: v.snapshot,
+	}}}, true, nil
 }

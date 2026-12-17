@@ -54,10 +54,10 @@ type PersistedPartsDescriber interface {
 }
 
 // PersistedPartsDescription is what an object's encoding says of its parts:
-// the addresses of the parts its family's PersistedPartDescriber reports
+// the descriptors of the parts its family's PersistedPartDescriber reports
 // locally complete, and the snapshot links the encoding carries.
 type PersistedPartsDescription struct {
-	Complete      []PersistedPartAddress
+	Complete      []PartDescriptor
 	SnapshotLinks []PersistedSnapshotRefLink
 }
 type PartSourceLease struct {
