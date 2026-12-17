@@ -384,24 +384,31 @@ func (cm *snapshotManager) readListingContents(ctx context.Context, desc ocispec
 	return listingContents(ctx, cm.ContentStore, desc)
 }
 
+// acquireApplySlot takes the decode slot for a layer's apply, and returns what
+// gives it back, which can be called more than once. A chain's layer decodes
+// under one of the decode slots, for the whole of its apply: its decoder is
+// open from the start, and each content blob of a listing it applies takes
+// one more in turn, which the same slot covers. The blob and its contents are
+// in the content store already, so the apply waits for nothing but the disk
+// and the processor. A layer outside a chain import takes none, and has
+// nothing to give back.
+func (cm *snapshotManager) acquireApplySlot(ctx context.Context, chainMode bool, clock importClock) (func(), error) {
+	if !chainMode {
+		return func() {}, nil
+	}
+	return cm.acquireDecodeSlot(ctx, clock)
+}
+
 // applyLayer applies desc's blob to mut. apart says mut was prepared with no
 // parent for a rebase on commit (cm.applyLayersApart): its directory is then
 // written in place, with the layer's whiteouts as overlay whiteouts, as it is
 // for a snapshot with parents.
 func (cm *snapshotManager) applyLayer(ctx context.Context, mut MutableRef, desc ocispecs.Descriptor, chainMode bool, clock importClock, apart bool) error {
-	// A chain's layer decodes under one of the decode slots, for the whole of
-	// its apply: its decoder is open from the start, and each content blob
-	// of a listing it applies takes one more in turn, which the same slot
-	// covers. The blob and its contents are in the content store already, so
-	// the apply waits for nothing but the disk and the processor.
-	release := func() {}
-	if chainMode {
-		var err error
-		if release, err = cm.acquireDecodeSlot(ctx, clock); err != nil {
-			return err
-		}
-		defer release()
+	release, err := cm.acquireApplySlot(ctx, chainMode, clock)
+	if err != nil {
+		return err
 	}
+	defer release()
 	mountable, err := mut.Mount(ctx, false)
 	if err != nil {
 		return err
