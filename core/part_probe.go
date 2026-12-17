@@ -24,7 +24,7 @@ func (family foreignFamilyCodec) describeLivePayload(enc *dagql.PersistEncodeCon
 	desc := dagql.PersistedPartsDescription{SnapshotLinks: links}
 	for _, probe := range probes {
 		if probe.LocalComplete {
-			desc.Complete = append(desc.Complete, probe.Descriptor.Address)
+			desc.Complete = append(desc.Complete, probe.Descriptor)
 		}
 	}
 	return desc, true, nil

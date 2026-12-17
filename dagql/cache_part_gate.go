@@ -8,7 +8,6 @@ import (
 	"log/slog"
 	"slices"
 	"strconv"
-	"strings"
 	"sync"
 	"sync/atomic"
 
@@ -208,53 +207,26 @@ func (c *Cache) completePartsHeld(ctx context.Context, row *sharedResult, reader
 		if unprepared {
 			return carried, nil, nil
 		}
-		keys, version, err := c.describeRowPartsHeld(ctx, row, hold)
-		if err != nil {
-			return completePartsFellBack(ctx, row, err), nil, err
-		}
-		row.completeParts.Store(&rowCompleteParts{stamp: newCompletePartsStamp(version), keys: keys})
-		return keys, nil, nil
 	}
-	// A size is read from its part's descriptor, which only the row's record
-	// carries: capture it, held as captureRowRecord holds it.
-	var record PersistedRecord
-	version, err := hold(func(imported bool, offers []PersistedPartOffer, version *capturedRowRevision) error {
-		var err error
-		record, err = c.captureHeldPersistedRecord(ctx, row, imported, offers, version)
-		return err
-	})
-	if version == nil || err != nil {
-		if err == nil {
-			err = errors.New("no capture of the record")
-		}
-		return completePartsFellBack(ctx, row, err), nil, err
+	// A size is read from its part's descriptor, which the description of the
+	// row's record carries: the parts are listed as describeRowPartsHeld
+	// describes them, without capturing the record unless the row has only
+	// its stored envelope.
+	described, version, err := c.describeRowPartsHeld(ctx, row, hold)
+	if err == nil && version == nil {
+		err = errors.New("no capture of the record")
 	}
-	probes, err := describePartRecord(record)
 	if err != nil {
 		return completePartsFellBack(ctx, row, err), nil, err
 	}
-	type completePart struct {
-		key  string
-		desc PartDescriptor
-	}
-	var parts []completePart
-	for _, probe := range probes {
-		if !probe.LocalComplete {
-			continue
-		}
-		if key, err := partAddressKey(probe.Descriptor.Address); err == nil {
-			parts = append(parts, completePart{key: key, desc: probe.Descriptor})
-		}
-	}
-	slices.SortStableFunc(parts, func(a, b completePart) int { return strings.Compare(a.key, b.key) })
-	parts = slices.CompactFunc(parts, func(a, b completePart) bool { return a.key == b.key })
-	keys := make([]string, len(parts))
-	for i, part := range parts {
-		keys[i] = part.key
+	keys, parts := keyedCompleteParts(described)
+	if reader == nil {
+		row.completeParts.Store(&rowCompleteParts{stamp: newCompletePartsStamp(version), keys: keys})
+		return keys, nil, nil
 	}
 	sizes := make([]int64, len(parts))
 	for i, part := range parts {
-		if sizes[i], err = partRawSize(ctx, reader, part.desc); err != nil {
+		if sizes[i], err = partRawSize(ctx, reader, part); err != nil {
 			sizes = nil
 			break
 		}

@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"slices"
+	"strings"
 )
 
 // partRecordAt rebases only the codec view; the row and its ownership stay put.
@@ -104,11 +105,12 @@ func describeMemoPartRecord(record PersistedRecord, memos payloadMemos) ([]PartP
 }
 
 // partDescription collects the complete parts of a row described rather than
-// encoded: those describePartRecord reports for the record it would encode
-// to. Each object is described as that record's payload walk describes it,
-// except that an object that describes its own parts isn't encoded.
+// encoded: the descriptors of those describePartRecord reports for the record
+// it would encode to. Each object is described as that record's payload walk
+// describes it, except that an object isn't encoded when it describes its own
+// parts, or when its family describes none.
 type partDescription struct {
-	complete []PersistedPartAddress
+	complete []PartDescriptor
 }
 
 func (d *partDescription) describe(ctx context.Context, enc *PersistEncodeContext, family PersistedObjectFamily, object PersistedObject) error {
@@ -122,23 +124,34 @@ func (d *partDescription) describe(ctx context.Context, enc *PersistEncodeContex
 		}
 	}
 	if !described {
+		describer, ok := family.Transfer.(PersistedPartDescriber)
+		if !ok {
+			// A family that describes no parts has none, whatever its
+			// objects encode to, so the encoding isn't read: it would only
+			// be checked for links no part depends on, and an object whose
+			// encoding fails has no parts either way.
+			return nil
+		}
 		encoding, err := object.EncodePersistedObject(ctx, enc)
 		if err != nil {
 			return err
 		}
 		desc.SnapshotLinks = encoding.SnapshotLinks
-		if describer, ok := family.Transfer.(PersistedPartDescriber); ok {
-			v := enc.PayloadVisit(cloneSnapshotRefLinks(encoding.SnapshotLinks))
-			v.Payload = encoding.JSON
-			probes, err := describer.DescribeParts(v)
-			if err != nil {
-				return err
-			}
-			desc.Complete = completePartAddresses(probes)
+		v := enc.PayloadVisit(cloneSnapshotRefLinks(encoding.SnapshotLinks))
+		v.Payload = encoding.JSON
+		probes, err := describer.DescribeParts(v)
+		if err != nil {
+			return err
 		}
+		desc.Complete = completePartDescriptors(probes)
 	}
 	if err := checkObjectSnapshotLinks(desc.SnapshotLinks); err != nil {
 		return err
+	}
+	// The record's description names each part's family, as
+	// describeMemoPartRecord does.
+	for i := range desc.Complete {
+		desc.Complete[i].Family = family.Name
 	}
 	d.complete = append(d.complete, desc.Complete...)
 	return nil
@@ -166,16 +179,43 @@ func checkObjectSnapshotLinks(links []PersistedSnapshotRefLink) error {
 	return nil
 }
 
-// completePartAddresses returns the addresses of probes' locally complete
+// completePartDescriptors returns the descriptors of probes' locally complete
 // parts.
-func completePartAddresses(probes []PartProbe) []PersistedPartAddress {
-	var complete []PersistedPartAddress
+func completePartDescriptors(probes []PartProbe) []PartDescriptor {
+	var complete []PartDescriptor
 	for _, probe := range probes {
 		if probe.LocalComplete {
-			complete = append(complete, probe.Descriptor.Address)
+			complete = append(complete, probe.Descriptor)
 		}
 	}
 	return complete
+}
+
+// keyedCompleteParts returns the keys of parts' addresses, sorted and without
+// duplicates, and each key's descriptor, the first of those with the key. A
+// part whose address has no key is left out, and a list of none is nil.
+func keyedCompleteParts(parts []PartDescriptor) ([]string, []PartDescriptor) {
+	type keyed struct {
+		key  string
+		desc PartDescriptor
+	}
+	var ordered []keyed
+	for _, part := range parts {
+		if key, err := partAddressKey(part.Address); err == nil {
+			ordered = append(ordered, keyed{key: key, desc: part})
+		}
+	}
+	if len(ordered) == 0 {
+		return nil, nil
+	}
+	slices.SortStableFunc(ordered, func(a, b keyed) int { return strings.Compare(a.key, b.key) })
+	ordered = slices.CompactFunc(ordered, func(a, b keyed) bool { return a.key == b.key })
+	keys := make([]string, len(ordered))
+	descs := make([]PartDescriptor, len(ordered))
+	for i, part := range ordered {
+		keys[i], descs[i] = part.key, part.desc
+	}
+	return keys, descs
 }
 
 // partAddressKeys returns the keys of addresses, sorted and without
