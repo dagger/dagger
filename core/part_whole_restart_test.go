@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -12,10 +13,13 @@ import (
 	bkcache "github.com/dagger/dagger/engine/snapshots"
 	"github.com/dagger/dagger/engine/snapshots/config"
 	"github.com/dagger/dagger/engine/snapshots/testutil"
+	"github.com/dagger/dagger/engine/telemetryattrs"
 	"github.com/opencontainers/go-digest"
 	"github.com/opencontainers/image-spec/specs-go"
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
 	"github.com/stretchr/testify/require"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 )
 
 // An evaluated whole operation, such as an image import, that came from
@@ -69,8 +73,13 @@ func TestPartRecordWithoutAddressesRunAgainIsLoggedOnce(t *testing.T) {
 		result := loaded.(dagql.ObjectResult[*Container])
 		require.NoError(t, b.cache.Evaluate(bctx, result))
 		first := logs.ranAgain(t)
+		require.NotEmpty(t, first)
+		require.EqualValues(t, len(first), b.cache.RecordRerunsNoOffers(), "each entry logged is counted")
 		require.NoError(t, b.cache.Evaluate(bctx, result))
 		require.Equal(t, first, logs.ranAgain(t), "evaluated again, nothing more is logged")
+		require.EqualValues(t, len(first), b.cache.RecordRerunsNoOffers(), "evaluated again, nothing more is counted")
+		require.Zero(t, a.RecordRerunsNoOffers(), "the engine that made the entries ran no record for want of an offer")
+		require.Empty(t, b.cache.PartsWithoutSource(), "no part is read, so none is counted as one")
 		byEntry := map[uint64]ranAgainLine{}
 		for _, line := range first {
 			_, dup := byEntry[line.Entry]
@@ -84,6 +93,49 @@ func TestPartRecordWithoutAddressesRunAgainIsLoggedOnce(t *testing.T) {
 		require.Equal(t, recipe.String(), root.Recipe)
 		require.Equal(t, "import", root.Field)
 		require.Empty(t, logs.computed(t), "no part is searched for")
+		return nil
+	}))
+}
+
+// The run of a record that the engine logs and counts as run again for want
+// of a download address is marked on its lazy-evaluation span, and the span
+// of no other run is: the spans marked are exactly the entries logged, each
+// on one span, however often the record is evaluated.
+func TestPartRecordRunAgainIsMarkedOnItsLazySpan(t *testing.T) {
+	t.Parallel()
+	actx, _, a, asrv, _ := executionFixture(t)
+	b := newExecutionFixture(t)
+	original, _ := importTestContainer(t, actx, a, asrv, "/marked")
+	require.NoError(t, a.Evaluate(actx, original))
+	var logs partSourceLogs
+	recorder := tracetest.NewSpanRecorder()
+	tp := sdktrace.NewTracerProvider(sdktrace.WithSampler(sdktrace.AlwaysSample()), sdktrace.WithSpanProcessor(recorder))
+	bctx, root := tp.Tracer("rerun-no-offers-test").Start(logs.into(b.ctx), "root")
+	defer root.End()
+	marked := func() map[string]int {
+		out := map[string]int{}
+		for _, span := range recorder.Ended() {
+			if otelprofAttrStr(span, telemetryattrs.CacheValueRerunNoOffersAttr) != "" {
+				require.Equal(t, "true", otelprofAttrStr(span, telemetryattrs.CacheValueRerunNoOffersAttr))
+				out[otelprofAttrStr(span, telemetryattrs.CacheResultIDAttr)]++
+			}
+		}
+		return out
+	}
+	require.NoError(t, a.WithExportedValues(actx, dagql.ValueSelection{Roots: []dagql.AnyResult{original}}, config.RefConfig{}, func(_ context.Context, exported *dagql.ExportedValues) error {
+		reply, err := b.cache.MergeValues(bctx, dagql.CloudCacheID, exported.Bundle)
+		require.NoError(t, err)
+		loaded, err := b.cache.LoadResultByResultID(bctx, "", b.srv, reply.Imported()[0].ResultID)
+		require.NoError(t, err)
+		result := loaded.(dagql.ObjectResult[*Container])
+		require.NoError(t, b.cache.Evaluate(bctx, result))
+		require.NoError(t, b.cache.Evaluate(bctx, result))
+		logged := map[string]int{}
+		for _, line := range logs.ranAgain(t) {
+			logged[strconv.FormatUint(line.Entry, 10)]++
+		}
+		require.NotEmpty(t, logged)
+		require.Equal(t, logged, marked(), "the spans marked are the entries logged, one span each")
 		return nil
 	}))
 }
@@ -118,6 +170,7 @@ func TestPartRecordMetadataDemandIsNotLoggedAsRunAgain(t *testing.T) {
 		require.NoError(t, b.EvaluateParts(bctx, result, ContainerPartMetadata))
 		require.Equal(t, "/metadata-carried", ctr.Config.WorkingDir)
 		require.Empty(t, logs.ranAgain(t), "a metadata demand runs nothing")
+		require.Zero(t, b.RecordRerunsNoOffers(), "and counts nothing")
 		require.False(t, ctr.containerPartComputed(bctx, ctr.lazyOpForRouting(), ContainerPartFS), "the filesystem stays pending")
 		return nil
 	}))

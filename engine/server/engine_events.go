@@ -232,16 +232,17 @@ func (srv *Server) stopEngineEvents(ctx context.Context, clean bool) {
 	}
 	if srv.engineCache != nil {
 		srv.engineEvents.Emit(telemetryattrs.EngineEventStop, srv.engineCache.Identity(), time.Now(), telemetryattrs.EngineStopEvent{
-			Clean:              clean,
-			SavedEntries:       srv.engineCache.PersistedResults(),
-			PeakResident:       remotecache.PeakResident(),
-			Restores:           srv.restoreEvents(),
-			PartsWithoutSource: srv.engineCache.PartsWithoutSource(),
-			PackReads:          srv.engineCache.PartContentSource().PackReads(),
-			UncountedMisses:    srv.uncountedMisses(),
-			FirstUse:           engineFirstUse(srv.engineCache.FirstUse()),
-			LookupLockWaits:    engineLookupLockWaits(srv.engineCache.LookupLockWaits()),
-			StopCuts:           srv.stopCuts(),
+			Clean:                clean,
+			SavedEntries:         srv.engineCache.PersistedResults(),
+			PeakResident:         remotecache.PeakResident(),
+			Restores:             srv.restoreEvents(),
+			PartsWithoutSource:   srv.engineCache.PartsWithoutSource(),
+			RecordRerunsNoOffers: srv.engineCache.RecordRerunsNoOffers(),
+			PackReads:            srv.engineCache.PartContentSource().PackReads(),
+			UncountedMisses:      srv.uncountedMisses(),
+			FirstUse:             engineFirstUse(srv.engineCache.FirstUse()),
+			LookupLockWaits:      engineLookupLockWaits(srv.engineCache.LookupLockWaits()),
+			StopCuts:             srv.stopCuts(),
 		})
 	}
 	shutdownCtx := context.WithoutCancel(ctx)

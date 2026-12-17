@@ -82,4 +82,5 @@ func TestValueTransferPersistenceFinalOfferRestart(t *testing.T) {
 	contents := demandedFileContents(t, bCtx, restored)
 	require.Equal(t, "durable bytes", string(contents))
 	require.Empty(t, logs.ranAgain(t), "opening a stored snapshot is no run of its recipe")
+	require.Zero(t, b.RecordRerunsNoOffers(), "and counts nothing")
 }

@@ -887,6 +887,15 @@ const (
 	CacheValueRemoteAttr   = "dagger.io/cache.value.remote"
 	CacheValueMergedAtAttr = "dagger.io/cache.value.merged_at_unix_ns"
 
+	// CacheValueRerunNoOffersAttr ("true", on a lazy-evaluation span, absent
+	// otherwise) marks the run of a value's recipe that the engine counted in
+	// EngineStopEvent.RecordRerunsNoOffers: the value came from another
+	// engine's record with no download address for any of its parts, so the
+	// engine made it again. CacheResultIDAttr on the same span names the
+	// entry, and each entry is marked on one span, the first run that logged
+	// it.
+	CacheValueRerunNoOffersAttr = "dagger.io/cache.value.rerun_no_offers"
+
 	// CacheSelfDigestAttr is the engine-derived structural self digest of the
 	// call: the operation, its literal arguments (sensitive values redacted),
 	// implicit inputs, list selection and schema view — with reference-valued
@@ -1318,6 +1327,12 @@ type EngineStopEvent struct {
 	// an operation of the value, or by running its call again (call_run)
 	// (dagql.Cache.PartsWithoutSource).
 	PartsWithoutSource map[string]uint64 `json:"partsWithoutSource,omitempty"`
+	// RecordRerunsNoOffers counts the entries that ran their recipe
+	// again over the engine's life because their record from another engine
+	// had no download address for any part
+	// (dagql.Cache.RecordRerunsNoOffers). It counts entries, not parts:
+	// no part of such an entry is read, so none is in PartsWithoutSource.
+	RecordRerunsNoOffers uint64 `json:"recordRerunsNoOffers,omitempty"`
 	// PackReads counts, over the engine's life, what its reads of packs did
 	// when a response ended before its end: resumed, each request for the rest
 	// of the range from the byte where the response broke, and resume_gave_up,
