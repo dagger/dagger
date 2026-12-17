@@ -106,9 +106,11 @@ func withSessionResource(base *sdkresource.Resource, attrs []attribute.KeyValue)
 }
 
 // sessionResourceAttrs names, on every span and log record a session emits,
-// the engine process (service.instance.id), the session, and the engine's
-// cache with its generation. A span's dagger.io/cache.result.id then names one
-// entry of one cache, and sessions that share a trace stay apart.
+// the engine process (service.instance.id), the session, the engine's cache
+// with its generation, and whether the engine runs with the remote cache. A
+// span's dagger.io/cache.result.id then names one entry of one cache, sessions
+// that share a trace stay apart, and a reader can tell the engines that report
+// their cache to the remote cache from those that don't.
 func (srv *Server) sessionResourceAttrs(sessionID string) []attribute.KeyValue {
 	var attrs []attribute.KeyValue
 	if srv.engineInstanceID != "" {
@@ -121,6 +123,12 @@ func (srv *Server) sessionResourceAttrs(sessionID string) []attribute.KeyValue {
 		if identity := srv.engineCache.Identity(); identity.ID != "" {
 			attrs = append(attrs, attribute.String(telemetryattrs.EngineCacheAttr, identity.String()))
 		}
+	}
+	// The integration attaches before the server takes any request, so every
+	// session of an engine with the remote cache names it, also one that
+	// starts before the engine has connected to the service.
+	if srv.remoteCacheAdapter != nil {
+		attrs = append(attrs, attribute.Bool(telemetryattrs.EngineRemoteCacheAttr, true))
 	}
 	return attrs
 }
