@@ -229,7 +229,11 @@ func aroundFuncTelemetry(
 		attrs = append(attrs, attribute.StringSlice(telemetry.DagInputsAttr, inputs))
 	}
 
-	if isUIInternal(ctx, internalRoot) {
+	// Check.runFunction selects the check body internally, but its work is
+	// user-facing. Passthrough hides just the wrapper; UIInternal would also
+	// hide its descendants' logs. Keep dagql.IsInternal for attribution below.
+	checkBody := req.CallerAttributedTelemetry && req.PassthroughTelemetry
+	if !checkBody && isUIInternal(ctx, internalRoot) {
 		attrs = append(attrs, attribute.Bool(telemetry.UIInternalAttr, true))
 	}
 	if req.PassthroughTelemetry {

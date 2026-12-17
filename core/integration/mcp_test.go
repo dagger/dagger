@@ -9,9 +9,11 @@ package core
 
 import (
 	"context"
+	"crypto/rand"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -19,6 +21,7 @@ import (
 	mcpclient "github.com/mark3labs/mcp-go/client"
 	"github.com/mark3labs/mcp-go/client/transport"
 	"github.com/mark3labs/mcp-go/mcp"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -96,6 +99,75 @@ func (MCPSuite) TestModuleWithPrivilegedStillExposesModuleMethods(ctx context.Co
 	require.Contains(t, tools, "greeting")
 
 	require.Contains(t, callToolText(ctx, t, cli, "greeting", map[string]any{}), "hello from module")
+}
+
+// TestCheckWorkloadLogs exercises ReadLogs on a check, not the broader
+// causal capture or the check's own output (trace 18a21fe5). A workload
+// behind the hidden, internal __check_ span disappears from that view.
+func (MCPSuite) TestCheckWorkloadLogs(ctx context.Context, t *testctx.T) {
+	marker := "nested-workload-" + rand.Text() // force a real exec, not a cache hit
+	modDir := t.TempDir()
+	for name, contents := range map[string]string{
+		"dagger.toml": "[modules.suite]\nsource = \".\"\nmain = true\n",
+		"dagger-module.toml": `name = "suite"
+engineVersion = "v1.0.0-beta.29"
+[runtime]
+source = "dang"
+[[dependencies]]
+name = "worker"
+source = "./worker"
+`,
+		"main.dang": `type Suite {
+  verify: Void @check {
+    worker.work
+    null
+  }
+}`,
+		"worker/dagger-module.toml": `name = "worker"
+engineVersion = "v1.0.0-beta.29"
+[runtime]
+source = "dang"
+`,
+		"worker/main.dang": `type Worker {
+  work: Void {
+    container.from("` + alpineImage + `").withExec(["echo", "` + marker + `"]).sync
+    null
+  }
+}`,
+	} {
+		path := filepath.Join(modDir, name)
+		require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o755))
+		require.NoError(t, os.WriteFile(path, []byte(contents), 0o644))
+	}
+	initGitRepo(ctx, t, modDir)
+	cli := startMCPClient(ctx, t, modDir)
+	out := callToolText(ctx, t, cli, "DangEval", map[string]any{"source": "suite.verify.pass"})
+	require.Contains(t, out, "Boolean! = true")
+
+	spans := callToolText(ctx, t, cli, "FindSpans", map[string]any{"query": "Worker.work"})
+	work := regexp.MustCompile(`(?m)^([0-9a-f]{16})\s+ok\s+Worker\.work\b`).FindStringSubmatch(spans)
+	require.NotNil(t, work, spans)
+	inspection := callToolText(ctx, t, cli, "ReadTrace", map[string]any{"span": work[1], "view": "inspect"})
+	t.Log(inspection)
+	check := regexp.MustCompile(`(?m)^\s+([0-9a-f]{16})\s+verify\s+.*check=verify`).FindStringSubmatch(inspection)
+	require.NotNil(t, check, "worker must be a descendant of the check")
+	body := regexp.MustCompile(`(?m)^\s+[0-9a-f]{16}\s+Suite\.__check_verify\b.*`).FindString(inspection)
+	assert.Contains(t, body, "passthrough")
+	assert.NotContains(t, body, "internal")
+
+	read := func(span, scope string) string {
+		logs := callToolText(ctx, t, cli, "ReadLogs", map[string]any{"span": span, "scope": scope})
+		t.Log(span, scope, logs)
+		return logs
+	}
+	// Both subtree reads must find the same log, still on the exec itself.
+	logs := read(work[1], "descendants")
+	producer := regexp.MustCompile(`\[span=([0-9a-f]{16}) .*\] ` + marker).FindStringSubmatch(logs)
+	require.NotNil(t, producer, logs)
+	execSpan := callToolText(ctx, t, cli, "ReadTrace", map[string]any{"span": producer[1], "view": "inspect"})
+	require.Regexp(t, `^span:\s+`+producer[1]+`\s+Container\.withExec\b`, execSpan)
+	require.NotContains(t, read(check[1], "own"), marker)
+	require.Contains(t, read(check[1], "descendants"), producer[0])
 }
 
 func (MCPSuite) TestFailureIncludesDiagnosticLogs(ctx context.Context, t *testctx.T) {
