@@ -30,7 +30,8 @@ func TestPrompt(t *testing.T) {
 type promptSession struct {
 	t       *testctx.T
 	console *tuiConsole
-	done    chan error
+	done    chan struct{}
+	waitErr error // set before done is closed
 	stop    func() bool
 }
 
@@ -45,10 +46,10 @@ func startPromptSession(ctx context.Context, t *testctx.T, workdir, configHome, 
 	t.Helper()
 	console, err := newTUIConsole(t, 60*time.Second)
 	require.NoError(t, err)
-	t.Cleanup(func() { console.Close() })
 	tty := console.Tty()
 	require.NoError(t, pty.Setsize(tty, &pty.Winsize{Rows: 20, Cols: 200}))
-	cmd := hostDaggerCommand(ctx, t, workdir, "--progress=plain", "-c", script)
+	// The session owns Wait. The usual cleanupExec would call it again.
+	cmd := hostDaggerCommandWithoutCleanup(ctx, t, workdir, "--progress=plain", "-c", script)
 	cmd.Env = append(cmd.Env, "XDG_CONFIG_HOME="+configHome)
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = tty, tty, tty
 	require.NoError(t, cmd.Start())
@@ -56,16 +57,29 @@ func startPromptSession(ctx context.Context, t *testctx.T, workdir, configHome, 
 	// a prompt it never shows waits: bound the whole exchange, so a missed or
 	// unanswered prompt fails rather than hangs.
 	exchange, cancel := context.WithTimeout(ctx, 3*time.Minute)
-	t.Cleanup(cancel)
-	stop := context.AfterFunc(exchange, func() {
+	s := &promptSession{t: t, console: console, done: make(chan struct{})}
+	s.stop = context.AfterFunc(exchange, func() {
 		_ = cmd.Process.Kill()
 		console.Close()
 	})
-	done := make(chan error, 1)
 	go func() {
-		done <- cmd.Wait()
+		s.waitErr = cmd.Wait()
+		close(s.done)
 	}()
-	return &promptSession{t: t, console: console, done: done, stop: stop}
+	t.Cleanup(func() {
+		// If an expectation failed before wait, cancel kills the CLI. Join
+		// the same waiter without reporting the kill as another failure.
+		cancel()
+		select {
+		case <-s.done:
+		case <-time.After(10 * time.Second):
+			t.Log("timed out reaping the prompt CLI")
+			if !t.Failed() {
+				t.Fail()
+			}
+		}
+	})
+	return s
 }
 
 func (s *promptSession) expect(text string) {
@@ -89,7 +103,7 @@ func (s *promptSession) wait() (string, error) {
 		defer close(drained)
 		s.console.ExpectEOF()
 	}()
-	err := <-s.done
+	<-s.done
 	s.stop()
 	// The CLI has exited: close the terminal's other end, so the drain ends
 	// once it has read everything, and read the output only after it.
@@ -99,7 +113,7 @@ func (s *promptSession) wait() (string, error) {
 	case <-time.After(10 * time.Second):
 		s.t.Log("the terminal output did not end; reading what arrived")
 	}
-	return s.console.output.String(), err
+	return s.console.output.String(), s.waitErr
 }
 
 // finish waits for want in the output, then for the CLI to exit
@@ -110,6 +124,27 @@ func (s *promptSession) finish(want string) string {
 	out, err := s.wait()
 	require.NoError(s.t, err, out)
 	return out
+}
+
+func (PromptSuite) TestSessionCleanup(ctx context.Context, t *testctx.T) {
+	var s *promptSession
+	// Register first so this check runs after the session's cleanup.
+	t.Cleanup(func() {
+		if s == nil {
+			return
+		}
+		select {
+		case <-s.done:
+			require.Error(t, s.waitErr)
+		default:
+			t.Error("cleanup returned before the CLI was reaped")
+		}
+	})
+
+	// Return with the CLI still waiting for input, as when an expectation
+	// fails before the test can call finish.
+	s = startPromptSession(ctx, t, promptWorkdir(ctx, t), t.TempDir(), `asker | text --message="Your name?"`)
+	s.expect("Your name?")
 }
 
 func (PromptSuite) TestAnswers(ctx context.Context, t *testctx.T) {

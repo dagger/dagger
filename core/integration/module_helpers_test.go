@@ -214,8 +214,15 @@ func makeGitCredentials(url string, username string, token string) string {
 
 func hostDaggerCommandRaw(ctx context.Context, t testing.TB, workdir string, args ...string) *exec.Cmd {
 	t.Helper()
-	cmd := exec.Command(daggerCliPath(t), args...)
+	cmd := hostDaggerCommandWithoutCleanup(ctx, t, workdir, args...)
 	cleanupExec(t, cmd)
+	return cmd
+}
+
+// hostDaggerCommandWithoutCleanup leaves stopping and waiting for the CLI to the caller.
+func hostDaggerCommandWithoutCleanup(ctx context.Context, t testing.TB, workdir string, args ...string) *exec.Cmd {
+	t.Helper()
+	cmd := exec.Command(daggerCliPath(t), args...)
 	cmd.Env = append(os.Environ(), telemetry.PropagationEnv(ctx)...)
 	cmd.Dir = workdir
 	return cmd
