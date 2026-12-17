@@ -24,8 +24,12 @@ import (
 
 func init() {
 	core.SetWorkspaceSettingSource(func(ctx context.Context, ws *core.Workspace) ([]byte, string) {
-		data, _ := readConfigBytes(ctx, ws)
-		env, _ := selectedWorkspaceEnv(ctx, ws)
+		owner, err := withWorkspaceClientContext(ctx, ws)
+		if err != nil {
+			return nil, ws.SelectedEnv()
+		}
+		data, _ := readConfigBytes(owner, ws)
+		env, _ := selectedWorkspaceEnv(owner, ws)
 		return data, env
 	})
 }
@@ -52,6 +56,7 @@ func resolveModuleRef(ctx context.Context, address *core.Address, typeName strin
 	if err != nil {
 		return true, err
 	}
+	caller := ctx
 	ctx, err = withWorkspaceClientContext(ctx, ws.Self())
 	if err != nil {
 		return true, err
@@ -88,7 +93,7 @@ func resolveModuleRef(ctx context.Context, address *core.Address, typeName strin
 		return true, fmt.Errorf("resolve %q: %w", addr, err)
 	}
 	if old != nil {
-		old.Resolved(ctx, ws, ws.Self().Address, typeName, old.Message(normalized, schema.AllPaths, schema.CompleteSchema, typeName))
+		old.Resolved(caller, ws, ws.Self().Address, typeName, old.Message(normalized, schema.AllPaths, schema.CompleteSchema, typeName))
 	}
 	return true, nil
 }

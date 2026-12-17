@@ -5,6 +5,9 @@ import (
 
 	"github.com/dagger/dagger/core/artifact"
 	"github.com/dagger/dagger/core/dagaddress"
+	"github.com/dagger/dagger/core/workspace"
+	"github.com/dagger/dagger/dagql"
+	"github.com/dagger/dagger/engine"
 	"github.com/stretchr/testify/require"
 )
 
@@ -48,13 +51,31 @@ files = ["dag://provider/first", "dag://provider/second"]
 [env.dev.modules.consumer.settings]
 go_base = "dag://provider/base"
 `
-	path := []string{"modules", "consumer", "settings", "go_base"}
-	base := NewSource("dagger.toml", []byte(config), "")
-	dev := NewSource("dagger.toml", []byte(config), "dev")
-	require.Equal(t, "dagger.toml:2", base.location(path, "dag://provider/base"))
-	require.Equal(t, "dagger.toml:5", dev.location(path, "dag://provider/base"))
-	require.Equal(t, "env.dev.modules.consumer.settings.go_base", dev.location(path, "dag://other/base"))
-	path[3] = "files"
-	require.Equal(t, "dagger.toml:3", dev.location(path, `["dag://provider/first","dag://provider/second"]`))
-	require.Equal(t, "modules.consumer.settings.files", dev.location(path, `["dag://provider/second"]`))
+	locate := func(env, key, value string) string {
+		source := workspace.FindSettingSource([]byte(config), nil, env, "consumer", key)
+		return settingLocation("dagger.toml", source, value)
+	}
+	require.Equal(t, "dagger.toml:2", locate("", "go_base", "dag://provider/base"))
+	require.Equal(t, "dagger.toml:5", locate("dev", "go_base", "dag://provider/base"))
+	require.Equal(t, "env.dev.modules.consumer.settings.go_base", locate("dev", "go_base", "dag://other/base"))
+	require.Equal(t, "dagger.toml:3", locate("dev", "files", `["dag://provider/first","dag://provider/second"]`))
+	require.Equal(t, "modules.consumer.settings.files", locate("dev", "files", `["dag://provider/second"]`))
+}
+
+func TestWorkspaceWarningClients(t *testing.T) {
+	cache, err := dagql.NewCache(t.Context(), "", nil, nil)
+	require.NoError(t, err)
+	ctx := dagql.ContextWithCache(t.Context(), cache)
+	owner := engine.ContextWithClientMetadata(ctx, &engine.ClientMetadata{SessionID: "s", ClientID: "owner"})
+	caller := engine.ContextWithClientMetadata(ctx, &engine.ClientMetadata{SessionID: "s", ClientID: "caller"})
+	// A nested caller can reuse verified advice for its inherited workspace.
+	w := workspaceWarnings(owner, "checkout")
+	require.Same(t, w, workspaceWarnings(caller, "checkout"))
+	require.NotSame(t, w, workspaceWarnings(caller, "other"))
+	key := warningKey{file: "dagger.toml", path: "modules.consumer.settings.input"}
+	require.True(t, w.first(owner, key))
+	require.True(t, w.first(caller, key))
+	require.False(t, w.first(caller, key))
+	key.file = "subdir/dagger.toml"
+	require.True(t, w.first(caller, key))
 }

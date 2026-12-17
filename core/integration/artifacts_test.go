@@ -215,6 +215,123 @@ copy = "dag://provider/first"
 	}
 }
 
+func (ArtifactsSuite) TestSettingWarningEnvironments(ctx context.Context, t *testctx.T) {
+	c := connect(ctx, t)
+	source := artifactSource(c).WithNewFile("dagger.toml", `[modules.provider]
+source = "./provider"
+main = true
+settings.label = "base"
+[modules.consumer]
+source = "./consumer"
+settings.input = "dag://provider/marker"
+[env.dev.modules.provider.settings]
+label = "dev"
+[env.dev.modules.consumer.settings]
+input = "dag://provider:marker"
+`)
+	base := nativeWorkspaceBase(t, c).WithDirectory(".", source)
+	const sel = `resolve(value: "dag://#Consumer.base") { container { file(path: "/marker") { contents } } }`
+	for _, tc := range []struct {
+		name, body string
+		count      int
+	}{
+		{"base", sel, 1},
+		{"dev", "withConfigEnvironment(name: \"dev\") { " + sel + " }", 1},
+		{"both", sel + " withConfigEnvironment(name: \"dev\") { " + sel + " }", 2},
+	} {
+		t.Run(tc.name, func(ctx context.Context, t *testctx.T) {
+			run := base.With(daggerQuery(`{host {directory(path: ".") { asWorkspace { ` + tc.body + ` } } } }`))
+			out, err := run.Stdout(ctx)
+			require.NoError(t, err)
+			logs, err := run.Stderr(ctx)
+			require.NoError(t, err)
+			require.Equal(t, tc.count, strings.Count(logs, "deprecated DAG link"), out+"\n"+logs)
+			if tc.name != "base" {
+				require.Contains(t, out, "dev:original")
+				require.Contains(t, logs, "dagger.toml:11", out+"\n"+logs)
+			}
+			if tc.name != "dev" {
+				require.Contains(t, out, "base:original")
+				require.Contains(t, logs, "dagger.toml:7", out+"\n"+logs)
+			}
+		})
+	}
+}
+
+func (ArtifactsSuite) TestPersonalSettingWarning(ctx context.Context, t *testctx.T) {
+	c := connect(ctx, t)
+	base := nativeWorkspaceBase(t, c).WithDirectory(".", artifactSourceWithInput(c, "dag://provider/marker")).
+		WithExec([]string{"git", "remote", "add", "origin", "https://github.com/acme/user-config-test.git"}).
+		WithEnvVariable("DAGGER_CONFIG", "/cfg/config.toml")
+	for _, link := range []string{"dag://provider/marker", "dag://provider:marker"} {
+		t.Run(link, func(ctx context.Context, t *testctx.T) {
+			run := base.WithNewFile("/cfg/config.toml", `[workspaces."github.com/acme/user-config-test".env.personal.modules.consumer.settings]
+input = "`+link+`"
+`).With(daggerExec("--env=personal", "call", "consumer", "base", "file", "--path=/marker", "contents"))
+			out, err := run.Stdout(ctx)
+			require.NoError(t, err)
+			logs, err := run.Stderr(ctx)
+			require.NoError(t, err)
+			require.Contains(t, out, "configured:original")
+			require.Contains(t, logs, "user config: env.personal.modules.consumer.settings.input: deprecated DAG link")
+			require.NotContains(t, logs, "dagger.toml:7: deprecated DAG link")
+		})
+	}
+}
+
+func (ArtifactsSuite) TestSettingWarningClients(ctx context.Context, t *testctx.T) {
+	c := connect(ctx, t)
+	base := nativeWorkspaceBase(t, c).WithDirectory(".", artifactSourceWithInput(c, "dag://provider/marker"))
+	for _, alias := range []string{"first", "second"} {
+		run := base.With(daggerQuery(`{host { directory(path: ".") { asWorkspace { %s: resolve(value: "dag://#Consumer.base") { container { file(path: "/marker") { contents } } } } } } }`, alias))
+		out, err := run.Stdout(ctx)
+		require.NoError(t, err)
+		logs, err := run.Stderr(ctx)
+		require.NoError(t, err)
+		require.Contains(t, out, "configured:original")
+		require.Contains(t, logs, "dag://#Provider.marker", alias+" "+logs)
+	}
+}
+
+// The CLI in the container reads a live workspace owned by its parent.
+// Its own selected environment must not change the source of the warning.
+func (ArtifactsSuite) TestInheritedSettingWarning(ctx context.Context, t *testctx.T) {
+	dir := t.TempDir()
+	src := artifactSource(connect(ctx, t)).WithNewFile("dagger.toml", `[modules.provider]
+source = "./provider"
+main = true
+settings.label = "owner"
+[modules.consumer]
+source = "./consumer"
+settings.input = "dag://provider/marker"
+[env.nested.modules.consumer.settings]
+input = "dag://provider/marker"
+`)
+	_, err := src.Export(ctx, dir)
+	require.NoError(t, err)
+	initGitRepo(ctx, t, dir)
+	owner := connect(ctx, t, dagger.WithWorkdir(dir), dagger.WithLoadWorkspaceModules())
+	id, err := core.NewQuery(owner).CurrentWorkspace().ID(ctx)
+	require.NoError(t, err)
+	// Make the owner's local module sources available at their absolute
+	// paths. The CLI has a separate workspace in its working directory.
+	run := nativeWorkspaceBase(t, owner).
+		WithDirectory(dir, core.NewQuery(owner).Host().Directory(dir)).
+		WithNewFile("dagger.toml", "[modules]\n[env.nested]\n").
+		WithExec([]string{"dagger", "--env=nested", "query"}, core.ContainerWithExecOpts{
+			Stdin: fmt.Sprintf(`{ node(id: %q) { ... on Workspace {
+  resolve(value: "dag://#Consumer.base") { container { file(path: "/marker") { contents } } }
+} } }`, id),
+		})
+	out, err := run.Stdout(ctx)
+	require.NoError(t, err)
+	require.Contains(t, out, "owner:original")
+	logs, err := run.Stderr(ctx)
+	require.NoError(t, err)
+	require.Contains(t, logs, "dagger.toml:7: deprecated DAG link")
+	require.Contains(t, logs, `Use "dag://#Provider.marker"`)
+}
+
 func (ArtifactsSuite) TestContainerFilterIncludesNewArtifacts(ctx context.Context, t *testctx.T) {
 	c := connect(ctx, t)
 	base := nativeWorkspaceBase(t, c)

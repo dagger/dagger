@@ -446,13 +446,13 @@ var workspaceSettingSource func(context.Context, *Workspace) ([]byte, string)
 // Both calls and workspace doctor must identify the key as it was written.
 func (fn *ModuleFunction) settingDefault(arg *FunctionArg, key string, value any) *UserDefault {
 	ud := fn.newUserDefault(arg, configValueToString(value))
-	ud.settingPath = []string{"modules", fn.mod.Self().Name(), "settings", key}
+	ud.settingKey = key
 	return ud
 }
 
 type UserDefault struct {
 	UserDefaultPrimitive
-	settingPath []string
+	settingKey string
 }
 
 func (ud *UserDefault) DisplayInput() string {
@@ -534,7 +534,10 @@ func (ud *UserDefault) Value(ctx context.Context) (any, error) {
 		return nil, fmt.Errorf("get main client schema: %w", err)
 	}
 
-	mainCtx, warnings := legacyref.WithSetting(mainCtx, ud.settingPath, ud.UserInput)
+	var warnings *legacyref.Setting
+	if ud.settingKey != "" {
+		mainCtx, warnings = legacyref.WithSetting(mainCtx, ud.Function.mod.Self().Name(), ud.settingKey, ud.UserInput)
+	}
 	resolveOne := func(userInput, typename string) (any, error) {
 		addr, err := resolveUserAddress(mainCtx, srv, userInput)
 		if err != nil {
@@ -559,7 +562,7 @@ func (ud *UserDefault) Value(ctx context.Context) (any, error) {
 					return legacyref.Source{}
 				}
 				data, env := workspaceSettingSource(mainCtx, ws.Self())
-				return legacyref.NewSource(ws.Self().ConfigFile, data, env)
+				return legacyref.Source{Filename: ws.Self().ConfigFile, Data: data, Env: env, User: ws.Self().UserConfigOverlay()}
 			})
 		}
 
