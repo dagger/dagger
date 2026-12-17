@@ -2,6 +2,7 @@ package dagql
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"sync/atomic"
@@ -375,4 +376,34 @@ func TestDeclineReuseItemIsNotRecordedUnderItsListPosition(t *testing.T) {
 
 	require.True(t, recorded(read(1, false)), "an item read is recorded under its list position")
 	require.False(t, recorded(read(2, true)), "an item whose call declined reuse is not")
+}
+
+// A call that declined reuse and then failed, as a prompt that was cancelled
+// does, is still one that stands alone: its caller learns it, and so do the
+// scopes that record it, which a resolver that catches the error and keeps a
+// fallback reads.
+func TestDeclineReuseOfAFailedCallIsKnownToItsCaller(t *testing.T) {
+	s := newDeclineReuseTest(t)
+	s1 := s.session("session-1")
+	ctx, scopes := WithCallScopes(s1)
+
+	frame := s.frame("ask")
+	req := &CallRequest{ResultCall: frame, ConcurrencyKey: "session-1", IsPersistable: true}
+	_, err := s.c.GetOrInitCall(ctx, "session-1", s.srv, req, func(ctx context.Context) (AnyResult, error) {
+		DeclineReuse(ctx)
+		return nil, errors.New("the prompt was cancelled")
+	})
+	require.ErrorContains(t, err, "the prompt was cancelled")
+	require.True(t, req.ReuseDeclined, "the caller learns the call declined reuse")
+	require.True(t, scopes.ReuseDeclined(), "the scopes that record the call learn it")
+
+	// A call that failed without declining reuse says nothing.
+	ctx, scopes = WithCallScopes(s1)
+	plain := &CallRequest{ResultCall: s.frame("plain"), ConcurrencyKey: "session-1", IsPersistable: true}
+	_, err = s.c.GetOrInitCall(ctx, "session-1", s.srv, plain, func(context.Context) (AnyResult, error) {
+		return nil, errors.New("the call failed")
+	})
+	require.Error(t, err)
+	require.False(t, plain.ReuseDeclined)
+	require.False(t, scopes.ReuseDeclined())
 }

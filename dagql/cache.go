@@ -7888,6 +7888,8 @@ func (c *Cache) GetOrInitCall(
 		}
 		c.recordCallResultExpiry(ctx, scopes, req, res)
 	}
+	// A call that declined reuse and failed stands alone as one that didn't.
+	scopes.recordCallReuseDeclined(req)
 	if op.finish(callErr == nil && res != nil) {
 		return nil, fmt.Errorf("get or init call: %w: %q", ErrCacheSessionReleased, sessionID)
 	}
@@ -8555,6 +8557,10 @@ func (c *Cache) wait(
 	joined bool,
 ) (AnyResult, error) {
 	defer c.removeWait(ctx, oc)
+	// The caller reads the mark whatever the call's outcome: a call that
+	// declined reuse and then failed, as a prompt that was cancelled does,
+	// still stands alone, and so does what stands for it (CallScopes).
+	defer func() { req.ReuseDeclined = oc.persistDecline.isReuseDeclined() }()
 	var (
 		completionErr error
 		canceledErr   error
@@ -8733,7 +8739,6 @@ func (c *Cache) wait(
 	}
 
 	touchSharedResultLastUsed(oc.res, time.Now().UnixNano())
-	req.ReuseDeclined = oc.persistDecline.isReuseDeclined()
 	if ev := req.CacheEvidence; ev != nil {
 		// The last waiter creates the edge, possibly after this call's span
 		// ends; until then the span reports it as the publication's. The
