@@ -44,7 +44,7 @@ func TestMergePreparationRelocatesAsValidateThenVisit(t *testing.T) {
 	engine.egraphMu.Lock()
 	engine.nextSharedResultID.Store(10_000)
 	engine.egraphMu.Unlock()
-	prep, err := engine.prepareValueMerge(ctx, cloudCacheID, got.Bundle, false)
+	prep, err := engine.prepareValueMerge(ctx, cloudCacheID, got.Bundle, false, false)
 	require.NoError(t, err)
 	require.Empty(t, prep.stale)
 	require.Equal(t, uint64(10_000), prep.firstID)
