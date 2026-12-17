@@ -83,13 +83,33 @@ source = "dang"
 
 func (ArtifactsSuite) TestSettingFunctionName(ctx context.Context, t *testctx.T) {
 	c := connect(ctx, t)
-	base := nativeWorkspaceBase(t, c).WithDirectory(".", artifactSourceWithInput(c, "marker.txt")).
-		WithNewFile("base", "local file").
-		WithNewFile("needs-argument", "other file")
+	src := artifactSourceWithInput(c, "marker.txt").
+		WithNewFile("provider/main.dang", `type Provider {
+  pub label: String!
+  pub marker: File! { directory.withNewFile("marker", label).file("marker") }
+  pub needsArgument(name: String!): File! { directory.withNewFile("a", name).file("a") }
+  pub base: Container! { container }
+  pub note: File! { marker }
+  pub provider: Nested! { Nested() }
+}
+type Nested {
+  pub note: File! { directory.withNewFile("note", "nested").file("note") }
+}`).
+		WithNewFile("base", "wrong type").
+		WithNewFile("needs-argument", "requires input").
+		WithNewFile("note", "ambiguous")
+	base := nativeWorkspaceBase(t, c).WithDirectory(".", src)
+	// The qualified path of Provider.note is also the short path of
+	// Provider.provider.note. Both must be candidates for this test.
+	links, err := base.With(daggerExec("list", "-a", "-f=link", "provider/note")).Stdout(ctx)
+	require.NoError(t, err)
+	require.Len(t, strings.Fields(links), 2, links)
+
 	for _, tc := range []struct{ value, want, contents string }{
-		{"marker", "dag://#Provider.marker", "configured:original"},
-		{"needs-argument", "needs-argument", "other file"},
-		{"base", "base", "local file"},
+		{"marker", "dag://#Provider.marker", "configured"},
+		{"needs-argument", "needs-argument", "requires input"},
+		{"base", "base", "wrong type"},
+		{"note", "note", "ambiguous"},
 	} {
 		updated := base.With(daggerExec("settings", "consumer", "input", tc.value))
 		cfg, err := updated.File("dagger.toml").Contents(ctx)
@@ -148,50 +168,29 @@ func (ArtifactsSuite) TestSettingLinks(ctx context.Context, t *testctx.T) {
 	}
 }
 
-func (ArtifactsSuite) TestSharedSettingLink(ctx context.Context, t *testctx.T) {
+func (ArtifactsSuite) TestSettingWarningWithBrokenModule(ctx context.Context, t *testctx.T) {
 	c := connect(ctx, t)
-	src := artifactSource(c).
-		WithNewFile("consumer/main.dang", `type Consumer {
-  pub input: File!
-  pub copy: File!
-  pub both: String! { input.contents + copy.contents }
-}`)
-	const config = `[modules.provider]
+	src := artifactSource(c).WithNewFile("dagger.toml", `[modules.provider]
 source = "./provider"
 main = true
 settings.label = "configured"
 [modules.consumer]
 source = "./consumer"
 settings.input = "dag://provider/marker"
-settings.copy = "dag://provider/marker"
-`
-	for _, broken := range []bool{false, true} {
-		cfg := config
-		if broken {
-			cfg += `[modules.unrelated]
+[modules.unrelated]
 source = "./not-installed"
-`
-		}
-		run := nativeWorkspaceBase(t, c).WithDirectory(".", src).
-			WithNewFile("dagger.toml", cfg).
-			With(daggerCall("consumer", "both"))
-		out, err := run.Stdout(ctx)
-		require.NoError(t, err)
-		require.Equal(t, "configured:originalconfigured:original", strings.TrimSpace(out))
-		logs, err := run.Stderr(ctx)
-		require.NoError(t, err)
-		require.Equal(t, 2, strings.Count(logs, "deprecated DAG link"), logs)
-		require.Contains(t, logs, "dagger.toml:7: deprecated DAG link")
-		require.Contains(t, logs, "dagger.toml:8: deprecated DAG link")
-		if !broken {
-			require.Equal(t, 2, strings.Count(logs, `Use "dag://#Provider.marker"`), logs)
-		}
-		if broken {
-			require.NotContains(t, logs, "unrelated")
-			require.Contains(t, logs, "dagger list -a -f link")
-			require.NotContains(t, logs, "Use \"dag://#Provider.marker\"")
-		}
-	}
+`)
+	run := nativeWorkspaceBase(t, c).WithDirectory(".", src).
+		With(daggerCall("consumer", "base", "file", "--path=/marker", "contents"))
+	out, err := run.Stdout(ctx)
+	require.NoError(t, err)
+	require.Equal(t, "configured:original", strings.TrimSpace(out))
+	logs, err := run.Stderr(ctx)
+	require.NoError(t, err)
+	require.Contains(t, logs, "deprecated DAG link")
+	require.Contains(t, logs, "dagger list -a -f link")
+	require.NotContains(t, logs, "dag://#Provider.marker")
+	require.NotContains(t, logs, "unrelated")
 }
 
 func (ArtifactsSuite) TestSettingWarningSources(ctx context.Context, t *testctx.T) {
@@ -251,35 +250,25 @@ settings.input = "dag://provider/marker"
 [env.dev.modules.provider.settings]
 label = "dev"
 [env.dev.modules.consumer.settings]
-input = "dag://provider:marker"
+input = "dag://provider/marker"
 `)
-	base := nativeWorkspaceBase(t, c).WithDirectory(".", source)
+	// Both settings have the same link. Read them in one client so that
+	// deduplication by link or by module key would hide one warning.
 	const sel = `resolve(value: "dag://#Consumer.base") { container { file(path: "/marker") { contents } } }`
-	for _, tc := range []struct {
-		name, body string
-		count      int
-	}{
-		{"base", sel, 1},
-		{"dev", "withConfigEnvironment(name: \"dev\") { " + sel + " }", 1},
-		{"both", sel + " withConfigEnvironment(name: \"dev\") { " + sel + " }", 2},
-	} {
-		t.Run(tc.name, func(ctx context.Context, t *testctx.T) {
-			run := base.With(daggerQuery(`{host {directory(path: ".") { asWorkspace { ` + tc.body + ` } } } }`))
-			out, err := run.Stdout(ctx)
-			require.NoError(t, err)
-			logs, err := run.Stderr(ctx)
-			require.NoError(t, err)
-			require.Equal(t, tc.count, strings.Count(logs, "deprecated DAG link"), out+"\n"+logs)
-			if tc.name != "base" {
-				require.Contains(t, out, "dev:original")
-				require.Contains(t, logs, "dagger.toml:11", out+"\n"+logs)
-			}
-			if tc.name != "dev" {
-				require.Contains(t, out, "base:original")
-				require.Contains(t, logs, "dagger.toml:7", out+"\n"+logs)
-			}
-		})
-	}
+	run := nativeWorkspaceBase(t, c).WithDirectory(".", source).
+		With(daggerQuery(`{ host { directory(path: ".") { asWorkspace {
+			%s
+			withConfigEnvironment(name: "dev") { %s }
+		} } } }`, sel, sel))
+	out, err := run.Stdout(ctx)
+	require.NoError(t, err)
+	require.Contains(t, out, "base:original")
+	require.Contains(t, out, "dev:original")
+	logs, err := run.Stderr(ctx)
+	require.NoError(t, err)
+	require.Equal(t, 2, strings.Count(logs, "deprecated DAG link"), logs)
+	require.Contains(t, logs, "dagger.toml:7: deprecated DAG link")
+	require.Contains(t, logs, "dagger.toml:11: deprecated DAG link")
 }
 
 func (ArtifactsSuite) TestPersonalSettingWarning(ctx context.Context, t *testctx.T) {

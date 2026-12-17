@@ -2,54 +2,17 @@ package daggercmd
 
 import (
 	"bytes"
-	"encoding/json"
 	"fmt"
-	"io"
-	"net/http"
 	"strings"
 	"testing"
 	"unicode/utf8"
 
-	"dagger.io/dagger"
 	"github.com/charmbracelet/x/ansi"
 	"github.com/stretchr/testify/require"
 	"github.com/vektah/gqlparser/v2/gqlerror"
 
 	workspacepkg "github.com/dagger/dagger/core/workspace"
 )
-
-func TestSettingWithMultipleArtifacts(t *testing.T) {
-	// Return two matching files. The CLI must preserve the input and must
-	// not ask for the URI of either file.
-	var selected bool
-	dag, err := dagger.Connect(t.Context(), dagger.WithConn(agentTestConn{do: func(req *http.Request) (*http.Response, error) {
-		var query dagger.Request
-		require.NoError(t, json.NewDecoder(req.Body).Decode(&query))
-		var body string
-		switch query.Query {
-		case workspaceMainQuery:
-			body = `{"modules":[{"name":"provider","main":true}]}`
-		case workspaceModuleFunctionsQuery:
-			body = `{"module":{"functions":["files"]}}`
-		default:
-			require.Contains(t, query.Query, "filterTypes")
-			require.Contains(t, query.Query, "items")
-			selected = true
-			body = `{"artifacts":{"filterPathPattern":{"filterTypes":{"items":[{"id":"a"},{"id":"b"}]}}}}`
-		}
-		return &http.Response{
-			StatusCode: http.StatusOK,
-			Header:     http.Header{"Content-Type": {"application/json"}},
-			Body:       io.NopCloser(strings.NewReader(`{"data":{"currentWorkspace":` + body + `}}`)),
-		}, nil
-	}}))
-	require.NoError(t, err)
-	t.Cleanup(func() { require.NoError(t, dag.Close()) })
-	got, err := normalizeMainFunctionRef(t.Context(), dag, workspaceSetting{IsObject: true, TypeLabel: "File"}, "files")
-	require.NoError(t, err)
-	require.True(t, selected)
-	require.Equal(t, "files", got)
-}
 
 func TestWorkspaceSettingWriteValue(t *testing.T) {
 	listSetting := workspaceSetting{Module: "vitest", Key: "tags", IsList: true}

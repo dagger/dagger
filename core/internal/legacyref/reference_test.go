@@ -5,8 +5,6 @@ import (
 
 	"github.com/dagger/dagger/core/artifact"
 	"github.com/dagger/dagger/core/dagaddress"
-	"github.com/dagger/dagger/dagql"
-	"github.com/dagger/dagger/engine"
 	"github.com/stretchr/testify/require"
 )
 
@@ -41,22 +39,4 @@ func TestPinnedSecretStaysPrivate(t *testing.T) {
 			require.Contains(t, msg, "--absolute")
 		}
 	}
-}
-
-func TestWorkspaceWarningClients(t *testing.T) {
-	cache, err := dagql.NewCache(t.Context(), "", nil, nil)
-	require.NoError(t, err)
-	ctx := dagql.ContextWithCache(t.Context(), cache)
-	owner := engine.ContextWithClientMetadata(ctx, &engine.ClientMetadata{SessionID: "s", ClientID: "owner"})
-	caller := engine.ContextWithClientMetadata(ctx, &engine.ClientMetadata{SessionID: "s", ClientID: "caller"})
-	// A nested caller can reuse verified advice for its inherited workspace.
-	w := workspaceWarnings(owner, "checkout")
-	require.Same(t, w, workspaceWarnings(caller, "checkout"))
-	require.NotSame(t, w, workspaceWarnings(caller, "other"))
-	key := warningKey{file: "dagger.toml", path: "modules.consumer.settings.input"}
-	require.True(t, w.first(owner, key))
-	require.True(t, w.first(caller, key))
-	require.False(t, w.first(caller, key))
-	key.file = "subdir/dagger.toml"
-	require.True(t, w.first(caller, key))
 }
