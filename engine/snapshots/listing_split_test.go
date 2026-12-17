@@ -7,7 +7,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"runtime/debug"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -310,4 +312,164 @@ func digests(descs []ocispecs.Descriptor) []digest.Digest {
 		out[i] = d.Digest
 	}
 	return out
+}
+
+// inlineFilesTar is a layer's tar of files files of size bytes each, which
+// the listing keeps whole, each with other bytes.
+func inlineFilesTar(t *testing.T, files, size int) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	tw := tar.NewWriter(&buf)
+	for i := range files {
+		body := fileBytes(fmt.Sprintf("inline %d", i), size)
+		require.NoError(t, tw.WriteHeader(&tar.Header{Name: fmt.Sprintf("dir/file%02d", i), Typeflag: tar.TypeReg, Mode: 0o644, Size: int64(len(body)), Format: tar.FormatPAX}))
+		_, err := io.WriteString(tw, body)
+		require.NoError(t, err)
+	}
+	require.NoError(t, tw.Close())
+	return buf.Bytes()
+}
+
+// gatedWriter is a listing that writes nothing until its gate is closed.
+type gatedWriter struct {
+	gate chan struct{}
+	w    io.Writer
+}
+
+func (g *gatedWriter) Write(p []byte) (int, error) {
+	<-g.gate
+	return g.w.Write(p)
+}
+
+// The split reads the bodies of a layer's files into buffers it keeps for the
+// next file and the next layer: a layer whose files' bodies are all held at
+// once reads them into the buffers the layer before took, and takes no other.
+// The bodies are held at once while the listing waits to write the first, for
+// the files the listing keeps, and while the content store waits to open the
+// writers of the blobs, for the files that go to content blobs, up to the
+// five of them the split reads ahead of its four writers. Before, each file's
+// body was a new buffer, which made a layer's bytes of garbage whatever the
+// layers before it had held.
+//
+// It doesn't run in parallel with the other tests, because it stops the
+// collector, which frees what the split keeps idle, and sets the hook.
+func TestSplitReadsBodiesIntoBuffersItKeeps(t *testing.T) {
+	ctx := context.Background()
+	store, err := local.NewStore(t.TempDir())
+	require.NoError(t, err)
+	_, contentType, ok := listingMediaType(compression.Uncompressed)
+	require.True(t, ok)
+	compress, _ := compression.Uncompressed.Compress(ctx, compression.New(compression.Uncompressed))
+	defer debug.SetGCPercent(debug.SetGCPercent(-1))
+
+	for _, c := range []struct {
+		name        string
+		files, size int
+		// held makes the store and the listing that hold the bodies, until gate closes.
+		held func(gate chan struct{}) (content.Store, io.Writer)
+	}{
+		{"files the listing keeps", 20, 100 << 10, func(gate chan struct{}) (content.Store, io.Writer) {
+			return store, &gatedWriter{gate: gate, w: io.Discard}
+		}},
+		{"files in content blobs", 5, 300 << 10, func(gate chan struct{}) (content.Store, io.Writer) {
+			return &waitingWriterStore{Store: store, release: gate}, io.Discard
+		}},
+	} {
+		layer := inlineFilesTar(t, c.files, c.size)
+		// split splits the layer, and returns how many of its bodies were new buffers.
+		split := func() int64 {
+			gate := make(chan struct{})
+			var taken, made atomic.Int64
+			defer func(old func(bool)) { splitBodyTaken = old }(splitBodyTaken)
+			splitBodyTaken = func(reused bool) {
+				if !reused {
+					made.Add(1)
+				}
+				if taken.Add(1) == int64(c.files) {
+					close(gate)
+				}
+			}
+			cs, listing := c.held(gate)
+			_, err := splitLayerTar(ctx, cs, bytes.NewReader(layer), listing, compress, contentType, "kept")
+			require.NoError(t, err)
+			require.EqualValues(t, c.files, taken.Load())
+			return made.Load()
+		}
+		split()
+		require.Zero(t, split(), "%s: a layer's bodies are the buffers the layer before it kept", c.name)
+	}
+}
+
+// A layer's listing is the same whatever buffers its files were read into:
+// the layers are split one after another, each into the buffers the one
+// before kept, and each rebuilds its tar byte for byte. The bodies of the
+// files that the listing keeps and of those that go to content blobs both go
+// back to be read into again once written.
+func TestListingSplitWithKeptBuffersRebuildsTheTar(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	cs, err := local.NewStore(t.TempDir())
+	require.NoError(t, err)
+	listingType, contentType, ok := listingMediaType(compression.Zstd)
+	require.True(t, ok)
+	compress, _ := compression.Zstd.Compress(ctx, compression.New(compression.Zstd))
+	for round, layer := range [][]byte{splitTestTar(t), inlineFilesTar(t, 40, 100<<10), splitTestTar(t), mixedFilesTar(t)} {
+		listingCompress, _ := listingCompressor(ctx, cs, compress, contentType, fmt.Sprintf("kept-%d", round))
+		var listingBlob bytes.Buffer
+		w, err := listingCompress(&listingBlob, listingType)
+		require.NoError(t, err)
+		_, err = w.Write(layer)
+		require.NoError(t, err)
+		require.NoError(t, w.Close())
+		listing := ocispecs.Descriptor{MediaType: listingType, Digest: digest.FromBytes(listingBlob.Bytes()), Size: int64(listingBlob.Len())}
+		require.NoError(t, content.WriteBlob(ctx, cs, fmt.Sprintf("listing-%d", round), bytes.NewReader(listingBlob.Bytes()), listing))
+		rebuilt, err := openListingTar(ctx, cs, listing)
+		require.NoError(t, err)
+		got, err := io.ReadAll(rebuilt)
+		rebuilt.Close()
+		require.NoError(t, err)
+		require.Equal(t, digest.FromBytes(layer), digest.FromBytes(got), "round %d: the rebuilt tar is the layer's tar", round)
+	}
+}
+
+// mixedFilesTar is a layer's tar of files of the sizes the split reads into
+// a buffer: none, the largest it holds, and on both sides of each power of
+// two from 1 KiB to 1 MiB, those from 256 KiB in content blobs, with other
+// bytes each.
+func mixedFilesTar(t *testing.T) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	tw := tar.NewWriter(&buf)
+	sizes := []int{0, 1, splitHeldLarge}
+	for shift := 10; shift <= 20; shift++ {
+		sizes = append(sizes, 1<<shift-1, 1<<shift, 1<<shift+1)
+	}
+	for i, size := range sizes {
+		body := fileBytes(fmt.Sprintf("mixed %d", i), size)
+		require.NoError(t, tw.WriteHeader(&tar.Header{Name: fmt.Sprintf("mixed/file%02d", i), Typeflag: tar.TypeReg, Mode: 0o644, Size: int64(len(body)), Format: tar.FormatPAX}))
+		_, err := io.WriteString(tw, body)
+		require.NoError(t, err)
+	}
+	require.NoError(t, tw.Close())
+	return buf.Bytes()
+}
+
+// A file's body takes of splitHeld what its buffer holds, a power of two from
+// 4 KiB, so that the bytes held are at most splitHeld: up to the largest file
+// the split holds, which is the largest buffer, and one byte for a body of
+// none, as before the buffers were kept.
+func TestSplitBodyWeight(t *testing.T) {
+	t.Parallel()
+	for _, c := range []struct{ n, weight int64 }{
+		{0, 1},
+		{1, 4 << 10},
+		{100, 4 << 10},
+		{4<<10 + 1, 8 << 10},
+		{ListingInlineMax - 1, ListingInlineMax},
+		{5 << 20, splitHeldLarge},
+		{splitHeldLarge, splitHeldLarge},
+		{splitHeldLarge + 5, splitHeldLarge + 5},
+	} {
+		require.Equal(t, c.weight, splitBodyWeight(c.n), "a body of %d bytes", c.n)
+	}
 }
