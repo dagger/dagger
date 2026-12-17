@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"path/filepath"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -353,7 +354,7 @@ func TestModuleNestedListOfInlineObjectsKeepsItsItems(t *testing.T) {
 	ctx := e.session("session-1")
 	list, err := e.attach(ctx, "session-1").Select(ctx, e.srv, Selector{Field: "objs"})
 	assert.NilError(t, err)
-	assert.Assert(t, inlineHasNoRows(list), "attaching the list gave an item a row")
+	assert.Equal(t, 0, e.itemRows(), "attaching the list made a row for an item")
 	assert.DeepEqual(t, [][]string{{"a", "b"}, {"c"}}, readNested(t, ctx, list))
 	e.requireNoRows("session-1")
 }
@@ -477,8 +478,10 @@ func (o *listFieldOwner) AttachDependencyResults(ctx context.Context, self AnyRe
 }
 
 // A fresh owner with a list field attaches the handles of its items and owns
-// them, whether or not a client selects the field. Selecting the field makes
-// the list's row, and its items refer to the handles the owner holds.
+// them, whether or not a client selects the field. The session that made the
+// owner leaves, a second session holds the owner alone, and the handles
+// survive because the owner owns them. Selecting the field then makes the
+// list's row, and its items refer to the handles the owner holds.
 func TestModuleObjectOwnsTheHandlesOfItsListField(t *testing.T) {
 	t.Parallel()
 	e := newListItemTestEnv(t)
@@ -493,27 +496,31 @@ func TestModuleObjectOwnsTheHandlesOfItsListField(t *testing.T) {
 			return moduleStyleList(ctx, &inlineRefItem{}, items)
 		},
 	}}.Install(e.srv)
-	e.field("owner", &listFieldOwner{}, 0, func(ctx context.Context) (AnyResult, error) {
+	e.field("owner", &listFieldOwner{}, 3600, func(ctx context.Context) (AnyResult, error) {
 		return NewResultForCurrentCall(ctx, &listFieldOwner{Names: []string{"a", "b"}})
 	})
-	ctx := e.session("session-1")
-	owner, err := e.attach(ctx, "session-1").Select(ctx, e.srv, Selector{Field: "owner"})
+	s1, s2 := e.session("session-1"), e.session("session-2")
+	owner1, err := e.attach(s1, "session-1").Select(s1, e.srv, Selector{Field: "owner"})
 	assert.NilError(t, err)
-	handles := owner.Unwrap().(*listFieldOwner).handles
+	owner2, err := e.attach(s2, "session-2").Select(s2, e.srv, Selector{Field: "owner"})
+	assert.NilError(t, err)
+	assert.Assert(t, owner1.cacheSharedResult() == owner2.cacheSharedResult(), "the sessions share the owner's entry")
+	handles := owner2.Unwrap().(*listFieldOwner).handles
 	assert.Equal(t, 2, len(handles))
+	assert.NilError(t, e.c.ReleaseSession(s1, "session-1"))
 	for _, handle := range handles {
-		assert.Assert(t, e.rowExists(handle), "the owner's handle has a row")
+		assert.Assert(t, e.rowExists(handle), "the owner's handle survives the session that made it")
 	}
 	assert.Equal(t, 0, len(seen), "attaching the owner reads no item")
 
-	list, err := owner.(ObjectResult[*listFieldOwner]).Select(ctx, e.srv, Selector{Field: "items"})
+	list, err := owner2.(ObjectResult[*listFieldOwner]).Select(s2, e.srv, Selector{Field: "items"})
 	assert.NilError(t, err)
-	assert.DeepEqual(t, []string{"a", "b"}, readFlat(t, ctx, list))
+	assert.DeepEqual(t, []string{"a", "b"}, readFlat(t, s2, list))
 	assert.Equal(t, 2, len(seen))
 	for i, handle := range seen {
 		assert.Assert(t, handle.cacheSharedResult() == handles[i].cacheSharedResult(), "item %d refers to the owner's handle", i+1)
 	}
-	e.requireNoRows("session-1")
+	e.requireNoRows("session-2")
 }
 
 // readNestedOptional reads a list of optional lists; an absent one is nil.
@@ -782,28 +789,20 @@ func TestModuleListItemKeepsItsReferenceToItselfAfterRestart(t *testing.T) {
 	}
 }
 
-// inlineHasNoRows reports whether no item of a list, at any depth, has a row of
-// its own.
-func inlineHasNoRows(list AnyResult) bool {
-	arr, ok := UnwrapAs[DynamicResultArrayOutput](list)
-	if !ok {
-		return true
-	}
-	for _, item := range arr.Values {
-		if item == nil {
-			continue
-		}
-		if present, ok := item.DerefValue(); !ok || present == nil {
-			continue
-		}
-		if shared := item.cacheSharedResult(); shared != nil && shared.id != 0 {
-			return false
-		}
-		if !inlineHasNoRows(item) {
-			return false
+// itemRows counts the rows the cache holds for an item of a list: a row whose
+// call has a position. A value in a list that stays detached proves nothing,
+// because the cache can make a separate row for the item.
+func (e *listItemTestEnv) itemRows() int {
+	e.t.Helper()
+	e.c.egraphMu.RLock()
+	defer e.c.egraphMu.RUnlock()
+	rows := 0
+	for _, res := range e.c.resultsByID {
+		if frame := res.loadResultCall(); frame != nil && frame.Nth != 0 {
+			rows++
 		}
 	}
-	return true
+	return rows
 }
 
 // An item that holds results is not attached as a row of its own, at any depth:
@@ -821,7 +820,7 @@ func TestModuleNestedListOfInlineChildrenGivesItsItemsNoRowAtAttach(t *testing.T
 	ctx := e.session("session-1")
 	list, err := e.attach(ctx, "session-1").Select(ctx, e.srv, Selector{Field: "holders"})
 	assert.NilError(t, err)
-	assert.Assert(t, inlineHasNoRows(list), "attaching the list gave an item a row")
+	assert.Equal(t, 0, e.itemRows(), "attaching the list made a row for an item")
 	var got [][]string
 	for i := 1; i <= 2; i++ {
 		row, err := list.NthValue(ctx, i)
@@ -837,6 +836,7 @@ func TestModuleNestedListOfInlineChildrenGivesItsItemsNoRowAtAttach(t *testing.T
 		got = append(got, names)
 	}
 	assert.DeepEqual(t, [][]string{{"a/child-a/handle-child-a", "b/child-b/handle-child-b"}, {"c/child-c/handle-child-c"}}, got)
+	assert.Equal(t, 5, e.itemRows(), "reading made a row for each of the two inner lists and the three items")
 	e.requireNoRows("session-1")
 }
 
@@ -878,11 +878,12 @@ func TestModuleListItemReferenceNamesItsOwnRow(t *testing.T) {
 			list2, err := e.attach(s2, "session-2").Select(s2, e.srv, Selector{Field: "refs"})
 			assert.NilError(t, err)
 			assert.Assert(t, list1.cacheSharedResult() == list2.cacheSharedResult(), "the sessions share the list's entry")
-			assert.Assert(t, inlineHasNoRows(list1))
+			assert.Equal(t, 0, e.itemRows(), "attaching the list made a row for an item")
 
 			row1, obj1 := readItem(s1, list1)
 			assert.Assert(t, obj1.Base != nil, "the item refers to itself")
 			assert.Assert(t, obj1.Base.cacheSharedResult() == row1.cacheSharedResult(), "the reference names the item's row")
+			assert.Assert(t, obj1.Base.Unwrap() == Typed(obj1), "the reference unwraps to the item, not to its optional")
 
 			// The first session leaves, and its row goes with it. The list stays,
 			// for the second session.
@@ -894,6 +895,7 @@ func TestModuleListItemReferenceNamesItsOwnRow(t *testing.T) {
 			assert.Assert(t, obj2 != obj1, "each row has its own copy of the item")
 			assert.Assert(t, obj2.Base != nil)
 			assert.Assert(t, obj2.Base.cacheSharedResult() == row2.cacheSharedResult(), "the reference names the second row, not the first")
+			assert.Assert(t, obj2.Base.Unwrap() == Typed(obj2), "the reference unwraps to the item, not to its optional")
 			assert.Assert(t, e.rowExists(obj2.Base))
 			e.requireNoRows("session-2")
 		})
@@ -918,6 +920,115 @@ func TestObjectResultSelectRefusesNth(t *testing.T) {
 	assert.NilError(t, e.srv.Select(ctx, parent, &item, Selector{Field: "strs", Nth: 2}))
 	assert.Equal(t, "b", item.String())
 	e.requireNoRows("session-1")
+}
+
+// holderNames reads the names of the holderObjs of a list of lists, the way a
+// query does, one item at a time. It returns an error and doesn't fail the
+// test, so goroutines can use it.
+func holderNames(ctx context.Context, list AnyResult) ([][]string, error) {
+	var out [][]string
+	for i := 1; i <= list.Unwrap().(Enumerable).Len(); i++ {
+		row, err := list.NthValue(ctx, i)
+		if err != nil {
+			return nil, err
+		}
+		inner, present := row.DerefValue()
+		if !present {
+			out = append(out, nil)
+			continue
+		}
+		var names []string
+		for j := 1; j <= inner.Unwrap().(Enumerable).Len(); j++ {
+			item, err := inner.NthValue(ctx, j)
+			if err != nil {
+				return nil, err
+			}
+			obj, ok := UnwrapAs[*holderObj](item)
+			if !ok {
+				return nil, fmt.Errorf("item is %T", item.Unwrap())
+			}
+			names = append(names, obj.Name+"/"+obj.child.Name)
+		}
+		out = append(out, names)
+	}
+	return out, nil
+}
+
+// The borrow that the row of an item takes from its list belongs to the read.
+// Two sessions share one outer list. The first reads a present optional inner
+// list and an inline object in it, then leaves, and its rows go with it. The
+// second reads the same positions and gets rows of its own, which borrow from
+// its own inner row and not from the first session's.
+func TestModuleListItemBorrowIsLocalToTheRead(t *testing.T) {
+	t.Parallel()
+	e := newListItemTestEnv(t)
+	Fields[*holderObj]{}.Install(e.srv)
+	inner := DynamicResultArrayOutput{Elem: &holderObj{}}
+	optional := DynamicNullable{Elem: inner}
+	e.field("holders", DynamicResultArrayOutput{Elem: optional}, 3600, func(ctx context.Context) (AnyResult, error) {
+		holder := func(name string) *holderObj { return &holderObj{Name: name, ChildName: "child-" + name} }
+		return moduleStyleList(ctx, optional, []any{presentItem{[]any{holder("a"), holder("b")}}, absentItem{}})
+	})
+	s1, s2 := e.session("session-1"), e.session("session-2")
+	list1, err := e.attach(s1, "session-1").Select(s1, e.srv, Selector{Field: "holders"})
+	assert.NilError(t, err)
+	list2, err := e.attach(s2, "session-2").Select(s2, e.srv, Selector{Field: "holders"})
+	assert.NilError(t, err)
+	assert.Assert(t, list1.cacheSharedResult() == list2.cacheSharedResult(), "the sessions share the list's entry")
+	want := [][]string{{"a/child-a", "b/child-b"}, nil}
+	got, err := holderNames(s1, list1)
+	assert.NilError(t, err)
+	assert.DeepEqual(t, want, got)
+	assert.NilError(t, e.c.ReleaseSession(s1, "session-1"))
+	got, err = holderNames(s2, list2)
+	assert.NilError(t, err)
+	assert.DeepEqual(t, want, got)
+	e.requireNoRows("session-2")
+}
+
+// Sessions that read the same positions of one list at the same moment get the
+// items at those positions, each with rows of its own, and share no state in
+// the list's inline items: the race detector sees none.
+func TestModuleListConcurrentFirstReadsOfOneItem(t *testing.T) {
+	t.Parallel()
+	e := newListItemTestEnv(t)
+	Fields[*holderObj]{}.Install(e.srv)
+	inner := DynamicResultArrayOutput{Elem: &holderObj{}}
+	e.field("holders", DynamicResultArrayOutput{Elem: inner}, 3600, func(ctx context.Context) (AnyResult, error) {
+		holder := func(name string) *holderObj { return &holderObj{Name: name, ChildName: "child-" + name} }
+		return moduleStyleList(ctx, inner, []any{[]any{holder("a"), holder("b")}, []any{holder("c")}})
+	})
+	const readers = 8
+	ctxs := make([]context.Context, readers)
+	ids := make([]string, readers)
+	lists := make([]AnyResult, readers)
+	for i := range readers {
+		ids[i] = fmt.Sprintf("session-%d", i)
+		ctxs[i] = e.session(ids[i])
+		list, err := e.attach(ctxs[i], ids[i]).Select(ctxs[i], e.srv, Selector{Field: "holders"})
+		assert.NilError(t, err)
+		lists[i] = list
+		assert.Assert(t, list.cacheSharedResult() == lists[0].cacheSharedResult(), "the sessions share the list's entry")
+	}
+	got := make([][][]string, readers)
+	errs := make([]error, readers)
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for i := range readers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			got[i], errs[i] = holderNames(ctxs[i], lists[i])
+		}()
+	}
+	close(start)
+	wg.Wait()
+	for i := range readers {
+		assert.NilError(t, errs[i])
+		assert.DeepEqual(t, [][]string{{"a/child-a", "b/child-b"}, {"c/child-c"}}, got[i])
+	}
+	e.requireNoRows(ids...)
 }
 
 // newLoadableEnv is a cache whose server can execute an ID from the root: the
