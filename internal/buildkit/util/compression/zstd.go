@@ -7,10 +7,10 @@ import (
 	"io"
 	"runtime"
 	"sync"
-	"weak"
 
 	"github.com/containerd/containerd/v2/core/content"
 	"github.com/containerd/containerd/v2/core/images"
+	"github.com/dagger/dagger/util/compressutil"
 	"github.com/klauspost/compress/zstd"
 	ocispecs "github.com/opencontainers/image-spec/specs-go/v1"
 	"golang.org/x/sync/semaphore"
@@ -75,43 +75,10 @@ func zstdWriter(comp Config) func(io.Writer) (io.WriteCloser, error) {
 // fixed set: those the collector finds idle it frees.
 var zstdEncoders sync.Map
 
-// zstdKept keeps the idle items of one kind between frames, at most as many
-// as frames compress at once (zstdBudget), by weak pointers: the collector
-// frees those that sit idle, as it would from a sync.Pool, and no more are
-// kept than the budget, whichever core gave them back. A sync.Pool keeps
-// one item in a slot of each core's own, which no other core takes, and
-// what it held before the last collection besides, so each core made its
-// own: on a 16-core engine filling the remote cache, 35 to 41 encoders
-// were alive at once, 284 to 333 MB of their history, and as many frame
-// buffers and outputs, whether 4 frames could compress at once or 16.
-type zstdKept[T any] struct {
-	idle chan weak.Pointer[T]
-}
-
-func newZstdKept[T any]() *zstdKept[T] {
-	return &zstdKept[T]{idle: make(chan weak.Pointer[T], zstdBudget)}
-}
-
-// get takes an idle item, or returns nil when none is left.
-func (k *zstdKept[T]) get() *T {
-	for {
-		select {
-		case idle := <-k.idle:
-			if v := idle.Value(); v != nil {
-				return v
-			}
-		default:
-			return nil
-		}
-	}
-}
-
-// put keeps v idle, unless as many as the budget are kept already.
-func (k *zstdKept[T]) put(v *T) {
-	select {
-	case k.idle <- weak.Make(v):
-	default:
-	}
+// newZstdKept keeps the idle items of one kind between frames, at most as
+// many as frames compress at once (zstdBudget).
+func newZstdKept[T any]() *compressutil.Kept[T] {
+	return compressutil.NewKept[T](zstdBudget)
 }
 
 // zstdEncoderPools are one level's encoders, each compressing one frame at
@@ -124,7 +91,7 @@ func (k *zstdKept[T]) put(v *T) {
 // on a goroutine of its own while the next is read, on its one history.
 type zstdEncoderPools struct {
 	level           zstd.EncoderLevel
-	frames, streams *zstdKept[zstd.Encoder]
+	frames, streams *compressutil.Kept[zstd.Encoder]
 }
 
 func zstdEncodersFor(level zstd.EncoderLevel) *zstdEncoderPools {
@@ -150,8 +117,8 @@ func newZstdEncoderPools(level zstd.EncoderLevel) *zstdEncoderPools {
 // and it writes the same bytes. Each such kept encoder holds about 8 MB
 // less. The fastest level's window is half that input, so its encoders
 // keep twice their window, which the input fills.
-func (p *zstdEncoderPools) get(kept *zstdKept[zstd.Encoder]) (*zstd.Encoder, error) {
-	enc := kept.get()
+func (p *zstdEncoderPools) get(kept *compressutil.Kept[zstd.Encoder]) (*zstd.Encoder, error) {
+	enc := kept.Get()
 	if enc == nil {
 		concurrency := 1
 		if kept == p.streams {
@@ -168,9 +135,9 @@ func (p *zstdEncoderPools) get(kept *zstdKept[zstd.Encoder]) (*zstd.Encoder, err
 }
 
 // put keeps enc idle, once its frame is compressed.
-func (p *zstdEncoderPools) put(kept *zstdKept[zstd.Encoder], enc *zstd.Encoder) {
+func (p *zstdEncoderPools) put(kept *compressutil.Kept[zstd.Encoder], enc *zstd.Encoder) {
 	zstdEncoderOut(-1)
-	kept.put(enc)
+	kept.Put(enc)
 }
 
 // zstdBuffers keeps a layer writer's buffers of zstdFrameSize between
@@ -179,7 +146,7 @@ var zstdBuffers = newZstdKept[[]byte]()
 
 func getZstdBuffer() []byte {
 	zstdBufferOut(1)
-	if b := zstdBuffers.get(); b != nil {
+	if b := zstdBuffers.Get(); b != nil {
 		return (*b)[:0]
 	}
 	return make([]byte, 0, zstdFrameSize)
@@ -191,7 +158,7 @@ func putZstdBuffer(b []byte) {
 	}
 	zstdBufferOut(-1)
 	b = b[:0]
-	zstdBuffers.put(&b)
+	zstdBuffers.Put(&b)
 }
 
 // zstdOutputs keeps the buffers a layer's frames are compressed into,
@@ -199,7 +166,7 @@ func putZstdBuffer(b []byte) {
 var zstdOutputs = newZstdKept[[]byte]()
 
 func getZstdOutput() []byte {
-	if b := zstdOutputs.get(); b != nil {
+	if b := zstdOutputs.Get(); b != nil {
 		return (*b)[:0]
 	}
 	return make([]byte, 0, zstdFrameSize/2)
@@ -207,7 +174,7 @@ func getZstdOutput() []byte {
 
 func putZstdOutput(b []byte) {
 	b = b[:0]
-	zstdOutputs.put(&b)
+	zstdOutputs.Put(&b)
 }
 
 // zstdSizedLimit is the largest layer a zstdLayerWriter holds back to write
