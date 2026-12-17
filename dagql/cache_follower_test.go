@@ -144,8 +144,13 @@ func liveGraphOf(c *Cache) liveGraph {
 		slices.Sort(g.postingGroups[id])
 	}
 	g.payloadBytes, g.frameBytes = c.resultPayloadBytes.Load(), c.resultFrameBytes.Load()
-	for _, res := range c.restoredTaught {
-		g.restoredTaught = append(g.restoredTaught, res.id)
+	// The entries that await taught content digests: the list a restore
+	// keeps of them (restoredTaught) is the body worker's to take, as soon as
+	// a cache that writes opens, but not a follower's.
+	for id, res := range c.resultsByID {
+		if res.taughtContent.pendingLocked() {
+			g.restoredTaught = append(g.restoredTaught, id)
+		}
 	}
 	slices.Sort(g.restoredTaught)
 	g.nextEgraphTerm = c.nextEgraphTermID
@@ -223,7 +228,7 @@ func followerTestStore(t *testing.T) (ctx context.Context, leader *Cache, path s
 
 // followerTestMerge stores a value with a dependency, and a stored part, in
 // the leader.
-func followerTestMerge(t *testing.T, ctx context.Context, leader *Cache, name string) {
+func followerTestMerge(t *testing.T, ctx context.Context, leader *Cache, name string) (uint64, uint64) {
 	t.Helper()
 	actx, a, asrv := transferTestCache(t)
 	root := persistedListTestResult(t, actx, a, asrv, name, &transferTestValue{Text: name})
@@ -233,17 +238,22 @@ func followerTestMerge(t *testing.T, ctx context.Context, leader *Cache, name st
 	stored, _, err := leader.SetStoredPart(ctx, numbers[0], testLiveOffer(), 0)
 	require.NoError(t, err)
 	require.True(t, stored)
-	other, _ := mergeTestSource(t, name+"-other", "other")
-	storedPersistenceTestMerge(t, ctx, leader, other)
+	otherBundle, _ := mergeTestSource(t, name+"-other", "other")
+	return numbers[0], storedPersistenceTestMerge(t, ctx, leader, otherBundle)[0]
 }
 
 // restoreOfCopy restores a copy of the saved store at path, as a restart would.
 func restoreOfCopy(t *testing.T, ctx context.Context, path string) *Cache {
 	t.Helper()
-	data, err := os.ReadFile(path)
-	require.NoError(t, err)
 	to := filepath.Join(t.TempDir(), "copy.db")
-	require.NoError(t, os.WriteFile(to, data, 0o600))
+	for _, suffix := range []string{"", "-wal"} {
+		data, err := os.ReadFile(path + suffix)
+		if suffix != "" && os.IsNotExist(err) {
+			continue
+		}
+		require.NoError(t, err)
+		require.NoError(t, os.WriteFile(to+suffix, data, 0o600))
+	}
 	restored, err := NewCache(ctx, to, nil, nil, WithBlobStore())
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, restored.CloseDiscardingPersistence()) })

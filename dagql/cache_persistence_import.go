@@ -126,9 +126,11 @@ func (c *Cache) importPersistedStateFrom(ctx context.Context, q *persistdb.Queri
 		c.initEgraphLocked()
 		var highestStamp uint64
 
+		c.liveEqClasses = 0
 		if err := c.installEqClassesLocked(eqClassRows, eqClassDigestRows); err != nil {
 			return err
 		}
+		c.rebuildFreeEqClassesLocked()
 
 		var maxResultID sharedResultID
 		for i := range resultRows {
@@ -222,68 +224,10 @@ func (c *Cache) importPersistedStateFrom(ctx context.Context, q *persistdb.Queri
 			}
 		}
 
-		if err := c.validateStoredOwnershipLocked(); err != nil {
-			return err
-		}
-		if err := c.restoreOfferOwnersLocked(ctx); err != nil {
-			return err
-		}
 		var finalErr error
-		finalOffers, finalErr = c.restoredFinalOffersLocked()
+		finalOffers, finalErr = c.finishRestoredResultsLocked(ctx, nil)
 		if finalErr != nil {
 			return finalErr
-		}
-		for _, res := range c.resultsByID {
-			if res.hasValue {
-				res.persistedEnvelope = nil
-			} else if env := res.persistedEnvelope; env != nil && len(env.PendingOffers) > 0 {
-				// The offers are the entry's now, which saves and captures
-				// read (attachedOffersLocked): the envelope it keeps holds
-				// none, as a merged record's doesn't
-				// (installMergedRecordLocked).
-				kept := *env
-				kept.PendingOffers = nil
-				res.persistedEnvelope = &kept
-			}
-			res.onRelease = joinOnRelease(c.resultSnapshotLeaseCleanup(res), res.onRelease)
-		}
-
-		// recomputeRequiredSessionResourcesLocked reads each dep's STORED
-		// set, so a result must be recomputed after all of its deps or a
-		// parent visited first inherits nothing from them.
-		const (
-			requiredRecomputePending = iota + 1
-			requiredRecomputeDone
-		)
-		recomputeState := make(map[sharedResultID]int, len(c.resultsByID))
-		var recomputeDepsFirst func(res *sharedResult) error
-		recomputeDepsFirst = func(res *sharedResult) error {
-			switch recomputeState[res.id] {
-			case requiredRecomputeDone:
-				return nil
-			case requiredRecomputePending:
-				return fmt.Errorf("recompute imported required session resources: dependency cycle through result %d", res.id)
-			}
-			recomputeState[res.id] = requiredRecomputePending
-			for _, depID := range res.deps {
-				dep := c.resultsByID[depID]
-				if dep == nil {
-					return fmt.Errorf("recompute imported required session resources: missing dep result %d of result %d", depID, res.id)
-				}
-				if err := recomputeDepsFirst(dep); err != nil {
-					return err
-				}
-			}
-			if _, err := c.recomputeRequiredSessionResourcesLocked(res); err != nil {
-				return fmt.Errorf("recompute imported required session resources for result %d: %w", res.id, err)
-			}
-			recomputeState[res.id] = requiredRecomputeDone
-			return nil
-		}
-		for _, res := range c.resultsByID {
-			if err := recomputeDepsFirst(res); err != nil {
-				return err
-			}
 		}
 
 		c.restoreDigestPostingsLocked()
@@ -489,6 +433,87 @@ func (c *Cache) importPersistedStateFrom(ctx context.Context, q *persistdb.Queri
 	}
 	c.persistKept = kept
 	return nil
+}
+
+// finishRestoredResultsLocked takes the steps of a restore that look at each
+// entry once the entries, their dependencies and their offers are installed,
+// for every entry (only is nil) or for the entries only names: it checks the
+// references of their records, attaches their saved offers, reads the
+// offers a completed output has made obsolete, which the caller settles
+// (settleRestoredOffers), gives each its release and recomputes the session
+// resources each requires. Requires egraphMu for writing.
+func (c *Cache) finishRestoredResultsLocked(ctx context.Context, only map[sharedResultID]struct{}) ([]restoredFinalOffer, error) {
+	if err := c.validateStoredOwnershipLocked(only); err != nil {
+		return nil, err
+	}
+	if err := c.restoreOfferOwnersLocked(ctx, only); err != nil {
+		return nil, err
+	}
+	finalOffers, err := c.restoredFinalOffersLocked(only)
+	if err != nil {
+		return nil, err
+	}
+	for res := range c.restoredResultsLocked(only) {
+		if res.hasValue {
+			res.persistedEnvelope = nil
+		} else if env := res.persistedEnvelope; env != nil && len(env.PendingOffers) > 0 {
+			// The offers are the entry's now, which saves and captures
+			// read (attachedOffersLocked): the envelope it keeps holds
+			// none, as a merged record's doesn't
+			// (installMergedRecordLocked).
+			kept := *env
+			kept.PendingOffers = nil
+			res.persistedEnvelope = &kept
+		}
+		res.onRelease = joinOnRelease(c.resultSnapshotLeaseCleanup(res), res.onRelease)
+	}
+
+	// recomputeRequiredSessionResourcesLocked reads each dep's STORED
+	// set, so a result must be recomputed after all of its deps or a
+	// parent visited first inherits nothing from them. The deps that only
+	// leaves out kept the set they were restored with.
+	const (
+		requiredRecomputePending = iota + 1
+		requiredRecomputeDone
+	)
+	visits := len(c.resultsByID)
+	if only != nil {
+		visits = len(only)
+	}
+	recomputeState := make(map[sharedResultID]int, visits)
+	var recomputeDepsFirst func(res *sharedResult) error
+	recomputeDepsFirst = func(res *sharedResult) error {
+		switch recomputeState[res.id] {
+		case requiredRecomputeDone:
+			return nil
+		case requiredRecomputePending:
+			return fmt.Errorf("recompute imported required session resources: dependency cycle through result %d", res.id)
+		}
+		recomputeState[res.id] = requiredRecomputePending
+		for _, depID := range res.deps {
+			dep := c.resultsByID[depID]
+			if dep == nil {
+				return fmt.Errorf("recompute imported required session resources: missing dep result %d of result %d", depID, res.id)
+			}
+			if _, named := only[depID]; only != nil && !named {
+				continue
+			}
+			if err := recomputeDepsFirst(dep); err != nil {
+				return err
+			}
+		}
+		if _, err := c.recomputeRequiredSessionResourcesLocked(res); err != nil {
+			return fmt.Errorf("recompute imported required session resources for result %d: %w", res.id, err)
+		}
+		recomputeState[res.id] = requiredRecomputeDone
+		return nil
+	}
+	for res := range c.restoredResultsLocked(only) {
+		if err := recomputeDepsFirst(res); err != nil {
+			return nil, err
+		}
+	}
+	return finalOffers, nil
 }
 
 // listMirrorRows lists one table of the persistence store into dst.

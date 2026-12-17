@@ -2319,25 +2319,7 @@ func (c *Cache) removeResultFromEgraphLocked(ctx context.Context, res *sharedRes
 		return
 	}
 
-	affectedOutputEqClasses := c.outputEqClassesForResultLocked(res.id)
-	for termID := range c.resultTerms.All(res.id) {
-		c.termResults.Remove(termID, res.id)
-		c.traceResultTermAssocRemoved(ctx, res.id, termID)
-	}
-	c.resultTerms.Delete(res.id)
-	c.removeResultDigestsLocked(res.id, affectedOutputEqClasses)
-	c.removeResultOutputEqClassesLocked(res.id)
-	oldFrame := res.loadResultCall()
-	if oldFrame == nil && c.traceEnabled() {
-		oldFrame, _ = res.entryFrameLocked().decode()
-	}
-	depCount := len(res.deps)
-	if c.resultsByID[res.id] == res {
-		c.releaseFrameLocked(res.loadResultCall())
-	}
-	res.dropResultCall()
-	c.deleteResultLocked(res)
-	c.traceResultRemoved(ctx, res, oldFrame, depCount)
+	affectedOutputEqClasses := c.detachResultFromEgraphLocked(ctx, res)
 
 	nowUnix := c.clockNow().Unix()
 	for outputEqID := range affectedOutputEqClasses {
@@ -2357,20 +2339,55 @@ func (c *Cache) removeResultFromEgraphLocked(ctx context.Context, res *sharedRes
 			if term == nil {
 				continue
 			}
-			c.egraphTermsByTermDigest.Remove(term.termDigest, termID)
-			for _, in := range term.inputEqIDs {
-				c.inputEqClassToTerms.Remove(in, termID)
-			}
-			c.outputEqClassToTerms.Remove(outputEqID, termID)
-			c.unuseTermLocked(term)
-			deleteCounted(c.egraphTerms, termID, &c.graphSlack.egraphTerms)
-			c.termResults.Delete(termID)
-			deleteCounted(c.termInputProvenance, termID, &c.graphSlack.termInputProvenance)
-			c.traceTermRemoved(ctx, termID)
+			c.removeTermLocked(ctx, term, outputEqID)
 		}
 		c.outputEqClassToTerms.Delete(outputEqID)
 	}
 	c.maybeResetEgraphLocked()
+}
+
+// detachResultFromEgraphLocked takes res out of the indexes its classes, terms
+// and digests keep, and unregisters it, and returns the output classes it was
+// in. The terms stay, even those that only it answered
+// (removeResultFromEgraphLocked removes them). Requires egraphMu for writing.
+func (c *Cache) detachResultFromEgraphLocked(ctx context.Context, res *sharedResult) (affectedOutputEqClasses map[eqClassID]struct{}) {
+	affectedOutputEqClasses = c.outputEqClassesForResultLocked(res.id)
+	for termID := range c.resultTerms.All(res.id) {
+		c.termResults.Remove(termID, res.id)
+		c.traceResultTermAssocRemoved(ctx, res.id, termID)
+	}
+	c.resultTerms.Delete(res.id)
+	c.removeResultDigestsLocked(res.id, affectedOutputEqClasses)
+	c.removeResultOutputEqClassesLocked(res.id)
+	oldFrame := res.loadResultCall()
+	if oldFrame == nil && c.traceEnabled() {
+		oldFrame, _ = res.entryFrameLocked().decode()
+	}
+	depCount := len(res.deps)
+	if c.resultsByID[res.id] == res {
+		c.releaseFrameLocked(res.loadResultCall())
+	}
+	res.dropResultCall()
+	c.deleteResultLocked(res)
+	c.traceResultRemoved(ctx, res, oldFrame, depCount)
+	return affectedOutputEqClasses
+}
+
+// removeTermLocked removes term from the e-graph, whose output class is the
+// root outputEqID: its entries in the term indexes, and its uses of its
+// classes. Requires egraphMu for writing.
+func (c *Cache) removeTermLocked(ctx context.Context, term *egraphTerm, outputEqID eqClassID) {
+	termID := term.id
+	c.egraphTermsByTermDigest.Remove(term.termDigest, termID)
+	for _, in := range term.inputEqIDs {
+		c.inputEqClassToTerms.Remove(in, termID)
+	}
+	c.outputEqClassToTerms.Remove(outputEqID, termID)
+	c.unuseTermLocked(term)
+	deleteCounted(c.egraphTerms, termID, &c.graphSlack.egraphTerms)
+	c.termResults.Delete(termID)
+	deleteCounted(c.termInputProvenance, termID, &c.graphSlack.termInputProvenance)
+	c.traceTermRemoved(ctx, termID)
 }
 
 func (c *Cache) maybeResetEgraphLocked() {

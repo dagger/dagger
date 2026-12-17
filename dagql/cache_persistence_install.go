@@ -18,8 +18,11 @@ import (
 // units that changed. Each requires egraphMu for writing.
 
 // installEqClassesLocked installs saved classes with their digests, each as
-// a root of its own that keeps the number it was saved under. The numbers no
-// saved class holds are free for new classes, lowest first.
+// a root of its own that keeps the number it was saved under, growing the
+// class tables to hold the highest number. A class the graph holds already
+// keeps its uses; the digests it had are the caller's to have taken away.
+// The numbers no class holds are free for new classes
+// (rebuildFreeEqClassesLocked).
 func (c *Cache) installEqClassesLocked(classRows []persistdb.MirrorEqClass, digestRows []persistdb.MirrorEqClassDigest) error {
 	var maxEqClassID eqClassID
 	for _, row := range classRows {
@@ -31,24 +34,17 @@ func (c *Cache) installEqClassesLocked(classRows []persistdb.MirrorEqClass, dige
 			maxEqClassID = eqID
 		}
 	}
-	c.egraphParents = make([]eqClassID, maxEqClassID+1)
-	c.egraphRanks = make([]uint8, maxEqClassID+1)
-	// The imported terms and entries count their uses as they come.
-	c.egraphUses = make([]uint32, maxEqClassID+1)
-	c.liveEqClasses = 0
+	if need := int(maxEqClassID) + 1; need > len(c.egraphParents) {
+		// The imported terms and entries count their uses as they come.
+		c.egraphParents = append(c.egraphParents, make([]eqClassID, need-len(c.egraphParents))...)
+		c.egraphRanks = append(c.egraphRanks, make([]uint8, need-len(c.egraphRanks))...)
+		c.egraphUses = append(c.egraphUses, make([]uint32, need-len(c.egraphUses))...)
+	}
 	for _, row := range classRows {
 		eqID := eqClassID(row.ID)
 		c.egraphParents[eqID] = eqID
 		if c.eqClassToDigests[eqID] == nil {
 			c.eqClassToDigests[eqID] = newIDSet[string]()
-		}
-	}
-	// Classes keep the numbers they were saved under; the numbers no saved
-	// class holds are free for new classes, lowest first.
-	c.freeEqClassIDs = nil
-	for id := maxEqClassID; id >= 1; id-- {
-		if c.egraphParents[id] == 0 {
-			c.freeEqClassIDs = append(c.freeEqClassIDs, id)
 		}
 	}
 
@@ -63,6 +59,7 @@ func (c *Cache) installEqClassesLocked(classRows []persistdb.MirrorEqClass, dige
 		if row.Digest == "" {
 			return fmt.Errorf("import eq_class_digest: empty digest for eq_class %d", eqID)
 		}
+		c.noteSavedClassLocked(eqID)
 		c.egraphDigestToClass[row.Digest] = eqID
 		digests := c.eqClassToDigests[eqID]
 		if digests == nil {
@@ -400,4 +397,15 @@ func (c *Cache) installResultSnapshotLinkLocked(ctx context.Context, importRunID
 	res.payloadMu.Unlock()
 	c.traceImportResultSnapshotLinkLoaded(ctx, importRunID, resultID, row.RefKey, row.Role, pathKey)
 	return nil
+}
+
+// rebuildFreeEqClassesLocked makes the free class numbers the numbers below the
+// highest class that no class holds, lowest first for the next class to take.
+func (c *Cache) rebuildFreeEqClassesLocked() {
+	c.freeEqClassIDs = nil
+	for id := eqClassID(len(c.egraphParents) - 1); id >= 1; id-- {
+		if c.egraphParents[id] == 0 {
+			c.freeEqClassIDs = append(c.freeEqClassIDs, id)
+		}
+	}
 }
