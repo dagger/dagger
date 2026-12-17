@@ -225,6 +225,21 @@ func (obj *ModuleObject) InitializeResultReference(self dagql.AnyResult) {
 	}
 }
 
+var _ dagql.ListItemReference = (*ModuleObject)(nil)
+
+// CopyWithoutResultReference returns a copy of obj for a row of its own. A
+// collection that is its own base holds a reference to the result it was
+// attached as. The copy drops that reference, so the cache can set it to the
+// copy's own row before the row is published. A distinct base is kept: it is
+// another result, which the object owns.
+func (obj *ModuleObject) CopyWithoutResultReference() dagql.Typed {
+	cp := *obj
+	if obj.CollectionBase != nil && obj.CollectionBase.Unwrap() == obj {
+		cp.CollectionBase = nil
+	}
+	return &cp
+}
+
 func (obj *ModuleObject) attachCollectionBase(self dagql.AnyResult, attach func(dagql.AnyResult) (dagql.AnyResult, error)) ([]dagql.AnyResult, error) {
 	if obj.TypeDef == nil || obj.TypeDef.Collection == nil || !obj.TypeDef.Collection.Enabled {
 		return nil, nil
