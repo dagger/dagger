@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/spf13/cobra"
@@ -95,6 +96,7 @@ func TestCloudChecksPrerequisiteCommands(t *testing.T) {
 // the operation's data or "" for an unexpected operation, and records the
 // operations it served.
 type fakeCloudChecks struct {
+	mu         sync.Mutex
 	operations []string
 	variables  map[string]map[string]any
 }
@@ -123,6 +125,8 @@ func startFakeCloudChecks(t *testing.T, respond func(operation string, variables
 				operation = "OrgByName"
 			}
 		}
+		fake.mu.Lock()
+		defer fake.mu.Unlock()
 		fake.operations = append(fake.operations, operation)
 		fake.variables[operation] = request.Variables
 		response := respond(operation, request.Variables)
@@ -162,6 +166,8 @@ func runCloudChecksOn(t *testing.T, enabled bool, repo string) (string, error) {
 // UpdateOrgRepoSettings sent.
 func requireRepoSetting(t *testing.T, fake *fakeCloudChecks, org string, want map[string]any) {
 	t.Helper()
+	fake.mu.Lock()
+	defer fake.mu.Unlock()
 	variables := fake.variables["UpdateOrgRepoSettings"]
 	require.NotNil(t, variables, "UpdateOrgRepoSettings was not called")
 	require.Equal(t, org, variables["org"])

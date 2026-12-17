@@ -50,7 +50,10 @@ func TestCloudTokenSourceProvisioning(t *testing.T) {
 	require.Contains(t, run("checks", "on", repo), "enabled")
 	requireRepoSetting(t, fake, "org", map[string]any{"repo": repo, "sourceId": "42", "runChecksOnDefaultBranch": true, "runChecksOnPullRequest": true})
 	require.Contains(t, run("checks", "on", repo), "enabled")
-	require.Equal(t, 1, writes)
+	fake.mu.Lock()
+	writesAfterEnable := writes
+	fake.mu.Unlock()
+	require.Equal(t, 1, writesAfterEnable)
 	require.Equal(t, "on", run("checks", "status", "-W", repo+"@main"))
 	require.Contains(t, run("checks", "off", repo), "disabled")
 	requireRepoSetting(t, fake, "org", map[string]any{"repo": repo, "runChecksOnDefaultBranch": false, "runChecksOnPullRequest": false, "runChecksOnBranchPush": false})
