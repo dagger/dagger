@@ -199,18 +199,63 @@ func sharesBytes(a, b []byte) bool {
 	return len(a) > 0 && len(a) == len(b) && &a[0] == &b[0]
 }
 
+// restoreTestSet is a set a Cloud sends: an object, whose payload is in its
+// record's ObjectJSON, that depends on a string, whose payload is in
+// ScalarJSON. Each record carries its parts, as a restore's set files' do, so
+// a restore leaves the records unprepared.
+func restoreTestSet(t *testing.T) ValueBundle {
+	t.Helper()
+	actx, a, asrv := transferTestCache(t)
+	root := persistedListTestResult(t, actx, a, asrv, "set-object", &transferTestValue{Text: "object"})
+	transferTestDependency(a, actx, root, persistedListTestResult(t, actx, a, asrv, "set-dep", String("dep")))
+	exported := exportTestBundle(t, actx, a, root)
+	require.Len(t, exported.Values, 2)
+
+	ctx, cloud := storedPartTestCache(t, WithBlobStore())
+	reply, err := cloud.MergeValues(ctx, "cache-a", exported)
+	require.NoError(t, err)
+	var number uint64
+	for _, value := range reply.Values {
+		for _, sent := range exported.Values {
+			if sent.Ordinal == value.Ordinal && sent.SenderNumber == uint64(root.cacheSharedResult().id) {
+				number = value.Number
+			}
+		}
+	}
+	require.NotZero(t, number)
+	got, err := cloud.StoredBundle(ctx, []uint64{number}, time.Now().Unix(), nil)
+	require.NoError(t, err)
+	bundle, err := cloneValueBundle(got.Bundle)
+	require.NoError(t, err)
+	require.Len(t, bundle.Values, 2)
+	var objects, scalars int
+	for _, value := range bundle.Values {
+		require.NotNil(t, value.Parts, "the record carries its parts")
+		if len(value.Record.Envelope.ObjectJSON) > 0 {
+			objects++
+		}
+		if len(value.Record.Envelope.ScalarJSON) > 0 {
+			scalars++
+		}
+	}
+	require.Equal(t, 1, objects)
+	require.Equal(t, 1, scalars)
+	return bundle
+}
+
 // A restore checks a part without copying the bytes of its records' payloads,
 // so that each record's JSON is in memory once: a merge's check copies them,
 // because its caller may change or reuse its input. The part is a set a Cloud
-// sends, whose records carry their parts, as a restore's set files' do, so the
-// entries the commit creates keep the part's own bytes, unprepared until their
-// first use. Nothing writes into the bytes while the part is checked, prepared
-// and committed, which a commit that prepares the part in full a second time
-// does again: the part's bytes are the same after, as the restore's caller,
-// which leaves them to the entries that keep them, needs them to be.
+// sends (restoreTestSet), as a restore's set files are: its records, an
+// object's and a string's, carry their parts, so the entries the commit
+// creates keep the part's own bytes, unprepared until their first use. Nothing
+// writes into the bytes while the part is checked, prepared and committed,
+// which a commit that prepares the part in full a second time does again: the
+// part's bytes are the same after, as the restore's caller, which leaves them
+// to the entries that keep them, needs them to be.
 func TestRestoreCheckSharesPayloadBytes(t *testing.T) {
 	t.Parallel()
-	bundle := relocateTestCloudSets(t).root
+	bundle := restoreTestSet(t)
 	want := restoreTestPayloads(bundle)
 
 	t.Run("a restore's check shares and a merge's check copies", func(t *testing.T) {
@@ -220,23 +265,27 @@ func TestRestoreCheckSharesPayloadBytes(t *testing.T) {
 		require.NoError(t, err)
 		merged, err := c.checkValueMerge(cloudCacheID, bundle, false)
 		require.NoError(t, err)
-		payloads := 0
+		var objects, scalars int
 		for i, value := range bundle.Values {
 			sent := value.Record.Envelope
-			for _, pair := range []struct{ sent, restored, merged []byte }{
-				{sent.ObjectJSON, checked.prep.bundle.Values[i].Record.Envelope.ObjectJSON, merged.bundle.Values[i].Record.Envelope.ObjectJSON},
-				{sent.ScalarJSON, checked.prep.bundle.Values[i].Record.Envelope.ScalarJSON, merged.bundle.Values[i].Record.Envelope.ScalarJSON},
+			for _, pair := range []struct {
+				sent, restored, merged []byte
+				count                  *int
+			}{
+				{sent.ObjectJSON, checked.prep.bundle.Values[i].Record.Envelope.ObjectJSON, merged.bundle.Values[i].Record.Envelope.ObjectJSON, &objects},
+				{sent.ScalarJSON, checked.prep.bundle.Values[i].Record.Envelope.ScalarJSON, merged.bundle.Values[i].Record.Envelope.ScalarJSON, &scalars},
 			} {
 				if len(pair.sent) == 0 {
 					continue
 				}
-				payloads++
+				*pair.count++
 				require.True(t, sharesBytes(pair.sent, pair.restored), "the restore's check carries the part's bytes")
 				require.False(t, sharesBytes(pair.sent, pair.merged), "a merge's check copies them")
 				require.Equal(t, pair.sent, pair.merged)
 			}
 		}
-		require.NotZero(t, payloads)
+		require.NotZero(t, objects, "an object's payload")
+		require.NotZero(t, scalars, "a scalar's payload")
 	})
 
 	for _, test := range []struct {
@@ -251,7 +300,7 @@ func TestRestoreCheckSharesPayloadBytes(t *testing.T) {
 			ctx, c, srv := transferTestCache(t)
 			var local AnyResult
 			if test.full {
-				local = persistedListTestResult(t, ctx, c, srv, "set-kept", String("kept"))
+				local = persistedListTestResult(t, ctx, c, srv, "set-dep", String("dep"))
 			}
 			prepared := 0
 			c.testTransferPlanPrepared = func(i int) error {
@@ -281,7 +330,7 @@ func TestRestoreCheckSharesPayloadBytes(t *testing.T) {
 			// Every entry the commit installed keeps the part's own bytes.
 			c.egraphMu.RLock()
 			defer c.egraphMu.RUnlock()
-			kept := 0
+			var objects, scalars int
 			for _, landed := range reply.Values {
 				for _, sent := range bundle.Values {
 					if sent.Ordinal != landed.Ordinal {
@@ -290,19 +339,23 @@ func TestRestoreCheckSharesPayloadBytes(t *testing.T) {
 					res := c.resultsByID[sharedResultID(landed.Number)]
 					require.NotNil(t, res)
 					require.NotNil(t, res.persistedEnvelope, "the record is installed unprepared")
-					for _, pair := range [][2][]byte{
-						{sent.Record.Envelope.ObjectJSON, res.persistedEnvelope.ObjectJSON},
-						{sent.Record.Envelope.ScalarJSON, res.persistedEnvelope.ScalarJSON},
+					for _, pair := range []struct {
+						sent, kept []byte
+						count      *int
+					}{
+						{sent.Record.Envelope.ObjectJSON, res.persistedEnvelope.ObjectJSON, &objects},
+						{sent.Record.Envelope.ScalarJSON, res.persistedEnvelope.ScalarJSON, &scalars},
 					} {
-						if len(pair[0]) == 0 {
+						if len(pair.sent) == 0 {
 							continue
 						}
-						kept++
-						require.True(t, sharesBytes(pair[0], pair[1]), "the entry keeps the part's bytes")
+						*pair.count++
+						require.True(t, sharesBytes(pair.sent, pair.kept), "the entry keeps the part's bytes")
 					}
 				}
 			}
-			require.NotZero(t, kept)
+			require.NotZero(t, objects, "an object's payload")
+			require.NotZero(t, scalars, "a scalar's payload")
 		})
 	}
 }
