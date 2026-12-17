@@ -2775,8 +2775,10 @@ grep -q 'var versionAnnotation = ocispecs.AnnotationVersion + "-test"' /app/.dag
 	// the first call, on a repeat call from the engine's own memory and on a
 	// call after a restart, from what the first engine saved. Every item
 	// differs from every other, so an item answered with another's value
-	// shows. The module returns strings, its own objects and core files,
-	// which the cache treats as items of different kinds.
+	// shows. The module returns a list of lists of strings, an owner that
+	// holds lists of its own objects, which hold core files, and a list of
+	// collections. The SDK reads the owner's list of lists and each
+	// collection, from what the engine sends back.
 	t.Run("a list of lists a module returns keeps its items across a repeat call and a restart", func(ctx context.Context, t *testctx.T) {
 		c := connect(ctx, t)
 		stateKey := "persist-nested-list-state-" + rand.Text()
@@ -2784,8 +2786,9 @@ grep -q 'var versionAnnotation = ocispecs.AnnotationVersion + "-test"' /app/.dag
 
 		reads := []struct{ name, query, want string }{
 			{"strings", `{ strs }`, `{"strs": [["a", "b"], ["c"]]}`},
-			{"module objects", `{ objs { name } }`, `{"objs": [[{"name": "a"}, {"name": "b"}], [{"name": "c"}]]}`},
-			{"core files", `{ files { name contents } }`, `{"files": [[{"name": "a.txt", "contents": "a"}, {"name": "b.txt", "contents": "b"}], [{"name": "c.txt", "contents": "c"}]]}`},
+			{"an owner's list of objects", `{ owner { pairs { name file { contents } } } }`, `{"owner": {"pairs": [{"name": "p", "file": {"contents": "P"}}, {"name": "q", "file": {"contents": "Q"}}]}}`},
+			{"an owner's list of lists of objects, read by the SDK", `{ owner { describe } }`, `{"owner": {"describe": "a:A,b:B|c:C"}}`},
+			{"collections, read by the SDK", `{ colls { joined } }`, `{"colls": [{"joined": "a,b"}, {"joined": "c"}]}`},
 		}
 		// Each read is a new session, so a repeat is answered by the cache,
 		// not by the session's own state. A failed read is reported with the
@@ -2797,10 +2800,10 @@ grep -q 'var versionAnnotation = ocispecs.AnnotationVersion + "-test"' /app/.dag
 					WithEnvVariable("CACHE_BUST", rand.Text()).
 					With(daggerQueryAt(".", read.query)).
 					Stdout(ctx)
-				if !assert.NoError(t, err, "%s: a list of lists of %s", step, read.name) {
+				if !assert.NoError(t, err, "%s: %s", step, read.name) {
 					continue
 				}
-				assert.JSONEq(t, read.want, out, "%s: a list of lists of %s", step, read.name)
+				assert.JSONEq(t, read.want, out, "%s: %s", step, read.name)
 			}
 		}
 		// logItems prints the call of every item the engine holds: the
@@ -2815,7 +2818,7 @@ grep -q 'var versionAnnotation = ocispecs.AnnotationVersion + "-test"' /app/.dag
 			sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
 			for _, id := range ids {
 				call := rows[id].Call
-				if call == nil || call.Nth == 0 || (call.Field != "strs" && call.Field != "objs" && call.Field != "files") {
+				if call == nil || call.Nth == 0 || (call.Field != "strs" && call.Field != "pairs" && call.Field != "grid" && call.Field != "colls") {
 					continue
 				}
 				var receiver uint64
