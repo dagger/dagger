@@ -1317,6 +1317,20 @@ func (c *Cache) claimLookupHitLocked(ctx context.Context, sessionID string, retR
 	return hitShared, trackedCount, hitShared.requiredSessionResourcesGen.Load(), nil
 }
 
+// claimedHit is a cache hit chosen for one session whose ownership of the hit
+// is recorded. finishHit completes it into a served result.
+type claimedHit struct {
+	res    AnyResult
+	shared *sharedResult
+	// trackedCount is the session's tracked-result count after the claim.
+	trackedCount int
+	// requiredGen is the hit's requirement generation, captured in the same
+	// critical section that selected it.
+	requiredGen uint64
+	// persistedEdgeExpiresAtUnix is the expiry the hit's persisted edge takes.
+	persistedEdgeExpiresAtUnix int64
+}
+
 func (c *Cache) lookupCacheForRequest(
 	ctx context.Context,
 	sessionID string,
@@ -1333,8 +1347,30 @@ func (c *Cache) lookupCacheForRequest(
 	if resolver == nil {
 		return nil, false, errors.New("lookup cache for request: type resolver is nil")
 	}
+	hit, err := c.selectAndClaim(ctx, sessionID, req, requestDigest, requestSelf, requestInputs, requestInputRefs)
+	if err != nil || hit == nil {
+		return nil, false, err
+	}
+	return c.finishHit(ctx, sessionID, resolver, req, hit)
+}
+
+// selectAndClaim looks the request up for the session and, on a hit, records
+// the session's ownership of the chosen result. A miss returns a nil hit and
+// no error. The hit still has to be loaded and checked, which finishHit does.
+func (c *Cache) selectAndClaim(
+	ctx context.Context,
+	sessionID string,
+	req *CallRequest,
+	requestDigest digest.Digest,
+	requestSelf digest.Digest,
+	requestInputs []digest.Digest,
+	requestInputRefs []ResultCallStructuralInputRef,
+) (*claimedHit, error) {
+	if sessionID == "" {
+		return nil, errors.New("lookup cache for request: empty session ID")
+	}
 	if req == nil || req.ResultCall == nil {
-		return nil, false, nil
+		return nil, nil
 	}
 
 	// Most lookups are a miss or a plain recipe-digest hit. Neither changes
@@ -1345,7 +1381,7 @@ func (c *Cache) lookupCacheForRequest(
 	retRes, hit, persistedEdgeExpiresAtUnix, needsWrite, err := c.lookupCacheForRequestLocked(ctx, sessionID, req, requestDigest, requestSelf, requestInputs, requestInputRefs, true)
 	if err != nil || (!hit && !needsWrite) {
 		readHold.Unlock()
-		return retRes, hit, err
+		return nil, err
 	}
 	var (
 		hitShared              *sharedResult
@@ -1365,12 +1401,32 @@ func (c *Cache) lookupCacheForRequest(
 		}
 		c.egraphMu.Unlock()
 		if err == nil && !hit {
-			return retRes, false, nil
+			return nil, nil
 		}
 	}
 	if err != nil {
-		return nil, false, err
+		return nil, err
 	}
+	return &claimedHit{
+		res:                        retRes,
+		shared:                     hitShared,
+		trackedCount:               trackedCount,
+		requiredGen:                requiredGenAtSelection,
+		persistedEdgeExpiresAtUnix: persistedEdgeExpiresAtUnix,
+	}, nil
+}
+
+// finishHit loads a claimed hit, rechecks that the session still satisfies
+// its requirements and refreshes its persisted edge. It reports a miss, with
+// no error, when the hit cannot be served and the call has to run instead.
+func (c *Cache) finishHit(
+	ctx context.Context,
+	sessionID string,
+	resolver TypeResolver,
+	req *CallRequest,
+	hit *claimedHit,
+) (AnyResult, bool, error) {
+	hitShared := hit.shared
 
 	// From here on the hit's own work gathers what it waits for and what
 	// its load decodes, for its span (CacheDecision.HitLoad).
@@ -1379,7 +1435,7 @@ func (c *Cache) lookupCacheForRequest(
 		ev.hitLoad = &hitLoad{}
 		ctx = withHitLoad(ctx, ev.hitLoad)
 	}
-	loadedHit, err := c.ensurePersistedHitValueLoaded(ctx, resolver, retRes)
+	loadedHit, err := c.ensurePersistedHitValueLoaded(ctx, resolver, hit.res)
 	if ev != nil && err == nil {
 		ev.HitLoadedAtUnixNano = time.Now().UnixNano()
 	}
@@ -1410,7 +1466,7 @@ func (c *Cache) lookupCacheForRequest(
 	if c.testBeforeServeRequirementRecheck != nil {
 		c.testBeforeServeRequirementRecheck(hitShared)
 	}
-	if !c.sessionStillSatisfiesResourceRequirements(ctx, sessionID, hitShared, requiredGenAtSelection) {
+	if !c.sessionStillSatisfiesResourceRequirements(ctx, sessionID, hitShared, hit.requiredGen) {
 		// The required set grew after this hit was selected (an attached or
 		// late explicit dep carried requirements), so serving would hand
 		// the session a result it no longer satisfies. Fall through to the
@@ -1431,20 +1487,20 @@ func (c *Cache) lookupCacheForRequest(
 		if ev != nil {
 			ev.Persisted = !hitShared.persistDeclined
 		}
-		readHold = c.lookupReadLockGraph(ctx)
-		unchanged := hitShared.persistDeclined || c.persistedEdgeUpsertUnchangedLocked(hitShared, persistedEdgeExpiresAtUnix)
+		readHold := c.lookupReadLockGraph(ctx)
+		unchanged := hitShared.persistDeclined || c.persistedEdgeUpsertUnchangedLocked(hitShared, hit.persistedEdgeExpiresAtUnix)
 		readHold.Unlock()
 		if !unchanged {
 			c.lookupLockGraph(ctx)
 			if !hitShared.persistDeclined {
-				c.upsertPersistedEdgeLocked(ctx, hitShared, persistedEdgeExpiresAtUnix, false)
+				c.upsertPersistedEdgeLocked(ctx, hitShared, hit.persistedEdgeExpiresAtUnix, false)
 			}
 			c.egraphMu.Unlock()
 		}
 	}
 
 	if c.traceEnabled() {
-		c.traceSessionResultTracked(ctx, sessionID, loadedHit, true, trackedCount)
+		c.traceSessionResultTracked(ctx, sessionID, loadedHit, true, hit.trackedCount)
 	}
 	return loadedHit, true, nil
 }
