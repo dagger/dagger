@@ -128,6 +128,305 @@ func (r *PythonClientPayload) AsNode() Node {
 	return new(NodeClient).WithGraphQLQuery(r.query)
 }
 
+// a DateTime as seen on a clock at a fixed UTC offset: its calendar date and time
+// of day there
+type PythonClientPayloadLocalDateTime struct { // python-client-payload (../../:0:0)
+	query *querybuilder.Selection
+	// refetchID is set when this object is built through a field marked
+	// @reevaluate: it fetches its ID on every use, so each use evaluates that
+	// field again.
+	refetchID bool
+
+	dateTime      *string
+	day           *int
+	dayKey        *string
+	hour          *int
+	id            *ID
+	millisecond   *int
+	minute        *int
+	month         *int
+	monthName     *string
+	offsetMinutes *int
+	second        *int
+	string_       *string
+	weekday       *int
+	weekdayName   *string
+	year          *int
+}
+type WithPythonClientPayloadLocalDateTimeFunc func(r *PythonClientPayloadLocalDateTime) *PythonClientPayloadLocalDateTime
+
+// With calls the provided function with current PythonClientPayloadLocalDateTime.
+//
+// This is useful for reusability and readability by not breaking the calling chain.
+func (r *PythonClientPayloadLocalDateTime) With(f WithPythonClientPayloadLocalDateTimeFunc) *PythonClientPayloadLocalDateTime {
+	return f(r)
+}
+
+func (r *PythonClientPayloadLocalDateTime) WithGraphQLQuery(q *querybuilder.Selection) *PythonClientPayloadLocalDateTime {
+	return &PythonClientPayloadLocalDateTime{
+		query: q,
+		// The query's origin is unknown: it may go through a field that
+		// must be reevaluated.
+		refetchID: true,
+	}
+}
+
+// the instant
+func (r *PythonClientPayloadLocalDateTime) DateTime(ctx context.Context) (string, error) { // python-client-payload (../../:0:0)
+	if r.dateTime != nil {
+		return *r.dateTime, nil
+	}
+	q := r.query.Select("dateTime")
+
+	var response string
+
+	q = q.Bind(&response)
+	return response, q.Execute(ctx)
+}
+
+// the day of the month, from 1
+func (r *PythonClientPayloadLocalDateTime) Day(ctx context.Context) (int, error) { // python-client-payload (../../:0:0)
+	if r.day != nil {
+		return *r.day, nil
+	}
+	q := r.query.Select("day")
+
+	var response int
+
+	q = q.Bind(&response)
+	return response, q.Execute(ctx)
+}
+
+// the date as YYYY-MM-DD: a key for bucketing times by local day
+func (r *PythonClientPayloadLocalDateTime) DayKey(ctx context.Context) (string, error) { // python-client-payload (../../:0:0)
+	if r.dayKey != nil {
+		return *r.dayKey, nil
+	}
+	q := r.query.Select("dayKey")
+
+	var response string
+
+	q = q.Bind(&response)
+	return response, q.Execute(ctx)
+}
+
+// the hour, 0 through 23
+func (r *PythonClientPayloadLocalDateTime) Hour(ctx context.Context) (int, error) { // python-client-payload (../../:0:0)
+	if r.hour != nil {
+		return *r.hour, nil
+	}
+	q := r.query.Select("hour")
+
+	var response int
+
+	q = q.Bind(&response)
+	return response, q.Execute(ctx)
+}
+
+// A unique identifier for this PythonClientPayloadLocalDateTime.
+func (r *PythonClientPayloadLocalDateTime) ID(ctx context.Context) (ID, error) {
+	if r.id != nil {
+		return *r.id, nil
+	}
+	q := r.query.Select("id")
+
+	var response ID
+
+	q = q.Bind(&response)
+	if r.refetchID {
+		return response, q.Execute(ctx)
+	}
+	return memoizedID(ctx, r.query, func() (ID, error) {
+		err := q.Execute(ctx)
+		return response, err
+	})
+}
+
+// XXX_GraphQLType is an internal function. It returns the native GraphQL type name
+func (r *PythonClientPayloadLocalDateTime) XXX_GraphQLType() string {
+	return "PythonClientPayloadLocalDateTime"
+}
+
+// XXX_GraphQLIDType is an internal function. It returns the native GraphQL type name for the ID of this object
+func (r *PythonClientPayloadLocalDateTime) XXX_GraphQLIDType() string {
+	return "ID"
+}
+
+// XXX_GraphQLID is an internal function. It returns the underlying type ID
+func (r *PythonClientPayloadLocalDateTime) XXX_GraphQLID(ctx context.Context) (string, error) {
+	id, err := r.ID(ctx)
+	if err != nil {
+		return "", err
+	}
+	return string(id), nil
+}
+
+func (r *PythonClientPayloadLocalDateTime) MarshalJSON() ([]byte, error) {
+	id, err := r.ID(marshalCtx)
+	if err != nil {
+		return nil, err
+	}
+	return json.Marshal(id)
+}
+func (r *PythonClientPayloadLocalDateTime) UnmarshalJSON(bs []byte) error {
+	var id string
+	err := json.Unmarshal(bs, &id)
+	if err != nil {
+		return err
+	}
+	*r = PythonClientPayloadLocalDateTime{query: selectNode(Connect().QueryBuilder(), id, "PythonClientPayloadLocalDateTime")}
+	return nil
+}
+
+// the millisecond, 0 through 999
+func (r *PythonClientPayloadLocalDateTime) Millisecond(ctx context.Context) (int, error) { // python-client-payload (../../:0:0)
+	if r.millisecond != nil {
+		return *r.millisecond, nil
+	}
+	q := r.query.Select("millisecond")
+
+	var response int
+
+	q = q.Bind(&response)
+	return response, q.Execute(ctx)
+}
+
+// the minute, 0 through 59
+func (r *PythonClientPayloadLocalDateTime) Minute(ctx context.Context) (int, error) { // python-client-payload (../../:0:0)
+	if r.minute != nil {
+		return *r.minute, nil
+	}
+	q := r.query.Select("minute")
+
+	var response int
+
+	q = q.Bind(&response)
+	return response, q.Execute(ctx)
+}
+
+// the month, 1 (January) through 12
+func (r *PythonClientPayloadLocalDateTime) Month(ctx context.Context) (int, error) { // python-client-payload (../../:0:0)
+	if r.month != nil {
+		return *r.month, nil
+	}
+	q := r.query.Select("month")
+
+	var response int
+
+	q = q.Bind(&response)
+	return response, q.Execute(ctx)
+}
+
+// the month's English name, January through December
+func (r *PythonClientPayloadLocalDateTime) MonthName(ctx context.Context) (string, error) { // python-client-payload (../../:0:0)
+	if r.monthName != nil {
+		return *r.monthName, nil
+	}
+	q := r.query.Select("monthName")
+
+	var response string
+
+	q = q.Bind(&response)
+	return response, q.Execute(ctx)
+}
+
+// minutes the clock is ahead of UTC, negative behind it; construction raises
+// unless it is within ±23:59 and the local time within the years 0000 through
+// 9999
+func (r *PythonClientPayloadLocalDateTime) OffsetMinutes(ctx context.Context) (int, error) { // python-client-payload (../../:0:0)
+	if r.offsetMinutes != nil {
+		return *r.offsetMinutes, nil
+	}
+	q := r.query.Select("offsetMinutes")
+
+	var response int
+
+	q = q.Bind(&response)
+	return response, q.Execute(ctx)
+}
+
+// the second, 0 through 59
+func (r *PythonClientPayloadLocalDateTime) Second(ctx context.Context) (int, error) { // python-client-payload (../../:0:0)
+	if r.second != nil {
+		return *r.second, nil
+	}
+	q := r.query.Select("second")
+
+	var response int
+
+	q = q.Bind(&response)
+	return response, q.Execute(ctx)
+}
+
+// the start of this local day (midnight at this offset), as a LocalDateTime
+func (r *PythonClientPayloadLocalDateTime) StartOfDay() *PythonClientPayloadLocalDateTime { // python-client-payload (../../:0:0)
+	q := r.query.Select("startOfDay")
+
+	return &PythonClientPayloadLocalDateTime{
+		query:     q,
+		refetchID: r.refetchID,
+	}
+}
+
+// the time as RFC 3339 text at this offset (Z for UTC), with milliseconds
+// only when there are any
+func (r *PythonClientPayloadLocalDateTime) String(ctx context.Context) (string, error) { // python-client-payload (../../:0:0)
+	if r.string_ != nil {
+		return *r.string_, nil
+	}
+	q := r.query.Select("string")
+
+	var response string
+
+	q = q.Bind(&response)
+	return response, q.Execute(ctx)
+}
+
+// the day of the week, 0 (Sunday) through 6 (Saturday)
+func (r *PythonClientPayloadLocalDateTime) Weekday(ctx context.Context) (int, error) { // python-client-payload (../../:0:0)
+	if r.weekday != nil {
+		return *r.weekday, nil
+	}
+	q := r.query.Select("weekday")
+
+	var response int
+
+	q = q.Bind(&response)
+	return response, q.Execute(ctx)
+}
+
+// the weekday's English name, Sunday through Saturday
+func (r *PythonClientPayloadLocalDateTime) WeekdayName(ctx context.Context) (string, error) { // python-client-payload (../../:0:0)
+	if r.weekdayName != nil {
+		return *r.weekdayName, nil
+	}
+	q := r.query.Select("weekdayName")
+
+	var response string
+
+	q = q.Bind(&response)
+	return response, q.Execute(ctx)
+}
+
+// the year, 0 through 9999
+func (r *PythonClientPayloadLocalDateTime) Year(ctx context.Context) (int, error) { // python-client-payload (../../:0:0)
+	if r.year != nil {
+		return *r.year, nil
+	}
+	q := r.query.Select("year")
+
+	var response int
+
+	q = q.Bind(&response)
+	return response, q.Execute(ctx)
+}
+
+// AsNode returns this PythonClientPayloadLocalDateTime as a Node.
+// This is a local type conversion — no GraphQL call.
+func (r *PythonClientPayloadLocalDateTime) AsNode() Node {
+	return new(NodeClient).WithGraphQLQuery(r.query)
+}
+
 // The Python client payload: the files that the engine image ships for Python.
 func (r *Query) PythonClientPayload(ws *Workspace) *PythonClientPayload { // python-client-payload (../../:0:0)
 	assertNotNil("ws", ws)

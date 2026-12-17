@@ -2,6 +2,6 @@
   "version": 1,
   "files": {
     "dagger.gen.go": "d11d53e1e747c840e35cdc024831749cee80362a07438985f15ee002b9dff3bd",
-    "tini.gen.go": "c46a584d8098ca82b4e466b34be1fab54ef851c844cc6656d7689ca80f3b0781"
+    "tini.gen.go": "27ed4f6ee3521d4dc8bf41cc0c0b58b419bd10934afd36167661ea85d2402786"
   }
 }
