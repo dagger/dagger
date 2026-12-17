@@ -92,6 +92,13 @@ type CallRequest struct {
 	// internal CallRequest constructions that never pass through AroundFunc
 	// leave it nil.
 	CacheEvidence *CacheDecision
+
+	// inlineBorrow is the host that the row of a ListItem read borrows its
+	// value from, when the list holds the item inline and the item's attach
+	// hook already ran with the list's. It belongs to the read, and not to the
+	// item, which every reader of the list shares. Like ReceiverTypeName it is
+	// request-only carrier state, never digested and never persisted.
+	inlineBorrow *PartHost
 }
 
 func (req *CallRequest) Clone() *CallRequest {
@@ -117,6 +124,7 @@ func (req *CallRequest) Clone() *CallRequest {
 		PassthroughTelemetry: req.PassthroughTelemetry,
 		NoTelemetry:          req.NoTelemetry,
 		ReceiverTypeName:     req.ReceiverTypeName,
+		inlineBorrow:         req.inlineBorrow,
 		// CacheEvidence is deliberately NOT carried over: it is per-invocation
 		// state owned by the one AroundFunc-wrapped invocation that allocated
 		// it; a cloned request is a different (or internal) invocation and

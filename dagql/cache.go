@@ -5798,22 +5798,27 @@ func (r Result[T]) NthValue(ctx context.Context, nth int) (ret AnyResult, rerr e
 		return nil, fmt.Errorf("load %dth value from %T: current dagql cache: %w", nth, self, err)
 	}
 	if child := detached.cacheSharedResult(); child != nil {
+		// The borrow belongs to this read. The item is shared by every reader
+		// of the list, so nothing is stored on it.
 		if binding, ok := UnwrapAs[HasPartHostBinding](detached); ok {
-			child.inlineBorrow = binding.PartHostBinding()
+			req.inlineBorrow = binding.PartHostBinding()
 		}
-		if child.inlineBorrow == nil {
+		if req.inlineBorrow == nil && child.inlineBorrow == nil {
 			// An item of a module's list that holds results stays inline in
 			// the list, and its attach hook ran when the list was attached,
 			// so its row borrows the list's value and the cache doesn't run
-			// the hook again.
-			_, list := UnwrapAs[Enumerable](detached)
-			_, moduleList := any(self).(DynamicResultArrayOutput)
-			if list || (moduleList && holdsResults(detached)) {
-				host := cache.partHostFor(r.shared)
-				if r.shared.inlineBorrow != nil {
-					host = r.shared.inlineBorrow
+			// the hook again. A present optional is looked through.
+			item, present := detached.DerefValue()
+			if present && item != nil {
+				_, list := UnwrapAs[Enumerable](item)
+				_, moduleList := any(self).(DynamicResultArrayOutput)
+				if list || (moduleList && holdsResults(item)) {
+					host := cache.partHostFor(r.shared)
+					if r.shared.inlineBorrow != nil {
+						host = r.shared.inlineBorrow
+					}
+					req.inlineBorrow = host.at(host.path.Field("items").Index(nth - 1))
 				}
-				child.inlineBorrow = host.at(host.path.Field("items").Index(nth - 1))
 			}
 		}
 	}
@@ -9162,11 +9167,15 @@ func (c *Cache) initCompletedResult(ctx context.Context, resolver TypeResolver, 
 
 			resWasCacheBacked = true
 		} else {
-			if source := oc.val.cacheSharedResult(); source != nil && source.inlineBorrow != nil {
-				if err := c.validateInlineBorrow(source.inlineBorrow, req, oc.val); err != nil {
+			borrow := req.inlineBorrow
+			if source := oc.val.cacheSharedResult(); borrow == nil && source != nil {
+				borrow = source.inlineBorrow
+			}
+			if borrow != nil {
+				if err := c.validateInlineBorrow(borrow, req, oc.val); err != nil {
 					return err
 				}
-				oc.res.inlineBorrow = source.inlineBorrow
+				oc.res.inlineBorrow = borrow
 			}
 			rowSelf := oc.val.Unwrap()
 			var rowReference HasResultReference
@@ -9178,7 +9187,14 @@ func (c *Cache) initCompletedResult(ctx context.Context, resolver TypeResolver, 
 			}
 			oc.res.self = rowSelf
 			if rowReference != nil {
-				rowReference.InitializeResultReference(decodedResultReference(oc.res, oc.val))
+				// The reference is the row itself, as the plain value an
+				// optional item holds, and not through the optional that its
+				// declared type gives the item.
+				reference := decodedResultReference(oc.res, oc.val)
+				if plain, ok := reference.DerefValue(); ok && plain != nil {
+					reference = plain
+				}
+				rowReference.InitializeResultReference(reference)
 			}
 			oc.res.payloadBytes.Store(cachePayloadBytes(oc.res.self))
 			if shared := oc.val.cacheSharedResult(); shared != nil {
