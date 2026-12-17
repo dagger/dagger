@@ -379,10 +379,8 @@ func restoreKeptDecode(b *testing.B, encoded []byte) ValueBundle {
 	dec, err := zstd.NewReader(nil, zstd.WithDecoderConcurrency(1))
 	require.NoError(b, err)
 	defer dec.Close()
-	raw, err := dec.DecodeAll(encoded, nil)
-	require.NoError(b, err)
 	var bundle ValueBundle
-	require.NoError(b, json.Unmarshal(raw, &bundle))
+	require.NoError(b, restoreKeptDecodeBundle(dec, encoded, &bundle))
 	return bundle
 }
 
