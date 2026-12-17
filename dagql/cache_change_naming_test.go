@@ -782,6 +782,35 @@ func (r *namingReader) check(seed uint64, step int, what string) {
 	}
 }
 
+// randomEntries gives c two to four classes and four to eleven entries, each
+// class at least one, as a class the collector never noted as ended has no
+// use. An entry stores a part, marks one absent in its record, or neither,
+// and expires at one of expiries.
+func (c *namingCache) randomEntries(rng *rand.Rand, parts []string, expiries []int64) ([]eqClassID, []sharedResultID) {
+	var classes []eqClassID
+	for range 2 + rng.IntN(3) {
+		classes = append(classes, c.class())
+	}
+	var ids []sharedResultID
+	for n := range 4 + rng.IntN(8) {
+		class := classes[n%len(classes)]
+		if n >= len(classes) {
+			class = classes[rng.IntN(len(classes))]
+		}
+		id := c.entry("", class)
+		ids = append(ids, id)
+		res := c.resultsByID[id]
+		switch rng.IntN(4) {
+		case 0:
+			res.storedParts = res.storedParts.with(namingKey(parts[rng.IntN(len(parts))]), storedPart{})
+		case 1:
+			res.partFacts = &partFacts{declared: []declaredPart{{key: namingKey(parts[rng.IntN(len(parts))]), state: "absent"}}}
+		}
+		res.expiresAtUnix = expiries[rng.IntN(len(expiries))]
+	}
+	return classes, ids
+}
+
 // Over random sequences of writes, hand-backs between them, joins, entries
 // that enter and leave classes, uploads that start and end and a clock that
 // moves, no answer a reader keeps is wrong: every write that raises or lowers
@@ -795,29 +824,7 @@ func TestNamingRandomSequencesLeaveNoStaleAnswer(t *testing.T) {
 	for seed := range uint64(300) {
 		rng := rand.New(rand.NewPCG(seed, 17))
 		c := newNamingCache()
-		var classes []eqClassID
-		for range 2 + rng.IntN(3) {
-			classes = append(classes, c.class())
-		}
-		var ids []sharedResultID
-		for n := range 4 + rng.IntN(8) {
-			// Each class starts with an entry, as a class the collector
-			// never noted as ended has no use.
-			class := classes[n%len(classes)]
-			if n >= len(classes) {
-				class = classes[rng.IntN(len(classes))]
-			}
-			id := c.entry("", class)
-			ids = append(ids, id)
-			res := c.resultsByID[id]
-			switch rng.IntN(4) {
-			case 0:
-				res.storedParts = res.storedParts.with(namingKey(parts[rng.IntN(len(parts))]), storedPart{})
-			case 1:
-				res.partFacts = &partFacts{declared: []declaredPart{{key: namingKey(parts[rng.IntN(len(parts))]), state: "absent"}}}
-			}
-			res.expiresAtUnix = expiries[rng.IntN(len(expiries))]
-		}
+		classes, ids := c.randomEntries(rng, parts, expiries)
 		live := func() []sharedResultID {
 			var out []sharedResultID
 			for _, id := range ids {
