@@ -88,8 +88,11 @@ Run `dagger workspace main` to see the current selection.
 Run `dagger workspace main project-dev` to select the installed module.
 Use `dagger workspace main --unset` to clear the selection.
 
-**Migration from older versions.** Replace the deprecated `entrypoint` key in
-`dagger.toml` with `main`. Dagger still reads the old key and rewrites it on edit.
+**Migration from older versions.** Dagger still reads the deprecated
+`entrypoint` key in `[modules.<name>]` and rewrites it on edit.
+To migrate manually, rename `entrypoint` to `main`. If both keys exist,
+keep only `main`. Set it to `true` if either value was `true`. Otherwise, set it to `false`.
+
 Keep the [`[entrypoint]` table in `dagger-module.toml`](./dagger-module-toml.mdx).
 It tells Dagger how to run the module.
 
