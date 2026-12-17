@@ -4,8 +4,11 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 
+	runc "github.com/containerd/go-runc"
+	"github.com/dagger/dagger/engine/engineutil/resources"
 	enginetel "github.com/dagger/dagger/engine/telemetry"
 	"github.com/dagger/dagger/engine/wcprof"
 	resourcestypes "github.com/dagger/dagger/internal/buildkit/executor/resources/types"
@@ -149,5 +152,92 @@ func TestSetExecUsageAttrsOmitsUnknownPeak(t *testing.T) {
 		if _, ok := got["wcprof.usage.mount_helpers."+unknown]; ok {
 			t.Errorf("an unknown mount helpers' %s was reported", unknown)
 		}
+	}
+}
+
+// memoryEventsFixture lays out an exec's resource cgroup with the given
+// memory.events under a temporary root.
+func memoryEventsFixture(t *testing.T, events string) string {
+	t.Helper()
+	root := t.TempDir()
+	prev := execUsageRoot
+	execUsageRoot = root
+	t.Cleanup(func() { execUsageRoot = prev })
+	dir := filepath.Join(root, "dagger", "x")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if events != "" {
+		if err := os.WriteFile(filepath.Join(dir, "memory.events"), []byte(events), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return "/dagger/x"
+}
+
+func TestReadExecMemoryEvents(t *testing.T) {
+	path := memoryEventsFixture(t, "low 0\nhigh 0\nmax 0\noom 0\noom_kill 2\noom_group_kill 0\n")
+	got := readExecMemoryEvents(t.Context(), &execState{id: "x", resourceCgroupPath: path})
+	if got == nil || *got != (resources.MemoryEvents{OOMKill: 2}) {
+		t.Errorf("events: %+v", got)
+	}
+	// No reading, no counts: an unreadable file, and a path that isn't one.
+	path = memoryEventsFixture(t, "")
+	if got := readExecMemoryEvents(t.Context(), &execState{id: "x", resourceCgroupPath: path}); got != nil {
+		t.Errorf("a cgroup without memory.events: %+v", got)
+	}
+	if got := readExecMemoryEvents(t.Context(), &execState{id: "x", resourceCgroupPath: "system.slice:dagger:exec-1"}); got != nil {
+		t.Errorf("a systemd scope: %+v", got)
+	}
+}
+
+func TestSetExecMemoryEventsAttrs(t *testing.T) {
+	read := func(events *resources.MemoryEvents) map[string]int64 {
+		t.Helper()
+		sr, _, span := newRecordingRoot("exec.run")
+		setExecMemoryEventsAttrs(span, &execState{memoryEvents: events})
+		span.End()
+		got := map[string]int64{}
+		for _, kv := range sr.Ended()[0].Attributes() {
+			got[string(kv.Key)] = kv.Value.AsInt64()
+		}
+		return got
+	}
+	// A kill from outside the exec, and a limit inside it.
+	for _, tc := range []struct {
+		events       resources.MemoryEvents
+		oomKill, oom int64
+	}{
+		{resources.MemoryEvents{OOMKill: 1}, 1, 0},
+		{resources.MemoryEvents{OOMKill: 2, OOM: 2}, 2, 2},
+		{resources.MemoryEvents{}, 0, 0},
+	} {
+		got := read(&tc.events)
+		if len(got) != 2 || got["dagger.io/execution.memory.oom_kill"] != tc.oomKill || got["dagger.io/execution.memory.oom"] != tc.oom {
+			t.Errorf("events %+v: attributes %v", tc.events, got)
+		}
+	}
+	// Without a reading, the span has neither: absent isn't zero.
+	if got := read(nil); len(got) != 0 {
+		t.Errorf("without a reading: %v", got)
+	}
+}
+
+// An exec that the kernel's OOM killer killed fails with an error that says
+// so. An exec that exited 0 doesn't, even when a process of it was killed.
+func TestExitErrorOOM(t *testing.T) {
+	killed := &resources.MemoryEvents{OOMKill: 1}
+	err := exitError(t.Context(), "", killed, &runc.ExitError{Status: 137}, nil)
+	if err == nil || !strings.Contains(err.Error(), "exit code: 137: out of memory") {
+		t.Errorf("killed exec: %v", err)
+	}
+	for name, events := range map[string]*resources.MemoryEvents{"no kill": {}, "no reading": nil} {
+		err := exitError(t.Context(), "", events, &runc.ExitError{Status: 137}, nil)
+		if err == nil || strings.Contains(err.Error(), "out of memory") {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+	if err := exitError(t.Context(), "", killed, nil, nil); err != nil {
+		t.Errorf("exit 0 with a kill: %v", err)
 	}
 }
