@@ -83,15 +83,21 @@ source = "dang"
 
 func (ArtifactsSuite) TestSettingFunctionName(ctx context.Context, t *testctx.T) {
 	c := connect(ctx, t)
-	base := nativeWorkspaceBase(t, c).WithDirectory(".", artifactSource(c))
-	for _, tc := range []struct{ value, want string }{
-		{"marker", "dag://#Provider.marker"},
-		{"needs-argument", "needs-argument"},
+	base := nativeWorkspaceBase(t, c).WithDirectory(".", artifactSourceWithInput(c, "marker.txt")).
+		WithNewFile("base", "local file").
+		WithNewFile("needs-argument", "other file")
+	for _, tc := range []struct{ value, want, contents string }{
+		{"marker", "dag://#Provider.marker", "configured:original"},
+		{"needs-argument", "needs-argument", "other file"},
+		{"base", "base", "local file"},
 	} {
-		cfg, err := base.With(daggerExec("settings", "consumer", "input", tc.value)).
-			File("dagger.toml").Contents(ctx)
+		updated := base.With(daggerExec("settings", "consumer", "input", tc.value))
+		cfg, err := updated.File("dagger.toml").Contents(ctx)
 		require.NoError(t, err)
 		require.Contains(t, cfg, `input = "`+tc.want+`"`)
+		out, err := updated.With(daggerCall("consumer", "base", "file", "--path=/marker", "contents")).Stdout(ctx)
+		require.NoError(t, err)
+		require.Equal(t, tc.contents, strings.TrimSpace(out))
 	}
 }
 
