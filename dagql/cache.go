@@ -8757,9 +8757,6 @@ func (c *Cache) wait(
 	cr *callReads,
 ) (AnyResult, error) {
 	defer c.removeWait(ctx, oc)
-	// What the resolver read of the commit is the call's, even when it ends
-	// in no result: the function that made the call may have caught the error.
-	defer func() { cr.resolver |= oc.resolverMarks.load() }()
 	// The caller of the call reads its mark whatever the call's outcome: a call
 	// that declined reuse and then failed, as a prompt that was cancelled does,
 	// still stands alone, and so does what stands for it (CallScopes). A caller
@@ -8773,6 +8770,15 @@ func (c *Cache) wait(
 		canceledErr   error
 		completed     bool
 	)
+	// What the resolver read of the commit is the call's, even when it ends
+	// in no result: the function that made the call may have caught the error.
+	// A caller that joined the call takes it only with the call's outcome: one
+	// that is released, or whose context ends, leaves without it.
+	defer func() {
+		if !joined || completed {
+			cr.resolver |= oc.resolverMarks.load()
+		}
+	}()
 
 	reason := wcprof.WaitReasonCallExec
 	if joined {
