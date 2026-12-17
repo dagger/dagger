@@ -3,6 +3,7 @@
 package testutil
 
 import (
+	"cmp"
 	"context"
 	"os"
 	"path/filepath"
@@ -67,7 +68,9 @@ type Store struct {
 	engineApplier bool
 
 	// DecodeSlots, when set before the manager is (re)opened, is how many
-	// layers it decodes at once (SnapshotManagerOpt.DecodeSlots).
+	// layers it decodes at once (SnapshotManagerOpt.DecodeSlots). Unset, it
+	// is more than a test's layers wait for one another at once, not a count
+	// of the machine's cores.
 	DecodeSlots int
 
 	// SharedMountLinger and MaxIdleSharedMounts, when set before the manager
@@ -173,7 +176,7 @@ func (s *Store) openManager(t testing.TB) {
 		SharedMountLinger:   s.SharedMountLinger,
 		MaxIdleSharedMounts: s.MaxIdleSharedMounts,
 		ContentHashDir:      contentHashDir,
-		DecodeSlots:         s.DecodeSlots,
+		DecodeSlots:         cmp.Or(s.DecodeSlots, 64),
 	})
 	require.NoError(t, err)
 }

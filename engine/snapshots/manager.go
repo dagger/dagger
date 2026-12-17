@@ -1,6 +1,7 @@
 package snapshots
 
 import (
+	"cmp"
 	"context"
 	"crypto/rand"
 	"sync"
@@ -17,12 +18,14 @@ import (
 	"github.com/dagger/dagger/engine/wcprof"
 	"github.com/dagger/dagger/internal/buildkit/client"
 	"github.com/dagger/dagger/internal/buildkit/util/bklog"
+	"github.com/dagger/dagger/util/compressutil"
 	"github.com/moby/locker"
 	"github.com/moby/sys/userns"
 	digest "github.com/opencontainers/go-digest"
 	ocispecs "github.com/opencontainers/image-spec/specs-go/v1"
 	"github.com/pkg/errors"
 	"github.com/sirupsen/logrus"
+	"golang.org/x/sync/semaphore"
 )
 
 var (
@@ -203,6 +206,11 @@ type snapshotManager struct {
 	// scratchMu.
 	scratchAttached bool
 
+	// decodeSlots bounds the layers of chain imports decoding at once: each
+	// holds a decoder, and the buffers of its apply, for as long as it takes
+	// (acquireDecodeSlot).
+	decodeSlots *semaphore.Weighted
+
 	// mem counts the memory of the maps above (memory.go). Written by the
 	// helpers of memory.go under mu, and read without it.
 	mem managerMemory
@@ -232,6 +240,8 @@ func NewSnapshotManager(opt SnapshotManagerOpt) (SnapshotManager, error) {
 		localMounter:           opt.LocalMounter,
 		applyLayersApart:       opt.Snapshotter.Name() == "overlayfs" && !userns.RunningInUserNS(),
 	}
+	decodeSlots := cmp.Or(opt.DecodeSlots, compressutil.DecodeSlots)
+	cm.decodeSlots = semaphore.NewWeighted(int64(decodeSlots))
 	if cm.localMounter == nil {
 		cm.localMounter = func(ms []mount.Mount) Mounter { return LocalMounterWithMounts(ms) }
 	}

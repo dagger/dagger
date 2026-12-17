@@ -1078,6 +1078,10 @@ const (
 	// CacheOfferLayerWaitAttr is the decimal-string count of nanoseconds spent
 	// waiting for another import of the same layer onto the same parent.
 	CacheOfferLayerWaitAttr = "dagger.io/cache.offer.layer_wait_ns"
+	// CacheOfferSlotWaitAttr is the decimal-string count of nanoseconds the
+	// import's layers spent waiting for one of the engine's decode slots,
+	// because as many layers as the slots were decoding already.
+	CacheOfferSlotWaitAttr = "dagger.io/cache.offer.slot_wait_ns"
 	// CacheOfferFetchAttr is the decimal-string count of nanoseconds the
 	// import spent, layer by layer, getting each layer's blob into the local
 	// content store: waiting for its download, or downloading it, and
@@ -1088,8 +1092,8 @@ const (
 	// applying the fetched blobs to their snapshots.
 	CacheOfferApplyAttr = "dagger.io/cache.offer.apply_ns"
 	// CacheOfferImportAttr is the decimal-string count of nanoseconds the
-	// chain's import took: CacheOfferLayerWaitAttr, CacheOfferFetchAttr,
-	// CacheOfferApplyAttr and the snapshots' bookkeeping.
+	// chain's import took: CacheOfferLayerWaitAttr, CacheOfferSlotWaitAttr,
+	// CacheOfferFetchAttr, CacheOfferApplyAttr and the snapshots' bookkeeping.
 	CacheOfferImportAttr = "dagger.io/cache.offer.import_ns"
 	// CacheOfferCommitAttr is the decimal-string count of nanoseconds from
 	// the end of the import to the install: preparing and committing the
