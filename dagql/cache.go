@@ -5802,7 +5802,13 @@ func (r Result[T]) NthValue(ctx context.Context, nth int) (ret AnyResult, rerr e
 			child.inlineBorrow = binding.PartHostBinding()
 		}
 		if child.inlineBorrow == nil {
-			if _, list := UnwrapAs[Enumerable](detached); list {
+			// An item of a module's list that holds results stays inline in
+			// the list, and its attach hook ran when the list was attached,
+			// so its row borrows the list's value and the cache doesn't run
+			// the hook again.
+			_, list := UnwrapAs[Enumerable](detached)
+			_, moduleList := any(self).(DynamicResultArrayOutput)
+			if list || (moduleList && holdsResults(detached)) {
 				host := cache.partHostFor(r.shared)
 				if r.shared.inlineBorrow != nil {
 					host = r.shared.inlineBorrow
@@ -9162,7 +9168,18 @@ func (c *Cache) initCompletedResult(ctx context.Context, resolver TypeResolver, 
 				}
 				oc.res.inlineBorrow = source.inlineBorrow
 			}
-			oc.res.self = oc.val.Unwrap()
+			rowSelf := oc.val.Unwrap()
+			var rowReference HasResultReference
+			if req.ListItem {
+				// A list item's row gets its own copy of the list's inline
+				// item, and the copy's reference to its own row is set here,
+				// before the row is published and only because the row is new.
+				rowSelf, rowReference = listItemRowValue(rowSelf)
+			}
+			oc.res.self = rowSelf
+			if rowReference != nil {
+				rowReference.InitializeResultReference(decodedResultReference(oc.res, oc.val))
+			}
 			oc.res.payloadBytes.Store(cachePayloadBytes(oc.res.self))
 			if shared := oc.val.cacheSharedResult(); shared != nil {
 				if frame := shared.loadResultCall(); frame != nil {

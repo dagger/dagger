@@ -180,14 +180,43 @@ func (d DynamicResultArrayOutput) NthValue(i int, _ *ResultCall) (AnyResult, err
 	return d.Values[i-1], nil
 }
 
+// AttachDependencyResults attaches what the list's items refer to, and gives
+// no item a row of its own: an item gets its row only when something reads it
+// as a result (Result.NthValue), as an item of a list of values does. Its row
+// is then named by the list's row and the item's position, at every depth. An
+// item attached by its own call would be named by the function's receiver and
+// the position in its innermost list, so the first items of two inner lists
+// would share one row.
+//
+// What the list does with an item depends on the item:
+//   - An item that has a row already, such as a file or an absent optional that
+//     was attached, is attached again and owned.
+//   - An item that holds results, such as a module object with a file field,
+//     has its own attach hook run here, once, on the item. The list owns the
+//     results that hook returns. The rows that NthValue makes for the item
+//     borrow the list's inline value, so the cache doesn't run the hook again.
+//   - A plain value stays inline. A present optional item is looked through,
+//     and an absent one with no row stays absent.
 func (d DynamicResultArrayOutput) AttachDependencyResults(
-	_ context.Context,
+	ctx context.Context,
 	_ AnyResult,
 	attach func(AnyResult) (AnyResult, error),
 ) ([]AnyResult, error) {
 	owned := make([]AnyResult, 0, len(d.Values))
 	for i, child := range d.Values {
 		if child == nil {
+			continue
+		}
+		inner, present := child.DerefValue()
+		present = present && inner != nil
+		if !resultHasRow(child) && !(present && resultHasRow(inner)) {
+			if present {
+				deps, err := attachInlineListItem(ctx, inner, attach)
+				if err != nil {
+					return nil, err
+				}
+				owned = append(owned, deps...)
+			}
 			continue
 		}
 		attached, err := attach(child)
@@ -200,6 +229,44 @@ func (d DynamicResultArrayOutput) AttachDependencyResults(
 		}
 	}
 	return owned, nil
+}
+
+// resultHasRow reports whether a result has a cache row of its own.
+func resultHasRow(res AnyResult) bool {
+	shared := res.cacheSharedResult()
+	return shared != nil && shared.id != 0
+}
+
+// holdsResults reports whether an item has an attach hook, which a list runs
+// when it attaches an item that has no row of its own.
+func holdsResults(item AnyResult) bool {
+	if _, ok := UnwrapAs[HasDependencyResultsKinds](item); ok {
+		return true
+	}
+	_, ok := UnwrapAs[HasDependencyResults](item)
+	return ok
+}
+
+// attachInlineListItem runs the attach hook of an item that stays inline in its
+// list, on the item itself, and returns the results the hook owns.
+func attachInlineListItem(ctx context.Context, item AnyResult, attach func(AnyResult) (AnyResult, error)) ([]AnyResult, error) {
+	if withKinds, ok := UnwrapAs[HasDependencyResultsKinds](item); ok {
+		deps, err := withKinds.AttachDependencyResultsKinds(ctx, item, attach)
+		if err != nil {
+			return nil, err
+		}
+		owned := make([]AnyResult, 0, len(deps))
+		for _, dep := range deps {
+			if dep.Result != nil {
+				owned = append(owned, dep.Result)
+			}
+		}
+		return owned, nil
+	}
+	if withDeps, ok := UnwrapAs[HasDependencyResults](item); ok {
+		return withDeps.AttachDependencyResults(ctx, item, attach)
+	}
+	return nil, nil
 }
 
 func (d DynamicResultArrayOutput) MarshalJSON() ([]byte, error) {

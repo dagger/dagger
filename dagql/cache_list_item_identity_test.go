@@ -118,6 +118,8 @@ func moduleStyleItem(ctx context.Context, typ Typed, item any) (AnyResult, error
 		return NewResultForCurrentCall(ctx, x)
 	case *holderObj:
 		return NewObjectResultForCall(x, CurrentDagqlServer(ctx), CurrentCall(ctx))
+	case *persistedSelfReference:
+		return NewObjectResultForCall(x, CurrentDagqlServer(ctx), CurrentCall(ctx))
 	case []any:
 		return moduleStyleList(ctx, typ.(DynamicResultArrayOutput).Elem, x)
 	case presentItem:
@@ -181,15 +183,17 @@ func readNested(t *testing.T, ctx context.Context, list AnyResult) [][]string {
 	return out
 }
 
-// inlineRefItem models a positional item that is an inline module object: it
-// refers to a handle (a result with an identity of its own, like a file in one
-// of its fields) and holds a nested object whose call names the item.
+// inlineRefItem models a positional item that is an inline module object, as
+// Piece A holds one: it refers to a handle (a result with an identity of its
+// own, like a file in one of its fields) and keeps a nested object inline, with
+// no row, so its hook attaches only the handle.
 type inlineRefItem struct {
 	Name string
 	// hooks counts the runs of AttachDependencyResults, and sawHandle sees the
 	// handle each run attaches; both may be nil.
 	hooks     *atomic.Int32
 	sawHandle func(AnyResult)
+	nested    *childObj
 }
 
 func (*inlineRefItem) Type() *ast.Type { return String("").Type() }
@@ -213,19 +217,7 @@ func (it *inlineRefItem) AttachDependencyResults(ctx context.Context, self AnyRe
 	if it.sawHandle != nil {
 		it.sawHandle(attachedHandle)
 	}
-	selfCall, err := self.ResultCall()
-	if err != nil {
-		return nil, err
-	}
-	nested, err := NewResultForCall(String("nested-"+it.Name), ChildFieldCall(selfCall, "nested", String("").Type()))
-	if err != nil {
-		return nil, err
-	}
-	// Like an inline object's nested object, the nested result depends on the
-	// item through its call, so the item must not own it.
-	if _, err := attach(nested); err != nil {
-		return nil, fmt.Errorf("attach nested: %w", err)
-	}
+	it.nested = &childObj{Name: "nested-" + it.Name}
 	return []AnyResult{attachedHandle}, nil
 }
 
@@ -348,9 +340,9 @@ func TestModuleNestedListOfHandlesKeepsTheirIdentity(t *testing.T) {
 	e.requireNoRows("session-1")
 }
 
-// Items that are inline objects, each referring to a handle and holding a
-// nested object that names it, attach without a cycle, read back at their
-// own positions, and leave nothing behind.
+// Items that are inline objects, each referring to a handle and keeping a
+// nested object inline, get no row when the list is attached, read back at
+// their own positions, and leave nothing behind.
 func TestModuleNestedListOfInlineObjectsKeepsItsItems(t *testing.T) {
 	t.Parallel()
 	e := newListItemTestEnv(t)
@@ -361,6 +353,7 @@ func TestModuleNestedListOfInlineObjectsKeepsItsItems(t *testing.T) {
 	ctx := e.session("session-1")
 	list, err := e.attach(ctx, "session-1").Select(ctx, e.srv, Selector{Field: "objs"})
 	assert.NilError(t, err)
+	assert.Assert(t, inlineHasNoRows(list), "attaching the list gave an item a row")
 	assert.DeepEqual(t, [][]string{{"a", "b"}, {"c"}}, readNested(t, ctx, list))
 	e.requireNoRows("session-1")
 }
@@ -450,10 +443,13 @@ func TestModuleNestedListSurvivesRestart(t *testing.T) {
 }
 
 // listFieldOwner models a module object with a field that is a list of inline
-// objects. Attaching it attaches the field's list, so its items have a list to
-// be read from, and does not make the owner own that list: the list is a field
-// call on the owner, so it depends on the owner.
-type listFieldOwner struct{ Names []string }
+// objects, as Piece A holds one: the owner keeps the list's items inline and
+// has no row for the list. Attaching it attaches only the handles those items
+// refer to, and the owner owns them.
+type listFieldOwner struct {
+	Names   []string
+	handles []AnyResult
+}
 
 func (*listFieldOwner) Type() *ast.Type {
 	return &ast.Type{NamedType: "ListFieldOwner", NonNull: true}
@@ -462,33 +458,39 @@ func (*listFieldOwner) Type() *ast.Type {
 var listFieldType = DynamicResultArrayOutput{Elem: &inlineRefItem{}}
 
 func (o *listFieldOwner) AttachDependencyResults(ctx context.Context, self AnyResult, attach func(AnyResult) (AnyResult, error)) ([]AnyResult, error) {
-	ownerCall, err := self.ResultCall()
-	if err != nil {
-		return nil, err
+	for _, name := range o.Names {
+		handle, err := NewResultForCall(String("handle-"+name), &ResultCall{
+			Kind:  ResultCallKindField,
+			Type:  NewResultCallType(String("").Type()),
+			Field: "handle-" + name,
+		})
+		if err != nil {
+			return nil, err
+		}
+		attached, err := attach(handle)
+		if err != nil {
+			return nil, fmt.Errorf("attach handle: %w", err)
+		}
+		o.handles = append(o.handles, attached)
 	}
-	fieldCtx := ContextWithCall(ctx, ChildFieldCall(ownerCall, "items", listFieldType.Type()))
-	list, err := moduleStyleList(fieldCtx, &inlineRefItem{}, inlineItems(o.Names...))
-	if err != nil {
-		return nil, err
-	}
-	if _, err := attach(list); err != nil {
-		return nil, fmt.Errorf("attach list field: %w", err)
-	}
-	return nil, nil
+	return o.handles, nil
 }
 
-// A fresh owner with a populated list field attaches, whether or not a client
-// selects the field; selecting it reads the items, and nothing is left once the
-// session ends.
-func TestModuleObjectListFieldAttachesWithItsOwner(t *testing.T) {
+// A fresh owner with a list field attaches the handles of its items and owns
+// them, whether or not a client selects the field. Selecting the field makes
+// the list's row, and its items refer to the handles the owner holds.
+func TestModuleObjectOwnsTheHandlesOfItsListField(t *testing.T) {
 	t.Parallel()
 	e := newListItemTestEnv(t)
-	var resolved atomic.Int32
+	var seen []AnyResult
 	Fields[*listFieldOwner]{{
 		Spec: &FieldSpec{Name: "items", Type: listFieldType},
 		Func: func(ctx context.Context, self ObjectResult[*listFieldOwner], _ map[string]Input, _ call.View) (AnyResult, error) {
-			resolved.Add(1)
-			return moduleStyleList(ctx, &inlineRefItem{}, inlineItems(self.Self().Names...))
+			items := make([]any, len(self.Self().Names))
+			for i, name := range self.Self().Names {
+				items[i] = &inlineRefItem{Name: name, sawHandle: func(handle AnyResult) { seen = append(seen, handle) }}
+			}
+			return moduleStyleList(ctx, &inlineRefItem{}, items)
 		},
 	}}.Install(e.srv)
 	e.field("owner", &listFieldOwner{}, 0, func(ctx context.Context) (AnyResult, error) {
@@ -497,10 +499,20 @@ func TestModuleObjectListFieldAttachesWithItsOwner(t *testing.T) {
 	ctx := e.session("session-1")
 	owner, err := e.attach(ctx, "session-1").Select(ctx, e.srv, Selector{Field: "owner"})
 	assert.NilError(t, err)
+	handles := owner.Unwrap().(*listFieldOwner).handles
+	assert.Equal(t, 2, len(handles))
+	for _, handle := range handles {
+		assert.Assert(t, e.rowExists(handle), "the owner's handle has a row")
+	}
+	assert.Equal(t, 0, len(seen), "attaching the owner reads no item")
+
 	list, err := owner.(ObjectResult[*listFieldOwner]).Select(ctx, e.srv, Selector{Field: "items"})
 	assert.NilError(t, err)
 	assert.DeepEqual(t, []string{"a", "b"}, readFlat(t, ctx, list))
-	assert.Equal(t, int32(0), resolved.Load(), "selecting the field reads the list the owner attached")
+	assert.Equal(t, 2, len(seen))
+	for i, handle := range seen {
+		assert.Assert(t, handle.cacheSharedResult() == handles[i].cacheSharedResult(), "item %d refers to the owner's handle", i+1)
+	}
 	e.requireNoRows("session-1")
 }
 
@@ -620,8 +632,9 @@ func TestModuleListOfOptionalObjectsOwnsTheirHandles(t *testing.T) {
 	e.requireNoRows("session-2")
 }
 
-// An item's attach hook runs once however the item is stored: a module object
-// that the cache publishes, and a list that is read from its parent list.
+// An item's attach hook runs once, when its list is attached. Reading the items
+// as results makes their rows without running a hook again, in a flat list and
+// in a nested one.
 func TestModuleListItemHooksRunOnce(t *testing.T) {
 	t.Parallel()
 	e := newListItemTestEnv(t)
@@ -649,9 +662,9 @@ func TestModuleListItemHooksRunOnce(t *testing.T) {
 }
 
 // childObj is the state of an inline object's child, and holderObj is a module
-// object that holds one: its hook attaches the child as a field call on the
-// object and copies the attached child's state into its own, as core copies an
-// attached inline object's fields.
+// object that holds one inline, as an inline module object does: the child
+// has no row of its own, so the object's hook attaches only the handle the
+// child refers to, and keeps the child's state in the object.
 type childObj struct{ Name string }
 
 func (*childObj) Type() *ast.Type { return String("").Type() }
@@ -660,6 +673,7 @@ type holderObj struct {
 	Name      string
 	ChildName string
 	child     *childObj
+	handle    AnyResult
 }
 
 func (*holderObj) Type() *ast.Type {
@@ -667,29 +681,26 @@ func (*holderObj) Type() *ast.Type {
 }
 
 func (h *holderObj) AttachDependencyResults(ctx context.Context, self AnyResult, attach func(AnyResult) (AnyResult, error)) ([]AnyResult, error) {
-	selfCall, err := self.ResultCall()
+	h.child = &childObj{Name: h.ChildName}
+	handle, err := NewResultForCall(String("handle-"+h.ChildName), &ResultCall{
+		Kind:  ResultCallKindField,
+		Type:  NewResultCallType(String("").Type()),
+		Field: "handle-" + h.ChildName,
+	})
 	if err != nil {
 		return nil, err
 	}
-	res, err := NewResultForCall(&childObj{Name: h.ChildName}, ChildFieldCall(selfCall, "child", String("").Type()))
+	h.handle, err = attach(handle)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("attach the child's handle: %w", err)
 	}
-	attached, err := attach(res)
-	if err != nil {
-		return nil, fmt.Errorf("attach child: %w", err)
-	}
-	child, ok := UnwrapAs[*childObj](attached)
-	if !ok {
-		return nil, fmt.Errorf("attached child is %T", attached.Unwrap())
-	}
-	h.child = child
-	return nil, nil
+	return []AnyResult{h.handle}, nil
 }
 
 // Two live entries of one recipe each keep the contents of their inline
-// object's child, with a list and without one. The entries' recipes match, so
-// the children's do.
+// object's child and the handle the child refers to, with a list and without
+// one. The entries' recipes match, and the child has no row to trade by
+// recipe, so each entry's object keeps its own.
 func TestModuleObjectChildIsNotTradedBetweenEntries(t *testing.T) {
 	t.Parallel()
 	for _, inList := range []bool{false, true} {
@@ -719,7 +730,7 @@ func TestModuleObjectChildIsNotTradedBetweenEntries(t *testing.T) {
 			assert.NilError(t, err)
 			assert.Equal(t, int32(2), calls.Load())
 			assert.Assert(t, entry1.cacheSharedResult() != entry2.cacheSharedResult())
-			read := func(ctx context.Context, entry AnyResult) (string, string) {
+			read := func(ctx context.Context, entry AnyResult) []string {
 				obj := entry
 				if inList {
 					item, err := entry.NthValue(ctx, 1)
@@ -727,12 +738,10 @@ func TestModuleObjectChildIsNotTradedBetweenEntries(t *testing.T) {
 					obj = item
 				}
 				h := obj.Unwrap().(*holderObj)
-				return h.Name, h.child.Name
+				return []string{h.Name, h.child.Name, leafText(h.handle.Unwrap())}
 			}
-			name1, child1 := read(s1, entry1)
-			name2, child2 := read(s2, entry2)
-			assert.DeepEqual(t, []string{"a", "a"}, []string{name1, child1})
-			assert.DeepEqual(t, []string{"x", "x"}, []string{name2, child2})
+			assert.DeepEqual(t, []string{"a", "a", "handle-a"}, read(s1, entry1))
+			assert.DeepEqual(t, []string{"x", "x", "handle-x"}, read(s2, entry2))
 		})
 	}
 }
@@ -770,6 +779,124 @@ func TestModuleListItemKeepsItsReferenceToItselfAfterRestart(t *testing.T) {
 		list, err = cache.LoadResultByResultID(ctx, "test-session", srv, id)
 		require.NoError(t, err)
 		check(ctx, list)
+	}
+}
+
+// inlineHasNoRows reports whether no item of a list, at any depth, has a row of
+// its own.
+func inlineHasNoRows(list AnyResult) bool {
+	arr, ok := UnwrapAs[DynamicResultArrayOutput](list)
+	if !ok {
+		return true
+	}
+	for _, item := range arr.Values {
+		if item == nil {
+			continue
+		}
+		if present, ok := item.DerefValue(); !ok || present == nil {
+			continue
+		}
+		if shared := item.cacheSharedResult(); shared != nil && shared.id != 0 {
+			return false
+		}
+		if !inlineHasNoRows(item) {
+			return false
+		}
+	}
+	return true
+}
+
+// An item that holds results is not attached as a row of its own, at any depth:
+// its row is made when it is read, as the list's item at its position, and
+// each item at each position keeps its own child and handle.
+func TestModuleNestedListOfInlineChildrenGivesItsItemsNoRowAtAttach(t *testing.T) {
+	t.Parallel()
+	e := newListItemTestEnv(t)
+	Fields[*holderObj]{}.Install(e.srv)
+	inner := DynamicResultArrayOutput{Elem: &holderObj{}}
+	holder := func(name string) *holderObj { return &holderObj{Name: name, ChildName: "child-" + name} }
+	e.field("holders", DynamicResultArrayOutput{Elem: inner}, 0, func(ctx context.Context) (AnyResult, error) {
+		return moduleStyleList(ctx, inner, []any{[]any{holder("a"), holder("b")}, []any{holder("c")}})
+	})
+	ctx := e.session("session-1")
+	list, err := e.attach(ctx, "session-1").Select(ctx, e.srv, Selector{Field: "holders"})
+	assert.NilError(t, err)
+	assert.Assert(t, inlineHasNoRows(list), "attaching the list gave an item a row")
+	var got [][]string
+	for i := 1; i <= 2; i++ {
+		row, err := list.NthValue(ctx, i)
+		assert.NilError(t, err)
+		var names []string
+		for j := 1; j <= row.Unwrap().(Enumerable).Len(); j++ {
+			item, err := row.NthValue(ctx, j)
+			assert.NilError(t, err)
+			assert.Assert(t, item.cacheSharedResult().id != 0, "reading an item makes its row")
+			h := item.Unwrap().(*holderObj)
+			names = append(names, h.Name+"/"+h.child.Name+"/"+leafText(h.handle.Unwrap()))
+		}
+		got = append(got, names)
+	}
+	assert.DeepEqual(t, [][]string{{"a/child-a/handle-child-a", "b/child-b/handle-child-b"}, {"c/child-c/handle-child-c"}}, got)
+	e.requireNoRows("session-1")
+}
+
+// An item that refers to its own row, as a collection whose base is itself
+// does, gets that reference when its row is made, naming that row. A second
+// row for the same item, made after the first left the cache, names its own
+// row and not the first.
+func TestModuleListItemReferenceNamesItsOwnRow(t *testing.T) {
+	t.Parallel()
+	for _, optional := range []bool{false, true} {
+		t.Run(fmt.Sprintf("optional %t", optional), func(t *testing.T) {
+			t.Parallel()
+			e := newListItemTestEnv(t)
+			e.srv.InstallObject(NewClass(e.srv, ClassOpts[*persistedSelfReference]{}))
+			var typ Typed = &persistedSelfReference{}
+			if optional {
+				typ = DynamicNullable{Elem: typ}
+			}
+			e.field("refs", DynamicResultArrayOutput{Elem: typ}, 3600, func(ctx context.Context) (AnyResult, error) {
+				var item any = &persistedSelfReference{}
+				if optional {
+					item = presentItem{item}
+				}
+				return moduleStyleList(ctx, typ, []any{item})
+			})
+			readItem := func(ctx context.Context, list AnyResult) (AnyResult, *persistedSelfReference) {
+				t.Helper()
+				row, err := list.NthValue(ctx, 1)
+				assert.NilError(t, err)
+				inner, present := row.DerefValue()
+				assert.Assert(t, present)
+				obj, ok := UnwrapAs[*persistedSelfReference](inner)
+				assert.Assert(t, ok, "item is %T", inner.Unwrap())
+				return row, obj
+			}
+			s1, s2 := e.session("session-1"), e.session("session-2")
+			list1, err := e.attach(s1, "session-1").Select(s1, e.srv, Selector{Field: "refs"})
+			assert.NilError(t, err)
+			list2, err := e.attach(s2, "session-2").Select(s2, e.srv, Selector{Field: "refs"})
+			assert.NilError(t, err)
+			assert.Assert(t, list1.cacheSharedResult() == list2.cacheSharedResult(), "the sessions share the list's entry")
+			assert.Assert(t, inlineHasNoRows(list1))
+
+			row1, obj1 := readItem(s1, list1)
+			assert.Assert(t, obj1.Base != nil, "the item refers to itself")
+			assert.Assert(t, obj1.Base.cacheSharedResult() == row1.cacheSharedResult(), "the reference names the item's row")
+
+			// The first session leaves, and its row goes with it. The list stays,
+			// for the second session.
+			assert.NilError(t, e.c.ReleaseSession(s1, "session-1"))
+			assert.Assert(t, !e.rowExists(row1), "the first row left the cache")
+
+			row2, obj2 := readItem(s2, list2)
+			assert.Assert(t, row2.cacheSharedResult() != row1.cacheSharedResult())
+			assert.Assert(t, obj2 != obj1, "each row has its own copy of the item")
+			assert.Assert(t, obj2.Base != nil)
+			assert.Assert(t, obj2.Base.cacheSharedResult() == row2.cacheSharedResult(), "the reference names the second row, not the first")
+			assert.Assert(t, e.rowExists(obj2.Base))
+			e.requireNoRows("session-2")
+		})
 	}
 }
 

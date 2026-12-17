@@ -254,6 +254,20 @@ type HasResultReference interface {
 	InitializeResultReference(self AnyResult)
 }
 
+// ListItemReference is implemented by an item of a module's list that holds a
+// reference to its own result and sits inline in the list. Every row that
+// Result.NthValue makes for the item would otherwise share the list's one
+// value, and a second row would keep the reference of the first, which may
+// name a row that has left the cache. So the cache gives each new item row its
+// own copy of the value, then sets the copy's reference to the row before the
+// row is published (HasResultReference), and only for a new row.
+type ListItemReference interface {
+	HasResultReference
+	// CopyWithoutResultReference returns a copy of the value that holds no
+	// reference to its own result. References to other results are kept.
+	CopyWithoutResultReference() Typed
+}
+
 // decodedResultReference is the self that HasResultReference receives for
 // decoded, the payload being installed on res.
 func decodedResultReference(res *sharedResult, decoded AnyResult) AnyResult {
