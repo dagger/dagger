@@ -922,6 +922,29 @@ func TestObjectResultSelectRefusesNth(t *testing.T) {
 	e.requireNoRows("session-1")
 }
 
+// requireNoStoredBorrow fails if a read left a borrow on an inline item of the
+// list, at any depth. The items are shared by every reader of the list, so a
+// borrow stored on one is state that concurrent readers write and that outlives
+// the session that made it.
+func requireNoStoredBorrow(t *testing.T, list AnyResult) {
+	t.Helper()
+	arr, ok := list.Unwrap().(DynamicResultArrayOutput)
+	assert.Assert(t, ok, "not a module list: %T", list.Unwrap())
+	for i, item := range arr.Values {
+		if item == nil {
+			continue
+		}
+		if shared := item.cacheSharedResult(); shared != nil {
+			assert.Assert(t, shared.inlineBorrow == nil, "item %d of the list holds a borrow after a read", i)
+		}
+		if inner, present := item.DerefValue(); present && inner != nil {
+			if _, isList := inner.Unwrap().(DynamicResultArrayOutput); isList {
+				requireNoStoredBorrow(t, inner)
+			}
+		}
+	}
+}
+
 // holderNames reads the names of the holderObjs of a list of lists, the way a
 // query does, one item at a time. It returns an error and doesn't fail the
 // test, so goroutines can use it.
@@ -979,6 +1002,7 @@ func TestModuleListItemBorrowIsLocalToTheRead(t *testing.T) {
 	got, err := holderNames(s1, list1)
 	assert.NilError(t, err)
 	assert.DeepEqual(t, want, got)
+	requireNoStoredBorrow(t, list1)
 	assert.NilError(t, e.c.ReleaseSession(s1, "session-1"))
 	got, err = holderNames(s2, list2)
 	assert.NilError(t, err)
@@ -1028,6 +1052,7 @@ func TestModuleListConcurrentFirstReadsOfOneItem(t *testing.T) {
 		assert.NilError(t, errs[i])
 		assert.DeepEqual(t, [][]string{{"a/child-a", "b/child-b"}, {"c/child-c"}}, got[i])
 	}
+	requireNoStoredBorrow(t, lists[0])
 	e.requireNoRows(ids...)
 }
 
