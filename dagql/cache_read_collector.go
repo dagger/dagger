@@ -384,26 +384,54 @@ func planningReadMarks(ctx context.Context) (context.Context, *readMarks) {
 	return withReadState(ctx, readState{marks: marks}), marks
 }
 
+// callReads is what one invocation of GetOrInitCall learns of what the call it
+// makes read of the commit, and gives its caller when the call returns, an
+// error included. It belongs to the invocation, since the request does not:
+// calls made together can share a request, which the cache neither copies nor
+// locks, so no call writes it.
+type callReads struct {
+	// marks are what the call's work read when it is not cached: those of its
+	// request, which its planning set, or made for its resolver when the
+	// request has none and a function is collecting (uncachedReadContext).
+	// Nil until then.
+	marks *readMarks
+	// resolver are the marks the resolver of a call keyed to its session set,
+	// which its result carries (cachedReadContext). The call that ran the
+	// resolver and every call that joined it get them.
+	resolver uint32
+}
+
+// callMarks are what the call's planning, and its resolver when it is not
+// cached, read: the marks its work made, or else those of its request.
+func (cr *callReads) callMarks(req *CallRequest) *readMarks {
+	if cr.marks != nil {
+		return cr.marks
+	}
+	return req.readMarks
+}
+
 // uncachedReadContext is ctx for the resolver of a call that is not cached.
 // It runs whenever the call above it does, so the marks it sets are the call's
-// own, those of its request. The calls it makes are no steps of the function:
-// the collector, if the function has one, only decides what they leave of it
-// (readState.pinOnly).
+// own: those of its request, or when it has none and a function is collecting,
+// marks made here that cr keeps for the caller. The calls it makes are no steps
+// of the function: the collector, if the function has one, only decides what
+// they leave of it (readState.pinOnly).
 //
 // A ClientEffect call that the function makes itself is a step, and what its
 // resolver reads is what the step covers, so the collector is left behind:
 // the calls the resolver makes take no part in the function's plan, and none of
 // them pins it as a call of an uncached resolver does. What they read of the
 // commit reaches the marks of the call, as it does for planning.
-func uncachedReadContext(ctx context.Context, req *CallRequest) context.Context {
+func uncachedReadContext(ctx context.Context, req *CallRequest, cr *callReads) context.Context {
 	if st := readStateFrom(ctx); st.collector != nil {
-		if req.readMarks == nil {
-			req.readMarks = &readMarks{}
+		cr.marks = req.readMarks
+		if cr.marks == nil {
+			cr.marks = &readMarks{}
 		}
 		if req.ReadMetadata.ClientEffect && !st.pinOnly {
-			return withReadState(ctx, readState{marks: req.readMarks})
+			return withReadState(ctx, readState{marks: cr.marks})
 		}
-		return withReadState(ctx, readState{collector: st.collector, pinOnly: true, marks: req.readMarks})
+		return withReadState(ctx, readState{collector: st.collector, pinOnly: true, marks: cr.marks})
 	}
 	if req.readMarks == nil {
 		// Nothing is collecting, or the call is inside a resolver that
@@ -438,11 +466,11 @@ func cachedReadContext(ctx context.Context, req *CallRequest) (context.Context, 
 // function's collector sees, and the declarations of the field of a call it
 // makes are no cover for what that call read: a call that is a step of a plan
 // made again has marks of its own (replayReadStep).
-func (c *Cache) passMarksUp(ctx context.Context, caller *readMarks, req *CallRequest, res AnyResult) {
+func (c *Cache) passMarksUp(ctx context.Context, caller *readMarks, req *CallRequest, res AnyResult, cr *callReads) {
 	if req == nil || req.ResultCall == nil {
 		return
 	}
-	bits := req.readMarks.load() | req.resolverReadMarks
+	bits := cr.callMarks(req).load() | cr.resolver
 	if res != nil && req.ResultCall.SessionBound() {
 		if shared := res.cacheSharedResult(); shared != nil && shared.id != 0 {
 			bits |= c.readMarksOf(ctx, shared)
@@ -1327,7 +1355,7 @@ func (rc *ReadCollector) noteWorkspaceLock(ctx context.Context, call string) {
 // place of its own in the plan. A derivation that cannot be made again leaves
 // no step and pins nothing: a later call that takes its result finds it has
 // no place, and its recipe reaches one that has (errReachesPlaced).
-func (c *Cache) recordRead(ctx context.Context, rc *ReadCollector, req *CallRequest, res AnyResult, callErr error, pinOnly bool) { //nolint:gocyclo // one decision list for the kinds of a call a plan can hold; splitting it hides the order the cases are tried in
+func (c *Cache) recordRead(ctx context.Context, rc *ReadCollector, req *CallRequest, res AnyResult, callErr error, pinOnly bool, cr *callReads) { //nolint:gocyclo // one decision list for the kinds of a call a plan can hold; splitting it hides the order the cases are tried in
 	if req == nil || req.ResultCall == nil {
 		return
 	}
@@ -1374,7 +1402,8 @@ func (c *Cache) recordRead(ctx context.Context, rc *ReadCollector, req *CallRequ
 	expressible := facts.expressible && (module || effect || meta.AmbientHandle || (derives && facts.placed) || (!derives && facts.tainted))
 
 	sessionBound := req.ResultCall.SessionBound()
-	marks := req.readMarks.load() | req.resolverReadMarks
+	callMarks := cr.callMarks(req)
+	marks := callMarks.load() | cr.resolver
 	if hasEntry && sessionBound {
 		// What a call keyed to its session read is on its result, so that a
 		// call it answers in its session reads it too.
@@ -1474,7 +1503,7 @@ func (c *Cache) recordRead(ctx context.Context, rc *ReadCollector, req *CallRequ
 	case effect:
 		// What the call did is what its resolver says, and a call whose
 		// resolver said nothing has no answer a plan can compare.
-		if answer = req.readMarks.answer(); answer == "" {
+		if answer = callMarks.answer(); answer == "" {
 			rc.pin(ReadUnrecordedUnkeepableAnswer, "a call that changes what the client is served reported no answer", readCallName(req))
 			return
 		}

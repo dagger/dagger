@@ -35,12 +35,9 @@ type CallRequest struct {
 	// readMarks are what the call's planning, and its resolver when it is not
 	// cached, read of the revision that no step of a plan expresses, noted
 	// while a function's calls are being recorded (ReadCollector). Nil when
-	// none is.
+	// none is. The cache never writes it: calls made together can share a
+	// request, so what an invocation learns is its own (callReads).
 	readMarks *readMarks
-	// resolverReadMarks are the marks the resolver of the call set, which
-	// its caller gets when the call returns, an error included. Set by the
-	// invocation, never cloned.
-	resolverReadMarks uint32
 
 	// ListItem marks a read of item Nth of the receiver, a cache-backed list
 	// whose value holds the item inline. Such a read is answered only by the

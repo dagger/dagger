@@ -241,7 +241,7 @@ func TestCacheRefusedFinalWaiterCommitsPersistenceBeforeHandoffRelease(t *testin
 		ResultCall:     call,
 		ConcurrencyKey: sessionID,
 		IsPersistable:  true,
-	}, true)
+	}, true, &callReads{})
 	assert.ErrorIs(t, err, ErrCacheSessionReleased)
 	assert.Assert(t, !oc.handoffHoldActive)
 	assertCacheOwnershipExact(t, c)
