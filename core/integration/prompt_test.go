@@ -139,7 +139,9 @@ func (PromptSuite) TestAnswers(ctx context.Context, t *testctx.T) {
 		const token = "hunter2-token"
 		s := startPromptSession(ctx, t, workdir, configHome, fmt.Sprintf(`asker | token --message="Your token?" --want=%q`, token))
 		s.expect(`Your token?`)
-		// A masked form (raw mode): enter is a carriage return.
+		// The question can appear in Asker.token's progress line. Wait for
+		// the masked form's attribution so the PTY is in raw mode for Enter (\r).
+		s.expect(`(requested by module "asker", function "Asker.token")`)
 		_, err := s.console.Send(token + "\r")
 		require.NoError(t, err)
 		s.finish("token matches")
