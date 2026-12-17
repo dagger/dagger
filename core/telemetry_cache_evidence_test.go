@@ -1399,3 +1399,45 @@ func TestRecordCacheEvidenceMappingFollowsFromInputs(t *testing.T) {
 		})
 	}
 }
+
+// A call that declined reuse of its result (dagql.DeclineReuse) says so on its
+// span, which is how the remote cache service learns not to answer another
+// call with the result: for a result the call made and for one the cache
+// held, with a cache decision or without one. Such a span says nothing of the
+// result's content, which would join the request to it. Another call's span
+// carries neither.
+func TestCallEndAttrsReuseDeclined(t *testing.T) {
+	t.Parallel()
+	content := digest.FromString("reuse-declined-content")
+	for _, tc := range []struct {
+		name     string
+		declined bool
+		evidence *dagql.CacheDecision
+	}{
+		{"a result the call made", true, &dagql.CacheDecision{Outcome: dagql.CacheOutcomeExecuted, MissUnknownInputIndex: -1}},
+		{"a result the cache held", true, &dagql.CacheDecision{Outcome: dagql.CacheOutcomeHit, HitRoute: dagql.CacheHitRouteStructural, MissUnknownInputIndex: -1}},
+		{"a call with no cache decision", true, nil},
+		{"a call that kept its result reusable", false, &dagql.CacheDecision{Outcome: dagql.CacheOutcomeExecuted, MissUnknownInputIndex: -1}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			res := evidenceTestChain(t, 2, content)
+			req := &dagql.CallRequest{ResultCall: evidenceTestFrame("asks"), ReuseDeclined: tc.declined, CacheEvidence: tc.evidence}
+			sr, span := evidenceTestRecordingSpan(t)
+			span.SetAttributes(callEndAttrs(context.Background(), span, req, res, false)...)
+			kvs := evidenceTestEndedAttrs(t, sr, span)
+
+			got := evidenceTestCacheAttrs(t, kvs)
+			value, present := got[telemetryattrs.CacheReuseDeclinedAttr]
+			assert.Equal(t, present, tc.declined)
+			if tc.declined {
+				assert.Equal(t, value, "true")
+			}
+			var preferred bool
+			for _, kv := range kvs {
+				preferred = preferred || string(kv.Key) == telemetryattrs.DagContentPreferredDigestAttr
+			}
+			assert.Equal(t, preferred, !tc.declined, "a span that declined reuse carries no content digest")
+		})
+	}
+}

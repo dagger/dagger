@@ -873,12 +873,28 @@ func normalizeRef(ref string) string {
 func callEndAttrs(ctx context.Context, span trace.Span, req *dagql.CallRequest, res dagql.AnyResult, cached bool) []attribute.KeyValue {
 	attrs := make([]attribute.KeyValue, 0, 16)
 	attrs = appendStatusAttrs(ctx, attrs, res, cached, req.ResultCall)
-	if span.IsRecording() {
+	// A call that declined reuse of its result says nothing of its content:
+	// it would join the request to a result no other call may be answered
+	// with.
+	if span.IsRecording() && !req.ReuseDeclined {
 		attrs = dagql.AppendContentPreferredDigestAttr(ctx, attrs, req.ResultCall, res)
 	}
 	attrs = appendPendingAttrs(attrs, res)
 	attrs = appendCacheEvidenceAttrs(ctx, attrs, req.CacheEvidence, res)
-	return appendFollowsFromInputsAttr(attrs, req)
+	attrs = appendFollowsFromInputsAttr(attrs, req)
+	return appendReuseDeclinedAttr(attrs, req)
+}
+
+// appendReuseDeclinedAttr stamps a call's declaration that its result is its
+// caller's alone (dagql.DeclineReuse). It doesn't wait for a cache decision:
+// the span reports the request's recipe and the output the call returned
+// whatever the evidence is, and a reader must never read the one as an
+// answer to the other when the call declined reuse.
+func appendReuseDeclinedAttr(attrs []attribute.KeyValue, req *dagql.CallRequest) []attribute.KeyValue {
+	if !req.ReuseDeclined {
+		return attrs
+	}
+	return append(attrs, attribute.String(telemetryattrs.CacheReuseDeclinedAttr, "true"))
 }
 
 // appendFollowsFromInputsAttr stamps the declaration that the call's result
