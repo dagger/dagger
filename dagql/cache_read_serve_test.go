@@ -875,6 +875,43 @@ func newServeWorld(t *testing.T) *serveWorld { //nolint:gocyclo // a fixture tha
 			}
 			return NewInt(run*1000 + a), nil
 		})),
+		// a function whose result is never reused, as the result of a call that
+		// asked its user a question, or read a secret through its owner's host and
+		// returned what it built itself, is (core's declineOwnerSecretReuse)
+		module("prompted", NodeFuncWithDynamicInputs("prompted", func(ctx context.Context, self ObjectResult[*cacheTestObject], _ tagged) (Int, error) {
+			DeclinePersistence(ctx)
+			ExpireBy(ctx, time.Now().Unix())
+			run := int(w.fns.Add(1))
+			a, err := w.readInt(ctx, self, "a")
+			if err != nil {
+				return 0, err
+			}
+			return NewInt(run*1000 + a), nil
+		}, reportsEvidence)),
+		// the same, for a call that returns the entry of another call, as one that
+		// asked its user a question does
+		module("promptedForeign", NodeFuncWithDynamicInputs("promptedForeign", func(ctx context.Context, self ObjectResult[*cacheTestObject], _ tagged) (ObjectResult[*cacheTestObject], error) {
+			DeclinePersistence(ctx)
+			ExpireBy(ctx, time.Now().Unix())
+			w.fns.Add(1)
+			res, err := self.Select(ctx, w.srv, Selector{Field: "dir", Args: []NamedInput{{Name: "path", Value: NewString("a")}}})
+			if err != nil {
+				return ObjectResult[*cacheTestObject]{}, err
+			}
+			return res.(ObjectResult[*cacheTestObject]), nil
+		}, reportsEvidence)),
+		// a function that declines to persist what it returns, which is the entry
+		// of another call, and expires nothing: a function that read a secret
+		// through its owner's host and returned a build that the cache holds
+		module("declinesForeign", NodeFunc("declinesForeign", func(ctx context.Context, self ObjectResult[*cacheTestObject], _ tagged) (ObjectResult[*cacheTestObject], error) {
+			DeclinePersistence(ctx)
+			w.fns.Add(1)
+			res, err := self.Select(ctx, w.srv, Selector{Field: "dir", Args: []NamedInput{{Name: "path", Value: NewString("a")}}})
+			if err != nil {
+				return ObjectResult[*cacheTestObject]{}, err
+			}
+			return res.(ObjectResult[*cacheTestObject]), nil
+		})),
 		// a function that used a resource of its session that its call's key
 		// does not name
 		module("needs", NodeFunc("needs", func(ctx context.Context, self ObjectResult[*cacheTestObject], _ tagged) (Int, error) {
@@ -2269,6 +2306,67 @@ func TestACallAnsweredByARecordKeepsWhatItsTargetWasBoundTo(t *testing.T) {
 	require.True(t, declinedCopy.cacheSharedResult().persistDeclined, "the copy is not persisted either")
 	require.False(t, kept.cacheSharedResult().persistDeclined)
 	require.False(t, keptCopy.cacheSharedResult().persistDeclined, "and one that was persisted is")
+}
+
+// A call whose result is never reused is not answered by its record at another
+// commit, whether it returns a value of its own or the entry of another call.
+// Core expires such a result as it is made, as it does for a call that asked
+// its user a question, or read a secret through its owner's host and returned
+// what it built itself, and a record's target is found by the lookup that
+// passes an expired entry by, as an ordinary call's is. The record needs no
+// rule of its own.
+func TestACallWhoseResultIsNeverReusedIsNotAnsweredByARecordAtAnotherCommit(t *testing.T) {
+	t.Parallel()
+	for _, field := range []string{"prompted", "promptedForeign"} {
+		t.Run(field, func(t *testing.T) {
+			t.Parallel()
+			w := newServeWorld(t)
+			w.set(1, map[string]int{"a": 5})
+			w.set(2, map[string]int{"a": 5})
+
+			w.evidence = NewCacheDecision()
+			_, err := w.call(1, field, "t")
+			require.NoError(t, err)
+			require.EqualValues(t, 1, w.fns.Load())
+			require.Empty(t, w.evidence.ReadUnrecorded, "the function has a record (the call that ended it: %q)", w.evidence.ReadUnrecordedCall)
+
+			// the function reads the same at the second commit: its record is
+			// checked, its target is passed by, and it runs again
+			second, err := w.call(2, field, "t")
+			require.NoError(t, err)
+			require.False(t, second.HitCache(), "the call was run, not answered")
+			require.EqualValues(t, 2, w.fns.Load())
+			require.Equal(t, 1, w.evidence.ReadPlansChecked, "the record was checked")
+
+			// and the same call at the first commit again is no hit either
+			third, err := w.call(1, field, "t")
+			require.NoError(t, err)
+			require.False(t, third.HitCache())
+			require.EqualValues(t, 3, w.fns.Load())
+		})
+	}
+}
+
+// A call that declines to persist the entry of another call, and expires
+// nothing, is answered by its record at another commit where the read is the
+// same, as a recipe lookup would answer it: core's rule for a held result that
+// carries a secret is that it requires the session resource, which a record's
+// target is checked against as an ordinary hit is (see
+// TestACallAnsweredByARecordKeepsWhatItsTargetWasBoundTo).
+func TestACallThatDeclinedPersistenceOfAHeldResultIsAnsweredByARecordAtAnotherCommit(t *testing.T) {
+	t.Parallel()
+	w := newServeWorld(t)
+	w.set(1, map[string]int{"a": 5})
+	w.set(2, map[string]int{"a": 5})
+
+	_, err := w.call(1, "declinesForeign", "t")
+	require.NoError(t, err)
+	require.EqualValues(t, 1, w.fns.Load())
+
+	second, err := w.call(2, "declinesForeign", "t")
+	require.NoError(t, err)
+	require.True(t, second.HitCache(), "the call was answered by its record")
+	require.EqualValues(t, 1, w.fns.Load(), "the function did not run again")
 }
 
 // A target with a part that no source can supply is not an answer: the call
