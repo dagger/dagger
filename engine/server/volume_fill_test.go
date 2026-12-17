@@ -20,6 +20,7 @@ import (
 	"github.com/dagger/dagger/engine/cachevolumedir"
 	"github.com/dagger/dagger/engine/remotecache"
 	"github.com/dagger/dagger/engine/remotecache/protocol"
+	"github.com/dagger/dagger/engine/telemetryattrs"
 	"github.com/dagger/dagger/engine/volumecopy"
 )
 
@@ -406,6 +407,45 @@ func TestCacheVolumeFillerLeavesWhatItShouldNot(t *testing.T) {
 	require.NoError(t, r2.err)
 	defer r2.pin.Release()
 	require.True(t, populated.Load())
+}
+
+// A stop that runs out of time leaves a read in flight, and the read can end
+// after the stop line was written. The engine.stop event, which comes after,
+// says what the stop line said.
+func TestCacheVolumeFillerCountsAfterATimedOutStopAreTheStopLines(t *testing.T) {
+	logs := captureLogs(t, nil)
+	name := protocol.VolumeName{Key: "go-build", Platform: "linux/amd64"}
+	c, _ := savedCopy(t, name)
+	e := newFillerEnv(t)
+	g := &fileGetter{}
+	entered, release := make(chan struct{}), make(chan struct{})
+	var once, releaseOnce sync.Once
+	// The getter is let go however the test ends, so that no fill is stranded.
+	releaseGetter := func() { releaseOnce.Do(func() { close(release) }) }
+	t.Cleanup(releaseGetter)
+	e.filler.fill([]protocol.VolumeCopy{c}, func(ctx context.Context, a dagql.BlobAddress, off int64, p []byte) error {
+		once.Do(func() { close(entered) })
+		<-release
+		return g.get(ctx, a, off, p)
+	})
+	select {
+	case <-entered:
+	case <-time.After(10 * time.Second):
+		t.Fatal("no fill began reading")
+	}
+	stopCtx, cancel := context.WithTimeout(e.ctx, 50*time.Millisecond)
+	defer cancel()
+	require.Error(t, e.filler.stop(stopCtx), "the fill is still reading")
+	atStop := e.filler.counts()
+	require.Equal(t, telemetryattrs.EngineVolumeFills{Offered: 1, Started: 1}, atStop)
+
+	releaseGetter()
+	require.NoError(t, e.filler.wait(e.ctx))
+	require.Positive(t, e.filler.downloaded.Load(), "the read that was in flight at the stop ended after it")
+	require.Equal(t, atStop, e.filler.counts(), "the event says what the stop line said")
+	stops := logs.records(t, "cache volume copies at the engine's stop")
+	require.Len(t, stops, 1)
+	require.EqualValues(t, atStop.DownloadedBytes, stops[0]["downloadedBytes"])
 }
 
 func TestCacheVolumeFillerStopsWithTheEngine(t *testing.T) {
