@@ -57,7 +57,7 @@ func (*mockServer) CurrentClientModules(context.Context) ([]WorkspaceClientModul
 	return nil, nil
 }
 
-func (*mockServer) AuthorizeGitPush(context.Context, string, string, bool, bool) (*GitPushAuthorization, error) {
+func (*mockServer) AuthorizeGitPush(context.Context, string, string, bool, string, bool) (*GitPushAuthorization, error) {
 	panic("unexpected AuthorizeGitPush")
 }
 
@@ -65,11 +65,43 @@ func (*mockServer) AuthorizeGitRead(context.Context, string) (*engine.ClientMeta
 	panic("unexpected AuthorizeGitRead")
 }
 
+func (*mockServer) AuthorizeSecret(context.Context, string) (*engine.ClientMetadata, error) {
+	return nil, nil
+}
+
+func (*mockServer) AuthorizeHostSocket(context.Context, string) (*engine.ClientMetadata, error) {
+	return nil, nil
+}
+
+func (*mockServer) AuthorizeHostNetwork(context.Context, string) (*engine.ClientMetadata, error) {
+	return nil, nil
+}
+
+func (*mockServer) AuthorizeSSHAgent(context.Context, string) (*SSHAgentAuthorization, error) {
+	return nil, nil
+}
+
+func (*mockServer) AuthorizeGitIdentity(context.Context) (GitIdentity, error) {
+	panic("unexpected AuthorizeGitIdentity")
+}
+
+func (*mockServer) AuthorizeLLM(context.Context, string) error {
+	panic("unexpected AuthorizeLLM")
+}
+
+func (*mockServer) Prompt(context.Context, *PromptRequest) (*PromptAnswer, error) {
+	panic("unexpected Prompt")
+}
+
 func (ms *mockServer) RegisterNestedClientTransport(context.Context, *engine.ClientMetadata, string) (*engine.NestedClientTransport, error) {
 	return engine.NewNestedClientTransport(nil), nil
 }
 
 func (ms *mockServer) ServeHTTPToNestedClient(http.ResponseWriter, *http.Request, *engine.NestedClientTransport, *engine.ClientMetadata, string, bool, dagql.AnyObjectResult, dagql.Typed) {
+}
+
+func (*mockServer) WithHostlessClient(context.Context, func(context.Context) error) error {
+	panic("unexpected WithHostlessClient")
 }
 
 func (*mockServer) SharedCloudArtifactClient(context.Context, string) (*engineclient.Client, error) {
@@ -231,7 +263,7 @@ func (ms *mockServer) SnapshotManager() bkcache.SnapshotManager        { return 
 func (ms *mockServer) Locker() *locker.Locker                          { return nil }
 func (ms *mockServer) SecretSalt() []byte                              { return nil }
 func (ms *mockServer) EngineVolumeState() EngineVolumeState            { return EngineVolumeState{} }
-func (ms *mockServer) FlushSessionTelemetry(context.Context) error     { return nil }
+func (ms *mockServer) FlushSessionTracesAndLogs(context.Context) error { return nil }
 func (ms *mockServer) SetSessionTitle(context.Context, string) error   { return nil }
 func (ms *mockServer) SessionScopedContext(ctx context.Context) (context.Context, error) {
 	return context.WithoutCancel(ctx), nil

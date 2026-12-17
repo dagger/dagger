@@ -895,6 +895,8 @@ func TestTestIndexStatusUpdatesSkipStructuralWork(t *testing.T) {
 				running := i%2 == 0
 				if running {
 					work.EndTime = work.StartTime.Add(-time.Second)
+					// A running snapshot replaces only an end the DB assumed.
+					db.Spans.Map[work.ID].LeftRunning = true
 				} else {
 					work.EndTime = work.StartTime.Add(time.Second)
 				}

@@ -14,7 +14,6 @@ import (
 	"github.com/openai/openai-go/v3/option"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/metric"
-	"go.opentelemetry.io/otel/trace"
 )
 
 type OpenAIClient struct {
@@ -300,13 +299,7 @@ func (c *OpenAIClient) SendQuery(ctx context.Context, history []*LLMMessage, too
 	}()
 
 	m := telemetry.Meter(ctx, InstrumentationLibrary)
-	spanCtx := trace.SpanContextFromContext(ctx)
-	attrs := []attribute.KeyValue{
-		attribute.String(telemetry.MetricsTraceIDAttr, spanCtx.TraceID().String()),
-		attribute.String(telemetry.MetricsSpanIDAttr, spanCtx.SpanID().String()),
-		attribute.String("model", c.endpoint.Model),
-		attribute.String("provider", string(c.endpoint.Provider)),
-	}
+	attrs := llmTokenMetricAttrs(ctx, c.endpoint)
 
 	inputTokens, err := m.Int64Gauge(telemetry.LLMInputTokens)
 	if err != nil {

@@ -83,7 +83,7 @@ func ConversationArgument(artifact *Artifact) string {
 func NewExpertise(artifact *Artifact) (*Expertise, error) {
 	fn := expertiseFunction(artifact)
 	if fn == nil || !isExpertiseFunction(fn) || artifact.Node.OriginalModule.Self() == nil {
-		uri, err := artifact.URI(ArtifactURIOpts{DimensionKeys: true})
+		uri, err := artifact.URI(false)
 		if err != nil {
 			return nil, err
 		}
@@ -117,7 +117,7 @@ func CompositionOwner(mod *Module) string {
 
 // Identity intentionally excludes the implementation and workspace revision.
 func (a *Expertise) Identity() (string, error) {
-	return a.Artifact.URI(ArtifactURIOpts{DimensionKeys: true})
+	return a.Artifact.URI(false)
 }
 
 // requiresAgent reports whether the entry has a required Agent argument.

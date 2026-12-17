@@ -7,6 +7,9 @@ option go_package = "sshforward";
 service SSH {
 	rpc CheckAgent(CheckAgentRequest) returns (CheckAgentResponse);
 	rpc ForwardAgent(stream BytesMessage) returns (stream BytesMessage);
+	// Dial sends one empty message after connecting, before forwarding data.
+	// A failed dial returns an error without sending any messages.
+	rpc Dial(stream BytesMessage) returns (stream BytesMessage);
 }
 
 // BytesMessage contains a chunk of byte data

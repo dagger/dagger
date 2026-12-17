@@ -225,6 +225,30 @@ func (WorkspaceAPISuite) TestWorkspaceFindUp(ctx context.Context, t *testctx.T) 
 	})
 }
 
+// TestWorkspaceCopyFindUp verifies that Workspace.findUp on a copy of a host
+// workspace sees what the copy added and removed.
+func (WorkspaceAPISuite) TestWorkspaceCopyFindUp(ctx context.Context, t *testctx.T) {
+	workdir := t.TempDir()
+	initGitRepo(ctx, t, workdir)
+	require.NoError(t, os.MkdirAll(filepath.Join(workdir, "sub", "deep"), 0o755))
+	for _, file := range []string{"marker.txt", "sub/marker.txt", "sub/deep/keep.txt"} {
+		require.NoError(t, os.WriteFile(filepath.Join(workdir, file), []byte(file), 0o600))
+	}
+	c := connect(ctx, t, dagger.WithWorkdir(workdir))
+	ws := core.NewQuery(c).CurrentWorkspace()
+
+	find := func(ws *core.Workspace) string {
+		found, err := ws.FindUp(ctx, "marker.txt", core.WorkspaceFindUpOpts{From: "sub/deep"})
+		require.NoError(t, err)
+		return found
+	}
+	require.Equal(t, "/sub/marker.txt", find(ws))
+	require.Equal(t, "/sub/marker.txt", find(ws.WithNewFile("other.txt", "other")))
+	require.Equal(t, "/sub/deep/marker.txt", find(ws.WithNewFile("sub/deep/marker.txt", "new")))
+	require.Equal(t, "/marker.txt", find(ws.WithoutFile("sub/marker.txt")))
+	require.Equal(t, "/marker.txt", find(ws.WithoutDirectory("sub").WithNewFile("sub/deep/keep.txt", "keep")))
+}
+
 // TestWorkspaceGlob verifies that Workspace.glob matches files and
 // directories on the host filesystem without syncing them into the engine.
 func (WorkspaceAPISuite) TestWorkspaceGlob(ctx context.Context, t *testctx.T) {
@@ -331,6 +355,16 @@ func (WorkspaceAPISuite) TestWorkspaceSearch(ctx context.Context, t *testctx.T) 
 		require.NoError(t, err)
 		lines := strings.Split(strings.TrimSpace(out), "\n")
 		require.Len(t, lines, 5)
+	})
+
+	t.Run("a long line searched for anything is cut", func(ctx context.Context, t *testctx.T) {
+		// One 1 MiB line searched for "." is a single ripgrep message of a
+		// million submatches: the CLI used to collect them all and send ~42
+		// MiB back, past gRPC's 16 MiB message limit.
+		ctr := base.WithNewFile("min.js", strings.Repeat("var a=1;", 128<<10)+"\n")
+		out, err := ctr.With(daggerCall("searcher", "--pattern=.", "--paths=min.js", "file-paths")).Stdout(ctx)
+		require.NoError(t, err)
+		require.Equal(t, "min.js:1", strings.TrimSpace(out))
 	})
 
 	t.Run("reject paths outside workspace", func(ctx context.Context, t *testctx.T) {
@@ -1095,6 +1129,36 @@ func (WorkspaceAPISuite) TestWorkspaceMountsSearchGlobFindUp(ctx context.Context
 			Paths:   []string{"no/such/dir"},
 		})
 		require.Error(t, err, "a path missing from both the source and the mounts must still error")
+	})
+
+	t.Run("value workspace search with a large mount", func(ctx context.Context, t *testctx.T) {
+		// The mounts are searched whole, their results filtered by the
+		// requested paths: the search budget must count only what's kept,
+		// and the limit must apply to them too.
+		c := connect(ctx, t)
+		big := core.NewQuery(c).Container().From(alpineImage).
+			WithExec([]string{"sh", "-c", `mkdir /d && cd /d && awk 'BEGIN {
+  for (f = 0; f < 200; f++)
+    for (l = 0; l < 100; l++)
+      printf "line %d of file %d: needle\n", l, f > ("f" f ".txt")
+}'`}).
+			Directory("/d")
+		ws := valueWorkspace(c).WithMountedDirectory("mnt/big", big)
+
+		_, err := ws.Search(ctx, "needle", core.WorkspaceSearchOpts{Literal: true})
+		requireErrOut(t, err, "search matched more than 2000 lines")
+
+		results, err := ws.Search(ctx, "needle", core.WorkspaceSearchOpts{Literal: true, Limit: 5})
+		require.NoError(t, err)
+		require.Len(t, results, 5)
+
+		results, err = ws.Search(ctx, "needle", core.WorkspaceSearchOpts{Literal: true, Paths: []string{"src"}})
+		require.NoError(t, err)
+		require.Equal(t, []string{"src/hay.txt"}, searchFilePaths(ctx, t, results))
+
+		results, err = ws.Search(ctx, "needle", core.WorkspaceSearchOpts{Literal: true, Paths: []string{"mnt/big/f7.txt"}})
+		require.NoError(t, err)
+		require.Len(t, results, 100)
 	})
 
 	t.Run("value workspace glob", func(ctx context.Context, t *testctx.T) {

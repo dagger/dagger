@@ -34,6 +34,9 @@ func translateError(err error, stderr string) error {
 	}
 
 	stderr = strings.ToLower(stderr)
+	if strings.Contains(stderr, "git http credential lookup failed") {
+		return errors.New("git HTTP credential lookup failed")
+	}
 
 	if strings.Contains(stderr, "authentication failed") ||
 		strings.Contains(stderr, "authentication required") ||

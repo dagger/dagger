@@ -603,27 +603,11 @@ func (m *Caller) Target(ctx context.Context, fn string, run string) (string, err
 }
 
 // A module served to another module from the caller's tree loads its default
-// paths from that tree, as it does when called directly: its sources member,
-// or the include list that replaces it, decides what the module builds from,
-// not what its callers' default arguments hold.
+// paths from that tree, as it does when called directly: its sources member
+// decides what the module builds from, not what its callers' default
+// arguments hold.
 func (ModuleSuite) TestModuleEntrypointSourcesDefaultPathFromCaller(ctx context.Context, t *testctx.T) {
-	for _, tc := range []struct {
-		name     string
-		manifest string
-	}{
-		{name: "sources", manifest: sourcesModuleManifest},
-		{name: "include", manifest: `name = "m"
-include = []
-
-[entrypoint]
-kind = "dang"
-source = "./entrypoint"
-`},
-	} {
-		t.Run(tc.name, func(ctx context.Context, t *testctx.T) {
-			testEntrypointDefaultPathFromCaller(ctx, t, tc.manifest)
-		})
-	}
+	testEntrypointDefaultPathFromCaller(ctx, t, sourcesModuleManifest)
 }
 
 func testEntrypointDefaultPathFromCaller(ctx context.Context, t *testctx.T, manifest string) {

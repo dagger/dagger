@@ -30,6 +30,30 @@ defmodule Dagger.Client do
   end
 
   @doc """
+  Look up a live agent by its runtime handle, in this session or any other session of the engine.
+
+  The handle is the capability: any client of the engine that holds an agent's handle may address it, as published on its loop span as dagger.io/agent.id. Fails if the handle names no live agent: one that was never spawned or restored, or whose owning session has ended. An agent of this session is found first; otherwise a handle restored into more than one other session is ambiguous, and refused.
+
+  The agent still lives in, and dies with, the session that spawned it: messages sent from here are consumed by its loop in that session, and traced there. The returned agent stays bound to that one instance; once its session ends, it names no live agent, even if another session restores the same handle. Verbs that exchange session-bound values with an agent of another session (seed, snapshot, reseed, notify across sessions) are not supported yet: read its conversation with messages, transcript, lastReply and tokenUsage instead. Blocking waits across sessions are not checked for deadlock cycles.
+
+  Unlike LLM.agent, which reconstructs an agent value without checking it, this is the checked lookup.
+
+  > #### Experimental {: .warning}
+  >
+  > "Agent APIs are likely to change."
+  """
+  @spec agent(t(), String.t()) :: Dagger.Agent.t()
+  def agent(%__MODULE__{} = client, handle) do
+    query_builder =
+      client.query_builder |> QB.select("agent") |> QB.put_arg("handle", handle)
+
+    %Dagger.Agent{
+      query_builder: query_builder,
+      client: client.client
+    }
+  end
+
+  @doc """
   Creates a file from arbitrary binary contents.
   """
   @spec blob(t(), String.t(), Dagger.Bytes.t(), [{:permissions, integer() | nil}]) ::
@@ -54,7 +78,8 @@ defmodule Dagger.Client do
   @spec cache_volume(t(), String.t(), [
           {:source, Dagger.Directory.t() | nil},
           {:sharing, Dagger.CacheSharingMode.t() | nil},
-          {:owner, String.t() | nil}
+          {:owner, String.t() | nil},
+          {:mergeable, boolean() | nil}
         ]) :: Dagger.CacheVolume.t()
   def cache_volume(%__MODULE__{} = client, key, optional_args \\ []) do
     query_builder =
@@ -67,6 +92,7 @@ defmodule Dagger.Client do
       )
       |> QB.maybe_put_arg("sharing", optional_args[:sharing])
       |> QB.maybe_put_arg("owner", optional_args[:owner])
+      |> QB.maybe_put_arg("mergeable", optional_args[:mergeable])
 
     %Dagger.CacheVolume{
       query_builder: query_builder,
@@ -115,6 +141,23 @@ defmodule Dagger.Client do
       |> QB.maybe_put_arg("platform", optional_args[:platform])
 
     %Dagger.Container{
+      query_builder: query_builder,
+      client: client.client
+    }
+  end
+
+  @doc """
+  Use a server on this socket to obtain container registry credentials on demand.
+  """
+  @spec container_registry_auth_provider(t(), Dagger.Socket.t()) ::
+          Dagger.ContainerRegistryAuthProvider.t()
+  def container_registry_auth_provider(%__MODULE__{} = client, socket) do
+    query_builder =
+      client.query_builder
+      |> QB.select("containerRegistryAuthProvider")
+      |> QB.put_arg("socket", Dagger.ID.id!(socket))
+
+    %Dagger.ContainerRegistryAuthProvider{
       query_builder: query_builder,
       client: client.client
     }
@@ -370,7 +413,8 @@ defmodule Dagger.Client do
           {:http_auth_username, String.t() | nil},
           {:http_auth_token, Dagger.Secret.t() | nil},
           {:http_auth_header, Dagger.Secret.t() | nil},
-          {:experimental_service_host, Dagger.Service.t() | nil}
+          {:experimental_service_host, Dagger.Service.t() | nil},
+          {:http_auth_provider, Dagger.GitHTTPAuthProvider.t() | nil}
         ]) :: Dagger.GitRepository.t()
   def git(%__MODULE__{} = client, url, optional_args \\ []) do
     query_builder =
@@ -408,8 +452,31 @@ defmodule Dagger.Client do
           else: nil
         )
       )
+      |> QB.maybe_put_arg(
+        "httpAuthProvider",
+        if(optional_args[:http_auth_provider],
+          do: Dagger.ID.id!(optional_args[:http_auth_provider]),
+          else: nil
+        )
+      )
 
     %Dagger.GitRepository{
+      query_builder: query_builder,
+      client: client.client
+    }
+  end
+
+  @doc """
+  Use a server on this socket to obtain Git HTTP credentials on demand.
+  """
+  @spec git_http_auth_provider(t(), Dagger.Socket.t()) :: Dagger.GitHTTPAuthProvider.t()
+  def git_http_auth_provider(%__MODULE__{} = client, socket) do
+    query_builder =
+      client.query_builder
+      |> QB.select("gitHttpAuthProvider")
+      |> QB.put_arg("socket", Dagger.ID.id!(socket))
+
+    %Dagger.GitHTTPAuthProvider{
       query_builder: query_builder,
       client: client.client
     }
@@ -621,6 +688,33 @@ defmodule Dagger.Client do
   end
 
   @doc """
+  Ask the user a question.
+
+  Nothing is asked until an answer is selected from the returned Prompt, in the terminal of the client running the session, which shows who asks: the agent, module and function, as the engine knows them.
+
+  Answers are remembered for the session, per asking module, message and kind of answer (and, for a choice, the choices offered).
+
+  A module function that asks is never reused for another call. Calls on an object it returns are cached by the function call, though: a function returning an object built from an answer should declare a per-session (or never) cache policy, so another session gets its own.
+
+  > #### Experimental {: .warning}
+  >
+  > "Prompt APIs are likely to change."
+  """
+  @spec prompt(t(), String.t(), [{:key, String.t() | nil}]) :: Dagger.Prompt.t()
+  def prompt(%__MODULE__{} = client, message, optional_args \\ []) do
+    query_builder =
+      client.query_builder
+      |> QB.select("prompt")
+      |> QB.put_arg("message", message)
+      |> QB.maybe_put_arg("key", optional_args[:key])
+
+    %Dagger.Prompt{
+      query_builder: query_builder,
+      client: client.client
+    }
+  end
+
+  @doc """
   Load a GraphQL introspection schema for merging.
   """
   @spec schema(t(), Dagger.JSON.t()) :: Dagger.Schema.t()
@@ -671,6 +765,20 @@ defmodule Dagger.Client do
   end
 
   @doc """
+  A service with no endpoints. Add endpoints with Service.withEndpoint.
+  """
+  @spec service(t()) :: Dagger.Service.t()
+  def service(%__MODULE__{} = client) do
+    query_builder =
+      client.query_builder |> QB.select("service")
+
+    %Dagger.Service{
+      query_builder: query_builder,
+      client: client.client
+    }
+  end
+
+  @doc """
   Sets a secret given a user defined name to its plaintext and returns the secret.
 
   The plaintext value is limited to a size of 128000 bytes.
@@ -706,6 +814,27 @@ defmodule Dagger.Client do
     case Client.execute(client.client, query_builder) do
       {:ok, _} -> :ok
       error -> error
+    end
+  end
+
+  @doc """
+  Allocate a socket listener and return its ID. The SDK registers the server separately.
+  """
+  @spec socket_listener(t()) :: {:ok, Dagger.SocketListener.t()} | {:error, term()}
+  def socket_listener(%__MODULE__{} = client) do
+    query_builder =
+      client.query_builder |> QB.select("socketListener")
+
+    with {:ok, id} <- Client.execute(client.client, query_builder) do
+      {:ok,
+       %Dagger.SocketListener{
+         query_builder:
+           QB.query()
+           |> QB.select("node")
+           |> QB.put_arg("id", id)
+           |> QB.inline_fragment("SocketListener"),
+         client: client.client
+       }}
     end
   end
 

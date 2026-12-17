@@ -1,3 +1,7 @@
+export const gitHTTPAuth: unknown
+export const registryAuth: unknown
+export const socket: unknown
+
 export type ConnectOpts = {
   Workdir?: string
   LogOutput?: unknown

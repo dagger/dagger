@@ -19,9 +19,11 @@ import (
 	"sync/atomic"
 	"time"
 
+	"dagger.io/dagger/engineconn/streams"
 	"github.com/Khan/genqlient/graphql"
 	"github.com/containerd/containerd/v2/core/content"
 	"github.com/containerd/containerd/v2/core/leases"
+	"github.com/dagger/dagger/engine/session/sockets"
 	bkcache "github.com/dagger/dagger/engine/snapshots"
 	"github.com/dagger/dagger/engine/telemetryattrs"
 	"github.com/dagger/dagger/internal/buildkit/executor/oci"
@@ -273,16 +275,44 @@ type daggerSession struct {
 
 	allowedLLMModules []string
 
-	gitPushApprovals gitPushApprovals
-	gitReadApprovals gitReadApprovals
+	// approvals remembers the owners' session grants (see requestApproval)
+	approvals approvalGrants
+	// promptAnswers remembers the answers to prompts asked to be remembered
+	// (see Server.Prompt)
+	promptAnswers promptAnswers
+	// promptQueues holds the prompts queued for the clients that answer
+	// them over HTTP (see prompt_queue.go)
+	promptQueues promptQueues
+	// gitRemoteDefaults remembers push destinations' default branches, and
+	// ownerOrigins the origins of the owners' workspace checkouts (see
+	// git_push_policy.go).
+	gitRemoteDefaults gitRemoteDefaults
+	ownerOrigins      ownerOrigins
+	checkoutOrigins   checkoutOrigins
 
 	lockFiles  map[workspaceLockKey]*workspaceLockState
 	lockFileMu sync.RWMutex
+	// remoteLocks is guarded by lockFileMu.
+	remoteLocks map[remoteLockKey]*remoteLockState
 }
 
 type workspaceLockKey struct {
 	ownerClientID string
 	lockPath      string
+}
+
+// remoteLockKey names the lock of a remote Git workspace.
+type remoteLockKey struct {
+	// root is the result ID of the tree that holds the lock.
+	root     uint64
+	lockPath string
+}
+
+type remoteLockState struct {
+	// mu is held while the lock is read, so lookups made at once read it once.
+	mu sync.Mutex
+	// lock is nil until it has been read, and is not changed after that.
+	lock *workspace.Lock
 }
 
 type workspaceLockState struct {
@@ -333,6 +363,8 @@ func (a *atomicSessionState) Store(s daggerSessionState) { a.v.Store(int32(s)) }
 // one client. Records remain published for the entire session independently of
 // retained executable runtimes.
 type clientRecord struct {
+	// SDKs inside an exec reach this session port directly.
+	nativeServers  sockets.Router
 	daggerSession  *daggerSession
 	clientID       string
 	clientVersion  string
@@ -396,6 +428,14 @@ type clientRecord struct {
 	// Reject their attachable lookups instead of waiting or proxying to an ancestor.
 	inertAttachables bool
 
+	// ownsAttachables says that this nested client registers attachables of
+	// its own and owns the host they serve, as a root client owns its: an
+	// interactive CLI in an exec (see RegisterNestedCLITransportForExec). It
+	// is then a root of ownership for gitPushOwner, unless it serves a
+	// module. Sealed at transport registration by the engine, from how the
+	// client first connected, never taken from client metadata.
+	ownsAttachables bool
+
 	// children are the nested clients this client serves to its own child
 	// processes, by client ID (see serveChildClient). A closed child stays, so
 	// its ID is never bound again. Once childrenClosed is set, the client has
@@ -446,6 +486,10 @@ type clientRuntime struct {
 	// If the client is itself from a function call in a user module, this is set with the
 	// metadata of that ongoing function call
 	fnCall *core.FunctionCall
+
+	// gitIdentityDecisions remembers the owner's answers to Git identity
+	// requests by the call that asked (see gitIdentityMemoKey).
+	gitIdentityDecisions sync.Map
 
 	cloudArtifactMu         sync.Mutex
 	cloudArtifactClients    map[string]*engineclient.Client
@@ -993,22 +1037,46 @@ func (sess *daggerSession) StoreTelemetrySeenKey(key string) {
 }
 
 // inflightSessionTelemetryFlushes counts engine-wide concurrent session-level
-// telemetry flushes. Every flush fans out to every client in its session, so
-// concurrent flushes multiply pressure on the same client stores; the gauge makes
-// that amplification visible next to each flush's duration.
+// telemetry flushes. A flush that includes metrics fans out to every live
+// client runtime in its session, so concurrent flushes multiply pressure on
+// the same client stores; the gauge makes that amplification visible next to
+// each flush's duration.
 var inflightSessionTelemetryFlushes atomic.Int64
 
+// FlushTelemetry flushes the session's traces and logs, then the metrics of
+// every live client runtime. It is the barrier for callers that read or hand
+// out everything the session recorded so far: the CLI's end barrier, archive
+// lookups, the telemetry store's readers and client shutdown.
 func (sess *daggerSession) FlushTelemetry(ctx context.Context, reason string) error {
+	return sess.flushTelemetry(ctx, reason, "session", true)
+}
+
+// FlushTracesAndLogs flushes the session's trace and log providers and no
+// client's metrics. A caller that only needs the spans and logs it produced
+// stored uses it, because the metric flush fans out to every live client
+// runtime in the session, which grows with the session's concurrent calls.
+func (sess *daggerSession) FlushTracesAndLogs(ctx context.Context, reason string) error {
+	return sess.flushTelemetry(ctx, reason, "traces and logs", false)
+}
+
+// flushTelemetry flushes the session's trace and log providers, and the
+// metrics of every live client runtime when withMetrics is set. scope says
+// which kind of flush it is in the logs.
+func (sess *daggerSession) flushTelemetry(ctx context.Context, reason, scope string, withMetrics bool) error {
 	inflight := inflightSessionTelemetryFlushes.Add(1)
 	defer inflightSessionTelemetryFlushes.Add(-1)
 
-	clients := sess.clientMetricRuntimes()
+	var clients []*clientRuntime
+	if withMetrics {
+		clients = sess.clientMetricRuntimes()
+	}
 	sess.clientMu.RLock()
 	records := len(sess.clientRecords)
 	sess.clientMu.RUnlock()
 
 	lg := slog.With(
 		"sessionID", sess.sessionID,
+		"scope", scope,
 		"reason", reason,
 		"clients", records,
 		"inflightSessionFlushes", inflight)
@@ -1026,9 +1094,11 @@ func (sess *daggerSession) FlushTelemetry(ctx context.Context, reason string) er
 	if sess.loggerProvider != nil {
 		logDur = timedProviderOp(ctx, &errs, sess.loggerProvider.ForceFlush)
 	}
-	metricStart := time.Now()
-	errs = errors.Join(errs, runClientMetricOp(ctx, clients, "flush metrics", (*clientRuntime).flushMetrics))
-	metricDur = time.Since(metricStart)
+	if withMetrics {
+		metricStart := time.Now()
+		errs = errors.Join(errs, runClientMetricOp(ctx, clients, "flush metrics", (*clientRuntime).flushMetrics))
+		metricDur = time.Since(metricStart)
+	}
 	logClientTelemetryOp(lg, "session telemetry flush", start, traceDur, logDur, metricDur, errs)
 	return errs
 }
@@ -1118,10 +1188,12 @@ func (srv *Server) initializeSessionTelemetry(sess *daggerSession, clientMetadat
 		tracerOpts = append(tracerOpts, sdktrace.WithResource(tracerResource))
 	}
 	// A call span is the only carrier of its call's frame (see
-	// core/telemetry.go), and a cache span is how the remote cache learns the
-	// cache and is counted for the session's end, so they take a lossless,
-	// retrying lane of their own, like call payload logs; the bounded live
-	// processor carries every other span and may drop them on overflow.
+	// core/telemetry.go), a cache span is how the remote cache learns the
+	// cache and is counted for the session's end, and a check is only reported
+	// with its own span and the request span above it, so they take a
+	// lossless, retrying lane of their own, like call payload logs; the
+	// bounded live processor carries every other span and may drop them on
+	// overflow.
 	protectedSpans := enginetel.NewProtectedSpanProcessor(spanExporter)
 	sess.protectedSpans = protectedSpans
 	tracerOpts = append(tracerOpts,
@@ -1210,7 +1282,7 @@ func (srv *Server) initializeDaggerSession(
 	sess.mainAttachablesCtx, sess.endMainAttachables = context.WithCancelCause(context.Background())
 	sess.shutdownCh = make(chan struct{})
 	sess.services = core.NewServices()
-	sess.agents = core.NewAgentRuntimes()
+	sess.agents = core.NewAgentRuntimesWithIndex(srv.agentIndex)
 	sess.mcpSessions = core.NewMCPSessions()
 	sess.authProvider = auth.NewRegistryAuthProvider()
 	sess.resolver = serverresolver.New(serverresolver.Opts{
@@ -1440,6 +1512,10 @@ func (srv *Server) removeDaggerSession(ctx context.Context, sess *daggerSession)
 		errs = errors.Join(errs, fmt.Errorf("wait for client scopes: %w", err))
 	}
 	step.end()
+	// Nothing of the session runs any more, not even a detached executor that
+	// was still unwinding after its queries, so the volumes it mounted are done
+	// with. Their saves are counted before the session ends below.
+	srv.saveSessionVolumes(sess.sessionID, sess.cloudClaimID)
 	sess.schemaBuilderMemo.Store(nil)
 	afterDagqlEntries := srv.engineCache.Size()
 	afterDagqlStats := srv.engineCache.EntryStats()
@@ -2004,7 +2080,7 @@ func (srv *Server) clientRecordFromIDs(sessID, clientID string) (*clientRecord, 
 	record, ok := sess.clientRecords[clientID]
 	sess.clientMu.RUnlock()
 	if !ok {
-		return nil, fmt.Errorf("client record %q not found", clientID)
+		return nil, fmt.Errorf("client record %q %w", clientID, core.ErrClientRecordNotFound)
 	}
 	if sess.state.Load() == sessionStateRemoved {
 		return nil, flightcontrol.RetryableError{Err: fmt.Errorf("session %q %w", sessID, errSessionNotFound)}
@@ -2560,7 +2636,9 @@ func (srv *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 // the client handshake uses, and every other request is a root client, so each
 // client that connects starts its own session.
 func (srv *Server) ServeHTTPToNewSession(w http.ResponseWriter, r *http.Request) {
-	if r.ProtoMajor == 2 && strings.HasPrefix(r.Header.Get("content-type"), "application/grpc") {
+	if r.ProtoMajor == 2 && strings.HasPrefix(r.Header.Get("content-type"), "application/grpc") &&
+		// A client's streams are calls of its session, as its queries are.
+		!strings.HasPrefix(r.URL.Path, engine.StreamPathPrefix) {
 		srv.newSessionGRPCOnce.Do(func() {
 			srv.newSessionGRPC = grpc.NewServer()
 			srv.Register(srv.newSessionGRPC)
@@ -2646,6 +2724,9 @@ func nestedClientMetadataForRequest(h http.Header, nestedClientMetadata *engine.
 		clientMetadata.ClientVersion = engine.Version
 	}
 	clientMetadata.Labels = map[string]string{}
+	// Only a root client opts in to answering its prompts from a queue: a
+	// nested client (a module's, or a container's) never does.
+	clientMetadata.PromptQueue = false
 
 	var extraModules []engine.ExtraModule
 	var loadWorkspaceModules bool
@@ -2775,9 +2856,19 @@ func (srv *Server) serveHTTPToClient(w http.ResponseWriter, r *http.Request, opt
 
 	childMetadata := r.Header.Values(engine.ChildClientMetadataMetaKey)
 
+	if len(childMetadata) == 0 && (r.URL.Path == promptQueuePath || strings.HasPrefix(r.URL.Path, promptQueuePath+"/")) {
+		// Like telemetry, the queue needs only the stable client record:
+		// a stream may stay open for as long as the client.
+		record, err := srv.promptQueueRecord(clientMetadata.ClientID, clientMetadata.SessionID, clientMetadata.ClientSecretToken)
+		if err != nil {
+			return err
+		}
+		return srv.servePromptQueueHTTP(w, r.WithContext(ctx), record)
+	}
+
 	var mux *http.ServeMux
 	switch path := r.URL.Path; {
-	case len(childMetadata) == 0 && (path == "/v1/traces" || path == "/v1/logs" || path == "/v1/metrics" || path == "/v1/logs/query" || path == "/v1/logs/search" || path == enginetel.LiveFlushPath || path == enginetel.LiveSpanQueryPath):
+	case len(childMetadata) == 0 && isClientTelemetryPath(path):
 		// Telemetry subscriptions require only the stable client record.
 		record, err := srv.clientRecordFromIDs(clientMetadata.SessionID, clientMetadata.ClientID)
 		if err != nil {
@@ -2862,6 +2953,16 @@ func (srv *Server) serveHTTPToClient(w http.ResponseWriter, r *http.Request, opt
 	return nil
 }
 
+func isClientTelemetryPath(path string) bool {
+	switch path {
+	case "/v1/traces", "/v1/logs", "/v1/metrics", "/v1/logs/query", "/v1/logs/search",
+		enginetel.LiveFlushPath, enginetel.LiveSpanQueryPath:
+		return true
+	default:
+		return false
+	}
+}
+
 func (srv *Server) serveClientEndpoints(w http.ResponseWriter, r *http.Request, client *clientRuntime) {
 	sess := client.daggerSession
 	// The session's built-in endpoints are exact paths, so while no endpoint was mixed in through
@@ -2871,6 +2972,12 @@ func (srv *Server) serveClientEndpoints(w http.ResponseWriter, r *http.Request, 
 	mixedIn := len(sess.endpoints) > 0
 	sess.endpointMu.RUnlock()
 	switch path := r.URL.Path; {
+	case path == streams.ServerPath && client.nestedTransport != nil:
+		client.nativeServers.ServeHTTP(w, r.WithContext(sess.withClosingCancel(r.Context())))
+		return
+	case strings.HasPrefix(path, engine.StreamPathPrefix):
+		srv.serveStream(w, r.WithContext(sess.withClosingCancel(r.Context())))
+		return
 	case mixedIn:
 	case path == engine.QueryEndpoint:
 		httpHandlerFunc(srv.serveQuery, client).ServeHTTP(w, r)
@@ -3071,6 +3178,7 @@ func beginServeQueryOp(ctx context.Context, clientID string) (context.Context, *
 func queryRequestSpanAttrs(ctx context.Context, md *engine.ClientMetadata) []attribute.KeyValue {
 	attrs := []attribute.KeyValue{
 		attribute.Bool(telemetry.UIPassthroughAttr, true),
+		attribute.Bool(telemetryattrs.QueryRequestSpanAttr, true),
 	}
 	if engineID := md.CloudScaleOutEngineID; engineID != "" {
 		attrs = append(attrs, attribute.String(telemetry.EngineIDAttr, engineID))
@@ -3080,6 +3188,42 @@ func queryRequestSpanAttrs(ctx context.Context, md *engine.ClientMetadata) []att
 		attrs = append(attrs, attribute.String(telemetryattrs.WcprofParentAttr, host.ExecRun.SpanID().String()))
 	}
 	return attrs
+}
+
+// clientRequestContext installs the client state shared by GraphQL queries
+// and socket streams after each handler starts its own request span.
+func (srv *Server) clientRequestContext(ctx context.Context, client *clientRuntime) context.Context {
+	sess := client.daggerSession
+	// Install the session-owned logger and lifecycle-bound client meter provider.
+	ctx = telemetry.WithLoggerProvider(ctx, sess.loggerProvider)
+	ctx = telemetry.WithMeterProvider(ctx, client.meterProvider)
+	ctx = enginetel.WithWorkloadReadings(ctx, client.workloadReadings)
+	ctx = enginetel.WithWorkloadTracer(ctx, sess.workloadTracerProvider)
+	ctx = enginetel.WithWorkloadUses(ctx, sess.workloadUses)
+
+	ctx = dagql.ContextWithOperationLeaseProvider(ctx, dagql.OperationLeaseProviderFunc(func(ctx context.Context) (context.Context, func(context.Context) error, error) {
+		if leaseID, ok := leases.FromContext(ctx); ok && leaseID != "" {
+			return ctx, func(context.Context) error { return nil }, nil
+		}
+		return bkcache.WithLazyLease(ctx, srv.leaseManager, bkcache.MakeTemporary)
+	}))
+
+	// make query available via context to all APIs
+	ctx = core.ContextWithQuery(ctx, client.dagqlRoot)
+	if client.fnCall != nil && client.fnCall.ResultScope != nil {
+		ctx = dagql.WithResultScope(ctx, client.fnCall.ResultScope)
+	}
+	// A module client's calls are made under the function call it answers.
+	if caller := client.fnCall.CallerRecipe(); caller != "" {
+		ctx = dagql.ContextWithCallerRecipe(ctx, caller)
+	}
+	// Its part reads count as reads made under that call.
+	ctx = dagql.ContextWithReadScope(ctx, client.fnCall.ReadScope())
+
+	// A module client's typedef constructors name the module's declarations
+	// by the module's rules, even when the client declared a core view of
+	// its own (see initializeClientRuntime).
+	return client.withModuleNaming(ctx)
 }
 
 func (srv *Server) serveQuery(w http.ResponseWriter, r *http.Request, client *clientRuntime) (rerr error) {
@@ -3167,36 +3311,7 @@ func (srv *Server) serveQuery(w http.ResponseWriter, r *http.Request, client *cl
 		}
 	}
 
-	// Install the session-owned logger and lifecycle-bound client meter provider.
-	ctx = telemetry.WithLoggerProvider(ctx, sess.loggerProvider)
-	ctx = telemetry.WithMeterProvider(ctx, client.meterProvider)
-	ctx = enginetel.WithWorkloadReadings(ctx, client.workloadReadings)
-	ctx = enginetel.WithWorkloadTracer(ctx, sess.workloadTracerProvider)
-	ctx = enginetel.WithWorkloadUses(ctx, sess.workloadUses)
-
-	ctx = dagql.ContextWithOperationLeaseProvider(ctx, dagql.OperationLeaseProviderFunc(func(ctx context.Context) (context.Context, func(context.Context) error, error) {
-		if leaseID, ok := leases.FromContext(ctx); ok && leaseID != "" {
-			return ctx, func(context.Context) error { return nil }, nil
-		}
-		return bkcache.WithLazyLease(ctx, srv.leaseManager, bkcache.MakeTemporary)
-	}))
-
-	// make query available via context to all APIs
-	ctx = core.ContextWithQuery(ctx, client.dagqlRoot)
-	if client.fnCall != nil && client.fnCall.ResultScope != nil {
-		ctx = dagql.WithResultScope(ctx, client.fnCall.ResultScope)
-	}
-	// A module client's calls are made under the function call it answers.
-	if caller := client.fnCall.CallerRecipe(); caller != "" {
-		ctx = dagql.ContextWithCallerRecipe(ctx, caller)
-	}
-	// Its part reads count as reads made under that call.
-	ctx = dagql.ContextWithReadScope(ctx, client.fnCall.ReadScope())
-
-	// A module client's typedef constructors name the module's declarations
-	// by the module's rules, even when the client declared a core view of
-	// its own (see initializeClientRuntime).
-	ctx = client.withModuleNaming(ctx)
+	ctx = srv.clientRequestContext(ctx, client)
 
 	var profServeOp *wcprof.Op
 	if profiling {
@@ -3652,7 +3767,7 @@ func (srv *Server) CurrentWorkspaceLock(ctx context.Context, requireWritable boo
 		return nil, false, err
 	}
 	if !requireWritable {
-		lock, ok, err := readRemoteWorkspaceLock(ctx, client.workspace)
+		lock, ok, err := client.daggerSession.remoteWorkspaceLock(ctx, client.workspace)
 		if err != nil || ok {
 			return lock, ok, err
 		}
@@ -3867,12 +3982,13 @@ func readWorkspaceLockState(ctx context.Context, bk interface {
 	return lock, nil
 }
 
-// readRemoteWorkspaceLock reads the lock committed with a remote Git
+// remoteWorkspaceLock returns a copy of the lock committed with a remote Git
 // workspace. The workspace's tree, config and lock all come from the one
 // commit its selector resolved to when the session loaded it, so the lock
 // applies whether the selector named that commit or a branch or tag. Nothing
-// writes back to it.
-func readRemoteWorkspaceLock(ctx context.Context, ws *core.Workspace) (*workspace.Lock, bool, error) {
+// writes back to it, so the session reads it once for each tree. ok is false
+// for any other workspace.
+func (sess *daggerSession) remoteWorkspaceLock(ctx context.Context, ws *core.Workspace) (_ *workspace.Lock, ok bool, _ error) {
 	if ws == nil || ws.LockFile == "" {
 		return nil, false, nil
 	}
@@ -3884,6 +4000,50 @@ func readRemoteWorkspaceLock(ctx context.Context, ws *core.Workspace) (*workspac
 	if root.Self() == nil {
 		return nil, true, fmt.Errorf("remote Git workspace has no root filesystem")
 	}
+	rootID, err := root.ID()
+	if err != nil {
+		return nil, true, fmt.Errorf("remote Git workspace root filesystem: %w", err)
+	}
+	key := remoteLockKey{root: rootID.EngineResultID(), lockPath: ws.LockFile}
+	lock, err := sess.keptRemoteLock(key, func() (*workspace.Lock, error) {
+		return readRemoteWorkspaceLock(ctx, ws, root)
+	})
+	return lock, true, err
+}
+
+// keptRemoteLock returns a copy of the session's lock for key, loading it if
+// the session has none. A failed load keeps nothing: the next lookup loads
+// again. load reads the tree through dagql, so it runs without lockFileMu,
+// which a lookup made on the way would take again.
+func (sess *daggerSession) keptRemoteLock(key remoteLockKey, load func() (*workspace.Lock, error)) (*workspace.Lock, error) {
+	sess.lockFileMu.Lock()
+	state := sess.remoteLocks[key]
+	if state == nil {
+		state = &remoteLockState{}
+		if sess.remoteLocks == nil {
+			sess.remoteLocks = make(map[remoteLockKey]*remoteLockState)
+		}
+		sess.remoteLocks[key] = state
+	}
+	sess.lockFileMu.Unlock()
+
+	state.mu.Lock()
+	lock := state.lock
+	if lock == nil {
+		var err error
+		if lock, err = load(); err != nil {
+			state.mu.Unlock()
+			return nil, err
+		}
+		state.lock = lock
+	}
+	state.mu.Unlock()
+	return lock.Clone()
+}
+
+// readRemoteWorkspaceLock reads the lock from the tree of a remote Git
+// workspace, root.
+func readRemoteWorkspaceLock(ctx context.Context, ws *core.Workspace, root dagql.ObjectResult[*core.Directory]) (*workspace.Lock, error) {
 	var statFS core.StatFS = &core.DirectoryStatFS{Dir: root}
 	readFile := func(ctx context.Context, path string) ([]byte, error) {
 		return core.DirectoryReadFile(ctx, root, path)
@@ -3891,8 +4051,7 @@ func readRemoteWorkspaceLock(ctx context.Context, ws *core.Workspace) (*workspac
 	if fs, ok := ws.GitSparseTreeFS(); ok {
 		statFS, readFile = fs, fs.ReadFile
 	}
-	lock, err := readWorkspaceLockFromTree(ctx, statFS, readFile, ws.LockFile)
-	return lock, true, err
+	return readWorkspaceLockFromTree(ctx, statFS, readFile, ws.LockFile)
 }
 
 func readWorkspaceLockFromTree(
@@ -4918,13 +5077,14 @@ func (srv *Server) SecretSalt() []byte {
 	return srv.secretSalt
 }
 
-// Provides access to the client's telemetry database.
-func (srv *Server) FlushSessionTelemetry(ctx context.Context) error {
+// FlushSessionTracesAndLogs stores the session's spans and logs recorded so
+// far, as core.Server documents. It flushes no client's metrics.
+func (srv *Server) FlushSessionTracesAndLogs(ctx context.Context) error {
 	record, err := srv.clientRecordFromContext(ctx)
 	if err != nil {
 		return err
 	}
-	return record.daggerSession.FlushTelemetry(ctx, "FlushSessionTelemetry API")
+	return record.daggerSession.FlushTracesAndLogs(ctx, "FlushSessionTracesAndLogs API")
 }
 
 func (srv *Server) ClientTelemetry(ctx context.Context, sessID, clientID string) (*clientdb.DB, error) {

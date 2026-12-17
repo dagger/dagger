@@ -279,28 +279,11 @@ export function AgentStateNameToValue(name: string): AgentState {
       return name as AgentState
   }
 }
-export type ArtifactDimensionKeysOpts = {
-  /**
-   * Return all artifact coordinates, including constant dimensions.
-   */
-  all?: boolean
-}
-
 export type ArtifactURIOpts = {
   /**
-   * Prefix the workspace's Git address and commit: dag://<workspace>@<commit>:<path>. Fails if the artifact has no workspace, or its workspace has no Git address.
+   * Include the workspace Git address and commit.
    */
   absolute?: boolean
-
-  /**
-   * Include the dimension keys as a query. Without them, the address is a path selector.
-   */
-  dimensionKeys?: boolean
-
-  /**
-   * Include the artifact type in the scheme: dag+container://.
-   */
-  typeAssertion?: boolean
 }
 
 export type ArtifactValueOpts = {
@@ -356,7 +339,7 @@ export function ArtifactDimensionKindNameToValue(name: string): ArtifactDimensio
 }
 export type ArtifactsDimensionsOpts = {
   /**
-   * List all workspace schema dimensions without runtime discovery.
+   * Include dimensions of selected matrices with no rows.
    */
   all?: boolean
 }
@@ -394,23 +377,6 @@ export type ArtifactsFilterTypesOpts = {
    * Remove the matching artifacts instead.
    */
   exclude?: boolean
-}
-
-export type ArtifactsPathDefinitionsOpts = {
-  /**
-   * Prefix each address with the workspace's Git address and commit.
-   */
-  absolute?: boolean
-
-  /**
-   * Include the artifact type in each address scheme.
-   */
-  typeAssertion?: boolean
-
-  /**
-   * Project paths to the items of this collection dimension. Preserve parent dimensions and remove descendant dimensions.
-   */
-  dimension?: string
 }
 
 export type BuildArg = {
@@ -758,6 +724,49 @@ export type ContainerAsServiceOpts = {
   noInit?: boolean
 }
 
+export type ContainerAsStdioServerOpts = {
+  /**
+   * Command to run instead of the container's default command (e.g., ["node", "mcp-server.js"]).
+   * 
+   * If empty, the container's default command is used.
+   */
+  args?: string[]
+
+  /**
+   * If the container has an entrypoint, prepend it to the args.
+   */
+  useEntrypoint?: boolean
+
+  /**
+   * Disable Dagger API access for the executed command. By default, commands can connect to the current Dagger engine.
+   */
+  disableDaggerInDagger?: boolean
+
+  /**
+   * Connect Dagger clients started by the command to the current engine as new sessions, instead of as clients of the current session. Each connection gets its own session, released when that client closes.
+   * 
+   * The command reaches the engine through DAGGER_ENGINE, so SDKs run a Dagger CLI: set _EXPERIMENTAL_DAGGER_CLI_BIN to one in the container, or let the SDK download one.
+   * 
+   * Cannot be combined with "disableDaggerInDagger".
+   */
+  daggerInDaggerNewSession?: boolean
+
+  /**
+   * Execute the command with all root capabilities. This is similar to running a command with "sudo" or executing "docker run" with the "--privileged" flag. Containerization does not provide any security guarantees when using this option. It should only be used when absolutely necessary and only with trusted commands.
+   */
+  insecureRootCapabilities?: boolean
+
+  /**
+   * Replace "${VAR}" or "$VAR" in the args according to the current environment variables defined in the container (e.g. "/$VAR/foo").
+   */
+  expand?: boolean
+
+  /**
+   * If set, skip the automatic init process injected into containers by default.
+   */
+  noInit?: boolean
+}
+
 export type ContainerAsTarballOpts = {
   /**
    * Identifiers for other platform specific containers.
@@ -918,6 +927,11 @@ export type ContainerFromOpts = {
    * Ignore the workspace lockfile for this lookup.
    */
   noLock?: boolean
+
+  /**
+   * Use this provider exclusively for registry authentication during this operation.
+   */
+  registryAuthProvider?: ContainerRegistryAuthProvider
 }
 
 export type ContainerImportOpts = {
@@ -1002,6 +1016,11 @@ export type ContainerPublishOpts = {
    * Formatted in seconds following Unix epoch (e.g., 1672531199). File timestamps in every layer and the image's creation times that are later than this are set to it, as with BuildKit's rewrite-timestamp and SOURCE_DATE_EPOCH. Every layer is rewritten, so this costs time on each export.
    */
   sourceDateEpoch?: number
+
+  /**
+   * Use this provider exclusively for registry authentication during this operation.
+   */
+  registryAuthProvider?: ContainerRegistryAuthProvider
 }
 
 export type ContainerShellOpts = {
@@ -1100,6 +1119,11 @@ export type ContainerUpOpts = {
    * This should only be used if the user requires that their exec process be the pid 1 process in the container. Otherwise it may result in unexpected behavior.
    */
   noInit?: boolean
+
+  /**
+   * Listen on all host interfaces (0.0.0.0). Other machines can then connect to the forwarded ports.
+   */
+  allInterfaces?: boolean
 }
 
 export type ContainerWithDefaultTerminalCmdOpts = {
@@ -1296,6 +1320,11 @@ export type ContainerWithExposedPortOpts = {
    * Skip the health check when run as a service.
    */
   experimentalSkipHealthcheck?: boolean
+
+  /**
+   * The endpoint name when the container runs as a service. Defaults to the protocol and port number, for example "tcp-80".
+   */
+  name?: string
 }
 
 export type ContainerWithFileOpts = {
@@ -1545,6 +1574,13 @@ export type ContainerWithRunOpts = {
    * Override whether the shell has all root capabilities.
    */
   insecureRootCapabilities?: boolean
+}
+
+export type ContainerWithServiceEndpointVariableOpts = {
+  /**
+   * The URL scheme. Default: the appProtocol of the endpoint. With no scheme, the value is "host:port".
+   */
+  scheme?: string
 }
 
 export type ContainerWithShellOpts = {
@@ -1866,6 +1902,8 @@ export type DirectorySearchOpts = {
 
   /**
    * The text to match.
+   * 
+   * A pattern matching too much fails the search: more than 2000 results without a limit, or results over about 8 MiB with or without one (see limit).
    */
   pattern: string
 
@@ -1905,7 +1943,9 @@ export type DirectorySearchOpts = {
   filesOnly?: boolean
 
   /**
-   * Limit the number of results to return
+   * Limit the number of results to return.
+   * 
+   * Without a limit, a search matching more than 2000 results fails; a limit replaces that cap, truncating the results instead. Either way, a search whose results (paths, matched lines and submatches) exceed about 8 MiB fails.
    */
   limit?: number
 }
@@ -2230,7 +2270,9 @@ export type FileSearchOpts = {
   filesOnly?: boolean
 
   /**
-   * Limit the number of results to return
+   * Limit the number of results to return.
+   * 
+   * Without a limit, a search matching more than 2000 results fails; a limit replaces that cap, truncating the results instead. Either way, a search whose results (paths, matched lines and submatches) exceed about 8 MiB fails.
    */
   limit?: number
   paths?: string[]
@@ -2332,6 +2374,75 @@ export function FileTypeNameToValue(name: string): FileType {
       return FileType.Unknown
     default:
       return name as FileType
+  }
+}
+/**
+ * How a binding can forward a service endpoint. Each level permits less forwarding than the level before it.
+ */
+export enum ForwardLevel {
+
+  /**
+   * Forwarding is permitted to a unix socket, to any TCP port, or to a native connection.
+   */
+  AnyProtocol = "ANY_PROTOCOL",
+
+  /**
+   * Forwarding is permitted only at the IP layer: all ports, UDP, and the IP address of the client are kept.
+   * 
+   * Use this for FTP, SIP, and access control by IP address. Only a port of a container can have this level.
+   */
+  IP = "IP",
+
+  /**
+   * Forwarding is permitted only to a TCP port.
+   * 
+   * Use this for servers whose clients connect again to the same address, for example to follow URLs.
+   */
+  TCPAnyPort = "TCP_ANY_PORT",
+
+  /**
+   * Forwarding is permitted only to a TCP port with the same number.
+   * 
+   * Use this for servers that tell clients their port.
+   */
+  TCPSamePort = "TCP_SAME_PORT",
+}
+
+/**
+ * Utility function to convert a ForwardLevel value to its name so
+ * it can be uses as argument to call a exposed function.
+ */
+export function ForwardLevelValueToName(value: ForwardLevel): string {
+  switch (value) {
+    case ForwardLevel.AnyProtocol:
+      return "ANY_PROTOCOL"
+    case ForwardLevel.IP:
+      return "IP"
+    case ForwardLevel.TCPAnyPort:
+      return "TCP_ANY_PORT"
+    case ForwardLevel.TCPSamePort:
+      return "TCP_SAME_PORT"
+    default:
+      return value
+  }
+}
+
+/**
+ * Utility function to convert a ForwardLevel name to its value so
+ * it can be properly used inside the module runtime.
+ */
+export function ForwardLevelNameToValue(name: string): ForwardLevel {
+  switch (name) {
+    case "ANY_PROTOCOL":
+      return ForwardLevel.AnyProtocol
+    case "IP":
+      return ForwardLevel.IP
+    case "TCP_ANY_PORT":
+      return ForwardLevel.TCPAnyPort
+    case "TCP_SAME_PORT":
+      return ForwardLevel.TCPSamePort
+    default:
+      return name as ForwardLevel
   }
 }
 export type FunctionWithArgOpts = {
@@ -2738,22 +2849,9 @@ export type HostServiceOpts = {
 
 export type HostTunnelOpts = {
   /**
-   * Map each service port to the same port on the host, as if the service were running natively.
-   * 
-   * Note: enabling may result in port conflicts.
+   * Listen on all host interfaces (0.0.0.0). Other machines can then connect to the TCP endpoints.
    */
-  native?: boolean
-
-  /**
-   * Configure explicit port forwarding rules for the tunnel.
-   * 
-   * If a port's frontend is unspecified or 0, a random port will be chosen by the host.
-   * 
-   * If no ports are given, all of the service's ports are forwarded. If native is true, each port maps to the same port on the host. If native is false, each port maps to a random port chosen by the host.
-   * 
-   * If ports are given and native is true, the ports are additive.
-   */
-  ports?: PortForward[]
+  allInterfaces?: boolean
 }
 
 /**
@@ -2925,7 +3023,7 @@ export type JSONValueContentsOpts = {
 
 export type LLMArtifactsOpts = {
   /**
-   * Only include artifacts matching these path patterns, as with Workspace.artifacts. A path selects that path and its children.
+   * Include whole matrix addresses or path patterns, as with Workspace.artifacts.
    */
   include?: string[]
 }
@@ -3586,6 +3684,58 @@ export type PortForward = {
   protocol?: NetworkProtocol
 }
 
+export type PromptBooleanOpts = {
+  /**
+   * The answer selected to begin with, and the answer when nobody can be asked (the client is not interactive).
+   */
+  default?: boolean
+}
+
+export type PromptChoiceOpts = {
+  /**
+   * Let the user answer in their own words instead of making a choice.
+   */
+  allowOther?: boolean
+
+  /**
+   * Let the user attach notes to their answer.
+   */
+  allowNotes?: boolean
+}
+
+export type PromptSecretOpts = {
+  /**
+   * Accept several lines.
+   */
+  multiline?: boolean
+}
+
+export type PromptStringOpts = {
+  /**
+   * The text the answer starts with, and the answer when nobody can be asked (the client is not interactive).
+   */
+  default?: string
+
+  /**
+   * Accept several lines.
+   */
+  multiline?: boolean
+}
+
+export type PromptWithChoiceOpts = {
+  /**
+   * What choosing it means, shown beneath the label.
+   */
+  description?: string
+
+  /**
+   * Recommend this choice, which is marked so and selected to begin with. At most one choice is recommended.
+   * 
+   * It is the answer when nobody can be asked (the client is not interactive).
+   */
+  recommended?: boolean
+}
+
 export type ClientBlobOpts = {
   /**
    * Permissions of the new file. Example: 0600
@@ -3612,6 +3762,19 @@ export type ClientCacheVolumeOpts = {
    * If the group is omitted, it defaults to the same as the user.
    */
   owner?: string
+
+  /**
+   * Whether a file of one copy of this volume may be added to a copy that lacks it.
+   * 
+   * When Dagger Cloud starts a check on a new engine, it fills the volume from the copies that earlier runs saved. If this is true and several copies are available, as when a check was split over several engines, the volume gets the files of all of them. A file that several copies have stays as the first copy has it.
+   * 
+   * Set it for volumes whose files stand alone: downloads, and caches that store each entry under a hash.
+   * 
+   * Do not set it for volumes whose files have to match each other, such as the incremental build state of tsc.
+   * 
+   * It is part of the volume's identity, as sharing and owner are: the volume with this set and the volume with the same key without it are two volumes. Adding it to a volume that has been used starts a new, empty volume.
+   */
+  mergeable?: boolean
 }
 
 export type ClientContainerOpts = {
@@ -3695,6 +3858,11 @@ export type ClientGitOpts = {
    * A service which must be started before the repo is fetched.
    */
   experimentalServiceHost?: Service
+
+  /**
+   * Ask this provider for HTTP credentials for this remote. Cannot be combined with other authentication options.
+   */
+  httpAuthProvider?: GitHTTPAuthProvider
 }
 
 export type ClientHTTPOpts = {
@@ -3768,6 +3936,15 @@ export type ClientNamingOpts = {
    * The engine version to answer for, e.g. the engine version a module declares. Defaults to the caller's. Normalized as a module's is: a version past the engine's is capped at the engine's own.
    */
   version?: string
+}
+
+export type ClientPromptOpts = {
+  /**
+   * Remember answers beyond the session under this key, in the user's configuration (prompt-answers.json in Dagger's configuration directory, where they can be removed), for the asking module only. The user is told so when asked.
+   * 
+   * Only modules loaded from git are remembered so; secrets never are.
+   */
+  key?: string
 }
 
 export type ClientSecretOpts = {
@@ -3906,18 +4083,6 @@ export function ReturnTypeNameToValue(name: string): ReturnType {
       return name as ReturnType
   }
 }
-export type ServiceEndpointOpts = {
-  /**
-   * The exposed port number for the endpoint
-   */
-  port?: number
-
-  /**
-   * Return a URL with the given scheme, eg. http for http://
-   */
-  scheme?: string
-}
-
 export type ServicePortsOpts = {
   /**
    * Return only container ports declared before startup. Other service types return an empty list.
@@ -3948,6 +4113,11 @@ export type ServiceUpOpts = {
    * Bind each tunnel port to a random port on the host.
    */
   random?: boolean
+
+  /**
+   * Listen on all host interfaces (0.0.0.0). Other machines can then connect to the forwarded ports.
+   */
+  allInterfaces?: boolean
 }
 
 export type TypeDefWithEnumOpts = {
@@ -4243,7 +4413,7 @@ export type Void = string & {__Void: never}
 
 export type WorkspaceArtifactsOpts = {
   /**
-   * Only include artifacts matching these path patterns, as with checks and services. A path selects that path and its children.
+   * Include whole matrix addresses or path patterns. A path selects itself and its children.
    */
   include?: string[]
 }
@@ -4359,6 +4529,8 @@ export type WorkspaceSearchOpts = {
 
   /**
    * The text to match.
+   * 
+   * A pattern matching too much fails the search: more than 2000 results without a limit, or results over about 8 MiB with or without one (see limit).
    */
   pattern: string
 
@@ -4398,7 +4570,9 @@ export type WorkspaceSearchOpts = {
   filesOnly?: boolean
 
   /**
-   * Limit the number of results to return
+   * Limit the number of results to return.
+   * 
+   * Without a limit, a search matching more than 2000 results fails; a limit replaces that cap, truncating the results instead. Either way, a search whose results (paths, matched lines and submatches) exceed about 8 MiB fails.
    */
   limit?: number
 }
@@ -4417,12 +4591,12 @@ export type WorkspaceWithClientOpts = {
 
 export type WorkspaceWithCommitOpts = {
   /**
-   * Author and committer name. Defaults to git config user.name in the calling client's working directory, otherwise Dagger.
+   * Author and committer name. Defaults to git config user.name in the calling client's working directory, otherwise Dagger. A module or agent gets that default only with the owner's approval, otherwise the asking agent's name.
    */
   authorName?: string
 
   /**
-   * Author and committer email. Defaults to git config user.email in the calling client's working directory, otherwise dagger@localhost.
+   * Author and committer email. Defaults to git config user.email in the calling client's working directory, otherwise dagger@localhost. A module or agent gets that default only with the owner's approval, otherwise <agent>@<trace ID>.
    */
   authorEmail?: string
 
@@ -4963,6 +5137,7 @@ export class Agent extends BaseClient {
   private readonly _id?: ID | undefined = undefined
   private readonly _error?: string | undefined = undefined
   private readonly _handle?: string | undefined = undefined
+  private readonly _lastReply?: string | undefined = undefined
   private readonly _name?: string | undefined = undefined
   private readonly _notify?: ID | undefined = undefined
   private readonly _pause?: ID | undefined = undefined
@@ -4971,6 +5146,7 @@ export class Agent extends BaseClient {
   private readonly _send?: ID | undefined = undefined
   private readonly _state?: AgentState | undefined = undefined
   private readonly _stop?: ID | undefined = undefined
+  private readonly _transcript?: string | undefined = undefined
   private readonly _wait?: ID | undefined = undefined
 
   /**
@@ -4981,6 +5157,7 @@ export class Agent extends BaseClient {
      _id?: ID,
      _error?: string,
      _handle?: string,
+     _lastReply?: string,
      _name?: string,
      _notify?: ID,
      _pause?: ID,
@@ -4989,6 +5166,7 @@ export class Agent extends BaseClient {
      _send?: ID,
      _state?: AgentState,
      _stop?: ID,
+     _transcript?: string,
      _wait?: ID,
    ) {
      super(ctx)
@@ -4996,6 +5174,7 @@ export class Agent extends BaseClient {
      this._id = _id
      this._error = _error
      this._handle = _handle
+     this._lastReply = _lastReply
      this._name = _name
      this._notify = _notify
      this._pause = _pause
@@ -5004,6 +5183,7 @@ export class Agent extends BaseClient {
      this._send = _send
      this._state = _state
      this._stop = _stop
+     this._transcript = _transcript
      this._wait = _wait
    }
 
@@ -5050,6 +5230,8 @@ export class Agent extends BaseClient {
    * The opaque runtime handle minted by the spawn that created this agent.
    * 
    * It is the same value the agent's loop span publishes as dagger.io/agent.id, so a client can correlate the agent with what it discovers in the trace. Two spawns of an identical composition have different handles; a display name is shared freely.
+   * 
+   * The handle is a capability: any client of the engine that holds it can address the live agent with the top-level agent(handle:) lookup.
    * @experimental
    */
   handle = async (): Promise<string> => {
@@ -5059,6 +5241,27 @@ export class Agent extends BaseClient {
 
     const ctx = this._ctx.select(
       "handle",
+    )
+
+    const response: Awaited<string> = await ctx.execute()
+
+    
+    return response
+  }
+
+  /**
+   * The text of the model's most recent reply as of the last committed step: what snapshot's lastReply would return.
+   * 
+   * Readable from any session that holds the agent, like messages.
+   * @experimental
+   */
+  lastReply = async (): Promise<string> => {
+    if (this._lastReply) {
+      return this._lastReply
+    }
+
+    const ctx = this._ctx.select(
+      "lastReply",
     )
 
     const response: Awaited<string> = await ctx.execute()
@@ -5083,6 +5286,29 @@ export class Agent extends BaseClient {
       { ref },
     )
     return new AgentMessage(ctx)
+  }
+
+  /**
+   * The conversation's message history as of the last committed step, as structured messages: what snapshot's messages would return.
+   * 
+   * The seed conversation's messages if the agent never stepped. Unlike snapshot, readable from any session that holds the agent, including one that looked it up with the top-level agent(handle:).
+   * 
+   * Not to be confused with message(ref:), which looks up one message sent to the agent's mailbox.
+   * @experimental
+   */
+  messages = async (): Promise<LLMMessage[]> => {
+    type messages = {
+      id: ID
+    }
+
+    const ctx = this._ctx.select(
+      "messages",
+    ).select("id")
+
+    const response: Awaited<messages[]> = await ctx.execute()
+
+    
+    return response.map((r) => new LLMMessage(ctx.copy().selectNode(r.id, "LLMMessage")))
   }
 
   /**
@@ -5218,6 +5444,8 @@ export class Agent extends BaseClient {
    * Fixed by the spawn; stepping does not move it (see snapshot for the latest committed step). Its workspace is the baseline the agent's own changes are measured from.
    * 
    * For an agent restored under a handle, this is the conversation it was restored from.
+   * 
+   * Only the session that owns the agent may read it: the conversation is bound to that session's resources. Another session can read the agent's current conversation, not its seed, with messages or transcript.
    * @experimental
    */
   seed = (): LLM => {
@@ -5242,11 +5470,7 @@ export class Agent extends BaseClient {
    * @experimental
    */
   send = async (message: string, 
-    opts?: AgentSendOpts): Promise<ID> => {
-    if (this._send) {
-      return this._send
-    }
-
+    opts?: AgentSendOpts): Promise<AgentMessage> => {
     const ctx = this._ctx.select(
       "send",
       { message, ...opts},
@@ -5255,7 +5479,7 @@ export class Agent extends BaseClient {
     const response: Awaited<ID> = await ctx.execute()
 
     
-    return response
+    return new AgentMessage(ctx.copy().selectNode(response, "AgentMessage"))
   }
 
   /**
@@ -5264,6 +5488,8 @@ export class Agent extends BaseClient {
    * The seed conversation if the agent never stepped.
    * 
    * Branching from it does not affect the agent.
+   * 
+   * Only the session that owns the agent may read it: the conversation is bound to that session's resources. From another session, read the conversation's data with messages or transcript instead.
    * @experimental
    */
   snapshot = (): LLM => {
@@ -5310,6 +5536,41 @@ export class Agent extends BaseClient {
 
     
     return new Agent(ctx.copy().selectNode(response, "Agent"))
+  }
+
+  /**
+   * The cumulative token usage of the conversation as of the last committed step, summed across every API call: what snapshot's tokenUsage would return.
+   * 
+   * Readable from any session that holds the agent, like messages.
+   * @experimental
+   */
+  tokenUsage = (): LLMTokenUsage => {
+
+    const ctx = this._ctx.select(
+      "tokenUsage",
+    )
+    return new LLMTokenUsage(ctx)
+  }
+
+  /**
+   * The message history as of the last committed step, rendered as a plain-text transcript: what snapshot's transcript would return.
+   * 
+   * Readable from any session that holds the agent, like messages.
+   * @experimental
+   */
+  transcript = async (): Promise<string> => {
+    if (this._transcript) {
+      return this._transcript
+    }
+
+    const ctx = this._ctx.select(
+      "transcript",
+    )
+
+    const response: Awaited<string> = await ctx.execute()
+
+    
+    return response
   }
 
   /**
@@ -5456,6 +5717,7 @@ export class Artifact extends BaseClient {
   private readonly _description?: string | undefined = undefined
   private readonly _loadError?: string | undefined = undefined
   private readonly _moduleName?: string | undefined = undefined
+  private readonly _typeName?: string | undefined = undefined
   private readonly _uri?: string | undefined = undefined
 
   /**
@@ -5467,6 +5729,7 @@ export class Artifact extends BaseClient {
      _description?: string,
      _loadError?: string,
      _moduleName?: string,
+     _typeName?: string,
      _uri?: string,
    ) {
      super(ctx)
@@ -5475,6 +5738,7 @@ export class Artifact extends BaseClient {
      this._description = _description
      this._loadError = _loadError
      this._moduleName = _moduleName
+     this._typeName = _typeName
      this._uri = _uri
    }
 
@@ -5533,18 +5797,15 @@ export class Artifact extends BaseClient {
   }
 
   /**
-   * The artifact coordinates in its source selection's visible dimensions. Without a source selection, return all coordinates.
-   * @param opts.all Return all artifact coordinates, including constant dimensions.
+   * The keys that select this row in its matrix.
    */
-  dimensionKeys = async (
-    opts?: ArtifactDimensionKeysOpts): Promise<ArtifactDimensionKey[]> => {
+  dimensionKeys = async (): Promise<ArtifactDimensionKey[]> => {
     type dimensionKeys = {
       id: ID
     }
 
     const ctx = this._ctx.select(
       "dimensionKeys",
-      { ...opts},
     ).select("id")
 
     const response: Awaited<dimensionKeys[]> = await ctx.execute()
@@ -5618,10 +5879,26 @@ export class Artifact extends BaseClient {
   }
 
   /**
-   * The artifact's DAG address, such as dag://engine-dev/playground.
-   * @param opts.absolute Prefix the workspace's Git address and commit: dag://<workspace>@<commit>:<path>. Fails if the artifact has no workspace, or its workspace has no Git address.
-   * @param opts.dimensionKeys Include the dimension keys as a query. Without them, the address is a path selector.
-   * @param opts.typeAssertion Include the artifact type in the scheme: dag+container://.
+   * The GraphQL type name of the artifact value.
+   */
+  typeName = async (): Promise<string> => {
+    if (this._typeName) {
+      return this._typeName
+    }
+
+    const ctx = this._ctx.select(
+      "typeName",
+    )
+
+    const response: Awaited<string> = await ctx.execute()
+
+    
+    return response
+  }
+
+  /**
+   * The DAG address of this matrix row, such as dag://#GolangTest.test&golang-test=TestFoo.
+   * @param opts.absolute Include the workspace Git address and commit.
    */
   uri = async (
     opts?: ArtifactURIOpts): Promise<string> => {
@@ -5747,7 +6024,7 @@ export class ArtifactDimension extends BaseClient {
   }
 
   /**
-   * Collection schema type name, module, name, or a legacy selector identifier.
+   * The identifier of this matrix dimension.
    */
   identifier = async (): Promise<string> => {
     if (this._identifier) {
@@ -5952,14 +6229,13 @@ export class ArtifactDimensionKey extends BaseClient {
 
 
 /**
- * A schema path and its dimensions. The path can exist even when its collections have no runtime items.
+ * Artifacts from the same field of a collection item or module.
  */
-export class ArtifactPath extends BaseClient {
+export class ArtifactMatrix extends BaseClient {
   private readonly _id?: ID | undefined = undefined
+  private readonly _count?: number | undefined = undefined
   private readonly _description?: string | undefined = undefined
-  private readonly _loadError?: string | undefined = undefined
-  private readonly _moduleName?: string | undefined = undefined
-  private readonly _uri?: string | undefined = undefined
+  private readonly _name?: string | undefined = undefined
 
   /**
    * Constructor is used for internal usage only, do not create object from it.
@@ -5967,22 +6243,20 @@ export class ArtifactPath extends BaseClient {
    constructor(
     ctx?: Context,
      _id?: ID,
+     _count?: number,
      _description?: string,
-     _loadError?: string,
-     _moduleName?: string,
-     _uri?: string,
+     _name?: string,
    ) {
      super(ctx)
 
      this._id = _id
+     this._count = _count
      this._description = _description
-     this._loadError = _loadError
-     this._moduleName = _moduleName
-     this._uri = _uri
+     this._name = _name
    }
 
   /**
-   * A unique identifier for this ArtifactPath.
+   * A unique identifier for this ArtifactMatrix.
    */
   id = async (): Promise<ID> => {
     if (this._id) {
@@ -6000,7 +6274,25 @@ export class ArtifactPath extends BaseClient {
   }
 
   /**
-   * The description of the field at this path.
+   * The exact number of selected artifacts in this matrix. Resolves collection keys.
+   */
+  count = async (): Promise<number> => {
+    if (this._count) {
+      return this._count
+    }
+
+    const ctx = this._ctx.select(
+      "count",
+    )
+
+    const response: Awaited<number> = await ctx.execute()
+
+    
+    return response
+  }
+
+  /**
+   * The shared description of the selected schema fields, or an empty string if their descriptions differ.
    */
   description = async (): Promise<string> => {
     if (this._description) {
@@ -6018,7 +6310,7 @@ export class ArtifactPath extends BaseClient {
   }
 
   /**
-   * The dimension identifiers required by this path.
+   * The sorted dimension identifiers for this matrix, including dimensions of empty collections.
    */
   dimensions = async (): Promise<string[]> => {
     const ctx = this._ctx.select(
@@ -6032,51 +6324,15 @@ export class ArtifactPath extends BaseClient {
   }
 
   /**
-   * A module load failure for this path, or an empty string.
+   * The full matrix name.
    */
-  loadError = async (): Promise<string> => {
-    if (this._loadError) {
-      return this._loadError
+  name = async (): Promise<string> => {
+    if (this._name) {
+      return this._name
     }
 
     const ctx = this._ctx.select(
-      "loadError",
-    )
-
-    const response: Awaited<string> = await ctx.execute()
-
-    
-    return response
-  }
-
-  /**
-   * The installed module name.
-   */
-  moduleName = async (): Promise<string> => {
-    if (this._moduleName) {
-      return this._moduleName
-    }
-
-    const ctx = this._ctx.select(
-      "moduleName",
-    )
-
-    const response: Awaited<string> = await ctx.execute()
-
-    
-    return response
-  }
-
-  /**
-   * The DAG address of this path, without dimension keys.
-   */
-  uri = async (): Promise<string> => {
-    if (this._uri) {
-      return this._uri
-    }
-
-    const ctx = this._ctx.select(
-      "uri",
+      "name",
     )
 
     const response: Awaited<string> = await ctx.execute()
@@ -6234,25 +6490,6 @@ export class Artifacts extends BaseClient {
   }
 
   /**
-   * List collection items represented in this selection. Retain the source selection's visible dimensions without evaluating item values.
-   */
-  dimensionItems = async (dimension: string): Promise<Artifact[]> => {
-    type dimensionItems = {
-      id: ID
-    }
-
-    const ctx = this._ctx.select(
-      "dimensionItems",
-      { dimension},
-    ).select("id")
-
-    const response: Awaited<dimensionItems[]> = await ctx.execute()
-
-    
-    return response.map((r) => new Artifact(ctx.copy().selectNode(r.id, "Artifact")))
-  }
-
-  /**
    * List keys represented in this selection for the given dimension, sorted with no duplicates.
    */
   dimensionKeys = async (dimension: string): Promise<string[]> => {
@@ -6268,8 +6505,8 @@ export class Artifacts extends BaseClient {
   }
 
   /**
-   * List dimensions whose cells differ across selected rows. Missing cells differ from present keys.
-   * @param opts.all List all workspace schema dimensions without runtime discovery.
+   * List the dimensions of the selected matrix rows.
+   * @param opts.all Include dimensions of selected matrices with no rows.
    */
   dimensions = async (
     opts?: ArtifactsDimensionsOpts): Promise<string[]> => {
@@ -6386,12 +6623,8 @@ export class Artifacts extends BaseClient {
   }
 
   /**
-   * Apply a DAG address as one filter: the chain of path, type, and dimension-key filters it encodes.
-   * 
-   * The scheme is optional. The path may be a pattern; an empty path selects all artifacts.
-   * 
-   * A module that failed to load keeps its load failure when the module could hold what the address selects, as with every filter (see Artifacts).
-   * @param uri A DAG address: [dag[+<type>]://][<path>][?<dimension>=<key>&...]
+   * Select artifacts by matrix, field path, type, and dimension keys.
+   * @param uri A matrix link or a path selector.
    */
   filterUri = (uri: string): Artifacts => {
 
@@ -6421,6 +6654,24 @@ export class Artifacts extends BaseClient {
   }
 
   /**
+   * List matrices from the selected schema, including empty collections, without resolving collection keys. Module load failures have no matrix.
+   */
+  matrices = async (): Promise<ArtifactMatrix[]> => {
+    type matrices = {
+      id: ID
+    }
+
+    const ctx = this._ctx.select(
+      "matrices",
+    ).select("id")
+
+    const response: Awaited<matrices[]> = await ctx.execute()
+
+    
+    return response.map((r) => new ArtifactMatrix(ctx.copy().selectNode(r.id, "ArtifactMatrix")))
+  }
+
+  /**
    * List the modules represented in this selection without evaluating artifact values.
    */
   modules = async (): Promise<Module_[]> => {
@@ -6447,29 +6698,6 @@ export class Artifacts extends BaseClient {
       "one",
     )
     return new Artifact(ctx)
-  }
-
-  /**
-   * List selected schema paths, including empty collections. Does not read runtime values. Applies type keys and collection presence; collection key values require items.
-   * @param opts.absolute Prefix each address with the workspace's Git address and commit.
-   * @param opts.typeAssertion Include the artifact type in each address scheme.
-   * @param opts.dimension Project paths to the items of this collection dimension. Preserve parent dimensions and remove descendant dimensions.
-   */
-  pathDefinitions = async (
-    opts?: ArtifactsPathDefinitionsOpts): Promise<ArtifactPath[]> => {
-    type pathDefinitions = {
-      id: ID
-    }
-
-    const ctx = this._ctx.select(
-      "pathDefinitions",
-      { ...opts},
-    ).select("id")
-
-    const response: Awaited<pathDefinitions[]> = await ctx.execute()
-
-    
-    return response.map((r) => new ArtifactPath(ctx.copy().selectNode(r.id, "ArtifactPath")))
   }
 
   /**
@@ -7442,6 +7670,35 @@ export class Container extends BaseClient {
   }
 
   /**
+   * Turn the container into a stdio server: an endpoint that starts a new process for each connection.
+   * 
+   * The connection is the stdin and the stdout of the process. Its stderr goes to the logs.
+   * 
+   * When the process exits with an error, the connection is aborted with that error.
+   * @param opts.args Command to run instead of the container's default command (e.g., ["node", "mcp-server.js"]).
+   * 
+   * If empty, the container's default command is used.
+   * @param opts.useEntrypoint If the container has an entrypoint, prepend it to the args.
+   * @param opts.disableDaggerInDagger Disable Dagger API access for the executed command. By default, commands can connect to the current Dagger engine.
+   * @param opts.daggerInDaggerNewSession Connect Dagger clients started by the command to the current engine as new sessions, instead of as clients of the current session. Each connection gets its own session, released when that client closes.
+   * 
+   * The command reaches the engine through DAGGER_ENGINE, so SDKs run a Dagger CLI: set _EXPERIMENTAL_DAGGER_CLI_BIN to one in the container, or let the SDK download one.
+   * 
+   * Cannot be combined with "disableDaggerInDagger".
+   * @param opts.insecureRootCapabilities Execute the command with all root capabilities. This is similar to running a command with "sudo" or executing "docker run" with the "--privileged" flag. Containerization does not provide any security guarantees when using this option. It should only be used when absolutely necessary and only with trusted commands.
+   * @param opts.expand Replace "${VAR}" or "$VAR" in the args according to the current environment variables defined in the container (e.g. "/$VAR/foo").
+   * @param opts.noInit If set, skip the automatic init process injected into containers by default.
+   */
+  asStdioServer = (opts?: ContainerAsStdioServerOpts): ServiceEndpoint => {
+
+    const ctx = this._ctx.select(
+      "asStdioServer",
+      { ...opts },
+    )
+    return new ServiceEndpoint(ctx)
+  }
+
+  /**
    * Package the container state as an OCI image, and return it as a tar archive
    * @param opts.platformVariants Identifiers for other platform specific containers.
    * 
@@ -7797,6 +8054,7 @@ export class Container extends BaseClient {
    * Defaults to "HTTPS". Use "HTTP" only for plain HTTP registries.
    * @param opts.insecureSkipTlsVerify Allow HTTPS registry communication without verifying the server certificate.
    * @param opts.noLock Ignore the workspace lockfile for this lookup.
+   * @param opts.registryAuthProvider Use this provider exclusively for registry authentication during this operation.
    */
   from = (address: string, opts?: ContainerFromOpts): Container => {
 	const metadata = {
@@ -7986,6 +8244,7 @@ export class Container extends BaseClient {
    * @param opts.sourceDateEpoch Clamp the image's timestamps to this time, so that rebuilding unchanged files produces identical layers.
    * 
    * Formatted in seconds following Unix epoch (e.g., 1672531199). File timestamps in every layer and the image's creation times that are later than this are set to it, as with BuildKit's rewrite-timestamp and SOURCE_DATE_EPOCH. Every layer is rewritten, so this costs time on each export.
+   * @param opts.registryAuthProvider Use this provider exclusively for registry authentication during this operation.
    */
   publish = async (address: string, 
     opts?: ContainerPublishOpts): Promise<string> => {
@@ -8148,6 +8407,7 @@ export class Container extends BaseClient {
    * @param opts.noInit If set, skip the automatic init process injected into containers by default.
    * 
    * This should only be used if the user requires that their exec process be the pid 1 process in the container. Otherwise it may result in unexpected behavior.
+   * @param opts.allInterfaces Listen on all host interfaces (0.0.0.0). Other machines can then connect to the forwarded ports.
    */
   up = async (
     opts?: ContainerUpOpts): Promise<void> => {
@@ -8381,6 +8641,7 @@ export class Container extends BaseClient {
    * @param opts.protocol Network protocol. Example: "tcp"
    * @param opts.description Port description. Example: "payment API endpoint"
    * @param opts.experimentalSkipHealthcheck Skip the health check when run as a service.
+   * @param opts.name The endpoint name when the container runs as a service. Defaults to the protocol and port number, for example "tcp-80".
    */
   withExposedPort = (port: number, opts?: ContainerWithExposedPortOpts): Container => {
 	const metadata = {
@@ -8391,6 +8652,23 @@ export class Container extends BaseClient {
     const ctx = this._ctx.select(
       "withExposedPort",
       { port, ...opts, __metadata: metadata },
+    )
+    return new Container(ctx)
+  }
+
+  /**
+   * Expose a unix socket when the container runs as a service. An OCI label keeps it, so that a published image keeps it.
+   * 
+   * The service gets an endpoint for it, named for its file name without extension: "/run/docker.sock" is "docker".
+   * 
+   * The service is ready only when the socket accepts connections.
+   * @param path Absolute path of the socket in the container. Example: "/run/docker.sock"
+   */
+  withExposedUnixSocket = (path: string): Container => {
+
+    const ctx = this._ctx.select(
+      "withExposedUnixSocket",
+      { path },
     )
     return new Container(ctx)
   }
@@ -8713,6 +8991,22 @@ export class Container extends BaseClient {
   }
 
   /**
+   * Set an environment variable to the URL of an endpoint of a bound service, for example "http://http.api:8080".
+   * @param name The name of the environment variable.
+   * @param alias The alias of the service binding.
+   * @param endpoint The name of the endpoint.
+   * @param opts.scheme The URL scheme. Default: the appProtocol of the endpoint. With no scheme, the value is "host:port".
+   */
+  withServiceEndpointVariable = (name: string, alias: string, endpoint: string, opts?: ContainerWithServiceEndpointVariableOpts): Container => {
+
+    const ctx = this._ctx.select(
+      "withServiceEndpointVariable",
+      { name, alias, endpoint, ...opts },
+    )
+    return new Container(ctx)
+  }
+
+  /**
    * Set the shell used by terminal() and withRun().
    * @param interactive Command arguments for interactive use. Example: ["sh"].
    * @param opts.batch Command arguments for batch use. The script is appended as one argument. Defaults to interactive followed by "-c".
@@ -8901,6 +9195,19 @@ export class Container extends BaseClient {
   }
 
   /**
+   * Unexpose a previously exposed unix socket.
+   * @param path Absolute path of the socket to unexpose.
+   */
+  withoutExposedUnixSocket = (path: string): Container => {
+
+    const ctx = this._ctx.select(
+      "withoutExposedUnixSocket",
+      { path },
+    )
+    return new Container(ctx)
+  }
+
+  /**
    * Retrieves this container with the file at the given path removed.
    * @param path Location of the file to remove (e.g., "/file.txt").
    * @param opts.expand Replace "${VAR}" or "$VAR" in the value of path according to the current environment variables defined in the container (e.g. "/$VAR/foo.txt").
@@ -9061,6 +9368,43 @@ export class Container extends BaseClient {
    */
   with = (arg: (param: Container) => Container) => {
     return arg(this)
+  }
+}
+
+/**
+ * A server that supplies credentials for container registries.
+ */
+export class ContainerRegistryAuthProvider extends BaseClient {
+  private readonly _id?: ID | undefined = undefined
+
+  /**
+   * Constructor is used for internal usage only, do not create object from it.
+   */
+   constructor(
+    ctx?: Context,
+     _id?: ID,
+   ) {
+     super(ctx)
+
+     this._id = _id
+   }
+
+  /**
+   * A unique identifier for this ContainerRegistryAuthProvider.
+   */
+  id = async (): Promise<ID> => {
+    if (this._id) {
+      return this._id
+    }
+
+    const ctx = this._ctx.select(
+      "id",
+    )
+
+    const response: Awaited<ID> = await ctx.execute()
+
+    
+    return response
   }
 }
 
@@ -9773,6 +10117,8 @@ export class Directory extends BaseClient {
    * @param opts.paths Directory or file paths to search
    * @param opts.globs Glob patterns to match (e.g., "*.md")
    * @param opts.pattern The text to match.
+   * 
+   * A pattern matching too much fails the search: more than 2000 results without a limit, or results over about 8 MiB with or without one (see limit).
    * @param opts.literal Interpret the pattern as a literal string instead of a regular expression.
    * @param opts.multiline Enable searching across multiple lines.
    * @param opts.dotall Allow the . pattern to match newlines in multiline mode.
@@ -9780,7 +10126,9 @@ export class Directory extends BaseClient {
    * @param opts.skipIgnored Honor .gitignore, .ignore, and .rgignore files.
    * @param opts.skipHidden Skip hidden files (files starting with .).
    * @param opts.filesOnly Only return matching files, not lines and content
-   * @param opts.limit Limit the number of results to return
+   * @param opts.limit Limit the number of results to return.
+   * 
+   * Without a limit, a search matching more than 2000 results fails; a limit replaces that cap, truncating the results instead. Either way, a search whose results (paths, matched lines and submatches) exceed about 8 MiB fails.
    */
   search = async (
     opts?: DirectorySearchOpts): Promise<SearchResult[]> => {
@@ -11867,6 +12215,8 @@ export class File extends BaseClient {
    * 
    * Uses Rust regex syntax; escape literal ., [, ], {, }, | with backslashes.
    * @param pattern The text to match.
+   * 
+   * A pattern matching too much fails the search: more than 2000 results without a limit, or results over about 8 MiB with or without one (see limit).
    * @param opts.literal Interpret the pattern as a literal string instead of a regular expression.
    * @param opts.multiline Enable searching across multiple lines.
    * @param opts.dotall Allow the . pattern to match newlines in multiline mode.
@@ -11874,7 +12224,9 @@ export class File extends BaseClient {
    * @param opts.skipIgnored Honor .gitignore, .ignore, and .rgignore files.
    * @param opts.skipHidden Skip hidden files (files starting with .).
    * @param opts.filesOnly Only return matching files, not lines and content
-   * @param opts.limit Limit the number of results to return
+   * @param opts.limit Limit the number of results to return.
+   * 
+   * Without a limit, a search matching more than 2000 results fails; a limit replaces that cap, truncating the results instead. Either way, a search whose results (paths, matched lines and submatches) exceed about 8 MiB fails.
    */
   search = async (pattern: string, 
     opts?: FileSearchOpts): Promise<SearchResult[]> => {
@@ -12005,6 +12357,8 @@ export class File extends BaseClient {
     return arg(this)
   }
 }
+
+
 
 
 
@@ -13540,6 +13894,43 @@ export class GitCommit extends BaseClient {
   }
 }
 
+/**
+ * A server that supplies credentials for an HTTP or HTTPS Git remote.
+ */
+export class GitHTTPAuthProvider extends BaseClient {
+  private readonly _id?: ID | undefined = undefined
+
+  /**
+   * Constructor is used for internal usage only, do not create object from it.
+   */
+   constructor(
+    ctx?: Context,
+     _id?: ID,
+   ) {
+     super(ctx)
+
+     this._id = _id
+   }
+
+  /**
+   * A unique identifier for this GitHTTPAuthProvider.
+   */
+  id = async (): Promise<ID> => {
+    if (this._id) {
+      return this._id
+    }
+
+    const ctx = this._ctx.select(
+      "id",
+    )
+
+    const response: Awaited<ID> = await ctx.execute()
+
+    
+    return response
+  }
+}
+
 
 
 /**
@@ -14695,26 +15086,21 @@ export class Host extends BaseClient {
   }
 
   /**
-   * Creates a tunnel that forwards traffic from the host to a service.
-   * @param service Service to send traffic from the tunnel.
-   * @param opts.native Map each service port to the same port on the host, as if the service were running natively.
+   * Make the TCP endpoints of a service available on the host, at their TCP ports.
    * 
-   * Note: enabling may result in port conflicts.
-   * @param opts.ports Configure explicit port forwarding rules for the tunnel.
+   * The tunnel listens on 127.0.0.1 by default. Port 0 selects a free host port.
    * 
-   * If a port's frontend is unspecified or 0, a random port will be chosen by the host.
-   * 
-   * If no ports are given, all of the service's ports are forwarded. If native is true, each port maps to the same port on the host. If native is false, each port maps to a random port chosen by the host.
-   * 
-   * If ports are given and native is true, the ports are additive.
+   * It fails for an endpoint at the forward level IP. It skips UDP endpoints.
+   * @param service The service.
+   * @param opts.allInterfaces Listen on all host interfaces (0.0.0.0). Other machines can then connect to the TCP endpoints.
    */
-  tunnel = (service: Service, opts?: HostTunnelOpts): Service => {
+  tunnel = (service: Service, opts?: HostTunnelOpts): HostTunnel => {
 
     const ctx = this._ctx.select(
       "tunnel",
       { service, ...opts },
     )
-    return new Service(ctx)
+    return new HostTunnel(ctx)
   }
 
   /**
@@ -14728,6 +15114,103 @@ export class Host extends BaseClient {
       { path },
     )
     return new Socket(ctx)
+  }
+}
+
+/**
+ * The TCP endpoints of a service, available on the host of the client.
+ */
+export class HostTunnel extends BaseClient {
+  private readonly _id?: ID | undefined = undefined
+  private readonly _address?: string | undefined = undefined
+  private readonly _start?: ID | undefined = undefined
+  private readonly _stop?: Void | undefined = undefined
+
+  /**
+   * Constructor is used for internal usage only, do not create object from it.
+   */
+   constructor(
+    ctx?: Context,
+     _id?: ID,
+     _address?: string,
+     _start?: ID,
+     _stop?: Void,
+   ) {
+     super(ctx)
+
+     this._id = _id
+     this._address = _address
+     this._start = _start
+     this._stop = _stop
+   }
+
+  /**
+   * A unique identifier for this HostTunnel.
+   */
+  id = async (): Promise<ID> => {
+    if (this._id) {
+      return this._id
+    }
+
+    const ctx = this._ctx.select(
+      "id",
+    )
+
+    const response: Awaited<ID> = await ctx.execute()
+
+    
+    return response
+  }
+
+  /**
+   * The local address of an endpoint, for example "127.0.0.1:54112", even when the tunnel listens on all interfaces. This starts the tunnel if needed.
+   * @param endpoint The name of the endpoint.
+   */
+  address = async (endpoint: string): Promise<string> => {
+    if (this._address) {
+      return this._address
+    }
+
+    const ctx = this._ctx.select(
+      "address",
+      { endpoint},
+    )
+
+    const response: Awaited<string> = await ctx.execute()
+
+    
+    return response
+  }
+
+  /**
+   * Start the tunnel.
+   */
+  start = async (): Promise<HostTunnel> => {
+    const ctx = this._ctx.select(
+      "start",
+    )
+
+    const response: Awaited<ID> = await ctx.execute()
+
+    
+    return new HostTunnel(ctx.copy().selectNode(response, "HostTunnel"))
+  }
+
+  /**
+   * Stop the tunnel.
+   */
+  stop = async (): Promise<void> => {
+    if (this._stop) {
+      return
+    }
+
+    const ctx = this._ctx.select(
+      "stop",
+    )
+
+    await ctx.execute()
+
+    
   }
 }
 
@@ -15514,7 +15997,7 @@ export class LLM extends BaseClient {
    * The workspace part is the artifacts of the workspace bound with withWorkspace, as returned by Workspace.artifacts; an LLM with no bound workspace has none. A workspace module with the same name as a module with bound tool objects is omitted: the bound tools shadow it. Unless they are only a plain construction of the module, which has no state of its own: then the workspace module's artifacts are kept instead.
    * 
    * Tool arguments that take an address resolve it here: a DAG address to one object, or, for Artifacts and Artifact arguments, a selection filtered like filterUri.
-   * @param opts.include Only include artifacts matching these path patterns, as with Workspace.artifacts. A path selects that path and its children.
+   * @param opts.include Include whole matrix addresses or path patterns, as with Workspace.artifacts.
    * @experimental
    */
   artifacts = (opts?: LLMArtifactsOpts): Artifacts => {
@@ -15769,11 +16252,7 @@ export class LLM extends BaseClient {
    * @experimental
    */
   spawn = async (
-    opts?: LLMSpawnOpts): Promise<ID> => {
-    if (this._spawn) {
-      return this._spawn
-    }
-
+    opts?: LLMSpawnOpts): Promise<Agent> => {
 	const metadata = {
 	    state: { is_enum: true, value_to_name: AgentStateValueToName },
 	}
@@ -15786,7 +16265,7 @@ export class LLM extends BaseClient {
     const response: Awaited<ID> = await ctx.execute()
 
     
-    return response
+    return new Agent(ctx.copy().selectNode(response, "Agent"))
   }
 
   /**
@@ -16059,17 +16538,6 @@ export class LLM extends BaseClient {
   }
 
   /**
-   * Disable the default system prompt
-   */
-  withoutDefaultSystemPrompt = (): LLM => {
-
-    const ctx = this._ctx.select(
-      "withoutDefaultSystemPrompt",
-    )
-    return new LLM(ctx)
-  }
-
-  /**
    * Clear the message history, keeping only the system prompts.
    */
   withoutMessageHistory = (): LLM => {
@@ -16081,7 +16549,7 @@ export class LLM extends BaseClient {
   }
 
   /**
-   * Clear the user-added system prompts, keeping only the default system prompt.
+   * Clear all system prompts.
    */
   withoutSystemPrompts = (): LLM => {
 
@@ -19164,6 +19632,264 @@ export class Port extends BaseClient {
 
 
 /**
+ * A question for the user, answered in the terminal of the client running the session.
+ * 
+ * Select the kind of answer wanted to ask it: each selection asks, unless the answer is remembered.
+ */
+export class Prompt extends BaseClient {
+  private readonly _id?: ID | undefined = undefined
+  private readonly _boolean?: boolean | undefined = undefined
+  private readonly _string?: string | undefined = undefined
+
+  /**
+   * Constructor is used for internal usage only, do not create object from it.
+   */
+   constructor(
+    ctx?: Context,
+     _id?: ID,
+     _boolean?: boolean,
+     _string?: string,
+   ) {
+     super(ctx)
+
+     this._id = _id
+     this._boolean = _boolean
+     this._string = _string
+   }
+
+  /**
+   * A unique identifier for this Prompt.
+   */
+  id = async (): Promise<ID> => {
+    if (this._id) {
+      return this._id
+    }
+
+    const ctx = this._ctx.select(
+      "id",
+    )
+
+    const response: Awaited<ID> = await ctx.execute()
+
+    
+    return response
+  }
+
+  /**
+   * Ask for a yes or no answer.
+   * @param opts.default The answer selected to begin with, and the answer when nobody can be asked (the client is not interactive).
+   * @experimental
+   */
+  boolean_ = async (
+    opts?: PromptBooleanOpts): Promise<boolean> => {
+    if (this._boolean) {
+      return this._boolean
+    }
+
+    const ctx = this._ctx.select(
+      "boolean",
+      { ...opts},
+    )
+
+    const response: Awaited<boolean> = await ctx.execute()
+
+    
+    return response
+  }
+
+  /**
+   * Ask for one of the choices offered with withChoice; at least two are needed.
+   * 
+   * The answers are remembered per set of choices: another set of choices is another question.
+   * 
+   * When nobody can be asked (the client is not interactive), the recommended choice is the answer; without one, this is an error.
+   * @param opts.allowOther Let the user answer in their own words instead of making a choice.
+   * @param opts.allowNotes Let the user attach notes to their answer.
+   * @experimental
+   */
+  choice = (opts?: PromptChoiceOpts): PromptAnswer => {
+
+    const ctx = this._ctx.select(
+      "choice",
+      { ...opts },
+    )
+    return new PromptAnswer(ctx)
+  }
+
+  /**
+   * Ask for a secret value, masking the user's input.
+   * 
+   * The answer is never remembered beyond the session. When nobody can be asked (the client is not interactive), this is an error.
+   * @param opts.multiline Accept several lines.
+   * @experimental
+   */
+  secret = (opts?: PromptSecretOpts): Secret => {
+
+    const ctx = this._ctx.select(
+      "secret",
+      { ...opts },
+    )
+    return new Secret(ctx)
+  }
+
+  /**
+   * Ask for a text answer.
+   * @param opts.default The text the answer starts with, and the answer when nobody can be asked (the client is not interactive).
+   * @param opts.multiline Accept several lines.
+   * @experimental
+   */
+  string_ = async (
+    opts?: PromptStringOpts): Promise<string> => {
+    if (this._string) {
+      return this._string
+    }
+
+    const ctx = this._ctx.select(
+      "string",
+      { ...opts},
+    )
+
+    const response: Awaited<string> = await ctx.execute()
+
+    
+    return response
+  }
+
+  /**
+   * Offer one more choice to answer with, after those already offered.
+   * 
+   * The choices are only asked for by choice: the other kinds of answer take none.
+   * @param id What identifies the choice in the answer; unique among the choices.
+   * @param label The choice, as shown to the user.
+   * @param opts.description What choosing it means, shown beneath the label.
+   * @param opts.recommended Recommend this choice, which is marked so and selected to begin with. At most one choice is recommended.
+   * 
+   * It is the answer when nobody can be asked (the client is not interactive).
+   * @experimental
+   */
+  withChoice = (id: string, label: string, opts?: PromptWithChoiceOpts): Prompt => {
+
+    const ctx = this._ctx.select(
+      "withChoice",
+      { id, label, ...opts },
+    )
+    return new Prompt(ctx)
+  }
+
+  /**
+   * Call the provided function with current Prompt.
+   *
+   * This is useful for reusability and readability by not breaking the calling chain.
+   */
+  with = (arg: (param: Prompt) => Prompt) => {
+    return arg(this)
+  }
+}
+
+/**
+ * The user's answer to a question with choices.
+ */
+export class PromptAnswer extends BaseClient {
+  private readonly _id?: ID | undefined = undefined
+  private readonly _choice?: string | undefined = undefined
+  private readonly _notes?: string | undefined = undefined
+  private readonly _other?: string | undefined = undefined
+
+  /**
+   * Constructor is used for internal usage only, do not create object from it.
+   */
+   constructor(
+    ctx?: Context,
+     _id?: ID,
+     _choice?: string,
+     _notes?: string,
+     _other?: string,
+   ) {
+     super(ctx)
+
+     this._id = _id
+     this._choice = _choice
+     this._notes = _notes
+     this._other = _other
+   }
+
+  /**
+   * A unique identifier for this PromptAnswer.
+   */
+  id = async (): Promise<ID> => {
+    if (this._id) {
+      return this._id
+    }
+
+    const ctx = this._ctx.select(
+      "id",
+    )
+
+    const response: Awaited<ID> = await ctx.execute()
+
+    
+    return response
+  }
+
+  /**
+   * The ID of the choice made, or an empty string when the user answered in their own words (other).
+   * @experimental
+   */
+  choice = async (): Promise<string> => {
+    if (this._choice) {
+      return this._choice
+    }
+
+    const ctx = this._ctx.select(
+      "choice",
+    )
+
+    const response: Awaited<string> = await ctx.execute()
+
+    
+    return response
+  }
+
+  /**
+   * Notes the user attached to their answer; may be empty.
+   * @experimental
+   */
+  notes = async (): Promise<string> => {
+    if (this._notes) {
+      return this._notes
+    }
+
+    const ctx = this._ctx.select(
+      "notes",
+    )
+
+    const response: Awaited<string> = await ctx.execute()
+
+    
+    return response
+  }
+
+  /**
+   * The user's answer in their own words, instead of a choice; an empty string when they made one.
+   * @experimental
+   */
+  other = async (): Promise<string> => {
+    if (this._other) {
+      return this._other
+    }
+
+    const ctx = this._ctx.select(
+      "other",
+    )
+
+    const response: Awaited<string> = await ctx.execute()
+
+    
+    return response
+  }
+}
+
+/**
  * The root of the DAG.
  */
 export class Client extends BaseClient {
@@ -19172,6 +19898,7 @@ export class Client extends BaseClient {
   private readonly _defaultPlatform?: Platform | undefined = undefined
   private readonly _serveModule?: Void | undefined = undefined
   private readonly _setSessionTitle?: Void | undefined = undefined
+  private readonly _socketListener?: ID | undefined = undefined
   private readonly _version?: string | undefined = undefined
 
   /**
@@ -19184,6 +19911,7 @@ export class Client extends BaseClient {
      _defaultPlatform?: Platform,
      _serveModule?: Void,
      _setSessionTitle?: Void,
+     _socketListener?: ID,
      _version?: string,
    ) {
      super(ctx)
@@ -19193,6 +19921,7 @@ export class Client extends BaseClient {
      this._defaultPlatform = _defaultPlatform
      this._serveModule = _serveModule
      this._setSessionTitle = _setSessionTitle
+     this._socketListener = _socketListener
      this._version = _version
    }
 
@@ -19230,6 +19959,26 @@ export class Client extends BaseClient {
   }
 
   /**
+   * Look up a live agent by its runtime handle, in this session or any other session of the engine.
+   * 
+   * The handle is the capability: any client of the engine that holds an agent's handle may address it, as published on its loop span as dagger.io/agent.id. Fails if the handle names no live agent: one that was never spawned or restored, or whose owning session has ended. An agent of this session is found first; otherwise a handle restored into more than one other session is ambiguous, and refused.
+   * 
+   * The agent still lives in, and dies with, the session that spawned it: messages sent from here are consumed by its loop in that session, and traced there. The returned agent stays bound to that one instance; once its session ends, it names no live agent, even if another session restores the same handle. Verbs that exchange session-bound values with an agent of another session (seed, snapshot, reseed, notify across sessions) are not supported yet: read its conversation with messages, transcript, lastReply and tokenUsage instead. Blocking waits across sessions are not checked for deadlock cycles.
+   * 
+   * Unlike LLM.agent, which reconstructs an agent value without checking it, this is the checked lookup.
+   * @param handle The opaque runtime handle minted by the spawn that created the agent.
+   * @experimental
+   */
+  agent = (handle: string): Agent => {
+
+    const ctx = this._ctx.select(
+      "agent",
+      { handle },
+    )
+    return new Agent(ctx)
+  }
+
+  /**
    * Creates a file from arbitrary binary contents.
    * @param name Name of the new file. Example: "archive.tar"
    * @param contents Binary contents of the new file, encoded as base64 at the GraphQL boundary.
@@ -19254,6 +20003,15 @@ export class Client extends BaseClient {
    * The user and group can either be an ID (1000:1000) or a name (foo:bar).
    * 
    * If the group is omitted, it defaults to the same as the user.
+   * @param opts.mergeable Whether a file of one copy of this volume may be added to a copy that lacks it.
+   * 
+   * When Dagger Cloud starts a check on a new engine, it fills the volume from the copies that earlier runs saved. If this is true and several copies are available, as when a check was split over several engines, the volume gets the files of all of them. A file that several copies have stays as the first copy has it.
+   * 
+   * Set it for volumes whose files stand alone: downloads, and caches that store each entry under a hash.
+   * 
+   * Do not set it for volumes whose files have to match each other, such as the incremental build state of tsc.
+   * 
+   * It is part of the volume's identity, as sharing and owner are: the volume with this set and the volume with the same key without it are two volumes. Adding it to a volume that has been used starts a new, empty volume.
    */
   cacheVolume = (key: string, opts?: ClientCacheVolumeOpts): CacheVolume => {
 	const metadata = {
@@ -19303,6 +20061,19 @@ export class Client extends BaseClient {
       { ...opts },
     )
     return new Container(ctx)
+  }
+
+  /**
+   * Use a server on this socket to obtain container registry credentials on demand.
+   * @param socket A socket serving dagger.registry.v1.ContainerRegistryAuth.
+   */
+  containerRegistryAuthProvider = (socket: Socket): ContainerRegistryAuthProvider => {
+
+    const ctx = this._ctx.select(
+      "containerRegistryAuthProvider",
+      { socket },
+    )
+    return new ContainerRegistryAuthProvider(ctx)
   }
 
   /**
@@ -19521,6 +20292,7 @@ export class Client extends BaseClient {
    * @param opts.httpAuthToken Secret used to populate the password during basic HTTP Authorization
    * @param opts.httpAuthHeader Secret used to populate the Authorization HTTP header
    * @param opts.experimentalServiceHost A service which must be started before the repo is fetched.
+   * @param opts.httpAuthProvider Ask this provider for HTTP credentials for this remote. Cannot be combined with other authentication options.
    */
   git = (url: string, opts?: ClientGitOpts): GitRepository => {
 
@@ -19529,6 +20301,19 @@ export class Client extends BaseClient {
       { url, ...opts },
     )
     return new GitRepository(ctx)
+  }
+
+  /**
+   * Use a server on this socket to obtain Git HTTP credentials on demand.
+   * @param socket A socket serving dagger.git.v1.GitHTTPAuth.
+   */
+  gitHttpAuthProvider = (socket: Socket): GitHTTPAuthProvider => {
+
+    const ctx = this._ctx.select(
+      "gitHttpAuthProvider",
+      { socket },
+    )
+    return new GitHTTPAuthProvider(ctx)
   }
 
   /**
@@ -19665,6 +20450,29 @@ export class Client extends BaseClient {
   }
 
   /**
+   * Ask the user a question.
+   * 
+   * Nothing is asked until an answer is selected from the returned Prompt, in the terminal of the client running the session, which shows who asks: the agent, module and function, as the engine knows them.
+   * 
+   * Answers are remembered for the session, per asking module, message and kind of answer (and, for a choice, the choices offered).
+   * 
+   * A module function that asks is never reused for another call. Calls on an object it returns are cached by the function call, though: a function returning an object built from an answer should declare a per-session (or never) cache policy, so another session gets its own.
+   * @param message The question, as Markdown.
+   * @param opts.key Remember answers beyond the session under this key, in the user's configuration (prompt-answers.json in Dagger's configuration directory, where they can be removed), for the asking module only. The user is told so when asked.
+   * 
+   * Only modules loaded from git are remembered so; secrets never are.
+   * @experimental
+   */
+  prompt = (message: string, opts?: ClientPromptOpts): Prompt => {
+
+    const ctx = this._ctx.select(
+      "prompt",
+      { message, ...opts },
+    )
+    return new Prompt(ctx)
+  }
+
+  /**
    * Load a GraphQL introspection schema for merging.
    * @param json The introspection schema JSON to load.
    */
@@ -19719,6 +20527,17 @@ export class Client extends BaseClient {
   }
 
   /**
+   * A service with no endpoints. Add endpoints with Service.withEndpoint.
+   */
+  service = (): Service => {
+
+    const ctx = this._ctx.select(
+      "service",
+    )
+    return new Service(ctx)
+  }
+
+  /**
    * Sets a secret given a user defined name to its plaintext and returns the secret.
    * 
    * The plaintext value is limited to a size of 128000 bytes.
@@ -19750,6 +20569,20 @@ export class Client extends BaseClient {
     await ctx.execute()
 
     
+  }
+
+  /**
+   * Allocate a socket listener and return its ID. The SDK registers the server separately.
+   */
+  socketListener = async (): Promise<SocketListener> => {
+    const ctx = this._ctx.select(
+      "socketListener",
+    )
+
+    const response: Awaited<ID> = await ctx.execute()
+
+    
+    return new SocketListener(ctx.copy().selectNode(response, "SocketListener"))
   }
 
   /**
@@ -20449,11 +21282,10 @@ export class Secret extends BaseClient {
 }
 
 /**
- * A content-addressed service providing TCP connectivity.
+ * A set of named endpoints with one lifecycle. The service starts when a client needs one of its endpoints, and stops when no client needs it.
  */
 export class Service extends BaseClient {
   private readonly _id?: ID | undefined = undefined
-  private readonly _endpoint?: string | undefined = undefined
   private readonly _hostname?: string | undefined = undefined
   private readonly _start?: ID | undefined = undefined
   private readonly _stop?: ID | undefined = undefined
@@ -20466,7 +21298,6 @@ export class Service extends BaseClient {
    constructor(
     ctx?: Context,
      _id?: ID,
-     _endpoint?: string,
      _hostname?: string,
      _start?: ID,
      _stop?: ID,
@@ -20476,7 +21307,6 @@ export class Service extends BaseClient {
      super(ctx)
 
      this._id = _id
-     this._endpoint = _endpoint
      this._hostname = _hostname
      this._start = _start
      this._stop = _stop
@@ -20503,26 +21333,53 @@ export class Service extends BaseClient {
   }
 
   /**
-   * Retrieves an endpoint that clients can use to reach this container.
-   * 
-   * If no port is specified, the first exposed port is used. If none exist an error is returned.
-   * 
-   * If a scheme is specified, a URL is returned. Otherwise, a host:port pair is returned.
-   * @param opts.port The exposed port number for the endpoint
-   * @param opts.scheme Return a URL with the given scheme, eg. http for http://
+   * The endpoint with this name.
+   * @param name The name of the endpoint. Example: "tcp-80"
    */
-  endpoint = async (
-    opts?: ServiceEndpointOpts): Promise<string> => {
-    if (this._endpoint) {
-      return this._endpoint
-    }
+  endpointByName = (name: string): ServiceEndpoint => {
 
     const ctx = this._ctx.select(
-      "endpoint",
-      { ...opts},
+      "endpointByName",
+      { name },
+    )
+    return new ServiceEndpoint(ctx)
+  }
+
+  /**
+   * The endpoint with this Unix socket binding path. Fails if no endpoint or more than one endpoint matches.
+   * @param path The absolute path of the Unix socket on the service.
+   */
+  endpointByPath = (path: string): ServiceEndpoint => {
+
+    const ctx = this._ctx.select(
+      "endpointByPath",
+      { path },
+    )
+    return new ServiceEndpoint(ctx)
+  }
+
+  /**
+   * The endpoint with this TCP binding port. Fails if no endpoint or more than one endpoint matches.
+   * @param port The TCP port on the service.
+   */
+  endpointByPort = (port: number): ServiceEndpoint => {
+
+    const ctx = this._ctx.select(
+      "endpointByPort",
+      { port },
+    )
+    return new ServiceEndpoint(ctx)
+  }
+
+  /**
+   * The names of the endpoints.
+   */
+  endpoints = async (): Promise<string[]> => {
+    const ctx = this._ctx.select(
+      "endpoints",
     )
 
-    const response: Awaited<string> = await ctx.execute()
+    const response: Awaited<string[]> = await ctx.execute()
 
     
     return response
@@ -20628,6 +21485,7 @@ export class Service extends BaseClient {
    * 
    * Frontend is the port accepting traffic on the host, backend is the service port.
    * @param opts.random Bind each tunnel port to a random port on the host.
+   * @param opts.allInterfaces Listen on all host interfaces (0.0.0.0). Other machines can then connect to the forwarded ports.
    */
   up = async (
     opts?: ServiceUpOpts): Promise<void> => {
@@ -20646,6 +21504,36 @@ export class Service extends BaseClient {
   }
 
   /**
+   * Add an endpoint, or replace the endpoint with this name.
+   * 
+   * The endpoint keeps its backend: services that share endpoints of one container start that container one time.
+   * @param name The name of the endpoint. Use a-z, 0-9 and hyphens.
+   * @param endpoint The endpoint.
+   */
+  withEndpoint = (name: string, endpoint: ServiceEndpoint): Service => {
+
+    const ctx = this._ctx.select(
+      "withEndpoint",
+      { name, endpoint },
+    )
+    return new Service(ctx)
+  }
+
+  /**
+   * Rename an endpoint. The new name must not belong to another endpoint.
+   * @param oldName The current name of the endpoint.
+   * @param newName The new name of the endpoint. Use a-z, 0-9 and hyphens.
+   */
+  withEndpointName = (oldName: string, newName: string): Service => {
+
+    const ctx = this._ctx.select(
+      "withEndpointName",
+      { oldName, newName },
+    )
+    return new Service(ctx)
+  }
+
+  /**
    * Configures a hostname which can be used by clients within the session to reach this container.
    * @param hostname The hostname to use.
    */
@@ -20654,6 +21542,33 @@ export class Service extends BaseClient {
     const ctx = this._ctx.select(
       "withHostname",
       { hostname },
+    )
+    return new Service(ctx)
+  }
+
+  /**
+   * Set the TCP binding port of an existing endpoint. The server port stays the same.
+   * @param name The name of the endpoint.
+   * @param port The port. 0 is a random port, only for Host.tunnel.
+   */
+  withTcpPort = (name: string, port: number): Service => {
+
+    const ctx = this._ctx.select(
+      "withTcpPort",
+      { name, port },
+    )
+    return new Service(ctx)
+  }
+
+  /**
+   * Remove the endpoint with this name.
+   * @param name The name of the endpoint.
+   */
+  withoutEndpoint = (name: string): Service => {
+
+    const ctx = this._ctx.select(
+      "withoutEndpoint",
+      { name },
     )
     return new Service(ctx)
   }
@@ -20669,7 +21584,231 @@ export class Service extends BaseClient {
 }
 
 /**
- * A Unix or TCP/IP socket that can be mounted into a container.
+ * One way to connect to a service: a port, a unix socket, a stdio server, or any socket. A backend serves it, and a binding puts it in a network.
+ */
+export class ServiceEndpoint extends BaseClient {
+  private readonly _id?: ID | undefined = undefined
+  private readonly _appProtocol?: string | undefined = undefined
+  private readonly _forwardLevel?: ForwardLevel | undefined = undefined
+  private readonly _tcpPort?: number | undefined = undefined
+  private readonly _unixPath?: string | undefined = undefined
+
+  /**
+   * Constructor is used for internal usage only, do not create object from it.
+   */
+   constructor(
+    ctx?: Context,
+     _id?: ID,
+     _appProtocol?: string,
+     _forwardLevel?: ForwardLevel,
+     _tcpPort?: number,
+     _unixPath?: string,
+   ) {
+     super(ctx)
+
+     this._id = _id
+     this._appProtocol = _appProtocol
+     this._forwardLevel = _forwardLevel
+     this._tcpPort = _tcpPort
+     this._unixPath = _unixPath
+   }
+
+  /**
+   * A unique identifier for this ServiceEndpoint.
+   */
+  id = async (): Promise<ID> => {
+    if (this._id) {
+      return this._id
+    }
+
+    const ctx = this._ctx.select(
+      "id",
+    )
+
+    const response: Awaited<ID> = await ctx.execute()
+
+    
+    return response
+  }
+
+  /**
+   * The IANA service name of the protocol, for example "http". It gives the URL scheme and the default TCP port.
+   */
+  appProtocol = async (): Promise<string> => {
+    if (this._appProtocol) {
+      return this._appProtocol
+    }
+
+    const ctx = this._ctx.select(
+      "appProtocol",
+    )
+
+    const response: Awaited<string> = await ctx.execute()
+
+    
+    return response
+  }
+
+  /**
+   * How a binding can forward the endpoint. Default: ANY_PROTOCOL. A UDP port is always IP.
+   */
+  forwardLevel = async (): Promise<ForwardLevel> => {
+    if (this._forwardLevel) {
+      return this._forwardLevel
+    }
+
+    const ctx = this._ctx.select(
+      "forwardLevel",
+    )
+
+    const response: Awaited<ForwardLevel> = await ctx.execute()
+
+    return ForwardLevelNameToValue(response)
+  }
+
+  /**
+   * The socket of the endpoint. Connect to it from native code, or mount it with Container.withUnixSocket.
+   * 
+   * It fails at the forward level IP.
+   */
+  socket = (): Socket => {
+
+    const ctx = this._ctx.select(
+      "socket",
+    )
+    return new Socket(ctx)
+  }
+
+  /**
+   * The port of a TCP binding. 0 is a random port. Null is no TCP binding.
+   * 
+   * Default: the port of the server, or the port of appProtocol.
+   */
+  tcpPort = async (): Promise<number> => {
+    if (this._tcpPort) {
+      return this._tcpPort
+    }
+
+    const ctx = this._ctx.select(
+      "tcpPort",
+    )
+
+    const response: Awaited<number> = await ctx.execute()
+
+    
+    return response
+  }
+
+  /**
+   * The path of a unix socket binding. Null is no unix socket binding.
+   * 
+   * Default: the path of the server, for a unix socket.
+   */
+  unixPath = async (): Promise<string> => {
+    if (this._unixPath) {
+      return this._unixPath
+    }
+
+    const ctx = this._ctx.select(
+      "unixPath",
+    )
+
+    const response: Awaited<string> = await ctx.execute()
+
+    
+    return response
+  }
+
+  /**
+   * Set the IANA service name of the protocol.
+   * @param protocol The IANA service name. Example: "http"
+   */
+  withAppProtocol = (protocol: string): ServiceEndpoint => {
+
+    const ctx = this._ctx.select(
+      "withAppProtocol",
+      { protocol },
+    )
+    return new ServiceEndpoint(ctx)
+  }
+
+  /**
+   * Set how a binding can forward the endpoint. A setting that breaks the level fails.
+   * @param level The forward level.
+   */
+  withForwardLevel = (level: ForwardLevel): ServiceEndpoint => {
+	const metadata = {
+	    level: { is_enum: true, value_to_name: ForwardLevelValueToName },
+	}
+
+
+    const ctx = this._ctx.select(
+      "withForwardLevel",
+      { level, __metadata: metadata },
+    )
+    return new ServiceEndpoint(ctx)
+  }
+
+  /**
+   * Set the port of a TCP binding.
+   * @param port The port. 0 is a random port, only for Host.tunnel.
+   */
+  withTcpPort = (port: number): ServiceEndpoint => {
+
+    const ctx = this._ctx.select(
+      "withTcpPort",
+      { port },
+    )
+    return new ServiceEndpoint(ctx)
+  }
+
+  /**
+   * Set the path of a unix socket binding.
+   * @param path The absolute path. Example: "/run/docker.sock"
+   */
+  withUnixPath = (path: string): ServiceEndpoint => {
+
+    const ctx = this._ctx.select(
+      "withUnixPath",
+      { path },
+    )
+    return new ServiceEndpoint(ctx)
+  }
+
+  /**
+   * Remove the TCP binding.
+   */
+  withoutTcpPort = (): ServiceEndpoint => {
+
+    const ctx = this._ctx.select(
+      "withoutTcpPort",
+    )
+    return new ServiceEndpoint(ctx)
+  }
+
+  /**
+   * Remove the unix socket binding.
+   */
+  withoutUnixPath = (): ServiceEndpoint => {
+
+    const ctx = this._ctx.select(
+      "withoutUnixPath",
+    )
+    return new ServiceEndpoint(ctx)
+  }
+
+  /**
+   * Call the provided function with current ServiceEndpoint.
+   *
+   * This is useful for reusability and readability by not breaking the calling chain.
+   */
+  with = (arg: (param: ServiceEndpoint) => ServiceEndpoint) => {
+    return arg(this)
+  }
+}
+
+/**
+ * A Unix or TCP/IP socket that can be mounted into a container, or that a client can connect to.
  */
 export class Socket extends BaseClient {
   private readonly _id?: ID | undefined = undefined
@@ -20702,6 +21841,136 @@ export class Socket extends BaseClient {
 
     
     return response
+  }
+
+  /**
+   * An endpoint that connects to this socket. Add it to a service with Service.withEndpoint.
+   */
+  asServiceEndpoint = (): ServiceEndpoint => {
+
+    const ctx = this._ctx.select(
+      "asServiceEndpoint",
+    )
+    return new ServiceEndpoint(ctx)
+  }
+}
+
+/**
+ * The right to serve a socket in this session. Share its socket with clients.
+ */
+export class SocketListener extends BaseClient {
+  private readonly _id?: ID | undefined = undefined
+
+  /**
+   * Constructor is used for internal usage only, do not create object from it.
+   */
+   constructor(
+    ctx?: Context,
+     _id?: ID,
+   ) {
+     super(ctx)
+
+     this._id = _id
+   }
+
+  /**
+   * A unique identifier for this SocketListener.
+   */
+  id = async (): Promise<ID> => {
+    if (this._id) {
+      return this._id
+    }
+
+    const ctx = this._ctx.select(
+      "id",
+    )
+
+    const response: Awaited<ID> = await ctx.execute()
+
+    
+    return response
+  }
+
+  /**
+   * The socket that clients can connect to. It does not grant the right to serve.
+   */
+  socket = (): Socket => {
+
+    const ctx = this._ctx.select(
+      "socket",
+    )
+    return new Socket(ctx)
+  }
+}
+
+/**
+ * An object whose serve function accepts connections for the lifetime of a socket.
+ */
+export interface SocketServer {
+  id(): Promise<ID>
+  asSocket(): Socket
+  serve(listener: SocketListener): Promise<Void>
+}
+
+export class _SocketServerClient extends BaseClient {
+  private readonly _id?: ID | undefined = undefined
+  private readonly _serve?: Void | undefined = undefined
+
+  /**
+   * Constructor is used for internal usage only, do not create object from it.
+   */
+   constructor(
+    ctx?: Context,
+     _id?: ID,
+     _serve?: Void,
+   ) {
+     super(ctx)
+
+     this._id = _id
+     this._serve = _serve
+   }
+  id = async (): Promise<ID> => {
+    if (this._id) {
+      return this._id
+    }
+
+    const ctx = this._ctx.select(
+      "id",
+    )
+
+    const response: Awaited<ID> = await ctx.execute()
+
+    
+    return response
+  }
+
+  /**
+   * Return a socket that starts this object's serve function on demand.
+   */
+  asSocket = (): Socket => {
+
+    const ctx = this._ctx.select(
+      "asSocket",
+    )
+    return new Socket(ctx)
+  }
+
+  /**
+   * Serve connections until the engine stops the server.
+   */
+  serve = async (listener: SocketListener): Promise<void> => {
+    if (this._serve) {
+      return
+    }
+
+    const ctx = this._ctx.select(
+      "serve",
+      { listener},
+    )
+
+    await ctx.execute()
+
+    
   }
 }
 
@@ -21643,7 +22912,7 @@ export class Workspace extends BaseClient {
    * Discover static object artifacts from workspace modules without evaluating their values.
    * 
    * Omits the paths that the workspace's check.skip, generate.skip, and up.skip settings skip.
-   * @param opts.include Only include artifacts matching these path patterns, as with checks and services. A path selects that path and its children.
+   * @param opts.include Include whole matrix addresses or path patterns. A path selects itself and its children.
    */
   artifacts = (opts?: WorkspaceArtifactsOpts): Artifacts => {
 
@@ -22120,6 +23389,8 @@ export class Workspace extends BaseClient {
    * @param opts.paths Directory or file paths to search
    * @param opts.globs Glob patterns to match (e.g., "*.md")
    * @param opts.pattern The text to match.
+   * 
+   * A pattern matching too much fails the search: more than 2000 results without a limit, or results over about 8 MiB with or without one (see limit).
    * @param opts.literal Interpret the pattern as a literal string instead of a regular expression.
    * @param opts.multiline Enable searching across multiple lines.
    * @param opts.dotall Allow the . pattern to match newlines in multiline mode.
@@ -22127,7 +23398,9 @@ export class Workspace extends BaseClient {
    * @param opts.skipIgnored Honor .gitignore, .ignore, and .rgignore files.
    * @param opts.skipHidden Skip hidden files (files starting with .).
    * @param opts.filesOnly Only return matching files, not lines and content
-   * @param opts.limit Limit the number of results to return
+   * @param opts.limit Limit the number of results to return.
+   * 
+   * Without a limit, a search matching more than 2000 results fails; a limit replaces that cap, truncating the results instead. Either way, a search whose results (paths, matched lines and submatches) exceed about 8 MiB fails.
    */
   search = async (
     opts?: WorkspaceSearchOpts): Promise<SearchResult[]> => {
@@ -22204,12 +23477,12 @@ export class Workspace extends BaseClient {
    * 
    * A local workspace is snapshotted automatically before committing; untracked files require interactive approval. The host checkout is not modified.
    * 
-   * Missing author fields are resolved from Git config in the calling client's working directory at commit time, then recorded explicitly for reproducible commits. Unconfigured fields default to Dagger and dagger@localhost.
+   * Missing author fields are resolved from Git config in the calling client's working directory at commit time, then recorded explicitly for reproducible commits. Unconfigured fields default to Dagger and dagger@localhost. When a module or an agent commits, that identity is used only with the owner's approval; if it is denied or cannot be asked, the commit is attributed to the agent that asked, as <agent>@<trace ID> named for the agent (for a module without an agent, the module's name; otherwise dagger), or as Dagger <dagger@localhost> outside a trace.
    * @param changes Changeset to commit, for example git.uncommitted.filter(...). Paths are rooted at the repository; rename sides are determined by the changeset. Git metadata (.git) is ignored; metadata-only changes fail with nothing to commit.
    * @param message Commit message.
    * @param date RFC3339 author and committer date. Required for reproducible commits.
-   * @param opts.authorName Author and committer name. Defaults to git config user.name in the calling client's working directory, otherwise Dagger.
-   * @param opts.authorEmail Author and committer email. Defaults to git config user.email in the calling client's working directory, otherwise dagger@localhost.
+   * @param opts.authorName Author and committer name. Defaults to git config user.name in the calling client's working directory, otherwise Dagger. A module or agent gets that default only with the owner's approval, otherwise the asking agent's name.
+   * @param opts.authorEmail Author and committer email. Defaults to git config user.email in the calling client's working directory, otherwise dagger@localhost. A module or agent gets that default only with the owner's approval, otherwise <agent>@<trace ID>.
    * @param opts.signoff Add a Signed-off-by trailer using the commit author's name and email.
    */
   withCommit = (changes: Changeset, message: string, date: string, opts?: WorkspaceWithCommitOpts): Workspace => {
@@ -22228,7 +23501,7 @@ export class Workspace extends BaseClient {
    * 
    * A local receiver is snapshotted automatically; untracked files require interactive approval. The checkout is not modified. Export the result with an explicit path to write it to a checkout.
    * 
-   * Cherry-picks preserve the source author and author date, use the calling client's Git config for committer identity, and reuse the source committer date for reproducible hashes. Origin trailers track cherry-picked commits. Divergent merge commits require manual integration.
+   * Cherry-picks preserve the source author and author date, use the calling client's Git config for committer identity, and reuse the source committer date for reproducible hashes. When a module or an agent pulls, that identity is used only with the owner's approval, otherwise the commits are attributed to the agent that asked (see withCommit); a fast-forward commits nothing and needs no committer. Origin trailers track cherry-picked commits. Divergent merge commits require manual integration.
    * @param source Git-backed source workspace. For a local checkout, call snapshot on the source first and pass the returned workspace.
    * @param opts.commits Full lowercase commit hashes or unambiguous lowercase hex prefixes (4-40 characters) to select, in any order. Prefixes resolve against the frozen source's Git objects and are recorded as full hashes; duplicate selections after resolution are rejected. Empty selects all new source commits. Selected commits must be within the source's latest 10000 commits.
    * @param opts.maxCommits Maximum commits in either differing history, from 1 to 1000. Exceeding the limit fails; nothing is silently omitted.
@@ -23565,12 +24838,12 @@ export class WorkspaceSDK extends BaseClient {
   /**
    * Generate the modules and clients managed by this SDK.
    */
-  generate = (): Changeset => {
+  generate = (): Generator => {
 
     const ctx = this._ctx.select(
       "generate",
     )
-    return new Changeset(ctx)
+    return new Generator(ctx)
   }
 
   /**

@@ -5,7 +5,7 @@ package core
 //
 // These exercise the live schema through the shell DSL, so they run on a
 // from-source engine without needing the SDK regenerated for withTools:
-//   dagger --x-release <ver> call engine-dev test \
+//   dagger --x-release <ver> call engine-tests test \
 //     --run 'TestLLM/TestObjectToolset' --pkg ./core/integration --test-verbose
 
 import (
@@ -208,7 +208,7 @@ type Editor {
 	// tool listing can succeed without loading the receiver; the next turn must
 	// actually reconstruct it and invoke its module-defined method.
 	target := connect(ctx, t)
-	restored, err := rehydrateAgent(ctx, target, string(snapshot), rand.Text(), "restored", "IDLE", "")
+	restored, err := rehydrateAgent(ctx, t, target, string(snapshot), rand.Text(), "restored", "IDLE", "")
 	require.NoError(t, err)
 	_, reply, err := restored.sendAndWait(ctx, t, "read the marker")
 	require.NoError(t, err)
@@ -2272,12 +2272,12 @@ func (LLMSuite) TestBoundToolAddresses(ctx context.Context, t *testctx.T) {
 		// The bare glob selects the bound roster's notes, member a included:
 		// the rebinding earlier in the turn is in scope. Evaluated inside the
 		// module function, the notes still get the conversation's workspace.
-		require.Contains(t, out, "dag://?file=notes&roster-member=a: "+notes, out)
+		require.Contains(t, out, "dag://#RosterMember.notes&roster-member=a: "+notes, out)
 		// A keyed address, with or without a type assertion, picks one.
 		require.Equal(t, 2, strings.Count(out, "read: "+notes), out)
 		// An Artifact must be exactly one: several matches are listed.
 		require.Contains(t, out, `"roster/members/*" is not a resolvable Artifact address: dag://roster/members/* matches 2 artifacts`)
-		require.Contains(t, out, "dag://?directory=dir&roster-member=a")
+		require.Contains(t, out, "dag://#RosterMember.dir&roster-member=a")
 		require.Contains(t, out, "FindArtifacts lists what exists")
 		// A collection path with an unknown key has no items: refused, not
 		// handed to the function as an empty selection.
@@ -2323,17 +2323,16 @@ $scope | filter-uri "$addr" | one | value | file f | contents`))
 		// Without a bound workspace, the scope has no workspace part: the
 		// calling client's current workspace is not the conversation's.
 		out, err = base.With(daggerShell(
-			`llm | artifacts | filter-uri "dag://{notes,roster}/**" | path-definitions | uri`,
+			`llm | artifacts | filter-uri "dag://{notes,roster}/**" | items | uri`,
 		)).Stdout(ctx)
 		require.NoError(t, err)
 		require.Empty(t, out)
 		// Bound tools are in scope all the same.
 		out, err = base.With(daggerShell(
-			`llm | with-tools $(roster) | artifacts | filter-uri "dag://{notes,roster}/**" | path-definitions | uri`,
+			`llm | with-tools $(roster) | artifacts | filter-uri "dag://{notes,roster}/**" | items | uri`,
 		)).Stdout(ctx)
 		require.NoError(t, err)
-		require.Contains(t, out, "dag://roster/members?type:RosterMembers=/roster/members&!RosterMembers\n")
-		require.NotContains(t, out, "notes/")
+		require.Equal(t, "dag://#Roster.members", strings.TrimSpace(out))
 	})
 
 	t.Run("a freshly constructed binding yields to the workspace", func(ctx context.Context, t *testctx.T) {
@@ -2453,21 +2452,21 @@ roster=$(roster | with-worker --name chief --worker $chief)
 		// passes the chief's to a GitRef-taking tool.
 		const prompt = "find the chief's work"
 		model := conversation(prompt,
-			toolCall("find", "FindArtifacts", `{"type":"GitRef"}`),
-			toolCall("items", "FindArtifacts", `{"address":"roster/members/head","view":"items"}`),
-			toolCall("show", "show", `{"from":"dag+git-ref://roster/members/head?RosterMembers=members.chief"}`),
+			toolCall("find", "FindArtifacts", `{"type":"GitRef","view":"paths"}`),
+			toolCall("items", "FindArtifacts", `{"address":"dag://#RosterMember.head"}`),
+			toolCall("show", "show", `{"from":"dag://#RosterMember.head&roster-member=members.chief"}`),
 		)
 		transcript := run(ctx, t, chat(model, "$roster", prompt)+" | transcript")
 		// The path, with a placeholder for the member it needs, is marked as
 		// read from the bound roster...
 		require.Contains(t, transcript,
-			"dag+git-ref://roster/members/head?roster-member=<name> — The agent's committed history: the HEAD of its workspace. [tool Roster, live]")
+			"dag://#RosterMember.head&roster-member=<name> — The agent's committed history: the HEAD of its workspace. [tool Roster, live]")
 		// ...followed by the live members' keys, so the model needs no
 		// second call to learn them...
 		require.Contains(t, transcript, "roster-member=<name> — keys: members.chief, view.members.chief")
 		// ...and the items are its live members, fully keyed.
 		require.Contains(t, transcript,
-			"dag+git-ref://roster/members/head?RosterMembers=members.chief — The agent's committed history: the HEAD of its workspace. [tool Roster, live]")
+			"dag://#RosterMember.head&roster-member=members.chief — The agent's committed history: the HEAD of its workspace. [tool Roster, live]")
 		require.Contains(t, transcript, "commit "+chiefSHA)
 		require.Contains(t, transcript, "+from the chief")
 	})
@@ -2539,9 +2538,9 @@ func (LLMSuite) TestFindArtifacts(ctx context.Context, t *testctx.T) {
 		require.Contains(t, out, "Modules that failed to load")
 		// The checks: the loaded module's, and the load failure in place of
 		// the broken module's.
-		require.Contains(t, out, "dag+check://good/verify?module=good — A trivial check. Used to prove the module loaded for `dagger check`.")
-		require.Contains(t, out, "dag+check://bad/load — LOAD ERROR: ")
-		require.NotContains(t, out, "dag+service://good/web")
+		require.Contains(t, out, "dag://#Good.verify — A trivial check.")
+		require.Contains(t, out, "dag://bad/load?type:Check=/bad/load — LOAD ERROR: ")
+		require.NotContains(t, out, "dag://#Good.web")
 		require.Contains(t, out, "done")
 	})
 }
@@ -2750,8 +2749,10 @@ func (LLMSuite) TestPrivateGitToolArgs(ctx context.Context, t *testctx.T) {
 
 	t.Run("an approved module's conversation reads with the owner's credentials", func(ctx context.Context, t *testctx.T) {
 		// Answering the prompt takes a terminal, so run the CLI on the host
-		// under a PTY. The model tries twice: the first attempt is denied,
-		// and the denial must not stick.
+		// under a PTY. The plain frontend asks a yes/no question on the
+		// terminal (the approval fallback); the pretty TUI renders approvals
+		// inline, with keys of its own. The model tries twice: the first
+		// attempt is denied, and the denial must not stick.
 		const prompt = "which commit is the approved private branch?"
 		workdir := t.TempDir()
 		initGitRepo(ctx, t, workdir)
@@ -2762,28 +2763,43 @@ func (LLMSuite) TestPrivateGitToolArgs(ctx context.Context, t *testctx.T) {
 		defer console.Close()
 		tty := console.Tty()
 		require.NoError(t, pty.Setsize(tty, &pty.Winsize{Rows: 20, Cols: 200}))
-		cmd := hostDaggerCommand(ctx, t, workdir, "-c",
+		cmd := hostDaggerCommand(ctx, t, workdir, "--progress=plain", "-c",
 			fmt.Sprintf(`runner | delegate --model="%s" --prompt=%q`, recording(prompt, 2), prompt))
 		cmd.Env = append(cmd.Env, remote.hostEnv(t)...)
 		cmd.Stdin, cmd.Stdout, cmd.Stderr = tty, tty, tty
 		require.NoError(t, cmd.Start())
+		// The expect timeouts only bound silence, and the CLI keeps printing
+		// while a prompt it never shows waits: bound the whole exchange, so a
+		// prompt that is missed or never answered fails rather than hangs.
+		exchange, cancel := context.WithTimeout(ctx, 3*time.Minute)
+		defer cancel()
+		stop := context.AfterFunc(exchange, func() {
+			_ = cmd.Process.Kill()
+			console.Close()
+		})
+		defer stop()
+		expectString := func(s string) {
+			t.Helper()
+			_, err := console.ExpectString(s)
+			require.NoError(t, err, "waiting for %q (deadline: %v)", s, exchange.Err())
+		}
 
-		// The TUI redraws a prompt while it is open, so wait for each answer
-		// to land before expecting the next prompt.
+		// The plain frontend asks on the terminal at once, while it prints
+		// spans (the first attempt's denial among them) as they end: expect
+		// the questions in order, and the denial wherever it lands.
 		for _, answer := range []string{"n", "y"} {
-			_, err = console.ExpectString("Allow an agent to read")
-			require.NoError(t, err)
+			expectString("Allow an agent to read")
 			_, err = console.SendLine(answer)
 			require.NoError(t, err)
-			if answer == "n" {
-				_, err = console.ExpectString("was denied by the owning client")
-				require.NoError(t, err)
-			}
 		}
-		_, err = console.ExpectString("commit: ")
-		require.NoError(t, err)
+		expectString("commit: ")
+		const denied = "was denied by the owning client"
+		if !strings.Contains(console.output.String(), denied) {
+			expectString(denied)
+		}
 		go console.ExpectEOF()
 		require.NoError(t, cmd.Wait())
+		require.NoError(t, exchange.Err(), "the exchange ran out of time")
 	})
 }
 

@@ -166,7 +166,7 @@ func (r *entrypointRuntime) Call(
 			span.End()
 			return
 		}
-		telemetry.EndWithCause(span, &rerr)
+		core.EndCallSpan(ctx, span, &rerr)
 	}()
 	fnCall.SetPlumbingSpanContext(span.SpanContext())
 
@@ -756,7 +756,7 @@ func callEntrypointMethod(
 		name:         moduleContext.Self().Name(),
 		originalName: moduleContext.Self().OriginalName,
 		namer:        moduleContext.Self().Namer(),
-	})
+	}, nil)
 }
 
 func entrypointJSONResult(value dang.Value) ([]byte, error) {

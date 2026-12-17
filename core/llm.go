@@ -3,6 +3,7 @@ package core
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -142,9 +143,6 @@ type LLM struct {
 	endpointConfigRevision string
 	endpointMtx            *sync.Mutex
 
-	// Whether to disable the default system prompt
-	disableDefaultSystemPrompt bool
-
 	// maxSteps caps the number of steps per loop when loop() itself doesn't
 	// specify a cap. Zero means no cap. Only set via the legacy
 	// llm(maxAPICalls:) argument, kept for pre-v1 module views.
@@ -228,6 +226,37 @@ type LLMProvider string
 type LLMClient interface {
 	SendQuery(ctx context.Context, history []*LLMMessage, tools []LLMTool, opts *LLMCallOpts) (*LLMResponse, error)
 	IsRetryable(err error) bool
+}
+
+// llmTokenMetricAttrs returns the attributes a provider records its token
+// gauges with for one request attempt: the span the request runs under, the
+// endpoint, and an ID of the attempt's own.
+//
+// The request ID is what keeps requests apart. LLM.step starts no span, so
+// every request of an agent's runtime - every step of every turn - and every
+// retry of a request runs under the same span; without the ID they would form
+// one gauge series. Within one export interval the SDK keeps only the series'
+// last value, dropping earlier requests outright, and a consumer summing the
+// series' increases (dagui.LLMTokenMetrics) would count a request only by how
+// much it exceeds the one before. A per-request attribute leaves the span,
+// and with it per-span display, as it was: IDs sort by start, so a span's row
+// still shows its latest request's usage when several land in one export.
+func llmTokenMetricAttrs(ctx context.Context, endpoint *LLMEndpoint) []attribute.KeyValue {
+	spanCtx := trace.SpanContextFromContext(ctx)
+	return []attribute.KeyValue{
+		attribute.String(telemetry.MetricsTraceIDAttr, spanCtx.TraceID().String()),
+		attribute.String(telemetry.MetricsSpanIDAttr, spanCtx.SpanID().String()),
+		attribute.String("model", endpoint.Model),
+		attribute.String("provider", string(endpoint.Provider)),
+		attribute.String(telemetryattrs.LLMRequestIDAttr, newLLMRequestID(time.Now())),
+	}
+}
+
+// newLLMRequestID returns an ID for a request started at start. IDs sort by
+// start time (see telemetryattrs.LLMRequestIDAttr), with a random suffix
+// keeping requests started at the same instant apart.
+func newLLMRequestID(start time.Time) string {
+	return fmt.Sprintf("%016x-%s", start.UnixNano(), rand.Text()[:8])
 }
 
 // LLMCallOpts carries per-call options from the LLM state to the provider.
@@ -1375,7 +1404,45 @@ func (llm *LLM) Route(ctx context.Context) (*LLMEndpoint, error) {
 	return endpoint, nil
 }
 
+var errLiveLLM = errors.New("live LLM access requires approval")
+
+// Endpoint checks access for the calling module, even on a memo hit.
 func (llm *LLM) Endpoint(ctx context.Context) (*LLMEndpoint, error) {
+	return llm.endpointForStep(ctx, nil)
+}
+
+// A step can reuse its own live access check from warmup through the first
+// send. Never store this on the LLM: other callers can share it and its clones.
+type llmStepApproval struct {
+	caller   *engine.ClientMetadata
+	endpoint *LLMEndpoint
+}
+
+func (llm *LLM) endpointForStep(ctx context.Context, approval *llmStepApproval) (*LLMEndpoint, error) {
+	caller, _ := engine.ClientMetadataFromContext(ctx)
+	var approved *LLMEndpoint
+	if approval != nil && caller != nil && caller == approval.caller {
+		approved = approval.endpoint
+	}
+	endpoint, err := llm.resolveEndpoint(ctx, approved, false)
+	if errors.Is(err, errLiveLLM) {
+		// Never hold endpointMtx while prompting: the same LLM can be read or
+		// cloned while we wait. Re-read live config after approval.
+		if err := llm.allowed(ctx); err != nil {
+			return nil, err
+		}
+		endpoint, err = llm.resolveEndpoint(ctx, nil, true)
+	}
+	if err == nil && approval != nil {
+		*approval = llmStepApproval{}
+		if _, replay := endpoint.Client.(*RecordedResponseProvider); !replay {
+			*approval = llmStepApproval{caller: caller, endpoint: endpoint}
+		}
+	}
+	return endpoint, err
+}
+
+func (llm *LLM) resolveEndpoint(ctx context.Context, approved *LLMEndpoint, allowLive bool) (*LLMEndpoint, error) {
 	llm.endpointMtx.Lock()
 	defer llm.endpointMtx.Unlock()
 
@@ -1397,10 +1464,27 @@ func (llm *LLM) Endpoint(ctx context.Context) (*LLMEndpoint, error) {
 	if err != nil {
 		return nil, err
 	}
-	if llm.endpoint != nil && llm.endpointSessionID == sessionID && llm.endpointConfigRevision == router.configRevision {
-		return llm.endpoint, nil
+	endpoint := llm.endpoint
+	cached := endpoint != nil && llm.endpointSessionID == sessionID && llm.endpointConfigRevision == router.configRevision
+	if !cached {
+		endpoint, err = router.Route(llm.model, llm.provider)
+		if err != nil {
+			return nil, err
+		}
 	}
-	endpoint, err := router.Endpoint(ctx, llm.model, llm.provider)
+	// The exact memo must still match the session and live config revision.
+	if cached && endpoint == approved {
+		return endpoint, nil
+	}
+	// Only the built-in player is self-contained. An explicit provider or
+	// configured local server can take precedence over a recording name.
+	if _, replay := endpoint.Client.(*RecordedResponseProvider); !replay && !allowLive {
+		return nil, errLiveLLM
+	}
+	if cached {
+		return endpoint, nil
+	}
+	endpoint, err = router.authenticate(ctx, endpoint)
 	if err != nil {
 		return nil, err
 	}
@@ -1553,8 +1637,7 @@ func (llm *LLM) WithoutMessageHistory() *LLM {
 	return llm
 }
 
-// WithoutSystemPrompts removes all system prompts from the history, leaving
-// only the default system prompt
+// WithoutSystemPrompts removes all system prompts from the history.
 func (llm *LLM) WithoutSystemPrompts() *LLM {
 	llm = llm.Clone()
 	llm.Messages = slices.DeleteFunc(llm.Messages, func(msg *LLMMessage) bool {
@@ -1704,13 +1787,6 @@ func (llm *LLM) WithMaxAPICalls(calls int) *LLM {
 	return llm
 }
 
-// Disable the default system prompt
-func (llm *LLM) WithoutDefaultSystemPrompt() *LLM {
-	llm = llm.Clone()
-	llm.disableDefaultSystemPrompt = true
-	return llm
-}
-
 // Add an external MCP server to the LLM
 func (llm *LLM) WithMCPServer(name string, svc dagql.ObjectResult[*Service]) *LLM {
 	llm = llm.Clone()
@@ -1758,28 +1834,6 @@ func (llm *LLM) LastReply() (string, bool) {
 		reply = txt
 	}
 	return reply, foundReply
-}
-
-func (llm *LLM) messagesWithSystemPrompt(ctx context.Context) ([]*LLMMessage, error) {
-	var systemPrompt string
-	if !llm.disableDefaultSystemPrompt {
-		var err error
-		systemPrompt, err = llm.mcp.DefaultSystemPrompt(ctx)
-		if err != nil {
-			return nil, err
-		}
-	}
-	messages := renderMessagesForModel(llm.Messages)
-	if systemPrompt != "" {
-		return append([]*LLMMessage{{
-			Role: LLMMessageRoleSystem,
-			Content: []*LLMContentBlock{{
-				Kind: LLMContentText,
-				Text: systemPrompt,
-			}},
-		}}, messages...), nil
-	}
-	return messages, nil
 }
 
 // renderMessagesForModel applies each message's recorded origin as a
@@ -1833,18 +1887,12 @@ func (err *ModelFinishedError) Error() string {
 // calls, and materializes the resulting message history through the API as a
 // new LLM DAG node (via withResponse/withToolResult/withTools selectors).
 func (llm *LLM) Step(ctx context.Context, inst dagql.ObjectResult[*LLM], maxTokens int) (dagql.ObjectResult[*LLM], error) {
-	if err := llm.allowed(ctx); err != nil {
-		return inst, err
-	}
-	return llm.step(ctx, inst, maxTokens)
-}
-
-func (llm *LLM) step(ctx context.Context, inst dagql.ObjectResult[*LLM], maxTokens int) (dagql.ObjectResult[*LLM], error) {
 	// Warm the persistent receiver before making the transient MCP clone.
 	// withResponse materializes from inst, not that clone, so resolving only
 	// on the clone would discard the endpoint and its session credential
 	// source after every turn. Endpoint still checks session and revision.
-	endpoint, err := llm.Endpoint(ctx)
+	var approval llmStepApproval
+	endpoint, err := llm.endpointForStep(ctx, &approval)
 	if err != nil {
 		return inst, err
 	}
@@ -1867,7 +1915,7 @@ func (llm *LLM) step(ctx context.Context, inst dagql.ObjectResult[*LLM], maxToke
 		// a truncated file); record nothing then.
 		if !slices.Equal(fitted.Self().Messages, llm.Messages) {
 			inst, llm = fitted, fitted.Self()
-			if _, err := llm.Endpoint(ctx); err != nil {
+			if _, err := llm.endpointForStep(ctx, &approval); err != nil {
 				return inst, err
 			}
 		}
@@ -1888,10 +1936,7 @@ func (llm *LLM) step(ctx context.Context, inst dagql.ObjectResult[*LLM], maxToke
 		return inst, err
 	}
 
-	messagesToSend, err := llm.messagesWithSystemPrompt(ctx)
-	if err != nil {
-		return inst, err
-	}
+	messagesToSend := renderMessagesForModel(llm.Messages)
 
 	// Compute the LLM call digest for prompt/response span metadata. inst is the
 	// LLM state entering step() (typically the result of withPrompt). Its recipe
@@ -1906,7 +1951,7 @@ func (llm *LLM) step(ctx context.Context, inst dagql.ObjectResult[*LLM], maxToke
 
 	emitNewMessageSpans(ctx, messagesToSend, llmCallDigest)
 
-	res, err := llm.sendQueryWithRetry(ctx, messagesToSend, tools, llmCallDigest, maxTokens)
+	res, err := llm.sendQueryWithRetry(ctx, &approval, messagesToSend, tools, llmCallDigest, maxTokens)
 	if err != nil {
 		return inst, err
 	}
@@ -2355,7 +2400,7 @@ func emitNewMessageSpans(ctx context.Context, messages []*LLMMessage, llmCallDig
 
 // sendQueryWithRetry submits the conversation to the model's endpoint,
 // retrying retryable provider failures with exponential backoff.
-func (llm *LLM) sendQueryWithRetry(ctx context.Context, messages []*LLMMessage, tools []LLMTool, llmCallDigest string, maxTokens int) (*LLMResponse, error) {
+func (llm *LLM) sendQueryWithRetry(ctx context.Context, approval *llmStepApproval, messages []*LLMMessage, tools []LLMTool, llmCallDigest string, maxTokens int) (*LLMResponse, error) {
 	for i, msg := range messages {
 		if msg == nil {
 			return nil, fmt.Errorf("message %d: nil message", i)
@@ -2380,7 +2425,8 @@ func (llm *LLM) sendQueryWithRetry(ctx context.Context, messages []*LLMMessage, 
 	err = backoff.Retry(func() error {
 		// Re-read live configuration for each attempt, including after backoff:
 		// a removed key or changed endpoint must not survive in this loop.
-		ep, err := llm.Endpoint(ctx)
+		ep, err := llm.endpointForStep(ctx, approval)
+		approval = nil // retries always need their own access check
 		if err != nil {
 			return backoff.Permanent(err)
 		}
@@ -2525,10 +2571,6 @@ func responseSelectorFromBlocks(blocks []*LLMContentBlock, tokenUsage LLMTokenUs
 // the step cap is reached. maxTokens caps the model's output tokens on each
 // step made during this loop; zero uses the model's default.
 func (llm *LLM) Loop(ctx context.Context, inst dagql.ObjectResult[*LLM], maxSteps, maxTokens int) (dagql.ObjectResult[*LLM], error) {
-	if err := llm.allowed(ctx); err != nil {
-		return inst, err
-	}
-
 	if maxSteps <= 0 {
 		// fall back to the legacy llm(maxAPICalls:) cap, if one was set
 		maxSteps = llm.maxSteps
@@ -2601,10 +2643,20 @@ func (llm *LLM) Interject(ctx context.Context, self dagql.ObjectResult[*LLM]) (d
 	if !foundReply {
 		return self, false, fmt.Errorf("no message from assistant")
 	}
-	msg, err := bk.PromptHumanHelp(ctx, "LLM needs help!", fmt.Sprintf("The LLM was unable to complete its task and needs a prompt to continue. Here is its last message:\n%s", mdQuote(lastAssistantMessage)))
+	answer, err := query.Prompt(ctx, &PromptRequest{
+		Kind:    "llm-help",
+		Title:   "LLM needs help!",
+		Message: fmt.Sprintf("The LLM was unable to complete its task and needs a prompt to continue. Here is its last message:\n%s", mdQuote(lastAssistantMessage)),
+		Text:    &PromptText{},
+	})
 	if err != nil {
+		if errors.Is(err, ErrPromptNotInteractive) {
+			// Nobody can answer: the turn ends as if they said nothing.
+			return self, false, nil
+		}
 		return self, false, err
 	}
+	msg := answer.Text
 	if msg == "" {
 		return self, false, nil
 	}
@@ -2671,12 +2723,7 @@ func (llm *LLM) allowed(ctx context.Context) error {
 		}
 	}
 
-	bk, err := query.Engine(ctx)
-	if err != nil {
-		return fmt.Errorf("llm sync failed fetching bk client for llm allow prompting: %w", err)
-	}
-
-	return bk.PromptAllowLLM(ctx, moduleURL)
+	return query.AuthorizeLLM(ctx, moduleURL)
 }
 
 // emitMessageSpan creates telemetry for a live LLM message.
@@ -2992,10 +3039,7 @@ func (llm *LLM) TokenUsage(ctx context.Context, dag *dagql.Server) (*LLMTokenUsa
 // appended since that response and will be sent with the next request.
 func (llm *LLM) ContextTokens(ctx context.Context, dag *dagql.Server) (int, error) {
 	_ = dag
-	messages, err := llm.messagesWithSystemPrompt(ctx)
-	if err != nil {
-		return 0, err
-	}
+	messages := renderMessagesForModel(llm.Messages)
 	return int(estimateOccupiedContextTokens(messages)), nil
 }
 

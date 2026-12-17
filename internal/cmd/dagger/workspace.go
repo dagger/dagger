@@ -22,7 +22,6 @@ import (
 
 	"github.com/dagger/dagger/core/gitref"
 	workspacepkg "github.com/dagger/dagger/core/workspace"
-	"github.com/dagger/dagger/dagql/idtui"
 	"github.com/dagger/dagger/engine/client"
 	"github.com/dagger/dagger/internal/cmd/dagger/llmconfig"
 	"github.com/dagger/dagger/util/gitutil"
@@ -1134,7 +1133,7 @@ func withEngineSilent(ctx context.Context, params client.Params, fn runClientCal
 	oldFrontend := Frontend
 	oldOpts := opts
 	oldSkip := skipSharedTelemetryExporters
-	Frontend = idtui.NewPlain(io.Discard)
+	Frontend = newSilentFrontend(io.Discard)
 	opts.Silent = true
 	// Completion and other internal sessions must not shut down the shared
 	// exporters needed by command execution. See engineTelemetryConfig.

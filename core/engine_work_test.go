@@ -42,7 +42,7 @@ func TestUserFunctionsAreNotEngineWork(t *testing.T) {
 	mod.Self().Source.Value.Self().SDKImpl = capture
 	def := mod.Self().ObjectDefs[0].Self().AsObject.Value.Self()
 	// Run the function as a check body, through the engine's hidden field.
-	def.Functions[0].Self().CheckReturnType = def.Functions[0].Self().ReturnType
+	def.Functions[0].Self().AuthoredReturnType = def.Functions[0].Self().ReturnType
 	f.install(ctx, f.dag, mod)
 
 	node := &ModTreeNode{Module: mod, Type: mod.Self().ObjectDefs[0], DagqlServer: f.dag}

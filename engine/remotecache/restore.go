@@ -45,7 +45,9 @@ import (
 // so a whole never waits for another check's either. Nothing in a restore
 // fails it, nor anything else: a file that can't be fetched, read or merged
 // leaves the engine with what merged of it, and the reply says where it
-// stopped.
+// stopped. A part the cache refuses whole, for held rows it doesn't hold
+// (RefusedError), commits nothing and doesn't stop its file: the parts after
+// it still merge, and the reply names the part refused.
 
 const (
 	// restoreIdleTimeout bounds the time a file's download goes without a
@@ -266,6 +268,10 @@ type restoreFile struct {
 	// kept is how many bytes of its answer the process keeps, for a later
 	// connection's restore of it (restoredFiles).
 	kept int
+	// refused counts the parts the cache refused whole, which the file went
+	// on past, and firstRefusal is the first, with its part's number.
+	refused      int
+	firstRefusal error
 }
 
 // restoreRequest is one Restore, answered once its files are done. left
@@ -500,11 +506,11 @@ func (r *restorer) step(ctx context.Context, f *restoreFile) bool {
 		}
 	}
 	if err := r.mergePart(ctx, f); err != nil {
-		r.finish(f, err)
+		r.finish(f, f.stoppedBy(err))
 		return true
 	}
 	if f.next == len(f.parts) {
-		r.finish(f, nil)
+		r.finish(f, f.refusal())
 		return true
 	}
 	return false
@@ -656,7 +662,9 @@ func checkAhead(ctx context.Context, check func(*decodedPart), n int, in <-chan 
 }
 
 // mergePart takes the file's next part from its checker, decoded and
-// checked, merges it, and counts the misses it would have served.
+// checked, merges it, and counts the misses it would have served. A part the
+// cache refuses whole (RefusedError) committed nothing: it is skipped, and
+// the file goes on with the part after it. Any other error stops the file.
 func (r *restorer) mergePart(ctx context.Context, f *restoreFile) error {
 	began := time.Now()
 	var next decodedPart
@@ -679,6 +687,11 @@ func (r *restorer) mergePart(ctx context.Context, f *restoreFile) error {
 	f.report.Commit += reply.Commit
 	if reply.Release != nil {
 		f.releases = append(f.releases, reply.Release)
+	}
+	var refused *RefusedError
+	if errors.As(err, &refused) {
+		f.refuse(err)
+		return nil
 	}
 	if err != nil {
 		return fmt.Errorf("part %d: %w", f.next, err)
@@ -714,6 +727,36 @@ func (r *restorer) mergePart(ctx context.Context, f *restoreFile) error {
 	r.lateMisses(reply, &part)
 	f.report.Parts = append(f.report.Parts, part)
 	return nil
+}
+
+// refuse skips the file's next part, which the cache refused whole.
+func (f *restoreFile) refuse(err error) {
+	f.refused++
+	if f.firstRefusal == nil {
+		f.firstRefusal = fmt.Errorf("part %d: %w", f.next, err)
+	}
+	f.next++
+}
+
+// refusal is why a file that merged every part it could isn't complete: the
+// first part refused, and how many more were. It is nil when none was.
+func (f *restoreFile) refusal() error {
+	switch f.refused {
+	case 0:
+		return nil
+	case 1:
+		return f.firstRefusal
+	}
+	return fmt.Errorf("%w; and %d more parts refused", f.firstRefusal, f.refused-1)
+}
+
+// stoppedBy is the error that ends a file at err, naming the parts refused
+// before it, if any.
+func (f *restoreFile) stoppedBy(err error) error {
+	if f.refused == 0 {
+		return err
+	}
+	return fmt.Errorf("%w (after %w)", err, f.refusal())
 }
 
 // planFetches plans, for a committed part, the fetches ahead its header
@@ -876,7 +919,7 @@ func (r *restorer) abandon() {
 		if f.landed != nil {
 			f.landed()
 		}
-		f.result.Error = errRestoreConnectionEnded.Error()
+		f.result.Error = f.stoppedBy(errRestoreConnectionEnded).Error()
 		f.report.Error = f.result.Error
 		// A download still running is the session's, and is dropped with it.
 		select {
@@ -915,6 +958,9 @@ func (r *restorer) logFile(f *restoreFile, level string) {
 		"kept", f.result.Rows.Kept,
 		"created", f.result.Rows.Created,
 		"complete", f.result.Complete,
+	}
+	if f.refused > 0 {
+		args = append(args, "refused", f.refused)
 	}
 	if !f.report.Fetched.IsZero() {
 		args = append(args, "fetch", f.report.Fetched.Sub(f.report.FetchStarted))

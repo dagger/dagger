@@ -49,7 +49,7 @@ func TestCodexCatalog(t *testing.T) {
 	for _, m := range models {
 		byID[m.ID] = m
 	}
-	for _, want := range []string{"gpt-6.2-sol", "gpt-6-luna", "gpt-5.4-mini"} {
+	for _, want := range []string{"gpt-6.3-astra", "gpt-6.2-sol", "gpt-6-luna", "gpt-5.4-mini"} {
 		m, ok := byID[want]
 		if !ok {
 			t.Errorf("expected Codex catalog to include %q", want)

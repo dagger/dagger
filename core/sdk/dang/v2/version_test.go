@@ -8,6 +8,7 @@ import (
 	"github.com/vito/dang/v2/pkg/dang"
 	"golang.org/x/mod/semver"
 
+	"github.com/dagger/dagger/core/modules"
 	"github.com/dagger/dagger/engine"
 )
 
@@ -467,6 +468,102 @@ func TestDeclaresEntrypointSourcesAtVersion(t *testing.T) {
 
 	_, err = DeclaresEntrypointSources(t.Context(), dir, "99.0")
 	require.ErrorContains(t, err, "module entrypoint Dang version")
+}
+
+func TestNativeModuleDependencies(t *testing.T) {
+	t.Parallel()
+
+	deps, engineVersion, err := NativeModuleDependencies("dang.toml", []byte(`dang = "2.5"
+
+[imports.Dagger]
+dagger = "v1.0.0-beta.32"
+
+[imports.Dagger.modules.sdk-helpers]
+source = "dagger.io/sdk/helpers@v1"
+pin = "6c883f657933ecb06ae86d56d9cd1f8785346bb1"
+
+[imports.Dagger.modules.prefs]
+source = "../prefs"
+`))
+	require.NoError(t, err)
+	require.Equal(t, "v1.0.0-beta.32", engineVersion)
+	require.Equal(t, []*modules.ModuleConfigDependency{
+		{Name: "prefs", Source: "../prefs"},
+		{Name: "sdk-helpers", Source: "dagger.io/sdk/helpers@v1", Pin: "6c883f657933ecb06ae86d56d9cd1f8785346bb1"},
+	}, deps)
+
+	for _, tc := range []struct {
+		name   string
+		config string
+		err    string
+	}{
+		{
+			name:   "no Dagger version",
+			config: `dang = "2.5"`,
+			err:    "must declare its Dagger version",
+		},
+		{
+			name:   "dagger = true",
+			config: "[imports.Dagger]\ndagger = true\n",
+			err:    "must declare its Dagger version",
+		},
+		{
+			name:   "modules under two imports",
+			config: "[imports.Dagger]\ndagger = \"v1.0.0-beta.32\"\n[imports.Dagger.modules.prefs]\nsource = \"../prefs\"\n[imports.Other]\ndagger = \"v1.0.0-beta.32\"\n[imports.Other.modules.lint]\nsource = \"../lint\"\n",
+			err:    `imports "Dagger" and "Other" both declare modules`,
+		},
+		{
+			name:   "module without source",
+			config: "[imports.Dagger]\ndagger = \"v1.0.0-beta.32\"\n[imports.Dagger.modules.prefs]\npin = \"abc\"\n",
+			err:    `module "prefs" declares no source`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			_, _, err := NativeModuleDependencies("dang.toml", []byte(tc.config))
+			require.ErrorContains(t, err, tc.err)
+		})
+	}
+}
+
+func TestModuleDependencies(t *testing.T) {
+	t.Parallel()
+
+	config := []byte(`[imports.Dagger]
+dagger = "v1.0.0-beta.32"
+
+[imports.Dagger.modules.dep]
+source = "../../dep"
+
+[imports.Dagger.modules.sub]
+source = "./sub"
+
+[imports.Dagger.modules.go]
+source = "github.com/dagger/go@v1"
+`)
+	deps, err := ModuleDependencies("entrypoint/dang.toml", "entrypoint", config)
+	require.NoError(t, err)
+	require.Equal(t, []*modules.ModuleConfigDependency{
+		{Name: "dep", Source: "../dep"},
+		{Name: "go", Source: "github.com/dagger/go@v1"},
+		{Name: "sub", Source: "./entrypoint/sub"},
+	}, deps)
+
+	_, err = ModuleDependencies("dang.toml", "", config)
+	require.ErrorContains(t, err, `module "dep" has a relative source`)
+
+	_, err = ModuleDependencies("entrypoint/dang.toml", "entrypoint", []byte("[imports.Dagger]\ndagger = \"v1.0.0-beta.32\"\n[imports.Dagger.modules.dep]\nsource = \"/dep\"\n"))
+	require.ErrorContains(t, err, `module "dep" has an absolute source`)
+
+	deps, err = ModuleDependencies("dang.toml", "", []byte("[imports.Dagger]\ndagger = \"v1.0.0-beta.32\"\n[imports.Dagger.modules.go]\nsource = \"github.com/dagger/go@v1\"\n"))
+	require.NoError(t, err)
+	require.Equal(t, []*modules.ModuleConfigDependency{{Name: "go", Source: "github.com/dagger/go@v1"}}, deps)
+
+	for _, config := range []string{`dang = "2.5"`, "[imports.Dagger]\ndagger = true\n"} {
+		deps, err := ModuleDependencies("dang.toml", ".", []byte(config))
+		require.NoError(t, err, "a dang.toml without modules needs no Dagger version")
+		require.Empty(t, deps)
+	}
 }
 
 func runEntrypointDirAt(t *testing.T, source, dangVersion string) (dang.ValueScope, error) {

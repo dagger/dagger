@@ -7,6 +7,7 @@ import (
 
 	"dagger.io/dagger"
 	"dagger.io/dagger/core"
+	"dagger.io/dagger/core/registryauth"
 	"github.com/dagger/dagger/engine/config"
 	"github.com/dagger/dagger/internal/testutil"
 	"github.com/dagger/testctx"
@@ -20,10 +21,52 @@ const (
 	countingRegistryUpdatedFile = "hello from updated fake registry\n"
 )
 
+func (ContainerSuite) TestRegistryAuthProviderLazyPull(ctx context.Context, t *testctx.T) {
+	c := connect(ctx, t)
+	dag := core.NewQuery(c)
+	registry := countingOCIRegistryContainer(c).WithEnvVariable("LAYER_PASSWORD", "secret").AsService()
+	// Use a unique layer so the engine cannot satisfy the pull locally.
+	marker := rand.Text()
+	pushCountingOCIRegistryImage(ctx, t, c, registry, marker)
+
+	from := func(password string) *core.Container {
+		t.Helper()
+		listener, err := dag.SocketListener(ctx)
+		require.NoError(t, err)
+		srv, err := registryauth.Serve(ctx, listener, func(context.Context, string, string, bool) (string, string, error) {
+			return "test", password, nil
+		}, registryauth.WithClient(c))
+		require.NoError(t, err)
+		t.Cleanup(func() { srv.Close() })
+
+		return dag.Container().From(countingRegistryRef, core.ContainerFromOpts{
+			RegistryService:      registry,
+			Protocol:             core.RegistryProtocolHttp,
+			RegistryAuthProvider: dag.ContainerRegistryAuthProvider(listener.Socket()),
+		})
+	}
+
+	// Only the layers require authentication. A second caller must use its
+	// own provider even if the first one already resolved the same image.
+	_, err := from("wrong").ImageRef(ctx)
+	require.NoError(t, err)
+	image := from("secret")
+	_, err = image.ImageRef(ctx)
+	require.NoError(t, err)
+	counts := readCountingOCIRegistryCounts(ctx, t, c, registry)
+	require.Positive(t, counts.ConfigGETs)
+	require.Zero(t, counts.LayerGETs, "reading the image reference must not fetch layers")
+
+	data, err := image.File("/marker.txt").Contents(ctx)
+	require.NoError(t, err)
+	require.Equal(t, marker, data)
+	require.Equal(t, int64(1), readCountingOCIRegistryCounts(ctx, t, c, registry).LayerGETs)
+}
+
 func (ContainerSuite) TestFromTagCachesManifestMetadataAcrossSessions(ctx context.Context, t *testctx.T) {
 	c := connect(ctx, t)
 
-	registrySvc := countingOCIRegistryService(c)
+	registrySvc := countingOCIRegistryContainer(c).AsService()
 	devEngine := devEngineContainer(c,
 		func(ctr *core.Container) *core.Container {
 			return ctr.WithServiceBinding(countingRegistryHost, registrySvc)
@@ -36,12 +79,9 @@ func (ContainerSuite) TestFromTagCachesManifestMetadataAcrossSessions(ctx contex
 		}),
 	)
 
-	engineSvc, err := core.NewQuery(c).Host().Tunnel(devEngineContainerAsService(devEngine)).Start(ctx)
+	engineSvc, endpoint, err := startTunnelURL(ctx, core.NewQuery(c), devEngineContainerAsService(devEngine), 0, "tcp")
 	require.NoError(t, err)
-	t.Cleanup(func() { _, _ = engineSvc.Stop(ctx) })
-
-	endpoint, err := engineSvc.Endpoint(ctx, core.ServiceEndpointOpts{Scheme: "tcp"})
-	require.NoError(t, err)
+	t.Cleanup(func() { _ = engineSvc.Stop(ctx) })
 
 	resetCountingOCIRegistry(ctx, t, c, registrySvc)
 
@@ -89,15 +129,14 @@ type countingOCIRegistryCounts struct {
 	LayerGETs     int64 `json:"layer_gets"`
 }
 
-func countingOCIRegistryService(c *dagger.Client) *core.Service {
+func countingOCIRegistryContainer(c *dagger.Client) *core.Container {
 	return core.NewQuery(c).Container().
 		From(golangImage).
 		WithNewFile("/src/main.go", countingOCIRegistrySource).
 		WithMountedCache("/tmp/go-cache", core.NewQuery(c).CacheVolume("counting-oci-registry-go-cache")).
 		WithEnvVariable("GOCACHE", "/tmp/go-cache").
 		WithExposedPort(5000, core.ContainerWithExposedPortOpts{Protocol: core.NetworkProtocolTcp}).
-		WithDefaultArgs([]string{"go", "run", "/src/main.go"}).
-		AsService()
+		WithDefaultArgs([]string{"go", "run", "/src/main.go"})
 }
 
 func resetCountingOCIRegistry(ctx context.Context, t *testctx.T, c *dagger.Client, registrySvc *core.Service) {
@@ -154,6 +193,7 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"os"
 	"runtime"
 	"strconv"
 	"strings"
@@ -433,6 +473,13 @@ func (s *registryServer) handleBlob(w http.ResponseWriter, r *http.Request) {
 			s.configGETs.Add(1)
 		}
 	} else if isLayer {
+		if password := os.Getenv("LAYER_PASSWORD"); password != "" {
+			if _, pass, ok := r.BasicAuth(); !ok || pass != password {
+				w.Header().Set("WWW-Authenticate", "Basic realm=\"layer\"")
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+		}
 		if r.Method == http.MethodGet {
 			s.layerGETs.Add(1)
 		}

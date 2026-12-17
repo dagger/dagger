@@ -66,14 +66,26 @@ func TestRecommendModules(t *testing.T) {
 		{Name: "a", Recommend: func(context.Context, *core.Workspace) ([]string, error) {
 			return []string{"other/config"}, nil
 		}},
+		// The match nearest the root, though a nested path sorts first.
+		{Name: "nested", Recommend: func(context.Context, *core.Workspace) ([]string, error) {
+			return []string{".github/codeql/tests/x/go.mod", "script/y/go.mod", "go.mod", "a/b/go.mod"}, nil
+		}},
+		// Fewer path elements before a smaller name; the smaller name among equals.
+		{Name: "shallow", Recommend: func(context.Context, *core.Workspace) ([]string, error) {
+			return []string{"a/b/config", "z/config", "y/config"}, nil
+		}},
 	}
 	recs, err := recommendModules(ctx, ws, mods, map[string]bool{"installed": true})
 	require.NoError(t, err)
-	require.Len(t, recs, 2)
+	require.Len(t, recs, 4)
 	require.Equal(t, "a", recs[0].Module.Name)
 	require.Equal(t, "other/config", recs[0].Match)
-	require.Equal(t, "z", recs[1].Module.Name)
-	require.Equal(t, "a/config", recs[1].Match)
+	require.Equal(t, "nested", recs[1].Module.Name)
+	require.Equal(t, "go.mod", recs[1].Match)
+	require.Equal(t, "shallow", recs[2].Module.Name)
+	require.Equal(t, "y/config", recs[2].Match)
+	require.Equal(t, "z", recs[3].Module.Name)
+	require.Equal(t, "a/config", recs[3].Match)
 
 	_, err = recommendModules(ctx, ws, []registryModule{{
 		Name: "canceled",

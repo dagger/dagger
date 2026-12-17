@@ -1,0 +1,6 @@
+kind: Security
+body: Require AnyIO 4.14.2 or later for TLS hostname validation fixes (CVE-2026-63374).
+time: 2026-12-07T17:42:34Z
+custom:
+    Author: matipan
+    PR: "15375"

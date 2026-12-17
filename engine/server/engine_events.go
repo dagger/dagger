@@ -237,9 +237,11 @@ func (srv *Server) stopEngineEvents(ctx context.Context, clean bool) {
 			PeakResident:       remotecache.PeakResident(),
 			Restores:           srv.restoreEvents(),
 			PartsWithoutSource: srv.engineCache.PartsWithoutSource(),
+			PackReads:          srv.engineCache.PartContentSource().PackReads(),
 			UncountedMisses:    srv.uncountedMisses(),
 			FirstUse:           engineFirstUse(srv.engineCache.FirstUse()),
 			LookupLockWaits:    engineLookupLockWaits(srv.engineCache.LookupLockWaits()),
+			StopCuts:           srv.stopCuts(),
 		})
 	}
 	shutdownCtx := context.WithoutCancel(ctx)
@@ -267,6 +269,15 @@ func (srv *Server) uncountedMisses() uint64 {
 		return 0
 	}
 	return srv.remoteCacheAdapter.uncountedMisses()
+}
+
+// stopCuts is the remote cache work the engine gave up, for the engine.stop
+// event.
+func (srv *Server) stopCuts() telemetryattrs.EngineStopCuts {
+	if srv.remoteCacheAdapter == nil {
+		return telemetryattrs.EngineStopCuts{}
+	}
+	return srv.remoteCacheAdapter.paused.stopCuts()
 }
 
 // restoreEvents are what the remote cache's restores did with each file,

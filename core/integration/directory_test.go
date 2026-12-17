@@ -1072,11 +1072,15 @@ func (DirectorySuite) TestWithFiles(ctx context.Context, t *testctx.T) {
 		require.NoError(t, err)
 		require.Equal(t, chainDigest, bulkDigest)
 
+		// A directory's size is left out of the listing, because it depends on
+		// the engine's filesystem. On XFS, a mounted directory reports the
+		// bytes of the entries in its top layer only, so a withFile chain,
+		// which adds one file per layer, reports a smaller size than withFiles.
 		listing := func(dir *sdkcore.Directory) string {
 			out, err := sdkcore.NewQuery(c).Container().From(alpineImage).
 				WithMountedDirectory("/m", dir).
 				WithWorkdir("/m").
-				WithExec([]string{"sh", "-c", `find . -exec stat -c '%n %F %a %u:%g %s' {} + | sort; find . -type f | sort | xargs cat`}).
+				WithExec([]string{"sh", "-c", `{ find . -type d -exec stat -c '%n %F %a %u:%g' {} +; find . ! -type d -exec stat -c '%n %F %a %u:%g %s' {} +; } | sort; find . -type f | sort | xargs cat`}).
 				Stdout(ctx)
 			require.NoError(t, err)
 			return out
@@ -3130,6 +3134,75 @@ func main() {
 			require.Contains(t, filePaths, "tests/helper_test.js")
 		})
 	})
+
+	// A search matching everything ("." over a whole tree) used to collect
+	// every line, and every byte as a submatch, until the engine ran out of
+	// memory. Now it fails fast unless it sets a limit, and long lines are
+	// cut.
+	t.Run("pathological searches are bounded", func(ctx context.Context, t *testctx.T) {
+		c := connect(ctx, t)
+
+		// 200 files of 100 lines: ten times the default budget of 2000 lines.
+		tree := sdkcore.NewQuery(c).Container().From(alpineImage).
+			WithExec([]string{"sh", "-c", `mkdir /d && cd /d && awk 'BEGIN {
+  for (f = 0; f < 200; f++)
+    for (l = 0; l < 100; l++)
+      printf "line %d of file %d: the quick brown fox\n", l, f > ("f" f ".txt")
+}'`}).
+			Directory("/d")
+
+		t.Run("without a limit it fails", func(ctx context.Context, t *testctx.T) {
+			_, err := tree.Search(ctx, ".")
+			requireErrOut(t, err, "search matched more than 2000 lines")
+			requireErrOut(t, err, "set a limit")
+
+			_, err = tree.Search(ctx, "fox")
+			requireErrOut(t, err, "search matched more than 2000 lines")
+
+			_, err = tree.AsWorkspace().Search(ctx, "fox")
+			requireErrOut(t, err, "search matched more than 2000 lines")
+		})
+
+		t.Run("past the byte budget it fails, limit or not", func(ctx context.Context, t *testctx.T) {
+			// Every byte of "." is a submatch: the results outgrow their byte
+			// budget long before they reach this limit.
+			_, err := tree.Search(ctx, ".", sdkcore.DirectorySearchOpts{Limit: 20000})
+			requireErrOut(t, err, "search results exceed 8 MiB")
+			requireErrOut(t, err, "set a lower limit")
+		})
+
+		t.Run("with a limit it truncates", func(ctx context.Context, t *testctx.T) {
+			results, err := tree.Search(ctx, ".", sdkcore.DirectorySearchOpts{Limit: 5})
+			require.NoError(t, err)
+			require.Len(t, results, 5)
+
+			results, err = tree.AsWorkspace().Search(ctx, ".", sdkcore.WorkspaceSearchOpts{Limit: 5})
+			require.NoError(t, err)
+			require.Len(t, results, 5)
+		})
+
+		t.Run("a limit above the budget replaces it", func(ctx context.Context, t *testctx.T) {
+			results, err := tree.Search(ctx, "fox", sdkcore.DirectorySearchOpts{Limit: 3000})
+			require.NoError(t, err)
+			require.Len(t, results, 3000)
+		})
+
+		t.Run("long lines are cut", func(ctx context.Context, t *testctx.T) {
+			minified := strings.Repeat("var a=1;", 128<<10) // one 1 MiB line
+			results, err := sdkcore.NewQuery(c).Directory().
+				WithNewFile("min.js", minified+"\n").
+				Search(ctx, ".")
+			require.NoError(t, err)
+			require.Len(t, results, 1)
+			lines, err := results[0].MatchedLines(ctx)
+			require.NoError(t, err)
+			require.Less(t, len(lines), 9<<10)
+			require.Equal(t, minified[:8<<10]+fmt.Sprintf("[... omitted %d bytes of long line]\n", len(minified)-8<<10), lines)
+			submatches, err := results[0].Submatches(ctx)
+			require.NoError(t, err)
+			require.Len(t, submatches, 64)
+		})
+	})
 }
 
 func (DirectorySuite) TestSymlink(ctx context.Context, t *testctx.T) {
@@ -3382,9 +3455,10 @@ func (DirectorySuite) TestStat(ctx context.Context, t *testctx.T) {
 		require.NoError(t, err)
 		require.Equal(t, "d", name)
 
-		size, err := stat.Size(ctx)
+		// A directory's size is whatever the engine's filesystem reports: 4096
+		// on ext4, and the bytes of its entries on XFS.
+		_, err = stat.Size(ctx)
 		require.NoError(t, err)
-		require.Equal(t, 4096, size)
 
 		fileType, err := stat.FileType(ctx)
 		require.NoError(t, err)

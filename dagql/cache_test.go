@@ -254,6 +254,18 @@ type cacheTestObject struct {
 	lazyEval          LazyEvalFunc
 	dependencyResults []AnyResult
 	snapshotLinks     []PersistedSnapshotRefLink
+	// payloadSize, when set, is what the object reports as its payload
+	// (CachePayloadSizer).
+	payloadSize func() int64
+}
+
+var _ CachePayloadSizer = (*cacheTestObject)(nil)
+
+func (obj *cacheTestObject) CachePayloadBytes() int64 {
+	if obj == nil || obj.payloadSize == nil {
+		return 0
+	}
+	return obj.payloadSize()
 }
 
 func (obj *cacheTestObject) PersistedSnapshotRefLinks() []PersistedSnapshotRefLink {
@@ -7921,6 +7933,29 @@ func TestCacheArbitraryRecursiveCall(t *testing.T) {
 		return nil, err
 	})
 	assert.Assert(t, is.ErrorIs(err, ErrCacheRecursiveCall))
+}
+
+func TestReleaseSessionResource(t *testing.T) {
+	ctx := t.Context()
+	cache, err := NewCache(ctx, "", nil, nil)
+	assert.NilError(t, err)
+	t.Cleanup(func() { assert.NilError(t, cache.CloseDiscardingPersistence()) })
+	const handle SessionResourceHandle = "listener"
+	for _, client := range []string{"a", "b"} {
+		assert.NilError(t, cache.BindSessionResource(ctx, "s", client, handle, client))
+	}
+	published := cache.sessionHandlesBySession["s"]
+	cache.ReleaseSessionResource("s", "b", handle)
+	value, err := cache.ResolveSessionResource(ctx, "s", "b", handle)
+	assert.NilError(t, err)
+	assert.Equal(t, value, "a")
+	assert.Assert(t, cache.sessionHandlesBySession["s"].Contains(handle))
+	cache.ReleaseSessionResource("s", "a", handle)
+	cache.ReleaseSessionResource("s", "a", handle)
+	assert.Assert(t, !cache.sessionHandlesBySession["s"].Contains(handle))
+	assert.Assert(t, published.Contains(handle), "published snapshots must stay immutable")
+	_, err = cache.ResolveSessionResource(ctx, "s", "b", handle)
+	assert.ErrorContains(t, err, "no bound resource")
 }
 
 func TestResolveSessionResourceCandidatesOrdering(t *testing.T) {

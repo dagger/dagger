@@ -1,0 +1,14 @@
+kind: Fixed
+body: |
+  A remote cache restore goes on past a part the engine refuses
+
+  The engine refuses a part of a restored file whole when a record in it names
+  a value the engine doesn't hold. A refused part used to end its file, so the
+  parts after it never merged and the results they carry were not restored.
+  The restore now skips a refused part and merges the parts after it. The file
+  is reported as not complete, and its error names the first part refused and
+  how many more were.
+time: 2026-12-13T01:35:00Z
+custom:
+    Author: sipsma
+    PR: "15497"

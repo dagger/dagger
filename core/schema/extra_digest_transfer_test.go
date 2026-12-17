@@ -23,10 +23,15 @@ import (
 type transferTestServer struct {
 	*llmAuthSchemaServer
 	manager bkcache.SnapshotManager
+	leases  *bkcache.LeaseManager
 	salt    []byte
 }
 
 func (s *transferTestServer) SnapshotManager() bkcache.SnapshotManager { return s.manager }
+
+// LeaseManager is the store's, as the engine's is, so that what takes a
+// snapshot lease, such as a shared sparse tree build, finds one.
+func (s *transferTestServer) LeaseManager() *bkcache.LeaseManager { return s.leases }
 
 func (s *transferTestServer) SecretSalt() []byte { return s.salt }
 
@@ -58,6 +63,7 @@ func newTransferTestEngineWith(t *testing.T, salt []byte, opts ...dagql.CacheOpt
 			attachables:               map[string]*grpc.ClientConn{},
 		},
 		manager: store.Manager,
+		leases:  store.Leases.(*bkcache.LeaseManager),
 		salt:    salt,
 	}
 	ctx := engine.ContextWithClientMetadata(t.Context(), main)

@@ -104,6 +104,12 @@ type Module struct {
 	// When set, constructor args are resolved from this map first.
 	WorkspaceConfig map[string]any
 
+	// RequiredEnvSettings names the required constructor args whose
+	// WorkspaceConfig setting is env://NAME. The schema makes them optional so
+	// the setting can fill them, so a call with NAME unset reports them
+	// missing.
+	RequiredEnvSettings []string
+
 	// When true and workspace settings are set, also load .env defaults
 	// for args not found in those settings. Off by default.
 	DefaultsFromDotEnv bool
@@ -269,6 +275,9 @@ func isExpertiseFunction(fn *Function) bool {
 // module-local type that happens to share its name.
 func returnsCoreObject(fn *Function, name string) bool {
 	ret := fn.ReturnType.Self()
+	if fn.AuthoredReturnType.Self() != nil {
+		ret = fn.AuthoredReturnType.Self()
+	}
 	return !ret.Optional &&
 		ret.Kind == TypeDefKindObject &&
 		ret.AsObject.Value.Self().Name == name &&
@@ -512,14 +521,19 @@ func (mod *Module) ApplyWorkspaceDefaultsToTypeDefs(ctx context.Context, dag *da
 		updatedConstructor := obj.Constructor.Value
 		for _, arg := range obj.Constructor.Value.Self().Args {
 			argSelf := arg.Self()
-			val, ok := lookupConfigCaseInsensitive(mod.WorkspaceConfig, argSelf.OriginalName, argSelf.Name)
+			_, val, ok := lookupConfigCaseInsensitive(mod.WorkspaceConfig, argSelf.OriginalName, argSelf.Name)
 			if !ok {
 				continue
 			}
 			updatedArg := arg
+			_, isEnv := envSettingName(argSelf, val)
+			if isEnv && !argSelf.TypeDef.Self().Optional && argSelf.DefaultValue == nil {
+				mod.RequiredEnvSettings = append(mod.RequiredEnvSettings, argSelf.Name)
+			}
 			// Object and object-list settings are addresses that resolve at
-			// call time, so they have no default value to show.
-			if argSelf.TypeDef.Self().Kind == TypeDefKindObject || isObjectListTypeDef(argSelf.TypeDef.Self()) {
+			// call time, so they have no default value to show. Neither do
+			// env:// settings, whose value is the caller's.
+			if isEnv || argSelf.TypeDef.Self().Kind == TypeDefKindObject || isObjectListTypeDef(argSelf.TypeDef.Self()) {
 				if !argSelf.TypeDef.Self().Optional {
 					var updatedTypeDef dagql.ObjectResult[*TypeDef]
 					if err := dag.Select(ctx, argSelf.TypeDef, &updatedTypeDef, dagql.Selector{
@@ -1196,6 +1210,7 @@ type persistedModulePayload struct {
 	LegacyDefaultPath             bool                            `json:"legacyDefaultPath,omitempty"`
 	LegacyArgCustomizations       []*modules.ModuleConfigArgument `json:"legacyArgCustomizations,omitempty"`
 	WorkspaceConfig               map[string]any                  `json:"workspaceConfig,omitempty"`
+	RequiredEnvSettings           []string                        `json:"requiredEnvSettings,omitempty"`
 	DefaultsFromDotEnv            bool                            `json:"defaultsFromDotEnv,omitempty"`
 	DisableDefaultFunctionCaching bool                            `json:"disableDefaultFunctionCaching,omitempty"`
 	AsModuleVariantDigest         string                          `json:"asModuleVariantDigest,omitempty"`
@@ -1299,6 +1314,7 @@ func (mod *Module) EncodePersistedObject(ctx context.Context, enc *dagql.Persist
 	persisted.LegacyDefaultPath = mod.LegacyDefaultPath
 	persisted.LegacyArgCustomizations = mod.LegacyArgCustomizations
 	persisted.WorkspaceConfig = mod.WorkspaceConfig
+	persisted.RequiredEnvSettings = mod.RequiredEnvSettings
 	persisted.DefaultsFromDotEnv = mod.DefaultsFromDotEnv
 	persisted.DisableDefaultFunctionCaching = mod.DisableDefaultFunctionCaching
 	persisted.AsModuleVariantDigest = mod.AsModuleVariantDigest
@@ -1424,6 +1440,7 @@ func (*Module) DecodePersistedObject(ctx context.Context, dec *dagql.PersistDeco
 		LegacyDefaultPath:             persisted.LegacyDefaultPath,
 		LegacyArgCustomizations:       persisted.LegacyArgCustomizations,
 		WorkspaceConfig:               persisted.WorkspaceConfig,
+		RequiredEnvSettings:           persisted.RequiredEnvSettings,
 		DefaultsFromDotEnv:            persisted.DefaultsFromDotEnv,
 		DisableDefaultFunctionCaching: persisted.DisableDefaultFunctionCaching,
 		AsModuleVariantDigest:         persisted.AsModuleVariantDigest,
@@ -1622,7 +1639,7 @@ func (mod *Module) validateObjectFunction(ctx context.Context, obj *ObjectTypeDe
 	if mod.Namer().FieldName(fn.Name) == "id" {
 		return fmt.Errorf("cannot define function with reserved name %q on object %q", fn.Name, obj.Name)
 	}
-	if fn.IsCheck && fn.CheckReturnType.Self() == nil && fn.ReturnType.Self().Kind != TypeDefKindVoid &&
+	if fn.IsCheck && fn.AuthoredReturnType.Self() == nil && fn.ReturnType.Self().Kind != TypeDefKindVoid &&
 		mod.sourceEngineVersionAfter("v1.0.0-0") {
 		if obj.SourceModuleName == "" || fn.ReturnType.Self().ToType().Name() != "Check" {
 			return fmt.Errorf("check %s.%s must return Void", obj.Name, fn.Name)
@@ -1819,14 +1836,21 @@ func (mod *Module) namespaceTypeDef(ctx context.Context, modPath string, typeDef
 			return updated, err
 		}
 		returnTypes := []dagql.ObjectResult[*TypeDef]{returnType}
-		if fn.Self().IsCheck && fn.Self().CheckReturnType.Self() == nil {
-			checkType, err := SelectTypeDefWithServer(ctx, dag, dagql.Selector{
-				Field: "withObject", Args: []dagql.NamedInput{{Name: "name", Value: dagql.String("Check")}},
+		var projection string
+		switch {
+		case fn.Self().IsCheck:
+			projection = "Check"
+		case fn.Self().IsGenerator && returnsCoreObject(fn.Self(), "Changeset"):
+			projection = "Generator"
+		}
+		if projection != "" && fn.Self().AuthoredReturnType.Self() == nil {
+			projectedType, err := SelectTypeDefWithServer(ctx, dag, dagql.Selector{
+				Field: "withObject", Args: []dagql.NamedInput{{Name: "name", Value: dagql.String(projection)}},
 			})
 			if err != nil {
 				return updated, err
 			}
-			returnTypes = append(returnTypes, checkType)
+			returnTypes = append(returnTypes, projectedType)
 		}
 		for _, returnType := range returnTypes {
 			if sameAttachedResult(returnType, updated.Self().ReturnType) {
@@ -2970,6 +2994,7 @@ func (mod Module) Clone() *Module {
 		}
 	}
 	cp.LegacyArgCustomizations = append([]*modules.ModuleConfigArgument(nil), mod.LegacyArgCustomizations...)
+	cp.RequiredEnvSettings = slices.Clone(mod.RequiredEnvSettings)
 	return &cp
 }
 

@@ -480,6 +480,9 @@ func (ps *parseState) renderNameOrStruct(t types.Type) string {
 		return result
 	}
 	if named, ok := t.(*types.Named); ok {
+		if isClientObject(named.Obj()) {
+			return "daggercore." + named.Obj().Name()
+		}
 		if _, ok := named.Underlying().(*types.Interface); ok {
 			if ps.isDaggerGenerated(named.Obj()) {
 				// Generated types are always referenced through the
@@ -1088,7 +1091,37 @@ func (ps *parseState) commentForFuncField(fnDecl *ast.FuncDecl, unpackedParams [
 	return docComment, lineComment
 }
 
+// A module can import a client library object directly. Its type is
+// distinct from the module's internal/dagger binding for the same schema
+// object. Only generated GraphQL objects are valid here, not SDK helpers
+// or option structs.
+func isClientObject(obj types.Object) bool {
+	if obj.Pkg() == nil || obj.Pkg().Path() != "dagger.io/dagger/core" {
+		return false
+	}
+	if fn, ok := obj.(*types.Func); ok {
+		recv := fn.Signature().Recv()
+		if recv == nil {
+			return false
+		}
+		obj = recv
+	}
+	t := obj.Type()
+	if ptr, ok := t.(*types.Pointer); ok {
+		t = ptr.Elem()
+	}
+	if _, ok := t.Underlying().(*types.Struct); !ok {
+		return false
+	}
+	method, _, _ := types.LookupFieldOrMethod(t, true, nil, "XXX_GraphQLID")
+	_, ok := method.(*types.Func)
+	return ok
+}
+
 func (ps *parseState) isDaggerGenerated(obj types.Object) bool {
+	if isClientObject(obj) {
+		return true
+	}
 	tokenFile := ps.fset.File(obj.Pos())
 	filename := tokenFile.Name()
 

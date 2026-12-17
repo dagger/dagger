@@ -11,20 +11,19 @@ import (
 type ModuleEntrypointKind string
 
 const (
-	ModuleEntrypointKindDang ModuleEntrypointKind = "dang"
+	ModuleEntrypointKindDang   ModuleEntrypointKind = "dang"
+	ModuleEntrypointKindNative ModuleEntrypointKind = "native"
 )
 
 // ModuleManifestV2 is the version 2 dagger-module.toml schema. The presence of
 // the entrypoint table selects this schema; there is no explicit version key.
 type ModuleManifestV2 struct {
 	Name string `toml:"name"`
-	// Include lists the files outside the module directory that the module
-	// builds from, relative to the module directory, as patterns; a pattern
-	// that starts with "!" excludes. The engine loads them with the module's
-	// own files, so they are part of its context and of its digest. Declared,
-	// even empty, it replaces an entrypoint's sources member. A pointer, so an
-	// empty list is written and read back as declared.
-	Include    *[]string              `toml:"include,omitempty"`
+	// Include is accepted and ignored: the entrypoint's sources member
+	// returns the files the module builds from outside its directory. It is
+	// read only from a fat manifest (see config_fat_manifest.go), whose
+	// include also serves the pre-v2 format. It is never written.
+	Include    []string               `toml:"include,omitempty"`
 	Entrypoint ModuleEntrypointConfig `toml:"entrypoint"`
 	// Dependencies are the modules the entrypoint calls, installed in its
 	// schema.
@@ -34,7 +33,7 @@ type ModuleManifestV2 struct {
 // ModuleEntrypointConfig selects and configures a module entrypoint.
 type ModuleEntrypointConfig struct {
 	Kind   ModuleEntrypointKind `json:"kind" toml:"kind"`
-	Source string               `json:"source" toml:"source"`
+	Source string               `json:"source" toml:"source,omitempty"`
 }
 
 // CurrentModuleConfigWithUserFields is the public schema for dagger-module.toml.

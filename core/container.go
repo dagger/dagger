@@ -100,6 +100,17 @@ type Container struct {
 	// Image configuration (env, workdir, etc)
 	Config dockerspec.DockerOCIImageConfig
 
+	// configShared is that the strings of Config are another container's, the
+	// one it was cloned from (CloneConfigOf): the arrays and maps of a clone are
+	// its own, and the strings they refer to are the parent's, which the parent's
+	// size counts. A container that decodes or builds its configuration, or
+	// replaces it with an image's, leaves it false. It stays set when the
+	// container's own operation adds a string, such as the value of a new
+	// environment variable, so those strings go uncounted. Every distinct string
+	// that the 20,780 containers of a cli/cli profile held was 17.6 KB, 0.26 % of
+	// what their strings counted before the mark, which bounds what goes uncounted.
+	configShared bool
+
 	// List of GPU devices that will be exposed to the container
 	EnabledGPUs []string
 
@@ -333,6 +344,15 @@ type ContainerWithoutExposedPortLazy struct {
 	Protocol NetworkProtocol
 }
 
+// ContainerWithExposedUnixSocketLazy serves withExposedUnixSocket, and
+// withoutExposedUnixSocket when Remove is set.
+type ContainerWithExposedUnixSocketLazy struct {
+	LazyState
+	Parent dagql.ObjectResult[*Container]
+	Path   string
+	Remove bool
+}
+
 type ContainerWithDefaultTerminalCmdLazy struct {
 	LazyState
 	Parent dagql.ObjectResult[*Container]
@@ -428,6 +448,24 @@ type ContainerWithMountedFilesLazy struct {
 	Parent dagql.ObjectResult[*Container]
 	Target string
 	Files  []MountedFile
+
+	// namesOfFiles is that the files are named for the base of their paths, so
+	// that each name is a substring of the path string that its File holds, and
+	// neither the recipe nor the mount it installs counts the names
+	// (filesNamesShared). A recipe that is decoded names its files with strings
+	// of its own.
+	namesOfFiles bool
+}
+
+// NewContainerWithMountedFiles makes the recipe of withMountedFiles and the mount
+// that the call installs at once, for files that are named for the base of their
+// paths. The names are substrings of the path strings that the File values hold,
+// which those values count (the path allowance), so the mount and the recipe mark
+// them as the files'.
+func NewContainerWithMountedFiles(parent dagql.ObjectResult[*Container], target string, mounted []MountedFile) (*ContainerWithMountedFilesLazy, ContainerMount) {
+	lazy := &ContainerWithMountedFilesLazy{LazyState: NewLazyState(), Parent: parent, Target: target, Files: mounted, namesOfFiles: true}
+	mount := ContainerMount{Target: target, Readonly: true, FilesSource: &FilesMountSource{Files: mounted}, filesShared: filesNamesShared}
+	return lazy, mount
 }
 
 type ContainerWithMountedTempLazy struct {
@@ -499,6 +537,11 @@ type ContainerMount struct {
 	// Configure the mount as read-only.
 	Readonly bool
 
+	// filesShared is the part of FilesSource that this mount refers to and
+	// another container's mount allocated and counts (mountedFilesShare). It
+	// sits beside Readonly, in the padding, so it adds no bytes to the mount.
+	filesShared mountedFilesShare
+
 	// The following fields are mutually exclusive, only one of them should be set.
 
 	// The mounted directory.
@@ -536,6 +579,44 @@ type MountedFile struct {
 	Name string
 	File dagql.ObjectResult[*File]
 }
+
+// mountedFilesShare is which of the memory of a mount's FilesSource the mount
+// refers to and does not own: memory that another container's mount allocated,
+// which that container's size counts and this one's does not, so that the
+// containers derived from one another count it once.
+//
+// Whoever copies a mount marks the copy (CloneContainerMounts and
+// CopyContainerMetadata), and whoever allocates what a copy refers to clears
+// the mark for that memory: AttachDependencyResultsKinds gives the container a
+// source and an array of its own, and the decode of a persisted container
+// allocates all of it and leaves the mark at zero, as WithMountedFiles does for
+// files that are not named for their paths. A mount of files that are named for
+// the base of their paths (NewContainerWithMountedFiles) marks the names as the
+// files'. A copy that misses the mark counts the memory again, as every
+// container did before there were marks.
+//
+// The holder whose memory a mark refers to is still in the cache while the
+// container is. The call that made the container names the holder as its
+// receiver or an argument, and the cache keeps what a result's call names with
+// an ownership edge that only the result's own collection, or the replacement of
+// its value, removes (dagql/cache.go, where a result's dependencies are
+// recorded). A result with such an edge is in use, so the cache neither replaces
+// its value in place nor collects it, and evaluating the container's lazy
+// operation changes none of that.
+type mountedFilesShare uint8
+
+const (
+	// filesArrayShared is that the FilesMountSource and the array of its files
+	// are another mount's: the copy of a mount keeps the pointer to the source.
+	filesArrayShared mountedFilesShare = 1 << iota
+	// filesNamesShared is that the strings of the files' names are another
+	// holder's: another mount's, as a copy of the array that the attachment makes
+	// refers to the same strings, or the files' own, when a file is named for the
+	// base of its path and the name is a substring of the path.
+	filesNamesShared
+
+	filesAllShared = filesArrayShared | filesNamesShared
+)
 
 type TmpfsMountSource struct {
 	// Configure the size of the mounted tmpfs in bytes.
@@ -778,19 +859,27 @@ type persistedContainerWithoutExposedPortLazy struct {
 	Protocol       NetworkProtocol `json:"protocol"`
 }
 
+type persistedContainerWithExposedUnixSocketLazy struct {
+	ParentResultID uint64 `json:"parentResultID"`
+	Path           string `json:"path"`
+	Remove         bool   `json:"remove,omitempty"`
+}
+
 type persistedContainerWithDefaultTerminalCmdLazy struct {
 	ParentResultID uint64                 `json:"parentResultID"`
 	Opts           DefaultTerminalCmdOpts `json:"opts"`
 }
 
 type persistedContainerFromLazy struct {
-	ParentResultID    uint64                           `json:"parentResultID"`
-	CanonicalRef      string                           `json:"canonicalRef"`
-	Config            dockerspec.DockerOCIImageConfig  `json:"config"`
-	ImageRef          string                           `json:"imageRef,omitempty"`
-	Platform          Platform                         `json:"platform"`
-	RegistryServices  []persistedServiceBinding        `json:"registryServices,omitempty"`
-	RegistryTransport serverresolver.RegistryTransport `json:"registryTransport,omitempty"`
+	ContentDigest                digest.Digest                    `json:"contentDigest,omitempty"`
+	ParentResultID               uint64                           `json:"parentResultID"`
+	CanonicalRef                 string                           `json:"canonicalRef"`
+	Config                       dockerspec.DockerOCIImageConfig  `json:"config"`
+	ImageRef                     string                           `json:"imageRef,omitempty"`
+	Platform                     Platform                         `json:"platform"`
+	RegistryServices             []persistedServiceBinding        `json:"registryServices,omitempty"`
+	RegistryAuthProviderResultID uint64                           `json:"registryAuthProviderResultID,omitempty"`
+	RegistryTransport            serverresolver.RegistryTransport `json:"registryTransport,omitempty"`
 }
 
 type persistedContainerWithRootFSLazy struct {
@@ -1101,6 +1190,9 @@ func CloneContainerMounts(ctx context.Context, mounts ContainerMounts) (Containe
 	cp := make(ContainerMounts, len(mounts))
 	for i, mnt := range mounts {
 		cp[i] = mnt
+		if mnt.FilesSource != nil {
+			cp[i].filesShared = filesAllShared
+		}
 		var err error
 		cp[i].DirectorySource, err = CloneContainerDirectoryAccessor(ctx, mnt.DirectorySource)
 		if err != nil {
@@ -1112,6 +1204,14 @@ func CloneContainerMounts(ctx context.Context, mounts ContainerMounts) (Containe
 		}
 	}
 	return cp, nil
+}
+
+// CloneConfigOf gives the container a copy of the parent's configuration, with
+// arrays of its own and the parent's strings, and marks them as the parent's, so
+// that the size of the container counts the arrays and not the strings.
+func (container *Container) CloneConfigOf(parent *Container) {
+	container.Config = CloneContainerImageConfig(parent.Config)
+	container.configShared = true
 }
 
 func CloneContainerImageConfig(cfg dockerspec.DockerOCIImageConfig) dockerspec.DockerOCIImageConfig {
@@ -1154,7 +1254,7 @@ func materializeContainerStateFromParent(ctx context.Context, dst *Container, pa
 		return err
 	}
 
-	dst.Config = CloneContainerImageConfig(parent.Self().Config)
+	dst.CloneConfigOf(parent.Self())
 	dst.EnabledGPUs = slices.Clone(parent.Self().EnabledGPUs)
 	dst.FS = clonedFS
 	dst.Mounts = clonedMounts
@@ -1303,6 +1403,9 @@ func (container *Container) AttachDependencyResultsKinds(
 				owned = append(owned, dagql.DependencyResult{Result: file, Owned: true})
 			}
 			mnt.FilesSource = &FilesMountSource{Files: files}
+			// The source and its array are the container's own now, and the
+			// names are still whoever's they were.
+			mnt.filesShared &^= filesArrayShared
 		}
 	}
 	for i := range container.Secrets {
@@ -3402,6 +3505,41 @@ func (lazy *ContainerWithoutExposedPortLazy) EncodePersisted(ctx context.Context
 	})
 }
 
+func (lazy *ContainerWithExposedUnixSocketLazy) Evaluate(ctx context.Context, container *Container) error {
+	return container.evaluateAllLazyGroups(ctx, lazy)
+}
+
+func (lazy *ContainerWithExposedUnixSocketLazy) ContainerLazyGroups(_ context.Context, ctr *Container, parts []dagql.PartKey) ([]dagql.LazyGroupKey, error) {
+	return templateAContainerGroups(ctr, parts)
+}
+
+func (lazy *ContainerWithExposedUnixSocketLazy) EvaluateContainerGroup(ctx context.Context, container *Container, group dagql.LazyGroupKey) error {
+	return evaluateTemplateAContainerGroup(ctx, lazy, "Container.withExposedUnixSocket", container, lazy.Parent, group, func(ctx context.Context) error {
+		return container.WithExposedUnixSocket(lazy.Path, lazy.Remove)
+	})
+}
+
+func (lazy *ContainerWithExposedUnixSocketLazy) AttachDependencies(ctx context.Context, attach func(dagql.AnyResult) (dagql.AnyResult, error)) ([]dagql.AnyResult, error) {
+	parent, err := attachContainerResult(attach, lazy.Parent, "attach container withExposedUnixSocket parent")
+	if err != nil {
+		return nil, err
+	}
+	lazy.Parent = parent
+	return []dagql.AnyResult{parent}, nil
+}
+
+func (lazy *ContainerWithExposedUnixSocketLazy) EncodePersisted(ctx context.Context, enc *dagql.PersistEncodeContext) (json.RawMessage, error) {
+	parentID, err := encodePersistedObjectRef(enc, lazy.Parent, "container withExposedUnixSocket parent")
+	if err != nil {
+		return nil, err
+	}
+	return json.Marshal(persistedContainerWithExposedUnixSocketLazy{
+		ParentResultID: parentID,
+		Path:           lazy.Path,
+		Remove:         lazy.Remove,
+	})
+}
+
 func (lazy *ContainerWithDefaultTerminalCmdLazy) Evaluate(ctx context.Context, container *Container) error {
 	return container.evaluateAllLazyGroups(ctx, lazy)
 }
@@ -4494,9 +4632,16 @@ func (lazy *ContainerWithMountedFilesLazy) ContainerLazyGroups(_ context.Context
 
 func (lazy *ContainerWithMountedFilesLazy) EvaluateContainerGroup(ctx context.Context, container *Container, group dagql.LazyGroupKey) error {
 	return evaluateTemplateAContainerGroup(ctx, lazy, "Container.withMountedFiles", container, lazy.Parent, group, func(ctx context.Context) error {
-		_, err := container.WithMountedFiles(ctx, lazy.Target, lazy.Files)
-		return err
+		return lazy.installMount(ctx, container)
 	})
+}
+
+// installMount installs the recipe's mount in the container, which holds a copy of
+// the recipe's array of files, and marks the names as the files' when the recipe's
+// are (namesOfFiles).
+func (lazy *ContainerWithMountedFilesLazy) installMount(ctx context.Context, container *Container) error {
+	_, err := container.WithMountedFiles(ctx, lazy.Target, lazy.Files, lazy.namesOfFiles)
+	return err
 }
 
 func (lazy *ContainerWithMountedFilesLazy) AttachDependencies(ctx context.Context, attach func(dagql.AnyResult) (dagql.AnyResult, error)) ([]dagql.AnyResult, error) {
@@ -5007,7 +5152,8 @@ func decodePersistedContainerRecipe(
 			LazyState: NewLazyState(),
 			Parent:    parent,
 		}, nil
-	case "withEnvVariable":
+	// withServiceEndpointVariable sets a variable to a value it computes.
+	case "withEnvVariable", "withServiceEndpointVariable":
 		var persisted persistedContainerWithEnvVariableLazy
 		if err := json.Unmarshal(payload, &persisted); err != nil {
 			return nil, fmt.Errorf("decode persisted container withEnvVariable lazy payload: %w", err)
@@ -5298,6 +5444,21 @@ func decodePersistedContainerRecipe(
 			Port:      persisted.Port,
 			Protocol:  persisted.Protocol,
 		}, nil
+	case "withExposedUnixSocket", "withoutExposedUnixSocket":
+		var persisted persistedContainerWithExposedUnixSocketLazy
+		if err := json.Unmarshal(payload, &persisted); err != nil {
+			return nil, fmt.Errorf("decode persisted container %s lazy payload: %w", call.Field, err)
+		}
+		parent, err := loadPersistedObjectResultByResultID[*Container](ctx, dec, persisted.ParentResultID, "container withExposedUnixSocket parent")
+		if err != nil {
+			return nil, err
+		}
+		return &ContainerWithExposedUnixSocketLazy{
+			LazyState: NewLazyState(),
+			Parent:    parent,
+			Path:      persisted.Path,
+			Remove:    persisted.Remove,
+		}, nil
 	// withShell sets the same default terminal command, with batch arguments.
 	case "withDefaultTerminalCmd", "withShell":
 		var persisted persistedContainerWithDefaultTerminalCmdLazy
@@ -5323,6 +5484,7 @@ func decodePersistedContainerRecipe(
 			return nil, err
 		}
 		lazy := &ContainerFromImageRefLazy{
+			ContentDigest:     persisted.ContentDigest,
 			Parent:            parent,
 			LazyState:         NewLazyState(),
 			CanonicalRef:      persisted.CanonicalRef,
@@ -5331,6 +5493,9 @@ func decodePersistedContainerRecipe(
 			Platform:          persisted.Platform,
 			ResolveMode:       serverresolver.ResolveModeDefault,
 			RegistryTransport: persisted.RegistryTransport,
+		}
+		if lazy.RegistryAuthProvider, err = loadPersistedObjectResultByResultID[*ContainerRegistryAuthProvider](ctx, dec, persisted.RegistryAuthProviderResultID, "container registry auth provider"); err != nil {
+			return nil, err
 		}
 		if len(persisted.RegistryServices) > 0 {
 			services, err := decodePersistedServiceBindings(ctx, dec, "container from registry", persisted.RegistryServices)
@@ -6699,18 +6864,26 @@ func (container *Container) WithMountedVolume(
 }
 
 // mutates container caller must have handled cloning or creating a new child.
+// namesOfFiles is that the files' names are substrings of their paths
+// (ContainerWithMountedFilesLazy.namesOfFiles), which the mount then does not
+// count.
 func (container *Container) WithMountedFiles(
 	_ context.Context,
 	target string,
 	files []MountedFile,
+	namesOfFiles bool,
 ) (*Container, error) {
 	target = absPath(container.Config.WorkingDir, target)
 
-	container.Mounts = container.Mounts.With(ContainerMount{
+	mount := ContainerMount{
 		Target:      target,
 		Readonly:    true,
 		FilesSource: &FilesMountSource{Files: slices.Clone(files)},
-	})
+	}
+	if namesOfFiles {
+		mount.filesShared = filesNamesShared
+	}
+	container.Mounts = container.Mounts.With(mount)
 
 	// set image ref to empty string
 	container.ImageRef = ""
@@ -7607,6 +7780,32 @@ func (container *Container) WithoutExposedPort(port int, protocol NetworkProtoco
 	return container, nil
 }
 
+// WithExposedUnixSocket adds the unix socket at sockPath to the sockets that
+// the container exposes, or removes it. An OCI label keeps it, so that it
+// stays in a published image. It mutates the container: the caller must have
+// handled cloning or creating a new child.
+func (container *Container) WithExposedUnixSocket(sockPath string, remove bool) error {
+	labels := maps.Clone(container.Config.Labels)
+	if labels == nil {
+		labels = map[string]string{}
+	}
+	for k, v := range labels {
+		if strings.HasPrefix(k, UnixSocketLabelPrefix) && v == sockPath {
+			delete(labels, k)
+		}
+	}
+	if !remove {
+		key := UnixSocketLabelPrefix + UnixSocketEndpointName(sockPath)
+		if other, ok := labels[key]; ok {
+			return fmt.Errorf("unix sockets %s and %s have the same endpoint name %q", other, sockPath, UnixSocketEndpointName(sockPath))
+		}
+		labels[key] = sockPath
+	}
+	container.Config.Labels = labels
+	container.ImageRef = ""
+	return nil
+}
+
 // mutates container caller must have handled cloning or creating a new child.
 func (container *Container) WithServiceBinding(ctx context.Context, svc dagql.ObjectResult[*Service], alias string) (*Container, error) {
 	svcDig, err := svc.ContentPreferredDigest(ctx)
@@ -7618,18 +7817,29 @@ func (container *Container) WithServiceBinding(ctx context.Context, svc dagql.Ob
 		return nil, err
 	}
 
-	var aliases AliasSet
-	if alias != "" {
-		aliases = AliasSet{alias}
+	// Use the same identity as Services.StartResult. A hostname can refer
+	// to distinct services started in different modules.
+	for i, binding := range container.Services {
+		if binding.Hostname != host {
+			continue
+		}
+		dig, err := binding.Service.ContentPreferredDigest(ctx)
+		if err != nil {
+			return nil, err
+		}
+		if dig != svcDig {
+			continue
+		}
+		if alias != "" {
+			container.Services[i].Aliases = binding.Aliases.With(alias)
+		}
+		return container, nil
 	}
-
-	container.Services.Merge(ServiceBindings{
-		{
-			Service:  svc,
-			Hostname: host,
-			Aliases:  aliases,
-		},
-	})
+	binding := ServiceBinding{Service: svc, Hostname: host}
+	if alias != "" {
+		binding.Aliases = AliasSet{alias}
+	}
+	container.Services = append(container.Services, binding)
 
 	return container, nil
 }

@@ -125,6 +125,10 @@ type SnapshotManager interface {
 	// Callers must not modify them after loading.
 	LoadPersistentMetadata(rows PersistentMetadataRows) error
 	PersistentMetadataRows() PersistentMetadataRows
+	// MemoryBytes returns the bytes the manager holds in memory for its
+	// snapshots: their records, metadata, indexes and content-hash trees held
+	// in memory. See memory.go.
+	MemoryBytes() int64
 	DeleteStaleDaggerOwnerLeases(ctx context.Context, keep map[string]struct{}) error
 	Close() error
 }
@@ -166,6 +170,7 @@ type snapshotManager struct {
 	leaseOwnedSnapshots map[string]map[string]struct{}
 	importLayerLocker   keyedLocker
 	exportLayerLocker   keyedLocker
+	exportFileLocker    keyedLocker
 	ownerLeaseLocker    *locker.Locker
 	// layerImported is closed, and replaced, whenever a layer is added to
 	// the import indexes: chain imports waiting for a layer's blob look
@@ -193,6 +198,10 @@ type snapshotManager struct {
 	// scratchAttached is set once the scratch lease is attached; guarded by
 	// scratchMu.
 	scratchAttached bool
+
+	// mem counts the memory of the maps above (memory.go). Written by the
+	// helpers of memory.go under mu, and read without it.
+	mem managerMemory
 }
 
 func NewSnapshotManager(opt SnapshotManagerOpt) (SnapshotManager, error) {
@@ -500,7 +509,7 @@ func (cm *snapshotManager) getRecord(ctx context.Context, id string, opts ...Ref
 		return nil, errors.Wrapf(err, "failed to append image ref metadata to ref %s", rec.ID())
 	}
 
-	cm.records[id] = rec
+	cm.setRecordLocked(id, rec)
 	return rec, nil
 }
 
@@ -543,7 +552,7 @@ func (cm *snapshotManager) New(ctx context.Context, s ImmutableRef, opts ...RefO
 		return nil, errors.Wrapf(err, "failed to append image ref metadata to ref %s", rec.ID())
 	}
 
-	cm.records[id] = rec // TODO: save to db
+	cm.setRecordLocked(id, rec) // TODO: save to db
 	rec.locked = true
 	ref := &mutableRef{
 		cm:              cm,
@@ -655,8 +664,7 @@ func (cm *snapshotManager) ApplySnapshotDiff(ctx context.Context, lower, upper I
 		return cm.GetBySnapshotID(ctx, upper.SnapshotID(), append(opts, NoUpdateLastUsed)...)
 	}
 
-	id := rand.Text()
-	snapshotID := id
+	snapshotID := rand.Text()
 
 	var diffs []Diff
 	if upper == nil || lower.SnapshotID() != upper.SnapshotID() {
@@ -681,40 +689,7 @@ func (cm *snapshotManager) ApplySnapshotDiff(ctx context.Context, lower, upper I
 		return nil, errors.Wrap(err, "failed to apply snapshot diff")
 	}
 
-	cm.mu.Lock()
-	defer cm.mu.Unlock()
-
-	md := cm.ensureMetadata(id)
-	rec := &cacheRecord{
-		mutable: false,
-		cm:      cm,
-		md:      md,
-	}
-
-	opts = append(opts, withSnapshotID(snapshotID))
-	if err := initializeMetadata(rec.md, opts...); err != nil {
-		return nil, err
-	}
-	if err := rec.md.queueSnapshotID(snapshotID); err != nil {
-		return nil, err
-	}
-	if err := rec.md.queueCommitted(true); err != nil {
-		return nil, err
-	}
-	if err := rec.md.commitMetadata(); err != nil {
-		return nil, err
-	}
-
-	cm.records[id] = rec
-	ref := &immutableRef{
-		cm:              cm,
-		refMetadata:     refMetadata{snapshotID: rec.md.getSnapshotID(), md: rec.md},
-		triggerLastUsed: true,
-	}
-	if logrus.IsLevelEnabled(logrus.TraceLevel) {
-		bklog.G(context.TODO()).WithFields(ref.traceLogFields()).Trace("acquired cache ref")
-	}
-	return ref, nil
+	return cm.publishMergedSnapshot(snapshotID, opts)
 }
 
 func (cm *snapshotManager) Merge(ctx context.Context, parents []ImmutableRef, opts ...RefOption) (ir ImmutableRef, rerr error) {
@@ -732,8 +707,7 @@ func (cm *snapshotManager) Merge(ctx context.Context, parents []ImmutableRef, op
 		return cm.GetBySnapshotID(ctx, normalized[0].SnapshotID(), append(opts, NoUpdateLastUsed)...)
 	}
 
-	id := rand.Text()
-	snapshotID := id
+	snapshotID := rand.Text()
 
 	diffs := make([]Diff, 0, len(normalized))
 	for _, parent := range normalized {
@@ -747,10 +721,14 @@ func (cm *snapshotManager) Merge(ctx context.Context, parents []ImmutableRef, op
 		return nil, errors.Wrap(err, "failed to merge snapshots")
 	}
 
+	return cm.publishMergedSnapshot(snapshotID, opts)
+}
+
+func (cm *snapshotManager) publishMergedSnapshot(snapshotID string, opts []RefOption) (ImmutableRef, error) {
 	cm.mu.Lock()
 	defer cm.mu.Unlock()
 
-	md := cm.ensureMetadata(id)
+	md := cm.ensureMetadata(snapshotID)
 	rec := &cacheRecord{
 		mutable: false,
 		cm:      cm,
@@ -771,7 +749,7 @@ func (cm *snapshotManager) Merge(ctx context.Context, parents []ImmutableRef, op
 		return nil, err
 	}
 
-	cm.records[id] = rec
+	cm.setRecordLocked(snapshotID, rec)
 	ref := &immutableRef{
 		cm:              cm,
 		refMetadata:     refMetadata{snapshotID: rec.md.getSnapshotID(), md: rec.md},

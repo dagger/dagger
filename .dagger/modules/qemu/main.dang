@@ -1,0 +1,273 @@
+"""
+The QEMU user-mode emulators of the engine image, built from a QEMU release.
+"""
+type Qemu {
+  """
+  QEMU release to build. binfmt's patches must apply to it: the module
+  holds which ones (patchSeries).
+  """
+  version: String! = "11.0.2"
+
+  """
+  Checksum of the release's tarball, qemu-<version>.tar.xz. It must start
+  with "sha256:".
+  """
+  checksum: String! = "sha256:3745f6ea88e2e87fe0dc838b2b1d4e0a770bf48e01a1d5a186842a1fff76ccf5"
+
+  """
+  Commit of tonistiigi/binfmt that holds the patches for QEMU's source.
+  """
+  let binfmtCommit: String! = "e41434fefad6aee7b01fbe5efc1c4b6f6c735fff"
+
+  """
+  Checksum of the archive (.tar.gz) of that commit. It must start with
+  "sha256:".
+  """
+  let binfmtChecksum: String! = "sha256:61a65ad197d12cf44eb5df80a5592f3b478f869b1f1e9ac3594d26c2c5d12174"
+
+  """
+  Series of binfmt's buildkit-direct-execve patches to apply, for example
+  "11.0": the series for the QEMU release.
+  """
+  let patchSeries: String! = "11.0"
+
+  """
+  Number of context lines, at each end of a patch hunk, that may fail to
+  match. With 0, all context lines must match; a hunk can still apply at
+  another line.
+
+  It is 2 because binfmt's
+  0004-linux-user-support-loading-scripts-with-shebang.patch applies to
+  QEMU 11.0.2 only with fuzz 2 (hunk 1 of linux-user/linuxload.c). Set it
+  back to 0 when the patch series matches the QEMU release again.
+  """
+  let patchFuzz: Int! = 2
+
+  """
+  Static, stripped emulators: one file for each guest architecture of the
+  platform (guestArchs), named qemu-<arch>.
+
+  They are cross-compiled with xx on the engine's architecture, so nothing
+  runs under emulation. The toolchain's packages are the current ones of an
+  Alpine branch, so the bytes can change when Alpine updates a package.
+  """
+  emulators(
+    """
+    Platform the emulators run on, in its normalized form: "linux/arm64",
+    not "linux/aarch64". Default: the engine's platform. The OS must be
+    linux, and the architecture amd64, arm64 or the engine's own.
+    """
+    platform: Platform = null,
+  ): Directory! {
+    build(platform, "")
+  }
+
+  """
+  The guest architectures of the emulators for a platform, as QEMU names
+  them, for example "aarch64": each architecture that the engine emulates,
+  apart from the platform's own, which runs with no emulator.
+  """
+  guestArchs(
+    """
+    Platform the emulators run on. Default: the engine's platform.
+    """
+    platform: Platform = null,
+  ): [String!]! {
+    let arch = archOf(platform ?? defaultPlatform)
+    let native = if (arch == "amd64") {
+      "x86_64"
+    } else if (arch == "arm64") {
+      "aarch64"
+    } else {
+      arch
+    }
+    ["x86_64", "aarch64", "arm", "i386", "riscv64", "s390x", "ppc64le"].filter { guestArch => guestArch != native }
+  }
+
+  """
+  Fails if two separate builds of the emulators differ.
+  """
+  reproducible(
+    """
+    Platform the emulators run on. Default: the engine's platform.
+    """
+    platform: Platform = null,
+  ): Void {
+    let first = build(platform, "1")
+    let second = build(platform, "2")
+    if (first.digest != second.digest) {
+      let differ = first.entries.filter { name => first.file(name).digest != second.file(name).digest }
+      raise "two builds of the emulators differ: " + differ.join(", ")
+    }
+    null
+  }
+
+  """
+  The emulators. A run value other than "" goes into the build's
+  environment, so builds with different values run apart in one engine.
+  """
+  let build(platform: Platform, run: String!): Directory! {
+    # An empty checksum turns off the check of the download.
+    if (!checksum.hasPrefix("sha256:")) {
+      raise "checksum must start with sha256: but is \"" + checksum + "\""
+    }
+    let emulatorPlatform = platform ?? defaultPlatform
+    if (osOf(emulatorPlatform) != "linux") {
+      raise "the emulators are built for linux only, not for " + osOf(emulatorPlatform)
+    }
+    let buildArch = archOf(defaultPlatform)
+    let emulatorArch = archOf(emulatorPlatform)
+    # xx's compilers look for the libraries of an architecture other than
+    # the build machine's at /<target triple>.
+    let sysroot = if (emulatorArch == buildArch) {
+      "/"
+    } else if (emulatorArch == "amd64") {
+      "/x86_64-alpine-linux-musl"
+    } else if (emulatorArch == "arm64") {
+      "/aarch64-alpine-linux-musl"
+    } else {
+      raise "cannot cross-compile for " + emulatorArch + " on " + buildArch + ": only amd64 and arm64 have an Alpine target here"
+    }
+    let ctr = xxToolchain(buildArch, emulatorArch, sysroot)
+      .withEnvVariable("BUILDPLATFORM", "linux/" + buildArch)
+      .withEnvVariable("TARGETPLATFORM", emulatorPlatform)
+      .withMountedFile("/qemu.tar.xz", http("https://download.qemu.org/qemu-" + version + ".tar.xz", checksum: checksum))
+      .withMountedDirectory("/patches", patches)
+      .withEnvVariable("QEMU_TARGETS", guestArchs(emulatorPlatform).map { guestArch => guestArch + "-linux-user" }.join(" "))
+      # QEMU's decodetree.py orders the code it generates through a Python
+      # set, so with Python's random hash seed the arm, ppc and riscv
+      # emulators would come out different on every build.
+      .withEnvVariable("PYTHONHASHSEED", "0")
+    let runCtr = if (run == "") { ctr } else { ctr.withEnvVariable("QEMU_BUILD_RUN", run) }
+    runCtr
+      .withExec(["sh", "-euc", ```sh
+        mkdir /src /out
+        tar -xJf /qemu.tar.xz -C /src --strip-components=1 --exclude='*/roms'
+        cd /patches
+        find . ! -type d | LC_ALL=C sort > /patch-list
+        if grep -v '\.patch$' /patch-list; then
+          echo "error: the files above in the patches are not *.patch files" >&2
+          exit 1
+        fi
+        cd /src
+        # --fuzz: how many context lines, at each end of a hunk, may fail to
+        # match; a hunk that needs more fails. Offsets are accepted.
+        # --forward: a patch that is already applied fails, with no prompt.
+        while read -r p; do
+          echo "applying \${p#./}"
+          patch -p1 --fuzz=${patchFuzz} --forward < "/patches/$p"
+        done < /patch-list
+        mkdir build && cd build
+        # --without-default-features also turns off attr, without which emulated
+        # programs get ENOSYS from every xattr syscall, such as setting file
+        # capabilities.
+        ../configure \
+          --prefix=/usr \
+          --without-default-features \
+          --enable-attr \
+          --enable-linux-user \
+          --disable-system \
+          --static \
+          --disable-debug-info \
+          --disable-werror \
+          --cross-prefix="$(xx-info)-" \
+          --host-cc="$(TARGETPLATFORM= xx-clang --print-target-triple)-clang" \
+          --cc="$(xx-clang --print-target-triple)-clang" \
+          --extra-ldflags=-latomic \
+          --target-list="$QEMU_TARGETS"
+        make -j"$(nproc)"
+        for t in $QEMU_TARGETS; do
+          arch="\${t%-linux-user}"
+          llvm-strip -o "/out/qemu-$arch" "qemu-$arch"
+          xx-verify --static "/out/qemu-$arch"
+        done
+        ```])
+      .directory("/out")
+  }
+
+  """
+  The patches to QEMU's source: each *.patch file, at any depth, applied in
+  byte order of its path. binfmt's patches make execve in an emulated
+  process run QEMU again on the new program, so emulation works without
+  binfmt_misc. The patch of this module comes last: it runs the binaries
+  of the host directly, and does not emulate them.
+  """
+  let patches: Directory! {
+    let binfmt = binfmtSource.directory("patches")
+    directory
+      .withDirectory("0-cpu-max-arm", binfmt.directory("cpu-max-arm"))
+      .withDirectory("1-meson", binfmt.directory("meson"))
+      .withDirectory("2-direct-execve", binfmt.directory("buildkit-direct-execve-v" + patchSeries))
+      .withDirectory("3-dagger", currentModule.source.directory("patches"))
+  }
+
+  """
+  The source tree of tonistiigi/binfmt at binfmtCommit, from its archive
+  on github.com.
+
+  The download is an exec, not http(): http() asks the server again in
+  every session, and GitHub limits how often a client may ask. An exec's
+  result stays cached, so an engine that has it does not contact GitHub.
+  """
+  let binfmtSource: Directory! {
+    container
+      .from("alpine:3.22.1")
+      .withExec([
+        "sh", "-ec", '''sh
+          wget -q -O /src.tar "$1"
+          echo "${2#sha256:}  /src.tar" | sha256sum -c -
+          mkdir /src
+          tar xf /src.tar --strip-components=1 -C /src
+          ''',
+        "sh",
+        "https://github.com/tonistiigi/binfmt/archive/" + binfmtCommit + ".tar.gz",
+        binfmtChecksum,
+      ])
+      .directory("/src")
+  }
+
+  """
+  An Alpine container that cross-compiles C with xx, from the build
+  machine's architecture to the emulators' architecture: compilers and
+  tools for the build machine, the emulators' libraries at sysroot, where
+  xx's compilers look for them, and xx's scripts.
+
+  The packages come through the Alpine module, which downloads and unpacks
+  each package as its own result. The libraries are unpacked with nothing
+  of theirs run, so nothing runs under emulation. The packages are the
+  current ones of the Alpine branch, not pinned by version.
+  """
+  let xxToolchain(buildArch: String!, emulatorArch: String!, sysroot: String!): Container! {
+    let alpineBranch = "3.22"
+    alpine(
+      branch: alpineBranch,
+      arch: buildArch,
+      # xx-verify runs file, and would otherwise install it with apk.
+      packages: ["file", "clang", "lld", "llvm", "make", "ninja", "pkgconf", "python3", "perl", "bash", "patch", "xz"],
+    ).container
+      .withDirectory(sysroot, alpine(
+        branch: alpineBranch,
+        arch: emulatorArch,
+        packages: ["musl-dev", "gcc", "glib-dev", "glib-static", "linux-headers", "pcre2-dev", "pcre2-static", "zlib-static"],
+      ).directory)
+      .withDirectory("/", container.from("tonistiigi/xx:1.2.1").rootfs)
+  }
+
+  """
+  The OS of a platform, for example "linux" for "linux/arm64/v8".
+  """
+  let osOf(platform: String!): String! {
+    platform.split("/")[0]!
+  }
+
+  """
+  The architecture of a platform, for example "arm64" for "linux/arm64/v8".
+  """
+  let archOf(platform: String!): String! {
+    let parts = platform.split("/")
+    if (parts.length < 2) {
+      raise "no architecture in platform " + platform
+    }
+    parts[1]!
+  }
+}

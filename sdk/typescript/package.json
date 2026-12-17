@@ -18,6 +18,7 @@
   "main": "dist/src/index.js",
   "dependencies": {
     "@grpc/grpc-js": "^1.14.4",
+    "@grpc/proto-loader": "^0.8.0",
     "@lifeomic/axios-fetch": "^3.1.0",
     "@opentelemetry/api": "^1.9.1",
     "@opentelemetry/core": "^2.8.0",

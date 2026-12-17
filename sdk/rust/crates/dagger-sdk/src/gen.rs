@@ -272,6 +272,103 @@ impl Node for NodeClient {
         async move { query.execute(graphql_client).await }
     }
 }
+/// An object whose serve function accepts connections for the lifetime of a socket.
+pub trait SocketServer {
+    fn id(&self) -> impl core::future::Future<Output = Result<Id, DaggerError>> + Send;
+    /// Serve connections until the engine stops the server.
+    fn serve(
+        &self,
+        listener: impl IntoID<Id>,
+    ) -> impl core::future::Future<Output = Result<Void, DaggerError>> + Send;
+    /// Return a socket that starts this object's serve function on demand.
+    fn as_socket(&self) -> Socket;
+}
+#[derive(Clone)]
+pub struct SocketServerClient {
+    pub proc: Option<Arc<DaggerSessionProc>>,
+    pub selection: Selection,
+    pub graphql_client: DynGraphQLClient,
+}
+impl IntoID<Id> for SocketServerClient {
+    fn into_id(
+        self,
+    ) -> std::pin::Pin<Box<dyn core::future::Future<Output = Result<Id, DaggerError>> + Send>> {
+        Box::pin(async move { self.id().await })
+    }
+}
+impl SocketServerClient {
+    pub async fn id(&self) -> Result<Id, DaggerError> {
+        let query = self.selection.select("id");
+        query.execute(self.graphql_client.clone()).await
+    }
+    /// Serve connections until the engine stops the server.
+    pub async fn serve(&self, listener: impl IntoID<Id>) -> Result<Void, DaggerError> {
+        let mut query = self.selection.select("serve");
+        query = query.arg_lazy(
+            "listener",
+            Box::new(move || {
+                let listener = listener.clone();
+                Box::pin(async move { listener.into_id().await.unwrap().quote() })
+            }),
+        );
+        query.execute(self.graphql_client.clone()).await
+    }
+    /// Return a socket that starts this object's serve function on demand.
+    pub fn as_socket(&self) -> Socket {
+        let query = self.selection.select("asSocket");
+        Socket {
+            proc: self.proc.clone(),
+            selection: query,
+            graphql_client: self.graphql_client.clone(),
+        }
+    }
+}
+impl Loadable for SocketServerClient {
+    fn graphql_type() -> &'static str {
+        "SocketServer"
+    }
+    fn from_query(
+        proc: Option<Arc<DaggerSessionProc>>,
+        selection: Selection,
+        graphql_client: DynGraphQLClient,
+    ) -> Self {
+        Self {
+            proc,
+            selection,
+            graphql_client,
+        }
+    }
+}
+impl SocketServer for SocketServerClient {
+    fn id(&self) -> impl core::future::Future<Output = Result<Id, DaggerError>> + Send {
+        let query = self.selection.select("id");
+        let graphql_client = self.graphql_client.clone();
+        async move { query.execute(graphql_client).await }
+    }
+    fn serve(
+        &self,
+        listener: impl IntoID<Id>,
+    ) -> impl core::future::Future<Output = Result<Void, DaggerError>> + Send {
+        let mut query = self.selection.select("serve");
+        query = query.arg_lazy(
+            "listener",
+            Box::new(move || {
+                let listener = listener.clone();
+                Box::pin(async move { listener.into_id().await.unwrap().quote() })
+            }),
+        );
+        let graphql_client = self.graphql_client.clone();
+        async move { query.execute(graphql_client).await }
+    }
+    fn as_socket(&self) -> Socket {
+        let query = self.selection.select("asSocket");
+        Socket {
+            proc: self.proc.clone(),
+            selection: query,
+            graphql_client: self.graphql_client.clone(),
+        }
+    }
+}
 /// An object that can be force-evaluated.
 /// Calling sync ensures that the object's entire dependency DAG has been evaluated, returning the object's ID once complete.
 pub trait Syncer {
@@ -722,6 +819,7 @@ impl Agent {
     }
     /// The opaque runtime handle minted by the spawn that created this agent.
     /// It is the same value the agent's loop span publishes as dagger.io/agent.id, so a client can correlate the agent with what it discovers in the trace. Two spawns of an identical composition have different handles; a display name is shared freely.
+    /// The handle is a capability: any client of the engine that holds it can address the live agent with the top-level agent(handle:) lookup.
     pub async fn handle(&self) -> Result<String, DaggerError> {
         let query = self.selection.select("handle");
         query.execute(self.graphql_client.clone()).await
@@ -741,6 +839,7 @@ impl Agent {
     /// The conversation the agent was spawned from: the tools, workspace and message history its loop started with.
     /// Fixed by the spawn; stepping does not move it (see snapshot for the latest committed step). Its workspace is the baseline the agent's own changes are measured from.
     /// For an agent restored under a handle, this is the conversation it was restored from.
+    /// Only the session that owns the agent may read it: the conversation is bound to that session's resources. Another session can read the agent's current conversation, not its seed, with messages or transcript.
     pub fn seed(&self) -> Llm {
         let query = self.selection.select("seed");
         Llm {
@@ -752,9 +851,51 @@ impl Agent {
     /// The conversation as of the last committed step: immutable, branchable, persistable.
     /// The seed conversation if the agent never stepped.
     /// Branching from it does not affect the agent.
+    /// Only the session that owns the agent may read it: the conversation is bound to that session's resources. From another session, read the conversation's data with messages or transcript instead.
     pub fn snapshot(&self) -> Llm {
         let query = self.selection.select("snapshot");
         Llm {
+            proc: self.proc.clone(),
+            selection: query,
+            graphql_client: self.graphql_client.clone(),
+        }
+    }
+    /// The conversation's message history as of the last committed step, as structured messages: what snapshot's messages would return.
+    /// The seed conversation's messages if the agent never stepped. Unlike snapshot, readable from any session that holds the agent, including one that looked it up with the top-level agent(handle:).
+    /// Not to be confused with message(ref:), which looks up one message sent to the agent's mailbox.
+    pub async fn messages(&self) -> Result<Vec<LlmMessage>, DaggerError> {
+        let query = self.selection.select("messages");
+        let query = query.select("id");
+        let ids: Vec<Id> = query.execute(self.graphql_client.clone()).await?;
+        Ok(ids
+            .into_iter()
+            .map(|id| LlmMessage {
+                proc: self.proc.clone(),
+                selection: crate::querybuilder::query()
+                    .select("node")
+                    .arg("id", &id.0)
+                    .inline_fragment("LLMMessage"),
+                graphql_client: self.graphql_client.clone(),
+            })
+            .collect())
+    }
+    /// The message history as of the last committed step, rendered as a plain-text transcript: what snapshot's transcript would return.
+    /// Readable from any session that holds the agent, like messages.
+    pub async fn transcript(&self) -> Result<String, DaggerError> {
+        let query = self.selection.select("transcript");
+        query.execute(self.graphql_client.clone()).await
+    }
+    /// The text of the model's most recent reply as of the last committed step: what snapshot's lastReply would return.
+    /// Readable from any session that holds the agent, like messages.
+    pub async fn last_reply(&self) -> Result<String, DaggerError> {
+        let query = self.selection.select("lastReply");
+        query.execute(self.graphql_client.clone()).await
+    }
+    /// The cumulative token usage of the conversation as of the last committed step, summed across every API call: what snapshot's tokenUsage would return.
+    /// Readable from any session that holds the agent, like messages.
+    pub fn token_usage(&self) -> LlmTokenUsage {
+        let query = self.selection.select("tokenUsage");
+        LlmTokenUsage {
             proc: self.proc.clone(),
             selection: query,
             graphql_client: self.graphql_client.clone(),
@@ -1119,21 +1260,9 @@ pub struct Artifact {
 }
 #[derive(Builder, Debug, PartialEq)]
 pub struct ArtifactUriOpts {
-    /// Prefix the workspace's Git address and commit: dag://<workspace>@<commit>:<path>. Fails if the artifact has no workspace, or its workspace has no Git address.
+    /// Include the workspace Git address and commit.
     #[builder(setter(into, strip_option), default)]
     pub absolute: Option<bool>,
-    /// Include the dimension keys as a query. Without them, the address is a path selector.
-    #[builder(setter(into, strip_option), default)]
-    pub dimension_keys: Option<bool>,
-    /// Include the artifact type in the scheme: dag+container://.
-    #[builder(setter(into, strip_option), default)]
-    pub type_assertion: Option<bool>,
-}
-#[derive(Builder, Debug, PartialEq)]
-pub struct ArtifactDimensionKeysOpts {
-    /// Return all artifact coordinates, including constant dimensions.
-    #[builder(setter(into, strip_option), default)]
-    pub all: Option<bool>,
 }
 impl IntoID<Id> for Artifact {
     fn into_id(
@@ -1162,6 +1291,11 @@ impl Artifact {
     /// A unique identifier for this Artifact.
     pub async fn id(&self) -> Result<Id, DaggerError> {
         let query = self.selection.select("id");
+        query.execute(self.graphql_client.clone()).await
+    }
+    /// The GraphQL type name of the artifact value.
+    pub async fn type_name(&self) -> Result<String, DaggerError> {
+        let query = self.selection.select("typeName");
         query.execute(self.graphql_client.clone()).await
     }
     /// A module load failure, or an empty string if discovery succeeded.
@@ -1206,7 +1340,7 @@ impl Artifact {
             graphql_client: self.graphql_client.clone(),
         }))
     }
-    /// The artifact's DAG address, such as dag://engine-dev/playground.
+    /// The DAG address of this matrix row, such as dag://#GolangTest.test&golang-test=TestFoo.
     ///
     /// # Arguments
     ///
@@ -1215,7 +1349,7 @@ impl Artifact {
         let query = self.selection.select("uri");
         query.execute(self.graphql_client.clone()).await
     }
-    /// The artifact's DAG address, such as dag://engine-dev/playground.
+    /// The DAG address of this matrix row, such as dag://#GolangTest.test&golang-test=TestFoo.
     ///
     /// # Arguments
     ///
@@ -1224,12 +1358,6 @@ impl Artifact {
         let mut query = self.selection.select("uri");
         if let Some(absolute) = opts.absolute {
             query = query.arg("absolute", absolute);
-        }
-        if let Some(dimension_keys) = opts.dimension_keys {
-            query = query.arg("dimensionKeys", dimension_keys);
-        }
-        if let Some(type_assertion) = opts.type_assertion {
-            query = query.arg("typeAssertion", type_assertion);
         }
         query.execute(self.graphql_client.clone()).await
     }
@@ -1243,40 +1371,9 @@ impl Artifact {
         let query = self.selection.select("path");
         query.execute(self.graphql_client.clone()).await
     }
-    /// The artifact coordinates in its source selection's visible dimensions. Without a source selection, return all coordinates.
-    ///
-    /// # Arguments
-    ///
-    /// * `opt` - optional argument, see inner type for documentation, use <func>_opts to use
+    /// The keys that select this row in its matrix.
     pub async fn dimension_keys(&self) -> Result<Vec<ArtifactDimensionKey>, DaggerError> {
         let query = self.selection.select("dimensionKeys");
-        let query = query.select("id");
-        let ids: Vec<Id> = query.execute(self.graphql_client.clone()).await?;
-        Ok(ids
-            .into_iter()
-            .map(|id| ArtifactDimensionKey {
-                proc: self.proc.clone(),
-                selection: crate::querybuilder::query()
-                    .select("node")
-                    .arg("id", &id.0)
-                    .inline_fragment("ArtifactDimensionKey"),
-                graphql_client: self.graphql_client.clone(),
-            })
-            .collect())
-    }
-    /// The artifact coordinates in its source selection's visible dimensions. Without a source selection, return all coordinates.
-    ///
-    /// # Arguments
-    ///
-    /// * `opt` - optional argument, see inner type for documentation, use <func>_opts to use
-    pub async fn dimension_keys_opts(
-        &self,
-        opts: ArtifactDimensionKeysOpts,
-    ) -> Result<Vec<ArtifactDimensionKey>, DaggerError> {
-        let mut query = self.selection.select("dimensionKeys");
-        if let Some(all) = opts.all {
-            query = query.arg("all", all);
-        }
         let query = query.select("id");
         let ids: Vec<Id> = query.execute(self.graphql_client.clone()).await?;
         Ok(ids
@@ -1363,7 +1460,7 @@ impl ArtifactDimension {
         let query = self.selection.select("collectionType");
         query.execute(self.graphql_client.clone()).await
     }
-    /// Collection schema type name, module, name, or a legacy selector identifier.
+    /// The identifier of this matrix dimension.
     pub async fn identifier(&self) -> Result<String, DaggerError> {
         let query = self.selection.select("identifier");
         query.execute(self.graphql_client.clone()).await
@@ -1455,21 +1552,21 @@ impl Node for ArtifactDimensionKey {
     }
 }
 #[derive(Clone)]
-pub struct ArtifactPath {
+pub struct ArtifactMatrix {
     pub proc: Option<Arc<DaggerSessionProc>>,
     pub selection: Selection,
     pub graphql_client: DynGraphQLClient,
 }
-impl IntoID<Id> for ArtifactPath {
+impl IntoID<Id> for ArtifactMatrix {
     fn into_id(
         self,
     ) -> std::pin::Pin<Box<dyn core::future::Future<Output = Result<Id, DaggerError>> + Send>> {
         Box::pin(async move { self.id().await })
     }
 }
-impl Loadable for ArtifactPath {
+impl Loadable for ArtifactMatrix {
     fn graphql_type() -> &'static str {
-        "ArtifactPath"
+        "ArtifactMatrix"
     }
     fn from_query(
         proc: Option<Arc<DaggerSessionProc>>,
@@ -1483,39 +1580,34 @@ impl Loadable for ArtifactPath {
         }
     }
 }
-impl ArtifactPath {
-    /// A unique identifier for this ArtifactPath.
+impl ArtifactMatrix {
+    /// A unique identifier for this ArtifactMatrix.
     pub async fn id(&self) -> Result<Id, DaggerError> {
         let query = self.selection.select("id");
         query.execute(self.graphql_client.clone()).await
     }
-    /// The installed module name.
-    pub async fn module_name(&self) -> Result<String, DaggerError> {
-        let query = self.selection.select("moduleName");
+    /// The exact number of selected artifacts in this matrix. Resolves collection keys.
+    pub async fn count(&self) -> Result<isize, DaggerError> {
+        let query = self.selection.select("count");
         query.execute(self.graphql_client.clone()).await
     }
-    /// The DAG address of this path, without dimension keys.
-    pub async fn uri(&self) -> Result<String, DaggerError> {
-        let query = self.selection.select("uri");
+    /// The full matrix name.
+    pub async fn name(&self) -> Result<String, DaggerError> {
+        let query = self.selection.select("name");
         query.execute(self.graphql_client.clone()).await
     }
-    /// The description of the field at this path.
+    /// The shared description of the selected schema fields, or an empty string if their descriptions differ.
     pub async fn description(&self) -> Result<String, DaggerError> {
         let query = self.selection.select("description");
         query.execute(self.graphql_client.clone()).await
     }
-    /// A module load failure for this path, or an empty string.
-    pub async fn load_error(&self) -> Result<String, DaggerError> {
-        let query = self.selection.select("loadError");
-        query.execute(self.graphql_client.clone()).await
-    }
-    /// The dimension identifiers required by this path.
+    /// The sorted dimension identifiers for this matrix, including dimensions of empty collections.
     pub async fn dimensions(&self) -> Result<Vec<String>, DaggerError> {
         let query = self.selection.select("dimensions");
         query.execute(self.graphql_client.clone()).await
     }
 }
-impl Node for ArtifactPath {
+impl Node for ArtifactMatrix {
     fn id(&self) -> impl core::future::Future<Output = Result<Id, DaggerError>> + Send {
         let query = self.selection.select("id");
         let graphql_client = self.graphql_client.clone();
@@ -1527,18 +1619,6 @@ pub struct Artifacts {
     pub proc: Option<Arc<DaggerSessionProc>>,
     pub selection: Selection,
     pub graphql_client: DynGraphQLClient,
-}
-#[derive(Builder, Debug, PartialEq)]
-pub struct ArtifactsPathDefinitionsOpts<'a> {
-    /// Prefix each address with the workspace's Git address and commit.
-    #[builder(setter(into, strip_option), default)]
-    pub absolute: Option<bool>,
-    /// Project paths to the items of this collection dimension. Preserve parent dimensions and remove descendant dimensions.
-    #[builder(setter(into, strip_option), default)]
-    pub dimension: Option<&'a str>,
-    /// Include the artifact type in each address scheme.
-    #[builder(setter(into, strip_option), default)]
-    pub type_assertion: Option<bool>,
 }
 #[derive(Builder, Debug, PartialEq)]
 pub struct ArtifactsFilterDirectivesOpts {
@@ -1572,7 +1652,7 @@ pub struct ArtifactsFilterDimensionsOpts {
 }
 #[derive(Builder, Debug, PartialEq)]
 pub struct ArtifactsDimensionsOpts {
-    /// List all workspace schema dimensions without runtime discovery.
+    /// Include dimensions of selected matrices with no rows.
     #[builder(setter(into, strip_option), default)]
     pub all: Option<bool>,
 }
@@ -1686,60 +1766,6 @@ impl Artifacts {
                     .select("node")
                     .arg("id", &id.0)
                     .inline_fragment("Service"),
-                graphql_client: self.graphql_client.clone(),
-            })
-            .collect())
-    }
-    /// List selected schema paths, including empty collections. Does not read runtime values. Applies type keys and collection presence; collection key values require items.
-    ///
-    /// # Arguments
-    ///
-    /// * `opt` - optional argument, see inner type for documentation, use <func>_opts to use
-    pub async fn path_definitions(&self) -> Result<Vec<ArtifactPath>, DaggerError> {
-        let query = self.selection.select("pathDefinitions");
-        let query = query.select("id");
-        let ids: Vec<Id> = query.execute(self.graphql_client.clone()).await?;
-        Ok(ids
-            .into_iter()
-            .map(|id| ArtifactPath {
-                proc: self.proc.clone(),
-                selection: crate::querybuilder::query()
-                    .select("node")
-                    .arg("id", &id.0)
-                    .inline_fragment("ArtifactPath"),
-                graphql_client: self.graphql_client.clone(),
-            })
-            .collect())
-    }
-    /// List selected schema paths, including empty collections. Does not read runtime values. Applies type keys and collection presence; collection key values require items.
-    ///
-    /// # Arguments
-    ///
-    /// * `opt` - optional argument, see inner type for documentation, use <func>_opts to use
-    pub async fn path_definitions_opts<'a>(
-        &self,
-        opts: ArtifactsPathDefinitionsOpts<'a>,
-    ) -> Result<Vec<ArtifactPath>, DaggerError> {
-        let mut query = self.selection.select("pathDefinitions");
-        if let Some(absolute) = opts.absolute {
-            query = query.arg("absolute", absolute);
-        }
-        if let Some(type_assertion) = opts.type_assertion {
-            query = query.arg("typeAssertion", type_assertion);
-        }
-        if let Some(dimension) = opts.dimension {
-            query = query.arg("dimension", dimension);
-        }
-        let query = query.select("id");
-        let ids: Vec<Id> = query.execute(self.graphql_client.clone()).await?;
-        Ok(ids
-            .into_iter()
-            .map(|id| ArtifactPath {
-                proc: self.proc.clone(),
-                selection: crate::querybuilder::query()
-                    .select("node")
-                    .arg("id", &id.0)
-                    .inline_fragment("ArtifactPath"),
                 graphql_client: self.graphql_client.clone(),
             })
             .collect())
@@ -2069,13 +2095,11 @@ impl Artifacts {
             graphql_client: self.graphql_client.clone(),
         }
     }
-    /// Apply a DAG address as one filter: the chain of path, type, and dimension-key filters it encodes.
-    /// The scheme is optional. The path may be a pattern; an empty path selects all artifacts.
-    /// A module that failed to load keeps its load failure when the module could hold what the address selects, as with every filter (see Artifacts).
+    /// Select artifacts by matrix, field path, type, and dimension keys.
     ///
     /// # Arguments
     ///
-    /// * `uri` - A DAG address: [dag[+<type>]://][<path>][?<dimension>=<key>&...]
+    /// * `uri` - A matrix link or a path selector.
     pub fn filter_uri(&self, uri: impl Into<String>) -> Artifacts {
         let mut query = self.selection.select("filterUri");
         query = query.arg("uri", uri.into());
@@ -2085,7 +2109,7 @@ impl Artifacts {
             graphql_client: self.graphql_client.clone(),
         }
     }
-    /// List dimensions whose cells differ across selected rows. Missing cells differ from present keys.
+    /// List the dimensions of the selected matrix rows.
     ///
     /// # Arguments
     ///
@@ -2094,7 +2118,7 @@ impl Artifacts {
         let query = self.selection.select("dimensions");
         query.execute(self.graphql_client.clone()).await
     }
-    /// List dimensions whose cells differ across selected rows. Missing cells differ from present keys.
+    /// List the dimensions of the selected matrix rows.
     ///
     /// # Arguments
     ///
@@ -2118,23 +2142,19 @@ impl Artifacts {
         query = query.arg("dimension", dimension.into());
         query.execute(self.graphql_client.clone()).await
     }
-    /// List collection items represented in this selection. Retain the source selection's visible dimensions without evaluating item values.
-    pub async fn dimension_items(
-        &self,
-        dimension: impl Into<String>,
-    ) -> Result<Vec<Artifact>, DaggerError> {
-        let mut query = self.selection.select("dimensionItems");
-        query = query.arg("dimension", dimension.into());
+    /// List matrices from the selected schema, including empty collections, without resolving collection keys. Module load failures have no matrix.
+    pub async fn matrices(&self) -> Result<Vec<ArtifactMatrix>, DaggerError> {
+        let query = self.selection.select("matrices");
         let query = query.select("id");
         let ids: Vec<Id> = query.execute(self.graphql_client.clone()).await?;
         Ok(ids
             .into_iter()
-            .map(|id| Artifact {
+            .map(|id| ArtifactMatrix {
                 proc: self.proc.clone(),
                 selection: crate::querybuilder::query()
                     .select("node")
                     .arg("id", &id.0)
-                    .inline_fragment("Artifact"),
+                    .inline_fragment("ArtifactMatrix"),
                 graphql_client: self.graphql_client.clone(),
             })
             .collect())
@@ -2943,6 +2963,9 @@ pub struct ContainerFromOpts<'a> {
     /// Defaults to "HTTPS". Use "HTTP" only for plain HTTP registries.
     #[builder(setter(into, strip_option), default)]
     pub protocol: Option<RegistryProtocol>,
+    /// Use this provider exclusively for registry authentication during this operation.
+    #[builder(setter(into, strip_option), default)]
+    pub registry_auth_provider: Option<Id>,
     /// Service to use as the registry endpoint for the image address.
     /// The service will be started only for this pull.
     #[builder(setter(into, strip_option), default)]
@@ -3323,6 +3346,9 @@ pub struct ContainerPublishOpts {
     /// Defaults to "HTTPS". Use "HTTP" only for plain HTTP registries.
     #[builder(setter(into, strip_option), default)]
     pub protocol: Option<RegistryProtocol>,
+    /// Use this provider exclusively for registry authentication during this operation.
+    #[builder(setter(into, strip_option), default)]
+    pub registry_auth_provider: Option<Id>,
     /// Service to use as the registry endpoint for the image address.
     /// The service will be started only for this push.
     #[builder(setter(into, strip_option), default)]
@@ -3426,6 +3452,9 @@ pub struct ContainerWithExposedPortOpts<'a> {
     /// Skip the health check when run as a service.
     #[builder(setter(into, strip_option), default)]
     pub experimental_skip_healthcheck: Option<bool>,
+    /// The endpoint name when the container runs as a service. Defaults to the protocol and port number, for example "tcp-80".
+    #[builder(setter(into, strip_option), default)]
+    pub name: Option<&'a str>,
     /// Network protocol. Example: "tcp"
     #[builder(setter(into, strip_option), default)]
     pub protocol: Option<NetworkProtocol>,
@@ -3526,7 +3555,37 @@ pub struct ContainerAsServiceOpts<'a> {
     pub use_entrypoint: Option<bool>,
 }
 #[derive(Builder, Debug, PartialEq)]
+pub struct ContainerAsStdioServerOpts<'a> {
+    /// Command to run instead of the container's default command (e.g., ["node", "mcp-server.js"]).
+    /// If empty, the container's default command is used.
+    #[builder(setter(into, strip_option), default)]
+    pub args: Option<Vec<&'a str>>,
+    /// Connect Dagger clients started by the command to the current engine as new sessions, instead of as clients of the current session. Each connection gets its own session, released when that client closes.
+    /// The command reaches the engine through DAGGER_ENGINE, so SDKs run a Dagger CLI: set _EXPERIMENTAL_DAGGER_CLI_BIN to one in the container, or let the SDK download one.
+    /// Cannot be combined with "disableDaggerInDagger".
+    #[builder(setter(into, strip_option), default)]
+    pub dagger_in_dagger_new_session: Option<bool>,
+    /// Disable Dagger API access for the executed command. By default, commands can connect to the current Dagger engine.
+    #[builder(setter(into, strip_option), default)]
+    pub disable_dagger_in_dagger: Option<bool>,
+    /// Replace "${VAR}" or "$VAR" in the args according to the current environment variables defined in the container (e.g. "/$VAR/foo").
+    #[builder(setter(into, strip_option), default)]
+    pub expand: Option<bool>,
+    /// Execute the command with all root capabilities. This is similar to running a command with "sudo" or executing "docker run" with the "--privileged" flag. Containerization does not provide any security guarantees when using this option. It should only be used when absolutely necessary and only with trusted commands.
+    #[builder(setter(into, strip_option), default)]
+    pub insecure_root_capabilities: Option<bool>,
+    /// If set, skip the automatic init process injected into containers by default.
+    #[builder(setter(into, strip_option), default)]
+    pub no_init: Option<bool>,
+    /// If the container has an entrypoint, prepend it to the args.
+    #[builder(setter(into, strip_option), default)]
+    pub use_entrypoint: Option<bool>,
+}
+#[derive(Builder, Debug, PartialEq)]
 pub struct ContainerUpOpts<'a> {
+    /// Listen on all host interfaces (0.0.0.0). Other machines can then connect to the forwarded ports.
+    #[builder(setter(into, strip_option), default)]
+    pub all_interfaces: Option<bool>,
     /// Command to run instead of the container's default command (e.g., ["go", "run", "main.go"]).
     /// If empty, the container's default command is used.
     #[builder(setter(into, strip_option), default)]
@@ -3561,6 +3620,12 @@ pub struct ContainerUpOpts<'a> {
     /// If the container has an entrypoint, prepend it to the args.
     #[builder(setter(into, strip_option), default)]
     pub use_entrypoint: Option<bool>,
+}
+#[derive(Builder, Debug, PartialEq)]
+pub struct ContainerWithServiceEndpointVariableOpts<'a> {
+    /// The URL scheme. Default: the appProtocol of the endpoint. With no scheme, the value is "host:port".
+    #[builder(setter(into, strip_option), default)]
+    pub scheme: Option<&'a str>,
 }
 impl IntoID<Id> for Container {
     fn into_id(
@@ -3652,6 +3717,9 @@ impl Container {
         }
         if let Some(no_lock) = opts.no_lock {
             query = query.arg("noLock", no_lock);
+        }
+        if let Some(registry_auth_provider) = opts.registry_auth_provider {
+            query = query.arg("registryAuthProvider", registry_auth_provider);
         }
         Container {
             proc: self.proc.clone(),
@@ -5518,6 +5586,9 @@ impl Container {
         if let Some(source_date_epoch) = opts.source_date_epoch {
             query = query.arg("sourceDateEpoch", source_date_epoch);
         }
+        if let Some(registry_auth_provider) = opts.registry_auth_provider {
+            query = query.arg("registryAuthProvider", registry_auth_provider);
+        }
         query.execute(self.graphql_client.clone()).await
     }
     /// The platform this container executes and publishes as.
@@ -5860,6 +5931,9 @@ impl Container {
         if let Some(experimental_skip_healthcheck) = opts.experimental_skip_healthcheck {
             query = query.arg("experimentalSkipHealthcheck", experimental_skip_healthcheck);
         }
+        if let Some(name) = opts.name {
+            query = query.arg("name", name);
+        }
         Container {
             proc: self.proc.clone(),
             selection: query,
@@ -5897,6 +5971,36 @@ impl Container {
         if let Some(protocol) = opts.protocol {
             query = query.arg("protocol", protocol);
         }
+        Container {
+            proc: self.proc.clone(),
+            selection: query,
+            graphql_client: self.graphql_client.clone(),
+        }
+    }
+    /// Expose a unix socket when the container runs as a service. An OCI label keeps it, so that a published image keeps it.
+    /// The service gets an endpoint for it, named for its file name without extension: "/run/docker.sock" is "docker".
+    /// The service is ready only when the socket accepts connections.
+    ///
+    /// # Arguments
+    ///
+    /// * `path` - Absolute path of the socket in the container. Example: "/run/docker.sock"
+    pub fn with_exposed_unix_socket(&self, path: impl Into<String>) -> Container {
+        let mut query = self.selection.select("withExposedUnixSocket");
+        query = query.arg("path", path.into());
+        Container {
+            proc: self.proc.clone(),
+            selection: query,
+            graphql_client: self.graphql_client.clone(),
+        }
+    }
+    /// Unexpose a previously exposed unix socket.
+    ///
+    /// # Arguments
+    ///
+    /// * `path` - Absolute path of the socket to unexpose.
+    pub fn without_exposed_unix_socket(&self, path: impl Into<String>) -> Container {
+        let mut query = self.selection.select("withoutExposedUnixSocket");
+        query = query.arg("path", path.into());
         Container {
             proc: self.proc.clone(),
             selection: query,
@@ -6278,6 +6382,60 @@ impl Container {
             graphql_client: self.graphql_client.clone(),
         }
     }
+    /// Turn the container into a stdio server: an endpoint that starts a new process for each connection.
+    /// The connection is the stdin and the stdout of the process. Its stderr goes to the logs.
+    /// When the process exits with an error, the connection is aborted with that error.
+    ///
+    /// # Arguments
+    ///
+    /// * `opt` - optional argument, see inner type for documentation, use <func>_opts to use
+    pub fn as_stdio_server(&self) -> ServiceEndpoint {
+        let query = self.selection.select("asStdioServer");
+        ServiceEndpoint {
+            proc: self.proc.clone(),
+            selection: query,
+            graphql_client: self.graphql_client.clone(),
+        }
+    }
+    /// Turn the container into a stdio server: an endpoint that starts a new process for each connection.
+    /// The connection is the stdin and the stdout of the process. Its stderr goes to the logs.
+    /// When the process exits with an error, the connection is aborted with that error.
+    ///
+    /// # Arguments
+    ///
+    /// * `opt` - optional argument, see inner type for documentation, use <func>_opts to use
+    pub fn as_stdio_server_opts<'a>(
+        &self,
+        opts: ContainerAsStdioServerOpts<'a>,
+    ) -> ServiceEndpoint {
+        let mut query = self.selection.select("asStdioServer");
+        if let Some(args) = opts.args {
+            query = query.arg("args", args);
+        }
+        if let Some(use_entrypoint) = opts.use_entrypoint {
+            query = query.arg("useEntrypoint", use_entrypoint);
+        }
+        if let Some(disable_dagger_in_dagger) = opts.disable_dagger_in_dagger {
+            query = query.arg("disableDaggerInDagger", disable_dagger_in_dagger);
+        }
+        if let Some(dagger_in_dagger_new_session) = opts.dagger_in_dagger_new_session {
+            query = query.arg("daggerInDaggerNewSession", dagger_in_dagger_new_session);
+        }
+        if let Some(insecure_root_capabilities) = opts.insecure_root_capabilities {
+            query = query.arg("insecureRootCapabilities", insecure_root_capabilities);
+        }
+        if let Some(expand) = opts.expand {
+            query = query.arg("expand", expand);
+        }
+        if let Some(no_init) = opts.no_init {
+            query = query.arg("noInit", no_init);
+        }
+        ServiceEndpoint {
+            proc: self.proc.clone(),
+            selection: query,
+            graphql_client: self.graphql_client.clone(),
+        }
+    }
     /// Starts a Service and creates a tunnel that forwards traffic from the caller's network to that service.
     /// Be sure to set any exposed ports before calling this api.
     ///
@@ -6329,7 +6487,62 @@ impl Container {
         if let Some(no_init) = opts.no_init {
             query = query.arg("noInit", no_init);
         }
+        if let Some(all_interfaces) = opts.all_interfaces {
+            query = query.arg("allInterfaces", all_interfaces);
+        }
         query.execute(self.graphql_client.clone()).await
+    }
+    /// Set an environment variable to the URL of an endpoint of a bound service, for example "http://http.api:8080".
+    ///
+    /// # Arguments
+    ///
+    /// * `name` - The name of the environment variable.
+    /// * `alias` - The alias of the service binding.
+    /// * `endpoint` - The name of the endpoint.
+    /// * `opt` - optional argument, see inner type for documentation, use <func>_opts to use
+    pub fn with_service_endpoint_variable(
+        &self,
+        name: impl Into<String>,
+        alias: impl Into<String>,
+        endpoint: impl Into<String>,
+    ) -> Container {
+        let mut query = self.selection.select("withServiceEndpointVariable");
+        query = query.arg("name", name.into());
+        query = query.arg("alias", alias.into());
+        query = query.arg("endpoint", endpoint.into());
+        Container {
+            proc: self.proc.clone(),
+            selection: query,
+            graphql_client: self.graphql_client.clone(),
+        }
+    }
+    /// Set an environment variable to the URL of an endpoint of a bound service, for example "http://http.api:8080".
+    ///
+    /// # Arguments
+    ///
+    /// * `name` - The name of the environment variable.
+    /// * `alias` - The alias of the service binding.
+    /// * `endpoint` - The name of the endpoint.
+    /// * `opt` - optional argument, see inner type for documentation, use <func>_opts to use
+    pub fn with_service_endpoint_variable_opts<'a>(
+        &self,
+        name: impl Into<String>,
+        alias: impl Into<String>,
+        endpoint: impl Into<String>,
+        opts: ContainerWithServiceEndpointVariableOpts<'a>,
+    ) -> Container {
+        let mut query = self.selection.select("withServiceEndpointVariable");
+        query = query.arg("name", name.into());
+        query = query.arg("alias", alias.into());
+        query = query.arg("endpoint", endpoint.into());
+        if let Some(scheme) = opts.scheme {
+            query = query.arg("scheme", scheme);
+        }
+        Container {
+            proc: self.proc.clone(),
+            selection: query,
+            graphql_client: self.graphql_client.clone(),
+        }
     }
 }
 impl Exportable for Container {
@@ -6377,6 +6590,49 @@ impl Syncer for Container {
                 graphql_client,
             })
         }
+    }
+}
+#[derive(Clone)]
+pub struct ContainerRegistryAuthProvider {
+    pub proc: Option<Arc<DaggerSessionProc>>,
+    pub selection: Selection,
+    pub graphql_client: DynGraphQLClient,
+}
+impl IntoID<Id> for ContainerRegistryAuthProvider {
+    fn into_id(
+        self,
+    ) -> std::pin::Pin<Box<dyn core::future::Future<Output = Result<Id, DaggerError>> + Send>> {
+        Box::pin(async move { self.id().await })
+    }
+}
+impl Loadable for ContainerRegistryAuthProvider {
+    fn graphql_type() -> &'static str {
+        "ContainerRegistryAuthProvider"
+    }
+    fn from_query(
+        proc: Option<Arc<DaggerSessionProc>>,
+        selection: Selection,
+        graphql_client: DynGraphQLClient,
+    ) -> Self {
+        Self {
+            proc,
+            selection,
+            graphql_client,
+        }
+    }
+}
+impl ContainerRegistryAuthProvider {
+    /// A unique identifier for this ContainerRegistryAuthProvider.
+    pub async fn id(&self) -> Result<Id, DaggerError> {
+        let query = self.selection.select("id");
+        query.execute(self.graphql_client.clone()).await
+    }
+}
+impl Node for ContainerRegistryAuthProvider {
+    fn id(&self) -> impl core::future::Future<Output = Result<Id, DaggerError>> + Send {
+        let query = self.selection.select("id");
+        let graphql_client = self.graphql_client.clone();
+        async move { query.execute(graphql_client).await }
     }
 }
 #[derive(Clone)]
@@ -6669,7 +6925,8 @@ pub struct DirectorySearchOpts<'a> {
     /// Enable case-insensitive matching.
     #[builder(setter(into, strip_option), default)]
     pub insensitive: Option<bool>,
-    /// Limit the number of results to return
+    /// Limit the number of results to return.
+    /// Without a limit, a search matching more than 2000 results fails; a limit replaces that cap, truncating the results instead. Either way, a search whose results (paths, matched lines and submatches) exceed about 8 MiB fails.
     #[builder(setter(into, strip_option), default)]
     pub limit: Option<isize>,
     /// Interpret the pattern as a literal string instead of a regular expression.
@@ -6941,6 +7198,8 @@ impl Directory {
     /// # Arguments
     ///
     /// * `pattern` - The text to match.
+    ///
+    /// A pattern matching too much fails the search: more than 2000 results without a limit, or results over about 8 MiB with or without one (see limit).
     /// * `opt` - optional argument, see inner type for documentation, use <func>_opts to use
     pub async fn search(
         &self,
@@ -6968,6 +7227,8 @@ impl Directory {
     /// # Arguments
     ///
     /// * `pattern` - The text to match.
+    ///
+    /// A pattern matching too much fails the search: more than 2000 results without a limit, or results over about 8 MiB with or without one (see limit).
     /// * `opt` - optional argument, see inner type for documentation, use <func>_opts to use
     pub async fn search_opts<'a>(
         &self,
@@ -9137,7 +9398,8 @@ pub struct FileSearchOpts<'a> {
     /// Enable case-insensitive matching.
     #[builder(setter(into, strip_option), default)]
     pub insensitive: Option<bool>,
-    /// Limit the number of results to return
+    /// Limit the number of results to return.
+    /// Without a limit, a search matching more than 2000 results fails; a limit replaces that cap, truncating the results instead. Either way, a search whose results (paths, matched lines and submatches) exceed about 8 MiB fails.
     #[builder(setter(into, strip_option), default)]
     pub limit: Option<isize>,
     /// Interpret the pattern as a literal string instead of a regular expression.
@@ -9349,6 +9611,8 @@ impl File {
     /// # Arguments
     ///
     /// * `pattern` - The text to match.
+    ///
+    /// A pattern matching too much fails the search: more than 2000 results without a limit, or results over about 8 MiB with or without one (see limit).
     /// * `opt` - optional argument, see inner type for documentation, use <func>_opts to use
     pub async fn search(
         &self,
@@ -9376,6 +9640,8 @@ impl File {
     /// # Arguments
     ///
     /// * `pattern` - The text to match.
+    ///
+    /// A pattern matching too much fails the search: more than 2000 results without a limit, or results over about 8 MiB with or without one (see limit).
     /// * `opt` - optional argument, see inner type for documentation, use <func>_opts to use
     pub async fn search_opts<'a>(
         &self,
@@ -10879,6 +11145,49 @@ impl Node for GitCommit {
     }
 }
 #[derive(Clone)]
+pub struct GitHttpAuthProvider {
+    pub proc: Option<Arc<DaggerSessionProc>>,
+    pub selection: Selection,
+    pub graphql_client: DynGraphQLClient,
+}
+impl IntoID<Id> for GitHttpAuthProvider {
+    fn into_id(
+        self,
+    ) -> std::pin::Pin<Box<dyn core::future::Future<Output = Result<Id, DaggerError>> + Send>> {
+        Box::pin(async move { self.id().await })
+    }
+}
+impl Loadable for GitHttpAuthProvider {
+    fn graphql_type() -> &'static str {
+        "GitHTTPAuthProvider"
+    }
+    fn from_query(
+        proc: Option<Arc<DaggerSessionProc>>,
+        selection: Selection,
+        graphql_client: DynGraphQLClient,
+    ) -> Self {
+        Self {
+            proc,
+            selection,
+            graphql_client,
+        }
+    }
+}
+impl GitHttpAuthProvider {
+    /// A unique identifier for this GitHTTPAuthProvider.
+    pub async fn id(&self) -> Result<Id, DaggerError> {
+        let query = self.selection.select("id");
+        query.execute(self.graphql_client.clone()).await
+    }
+}
+impl Node for GitHttpAuthProvider {
+    fn id(&self) -> impl core::future::Future<Output = Result<Id, DaggerError>> + Send {
+        let query = self.selection.select("id");
+        let graphql_client = self.graphql_client.clone();
+        async move { query.execute(graphql_client).await }
+    }
+}
+#[derive(Clone)]
 pub struct GitPushResult {
     pub proc: Option<Arc<DaggerSessionProc>>,
     pub selection: Selection,
@@ -12191,16 +12500,9 @@ pub struct HostFindUpOpts {
 }
 #[derive(Builder, Debug, PartialEq)]
 pub struct HostTunnelOpts {
-    /// Map each service port to the same port on the host, as if the service were running natively.
-    /// Note: enabling may result in port conflicts.
+    /// Listen on all host interfaces (0.0.0.0). Other machines can then connect to the TCP endpoints.
     #[builder(setter(into, strip_option), default)]
-    pub native: Option<bool>,
-    /// Configure explicit port forwarding rules for the tunnel.
-    /// If a port's frontend is unspecified or 0, a random port will be chosen by the host.
-    /// If no ports are given, all of the service's ports are forwarded. If native is true, each port maps to the same port on the host. If native is false, each port maps to a random port chosen by the host.
-    /// If ports are given and native is true, the ports are additive.
-    #[builder(setter(into, strip_option), default)]
-    pub ports: Option<Vec<PortForward>>,
+    pub all_interfaces: Option<bool>,
 }
 #[derive(Builder, Debug, PartialEq)]
 pub struct HostServiceOpts<'a> {
@@ -12359,13 +12661,15 @@ impl Host {
             graphql_client: self.graphql_client.clone(),
         }
     }
-    /// Creates a tunnel that forwards traffic from the host to a service.
+    /// Make the TCP endpoints of a service available on the host, at their TCP ports.
+    /// The tunnel listens on 127.0.0.1 by default. Port 0 selects a free host port.
+    /// It fails for an endpoint at the forward level IP. It skips UDP endpoints.
     ///
     /// # Arguments
     ///
-    /// * `service` - Service to send traffic from the tunnel.
+    /// * `service` - The service.
     /// * `opt` - optional argument, see inner type for documentation, use <func>_opts to use
-    pub fn tunnel(&self, service: impl IntoID<Id>) -> Service {
+    pub fn tunnel(&self, service: impl IntoID<Id>) -> HostTunnel {
         let mut query = self.selection.select("tunnel");
         query = query.arg_lazy(
             "service",
@@ -12374,19 +12678,21 @@ impl Host {
                 Box::pin(async move { service.into_id().await.unwrap().quote() })
             }),
         );
-        Service {
+        HostTunnel {
             proc: self.proc.clone(),
             selection: query,
             graphql_client: self.graphql_client.clone(),
         }
     }
-    /// Creates a tunnel that forwards traffic from the host to a service.
+    /// Make the TCP endpoints of a service available on the host, at their TCP ports.
+    /// The tunnel listens on 127.0.0.1 by default. Port 0 selects a free host port.
+    /// It fails for an endpoint at the forward level IP. It skips UDP endpoints.
     ///
     /// # Arguments
     ///
-    /// * `service` - Service to send traffic from the tunnel.
+    /// * `service` - The service.
     /// * `opt` - optional argument, see inner type for documentation, use <func>_opts to use
-    pub fn tunnel_opts(&self, service: impl IntoID<Id>, opts: HostTunnelOpts) -> Service {
+    pub fn tunnel_opts(&self, service: impl IntoID<Id>, opts: HostTunnelOpts) -> HostTunnel {
         let mut query = self.selection.select("tunnel");
         query = query.arg_lazy(
             "service",
@@ -12395,13 +12701,10 @@ impl Host {
                 Box::pin(async move { service.into_id().await.unwrap().quote() })
             }),
         );
-        if let Some(native) = opts.native {
-            query = query.arg("native", native);
+        if let Some(all_interfaces) = opts.all_interfaces {
+            query = query.arg("allInterfaces", all_interfaces);
         }
-        if let Some(ports) = opts.ports {
-            query = query.arg("ports", ports);
-        }
-        Service {
+        HostTunnel {
             proc: self.proc.clone(),
             selection: query,
             graphql_client: self.graphql_client.clone(),
@@ -12464,6 +12767,78 @@ impl Host {
     }
 }
 impl Node for Host {
+    fn id(&self) -> impl core::future::Future<Output = Result<Id, DaggerError>> + Send {
+        let query = self.selection.select("id");
+        let graphql_client = self.graphql_client.clone();
+        async move { query.execute(graphql_client).await }
+    }
+}
+#[derive(Clone)]
+pub struct HostTunnel {
+    pub proc: Option<Arc<DaggerSessionProc>>,
+    pub selection: Selection,
+    pub graphql_client: DynGraphQLClient,
+}
+impl IntoID<Id> for HostTunnel {
+    fn into_id(
+        self,
+    ) -> std::pin::Pin<Box<dyn core::future::Future<Output = Result<Id, DaggerError>> + Send>> {
+        Box::pin(async move { self.id().await })
+    }
+}
+impl Loadable for HostTunnel {
+    fn graphql_type() -> &'static str {
+        "HostTunnel"
+    }
+    fn from_query(
+        proc: Option<Arc<DaggerSessionProc>>,
+        selection: Selection,
+        graphql_client: DynGraphQLClient,
+    ) -> Self {
+        Self {
+            proc,
+            selection,
+            graphql_client,
+        }
+    }
+}
+impl HostTunnel {
+    /// A unique identifier for this HostTunnel.
+    pub async fn id(&self) -> Result<Id, DaggerError> {
+        let query = self.selection.select("id");
+        query.execute(self.graphql_client.clone()).await
+    }
+    /// The local address of an endpoint, for example "127.0.0.1:54112", even when the tunnel listens on all interfaces. This starts the tunnel if needed.
+    ///
+    /// # Arguments
+    ///
+    /// * `endpoint` - The name of the endpoint.
+    pub async fn address(&self, endpoint: impl Into<String>) -> Result<String, DaggerError> {
+        let mut query = self.selection.select("address");
+        query = query.arg("endpoint", endpoint.into());
+        query.execute(self.graphql_client.clone()).await
+    }
+    /// Start the tunnel.
+    pub async fn start(&self) -> Result<HostTunnel, DaggerError> {
+        let query = self.selection.select("start");
+        let id: Id = query.execute(self.graphql_client.clone()).await?;
+        Ok(HostTunnel {
+            proc: self.proc.clone(),
+            selection: query
+                .root()
+                .select("node")
+                .arg("id", &id.0)
+                .inline_fragment("HostTunnel"),
+            graphql_client: self.graphql_client.clone(),
+        })
+    }
+    /// Stop the tunnel.
+    pub async fn stop(&self) -> Result<Void, DaggerError> {
+        let query = self.selection.select("stop");
+        query.execute(self.graphql_client.clone()).await
+    }
+}
+impl Node for HostTunnel {
     fn id(&self) -> impl core::future::Future<Output = Result<Id, DaggerError>> + Send {
         let query = self.selection.select("id");
         let graphql_client = self.graphql_client.clone();
@@ -13020,7 +13395,7 @@ pub struct Llm {
 }
 #[derive(Builder, Debug, PartialEq)]
 pub struct LlmArtifactsOpts<'a> {
-    /// Only include artifacts matching these path patterns, as with Workspace.artifacts. A path selects that path and its children.
+    /// Include whole matrix addresses or path patterns, as with Workspace.artifacts.
     #[builder(setter(into, strip_option), default)]
     pub include: Option<Vec<&'a str>>,
 }
@@ -13226,7 +13601,7 @@ impl Llm {
             graphql_client: self.graphql_client.clone(),
         }
     }
-    /// Clear the user-added system prompts, keeping only the default system prompt.
+    /// Clear all system prompts.
     pub fn without_system_prompts(&self) -> Llm {
         let query = self.selection.select("withoutSystemPrompts");
         Llm {
@@ -13661,15 +14036,6 @@ impl Llm {
         if let Some(version) = opts.version {
             query = query.arg("version", version);
         }
-        Llm {
-            proc: self.proc.clone(),
-            selection: query,
-            graphql_client: self.graphql_client.clone(),
-        }
-    }
-    /// Disable the default system prompt
-    pub fn without_default_system_prompt(&self) -> Llm {
-        let query = self.selection.select("withoutDefaultSystemPrompt");
         Llm {
             proc: self.proc.clone(),
             selection: query,
@@ -16252,6 +16618,306 @@ impl Node for Port {
     }
 }
 #[derive(Clone)]
+pub struct Prompt {
+    pub proc: Option<Arc<DaggerSessionProc>>,
+    pub selection: Selection,
+    pub graphql_client: DynGraphQLClient,
+}
+#[derive(Builder, Debug, PartialEq)]
+pub struct PromptBooleanOpts {
+    /// The answer selected to begin with, and the answer when nobody can be asked (the client is not interactive).
+    #[builder(setter(into, strip_option), default)]
+    pub default: Option<bool>,
+}
+#[derive(Builder, Debug, PartialEq)]
+pub struct PromptStringOpts<'a> {
+    /// The text the answer starts with, and the answer when nobody can be asked (the client is not interactive).
+    #[builder(setter(into, strip_option), default)]
+    pub default: Option<&'a str>,
+    /// Accept several lines.
+    #[builder(setter(into, strip_option), default)]
+    pub multiline: Option<bool>,
+}
+#[derive(Builder, Debug, PartialEq)]
+pub struct PromptSecretOpts {
+    /// Accept several lines.
+    #[builder(setter(into, strip_option), default)]
+    pub multiline: Option<bool>,
+}
+#[derive(Builder, Debug, PartialEq)]
+pub struct PromptWithChoiceOpts<'a> {
+    /// What choosing it means, shown beneath the label.
+    #[builder(setter(into, strip_option), default)]
+    pub description: Option<&'a str>,
+    /// Recommend this choice, which is marked so and selected to begin with. At most one choice is recommended.
+    /// It is the answer when nobody can be asked (the client is not interactive).
+    #[builder(setter(into, strip_option), default)]
+    pub recommended: Option<bool>,
+}
+#[derive(Builder, Debug, PartialEq)]
+pub struct PromptChoiceOpts {
+    /// Let the user attach notes to their answer.
+    #[builder(setter(into, strip_option), default)]
+    pub allow_notes: Option<bool>,
+    /// Let the user answer in their own words instead of making a choice.
+    #[builder(setter(into, strip_option), default)]
+    pub allow_other: Option<bool>,
+}
+impl IntoID<Id> for Prompt {
+    fn into_id(
+        self,
+    ) -> std::pin::Pin<Box<dyn core::future::Future<Output = Result<Id, DaggerError>> + Send>> {
+        Box::pin(async move { self.id().await })
+    }
+}
+impl Loadable for Prompt {
+    fn graphql_type() -> &'static str {
+        "Prompt"
+    }
+    fn from_query(
+        proc: Option<Arc<DaggerSessionProc>>,
+        selection: Selection,
+        graphql_client: DynGraphQLClient,
+    ) -> Self {
+        Self {
+            proc,
+            selection,
+            graphql_client,
+        }
+    }
+}
+impl Prompt {
+    /// A unique identifier for this Prompt.
+    pub async fn id(&self) -> Result<Id, DaggerError> {
+        let query = self.selection.select("id");
+        query.execute(self.graphql_client.clone()).await
+    }
+    /// Ask for a yes or no answer.
+    ///
+    /// # Arguments
+    ///
+    /// * `opt` - optional argument, see inner type for documentation, use <func>_opts to use
+    pub async fn boolean(&self) -> Result<bool, DaggerError> {
+        let query = self.selection.select("boolean");
+        query.execute(self.graphql_client.clone()).await
+    }
+    /// Ask for a yes or no answer.
+    ///
+    /// # Arguments
+    ///
+    /// * `opt` - optional argument, see inner type for documentation, use <func>_opts to use
+    pub async fn boolean_opts(&self, opts: PromptBooleanOpts) -> Result<bool, DaggerError> {
+        let mut query = self.selection.select("boolean");
+        if let Some(default) = opts.default {
+            query = query.arg("default", default);
+        }
+        query.execute(self.graphql_client.clone()).await
+    }
+    /// Ask for a text answer.
+    ///
+    /// # Arguments
+    ///
+    /// * `opt` - optional argument, see inner type for documentation, use <func>_opts to use
+    pub async fn string(&self) -> Result<String, DaggerError> {
+        let query = self.selection.select("string");
+        query.execute(self.graphql_client.clone()).await
+    }
+    /// Ask for a text answer.
+    ///
+    /// # Arguments
+    ///
+    /// * `opt` - optional argument, see inner type for documentation, use <func>_opts to use
+    pub async fn string_opts<'a>(&self, opts: PromptStringOpts<'a>) -> Result<String, DaggerError> {
+        let mut query = self.selection.select("string");
+        if let Some(default) = opts.default {
+            query = query.arg("default", default);
+        }
+        if let Some(multiline) = opts.multiline {
+            query = query.arg("multiline", multiline);
+        }
+        query.execute(self.graphql_client.clone()).await
+    }
+    /// Ask for a secret value, masking the user's input.
+    /// The answer is never remembered beyond the session. When nobody can be asked (the client is not interactive), this is an error.
+    ///
+    /// # Arguments
+    ///
+    /// * `opt` - optional argument, see inner type for documentation, use <func>_opts to use
+    pub fn secret(&self) -> Secret {
+        let query = self.selection.select("secret");
+        Secret {
+            proc: self.proc.clone(),
+            selection: query,
+            graphql_client: self.graphql_client.clone(),
+        }
+    }
+    /// Ask for a secret value, masking the user's input.
+    /// The answer is never remembered beyond the session. When nobody can be asked (the client is not interactive), this is an error.
+    ///
+    /// # Arguments
+    ///
+    /// * `opt` - optional argument, see inner type for documentation, use <func>_opts to use
+    pub fn secret_opts(&self, opts: PromptSecretOpts) -> Secret {
+        let mut query = self.selection.select("secret");
+        if let Some(multiline) = opts.multiline {
+            query = query.arg("multiline", multiline);
+        }
+        Secret {
+            proc: self.proc.clone(),
+            selection: query,
+            graphql_client: self.graphql_client.clone(),
+        }
+    }
+    /// Offer one more choice to answer with, after those already offered.
+    /// The choices are only asked for by choice: the other kinds of answer take none.
+    ///
+    /// # Arguments
+    ///
+    /// * `id` - What identifies the choice in the answer; unique among the choices.
+    /// * `label` - The choice, as shown to the user.
+    /// * `opt` - optional argument, see inner type for documentation, use <func>_opts to use
+    pub fn with_choice(&self, id: impl Into<String>, label: impl Into<String>) -> Prompt {
+        let mut query = self.selection.select("withChoice");
+        query = query.arg("id", id.into());
+        query = query.arg("label", label.into());
+        Prompt {
+            proc: self.proc.clone(),
+            selection: query,
+            graphql_client: self.graphql_client.clone(),
+        }
+    }
+    /// Offer one more choice to answer with, after those already offered.
+    /// The choices are only asked for by choice: the other kinds of answer take none.
+    ///
+    /// # Arguments
+    ///
+    /// * `id` - What identifies the choice in the answer; unique among the choices.
+    /// * `label` - The choice, as shown to the user.
+    /// * `opt` - optional argument, see inner type for documentation, use <func>_opts to use
+    pub fn with_choice_opts<'a>(
+        &self,
+        id: impl Into<String>,
+        label: impl Into<String>,
+        opts: PromptWithChoiceOpts<'a>,
+    ) -> Prompt {
+        let mut query = self.selection.select("withChoice");
+        query = query.arg("id", id.into());
+        query = query.arg("label", label.into());
+        if let Some(description) = opts.description {
+            query = query.arg("description", description);
+        }
+        if let Some(recommended) = opts.recommended {
+            query = query.arg("recommended", recommended);
+        }
+        Prompt {
+            proc: self.proc.clone(),
+            selection: query,
+            graphql_client: self.graphql_client.clone(),
+        }
+    }
+    /// Ask for one of the choices offered with withChoice; at least two are needed.
+    /// The answers are remembered per set of choices: another set of choices is another question.
+    /// When nobody can be asked (the client is not interactive), the recommended choice is the answer; without one, this is an error.
+    ///
+    /// # Arguments
+    ///
+    /// * `opt` - optional argument, see inner type for documentation, use <func>_opts to use
+    pub fn choice(&self) -> PromptAnswer {
+        let query = self.selection.select("choice");
+        PromptAnswer {
+            proc: self.proc.clone(),
+            selection: query,
+            graphql_client: self.graphql_client.clone(),
+        }
+    }
+    /// Ask for one of the choices offered with withChoice; at least two are needed.
+    /// The answers are remembered per set of choices: another set of choices is another question.
+    /// When nobody can be asked (the client is not interactive), the recommended choice is the answer; without one, this is an error.
+    ///
+    /// # Arguments
+    ///
+    /// * `opt` - optional argument, see inner type for documentation, use <func>_opts to use
+    pub fn choice_opts(&self, opts: PromptChoiceOpts) -> PromptAnswer {
+        let mut query = self.selection.select("choice");
+        if let Some(allow_other) = opts.allow_other {
+            query = query.arg("allowOther", allow_other);
+        }
+        if let Some(allow_notes) = opts.allow_notes {
+            query = query.arg("allowNotes", allow_notes);
+        }
+        PromptAnswer {
+            proc: self.proc.clone(),
+            selection: query,
+            graphql_client: self.graphql_client.clone(),
+        }
+    }
+}
+impl Node for Prompt {
+    fn id(&self) -> impl core::future::Future<Output = Result<Id, DaggerError>> + Send {
+        let query = self.selection.select("id");
+        let graphql_client = self.graphql_client.clone();
+        async move { query.execute(graphql_client).await }
+    }
+}
+#[derive(Clone)]
+pub struct PromptAnswer {
+    pub proc: Option<Arc<DaggerSessionProc>>,
+    pub selection: Selection,
+    pub graphql_client: DynGraphQLClient,
+}
+impl IntoID<Id> for PromptAnswer {
+    fn into_id(
+        self,
+    ) -> std::pin::Pin<Box<dyn core::future::Future<Output = Result<Id, DaggerError>> + Send>> {
+        Box::pin(async move { self.id().await })
+    }
+}
+impl Loadable for PromptAnswer {
+    fn graphql_type() -> &'static str {
+        "PromptAnswer"
+    }
+    fn from_query(
+        proc: Option<Arc<DaggerSessionProc>>,
+        selection: Selection,
+        graphql_client: DynGraphQLClient,
+    ) -> Self {
+        Self {
+            proc,
+            selection,
+            graphql_client,
+        }
+    }
+}
+impl PromptAnswer {
+    /// A unique identifier for this PromptAnswer.
+    pub async fn id(&self) -> Result<Id, DaggerError> {
+        let query = self.selection.select("id");
+        query.execute(self.graphql_client.clone()).await
+    }
+    /// The ID of the choice made, or an empty string when the user answered in their own words (other).
+    pub async fn choice(&self) -> Result<String, DaggerError> {
+        let query = self.selection.select("choice");
+        query.execute(self.graphql_client.clone()).await
+    }
+    /// The user's answer in their own words, instead of a choice; an empty string when they made one.
+    pub async fn other(&self) -> Result<String, DaggerError> {
+        let query = self.selection.select("other");
+        query.execute(self.graphql_client.clone()).await
+    }
+    /// Notes the user attached to their answer; may be empty.
+    pub async fn notes(&self) -> Result<String, DaggerError> {
+        let query = self.selection.select("notes");
+        query.execute(self.graphql_client.clone()).await
+    }
+}
+impl Node for PromptAnswer {
+    fn id(&self) -> impl core::future::Future<Output = Result<Id, DaggerError>> + Send {
+        let query = self.selection.select("id");
+        let graphql_client = self.graphql_client.clone();
+        async move { query.execute(graphql_client).await }
+    }
+}
+#[derive(Clone)]
 pub struct Query {
     pub proc: Option<Arc<DaggerSessionProc>>,
     pub selection: Selection,
@@ -16277,6 +16943,9 @@ pub struct QueryGitOpts<'a> {
     /// Secret used to populate the Authorization HTTP header
     #[builder(setter(into, strip_option), default)]
     pub http_auth_header: Option<Id>,
+    /// Ask this provider for HTTP credentials for this remote. Cannot be combined with other authentication options.
+    #[builder(setter(into, strip_option), default)]
+    pub http_auth_provider: Option<Id>,
     /// Secret used to populate the password during basic HTTP Authorization
     #[builder(setter(into, strip_option), default)]
     pub http_auth_token: Option<Id>,
@@ -16301,6 +16970,13 @@ pub struct QueryContainerOpts {
 }
 #[derive(Builder, Debug, PartialEq)]
 pub struct QueryCacheVolumeOpts<'a> {
+    /// Whether a file of one copy of this volume may be added to a copy that lacks it.
+    /// When Dagger Cloud starts a check on a new engine, it fills the volume from the copies that earlier runs saved. If this is true and several copies are available, as when a check was split over several engines, the volume gets the files of all of them. A file that several copies have stays as the first copy has it.
+    /// Set it for volumes whose files stand alone: downloads, and caches that store each entry under a hash.
+    /// Do not set it for volumes whose files have to match each other, such as the incremental build state of tsc.
+    /// It is part of the volume's identity, as sharing and owner are: the volume with this set and the volume with the same key without it are two volumes. Adding it to a volume that has been used starts a new, empty volume.
+    #[builder(setter(into, strip_option), default)]
+    pub mergeable: Option<bool>,
     /// A user:group to set for the cache volume root.
     /// The user and group can either be an ID (1000:1000) or a name (foo:bar).
     /// If the group is omitted, it defaults to the same as the user.
@@ -16344,6 +17020,13 @@ pub struct QuerySecretOpts<'a> {
     /// If not set, the cache key for the secret will be derived from its plaintext value as looked up when the secret is constructed.
     #[builder(setter(into, strip_option), default)]
     pub cache_key: Option<&'a str>,
+}
+#[derive(Builder, Debug, PartialEq)]
+pub struct QueryPromptOpts<'a> {
+    /// Remember answers beyond the session under this key, in the user's configuration (prompt-answers.json in Dagger's configuration directory, where they can be removed), for the asking module only. The user is told so when asked.
+    /// Only modules loaded from git are remembered so; secrets never are.
+    #[builder(setter(into, strip_option), default)]
+    pub key: Option<&'a str>,
 }
 #[derive(Builder, Debug, PartialEq)]
 pub struct QueryHttpOpts<'a> {
@@ -16587,6 +17270,26 @@ impl Query {
             graphql_client: self.graphql_client.clone(),
         }
     }
+    /// Use a server on this socket to obtain Git HTTP credentials on demand.
+    ///
+    /// # Arguments
+    ///
+    /// * `socket` - A socket serving dagger.git.v1.GitHTTPAuth.
+    pub fn git_http_auth_provider(&self, socket: impl IntoID<Id>) -> GitHttpAuthProvider {
+        let mut query = self.selection.select("gitHttpAuthProvider");
+        query = query.arg_lazy(
+            "socket",
+            Box::new(move || {
+                let socket = socket.clone();
+                Box::pin(async move { socket.into_id().await.unwrap().quote() })
+            }),
+        );
+        GitHttpAuthProvider {
+            proc: self.proc.clone(),
+            selection: query,
+            graphql_client: self.graphql_client.clone(),
+        }
+    }
     /// Queries a Git repository.
     ///
     /// # Arguments
@@ -16640,7 +17343,33 @@ impl Query {
         if let Some(experimental_service_host) = opts.experimental_service_host {
             query = query.arg("experimentalServiceHost", experimental_service_host);
         }
+        if let Some(http_auth_provider) = opts.http_auth_provider {
+            query = query.arg("httpAuthProvider", http_auth_provider);
+        }
         GitRepository {
+            proc: self.proc.clone(),
+            selection: query,
+            graphql_client: self.graphql_client.clone(),
+        }
+    }
+    /// Use a server on this socket to obtain container registry credentials on demand.
+    ///
+    /// # Arguments
+    ///
+    /// * `socket` - A socket serving dagger.registry.v1.ContainerRegistryAuth.
+    pub fn container_registry_auth_provider(
+        &self,
+        socket: impl IntoID<Id>,
+    ) -> ContainerRegistryAuthProvider {
+        let mut query = self.selection.select("containerRegistryAuthProvider");
+        query = query.arg_lazy(
+            "socket",
+            Box::new(move || {
+                let socket = socket.clone();
+                Box::pin(async move { socket.into_id().await.unwrap().quote() })
+            }),
+        );
+        ContainerRegistryAuthProvider {
             proc: self.proc.clone(),
             selection: query,
             graphql_client: self.graphql_client.clone(),
@@ -16713,6 +17442,9 @@ impl Query {
         }
         if let Some(owner) = opts.owner {
             query = query.arg("owner", owner);
+        }
+        if let Some(mergeable) = opts.mergeable {
+            query = query.arg("mergeable", mergeable);
         }
         CacheVolume {
             proc: self.proc.clone(),
@@ -16877,6 +17609,45 @@ impl Query {
             graphql_client: self.graphql_client.clone(),
         }
     }
+    /// Ask the user a question.
+    /// Nothing is asked until an answer is selected from the returned Prompt, in the terminal of the client running the session, which shows who asks: the agent, module and function, as the engine knows them.
+    /// Answers are remembered for the session, per asking module, message and kind of answer (and, for a choice, the choices offered).
+    /// A module function that asks is never reused for another call. Calls on an object it returns are cached by the function call, though: a function returning an object built from an answer should declare a per-session (or never) cache policy, so another session gets its own.
+    ///
+    /// # Arguments
+    ///
+    /// * `message` - The question, as Markdown.
+    /// * `opt` - optional argument, see inner type for documentation, use <func>_opts to use
+    pub fn prompt(&self, message: impl Into<String>) -> Prompt {
+        let mut query = self.selection.select("prompt");
+        query = query.arg("message", message.into());
+        Prompt {
+            proc: self.proc.clone(),
+            selection: query,
+            graphql_client: self.graphql_client.clone(),
+        }
+    }
+    /// Ask the user a question.
+    /// Nothing is asked until an answer is selected from the returned Prompt, in the terminal of the client running the session, which shows who asks: the agent, module and function, as the engine knows them.
+    /// Answers are remembered for the session, per asking module, message and kind of answer (and, for a choice, the choices offered).
+    /// A module function that asks is never reused for another call. Calls on an object it returns are cached by the function call, though: a function returning an object built from an answer should declare a per-session (or never) cache policy, so another session gets its own.
+    ///
+    /// # Arguments
+    ///
+    /// * `message` - The question, as Markdown.
+    /// * `opt` - optional argument, see inner type for documentation, use <func>_opts to use
+    pub fn prompt_opts<'a>(&self, message: impl Into<String>, opts: QueryPromptOpts<'a>) -> Prompt {
+        let mut query = self.selection.select("prompt");
+        query = query.arg("message", message.into());
+        if let Some(key) = opts.key {
+            query = query.arg("key", key);
+        }
+        Prompt {
+            proc: self.proc.clone(),
+            selection: query,
+            graphql_client: self.graphql_client.clone(),
+        }
+    }
     /// Queries the host environment.
     pub fn host(&self) -> Host {
         let query = self.selection.select("host");
@@ -16935,6 +17706,29 @@ impl Query {
     pub async fn default_platform(&self) -> Result<Platform, DaggerError> {
         let query = self.selection.select("defaultPlatform");
         query.execute(self.graphql_client.clone()).await
+    }
+    /// Allocate a socket listener and return its ID. The SDK registers the server separately.
+    pub async fn socket_listener(&self) -> Result<SocketListener, DaggerError> {
+        let query = self.selection.select("socketListener");
+        let id: Id = query.execute(self.graphql_client.clone()).await?;
+        Ok(SocketListener {
+            proc: self.proc.clone(),
+            selection: query
+                .root()
+                .select("node")
+                .arg("id", &id.0)
+                .inline_fragment("SocketListener"),
+            graphql_client: self.graphql_client.clone(),
+        })
+    }
+    /// A service with no endpoints. Add endpoints with Service.withEndpoint.
+    pub fn service(&self) -> Service {
+        let query = self.selection.select("service");
+        Service {
+            proc: self.proc.clone(),
+            selection: query,
+            graphql_client: self.graphql_client.clone(),
+        }
     }
     /// Create a new module source instance from a source ref string
     ///
@@ -17246,6 +18040,23 @@ impl Query {
     pub fn llm_content(&self) -> LlmContent {
         let query = self.selection.select("llmContent");
         LlmContent {
+            proc: self.proc.clone(),
+            selection: query,
+            graphql_client: self.graphql_client.clone(),
+        }
+    }
+    /// Look up a live agent by its runtime handle, in this session or any other session of the engine.
+    /// The handle is the capability: any client of the engine that holds an agent's handle may address it, as published on its loop span as dagger.io/agent.id. Fails if the handle names no live agent: one that was never spawned or restored, or whose owning session has ended. An agent of this session is found first; otherwise a handle restored into more than one other session is ambiguous, and refused.
+    /// The agent still lives in, and dies with, the session that spawned it: messages sent from here are consumed by its loop in that session, and traced there. The returned agent stays bound to that one instance; once its session ends, it names no live agent, even if another session restores the same handle. Verbs that exchange session-bound values with an agent of another session (seed, snapshot, reseed, notify across sessions) are not supported yet: read its conversation with messages, transcript, lastReply and tokenUsage instead. Blocking waits across sessions are not checked for deadlock cycles.
+    /// Unlike LLM.agent, which reconstructs an agent value without checking it, this is the checked lookup.
+    ///
+    /// # Arguments
+    ///
+    /// * `handle` - The opaque runtime handle minted by the spawn that created the agent.
+    pub fn agent(&self, handle: impl Into<String>) -> Agent {
+        let mut query = self.selection.select("agent");
+        query = query.arg("handle", handle.into());
+        Agent {
             proc: self.proc.clone(),
             selection: query,
             graphql_client: self.graphql_client.clone(),
@@ -17786,16 +18597,10 @@ pub struct ServicePortsOpts {
     pub declared: Option<bool>,
 }
 #[derive(Builder, Debug, PartialEq)]
-pub struct ServiceEndpointOpts<'a> {
-    /// The exposed port number for the endpoint
-    #[builder(setter(into, strip_option), default)]
-    pub port: Option<isize>,
-    /// Return a URL with the given scheme, eg. http for http://
-    #[builder(setter(into, strip_option), default)]
-    pub scheme: Option<&'a str>,
-}
-#[derive(Builder, Debug, PartialEq)]
 pub struct ServiceUpOpts {
+    /// Listen on all host interfaces (0.0.0.0). Other machines can then connect to the forwarded ports.
+    #[builder(setter(into, strip_option), default)]
+    pub all_interfaces: Option<bool>,
     /// List of frontend/backend port mappings to forward.
     /// Frontend is the port accepting traffic on the host, backend is the service port.
     #[builder(setter(into, strip_option), default)]
@@ -17922,37 +18727,6 @@ impl Service {
             })
             .collect())
     }
-    /// Retrieves an endpoint that clients can use to reach this container.
-    /// If no port is specified, the first exposed port is used. If none exist an error is returned.
-    /// If a scheme is specified, a URL is returned. Otherwise, a host:port pair is returned.
-    ///
-    /// # Arguments
-    ///
-    /// * `opt` - optional argument, see inner type for documentation, use <func>_opts to use
-    pub async fn endpoint(&self) -> Result<String, DaggerError> {
-        let query = self.selection.select("endpoint");
-        query.execute(self.graphql_client.clone()).await
-    }
-    /// Retrieves an endpoint that clients can use to reach this container.
-    /// If no port is specified, the first exposed port is used. If none exist an error is returned.
-    /// If a scheme is specified, a URL is returned. Otherwise, a host:port pair is returned.
-    ///
-    /// # Arguments
-    ///
-    /// * `opt` - optional argument, see inner type for documentation, use <func>_opts to use
-    pub async fn endpoint_opts<'a>(
-        &self,
-        opts: ServiceEndpointOpts<'a>,
-    ) -> Result<String, DaggerError> {
-        let mut query = self.selection.select("endpoint");
-        if let Some(port) = opts.port {
-            query = query.arg("port", port);
-        }
-        if let Some(scheme) = opts.scheme {
-            query = query.arg("scheme", scheme);
-        }
-        query.execute(self.graphql_client.clone()).await
-    }
     /// Start the service and wait for its health checks to succeed.
     /// Services bound to a Container do not need to be manually started.
     pub async fn start(&self) -> Result<Service, DaggerError> {
@@ -17989,6 +18763,9 @@ impl Service {
         }
         if let Some(random) = opts.random {
             query = query.arg("random", random);
+        }
+        if let Some(all_interfaces) = opts.all_interfaces {
+            query = query.arg("allInterfaces", all_interfaces);
         }
         query.execute(self.graphql_client.clone()).await
     }
@@ -18058,6 +18835,126 @@ impl Service {
             graphql_client: self.graphql_client.clone(),
         }
     }
+    /// The names of the endpoints.
+    pub async fn endpoints(&self) -> Result<Vec<String>, DaggerError> {
+        let query = self.selection.select("endpoints");
+        query.execute(self.graphql_client.clone()).await
+    }
+    /// The endpoint with this name.
+    ///
+    /// # Arguments
+    ///
+    /// * `name` - The name of the endpoint. Example: "tcp-80"
+    pub fn endpoint_by_name(&self, name: impl Into<String>) -> ServiceEndpoint {
+        let mut query = self.selection.select("endpointByName");
+        query = query.arg("name", name.into());
+        ServiceEndpoint {
+            proc: self.proc.clone(),
+            selection: query,
+            graphql_client: self.graphql_client.clone(),
+        }
+    }
+    /// The endpoint with this TCP binding port. Fails if no endpoint or more than one endpoint matches.
+    ///
+    /// # Arguments
+    ///
+    /// * `port` - The TCP port on the service.
+    pub fn endpoint_by_port(&self, port: isize) -> ServiceEndpoint {
+        let mut query = self.selection.select("endpointByPort");
+        query = query.arg("port", port);
+        ServiceEndpoint {
+            proc: self.proc.clone(),
+            selection: query,
+            graphql_client: self.graphql_client.clone(),
+        }
+    }
+    /// The endpoint with this Unix socket binding path. Fails if no endpoint or more than one endpoint matches.
+    ///
+    /// # Arguments
+    ///
+    /// * `path` - The absolute path of the Unix socket on the service.
+    pub fn endpoint_by_path(&self, path: impl Into<String>) -> ServiceEndpoint {
+        let mut query = self.selection.select("endpointByPath");
+        query = query.arg("path", path.into());
+        ServiceEndpoint {
+            proc: self.proc.clone(),
+            selection: query,
+            graphql_client: self.graphql_client.clone(),
+        }
+    }
+    /// Add an endpoint, or replace the endpoint with this name.
+    /// The endpoint keeps its backend: services that share endpoints of one container start that container one time.
+    ///
+    /// # Arguments
+    ///
+    /// * `name` - The name of the endpoint. Use a-z, 0-9 and hyphens.
+    /// * `endpoint` - The endpoint.
+    pub fn with_endpoint(&self, name: impl Into<String>, endpoint: impl IntoID<Id>) -> Service {
+        let mut query = self.selection.select("withEndpoint");
+        query = query.arg("name", name.into());
+        query = query.arg_lazy(
+            "endpoint",
+            Box::new(move || {
+                let endpoint = endpoint.clone();
+                Box::pin(async move { endpoint.into_id().await.unwrap().quote() })
+            }),
+        );
+        Service {
+            proc: self.proc.clone(),
+            selection: query,
+            graphql_client: self.graphql_client.clone(),
+        }
+    }
+    /// Rename an endpoint. The new name must not belong to another endpoint.
+    ///
+    /// # Arguments
+    ///
+    /// * `old_name` - The current name of the endpoint.
+    /// * `new_name` - The new name of the endpoint. Use a-z, 0-9 and hyphens.
+    pub fn with_endpoint_name(
+        &self,
+        old_name: impl Into<String>,
+        new_name: impl Into<String>,
+    ) -> Service {
+        let mut query = self.selection.select("withEndpointName");
+        query = query.arg("oldName", old_name.into());
+        query = query.arg("newName", new_name.into());
+        Service {
+            proc: self.proc.clone(),
+            selection: query,
+            graphql_client: self.graphql_client.clone(),
+        }
+    }
+    /// Set the TCP binding port of an existing endpoint. The server port stays the same.
+    ///
+    /// # Arguments
+    ///
+    /// * `name` - The name of the endpoint.
+    /// * `port` - The port. 0 is a random port, only for Host.tunnel.
+    pub fn with_tcp_port(&self, name: impl Into<String>, port: isize) -> Service {
+        let mut query = self.selection.select("withTcpPort");
+        query = query.arg("name", name.into());
+        query = query.arg("port", port);
+        Service {
+            proc: self.proc.clone(),
+            selection: query,
+            graphql_client: self.graphql_client.clone(),
+        }
+    }
+    /// Remove the endpoint with this name.
+    ///
+    /// # Arguments
+    ///
+    /// * `name` - The name of the endpoint.
+    pub fn without_endpoint(&self, name: impl Into<String>) -> Service {
+        let mut query = self.selection.select("withoutEndpoint");
+        query = query.arg("name", name.into());
+        Service {
+            proc: self.proc.clone(),
+            selection: query,
+            graphql_client: self.graphql_client.clone(),
+        }
+    }
 }
 impl Node for Service {
     fn id(&self) -> impl core::future::Future<Output = Result<Id, DaggerError>> + Send {
@@ -18088,6 +18985,155 @@ impl Syncer for Service {
                 graphql_client,
             })
         }
+    }
+}
+#[derive(Clone)]
+pub struct ServiceEndpoint {
+    pub proc: Option<Arc<DaggerSessionProc>>,
+    pub selection: Selection,
+    pub graphql_client: DynGraphQLClient,
+}
+impl IntoID<Id> for ServiceEndpoint {
+    fn into_id(
+        self,
+    ) -> std::pin::Pin<Box<dyn core::future::Future<Output = Result<Id, DaggerError>> + Send>> {
+        Box::pin(async move { self.id().await })
+    }
+}
+impl Loadable for ServiceEndpoint {
+    fn graphql_type() -> &'static str {
+        "ServiceEndpoint"
+    }
+    fn from_query(
+        proc: Option<Arc<DaggerSessionProc>>,
+        selection: Selection,
+        graphql_client: DynGraphQLClient,
+    ) -> Self {
+        Self {
+            proc,
+            selection,
+            graphql_client,
+        }
+    }
+}
+impl ServiceEndpoint {
+    /// A unique identifier for this ServiceEndpoint.
+    pub async fn id(&self) -> Result<Id, DaggerError> {
+        let query = self.selection.select("id");
+        query.execute(self.graphql_client.clone()).await
+    }
+    /// The IANA service name of the protocol, for example "http". It gives the URL scheme and the default TCP port.
+    pub async fn app_protocol(&self) -> Result<String, DaggerError> {
+        let query = self.selection.select("appProtocol");
+        query.execute(self.graphql_client.clone()).await
+    }
+    /// Set the IANA service name of the protocol.
+    ///
+    /// # Arguments
+    ///
+    /// * `protocol` - The IANA service name. Example: "http"
+    pub fn with_app_protocol(&self, protocol: impl Into<String>) -> ServiceEndpoint {
+        let mut query = self.selection.select("withAppProtocol");
+        query = query.arg("protocol", protocol.into());
+        ServiceEndpoint {
+            proc: self.proc.clone(),
+            selection: query,
+            graphql_client: self.graphql_client.clone(),
+        }
+    }
+    /// The port of a TCP binding. 0 is a random port. Null is no TCP binding.
+    /// Default: the port of the server, or the port of appProtocol.
+    pub async fn tcp_port(&self) -> Result<isize, DaggerError> {
+        let query = self.selection.select("tcpPort");
+        query.execute(self.graphql_client.clone()).await
+    }
+    /// Set the port of a TCP binding.
+    ///
+    /// # Arguments
+    ///
+    /// * `port` - The port. 0 is a random port, only for Host.tunnel.
+    pub fn with_tcp_port(&self, port: isize) -> ServiceEndpoint {
+        let mut query = self.selection.select("withTcpPort");
+        query = query.arg("port", port);
+        ServiceEndpoint {
+            proc: self.proc.clone(),
+            selection: query,
+            graphql_client: self.graphql_client.clone(),
+        }
+    }
+    /// Remove the TCP binding.
+    pub fn without_tcp_port(&self) -> ServiceEndpoint {
+        let query = self.selection.select("withoutTcpPort");
+        ServiceEndpoint {
+            proc: self.proc.clone(),
+            selection: query,
+            graphql_client: self.graphql_client.clone(),
+        }
+    }
+    /// The path of a unix socket binding. Null is no unix socket binding.
+    /// Default: the path of the server, for a unix socket.
+    pub async fn unix_path(&self) -> Result<String, DaggerError> {
+        let query = self.selection.select("unixPath");
+        query.execute(self.graphql_client.clone()).await
+    }
+    /// Set the path of a unix socket binding.
+    ///
+    /// # Arguments
+    ///
+    /// * `path` - The absolute path. Example: "/run/docker.sock"
+    pub fn with_unix_path(&self, path: impl Into<String>) -> ServiceEndpoint {
+        let mut query = self.selection.select("withUnixPath");
+        query = query.arg("path", path.into());
+        ServiceEndpoint {
+            proc: self.proc.clone(),
+            selection: query,
+            graphql_client: self.graphql_client.clone(),
+        }
+    }
+    /// Remove the unix socket binding.
+    pub fn without_unix_path(&self) -> ServiceEndpoint {
+        let query = self.selection.select("withoutUnixPath");
+        ServiceEndpoint {
+            proc: self.proc.clone(),
+            selection: query,
+            graphql_client: self.graphql_client.clone(),
+        }
+    }
+    /// How a binding can forward the endpoint. Default: ANY_PROTOCOL. A UDP port is always IP.
+    pub async fn forward_level(&self) -> Result<ForwardLevel, DaggerError> {
+        let query = self.selection.select("forwardLevel");
+        query.execute(self.graphql_client.clone()).await
+    }
+    /// Set how a binding can forward the endpoint. A setting that breaks the level fails.
+    ///
+    /// # Arguments
+    ///
+    /// * `level` - The forward level.
+    pub fn with_forward_level(&self, level: ForwardLevel) -> ServiceEndpoint {
+        let mut query = self.selection.select("withForwardLevel");
+        query = query.arg("level", level);
+        ServiceEndpoint {
+            proc: self.proc.clone(),
+            selection: query,
+            graphql_client: self.graphql_client.clone(),
+        }
+    }
+    /// The socket of the endpoint. Connect to it from native code, or mount it with Container.withUnixSocket.
+    /// It fails at the forward level IP.
+    pub fn socket(&self) -> Socket {
+        let query = self.selection.select("socket");
+        Socket {
+            proc: self.proc.clone(),
+            selection: query,
+            graphql_client: self.graphql_client.clone(),
+        }
+    }
+}
+impl Node for ServiceEndpoint {
+    fn id(&self) -> impl core::future::Future<Output = Result<Id, DaggerError>> + Send {
+        let query = self.selection.select("id");
+        let graphql_client = self.graphql_client.clone();
+        async move { query.execute(graphql_client).await }
     }
 }
 #[derive(Clone)]
@@ -18125,8 +19171,69 @@ impl Socket {
         let query = self.selection.select("id");
         query.execute(self.graphql_client.clone()).await
     }
+    /// An endpoint that connects to this socket. Add it to a service with Service.withEndpoint.
+    pub fn as_service_endpoint(&self) -> ServiceEndpoint {
+        let query = self.selection.select("asServiceEndpoint");
+        ServiceEndpoint {
+            proc: self.proc.clone(),
+            selection: query,
+            graphql_client: self.graphql_client.clone(),
+        }
+    }
 }
 impl Node for Socket {
+    fn id(&self) -> impl core::future::Future<Output = Result<Id, DaggerError>> + Send {
+        let query = self.selection.select("id");
+        let graphql_client = self.graphql_client.clone();
+        async move { query.execute(graphql_client).await }
+    }
+}
+#[derive(Clone)]
+pub struct SocketListener {
+    pub proc: Option<Arc<DaggerSessionProc>>,
+    pub selection: Selection,
+    pub graphql_client: DynGraphQLClient,
+}
+impl IntoID<Id> for SocketListener {
+    fn into_id(
+        self,
+    ) -> std::pin::Pin<Box<dyn core::future::Future<Output = Result<Id, DaggerError>> + Send>> {
+        Box::pin(async move { self.id().await })
+    }
+}
+impl Loadable for SocketListener {
+    fn graphql_type() -> &'static str {
+        "SocketListener"
+    }
+    fn from_query(
+        proc: Option<Arc<DaggerSessionProc>>,
+        selection: Selection,
+        graphql_client: DynGraphQLClient,
+    ) -> Self {
+        Self {
+            proc,
+            selection,
+            graphql_client,
+        }
+    }
+}
+impl SocketListener {
+    /// A unique identifier for this SocketListener.
+    pub async fn id(&self) -> Result<Id, DaggerError> {
+        let query = self.selection.select("id");
+        query.execute(self.graphql_client.clone()).await
+    }
+    /// The socket that clients can connect to. It does not grant the right to serve.
+    pub fn socket(&self) -> Socket {
+        let query = self.selection.select("socket");
+        Socket {
+            proc: self.proc.clone(),
+            selection: query,
+            graphql_client: self.graphql_client.clone(),
+        }
+    }
+}
+impl Node for SocketListener {
     fn id(&self) -> impl core::future::Future<Output = Result<Id, DaggerError>> + Send {
         let query = self.selection.select("id");
         let graphql_client = self.graphql_client.clone();
@@ -19067,10 +20174,10 @@ pub struct WorkspaceWithCommitsFromOpts<'a> {
 }
 #[derive(Builder, Debug, PartialEq)]
 pub struct WorkspaceWithCommitOpts<'a> {
-    /// Author and committer email. Defaults to git config user.email in the calling client's working directory, otherwise dagger@localhost.
+    /// Author and committer email. Defaults to git config user.email in the calling client's working directory, otherwise dagger@localhost. A module or agent gets that default only with the owner's approval, otherwise <agent>@<trace ID>.
     #[builder(setter(into, strip_option), default)]
     pub author_email: Option<&'a str>,
-    /// Author and committer name. Defaults to git config user.name in the calling client's working directory, otherwise Dagger.
+    /// Author and committer name. Defaults to git config user.name in the calling client's working directory, otherwise Dagger. A module or agent gets that default only with the owner's approval, otherwise the asking agent's name.
     #[builder(setter(into, strip_option), default)]
     pub author_name: Option<&'a str>,
     /// Add a Signed-off-by trailer using the commit author's name and email.
@@ -19109,7 +20216,8 @@ pub struct WorkspaceSearchOpts<'a> {
     /// Enable case-insensitive matching.
     #[builder(setter(into, strip_option), default)]
     pub insensitive: Option<bool>,
-    /// Limit the number of results to return
+    /// Limit the number of results to return.
+    /// Without a limit, a search matching more than 2000 results fails; a limit replaces that cap, truncating the results instead. Either way, a search whose results (paths, matched lines and submatches) exceed about 8 MiB fails.
     #[builder(setter(into, strip_option), default)]
     pub limit: Option<isize>,
     /// Interpret the pattern as a literal string instead of a regular expression.
@@ -19313,7 +20421,7 @@ pub struct WorkspaceConfigReadOpts<'a> {
 }
 #[derive(Builder, Debug, PartialEq)]
 pub struct WorkspaceArtifactsOpts<'a> {
-    /// Only include artifacts matching these path patterns, as with checks and services. A path selects that path and its children.
+    /// Include whole matrix addresses or path patterns. A path selects itself and its children.
     #[builder(setter(into, strip_option), default)]
     pub include: Option<Vec<&'a str>>,
 }
@@ -19491,7 +20599,7 @@ impl Workspace {
     /// Integrate source commits into this workspace and return the result, preserving this workspace's uncommitted changes and metadata.
     /// Fast-forward when the selected commits include all new ancestors of their tip; otherwise cherry-pick them oldest first. Already integrated commits and patches already present are skipped. Any conflict fails the operation. Source uncommitted changes are not transferred; merge them explicitly if needed. Use compareCommitsFrom to preview the integration.
     /// A local receiver is snapshotted automatically; untracked files require interactive approval. The checkout is not modified. Export the result with an explicit path to write it to a checkout.
-    /// Cherry-picks preserve the source author and author date, use the calling client's Git config for committer identity, and reuse the source committer date for reproducible hashes. Origin trailers track cherry-picked commits. Divergent merge commits require manual integration.
+    /// Cherry-picks preserve the source author and author date, use the calling client's Git config for committer identity, and reuse the source committer date for reproducible hashes. When a module or an agent pulls, that identity is used only with the owner's approval, otherwise the commits are attributed to the agent that asked (see withCommit); a fast-forward commits nothing and needs no committer. Origin trailers track cherry-picked commits. Divergent merge commits require manual integration.
     ///
     /// # Arguments
     ///
@@ -19515,7 +20623,7 @@ impl Workspace {
     /// Integrate source commits into this workspace and return the result, preserving this workspace's uncommitted changes and metadata.
     /// Fast-forward when the selected commits include all new ancestors of their tip; otherwise cherry-pick them oldest first. Already integrated commits and patches already present are skipped. Any conflict fails the operation. Source uncommitted changes are not transferred; merge them explicitly if needed. Use compareCommitsFrom to preview the integration.
     /// A local receiver is snapshotted automatically; untracked files require interactive approval. The checkout is not modified. Export the result with an explicit path to write it to a checkout.
-    /// Cherry-picks preserve the source author and author date, use the calling client's Git config for committer identity, and reuse the source committer date for reproducible hashes. Origin trailers track cherry-picked commits. Divergent merge commits require manual integration.
+    /// Cherry-picks preserve the source author and author date, use the calling client's Git config for committer identity, and reuse the source committer date for reproducible hashes. When a module or an agent pulls, that identity is used only with the owner's approval, otherwise the commits are attributed to the agent that asked (see withCommit); a fast-forward commits nothing and needs no committer. Origin trailers track cherry-picked commits. Divergent merge commits require manual integration.
     ///
     /// # Arguments
     ///
@@ -19549,7 +20657,7 @@ impl Workspace {
     /// Create a Git commit from a changeset and return a stable workspace with HEAD advanced.
     /// The changeset is three-way merged into both HEAD and the frozen working tree. Compatible unselected edits remain uncommitted; incoming changes need not already be in the working tree. Conflicts with either tree fail without modifying the workspace. Empty changesets, or changes already present in HEAD, fail with nothing to commit.
     /// A local workspace is snapshotted automatically before committing; untracked files require interactive approval. The host checkout is not modified.
-    /// Missing author fields are resolved from Git config in the calling client's working directory at commit time, then recorded explicitly for reproducible commits. Unconfigured fields default to Dagger and dagger@localhost.
+    /// Missing author fields are resolved from Git config in the calling client's working directory at commit time, then recorded explicitly for reproducible commits. Unconfigured fields default to Dagger and dagger@localhost. When a module or an agent commits, that identity is used only with the owner's approval; if it is denied or cannot be asked, the commit is attributed to the agent that asked, as <agent>@<trace ID> named for the agent (for a module without an agent, the module's name; otherwise dagger), or as Dagger <dagger@localhost> outside a trace.
     ///
     /// # Arguments
     ///
@@ -19582,7 +20690,7 @@ impl Workspace {
     /// Create a Git commit from a changeset and return a stable workspace with HEAD advanced.
     /// The changeset is three-way merged into both HEAD and the frozen working tree. Compatible unselected edits remain uncommitted; incoming changes need not already be in the working tree. Conflicts with either tree fail without modifying the workspace. Empty changesets, or changes already present in HEAD, fail with nothing to commit.
     /// A local workspace is snapshotted automatically before committing; untracked files require interactive approval. The host checkout is not modified.
-    /// Missing author fields are resolved from Git config in the calling client's working directory at commit time, then recorded explicitly for reproducible commits. Unconfigured fields default to Dagger and dagger@localhost.
+    /// Missing author fields are resolved from Git config in the calling client's working directory at commit time, then recorded explicitly for reproducible commits. Unconfigured fields default to Dagger and dagger@localhost. When a module or an agent commits, that identity is used only with the owner's approval; if it is denied or cannot be asked, the commit is attributed to the agent that asked, as <agent>@<trace ID> named for the agent (for a module without an agent, the module's name; otherwise dagger), or as Dagger <dagger@localhost> outside a trace.
     ///
     /// # Arguments
     ///
@@ -19806,6 +20914,8 @@ impl Workspace {
     /// # Arguments
     ///
     /// * `pattern` - The text to match.
+    ///
+    /// A pattern matching too much fails the search: more than 2000 results without a limit, or results over about 8 MiB with or without one (see limit).
     /// * `opt` - optional argument, see inner type for documentation, use <func>_opts to use
     pub async fn search(
         &self,
@@ -19834,6 +20944,8 @@ impl Workspace {
     /// # Arguments
     ///
     /// * `pattern` - The text to match.
+    ///
+    /// A pattern matching too much fails the search: more than 2000 results without a limit, or results over about 8 MiB with or without one (see limit).
     /// * `opt` - optional argument, see inner type for documentation, use <func>_opts to use
     pub async fn search_opts<'a>(
         &self,
@@ -21713,9 +22825,9 @@ impl WorkspaceSdk {
         query.execute(self.graphql_client.clone()).await
     }
     /// Generate the modules and clients managed by this SDK.
-    pub fn generate(&self) -> Changeset {
+    pub fn generate(&self) -> Generator {
         let query = self.selection.select("generate");
-        Changeset {
+        Generator {
             proc: self.proc.clone(),
             selection: query,
             graphql_client: self.graphql_client.clone(),
@@ -21924,6 +23036,17 @@ pub enum FileType {
     SymlinkType,
     #[serde(rename = "UNKNOWN")]
     Unknown,
+}
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
+pub enum ForwardLevel {
+    #[serde(rename = "ANY_PROTOCOL")]
+    AnyProtocol,
+    #[serde(rename = "IP")]
+    Ip,
+    #[serde(rename = "TCP_ANY_PORT")]
+    TcpAnyPort,
+    #[serde(rename = "TCP_SAME_PORT")]
+    TcpSamePort,
 }
 #[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
 pub enum FunctionCachePolicy {

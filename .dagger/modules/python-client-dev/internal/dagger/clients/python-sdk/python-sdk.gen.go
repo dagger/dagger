@@ -19,6 +19,7 @@ type PythonSDK struct { // python-sdk (../../:0:0)
 
 	baseImage           *string
 	findClientRoot      *string
+	generateLibraries   *bool
 	id                  *ID
 	legacyRuntime       *bool
 	pythonVersion       *string
@@ -68,6 +69,20 @@ func (r *PythonSDK) FindClientRoot(ctx context.Context, ws *Workspace) (string, 
 	q = q.Arg("ws", ws)
 
 	var response string
+
+	q = q.Bind(&response)
+	return response, q.Execute(ctx)
+}
+
+// Generate the SDK library and the core client into a scope from this SDK,
+// instead of depending on the ones published to PyPI for its release.
+func (r *PythonSDK) GenerateLibraries(ctx context.Context) (bool, error) { // python-sdk (../../:0:0)
+	if r.generateLibraries != nil {
+		return *r.generateLibraries, nil
+	}
+	q := r.query.Select("generateLibraries")
+
+	var response bool
 
 	q = q.Bind(&response)
 	return response, q.Execute(ctx)
@@ -1461,6 +1476,7 @@ type PythonSDKPyprojectHelper struct { // python-sdk (../../:0:0)
 	// field again.
 	refetchID bool
 
+	floorRefusal        *string
 	generatedKind       *string
 	globalClientSetting *bool
 	id                  *ID
@@ -1474,6 +1490,22 @@ func (r *PythonSDKPyprojectHelper) WithGraphQLQuery(q *querybuilder.Selection) *
 		// must be reevaluated.
 		refetchID: true,
 	}
+}
+
+// Why a scope's Python floor rules out the published dagger-io, or empty.
+func (r *PythonSDKPyprojectHelper) FloorRefusal(ctx context.Context, scope *Directory, module bool) (string, error) { // python-sdk (../../:0:0)
+	assertNotNil("scope", scope)
+	if r.floorRefusal != nil {
+		return *r.floorRefusal, nil
+	}
+	q := r.query.Select("floorRefusal")
+	q = q.Arg("scope", scope)
+	q = q.Arg("module", module)
+
+	var response string
+
+	q = q.Bind(&response)
+	return response, q.Execute(ctx)
 }
 
 // The kind a generated member's marker names, or empty for a file that is no
@@ -1641,10 +1673,11 @@ type PythonSDKReleases struct { // python-sdk (../../:0:0)
 	// field again.
 	refetchID bool
 
-	canonical *string
-	id        *ID
-	isRelease *bool
-	precedes  *bool
+	canonical          *string
+	id                 *ID
+	isRelease          *bool
+	precedes           *bool
+	publishesLibraries *bool
 }
 
 func (r *PythonSDKReleases) WithGraphQLQuery(q *querybuilder.Selection) *PythonSDKReleases {
@@ -1755,6 +1788,21 @@ func (r *PythonSDKReleases) Precedes(ctx context.Context, a string, b string) (b
 	return response, q.Execute(ctx)
 }
 
+// Whether PyPI has the libraries of a release: the SDK library and the core
+// client, which Dagger releases publish from v1.0.0-beta.31 on.
+func (r *PythonSDKReleases) PublishesLibraries(ctx context.Context, v string) (bool, error) { // python-sdk (../../:0:0)
+	if r.publishesLibraries != nil {
+		return *r.publishesLibraries, nil
+	}
+	q := r.query.Select("publishesLibraries")
+	q = q.Arg("v", v)
+
+	var response bool
+
+	q = q.Bind(&response)
+	return response, q.Execute(ctx)
+}
+
 // AsNode returns this PythonSDKReleases as a Node.
 // This is a local type conversion — no GraphQL call.
 func (r *PythonSDKReleases) AsNode() Node {
@@ -1762,14 +1810,16 @@ func (r *PythonSDKReleases) AsNode() Node {
 }
 
 // One SDK scope: a directory whose pyproject.toml is a uv workspace root, with
-// the SDK files and the generated clients as its members. A module is a scope;
-// so is a plain project. Both get the same tree:
+// the generated clients as its members. A module is a scope; so is a plain
+// project. Both get the same tree:
 //
 //	pyproject.toml    the scope file, edited in place
 //	src/              the user's code, never written here
-//	sdk/              the SDK files, no generated code
-//	clients/core/     the core bindings
 //	clients/<name>/   one member per declared client
+//	sdk/              the SDK files, no generated code, or the global client
+//	                  alone beside published libraries
+//	clients/core/     the core bindings, unless the scope depends on published
+//	                  libraries
 type PythonSDKScope struct { // python-sdk (../../:0:0)
 	query *querybuilder.Selection
 	// refetchID is set when this object is built through a field marked
@@ -1777,8 +1827,10 @@ type PythonSDKScope struct { // python-sdk (../../:0:0)
 	// field again.
 	refetchID bool
 
-	id   *ID
-	path *string
+	generatedRuffConfig *string
+	id                  *ID
+	path                *string
+	published           *bool
 }
 
 func (r *PythonSDKScope) WithGraphQLQuery(q *querybuilder.Selection) *PythonSDKScope {
@@ -1790,14 +1842,27 @@ func (r *PythonSDKScope) WithGraphQLQuery(q *querybuilder.Selection) *PythonSDKS
 	}
 }
 
-// The workspace with the scope generated: sdk/, clients/core and one member
-// per client written whole, each with a ruff.toml that keeps ruff out of it,
-// a client that is no longer declared deleted, and the SDK-owned entries of
-// the scope file set. Everything else is left as it is.
+// The workspace with the scope generated: one member per client written
+// whole, with a ruff.toml that keeps ruff out of it, a client that is no
+// longer declared deleted, and the SDK-owned entries of the scope file set.
+// sdk/ and clients/core are members too when the libraries are generated, and
+// deleted when they are published. Everything else is left as it is.
 func (r *PythonSDKScope) Generated() *Workspace { // python-sdk (../../:0:0)
 	q := r.query.Select("generated")
 
 	return new(Workspace).WithGraphQLQuery(q)
+}
+
+func (r *PythonSDKScope) GeneratedRuffConfig(ctx context.Context) (string, error) { // python-sdk (../../:0:0)
+	if r.generatedRuffConfig != nil {
+		return *r.generatedRuffConfig, nil
+	}
+	q := r.query.Select("generatedRuffConfig")
+
+	var response string
+
+	q = q.Bind(&response)
+	return response, q.Execute(ctx)
 }
 
 // A unique identifier for this PythonSDKScope.
@@ -1863,6 +1928,21 @@ func (r *PythonSDKScope) Path(ctx context.Context) (string, error) { // python-s
 	q := r.query.Select("path")
 
 	var response string
+
+	q = q.Bind(&response)
+	return response, q.Execute(ctx)
+}
+
+// Whether the scope depends on the libraries its release publishes rather than
+// on generated ones. The temporary global client, `dagger_global`, goes in
+// the generated library, so a scope with it generates both.
+func (r *PythonSDKScope) Published(ctx context.Context) (bool, error) { // python-sdk (../../:0:0)
+	if r.published != nil {
+		return *r.published, nil
+	}
+	q := r.query.Select("published")
+
+	var response bool
 
 	q = q.Bind(&response)
 	return response, q.Execute(ctx)
@@ -2017,6 +2097,11 @@ type PythonSDKOpts struct {
 	// this SDK targets; empty generates for the targeted release.
 	//
 	TargetVersion string // python-sdk (../../:0:0)
+	//
+	// Generate the SDK library and the core client into a scope from this SDK,
+	// instead of depending on the ones published to PyPI for its release.
+	//
+	GenerateLibraries bool // python-sdk (../../:0:0)
 }
 
 // Manage Dagger modules that use the Python SDK.
@@ -2046,6 +2131,10 @@ func (r *Query) PythonSDK(opts ...PythonSDKOpts) *PythonSDK { // python-sdk (../
 		// `targetVersion` optional argument
 		if !querybuilder.IsZeroValue(opts[i].TargetVersion) {
 			q = q.Arg("targetVersion", opts[i].TargetVersion)
+		}
+		// `generateLibraries` optional argument
+		if !querybuilder.IsZeroValue(opts[i].GenerateLibraries) {
+			q = q.Arg("generateLibraries", opts[i].GenerateLibraries)
 		}
 	}
 

@@ -6,6 +6,7 @@ import (
 
 	telemetry "github.com/dagger/otel-go"
 	"github.com/stretchr/testify/require"
+	"go.opentelemetry.io/otel/codes"
 	"go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 
@@ -114,4 +115,22 @@ func TestAroundFuncDeduplicatesUncachedScalarGetters(t *testing.T) {
 			require.Equal(t, 2*tc.spans, spanCount())
 		})
 	}
+}
+
+func TestSocketServerStopSpan(t *testing.T) {
+	recorder := tracetest.NewSpanRecorder()
+	provider := trace.NewTracerProvider(trace.WithSpanProcessor(recorder))
+	for _, cause := range []error{errSocketServerStopped, errSocketListenerLost} {
+		ctx, cancel := context.WithCancelCause(t.Context())
+		ctx, span := provider.Tracer("test").Start(ctx, "web.serve")
+		cancel(cause)
+		err := context.Cause(ctx)
+		EndCallSpan(ctx, span, &err)
+		require.ErrorIs(t, err, cause)
+	}
+	spans := recorder.Ended()
+	require.Len(t, spans, 2)
+	require.NotEqual(t, codes.Error, spans[0].Status().Code)
+	require.True(t, otelprofAttrBool(spans[0], telemetry.CanceledAttr))
+	require.Equal(t, codes.Error, spans[1].Status().Code)
 }

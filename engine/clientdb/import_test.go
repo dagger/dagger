@@ -101,6 +101,71 @@ func TestImportedTraceLifecycle(t *testing.T) {
 	require.Len(t, inspectionStores(t, reopened), 1, "imports are session-local, not persistent exports")
 }
 
+func TestFollowTraceIdleAndClose(t *testing.T) {
+	live, err := NewDBs(t.TempDir()).Open(t.Context(), "live")
+	require.NoError(t, err)
+	live.imports.idleHold = 20 * time.Millisecond
+	defer func() {
+		if live != nil {
+			_ = live.Close()
+		}
+	}()
+	child := Span{SpanID: "child", ParentSpanID: validString("root"), Name: "child"}
+	root := Span{SpanID: "root", Name: "running"}
+	appended, resume := make(chan struct{}), make(chan struct{})
+	stream, started, err := live.FollowTrace("trace", func(ctx context.Context, dst *TraceImport) error {
+		if err := dst.AppendSpans(ctx, []Span{child}); err != nil {
+			return err
+		}
+		close(appended)
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-resume:
+		}
+		if err := dst.AppendSpans(ctx, []Span{root, child}); err != nil {
+			return err
+		}
+		<-ctx.Done()
+		return ctx.Err()
+	})
+	require.NoError(t, err)
+	require.True(t, started)
+	select {
+	case <-appended:
+	case <-stream.Done():
+		t.Fatal(stream.Status().Err)
+	}
+	require.False(t, stream.Status().Following)
+	require.Equal(t, map[string]string{"child": "child"}, stream.Status().Roots)
+	stores, release, err := live.InspectionStores(t.Context())
+	require.NoError(t, err)
+	require.Len(t, stores, 2)
+	require.True(t, stores[1].HasSpan("child"))
+	release()
+	releaseIdleImports(t, live)
+	close(resume)
+	select {
+	case <-stream.Live():
+	case <-stream.Done():
+		t.Fatal(stream.Status().Err)
+	}
+	status := stream.Status()
+	require.True(t, status.Following)
+	require.Equal(t, 2, status.Spans)
+	require.Equal(t, map[string]string{"root": "running"}, status.Roots)
+	stores, release, err = live.InspectionStores(t.Context())
+	require.NoError(t, err)
+	require.Len(t, stores, 2)
+	require.Len(t, stores[1].SpanIDs(), 2)
+	release()
+	dir := live.imports.dir
+	require.NoError(t, live.Close())
+	live = nil
+	require.ErrorIs(t, stream.Status().Err, context.Canceled)
+	require.NoDirExists(t, dir)
+}
+
 // TestImportedTraceReleasedWhenIdle checks that an imported trace nobody
 // reads is closed after the idle hold -- its indexes released -- and that
 // the next reader reopens it from disk, intact, while a reader that holds it

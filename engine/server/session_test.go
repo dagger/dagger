@@ -31,6 +31,7 @@ import (
 	"github.com/dagger/dagger/internal/buildkit/util/flightcontrol"
 	telemetry "github.com/dagger/otel-go"
 	"github.com/opencontainers/go-digest"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/vito/go-sse/sse"
 	"go.opentelemetry.io/otel/attribute"
@@ -215,6 +216,35 @@ func TestNestedTransportRegistrationBindsExactExecAttachables(t *testing.T) {
 	require.NoError(t, err)
 	require.Same(t, bootstrapCaller, caller)
 
+	// Interactive nested CLIs register a fresh identity's own channel. That
+	// must not replace the exec bootstrap, an existing identity, or a channel
+	// that a logical SDK client was already sealed to.
+	cliMetadata := nestedTransportTestMetadata("interactive-cli")
+	cli, err := srv.RegisterNestedCLITransportForExec(ctx, cliMetadata, parent.clientID)
+	require.NoError(t, err)
+	defer cli.Close()
+	sess.clientMu.RLock()
+	cliRecord := sess.clientRecords[cliMetadata.ClientID]
+	sess.clientMu.RUnlock()
+	require.Equal(t, cliMetadata.ClientID, cliRecord.attachablesClientID)
+	require.True(t, cliRecord.ownsAttachables, "the CLI owns the host its attachables serve")
+	require.False(t, cliRecord.attachablesFromExecHelper, "the CLI, not the exec's session helper, registers them")
+	require.False(t, logicalRecord.ownsAttachables)
+	cliCaller := &sessionAttachableCaller{ctx: context.Background()}
+	sess.attachables.callers[cliMetadata.ClientID] = cliCaller
+	caller, err = srv.clientAttachableCaller(ctx, sess.sessionID, cliMetadata.ClientID, true)
+	require.NoError(t, err)
+	require.Same(t, cliCaller, caller)
+	_, err = srv.RegisterNestedCLITransportForExec(ctx, cliMetadata, parent.clientID)
+	require.ErrorContains(t, err, "already registered")
+	_, err = srv.RegisterNestedCLITransportForExec(ctx, logicalMetadata, parent.clientID)
+	require.ErrorContains(t, err, "already registered", "a bound SDK client cannot switch to its own channel")
+	req := httptest.NewRequest(http.MethodGet, engine.SessionAttachablesEndpoint, nil)
+	err = srv.serveSessionAttachables(httptest.NewRecorder(), req, cliRecord)
+	require.ErrorContains(t, err, "already exist")
+	err = srv.serveSessionAttachables(httptest.NewRecorder(), req, logicalRecord)
+	require.ErrorContains(t, err, "cannot register another channel")
+
 	missing := nestedTransportTestMetadata("missing-carrier")
 	_, err = srv.RegisterNestedClientTransportForExec(ctx, missing, parent.clientID, "absent", false)
 	require.ErrorContains(t, err, `attachables client "absent" not found`)
@@ -244,6 +274,11 @@ func TestTelemetryStoresOnlyForClientsThatCanSubscribe(t *testing.T) {
 	require.NoError(t, err)
 	defer cliTransport.Close()
 
+	// An interactive CLI in that exec, serving its own attachables.
+	interactiveTransport, err := srv.RegisterNestedCLITransportForExec(ctx, nestedTransportTestMetadata("interactive-cli"), parent.clientID)
+	require.NoError(t, err)
+	defer interactiveTransport.Close()
+
 	// An in-engine SDK client.
 	sdkTransport, err := srv.RegisterNestedClientTransport(ctx, nestedTransportTestMetadata("sdk"), parent.clientID)
 	require.NoError(t, err)
@@ -256,15 +291,23 @@ func TestTelemetryStoresOnlyForClientsThatCanSubscribe(t *testing.T) {
 
 	sess.clientMu.RLock()
 	unread := map[string]bool{}
+	var owners []string
 	for id, record := range sess.clientRecords {
 		unread[id] = record.telemetryUnread
+		if record.ownsAttachables {
+			owners = append(owners, id)
+		}
 	}
+	// Only the engine's own-attachables registration makes an owner: not an
+	// exec identity bound to itself, nor any nested client's declaration.
+	require.Equal(t, []string{"interactive-cli"}, owners)
 	execRuntime := sess.clientRuntimes["exec"]
 	sess.clientMu.RUnlock()
 	require.Equal(t, map[string]bool{
 		"parent":           false,
 		"exec":             true,
 		"exec-cli":         false,
+		"interactive-cli":  false,
 		"sdk":              true,
 		"with-session-cli": false,
 	}, unread)
@@ -274,6 +317,7 @@ func TestTelemetryStoresOnlyForClientsThatCanSubscribe(t *testing.T) {
 		"exec":             {"parent"},
 		"sdk":              {"parent"},
 		"exec-cli":         {"exec-cli", "parent"},
+		"interactive-cli":  {"interactive-cli", "parent"},
 		"with-session-cli": {"with-session-cli", "parent"},
 	} {
 		route, err := sess.telemetryRouteOriginClientID(origin)
@@ -960,6 +1004,7 @@ func TestClientMetadataBootstrapDeepCloneAndScopeSnapshot(t *testing.T) {
 		WorkspaceEnv:          &workspaceEnv,
 		UseRecipeIDsByDefault: true,
 		SDKEntrypoint:         true,
+		LineageAgent:          "worker",
 	}
 	client := &clientRuntime{clientRecord: &clientRecord{clientID: input.ClientID, accepting: true}}
 	sess := &daggerSession{}
@@ -983,6 +1028,7 @@ func TestClientMetadataBootstrapDeepCloneAndScopeSnapshot(t *testing.T) {
 	require.Equal(t, "main", lookupAgain.Labels["branch"])
 	require.Equal(t, "github.com/acme/extra@v1", lookupAgain.ExtraModules[0].Ref)
 	require.True(t, lookupAgain.SDKEntrypoint)
+	require.Equal(t, "worker", lookupAgain.LineageAgent)
 
 	lease := engine.NewClientLifecycleLease(engine.ClientLeaseRequest, "test", func() {}, nil)
 	scope, err := engine.NewClientScope(client.clientMetadata, lease)
@@ -998,6 +1044,7 @@ func TestClientMetadataBootstrapDeepCloneAndScopeSnapshot(t *testing.T) {
 	require.Equal(t, "ci", *first.WorkspaceEnv)
 	require.True(t, first.UseRecipeIDsByDefault)
 	require.True(t, first.SDKEntrypoint)
+	require.Equal(t, "worker", first.LineageAgent)
 
 	first.Labels["branch"] = "lookup-mutated"
 	first.ExtraModules[0].Ref = "lookup-mutated"
@@ -5590,6 +5637,7 @@ func TestNestedClientMetadataForRequest(t *testing.T) {
 			WorkspaceModuleScope:  "parent-scope",
 			UseRecipeIDsByDefault: true,
 			SDKEntrypoint:         true,
+			LineageAgent:          "worker",
 		}
 	}
 
@@ -5616,6 +5664,7 @@ func TestNestedClientMetadataForRequest(t *testing.T) {
 		require.Empty(t, md.WorkspaceModuleScope)
 		require.True(t, md.UseRecipeIDsByDefault)
 		require.True(t, md.SDKEntrypoint)
+		require.Equal(t, "worker", md.LineageAgent)
 
 		base.AllowedLLMModules[0] = "mutated"
 		require.Equal(t, []string{"parent"}, md.AllowedLLMModules)
@@ -5682,16 +5731,19 @@ func TestNestedClientMetadataForRequest(t *testing.T) {
 		base := baseMetadata()
 		base.UseRecipeIDsByDefault = false
 		base.SDKEntrypoint = false
+		base.LineageAgent = ""
 		forwarded := engine.ClientMetadata{
 			ClientVersion:         "v-test",
 			UseRecipeIDsByDefault: true,
 			SDKEntrypoint:         true,
+			LineageAgent:          "forged",
 		}
 
 		md := nestedClientMetadataForRequest(forwarded.AppendToHTTPHeaders(http.Header{}), base)
 
 		require.False(t, md.UseRecipeIDsByDefault)
 		require.False(t, md.SDKEntrypoint)
+		require.Empty(t, md.LineageAgent)
 	})
 }
 
@@ -6020,6 +6072,61 @@ func TestReadWorkspaceLockRejectsInvalidEntry(t *testing.T) {
 		)
 		require.ErrorContains(t, err, wantErr)
 	})
+}
+
+func TestSessionKeepsRemoteWorkspaceLocks(t *testing.T) {
+	t.Parallel()
+
+	loads := 0
+	pinned := func(digest string) func() (*workspace.Lock, error) {
+		return func() (*workspace.Lock, error) {
+			loads++
+			lock := workspace.NewLock()
+			return lock, lock.SetLookup("", "oci-sha", []any{"alpine:latest"}, digest)
+		}
+	}
+	digestOf := func(lock *workspace.Lock) string {
+		digest, _ := lock.GetLookup("", "oci-sha", []any{"alpine:latest"})
+		return digest
+	}
+	sess := &daggerSession{}
+	tree := remoteLockKey{lockPath: "dagger.lock", root: 1}
+
+	_, err := sess.keptRemoteLock(tree, func() (*workspace.Lock, error) {
+		return nil, errors.New("tree not readable")
+	})
+	require.ErrorContains(t, err, "tree not readable")
+
+	first, err := sess.keptRemoteLock(tree, pinned("sha256:a"))
+	require.NoError(t, err)
+	require.Equal(t, "sha256:a", digestOf(first))
+	require.NoError(t, first.SetLookup("", "oci-sha", []any{"alpine:latest"}, "sha256:changed"))
+
+	second, err := sess.keptRemoteLock(tree, pinned("sha256:never"))
+	require.NoError(t, err)
+	require.Equal(t, "sha256:a", digestOf(second), "a caller changes only its own copy")
+
+	other, err := sess.keptRemoteLock(remoteLockKey{lockPath: "dagger.lock", root: 2}, pinned("sha256:b"))
+	require.NoError(t, err)
+	require.Equal(t, "sha256:b", digestOf(other))
+	require.Equal(t, 2, loads)
+
+	// Lookups made while the lock is being read wait for it. loads is not
+	// guarded: under the race detector, a second load would fail the test.
+	slow := remoteLockKey{lockPath: "dagger.lock", root: 3}
+	var wg sync.WaitGroup
+	for range 10 {
+		wg.Go(func() {
+			lock, err := sess.keptRemoteLock(slow, func() (*workspace.Lock, error) {
+				time.Sleep(10 * time.Millisecond)
+				return pinned("sha256:c")()
+			})
+			assert.NoError(t, err)
+			assert.Equal(t, "sha256:c", digestOf(lock))
+		})
+	}
+	wg.Wait()
+	require.Equal(t, 3, loads)
 }
 
 type fakeWorkspaceLockStateReader struct {

@@ -44,6 +44,7 @@ class Container extends Client\AbstractObject implements Client\IdAble, Exportab
         ?RegistryProtocol $protocol = null,
         ?bool $insecureSkipTlsVerify = false,
         ?bool $noLock = false,
+        ?ContainerRegistryAuthProvider $registryAuthProvider = null,
     ): Container {
         $innerQueryBuilder = new \Dagger\Client\QueryBuilder('from');
         $innerQueryBuilder->setArgument('address', $address);
@@ -61,6 +62,9 @@ class Container extends Client\AbstractObject implements Client\IdAble, Exportab
         }
         if (null !== $noLock) {
         $innerQueryBuilder->setArgument('noLock', $noLock);
+        }
+        if (null !== $registryAuthProvider) {
+        $innerQueryBuilder->setArgument('registryAuthProvider', $registryAuthProvider);
         }
         return new \Dagger\Container($this->client, $this->queryBuilderChain->chain($innerQueryBuilder));
     }
@@ -1051,6 +1055,7 @@ class Container extends Client\AbstractObject implements Client\IdAble, Exportab
         ?RegistryProtocol $protocol = null,
         ?bool $insecureSkipTlsVerify = false,
         ?int $sourceDateEpoch = null,
+        ?ContainerRegistryAuthProvider $registryAuthProvider = null,
     ): string {
         $leafQueryBuilder = new \Dagger\Client\QueryBuilder('publish');
         $leafQueryBuilder->setArgument('address', $address);
@@ -1074,6 +1079,9 @@ class Container extends Client\AbstractObject implements Client\IdAble, Exportab
         }
         if (null !== $sourceDateEpoch) {
         $leafQueryBuilder->setArgument('sourceDateEpoch', $sourceDateEpoch);
+        }
+        if (null !== $registryAuthProvider) {
+        $leafQueryBuilder->setArgument('registryAuthProvider', $registryAuthProvider);
         }
         return (string)$this->queryLeaf($leafQueryBuilder, 'publish');
     }
@@ -1270,6 +1278,7 @@ class Container extends Client\AbstractObject implements Client\IdAble, Exportab
         ?NetworkProtocol $protocol = null,
         ?string $description = null,
         ?bool $experimentalSkipHealthcheck = false,
+        ?string $name = null,
     ): Container {
         $innerQueryBuilder = new \Dagger\Client\QueryBuilder('withExposedPort');
         $innerQueryBuilder->setArgument('port', $port);
@@ -1281,6 +1290,9 @@ class Container extends Client\AbstractObject implements Client\IdAble, Exportab
         }
         if (null !== $experimentalSkipHealthcheck) {
         $innerQueryBuilder->setArgument('experimentalSkipHealthcheck', $experimentalSkipHealthcheck);
+        }
+        if (null !== $name) {
+        $innerQueryBuilder->setArgument('name', $name);
         }
         return new \Dagger\Container($this->client, $this->queryBuilderChain->chain($innerQueryBuilder));
     }
@@ -1295,6 +1307,30 @@ class Container extends Client\AbstractObject implements Client\IdAble, Exportab
         if (null !== $protocol) {
         $innerQueryBuilder->setArgument('protocol', $protocol);
         }
+        return new \Dagger\Container($this->client, $this->queryBuilderChain->chain($innerQueryBuilder));
+    }
+
+    /**
+     * Expose a unix socket when the container runs as a service. An OCI label keeps it, so that a published image keeps it.
+     *
+     * The service gets an endpoint for it, named for its file name without extension: "/run/docker.sock" is "docker".
+     *
+     * The service is ready only when the socket accepts connections.
+     */
+    public function withExposedUnixSocket(string $path): Container
+    {
+        $innerQueryBuilder = new \Dagger\Client\QueryBuilder('withExposedUnixSocket');
+        $innerQueryBuilder->setArgument('path', $path);
+        return new \Dagger\Container($this->client, $this->queryBuilderChain->chain($innerQueryBuilder));
+    }
+
+    /**
+     * Unexpose a previously exposed unix socket.
+     */
+    public function withoutExposedUnixSocket(string $path): Container
+    {
+        $innerQueryBuilder = new \Dagger\Client\QueryBuilder('withoutExposedUnixSocket');
+        $innerQueryBuilder->setArgument('path', $path);
         return new \Dagger\Container($this->client, $this->queryBuilderChain->chain($innerQueryBuilder));
     }
 
@@ -1518,6 +1554,47 @@ class Container extends Client\AbstractObject implements Client\IdAble, Exportab
     }
 
     /**
+     * Turn the container into a stdio server: an endpoint that starts a new process for each connection.
+     *
+     * The connection is the stdin and the stdout of the process. Its stderr goes to the logs.
+     *
+     * When the process exits with an error, the connection is aborted with that error.
+     */
+    public function asStdioServer(
+        ?array $args = [],
+        ?bool $useEntrypoint = false,
+        ?bool $disableDaggerInDagger = false,
+        ?bool $daggerInDaggerNewSession = false,
+        ?bool $insecureRootCapabilities = false,
+        ?bool $expand = false,
+        ?bool $noInit = false,
+    ): ServiceEndpoint {
+        $innerQueryBuilder = new \Dagger\Client\QueryBuilder('asStdioServer');
+        if (null !== $args) {
+        $innerQueryBuilder->setArgument('args', $args);
+        }
+        if (null !== $useEntrypoint) {
+        $innerQueryBuilder->setArgument('useEntrypoint', $useEntrypoint);
+        }
+        if (null !== $disableDaggerInDagger) {
+        $innerQueryBuilder->setArgument('disableDaggerInDagger', $disableDaggerInDagger);
+        }
+        if (null !== $daggerInDaggerNewSession) {
+        $innerQueryBuilder->setArgument('daggerInDaggerNewSession', $daggerInDaggerNewSession);
+        }
+        if (null !== $insecureRootCapabilities) {
+        $innerQueryBuilder->setArgument('insecureRootCapabilities', $insecureRootCapabilities);
+        }
+        if (null !== $expand) {
+        $innerQueryBuilder->setArgument('expand', $expand);
+        }
+        if (null !== $noInit) {
+        $innerQueryBuilder->setArgument('noInit', $noInit);
+        }
+        return new \Dagger\ServiceEndpoint($this->client, $this->queryBuilderChain->chain($innerQueryBuilder));
+    }
+
+    /**
      * Starts a Service and creates a tunnel that forwards traffic from the caller's network to that service.
      *
      * Be sure to set any exposed ports before calling this api.
@@ -1533,6 +1610,7 @@ class Container extends Client\AbstractObject implements Client\IdAble, Exportab
         ?bool $insecureRootCapabilities = false,
         ?bool $expand = false,
         ?bool $noInit = false,
+        ?bool $allInterfaces = false,
     ): void {
         $leafQueryBuilder = new \Dagger\Client\QueryBuilder('up');
         if (null !== $random) {
@@ -1565,6 +1643,28 @@ class Container extends Client\AbstractObject implements Client\IdAble, Exportab
         if (null !== $noInit) {
         $leafQueryBuilder->setArgument('noInit', $noInit);
         }
+        if (null !== $allInterfaces) {
+        $leafQueryBuilder->setArgument('allInterfaces', $allInterfaces);
+        }
         $this->queryLeaf($leafQueryBuilder, 'up');
+    }
+
+    /**
+     * Set an environment variable to the URL of an endpoint of a bound service, for example "http://http.api:8080".
+     */
+    public function withServiceEndpointVariable(
+        string $name,
+        string $alias,
+        string $endpoint,
+        ?string $scheme = '',
+    ): Container {
+        $innerQueryBuilder = new \Dagger\Client\QueryBuilder('withServiceEndpointVariable');
+        $innerQueryBuilder->setArgument('name', $name);
+        $innerQueryBuilder->setArgument('alias', $alias);
+        $innerQueryBuilder->setArgument('endpoint', $endpoint);
+        if (null !== $scheme) {
+        $innerQueryBuilder->setArgument('scheme', $scheme);
+        }
+        return new \Dagger\Container($this->client, $this->queryBuilderChain->chain($innerQueryBuilder));
     }
 }

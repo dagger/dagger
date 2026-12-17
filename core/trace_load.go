@@ -7,9 +7,11 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/dagger/dagger/dagql"
 	"github.com/dagger/dagger/dagql/dagui"
+	"github.com/dagger/dagger/engine"
 	"github.com/dagger/dagger/engine/clientdb"
 	enginetel "github.com/dagger/dagger/engine/telemetry"
 	"github.com/dagger/dagger/internal/cloud"
@@ -53,55 +55,120 @@ func (m *MCP) loadTraceTool(srv *dagql.Server) LLMToolFunc {
 			return nil, err
 		}
 		defer store.Close()
-		return loadCloudTrace(ctx, store, id, client.FetchTrace)
+		// Don't retain a tool call's values for the life of the session. Only
+		// the IDs are needed to bind a new fetch to session shutdown, which
+		// can precede the final store close (e.g. a draining forwarder).
+		server := query.Server
+		identity := &engine.ClientMetadata{SessionID: meta.SessionID, ClientID: meta.ClientID}
+		return loadCloudTrace(ctx, store, id, func(storeCtx context.Context, id string, sink cloud.TraceImportSink) error {
+			session, err := server.SessionScopedContext(engine.ContextWithClientMetadata(context.Background(), identity))
+			if err != nil {
+				return err
+			}
+			fetchCtx, cancel := context.WithCancel(session)
+			defer cancel()
+			stop := context.AfterFunc(storeCtx, cancel)
+			defer stop()
+			return client.FetchTrace(fetchCtx, id, sink)
+		})
 	})
 }
 
 type cloudTraceFetch func(context.Context, string, cloud.TraceImportSink) error
 
 func loadCloudTrace(ctx context.Context, store *clientdb.DB, id string, fetch cloudTraceFetch) (string, error) {
-	imported, err := store.ImportTrace(ctx, id, func(dst *clientdb.DB) error {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	stream, started, err := store.FollowTrace(id, func(ctx context.Context, dst *clientdb.TraceImport) error {
 		sink := &inspectionTraceSink{db: dst, traceID: id}
 		sink.spans = enginetel.NewTraceImporter(enginetel.TraceImportSinks{Spans: inspectionSpanExporter{dst}})
 		// Inspection zooms the imported root, rather than embedding it under
 		// live work. Preserve its children instead of promoting only reveals.
 		sink.spans.KeepRoots = true
-		if err := fetch(ctx, id, sink); err != nil {
+		err := fetch(ctx, id, sink)
+		if err == nil {
+			err = sink.spans.Seal(ctx)
+		}
+		if err != nil {
 			// Cloud errors may contain response bodies or credential-refresh details.
 			// Keep those out of model-visible errors, including nested tool reports.
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
-			return fmt.Errorf("could not load trace %s from Dagger Cloud; check authentication, trace access and network connectivity; no data was imported", id)
-		}
-		if len(dst.SpanIDs()) == 0 {
-			return fmt.Errorf("trace %s contains no spans; no data was imported", id)
+			return fmt.Errorf("could not load trace %s from Dagger Cloud; check authentication, trace access and network connectivity", id)
 		}
 		return nil
 	})
 	if err != nil {
 		return "", err
 	}
-	defer imported.Close()
-	rows, err := imported.SelectSpansLatest(ctx, imported.SpanIDs())
-	if err != nil {
-		return "", err
-	}
-	var roots []string
-	for _, row := range rows {
-		if !row.ParentSpanID.Valid || !imported.HasSpan(row.ParentSpanID.String) {
-			roots = append(roots, fmt.Sprintf("%s  %s", row.SpanID, row.Name))
+	if started {
+		waitForTrace(ctx, stream)
+		if err := ctx.Err(); err != nil {
+			return "", err
 		}
 	}
+	return describeTraceImport(id, stream.Status())
+}
+
+// Cloud has no caught-up marker. Give an already finished capture (including
+// a crashed one with unfinished roots) a chance to reach its terminal frames.
+// Bound even the wait for the first span. Only the initiating call waits.
+func waitForTrace(ctx context.Context, stream *clientdb.TraceImport) {
+	deadline := time.After(3 * time.Second)
+	select {
+	case <-ctx.Done():
+	case <-stream.Done():
+	case <-deadline:
+	case <-stream.Live():
+		select {
+		case <-ctx.Done():
+		case <-stream.Done():
+		case <-deadline:
+		case <-time.After(300 * time.Millisecond):
+		}
+	}
+}
+
+func describeTraceImport(id string, status clientdb.TraceImportStatus) (string, error) {
+	if status.Err != nil {
+		detail := "no data was imported"
+		if status.Discarded {
+			detail = "partial data was discarded; previous inspection results may be incomplete"
+		}
+		return "", fmt.Errorf("%w; %s. Call LoadTrace again to retry", status.Err, detail)
+	}
+	var roots []string
+	for span, name := range status.Roots {
+		roots = append(roots, fmt.Sprintf("%s  %s", span, name))
+	}
 	sort.Strings(roots)
-	return fmt.Sprintf("Loaded trace %s (%d spans) for inspection in this session. Historical spans are not live work; no recipes or agents were executed or restored. Repeated loads reuse this snapshot.\nRoots:\n%s\nUse ReadTrace(span: <root>, view: \"report\" | \"inspect\" | \"timings\"), ReadTrace(view: \"agents\") then ReadTrace(agent: <handle>, view: \"transcript\") for agent conversations, ReadLogs, FindSpans, FindCalls, or InspectCall. Searches include live and loaded traces.", id, len(rows), strings.Join(roots, "\n")), nil
+	if len(roots) == 0 {
+		roots = append(roots, "(none available)")
+	}
+	var summary string
+	if status.Complete {
+		summary = fmt.Sprintf("Loaded trace %s (%d spans) for inspection in this session. Historical spans are not live work; no recipes or agents were executed or restored. Repeated loads reuse this snapshot.", id, status.Spans)
+	} else {
+		state := "Still loading in the background; it is not yet clear whether the trace is running."
+		if status.Following {
+			state = "Warning: a root span is still running. Following the trace in the background."
+		}
+		unit := "spans"
+		if status.Spans == 1 {
+			unit = "span"
+		}
+		summary = fmt.Sprintf("Trace %s (%d %s so far). %s Inspection results are partial and may change. Call LoadTrace again for status.", id, status.Spans, unit, state)
+	}
+	return summary + "\nRoots:\n" + strings.Join(roots, "\n") + "\nUse ReadTrace(span: <root>, view: \"report\" | \"inspect\" | \"timings\"), ReadTrace(view: \"agents\") then ReadTrace(agent: <handle>, view: \"transcript\") for agent conversations, ReadLogs, FindSpans, FindCalls, or InspectCall. Searches include live and loaded traces.", nil
 }
 
 // Only inspection readers see this sink's store; nothing is sent through live
 // session exporters or back to Cloud. The shared importer seals unfinished
 // spans. Preserve logs directly as protobuf, especially binary call payloads.
 type inspectionTraceSink struct {
-	db      *clientdb.DB
+	db      *clientdb.TraceImport
 	traceID string
 	spans   *enginetel.TraceImporter
 }
@@ -119,7 +186,8 @@ func (s *inspectionTraceSink) ImportSpans(ctx context.Context, req *coltracepb.E
 	return s.spans.ImportSpans(ctx, req)
 }
 
-func (s *inspectionTraceSink) ImportLogs(_ context.Context, req *collogspb.ExportLogsServiceRequest) error {
+func (s *inspectionTraceSink) ImportLogs(ctx context.Context, req *collogspb.ExportLogsServiceRequest) error {
+	var rows []clientdb.Log
 	for _, resource := range req.GetResourceLogs() {
 		res, err := proto.Marshal(resource.GetResource())
 		if err != nil {
@@ -130,7 +198,6 @@ func (s *inspectionTraceSink) ImportLogs(_ context.Context, req *collogspb.Expor
 			if err != nil {
 				return err
 			}
-			rows := make([]clientdb.Log, 0, len(scope.GetLogRecords()))
 			for _, rec := range scope.GetLogRecords() {
 				tid := hex.EncodeToString(rec.GetTraceId())
 				if tid != "" && tid != s.traceID {
@@ -157,12 +224,9 @@ func (s *inspectionTraceSink) ImportLogs(_ context.Context, req *collogspb.Expor
 					InstrumentationScope: instr,
 				})
 			}
-			if _, err := s.db.AppendLogs(rows); err != nil {
-				return err
-			}
 		}
 	}
-	return nil
+	return s.db.AppendLogs(ctx, rows)
 }
 
 // The inspection tools do not consume metrics; still drain the stream so a
@@ -170,12 +234,16 @@ func (s *inspectionTraceSink) ImportLogs(_ context.Context, req *collogspb.Expor
 func (s *inspectionTraceSink) ImportMetrics(context.Context, *colmetricspb.ExportMetricsServiceRequest) error {
 	return nil
 }
-func (s *inspectionTraceSink) Seal(ctx context.Context) error { return s.spans.Seal(ctx) }
 
-type inspectionSpanExporter struct{ db *clientdb.DB }
+// FetchTrace calls Seal even on failure. Defer synthetic ends until the
+// caller knows all three streams reached their terminal frames successfully.
+func (s *inspectionTraceSink) Seal(context.Context) error { return nil }
+
+type inspectionSpanExporter struct{ db *clientdb.TraceImport }
 
 func (e inspectionSpanExporter) Shutdown(context.Context) error { return nil }
-func (e inspectionSpanExporter) ExportSpans(_ context.Context, spans []sdktrace.ReadOnlySpan) error {
+func (e inspectionSpanExporter) ExportSpans(ctx context.Context, spans []sdktrace.ReadOnlySpan) error {
+	rows := make([]clientdb.Span, 0, len(spans))
 	for _, resource := range telemetry.SpansToPB(spans) {
 		res, err := proto.Marshal(resource.GetResource())
 		if err != nil {
@@ -186,7 +254,6 @@ func (e inspectionSpanExporter) ExportSpans(_ context.Context, spans []sdktrace.
 			if err != nil {
 				return err
 			}
-			rows := make([]clientdb.Span, 0, len(scope.GetSpans()))
 			for _, span := range scope.GetSpans() {
 				attrs, err := clientdb.MarshalProtoList(span.GetAttributes())
 				if err != nil {
@@ -216,7 +283,7 @@ func (e inspectionSpanExporter) ExportSpans(_ context.Context, spans []sdktrace.
 					Kind:                   trace.SpanKind(span.GetKind()).String(),
 					Flags:                  int64(span.GetFlags()),
 					StartTime:              int64(span.GetStartTimeUnixNano()),
-					EndTime:                sql.NullInt64{Int64: int64(span.GetEndTimeUnixNano()), Valid: span.GetEndTimeUnixNano() >= span.GetStartTimeUnixNano()},
+					EndTime:                sql.NullInt64{Int64: int64(span.GetEndTimeUnixNano()), Valid: int64(span.GetEndTimeUnixNano()) >= int64(span.GetStartTimeUnixNano())},
 					Attributes:             attrs,
 					Events:                 events,
 					Links:                  links,
@@ -229,12 +296,9 @@ func (e inspectionSpanExporter) ExportSpans(_ context.Context, spans []sdktrace.
 					DroppedLinksCount:      int64(span.GetDroppedLinksCount()),
 				})
 			}
-			if _, err := e.db.AppendSpans(rows); err != nil {
-				return err
-			}
 		}
 	}
-	return nil
+	return e.db.AppendSpans(ctx, rows)
 }
 
 // Preserve the first received snapshot when a search combines stores: the

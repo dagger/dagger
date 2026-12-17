@@ -15,6 +15,7 @@ import (
 
 	"github.com/dagger/dagger/core"
 	"github.com/dagger/dagger/core/dagaddress"
+	"github.com/dagger/dagger/core/internal/legacyref"
 	"github.com/dagger/dagger/core/workspace"
 	"github.com/dagger/dagger/dagql"
 	"github.com/dagger/dagger/engine"
@@ -43,16 +44,22 @@ func resolveModuleRef(ctx context.Context, address *core.Address, typeName strin
 	if err != nil {
 		return true, err
 	}
+	caller := ctx
 	ctx, err = withWorkspaceClientContext(ctx, ws.Self())
 	if err != nil {
 		return true, err
 	}
 	ctx = core.WorkspaceToContext(ctx, ws)
-	artifact, err := resolveWorkspaceArtifact(ctx, ws, parsed, addr)
+	old := legacyref.From(addr, parsed)
+	include := old.Include()
+	artifact, schema, err := resolveWorkspaceArtifactIn(ctx, ws, parsed, addr, include)
+	if include != nil && errors.Is(err, core.ErrNoArtifactMatch) {
+		artifact, schema, err = resolveWorkspaceArtifactIn(ctx, ws, parsed, addr, nil)
+	}
 	if err != nil {
 		return true, err
 	}
-	if err := artifact.AssertType(parsed.Types); err != nil {
+	if err := artifact.AssertType(ctx, parsed.Types); err != nil {
 		return true, fmt.Errorf("resolve %q: %w", addr, err)
 	}
 	if artifact.TypeName != typeName {
@@ -61,7 +68,7 @@ func resolveModuleRef(ctx context.Context, address *core.Address, typeName strin
 
 	// Detect cycles on the canonical address, so spellings of one artifact
 	// cannot evade the guard during nested module construction.
-	normalized, err := artifact.URI(core.ArtifactURIOpts{DimensionKeys: true, Full: true})
+	normalized, err := artifact.URI(false)
 	if err != nil {
 		return true, err
 	}
@@ -72,6 +79,9 @@ func resolveModuleRef(ctx context.Context, address *core.Address, typeName strin
 
 	if err := artifact.Evaluate(ctx, dest); err != nil {
 		return true, fmt.Errorf("resolve %q: %w", addr, err)
+	}
+	if old != nil {
+		old.Resolved(caller, ws, ws.Self().Address, typeName, old.Message(normalized, schema.AllPaths, schema.CompleteSchema, typeName))
 	}
 	return true, nil
 }
@@ -94,36 +104,20 @@ func hasModuleRefScope(address *core.Address) bool {
 	return address.BoundWorkspace.Self() != nil || dagaddress.IsAddress(address.Value)
 }
 
-// resolveWorkspaceArtifact is Workspace.artifacts(include: [path]).filterUri(uri).one().
-// The include pattern narrows module loading to the module the path names.
-// typeName is the expected type, which may name the type key holding the path.
-// A short type key names no module, so when the narrowed load matches nothing,
-// resolve against every module.
-func resolveWorkspaceArtifact(ctx context.Context, ws dagql.ObjectResult[*core.Workspace], parsed *dagaddress.Address, uri string) (*core.Artifact, error) {
-	path := parsed.Path
-
-	if path != "" {
-		artifact, err := resolveWorkspaceArtifactIn(ctx, ws, parsed, uri, []string{path})
-		if !errors.Is(err, core.ErrNoArtifactMatch) {
-			return artifact, err
-		}
-	}
-	return resolveWorkspaceArtifactIn(ctx, ws, parsed, uri, nil)
-}
-
-func resolveWorkspaceArtifactIn(ctx context.Context, ws dagql.ObjectResult[*core.Workspace], parsed *dagaddress.Address, uri string, include []string) (*core.Artifact, error) {
-	artifacts, err := (&workspaceSchema{}).collectArtifacts(ctx, ws, include)
+func resolveWorkspaceArtifactIn(ctx context.Context, ws dagql.ObjectResult[*core.Workspace], parsed *dagaddress.Address, uri string, include []string) (*core.Artifact, *core.Artifacts, error) {
+	// Share discovery across calls that resolve an address in this session.
+	artifacts, err := (&workspaceSchema{}).sessionArtifacts(ctx, ws, include)
 	if err != nil {
-		return nil, fmt.Errorf("resolve %q: %w", uri, err)
+		return nil, nil, fmt.Errorf("resolve %q: %w", uri, err)
 	}
 	if err := checkArtifactAddressWorkspace(artifacts.Entries, parsed, uri); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	artifact, err := artifacts.ResolveURI(ctx, parsed, expandArtifacts)
+	artifact, err := artifacts.ResolveURI(ctx, parsed)
 	if err != nil {
-		return nil, fmt.Errorf("resolve %q: %w", uri, err)
+		return nil, nil, fmt.Errorf("resolve %q: %w", uri, err)
 	}
-	return artifact, nil
+	return artifact, artifacts, nil
 }
 
 // resolveLegacyModuleRef retains the current-client lookup and single-field
@@ -321,11 +315,11 @@ func isBareRefShaped(addr string) bool {
 // bare-ref-shaped addresses. Kept identical between the .service() and
 // .container() decoders.
 func moduleRefHint(address *core.Address) string {
-	module, function, _ := strings.Cut(address.Value, ":")
+	module, _, _ := strings.Cut(address.Value, ":")
 	if address.BoundWorkspace.Self() == nil {
 		return fmt.Sprintf("no installed module matches %q; check the [modules.X] keys in dagger.toml", module)
 	}
-	return fmt.Sprintf("if you meant to wire in another module's output, write it as a DAG address: dag://%s/%s", module, function)
+	return "to use another module's output, run 'dagger list -a -f link' and copy its DAG link"
 }
 
 type addressSchema struct{}
@@ -1251,7 +1245,7 @@ func (s *addressSchema) workspace(
 	if matched, err := resolveModuleRef(ctx, r.Self(), "Workspace", &inst); matched {
 		return inst, err
 	}
-	return inst, fmt.Errorf("workspace address %q must be a DAG address such as dag://<module>/<function>", addr)
+	return inst, fmt.Errorf("workspace address %q must be a DAG address such as dag://#Provider.workspace", addr)
 }
 
 func (s *addressSchema) volume(

@@ -7,6 +7,8 @@ import (
 
 	"github.com/dagger/dagger/core"
 	"github.com/dagger/dagger/dagql"
+	"github.com/dagger/dagger/dagql/call"
+	"github.com/dagger/dagger/engine"
 	"github.com/dagger/dagger/engine/slog"
 )
 
@@ -51,6 +53,35 @@ func (s *serviceSchema) Install(srv *dagql.Server) {
 				),
 			),
 
+		dagql.NodeFunc("asStdioServer", s.containerAsStdioServer).
+			View(serviceEndpointsView).
+			Doc(`Turn the container into a stdio server: an endpoint that starts a new process for each connection.`,
+				`The connection is the stdin and the stdout of the process. Its stderr goes to the logs.`,
+				`When the process exits with an error, the connection is aborted with that error.`).
+			Args(
+				dagql.Arg("args").Doc(
+					`Command to run instead of the container's default command (e.g., ["node", "mcp-server.js"]).`,
+					`If empty, the container's default command is used.`),
+				dagql.Arg("useEntrypoint").Doc(
+					`If the container has an entrypoint, prepend it to the args.`),
+				disableNestingArg,
+				// Keep the shared asService field confined to legacy views.
+				// asStdioServer exists only in newer views.
+				legacyNestingArg,
+				newSessionNestingArg,
+				dagql.Arg("insecureRootCapabilities").Doc(
+					`Execute the command with all root capabilities. This is similar to
+					running a command with "sudo" or executing "docker run" with the
+					"--privileged" flag. Containerization does not provide any security
+					guarantees when using this option. It should only be used when
+					absolutely necessary and only with trusted commands.`),
+				dagql.Arg("expand").Doc(
+					`Replace "${VAR}" or "$VAR" in the args according to the current `+
+						`environment variables defined in the container (e.g. "/$VAR/foo").`),
+				dagql.Arg("noInit").Doc(
+					`If set, skip the automatic init process injected into containers by default.`),
+			),
+
 		dagql.NodeFunc("up", s.containerUpLegacy).
 			View(BeforeVersion("v0.15.2")).
 			DoNotCache("Starts a host tunnel, possibly with ports that change each time it's started.").
@@ -60,6 +91,7 @@ func (s *serviceSchema) Install(srv *dagql.Server) {
 				dagql.Arg("ports").Doc(`List of frontend/backend port mappings to forward.`,
 					`Frontend is the port accepting traffic on the host, backend is the service port.`),
 				dagql.Arg("random").Doc(`Bind each tunnel port to a random port on the host.`),
+				dagql.Arg("allInterfaces").View(serviceEndpointsView).Doc(`Listen on all host interfaces (0.0.0.0). Other machines can then connect to the forwarded ports.`),
 			),
 
 		dagql.NodeFunc("up", s.containerUp).
@@ -94,6 +126,7 @@ func (s *serviceSchema) Install(srv *dagql.Server) {
 					`This should only be used if the user requires that their exec process be the
 					pid 1 process in the container. Otherwise it may result in unexpected behavior.`,
 				),
+				dagql.Arg("allInterfaces").View(serviceEndpointsView).Doc(`Listen on all host interfaces (0.0.0.0). Other machines can then connect to the forwarded ports.`),
 			),
 	}.Install(srv)
 
@@ -116,6 +149,7 @@ func (s *serviceSchema) Install(srv *dagql.Server) {
 			Args(dagql.Arg("declared").Doc("Return only container ports declared before startup. Other service types return an empty list.").View(AfterVersion("v1.0.0-0"))),
 
 		dagql.NodeFunc("endpoint", s.endpoint).
+			View(BeforeVersion(engine.ServiceEndpointsVersion)).
 			DoNotCache("A tunnel service's endpoint can change if tunnel service is restarted.").
 			Doc(`Retrieves an endpoint that clients can use to reach this container.`,
 				`If no port is specified, the first exposed port is used. If none exist an error is returned.`,
@@ -137,6 +171,7 @@ func (s *serviceSchema) Install(srv *dagql.Server) {
 				dagql.Arg("ports").Doc(`List of frontend/backend port mappings to forward.`,
 					`Frontend is the port accepting traffic on the host, backend is the service port.`),
 				dagql.Arg("random").Doc(`Bind each tunnel port to a random port on the host.`),
+				dagql.Arg("allInterfaces").View(serviceEndpointsView).Doc(`Listen on all host interfaces (0.0.0.0). Other machines can then connect to the forwarded ports.`),
 			),
 
 		dagql.NodeFunc("stop", s.stop).
@@ -326,6 +361,29 @@ func (s *serviceSchema) containerUp(ctx context.Context, ctr dagql.ObjectResult[
 		return res, fmt.Errorf("failed to get Dagger server: %w", err)
 	}
 
+	inputs := asServiceInputs(ctx, args.ContainerAsServiceArgs)
+
+	var svc dagql.ObjectResult[*core.Service]
+	curCall := dagql.CurrentCall(ctx)
+	if curCall == nil {
+		return res, fmt.Errorf("current call is nil")
+	}
+	err = srv.Select(ctx, ctr, &svc,
+		dagql.Selector{
+			Field: "asService",
+			View:  curCall.View,
+			Args:  inputs,
+		},
+	)
+	if err != nil {
+		return res, err
+	}
+
+	return s.up(ctx, svc, args.UpArgs)
+}
+
+// asServiceInputs returns the arguments of Container.asService for args.
+func asServiceInputs(ctx context.Context, args core.ContainerAsServiceArgs) []dagql.NamedInput {
 	var inputs []dagql.NamedInput
 	if args.Args != nil {
 		inputs = append(inputs, dagql.NamedInput{
@@ -372,24 +430,7 @@ func (s *serviceSchema) containerUp(ctx context.Context, ctr dagql.ObjectResult[
 			Value: dagql.Boolean(true),
 		})
 	}
-
-	var svc dagql.ObjectResult[*core.Service]
-	curCall := dagql.CurrentCall(ctx)
-	if curCall == nil {
-		return res, fmt.Errorf("current call is nil")
-	}
-	err = srv.Select(ctx, ctr, &svc,
-		dagql.Selector{
-			Field: "asService",
-			View:  curCall.View,
-			Args:  inputs,
-		},
-	)
-	if err != nil {
-		return res, err
-	}
-
-	return s.up(ctx, svc, args.UpArgs)
+	return inputs
 }
 
 func (s *serviceSchema) containerUpLegacy(ctx context.Context, ctr dagql.ObjectResult[*core.Container], args UpArgs) (res dagql.Nullable[core.Void], _ error) {
@@ -553,8 +594,9 @@ func (s *serviceSchema) terminal(ctx context.Context, parent dagql.ObjectResult[
 }
 
 type UpArgs struct {
-	Ports  []dagql.InputObject[core.PortForward] `default:"[]"`
-	Random bool                                  `default:"false"`
+	AllInterfaces bool                                  `default:"false"`
+	Ports         []dagql.InputObject[core.PortForward] `default:"[]"`
+	Random        bool                                  `default:"false"`
 }
 
 const InstrumentationLibrary = "dagger.io/engine.schema"
@@ -571,6 +613,10 @@ func (s *serviceSchema) up(ctx context.Context, svc dagql.ObjectResult[*core.Ser
 		return res, fmt.Errorf("service ID: %w", err)
 	}
 
+	if svc.Self().Composite {
+		return s.upEndpoints(ctx, svc, args)
+	}
+
 	useNative := !args.Random && len(args.Ports) == 0
 
 	var hostSvc dagql.Result[*core.Service]
@@ -580,10 +626,13 @@ func (s *serviceSchema) up(ctx context.Context, svc dagql.ObjectResult[*core.Ser
 		},
 		dagql.Selector{
 			Field: "tunnel",
+			// The form of Host.tunnel that returns a Service.
+			View: call.View("v1.0.0-beta.32"),
 			Args: []dagql.NamedInput{
 				{Name: "service", Value: dagql.NewID[*core.Service](svcID)},
 				{Name: "ports", Value: dagql.ArrayInput[dagql.InputObject[core.PortForward]](args.Ports)},
 				{Name: "native", Value: dagql.Boolean(useNative)},
+				{Name: "allInterfaces", Value: dagql.Boolean(args.AllInterfaces)},
 			},
 		},
 	)
@@ -609,6 +658,10 @@ func (s *serviceSchema) up(ctx context.Context, svc dagql.ObjectResult[*core.Ser
 
 	slog := slog.SpanLogger(ctx, InstrumentationLibrary)
 
+	host := "localhost"
+	if serviceEndpointsView.Contains(srv.View) {
+		host = "127.0.0.1"
+	}
 	for _, port := range runningSvc.Ports {
 		httpKey, httpMsg := "http_url", "http://%s:%d"
 		if port.Port == 443 {
@@ -618,7 +671,7 @@ func (s *serviceSchema) up(ctx context.Context, svc dagql.ObjectResult[*core.Ser
 			"tunnel started",
 			"port", port.Port,
 			"protocol", port.Protocol.Network(),
-			httpKey, fmt.Sprintf(httpMsg, "localhost", port.Port),
+			httpKey, fmt.Sprintf(httpMsg, host, port.Port),
 			"description", *port.Description,
 		)
 	}
@@ -627,4 +680,134 @@ func (s *serviceSchema) up(ctx context.Context, svc dagql.ObjectResult[*core.Ser
 	<-ctx.Done()
 
 	return void, nil
+}
+
+// upService translates the existing Service.up flags into endpoint selections.
+// With --random and no mappings, change every TCP binding to port zero.
+func upService(ctx context.Context, srv *dagql.Server, source dagql.ObjectResult[*core.Service], ports []core.PortForward) (dagql.ObjectResult[*core.Service], error) {
+	var result dagql.ObjectResult[*core.Service]
+	eps, err := core.ServiceEndpoints(ctx, source)
+	if err != nil {
+		return result, err
+	}
+	if len(ports) == 0 {
+		result = source
+		for _, ep := range eps {
+			if ep.Endpoint.EffectiveTCPPort() == nil {
+				continue
+			}
+			if err := srv.Select(ctx, result, &result, dagql.Selector{Field: "withTcpPort", Args: []dagql.NamedInput{
+				{Name: "name", Value: dagql.String(ep.Name)}, {Name: "port", Value: dagql.Int(0)},
+			}}); err != nil {
+				return result, err
+			}
+		}
+		return result, nil
+	}
+	if err := srv.Select(ctx, srv.Root(), &result, dagql.Selector{Field: "service"}); err != nil {
+		return result, err
+	}
+	for _, ep := range eps {
+		if ep.Endpoint.ForwardLevel == core.ForwardLevelIP {
+			if err := srv.Select(ctx, source, &source, dagql.Selector{Field: "withoutEndpoint", Args: []dagql.NamedInput{{Name: "name", Value: dagql.String(ep.Name)}}}); err != nil {
+				return result, err
+			}
+		}
+	}
+	seen := map[int]bool{}
+	for i, pf := range ports {
+		if pf.Protocol != "" && pf.Protocol != core.NetworkProtocolTCP {
+			return result, fmt.Errorf("only TCP ports can be forwarded")
+		}
+		port := 0
+		if pf.Frontend != nil {
+			port = *pf.Frontend
+		}
+		if port != 0 && seen[port] {
+			return result, fmt.Errorf("duplicate mapped frontend port %d", port)
+		}
+		seen[port] = true
+		var endpoint dagql.ObjectResult[*core.ServiceEndpoint]
+		if err := srv.Select(ctx, source, &endpoint,
+			dagql.Selector{Field: "endpointByPort", Args: []dagql.NamedInput{{Name: "port", Value: dagql.Int(pf.Backend)}}},
+			dagql.Selector{Field: "withTcpPort", Args: []dagql.NamedInput{{Name: "port", Value: dagql.Int(port)}}},
+		); err != nil {
+			return result, err
+		}
+		id, err := endpoint.ID()
+		if err != nil {
+			return result, err
+		}
+		// A backend may have several bindings, including several free ports.
+		if err := srv.Select(ctx, result, &result, dagql.Selector{Field: "withEndpoint", Args: []dagql.NamedInput{
+			{Name: "name", Value: dagql.String(fmt.Sprintf("binding-%d", i))},
+			{Name: "endpoint", Value: dagql.NewID[*core.ServiceEndpoint](id)},
+		}}); err != nil {
+			return result, err
+		}
+	}
+	return result, nil
+}
+
+// upEndpoints makes the TCP endpoints of a service available on the host,
+// with a HostTunnel, until the request is canceled.
+func (s *serviceSchema) upEndpoints(ctx context.Context, svc dagql.ObjectResult[*core.Service], args UpArgs) (res dagql.Nullable[core.Void], _ error) {
+	srv, err := core.CurrentDagqlServer(ctx)
+	if err != nil {
+		return res, err
+	}
+	if len(args.Ports) > 0 || args.Random {
+		svc, err = upService(ctx, srv, svc, collectInputsSlice(args.Ports))
+		if err != nil {
+			return res, err
+		}
+	}
+	svcID, err := svc.ID()
+	if err != nil {
+		return res, err
+	}
+	var tunnel dagql.ObjectResult[*core.HostTunnel]
+	if err := srv.Select(ctx, srv.Root(), &tunnel,
+		dagql.Selector{Field: "host"},
+		dagql.Selector{
+			Field: "tunnel",
+			View:  call.View(engine.ServiceEndpointsVersion),
+			Args: []dagql.NamedInput{
+				{Name: "service", Value: dagql.NewID[*core.Service](svcID)},
+				{Name: "allInterfaces", Value: dagql.Boolean(args.AllInterfaces)},
+			},
+		},
+	); err != nil {
+		return res, fmt.Errorf("host tunnel: %w", err)
+	}
+	running, err := startHostTunnel(ctx, tunnel)
+	if err != nil {
+		return res, err
+	}
+	slog := slog.SpanLogger(ctx, InstrumentationLibrary)
+	for name, addr := range running.EndpointAddrs {
+		slog.Info("tunnel started", "endpoint", name, "address", addr)
+	}
+	<-ctx.Done()
+	return dagql.Null[core.Void](), nil
+}
+
+func (s *serviceSchema) containerAsStdioServer(ctx context.Context, ctr dagql.ObjectResult[*core.Container], args core.ContainerAsServiceArgs) (*core.ServiceEndpoint, error) {
+	srv, err := core.CurrentDagqlServer(ctx)
+	if err != nil {
+		return nil, err
+	}
+	curCall := dagql.CurrentCall(ctx)
+	if curCall == nil {
+		return nil, fmt.Errorf("current call is nil")
+	}
+	var svc dagql.ObjectResult[*core.Service]
+	if err := srv.Select(ctx, ctr, &svc, dagql.Selector{
+		Field: "asService",
+		View:  curCall.View,
+		Args:  asServiceInputs(ctx, args),
+	}); err != nil {
+		return nil, err
+	}
+	return core.NewServiceEndpoint(&core.Socket{Kind: core.SocketKindStdioServer, Service: svc}), nil
 }

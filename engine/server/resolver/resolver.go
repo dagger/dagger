@@ -107,13 +107,23 @@ const (
 	RegistryProtocolHTTP  RegistryProtocol = "http"
 )
 
+type RegistryAuth struct {
+	Scope       string
+	Credentials func(host string) (string, string, error)
+}
+
 type RegistryTransport struct {
+	Auth                  *RegistryAuth `json:"-"`
 	Protocol              RegistryProtocol
 	InsecureSkipTLSVerify bool
 }
 
 func (transport RegistryTransport) CacheKey() string {
-	return fmt.Sprintf("%s:%t", transport.Protocol, transport.InsecureSkipTLSVerify)
+	key := fmt.Sprintf("%s:%t", transport.Protocol, transport.InsecureSkipTLSVerify)
+	if transport.Auth != nil {
+		key += ":" + transport.Auth.Scope
+	}
+	return key
 }
 
 // NetworkConfig carries the Dagger DNS view used by registry operations for a
@@ -335,6 +345,28 @@ func registryTransfer(
 func registryMetadataIdentity(root digest.Digest) string  { return "metadata:" + root.String() }
 func registryImageIdentity(manifest digest.Digest) string { return "image:" + manifest.String() }
 
+// LocalImage returns a leased image if all its blobs are available locally
+// from the requested source. A miss never contacts the registry.
+func (r *Resolver) LocalImage(ctx context.Context, ref reference.Canonical, platform ocispecs.Platform, layerLimit *int) (*PulledImage, error) {
+	root, found, err := r.localCanonicalRootDescriptor(ctx, ref.Digest())
+	if err != nil || !found {
+		return nil, err
+	}
+	matcher := platforms.Only(platforms.Normalize(platform))
+	closure, found, release, err := r.tryLocalCanonicalClosure(ctx, ref.String(), root, matcher, layerLimit)
+	if err != nil || !found {
+		return nil, err
+	}
+	return &PulledImage{
+		Ref:          ref.String(),
+		ManifestDesc: closure.ManifestDesc,
+		ConfigDesc:   closure.ConfigDesc,
+		Layers:       closure.Layers,
+		Nonlayers:    closure.Nonlayers,
+		release:      release,
+	}, nil
+}
+
 func (r *Resolver) Pull(ctx context.Context, ref string, opts PullOpts) (_ *PulledImage, rerr error) {
 	span, ctx := tracing.StartSpan(ctx, "pulling "+bkcache.DisplayRef(ref), telemetry.Encapsulated(), telemetry.Encapsulate())
 	ctx, profOp := beginRegistryOp(ctx, "image.pull", ref)
@@ -343,34 +375,17 @@ func (r *Resolver) Pull(ctx context.Context, ref string, opts PullOpts) (_ *Pull
 		tracing.FinishWithError(span, rerr)
 	}()
 
-	platformMatcher := platforms.Only(platforms.Normalize(opts.Platform))
 	if opts.ResolveMode == ResolveModeDefault {
 		if parsed, err := reference.ParseNormalizedNamed(ref); err == nil {
 			if canonical, ok := parsed.(reference.Canonical); ok {
-				rootDesc, found, err := r.localCanonicalRootDescriptor(ctx, canonical.Digest())
-				if err != nil {
-					return nil, err
-				}
-				if found {
-					closure, found, release, err := r.tryLocalCanonicalClosure(ctx, canonical.String(), rootDesc, platformMatcher, opts.LayerLimit)
-					if err != nil {
-						return nil, err
-					}
-					if found {
-						return &PulledImage{
-							Ref:          canonical.String(),
-							ManifestDesc: closure.ManifestDesc,
-							ConfigDesc:   closure.ConfigDesc,
-							Layers:       closure.Layers,
-							Nonlayers:    closure.Nonlayers,
-							release:      release,
-						}, nil
-					}
+				if local, err := r.LocalImage(ctx, canonical, opts.Platform, opts.LayerLimit); err != nil || local != nil {
+					return local, err
 				}
 			}
 		}
 	}
 
+	platformMatcher := platforms.Only(platforms.Normalize(opts.Platform))
 	ctx, input := registryTransfer(ctx, ref, opts.Network, enginetelemetry.StartWorkloadInput)
 	var identity string
 	defer func() { input.End(identity, rerr) }()
@@ -536,14 +551,12 @@ func (r *Resolver) remoteHosts(network NetworkConfig, registryTransport Registry
 // resolveRemoteRootDescriptor resolves ref's root descriptor on the registry and returns
 // a fetcher for the image's content.
 //
-// A tag is resolved with a HEAD, which is all a later resolve needs when the
-// tag still names content the engine has. A ref pinned by digest needs no
-// such check: its root is the first thing fetched either way. So it is
-// fetched straight away, checked against the digest, and served from memory
-// when the fetcher is asked for it, saving a registry round trip.
+// Resolve the root's size and media type with a HEAD before fetching it.
+// For a ref pinned by digest, check the root's content against that digest
+// and serve it from memory when the fetcher is asked for it.
 //
-// A pull's fetcher records each download when work under ctx is profiled
-// (profFetcher), the pinned root's included; a resolve's records none.
+// A pull records each download when work under ctx is profiled, including
+// the pinned root. A resolve records none.
 func (r *Resolver) resolveRemoteRootDescriptor(ctx context.Context, ref string, network NetworkConfig, registryTransport RegistryTransport, recorder *enginetelemetry.NetworkAccumulator, pull bool) (string, ocispecs.Descriptor, remotes.Fetcher, error) {
 	hosts := r.remoteHosts(network, registryTransport, recorder)
 	if parsed, err := reference.ParseNormalizedNamed(ref); err == nil {
@@ -593,28 +606,33 @@ func retryResolve(ctx context.Context, ref string, resolve func(context.Context)
 	return err
 }
 
-func fetchPinnedRoot(ctx context.Context, hosts docker.RegistryHosts, ref string, dgst digest.Digest, pull bool) (string, ocispecs.Descriptor, remotes.Fetcher, error) {
-	resolver := docker.NewResolver(docker.ResolverOptions{Hosts: acceptEveryManifestType(hosts)})
+func fetchPinnedRoot(ctx context.Context, hosts docker.RegistryHosts, ref string, dgst digest.Digest, pull bool) (_ string, _ ocispecs.Descriptor, _ remotes.Fetcher, rerr error) {
+	var downloaded int64
+	if pull {
+		// Include descriptor resolution in the root download's profile operation.
+		fetchCtx, op := beginRegistryOp(ctx, "image.fetch", dgst.String())
+		ctx = fetchCtx
+		defer func() {
+			op.SetBytes(downloaded)
+			op.EndErr(rerr)
+		}()
+	}
+	resolver := docker.NewResolver(docker.ResolverOptions{Hosts: hosts})
+	_, desc, err := resolver.Resolve(ctx, ref)
+	if err != nil {
+		return "", ocispecs.Descriptor{}, nil, err
+	}
 	fetcher, err := resolver.Fetcher(ctx, ref)
 	if err != nil {
 		return "", ocispecs.Descriptor{}, nil, err
 	}
-	if pull {
-		fetcher = profFetcher(ctx, fetcher)
-	}
-	// Any manifest media type sends the request to the manifests endpoint.
-	// The fetcher doesn't return the response's type, so it's read from the
-	// content, as for a root already in the content store.
-	rc, err := fetcher.Fetch(ctx, ocispecs.Descriptor{
-		MediaType: ocispecs.MediaTypeImageIndex,
-		Digest:    dgst,
-		Size:      -1,
-	})
+	rc, err := fetcher.Fetch(ctx, desc)
 	if err != nil {
 		return "", ocispecs.Descriptor{}, nil, err
 	}
 	defer rc.Close()
 	data, err := io.ReadAll(io.LimitReader(rc, docker.MaxManifestSize+1))
+	downloaded = int64(len(data))
 	if err != nil {
 		return "", ocispecs.Descriptor{}, nil, err
 	}
@@ -629,53 +647,10 @@ func fetchPinnedRoot(ctx context.Context, hosts docker.RegistryHosts, ref string
 		return "", ocispecs.Descriptor{}, nil, fmt.Errorf("manifest for %s: %w", ref, err)
 	}
 	root := ocispecs.Descriptor{MediaType: mediaType, Digest: dgst, Size: int64(len(data))}
+	if pull {
+		fetcher = profFetcher(ctx, fetcher)
+	}
 	return ref, root, fetchedRootFetcher{Fetcher: fetcher, root: root, data: data}, nil
-}
-
-// manifestAccept asks for every manifest and index type the engine reads,
-// as containerd's resolver does when it resolves a ref.
-var manifestAccept = strings.Join([]string{
-	images.MediaTypeDockerSchema2Manifest,
-	images.MediaTypeDockerSchema2ManifestList,
-	ocispecs.MediaTypeImageManifest,
-	ocispecs.MediaTypeImageIndex,
-	"*/*",
-}, ", ")
-
-// acceptEveryManifestType makes manifest downloads ask for every manifest
-// type. A pinned root is downloaded before its type is known, but
-// containerd's fetcher asks only for the type it's given, and registries
-// such as Distribution refuse an OCI manifest or index whose own type isn't
-// asked for, wildcard or not.
-func acceptEveryManifestType(hosts docker.RegistryHosts) docker.RegistryHosts {
-	return func(domain string) ([]docker.RegistryHost, error) {
-		resolved, err := hosts(domain)
-		if err != nil {
-			return nil, err
-		}
-		for i := range resolved {
-			client := cloneHTTPClient(resolved[i].Client)
-			transport := client.Transport
-			if transport == nil {
-				transport = http.DefaultTransport
-			}
-			client.Transport = manifestAcceptTransport{RoundTripper: transport}
-			resolved[i].Client = client
-		}
-		return resolved, nil
-	}
-}
-
-type manifestAcceptTransport struct {
-	http.RoundTripper
-}
-
-func (t manifestAcceptTransport) RoundTrip(req *http.Request) (*http.Response, error) {
-	if req.Method == http.MethodGet && strings.Contains(req.URL.Path, "/manifests/") {
-		req = req.Clone(req.Context())
-		req.Header.Set("Accept", manifestAccept)
-	}
-	return t.RoundTripper.RoundTrip(req)
 }
 
 // fetchedRootFetcher serves a root already read from the registry, and
@@ -1073,7 +1048,7 @@ func (r *Resolver) registryHosts(network NetworkConfig, registryTransport Regist
 			return nil, err
 		}
 		hosts = withRegistryHostNetwork(hosts, network, registryTransport)
-		return r.withRegistryHostAuthorizers(hosts, authorizers), nil
+		return r.withRegistryHostAuthorizers(hosts, authorizers, registryTransport.Auth), nil
 	}
 }
 
@@ -1139,7 +1114,11 @@ func newRegistryHostAuthorizerCache() *registryHostAuthorizerCache {
 	}
 }
 
-func (r *Resolver) withRegistryHostAuthorizers(hosts []docker.RegistryHost, authorizers *registryHostAuthorizerCache) []docker.RegistryHost {
+func (r *Resolver) withRegistryHostAuthorizers(hosts []docker.RegistryHost, authorizers *registryHostAuthorizerCache, auth *RegistryAuth) []docker.RegistryHost {
+	credentials := r.lookupCredentials
+	if auth != nil {
+		credentials = auth.Credentials
+	}
 	out := cloneRegistryHosts(hosts)
 	for i := range out {
 		host := out[i]
@@ -1147,10 +1126,7 @@ func (r *Resolver) withRegistryHostAuthorizers(hosts []docker.RegistryHost, auth
 			return docker.NewDockerAuthorizer(
 				docker.WithAuthClient(host.Client),
 				docker.WithAuthHeader(host.Header),
-				docker.WithAuthCreds(func(host string) (string, string, error) {
-					username, secret, err := r.lookupCredentials(host)
-					return username, secret, err
-				}),
+				docker.WithAuthCreds(credentials),
 			)
 		})
 	}
@@ -1456,7 +1432,7 @@ func (r *Resolver) pushRegistryHosts(registryTransport RegistryTransport, networ
 			return nil, err
 		}
 		hosts = withRegistryHostNetwork(hosts, network, registryTransport)
-		return r.withRegistryHostAuthorizers(hosts, authorizers), nil
+		return r.withRegistryHostAuthorizers(hosts, authorizers, registryTransport.Auth), nil
 	}
 }
 

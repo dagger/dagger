@@ -262,6 +262,14 @@ type ClientMetadata struct {
 	// from later requests.
 	WorkspaceModuleScope string `json:"workspace_module_scope,omitempty"`
 
+	// PromptQueue opts this client into answering the prompts it owns from
+	// the engine's prompt queue (GET /v1/prompts, POST /v1/prompts/{id}; see
+	// engine/server/prompt_queue.go) instead of its Prompt attachable, for a
+	// headless client such as `dagger session --prompt-queue`. Only a root
+	// client opts in: the engine never reads it for a nested client, and it
+	// is sealed with the rest of the metadata when the client registers.
+	PromptQueue bool `json:"prompt_queue,omitempty"`
+
 	// UseRecipeIDsByDefault asks id() to return recipe-form IDs unless the
 	// request explicitly passes a recipe argument. This is engine-internal
 	// nested-client state and must not be forwarded through client headers.
@@ -273,6 +281,14 @@ type ClientMetadata struct {
 	// Engine-internal: never read from client headers, and not inherited by
 	// the processes the entrypoint starts.
 	SDKEntrypoint bool `json:"-"`
+
+	// LineageAgent is the handle of the agent on whose behalf the exec or
+	// service that started this nested client ran. Agents the client
+	// spawns record it as their parent when nothing nearer claims them (see
+	// core's inheritedAgentHandle): lineage only, never message provenance.
+	// Engine-internal: never read from client headers, so a client cannot
+	// claim an agent it does not run for.
+	LineageAgent string `json:"-"`
 
 	// EngineWork marks the nested client of a process that does the engine's
 	// own work, such as one an SDK starts to build a module's runtime. Its
@@ -304,6 +320,14 @@ type ClientMetadata struct {
 	// .env, know there is none. Set by the server, never read from client
 	// headers.
 	InertAttachables bool `json:"-"`
+
+	// NoSecretPlaintext, set on a DangEval snippet's nested client, refuses
+	// its Secret.plaintext selections, so a snippet can't read a secret
+	// into the open (a file, its output) by accident. Passing the Secret
+	// itself (withSecretVariable, withMountedSecret, ...) still works: the
+	// engine reads those plaintexts internally, not through the API field.
+	// Engine-internal: never read from client headers.
+	NoSecretPlaintext bool `json:"-"`
 
 	// Profile enables engine wall-clock profiling (wcprof) for the duration
 	// of this client's work. Experimental; the recorded events are retrieved

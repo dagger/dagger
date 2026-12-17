@@ -1,0 +1,9 @@
+kind: Fixed
+body: |
+  `currentModule.gitRef` works in a module loaded from a private repository
+  named without a scheme, such as `github.com/org/repo/path@version`. It failed
+  to authenticate, though `commitSha` needs no credentials.
+time: 2026-12-11T19:02:49Z
+custom:
+  Author: marcosnils
+  PR: "15469"

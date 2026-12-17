@@ -43,10 +43,45 @@ type LLMTokenMetrics struct {
 	// ByModel maps a model name to its accumulated token metrics.
 	ByModel map[string]*LLMModelMetrics
 	// gaugeValues stores the last value seen for each metric series. LLM token
-	// instruments are gauges that providers record with cumulative per-call
+	// instruments are gauges that providers record with cumulative per-request
 	// values while streaming; keeping deltas between last values prevents repeat
-	// metric exports from being counted as new spend.
-	gaugeValues map[string]int64
+	// metric exports from being counted as new spend. Each request is a series
+	// of its own (telemetryattrs.LLMRequestIDAttr), so the values are kept for
+	// the most recently updated series only; see llmGaugeValues.
+	gaugeValues llmGaugeValues
+}
+
+// llmGaugeSeriesLimit bounds how many series llmGaugeValues remembers per
+// generation. A request's series is exported only while the request streams
+// (every metric pipeline uses delta temporality), so only the series of the
+// requests in flight need remembering; the bound is far above any count of
+// concurrent requests.
+const llmGaugeSeriesLimit = 4096
+
+// llmGaugeValues remembers the last value of each recently updated gauge
+// series, in two generations: when the current one fills up, it becomes the
+// previous one and the oldest is forgotten. A series updated in either
+// generation moves to the current one, so only series left untouched for a
+// whole generation are forgotten, and memory stays bounded however long a
+// session runs and however many requests it makes.
+type llmGaugeValues struct {
+	current, previous map[string]int64
+}
+
+func (g *llmGaugeValues) swap(key string, value int64) (prev int64, seen bool) {
+	if prev, seen = g.current[key]; !seen {
+		if prev, seen = g.previous[key]; seen {
+			delete(g.previous, key)
+		}
+		if len(g.current) >= llmGaugeSeriesLimit {
+			g.previous, g.current = g.current, nil
+		}
+		if g.current == nil {
+			g.current = make(map[string]int64)
+		}
+	}
+	g.current[key] = value
+	return prev, seen
 }
 
 // Snapshot returns a copy of the per-model metrics safe to read from any
@@ -93,13 +128,11 @@ func (m *LLMTokenMetrics) Aggregate(metricName string, point metricdata.DataPoin
 	if m.ByModel == nil {
 		m.ByModel = make(map[string]*LLMModelMetrics)
 	}
-	if m.gaugeValues == nil {
-		m.gaugeValues = make(map[string]int64)
-	}
-
+	// The series is the metric and all the point's attributes, the request ID
+	// included: one request's cumulative values, however many exports carry
+	// them.
 	seriesKey := metricName + "|" + point.Attributes.Encoded(attribute.DefaultEncoder())
-	prev, seen := m.gaugeValues[seriesKey]
-	m.gaugeValues[seriesKey] = point.Value
+	prev, seen := m.gaugeValues.swap(seriesKey, point.Value)
 
 	delta := point.Value
 	if seen {
@@ -107,8 +140,10 @@ func (m *LLMTokenMetrics) Aggregate(metricName string, point metricdata.DataPoin
 			delta = point.Value - prev
 		} else {
 			// Treat a lower value for the same series as a fresh baseline rather
-			// than subtracting from already-reported spend. This can happen if a
-			// provider retries within the same span or a gauge series is reset.
+			// than subtracting from already-reported spend. Before points carried
+			// a request ID, every request of a span shared one series, and a
+			// lower value meant a new request; an engine that old still sends
+			// them.
 			delta = point.Value
 		}
 	}
@@ -146,6 +181,15 @@ type DB struct {
 	// span's output as it streams in: a frontend reading display text on
 	// demand fetches the primary output once, at exit, instead.
 	PrimaryLogsOnDemand bool
+	// PrimaryLogsOnly makes the DB keep the text of the primary span's logs
+	// alone, for a frontend that prints nothing else (--silent): text routed
+	// to any other span is dropped as it arrives, and text naming a digest
+	// whose creator has not arrived is not parked for it. That is exact when
+	// the primary span is one the CLI started itself, which is never the
+	// creator of a digest (see routeLog), as in a live session; not in a
+	// trace replayed from its store, whose primary span may be one. Semantic
+	// records are still ingested.
+	PrimaryLogsOnly bool
 
 	// PartialTrace marks a DB holding only part of a trace, loaded in parts
 	// by span. A row's waiting is then computed only once its whole subtree
@@ -153,6 +197,11 @@ type DB struct {
 	// span imported from a stream that marks it partial
 	// (telemetryattrs.UIPartialAttr) sets it.
 	PartialTrace bool
+
+	// KeepRunningSpans disables the root-end cancellation sweep for readers
+	// that manage completion themselves. A scoped inspection can combine
+	// several traces and receive updates long after one of their roots ends.
+	KeepRunningSpans bool
 
 	Epoch, End time.Time
 
@@ -291,6 +340,9 @@ type DB struct {
 	agentSpans      agentSpanIndex
 	agentControl    agentcontrol.Index
 	agentControlErr error
+	// agentAncestryGaps are the not-yet-received spans the last roster
+	// build's ancestry walks ended at (see DB.agentParent).
+	agentAncestryGaps map[SpanID]struct{}
 
 	// kindSpans indexes the spans the whole-trace surfacing scans look for
 	// (see isIndexedKind), so they don't read every span on every rebuild.
@@ -589,6 +641,10 @@ func (db *DB) importSnapshots(snapshots []SpanSnapshot) {
 	spans := make([]*Span, len(snapshots))
 	for i, snapshot := range snapshots {
 		span := db.findOrAllocSpan(snapshot.ID)
+		if snapshot.EndTime.Before(snapshot.StartTime) && span.hasOwnEnd() {
+			spans[i] = span
+			continue
+		}
 		if !span.Received && span.HasLogs {
 			// logs arrived before the span did (see noteHasLogs)
 			snapshot.HasLogs = true
@@ -930,6 +986,9 @@ func (db *DB) ingestLogs(logs []sdklog.Record, collectRenderable bool) []sdklog.
 			continue
 		}
 		spanID, pendingKey := db.routeLog(log)
+		if db.PrimaryLogsOnly && (pendingKey != nil || spanID != db.PrimarySpan) {
+			continue
+		}
 		if pendingKey != nil {
 			db.pendingLogsByOutput[*pendingKey] = append(db.pendingLogsByOutput[*pendingKey], log)
 			continue
@@ -1118,11 +1177,30 @@ func (db DBMetricExporter) exportDataPoints(metric metricdata.Metrics, dataPoint
 		// copy of the data, so they keep them.)
 		point.Exemplars = nil
 		if points := metricsByName[metric.Name]; len(points) > 0 {
+			if earlierLLMRequest(point, points[len(points)-1]) {
+				continue
+			}
 			points[len(points)-1] = point
 		} else {
 			metricsByName[metric.Name] = []metricdata.DataPoint[int64]{point}
 		}
 	}
+}
+
+// earlierLLMRequest reports whether point belongs to an LLM request started
+// before last's. Requests sharing a span are series of their own, exported
+// together in no particular order, and a span shows its latest request's
+// value; request IDs sort by start (telemetryattrs.LLMRequestIDAttr).
+func earlierLLMRequest(point, last metricdata.DataPoint[int64]) bool {
+	id, ok := point.Attributes.Value(telemetryattrs.LLMRequestIDAttr)
+	if !ok {
+		return false
+	}
+	lastID, ok := last.Attributes.Value(telemetryattrs.LLMRequestIDAttr)
+	if !ok {
+		return false
+	}
+	return id.AsString() < lastID.AsString()
 }
 
 // hasMetricsTarget reports whether a point is recorded on a call or a valid
@@ -1257,6 +1335,9 @@ func (db *DB) recordOTelSpan(span sdktrace.ReadOnlySpan) *Span {
 
 	// create or update the span itself
 	spanData := db.findOrAllocSpan(spanID)
+	if span.EndTime().Before(span.StartTime()) && spanData.hasOwnEnd() {
+		return spanData
+	}
 	spanData.Received = true
 	spanData.TraceID = TraceID{span.SpanContext().TraceID()}
 	spanData.ParentID.SpanID = span.Parent().SpanID()
@@ -1676,7 +1757,7 @@ func (db *DB) integrateSpan(span *Span) { //nolint: gocyclo
 			db.PrimarySpan = span.ID
 		}
 
-		if span == db.RootSpan && !span.IsRunning() {
+		if !db.KeepRunningSpans && span == db.RootSpan && !span.IsRunning() {
 			// If the root span is completed, we should mark any still-running spans
 			// as canceled.
 			for _, span := range db.Spans.Order {
@@ -1689,7 +1770,7 @@ func (db *DB) integrateSpan(span *Span) { //nolint: gocyclo
 				}
 			}
 		}
-	} else if db.RootSpan != nil && !db.RootSpan.IsRunning() && span.IsRunning() {
+	} else if !db.KeepRunningSpans && db.RootSpan != nil && !db.RootSpan.IsRunning() && span.IsRunning() {
 		// Same as above (cancel running spans when root ends), but handled for
 		// incoming span updates too.
 		span.Canceled = true
@@ -1731,6 +1812,7 @@ func (db *DB) integrateSpan(span *Span) { //nolint: gocyclo
 
 	// Last, so the indexes only ever hold spans the DB itself holds.
 	db.indexAgentSpan(span)
+	db.noteAgentAncestry(span)
 	db.indexKindSpan(span)
 	db.noteRunning(span)
 }
@@ -1830,7 +1912,9 @@ func (db *DB) resolvePendingLogs(output string, traceID TraceID) {
 	}
 	delete(db.pendingLogsByOutput, key)
 	for _, record := range pending {
-		db.initSpan(creator.ID).HasLogs = true
+		// not initSpan: the creator may be the span being integrated, not
+		// installed yet, and a placeholder installed for it would take its place
+		creator.HasLogs = true
 		if IsLogPresence(record) {
 			continue
 		}

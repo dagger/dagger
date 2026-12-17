@@ -186,6 +186,13 @@ type GitCommitMetadata struct {
 	CommitterEmail string
 	Message        string
 	ParentSHAs     []string
+
+	// rawBytes is the length of the commit object that parseGitCommitMetadata
+	// read the metadata from. The tree and parent hashes, the names, the emails
+	// and the message are substrings of it, so the whole object stays in memory
+	// while any of them does, with the headers that the metadata has no field
+	// for, such as a signature.
+	rawBytes int
 }
 
 type GitRefBackend interface {
@@ -608,6 +615,18 @@ func (repo *GitRepository) AttachDependencyResults(
 			backend.AuthHeader = typed
 			owned = append(owned, typed)
 		}
+		if backend.AuthProvider.Self() != nil {
+			attached, err := attach(backend.AuthProvider)
+			if err != nil {
+				return nil, fmt.Errorf("attach git repository auth provider: %w", err)
+			}
+			typed, ok := attached.(dagql.ObjectResult[*GitHTTPAuthProvider])
+			if !ok {
+				return nil, fmt.Errorf("attach git repository auth provider: unexpected result %T", attached)
+			}
+			backend.AuthProvider = typed
+			owned = append(owned, typed)
+		}
 		for i := range backend.Services {
 			if backend.Services[i].Service.Self() == nil {
 				continue
@@ -644,6 +663,14 @@ func (repo *LocalGitRepository) attachDependencyResults(
 		}
 		repo.Directory = typed
 		owned = append(owned, typed)
+	}
+	if repo.Committed.Self() != nil {
+		committed, err := attachLazyInput(attach, repo.Committed, "git repository committed directory")
+		if err != nil {
+			return nil, err
+		}
+		repo.Committed = committed
+		owned = append(owned, committed)
 	}
 	if repo.HistorySource.Self() != nil {
 		if err := repo.validateHistorySource(ctx); err != nil {
@@ -757,6 +784,9 @@ type persistedLocalGitRepositoryPayload struct {
 	HistorySourceResultID uint64                    `json:"historySourceResultID,omitempty"`
 	UpstreamResultID      uint64                    `json:"upstreamResultID,omitempty"`
 	DirectoryResultID     uint64                    `json:"directoryResultID"`
+	CommittedResultID     uint64                    `json:"committedResultID,omitempty"`
+	CommittedCheckout     bool                      `json:"committedCheckout,omitempty"`
+	Edited                bool                      `json:"edited,omitempty"`
 	CheckoutBase          *persistedGitCheckoutBase `json:"checkoutBase,omitempty"`
 }
 
@@ -787,6 +817,7 @@ type persistedRemoteGitRepositoryPayload struct {
 	MirrorResultID        uint64                    `json:"mirrorResultID,omitempty"`
 	SSHAuthSocketResultID uint64                    `json:"sshAuthSocketResultID,omitempty"`
 	AuthTokenResultID     uint64                    `json:"authTokenResultID,omitempty"`
+	AuthProviderResultID  uint64                    `json:"authProviderResultID,omitempty"`
 	AuthHeaderResultID    uint64                    `json:"authHeaderResultID,omitempty"`
 	Services              []persistedServiceBinding `json:"services,omitempty"`
 }
@@ -822,6 +853,11 @@ func encodePersistedRemoteGitRepository(enc *dagql.PersistEncodeContext, backend
 			return nil, err
 		}
 	}
+	if backend.AuthProvider.Self() != nil {
+		if payload.AuthProviderResultID, err = encodePersistedObjectRef(enc, backend.AuthProvider, "git repository auth provider"); err != nil {
+			return nil, err
+		}
+	}
 	if payload.Services, err = encodePersistedServiceBindings(enc, "git repository", backend.Services); err != nil {
 		return nil, err
 	}
@@ -849,6 +885,9 @@ func decodePersistedRemoteGitRepository(ctx context.Context, dec *dagql.PersistD
 		return nil, err
 	}
 	if backend.AuthHeader, err = loadPersistedObjectResultByResultID[*Secret](ctx, dec, persisted.AuthHeaderResultID, "git repository auth header"); err != nil {
+		return nil, err
+	}
+	if backend.AuthProvider, err = loadPersistedObjectResultByResultID[*GitHTTPAuthProvider](ctx, dec, persisted.AuthProviderResultID, "git repository auth provider"); err != nil {
 		return nil, err
 	}
 	if backend.Services, err = decodePersistedServiceBindings(ctx, dec, "git repository", persisted.Services); err != nil {
@@ -885,6 +924,15 @@ func (repo *GitRepository) EncodePersistedObject(ctx context.Context, enc *dagql
 		payload.Form = persistedGitRepositoryFormLocal
 		payload.Local = &persistedLocalGitRepositoryPayload{
 			DirectoryResultID: dirID,
+			CommittedCheckout: backend.CommittedCheckout,
+			Edited:            backend.Edited,
+		}
+		if backend.Committed.Self() != nil {
+			committedID, err := encodePersistedObjectRef(enc, backend.Committed, "git repository committed directory")
+			if err != nil {
+				return dagql.PersistedObjectEncoding{}, err
+			}
+			payload.Local.CommittedResultID = committedID
 		}
 		if backend.HistorySource.Self() != nil {
 			if err := backend.validateHistorySource(ctx); err != nil {
@@ -972,7 +1020,14 @@ func (*GitRepository) DecodePersistedObject(ctx context.Context, dec *dagql.Pers
 		if err != nil {
 			return nil, err
 		}
-		backend := &LocalGitRepository{Directory: dir}
+		backend := &LocalGitRepository{Directory: dir, CommittedCheckout: persisted.Local.CommittedCheckout, Edited: persisted.Local.Edited}
+		if persisted.Local.CommittedResultID != 0 {
+			committed, err := loadPersistedObjectResultByResultID[*Directory](ctx, dec, persisted.Local.CommittedResultID, "git repository committed directory")
+			if err != nil {
+				return nil, err
+			}
+			backend.Committed = committed
+		}
 		if persisted.Local.HistorySourceResultID != 0 {
 			source, err := loadPersistedObjectResultByResultID[*GitRef](ctx, dec, persisted.Local.HistorySourceResultID, "git history source")
 			if err != nil {
@@ -1262,6 +1317,7 @@ func parseGitCommitMetadata(sha string, raw string) (*GitCommitMetadata, error) 
 		SHA:      sha,
 		ShortSHA: sha,
 		Message:  strings.TrimSuffix(message, "\n"),
+		rawBytes: len(raw),
 	}
 	if len(sha) > 7 {
 		meta.ShortSHA = sha[:7]
@@ -1410,7 +1466,12 @@ func fetchGitCheckout(ctx context.Context, checkoutGit *gitutil.GitCLI, cloneURL
 	// TODO: maybe this should use --no-tags by default, but that's a breaking change :(
 	// also, we currently don't do any special work to ensure that the fetched
 	// tags are consistent with the GitRepository.Remote (oops)
-	args := []string{"fetch", "-u"}
+	//
+	// A source whose history is cut, such as the reconstruction of a shallow
+	// clone, cuts the checkout's at the same commits. Without --update-shallow
+	// git fetches the objects but refuses the ref, and the checkout has
+	// commits whose parents it lacks.
+	args := []string{"fetch", "-u", "--update-shallow"}
 	if depth > 0 {
 		args = append(args, fmt.Sprintf("--depth=%d", depth))
 	}
@@ -1712,55 +1773,57 @@ func finishGitCheckout(
 		}
 	}
 
+	checkoutDir, err := checkoutGit.WorkTree(ctx)
+	if err != nil {
+		return fmt.Errorf("could not find worktree: %w", err)
+	}
+	// Each file's time comes from its object ID, which the index holds, and a
+	// submodule's files' from the submodule's own index below .git. So the
+	// listing is read before .git is removed. An inherited worktree was timed
+	// when its own checkout was made: only the metadata just written needs it.
+	var objects gitCheckoutObjects
+	if reuse != gitCheckoutInheritedWorktree {
+		objects, err = readGitCheckoutObjects(ctx, checkoutGit.New(gitutil.WithDir(checkoutDir)))
+		if err != nil {
+			return err
+		}
+	}
+
 	if discardGitDir {
 		if err := os.RemoveAll(checkoutDirGit); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return fmt.Errorf("failed to remove .git: %w", err)
 		}
 	}
 
-	checkoutDir, err := checkoutGit.WorkTree(ctx)
-	if err != nil {
-		return fmt.Errorf("could not find worktree: %w", err)
-	}
 	switch reuse {
 	case gitCheckoutInheritedObjects:
 		if !discardGitDir {
-			return normalizeGitCheckoutTimes(ctx, checkoutDir, filepath.Join(checkoutDirGit, "objects"))
+			return normalizeGitCheckoutTimes(ctx, checkoutDir, filepath.Join(checkoutDirGit, "objects"), objects)
 		}
 	case gitCheckoutInheritedWorktree:
-		// The worktree's timestamps are already normalized; only the
-		// metadata just written needs it.
 		if discardGitDir {
 			return nil
 		}
-		return normalizeGitCheckoutTimes(ctx, checkoutDirGit, filepath.Join(checkoutDirGit, "objects"))
+		return normalizeGitCheckoutTimes(ctx, checkoutDirGit, filepath.Join(checkoutDirGit, "objects"), nil)
 	}
-	return normalizeGitCheckoutTimes(ctx, checkoutDir, "")
-}
-
-// gitCheckoutTime is the timestamp of every path a checkout writes, so that a
-// checkout is the same however and whenever it is made. It is not the Unix
-// epoch: some build tools treat missing outputs as epoch and skip initial
-// copies when sources are also epoch. It is the first day ZIP can store in
-// every time zone (ZIP dates start at 1980-01-01 local time): tools that zip
-// checked-out files, such as Python's zipfile, refuse anything earlier.
-var gitCheckoutTime = time.Date(1980, time.January, 2, 0, 0, 0, 0, time.UTC)
-
-// gitCheckoutTimes is gitCheckoutTime as the access and modification times
-// UtimesNanoAt takes.
-func gitCheckoutTimes() []unix.Timespec {
-	ts := unix.Timespec{Sec: gitCheckoutTime.Unix()}
-	return []unix.Timespec{ts, ts}
+	return normalizeGitCheckoutTimes(ctx, checkoutDir, "", objects)
 }
 
 // normalizeGitCheckoutTimes sets every timestamp below checkoutDir, except
-// below skip, to gitCheckoutTime.
-func normalizeGitCheckoutTimes(ctx context.Context, checkoutDir, skip string) (rerr error) {
+// below skip, to gitCheckoutTime, except those of the files and symlinks that
+// objects names: each of those gets the time of its object ID (gitObjectTime).
+// The keys of objects are paths relative to checkoutDir.
+func normalizeGitCheckoutTimes(ctx context.Context, checkoutDir, skip string, objects gitCheckoutObjects) (rerr error) {
 	_, span := Tracer(ctx).Start(ctx, "normalize checkout timestamps", telemetry.Internal())
 	defer telemetry.EndWithCause(span, &rerr)
-	normalizedTime := gitCheckoutTimes()
-	var paths int
-	defer func() { span.SetAttributes(attribute.Int("dagger.git.checkout.normalized_paths", paths)) }()
+	fixedTime := gitCheckoutTimes()
+	var paths, objectPaths int
+	defer func() {
+		span.SetAttributes(
+			attribute.Int("dagger.git.checkout.normalized_paths", paths),
+			attribute.Int("dagger.git.checkout.object_time_paths", objectPaths),
+		)
+	}()
 	// Identify the skipped directory by inode, not by spelling: a path
 	// mismatch here would silently copy every inherited pack up.
 	var skipInfo os.FileInfo
@@ -1785,7 +1848,21 @@ func normalizeGitCheckoutTimes(ctx context.Context, checkoutDir, skip string) (r
 			}
 		}
 		paths++
-		return unix.UtimesNanoAt(unix.AT_FDCWD, path, normalizedTime, unix.AT_SYMLINK_NOFOLLOW)
+		times := fixedTime
+		if len(objects) > 0 && !entry.IsDir() {
+			rel, err := filepath.Rel(checkoutDir, path)
+			if err != nil {
+				return err
+			}
+			rel = filepath.ToSlash(rel)
+			if _, ok := objects[rel]; ok {
+				if times, err = objects.timesOf(rel); err != nil {
+					return err
+				}
+				objectPaths++
+			}
+		}
+		return unix.UtimesNanoAt(unix.AT_FDCWD, path, times, unix.AT_SYMLINK_NOFOLLOW)
 	}); err != nil {
 		return fmt.Errorf("failed to normalize checkout timestamps: %w", err)
 	}
@@ -2292,6 +2369,9 @@ func visitPersistedRemoteGitRepositoryRefs(w *persistedRefWalker, p *persistedRe
 		return err
 	}
 	if err := w.child("authHeaderResultID", &p.AuthHeaderResultID); err != nil {
+		return err
+	}
+	if err := w.child("authProviderResultID", &p.AuthProviderResultID); err != nil {
 		return err
 	}
 	return w.services("services", p.Services)

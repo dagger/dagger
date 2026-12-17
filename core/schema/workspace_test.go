@@ -267,6 +267,29 @@ func testWorkspaceGitCheckoutReuse(t *testing.T, discard bool, order string) {
 	require.NotSame(t, shallow.Self(), discarded1.Self())
 }
 
+func TestWorkspaceModulesWithoutConfig(t *testing.T) {
+	ctx := t.Context()
+	srv, err := dagql.NewServer(ctx, &core.Query{})
+	require.NoError(t, err)
+	srv.InstallObject(dagql.NewClass[*core.Workspace](srv))
+	ws := objectResult(t, srv, "workspace", &core.Workspace{})
+	s := &workspaceSchema{}
+
+	modules, err := s.modules(ctx, ws, struct{}{})
+	require.NoError(t, err)
+	require.NotNil(t, modules)
+	require.Empty(t, modules)
+
+	args := struct{ Name string }{Name: "example"}
+	_, err = s.module(ctx, ws, args)
+	require.EqualError(t, err, `module "example" is not installed in the workspace`)
+
+	env := "dev"
+	ctx = engine.ContextWithClientMetadata(ctx, &engine.ClientMetadata{WorkspaceEnv: &env})
+	_, err = s.module(ctx, ws, args)
+	require.EqualError(t, err, `workspace env "dev" requires dagger.toml`)
+}
+
 func TestWorkspaceExportBaseCandidate(t *testing.T) {
 	for _, scenario := range []string{"matching origin", "matching no remote", "matching implicit origin", "origin mismatch", "extra remote", "sha256", "diverged", "rewritten", "routing mismatch", "push mismatch", "live", "mutable ref", "unevaluated", "remote backend", "directory", "overlay"} {
 		t.Run(scenario, func(t *testing.T) {
@@ -440,8 +463,11 @@ func TestWorkspaceSnapshotScopesSSHAuth(t *testing.T) {
 				}),
 			}.Install(srv)
 			dagql.Fields[*core.Host]{
-				dagql.Func("_sshAuthSocket", func(ctx context.Context, _ *core.Host, _ struct{}) (*core.Socket, error) {
+				dagql.Func("_sshAuthSocket", func(ctx context.Context, _ *core.Host, args struct {
+					Remote dagql.Optional[dagql.String] `name:"remote"`
+				}) (*core.Socket, error) {
 					scoped = true
+					require.Equal(t, dagql.Opt(dagql.NewString(tc.remote)), args.Remote, "the remote is recorded for a resumed load to ask about")
 					caller, err := engine.ClientMetadataFromContext(ctx)
 					require.NoError(t, err)
 					require.Equal(t, "owner", caller.ClientID)
@@ -1744,4 +1770,40 @@ func modTreeNode(parts ...string) *core.ModTreeNode {
 		}
 	}
 	return parent
+}
+
+func TestSelectsNone(t *testing.T) {
+	// An edit of a file, a removed directory with its file and an added empty one.
+	touched := []string{"app/main.go", "docs/old/", "docs/old/page.md", "added/"}
+	for _, tc := range []struct {
+		include, exclude []string
+		gitignore        bool
+		want             bool
+	}{
+		{include: []string{"sdk/**"}, want: true},
+		{include: []string{"**/*.py"}, want: true},
+		{include: []string{"app/**", "!app/main.go"}, want: true},
+		{exclude: []string{"app", "docs", "added"}, want: true},
+		{exclude: []string{"*", "!sdk"}, want: true},
+		{include: []string{"app"}},
+		{include: []string{"**/*.go"}},
+		{include: []string{"docs/old"}},
+		{include: []string{"added"}},
+		{exclude: []string{"app", "docs"}},
+		{exclude: []string{"*", "!docs"}},
+		{include: []string{"sdk/**"}, gitignore: true, want: true},
+		{gitignore: true},
+	} {
+		got, err := selectsNone(touched, core.CopyFilter{Include: tc.include, Exclude: tc.exclude}, tc.gitignore)
+		require.NoError(t, err)
+		require.Equal(t, tc.want, got, "include %v exclude %v gitignore %v", tc.include, tc.exclude, tc.gitignore)
+	}
+
+	// An edited .gitignore changes what a copy of any file below it selects.
+	got, err := selectsNone([]string{"sdk/.gitignore"}, core.CopyFilter{Include: []string{"app/**"}}, true)
+	require.NoError(t, err)
+	require.False(t, got)
+	got, err = selectsNone([]string{"sdk/.gitignore"}, core.CopyFilter{Include: []string{"app/**"}}, false)
+	require.NoError(t, err)
+	require.True(t, got)
 }

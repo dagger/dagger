@@ -67,6 +67,7 @@ mod tests {
             insecure_skip_tls_verify: Some(true),
             no_lock: None,
             protocol: Some(RegistryProtocol::Https),
+            registry_auth_provider: None,
             registry_service: None,
             version: None,
         };
@@ -76,6 +77,7 @@ mod tests {
             media_types: None,
             platform_variants: None,
             protocol: Some(RegistryProtocol::Http),
+            registry_auth_provider: None,
             registry_service: None,
             source_date_epoch: None,
         };

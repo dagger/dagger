@@ -143,39 +143,6 @@ func TestArtifactCLITypeKeyOmission(t *testing.T) {
 	}
 }
 
-func TestArtifactListProduct(t *testing.T) {
-	row := func(module, test string) listedArtifact {
-		return listedArtifact{DimensionKeys: []struct{ Dimension, Key string }{{"go/modules", module}, {"go/modules/tests", test}}}
-	}
-	t.Run("full product collapses", func(t *testing.T) {
-		items := []listedArtifact{row("api", "health"), row("api", "ready"), row("worker", "health"), row("worker", "ready")}
-		require.True(t, artifactRowsFormProduct(items))
-		require.Len(t, artifactListRows(items, false), 1)
-		require.Len(t, artifactListRows(items, true), 4)
-	})
-	t.Run("diagonal pairs cannot become independent flags", func(t *testing.T) {
-		items := []listedArtifact{row("api", "health"), row("worker", "ready")}
-		require.False(t, artifactRowsFormProduct(items))
-		require.Len(t, artifactListRows(items, false), 2)
-	})
-	t.Run("duplicate rows cannot fill missing pairs", func(t *testing.T) {
-		items := []listedArtifact{row("api", "health"), row("api", "health"), row("worker", "ready"), row("worker", "ready")}
-		require.False(t, artifactRowsFormProduct(items))
-	})
-	t.Run("missing dimension is not an empty key", func(t *testing.T) {
-		missing := listedArtifact{DimensionKeys: []struct{ Dimension, Key string }{{"go/modules", "api"}}}
-		require.False(t, artifactRowsFormProduct([]listedArtifact{row("api", ""), missing}))
-	})
-	t.Run("empty keys can form a product", func(t *testing.T) {
-		require.True(t, artifactRowsFormProduct([]listedArtifact{row("api", ""), row("worker", "")}))
-	})
-	t.Run("order does not change identity", func(t *testing.T) {
-		a, b := row("api", "health"), row("worker", "health")
-		slices.Reverse(b.DimensionKeys)
-		require.True(t, artifactRowsFormProduct([]listedArtifact{a, b}))
-	})
-}
-
 func TestArtifactProjectionFlagNames(t *testing.T) {
 	defs := artifact.Dimensions{
 		{Identifier: "build/skip", Name: "skip", QualifiedName: "build-skip"},

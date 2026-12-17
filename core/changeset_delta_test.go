@@ -388,3 +388,20 @@ func TestChangesetDeltaRecordsFallback(t *testing.T) {
 	_, ok = spanAttr(spans[0], "dagger.changeset.paths.layers_error")
 	require.True(t, ok)
 }
+
+// What sets copies of two trees apart is more than what Git calls a change.
+func TestCopyDifferences(t *testing.T) {
+	ctx := context.Background()
+	before, after := t.TempDir(), t.TempDir()
+	for _, root := range []string{before, after} {
+		writeDeltaTestFile(t, root, "app/same.txt", "same")
+		writeDeltaTestFile(t, root, "app/mode.txt", "mode")
+	}
+	require.NoError(t, os.Chmod(filepath.Join(after, "app/mode.txt"), 0o600))
+	require.NoError(t, os.Mkdir(filepath.Join(after, "empty"), 0o755))
+
+	paths, err := copyDifferences(ctx, before, after, nil)
+	require.NoError(t, err)
+	require.Contains(t, paths, "app/mode.txt", "a permission Git does not track")
+	require.Contains(t, paths, "empty/")
+}

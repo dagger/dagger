@@ -1,0 +1,6 @@
+kind: Security
+body: Update containerd to v2.2.10 to address daemon crashes from malformed image subject digests (CVE-2026-95839).
+time: 2026-12-08T00:01:03.409Z
+custom:
+    Author: matipan
+    PR: "15405"

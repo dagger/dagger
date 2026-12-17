@@ -1,0 +1,7 @@
+kind: Fixed
+body: |
+  A file that `.gitignore` matches but that was added with `git add -f`, or that an uncommitted `.gitignore` edit stops ignoring, is now listed among a local workspace's uncommitted changes, as `git status` lists it, unless the checkout holds an untracked Git repository.
+time: 2026-12-03T05:46:00Z
+custom:
+  Author: sipsma
+  PR: "15325"

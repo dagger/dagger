@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"net"
 	"os"
 	"runtime"
@@ -22,6 +23,7 @@ import (
 	ctdleases "github.com/containerd/containerd/v2/core/leases"
 	"github.com/containerd/containerd/v2/core/mount"
 	containerdfs "github.com/containerd/continuity/fs"
+	"github.com/dagger/dagger/engine/distconsts"
 	bkcache "github.com/dagger/dagger/engine/snapshots"
 	bkclient "github.com/dagger/dagger/internal/buildkit/client"
 	"github.com/dagger/dagger/internal/buildkit/executor"
@@ -35,6 +37,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"github.com/dagger/dagger/dagql"
+	"github.com/dagger/dagger/dagql/call"
 	"github.com/dagger/dagger/engine"
 	"github.com/dagger/dagger/engine/engineutil"
 	"github.com/dagger/dagger/engine/telemetryattrs"
@@ -65,10 +68,17 @@ type Service struct {
 	// TunnelUpstream is the service that this service is tunnelling to.
 	TunnelUpstream dagql.ObjectResult[*Service]
 	// TunnelPorts configures the port forwarding rules for the tunnel.
-	TunnelPorts []PortForward
+	TunnelPorts         []PortForward
+	TunnelAllInterfaces bool
 
 	// The sockets on the host to reverse tunnel
 	HostSockets []*Socket
+
+	// Composite is set for a service made of endpoints (Query.service,
+	// Service.withEndpoint). It has no backend of its own: each endpoint
+	// keeps its backend.
+	Composite bool
+	Endpoints []NamedEndpoint
 }
 
 func (*Service) Type() *ast.Type {
@@ -78,8 +88,12 @@ func (*Service) Type() *ast.Type {
 	}
 }
 
-func (*Service) TypeDescription() string {
-	return "A content-addressed service providing TCP connectivity."
+func (*Service) TypeDefinition(view call.View) *ast.Definition {
+	description := "A content-addressed service providing TCP connectivity."
+	if AfterVersion(engine.ServiceEndpointsVersion).Contains(view) {
+		description = "A set of named endpoints with one lifecycle. The service starts when a client needs one of its endpoints, and stops when no client needs it."
+	}
+	return &ast.Definition{Kind: ast.Object, Name: "Service", Description: description}
 }
 
 var _ dagql.PersistedObject = (*Service)(nil)
@@ -98,8 +112,11 @@ type persistedServicePayload struct {
 	ModuleContextResultID         uint64                        `json:"moduleContextResultID,omitempty"`
 	ExecMeta                      *executor.Meta                `json:"execMeta,omitempty"`
 	TunnelUpstreamResultID        uint64                        `json:"tunnelUpstreamResultID,omitempty"`
+	TunnelAllInterfaces           bool                          `json:"tunnelAllInterfaces,omitempty"`
 	TunnelPorts                   []PortForward                 `json:"tunnelPorts,omitempty"`
 	HostSockets                   []persistedServiceHostSocket  `json:"hostSockets,omitempty"`
+	Composite                     bool                          `json:"composite,omitempty"`
+	Endpoints                     []persistedNamedEndpoint      `json:"endpoints,omitempty"`
 }
 
 type persistedServiceHostSocket struct {
@@ -131,6 +148,7 @@ func (svc *Service) EncodePersistedObject(ctx context.Context, enc *dagql.Persis
 		ExecMD:                        svc.ExecMD,
 		ExecMeta:                      svc.ExecMeta,
 		TunnelPorts:                   slices.Clone(svc.TunnelPorts),
+		TunnelAllInterfaces:           svc.TunnelAllInterfaces,
 		HostSockets:                   make([]persistedServiceHostSocket, 0, len(svc.HostSockets)),
 	}
 	var err error
@@ -163,6 +181,14 @@ func (svc *Service) EncodePersistedObject(ctx context.Context, enc *dagql.Persis
 			PortForwardVal: sock.PortForwardVal,
 			SourceClientID: sock.SourceClientID,
 		})
+	}
+	payload.Composite = svc.Composite
+	for _, ep := range svc.Endpoints {
+		epPayload, err := encodeServiceEndpointPayload(enc, ep.Endpoint)
+		if err != nil {
+			return dagql.PersistedObjectEncoding{}, fmt.Errorf("service endpoint %q: %w", ep.Name, err)
+		}
+		payload.Endpoints = append(payload.Endpoints, persistedNamedEndpoint{Name: ep.Name, Endpoint: epPayload})
 	}
 	encoded, err := json.Marshal(payload)
 	if err != nil {
@@ -198,7 +224,17 @@ func (*Service) DecodePersistedObject(ctx context.Context, dec *dagql.PersistDec
 			SourceClientID: sock.SourceClientID,
 		})
 	}
+	var endpoints []NamedEndpoint
+	for _, ep := range persisted.Endpoints {
+		decoded, err := decodeServiceEndpointPayload(ctx, dec, ep.Endpoint)
+		if err != nil {
+			return nil, fmt.Errorf("service endpoint %q: %w", ep.Name, err)
+		}
+		endpoints = append(endpoints, NamedEndpoint{Name: ep.Name, Endpoint: decoded})
+	}
 	return &Service{
+		Composite:                     persisted.Composite,
+		Endpoints:                     endpoints,
 		CustomHostname:                persisted.CustomHostname,
 		Container:                     container,
 		Args:                          slices.Clone(persisted.Args),
@@ -211,6 +247,7 @@ func (*Service) DecodePersistedObject(ctx context.Context, dec *dagql.PersistDec
 		ExecMeta:                      persisted.ExecMeta,
 		TunnelUpstream:                tunnelUpstream,
 		TunnelPorts:                   slices.Clone(persisted.TunnelPorts),
+		TunnelAllInterfaces:           persisted.TunnelAllInterfaces,
 		HostSockets:                   hostSockets,
 	}, nil
 }
@@ -252,6 +289,13 @@ func (svc *Service) AttachDependencyResults(
 		}
 		svc.TunnelUpstream = upstream
 		owned = append(owned, upstream)
+	}
+	for _, ep := range svc.Endpoints {
+		deps, err := ep.Endpoint.AttachDependencyResults(ctx, nil, attach)
+		if err != nil {
+			return nil, fmt.Errorf("attach service endpoint %q: %w", ep.Name, err)
+		}
+		owned = append(owned, deps...)
 	}
 	return owned, nil
 }
@@ -301,6 +345,10 @@ func (svc *Service) Clone() *Service {
 	cp.Args = slices.Clone(cp.Args)
 	cp.TunnelPorts = slices.Clone(cp.TunnelPorts)
 	cp.HostSockets = slices.Clone(cp.HostSockets)
+	cp.Endpoints = make([]NamedEndpoint, len(svc.Endpoints))
+	for i, ep := range svc.Endpoints {
+		cp.Endpoints[i] = NamedEndpoint{Name: ep.Name, Endpoint: ep.Endpoint.Clone()}
+	}
 	return &cp
 }
 
@@ -319,6 +367,9 @@ func (svc *Service) WithHostname(hostname string) *Service {
 }
 
 func (svc *Service) Hostname(ctx context.Context, dig digest.Digest) (string, error) {
+	if host, ok, err := svc.directHostname(ctx); ok || err != nil {
+		return host, err
+	}
 	if svc.CustomHostname != "" {
 		return svc.CustomHostname, nil
 	}
@@ -341,7 +392,8 @@ func (svc *Service) Hostname(ctx context.Context, dig digest.Digest) (string, er
 
 		return upstream.Host, nil
 	case svc.Container.Self() != nil, // container=>container
-		len(svc.HostSockets) > 0: // container=>host
+		len(svc.HostSockets) > 0, // container=>host
+		svc.Composite:            // endpoints
 		if dig == "" {
 			return "", errors.New("service digest is empty")
 		}
@@ -371,6 +423,16 @@ func (svc *Service) Ports(ctx context.Context, dig digest.Digest) ([]Port, error
 		return running.Ports, nil
 	case svc.Container.Self() != nil:
 		return svc.Container.Self().Ports, nil
+	case svc.Composite:
+		var ports []Port
+		for _, ep := range svc.Endpoints {
+			if port := ep.Endpoint.EffectiveTCPPort(); port != nil {
+				ports = append(ports, Port{Port: *port, Protocol: NetworkProtocolTCP})
+			} else if server, ok := ep.Endpoint.ServerPort(); ok && ep.Endpoint.IsUDP() {
+				ports = append(ports, Port{Port: server, Protocol: NetworkProtocolUDP})
+			}
+		}
+		return ports, nil
 	default:
 		return nil, errors.New("unknown service type")
 	}
@@ -430,6 +492,37 @@ func (svc *Service) Endpoint(ctx context.Context, dig digest.Digest, port int, s
 			}
 			port = portForward.FrontendOrBackendPort()
 		}
+	case svc.Composite:
+		host, err = svc.Hostname(ctx, dig)
+		if err != nil {
+			return "", err
+		}
+		if port == 0 {
+			ports, err := svc.Ports(ctx, dig)
+			if err != nil {
+				return "", err
+			}
+			if len(ports) == 0 {
+				return "", fmt.Errorf("no ports")
+			}
+			port = ports[0].Port
+		}
+		// A legacy caller needs the address that actually serves this port.
+		placement, err := placeEndpoints(ctx, svc)
+		if err != nil {
+			return "", err
+		}
+		for _, ep := range svc.Endpoints {
+			if backend, ok := placement.own[ep.Name]; ok {
+				if p, ok := ep.Endpoint.ServerPort(); ok && p == port {
+					host, err = backendHostname(ctx, backend)
+					if err != nil {
+						return "", err
+					}
+					break
+				}
+			}
+		}
 	default:
 		return "", fmt.Errorf("unknown service type")
 	}
@@ -460,6 +553,10 @@ type ServiceIO struct {
 	Stderr      io.WriteCloser
 	ResizeCh    chan bkgw.WinSize
 	Interactive bool
+	// SkipHealthcheck makes the service ready as soon as its process starts,
+	// as for a stdio server: its process talks only through its stdio, and
+	// can exit before a health check runs.
+	SkipHealthcheck bool
 }
 
 func (io *ServiceIO) Close() error {
@@ -524,9 +621,30 @@ func (svc *Service) Start(
 		return svc.startTunnel(ctx, running, opts)
 	case len(svc.HostSockets) > 0:
 		return svc.startReverseTunnel(ctx, running, dig, opts)
+	case svc.Composite:
+		return svc.startComposite(ctx, running, dig, opts)
 	default:
 		return fmt.Errorf("unknown service type")
 	}
+}
+
+func (svc *Service) networkDomain(ctx context.Context, query *Query, session string) (string, error) {
+	if svc.CustomHostname != "" {
+		if mod, err := query.ModuleParent(ctx); err == nil {
+			scoped, err := ImplementationScopedModule(ctx, mod)
+			if err != nil {
+				return "", fmt.Errorf("get implementation-scoped module: %w", err)
+			}
+			dig, err := scoped.ContentPreferredDigest(ctx)
+			if err != nil {
+				return "", fmt.Errorf("get implementation-scoped module digest: %w", err)
+			}
+			return network.ModuleDomain(dig, session), nil
+		} else if !errors.Is(err, ErrNoCurrentModule) {
+			return "", err
+		}
+	}
+	return network.SessionDomain(session), nil
 }
 
 //nolint:gocyclo
@@ -575,15 +693,18 @@ func (svc *Service) startContainer(
 	if !ok {
 		return fmt.Errorf("attach service container: expected %T, got %T", svc.Container, attachedAny)
 	}
-	svc.Container = attached
-	if err := cacheCtr.Evaluate(ctx, svc.Container); err != nil {
+	if err := cacheCtr.Evaluate(ctx, attached); err != nil {
 		return err
 	}
-	ctr := svc.Container.Self()
+	ctr := attached.Self()
 	if ctr == nil {
 		return fmt.Errorf("service container is nil")
 	}
 
+	if svc.NoInit && len(ctr.ExposedUnixSockets()) > 0 {
+		// The injected init checks and dials exposed unix sockets.
+		return fmt.Errorf("a service that exposes unix sockets cannot use noInit")
+	}
 	execMD := svc.ExecMD
 	if execMD == nil {
 		execMD, err = ctr.execMeta(ctx, ContainerExecOpts{
@@ -596,6 +717,7 @@ func (svc *Service) startContainer(
 		}
 	} else {
 		cloned := *execMD
+		cloned.ExtraSearchDomains = slices.Clone(execMD.ExtraSearchDomains)
 		execMD = &cloned
 	}
 	if opts.IO != nil && opts.IO.Interactive {
@@ -609,20 +731,24 @@ func (svc *Service) startContainer(
 	if err != nil {
 		return err
 	}
-	svcs, err := query.Services(ctx)
-	if err != nil {
-		return err
+	var runningDeps []*RunningService
+	if len(ctr.Services) > 0 {
+		svcs, err := query.Services(ctx)
+		if err != nil {
+			return err
+		}
+		startup, cancel := opts.backendStartupContext(ctx)
+		var detachDeps func()
+		detachDeps, runningDeps, err = svcs.StartBindings(startup, ctr.Services)
+		cancel()
+		if err != nil {
+			return fmt.Errorf("start dependent services: %w", err)
+		}
+		cleanup.Add("detach deps", cleanups.Infallible(detachDeps))
+		if err := recordServiceAliases(ctx, execMD, ctr.Services, runningDeps); err != nil {
+			return err
+		}
 	}
-	detachDeps, runningDeps, err := svcs.StartBindings(ctx, ctr.Services)
-	if err != nil {
-		return fmt.Errorf("start dependent services: %w", err)
-	}
-	cleanup.Add("detach deps", cleanups.Infallible(detachDeps))
-
-	// A service binding another module's custom-hostname service hits the same
-	// resolution problem its consumers do; see recordBoundServiceFQDNs. execMD
-	// is cloned above, so this never mutates shared state.
-	recordBoundServiceFQDNs(execMD, ctr.Services, runningDeps)
 	SetExecutionIdentity(ctx, execMD)
 	// For the executor's "starting container" line, as for withExec.
 	execMD.CacheMounts = cacheMountCount(ctr.Mounts)
@@ -637,26 +763,13 @@ func (svc *Service) startContainer(
 		cleanup.Add("stop dependent service monitors", cleanups.Infallible(stopDependencyMonitors))
 	}
 
-	var domain string
-	if mod, err := query.ModuleParent(ctx); err == nil && svc.CustomHostname != "" {
-		implementationScopedMod, err := ImplementationScopedModule(ctx, mod)
-		if err != nil {
-			return fmt.Errorf("failed to get implementation-scoped module: %w", err)
-		}
-		modDigest, err := implementationScopedMod.ContentPreferredDigest(ctx)
-		if err != nil {
-			return fmt.Errorf("failed to get implementation-scoped module digest: %w", err)
-		}
-		domain = network.ModuleDomain(modDigest, clientMetadata.SessionID)
-		if !slices.Contains(execMD.ExtraSearchDomains, domain) {
-			// ensure a service can reach other services in the module that started
-			// it, to support services returned by modules and re-configured with
-			// local hostnames. otherwise, the service is "stuck" in the installing
-			// module's domain.
-			execMD.ExtraSearchDomains = append(execMD.ExtraSearchDomains, domain)
-		}
-	} else {
-		domain = network.SessionDomain(clientMetadata.SessionID)
+	domain, err := svc.networkDomain(ctx, query, clientMetadata.SessionID)
+	if err != nil {
+		return err
+	}
+	if domain != network.SessionDomain(clientMetadata.SessionID) && !slices.Contains(execMD.ExtraSearchDomains, domain) {
+		// A returned service can receive a new custom hostname in its caller.
+		execMD.ExtraSearchDomains = append(execMD.ExtraSearchDomains, domain)
 	}
 
 	fullHost := host + "." + domain
@@ -681,7 +794,7 @@ func (svc *Service) startContainer(
 	running.setResourceLease(cache, serviceResourceLeaseID)
 	ctx = ctdleases.WithLease(ctx, serviceResourceLeaseID)
 
-	releaseLockedCaches, err := lockMountedCaches(ctx, ctr.Mounts)
+	releaseLockedCaches, err := lockMountedCaches(ctx, ctr.Mounts, true)
 	if err != nil {
 		return fmt.Errorf("lock mounted caches: %w", err)
 	}
@@ -737,6 +850,10 @@ func (svc *Service) startContainer(
 			return err
 		}
 		meta.Hostname = fullHost
+	} else {
+		cloned := *meta
+		cloned.Env = slices.Clone(meta.Env)
+		meta = &cloned
 	}
 	if opts.IO != nil && opts.IO.Interactive {
 		meta.Tty = true
@@ -842,6 +959,10 @@ func (svc *Service) startContainer(
 			SessionID:         clientMetadata.SessionID,
 			AllowedLLMModules: slices.Clone(clientMetadata.AllowedLLMModules),
 		}
+		// As for a withExec (see inheritedAgentHandle): the agent the
+		// service's clients spawn under is the one whose context started
+		// it; installers that join a running service inherit nothing.
+		nestedClientMetadata.LineageAgent = lineageAgentHandle(ctx)
 	}
 
 	moduleContext, err := query.ProcessModuleContext(ctx, svc.ModuleContext)
@@ -894,17 +1015,49 @@ func (svc *Service) startContainer(
 
 	checked := make(chan error, 1)
 
-	if ctr.Config.Healthcheck != nil {
-		dockerHealthcheck, err := newDockerHealthcheck(bk, svcID, ctr, span.SpanContext())
-		if err != nil {
-			return fmt.Errorf("failed to setup docker healthcheck: %w", err)
+	// Each exposed unix socket must accept connections too. The injected
+	// init waits for it in the container.
+	// checkUnixSockets waits until each exposed unix socket accepts a
+	// connection, for at most unixSocketCheckTimeout, as port checks do.
+	checkUnixSockets := func(ctx context.Context) (rerr error) {
+		socks := ctr.ExposedUnixSockets()
+		if len(socks) == 0 {
+			return nil
+		}
+		paths := slices.Sorted(maps.Values(socks))
+		ctx, span := Tracer(ctx).Start(ctx, "wait for unix sockets "+strings.Join(paths, " "))
+		defer telemetry.EndWithCause(span, &rerr)
+		ctx, cancel := context.WithTimeout(ctx, unixSocketCheckTimeout)
+		defer cancel()
+		for _, sockPath := range paths {
+			probe := *meta
+			probe.Args = []string{"/.init"}
+			probe.Env = append(slices.Clone(meta.Env), distconsts.InitProbeUnixEnv+"="+sockPath)
+			if err := bk.Exec(ctx, svcID, executor.ProcessInfo{Meta: probe}); err != nil {
+				return fmt.Errorf("unix socket %s: %w", sockPath, err)
+			}
+		}
+		return nil
+	}
+
+	skipHealthcheck := opts.IO != nil && opts.IO.SkipHealthcheck
+	if skipHealthcheck {
+		checked <- nil
+	} else {
+		check := newPortHealth(bk, engineutil.NewDirectNS(svcID), fullHost, ctr.Ports).Check
+		if ctr.Config.Healthcheck != nil {
+			dockerHealthcheck, err := newDockerHealthcheck(bk, svcID, ctr, span.SpanContext())
+			if err != nil {
+				return fmt.Errorf("failed to setup docker healthcheck: %w", err)
+			}
+			check = dockerHealthcheck.Check
 		}
 		go func() {
-			checked <- dockerHealthcheck.Check(ctx)
-		}()
-	} else {
-		go func() {
-			checked <- newPortHealth(bk, engineutil.NewDirectNS(svcID), fullHost, ctr.Ports).Check(ctx)
+			err := check(ctx)
+			if err == nil {
+				err = checkUnixSockets(ctx)
+			}
+			checked <- err
 		}()
 	}
 
@@ -1043,7 +1196,7 @@ func (svc *Service) startContainer(
 	execSvc := func(ctx context.Context, cmd []string, env []string, sio *ServiceIO) error {
 		meta := *meta
 		meta.Args = cmd
-		meta.Env = append(meta.Env, env...)
+		meta.Env = append(slices.Clone(meta.Env), env...)
 		if sio != nil && sio.Interactive {
 			meta.Tty = true
 			meta.Env = addDefaultEnvvar(meta.Env, "TERM", "xterm")
@@ -1059,14 +1212,14 @@ func (svc *Service) startContainer(
 			stderrWriter = sio.Stderr
 			resizeCh = convertResizeChannel(ctx, sio.ResizeCh)
 		}
-		err = bk.Exec(ctx, svcID, executor.ProcessInfo{
+		// Execs can run at the same time: do not share an error variable.
+		return bk.Exec(ctx, svcID, executor.ProcessInfo{
 			Meta:   meta,
 			Stdin:  stdinReader,
 			Stdout: stdoutWriter,
 			Stderr: stderrWriter,
 			Resize: resizeCh,
 		})
-		return err
 	}
 
 	for {
@@ -1097,6 +1250,15 @@ func (svc *Service) startContainer(
 			}
 			return stopDueToDependencyExit(depErr)
 		case <-exited:
+			if skipHealthcheck {
+				// The process did its work already; Wait gives its result.
+				running.Host = fullHost
+				running.Stop = stopSvc
+				running.Wait = waitSvc
+				running.Exec = execSvc
+				running.ContainerID = svcID
+				return nil
+			}
 			if exitErr != nil {
 				var gwErr *gwpb.ExitError
 				if errors.As(exitErr, &gwErr) {
@@ -1193,7 +1355,7 @@ func (mwc multiWriteCloser) Close() error {
 	return errs
 }
 
-func (svc *Service) startTunnel(ctx context.Context, running *RunningService, _ ServiceStartOpts) (rerr error) {
+func (svc *Service) startTunnel(ctx context.Context, running *RunningService, opts ServiceStartOpts) (rerr error) {
 	if running == nil {
 		return fmt.Errorf("running service is nil")
 	}
@@ -1223,11 +1385,19 @@ func (svc *Service) startTunnel(ctx context.Context, running *RunningService, _ 
 		return fmt.Errorf("failed to get engine client: %w", err)
 	}
 
-	upstream, err := svcs.StartResult(svcCtx, svc.TunnelUpstream, svc.TunnelUpstream.Self().TunnelUpstream.Self() != nil)
+	// Service.up and Container.up use this tunnel for port mappings even in
+	// the new API. Only older client views default to all interfaces.
+	srv, err := CurrentDagqlServer(ctx)
+	if err != nil {
+		return err
+	}
+	bindHost := tunnelBindHost(svc.TunnelAllInterfaces || BeforeVersion(engine.ServiceEndpointsVersion).Contains(srv.View))
+	startup, cancel := opts.backendStartupContext(ctx)
+	upstream, err := svcs.StartResult(startup, svc.TunnelUpstream, svc.TunnelUpstream.Self().TunnelUpstream.Self() != nil)
+	cancel()
 	if err != nil {
 		return fmt.Errorf("start upstream: %w", err)
 	}
-	const bindHost = "0.0.0.0"
 	const dialHost = "127.0.0.1"
 	stopErr := errors.New("service stop called")
 	upstreamExitedErr := errors.New("upstream exited")
@@ -1646,51 +1816,48 @@ type ServiceBinding struct {
 	Aliases  AliasSet
 }
 
-// recordBoundServiceFQDNs notes, for each freshly started binding, the fully
-// qualified name the running service registered in DNS under, so the executor
-// can resolve it directly instead of re-deriving the bare hostname against the
-// consuming exec's search domains.
-//
-// A service with a custom hostname is namespaced into the domain of whichever
-// module happened to start it (see startContainer), and the running instance is
-// then shared session-wide by content digest without the domain forming part of
-// its identity. A consumer in another module therefore holds a perfectly valid
-// handle to a running service whose only registered name it cannot resolve.
-// Binding a service explicitly is a capability the consumer already has, so it
-// keeps working here; bare-hostname DNS stays namespaced as before.
-//
-// running is index-aligned with bindings, per Services.StartBindings.
-func recordBoundServiceFQDNs(
-	execMD *engineutil.ExecutionMetadata,
-	bindings ServiceBindings,
-	running []*RunningService,
-) {
-	if execMD == nil {
-		return
+// Build aliases only after StartBindings has paired each binding with its
+// running service. Two modules can register the same short hostname in
+// different DNS domains. Only the running service knows which one it used.
+func recordServiceAliases(ctx context.Context, md *engineutil.ExecutionMetadata, bindings ServiceBindings, running []*RunningService) error {
+	if md == nil || len(bindings) == 0 {
+		return nil
 	}
-	// Built locally and assigned once: callers may hand us a shallow clone of an
-	// ExecutionMetadata whose maps are still shared with the original.
-	fqdns := map[string]string{}
-	for i, bnd := range bindings {
-		if i >= len(running) {
-			break
+	aliases := map[string][]string{}
+	for i, b := range bindings {
+		if len(b.Aliases) == 0 || i >= len(running) || running[i] == nil {
+			continue
 		}
 		svc := running[i]
-		if svc == nil || svc.Host == "" || svc.Host == bnd.Hostname {
-			continue
+		host := svc.Host
+		if !strings.HasSuffix(host, network.DomainSuffix) {
+			// A host tunnel reports a host-side address. Resolve its advertised
+			// name through the consumer's normal search domains instead.
+			host = b.Hostname
 		}
-		// Only services on the engine network get a name in the engine's DNS
-		// domain. A tunnel service reports a host-side dial address instead,
-		// which is meaningless inside the container and must keep resolving
-		// through the existing search-domain sweep.
-		if !strings.HasSuffix(svc.Host, network.DomainSuffix) {
-			continue
+		eps, err := ServiceEndpoints(ctx, b.Service)
+		if err != nil {
+			return fmt.Errorf("service binding %q: %w", b.Hostname, err)
 		}
-		fqdns[bnd.Hostname] = svc.Host
+		for _, alias := range b.Aliases {
+			// The bare alias only exists for services with one address.
+			if len(svc.endpointFQDNs) == 0 {
+				aliases[host] = append(aliases[host], alias)
+			}
+			for _, ep := range eps {
+				if ep.Endpoint.EffectiveTCPPort() == nil && !ep.Endpoint.IsUDP() {
+					continue
+				}
+				target := svc.endpointFQDNs[ep.Name]
+				if target == "" {
+					target = host
+				}
+				aliases[target] = append(aliases[target], ep.Name+"."+alias)
+			}
+		}
 	}
-	if len(fqdns) > 0 {
-		execMD.HostAliasFQDNs = fqdns
-	}
+	md.ServiceAliases = aliases
+	return nil
 }
 
 func (bndp ServiceBindings) AttachDependencyResults(
@@ -1734,39 +1901,8 @@ func (set AliasSet) With(alias string) AliasSet {
 	if slices.Contains(set, alias) {
 		return set
 	}
-	return append(set, alias)
-}
-
-func (set AliasSet) Union(other AliasSet) AliasSet {
-	for _, a := range other {
-		set = set.With(a)
-	}
-	return set
-}
-
-func (bndp *ServiceBindings) Merge(other ServiceBindings) {
-	if *bndp == nil {
-		*bndp = ServiceBindings{}
-	}
-
-	merged := *bndp
-
-	indices := map[string]int{}
-	for i, b := range merged {
-		indices[b.Hostname] = i
-	}
-
-	for _, bnd := range other {
-		i, has := indices[bnd.Hostname]
-		if !has {
-			merged = append(merged, bnd)
-			continue
-		}
-
-		merged[i].Aliases = merged[i].Aliases.Union(bnd.Aliases)
-	}
-
-	*bndp = merged
+	// Child containers can share the backing array with their parent.
+	return append(slices.Clip(set), alias)
 }
 
 // classifyContainerServiceExit keeps expected process status available to Wait,

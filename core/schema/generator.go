@@ -2,6 +2,7 @@ package schema
 
 import (
 	"context"
+	"fmt"
 
 	"github.com/dagger/dagger/core"
 	"github.com/dagger/dagger/dagql"
@@ -19,27 +20,39 @@ func (s generatorSchema) Install(srv *dagql.Server) {
 		// Each completed generator has its own identity. Its source function
 		// still controls whether generation itself is cached.
 		dagql.NodeFunc("sync", s.sync).WithInput(dagql.PerCallInput).Doc("Run the generator and retain its result."),
+		dagql.NodeFunc("__withWorkspace", s.withWorkspace).Doc("A label of this generator for the caller that planned it in a workspace. Running the label binds that workspace and its client. The generator under it, which equal plans share, holds neither."),
 		stale,
 	}.Install(srv)
 }
-func (generatorSchema) changeset(ctx context.Context, parent dagql.ObjectResult[*core.Generator], _ struct{}) (dagql.ObjectResult[*core.Changeset], error) {
-	var result dagql.ObjectResult[*core.Changeset]
-	if parent.Self().Result.Self() != nil {
-		return parent.Self().Result, nil
-	}
-	inputs, err := artifactInputs(ctx, parent.Self().Artifact, parent.Self().Arguments)
-	if err != nil {
-		return result, err
-	}
-	err = evaluateArtifact(ctx, parent.Self().Artifact, &result, inputs...)
-	return result, err
-}
-func (generatorSchema) stale(ctx context.Context, parent dagql.ObjectResult[*core.Generator], _ struct{}) (*core.Check, error) {
-	address, err := parent.Self().Artifact.StaleArtifact().URI(core.ArtifactURIOpts{DimensionKeys: true})
+
+// withWorkspace labels a generator for the caller that planned it in
+// args.Workspace. The generator under the label holds no workspace, so every
+// client that plans the same function shares it, and a run of the label binds
+// its caller's own workspace and client (see core.Generator.Changeset).
+func (generatorSchema) withWorkspace(ctx context.Context, parent dagql.ObjectResult[*core.Generator], args struct {
+	Workspace dagql.ID[*core.Workspace]
+}) (*core.Generator, error) {
+	srv, err := core.CurrentDagqlServer(ctx)
 	if err != nil {
 		return nil, err
 	}
-	return &core.Check{Generator: parent, Assertion: dagql.NonNull(dagql.String("generated files are up to date")), Address: address}, nil
+	workspace, err := args.Workspace.Load(ctx, srv)
+	if err != nil {
+		return nil, fmt.Errorf("load the workspace of a generator label: %w", err)
+	}
+	label := *parent.Self()
+	label.Workspace = workspace
+	if label.Unlabelled.Self() == nil {
+		label.Unlabelled = parent
+	}
+	return &label, nil
+}
+
+func (generatorSchema) changeset(ctx context.Context, parent dagql.ObjectResult[*core.Generator], _ struct{}) (dagql.ObjectResult[*core.Changeset], error) {
+	return parent.Self().Changeset(ctx)
+}
+func (generatorSchema) stale(_ context.Context, parent dagql.ObjectResult[*core.Generator], _ struct{}) (*core.Check, error) {
+	return &core.Check{Generator: parent, Assertion: dagql.NonNull(dagql.String("generated files are up to date"))}, nil
 }
 func (generatorSchema) sync(ctx context.Context, parent dagql.ObjectResult[*core.Generator], _ struct{}) (*core.Generator, error) {
 	srv, err := core.CurrentDagqlServer(ctx)
@@ -56,7 +69,12 @@ func (generatorSchema) sync(ctx context.Context, parent dagql.ObjectResult[*core
 	if err := srv.Select(ctx, changes, &completed, dagql.Selector{Field: "sync"}); err != nil {
 		return nil, err
 	}
-	result := parent.Self().Clone()
+	result := *parent.Self()
 	result.Result = changes
-	return result, nil
+	// A completion has an identity of its own, and a label's plan is not it:
+	// __recipeDifferences looks through a label to the plan, so a completion
+	// that still named the plan would compare equal to every other completion
+	// of it.
+	result.Unlabelled = dagql.ObjectResult[*core.Generator]{}
+	return &result, nil
 }

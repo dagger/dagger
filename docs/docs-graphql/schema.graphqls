@@ -202,6 +202,9 @@ type Agent implements Node {
   a client can correlate the agent with what it discovers in the trace. Two
   spawns of an identical composition have different handles; a display name is
   shared freely.
+
+  The handle is a capability: any client of the engine that holds it can address
+  the live agent with the top-level agent(handle:) lookup.
   """
   handle: String! @experimental(reason: "Agent APIs are likely to change.")
 
@@ -227,6 +230,10 @@ type Agent implements Node {
   measured from.
 
   For an agent restored under a handle, this is the conversation it was restored from.
+
+  Only the session that owns the agent may read it: the conversation is bound to
+  that session's resources. Another session can read the agent's current
+  conversation, not its seed, with messages or transcript.
   """
   seed: LLM! @experimental(reason: "Agent APIs are likely to change.")
 
@@ -236,8 +243,47 @@ type Agent implements Node {
   The seed conversation if the agent never stepped.
 
   Branching from it does not affect the agent.
+
+  Only the session that owns the agent may read it: the conversation is bound to
+  that session's resources. From another session, read the conversation's data
+  with messages or transcript instead.
   """
   snapshot: LLM! @experimental(reason: "Agent APIs are likely to change.") @reevaluate
+
+  """
+  The conversation's message history as of the last committed step, as
+  structured messages: what snapshot's messages would return.
+
+  The seed conversation's messages if the agent never stepped. Unlike snapshot,
+  readable from any session that holds the agent, including one that looked it
+  up with the top-level agent(handle:).
+
+  Not to be confused with message(ref:), which looks up one message sent to the agent's mailbox.
+  """
+  messages: [LLMMessage!]! @experimental(reason: "Agent APIs are likely to change.") @reevaluate
+
+  """
+  The message history as of the last committed step, rendered as a plain-text
+  transcript: what snapshot's transcript would return.
+
+  Readable from any session that holds the agent, like messages.
+  """
+  transcript: String! @experimental(reason: "Agent APIs are likely to change.")
+
+  """
+  The text of the model's most recent reply as of the last committed step: what snapshot's lastReply would return.
+
+  Readable from any session that holds the agent, like messages.
+  """
+  lastReply: String! @experimental(reason: "Agent APIs are likely to change.")
+
+  """
+  The cumulative token usage of the conversation as of the last committed step,
+  summed across every API call: what snapshot's tokenUsage would return.
+
+  Readable from any session that holds the agent, like messages.
+  """
+  tokenUsage: LLMTokenUsage! @experimental(reason: "Agent APIs are likely to change.") @reevaluate
 
   """
   Enqueue a message, on the record: it is consumed at a step boundary, appends
@@ -510,6 +556,9 @@ type Artifact implements Node {
   """A unique identifier for this Artifact."""
   id: ID!
 
+  """The GraphQL type name of the artifact value."""
+  typeName: String!
+
   """A module load failure, or an empty string if discovery succeeded."""
   loadError: String!
 
@@ -526,22 +575,12 @@ type Artifact implements Node {
   """
   workspace: Workspace
 
-  """The artifact's DAG address, such as dag://engine-dev/playground."""
+  """
+  The DAG address of this matrix row, such as dag://#GolangTest.test&golang-test=TestFoo.
+  """
   uri(
-    """
-    Prefix the workspace's Git address and commit:
-    dag://<workspace>@<commit>:<path>. Fails if the artifact has no workspace,
-    or its workspace has no Git address.
-    """
+    """Include the workspace Git address and commit."""
     absolute: Boolean = false
-
-    """
-    Include the dimension keys as a query. Without them, the address is a path selector.
-    """
-    dimensionKeys: Boolean = true
-
-    """Include the artifact type in the scheme: dag+container://."""
-    typeAssertion: Boolean = false
   ): String!
 
   """The installed module name."""
@@ -552,13 +591,8 @@ type Artifact implements Node {
   """
   path: [String!]!
 
-  """
-  The artifact coordinates in its source selection's visible dimensions. Without a source selection, return all coordinates.
-  """
-  dimensionKeys(
-    """Return all artifact coordinates, including constant dimensions."""
-    all: Boolean = false
-  ): [ArtifactDimensionKey!]!
+  """The keys that select this row in its matrix."""
+  dimensionKeys: [ArtifactDimensionKey!]!
 
   """The directives carried by this artifact."""
   directives: [String!]!
@@ -580,9 +614,7 @@ type ArtifactDimension implements Node {
   """The collection type, or null for a static dimension."""
   collectionType: String
 
-  """
-  Collection schema type name, module, name, or a legacy selector identifier.
-  """
+  """The identifier of this matrix dimension."""
   identifier: String!
 
   """Short name used to select this dimension."""
@@ -623,26 +655,27 @@ enum ArtifactDimensionKind {
   NAME
 }
 
-"""
-A schema path and its dimensions. The path can exist even when its collections have no runtime items.
-"""
-type ArtifactPath implements Node {
-  """A unique identifier for this ArtifactPath."""
+"""Artifacts from the same field of a collection item or module."""
+type ArtifactMatrix implements Node {
+  """A unique identifier for this ArtifactMatrix."""
   id: ID!
 
-  """The installed module name."""
-  moduleName: String!
+  """
+  The exact number of selected artifacts in this matrix. Resolves collection keys.
+  """
+  count: Int!
 
-  """The DAG address of this path, without dimension keys."""
-  uri: String!
+  """The full matrix name."""
+  name: String!
 
-  """The description of the field at this path."""
+  """
+  The shared description of the selected schema fields, or an empty string if their descriptions differ.
+  """
   description: String!
 
-  """A module load failure for this path, or an empty string."""
-  loadError: String!
-
-  """The dimension identifiers required by this path."""
+  """
+  The sorted dimension identifiers for this matrix, including dimensions of empty collections.
+  """
   dimensions: [String!]!
 }
 
@@ -697,24 +730,6 @@ type Artifacts implements Node {
   or start the services.
   """
   asServices: [Service!]!
-
-  """
-  List selected schema paths, including empty collections. Does not read runtime
-  values. Applies type keys and collection presence; collection key values
-  require items.
-  """
-  pathDefinitions(
-    """Prefix each address with the workspace's Git address and commit."""
-    absolute: Boolean = false
-
-    """Include the artifact type in each address scheme."""
-    typeAssertion: Boolean = false
-
-    """
-    Project paths to the items of this collection dimension. Preserve parent dimensions and remove descendant dimensions.
-    """
-    dimension: String
-  ): [ArtifactPath!]!
 
   """
   List dimensions on the selected schema paths, including empty collections. Does not read runtime values.
@@ -798,24 +813,15 @@ type Artifacts implements Node {
   """
   filterDimensionKeys(dimension: String!, keys: [String!]!): Artifacts!
 
-  """
-  Apply a DAG address as one filter: the chain of path, type, and dimension-key filters it encodes.
-
-  The scheme is optional. The path may be a pattern; an empty path selects all artifacts.
-
-  A module that failed to load keeps its load failure when the module could hold
-  what the address selects, as with every filter (see Artifacts).
-  """
+  """Select artifacts by matrix, field path, type, and dimension keys."""
   filterUri(
-    """A DAG address: [dag[+<type>]://][<path>][?<dimension>=<key>&...]"""
+    """A matrix link or a path selector."""
     uri: String!
   ): Artifacts!
 
-  """
-  List dimensions whose cells differ across selected rows. Missing cells differ from present keys.
-  """
+  """List the dimensions of the selected matrix rows."""
   dimensions(
-    """List all workspace schema dimensions without runtime discovery."""
+    """Include dimensions of selected matrices with no rows."""
     all: Boolean = false
   ): [String!]!
 
@@ -825,10 +831,10 @@ type Artifacts implements Node {
   dimensionKeys(dimension: String!): [String!]!
 
   """
-  List collection items represented in this selection. Retain the source
-  selection's visible dimensions without evaluating item values.
+  List matrices from the selected schema, including empty collections, without
+  resolving collection keys. Module load failures have no matrix.
   """
-  dimensionItems(dimension: String!): [Artifact!]!
+  matrices: [ArtifactMatrix!]!
 
   """
   List artifact descriptions with their collection view. Discover collection keys without evaluating leaf values.
@@ -1166,6 +1172,11 @@ type Container implements Exportable & Node & Syncer {
 
     """Ignore the workspace lockfile for this lookup."""
     noLock: Boolean = false
+
+    """
+    Use this provider exclusively for registry authentication during this operation.
+    """
+    registryAuthProvider: ID @expectedType(name: "ContainerRegistryAuthProvider")
   ): Container!
 
   """
@@ -2165,6 +2176,11 @@ type Container implements Exportable & Node & Syncer {
     export.
     """
     sourceDateEpoch: Int
+
+    """
+    Use this provider exclusively for registry authentication during this operation.
+    """
+    registryAuthProvider: ID @expectedType(name: "ContainerRegistryAuthProvider")
   ): String! @reevaluate
 
   """The platform this container executes and publishes as."""
@@ -2430,6 +2446,11 @@ type Container implements Exportable & Node & Syncer {
 
     """Skip the health check when run as a service."""
     experimentalSkipHealthcheck: Boolean = false
+
+    """
+    The endpoint name when the container runs as a service. Defaults to the protocol and port number, for example "tcp-80".
+    """
+    name: String
   ): Container!
 
   """Unexpose a previously exposed port."""
@@ -2439,6 +2460,26 @@ type Container implements Exportable & Node & Syncer {
 
     """Port protocol to unexpose"""
     protocol: NetworkProtocol = TCP
+  ): Container!
+
+  """
+  Expose a unix socket when the container runs as a service. An OCI label keeps it, so that a published image keeps it.
+
+  The service gets an endpoint for it, named for its file name without extension: "/run/docker.sock" is "docker".
+
+  The service is ready only when the socket accepts connections.
+  """
+  withExposedUnixSocket(
+    """
+    Absolute path of the socket in the container. Example: "/run/docker.sock"
+    """
+    path: String!
+  ): Container!
+
+  """Unexpose a previously exposed unix socket."""
+  withoutExposedUnixSocket(
+    """Absolute path of the socket to unexpose."""
+    path: String!
   ): Container!
 
   """
@@ -2651,6 +2692,63 @@ type Container implements Exportable & Node & Syncer {
   ): Service!
 
   """
+  Turn the container into a stdio server: an endpoint that starts a new process for each connection.
+
+  The connection is the stdin and the stdout of the process. Its stderr goes to the logs.
+
+  When the process exits with an error, the connection is aborted with that error.
+  """
+  asStdioServer(
+    """
+    Command to run instead of the container's default command (e.g., ["node", "mcp-server.js"]).
+
+    If empty, the container's default command is used.
+    """
+    args: [String!] = []
+
+    """If the container has an entrypoint, prepend it to the args."""
+    useEntrypoint: Boolean = false
+
+    """
+    Disable Dagger API access for the executed command. By default, commands can connect to the current Dagger engine.
+    """
+    disableDaggerInDagger: Boolean = false
+
+    """
+    Connect Dagger clients started by the command to the current engine as new
+    sessions, instead of as clients of the current session. Each connection gets
+    its own session, released when that client closes.
+
+    The command reaches the engine through DAGGER_ENGINE, so SDKs run a Dagger
+    CLI: set _EXPERIMENTAL_DAGGER_CLI_BIN to one in the container, or let the
+    SDK download one.
+
+    Cannot be combined with "disableDaggerInDagger".
+    """
+    daggerInDaggerNewSession: Boolean = false
+
+    """
+    Execute the command with all root capabilities. This is similar to running a
+    command with "sudo" or executing "docker run" with the "--privileged" flag.
+    Containerization does not provide any security guarantees when using this
+    option. It should only be used when absolutely necessary and only with
+    trusted commands.
+    """
+    insecureRootCapabilities: Boolean = false
+
+    """
+    Replace "${VAR}" or "$VAR" in the args according to the current environment
+    variables defined in the container (e.g. "/$VAR/foo").
+    """
+    expand: Boolean = false
+
+    """
+    If set, skip the automatic init process injected into containers by default.
+    """
+    noInit: Boolean = false
+  ): ServiceEndpoint!
+
+  """
   Starts a Service and creates a tunnel that forwards traffic from the caller's network to that service.
 
   Be sure to set any exposed ports before calling this api.
@@ -2719,7 +2817,37 @@ type Container implements Exportable & Node & Syncer {
     behavior.
     """
     noInit: Boolean = false
+
+    """
+    Listen on all host interfaces (0.0.0.0). Other machines can then connect to the forwarded ports.
+    """
+    allInterfaces: Boolean = false
   ): Void
+
+  """
+  Set an environment variable to the URL of an endpoint of a bound service, for example "http://http.api:8080".
+  """
+  withServiceEndpointVariable(
+    """The name of the environment variable."""
+    name: String!
+
+    """The alias of the service binding."""
+    alias: String!
+
+    """The name of the endpoint."""
+    endpoint: String!
+
+    """
+    The URL scheme. Default: the appProtocol of the endpoint. With no scheme, the value is "host:port".
+    """
+    scheme: String = ""
+  ): Container!
+}
+
+"""A server that supplies credentials for container registries."""
+type ContainerRegistryAuthProvider implements Node {
+  """A unique identifier for this ContainerRegistryAuthProvider."""
+  id: ID!
 }
 
 """Reflective module API provided to functions at runtime."""
@@ -2896,7 +3024,12 @@ type Directory implements Exportable & Node & Syncer {
     """Glob patterns to match (e.g., "*.md")"""
     globs: [String!] = []
 
-    """The text to match."""
+    """
+    The text to match.
+
+    A pattern matching too much fails the search: more than 2000 results without
+    a limit, or results over about 8 MiB with or without one (see limit).
+    """
     pattern: String!
 
     """
@@ -2922,7 +3055,14 @@ type Directory implements Exportable & Node & Syncer {
     """Only return matching files, not lines and content"""
     filesOnly: Boolean = false
 
-    """Limit the number of results to return"""
+    """
+    Limit the number of results to return.
+
+    Without a limit, a search matching more than 2000 results fails; a limit
+    replaces that cap, truncating the results instead. Either way, a search
+    whose results (paths, matched lines and submatches) exceed about 8 MiB
+    fails.
+    """
     limit: Int
   ): [SearchResult!]!
 
@@ -3770,7 +3910,12 @@ type File implements Exportable & Node & Syncer {
   Uses Rust regex syntax; escape literal ., [, ], {, }, | with backslashes.
   """
   search(
-    """The text to match."""
+    """
+    The text to match.
+
+    A pattern matching too much fails the search: more than 2000 results without
+    a limit, or results over about 8 MiB with or without one (see limit).
+    """
     pattern: String!
 
     """
@@ -3796,7 +3941,14 @@ type File implements Exportable & Node & Syncer {
     """Only return matching files, not lines and content"""
     filesOnly: Boolean = false
 
-    """Limit the number of results to return"""
+    """
+    Limit the number of results to return.
+
+    Without a limit, a search matching more than 2000 results fails; a limit
+    replaces that cap, truncating the results instead. Either way, a search
+    whose results (paths, matched lines and submatches) exceed about 8 MiB
+    fails.
+    """
     limit: Int
 
     paths: [String!] = []
@@ -3933,6 +4085,37 @@ enum FileType {
 
   """symlink file type"""
   SYMLINK_TYPE @enumValue(value: "SYMLINK")
+}
+
+"""
+How a binding can forward a service endpoint. Each level permits less forwarding than the level before it.
+"""
+enum ForwardLevel {
+  """
+  Forwarding is permitted to a unix socket, to any TCP port, or to a native connection.
+  """
+  ANY_PROTOCOL
+
+  """
+  Forwarding is permitted only to a TCP port.
+
+  Use this for servers whose clients connect again to the same address, for example to follow URLs.
+  """
+  TCP_ANY_PORT
+
+  """
+  Forwarding is permitted only to a TCP port with the same number.
+
+  Use this for servers that tell clients their port.
+  """
+  TCP_SAME_PORT
+
+  """
+  Forwarding is permitted only at the IP layer: all ports, UDP, and the IP address of the client are kept.
+
+  Use this for FTP, SIP, and access control by IP address. Only a port of a container can have this level.
+  """
+  IP
 }
 
 """
@@ -4315,6 +4498,12 @@ type GitCommit implements Node {
 
   """Parent commit SHAs."""
   parentShas: [String!]!
+}
+
+"""A server that supplies credentials for an HTTP or HTTPS Git remote."""
+type GitHTTPAuthProvider implements Node {
+  """A unique identifier for this GitHTTPAuthProvider."""
+  id: ID!
 }
 
 """How a Git push updated the remote ref."""
@@ -4841,31 +5030,22 @@ type Host implements Node {
     path: String!
   ): Socket!
 
-  """Creates a tunnel that forwards traffic from the host to a service."""
+  """
+  Make the TCP endpoints of a service available on the host, at their TCP ports.
+
+  The tunnel listens on 127.0.0.1 by default. Port 0 selects a free host port.
+
+  It fails for an endpoint at the forward level IP. It skips UDP endpoints.
+  """
   tunnel(
-    """Service to send traffic from the tunnel."""
+    """The service."""
     service: ID! @expectedType(name: "Service")
 
     """
-    Map each service port to the same port on the host, as if the service were running natively.
-
-    Note: enabling may result in port conflicts.
+    Listen on all host interfaces (0.0.0.0). Other machines can then connect to the TCP endpoints.
     """
-    native: Boolean = false
-
-    """
-    Configure explicit port forwarding rules for the tunnel.
-
-    If a port's frontend is unspecified or 0, a random port will be chosen by the host.
-
-    If no ports are given, all of the service's ports are forwarded. If native
-    is true, each port maps to the same port on the host. If native is false,
-    each port maps to a random port chosen by the host.
-
-    If ports are given and native is true, the ports are additive.
-    """
-    ports: [PortForward!] = []
-  ): Service!
+    allInterfaces: Boolean = false
+  ): HostTunnel!
 
   """
   Creates a service that forwards traffic to a specified address via the host.
@@ -4889,6 +5069,27 @@ type Host implements Node {
     """Name of the image to access."""
     name: String!
   ): Container!
+}
+
+"""The TCP endpoints of a service, available on the host of the client."""
+type HostTunnel implements Node {
+  """A unique identifier for this HostTunnel."""
+  id: ID!
+
+  """
+  The local address of an endpoint, for example "127.0.0.1:54112", even when the
+  tunnel listens on all interfaces. This starts the tunnel if needed.
+  """
+  address(
+    """The name of the endpoint."""
+    endpoint: String!
+  ): String!
+
+  """Start the tunnel."""
+  start: ID! @expectedType(name: "HostTunnel")
+
+  """Stop the tunnel."""
+  stop: Void!
 }
 
 """A name parsed into words, which can be formatted in any casing."""
@@ -5120,9 +5321,7 @@ type LLM implements Node & Syncer {
   """Clear the message history, keeping only the system prompts."""
   withoutMessageHistory: LLM!
 
-  """
-  Clear the user-added system prompts, keeping only the default system prompt.
-  """
+  """Clear all system prompts."""
   withoutSystemPrompts: LLM!
 
   """The text of the model's most recent reply."""
@@ -5163,8 +5362,7 @@ type LLM implements Node & Syncer {
   """
   artifacts(
     """
-    Only include artifacts matching these path patterns, as with
-    Workspace.artifacts. A path selects that path and its children.
+    Include whole matrix addresses or path patterns, as with Workspace.artifacts.
     """
     include: [String!]
   ): Artifacts! @experimental(reason: "Agent APIs are likely to change.")
@@ -5320,9 +5518,6 @@ type LLM implements Node & Syncer {
     """
     version: Int = 0
   ): LLM!
-
-  """Disable the default system prompt"""
-  withoutDefaultSystemPrompt: LLM!
 
   """Add an external MCP server to the LLM"""
   withMcpServer(
@@ -6520,6 +6715,104 @@ input PortForward {
   protocol: NetworkProtocol = TCP
 }
 
+"""
+A question for the user, answered in the terminal of the client running the session.
+
+Select the kind of answer wanted to ask it: each selection asks, unless the answer is remembered.
+"""
+type Prompt implements Node {
+  """A unique identifier for this Prompt."""
+  id: ID!
+
+  """Ask for a yes or no answer."""
+  boolean(
+    """
+    The answer selected to begin with, and the answer when nobody can be asked (the client is not interactive).
+    """
+    default: Boolean = false
+  ): Boolean! @experimental(reason: "Prompt APIs are likely to change.") @reevaluate
+
+  """Ask for a text answer."""
+  string(
+    """
+    The text the answer starts with, and the answer when nobody can be asked (the client is not interactive).
+    """
+    default: String = ""
+
+    """Accept several lines."""
+    multiline: Boolean = false
+  ): String! @experimental(reason: "Prompt APIs are likely to change.") @reevaluate
+
+  """
+  Ask for a secret value, masking the user's input.
+
+  The answer is never remembered beyond the session. When nobody can be asked
+  (the client is not interactive), this is an error.
+  """
+  secret(
+    """Accept several lines."""
+    multiline: Boolean = false
+  ): Secret! @experimental(reason: "Prompt APIs are likely to change.") @reevaluate
+
+  """
+  Offer one more choice to answer with, after those already offered.
+
+  The choices are only asked for by choice: the other kinds of answer take none.
+  """
+  withChoice(
+    """What identifies the choice in the answer; unique among the choices."""
+    id: String!
+
+    """The choice, as shown to the user."""
+    label: String!
+
+    """What choosing it means, shown beneath the label."""
+    description: String = ""
+
+    """
+    Recommend this choice, which is marked so and selected to begin with. At most one choice is recommended.
+
+    It is the answer when nobody can be asked (the client is not interactive).
+    """
+    recommended: Boolean = false
+  ): Prompt! @experimental(reason: "Prompt APIs are likely to change.")
+
+  """
+  Ask for one of the choices offered with withChoice; at least two are needed.
+
+  The answers are remembered per set of choices: another set of choices is another question.
+
+  When nobody can be asked (the client is not interactive), the recommended
+  choice is the answer; without one, this is an error.
+  """
+  choice(
+    """Let the user answer in their own words instead of making a choice."""
+    allowOther: Boolean = false
+
+    """Let the user attach notes to their answer."""
+    allowNotes: Boolean = false
+  ): PromptAnswer! @experimental(reason: "Prompt APIs are likely to change.") @reevaluate
+}
+
+"""The user's answer to a question with choices."""
+type PromptAnswer implements Node {
+  """A unique identifier for this PromptAnswer."""
+  id: ID!
+
+  """
+  The ID of the choice made, or an empty string when the user answered in their own words (other).
+  """
+  choice: String! @experimental(reason: "Prompt APIs are likely to change.")
+
+  """
+  The user's answer in their own words, instead of a choice; an empty string when they made one.
+  """
+  other: String! @experimental(reason: "Prompt APIs are likely to change.")
+
+  """Notes the user attached to their answer; may be empty."""
+  notes: String! @experimental(reason: "Prompt APIs are likely to change.")
+}
+
 """The root of the DAG."""
 type Query implements Node {
   """A unique identifier for this Query."""
@@ -6585,6 +6878,12 @@ type Query implements Node {
     permissions: Int = 420
   ): File!
 
+  """Use a server on this socket to obtain Git HTTP credentials on demand."""
+  gitHttpAuthProvider(
+    """A socket serving dagger.git.v1.GitHTTPAuth."""
+    socket: ID! @expectedType(name: "Socket")
+  ): GitHTTPAuthProvider!
+
   """Queries a Git repository."""
   git(
     """
@@ -6616,7 +6915,20 @@ type Query implements Node {
 
     """A service which must be started before the repo is fetched."""
     experimentalServiceHost: ID @expectedType(name: "Service")
+
+    """
+    Ask this provider for HTTP credentials for this remote. Cannot be combined with other authentication options.
+    """
+    httpAuthProvider: ID @expectedType(name: "GitHTTPAuthProvider")
   ): GitRepository!
+
+  """
+  Use a server on this socket to obtain container registry credentials on demand.
+  """
+  containerRegistryAuthProvider(
+    """A socket serving dagger.registry.v1.ContainerRegistryAuth."""
+    socket: ID! @expectedType(name: "Socket")
+  ): ContainerRegistryAuthProvider!
 
   """
   Creates a scratch container, with no image or metadata.
@@ -6651,6 +6963,25 @@ type Query implements Node {
     If the group is omitted, it defaults to the same as the user.
     """
     owner: String = ""
+
+    """
+    Whether a file of one copy of this volume may be added to a copy that lacks it.
+
+    When Dagger Cloud starts a check on a new engine, it fills the volume from
+    the copies that earlier runs saved. If this is true and several copies are
+    available, as when a check was split over several engines, the volume gets
+    the files of all of them. A file that several copies have stays as the first
+    copy has it.
+
+    Set it for volumes whose files stand alone: downloads, and caches that store each entry under a hash.
+
+    Do not set it for volumes whose files have to match each other, such as the incremental build state of tsc.
+
+    It is part of the volume's identity, as sharing and owner are: the volume
+    with this set and the volume with the same key without it are two volumes.
+    Adding it to a volume that has been used starts a new, empty volume.
+    """
+    mergeable: Boolean = false
   ): CacheVolume!
 
   """
@@ -6739,6 +7070,36 @@ type Query implements Node {
     plaintext: String!
   ): Secret! @reevaluate
 
+  """
+  Ask the user a question.
+
+  Nothing is asked until an answer is selected from the returned Prompt, in the
+  terminal of the client running the session, which shows who asks: the agent,
+  module and function, as the engine knows them.
+
+  Answers are remembered for the session, per asking module, message and kind of
+  answer (and, for a choice, the choices offered).
+
+  A module function that asks is never reused for another call. Calls on an
+  object it returns are cached by the function call, though: a function
+  returning an object built from an answer should declare a per-session (or
+  never) cache policy, so another session gets its own.
+  """
+  prompt(
+    """The question, as Markdown."""
+    message: String!
+
+    """
+    Remember answers beyond the session under this key, in the user's
+    configuration (prompt-answers.json in Dagger's configuration directory,
+    where they can be removed), for the asking module only. The user is told so
+    when asked.
+
+    Only modules loaded from git are remembered so; secrets never are.
+    """
+    key: String
+  ): Prompt! @experimental(reason: "Prompt APIs are likely to change.")
+
   """Queries the host environment."""
   host: Host!
 
@@ -6765,6 +7126,14 @@ type Query implements Node {
 
   """The default platform of the engine."""
   defaultPlatform: Platform!
+
+  """
+  Allocate a socket listener and return its ID. The SDK registers the server separately.
+  """
+  socketListener: ID! @expectedType(name: "SocketListener") @reevaluate
+
+  """A service with no endpoints. Add endpoints with Service.withEndpoint."""
+  service: Service!
 
   """Create a new module source instance from a source ref string"""
   moduleSource(
@@ -6921,6 +7290,32 @@ type Query implements Node {
   result, e.g. a caption and a screenshot for the model to look at.
   """
   llmContent: LLMContent! @experimental(reason: "LLM support is not yet stabilized")
+
+  """
+  Look up a live agent by its runtime handle, in this session or any other session of the engine.
+
+  The handle is the capability: any client of the engine that holds an agent's
+  handle may address it, as published on its loop span as dagger.io/agent.id.
+  Fails if the handle names no live agent: one that was never spawned or
+  restored, or whose owning session has ended. An agent of this session is found
+  first; otherwise a handle restored into more than one other session is
+  ambiguous, and refused.
+
+  The agent still lives in, and dies with, the session that spawned it: messages
+  sent from here are consumed by its loop in that session, and traced there. The
+  returned agent stays bound to that one instance; once its session ends, it
+  names no live agent, even if another session restores the same handle. Verbs
+  that exchange session-bound values with an agent of another session (seed,
+  snapshot, reseed, notify across sessions) are not supported yet: read its
+  conversation with messages, transcript, lastReply and tokenUsage instead.
+  Blocking waits across sessions are not checked for deadlock cycles.
+
+  Unlike LLM.agent, which reconstructs an agent value without checking it, this is the checked lookup.
+  """
+  agent(
+    """The opaque runtime handle minted by the spawn that created the agent."""
+    handle: String!
+  ): Agent! @experimental(reason: "Agent APIs are likely to change.")
 
   """Initialize a JSON value"""
   json: JSONValue!
@@ -7089,7 +7484,10 @@ type Secret implements Node {
   plaintext: String!
 }
 
-"""A content-addressed service providing TCP connectivity."""
+"""
+A set of named endpoints with one lifecycle. The service starts when a client
+needs one of its endpoints, and stops when no client needs it.
+"""
 type Service implements Node & Syncer {
   """A unique identifier for this Service."""
   id: ID!
@@ -7119,21 +7517,6 @@ type Service implements Node & Syncer {
   ): [Port!]! @reevaluate
 
   """
-  Retrieves an endpoint that clients can use to reach this container.
-
-  If no port is specified, the first exposed port is used. If none exist an error is returned.
-
-  If a scheme is specified, a URL is returned. Otherwise, a host:port pair is returned.
-  """
-  endpoint(
-    """The exposed port number for the endpoint"""
-    port: Int
-
-    """Return a URL with the given scheme, eg. http for http://"""
-    scheme: String = ""
-  ): String!
-
-  """
   Start the service and wait for its health checks to succeed.
 
   Services bound to a Container do not need to be manually started.
@@ -7153,6 +7536,11 @@ type Service implements Node & Syncer {
 
     """Bind each tunnel port to a random port on the host."""
     random: Boolean = false
+
+    """
+    Listen on all host interfaces (0.0.0.0). Other machines can then connect to the forwarded ports.
+    """
+    allInterfaces: Boolean = false
   ): Void
 
   """Stop the service."""
@@ -7162,12 +7550,187 @@ type Service implements Node & Syncer {
   ): ID! @expectedType(name: "Service")
 
   terminal(cmd: [String!] = []): Service! @reevaluate
+
+  """The names of the endpoints."""
+  endpoints: [String!]!
+
+  """The endpoint with this name."""
+  endpointByName(
+    """
+    The name of the endpoint. Example: "tcp-80"
+    """
+    name: String!
+  ): ServiceEndpoint!
+
+  """
+  The endpoint with this TCP binding port. Fails if no endpoint or more than one endpoint matches.
+  """
+  endpointByPort(
+    """The TCP port on the service."""
+    port: Int!
+  ): ServiceEndpoint!
+
+  """
+  The endpoint with this Unix socket binding path. Fails if no endpoint or more than one endpoint matches.
+  """
+  endpointByPath(
+    """The absolute path of the Unix socket on the service."""
+    path: String!
+  ): ServiceEndpoint!
+
+  """
+  Add an endpoint, or replace the endpoint with this name.
+
+  The endpoint keeps its backend: services that share endpoints of one container start that container one time.
+  """
+  withEndpoint(
+    """The name of the endpoint. Use a-z, 0-9 and hyphens."""
+    name: String!
+
+    """The endpoint."""
+    endpoint: ID! @expectedType(name: "ServiceEndpoint")
+  ): Service!
+
+  """Rename an endpoint. The new name must not belong to another endpoint."""
+  withEndpointName(
+    """The current name of the endpoint."""
+    oldName: String!
+
+    """The new name of the endpoint. Use a-z, 0-9 and hyphens."""
+    newName: String!
+  ): Service!
+
+  """
+  Set the TCP binding port of an existing endpoint. The server port stays the same.
+  """
+  withTcpPort(
+    """The name of the endpoint."""
+    name: String!
+
+    """The port. 0 is a random port, only for Host.tunnel."""
+    port: Int!
+  ): Service!
+
+  """Remove the endpoint with this name."""
+  withoutEndpoint(
+    """The name of the endpoint."""
+    name: String!
+  ): Service!
 }
 
-"""A Unix or TCP/IP socket that can be mounted into a container."""
+"""
+One way to connect to a service: a port, a unix socket, a stdio server, or any
+socket. A backend serves it, and a binding puts it in a network.
+"""
+type ServiceEndpoint implements Node {
+  """A unique identifier for this ServiceEndpoint."""
+  id: ID!
+
+  """
+  The IANA service name of the protocol, for example "http". It gives the URL scheme and the default TCP port.
+  """
+  appProtocol: String
+
+  """Set the IANA service name of the protocol."""
+  withAppProtocol(
+    """
+    The IANA service name. Example: "http"
+    """
+    protocol: String!
+  ): ServiceEndpoint!
+
+  """
+  The port of a TCP binding. 0 is a random port. Null is no TCP binding.
+
+  Default: the port of the server, or the port of appProtocol.
+  """
+  tcpPort: Int
+
+  """Set the port of a TCP binding."""
+  withTcpPort(
+    """The port. 0 is a random port, only for Host.tunnel."""
+    port: Int!
+  ): ServiceEndpoint!
+
+  """Remove the TCP binding."""
+  withoutTcpPort: ServiceEndpoint!
+
+  """
+  The path of a unix socket binding. Null is no unix socket binding.
+
+  Default: the path of the server, for a unix socket.
+  """
+  unixPath: String
+
+  """Set the path of a unix socket binding."""
+  withUnixPath(
+    """
+    The absolute path. Example: "/run/docker.sock"
+    """
+    path: String!
+  ): ServiceEndpoint!
+
+  """Remove the unix socket binding."""
+  withoutUnixPath: ServiceEndpoint!
+
+  """
+  How a binding can forward the endpoint. Default: ANY_PROTOCOL. A UDP port is always IP.
+  """
+  forwardLevel: ForwardLevel!
+
+  """
+  Set how a binding can forward the endpoint. A setting that breaks the level fails.
+  """
+  withForwardLevel(
+    """The forward level."""
+    level: ForwardLevel!
+  ): ServiceEndpoint!
+
+  """
+  The socket of the endpoint. Connect to it from native code, or mount it with Container.withUnixSocket.
+
+  It fails at the forward level IP.
+  """
+  socket: Socket!
+}
+
+"""
+A Unix or TCP/IP socket that can be mounted into a container, or that a client can connect to.
+"""
 type Socket implements Node {
   """A unique identifier for this Socket."""
   id: ID!
+
+  """
+  An endpoint that connects to this socket. Add it to a service with Service.withEndpoint.
+  """
+  asServiceEndpoint: ServiceEndpoint!
+}
+
+"""
+The right to serve a socket in this session. Share its socket with clients.
+"""
+type SocketListener implements Node {
+  """A unique identifier for this SocketListener."""
+  id: ID!
+
+  """
+  The socket that clients can connect to. It does not grant the right to serve.
+  """
+  socket: Socket!
+}
+
+"""
+An object whose serve function accepts connections for the lifetime of a socket.
+"""
+interface SocketServer implements Node {
+  id: ID!
+
+  """Serve connections until the engine stops the server."""
+  serve(listener: ID! @expectedType(name: "SocketListener")): Void
+
+  """Return a socket that starts this object's serve function on demand."""
+  asSocket: Socket!
 }
 
 """Source location information."""
@@ -7625,8 +8188,11 @@ type Workspace implements Node {
 
   Cherry-picks preserve the source author and author date, use the calling
   client's Git config for committer identity, and reuse the source committer
-  date for reproducible hashes. Origin trailers track cherry-picked commits.
-  Divergent merge commits require manual integration.
+  date for reproducible hashes. When a module or an agent pulls, that identity
+  is used only with the owner's approval, otherwise the commits are attributed
+  to the agent that asked (see withCommit); a fast-forward commits nothing and
+  needs no committer. Origin trailers track cherry-picked commits. Divergent
+  merge commits require manual integration.
   """
   withCommitsFrom(
     """
@@ -7663,7 +8229,12 @@ type Workspace implements Node {
 
   Missing author fields are resolved from Git config in the calling client's
   working directory at commit time, then recorded explicitly for reproducible
-  commits. Unconfigured fields default to Dagger and dagger@localhost.
+  commits. Unconfigured fields default to Dagger and dagger@localhost. When a
+  module or an agent commits, that identity is used only with the owner's
+  approval; if it is denied or cannot be asked, the commit is attributed to the
+  agent that asked, as <agent>@<trace ID> named for the agent (for a module
+  without an agent, the module's name; otherwise dagger), or as Dagger
+  <dagger@localhost> outside a trace.
   """
   withCommit(
     """
@@ -7681,13 +8252,17 @@ type Workspace implements Node {
     date: String!
 
     """
-    Author and committer name. Defaults to git config user.name in the calling client's working directory, otherwise Dagger.
+    Author and committer name. Defaults to git config user.name in the calling
+    client's working directory, otherwise Dagger. A module or agent gets that
+    default only with the owner's approval, otherwise the asking agent's name.
     """
     authorName: String
 
     """
     Author and committer email. Defaults to git config user.email in the calling
-    client's working directory, otherwise dagger@localhost.
+    client's working directory, otherwise dagger@localhost. A module or agent
+    gets that default only with the owner's approval, otherwise <agent>@<trace
+    ID>.
     """
     authorEmail: String
 
@@ -7846,7 +8421,12 @@ type Workspace implements Node {
     """Glob patterns to match (e.g., "*.md")"""
     globs: [String!] = []
 
-    """The text to match."""
+    """
+    The text to match.
+
+    A pattern matching too much fails the search: more than 2000 results without
+    a limit, or results over about 8 MiB with or without one (see limit).
+    """
     pattern: String!
 
     """
@@ -7872,7 +8452,14 @@ type Workspace implements Node {
     """Only return matching files, not lines and content"""
     filesOnly: Boolean = false
 
-    """Limit the number of results to return"""
+    """
+    Limit the number of results to return.
+
+    Without a limit, a search matching more than 2000 results fails; a limit
+    replaces that cap, truncating the results instead. Either way, a search
+    whose results (paths, matched lines and submatches) exceed about 8 MiB
+    fails.
+    """
     limit: Int
   ): [SearchResult!]!
 
@@ -8507,8 +9094,7 @@ type Workspace implements Node {
   """
   artifacts(
     """
-    Only include artifacts matching these path patterns, as with checks and
-    services. A path selects that path and its children.
+    Include whole matrix addresses or path patterns. A path selects itself and its children.
     """
     include: [String!]
   ): Artifacts!
@@ -8721,7 +9307,7 @@ type WorkspaceSDK implements Node {
   id: ID!
 
   """Generate the modules and clients managed by this SDK."""
-  generate: Changeset! @generate
+  generate: Generator! @generate
 
   """
   The value a setting records in this SDK's scope settings, as a native JSON value.

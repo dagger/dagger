@@ -243,13 +243,6 @@ Each generator must return its own intended output. Do not return a full shared 
 5. Send the full view and individual target to cloud execution. Related checks need a shared execution scope. Current remote checks use separate sessions.
 6. Remove native batch replacement and batch schema. Migrate module functions and markers. Update affected SDKs, generated clients, and documentation.
 
-For modules with `engineVersion` before `v1.0.0-beta.22`, check execution
-still replaces matching item checks with one collection check. The engine
-passes the selected keys to that check, including exclusions. Listing keeps
-the individual artifacts. This compatibility path does not restore the
-removed batch namespace. Modules at or after the version boundary use
-per-item checks. Remove the compatibility path after old modules migrate.
-
 CLI and module callers must use the same view. Equivalent views must still allow common helper calls to share work.
 
 | Area | Files |

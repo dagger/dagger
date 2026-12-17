@@ -12,11 +12,11 @@ import (
 func (CollectionsSuite) TestGeneratorCheckNames(ctx context.Context, t *testctx.T) {
 	c := connect(ctx, t)
 	for _, tc := range []struct {
-		name, receiver, linkFormat, exactPath, scope string
-		flags                                        []string
+		name, receiver, linkFormat, scope string
+		flags                             []string
 	}{
-		{"module", "Collections", "dag+check://?name=%s.stale\n", "", "", []string{"--collections"}},
-		{"collection", "Item", "dag+check://?collections-item=items.a&name=%s.stale\n", "dag+check://items/%[1]s/stale?type:Check=/items/%[1]s/stale", "items/**", []string{"--collections", "--collections-item=items.a"}},
+		{"module", "Collections", "dag://#Collections.%s.stale", "", []string{"--collections"}},
+		{"collection", "Item", "dag://#CollectionsItem.%s.stale&collections-item=items.a", "items/**", []string{"--collections", "--collections-item=items.a"}},
 	} {
 		t.Run(tc.name, func(ctx context.Context, t *testctx.T) {
 			source := collectionGoSource + fmt.Sprintf(`
@@ -37,16 +37,13 @@ func (*%s) Clients() *dagger.Changeset { panic("generator evaluated") }
 			lines := strings.Split(strings.TrimSpace(out), "\n")
 			require.Len(t, lines, 2)
 			for i, generator := range []string{"clients", "docs"} {
-				printed, _, _ := strings.Cut(lines[i], "#")
-				want := append(append([]string{}, tc.flags...), "--name="+generator+".stale")
-				if tc.exactPath != "" {
-					want = append([]string{fmt.Sprintf(tc.exactPath, generator)}, want...)
-				}
-				require.Equal(t, want, collectionCLIFields(t, strings.TrimSpace(printed)+"\n", "dagger check"))
+				want := fmt.Sprintf(tc.linkFormat, generator)
+				args := collectionCLIFields(t, lines[i]+"\n", "dagger check")
+				require.Equal(t, []string{want}, args)
 				for _, command := range [][]string{{"check", "-la", "-f=link"}, {"list", "checks", "-a", "-f=link"}} {
-					links, err := base.With(daggerExec(append(command, want...)...)).Stdout(ctx)
+					links, err := base.With(daggerExec(append(command, args...)...)).Stdout(ctx)
 					require.NoError(t, err)
-					require.Equal(t, fmt.Sprintf(tc.linkFormat, generator), links)
+					require.Equal(t, want+"\n", links)
 				}
 			}
 		})

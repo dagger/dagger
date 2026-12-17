@@ -82,6 +82,13 @@ const (
 	TypeProbe    Type = "probe"
 	TypeProbed   Type = "probed"
 	TypeError    Type = "error"
+
+	TypeFillVolumes    Type = "fillVolumes"
+	TypeFillingVolumes Type = "fillingVolumes"
+	TypeSaveVolume     Type = "saveVolume"
+	TypeVolumeUploads  Type = "volumeUploads"
+	TypeSavedVolume    Type = "savedVolume"
+	TypeVolumeSaved    Type = "volumeSaved"
 )
 
 // ReplyType returns the type of a successful reply to a request, and false
@@ -114,6 +121,12 @@ func ReplyType(request Type) (Type, bool) {
 		return TypeRestored, true
 	case TypeProbe:
 		return TypeProbed, true
+	case TypeFillVolumes:
+		return TypeFillingVolumes, true
+	case TypeSaveVolume:
+		return TypeVolumeUploads, true
+	case TypeSavedVolume:
+		return TypeVolumeSaved, true
 	}
 	return "", false
 }

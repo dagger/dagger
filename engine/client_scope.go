@@ -164,7 +164,12 @@ type ClientScope struct {
 	// callerAgent is ClientMetadata.CallerAgent, also off the wire: shared,
 	// not copied, as the agent result is immutable.
 	callerAgent any
-	lease       *ClientLifecycleLease
+	// lineageAgent is ClientMetadata.LineageAgent, also off the wire.
+	lineageAgent string
+	// noSecretPlaintext is ClientMetadata.NoSecretPlaintext, also off the
+	// wire.
+	noSecretPlaintext bool
+	lease             *ClientLifecycleLease
 }
 
 // NewClientScope snapshots metadata so later bootstrap mutations cannot change
@@ -191,6 +196,8 @@ func NewClientScope(metadata *ClientMetadata, lease *ClientLifecycleLease) (Clie
 		sdkEntrypoint:         metadata.SDKEntrypoint,
 		inertAttachables:      metadata.InertAttachables,
 		callerAgent:           metadata.CallerAgent,
+		lineageAgent:          metadata.LineageAgent,
+		noSecretPlaintext:     metadata.NoSecretPlaintext,
 		lease:                 lease,
 	}, nil
 }
@@ -219,6 +226,8 @@ func (scope ClientScope) Metadata() (*ClientMetadata, error) {
 	metadata.SDKEntrypoint = scope.sdkEntrypoint
 	metadata.InertAttachables = scope.inertAttachables
 	metadata.CallerAgent = scope.callerAgent
+	metadata.LineageAgent = scope.lineageAgent
+	metadata.NoSecretPlaintext = scope.noSecretPlaintext
 	return &metadata, nil
 }
 
@@ -242,6 +251,7 @@ func (scope ClientScope) Clone(kind ClientLeaseKind, ownerID string) (ClientScop
 		sdkEntrypoint:         scope.sdkEntrypoint,
 		inertAttachables:      scope.inertAttachables,
 		callerAgent:           scope.callerAgent,
+		lineageAgent:          scope.lineageAgent,
 		lease:                 lease,
 	}, nil
 }
@@ -271,6 +281,7 @@ func (scope ClientScope) Delegate(kind ClientLeaseKind, ownerID string) (ClientS
 		sdkEntrypoint:         scope.sdkEntrypoint,
 		inertAttachables:      scope.inertAttachables,
 		callerAgent:           scope.callerAgent,
+		lineageAgent:          scope.lineageAgent,
 		lease:                 lease,
 	}, nil
 }

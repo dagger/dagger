@@ -56,6 +56,43 @@ defmodule Dagger.Container do
   end
 
   @doc """
+  Turn the container into a stdio server: an endpoint that starts a new process for each connection.
+
+  The connection is the stdin and the stdout of the process. Its stderr goes to the logs.
+
+  When the process exits with an error, the connection is aborted with that error.
+  """
+  @spec as_stdio_server(t(), [
+          {:args, [String.t()]},
+          {:use_entrypoint, boolean() | nil},
+          {:disable_dagger_in_dagger, boolean() | nil},
+          {:dagger_in_dagger_new_session, boolean() | nil},
+          {:insecure_root_capabilities, boolean() | nil},
+          {:expand, boolean() | nil},
+          {:no_init, boolean() | nil}
+        ]) :: Dagger.ServiceEndpoint.t()
+  def as_stdio_server(%__MODULE__{} = container, optional_args \\ []) do
+    query_builder =
+      container.query_builder
+      |> QB.select("asStdioServer")
+      |> QB.maybe_put_arg("args", optional_args[:args])
+      |> QB.maybe_put_arg("useEntrypoint", optional_args[:use_entrypoint])
+      |> QB.maybe_put_arg("disableDaggerInDagger", optional_args[:disable_dagger_in_dagger])
+      |> QB.maybe_put_arg(
+        "daggerInDaggerNewSession",
+        optional_args[:dagger_in_dagger_new_session]
+      )
+      |> QB.maybe_put_arg("insecureRootCapabilities", optional_args[:insecure_root_capabilities])
+      |> QB.maybe_put_arg("expand", optional_args[:expand])
+      |> QB.maybe_put_arg("noInit", optional_args[:no_init])
+
+    %Dagger.ServiceEndpoint{
+      query_builder: query_builder,
+      client: container.client
+    }
+  end
+
+  @doc """
   Package the container state as an OCI image, and return it as a tar archive
   """
   @spec as_tarball(t(), [
@@ -393,7 +430,8 @@ defmodule Dagger.Container do
           {:registry_service, Dagger.Service.t() | nil},
           {:protocol, Dagger.RegistryProtocol.t() | nil},
           {:insecure_skip_tls_verify, boolean() | nil},
-          {:no_lock, boolean() | nil}
+          {:no_lock, boolean() | nil},
+          {:registry_auth_provider, Dagger.ContainerRegistryAuthProvider.t() | nil}
         ]) :: Dagger.Container.t()
   def from(%__MODULE__{} = container, address, optional_args \\ []) do
     query_builder =
@@ -411,6 +449,13 @@ defmodule Dagger.Container do
       |> QB.maybe_put_arg("protocol", optional_args[:protocol])
       |> QB.maybe_put_arg("insecureSkipTlsVerify", optional_args[:insecure_skip_tls_verify])
       |> QB.maybe_put_arg("noLock", optional_args[:no_lock])
+      |> QB.maybe_put_arg(
+        "registryAuthProvider",
+        if(optional_args[:registry_auth_provider],
+          do: Dagger.ID.id!(optional_args[:registry_auth_provider]),
+          else: nil
+        )
+      )
 
     %Dagger.Container{
       query_builder: query_builder,
@@ -570,7 +615,8 @@ defmodule Dagger.Container do
           {:registry_service, Dagger.Service.t() | nil},
           {:protocol, Dagger.RegistryProtocol.t() | nil},
           {:insecure_skip_tls_verify, boolean() | nil},
-          {:source_date_epoch, integer() | nil}
+          {:source_date_epoch, integer() | nil},
+          {:registry_auth_provider, Dagger.ContainerRegistryAuthProvider.t() | nil}
         ]) :: {:ok, String.t()} | {:error, term()}
   def publish(%__MODULE__{} = container, address, optional_args \\ []) do
     query_builder =
@@ -596,6 +642,13 @@ defmodule Dagger.Container do
       |> QB.maybe_put_arg("protocol", optional_args[:protocol])
       |> QB.maybe_put_arg("insecureSkipTlsVerify", optional_args[:insecure_skip_tls_verify])
       |> QB.maybe_put_arg("sourceDateEpoch", optional_args[:source_date_epoch])
+      |> QB.maybe_put_arg(
+        "registryAuthProvider",
+        if(optional_args[:registry_auth_provider],
+          do: Dagger.ID.id!(optional_args[:registry_auth_provider]),
+          else: nil
+        )
+      )
 
     Client.execute(container.client, query_builder)
   end
@@ -754,7 +807,8 @@ defmodule Dagger.Container do
           {:dagger_in_dagger_new_session, boolean() | nil},
           {:insecure_root_capabilities, boolean() | nil},
           {:expand, boolean() | nil},
-          {:no_init, boolean() | nil}
+          {:no_init, boolean() | nil},
+          {:all_interfaces, boolean() | nil}
         ]) :: :ok | {:error, term()}
   def up(%__MODULE__{} = container, optional_args \\ []) do
     query_builder =
@@ -776,6 +830,7 @@ defmodule Dagger.Container do
       |> QB.maybe_put_arg("insecureRootCapabilities", optional_args[:insecure_root_capabilities])
       |> QB.maybe_put_arg("expand", optional_args[:expand])
       |> QB.maybe_put_arg("noInit", optional_args[:no_init])
+      |> QB.maybe_put_arg("allInterfaces", optional_args[:all_interfaces])
 
     case Client.execute(container.client, query_builder) do
       {:ok, _} -> :ok
@@ -1043,7 +1098,8 @@ defmodule Dagger.Container do
   @spec with_exposed_port(t(), integer(), [
           {:protocol, Dagger.NetworkProtocol.t() | nil},
           {:description, String.t() | nil},
-          {:experimental_skip_healthcheck, boolean() | nil}
+          {:experimental_skip_healthcheck, boolean() | nil},
+          {:name, String.t() | nil}
         ]) :: Dagger.Container.t()
   def with_exposed_port(%__MODULE__{} = container, port, optional_args \\ []) do
     query_builder =
@@ -1056,6 +1112,25 @@ defmodule Dagger.Container do
         "experimentalSkipHealthcheck",
         optional_args[:experimental_skip_healthcheck]
       )
+      |> QB.maybe_put_arg("name", optional_args[:name])
+
+    %Dagger.Container{
+      query_builder: query_builder,
+      client: container.client
+    }
+  end
+
+  @doc """
+  Expose a unix socket when the container runs as a service. An OCI label keeps it, so that a published image keeps it.
+
+  The service gets an endpoint for it, named for its file name without extension: "/run/docker.sock" is "docker".
+
+  The service is ready only when the socket accepts connections.
+  """
+  @spec with_exposed_unix_socket(t(), String.t()) :: Dagger.Container.t()
+  def with_exposed_unix_socket(%__MODULE__{} = container, path) do
+    query_builder =
+      container.query_builder |> QB.select("withExposedUnixSocket") |> QB.put_arg("path", path)
 
     %Dagger.Container{
       query_builder: query_builder,
@@ -1452,6 +1527,33 @@ defmodule Dagger.Container do
   end
 
   @doc """
+  Set an environment variable to the URL of an endpoint of a bound service, for example "http://http.api:8080".
+  """
+  @spec with_service_endpoint_variable(t(), String.t(), String.t(), String.t(), [
+          {:scheme, String.t() | nil}
+        ]) :: Dagger.Container.t()
+  def with_service_endpoint_variable(
+        %__MODULE__{} = container,
+        name,
+        alias,
+        endpoint,
+        optional_args \\ []
+      ) do
+    query_builder =
+      container.query_builder
+      |> QB.select("withServiceEndpointVariable")
+      |> QB.put_arg("name", name)
+      |> QB.put_arg("alias", alias)
+      |> QB.put_arg("endpoint", endpoint)
+      |> QB.maybe_put_arg("scheme", optional_args[:scheme])
+
+    %Dagger.Container{
+      query_builder: query_builder,
+      client: container.client
+    }
+  end
+
+  @doc """
   Set the shell used by terminal() and withRun().
   """
   @spec with_shell(t(), [String.t()], [
@@ -1672,6 +1774,20 @@ defmodule Dagger.Container do
       |> QB.select("withoutExposedPort")
       |> QB.put_arg("port", port)
       |> QB.maybe_put_arg("protocol", optional_args[:protocol])
+
+    %Dagger.Container{
+      query_builder: query_builder,
+      client: container.client
+    }
+  end
+
+  @doc """
+  Unexpose a previously exposed unix socket.
+  """
+  @spec without_exposed_unix_socket(t(), String.t()) :: Dagger.Container.t()
+  def without_exposed_unix_socket(%__MODULE__{} = container, path) do
+    query_builder =
+      container.query_builder |> QB.select("withoutExposedUnixSocket") |> QB.put_arg("path", path)
 
     %Dagger.Container{
       query_builder: query_builder,

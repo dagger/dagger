@@ -212,7 +212,7 @@ func TestDangCheckWorkspaceScope(t *testing.T) {
 	t.Run("a type error says what exists", func(t *testing.T) {
 		out := checkTest(t, sc, "let names = [\"b\", \"a\"]\nnames.findFirst { n => n == \"a\" }", "")
 		require.Contains(t, out, "<check>:2:1: error: list does not have method \"findFirst\"\n  closest: find { item: a => Boolean! }: a?  returns the first element")
-		require.Contains(t, out, "\n  [String!]! has 25 members: all any contains")
+		require.Contains(t, out, "\n  [String!]! has 26 members: all any contains")
 		out = checkTest(t, sc, `ws.directry(path: ".")`, "")
 		require.Contains(t, out, "\n  closest: directory(path: String!): Dagger.Directory!  Returns a Directory from the workspace.\n")
 	})
@@ -415,15 +415,26 @@ func TestDangEval(t *testing.T) {
 		require.Contains(t, out, "failed · ")
 	})
 
-	t.Run("secrets are scrubbed", func(t *testing.T) {
-		api := &fakeAPI{answer: func(string) string {
-			return `{"secret":{"plaintext":"hunter2"}}`
-		}}
+	t.Run("a refused plaintext says what to do instead", func(t *testing.T) {
+		// The engine refuses Secret.plaintext to DangEval's client (see
+		// core/schema's TestSecretPlaintextRefusedToDangEval); the snippet
+		// fails with the refusal, which names the way that works, and
+		// nothing after it runs.
+		const refusal = "Secret.plaintext is not available to DangEval snippets: pass the Secret itself (e.g. Container.withSecretVariable or withMountedSecret)"
+		api := &fakeAPI{
+			answer: func(string) string { return `{}` },
+			fail: func(query string) error {
+				if strings.Contains(query, "plaintext") {
+					return errors.New(refusal)
+				}
+				return nil
+			},
+		}
 		out, err := evalTest(t, sc, "let s = secret(name: \"pw\").plaintext\nprint(\"pw is \" + s)\ns", api)
-		require.NoError(t, err)
-		require.NotContains(t, out, "hunter2")
-		require.Contains(t, out, "pw is ***")
-		require.Contains(t, out, `String! = "***"`)
+		require.NoError(t, err, "a refusal is reported, not a tool error")
+		require.Contains(t, out, refusal)
+		require.Contains(t, out, "failed · ")
+		require.NotContains(t, out, "pw is ")
 	})
 
 	t.Run("a module's top level runs first", func(t *testing.T) {

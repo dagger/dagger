@@ -25,10 +25,10 @@ class WorkspaceSDK extends Client\AbstractObject implements Client\IdAble, Node
     /**
      * Generate the modules and clients managed by this SDK.
      */
-    public function generate(): Changeset
+    public function generate(): Generator
     {
         $innerQueryBuilder = new \Dagger\Client\QueryBuilder('generate');
-        return new \Dagger\Changeset($this->client, $this->queryBuilderChain->chain($innerQueryBuilder));
+        return new \Dagger\Generator($this->client, $this->queryBuilderChain->chain($innerQueryBuilder));
     }
 
     /**

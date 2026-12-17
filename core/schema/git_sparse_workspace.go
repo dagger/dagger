@@ -10,9 +10,11 @@ import (
 
 	"github.com/dagger/dagger/core"
 	"github.com/dagger/dagger/core/modules"
+	dangv2 "github.com/dagger/dagger/core/sdk/dang/v2"
 	"github.com/dagger/dagger/core/workspace"
 	"github.com/dagger/dagger/dagql"
 	"github.com/dagger/dagger/engine/slog"
+	"github.com/dagger/dagger/util/hashutil"
 	"github.com/dagger/dagger/util/layercopy"
 )
 
@@ -42,7 +44,15 @@ func (s *gitSchema) sparseWorkspaceTree(ctx context.Context, parent dagql.Object
 	if !ok {
 		return inst, fmt.Errorf("sparse workspace tree: %T is not a remote ref", ref.Backend)
 	}
-	dir, err := backend.SparseTree(ctx, srv, func(ctx context.Context, files *core.GitTreeFiles) ([]string, error) {
+	// What the tree holds follows from the ref and the directory. The ref's
+	// content digest is the same in every session that holds the same
+	// credentials for the same commit, which its recipe is not: a secret's call
+	// carries a nonce of its own in each session.
+	refDigest, err := parent.ContentPreferredDigest(ctx)
+	if err != nil {
+		return inst, err
+	}
+	dir, err := backend.SparseTree(ctx, srv, hashutil.HashStrings(refDigest.String(), args.Cwd).String(), func(ctx context.Context, files *core.GitTreeFiles) ([]string, error) {
 		return planGitWorkspaceFiles(ctx, files, args.Cwd)
 	})
 	if err != nil {
@@ -197,6 +207,33 @@ func gitWorkspaceModuleConfig(ctx context.Context, files *core.GitTreeFiles, dir
 		if err := (&moduleSourceSchema{}).initFromModConfig(data, src); err != nil {
 			return nil, err
 		}
+		if src.NativeManifest {
+			dangConfigPath := path.Join(dir, dangv2.ConfigFilename)
+			if err := files.Fetch(ctx, []string{dangConfigPath}); err != nil {
+				return nil, err
+			}
+			dangConfig, err := files.Read(ctx, dangConfigPath)
+			if err != nil {
+				return nil, err
+			}
+			src.ConfigDependencies, _, err = dangv2.NativeModuleDependencies(dangConfigPath, dangConfig)
+			if err != nil {
+				return nil, err
+			}
+		}
+		entrypointDeps, err := entrypointDangDependenciesFrom(src.Entrypoint,
+			func(p string) (bool, error) { return files.Has(path.Join(dir, p)), nil },
+			func(p string) ([]byte, error) {
+				p = path.Join(dir, p)
+				if err := files.Fetch(ctx, []string{p}); err != nil {
+					return nil, err
+				}
+				return files.Read(ctx, p)
+			})
+		if err != nil {
+			return nil, err
+		}
+		src.ConfigDependencies = append(src.ConfigDependencies, entrypointDeps...)
 		return src, nil
 	}
 	return nil, nil

@@ -44,6 +44,11 @@ const (
 	ShutdownEndpoint  = "/shutdown"
 	LLMConfigEndpoint = "/llm-config"
 
+	// StreamPathPrefix starts the path of each gRPC stream that a client opens
+	// on the session port. Like QueryEndpoint, each call runs in the context
+	// of the requesting client.
+	StreamPathPrefix = "/dagger.stream.v1."
+
 	// InterruptEndpoint asks the engine to stop a session's work gracefully:
 	// its services and the execs its cancelled requests leave get SIGTERM,
 	// then SIGKILL after InterruptStopTimeoutParam, or at once when
@@ -51,6 +56,14 @@ const (
 	InterruptEndpoint         = "/interrupt"
 	InterruptStopTimeoutParam = "stopTimeout"
 	InterruptForceParam       = "force"
+
+	// NestedClientAttachablesEnv is set beside NestedClientIDEnv, to the
+	// exec's session port, by engines that let a logical nested client of that
+	// port serve attachables of its own, e.g. an interactive CLI's prompts, by
+	// sending SessionAttachablesEndpoint as its first request. Older engines
+	// bind every logical client to the exec's bootstrap attachables, and so do
+	// session proxies a process in the exec serves on other ports.
+	NestedClientAttachablesEnv = "_DAGGER_NESTED_CLIENT_ATTACHABLES"
 
 	// Buildkit-interpreted session keys, can't change
 	SessionIDMetaKey         = "X-Docker-Expose-Session-Uuid"

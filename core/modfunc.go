@@ -1,6 +1,7 @@
 package core
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/json"
@@ -11,6 +12,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/dagger/dagger/internal/buildkit/util/bklog"
 	"github.com/dagger/dagger/util/gitutil"
@@ -20,6 +22,7 @@ import (
 	"golang.org/x/sync/errgroup"
 
 	"github.com/dagger/dagger/analytics"
+	"github.com/dagger/dagger/core/internal/legacyref"
 	"github.com/dagger/dagger/core/workspace"
 	"github.com/dagger/dagger/dagql"
 	"github.com/dagger/dagger/dagql/call"
@@ -65,8 +68,8 @@ func NewModFunction(
 ) (*ModuleFunction, error) {
 	modInst := NewUserMod(mod)
 	authoredReturnType := metadata.ReturnType
-	if metadata.CheckReturnType.Self() != nil {
-		authoredReturnType = metadata.CheckReturnType
+	if metadata.AuthoredReturnType.Self() != nil {
+		authoredReturnType = metadata.AuthoredReturnType
 	}
 	returnType, ok, err := modInst.ModTypeFor(ctx, authoredReturnType.Self(), true)
 	if err != nil {
@@ -194,7 +197,15 @@ func (fn *ModuleFunction) setCallInputs(ctx context.Context, opts *CallOpts) ([]
 
 		name := arg.metadata.OriginalName
 
-		converted, err := arg.modType.ConvertToSDKInput(ctx, input.Value)
+		var (
+			converted any
+			err       error
+		)
+		if fn.mod.Self().receivesObjectIDs() {
+			converted, err = sdkInputWithObjectIDs(ctx, fn.mod, arg.modType, input.Value)
+		} else {
+			converted, err = arg.modType.ConvertToSDKInput(ctx, input.Value)
+		}
 		if err != nil {
 			return nil, fmt.Errorf("convert arg %q: %w", input.Name, err)
 		}
@@ -416,7 +427,7 @@ func (udp *UserDefaultPrimitive) DagqlInput() (dagql.Input, error) {
 
 func (fn *ModuleFunction) newUserDefault(arg *FunctionArg, userInput string) *UserDefault {
 	return &UserDefault{
-		UserDefaultPrimitive{
+		UserDefaultPrimitive: UserDefaultPrimitive{
 			Function:  fn,
 			Arg:       arg,
 			UserInput: userInput,
@@ -424,8 +435,16 @@ func (fn *ModuleFunction) newUserDefault(arg *FunctionArg, userInput string) *Us
 	}
 }
 
+// Both calls and workspace doctor must identify the key as it was written.
+func (fn *ModuleFunction) settingDefault(arg *FunctionArg, key string, value any) *UserDefault {
+	ud := fn.newUserDefault(arg, configValueToString(value))
+	ud.settingKey = key
+	return ud
+}
+
 type UserDefault struct {
 	UserDefaultPrimitive
+	settingKey string
 }
 
 func (ud *UserDefault) DisplayInput() string {
@@ -507,13 +526,20 @@ func (ud *UserDefault) Value(ctx context.Context) (any, error) {
 		return nil, fmt.Errorf("get main client schema: %w", err)
 	}
 
+	var messages legacyref.Messages
+	var ws *Workspace
 	resolveOne := func(userInput, typename string) (any, error) {
 		addr, err := resolveUserAddress(mainCtx, srv, userInput)
 		if err != nil {
 			return nil, ud.errorf(err, "resolve address")
 		}
+		lookupCtx := mainCtx
+		var ref *legacyref.Reference
+		if ud.settingKey != "" {
+			lookupCtx, ref = legacyref.ForSetting(mainCtx, userInput)
+		}
 		var result dagql.AnyObjectResult
-		if err := srv.Select(mainCtx, addr, &result,
+		if err := srv.Select(lookupCtx, addr, &result,
 			dagql.Selector{
 				// The field of the address object that yields a core type
 				// (Secret gives secret, GitRef gives gitRef): core names are
@@ -523,6 +549,11 @@ func (ud *UserDefault) Value(ctx context.Context) (any, error) {
 			},
 		); err != nil {
 			return nil, ud.errorf(err, "resolve object (%q)", typename)
+		}
+
+		if bound := addr.Self().BoundWorkspace; ref != nil && bound.Self() != nil {
+			ws = bound.Self()
+			messages.Add(mainCtx, bound, ws.Address, typename, ref)
 		}
 
 		id, err := result.Select(mainCtx, srv, dagql.Selector{
@@ -553,12 +584,46 @@ func (ud *UserDefault) Value(ctx context.Context) (any, error) {
 			}
 			ids = append(ids, id)
 		}
+		ud.warnSetting(mainCtx, ws, messages)
 		return ids, nil
 	}
 
 	// "Secret" -> "secret", "GitRef" -> "gitRef", etc
 	typename := ud.Arg.TypeDef.Self().ToType().Name()
-	return resolveOne(ud.UserInput, typename)
+	id, err := resolveOne(ud.UserInput, typename)
+	if err == nil {
+		ud.warnSetting(mainCtx, ws, messages)
+	}
+	return id, err
+}
+
+func (ud *UserDefault) warnSetting(ctx context.Context, ws *Workspace, messages legacyref.Messages) {
+	if len(messages) == 0 {
+		return
+	}
+	// The workspace owner supplies the config. The caller gets the warning.
+	var data []byte
+	env := ws.SelectedEnv()
+	if owner, err := WorkspaceClientContext(ctx, ws); err == nil {
+		env, _ = ws.ConfigEnvironment(owner)
+		if ws.ConfigFile != "" {
+			data, _ = ws.ReadConfigFile(owner, ws.ConfigFile)
+		}
+	}
+	source := workspace.FindSettingSource(data, ws.UserConfigOverlay(), env, ud.Function.mod.Self().Name(), ud.settingKey)
+	location := settingLocation(ws.ConfigFile, source, ud.UserInput)
+	messages.Warn(ctx, ws.Address, ws.ConfigFile, source, location)
+}
+
+func settingLocation(filename string, source workspace.SettingSource, value string) string {
+	if source.User {
+		return "user config: " + source.Path
+	}
+	// An include or an edit may have supplied a different value.
+	if source.Line > 0 && configValueToString(source.Value) == value {
+		return fmt.Sprintf("%s:%d", filename, source.Line)
+	}
+	return source.Path
 }
 
 func (ud *UserDefault) DagqlID(ctx context.Context) (dagql.Input, error) {
@@ -610,22 +675,12 @@ func (fn *ModuleFunction) UserDefault(ctx context.Context, argName string) (*Use
 
 	isConstructor := fn.metadata.Name == ""
 
-	// TODO(workspace-env-expansion): Implement ${VAR} expansion for workspace config string values.
-	//
-	// Spec:
-	// - $VAR and ${VAR} in string config values should resolve to system environment variables
-	// - NO cascading: $FOO always means the system env var FOO, never another config key
-	// - Resolution should go through the Workspace type (gateway for client context access)
-	// - The Workspace type should expose a method for resolving system env vars,
-	//   which can later require approval through interactive prompts, allow/deny policies, value injection
-	// - Consider docker-compose's variable substitution spec as reference for syntax
-	// - For now, string values pass through as-is (no expansion)
-
 	// PATH A: Workspace config (constructor only, no EnvFile)
 	if fn.mod.Self().WorkspaceConfig != nil && isConstructor {
-		val, ok := lookupConfigCaseInsensitive(fn.mod.Self().WorkspaceConfig, arg.Self().OriginalName, arg.Self().Name)
-		if ok {
-			return fn.newUserDefault(arg.Self(), configValueToString(val)), true, nil
+		key, val, ok := lookupConfigCaseInsensitive(fn.mod.Self().WorkspaceConfig, arg.Self().OriginalName, arg.Self().Name)
+		// env:// settings are the caller's, so DynamicInputsForCall sets them.
+		if _, isEnv := envSettingName(arg.Self(), val); ok && !isEnv {
+			return fn.settingDefault(arg.Self(), key, val), true, nil
 		}
 		// Not in workspace config — only fall through to .env if enabled
 		if !fn.mod.Self().DefaultsFromDotEnv {
@@ -694,8 +749,10 @@ func (fn *ModuleFunction) DynamicInputsForCall(
 	// WithComposingAgent): a spawn that runs during composition gets the
 	// composing agent as parent, while a cache-hit call that spawned when it
 	// first ran is not re-run and keeps naming that first child.
+	agentConcurrencyKey(ctx, req)
 	var ctxArgs []*FunctionArg
 	var workspaceArgs []*FunctionArg
+	var envArgs []*FunctionArg
 	var userDefaults []*UserDefault
 
 	// The decoded args map includes schema defaults, but the call ID only
@@ -710,6 +767,10 @@ func (fn *ModuleFunction) DynamicInputsForCall(
 		argMetadata := argMetadataRes.Self()
 		if explicitArgs[argMetadata.Name] {
 			// was explicitly set by the user, skip
+			continue
+		}
+		if _, ok := fn.envSetting(argMetadata); ok {
+			envArgs = append(envArgs, argMetadata)
 			continue
 		}
 		if argMetadata.TypeDef.Self().Kind != TypeDefKindObject &&
@@ -747,6 +808,10 @@ func (fn *ModuleFunction) DynamicInputsForCall(
 		} else if argMetadata.isContextual() {
 			ctxArgs = append(ctxArgs, argMetadata)
 		}
+	}
+
+	if err := fn.setEnvSettingArgs(ctx, envArgs, args, req); err != nil {
+		return err
 	}
 
 	if len(ctxArgs) > 0 || len(userDefaults) > 0 || len(workspaceArgs) > 0 {
@@ -870,6 +935,60 @@ func (fn *ModuleFunction) DynamicInputsForCall(
 	return req.SetImplicitInput(ctx, declaredGitClientsInput, dagql.NewString(gitClientsDigest))
 }
 
+// envSetting returns NAME when arg is a constructor arg whose workspace
+// setting is env://NAME.
+func (fn *ModuleFunction) envSetting(arg *FunctionArg) (string, bool) {
+	if fn.metadata.Name != "" || fn.mod.Self().WorkspaceConfig == nil {
+		return "", false
+	}
+	_, val, _ := lookupConfigCaseInsensitive(fn.mod.Self().WorkspaceConfig, arg.OriginalName, arg.Name)
+	return envSettingName(arg, val)
+}
+
+// setEnvSettingArgs sets each env:// setting from the main client's
+// environment. An unset variable leaves the arg to the
+// module's default, as if there were no setting.
+func (fn *ModuleFunction) setEnvSettingArgs(ctx context.Context, envArgs []*FunctionArg, args map[string]dagql.Input, req *dagql.CallRequest) error {
+	if len(envArgs) == 0 {
+		return nil
+	}
+	query, err := CurrentQuery(ctx)
+	if err != nil {
+		return fmt.Errorf("get current query: %w", err)
+	}
+	mainClient, err := query.NonModuleParentClientMetadata(ctx)
+	if err != nil {
+		return fmt.Errorf("access main client: %w", err)
+	}
+	mainCtx := engine.ContextWithClientMetadata(ctx, mainClient)
+	for _, arg := range envArgs {
+		name, _ := fn.envSetting(arg)
+		value, ok, err := Host{}.LookupEnv(mainCtx, name)
+		if err != nil {
+			return fmt.Errorf("setting %q: read env://%s: %w", arg.Name, name, err)
+		}
+		if !ok {
+			if slices.Contains(fn.mod.Self().RequiredEnvSettings, arg.Name) {
+				return fmt.Errorf("missing required argument: %q (env://%s is not set)", arg.Name, name)
+			}
+			continue
+		}
+		callInput, err := fn.newUserDefault(arg, value).CallInput(ctx)
+		var input dagql.Input
+		if err == nil {
+			input, err = decodeArgJSON(arg, callInput.Value)
+		}
+		if err != nil {
+			return fmt.Errorf("setting %q: env://%s is not a valid %s: %w", arg.Name, name, arg.TypeDef.Self().ToType(), err)
+		}
+		args[arg.Name] = input
+		if err := req.SetArgInput(ctx, arg.Name, input, false); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // declaresGitClients reports whether call, a module function's, is keyed on
 // git clients its module declares (see DynamicInputsForCall).
 func declaresGitClients(call *dagql.ResultCall) bool {
@@ -882,6 +1001,24 @@ func declaresGitClients(call *dagql.ResultCall) bool {
 		}
 	}
 	return false
+}
+
+// agentConcurrencyKey keeps a module function call made on an agent's behalf
+// from sharing one in-flight execution with the same call made by another
+// agent, or by no agent. The calling agent decides what the call may do: a
+// host-less module reading its owner's secret asks the owner for that agent
+// and module (see Server.AuthorizeSecret), and another caller joining the
+// execution while the owner decides would get the approved result, or the
+// denial, without being asked about. Only joins are kept apart: the agent is
+// not part of the call's cache key, so recipes and cached results are
+// unchanged (see declineOwnerSecretReuse for those).
+func agentConcurrencyKey(ctx context.Context, req *dagql.CallRequest) {
+	if req == nil || req.ConcurrencyKey == "" {
+		return
+	}
+	if agent, ok := CallerAgent(ctx); ok && agent.Self().Handle != "" {
+		req.ConcurrencyKey += "\x00agent:" + agent.Self().Handle
+	}
 }
 
 // declaredGitClientsDigest digests the git clients that the config governing
@@ -913,15 +1050,40 @@ func (fn *ModuleFunction) declaredGitClientsDigest(ctx context.Context) (string,
 	return hashutil.HashStrings(append([]string{declaredGitClientsInput}, slices.Compact(keys)...)...).String(), nil
 }
 
-// declaredClientsDigest digests the local clients the current workspace
-// declares for the function's module, and theirs in turn. It is empty when
-// there are none.
+// declaredClientsDigest digests the local clients declared for the function's
+// module, and theirs in turn. It is empty when there are none.
+//
+// A module loaded as a directory through a workspace that is not the host's
+// takes them from that workspace's selected config, read from the module's own
+// tree, and its clients from that workspace. A local module's are the current
+// workspace's. A module of a Git source is keyed on its commit instead.
 func (fn *ModuleFunction) declaredClientsDigest(ctx context.Context) (string, error) {
 	mod := fn.mod.Self()
 	if !mod.Source.Valid || mod.Source.Value.Self() == nil {
 		return "", nil
 	}
 	src := mod.Source.Value.Self()
+	if wsRes := src.Workspace; src.Kind == ModuleSourceKindDir && wsRes.Self() != nil && wsRes.Self().HostPath() == "" {
+		configPath := wsRes.Self().ConfigFile
+		if configPath == "" {
+			return "", nil
+		}
+		dag, err := CurrentDagqlServer(ctx)
+		if err != nil {
+			return "", err
+		}
+		declared, err := moduleTreeLocalClients(ctx, dag, src, configPath)
+		if err != nil {
+			// As for the git clients: declarations that cannot be read must
+			// not fail the call, nor let a result computed meanwhile be reused.
+			return "unreadable:" + rand.Text(), nil //nolint:nilerr // deliberate: no failure and no reuse
+		}
+		targets := clientClosure(src.SourceRootSubpath, func(modulePath string) []string { return declared[modulePath] })
+		if len(targets) == 0 {
+			return "", nil
+		}
+		return clientsDigest(ctx, dag, wsRes, targets)
+	}
 	if src.Kind != ModuleSourceKindLocal || src.Local == nil {
 		return "", nil
 	}
@@ -950,17 +1112,7 @@ func (fn *ModuleFunction) declaredClientsDigest(ctx context.Context) (string, er
 		return "", err
 	}
 
-	targets := map[string]bool{}
-	pending := slices.Clone(ws.ModuleClients(filepath.ToSlash(modulePath)))
-	for len(pending) > 0 {
-		target := pending[0]
-		pending = pending[1:]
-		if targets[target] {
-			continue
-		}
-		targets[target] = true
-		pending = append(pending, ws.ModuleClients(target)...)
-	}
+	targets := clientClosure(filepath.ToSlash(modulePath), ws.ModuleClients)
 	if len(targets) == 0 {
 		return "", nil
 	}
@@ -973,10 +1125,32 @@ func (fn *ModuleFunction) declaredClientsDigest(ctx context.Context) (string, er
 	if err := dag.Select(ctx, dag.Root(), &wsRes, dagql.Selector{Field: "currentWorkspace"}); err != nil {
 		return "", err
 	}
+	return clientsDigest(ctx, dag, wsRes, targets)
+}
+
+// clientClosure returns, in order, the clients declared for the module at
+// modulePath and, in turn, theirs.
+func clientClosure(modulePath string, declared func(modulePath string) []string) []string {
+	targets := map[string]bool{}
+	pending := slices.Clone(declared(modulePath))
+	for len(pending) > 0 {
+		target := pending[0]
+		pending = pending[1:]
+		if targets[target] {
+			continue
+		}
+		targets[target] = true
+		pending = append(pending, declared(target)...)
+	}
+	return slices.Sorted(maps.Keys(targets))
+}
+
+// clientsDigest digests the modules at targets in the workspace.
+func clientsDigest(ctx context.Context, dag *dagql.Server, ws dagql.ObjectResult[*Workspace], targets []string) (string, error) {
 	inputs := []string{declaredClientsInput}
-	for _, target := range slices.Sorted(maps.Keys(targets)) {
+	for _, target := range targets {
 		var targetDigest string
-		if err := dag.Select(ctx, wsRes, &targetDigest,
+		if err := dag.Select(ctx, ws, &targetDigest,
 			dagql.Selector{
 				Field: "moduleSource",
 				Args:  []dagql.NamedInput{{Name: "path", Value: dagql.String("/" + target)}},
@@ -1070,12 +1244,12 @@ func (fn *ModuleFunction) Call(ctx context.Context, opts *CallOpts) (t dagql.Any
 	bklog.G(ctx).Debug("function call")
 	defer func() {
 		bklog.G(ctx).Debug("function call done")
-		if rerr != nil {
+		if rerr != nil && !isSocketServerStop(ctx, rerr) {
 			bklog.G(ctx).WithError(rerr).Error("function call errored")
 		}
 	}()
 
-	parentJSON, err := moduleFunctionReceiverJSON(ctx, opts)
+	parentJSON, err := moduleFunctionReceiver(ctx, fn.mod, fn.objDef, opts)
 	if err != nil {
 		return nil, err
 	}
@@ -1087,6 +1261,7 @@ func (fn *ModuleFunction) Call(ctx context.Context, opts *CallOpts) (t dagql.Any
 	})
 	fnCall.ResultScope = dagql.CurrentResultScope(ctx)
 	fnCall.composingAgentHandle = composingAgentHandle(ctx)
+	fnCall.inheritedAgentHandle = inheritedAgentHandle(ctx)
 	if fn.objDef != nil {
 		fnCall.ParentName = fn.objDef.OriginalName
 	}
@@ -1187,6 +1362,7 @@ func (fn *ModuleFunction) Call(ctx context.Context, opts *CallOpts) (t dagql.Any
 		}
 	}
 
+	declineOwnerSecretReuse(ctx, fnCall, returnValue)
 	return returnValue, nil
 }
 
@@ -1207,6 +1383,54 @@ func functionCallReturnError(ctx context.Context, returned functionCallReturn, r
 		return err
 	}
 	return dagErr
+}
+
+// moduleFunctionReceiver is the receiver a function of mod is called with: its
+// fields as JSON or, for an SDK that reads objects in the engine, its ID.
+func moduleFunctionReceiver(ctx context.Context, mod dagql.ObjectResult[*Module], def *ObjectTypeDef, opts *CallOpts) ([]byte, error) {
+	if def != nil && mod.Self().receivesObjectIDs() {
+		if _, ok := dagql.UnwrapAs[*ModuleObject](opts.ParentTyped); ok {
+			id, named, err := ownModuleObjectID(ctx, mod, def, opts.ParentTyped)
+			if err != nil {
+				return nil, fmt.Errorf("convert receiver: %w", err)
+			}
+			if named {
+				return json.Marshal(id)
+			}
+		}
+	}
+	return moduleFunctionReceiverJSON(ctx, opts)
+}
+
+// declineOwnerSecretReuse keeps result, returned by the function call fnCall,
+// from being reused when the call read a secret through its owner's host for
+// one agent (see FunctionCall.MarkOwnerSecretRead): the result may be derived
+// from that secret, while the call's cache key only names its arguments, so
+// another session, agent or caller could otherwise get it without asking.
+// It must be called with the resolver's own context.
+//
+// A result the cache already holds (dagql.CacheBacked), such as a Container
+// the function built or loaded, is the very entry every other call reaching
+// it shares: expiring it would drop that build for everyone, so only a
+// result the call itself produced is expired. A held result that carries the
+// secret requires its session resource, so another session cannot reuse it
+// without holding the secret itself.
+func declineOwnerSecretReuse(ctx context.Context, fnCall *FunctionCall, result dagql.AnyResult) {
+	if fnCall.Prompted() {
+		// Whatever it returns may encode the user's answer: never reuse
+		// it, even if that expires a result the cache holds for others
+		// (see FunctionCall.MarkPrompted).
+		dagql.DeclinePersistence(ctx)
+		dagql.ExpireBy(ctx, time.Now().Unix())
+		return
+	}
+	if !fnCall.OwnerSecretRead() {
+		return
+	}
+	dagql.DeclinePersistence(ctx)
+	if !dagql.CacheBacked(result) {
+		dagql.ExpireBy(ctx, time.Now().Unix())
+	}
 }
 
 // A receiver's SDK form depends on the receiver result and the active result
@@ -1723,15 +1947,43 @@ func jsonListElements(userInput string) ([]any, bool) {
 
 // lookupConfigCaseInsensitive performs a case-insensitive lookup in a workspace
 // config map, trying each of the provided names in order.
-func lookupConfigCaseInsensitive(m map[string]any, names ...string) (any, bool) {
+func lookupConfigCaseInsensitive(m map[string]any, names ...string) (string, any, bool) {
 	for _, name := range names {
 		for k, v := range m {
 			if strings.EqualFold(k, name) {
-				return v, true
+				return k, v, true
 			}
 		}
 	}
-	return nil, false
+	return "", nil, false
+}
+
+// envSettingName returns NAME when val, the setting of arg, is env://NAME and
+// arg is not an object. Object settings already read env:// as a secret.
+func envSettingName(arg *FunctionArg, val any) (string, bool) {
+	s, ok := val.(string)
+	if !ok {
+		return "", false
+	}
+	name, ok := strings.CutPrefix(s, "env://")
+	if !ok || name == "" {
+		return "", false
+	}
+	if arg.TypeDef.Self().Kind == TypeDefKindObject || isObjectListTypeDef(arg.TypeDef.Self()) {
+		return "", false
+	}
+	return name, true
+}
+
+// decodeArgJSON decodes a JSON value as an input of arg's type.
+func decodeArgJSON(arg *FunctionArg, value JSON) (dagql.Input, error) {
+	var decoded any
+	decoder := json.NewDecoder(bytes.NewReader(value))
+	decoder.UseNumber()
+	if err := decoder.Decode(&decoded); err != nil {
+		return nil, err
+	}
+	return arg.TypeDef.Self().ToInput().Decoder().DecodeInput(decoded)
 }
 
 // configValueToString converts a typed config value to its string representation.

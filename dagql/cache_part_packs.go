@@ -58,7 +58,7 @@ func (p *partContentProvider) OpenPack(ctx context.Context, blob digest.Digest) 
 			return nil, partContentError(ctx, desc, "provider", err)
 		}
 		p.stats.usedStreams(1)
-		return packBody{stream}, nil
+		return &packBody{p: p, ctx: ctx, blob: blob, address: address, renewed: renewed, end: -1, stream: stream}, nil
 	}
 }
 
@@ -98,7 +98,7 @@ func (p *partContentProvider) OpenPackRange(ctx context.Context, blob digest.Dig
 			return nil, partContentError(ctx, desc, "provider", err)
 		}
 		p.stats.usedStreams(1)
-		return packBody{stream}, nil
+		return &packBody{p: p, ctx: ctx, blob: blob, address: address, renewed: renewed, next: off, end: off + size - 1, stream: stream}, nil
 	}
 }
 
@@ -137,13 +137,111 @@ func acceptPack(resp *http.Response) error {
 	}
 }
 
-// packBody is a pack's response, read under the idle bound.
+// packResumesEmpty is how many resumes in a row a pack body makes that read no
+// byte before it gives an early end up: containerd's maxRetry in
+// core/remotes/docker/httpreadseeker.go, where the local pull's resume stops.
+// A byte read starts the count again, whether the reader returns it with the
+// early end or before it. The most resumes in all is snapshots.MaxPackResumes.
+const packResumesEmpty = 3
+
+// packBody is a pack's response, read under the idle bound. When the response
+// ends early, with io.ErrUnexpectedEOF, which is what the HTTP client reports
+// for a body that ended cleanly before its Content-Length, it asks for the rest
+// from the byte where it broke, as containerd's registry fetcher does for a
+// layer (httpReadSeeker), and carries on reading. Any other failure of the
+// read, such as the idle bound, a reset or a canceled context, ends it as it is.
+// Whether the resume reads what the pack holds is checked where the bytes are
+// used: a pack's header against its ID, and each member against its digest.
 type packBody struct {
-	*partHTTPStream
+	p       *partContentProvider
+	ctx     context.Context
+	blob    digest.Digest
+	address string
+	renewed bool
+	// next is the pack's next byte to read, and end the last byte of the
+	// request, or -1 for one that runs to the object's end.
+	next, end int64
+	stream    *partHTTPStream
+	// idle counts the resumes since the last byte read, and resumes all of the
+	// body's. err is the error the body ended with, once it has one, which
+	// every later read returns.
+	idle, resumes int
+	err           error
 }
 
-func (b packBody) Close() error {
-	b.close()
+func (b *packBody) Read(p []byte) (int, error) {
+	if b.err != nil {
+		return 0, b.err
+	}
+	for {
+		n, err := b.stream.Read(p)
+		b.next += int64(n)
+		if n > 0 {
+			b.idle = 0
+		}
+		if !errors.Is(err, io.ErrUnexpectedEOF) {
+			return n, err
+		}
+		if rerr := b.resume(err); rerr != nil {
+			b.err = rerr
+			return n, rerr
+		}
+		if n > 0 {
+			return n, nil
+		}
+	}
+}
+
+// resume asks for the pack from the byte where the response broke, on the
+// same address, which one retry status renews as a pack's open does. It returns
+// cause, the early end, when a bound is spent, and an error that has the
+// cause and the failed request's when the request fails.
+func (b *packBody) resume(cause error) error {
+	if b.idle >= packResumesEmpty || b.resumes >= snapshots.MaxPackResumes {
+		b.p.source.countPackResume(false)
+		return cause
+	}
+	b.stream.close()
+	failed := func(err error) error {
+		b.p.source.countPackResume(false)
+		return fmt.Errorf("%w; resuming at byte %d: %w", cause, b.next, err)
+	}
+	for {
+		stream, resp, err := b.p.get(b.ctx, b.address, b.next, b.end) //nolint:bodyclose // The body is handed to the stream wrapper, which closes it in stream.close and its context AfterFunc.
+		if err != nil {
+			return failed(err)
+		}
+		if _, retry := renewalRetryStatuses[resp.StatusCode]; retry {
+			stream.close()
+			err := fmt.Errorf("pack address returned HTTP %d", resp.StatusCode)
+			if b.renewed {
+				return failed(err)
+			}
+			next, _, renewErr := b.p.address(b.ctx, b.blob, b.address)
+			if renewErr != nil {
+				return failed(errors.Join(err, renewErr))
+			}
+			b.address, b.renewed = next, true
+			continue
+		}
+		if err := acceptPackRange(resp, b.next); err != nil {
+			stream.close()
+			return failed(err)
+		}
+		b.stream = stream
+		b.idle++
+		b.resumes++
+		b.p.stats.resumed()
+		b.p.source.countPackResume(true)
+		return nil
+	}
+}
+
+// Resumes is how many times the body resumed.
+func (b *packBody) Resumes() int { return b.resumes }
+
+func (b *packBody) Close() error {
+	b.stream.close()
 	return nil
 }
 
@@ -185,6 +283,14 @@ type countingBody struct {
 	io.ReadCloser
 	read   *atomic.Int64
 	readNS *atomic.Int64
+}
+
+// Resumes is how many times the wrapped body resumed, if it counts them.
+func (b *countingBody) Resumes() int {
+	if r, ok := b.ReadCloser.(interface{ Resumes() int }); ok {
+		return r.Resumes()
+	}
+	return 0
 }
 
 func (b *countingBody) Read(p []byte) (int, error) {

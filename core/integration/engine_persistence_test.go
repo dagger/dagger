@@ -84,15 +84,12 @@ func (CachePersistenceSuite) TestDiskPersistenceAcrossRestart(ctx context.Contex
 		stateKey string,
 		clientOpts []dagger.ClientOpt,
 		opts ...func(*core.Container) *core.Container,
-	) (*core.Service, *core.Service, *dagger.Client) {
+	) (*core.Service, *core.HostTunnel, *dagger.Client) {
 		t.Helper()
 
 		engineCtr := devEngineContainerWithStateKey(client, stateKey, opts...)
 		upstreamSvc := devEngineContainerAsService(engineCtr)
-		engineSvc, err := core.NewQuery(client).Host().Tunnel(upstreamSvc).Start(ctx)
-		require.NoError(t, err)
-
-		endpoint, err := engineSvc.Endpoint(ctx, core.ServiceEndpointOpts{Scheme: "tcp"})
+		engineSvc, endpoint, err := startTunnelURL(ctx, core.NewQuery(client), upstreamSvc, 0, "tcp")
 		require.NoError(t, err)
 
 		connectOpts := []dagger.ClientOpt{
@@ -111,7 +108,7 @@ func (CachePersistenceSuite) TestDiskPersistenceAcrossRestart(ctx context.Contex
 		t *testctx.T,
 		stateKey string,
 		opts ...func(*core.Container) *core.Container,
-	) (*core.Service, *core.Service, *dagger.Client) {
+	) (*core.Service, *core.HostTunnel, *dagger.Client) {
 		t.Helper()
 		return startEngineWithClientOpts(client, ctx, t, stateKey, nil, opts...)
 	}
@@ -120,7 +117,7 @@ func (CachePersistenceSuite) TestDiskPersistenceAcrossRestart(ctx context.Contex
 		ctx context.Context,
 		t *testctx.T,
 		upstreamSvc *core.Service,
-		engineSvc *core.Service,
+		engineSvc *core.HostTunnel,
 		engineClient *dagger.Client,
 	) {
 		t.Helper()
@@ -132,7 +129,7 @@ func (CachePersistenceSuite) TestDiskPersistenceAcrossRestart(ctx context.Contex
 			require.NoError(t, err, "stop nested engine before restart")
 		}
 		if engineSvc != nil {
-			_, err := engineSvc.Stop(ctx, core.ServiceStopOpts{Kill: true})
+			err := engineSvc.Stop(ctx)
 			require.NoError(t, err, "stop nested engine tunnel")
 		}
 	}
@@ -1185,7 +1182,7 @@ head -c 32 /dev/urandom | sha256sum | cut -d' ' -f1 > /work/random.txt
 		_, err := upstreamSvcA.Stop(ctx, core.ServiceStopOpts{Kill: true})
 		require.NoError(t, err)
 		upstreamSvcA = nil
-		_, err = engineSvcA.Stop(ctx, core.ServiceStopOpts{Kill: true})
+		err = engineSvcA.Stop(ctx)
 		require.NoError(t, err)
 		engineSvcA = nil
 		// The engine is gone, so this close cannot succeed. It still has to
@@ -1310,7 +1307,7 @@ head -c 32 /dev/urandom | sha256sum | cut -d' ' -f1 > /work/random.txt
 		_, err = upstreamSvcB.Stop(ctx, core.ServiceStopOpts{Kill: true})
 		require.NoError(t, err)
 		upstreamSvcB = nil
-		_, err = engineSvcB.Stop(ctx, core.ServiceStopOpts{Kill: true})
+		err = engineSvcB.Stop(ctx)
 		require.NoError(t, err)
 		engineSvcB = nil
 		// The engine is gone, so this close can't succeed, but it stops the
@@ -2514,8 +2511,15 @@ git commit -am next
 		// which workspace detection accepts as the boundary while `go build`'s
 		// buildvcs stamping ignores it (a broken .git directory would be a hard
 		// error there).
+		//
+		// The workspace lists only the module this calls: the source the tests
+		// run in holds engine-dev and the local modules its generated clients
+		// serve (testSourceExclude in .dagger/modules/engine-tests/test.go:
+		// cli-dev, cni-plugins, python-client-payload, qemu, sshfs and tini),
+		// not every module the repository's dagger.toml lists.
 		repoDir := core.NewQuery(c).Host().Directory("/app", core.HostDirectoryOpts{Exclude: []string{".git"}}).
-			WithNewFile(".git", "gitdir: /nonexistent\n")
+			WithNewFile(".git", "gitdir: /nonexistent\n").
+			WithNewFile("dagger.toml", "[modules.engine-dev]\nsource = \".dagger/modules/engine-dev\"\n")
 		engineDevVersion := "v0.0.0-test"
 		writeRandomScript := "set -eu\nhead -c 32 /dev/urandom | sha256sum | cut -d' ' -f1 > /tmp/random\n"
 		writeSummaryScript := "set -eu\ntest -x /usr/local/bin/dagger-engine\nprintf '%s|layered\\n' \"$(cat /tmp/random)\" > /tmp/summary\n"
@@ -2538,7 +2542,7 @@ git commit -am next
 			)
 			service := devEngineContainerAsService(engineCtr)
 
-			endpoint, err := service.Endpoint(ctx, core.ServiceEndpointOpts{Scheme: "tcp"})
+			endpoint, err := serviceEndpointURL(ctx, service, 0, "tcp")
 			require.NoError(t, err)
 
 			return &startedDevEngine{
@@ -2576,9 +2580,9 @@ git commit -am next
 				ctr = ctr.WithExec([]string{
 					"sh",
 					"-ec",
-					`test -f /app/.dagger/modules/engine-dev/build/builder.go
-sed -i 's/var versionAnnotation = distconsts.OCIVersionAnnotation/var versionAnnotation = distconsts.OCIVersionAnnotation + "-test"/' /app/.dagger/modules/engine-dev/build/builder.go
-grep -q 'var versionAnnotation = distconsts.OCIVersionAnnotation + "-test"' /app/.dagger/modules/engine-dev/build/builder.go`,
+					`test -f /app/.dagger/modules/engine-dev/builder.go
+sed -i 's/var versionAnnotation = ocispecs.AnnotationVersion/var versionAnnotation = ocispecs.AnnotationVersion + "-test"/' /app/.dagger/modules/engine-dev/builder.go
+grep -q 'var versionAnnotation = ocispecs.AnnotationVersion + "-test"' /app/.dagger/modules/engine-dev/builder.go`,
 				})
 			}
 

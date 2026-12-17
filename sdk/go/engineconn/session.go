@@ -20,6 +20,7 @@ import (
 
 type cliSessionConn struct {
 	*http.Client
+	sessionStreams
 	childCancel context.CancelCauseFunc
 	childProc   *exec.Cmd
 	stderrBuf   *safeBuffer
@@ -31,6 +32,7 @@ func (c *cliSessionConn) Host() string {
 }
 
 func (c *cliSessionConn) Close() error {
+	c.closeStreams()
 	if c.childCancel != nil && c.childProc != nil {
 		c.childCancel(errors.New("client closed"))
 		// Wait also waits for stderr to be copied to the log output, up to
@@ -294,11 +296,12 @@ func startCLISession(ctx context.Context, binPath string, cfg *Config) (_ Engine
 	}
 
 	return &cliSessionConn{
-		Client:      defaultHTTPClient(&params),
-		childCancel: cmdCancel,
-		childProc:   proc,
-		stderrBuf:   stderrBuf,
-		logOutput:   logOutput,
+		Client:         defaultHTTPClient(&params),
+		sessionStreams: sessionStreams{params: params},
+		childCancel:    cmdCancel,
+		childProc:      proc,
+		stderrBuf:      stderrBuf,
+		logOutput:      logOutput,
 	}, nil
 }
 

@@ -3,7 +3,7 @@ package core
 // A benchmark harness for applying tool changesets to an LLM's workspace
 // (MCP.applyChangeset): one tool call per run, on a fresh value workspace, for
 // a few realistic changeset shapes. It measures nothing itself beyond
-// client-side wall clock; run it under engine-dev's testProfile so the test
+// client-side wall clock; run it under engine-tests' testProfile so the test
 // engine records wcprof, then report on the tool's call op:
 //
 //	engine-lab engineTest(pkg: "./core/integration",
@@ -141,7 +141,7 @@ type Bench {
 // workspace, which is where lazy work left by applying the changeset lands.
 func (LLMSuite) TestBenchChangesetApply(ctx context.Context, t *testctx.T) {
 	if os.Getenv(benchEnv) == "" {
-		t.Skip("benchmark: set " + benchEnv + "=1 to run (engine-dev testProfile does)")
+		t.Skip("benchmark: set " + benchEnv + "=1 to run (engine-tests testProfile does)")
 	}
 
 	const reps = 4 // the first is a warmup and is reported but not aggregated

@@ -97,7 +97,7 @@ func (obj *ObjectTypeDef) CollectionMembers() (*CollectionMembers, error) {
 	}
 	arg := get.Args[0].Self()
 	argType := arg.TypeDef.Self()
-	if argType == nil || argType.Optional || !keyType.IsSubtypeOf(argType) || !argType.IsSubtypeOf(keyType) {
+	if argType == nil || argType.Optional || !keyType.IsSubtypeOf(argType, "") || !argType.IsSubtypeOf(keyType, "") {
 		return nil, fmt.Errorf("collection %q get argument must have the non-null key type %s", obj.OriginalName, keyType.ToType())
 	}
 	valueType := get.ReturnType.Self()

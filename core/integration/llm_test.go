@@ -686,14 +686,64 @@ func (LLMSuite) TestStepLimit(ctx context.Context, t *testctx.T) {
 func (LLMSuite) TestAllowLLM(ctx context.Context, t *testctx.T) {
 	c := connect(ctx, t)
 
-	// A canned conversation shared amongst subtests: they all drive the same
-	// "greet me" prompt through the llm/direct module.
+	// Both the built-in player and a live provider can serve the same model
+	// name. Only the former should work without --allow-llm.
 	model := cannedRecordingModel(ctx, t, c, core.NewQuery(c).LLM().
 		WithPrompt("greet me").
 		WithResponse([]core.LLMContentBlockInput{
 			{Kind: core.LLMContentBlockKindText, Text: "Hello! How can I help you today?"},
 		}))
 	modelFlag := "--model=" + model
+
+	t.Run("nested replay without approval", func(ctx context.Context, t *testctx.T) {
+		out, err := daggerCliBase(t, c).
+			With(daggerCallAt(indirectModuleRef, modelFlag, "prompt", "--string-arg", "greet me", "--cache-buster", rand.Text())).
+			Stdout(ctx)
+		require.NoError(t, err)
+		require.Equal(t, "Hello! How can I help you today?", strings.TrimSpace(out))
+	})
+
+	t.Run("agent in git module", func(ctx context.Context, t *testctx.T) {
+		git, repo := gitService(ctx, t, c, core.NewQuery(c).Directory().
+			WithNewFile("dagger.json", `{"name":"review","sdk":"dang","engineVersion":"v1.0.0-beta.20"}`).
+			WithNewFile("main.dang", `type Review {
+  run(model: String!): String! @cache(policy: FunctionCachePolicy.Never) {
+    llm(model: model).spawn(name: "reviewer").send("greet me").response
+  }
+}`))
+		host, err := git.Hostname(ctx)
+		require.NoError(t, err)
+		run := func(model string) (string, error) {
+			return goGitBase(t, c).WithServiceBinding(host, git).
+				With(daggerCallAt(repo+"#main", "run", "--model", model)).Stdout(ctx)
+		}
+		out, err := run(model)
+		require.NoError(t, err)
+		require.Equal(t, "Hello! How can I help you today?", strings.TrimSpace(out))
+		_, err = run("recording/W10=")
+		requireErrOut(t, err, "no more messages")
+		_, err = run("recording/!")
+		requireErrOut(t, err, "illegal base64 data")
+	})
+
+	// Route the recording name to a real OpenAI-compatible client, backed
+	// by a stub on the CLI's network. No external provider or key is needed.
+	stub := core.NewQuery(c).Container().From("python:3.13-alpine").
+		WithNewFile("/server.py", `from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+class Handler(BaseHTTPRequestHandler):
+    def do_POST(self):
+        self.rfile.read(int(self.headers["Content-Length"]))
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.end_headers()
+        self.wfile.write(b'data: {"choices":[{"index":0,"delta":{"role":"assistant","content":"stub reply"}}]}\n\n')
+        self.wfile.write(b'data: {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n')
+ThreadingHTTPServer(("", 8080), Handler).serve_forever()
+`).WithDefaultArgs([]string{"python", "/server.py"}).WithExposedPort(8080).AsService()
+	live := daggerCliBase(t, c).WithServiceBinding("provider", stub).
+		WithEnvVariable("LOCAL_BASE_URL", "http://provider:8080").
+		WithEnvVariable("LOCAL_MODEL", model).
+		WithEnvVariable("LOCAL_API_COMPAT", "openai")
 
 	t.Run("allowed calls", func(ctx context.Context, t *testctx.T) {
 		tcs := []struct {
@@ -728,25 +778,21 @@ func (LLMSuite) TestAllowLLM(ctx context.Context, t *testctx.T) {
 			t.Run(tc.name, func(ctx context.Context, t *testctx.T) {
 				args := []string{"--allow-llm", tc.allowLLM, modelFlag, "prompt", "--string-arg", "greet me", "--cache-buster", rand.Text()}
 
-				_, err := daggerCliBase(t, c).
-					With(daggerCallAt(tc.module, args...)).
-					Stdout(ctx)
+				out, err := live.With(daggerCallAt(tc.module, args...)).Stdout(ctx)
 				require.NoError(t, err)
+				require.Equal(t, "stub reply", strings.TrimSpace(out))
 			})
 		}
 	})
 
 	t.Run("noninteractive prompt fail", func(ctx context.Context, t *testctx.T) {
-		args := []string{modelFlag, "prompt", "--string-arg", t.Name(), "--cache-buster", rand.Text()}
-
-		_, err := daggerCliBase(t, c).
-			With(daggerCallAt(directModuleRef, args...)).
-			Stdout(ctx)
-		require.Error(t, err)
+		args := []string{modelFlag, "prompt", "--string-arg", "greet me", "--cache-buster", rand.Text()}
+		_, err := live.With(daggerCallAt(directModuleRef, args...)).Stdout(ctx)
+		requireErrOut(t, err, "module "+directModuleSymbolic+" requires approval to access the LLM")
 	})
 
 	t.Run("environment variable", func(ctx context.Context, t *testctx.T) {
-		_, err := daggerCliBase(t, c).
+		_, err := live.
 			WithEnvVariable("DAGGER_ALLOW_LLM", "all").
 			With(daggerCallAt(indirectModuleRef, modelFlag, "prompt", "--string-arg", "greet me", "--cache-buster", rand.Text())).
 			Stdout(ctx)
@@ -754,7 +800,7 @@ func (LLMSuite) TestAllowLLM(ctx context.Context, t *testctx.T) {
 	})
 
 	t.Run("shell allow all", func(ctx context.Context, t *testctx.T) {
-		_, err := daggerCliBase(t, c).
+		_, err := live.
 			WithExec([]string{"dagger", "script", "-m", indirectModuleRef, "--allow-llm=all"}, core.ContainerWithExecOpts{
 				Stdin: fmt.Sprintf(`. %s | prompt "greet me" %q`, modelFlag, rand.Text()),
 			}).
@@ -763,7 +809,7 @@ func (LLMSuite) TestAllowLLM(ctx context.Context, t *testctx.T) {
 	})
 
 	t.Run("shell interactive module loads", func(ctx context.Context, t *testctx.T) {
-		_, err := daggerCliBase(t, c).
+		_, err := live.
 			WithExec([]string{"dagger", "script", "--allow-llm", directModuleSymbolic}, core.ContainerWithExecOpts{
 				Stdin: fmt.Sprintf(`%s %s | prompt "greet me" %q`, indirectModuleRef, modelFlag, rand.Text()),
 			}).
@@ -778,7 +824,7 @@ func (LLMSuite) TestAllowLLM(ctx context.Context, t *testctx.T) {
 			require.NoError(t, err)
 
 			tty := console.Tty()
-			err = pty.Setsize(tty, &pty.Winsize{Rows: 10, Cols: 80}) // for plain, we should make this wider, like 150
+			err = pty.Setsize(tty, &pty.Winsize{Rows: 20, Cols: 120})
 			require.NoError(t, err)
 
 			cmd := hostDaggerCommand(
@@ -787,6 +833,8 @@ func (LLMSuite) TestAllowLLM(ctx context.Context, t *testctx.T) {
 				t.TempDir(),
 				args...,
 			)
+			// Keep even a missed denial off the public API.
+			cmd.Env = append(cmd.Env, "OPENAI_BASE_URL=http://127.0.0.1:1", "OPENAI_API_KEY=unused")
 			cmd.Stdin = tty
 			cmd.Stdout = tty
 			cmd.Stderr = tty
@@ -805,14 +853,12 @@ func (LLMSuite) TestAllowLLM(ctx context.Context, t *testctx.T) {
 				allowLLM: "",
 				module:   directModuleRef,
 			},
-			// TODO: find a way to test plain tui.
-			// under test, it doesn't acknowledge input, but works fine irl
-			// {
-			// 	name:     "plain tui direct remote module call",
-			// 	allowLLM: "",
-			// 	module:   directModuleRef,
-			// 	plain:    true,
-			// },
+			{
+				name:     "plain tui direct remote module call",
+				allowLLM: "",
+				module:   directModuleRef,
+				plain:    true,
+			},
 			{
 				name:     "allowed unrelated, calling direct",
 				allowLLM: "github.com/dagger/dagger",
@@ -839,19 +885,34 @@ func (LLMSuite) TestAllowLLM(ctx context.Context, t *testctx.T) {
 				}
 				cmd, console := consoleDagger(
 					ctx, t,
-					progressFlag, "call", "-m", tc.module, "--allow-llm", tc.allowLLM, modelFlag, "prompt", "--string-arg", fmt.Sprintf("greet me %d", i), "--cache-buster", rand.Text(),
+					progressFlag, "call", "-m", tc.module, "--allow-llm", tc.allowLLM, "--model=openai/test", "prompt", "--string-arg", fmt.Sprintf("greet me %d", i), "--cache-buster", rand.Text(),
 				)
 				defer console.Close()
 
 				err := cmd.Start()
 				require.NoError(t, err)
 
-				_, err = console.ExpectString("Allow LLM access?")
-				require.NoError(t, err)
-
-				// only test the  "no" case- the yes case persists history and requires special handling
-				_, err = console.SendLine("n")
-				require.NoError(t, err)
+				// LLM access is an approval. The plain frontend asks it as a
+				// yes/no question naming who asks; the pretty TUI renders it
+				// inline under the call, without taking focus: `a` jumps to
+				// it. Only test the "no" case: the yes case may persist.
+				if tc.plain {
+					_, err = console.ExpectString("Allow LLM access for github.com/dagger/dagger-test-modules/llm/direct (requested by")
+					require.NoError(t, err)
+					_, err = console.SendLine("n")
+					require.NoError(t, err)
+				} else {
+					_, err = console.ExpectString("Use the LLM API?")
+					require.NoError(t, err)
+					_, err = console.Send("a")
+					require.NoError(t, err)
+					// Focused, it lists its choices. (Match unstyled text:
+					// the raw output styles keys apart from their labels.)
+					_, err = console.ExpectString("Allow for this session")
+					require.NoError(t, err)
+					_, err = console.Send("n")
+					require.NoError(t, err)
+				}
 
 				_, err = console.ExpectString("was denied LLM access")
 				require.NoError(t, err)

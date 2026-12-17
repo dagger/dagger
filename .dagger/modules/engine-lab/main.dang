@@ -20,7 +20,7 @@
 #   - `query`: send raw GraphQL straight to the engine.
 #   - `debugGet`/`debugJq`: curl the engine's debug HTTP server (routes are
 #     defined in cmd/engine/debug.go).
-#   - `engineTest`: run engine tests via the engine-dev toolchain (spins its
+#   - `engineTest`: run engine tests via the engine-tests toolchain (spins its
 #     own ephemeral engine; independent of `start`), optionally recording a
 #     wcprof capture of that engine.
 #   - `dumpId`: build and run the repo's own `cmd/dump-id` against a file in
@@ -120,7 +120,12 @@ type EngineLab {
   let cloudCredentials: Secret = null
   let daggerConfig: Secret = null
 
+  # The tree wcprofReportTest tests in, read when the module is made so that the
+  # check holds no Workspace. Empty when made without one, as `stop` does.
+  let wcprofReportTestTree: Directory! = directory
+
   new(
+    ws: Workspace,
     """
     Dagger Cloud credentials for the from-source CLI — the contents of the
     host's ~/.config/dagger/credentials.json — so debugging commands that talk
@@ -144,6 +149,9 @@ type EngineLab {
   ) {
     self.cloudCredentials = cloudCredentials
     self.daggerConfig = daggerConfig
+    if (ws != null) {
+      self.wcprofReportTestTree = wcprofReportTree(ws)
+    }
     self
   }
 
@@ -180,10 +188,9 @@ type EngineLab {
     let dev = engineDev(ws: source)
 
     # The from-source engine service. This replicates engine-dev's Service()
-    # (fresh state volume, engine entrypoint, incremented subnet for nesting)
-    # and adds --debugaddr, which the stock Playground service doesn't enable.
-    let svcDev = dev.incrementSubnet
-    let engineCtr = svcDev
+    # (fresh state volume, engine entrypoint, engine-dev's network range)
+    # with its own network name and debug port.
+    let engineCtr = dev
       .container
       .withExposedPort(1234)
       .withMountedCache(
@@ -193,7 +200,7 @@ type EngineLab {
     let engineArgs = [
       "--addr", "tcp://0.0.0.0:1234",
       "--network-name", "dagger-lab",
-      "--network-cidr", svcDev.networkCidr,
+      "--network-cidr", dev.networkCidr,
       "--debugaddr", "0.0.0.0:" + toString(debugPort),
     ]
 
@@ -210,7 +217,7 @@ type EngineLab {
     # CLI and the engine binding are what's expensive and deliberate to pin,
     # while the tree is re-mounted per call (see `withSource`).
     let base = wolfi.container(packages: ["curl", "jq", "git"])
-    let cli = cliDev(ws: source, source: srcDir).binary
+    let cli = cliDev(source: srcDir).binary
 
     self.client = dev
       .installClient(client: base, service: svc)
@@ -351,15 +358,15 @@ type EngineLab {
   }
 
   """
-  Run engine tests via the engine-dev toolchain — the equivalent of `dagger
-  api call engine-dev test`. Rebuilds an ephemeral dev engine from the
+  Run engine tests via the engine-tests toolchain — the equivalent of `dagger
+  api call engine-tests test`. Rebuilds an ephemeral dev engine from the
   workspace source and runs the tests against it (independent of `start`).
   Keep runs tight: pkg ./core/integration with run TestSuite/TestSub. On
   failure the error tail is returned; full test output lives in telemetry,
   readable with ReadLogs on the failing span.
 
   With `wcprofCapture` set, the test engine records wcprof from startup
-  (engine-dev's testProfile) and its dump is kept as a capture under that
+  (engine-tests' testProfile) and its dump is kept as a capture under that
   name, exactly like `wcprofCapture` keeps one from the `start` engine: slice
   it with `wcprofReport`, or `compare` it with another capture. Benchmark
   tests gated on _DAGGER_BENCH run in this mode (select them with `run`). A
@@ -386,17 +393,18 @@ type EngineLab {
     """
     wcprofCapture: String! = "",
   ): EngineLab! @cache(policy: FunctionCachePolicy.Never) {
-    # NOTE: engine-dev's test() and testProfile() are +cache="session" on its
+    # NOTE: engine-tests' test() and testProfile() are +cache="session" on its
     # side, so an identical re-run in one session may be served from the
-    # session cache; any workspace edit changes the engine source and forces
-    # a real re-run.
-    let dev = engineDev(ws: source)
+    # session cache; an edit to what the engine is built from or to the tests
+    # forces a real re-run.
+    let tests = engineTests(ws: source)
+    let testSource = tests.testSource(ws: source)
     if (wcprofCapture == "") {
-      dev.test(pkg: pkg, run: run, testVerbose: testVerbose)
+      tests.test(pkg: pkg, run: run, testVerbose: testVerbose, testSource: testSource)
       print("tests passed")
       return self
     }
-    let profiled = dev.testProfile(pkg: pkg, run: run, testVerbose: testVerbose)
+    let profiled = tests.testProfile(pkg: pkg, run: run, testVerbose: testVerbose, testSource: testSource)
     let status = profiled.{{exitCode, output}}
     # The dump is the same session-cached testProfile result, so reading it
     # does not re-run the tests.
@@ -623,8 +631,7 @@ type EngineLab {
       stateVolume
     }
     let dev = engineDev(ws: source)
-    let svcDev = dev.incrementSubnet
-    let svc = svcDev
+    let svc = dev
       .container
       .withExposedPort(1234)
       .withMountedCache(
@@ -635,7 +642,7 @@ type EngineLab {
         args: [
           "--addr", "tcp://0.0.0.0:1234",
           "--network-name", "dagger-lab",
-          "--network-cidr", svcDev.networkCidr,
+          "--network-cidr", dev.networkCidr,
           "--debugaddr", "0.0.0.0:" + toString(debugPort),
           "--wcprof",
         ],
@@ -647,7 +654,7 @@ type EngineLab {
     let dir = workdir ?? source.directory("/")
     let run = ["env", "-u", "DAGGER_SESSION_PORT", "-u", "DAGGER_SESSION_TOKEN", "dagger"]
     let client = withCredentials(
-      dev.installClient(client: base, service: svc).withFile("/usr/local/bin/dagger", cliDev(ws: source, source: source.directory("/")).binary),
+      dev.installClient(client: base, service: svc).withFile("/usr/local/bin/dagger", cliDev(source: source.directory("/")).binary),
       cloudCredentials,
       daggerConfig,
     )
@@ -985,8 +992,8 @@ type EngineLab {
   """
   Test the wcprof-report helper, in the same tree it is built in.
   """
-  wcprofReportTest(source: Workspace!): Void @check {
-    let tree = wcprofReportTree(source)
+  wcprofReportTest: Void @check {
+    let tree = wcprofReportTestTree
     let ws = tree.asWorkspace
     # The race detector needs cgo, so the test binary is built, and run, in
     # Go's Debian image, which has a C toolchain.
@@ -1020,7 +1027,7 @@ type EngineLab {
       engine.stop
       print("Stopped engine service")
     }
-    engineLab
+    engineLab(ws: null)
   }
 
   # ---- helpers ------------------------------------------------------------
@@ -1078,12 +1085,12 @@ type EngineLab {
       .binary(ws: tree)
   }
 
+  # One filtered read from the workspace's root, so the tree changes only when
+  # these files do, wherever the caller is, and a workspace without them gives
+  # a tree without them: the constructor reads this for every workspace the
+  # lab is used against.
   let wcprofReportTree(source: Workspace!): Directory! {
-    let ws = source.directory("/")
-    directory
-      .withFile("go.mod", ws.file("go.mod"))
-      .withFile("go.sum", ws.file("go.sum"))
-      .withDirectory("engine/wcprof", ws.directory("engine/wcprof"))
+    source.directory("/", include: ["go.mod", "go.sum", "engine/wcprof/**"])
       .withDirectory(wcprofReportPkg, currentModule.source.directory("wcprof-report"))
   }
 

@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"sync"
@@ -17,6 +18,7 @@ import (
 	"github.com/dagger/dagger/dagql"
 	"github.com/dagger/dagger/engine/cachevolumedir"
 	"github.com/dagger/dagger/engine/engineutil"
+	"github.com/dagger/dagger/engine/snapshots/testutil"
 	"github.com/dagger/dagger/engine/telemetryattrs"
 	"github.com/dagger/dagger/internal/buildkit/solver/pb"
 	"github.com/dagger/dagger/internal/buildkit/util/network"
@@ -141,76 +143,216 @@ func TestGracefulStopWithDiscardedStateKeepsWhatOutlivesTheEngine(t *testing.T) 
 	require.ElementsMatch(t, []string{"mid", "new"}, keys, "the next engine doesn't get the volumes within their capacity")
 }
 
-func TestDiscardedStateStopDoesntWaitForCacheVolumeDeletions(t *testing.T) {
-	// with state.discarded, the stop collects the cache volume directory
-	// within its capacity but doesn't wait for the deletions it starts: the
-	// directory's next owner finishes them in the background
-	srv := newGracefulStopServer(t, filepath.Join(t.TempDir(), "cache.db"))
-	srv.stateDiscarded = true
-	srv.localCacheGCEnabled = true
+func TestStopDoesntWaitForCacheVolumeDeletions(t *testing.T) {
+	// the stop collects the cache volume directory within its capacity,
+	// whether it keeps its state or not, but doesn't wait for the deletions it
+	// starts: the directory's next owner finishes them in the background
+	for _, discarded := range []bool{true, false} {
+		t.Run(fmt.Sprintf("discarded=%t", discarded), func(t *testing.T) {
+			srv := newGracefulStopServer(t, filepath.Join(t.TempDir(), "cache.db"))
+			srv.stateDiscarded = discarded
+			srv.localCacheGCEnabled = true
 
-	const mib = 1 << 20
-	dir := filepath.Join(t.TempDir(), "cache-volumes")
-	held := make(chan struct{})
-	t.Cleanup(func() { close(held) })
-	var clock atomic.Int64
-	store, err := cachevolumedir.Open(dir, cachevolumedir.Options{
-		EngineVersion: "test",
-		Now:           func() time.Time { return time.Unix(clock.Add(60), 0) },
-		RemoveAll: func(path string) error {
-			<-held
-			return os.RemoveAll(path)
-		},
-	})
-	require.NoError(t, err)
-	srv.cacheVolumeDir = store
-	srv.cacheVolumesCfg.CapacityBytes = 3 * mib
-	for _, key := range []string{"old", "mid", "new"} {
-		pin, err := store.Acquire(t.Context(), cachevolumedir.Identity{Key: key}, true, func(context.Context, string) error { return nil })
-		require.NoError(t, err)
-		require.NoError(t, os.WriteFile(filepath.Join(pin.Path(), "f"), make([]byte, mib), 0o644))
-		pin.Release()
+			const mib = 1 << 20
+			dir := filepath.Join(t.TempDir(), "cache-volumes")
+			held := make(chan struct{})
+			t.Cleanup(func() { close(held) })
+			var clock atomic.Int64
+			store, err := cachevolumedir.Open(dir, cachevolumedir.Options{
+				EngineVersion: "test",
+				Now:           func() time.Time { return time.Unix(clock.Add(60), 0) },
+				RemoveAll: func(path string) error {
+					<-held
+					return os.RemoveAll(path)
+				},
+			})
+			require.NoError(t, err)
+			srv.cacheVolumeDir = store
+			srv.cacheVolumesCfg.CapacityBytes = 3 * mib
+			for _, key := range []string{"old", "mid", "new"} {
+				pin, err := store.Acquire(t.Context(), cachevolumedir.Identity{Key: key}, true, func(context.Context, string) error { return nil })
+				require.NoError(t, err)
+				require.NoError(t, os.WriteFile(filepath.Join(pin.Path(), "f"), make([]byte, mib), 0o644))
+				pin.Release()
+			}
+
+			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+			defer cancel()
+			srv.BeginGracefulStop()
+			start := time.Now()
+			require.NoError(t, srv.GracefulStop(ctx))
+			require.Less(t, time.Since(start), 5*time.Second, "the stop waited for the deletion it started")
+			require.True(t, store.Closed(), "the directory wasn't given up")
+
+			next, err := cachevolumedir.Open(dir, cachevolumedir.Options{EngineVersion: "test"})
+			require.NoError(t, err)
+			defer func() { require.NoError(t, next.Close()) }()
+			entries, _, err := next.Usage(t.Context())
+			require.NoError(t, err)
+			var keys []string
+			for _, e := range entries {
+				keys = append(keys, e.Identity.Key)
+			}
+			require.ElementsMatch(t, []string{"mid", "new"}, keys, "the stop didn't collect the directory within its capacity")
+			require.NoError(t, next.WaitRemovals(t.Context()))
+			trash, err := os.ReadDir(filepath.Join(dir, "v1", "trash"))
+			require.NoError(t, err)
+			require.Empty(t, trash, "the next owner didn't finish the deletion")
+		})
 	}
-
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-	defer cancel()
-	srv.BeginGracefulStop()
-	start := time.Now()
-	require.NoError(t, srv.GracefulStop(ctx))
-	require.Less(t, time.Since(start), 5*time.Second, "the stop waited for the deletion it started")
-	require.True(t, store.Closed(), "the directory wasn't given up")
-
-	next, err := cachevolumedir.Open(dir, cachevolumedir.Options{EngineVersion: "test"})
-	require.NoError(t, err)
-	defer func() { require.NoError(t, next.Close()) }()
-	entries, _, err := next.Usage(t.Context())
-	require.NoError(t, err)
-	var keys []string
-	for _, e := range entries {
-		keys = append(keys, e.Identity.Key)
-	}
-	require.ElementsMatch(t, []string{"mid", "new"}, keys, "the stop didn't collect the directory within its capacity")
-	require.NoError(t, next.WaitRemovals(t.Context()))
-	trash, err := os.ReadDir(filepath.Join(dir, "v1", "trash"))
-	require.NoError(t, err)
-	require.Empty(t, trash, "the next owner didn't finish the deletion")
 }
 
-func TestDiscardedStateStopEndsTheRunningGC(t *testing.T) {
-	// a stop with discarded state abandons a garbage collection that's
-	// running: the pass ends when the stop begins, so that its collection of
-	// the cache volume directory doesn't hold up the stop's own. With kept
-	// state the stop waits for it, as before.
+// A stop that keeps its state neither prunes the dagql cache nor collects
+// snapshot garbage: either can take longer than the stop's whole budget (the
+// prune sizes what the sessions wrote first), and a stop out of time saves
+// nothing. The next engine's first pass does both.
+func TestGracefulStopWithKeptStateDoesntPruneOrCollectGarbage(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "cache.db")
+	srv := newGracefulStopServer(t, path)
+	srv.localCacheGCEnabled = true
+	// the disk policy prunes everything released, and the dagql cache is over
+	// its maximum
+	srv.workerGCPolicies = []dagqlCachePrunePolicy{{All: true}}
+	srv.dagqlCacheMaxEstimatedBytes = 2
+	srv.dagqlCacheTargetEstimatedBytes = 1
+	// a prune sizes this result for as long as its context allows
+	walk := &blockingSize{Int: dagql.NewInt(1), started: make(chan struct{}), release: make(chan struct{})}
+	t.Cleanup(func() { walk.releaseOnce.Do(func() { close(walk.release) }) })
+	for i, value := range []dagql.Typed{walk, dagql.NewInt(2)} {
+		session := fmt.Sprintf("released-%d", i)
+		ctx := addGCTestPersistable(t, srv.engineCache, session, fmt.Sprintf("releasedRoot%d", i), value)
+		require.NoError(t, srv.engineCache.ReleaseSession(ctx, session))
+	}
+	retained := srv.engineCache.EntryStats().RetainedCalls
+
+	store := testutil.NewStore(t)
+	garbage := newSnapshotGarbage(store.DB, store.Manager)
+	require.NoError(t, garbage.CollectIfPending(t.Context()))
+	released, owner := store.Build(t, nil, "released", "released data")
+	releasedID := released.SnapshotID()
+	require.NoError(t, released.Release(t.Context()))
+	require.NoError(t, store.Manager.RemoveLease(t.Context(), owner))
+	require.True(t, garbage.pending.Load())
+	srv.snapshotGarbage = garbage
+
+	start := time.Now()
+	require.NoError(t, srv.GracefulStop(boundedContext(t)))
+	require.Less(t, time.Since(start), 5*time.Second, "the stop took as long as a prune")
+
+	select {
+	case <-walk.started:
+		t.Fatal("the stop sized what a prune would remove")
+	default:
+	}
+	require.True(t, garbage.pending.Load(), "the stop collected snapshot garbage")
+	requireSnapshotExists(t, store, releasedID)
+
+	// what the stop saved holds everything the cache retained, so the next
+	// engine reads it
+	require.GreaterOrEqual(t, srv.engineCache.PersistedResults(), retained, "the stop pruned the cache")
+	reopened, err := dagql.NewCache(t.Context(), path, nil, nil)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, reopened.CloseDiscardingPersistence()) }()
+	require.Equal(t, dagql.CachePersistenceResetNone, reopened.PersistenceResetReason())
+}
+
+func TestGracefulStopEndsTheRunningGC(t *testing.T) {
+	// a stop abandons a garbage collection that's running, whether the state
+	// is kept or discarded: a pass sizing what a session wrote ends when the
+	// stop begins, publishing nothing
 	for _, discarded := range []bool{false, true} {
-		srv := newGracefulStopServer(t, filepath.Join(t.TempDir(), "cache.db"))
-		srv.stateDiscarded = discarded
-		ctx := srv.backgroundGCContext()
-		srv.BeginGracefulStop()
-		if discarded {
-			require.ErrorIs(t, context.Cause(ctx), errServerShuttingDown, "the pass goes on after the stop began")
-		} else {
-			require.NoError(t, ctx.Err(), "the pass ended when the stop began, with kept state")
-		}
+		t.Run(fmt.Sprintf("discarded=%t", discarded), func(t *testing.T) {
+			srv := newGracefulStopServer(t, filepath.Join(t.TempDir(), "cache.db"))
+			srv.stateDiscarded = discarded
+			srv.workerGCPolicies = []dagqlCachePrunePolicy{{All: true}}
+			walk := &blockingSize{Int: dagql.NewInt(1), started: make(chan struct{}), release: make(chan struct{})}
+			sessionCtx := addGCTestPersistable(t, srv.engineCache, "walk", "walkedRoot", walk)
+			require.NoError(t, srv.engineCache.ReleaseSession(sessionCtx, "walk"))
+			retained := srv.engineCache.EntryStats().RetainedCalls
+
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				srv.gc()
+			}()
+			t.Cleanup(func() {
+				walk.releaseOnce.Do(func() { close(walk.release) })
+				<-done
+			})
+			select {
+			case <-walk.started:
+			case <-time.After(10 * time.Second):
+				t.Fatal("the pass sized nothing")
+			}
+			srv.BeginGracefulStop()
+			select {
+			case <-done:
+			case <-time.After(10 * time.Second):
+				t.Fatal("the pass goes on after the stop began")
+			}
+			require.Equal(t, retained, srv.engineCache.EntryStats().RetainedCalls, "the abandoned pass pruned")
+		})
+	}
+}
+
+// A pass the stop abandons after it removed results leaves their memory for
+// the engine's exit: the return copies databases and runs FreeOSMemory while
+// the pass holds gcmu, which the stop waits for.
+func TestGracefulStopSkipsTheMemoryReturnOfAnAbandonedPass(t *testing.T) {
+	srv := newGracefulStopServer(t, filepath.Join(t.TempDir(), "cache.db"))
+	srv.localCacheGCEnabled = true
+	returns := countMemoryReturns(srv)
+	// the stop begins while the pass releases the first result it removes
+	for i := range 2 {
+		session := fmt.Sprintf("abandoned-%d", i)
+		ctx := addGCTestPersistable(t, srv.engineCache, session, fmt.Sprintf("abandoned%d", i),
+			&stopOnRelease{Int: dagql.NewInt(i + 1), stop: srv.BeginGracefulStop})
+		require.NoError(t, srv.engineCache.ReleaseSession(ctx, session))
+	}
+	// the two released results weigh more than the maximum
+	srv.dagqlCacheMaxEstimatedBytes = 2
+	srv.dagqlCacheTargetEstimatedBytes = 1
+	retained := srv.engineCache.EntryStats().RetainedCalls
+
+	srv.gc()
+
+	require.True(t, srv.isShuttingDown())
+	require.Less(t, srv.engineCache.EntryStats().RetainedCalls, retained, "the pass removed nothing")
+	require.NotZero(t, srv.engineCache.EntryStats().RetainedCalls, "the pass went on after the stop began")
+	require.Zero(t, returns.Load(), "the abandoned pass returned memory")
+}
+
+// stopOnRelease is a cached value that begins the engine's stop when the cache
+// releases it.
+type stopOnRelease struct {
+	dagql.Int
+	stop func()
+}
+
+func (v *stopOnRelease) OnRelease(context.Context) error {
+	v.stop()
+	return nil
+}
+
+// blockingSize is a cached value whose sizing, like the walk of a large
+// directory on a busy disk, ends only when its context does.
+type blockingSize struct {
+	dagql.Int
+	started     chan struct{}
+	startedOnce sync.Once
+	release     chan struct{}
+	releaseOnce sync.Once
+}
+
+func (*blockingSize) CacheUsageIdentities() []string { return []string{"walked-snapshot"} }
+
+func (v *blockingSize) CacheUsageSize(ctx context.Context, _ dagql.CacheUsageSizeProvider, _ string) (int64, bool, error) {
+	v.startedOnce.Do(func() { close(v.started) })
+	select {
+	case <-ctx.Done():
+		return 0, false, ctx.Err()
+	case <-v.release:
+		return 1, true, nil
 	}
 }
 

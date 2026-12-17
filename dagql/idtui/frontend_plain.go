@@ -42,6 +42,10 @@ type frontendPlain struct {
 	data     map[dagui.SpanID]*spanData
 	testLogs map[dagui.SpanID]*Vterm
 
+	// silent is set for a frontend built by NewSilent, which prints nothing
+	// but the primary span's output: it keeps nothing per span to print.
+	silent bool
+
 	// idx is an incrementing counter to assign human-readable names to spans
 	idx uint
 
@@ -123,7 +127,10 @@ type logLine struct {
 }
 
 func NewPlain(w io.Writer) Frontend {
-	db := dagui.NewDB()
+	return newPlain(w, dagui.NewDB())
+}
+
+func newPlain(w io.Writer, db *dagui.DB) *frontendPlain {
 	return &frontendPlain{
 		db:       db,
 		data:     make(map[dagui.SpanID]*spanData),
@@ -204,6 +211,9 @@ func (fe *frontendPlain) Run(ctx context.Context, opts dagui.FrontendOpts, run f
 	if opts.TooFastThreshold == 0 {
 		opts.TooFastThreshold = 100 * time.Millisecond
 	}
+	if fe.silent {
+		opts.Silent = true
+	}
 	fe.FrontendOpts = opts
 
 	if !fe.Silent {
@@ -245,7 +255,23 @@ func (fe *frontendPlain) Run(ctx context.Context, opts dagui.FrontendOpts, run f
 }
 
 func (fe *frontendPlain) HandlePrompt(ctx context.Context, _, prompt string, dest any) error {
-	return interact.NewInteraction(prompt).Resolve(dest)
+	return resolveInteraction(prompt, dest)
+}
+
+// resolveInteraction asks prompt on the terminal, answered into dest. Only
+// its last line is the prompt proper: go-interact puts a terminal in raw mode
+// while it reads, where the other lines would print as a staircase (a bare
+// newline does not return to the first column), so they are printed before.
+func resolveInteraction(prompt string, dest any) error {
+	prompt = strings.TrimRight(prompt, "\n")
+	interaction := interact.NewInteraction(prompt)
+	if i := strings.LastIndex(prompt, "\n"); i >= 0 {
+		if _, err := fmt.Fprintln(interaction.Output, prompt[:i]); err != nil {
+			return err
+		}
+		interaction.Prompt = prompt[i+1:]
+	}
+	return interaction.Resolve(dest)
 }
 
 func (fe *frontendPlain) HandleForm(ctx context.Context, form *huh.Form) error {
@@ -311,6 +337,15 @@ func (fe plainSpanExporter) ExportSpans(ctx context.Context, spans []sdktrace.Re
 	if err := fe.db.ExportSpans(ctx, spans); err != nil {
 		return err
 	}
+	if fe.silent {
+		// nothing is printed per span: the text parked for a digest that
+		// reached its creator is in the primary span's output already
+		// (DB.PrimaryLogs)
+		for _, span := range spans {
+			fe.db.DrainResolvedLogs(dagui.SpanID{SpanID: span.SpanContext().SpanID()})
+		}
+		return nil
+	}
 
 	if fe.Debug {
 		spanIDs := make([]string, len(spans))
@@ -356,6 +391,11 @@ func (fe plainLogExporter) Export(ctx context.Context, logs []sdklog.Record) err
 		return err
 	}
 	fe.changed = true
+
+	if fe.silent {
+		// nothing is printed per span: no record is rendered
+		return fe.db.LogExporter().Export(ctx, logs)
+	}
 
 	logs = fe.db.IngestLogs(logs)
 	for _, record := range logs {
@@ -588,7 +628,8 @@ func (fe *frontendPlain) renderRow(tree *dagui.TraceTree) {
 		}
 		fe.renderLogs(tree, depth)
 	}
-	if !spanDt.ended && !tree.IsRunningOrChildRunning {
+	// An ended check has finished, whatever still runs beneath it.
+	if !spanDt.ended && (span.CheckEnded() || !tree.IsRunningOrChildRunning) {
 		// render! this span has finished
 		// this renders last, so that we have the chance to render logs and
 		// finished children first - this ensures we get a LIFO structure
@@ -655,7 +696,7 @@ func (fe *frontendPlain) renderStep(span *dagui.Span, depth int, done bool) {
 				durText += ", waited on " + hb.DominantLabel
 			}
 		} else {
-			durText = dagui.FormatDuration(span.Activity.Duration(time.Now()))
+			durText = dagui.FormatDuration(span.ActiveDuration(time.Now()))
 		}
 		fmt.Fprint(fe.output, fe.output.String(fmt.Sprintf(" [%s]", durText)).Foreground(termenv.ANSIBrightBlack))
 		r.renderMetrics(fe.output, span)

@@ -312,7 +312,6 @@ func (lazy *ContainerExecLazy) persisted(enc *dagql.PersistEncodeContext) (persi
 	}, nil
 }
 
-// execMeta copies the metadata by value, but mutates HostAliases in place.
 func copyExecInputMetadata(input *engineutil.ExecutionMetadata) *engineutil.ExecutionMetadata {
 	if input == nil {
 		return nil
@@ -407,9 +406,6 @@ func (container *Container) execMeta(
 			execMD.CallDigest = callDigest
 		}
 	}
-	if execMD.HostAliases == nil {
-		execMD.HostAliases = make(map[string][]string)
-	}
 	execMD.RedirectStdinPath = opts.RedirectStdin
 	execMD.RedirectStdoutPath = opts.RedirectStdout
 	execMD.RedirectStderrPath = opts.RedirectStderr
@@ -451,12 +447,6 @@ func (container *Container) execMeta(
 	if len(execMD.EnabledGPUs) > 0 {
 		if gpuSupportEnabled := os.Getenv("_EXPERIMENTAL_DAGGER_GPU_SUPPORT"); gpuSupportEnabled == "" {
 			return nil, fmt.Errorf("GPU support is not enabled, set _EXPERIMENTAL_DAGGER_GPU_SUPPORT")
-		}
-	}
-
-	for _, bnd := range container.Services {
-		for _, alias := range bnd.Aliases {
-			execMD.HostAliases[bnd.Hostname] = append(execMD.HostAliases[bnd.Hostname], alias)
 		}
 	}
 
@@ -685,7 +675,7 @@ type execSecretMountConfig struct {
 }
 
 type execSSHMountConfig struct {
-	Socket dagql.ObjectResult[*Socket]
+	Socket *Socket
 	UID    int
 	GID    int
 	Mode   fs.FileMode
@@ -715,6 +705,10 @@ type execMountState struct {
 	CacheDir string
 
 	ApplyOutput func(bkcache.ImmutableRef) error
+	// OutputKind is the kind of mount whose output ApplyOutput installs, when
+	// it has an input snapshot that the output may keep (see
+	// keepUnchangedOutput).
+	OutputKind execOutputKind
 
 	ActiveRef       bkcache.MutableRef
 	OutputMutable   bkcache.MutableRef
@@ -731,8 +725,10 @@ type materializedExecPlan struct {
 // and returns its release. When cache volumes are directories, it first pins
 // every mounted volume, creating it if needed, so that it can't be collected
 // from now until release; the mount sites read the pinned paths. Then, for
-// writable LOCKED and PRIVATE mounts, it takes the volumes' locks.
-func lockMountedCaches(ctx context.Context, mounts []ContainerMount) (_ func(), rerr error) {
+// writable LOCKED and PRIVATE mounts, it takes the volumes' locks. It tells the
+// directory which session mounted which volume writable, and whether a service
+// did, for the saving of the session's volumes (cachevolumedir.NoteUse).
+func lockMountedCaches(ctx context.Context, mounts []ContainerMount, byService bool) (_ func(), rerr error) {
 	query, err := CurrentQuery(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("get current query for cache locks: %w", err)
@@ -772,6 +768,9 @@ func lockMountedCaches(ctx context.Context, mounts []ContainerMount) (_ func(), 
 				return nil, fmt.Errorf("acquire cache volume %q for mount %d: %w", cacheSelf.Key, i, err)
 			}
 			pins = append(pins, pin)
+			if clientMetadata, err := engine.ClientMetadataFromContext(ctx); err == nil {
+				dir.NoteUse(clientMetadata.SessionID, ident, !ctrMount.Readonly, byService)
+			}
 			dirID = ident.ID()
 			reportCacheVolumeDirMount(ctx, cacheSelf, ctrMount.Target, dirID, pin)
 		}
@@ -1183,13 +1182,23 @@ func prepareMounts(
 			Dest:      socket.ContainerPath,
 			MountType: pb.MountType_SSH,
 			SSH: &execSSHMountConfig{
-				Socket: socket.Source,
+				Socket: socket.Source.Self(),
 				UID:    uid,
 				GID:    gid,
 				Mode:   0o600,
 			},
 		}
 		if err := materializeState(socketState); err != nil {
+			return materialized, err
+		}
+	}
+
+	endpointMounts, err := ServiceUnixMounts(ctx, container.Services)
+	if err != nil {
+		return materialized, err
+	}
+	for _, m := range endpointMounts {
+		if err := materializeState(m.mountState()); err != nil {
 			return materialized, err
 		}
 	}
@@ -1348,7 +1357,7 @@ func prepareExecSSHMount(cfg *execSSHMountConfig) (bkcache.Mountable, error) {
 	if cfg == nil {
 		return nil, fmt.Errorf("invalid ssh mount options")
 	}
-	if cfg.Socket.Self() == nil {
+	if cfg.Socket == nil {
 		return nil, fmt.Errorf("ssh mount missing socket")
 	}
 
@@ -1361,14 +1370,14 @@ func prepareExecSSHMount(cfg *execSSHMountConfig) (bkcache.Mountable, error) {
 }
 
 type execSSHMount struct {
-	socket dagql.ObjectResult[*Socket]
+	socket *Socket
 	uid    int
 	gid    int
 	mode   fs.FileMode
 }
 
 func (ssh *execSSHMount) Mount(ctx context.Context, _ bool) (bkcache.MountableRef, error) {
-	sock, cleanup, err := ssh.socket.Self().MountSSHAgent(ctx)
+	sock, cleanup, err := ssh.socket.MountSSHAgent(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -1507,7 +1516,7 @@ func (state *ContainerExecState) evaluateOutputs(ctx context.Context, container 
 		if err != nil {
 			return fmt.Errorf("get current client metadata: %w", err)
 		}
-		releaseLockedCaches, err := lockMountedCaches(ctx, inputMounts)
+		releaseLockedCaches, err := lockMountedCaches(ctx, inputMounts, false)
 		if err != nil {
 			return err
 		}
@@ -1713,12 +1722,21 @@ func (state *ContainerExecState) evaluateOutputs(ctx context.Context, container 
 				}
 
 				if state.OutputMutable != nil {
-					committed, err := state.OutputMutable.Commit(ctx)
-					if err != nil {
-						return fmt.Errorf("error committing %s: %w", state.OutputMutable.ID(), err)
+					if kept := keepUnchangedOutput(ctx, cache, state); kept != nil {
+						unused := state.OutputMutable
+						state.OutputMutable = nil
+						state.OutputImmutable = kept
+						if err := unused.Release(ctx); err != nil {
+							return fmt.Errorf("error releasing unchanged %s: %w", unused.ID(), err)
+						}
+					} else {
+						committed, err := state.OutputMutable.Commit(ctx)
+						if err != nil {
+							return fmt.Errorf("error committing %s: %w", state.OutputMutable.ID(), err)
+						}
+						state.OutputMutable = nil
+						state.OutputImmutable = committed
 					}
-					state.OutputMutable = nil
-					state.OutputImmutable = committed
 				}
 
 				if state.OutputImmutable == nil {
@@ -1898,6 +1916,7 @@ func (state *ContainerExecState) evaluateOutputs(ctx context.Context, container 
 			Selector:    "/",
 			MountType:   pb.MountType_BIND,
 			ApplyOutput: rootOutputBinding,
+			OutputKind:  execOutputRootfs,
 		}
 		if inputRootFS != nil {
 			if rootfs, ok := inputRootFS.Peek(); ok && rootfs != nil {
@@ -2012,6 +2031,12 @@ func (state *ContainerExecState) evaluateOutputs(ctx context.Context, container 
 
 			if output := mountOutputBindings[i]; output != nil && !mountState.Readonly {
 				mountState.ApplyOutput = output
+				switch {
+				case ctrMount.DirectorySource != nil:
+					mountState.OutputKind = execOutputDirectory
+				case ctrMount.FileSource != nil:
+					mountState.OutputKind = execOutputFile
+				}
 			}
 			if err := materializeState(mountState); err != nil {
 				return failPrepare(err)
@@ -2053,13 +2078,23 @@ func (state *ContainerExecState) evaluateOutputs(ctx context.Context, container 
 				Dest:      socket.ContainerPath,
 				MountType: pb.MountType_SSH,
 				SSH: &execSSHMountConfig{
-					Socket: socket.Source,
+					Socket: socket.Source.Self(),
 					UID:    uid,
 					GID:    gid,
 					Mode:   0o600,
 				},
 			}
 			if err := materializeState(socketState); err != nil {
+				return failPrepare(err)
+			}
+		}
+
+		endpointMounts, err := ServiceUnixMounts(ctx, container.Services)
+		if err != nil {
+			return failPrepare(err)
+		}
+		for _, m := range endpointMounts {
+			if err := materializeState(m.mountState()); err != nil {
 				return failPrepare(err)
 			}
 		}
@@ -2402,12 +2437,9 @@ func (state *ContainerExecState) evaluateOutputs(ctx context.Context, container 
 		}
 		defer detach()
 
-		// Same in-process pattern as ProfArgs above: the FQDN a bound service
-		// actually registered under is only known once it is running, which is
-		// after every execMD digest is computed. execMD is the same pointer the
-		// executor reads, so recording it here reaches the hosts-file setup
-		// without perturbing a cache key.
-		recordBoundServiceFQDNs(execMD, container.Services, runningSvcs)
+		if err := recordServiceAliases(ctx, execMD, container.Services, runningSvcs); err != nil {
+			return err
+		}
 
 		execCtx := ctx
 		var cancelExec context.CancelCauseFunc
@@ -2434,12 +2466,21 @@ func (state *ContainerExecState) evaluateOutputs(ctx context.Context, container 
 				UseRecipeIDsByDefault: execMD != nil && execMD.UseRecipeIDsByDefault,
 				EngineWork:            state.EngineWork,
 			}
+			// A plain exec's clients have no FunctionCall record to carry the
+			// agent this exec runs for, so its metadata does (lineage only;
+			// see inheritedAgentHandle). A function runtime's clients get it
+			// from their own call's record instead.
+			if state.FunctionCall == nil {
+				nestedClientMetadata.LineageAgent = lineageAgentHandle(ctx)
+			}
 		}
 
 		procInfo := executor.ProcessInfo{Meta: meta}
 		if opts.Stdin != "" {
 			procInfo.Stdin = io.NopCloser(strings.NewReader(opts.Stdin))
 		}
+
+		stampUnchangedOutputs(ctx, mountStates)
 
 		execErrCh := make(chan error, 1)
 		go func() {

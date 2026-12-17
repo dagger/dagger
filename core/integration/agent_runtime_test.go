@@ -175,6 +175,34 @@ func spawnAgent(ctx context.Context, t *testctx.T, c *dagger.Client, opts spawnO
 	t.Helper()
 	id, err := trySpawnAgent(ctx, c, opts)
 	require.NoError(t, err)
+	return ownedAgent(ctx, t, c, id)
+}
+
+// ownedAgent wraps an agent the test created — by spawn or by restore — and
+// kills it when the test ends. Agents are session-scoped: closing the client
+// that spawned them does not stop them, only session teardown does. When the
+// tests run nested in a long-lived session (a go test exec connecting back
+// to the engine it runs on), every agent left running would otherwise keep
+// its loop and the test client's runtime alive until that outer session
+// ends. The cleanup is registered after connect's, so it runs while the
+// client is still open. Stopping is idempotent on tombstones, so tests that
+// stop their agents themselves are unaffected; a failed stop (the test
+// closed the client itself, or its session already ended) is only logged.
+func ownedAgent(ctx context.Context, t testing.TB, c *dagger.Client, id string) *agentHandle {
+	if id == "" {
+		return &agentHandle{c: c}
+	}
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+		defer cancel()
+		res := map[string]any{}
+		if err := c.Do(ctx, &dagger.Request{
+			Query:     `query($id: ID!) { node(id: $id) { ... on Agent { stop(kill: true) } } }`,
+			Variables: map[string]any{"id": id},
+		}, &dagger.Response{Data: &res}); err != nil {
+			t.Logf("stop agent at test cleanup: %v", err)
+		}
+	})
 	return &agentHandle{c: c, agentID: id}
 }
 
@@ -378,13 +406,14 @@ func llmWithPrompt(ctx context.Context, t *testctx.T, c *dagger.Client, model, p
 
 // rehydrateAgent runs the restore chain of design §3.2 —
 // node(id: <snapshot>) { ... on LLM { spawn(handle:, name:, state:, error:) } }
-// — and returns a handle on the restored instance. Error-returning, because
-// half the point of a restore is which calls it refuses.
-func rehydrateAgent(ctx context.Context, c *dagger.Client, llmID, handle, name, state, errText string) (*agentHandle, error) {
-	return rehydrateAgentWithParent(ctx, c, llmID, handle, name, state, errText, "")
+// — and returns a handle on the restored instance, killed at test cleanup like
+// a spawned one (see ownedAgent). Error-returning, because half the point of a
+// restore is which calls it refuses.
+func rehydrateAgent(ctx context.Context, t testing.TB, c *dagger.Client, llmID, handle, name, state, errText string) (*agentHandle, error) {
+	return rehydrateAgentWithParent(ctx, t, c, llmID, handle, name, state, errText, "")
 }
 
-func rehydrateAgentWithParent(ctx context.Context, c *dagger.Client, llmID, handle, name, state, errText, parent string) (*agentHandle, error) {
+func rehydrateAgentWithParent(ctx context.Context, t testing.TB, c *dagger.Client, llmID, handle, name, state, errText, parent string) (*agentHandle, error) {
 	res := map[string]any{}
 	if err := c.Do(ctx,
 		&dagger.Request{
@@ -414,7 +443,7 @@ func rehydrateAgentWithParent(ctx context.Context, c *dagger.Client, llmID, hand
 	if !out.Exists() || out.String() == "" {
 		return nil, fmt.Errorf("restored agent ID missing in response: %s", raw)
 	}
-	return &agentHandle{c: c, agentID: out.String()}, nil
+	return ownedAgent(ctx, t, c, out.String()), nil
 }
 
 // reseedAgent runs the continuity verb — node(id:) { ... on Agent {
@@ -527,12 +556,18 @@ func (AgentRuntimeSuite) TestLifecycle(ctx context.Context, t *testctx.T) {
 	named, err := sdkcore.NewQuery(c).LLM(sdkcore.LLMOpts{Model: emptyReplayModel}).
 		Spawn(ctx, sdkcore.LLMSpawnOpts{Name: "bob"})
 	require.NoError(t, err)
+	namedID, err := named.ID(ctx)
+	require.NoError(t, err)
+	ownedAgent(ctx, t, c, string(namedID))
 	name, err := named.Name(ctx)
 	require.NoError(t, err)
 	require.Equal(t, "bob", name)
 
 	derivedAgent, err := sdkcore.NewQuery(c).LLM(sdkcore.LLMOpts{Model: emptyReplayModel}).Spawn(ctx)
 	require.NoError(t, err)
+	derivedID, err := derivedAgent.ID(ctx)
+	require.NoError(t, err)
+	ownedAgent(ctx, t, c, string(derivedID))
 	derived, err := derivedAgent.Name(ctx)
 	require.NoError(t, err)
 	require.True(t, strings.HasPrefix(derived, "agent-"), "derived name %q", derived)
@@ -597,7 +632,7 @@ func (AgentRuntimeSuite) TestResumeStepsPendingSeed(ctx context.Context, t *test
 	require.NoError(t, err)
 	id, err := agent.ID(ctx)
 	require.NoError(t, err)
-	h := &agentHandle{c: c, agentID: string(id)}
+	h := ownedAgent(ctx, t, c, string(id))
 	require.Equal(t, "IDLE", h.state(ctx, t), "spawn alone never starts the loop")
 
 	h.mustRun(ctx, t, "resume")
@@ -743,6 +778,26 @@ func (AgentRuntimeSuite) TestSpawnInstances(ctx context.Context, t *testctx.T) {
 	require.Contains(t, secondTranscript, slowToolPrompt)
 }
 
+// TestOwnedAgentStopsAtCleanup pins the test hygiene every spawn helper relies
+// on (ownedAgent): an agent a test created is killed when that test ends, while
+// its client is still open, instead of idling until session teardown. Nested
+// in a long-lived session, that teardown may be hours away.
+func (AgentRuntimeSuite) TestOwnedAgentStopsAtCleanup(ctx context.Context, t *testctx.T) {
+	c := connect(ctx, t)
+	id, err := trySpawnAgent(ctx, c, spawnOpts{model: emptyReplayModel, name: "owned"})
+	require.NoError(t, err)
+	var h *agentHandle
+	// A plain, non-parallel subtest: its cleanups have run when Run returns.
+	t.Unwrap().Run("owner", func(st *testing.T) {
+		h = ownedAgent(ctx, st, c, id)
+		// A live loop, idling in receive: what a leaked agent holds.
+		state, err := h.verb(ctx, t, "resume")
+		require.NoError(st, err)
+		require.Equal(st, "IDLE", state)
+	})
+	require.Equal(t, "STOPPED", h.state(ctx, t), "the owning test's cleanup must stop the agent")
+}
+
 // TestSpawnAfterStop covers both ways forward from a stopped instance: a new
 // spawn still mints an independent successor, while sending through the held
 // predecessor handle relaunches that same instance from its preserved history.
@@ -873,7 +928,7 @@ func (AgentRuntimeSuite) TestSeed(ctx context.Context, t *testctx.T) {
 	// A restored instance's seed is the conversation the restore adopted:
 	// its earlier history belongs to the session that published it.
 	restored := "restored history " + rand.Text()
-	r, err := rehydrateAgent(ctx, c, llmWithPrompt(ctx, t, c, emptyReplayModel, restored), rand.Text(), "restored", "IDLE", "")
+	r, err := rehydrateAgent(ctx, t, c, llmWithPrompt(ctx, t, c, emptyReplayModel, restored), rand.Text(), "restored", "IDLE", "")
 	require.NoError(t, err)
 	require.Contains(t, r.mustRun(ctx, t, `seed { transcript }`).Get("seed.transcript").String(), restored)
 }
@@ -1225,6 +1280,9 @@ func (AgentRuntimeSuite) TestSendContent(ctx context.Context, t *testctx.T) {
 				model := agentContentRecordingModel(ctx, t, c, expected)
 				agent, err := sdkcore.NewQuery(c).LLM(sdkcore.LLMOpts{Model: model}).Spawn(ctx)
 				require.NoError(t, err)
+				agentID, err := agent.ID(ctx)
+				require.NoError(t, err)
+				ownedAgent(ctx, t, c, string(agentID))
 				if paused {
 					_, err = agent.Pause(ctx)
 					require.NoError(t, err)
@@ -2177,12 +2235,16 @@ func (AgentRuntimeSuite) TestSendAfterSpawnerReleased(ctx context.Context, t *te
 	task := "hire task " + rand.Text()
 
 	// Unlike the roster test's empty recording, this one SUCCEEDS turn 1
-	// and holds a second exchange for the post-hire send. It deliberately
-	// does NOT lead with the worker system prompt hire composes in: the
-	// replayer drops one leading SYSTEM message from the live history
-	// before matching (core/llm_replay.go), and with no synthesized default
-	// prompt in play the dropped message is hire's WithSystemPrompt itself.
+	// and holds a second exchange for the post-hire send. Include the exact
+	// system prompt hire composes into the worker's history.
+	worker, err := testutil.QueryWithClient[struct {
+		Hirer struct {
+			WorkerPrompt string
+		}
+	}](c, t, `{ hirer { workerPrompt } }`, nil)
+	require.NoError(t, err)
 	model := cannedRecordingModel(ctx, t, c, sdkcore.NewQuery(c).LLM().
+		WithSystemPrompt(worker.Hirer.WorkerPrompt).
 		WithPrompt(task).
 		WithResponse([]sdkcore.LLMContentBlockInput{
 			{Kind: sdkcore.LLMContentBlockKindText, Text: firstReply},
@@ -2297,6 +2359,7 @@ func (AgentRuntimeSuite) TestAgentArgumentAfterSpawnerReleased(ctx context.Conte
 	task := "hire task " + rand.Text()
 
 	model := cannedRecordingModel(ctx, t, c, sdkcore.NewQuery(c).LLM().
+		WithSystemPrompt(hirerWorkerPrompt).
 		WithPrompt(task).
 		WithResponse([]sdkcore.LLMContentBlockInput{
 			{Kind: sdkcore.LLMContentBlockKindText, Text: firstReply},
@@ -2631,7 +2694,7 @@ func (AgentRuntimeSuite) TestRehydrateAdoptsConversation(ctx context.Context, t 
 	snapshot := llmWithPrompt(ctx, t, c, emptyReplayModel, restored)
 	handle := rand.Text()
 
-	h, err := rehydrateAgent(ctx, c, snapshot, handle, "restored", "IDLE", "")
+	h, err := rehydrateAgent(ctx, t, c, snapshot, handle, "restored", "IDLE", "")
 	require.NoError(t, err)
 
 	// The entry exists, holds the adopted conversation, and its loop was
@@ -2647,7 +2710,7 @@ func (AgentRuntimeSuite) TestRehydrateAdoptsConversation(ctx context.Context, t 
 	// time a second restore arrives the instance may already have stepped,
 	// and the late call would discard whatever it built. This is also the
 	// guard that makes an out-of-order restore loud (§5.3's ordering).
-	_, err = rehydrateAgent(ctx, c, snapshot, handle, "restored", "IDLE", "")
+	_, err = rehydrateAgent(ctx, t, c, snapshot, handle, "restored", "IDLE", "")
 	require.ErrorContains(t, err, "already has a runtime entry")
 
 	// Prompting continues that conversation. The empty recording fails the
@@ -2679,7 +2742,7 @@ func (AgentRuntimeSuite) TestRehydrateStates(ctx context.Context, t *testctx.T) 
 	}
 
 	t.Run("paused queues mail behind the pause", func(ctx context.Context, t *testctx.T) {
-		h, err := rehydrateAgent(ctx, c, newSnapshot(t), rand.Text(), "parked", "PAUSED", "")
+		h, err := rehydrateAgent(ctx, t, c, newSnapshot(t), rand.Text(), "parked", "PAUSED", "")
 		require.NoError(t, err)
 		require.Equal(t, "PAUSED", h.state(ctx, t))
 
@@ -2690,7 +2753,7 @@ func (AgentRuntimeSuite) TestRehydrateStates(ctx context.Context, t *testctx.T) 
 
 	t.Run("failed preserves the error a resume retries past", func(ctx context.Context, t *testctx.T) {
 		loopErr := "provider refused the request " + rand.Text()
-		h, err := rehydrateAgent(ctx, c, newSnapshot(t), rand.Text(), "broken", "FAILED", loopErr)
+		h, err := rehydrateAgent(ctx, t, c, newSnapshot(t), rand.Text(), "broken", "FAILED", loopErr)
 		require.NoError(t, err)
 		require.Equal(t, "FAILED", h.state(ctx, t))
 
@@ -2704,7 +2767,7 @@ func (AgentRuntimeSuite) TestRehydrateStates(ctx context.Context, t *testctx.T) 
 
 	t.Run("stopped preserves a restartable snapshot", func(ctx context.Context, t *testctx.T) {
 		snapshot := newSnapshot(t)
-		h, err := rehydrateAgent(ctx, c, snapshot, rand.Text(), "dismissed", "STOPPED", "")
+		h, err := rehydrateAgent(ctx, t, c, snapshot, rand.Text(), "dismissed", "STOPPED", "")
 		require.NoError(t, err)
 		require.Equal(t, "STOPPED", h.state(ctx, t))
 
@@ -2725,12 +2788,12 @@ func (AgentRuntimeSuite) TestRehydrateStates(ctx context.Context, t *testctx.T) 
 		// and a roster redisplaying it as running would be lying. The client
 		// maps it to IDLE with the interrupted turn's input still pending;
 		// the engine refuses to be told otherwise.
-		_, err := rehydrateAgent(ctx, c, newSnapshot(t), rand.Text(), "zombie", "RUNNING", "")
+		_, err := rehydrateAgent(ctx, t, c, newSnapshot(t), rand.Text(), "zombie", "RUNNING", "")
 		require.ErrorContains(t, err, "cannot be spawned as RUNNING")
 	})
 
 	t.Run("an error without FAILED is refused", func(ctx context.Context, t *testctx.T) {
-		_, err := rehydrateAgent(ctx, c, newSnapshot(t), rand.Text(), "confused", "IDLE", "boom")
+		_, err := rehydrateAgent(ctx, t, c, newSnapshot(t), rand.Text(), "confused", "IDLE", "boom")
 		require.ErrorContains(t, err, "only be spawned with state FAILED")
 	})
 }
@@ -2805,10 +2868,120 @@ func (AgentRuntimeSuite) TestRuntimeVerbsRequireRuntime(ctx context.Context, t *
 
 			// The failed verb did not leave a ghost entry behind: the explicit
 			// restore constructor can still adopt this handle.
-			_, err = rehydrateAgent(ctx, c, string(snapshot), handle, "ghost-"+name, "IDLE", "")
+			_, err = rehydrateAgent(ctx, t, c, string(snapshot), handle, "ghost-"+name, "IDLE", "")
 			require.NoError(t, err)
 		})
 	}
+}
+
+// TestCrossSessionLookup covers Query.agent(handle:): a client of one engine
+// session addresses, by handle, a live agent spawned in another. The message
+// it sends is consumed by the agent's loop in the owning session (the reply
+// lands in the owner's snapshot), and the agent disappears from lookup when
+// that session closes.
+func (AgentRuntimeSuite) TestCrossSessionLookup(ctx context.Context, t *testctx.T) {
+	if _, nested := os.LookupEnv("DAGGER_SESSION_PORT"); nested {
+		t.Skip("needs two independent engine sessions")
+	}
+	owner := connect(ctx, t)
+	caller := connect(ctx, t)
+
+	const (
+		prompt = "a task from another session"
+		reply  = "done, from the owning session"
+	)
+	model := cannedRecordingModel(ctx, t, owner, sdkcore.NewQuery(owner).LLM().
+		WithPrompt(prompt).
+		WithResponse([]sdkcore.LLMContentBlockInput{
+			{Kind: sdkcore.LLMContentBlockKindText, Text: reply},
+		}))
+	h := spawnAgent(ctx, t, owner, spawnOpts{model: model, name: "factory-worker"})
+	handle := h.mustRun(ctx, t, `handle`).Get("handle").String()
+	require.NotEmpty(t, handle)
+
+	lookup := func(c *dagger.Client, handle, selection string) (gjson.Result, error) {
+		res := map[string]any{}
+		if err := c.Do(ctx,
+			&dagger.Request{
+				Query:     fmt.Sprintf(`query($handle: String!) { agent(handle: $handle) { %s } }`, selection),
+				Variables: map[string]any{"handle": handle},
+			},
+			&dagger.Response{Data: &res},
+		); err != nil {
+			return gjson.Result{}, err
+		}
+		raw, err := json.Marshal(res)
+		if err != nil {
+			return gjson.Result{}, err
+		}
+		return gjson.Get(string(raw), "agent"), nil
+	}
+
+	// A handle that names no live agent fails instead of reading as IDLE.
+	_, err := lookup(caller, "bogus-"+rand.Text(), `state`)
+	require.ErrorContains(t, err, "no live agent")
+
+	out, err := lookup(caller, handle, `name state`)
+	require.NoError(t, err)
+	require.Equal(t, "factory-worker", out.Get("name").String())
+	require.Equal(t, "IDLE", out.Get("state").String())
+
+	// Send from the caller's session; the turn runs in the owner's.
+	out, err = lookup(caller, handle, fmt.Sprintf(`send(message: %q)`, prompt))
+	require.NoError(t, err)
+	msgID := out.Get("send").String()
+	require.NotEmpty(t, msgID)
+	callerView := &agentHandle{c: caller}
+	msg, err := callerView.msgRun(ctx, t, msgID, `delivery response`)
+	require.NoError(t, err)
+	require.Equal(t, "STARTED", msg.Get("delivery").String())
+	require.Equal(t, reply, msg.Get("response").String())
+
+	transcript, lastReply := h.snapshot(ctx, t)
+	require.Contains(t, transcript, prompt)
+	require.Equal(t, reply, lastReply)
+
+	// The owner's session-bound conversation is not handed across...
+	_, err = lookup(caller, handle, `snapshot { lastReply }`)
+	require.ErrorContains(t, err, "not supported yet")
+
+	// ...but its data is: the caller reads the conversation the owner's
+	// loop committed, reply included.
+	out, err = lookup(caller, handle, `messages { role content { kind text } } transcript lastReply tokenUsage { totalTokens }`)
+	require.NoError(t, err)
+	var roles, texts []string
+	for _, msg := range out.Get("messages").Array() {
+		roles = append(roles, msg.Get("role").String())
+		for _, block := range msg.Get("content").Array() {
+			if block.Get("kind").String() == "TEXT" {
+				texts = append(texts, block.Get("text").String())
+			}
+		}
+	}
+	require.Contains(t, roles, "USER")
+	require.Equal(t, "ASSISTANT", roles[len(roles)-1], "the reply is the last committed message")
+	require.Contains(t, texts, prompt)
+	require.Contains(t, texts, reply)
+	require.Equal(t, transcript, out.Get("transcript").String(), "the caller reads the owner's transcript")
+	require.Equal(t, reply, out.Get("lastReply").String())
+	require.True(t, out.Get("tokenUsage.totalTokens").Exists())
+
+	// The generated clients select each message's ID and load it back
+	// through node(id:): the IDs resolve, to the messages as that read
+	// listed them.
+	sdkMsgs, err := sdkcore.NewQuery(caller).Agent(handle).Messages(ctx)
+	require.NoError(t, err)
+	require.Len(t, sdkMsgs, len(roles))
+	lastRole, err := sdkMsgs[len(sdkMsgs)-1].Role(ctx)
+	require.NoError(t, err)
+	require.Equal(t, sdkcore.LLMMessageRoleAssistant, lastRole)
+
+	// The agent lives and dies with its session.
+	require.NoError(t, owner.Close())
+	require.Eventually(t, func() bool {
+		_, err := lookup(caller, handle, `state`)
+		return err != nil && strings.Contains(err.Error(), "no live agent")
+	}, 30*time.Second, 100*time.Millisecond)
 }
 
 // TestRehydratePublishesIdentity covers §4.5: telemetry is the directory
@@ -2833,7 +3006,7 @@ func (AgentRuntimeSuite) TestRehydratePublishesIdentity(ctx context.Context, t *
 	snapshot := llmWithPrompt(ctx, t, c, emptyReplayModel, restored)
 	handle := rand.Text()
 
-	_, err := rehydrateAgent(ctx, c, snapshot, handle, "restored", "IDLE", "")
+	_, err := rehydrateAgent(ctx, t, c, snapshot, handle, "restored", "IDLE", "")
 	require.NoError(t, err)
 
 	// The restored agent is on the roster without ever having been started:

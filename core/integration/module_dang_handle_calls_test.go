@@ -1,0 +1,314 @@
+package core
+
+import (
+	"context"
+
+	"github.com/dagger/testctx"
+	"github.com/stretchr/testify/require"
+)
+
+// handleCallsSource tells where each call ran by whether two of it answered
+// alike: a call through the engine is cached, one in place mints again.
+const handleCallsSource = `enum Color { RED GREEN }
+
+interface Named {
+  label: String!
+}
+
+type View {
+  pub child: Thing!
+
+  new() {
+    self.child = Thing(label: "stored")
+    self
+  }
+
+  mint: String! { UUID.v7 }
+
+  @cache(policy: FunctionCachePolicy.NEVER)
+  fresh: String! { UUID.v7 }
+
+  make: Thing! { Thing(label: "made") }
+
+  labeled(label: String!): Thing! { Thing(label: label) }
+
+  takes(thing: Thing!): String! { thing.label + " " + UUID.v7 }
+
+  takesAll(things: [Thing!]!): String! { things.map { thing => thing.label }.join(",") + " " + UUID.v7 }
+
+  ignores(a: Container!, b: Container!, c: Container!, thing: Thing!): String! { UUID.v7 }
+
+  secret: Secret! { Secret() }
+
+  bad: Void @check { raise "bad check" }
+
+  let hidden: String! { UUID.v7 }
+
+  yielded(&body(minted: String!): String!): String! { body(UUID.v7) }
+
+  paint(color: Color!, times: Int! = 1): Color! { color }
+
+  several: [Thing!]! { [Thing(label: "one"), Thing(label: "two")] }
+
+  maybe(there: Boolean!): Thing { if (there) { Thing(label: "there") } else { null } }
+
+  named: Named! { Thing(label: "named") }
+
+  boxed: Boxed! { Boxed(thing: Thing(label: "boxed")) }
+
+  wrap: Wrapper! { Wrapper(files: directory.withNewFile("a", "b"), kept: directory.withNewFile("c", "d")) }
+
+  selfCalls: Void {
+    if (self.mint == self.mint) { raise "a call through self went through the engine" }
+    if (mint == mint) { raise "a bare call went through the engine" }
+    if (self.{{minted: mint}}.minted == self.{{minted: mint}}.minted) { raise "a selection through self went through the engine" }
+    null
+  }
+
+  handleCalls: Void {
+    let me = self
+    if (me.mint != me.mint) { raise "a call on a handle ran in place" }
+    if (me.{{minted: mint}}.minted != me.mint) { raise "a selection on a handle ran in place" }
+    if (me.fresh == me.fresh) { raise "a function that is never cached was cached" }
+    let minted = me.mint
+    if (minted != minted) { raise "a result read twice ran twice" }
+    if (me.hidden == me.hidden) { raise "a private function went through the engine" }
+    null
+  }
+
+  # A function that takes a block gets it: it runs in place.
+  blockCalls: Void {
+    let me = self
+    let got = me.yielded { minted => "got " + minted }
+    if (got.hasPrefix("got ") == false) { raise "the block was not given: " + got }
+    if (got == me.yielded { minted => "got " + minted }) { raise "a call with a block went through the engine" }
+    null
+  }
+
+  answers: Void {
+    let me = self
+    if (me.paint(color: Color.GREEN) != Color.GREEN) { raise "wrong enum" }
+    let two = me.several
+    if (two.map { thing => thing.label }.join(",") != "one,two") { raise "wrong list" }
+    if (two[1].mint != two[1].mint) { raise "a call on a listed result ran in place" }
+    if (me.maybe(there: false) != null) { raise "a null result is not null" }
+    if (me.maybe(there: true) == null) { raise "a result is null" }
+    # Built objects in interface slots would not come back from the engine, so
+    # these run in place.
+    if (me.named.label != "named") { raise "wrong interface result: " + me.named.label }
+    if (me.boxed.label != "boxed") { raise "wrong boxed interface: " + me.boxed.label }
+    if (me.wrap.files.file("a").contents != "b") { raise "wrong directory" }
+    null
+  }
+
+  returned: Void {
+    let me = self
+    let made = me.make
+    if (made.label != "made") { raise "wrong object: " + made.label }
+    if (made.mint != made.mint) { raise "a call on a returned object ran in place" }
+    if (me.takes(thing: made) != me.takes(thing: made)) { raise "a call given a handle ran in place" }
+    let two = me.several
+    if (me.takesAll(things: two) != me.takesAll(things: two)) { raise "a call given a list of handles ran in place" }
+    let shadowing = me.secret
+    if (shadowing.mint != shadowing.mint) { raise "a call on a type shadowing a core type ran in place" }
+    null
+  }
+
+  keeper: Keeper! {
+    let me = self
+    Keeper(
+      held: me.labeled(label: "held"),
+      kept: me.labeled(label: "kept"),
+      list: me.several,
+      box: Box(inner: me.labeled(label: "boxed")),
+      built: Thing(label: "built"),
+    )
+  }
+
+  encodes: Void {
+    let files = directory.withNewFile("a", "b")
+    if (JSON.encode({{files: files}}).contains("files") == false) { raise "directory not encoded as JSON" }
+    if (YAML.encode({{files: files}}).contains("files") == false) { raise "directory not encoded as YAML" }
+    if (TOML.encode({{files: files}}).contains("files") == false) { raise "directory not encoded as TOML" }
+    null
+  }
+
+  plainValues: Void {
+    let built = Thing(label: "built")
+    if (built.mint == built.mint) { raise "a call on a built object went through the engine" }
+    let me = self
+    let made = me.make
+    let changed = made
+    changed.label = "changed"
+    if (changed.mint == changed.mint) { raise "a call on a changed object went through the engine" }
+    if (child.mint == child.mint) { raise "a call on an object built into a handle went through the engine" }
+    if (me.takes(thing: built) == me.takes(thing: built)) { raise "a call given a built object went through the engine" }
+    if (me.takesAll(things: [made, built]) == me.takesAll(things: [made, built])) { raise "a call given a list with a built object went through the engine" }
+    # A call that runs in place asks no argument for its ID, which here fails,
+    # in whatever order it looks at them.
+    let broken = container.from("!!")
+    let ran = [1, 2, 3, 4, 5, 6, 7, 8].map { i => me.ignores(a: broken, b: broken, c: broken, thing: built) }
+    if (ran.length != 8) { raise "not every call ran" }
+    null
+  }
+
+  failingCheck: String! {
+    let me = self
+    {
+      me.bad
+      "no error"
+    } rescue {
+      err: Error! => err.message
+    }
+  }
+
+  packages: Packages! { Packages(names: ["kept", "dropped"]) }
+
+  stamped(name: String! = "stamp"): Changeset! @generate {
+    directory.withNewFile(name, UUID.v7).changes(directory)
+  }
+
+  generatorCalls: Void {
+    let me = self
+    let changes = me.stamped
+    let first = changes.layer.file("stamp").contents
+    if (changes.layer.file("stamp").contents != first) { raise "a generator's result read twice ran twice" }
+    if (me.stamped.layer.file("stamp").contents != first) { raise "a generator call on a handle ran in place" }
+    if (me.stamped(name: "other").layer.file("other").contents != me.stamped(name: "other").layer.file("other").contents) {
+      raise "a generator call with an argument ran in place"
+    }
+    null
+  }
+
+  scoped(ws: Workspace): String! { UUID.v7 }
+
+  # The engine gives ws to a caller outside the module that leaves it out.
+  workspaceCalls(ws: Workspace): Void {
+    let me = self
+    if (me.scoped == me.scoped) { raise "a call that left out a Workspace went through the engine" }
+    if (me.scoped(ws: null) != me.scoped(ws: null)) { raise "a call given a null Workspace ran in place" }
+    if (me.scoped(ws: ws) != me.scoped(ws: ws)) { raise "a call given a Workspace ran in place" }
+    null
+  }
+}
+
+type Thing implements Named {
+  pub label: String!
+  mint: String! { UUID.v7 }
+}
+
+type Boxed {
+  let thing: Named!
+
+  label: String! { thing.label }
+}
+
+# A name that shadows a core type's.
+type Secret {
+  mint: String! { UUID.v7 }
+}
+
+# A handle stored in a field is still a handle; an object built into one is
+# part of its data.
+type Keeper {
+  pub held: Thing!
+  let kept: Thing!
+  pub list: [Thing!]!
+  pub box: Box!
+  pub built: Thing!
+
+  stored: Void {
+    if (held.mint != held.mint) { raise "a call on a handle kept in a public field ran in place" }
+    if (kept.mint != kept.mint) { raise "a call on a handle kept in a private field ran in place" }
+    if (list[1]!.mint != list[1]!.mint) { raise "a call on a handle kept in a list ran in place" }
+    if (box.inner.mint != box.inner.mint) { raise "a call on a handle kept in a built object ran in place" }
+    if (built.mint == built.mint) { raise "a call on an object built into a handle went through the engine" }
+    null
+  }
+}
+
+type Box {
+  pub inner: Thing!
+}
+
+type Wrapper {
+  pub files: Directory!
+  let kept: Directory!
+
+  inner: String! { kept.file("c").contents }
+}
+
+type Packages @collection {
+  pub names: [String!]! @keys
+  lookup(name: String!): Package! @get { Package(name: name) }
+}
+
+type Package {
+  pub name: String!
+
+  verify(selection: Packages!): Void @check {
+    let found = selection.lookup(name: name)
+    if (found.name != name) { raise "wrong package: " + found.name }
+    let refused = {
+      selection.lookup(name: "dropped").name
+    } rescue {
+      err: Error! => err.message
+    }
+    if (refused.contains("does not contain key") == false) { raise "left out key answered: " + refused }
+    null
+  }
+}
+`
+
+// A module's code calls the public functions of the objects the engine can
+// name through the engine, and everything else in place.
+func (DangSuite) TestModuleObjectCalls(ctx context.Context, t *testctx.T) {
+	c := connect(ctx, t)
+	base := artifactViewWorkspace(t, c, handleCallsSource)
+
+	out, err := base.With(daggerQuery(`{ selfCalls handleCalls blockCalls returned plainValues answers encodes failingCheck }`)).Stdout(ctx)
+	require.NoError(t, err, out)
+	require.Contains(t, out, "bad check")
+
+	out, err = base.With(daggerQuery(`{ keeper { stored } }`)).Stdout(ctx)
+	require.NoError(t, err, out)
+
+	// An object the module built, holding engine values not run yet.
+	out, err = base.With(daggerQuery(`{ wrap { files { entries } inner } }`)).Stdout(ctx)
+	require.NoError(t, err, out)
+	require.JSONEq(t, `{"wrap":{"files":{"entries":["a"]},"inner":"d"}}`, out)
+
+	out, err = base.With(daggerExec("--progress=report", "check", "--generated=false", "packages/verify", "--view-package=kept")).CombinedOutput(ctx)
+	require.NoError(t, err, out)
+	require.Contains(t, out, "1 passed")
+
+	out, err = base.With(daggerQuery(`{ generatorCalls workspaceCalls }`)).Stdout(ctx)
+	require.NoError(t, err, out)
+
+	// Before core.GeneratorProjectionVersion a generator's own field returns
+	// its Changeset.
+	out, err = base.
+		WithNewFile("view/dagger-module.toml", "name = \"view\"\nengineVersion = \"v1.0.0-beta.31\"\n[runtime]\nsource = \"dang\"\n").
+		With(daggerQuery(`{ generatorCalls }`)).Stdout(ctx)
+	require.NoError(t, err, out)
+}
+
+// A check of a module from before the v1 API runs its own field, which returns
+// the container as written: calling it runs nothing the caller didn't ask for.
+func (DangSuite) TestModuleObjectCallsOlderCheck(ctx context.Context, t *testctx.T) {
+	c := connect(ctx, t)
+	base := artifactViewWorkspace(t, c, `type View {
+  broken: Container! @check { container.from("`+alpineImage+`").withExec(["false"]) }
+
+  discard: String! {
+    let me = self
+    let unused = me.broken
+    "not run"
+  }
+}
+`).WithNewFile("view/dagger-module.toml", "name = \"view\"\nengineVersion = \"v0.19.0\"\n[runtime]\nsource = \"dang\"\n")
+
+	out, err := base.With(daggerQuery(`{ discard }`)).Stdout(ctx)
+	require.NoError(t, err, out)
+	require.JSONEq(t, `{"discard":"not run"}`, out)
+}

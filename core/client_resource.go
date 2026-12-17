@@ -11,10 +11,30 @@ import (
 	"github.com/opencontainers/go-digest"
 )
 
+type nonModuleClientResourceKey struct{}
+
+// ContextWithNonModuleClientResource returns ctx marked so that
+// GetClientResourceAccessor scopes its accessor as it does for a client that
+// is not a module, whatever module the context's client scope belongs to.
+//
+// It is for code that makes a resource on behalf of a client it has chosen
+// itself, whose metadata its context names while the scope is another's: the
+// engine's implicit Git credentials, which it takes from the nearest client
+// that is not a module while a module's call asks for them. The resource then
+// has the namespace of the client that gave it, not that of the module that
+// asked, so the handle does not change with the module's commit.
+func ContextWithNonModuleClientResource(ctx context.Context) context.Context {
+	return context.WithValue(ctx, nonModuleClientResourceKey{}, struct{}{})
+}
+
 func GetClientResourceAccessor(ctx context.Context, parent *Query, externalName string) (string, error) {
-	m, err := parent.CurrentModule(ctx)
-	if err != nil && !errors.Is(err, ErrNoCurrentModule) {
-		return "", err
+	var m dagql.ObjectResult[*Module]
+	if ctx.Value(nonModuleClientResourceKey{}) == nil {
+		var err error
+		m, err = parent.CurrentModule(ctx)
+		if err != nil && !errors.Is(err, ErrNoCurrentModule) {
+			return "", err
+		}
 	}
 
 	var scopeDigest digest.Digest

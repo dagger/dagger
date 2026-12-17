@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
+	"golang.org/x/sync/errgroup"
 
 	"github.com/dagger/dagger/dagql"
 	bkcache "github.com/dagger/dagger/engine/snapshots"
@@ -283,6 +284,126 @@ func TestValueTransferPartsChainsBuildTogether(t *testing.T) {
 		return nil
 	}))
 	require.EqualValues(t, 2, peak.Load(), "both outputs' layers built at once")
+}
+
+// Containers that mount one File, each exported by an export of its own, as
+// the runtime containers of an SDK mount the one binary they run, share the
+// File's snapshot. The File's chain is built by one of the exports and is the
+// chain of every export. When nothing holds its copy any longer and garbage
+// collection removes it, the next export copies the File again and succeeds.
+func TestValueExportOfAFileMountedByManyContainersBuildsItOnce(t *testing.T) {
+	t.Parallel()
+	producer, consumer := testutil.NewStore(t), testutil.NewStore(t)
+	rootfs, _ := producer.Build(t, nil, "rootfs.txt", "fs bytes")
+	tool, _ := producer.Build(t, nil, "bin/tool", "tool bytes")
+	// A diff takes a moment, so that the exports overlap it.
+	producer.BeforeDiff = func(ctx context.Context) error {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(50 * time.Millisecond):
+			return nil
+		}
+	}
+	ctx, cache, srv := transferCache(t, producer, filepath.Join(t.TempDir(), "a.db"), "a")
+	platform := Platform{OS: "linux", Architecture: "amd64"}
+	const target = "/usr/local/bin/tool"
+	const containers = 6
+	selections := make([]dagql.ValueSelection, containers)
+	for i := range selections {
+		root := &Directory{Dir: new(LazyAccessor[string, *Directory]), Snapshot: new(LazyAccessor[bkcache.ImmutableRef, *Directory]), Platform: platform}
+		root.SetPath("/")
+		root.SetSnapshot(rootfs)
+		file := &File{File: new(LazyAccessor[string, *File]), Snapshot: new(LazyAccessor[bkcache.ImmutableRef, *File]), Platform: platform}
+		file.SetPath("/bin/tool")
+		file.SetSnapshot(tool)
+		mount := new(LazyAccessor[*File, *Container])
+		mount.setValue(file)
+		ctr := NewContainer(platform)
+		ctr.FS.setValue(root)
+		ctr.Mounts = ContainerMounts{{Target: target, FileSource: mount, Readonly: true}}
+		result := attachTransferObject(t, ctx, cache, srv, "a", fmt.Sprintf("runtime%d", i), ctr)
+		selections[i] = dagql.ValueSelection{Roots: []dagql.AnyResult{result}, Outputs: []dagql.SelectedValueOutput{{Result: result, Address: dagql.PersistedPartAddress{Part: dagql.PartKey("mount:" + target)}}}}
+	}
+
+	type exported struct {
+		layers        []string
+		built, reused int
+	}
+	// export runs one export of each container's mount at once, imports what
+	// each exports, and returns what each reported.
+	export := func(t *testing.T) []exported {
+		results := make([]exported, containers)
+		var group errgroup.Group
+		for i := range selections {
+			group.Go(func() error {
+				return cache.WithExportedValues(ctx, selections[i], config.RefConfig{Compression: compression.New(compression.Uncompressed)}, func(ctx context.Context, values *dagql.ExportedValues) error {
+					if len(values.Chains.Entries) != 1 {
+						return fmt.Errorf("export %d has %d chains", i, len(values.Chains.Entries))
+					}
+					entry := values.Chains.Entries[0]
+					for _, layer := range entry.Layers {
+						results[i].layers = append(results[i].layers, layer.Descriptor.Digest.String())
+					}
+					results[i].built, results[i].reused = values.Chains.Stats.FilesBuilt, values.Chains.Stats.FilesReused
+					ref, err := consumer.Manager.ImportChain(ctx, &bkcache.ExportChain{Layers: entry.Layers, Provider: entry.Provider})
+					if err != nil {
+						return err
+					}
+					defer ref.Release(context.WithoutCancel(ctx))
+					data, err := os.ReadFile(filepath.Join(testutil.Root(t, ref), "bin/tool"))
+					if err != nil {
+						return err
+					}
+					if string(data) != "tool bytes" {
+						return fmt.Errorf("export %d has the file %q", i, data)
+					}
+					if _, err := os.Stat(filepath.Join(testutil.Root(t, ref), "rootfs.txt")); err == nil {
+						return fmt.Errorf("export %d has the container's filesystem", i)
+					}
+					return nil
+				})
+			})
+		}
+		require.NoError(t, group.Wait())
+		return results
+	}
+
+	first := export(t)
+	var built, reused int
+	for _, got := range first {
+		built += got.built
+		reused += got.reused
+		require.Len(t, got.layers, 1, "a file's chain holds the file alone")
+		require.Equal(t, first[0].layers, got.layers, "every export has the one chain")
+	}
+	require.Equal(t, 1, built, "one export copied the file")
+	require.Equal(t, containers-1, reused, "the others exported that copy")
+	require.EqualValues(t, 1, producer.Diffs.Load(), "the file's layer was diffed once")
+
+	// Nothing holds the copy once the exports are done.
+	producer.GC(t)
+	again := export(t)
+	built, reused = 0, 0
+	for _, got := range again {
+		built += got.built
+		reused += got.reused
+		require.Len(t, got.layers, 1)
+	}
+	require.Equal(t, 1, built, "the copy was gone, and one export copied the file again")
+	require.Equal(t, containers-1, reused)
+	require.EqualValues(t, 2, producer.Diffs.Load())
+
+	// And the copy made after that is reused.
+	last := export(t)
+	built, reused = 0, 0
+	for _, got := range last {
+		built += got.built
+		reused += got.reused
+	}
+	require.Equal(t, 0, built)
+	require.Equal(t, containers, reused)
+	require.EqualValues(t, 2, producer.Diffs.Load())
 }
 
 // Spike 2 of the engine-service protocol design (6.2), kept as a test of

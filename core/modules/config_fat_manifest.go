@@ -61,10 +61,9 @@ func selectModuleManifestFormat(tree *toml.Tree) moduleManifestFormat {
 //
 // "dependencies" is absent: a version 2 manifest reads it as the
 // entrypoint's dependencies, when it has no runtime. "include" is absent too:
-// a version 2 manifest reads it with the same meaning, so a fat manifest's
-// include applies on either engine, together with its pre-v2 "exclude" (see
-// fatManifestExclusions). A version 2 manifest itself writes an exclusion as a
-// "!" pattern in include.
+// a version 2 manifest ignores it, and a fat manifest's include applies on
+// either engine with the pre-v2 meaning, together with its pre-v2 "exclude"
+// (see fatManifestExclusions).
 var legacyModuleManifestKeys = []string{
 	"$schema",
 	"clients",
@@ -97,8 +96,8 @@ func fatManifestExclusions(tree *toml.Tree) []string {
 
 // hasPreV2Fields reports whether a manifest carries pre-v2 fields beside its
 // entrypoint, which makes it a fat manifest. Its include then belongs to the
-// pre-v2 format as well, so it doesn't replace the entrypoint's sources
-// member, whose files that format's include never had to list.
+// pre-v2 format as well, so a version 2 read still takes it. A manifest
+// without pre-v2 fields has its include ignored.
 func hasPreV2Fields(tree *toml.Tree) bool {
 	for _, key := range legacyModuleManifestKeys {
 		if key != "$schema" && tree.Has(key) {

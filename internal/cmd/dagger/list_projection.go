@@ -1,15 +1,10 @@
 package daggercmd
 
 import (
-	"context"
 	"encoding/json"
-	"fmt"
 	"slices"
 	"strings"
 
-	"dagger.io/dagger/core"
-
-	"dagger.io/dagger"
 	"github.com/dagger/dagger/core/artifact"
 	"github.com/dagger/dagger/core/dagaddress"
 )
@@ -23,39 +18,14 @@ type artifactListPath struct {
 	Dimensions []string
 }
 
-func readArtifactListPaths(ctx context.Context, dag *dagger.Client, selection *core.Artifacts) ([]artifactListPath, error) {
-	items, supported, err := readArtifactSchemaListing(ctx, dag, selection, false)
-	if err != nil {
-		return nil, err
-	}
-	if supported {
-		paths := make([]artifactListPath, len(items))
-		for i, item := range items {
-			path := artifactListPath{URI: item.URI, ModuleName: item.ModuleName, Name: item.Name, LoadError: item.LoadError}
-			for _, key := range item.DimensionKeys {
-				path.Dimensions = append(path.Dimensions, key.Dimension)
-			}
-			for _, key := range item.Coordinates {
-				path.Dimensions = append(path.Dimensions, key.Dimension)
-			}
-			path.Dimensions = append(path.Dimensions, item.Presence...)
-			slices.Sort(path.Dimensions)
-			path.Dimensions = slices.Compact(path.Dimensions)
-			paths[i] = path
+func artifactPathModules(paths []artifactListPath) []string {
+	var modules []string
+	for _, path := range paths {
+		if path.ModuleName != "" && !slices.Contains(modules, path.ModuleName) {
+			modules = append(modules, path.ModuleName)
 		}
-		return paths, nil
 	}
-	id, err := selection.ID(ctx)
-	if err != nil {
-		return nil, err
-	}
-	var response struct {
-		Node struct{ PathDefinitions []artifactListPath }
-	}
-	err = dag.Do(ctx, &dagger.Request{Query: `query($id: ID!) { node(id: $id) { ... on Artifacts {
-  pathDefinitions(typeAssertion: true) { uri dimensions loadError moduleName }
-} } }`, Variables: map[string]any{"id": id}}, &dagger.Response{Data: &response})
-	return response.Node.PathDefinitions, err
+	return modules
 }
 
 // Collection keys can select the item and its descendants. Omit the item's
@@ -214,6 +184,10 @@ func prepareCanonicalArtifactCLIPaths(items []listedArtifact, paths []artifactLi
 				typ = strings.TrimPrefix(coordinate.Dimension, "type:")
 			}
 		}
+		if typ == "" {
+			item.CLIPath = item.URI
+			continue
+		}
 		fullPath := item.fullPath()
 		selector := canonicalArtifactCLISelector{module: module, name: name, typ: typ, fullPath: fullPath, dimensions: dimensions}
 		encoded, _ := json.Marshal([]any{module, name, typ, fullPath, dimensions})
@@ -224,9 +198,6 @@ func prepareCanonicalArtifactCLIPaths(items []listedArtifact, paths []artifactLi
 			cache[key] = needPath
 		}
 		if needPath {
-			if typ == "" {
-				return fmt.Errorf("artifact %q has no type for an exact CLI selector", item.URI)
-			}
 			item.CLIPath = (&dagaddress.Address{Types: []string{cliName(typ)}, Path: fullPath, Query: []dagaddress.Pair{{Dimension: "type:" + typ, Key: "/" + fullPath, HasKey: true}}}).String()
 		}
 	}
@@ -260,48 +231,23 @@ func (selector canonicalArtifactCLISelector) needsPath(paths []artifactListPath,
 			continue
 		}
 		candidate := addresses[j].ArtifactPath(addresses[j].Types...)
-		if path.Name == "" || path.ModuleName != selector.module || candidateType != selector.typ || candidate != selector.fullPath {
+		if path.Name == "" && selector.name != "." {
+			fields := strings.Split(selector.name, ".")
+			parts := strings.Split(candidate, "/")
+			if len(parts) < len(fields) {
+				continue
+			}
+			tail := parts[len(parts)-len(fields):]
+			if !slices.EqualFunc(tail, fields, func(part, field string) bool {
+				return part == cliName(field) || part == legacyCLIName(field)
+			}) {
+				continue
+			}
+		}
+		if path.ModuleName != selector.module || candidateType != selector.typ || candidate != selector.fullPath {
 			return true
 		}
 		matched = true
 	}
 	return !matched
-}
-
-func artifactRowsFormProduct(items []listedArtifact) bool {
-	if len(items) == 0 {
-		return false
-	}
-	dimensions := map[string]map[string]bool{}
-	for _, key := range items[0].DimensionKeys {
-		dimensions[key.Dimension] = map[string]bool{}
-	}
-	rows := map[string]bool{}
-	for _, item := range items {
-		keys := map[string]string{}
-		for _, key := range item.DimensionKeys {
-			values, ok := dimensions[key.Dimension]
-			if !ok {
-				return false
-			}
-			if _, repeated := keys[key.Dimension]; repeated {
-				return false
-			}
-			values[key.Key] = true
-			keys[key.Dimension] = key.Key
-		}
-		if len(keys) != len(dimensions) {
-			return false
-		}
-		encoded, _ := json.Marshal(keys)
-		rows[string(encoded)] = true
-	}
-	product := 1
-	for _, values := range dimensions {
-		if len(values) == 0 || product > len(rows)/len(values) {
-			return false
-		}
-		product *= len(values)
-	}
-	return product == len(rows)
 }

@@ -1334,7 +1334,8 @@ func (s *Server) typeConditionMatchesObject(condition string, objectType ObjectT
 
 func interfaceFieldsPresent(iface *Interface, objectType ObjectType, view call.View) bool {
 	for _, ifaceField := range iface.FieldSpecs(view) {
-		if _, ok := objectType.FieldSpec(ifaceField.Name, view); !ok {
+		field, ok := objectType.FieldSpec(ifaceField.Name, view)
+		if !ok || !idTargetsCompatible(ifaceField.Args, field.Args, view, nil) {
 			return false
 		}
 	}
@@ -2437,7 +2438,9 @@ func NewResultForCall[T Typed](
 		return res, fmt.Errorf("cannot create Result for %T, it is already a Result", self)
 	}
 
-	return newDetachedResult(call, self), nil
+	// The call is the request's, as NewResultForCurrentCall passes it, so this
+	// is where its strings stop being slices of the request's text.
+	return newResultWithFrame(call.cloneDetached(), self), nil
 }
 
 func NewObjectResultForCurrentCall[T Typed](
@@ -2574,11 +2577,17 @@ func (s *Server) resolvePath(ctx context.Context, self AnyObjectResult, sel Sele
 			return s.resolveLeafList(ctx, val, enum)
 		}
 
-		// Has subselections - resolve in parallel
+		// Has subselections - resolve in parallel, in the list's start order
+		// (see ScheduledEnumerable). The pool starts tasks in the order they
+		// are given.
 		length := enum.Len()
+		order, err := startOrder(enum, length)
+		if err != nil {
+			return nil, err
+		}
 		results := make([]any, length) // TODO subtle: favor [] over null result
 		p := pool.New().WithErrors().WithMaxGoroutines(maxConcurrentResolvers)
-		for nth := 1; nth <= length; nth++ {
+		for _, nth := range order {
 			p.Go(func() error {
 				elemVal, err := s.loadNthValue(ctx, val, nth, false)
 				if err != nil {
@@ -3030,6 +3039,51 @@ func setInputObjectFields(obj any, vals map[string]any) ([]inputObjectField, err
 		}
 	}
 	return fields, nil
+}
+
+// assignInputObjectFields fills the struct obj points at from the inputs a decode
+// kept for it, by the rules setInputObjectFields gave each field: the name it has
+// in the schema, an embedded struct's fields as its own, and the field a call left
+// out left as it is. It is how the value of a decoded object is made again from
+// inputs that have been copied.
+func assignInputObjectFields(obj any, fields []inputObjectField) error {
+	objT := reflect.TypeOf(obj).Elem()
+	if objT.Kind() != reflect.Struct {
+		return fmt.Errorf("object must be a struct, got %T", obj)
+	}
+	byName := make(map[string]Input, len(fields))
+	for _, field := range fields {
+		byName[field.name] = field.value
+	}
+	return assignStructFields(objT, reflect.ValueOf(obj).Elem(), byName)
+}
+
+func assignStructFields(objT reflect.Type, objV reflect.Value, byName map[string]Input) error {
+	for i := range objT.NumField() {
+		fieldT := objT.Field(i)
+		fieldV := objV.Field(i)
+		name := fieldT.Tag.Get("name")
+		if name == "" {
+			name = strcase.ToLowerCamel(fieldT.Name)
+		}
+		if name == "-" {
+			continue
+		}
+		if fieldT.Anonymous {
+			embedded := reflect.New(fieldT.Type)
+			if err := assignStructFields(fieldT.Type, embedded.Elem(), byName); err != nil {
+				return err
+			}
+			fieldV.Set(embedded.Elem())
+			continue
+		}
+		if input, ok := byName[name]; ok {
+			if err := assign(fieldV, input); err != nil {
+				return fmt.Errorf("assign input object %q as %+v (%T): %w", fieldT.Name, input, input, err)
+			}
+		}
+	}
+	return nil
 }
 
 func (input InputObject[T]) ToLiteral() call.Literal {

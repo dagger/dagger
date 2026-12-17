@@ -9,8 +9,18 @@ import (
 	"github.com/muesli/termenv"
 	"github.com/vito/tuist"
 
+	"github.com/dagger/dagger/core/dagaddress"
 	"github.com/dagger/dagger/dagql/dagui"
 )
+
+func surfacedArtifactLabel(identity string, span *dagui.Span) string {
+	if strings.Contains(identity, "#") && span.Name != "" {
+		if addr, err := dagaddress.Parse(identity); err == nil && addr.Matrix != "" {
+			return span.Name
+		}
+	}
+	return identity
+}
 
 const (
 	// inlineChecksChromeReserve is the height the inline CHECKS rollup leaves for
@@ -125,11 +135,11 @@ func (fe *frontendPretty) renderCheckNode(ctx tuist.Context, out TermOutput, r *
 // ◐ / green ✔), name, and faint duration, at the given indent.
 func (fe *frontendPretty) checkStatusLine(out TermOutput, r *renderer, node *dagui.CheckNode, indent string) string {
 	icon, color, status := surfacedSpanStatus(node.Span)
-	dur := dagui.FormatDuration(node.Span.Activity.Duration(r.now))
+	dur := dagui.FormatDuration(node.Span.ActiveDuration(r.now))
 	return fmt.Sprintf("%s%s %s %s %s",
 		indent,
 		out.String(icon).Foreground(color).String(),
-		node.Name,
+		surfacedArtifactLabel(node.Name, node.Span),
 		out.String(dur).Faint().String(),
 		out.String(status).Foreground(color).String(),
 	)

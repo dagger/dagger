@@ -99,6 +99,11 @@ const (
 	// instead of the plumbing's. (bool)
 	UIFunctionPlumbingAttr = "dagger.io/ui.function_plumbing"
 
+	// QueryRequestSpanAttr marks the span the engine opens for a client's query
+	// request. What the query runs sits under it, a check's span included, so
+	// the engine doesn't drop it. (bool)
+	QueryRequestSpanAttr = "dagger.io/query.request"
+
 	// Dagger Cloud's /v1/traces stream stamps these on every span it emits
 	// when asked for view=dagui (api/otlp/stream.go in dagger.io). They are
 	// egress-only: nothing publishes them, and a live session never sees
@@ -257,6 +262,17 @@ const (
 	// spot in a conversation. The count is an estimate (chars/4), not a
 	// provider-reported figure. (int64)
 	LLMToolResultTokensAttr = "dagger.io/llm.tool.result_tokens" //nolint:gosec // attribute name, not a credential
+
+	// LLMRequestIDAttr is set on the LLM token gauges (llm.input_tokens and
+	// friends) with an ID unique to one provider request attempt. A provider
+	// records cumulative usage while a request streams, and every request of
+	// an agent shares the span the gauges also carry, so without it two
+	// requests would form one gauge series: the SDK would keep only the
+	// later one's value per export, and a consumer summing a series'
+	// increases would miss the rest. IDs sort by the request's start, so a
+	// consumer showing one value per span can pick the latest request's
+	// among points exported together. (string)
+	LLMRequestIDAttr = "dagger.io/llm.request.id"
 
 	// LLM message origin (dagger.io/llm.origin.*).
 	//
@@ -1024,6 +1040,10 @@ const (
 	// CacheOfferRequestsAttr is the decimal-string count of HTTP requests
 	// made for the part's content, reopened and renewed ones included.
 	CacheOfferRequestsAttr = "dagger.io/cache.offer.requests"
+	// CacheOfferResumesAttr is the decimal-string count of those requests
+	// that resumed a response of a pack that ended before its end, from the
+	// byte where it broke.
+	CacheOfferResumesAttr = "dagger.io/cache.offer.resumes"
 	// CacheOfferTTFBAttr is the decimal-string count of nanoseconds, summed
 	// over those requests, from sending each to its response headers.
 	CacheOfferTTFBAttr = "dagger.io/cache.offer.ttfb_ns"
@@ -1151,6 +1171,15 @@ const (
 	// since it got its snapshot; with cacheVolumes.dir, this engine already
 	// mounted the volume.
 	CacheVolumeStateReused = "reused"
+	// CacheVolumeStateFilled: with cacheVolumes.dir, the engine filled the
+	// directory from a copy of the volume that the remote cache service sent,
+	// before its first mount of it. CacheVolumeFromAttr says which run saved
+	// the copy.
+	CacheVolumeStateFilled = "filled"
+	// CacheVolumeFromAttr says which run saved the copy that the volume was
+	// filled from, as the remote cache service names it, on a mount that
+	// reports CacheVolumeStateFilled. (string)
+	CacheVolumeFromAttr = "dagger.io/cache_volume.from"
 )
 
 // Engine cache events (dagger.io/engine.cache).
@@ -1281,6 +1310,13 @@ type EngineStopEvent struct {
 	// an operation of the value, or by running its call again (call_run)
 	// (dagql.Cache.PartsWithoutSource).
 	PartsWithoutSource map[string]uint64 `json:"partsWithoutSource,omitempty"`
+	// PackReads counts, over the engine's life, what its reads of packs did
+	// when a response ended before its end: resumed, each request for the rest
+	// of the range from the byte where the response broke, and resume_gave_up,
+	// each early end a read did not resume because it was out of resumes or the
+	// request for the rest failed, which fails the read
+	// (dagql.PartContentSource.PackReads).
+	PackReads map[string]uint64 `json:"packReads,omitempty"`
 	// UncountedMisses counts the lookup misses the engine dropped before a
 	// restored part could count them as late (EngineRestorePart.Late): a
 	// run with any undercounts its late lookups.
@@ -1292,6 +1328,42 @@ type EngineStopEvent struct {
 	// LookupLockWaits are the calls' lookups' waits for the cache's graph
 	// lock (dagql.Cache.LookupLockWaits).
 	LookupLockWaits EngineLookupLockWaits `json:"lookupLockWaits,omitzero"`
+	// StopCuts counts the remote cache exports and cache volume copies that
+	// had not reached the service when the engine gave up on them, over its
+	// life.
+	StopCuts EngineStopCuts `json:"stopCuts,omitzero"`
+}
+
+// EngineStopCuts counts the remote cache exports and cache volume copies that
+// had not reached the service when the engine gave up on them, over its life.
+// The engine gives up when no session has run for 20 seconds and work is
+// still in progress, and again when its stop waits too long for the work in
+// progress.
+//
+// An export counts until the engine has sent the end of its upload to the
+// service. A copy counts until the service's answer to it reaches the
+// engine. What the engine does after that, such as releasing what an export
+// held and writing a copy's state, is not counted. Work that ended on its own
+// before the engine gave up, with or without an error, is not counted, and
+// neither is an export the engine refused because it had already given up.
+//
+// Two windows remain in the count of copies. A copy whose acknowledgment had
+// just arrived can count, though the service has it. A copy whose upload had
+// already failed for another reason, and whose failure the engine was still
+// reporting to the service, can count too, though the engine's giving up did
+// not keep it from the service.
+type EngineStopCuts struct {
+	// Exports counts the exports whose upload had not ended when the engine
+	// gave up on them, including those still capturing the results to
+	// upload. Each export counts once, however many roots it held.
+	Exports int `json:"exports"`
+	// VolumeCopies counts the copies of cache volumes that had not reached
+	// the service when the engine gave up on them, whether waiting for their
+	// turn, packing, waiting for a connection or uploading, and the copies it
+	// did not begin because it had already given up or was stopping. Copies
+	// that ended for any other reason, and copies refused because the
+	// connection to the service had already ended, are not counted.
+	VolumeCopies int `json:"volumeCopies"`
 }
 
 // EngineLookupLockWaits are the calls' lookups' waits for the cache's graph

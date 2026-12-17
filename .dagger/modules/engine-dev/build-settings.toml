@@ -1,0 +1,59 @@
+# The settings of the engine's build.
+#
+# The engine's code reads the first group too. The generator engine-constants
+# writes each value of that group as a Go constant in
+# engine/distconsts/build_settings.gen.go. After a change in that group, run:
+#
+#   dagger generate engine-dev/engine-constants
+#
+# The check engine-dev/engine-constants/stale fails when that file does not
+# match this one.
+#
+# Each key is at the top level. Its value is a string or a list of strings,
+# and holds no digest. Each key has a field in settings.go, which also says
+# if the engine's code reads it.
+
+# Settings that the engine's code reads too.
+
+# Where the build puts these binaries in the engine image.
+daggerInitPath = "/usr/local/bin/dagger-init"
+# The session-attachables helper of nested clients, which the engine mounts
+# into their containers.
+daggerInitSessionPath = "/usr/local/bin/dagger-init-session"
+daggerCLIPath = "/usr/local/bin/dagger"
+# Where the engine keeps its state.
+engineDefaultStateDir = "/var/lib/dagger"
+# Holds the entries the engine image ships, which the engine merges into its
+# cache at start: their bundle and its blobs.
+engineContainerImageEntriesDir = "/usr/local/share/dagger/entries"
+# Where the engine listens, and where the CLI in the engine image finds it.
+defaultEngineSockAddr = "unix:///run/dagger/engine.sock"
+# The client payloads reach the engine as directories its image's entries
+# hold (engineContainerImageEntriesDir), each named by its content digest
+# (Directory.digest), which these variables of the engine image give.
+goSDKDigestEnvName = "DAGGER_GO_SDK_DIGEST"
+pythonSDKDigestEnvName = "DAGGER_PYTHON_SDK_DIGEST"
+typescriptSDKDigestEnvName = "DAGGER_TYPESCRIPT_SDK_DIGEST"
+# The Go version of the build, and of the engine's builds of Go modules.
+golangVersion = "1.27"
+# The Alpine version of the engine image and of this module's containers, and
+# of the container that the engine and the CLI start a terminal in.
+alpineVersion = "3.22.1"
+
+# Settings that only the build reads.
+
+# Where the build puts these binaries in the engine image.
+engineServerPath = "/usr/local/bin/dagger-engine"
+tiniPath = "/usr/local/bin/tini"
+gitRemoteEntirePath = "/usr/local/bin/git-remote-entire"
+# Variables of the engine image that give the same digests as the
+# DAGGER_*_SDK_DIGEST ones. No engine reads them yet: an engine can read them
+# only from an image that has them, so the image must have them first. When
+# the engine's code reads them, move them to the first group.
+goClientPayloadDigestEnvName = "DAGGER_GO_CLIENT_PAYLOAD_DIGEST"
+pythonClientPayloadDigestEnvName = "DAGGER_PYTHON_CLIENT_PAYLOAD_DIGEST"
+typescriptClientPayloadDigestEnvName = "DAGGER_TYPESCRIPT_CLIENT_PAYLOAD_DIGEST"
+# The Alpine packages that the build adds to the Go toolchain image, for
+# downloads of private modules: git and SSH. The Go client payload ships what
+# they add.
+goClientPayloadBasePackages = ["git", "openssh", "openssl"]

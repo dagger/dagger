@@ -74,7 +74,7 @@ func (CallSuite) TestArgTypes(ctx context.Context, t *testctx.T) {
 			modGen := moduleFixture(t, c, "go/call-service-binding")
 
 			httpServer, _ := httpService(ctx, t, c, "im up")
-			endpoint, err := httpServer.Endpoint(ctx)
+			endpoint, err := serviceEndpointURL(ctx, httpServer, 0, "")
 			require.NoError(t, err)
 
 			out, err := modGen.
@@ -90,7 +90,7 @@ func (CallSuite) TestArgTypes(ctx context.Context, t *testctx.T) {
 			modGen := moduleFixture(t, c, "go/call-service-direct")
 
 			httpServer, _ := httpService(ctx, t, c, "im up")
-			endpoint, err := httpServer.Endpoint(ctx)
+			endpoint, err := serviceEndpointURL(ctx, httpServer, 0, "")
 			require.NoError(t, err)
 
 			out, err := modGen.
@@ -624,7 +624,6 @@ ENV PLATFORM=${OS}/${ARCH}
 		require.NoError(t, err)
 		require.Equal(t, strings.Join([]string{
 			".dagger-generated.json",
-			".git/",
 			"dagger-module.toml",
 			"dagger.dispatch.gen.go",
 			"dagger.gen.go",
@@ -639,7 +638,6 @@ ENV PLATFORM=${OS}/${ARCH}
 		require.NoError(t, err)
 		require.Equal(t, strings.Join([]string{
 			".dagger-generated.json",
-			".git/",
 			"dagger-module.toml",
 			"dagger.dispatch.gen.go",
 			"dagger.gen.go",
@@ -652,6 +650,7 @@ ENV PLATFORM=${OS}/${ARCH}
 	})
 
 	testOnMultipleVCS(t, func(ctx context.Context, t *testctx.T, tc vcsTestCase) {
+		skipBitbucketWorkspaceDeactivated(t, tc.gitTestRepoRef)
 		t.Run("module args", func(ctx context.Context, t *testctx.T) {
 			c := connect(ctx, t)
 			privateSetup, cleanup := privateRepoSetup(c, t, tc)
@@ -1201,6 +1200,7 @@ func (CallSuite) TestByName(ctx context.Context, t *testctx.T) {
 	})
 
 	testOnMultipleVCS(t, func(ctx context.Context, t *testctx.T, tc vcsTestCase) {
+		skipBitbucketWorkspaceDeactivated(t, tc.gitTestRepoRef)
 		t.Run("git", func(ctx context.Context, t *testctx.T) {
 			c := connect(ctx, t)
 			privateSetup, cleanup := privateRepoSetup(c, t, tc)
@@ -1233,6 +1233,7 @@ func (CallSuite) TestByName(ctx context.Context, t *testctx.T) {
 
 func (CallSuite) TestGitMod(ctx context.Context, t *testctx.T) {
 	testOnMultipleVCS(t, func(ctx context.Context, t *testctx.T, tc vcsTestCase) {
+		skipBitbucketWorkspaceDeactivated(t, tc.gitTestRepoRef)
 		t.Run("go", func(ctx context.Context, t *testctx.T) {
 			c := connect(ctx, t)
 			privateSetup, cleanup := privateRepoSetup(c, t, tc)

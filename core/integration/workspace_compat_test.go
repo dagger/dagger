@@ -845,14 +845,14 @@ func (WorkspaceCompatSuite) TestCompatMigrationToolchainSkipFields(ctx context.C
 
 	listOut, err := ctr.With(compatDaggerExec("generate", "-l", "-f=link")).CombinedOutput(ctx)
 	require.NoError(t, err)
-	require.Contains(t, listOut, "hello-with-generators/generate-files")
-	require.NotContains(t, listOut, "hello-with-generators/generate-other-files")
-	require.NotContains(t, listOut, "hello-with-generators/other-generators/gen-things")
+	require.Contains(t, listOut, "generateFiles")
+	require.NotContains(t, listOut, "generateOtherFiles")
+	require.NotContains(t, listOut, "otherGenerators.genThings")
 
 	runCtr := ctr.With(compatDaggerExec("generate", "hello-with-generators:generate-*", "-y", "--progress=plain"))
 	runOut, err := runCtr.CombinedOutput(ctx)
 	require.NoError(t, err)
-	require.Contains(t, runOut, "dag://?name=generateFiles")
+	require.Contains(t, runOut, "HelloWithGenerators.generateFiles")
 
 	// Generated changes still apply relative to where the command runs; only
 	// the workspace config location moved to the repo root.
@@ -913,7 +913,7 @@ func (WorkspaceCompatSuite) TestCompatMigrationPortMappings(ctx context.Context,
 	require.Contains(t, configOut, "backendPort = 80")
 
 	out, err := ctr.
-		With(daggerUpVerify("", "http://localhost:3000", "nginx",
+		With(daggerUpVerify("", "http://127.0.0.1:3000", "nginx",
 			"OK: port mapping works", 120)).
 		CombinedOutput(ctx)
 	require.NoError(t, err)
@@ -950,14 +950,12 @@ func (WorkspaceCompatSuite) TestCompatUpSkipsAndPortMappingsBeforeMigration(ctx 
   ]
 }`)
 
-	listOut, err := ctr.With(compatDaggerExec("start", "-l", "-f=link")).CombinedOutput(ctx)
+	listOut, err := ctr.With(compatDaggerExec("start", "-l", "-f=link")).Stdout(ctx)
 	require.NoError(t, err)
-	require.Contains(t, listOut, "hello-with-services/web")
-	require.NotContains(t, listOut, "hello-with-services/redis")
-	require.NotContains(t, listOut, "hello-with-services/infra/database")
+	require.Equal(t, "dag://#HelloWithServices.web", strings.TrimSpace(listOut))
 
 	out, err := ctr.
-		With(daggerUpVerify("", "http://localhost:3000", "nginx",
+		With(daggerUpVerify("", "http://127.0.0.1:3000", "nginx",
 			"OK: compat port mapping works", 120)).
 		CombinedOutput(ctx)
 	require.NoError(t, err)

@@ -23,7 +23,9 @@ import (
 	"sync/atomic"
 	"time"
 
+	"dagger.io/dagger/engineconn/streams"
 	"github.com/Khan/genqlient/graphql"
+	"github.com/dagger/dagger/engine/session/sockets"
 	controlapi "github.com/dagger/dagger/internal/buildkit/api/services/control"
 	bkclient "github.com/dagger/dagger/internal/buildkit/client"
 	bkauth "github.com/dagger/dagger/internal/buildkit/session/auth"
@@ -134,6 +136,9 @@ type Params struct {
 	AllowedLLMModules []string
 
 	PromptHandler prompt.PromptHandler
+	// PromptQueue has the engine queue the prompts this client owns, for it
+	// to answer over HTTP (/v1/prompts), instead of asking PromptHandler.
+	PromptQueue bool
 	// CLI helper for client-local SSH key unlocking; not a general command hook.
 	SSHAskpassExecutable string
 
@@ -212,6 +217,7 @@ type Params struct {
 }
 
 type Client struct {
+	nativeServers sockets.Router
 	Params
 
 	eg *errgroup.Group
@@ -352,6 +358,7 @@ func Connect(ctx context.Context, params Params) (_ *Client, rerr error) {
 
 	defer func() {
 		if rerr != nil {
+			c.closeRequests(errors.New("Connect failed"))
 			c.internalCancel(errors.New("Connect failed"))
 			if closer, ok := c.connector.(io.Closer); ok {
 				rerr = errors.Join(rerr, closer.Close())
@@ -388,36 +395,9 @@ func Connect(ctx context.Context, params Params) (_ *Client, rerr error) {
 	defer telemetry.EndWithCause(span, &rerr)
 	slog := slog.SpanLogger(connectCtx, InstrumentationLibrary)
 
-	nestedSessionPortVal, isNestedSession := os.LookupEnv(nestedSessionPortEnv)
-	if isNestedSession {
-		if c.hostPolicy != nil {
-			// A nested client uses the host services of the session that it
-			// joins, so it cannot apply its own policy to them.
-			return nil, fmt.Errorf("a host policy cannot apply to a nested session (%s is set)", nestedSessionPortEnv)
-		}
-		nestedSessionPort, err := strconv.Atoi(nestedSessionPortVal)
-		if err != nil {
-			return nil, fmt.Errorf("parse DAGGER_SESSION_PORT: %w", err)
-		}
-		c.nestedSessionPort = nestedSessionPort
-		c.nestedSessionToken = os.Getenv("DAGGER_SESSION_TOKEN")
-		numCPUVal := os.Getenv("DAGGER_ENGINE_NUM_CPU")
-		if numCPUVal != "" {
-			numCPU, err := strconv.Atoi(numCPUVal)
-			if err != nil {
-				return nil, fmt.Errorf("parse DAGGER_ENGINE_NUM_CPU: %w", err)
-			}
-			c.numCPU = numCPU
-		}
-		c.httpClient = c.newHTTPClient()
-		if err := c.init(connectCtx); err != nil {
-			return nil, fmt.Errorf("initialize nested client: %w", err)
-		}
-		if err := c.subscribeTelemetry(connectCtx); err != nil {
-			return nil, fmt.Errorf("subscribe to telemetry: %w", err)
-		}
-		if err := c.daggerConnect(connectCtx); err != nil {
-			return nil, fmt.Errorf("failed to connect to dagger: %w", err)
+	if nestedSessionPortVal, isNestedSession := os.LookupEnv(nestedSessionPortEnv); isNestedSession {
+		if err := c.connectNested(connectCtx, nestedSessionPortVal); err != nil {
+			return nil, err
 		}
 		return c, nil
 	}
@@ -463,6 +443,62 @@ func Connect(ctx context.Context, params Params) (_ *Client, rerr error) {
 	}
 
 	return c, nil
+}
+
+// connectNested is Connect for a nested client (see NestedSession): it joins
+// the session of the exec or CLI that started this process, whose session
+// port nestedSessionPortVal names, instead of starting an engine and a
+// session of its own.
+func (c *Client) connectNested(ctx context.Context, nestedSessionPortVal string) (rerr error) {
+	if c.hostPolicy != nil {
+		// A nested client uses the host services of the session that it
+		// joins, so it cannot apply its own policy to them.
+		return fmt.Errorf("a host policy cannot apply to a nested session (%s is set)", nestedSessionPortEnv)
+	}
+	nestedSessionPort, err := strconv.Atoi(nestedSessionPortVal)
+	if err != nil {
+		return fmt.Errorf("parse DAGGER_SESSION_PORT: %w", err)
+	}
+	c.nestedSessionPort = nestedSessionPort
+	c.nestedSessionToken = os.Getenv("DAGGER_SESSION_TOKEN")
+	numCPUVal := os.Getenv("DAGGER_ENGINE_NUM_CPU")
+	if numCPUVal != "" {
+		numCPU, err := strconv.Atoi(numCPUVal)
+		if err != nil {
+			return fmt.Errorf("parse DAGGER_ENGINE_NUM_CPU: %w", err)
+		}
+		c.numCPU = numCPU
+	}
+	// The exec's bootstrap attachables serve SDKs, but cannot handle a CLI's
+	// interactive prompts. Give an interactive CLI its own channel before
+	// init seals its logical client to the bootstrap channel. Do not do this
+	// for session proxies (`dagger run`, `dagger session`, ...), which
+	// share their own client's attachables, nor for an engine that would
+	// not bind the channel to this client: only the exec's own session
+	// port, as the engine advertises it, does.
+	if port := os.Getenv(nestedSessionPortEnv); c.PromptHandler != nil &&
+		os.Getenv(engine.NestedClientIDEnv) != "" &&
+		port != "" && os.Getenv(engine.NestedClientAttachablesEnv) == port {
+		if err := c.startSession(ctx); err != nil {
+			return fmt.Errorf("start nested session: %w", err)
+		}
+		defer func() {
+			if rerr != nil {
+				c.sessionSrv.Stop()
+			}
+		}()
+	}
+	c.httpClient = c.newHTTPClient()
+	if err := c.init(ctx); err != nil {
+		return fmt.Errorf("initialize nested client: %w", err)
+	}
+	if err := c.subscribeTelemetry(ctx); err != nil {
+		return fmt.Errorf("subscribe to telemetry: %w", err)
+	}
+	if err := c.daggerConnect(ctx); err != nil {
+		return fmt.Errorf("failed to connect to dagger: %w", err)
+	}
+	return nil
 }
 
 func normalizeWorkspaceModuleLoading(loadWorkspaceModules, skipWorkspaceModules bool) (bool, error) {
@@ -587,17 +623,12 @@ func (c *Client) startEngine(ctx context.Context, params Params) (rerr error) {
 		return fmt.Errorf("parse runner host: %w", err)
 	}
 
-	driver, err := drivers.GetDriver(ctx, remote.Scheme)
+	driver, err := drivers.GetDriver(ctx, remote)
 	if err != nil {
 		return err
 	}
 
-	var cloudToken string
-	if v, ok := os.LookupEnv(drivers.EnvDaggerCloudToken); ok {
-		cloudToken = v
-	} else if _, ok := os.LookupEnv(envDaggerCloudCachetoken); ok {
-		cloudToken = v
-	}
+	cloudToken := os.Getenv(drivers.EnvDaggerCloudToken)
 
 	if c.CloudURLCallback != nil {
 		if url, msg, ok := enginetel.URLForTrace(ctx); ok {
@@ -763,6 +794,7 @@ func (c *Client) startSession(ctx context.Context) (rerr error) {
 		}
 	}()
 
+	attachables = append(attachables, &c.nativeServers)
 	c.sessionSrv, err = ConnectSessionAttachables(ctx,
 		sessionConn,
 		c.AppendHTTPRequestHeaders(http.Header{}),
@@ -853,6 +885,7 @@ func (c *Client) startE2ESession(ctx context.Context, callerSessionConn *grpc.Cl
 		pipe.NewPipeProxy(pipe.NewPipeClient(callerSessionConn)),
 		prompt.NewPromptProxy(prompt.NewPromptClient(callerSessionConn)),
 		store.NewStoreProxy(callerSessionConn),
+		&sockets.Router{Upstream: callerSessionConn},
 	}
 
 	sessionConn, err := c.DialContext(ctx, "", "")
@@ -1915,6 +1948,11 @@ func (c *Client) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if r.URL.Path == streams.ServerPath {
+		c.nativeServers.ServeHTTP(w, r)
+		return
+	}
+
 	// A child that is a Dagger client itself, such as the CLI, sends its own
 	// client metadata. Pass it on as this client's child, so the engine serves
 	// it as a nested client of this one, with a lifetime of its own, rather
@@ -1965,7 +2003,17 @@ func (c *Client) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	_, err = io.Copy(writeFlusher{w}, resp.Body)
 	if err != nil && !errors.Is(err, context.Canceled) {
-		panic(err) // don't write header because we already wrote to the body, which isn't allowed
+		// The headers are sent already: abort the response, so the client
+		// sees an error rather than a clean end. A stream that its client
+		// resets ends here too, so do not log a stack trace.
+		panic(http.ErrAbortHandler)
+	}
+	// Forward trailers, such as the status of a gRPC call. They are known
+	// only once the body is read.
+	for k, vs := range resp.Trailer {
+		for _, v := range vs {
+			w.Header().Add(http.TrailerPrefix+k, v)
+		}
 	}
 }
 
@@ -2266,6 +2314,7 @@ func (c *Client) clientMetadata() engine.ClientMetadata {
 		CloudClaimID:                   cloudClaimID,
 		Profile:                        c.Profile,
 		ProfileEBPF:                    c.ProfileEBPF,
+		PromptQueue:                    c.PromptQueue,
 	}
 	if c.primarySpan.IsValid() {
 		md.PrimaryTraceID = c.primarySpan.TraceID().String()

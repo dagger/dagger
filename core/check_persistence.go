@@ -132,25 +132,21 @@ func (c *Check) EncodePersistedObject(_ context.Context, enc *dagql.PersistEncod
 	return encodePersistedObjectPayload(payload)
 }
 
-// attachInputs owns the objects the check's inputs name, so a kept check
-// keeps what its body runs with, as a module object owns the objects its
-// fields name (see attachModuleObjectValue). An input whose object attaches
-// as another result names that one instead.
-func (c *Check) attachInputs(ctx context.Context, attach func(dagql.AnyResult) (dagql.AnyResult, error)) ([]CallInput, []dagql.AnyResult, error) {
+func attachFunctionInputs(ctx context.Context, receiver dagql.ObjectResult[*ModuleObject], function string, values []CallInput, attach func(dagql.AnyResult) (dagql.AnyResult, error)) ([]CallInput, []dagql.AnyResult, error) {
 	var owned []dagql.AnyResult
-	inputs := make([]CallInput, 0, len(c.Inputs))
-	for _, input := range c.Inputs {
+	inputs := make([]CallInput, 0, len(values))
+	for _, input := range values {
 		plain, err := persistedCheckInputValue(input.Value)
 		if err != nil {
-			return nil, nil, fmt.Errorf("check input %q: %w", input.Name, err)
+			return nil, nil, fmt.Errorf("function input %q: %w", input.Name, err)
 		}
 		attached, deps, changed, err := attachCheckInputIDs(ctx, attach, plain)
 		if err != nil {
-			return nil, nil, fmt.Errorf("check input %q: %w", input.Name, err)
+			return nil, nil, fmt.Errorf("function input %q: %w", input.Name, err)
 		}
 		owned = append(owned, deps...)
 		if changed {
-			value, err := c.decodeInput(input.Name, attached)
+			value, err := decodeFunctionInput(receiver, function, input.Name, attached)
 			if err != nil {
 				return nil, nil, err
 			}
@@ -201,26 +197,24 @@ func attachCheckInputIDs(ctx context.Context, attach func(dagql.AnyResult) (dagq
 	}
 }
 
-// decodeInput decodes an input's plain value through the check function's
-// argument type, as the function's own field does.
-func (c *Check) decodeInput(name string, value any) (dagql.Input, error) {
-	if c.Receiver.Self() == nil {
-		return nil, fmt.Errorf("check input %q without a receiver", name)
+func decodeFunctionInput(receiver dagql.ObjectResult[*ModuleObject], function, name string, value any) (dagql.Input, error) {
+	if receiver.Self() == nil {
+		return nil, fmt.Errorf("function input %q without a receiver", name)
 	}
-	fn, ok := c.Receiver.Self().TypeDef.FunctionByName(c.Function)
+	fn, ok := receiver.Self().TypeDef.FunctionByName(function)
 	if !ok {
-		return nil, fmt.Errorf("check function %q is missing", c.Function)
+		return nil, fmt.Errorf("function %q is missing", function)
 	}
 	for _, arg := range fn.Args {
 		if arg.Self().Name == name {
 			input, err := arg.Self().TypeDef.Self().ToInput().Decoder().DecodeInput(value)
 			if err != nil {
-				return nil, fmt.Errorf("check input %q: %w", name, err)
+				return nil, fmt.Errorf("function input %q: %w", name, err)
 			}
 			return input, nil
 		}
 	}
-	return nil, fmt.Errorf("check function %q has no argument %q", c.Function, name)
+	return nil, fmt.Errorf("function %q has no argument %q", function, name)
 }
 
 // persistedCheckInputValue is an input as its argument type decodes it: a
@@ -309,7 +303,7 @@ func (*Check) DecodePersistedObject(ctx context.Context, dec *dagql.PersistDecod
 		if err != nil {
 			return nil, fmt.Errorf("decode persisted check input %q: %w", input.Name, err)
 		}
-		typed, err := c.decodeInput(input.Name, value)
+		typed, err := decodeFunctionInput(c.Receiver, c.Function, input.Name, value)
 		if err != nil {
 			return nil, fmt.Errorf("decode persisted check: %w", err)
 		}

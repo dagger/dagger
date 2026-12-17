@@ -206,6 +206,32 @@ class FileType(Enum):
     """unknown file type"""
 
 
+class ForwardLevel(Enum):
+    """How a binding can forward a service endpoint. Each level permits
+    less forwarding than the level before it."""
+
+    ANY_PROTOCOL = "ANY_PROTOCOL"
+    """Forwarding is permitted to a unix socket, to any TCP port, or to a native connection."""
+
+    IP = "IP"
+    """Forwarding is permitted only at the IP layer: all ports, UDP, and the IP address of the client are kept.
+
+    Use this for FTP, SIP, and access control by IP address. Only a port of a container can have this level.
+    """
+
+    TCP_ANY_PORT = "TCP_ANY_PORT"
+    """Forwarding is permitted only to a TCP port.
+
+    Use this for servers whose clients connect again to the same address, for example to follow URLs.
+    """
+
+    TCP_SAME_PORT = "TCP_SAME_PORT"
+    """Forwarding is permitted only to a TCP port with the same number.
+
+    Use this for servers that tell clients their port.
+    """
+
+
 class FunctionCachePolicy(Enum):
     """The behavior configured for function result caching."""
 
@@ -745,6 +771,81 @@ class _NodeClient(Type):
 
 
 @runtime_checkable
+class SocketServer(Protocol):
+    """An object whose serve function accepts connections for the lifetime
+    of a socket."""
+
+    def as_socket(self) -> "Socket":
+        """Return a socket that starts this object's serve function on demand."""
+
+    async def serve(self, listener: "SocketListener") -> Void | None:
+        """Serve connections until the engine stops the server."""
+
+
+@typecheck
+class _SocketServerClient(Type):
+    """Concrete client for SocketServer interface."""
+
+    @classmethod
+    def _graphql_name(cls) -> str:
+        return "SocketServer"
+
+    def as_socket(self) -> "Socket":
+        """Return a socket that starts this object's serve function on demand."""
+        _args: list[Arg] = []
+        _ctx = self._select("asSocket", _args)
+        return Socket(_ctx)
+
+    async def id(self) -> str:
+        """Note
+        ----
+        This is lazily evaluated, no operation is actually run.
+
+        Returns
+        -------
+        str
+            The `ID` scalar type represents a unique identifier, often used to
+            refetch an object or as key for a cache. The ID type appears in a
+            JSON response as a String; however, it is not intended to be
+            human-readable. When expected as an input type, any string (such
+            as `"4"`) or integer (such as `4`) input value will be accepted as
+            an ID.
+
+        Raises
+        ------
+        ExecuteTimeoutError
+            If the time to execute the query exceeds the configured timeout.
+        QueryError
+            If the API returns an error.
+        """
+        _args: list[Arg] = []
+        _ctx = self._select("id", _args)
+        return await _ctx.execute(str)
+
+    async def serve(self, listener: "SocketListener") -> Void | None:
+        """Serve connections until the engine stops the server.
+
+        Returns
+        -------
+        Void | None
+            The absence of a value.  A Null Void is used as a placeholder for
+            resolvers that do not return anything.
+
+        Raises
+        ------
+        ExecuteTimeoutError
+            If the time to execute the query exceeds the configured timeout.
+        QueryError
+            If the API returns an error.
+        """
+        _args = [
+            Arg("listener", listener),
+        ]
+        _ctx = self._select("serve", _args)
+        await _ctx.execute()
+
+
+@runtime_checkable
 class Syncer(Protocol):
     """An object that can be force-evaluated.  Calling sync ensures that
     the object's entire dependency DAG has been evaluated, returning the
@@ -1032,6 +1133,9 @@ class Agent(Type):
         discovers in the trace. Two spawns of an identical composition have
         different handles; a display name is shared freely.
 
+        The handle is a capability: any client of the engine that holds it can
+        address the live agent with the top-level agent(handle:) lookup.
+
         .. caution::
             Experimental: Agent APIs are likely to change.
 
@@ -1081,6 +1185,33 @@ class Agent(Type):
         _ctx = self._select("id", _args)
         return await _ctx.execute(str)
 
+    async def last_reply(self) -> str:
+        """The text of the model's most recent reply as of the last committed
+        step: what snapshot's lastReply would return.
+
+        Readable from any session that holds the agent, like messages.
+
+        .. caution::
+            Experimental: Agent APIs are likely to change.
+
+        Returns
+        -------
+        str
+            The `String` scalar type represents textual data, represented as
+            UTF-8 character sequences. The String type is most often used by
+            GraphQL to represent free-form human-readable text.
+
+        Raises
+        ------
+        ExecuteTimeoutError
+            If the time to execute the query exceeds the configured timeout.
+        QueryError
+            If the API returns an error.
+        """
+        _args: list[Arg] = []
+        _ctx = self._select("lastReply", _args)
+        return await _ctx.execute(str)
+
     def message(self, ref: str) -> "AgentMessage":
         """Look up a previously sent message by its ref.
 
@@ -1106,6 +1237,24 @@ class Agent(Type):
         ]
         _ctx = self._select("message", _args)
         return AgentMessage(_ctx)
+
+    async def messages(self) -> list["LLMMessage"]:
+        """The conversation's message history as of the last committed step, as
+        structured messages: what snapshot's messages would return.
+
+        The seed conversation's messages if the agent never stepped. Unlike
+        snapshot, readable from any session that holds the agent, including
+        one that looked it up with the top-level agent(handle:).
+
+        Not to be confused with message(ref:), which looks up one message sent
+        to the agent's mailbox.
+
+        .. caution::
+            Experimental: Agent APIs are likely to change.
+        """
+        _args: list[Arg] = []
+        _ctx = self._select("messages", _args)
+        return await _ctx.execute_object_list(LLMMessage)
 
     async def name(self) -> str:
         """Display label for the agent; carries no identity.
@@ -1313,6 +1462,11 @@ class Agent(Type):
         For an agent restored under a handle, this is the conversation it was
         restored from.
 
+        Only the session that owns the agent may read it: the conversation is
+        bound to that session's resources. Another session can read the
+        agent's current conversation, not its seed, with messages or
+        transcript.
+
         .. caution::
             Experimental: Agent APIs are likely to change.
         """
@@ -1383,6 +1537,10 @@ class Agent(Type):
 
         Branching from it does not affect the agent.
 
+        Only the session that owns the agent may read it: the conversation is
+        bound to that session's resources. From another session, read the
+        conversation's data with messages or transcript instead.
+
         .. caution::
             Experimental: Agent APIs are likely to change.
         """
@@ -1441,6 +1599,47 @@ class Agent(Type):
             Arg("kill", kill, False),
         ]
         return await self._ctx.execute_sync(self, "stop", _args)
+
+    def token_usage(self) -> "LLMTokenUsage":
+        """The cumulative token usage of the conversation as of the last
+        committed step, summed across every API call: what snapshot's
+        tokenUsage would return.
+
+        Readable from any session that holds the agent, like messages.
+
+        .. caution::
+            Experimental: Agent APIs are likely to change.
+        """
+        _args: list[Arg] = []
+        _ctx = self._select("tokenUsage", _args)
+        return LLMTokenUsage(_ctx)
+
+    async def transcript(self) -> str:
+        """The message history as of the last committed step, rendered as a
+        plain-text transcript: what snapshot's transcript would return.
+
+        Readable from any session that holds the agent, like messages.
+
+        .. caution::
+            Experimental: Agent APIs are likely to change.
+
+        Returns
+        -------
+        str
+            The `String` scalar type represents textual data, represented as
+            UTF-8 character sequences. The String type is most often used by
+            GraphQL to represent free-form human-readable text.
+
+        Raises
+        ------
+        ExecuteTimeoutError
+            If the time to execute the query exceeds the configured timeout.
+        QueryError
+            If the API returns an error.
+        """
+        _args: list[Arg] = []
+        _ctx = self._select("transcript", _args)
+        return await _ctx.execute(str)
 
     async def wait(self) -> Self:
         """Block until the agent settles: IDLE, FAILED, or STOPPED. Read which
@@ -1625,20 +1824,9 @@ class Artifact(Type):
         _ctx = self._select("description", _args)
         return await _ctx.execute(str)
 
-    async def dimension_keys(
-        self, *, all: bool | None = False
-    ) -> list["ArtifactDimensionKey"]:
-        """The artifact coordinates in its source selection's visible dimensions.
-        Without a source selection, return all coordinates.
-
-        Parameters
-        ----------
-        all:
-            Return all artifact coordinates, including constant dimensions.
-        """
-        _args = [
-            Arg("all", all, False),
-        ]
+    async def dimension_keys(self) -> list["ArtifactDimensionKey"]:
+        """The keys that select this row in its matrix."""
+        _args: list[Arg] = []
         _ctx = self._select("dimensionKeys", _args)
         return await _ctx.execute_object_list(ArtifactDimensionKey)
 
@@ -1755,26 +1943,35 @@ class Artifact(Type):
         _ctx = self._select("path", _args)
         return await _ctx.execute(list[str])
 
-    async def uri(
-        self,
-        *,
-        absolute: bool | None = False,
-        dimension_keys: bool | None = True,
-        type_assertion: bool | None = False,
-    ) -> str:
-        """The artifact's DAG address, such as dag://engine-dev/playground.
+    async def type_name(self) -> str:
+        """The GraphQL type name of the artifact value.
+
+        Returns
+        -------
+        str
+            The `String` scalar type represents textual data, represented as
+            UTF-8 character sequences. The String type is most often used by
+            GraphQL to represent free-form human-readable text.
+
+        Raises
+        ------
+        ExecuteTimeoutError
+            If the time to execute the query exceeds the configured timeout.
+        QueryError
+            If the API returns an error.
+        """
+        _args: list[Arg] = []
+        _ctx = self._select("typeName", _args)
+        return await _ctx.execute(str)
+
+    async def uri(self, *, absolute: bool | None = False) -> str:
+        """The DAG address of this matrix row, such as
+        dag://#GolangTest.test&golang-test=TestFoo.
 
         Parameters
         ----------
         absolute:
-            Prefix the workspace's Git address and commit:
-            dag://<workspace>@<commit>:<path>. Fails if the artifact has no
-            workspace, or its workspace has no Git address.
-        dimension_keys:
-            Include the dimension keys as a query. Without them, the address
-            is a path selector.
-        type_assertion:
-            Include the artifact type in the scheme: dag+container://.
+            Include the workspace Git address and commit.
 
         Returns
         -------
@@ -1792,8 +1989,6 @@ class Artifact(Type):
         """
         _args = [
             Arg("absolute", absolute, False),
-            Arg("dimensionKeys", dimension_keys, True),
-            Arg("typeAssertion", type_assertion, False),
         ]
         _ctx = self._select("uri", _args)
         return await _ctx.execute(str)
@@ -1874,8 +2069,7 @@ class ArtifactDimension(Type):
         return await _ctx.execute(str)
 
     async def identifier(self) -> str:
-        """Collection schema type name, module, name, or a legacy selector
-        identifier.
+        """The identifier of this matrix dimension.
 
         Returns
         -------
@@ -2091,12 +2285,34 @@ class ArtifactDimensionKey(Type):
 
 
 @typecheck
-class ArtifactPath(Type):
-    """A schema path and its dimensions. The path can exist even when its
-    collections have no runtime items."""
+class ArtifactMatrix(Type):
+    """Artifacts from the same field of a collection item or module."""
+
+    async def count(self) -> int:
+        """The exact number of selected artifacts in this matrix. Resolves
+        collection keys.
+
+        Returns
+        -------
+        int
+            The `Int` scalar type represents non-fractional signed whole
+            numeric values. Int can represent values between -(2^31) and 2^31
+            - 1.
+
+        Raises
+        ------
+        ExecuteTimeoutError
+            If the time to execute the query exceeds the configured timeout.
+        QueryError
+            If the API returns an error.
+        """
+        _args: list[Arg] = []
+        _ctx = self._select("count", _args)
+        return await _ctx.execute(int)
 
     async def description(self) -> str:
-        """The description of the field at this path.
+        """The shared description of the selected schema fields, or an empty
+        string if their descriptions differ.
 
         Returns
         -------
@@ -2117,7 +2333,8 @@ class ArtifactPath(Type):
         return await _ctx.execute(str)
 
     async def dimensions(self) -> list[str]:
-        """The dimension identifiers required by this path.
+        """The sorted dimension identifiers for this matrix, including dimensions
+        of empty collections.
 
         Returns
         -------
@@ -2138,7 +2355,7 @@ class ArtifactPath(Type):
         return await _ctx.execute(list[str])
 
     async def id(self) -> str:
-        """A unique identifier for this ArtifactPath.
+        """A unique identifier for this ArtifactMatrix.
 
         Note
         ----
@@ -2165,8 +2382,8 @@ class ArtifactPath(Type):
         _ctx = self._select("id", _args)
         return await _ctx.execute(str)
 
-    async def load_error(self) -> str:
-        """A module load failure for this path, or an empty string.
+    async def name(self) -> str:
+        """The full matrix name.
 
         Returns
         -------
@@ -2183,49 +2400,7 @@ class ArtifactPath(Type):
             If the API returns an error.
         """
         _args: list[Arg] = []
-        _ctx = self._select("loadError", _args)
-        return await _ctx.execute(str)
-
-    async def module_name(self) -> str:
-        """The installed module name.
-
-        Returns
-        -------
-        str
-            The `String` scalar type represents textual data, represented as
-            UTF-8 character sequences. The String type is most often used by
-            GraphQL to represent free-form human-readable text.
-
-        Raises
-        ------
-        ExecuteTimeoutError
-            If the time to execute the query exceeds the configured timeout.
-        QueryError
-            If the API returns an error.
-        """
-        _args: list[Arg] = []
-        _ctx = self._select("moduleName", _args)
-        return await _ctx.execute(str)
-
-    async def uri(self) -> str:
-        """The DAG address of this path, without dimension keys.
-
-        Returns
-        -------
-        str
-            The `String` scalar type represents textual data, represented as
-            UTF-8 character sequences. The String type is most often used by
-            GraphQL to represent free-form human-readable text.
-
-        Raises
-        ------
-        ExecuteTimeoutError
-            If the time to execute the query exceeds the configured timeout.
-        QueryError
-            If the API returns an error.
-        """
-        _args: list[Arg] = []
-        _ctx = self._select("uri", _args)
+        _ctx = self._select("name", _args)
         return await _ctx.execute(str)
 
 
@@ -2299,16 +2474,6 @@ class Artifacts(Type):
         _ctx = self._select("dimensionDefinitions", _args)
         return await _ctx.execute_object_list(ArtifactDimension)
 
-    async def dimension_items(self, dimension: str) -> list[Artifact]:
-        """List collection items represented in this selection. Retain the source
-        selection's visible dimensions without evaluating item values.
-        """
-        _args = [
-            Arg("dimension", dimension),
-        ]
-        _ctx = self._select("dimensionItems", _args)
-        return await _ctx.execute_object_list(Artifact)
-
     async def dimension_keys(self, dimension: str) -> list[str]:
         """List keys represented in this selection for the given dimension,
         sorted with no duplicates.
@@ -2334,13 +2499,12 @@ class Artifacts(Type):
         return await _ctx.execute(list[str])
 
     async def dimensions(self, *, all: bool | None = False) -> list[str]:
-        """List dimensions whose cells differ across selected rows. Missing cells
-        differ from present keys.
+        """List the dimensions of the selected matrix rows.
 
         Parameters
         ----------
         all:
-            List all workspace schema dimensions without runtime discovery.
+            Include dimensions of selected matrices with no rows.
 
         Returns
         -------
@@ -2501,20 +2665,12 @@ class Artifacts(Type):
         return Artifacts(_ctx)
 
     def filter_uri(self, uri: str) -> Self:
-        """Apply a DAG address as one filter: the chain of path, type, and
-        dimension-key filters it encodes.
-
-        The scheme is optional. The path may be a pattern; an empty path
-        selects all artifacts.
-
-        A module that failed to load keeps its load failure when the module
-        could hold what the address selects, as with every filter (see
-        Artifacts).
+        """Select artifacts by matrix, field path, type, and dimension keys.
 
         Parameters
         ----------
         uri:
-            A DAG address: [dag[+<type>]://][<path>][?<dimension>=<key>&...]
+            A matrix link or a path selector.
         """
         _args = [
             Arg("uri", uri),
@@ -2558,6 +2714,15 @@ class Artifacts(Type):
         _ctx = self._select("items", _args)
         return await _ctx.execute_object_list(Artifact)
 
+    async def matrices(self) -> list[ArtifactMatrix]:
+        """List matrices from the selected schema, including empty collections,
+        without resolving collection keys. Module load failures have no
+        matrix.
+        """
+        _args: list[Arg] = []
+        _ctx = self._select("matrices", _args)
+        return await _ctx.execute_object_list(ArtifactMatrix)
+
     async def modules(self) -> list["Module"]:
         """List the modules represented in this selection without evaluating
         artifact values.
@@ -2573,35 +2738,6 @@ class Artifacts(Type):
         _args: list[Arg] = []
         _ctx = self._select("one", _args)
         return Artifact(_ctx)
-
-    async def path_definitions(
-        self,
-        *,
-        absolute: bool | None = False,
-        type_assertion: bool | None = False,
-        dimension: str | None = None,
-    ) -> list[ArtifactPath]:
-        """List selected schema paths, including empty collections. Does not read
-        runtime values. Applies type keys and collection presence; collection
-        key values require items.
-
-        Parameters
-        ----------
-        absolute:
-            Prefix each address with the workspace's Git address and commit.
-        type_assertion:
-            Include the artifact type in each address scheme.
-        dimension:
-            Project paths to the items of this collection dimension. Preserve
-            parent dimensions and remove descendant dimensions.
-        """
-        _args = [
-            Arg("absolute", absolute, False),
-            Arg("typeAssertion", type_assertion, False),
-            Arg("dimension", dimension, None),
-        ]
-        _ctx = self._select("pathDefinitions", _args)
-        return await _ctx.execute_object_list(ArtifactPath)
 
     async def types(self) -> list["TypeDef"]:
         """List concrete type definitions represented in this selection, sorted
@@ -3463,6 +3599,71 @@ class Container(Type):
         _ctx = self._select("asService", _args)
         return Service(_ctx)
 
+    def as_stdio_server(
+        self,
+        *,
+        args: list[str] | None = None,
+        use_entrypoint: bool | None = False,
+        disable_dagger_in_dagger: bool | None = False,
+        dagger_in_dagger_new_session: bool | None = False,
+        insecure_root_capabilities: bool | None = False,
+        expand: bool | None = False,
+        no_init: bool | None = False,
+    ) -> "ServiceEndpoint":
+        """Turn the container into a stdio server: an endpoint that starts a new
+        process for each connection.
+
+        The connection is the stdin and the stdout of the process. Its stderr
+        goes to the logs.
+
+        When the process exits with an error, the connection is aborted with
+        that error.
+
+        Parameters
+        ----------
+        args:
+            Command to run instead of the container's default command (e.g.,
+            ["node", "mcp-server.js"]).
+            If empty, the container's default command is used.
+        use_entrypoint:
+            If the container has an entrypoint, prepend it to the args.
+        disable_dagger_in_dagger:
+            Disable Dagger API access for the executed command. By default,
+            commands can connect to the current Dagger engine.
+        dagger_in_dagger_new_session:
+            Connect Dagger clients started by the command to the current
+            engine as new sessions, instead of as clients of the current
+            session. Each connection gets its own session, released when that
+            client closes.
+            The command reaches the engine through DAGGER_ENGINE, so SDKs run
+            a Dagger CLI: set _EXPERIMENTAL_DAGGER_CLI_BIN to one in the
+            container, or let the SDK download one.
+            Cannot be combined with "disableDaggerInDagger".
+        insecure_root_capabilities:
+            Execute the command with all root capabilities. This is similar to
+            running a command with "sudo" or executing "docker run" with the "
+            --privileged" flag. Containerization does not provide any security
+            guarantees when using this option. It should only be used when
+            absolutely necessary and only with trusted commands.
+        expand:
+            Replace "${VAR}" or "$VAR" in the args according to the current
+            environment variables defined in the container (e.g. "/$VAR/foo").
+        no_init:
+            If set, skip the automatic init process injected into containers
+            by default.
+        """
+        _args = [
+            Arg("args", [] if args is None else args, []),
+            Arg("useEntrypoint", use_entrypoint, False),
+            Arg("disableDaggerInDagger", disable_dagger_in_dagger, False),
+            Arg("daggerInDaggerNewSession", dagger_in_dagger_new_session, False),
+            Arg("insecureRootCapabilities", insecure_root_capabilities, False),
+            Arg("expand", expand, False),
+            Arg("noInit", no_init, False),
+        ]
+        _ctx = self._select("asStdioServer", _args)
+        return ServiceEndpoint(_ctx)
+
     def as_tarball(
         self,
         *,
@@ -3959,6 +4160,7 @@ class Container(Type):
         protocol: RegistryProtocol | None = None,
         insecure_skip_tls_verify: bool | None = False,
         no_lock: bool | None = False,
+        registry_auth_provider: "ContainerRegistryAuthProvider | None" = None,
     ) -> Self:
         """Download a container image, and apply it to the container state. All
         previous state will be lost.
@@ -3985,6 +4187,9 @@ class Container(Type):
             certificate.
         no_lock:
             Ignore the workspace lockfile for this lookup.
+        registry_auth_provider:
+            Use this provider exclusively for registry authentication during
+            this operation.
         """
         _args = [
             Arg("address", address),
@@ -3993,6 +4198,7 @@ class Container(Type):
             Arg("protocol", protocol, None),
             Arg("insecureSkipTlsVerify", insecure_skip_tls_verify, False),
             Arg("noLock", no_lock, False),
+            Arg("registryAuthProvider", registry_auth_provider, None),
         ]
         _ctx = self._select("from", _args)
         return Container(_ctx)
@@ -4228,6 +4434,7 @@ class Container(Type):
         protocol: RegistryProtocol | None = None,
         insecure_skip_tls_verify: bool | None = False,
         source_date_epoch: int | None = None,
+        registry_auth_provider: "ContainerRegistryAuthProvider | None" = None,
     ) -> str:
         """Package the container state as an OCI image, and publish it to a
         registry
@@ -4274,6 +4481,9 @@ class Container(Type):
             later than this are set to it, as with BuildKit's rewrite-
             timestamp and SOURCE_DATE_EPOCH. Every layer is rewritten, so this
             costs time on each export.
+        registry_auth_provider:
+            Use this provider exclusively for registry authentication during
+            this operation.
 
         Returns
         -------
@@ -4302,6 +4512,7 @@ class Container(Type):
             Arg("protocol", protocol, None),
             Arg("insecureSkipTlsVerify", insecure_skip_tls_verify, False),
             Arg("sourceDateEpoch", source_date_epoch, None),
+            Arg("registryAuthProvider", registry_auth_provider, None),
         ]
         _ctx = self._select("publish", _args)
         return await _ctx.execute(str)
@@ -4467,6 +4678,7 @@ class Container(Type):
         insecure_root_capabilities: bool | None = False,
         expand: bool | None = False,
         no_init: bool | None = False,
+        all_interfaces: bool | None = False,
     ) -> Void | None:
         """Starts a Service and creates a tunnel that forwards traffic from the
         caller's network to that service.
@@ -4517,6 +4729,9 @@ class Container(Type):
             This should only be used if the user requires that their exec
             process be the pid 1 process in the container. Otherwise it may
             result in unexpected behavior.
+        all_interfaces:
+            Listen on all host interfaces (0.0.0.0). Other machines can then
+            connect to the forwarded ports.
 
         Returns
         -------
@@ -4544,6 +4759,7 @@ class Container(Type):
             Arg("insecureRootCapabilities", insecure_root_capabilities, False),
             Arg("expand", expand, False),
             Arg("noInit", no_init, False),
+            Arg("allInterfaces", all_interfaces, False),
         ]
         _ctx = self._select("up", _args)
         await _ctx.execute()
@@ -4957,6 +5173,7 @@ class Container(Type):
         protocol: NetworkProtocol | None = NetworkProtocol.TCP,
         description: str | None = None,
         experimental_skip_healthcheck: bool | None = False,
+        name: str | None = None,
     ) -> Self:
         """Expose a network port. Like EXPOSE in Dockerfile (but with healthcheck
         support)
@@ -4977,14 +5194,39 @@ class Container(Type):
             Port description. Example: "payment API endpoint"
         experimental_skip_healthcheck:
             Skip the health check when run as a service.
+        name:
+            The endpoint name when the container runs as a service. Defaults
+            to the protocol and port number, for example "tcp-80".
         """
         _args = [
             Arg("port", port),
             Arg("protocol", protocol, NetworkProtocol.TCP),
             Arg("description", description, None),
             Arg("experimentalSkipHealthcheck", experimental_skip_healthcheck, False),
+            Arg("name", name, None),
         ]
         _ctx = self._select("withExposedPort", _args)
+        return Container(_ctx)
+
+    def with_exposed_unix_socket(self, path: str) -> Self:
+        """Expose a unix socket when the container runs as a service. An OCI
+        label keeps it, so that a published image keeps it.
+
+        The service gets an endpoint for it, named for its file name without
+        extension: "/run/docker.sock" is "docker".
+
+        The service is ready only when the socket accepts connections.
+
+        Parameters
+        ----------
+        path:
+            Absolute path of the socket in the container. Example:
+            "/run/docker.sock"
+        """
+        _args = [
+            Arg("path", path),
+        ]
+        _ctx = self._select("withExposedUnixSocket", _args)
         return Container(_ctx)
 
     def with_file(
@@ -5556,6 +5798,38 @@ class Container(Type):
         _ctx = self._select("withServiceBinding", _args)
         return Container(_ctx)
 
+    def with_service_endpoint_variable(
+        self,
+        name: str,
+        alias: str,
+        endpoint: str,
+        *,
+        scheme: str | None = "",
+    ) -> Self:
+        """Set an environment variable to the URL of an endpoint of a bound
+        service, for example "http://http.api:8080".
+
+        Parameters
+        ----------
+        name:
+            The name of the environment variable.
+        alias:
+            The alias of the service binding.
+        endpoint:
+            The name of the endpoint.
+        scheme:
+            The URL scheme. Default: the appProtocol of the endpoint. With no
+            scheme, the value is "host:port".
+        """
+        _args = [
+            Arg("name", name),
+            Arg("alias", alias),
+            Arg("endpoint", endpoint),
+            Arg("scheme", scheme, ""),
+        ]
+        _ctx = self._select("withServiceEndpointVariable", _args)
+        return Container(_ctx)
+
     def with_shell(
         self,
         interactive: list[str],
@@ -5832,6 +6106,20 @@ class Container(Type):
         _ctx = self._select("withoutExposedPort", _args)
         return Container(_ctx)
 
+    def without_exposed_unix_socket(self, path: str) -> Self:
+        """Unexpose a previously exposed unix socket.
+
+        Parameters
+        ----------
+        path:
+            Absolute path of the socket to unexpose.
+        """
+        _args = [
+            Arg("path", path),
+        ]
+        _ctx = self._select("withoutExposedUnixSocket", _args)
+        return Container(_ctx)
+
     def without_file(
         self,
         path: str,
@@ -6037,6 +6325,39 @@ class Container(Type):
         This is useful for reusability and readability by not breaking the calling chain.
         """
         return cb(self)
+
+
+@typecheck
+class ContainerRegistryAuthProvider(Type):
+    """A server that supplies credentials for container registries."""
+
+    async def id(self) -> str:
+        """A unique identifier for this ContainerRegistryAuthProvider.
+
+        Note
+        ----
+        This is lazily evaluated, no operation is actually run.
+
+        Returns
+        -------
+        str
+            The `ID` scalar type represents a unique identifier, often used to
+            refetch an object or as key for a cache. The ID type appears in a
+            JSON response as a String; however, it is not intended to be
+            human-readable. When expected as an input type, any string (such
+            as `"4"`) or integer (such as `4`) input value will be accepted as
+            an ID.
+
+        Raises
+        ------
+        ExecuteTimeoutError
+            If the time to execute the query exceeds the configured timeout.
+        QueryError
+            If the API returns an error.
+        """
+        _args: list[Arg] = []
+        _ctx = self._select("id", _args)
+        return await _ctx.execute(str)
 
 
 @typecheck
@@ -6885,6 +7206,9 @@ class Directory(Type):
         ----------
         pattern:
             The text to match.
+            A pattern matching too much fails the search: more than 2000
+            results without a limit, or results over about 8 MiB with or
+            without one (see limit).
         paths:
             Directory or file paths to search
         globs:
@@ -6905,7 +7229,11 @@ class Directory(Type):
         files_only:
             Only return matching files, not lines and content
         limit:
-            Limit the number of results to return
+            Limit the number of results to return.
+            Without a limit, a search matching more than 2000 results fails; a
+            limit replaces that cap, truncating the results instead. Either
+            way, a search whose results (paths, matched lines and submatches)
+            exceed about 8 MiB fails.
         """
         _args = [
             Arg("pattern", pattern),
@@ -9052,6 +9380,9 @@ class File(Type):
         ----------
         pattern:
             The text to match.
+            A pattern matching too much fails the search: more than 2000
+            results without a limit, or results over about 8 MiB with or
+            without one (see limit).
         literal:
             Interpret the pattern as a literal string instead of a regular
             expression.
@@ -9068,7 +9399,11 @@ class File(Type):
         files_only:
             Only return matching files, not lines and content
         limit:
-            Limit the number of results to return
+            Limit the number of results to return.
+            Without a limit, a search matching more than 2000 results fails; a
+            limit replaces that cap, truncating the results instead. Either
+            way, a search whose results (paths, matched lines and submatches)
+            exceed about 8 MiB fails.
         paths:
         globs:
         """
@@ -10701,6 +11036,40 @@ class GitCommit(Type):
 
 
 @typecheck
+class GitHTTPAuthProvider(Type):
+    """A server that supplies credentials for an HTTP or HTTPS Git
+    remote."""
+
+    async def id(self) -> str:
+        """A unique identifier for this GitHTTPAuthProvider.
+
+        Note
+        ----
+        This is lazily evaluated, no operation is actually run.
+
+        Returns
+        -------
+        str
+            The `ID` scalar type represents a unique identifier, often used to
+            refetch an object or as key for a cache. The ID type appears in a
+            JSON response as a String; however, it is not intended to be
+            human-readable. When expected as an input type, any string (such
+            as `"4"`) or integer (such as `4`) input value will be accepted as
+            an ID.
+
+        Raises
+        ------
+        ExecuteTimeoutError
+            If the time to execute the query exceeds the configured timeout.
+        QueryError
+            If the API returns an error.
+        """
+        _args: list[Arg] = []
+        _ctx = self._select("id", _args)
+        return await _ctx.execute(str)
+
+
+@typecheck
 class GitPushResult(Type):
     """A receipt for a completed Git push. Reading or replaying the
     receipt does not push again."""
@@ -12097,36 +12466,31 @@ class Host(Type):
         self,
         service: "Service",
         *,
-        native: bool | None = False,
-        ports: list[PortForward] | None = None,
-    ) -> "Service":
-        """Creates a tunnel that forwards traffic from the host to a service.
+        all_interfaces: bool | None = False,
+    ) -> "HostTunnel":
+        """Make the TCP endpoints of a service available on the host, at their
+        TCP ports.
+
+        The tunnel listens on 127.0.0.1 by default. Port 0 selects a free host
+        port.
+
+        It fails for an endpoint at the forward level IP. It skips UDP
+        endpoints.
 
         Parameters
         ----------
         service:
-            Service to send traffic from the tunnel.
-        native:
-            Map each service port to the same port on the host, as if the
-            service were running natively.
-            Note: enabling may result in port conflicts.
-        ports:
-            Configure explicit port forwarding rules for the tunnel.
-            If a port's frontend is unspecified or 0, a random port will be
-            chosen by the host.
-            If no ports are given, all of the service's ports are forwarded.
-            If native is true, each port maps to the same port on the host. If
-            native is false, each port maps to a random port chosen by the
-            host.
-            If ports are given and native is true, the ports are additive.
+            The service.
+        all_interfaces:
+            Listen on all host interfaces (0.0.0.0). Other machines can then
+            connect to the TCP endpoints.
         """
         _args = [
             Arg("service", service),
-            Arg("native", native, False),
-            Arg("ports", [] if ports is None else ports, []),
+            Arg("allInterfaces", all_interfaces, False),
         ]
         _ctx = self._select("tunnel", _args)
-        return Service(_ctx)
+        return HostTunnel(_ctx)
 
     def unix_socket(self, path: str) -> "Socket":
         """Accesses a Unix socket on the host.
@@ -12141,6 +12505,103 @@ class Host(Type):
         ]
         _ctx = self._select("unixSocket", _args)
         return Socket(_ctx)
+
+
+@typecheck
+class HostTunnel(Type):
+    """The TCP endpoints of a service, available on the host of the
+    client."""
+
+    async def address(self, endpoint: str) -> str:
+        """The local address of an endpoint, for example "127.0.0.1:54112", even
+        when the tunnel listens on all interfaces. This starts the tunnel if
+        needed.
+
+        Parameters
+        ----------
+        endpoint:
+            The name of the endpoint.
+
+        Returns
+        -------
+        str
+            The `String` scalar type represents textual data, represented as
+            UTF-8 character sequences. The String type is most often used by
+            GraphQL to represent free-form human-readable text.
+
+        Raises
+        ------
+        ExecuteTimeoutError
+            If the time to execute the query exceeds the configured timeout.
+        QueryError
+            If the API returns an error.
+        """
+        _args = [
+            Arg("endpoint", endpoint),
+        ]
+        _ctx = self._select("address", _args)
+        return await _ctx.execute(str)
+
+    async def id(self) -> str:
+        """A unique identifier for this HostTunnel.
+
+        Note
+        ----
+        This is lazily evaluated, no operation is actually run.
+
+        Returns
+        -------
+        str
+            The `ID` scalar type represents a unique identifier, often used to
+            refetch an object or as key for a cache. The ID type appears in a
+            JSON response as a String; however, it is not intended to be
+            human-readable. When expected as an input type, any string (such
+            as `"4"`) or integer (such as `4`) input value will be accepted as
+            an ID.
+
+        Raises
+        ------
+        ExecuteTimeoutError
+            If the time to execute the query exceeds the configured timeout.
+        QueryError
+            If the API returns an error.
+        """
+        _args: list[Arg] = []
+        _ctx = self._select("id", _args)
+        return await _ctx.execute(str)
+
+    async def start(self) -> Self:
+        """Start the tunnel.
+
+        Raises
+        ------
+        ExecuteTimeoutError
+            If the time to execute the query exceeds the configured timeout.
+        QueryError
+            If the API returns an error.
+        """
+        _args: list[Arg] = []
+        return await self._ctx.execute_sync(self, "start", _args)
+
+    async def stop(self) -> Void:
+        """Stop the tunnel.
+
+        Returns
+        -------
+        Void
+            The absence of a value.  A Null Void is used as a placeholder for
+            resolvers that do not return anything.
+
+        Raises
+        ------
+        ExecuteTimeoutError
+            If the time to execute the query exceeds the configured timeout.
+        QueryError
+            If the API returns an error.
+        """
+        _args: list[Arg] = []
+        _ctx = self._select("stop", _args)
+        await _ctx.execute()
 
 
 @typecheck
@@ -12825,8 +13286,8 @@ class LLM(Type):
         Parameters
         ----------
         include:
-            Only include artifacts matching these path patterns, as with
-            Workspace.artifacts. A path selects that path and its children.
+            Include whole matrix addresses or path patterns, as with
+            Workspace.artifacts.
         """
         _args = [
             Arg("include", include, None),
@@ -13577,12 +14038,6 @@ class LLM(Type):
         _ctx = self._select("withWorkspace", _args)
         return LLM(_ctx)
 
-    def without_default_system_prompt(self) -> Self:
-        """Disable the default system prompt"""
-        _args: list[Arg] = []
-        _ctx = self._select("withoutDefaultSystemPrompt", _args)
-        return LLM(_ctx)
-
     def without_message_history(self) -> Self:
         """Clear the message history, keeping only the system prompts."""
         _args: list[Arg] = []
@@ -13590,9 +14045,7 @@ class LLM(Type):
         return LLM(_ctx)
 
     def without_system_prompts(self) -> Self:
-        """Clear the user-added system prompts, keeping only the default system
-        prompt.
-        """
+        """Clear all system prompts."""
         _args: list[Arg] = []
         _ctx = self._select("withoutSystemPrompts", _args)
         return LLM(_ctx)
@@ -16518,6 +16971,317 @@ class Port(Type):
 
 
 @typecheck
+class Prompt(Type):
+    """A question for the user, answered in the terminal of the client
+    running the session.  Select the kind of answer wanted to ask it: each
+    selection asks, unless the answer is remembered."""
+
+    async def boolean(self, *, default: bool | None = False) -> bool:
+        """Ask for a yes or no answer.
+
+        .. caution::
+            Experimental: Prompt APIs are likely to change.
+
+        Parameters
+        ----------
+        default:
+            The answer selected to begin with, and the answer when nobody can
+            be asked (the client is not interactive).
+
+        Returns
+        -------
+        bool
+            The `Boolean` scalar type represents `true` or `false`.
+
+        Raises
+        ------
+        ExecuteTimeoutError
+            If the time to execute the query exceeds the configured timeout.
+        QueryError
+            If the API returns an error.
+        """
+        _args = [
+            Arg("default", default, False),
+        ]
+        _ctx = self._select("boolean", _args)
+        return await _ctx.execute(bool)
+
+    def choice(
+        self,
+        *,
+        allow_other: bool | None = False,
+        allow_notes: bool | None = False,
+    ) -> "PromptAnswer":
+        """Ask for one of the choices offered with withChoice; at least two are
+        needed.
+
+        The answers are remembered per set of choices: another set of choices
+        is another question.
+
+        When nobody can be asked (the client is not interactive), the
+        recommended choice is the answer; without one, this is an error.
+
+        .. caution::
+            Experimental: Prompt APIs are likely to change.
+
+        Parameters
+        ----------
+        allow_other:
+            Let the user answer in their own words instead of making a choice.
+        allow_notes:
+            Let the user attach notes to their answer.
+        """
+        _args = [
+            Arg("allowOther", allow_other, False),
+            Arg("allowNotes", allow_notes, False),
+        ]
+        _ctx = self._select("choice", _args)
+        return PromptAnswer(_ctx)
+
+    async def id(self) -> str:
+        """A unique identifier for this Prompt.
+
+        Note
+        ----
+        This is lazily evaluated, no operation is actually run.
+
+        Returns
+        -------
+        str
+            The `ID` scalar type represents a unique identifier, often used to
+            refetch an object or as key for a cache. The ID type appears in a
+            JSON response as a String; however, it is not intended to be
+            human-readable. When expected as an input type, any string (such
+            as `"4"`) or integer (such as `4`) input value will be accepted as
+            an ID.
+
+        Raises
+        ------
+        ExecuteTimeoutError
+            If the time to execute the query exceeds the configured timeout.
+        QueryError
+            If the API returns an error.
+        """
+        _args: list[Arg] = []
+        _ctx = self._select("id", _args)
+        return await _ctx.execute(str)
+
+    def secret(self, *, multiline: bool | None = False) -> "Secret":
+        """Ask for a secret value, masking the user's input.
+
+        The answer is never remembered beyond the session. When nobody can be
+        asked (the client is not interactive), this is an error.
+
+        .. caution::
+            Experimental: Prompt APIs are likely to change.
+
+        Parameters
+        ----------
+        multiline:
+            Accept several lines.
+        """
+        _args = [
+            Arg("multiline", multiline, False),
+        ]
+        _ctx = self._select("secret", _args)
+        return Secret(_ctx)
+
+    async def string(
+        self,
+        *,
+        default: str | None = "",
+        multiline: bool | None = False,
+    ) -> str:
+        """Ask for a text answer.
+
+        .. caution::
+            Experimental: Prompt APIs are likely to change.
+
+        Parameters
+        ----------
+        default:
+            The text the answer starts with, and the answer when nobody can be
+            asked (the client is not interactive).
+        multiline:
+            Accept several lines.
+
+        Returns
+        -------
+        str
+            The `String` scalar type represents textual data, represented as
+            UTF-8 character sequences. The String type is most often used by
+            GraphQL to represent free-form human-readable text.
+
+        Raises
+        ------
+        ExecuteTimeoutError
+            If the time to execute the query exceeds the configured timeout.
+        QueryError
+            If the API returns an error.
+        """
+        _args = [
+            Arg("default", default, ""),
+            Arg("multiline", multiline, False),
+        ]
+        _ctx = self._select("string", _args)
+        return await _ctx.execute(str)
+
+    def with_choice(
+        self,
+        id: str,
+        label: str,
+        *,
+        description: str | None = "",
+        recommended: bool | None = False,
+    ) -> Self:
+        """Offer one more choice to answer with, after those already offered.
+
+        The choices are only asked for by choice: the other kinds of answer
+        take none.
+
+        .. caution::
+            Experimental: Prompt APIs are likely to change.
+
+        Parameters
+        ----------
+        id:
+            What identifies the choice in the answer; unique among the
+            choices.
+        label:
+            The choice, as shown to the user.
+        description:
+            What choosing it means, shown beneath the label.
+        recommended:
+            Recommend this choice, which is marked so and selected to begin
+            with. At most one choice is recommended.
+            It is the answer when nobody can be asked (the client is not
+            interactive).
+        """
+        _args = [
+            Arg("id", id),
+            Arg("label", label),
+            Arg("description", description, ""),
+            Arg("recommended", recommended, False),
+        ]
+        _ctx = self._select("withChoice", _args)
+        return Prompt(_ctx)
+
+    def with_(self, cb: Callable[["Prompt"], "Prompt"]) -> "Prompt":
+        """Call the provided callable with current Prompt.
+
+        This is useful for reusability and readability by not breaking the calling chain.
+        """
+        return cb(self)
+
+
+@typecheck
+class PromptAnswer(Type):
+    """The user's answer to a question with choices."""
+
+    async def choice(self) -> str:
+        """The ID of the choice made, or an empty string when the user answered
+        in their own words (other).
+
+        .. caution::
+            Experimental: Prompt APIs are likely to change.
+
+        Returns
+        -------
+        str
+            The `String` scalar type represents textual data, represented as
+            UTF-8 character sequences. The String type is most often used by
+            GraphQL to represent free-form human-readable text.
+
+        Raises
+        ------
+        ExecuteTimeoutError
+            If the time to execute the query exceeds the configured timeout.
+        QueryError
+            If the API returns an error.
+        """
+        _args: list[Arg] = []
+        _ctx = self._select("choice", _args)
+        return await _ctx.execute(str)
+
+    async def id(self) -> str:
+        """A unique identifier for this PromptAnswer.
+
+        Note
+        ----
+        This is lazily evaluated, no operation is actually run.
+
+        Returns
+        -------
+        str
+            The `ID` scalar type represents a unique identifier, often used to
+            refetch an object or as key for a cache. The ID type appears in a
+            JSON response as a String; however, it is not intended to be
+            human-readable. When expected as an input type, any string (such
+            as `"4"`) or integer (such as `4`) input value will be accepted as
+            an ID.
+
+        Raises
+        ------
+        ExecuteTimeoutError
+            If the time to execute the query exceeds the configured timeout.
+        QueryError
+            If the API returns an error.
+        """
+        _args: list[Arg] = []
+        _ctx = self._select("id", _args)
+        return await _ctx.execute(str)
+
+    async def notes(self) -> str:
+        """Notes the user attached to their answer; may be empty.
+
+        .. caution::
+            Experimental: Prompt APIs are likely to change.
+
+        Returns
+        -------
+        str
+            The `String` scalar type represents textual data, represented as
+            UTF-8 character sequences. The String type is most often used by
+            GraphQL to represent free-form human-readable text.
+
+        Raises
+        ------
+        ExecuteTimeoutError
+            If the time to execute the query exceeds the configured timeout.
+        QueryError
+            If the API returns an error.
+        """
+        _args: list[Arg] = []
+        _ctx = self._select("notes", _args)
+        return await _ctx.execute(str)
+
+    async def other(self) -> str:
+        """The user's answer in their own words, instead of a choice; an empty
+        string when they made one.
+
+        .. caution::
+            Experimental: Prompt APIs are likely to change.
+
+        Returns
+        -------
+        str
+            The `String` scalar type represents textual data, represented as
+            UTF-8 character sequences. The String type is most often used by
+            GraphQL to represent free-form human-readable text.
+
+        Raises
+        ------
+        ExecuteTimeoutError
+            If the time to execute the query exceeds the configured timeout.
+        QueryError
+            If the API returns an error.
+        """
+        _args: list[Arg] = []
+        _ctx = self._select("other", _args)
+        return await _ctx.execute(str)
+
+
+@typecheck
 class Query(Root):
     """The root of the DAG."""
 
@@ -16528,6 +17292,45 @@ class Query(Root):
         ]
         _ctx = self._select("address", _args)
         return Address(_ctx)
+
+    def agent(self, handle: str) -> Agent:
+        """Look up a live agent by its runtime handle, in this session or any
+        other session of the engine.
+
+        The handle is the capability: any client of the engine that holds an
+        agent's handle may address it, as published on its loop span as
+        dagger.io/agent.id. Fails if the handle names no live agent: one that
+        was never spawned or restored, or whose owning session has ended. An
+        agent of this session is found first; otherwise a handle restored into
+        more than one other session is ambiguous, and refused.
+
+        The agent still lives in, and dies with, the session that spawned it:
+        messages sent from here are consumed by its loop in that session, and
+        traced there. The returned agent stays bound to that one instance;
+        once its session ends, it names no live agent, even if another session
+        restores the same handle. Verbs that exchange session-bound values
+        with an agent of another session (seed, snapshot, reseed, notify
+        across sessions) are not supported yet: read its conversation with
+        messages, transcript, lastReply and tokenUsage instead. Blocking waits
+        across sessions are not checked for deadlock cycles.
+
+        Unlike LLM.agent, which reconstructs an agent value without checking
+        it, this is the checked lookup.
+
+        .. caution::
+            Experimental: Agent APIs are likely to change.
+
+        Parameters
+        ----------
+        handle:
+            The opaque runtime handle minted by the spawn that created the
+            agent.
+        """
+        _args = [
+            Arg("handle", handle),
+        ]
+        _ctx = self._select("agent", _args)
+        return Agent(_ctx)
 
     def blob(
         self,
@@ -16563,6 +17366,7 @@ class Query(Root):
         source: Directory | None = None,
         sharing: CacheSharingMode | None = CacheSharingMode.SHARED,
         owner: str | None = "",
+        mergeable: bool | None = False,
     ) -> CacheVolume:
         """Constructs a cache volume for a given cache key.
 
@@ -16580,12 +17384,29 @@ class Query(Root):
             The user and group can either be an ID (1000:1000) or a name
             (foo:bar).
             If the group is omitted, it defaults to the same as the user.
+        mergeable:
+            Whether a file of one copy of this volume may be added to a copy
+            that lacks it.
+            When Dagger Cloud starts a check on a new engine, it fills the
+            volume from the copies that earlier runs saved. If this is true
+            and several copies are available, as when a check was split over
+            several engines, the volume gets the files of all of them. A file
+            that several copies have stays as the first copy has it.
+            Set it for volumes whose files stand alone: downloads, and caches
+            that store each entry under a hash.
+            Do not set it for volumes whose files have to match each other,
+            such as the incremental build state of tsc.
+            It is part of the volume's identity, as sharing and owner are: the
+            volume with this set and the volume with the same key without it
+            are two volumes. Adding it to a volume that has been used starts a
+            new, empty volume.
         """
         _args = [
             Arg("key", key),
             Arg("source", source, None),
             Arg("sharing", sharing, CacheSharingMode.SHARED),
             Arg("owner", owner, ""),
+            Arg("mergeable", mergeable, False),
         ]
         _ctx = self._select("cacheVolume", _args)
         return CacheVolume(_ctx)
@@ -16622,6 +17443,23 @@ class Query(Root):
         ]
         _ctx = self._select("container", _args)
         return Container(_ctx)
+
+    def container_registry_auth_provider(
+        self, socket: "Socket"
+    ) -> ContainerRegistryAuthProvider:
+        """Use a server on this socket to obtain container registry credentials
+        on demand.
+
+        Parameters
+        ----------
+        socket:
+            A socket serving dagger.registry.v1.ContainerRegistryAuth.
+        """
+        _args = [
+            Arg("socket", socket),
+        ]
+        _ctx = self._select("containerRegistryAuthProvider", _args)
+        return ContainerRegistryAuthProvider(_ctx)
 
     def current_function_call(self) -> FunctionCall:
         """The FunctionCall context that the SDK caller is currently executing
@@ -16859,6 +17697,7 @@ class Query(Root):
         http_auth_token: "Secret | None" = None,
         http_auth_header: "Secret | None" = None,
         experimental_service_host: "Service | None" = None,
+        http_auth_provider: GitHTTPAuthProvider | None = None,
     ) -> GitRepository:
         """Queries a Git repository.
 
@@ -16886,6 +17725,9 @@ class Query(Root):
             Secret used to populate the Authorization HTTP header
         experimental_service_host:
             A service which must be started before the repo is fetched.
+        http_auth_provider:
+            Ask this provider for HTTP credentials for this remote. Cannot be
+            combined with other authentication options.
         """
         _args = [
             Arg("url", url),
@@ -16896,9 +17738,24 @@ class Query(Root):
             Arg("httpAuthToken", http_auth_token, None),
             Arg("httpAuthHeader", http_auth_header, None),
             Arg("experimentalServiceHost", experimental_service_host, None),
+            Arg("httpAuthProvider", http_auth_provider, None),
         ]
         _ctx = self._select("git", _args)
         return GitRepository(_ctx)
+
+    def git_http_auth_provider(self, socket: "Socket") -> GitHTTPAuthProvider:
+        """Use a server on this socket to obtain Git HTTP credentials on demand.
+
+        Parameters
+        ----------
+        socket:
+            A socket serving dagger.git.v1.GitHTTPAuth.
+        """
+        _args = [
+            Arg("socket", socket),
+        ]
+        _ctx = self._select("gitHttpAuthProvider", _args)
+        return GitHTTPAuthProvider(_ctx)
 
     def host(self) -> Host:
         """Queries the host environment."""
@@ -17100,6 +17957,47 @@ class Query(Root):
         _ctx = self._select("node", _args)
         return await _ctx.execute_object(_NodeClient)
 
+    def prompt(
+        self,
+        message: str,
+        *,
+        key: str | None = None,
+    ) -> Prompt:
+        """Ask the user a question.
+
+        Nothing is asked until an answer is selected from the returned Prompt,
+        in the terminal of the client running the session, which shows who
+        asks: the agent, module and function, as the engine knows them.
+
+        Answers are remembered for the session, per asking module, message and
+        kind of answer (and, for a choice, the choices offered).
+
+        A module function that asks is never reused for another call. Calls on
+        an object it returns are cached by the function call, though: a
+        function returning an object built from an answer should declare a
+        per-session (or never) cache policy, so another session gets its own.
+
+        .. caution::
+            Experimental: Prompt APIs are likely to change.
+
+        Parameters
+        ----------
+        message:
+            The question, as Markdown.
+        key:
+            Remember answers beyond the session under this key, in the user's
+            configuration (prompt-answers.json in Dagger's configuration
+            directory, where they can be removed), for the asking module only.
+            The user is told so when asked.
+            Only modules loaded from git are remembered so; secrets never are.
+        """
+        _args = [
+            Arg("message", message),
+            Arg("key", key, None),
+        ]
+        _ctx = self._select("prompt", _args)
+        return Prompt(_ctx)
+
     def schema(self, json: JSON) -> "Schema":
         """Load a GraphQL introspection schema for merging.
 
@@ -17188,6 +18086,12 @@ class Query(Root):
         _ctx = self._select("serveModule", _args)
         await _ctx.execute()
 
+    def service(self) -> "Service":
+        """A service with no endpoints. Add endpoints with Service.withEndpoint."""
+        _args: list[Arg] = []
+        _ctx = self._select("service", _args)
+        return Service(_ctx)
+
     def set_secret(self, name: str, plaintext: str) -> "Secret":
         """Sets a secret given a user defined name to its plaintext and returns
         the secret.
@@ -17242,6 +18146,22 @@ class Query(Root):
         ]
         _ctx = self._select("setSessionTitle", _args)
         await _ctx.execute()
+
+    async def socket_listener(self) -> "SocketListener":
+        """Allocate a socket listener and return its ID. The SDK registers the
+        server separately.
+
+        Raises
+        ------
+        ExecuteTimeoutError
+            If the time to execute the query exceeds the configured timeout.
+        QueryError
+            If the API returns an error.
+        """
+        _args: list[Arg] = []
+        return await self._ctx.execute_sync(
+            self, "socketListener", _args, SocketListener
+        )
 
     def source_map(
         self,
@@ -17951,32 +18871,60 @@ class Secret(Type):
 
 @typecheck
 class Service(Type):
-    """A content-addressed service providing TCP connectivity."""
+    """A set of named endpoints with one lifecycle. The service starts
+    when a client needs one of its endpoints, and stops when no client
+    needs it."""
 
-    async def endpoint(
-        self,
-        *,
-        port: int | None = None,
-        scheme: str | None = "",
-    ) -> str:
-        """Retrieves an endpoint that clients can use to reach this container.
+    def endpoint_by_name(self, name: str) -> "ServiceEndpoint":
+        """The endpoint with this name.
 
-        If no port is specified, the first exposed port is used. If none exist
-        an error is returned.
+        Parameters
+        ----------
+        name:
+            The name of the endpoint. Example: "tcp-80"
+        """
+        _args = [
+            Arg("name", name),
+        ]
+        _ctx = self._select("endpointByName", _args)
+        return ServiceEndpoint(_ctx)
 
-        If a scheme is specified, a URL is returned. Otherwise, a host:port
-        pair is returned.
+    def endpoint_by_path(self, path: str) -> "ServiceEndpoint":
+        """The endpoint with this Unix socket binding path. Fails if no endpoint
+        or more than one endpoint matches.
+
+        Parameters
+        ----------
+        path:
+            The absolute path of the Unix socket on the service.
+        """
+        _args = [
+            Arg("path", path),
+        ]
+        _ctx = self._select("endpointByPath", _args)
+        return ServiceEndpoint(_ctx)
+
+    def endpoint_by_port(self, port: int) -> "ServiceEndpoint":
+        """The endpoint with this TCP binding port. Fails if no endpoint or more
+        than one endpoint matches.
 
         Parameters
         ----------
         port:
-            The exposed port number for the endpoint
-        scheme:
-            Return a URL with the given scheme, eg. http for http://
+            The TCP port on the service.
+        """
+        _args = [
+            Arg("port", port),
+        ]
+        _ctx = self._select("endpointByPort", _args)
+        return ServiceEndpoint(_ctx)
+
+    async def endpoints(self) -> list[str]:
+        """The names of the endpoints.
 
         Returns
         -------
-        str
+        list[str]
             The `String` scalar type represents textual data, represented as
             UTF-8 character sequences. The String type is most often used by
             GraphQL to represent free-form human-readable text.
@@ -17988,12 +18936,9 @@ class Service(Type):
         QueryError
             If the API returns an error.
         """
-        _args = [
-            Arg("port", port, None),
-            Arg("scheme", scheme, ""),
-        ]
-        _ctx = self._select("endpoint", _args)
-        return await _ctx.execute(str)
+        _args: list[Arg] = []
+        _ctx = self._select("endpoints", _args)
+        return await _ctx.execute(list[str])
 
     async def hostname(self) -> str:
         """Retrieves a hostname which can be used by clients to reach this
@@ -18123,6 +19068,7 @@ class Service(Type):
         *,
         ports: list[PortForward] | None = None,
         random: bool | None = False,
+        all_interfaces: bool | None = False,
     ) -> Void | None:
         """Creates a tunnel that forwards traffic from the caller's network to
         this service.
@@ -18135,6 +19081,9 @@ class Service(Type):
             service port.
         random:
             Bind each tunnel port to a random port on the host.
+        all_interfaces:
+            Listen on all host interfaces (0.0.0.0). Other machines can then
+            connect to the forwarded ports.
 
         Returns
         -------
@@ -18152,9 +19101,51 @@ class Service(Type):
         _args = [
             Arg("ports", [] if ports is None else ports, []),
             Arg("random", random, False),
+            Arg("allInterfaces", all_interfaces, False),
         ]
         _ctx = self._select("up", _args)
         await _ctx.execute()
+
+    def with_endpoint(
+        self,
+        name: str,
+        endpoint: "ServiceEndpoint",
+    ) -> Self:
+        """Add an endpoint, or replace the endpoint with this name.
+
+        The endpoint keeps its backend: services that share endpoints of one
+        container start that container one time.
+
+        Parameters
+        ----------
+        name:
+            The name of the endpoint. Use a-z, 0-9 and hyphens.
+        endpoint:
+            The endpoint.
+        """
+        _args = [
+            Arg("name", name),
+            Arg("endpoint", endpoint),
+        ]
+        _ctx = self._select("withEndpoint", _args)
+        return Service(_ctx)
+
+    def with_endpoint_name(self, old_name: str, new_name: str) -> Self:
+        """Rename an endpoint. The new name must not belong to another endpoint.
+
+        Parameters
+        ----------
+        old_name:
+            The current name of the endpoint.
+        new_name:
+            The new name of the endpoint. Use a-z, 0-9 and hyphens.
+        """
+        _args = [
+            Arg("oldName", old_name),
+            Arg("newName", new_name),
+        ]
+        _ctx = self._select("withEndpointName", _args)
+        return Service(_ctx)
 
     def with_hostname(self, hostname: str) -> Self:
         """Configures a hostname which can be used by clients within the session
@@ -18171,6 +19162,38 @@ class Service(Type):
         _ctx = self._select("withHostname", _args)
         return Service(_ctx)
 
+    def with_tcp_port(self, name: str, port: int) -> Self:
+        """Set the TCP binding port of an existing endpoint. The server port
+        stays the same.
+
+        Parameters
+        ----------
+        name:
+            The name of the endpoint.
+        port:
+            The port. 0 is a random port, only for Host.tunnel.
+        """
+        _args = [
+            Arg("name", name),
+            Arg("port", port),
+        ]
+        _ctx = self._select("withTcpPort", _args)
+        return Service(_ctx)
+
+    def without_endpoint(self, name: str) -> Self:
+        """Remove the endpoint with this name.
+
+        Parameters
+        ----------
+        name:
+            The name of the endpoint.
+        """
+        _args = [
+            Arg("name", name),
+        ]
+        _ctx = self._select("withoutEndpoint", _args)
+        return Service(_ctx)
+
     def with_(self, cb: Callable[["Service"], "Service"]) -> "Service":
         """Call the provided callable with current Service.
 
@@ -18180,8 +19203,229 @@ class Service(Type):
 
 
 @typecheck
+class ServiceEndpoint(Type):
+    """One way to connect to a service: a port, a unix socket, a stdio
+    server, or any socket. A backend serves it, and a binding puts it in a
+    network."""
+
+    async def app_protocol(self) -> str | None:
+        """The IANA service name of the protocol, for example "http". It gives
+        the URL scheme and the default TCP port.
+
+        Returns
+        -------
+        str | None
+            The `String` scalar type represents textual data, represented as
+            UTF-8 character sequences. The String type is most often used by
+            GraphQL to represent free-form human-readable text.
+
+        Raises
+        ------
+        ExecuteTimeoutError
+            If the time to execute the query exceeds the configured timeout.
+        QueryError
+            If the API returns an error.
+        """
+        _args: list[Arg] = []
+        _ctx = self._select("appProtocol", _args)
+        return await _ctx.execute(str | None)
+
+    async def forward_level(self) -> ForwardLevel:
+        """How a binding can forward the endpoint. Default: ANY_PROTOCOL. A UDP
+        port is always IP.
+
+        Returns
+        -------
+        ForwardLevel
+            How a binding can forward a service endpoint. Each level permits
+            less forwarding than the level before it.
+
+        Raises
+        ------
+        ExecuteTimeoutError
+            If the time to execute the query exceeds the configured timeout.
+        QueryError
+            If the API returns an error.
+        """
+        _args: list[Arg] = []
+        _ctx = self._select("forwardLevel", _args)
+        return await _ctx.execute(ForwardLevel)
+
+    async def id(self) -> str:
+        """A unique identifier for this ServiceEndpoint.
+
+        Note
+        ----
+        This is lazily evaluated, no operation is actually run.
+
+        Returns
+        -------
+        str
+            The `ID` scalar type represents a unique identifier, often used to
+            refetch an object or as key for a cache. The ID type appears in a
+            JSON response as a String; however, it is not intended to be
+            human-readable. When expected as an input type, any string (such
+            as `"4"`) or integer (such as `4`) input value will be accepted as
+            an ID.
+
+        Raises
+        ------
+        ExecuteTimeoutError
+            If the time to execute the query exceeds the configured timeout.
+        QueryError
+            If the API returns an error.
+        """
+        _args: list[Arg] = []
+        _ctx = self._select("id", _args)
+        return await _ctx.execute(str)
+
+    def socket(self) -> "Socket":
+        """The socket of the endpoint. Connect to it from native code, or mount
+        it with Container.withUnixSocket.
+
+        It fails at the forward level IP.
+        """
+        _args: list[Arg] = []
+        _ctx = self._select("socket", _args)
+        return Socket(_ctx)
+
+    async def tcp_port(self) -> int | None:
+        """The port of a TCP binding. 0 is a random port. Null is no TCP binding.
+
+        Default: the port of the server, or the port of appProtocol.
+
+        Returns
+        -------
+        int | None
+            The `Int` scalar type represents non-fractional signed whole
+            numeric values. Int can represent values between -(2^31) and 2^31
+            - 1.
+
+        Raises
+        ------
+        ExecuteTimeoutError
+            If the time to execute the query exceeds the configured timeout.
+        QueryError
+            If the API returns an error.
+        """
+        _args: list[Arg] = []
+        _ctx = self._select("tcpPort", _args)
+        return await _ctx.execute(int | None)
+
+    async def unix_path(self) -> str | None:
+        """The path of a unix socket binding. Null is no unix socket binding.
+
+        Default: the path of the server, for a unix socket.
+
+        Returns
+        -------
+        str | None
+            The `String` scalar type represents textual data, represented as
+            UTF-8 character sequences. The String type is most often used by
+            GraphQL to represent free-form human-readable text.
+
+        Raises
+        ------
+        ExecuteTimeoutError
+            If the time to execute the query exceeds the configured timeout.
+        QueryError
+            If the API returns an error.
+        """
+        _args: list[Arg] = []
+        _ctx = self._select("unixPath", _args)
+        return await _ctx.execute(str | None)
+
+    def with_app_protocol(self, protocol: str) -> Self:
+        """Set the IANA service name of the protocol.
+
+        Parameters
+        ----------
+        protocol:
+            The IANA service name. Example: "http"
+        """
+        _args = [
+            Arg("protocol", protocol),
+        ]
+        _ctx = self._select("withAppProtocol", _args)
+        return ServiceEndpoint(_ctx)
+
+    def with_forward_level(self, level: ForwardLevel) -> Self:
+        """Set how a binding can forward the endpoint. A setting that breaks the
+        level fails.
+
+        Parameters
+        ----------
+        level:
+            The forward level.
+        """
+        _args = [
+            Arg("level", level),
+        ]
+        _ctx = self._select("withForwardLevel", _args)
+        return ServiceEndpoint(_ctx)
+
+    def with_tcp_port(self, port: int) -> Self:
+        """Set the port of a TCP binding.
+
+        Parameters
+        ----------
+        port:
+            The port. 0 is a random port, only for Host.tunnel.
+        """
+        _args = [
+            Arg("port", port),
+        ]
+        _ctx = self._select("withTcpPort", _args)
+        return ServiceEndpoint(_ctx)
+
+    def with_unix_path(self, path: str) -> Self:
+        """Set the path of a unix socket binding.
+
+        Parameters
+        ----------
+        path:
+            The absolute path. Example: "/run/docker.sock"
+        """
+        _args = [
+            Arg("path", path),
+        ]
+        _ctx = self._select("withUnixPath", _args)
+        return ServiceEndpoint(_ctx)
+
+    def without_tcp_port(self) -> Self:
+        """Remove the TCP binding."""
+        _args: list[Arg] = []
+        _ctx = self._select("withoutTcpPort", _args)
+        return ServiceEndpoint(_ctx)
+
+    def without_unix_path(self) -> Self:
+        """Remove the unix socket binding."""
+        _args: list[Arg] = []
+        _ctx = self._select("withoutUnixPath", _args)
+        return ServiceEndpoint(_ctx)
+
+    def with_(
+        self, cb: Callable[["ServiceEndpoint"], "ServiceEndpoint"]
+    ) -> "ServiceEndpoint":
+        """Call the provided callable with current ServiceEndpoint.
+
+        This is useful for reusability and readability by not breaking the calling chain.
+        """
+        return cb(self)
+
+
+@typecheck
 class Socket(Type):
-    """A Unix or TCP/IP socket that can be mounted into a container."""
+    """A Unix or TCP/IP socket that can be mounted into a container, or
+    that a client can connect to."""
+
+    def as_service_endpoint(self) -> ServiceEndpoint:
+        """An endpoint that connects to this socket. Add it to a service with
+        Service.withEndpoint.
+        """
+        _args: list[Arg] = []
+        _ctx = self._select("asServiceEndpoint", _args)
+        return ServiceEndpoint(_ctx)
 
     async def id(self) -> str:
         """A unique identifier for this Socket.
@@ -18210,6 +19454,48 @@ class Socket(Type):
         _args: list[Arg] = []
         _ctx = self._select("id", _args)
         return await _ctx.execute(str)
+
+
+@typecheck
+class SocketListener(Type):
+    """The right to serve a socket in this session. Share its socket with
+    clients."""
+
+    async def id(self) -> str:
+        """A unique identifier for this SocketListener.
+
+        Note
+        ----
+        This is lazily evaluated, no operation is actually run.
+
+        Returns
+        -------
+        str
+            The `ID` scalar type represents a unique identifier, often used to
+            refetch an object or as key for a cache. The ID type appears in a
+            JSON response as a String; however, it is not intended to be
+            human-readable. When expected as an input type, any string (such
+            as `"4"`) or integer (such as `4`) input value will be accepted as
+            an ID.
+
+        Raises
+        ------
+        ExecuteTimeoutError
+            If the time to execute the query exceeds the configured timeout.
+        QueryError
+            If the API returns an error.
+        """
+        _args: list[Arg] = []
+        _ctx = self._select("id", _args)
+        return await _ctx.execute(str)
+
+    def socket(self) -> Socket:
+        """The socket that clients can connect to. It does not grant the right to
+        serve.
+        """
+        _args: list[Arg] = []
+        _ctx = self._select("socket", _args)
+        return Socket(_ctx)
 
 
 @typecheck
@@ -19012,8 +20298,8 @@ class Workspace(Type):
         Parameters
         ----------
         include:
-            Only include artifacts matching these path patterns, as with
-            checks and services. A path selects that path and its children.
+            Include whole matrix addresses or path patterns. A path selects
+            itself and its children.
         """
         _args = [
             Arg("include", include, None),
@@ -19712,6 +20998,9 @@ class Workspace(Type):
         ----------
         pattern:
             The text to match.
+            A pattern matching too much fails the search: more than 2000
+            results without a limit, or results over about 8 MiB with or
+            without one (see limit).
         paths:
             Directory or file paths to search
         globs:
@@ -19732,7 +21021,11 @@ class Workspace(Type):
         files_only:
             Only return matching files, not lines and content
         limit:
-            Limit the number of results to return
+            Limit the number of results to return.
+            Without a limit, a search matching more than 2000 results fails; a
+            limit replaces that cap, truncating the results instead. Either
+            way, a search whose results (paths, matched lines and submatches)
+            exceed about 8 MiB fails.
         """
         _args = [
             Arg("pattern", pattern),
@@ -19852,7 +21145,12 @@ class Workspace(Type):
         Missing author fields are resolved from Git config in the calling
         client's working directory at commit time, then recorded explicitly
         for reproducible commits. Unconfigured fields default to Dagger and
-        dagger@localhost.
+        dagger@localhost. When a module or an agent commits, that identity is
+        used only with the owner's approval; if it is denied or cannot be
+        asked, the commit is attributed to the agent that asked, as
+        <agent>@<trace ID> named for the agent (for a module without an agent,
+        the module's name; otherwise dagger), or as Dagger <dagger@localhost>
+        outside a trace.
 
         Parameters
         ----------
@@ -19868,11 +21166,14 @@ class Workspace(Type):
             commits.
         author_name:
             Author and committer name. Defaults to git config user.name in the
-            calling client's working directory, otherwise Dagger.
+            calling client's working directory, otherwise Dagger. A module or
+            agent gets that default only with the owner's approval, otherwise
+            the asking agent's name.
         author_email:
             Author and committer email. Defaults to git config user.email in
             the calling client's working directory, otherwise
-            dagger@localhost.
+            dagger@localhost. A module or agent gets that default only with
+            the owner's approval, otherwise <agent>@<trace ID>.
         signoff:
             Add a Signed-off-by trailer using the commit author's name and
             email.
@@ -19911,9 +21212,12 @@ class Workspace(Type):
 
         Cherry-picks preserve the source author and author date, use the
         calling client's Git config for committer identity, and reuse the
-        source committer date for reproducible hashes. Origin trailers track
-        cherry-picked commits. Divergent merge commits require manual
-        integration.
+        source committer date for reproducible hashes. When a module or an
+        agent pulls, that identity is used only with the owner's approval,
+        otherwise the commits are attributed to the agent that asked (see
+        withCommit); a fast-forward commits nothing and needs no committer.
+        Origin trailers track cherry-picked commits. Divergent merge commits
+        require manual integration.
 
         Parameters
         ----------
@@ -21447,11 +22751,11 @@ class WorkspaceSDK(Type):
         _ctx = self._select("clients", _args)
         return await _ctx.execute_object_list(WorkspaceModule)
 
-    def generate(self) -> Changeset:
+    def generate(self) -> Generator:
         """Generate the modules and clients managed by this SDK."""
         _args: list[Arg] = []
         _ctx = self._select("generate", _args)
-        return Changeset(_ctx)
+        return Generator(_ctx)
 
     async def id(self) -> str:
         """A unique identifier for this WorkspaceSDK.
@@ -21584,7 +22888,7 @@ __all__ = [
     "ArtifactDimension",
     "ArtifactDimensionKey",
     "ArtifactDimensionKind",
-    "ArtifactPath",
+    "ArtifactMatrix",
     "Artifacts",
     "BuildArg",
     "Bytes",
@@ -21602,6 +22906,7 @@ __all__ = [
     "CollectionTypeDef",
     "Command",
     "Container",
+    "ContainerRegistryAuthProvider",
     "CurrentModule",
     "DiffStat",
     "DiffStatKind",
@@ -21622,6 +22927,7 @@ __all__ = [
     "FieldTypeDef",
     "File",
     "FileType",
+    "ForwardLevel",
     "Function",
     "FunctionArg",
     "FunctionCachePolicy",
@@ -21632,6 +22938,7 @@ __all__ = [
     "GitBundle",
     "GitBundleRef",
     "GitCommit",
+    "GitHTTPAuthProvider",
     "GitPushDisposition",
     "GitPushResult",
     "GitRef",
@@ -21640,6 +22947,7 @@ __all__ = [
     "HTTPState",
     "HealthcheckConfig",
     "Host",
+    "HostTunnel",
     "Identifier",
     "IdentifierWord",
     "IdentifierWordKind",
@@ -21677,6 +22985,8 @@ __all__ = [
     "Platform",
     "Port",
     "PortForward",
+    "Prompt",
+    "PromptAnswer",
     "Query",
     "RegistryProtocol",
     "RemoteGitMirror",
@@ -21688,7 +22998,10 @@ __all__ = [
     "SearchSubmatch",
     "Secret",
     "Service",
+    "ServiceEndpoint",
     "Socket",
+    "SocketListener",
+    "SocketServer",
     "SourceMap",
     "Stat",
     "Syncer",

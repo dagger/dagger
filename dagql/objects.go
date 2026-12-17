@@ -832,7 +832,11 @@ func (r ObjectResult[T]) call(
 	if field.Spec.Trivial {
 		ctx = ContextWithTrivialField(ctx)
 	}
-	if s.telemetry != nil && !field.Spec.NoTelemetry {
+	// A call of a field that shows no span reaches telemetry when it caches,
+	// to report its cache decision, which the remote cache can't learn from
+	// any other source: it knows only the calls telemetry reports.
+	if s.telemetry != nil && (!field.Spec.NoTelemetry || !req.DoNotCache) {
+		req.NoTelemetry = field.Spec.NoTelemetry
 		prevSpan := trace.SpanContextFromContext(ctx)
 		if wcprof.Enabled(ctx) {
 			// the call's native op ends after the telemetry below completes
@@ -867,7 +871,9 @@ func (r ObjectResult[T]) call(
 	}
 
 	res, err = cache.GetOrInitCall(ctx, clientMetadata.SessionID, s, req, func(ctx context.Context) (AnyResult, error) {
-		val, err := field.Func(ctx, r, inputArgs, view)
+		// Only a miss gets here, and the field's value keeps copies of the
+		// inputs' strings and never slices of the request's text.
+		val, err := field.Func(ctx, r, detachInputs(inputArgs), view)
 		if err != nil {
 			return nil, err
 		}
@@ -1126,9 +1132,13 @@ type FieldSpec struct {
 	// LoadReplayable enforces it; ordinary loading and caching are unchanged.
 	NotReplayable string
 
-	// NoTelemetry suppresses telemetry (AroundFunc) for this field.
-	// Used for workspace main proxies that delegate to real fields which
-	// emit their own telemetry.
+	// NoTelemetry shows no span for a call of this field: the workspace main
+	// proxies, which delegate to real fields that emit their own telemetry,
+	// and a check's cached run, which the check's own span stands for.
+	// A call that caches is still reported (CallRequest.NoTelemetry), on a
+	// span no view shows and that parents no other, because the remote cache
+	// learns calls only from what telemetry reports. A call that doesn't
+	// cache is not.
 	NoTelemetry bool
 
 	// DeduplicateTelemetry keeps session span deduplication for uncached
@@ -1698,9 +1708,10 @@ func (fields Fields[T]) Install(server *Server) {
 		case String, Int, Float, Boolean:
 			if spec.DoNotCache == "" {
 				spec.DoNotCache = "Scalar getters only read their receiver"
-				spec.DeduplicateTelemetry = true
 			}
 		}
+		// As in DoNotCacheRead: a reflected field only reads its receiver.
+		spec.DeduplicateTelemetry = spec.DoNotCache != ""
 
 		fields = append(fields, Field[T]{
 			Spec: spec,
@@ -1780,6 +1791,16 @@ func (field Field[T]) DoNotCache(reason string, paras ...string) Field[T] {
 		panic("cannot call on extended field")
 	}
 	field.Spec.DoNotCache = FormatDescription(append([]string{reason}, paras...)...)
+	return field
+}
+
+// DoNotCacheRead marks a field that only reads its receiver as not to be
+// stored in the cache, for the given reason why. A DoNotCache field may do
+// something new on every call, so each call shows; a read does not, and still
+// shows once per session.
+func (field Field[T]) DoNotCacheRead(reason string) Field[T] {
+	field = field.DoNotCache(reason)
+	field.Spec.DeduplicateTelemetry = true
 	return field
 }
 

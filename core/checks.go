@@ -15,6 +15,11 @@ import (
 )
 
 // Check is a deferred assertion and its outcome.
+//
+// The Check a module function plans holds no Workspace, so every client that
+// plans the same function shares it. A caller's label of it (see
+// Check.__withAddress) holds the workspace that caller planned it in, and the
+// plan under it as Unaddressed.
 type Check struct {
 	Assertion       dagql.Nullable[dagql.String]                   `field:"true" doc:"The assertion that is false when this check fails."`
 	Report          dagql.Nullable[dagql.ObjectResult[*Directory]] `field:"true" doc:"An optional report produced by the check."`
@@ -35,6 +40,7 @@ type Check struct {
 	Error           dagql.Nullable[dagql.ObjectResult[*Error]]
 	StaleGenerator  string
 	StalePatch      string
+	Stale           bool
 }
 
 func (c *Check) ResultScope() dagql.ResultScope {
@@ -83,9 +89,7 @@ func (c *Check) Run(ctx context.Context) (*Check, error) {
 			if failure == nil && !empty {
 				// Stale: running the generator is what fixes this check. Not
 				// when the generator itself failed, which it would just repeat.
-				if uri, err := c.Generator.Self().Artifact.URI(ArtifactURIOpts{DimensionKeys: true}); err == nil {
-					c.StaleGenerator = uri
-				}
+				c.Stale = true
 				c.StalePatch = summarizePatch(ctx, srv, changes, stalePatchLimits)
 				failure = fmt.Errorf("generated files are not up to date")
 			}
@@ -107,9 +111,9 @@ func (c *Check) Run(ctx context.Context) (*Check, error) {
 // ReportResult emits the retained outcome on this execution request's span.
 // The cached __run call can have a different trace context. Keep its bounded
 // patch text, rather than the changeset or workspace, for this report.
-func (c *Check) ReportResult(ctx context.Context, cached bool) {
-	if c.StaleGenerator != "" {
-		trace.SpanFromContext(ctx).SetAttributes(attribute.String(telemetryattrs.CheckGeneratorAttr, c.StaleGenerator))
+func (c *Check) ReportResult(ctx context.Context, cached bool, generatorAddress string) {
+	if c.Stale && generatorAddress != "" {
+		trace.SpanFromContext(ctx).SetAttributes(attribute.String(telemetryattrs.CheckGeneratorAttr, generatorAddress))
 	}
 	if cached && c.Error.Valid && ctx.Err() == nil {
 		// A fresh run's exec output rolls up into this span. A cached failure

@@ -211,6 +211,26 @@ func NormalizeGitRemote(remote string) string {
 	return strings.ToLower(host) + "/" + path
 }
 
+// PinnedGitAddress returns the workspace path and commit used in absolute DAG links.
+func PinnedGitAddress(address, commit string) (string, string, error) {
+	urls, err := gitutil.ParseCloneURL(address)
+	if err != nil {
+		return "", "", fmt.Errorf("workspace %s has no Git address", address)
+	}
+	location := urls[0]
+	path := NormalizeGitRemote(location.Remote())
+	if path == "" {
+		return "", "", fmt.Errorf("workspace %s has no Git address", address)
+	}
+	if !gitutil.IsCommitSHA(commit) && location.Fragment != nil {
+		commit = location.Fragment.Ref
+	}
+	if !gitutil.IsCommitSHA(commit) {
+		return "", "", fmt.Errorf("workspace %s is not pinned to a commit", address)
+	}
+	return path, commit, nil
+}
+
 // GitRemoteURL extracts the URL of the named remote from git config file
 // contents (.git/config format, with any includes already expanded — see
 // ResolveGitConfigIncludes). Like `git config --get`, the last value wins

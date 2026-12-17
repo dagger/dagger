@@ -57,9 +57,13 @@ const (
 	lookupTimeout = 30 * time.Second
 
 	// Reconnection backoff: from backoffMin, doubling to backoffMax, each
-	// wait moved by up to backoffJitter of itself either way.
+	// wait moved by up to backoffJitter of itself either way. The cap is
+	// short because a dial to a service that is down gets a 503 and costs
+	// almost nothing, while every second the engine waits after the service
+	// is back is one its check runs without the service's set restore and
+	// lookups.
 	backoffMin    = time.Second
-	backoffMax    = 30 * time.Second
+	backoffMax    = 3 * time.Second
 	backoffJitter = 0.2
 
 	// helloTimeout bounds the wait for welcome after dialling.
@@ -88,6 +92,20 @@ type Config struct {
 	// engine always sets it; a test that serves no lookups leaves it off.
 	Lookups bool
 }
+
+// RefusedError is the error of a part of a set file that the cache refused
+// whole, because a held row in it names a value the cache doesn't hold. A
+// refusal commits nothing, and a part is a closed bundle (every row it
+// references is one of its own, or a held row the cache checks against what
+// it holds), so the file's other parts still merge: a later part that names
+// a record of the refused part as a held row is refused on its own.
+type RefusedError struct {
+	Err error
+}
+
+func (e *RefusedError) Error() string { return e.Err.Error() }
+
+func (e *RefusedError) Unwrap() error { return e.Err }
 
 // Adapter is the engine's side of the service's requests: its cache
 // operations by entry number, and the renewal mailbox.
@@ -127,7 +145,9 @@ type Adapter interface {
 	// as for Merge: the rows the part lands on join them. source names the
 	// set file, for the log of a record whose payload fails at its first use.
 	// It also returns how long the part's merge waited behind the merges that
-	// answer lookups before it began.
+	// answer lookups before it began. A part the cache refused whole, for
+	// held rows it doesn't hold, committed nothing: its error is a
+	// RefusedError.
 	RestorePart(ctx context.Context, part dagql.ValueBundle, checked *dagql.CheckedValues, unretained []dagql.TransferOrdinal, known *dagql.KnownRows, source string) (dagql.MergeReply, time.Duration, error)
 	// PlanPartFetch plans a fetch ahead of entry number's part, or the whole
 	// entry when part is empty (dagql.Cache.PlanPartFetch).
@@ -162,6 +182,15 @@ type Adapter interface {
 	// TakeReadyRoots waits until some of the roots exports left out busy can
 	// be captured, and returns their numbers, for Ready.
 	TakeReadyRoots(ctx context.Context) ([]uint64, error)
+	// FillVolumes starts filling the engine's cache volumes from the copies
+	// the service sent (protocol.FillVolumes), and returns at once: the
+	// fills go on in the background, as long as the engine's integration
+	// does. get downloads ranges of the copies' objects.
+	FillVolumes(copies []protocol.VolumeCopy, get VolumeGetter)
+	// TakeVolumeSave waits for the next copy of a cache volume the engine
+	// wants the service to keep. The connection sends it, and ends the save
+	// with its Done.
+	TakeVolumeSave(ctx context.Context) (*VolumeSave, error)
 }
 
 // SettleState is where the engine stands in settling with the service.
@@ -218,6 +247,7 @@ type settings struct {
 	dial       func(context.Context) (wsConn, error)
 	put        func(ctx context.Context, url string, body io.Reader, size int64) error
 	getFile    func(context.Context, protocol.SetFileSegment) ([]byte, fetchTiming, error)
+	getVolume  VolumeGetter
 	decode     func([]byte) (dagql.ValueBundle, error)
 	peakRSS    func() int64
 	maxMessage int
@@ -240,6 +270,7 @@ func newSettings(cfg Config) *settings {
 		Config:        cfg,
 		put:           httpPut(uploadClient(uploadResponseTimeout), uploadIdleTimeout),
 		getFile:       getSetFile(&http.Client{}, restoreIdleTimeout),
+		getVolume:     getVolumeRange(volumeClient(), volumeIdleTimeout),
 		decode:        decodePart,
 		peakRSS:       PeakResident,
 		maxMessage:    protocol.MaxMessageBytes,

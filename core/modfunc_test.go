@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"testing"
 
+	"github.com/dagger/dagger/core/workspace"
 	"github.com/dagger/dagger/dagql"
 	"github.com/dagger/dagger/engine"
 	"github.com/stretchr/testify/require"
@@ -340,4 +341,65 @@ func TestModuleFunctionReceiverConvertedPerArtifactView(t *testing.T) {
 		require.Equal(t, string(want), string(got), "each view must receive its own filtered receiver")
 		require.Equal(t, []any{key}, direct["Keys"])
 	}
+}
+
+func TestEnvSettingName(t *testing.T) {
+	dag := newTypeDefTestDag(t)
+	arg := func(name string, def *TypeDef) *FunctionArg {
+		return &FunctionArg{Name: name, TypeDef: newTypeDefDetachedResult(t, dag, name, def)}
+	}
+	listOf := func(name string, elem *FunctionArg) *FunctionArg {
+		list := newTypeDefDetachedResult(t, dag, name+"Elem", &ListTypeDef{ElementTypeDef: elem.TypeDef})
+		return arg(name, (&TypeDef{}).WithListOf(list))
+	}
+	str := arg("str", (&TypeDef{}).WithKind(TypeDefKindString))
+	secret := arg("secret", (&TypeDef{}).WithObjectTypeDef(
+		newTypeDefDetachedResult(t, dag, "secretObj", NewObjectTypeDef("Secret", "", nil)),
+	))
+
+	for _, tc := range []struct {
+		arg  *FunctionArg
+		val  any
+		want string
+	}{
+		{str, "env://REGION", "REGION"},
+		{listOf("strs", str), "env://TAGS", "TAGS"},
+		{str, "eu", ""},
+		{str, "env://", ""},
+		{str, int64(3), ""},
+		{str, nil, ""},
+		// Object settings keep reading env:// as a secret address.
+		{secret, "env://TOKEN", ""},
+		{listOf("secrets", secret), "env://TOKEN", ""},
+	} {
+		name, ok := envSettingName(tc.arg, tc.val)
+		require.Equal(t, tc.want, name, "%s = %v", tc.arg.Name, tc.val)
+		require.Equal(t, tc.want != "", ok, "%s = %v", tc.arg.Name, tc.val)
+	}
+}
+
+func TestLookupConfigPreservesSettingKey(t *testing.T) {
+	settings := map[string]any{"GO_BASE": "original", "goBase": "graphql"}
+	key, value, found := lookupConfigCaseInsensitive(settings, "go_base", "goBase")
+	require.True(t, found)
+	require.Equal(t, "GO_BASE", key)
+	require.Equal(t, "original", value)
+}
+
+func TestSettingLocation(t *testing.T) {
+	const config = `[modules.consumer.settings]
+go_base = "dag://provider/base"
+files = ["dag://provider/first", "dag://provider/second"]
+[env.dev.modules.consumer.settings]
+go_base = "dag://provider/base"
+`
+	locate := func(env, key, value string) string {
+		source := workspace.FindSettingSource([]byte(config), nil, env, "consumer", key)
+		return settingLocation("dagger.toml", source, value)
+	}
+	require.Equal(t, "dagger.toml:2", locate("", "go_base", "dag://provider/base"))
+	require.Equal(t, "dagger.toml:5", locate("dev", "go_base", "dag://provider/base"))
+	require.Equal(t, "env.dev.modules.consumer.settings.go_base", locate("dev", "go_base", "dag://other/base"))
+	require.Equal(t, "dagger.toml:3", locate("dev", "files", `["dag://provider/first","dag://provider/second"]`))
+	require.Equal(t, "modules.consumer.settings.files", locate("dev", "files", `["dag://provider/second"]`))
 }

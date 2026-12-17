@@ -254,3 +254,90 @@ async def test_service_start_stop(alpine_image: str):
         await svc.stop()
 
     assert out == "foobar"
+
+
+async def test_socket(alpine_image: str):
+    from dagger import socket
+
+    server = (
+        dag.container().from_(alpine_image).as_stdio_server(args=["tr", "a-z", "A-Z"])
+    )
+    async with await socket.dial(server.socket()) as stream:
+        await stream.send(b"hello")
+        await stream.send_eof()
+        assert b"".join([data async for data in stream]) == b"HELLO"
+
+
+async def test_socket_forward(alpine_image: str):
+    import anyio
+    from anyio.abc import SocketAttribute
+
+    from dagger import socket
+
+    sock = dag.container().from_(alpine_image).as_stdio_server(args=["cat"]).socket()
+    listener = await anyio.create_tcp_listener(local_host="127.0.0.1")
+    port = listener.extra(SocketAttribute.local_port)
+    with anyio.fail_after(30):
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(socket.forward, listener, sock)
+            async with await anyio.connect_tcp("127.0.0.1", port) as client:
+                await client.send(b"hello")
+                await client.send_eof()
+                assert b"".join([data async for data in client]) == b"hello"
+            tg.cancel_scope.cancel()
+
+
+async def test_socket_listen(alpine_image: str):
+    import anyio
+
+    from dagger import socket
+
+    async def serve_http(listener):
+        async with await listener.accept() as conn:
+            assert (await conn.receive()).startswith(b"GET ")
+            await conn.send(b"HTTP/1.0 200 OK\r\nContent-Length: 5\r\n\r\nhello")
+            await conn.send_eof()
+
+    async def reply(listener):
+        async with await listener.accept() as conn:
+            await conn.send(b"ready")
+            await conn.send_eof()
+            assert b"".join([data async for data in conn]) == b"reply"
+
+    with anyio.fail_after(45):
+        web = await dag.socket_listener()
+        other = await dag.socket_listener()
+        sock = web.socket()
+        before = await sock.id()
+        listener_id = await web.id()
+        assert before != listener_id
+        assert listener_id != await other.id()
+        async with (
+            await socket.listen(web) as first,
+            await socket.listen(other) as second,
+            anyio.create_task_group() as group,
+        ):
+            group.start_soon(serve_http, first)
+            group.start_soon(reply, second)
+            svc = dag.service().with_endpoint(
+                "http", web.socket().as_service_endpoint().with_tcp_port(8000)
+            )
+            async with await socket.dial(other.socket()) as client:
+                assert b"".join([data async for data in client]) == b"ready"
+                await client.send(b"reply")
+                await client.send_eof()
+            out = await (
+                dag.container()
+                .from_(alpine_image)
+                .with_service_binding("app", svc)
+                .with_exec(["wget", "-qO-", "http://app:8000"])
+                .stdout()
+            )
+            assert out == "hello"
+        with pytest.raises(socket.SocketError, match="no server"):
+            await socket.dial(sock)
+        async with await socket.listen(web):
+            assert await web.id() == listener_id
+            assert await web.socket().id() == before
+        with pytest.raises(TypeError, match="Expected a SocketListener"):
+            await socket.listen(sock)  # type: ignore[arg-type]

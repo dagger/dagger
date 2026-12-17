@@ -3,7 +3,6 @@ package schema
 import (
 	"context"
 	"fmt"
-	"strings"
 	"testing"
 
 	"github.com/dagger/dagger/core"
@@ -655,9 +654,7 @@ func TestComposeNestedSibling(t *testing.T) {
 	composed := composeExpertise(t, ctx, srv, seed, composer)
 	require.Equal(t, []string{"fixture prompt", "sibling composer"}, messageTexts(composed.Self()))
 	want := identities(composed)
-	require.Len(t, want, 2)
-	require.True(t, strings.HasSuffix(want[0], "/composeSibling"), "the nested entry is recorded after its composer: %v", want)
-	require.True(t, strings.HasSuffix(want[1], "/contribute"), "the nested entry is recorded after its composer: %v", want)
+	require.Equal(t, []string{"dag://#Query.composeSibling", "dag://#Query.contribute"}, want)
 	require.Empty(t, composed.Self().ComposingExpertise)
 	require.Equal(t, 2, runs)
 

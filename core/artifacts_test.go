@@ -53,7 +53,7 @@ func TestArtifactCurrentSpellingExecutesLegacyField(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, selected.Entries, 1)
 	require.Equal(t, []string{"e2e-tests/e2e-test"}, selected.Selector.Paths)
-	require.Equal(t, "dag://e2e-tests/e2e-test", selected.URI())
+	require.Equal(t, "dag://e2e-tests/e2e-test", mustSelectionURI(t, selected))
 	requireRoundTrip(t, all, selected)
 	var output dagql.String
 	require.NoError(t, selected.Entries[0].Node.DagqlValue(ctx, &output))
@@ -87,9 +87,9 @@ func TestArtifactCollectionCurrentSpelling(t *testing.T) {
 	require.Len(t, nodes, 2, "finite collection and item schema")
 	dim := nodes[1].CollectionDimension
 	require.NotNil(t, dim)
-	require.Equal(t, "/e2e-tests/k8s-clusters", dim.Identifier)
+	require.Equal(t, "Items", dim.Identifier)
 	require.Equal(t, "e2e-tests-k8s-cluster", dim.Name)
-	require.Equal(t, "e2e-tests-k8s-clusters-k8s-cluster", dim.QualifiedName)
+	require.Equal(t, "Items", dim.QualifiedName)
 	require.Equal(t, "E2ETestsK8SCluster", dim.ItemType, "GraphQL type remains untouched")
 	// Workspace discovery qualifies the tree after its dimensions are built.
 	root.Parent = &ModTreeNode{}
@@ -192,7 +192,7 @@ func TestArtifactCanonicalPatterns(t *testing.T) {
 	selected, err = selected.FilterPattern("*/k8s-cluster")
 	require.NoError(t, err)
 	require.Equal(t, []string{"e2e-tests/k8s-cluster"}, selected.Selector.Paths)
-	require.NotContains(t, selected.URI(), "{")
+	require.NotContains(t, mustSelectionURI(t, selected), "{")
 	requireRoundTrip(t, all, selected)
 	empty, err := selected.FilterPattern("other/*")
 	require.NoError(t, err)
@@ -221,7 +221,7 @@ func TestArtifactQuestionMarkPatternURIRoundTrip(t *testing.T) {
 	selected, err := all.FilterPattern("scan?")
 	require.NoError(t, err)
 	require.Len(t, selected.Entries, 2)
-	address, err := dagaddress.Parse(selected.URI())
+	address, err := dagaddress.Parse(mustSelectionURI(t, selected))
 	require.NoError(t, err)
 	replayed, err := all.FilterURI(address)
 	require.NoError(t, err)
@@ -249,7 +249,7 @@ func TestArtifactAbsoluteURI(t *testing.T) {
 					Workspace: dagql.ObjectResult[*Workspace]{Result: ws},
 					Path:      []string{"base"},
 				}
-				uri, err := artifact.URI(ArtifactURIOpts{Absolute: true})
+				uri, err := artifact.URI(true)
 				require.NoError(t, err)
 				address := "github.com/acme/repo"
 				if subdir != "" {
@@ -264,11 +264,11 @@ func TestArtifactAbsoluteURI(t *testing.T) {
 func TestArtifactWithoutWorkspace(t *testing.T) {
 	bound := &Artifact{ModuleName: "roster", Path: []string{"roster", "members"}, TypeName: "Directory"}
 	// No absolute address: it names a workspace.
-	_, err := bound.URI(ArtifactURIOpts{Absolute: true})
+	_, err := bound.URI(true)
 	require.ErrorContains(t, err, "has no absolute address")
-	uri, err := bound.URI(ArtifactURIOpts{DimensionKeys: true, TypeAssertion: true})
+	uri, err := bound.URI(false)
 	require.NoError(t, err)
-	require.Equal(t, "dag+directory://?directory=roster/members", uri)
+	require.Equal(t, "dag://roster/members?type:Directory=/roster/members", uri)
 	// Evaluated in the caller's context, which is left as is.
 	ctx := t.Context()
 	evalCtx, err := bound.WorkspaceContext(ctx)
@@ -310,4 +310,15 @@ func TestArtifactParentDirectivesAreImmediate(t *testing.T) {
 	require.Len(t, excluded.Entries, 2)
 	require.Equal(t, []string{"child", "grandchild"}, excluded.Entries[0].Path)
 	require.Equal(t, []string{"load"}, excluded.Entries[1].Path)
+
+	artifacts.Entries = append(artifacts.Entries, &Artifact{Path: []string{"child"}, Node: grandchild})
+	_, err := artifacts.FilterParentDirectives([]string{"generate"}, false).URI()
+	require.ErrorContains(t, err, "only some artifacts at the same path")
+}
+
+func mustSelectionURI(t *testing.T, a *Artifacts) string {
+	t.Helper()
+	uri, err := a.URI()
+	require.NoError(t, err)
+	return uri
 }

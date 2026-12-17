@@ -385,6 +385,17 @@ func changesetDeltaExceeds(ctx context.Context, beforeDir, afterDir string, laye
 	return exceeded, nil
 }
 
+// copyDifferences is Changeset.CopyDifferences over mounted trees.
+func copyDifferences(ctx context.Context, beforeDir, afterDir string, layers *fsdiff.LayerDelta) ([]string, error) {
+	delta, err := collectChangesetDelta(ctx, beforeDir, afterDir, layers)
+	if err != nil {
+		return nil, fmt.Errorf("collect delta: %w", err)
+	}
+	// The candidates unverified: what makes a file's copy differ is more than
+	// what makes it modified to Git.
+	return slices.Concat(delta.addedFiles, delta.addedDirs, delta.modifiedCandidates, delta.removedFiles, delta.removedDirs), nil
+}
+
 // verifyModifiedFiles filters metadata-suspect candidates down to files whose
 // git-visible mode or content actually differ, matching the classification a
 // full-tree `git diff --no-index` would produce (which ignores e.g. mtime- or

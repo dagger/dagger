@@ -1,6 +1,7 @@
 package dagui
 
 import (
+	"fmt"
 	"testing"
 	"time"
 
@@ -71,6 +72,41 @@ func TestLogPresenceRoutesByDigest(t *testing.T) {
 	}
 }
 
+// The creator of a digest that text was parked for stays the span its snapshot
+// describes: flagging it as having the text must not stand a placeholder in
+// its place.
+func TestParkedLogsKeepTheCreatorsSnapshot(t *testing.T) {
+	db := NewDB()
+	traceID := TraceID{TraceID: trace.TraceID{1}}
+	creator := SpanID{SpanID: trace.SpanID{2}}
+	outputDig := "xxh3:output"
+	db.IngestLogs([]sdklog.Record{newTestLogRecord(traceID.TraceID, trace.SpanID{9}, "parked",
+		attribute.String(telemetry.DagDigestAttr, outputDig))})
+	db.ImportSnapshots([]SpanSnapshot{{
+		ID:         creator,
+		TraceID:    traceID,
+		Name:       "creator",
+		StartTime:  time.Unix(1, 0),
+		EndTime:    time.Unix(2, 0),
+		CallDigest: "xxh3:call",
+		Output:     outputDig,
+	}})
+	span := db.Spans.Map[creator]
+	if span == nil {
+		t.Fatal("the creator is not in the DB")
+	}
+	if !span.Received || span.Name != "creator" || span.Output != outputDig {
+		t.Fatalf("the creator is not the span its snapshot describes: received %v, name %q, output %q",
+			span.Received, span.Name, span.Output)
+	}
+	if !span.HasLogs {
+		t.Fatal("the creator was not flagged as having the parked text")
+	}
+	if got := db.DrainResolvedLogs(creator); len(got) != 1 {
+		t.Fatalf("creator received %d parked records, want 1", len(got))
+	}
+}
+
 func TestPrimaryLogsOnDemand(t *testing.T) {
 	db := NewDB()
 	span := SpanID{SpanID: trace.SpanID{1}}
@@ -85,5 +121,94 @@ func TestPrimaryLogsOnDemand(t *testing.T) {
 	}
 	if !db.SpanHasLogs(span) {
 		t.Fatal("display text did not flag its span")
+	}
+}
+
+// A frontend that prints only the primary span's output keeps only that
+// text: the rest is dropped as it arrives, including text parked for a digest
+// whose creator hasn't arrived, which would wait for it forever. That is
+// exact when the primary span is the CLI's own, never the creator of a digest.
+func TestPrimaryLogsOnly(t *testing.T) {
+	traceID := TraceID{TraceID: trace.TraceID{1}}
+	primary := SpanID{SpanID: trace.SpanID{1}}
+	other := SpanID{SpanID: trace.SpanID{2}}
+	creator := SpanID{SpanID: trace.SpanID{3}}
+	outputDig := "xxh3:output"
+	records := func() []sdklog.Record {
+		return []sdklog.Record{
+			newTestLogRecord(traceID.TraceID, primary.SpanID, "first "),
+			newTestLogRecord(traceID.TraceID, other.SpanID, "elsewhere"),
+			newTestLogRecord(traceID.TraceID, other.SpanID, "parked",
+				attribute.String(telemetry.DagDigestAttr, outputDig)),
+			newTestLogRecord(traceID.TraceID, primary.SpanID, "second"),
+			newTestLogRecord(traceID.TraceID, other.SpanID, "renamed",
+				attribute.String(telemetryattrs.LogRoleAttr, telemetryattrs.LogRoleSpanName)),
+		}
+	}
+	primaryText := func(db *DB) (text []string) {
+		for _, record := range db.PrimaryLogs[primary] {
+			body, _ := LogBodyString(record)
+			text = append(text, body)
+		}
+		return text
+	}
+	// a DB as a silent frontend builds it: it folds, retaining the creator,
+	// or (for a run that draws the spans) it does not
+	newDB := func(fold bool) *DB {
+		var opts []DBOption
+		if fold {
+			opts = append(opts, WithFold(FoldOptions{Retain: func(span FoldSpan) bool { return span.ID() == creator }}))
+		}
+		db := NewDB(opts...)
+		db.SetPrimarySpan(primary)
+		db.PrimaryLogsOnly = true
+		return db
+	}
+	arrive := func(db *DB, snapshot SpanSnapshot) {
+		snapshot.TraceID = traceID
+		snapshot.StartTime, snapshot.EndTime = time.Unix(1, 0), time.Unix(2, 0)
+		db.ImportSnapshots([]SpanSnapshot{snapshot})
+	}
+
+	t.Run("by default every span's text is kept", func(t *testing.T) {
+		db := NewDB()
+		db.PrimarySpan = primary
+		db.IngestLogs(records())
+		if len(db.pendingLogsByOutput) != 1 || !db.SpanHasLogs(other) {
+			t.Fatalf("control: parked %d digests, other span has logs %v", len(db.pendingLogsByOutput), db.SpanHasLogs(other))
+		}
+	})
+
+	for _, fold := range []bool{true, false} {
+		t.Run(fmt.Sprintf("fold=%v", fold), func(t *testing.T) {
+			t.Run("only the primary's", func(t *testing.T) {
+				db := newDB(fold)
+				// the primary span, started by the command, is not the creator of
+				// a digest
+				arrive(db, SpanSnapshot{ID: primary})
+				db.IngestLogs(records())
+				if got := primaryText(db); len(got) != 2 || got[0] != "first " || got[1] != "second" {
+					t.Fatalf("primary output = %q, want [\"first \" \"second\"]", got)
+				}
+				if len(db.pendingLogsByOutput) != 0 {
+					t.Fatalf("text parked for a digest: %d", len(db.pendingLogsByOutput))
+				}
+				if db.SpanHasLogs(other) {
+					t.Fatal("dropped text flagged its span as having logs")
+				}
+				// semantic records are not text: they still apply
+				if got := db.namesFromLog[other]; got != "renamed" {
+					t.Fatalf("span name record ignored: %q", got)
+				}
+				// the creator arrives: nothing waits for it
+				arrive(db, SpanSnapshot{ID: creator, CallDigest: "xxh3:call", Output: outputDig})
+				if got := db.DrainResolvedLogs(creator); len(got) != 0 {
+					t.Fatalf("creator received %d parked records", len(got))
+				}
+				if db.Spans.Map[creator].HasLogs {
+					t.Fatal("creator flagged as having logs by dropped text")
+				}
+			})
+		})
 	}
 }

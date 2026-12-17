@@ -106,6 +106,17 @@ func aroundFuncTelemetry(
 	if dagql.IsSkipped(ctx) {
 		return hiddenCallEvidence(ctx, req)
 	}
+	if req.NoTelemetry {
+		// A cached call that shows no span of its own is still the cache's:
+		// it reports its cache decision on a span no view shows, as a hidden
+		// call does. Unlike a hidden call's, that span is a leaf: the calls
+		// under this one are made in the caller's context, so they stay
+		// where they are in the session's spans, which a span between them and
+		// the caller would move (the frontend drops the whole subtree of an
+		// internal call that didn't fail).
+		_, done := hiddenCallEvidence(ctx, req)
+		return ctx, done
+	}
 	introspection, internalRoot, receiver, returnsError := callChainInfo(ctx, req.ResultCall)
 	if introspection {
 		return dagql.WithSkip(ctx), dagql.NoopDone
@@ -254,10 +265,22 @@ func aroundFuncTelemetry(
 			"digest", callDigest.String(),
 		)
 
-		defer telemetry.EndWithCause(span, err)
+		defer EndCallSpan(ctx, span, err)
 		span.SetAttributes(callEndAttrs(ctx, span, req, res, cached)...)
 		logResult(ctx, res, req.ResultCall)
 	}
+}
+
+// EndCallSpan keeps normal socket server shutdown out of error traces.
+// Preserve the error for the caller and cache: the call was canceled, so
+// it did not produce a result. Unexpected cancellation still fails the span.
+func EndCallSpan(ctx context.Context, span trace.Span, err *error) {
+	if err != nil && *err != nil && isSocketServerStop(ctx, *err) {
+		span.SetAttributes(attribute.Bool(telemetry.CanceledAttr, true))
+		span.End()
+		return
+	}
+	telemetry.EndWithCause(span, err)
 }
 
 // hiddenCallEvidence reports the cache decision of a call hidden from the
@@ -317,7 +340,7 @@ func hiddenCallEvidence(ctx context.Context, req *dagql.CallRequest) (context.Co
 	ctx, span := Tracer(ctx).Start(ctx, spanName, trace.WithAttributes(attrs...))
 	initCacheEvidence(span, req)
 	return ctx, func(res dagql.AnyResult, cached bool, err *error) {
-		defer telemetry.EndWithCause(span, err)
+		defer EndCallSpan(ctx, span, err)
 		end := callEndAttrs(ctx, span, req, res, cached)
 		for i, attr := range end {
 			if attr.Key == telemetry.DagOutputAttr {

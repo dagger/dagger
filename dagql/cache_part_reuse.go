@@ -125,8 +125,8 @@ func partReusableLocked(row *sharedResult, keys []string) bool {
 		reuse, ok := gate.reusable[key]
 		return reuse, ok && reuse.sameState(now)
 	}
-	for _, group := range gate.groups {
-		if group.phase == LazyEvaluationRunning {
+	for _, entry := range gate.groups {
+		if entry.state.phase == LazyEvaluationRunning {
 			return false
 		}
 	}
@@ -146,7 +146,7 @@ func partReusableLocked(row *sharedResult, keys []string) bool {
 		if _, ok := current(key); !ok {
 			return false
 		}
-		if gate.outputs[key].phase == PartOutputInstalled {
+		if gate.outputs.get(key).phase == PartOutputInstalled {
 			return false
 		}
 		for _, writer := range gate.writers {

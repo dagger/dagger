@@ -30,7 +30,7 @@ func TestEngineHelpTopic(t *testing.T) {
 	require.Contains(t, rootHelp, "ADDITIONAL HELP TOPICS")
 	require.Contains(t, rootHelp, "dagger engine")
 	// The catalog itself must not reach the front-door usage message.
-	require.NotContains(t, rootHelp, "image+nerdctl://IMAGE")
+	require.NotContains(t, rootHelp, "image+nerdctl://[IMAGE]")
 
 	help := renderHelp(t, topic)
 	// The topic carries the full catalog, including the variants and the

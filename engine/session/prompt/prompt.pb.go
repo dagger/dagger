@@ -4,6 +4,7 @@
 package prompt
 
 import (
+	bytes "bytes"
 	context "context"
 	fmt "fmt"
 	proto "github.com/gogo/protobuf/proto"
@@ -14,6 +15,7 @@ import (
 	math "math"
 	math_bits "math/bits"
 	reflect "reflect"
+	strconv "strconv"
 	strings "strings"
 )
 
@@ -27,6 +29,33 @@ var _ = math.Inf
 // A compilation error at this line likely means your copy of the
 // proto package needs to be updated.
 const _ = proto.GoGoProtoPackageIsVersion3 // please upgrade the proto package
+
+type ApprovalDecision int32
+
+const (
+	APPROVAL_DENY          ApprovalDecision = 0
+	APPROVAL_ALLOW_ONCE    ApprovalDecision = 1
+	APPROVAL_ALLOW_SESSION ApprovalDecision = 2
+	APPROVAL_ALLOW_FOREVER ApprovalDecision = 3
+)
+
+var ApprovalDecision_name = map[int32]string{
+	0: "APPROVAL_DENY",
+	1: "APPROVAL_ALLOW_ONCE",
+	2: "APPROVAL_ALLOW_SESSION",
+	3: "APPROVAL_ALLOW_FOREVER",
+}
+
+var ApprovalDecision_value = map[string]int32{
+	"APPROVAL_DENY":          0,
+	"APPROVAL_ALLOW_ONCE":    1,
+	"APPROVAL_ALLOW_SESSION": 2,
+	"APPROVAL_ALLOW_FOREVER": 3,
+}
+
+func (ApprovalDecision) EnumDescriptor() ([]byte, []int) {
+	return fileDescriptor_2532b5caf780ac64, []int{0}
+}
 
 type BoolRequest struct {
 	// the prompt to display to the user
@@ -252,6 +281,10 @@ func (m *StringResponse) GetResponse() string {
 type SelectChoice struct {
 	Id    string `protobuf:"bytes,1,opt,name=id,proto3" json:"id,omitempty"`
 	Label string `protobuf:"bytes,2,opt,name=label,proto3" json:"label,omitempty"`
+	// what choosing it means, as literal (already escaped) text that may span
+	// several lines; may be empty. Only AskSelect shows it: SelectRequest
+	// folds it into the label.
+	Description string `protobuf:"bytes,3,opt,name=description,proto3" json:"description,omitempty"`
 }
 
 func (m *SelectChoice) Reset()      { *m = SelectChoice{} }
@@ -296,6 +329,13 @@ func (m *SelectChoice) GetId() string {
 func (m *SelectChoice) GetLabel() string {
 	if m != nil {
 		return m.Label
+	}
+	return ""
+}
+
+func (m *SelectChoice) GetDescription() string {
+	if m != nil {
+		return m.Description
 	}
 	return ""
 }
@@ -411,7 +451,871 @@ func (m *SelectResponse) GetChoice() string {
 	return ""
 }
 
+// ApprovalRequester is who asks: the agent and module whose code requests
+// access, and the function it was running. The engine resolves every value
+// itself, never taking the requester's word for it, but names may be chosen
+// by a module or by the code spawning the agent, so they arrive as literal
+// text escaped for terminals, like the prompt.
+type ApprovalRequester struct {
+	// the agent's display name, e.g. "engine-tools"
+	AgentName string `protobuf:"bytes,1,opt,name=agent_name,json=agentName,proto3" json:"agent_name,omitempty"`
+	// the agent's unique runtime handle within the session
+	AgentHandle string `protobuf:"bytes,2,opt,name=agent_handle,json=agentHandle,proto3" json:"agent_handle,omitempty"`
+	// the requesting module's name
+	Module string `protobuf:"bytes,3,opt,name=module,proto3" json:"module,omitempty"`
+	// the requesting module's source reference, e.g. a git URL with a pin
+	ModuleRef string `protobuf:"bytes,4,opt,name=module_ref,json=moduleRef,proto3" json:"module_ref,omitempty"`
+	// the module function that made the request, e.g. "Contributor.gh"
+	Function string `protobuf:"bytes,5,opt,name=function,proto3" json:"function,omitempty"`
+}
+
+func (m *ApprovalRequester) Reset()      { *m = ApprovalRequester{} }
+func (*ApprovalRequester) ProtoMessage() {}
+func (*ApprovalRequester) Descriptor() ([]byte, []int) {
+	return fileDescriptor_2532b5caf780ac64, []int{7}
+}
+func (m *ApprovalRequester) XXX_Unmarshal(b []byte) error {
+	return m.Unmarshal(b)
+}
+func (m *ApprovalRequester) XXX_Marshal(b []byte, deterministic bool) ([]byte, error) {
+	if deterministic {
+		return xxx_messageInfo_ApprovalRequester.Marshal(b, m, deterministic)
+	} else {
+		b = b[:cap(b)]
+		n, err := m.MarshalToSizedBuffer(b)
+		if err != nil {
+			return nil, err
+		}
+		return b[:n], nil
+	}
+}
+func (m *ApprovalRequester) XXX_Merge(src proto.Message) {
+	xxx_messageInfo_ApprovalRequester.Merge(m, src)
+}
+func (m *ApprovalRequester) XXX_Size() int {
+	return m.Size()
+}
+func (m *ApprovalRequester) XXX_DiscardUnknown() {
+	xxx_messageInfo_ApprovalRequester.DiscardUnknown(m)
+}
+
+var xxx_messageInfo_ApprovalRequester proto.InternalMessageInfo
+
+func (m *ApprovalRequester) GetAgentName() string {
+	if m != nil {
+		return m.AgentName
+	}
+	return ""
+}
+
+func (m *ApprovalRequester) GetAgentHandle() string {
+	if m != nil {
+		return m.AgentHandle
+	}
+	return ""
+}
+
+func (m *ApprovalRequester) GetModule() string {
+	if m != nil {
+		return m.Module
+	}
+	return ""
+}
+
+func (m *ApprovalRequester) GetModuleRef() string {
+	if m != nil {
+		return m.ModuleRef
+	}
+	return ""
+}
+
+func (m *ApprovalRequester) GetFunction() string {
+	if m != nil {
+		return m.Function
+	}
+	return ""
+}
+
+// ApprovalRequest asks the user to grant an agent access to something on
+// their behalf: pushing with their credentials, reading a host secret, ...
+type ApprovalRequest struct {
+	// what is being approved, e.g. "git-push", "git-force-push", "git-read",
+	// "secret", "git-identity". Frontends may style by kind.
+	Kind string `protobuf:"bytes,1,opt,name=kind,proto3" json:"kind,omitempty"`
+	// the question to display, as literal (already escaped) text
+	Prompt string `protobuf:"bytes,2,opt,name=prompt,proto3" json:"prompt,omitempty"`
+	// the thing access is requested to (a remote, a secret URI, ...), as
+	// literal text; empty when the kind has no subject
+	Subject   string             `protobuf:"bytes,3,opt,name=subject,proto3" json:"subject,omitempty"`
+	Requester *ApprovalRequester `protobuf:"bytes,4,opt,name=requester,proto3" json:"requester,omitempty"`
+	// the call that requested approval, so a frontend can show the prompt
+	// where that call is rendered (e.g. under an agent's tool call)
+	TraceId string `protobuf:"bytes,5,opt,name=trace_id,json=traceId,proto3" json:"trace_id,omitempty"`
+	SpanId  string `protobuf:"bytes,6,opt,name=span_id,json=spanId,proto3" json:"span_id,omitempty"`
+	// if set, the client may remember an APPROVAL_ALLOW_FOREVER decision
+	// under this key and answer later requests with it without prompting; if
+	// empty, APPROVAL_ALLOW_FOREVER is not offered
+	PersistentKey string `protobuf:"bytes,7,opt,name=persistent_key,json=persistentKey,proto3" json:"persistent_key,omitempty"`
+	// the operation is destructive (e.g. a force-push); frontends should
+	// highlight it
+	Danger bool `protobuf:"varint,8,opt,name=danger,proto3" json:"danger,omitempty"`
+	// the bare question, without who asks, stating the action itself rather
+	// than asking for permission (e.g. "Push to <remote> @ <ref>?"), as
+	// literal text: frontends that render the requester and the grant choices
+	// themselves show this instead of prompt, which also names who asks
+	Question string `protobuf:"bytes,9,opt,name=question,proto3" json:"question,omitempty"`
+	// keys an older client may have remembered an equivalent forever grant
+	// under (e.g. "allow_llm:<module>"): if the client remembers any of them,
+	// it answers APPROVAL_ALLOW_FOREVER without prompting. Never remembered
+	// anew: a new forever grant goes under persistent_key.
+	LegacyPersistentKeys []string `protobuf:"bytes,10,rep,name=legacy_persistent_keys,json=legacyPersistentKeys,proto3" json:"legacy_persistent_keys,omitempty"`
+}
+
+func (m *ApprovalRequest) Reset()      { *m = ApprovalRequest{} }
+func (*ApprovalRequest) ProtoMessage() {}
+func (*ApprovalRequest) Descriptor() ([]byte, []int) {
+	return fileDescriptor_2532b5caf780ac64, []int{8}
+}
+func (m *ApprovalRequest) XXX_Unmarshal(b []byte) error {
+	return m.Unmarshal(b)
+}
+func (m *ApprovalRequest) XXX_Marshal(b []byte, deterministic bool) ([]byte, error) {
+	if deterministic {
+		return xxx_messageInfo_ApprovalRequest.Marshal(b, m, deterministic)
+	} else {
+		b = b[:cap(b)]
+		n, err := m.MarshalToSizedBuffer(b)
+		if err != nil {
+			return nil, err
+		}
+		return b[:n], nil
+	}
+}
+func (m *ApprovalRequest) XXX_Merge(src proto.Message) {
+	xxx_messageInfo_ApprovalRequest.Merge(m, src)
+}
+func (m *ApprovalRequest) XXX_Size() int {
+	return m.Size()
+}
+func (m *ApprovalRequest) XXX_DiscardUnknown() {
+	xxx_messageInfo_ApprovalRequest.DiscardUnknown(m)
+}
+
+var xxx_messageInfo_ApprovalRequest proto.InternalMessageInfo
+
+func (m *ApprovalRequest) GetKind() string {
+	if m != nil {
+		return m.Kind
+	}
+	return ""
+}
+
+func (m *ApprovalRequest) GetPrompt() string {
+	if m != nil {
+		return m.Prompt
+	}
+	return ""
+}
+
+func (m *ApprovalRequest) GetSubject() string {
+	if m != nil {
+		return m.Subject
+	}
+	return ""
+}
+
+func (m *ApprovalRequest) GetRequester() *ApprovalRequester {
+	if m != nil {
+		return m.Requester
+	}
+	return nil
+}
+
+func (m *ApprovalRequest) GetTraceId() string {
+	if m != nil {
+		return m.TraceId
+	}
+	return ""
+}
+
+func (m *ApprovalRequest) GetSpanId() string {
+	if m != nil {
+		return m.SpanId
+	}
+	return ""
+}
+
+func (m *ApprovalRequest) GetPersistentKey() string {
+	if m != nil {
+		return m.PersistentKey
+	}
+	return ""
+}
+
+func (m *ApprovalRequest) GetDanger() bool {
+	if m != nil {
+		return m.Danger
+	}
+	return false
+}
+
+func (m *ApprovalRequest) GetQuestion() string {
+	if m != nil {
+		return m.Question
+	}
+	return ""
+}
+
+func (m *ApprovalRequest) GetLegacyPersistentKeys() []string {
+	if m != nil {
+		return m.LegacyPersistentKeys
+	}
+	return nil
+}
+
+type ApprovalResponse struct {
+	Decision ApprovalDecision `protobuf:"varint,1,opt,name=decision,proto3,enum=dagger.prompt.ApprovalDecision" json:"decision,omitempty"`
+}
+
+func (m *ApprovalResponse) Reset()      { *m = ApprovalResponse{} }
+func (*ApprovalResponse) ProtoMessage() {}
+func (*ApprovalResponse) Descriptor() ([]byte, []int) {
+	return fileDescriptor_2532b5caf780ac64, []int{9}
+}
+func (m *ApprovalResponse) XXX_Unmarshal(b []byte) error {
+	return m.Unmarshal(b)
+}
+func (m *ApprovalResponse) XXX_Marshal(b []byte, deterministic bool) ([]byte, error) {
+	if deterministic {
+		return xxx_messageInfo_ApprovalResponse.Marshal(b, m, deterministic)
+	} else {
+		b = b[:cap(b)]
+		n, err := m.MarshalToSizedBuffer(b)
+		if err != nil {
+			return nil, err
+		}
+		return b[:n], nil
+	}
+}
+func (m *ApprovalResponse) XXX_Merge(src proto.Message) {
+	xxx_messageInfo_ApprovalResponse.Merge(m, src)
+}
+func (m *ApprovalResponse) XXX_Size() int {
+	return m.Size()
+}
+func (m *ApprovalResponse) XXX_DiscardUnknown() {
+	xxx_messageInfo_ApprovalResponse.DiscardUnknown(m)
+}
+
+var xxx_messageInfo_ApprovalResponse proto.InternalMessageInfo
+
+func (m *ApprovalResponse) GetDecision() ApprovalDecision {
+	if m != nil {
+		return m.Decision
+	}
+	return APPROVAL_DENY
+}
+
+// AskRequest asks the user a question on behalf of the engine or a module:
+// a yes/no answer, some text, a choice, or a secret. Like an approval, it
+// names who asks (resolved by the engine) and the call that asks, so a
+// frontend can show it where that call is rendered.
+type AskRequest struct {
+	// what is asked, e.g. "llm-help", "workspace-checkpoint". Frontends may
+	// style by kind.
+	Kind string `protobuf:"bytes,1,opt,name=kind,proto3" json:"kind,omitempty"`
+	// a (very) brief title, as literal (already escaped) text; may be empty
+	Title string `protobuf:"bytes,2,opt,name=title,proto3" json:"title,omitempty"`
+	// the message, as Markdown whose terminal control characters the engine
+	// already escaped. It never names who asks: frontends render requester.
+	Message   string             `protobuf:"bytes,3,opt,name=message,proto3" json:"message,omitempty"`
+	Requester *ApprovalRequester `protobuf:"bytes,4,opt,name=requester,proto3" json:"requester,omitempty"`
+	// the call that asks, so a frontend can show the question where that
+	// call is rendered
+	TraceId string `protobuf:"bytes,5,opt,name=trace_id,json=traceId,proto3" json:"trace_id,omitempty"`
+	SpanId  string `protobuf:"bytes,6,opt,name=span_id,json=spanId,proto3" json:"span_id,omitempty"`
+	// if set, the client may remember the answer under this key and answer
+	// later requests with it without prompting. Never set for secrets.
+	PersistentKey string `protobuf:"bytes,7,opt,name=persistent_key,json=persistentKey,proto3" json:"persistent_key,omitempty"`
+	// the kind of answer wanted
+	//
+	// Types that are valid to be assigned to Input:
+	//	*AskRequest_Boolean
+	//	*AskRequest_Text
+	//	*AskRequest_Select
+	//	*AskRequest_Secret
+	Input isAskRequest_Input `protobuf_oneof:"input"`
+}
+
+func (m *AskRequest) Reset()      { *m = AskRequest{} }
+func (*AskRequest) ProtoMessage() {}
+func (*AskRequest) Descriptor() ([]byte, []int) {
+	return fileDescriptor_2532b5caf780ac64, []int{10}
+}
+func (m *AskRequest) XXX_Unmarshal(b []byte) error {
+	return m.Unmarshal(b)
+}
+func (m *AskRequest) XXX_Marshal(b []byte, deterministic bool) ([]byte, error) {
+	if deterministic {
+		return xxx_messageInfo_AskRequest.Marshal(b, m, deterministic)
+	} else {
+		b = b[:cap(b)]
+		n, err := m.MarshalToSizedBuffer(b)
+		if err != nil {
+			return nil, err
+		}
+		return b[:n], nil
+	}
+}
+func (m *AskRequest) XXX_Merge(src proto.Message) {
+	xxx_messageInfo_AskRequest.Merge(m, src)
+}
+func (m *AskRequest) XXX_Size() int {
+	return m.Size()
+}
+func (m *AskRequest) XXX_DiscardUnknown() {
+	xxx_messageInfo_AskRequest.DiscardUnknown(m)
+}
+
+var xxx_messageInfo_AskRequest proto.InternalMessageInfo
+
+type isAskRequest_Input interface {
+	isAskRequest_Input()
+	Equal(interface{}) bool
+	MarshalTo([]byte) (int, error)
+	Size() int
+}
+
+type AskRequest_Boolean struct {
+	Boolean *AskBoolean `protobuf:"bytes,8,opt,name=boolean,proto3,oneof" json:"boolean,omitempty"`
+}
+type AskRequest_Text struct {
+	Text *AskText `protobuf:"bytes,9,opt,name=text,proto3,oneof" json:"text,omitempty"`
+}
+type AskRequest_Select struct {
+	Select *AskSelect `protobuf:"bytes,10,opt,name=select,proto3,oneof" json:"select,omitempty"`
+}
+type AskRequest_Secret struct {
+	Secret *AskSecret `protobuf:"bytes,11,opt,name=secret,proto3,oneof" json:"secret,omitempty"`
+}
+
+func (*AskRequest_Boolean) isAskRequest_Input() {}
+func (*AskRequest_Text) isAskRequest_Input()    {}
+func (*AskRequest_Select) isAskRequest_Input()  {}
+func (*AskRequest_Secret) isAskRequest_Input()  {}
+
+func (m *AskRequest) GetInput() isAskRequest_Input {
+	if m != nil {
+		return m.Input
+	}
+	return nil
+}
+
+func (m *AskRequest) GetKind() string {
+	if m != nil {
+		return m.Kind
+	}
+	return ""
+}
+
+func (m *AskRequest) GetTitle() string {
+	if m != nil {
+		return m.Title
+	}
+	return ""
+}
+
+func (m *AskRequest) GetMessage() string {
+	if m != nil {
+		return m.Message
+	}
+	return ""
+}
+
+func (m *AskRequest) GetRequester() *ApprovalRequester {
+	if m != nil {
+		return m.Requester
+	}
+	return nil
+}
+
+func (m *AskRequest) GetTraceId() string {
+	if m != nil {
+		return m.TraceId
+	}
+	return ""
+}
+
+func (m *AskRequest) GetSpanId() string {
+	if m != nil {
+		return m.SpanId
+	}
+	return ""
+}
+
+func (m *AskRequest) GetPersistentKey() string {
+	if m != nil {
+		return m.PersistentKey
+	}
+	return ""
+}
+
+func (m *AskRequest) GetBoolean() *AskBoolean {
+	if x, ok := m.GetInput().(*AskRequest_Boolean); ok {
+		return x.Boolean
+	}
+	return nil
+}
+
+func (m *AskRequest) GetText() *AskText {
+	if x, ok := m.GetInput().(*AskRequest_Text); ok {
+		return x.Text
+	}
+	return nil
+}
+
+func (m *AskRequest) GetSelect() *AskSelect {
+	if x, ok := m.GetInput().(*AskRequest_Select); ok {
+		return x.Select
+	}
+	return nil
+}
+
+func (m *AskRequest) GetSecret() *AskSecret {
+	if x, ok := m.GetInput().(*AskRequest_Secret); ok {
+		return x.Secret
+	}
+	return nil
+}
+
+// XXX_OneofWrappers is for the internal use of the proto package.
+func (*AskRequest) XXX_OneofWrappers() []interface{} {
+	return []interface{}{
+		(*AskRequest_Boolean)(nil),
+		(*AskRequest_Text)(nil),
+		(*AskRequest_Select)(nil),
+		(*AskRequest_Secret)(nil),
+	}
+}
+
+type AskBoolean struct {
+	// the answer preselected for the user
+	Default bool `protobuf:"varint,1,opt,name=default,proto3" json:"default,omitempty"`
+}
+
+func (m *AskBoolean) Reset()      { *m = AskBoolean{} }
+func (*AskBoolean) ProtoMessage() {}
+func (*AskBoolean) Descriptor() ([]byte, []int) {
+	return fileDescriptor_2532b5caf780ac64, []int{11}
+}
+func (m *AskBoolean) XXX_Unmarshal(b []byte) error {
+	return m.Unmarshal(b)
+}
+func (m *AskBoolean) XXX_Marshal(b []byte, deterministic bool) ([]byte, error) {
+	if deterministic {
+		return xxx_messageInfo_AskBoolean.Marshal(b, m, deterministic)
+	} else {
+		b = b[:cap(b)]
+		n, err := m.MarshalToSizedBuffer(b)
+		if err != nil {
+			return nil, err
+		}
+		return b[:n], nil
+	}
+}
+func (m *AskBoolean) XXX_Merge(src proto.Message) {
+	xxx_messageInfo_AskBoolean.Merge(m, src)
+}
+func (m *AskBoolean) XXX_Size() int {
+	return m.Size()
+}
+func (m *AskBoolean) XXX_DiscardUnknown() {
+	xxx_messageInfo_AskBoolean.DiscardUnknown(m)
+}
+
+var xxx_messageInfo_AskBoolean proto.InternalMessageInfo
+
+func (m *AskBoolean) GetDefault() bool {
+	if m != nil {
+		return m.Default
+	}
+	return false
+}
+
+type AskText struct {
+	// the text the input starts with
+	Default string `protobuf:"bytes,1,opt,name=default,proto3" json:"default,omitempty"`
+	// accept several lines
+	Multiline bool `protobuf:"varint,2,opt,name=multiline,proto3" json:"multiline,omitempty"`
+}
+
+func (m *AskText) Reset()      { *m = AskText{} }
+func (*AskText) ProtoMessage() {}
+func (*AskText) Descriptor() ([]byte, []int) {
+	return fileDescriptor_2532b5caf780ac64, []int{12}
+}
+func (m *AskText) XXX_Unmarshal(b []byte) error {
+	return m.Unmarshal(b)
+}
+func (m *AskText) XXX_Marshal(b []byte, deterministic bool) ([]byte, error) {
+	if deterministic {
+		return xxx_messageInfo_AskText.Marshal(b, m, deterministic)
+	} else {
+		b = b[:cap(b)]
+		n, err := m.MarshalToSizedBuffer(b)
+		if err != nil {
+			return nil, err
+		}
+		return b[:n], nil
+	}
+}
+func (m *AskText) XXX_Merge(src proto.Message) {
+	xxx_messageInfo_AskText.Merge(m, src)
+}
+func (m *AskText) XXX_Size() int {
+	return m.Size()
+}
+func (m *AskText) XXX_DiscardUnknown() {
+	xxx_messageInfo_AskText.DiscardUnknown(m)
+}
+
+var xxx_messageInfo_AskText proto.InternalMessageInfo
+
+func (m *AskText) GetDefault() string {
+	if m != nil {
+		return m.Default
+	}
+	return ""
+}
+
+func (m *AskText) GetMultiline() bool {
+	if m != nil {
+		return m.Multiline
+	}
+	return false
+}
+
+// AskSelect asks for one of a few choices. A client predating its later
+// fields ignores them: it shows the choices by label, starting on
+// default_choice, and answers with the chosen ID, which still answers.
+type AskSelect struct {
+	Choices []*SelectChoice `protobuf:"bytes,1,rep,name=choices,proto3" json:"choices,omitempty"`
+	// Required: must name a choice. The choice selected to begin with, which
+	// is not necessarily the one recommended.
+	DefaultChoice string `protobuf:"bytes,2,opt,name=default_choice,json=defaultChoice,proto3" json:"default_choice,omitempty"`
+	// the ID of the choice the asker recommends, which frontends mark; empty
+	// when none is
+	Recommended string `protobuf:"bytes,3,opt,name=recommended,proto3" json:"recommended,omitempty"`
+	// the user may answer with some text of their own instead of a choice
+	// (AskChoiceAnswer.other)
+	AllowOther bool `protobuf:"varint,4,opt,name=allow_other,json=allowOther,proto3" json:"allow_other,omitempty"`
+	// the user may attach notes to their answer (AskChoiceAnswer.notes)
+	AllowNotes bool `protobuf:"varint,5,opt,name=allow_notes,json=allowNotes,proto3" json:"allow_notes,omitempty"`
+}
+
+func (m *AskSelect) Reset()      { *m = AskSelect{} }
+func (*AskSelect) ProtoMessage() {}
+func (*AskSelect) Descriptor() ([]byte, []int) {
+	return fileDescriptor_2532b5caf780ac64, []int{13}
+}
+func (m *AskSelect) XXX_Unmarshal(b []byte) error {
+	return m.Unmarshal(b)
+}
+func (m *AskSelect) XXX_Marshal(b []byte, deterministic bool) ([]byte, error) {
+	if deterministic {
+		return xxx_messageInfo_AskSelect.Marshal(b, m, deterministic)
+	} else {
+		b = b[:cap(b)]
+		n, err := m.MarshalToSizedBuffer(b)
+		if err != nil {
+			return nil, err
+		}
+		return b[:n], nil
+	}
+}
+func (m *AskSelect) XXX_Merge(src proto.Message) {
+	xxx_messageInfo_AskSelect.Merge(m, src)
+}
+func (m *AskSelect) XXX_Size() int {
+	return m.Size()
+}
+func (m *AskSelect) XXX_DiscardUnknown() {
+	xxx_messageInfo_AskSelect.DiscardUnknown(m)
+}
+
+var xxx_messageInfo_AskSelect proto.InternalMessageInfo
+
+func (m *AskSelect) GetChoices() []*SelectChoice {
+	if m != nil {
+		return m.Choices
+	}
+	return nil
+}
+
+func (m *AskSelect) GetDefaultChoice() string {
+	if m != nil {
+		return m.DefaultChoice
+	}
+	return ""
+}
+
+func (m *AskSelect) GetRecommended() string {
+	if m != nil {
+		return m.Recommended
+	}
+	return ""
+}
+
+func (m *AskSelect) GetAllowOther() bool {
+	if m != nil {
+		return m.AllowOther
+	}
+	return false
+}
+
+func (m *AskSelect) GetAllowNotes() bool {
+	if m != nil {
+		return m.AllowNotes
+	}
+	return false
+}
+
+type AskSecret struct {
+	// accept several lines
+	Multiline bool `protobuf:"varint,1,opt,name=multiline,proto3" json:"multiline,omitempty"`
+}
+
+func (m *AskSecret) Reset()      { *m = AskSecret{} }
+func (*AskSecret) ProtoMessage() {}
+func (*AskSecret) Descriptor() ([]byte, []int) {
+	return fileDescriptor_2532b5caf780ac64, []int{14}
+}
+func (m *AskSecret) XXX_Unmarshal(b []byte) error {
+	return m.Unmarshal(b)
+}
+func (m *AskSecret) XXX_Marshal(b []byte, deterministic bool) ([]byte, error) {
+	if deterministic {
+		return xxx_messageInfo_AskSecret.Marshal(b, m, deterministic)
+	} else {
+		b = b[:cap(b)]
+		n, err := m.MarshalToSizedBuffer(b)
+		if err != nil {
+			return nil, err
+		}
+		return b[:n], nil
+	}
+}
+func (m *AskSecret) XXX_Merge(src proto.Message) {
+	xxx_messageInfo_AskSecret.Merge(m, src)
+}
+func (m *AskSecret) XXX_Size() int {
+	return m.Size()
+}
+func (m *AskSecret) XXX_DiscardUnknown() {
+	xxx_messageInfo_AskSecret.DiscardUnknown(m)
+}
+
+var xxx_messageInfo_AskSecret proto.InternalMessageInfo
+
+func (m *AskSecret) GetMultiline() bool {
+	if m != nil {
+		return m.Multiline
+	}
+	return false
+}
+
+type AskResponse struct {
+	// the answer, of the kind asked for
+	//
+	// Types that are valid to be assigned to Answer:
+	//	*AskResponse_Boolean
+	//	*AskResponse_Text
+	//	*AskResponse_Choice
+	//	*AskResponse_Secret
+	//	*AskResponse_ChoiceAnswer
+	Answer isAskResponse_Answer `protobuf_oneof:"answer"`
+}
+
+func (m *AskResponse) Reset()      { *m = AskResponse{} }
+func (*AskResponse) ProtoMessage() {}
+func (*AskResponse) Descriptor() ([]byte, []int) {
+	return fileDescriptor_2532b5caf780ac64, []int{15}
+}
+func (m *AskResponse) XXX_Unmarshal(b []byte) error {
+	return m.Unmarshal(b)
+}
+func (m *AskResponse) XXX_Marshal(b []byte, deterministic bool) ([]byte, error) {
+	if deterministic {
+		return xxx_messageInfo_AskResponse.Marshal(b, m, deterministic)
+	} else {
+		b = b[:cap(b)]
+		n, err := m.MarshalToSizedBuffer(b)
+		if err != nil {
+			return nil, err
+		}
+		return b[:n], nil
+	}
+}
+func (m *AskResponse) XXX_Merge(src proto.Message) {
+	xxx_messageInfo_AskResponse.Merge(m, src)
+}
+func (m *AskResponse) XXX_Size() int {
+	return m.Size()
+}
+func (m *AskResponse) XXX_DiscardUnknown() {
+	xxx_messageInfo_AskResponse.DiscardUnknown(m)
+}
+
+var xxx_messageInfo_AskResponse proto.InternalMessageInfo
+
+type isAskResponse_Answer interface {
+	isAskResponse_Answer()
+	Equal(interface{}) bool
+	MarshalTo([]byte) (int, error)
+	Size() int
+}
+
+type AskResponse_Boolean struct {
+	Boolean bool `protobuf:"varint,1,opt,name=boolean,proto3,oneof" json:"boolean,omitempty"`
+}
+type AskResponse_Text struct {
+	Text string `protobuf:"bytes,2,opt,name=text,proto3,oneof" json:"text,omitempty"`
+}
+type AskResponse_Choice struct {
+	Choice string `protobuf:"bytes,3,opt,name=choice,proto3,oneof" json:"choice,omitempty"`
+}
+type AskResponse_Secret struct {
+	Secret []byte `protobuf:"bytes,4,opt,name=secret,proto3,oneof" json:"secret,omitempty"`
+}
+type AskResponse_ChoiceAnswer struct {
+	ChoiceAnswer *AskChoiceAnswer `protobuf:"bytes,5,opt,name=choice_answer,json=choiceAnswer,proto3,oneof" json:"choice_answer,omitempty"`
+}
+
+func (*AskResponse_Boolean) isAskResponse_Answer()      {}
+func (*AskResponse_Text) isAskResponse_Answer()         {}
+func (*AskResponse_Choice) isAskResponse_Answer()       {}
+func (*AskResponse_Secret) isAskResponse_Answer()       {}
+func (*AskResponse_ChoiceAnswer) isAskResponse_Answer() {}
+
+func (m *AskResponse) GetAnswer() isAskResponse_Answer {
+	if m != nil {
+		return m.Answer
+	}
+	return nil
+}
+
+func (m *AskResponse) GetBoolean() bool {
+	if x, ok := m.GetAnswer().(*AskResponse_Boolean); ok {
+		return x.Boolean
+	}
+	return false
+}
+
+func (m *AskResponse) GetText() string {
+	if x, ok := m.GetAnswer().(*AskResponse_Text); ok {
+		return x.Text
+	}
+	return ""
+}
+
+func (m *AskResponse) GetChoice() string {
+	if x, ok := m.GetAnswer().(*AskResponse_Choice); ok {
+		return x.Choice
+	}
+	return ""
+}
+
+func (m *AskResponse) GetSecret() []byte {
+	if x, ok := m.GetAnswer().(*AskResponse_Secret); ok {
+		return x.Secret
+	}
+	return nil
+}
+
+func (m *AskResponse) GetChoiceAnswer() *AskChoiceAnswer {
+	if x, ok := m.GetAnswer().(*AskResponse_ChoiceAnswer); ok {
+		return x.ChoiceAnswer
+	}
+	return nil
+}
+
+// XXX_OneofWrappers is for the internal use of the proto package.
+func (*AskResponse) XXX_OneofWrappers() []interface{} {
+	return []interface{}{
+		(*AskResponse_Boolean)(nil),
+		(*AskResponse_Text)(nil),
+		(*AskResponse_Choice)(nil),
+		(*AskResponse_Secret)(nil),
+		(*AskResponse_ChoiceAnswer)(nil),
+	}
+}
+
+// AskChoiceAnswer answers an AskSelect: one of its choices, or (if it allows
+// other answers) some text instead, and (if it allows notes) notes.
+type AskChoiceAnswer struct {
+	// the ID of the chosen SelectChoice; empty when answered with other
+	Choice string `protobuf:"bytes,1,opt,name=choice,proto3" json:"choice,omitempty"`
+	// the user's own answer instead of a choice; empty when a choice is
+	Other string `protobuf:"bytes,2,opt,name=other,proto3" json:"other,omitempty"`
+	// notes the user attached to the answer; may be empty
+	Notes string `protobuf:"bytes,3,opt,name=notes,proto3" json:"notes,omitempty"`
+}
+
+func (m *AskChoiceAnswer) Reset()      { *m = AskChoiceAnswer{} }
+func (*AskChoiceAnswer) ProtoMessage() {}
+func (*AskChoiceAnswer) Descriptor() ([]byte, []int) {
+	return fileDescriptor_2532b5caf780ac64, []int{16}
+}
+func (m *AskChoiceAnswer) XXX_Unmarshal(b []byte) error {
+	return m.Unmarshal(b)
+}
+func (m *AskChoiceAnswer) XXX_Marshal(b []byte, deterministic bool) ([]byte, error) {
+	if deterministic {
+		return xxx_messageInfo_AskChoiceAnswer.Marshal(b, m, deterministic)
+	} else {
+		b = b[:cap(b)]
+		n, err := m.MarshalToSizedBuffer(b)
+		if err != nil {
+			return nil, err
+		}
+		return b[:n], nil
+	}
+}
+func (m *AskChoiceAnswer) XXX_Merge(src proto.Message) {
+	xxx_messageInfo_AskChoiceAnswer.Merge(m, src)
+}
+func (m *AskChoiceAnswer) XXX_Size() int {
+	return m.Size()
+}
+func (m *AskChoiceAnswer) XXX_DiscardUnknown() {
+	xxx_messageInfo_AskChoiceAnswer.DiscardUnknown(m)
+}
+
+var xxx_messageInfo_AskChoiceAnswer proto.InternalMessageInfo
+
+func (m *AskChoiceAnswer) GetChoice() string {
+	if m != nil {
+		return m.Choice
+	}
+	return ""
+}
+
+func (m *AskChoiceAnswer) GetOther() string {
+	if m != nil {
+		return m.Other
+	}
+	return ""
+}
+
+func (m *AskChoiceAnswer) GetNotes() string {
+	if m != nil {
+		return m.Notes
+	}
+	return ""
+}
+
 func init() {
+	proto.RegisterEnum("dagger.prompt.ApprovalDecision", ApprovalDecision_name, ApprovalDecision_value)
 	proto.RegisterType((*BoolRequest)(nil), "dagger.prompt.BoolRequest")
 	proto.RegisterType((*BoolResponse)(nil), "dagger.prompt.BoolResponse")
 	proto.RegisterType((*StringRequest)(nil), "dagger.prompt.StringRequest")
@@ -419,41 +1323,101 @@ func init() {
 	proto.RegisterType((*SelectChoice)(nil), "dagger.prompt.SelectChoice")
 	proto.RegisterType((*SelectRequest)(nil), "dagger.prompt.SelectRequest")
 	proto.RegisterType((*SelectResponse)(nil), "dagger.prompt.SelectResponse")
+	proto.RegisterType((*ApprovalRequester)(nil), "dagger.prompt.ApprovalRequester")
+	proto.RegisterType((*ApprovalRequest)(nil), "dagger.prompt.ApprovalRequest")
+	proto.RegisterType((*ApprovalResponse)(nil), "dagger.prompt.ApprovalResponse")
+	proto.RegisterType((*AskRequest)(nil), "dagger.prompt.AskRequest")
+	proto.RegisterType((*AskBoolean)(nil), "dagger.prompt.AskBoolean")
+	proto.RegisterType((*AskText)(nil), "dagger.prompt.AskText")
+	proto.RegisterType((*AskSelect)(nil), "dagger.prompt.AskSelect")
+	proto.RegisterType((*AskSecret)(nil), "dagger.prompt.AskSecret")
+	proto.RegisterType((*AskResponse)(nil), "dagger.prompt.AskResponse")
+	proto.RegisterType((*AskChoiceAnswer)(nil), "dagger.prompt.AskChoiceAnswer")
 }
 
 func init() { proto.RegisterFile("prompt.proto", fileDescriptor_2532b5caf780ac64) }
 
 var fileDescriptor_2532b5caf780ac64 = []byte{
-	// 426 bytes of a gzipped FileDescriptorProto
-	0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0xff, 0x84, 0x93, 0x31, 0x6f, 0xda, 0x40,
-	0x14, 0xc7, 0x7d, 0x76, 0x6b, 0xe0, 0x61, 0x7b, 0x38, 0x55, 0xc8, 0x32, 0xe5, 0x84, 0xac, 0x56,
-	0xb2, 0xaa, 0xca, 0x03, 0x6d, 0xb7, 0x4e, 0x54, 0x9d, 0x58, 0x2a, 0x33, 0x54, 0xea, 0x52, 0x01,
-	0xbe, 0x10, 0x4b, 0x0e, 0x76, 0xec, 0x63, 0x88, 0xb2, 0xe4, 0x23, 0x64, 0xcf, 0x17, 0xc8, 0x47,
-	0xc9, 0xc8, 0xc8, 0x18, 0xcc, 0x92, 0x6c, 0x7c, 0x84, 0x08, 0xdf, 0x19, 0x1d, 0x10, 0x94, 0xed,
-	0xde, 0x7b, 0x77, 0xef, 0xff, 0x7b, 0xef, 0x6f, 0x83, 0x91, 0x66, 0xc9, 0x45, 0xca, 0xfc, 0x34,
-	0x4b, 0x58, 0x82, 0xcd, 0x70, 0x34, 0x9d, 0xd2, 0xcc, 0xe7, 0x49, 0xf7, 0x1a, 0x9a, 0xfd, 0x24,
-	0x89, 0x03, 0x7a, 0x39, 0xa7, 0x39, 0xc3, 0x2d, 0xd0, 0x79, 0xc1, 0x46, 0x5d, 0xe4, 0x35, 0x02,
-	0x11, 0xe1, 0x4f, 0x60, 0xa6, 0x34, 0xcb, 0xa3, 0x9c, 0xd1, 0x19, 0x1b, 0xd0, 0x2b, 0x5b, 0x2d,
-	0xcb, 0xfb, 0x49, 0x6c, 0x43, 0x2d, 0xa4, 0x67, 0xa3, 0x79, 0xcc, 0x6c, 0xad, 0x8b, 0xbc, 0x7a,
-	0x50, 0x85, 0xf8, 0x03, 0xbc, 0x67, 0x11, 0x8b, 0xa9, 0xfd, 0xae, 0x7c, 0xc7, 0x03, 0xf7, 0x0b,
-	0x18, 0x5c, 0x3c, 0x4f, 0x93, 0x59, 0x4e, 0xb1, 0x03, 0xf5, 0x4c, 0x9c, 0x4b, 0xfd, 0x7a, 0xb0,
-	0x8b, 0xdd, 0xbf, 0x60, 0x0e, 0x59, 0x16, 0xcd, 0xa6, 0x6f, 0xa1, 0x4a, 0x10, 0x1c, 0xf2, 0x18,
-	0x42, 0x93, 0x21, 0xbe, 0x82, 0x55, 0x35, 0x3e, 0x81, 0xd1, 0x90, 0x30, 0xbe, 0x83, 0x31, 0xa4,
-	0x31, 0x9d, 0xb0, 0x5f, 0xe7, 0x49, 0x34, 0xa1, 0xd8, 0x02, 0x35, 0x0a, 0xc5, 0x2d, 0x35, 0x0a,
-	0xb7, 0x1a, 0xf1, 0x68, 0x4c, 0x63, 0xa1, 0xcd, 0x03, 0xf7, 0x0e, 0x81, 0xc9, 0x9f, 0x55, 0xf4,
-	0x3b, 0x16, 0x24, 0xb1, 0x48, 0x33, 0xa9, 0x7b, 0x33, 0xfd, 0x80, 0xda, 0xa4, 0xd4, 0xcb, 0x6d,
-	0xad, 0xab, 0x79, 0xcd, 0x5e, 0xdb, 0xdf, 0xb3, 0xd1, 0x97, 0x99, 0x82, 0xea, 0x2e, 0xfe, 0x0c,
-	0x96, 0x98, 0xfd, 0x3f, 0x4f, 0x89, 0xf5, 0x9b, 0x22, 0xcb, 0xef, 0xbb, 0x1e, 0x58, 0x15, 0x9c,
-	0xd8, 0x40, 0x0b, 0x74, 0xf1, 0x40, 0xec, 0x96, 0x47, 0xbd, 0x67, 0x04, 0xfa, 0x1f, 0x8e, 0xf4,
-	0x1b, 0x80, 0x9f, 0xb6, 0x0e, 0x62, 0xe7, 0x80, 0x47, 0xfa, 0xa6, 0x9c, 0xf6, 0xab, 0x35, 0xa1,
-	0x34, 0x00, 0x83, 0xb7, 0xe1, 0x1e, 0xe0, 0x8f, 0x87, 0x83, 0xc9, 0x9e, 0x3b, 0x9d, 0x13, 0xd5,
-	0xa3, 0x66, 0xe5, 0x38, 0xc7, 0xcd, 0x64, 0x0b, 0x9c, 0xce, 0x89, 0x2a, 0x6f, 0xd6, 0xff, 0xb9,
-	0x58, 0x11, 0x65, 0xb9, 0x22, 0xca, 0x66, 0x45, 0xd0, 0x4d, 0x41, 0xd0, 0x7d, 0x41, 0xd0, 0x43,
-	0x41, 0xd0, 0xa2, 0x20, 0xe8, 0xb1, 0x20, 0xe8, 0xa9, 0x20, 0xca, 0xa6, 0x20, 0xe8, 0x76, 0x4d,
-	0x94, 0xc5, 0x9a, 0x28, 0xcb, 0x35, 0x51, 0xfe, 0x09, 0xc7, 0xc6, 0x7a, 0xf9, 0xb7, 0x7d, 0x7b,
-	0x19, 0x00, 0xa6, 0x8d, 0x16, 0x58, 0x7d, 0x03, 0x00, 0x00,
+	// 1110 bytes of a gzipped FileDescriptorProto
+	0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0xff, 0xcc, 0x56, 0xbb, 0x6e, 0xdb, 0x56,
+	0x18, 0x26, 0x25, 0x5b, 0x97, 0x9f, 0x92, 0xa2, 0x9c, 0x1a, 0x0a, 0xa3, 0x38, 0xb4, 0x4a, 0xb4,
+	0x85, 0x1b, 0x04, 0x1e, 0xd4, 0x66, 0x6a, 0x51, 0x40, 0x4a, 0x54, 0xd8, 0x88, 0x61, 0xb9, 0x74,
+	0xeb, 0xa0, 0x5d, 0x04, 0x9a, 0x3c, 0x96, 0x59, 0x51, 0xa4, 0xca, 0x73, 0x94, 0xc4, 0xe8, 0x92,
+	0x47, 0xe8, 0xde, 0x17, 0xc8, 0x6b, 0x14, 0xe8, 0xd0, 0xa5, 0x80, 0xc7, 0x0c, 0x1d, 0x6a, 0x79,
+	0xe9, 0x98, 0x47, 0x28, 0xce, 0x85, 0x14, 0x45, 0x49, 0xe9, 0xd0, 0x25, 0x1b, 0xff, 0xfb, 0xf7,
+	0x5f, 0x0f, 0xa1, 0x32, 0x89, 0xc2, 0xf1, 0x84, 0xee, 0x4d, 0xa2, 0x90, 0x86, 0xa8, 0xea, 0xda,
+	0xc3, 0x21, 0x8e, 0xf6, 0x04, 0xd3, 0xfc, 0x19, 0xb4, 0x6e, 0x18, 0xfa, 0x16, 0xfe, 0x69, 0x8a,
+	0x09, 0x45, 0x0d, 0x28, 0x08, 0x81, 0xae, 0xb6, 0xd4, 0xdd, 0xb2, 0x25, 0x29, 0xf4, 0x11, 0x54,
+	0x27, 0x38, 0x22, 0x1e, 0xa1, 0x38, 0xa0, 0x4f, 0xf1, 0xa5, 0x9e, 0xe3, 0xe2, 0x45, 0x26, 0xd2,
+	0xa1, 0xe8, 0xe2, 0x73, 0x7b, 0xea, 0x53, 0x3d, 0xdf, 0x52, 0x77, 0x4b, 0x56, 0x4c, 0xa2, 0x2d,
+	0xd8, 0xa4, 0x1e, 0xf5, 0xb1, 0xbe, 0xc1, 0xed, 0x04, 0x61, 0x3e, 0x80, 0x8a, 0x08, 0x4e, 0x26,
+	0x61, 0x40, 0x30, 0x6a, 0x42, 0x29, 0x92, 0xdf, 0x3c, 0x7e, 0xc9, 0x4a, 0x68, 0xf3, 0x19, 0x54,
+	0x4f, 0x68, 0xe4, 0x05, 0xc3, 0xff, 0x82, 0x9a, 0x02, 0x21, 0x40, 0x2e, 0x83, 0xc8, 0xa7, 0x41,
+	0x3c, 0x84, 0x5a, 0xec, 0x78, 0x0d, 0x8c, 0x72, 0x0a, 0xc6, 0x29, 0x54, 0x4e, 0xb0, 0x8f, 0x1d,
+	0xfa, 0xf8, 0x22, 0xf4, 0x1c, 0x8c, 0x6a, 0x90, 0xf3, 0x5c, 0xa9, 0x95, 0xf3, 0x5c, 0x16, 0xc3,
+	0xb7, 0xcf, 0xb0, 0x2f, 0x63, 0x0b, 0x02, 0xb5, 0x40, 0x73, 0x31, 0x71, 0x22, 0x6f, 0x42, 0xbd,
+	0x30, 0x90, 0xf1, 0xd3, 0x2c, 0xf3, 0x57, 0x15, 0xaa, 0xc2, 0x71, 0x9c, 0x5f, 0x82, 0x56, 0x4d,
+	0xa1, 0x4d, 0x65, 0x9d, 0x5b, 0xc8, 0xfa, 0x11, 0x14, 0x1d, 0x8e, 0x88, 0xe8, 0xf9, 0x56, 0x7e,
+	0x57, 0x6b, 0xdf, 0xdb, 0x5b, 0x68, 0xf4, 0x5e, 0x1a, 0xb5, 0x15, 0xeb, 0xa2, 0x8f, 0xa1, 0x26,
+	0xab, 0x33, 0x10, 0x2c, 0xd9, 0xa0, 0xaa, 0xe4, 0x0a, 0x7d, 0x73, 0x17, 0x6a, 0x31, 0x38, 0x59,
+	0xa3, 0x06, 0x14, 0xa4, 0x81, 0xac, 0xbe, 0xa0, 0xcc, 0xd7, 0x2a, 0xdc, 0xee, 0x4c, 0x26, 0x51,
+	0xf8, 0xdc, 0x8e, 0x87, 0x0a, 0x47, 0xe8, 0x3e, 0x80, 0x3d, 0xc4, 0x01, 0x1d, 0x04, 0xf6, 0x38,
+	0xb6, 0x28, 0x73, 0xce, 0x91, 0x3d, 0xc6, 0xe8, 0x43, 0xa8, 0x08, 0xf1, 0x85, 0x1d, 0xb8, 0x3e,
+	0x96, 0xa9, 0x69, 0x9c, 0xb7, 0xcf, 0x59, 0x2c, 0xde, 0x38, 0x74, 0xa7, 0x49, 0xf3, 0x24, 0xc5,
+	0x3c, 0x8b, 0xaf, 0x41, 0x84, 0xcf, 0x25, 0xf8, 0xb2, 0xe0, 0x58, 0xf8, 0x9c, 0xb5, 0xf2, 0x7c,
+	0x1a, 0x38, 0xbc, 0xea, 0x9b, 0xa2, 0x95, 0x31, 0x6d, 0xfe, 0x95, 0x83, 0x5b, 0x19, 0xa8, 0x08,
+	0xc1, 0xc6, 0xc8, 0x0b, 0xe2, 0x86, 0xf2, 0xef, 0xb5, 0x25, 0xd7, 0xa1, 0x48, 0xa6, 0x67, 0x3f,
+	0x62, 0x87, 0x4a, 0x4c, 0x31, 0x89, 0xbe, 0x82, 0x72, 0x14, 0xe7, 0xce, 0x31, 0x69, 0xed, 0x56,
+	0xa6, 0x1d, 0x4b, 0x35, 0xb2, 0xe6, 0x26, 0xe8, 0x2e, 0x94, 0x68, 0x64, 0x3b, 0x78, 0xe0, 0xb9,
+	0x12, 0x75, 0x91, 0xd3, 0x07, 0x2e, 0xba, 0x03, 0x45, 0x32, 0xb1, 0x03, 0x26, 0x29, 0x08, 0x34,
+	0x8c, 0x3c, 0x70, 0x59, 0x27, 0xe7, 0xcb, 0x38, 0x18, 0xe1, 0x4b, 0xbd, 0xb8, 0x6a, 0x45, 0x1b,
+	0x50, 0x70, 0xed, 0x60, 0x88, 0x23, 0xbd, 0xc4, 0x17, 0x4c, 0x52, 0xac, 0x50, 0x3c, 0x3a, 0x2b,
+	0x54, 0x59, 0x14, 0x2a, 0xa6, 0xd1, 0xe7, 0xd0, 0xf0, 0xf1, 0xd0, 0x76, 0x2e, 0x07, 0x8b, 0x11,
+	0x88, 0x0e, 0xad, 0xfc, 0x6e, 0xd9, 0xda, 0x12, 0xd2, 0xe3, 0x74, 0x20, 0x62, 0xf6, 0xa1, 0x3e,
+	0x4f, 0x52, 0x4e, 0xcd, 0x17, 0x50, 0x72, 0xb1, 0xe3, 0x11, 0x16, 0x85, 0x95, 0xb8, 0xd6, 0xde,
+	0x59, 0x53, 0x97, 0x27, 0x52, 0xcd, 0x4a, 0x0c, 0xcc, 0xdf, 0xf2, 0x00, 0x1d, 0x32, 0x7a, 0x57,
+	0xab, 0x92, 0x9d, 0xc9, 0xa5, 0x77, 0x46, 0x87, 0xe2, 0x18, 0x13, 0x62, 0x0f, 0xe3, 0xe1, 0x89,
+	0xc9, 0xf7, 0xb9, 0x51, 0x8f, 0xa0, 0x78, 0x16, 0x86, 0x3e, 0xb6, 0x03, 0xde, 0x29, 0xad, 0x7d,
+	0x37, 0x0b, 0x8c, 0x8c, 0xba, 0x42, 0x61, 0x5f, 0xb1, 0x62, 0x5d, 0xf4, 0x10, 0x36, 0x28, 0x7e,
+	0x49, 0x79, 0x0f, 0xb5, 0x76, 0x63, 0xd9, 0xe6, 0x5b, 0xfc, 0x92, 0xee, 0x2b, 0x16, 0xd7, 0x42,
+	0x6d, 0x28, 0x10, 0xbe, 0xd7, 0x3a, 0x70, 0x7d, 0x7d, 0x59, 0x5f, 0xec, 0xfd, 0xbe, 0x62, 0x49,
+	0x4d, 0x61, 0xe3, 0x44, 0x98, 0xea, 0xda, 0x7a, 0x1b, 0x26, 0x17, 0x36, 0xec, 0xab, 0x5b, 0x84,
+	0x4d, 0x2f, 0x98, 0x4c, 0xa9, 0xf9, 0x09, 0xc0, 0x1c, 0x77, 0xfa, 0x54, 0xab, 0x0b, 0xef, 0x85,
+	0xd9, 0x81, 0xa2, 0xc4, 0x9a, 0x55, 0x4a, 0xdd, 0xf3, 0x6d, 0x28, 0x8f, 0xa7, 0x3e, 0xf5, 0x7c,
+	0x2f, 0x10, 0x1d, 0x2f, 0x59, 0x73, 0x86, 0xf9, 0xa7, 0x0a, 0xe5, 0x04, 0x7f, 0xfa, 0x3e, 0xaa,
+	0xff, 0xeb, 0x3e, 0xe6, 0x56, 0xdc, 0x47, 0x76, 0xdf, 0x23, 0xec, 0x84, 0xe3, 0x31, 0x0e, 0x5c,
+	0xec, 0xc6, 0xf7, 0x3d, 0xc5, 0x42, 0x3b, 0xa0, 0xd9, 0xbe, 0x1f, 0xbe, 0x18, 0x84, 0xf4, 0x42,
+	0xce, 0x5a, 0xc9, 0x02, 0xce, 0xea, 0x33, 0xce, 0x5c, 0x21, 0x08, 0x29, 0x26, 0xfa, 0x66, 0x4a,
+	0xe1, 0x88, 0x71, 0xcc, 0x4f, 0x65, 0x3a, 0xac, 0xa0, 0x8b, 0xa9, 0xab, 0xd9, 0xd4, 0x7f, 0x57,
+	0x41, 0xe3, 0x9b, 0x92, 0x3c, 0x68, 0xc9, 0x2c, 0x71, 0xdd, 0xf4, 0xc0, 0x6c, 0xc9, 0x81, 0xe1,
+	0x79, 0x25, 0x83, 0xa1, 0x27, 0xe7, 0x3d, 0x2f, 0xf9, 0x92, 0x66, 0x12, 0xd9, 0x7e, 0x96, 0x43,
+	0x65, 0xde, 0x64, 0xd4, 0x83, 0xaa, 0xd0, 0x19, 0xd8, 0x01, 0x79, 0x81, 0x23, 0x9e, 0x83, 0xd6,
+	0x36, 0x96, 0xe7, 0x43, 0x54, 0xad, 0xc3, 0xb5, 0xf6, 0x15, 0xab, 0xe2, 0xa4, 0xe8, 0x6e, 0x09,
+	0x0a, 0xc2, 0xde, 0xfc, 0x0e, 0x6e, 0x65, 0x94, 0xd7, 0x3d, 0x3b, 0x6c, 0xf1, 0x45, 0x61, 0xe5,
+	0xe2, 0x73, 0x82, 0x71, 0x45, 0x35, 0xe5, 0x83, 0xcf, 0x89, 0x07, 0xcf, 0xa1, 0x9e, 0xbd, 0x32,
+	0xe8, 0x36, 0x54, 0x3b, 0xc7, 0xc7, 0x56, 0xff, 0xb4, 0x73, 0x38, 0x78, 0xd2, 0x3b, 0xfa, 0xbe,
+	0xae, 0xa0, 0x3b, 0xf0, 0x41, 0xc2, 0xea, 0x1c, 0x1e, 0xf6, 0x9f, 0x0d, 0xfa, 0x47, 0x8f, 0x7b,
+	0x75, 0x15, 0x35, 0xa1, 0x91, 0x11, 0x9c, 0xf4, 0x4e, 0x4e, 0x0e, 0xfa, 0x47, 0xf5, 0xdc, 0x0a,
+	0xd9, 0xd7, 0x7d, 0xab, 0x77, 0xda, 0xb3, 0xea, 0xf9, 0xf6, 0xab, 0x3c, 0x14, 0x8e, 0xc5, 0xd3,
+	0xd1, 0x03, 0x10, 0x5f, 0x6c, 0x13, 0x50, 0x33, 0x53, 0xa1, 0xd4, 0x0f, 0x59, 0xf3, 0xde, 0x4a,
+	0x99, 0xec, 0xeb, 0x53, 0xa8, 0x08, 0x37, 0xe2, 0x07, 0x06, 0x6d, 0x67, 0x67, 0x3a, 0xfd, 0xc3,
+	0xd4, 0xbc, 0xbf, 0x46, 0xba, 0xe4, 0x4c, 0x6c, 0xcc, 0xf6, 0xca, 0x05, 0x59, 0xeb, 0x6c, 0xf1,
+	0xf7, 0xe0, 0x1b, 0xa8, 0x09, 0x67, 0x71, 0xa5, 0x91, 0xf1, 0xee, 0xbb, 0xda, 0xdc, 0x59, 0x2b,
+	0x97, 0x2e, 0xbb, 0x50, 0x96, 0x2e, 0xc9, 0x08, 0xad, 0x38, 0x86, 0xb1, 0xa3, 0xe6, 0x2a, 0x91,
+	0xf0, 0xd1, 0xfd, 0xf2, 0xea, 0xda, 0x50, 0xde, 0x5c, 0x1b, 0xca, 0xdb, 0x6b, 0x43, 0x7d, 0x35,
+	0x33, 0xd4, 0xd7, 0x33, 0x43, 0xfd, 0x63, 0x66, 0xa8, 0x57, 0x33, 0x43, 0xfd, 0x7b, 0x66, 0xa8,
+	0xff, 0xcc, 0x0c, 0xe5, 0xed, 0xcc, 0x50, 0x7f, 0xb9, 0x31, 0x94, 0xab, 0x1b, 0x43, 0x79, 0x73,
+	0x63, 0x28, 0x3f, 0xc8, 0x07, 0xff, 0xac, 0xc0, 0xff, 0xa0, 0x3f, 0xfb, 0x77, 0x00, 0xdc, 0x8f,
+	0xe2, 0xb4, 0x51, 0x0b, 0x00, 0x00,
 }
 
+func (x ApprovalDecision) String() string {
+	s, ok := ApprovalDecision_name[int32(x)]
+	if ok {
+		return s
+	}
+	return strconv.Itoa(int(x))
+}
 func (this *BoolRequest) Equal(that interface{}) bool {
 	if that == nil {
 		return this == nil
@@ -590,6 +1554,9 @@ func (this *SelectChoice) Equal(that interface{}) bool {
 	if this.Label != that1.Label {
 		return false
 	}
+	if this.Description != that1.Description {
+		return false
+	}
 	return true
 }
 func (this *SelectRequest) Equal(that interface{}) bool {
@@ -654,6 +1621,565 @@ func (this *SelectResponse) Equal(that interface{}) bool {
 	}
 	return true
 }
+func (this *ApprovalRequester) Equal(that interface{}) bool {
+	if that == nil {
+		return this == nil
+	}
+
+	that1, ok := that.(*ApprovalRequester)
+	if !ok {
+		that2, ok := that.(ApprovalRequester)
+		if ok {
+			that1 = &that2
+		} else {
+			return false
+		}
+	}
+	if that1 == nil {
+		return this == nil
+	} else if this == nil {
+		return false
+	}
+	if this.AgentName != that1.AgentName {
+		return false
+	}
+	if this.AgentHandle != that1.AgentHandle {
+		return false
+	}
+	if this.Module != that1.Module {
+		return false
+	}
+	if this.ModuleRef != that1.ModuleRef {
+		return false
+	}
+	if this.Function != that1.Function {
+		return false
+	}
+	return true
+}
+func (this *ApprovalRequest) Equal(that interface{}) bool {
+	if that == nil {
+		return this == nil
+	}
+
+	that1, ok := that.(*ApprovalRequest)
+	if !ok {
+		that2, ok := that.(ApprovalRequest)
+		if ok {
+			that1 = &that2
+		} else {
+			return false
+		}
+	}
+	if that1 == nil {
+		return this == nil
+	} else if this == nil {
+		return false
+	}
+	if this.Kind != that1.Kind {
+		return false
+	}
+	if this.Prompt != that1.Prompt {
+		return false
+	}
+	if this.Subject != that1.Subject {
+		return false
+	}
+	if !this.Requester.Equal(that1.Requester) {
+		return false
+	}
+	if this.TraceId != that1.TraceId {
+		return false
+	}
+	if this.SpanId != that1.SpanId {
+		return false
+	}
+	if this.PersistentKey != that1.PersistentKey {
+		return false
+	}
+	if this.Danger != that1.Danger {
+		return false
+	}
+	if this.Question != that1.Question {
+		return false
+	}
+	if len(this.LegacyPersistentKeys) != len(that1.LegacyPersistentKeys) {
+		return false
+	}
+	for i := range this.LegacyPersistentKeys {
+		if this.LegacyPersistentKeys[i] != that1.LegacyPersistentKeys[i] {
+			return false
+		}
+	}
+	return true
+}
+func (this *ApprovalResponse) Equal(that interface{}) bool {
+	if that == nil {
+		return this == nil
+	}
+
+	that1, ok := that.(*ApprovalResponse)
+	if !ok {
+		that2, ok := that.(ApprovalResponse)
+		if ok {
+			that1 = &that2
+		} else {
+			return false
+		}
+	}
+	if that1 == nil {
+		return this == nil
+	} else if this == nil {
+		return false
+	}
+	if this.Decision != that1.Decision {
+		return false
+	}
+	return true
+}
+func (this *AskRequest) Equal(that interface{}) bool {
+	if that == nil {
+		return this == nil
+	}
+
+	that1, ok := that.(*AskRequest)
+	if !ok {
+		that2, ok := that.(AskRequest)
+		if ok {
+			that1 = &that2
+		} else {
+			return false
+		}
+	}
+	if that1 == nil {
+		return this == nil
+	} else if this == nil {
+		return false
+	}
+	if this.Kind != that1.Kind {
+		return false
+	}
+	if this.Title != that1.Title {
+		return false
+	}
+	if this.Message != that1.Message {
+		return false
+	}
+	if !this.Requester.Equal(that1.Requester) {
+		return false
+	}
+	if this.TraceId != that1.TraceId {
+		return false
+	}
+	if this.SpanId != that1.SpanId {
+		return false
+	}
+	if this.PersistentKey != that1.PersistentKey {
+		return false
+	}
+	if that1.Input == nil {
+		if this.Input != nil {
+			return false
+		}
+	} else if this.Input == nil {
+		return false
+	} else if !this.Input.Equal(that1.Input) {
+		return false
+	}
+	return true
+}
+func (this *AskRequest_Boolean) Equal(that interface{}) bool {
+	if that == nil {
+		return this == nil
+	}
+
+	that1, ok := that.(*AskRequest_Boolean)
+	if !ok {
+		that2, ok := that.(AskRequest_Boolean)
+		if ok {
+			that1 = &that2
+		} else {
+			return false
+		}
+	}
+	if that1 == nil {
+		return this == nil
+	} else if this == nil {
+		return false
+	}
+	if !this.Boolean.Equal(that1.Boolean) {
+		return false
+	}
+	return true
+}
+func (this *AskRequest_Text) Equal(that interface{}) bool {
+	if that == nil {
+		return this == nil
+	}
+
+	that1, ok := that.(*AskRequest_Text)
+	if !ok {
+		that2, ok := that.(AskRequest_Text)
+		if ok {
+			that1 = &that2
+		} else {
+			return false
+		}
+	}
+	if that1 == nil {
+		return this == nil
+	} else if this == nil {
+		return false
+	}
+	if !this.Text.Equal(that1.Text) {
+		return false
+	}
+	return true
+}
+func (this *AskRequest_Select) Equal(that interface{}) bool {
+	if that == nil {
+		return this == nil
+	}
+
+	that1, ok := that.(*AskRequest_Select)
+	if !ok {
+		that2, ok := that.(AskRequest_Select)
+		if ok {
+			that1 = &that2
+		} else {
+			return false
+		}
+	}
+	if that1 == nil {
+		return this == nil
+	} else if this == nil {
+		return false
+	}
+	if !this.Select.Equal(that1.Select) {
+		return false
+	}
+	return true
+}
+func (this *AskRequest_Secret) Equal(that interface{}) bool {
+	if that == nil {
+		return this == nil
+	}
+
+	that1, ok := that.(*AskRequest_Secret)
+	if !ok {
+		that2, ok := that.(AskRequest_Secret)
+		if ok {
+			that1 = &that2
+		} else {
+			return false
+		}
+	}
+	if that1 == nil {
+		return this == nil
+	} else if this == nil {
+		return false
+	}
+	if !this.Secret.Equal(that1.Secret) {
+		return false
+	}
+	return true
+}
+func (this *AskBoolean) Equal(that interface{}) bool {
+	if that == nil {
+		return this == nil
+	}
+
+	that1, ok := that.(*AskBoolean)
+	if !ok {
+		that2, ok := that.(AskBoolean)
+		if ok {
+			that1 = &that2
+		} else {
+			return false
+		}
+	}
+	if that1 == nil {
+		return this == nil
+	} else if this == nil {
+		return false
+	}
+	if this.Default != that1.Default {
+		return false
+	}
+	return true
+}
+func (this *AskText) Equal(that interface{}) bool {
+	if that == nil {
+		return this == nil
+	}
+
+	that1, ok := that.(*AskText)
+	if !ok {
+		that2, ok := that.(AskText)
+		if ok {
+			that1 = &that2
+		} else {
+			return false
+		}
+	}
+	if that1 == nil {
+		return this == nil
+	} else if this == nil {
+		return false
+	}
+	if this.Default != that1.Default {
+		return false
+	}
+	if this.Multiline != that1.Multiline {
+		return false
+	}
+	return true
+}
+func (this *AskSelect) Equal(that interface{}) bool {
+	if that == nil {
+		return this == nil
+	}
+
+	that1, ok := that.(*AskSelect)
+	if !ok {
+		that2, ok := that.(AskSelect)
+		if ok {
+			that1 = &that2
+		} else {
+			return false
+		}
+	}
+	if that1 == nil {
+		return this == nil
+	} else if this == nil {
+		return false
+	}
+	if len(this.Choices) != len(that1.Choices) {
+		return false
+	}
+	for i := range this.Choices {
+		if !this.Choices[i].Equal(that1.Choices[i]) {
+			return false
+		}
+	}
+	if this.DefaultChoice != that1.DefaultChoice {
+		return false
+	}
+	if this.Recommended != that1.Recommended {
+		return false
+	}
+	if this.AllowOther != that1.AllowOther {
+		return false
+	}
+	if this.AllowNotes != that1.AllowNotes {
+		return false
+	}
+	return true
+}
+func (this *AskSecret) Equal(that interface{}) bool {
+	if that == nil {
+		return this == nil
+	}
+
+	that1, ok := that.(*AskSecret)
+	if !ok {
+		that2, ok := that.(AskSecret)
+		if ok {
+			that1 = &that2
+		} else {
+			return false
+		}
+	}
+	if that1 == nil {
+		return this == nil
+	} else if this == nil {
+		return false
+	}
+	if this.Multiline != that1.Multiline {
+		return false
+	}
+	return true
+}
+func (this *AskResponse) Equal(that interface{}) bool {
+	if that == nil {
+		return this == nil
+	}
+
+	that1, ok := that.(*AskResponse)
+	if !ok {
+		that2, ok := that.(AskResponse)
+		if ok {
+			that1 = &that2
+		} else {
+			return false
+		}
+	}
+	if that1 == nil {
+		return this == nil
+	} else if this == nil {
+		return false
+	}
+	if that1.Answer == nil {
+		if this.Answer != nil {
+			return false
+		}
+	} else if this.Answer == nil {
+		return false
+	} else if !this.Answer.Equal(that1.Answer) {
+		return false
+	}
+	return true
+}
+func (this *AskResponse_Boolean) Equal(that interface{}) bool {
+	if that == nil {
+		return this == nil
+	}
+
+	that1, ok := that.(*AskResponse_Boolean)
+	if !ok {
+		that2, ok := that.(AskResponse_Boolean)
+		if ok {
+			that1 = &that2
+		} else {
+			return false
+		}
+	}
+	if that1 == nil {
+		return this == nil
+	} else if this == nil {
+		return false
+	}
+	if this.Boolean != that1.Boolean {
+		return false
+	}
+	return true
+}
+func (this *AskResponse_Text) Equal(that interface{}) bool {
+	if that == nil {
+		return this == nil
+	}
+
+	that1, ok := that.(*AskResponse_Text)
+	if !ok {
+		that2, ok := that.(AskResponse_Text)
+		if ok {
+			that1 = &that2
+		} else {
+			return false
+		}
+	}
+	if that1 == nil {
+		return this == nil
+	} else if this == nil {
+		return false
+	}
+	if this.Text != that1.Text {
+		return false
+	}
+	return true
+}
+func (this *AskResponse_Choice) Equal(that interface{}) bool {
+	if that == nil {
+		return this == nil
+	}
+
+	that1, ok := that.(*AskResponse_Choice)
+	if !ok {
+		that2, ok := that.(AskResponse_Choice)
+		if ok {
+			that1 = &that2
+		} else {
+			return false
+		}
+	}
+	if that1 == nil {
+		return this == nil
+	} else if this == nil {
+		return false
+	}
+	if this.Choice != that1.Choice {
+		return false
+	}
+	return true
+}
+func (this *AskResponse_Secret) Equal(that interface{}) bool {
+	if that == nil {
+		return this == nil
+	}
+
+	that1, ok := that.(*AskResponse_Secret)
+	if !ok {
+		that2, ok := that.(AskResponse_Secret)
+		if ok {
+			that1 = &that2
+		} else {
+			return false
+		}
+	}
+	if that1 == nil {
+		return this == nil
+	} else if this == nil {
+		return false
+	}
+	if !bytes.Equal(this.Secret, that1.Secret) {
+		return false
+	}
+	return true
+}
+func (this *AskResponse_ChoiceAnswer) Equal(that interface{}) bool {
+	if that == nil {
+		return this == nil
+	}
+
+	that1, ok := that.(*AskResponse_ChoiceAnswer)
+	if !ok {
+		that2, ok := that.(AskResponse_ChoiceAnswer)
+		if ok {
+			that1 = &that2
+		} else {
+			return false
+		}
+	}
+	if that1 == nil {
+		return this == nil
+	} else if this == nil {
+		return false
+	}
+	if !this.ChoiceAnswer.Equal(that1.ChoiceAnswer) {
+		return false
+	}
+	return true
+}
+func (this *AskChoiceAnswer) Equal(that interface{}) bool {
+	if that == nil {
+		return this == nil
+	}
+
+	that1, ok := that.(*AskChoiceAnswer)
+	if !ok {
+		that2, ok := that.(AskChoiceAnswer)
+		if ok {
+			that1 = &that2
+		} else {
+			return false
+		}
+	}
+	if that1 == nil {
+		return this == nil
+	} else if this == nil {
+		return false
+	}
+	if this.Choice != that1.Choice {
+		return false
+	}
+	if this.Other != that1.Other {
+		return false
+	}
+	if this.Notes != that1.Notes {
+		return false
+	}
+	return true
+}
 func (this *BoolRequest) GoString() string {
 	if this == nil {
 		return "nil"
@@ -703,10 +2229,11 @@ func (this *SelectChoice) GoString() string {
 	if this == nil {
 		return "nil"
 	}
-	s := make([]string, 0, 6)
+	s := make([]string, 0, 7)
 	s = append(s, "&prompt.SelectChoice{")
 	s = append(s, "Id: "+fmt.Sprintf("%#v", this.Id)+",\n")
 	s = append(s, "Label: "+fmt.Sprintf("%#v", this.Label)+",\n")
+	s = append(s, "Description: "+fmt.Sprintf("%#v", this.Description)+",\n")
 	s = append(s, "}")
 	return strings.Join(s, "")
 }
@@ -735,6 +2262,215 @@ func (this *SelectResponse) GoString() string {
 	s = append(s, "}")
 	return strings.Join(s, "")
 }
+func (this *ApprovalRequester) GoString() string {
+	if this == nil {
+		return "nil"
+	}
+	s := make([]string, 0, 9)
+	s = append(s, "&prompt.ApprovalRequester{")
+	s = append(s, "AgentName: "+fmt.Sprintf("%#v", this.AgentName)+",\n")
+	s = append(s, "AgentHandle: "+fmt.Sprintf("%#v", this.AgentHandle)+",\n")
+	s = append(s, "Module: "+fmt.Sprintf("%#v", this.Module)+",\n")
+	s = append(s, "ModuleRef: "+fmt.Sprintf("%#v", this.ModuleRef)+",\n")
+	s = append(s, "Function: "+fmt.Sprintf("%#v", this.Function)+",\n")
+	s = append(s, "}")
+	return strings.Join(s, "")
+}
+func (this *ApprovalRequest) GoString() string {
+	if this == nil {
+		return "nil"
+	}
+	s := make([]string, 0, 14)
+	s = append(s, "&prompt.ApprovalRequest{")
+	s = append(s, "Kind: "+fmt.Sprintf("%#v", this.Kind)+",\n")
+	s = append(s, "Prompt: "+fmt.Sprintf("%#v", this.Prompt)+",\n")
+	s = append(s, "Subject: "+fmt.Sprintf("%#v", this.Subject)+",\n")
+	if this.Requester != nil {
+		s = append(s, "Requester: "+fmt.Sprintf("%#v", this.Requester)+",\n")
+	}
+	s = append(s, "TraceId: "+fmt.Sprintf("%#v", this.TraceId)+",\n")
+	s = append(s, "SpanId: "+fmt.Sprintf("%#v", this.SpanId)+",\n")
+	s = append(s, "PersistentKey: "+fmt.Sprintf("%#v", this.PersistentKey)+",\n")
+	s = append(s, "Danger: "+fmt.Sprintf("%#v", this.Danger)+",\n")
+	s = append(s, "Question: "+fmt.Sprintf("%#v", this.Question)+",\n")
+	s = append(s, "LegacyPersistentKeys: "+fmt.Sprintf("%#v", this.LegacyPersistentKeys)+",\n")
+	s = append(s, "}")
+	return strings.Join(s, "")
+}
+func (this *ApprovalResponse) GoString() string {
+	if this == nil {
+		return "nil"
+	}
+	s := make([]string, 0, 5)
+	s = append(s, "&prompt.ApprovalResponse{")
+	s = append(s, "Decision: "+fmt.Sprintf("%#v", this.Decision)+",\n")
+	s = append(s, "}")
+	return strings.Join(s, "")
+}
+func (this *AskRequest) GoString() string {
+	if this == nil {
+		return "nil"
+	}
+	s := make([]string, 0, 15)
+	s = append(s, "&prompt.AskRequest{")
+	s = append(s, "Kind: "+fmt.Sprintf("%#v", this.Kind)+",\n")
+	s = append(s, "Title: "+fmt.Sprintf("%#v", this.Title)+",\n")
+	s = append(s, "Message: "+fmt.Sprintf("%#v", this.Message)+",\n")
+	if this.Requester != nil {
+		s = append(s, "Requester: "+fmt.Sprintf("%#v", this.Requester)+",\n")
+	}
+	s = append(s, "TraceId: "+fmt.Sprintf("%#v", this.TraceId)+",\n")
+	s = append(s, "SpanId: "+fmt.Sprintf("%#v", this.SpanId)+",\n")
+	s = append(s, "PersistentKey: "+fmt.Sprintf("%#v", this.PersistentKey)+",\n")
+	if this.Input != nil {
+		s = append(s, "Input: "+fmt.Sprintf("%#v", this.Input)+",\n")
+	}
+	s = append(s, "}")
+	return strings.Join(s, "")
+}
+func (this *AskRequest_Boolean) GoString() string {
+	if this == nil {
+		return "nil"
+	}
+	s := strings.Join([]string{`&prompt.AskRequest_Boolean{` +
+		`Boolean:` + fmt.Sprintf("%#v", this.Boolean) + `}`}, ", ")
+	return s
+}
+func (this *AskRequest_Text) GoString() string {
+	if this == nil {
+		return "nil"
+	}
+	s := strings.Join([]string{`&prompt.AskRequest_Text{` +
+		`Text:` + fmt.Sprintf("%#v", this.Text) + `}`}, ", ")
+	return s
+}
+func (this *AskRequest_Select) GoString() string {
+	if this == nil {
+		return "nil"
+	}
+	s := strings.Join([]string{`&prompt.AskRequest_Select{` +
+		`Select:` + fmt.Sprintf("%#v", this.Select) + `}`}, ", ")
+	return s
+}
+func (this *AskRequest_Secret) GoString() string {
+	if this == nil {
+		return "nil"
+	}
+	s := strings.Join([]string{`&prompt.AskRequest_Secret{` +
+		`Secret:` + fmt.Sprintf("%#v", this.Secret) + `}`}, ", ")
+	return s
+}
+func (this *AskBoolean) GoString() string {
+	if this == nil {
+		return "nil"
+	}
+	s := make([]string, 0, 5)
+	s = append(s, "&prompt.AskBoolean{")
+	s = append(s, "Default: "+fmt.Sprintf("%#v", this.Default)+",\n")
+	s = append(s, "}")
+	return strings.Join(s, "")
+}
+func (this *AskText) GoString() string {
+	if this == nil {
+		return "nil"
+	}
+	s := make([]string, 0, 6)
+	s = append(s, "&prompt.AskText{")
+	s = append(s, "Default: "+fmt.Sprintf("%#v", this.Default)+",\n")
+	s = append(s, "Multiline: "+fmt.Sprintf("%#v", this.Multiline)+",\n")
+	s = append(s, "}")
+	return strings.Join(s, "")
+}
+func (this *AskSelect) GoString() string {
+	if this == nil {
+		return "nil"
+	}
+	s := make([]string, 0, 9)
+	s = append(s, "&prompt.AskSelect{")
+	if this.Choices != nil {
+		s = append(s, "Choices: "+fmt.Sprintf("%#v", this.Choices)+",\n")
+	}
+	s = append(s, "DefaultChoice: "+fmt.Sprintf("%#v", this.DefaultChoice)+",\n")
+	s = append(s, "Recommended: "+fmt.Sprintf("%#v", this.Recommended)+",\n")
+	s = append(s, "AllowOther: "+fmt.Sprintf("%#v", this.AllowOther)+",\n")
+	s = append(s, "AllowNotes: "+fmt.Sprintf("%#v", this.AllowNotes)+",\n")
+	s = append(s, "}")
+	return strings.Join(s, "")
+}
+func (this *AskSecret) GoString() string {
+	if this == nil {
+		return "nil"
+	}
+	s := make([]string, 0, 5)
+	s = append(s, "&prompt.AskSecret{")
+	s = append(s, "Multiline: "+fmt.Sprintf("%#v", this.Multiline)+",\n")
+	s = append(s, "}")
+	return strings.Join(s, "")
+}
+func (this *AskResponse) GoString() string {
+	if this == nil {
+		return "nil"
+	}
+	s := make([]string, 0, 9)
+	s = append(s, "&prompt.AskResponse{")
+	if this.Answer != nil {
+		s = append(s, "Answer: "+fmt.Sprintf("%#v", this.Answer)+",\n")
+	}
+	s = append(s, "}")
+	return strings.Join(s, "")
+}
+func (this *AskResponse_Boolean) GoString() string {
+	if this == nil {
+		return "nil"
+	}
+	s := strings.Join([]string{`&prompt.AskResponse_Boolean{` +
+		`Boolean:` + fmt.Sprintf("%#v", this.Boolean) + `}`}, ", ")
+	return s
+}
+func (this *AskResponse_Text) GoString() string {
+	if this == nil {
+		return "nil"
+	}
+	s := strings.Join([]string{`&prompt.AskResponse_Text{` +
+		`Text:` + fmt.Sprintf("%#v", this.Text) + `}`}, ", ")
+	return s
+}
+func (this *AskResponse_Choice) GoString() string {
+	if this == nil {
+		return "nil"
+	}
+	s := strings.Join([]string{`&prompt.AskResponse_Choice{` +
+		`Choice:` + fmt.Sprintf("%#v", this.Choice) + `}`}, ", ")
+	return s
+}
+func (this *AskResponse_Secret) GoString() string {
+	if this == nil {
+		return "nil"
+	}
+	s := strings.Join([]string{`&prompt.AskResponse_Secret{` +
+		`Secret:` + fmt.Sprintf("%#v", this.Secret) + `}`}, ", ")
+	return s
+}
+func (this *AskResponse_ChoiceAnswer) GoString() string {
+	if this == nil {
+		return "nil"
+	}
+	s := strings.Join([]string{`&prompt.AskResponse_ChoiceAnswer{` +
+		`ChoiceAnswer:` + fmt.Sprintf("%#v", this.ChoiceAnswer) + `}`}, ", ")
+	return s
+}
+func (this *AskChoiceAnswer) GoString() string {
+	if this == nil {
+		return "nil"
+	}
+	s := make([]string, 0, 7)
+	s = append(s, "&prompt.AskChoiceAnswer{")
+	s = append(s, "Choice: "+fmt.Sprintf("%#v", this.Choice)+",\n")
+	s = append(s, "Other: "+fmt.Sprintf("%#v", this.Other)+",\n")
+	s = append(s, "Notes: "+fmt.Sprintf("%#v", this.Notes)+",\n")
+	s = append(s, "}")
+	return strings.Join(s, "")
+}
 func valueToGoStringPrompt(v interface{}, typ string) string {
 	rv := reflect.ValueOf(v)
 	if rv.IsNil() {
@@ -759,6 +2495,8 @@ type PromptClient interface {
 	PromptBool(ctx context.Context, in *BoolRequest, opts ...grpc.CallOption) (*BoolResponse, error)
 	PromptString(ctx context.Context, in *StringRequest, opts ...grpc.CallOption) (*StringResponse, error)
 	PromptSelect(ctx context.Context, in *SelectRequest, opts ...grpc.CallOption) (*SelectResponse, error)
+	PromptApproval(ctx context.Context, in *ApprovalRequest, opts ...grpc.CallOption) (*ApprovalResponse, error)
+	PromptAsk(ctx context.Context, in *AskRequest, opts ...grpc.CallOption) (*AskResponse, error)
 }
 
 type promptClient struct {
@@ -796,11 +2534,31 @@ func (c *promptClient) PromptSelect(ctx context.Context, in *SelectRequest, opts
 	return out, nil
 }
 
+func (c *promptClient) PromptApproval(ctx context.Context, in *ApprovalRequest, opts ...grpc.CallOption) (*ApprovalResponse, error) {
+	out := new(ApprovalResponse)
+	err := c.cc.Invoke(ctx, "/dagger.prompt.Prompt/PromptApproval", in, out, opts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *promptClient) PromptAsk(ctx context.Context, in *AskRequest, opts ...grpc.CallOption) (*AskResponse, error) {
+	out := new(AskResponse)
+	err := c.cc.Invoke(ctx, "/dagger.prompt.Prompt/PromptAsk", in, out, opts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // PromptServer is the server API for Prompt service.
 type PromptServer interface {
 	PromptBool(context.Context, *BoolRequest) (*BoolResponse, error)
 	PromptString(context.Context, *StringRequest) (*StringResponse, error)
 	PromptSelect(context.Context, *SelectRequest) (*SelectResponse, error)
+	PromptApproval(context.Context, *ApprovalRequest) (*ApprovalResponse, error)
+	PromptAsk(context.Context, *AskRequest) (*AskResponse, error)
 }
 
 // UnimplementedPromptServer can be embedded to have forward compatible implementations.
@@ -815,6 +2573,12 @@ func (*UnimplementedPromptServer) PromptString(ctx context.Context, req *StringR
 }
 func (*UnimplementedPromptServer) PromptSelect(ctx context.Context, req *SelectRequest) (*SelectResponse, error) {
 	return nil, status.Errorf(codes.Unimplemented, "method PromptSelect not implemented")
+}
+func (*UnimplementedPromptServer) PromptApproval(ctx context.Context, req *ApprovalRequest) (*ApprovalResponse, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method PromptApproval not implemented")
+}
+func (*UnimplementedPromptServer) PromptAsk(ctx context.Context, req *AskRequest) (*AskResponse, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method PromptAsk not implemented")
 }
 
 func RegisterPromptServer(s *grpc.Server, srv PromptServer) {
@@ -875,6 +2639,42 @@ func _Prompt_PromptSelect_Handler(srv interface{}, ctx context.Context, dec func
 	return interceptor(ctx, in, info, handler)
 }
 
+func _Prompt_PromptApproval_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(ApprovalRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(PromptServer).PromptApproval(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: "/dagger.prompt.Prompt/PromptApproval",
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(PromptServer).PromptApproval(ctx, req.(*ApprovalRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _Prompt_PromptAsk_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(AskRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(PromptServer).PromptAsk(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: "/dagger.prompt.Prompt/PromptAsk",
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(PromptServer).PromptAsk(ctx, req.(*AskRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 var _Prompt_serviceDesc = grpc.ServiceDesc{
 	ServiceName: "dagger.prompt.Prompt",
 	HandlerType: (*PromptServer)(nil),
@@ -890,6 +2690,14 @@ var _Prompt_serviceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "PromptSelect",
 			Handler:    _Prompt_PromptSelect_Handler,
+		},
+		{
+			MethodName: "PromptApproval",
+			Handler:    _Prompt_PromptApproval_Handler,
+		},
+		{
+			MethodName: "PromptAsk",
+			Handler:    _Prompt_PromptAsk_Handler,
 		},
 	},
 	Streams:  []grpc.StreamDesc{},
@@ -1077,6 +2885,13 @@ func (m *SelectChoice) MarshalToSizedBuffer(dAtA []byte) (int, error) {
 	_ = i
 	var l int
 	_ = l
+	if len(m.Description) > 0 {
+		i -= len(m.Description)
+		copy(dAtA[i:], m.Description)
+		i = encodeVarintPrompt(dAtA, i, uint64(len(m.Description)))
+		i--
+		dAtA[i] = 0x1a
+	}
 	if len(m.Label) > 0 {
 		i -= len(m.Label)
 		copy(dAtA[i:], m.Label)
@@ -1182,6 +2997,700 @@ func (m *SelectResponse) MarshalToSizedBuffer(dAtA []byte) (int, error) {
 	return len(dAtA) - i, nil
 }
 
+func (m *ApprovalRequester) Marshal() (dAtA []byte, err error) {
+	size := m.Size()
+	dAtA = make([]byte, size)
+	n, err := m.MarshalToSizedBuffer(dAtA[:size])
+	if err != nil {
+		return nil, err
+	}
+	return dAtA[:n], nil
+}
+
+func (m *ApprovalRequester) MarshalTo(dAtA []byte) (int, error) {
+	size := m.Size()
+	return m.MarshalToSizedBuffer(dAtA[:size])
+}
+
+func (m *ApprovalRequester) MarshalToSizedBuffer(dAtA []byte) (int, error) {
+	i := len(dAtA)
+	_ = i
+	var l int
+	_ = l
+	if len(m.Function) > 0 {
+		i -= len(m.Function)
+		copy(dAtA[i:], m.Function)
+		i = encodeVarintPrompt(dAtA, i, uint64(len(m.Function)))
+		i--
+		dAtA[i] = 0x2a
+	}
+	if len(m.ModuleRef) > 0 {
+		i -= len(m.ModuleRef)
+		copy(dAtA[i:], m.ModuleRef)
+		i = encodeVarintPrompt(dAtA, i, uint64(len(m.ModuleRef)))
+		i--
+		dAtA[i] = 0x22
+	}
+	if len(m.Module) > 0 {
+		i -= len(m.Module)
+		copy(dAtA[i:], m.Module)
+		i = encodeVarintPrompt(dAtA, i, uint64(len(m.Module)))
+		i--
+		dAtA[i] = 0x1a
+	}
+	if len(m.AgentHandle) > 0 {
+		i -= len(m.AgentHandle)
+		copy(dAtA[i:], m.AgentHandle)
+		i = encodeVarintPrompt(dAtA, i, uint64(len(m.AgentHandle)))
+		i--
+		dAtA[i] = 0x12
+	}
+	if len(m.AgentName) > 0 {
+		i -= len(m.AgentName)
+		copy(dAtA[i:], m.AgentName)
+		i = encodeVarintPrompt(dAtA, i, uint64(len(m.AgentName)))
+		i--
+		dAtA[i] = 0xa
+	}
+	return len(dAtA) - i, nil
+}
+
+func (m *ApprovalRequest) Marshal() (dAtA []byte, err error) {
+	size := m.Size()
+	dAtA = make([]byte, size)
+	n, err := m.MarshalToSizedBuffer(dAtA[:size])
+	if err != nil {
+		return nil, err
+	}
+	return dAtA[:n], nil
+}
+
+func (m *ApprovalRequest) MarshalTo(dAtA []byte) (int, error) {
+	size := m.Size()
+	return m.MarshalToSizedBuffer(dAtA[:size])
+}
+
+func (m *ApprovalRequest) MarshalToSizedBuffer(dAtA []byte) (int, error) {
+	i := len(dAtA)
+	_ = i
+	var l int
+	_ = l
+	if len(m.LegacyPersistentKeys) > 0 {
+		for iNdEx := len(m.LegacyPersistentKeys) - 1; iNdEx >= 0; iNdEx-- {
+			i -= len(m.LegacyPersistentKeys[iNdEx])
+			copy(dAtA[i:], m.LegacyPersistentKeys[iNdEx])
+			i = encodeVarintPrompt(dAtA, i, uint64(len(m.LegacyPersistentKeys[iNdEx])))
+			i--
+			dAtA[i] = 0x52
+		}
+	}
+	if len(m.Question) > 0 {
+		i -= len(m.Question)
+		copy(dAtA[i:], m.Question)
+		i = encodeVarintPrompt(dAtA, i, uint64(len(m.Question)))
+		i--
+		dAtA[i] = 0x4a
+	}
+	if m.Danger {
+		i--
+		if m.Danger {
+			dAtA[i] = 1
+		} else {
+			dAtA[i] = 0
+		}
+		i--
+		dAtA[i] = 0x40
+	}
+	if len(m.PersistentKey) > 0 {
+		i -= len(m.PersistentKey)
+		copy(dAtA[i:], m.PersistentKey)
+		i = encodeVarintPrompt(dAtA, i, uint64(len(m.PersistentKey)))
+		i--
+		dAtA[i] = 0x3a
+	}
+	if len(m.SpanId) > 0 {
+		i -= len(m.SpanId)
+		copy(dAtA[i:], m.SpanId)
+		i = encodeVarintPrompt(dAtA, i, uint64(len(m.SpanId)))
+		i--
+		dAtA[i] = 0x32
+	}
+	if len(m.TraceId) > 0 {
+		i -= len(m.TraceId)
+		copy(dAtA[i:], m.TraceId)
+		i = encodeVarintPrompt(dAtA, i, uint64(len(m.TraceId)))
+		i--
+		dAtA[i] = 0x2a
+	}
+	if m.Requester != nil {
+		{
+			size, err := m.Requester.MarshalToSizedBuffer(dAtA[:i])
+			if err != nil {
+				return 0, err
+			}
+			i -= size
+			i = encodeVarintPrompt(dAtA, i, uint64(size))
+		}
+		i--
+		dAtA[i] = 0x22
+	}
+	if len(m.Subject) > 0 {
+		i -= len(m.Subject)
+		copy(dAtA[i:], m.Subject)
+		i = encodeVarintPrompt(dAtA, i, uint64(len(m.Subject)))
+		i--
+		dAtA[i] = 0x1a
+	}
+	if len(m.Prompt) > 0 {
+		i -= len(m.Prompt)
+		copy(dAtA[i:], m.Prompt)
+		i = encodeVarintPrompt(dAtA, i, uint64(len(m.Prompt)))
+		i--
+		dAtA[i] = 0x12
+	}
+	if len(m.Kind) > 0 {
+		i -= len(m.Kind)
+		copy(dAtA[i:], m.Kind)
+		i = encodeVarintPrompt(dAtA, i, uint64(len(m.Kind)))
+		i--
+		dAtA[i] = 0xa
+	}
+	return len(dAtA) - i, nil
+}
+
+func (m *ApprovalResponse) Marshal() (dAtA []byte, err error) {
+	size := m.Size()
+	dAtA = make([]byte, size)
+	n, err := m.MarshalToSizedBuffer(dAtA[:size])
+	if err != nil {
+		return nil, err
+	}
+	return dAtA[:n], nil
+}
+
+func (m *ApprovalResponse) MarshalTo(dAtA []byte) (int, error) {
+	size := m.Size()
+	return m.MarshalToSizedBuffer(dAtA[:size])
+}
+
+func (m *ApprovalResponse) MarshalToSizedBuffer(dAtA []byte) (int, error) {
+	i := len(dAtA)
+	_ = i
+	var l int
+	_ = l
+	if m.Decision != 0 {
+		i = encodeVarintPrompt(dAtA, i, uint64(m.Decision))
+		i--
+		dAtA[i] = 0x8
+	}
+	return len(dAtA) - i, nil
+}
+
+func (m *AskRequest) Marshal() (dAtA []byte, err error) {
+	size := m.Size()
+	dAtA = make([]byte, size)
+	n, err := m.MarshalToSizedBuffer(dAtA[:size])
+	if err != nil {
+		return nil, err
+	}
+	return dAtA[:n], nil
+}
+
+func (m *AskRequest) MarshalTo(dAtA []byte) (int, error) {
+	size := m.Size()
+	return m.MarshalToSizedBuffer(dAtA[:size])
+}
+
+func (m *AskRequest) MarshalToSizedBuffer(dAtA []byte) (int, error) {
+	i := len(dAtA)
+	_ = i
+	var l int
+	_ = l
+	if m.Input != nil {
+		{
+			size := m.Input.Size()
+			i -= size
+			if _, err := m.Input.MarshalTo(dAtA[i:]); err != nil {
+				return 0, err
+			}
+		}
+	}
+	if len(m.PersistentKey) > 0 {
+		i -= len(m.PersistentKey)
+		copy(dAtA[i:], m.PersistentKey)
+		i = encodeVarintPrompt(dAtA, i, uint64(len(m.PersistentKey)))
+		i--
+		dAtA[i] = 0x3a
+	}
+	if len(m.SpanId) > 0 {
+		i -= len(m.SpanId)
+		copy(dAtA[i:], m.SpanId)
+		i = encodeVarintPrompt(dAtA, i, uint64(len(m.SpanId)))
+		i--
+		dAtA[i] = 0x32
+	}
+	if len(m.TraceId) > 0 {
+		i -= len(m.TraceId)
+		copy(dAtA[i:], m.TraceId)
+		i = encodeVarintPrompt(dAtA, i, uint64(len(m.TraceId)))
+		i--
+		dAtA[i] = 0x2a
+	}
+	if m.Requester != nil {
+		{
+			size, err := m.Requester.MarshalToSizedBuffer(dAtA[:i])
+			if err != nil {
+				return 0, err
+			}
+			i -= size
+			i = encodeVarintPrompt(dAtA, i, uint64(size))
+		}
+		i--
+		dAtA[i] = 0x22
+	}
+	if len(m.Message) > 0 {
+		i -= len(m.Message)
+		copy(dAtA[i:], m.Message)
+		i = encodeVarintPrompt(dAtA, i, uint64(len(m.Message)))
+		i--
+		dAtA[i] = 0x1a
+	}
+	if len(m.Title) > 0 {
+		i -= len(m.Title)
+		copy(dAtA[i:], m.Title)
+		i = encodeVarintPrompt(dAtA, i, uint64(len(m.Title)))
+		i--
+		dAtA[i] = 0x12
+	}
+	if len(m.Kind) > 0 {
+		i -= len(m.Kind)
+		copy(dAtA[i:], m.Kind)
+		i = encodeVarintPrompt(dAtA, i, uint64(len(m.Kind)))
+		i--
+		dAtA[i] = 0xa
+	}
+	return len(dAtA) - i, nil
+}
+
+func (m *AskRequest_Boolean) MarshalTo(dAtA []byte) (int, error) {
+	size := m.Size()
+	return m.MarshalToSizedBuffer(dAtA[:size])
+}
+
+func (m *AskRequest_Boolean) MarshalToSizedBuffer(dAtA []byte) (int, error) {
+	i := len(dAtA)
+	if m.Boolean != nil {
+		{
+			size, err := m.Boolean.MarshalToSizedBuffer(dAtA[:i])
+			if err != nil {
+				return 0, err
+			}
+			i -= size
+			i = encodeVarintPrompt(dAtA, i, uint64(size))
+		}
+		i--
+		dAtA[i] = 0x42
+	}
+	return len(dAtA) - i, nil
+}
+func (m *AskRequest_Text) MarshalTo(dAtA []byte) (int, error) {
+	size := m.Size()
+	return m.MarshalToSizedBuffer(dAtA[:size])
+}
+
+func (m *AskRequest_Text) MarshalToSizedBuffer(dAtA []byte) (int, error) {
+	i := len(dAtA)
+	if m.Text != nil {
+		{
+			size, err := m.Text.MarshalToSizedBuffer(dAtA[:i])
+			if err != nil {
+				return 0, err
+			}
+			i -= size
+			i = encodeVarintPrompt(dAtA, i, uint64(size))
+		}
+		i--
+		dAtA[i] = 0x4a
+	}
+	return len(dAtA) - i, nil
+}
+func (m *AskRequest_Select) MarshalTo(dAtA []byte) (int, error) {
+	size := m.Size()
+	return m.MarshalToSizedBuffer(dAtA[:size])
+}
+
+func (m *AskRequest_Select) MarshalToSizedBuffer(dAtA []byte) (int, error) {
+	i := len(dAtA)
+	if m.Select != nil {
+		{
+			size, err := m.Select.MarshalToSizedBuffer(dAtA[:i])
+			if err != nil {
+				return 0, err
+			}
+			i -= size
+			i = encodeVarintPrompt(dAtA, i, uint64(size))
+		}
+		i--
+		dAtA[i] = 0x52
+	}
+	return len(dAtA) - i, nil
+}
+func (m *AskRequest_Secret) MarshalTo(dAtA []byte) (int, error) {
+	size := m.Size()
+	return m.MarshalToSizedBuffer(dAtA[:size])
+}
+
+func (m *AskRequest_Secret) MarshalToSizedBuffer(dAtA []byte) (int, error) {
+	i := len(dAtA)
+	if m.Secret != nil {
+		{
+			size, err := m.Secret.MarshalToSizedBuffer(dAtA[:i])
+			if err != nil {
+				return 0, err
+			}
+			i -= size
+			i = encodeVarintPrompt(dAtA, i, uint64(size))
+		}
+		i--
+		dAtA[i] = 0x5a
+	}
+	return len(dAtA) - i, nil
+}
+func (m *AskBoolean) Marshal() (dAtA []byte, err error) {
+	size := m.Size()
+	dAtA = make([]byte, size)
+	n, err := m.MarshalToSizedBuffer(dAtA[:size])
+	if err != nil {
+		return nil, err
+	}
+	return dAtA[:n], nil
+}
+
+func (m *AskBoolean) MarshalTo(dAtA []byte) (int, error) {
+	size := m.Size()
+	return m.MarshalToSizedBuffer(dAtA[:size])
+}
+
+func (m *AskBoolean) MarshalToSizedBuffer(dAtA []byte) (int, error) {
+	i := len(dAtA)
+	_ = i
+	var l int
+	_ = l
+	if m.Default {
+		i--
+		if m.Default {
+			dAtA[i] = 1
+		} else {
+			dAtA[i] = 0
+		}
+		i--
+		dAtA[i] = 0x8
+	}
+	return len(dAtA) - i, nil
+}
+
+func (m *AskText) Marshal() (dAtA []byte, err error) {
+	size := m.Size()
+	dAtA = make([]byte, size)
+	n, err := m.MarshalToSizedBuffer(dAtA[:size])
+	if err != nil {
+		return nil, err
+	}
+	return dAtA[:n], nil
+}
+
+func (m *AskText) MarshalTo(dAtA []byte) (int, error) {
+	size := m.Size()
+	return m.MarshalToSizedBuffer(dAtA[:size])
+}
+
+func (m *AskText) MarshalToSizedBuffer(dAtA []byte) (int, error) {
+	i := len(dAtA)
+	_ = i
+	var l int
+	_ = l
+	if m.Multiline {
+		i--
+		if m.Multiline {
+			dAtA[i] = 1
+		} else {
+			dAtA[i] = 0
+		}
+		i--
+		dAtA[i] = 0x10
+	}
+	if len(m.Default) > 0 {
+		i -= len(m.Default)
+		copy(dAtA[i:], m.Default)
+		i = encodeVarintPrompt(dAtA, i, uint64(len(m.Default)))
+		i--
+		dAtA[i] = 0xa
+	}
+	return len(dAtA) - i, nil
+}
+
+func (m *AskSelect) Marshal() (dAtA []byte, err error) {
+	size := m.Size()
+	dAtA = make([]byte, size)
+	n, err := m.MarshalToSizedBuffer(dAtA[:size])
+	if err != nil {
+		return nil, err
+	}
+	return dAtA[:n], nil
+}
+
+func (m *AskSelect) MarshalTo(dAtA []byte) (int, error) {
+	size := m.Size()
+	return m.MarshalToSizedBuffer(dAtA[:size])
+}
+
+func (m *AskSelect) MarshalToSizedBuffer(dAtA []byte) (int, error) {
+	i := len(dAtA)
+	_ = i
+	var l int
+	_ = l
+	if m.AllowNotes {
+		i--
+		if m.AllowNotes {
+			dAtA[i] = 1
+		} else {
+			dAtA[i] = 0
+		}
+		i--
+		dAtA[i] = 0x28
+	}
+	if m.AllowOther {
+		i--
+		if m.AllowOther {
+			dAtA[i] = 1
+		} else {
+			dAtA[i] = 0
+		}
+		i--
+		dAtA[i] = 0x20
+	}
+	if len(m.Recommended) > 0 {
+		i -= len(m.Recommended)
+		copy(dAtA[i:], m.Recommended)
+		i = encodeVarintPrompt(dAtA, i, uint64(len(m.Recommended)))
+		i--
+		dAtA[i] = 0x1a
+	}
+	if len(m.DefaultChoice) > 0 {
+		i -= len(m.DefaultChoice)
+		copy(dAtA[i:], m.DefaultChoice)
+		i = encodeVarintPrompt(dAtA, i, uint64(len(m.DefaultChoice)))
+		i--
+		dAtA[i] = 0x12
+	}
+	if len(m.Choices) > 0 {
+		for iNdEx := len(m.Choices) - 1; iNdEx >= 0; iNdEx-- {
+			{
+				size, err := m.Choices[iNdEx].MarshalToSizedBuffer(dAtA[:i])
+				if err != nil {
+					return 0, err
+				}
+				i -= size
+				i = encodeVarintPrompt(dAtA, i, uint64(size))
+			}
+			i--
+			dAtA[i] = 0xa
+		}
+	}
+	return len(dAtA) - i, nil
+}
+
+func (m *AskSecret) Marshal() (dAtA []byte, err error) {
+	size := m.Size()
+	dAtA = make([]byte, size)
+	n, err := m.MarshalToSizedBuffer(dAtA[:size])
+	if err != nil {
+		return nil, err
+	}
+	return dAtA[:n], nil
+}
+
+func (m *AskSecret) MarshalTo(dAtA []byte) (int, error) {
+	size := m.Size()
+	return m.MarshalToSizedBuffer(dAtA[:size])
+}
+
+func (m *AskSecret) MarshalToSizedBuffer(dAtA []byte) (int, error) {
+	i := len(dAtA)
+	_ = i
+	var l int
+	_ = l
+	if m.Multiline {
+		i--
+		if m.Multiline {
+			dAtA[i] = 1
+		} else {
+			dAtA[i] = 0
+		}
+		i--
+		dAtA[i] = 0x8
+	}
+	return len(dAtA) - i, nil
+}
+
+func (m *AskResponse) Marshal() (dAtA []byte, err error) {
+	size := m.Size()
+	dAtA = make([]byte, size)
+	n, err := m.MarshalToSizedBuffer(dAtA[:size])
+	if err != nil {
+		return nil, err
+	}
+	return dAtA[:n], nil
+}
+
+func (m *AskResponse) MarshalTo(dAtA []byte) (int, error) {
+	size := m.Size()
+	return m.MarshalToSizedBuffer(dAtA[:size])
+}
+
+func (m *AskResponse) MarshalToSizedBuffer(dAtA []byte) (int, error) {
+	i := len(dAtA)
+	_ = i
+	var l int
+	_ = l
+	if m.Answer != nil {
+		{
+			size := m.Answer.Size()
+			i -= size
+			if _, err := m.Answer.MarshalTo(dAtA[i:]); err != nil {
+				return 0, err
+			}
+		}
+	}
+	return len(dAtA) - i, nil
+}
+
+func (m *AskResponse_Boolean) MarshalTo(dAtA []byte) (int, error) {
+	size := m.Size()
+	return m.MarshalToSizedBuffer(dAtA[:size])
+}
+
+func (m *AskResponse_Boolean) MarshalToSizedBuffer(dAtA []byte) (int, error) {
+	i := len(dAtA)
+	i--
+	if m.Boolean {
+		dAtA[i] = 1
+	} else {
+		dAtA[i] = 0
+	}
+	i--
+	dAtA[i] = 0x8
+	return len(dAtA) - i, nil
+}
+func (m *AskResponse_Text) MarshalTo(dAtA []byte) (int, error) {
+	size := m.Size()
+	return m.MarshalToSizedBuffer(dAtA[:size])
+}
+
+func (m *AskResponse_Text) MarshalToSizedBuffer(dAtA []byte) (int, error) {
+	i := len(dAtA)
+	i -= len(m.Text)
+	copy(dAtA[i:], m.Text)
+	i = encodeVarintPrompt(dAtA, i, uint64(len(m.Text)))
+	i--
+	dAtA[i] = 0x12
+	return len(dAtA) - i, nil
+}
+func (m *AskResponse_Choice) MarshalTo(dAtA []byte) (int, error) {
+	size := m.Size()
+	return m.MarshalToSizedBuffer(dAtA[:size])
+}
+
+func (m *AskResponse_Choice) MarshalToSizedBuffer(dAtA []byte) (int, error) {
+	i := len(dAtA)
+	i -= len(m.Choice)
+	copy(dAtA[i:], m.Choice)
+	i = encodeVarintPrompt(dAtA, i, uint64(len(m.Choice)))
+	i--
+	dAtA[i] = 0x1a
+	return len(dAtA) - i, nil
+}
+func (m *AskResponse_Secret) MarshalTo(dAtA []byte) (int, error) {
+	size := m.Size()
+	return m.MarshalToSizedBuffer(dAtA[:size])
+}
+
+func (m *AskResponse_Secret) MarshalToSizedBuffer(dAtA []byte) (int, error) {
+	i := len(dAtA)
+	if m.Secret != nil {
+		i -= len(m.Secret)
+		copy(dAtA[i:], m.Secret)
+		i = encodeVarintPrompt(dAtA, i, uint64(len(m.Secret)))
+		i--
+		dAtA[i] = 0x22
+	}
+	return len(dAtA) - i, nil
+}
+func (m *AskResponse_ChoiceAnswer) MarshalTo(dAtA []byte) (int, error) {
+	size := m.Size()
+	return m.MarshalToSizedBuffer(dAtA[:size])
+}
+
+func (m *AskResponse_ChoiceAnswer) MarshalToSizedBuffer(dAtA []byte) (int, error) {
+	i := len(dAtA)
+	if m.ChoiceAnswer != nil {
+		{
+			size, err := m.ChoiceAnswer.MarshalToSizedBuffer(dAtA[:i])
+			if err != nil {
+				return 0, err
+			}
+			i -= size
+			i = encodeVarintPrompt(dAtA, i, uint64(size))
+		}
+		i--
+		dAtA[i] = 0x2a
+	}
+	return len(dAtA) - i, nil
+}
+func (m *AskChoiceAnswer) Marshal() (dAtA []byte, err error) {
+	size := m.Size()
+	dAtA = make([]byte, size)
+	n, err := m.MarshalToSizedBuffer(dAtA[:size])
+	if err != nil {
+		return nil, err
+	}
+	return dAtA[:n], nil
+}
+
+func (m *AskChoiceAnswer) MarshalTo(dAtA []byte) (int, error) {
+	size := m.Size()
+	return m.MarshalToSizedBuffer(dAtA[:size])
+}
+
+func (m *AskChoiceAnswer) MarshalToSizedBuffer(dAtA []byte) (int, error) {
+	i := len(dAtA)
+	_ = i
+	var l int
+	_ = l
+	if len(m.Notes) > 0 {
+		i -= len(m.Notes)
+		copy(dAtA[i:], m.Notes)
+		i = encodeVarintPrompt(dAtA, i, uint64(len(m.Notes)))
+		i--
+		dAtA[i] = 0x1a
+	}
+	if len(m.Other) > 0 {
+		i -= len(m.Other)
+		copy(dAtA[i:], m.Other)
+		i = encodeVarintPrompt(dAtA, i, uint64(len(m.Other)))
+		i--
+		dAtA[i] = 0x12
+	}
+	if len(m.Choice) > 0 {
+		i -= len(m.Choice)
+		copy(dAtA[i:], m.Choice)
+		i = encodeVarintPrompt(dAtA, i, uint64(len(m.Choice)))
+		i--
+		dAtA[i] = 0xa
+	}
+	return len(dAtA) - i, nil
+}
+
 func encodeVarintPrompt(dAtA []byte, offset int, v uint64) int {
 	offset -= sovPrompt(v)
 	base := offset
@@ -1277,6 +3786,10 @@ func (m *SelectChoice) Size() (n int) {
 	if l > 0 {
 		n += 1 + l + sovPrompt(uint64(l))
 	}
+	l = len(m.Description)
+	if l > 0 {
+		n += 1 + l + sovPrompt(uint64(l))
+	}
 	return n
 }
 
@@ -1314,6 +3827,340 @@ func (m *SelectResponse) Size() (n int) {
 	var l int
 	_ = l
 	l = len(m.Choice)
+	if l > 0 {
+		n += 1 + l + sovPrompt(uint64(l))
+	}
+	return n
+}
+
+func (m *ApprovalRequester) Size() (n int) {
+	if m == nil {
+		return 0
+	}
+	var l int
+	_ = l
+	l = len(m.AgentName)
+	if l > 0 {
+		n += 1 + l + sovPrompt(uint64(l))
+	}
+	l = len(m.AgentHandle)
+	if l > 0 {
+		n += 1 + l + sovPrompt(uint64(l))
+	}
+	l = len(m.Module)
+	if l > 0 {
+		n += 1 + l + sovPrompt(uint64(l))
+	}
+	l = len(m.ModuleRef)
+	if l > 0 {
+		n += 1 + l + sovPrompt(uint64(l))
+	}
+	l = len(m.Function)
+	if l > 0 {
+		n += 1 + l + sovPrompt(uint64(l))
+	}
+	return n
+}
+
+func (m *ApprovalRequest) Size() (n int) {
+	if m == nil {
+		return 0
+	}
+	var l int
+	_ = l
+	l = len(m.Kind)
+	if l > 0 {
+		n += 1 + l + sovPrompt(uint64(l))
+	}
+	l = len(m.Prompt)
+	if l > 0 {
+		n += 1 + l + sovPrompt(uint64(l))
+	}
+	l = len(m.Subject)
+	if l > 0 {
+		n += 1 + l + sovPrompt(uint64(l))
+	}
+	if m.Requester != nil {
+		l = m.Requester.Size()
+		n += 1 + l + sovPrompt(uint64(l))
+	}
+	l = len(m.TraceId)
+	if l > 0 {
+		n += 1 + l + sovPrompt(uint64(l))
+	}
+	l = len(m.SpanId)
+	if l > 0 {
+		n += 1 + l + sovPrompt(uint64(l))
+	}
+	l = len(m.PersistentKey)
+	if l > 0 {
+		n += 1 + l + sovPrompt(uint64(l))
+	}
+	if m.Danger {
+		n += 2
+	}
+	l = len(m.Question)
+	if l > 0 {
+		n += 1 + l + sovPrompt(uint64(l))
+	}
+	if len(m.LegacyPersistentKeys) > 0 {
+		for _, s := range m.LegacyPersistentKeys {
+			l = len(s)
+			n += 1 + l + sovPrompt(uint64(l))
+		}
+	}
+	return n
+}
+
+func (m *ApprovalResponse) Size() (n int) {
+	if m == nil {
+		return 0
+	}
+	var l int
+	_ = l
+	if m.Decision != 0 {
+		n += 1 + sovPrompt(uint64(m.Decision))
+	}
+	return n
+}
+
+func (m *AskRequest) Size() (n int) {
+	if m == nil {
+		return 0
+	}
+	var l int
+	_ = l
+	l = len(m.Kind)
+	if l > 0 {
+		n += 1 + l + sovPrompt(uint64(l))
+	}
+	l = len(m.Title)
+	if l > 0 {
+		n += 1 + l + sovPrompt(uint64(l))
+	}
+	l = len(m.Message)
+	if l > 0 {
+		n += 1 + l + sovPrompt(uint64(l))
+	}
+	if m.Requester != nil {
+		l = m.Requester.Size()
+		n += 1 + l + sovPrompt(uint64(l))
+	}
+	l = len(m.TraceId)
+	if l > 0 {
+		n += 1 + l + sovPrompt(uint64(l))
+	}
+	l = len(m.SpanId)
+	if l > 0 {
+		n += 1 + l + sovPrompt(uint64(l))
+	}
+	l = len(m.PersistentKey)
+	if l > 0 {
+		n += 1 + l + sovPrompt(uint64(l))
+	}
+	if m.Input != nil {
+		n += m.Input.Size()
+	}
+	return n
+}
+
+func (m *AskRequest_Boolean) Size() (n int) {
+	if m == nil {
+		return 0
+	}
+	var l int
+	_ = l
+	if m.Boolean != nil {
+		l = m.Boolean.Size()
+		n += 1 + l + sovPrompt(uint64(l))
+	}
+	return n
+}
+func (m *AskRequest_Text) Size() (n int) {
+	if m == nil {
+		return 0
+	}
+	var l int
+	_ = l
+	if m.Text != nil {
+		l = m.Text.Size()
+		n += 1 + l + sovPrompt(uint64(l))
+	}
+	return n
+}
+func (m *AskRequest_Select) Size() (n int) {
+	if m == nil {
+		return 0
+	}
+	var l int
+	_ = l
+	if m.Select != nil {
+		l = m.Select.Size()
+		n += 1 + l + sovPrompt(uint64(l))
+	}
+	return n
+}
+func (m *AskRequest_Secret) Size() (n int) {
+	if m == nil {
+		return 0
+	}
+	var l int
+	_ = l
+	if m.Secret != nil {
+		l = m.Secret.Size()
+		n += 1 + l + sovPrompt(uint64(l))
+	}
+	return n
+}
+func (m *AskBoolean) Size() (n int) {
+	if m == nil {
+		return 0
+	}
+	var l int
+	_ = l
+	if m.Default {
+		n += 2
+	}
+	return n
+}
+
+func (m *AskText) Size() (n int) {
+	if m == nil {
+		return 0
+	}
+	var l int
+	_ = l
+	l = len(m.Default)
+	if l > 0 {
+		n += 1 + l + sovPrompt(uint64(l))
+	}
+	if m.Multiline {
+		n += 2
+	}
+	return n
+}
+
+func (m *AskSelect) Size() (n int) {
+	if m == nil {
+		return 0
+	}
+	var l int
+	_ = l
+	if len(m.Choices) > 0 {
+		for _, e := range m.Choices {
+			l = e.Size()
+			n += 1 + l + sovPrompt(uint64(l))
+		}
+	}
+	l = len(m.DefaultChoice)
+	if l > 0 {
+		n += 1 + l + sovPrompt(uint64(l))
+	}
+	l = len(m.Recommended)
+	if l > 0 {
+		n += 1 + l + sovPrompt(uint64(l))
+	}
+	if m.AllowOther {
+		n += 2
+	}
+	if m.AllowNotes {
+		n += 2
+	}
+	return n
+}
+
+func (m *AskSecret) Size() (n int) {
+	if m == nil {
+		return 0
+	}
+	var l int
+	_ = l
+	if m.Multiline {
+		n += 2
+	}
+	return n
+}
+
+func (m *AskResponse) Size() (n int) {
+	if m == nil {
+		return 0
+	}
+	var l int
+	_ = l
+	if m.Answer != nil {
+		n += m.Answer.Size()
+	}
+	return n
+}
+
+func (m *AskResponse_Boolean) Size() (n int) {
+	if m == nil {
+		return 0
+	}
+	var l int
+	_ = l
+	n += 2
+	return n
+}
+func (m *AskResponse_Text) Size() (n int) {
+	if m == nil {
+		return 0
+	}
+	var l int
+	_ = l
+	l = len(m.Text)
+	n += 1 + l + sovPrompt(uint64(l))
+	return n
+}
+func (m *AskResponse_Choice) Size() (n int) {
+	if m == nil {
+		return 0
+	}
+	var l int
+	_ = l
+	l = len(m.Choice)
+	n += 1 + l + sovPrompt(uint64(l))
+	return n
+}
+func (m *AskResponse_Secret) Size() (n int) {
+	if m == nil {
+		return 0
+	}
+	var l int
+	_ = l
+	if m.Secret != nil {
+		l = len(m.Secret)
+		n += 1 + l + sovPrompt(uint64(l))
+	}
+	return n
+}
+func (m *AskResponse_ChoiceAnswer) Size() (n int) {
+	if m == nil {
+		return 0
+	}
+	var l int
+	_ = l
+	if m.ChoiceAnswer != nil {
+		l = m.ChoiceAnswer.Size()
+		n += 1 + l + sovPrompt(uint64(l))
+	}
+	return n
+}
+func (m *AskChoiceAnswer) Size() (n int) {
+	if m == nil {
+		return 0
+	}
+	var l int
+	_ = l
+	l = len(m.Choice)
+	if l > 0 {
+		n += 1 + l + sovPrompt(uint64(l))
+	}
+	l = len(m.Other)
+	if l > 0 {
+		n += 1 + l + sovPrompt(uint64(l))
+	}
+	l = len(m.Notes)
 	if l > 0 {
 		n += 1 + l + sovPrompt(uint64(l))
 	}
@@ -1378,6 +4225,7 @@ func (this *SelectChoice) String() string {
 	s := strings.Join([]string{`&SelectChoice{`,
 		`Id:` + fmt.Sprintf("%v", this.Id) + `,`,
 		`Label:` + fmt.Sprintf("%v", this.Label) + `,`,
+		`Description:` + fmt.Sprintf("%v", this.Description) + `,`,
 		`}`,
 	}, "")
 	return s
@@ -1406,6 +4254,228 @@ func (this *SelectResponse) String() string {
 	}
 	s := strings.Join([]string{`&SelectResponse{`,
 		`Choice:` + fmt.Sprintf("%v", this.Choice) + `,`,
+		`}`,
+	}, "")
+	return s
+}
+func (this *ApprovalRequester) String() string {
+	if this == nil {
+		return "nil"
+	}
+	s := strings.Join([]string{`&ApprovalRequester{`,
+		`AgentName:` + fmt.Sprintf("%v", this.AgentName) + `,`,
+		`AgentHandle:` + fmt.Sprintf("%v", this.AgentHandle) + `,`,
+		`Module:` + fmt.Sprintf("%v", this.Module) + `,`,
+		`ModuleRef:` + fmt.Sprintf("%v", this.ModuleRef) + `,`,
+		`Function:` + fmt.Sprintf("%v", this.Function) + `,`,
+		`}`,
+	}, "")
+	return s
+}
+func (this *ApprovalRequest) String() string {
+	if this == nil {
+		return "nil"
+	}
+	s := strings.Join([]string{`&ApprovalRequest{`,
+		`Kind:` + fmt.Sprintf("%v", this.Kind) + `,`,
+		`Prompt:` + fmt.Sprintf("%v", this.Prompt) + `,`,
+		`Subject:` + fmt.Sprintf("%v", this.Subject) + `,`,
+		`Requester:` + strings.Replace(this.Requester.String(), "ApprovalRequester", "ApprovalRequester", 1) + `,`,
+		`TraceId:` + fmt.Sprintf("%v", this.TraceId) + `,`,
+		`SpanId:` + fmt.Sprintf("%v", this.SpanId) + `,`,
+		`PersistentKey:` + fmt.Sprintf("%v", this.PersistentKey) + `,`,
+		`Danger:` + fmt.Sprintf("%v", this.Danger) + `,`,
+		`Question:` + fmt.Sprintf("%v", this.Question) + `,`,
+		`LegacyPersistentKeys:` + fmt.Sprintf("%v", this.LegacyPersistentKeys) + `,`,
+		`}`,
+	}, "")
+	return s
+}
+func (this *ApprovalResponse) String() string {
+	if this == nil {
+		return "nil"
+	}
+	s := strings.Join([]string{`&ApprovalResponse{`,
+		`Decision:` + fmt.Sprintf("%v", this.Decision) + `,`,
+		`}`,
+	}, "")
+	return s
+}
+func (this *AskRequest) String() string {
+	if this == nil {
+		return "nil"
+	}
+	s := strings.Join([]string{`&AskRequest{`,
+		`Kind:` + fmt.Sprintf("%v", this.Kind) + `,`,
+		`Title:` + fmt.Sprintf("%v", this.Title) + `,`,
+		`Message:` + fmt.Sprintf("%v", this.Message) + `,`,
+		`Requester:` + strings.Replace(this.Requester.String(), "ApprovalRequester", "ApprovalRequester", 1) + `,`,
+		`TraceId:` + fmt.Sprintf("%v", this.TraceId) + `,`,
+		`SpanId:` + fmt.Sprintf("%v", this.SpanId) + `,`,
+		`PersistentKey:` + fmt.Sprintf("%v", this.PersistentKey) + `,`,
+		`Input:` + fmt.Sprintf("%v", this.Input) + `,`,
+		`}`,
+	}, "")
+	return s
+}
+func (this *AskRequest_Boolean) String() string {
+	if this == nil {
+		return "nil"
+	}
+	s := strings.Join([]string{`&AskRequest_Boolean{`,
+		`Boolean:` + strings.Replace(fmt.Sprintf("%v", this.Boolean), "AskBoolean", "AskBoolean", 1) + `,`,
+		`}`,
+	}, "")
+	return s
+}
+func (this *AskRequest_Text) String() string {
+	if this == nil {
+		return "nil"
+	}
+	s := strings.Join([]string{`&AskRequest_Text{`,
+		`Text:` + strings.Replace(fmt.Sprintf("%v", this.Text), "AskText", "AskText", 1) + `,`,
+		`}`,
+	}, "")
+	return s
+}
+func (this *AskRequest_Select) String() string {
+	if this == nil {
+		return "nil"
+	}
+	s := strings.Join([]string{`&AskRequest_Select{`,
+		`Select:` + strings.Replace(fmt.Sprintf("%v", this.Select), "AskSelect", "AskSelect", 1) + `,`,
+		`}`,
+	}, "")
+	return s
+}
+func (this *AskRequest_Secret) String() string {
+	if this == nil {
+		return "nil"
+	}
+	s := strings.Join([]string{`&AskRequest_Secret{`,
+		`Secret:` + strings.Replace(fmt.Sprintf("%v", this.Secret), "AskSecret", "AskSecret", 1) + `,`,
+		`}`,
+	}, "")
+	return s
+}
+func (this *AskBoolean) String() string {
+	if this == nil {
+		return "nil"
+	}
+	s := strings.Join([]string{`&AskBoolean{`,
+		`Default:` + fmt.Sprintf("%v", this.Default) + `,`,
+		`}`,
+	}, "")
+	return s
+}
+func (this *AskText) String() string {
+	if this == nil {
+		return "nil"
+	}
+	s := strings.Join([]string{`&AskText{`,
+		`Default:` + fmt.Sprintf("%v", this.Default) + `,`,
+		`Multiline:` + fmt.Sprintf("%v", this.Multiline) + `,`,
+		`}`,
+	}, "")
+	return s
+}
+func (this *AskSelect) String() string {
+	if this == nil {
+		return "nil"
+	}
+	repeatedStringForChoices := "[]*SelectChoice{"
+	for _, f := range this.Choices {
+		repeatedStringForChoices += strings.Replace(f.String(), "SelectChoice", "SelectChoice", 1) + ","
+	}
+	repeatedStringForChoices += "}"
+	s := strings.Join([]string{`&AskSelect{`,
+		`Choices:` + repeatedStringForChoices + `,`,
+		`DefaultChoice:` + fmt.Sprintf("%v", this.DefaultChoice) + `,`,
+		`Recommended:` + fmt.Sprintf("%v", this.Recommended) + `,`,
+		`AllowOther:` + fmt.Sprintf("%v", this.AllowOther) + `,`,
+		`AllowNotes:` + fmt.Sprintf("%v", this.AllowNotes) + `,`,
+		`}`,
+	}, "")
+	return s
+}
+func (this *AskSecret) String() string {
+	if this == nil {
+		return "nil"
+	}
+	s := strings.Join([]string{`&AskSecret{`,
+		`Multiline:` + fmt.Sprintf("%v", this.Multiline) + `,`,
+		`}`,
+	}, "")
+	return s
+}
+func (this *AskResponse) String() string {
+	if this == nil {
+		return "nil"
+	}
+	s := strings.Join([]string{`&AskResponse{`,
+		`Answer:` + fmt.Sprintf("%v", this.Answer) + `,`,
+		`}`,
+	}, "")
+	return s
+}
+func (this *AskResponse_Boolean) String() string {
+	if this == nil {
+		return "nil"
+	}
+	s := strings.Join([]string{`&AskResponse_Boolean{`,
+		`Boolean:` + fmt.Sprintf("%v", this.Boolean) + `,`,
+		`}`,
+	}, "")
+	return s
+}
+func (this *AskResponse_Text) String() string {
+	if this == nil {
+		return "nil"
+	}
+	s := strings.Join([]string{`&AskResponse_Text{`,
+		`Text:` + fmt.Sprintf("%v", this.Text) + `,`,
+		`}`,
+	}, "")
+	return s
+}
+func (this *AskResponse_Choice) String() string {
+	if this == nil {
+		return "nil"
+	}
+	s := strings.Join([]string{`&AskResponse_Choice{`,
+		`Choice:` + fmt.Sprintf("%v", this.Choice) + `,`,
+		`}`,
+	}, "")
+	return s
+}
+func (this *AskResponse_Secret) String() string {
+	if this == nil {
+		return "nil"
+	}
+	s := strings.Join([]string{`&AskResponse_Secret{`,
+		`Secret:` + fmt.Sprintf("%v", this.Secret) + `,`,
+		`}`,
+	}, "")
+	return s
+}
+func (this *AskResponse_ChoiceAnswer) String() string {
+	if this == nil {
+		return "nil"
+	}
+	s := strings.Join([]string{`&AskResponse_ChoiceAnswer{`,
+		`ChoiceAnswer:` + strings.Replace(fmt.Sprintf("%v", this.ChoiceAnswer), "AskChoiceAnswer", "AskChoiceAnswer", 1) + `,`,
+		`}`,
+	}, "")
+	return s
+}
+func (this *AskChoiceAnswer) String() string {
+	if this == nil {
+		return "nil"
+	}
+	s := strings.Join([]string{`&AskChoiceAnswer{`,
+		`Choice:` + fmt.Sprintf("%v", this.Choice) + `,`,
+		`Other:` + fmt.Sprintf("%v", this.Other) + `,`,
+		`Notes:` + fmt.Sprintf("%v", this.Notes) + `,`,
 		`}`,
 	}, "")
 	return s
@@ -1975,6 +5045,38 @@ func (m *SelectChoice) Unmarshal(dAtA []byte) error {
 			}
 			m.Label = string(dAtA[iNdEx:postIndex])
 			iNdEx = postIndex
+		case 3:
+			if wireType != 2 {
+				return fmt.Errorf("proto: wrong wireType = %d for field Description", wireType)
+			}
+			var stringLen uint64
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return ErrIntOverflowPrompt
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				stringLen |= uint64(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+			intStringLen := int(stringLen)
+			if intStringLen < 0 {
+				return ErrInvalidLengthPrompt
+			}
+			postIndex := iNdEx + intStringLen
+			if postIndex < 0 {
+				return ErrInvalidLengthPrompt
+			}
+			if postIndex > l {
+				return io.ErrUnexpectedEOF
+			}
+			m.Description = string(dAtA[iNdEx:postIndex])
+			iNdEx = postIndex
 		default:
 			iNdEx = preIndex
 			skippy, err := skipPrompt(dAtA[iNdEx:])
@@ -2236,6 +5338,1844 @@ func (m *SelectResponse) Unmarshal(dAtA []byte) error {
 				return io.ErrUnexpectedEOF
 			}
 			m.Choice = string(dAtA[iNdEx:postIndex])
+			iNdEx = postIndex
+		default:
+			iNdEx = preIndex
+			skippy, err := skipPrompt(dAtA[iNdEx:])
+			if err != nil {
+				return err
+			}
+			if (skippy < 0) || (iNdEx+skippy) < 0 {
+				return ErrInvalidLengthPrompt
+			}
+			if (iNdEx + skippy) > l {
+				return io.ErrUnexpectedEOF
+			}
+			iNdEx += skippy
+		}
+	}
+
+	if iNdEx > l {
+		return io.ErrUnexpectedEOF
+	}
+	return nil
+}
+func (m *ApprovalRequester) Unmarshal(dAtA []byte) error {
+	l := len(dAtA)
+	iNdEx := 0
+	for iNdEx < l {
+		preIndex := iNdEx
+		var wire uint64
+		for shift := uint(0); ; shift += 7 {
+			if shift >= 64 {
+				return ErrIntOverflowPrompt
+			}
+			if iNdEx >= l {
+				return io.ErrUnexpectedEOF
+			}
+			b := dAtA[iNdEx]
+			iNdEx++
+			wire |= uint64(b&0x7F) << shift
+			if b < 0x80 {
+				break
+			}
+		}
+		fieldNum := int32(wire >> 3)
+		wireType := int(wire & 0x7)
+		if wireType == 4 {
+			return fmt.Errorf("proto: ApprovalRequester: wiretype end group for non-group")
+		}
+		if fieldNum <= 0 {
+			return fmt.Errorf("proto: ApprovalRequester: illegal tag %d (wire type %d)", fieldNum, wire)
+		}
+		switch fieldNum {
+		case 1:
+			if wireType != 2 {
+				return fmt.Errorf("proto: wrong wireType = %d for field AgentName", wireType)
+			}
+			var stringLen uint64
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return ErrIntOverflowPrompt
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				stringLen |= uint64(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+			intStringLen := int(stringLen)
+			if intStringLen < 0 {
+				return ErrInvalidLengthPrompt
+			}
+			postIndex := iNdEx + intStringLen
+			if postIndex < 0 {
+				return ErrInvalidLengthPrompt
+			}
+			if postIndex > l {
+				return io.ErrUnexpectedEOF
+			}
+			m.AgentName = string(dAtA[iNdEx:postIndex])
+			iNdEx = postIndex
+		case 2:
+			if wireType != 2 {
+				return fmt.Errorf("proto: wrong wireType = %d for field AgentHandle", wireType)
+			}
+			var stringLen uint64
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return ErrIntOverflowPrompt
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				stringLen |= uint64(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+			intStringLen := int(stringLen)
+			if intStringLen < 0 {
+				return ErrInvalidLengthPrompt
+			}
+			postIndex := iNdEx + intStringLen
+			if postIndex < 0 {
+				return ErrInvalidLengthPrompt
+			}
+			if postIndex > l {
+				return io.ErrUnexpectedEOF
+			}
+			m.AgentHandle = string(dAtA[iNdEx:postIndex])
+			iNdEx = postIndex
+		case 3:
+			if wireType != 2 {
+				return fmt.Errorf("proto: wrong wireType = %d for field Module", wireType)
+			}
+			var stringLen uint64
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return ErrIntOverflowPrompt
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				stringLen |= uint64(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+			intStringLen := int(stringLen)
+			if intStringLen < 0 {
+				return ErrInvalidLengthPrompt
+			}
+			postIndex := iNdEx + intStringLen
+			if postIndex < 0 {
+				return ErrInvalidLengthPrompt
+			}
+			if postIndex > l {
+				return io.ErrUnexpectedEOF
+			}
+			m.Module = string(dAtA[iNdEx:postIndex])
+			iNdEx = postIndex
+		case 4:
+			if wireType != 2 {
+				return fmt.Errorf("proto: wrong wireType = %d for field ModuleRef", wireType)
+			}
+			var stringLen uint64
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return ErrIntOverflowPrompt
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				stringLen |= uint64(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+			intStringLen := int(stringLen)
+			if intStringLen < 0 {
+				return ErrInvalidLengthPrompt
+			}
+			postIndex := iNdEx + intStringLen
+			if postIndex < 0 {
+				return ErrInvalidLengthPrompt
+			}
+			if postIndex > l {
+				return io.ErrUnexpectedEOF
+			}
+			m.ModuleRef = string(dAtA[iNdEx:postIndex])
+			iNdEx = postIndex
+		case 5:
+			if wireType != 2 {
+				return fmt.Errorf("proto: wrong wireType = %d for field Function", wireType)
+			}
+			var stringLen uint64
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return ErrIntOverflowPrompt
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				stringLen |= uint64(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+			intStringLen := int(stringLen)
+			if intStringLen < 0 {
+				return ErrInvalidLengthPrompt
+			}
+			postIndex := iNdEx + intStringLen
+			if postIndex < 0 {
+				return ErrInvalidLengthPrompt
+			}
+			if postIndex > l {
+				return io.ErrUnexpectedEOF
+			}
+			m.Function = string(dAtA[iNdEx:postIndex])
+			iNdEx = postIndex
+		default:
+			iNdEx = preIndex
+			skippy, err := skipPrompt(dAtA[iNdEx:])
+			if err != nil {
+				return err
+			}
+			if (skippy < 0) || (iNdEx+skippy) < 0 {
+				return ErrInvalidLengthPrompt
+			}
+			if (iNdEx + skippy) > l {
+				return io.ErrUnexpectedEOF
+			}
+			iNdEx += skippy
+		}
+	}
+
+	if iNdEx > l {
+		return io.ErrUnexpectedEOF
+	}
+	return nil
+}
+func (m *ApprovalRequest) Unmarshal(dAtA []byte) error {
+	l := len(dAtA)
+	iNdEx := 0
+	for iNdEx < l {
+		preIndex := iNdEx
+		var wire uint64
+		for shift := uint(0); ; shift += 7 {
+			if shift >= 64 {
+				return ErrIntOverflowPrompt
+			}
+			if iNdEx >= l {
+				return io.ErrUnexpectedEOF
+			}
+			b := dAtA[iNdEx]
+			iNdEx++
+			wire |= uint64(b&0x7F) << shift
+			if b < 0x80 {
+				break
+			}
+		}
+		fieldNum := int32(wire >> 3)
+		wireType := int(wire & 0x7)
+		if wireType == 4 {
+			return fmt.Errorf("proto: ApprovalRequest: wiretype end group for non-group")
+		}
+		if fieldNum <= 0 {
+			return fmt.Errorf("proto: ApprovalRequest: illegal tag %d (wire type %d)", fieldNum, wire)
+		}
+		switch fieldNum {
+		case 1:
+			if wireType != 2 {
+				return fmt.Errorf("proto: wrong wireType = %d for field Kind", wireType)
+			}
+			var stringLen uint64
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return ErrIntOverflowPrompt
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				stringLen |= uint64(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+			intStringLen := int(stringLen)
+			if intStringLen < 0 {
+				return ErrInvalidLengthPrompt
+			}
+			postIndex := iNdEx + intStringLen
+			if postIndex < 0 {
+				return ErrInvalidLengthPrompt
+			}
+			if postIndex > l {
+				return io.ErrUnexpectedEOF
+			}
+			m.Kind = string(dAtA[iNdEx:postIndex])
+			iNdEx = postIndex
+		case 2:
+			if wireType != 2 {
+				return fmt.Errorf("proto: wrong wireType = %d for field Prompt", wireType)
+			}
+			var stringLen uint64
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return ErrIntOverflowPrompt
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				stringLen |= uint64(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+			intStringLen := int(stringLen)
+			if intStringLen < 0 {
+				return ErrInvalidLengthPrompt
+			}
+			postIndex := iNdEx + intStringLen
+			if postIndex < 0 {
+				return ErrInvalidLengthPrompt
+			}
+			if postIndex > l {
+				return io.ErrUnexpectedEOF
+			}
+			m.Prompt = string(dAtA[iNdEx:postIndex])
+			iNdEx = postIndex
+		case 3:
+			if wireType != 2 {
+				return fmt.Errorf("proto: wrong wireType = %d for field Subject", wireType)
+			}
+			var stringLen uint64
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return ErrIntOverflowPrompt
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				stringLen |= uint64(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+			intStringLen := int(stringLen)
+			if intStringLen < 0 {
+				return ErrInvalidLengthPrompt
+			}
+			postIndex := iNdEx + intStringLen
+			if postIndex < 0 {
+				return ErrInvalidLengthPrompt
+			}
+			if postIndex > l {
+				return io.ErrUnexpectedEOF
+			}
+			m.Subject = string(dAtA[iNdEx:postIndex])
+			iNdEx = postIndex
+		case 4:
+			if wireType != 2 {
+				return fmt.Errorf("proto: wrong wireType = %d for field Requester", wireType)
+			}
+			var msglen int
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return ErrIntOverflowPrompt
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				msglen |= int(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+			if msglen < 0 {
+				return ErrInvalidLengthPrompt
+			}
+			postIndex := iNdEx + msglen
+			if postIndex < 0 {
+				return ErrInvalidLengthPrompt
+			}
+			if postIndex > l {
+				return io.ErrUnexpectedEOF
+			}
+			if m.Requester == nil {
+				m.Requester = &ApprovalRequester{}
+			}
+			if err := m.Requester.Unmarshal(dAtA[iNdEx:postIndex]); err != nil {
+				return err
+			}
+			iNdEx = postIndex
+		case 5:
+			if wireType != 2 {
+				return fmt.Errorf("proto: wrong wireType = %d for field TraceId", wireType)
+			}
+			var stringLen uint64
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return ErrIntOverflowPrompt
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				stringLen |= uint64(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+			intStringLen := int(stringLen)
+			if intStringLen < 0 {
+				return ErrInvalidLengthPrompt
+			}
+			postIndex := iNdEx + intStringLen
+			if postIndex < 0 {
+				return ErrInvalidLengthPrompt
+			}
+			if postIndex > l {
+				return io.ErrUnexpectedEOF
+			}
+			m.TraceId = string(dAtA[iNdEx:postIndex])
+			iNdEx = postIndex
+		case 6:
+			if wireType != 2 {
+				return fmt.Errorf("proto: wrong wireType = %d for field SpanId", wireType)
+			}
+			var stringLen uint64
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return ErrIntOverflowPrompt
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				stringLen |= uint64(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+			intStringLen := int(stringLen)
+			if intStringLen < 0 {
+				return ErrInvalidLengthPrompt
+			}
+			postIndex := iNdEx + intStringLen
+			if postIndex < 0 {
+				return ErrInvalidLengthPrompt
+			}
+			if postIndex > l {
+				return io.ErrUnexpectedEOF
+			}
+			m.SpanId = string(dAtA[iNdEx:postIndex])
+			iNdEx = postIndex
+		case 7:
+			if wireType != 2 {
+				return fmt.Errorf("proto: wrong wireType = %d for field PersistentKey", wireType)
+			}
+			var stringLen uint64
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return ErrIntOverflowPrompt
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				stringLen |= uint64(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+			intStringLen := int(stringLen)
+			if intStringLen < 0 {
+				return ErrInvalidLengthPrompt
+			}
+			postIndex := iNdEx + intStringLen
+			if postIndex < 0 {
+				return ErrInvalidLengthPrompt
+			}
+			if postIndex > l {
+				return io.ErrUnexpectedEOF
+			}
+			m.PersistentKey = string(dAtA[iNdEx:postIndex])
+			iNdEx = postIndex
+		case 8:
+			if wireType != 0 {
+				return fmt.Errorf("proto: wrong wireType = %d for field Danger", wireType)
+			}
+			var v int
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return ErrIntOverflowPrompt
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				v |= int(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+			m.Danger = bool(v != 0)
+		case 9:
+			if wireType != 2 {
+				return fmt.Errorf("proto: wrong wireType = %d for field Question", wireType)
+			}
+			var stringLen uint64
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return ErrIntOverflowPrompt
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				stringLen |= uint64(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+			intStringLen := int(stringLen)
+			if intStringLen < 0 {
+				return ErrInvalidLengthPrompt
+			}
+			postIndex := iNdEx + intStringLen
+			if postIndex < 0 {
+				return ErrInvalidLengthPrompt
+			}
+			if postIndex > l {
+				return io.ErrUnexpectedEOF
+			}
+			m.Question = string(dAtA[iNdEx:postIndex])
+			iNdEx = postIndex
+		case 10:
+			if wireType != 2 {
+				return fmt.Errorf("proto: wrong wireType = %d for field LegacyPersistentKeys", wireType)
+			}
+			var stringLen uint64
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return ErrIntOverflowPrompt
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				stringLen |= uint64(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+			intStringLen := int(stringLen)
+			if intStringLen < 0 {
+				return ErrInvalidLengthPrompt
+			}
+			postIndex := iNdEx + intStringLen
+			if postIndex < 0 {
+				return ErrInvalidLengthPrompt
+			}
+			if postIndex > l {
+				return io.ErrUnexpectedEOF
+			}
+			m.LegacyPersistentKeys = append(m.LegacyPersistentKeys, string(dAtA[iNdEx:postIndex]))
+			iNdEx = postIndex
+		default:
+			iNdEx = preIndex
+			skippy, err := skipPrompt(dAtA[iNdEx:])
+			if err != nil {
+				return err
+			}
+			if (skippy < 0) || (iNdEx+skippy) < 0 {
+				return ErrInvalidLengthPrompt
+			}
+			if (iNdEx + skippy) > l {
+				return io.ErrUnexpectedEOF
+			}
+			iNdEx += skippy
+		}
+	}
+
+	if iNdEx > l {
+		return io.ErrUnexpectedEOF
+	}
+	return nil
+}
+func (m *ApprovalResponse) Unmarshal(dAtA []byte) error {
+	l := len(dAtA)
+	iNdEx := 0
+	for iNdEx < l {
+		preIndex := iNdEx
+		var wire uint64
+		for shift := uint(0); ; shift += 7 {
+			if shift >= 64 {
+				return ErrIntOverflowPrompt
+			}
+			if iNdEx >= l {
+				return io.ErrUnexpectedEOF
+			}
+			b := dAtA[iNdEx]
+			iNdEx++
+			wire |= uint64(b&0x7F) << shift
+			if b < 0x80 {
+				break
+			}
+		}
+		fieldNum := int32(wire >> 3)
+		wireType := int(wire & 0x7)
+		if wireType == 4 {
+			return fmt.Errorf("proto: ApprovalResponse: wiretype end group for non-group")
+		}
+		if fieldNum <= 0 {
+			return fmt.Errorf("proto: ApprovalResponse: illegal tag %d (wire type %d)", fieldNum, wire)
+		}
+		switch fieldNum {
+		case 1:
+			if wireType != 0 {
+				return fmt.Errorf("proto: wrong wireType = %d for field Decision", wireType)
+			}
+			m.Decision = 0
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return ErrIntOverflowPrompt
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				m.Decision |= ApprovalDecision(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+		default:
+			iNdEx = preIndex
+			skippy, err := skipPrompt(dAtA[iNdEx:])
+			if err != nil {
+				return err
+			}
+			if (skippy < 0) || (iNdEx+skippy) < 0 {
+				return ErrInvalidLengthPrompt
+			}
+			if (iNdEx + skippy) > l {
+				return io.ErrUnexpectedEOF
+			}
+			iNdEx += skippy
+		}
+	}
+
+	if iNdEx > l {
+		return io.ErrUnexpectedEOF
+	}
+	return nil
+}
+func (m *AskRequest) Unmarshal(dAtA []byte) error {
+	l := len(dAtA)
+	iNdEx := 0
+	for iNdEx < l {
+		preIndex := iNdEx
+		var wire uint64
+		for shift := uint(0); ; shift += 7 {
+			if shift >= 64 {
+				return ErrIntOverflowPrompt
+			}
+			if iNdEx >= l {
+				return io.ErrUnexpectedEOF
+			}
+			b := dAtA[iNdEx]
+			iNdEx++
+			wire |= uint64(b&0x7F) << shift
+			if b < 0x80 {
+				break
+			}
+		}
+		fieldNum := int32(wire >> 3)
+		wireType := int(wire & 0x7)
+		if wireType == 4 {
+			return fmt.Errorf("proto: AskRequest: wiretype end group for non-group")
+		}
+		if fieldNum <= 0 {
+			return fmt.Errorf("proto: AskRequest: illegal tag %d (wire type %d)", fieldNum, wire)
+		}
+		switch fieldNum {
+		case 1:
+			if wireType != 2 {
+				return fmt.Errorf("proto: wrong wireType = %d for field Kind", wireType)
+			}
+			var stringLen uint64
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return ErrIntOverflowPrompt
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				stringLen |= uint64(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+			intStringLen := int(stringLen)
+			if intStringLen < 0 {
+				return ErrInvalidLengthPrompt
+			}
+			postIndex := iNdEx + intStringLen
+			if postIndex < 0 {
+				return ErrInvalidLengthPrompt
+			}
+			if postIndex > l {
+				return io.ErrUnexpectedEOF
+			}
+			m.Kind = string(dAtA[iNdEx:postIndex])
+			iNdEx = postIndex
+		case 2:
+			if wireType != 2 {
+				return fmt.Errorf("proto: wrong wireType = %d for field Title", wireType)
+			}
+			var stringLen uint64
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return ErrIntOverflowPrompt
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				stringLen |= uint64(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+			intStringLen := int(stringLen)
+			if intStringLen < 0 {
+				return ErrInvalidLengthPrompt
+			}
+			postIndex := iNdEx + intStringLen
+			if postIndex < 0 {
+				return ErrInvalidLengthPrompt
+			}
+			if postIndex > l {
+				return io.ErrUnexpectedEOF
+			}
+			m.Title = string(dAtA[iNdEx:postIndex])
+			iNdEx = postIndex
+		case 3:
+			if wireType != 2 {
+				return fmt.Errorf("proto: wrong wireType = %d for field Message", wireType)
+			}
+			var stringLen uint64
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return ErrIntOverflowPrompt
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				stringLen |= uint64(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+			intStringLen := int(stringLen)
+			if intStringLen < 0 {
+				return ErrInvalidLengthPrompt
+			}
+			postIndex := iNdEx + intStringLen
+			if postIndex < 0 {
+				return ErrInvalidLengthPrompt
+			}
+			if postIndex > l {
+				return io.ErrUnexpectedEOF
+			}
+			m.Message = string(dAtA[iNdEx:postIndex])
+			iNdEx = postIndex
+		case 4:
+			if wireType != 2 {
+				return fmt.Errorf("proto: wrong wireType = %d for field Requester", wireType)
+			}
+			var msglen int
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return ErrIntOverflowPrompt
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				msglen |= int(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+			if msglen < 0 {
+				return ErrInvalidLengthPrompt
+			}
+			postIndex := iNdEx + msglen
+			if postIndex < 0 {
+				return ErrInvalidLengthPrompt
+			}
+			if postIndex > l {
+				return io.ErrUnexpectedEOF
+			}
+			if m.Requester == nil {
+				m.Requester = &ApprovalRequester{}
+			}
+			if err := m.Requester.Unmarshal(dAtA[iNdEx:postIndex]); err != nil {
+				return err
+			}
+			iNdEx = postIndex
+		case 5:
+			if wireType != 2 {
+				return fmt.Errorf("proto: wrong wireType = %d for field TraceId", wireType)
+			}
+			var stringLen uint64
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return ErrIntOverflowPrompt
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				stringLen |= uint64(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+			intStringLen := int(stringLen)
+			if intStringLen < 0 {
+				return ErrInvalidLengthPrompt
+			}
+			postIndex := iNdEx + intStringLen
+			if postIndex < 0 {
+				return ErrInvalidLengthPrompt
+			}
+			if postIndex > l {
+				return io.ErrUnexpectedEOF
+			}
+			m.TraceId = string(dAtA[iNdEx:postIndex])
+			iNdEx = postIndex
+		case 6:
+			if wireType != 2 {
+				return fmt.Errorf("proto: wrong wireType = %d for field SpanId", wireType)
+			}
+			var stringLen uint64
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return ErrIntOverflowPrompt
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				stringLen |= uint64(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+			intStringLen := int(stringLen)
+			if intStringLen < 0 {
+				return ErrInvalidLengthPrompt
+			}
+			postIndex := iNdEx + intStringLen
+			if postIndex < 0 {
+				return ErrInvalidLengthPrompt
+			}
+			if postIndex > l {
+				return io.ErrUnexpectedEOF
+			}
+			m.SpanId = string(dAtA[iNdEx:postIndex])
+			iNdEx = postIndex
+		case 7:
+			if wireType != 2 {
+				return fmt.Errorf("proto: wrong wireType = %d for field PersistentKey", wireType)
+			}
+			var stringLen uint64
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return ErrIntOverflowPrompt
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				stringLen |= uint64(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+			intStringLen := int(stringLen)
+			if intStringLen < 0 {
+				return ErrInvalidLengthPrompt
+			}
+			postIndex := iNdEx + intStringLen
+			if postIndex < 0 {
+				return ErrInvalidLengthPrompt
+			}
+			if postIndex > l {
+				return io.ErrUnexpectedEOF
+			}
+			m.PersistentKey = string(dAtA[iNdEx:postIndex])
+			iNdEx = postIndex
+		case 8:
+			if wireType != 2 {
+				return fmt.Errorf("proto: wrong wireType = %d for field Boolean", wireType)
+			}
+			var msglen int
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return ErrIntOverflowPrompt
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				msglen |= int(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+			if msglen < 0 {
+				return ErrInvalidLengthPrompt
+			}
+			postIndex := iNdEx + msglen
+			if postIndex < 0 {
+				return ErrInvalidLengthPrompt
+			}
+			if postIndex > l {
+				return io.ErrUnexpectedEOF
+			}
+			v := &AskBoolean{}
+			if err := v.Unmarshal(dAtA[iNdEx:postIndex]); err != nil {
+				return err
+			}
+			m.Input = &AskRequest_Boolean{v}
+			iNdEx = postIndex
+		case 9:
+			if wireType != 2 {
+				return fmt.Errorf("proto: wrong wireType = %d for field Text", wireType)
+			}
+			var msglen int
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return ErrIntOverflowPrompt
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				msglen |= int(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+			if msglen < 0 {
+				return ErrInvalidLengthPrompt
+			}
+			postIndex := iNdEx + msglen
+			if postIndex < 0 {
+				return ErrInvalidLengthPrompt
+			}
+			if postIndex > l {
+				return io.ErrUnexpectedEOF
+			}
+			v := &AskText{}
+			if err := v.Unmarshal(dAtA[iNdEx:postIndex]); err != nil {
+				return err
+			}
+			m.Input = &AskRequest_Text{v}
+			iNdEx = postIndex
+		case 10:
+			if wireType != 2 {
+				return fmt.Errorf("proto: wrong wireType = %d for field Select", wireType)
+			}
+			var msglen int
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return ErrIntOverflowPrompt
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				msglen |= int(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+			if msglen < 0 {
+				return ErrInvalidLengthPrompt
+			}
+			postIndex := iNdEx + msglen
+			if postIndex < 0 {
+				return ErrInvalidLengthPrompt
+			}
+			if postIndex > l {
+				return io.ErrUnexpectedEOF
+			}
+			v := &AskSelect{}
+			if err := v.Unmarshal(dAtA[iNdEx:postIndex]); err != nil {
+				return err
+			}
+			m.Input = &AskRequest_Select{v}
+			iNdEx = postIndex
+		case 11:
+			if wireType != 2 {
+				return fmt.Errorf("proto: wrong wireType = %d for field Secret", wireType)
+			}
+			var msglen int
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return ErrIntOverflowPrompt
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				msglen |= int(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+			if msglen < 0 {
+				return ErrInvalidLengthPrompt
+			}
+			postIndex := iNdEx + msglen
+			if postIndex < 0 {
+				return ErrInvalidLengthPrompt
+			}
+			if postIndex > l {
+				return io.ErrUnexpectedEOF
+			}
+			v := &AskSecret{}
+			if err := v.Unmarshal(dAtA[iNdEx:postIndex]); err != nil {
+				return err
+			}
+			m.Input = &AskRequest_Secret{v}
+			iNdEx = postIndex
+		default:
+			iNdEx = preIndex
+			skippy, err := skipPrompt(dAtA[iNdEx:])
+			if err != nil {
+				return err
+			}
+			if (skippy < 0) || (iNdEx+skippy) < 0 {
+				return ErrInvalidLengthPrompt
+			}
+			if (iNdEx + skippy) > l {
+				return io.ErrUnexpectedEOF
+			}
+			iNdEx += skippy
+		}
+	}
+
+	if iNdEx > l {
+		return io.ErrUnexpectedEOF
+	}
+	return nil
+}
+func (m *AskBoolean) Unmarshal(dAtA []byte) error {
+	l := len(dAtA)
+	iNdEx := 0
+	for iNdEx < l {
+		preIndex := iNdEx
+		var wire uint64
+		for shift := uint(0); ; shift += 7 {
+			if shift >= 64 {
+				return ErrIntOverflowPrompt
+			}
+			if iNdEx >= l {
+				return io.ErrUnexpectedEOF
+			}
+			b := dAtA[iNdEx]
+			iNdEx++
+			wire |= uint64(b&0x7F) << shift
+			if b < 0x80 {
+				break
+			}
+		}
+		fieldNum := int32(wire >> 3)
+		wireType := int(wire & 0x7)
+		if wireType == 4 {
+			return fmt.Errorf("proto: AskBoolean: wiretype end group for non-group")
+		}
+		if fieldNum <= 0 {
+			return fmt.Errorf("proto: AskBoolean: illegal tag %d (wire type %d)", fieldNum, wire)
+		}
+		switch fieldNum {
+		case 1:
+			if wireType != 0 {
+				return fmt.Errorf("proto: wrong wireType = %d for field Default", wireType)
+			}
+			var v int
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return ErrIntOverflowPrompt
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				v |= int(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+			m.Default = bool(v != 0)
+		default:
+			iNdEx = preIndex
+			skippy, err := skipPrompt(dAtA[iNdEx:])
+			if err != nil {
+				return err
+			}
+			if (skippy < 0) || (iNdEx+skippy) < 0 {
+				return ErrInvalidLengthPrompt
+			}
+			if (iNdEx + skippy) > l {
+				return io.ErrUnexpectedEOF
+			}
+			iNdEx += skippy
+		}
+	}
+
+	if iNdEx > l {
+		return io.ErrUnexpectedEOF
+	}
+	return nil
+}
+func (m *AskText) Unmarshal(dAtA []byte) error {
+	l := len(dAtA)
+	iNdEx := 0
+	for iNdEx < l {
+		preIndex := iNdEx
+		var wire uint64
+		for shift := uint(0); ; shift += 7 {
+			if shift >= 64 {
+				return ErrIntOverflowPrompt
+			}
+			if iNdEx >= l {
+				return io.ErrUnexpectedEOF
+			}
+			b := dAtA[iNdEx]
+			iNdEx++
+			wire |= uint64(b&0x7F) << shift
+			if b < 0x80 {
+				break
+			}
+		}
+		fieldNum := int32(wire >> 3)
+		wireType := int(wire & 0x7)
+		if wireType == 4 {
+			return fmt.Errorf("proto: AskText: wiretype end group for non-group")
+		}
+		if fieldNum <= 0 {
+			return fmt.Errorf("proto: AskText: illegal tag %d (wire type %d)", fieldNum, wire)
+		}
+		switch fieldNum {
+		case 1:
+			if wireType != 2 {
+				return fmt.Errorf("proto: wrong wireType = %d for field Default", wireType)
+			}
+			var stringLen uint64
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return ErrIntOverflowPrompt
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				stringLen |= uint64(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+			intStringLen := int(stringLen)
+			if intStringLen < 0 {
+				return ErrInvalidLengthPrompt
+			}
+			postIndex := iNdEx + intStringLen
+			if postIndex < 0 {
+				return ErrInvalidLengthPrompt
+			}
+			if postIndex > l {
+				return io.ErrUnexpectedEOF
+			}
+			m.Default = string(dAtA[iNdEx:postIndex])
+			iNdEx = postIndex
+		case 2:
+			if wireType != 0 {
+				return fmt.Errorf("proto: wrong wireType = %d for field Multiline", wireType)
+			}
+			var v int
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return ErrIntOverflowPrompt
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				v |= int(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+			m.Multiline = bool(v != 0)
+		default:
+			iNdEx = preIndex
+			skippy, err := skipPrompt(dAtA[iNdEx:])
+			if err != nil {
+				return err
+			}
+			if (skippy < 0) || (iNdEx+skippy) < 0 {
+				return ErrInvalidLengthPrompt
+			}
+			if (iNdEx + skippy) > l {
+				return io.ErrUnexpectedEOF
+			}
+			iNdEx += skippy
+		}
+	}
+
+	if iNdEx > l {
+		return io.ErrUnexpectedEOF
+	}
+	return nil
+}
+func (m *AskSelect) Unmarshal(dAtA []byte) error {
+	l := len(dAtA)
+	iNdEx := 0
+	for iNdEx < l {
+		preIndex := iNdEx
+		var wire uint64
+		for shift := uint(0); ; shift += 7 {
+			if shift >= 64 {
+				return ErrIntOverflowPrompt
+			}
+			if iNdEx >= l {
+				return io.ErrUnexpectedEOF
+			}
+			b := dAtA[iNdEx]
+			iNdEx++
+			wire |= uint64(b&0x7F) << shift
+			if b < 0x80 {
+				break
+			}
+		}
+		fieldNum := int32(wire >> 3)
+		wireType := int(wire & 0x7)
+		if wireType == 4 {
+			return fmt.Errorf("proto: AskSelect: wiretype end group for non-group")
+		}
+		if fieldNum <= 0 {
+			return fmt.Errorf("proto: AskSelect: illegal tag %d (wire type %d)", fieldNum, wire)
+		}
+		switch fieldNum {
+		case 1:
+			if wireType != 2 {
+				return fmt.Errorf("proto: wrong wireType = %d for field Choices", wireType)
+			}
+			var msglen int
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return ErrIntOverflowPrompt
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				msglen |= int(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+			if msglen < 0 {
+				return ErrInvalidLengthPrompt
+			}
+			postIndex := iNdEx + msglen
+			if postIndex < 0 {
+				return ErrInvalidLengthPrompt
+			}
+			if postIndex > l {
+				return io.ErrUnexpectedEOF
+			}
+			m.Choices = append(m.Choices, &SelectChoice{})
+			if err := m.Choices[len(m.Choices)-1].Unmarshal(dAtA[iNdEx:postIndex]); err != nil {
+				return err
+			}
+			iNdEx = postIndex
+		case 2:
+			if wireType != 2 {
+				return fmt.Errorf("proto: wrong wireType = %d for field DefaultChoice", wireType)
+			}
+			var stringLen uint64
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return ErrIntOverflowPrompt
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				stringLen |= uint64(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+			intStringLen := int(stringLen)
+			if intStringLen < 0 {
+				return ErrInvalidLengthPrompt
+			}
+			postIndex := iNdEx + intStringLen
+			if postIndex < 0 {
+				return ErrInvalidLengthPrompt
+			}
+			if postIndex > l {
+				return io.ErrUnexpectedEOF
+			}
+			m.DefaultChoice = string(dAtA[iNdEx:postIndex])
+			iNdEx = postIndex
+		case 3:
+			if wireType != 2 {
+				return fmt.Errorf("proto: wrong wireType = %d for field Recommended", wireType)
+			}
+			var stringLen uint64
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return ErrIntOverflowPrompt
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				stringLen |= uint64(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+			intStringLen := int(stringLen)
+			if intStringLen < 0 {
+				return ErrInvalidLengthPrompt
+			}
+			postIndex := iNdEx + intStringLen
+			if postIndex < 0 {
+				return ErrInvalidLengthPrompt
+			}
+			if postIndex > l {
+				return io.ErrUnexpectedEOF
+			}
+			m.Recommended = string(dAtA[iNdEx:postIndex])
+			iNdEx = postIndex
+		case 4:
+			if wireType != 0 {
+				return fmt.Errorf("proto: wrong wireType = %d for field AllowOther", wireType)
+			}
+			var v int
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return ErrIntOverflowPrompt
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				v |= int(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+			m.AllowOther = bool(v != 0)
+		case 5:
+			if wireType != 0 {
+				return fmt.Errorf("proto: wrong wireType = %d for field AllowNotes", wireType)
+			}
+			var v int
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return ErrIntOverflowPrompt
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				v |= int(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+			m.AllowNotes = bool(v != 0)
+		default:
+			iNdEx = preIndex
+			skippy, err := skipPrompt(dAtA[iNdEx:])
+			if err != nil {
+				return err
+			}
+			if (skippy < 0) || (iNdEx+skippy) < 0 {
+				return ErrInvalidLengthPrompt
+			}
+			if (iNdEx + skippy) > l {
+				return io.ErrUnexpectedEOF
+			}
+			iNdEx += skippy
+		}
+	}
+
+	if iNdEx > l {
+		return io.ErrUnexpectedEOF
+	}
+	return nil
+}
+func (m *AskSecret) Unmarshal(dAtA []byte) error {
+	l := len(dAtA)
+	iNdEx := 0
+	for iNdEx < l {
+		preIndex := iNdEx
+		var wire uint64
+		for shift := uint(0); ; shift += 7 {
+			if shift >= 64 {
+				return ErrIntOverflowPrompt
+			}
+			if iNdEx >= l {
+				return io.ErrUnexpectedEOF
+			}
+			b := dAtA[iNdEx]
+			iNdEx++
+			wire |= uint64(b&0x7F) << shift
+			if b < 0x80 {
+				break
+			}
+		}
+		fieldNum := int32(wire >> 3)
+		wireType := int(wire & 0x7)
+		if wireType == 4 {
+			return fmt.Errorf("proto: AskSecret: wiretype end group for non-group")
+		}
+		if fieldNum <= 0 {
+			return fmt.Errorf("proto: AskSecret: illegal tag %d (wire type %d)", fieldNum, wire)
+		}
+		switch fieldNum {
+		case 1:
+			if wireType != 0 {
+				return fmt.Errorf("proto: wrong wireType = %d for field Multiline", wireType)
+			}
+			var v int
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return ErrIntOverflowPrompt
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				v |= int(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+			m.Multiline = bool(v != 0)
+		default:
+			iNdEx = preIndex
+			skippy, err := skipPrompt(dAtA[iNdEx:])
+			if err != nil {
+				return err
+			}
+			if (skippy < 0) || (iNdEx+skippy) < 0 {
+				return ErrInvalidLengthPrompt
+			}
+			if (iNdEx + skippy) > l {
+				return io.ErrUnexpectedEOF
+			}
+			iNdEx += skippy
+		}
+	}
+
+	if iNdEx > l {
+		return io.ErrUnexpectedEOF
+	}
+	return nil
+}
+func (m *AskResponse) Unmarshal(dAtA []byte) error {
+	l := len(dAtA)
+	iNdEx := 0
+	for iNdEx < l {
+		preIndex := iNdEx
+		var wire uint64
+		for shift := uint(0); ; shift += 7 {
+			if shift >= 64 {
+				return ErrIntOverflowPrompt
+			}
+			if iNdEx >= l {
+				return io.ErrUnexpectedEOF
+			}
+			b := dAtA[iNdEx]
+			iNdEx++
+			wire |= uint64(b&0x7F) << shift
+			if b < 0x80 {
+				break
+			}
+		}
+		fieldNum := int32(wire >> 3)
+		wireType := int(wire & 0x7)
+		if wireType == 4 {
+			return fmt.Errorf("proto: AskResponse: wiretype end group for non-group")
+		}
+		if fieldNum <= 0 {
+			return fmt.Errorf("proto: AskResponse: illegal tag %d (wire type %d)", fieldNum, wire)
+		}
+		switch fieldNum {
+		case 1:
+			if wireType != 0 {
+				return fmt.Errorf("proto: wrong wireType = %d for field Boolean", wireType)
+			}
+			var v int
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return ErrIntOverflowPrompt
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				v |= int(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+			b := bool(v != 0)
+			m.Answer = &AskResponse_Boolean{b}
+		case 2:
+			if wireType != 2 {
+				return fmt.Errorf("proto: wrong wireType = %d for field Text", wireType)
+			}
+			var stringLen uint64
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return ErrIntOverflowPrompt
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				stringLen |= uint64(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+			intStringLen := int(stringLen)
+			if intStringLen < 0 {
+				return ErrInvalidLengthPrompt
+			}
+			postIndex := iNdEx + intStringLen
+			if postIndex < 0 {
+				return ErrInvalidLengthPrompt
+			}
+			if postIndex > l {
+				return io.ErrUnexpectedEOF
+			}
+			m.Answer = &AskResponse_Text{string(dAtA[iNdEx:postIndex])}
+			iNdEx = postIndex
+		case 3:
+			if wireType != 2 {
+				return fmt.Errorf("proto: wrong wireType = %d for field Choice", wireType)
+			}
+			var stringLen uint64
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return ErrIntOverflowPrompt
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				stringLen |= uint64(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+			intStringLen := int(stringLen)
+			if intStringLen < 0 {
+				return ErrInvalidLengthPrompt
+			}
+			postIndex := iNdEx + intStringLen
+			if postIndex < 0 {
+				return ErrInvalidLengthPrompt
+			}
+			if postIndex > l {
+				return io.ErrUnexpectedEOF
+			}
+			m.Answer = &AskResponse_Choice{string(dAtA[iNdEx:postIndex])}
+			iNdEx = postIndex
+		case 4:
+			if wireType != 2 {
+				return fmt.Errorf("proto: wrong wireType = %d for field Secret", wireType)
+			}
+			var byteLen int
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return ErrIntOverflowPrompt
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				byteLen |= int(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+			if byteLen < 0 {
+				return ErrInvalidLengthPrompt
+			}
+			postIndex := iNdEx + byteLen
+			if postIndex < 0 {
+				return ErrInvalidLengthPrompt
+			}
+			if postIndex > l {
+				return io.ErrUnexpectedEOF
+			}
+			v := make([]byte, postIndex-iNdEx)
+			copy(v, dAtA[iNdEx:postIndex])
+			m.Answer = &AskResponse_Secret{v}
+			iNdEx = postIndex
+		case 5:
+			if wireType != 2 {
+				return fmt.Errorf("proto: wrong wireType = %d for field ChoiceAnswer", wireType)
+			}
+			var msglen int
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return ErrIntOverflowPrompt
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				msglen |= int(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+			if msglen < 0 {
+				return ErrInvalidLengthPrompt
+			}
+			postIndex := iNdEx + msglen
+			if postIndex < 0 {
+				return ErrInvalidLengthPrompt
+			}
+			if postIndex > l {
+				return io.ErrUnexpectedEOF
+			}
+			v := &AskChoiceAnswer{}
+			if err := v.Unmarshal(dAtA[iNdEx:postIndex]); err != nil {
+				return err
+			}
+			m.Answer = &AskResponse_ChoiceAnswer{v}
+			iNdEx = postIndex
+		default:
+			iNdEx = preIndex
+			skippy, err := skipPrompt(dAtA[iNdEx:])
+			if err != nil {
+				return err
+			}
+			if (skippy < 0) || (iNdEx+skippy) < 0 {
+				return ErrInvalidLengthPrompt
+			}
+			if (iNdEx + skippy) > l {
+				return io.ErrUnexpectedEOF
+			}
+			iNdEx += skippy
+		}
+	}
+
+	if iNdEx > l {
+		return io.ErrUnexpectedEOF
+	}
+	return nil
+}
+func (m *AskChoiceAnswer) Unmarshal(dAtA []byte) error {
+	l := len(dAtA)
+	iNdEx := 0
+	for iNdEx < l {
+		preIndex := iNdEx
+		var wire uint64
+		for shift := uint(0); ; shift += 7 {
+			if shift >= 64 {
+				return ErrIntOverflowPrompt
+			}
+			if iNdEx >= l {
+				return io.ErrUnexpectedEOF
+			}
+			b := dAtA[iNdEx]
+			iNdEx++
+			wire |= uint64(b&0x7F) << shift
+			if b < 0x80 {
+				break
+			}
+		}
+		fieldNum := int32(wire >> 3)
+		wireType := int(wire & 0x7)
+		if wireType == 4 {
+			return fmt.Errorf("proto: AskChoiceAnswer: wiretype end group for non-group")
+		}
+		if fieldNum <= 0 {
+			return fmt.Errorf("proto: AskChoiceAnswer: illegal tag %d (wire type %d)", fieldNum, wire)
+		}
+		switch fieldNum {
+		case 1:
+			if wireType != 2 {
+				return fmt.Errorf("proto: wrong wireType = %d for field Choice", wireType)
+			}
+			var stringLen uint64
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return ErrIntOverflowPrompt
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				stringLen |= uint64(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+			intStringLen := int(stringLen)
+			if intStringLen < 0 {
+				return ErrInvalidLengthPrompt
+			}
+			postIndex := iNdEx + intStringLen
+			if postIndex < 0 {
+				return ErrInvalidLengthPrompt
+			}
+			if postIndex > l {
+				return io.ErrUnexpectedEOF
+			}
+			m.Choice = string(dAtA[iNdEx:postIndex])
+			iNdEx = postIndex
+		case 2:
+			if wireType != 2 {
+				return fmt.Errorf("proto: wrong wireType = %d for field Other", wireType)
+			}
+			var stringLen uint64
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return ErrIntOverflowPrompt
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				stringLen |= uint64(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+			intStringLen := int(stringLen)
+			if intStringLen < 0 {
+				return ErrInvalidLengthPrompt
+			}
+			postIndex := iNdEx + intStringLen
+			if postIndex < 0 {
+				return ErrInvalidLengthPrompt
+			}
+			if postIndex > l {
+				return io.ErrUnexpectedEOF
+			}
+			m.Other = string(dAtA[iNdEx:postIndex])
+			iNdEx = postIndex
+		case 3:
+			if wireType != 2 {
+				return fmt.Errorf("proto: wrong wireType = %d for field Notes", wireType)
+			}
+			var stringLen uint64
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return ErrIntOverflowPrompt
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				stringLen |= uint64(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+			intStringLen := int(stringLen)
+			if intStringLen < 0 {
+				return ErrInvalidLengthPrompt
+			}
+			postIndex := iNdEx + intStringLen
+			if postIndex < 0 {
+				return ErrInvalidLengthPrompt
+			}
+			if postIndex > l {
+				return io.ErrUnexpectedEOF
+			}
+			m.Notes = string(dAtA[iNdEx:postIndex])
 			iNdEx = postIndex
 		default:
 			iNdEx = preIndex

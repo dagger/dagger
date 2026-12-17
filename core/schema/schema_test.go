@@ -73,6 +73,52 @@ func TestReevaluateDirectiveGatedByView(t *testing.T) {
 	}
 }
 
+func TestLLMSystemPromptViews(t *testing.T) {
+	const released = "v1.0.0-beta.32"
+	ctx, srv := newNestingTestServer(t, released)
+	fields := srv.SchemaForView(released).Types["LLM"].Fields
+	require.NotNil(t, fields.ForName("withoutDefaultSystemPrompt"))
+	require.Equal(t, "Clear the user-added system prompts, keeping only the default system prompt.", fields.ForName("withoutSystemPrompts").Description)
+
+	// The legacy toggle must leave explicit prompts intact.
+	var llm dagql.ObjectResult[*core.LLM]
+	require.NoError(t, srv.Select(ctx, srv.Root(), &llm,
+		dagql.Selector{Field: "llm", View: released, Args: []dagql.NamedInput{{Name: "model", Value: dagql.Opt(dagql.NewString("test"))}}},
+		dagql.Selector{Field: "withSystemPrompt", View: released, Args: []dagql.NamedInput{{Name: "prompt", Value: dagql.NewString("explicit")}}},
+		dagql.Selector{Field: "withoutDefaultSystemPrompt", View: released},
+	))
+	require.Len(t, llm.Self().Messages, 1)
+	require.Equal(t, "explicit", llm.Self().Messages[0].TextContent())
+
+	fields = srv.SchemaForView("v1.0.0-beta.33").Types["LLM"].Fields
+	require.Nil(t, fields.ForName("withoutDefaultSystemPrompt"))
+	require.Equal(t, "Clear all system prompts.", fields.ForName("withoutSystemPrompts").Description)
+}
+
+func TestSearchArgumentDocsViews(t *testing.T) {
+	for _, view := range []call.View{"v1.0.0-beta.32", "v1.0.0-beta.33"} {
+		_, srv := newNestingTestServer(t, view)
+		schema := srv.SchemaForView(view)
+		for _, name := range []string{"Directory", "File", "Workspace"} {
+			search := schema.Types[name].Fields.ForName("search")
+			require.NotNil(t, search, "%s %s", view, name)
+			pattern := search.Arguments.ForName("pattern")
+			limit := search.Arguments.ForName("limit")
+			require.NotNil(t, pattern, "%s %s", view, name)
+			require.NotNil(t, limit, "%s %s", view, name)
+			if view == "v1.0.0-beta.32" {
+				require.Equal(t, "The text to match.", pattern.Description, name)
+				require.Equal(t, "Limit the number of results to return", limit.Description, name)
+			} else {
+				for _, arg := range []*ast.ArgumentDefinition{pattern, limit} {
+					require.Contains(t, arg.Description, "2000 results", "%s %s", name, arg.Name)
+					require.Contains(t, arg.Description, "8 MiB", "%s %s", name, arg.Name)
+				}
+			}
+		}
+	}
+}
+
 // File.sync's keyByContent is in views from v1.0.0-beta.26, the version
 // gobuild's generated entrypoint declares for its calls.
 func TestFileSyncKeyByContentView(t *testing.T) {
@@ -895,6 +941,35 @@ func TestCurrentTypeDefsAccessorsNotCached(t *testing.T) {
 		var loadedName string
 		require.NoError(t, dagB.Select(ctxB, loaded, &loadedName, dagql.Selector{Field: "name"}))
 		require.Equal(t, name, loadedName)
+	}
+}
+
+func TestPromptSchemaViews(t *testing.T) {
+	for _, view := range []call.View{"v1.0.0-beta.32", "v1.0.0-beta.33"} {
+		_, srv := newNestingTestServer(t, view)
+		schema := srv.SchemaForView(view)
+		visible := view == "v1.0.0-beta.33"
+		require.Equal(t, visible, schema.Query.Fields.ForName("prompt") != nil, "%s Query.prompt", view)
+		for _, name := range []string{"Prompt", "PromptAnswer"} {
+			require.Equal(t, visible, schema.Types[name] != nil, "%s %s", view, name)
+		}
+	}
+}
+
+func TestWorkspaceCommitIdentityDocsViews(t *testing.T) {
+	for _, view := range []call.View{"v1.0.0-beta.32", "v1.0.0-beta.33"} {
+		_, srv := newNestingTestServer(t, view)
+		fields := srv.SchemaForView(view).Types["Workspace"].Fields
+		for _, name := range []string{"withCommit", "withCommitsFrom"} {
+			field := fields.ForName(name)
+			require.NotNil(t, field)
+			require.Equal(t, view == "v1.0.0-beta.33", strings.Contains(field.Description, "owner's approval"), "%s %s", view, name)
+		}
+		for _, name := range []string{"authorName", "authorEmail"} {
+			arg := fields.ForName("withCommit").Arguments.ForName(name)
+			require.NotNil(t, arg)
+			require.Equal(t, view == "v1.0.0-beta.33", strings.Contains(arg.Description, "owner's approval"), "%s %s", view, name)
+		}
 	}
 }
 

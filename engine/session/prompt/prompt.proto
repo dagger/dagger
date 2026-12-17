@@ -8,6 +8,8 @@ service Prompt {
   rpc PromptBool(BoolRequest) returns (BoolResponse);
   rpc PromptString(StringRequest) returns (StringResponse);
   rpc PromptSelect(SelectRequest) returns (SelectResponse);
+  rpc PromptApproval(ApprovalRequest) returns (ApprovalResponse);
+  rpc PromptAsk(AskRequest) returns (AskResponse);
 }
 
 message BoolRequest {
@@ -43,6 +45,10 @@ message StringResponse {
 message SelectChoice {
     string id = 1;
     string label = 2;
+    // what choosing it means, as literal (already escaped) text that may span
+    // several lines; may be empty. Only AskSelect shows it: SelectRequest
+    // folds it into the label.
+    string description = 3;
 }
 
 message SelectRequest {
@@ -55,4 +61,158 @@ message SelectRequest {
 
 message SelectResponse {
     string choice = 1;
+}
+
+// ApprovalRequester is who asks: the agent and module whose code requests
+// access, and the function it was running. The engine resolves every value
+// itself, never taking the requester's word for it, but names may be chosen
+// by a module or by the code spawning the agent, so they arrive as literal
+// text escaped for terminals, like the prompt.
+message ApprovalRequester {
+    // the agent's display name, e.g. "engine-tools"
+    string agent_name = 1;
+    // the agent's unique runtime handle within the session
+    string agent_handle = 2;
+    // the requesting module's name
+    string module = 3;
+    // the requesting module's source reference, e.g. a git URL with a pin
+    string module_ref = 4;
+    // the module function that made the request, e.g. "Contributor.gh"
+    string function = 5;
+}
+
+// ApprovalRequest asks the user to grant an agent access to something on
+// their behalf: pushing with their credentials, reading a host secret, ...
+message ApprovalRequest {
+    // what is being approved, e.g. "git-push", "git-force-push", "git-read",
+    // "secret", "git-identity". Frontends may style by kind.
+    string kind = 1;
+    // the question to display, as literal (already escaped) text
+    string prompt = 2;
+    // the thing access is requested to (a remote, a secret URI, ...), as
+    // literal text; empty when the kind has no subject
+    string subject = 3;
+    ApprovalRequester requester = 4;
+    // the call that requested approval, so a frontend can show the prompt
+    // where that call is rendered (e.g. under an agent's tool call)
+    string trace_id = 5;
+    string span_id = 6;
+    // if set, the client may remember an APPROVAL_ALLOW_FOREVER decision
+    // under this key and answer later requests with it without prompting; if
+    // empty, APPROVAL_ALLOW_FOREVER is not offered
+    string persistent_key = 7;
+    // the operation is destructive (e.g. a force-push); frontends should
+    // highlight it
+    bool danger = 8;
+    // the bare question, without who asks, stating the action itself rather
+    // than asking for permission (e.g. "Push to <remote> @ <ref>?"), as
+    // literal text: frontends that render the requester and the grant choices
+    // themselves show this instead of prompt, which also names who asks
+    string question = 9;
+    // keys an older client may have remembered an equivalent forever grant
+    // under (e.g. "allow_llm:<module>"): if the client remembers any of them,
+    // it answers APPROVAL_ALLOW_FOREVER without prompting. Never remembered
+    // anew: a new forever grant goes under persistent_key.
+    repeated string legacy_persistent_keys = 10;
+}
+
+enum ApprovalDecision {
+    APPROVAL_DENY = 0;
+    APPROVAL_ALLOW_ONCE = 1;
+    APPROVAL_ALLOW_SESSION = 2;
+    APPROVAL_ALLOW_FOREVER = 3;
+}
+
+message ApprovalResponse {
+    ApprovalDecision decision = 1;
+}
+
+// AskRequest asks the user a question on behalf of the engine or a module:
+// a yes/no answer, some text, a choice, or a secret. Like an approval, it
+// names who asks (resolved by the engine) and the call that asks, so a
+// frontend can show it where that call is rendered.
+message AskRequest {
+    // what is asked, e.g. "llm-help", "workspace-checkpoint". Frontends may
+    // style by kind.
+    string kind = 1;
+    // a (very) brief title, as literal (already escaped) text; may be empty
+    string title = 2;
+    // the message, as Markdown whose terminal control characters the engine
+    // already escaped. It never names who asks: frontends render requester.
+    string message = 3;
+    ApprovalRequester requester = 4;
+    // the call that asks, so a frontend can show the question where that
+    // call is rendered
+    string trace_id = 5;
+    string span_id = 6;
+    // if set, the client may remember the answer under this key and answer
+    // later requests with it without prompting. Never set for secrets.
+    string persistent_key = 7;
+    // the kind of answer wanted
+    oneof input {
+        AskBoolean boolean = 8;
+        AskText text = 9;
+        AskSelect select = 10;
+        AskSecret secret = 11;
+    }
+}
+
+message AskBoolean {
+    // the answer preselected for the user
+    bool default = 1;
+}
+
+message AskText {
+    // the text the input starts with
+    string default = 1;
+    // accept several lines
+    bool multiline = 2;
+}
+
+// AskSelect asks for one of a few choices. A client predating its later
+// fields ignores them: it shows the choices by label, starting on
+// default_choice, and answers with the chosen ID, which still answers.
+message AskSelect {
+    repeated SelectChoice choices = 1;
+    // Required: must name a choice. The choice selected to begin with, which
+    // is not necessarily the one recommended.
+    string default_choice = 2;
+    // the ID of the choice the asker recommends, which frontends mark; empty
+    // when none is
+    string recommended = 3;
+    // the user may answer with some text of their own instead of a choice
+    // (AskChoiceAnswer.other)
+    bool allow_other = 4;
+    // the user may attach notes to their answer (AskChoiceAnswer.notes)
+    bool allow_notes = 5;
+}
+
+message AskSecret {
+    // accept several lines
+    bool multiline = 1;
+}
+
+message AskResponse {
+    // the answer, of the kind asked for
+    oneof answer {
+        bool boolean = 1;
+        string text = 2;
+        // the ID of the chosen SelectChoice
+        string choice = 3;
+        bytes secret = 4;
+        // an answer to an AskSelect with text of the user's own or notes;
+        // without either, a selection is answered with choice
+        AskChoiceAnswer choice_answer = 5;
+    }
+}
+
+// AskChoiceAnswer answers an AskSelect: one of its choices, or (if it allows
+// other answers) some text instead, and (if it allows notes) notes.
+message AskChoiceAnswer {
+    // the ID of the chosen SelectChoice; empty when answered with other
+    string choice = 1;
+    // the user's own answer instead of a choice; empty when a choice is
+    string other = 2;
+    // notes the user attached to the answer; may be empty
+    string notes = 3;
 }

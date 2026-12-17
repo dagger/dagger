@@ -424,6 +424,14 @@ func TestSchemaBuilderMemoSideTablesBounded(t *testing.T) {
 	}
 	require.Equal(t, maxMemoizedGitClients, memo.gitClients.Len())
 
+	for i := range maxMemoizedLocalClients + 10 {
+		_, err := memo.declaredLocalClients(declaredLocalClientsKey{treeID: uint64(i + 1)}, func() (map[string][]string, error) {
+			return map[string][]string{"caller": {"lib"}}, nil
+		})
+		require.NoError(t, err)
+	}
+	require.Equal(t, maxMemoizedLocalClients, memo.localClients.Len())
+
 	for i := range maxMemoizedTypes + 10 {
 		_, err := memo.canonicalArgType(strconv.Itoa(i), func() (*TypeDef, error) { return &TypeDef{Kind: TypeDefKindString}, nil })
 		require.NoError(t, err)

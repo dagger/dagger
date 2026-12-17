@@ -15,7 +15,7 @@ import (
 // encapsulated preparation span too.
 func TestFoldGenerateModuleSpansRetained(t *testing.T) {
 	// 1 root
-	// └── 2 prepare artifacts (encapsulate)
+	// └── 2 loading artifacts (encapsulate)
 	//     └── 3 load modules
 	//         ├── 4 skipped module (failed)
 	//         └── 5 regenerated module

@@ -7,6 +7,7 @@ import (
 
 	"github.com/dagger/dagger/engine/slog"
 	bkcache "github.com/dagger/dagger/engine/snapshots"
+	"github.com/dagger/dagger/util/heapmodel"
 )
 
 // cacheUsageSnapshot owns the rows while provider callbacks run outside E.
@@ -262,10 +263,35 @@ func (c *Cache) newSnapshotChains() snapshotChains {
 	}
 }
 
+// keepSnapshotChains keeps the memo of a pass, and the bytes of it that the
+// estimate counts, in one hold of usageSnapshotChainsMu: two passes that overlap
+// leave the bytes of the memo that was kept last. The bytes are computed from the
+// pass's own maps first, which the pass no longer writes.
 func (c *Cache) keepSnapshotChains(chains snapshotChains) {
+	var bytes int64
+	if c.countsState() {
+		bytes = snapshotChainBytes(chains.parents, chains.chains)
+	}
 	c.usageSnapshotChainsMu.Lock()
 	c.usageSnapshotChains = snapshotChainMemo{parents: chains.parents, chains: chains.chains}
+	c.usageChainBytes.Store(bytes)
 	c.usageSnapshotChainsMu.Unlock()
+}
+
+// snapshotChainBytes is what a memo of snapshot chains takes: the map of each
+// snapshot to its parent and the map of each snapshot to its chain, a parent's
+// ID for each link that has one (the memo holds the string that the snapshot
+// manager returned for it), and the backing array of each chain, whose capacity
+// is what the chain's appends grew it to.
+func snapshotChainBytes(parents map[string]string, chains map[string][]string) int64 {
+	bytes := stringMapLayout.Bytes(len(parents)) + chainMapLayout.Bytes(len(chains))
+	for _, parent := range parents {
+		bytes += heapmodel.AllocBytes(int64(len(parent)), false)
+	}
+	for _, chain := range chains {
+		bytes += heapmodel.AllocBytes(int64(cap(chain))*stringHeaderBytes, true)
+	}
+	return bytes
 }
 
 // load resolves the parent chain of each snapshot not already visited.

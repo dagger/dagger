@@ -22,6 +22,21 @@ func Address(value string) *core.Address {
 	return core.NewAddress(value)
 }
 
+// Look up a live agent by its runtime handle, in this session or any other session of the engine.
+//
+// The handle is the capability: any client of the engine that holds an agent's handle may address it, as published on its loop span as dagger.io/agent.id. Fails if the handle names no live agent: one that was never spawned or restored, or whose owning session has ended. An agent of this session is found first; otherwise a handle restored into more than one other session is ambiguous, and refused.
+//
+// The agent still lives in, and dies with, the session that spawned it: messages sent from here are consumed by its loop in that session, and traced there. The returned agent stays bound to that one instance; once its session ends, it names no live agent, even if another session restores the same handle. Verbs that exchange session-bound values with an agent of another session (seed, snapshot, reseed, notify across sessions) are not supported yet: read its conversation with messages, transcript, lastReply and tokenUsage instead. Blocking waits across sessions are not checked for deadlock cycles.
+//
+// Unlike LLM.agent, which reconstructs an agent value without checking it, this is the checked lookup.
+//
+// Experimental: Agent APIs are likely to change.
+//
+// Deprecated: use dagger.io/dagger/core.NewAgent instead.
+func Agent(handle string) *core.Agent {
+	return core.NewAgent(handle)
+}
+
 // Creates a file from arbitrary binary contents.
 //
 // Deprecated: use dagger.io/dagger/core.Blob instead.
@@ -57,6 +72,13 @@ func Cloud() *core.Cloud {
 // Deprecated: use dagger.io/dagger/core.NewContainer instead.
 func Container(opts ...core.ContainerOpts) *core.Container {
 	return core.NewContainer(opts...)
+}
+
+// Use a server on this socket to obtain container registry credentials on demand.
+//
+// Deprecated: use dagger.io/dagger/core.NewContainerRegistryAuthProvider instead.
+func ContainerRegistryAuthProvider(socket *core.Socket) *core.ContainerRegistryAuthProvider {
+	return core.NewContainerRegistryAuthProvider(socket)
 }
 
 // The FunctionCall context that the SDK caller is currently executing in.
@@ -175,6 +197,13 @@ func Git(url string, opts ...core.GitOpts) *core.GitRepository {
 	return core.Git(url, opts...)
 }
 
+// Use a server on this socket to obtain Git HTTP credentials on demand.
+//
+// Deprecated: use dagger.io/dagger/core.NewGitHTTPAuthProvider instead.
+func GitHTTPAuthProvider(socket *core.Socket) *core.GitHTTPAuthProvider {
+	return core.NewGitHTTPAuthProvider(socket)
+}
+
 // Queries the host environment.
 //
 // Deprecated: use dagger.io/dagger/core.NewHost instead.
@@ -253,6 +282,21 @@ func Node(ctx context.Context, id core.ID) (core.Node, error) {
 	return core.NewNode(ctx, id)
 }
 
+// Ask the user a question.
+//
+// Nothing is asked until an answer is selected from the returned Prompt, in the terminal of the client running the session, which shows who asks: the agent, module and function, as the engine knows them.
+//
+// Answers are remembered for the session, per asking module, message and kind of answer (and, for a choice, the choices offered).
+//
+// A module function that asks is never reused for another call. Calls on an object it returns are cached by the function call, though: a function returning an object built from an answer should declare a per-session (or never) cache policy, so another session gets its own.
+//
+// Experimental: Prompt APIs are likely to change.
+//
+// Deprecated: use dagger.io/dagger/core.NewPrompt instead.
+func Prompt(message string, opts ...core.PromptOpts) *core.Prompt {
+	return core.NewPrompt(message, opts...)
+}
+
 // Load a GraphQL introspection schema for merging.
 //
 // Deprecated: use dagger.io/dagger/core.NewSchema instead.
@@ -276,6 +320,13 @@ func ServeModule(ctx context.Context, address string, opts ...core.ServeModuleOp
 	return core.ServeModule(ctx, address, opts...)
 }
 
+// A service with no endpoints. Add endpoints with Service.withEndpoint.
+//
+// Deprecated: use dagger.io/dagger/core.NewService instead.
+func Service() *core.Service {
+	return core.NewService()
+}
+
 // Sets a secret given a user defined name to its plaintext and returns the secret.
 //
 // The plaintext value is limited to a size of 128000 bytes.
@@ -294,6 +345,13 @@ func SetSecret(name string, plaintext string) *core.Secret {
 // Deprecated: use dagger.io/dagger/core.SetSessionTitle instead.
 func SetSessionTitle(ctx context.Context, title string) error {
 	return core.SetSessionTitle(ctx, title)
+}
+
+// Allocate a socket listener and return its ID. The SDK registers the server separately.
+//
+// Deprecated: use dagger.io/dagger/core.NewSocketListener instead.
+func SocketListener(ctx context.Context) (*core.SocketListener, error) {
+	return core.NewSocketListener(ctx)
 }
 
 // Creates source map metadata.

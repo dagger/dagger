@@ -25,6 +25,20 @@ func main() {
 	if os.Args[0] != "/.init" {
 		return
 	}
+	if path := os.Getenv(distconsts.InitDialUnixEnv); path != "" {
+		if err := dialUnix(path); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		return
+	}
+	if path := os.Getenv(distconsts.InitProbeUnixEnv); path != "" {
+		if err := probeUnix(path); err != nil {
+			fmt.Fprintf(os.Stderr, "unix socket %s: %v\n", path, err)
+			os.Exit(1)
+		}
+		return
+	}
 	if err := mainInit(); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)

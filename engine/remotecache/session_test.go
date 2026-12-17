@@ -174,6 +174,10 @@ type fakeAdapter struct {
 	ready      chan []uint64
 	readyEnded chan struct{}
 	readyOnce  sync.Once
+	// fillVolumes, if set, is called by FillVolumes.
+	fillVolumes func([]protocol.VolumeCopy, VolumeGetter)
+	// volumeSaves are the saves TakeVolumeSave returns, in order.
+	volumeSaves chan *VolumeSave
 }
 
 type settledCall struct {
@@ -190,6 +194,8 @@ func newFakeAdapter() *fakeAdapter {
 		mergeIDs: make(chan uint64, 64),
 		settled:  make(chan settledCall, 8),
 		ready:    make(chan []uint64, 8),
+
+		volumeSaves: make(chan *VolumeSave, 8),
 
 		readyEnded: make(chan struct{}),
 
@@ -289,6 +295,21 @@ func (a *fakeAdapter) Settled(period uint64, sessions []protocol.SettleSession) 
 	a.settled <- settledCall{period: period, sessions: sessions}
 }
 
+func (a *fakeAdapter) FillVolumes(copies []protocol.VolumeCopy, get VolumeGetter) {
+	if a.fillVolumes != nil {
+		a.fillVolumes(copies, get)
+	}
+}
+
+func (a *fakeAdapter) TakeVolumeSave(ctx context.Context) (*VolumeSave, error) {
+	select {
+	case save := <-a.volumeSaves:
+		return save, nil
+	case <-ctx.Done():
+		return nil, context.Cause(ctx)
+	}
+}
+
 func (a *fakeAdapter) TakeReadyRoots(ctx context.Context) ([]uint64, error) {
 	select {
 	case roots := <-a.ready:
@@ -382,7 +403,7 @@ func testBundle() *dagql.ValueBundle {
 	return &dagql.ValueBundle{Version: 3, Roots: []dagql.TransferredRoot{{Ordinal: 1}}, Values: []dagql.TransferredValue{{Ordinal: 1, SenderNumber: 12}}}
 }
 
-// Reconnection waits start at a second, double to 30 seconds, move by at
+// Reconnection waits start at a second, double to 3 seconds, move by at
 // most a fifth either way, and start again after a welcome.
 func TestBackoff(t *testing.T) {
 	var b backoff
@@ -391,8 +412,8 @@ func TestBackoff(t *testing.T) {
 		mid = append(mid, b.next(0.5))
 	}
 	require.Equal(t, []time.Duration{
-		time.Second, 2 * time.Second, 4 * time.Second, 8 * time.Second,
-		16 * time.Second, 30 * time.Second, 30 * time.Second, 30 * time.Second,
+		time.Second, 2 * time.Second, 3 * time.Second, 3 * time.Second,
+		3 * time.Second, 3 * time.Second, 3 * time.Second, 3 * time.Second,
 	}, mid)
 	b.reset()
 	require.Equal(t, 800*time.Millisecond, b.next(0))
@@ -1472,6 +1493,32 @@ func TestOffer(t *testing.T) {
 	reply = conn.next(t)
 	require.Equal(t, protocol.TypeError, reply.Type)
 	require.Equal(t, "no items", decode[protocol.Error](t, reply).Message)
+}
+
+// The copies of the cache volumes the service sends go to the adapter, with the
+// session's downloader, and the engine answers at once.
+func TestFillVolumes(t *testing.T) {
+	adapter := newFakeAdapter()
+	got := make(chan []protocol.VolumeCopy, 1)
+	adapter.fillVolumes = func(copies []protocol.VolumeCopy, get VolumeGetter) {
+		require.NotNil(t, get)
+		got <- copies
+	}
+	s, conn := testSession(t, adapter)
+	copies := []protocol.VolumeCopy{{
+		Volume:  protocol.VolumeName{Namespace: "ns", Key: "go-build", Sharing: "SHARED", Platform: "linux/amd64"},
+		Objects: []protocol.VolumeObject{{Digest: digest.FromString("manifest"), Size: 30, Address: &dagql.BlobAddress{URL: "https://store.example/manifest"}}},
+		From:    "a run",
+	}}
+	s.dispatch(request(t, 7, protocol.TypeFillVolumes, protocol.FillVolumes{Copies: copies}))
+	reply := conn.next(t)
+	require.Equal(t, protocol.TypeFillingVolumes, reply.Type)
+	require.Equal(t, uint64(7), reply.Re)
+	require.Equal(t, copies, <-got)
+
+	s.dispatch(protocol.Envelope{ID: 8, Type: protocol.TypeFillVolumes, Body: json.RawMessage(`{"copies": 3}`)})
+	reply = conn.next(t)
+	require.Equal(t, protocol.TypeError, reply.Type, "a request the engine can't read is answered with an error")
 }
 
 // A request the engine does not serve is answered with an error reply.

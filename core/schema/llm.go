@@ -70,6 +70,7 @@ func (s llmSchema) Install(srv *dagql.Server) {
 			dagql.Arg("name").Doc("The name of the MCP server"),
 			dagql.Arg("service").Doc("The MCP service to run and communicate with over stdio"),
 		)
+	const removeDefaultPromptVersion = "v1.0.0-beta.33"
 	identifyWorkspaceResults(dagql.Fields[*core.LLM]{
 		dagql.Func("__withOwnerAgent", func(_ context.Context, llm *core.LLM, args struct{ Handle string }) (*core.LLM, error) {
 			return llm.WithOwnerAgent(args.Handle), nil
@@ -143,7 +144,11 @@ func (s llmSchema) Install(srv *dagql.Server) {
 		dagql.Func("withoutMessageHistory", s.withoutMessageHistory).
 			Doc("Clear the message history, keeping only the system prompts."),
 		dagql.Func("withoutSystemPrompts", s.withoutSystemPrompts).
+			View(BeforeVersion(removeDefaultPromptVersion)).
 			Doc("Clear the user-added system prompts, keeping only the default system prompt."),
+		dagql.Func("withoutSystemPrompts", s.withoutSystemPrompts).
+			View(AfterVersion(removeDefaultPromptVersion)).
+			Doc("Clear all system prompts."),
 		dagql.Func("lastReply", s.lastReply).
 			Doc("The text of the model's most recent reply."),
 		dagql.Func("withWorkspace", s.withWorkspace).
@@ -165,7 +170,9 @@ func (s llmSchema) Install(srv *dagql.Server) {
 				"Tool objects bound with withTools contribute their modules' artifacts, rooted at their current values: evaluating one reads the live state of the bound tools, not a fresh construction. If a module's main object is bound, only its tree is included; otherwise each bound object of that module contributes its own tree. Addresses start with the module name. These artifacts have no workspace of their own: they evaluate in the LLM's bound workspace, if any, whoever evaluates them.",
 				"The workspace part is the artifacts of the workspace bound with withWorkspace, as returned by Workspace.artifacts; an LLM with no bound workspace has none. A workspace module with the same name as a module with bound tool objects is omitted: the bound tools shadow it. Unless they are only a plain construction of the module, which has no state of its own: then the workspace module's artifacts are kept instead.",
 				"Tool arguments that take an address resolve it here: a DAG address to one object, or, for Artifacts and Artifact arguments, a selection filtered like filterUri.").
-			Args(dagql.Arg("include").Doc("Only include artifacts matching these path patterns, as with Workspace.artifacts. A path selects that path and its children.")),
+			Args(
+				dagql.Arg("include").Doc("Include whole matrix addresses or path patterns, as with Workspace.artifacts."),
+			),
 		dagql.Func("withModel", s.withModel).
 			Doc("Change the model for the rest of the conversation. The message history is preserved; the new model takes effect on the next step.").
 			Args(
@@ -269,7 +276,10 @@ func (s llmSchema) Install(srv *dagql.Server) {
 				dagql.Arg("except").Doc("Method names to exclude from the toolset (e.g. constructors, entrypoints)."),
 				dagql.Arg("version").Doc("Version of this binding's state contract. Recomposition preserves compatible state when the version is unchanged and resets to the newly bound object's defaults when it differs. Change this when the state layout changes incompatibly. Same-type tool returns retain the version. Module identity and ownership checks still apply."),
 			),
-		dagql.Func("withoutDefaultSystemPrompt", s.withoutDefaultSystemPrompt).
+		// The default prompt was empty, so the legacy toggle is a no-op.
+		dagql.Func("withoutDefaultSystemPrompt", func(_ context.Context, llm *core.LLM, _ struct{}) (*core.LLM, error) {
+			return llm.Clone(), nil
+		}).View(BeforeVersion(removeDefaultPromptVersion)).
 			Doc("Disable the default system prompt"),
 		casedField(withMCPServerField),
 		legacyField(withMCPServerField, "withMCPServer"),
@@ -738,10 +748,6 @@ func (s *llmSchema) withTools(ctx context.Context, llm *core.LLM, args struct {
 	return llm.WithToolsOwner(obj, definingServer.Schema(), args.Except, owner, args.Version), nil
 }
 
-func (s *llmSchema) withoutDefaultSystemPrompt(ctx context.Context, llm *core.LLM, args struct{}) (*core.LLM, error) {
-	return llm.WithoutDefaultSystemPrompt(), nil
-}
-
 func (s *llmSchema) withMCPServer(ctx context.Context, llm *core.LLM, args struct {
 	Name    string
 	Service core.ServiceID
@@ -1096,6 +1102,12 @@ func (s *llmSchema) llm(ctx context.Context, parent dagql.ObjectResult[*core.Que
 }
 
 func (s *llmSchema) messages(_ context.Context, llm *core.LLM, _ struct{}) ([]*core.LLMMessage, error) {
+	return llmMessageList(llm), nil
+}
+
+// llmMessageList serves a conversation's history as the messages field
+// returns it (LLM.messages, Agent.messages).
+func llmMessageList(llm *core.LLM) []*core.LLMMessage {
 	// tokenUsage is a non-null field, so messages that never had usage
 	// recorded (prompts, tool results) must serve zeros rather than nil.
 	msgs := make([]*core.LLMMessage, len(llm.Messages))
@@ -1106,7 +1118,7 @@ func (s *llmSchema) messages(_ context.Context, llm *core.LLM, _ struct{}) ([]*c
 		}
 		msgs[i] = msg
 	}
-	return msgs, nil
+	return msgs
 }
 
 func (s *llmSchema) transcript(ctx context.Context, llm *core.LLM, _ struct{}) (string, error) {

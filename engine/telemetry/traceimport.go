@@ -107,6 +107,10 @@ type TraceImporter struct {
 	// a later update that DOES end it drops it back out. It is what Seal
 	// works from.
 	unfinished map[string]*unfinishedSpan
+	// ended holds every span seen with an end time, by span ID. A capture can
+	// hold a running snapshot after a span's end, one taken before it and
+	// stored late, and Seal must not end such a span a second time.
+	ended map[string]struct{}
 	// order keeps unfinished's keys in arrival order, so the seal's re-export
 	// is deterministic (parents before children, as the capture had them).
 	order []string
@@ -130,6 +134,7 @@ func NewTraceImporter(sinks TraceImportSinks) *TraceImporter {
 	return &TraceImporter{
 		sinks:      sinks,
 		unfinished: map[string]*unfinishedSpan{},
+		ended:      map[string]struct{}{},
 	}
 }
 
@@ -172,6 +177,9 @@ func (imp *TraceImporter) noteLocked(resource *tracepb.ResourceSpans, scope *tra
 
 	key := string(span.GetSpanId())
 	if pbSpanRunning(span) {
+		if _, ended := imp.ended[key]; ended {
+			return
+		}
 		if _, seen := imp.unfinished[key]; !seen {
 			imp.order = append(imp.order, key)
 		}
@@ -189,6 +197,7 @@ func (imp *TraceImporter) noteLocked(resource *tracepb.ResourceSpans, scope *tra
 		imp.rootEnd = end
 	}
 	delete(imp.unfinished, key)
+	imp.ended[key] = struct{}{}
 }
 
 // ImportLogs folds one OTLP log export request of the foreign trace in.

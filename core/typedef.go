@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/opencontainers/go-digest"
@@ -42,8 +43,8 @@ type Function struct {
 	// IsCheck indicates whether this function is a check
 	IsCheck bool
 
-	// CheckReturnType retains the author contract when ReturnType is projected to Check.
-	CheckReturnType dagql.ObjectResult[*TypeDef]
+	// AuthoredReturnType is the SDK's return type for a projected field.
+	AuthoredReturnType dagql.ObjectResult[*TypeDef]
 
 	// IsGenerator indicates whether this function is a generator
 	IsGenerator bool
@@ -139,12 +140,12 @@ func (fn *Function) AttachDependencyResults(
 		fn.ReturnType = typed
 		owned = append(owned, typed)
 	}
-	if fn.CheckReturnType.Self() != nil {
-		attached, err := attach(fn.CheckReturnType)
+	if fn.AuthoredReturnType.Self() != nil {
+		attached, err := attach(fn.AuthoredReturnType)
 		if err != nil {
-			return nil, fmt.Errorf("attach check return type: %w", err)
+			return nil, fmt.Errorf("attach authored return type: %w", err)
 		}
-		fn.CheckReturnType = attached.(dagql.ObjectResult[*TypeDef])
+		fn.AuthoredReturnType = attached.(dagql.ObjectResult[*TypeDef])
 		owned = append(owned, attached)
 	}
 	if fn.SourceMap.Valid && fn.SourceMap.Value.Self() != nil {
@@ -293,17 +294,7 @@ func (fn *Function) FieldSpec(ctx context.Context, mod Mod) (dagql.FieldSpec, er
 			Type:             input,
 			Default:          defaultVal,
 			DeprecatedReason: argSelf.Deprecated,
-		}
-		// Add @expectedType directive for ID-typed arguments (objects and interfaces).
-		// Walk through list wrappers to find the underlying object/interface type.
-		expectedTypeDef := argTypeDef
-		for expectedTypeDef.Kind == TypeDefKindList && expectedTypeDef.AsList.Valid {
-			expectedTypeDef = expectedTypeDef.AsList.Value.Self().ElementTypeDef.Self()
-		}
-		if expectedTypeDef.Kind == TypeDefKindObject && expectedTypeDef.AsObject.Valid {
-			argSpec.Directives = append(argSpec.Directives, dagql.ExpectedTypeDirective(expectedTypeDef.AsObject.Value.Self().Name))
-		} else if expectedTypeDef.Kind == TypeDefKindInterface && expectedTypeDef.AsInterface.Valid {
-			argSpec.Directives = append(argSpec.Directives, dagql.ExpectedTypeDirective(expectedTypeDef.AsInterface.Value.Self().Name))
+			Directives:       argTypeDef.expectedTypeDirectives(),
 		}
 		if argSelf.SourceMap.Valid && argSelf.SourceMap.Value.Self() != nil {
 			argSpec.Directives = append(argSpec.Directives, argSelf.SourceMap.Value.Self().TypeDirective())
@@ -411,10 +402,26 @@ func (fn *Function) WithArg(arg dagql.ObjectResult[*FunctionArg]) *Function {
 	return fn
 }
 
+const GeneratorProjectionVersion = "v1.0.0-beta.33"
+
+func (fn *Function) ProjectionVersion() string {
+	if fn.IsGenerator {
+		return GeneratorProjectionVersion
+	}
+	return "v1.0.0-0"
+}
+
+func (fn *Function) ReturnTypeForView(view call.View) dagql.ObjectResult[*TypeDef] {
+	if fn.AuthoredReturnType.Self() != nil && BeforeVersion(fn.ProjectionVersion()).Contains(view) {
+		return fn.AuthoredReturnType
+	}
+	return fn.ReturnType
+}
+
 func (fn *Function) WithReturnType(returnType dagql.ObjectResult[*TypeDef]) *Function {
 	fn = fn.Clone()
-	if fn.IsCheck && fn.CheckReturnType.Self() == nil && returnType.Self().ToType().Name() == "Check" {
-		fn.CheckReturnType = fn.ReturnType
+	if fn.AuthoredReturnType.Self() == nil && (fn.IsCheck && returnType.Self().ToType().Name() == "Check" || fn.IsGenerator && returnType.Self().ToType().Name() == "Generator") {
+		fn.AuthoredReturnType = fn.ReturnType
 	}
 	fn.ReturnType = returnType
 	return fn
@@ -429,13 +436,13 @@ func (fn *Function) WithSourceMap(sourceMap dagql.ObjectResult[*SourceMap]) *Fun
 	return fn
 }
 
-func (fn *Function) IsSubtypeOf(otherFn *Function) bool {
+func (fn *Function) IsSubtypeOf(otherFn *Function, view call.View) bool {
 	if fn == nil || otherFn == nil {
 		return false
 	}
 
 	// check return type
-	if !fn.ReturnType.Self().IsSubtypeOf(otherFn.ReturnType.Self()) {
+	if !fn.ReturnTypeForView(view).Self().IsSubtypeOf(otherFn.ReturnTypeForView(view).Self(), view) {
 		return false
 	}
 
@@ -466,7 +473,7 @@ func (fn *Function) IsSubtypeOf(otherFn *Function) bool {
 		// However, if the fnArg asks for an Animal, we can provide a Cat because that's a subtype of Animal.
 		// Thus, we check that the otherFnArg is a subtype of the fnArg (inverse of the covariant matching done
 		// on function *return* types above).
-		if !otherFnArg.TypeDef.Self().IsSubtypeOf(fnArg.TypeDef.Self()) {
+		if !otherFnArg.TypeDef.Self().IsSubtypeOf(fnArg.TypeDef.Self(), view) {
 			return false
 		}
 	}
@@ -1035,6 +1042,20 @@ func (typeDef *TypeDef) ToTyped() dagql.Typed {
 	return typed
 }
 
+func (typeDef *TypeDef) expectedTypeDirectives() ast.DirectiveList {
+	for typeDef.Kind == TypeDefKindList && typeDef.AsList.Valid {
+		typeDef = typeDef.AsList.Value.Self().ElementTypeDef.Self()
+	}
+	switch {
+	case typeDef.Kind == TypeDefKindObject && typeDef.AsObject.Valid:
+		return ast.DirectiveList{dagql.ExpectedTypeDirective(typeDef.AsObject.Value.Self().Name)}
+	case typeDef.Kind == TypeDefKindInterface && typeDef.AsInterface.Valid:
+		return ast.DirectiveList{dagql.ExpectedTypeDirective(typeDef.AsInterface.Value.Self().Name)}
+	default:
+		return nil
+	}
+}
+
 func (typeDef *TypeDef) ToInput() dagql.Input {
 	var typed dagql.Input
 	switch typeDef.Kind {
@@ -1196,7 +1217,7 @@ func (typeDef *TypeDef) WithEnumTypeDef(enum dagql.ObjectResult[*EnumTypeDef]) *
 	return typeDef.syncName()
 }
 
-func (typeDef *TypeDef) IsSubtypeOf(otherDef *TypeDef) bool {
+func (typeDef *TypeDef) IsSubtypeOf(otherDef *TypeDef, view call.View) bool {
 	if typeDef == nil || otherDef == nil {
 		return false
 	}
@@ -1216,7 +1237,7 @@ func (typeDef *TypeDef) IsSubtypeOf(otherDef *TypeDef) bool {
 		if otherDef.Kind != TypeDefKindList {
 			return false
 		}
-		return typeDef.AsList.Value.Self().ElementTypeDef.Self().IsSubtypeOf(otherDef.AsList.Value.Self().ElementTypeDef.Self())
+		return typeDef.AsList.Value.Self().ElementTypeDef.Self().IsSubtypeOf(otherDef.AsList.Value.Self().ElementTypeDef.Self(), view)
 	case TypeDefKindObject:
 		switch otherDef.Kind {
 		case TypeDefKindObject:
@@ -1224,7 +1245,7 @@ func (typeDef *TypeDef) IsSubtypeOf(otherDef *TypeDef) bool {
 			// within the context of a single, already-namedspace schema, but not safe if objects are compared across schemas
 			return typeDef.AsObject.Value.Self().Name == otherDef.AsObject.Value.Self().Name
 		case TypeDefKindInterface:
-			return typeDef.AsObject.Value.Self().IsSubtypeOf(otherDef.AsInterface.Value.Self())
+			return typeDef.AsObject.Value.Self().IsSubtypeOf(otherDef.AsInterface.Value.Self(), view)
 		default:
 			return false
 		}
@@ -1232,7 +1253,7 @@ func (typeDef *TypeDef) IsSubtypeOf(otherDef *TypeDef) bool {
 		if otherDef.Kind != TypeDefKindInterface {
 			return false
 		}
-		return typeDef.AsInterface.Value.Self().IsSubtypeOf(otherDef.AsInterface.Value.Self())
+		return typeDef.AsInterface.Value.Self().IsSubtypeOf(otherDef.AsInterface.Value.Self(), view)
 	default:
 		return false
 	}
@@ -1470,7 +1491,7 @@ func (obj *ObjectTypeDef) FunctionByName(name string) (*Function, bool) {
 	return nil, false
 }
 
-func (obj *ObjectTypeDef) IsSubtypeOf(iface *InterfaceTypeDef) bool {
+func (obj *ObjectTypeDef) IsSubtypeOf(iface *InterfaceTypeDef, view call.View) bool {
 	if obj == nil || iface == nil {
 		return false
 	}
@@ -1495,11 +1516,11 @@ func (obj *ObjectTypeDef) IsSubtypeOf(iface *InterfaceTypeDef) bool {
 
 		if objFieldExists {
 			// check return type of field
-			return objField.TypeDef.Self().IsSubtypeOf(ifaceFn.ReturnType.Self())
+			return objField.TypeDef.Self().IsSubtypeOf(ifaceFn.ReturnTypeForView(view).Self(), view)
 		}
 
 		// otherwise there can only be a match on the objFn
-		if ok := objFn.IsSubtypeOf(ifaceFn); !ok {
+		if ok := objFn.IsSubtypeOf(ifaceFn, view); !ok {
 			return false
 		}
 	}
@@ -1823,7 +1844,7 @@ func (iface *InterfaceTypeDef) WithSourceModuleName(sourceModuleName string) *In
 	return iface
 }
 
-func (iface *InterfaceTypeDef) IsSubtypeOf(otherIface *InterfaceTypeDef) bool {
+func (iface *InterfaceTypeDef) IsSubtypeOf(otherIface *InterfaceTypeDef, view call.View) bool {
 	if iface == nil || otherIface == nil {
 		return false
 	}
@@ -1840,7 +1861,7 @@ func (iface *InterfaceTypeDef) IsSubtypeOf(otherIface *InterfaceTypeDef) bool {
 			return false
 		}
 
-		if ok := ifaceFn.IsSubtypeOf(otherIfaceFn); !ok {
+		if ok := ifaceFn.IsSubtypeOf(otherIfaceFn, view); !ok {
 			return false
 		}
 	}
@@ -2544,6 +2565,16 @@ type FunctionCall struct {
 	// through (BorrowSessionResourcesOf), engine-side only like parentTyped.
 	borrowed *functionCallBorrowed
 
+	// ownerSecretRead records that the call, or a call it made, read a
+	// secret from the host of its trusted owner on an agent's behalf (see
+	// MarkOwnerSecretRead). Engine-side only, like callerAgent; shared by
+	// copies, like returnState.
+	ownerSecretRead *atomic.Bool
+
+	// prompted records that the call, or a call it made, asked the user a
+	// question (see MarkPrompted). Engine-side only; shared by copies.
+	prompted *atomic.Bool
+
 	// parentTyped is the receiver object the function was called on, carrying its
 	// dagql ID. It is engine-side only (not persisted, not sent to the module),
 	// and backs Query.currentNode so a module can reference the object that
@@ -2564,6 +2595,12 @@ type FunctionCall struct {
 	// client boundaries without changing callerAgent's provenance semantics.
 	// Like callerAgent, it is set at dispatch and never part of a cache key.
 	composingAgentHandle string
+
+	// inheritedAgentHandle propagates a nested exec client's inherited agent
+	// (see core.inheritedAgentHandle) to the module functions it calls:
+	// lineage only, like composingAgentHandle, set at dispatch and never part
+	// of a cache key.
+	inheritedAgentHandle string
 
 	// processSpan is the span that the processes started for this call parent
 	// their telemetry to, carried engine-side only like callerAgent. A module
@@ -2787,6 +2824,40 @@ func (fnCall *FunctionCall) ReadScope() dagql.ReadScope {
 	return fnCall.readScope
 }
 
+// MarkOwnerSecretRead records that the call read a secret through its
+// owner's host with the owner's approval, for one agent (see
+// Server.AuthorizeSecret). The call's result is derived from that secret,
+// while nothing in its cache key says so: ModuleFunction.Call then keeps it
+// from being reused, so another session, agent or caller cannot get it
+// without asking.
+func (fnCall *FunctionCall) MarkOwnerSecretRead() {
+	if fnCall != nil && fnCall.ownerSecretRead != nil {
+		fnCall.ownerSecretRead.Store(true)
+	}
+}
+
+// OwnerSecretRead reports whether MarkOwnerSecretRead was called.
+func (fnCall *FunctionCall) OwnerSecretRead() bool {
+	return fnCall != nil && fnCall.ownerSecretRead != nil && fnCall.ownerSecretRead.Load()
+}
+
+// MarkPrompted records that the call asked the user a question (see
+// Query.prompt). Its result may depend on the answer, which nothing in its
+// cache key says, so it is never reused: unlike a call that read its owner's
+// secret, not even when it returns a result the cache already holds, since
+// that result can encode the answer too (a build made only on a yes, say)
+// without carrying anything another session lacks.
+func (fnCall *FunctionCall) MarkPrompted() {
+	if fnCall != nil && fnCall.prompted != nil {
+		fnCall.prompted.Store(true)
+	}
+}
+
+// Prompted reports whether MarkPrompted was called.
+func (fnCall *FunctionCall) Prompted() bool {
+	return fnCall != nil && fnCall.prompted != nil && fnCall.prompted.Load()
+}
+
 // EngineWork reports whether the call was made as the engine's own work
 // (see FunctionCall.engineWork).
 func (fnCall *FunctionCall) EngineWork() bool {
@@ -2822,6 +2893,8 @@ type functionCallReturn struct {
 
 func newFunctionCall(fnCall FunctionCall) *FunctionCall {
 	fnCall.returnState = &functionCallReturnState{}
+	fnCall.ownerSecretRead = &atomic.Bool{}
+	fnCall.prompted = &atomic.Bool{}
 	return &fnCall
 }
 
@@ -3136,22 +3209,22 @@ type persistedFunctionArg struct {
 }
 
 type persistedFunction struct {
-	CheckReturnTypeResultID uint64              `json:"checkReturnTypeResultID,omitempty"`
-	Name                    string              `json:"name,omitempty"`
-	Description             string              `json:"description,omitempty"`
-	ArgResultIDs            []uint64            `json:"argResultIDs,omitempty"`
-	ReturnTypeResultID      uint64              `json:"returnTypeResultID,omitempty"`
-	Deprecated              *string             `json:"deprecated,omitempty"`
-	SourceMapResultID       uint64              `json:"sourceMapResultID,omitempty"`
-	SourceModuleName        string              `json:"sourceModuleName,omitempty"`
-	CachePolicy             FunctionCachePolicy `json:"cachePolicy,omitempty"`
-	CacheTTLSeconds         *int64              `json:"cacheTTLSeconds,omitempty"`
-	IsCheck                 bool                `json:"isCheck,omitempty"`
-	IsGenerator             bool                `json:"isGenerator,omitempty"`
-	IsUp                    bool                `json:"isUp,omitempty"`
-	IsAgent                 bool                `json:"isAgent,omitempty"`
-	ParentOriginalName      string              `json:"parentOriginalName,omitempty"`
-	OriginalName            string              `json:"originalName,omitempty"`
+	AuthoredReturnTypeResultID uint64              `json:"checkReturnTypeResultID,omitempty"`
+	Name                       string              `json:"name,omitempty"`
+	Description                string              `json:"description,omitempty"`
+	ArgResultIDs               []uint64            `json:"argResultIDs,omitempty"`
+	ReturnTypeResultID         uint64              `json:"returnTypeResultID,omitempty"`
+	Deprecated                 *string             `json:"deprecated,omitempty"`
+	SourceMapResultID          uint64              `json:"sourceMapResultID,omitempty"`
+	SourceModuleName           string              `json:"sourceModuleName,omitempty"`
+	CachePolicy                FunctionCachePolicy `json:"cachePolicy,omitempty"`
+	CacheTTLSeconds            *int64              `json:"cacheTTLSeconds,omitempty"`
+	IsCheck                    bool                `json:"isCheck,omitempty"`
+	IsGenerator                bool                `json:"isGenerator,omitempty"`
+	IsUp                       bool                `json:"isUp,omitempty"`
+	IsAgent                    bool                `json:"isAgent,omitempty"`
+	ParentOriginalName         string              `json:"parentOriginalName,omitempty"`
+	OriginalName               string              `json:"originalName,omitempty"`
 }
 
 type persistedTypeDef struct {
@@ -3337,8 +3410,8 @@ func encodePersistedFunction(enc *dagql.PersistEncodeContext, fn *Function) (*pe
 		return nil, err
 	}
 	payload.ReturnTypeResultID = returnTypeID
-	if fn.CheckReturnType.Self() != nil {
-		payload.CheckReturnTypeResultID, err = encodePersistedObjectRef(enc, fn.CheckReturnType, "check return type")
+	if fn.AuthoredReturnType.Self() != nil {
+		payload.AuthoredReturnTypeResultID, err = encodePersistedObjectRef(enc, fn.AuthoredReturnType, "authored return type")
 		if err != nil {
 			return nil, err
 		}
@@ -3387,8 +3460,8 @@ func decodePersistedFunction(ctx context.Context, dec *dagql.PersistDecodeContex
 		ParentOriginalName: fn.ParentOriginalName,
 		OriginalName:       fn.OriginalName,
 	}
-	if fn.CheckReturnTypeResultID != 0 {
-		decoded.CheckReturnType, err = loadPersistedObjectResultByResultID[*TypeDef](ctx, dec, fn.CheckReturnTypeResultID, "check return type")
+	if fn.AuthoredReturnTypeResultID != 0 {
+		decoded.AuthoredReturnType, err = loadPersistedObjectResultByResultID[*TypeDef](ctx, dec, fn.AuthoredReturnTypeResultID, "authored return type")
 		if err != nil {
 			return nil, err
 		}

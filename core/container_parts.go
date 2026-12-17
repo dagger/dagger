@@ -113,6 +113,7 @@ var (
 	_ LazyContainerParts = (*ContainerWithServiceBindingLazy)(nil)
 	_ LazyContainerParts = (*ContainerWithExposedPortLazy)(nil)
 	_ LazyContainerParts = (*ContainerWithoutExposedPortLazy)(nil)
+	_ LazyContainerParts = (*ContainerWithExposedUnixSocketLazy)(nil)
 	_ LazyContainerParts = (*ContainerWithDefaultTerminalCmdLazy)(nil)
 	_ LazyContainerParts = (*ContainerVolatileExecCacheHitLazy)(nil)
 	_ LazyContainerParts = (*ContainerWithMountedCacheLazy)(nil)
@@ -243,6 +244,10 @@ func (lazy *ContainerWithExposedPortLazy) ContainerLazyParent() dagql.ObjectResu
 }
 
 func (lazy *ContainerWithoutExposedPortLazy) ContainerLazyParent() dagql.ObjectResult[*Container] {
+	return lazy.Parent
+}
+
+func (lazy *ContainerWithExposedUnixSocketLazy) ContainerLazyParent() dagql.ObjectResult[*Container] {
 	return lazy.Parent
 }
 
@@ -881,6 +886,9 @@ func CopyContainerMetadata(dst, parentCtr *Container) {
 		cp := mnt
 		cp.DirectorySource = nil
 		cp.FileSource = nil
+		if mnt.FilesSource != nil {
+			cp.filesShared = filesAllShared
+		}
 		existing := existingMounts[mnt.Target]
 		switch {
 		case mnt.DirectorySource != nil:
@@ -899,7 +907,7 @@ func CopyContainerMetadata(dst, parentCtr *Container) {
 		mounts[i] = cp
 	}
 
-	dst.Config = CloneContainerImageConfig(parentCtr.Config)
+	dst.CloneConfigOf(parentCtr)
 	dst.EnabledGPUs = slices.Clone(parentCtr.EnabledGPUs)
 	dst.Mounts = mounts
 	dst.Platform = parentCtr.Platform

@@ -243,7 +243,13 @@ func TestGitSparseReadSource(t *testing.T) {
 		{"files the plan missed, with gitignore", planned, "", CopyFilter{Include: []string{"go.mod", "util/*.go"}, Gitignore: true}, GitSparseReadOwn},
 		{"ignore files below the read the plan missed", planned, "", CopyFilter{Include: []string{"go.mod"}, Gitignore: true}, GitSparseReadOwn},
 		{"ignore files beside the read the plan missed don't count", planned, "mod", CopyFilter{Include: []string{"main.go"}, Gitignore: true}, GitSparseReadPlanned},
-		{"everything in a directory", planned, "mod/sub", CopyFilter{Exclude: []string{"**/.git"}, Gitignore: true}, GitSparseReadFull},
+		{"everything in a directory the plan holds", planned, "mod/sub", CopyFilter{Exclude: []string{"**/.git"}, Gitignore: true}, GitSparseReadPlanned},
+		{"every file of a directory the plan holds", planned, "mod/sub", CopyFilter{Include: []string{"**"}}, GitSparseReadPlanned},
+		{"everything in a directory the plan missed", planned, "outside", CopyFilter{Include: []string{"**"}}, GitSparseReadOwn},
+		{"everything in a directory the plan missed, with gitignore", planned, "outside", CopyFilter{Exclude: []string{"**/.git"}, Gitignore: true}, GitSparseReadOwn},
+		{"everything in a directory with a symlink out of it", manifest("fapp/main.go", "lapp/outward", "foutside/x.txt"), "app", CopyFilter{Exclude: []string{"**/.git"}, Gitignore: true}, GitSparseReadPlanned},
+		{"everything in the repository the plan holds", manifest("fapp/main.go", "lapp/outward", "foutside/x.txt"), "", CopyFilter{Exclude: []string{"**/.git"}}, GitSparseReadPlanned},
+		{"everything in the repository the plan missed", planned, "", CopyFilter{Exclude: []string{"**/.git"}}, GitSparseReadOwn},
 		{"through a symlink", planned, "mod/link", CopyFilter{Include: []string{"x"}}, GitSparseReadFull},
 		{"a path the commit doesn't have", planned, "no/such/dir", CopyFilter{Include: []string{"x"}}, GitSparseReadPlanned},
 		{"a tree from before sparse trees held ignore files", manifest("a.gitignore", "fmod/dagger.json", "fmod/main.go"), "mod", CopyFilter{Include: []string{"main.go"}, Gitignore: true}, GitSparseReadOwn},
@@ -288,6 +294,19 @@ func TestGitSparseReadFiles(t *testing.T) {
 		"100644 a0 .gitattributes",
 		"100644 a1 data/.gitattributes",
 		"100644 f1 data/sub/keep.txt",
+		"100755 f0 data/run.sh",
+	}, got.Files)
+	require.Equal(t, []string{"data", "data/sub"}, got.Dirs)
+
+	// Everything in a directory is the same list, with every file it holds.
+	got, err = m.readFiles("data", CopyFilter{Exclude: []string{"**/.git"}, Gitignore: true})
+	require.NoError(t, err)
+	require.Equal(t, []string{
+		"100644 a0 .gitattributes",
+		"100644 a1 data/.gitattributes",
+		"100644 f1 data/sub/keep.txt",
+		"100644 i0 .gitignore",
+		"100644 i1 data/sub/.gitignore",
 		"100755 f0 data/run.sh",
 	}, got.Files)
 	require.Equal(t, []string{"data", "data/sub"}, got.Dirs)
@@ -513,4 +532,63 @@ func TestGitSparseTreeListsAreInPathOrder(t *testing.T) {
 	manifest, err := os.ReadFile(filepath.Join(root, gitSparseManifestFile))
 	require.NoError(t, err)
 	require.Equal(t, gitlinks.String(), string(manifest))
+}
+
+// A sparse tree's files have the times a full checkout of the commit gives the
+// same paths, those of their object IDs, so what a read selects is the same
+// from either. Its lists beside tree/, and every directory, keep the fixed time.
+func TestGitSparseTreeFilesHaveTheirObjectTimes(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	source := historyRepo(t, "sha1")
+	for p, content := range map[string]string{
+		"a.txt":              "a",
+		"dir/b.txt":          "b",
+		"dir/deeper/c.txt":   "c",
+		"unselected.txt":     "not written to the sparse tree",
+		"dir/also-not-there": "nor this",
+	} {
+		require.NoError(t, os.MkdirAll(filepath.Join(source, filepath.Dir(p)), 0o755))
+		require.NoError(t, os.WriteFile(filepath.Join(source, p), []byte(content), 0o644))
+	}
+	require.NoError(t, os.Symlink("b.txt", filepath.Join(source, "dir", "link")))
+	gitMirrorTestRun(t, source, "add", "-A")
+	gitMirrorTestRun(t, source, "commit", "-m", "base")
+	sha := gitMirrorTestRun(t, source, "rev-parse", "HEAD")
+
+	git := gitutil.NewGitCLI(gitutil.WithGitDir(filepath.Join(source, ".git")))
+	files, err := loadGitTreeFiles(ctx, &RemoteGitRepository{URL: &gitutil.GitURL{Scheme: "file", Path: source}}, git, sha)
+	require.NoError(t, err)
+	root := t.TempDir()
+	manifest, err := files.writeSparseTree(ctx, root, []string{"a.txt", "dir/deeper/c.txt"})
+	require.NoError(t, err)
+	require.NoError(t, files.writeSparseDirs(root))
+	require.NoError(t, os.WriteFile(filepath.Join(root, gitSparseObjectsFile), files.objectList(), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(root, gitSparseManifestFile), manifest, 0o600))
+	require.NoError(t, normalizeGitCheckoutTimes(ctx, root, "", files.checkoutObjects()))
+
+	// The paths written are the two selected, and the symlink every sparse tree holds.
+	all := gitTreeObjects(t, source, sha, "")
+	written := gitCheckoutObjects{}
+	for _, p := range []string{"a.txt", "dir/deeper/c.txt", "dir/link"} {
+		written[p] = all[p]
+	}
+	tree := filepath.Join(root, gitSparseTreeDir)
+	requireGitObjectTimes(t, tree, written)
+
+	full := t.TempDir()
+	require.NoError(t, doLocalGitTreeCheckout(ctx, gitutil.NewGitCLI(gitutil.WithDir(source)), localTreeCheckoutCLI(full), nil, source, &gitutil.Ref{SHA: sha}))
+	for p := range written {
+		sparse, err := os.Lstat(filepath.Join(tree, p))
+		require.NoError(t, err)
+		whole, err := os.Lstat(filepath.Join(full, p))
+		require.NoError(t, err)
+		require.Equal(t, whole.ModTime().Unix(), sparse.ModTime().Unix(), "time of %s in a sparse tree and in a full checkout", p)
+	}
+
+	for _, list := range []string{gitSparseObjectsFile, gitSparseManifestFile} {
+		info, err := os.Lstat(filepath.Join(root, list))
+		require.NoError(t, err)
+		require.Equal(t, gitCheckoutTime.Unix(), info.ModTime().Unix(), list)
+	}
 }

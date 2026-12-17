@@ -111,7 +111,7 @@ func spawnComposed(ctx context.Context, t *testctx.T, c *dagger.Client, base *co
 	}, &dagger.Response{Data: &result}); err != nil {
 		return nil, nil, err
 	}
-	agent := &agentHandle{c: c, agentID: result.Node.Spawn}
+	agent := ownedAgent(ctx, t, c, result.Node.Spawn)
 	out, err := agent.run(ctx, t, "snapshot { id }")
 	if err != nil {
 		return nil, nil, err
@@ -275,7 +275,7 @@ func spawnURI(ctx context.Context, t *testctx.T, c *dagger.Client, ws *core.Work
 func restoreComposer(ctx context.Context, t *testctx.T, target *dagger.Client, agent *agentHandle, recipe core.ID) (*agentHandle, *core.LLM) {
 	t.Helper()
 	info := agent.mustRun(ctx, t, "handle name")
-	restored, err := rehydrateAgent(ctx, target, string(recipe), info.Get("handle").String(), info.Get("name").String(), "IDLE", "")
+	restored, err := rehydrateAgent(ctx, t, target, string(recipe), info.Get("handle").String(), info.Get("name").String(), "IDLE", "")
 	require.NoError(t, err)
 	seed := restored.mustRun(ctx, t, "snapshot { id }").Get("snapshot.id").String()
 	return restored, core.Ref[*core.LLM](core.NewQuery(target), core.ID(seed))
@@ -1396,23 +1396,28 @@ func (LLMSuite) TestRecomposeWorkerIdentity(ctx context.Context, t *testctx.T) {
 	c, sink := connectWithTrace(ctx, t)
 	fixture, err := installAgents(t, c, "staff")
 	require.NoError(t, err)
-	workerScript := recomposeRecordingTurn(core.NewQuery(c).LLM(), "inspect worker", "parentName")
-	// Recompose removes the original leading prompt and appends its replacement
-	// during the reload tool call. Record that mid-conversation system message.
+	workerScript := recomposeRecordingTurn(core.NewQuery(c).LLM().WithSystemPrompt("Worker role: helper"), "inspect worker", "parentName")
 	reloadCall := recomposeTool("refresh_reload", "reload")
 	parentCall := recomposeTool("refresh_parent", "parentName")
 	workerScript = workerScript.WithPrompt("refresh worker").
-		WithResponse([]core.LLMContentBlockInput{reloadCall}).
+		WithResponse([]core.LLMContentBlockInput{reloadCall})
+	workerModel := cannedRecordingModel(ctx, t, c, workerScript)
+	// Recomposition replaces the leading prompt with one at the end of the
+	// history. Switch recordings during reload to match that new history.
+	workerScript = workerScript.WithoutSystemPrompts().
 		WithSystemPrompt("Updated worker role: helper").
 		WithToolResult(reloadCall.CallID, "", false).
 		WithResponse([]core.LLMContentBlockInput{parentCall}).
 		WithToolResult(parentCall.CallID, "", false).
 		WithResponse([]core.LLMContentBlockInput{{Kind: core.LLMContentBlockKindText, Text: "refresh worker done"}})
 	workerScript = recomposeRecordingTurn(workerScript, "restored worker", "parentName")
-	workerModel := cannedRecordingModel(ctx, t, c, workerScript)
+	reloadedModel := cannedRecordingModel(ctx, t, c, workerScript)
 	source, err := fixture.File("../staff/main.dang").Contents(ctx)
 	require.NoError(t, err)
-	source = strings.ReplaceAll(source, "__WORKER_MODEL__", workerModel)
+	source = strings.NewReplacer(
+		"__WORKER_MODEL__", workerModel,
+		"__RELOADED_WORKER_MODEL__", reloadedModel,
+	).Replace(source)
 	ws := agentFixtureWorkspace(fixture.WithNewFile("../staff/main.dang", source))
 
 	// Discovery remains directive-based even though explicit asExpertise is
@@ -1420,8 +1425,8 @@ func (LLMSuite) TestRecomposeWorkerIdentity(ctx context.Context, t *testctx.T) {
 	_, defaultLLM := composeRecomposeFixture(ctx, t, c, ws, nil)
 	defaults := recordedExpertise(ctx, t, c, defaultLLM)
 	require.Len(t, defaults, 1)
-	require.Equal(t, "dag://?name=agent", defaults[0].Artifact.URI)
-	chiefModel := cannedRecordingModel(ctx, t, c, recomposeRecordingTurn(core.NewQuery(c).LLM(), "hire child", "hire"))
+	require.Equal(t, "dag://#Staff.agent", defaults[0].Artifact.URI)
+	chiefModel := cannedRecordingModel(ctx, t, c, recomposeRecordingTurn(defaultLLM, "hire child", "hire"))
 	chiefEntries, err := uriExpertiseIDs(ctx, c, ws, "staff/agent")
 	require.NoError(t, err)
 	chief := spawnWithExpertise(ctx, t, c, core.NewQuery(c).LLM(core.LLMOpts{Model: chiefModel}).WithWorkspace(ws), "chief", chiefEntries)
@@ -1441,7 +1446,7 @@ func (LLMSuite) TestRecomposeWorkerIdentity(ctx context.Context, t *testctx.T) {
 	llm := core.Ref[*core.LLM](core.NewQuery(c), core.ID(worker.mustRun(ctx, t, "snapshot { id }").Get("snapshot.id").String()))
 	entries := recordedExpertise(ctx, t, c, llm)
 	require.Len(t, entries, 1)
-	require.Equal(t, "dag://?name=worker", entries[0].Artifact.URI)
+	require.Equal(t, "dag://#Staff.worker", entries[0].Artifact.URI)
 	require.Equal(t, []string{"Worker role: helper"}, recomposeSystemPrompts(ctx, t, c, llm))
 	_, _, err = worker.sendAndWait(ctx, t, "inspect worker")
 	require.NoError(t, err)
@@ -1492,11 +1497,11 @@ func (LLMSuite) TestRecomposeWorkerIdentity(ctx context.Context, t *testctx.T) {
 		target := connect(ctx, t)
 		restoredChiefSeed, err := core.Ref[*core.LLM](core.NewQuery(target), chiefRecipe).ID(ctx)
 		require.NoError(t, err)
-		_, err = rehydrateAgent(ctx, target, string(restoredChiefSeed), root.Get("handle").String(), "chief", "IDLE", "")
+		_, err = rehydrateAgent(ctx, t, target, string(restoredChiefSeed), root.Get("handle").String(), "chief", "IDLE", "")
 		require.NoError(t, err)
 		restoredWorkerSeed, err := core.Ref[*core.LLM](core.NewQuery(target), workerRecipe).ID(ctx)
 		require.NoError(t, err, "load the snapshot before spawning its owning worker")
-		restoredWorker, err := rehydrateAgentWithParent(ctx, target, string(restoredWorkerSeed), matches[1], "helper", "IDLE", "", root.Get("handle").String())
+		restoredWorker, err := rehydrateAgentWithParent(ctx, t, target, string(restoredWorkerSeed), matches[1], "helper", "IDLE", "", root.Get("handle").String())
 		require.NoError(t, err)
 		_, _, err = restoredWorker.sendAndWait(ctx, t, "restored worker")
 		require.NoError(t, err)
@@ -1542,7 +1547,7 @@ func spawnWithExpertise(ctx context.Context, t *testctx.T, c *dagger.Client, llm
 		Query:     `query($id: ID!, $name: String!, $entries: [ID!]!) { node(id: $id) { ... on LLM { spawn(name: $name, expertise: $entries) } } }`,
 		Variables: map[string]any{"id": id, "name": name, "entries": entries},
 	}, &dagger.Response{Data: &result}))
-	return &agentHandle{c: c, agentID: result.Node.Spawn}
+	return ownedAgent(ctx, t, c, result.Node.Spawn)
 }
 
 func (LLMSuite) TestComposeTransformURIIdentity(ctx context.Context, t *testctx.T) {
@@ -1573,7 +1578,7 @@ type Swapper {
 	require.NoError(t, err)
 	entries := recordedExpertise(ctx, t, c, llm)
 	require.Len(t, entries, 1)
-	require.Equal(t, "dag://?name=first", entries[0].Artifact.URI)
+	require.Equal(t, "dag://#Swapper.first", entries[0].Artifact.URI)
 	// Composing a recorded entry again, by its full URI or twice in one
 	// batch, refreshes it in place instead of failing as a duplicate.
 	again, err := composeURI(ctx, c, ws, llm, entries[0].Artifact.URI)
@@ -1599,8 +1604,8 @@ type Swapper {
 	require.NoError(t, err)
 	entries = recordedExpertise(ctx, t, c, llm)
 	require.Len(t, entries, 2)
-	require.Equal(t, "dag://?name=first", entries[0].Artifact.URI)
-	require.Equal(t, "dag://?name=second", entries[1].Artifact.URI)
+	require.Equal(t, "dag://#Swapper.first", entries[0].Artifact.URI)
+	require.Equal(t, "dag://#Swapper.second", entries[1].Artifact.URI)
 
 	// Composing refreshes only the given entry, in place, and runs it as
 	// given: here, as converted from the original workspace. Other recorded
@@ -1745,7 +1750,6 @@ type Member {
 	ws = ws.WithNewFile(recomposeModulePath, strings.NewReplacer(`["one", "two"]`, `["one"]`, "original member", "renamed member").Replace(source))
 	llm, err = refreshLLM(ctx, c, ws, llm)
 	require.NoError(t, err)
-	entries[0].Artifact.URI = "dag://?name=transform"
 	require.Equal(t, entries, recordedExpertise(ctx, t, c, llm))
 	require.ElementsMatch(t, []string{"renamed member: one", "updated member: two"}, recomposeSystemPrompts(ctx, t, c, llm))
 }
@@ -1770,15 +1774,63 @@ func (AgentRuntimeSuite) TestParentLineageAndRestore(ctx context.Context, t *tes
 	childRecipe, err := sink.captureLLMRecipe(ctx, t, c, childSnapshot)
 	require.NoError(t, err)
 	target := connect(ctx, t)
-	restoredRoot, err := rehydrateAgent(ctx, target, string(rootRecipe), rootHandle, "root", "IDLE", "")
+	restoredRoot, err := rehydrateAgent(ctx, t, target, string(rootRecipe), rootHandle, "root", "IDLE", "")
 	require.NoError(t, err)
-	restoredChild, err := rehydrateAgentWithParent(ctx, target, string(childRecipe), childInfo.Get("handle").String(), "child", "IDLE", "", rootHandle)
+	restoredChild, err := rehydrateAgentWithParent(ctx, t, target, string(childRecipe), childInfo.Get("handle").String(), "child", "IDLE", "", rootHandle)
 	require.NoError(t, err)
 	require.Nil(t, restoredRoot.mustRun(ctx, t, "parent { handle }").Get("parent").Value())
 	restored := restoredChild.mustRun(ctx, t, "parent { name handle parent { handle } }")
 	require.Equal(t, rootHandle, restored.Get("parent.handle").String())
 	require.Equal(t, "root", restored.Get("parent.name").String())
 	require.Nil(t, restored.Get("parent.parent").Value())
+}
+
+// An agent's tool that runs a nested client — here the dagger CLI in a
+// withExec with privileged nesting, standing in for a test binary or a CLI
+// connecting back to the engine — has no function call record of its own,
+// yet the agents that client spawns belong to the agent whose tool ran it.
+func (AgentRuntimeSuite) TestNestedExecClientSpawnLineage(ctx context.Context, t *testctx.T) {
+	c := connect(ctx, t)
+	nestedQuery := fmt.Sprintf(`{ llm(model: %q) { spawn(name: "nested") } }`, emptyReplayModel)
+	source := fmt.Sprintf(`
+type Lineage {
+  agent(base: LLM!): LLM! @agent {
+    base.withTools(currentNode)
+  }
+
+  @cache(policy: FunctionCachePolicy.Never)
+  nest(ws: Workspace!): String! {
+    container.from(%q)
+      .withMountedFile(%q, ws.file("/bin/dagger"))
+      .withEnvVariable("CACHEBUST", UUID.v7)
+      .withExec(["dagger", "query"], stdin: %q, experimentalPrivilegedNesting: true)
+      .stdout
+  }
+}
+`, alpineImage, testCLIBinPath, nestedQuery)
+	ws := core.NewQuery(c).Directory().
+		WithNewFile("dagger.toml", "[modules.lineage]\nsource = \"lineage\"\n").
+		WithNewFile("lineage/dagger.json", `{"name":"lineage","engineVersion":"v1.0.0-0","sdk":"dang"}`).
+		WithNewFile("lineage/main.dang", source).
+		WithFile("bin/dagger", daggerCliFile(t, c)).
+		AsWorkspace()
+	model := cannedRecordingModel(ctx, t, c, recomposeRecordingTurn(core.NewQuery(c).LLM(), "nest", "nest"))
+	entries, err := uriExpertiseIDs(ctx, c, ws, "lineage/agent")
+	require.NoError(t, err)
+	require.Len(t, entries, 1)
+	worker := spawnWithExpertise(ctx, t, c, core.NewQuery(c).LLM(core.LLMOpts{Model: model}).WithWorkspace(ws), "worker", entries)
+	workerHandle := worker.mustRun(ctx, t, "handle").Get("handle").String()
+
+	_, _, err = worker.sendAndWait(ctx, t, "nest")
+	require.NoError(t, err)
+	transcript := worker.mustRun(ctx, t, "snapshot { transcript }").Get("snapshot.transcript").String()
+	matches := regexp.MustCompile(`spawn\\?"\s*:\s*\\?"([A-Za-z0-9+/=_-]+)`).FindStringSubmatch(transcript)
+	require.Len(t, matches, 2, transcript)
+	nested := ownedAgent(ctx, t, c, matches[1])
+	lineage := nested.mustRun(ctx, t, "name parent { name handle }")
+	require.Equal(t, "nested", lineage.Get("name").String())
+	require.Equal(t, "worker", lineage.Get("parent.name").String(), transcript)
+	require.Equal(t, workerHandle, lineage.Get("parent.handle").String())
 }
 
 func (LLMSuite) TestSpawnExpertiseFailureCanRetry(ctx context.Context, t *testctx.T) {
@@ -1835,7 +1887,7 @@ type Swapper {
 		childSnapshot := core.Ref[*core.LLM](core.NewQuery(c), core.ID(child.mustRun(ctx, t, "snapshot { id }").Get("snapshot.id").String()))
 		entries := recordedExpertise(ctx, t, c, childSnapshot)
 		require.Len(t, entries, 1)
-		require.Equal(t, "dag://?name=ready", entries[0].Artifact.URI)
+		require.Equal(t, "dag://#Swapper.ready", entries[0].Artifact.URI)
 		require.Contains(t, recomposeSystemPrompts(ctx, t, c, childSnapshot), "ready: nested-child")
 		require.Equal(t, "family", child.mustRun(ctx, t, "parent { name }").Get("parent.name").String())
 	})
@@ -1964,7 +2016,7 @@ type Swapper {
 	require.Equal(t, []string{"optional: no agent"}, recomposeSystemPrompts(ctx, t, c, llm))
 	entries := recordedExpertise(ctx, t, c, llm)
 	require.Len(t, entries, 1)
-	require.Equal(t, "dag://?name=optional", entries[0].Artifact.URI)
+	require.Equal(t, "dag://#Swapper.optional", entries[0].Artifact.URI)
 	llm, err = reloadConversation(ctx, c, llm)
 	require.NoError(t, err)
 	require.Equal(t, []string{"optional: no agent"}, recomposeSystemPrompts(ctx, t, c, llm))

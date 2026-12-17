@@ -168,7 +168,7 @@ needs no engine:
 ### Profiling engine tests and benchmarks
 
 `engineTest(pkg, run, wcprofCapture: "<name>")` runs the tests through
-engine-dev's `testProfile`: the ephemeral test engine records from startup
+engine-tests' `testProfile`: the ephemeral test engine records from startup
 (its `--wcprof` flag), and after `go test` exits its dump is kept as a capture
 under `<name>`, alongside the ones `wcprofCapture` takes from the `start`
 engine. No `start`/`wcprofEnable` needed. The result reports the test verdict
@@ -186,5 +186,5 @@ yields its capture, so check the verdict before trusting the numbers.
 - To compare code versions, edit the source and run `engineTest` again with
   another name (each run builds a fresh engine from the current workspace),
   then `wcprofReport(view: "compare", capture: "after", against: "before")`.
-  An identical re-run in one session may be served from engine-dev's session
+  An identical re-run in one session may be served from engine-tests' session
   cache, returning the same capture.

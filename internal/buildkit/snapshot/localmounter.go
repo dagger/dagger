@@ -4,7 +4,10 @@ import (
 	"sync"
 
 	"github.com/containerd/containerd/v2/core/mount"
+	"github.com/dagger/dagger/internal/buildkit/executor"
 )
+
+type Mountable = executor.MountableRef
 
 type Mounter interface {
 	Mount() (string, error)

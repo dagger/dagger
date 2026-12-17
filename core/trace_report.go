@@ -335,6 +335,9 @@ func ingestSpanScope(ctx context.Context, read *clientdb.DB, db *dagui.DB, scope
 
 // ingestSpanRows feeds span rows into db in the given order.
 func ingestSpanRows(ctx context.Context, db *dagui.DB, rows []clientdb.Span) error {
+	// Only the importer knows when a capture ended. Don't infer it from
+	// the first root in a partial (possibly multi-trace) inspection.
+	db.KeepRunningSpans = true
 	for start := 0; start < len(rows); start += traceReportBatchSize {
 		batch := rows[start:min(start+traceReportBatchSize, len(rows))]
 		spans := make([]sdktrace.ReadOnlySpan, len(batch))

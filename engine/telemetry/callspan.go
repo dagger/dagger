@@ -25,6 +25,13 @@ import (
 //     cache, and the session declares how many it ended
 //     (dagger.io/cache.session.spans), so a dropped one is a record the
 //     remote cache never learns and a count its readers wait on forever.
+//   - Check spans: a span carrying dagger.io/check.name (core/schema/checks.go).
+//     Its end is the check's verdict: without it a finished check reads as
+//     still running.
+//   - Request spans: the span of a client's query request
+//     (telemetryattrs.QueryRequestSpanAttr, engine/server/session.go). It is
+//     the parent of the checks the query runs, and a report leaves out a check
+//     whose parents don't lead to the command's span.
 //
 // It exports both the live start snapshot (as otel.LiveSpanProcessor does,
 // so clients render a call's arguments while it runs) and the end snapshot,
@@ -73,8 +80,9 @@ func (processor *ProtectedSpanProcessor) OnEnd(span sdktrace.ReadOnlySpan) {
 }
 
 // IsProtectedSpan reports whether a span takes the protected lane: a call
-// span, or a span whose producer reports cache state on it when it ends.
-// Both are known by attributes stamped at the span's start, so a span takes
+// span, a span whose producer reports cache state on it when it ends, a
+// check's span, or a query's request span.
+// All are known by attributes stamped at the span's start, so a span takes
 // the same lane at its start and at its end: core.AroundFunc stamps every
 // dagql call's span with dagger.io/dag.inputs when it can compute them (it
 // logs when it can't), and the cache stamps a lazy evaluation's with
@@ -86,7 +94,7 @@ func IsProtectedSpan(span sdktrace.ReadOnlySpan) bool {
 			if attr.Value.Type() == attribute.STRING && attr.Value.AsString() != "" {
 				return true
 			}
-		case telemetry.DagInputsAttr:
+		case telemetry.DagInputsAttr, telemetry.CheckNameAttr, telemetryattrs.QueryRequestSpanAttr:
 			return true
 		case telemetryattrs.WcprofOpKindAttr:
 			if attr.Value.AsString() == wcprof.OpKindLazy.String() {

@@ -45,7 +45,6 @@ import (
 	"github.com/dagger/dagger/engine/session/git"
 	"github.com/dagger/dagger/engine/session/h2c"
 	"github.com/dagger/dagger/engine/session/pipe"
-	"github.com/dagger/dagger/engine/session/prompt"
 	"github.com/dagger/dagger/engine/session/store"
 	"github.com/dagger/dagger/engine/session/terminal"
 	"github.com/dagger/dagger/engine/slog"
@@ -124,6 +123,7 @@ type Client struct {
 
 type sessionHandler interface {
 	RegisterNestedClientTransportForExec(ctx context.Context, metadata *engine.ClientMetadata, parentClientID, attachablesClientID string, fromExecHelper bool) (*engine.NestedClientTransport, error)
+	RegisterNestedCLITransportForExec(ctx context.Context, metadata *engine.ClientMetadata, parentClientID string) (*engine.NestedClientTransport, error)
 	ExpectNestedExecAttachables(sessionID, attachablesClientID string) (fail func(error), done func(), err error)
 	ServeHTTPToNestedClient(w http.ResponseWriter, r *http.Request, transport *engine.NestedClientTransport, metadata *engine.ClientMetadata, callerClientID string, inertAttachables bool, moduleContext dagql.AnyObjectResult, functionCall dagql.Typed)
 	ServeHTTPToNewSession(w http.ResponseWriter, r *http.Request)
@@ -296,8 +296,9 @@ func (c *Client) ListenHostToContainer(
 	}
 
 	err = listener.Send(&h2c.ListenRequest{
-		Addr:     hostListenAddr,
-		Protocol: proto,
+		Addr:       hostListenAddr,
+		Protocol:   proto,
+		CloseWrite: true,
 	})
 	if err != nil {
 		err = fmt.Errorf("failed to send listen request: %w", err)
@@ -314,7 +315,16 @@ func (c *Client) ListenHostToContainer(
 
 	conns := map[string]net.Conn{}
 	connsL := &sync.Mutex{}
-	sendL := &sync.Mutex{}
+	var sendL sync.Mutex
+	closing := false
+	send := func(req *h2c.ListenRequest) error {
+		sendL.Lock()
+		defer sendL.Unlock()
+		if closing {
+			return nil
+		}
+		return listener.Send(req)
+	}
 
 	wg := new(sync.WaitGroup)
 	wg.Add(2)
@@ -358,6 +368,13 @@ func (c *Client) ListenHostToContainer(
 				continue
 			}
 
+			if res.GetCloseWrite() {
+				if cw, ok := conn.(interface{ CloseWrite() error }); ok {
+					_ = cw.CloseWrite()
+				}
+				continue
+			}
+
 			if !found {
 				// Only the initial, empty announcement opens a connection.
 				// Data can still arrive after its upstream has closed; it must
@@ -368,12 +385,7 @@ func (c *Client) ListenHostToContainer(
 				conn, err = c.Dialer.DialContext(ctx, proto, upstream)
 				if err != nil {
 					slog.WarnContext(ctx, "failed to dial", "proto", proto, "upstream", upstream, "err", err)
-					sendL.Lock()
-					err = listener.Send(&h2c.ListenRequest{
-						ConnId: connID,
-						Close:  true,
-					})
-					sendL.Unlock()
+					err = send(&h2c.ListenRequest{ConnId: connID, Close: true})
 					if err != nil {
 						return
 					}
@@ -402,30 +414,13 @@ func (c *Client) ListenHostToContainer(
 						delete(conns, connID)
 						connsL.Unlock()
 
-						sendL.Lock()
-						err := listener.Send(&h2c.ListenRequest{ConnId: connID, Close: true})
-						sendL.Unlock()
+						err := send(&h2c.ListenRequest{ConnId: connID, Close: true})
 						if err != nil {
 							cancel(fmt.Errorf("send tunnel close: %w", err))
 						}
 					}()
 
-					data := make([]byte, 32*1024)
-					for {
-						n, readErr := conn.Read(data)
-						if n > 0 {
-							sendL.Lock()
-							err := listener.Send(&h2c.ListenRequest{ConnId: connID, Data: data[:n]})
-							sendL.Unlock()
-							if err != nil {
-								cancel(fmt.Errorf("send tunnel data: %w", err))
-								return
-							}
-						}
-						if readErr != nil {
-							return
-						}
-					}
+					sendTunnelData(conn, connID, send, cancel)
 				}()
 			}
 
@@ -440,11 +435,38 @@ func (c *Client) ListenHostToContainer(
 		}
 	}()
 
-	return listenRes, func() error {
-		cancel(errors.New("listen host to container done"))
+	return listenRes, sync.OnceValue(func() error {
+		// EOF tells the host to close its listener. Its reply ends the
+		// receive loop only after the port is free. Bound the wait in case
+		// either side is blocked writing to an unresponsive peer.
+		timer := time.AfterFunc(time.Second, func() {
+			cancel(errors.New("timed out closing host listener"))
+		})
+		defer timer.Stop()
+		sendL.Lock()
+		closing = true
+		_ = listener.CloseSend()
+		sendL.Unlock()
 		wg.Wait()
 		return nil
-	}, nil
+	}), nil
+}
+
+// A read error ends only this connection. A send error breaks the shared stream.
+func sendTunnelData(conn net.Conn, connID string, send func(*h2c.ListenRequest) error, cancel context.CancelCauseFunc) {
+	data := make([]byte, 32*1024)
+	for {
+		n, readErr := conn.Read(data)
+		if n > 0 {
+			if err := send(&h2c.ListenRequest{ConnId: connID, Data: data[:n]}); err != nil {
+				cancel(fmt.Errorf("send tunnel data: %w", err))
+				return
+			}
+		}
+		if readErr != nil {
+			return
+		}
+	}
 }
 
 func (c *Client) GetCredential(ctx context.Context, protocol, host, path string) (*git.CredentialInfo, error) {
@@ -474,46 +496,6 @@ func (c *Client) GetCredential(ctx context.Context, protocol, host, path string)
 	default:
 		return nil, fmt.Errorf("unexpected response type")
 	}
-}
-
-func (c *Client) PromptAllowLLM(ctx context.Context, moduleRepoURL string) error {
-	// the flag hasn't allowed this LLM call, so prompt the user
-	caller, err := c.GetMainClientCaller(ctx)
-	if err != nil {
-		return fmt.Errorf("failed to get main client caller to prompt for allow llm: %w", err)
-	}
-
-	response, err := prompt.NewPromptClient(caller.Conn()).PromptBool(ctx, &prompt.BoolRequest{
-		Title:         "Allow LLM access?",
-		Prompt:        fmt.Sprintf("Remote module **%s** attempted to access the LLM API. Allow it?", moduleRepoURL),
-		PersistentKey: "allow_llm:" + moduleRepoURL,
-		Default:       false, // TODO: default to true?
-	})
-	if err != nil {
-		return fmt.Errorf("failed to prompt user for LLM API access from %s: %w", moduleRepoURL, err)
-	}
-	if response.Response {
-		return nil
-	}
-
-	return fmt.Errorf("module %s was denied LLM access; pass --allow-llm=%s or --allow-llm=all to allow", moduleRepoURL, moduleRepoURL)
-}
-
-func (c *Client) PromptHumanHelp(ctx context.Context, title, question string) (string, error) {
-	caller, err := c.GetMainClientCaller(ctx)
-	if err != nil {
-		return "", fmt.Errorf("failed to get main client caller to prompt user for human help: %w", err)
-	}
-
-	response, err := prompt.NewPromptClient(caller.Conn()).PromptString(ctx, &prompt.StringRequest{
-		Title:   title,
-		Prompt:  question,
-		Default: "The user did not respond.",
-	})
-	if err != nil {
-		return "", fmt.Errorf("failed to prompt user for human help: %w", err)
-	}
-	return response.Response, nil
 }
 
 func (c *Client) GetGitConfig(ctx context.Context, checkoutPath ...string) ([]*git.GitConfigEntry, error) {
@@ -629,6 +611,10 @@ func (c *Client) GitCheckoutState(ctx context.Context, checkoutPath string) (str
 // request named, and has no BundlePath when that leaves nothing; Refs then
 // lists the checkout's branch and tag refs, since the bundle may not carry
 // them all.
+//
+// Shallow lists the commits at which the history of a shallow clone is cut:
+// the bundle holds none of their parents. The pack of a shallow checkout is
+// never relative to haves.
 type GitCheckoutPack struct {
 	HeadSHA           string
 	HeadRef           string
@@ -640,6 +626,7 @@ type GitCheckoutPack struct {
 	HasRemoteMetadata bool
 	RelativeToHaves   bool
 	Refs              []*git.CheckoutRef
+	Shallow           []string
 }
 
 // Close releases the checkout bundle owned by pack.
@@ -766,6 +753,7 @@ func gitCheckoutPackFromMetadata(md *git.PackCheckoutMetadata) (*GitCheckoutPack
 		HasRemoteMetadata: md.HasRemoteMetadata,
 		RelativeToHaves:   md.RelativeToHaves,
 		Refs:              md.Refs,
+		Shallow:           md.Shallow,
 	}, nil
 }
 

@@ -53,6 +53,14 @@ type gitSchema struct {
 }
 
 func (s *gitSchema) Install(srv *dagql.Server) {
+	srv.InstallObject(dagql.NewClass[*core.GitHTTPAuthProvider](srv).View(serviceEndpointsView))
+	dagql.Fields[*core.Query]{
+		dagql.Func("gitHttpAuthProvider", gitHTTPAuthProvider).
+			View(serviceEndpointsView).
+			Doc("Use a server on this socket to obtain Git HTTP credentials on demand.").
+			Args(dagql.Arg("socket").Doc("A socket serving dagger.git.v1.GitHTTPAuth.")),
+	}.Install(srv)
+
 	dagql.Fields[*core.Query]{
 		dagql.NodeFunc("git", s.git).
 			WithInput(gitPerClientInput).
@@ -76,6 +84,7 @@ func (s *gitSchema) Install(srv *dagql.Server) {
 				dagql.Arg("httpAuthToken").Doc(`Secret used to populate the password during basic HTTP Authorization`),
 				dagql.Arg("httpAuthHeader").Doc(`Secret used to populate the Authorization HTTP header`),
 				dagql.Arg("experimentalServiceHost").Doc(`A service which must be started before the repo is fetched.`),
+				dagql.Arg("httpAuthProvider").View(serviceEndpointsView).Doc("Ask this provider for HTTP credentials for this remote. Cannot be combined with other authentication options."),
 			),
 		// Query.git is scoped per client because it discovers implicit inputs
 		// (credential helper tokens, the SSH agent socket, remote visibility)
@@ -94,6 +103,7 @@ func (s *gitSchema) Install(srv *dagql.Server) {
 
 	identifyWorkspaceResults(dagql.Fields[*core.GitRepository]{
 		dagql.NodeFunc("__sparseFiles", s.sparseFiles).FollowsFromInputs().
+			WithInput(core.GitCheckoutTimesInput).
 			View(AfterVersion("v1.0.0-beta.26")).
 			IsPersistable().
 			Doc(`(Internal-only) The given files of this repository, by object ID, with only those fetched.`).
@@ -353,9 +363,11 @@ func (s *gitSchema) Install(srv *dagql.Server) {
 		// Not declared to follow from its inputs: a full checkout holds every
 		// tag that points into its history (gitTreeFollowsFromInputs).
 		dagql.NodeFunc("__fullCheckout", s.fullCheckout).
+			WithInput(core.GitCheckoutTimesInput).
 			IsPersistable().
 			Doc(`(Internal-only) Materialize full history and Git metadata regardless of keepGitDir.`),
 		dagql.NodeFunc("__sparseWorkspaceTree", s.sparseWorkspaceTree).FollowsFromInputs().
+			WithInput(core.GitCheckoutTimesInput).
 			View(AfterVersion("v1.0.0-beta.26")).
 			IsPersistable().
 			Doc(`(Internal-only) The files of this ref that loading a workspace at it reads, with only those fetched.`).
@@ -363,6 +375,7 @@ func (s *gitSchema) Install(srv *dagql.Server) {
 				dagql.Arg("cwd").Doc("The workspace directory, from the repository's root."),
 			),
 		dagql.NodeFuncWithDynamicInputs("tree", s.tree, s.treeCacheKey).FollowsFromInputs().
+			WithInput(core.GitCheckoutTimesInput).
 			IsPersistable().
 			View(AllVersion).
 			Doc(`The filesystem tree at this ref.`).
@@ -521,6 +534,7 @@ func (s *gitSchema) Install(srv *dagql.Server) {
 				dagql.Arg("includePreRelease").Doc(`Include pre-release tags when choosing the latest tag.`),
 			),
 		dagql.NodeFuncWithDynamicInputs("tree", s.commitTree, s.commitTreeCacheKey).FollowsFromInputs().
+			WithInput(core.GitCheckoutTimesInput).
 			IsPersistable().
 			Doc(`The filesystem tree at this commit.`).
 			Args(
@@ -577,6 +591,18 @@ func (s *gitSchema) Install(srv *dagql.Server) {
 	}.Install(srv)
 }
 
+func gitHTTPAuthProvider(ctx context.Context, _ *core.Query, args struct{ Socket core.SocketID }) (*core.GitHTTPAuthProvider, error) {
+	srv, err := core.CurrentDagqlServer(ctx)
+	if err != nil {
+		return nil, err
+	}
+	sock, err := args.Socket.Load(ctx, srv)
+	if err != nil {
+		return nil, err
+	}
+	return &core.GitHTTPAuthProvider{AuthProviderSocket: core.AuthProviderSocket{Socket: sock}}, nil
+}
+
 type gitArgs struct {
 	URL string
 
@@ -599,7 +625,21 @@ type gitArgs struct {
 	// rather than client-specific paths). For instance, if the user provides an explicit
 	// SSHAuthSocket arg but using Host.unixSocket, this will be false and indicate we
 	// need to scope the cache key of the socket using Host._sshAuthSocket.
-	SSHAuthSocketScoped bool `name:"sshAuthSocketScoped" default:"false" internal:"true"`
+	SSHAuthSocketScoped bool                                       `name:"sshAuthSocketScoped" default:"false" internal:"true"`
+	HTTPAuthProvider    dagql.Optional[core.GitHTTPAuthProviderID] `name:"httpAuthProvider"`
+}
+
+func (args gitArgs) validateAuthProvider(remote *gitutil.GitURL) error {
+	if !args.HTTPAuthProvider.Valid {
+		return nil
+	}
+	if remote.Scheme != gitutil.HTTPProtocol && remote.Scheme != gitutil.HTTPSProtocol {
+		return fmt.Errorf("httpAuthProvider requires HTTP or HTTPS")
+	}
+	if args.HTTPAuthToken.Valid || args.HTTPAuthHeader.Valid || args.HTTPAuthUsername != "" || args.SSHAuthSocket.Valid || remote.User != nil {
+		return fmt.Errorf("httpAuthProvider cannot be combined with other credentials")
+	}
+	return nil
 }
 
 //nolint:gocyclo
@@ -644,6 +684,9 @@ func (s *gitSchema) git(ctx context.Context, parent dagql.ObjectResult[*core.Que
 	}
 
 	remote, err := gitutil.ParseURL(args.URL)
+	if errors.Is(err, gitutil.ErrUnknownProtocol) && args.HTTPAuthProvider.Valid {
+		remote, err = gitutil.ParseURL("https://" + args.URL)
+	}
 	if errors.Is(err, gitutil.ErrUnknownProtocol) {
 		candidates, candErr := gitutil.ParseCloneURL(args.URL)
 		if candErr != nil {
@@ -791,6 +834,9 @@ func (s *gitSchema) git(ctx context.Context, parent dagql.ObjectResult[*core.Que
 		})
 	}
 
+	if err := args.validateAuthProvider(remote); err != nil {
+		return inst, err
+	}
 	if remote.Scheme == gitutil.EntireProtocol && (args.HTTPAuthHeader.Valid || args.HTTPAuthUsername != "") {
 		return inst, fmt.Errorf("entire:// remotes authenticate with httpAuthToken alone; httpAuthHeader and httpAuthUsername are not supported")
 	}
@@ -804,83 +850,22 @@ func (s *gitSchema) git(ctx context.Context, parent dagql.ObjectResult[*core.Que
 			remote.User = url.User("git")
 		}
 
-		if args.SSHAuthSocket.Valid {
-			// A scoped socket is already an explicit, client-independent
-			// input; it is loaded by __gitRepository below.
-			if !args.SSHAuthSocketScoped {
-				var scopedSock dagql.ObjectResult[*core.Socket]
-				if err := srv.Select(ctx, srv.Root(), &scopedSock,
-					dagql.Selector{
-						Field: "host",
-					},
-					dagql.Selector{
-						Field: "_sshAuthSocket",
-						Args: []dagql.NamedInput{
-							{
-								Name:  "source",
-								Value: dagql.Opt(dagql.NewID[*core.Socket](sshAuthSocketID)),
-							},
-						},
-					},
-				); err != nil {
-					return inst, fmt.Errorf("failed to scope SSH auth socket: %w", err)
-				}
-				scopedSockID, err := scopedSock.ID()
-				if err != nil {
-					return inst, fmt.Errorf("scoped ssh auth socket ID: %w", err)
-				}
+		if args.SSHAuthSocket.Valid && args.SSHAuthSocketScoped {
+			break
+		}
 
-				// reinvoke this API with the scoped socket as an explicit arg so it shows up in the DAG
-				selectArgs := []dagql.NamedInput{
-					{
-						Name:  "url",
-						Value: dagql.NewString(remote.String()),
+		var scopedSock dagql.ObjectResult[*core.Socket]
+		if args.SSHAuthSocket.Valid {
+			if err := srv.Select(ctx, srv.Root(), &scopedSock,
+				dagql.Selector{Field: "host"},
+				dagql.Selector{
+					Field: "_sshAuthSocket",
+					Args: []dagql.NamedInput{
+						{Name: "source", Value: dagql.Opt(dagql.NewID[*core.Socket](sshAuthSocketID))},
 					},
-					{
-						Name:  "sshAuthSocket",
-						Value: dagql.Opt(dagql.NewID[*core.Socket](scopedSockID)),
-					},
-					{
-						Name:  "sshAuthSocketScoped",
-						Value: dagql.NewBoolean(true),
-					},
-				}
-				if args.Commit != "" {
-					selectArgs = append(selectArgs, dagql.NamedInput{
-						Name:  "commit",
-						Value: dagql.NewString(args.Commit),
-					})
-				}
-				if args.Ref != "" {
-					selectArgs = append(selectArgs, dagql.NamedInput{
-						Name:  "ref",
-						Value: dagql.NewString(args.Ref),
-					})
-				}
-				if args.KeepGitDir.Valid {
-					selectArgs = append(selectArgs, dagql.NamedInput{
-						Name:  "keepGitDir",
-						Value: dagql.Opt(args.KeepGitDir.Value),
-					})
-				}
-				if args.ExperimentalServiceHost.Valid {
-					selectArgs = append(selectArgs, dagql.NamedInput{
-						Name:  "experimentalServiceHost",
-						Value: dagql.Opt(dagql.NewID[*core.Service](experimentalServiceHostID)),
-					})
-				}
-				if args.SSHKnownHosts != "" {
-					selectArgs = append(selectArgs, dagql.NamedInput{
-						Name:  "sshKnownHosts",
-						Value: dagql.NewString(args.SSHKnownHosts),
-					})
-				}
-				err = srv.Select(ctx, parent, &inst, dagql.Selector{
-					Field: "git",
-					Args:  selectArgs,
-					View:  curCall.View,
-				})
-				return inst, err
+				},
+			); err != nil {
+				return inst, fmt.Errorf("failed to scope SSH auth socket: %w", err)
 			}
 		} else {
 			// No explicit socket: scope a default SSH auth socket from a client that
@@ -906,77 +891,55 @@ func (s *gitSchema) git(ctx context.Context, parent dagql.ObjectResult[*core.Que
 				break
 			}
 
-			// Scope that client's default SSH auth socket and reinvoke so it appears in the DAG.
-			var scopedSock dagql.ObjectResult[*core.Socket]
+			// Record the remote with the default socket: a recipe replayed by a
+			// client without an SSH agent of its own (a resumed agent's) asks
+			// the owner to lend theirs for it (see Host._sshAuthSocket).
 			if err := srv.Select(sshSocketCtx, srv.Root(), &scopedSock,
-				dagql.Selector{
-					Field: "host",
-				},
+				dagql.Selector{Field: "host"},
 				dagql.Selector{
 					Field: "_sshAuthSocket",
+					Args: []dagql.NamedInput{
+						{Name: "remote", Value: dagql.Opt(dagql.NewString(remote.String()))},
+					},
 				},
 			); err != nil {
 				return inst, fmt.Errorf("failed to select SSH auth socket: %w", err)
 			}
-			scopedSockID, err := scopedSock.ID()
-			if err != nil {
-				return inst, fmt.Errorf("scoped ssh auth socket ID: %w", err)
-			}
-
-			// reinvoke this API with the socket as an explicit arg so it shows up in the DAG
-			selectArgs := []dagql.NamedInput{
-				{
-					Name:  "url",
-					Value: dagql.NewString(remote.String()),
-				},
-				{
-					Name:  "sshAuthSocket",
-					Value: dagql.Opt(dagql.NewID[*core.Socket](scopedSockID)),
-				},
-				{
-					Name:  "sshAuthSocketScoped",
-					Value: dagql.NewBoolean(true),
-				},
-			}
-			if args.Commit != "" {
-				selectArgs = append(selectArgs, dagql.NamedInput{
-					Name:  "commit",
-					Value: dagql.NewString(args.Commit),
-				})
-			}
-			if args.Ref != "" {
-				selectArgs = append(selectArgs, dagql.NamedInput{
-					Name:  "ref",
-					Value: dagql.NewString(args.Ref),
-				})
-			}
-			if args.KeepGitDir.Valid {
-				selectArgs = append(selectArgs, dagql.NamedInput{
-					Name:  "keepGitDir",
-					Value: dagql.Opt(args.KeepGitDir.Value),
-				})
-			}
-			if args.ExperimentalServiceHost.Valid {
-				selectArgs = append(selectArgs, dagql.NamedInput{
-					Name:  "experimentalServiceHost",
-					Value: dagql.Opt(dagql.NewID[*core.Service](experimentalServiceHostID)),
-				})
-			}
-			if args.SSHKnownHosts != "" {
-				selectArgs = append(selectArgs, dagql.NamedInput{
-					Name:  "sshKnownHosts",
-					Value: dagql.NewString(args.SSHKnownHosts),
-				})
-			}
-			err = srv.Select(ctx, parent, &inst, dagql.Selector{
-				Field: "git",
-				Args:  selectArgs,
-				View:  curCall.View,
-			})
-			return inst, err
 		}
+
+		scopedSockID, err := scopedSock.ID()
+		if err != nil {
+			return inst, fmt.Errorf("scoped ssh auth socket ID: %w", err)
+		}
+
+		selectArgs := []dagql.NamedInput{
+			{Name: "url", Value: dagql.NewString(remote.String())},
+			{Name: "sshAuthSocket", Value: dagql.Opt(dagql.NewID[*core.Socket](scopedSockID))},
+			{Name: "sshAuthSocketScoped", Value: dagql.NewBoolean(true)},
+		}
+		if args.Commit != "" {
+			selectArgs = append(selectArgs, dagql.NamedInput{Name: "commit", Value: dagql.NewString(args.Commit)})
+		}
+		if args.Ref != "" {
+			selectArgs = append(selectArgs, dagql.NamedInput{Name: "ref", Value: dagql.NewString(args.Ref)})
+		}
+		if args.KeepGitDir.Valid {
+			selectArgs = append(selectArgs, dagql.NamedInput{Name: "keepGitDir", Value: dagql.Opt(args.KeepGitDir.Value)})
+		}
+		if args.ExperimentalServiceHost.Valid {
+			selectArgs = append(selectArgs, dagql.NamedInput{Name: "experimentalServiceHost", Value: dagql.Opt(dagql.NewID[*core.Service](experimentalServiceHostID))})
+		}
+		if args.SSHKnownHosts != "" {
+			selectArgs = append(selectArgs, dagql.NamedInput{Name: "sshKnownHosts", Value: dagql.NewString(args.SSHKnownHosts)})
+		}
+		err = srv.Select(ctx, parent, &inst, dagql.Selector{
+			Field: "git",
+			Args:  selectArgs,
+			View:  curCall.View,
+		})
+		return inst, err
 	case gitutil.HTTPProtocol, gitutil.HTTPSProtocol, gitutil.EntireProtocol:
-		if !args.HTTPAuthToken.Valid && !args.HTTPAuthHeader.Valid {
+		if !args.HTTPAuthProvider.Valid && !args.HTTPAuthToken.Valid && !args.HTTPAuthHeader.Valid {
 			// For HTTP and Entire refs, try to load client credentials from the git helper.
 			parentClientMetadata, err := parent.Self().NonModuleParentClientMetadata(ctx)
 			if err != nil {
@@ -1175,7 +1138,12 @@ func (creds implicitGitCredentials) repository(ctx context.Context) (inst dagql.
 // argument, so that it shows in the DAG.
 func (creds implicitGitCredentials) repositoryWithSecret(ctx context.Context, secretName string) (inst dagql.ObjectResult[*core.GitRepository], _ error) {
 	var authToken dagql.ObjectResult[*core.Secret]
-	if err := creds.srv.Select(creds.authCtx, creds.srv.Root(), &authToken,
+	// The client that gave the credentials is never a module, so the secret is
+	// made in the namespace of a client that is not one, as that client's own
+	// setSecret is. Without the mark, a module's call that asked for the
+	// repository would give it the module's namespace, which holds the commit
+	// the module was loaded at, since authCtx replaces only the metadata.
+	if err := creds.srv.Select(core.ContextWithNonModuleClientResource(creds.authCtx), creds.srv.Root(), &authToken,
 		dagql.Selector{
 			Field: "setSecret",
 			Args: []dagql.NamedInput{
@@ -1351,6 +1319,9 @@ func gitRepositoryNamedInputs(remote *gitutil.GitURL, args gitArgs, serviceID, s
 	if httpAuthTokenID != nil {
 		inputs = append(inputs, dagql.NamedInput{Name: "httpAuthToken", Value: dagql.Opt(dagql.NewID[*core.Secret](httpAuthTokenID))})
 	}
+	if args.HTTPAuthProvider.Valid {
+		inputs = append(inputs, dagql.NamedInput{Name: "httpAuthProvider", Value: dagql.Opt(args.HTTPAuthProvider.Value)})
+	}
 	if httpAuthHeaderID != nil {
 		inputs = append(inputs, dagql.NamedInput{Name: "httpAuthHeader", Value: dagql.Opt(dagql.NewID[*core.Secret](httpAuthHeaderID))})
 	}
@@ -1393,12 +1364,20 @@ func gitRepositoryWithoutHead(ctx context.Context, srv *dagql.Server, repo dagql
 			return inst, fmt.Errorf("http auth token: %w", err)
 		}
 	}
+	args := gitArgs{SSHKnownHosts: remote.SSHKnownHosts, HTTPAuthUsername: remote.AuthUsername}
+	if remote.AuthProvider.Self() != nil {
+		id, err := remote.AuthProvider.RecipeID(ctx)
+		if err != nil {
+			return inst, err
+		}
+		args.HTTPAuthProvider = dagql.Opt(dagql.NewID[*core.GitHTTPAuthProvider](id))
+	}
 	if remote.AuthHeader.Self() != nil {
 		if httpAuthHeaderID, err = remote.AuthHeader.RecipeID(ctx); err != nil {
 			return inst, fmt.Errorf("http auth header: %w", err)
 		}
 	}
-	args := gitArgs{SSHKnownHosts: remote.SSHKnownHosts, HTTPAuthUsername: remote.AuthUsername}
+
 	err = srv.Select(ctx, srv.Root(), &inst, dagql.Selector{
 		Field: "__gitRepository",
 		Args:  gitRepositoryNamedInputs(remote.URL, args, serviceID, sshAuthSocketID, httpAuthTokenID, httpAuthHeaderID),
@@ -1419,6 +1398,9 @@ func (s *gitSchema) gitRepository(ctx context.Context, parent dagql.ObjectResult
 	remote, err := gitutil.ParseURL(args.URL)
 	if err != nil {
 		return inst, fmt.Errorf("failed to parse Git URL: %w", err)
+	}
+	if err := args.validateAuthProvider(remote); err != nil {
+		return inst, err
 	}
 	if remote.Scheme == gitutil.SSHProtocol && remote.User == nil {
 		remote.User = url.User("git")
@@ -1445,9 +1427,10 @@ func (s *gitSchema) gitRepository(ctx context.Context, parent dagql.ObjectResult
 	}
 
 	var (
-		sshAuthSock    dagql.ObjectResult[*core.Socket]
-		httpAuthToken  dagql.ObjectResult[*core.Secret]
-		httpAuthHeader dagql.ObjectResult[*core.Secret]
+		sshAuthSock      dagql.ObjectResult[*core.Socket]
+		httpAuthToken    dagql.ObjectResult[*core.Secret]
+		httpAuthHeader   dagql.ObjectResult[*core.Secret]
+		httpAuthProvider dagql.ObjectResult[*core.GitHTTPAuthProvider]
 	)
 	if args.SSHAuthSocket.Valid {
 		sshAuthSock, err = args.SSHAuthSocket.Value.Load(ctx, srv)
@@ -1457,6 +1440,12 @@ func (s *gitSchema) gitRepository(ctx context.Context, parent dagql.ObjectResult
 	}
 	if args.HTTPAuthToken.Valid {
 		httpAuthToken, err = args.HTTPAuthToken.Value.Load(ctx, srv)
+		if err != nil {
+			return inst, err
+		}
+	}
+	if args.HTTPAuthProvider.Valid {
+		httpAuthProvider, err = args.HTTPAuthProvider.Value.Load(ctx, srv)
 		if err != nil {
 			return inst, err
 		}
@@ -1498,6 +1487,7 @@ func (s *gitSchema) gitRepository(ctx context.Context, parent dagql.ObjectResult
 		AuthUsername:  args.HTTPAuthUsername,
 		AuthToken:     httpAuthToken,
 		AuthHeader:    httpAuthHeader,
+		AuthProvider:  httpAuthProvider,
 		Services:      gitServices,
 		Platform:      parent.Self().Platform(),
 		Mirror:        mirror,
@@ -1543,6 +1533,11 @@ func calcGitContentDigest(gitRef *core.GitRef, args treeArgs) (digest.Digest, er
 		// The returned Directory may include or exclude .git based on both the
 		// repository keepGitDir option and tree(discardGitDir: ...).
 		strconv.FormatBool(keepsGitDir),
+
+		// How the checkout times its files. The same commit checked out by an
+		// engine that gave every file one fixed time has other times, and must
+		// not share a content digest, and so an equivalence class, with this one.
+		core.GitCheckoutTimesDigestEntry,
 	}
 
 	if keepsGitDir {
@@ -2265,23 +2260,11 @@ func (s *gitSchema) gitRefResult(ctx context.Context, parent dagql.ObjectResult[
 		dgstInputs = append(dgstInputs, "upstreamRemote", *repo.UpstreamRemote)
 	}
 	if localRepo, ok := repo.Backend.(*core.LocalGitRepository); ok {
-		// URL is empty for local repos, and a SHA alone doesn't identify the
-		// repository state it was resolved in: two checkouts at the same
-		// commit can differ in tags and remotes
-		dirDgst, err := localRepo.Directory.ContentPreferredDigest(ctx)
+		localInputs, err := localRepositoryDigestInputs(ctx, repo, localRepo)
 		if err != nil {
 			return inst, err
 		}
-		dgstInputs = append(dgstInputs, "localRepo", dirDgst.String())
-		if localRepo.Upstream.Self() != nil {
-			// The same storage can carry different authority to complete its
-			// history or reopen its remote. Keep the exact source recipe.
-			upstreamDigest, err := localRepo.Upstream.RecipeDigest(ctx)
-			if err != nil {
-				return inst, err
-			}
-			dgstInputs = append(dgstInputs, "upstreamCapability", upstreamDigest.String())
-		}
+		dgstInputs = append(dgstInputs, localInputs...)
 	}
 	if remoteRepo, ok := repo.Backend.(*core.RemoteGitRepository); ok {
 		dgstInputs = append(dgstInputs, "authUsername", remoteRepo.AuthUsername)
@@ -2290,6 +2273,13 @@ func (s *gitSchema) gitRefResult(ctx context.Context, parent dagql.ObjectResult[
 		}
 		if remoteRepo.AuthToken.Self() != nil {
 			dgstInputs = append(dgstInputs, "authToken", string(remoteRepo.AuthToken.Self().Handle))
+		}
+		if remoteRepo.AuthProvider.Self() != nil {
+			scope, err := remoteRepo.AuthProvider.ContentPreferredDigest(ctx)
+			if err != nil {
+				return inst, err
+			}
+			dgstInputs = append(dgstInputs, "authProvider", scope.String())
 		}
 		if remoteRepo.AuthHeader.Self() != nil {
 			dgstInputs = append(dgstInputs, "authHeader", string(remoteRepo.AuthHeader.Self().Handle))
@@ -2300,6 +2290,52 @@ func (s *gitSchema) gitRefResult(ctx context.Context, parent dagql.ObjectResult[
 		return inst, err
 	}
 	return inst, nil
+}
+
+// localRepositoryDigestInputs is what a ref or commit of a local repository is
+// identified by besides its SHA and remotes. The URL is empty there, and a SHA
+// alone doesn't identify the repository state it was resolved in: two checkouts
+// at the same commit can differ in tags and remotes, which refs, releaseTag and
+// ancestorReleaseTag depend on.
+func localRepositoryDigestInputs(ctx context.Context, repo *core.GitRepository, local *core.LocalGitRepository) ([]string, error) {
+	if local.CommittedCheckout {
+		// Its directory also differs with the checked-out branch and where
+		// HEAD is, which say nothing about another commit: take its tags alone.
+		remote, err := repo.LoadRemote(ctx)
+		if err != nil {
+			return nil, err
+		}
+		inputs := []string{"committedCheckout"}
+		for _, tag := range remote.Tags().Refs {
+			// An annotated tag's is the tag object, not only the commit.
+			inputs = append(inputs, string(tag.Digest()))
+		}
+		// A shallow clone holds less of a commit's history than a deeper
+		// clone of it, or than itself once deepened.
+		boundary, err := local.ShallowBoundary(ctx)
+		if err != nil {
+			return nil, err
+		}
+		for _, sha := range boundary {
+			inputs = append(inputs, "shallow:"+sha)
+		}
+		return inputs, nil
+	}
+	dirDgst, err := local.Directory.ContentPreferredDigest(ctx)
+	if err != nil {
+		return nil, err
+	}
+	inputs := []string{"localRepo", dirDgst.String()}
+	if local.Upstream.Self() != nil {
+		// The same storage can carry different authority to complete its
+		// history or reopen its remote. Keep the exact source recipe.
+		upstreamDigest, err := local.Upstream.RecipeDigest(ctx)
+		if err != nil {
+			return nil, err
+		}
+		inputs = append(inputs, "upstreamCapability", upstreamDigest.String())
+	}
+	return inputs, nil
 }
 
 type headArgs struct {
@@ -2484,6 +2520,20 @@ func (s *gitSchema) cleaned(ctx context.Context, parent dagql.ObjectResult[*core
 	if err != nil {
 		return inst, err
 	}
+	// A checkout read apart from its changes already has the tree they were
+	// applied to: nothing needs cleaning. Untracked nested repositories are
+	// not changes, and Git keeps them as it cleans, so a checkout with some is
+	// cleaned by Git, as is a workspace copy's, whose edits may add files Git
+	// keeps too.
+	if local.Committed.Self() != nil && !local.Edited {
+		nested, err := hasNestedRepositoryMarkers(ctx, srv, local)
+		if err != nil {
+			return inst, err
+		}
+		if !nested {
+			return local.Committed, nil
+		}
+	}
 	dir := &core.Directory{
 		Platform: query.Platform(),
 		Dir:      new(core.LazyAccessor[string, *core.Directory]),
@@ -2509,6 +2559,28 @@ func (s *gitSchema) cleaned(ctx context.Context, parent dagql.ObjectResult[*core
 	}
 	handedOff = true
 	return inst, nil
+}
+
+// hasNestedRepositoryMarkers reports whether the changes of a checkout hold the
+// markers that stand in for its untracked nested repositories, which the tree
+// they were applied to lacks. It reads them from the changes themselves.
+func hasNestedRepositoryMarkers(ctx context.Context, srv *dagql.Server, local *core.LocalGitRepository) (bool, error) {
+	committed, err := local.Committed.ID()
+	if err != nil {
+		return false, err
+	}
+	var changes dagql.ObjectResult[*core.Changeset]
+	if err := srv.Select(ctx, local.Directory, &changes, dagql.Selector{
+		Field: "changes",
+		Args:  []dagql.NamedInput{{Name: "from", Value: dagql.NewID[*core.Directory](committed)}},
+	}); err != nil {
+		return false, fmt.Errorf("changes of the checkout: %w", err)
+	}
+	paths, err := changes.Self().ComputePaths(ctx)
+	if err != nil {
+		return false, err
+	}
+	return slices.ContainsFunc(paths.Added, func(p string) bool { return strings.Contains(p, "/.git/") }), nil
 }
 
 func (s *gitSchema) uncommitted(ctx context.Context, parent dagql.ObjectResult[*core.GitRepository], args struct{}) (inst dagql.ObjectResult[*core.Changeset], _ error) {
@@ -2598,12 +2670,87 @@ func (s *gitSchema) asWorkspace(ctx context.Context, parent dagql.ObjectResult[*
 		return ws, err
 	}
 	var result dagql.ObjectResult[*core.Workspace]
-	err = srv.Select(ctx, ws, &result, dagql.Selector{Field: "withChanges", Args: []dagql.NamedInput{{Name: "changes", Value: dagql.NewID[*core.Changeset](id)}}})
-	return result, err
+	if err := srv.Select(ctx, ws, &result, dagql.Selector{Field: "withChanges", Args: []dagql.NamedInput{{Name: "changes", Value: dagql.NewID[*core.Changeset](id)}}}); err != nil {
+		return result, err
+	}
+	// The uncommitted changes may add or remove config and lock files, so the
+	// selection is that of the tree they leave, not of head's.
+	tree, err := workspaceRootfs(result.Self())
+	if err != nil {
+		return result, err
+	}
+	detected, err := detectWorkspaceFilesInDirectory(ctx, tree, result.Self().Cwd)
+	if err != nil {
+		return result, err
+	}
+	if detected.ConfigFile == result.Self().ConfigFile && detected.LockFile == result.Self().LockFile {
+		return result, nil
+	}
+	var selected dagql.ObjectResult[*core.Workspace]
+	err = srv.Select(ctx, result, &selected, dagql.Selector{Field: "withConfigPaths", Args: []dagql.NamedInput{
+		{Name: "configFile", Value: dagql.NewString(detected.ConfigFile)},
+		{Name: "lockFile", Value: dagql.NewString(detected.LockFile)},
+	}})
+	return selected, err
 }
 
 func (s *gitSchema) gitRefAsWorkspace(ctx context.Context, parent dagql.ObjectResult[*core.GitRef], args workspaceArgs) (dagql.ObjectResult[*core.Workspace], error) {
-	return syntheticWorkspaceFromGitRef(ctx, parent, args.Cwd)
+	committed, err := committedGitRef(ctx, parent)
+	if err != nil {
+		return dagql.ObjectResult[*core.Workspace]{}, err
+	}
+	if committed.Self() == nil {
+		return syntheticWorkspaceFromGitRef(ctx, parent, args.Cwd)
+	}
+	srv, err := core.CurrentDagqlServer(ctx)
+	if err != nil {
+		return dagql.ObjectResult[*core.Workspace]{}, err
+	}
+	var ws dagql.ObjectResult[*core.Workspace]
+	err = srv.Select(ctx, committed, &ws, dagql.Selector{Field: "asWorkspace", Args: []dagql.NamedInput{{Name: "cwd", Value: dagql.NewString(args.Cwd)}}})
+	return ws, err
+}
+
+// committedGitRef is ref in its repository without the uncommitted changes of
+// the checkout it was read from. A workspace of a ref has nothing uncommitted,
+// so one made of that ref is the same workspace whatever is, and, as that
+// repository's refs are identified apart from its branches and HEAD, whatever
+// they are. It is zero where the repository has no such state apart, or where
+// the ref has another name or commit in it.
+func committedGitRef(ctx context.Context, ref dagql.ObjectResult[*core.GitRef]) (none dagql.ObjectResult[*core.GitRef], _ error) {
+	if ref.Self().Ref == nil || ref.Self().Repo.Self() == nil {
+		return none, nil
+	}
+	repo := ref.Self().Repo.Self()
+	local, ok := repo.Backend.(*core.LocalGitRepository)
+	if !ok || local.Committed.Self() == nil {
+		return none, nil
+	}
+	srv, err := core.CurrentDagqlServer(ctx)
+	if err != nil {
+		return none, err
+	}
+	var committed dagql.ObjectResult[*core.GitRepository]
+	if err := srv.Select(ctx, local.Committed, &committed, dagql.Selector{
+		Field: "asGit",
+		Args:  []dagql.NamedInput{{Name: "committedCheckout", Value: dagql.NewBoolean(true)}},
+	}); err != nil {
+		return none, fmt.Errorf("committed repository: %w", err)
+	}
+	want := ref.Self().Ref
+	selector := dagql.Selector{Field: "ref", Args: []dagql.NamedInput{{Name: "name", Value: dagql.NewString(want.Name)}}}
+	if want.Name == "" {
+		// A detached HEAD has no name.
+		selector = dagql.Selector{Field: "head"}
+	}
+	var found dagql.ObjectResult[*core.GitRef]
+	if err := srv.Select(ctx, committed, &found, selector); err != nil {
+		return none, fmt.Errorf("committed repository ref %q: %w", want.Name, err)
+	}
+	if got := found.Self().Ref; got == nil || got.Name != want.Name || got.SHA != want.SHA {
+		return none, nil
+	}
+	return found, nil
 }
 
 type withAuthTokenArgs struct {
@@ -2681,6 +2828,9 @@ func (s *gitSchema) withAuthToken(ctx context.Context, parent *core.GitRepositor
 		return nil, err
 	}
 	if remote, ok := parent.Backend.(*core.RemoteGitRepository); ok {
+		if remote.AuthProvider.Self() != nil {
+			return nil, fmt.Errorf("httpAuthProvider cannot be combined with other credentials")
+		}
 		backend := &core.RemoteGitRepository{
 			URL:           remote.URL,
 			SSHKnownHosts: remote.SSHKnownHosts,
@@ -2712,6 +2862,9 @@ func (s *gitSchema) withAuthHeader(ctx context.Context, parent *core.GitReposito
 		return nil, err
 	}
 	if remote, ok := parent.Backend.(*core.RemoteGitRepository); ok {
+		if remote.AuthProvider.Self() != nil {
+			return nil, fmt.Errorf("httpAuthProvider cannot be combined with other credentials")
+		}
 		backend := &core.RemoteGitRepository{
 			URL:           remote.URL,
 			SSHKnownHosts: remote.SSHKnownHosts,
@@ -2936,23 +3089,11 @@ func (s *gitSchema) gitCommitResult(ctx context.Context, parent dagql.ObjectResu
 		dgstInputs = append(dgstInputs, "upstreamRemote", *repo.UpstreamRemote)
 	}
 	if localRepo, ok := repo.Backend.(*core.LocalGitRepository); ok {
-		// URL is empty for local repos, and a SHA alone doesn't identify the
-		// repository state it was resolved in: two checkouts at the same
-		// commit can differ in tags and remotes, which releaseTag and
-		// ancestorReleaseTag depend on
-		dirDgst, err := localRepo.Directory.ContentPreferredDigest(ctx)
+		localInputs, err := localRepositoryDigestInputs(ctx, repo, localRepo)
 		if err != nil {
 			return inst, err
 		}
-		dgstInputs = append(dgstInputs, "localRepo", dirDgst.String())
-		if localRepo.Upstream.Self() != nil {
-			// Commits retain the same source authority as refs.
-			upstreamDigest, err := localRepo.Upstream.RecipeDigest(ctx)
-			if err != nil {
-				return inst, err
-			}
-			dgstInputs = append(dgstInputs, "upstreamCapability", upstreamDigest.String())
-		}
+		dgstInputs = append(dgstInputs, localInputs...)
 	}
 	if remoteRepo, ok := repo.Backend.(*core.RemoteGitRepository); ok {
 		dgstInputs = append(dgstInputs, "authUsername", remoteRepo.AuthUsername)
@@ -2961,6 +3102,13 @@ func (s *gitSchema) gitCommitResult(ctx context.Context, parent dagql.ObjectResu
 		}
 		if remoteRepo.AuthToken.Self() != nil {
 			dgstInputs = append(dgstInputs, "authToken", string(remoteRepo.AuthToken.Self().Handle))
+		}
+		if remoteRepo.AuthProvider.Self() != nil {
+			scope, err := remoteRepo.AuthProvider.ContentPreferredDigest(ctx)
+			if err != nil {
+				return inst, err
+			}
+			dgstInputs = append(dgstInputs, "authProvider", scope.String())
 		}
 		if remoteRepo.AuthHeader.Self() != nil {
 			dgstInputs = append(dgstInputs, "authHeader", string(remoteRepo.AuthHeader.Self().Handle))

@@ -114,6 +114,16 @@ class Client extends Client\AbstractClient implements Client\IdAble, Node
     }
 
     /**
+     * Use a server on this socket to obtain Git HTTP credentials on demand.
+     */
+    public function gitHttpAuthProvider(Socket $socket): GitHTTPAuthProvider
+    {
+        $innerQueryBuilder = new \Dagger\Client\QueryBuilder('gitHttpAuthProvider');
+        $innerQueryBuilder->setArgument('socket', $socket);
+        return new \Dagger\GitHTTPAuthProvider($this->client, $this->queryBuilderChain->chain($innerQueryBuilder));
+    }
+
+    /**
      * Queries a Git repository.
      */
     public function git(
@@ -125,6 +135,7 @@ class Client extends Client\AbstractClient implements Client\IdAble, Node
         ?Secret $httpAuthToken = null,
         ?Secret $httpAuthHeader = null,
         ?Service $experimentalServiceHost = null,
+        ?GitHTTPAuthProvider $httpAuthProvider = null,
     ): GitRepository {
         $innerQueryBuilder = new \Dagger\Client\QueryBuilder('git');
         $innerQueryBuilder->setArgument('url', $url);
@@ -149,7 +160,20 @@ class Client extends Client\AbstractClient implements Client\IdAble, Node
         if (null !== $experimentalServiceHost) {
         $innerQueryBuilder->setArgument('experimentalServiceHost', $experimentalServiceHost);
         }
+        if (null !== $httpAuthProvider) {
+        $innerQueryBuilder->setArgument('httpAuthProvider', $httpAuthProvider);
+        }
         return new \Dagger\GitRepository($this->client, $this->queryBuilderChain->chain($innerQueryBuilder));
+    }
+
+    /**
+     * Use a server on this socket to obtain container registry credentials on demand.
+     */
+    public function containerRegistryAuthProvider(Socket $socket): ContainerRegistryAuthProvider
+    {
+        $innerQueryBuilder = new \Dagger\Client\QueryBuilder('containerRegistryAuthProvider');
+        $innerQueryBuilder->setArgument('socket', $socket);
+        return new \Dagger\ContainerRegistryAuthProvider($this->client, $this->queryBuilderChain->chain($innerQueryBuilder));
     }
 
     /**
@@ -174,6 +198,7 @@ class Client extends Client\AbstractClient implements Client\IdAble, Node
         ?Directory $source = null,
         ?CacheSharingMode $sharing = null,
         ?string $owner = '',
+        ?bool $mergeable = false,
     ): CacheVolume {
         $innerQueryBuilder = new \Dagger\Client\QueryBuilder('cacheVolume');
         $innerQueryBuilder->setArgument('key', $key);
@@ -185,6 +210,9 @@ class Client extends Client\AbstractClient implements Client\IdAble, Node
         }
         if (null !== $owner) {
         $innerQueryBuilder->setArgument('owner', $owner);
+        }
+        if (null !== $mergeable) {
+        $innerQueryBuilder->setArgument('mergeable', $mergeable);
         }
         return new \Dagger\CacheVolume($this->client, $this->queryBuilderChain->chain($innerQueryBuilder));
     }
@@ -262,6 +290,25 @@ class Client extends Client\AbstractClient implements Client\IdAble, Node
     }
 
     /**
+     * Ask the user a question.
+     *
+     * Nothing is asked until an answer is selected from the returned Prompt, in the terminal of the client running the session, which shows who asks: the agent, module and function, as the engine knows them.
+     *
+     * Answers are remembered for the session, per asking module, message and kind of answer (and, for a choice, the choices offered).
+     *
+     * A module function that asks is never reused for another call. Calls on an object it returns are cached by the function call, though: a function returning an object built from an answer should declare a per-session (or never) cache policy, so another session gets its own.
+     */
+    public function prompt(string $message, ?string $key = null): Prompt
+    {
+        $innerQueryBuilder = new \Dagger\Client\QueryBuilder('prompt');
+        $innerQueryBuilder->setArgument('message', $message);
+        if (null !== $key) {
+        $innerQueryBuilder->setArgument('key', $key);
+        }
+        return new \Dagger\Prompt($this->client, $this->queryBuilderChain->chain($innerQueryBuilder));
+    }
+
+    /**
      * Queries the host environment.
      */
     public function host(): Host
@@ -308,6 +355,25 @@ class Client extends Client\AbstractClient implements Client\IdAble, Node
     {
         $leafQueryBuilder = new \Dagger\Client\QueryBuilder('defaultPlatform');
         return new \Dagger\Platform((string)$this->queryLeaf($leafQueryBuilder, 'defaultPlatform'));
+    }
+
+    /**
+     * Allocate a socket listener and return its ID. The SDK registers the server separately.
+     */
+    public function socketListener(): SocketListener
+    {
+        $leafQueryBuilder = new \Dagger\Client\QueryBuilder('socketListener');
+        $id = $this->queryLeaf($leafQueryBuilder, 'socketListener');
+        return $this->client->loadObjectFromId(\Dagger\SocketListener::class, new \Dagger\Id((string)$id), 'SocketListener');
+    }
+
+    /**
+     * A service with no endpoints. Add endpoints with Service.withEndpoint.
+     */
+    public function service(): Service
+    {
+        $innerQueryBuilder = new \Dagger\Client\QueryBuilder('service');
+        return new \Dagger\Service($this->client, $this->queryBuilderChain->chain($innerQueryBuilder));
     }
 
     /**
@@ -503,6 +569,22 @@ class Client extends Client\AbstractClient implements Client\IdAble, Node
     {
         $innerQueryBuilder = new \Dagger\Client\QueryBuilder('llmContent');
         return new \Dagger\LLMContent($this->client, $this->queryBuilderChain->chain($innerQueryBuilder));
+    }
+
+    /**
+     * Look up a live agent by its runtime handle, in this session or any other session of the engine.
+     *
+     * The handle is the capability: any client of the engine that holds an agent's handle may address it, as published on its loop span as dagger.io/agent.id. Fails if the handle names no live agent: one that was never spawned or restored, or whose owning session has ended. An agent of this session is found first; otherwise a handle restored into more than one other session is ambiguous, and refused.
+     *
+     * The agent still lives in, and dies with, the session that spawned it: messages sent from here are consumed by its loop in that session, and traced there. The returned agent stays bound to that one instance; once its session ends, it names no live agent, even if another session restores the same handle. Verbs that exchange session-bound values with an agent of another session (seed, snapshot, reseed, notify across sessions) are not supported yet: read its conversation with messages, transcript, lastReply and tokenUsage instead. Blocking waits across sessions are not checked for deadlock cycles.
+     *
+     * Unlike LLM.agent, which reconstructs an agent value without checking it, this is the checked lookup.
+     */
+    public function agent(string $handle): Agent
+    {
+        $innerQueryBuilder = new \Dagger\Client\QueryBuilder('agent');
+        $innerQueryBuilder->setArgument('handle', $handle);
+        return new \Dagger\Agent($this->client, $this->queryBuilderChain->chain($innerQueryBuilder));
     }
 
     /**

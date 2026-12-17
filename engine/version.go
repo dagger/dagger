@@ -42,9 +42,9 @@ var (
 	// we will enable default function caching behavior.
 	MinimumDefaultFunctionCachingModuleVersion = "v0.19.4"
 
-	// CollectionItemChecksVersion is the first module version where collection
-	// checks no longer replace matching item checks during execution.
-	CollectionItemChecksVersion = "v1.0.0-beta.22"
+	// ServiceEndpointsVersion is the first API version where Service.endpoint
+	// takes an endpoint name, and Host.tunnel returns a HostTunnel.
+	ServiceEndpointsVersion = "v1.0.0-beta.33"
 
 	// MinimumDangV2ModuleVersion is the minimum module engine version whose
 	// Dang source defaults to Dang 2 (`.{ }` is dot-block application, `.{{ }}`

@@ -596,6 +596,33 @@ func (m *MyModule) Get(ctx context.Context) (string, error) {
 }
 ```
 
+### Read two results concurrently
+
+`dagger check` already runs independent checks in parallel. Inside a single function, start independent reads before waiting for either result. For example, this module function reads two report files and returns their contents in argument order. Add `golang.org/x/sync/errgroup` to the module with `go get golang.org/x/sync/errgroup` and import it alongside `context`.
+
+```go
+func (m *MyModule) Reports(ctx context.Context, lint, test *dagger.File) ([]string, error) {
+	group, ctx := errgroup.WithContext(ctx)
+	var lintText, testText string
+	group.Go(func() error {
+		var err error
+		lintText, err = lint.Contents(ctx)
+		return err
+	})
+	group.Go(func() error {
+		var err error
+		testText, err = test.Contents(ctx)
+		return err
+	})
+	if err := group.Wait(); err != nil {
+		return nil, err
+	}
+	return []string{lintText, testText}, nil
+}
+```
+
+Each goroutine writes a separate result. If either read fails, the group cancels the other read's context. `Wait` waits for both to finish and returns the first error.
+
 ### A larger example
 
 Real modules combine these pieces. This is adapted from Dagger's own `ruff` module (a Go SDK module in the Dagger repo). Note custom types, chaining, error returns, and the use of `dag.CurrentModule()` to reach the module's own source:
@@ -800,6 +827,8 @@ func (m *MyModule) Lint(ctx context.Context) error {
 	return err
 }
 ```
+
+To keep a report when a tool finds issues, separate the report function from the check. In the [Ruff example](#a-larger-example), `Report` runs Ruff with `--exit-zero` so lint findings do not prevent it from returning the JSON file. `Assert` reads that same report and returns an error for findings, unreadable output, or invalid JSON. A check should return the error from `Assert(ctx)`; calling `Report()` alone neither evaluates the file nor fails the check on findings.
 
 The pragma may be placed on its own line within the doc comment (a blank `//` line separates the human-readable description from the pragma, as shown above). Checks can also be declared on custom object types, so you can group them (for example a `Test` object with `Lint` and `Unit` checks).
 

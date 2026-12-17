@@ -85,14 +85,16 @@ func containerImageBlobFile(
 
 type ContainerFromImageRefLazy struct {
 	LazyState
-	Parent            dagql.ObjectResult[*Container]
-	CanonicalRef      string
-	Config            dockerspec.DockerOCIImageConfig
-	ImageRef          string
-	Platform          Platform
-	ResolveMode       serverresolver.ResolveMode
-	RegistryServices  ServiceBindings
-	RegistryTransport serverresolver.RegistryTransport
+	ContentDigest        digest.Digest
+	Parent               dagql.ObjectResult[*Container]
+	CanonicalRef         string
+	Config               dockerspec.DockerOCIImageConfig
+	ImageRef             string
+	Platform             Platform
+	ResolveMode          serverresolver.ResolveMode
+	RegistryServices     ServiceBindings
+	RegistryTransport    serverresolver.RegistryTransport
+	RegistryAuthProvider dagql.ObjectResult[*ContainerRegistryAuthProvider]
 }
 
 type dockerfileImageMetaResolver struct {
@@ -172,12 +174,20 @@ func (lazy *ContainerFromImageRefLazy) EvaluateContainerGroup(ctx context.Contex
 			if err := materializeContainerMetadataFromParent(ctx, container, lazy.Parent); err != nil {
 				return err
 			}
+			// The image's configuration replaces the parent's, and its strings are
+			// the recipe's and this container's, not the parent's.
 			container.Config = CloneContainerImageConfig(lazy.Config)
+			container.configShared = false
 			container.ImageRef = lazy.ImageRef
 			container.Platform = lazy.Platform
 			return nil
 		})
 	case ContainerLazyGroupWrite:
+		if host := container.PartHostBinding(); host != nil && lazy.ContentDigest != "" {
+			if err := host.SetContentDigestAfterEvaluation(ctx, lazy.ContentDigest); err != nil {
+				return err
+			}
+		}
 		return lazy.LazyState.EvaluateGroup(ctx, "Container.from", group, func(ctx context.Context) error {
 			query, err := CurrentQuery(ctx)
 			if err != nil {
@@ -193,40 +203,22 @@ func (lazy *ContainerFromImageRefLazy) EvaluateContainerGroup(ctx context.Contex
 			}
 			defer detach()
 
+			transport, err := WithRegistryAuth(ctx, lazy.RegistryTransport, lazy.RegistryAuthProvider, lazy.CanonicalRef, false)
+			if err != nil {
+				return err
+			}
 			pulled, err := rslvr.Pull(ctx, lazy.CanonicalRef, serverresolver.PullOpts{
 				Platform:          lazy.Platform.Spec(),
 				ResolveMode:       lazy.ResolveMode,
 				Network:           network,
-				RegistryTransport: lazy.RegistryTransport,
+				RegistryTransport: transport,
 			})
 			if err != nil {
 				return fmt.Errorf("pull image %q: %w", lazy.CanonicalRef, err)
 			}
 			defer pulled.Release(context.WithoutCancel(ctx))
 
-			rootfs, err := query.SnapshotManager().ImportImage(ctx, &bkcache.ImportedImage{
-				Ref:          pulled.Ref,
-				ManifestDesc: pulled.ManifestDesc,
-				ConfigDesc:   pulled.ConfigDesc,
-				Layers:       pulled.Layers,
-				Nonlayers:    pulled.Nonlayers,
-			}, bkcache.ImportImageOpts{
-				ImageRef:   pulled.Ref,
-				RecordType: bkclient.UsageRecordTypeRegular,
-			})
-			if err != nil {
-				return fmt.Errorf("import image %q: %w", lazy.CanonicalRef, err)
-			}
-			rootfsDir := &Directory{
-				Platform: container.Platform,
-				Services: slices.Clone(container.Services),
-				Dir:      new(LazyAccessor[string, *Directory]),
-				Snapshot: new(LazyAccessor[bkcache.ImmutableRef, *Directory]),
-			}
-			rootfsDir.SetPath("/")
-			rootfsDir.SetSnapshot(rootfs)
-			container.ensureFSAccessor().setValue(rootfsDir)
-			return nil
+			return container.ImportImage(ctx, query, pulled)
 		})
 	default:
 		return lazy.LazyState.EvaluateGroup(ctx, "Container.from", group, func(ctx context.Context) error {
@@ -235,12 +227,63 @@ func (lazy *ContainerFromImageRefLazy) EvaluateContainerGroup(ctx context.Contex
 	}
 }
 
+// Only groups that install the root filesystem can establish image identity.
+func deferPrivateImageContentDigest(ctx context.Context, operation Lazy[*Container], group dagql.LazyGroupKey) error {
+	if group != ContainerLazyGroupWrite && group != dagql.LazyGroupWhole {
+		return nil
+	}
+	from, ok := operation.(*ContainerFromImageRefLazy)
+	if !ok || from.ContentDigest == "" {
+		return nil
+	}
+	return dagql.PartTaskFromContext(ctx).SetContentDigestAfterEvaluation(from.ContentDigest)
+}
+
+// ImportImage installs the root filesystem while the caller holds the image lease.
+func (container *Container) ImportImage(ctx context.Context, query *Query, pulled *serverresolver.PulledImage) error {
+	rootfs, err := query.SnapshotManager().ImportImage(ctx, &bkcache.ImportedImage{
+		Ref:          pulled.Ref,
+		ManifestDesc: pulled.ManifestDesc,
+		ConfigDesc:   pulled.ConfigDesc,
+		Layers:       pulled.Layers,
+		Nonlayers:    pulled.Nonlayers,
+	}, bkcache.ImportImageOpts{
+		ImageRef:   pulled.Ref,
+		RecordType: bkclient.UsageRecordTypeRegular,
+	})
+	if err != nil {
+		return fmt.Errorf("import image %q: %w", pulled.Ref, err)
+	}
+	rootfsDir := &Directory{
+		Platform: container.Platform,
+		Services: slices.Clone(container.Services),
+		Dir:      new(LazyAccessor[string, *Directory]),
+		Snapshot: new(LazyAccessor[bkcache.ImmutableRef, *Directory]),
+	}
+	rootfsDir.SetPath("/")
+	rootfsDir.SetSnapshot(rootfs)
+	container.ensureFSAccessor().setValue(rootfsDir)
+	return nil
+}
+
 func (lazy *ContainerFromImageRefLazy) AttachDependencies(ctx context.Context, attach func(dagql.AnyResult) (dagql.AnyResult, error)) ([]dagql.AnyResult, error) {
 	parent, err := attachContainerResult(attach, lazy.Parent, "attach container from parent")
 	if err != nil {
 		return nil, err
 	}
 	attachments := []dagql.AnyResult{parent}
+	if lazy.RegistryAuthProvider.Self() != nil {
+		result, err := attach(lazy.RegistryAuthProvider)
+		if err != nil {
+			return nil, err
+		}
+		typed, ok := result.(dagql.ObjectResult[*ContainerRegistryAuthProvider])
+		if !ok {
+			return nil, fmt.Errorf("attach registry auth provider: unexpected result %T", result)
+		}
+		lazy.RegistryAuthProvider = typed
+		attachments = append(attachments, typed)
+	}
 	// From may run later, so keep the selected registry service with it.
 	for i := range lazy.RegistryServices {
 		binding := &lazy.RegistryServices[i]
@@ -264,14 +307,23 @@ func (lazy *ContainerFromImageRefLazy) EncodePersisted(ctx context.Context, enc 
 	if err != nil {
 		return nil, err
 	}
+	var providerID uint64
+	if lazy.RegistryAuthProvider.Self() != nil {
+		providerID, err = encodePersistedObjectRef(enc, lazy.RegistryAuthProvider, "container registry auth provider")
+		if err != nil {
+			return nil, err
+		}
+	}
 	return json.Marshal(persistedContainerFromLazy{
-		ParentResultID:    parentID,
-		CanonicalRef:      lazy.CanonicalRef,
-		Config:            CloneContainerImageConfig(lazy.Config),
-		ImageRef:          lazy.ImageRef,
-		Platform:          lazy.Platform,
-		RegistryServices:  services,
-		RegistryTransport: lazy.RegistryTransport,
+		ContentDigest:                lazy.ContentDigest,
+		RegistryAuthProviderResultID: providerID,
+		ParentResultID:               parentID,
+		CanonicalRef:                 lazy.CanonicalRef,
+		Config:                       CloneContainerImageConfig(lazy.Config),
+		ImageRef:                     lazy.ImageRef,
+		Platform:                     lazy.Platform,
+		RegistryServices:             services,
+		RegistryTransport:            lazy.RegistryTransport,
 	})
 }
 
@@ -328,6 +380,9 @@ func (container *Container) FromOCIStore(
 		container.Platform = rootPlatform
 	}
 	container.Config = loaded.Config.Config
+	// The imported image's configuration replaces the whole of the clone's, and its
+	// strings are this container's.
+	container.configShared = false
 	container.ImageRef = imageRef
 	// Holding an image, it is no longer the scratch container From may give a
 	// content digest: From keeps this config's environment.

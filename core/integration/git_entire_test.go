@@ -81,11 +81,9 @@ func (GitEntireSuite) TestEntireRemote(ctx context.Context, t *testctx.T) {
 			WithMountedFile("/usr/local/share/ca-certificates/entire-test-ca.crt", certs.caRootCert).
 			WithServiceBinding(fakeEntireClusterHost, clusterSvc)
 	})
-	engineSvc, err := core.NewQuery(c).Host().Tunnel(devEngineContainerAsService(devEngine)).Start(ctx)
+	engineSvc, endpoint, err := startTunnelURL(ctx, core.NewQuery(c), devEngineContainerAsService(devEngine), 0, "tcp")
 	require.NoError(t, err)
-	t.Cleanup(func() { _, _ = engineSvc.Stop(ctx) })
-	endpoint, err := engineSvc.Endpoint(ctx, core.ServiceEndpointOpts{Scheme: "tcp"})
-	require.NoError(t, err)
+	t.Cleanup(func() { _ = engineSvc.Stop(ctx) })
 	connectEngine := func() *dagger.Client {
 		client, err := dagger.Connect(ctx, dagger.WithRunnerHost(endpoint), dagger.WithLogOutput(testutil.ClientLogOutput(t)))
 		require.NoError(t, err)

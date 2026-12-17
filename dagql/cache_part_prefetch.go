@@ -44,9 +44,10 @@ func (l partPrefetchLane) String() string {
 }
 
 // partPrefetchConfig bounds prefetching offered parts: the size from which a
-// blob takes the large lane, each lane's workers, how many of a small job's
-// blobs download at once, the bytes it holds unconsumed, how long it holds
-// them, and how many accepted offers wait in each lane.
+// blob takes the large lane, each lane's workers, how many requests a large
+// job has in flight and how many of a small job's blobs download at once, the
+// bytes it holds unconsumed, how long it holds them, and how many accepted
+// offers wait in each lane.
 //
 // aheadOffer is the chain size from which an offer's jobs wait in the ahead
 // queue instead of their lanes' queues: nothing is dropped from it to make
@@ -60,25 +61,32 @@ type partPrefetchConfig struct {
 	largeBlob    int64
 	workers      int
 	smallWorkers int
-	smallStreams int
-	budget       int64
-	ttl          time.Duration
-	queue        int
-	aheadOffer   int64
-	aheadMax     int
+	// largeRequests bounds the requests a large-lane job has in flight at
+	// once, across its blobs: those of the blob being read, and of the next
+	// one, which starts once the blob's last range has its response. Each
+	// blob's own requests are bounded by partRangeConfig's streams. Zero is
+	// partStreams.
+	largeRequests int
+	smallStreams  int
+	budget        int64
+	ttl           time.Duration
+	queue         int
+	aheadOffer    int64
+	aheadMax      int
 }
 
 func defaultPartPrefetchConfig() partPrefetchConfig {
 	return partPrefetchConfig{
-		largeBlob:    8 << 20,
-		workers:      2,
-		smallWorkers: 2,
-		smallStreams: 8,
-		budget:       4 << 30,
-		ttl:          30 * time.Minute,
-		queue:        256,
-		aheadOffer:   256 << 20,
-		aheadMax:     4,
+		largeBlob:     8 << 20,
+		workers:       2,
+		smallWorkers:  2,
+		largeRequests: partStreams,
+		smallStreams:  8,
+		budget:        4 << 30,
+		ttl:           30 * time.Minute,
+		queue:         256,
+		aheadOffer:    256 << 20,
+		aheadMax:      4,
 	}
 }
 
@@ -1209,7 +1217,7 @@ func (p *partPrefetcher) run(ctx context.Context, job *partPrefetchJob) {
 	if current {
 		if gate := row.writerGate(); gate != nil {
 			gate.mu.Lock()
-			installed = gate.outputs[job.key].phase != PartPending
+			installed = gate.outputs.get(job.key).phase != PartPending
 			gate.mu.Unlock()
 		}
 	}
@@ -1337,9 +1345,10 @@ func (p *partPrefetcher) run(ctx context.Context, job *partPrefetchJob) {
 
 // fetch downloads job's wanted blobs, which run registered, and settles
 // each. The large lane downloads the blobs in order, each starting once the
-// one before it has started its last request, with the job's requests in
-// flight bounded by partStreams: a slow response at a blob's end leaves the
-// other streams to the next blob. The small lane downloads up to
+// one before it has made its last request (a blob on parallel ranges: once
+// that request has its response), with the job's requests in flight bounded
+// by largeRequests, or partStreams when none is set: a slow body at a blob's
+// end leaves the other streams to the next blob. The small lane downloads up to
 // smallStreams at once. After a failure, no blob starts, nor does one that
 // no offer wants any more. stats counts the job's requests and their time to
 // first byte, as an install's do; nil for a provider that isn't HTTP's. A
@@ -1358,6 +1367,9 @@ func (p *partPrefetcher) fetch(ctx context.Context, job *partPrefetchJob, record
 	if job.lane == partPrefetchSmall && p.cfg.smallStreams > 1 {
 		streams = p.cfg.smallStreams
 	}
+	if packs, ok := provider.(snapshots.PackProvider); ok && streams > 1 {
+		wanted = firstOfEachRead(wanted, packs)
+	}
 	var (
 		mu sync.Mutex
 		wg sync.WaitGroup
@@ -1365,7 +1377,11 @@ func (p *partPrefetcher) fetch(ctx context.Context, job *partPrefetchJob, record
 		frees = map[digest.Digest]func(){}
 	)
 	if parts, ok := provider.(*partContentProvider); ok && job.lane == partPrefetchLarge {
-		parts.requests = semaphore.NewWeighted(partStreams)
+		requests := p.cfg.largeRequests
+		if requests <= 0 {
+			requests = partStreams
+		}
+		parts.requests = semaphore.NewWeighted(int64(requests))
 		parts.claimed = func(d digest.Digest) {
 			mu.Lock()
 			free := frees[d]
@@ -1414,6 +1430,30 @@ func (p *partPrefetcher) fetch(ctx context.Context, job *partPrefetchJob, record
 	}
 	wg.Wait()
 	return blobs, bytes, stats, failure
+}
+
+// firstOfEachRead orders descs so that the first blob of each read of the
+// blob store comes before the second of any, each part in the order given. A
+// blob in a pack comes with the pack's other blobs, one read, so a job that
+// starts a pack's blobs one after another has few reads in flight, and the
+// engine's pack reads sit idle: with the first blob of each pack first, the
+// blobs in flight are different reads, and the later blobs of a pack find it
+// read already.
+func firstOfEachRead(descs []ocispecs.Descriptor, packs snapshots.PackProvider) []ocispecs.Descriptor {
+	read := map[digest.Digest]bool{}
+	first := make([]ocispecs.Descriptor, 0, len(descs))
+	var later []ocispecs.Descriptor
+	for _, desc := range descs {
+		if id, ok := packs.PackOf(desc.Digest); ok {
+			if read[id] {
+				later = append(later, desc)
+				continue
+			}
+			read[id] = true
+		}
+		first = append(first, desc)
+	}
+	return append(first, later...)
 }
 
 // wanted reports whether an offer still wants job's download of d.

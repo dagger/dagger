@@ -163,7 +163,7 @@ func engineClientContainer(ctx context.Context, t *testctx.T, c *dagger.Client, 
 	daggerCli := daggerCliFile(t, c)
 
 	cliBinPath := "/bin/dagger"
-	endpoint, err := devEngine.Endpoint(ctx, core.ServiceEndpointOpts{Port: 1234, Scheme: "tcp"})
+	endpoint, err := serviceEndpointURL(ctx, devEngine, 1234, "tcp")
 	require.NoError(t, err)
 	return core.NewQuery(c).Container().From(alpineImage).
 		WithServiceBinding("dev-engine", devEngine).
@@ -277,14 +277,12 @@ func (EngineSuite) TestNestedOnParentNetwork(ctx context.Context, t *testctx.T) 
 			"--network-cidr", network.DefaultCIDR,
 			"--oci-cni-pool-size", "1",
 		}))
-	tunnel, err := core.NewQuery(c).Host().Tunnel(parent).Start(ctx)
+	tunnel, endpoint, err := startTunnelURL(ctx, core.NewQuery(c), parent, 0, "tcp")
 	require.NoError(t, err)
 	t.Cleanup(func() {
-		_, _ = tunnel.Stop(context.WithoutCancel(ctx), core.ServiceStopOpts{Kill: true})
+		_ = tunnel.Stop(context.WithoutCancel(ctx))
 		_, _ = parent.Stop(context.WithoutCancel(ctx))
 	})
-	endpoint, err := tunnel.Endpoint(ctx, core.ServiceEndpointOpts{Scheme: "tcp"})
-	require.NoError(t, err)
 	onParent, err := dagger.Connect(ctx,
 		dagger.WithRunnerHost(endpoint),
 		dagger.WithLogOutput(testutil.ClientLogOutput(t)))
@@ -1074,11 +1072,9 @@ func (EngineSuite) TestMaxParallelism(ctx context.Context, t *testctx.T) {
 			cfg.Workers.OCI.MaxParallelism = maxParallelism
 			return cfg
 		}))
-		engineSvc, err := core.NewQuery(c).Host().Tunnel(devEngineContainerAsService(devEngine)).Start(ctx)
+		engineSvc, endpoint, err := startTunnelURL(ctx, core.NewQuery(c), devEngineContainerAsService(devEngine), 0, "tcp")
 		require.NoError(t, err)
-		t.Cleanup(func() { _, _ = engineSvc.Stop(ctx) })
-		endpoint, err := engineSvc.Endpoint(ctx, core.ServiceEndpointOpts{Scheme: "tcp"})
-		require.NoError(t, err)
+		t.Cleanup(func() { _ = engineSvc.Stop(ctx) })
 		nested := connect(ctx, t,
 			dagger.WithRunnerHost(endpoint),
 			dagger.WithLogOutput(testutil.ClientLogOutput(t)),
@@ -1217,8 +1213,21 @@ func (EngineSuite) TestPrometheusMetrics(ctx context.Context, t *testctx.T) {
 			"dagger_connected_clients":                    {},
 			"dagger_dagql_cache_entries":                  {},
 			"dagger_dagql_cache_metadata_estimated_bytes": {},
-			"dagger_local_cache_total_disk_size_bytes":    {},
-			"dagger_local_cache_entries":                  {},
+			// The terms the estimate is built from.
+			"dagger_dagql_cache_metadata_results":           {},
+			"dagger_dagql_cache_metadata_terms":             {},
+			"dagger_dagql_cache_metadata_class_slots":       {},
+			"dagger_dagql_cache_metadata_digests":           {},
+			"dagger_dagql_cache_metadata_edges":             {},
+			"dagger_dagql_cache_metadata_offer_owner_bytes": {},
+			"dagger_dagql_cache_metadata_payload_bytes":     {},
+			"dagger_dagql_cache_metadata_frame_bytes":       {},
+			"dagger_dagql_cache_metadata_external_bytes":    {},
+			// The parts of the external bytes.
+			"dagger_dagql_cache_metadata_external_snapshot_manager_bytes": {},
+			"dagger_dagql_cache_metadata_external_metadata_db_bytes":      {},
+			"dagger_local_cache_total_disk_size_bytes":                    {},
+			"dagger_local_cache_entries":                                  {},
 		}
 		foundMetrics := map[string]float64{}
 		lastMetrics = foundMetrics
@@ -1262,9 +1271,20 @@ func (EngineSuite) TestPrometheusMetrics(ctx context.Context, t *testctx.T) {
 					t.Logf("expected dagger_dagql_cache_entries >= 0, got %v", num)
 					validatedAll = false
 				}
-			case "dagger_dagql_cache_metadata_estimated_bytes":
+			case "dagger_dagql_cache_metadata_estimated_bytes",
+				"dagger_dagql_cache_metadata_results",
+				"dagger_dagql_cache_metadata_terms",
+				"dagger_dagql_cache_metadata_class_slots",
+				"dagger_dagql_cache_metadata_digests",
+				"dagger_dagql_cache_metadata_edges",
+				"dagger_dagql_cache_metadata_offer_owner_bytes",
+				"dagger_dagql_cache_metadata_payload_bytes",
+				"dagger_dagql_cache_metadata_frame_bytes",
+				"dagger_dagql_cache_metadata_external_bytes",
+				"dagger_dagql_cache_metadata_external_snapshot_manager_bytes",
+				"dagger_dagql_cache_metadata_external_metadata_db_bytes":
 				if num < 0 {
-					t.Logf("expected dagger_dagql_cache_metadata_estimated_bytes >= 0, got %v", num)
+					t.Logf("expected %s >= 0, got %v", metricName, num)
 					validatedAll = false
 				}
 			case "dagger_local_cache_total_disk_size_bytes":

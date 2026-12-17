@@ -19,7 +19,8 @@ import (
 
 type replayTunnelListener struct {
 	h2c.UnimplementedTunnelListenerServer
-	stream chan h2c.TunnelListener_ListenServer
+	stream  chan h2c.TunnelListener_ListenServer
+	release <-chan struct{}
 }
 
 func (s *replayTunnelListener) Listen(stream h2c.TunnelListener_ListenServer) error {
@@ -30,7 +31,10 @@ func (s *replayTunnelListener) Listen(stream h2c.TunnelListener_ListenServer) er
 		return err
 	}
 	s.stream <- stream
-	<-stream.Context().Done()
+	select {
+	case <-stream.Context().Done():
+	case <-s.release:
+	}
 	return nil
 }
 
@@ -39,7 +43,7 @@ type tunnelTestCaller struct{ conn *grpc.ClientConn }
 func (c tunnelTestCaller) Conn() *grpc.ClientConn { return c.conn }
 func (tunnelTestCaller) Supports(string) bool     { return true }
 
-func newReplayHostTunnel(t *testing.T, upstream string) (h2c.TunnelListener_ListenServer, func() error) {
+func newReplayHostTunnel(t *testing.T, upstream string, release <-chan struct{}) (h2c.TunnelListener_ListenServer, func() error) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	t.Cleanup(cancel)
@@ -47,7 +51,7 @@ func newReplayHostTunnel(t *testing.T, upstream string) (h2c.TunnelListener_List
 	require.NoError(t, err)
 	server := grpc.NewServer()
 	t.Cleanup(server.Stop)
-	peer := &replayTunnelListener{stream: make(chan h2c.TunnelListener_ListenServer, 1)}
+	peer := &replayTunnelListener{stream: make(chan h2c.TunnelListener_ListenServer, 1), release: release}
 	h2c.RegisterTunnelListenerServer(server, peer)
 	go func() { _ = server.Serve(listener) }()
 	cc, err := grpc.NewClient(listener.Addr().String(), grpc.WithTransportCredentials(insecure.NewCredentials()))
@@ -72,6 +76,24 @@ func newReplayHostTunnel(t *testing.T, upstream string) (h2c.TunnelListener_List
 	return <-peer.stream, closeTunnel
 }
 
+func TestHostTunnelCloseWaitsForListener(t *testing.T) {
+	release := make(chan struct{})
+	stream, closeTunnel := newReplayHostTunnel(t, "", release)
+	done := make(chan error, 1)
+	go func() { done <- closeTunnel() }()
+
+	// The host receives EOF before closing its port and returning from Listen.
+	_, err := stream.Recv()
+	require.ErrorIs(t, err, io.EOF)
+	select {
+	case <-done:
+		t.Fatal("tunnel stopped before the host released its port")
+	default:
+	}
+	close(release)
+	require.NoError(t, <-done)
+}
+
 func TestHostTunnelReusedConnectionID(t *testing.T) {
 	requests := make(chan string, 2)
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -81,7 +103,7 @@ func TestHostTunnelReusedConnectionID(t *testing.T) {
 	}))
 	defer upstream.Close()
 
-	stream, _ := newReplayHostTunnel(t, strings.TrimPrefix(upstream.URL, "http://"))
+	stream, _ := newReplayHostTunnel(t, strings.TrimPrefix(upstream.URL, "http://"), nil)
 	// Older listeners use RemoteAddr as their ID. A later TCP connection can
 	// reuse that address after the first connection has closed.
 	const connID = "127.0.0.1:45678"
@@ -121,7 +143,7 @@ func TestHostTunnelCloseUnblocksActiveConnections(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, upstream.(*net.TCPListener).SetDeadline(time.Now().Add(5*time.Second)))
 	t.Cleanup(func() { upstream.Close() })
-	stream, closeTunnel := newReplayHostTunnel(t, upstream.Addr().String())
+	stream, closeTunnel := newReplayHostTunnel(t, upstream.Addr().String(), nil)
 	require.NoError(t, stream.Send(&h2c.ListenResponse{ConnId: "active"}))
 	conn, err := upstream.Accept()
 	require.NoError(t, err)
@@ -163,7 +185,7 @@ func TestHostTunnelPeerCloseRetiresConnection(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, upstream.(*net.TCPListener).SetDeadline(time.Now().Add(5*time.Second)))
 	t.Cleanup(func() { upstream.Close() })
-	stream, _ := newReplayHostTunnel(t, upstream.Addr().String())
+	stream, _ := newReplayHostTunnel(t, upstream.Addr().String(), nil)
 	for range 2 {
 		require.NoError(t, stream.Send(&h2c.ListenResponse{ConnId: "peer"}))
 		conn, err := upstream.Accept()

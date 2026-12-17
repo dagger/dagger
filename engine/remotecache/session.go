@@ -100,6 +100,7 @@ func (s *session) serve() (bool, error) {
 	s.go_(s.lookups)
 	s.go_(s.settles)
 	s.go_(s.readies)
+	s.go_(s.volumeSaves)
 	s.go_(s.restorer.run)
 	<-s.ctx.Done()
 	return true, context.Cause(s.ctx)
@@ -207,6 +208,8 @@ func (s *session) dispatchBody(env protocol.Envelope, body any) {
 	case protocol.TypeRestore:
 		// Queued here, in the order restores arrive.
 		s.restorer.handleRestore(env)
+	case protocol.TypeFillVolumes:
+		s.go_(func() { s.handleFillVolumes(env) })
 	default:
 		s.go_(func() { s.replyError(env, fmt.Errorf("unexpected request %q", env.Type)) })
 	}

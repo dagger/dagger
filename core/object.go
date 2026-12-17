@@ -543,9 +543,11 @@ func (t *ModuleObjectType) CollectContent(ctx context.Context, value dagql.AnyRe
 		fieldTypeDef, ok := t.typeDef.FieldByOriginalName(k)
 		if !ok {
 			// this is a private field; do best-effort collection, because we don't
-			// have type hints for these, but the user may still store IDs in them
+			// have type hints for these, but the user may still store IDs in them,
+			// of the module's own objects among them: those are collected by
+			// their fields, as a public field of their type is.
 			if err := content.CollectKeyed(k, func() error {
-				return content.CollectUnknown(ctx, v)
+				return content.collectUnknown(ctx, v, t.mod)
 			}); err != nil {
 				return err
 			}
@@ -1421,6 +1423,14 @@ func (obj *ModuleObject) Install(ctx context.Context, dag *dagql.Server, opts ..
 		fields = append(fields, stateField)
 	}
 
+	if field, ok := obj.socketServerField(); ok {
+		for _, existing := range fields {
+			if existing.Spec.Name == "asSocket" {
+				return fmt.Errorf("%s.asSocket conflicts with the socket server field", obj.TypeDef.Name)
+			}
+		}
+		class.Install(field)
+	}
 	class.Install(fields...)
 	dag.InstallObject(class, installDirectives...)
 
@@ -1675,6 +1685,7 @@ func (obj *ModuleObject) installMainMethods(ctx context.Context, dag *dagql.Serv
 				},
 				dagql.Selector{
 					Field: methodName,
+					View:  CallerView(ctx),
 					Args:  orderedNamedInputs(methodArgs, args),
 				},
 			); err != nil {
@@ -1724,23 +1735,42 @@ func (obj *ModuleObject) functions(ctx context.Context, dag *dagql.Server) ([]da
 	for _, fn := range obj.TypeDef.Functions {
 		fun := fn.Self()
 		authored := fun
-		if fun.CheckReturnType.Self() != nil {
+		if fun.AuthoredReturnType.Self() != nil {
 			authored = fun.Clone()
-			authored.ReturnType = fun.CheckReturnType
+			authored.ReturnType = fun.AuthoredReturnType
 		}
 		field, err := objFun(ctx, obj.Module, obj.TypeDef, authored, dag)
 		if err != nil {
 			return nil, err
 		}
-		if fun.CheckReturnType.Self() == nil {
+		if fun.AuthoredReturnType.Self() == nil {
 			fields = append(fields, field)
 			continue
 		}
 		legacySpec := *field.Spec
-		legacySpec.ViewFilter = BeforeVersion("v1.0.0-0")
+		legacySpec.ViewFilter = BeforeVersion(fun.ProjectionVersion())
 		legacy := field
 		legacy.Spec = &legacySpec
 		fields = append(fields, legacy)
+
+		if fun.IsGenerator {
+			spec := *field.Spec
+			spec.Type = &Generator{}
+			spec.ViewFilter = AfterVersion(fun.ProjectionVersion())
+			spec.IsPersistable = false
+			fields = append(fields, dagql.Field[*ModuleObject]{
+				Spec: &spec,
+				Func: func(ctx context.Context, receiver dagql.ObjectResult[*ModuleObject], args map[string]dagql.Input, _ call.View) (dagql.AnyResult, error) {
+					// The generator holds no workspace: equal calls share it, so
+					// it would hold the first planner's. A caller's label of it
+					// holds that caller's (see Generator.__withWorkspace).
+					return dagql.NewObjectResultForCurrentCall(ctx, installed.orCurrent(ctx), &Generator{
+						Receiver: receiver, Function: fun.Name, Inputs: callInputs(args),
+					})
+				},
+			})
+			continue
+		}
 
 		// The check's body runs through this hidden field, keyed and cached
 		// like the function's own field, so a check whose inputs haven't
@@ -1786,28 +1816,36 @@ func (obj *ModuleObject) functions(ctx context.Context, dag *dagql.Server) ([]da
 		fields = append(fields, dagql.Field[*ModuleObject]{
 			Spec: &projectionSpec,
 			Func: func(ctx context.Context, receiver dagql.ObjectResult[*ModuleObject], args map[string]dagql.Input, _ call.View) (dagql.AnyResult, error) {
-				workspace, _ := WorkspaceFromContext(ctx)
 				// A check is planned again in a later session unless its
 				// workspace is identified by its content and its function is
-				// cached across sessions.
+				// cached across sessions. The check holds no workspace: equal
+				// calls share it, so it would hold the first planner's. A
+				// caller's label of it holds that caller's (see
+				// Check.__withAddress).
+				workspace, _ := WorkspaceFromContext(ctx)
 				if workspace.Self() == nil || !workspace.Self().HasContentIdentity() || dagql.CurrentCall(ctx).SessionBound() {
 					dagql.DeclinePersistence(ctx)
 				}
-				var inputs []CallInput
-				for name, value := range args {
-					inputs = append(inputs, CallInput{Name: name, Value: value})
-				}
-				sort.Slice(inputs, func(i, j int) bool { return inputs[i].Name < inputs[j].Name })
+				inputs := callInputs(args)
 				// Check is a core type, so any server with the core schema can
 				// wrap it.
 				return dagql.NewObjectResultForCurrentCall(ctx, installed.orCurrent(ctx), &Check{
 					Assertion: dagql.NonNull(dagql.String(fun.Description)),
-					Receiver:  receiver, Function: fun.Name, Inputs: inputs, Workspace: workspace, CacheTTL: field.Spec.TTL,
+					Receiver:  receiver, Function: fun.Name, Inputs: inputs, CacheTTL: field.Spec.TTL,
 				})
 			},
 		})
 	}
 	return fields, nil
+}
+
+func callInputs(args map[string]dagql.Input) []CallInput {
+	inputs := make([]CallInput, 0, len(args))
+	for name, value := range args {
+		inputs = append(inputs, CallInput{Name: name, Value: value})
+	}
+	sort.Slice(inputs, func(i, j int) bool { return inputs[i].Name < inputs[j].Name })
+	return inputs
 }
 
 func objField(mod dagql.ObjectResult[*Module], field *FieldTypeDef) (dagql.Field[*ModuleObject], error) {
@@ -1951,16 +1989,7 @@ func objFun(ctx context.Context, mod dagql.ObjectResult[*Module], objDef *Object
 				// server with the core schema can do.
 				Server: installed.orCurrent(ctx),
 			}
-			for name, val := range args {
-				opts.Inputs = append(opts.Inputs, CallInput{
-					Name:  name,
-					Value: val,
-				})
-			}
-			// NB: ensure deterministic order
-			sort.Slice(opts.Inputs, func(i, j int) bool {
-				return opts.Inputs[i].Name < opts.Inputs[j].Name
-			})
+			opts.Inputs = callInputs(args)
 
 			return modFun.Call(ctx, opts)
 		},

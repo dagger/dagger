@@ -29,6 +29,7 @@ import (
 
 	"github.com/dagger/dagger/dagql"
 	"github.com/dagger/dagger/engine/engineutil"
+	"github.com/dagger/dagger/engine/ripgrep"
 	telemetry "github.com/dagger/otel-go"
 )
 
@@ -78,14 +79,18 @@ var _ dagql.HasLazyEvaluation = (*File)(nil)
 var _ dagql.CachePayloadSizer = (*File)(nil)
 
 // CachePayloadBytes reports the blob contents and saved operation bytes the
-// file keeps in memory. A blob's contents stay after evaluation as its recipe.
+// file keeps in memory, and the part state of its row. A blob's contents stay
+// after evaluation as its recipe.
 func (file *File) CachePayloadBytes() int64 {
 	if file == nil {
 		return 0
 	}
+	// The part state is read first, because the gate's lock is taken in it and
+	// the sizer holds nothing when it takes it.
+	n := file.partHost.Load().StateBytes()
 	file.outputMu.RLock()
 	defer file.outputMu.RUnlock()
-	n := int64(len(file.lazyJSON))
+	n += int64(cap(file.lazyJSON)) + filesystemOutputBytes(file, file.Platform, file.Services, file.lazyKind, file.Lazy != nil)
 	if file.transferPending != nil {
 		n += int64(len(file.transferPending.LazyJSON))
 	}
@@ -1106,6 +1111,9 @@ func (file *File) WithReplaced(ctx context.Context, parent dagql.ObjectResult[*F
 		Pattern:   searchStr,
 		Literal:   true,
 		Multiline: strings.ContainsRune(searchStr, '\n'),
+		// Unbounded: every submatch counts below, and none of the results
+		// leave this function.
+		Budget: &ripgrep.Limits{},
 	}, false)
 	if err != nil {
 		return err
