@@ -12,14 +12,11 @@ import (
 )
 
 // DecodeSlots is how many layers an engine decodes at once: two for each
-// core it sees when it starts. Applying a layer is CPU work for the most part:
-// on a 4-core engine restoring a check's layers, a small layer applied
-// alone took under a millisecond, and while the cores were busy its time
-// grew with the number of layers applying beside it. A slot for each core
-// keeps the cores busy, and a second leaves room for the few large layers,
-// which hold their slots for seconds. The streams open at once are no more
-// than two for each slot: a layer being applied has its own stream open, and
-// a content blob it copies is read through a second.
+// core it sees when it starts, so that each core has a layer to apply and a
+// large layer, which holds its slot for long, leaves others for the rest. The
+// streams open at once are no more than two for each slot: a layer being
+// applied has its own stream open, and a content blob it copies is read
+// through a second.
 var DecodeSlots = 2 * runtime.NumCPU()
 
 // decodersKept is how many idle decoders are kept between streams: as many
@@ -35,10 +32,9 @@ var decoderMade = func(*zstd.Decoder) {}
 // 8 MB for the usual 8 MB window however small the stream is, and its block
 // decoders' buffers besides; a decoder reset onto the next stream keeps them.
 // Each stream being decoded has a decoder of its own, so streams decode at
-// once as they would with new decoders. A sync.Pool kept what an engine's
-// burst of layers had decoding at once, a decoder for each, until the second
-// collection after, and each core kept its own: 240 decoders and 1.3 GB of
-// live heap on an engine restoring a check's layers.
+// once as they would with new decoders. A sync.Pool would keep every decoder
+// a burst of streams used until the second collection after it was put, and
+// each core would make its own.
 var zstdDecoders = NewKept[zstd.Decoder](decodersKept)
 
 // DecompressStream is containerd's compression.DecompressStream: it detects
