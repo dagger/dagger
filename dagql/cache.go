@@ -4911,7 +4911,10 @@ type ongoingCall struct {
 	keptOverRemote         bool
 	keptOverRemoteMergedAt int64
 
-	waitCh                      chan struct{}
+	waitCh chan struct{}
+	// reuseDeclinedCh is closed when the resolver declines reuse
+	// (DeclineReuse), to release the callers that joined the call.
+	reuseDeclinedCh             chan struct{}
 	cancel                      context.CancelCauseFunc
 	waiters                     int
 	err                         error
@@ -5011,6 +5014,21 @@ func (c *Cache) retireOngoingCallLocked(oc *ongoingCall) {
 	if c.ongoingCalls[oc.callConcurrencyKeys] == oc {
 		delete(c.ongoingCalls, oc.callConcurrencyKeys)
 	}
+}
+
+// errJoinedCallDeclinedReuse tells a caller that joined a call whose resolver
+// declined reuse (DeclineReuse) that the call's result isn't its own: it runs
+// the call itself (getOrInitCallTakingOver).
+var errJoinedCallDeclinedReuse = errors.New("the call it joined declined reuse of its result")
+
+// releaseJoinersOfDeclinedReuse is the call's DeclineReuse: it takes oc out of
+// ongoingCalls, so no caller joins it from now on, and releases the callers
+// that joined it. Called once, by the resolver, so the channel closes once.
+func (c *Cache) releaseJoinersOfDeclinedReuse(oc *ongoingCall) {
+	c.callsMu.Lock()
+	defer c.callsMu.Unlock()
+	c.retireOngoingCallLocked(oc)
+	close(oc.reuseDeclinedCh)
 }
 
 // sharedWorkTakeoverError tells a waiter of a shared call to run the call again
@@ -8092,8 +8110,28 @@ func (c *Cache) getOrInitCallTakingOver(
 	profOp *wcprof.Op,
 	cr *callReads,
 ) (AnyResult, error) {
-	for takeovers := 0; ; takeovers++ {
-		res, err := c.getOrInitCallInner(ctx, sessionID, resolver, req, fn, profOp, cr)
+	attempt := req
+	for takeovers := 0; ; {
+		res, err := c.getOrInitCallInner(ctx, sessionID, resolver, attempt, fn, profOp, cr)
+		if errors.Is(err, errJoinedCallDeclinedReuse) {
+			// The call this one joined declined reuse of its result, which
+			// isn't this caller's own. It makes the call itself: a call that
+			// joins no other, so it can't be released again, and no part of
+			// the budget for the calls a removed session started.
+			own := *req
+			own.ConcurrencyKey = ""
+			attempt = &own
+			if ev := req.CacheEvidence; ev != nil {
+				// The new attempt decides again; the joined outcome was the
+				// first attempt's.
+				ev.Outcome = ""
+			}
+			continue
+		}
+		if attempt != req {
+			// What runs after the call reads the caller's request.
+			req.ReuseDeclined = attempt.ReuseDeclined
+		}
 		var takeover *sharedWorkTakeoverError
 		if !errors.As(err, &takeover) {
 			return res, err
@@ -8101,6 +8139,7 @@ func (c *Cache) getOrInitCallTakingOver(
 		if takeovers == maxSharedCallTakeovers {
 			return nil, fmt.Errorf("shared call takeover budget exhausted after %d foreign-session takeovers: %w", maxSharedCallTakeovers, takeover.err)
 		}
+		takeovers++
 	}
 }
 
@@ -8474,6 +8513,7 @@ func (c *Cache) getOrInitCallInner(
 		callConcurrencyKeys:     callConcKeys,
 		ttlSeconds:              req.TTL,
 		waitCh:                  make(chan struct{}),
+		reuseDeclinedCh:         make(chan struct{}),
 		cancel:                  cancel,
 		waiters:                 1,
 		clientScopeLease:        clientScopeLease,
@@ -8493,6 +8533,7 @@ func (c *Cache) getOrInitCallInner(
 		profSkip: req.ResultCall.ProfileSkip,
 	}
 	oc.sharedWorkCtx = context.WithValue(oc.sharedWorkCtx, ongoingCallContextKey{}, oc)
+	decline.raise = func() { c.releaseJoinersOfDeclinedReuse(oc) }
 	addWaitLocked(ctx, oc)
 	if req.IsPersistable {
 		oc.isPersistable.Store(true)
@@ -8734,9 +8775,17 @@ func (c *Cache) wait(
 	// cache layer because a telemetry-suppressed caller never enters AroundFunc,
 	// and absolute Unix nanos so the loader can rebase to the trace epoch.
 	otelWaitStartNS := time.Now().UnixNano()
+	// A caller that joined the call is released when the resolver declines
+	// reuse. The call's own caller isn't: its result is its own.
+	var released <-chan struct{}
+	if joined {
+		released = oc.reuseDeclinedCh
+	}
 	select {
 	case <-oc.waitCh:
 		completed = true
+	case <-released:
+		canceledErr = errJoinedCallDeclinedReuse
 	case <-ctx.Done():
 		canceledErr = context.Cause(ctx)
 	}
@@ -8749,6 +8798,14 @@ func (c *Cache) wait(
 		EmitOTelWait(ctx, oc.execSpanCtx, reason, otelWaitStartNS, time.Now().UnixNano())
 	}
 
+	if completed && joined && oc.persistDecline.isReuseDeclined() {
+		// The call finished as it declined reuse, before this caller was
+		// released: its outcome isn't this caller's either. Leaving through
+		// the path below, as a caller that stops waiting does, whatever the
+		// outcome was.
+		completed = false
+		canceledErr = errJoinedCallDeclinedReuse
+	}
 	if completed {
 		completionErr = oc.err
 	}
