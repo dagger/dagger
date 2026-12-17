@@ -202,7 +202,9 @@ type MatrixSuppliers struct {
 }
 
 // NewMatrixSuppliers reads the first types of matrices. coreType reports
-// whether a type name is a type of the core API, not a module's.
+// whether a type name is a type of the core API, not a module's. Without it
+// (nil) nothing tells a core type from a module's, so every module can supply
+// the matrices: an error in finding out must not shrink a listing.
 func NewMatrixSuppliers(matrices []string, coreType func(name string) bool) MatrixSuppliers {
 	var suppliers MatrixSuppliers
 	for _, matrix := range matrices {
@@ -211,7 +213,7 @@ func NewMatrixSuppliers(matrices []string, coreType func(name string) bool) Matr
 			continue
 		}
 		root, _, _ := strings.Cut(matrix, ".")
-		if coreType != nil && coreType(root) {
+		if coreType == nil || coreType(root) {
 			suppliers.any = true
 			continue
 		}

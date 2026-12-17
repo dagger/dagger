@@ -59,10 +59,14 @@ func TestMatrixSuppliers(t *testing.T) {
 		require.False(t, suppliers.Can(""))
 		require.False(t, suppliers.Can("--"))
 	})
-	t.Run("without a core type predicate every type is a module's", func(t *testing.T) {
+	t.Run("without a core type predicate every module can supply", func(t *testing.T) {
 		suppliers := NewMatrixSuppliers([]string{"File.verify"}, nil)
-		require.False(t, suppliers.Any())
-		require.True(t, suppliers.Can("fi"))
+		require.True(t, suppliers.Any())
+		suppliers = NewMatrixSuppliers([]string{"BetaThing.verify"}, nil)
+		require.True(t, suppliers.Any(), "a type that is no module's cannot be told from a core type")
+		suppliers = NewMatrixSuppliers([]string{"WorkspaceSDK.generate.stale"}, nil)
+		require.False(t, suppliers.Any(), "the workspace SDK matrices are known by name")
+		require.True(t, suppliers.None())
 	})
 }
 
@@ -83,7 +87,7 @@ func TestMatrixSuppliersFindEveryTypeOfAModule(t *testing.T) {
 					if typeName == "" {
 						continue
 					}
-					suppliers := NewMatrixSuppliers([]string{typeName + ".verify"}, nil)
+					suppliers := NewMatrixSuppliers([]string{typeName + ".verify"}, func(string) bool { return false })
 					require.True(t, suppliers.Can(name), "type %q of module %q (original name %q)", typeName, name, original)
 				}
 			}
