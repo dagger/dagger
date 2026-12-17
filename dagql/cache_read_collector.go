@@ -2186,7 +2186,7 @@ func (c *Cache) indexReadRecord(ctx context.Context, rc *ReadCollector, target *
 		return readUnrecorded{}, nil, evicted
 	}
 	return readUnrecorded{}, &callReadReport{
-		read:    c.captureReadTermLocked(term, time.Now().Unix()),
+		read:    c.captureReadTermLocked(term, c.clockNow().Unix()),
 		request: rc.request,
 		entry:   target.entryFrameLocked(),
 	}, evicted
