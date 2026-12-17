@@ -1124,6 +1124,35 @@ func (CollectionsSuite) TestMatrixIncludeKeepsTheModulesOfTheClient(ctx context.
 	require.Equal(t, []string{"dag://#ExtraA.verify"}, uris["matrix"])
 }
 
+// A path include that names an install keeps the module the client serves as
+// its main: the paths of the main begin with an item of the module, not with
+// its name, so a path that names the install docs can also be the main's own
+// docs check.
+func (CollectionsSuite) TestPathIncludeKeepsTheMainOfTheClient(ctx context.Context, t *testctx.T) {
+	c := connect(ctx, t)
+	module := func(name, source string) *core.Directory {
+		return core.NewQuery(c).Directory().
+			WithNewFile("dagger.json", `{"name":"`+name+`","sdk":{"source":"dang"}}`).
+			WithNewFile("main.dang", source)
+	}
+	base := goGitBase(t, c).
+		WithDirectory("/work", core.NewQuery(c).Directory().
+			WithNewFile("dagger.toml", "[modules.docs]\nsource = \"./docs\"\n").
+			WithDirectory("docs", module("docs", "\ntype Docs {\n  pub verify: Void @check {\n    null\n  }\n}\n"))).
+		WithDirectory("/provider", module("provider", "\ntype Provider {\n  pub docs: Void @check {\n    null\n  }\n}\n")).
+		WithWorkdir("/work").WithEnvVariable("NO_COLOR", "1")
+	result, err := base.WithExec([]string{"dagger", "--progress=plain", "-vvv", "query", "-m", "/provider"}, core.ContainerWithExecOpts{
+		Stdin: `{ currentWorkspace {
+  path: artifacts(include: ["docs"]) { items { uri } }
+  whole: artifacts { items { uri } }
+} }`,
+	}).Stdout(ctx)
+	require.NoError(t, err)
+	uris := matrixURIs(t, result)
+	require.Contains(t, uris["whole"], "dag://#Provider.docs", "the whole workspace lists the client's module")
+	require.ElementsMatch(t, []string{"dag://#Provider.docs", "dag://#Docs.verify"}, uris["path"])
+}
+
 // A setting names a File by the item type that the module's own collection
 // of Files was labelled by: ?file=one binds to the only collection of Files,
 // and the module that reads the setting evaluates it to the file's contents.

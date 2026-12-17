@@ -838,20 +838,27 @@ func (s *workspaceSchema) artifactDiscoveryInputs(ctx context.Context, parent da
 	if err != nil {
 		return nil, err
 	}
-	mods = includedWorkspaceModules(cfg, mods, load, supplies)
-	// A contextual module reads the settings of other modules (see
-	// workspacePolicyModules). They are loaded as the workspace loads its
-	// modules, from its own tree for a value, and their failures are not the
-	// discovery's, which only reads what their settings say.
-	if policy := workspacePolicyModules(cfg, load); len(policy) > 0 {
-		extra, _, err := s.workspaceTargetModules(ctx, parent, policy, core.ModuleLoadMetadata)
+	// Some modules load beside the included ones, quietly (their failures are
+	// not the discovery's):
+	//   - the workspace main, for an include of paths. Its paths do not begin
+	//     with its name, so a path that begins with another install's name can
+	//     be an item of the main. A matrix names its types, which the main's
+	//     paths do not change;
+	//   - the modules whose settings the listing of the included modules reads
+	//     (see workspacePolicyModules). They load as the workspace loads its
+	//     modules, from its own tree for a value.
+	var quiet []string
+	if len(matrices) == 0 {
+		quiet = workspaceMainInstalls(cfg, load)
+	}
+	quiet = append(quiet, workspacePolicyModules(cfg, load)...)
+	var extra []dagql.ObjectResult[*core.Module]
+	if len(quiet) > 0 {
+		slices.Sort(quiet)
+		quiet = slices.Compact(quiet)
+		extra, _, err = s.workspaceTargetModules(ctx, parent, quiet, core.ModuleLoadMetadata)
 		if err != nil {
 			return nil, err
-		}
-		for _, mod := range includedWorkspaceModules(cfg, extra, policy, nil) {
-			if !slices.ContainsFunc(mods, func(have dagql.ObjectResult[*core.Module]) bool { return have.Self().Name() == mod.Self().Name() }) {
-				mods = append(mods, mod)
-			}
 		}
 	}
 	mains, err := workspaceMainNames(ctx, parent.Self())
@@ -859,7 +866,38 @@ func (s *workspaceSchema) artifactDiscoveryInputs(ctx context.Context, parent da
 		return nil, err
 	}
 	withPendingProviderMains(cfg, mains)
+	// An include of paths keeps the main that is served already, such as the
+	// client's own, as it keeps the modules that can supply a matrix.
+	keep := supplies
+	if len(matrices) == 0 {
+		keep = func(name string) bool { return mains[name] }
+	}
+	mods = includedWorkspaceModules(cfg, mods, load, keep)
+	for _, mod := range includedWorkspaceModules(cfg, extra, quiet, nil) {
+		if !slices.ContainsFunc(mods, func(have dagql.ObjectResult[*core.Module]) bool { return have.Self().Name() == mod.Self().Name() }) {
+			mods = append(mods, mod)
+		}
+	}
 	return &artifactDiscoveryInputs{cfg: cfg, mods: mods, failures: failures, mains: mains}, nil
+}
+
+// workspaceMainInstalls names the installs that are the workspace main, besides
+// the modules the include patterns name. It is nil when the patterns select
+// every module.
+func workspaceMainInstalls(cfg *workspace.Config, include []string) []string {
+	wanted := overlayIncludedModuleNames(slices.Collect(maps.Keys(cfg.Modules)), include)
+	if wanted == nil {
+		return nil
+	}
+	providers := sdkProviderInstalls(cfg)
+	var names []string
+	for name, entry := range cfg.Modules {
+		if _, ok := wanted[canonicalOverlayModuleName(name)]; !ok && entry.Main && !slices.Contains(providers.builtin, name) {
+			names = append(names, name)
+		}
+	}
+	slices.Sort(names)
+	return names
 }
 
 // matrixModuleLoad is what a discovery loads for matrices, with the include

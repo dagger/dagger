@@ -929,9 +929,11 @@ func (ArtifactsSuite) TestInclude(ctx context.Context, t *testctx.T) {
 	}
 }
 
-// An include of paths and a matrix selects what each selects of the whole
-// workspace. A path can name an item of the workspace main, here docs/source of
-// provider, whose first segment is another install, docs.
+// An include selects what it selects of the whole workspace, whatever it is
+// made of. A path can name an item of the workspace main, here docs/source of
+// provider, whose first segment is another install, docs: the main's paths do
+// not begin with its name, so the discovery cannot leave the main out because
+// the include names another install.
 func (ArtifactsSuite) TestMixedPathAndMatrixInclude(ctx context.Context, t *testctx.T) {
 	c := connect(ctx, t)
 	source := artifactSource(c)
@@ -942,15 +944,33 @@ func (ArtifactsSuite) TestMixedPathAndMatrixInclude(ctx context.Context, t *test
 		WithNewFile("docs/dagger-module.toml", "name = \"docs\"\nengineVersion = \"v1.0.0-beta.20\"\n[runtime]\nsource = \"dang\"\n").
 		WithNewFile("docs/main.dang", "type Docs {\n  pub verify: Void @check {\n    null\n  }\n}\n").
 		AsWorkspace()
-	items, err := ws.Artifacts(core.WorkspaceArtifactsOpts{Include: []string{"docs/source", "dag://#Consumer.base"}}).Items(ctx)
-	require.NoError(t, err)
-	got := []string{}
-	for i := range items {
-		uri, err := items[i].URI(ctx)
+	uris := func(ctx context.Context, t *testctx.T, include ...string) []string {
+		t.Helper()
+		items, err := ws.Artifacts(core.WorkspaceArtifactsOpts{Include: include}).Items(ctx)
 		require.NoError(t, err)
-		got = append(got, uri)
+		got := []string{}
+		for i := range items {
+			uri, err := items[i].URI(ctx)
+			require.NoError(t, err)
+			got = append(got, uri)
+		}
+		return got
 	}
-	require.ElementsMatch(t, []string{"dag://#Provider.docs.source", "dag://#Consumer.base"}, got)
+
+	t.Run("a path and a matrix", func(ctx context.Context, t *testctx.T) {
+		require.ElementsMatch(t, []string{"dag://#Provider.docs.source", "dag://#Consumer.base"}, uris(ctx, t, "docs/source", "dag://#Consumer.base"))
+	})
+	t.Run("a path", func(ctx context.Context, t *testctx.T) {
+		require.ElementsMatch(t, []string{"dag://#Provider.docs.source"}, uris(ctx, t, "docs/source"))
+	})
+	t.Run("a path that selects the install of the same name", func(ctx context.Context, t *testctx.T) {
+		// docs:source names the docs install by its first segment, and the item of
+		// the workspace main whose path is docs/source.
+		require.ElementsMatch(t, []string{"dag://#Provider.docs.source"}, uris(ctx, t, "docs:source"))
+		got := uris(ctx, t, "docs")
+		require.Contains(t, got, "dag://#Provider.docs.source")
+		require.Contains(t, got, "dag://#Docs.verify")
+	})
 }
 
 func (ArtifactsSuite) TestWorkspaceBindingAndIDs(ctx context.Context, t *testctx.T) {

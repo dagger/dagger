@@ -476,3 +476,20 @@ func TestWithPendingProviderMains(t *testing.T) {
 	withPendingProviderMains(cfg, mains)
 	require.Empty(t, mains)
 }
+
+func TestWorkspaceMainInstalls(t *testing.T) {
+	cfg := &workspace.Config{
+		Modules: map[string]workspace.ModuleEntry{
+			"docs":    {},
+			"app":     {Main: true},
+			"builtin": {Source: "go", Main: true},
+			"lib":     {},
+		},
+		SDKs: map[string]workspace.SDKEntry{"go": {Module: "builtin"}},
+	}
+	require.Equal(t, []string{"app"}, workspaceMainInstalls(cfg, []string{"docs"}), "a main outside the include; a built-in SDK install is no module")
+	require.Equal(t, []string{"app"}, workspaceMainInstalls(cfg, []string{"docs:source"}), "an item of an install")
+	require.Empty(t, workspaceMainInstalls(cfg, []string{"app"}), "a main the include names loads as an included module")
+	require.Empty(t, workspaceMainInstalls(cfg, []string{"docs/source"}), "a path no install names selects every module")
+	require.Empty(t, workspaceMainInstalls(cfg, nil), "no include selects every module")
+}
