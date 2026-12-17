@@ -224,7 +224,7 @@ main = true
 		{Function: "fail-log-native", Fail: true},
 		{Function: "encapsulate"},
 		{Function: "fail-encapsulated", Fail: true},
-		{Function: "pending", Fail: true, RevealNoisySpans: true},
+		{Function: "pending", Fail: true, RevealNoisySpans: true, KeepWaited: true},
 		{Function: "list", Args: []string{"--dir", listDir}},
 		{Function: "object-lists"},
 		{Function: "nested-calls"},
@@ -345,15 +345,15 @@ main = true
 		{Name: "test-summary-call", Function: "test-summary", NoExpand: true, Fail: true, DBTest: testSummaryDB, OutputTest: testSummaryOutput},
 
 		// Used to be marked as flaky
-		{Function: "cached-execs"},
-		{Function: "use-cached-exec-service"},
+		{Function: "cached-execs", KeepWaited: true},
+		{Function: "use-cached-exec-service", KeepWaited: true},
 
 		// Python SDK tests
-		{Module: "./viztest/python", Function: "pending", Fail: true, RevealNoisySpans: true},
+		{Module: "./viztest/python", Function: "pending", Fail: true, RevealNoisySpans: true, KeepWaited: true},
 		{Module: "./viztest/python", Function: "custom-span"},
 
 		// TypeScript SDK tests
-		{Module: "./viztest/typescript", Function: "pending", Fail: true, RevealNoisySpans: true},
+		{Module: "./viztest/typescript", Function: "pending", Fail: true, RevealNoisySpans: true, KeepWaited: true},
 		{Module: "./viztest/typescript", Function: "custom-span"},
 		{Module: "./viztest/typescript", Function: "fail-log", Fail: true},
 		{Module: "./viztest/typescript", Function: "fail-effect", Fail: true},
@@ -576,6 +576,13 @@ type Example struct {
 	// Normalize output that renders an SDK's internals, such as its build for
 	// the default platform; see normalizeSDKOutput.
 	NormalizeSDK bool
+	// Keep the "⋯ waited X.Xs on …" that a row's duration gets once it spent a
+	// second or more blocked on other work. Run drops it from every other
+	// example, because the fixtures' work takes well under a second, and so
+	// whether a row waited a second or more depends only on how busy the
+	// engine is. An example sets KeepWaited when its fixture waits on purpose,
+	// such as on a sleep, and its golden shows the suffix.
+	KeepWaited bool
 }
 
 func (ex Example) Run(ctx context.Context, t *testctx.T, s TelemetrySuite) (string, *dagui.DB, *logRecorder) {
@@ -699,10 +706,20 @@ func (ex Example) Run(ctx context.Context, t *testctx.T, s TelemetrySuite) (stri
 		scrub.Stabilize(dropPortNotReadyWarnings(expected)),
 		nativePlatform,
 	)
+	out = ex.normalizeWaited(out)
 	if ex.NormalizeSDK {
 		out = normalizeSDKOutput(out, nativePlatform, !ex.NoExpand)
 	}
 	return out, db, logs
+}
+
+// normalizeWaited drops the "⋯ waited" suffix of a duration from out, unless
+// the example keeps it.
+func (ex Example) normalizeWaited(out string) string {
+	if ex.KeepWaited {
+		return out
+	}
+	return dropWaited(out)
 }
 
 // maxWarmups bounds the warm-ups of an example whose lockfile keeps changing.
