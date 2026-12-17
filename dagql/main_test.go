@@ -22,6 +22,29 @@ import (
 // once the calls have run.
 var uncheckedCaches sync.Map
 
+// checksCollection reports whether TestMain's check of the classes covers the
+// collection that has just ended on c. The collections that it counts are the
+// ones of the caches that are not in uncheckedCaches.
+//
+// One collection in 8 is checked, and past 8,192 slots, terms and entries one
+// in so many more, so that the checks cost about as much per collection
+// however large the e-graph grows. That keeps a test that times a cache's
+// calls as its e-graph grows from timing a check that grows with it, but not
+// from timing the check at all, so a test that compares two such times leaves
+// its cache out (uncheckedCaches). The package's tests make some 480,000
+// collections, so a gap that every test's collections leave is still checked
+// thousands of times.
+func checksCollection(collections *atomic.Uint64, c *Cache) bool {
+	if _, unchecked := uncheckedCaches.Load(c); unchecked {
+		return false
+	}
+	every := uint64(8)
+	if size := len(c.egraphParents) + len(c.egraphTerms) + len(c.resultsByID); size > 8192 && uint64(size/32) > every {
+		every = uint64(size / 32)
+	}
+	return collections.Add(1)%every == 0
+}
+
 // TestMain has every merge of the package's tests decided by both the
 // narrowed cycle search and the whole one it replaced, and fails the run if
 // any merge's two decisions differ. It also checks every blob-backed cache's
@@ -76,23 +99,7 @@ func TestMain(m *testing.M) {
 	if flag.Lookup("test.bench").Value.String() == "" {
 		var collections atomic.Uint64
 		testCollected = func(c *Cache) {
-			if _, unchecked := uncheckedCaches.Load(c); unchecked {
-				return
-			}
-			// One collection in 8 is checked, and past 8,192 slots, terms
-			// and entries one in so many more, so that the checks cost
-			// about as much per collection however large the e-graph
-			// grows. That keeps a test that times a cache's calls as its
-			// e-graph grows from timing a check that grows with it, but not
-			// from timing the check at all, so a test that compares two such
-			// times leaves its cache out (uncheckedCaches). The package's
-			// tests make some 480,000 collections, so a gap that every
-			// test's collections leave is still checked thousands of times.
-			every := uint64(8)
-			if size := len(c.egraphParents) + len(c.egraphTerms) + len(c.resultsByID); size > 8192 && uint64(size/32) > every {
-				every = uint64(size / 32)
-			}
-			if collections.Add(1)%every != 0 {
+			if !checksCollection(&collections, c) {
 				return
 			}
 			at := time.Now()
