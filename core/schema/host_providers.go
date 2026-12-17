@@ -22,6 +22,20 @@ const hostProviderView = dagql.ExactView("internal-host-provider")
 
 var hostProviderNames = []string{sockets.GitAuth, sockets.Mac, sockets.RegistryAuth}
 
+// Repeated calls must keep the same provider identity. Otherwise the same
+// image pull can describe a different service each time it is selected.
+// Use the held client scope, not mutable workspace metadata.
+var hostProviderOwner = dagql.ImplicitInput{
+	Name: "hostProviderOwner",
+	Resolver: func(ctx context.Context, _ map[string]dagql.Input) (dagql.Input, error) {
+		scope, ok := engine.ClientScopeFromContext(ctx)
+		if !ok || !scope.Lease().Held() {
+			return nil, status.Error(codes.PermissionDenied, "host providers require a current client scope")
+		}
+		return dagql.NewString(hashutil.HashStrings(scope.SessionID(), scope.ClientID()).String()), nil
+	},
+}
+
 // Compose through the ordinary service API. Each endpoint keeps its own
 // session resource dependency, even when separated from the service.
 func hostProviders(ctx context.Context, host dagql.ObjectResult[*core.Host], _ struct{}) (svc dagql.ObjectResult[*core.Service], err error) {

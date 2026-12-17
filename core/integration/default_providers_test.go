@@ -1,0 +1,97 @@
+package core
+
+import (
+	"context"
+	"crypto/rand"
+	"fmt"
+	"net"
+	"os"
+	"path/filepath"
+	"testing"
+
+	"dagger.io/dagger"
+	"dagger.io/dagger/core"
+	"dagger.io/dagger/engineconn/streams"
+	"github.com/dagger/dagger/engine/session/mac"
+	"github.com/dagger/testctx"
+	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+)
+
+func configuredProvider(ctx context.Context, t testing.TB, name string) (*dagger.Client, func(func(*grpc.Server))) {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = ln.Close() })
+	config := filepath.Join(t.TempDir(), "config.toml")
+	require.NoError(t, os.WriteFile(config, fmt.Appendf(nil, "[providers]\n%s = \"tcp://%s\"\n", name, ln.Addr()), 0600))
+	srv := grpc.NewServer()
+	t.Cleanup(srv.Stop)
+	c := connect(ctx, t, dagger.WithEnvironmentVariable("DAGGER_CONFIG", config))
+	return c, func(register func(*grpc.Server)) {
+		register(srv)
+		go func() { _ = srv.Serve(ln) }()
+	}
+}
+
+func (ServiceSuite) TestDefaultMacProvider(ctx context.Context, t *testctx.T) {
+	c, serve := configuredProvider(ctx, t, "mac")
+	dag := core.NewQuery(c)
+	studio := &testMacProvider{name: "studio"}
+	serve(func(s *grpc.Server) { mac.RegisterMachinesServer(s, studio) })
+	action := dag.Mac().WithExec([]string{"true"}, core.MacContainerWithExecOpts{DisableDaggerInDagger: true})
+	_, err := action.ID(ctx)
+	require.NoError(t, err)
+	require.Zero(t, studio.resolves.Load())
+	_, err = action.Stdout(ctx)
+	require.ErrorContains(t, err, "studio denied the lease")
+	require.Positive(t, studio.resolves.Load())
+
+	// A nested CLI has no provider config of its own. Its unmodified query
+	// follows the enclosing client's Mac provisioning route.
+	before := studio.resolves.Load()
+	nested := daggerCliBase(t, c).WithNewFile("/query.graphql", `{mac {withExec(args:["true"],disableDaggerInDagger:true) {stdout}}}`).
+		WithExec([]string{"dagger", "-m", "core", "api", "query", "--doc=/query.graphql"}, core.ContainerWithExecOpts{Expect: core.ReturnTypeFailure})
+	stderr, err := nested.Stderr(ctx)
+	require.NoError(t, err)
+	require.Contains(t, stderr, "studio denied the lease")
+	require.Greater(t, studio.resolves.Load(), before)
+}
+
+func (GitSuite) TestDefaultGitAuthProvider(ctx context.Context, t *testctx.T) {
+	c, serve := configuredProvider(ctx, t, "git-auth")
+	dag := core.NewQuery(c)
+	daemon, remote := gitServiceHTTPWithBranch(ctx, t, c, "", dag.Directory().WithNewFile("README.md", "private"), "main", "app", dag.SetSecret("target", "foobar"))
+	serve(func(s *grpc.Server) { streams.RegisterGitHTTPAuthServer(s, gitCredentialService{remote: remote}) })
+	content, err := dag.Git(remote, core.GitOpts{ExperimentalServiceHost: daemon}).Branch("main").Tree().File("README.md").Contents(ctx)
+	require.NoError(t, err)
+	require.Equal(t, "private", content)
+}
+
+type defaultRegistryServer struct {
+	streams.UnimplementedContainerRegistryAuthServer
+}
+
+func (defaultRegistryServer) GetRegistryCredential(_ context.Context, r *streams.RegistryCredentialRequest) (*streams.RegistryCredential, error) {
+	if r.Host != countingRegistryHost+":5000" || r.Repository != "dagger/manifest-cache" || r.Push {
+		return nil, status.Error(codes.PermissionDenied, "unexpected repository or operation")
+	}
+	return &streams.RegistryCredential{Username: "test", Password: "secret"}, nil
+}
+
+func (ContainerSuite) TestDefaultRegistryAuthProvider(ctx context.Context, t *testctx.T) {
+	c, serve := configuredProvider(ctx, t, "registry-auth")
+	serve(func(s *grpc.Server) { streams.RegisterContainerRegistryAuthServer(s, defaultRegistryServer{}) })
+	// Keep one instance alive across the push and pull. The test registry
+	// stores the new layer only in memory.
+	registry, err := countingOCIRegistryContainer(c).WithEnvVariable("LAYER_PASSWORD", "secret").AsService().Start(ctx)
+	require.NoError(t, err)
+	marker := rand.Text()
+	pushCountingOCIRegistryImage(ctx, t, c, registry, marker)
+	image := core.NewQuery(c).Container().From(countingRegistryRef, core.ContainerFromOpts{RegistryService: registry, Protocol: core.RegistryProtocolHttp})
+	data, err := image.File("/marker.txt").Contents(ctx)
+	require.NoError(t, err)
+	require.Equal(t, marker, data)
+}

@@ -1,0 +1,81 @@
+package client
+
+import (
+	"context"
+	"net"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/dagger/dagger/engine/session/mac"
+	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+)
+
+func TestDefaultProviderAddresses(t *testing.T) {
+	for _, addr := range []string{"unix:///tmp/mac.sock", "tcp://studio:4242", "tcp://[::1]:4242"} {
+		require.NoError(t, DefaultProviders{Mac: addr}.Validate(), addr)
+	}
+	for _, addr := range []string{"http://studio:80", "tcp://studio", "tcp://studio:0", "tcp://:123",
+		"tcp://host:65536", "tcp://host:30/name", "tcp://user@host:10", "tcp://host:10?secret",
+		"unix:relative", "unix://other/path", "unix:///tmp/%00", "unix:///tmp/file#frag"} {
+		err := DefaultProviders{GitAuth: addr}.Validate()
+		require.ErrorContains(t, err, "git-auth", addr)
+		require.NotContains(t, err.Error(), addr)
+	}
+}
+
+func TestDefaultProvidersRespectHostPolicy(t *testing.T) {
+	_, err := Connect(t.Context(), Params{DefaultProviders: DefaultProviders{Mac: "tcp://studio:4242"}, HostPolicy: &HostPolicy{}})
+	require.ErrorContains(t, err, "host policy does not allow provider sockets")
+}
+
+// Each test server only implements its own half of the protocol.
+type localMachineHost struct{ mac.VMHostAttachable }
+
+func (localMachineHost) Inventory(context.Context, *mac.MachineInventoryRequest) (*mac.MachineInventoryResponse, error) {
+	return &mac.MachineInventoryResponse{Warnings: []string{"local"}}, nil
+}
+func (localMachineHost) Close() error { return nil }
+
+type socketMachineHost struct {
+	mac.UnimplementedMachinesServer
+}
+
+func (socketMachineHost) Resolve(context.Context, *mac.Requirements) (*mac.Environment, error) {
+	return &mac.Environment{Id: "studio", Revision: "shared"}, nil
+}
+
+func TestDefaultProviderMacExecutionOnly(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	serve := func(register func(*grpc.Server)) *grpc.ClientConn {
+		t.Helper()
+		listener, err := net.Listen("unix", filepath.Join(t.TempDir(), "mac.sock"))
+		require.NoError(t, err)
+		server := grpc.NewServer()
+		register(server)
+		go func() { _ = server.Serve(listener) }()
+		t.Cleanup(server.Stop)
+		conn, err := providerConn("unix://" + listener.Addr().String())
+		require.NoError(t, err)
+		return conn
+	}
+	upstream := serve(func(s *grpc.Server) { mac.RegisterMachinesServer(s, &socketMachineHost{}) })
+	provider := mac.WithExecutionSocket(localMachineHost{}, upstream)
+	defer provider.Close()
+	session := serve(provider.Register)
+	defer session.Close()
+	machines := mac.NewMachinesClient(session)
+	env, err := machines.Resolve(ctx, &mac.Requirements{})
+	require.NoError(t, err)
+	require.Equal(t, "studio", env.Id)
+	require.Empty(t, env.Revision)
+	_, err = machines.ResolveCache(ctx, &mac.Requirements{})
+	require.Equal(t, codes.Unimplemented, status.Code(err))
+	inventory, err := mac.NewManagementClient(session).Inventory(ctx, &mac.MachineInventoryRequest{})
+	require.NoError(t, err)
+	require.Equal(t, []string{"local"}, inventory.Warnings)
+}

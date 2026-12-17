@@ -489,6 +489,7 @@ var engineFlagUsage = fmt.Sprintf(
 
 func installMayCallEngineFlags(flags *pflag.FlagSet) {
 	engineFlags := pflag.NewFlagSet(string(mayCallEngine), pflag.ContinueOnError)
+	installProviderFlags(engineFlags)
 	engineFlags.StringVar(&engineFlag, "engine", "", engineFlagUsage)
 	engineFlags.BoolVar(&cloudFlag, "cloud", false, "")
 	_ = engineFlags.MarkDeprecated("cloud", "use --engine=cloud instead")

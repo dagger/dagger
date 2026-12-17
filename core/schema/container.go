@@ -105,7 +105,7 @@ func (s *containerSchema) Install(srv *dagql.Server) {
 				dagql.Arg("labels").Doc("Labels to apply to the sub-pipeline."),
 			),
 
-		dagql.NodeFunc("from", s.from).FollowsFromInputs().
+		dagql.NodeFuncWithDynamicInputs("from", s.from, defaultPullAuth).FollowsFromInputs().
 			IsPersistable().
 			WithInput(fromSessionScopeInput).
 			Doc(`Download a container image, and apply it to the container state. All previous state will be lost.`).
@@ -800,7 +800,7 @@ func (s *containerSchema) Install(srv *dagql.Server) {
 				dagql.Arg("name").Doc(`The name of the annotation.`),
 			),
 
-		dagql.NodeFunc("publish", s.publish).
+		dagql.NodeFuncWithDynamicInputs("publish", s.publish, defaultPushAuth).
 			WithInput(dagql.PerCallInput).
 			DoNotCache("side effect on an external system (OCI registry)").
 			Doc(`Package the container state as an OCI image, and publish it to a registry`,

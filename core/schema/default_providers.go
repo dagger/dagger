@@ -1,0 +1,82 @@
+package schema
+
+import (
+	"context"
+	"errors"
+
+	"github.com/dagger/dagger/core"
+	"github.com/dagger/dagger/dagql"
+	"github.com/dagger/dagger/dagql/call"
+	"github.com/dagger/dagger/engine"
+	"github.com/dagger/dagger/engine/session/sockets"
+	"github.com/dagger/dagger/util/gitutil"
+)
+
+// Insert the same typed argument the caller could have supplied. This keeps
+// lazy pulls, push permissions, and cache keys on the explicit provider path.
+func defaultGitAuth(ctx context.Context, _ dagql.ObjectResult[*core.Query], a gitArgs, req *dagql.CallRequest) error {
+	if a.HTTPAuthProvider.Valid || a.HTTPAuthHeader.Valid || a.HTTPAuthToken.Valid || a.HTTPAuthUsername != "" || a.SSHAuthSocket.Valid {
+		return nil
+	}
+	md, _ := engine.ClientMetadataFromContext(ctx)
+	if md == nil || !md.DefaultGitAuth {
+		return nil
+	}
+	remote, err := gitutil.ParseURL(a.URL)
+	if errors.Is(err, gitutil.ErrUnknownProtocol) {
+		remote, err = gitutil.ParseURL("https://" + a.URL)
+	}
+	if err != nil || remote.User != nil || (remote.Scheme != gitutil.HTTPProtocol && remote.Scheme != gitutil.HTTPSProtocol) {
+		return nil
+	}
+	return setDefaultProvider[*core.GitHTTPAuthProvider](ctx, req, sockets.GitAuth, "gitHttpAuthProvider", "httpAuthProvider")
+}
+
+func defaultPullAuth(ctx context.Context, _ dagql.ObjectResult[*core.Container], a containerFromArgs, req *dagql.CallRequest) error {
+	return defaultRegistryAuth(ctx, req, a.RegistryAuthProvider.Valid)
+}
+
+func defaultPushAuth(ctx context.Context, _ dagql.ObjectResult[*core.Container], a containerPublishArgs, req *dagql.CallRequest) error {
+	return defaultRegistryAuth(ctx, req, a.RegistryAuthProvider.Valid)
+}
+
+func defaultRegistryAuth(ctx context.Context, req *dagql.CallRequest, explicit bool) error {
+	md, _ := engine.ClientMetadataFromContext(ctx)
+	if explicit || md == nil || !md.DefaultRegistryAuth {
+		return nil
+	}
+	return setDefaultProvider[*core.ContainerRegistryAuthProvider](ctx, req, sockets.RegistryAuth, "containerRegistryAuthProvider", "registryAuthProvider")
+}
+
+func setDefaultProvider[T dagql.Typed](ctx context.Context, req *dagql.CallRequest, name, field, arg string) error {
+	srv, err := core.CurrentDagqlServer(ctx)
+	if err != nil {
+		return err
+	}
+	var socket dagql.ObjectResult[*core.Socket]
+	err = srv.Select(ctx, srv.Root(), &socket, dagql.Selector{Field: "host"}, dagql.Selector{
+		Field: "__hostProviderSocket",
+		View:  call.View(hostProviderView),
+		Args:  []dagql.NamedInput{{Name: "name", Value: dagql.String(name)}},
+	})
+	if err != nil {
+		return err
+	}
+	id, err := socket.ID()
+	if err != nil {
+		return err
+	}
+	var provider dagql.ObjectResult[T]
+	err = srv.Select(ctx, srv.Root(), &provider, dagql.Selector{
+		Field: field, View: call.View(engine.ServiceEndpointsVersion),
+		Args: []dagql.NamedInput{{Name: "socket", Value: dagql.NewID[*core.Socket](id)}},
+	})
+	if err != nil {
+		return err
+	}
+	pid, err := provider.ID()
+	if err != nil {
+		return err
+	}
+	return req.SetArgInput(ctx, arg, dagql.Opt(dagql.NewID[T](pid)), false)
+}
