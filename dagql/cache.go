@@ -3703,6 +3703,10 @@ type Cache struct {
 	testAfterSessionOperationEnter  func(string)
 	testBeforeSessionOperationExit  func(string)
 	testAfterCacheClosing           func()
+	// testBeforeFollowerLogClear runs in the last follower's detach, which
+	// holds an operation and the checkpoint lock, just before it deletes the
+	// save log.
+	testBeforeFollowerLogClear func()
 	// testBeforePrunePolicy runs at the start of each disk prune policy.
 	testBeforePrunePolicy func(policyIdx int)
 	// testAfterLazyAttemptReleased runs on the attempt's goroutine after its

@@ -455,11 +455,8 @@ func TestASaveDoesNotWaitForAFollowersRead(t *testing.T) {
 // detach reads a handle the close sets to nil.
 func TestDetachingAFollowerRacesTheCachesClose(t *testing.T) {
 	t.Parallel()
-	for i := range 10 {
-		path := filepath.Join(t.TempDir(), "cloud.db")
-		ctx, cloud := storedPersistenceTestCloud(t, path)
-		a, _ := mergeTestSource(t, fmt.Sprintf("log-race-%d", i), "value")
-		storedPersistenceTestMerge(t, ctx, cloud, a)
+	for range 10 {
+		ctx, cloud := storedPersistenceTestCloud(t, filepath.Join(t.TempDir(), "cloud.db"))
 		detach, err := cloud.AttachFollower(ctx)
 		require.NoError(t, err)
 		done := make(chan struct{})
@@ -469,6 +466,53 @@ func TestDetachingAFollowerRacesTheCachesClose(t *testing.T) {
 		}()
 		require.NoError(t, cloud.Close(ctx))
 		<-done
-		detach()
+	}
+}
+
+// A detach that is admitted, and has passed its checks, when a close that
+// doesn't wait for it releases the cache's handles, deletes the log through
+// the handle it found when it attached: that fails safely, with the database
+// closed, and the detach doesn't read the cache's handles, which the close has
+// set to nil. A cancelled close returns without waiting for the operations it
+// found, and a discarding one never waits.
+func TestADetachRunningWhenACloseThatDoesNotWaitReleasesTheHandlesLeavesThemAlone(t *testing.T) {
+	t.Parallel()
+	for name, closer := range map[string]func(ctx context.Context, c *Cache) error{
+		"a cancelled close": func(ctx context.Context, c *Cache) error {
+			cancelled, cancel := context.WithCancel(ctx)
+			cancel()
+			return c.Close(cancelled)
+		},
+		"a discarding close": func(_ context.Context, c *Cache) error {
+			return c.CloseDiscardingPersistence()
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			ctx, cloud := storedPersistenceTestCloud(t, filepath.Join(t.TempDir(), "cloud.db"))
+			detach, err := cloud.AttachFollower(ctx)
+			require.NoError(t, err)
+
+			atClear, release := make(chan struct{}), make(chan struct{})
+			cloud.testBeforeFollowerLogClear = func() {
+				close(atClear)
+				<-release
+			}
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				detach()
+			}()
+			<-atClear
+			closeErr := closer(ctx, cloud)
+			require.Nil(t, cloud.pdb, "the close released the handles with the detach running")
+			close(release)
+			<-done
+			if name == "a cancelled close" {
+				require.ErrorIs(t, closeErr, context.Canceled)
+			} else {
+				require.NoError(t, closeErr)
+			}
+		})
 	}
 }
