@@ -660,6 +660,28 @@ func newServeWorld(t *testing.T) *serveWorld { //nolint:gocyclo // a fixture tha
 		return module(name, field)
 	}
 	stringsType := DynamicResultArrayOutput{Elem: String("")}
+	gridKids := NodeFunc("gridKids", func(ctx context.Context, self ObjectResult[*cacheTestObject], _ tagged) (Result[Typed], error) {
+		w.fns.Add(1)
+		rows := [][]string{{"k1", "k2"}, {"k2", "k1"}}
+		grid := DynamicResultArrayOutput{Elem: DynamicResultArrayOutput{Elem: &cacheTestObject{}}}
+		for _, row := range rows {
+			list := DynamicResultArrayOutput{Elem: &cacheTestObject{}}
+			for _, path := range row {
+				dir, err := self.Select(ctx, w.srv, Selector{Field: "dir", Args: []NamedInput{{Name: "path", Value: NewString(path)}}})
+				if err != nil {
+					return Result[Typed]{}, err
+				}
+				list.Values = append(list.Values, dir)
+			}
+			res, err := NewResultForCurrentCall[Typed](ctx, list)
+			if err != nil {
+				return Result[Typed]{}, err
+			}
+			grid.Values = append(grid.Values, res)
+		}
+		return NewResultForCurrentCall[Typed](ctx, grid)
+	})
+	gridKids.Spec.Type = DynamicResultArrayOutput{Elem: DynamicResultArrayOutput{Elem: &cacheTestObject{}}}
 
 	Fields[*cacheTestObject]{
 		manifested,
@@ -672,11 +694,11 @@ func newServeWorld(t *testing.T) *serveWorld { //nolint:gocyclo // a fixture tha
 		valued("tagsNonNull", stringsType, false, func(ctx context.Context, a int) (Result[Typed], error) {
 			return serveStringList(ctx, fmt.Sprintf("v%d", a), fmt.Sprintf("w%d", a))
 		}),
-		// the second list of a grid is empty: an item of a nested list is framed
-		// by its own number alone, so the items of two lists at the same number
-		// are one entry, and the second list was given the first's value
+		// the lists of a grid hold different items, and the last is empty: the
+		// first items of two of its lists are two items, and a list with none
+		// is a list
 		valued("grid", DynamicResultArrayOutput{Elem: stringsType}, false, func(ctx context.Context, a int) (Result[Typed], error) {
-			return serveStringGrid(ctx, []string{fmt.Sprintf("v%d", a), fmt.Sprintf("w%d", a)}, nil)
+			return serveStringGrid(ctx, []string{fmt.Sprintf("v%d", a), fmt.Sprintf("w%d", a)}, []string{fmt.Sprintf("x%d", a), fmt.Sprintf("y%d", a)}, nil)
 		}),
 		valued("label", String(""), true, func(ctx context.Context, a int) (Result[Typed], error) {
 			return NewResultForCurrentCall[Typed](ctx, String(fmt.Sprintf("v%d", a)))
@@ -918,6 +940,9 @@ func newServeWorld(t *testing.T) *serveWorld { //nolint:gocyclo // a fixture tha
 			}
 			return out, nil
 		})),
+		// a function that returns a list of lists of objects: directories of the
+		// commit, the first of each list another one
+		module("gridKids", gridKids),
 		// a function that declines to persist what it returns
 		module("declines", NodeFunc("declines", func(ctx context.Context, self ObjectResult[*cacheTestObject], _ tagged) (Int, error) {
 			DeclinePersistence(ctx)
@@ -1401,13 +1426,13 @@ func (w *serveWorld) value(commit int, field, tag string) (int, AnyResult) {
 	return int(res.Unwrap().(Int)), res
 }
 
-// serveStringList is the list of strings a function of a module returns: a
-// result for each item, framed as an item of the call the function runs for.
+// serveStringList is the list of strings a function of a module returns, as
+// ListType.ConvertFromSDKResult makes it: an item is a result of the call that
+// has no row, and no call of its own.
 func serveStringList(ctx context.Context, values ...string) (Result[Typed], error) {
-	frame := CurrentCall(ctx)
 	list := DynamicResultArrayOutput{Elem: String("")}
-	for i, value := range values {
-		item, err := NewResultForCall(String(value), persistedListItemCall(frame, i+1))
+	for _, value := range values {
+		item, err := NewResultForCurrentCall(ctx, String(value))
 		if err != nil {
 			return Result[Typed]{}, err
 		}
@@ -1417,68 +1442,77 @@ func serveStringList(ctx context.Context, values ...string) (Result[Typed], erro
 }
 
 // serveStringGrid is a list of such lists, as a function of a module returns
-// them: each list a result framed as an item of the call, and its items framed
-// as items of it.
+// them: each list is a result of the call, and holds its items as one does.
 func serveStringGrid(ctx context.Context, rows ...[]string) (Result[Typed], error) {
-	frame := CurrentCall(ctx)
 	grid := DynamicResultArrayOutput{Elem: DynamicResultArrayOutput{Elem: String("")}}
-	for i, row := range rows {
-		rowFrame := persistedListItemCall(frame, i+1)
-		list := DynamicResultArrayOutput{Elem: String("")}
-		for j, value := range row {
-			item, err := NewResultForCall(String(value), persistedListItemCall(rowFrame, j+1))
-			if err != nil {
-				return Result[Typed]{}, err
-			}
-			list.Values = append(list.Values, item)
-		}
-		res, err := NewResultForCall[Typed](list, rowFrame)
+	for _, row := range rows {
+		list, err := serveStringList(ctx, row...)
 		if err != nil {
 			return Result[Typed]{}, err
 		}
-		grid.Values = append(grid.Values, res)
+		grid.Values = append(grid.Values, list)
 	}
 	return NewResultForCurrentCall[Typed](ctx, grid)
 }
 
-// serveText is a value as text: a list as its items, a missing item as nil.
+// serveText is a value as text: a list as its items, a missing item as nil, an
+// object as the number it holds.
 func serveText(val Typed) string {
-	list, ok := val.(DynamicResultArrayOutput)
-	if !ok {
-		return fmt.Sprint(val)
-	}
-	items := make([]string, len(list.Values))
-	for i, item := range list.Values {
-		items[i] = "nil"
-		if item != nil && item.Unwrap() != nil {
-			items[i] = serveText(item.Unwrap())
-		}
-	}
-	return fmt.Sprint(items)
-}
-
-// serveRows are the entries of a value of a call: the entry of its result and
-// of the results of its items, nested ones included.
-func serveRows(res AnyResult) []sharedResultID {
-	rows := []sharedResultID{res.cacheSharedResult().id}
-	if list, ok := res.Unwrap().(DynamicResultArrayOutput); ok {
-		for _, item := range list.Values {
-			if item != nil {
-				rows = append(rows, serveRows(item)...)
+	switch val := val.(type) {
+	case DynamicResultArrayOutput:
+		items := make([]string, len(val.Values))
+		for i, item := range val.Values {
+			items[i] = "nil"
+			if item != nil && item.Unwrap() != nil {
+				items[i] = serveText(item.Unwrap())
 			}
 		}
+		return fmt.Sprint(items)
+	case *cacheTestObject:
+		return fmt.Sprint(val.Value)
 	}
-	return rows
+	return fmt.Sprint(val)
 }
 
-// serveItems are the entries of the items of a list.
-func serveItems(res AnyResult) []sharedResultID {
+// serveItems reads the items of a list as a client that selects them does
+// (Result.NthValue), at every depth: each item, then the items of the list it
+// is. It returns the entry of each in the order it was read, and what it
+// holds as text.
+func (w *serveWorld) serveItems(res AnyResult) ([]sharedResultID, []string) {
+	w.t.Helper()
+	var rows []sharedResultID
+	var texts []string
+	ctx := ContextWithServer(w.ctx, w.srv)
+	var read func(list AnyResult)
+	read = func(list AnyResult) {
+		enum, ok := list.Unwrap().(Enumerable)
+		if !ok {
+			return
+		}
+		for i := 1; i <= enum.Len(); i++ {
+			item, err := list.NthValue(ctx, i)
+			require.NoError(w.t, err)
+			require.NotNil(w.t, item, "item %d", i)
+			rows = append(rows, item.cacheSharedResult().id)
+			texts = append(texts, serveText(item.Unwrap()))
+			read(item)
+		}
+	}
+	read(w.valueOf(res))
+	return rows, texts
+}
+
+// serveHeldItems are the entries that the items a list holds have: none, for
+// a list of a module, whose items stay in it until a read gives one a row.
+func serveHeldItems(res AnyResult) []sharedResultID {
 	var rows []sharedResultID
 	if list, ok := res.Unwrap().(DynamicResultArrayOutput); ok {
 		for _, item := range list.Values {
-			if item != nil {
-				rows = append(rows, item.cacheSharedResult().id)
+			if item == nil {
+				continue
 			}
+			rows = append(rows, item.cacheSharedResult().id)
+			rows = append(rows, serveHeldItems(item)...)
 		}
 	}
 	return rows
@@ -1532,10 +1566,13 @@ func (w *serveWorld) holdsOnlyItsOwn(res AnyResult) error {
 
 // A function that returned a list of strings is answered with a list of the
 // call's own, as the function would have returned it: the value, not the view
-// of it that a decoded row presents, made of results of its own that the call
-// depends on, and of nothing of the call the target was made for. It is so
-// whether the target was made by this engine or is a payload that is decoded
-// now, as after a restart or a merge, and whether the type is nullable.
+// of it that a decoded row presents. The list holds its items inline, as the
+// function's list does, and an item gets a row only when a client reads it,
+// which names the item by the call's list and its place in it. So the first
+// items of two lists of a list of lists are two items, and the call depends on
+// nothing of the call the target was made for. It is so whether the target was
+// made by this engine or is a payload that is decoded now, as after a restart
+// or a merge, and whether the type is nullable.
 func TestACallThatReturnedAListOfStringsIsAnsweredWithAListOfItsOwn(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
@@ -1544,15 +1581,17 @@ func TestACallThatReturnedAListOfStringsIsAnsweredWithAListOfItsOwn(t *testing.T
 		self    Typed
 		decoded bool
 		want    string
+		// items are the items a client reads, in the order it reads them
+		items []string
 	}{
-		{"tags", DynamicResultArrayOutput{}, false, "[v5 w5]"},
-		{"tags", DynamicResultArrayOutput{}, true, "[v5 w5]"},
-		{"tagsNonNull", DynamicResultArrayOutput{}, false, "[v5 w5]"},
-		{"tagsNonNull", DynamicResultArrayOutput{}, true, "[v5 w5]"},
-		{"grid", DynamicResultArrayOutput{}, false, "[[v5 w5] []]"},
-		{"grid", DynamicResultArrayOutput{}, true, "[[v5 w5] []]"},
-		{"label", String(""), false, "v5"},
-		{"label", String(""), true, "v5"},
+		{"tags", DynamicResultArrayOutput{}, false, "[v5 w5]", []string{"v5", "w5"}},
+		{"tags", DynamicResultArrayOutput{}, true, "[v5 w5]", []string{"v5", "w5"}},
+		{"tagsNonNull", DynamicResultArrayOutput{}, false, "[v5 w5]", []string{"v5", "w5"}},
+		{"tagsNonNull", DynamicResultArrayOutput{}, true, "[v5 w5]", []string{"v5", "w5"}},
+		{"grid", DynamicResultArrayOutput{}, false, "[[v5 w5] [x5 y5] []]", []string{"[v5 w5]", "v5", "w5", "[x5 y5]", "x5", "y5", "[]"}},
+		{"grid", DynamicResultArrayOutput{}, true, "[[v5 w5] [x5 y5] []]", []string{"[v5 w5]", "v5", "w5", "[x5 y5]", "x5", "y5", "[]"}},
+		{"label", String(""), false, "v5", nil},
+		{"label", String(""), true, "v5", nil},
 	} {
 		name := fmt.Sprintf("%s made here", tc.field)
 		if tc.decoded {
@@ -1569,7 +1608,11 @@ func TestACallThatReturnedAListOfStringsIsAnsweredWithAListOfItsOwn(t *testing.T
 			require.Equal(t, tc.want, serveText(w.valueOf(first).Unwrap()))
 			require.EqualValues(t, 1, w.fns.Load())
 			require.NoError(t, w.holdsOnlyItsOwn(first))
-			firstRows := serveRows(w.valueOf(first))
+			for _, row := range serveHeldItems(w.valueOf(first)) {
+				require.Zero(t, row, "an item of the list has no row until a client reads it")
+			}
+			firstRows, firstItems := w.serveItems(first)
+			require.Equal(t, tc.items, firstItems)
 			if tc.decoded {
 				w.decodeLater(first)
 			}
@@ -1579,35 +1622,119 @@ func TestACallThatReturnedAListOfStringsIsAnsweredWithAListOfItsOwn(t *testing.T
 			require.True(t, second.HitCache())
 			require.EqualValues(t, 1, w.fns.Load(), "the function did not run")
 			require.Equal(t, tc.want, serveText(w.valueOf(second).Unwrap()), "the value the function returned")
+			require.NotEqual(t, first.cacheSharedResult().id, second.cacheSharedResult().id, "a list of the call's own")
 
-			// what the cache would save of it names what it depends on
+			// what the cache would save of it names what it depends on, and
+			// holds the items inline: none of them is a reference to a row
 			require.NoError(t, w.holdsOnlyItsOwn(second))
+			record, err := w.c.CapturePersistedRecord(w.ctx, second)
+			require.NoError(t, err)
+			requireNoItemRows(t, record.Envelope)
 			// and what it holds is the value, as a function returns it
 			require.IsType(t, tc.self, second.cacheSharedResult().loadSelf())
+			for _, row := range serveHeldItems(w.valueOf(second)) {
+				require.Zero(t, row, "an item of the list has no row until a client reads it")
+			}
 
-			secondRows := serveRows(w.valueOf(second))
+			// a client reads each item at its own place, as an entry of the
+			// call's list and none of the call that made the target
+			secondRows, secondItems := w.serveItems(second)
+			require.Equal(t, tc.items, secondItems, "each item at its own place")
 			require.Len(t, secondRows, len(firstRows))
+			seen := map[sharedResultID]bool{}
 			for _, row := range secondRows {
-				require.NotZero(t, row, "every result of the call is an entry")
-				require.NotContains(t, firstRows, row, "a result of the call that made the target")
+				require.NotZero(t, row, "every item a client reads is an entry")
+				require.NotContains(t, firstRows, row, "an item of the call that made the target")
+				require.False(t, seen[row], "an entry for each item")
+				seen[row] = true
 			}
 			deps := w.depsOf(second)
+			require.False(t, deps.has(first.cacheSharedResult().id), "the call depends on the result of the call that made the target")
 			for _, row := range firstRows {
-				require.False(t, deps.has(row), "the call depends on a result of the call that made the target")
-			}
-			for _, item := range serveItems(w.valueOf(second)) {
-				require.True(t, deps.has(item), "the call depends on its own items")
+				require.False(t, deps.has(row), "the call depends on an item of the call that made the target")
 			}
 			if !tc.decoded {
 				// the list of the call that made the target is as it was
-				require.Equal(t, firstRows, serveRows(w.valueOf(first)))
+				require.Equal(t, tc.want, serveText(w.valueOf(first).Unwrap()))
+				again, againItems := w.serveItems(first)
+				require.Equal(t, firstRows, again)
+				require.Equal(t, tc.items, againItems)
 			}
 		})
 	}
 }
 
-// A copy of a list of scalars is made of results of its own, framed as the
-// items of its call, and holds nothing of the list it was made from.
+// requireNoItemRows asserts that a saved list holds its items in itself, at
+// every depth: no item is a reference to a row.
+func requireNoItemRows(t *testing.T, env PersistedResultEnvelope) {
+	t.Helper()
+	for i, item := range env.Items {
+		require.NotEqual(t, persistedResultKindRef, item.Kind, "item %d is a row", i+1)
+		requireNoItemRows(t, item)
+	}
+}
+
+// A function that returned a list of lists of objects is answered with that
+// list, as a list of objects is, and its items are at their own places: the
+// first item of its second list is not the first item of its first. It is so
+// whether the target was made by this engine or is a payload that is decoded
+// now, as after a restart or a merge.
+func TestACallThatReturnedAListOfListsOfObjectsIsAnsweredWithTheList(t *testing.T) {
+	t.Parallel()
+	for _, decoded := range []bool{false, true} {
+		name := "made here"
+		if decoded {
+			name = "decoded"
+		}
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			w := newServeWorld(t)
+			w.set(1, map[string]int{"k1": 1, "k2": 2})
+			w.set(2, map[string]int{"k1": 1, "k2": 2})
+			w.set(3, map[string]int{"k1": 1, "k2": 9})
+			want := []string{"[1 2]", "1", "2", "[2 1]", "2", "1"}
+
+			first, err := w.call(1, "gridKids", "t")
+			require.NoError(t, err)
+			require.EqualValues(t, 1, w.fns.Load())
+			require.Equal(t, "[[1 2] [2 1]]", serveText(w.valueOf(first).Unwrap()))
+			var firstRows []sharedResultID
+			if decoded {
+				// No client reads an item before the payload is decoded: a read
+				// leaves the list a row for each position it read, which would
+				// serve the later reads whatever the payload holds.
+				w.decodeLater(first)
+			} else {
+				var firstItems []string
+				firstRows, firstItems = w.serveItems(first)
+				require.Equal(t, want, firstItems)
+			}
+
+			second, err := w.call(2, "gridKids", "t")
+			require.NoError(t, err)
+			require.True(t, second.HitCache())
+			require.EqualValues(t, 1, w.fns.Load(), "the function did not run")
+			require.Equal(t, resultID(first), resultID(second), "the list the function returned")
+			require.Equal(t, "[[1 2] [2 1]]", serveText(w.valueOf(second).Unwrap()))
+			secondRows, secondItems := w.serveItems(second)
+			require.Equal(t, want, secondItems, "each item at its own place")
+			if !decoded {
+				require.Equal(t, firstRows, secondRows, "the entries of the list the function returned")
+			}
+
+			third, err := w.call(3, "gridKids", "t")
+			require.NoError(t, err)
+			require.False(t, third.HitCache())
+			require.EqualValues(t, 2, w.fns.Load())
+			require.NotEqual(t, resultID(first), resultID(third))
+			_, thirdItems := w.serveItems(third)
+			require.Equal(t, []string{"[1 9]", "1", "9", "[9 1]", "9", "1"}, thirdItems)
+		})
+	}
+}
+
+// A copy of a list of scalars is made of results of its own, which hold no row
+// and no call of their own, and holds nothing of the list it was made from.
 func TestACopyOfAListOfScalarsHoldsNothingOfTheList(t *testing.T) {
 	t.Parallel()
 	frame := func(field string, val Typed) *ResultCall {
@@ -1623,28 +1750,37 @@ func TestACopyOfAListOfScalarsHoldsNothingOfTheList(t *testing.T) {
 	}
 	nestedRes, err := NewResultForCall[Typed](nested, frame("nested", nested))
 	require.NoError(t, err)
-	source.Values = []AnyResult{nestedRes, nil}
+	source.Values = []AnyResult{nestedRes, nestedRes, nil}
 	sourceItems := slices.Clone(source.Values)
 
 	call := frame("copy", source)
 	copied, err := copyReadServedValue(source, call)
 	require.NoError(t, err)
-	require.Equal(t, "[[a b] nil]", serveText(copied.Unwrap()))
+	require.Equal(t, "[[a b] [a b] nil]", serveText(copied.Unwrap()))
 
 	list := copied.Unwrap().(DynamicResultArrayOutput)
-	require.Len(t, list.Values, 2)
-	require.Nil(t, list.Values[1], "a missing item stays missing")
+	require.Len(t, list.Values, 3)
+	require.Nil(t, list.Values[2], "a missing item stays missing")
 	require.Equal(t, sourceItems, source.Values, "the list it was made from is as it was")
 	require.NotSame(t, nestedRes.cacheSharedResult(), list.Values[0].cacheSharedResult())
-	require.EqualValues(t, 1, list.Values[0].cacheSharedResult().loadResultCall().Nth, "an item of the call")
-	require.Equal(t, call.Type.Elem, list.Values[0].cacheSharedResult().loadResultCall().Type, "of the type of its items")
-
-	items := list.Values[0].Unwrap().(DynamicResultArrayOutput).Values
-	require.Len(t, items, 2)
-	for i, item := range items {
-		require.NotSame(t, nested.Values[i].cacheSharedResult(), item.cacheSharedResult())
-		require.EqualValues(t, i+1, item.cacheSharedResult().loadResultCall().Nth)
-		require.Equal(t, call.Type.Elem.Elem, item.cacheSharedResult().loadResultCall().Type)
+	require.NotSame(t, list.Values[0].cacheSharedResult(), list.Values[1].cacheSharedResult(), "a result for each item")
+	// the frame of an item is the call's: it names no position
+	requireFramedByCall := func(item AnyResult) {
+		t.Helper()
+		require.Zero(t, item.cacheSharedResult().id, "an item of a list has no row")
+		itemCall := item.cacheSharedResult().loadResultCall()
+		require.Zero(t, itemCall.Nth, "an item has no call of its own")
+		require.Equal(t, call.Field, itemCall.Field)
+		require.Equal(t, call.Type, itemCall.Type)
+	}
+	for _, own := range list.Values[:2] {
+		requireFramedByCall(own)
+		items := own.Unwrap().(DynamicResultArrayOutput).Values
+		require.Len(t, items, 2)
+		for j, item := range items {
+			require.NotSame(t, nested.Values[j].cacheSharedResult(), item.cacheSharedResult())
+			requireFramedByCall(item)
+		}
 	}
 
 	_, err = copyReadServedValue(source, nil)
