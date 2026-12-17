@@ -11,11 +11,16 @@ import (
 	"github.com/klauspost/compress/zstd"
 )
 
-// DecodeSlots is how many layers an engine decodes at once, and so the most
-// zstd streams it has open at once is a small multiple of it: a layer being
-// applied has its own stream open, and a content blob it copies is read
-// through a second.
-var DecodeSlots = runtime.NumCPU()
+// DecodeSlots is how many layers an engine decodes at once: two for each
+// core it sees when it starts. Applying a layer is CPU work for the most part:
+// on a 4-core engine restoring a check's layers, a small layer applied
+// alone took under a millisecond, and while the cores were busy its time
+// grew with the number of layers applying beside it. A slot for each core
+// keeps the cores busy, and a second leaves room for the few large layers,
+// which hold their slots for seconds. The streams open at once are no more
+// than two for each slot: a layer being applied has its own stream open, and
+// a content blob it copies is read through a second.
+var DecodeSlots = 2 * runtime.NumCPU()
 
 // decodersKept is how many idle decoders are kept between streams: as many
 // as the streams open at once.
