@@ -227,6 +227,18 @@ func (lazy *ContainerFromImageRefLazy) EvaluateContainerGroup(ctx context.Contex
 	}
 }
 
+// Only groups that install the root filesystem can establish image identity.
+func deferPrivateImageContentDigest(ctx context.Context, operation Lazy[*Container], group dagql.LazyGroupKey) error {
+	if group != ContainerLazyGroupWrite && group != dagql.LazyGroupWhole {
+		return nil
+	}
+	from, ok := operation.(*ContainerFromImageRefLazy)
+	if !ok || from.ContentDigest == "" {
+		return nil
+	}
+	return dagql.PartTaskFromContext(ctx).SetContentDigestAfterEvaluation(from.ContentDigest)
+}
+
 // ImportImage installs the root filesystem while the caller holds the image lease.
 func (container *Container) ImportImage(ctx context.Context, query *Query, pulled *serverresolver.PulledImage) error {
 	rootfs, err := query.SnapshotManager().ImportImage(ctx, &bkcache.ImportedImage{
