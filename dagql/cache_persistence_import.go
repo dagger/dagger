@@ -18,9 +18,17 @@ import (
 	"golang.org/x/sync/errgroup"
 )
 
-//nolint:gocyclo // intrinsically long state machine; refactoring would hurt clarity
 func (c *Cache) importPersistedState(ctx context.Context) error {
-	if c.pdb == nil {
+	return c.importPersistedStateFrom(ctx, c.pdb)
+}
+
+// importPersistedStateFrom restores the cache from the store q reads: the
+// cache's own database, or, for a follower, one read transaction of it, so
+// that every table is read as of one save.
+//
+//nolint:gocyclo // intrinsically long state machine; refactoring would hurt clarity
+func (c *Cache) importPersistedStateFrom(ctx context.Context, q *persistdb.Queries) error {
+	if q == nil {
 		return nil
 	}
 	importRunID := c.nextImportRunID()
@@ -50,21 +58,21 @@ func (c *Cache) importPersistedState(ctx context.Context) error {
 	if c.blobBacked {
 		layers = c.storedLayers
 	}
-	listImportedResultRows(lists, listCtx, &resultRows, layers, c.persistSeed, c.pdb.EachMirrorResult)
-	listMirrorRows(lists, listCtx, "eq_classes", &eqClassRows, c.pdb.ListMirrorEqClasses)
-	listMirrorRows(lists, listCtx, "eq_class_digests", &eqClassDigestRows, c.pdb.ListMirrorEqClassDigests)
-	listMirrorRows(lists, listCtx, "terms", &termRows, c.pdb.ListMirrorTerms)
-	listMirrorRows(lists, listCtx, "term_inputs", &termInputRows, c.pdb.ListMirrorTermInputs)
-	listMirrorRows(lists, listCtx, "result_output_eq_classes", &resultOutputEqClassRows, c.pdb.ListMirrorResultOutputEqClasses)
-	listMirrorRows(lists, listCtx, "persisted_edges", &persistedEdgeRows, c.pdb.ListMirrorPersistedEdges)
-	listMirrorRows(lists, listCtx, "result_calls", &resultCallRows, c.pdb.ListMirrorResultCalls)
-	listMirrorRows(lists, listCtx, "result_taught", &resultTaughtRows, c.pdb.ListMirrorResultTaught)
-	listMirrorRows(lists, listCtx, "result_deps", &resultDepRows, c.pdb.ListMirrorResultDeps)
-	listMirrorRows(lists, listCtx, "result_snapshot_links", &resultSnapshotRows, c.pdb.ListMirrorResultSnapshotLinks)
-	listMirrorRows(lists, listCtx, "snapshot_content_links", &snapshotContentRows, c.pdb.ListMirrorSnapshotContentLinks)
-	listMirrorRows(lists, listCtx, "snapshot_content_hashes", &snapshotContentHashRows, c.pdb.ListMirrorSnapshotContentHashes)
-	listMirrorRows(lists, listCtx, "imported_layer_blob_index", &importedLayerBlobRows, c.pdb.ListMirrorImportedLayerBlobIndex)
-	listMirrorRows(lists, listCtx, "imported_layer_diff_index", &importedLayerDiffRows, c.pdb.ListMirrorImportedLayerDiffIndex)
+	listImportedResultRows(lists, listCtx, &resultRows, layers, c.persistSeed, q.EachMirrorResult)
+	listMirrorRows(lists, listCtx, "eq_classes", &eqClassRows, q.ListMirrorEqClasses)
+	listMirrorRows(lists, listCtx, "eq_class_digests", &eqClassDigestRows, q.ListMirrorEqClassDigests)
+	listMirrorRows(lists, listCtx, "terms", &termRows, q.ListMirrorTerms)
+	listMirrorRows(lists, listCtx, "term_inputs", &termInputRows, q.ListMirrorTermInputs)
+	listMirrorRows(lists, listCtx, "result_output_eq_classes", &resultOutputEqClassRows, q.ListMirrorResultOutputEqClasses)
+	listMirrorRows(lists, listCtx, "persisted_edges", &persistedEdgeRows, q.ListMirrorPersistedEdges)
+	listMirrorRows(lists, listCtx, "result_calls", &resultCallRows, q.ListMirrorResultCalls)
+	listMirrorRows(lists, listCtx, "result_taught", &resultTaughtRows, q.ListMirrorResultTaught)
+	listMirrorRows(lists, listCtx, "result_deps", &resultDepRows, q.ListMirrorResultDeps)
+	listMirrorRows(lists, listCtx, "result_snapshot_links", &resultSnapshotRows, q.ListMirrorResultSnapshotLinks)
+	listMirrorRows(lists, listCtx, "snapshot_content_links", &snapshotContentRows, q.ListMirrorSnapshotContentLinks)
+	listMirrorRows(lists, listCtx, "snapshot_content_hashes", &snapshotContentHashRows, q.ListMirrorSnapshotContentHashes)
+	listMirrorRows(lists, listCtx, "imported_layer_blob_index", &importedLayerBlobRows, q.ListMirrorImportedLayerBlobIndex)
+	listMirrorRows(lists, listCtx, "imported_layer_diff_index", &importedLayerDiffRows, q.ListMirrorImportedLayerDiffIndex)
 	if err := lists.Wait(); err != nil {
 		return err
 	}
@@ -84,7 +92,7 @@ func (c *Cache) importPersistedState(ctx context.Context) error {
 	var writes uint64
 	trusted := false
 	if c.blobBacked {
-		val, found, err := c.pdb.SelectMetaValue(ctx, persistdb.MetaKeyBundleWrites)
+		val, found, err := q.SelectMetaValue(ctx, persistdb.MetaKeyBundleWrites)
 		if err != nil {
 			return fmt.Errorf("read the write count: %w", err)
 		}
