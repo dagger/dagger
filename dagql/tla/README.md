@@ -898,8 +898,14 @@ publication ran in the waiter's `sync.Once`; the model now follows the run.
 What the model describes now, and what changed in it:
 
 - A run holds an operation on its producer's session from its start to its
-  end (`CreateOc`, `RunFinishOp`), so that session's cleanup waits for the
-  run. A released session starts no run (`CreateOcRefused`).
+  end (`CreateOc`, `RunEnd`, `RunFinishOp`), so that session's cleanup waits
+  for the run. A released session starts no run (`CreateOcRefused`). Refusing
+  is a forward step of the calling invocation, so it sits in `WaiterProgress`
+  with the other steps that fairness requires. `liveness_release` checks it:
+  without that one line in `WaiterProgress`, TLC reports an
+  `EventuallyTerminal` violation in which two invocations stay in `join` for
+  ever, because their session is released and `CreateOcRefused` is their only
+  enabled step.
 - A waiter that leaves does not stop a publication. The run reads the waiter
   count when it leaves the index (`PubUnregister`), and if no waiter is left,
   it releases the hold on the published result itself (`RunReleaseHold`).
@@ -917,14 +923,14 @@ What the model describes now, and what changed in it:
   session.
 - `endRun` has two orders. If the producer's session was released, `waitCh`
   closes first and the operation ends after, because ending it can start the
-  session's cleanup (`RunEndCloseFirst`, `RunFinishOp`). Otherwise the
-  operation ends first (`RunEndFinishFirst`, `RunClose`). The read of the
-  session and the first step are one action; the session's cleanup is a
-  separate set of actions in either order.
+  session's cleanup (`RunEnd`, then `RunFinishOp`). Otherwise the operation
+  ends and `waitCh` closes in one step (`RunEnd`). The read of the session and
+  the first step are one action; the session's cleanup is a separate set of
+  actions in either order.
 - The mutation constant `DelegatedReleaseOnly` became `AbandonKeepsLeases`:
   a run that publishes nothing never releases its leases.
 
-Two steps are merged, each because the gap between them shows nothing the
+Four steps are merged, each because the gap between them shows nothing the
 model does not already reach:
 
 - `FnComplete` also makes `runCall`'s decision to publish. A fn that is
@@ -933,18 +939,43 @@ model does not already reach:
   the publication under way just as well.
 - `PubUnregister` also sets `published`. There is no foreign waiter yet for
   the run to decide for between the two.
+- When the producer's session is live, `RunEnd` ends the run's operation and
+  closes `waitCh` in one step. In the gap, a waiter that is left holds an
+  operation of its own, so a release that marks the session there only defers
+  its cleanup, exactly as it does right after `waitCh` closes. With no waiter
+  left, nobody observes `waitCh`. A waiter's cancellation needs no closed
+  `waitCh`. When the session was released, the two steps stay apart
+  (`RunEnd`, `RunFinishOp`), because the cleanup that ending the operation
+  starts is the part a woken waiter can overlap.
+- `FnWindDown` also releases the leases and ends the run (`RunEnd`'s step),
+  because a canceled run has nothing in the gap to show. Between the release
+  of the leases and `endRun`, `runCall` takes no lock, touches no result and
+  wakes no waiter, and a canceled run has no waiter left and is out of the
+  index. The window in which the executor can still issue nested calls is the
+  one `FnWindDown` closes, and `SpawnNested` still admits a call while the
+  executor is `canceled`. A run that keeps its leases (`orphaned_lease`) is
+  still caught, because `SharedLeaseReleasedWhenRetired` is checked in the
+  step that ends the run.
 
-### Why every state count grew
+One state difference is removed rather than a step. `PubUnregister` sets
+`runReleases` only when the handoff hold is still held, and `RunReleaseHold`
+clears it. A hold that is already released leaves the run nothing to release,
+so whether the last waiter left just before or just after `PubUnregister` made
+no observable difference, yet it kept the two runs apart for the rest of the
+trace. `TypeOK` checks that `runReleases` implies a held hold.
+
+### Why the state counts grew
 
 The model has more reachable states because the run is a thread of its own.
 A publication can now run with no waiter left, so the states of the
-publication, of the run's end and of each waiter's departure combine. With
-waiter cancellation switched off (a measurement, not a configuration),
-`liveness` has 3,351 states, against 36,769 with it, so most of the growth is
-waiters leaving while the run goes on. Restricting a leaving waiter to the
-start and the end of a publication, which its departure does not otherwise
-affect, changes no count: it only removes transitions. The configurations
-that make calls grow by about 2 to 16 times, most of them by 7 to 14; the
+publication, of the run's end and of each waiter's departure combine. Before
+the merges of the run's end, `liveness` had 3,351 states with waiter
+cancellation switched off (a measurement, not a configuration) and 36,769 with
+it, so most of the growth was waiters leaving while the run goes on.
+Restricting a leaving waiter to the start and the end of a publication, which
+its departure does not otherwise affect, changes no count: it only removes
+transitions. With the merges above, the configurations that make calls grow
+by about 2 to 5 times against the model before the run lifecycle; the
 lazy-evaluation ones barely grow.
 
 ### Re-measured configurations
@@ -955,42 +986,47 @@ lifecycle. "TLC seconds" is TLC's own wall time.
 
 | Configuration | Outcome | States before | States now | TLC seconds |
 | --- | --- | ---: | ---: | ---: |
-| `lost_cancel` | clean | 45 | 101 | 0 |
-| `orphan_edges` | clean | 538 | 1,472 | 0 |
-| `orphaned_lease` | violates `SharedLeaseReleasedWhenRetired` | 175 | 779 | 0 |
-| `attach_error` | clean | 6,095 | 50,307 | 1 |
-| `lazy_release` | clean | 2,806 | 4,472 | 1 |
-| `lazy_liveness` | clean | 6,977 | 7,079 | 1 |
-| `lazy_stale_cancel` | clean | 28,017 | 28,119 | 1 |
-| `liveness` | clean | 4,941 | 36,769 | 6 |
-| `drain_orphan` | clean | 25,503 | 246,149 | 5 |
-| `attach_error_restart` | clean | 27,978 | 383,728 | 7 |
-| `flush_drained` | clean | 74,948 | 676,464 | 11 |
-| `flush_roundtrip` | clean | 55,370 | 759,310 | 13 |
-| `release_claim_race` | clean | 85,670 | 925,196 | 16 |
-| `drain_nested_call` | clean | 25,503 | 246,149 | 18 |
-| `lazy_parts_liveness` | clean | 145,457 | 145,559 | 21 |
-| `lazy_parts_release` | clean | 424,114 | 425,780 | 32 |
-| `flush_closure` | clean | 148,890 | 2,368,014 | 43 |
-| `flush_inflight` | clean | 269,558 | 2,736,816 | 46 |
-| `release_inflight` | clean | 85,670 | 925,196 | 73 |
-| `recipe_adopt_liveness` | clean | 30,205 | 276,277 | 42 |
-| `persist_decline_adopt` | violates `DeclinedNeverPersisted` | 737,528 | 560,521 | 6 |
+| `lost_cancel` | clean | 45 | 73 | 0 |
+| `orphan_edges` | clean | 538 | 1,030 | 0 |
+| `orphaned_lease` | violates `SharedLeaseReleasedWhenRetired` | 175 | 209 | 0 |
+| `attach_error` | clean | 6,095 | 20,701 | 1 |
+| `lazy_release` | clean | 2,806 | 3,688 | 1 |
+| `lazy_stale_cancel` | clean | 28,017 | 28,071 | 1 |
+| `attach_error_restart` | clean | 27,978 | 113,408 | 2 |
+| `drain_orphan` | clean | 25,503 | 85,735 | 2 |
+| `lazy_liveness` | clean | 6,977 | 7,031 | 2 |
+| `liveness` | clean | 4,941 | 16,113 | 3 |
+| `flush_drained` | clean | 74,948 | 234,360 | 4 |
+| `flush_roundtrip` | clean | 55,370 | 243,446 | 5 |
+| `persist_decline_adopt` | violates `DeclinedNeverPersisted` | 737,528 | 444,964 | 6 |
+| `drain_nested_call` | clean | 25,503 | 85,735 | 7 |
+| `release_claim_race` | clean | 85,670 | 389,818 | 8 |
+| `flush_closure` | clean | 148,890 | 745,918 | 14 |
+| `recipe_adopt_liveness` | clean | 30,205 | 118,617 | 18 |
+| `flush_inflight` | clean | 269,558 | 1,155,696 | 20 |
+| `lazy_parts_liveness` | clean | 145,457 | 145,511 | 22 |
+| `release_inflight` | clean | 85,670 | 389,818 | 31 |
+| `lazy_parts_release` | clean | 424,114 | 424,996 | 32 |
+| `liveness_release` | clean | new | 399,954 | 64 |
 
 `orphaned_lease` and `persist_decline_adopt` stop at their first violation,
 so their counts vary from run to run and are not comparable.
 
-Two configurations did not finish within a 20-minute cap on four cores:
-`attach_error_adoption` (17,010,279 states and 333 seconds in the earlier
-table) and `persist_decline_live` (6,980,920 states and 228 seconds). The
-module returns TLC's output only when TLC exits, so a stopped run leaves no
-progress line and their size is not known; at the growth above they would be
-about ten times larger. The other large configurations (for
-example `attach_release_reader`, `persist`, `persist_liveness`,
-`decode_cancel_liveness`, `release_prune`, `resources` and the import and
-restart ones) were not run on this model. The full suite is required before
-pushing changes under `dagql/tla` unless a selected set is approved.
+Two configurations did not finish within a 20-minute cap on four cores, on
+the model before the run's end was merged: `attach_error_adoption`
+(17,010,279 states and 333 seconds in the earlier table) and
+`persist_decline_live` (6,980,920 states and 228 seconds). They were not run
+again on this model. The module returns TLC's output only when TLC exits, so a
+stopped run leaves no progress line and their size is not known. The other
+large configurations (for example `attach_release_reader`, `persist`,
+`persist_liveness`, `decode_cancel_liveness`, `release_prune`, `resources` and
+the import and restart ones) were not run on this model either. The full suite
+is required before pushing changes under `dagql/tla` unless a selected set is
+approved.
 
-`Quick` now holds 16 configurations. `release_inflight` (the same scenario as
-`release_claim_race`), `flush_closure` and `flush_inflight` left it, because
-each takes more than 40 seconds now; `orphaned_lease` joined it.
+`Quick` now holds 18 configurations. `release_inflight` (the same scenario as
+`release_claim_race`) left it, because it takes more than 30 seconds now;
+`orphaned_lease` joined it. On four cores it takes about 2.5 minutes (2 minutes
+28 seconds measured), and with four TLC JVMs running at once it peaks at about
+14 GiB of memory. On a smaller machine the kernel kills JVMs, which shows as
+`Killed` in the output of a configuration.

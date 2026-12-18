@@ -1347,16 +1347,18 @@ Join(i) ==
 (*                     step: a success is published, because the run only  *)
 (*                     runs while a waiter is left; an error takes the     *)
 (*                     run out of the index at once and publishes nothing  *)
-(*   FnWindDown        a canceled executor returns: nothing is published   *)
+(*   FnWindDown        a canceled executor returns: nothing is published,  *)
+(*                     and the run ends in the same step (RunEnd)          *)
 (*   Pub*              the publication state machine                       *)
 (*   PubUnregister     the run leaves the index, sets published, releases  *)
 (*                     its leases and notes whether it must release the    *)
 (*                     handoff hold itself (no waiter left)                *)
 (*   RunReleaseHold    the run releases the hold, if it must               *)
-(*   RunEndFinishFirst, RunClose   endRun with its session still live:     *)
-(*                     the operation ends, then waitCh closes              *)
-(*   RunEndCloseFirst, RunFinishOp endRun with its session released:       *)
-(*                     waitCh closes, then the operation ends              *)
+(*   RunEnd            endRun. With its session live, the operation ends   *)
+(*                     and waitCh closes in one step. With its session     *)
+(*                     released, waitCh closes first                       *)
+(*   RunFinishOp       endRun with its session released: the operation     *)
+(*                     ends after waitCh closed                            *)
 (*                                                                         *)
 (* A run that publishes nothing skips every step from Pub* to              *)
 (* RunReleaseHold. The decision to publish sits in FnComplete because the  *)
@@ -1398,21 +1400,18 @@ CreateOc(i) ==
              pubState |-> "none", hold |-> FALSE, resId |-> 0,
              inIndex |-> TRUE,
              \* the run holds an operation on its producer's session until
-             \* RunFinishOp (endRun's finish)
+             \* RunEnd (live session) or RunFinishOp (released session)
+             \* ends it (endRun's finish)
              runOp |-> TRUE,
-             \* waitCh is closed (RunClose): the waiters wake
+             \* waitCh is closed (RunEnd): the waiters wake
              waitClosed |-> FALSE,
              \* publishRun set oc.published: the publication ended and the
              \* decisions for foreign waiters were made
              published |-> FALSE,
-             \* no waiter was left when published was set, so the run
-             \* itself releases the handoff hold (RunReleaseHold)
+             \* no waiter was left when published was set while the handoff
+             \* hold was still held, so the run itself releases the hold
+             \* (RunReleaseHold); false once it did
              runReleases |-> FALSE,
-             \* endRun's order: the operation ends first (finishFirst), or
-             \* waitCh closes first because the producer's session was
-             \* released (closeFirst); chosen by RunEndFinishFirst or
-             \* RunEndCloseFirst, by the producer's session at that moment
-             endOrder |-> "none",
              \* the callback goroutine holds the operation lease and the
              \* client shared-work lease from creation; see
              \* SharedLeaseReleasedWhenRetired
@@ -1749,25 +1748,51 @@ WaiterCancel(i) ==
     /\ UNCHANGED <<res, sessionEdges, countedEdges, sessionRelease,
                    evals, epoch, flushed>>
 
+\* endRun reads whether the producer's session was released and acts on it.
+\* If it was not, the operation ends first, so a caller that returns and
+\* releases its session finds the run no longer holding it. If it was, the
+\* cleanup that its operation held back runs when the operation ends and can
+\* take long, so the waiters wake first and the operation ends after
+\* (RunFinishOp). The read and the first step are one action (RunEnd, or
+\* FnWindDown for a canceled run); the session's cleanup is a separate set of
+\* actions in either order. These operators give what that step does to the
+\* session and to the run's own operation.
+RunSessionLive(o) == sessionRelease[ongoingCalls[o].sess].phase = "live"
+
+RunEndSessionRelease(o) ==
+    IF RunSessionLive(o)
+    THEN FinishSessionOperation(sessionRelease, ongoingCalls[o].sess)
+    ELSE sessionRelease
+
+RunEndRunOp(o) == IF RunSessionLive(o) THEN FALSE ELSE ongoingCalls[o].runOp
+
 \* FnWindDown: the cancel-requested executor finally exits. The run finds no
-\* waiter left, so it publishes nothing and releases its leases (runCall's
-\* tail), then ends. Until the executor exits, its resolver can still issue
-\* nested cache calls (SpawnNested) - that window permits a nested call during
-\* drain, which ModelNestedCalls enables so unrelated scenarios do not pay
-\* for nested-executor states. The run holds an operation on its producer's
-\* session until it ends, so a canceled executor that never exited would
-\* hold the session's release open; the action is therefore always enabled.
+\* waiter left, so it publishes nothing, releases its leases (runCall's tail)
+\* and ends (endRun), all in this one step: between the release of the leases
+\* and endRun, runCall takes no lock, touches no result and wakes no waiter,
+\* and a canceled run has no waiter left and is out of the index, so nothing
+\* could observe the gap. Until the executor exits, its resolver can still
+\* issue nested cache calls (SpawnNested) - that window permits a nested call
+\* during drain, which ModelNestedCalls enables so unrelated scenarios do not
+\* pay for nested-executor states. The run holds an operation on its
+\* producer's session until it ends, so a canceled executor that never exited
+\* would hold the session's release open; the action is therefore always
+\* enabled.
 FnWindDown(o) ==
     /\ ongoingCalls[o].fnState = "canceled"
     \* the executor cannot exit before its in-flight inner operation
     \* resolves (delivery or refusal); that operation is still counted
     /\ ongoingCalls[o].acqPending = 0
     /\ ~ongoingCalls[o].acqAdmitted
+    /\ RunSessionLive(o) => sessionRelease[ongoingCalls[o].sess].active > 0
+    /\ sessionRelease' = RunEndSessionRelease(o)
     /\ ongoingCalls' = [ongoingCalls EXCEPT ![o].fnState = "exited",
                                             ![o].pubState = "skipped",
-                                            ![o].sharedLease = RunLeaseAfterAbandon(o)]
+                                            ![o].sharedLease = RunLeaseAfterAbandon(o),
+                                            ![o].runOp = RunEndRunOp(o),
+                                            ![o].waitClosed = TRUE]
     /\ UNCHANGED <<invocations, res, ongoingCallIndex, sessionEdges, countedEdges,
-                   sessionRelease, evals, epoch, flushed>>
+                   evals, epoch, flushed>>
 
 \* Commit aggregate persistence intent and release the publication handoff
 \* hold in one egraphMu critical section. The registration check prevents a
@@ -2386,15 +2411,18 @@ PubAttachFailCloseBarrier(o) ==
 \* have asked for persistence. The same step sets oc.published and notes
 \* whether any waiter is left: if none is, nobody is left to release the hold
 \* on the published result, so the run does (RunReleaseHold), and a waiter
-\* that leaves after this, as the last one, releases the hold itself. Then
-\* the run releases its shared leases.
+\* that leaves after this, as the last one, releases the hold itself. A hold
+\* that is already released leaves the run nothing to release, so
+\* runReleases is set only for a held hold: whether the last waiter left just
+\* before this step or just after it would otherwise stay a difference of the
+\* run for the rest of the trace. Then the run releases its shared leases.
 PubUnregister(o) ==
     /\ ongoingCalls[o].pubState \in {"done", "failed"}
     /\ ongoingCalls[o].inIndex
     /\ ongoingCallIndex' = IndexWithout(o)
     /\ ongoingCalls' = [ongoingCalls EXCEPT ![o].inIndex = FALSE,
           ![o].published = TRUE,
-          ![o].runReleases = (ongoingCalls[o].waiters = 0),
+          ![o].runReleases = (ongoingCalls[o].waiters = 0 /\ ongoingCalls[o].hold),
           ![o].sharedLease = FALSE,
           ![o].needsPersistedEdge =
               /\ ongoingCalls[o].pubState = "done"
@@ -2408,14 +2436,15 @@ PubUnregister(o) ==
 \* RunReleaseHold: every waiter left while the run published, so the run
 \* releases the hold on the published result in its own egraphMu section
 \* (releaseOngoingCallHandoff), which first commits the admission-close
-\* persistence intent.
+\* persistence intent. The run then has nothing left to release, so
+\* runReleases is cleared with the hold.
 RunReleaseHold(o) ==
     \* holds egraphMu for writing; see WriteLockAvailable
     /\ WriteLockAvailable
     /\ ongoingCalls[o].published
     /\ ongoingCalls[o].runReleases
-    /\ ongoingCalls[o].hold
-    /\ ongoingCalls' = [ongoingCalls EXCEPT ![o].hold = FALSE]
+    /\ ongoingCalls' = [ongoingCalls EXCEPT ![o].hold = FALSE,
+                                             ![o].runReleases = FALSE]
     /\ res' = PersistThenDropHold(o)
     /\ UNCHANGED <<invocations, ongoingCallIndex, sessionEdges, countedEdges,
                    sessionRelease, evals, epoch, flushed>>
@@ -2425,57 +2454,35 @@ RunReleaseHold(o) ==
 RunBodyOver(o) ==
     \/ ongoingCalls[o].pubState = "skipped"
     \/ /\ ongoingCalls[o].published
-       /\ ~(ongoingCalls[o].runReleases /\ ongoingCalls[o].hold)
+       /\ ~ongoingCalls[o].runReleases
 
-\* RunEndFinishFirst / RunEndCloseFirst: endRun reads whether the producer's
-\* session was released and acts on it. If it was not, the operation ends
-\* first, so a caller that returns and releases its session finds the run no
-\* longer holding it. If it was, the cleanup that its operation held back
-\* runs when the operation ends and can take long, so the waiters wake first.
-\* The read and the first step are one action; the session's cleanup is a
-\* separate set of actions in either order.
-RunEndFinishFirst(o) ==
-    /\ ongoingCalls[o].endOrder = "none"
+\* RunEnd: endRun, after the run's body. With the session live, the operation
+\* ends and waitCh closes in one step. The gap between the two shows nothing:
+\* a waiter that is left holds an operation of its own, so a release that
+\* marks the session in the gap only defers its cleanup, as it does right
+\* after waitCh closes; with no waiter left, nobody observes waitCh; and a
+\* waiter's cancellation needs no closed waitCh.
+RunEnd(o) ==
     /\ ~ongoingCalls[o].waitClosed
     /\ RunBodyOver(o)
-    /\ sessionRelease[ongoingCalls[o].sess].phase = "live"
-    /\ sessionRelease[ongoingCalls[o].sess].active > 0
-    /\ sessionRelease' = FinishSessionOperation(sessionRelease, ongoingCalls[o].sess)
-    /\ ongoingCalls' = [ongoingCalls EXCEPT ![o].runOp = FALSE,
-                                             ![o].endOrder = "finishFirst"]
+    /\ RunSessionLive(o) => sessionRelease[ongoingCalls[o].sess].active > 0
+    /\ sessionRelease' = RunEndSessionRelease(o)
+    /\ ongoingCalls' = [ongoingCalls EXCEPT ![o].runOp = RunEndRunOp(o),
+                                             ![o].waitClosed = TRUE]
     /\ UNCHANGED <<invocations, res, ongoingCallIndex, sessionEdges, countedEdges,
                    evals, epoch, flushed>>
 
-RunEndCloseFirst(o) ==
-    /\ ongoingCalls[o].endOrder = "none"
-    /\ ~ongoingCalls[o].waitClosed
-    /\ RunBodyOver(o)
-    /\ sessionRelease[ongoingCalls[o].sess].phase # "live"
-    /\ ongoingCalls' = [ongoingCalls EXCEPT ![o].waitClosed = TRUE,
-                                             ![o].endOrder = "closeFirst"]
-    /\ UNCHANGED <<invocations, res, ongoingCallIndex, sessionEdges, countedEdges,
-                   sessionRelease, evals, epoch, flushed>>
-
 \* RunFinishOp: after the waiters woke, the run's operation on its producer's
-\* session ends (op.finish). If this is the last operation, the cleanup that
-\* was held back is assigned here.
+\* released session ends (op.finish). If this is the last operation, the
+\* cleanup that was held back is assigned here.
 RunFinishOp(o) ==
-    /\ ongoingCalls[o].endOrder = "closeFirst"
+    /\ ongoingCalls[o].waitClosed
     /\ ongoingCalls[o].runOp
     /\ sessionRelease[ongoingCalls[o].sess].active > 0
     /\ sessionRelease' = FinishSessionOperation(sessionRelease, ongoingCalls[o].sess)
     /\ ongoingCalls' = [ongoingCalls EXCEPT ![o].runOp = FALSE]
     /\ UNCHANGED <<invocations, res, ongoingCallIndex, sessionEdges, countedEdges,
                    evals, epoch, flushed>>
-
-\* RunClose: after its operation ended, the run closes waitCh and every
-\* waiter wakes.
-RunClose(o) ==
-    /\ ongoingCalls[o].endOrder = "finishFirst"
-    /\ ~ongoingCalls[o].waitClosed
-    /\ ongoingCalls' = [ongoingCalls EXCEPT ![o].waitClosed = TRUE]
-    /\ UNCHANGED <<invocations, res, ongoingCallIndex, sessionEdges, countedEdges,
-                   sessionRelease, evals, epoch, flushed>>
 
 \* WaiterObservePubErr: publication failed and the run ended; each waiter
 \* observes the error and returns it, decrementing the waiter count under
@@ -3585,7 +3592,6 @@ Restart ==
                                  !.replaced = FALSE,
                                  !.runOp = FALSE, !.waitClosed = TRUE,
                                  !.published = TRUE, !.runReleases = FALSE,
-                                 !.endOrder = "none",
                                  !.waiters = 0]]
     /\ ongoingCallIndex' = [k \in Calls \X Sessions |-> 0]
     \* A restart kills the process: evaluator goroutines die with it, so no
@@ -4490,8 +4496,7 @@ Next ==
          \/ PubAttachAddDep(o) \/ PubFinishOk(o)
          \/ PubAttachFailDropHold(o) \/ PubAttachFailCloseBarrier(o)
          \/ PubUnregister(o) \/ FnWindDown(o)
-         \/ RunReleaseHold(o)
-         \/ RunEndFinishFirst(o) \/ RunEndCloseFirst(o) \/ RunFinishOp(o) \/ RunClose(o)
+         \/ RunReleaseHold(o) \/ RunEnd(o) \/ RunFinishOp(o)
     \/ \E s \in Sessions :
          ReleaseSessionMark(s) \/ ReleaseSessionSnapshot(s)
            \/ ReleaseSessionCollect(s) \/ ReleaseSessionDelete(s)
@@ -4570,11 +4575,11 @@ SystemProgress(o) ==
     \/ PubUnregister(o)
     \* the run ends: it skips or finishes publishing, releases the hold if it
     \* must, ends its operation and wakes its waiters
-    \/ RunReleaseHold(o)
-    \/ RunEndFinishFirst(o) \/ RunEndCloseFirst(o) \/ RunFinishOp(o) \/ RunClose(o)
+    \/ RunReleaseHold(o) \/ RunEnd(o) \/ RunFinishOp(o)
 
 WaiterProgress(i) ==
     \/ LookupHit(i) \/ LookupMiss(i) \/ Join(i) \/ CreateOc(i)
+    \/ CreateOcRefused(i)
     \/ LookupHitClaim(i)
     \/ WaiterObserveFnErr(i) \/ WaiterObservePubErr(i)
     \/ WaiterDropHoldPubErr(i) \/ WaiterDropHoldCanceled(i)
@@ -4773,14 +4778,15 @@ TypeOK ==
          /\ ongoingCalls[o].waitClosed \in BOOLEAN
          /\ ongoingCalls[o].published \in BOOLEAN
          /\ ongoingCalls[o].runReleases \in BOOLEAN
-         /\ ongoingCalls[o].endOrder \in {"none", "closeFirst", "finishFirst"}
+         \* only a held hold is left for the run to release
+         /\ ongoingCalls[o].runReleases => ongoingCalls[o].hold
          /\ ongoingCalls[o].pubState \in
               {"none", "skipped", "begun", "attaching", "adopted", "attachFailClosing",
                "done", "failed"}
-         \* the run's operation ends before or after waitCh closes, in the
-         \* order its end chose, and only once it has begun to end
+         \* waitCh closes with the run's operation ended, unless the
+         \* producer's session was released: then the operation ends after
          /\ ongoingCalls[o].waitClosed =>
-              (ongoingCalls[o].endOrder # "none" \/ ~ongoingCalls[o].runOp)
+              (~ongoingCalls[o].runOp \/ ~RunSessionLive(o))
     /\ \A o \in OngoingCallIds : ongoingCalls[o].replaced \in BOOLEAN
     /\ \A o \in OngoingCallIds : ongoingCalls[o].declined \in BOOLEAN
     /\ \A o \in OngoingCallIds : ongoingCalls[o].acq \subseteq 1..Len(res)
@@ -5100,13 +5106,13 @@ LeaseFailureClean ==
 \* operation lease and the client shared-work lease its callback held,
 \* whether it published or not. Session teardown waits for these leases
 \* without a deadline, so an orphaned one wedges the session. The run ends its
-\* operation on the producer's session in the order endRun chose: before
-\* waitCh closes, or after.
+\* operation on the producer's session in the step that closes waitCh when
+\* that session is live, and after it when the session was released.
 SharedLeaseReleasedWhenRetired ==
     \A o \in OngoingCallIds :
         ongoingCalls[o].waitClosed =>
             /\ ~ongoingCalls[o].sharedLease
-            /\ ongoingCalls[o].endOrder = "finishFirst" => ~ongoingCalls[o].runOp
+            /\ (RunSessionLive(o) => ~ongoingCalls[o].runOp)
 
 \* Racing alone never manufactures an execution failure: if no failure
 \* injection is enabled, no invocation ends in "failed". Cancellation and a

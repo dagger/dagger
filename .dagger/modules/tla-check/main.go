@@ -67,6 +67,7 @@ var expectedOutcome = map[string]string{
 	// every core invariant, and strictly more behavior.)
 	"release_prune":         "",
 	"liveness":              "",
+	"liveness_release":      "",
 	"lazy":                  "",
 	"lazy_liveness":         "",
 	"lazy_stale_cancel":     "",
@@ -274,7 +275,9 @@ func (m *TlaCheck) base(source *dagger.Directory) *dagger.Container {
 var quickConfigs = []string{
 	"drain_nested_call",
 	"drain_orphan",
+	"flush_closure",
 	"flush_drained",
+	"flush_inflight",
 	"flush_roundtrip",
 	"lazy_liveness",
 	"lazy_parts_liveness",
