@@ -2393,6 +2393,10 @@ func (state *ContainerExecState) evaluateOutputs(ctx context.Context, container 
 			// through its nested client name the exec's call as their caller.
 			execMD.CallerRecipe = state.callerRecipe
 			execMD.ReadScope = state.readScope
+			// Unlike the two above, which name the call that set the exec up, this
+			// is the work that runs it: a lazy evaluation, or a function runtime's
+			// run, and ctx is the context of that work.
+			execMD.WaitNode = dagql.CurrentWaitNode(ctx)
 			// Same in-process pattern; a module runtime's parent metadata
 			// already names the function call instead.
 			SetExecutionIdentity(ctx, execMD)

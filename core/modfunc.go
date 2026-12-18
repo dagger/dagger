@@ -1297,6 +1297,10 @@ func (fn *ModuleFunction) Call(ctx context.Context, opts *CallOpts) (t dagql.Any
 	// call, which the recipe alone doesn't say: a session-bound call's own
 	// reads count, under the call above it.
 	fnCall.readScope = dagql.CurrentReadScope(ctx)
+	// The waits of those calls are the waits of this one's run, in the cache's
+	// wait graph: that is how a cycle between sessions through the module's
+	// requests is found.
+	fnCall.waitNode = dagql.CurrentWaitNode(ctx)
 	// A call made as the engine's own work, such as an SDK building a
 	// module's runtime, carries that to everything its module does to answer
 	// it: its calls are internal in telemetry, as the engine's own selects

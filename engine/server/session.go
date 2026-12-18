@@ -3228,11 +3228,7 @@ func (srv *Server) clientRequestContext(ctx context.Context, client *clientRunti
 		ctx = dagql.WithResultScope(ctx, client.fnCall.ResultScope)
 	}
 	// A module client's calls are made under the function call it answers.
-	if caller := client.fnCall.CallerRecipe(); caller != "" {
-		ctx = dagql.ContextWithCallerRecipe(ctx, caller)
-	}
-	// Its part reads count as reads made under that call.
-	ctx = dagql.ContextWithReadScope(ctx, client.fnCall.ReadScope())
+	ctx = client.fnCall.ContextForRequests(ctx)
 
 	// A module client's typedef constructors name the module's declarations
 	// by the module's rules, even when the client declared a core view of

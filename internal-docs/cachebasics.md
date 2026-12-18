@@ -383,6 +383,37 @@ The run excludes a waiter only until it begins to decide for it at its end: a
 waiter excluded before that gets no decision. The decision, once begun, is the
 waiter's outcome.
 
+### Cycles between sessions
+
+Sharing can make work wait on itself through the runs of different sessions:
+A's `x` calls `y`, B's `y` calls `z`, and A's `z` calls `x`, and each call joins
+a run that already exists. No session alone recurses, so the call's own context
+does not show it. The cache keeps a wait graph for this
+(`dagql/cache_wait_graph.go`). Its nodes are the runs of calls and the attempts
+of lazy evaluations, and an edge says that the work of one node waits on another
+for as long as the wait lasts. The node a context runs the work of is
+`CurrentWaitNode(ctx)`. A module function's runtime and a process in an exec
+make their calls through a nested client, and those are new requests that carry
+nothing of the context they were started from, so the engine hands the node
+over, as it does the caller's recipe (`ContextWithWaitNode`, taken from
+`FunctionCall.ContextForRequests` and `ExecutionMetadata.ContextForRequests`).
+A node whose work is over records no wait, since what it left running, such as a
+service, makes its requests under it after its end.
+
+Every join looks for the cycle it would close, under `callsMu`:
+
+- A call of another session whose join would close a cycle is refused. It runs
+  its call itself, in a run of its own session, and waits on nothing. The cache
+  counts it in `SharedCallStats().CycleRefusals` and logs it.
+- Another join that closes a cycle that no join across sessions can end fails
+  with `ErrCacheRecursiveCall`, as a call that waits on itself always did, before
+  any waiter is released for a cycle that would stay.
+- Any other join goes on, and breaks every cycle it closed at the newest join
+  across sessions on it. The cache releases every foreign waiter on that edge, and
+  each makes its call itself, counted under the reason `cycle`.
+- A wait on a lazy evaluation is never refused. It breaks what it can at joins
+  across sessions, and a cycle with none keeps the handling it always had.
+
 ## The short mental model
 
 If you just need the shortest usable mental model, it is:

@@ -2621,6 +2621,12 @@ type FunctionCall struct {
 	// count as reads made under it.
 	readScope dagql.ReadScope
 
+	// waitNode is the run whose work is this function call
+	// (dagql.CurrentWaitNode), carried engine-side only like callerRecipe, for
+	// the same reason: the cache's wait graph puts the waits of the module's
+	// requests under it, to find a cycle between sessions.
+	waitNode dagql.WaitNode
+
 	// engineWork marks a call made as the engine's own work (WithEngineWork),
 	// such as an SDK building a module's runtime. It is carried engine-side
 	// only like processSpan: the calls its module makes are the engine's own
@@ -2822,6 +2828,28 @@ func (fnCall *FunctionCall) ReadScope() dagql.ReadScope {
 		return dagql.ReadScope{}
 	}
 	return fnCall.readScope
+}
+
+// WaitNode returns the run whose work this function call is, which the requests
+// its module makes carry (dagql.ContextWithWaitNode).
+func (fnCall *FunctionCall) WaitNode() dagql.WaitNode {
+	if fnCall == nil {
+		return dagql.WaitNode{}
+	}
+	return fnCall.waitNode
+}
+
+// ContextForRequests returns ctx carrying what the requests this function
+// call's module makes are made under: the function call as their caller, what
+// their part reads count as, and the run whose work the function call is. A
+// function call that has none of them, such as the nil one of an ordinary exec's
+// client, leaves ctx as it is, so what the exec's own requests carry stays.
+func (fnCall *FunctionCall) ContextForRequests(ctx context.Context) context.Context {
+	if caller := fnCall.CallerRecipe(); caller != "" {
+		ctx = dagql.ContextWithCallerRecipe(ctx, caller)
+	}
+	ctx = dagql.ContextWithReadScope(ctx, fnCall.ReadScope())
+	return dagql.ContextWithWaitNode(ctx, fnCall.WaitNode())
 }
 
 // MarkOwnerSecretRead records that the call read a secret through its

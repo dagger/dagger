@@ -267,7 +267,7 @@ func TestCacheCrossSessionRunDoesNotExcludeAWaiterItDecidesFor(t *testing.T) {
 		f.cache.callsMu.Lock()
 		defer f.cache.callsMu.Unlock()
 		for _, fw := range run.foreign {
-			run.excludeLocked(fw, sharedReleaseBorrowed)
+			excludeForeignLocked(fw, sharedReleaseBorrowed)
 			assert.Check(t, fw.excludedBy == "", "the waiter the run decides for is not excluded")
 		}
 	}

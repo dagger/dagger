@@ -3558,6 +3558,12 @@ type Cache struct {
 	sharedReleases    map[string]uint64
 	sharedReleaseWait time.Duration
 
+	// sharedCycleRefusals counts the calls of other sessions that were refused a
+	// join because it would have closed a cycle between runs
+	// (checkJoinCycleLocked), and waitSeq orders the joins under callsMu.
+	sharedCycleRefusals atomic.Uint64
+	waitSeq             uint64
+
 	//
 	// indexes for eq classes, which are disjoint sets of digests considered equivalent and interchangeable
 	//
@@ -3938,7 +3944,17 @@ type lazyEvalAttempt struct {
 	// record this attempt.
 	profOpID uint64
 	spanCtx  trace.SpanContext
+
+	// waits are the waits the attempt's callback has on other runs and on lazy
+	// evaluations (the wait graph), and ended is set when the callback has
+	// returned. Both are guarded by callsMu, not the lazy state's mu.
+	waits waitSet
+	ended bool
 }
+
+func (a *lazyEvalAttempt) waitSet() *waitSet { return &a.waits }
+
+func (a *lazyEvalAttempt) waitEnded() bool { return a.ended }
 
 type sessionResourceBindings struct {
 	latestClientID string
@@ -5096,60 +5112,21 @@ type ongoingCall struct {
 	// call_exec/native op was, keeping mint and wait consistent and dangle-proof.
 	profSkip bool
 
-	// waitsOn counts the waits this call's work has on other ongoing calls,
-	// by call. Guarded by callsMu.
-	waitsOn map[*ongoingCall]int
+	// waits are the waits this call's work has on other runs and on lazy
+	// evaluations (the wait graph). Guarded by callsMu.
+	waits waitSet
+
+	// workEnded is set under callsMu when the call's resolver has returned. What
+	// the work left running, such as a service, makes requests under the call
+	// that wait on nothing the call's end depends on.
+	workEnded bool
 
 	res *sharedResult
 }
 
-// waitsOnLocked reports whether oc's work waits on target, directly or
-// through other ongoing calls. callsMu must be held.
-func (oc *ongoingCall) waitsOnLocked(target *ongoingCall) bool {
-	seen := map[*ongoingCall]struct{}{}
-	pending := []*ongoingCall{oc}
-	for len(pending) > 0 {
-		cur := pending[len(pending)-1]
-		pending = pending[:len(pending)-1]
-		if cur == target {
-			return true
-		}
-		if _, ok := seen[cur]; ok {
-			continue
-		}
-		seen[cur] = struct{}{}
-		for next := range cur.waitsOn {
-			pending = append(pending, next)
-		}
-	}
-	return false
-}
+func (oc *ongoingCall) waitSet() *waitSet { return &oc.waits }
 
-// addWaitLocked records that the work of the ongoing call ctx runs under, if
-// any, waits on oc. callsMu must be held.
-func addWaitLocked(ctx context.Context, oc *ongoingCall) {
-	waiter, _ := ctx.Value(ongoingCallContextKey{}).(*ongoingCall)
-	if waiter == nil {
-		return
-	}
-	if waiter.waitsOn == nil {
-		waiter.waitsOn = map[*ongoingCall]int{}
-	}
-	waiter.waitsOn[oc]++
-}
-
-// removeWait undoes addWaitLocked once the wait on oc ends.
-func (c *Cache) removeWait(ctx context.Context, oc *ongoingCall) {
-	waiter, _ := ctx.Value(ongoingCallContextKey{}).(*ongoingCall)
-	if waiter == nil {
-		return
-	}
-	c.callsMu.Lock()
-	defer c.callsMu.Unlock()
-	if waiter.waitsOn[oc]--; waiter.waitsOn[oc] <= 0 {
-		delete(waiter.waitsOn, oc)
-	}
-}
+func (oc *ongoingCall) waitEnded() bool { return oc.workEnded }
 
 // retireOngoingCallLocked closes the run oc to joins: it removes oc from
 // ongoingCalls if it is still the published call for its keys, since a
@@ -6386,9 +6363,6 @@ type cacheContextKey struct {
 	key string
 }
 
-// ongoingCallContextKey holds the ongoing call whose work a context runs.
-type ongoingCallContextKey struct{}
-
 // publishingRunContextKey holds the run whose publication a context belongs
 // to, which is only the context the run publishes under, not the one its
 // callback runs under. It scopes the run's attach hold to the publication:
@@ -7037,7 +7011,9 @@ func (c *Cache) runLazyTask(ctx context.Context, res AnyResult, shared *sharedRe
 			producerSkip := shared.profileSkip()
 			profWait := wcprof.BeginWait(stackCtx, lazyOpID, wcprof.WaitReasonLazy)
 			otelWaitStartNS := time.Now().UnixNano()
+			endWait := c.beginLazyWait(stackCtx, attempt)
 			retry, waitErr := c.waitForLazyEvaluation(stackCtx, shared, attempt)
+			endWait()
 			profWait.End()
 			// OTel joiner wait edge: the load-bearing edge — the lazy op is in the
 			// leader's subtree, not this joiner's, so this wait is the joiner's only
@@ -7137,6 +7113,8 @@ func (c *Cache) runLazyTask(ctx context.Context, res AnyResult, shared *sharedRe
 			cancel:  cancel,
 			waiters: 1,
 		}
+		// What the callback waits on, it waits on as the attempt does.
+		evalCtx = withWaitNode(evalCtx, attempt)
 		// profOpID and spanCtx start invalid on every fresh attempt record. Mint
 		// either target below, while the lazy state's mu is still held, before publishing the
 		// attempt pointer. A retry whose telemetry source is disabled therefore
@@ -7196,6 +7174,10 @@ func (c *Cache) runLazyTask(ctx context.Context, res AnyResult, shared *sharedRe
 			c.egraphMu.Unlock()
 			ownStep.End(nil)
 		}
+		// The leader waits on its attempt as any waiter does, and its edge is in
+		// the graph before the callback runs, so the callback's own waits close a
+		// cycle through it from their first instruction.
+		endWait := c.beginLazyWait(stackCtx, attempt)
 		_, spawnStep := BeginStep(evalCtx, "lazy.spawn")
 		go func() {
 			spawnStep.End(nil)
@@ -7220,6 +7202,7 @@ func (c *Cache) runLazyTask(ctx context.Context, res AnyResult, shared *sharedRe
 			abandoned := false
 			defer c.endPartTaskBody(context.WithoutCancel(attemptCtx), token, false)
 			callbackCtx, bodyDone, err := c.runLazyEvalBody(lazyCallbackCtx, shared, lazyEval, token, continuation)
+			c.endLazyAttempt(attempt)
 			if err == nil && spec == nil {
 				completeCtx, completeStep := BeginStep(callbackCtx, "lazy.completeNative")
 				err = c.completeNativePartTask(completeCtx, installationToken)
@@ -7329,6 +7312,7 @@ func (c *Cache) runLazyTask(ctx context.Context, res AnyResult, shared *sharedRe
 		profWait := wcprof.BeginWait(stackCtx, lazyOp.ID(), wcprof.WaitReasonLazy)
 		otelWaitStartNS := time.Now().UnixNano()
 		retry, waitErr := c.waitForLazyEvaluation(stackCtx, shared, attempt)
+		endWait()
 		profWait.End()
 		if lazySpan != nil {
 			// The leader's wait on its own lazy op is redundant with nesting but is
@@ -8717,11 +8701,11 @@ func (c *Cache) getOrInitCallInner(
 		// joiner must not emit a wait into it. Native is unaffected (full detail).
 		profSkip: req.ResultCall.ProfileSkip,
 	}
-	oc.sharedWorkCtx = context.WithValue(oc.sharedWorkCtx, ongoingCallContextKey{}, oc)
+	oc.sharedWorkCtx = withWaitNode(oc.sharedWorkCtx, oc)
 	decline.raise = func() { c.releaseJoinersOfDeclinedReuse(oc) }
 	decline.bindRun = func() { c.bindRunToProducer(oc) }
 	borrowed.onBorrow = func() { c.releaseWaitersLackingBorrowed(oc) }
-	addWaitLocked(ctx, oc)
+	addWaitLocked(ctx, oc, nil)
 	if req.IsPersistable {
 		oc.isPersistable.Store(true)
 	}
@@ -8791,6 +8775,10 @@ func (c *Cache) runCall(
 	}
 
 	c.callsMu.Lock()
+	// Whether it succeeded or failed, the call's work is over, so what the work
+	// left running, such as a service, makes requests under the call that wait on
+	// nothing the call's end depends on.
+	oc.workEnded = true
 	// The value is published only for a waiter that is still there to receive
 	// it. A waiter that leaves from now on does not stop the publication,
 	// which the run ends itself.
@@ -9106,7 +9094,7 @@ func (c *Cache) wait(
 	joined bool,
 	fw *foreignWaiter,
 ) (AnyResult, error) {
-	defer c.removeWait(ctx, oc)
+	defer c.removeWait(ctx, oc, fw)
 	// The caller of the call reads its mark whatever the call's outcome: a call
 	// that declined reuse and then failed, as a prompt that was cancelled does,
 	// still stands alone, and so does what stands for it (CallScopes). A caller

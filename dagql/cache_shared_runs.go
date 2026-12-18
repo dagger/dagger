@@ -82,12 +82,16 @@ type foreignWaiter struct {
 	// excluded is closed, and excludedBy says why, when the run learns while it
 	// goes on that its result is not for the waiter's session: the waiter stops
 	// waiting and runs its call itself. Both are set under callsMu, by
-	// excludeLocked, and not once the run has begun to decide for the waiter
+	// excludeForeignLocked, and not once the run has begun to decide for the waiter
 	// (deciding): the decision, which is the cache's own, is then the waiter's
 	// outcome.
 	excluded   chan struct{}
 	excludedBy string
 	deciding   bool
+
+	// joinSeq orders the joins of the cache, so that the newest of several waits
+	// can be told (checkJoinCycleLocked). Set under callsMu.
+	joinSeq uint64
 
 	// decision is made by the run before it wakes its waiters, and read by the
 	// waiter once it is woken.
@@ -410,16 +414,16 @@ func (c *Cache) termJoinHoldsLocked(req *CallRequest, id requestIdentity, oc *on
 // than the run's is a foreign waiter, which the run decides for when it
 // publishes, and which is returned. callsMu must be held.
 func (c *Cache) joinRunLocked(ctx context.Context, oc *ongoingCall, sessionID string, req *CallRequest, id requestIdentity) (*foreignWaiter, error) {
-	// The context's ancestry above catches a call that waits on itself through
-	// its own work. Calls started apart can reach each other too, each through
-	// the other's work: joining oc, whose work waits on this call's, would leave
-	// both waiting forever.
-	if waiter, _ := ctx.Value(ongoingCallContextKey{}).(*ongoingCall); waiter != nil && oc.waitsOnLocked(waiter) {
-		return nil, ErrCacheRecursiveCall
+	// Calls can reach each other, each through the other's work: joining oc,
+	// whose work waits on this call's, would leave both waiting forever. The
+	// wait graph tells, and a cycle is broken, or refused, or fails the call
+	// (checkJoinCycleLocked).
+	if err := c.checkJoinCycleLocked(ctx, oc, sessionID != oc.producerSession); err != nil {
+		return nil, err
 	}
 	oc.waiters++
-	addWaitLocked(ctx, oc)
 	if sessionID == oc.producerSession {
+		addWaitLocked(ctx, oc, nil)
 		if req.IsPersistable {
 			oc.isPersistable.Store(true)
 		}
@@ -433,6 +437,7 @@ func (c *Cache) joinRunLocked(ctx context.Context, oc *ongoingCall, sessionID st
 		own := *ev
 		scratch.CacheEvidence = &own
 	}
+	c.waitSeq++
 	fw := &foreignWaiter{
 		sessionID: sessionID,
 		excluded:  make(chan struct{}),
@@ -440,7 +445,9 @@ func (c *Cache) joinRunLocked(ctx context.Context, oc *ongoingCall, sessionID st
 		req:       &scratch,
 		identity:  id,
 		joinedAt:  time.Now(),
+		joinSeq:   c.waitSeq,
 	}
+	addWaitLocked(ctx, oc, fw)
 	oc.foreign = append(oc.foreign, fw)
 	oc.foreignActive.Add(1)
 	c.sharedJoins.Add(1)
@@ -468,12 +475,13 @@ func (oc *ongoingCall) foreignWaitersLocked() []*foreignWaiter {
 	return waiting
 }
 
-// excludeLocked releases a foreign waiter from the run while it goes on, for
+// excludeForeignLocked releases a foreign waiter from the run it waits on, for
 // the reason: the run has learned that its result is not for the waiter's
-// session, so the waiter need not wait for the end to run its call itself. A
-// waiter that left, that was excluded already, or that the run has begun to
-// decide for stays as it is. callsMu must be held.
-func (oc *ongoingCall) excludeLocked(fw *foreignWaiter, reason string) {
+// session, or that the waiter closes a cycle between runs, so the waiter need
+// not wait for the end to run its call itself. A waiter that left, that was
+// excluded already, or that the run has begun to decide for stays as it is.
+// callsMu must be held.
+func excludeForeignLocked(fw *foreignWaiter, reason string) {
 	if fw.left || fw.deciding || fw.excludedBy != "" {
 		return
 	}
@@ -499,7 +507,7 @@ func (c *Cache) bindRunToProducer(oc *ongoingCall) {
 	defer c.callsMu.Unlock()
 	c.unindexSharedRunLocked(oc)
 	for _, fw := range oc.foreignWaitersLocked() {
-		oc.excludeLocked(fw, sharedReleaseSessionBound)
+		excludeForeignLocked(fw, sharedReleaseSessionBound)
 	}
 }
 
@@ -546,7 +554,7 @@ func (c *Cache) releaseWaitersLackingBorrowed(oc *ongoingCall) {
 	c.callsMu.Lock()
 	defer c.callsMu.Unlock()
 	for _, fw := range lacking {
-		oc.excludeLocked(fw, sharedReleaseBorrowed)
+		excludeForeignLocked(fw, sharedReleaseBorrowed)
 	}
 }
 
@@ -614,7 +622,7 @@ func (c *Cache) foreignWaiterStillWaiting(fw *foreignWaiter) bool {
 	waiting := !fw.left && fw.excludedBy == ""
 	if waiting {
 		// From here the run's decision is the waiter's outcome: an exclusion that
-		// comes after it changes nothing (excludeLocked).
+		// comes after it changes nothing (excludeForeignLocked).
 		fw.deciding = true
 	}
 	c.callsMu.Unlock()
@@ -749,11 +757,15 @@ type SharedCallStats struct {
 	ReleaseWait time.Duration
 	// Running is how many shared runs are taking joins now.
 	Running int
+	// CycleRefusals is how many calls of other sessions were refused a join
+	// because it would have closed a cycle between runs, and ran their calls
+	// themselves without waiting.
+	CycleRefusals uint64
 }
 
 // SharedCallStats returns the counts of shared calls so far.
 func (c *Cache) SharedCallStats() SharedCallStats {
-	stats := SharedCallStats{Joins: c.sharedJoins.Load()}
+	stats := SharedCallStats{Joins: c.sharedJoins.Load(), CycleRefusals: c.sharedCycleRefusals.Load()}
 	c.sharedReleaseMu.Lock()
 	stats.Releases = make(map[string]uint64, len(c.sharedReleases))
 	for reason, n := range c.sharedReleases {
