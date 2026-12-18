@@ -432,6 +432,13 @@ func StopWhenSessionCloses(ctx context.Context) (context.Context, context.Cancel
 	if closing == nil {
 		return ctx, stop
 	}
+	select {
+	case <-closing:
+		// The session began closing before the work began: it never starts.
+		cancel(ErrSessionClosing)
+		return ctx, stop
+	default:
+	}
 	go func() {
 		select {
 		case <-closing:

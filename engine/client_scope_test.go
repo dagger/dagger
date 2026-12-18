@@ -96,6 +96,16 @@ func TestStopWhenSessionCloses(t *testing.T) {
 		require.ErrorIs(t, context.Cause(ctx), ErrSessionClosing)
 	})
 
+	t.Run("the session was closing before the work began", func(t *testing.T) {
+		t.Parallel()
+		authority := NewClientScopeAuthority()
+		authority.BeginClosing()
+		ctx, stop := StopWhenSessionCloses(closingTestContext(t, t.Context(), authority))
+		defer stop()
+		require.Error(t, ctx.Err(), "the work is stopped before it starts")
+		require.ErrorIs(t, context.Cause(ctx), ErrSessionClosing)
+	})
+
 	t.Run("the work ends first", func(t *testing.T) {
 		t.Parallel()
 		authority := NewClientScopeAuthority()

@@ -234,9 +234,10 @@ func (c *Cache) sessionHoldsAll(sessionID string, required *set.TreeSet[SessionR
 // indexSharedRunLocked makes oc, the run of a call that takes callers of other
 // sessions, findable by its recipe digest and by its term. The first run to
 // take a key keeps it while it takes joins, and a run that finds its key taken
-// stays the session's own, except that a run takes over a term slot from a run
-// the call's join checks found stale (stale), if the slot still holds it.
-// callsMu must be held.
+// stays the session's own. A run takes over a slot from a run that no longer
+// takes joins: for a term slot, a run the call's join checks found stale
+// (stale), if the slot still holds it, and for either slot, a run whose
+// producer's session is closing. callsMu must be held.
 func (c *Cache) indexSharedRunLocked(oc *ongoingCall, id requestIdentity, probe sharedRunProbe, stale []*ongoingCall) {
 	oc.sharedRecipe = id.recipe
 	oc.sharedTerm = probe.term
@@ -249,11 +250,11 @@ func (c *Cache) indexSharedRunLocked(oc *ongoingCall, id requestIdentity, probe 
 	if c.sharedRunsByTerm == nil {
 		c.sharedRunsByTerm = make(map[string]*ongoingCall)
 	}
-	if _, taken := c.sharedRunsByRecipe[id.recipe]; !taken {
+	if holder, taken := c.sharedRunsByRecipe[id.recipe]; !taken || holder.clientScopeLease.SessionClosing() {
 		c.sharedRunsByRecipe[id.recipe] = oc
 	}
 	if probe.term != "" {
-		if holder, taken := c.sharedRunsByTerm[probe.term]; !taken || slices.Contains(stale, holder) {
+		if holder, taken := c.sharedRunsByTerm[probe.term]; !taken || slices.Contains(stale, holder) || holder.clientScopeLease.SessionClosing() {
 			c.sharedRunsByTerm[probe.term] = oc
 		}
 	}
@@ -271,9 +272,11 @@ func (c *Cache) unindexSharedRunLocked(oc *ongoingCall) {
 }
 
 // sharedRunIndexedLocked reports whether oc is findable in either index of
-// shared runs. callsMu must be held.
+// shared runs, and takes joins: a run whose producer's session is closing stays
+// in the indexes until a live run takes its slot or it ends, but takes none.
+// callsMu must be held.
 func (c *Cache) sharedRunIndexedLocked(oc *ongoingCall) bool {
-	return oc.sharedRecipe != "" &&
+	return oc.sharedRecipe != "" && !oc.clientScopeLease.SessionClosing() &&
 		(c.sharedRunsByRecipe[oc.sharedRecipe] == oc || oc.sharedTerm != "" && c.sharedRunsByTerm[oc.sharedTerm] == oc)
 }
 
@@ -658,10 +661,14 @@ func (c *Cache) SharedCallStats() SharedCallStats {
 	c.callsMu.Lock()
 	running := make(map[*ongoingCall]struct{}, len(c.sharedRunsByRecipe)+len(c.sharedRunsByTerm))
 	for _, oc := range c.sharedRunsByRecipe {
-		running[oc] = struct{}{}
+		if !oc.clientScopeLease.SessionClosing() {
+			running[oc] = struct{}{}
+		}
 	}
 	for _, oc := range c.sharedRunsByTerm {
-		running[oc] = struct{}{}
+		if !oc.clientScopeLease.SessionClosing() {
+			running[oc] = struct{}{}
+		}
 	}
 	stats.Running = len(running)
 	c.callsMu.Unlock()
