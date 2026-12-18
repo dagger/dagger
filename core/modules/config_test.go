@@ -59,6 +59,20 @@ func TestParseNativeModuleManifest(t *testing.T) {
 	}
 }
 
+func TestParseNameOnlyModuleManifest(t *testing.T) {
+	t.Parallel()
+
+	cfg, err := ParseModuleConfigForFilename([]byte("name = \"ci\"\n"), Filename)
+	require.NoError(t, err)
+	require.Equal(t, "ci", cfg.Name)
+	require.Equal(t, &SDK{Source: "dang"}, cfg.SDK)
+	require.True(t, cfg.NativeManifest)
+
+	cfg, err = ParseModuleConfigForFilename([]byte("name = \"ci\"\nengineVersion = \"v0.20.0\"\n"), Filename)
+	require.NoError(t, err)
+	require.False(t, cfg.NativeManifest)
+}
+
 // A version 2 manifest accepts an include key and ignores it, so a manifest
 // written for an engine that read it still loads, and the engine writes none
 // back: the entrypoint's sources member returns the files outside the module.

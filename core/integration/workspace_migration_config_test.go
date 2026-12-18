@@ -34,7 +34,7 @@ package = 'bindings'
 `
 	base := workspaceBase(t, c).
 		WithNewFile("dagger.toml", original).
-		WithNewFile("sdk/dagger-module.toml", "name = 'custom-sdk'\n").
+		WithNewFile("sdk/dagger-module.toml", "name = 'custom-sdk'\nengineVersion = 'v0.9.9'\n").
 		WithNewFile("app/dagger.json", `{"name":"app","sdk":"../sdk"}`).
 		WithNewFile("child/dagger.json", `{"name":"child","sdk":{"source":"go"}}`).
 		WithNewFile("child/main.go", "package main\ntype Child struct{}\n")
@@ -142,7 +142,7 @@ path = './app'
 `
 	agent := workspaceBase(t, c).
 		WithNewFile("dagger.toml", original).
-		WithNewFile("sdk/dagger-module.toml", "name = 'custom-sdk'\n").
+		WithNewFile("sdk/dagger-module.toml", "name = 'custom-sdk'\nengineVersion = 'v0.9.9'\n").
 		WithNewFile("app/dagger.json", `{"name":"app","sdk":"../sdk"}`).
 		WithEnvVariable("CODEX_CI", "1")
 
