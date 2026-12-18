@@ -82,6 +82,15 @@ func TestCollectionTableRestoresCoveredColumn(t *testing.T) {
 	}
 }
 
+func TestCollectionTableExplicitAbsence(t *testing.T) {
+	db := collectionDB(testMatrix+"&pkg=a&!os", testMatrix+"&pkg=b&os=linux")
+	db.ImportSnapshots([]SpanSnapshot{testSnapshot(5, "TestOS/linux", testID(3), TestStatusSuccess)})
+	table := db.CollectionTable(db.SurfacedChecks()[0])
+	if table == nil || !slices.Equal(table.Columns, []string{"pkg", "os"}) {
+		t.Fatalf("test cannot cover explicit !os: %+v", table)
+	}
+}
+
 func TestCollectionTableLabels(t *testing.T) {
 	cases := map[string]string{
 		"&!cell":             "!cell",

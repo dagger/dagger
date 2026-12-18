@@ -108,7 +108,10 @@ func constantColumn(col *collectionColumn) bool {
 // rather than indexing all names and suffixes of potentially thousands of tests.
 func (db *DB) markCoveredColumns(items []*CheckNode, columns []*collectionColumn) {
 	for _, col := range columns {
-		col.covered = col.maxKeys > 0
+		// No reported test name represents an explicit absence or wildcard.
+		col.covered = col.maxKeys > 0 && !slices.ContainsFunc(col.cells, func(cell dagaddress.DimensionFilter) bool {
+			return cell.Dimension != "" && len(cell.Keys) == 0
+		})
 	}
 	for i, item := range items {
 		pending := map[string]bool{}
