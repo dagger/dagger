@@ -24,6 +24,7 @@ import (
 	"unsafe"
 	"weak"
 
+	"github.com/klauspost/compress/zstd"
 	"github.com/opencontainers/go-digest"
 	"github.com/stretchr/testify/require"
 	"github.com/zeebo/xxh3"
@@ -1071,28 +1072,23 @@ func TestFillLeavesNoPackBufferInThePool(t *testing.T) {
 	runtime.KeepAlive(pool)
 }
 
-// The zstd decoders in the scratch pool keep a reference to the pack they
-// unpacked last, until the pool drops them: a fill's packs are held after it
-// ends by no more than one for each decoder the pool keeps. The pack buffers
-// are not what holds them, and the budget doesn't count them.
-func TestFillLeavesNoMoreThanAPackForEachPooledDecoder(t *testing.T) {
+// The zstd decoder of a worker keeps a reference to the pack it unpacked last,
+// until the pool drops it: a decoder holds no more than that one pack, however
+// many packs it unpacked. The pool here has one worker, and every pack is
+// unpacked by the one decoder the test made, which the test keeps alive. The
+// pack buffers are not what holds the pack, and the budget doesn't count it.
+func TestFillLeavesNoMoreThanAPackForADecoder(t *testing.T) {
 	t.Parallel()
-	pool := testPool()
+	dec, err := zstd.NewReader(nil, zstd.WithDecoderConcurrency(1), zstd.WithDecoderMaxMemory(4*PackRawMax))
+	require.NoError(t, err)
+	t.Cleanup(dec.Close)
+	sc := &scratch{dec: dec, raw: make([]byte, 0, PackRawMax)}
+	pool := NewPool(PoolOptions{Connections: 8, Workers: 1, InFlight: 8 << 20, Idle: 10 * time.Second})
+	pool.scratch.New = func() any { return sc }
 	res, dir := packVolume(t, 8, true)
 	w := fillWatched(t, pool, res, dir)
 	require.Len(t, w.packs, 8, "a read for each pack")
 
-	// Take the decoders the pool kept, put the pool by, and let two
-	// collections empty what it still had.
-	var pooled []*scratch
-	for {
-		sc, _ := pool.scratch.Get().(*scratch)
-		if sc == nil {
-			break
-		}
-		pooled = append(pooled, sc)
-	}
-	pool.scratch = sync.Pool{}
 	runtime.GC()
 	runtime.GC()
 	held, bytes := 0, 0
@@ -1102,9 +1098,10 @@ func TestFillLeavesNoMoreThanAPackForEachPooledDecoder(t *testing.T) {
 			bytes += b.capacity
 		}
 	}
-	t.Logf("%d of %d packs, %d bytes, are held by the %d decoders the pool kept", held, len(w.packs), bytes, len(pooled))
-	require.LessOrEqual(t, held, len(pooled), "a pack for each decoder at most")
-	runtime.KeepAlive(pooled)
+	t.Logf("%d of %d packs, %d bytes, are held by the one decoder", held, len(w.packs), bytes)
+	require.LessOrEqual(t, held, 1, "a pack for the decoder at most")
+	runtime.KeepAlive(sc)
+	runtime.KeepAlive(pool)
 }
 
 func TestManifest(t *testing.T) {
