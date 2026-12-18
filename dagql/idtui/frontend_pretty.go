@@ -5325,6 +5325,11 @@ func (fe *frontendPretty) recalculateViewLocked() {
 		fe.promoteGeneratorsLocked()
 	}
 	fe.syncRewindsLocked()
+	// Even an interactive run ends with a printed report. Request its
+	// logs and render it with the real rows, which cannot be opened there.
+	if fe.finalLogs || fe.finalRender {
+		fe.CollapseSameShape = false
+	}
 	fe.rowsView = fe.db.RowsView(fe.FrontendOpts)
 	fe.rows = fe.rowsView.Rows(fe.FrontendOpts)
 
@@ -6695,7 +6700,9 @@ func (fe *frontendPretty) syncTreeNode(st *SpanTreeView, newPrefix treePrefix) {
 }
 
 func (fe *frontendPretty) syncTreeNodeInScope(st *SpanTreeView, newPrefix treePrefix, scope *spanTreeScope) {
-	changed := false
+	// Synthetic spans don't receive updates from the DB. Refresh their
+	// aggregates on a sync even when the group ID and expansion are stable.
+	changed := st.tree != nil && st.tree.Group != nil
 
 	ts := &fe.treeSync
 	if scope != nil {
@@ -8887,6 +8894,9 @@ func (fe *frontendPretty) goErrorOrigin() {
 			earliest = span
 		}
 	}
+	if fe.rows.BySpan[earliest.ID] == nil {
+		fe.expandToSpan(earliest.ID)
+	}
 	focusedRow := fe.rows.BySpan[earliest.ID]
 	if focusedRow == nil {
 		return
@@ -9013,7 +9023,9 @@ func (fe *frontendPretty) renderRowContentRest(ctx tuist.Context, out TermOutput
 		if len(origins) == 0 {
 			fe.renderStepError(out, r, row, prefix)
 		}
-	} else {
+	} else if row.Group == nil {
+		// Expanded groups leave the error and its origins to the member
+		// rows; claiming them here hides nested causes and their logs.
 		fe.renderStepError(out, r, row, prefix)
 	}
 	fe.renderDebug(out, row.Span, prefix+Block25+" ", false)

@@ -152,4 +152,48 @@ func TestCollapseSurfacesFailedMember(t *testing.T) {
 	frame = collapseFrame(fe)
 	require.Nil(t, fe.rows.BySpan[members[2]])
 	require.Contains(t, frame, "boom", "the collapsed group shows its failure:\n%s", frame)
+	fe.FocusedSpan = group.Span.ID
+	fe.goErrorOrigin()
+	require.Equal(t, members[2], fe.FocusedSpan, "r reopens the closed group")
+}
+
+func TestCollapseNestedError(t *testing.T) {
+	fe, members := newCollapseFrontend(t, 3, 1, true)
+	origin := prettyTestSpanID(99)
+	at := time.Unix(102, 0)
+	fe.db.ImportSnapshots([]dagui.SpanSnapshot{{
+		ID: origin, TraceID: prettyTestTraceID(), ParentID: members[0], Name: "withExec",
+		StartTime: at, EndTime: at.Add(time.Second), Final: true,
+		Status: sdktrace.Status{Code: codes.Error, Description: "exit code: 1"},
+	}})
+	fe.db.Spans.Map[members[0]].AddErrorOrigin(fe.db.Spans.Map[origin])
+	fe.setExpanded(members[0], false)
+	frame := collapseFrame(fe)
+	require.Contains(t, frame, "exit code: 1")
+	fe.FocusedSpan = fe.rows.Order[1].Span.ID
+	fe.goErrorOrigin()
+	require.Equal(t, origin, fe.FocusedSpan)
+}
+
+func TestCollapseRefreshesLiveCount(t *testing.T) {
+	fe, _ := newCollapseFrontend(t, 3, 0, true)
+	require.Contains(t, collapseFrame(fe), "×3")
+	at := time.Unix(110, 0)
+	fe.db.ImportSnapshots([]dagui.SpanSnapshot{{
+		ID: prettyTestSpanID(99), TraceID: prettyTestTraceID(), ParentID: prettyTestSpanID(1), Name: "Artifact.value",
+		CallDigest: "value1", StartTime: at, EndTime: at.Add(time.Second), Final: true,
+	}})
+	require.Contains(t, collapseFrame(fe), "×4")
+}
+
+func TestCollapseDisabledForFinalReport(t *testing.T) {
+	fe, members := newCollapseFrontend(t, 3, 0, true)
+	fe.Verbosity = dagui.ExpandCompletedVerbosity
+	for _, id := range members {
+		fe.logs.Logs[id] = testVterm(t, "member output\n")
+	}
+	require.Contains(t, collapseFrame(fe), "×3")
+	var report strings.Builder
+	require.NoError(t, fe.FinalRender(&report))
+	require.Equal(t, 3, strings.Count(report.String(), "member output"), report.String())
 }
