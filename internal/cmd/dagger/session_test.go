@@ -1,7 +1,14 @@
 package daggercmd
 
 import (
+	"bytes"
+	"context"
+	"net"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 )
@@ -113,4 +120,77 @@ func TestSessionClientParamsRejectConflictingWorkspaceModuleFlags(t *testing.T) 
 
 	_, err := sessionClientParams("secret")
 	require.ErrorContains(t, err, "mutually exclusive")
+}
+
+// An SDK ends `dagger session` by closing its stdin, and then stops reading its
+// output. That has to end the session while it still waits for its engine too,
+// or the CLI keeps dialing for a program that has gone.
+func TestSessionEndsItsEngineWaitWhenStdinCloses(t *testing.T) {
+	// Run the session in a fresh process, as an SDK does, without an engine.
+	const sessionEnv = "DAGGER_TEST_SESSION_ENGINE_WAIT"
+	if os.Getenv(sessionEnv) != "" {
+		os.Args = []string{"dagger", "session"}
+		Main()
+		return
+	}
+
+	// An engine that takes every connection and never answers it: the
+	// session is in its wait for the engine once it has connected here.
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer lis.Close()
+	accepted := make(chan net.Conn, 1)
+	go func() {
+		if conn, err := lis.Accept(); err == nil {
+			accepted <- conn
+		}
+	}()
+
+	executable, err := os.Executable()
+	require.NoError(t, err)
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, executable, "-test.run=^TestSessionEndsItsEngineWaitWhenStdinCloses$")
+	// A clean environment: a test run inside a Dagger exec has the exec's
+	// DAGGER_SESSION_PORT, and the session would join that one at once.
+	home := t.TempDir()
+	cmd.Env = []string{
+		"PATH=" + os.Getenv("PATH"),
+		"HOME=" + home,
+		"XDG_CONFIG_HOME=" + filepath.Join(home, ".config"),
+		"XDG_CACHE_HOME=" + filepath.Join(home, ".cache"),
+		"XDG_STATE_HOME=" + filepath.Join(home, ".local", "state"),
+		sessionEnv + "=1",
+		"_EXPERIMENTAL_DAGGER_RUNNER_HOST=tls://" + lis.Addr().String(),
+	}
+	stdin, err := cmd.StdinPipe()
+	require.NoError(t, err)
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	require.NoError(t, cmd.Start())
+	exited := make(chan error, 1)
+	go func() { exited <- cmd.Wait() }()
+
+	select {
+	case conn := <-accepted:
+		defer conn.Close()
+	case err := <-exited:
+		t.Fatalf("the session ended before it reached the engine: %v\n%s", err, stderr.String())
+	case <-time.After(30 * time.Second):
+		cancel()
+		<-exited
+		t.Fatalf("the session did not reach the engine; it printed:\n%s", stderr.String())
+	}
+
+	require.NoError(t, stdin.Close())
+	select {
+	case err := <-exited:
+		var exit *exec.ExitError
+		require.ErrorAs(t, err, &exit)
+		require.NotZero(t, exit.ExitCode(), stderr.String())
+	case <-time.After(10 * time.Second):
+		cancel()
+		<-exited
+		t.Fatalf("the session still waited for its engine 10 s after its stdin closed; it printed:\n%s", stderr.String())
+	}
 }

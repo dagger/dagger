@@ -9,6 +9,7 @@ import (
 	"net"
 	"os"
 	"os/signal"
+	"sync/atomic"
 	"syscall"
 
 	"github.com/google/uuid"
@@ -116,10 +117,19 @@ func EngineSession(cmd *cobra.Command, args []string) error {
 		l.Close()
 	}()
 
-	// shutdown if our parent closes stdin
+	// shutdown if our parent closes stdin. Closing the listener ends a session
+	// that serves it, but until the engine answers nothing does: then the wait
+	// for the engine ends too, so the CLI does not keep dialing for a parent
+	// that has gone. Once connected, the context stays alive for the cleanups.
+	ctx, endWait := context.WithCancel(ctx)
+	defer endWait()
+	var connected atomic.Bool
 	go func() {
 		io.Copy(io.Discard, os.Stdin)
 		l.Close()
+		if !connected.Load() {
+			endWait()
+		}
 	}()
 
 	port := l.Addr().(*net.TCPAddr).Port
@@ -130,6 +140,8 @@ func EngineSession(cmd *cobra.Command, args []string) error {
 	}
 
 	return withEngine(ctx, params, func(ctx context.Context, sess *client.Client) error {
+		connected.Store(true)
+
 		// Requests maintain their original trace context from the client, rather
 		// than appearing beneath the dagger session span, so in order to see any
 		// logs we need to reveal everything.
