@@ -430,6 +430,12 @@ func TestCacheCrossSessionCallJoinsARunByItsTerm(t *testing.T) {
 	assert.Equal(t, 7, cacheTestShareInt(t, b.res))
 	assert.Equal(t, a.res.cacheSharedResult(), b.res.cacheSharedResult())
 	assert.Equal(t, uint64(1), f.cache.SharedCallStats().Joins)
+	// B's recipe now finds the result it joined: publication taught it, as a
+	// cache hit by term does.
+	resolved, found, err := f.cache.lookupCacheForDigests(f.ctx("b"), "b", noopTypeResolver{}, bRecipe, bReq.ExtraDigests)
+	assert.NilError(t, err)
+	assert.Assert(t, found, "B's own digests find the result after the join")
+	assert.Equal(t, b.res.cacheSharedResult().id, resolved.cacheSharedResult().id)
 	f.releaseSessions("a", "b")
 }
 
