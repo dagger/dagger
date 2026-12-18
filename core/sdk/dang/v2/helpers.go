@@ -81,7 +81,7 @@ func (r *runtime) eval(
 			if err != nil {
 				return nil, fmt.Errorf("get dagql server: %w", err)
 			}
-			dagMod, err := initDangModule(ctx, srv, env)
+			dagMod, err := initDangModule(ctx, srv, env, "")
 			if err != nil {
 				return nil, err
 			}
@@ -1017,7 +1017,12 @@ func markDangLocalType(ctx context.Context, srv *dagql.Server, typeDef dagql.Obj
 	}
 }
 
-func initDangModule(ctx context.Context, srv *dagql.Server, env dang.ValueScope) (res dagql.ObjectResult[*core.Module], _ error) {
+// initDangModule builds the module that env's public bindings declare. Each
+// object gets a constructor, unless mainOf names the module: then only the
+// object that the native path takes as that module's main object gets one, as
+// a module served through an entrypoint needs (core.Module.MainObject), and
+// the others are plain objects.
+func initDangModule(ctx context.Context, srv *dagql.Server, env dang.ValueScope, mainOf string) (res dagql.ObjectResult[*core.Module], _ error) {
 	localTypes := collectDangLocalTypes(env)
 	sels := []dagql.Selector{
 		{
@@ -1026,6 +1031,19 @@ func initDangModule(ctx context.Context, srv *dagql.Server, env dang.ValueScope)
 	}
 
 	binds := env.Bindings(dang.PublicVisibility)
+	onlyMain := mainOf != ""
+	var mainObject string
+	if onlyMain {
+		var objects []string
+		for _, binding := range binds {
+			if _, ok := binding.Value.(*dang.ConstructorFunction); ok && isDangLocalValueBinding(env, binding.Key) {
+				objects = append(objects, binding.Key)
+			}
+		}
+		if i := dangshared.ModuleNamer(ctx).DeclaredNameIndex(mainOf, objects); i >= 0 {
+			mainObject = objects[i]
+		}
+	}
 	for _, binding := range binds {
 		if !isDangLocalValueBinding(env, binding.Key) {
 			continue
@@ -1036,30 +1054,32 @@ func initDangModule(ctx context.Context, srv *dagql.Server, env dang.ValueScope)
 			if err != nil {
 				return res, fmt.Errorf("failed to create object %s: %w", binding.Key, err)
 			}
-			fnDef, err := createFunction(ctx, srv, val.ObjectType, binding.Key, val.FnType, val.Closure, localTypes)
-			if err != nil {
-				return res, fmt.Errorf("failed to create constructor for %s: %w", binding.Key, err)
+			if !onlyMain || binding.Key == mainObject {
+				fnDef, err := createFunction(ctx, srv, val.ObjectType, binding.Key, val.FnType, val.Closure, localTypes)
+				if err != nil {
+					return res, fmt.Errorf("failed to create constructor for %s: %w", binding.Key, err)
+				}
+				fnDefID, err := fnDef.ID()
+				if err != nil {
+					return res, fmt.Errorf("failed to get constructor ID for %s: %w", binding.Key, err)
+				}
+				var objDefWithCtor dagql.ObjectResult[*core.TypeDef]
+				if err := srv.Select(ctx, objDef, &objDefWithCtor, dagql.Selector{
+					Field: "withConstructor",
+					Args:  []dagql.NamedInput{{Name: "function", Value: dagql.NewID[*core.Function](fnDefID)}},
+				}); err != nil {
+					return res, fmt.Errorf("failed to add constructor to object: %w", err)
+				}
+				objDef = objDefWithCtor
 			}
-			fnDefID, err := fnDef.ID()
-			if err != nil {
-				return res, fmt.Errorf("failed to get constructor ID for %s: %w", binding.Key, err)
-			}
-
-			var objDefWithCtor dagql.ObjectResult[*core.TypeDef]
-			if err := srv.Select(ctx, objDef, &objDefWithCtor, dagql.Selector{
-				Field: "withConstructor",
-				Args:  []dagql.NamedInput{{Name: "function", Value: dagql.NewID[*core.Function](fnDefID)}},
-			}); err != nil {
-				return res, fmt.Errorf("failed to add constructor to object: %w", err)
-			}
-			objDefWithCtorID, err := objDefWithCtor.ID()
+			objDefID, err := objDef.ID()
 			if err != nil {
 				return res, fmt.Errorf("failed to get object typedef ID for %s: %w", binding.Key, err)
 			}
 
 			sels = append(sels, dagql.Selector{
 				Field: "withObject",
-				Args:  []dagql.NamedInput{{Name: "object", Value: dagql.NewID[*core.TypeDef](objDefWithCtorID)}},
+				Args:  []dagql.NamedInput{{Name: "object", Value: dagql.NewID[*core.TypeDef](objDefID)}},
 			})
 
 		case *dang.Object:

@@ -160,6 +160,17 @@ func (b *SchemaBuilder) Append(mods ...Mod) *SchemaBuilder {
 	}
 }
 
+// SDKEntrypointMods are served to an SDK entrypoint's client on top of the
+// schema its module's SDK runs with (Module.SDKDeps), and to nothing else.
+// They are a registry because the package that serves them imports this one.
+var SDKEntrypointMods []Mod
+
+// ForSDKEntrypoint returns b with the SDKEntrypointMods, last, so that they
+// can refuse a name that b's modules take.
+func (b *SchemaBuilder) ForSDKEntrypoint() *SchemaBuilder {
+	return b.Append(SDKEntrypointMods...)
+}
+
 // SchemaBuilderMemo shares one builder, and so one built schema server, per
 // module set. Loading a handle resolves the module set its value references
 // (Query.ModDepsForCall) on every load; without a memo, each load would build
@@ -429,7 +440,7 @@ func (m *SchemaBuilderMemo) neutralRootLocked(facade Server) *Query {
 
 // clientIndependentSchema reports whether installing entries builds the same
 // schema for every client: they are user modules, whose installs depend only
-// on their results, and core modules identified by content, and no user
+// on their results, and other modules identified by content, and no user
 // module has .env user defaults, which installing expands against the
 // building client's host (ModuleFunction.mergeUserDefaultsTypeDefs).
 func clientIndependentSchema(entries []modDepEntry) bool {
@@ -449,8 +460,11 @@ func clientIndependentSchema(entries []modDepEntry) bool {
 				return false
 			}
 		default:
-			// Other module implementations may install context-dependent metadata.
-			return false
+			// Other module implementations may install context-dependent
+			// metadata, unless a content key says they don't.
+			if stable, ok := mod.(interface{ SchemaASTCacheKey() string }); !ok || stable.SchemaASTCacheKey() == "" {
+				return false
+			}
 		}
 	}
 	return true

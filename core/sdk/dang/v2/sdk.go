@@ -24,6 +24,17 @@ func (Impl) ModuleTypes(
 	deps *core.SchemaBuilder,
 	src dagql.ObjectResult[*core.ModuleSource],
 	scopedMod dagql.ObjectResult[*core.Module],
+) (dagql.ObjectResult[*core.Module], error) {
+	return moduleTypes(ctx, deps, src, scopedMod, "")
+}
+
+// moduleTypes is ModuleTypes, with mainOf as initDangModule takes it.
+func moduleTypes(
+	ctx context.Context,
+	deps *core.SchemaBuilder,
+	src dagql.ObjectResult[*core.ModuleSource],
+	scopedMod dagql.ObjectResult[*core.Module],
+	mainOf string,
 ) (inst dagql.ObjectResult[*core.Module], rerr error) {
 	dag, err := core.CurrentDagqlServer(ctx)
 	if err != nil {
@@ -79,7 +90,7 @@ func (Impl) ModuleTypes(
 
 	err = typecheckDangModule(ctx, src.Self().ModuleName, func(ctx context.Context) error {
 		_, err := evalDangSource(ctx, query, src, schemaJSONFile, nestedClientMetadata, true /* inert attachables */, nil, scopedMod, true /* for typedefs */, runner, func(ctx context.Context, env dang.ValueScope) ([]byte, error) {
-			mod, err := initDangModule(ctx, dag, env)
+			mod, err := initDangModule(ctx, dag, env, mainOf)
 			if err != nil {
 				return nil, err
 			}
@@ -147,22 +158,31 @@ func (r *runtime) Call(
 		}
 	}()
 
-	nestedClientMetadata, err := dangshared.NewNestedClientMetadata(ctx)
-	if err != nil {
-		return err
-	}
-
-	query, err := core.CurrentQuery(ctx)
-	if err != nil {
-		return fmt.Errorf("current query: %w", err)
-	}
-	schemaJSONFile, err := r.deps.SchemaIntrospectionJSONFileForModule(ctx)
-	if err != nil {
-		return fmt.Errorf("get schema introspection: %w", err)
-	}
-	outputBytes, err := r.eval(ctx, query, schemaJSONFile, nestedClientMetadata, true /* inert attachables */, fnCall, moduleContext)
+	outputBytes, err := r.run(ctx, fnCall, moduleContext)
 	if err != nil {
 		return err
 	}
 	return fnCall.ReturnValue(ctx, core.JSON(outputBytes))
+}
+
+// run evaluates fnCall's function and returns its result, unconverted errors
+// and all, for Call and for moduleReflect's call.
+func (r *runtime) run(
+	ctx context.Context,
+	fnCall *core.FunctionCall,
+	moduleContext dagql.ObjectResult[*core.Module],
+) ([]byte, error) {
+	nestedClientMetadata, err := dangshared.NewNestedClientMetadata(ctx)
+	if err != nil {
+		return nil, err
+	}
+	query, err := core.CurrentQuery(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("current query: %w", err)
+	}
+	schemaJSONFile, err := r.deps.SchemaIntrospectionJSONFileForModule(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("get schema introspection: %w", err)
+	}
+	return r.eval(ctx, query, schemaJSONFile, nestedClientMetadata, true /* inert attachables */, fnCall, moduleContext)
 }

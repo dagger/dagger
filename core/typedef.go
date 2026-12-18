@@ -2720,6 +2720,17 @@ func (fnCall *FunctionCall) SetProcessCallDigest(digest string) {
 	fnCall.processCallDigest = digest
 }
 
+// WithoutModuleProcess returns a copy of the call for a runtime that runs its
+// function in the engine on the call's behalf. The copy shares the call's
+// return state and spans, but starts no module process: its execs are the
+// function's own, as a native runtime's are.
+func (fnCall *FunctionCall) WithoutModuleProcess() *FunctionCall {
+	cp := *fnCall
+	cp.moduleProcess = false
+	cp.processCallDigest = ""
+	return &cp
+}
+
 // MarksModuleProcess reports whether the call's module process is the one
 // exec that ModuleCallDigestEnv marks, rather than every exec the call
 // starts.

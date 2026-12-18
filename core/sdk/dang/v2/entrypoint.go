@@ -44,7 +44,7 @@ func EntrypointModuleTypes(
 	if err != nil {
 		return inst, err
 	}
-	schemaJSONFile, err := deps.SchemaIntrospectionJSONFileForModule(ctx)
+	schemaJSONFile, err := deps.ForSDKEntrypoint().SchemaIntrospectionJSONFileForModule(ctx)
 	if err != nil {
 		return inst, fmt.Errorf("get entrypoint schema: %w", err)
 	}
@@ -182,7 +182,7 @@ func (r *entrypointRuntime) Call(
 	if err != nil {
 		return err
 	}
-	schemaJSONFile, err := r.deps.SchemaIntrospectionJSONFileForModule(ctx)
+	schemaJSONFile, err := r.deps.ForSDKEntrypoint().SchemaIntrospectionJSONFileForModule(ctx)
 	if err != nil {
 		return fmt.Errorf("get entrypoint schema: %w", err)
 	}
@@ -373,7 +373,7 @@ func evalEntrypointMember(
 	if err != nil {
 		return false, err
 	}
-	schemaJSONFile, err := mod.Self().SDKDeps().SchemaIntrospectionJSONFileForModule(ctx)
+	schemaJSONFile, err := mod.Self().SDKDeps().ForSDKEntrypoint().SchemaIntrospectionJSONFileForModule(ctx)
 	if err != nil {
 		return false, fmt.Errorf("get entrypoint schema: %w", err)
 	}

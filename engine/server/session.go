@@ -1921,6 +1921,9 @@ func (srv *Server) initializeClientRuntime(
 				}
 			}
 		}
+		if client.clientMetadata.SDKEntrypoint {
+			servedMods = servedMods.ForSDKEntrypoint()
+		}
 		client.servedMods = servedMods.ClientOwned()
 	} else if deps := nestedServedDeps(client.clientMetadata); deps != nil && opts.InertAttachables {
 		// An in-engine client running for a conversation (DangEval) serves

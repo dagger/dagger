@@ -1767,7 +1767,7 @@ func (s *moduleSourceSchema) loadEntrypointSources(ctx context.Context, src *cor
 		}
 		deps = deps.Append(core.NewUserMod(depMod))
 	}
-	schemaFile, err := deps.SchemaIntrospectionJSONFileForModule(ctx)
+	schemaFile, err := deps.ForSDKEntrypoint().SchemaIntrospectionJSONFileForModule(ctx)
 	if err != nil {
 		return fail(fmt.Errorf("get entrypoint schema: %w", err))
 	}

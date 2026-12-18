@@ -63,6 +63,27 @@ func TestClassifySource(t *testing.T) {
 	}
 }
 
+func TestCodeDir(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		source string
+		local  bool
+		want   string
+	}{
+		{source: "internal/dagger/entrypoint", local: true, want: "."},
+		{source: "./internal/dagger/entrypoint/", local: true, want: "."},
+		{source: "src/internal/dagger/entrypoint", local: true, want: "src"},
+		{source: "./a/b/internal/dagger/entrypoint", local: true, want: "a/b"},
+		{source: "./entrypoint", local: true, want: "."},
+		{source: "src/xinternal/dagger/entrypoint", local: true, want: "."},
+		{source: ".", local: true, want: "."},
+		{source: "github.com/org/repo/internal/dagger/entrypoint", local: false, want: "."},
+	} {
+		require.Equal(t, tc.want, CodeDir(tc.source, tc.local), tc.source)
+	}
+}
+
 func TestFunctionArgsJSON(t *testing.T) {
 	t.Parallel()
 

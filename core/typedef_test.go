@@ -158,6 +158,24 @@ func TestFunctionCallReturnValueAllowsNull(t *testing.T) {
 	require.Nil(t, res.Value)
 }
 
+func TestFunctionCallWithoutModuleProcess(t *testing.T) {
+	fnCall := newFunctionCall(FunctionCall{Name: "fn"})
+	fnCall.SetModuleProcess()
+	fnCall.SetProcessCallDigest("digest")
+	env := []string{ModuleCallDigestEnv + "=digest"}
+
+	cp := fnCall.WithoutModuleProcess()
+	require.False(t, cp.MarksModuleProcess())
+	require.False(t, IsModuleProcessExec(cp, env))
+	require.True(t, IsModuleProcessExec(fnCall, env))
+
+	require.NoError(t, cp.ReturnValue(context.Background(), JSON(`"from the copy"`)))
+	res, ok, err := fnCall.returnResult()
+	require.NoError(t, err)
+	require.True(t, ok)
+	require.Equal(t, "from the copy", res.Value)
+}
+
 func TestFunctionCallReturnIsExactlyOnce(t *testing.T) {
 	fnCall := newFunctionCall(FunctionCall{Name: "fn"})
 

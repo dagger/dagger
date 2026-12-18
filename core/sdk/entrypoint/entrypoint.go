@@ -446,6 +446,18 @@ func sourceSubpath(src *core.ModuleSource, source string) (string, error) {
 	return filepath.Join(rootSubpath, cleaned), nil
 }
 
+// CodeDir returns the directory of the module's own code, relative to the
+// module directory: <dir> for a local entrypoint at
+// <dir>/internal/dagger/entrypoint, where SDKs generate one, and the module
+// directory for any other entrypoint.
+func CodeDir(source string, local bool) string {
+	dir, generated := strings.CutSuffix(filepath.ToSlash(filepath.Clean(source)), "/internal/dagger/entrypoint")
+	if !local || !generated {
+		return "."
+	}
+	return filepath.FromSlash(dir)
+}
+
 // WorkspaceCallArg encodes the workspace argument shared by types and call.
 func WorkspaceCallArg(workspace dagql.ObjectResult[*core.Workspace]) (*core.FunctionCallArgValue, error) {
 	id, err := workspace.ID()
