@@ -324,52 +324,69 @@ func (files *GitTreeFiles) sparseManifest(paths []string) []byte {
 	return manifest.Bytes()
 }
 
-// writeSparseTree writes the paths a manifest marks as held under the tree
-// directory of snapshotRoot, as a checkout of the commit writes them, with Git
-// applying the tree's attributes, along with the tree's symlinks. With the
-// directories writeSparseDirs adds, a path's parents and any symlink resolve as
-// they do in a full checkout, and the only difference is which files are there.
-func (files *GitTreeFiles) writeSparseTree(ctx context.Context, snapshotRoot string, marks map[string]byte) error {
+// heldEntries lists the files and symlinks a manifest marks as held, each
+// "mode oid path" and in the order of a read of the same files
+// (GitSparseReadFiles), so the commits that change none of them list the same.
+func (files *GitTreeFiles) heldEntries(marks map[string]byte) []string {
 	held := make([]string, 0, len(marks))
 	for p, mark := range marks {
 		if (mark == gitSparseEntryFile || mark == gitSparseEntrySymlink) && files.Has(p) {
-			held = append(held, p)
+			entry := files.entries[p]
+			held = append(held, entry.mode+" "+entry.oid+" "+p)
 		}
 	}
 	slices.Sort(held)
-	if err := files.Fetch(ctx, held); err != nil {
-		return err
-	}
+	return held
+}
 
-	dest := filepath.Join(snapshotRoot, gitSparseTreeDir)
-	rootInfo, err := os.Stat(snapshotRoot)
+// GitSparseFilesMount loads the files, each "mode oid path", from the cached
+// read of those objects (__sparseFiles) and calls use with the directory that
+// holds them, which is valid until use returns. An engine that holds the
+// record of the read has the files without the mirror.
+type GitSparseFilesMount func(ctx context.Context, files []string, use func(dir string) error) error
+
+// writeSparseTree writes the held files, each "mode oid path", under the tree
+// directory of the snapshot at dest, as a checkout of the commit writes them,
+// with Git applying the tree's attributes, along with the tree's symlinks. It
+// copies them from the files the read of the same list holds (loadFiles), as the
+// read wrote them from the objects, and takes nothing from the mirror, so a
+// commit that changes none of them has the same read as the commit before it.
+// With the directories writeSparseDirs adds, a path's parents and any symlink
+// resolve as they do in a full checkout, and the only difference is which files
+// are there.
+//
+// The list is the one the read would write, so the attributes of the files it
+// holds apply as a checkout of them applies, whichever way the tree comes by
+// them: the read's index is made of exactly these entries.
+func (files *GitTreeFiles) writeSparseTree(ctx context.Context, dest layercopy.Mount, held []string, loadFiles GitSparseFilesMount) error {
+	treeDir := filepath.Join(dest.Root, gitSparseTreeDir)
+	rootInfo, err := os.Stat(dest.Root)
 	if err != nil {
 		return err
 	}
-	if err := os.Mkdir(dest, rootInfo.Mode().Perm()); err != nil {
+	if err := os.Mkdir(treeDir, rootInfo.Mode().Perm()); err != nil {
 		return err
 	}
-	if err := os.Chmod(dest, rootInfo.Mode().Perm()); err != nil {
+	if err := os.Chmod(treeDir, rootInfo.Mode().Perm()); err != nil {
 		return err
 	}
-
-	var index bytes.Buffer
-	for _, p := range held {
-		entry := files.entries[p]
-		fmt.Fprintf(&index, "%s %s\t%s\x00", entry.mode, entry.oid, p)
+	if len(held) == 0 {
+		return nil
 	}
-	indexFile := filepath.Join(snapshotRoot, "index")
-	git := files.git.New(gitutil.WithWorkTree(dest), gitutil.WithIndexFile(indexFile))
-	if _, err := git.RunWithStdin(ctx, &index, "update-index", "-z", "--add", "--index-info"); err != nil {
-		return fmt.Errorf("build index: %w", err)
-	}
-	if _, err := git.Run(ctx, "checkout-index", "--all", "--force"); err != nil {
-		return fmt.Errorf("write files: %w", err)
-	}
-	if err := os.Remove(indexFile); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return err
-	}
-	return nil
+	return loadFiles(ctx, held, func(dir string) error {
+		copier, err := layercopy.NewCopier(dest)
+		if err != nil {
+			return err
+		}
+		err = copier.Copy(ctx, layercopy.Mount{Root: dir}, "/", "/"+gitSparseTreeDir, layercopy.CopyOptions{
+			CopyDirContents: true,
+			ReplaceExisting: true,
+		})
+		if err := errors.Join(err, copier.Close()); err != nil {
+			return fmt.Errorf("copy files: %w", err)
+		}
+		return nil
+	})
 }
 
 // gitSparseDirs returns every directory of a tree with these paths (slash
@@ -391,8 +408,8 @@ func gitSparseDirs(paths []string) []string {
 }
 
 // writeSparseDirs makes every directory of the commit's tree in a sparse tree
-// writeSparseTree wrote: checkout-index has made those of the files it wrote,
-// and this makes the rest. It reads nothing of the mirror, only the commit's
+// writeSparseTree wrote: the copy has made those of the files it wrote, and
+// this makes the rest. It reads nothing of the mirror, only the commit's
 // listing.
 func (files *GitTreeFiles) writeSparseDirs(snapshotRoot string) error {
 	dest := filepath.Join(snapshotRoot, gitSparseTreeDir)
@@ -520,14 +537,14 @@ func (ref *RemoteGitRef) buildSparseWorkspaceLists(
 }
 
 // SparseTree gives the caller a snapshot holding the files that the lists mark as
-// held from this commit's tree, fetching only them. The lists say which they
-// are, and the objects list gives each one's object ID, so it reads nothing of
-// the commit's tree from the mirror but those files.
+// held from this commit's tree. The lists say which they are, and the objects
+// list gives each one's object ID, so the tree is the read of those objects
+// (loadFiles), which any commit that changes none of them makes as well, and reads
+// nothing of the commit's tree from the mirror.
 //
 // Sessions that ask for the same tree at the same moment share one build, which
-// key identifies. A build writes the files under the blobless mirror's lock,
-// which costs more the more files it fetches, so builds made one after another
-// made the sessions' waits grow with the square of their number.
+// key identifies. Each build copies the files out of the read's snapshot, so
+// builds made one after another by every session would copy them once for each.
 //
 // The key holds no session, unlike the cached listing of a remote
 // (remoteCacheKey), whose answer moves with the remote's refs and the caller's
@@ -550,9 +567,9 @@ func (ref *RemoteGitRef) buildSparseWorkspaceLists(
 // which holds its whole selection, is identified by content.
 func (ref *RemoteGitRef) SparseTree(
 	ctx context.Context,
-	dag *dagql.Server,
 	key string,
 	lists dagql.ObjectResult[*Directory],
+	loadFiles GitSparseFilesMount,
 ) (*Directory, error) {
 	query, err := CurrentQuery(ctx)
 	if err != nil {
@@ -574,18 +591,12 @@ func (ref *RemoteGitRef) SparseTree(
 		}
 		objects = parseGitSparseObjects(objectsData)
 	}
-	// Selected by every caller, not only the one that builds, so that each
-	// session holds the mirror its joined build reads from.
-	repo, err := ref.repo.withBloblessMirror(ctx, dag)
-	if err != nil {
-		return nil, err
-	}
-	services, err := repo.servicesKey(ctx)
+	services, err := ref.repo.servicesKey(ctx)
 	if err != nil {
 		return nil, err
 	}
 	return shareGitSparseTree(ctx, query, key+services, func(ctx context.Context) (bkcache.ImmutableRef, error) {
-		return ref.buildSparseTree(ctx, repo, manifest, objects)
+		return ref.buildSparseTree(ctx, manifest, objects, loadFiles)
 	})
 }
 
@@ -786,14 +797,14 @@ func startGitSparseTreeBuild(
 }
 
 // buildSparseTree writes the files the manifest marks as held from this
-// commit's tree into a new snapshot, fetching only them. It holds the blobless
-// mirror repo reads from for all of it, since reading the mirror is all it does,
-// and for few files. objects is nil for a commit with submodules.
+// commit's tree into a new snapshot, from the read of those objects (loadFiles),
+// which fetches only them, and holds the mirror for the time of that read
+// alone. objects is nil for a commit with submodules.
 func (ref *RemoteGitRef) buildSparseTree(
 	ctx context.Context,
-	repo *RemoteGitRepository,
 	manifest *gitSparseManifest,
 	objects *gitSparseObjects,
+	loadFiles GitSparseFilesMount,
 ) (_ bkcache.ImmutableRef, rerr error) {
 	query, err := CurrentQuery(ctx)
 	if err != nil {
@@ -801,7 +812,7 @@ func (ref *RemoteGitRef) buildSparseTree(
 	}
 	checkoutRef, err := query.SnapshotManager().New(ctx, nil,
 		bkcache.WithRecordType(bkclient.UsageRecordTypeGitCheckout),
-		bkcache.WithDescription(fmt.Sprintf("git sparse checkout for %s (%s %s)", repo.URL.Remote(), ref.Name, ref.SHA)))
+		bkcache.WithDescription(fmt.Sprintf("git sparse checkout for %s (%s %s)", ref.repo.URL.Remote(), ref.Name, ref.SHA)))
 	if err != nil {
 		return nil, err
 	}
@@ -810,7 +821,7 @@ func (ref *RemoteGitRef) buildSparseTree(
 			checkoutRef.Release(context.WithoutCancel(ctx))
 		}
 	}()
-	err = MountRef(ctx, checkoutRef, func(root string, _ *mount.Mount) error {
+	err = MountRef(ctx, checkoutRef, func(root string, mnt *mount.Mount) error {
 		// What a path of the snapshot is timed by is decided once, whichever
 		// way the tree is written (core/git_checkout_times.go): by its object
 		// ID, or the fixed time where it has none.
@@ -821,17 +832,13 @@ func (ref *RemoteGitRef) buildSparseTree(
 				return err
 			}
 		} else {
-			// What reads the mirror runs while it's held: the files written out
-			// of the lists. The rest of the snapshot, its directories, needs only
-			// the listing, so it's written after the mirror is released.
-			files := &GitTreeFiles{repo: repo, entries: objects.byPath}
-			err := repo.mount(ctx, 1, false, []GitRefBackend{ref}, func(ctx context.Context, git *gitutil.GitCLI) error {
-				files.git = git
-				return files.writeSparseTree(ctx, root, manifest.entries)
-			})
+			files := &GitTreeFiles{entries: objects.byPath}
+			err := files.writeSparseTree(ctx, layercopy.Mount{Root: root, Mount: mnt}, files.heldEntries(manifest.entries), loadFiles)
 			if err != nil {
 				return err
 			}
+			// The rest of the snapshot, its directories, needs only the
+			// listing.
 			if err := files.writeSparseDirs(root); err != nil {
 				return err
 			}
@@ -840,7 +847,7 @@ func (ref *RemoteGitRef) buildSparseTree(
 		return normalizeGitCheckoutTimes(ctx, root, "", timed)
 	})
 	if err != nil {
-		return nil, fmt.Errorf("sparse checkout of %s in %s: %w", ref.Name, repo.URL.Remote(), err)
+		return nil, fmt.Errorf("sparse checkout of %s in %s: %w", ref.Name, ref.repo.URL.Remote(), err)
 	}
 	snap, err := checkoutRef.Commit(ctx)
 	if err != nil {

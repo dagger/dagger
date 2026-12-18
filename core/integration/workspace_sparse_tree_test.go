@@ -790,11 +790,13 @@ func (WorkspaceSuite) TestGitWorkspaceSparseReadsAcrossCommits(ctx context.Conte
 		}
 	}
 	// The cache outcomes of the reads by object ID, by the span each is made
-	// under: the workspace's own reads (Workspace.directory) and the loads of
-	// the plan of its lists (GitRef.__sparseWorkspaceLists). A read made under
-	// another span fails the test, so that none drops out of these silently.
+	// under: the workspace's own reads (Workspace.directory), the loads of the
+	// plan of its lists (GitRef.__sparseWorkspaceLists) and the loads of its
+	// sparse tree (GitRef.__sparseWorkspaceTree). A read made under another span
+	// fails the test, so that none drops out of these silently.
 	outcomes := map[string][]string{}
 	planOutcomes := map[string][]string{}
+	treeOutcomes := map[string][]string{}
 	// the routes of the workspace's reads that were answered
 	routes := map[string][]string{}
 	for _, s := range spans {
@@ -807,6 +809,8 @@ func (WorkspaceSuite) TestGitWorkspaceSparseReadsAcrossCommits(ctx context.Conte
 				outcomes[sha] = append(outcomes[sha], outcome)
 			case "GitRef.__sparseWorkspaceLists":
 				planOutcomes[sha] = append(planOutcomes[sha], outcome)
+			case "GitRef.__sparseWorkspaceTree":
+				treeOutcomes[sha] = append(treeOutcomes[sha], outcome)
 			default:
 				require.Failf(t, "a read by object ID is made under a span the test does not know", "%q is under %q", s.Name, parent)
 			}
@@ -814,7 +818,7 @@ func (WorkspaceSuite) TestGitWorkspaceSparseReadsAcrossCommits(ctx context.Conte
 			routes[sha] = append(routes[sha], s.Attrs["dagger.io/cache.hit.route"])
 		}
 	}
-	t.Logf("sparse read outcomes: base %v, moved %v, other %v; the plan's loads: base %v, moved %v; answered reads: base %v, moved %v", outcomes[base], outcomes[moved], outcomes[""], planOutcomes[base], planOutcomes[moved], routes[base], routes[moved])
+	t.Logf("sparse read outcomes: base %v, moved %v, other %v; the plan's loads: base %v, moved %v; the sparse tree's: base %v, moved %v; answered reads: base %v, moved %v", outcomes[base], outcomes[moved], outcomes[""], planOutcomes[base], planOutcomes[moved], treeOutcomes[base], treeOutcomes[moved], routes[base], routes[moved])
 	require.NotEmpty(t, outcomes[base], "the first session's reads must be found by their session")
 	require.NotEmpty(t, outcomes[moved], "the second session's reads must be found by their session")
 	require.NotContains(t, outcomes[base], "hit", "the first session's reads have nothing to reuse")
@@ -826,6 +830,10 @@ func (WorkspaceSuite) TestGitWorkspaceSparseReadsAcrossCommits(ctx context.Conte
 	// read, so base's loads answer both.
 	require.Equal(t, []string{"executed", "executed"}, planOutcomes[base], "the plan's two loads, of the config files and of the config they include, have nothing to reuse")
 	require.Equal(t, []string{"hit", "hit"}, planOutcomes[moved], "base's loads answer the plan's two at moved, which changed none of the files they read")
+	// moved changed a file the sparse tree holds (sparseWorkspaceMove), so its
+	// load of the held files runs again.
+	require.Equal(t, []string{"executed"}, treeOutcomes[base], "the sparse tree's load has nothing to reuse")
+	require.Equal(t, []string{"executed"}, treeOutcomes[moved], "moved changes a file the sparse tree holds, so its load runs again")
 }
 
 // TestGitWorkspaceFullReadsStayInsideAfterASparseRead asserts that a read of

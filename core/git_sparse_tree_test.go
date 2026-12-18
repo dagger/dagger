@@ -15,6 +15,7 @@ import (
 	"slices"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -26,6 +27,7 @@ import (
 	"github.com/dagger/dagger/engine/snapshots/testutil"
 	"github.com/dagger/dagger/internal/buildkit/util/compression"
 	"github.com/dagger/dagger/util/gitutil"
+	"github.com/dagger/dagger/util/layercopy"
 	"github.com/opencontainers/go-digest"
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
 	"github.com/stretchr/testify/require"
@@ -1364,6 +1366,223 @@ func TestGitTreeFilesLoadsContentsByObjectID(t *testing.T) {
 	require.NotEqual(t, string(want["dagger.toml"]), string(got))
 }
 
+// gitSparseTestMount is GitSparseFilesMount over the mirror git reads, as
+// __sparseFiles writes the files it is asked for: into a snapshot of their own,
+// with their object times.
+func gitSparseTestMount(t *testing.T, git *gitutil.GitCLI) GitSparseFilesMount {
+	return func(ctx context.Context, list []string, use func(dir string) error) error {
+		root := t.TempDir()
+		if err := os.Chmod(root, 0o755); err != nil {
+			return err
+		}
+		if err := writeSparseFiles(ctx, git, root, list, nil); err != nil {
+			return err
+		}
+		objects := gitCheckoutObjects{}
+		for _, entry := range list {
+			_, oid, p := splitGitSparseReadFile(entry)
+			objects[path.Join(gitSparseTreeDir, p)] = oid
+		}
+		if err := normalizeGitCheckoutTimes(ctx, root, "", objects); err != nil {
+			return err
+		}
+		return use(filepath.Join(root, gitSparseTreeDir))
+	}
+}
+
+// referenceSparseTree writes a sparse tree as it was written before its files
+// came from a read by object ID: out of the mirror that holds their objects,
+// with one checkout-index of the files the manifest marks as held.
+func referenceSparseTree(ctx context.Context, files *GitTreeFiles, git *gitutil.GitCLI, snapshotRoot string, marks map[string]byte) error {
+	held := make([]string, 0, len(marks))
+	for p, mark := range marks {
+		if (mark == gitSparseEntryFile || mark == gitSparseEntrySymlink) && files.Has(p) {
+			held = append(held, p)
+		}
+	}
+	slices.Sort(held)
+	dest := filepath.Join(snapshotRoot, gitSparseTreeDir)
+	rootInfo, err := os.Stat(snapshotRoot)
+	if err != nil {
+		return err
+	}
+	if err := os.Mkdir(dest, rootInfo.Mode().Perm()); err != nil {
+		return err
+	}
+	if err := os.Chmod(dest, rootInfo.Mode().Perm()); err != nil {
+		return err
+	}
+	var index bytes.Buffer
+	for _, p := range held {
+		entry := files.entries[p]
+		fmt.Fprintf(&index, "%s %s\t%s\x00", entry.mode, entry.oid, p)
+	}
+	indexFile := filepath.Join(snapshotRoot, "index")
+	checkout := git.New(gitutil.WithWorkTree(dest), gitutil.WithIndexFile(indexFile))
+	if _, err := checkout.RunWithStdin(ctx, &index, "update-index", "-z", "--add", "--index-info"); err != nil {
+		return err
+	}
+	if _, err := checkout.Run(ctx, "checkout-index", "--all", "--force"); err != nil {
+		return err
+	}
+	return os.Remove(indexFile)
+}
+
+// gitTestTreeEntry is what a tree holds at a path, as far as a reader of the
+// tree can tell.
+type gitTestTreeEntry struct {
+	Type     os.FileMode
+	Perm     os.FileMode
+	UID, GID uint32
+	Size     int64
+	Time     time.Time
+	Content  string
+}
+
+// gitTestTree lists everything below root.
+func gitTestTree(t *testing.T, root string) map[string]gitTestTreeEntry {
+	t.Helper()
+	out := map[string]gitTestTreeEntry{}
+	require.NoError(t, filepath.WalkDir(root, func(p string, d os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		rel, err := filepath.Rel(root, p)
+		if err != nil {
+			return err
+		}
+		info, err := os.Lstat(p)
+		if err != nil {
+			return err
+		}
+		entry := gitTestTreeEntry{Type: info.Mode().Type(), Perm: info.Mode().Perm(), Time: info.ModTime()}
+		if st, ok := info.Sys().(*syscall.Stat_t); ok {
+			entry.UID, entry.GID = st.Uid, st.Gid
+		}
+		switch {
+		case info.Mode().IsRegular():
+			content, err := os.ReadFile(p)
+			if err != nil {
+				return err
+			}
+			entry.Size, entry.Content = info.Size(), string(content)
+		case info.Mode()&os.ModeSymlink != 0:
+			entry.Content, err = os.Readlink(p)
+			if err != nil {
+				return err
+			}
+		}
+		out[filepath.ToSlash(rel)] = entry
+		return nil
+	}))
+	return out
+}
+
+// A sparse tree whose files come from a read by object ID is the tree its files
+// come to from the mirror: the same paths and directories, contents with the
+// tree's attributes applied, modes, symlinks and their targets, owners and
+// times, and for each commit of a history whether it changes a held file, an
+// unheld one, or the directories.
+func TestGitSparseTreeFromLoadedFilesIsTheTreeFromTheMirror(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	source := historyRepo(t, "sha1")
+	write := func(files map[string]string) {
+		for p, content := range files {
+			require.NoError(t, os.MkdirAll(filepath.Join(source, filepath.Dir(p)), 0o755))
+			require.NoError(t, os.WriteFile(filepath.Join(source, p), []byte(content), 0o644))
+		}
+	}
+	commit := func(msg string) string {
+		gitMirrorTestRun(t, source, "add", "-A")
+		gitMirrorTestRun(t, source, "commit", "-m", msg)
+		return gitMirrorTestRun(t, source, "rev-parse", "HEAD")
+	}
+	write(map[string]string{
+		// Attributes convert what they cover when written along with it.
+		".gitattributes":          "*.txt text eol=crlf\n",
+		"sub/.gitattributes":      "*.dat -text\n",
+		".gitignore":              "ignored\n",
+		"sub/.gitignore":          "also-ignored\n",
+		"dagger.toml":             "name = \"ws\"\n",
+		"notes.txt":               "line one\nline two\n",
+		"sub/deep/held.txt":       "held\nand converted\n",
+		"sub/deep/raw.dat":        "raw\nbytes\n",
+		"sub/unheld.txt":          "not held\n",
+		"unheld-dir/only.txt":     "a directory with no held file\n",
+		"unheld-dir/nested/x.txt": "x\n",
+	})
+	require.NoError(t, os.WriteFile(filepath.Join(source, "run.sh"), []byte("#!/bin/sh\n"), 0o755))
+	require.NoError(t, os.Symlink("notes.txt", filepath.Join(source, "link-to-file")))
+	require.NoError(t, os.Symlink("unheld-dir/nested", filepath.Join(source, "link-to-dir")))
+	require.NoError(t, os.Symlink("../nowhere", filepath.Join(source, "sub", "dangling")))
+	x := commit("x")
+
+	// y changes a file no tree holds, and makes a directory.
+	write(map[string]string{"sub/unheld.txt": "edited, not held\n", "newdir/deeper/f.txt": "new\n"})
+	y := commit("y")
+	// z changes a held file.
+	write(map[string]string{"dagger.toml": "name = \"ws\"\nsource = \"mod\"\n"})
+	z := commit("z")
+
+	planned := []string{"dagger.toml", "sub/deep/held.txt", "run.sh", "sub/deep/raw.dat"}
+	git := gitutil.NewEngineGitCLI(gitutil.WithGitDir(filepath.Join(source, ".git")))
+	build := func(sha string) (reference, loaded map[string]gitTestTreeEntry, held []string) {
+		files, err := LoadGitTreeFiles(ctx, &RemoteGitRepository{URL: &gitutil.GitURL{Scheme: "file", Path: source}}, git, sha)
+		require.NoError(t, err)
+		marks := parseGitSparseManifest(files.sparseManifest(planned)).entries
+
+		// A snapshot's root is 0755; a temporary directory's is not.
+		referenceRoot, loadedRoot := t.TempDir(), t.TempDir()
+		require.NoError(t, os.Chmod(referenceRoot, 0o755))
+		require.NoError(t, os.Chmod(loadedRoot, 0o755))
+		require.NoError(t, referenceSparseTree(ctx, files, git, referenceRoot, marks))
+		require.NoError(t, files.writeSparseDirs(referenceRoot))
+		require.NoError(t, normalizeGitCheckoutTimes(ctx, referenceRoot, "", files.checkoutObjects()))
+
+		held = files.heldEntries(marks)
+		require.NoError(t, files.writeSparseTree(ctx, layercopy.Mount{Root: loadedRoot}, held, gitSparseTestMount(t, git)))
+		require.NoError(t, files.writeSparseDirs(loadedRoot))
+		require.NoError(t, normalizeGitCheckoutTimes(ctx, loadedRoot, "", files.checkoutObjects()))
+		return gitTestTree(t, referenceRoot), gitTestTree(t, loadedRoot), held
+	}
+
+	heldAt := map[string][]string{}
+	for name, sha := range map[string]string{"x": x, "y": y, "z": z} {
+		reference, loaded, held := build(sha)
+		require.Equal(t, reference, loaded, "the tree at %s", name)
+		heldAt[name] = held
+
+		// The comparison covers what it is meant to: attributes applied, a
+		// mode, symlinks to a file, a directory and nothing, and directories
+		// no held file is in.
+		require.Equal(t, "held\r\nand converted\r\n", loaded["tree/sub/deep/held.txt"].Content)
+		require.Equal(t, "raw\nbytes\n", loaded["tree/sub/deep/raw.dat"].Content)
+		require.Equal(t, os.FileMode(0o755), loaded["tree/run.sh"].Perm)
+		require.Equal(t, "notes.txt", loaded["tree/link-to-file"].Content)
+		require.Equal(t, "unheld-dir/nested", loaded["tree/link-to-dir"].Content)
+		require.Equal(t, "../nowhere", loaded["tree/sub/dangling"].Content)
+		require.Equal(t, os.ModeDir, loaded["tree/unheld-dir/nested"].Type)
+		require.NotContains(t, loaded, "tree/sub/unheld.txt")
+		require.NotContains(t, loaded, "tree/notes.txt")
+	}
+
+	// A commit that changes no held file lists the files the commit before it
+	// listed, which is the same read of them; one that changes a held file
+	// doesn't.
+	require.Equal(t, heldAt["x"], heldAt["y"])
+	require.NotEqual(t, heldAt["y"], heldAt["z"])
+
+	// Nothing held: a tree of directories and no read of any files.
+	files, err := LoadGitTreeFiles(ctx, &RemoteGitRepository{URL: &gitutil.GitURL{Scheme: "file", Path: source}}, git, x)
+	require.NoError(t, err)
+	root := t.TempDir()
+	require.NoError(t, files.writeSparseTree(ctx, layercopy.Mount{Root: root}, nil, func(context.Context, []string, func(string) error) error {
+		return errors.New("a tree that holds no files reads none")
+	}))
+	require.DirExists(t, filepath.Join(root, gitSparseTreeDir))
+}
+
 // TestGitSparseDirs asserts the plan of a sparse tree's directories: every
 // directory of the tree, each once, each after its parent.
 func TestGitSparseDirs(t *testing.T) {
@@ -1457,7 +1676,7 @@ func TestGitSparseTreeFilesHaveTheirObjectTimes(t *testing.T) {
 	require.NoError(t, os.WriteFile(filepath.Join(lists, gitSparseManifestFile), manifest, 0o600))
 	require.NoError(t, normalizeGitCheckoutTimes(ctx, lists, "", nil))
 	root := t.TempDir()
-	require.NoError(t, files.writeSparseTree(ctx, root, parseGitSparseManifest(manifest).entries))
+	require.NoError(t, files.writeSparseTree(ctx, layercopy.Mount{Root: root}, files.heldEntries(parseGitSparseManifest(manifest).entries), gitSparseTestMount(t, git)))
 	require.NoError(t, files.writeSparseDirs(root))
 	require.NoError(t, normalizeGitCheckoutTimes(ctx, root, "", files.checkoutObjects()))
 
