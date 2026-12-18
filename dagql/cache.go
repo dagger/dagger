@@ -9111,28 +9111,35 @@ func (c *Cache) lookupCacheForDigests(
 // endCallWait records, in the profile and in the trace, that the caller waited
 // on the run oc until now.
 //
-// A wait that went on through the run's publication is recorded as two. The
-// first is a wait on the call's execution, which ends where publication began,
-// and the second a wait on the publication, which has its own op and span:
-// publication goes on after the execution ended, so the time the wait spent
-// there is not a wait on the execution. A wait that ended before publication
-// began, or on a run whose publication has no op or no span to wait on, is the
-// one wait it always was.
-func (c *Cache) endCallWait(ctx context.Context, oc *ongoingCall, reason wcprof.WaitReason, profWait *wcprof.Wait, startNS int64) {
-	endNS := time.Now().UnixNano()
-	var (
-		pub     *runPublication
-		splitNS int64
-	)
-	if p := c.publicationOf(oc); p != nil && p.at.UnixNano() < endNS {
-		pub, splitNS = p, p.at.UnixNano()
+// A caller that joined the run, and whose wait went on through the run's
+// publication, records the wait as two. The first is a wait on the call's
+// execution, which ends where publication began, and the second a wait on the
+// publication, which has its own op and span: publication goes on after the
+// execution ended, so the time the wait spent there is not a wait on the
+// execution. A wait that ended before publication began, or on a run whose
+// publication has no op or no span to wait on, is the one wait it always was.
+// So is the wait of the run's own caller: it waits on its own execution, inside
+// its own row, where publication is part of the work.
+func (c *Cache) endCallWait(ctx context.Context, oc *ongoingCall, reason wcprof.WaitReason, profWait *wcprof.Wait, joined bool, start time.Time) {
+	// The times stay time.Time for the profile, whose recorder reads the
+	// monotonic clock: a time rebuilt from wall nanoseconds would not. The
+	// trace reads wall nanoseconds, as it always has.
+	end := time.Now()
+	var pub *runPublication
+	if joined {
+		if p := c.publicationOf(oc); p != nil && p.at.Before(end) {
+			pub = p
+		}
 	}
 	// The wait on the publication begins where the publication did, or where
 	// the wait did if it began later.
-	pubFromNS := max(startNS, splitNS)
+	pubFrom := start
+	if pub != nil && pub.at.After(start) {
+		pubFrom = pub.at
+	}
 	if pub != nil && pub.opID != 0 {
-		profWait.EndAt(time.Unix(0, splitNS))
-		wcprof.RecordWaitOn(ctx, pub.opID, reason, time.Unix(0, pubFromNS), time.Unix(0, endNS))
+		profWait.EndAt(pub.at)
+		wcprof.RecordWaitOn(ctx, pub.opID, reason, pubFrom, end)
 	} else {
 		profWait.End()
 	}
@@ -9144,13 +9151,13 @@ func (c *Cache) endCallWait(ctx context.Context, oc *ongoingCall, reason wcprof.
 		return
 	}
 	if pub == nil || !pub.spanCtx.IsValid() {
-		EmitOTelWait(ctx, oc.execSpanCtx, reason, startNS, endNS)
+		EmitOTelWait(ctx, oc.execSpanCtx, reason, start.UnixNano(), end.UnixNano())
 		return
 	}
-	if splitNS > startNS {
-		EmitOTelWait(ctx, oc.execSpanCtx, reason, startNS, splitNS)
+	if pub.at.After(start) {
+		EmitOTelWait(ctx, oc.execSpanCtx, reason, start.UnixNano(), pub.at.UnixNano())
 	}
-	EmitOTelWait(ctx, pub.spanCtx, reason, pubFromNS, endNS)
+	EmitOTelWait(ctx, pub.spanCtx, reason, pubFrom.UnixNano(), end.UnixNano())
 }
 
 // publicationOf returns where the run's publication began, or nil if it has
@@ -9203,7 +9210,7 @@ func (c *Cache) wait(
 	// redundant-but-harmless (call_exec already nests under it). Emitted from the
 	// cache layer because a telemetry-suppressed caller never enters AroundFunc,
 	// and absolute Unix nanos so the loader can rebase to the trace epoch.
-	otelWaitStartNS := time.Now().UnixNano()
+	waitStart := time.Now()
 	// A foreign waiter's span says, while it runs, that the call waits on
 	// another session: the wait edge above is emitted only when the wait ends.
 	var sessionWait trace.Span
@@ -9246,7 +9253,7 @@ func (c *Cache) wait(
 	if fw != nil && c.testAfterWaitSelect != nil {
 		c.testAfterWaitSelect(completed)
 	}
-	c.endCallWait(ctx, oc, reason, profWait, otelWaitStartNS)
+	c.endCallWait(ctx, oc, reason, profWait, joined, waitStart)
 
 	if fw != nil && (completed || canceledErr == errRunOwnCall || canceledErr == errJoinedCallDeclinedReuse) {
 		// The select above picks at random among the channels that are ready. A

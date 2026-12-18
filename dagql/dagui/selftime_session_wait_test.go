@@ -196,28 +196,30 @@ func TestRowWaitsBelowOnAnotherSession(t *testing.T) {
 		TimeSegment{Start: at(10), End: at(70), Label: "another session"})
 }
 
-// The call that runs a call waits on its own execution and then on the
-// publication of its result, which is a span beneath the execution: that is
-// the call's own work, not a wait on another operation, as the wait on its
-// execution always was.
-func TestTimeBreakdownCallThatRunsWaitsOnItsOwnPublication(t *testing.T) {
-	const (
-		q, row, exec, publish = 1, 2, 3, 4
+// A call that waits on a row whose step waits on another session waits on
+// another session too, while the step does: the row it waits on is the way to
+// it, and the chain goes on through the waiting below that row.
+func TestRowWaitsChainEndsAtAWaitOnAnotherSession(t *testing.T) {
+	db := rowWaitsDB(
+		rowSpan{id: 1, name: "query", start: 0, end: 100},
+		rowSpan{id: 2, parent: 1, name: "Project.build", start: 5, end: 80},
+		rowSpan{id: 3, parent: 2, name: "Container.exitCode", start: 5, end: 80},
+		rowSpan{id: 5, parent: 1, name: "Sibling.call", start: 5, end: 80,
+			links: []SpanLink{waitLink(testID(2), "lazy", at(5), at(80))}},
 	)
-	db := NewDB()
-	db.ImportSnapshots([]SpanSnapshot{
-		{ID: testID(q), Name: "query", StartTime: at(0), EndTime: at(20)},
-		{ID: testID(row), ParentID: testID(q), Name: "Container.from", StartTime: at(0), EndTime: at(10),
-			Links: []SpanLink{
-				waitLink(testID(exec), "call_exec", at(0), at(5)),
-				waitLink(testID(publish), "call_exec", at(5), at(6)),
-			}},
-		{ID: testID(exec), ParentID: testID(row), Name: "Container.from", StartTime: at(0), EndTime: at(5)},
-		{ID: testID(publish), ParentID: testID(exec), Name: "dagql.publishResult", StartTime: at(5), EndTime: at(6), Internal: true},
-	})
-	hb := db.Spans.Map[testID(row)].TimeBreakdown(at(20))
-	if hb.Waiting != 0 || hb.Material {
-		t.Fatalf("the call waits on nothing but its own work: %+v", hb)
+	db.ImportSnapshots([]SpanSnapshot{sessionWaitSnapshot(4, 3, 10, 70)})
+	updateRowWaits(db, at(100))
+
+	segs := waitingSegments(db.Spans.Map[testID(5)].TimeBreakdown(at(100)))
+	if len(segs) != 3 {
+		t.Fatalf("the call waits on the row, then on another session through it, then on the row: %+v", segs)
+	}
+	seg := segs[1]
+	if seg.Label != "another session" || !seg.Start.Equal(at(10)) || !seg.End.Equal(at(70)) || !seg.Indirect || seg.Via != "Project.build" || seg.Target.IsValid() {
+		t.Fatalf("the middle stretch should be a wait on another session through the row: %+v", seg)
+	}
+	if segs[0].Target != testID(2) || segs[2].Target != testID(2) {
+		t.Fatalf("the rest is a wait on the row, which works: %+v", segs)
 	}
 }
 

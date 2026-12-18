@@ -454,7 +454,8 @@ type foldInfo struct {
 	linked, causes []SpanID
 	waits          []foldWait
 	// foreignWaits marks a wait on a span of another trace, which the DB
-	// reads as one on an operation outside the trace.
+	// reads as one on an operation outside the trace, and the span of a wait
+	// on a run of another session (telemetryattrs.WaitSessionAttr).
 	foreignWaits bool
 	// origins holds the error origins its status names.
 	failed bool

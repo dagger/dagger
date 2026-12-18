@@ -388,12 +388,14 @@ waiter's outcome.
 A caller that waits on a run records the wait as a wait link on its own span
 (`EmitOTelWait`), and in the profile as a wait, when profiling is on. The run's
 publication has its own op and span, and goes on after the execution ended, so a
-wait that goes on through the publication is recorded as two (`endCallWait`):
-one on the execution, which ends where the publication began, and one on the
-publication, from there, or from where the caller joined if that was later. A
-wait that ends before the publication begins, or on a run whose publication has
-no op or span to wait on, is the one wait it always was. This holds for a caller
-of the run's own session as for one of another.
+wait of a caller that joined the run, which goes on through the publication, is
+recorded as two (`endCallWait`): one on the execution, which ends where the
+publication began, and one on the publication, from there, or from where the
+caller joined if that was later. A caller of the run's own session that joined
+splits as one of another session does. A wait that ends before the publication
+begins, or on a run whose publication has no op or span to wait on, is the one
+wait it always was, and so is the wait of the run's own caller: it waits on its
+own execution, inside its own row.
 
 A caller of another session also starts a span, `waiting on another session`
 (`dagger.io/wait.session`), when it joins, as a child of its own span. It ends

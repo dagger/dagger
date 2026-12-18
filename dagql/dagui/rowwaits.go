@@ -131,6 +131,7 @@ func (w *waitStretch) resolved(win waitWindow, via string, path []*Span) resolve
 		indirect: true,
 		via:      via,
 		unplaced: w.seg.unplaced,
+		session:  w.seg.session,
 	}
 }
 

@@ -55,6 +55,9 @@ type TimeSegment struct {
 	// unplaced marks a stretch whose blocker is a span of the trace not
 	// loaded, rather than outside the trace.
 	unplaced bool
+	// session marks a stretch that waits on a run of another session
+	// (Span.WaitsOnSession).
+	session bool
 }
 
 func (seg TimeSegment) Duration() time.Duration {
@@ -431,6 +434,7 @@ func (span *Span) waitingSegments(resolved []resolvedWait, below *rowWaitsState)
 			Waiting:  true,
 			Indirect: w.indirect,
 			unplaced: w.unplaced,
+			session:  w.session,
 		}
 		for _, blocker := range w.blockers {
 			blocker = shownBlocker(blocker, span)

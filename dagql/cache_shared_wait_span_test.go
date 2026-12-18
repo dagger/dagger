@@ -274,7 +274,9 @@ func TestCacheForeignWaiterSpanEndsWhenTheRunReleasesIt(t *testing.T) {
 // is a wait on the publication, which begins there, or where the wait began if
 // the call joined during the publication. It makes no difference whether the
 // call is one of the run's session or of another: so a call of the run's own
-// session splits as a call of another does.
+// session splits as a call of another does. The call that runs the call does
+// not split: it waits on its own execution, in its own row, where the
+// publication is part of its work.
 func TestCacheWaitOnARunSplitsWhereItsPublicationBegins(t *testing.T) {
 	t.Parallel()
 
@@ -361,6 +363,10 @@ func TestCacheWaitOnARunSplitsWhereItsPublicationBegins(t *testing.T) {
 		require.Len(t, late, 1, "a call that joined during the publication waits on it alone")
 		assert.Equal(t, pub.SpanContext().SpanID(), late[0].target.SpanID())
 		assert.Assert(t, late[0].start >= pub.StartTime().UnixNano(), "its wait begins where the call joined")
+		producer := recordedWaits(spanBySpanID(t, ended, aSpan.SpanContext().SpanID()))
+		require.Len(t, producer, 1, "the call that runs the call waits on its execution alone")
+		assert.Equal(t, exec.SpanContext().SpanID(), producer[0].target.SpanID())
+		assert.Equal(t, wcprof.WaitReasonCallExec.String(), producer[0].reason)
 	})
 
 	t.Run("in the profile", func(t *testing.T) {
@@ -377,11 +383,11 @@ func TestCacheWaitOnARunSplitsWhereItsPublicationBegins(t *testing.T) {
 			t.Fatalf("no op recorded for the span %s", span.SpanContext().SpanID())
 			return 0
 		}
-		waitsOf := func(span trace.Span) []wcprof.DumpEvent {
+		waitsOf := func(span trace.Span, reason wcprof.WaitReason) []wcprof.DumpEvent {
 			op := opOf(span)
 			var out []wcprof.DumpEvent
 			for _, ev := range events {
-				if ev.Type == "wait" && ev.ParentID == op && ev.Reason == wcprof.WaitReasonSingleflight.String() {
+				if ev.Type == "wait" && ev.ParentID == op && ev.Reason == reason.String() {
 					out = append(out, ev)
 				}
 			}
@@ -398,7 +404,7 @@ func TestCacheWaitOnARunSplitsWhereItsPublicationBegins(t *testing.T) {
 			return wcprof.DumpEvent{}
 		}
 		for name, span := range map[string]trace.Span{"the foreign call": bSpan, "the sibling call": siblingSpan} {
-			waits := waitsOf(span)
+			waits := waitsOf(span, wcprof.WaitReasonSingleflight)
 			require.Len(t, waits, 2, name)
 			onExec, onPub := waits[0], waits[1]
 			assert.Equal(t, wcprof.OpKindCallExec.String(), opEvent(onExec.TargetID).OpKind, "%s: the first wait is on the execution", name)
@@ -407,9 +413,12 @@ func TestCacheWaitOnARunSplitsWhereItsPublicationBegins(t *testing.T) {
 			assert.Equal(t, onExec.EndNS, onPub.StartNS, "%s: the wait on the publication begins where the one on the execution ended", name)
 			assert.Assert(t, onExec.StartNS < onExec.EndNS && onPub.StartNS < onPub.EndNS, name)
 		}
-		late := waitsOf(lateSpan)
+		late := waitsOf(lateSpan, wcprof.WaitReasonSingleflight)
 		require.Len(t, late, 1, "a call that joined during the publication waits on it alone")
-		assert.Equal(t, waitsOf(bSpan)[1].TargetID, late[0].TargetID)
+		assert.Equal(t, waitsOf(bSpan, wcprof.WaitReasonSingleflight)[1].TargetID, late[0].TargetID)
+		producer := waitsOf(aSpan, wcprof.WaitReasonCallExec)
+		require.Len(t, producer, 1, "the call that runs the call waits on its execution alone")
+		assert.Equal(t, wcprof.OpKindCallExec.String(), opEvent(producer[0].TargetID).OpKind)
 	})
 	f.releaseSessions("a", "b", "c")
 }
