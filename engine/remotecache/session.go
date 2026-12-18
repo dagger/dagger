@@ -414,14 +414,44 @@ func (s *session) renew(req *dagql.RenewalRequest) {
 		NeededBlob: req.NeededBlob,
 		Packs:      req.Packs,
 	})
-	if err == nil && env.Type == protocol.TypeRenewed {
-		var renewed protocol.Renewed
-		if err := env.Decode(&renewed); err == nil && !renewed.Unavailable {
-			reply.Unavailable = false
-			reply.Addresses = renewed.Addresses
-		}
+	var renewed protocol.Renewed
+	if err == nil && env.Type != protocol.TypeRenewed {
+		err = fmt.Errorf("unexpected reply type %s", env.Type)
+	}
+	if err == nil {
+		err = env.Decode(&renewed)
+	}
+	if err != nil {
+		s.logRenewFailure(req, err)
+	} else if !renewed.Unavailable {
+		reply.Unavailable = false
+		reply.Addresses = renewed.Addresses
 	}
 	s.adapter.ReplyRenewal(reply)
+}
+
+// logRenewFailure tells the engine's log that a renewal request failed. The
+// read that asked sees only that no address is available, the same as when
+// the service answers that it has none, so the log is where the two differ.
+// It names the renewal key and the blob the read needed, and no address: an
+// address is a presigned URL. A session that has ended, and a read that gave
+// up or was answered before its deadline, are not the service failing. Done
+// also closes at the deadline, and then the request is logged.
+func (s *session) logRenewFailure(req *dagql.RenewalRequest, err error) {
+	if s.ctx.Err() != nil {
+		return
+	}
+	select {
+	case <-req.Done:
+		if time.Now().Before(req.Deadline) {
+			return
+		}
+	default:
+	}
+	s.cfg.Logger.Warn("remote cache: renew failed",
+		"renewal_key", req.RenewalKey,
+		"needed_blob", req.NeededBlob,
+		"error", err)
 }
 
 func (s *session) handleExport(env protocol.Envelope) {
