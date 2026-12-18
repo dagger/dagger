@@ -9269,10 +9269,16 @@ func (c *Cache) wait(
 	}
 	if runCopy != nil {
 		// The copy of the run's telemetry is complete before the call returns,
-		// so the waiter's call span ends after it. A waiter that stops waiting
-		// with the run's end reached gets the copy to that end, and one that
-		// leaves before it gets what was copied.
-		runCopy.Stop(ctx, completed && ctx.Err() == nil && !c.sessionIsReleased(sessionID))
+		// so the waiter's call span ends after it. Only a waiter that takes the
+		// run's own result gets the copy to the run's end. Any other waiter
+		// stops as one that left does and keeps what was copied: it runs its
+		// call itself, or has another entry, so what the run did to its end is
+		// not what it shows. The decision is read only once the run woke the
+		// waiter, which is after the run set it, and joined is set only on a
+		// decision that found the run's result (foreignDecision).
+		takesRun := completed && ctx.Err() == nil && !c.sessionIsReleased(sessionID) &&
+			fw.decision.joined
+		runCopy.Stop(ctx, takesRun)
 	}
 	if sessionWait != nil {
 		sessionWait.End()

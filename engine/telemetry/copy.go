@@ -319,9 +319,14 @@ func SpanOpen(span *tracepb.Span) bool {
 
 // EndCopy returns a snapshot of a copied span as it ends at endNano, where its
 // copy stops. With cut it is marked as cut off: the span it copies did not end
-// there, or has not yet.
+// there, or has not yet. The span ends no earlier than it started, which the
+// clock of the engine can read if it stepped back: a snapshot that ends before
+// it starts reads as open (SpanOpen), so the copy would never end.
 func EndCopy(span *tracepb.Span, endNano uint64, cut bool) *tracepb.Span {
 	ended := proto.Clone(span).(*tracepb.Span)
+	if start := span.GetStartTimeUnixNano(); endNano < start {
+		endNano = start
+	}
 	ended.EndTimeUnixNano = endNano
 	if cut {
 		ended.Attributes = append(ended.Attributes, trueAttr(telemetryattrs.TelemetryCopyCutAttr))

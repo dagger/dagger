@@ -438,13 +438,26 @@ show to the waiter:
   (`CopySpanID`), and carries `dagger.io/telemetry.copy`, which a reader treats
   as what the run did, not as work of the session that shows it: no row's time
   breakdown counts it (`dagql/dagui`), the remote cache reads none (`cacheSpanRow`),
-  and it is no call of the trace's own in the digest indexes.
+  and it is no call of the trace's own in the digest indexes, nor where the trace
+  begins (`DB.Epoch`): a copy keeps the time it happened, which may be before.
+- The frame of each copied call, and of the calls it references, is posted to
+  the waiter's store as a payload log, because the waiter's session never saw
+  them. A copied span names its call by `dagger.io/dag.digest`, with the frame
+  inline or, for a frame too large for a span, in the payload logs, so the copy
+  asks for every digest a copied span names but those of the profile's
+  operations. A frame can reach the run's store after the span that names it,
+  or after a frame that references it, so the copy asks again for the frames it
+  lacks whenever the store has changed.
 - The run cuts a waiter's copy where it excludes the waiter (`session_bound`,
   `borrowed`, `cycle`, `reuse_declined`), before it goes on, and the waiter's
-  copy ends there, marked `dagger.io/telemetry.copy.cut`. A waiter that leaves
-  before the run ends keeps what it has copied. One that receives the run's end
-  has the copy brought to that end first, which is one flush of the run's
-  session for all the waiters of the run.
+  copy ends there, marked `dagger.io/telemetry.copy.cut`. A waiter that the run
+  has already left when it would follow gets no copy: `followRun` checks and
+  follows in one hold of `callsMu`, which the run also holds where it cuts. A
+  waiter that leaves before the run ends keeps what it has copied. So does one
+  that wakes without the run's own result (the run failed, or the result is not
+  usable by its session): it runs its call itself. Only a waiter that takes the
+  run's own result has the copy brought to the run's end first, which is one
+  flush of the run's session for all such waiters of the run.
 - A copy holds at most `runCopyMaxSpans` spans and `runCopyMaxLogBytes` bytes of
   log rows. Past either, it posts a span saying so, and ends what it holds open.
 

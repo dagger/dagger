@@ -1,6 +1,7 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -9,7 +10,6 @@ import (
 	"time"
 
 	telemetry "github.com/dagger/otel-go"
-	"go.opentelemetry.io/otel/attribute"
 	sdklog "go.opentelemetry.io/otel/sdk/log"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/trace"
@@ -191,10 +191,16 @@ type runCopier struct {
 	// by its ID, to end it where the copy ends.
 	open map[string]openCopy
 
-	// frames are the call frames the copied spans carry: pending are those not
-	// delivered yet, and delivered those that were.
-	pending   map[string]struct{}
-	delivered map[string]struct{}
+	// frames are the call frames the copied spans name: pending are those not
+	// delivered yet, and delivered those that were. A frame is asked of the
+	// run's store again only if a frame was newly wanted since the last time,
+	// or the store has changed since (lastFrameHW), because a frame can reach
+	// the store after the span that names it, or after the frame that
+	// references it.
+	pending      map[string]struct{}
+	delivered    map[string]struct{}
+	pendingAdded bool
+	lastFrameHW  clientdb.HighWater
 
 	nSpans    int
 	nLogBytes int64
@@ -339,7 +345,8 @@ func (cp *runCopier) step(ctx context.Context) (posted, more bool, err error) {
 		return false, false, errRunCopyCut
 	}
 	if len(batch.Spans) > 0 {
-		out := enginetel.CopySpans(clientdb.SpansToPB(batch.Spans), cp.target)
+		in := clientdb.SpansToPB(batch.Spans)
+		out := enginetel.CopySpans(in, cp.target)
 		cp.track(out)
 		if spans := telemetry.SpansFromPB(out); len(spans) > 0 {
 			if err := cp.spans.ExportSpans(ctx, spans); err != nil {
@@ -347,7 +354,7 @@ func (cp *runCopier) step(ctx context.Context) (posted, more bool, err error) {
 			}
 		}
 		cp.nSpans += len(batch.Spans)
-		cp.want(out)
+		cp.want(in)
 	}
 	if len(batch.Logs) > 0 {
 		out := enginetel.CopyLogs(clientdb.LogsToPB(batch.Logs), cp.target)
@@ -381,25 +388,42 @@ func (cp *runCopier) track(out []*tracepb.ResourceSpans) {
 	}
 }
 
-// want notes the call frames that the copied spans carry, which the waiter's
-// stores need to draw them.
-func (cp *runCopier) want(out []*tracepb.ResourceSpans) {
-	for _, rs := range out {
+// want notes the call frames that the run's spans name, which the waiter's
+// stores need to draw the copies of those spans. A span names its call by
+// dagger.io/dag.digest, whether it also carries the frame (dagger.io/dag.call)
+// or, as a call whose frame is too large for a span does, carries only the
+// digest and has the frame sent as a payload log. It reads the run's spans as
+// the store holds them, because the copies leave out the profile's marks. It
+// asks for neither the run's own call, which is not copied, nor a span of the
+// profile, which carries the ID of an operation under the same key.
+func (cp *runCopier) want(in []*tracepb.ResourceSpans) {
+	for _, rs := range in {
 		for _, ss := range rs.GetScopeSpans() {
 			for _, span := range ss.GetSpans() {
-				var attrs []attribute.KeyValue
-				for _, kv := range span.GetAttributes() {
-					switch kv.GetKey() {
-					case telemetry.DagCallAttr, telemetry.DagDigestAttr:
-						attrs = append(attrs, attribute.String(kv.GetKey(), kv.GetValue().GetStringValue()))
-					}
-				}
-				digest, ok := enginetel.CallAttrsDigest(attrs)
-				if !ok || digest == "" {
+				if bytes.Equal(span.GetSpanId(), cp.target.SourceCallSpanID) {
 					continue
 				}
-				if _, done := cp.delivered[digest]; !done {
+				var (
+					digest  string
+					profile bool
+				)
+				for _, kv := range span.GetAttributes() {
+					switch kv.GetKey() {
+					case telemetry.DagDigestAttr:
+						digest = kv.GetValue().GetStringValue()
+					case telemetryattrs.WcprofOpKindAttr:
+						profile = true
+					}
+				}
+				if digest == "" || profile {
+					continue
+				}
+				if _, done := cp.delivered[digest]; done {
+					continue
+				}
+				if _, wanted := cp.pending[digest]; !wanted {
 					cp.pending[digest] = struct{}{}
+					cp.pendingAdded = true
 				}
 			}
 		}
@@ -410,10 +434,15 @@ func (cp *runCopier) want(out []*tracepb.ResourceSpans) {
 // spans need and that the run's store holds. The store holds a frame's payload
 // as the record the run's session emitted for it, or as the span that carries
 // it. The waiter's session claims and delivers each once per store, as it does
-// a payload its own client emitted. A frame that the store does not hold yet
-// stays pending, and is asked for again.
+// a payload its own client emitted. A frame that the store does not hold yet,
+// whether a copied span names it or a frame that is delivered references it,
+// stays pending, and is asked for again once the store has changed.
 func (cp *runCopier) postFrames(ctx context.Context) error {
 	if len(cp.pending) == 0 {
+		return nil
+	}
+	hw := cp.db.HighWater()
+	if !cp.pendingAdded && hw == cp.lastFrameHW {
 		return nil
 	}
 	roots := make([]string, 0, len(cp.pending))
@@ -424,9 +453,15 @@ func (cp *runCopier) postFrames(ctx context.Context) error {
 	for digest := range cp.delivered {
 		known = append(known, digest)
 	}
-	rows, _, err := cp.db.CallClosure(ctx, cp.trace, roots, known, cp.db.HighWater())
+	rows, missing, err := cp.db.CallClosure(ctx, cp.trace, roots, known, hw)
 	if err != nil {
 		return fmt.Errorf("read the frames of copied calls: %w", err)
+	}
+	cp.pendingAdded, cp.lastFrameHW = false, hw
+	for _, digest := range missing {
+		if _, done := cp.delivered[digest]; !done {
+			cp.pending[digest] = struct{}{}
+		}
 	}
 	if len(rows) == 0 {
 		return nil

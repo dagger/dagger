@@ -1,6 +1,7 @@
 package dagui
 
 import (
+	"slices"
 	"testing"
 	"time"
 
@@ -201,5 +202,107 @@ func TestACopyOfACallIsNoneOfTheTracesIntervals(t *testing.T) {
 	}
 	if got := db.Intervals["xxh3:own"]; len(got) != 1 {
 		t.Fatalf("a call's own interval is kept: %+v", got)
+	}
+}
+
+// A copy of what a run did keeps the times it happened, and may predate the
+// trace of the session that shows it. The trace's own epoch, which a reader
+// takes as its beginning, stays at its own first span, whichever arrives first.
+func TestACopyDoesNotMoveTheEpochOfTheTrace(t *testing.T) {
+	own := []SpanSnapshot{
+		{ID: testID(1), Name: "query", StartTime: at(10), EndTime: at(100)},
+		{ID: testID(2), ParentID: testID(1), Name: "Container.from", StartTime: at(20), EndTime: at(50)},
+		sessionWaitSnapshot(3, 2, 20, 50),
+	}
+	copied := SpanSnapshot{ID: testID(4), ParentID: testID(2), Name: "Container.withExec", StartTime: at(5), EndTime: at(45), Copy: true}
+
+	for _, tc := range []struct {
+		name  string
+		order []SpanSnapshot
+	}{
+		{"the copy arrives last", append(slices.Clone(own), copied)},
+		{"the copy arrives first", append([]SpanSnapshot{copied}, own...)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db := NewDB()
+			db.ImportSnapshots(tc.order)
+			if !db.Epoch.Equal(at(10)) {
+				t.Fatalf("epoch = %v, want the trace's own first span at %v", db.Epoch, at(10))
+			}
+			if got := db.Spans.Map[testID(4)]; got == nil || !got.StartTime.Equal(at(5)) {
+				t.Fatalf("the copy keeps the time it began: %+v", got)
+			}
+		})
+	}
+}
+
+// A copy under a folded child of a row is no work of the row, as one under the
+// row itself is not: a folded child tells the row's waiting its own interval
+// and its children's, and a copy of what a run of another session did is none
+// of them. The row waits on another session for 30s, and the folded child
+// works 2s of it.
+func TestACopyBeneathAFoldedChildIsNoWorkOfTheRow(t *testing.T) {
+	trace := func(copies bool) []SpanSnapshot {
+		snaps := []SpanSnapshot{
+			{ID: testID(1), Name: "query", StartTime: at(0), EndTime: at(100)},
+			{ID: testID(2), ParentID: testID(1), Name: "Container.from", StartTime: at(20), EndTime: at(50)},
+			sessionWaitSnapshot(3, 2, 20, 50),
+			{ID: testID(4), ParentID: testID(2), Name: "Container.withExec", StartTime: at(20), EndTime: at(22)},
+		}
+		if copies {
+			snaps = append(snaps, SpanSnapshot{ID: testID(5), ParentID: testID(4), Name: "exec", StartTime: at(30), EndTime: at(40), Copy: true})
+		}
+		return snaps
+	}
+	now := at(200)
+	bare, _ := newFoldedDB(func(FoldSpan) bool { return false })
+	bare.ImportSnapshots(trace(false))
+	updateRowWaits(bare, now)
+
+	db, _ := newFoldedDB(func(FoldSpan) bool { return false })
+	db.ImportSnapshots(trace(true))
+	if db.Spans.Map[testID(4)] != nil || db.Spans.Map[testID(5)] != nil {
+		t.Fatal("the test means the child and its copy to fold")
+	}
+	updateRowWaits(db, now)
+
+	for _, id := range []byte{2, 1} {
+		got, want := db.Spans.Map[testID(id)].TimeBreakdown(now), bare.Spans.Map[testID(id)].TimeBreakdown(now)
+		if !sameBreakdown(got, want) {
+			t.Fatalf("span %d: self %v waiting %v segments %+v, want self %v waiting %v segments %+v",
+				id, got.Self, got.Waiting, got.Segments, want.Self, want.Waiting, want.Segments)
+		}
+	}
+}
+
+// A copy is no call of the trace, so rendering that asks for a call's digest
+// does not retain a copy that carries it, whether the copy was folded before
+// the ask or arrives after it.
+func TestACopyIsNotRetainedForTheDigestOfItsCall(t *testing.T) {
+	call := &callpbv1.Call{Field: "directory", Digest: "xxh3:000000000000000d", Type: &callpbv1.Type{NamedType: "Directory"}}
+	copied := func(id, parent byte) sdktrace.ReadOnlySpan {
+		attrs := append(callAttrs(t, call, ""), attribute.Bool(telemetryattrs.TelemetryCopyAttr, true))
+		return lateTestSpan(id, parent, false, attrs...)
+	}
+	folded, store := newFoldedDB(nil)
+	export := func(spans ...sdktrace.ReadOnlySpan) {
+		t.Helper()
+		if err := store.ExportSpans(t.Context(), spans); err != nil {
+			t.Fatal(err)
+		}
+	}
+	export(lateTestSpan(1, 0, true), lateTestSpan(2, 1, false), copied(3, 2))
+	if !folded.Fold().IsFolded(testID(3)) {
+		t.Fatal("the copy should fold before anything asks for its digest")
+	}
+
+	folded.MostInterestingSpan(call.Digest)
+	folded.Fold().RetainAsked()
+	if !folded.Fold().IsFolded(testID(3)) {
+		t.Error("a copy that was folded is retained for the digest of its call")
+	}
+	export(copied(4, 2))
+	if !folded.Fold().IsFolded(testID(4)) {
+		t.Error("a copy that arrives after the ask is retained for the digest of its call")
 	}
 }

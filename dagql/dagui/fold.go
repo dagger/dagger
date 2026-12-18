@@ -939,9 +939,15 @@ func (f *Fold) foldedWork(span *Span, clk *breakdownClock, grandchildren bool, d
 			continue
 		}
 		for g := f.firstChild[c-1]; g != 0; g = f.nextSib[g-1] {
-			if f.state[g-1]&foldReceived != 0 {
-				dst = append(dst, f.observed(g-1, clk))
+			if f.state[g-1]&foldReceived == 0 {
+				continue
 			}
+			if _, copied := f.copies[g-1]; copied {
+				// a copy can reach the fold before the wait that makes its
+				// parent a retained row
+				continue
+			}
+			dst = append(dst, f.observed(g-1, clk))
 		}
 	}
 	return dst

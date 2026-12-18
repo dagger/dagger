@@ -13,9 +13,8 @@ import (
 // telemetry is kept: it only tells the hook when a run begins, when a foreign
 // waiter follows it, and when the waiter's wait ends or is cut off.
 //
-// The hook is called with callsMu held on the paths that cut a copy, and on
-// BeginRun, so BeginRun, Follow and Cut must not block, wait for another lock
-// of the cache, or touch a store.
+// The hook is called with callsMu held, so BeginRun, Follow and Cut must not
+// block, wait for another lock of the cache, or touch a store.
 type RunTelemetry interface {
 	// BeginRun is called once by the leader of a run that other sessions may
 	// join, with the leader's context and the span of the leader's own call,
@@ -68,9 +67,13 @@ func (c *Cache) beginRunTelemetry(ctx context.Context, req *CallRequest) RunTele
 }
 
 // followRun starts the copy of oc's telemetry that the foreign waiter fw holds,
-// and records it on fw, where the run finds it to cut it. A waiter that the run
-// excluded, or whose run declined reuse, before this point gets a copy that is
-// cut already.
+// and records it on fw, where the run finds it to cut it. It checks whether the
+// run has left the waiter and starts the copy in one hold of callsMu, which is
+// also what the run holds where it excludes the waiter or declines reuse. So
+// either the run left the waiter first, and no copy starts, or the copy is on fw
+// when the run leaves the waiter, and the run cuts it. A waiter the run has left
+// runs its call itself, and the run may already have gone on to what the
+// waiter's session must not see.
 func (c *Cache) followRun(ctx context.Context, oc *ongoingCall, fw *foreignWaiter, req *CallRequest) RunTelemetryCopy {
 	if oc.runTelemetry == nil || req == nil || req.ResultCall == nil {
 		return nil
@@ -79,17 +82,16 @@ func (c *Cache) followRun(ctx context.Context, oc *ongoingCall, fw *foreignWaite
 	if !span.IsValid() {
 		return nil
 	}
+	c.callsMu.Lock()
+	defer c.callsMu.Unlock()
+	if fw.excludedBy != "" || oc.persistDecline.isReuseDeclined() {
+		return nil
+	}
 	cp := oc.runTelemetry.Follow(ctx, span)
 	if cp == nil {
 		return nil
 	}
-	c.callsMu.Lock()
 	fw.runCopy = cp
-	cut := fw.excludedBy != "" || oc.persistDecline.isReuseDeclined()
-	c.callsMu.Unlock()
-	if cut {
-		cp.Cut()
-	}
 	return cp
 }
 

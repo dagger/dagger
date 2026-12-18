@@ -114,6 +114,11 @@ const chainEnd = ^uint32(0)
 // and the output it produced (which its snapshots name once it ended), for
 // RetainAsked to find.
 func (f *Fold) indexDigests(i uint32, info foldInfo) {
+	if info.copied {
+		// a copy is no call of the trace (DB.integrateSpan keeps it out of
+		// DB.Intervals), so rendering has no digest to ask it for
+		return
+	}
 	if info.callDigest != "" && f.callNext[i] == 0 {
 		f.callNext[i] = chainOf(f.byCall.push(digestKey(info.callDigest), i))
 	}
@@ -132,7 +137,7 @@ func chainOf(prev uint32) uint32 {
 // isWanted reports whether an arriving span carries a call, or produced an
 // output, that rendering asked about.
 func (f *Fold) isWanted(info foldInfo) bool {
-	if len(f.wanted) == 0 {
+	if len(f.wanted) == 0 || info.copied {
 		return false
 	}
 	if info.callDigest != "" && f.wanted[digestKey(info.callDigest)]&digestCall != 0 {

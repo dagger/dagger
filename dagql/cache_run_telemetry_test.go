@@ -2,6 +2,7 @@ package dagql
 
 import (
 	"context"
+	"errors"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -15,6 +16,9 @@ import (
 
 // fakeRunTelemetry records what the cache tells the run telemetry hook.
 type fakeRunTelemetry struct {
+	// cache is the cache whose calls the fake sees, to tell whether the cache
+	// holds callsMu when it calls the hook.
+	cache   *Cache
 	mu      sync.Mutex
 	begun   []trace.SpanContext
 	sources []*fakeRunSource
@@ -24,7 +28,7 @@ func (f *fakeRunTelemetry) BeginRun(_ context.Context, span trace.SpanContext) R
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.begun = append(f.begun, span)
-	src := &fakeRunSource{run: span}
+	src := &fakeRunSource{run: span, cache: f.cache}
 	f.sources = append(f.sources, src)
 	return src
 }
@@ -42,17 +46,36 @@ func (f *fakeRunTelemetry) begins() []trace.SpanContext {
 }
 
 type fakeRunSource struct {
-	run    trace.SpanContext
+	run   trace.SpanContext
+	cache *Cache
+
 	mu     sync.Mutex
 	copies []*fakeRunCopy
+	// heldAtFollow records, for each call of Follow, whether callsMu was held.
+	heldAtFollow []bool
 }
 
 func (s *fakeRunSource) Follow(_ context.Context, span trace.SpanContext) RunTelemetryCopy {
+	held := false
+	if s.cache != nil {
+		// Held by someone: the caller of Follow, when the cache does what it
+		// promises, though a TryLock cannot say whose.
+		if held = !s.cache.callsMu.TryLock(); !held {
+			s.cache.callsMu.Unlock()
+		}
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.heldAtFollow = append(s.heldAtFollow, held)
 	cp := &fakeRunCopy{waiter: span}
 	s.copies = append(s.copies, cp)
 	return cp
+}
+
+func (s *fakeRunSource) followedUnderLock() []bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return slices.Clone(s.heldAtFollow)
 }
 
 func (s *fakeRunSource) followed() []*fakeRunCopy {
@@ -103,6 +126,7 @@ func TestCacheRunTelemetryIsFollowedByAForeignWaiterToTheRunsEnd(t *testing.T) {
 
 	rt := &fakeRunTelemetry{}
 	f := newCacheTestShare(t, "rtfollow", WithRunTelemetry(rt))
+	rt.cache = f.cache
 	_, rootCtx, root := newRecordingRoot("run-telemetry")
 	gate := newCacheTestGate(t)
 	aReq := f.request("a")
@@ -127,6 +151,9 @@ func TestCacheRunTelemetryIsFollowedByAForeignWaiterToTheRunsEnd(t *testing.T) {
 	assert.Equal(t, 1, len(copies), "only the caller of another session follows the run")
 	assert.Equal(t, bSpan.SpanContext().SpanID(), copies[0].waiter.SpanID(), "from its own call's span")
 	assert.Equal(t, 0, len(copies[0].stopped()), "its wait goes on")
+	// The check that the run has not left the waiter and the start of the copy
+	// are one hold of the lock the run holds where it leaves a waiter.
+	assert.DeepEqual(t, []bool{true}, rt.source(0).followedUnderLock())
 
 	gate.release()
 	for what, done := range map[string]<-chan cacheTestCallOutcome{
@@ -266,21 +293,21 @@ func TestCacheRunTelemetryIsCutWhereTheRunReleasesItsWaiter(t *testing.T) {
 	}
 }
 
-// A waiter that the run excluded, or whose run declined reuse, between the
-// waiter's join and the start of its copy gets a copy that is cut already: what
-// the run did after that point is not for it. The copy of any other waiter is
-// not cut.
-func TestCacheRunTelemetryOfAWaiterThatTheRunLeftBeforeItFollowedIsCut(t *testing.T) {
+// A waiter that the run excluded, or whose run declined reuse, before the
+// waiter followed it gets no copy: the run may have gone on to what the waiter's
+// session must not see, and the waiter runs its call itself. The copy of any
+// other waiter starts, and is not cut.
+func TestCacheRunTelemetryIsNotFollowedByAWaiterThatTheRunLeftAlready(t *testing.T) {
 	t.Parallel()
 
 	for _, tc := range []struct {
-		name  string
-		setup func(*ongoingCall, *foreignWaiter)
-		cut   int32
+		name     string
+		setup    func(*ongoingCall, *foreignWaiter)
+		followed bool
 	}{
-		{"excluded", func(_ *ongoingCall, fw *foreignWaiter) { fw.excludedBy = "borrowed" }, 1},
-		{"reuse declined", func(oc *ongoingCall, _ *foreignWaiter) { oc.persistDecline.reuseDeclined.Store(true) }, 1},
-		{"neither", func(*ongoingCall, *foreignWaiter) {}, 0},
+		{"excluded", func(_ *ongoingCall, fw *foreignWaiter) { fw.excludedBy = "borrowed" }, false},
+		{"reuse declined", func(oc *ongoingCall, _ *foreignWaiter) { oc.persistDecline.reuseDeclined.Store(true) }, false},
+		{"neither", func(*ongoingCall, *foreignWaiter) {}, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -296,14 +323,117 @@ func TestCacheRunTelemetryOfAWaiterThatTheRunLeftBeforeItFollowedIsCut(t *testin
 
 			cp := f.cache.followRun(ctx, oc, fw, req)
 
-			require.NotNil(t, cp)
-			assert.Equal(t, tc.cut, rt.source(0).followed()[0].cuts.Load())
 			f.cache.callsMu.Lock()
 			held := fw.runCopy
 			f.cache.callsMu.Unlock()
-			assert.Equal(t, cp, held, "the run finds the copy on the waiter, to cut it")
+			if !tc.followed {
+				assert.Assert(t, cp == nil, "the waiter the run left has no copy")
+				assert.Assert(t, held == nil)
+				assert.Equal(t, 0, len(rt.source(0).followed()), "the run's telemetry was not followed")
+			} else {
+				require.NotNil(t, cp)
+				assert.Equal(t, cp, held, "the run finds the copy on the waiter, to cut it")
+				copies := rt.source(0).followed()
+				assert.Equal(t, 1, len(copies))
+				assert.Equal(t, int32(0), copies[0].cuts.Load())
+			}
 			span.End()
 			root.End()
 		})
 	}
+}
+
+// A waiter's copy reaches the run's end only when the waiter takes the run's own
+// result. A waiter that does not, because the run failed or its result is one
+// the waiter's session cannot use, runs its call itself: its copy stops as one
+// of a waiter that left does, and nothing is drained for it.
+func TestCacheRunTelemetryIsNotDrainedForAWaiterThatTakesNothingOfTheRun(t *testing.T) {
+	t.Parallel()
+
+	t.Run("the run fails", func(t *testing.T) {
+		t.Parallel()
+
+		rt := &fakeRunTelemetry{}
+		f := newCacheTestShare(t, "rtdrainfail", WithRunTelemetry(rt))
+		_, rootCtx, root := newRecordingRoot("run-telemetry")
+		gate := newCacheTestGate(t)
+		failure := errors.New("the producer's run failed")
+		aReq, bReq := f.request("a"), f.request("b")
+		aCtx, aSpan := f.ownCtx("a", rootCtx, "Query.producer", aReq)
+		aDone := f.call(aCtx, "a", aReq, f.gated(gate, aReq, 0, failure))
+		gate.awaitStarted(t)
+		bCtx, bSpan := f.ownCtx("b", rootCtx, "Query.foreign", bReq)
+		bDone := f.call(bCtx, "b", bReq, f.immediate(bReq, 2))
+		f.awaitForeign("a", 1)
+		require.Eventually(t, func() bool { return len(rt.source(0).followed()) == 1 },
+			5*time.Second, time.Millisecond, "the waiter did not follow the run")
+		cp := rt.source(0).followed()[0]
+		gate.release()
+
+		assert.ErrorIs(t, f.receive(aDone, "the producer's call").err, failure)
+		b := f.receive(bDone, "the waiter's call")
+		assert.NilError(t, b.err)
+		assert.Equal(t, 2, cacheTestShareInt(t, b.res), "the waiter ran its call itself")
+		assert.DeepEqual(t, []bool{false}, cp.stopped())
+		aSpan.End()
+		bSpan.End()
+		root.End()
+		f.releaseSessions("a", "b")
+	})
+
+	t.Run("the run's result is one the waiter cannot use", func(t *testing.T) {
+		t.Parallel()
+
+		rt := &fakeRunTelemetry{}
+		f := newCacheTestShare(t, "rtdrainadopt", WithRunTelemetry(rt))
+		_, rootCtx, root := newRecordingRoot("run-telemetry")
+		srv := cacheTestServer(t)
+		handle := cacheTestVolatileSessionResourceHandle("RT_DRAIN_ADOPT")
+		for _, session := range []string{"a", "x"} {
+			assert.NilError(t, f.cache.BindSessionResource(f.ctx(session), session, session+"-client", handle, session))
+		}
+		producer := newCacheTestGate(t)
+		aReq, bReq := f.request("a"), f.request("b")
+		aCtx, aSpan := f.ownCtx("a", rootCtx, "Query.producer", aReq)
+		aDone := f.call(aCtx, "a", aReq, f.gated(producer, aReq, 1, nil))
+		producer.awaitStarted(t)
+		bCtx, bSpan := f.ownCtx("b", rootCtx, "Query.foreign", bReq)
+		bDone := f.call(bCtx, "b", bReq, f.immediate(bReq, 2))
+		f.awaitForeign("a", 1)
+		require.Eventually(t, func() bool { return len(rt.source(0).followed()) == 1 },
+			5*time.Second, time.Millisecond, "the waiter did not follow the run")
+		cp := rt.source(0).followed()[0]
+
+		// Session x makes the same call first, and its entry needs the handle that
+		// session b lacks. The run's publication adopts it.
+		xReq := &CallRequest{ResultCall: f.frame.clone(), ConcurrencyKey: "x"}
+		x := f.receive(f.call(f.ctx("x"), "x", xReq, func(ctx context.Context) (AnyResult, error) {
+			f.callbacks.Add(1)
+			leaf, err := cacheTestSessionResourceLeaf(ctx, handle)
+			if err != nil {
+				return nil, err
+			}
+			attached, err := f.cache.AttachResult(ctx, "x", srv, leaf)
+			if err != nil {
+				return nil, err
+			}
+			if err := RequireSessionResourcesOf(ctx, attached); err != nil {
+				return nil, err
+			}
+			return f.value(xReq, 9), nil
+		}), "the call of the session that makes its own")
+		assert.NilError(t, x.err)
+
+		producer.release()
+		assert.NilError(t, f.receive(aDone, "the producer's call").err)
+		b := f.receive(bDone, "the waiter's call")
+		assert.NilError(t, b.err)
+		assert.Equal(t, 2, cacheTestShareInt(t, b.res), "the waiter ran its call itself")
+		assert.Equal(t, uint64(1), f.cache.SharedCallStats().Releases[sharedReleaseNotUsable])
+		assert.DeepEqual(t, []bool{false}, cp.stopped())
+		aSpan.End()
+		bSpan.End()
+		root.End()
+		f.releaseSessions("a", "b", "x")
+	})
 }

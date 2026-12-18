@@ -309,6 +309,24 @@ func TestEndCopyEndsAnOpenSnapshotWhereTheCopyStopped(t *testing.T) {
 	require.True(t, SpanOpen(open), "the snapshot it ends is not changed")
 }
 
+// A copy ends where it stops by the wall clock of the engine, which can read
+// earlier than the start of a span it follows if the clock stepped back. A
+// snapshot that ends before it starts reads as open, so the copy would stay
+// open in every view: it ends no earlier than it started.
+func TestEndCopyNeverEndsBeforeItStarted(t *testing.T) {
+	open := cpSpan(cpSpanID(1), cpRunCall, "exec")
+	open.StartTimeUnixNano = 100
+	open.EndTimeUnixNano = uint64(1<<64 - 1)
+	require.True(t, SpanOpen(open))
+
+	for _, cut := range []bool{false, true} {
+		ended := EndCopy(open, 40, cut)
+
+		require.False(t, SpanOpen(ended), "ending at a time before the span's start leaves it open (cut %v)", cut)
+		require.EqualValues(t, 100, ended.EndTimeUnixNano)
+	}
+}
+
 func TestCopyLimitSpanHangsBeneathTheWaitersCall(t *testing.T) {
 	span := CopyLimitSpan(cpTarget(), 70)
 

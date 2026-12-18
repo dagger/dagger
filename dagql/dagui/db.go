@@ -1602,10 +1602,12 @@ func (db *DB) integrateSpan(span *Span) { //nolint: gocyclo
 	db.update(span)
 	db.pruneToolArgs(span)
 
-	// keep track of the time boundary
-	if db.Epoch.IsZero() ||
+	// keep track of the time boundary: a copy of what a run of another
+	// session did keeps the time it did it, which may be before this trace
+	// began, and does not move where the trace begins
+	if !span.Copy && (db.Epoch.IsZero() ||
 		(!span.StartTime.IsZero() &&
-			span.StartTime.Before(db.Epoch)) {
+			span.StartTime.Before(db.Epoch))) {
 		db.Epoch = span.StartTime
 	}
 	if span.EndTime.After(db.End) {

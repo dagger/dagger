@@ -205,6 +205,60 @@ func (e *runCopyEnv) newest() map[string]clientdb.Span {
 	return newest
 }
 
+// deliveredFrames are the digests of the call frames that reached the waiter's
+// store as payload logs, in the waiter's trace and beneath the waiter's call,
+// which a reader needs.
+func (e *runCopyEnv) deliveredFrames() []string {
+	e.t.Helper()
+	_, logs, err := e.waiterRows()
+	require.NoError(e.t, err)
+	var delivered []string
+	for _, l := range logs {
+		rec := clientdb.LogsToPB([]clientdb.Log{l})[0].GetScopeLogs()[0].GetLogRecords()[0]
+		var contentType, frame string
+		for _, kv := range rec.GetAttributes() {
+			switch kv.GetKey() {
+			case telemetry.ContentTypeAttr:
+				contentType = kv.GetValue().GetStringValue()
+			case telemetryattrs.CallPayloadDigestAttr:
+				frame = kv.GetValue().GetStringValue()
+			}
+		}
+		if contentType != telemetryattrs.CallPayloadContentType {
+			continue
+		}
+		require.Equal(e.t, rcWaiterTrace.String(), l.TraceID.String)
+		require.Equal(e.t, rcWaiterCall.String(), l.SpanID.String, "a frame's record belongs to the waiter's call, which a reader needs")
+		delivered = append(delivered, frame)
+	}
+	return delivered
+}
+
+// copier is the state of a copy of the run's subtree into the waiter's store,
+// without the goroutine that drives it, to step it by hand.
+func (e *runCopyEnv) copier() *runCopier {
+	e.t.Helper()
+	db, err := e.srv.clientDBs.Open(e.t.Context(), "rclient")
+	require.NoError(e.t, err)
+	e.t.Cleanup(func() { _ = db.Close() })
+	waiter := e.srv.daggerSessions["waiter"]
+	return &runCopier{
+		db:    db,
+		trace: rcRunTrace.String(),
+		target: enginetel.CopyTarget{
+			TraceID:          rcWaiterTrace[:],
+			CallSpanID:       rcWaiterCall[:],
+			SourceCallSpanID: rcRunCall[:],
+			Resource:         telemetry.ResourcePtrToPB(rcRunResource),
+		},
+		spans:     waiter.postedSpanExporter("wclient"),
+		logs:      waiter.postedLogExporter("wclient"),
+		open:      map[string]openCopy{},
+		pending:   map[string]struct{}{},
+		delivered: map[string]struct{}{},
+	}
+}
+
 func rcPB(t *testing.T, row clientdb.Span) *tracepb.Span {
 	t.Helper()
 	rss := clientdb.SpansToPB([]clientdb.Span{row})
@@ -328,9 +382,19 @@ func TestRunCopyOfAWaiterThatLeavesStopsWhereItIs(t *testing.T) {
 	cp.Stop(t.Context(), false)
 	e.emit(rcSpan{id: trace.SpanID{0xe2}, parent: rcRunCall, name: "after"})
 
+	// The condition runs in a goroutine of its own, which can still be reading the
+	// store when the test ends: it must not fail the test, as newest does.
 	require.Never(t, func() bool {
-		_, ok := e.newest()["after"]
-		return ok
+		spans, _, err := e.waiterRows()
+		if err != nil {
+			return false
+		}
+		for _, s := range spans {
+			if s.Name == "after" {
+				return true
+			}
+		}
+		return false
 	}, 200*time.Millisecond, 10*time.Millisecond, "a copy that was stopped went on")
 	require.True(t, rcAttrs(t, e.newest()["before"])[telemetryattrs.TelemetryCopyCutAttr].GetBoolValue())
 }
@@ -398,27 +462,7 @@ func TestRunCopyDeliversTheFramesOfTheCopiedCalls(t *testing.T) {
 	e.awaitCopied("Container.from")
 	cp.Stop(t.Context(), true)
 
-	_, logs, err := e.waiterRows()
-	require.NoError(t, err)
-	var delivered []string
-	for _, l := range logs {
-		rec := clientdb.LogsToPB([]clientdb.Log{l})[0].GetScopeLogs()[0].GetLogRecords()[0]
-		var contentType, frame string
-		for _, kv := range rec.GetAttributes() {
-			switch kv.GetKey() {
-			case telemetry.ContentTypeAttr:
-				contentType = kv.GetValue().GetStringValue()
-			case telemetryattrs.CallPayloadDigestAttr:
-				frame = kv.GetValue().GetStringValue()
-			}
-		}
-		if contentType != telemetryattrs.CallPayloadContentType {
-			continue
-		}
-		require.Equal(t, rcWaiterTrace.String(), l.TraceID.String)
-		require.Equal(t, rcWaiterCall.String(), l.SpanID.String, "a frame's record belongs to the waiter's call, which a reader needs")
-		delivered = append(delivered, frame)
-	}
+	delivered := e.deliveredFrames()
 	require.Equal(t, []string{receiverDigest}, delivered,
 		"the frame the copied call references, which the waiter never saw: the call's own frame rides its span")
 	require.Contains(t, rcAttrs(t, e.newest()["Container.from"]), telemetry.DagCallAttr, "the copy carries its own frame")
@@ -470,4 +514,126 @@ func TestCacheSpanRowIsNoneOfACopy(t *testing.T) {
 	require.True(t, cacheSpanRow(row(frame, stringAttr("note", telemetryattrs.TelemetryCopyAttr))), "the key named in a value is not the marker")
 	require.True(t, cacheSpanRow(row(frame, boolAttr(telemetryattrs.TelemetryCopyCutAttr, true))), "a key that starts with the marker's is not the marker")
 	require.False(t, cacheSpanRow(row(boolAttr(telemetryattrs.TelemetryCopyAttr, true))), "a copy with no frame is none either")
+}
+
+// rcFrame is a call whose frame references another, the receiver's, and the
+// frames of both.
+func rcFrame(t *testing.T) (call *callpbv1.Call, callBody, receiverBody []byte, receiverDigest string) {
+	t.Helper()
+	receiverBody, receiverDigest = serverCallPayload(t, "root", "receiver")
+	call = &callpbv1.Call{Field: "from", Type: &callpbv1.Type{NamedType: "Container"}, ReceiverDigest: receiverDigest}
+	call.Digest = digest.FromString(call.String()).String()
+	callBody, err := proto.Marshal(call)
+	require.NoError(t, err)
+	return call, callBody, receiverBody, receiverDigest
+}
+
+// A call whose frame is too large for its span carries only its digest, and the
+// frame travels as a payload log (core.maxSpanCallPayloadBytes). The copy still
+// delivers that frame, and the frames it references.
+func TestRunCopyDeliversTheFramesOfACallThatCarriesOnlyItsDigest(t *testing.T) {
+	e := newRunCopyEnv(t)
+	call, callBody, receiverBody, receiverDigest := rcFrame(t)
+
+	e.payload(receiverBody, receiverDigest)
+	e.payload(callBody, call.Digest)
+	e.emit(rcSpan{id: trace.SpanID{0xe1}, parent: rcRunCall, name: "Container.from", ended: true, attrs: []attribute.KeyValue{
+		attribute.String(telemetry.DagDigestAttr, call.Digest),
+	}})
+	cp := e.follow()
+	e.awaitCopied("Container.from")
+	cp.Stop(t.Context(), true)
+
+	require.ElementsMatch(t, []string{call.Digest, receiverDigest}, e.deliveredFrames(),
+		"the span carries no frame, so the call's own frame is delivered with the one it references")
+}
+
+// A frame that the run's store never holds does not keep the copy from ending
+// when the waiter received the run's end.
+func TestRunCopyOfACallWhoseFrameNeverArrivesEnds(t *testing.T) {
+	e := newRunCopyEnv(t)
+	e.emit(rcSpan{id: trace.SpanID{0xe1}, parent: rcRunCall, name: "Container.from", ended: true, attrs: []attribute.KeyValue{
+		attribute.String(telemetry.DagDigestAttr, "xxh3:000000000000feed"),
+	}})
+	cp := e.follow()
+	e.awaitCopied("Container.from")
+
+	done := make(chan struct{})
+	go func() {
+		cp.Stop(t.Context(), true)
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("a copy of a call whose frame never arrives did not end")
+	}
+	require.Empty(t, e.deliveredFrames())
+}
+
+// A call's frame can arrive after the span that names it, and a frame it
+// references after the call's: the copy asks again for the frames it lacks, but
+// only once the store has changed or a frame was newly wanted, whatever it
+// delivered meanwhile.
+func TestRunCopyDeliversAFrameThatReachesTheStoreAfterTheCallThatReferencesIt(t *testing.T) {
+	e := newRunCopyEnv(t)
+	call, callBody, receiverBody, receiverDigest := rcFrame(t)
+	otherBody, otherDigest := serverCallPayload(t, "other", "frame")
+
+	// the call's own frame rides its span, which references the receiver's frame
+	// that the run's session has not emitted yet
+	e.payload(otherBody, otherDigest)
+	e.emit(rcSpan{id: trace.SpanID{0xe1}, parent: rcRunCall, name: "Container.from", ended: true, attrs: []attribute.KeyValue{
+		attribute.String(telemetry.DagCallAttr, base64.StdEncoding.EncodeToString(callBody)),
+		attribute.String(telemetry.DagDigestAttr, call.Digest),
+	}})
+	cp := e.copier()
+	cp.pending[call.Digest] = struct{}{}
+	cp.pendingAdded = true
+
+	require.NoError(t, cp.postFrames(t.Context()))
+	require.NotContains(t, e.deliveredFrames(), receiverDigest)
+	require.Contains(t, cp.pending, receiverDigest, "the frame the call references is asked for again")
+	require.NotContains(t, cp.pending, call.Digest)
+
+	// a frame wanted without a change in the store or a newly wanted frame is
+	// not read: nothing could have changed what the store holds of it
+	cp.pending[otherDigest] = struct{}{}
+	require.NoError(t, cp.postFrames(t.Context()))
+	require.NotContains(t, e.deliveredFrames(), otherDigest, "the store was read again though it had not changed")
+	cp.pendingAdded = true
+	require.NoError(t, cp.postFrames(t.Context()))
+	require.Contains(t, e.deliveredFrames(), otherDigest)
+
+	e.payload(receiverBody, receiverDigest)
+	require.NoError(t, cp.postFrames(t.Context()))
+	require.Contains(t, e.deliveredFrames(), receiverDigest, "the receiver's frame reached the store after the call that references it")
+	require.Empty(t, cp.pending)
+}
+
+// The copy asks for the frames of the calls that its copied spans name, which is
+// what they carry as dagger.io/dag.digest, and for nothing else: not the frame
+// of the run's own call, which is not copied, and not the profile's operation
+// IDs, which spans of the profile carry under the same key.
+func TestRunCopyWantsTheFramesOfTheCallsItCopiesOnly(t *testing.T) {
+	e := newRunCopyEnv(t)
+	cp := e.copier()
+	span := func(id trace.SpanID, attrs ...attribute.KeyValue) *tracepb.Span {
+		kvs := make([]*otlpcommonv1.KeyValue, 0, len(attrs))
+		for _, a := range attrs {
+			kvs = append(kvs, &otlpcommonv1.KeyValue{Key: string(a.Key), Value: &otlpcommonv1.AnyValue{Value: &otlpcommonv1.AnyValue_StringValue{StringValue: a.Value.AsString()}}})
+		}
+		return &tracepb.Span{SpanId: id[:], Attributes: kvs}
+	}
+
+	cp.want([]*tracepb.ResourceSpans{{ScopeSpans: []*tracepb.ScopeSpans{{Spans: []*tracepb.Span{
+		span(rcRunCall, attribute.String(telemetry.DagDigestAttr, "xxh3:run")),
+		span(trace.SpanID{0xe1}, attribute.String(telemetry.DagDigestAttr, "xxh3:inline"), attribute.String(telemetry.DagCallAttr, "frame")),
+		span(trace.SpanID{0xe2}, attribute.String(telemetry.DagDigestAttr, "xxh3:log-lane")),
+		span(trace.SpanID{0xe3}, attribute.String(telemetry.DagDigestAttr, "profile-op-1"), attribute.String(telemetryattrs.WcprofOpKindAttr, "exec")),
+		span(trace.SpanID{0xe4}),
+	}}}}})
+
+	require.Equal(t, map[string]struct{}{"xxh3:inline": {}, "xxh3:log-lane": {}}, cp.pending)
+	require.True(t, cp.pendingAdded)
 }
