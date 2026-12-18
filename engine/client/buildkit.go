@@ -87,6 +87,8 @@ func newBuildkitClient(ctx context.Context, remote *url.URL, connector drivers.C
 	// next attempts get the same error.
 	engineWait, stop := context.WithCancelCause(ctx)
 	defer stop(nil)
+	waitCtx, cancel := context.WithTimeout(engineWait, 10*time.Minute)
+	defer cancel()
 	attempts := &failedAttempts{engineWaitReport: wait, remote: remote, start: time.Now()}
 	opts := []bkclient.ClientOpt{
 		bkclient.WithTracerProvider(otel.GetTracerProvider()), // TODO verify?
@@ -95,8 +97,10 @@ func newBuildkitClient(ctx context.Context, remote *url.URL, connector drivers.C
 			var permanent *drivers.PermanentError
 			if errors.As(err, &permanent) {
 				stop(err)
-			} else if err != nil && engineWait.Err() == nil {
-				// A connection that fails because the wait is over is not news.
+			} else if err != nil && waitCtx.Err() == nil {
+				// A connection that fails because the wait is over is not news,
+				// and the wait is over when its own limit passes too: the dial
+				// in flight is then canceled by the close of the client.
 				attempts.failed(err)
 			}
 			return conn, err
@@ -117,8 +121,6 @@ func newBuildkitClient(ctx context.Context, remote *url.URL, connector drivers.C
 		}
 	}()
 
-	waitCtx, cancel := context.WithTimeout(engineWait, 10*time.Minute)
-	defer cancel()
 	info, err := c.WaitInfo(waitCtx)
 	if err != nil {
 		var permanent *drivers.PermanentError
