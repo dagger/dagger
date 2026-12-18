@@ -107,7 +107,14 @@ func (s *gitSchema) sparseWorkspaceTree(ctx context.Context, parent dagql.Object
 	}); err != nil {
 		return inst, err
 	}
-	dir, err := backend.SparseTree(ctx, srv, hashutil.HashStrings(refDigest.String(), args.Cwd).String(), lists)
+	// The files are read by their object IDs, as the plan's and every other
+	// read of the workspace's are, so the commits that change none of them
+	// share the read, and an engine that holds its record needs no fetch.
+	repo, err := gitRepositoryWithoutHead(ctx, srv, parent.Self().Repo)
+	if err != nil {
+		return inst, fmt.Errorf("sparse workspace tree: %w", err)
+	}
+	dir, err := backend.SparseTree(ctx, hashutil.HashStrings(refDigest.String(), args.Cwd).String(), lists, core.GitSparseFilesMountOf(srv, repo))
 	if err != nil {
 		return inst, err
 	}

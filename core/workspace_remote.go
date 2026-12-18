@@ -273,3 +273,21 @@ func GitFilesLoaderOf(dag *dagql.Server, repo dagql.ObjectResult[*GitRepository]
 		}, nil
 	}
 }
+
+// GitSparseFilesMountOf loads the files a workspace's sparse tree holds from
+// repo, its workspace's repository without the head it pins it to, as a read by
+// object ID (LoadGitSparseFiles). The read is identified by its objects and not
+// by a commit, so a commit that changes none of the files has the same read as
+// the commit before it, and an engine that holds the record has the files
+// without the mirror.
+func GitSparseFilesMountOf(dag *dagql.Server, repo dagql.ObjectResult[*GitRepository]) GitSparseFilesMount {
+	return func(ctx context.Context, files []string, use func(dir string) error) error {
+		root, err := LoadGitSparseFiles(ctx, dag, repo, &GitSparseReadFiles{Files: files})
+		if err != nil {
+			return err
+		}
+		// A read held only as another engine's record decodes its snapshot
+		// from the server in the context.
+		return root.Self().Mount(dagql.ContextWithServer(ctx, dag), root, use)
+	}
+}
