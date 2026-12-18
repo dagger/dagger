@@ -101,6 +101,21 @@ func TestSelectorOf(t *testing.T) {
 	require.Empty(t, sel.Label())
 }
 
+func TestSelectorOfCyclicNthFrames(t *testing.T) {
+	db := NewDB()
+	for i, c := range []*callpbv1.Call{
+		{Digest: "self", ReceiverDigest: "self", Field: "rows", Nth: 1, Type: nthListOf(nthNamed("Int"))},
+		{Digest: "a", ReceiverDigest: "b", Field: "rows", Nth: 2, Type: nthListOf(nthNamed("Int"))},
+		{Digest: "b", ReceiverDigest: "a", Field: "rows", Nth: 3, Type: nthListOf(nthNamed("Int"))},
+	} {
+		payload, err := c.Encode()
+		require.NoError(t, err)
+		db.ImportSnapshots([]SpanSnapshot{{ID: spanID(byte(i + 1)), CallDigest: c.Digest, CallPayload: payload}})
+	}
+	require.Equal(t, "rows[1]", db.SelectorOf(db.Call("self")).Label())
+	require.Equal(t, "rows[3][2]", db.SelectorOf(db.Call("a")).Label())
+}
+
 func TestNthList(t *testing.T) {
 	db := nthChainDB()
 	for digest, want := range map[string]string{

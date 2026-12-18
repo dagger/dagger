@@ -708,8 +708,8 @@ func (r *renderer) renderIDBase(out TermOutput, call *callpbv1.Call) {
 		parent = parent.Foreground(moduleColor)
 	}
 	fmt.Fprint(out, parent.String())
-	if r.Verbosity > dagui.ShowDigestsVerbosity && call.ReceiverDigest != "" {
-		fmt.Fprint(out, out.String(fmt.Sprintf("@%s", call.ReceiverDigest)).Foreground(faintColor))
+	if r.Verbosity > dagui.ShowDigestsVerbosity && call.Digest != "" {
+		fmt.Fprint(out, out.String(fmt.Sprintf("@%s", call.Digest)).Foreground(faintColor))
 	}
 }
 
@@ -778,9 +778,7 @@ func (r *renderer) renderCall( //nolint: gocyclo
 			if !chained {
 				switch {
 				case sel.Call != call:
-					// merged into its list call: on what the list call is on,
-					// not the span's receiver, the list call
-					r.renderIDBase(out, r.db.MustCall(sel.Receiver))
+					r.renderIDBase(out, r.db.ListBase(sel.Call, span))
 				case span != nil && span.Base() != nil:
 					r.renderIDBase(out, span.Base())
 				default:

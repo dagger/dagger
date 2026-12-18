@@ -120,6 +120,38 @@ func TestRenderCallNthFrameWithUnknownList(t *testing.T) {
 	require.Equal(t, "Artifacts.items[4]: Artifact!", buf.String())
 }
 
+func TestRenderCallNthFrameLateReceiver(t *testing.T) {
+	calls := nthTestDB().Calls
+	db := dagui.NewDB()
+	r := newRenderer(db, -1, dagui.FrontendOpts{}, true)
+	for i, digest := range []string{"xxh3:item26", "xxh3:items", "xxh3:artifacts"} {
+		payload, err := calls[digest].Encode()
+		require.NoError(t, err)
+		db.ImportSnapshots([]dagui.SpanSnapshot{{
+			ID: prettyTestSpanID(byte(i + 1)), Name: "Artifacts.items", CallDigest: digest, CallPayload: payload,
+		}})
+		var buf strings.Builder
+		out := termenv.NewOutput(&buf, termenv.WithProfile(termenv.Ascii))
+		span := db.Spans.Map[prettyTestSpanID(1)]
+		require.NoError(t, r.renderCall(out, span, span.Call(), "", false, 0, false, nil, false))
+		require.Equal(t, "Artifacts.items[26]: Artifact!", buf.String(), "after %s", digest)
+	}
+}
+
+func TestRenderCallNthFrameBaseDigest(t *testing.T) {
+	db := nthTestDB()
+	r := newRenderer(db, -1, dagui.FrontendOpts{Verbosity: dagui.ShowDigestsVerbosity + 1}, true)
+	for digest, want := range map[string]string{
+		"xxh3:item26": "Artifacts@xxh3:artifacts.items[26]: Artifact! = xxh3:item26",
+		"xxh3:entry3": `Directory@xxh3:dir.entries(path: "x")[3]: String! = xxh3:entry3`,
+	} {
+		var buf strings.Builder
+		out := termenv.NewOutput(&buf, termenv.WithProfile(termenv.Ascii))
+		require.NoError(t, r.renderCall(out, nil, db.Calls[digest], "", false, 0, false, nil, false))
+		require.Equal(t, want, buf.String())
+	}
+}
+
 func TestRenderCallNthFrameIndexIsFaint(t *testing.T) {
 	db := nthTestDB()
 	r := newRenderer(db, -1, dagui.FrontendOpts{}, true)

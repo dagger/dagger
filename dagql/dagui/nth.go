@@ -2,6 +2,7 @@ package dagui
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/dagger/dagger/dagql/call/callpbv1"
@@ -35,20 +36,40 @@ func (db *DB) SelectorOf(call *callpbv1.Call) Selector {
 	if call == nil {
 		return sel
 	}
+	// Imported telemetry can contain a cycle. Visit each nth frame once.
+	seen := map[*callpbv1.Call]bool{}
 	for sel.Call.Nth != 0 {
+		seen[sel.Call] = true
+		sel.Nth = append(sel.Nth, sel.Call.Nth)
 		list := db.NthList(sel.Call)
-		if list == nil {
+		if list == nil || seen[list] {
 			break
 		}
-		sel.Nth = append([]int64{sel.Call.Nth}, sel.Nth...)
 		sel.Call = list
 	}
-	if sel.Call.Nth != 0 {
-		// an nth frame carrying its list call's selector itself
-		sel.Nth = append([]int64{sel.Call.Nth}, sel.Nth...)
-	}
+	slices.Reverse(sel.Nth)
 	sel.Receiver = sel.Call.ReceiverDigest
 	return sel
+}
+
+// ListBase resolves the list call's receiver, not the element span's own
+// receiver (the list). The list may arrive before its receiver. Use the
+// same name fallback as Span.Base, preferring the list's own span.
+func (db *DB) ListBase(list *callpbv1.Call, element *Span) *callpbv1.Call {
+	if base := db.Call(list.ReceiverDigest); base != nil {
+		return base
+	}
+	for _, span := range db.Intervals[list.Digest] {
+		if base := span.baseFromName(list); base != nil {
+			return base
+		}
+	}
+	if element != nil {
+		if base := element.baseFromName(list); base != nil {
+			return base
+		}
+	}
+	return db.MustCall(list.ReceiverDigest)
 }
 
 // NthList returns the list call that call, an nth frame, selects an element
