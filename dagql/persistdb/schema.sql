@@ -3,6 +3,21 @@ CREATE TABLE IF NOT EXISTS meta (
     value TEXT NOT NULL
 ) STRICT, WITHOUT ROWID;
 
+-- save_log names the units each save wrote or deleted, for a reader process
+-- that follows the store while another process writes it. A save writes it,
+-- in its own transaction, only while a follower is attached
+-- (Cache.AttachFollower), so it is empty otherwise. seq is the save's number
+-- (meta's save_seq), kind says what id and key name (persistdb.SaveLog*), and
+-- gone is 1 for a unit the save deleted, 0 for one it wrote.
+CREATE TABLE IF NOT EXISTS save_log (
+    seq INTEGER NOT NULL,
+    kind INTEGER NOT NULL,
+    id INTEGER NOT NULL,
+    key TEXT NOT NULL DEFAULT '',
+    gone INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY(seq, kind, id, key)
+) STRICT, WITHOUT ROWID;
+
 -- results are each entry's own fields. Its record, which is most of its
 -- bytes and changes rarely, is in result_records, so that a save writing a
 -- change of the entry's fields, such as its last use, leaves its record as it

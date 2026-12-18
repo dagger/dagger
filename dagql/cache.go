@@ -3340,6 +3340,9 @@ type Cache struct {
 
 	// checkpointMu serializes Checkpoint's saves.
 	checkpointMu sync.Mutex
+	// followers is how many followers are attached (AttachFollower): while
+	// any is, a save writes the save log. It changes under checkpointMu.
+	followers atomic.Int32
 	// persistKept is what the persistence database holds, as the last
 	// committed save wrote it or the open read it, and persistSeed the seed
 	// of its fingerprints, made when the cache opens: a save writes only
