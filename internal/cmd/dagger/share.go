@@ -29,7 +29,7 @@ func init() {
 	flags := shareCmd.Flags()
 	flags.String("as", "", "Name for the shared service")
 	flags.String("allow-peer", "", "Recipient fingerprint from dagger identity")
-	flags.StringArray("endpoint", nil, "Share only this named endpoint (repeat for more, default all)")
+	flags.StringArray("endpoint", nil, "Share only this named endpoint (repeat for more, required for endpoints without TCP bindings)")
 }
 
 func runShare(cmd *cobra.Command, args []string) error {
@@ -93,7 +93,11 @@ func runShare(cmd *cobra.Command, args []string) error {
 			return err
 		}
 		fmt.Fprintf(out, "Sharing %s (%s) with %s\n", name, strings.Join(granted.Endpoints, ", "), peer)
-		fmt.Fprintf(out, "Run on the recipient machine\n  dagger start %s::%s\n", granted.Owner, name)
+		if granted.Tunnel {
+			fmt.Fprintf(out, "Run on the recipient machine\n  dagger start %s::%s\n", granted.Owner, name)
+		} else {
+			fmt.Fprintf(out, "Shared service address: %s::%s\n", granted.Owner, name)
+		}
 		_, err = io.Copy(io.Discard, resp.Body)
 		if ctx.Err() != nil {
 			return nil
@@ -114,13 +118,24 @@ func startSharedService(ctx context.Context, address string) error {
 		return err
 	}
 	return withEngine(ctx, client.Params{SkipWorkspaceModules: true}, func(ctx context.Context, c *client.Client) error {
-		var res struct{ Shared struct{ ID core.ID } }
-		if err := c.Do(ctx, `query($owner: String!, $name: String!) { shared: __sharedService(owner:$owner, name:$name) { id } }`, "", map[string]any{"owner": owner, "name": name}, &res); err != nil {
+		imported, watch, err := c.ImportService(ctx, owner, name)
+		if err != nil {
 			return err
 		}
+		defer watch.Close()
+		tunnelCtx, cancel := context.WithCancelCause(ctx)
+		defer cancel(nil)
+		go func() {
+			_, err := io.Copy(io.Discard, watch)
+			if err == nil {
+				err = errors.New("service sharing stopped")
+			}
+			cancel(err)
+		}()
 		dag := c.Dagger()
-		service := core.Ref[*core.Service](core.NewQuery(dag), res.Shared.ID)
-		eps, err := serviceEndpoints(ctx, dag, res.Shared.ID)
+		id := core.ID(imported.ServiceID)
+		service := core.Ref[*core.Service](core.NewQuery(dag), id)
+		eps, err := serviceEndpoints(tunnelCtx, dag, id)
 		if err != nil {
 			return err
 		}
@@ -128,6 +143,10 @@ func startSharedService(ctx context.Context, address string) error {
 		if err != nil {
 			return err
 		}
-		return runServiceTunnel(ctx, dag, address, service, eps)
+		err = runServiceTunnel(tunnelCtx, dag, address, service, eps)
+		if ctx.Err() == nil && tunnelCtx.Err() != nil {
+			return context.Cause(tunnelCtx)
+		}
+		return err
 	})
 }

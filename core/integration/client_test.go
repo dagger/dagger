@@ -540,6 +540,13 @@ wget -q -T 2 -O - http://127.0.0.1:8080 | grep -q 'hello from alice'
 echo "recipient connected"
 kill -TERM $owner
 wait $owner || true
+for i in $(seq 1 30); do
+  kill -0 $guest 2>/dev/null || break
+  sleep 1
+done
+if kill -0 $guest 2>/dev/null; then echo "recipient did not exit"; exit 1; fi
+wait $guest || true
+grep -q "service sharing stopped" /tmp/start
 if wget -q -T 3 -O - http://127.0.0.1:8080 | grep -q 'hello from alice'; then exit 1; fi
 echo 'revoked'
 `}, core.ContainerWithExecOpts{DisableDaggerInDagger: true}).CombinedOutput(ctx)

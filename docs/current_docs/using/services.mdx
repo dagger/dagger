@@ -68,9 +68,9 @@ Alice sends Bob the command that Dagger prints. It includes Alice's public finge
 dagger start "${ALICE}::preview"
 ```
 
-Bob opens the local address that Dagger prints. His CLI opens a TCP tunnel to Alice's running service. He can press Ctrl+C to close the tunnel. When Alice stops `dagger share`, the engine closes active connections and blocks new connections.
+Bob opens the local address that Dagger prints. His CLI opens a TCP tunnel to Alice's running service. He can press Ctrl+C to close the tunnel. When Alice stops `dagger share`, the engine closes active connections and blocks new connections. Bob’s CLI exits and releases the local port.
 
-Repeat `--endpoint` to share several endpoints. If you omit it, the command shares all endpoints. The command rejects endpoints that require IP forwarding, including UDP. Anyone with Bob's private key can use the share. Keep [private keys](../config/user.mdx#client-identity) separate.
+Repeat `--endpoint` to share several endpoints. If all endpoints have TCP bindings, you can omit `--endpoint` to share them all. If any endpoint has no TCP binding, specify each endpoint to share. Only endpoints with TCP bindings are available through `dagger start`. The command rejects endpoints that require IP forwarding, including UDP. Anyone with Bob's private key can use the share. Keep [private keys](../config/user.mdx#client-identity) separate.
 
 ## Use a server already running on the host {#host-to-container-networking}
 

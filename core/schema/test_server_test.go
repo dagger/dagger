@@ -167,10 +167,6 @@ func (s *currentTypeDefsTestServer) RegisterNestedClientTransport(context.Contex
 func (s *currentTypeDefsTestServer) ServeHTTPToNestedClient(http.ResponseWriter, *http.Request, *engine.NestedClientTransport, *engine.ClientMetadata, string, bool, dagql.AnyObjectResult, dagql.Typed) {
 }
 
-func (*currentTypeDefsTestServer) SharedService(context.Context, string, string) (dagql.Result[*core.Service], error) {
-	panic("unexpected SharedService")
-}
-
 func (*currentTypeDefsTestServer) WithHostlessClient(context.Context, func(context.Context) error) error {
 	panic("unexpected WithHostlessClient")
 }

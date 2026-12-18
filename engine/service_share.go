@@ -15,4 +15,18 @@ type ShareServiceRequest struct {
 type ServiceShare struct {
 	Owner     string   `json:"owner"`
 	Endpoints []string `json:"endpoints"`
+	Tunnel    bool     `json:"tunnel"`
+}
+
+const ImportServiceEndpoint = "/services/import"
+
+type ImportServiceRequest struct {
+	Owner string `json:"owner"`
+	Name  string `json:"name"`
+}
+
+// ImportedService contains only IDs that belong to the recipient's session.
+type ImportedService struct {
+	ServiceID string            `json:"serviceID"`
+	Sockets   map[string]string `json:"sockets"`
 }
