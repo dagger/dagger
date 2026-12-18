@@ -7,9 +7,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"log/slog"
 	"maps"
 	"os"
+	"path"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -442,6 +444,22 @@ func retainDangObjectDirectives(ctx context.Context, env dang.ValueScope, dir st
 // (cachedDangSchema). When types are missing, they are added to a copy, which
 // is returned; otherwise the schema itself is returned.
 func ensureModuleSelfTypes(ctx context.Context, schema *introspection.Schema, src *core.ModuleSource, modSrcDir string) *introspection.Schema {
+	return withModuleSelfTypes(schema, src, func(moduleName string) []string {
+		return moduleDeclaredTypeNames(ctx, modSrcDir, moduleName)
+	})
+}
+
+// ensureModuleSelfTypesFS is ensureModuleSelfTypes for a module whose source is
+// the directory dir of fsys, read through it, as the tools read it.
+func ensureModuleSelfTypesFS(ctx context.Context, schema *introspection.Schema, src *core.ModuleSource, fsys fs.FS, dir string) *introspection.Schema {
+	return withModuleSelfTypes(schema, src, func(moduleName string) []string {
+		return moduleDeclaredTypeNamesFS(ctx, fsys, dir, moduleName)
+	})
+}
+
+// withModuleSelfTypes is ensureModuleSelfTypes with the module's declared type
+// names, which declared finds under the module's name.
+func withModuleSelfTypes(schema *introspection.Schema, src *core.ModuleSource, declared func(moduleName string) []string) *introspection.Schema {
 	if schema == nil || src == nil {
 		return schema
 	}
@@ -455,7 +473,7 @@ func ensureModuleSelfTypes(ctx context.Context, schema *introspection.Schema, sr
 
 	shared := schema
 	namer := src.Namer()
-	for _, localName := range moduleDeclaredTypeNames(ctx, modSrcDir, moduleName) {
+	for _, localName := range declared(moduleName) {
 		schemaName := namer.NamespaceObject(localName, moduleName, src.ModuleOriginalName)
 		if schema.Types.Get(schemaName) != nil {
 			continue
@@ -520,7 +538,12 @@ type dangSourceFile struct {
 // reports false when the directory or one of the files could not be read; the
 // files that could be read are still returned.
 func readDangSourceFiles(dir string) ([]dangSourceFile, bool) {
-	entries, err := os.ReadDir(dir)
+	return readDangSourceFilesFS(os.DirFS(dir), ".")
+}
+
+// readDangSourceFilesFS is readDangSourceFiles for the directory dir of fsys.
+func readDangSourceFilesFS(fsys fs.FS, dir string) ([]dangSourceFile, bool) {
+	entries, err := fs.ReadDir(fsys, dir)
 	if err != nil {
 		slog.Debug("ensureModuleSelfTypes: read module dir", "dir", dir, "error", err)
 		return nil, false
@@ -528,10 +551,10 @@ func readDangSourceFiles(dir string) ([]dangSourceFile, bool) {
 	complete := true
 	var files []dangSourceFile
 	for _, entry := range entries {
-		if entry.IsDir() || filepath.Ext(entry.Name()) != ".dang" {
+		if entry.IsDir() || path.Ext(entry.Name()) != ".dang" {
 			continue
 		}
-		content, err := os.ReadFile(filepath.Join(dir, entry.Name()))
+		content, err := fs.ReadFile(fsys, path.Join(dir, entry.Name()))
 		if err != nil {
 			slog.Debug("ensureModuleSelfTypes: read module file", "file", entry.Name(), "error", err)
 			complete = false
@@ -559,21 +582,56 @@ func moduleDeclaredTypeNames(ctx context.Context, modSrcDir, moduleName string) 
 		slog.Debug("ensureModuleSelfTypes: determine Dang version", "dir", modSrcDir, "error", err)
 		complete = false
 	}
+	// The parse reads the files from the first caller's modSrcDir, so that
+	// caller returns only once it is done, even when its context is canceled,
+	// and its directory stays in place until then.
+	return declaredTypeNamesOf(moduleName, version, files, complete, func(file dangSourceFile) (*dang.FileBlock, error) {
+		return parseDangSource(ctx, filepath.Join(modSrcDir, file.name))
+	})
+}
+
+// moduleDeclaredTypeNamesFS is moduleDeclaredTypeNames for the module source in
+// the directory dir of fsys, read through it. There is no dang.toml to find
+// there, so the version is the one ctx has, which for a module is the one the
+// engine resolved for it (ModuleSource.DangVersion).
+func moduleDeclaredTypeNamesFS(ctx context.Context, fsys fs.FS, dir, moduleName string) []string {
+	files, complete := readDangSourceFilesFS(fsys, dir)
+	version := dang.VersionFromContext(ctx)
+	return declaredTypeNamesOf(moduleName, version, files, complete, func(file dangSourceFile) (*dang.FileBlock, error) {
+		parsed, err := dang.Parse(path.Join(dir, file.name), file.content, dang.WithVersion(version))
+		if err != nil {
+			return nil, err
+		}
+		block, ok := parsed.(*dang.FileBlock)
+		if !ok {
+			return nil, fmt.Errorf("parsed result for %s is not a FileBlock", file.name)
+		}
+		return block, nil
+	})
+}
+
+// declaredTypeNamesOf returns the names of the types declared by files, which
+// the module's source holds at version, parsing each with parse and
+// remembering the names when the files were all read (complete). A module's
+// prebuild (PrebuildRuntime) parses the same source while its dependencies
+// load; a load that needs the names before it is done waits for that parse
+// rather than parsing the source a second time.
+func declaredTypeNamesOf(
+	moduleName string,
+	version dang.Version,
+	files []dangSourceFile,
+	complete bool,
+	parse func(dangSourceFile) (*dang.FileBlock, error),
+) []string {
 	if !complete {
-		return parseDeclaredTypeNames(ctx, modSrcDir, moduleName, files)
+		return parseDeclaredTypeNames(moduleName, files, parse)
 	}
 	key := declaredTypeNamesKey(moduleName, version, files)
 	if names, ok := declaredTypeNames.Get(key); ok {
 		return names
 	}
-	// The module's prebuild (PrebuildRuntime) parses the same source while
-	// its dependencies load; a load that needs the names before it is done
-	// waits for that parse rather than parsing the source a second time. The
-	// parse reads the files from the first caller's modSrcDir, so that caller
-	// returns only once it is done, even when its context is canceled, and
-	// its directory stays in place until then.
 	names, _, _ := declaredTypeNamesParses.Do(key, func() (any, error) {
-		names := parseDeclaredTypeNames(ctx, modSrcDir, moduleName, files)
+		names := parseDeclaredTypeNames(moduleName, files, parse)
 		declaredTypeNames.Add(key, names)
 		return names, nil
 	})
@@ -607,7 +665,7 @@ func declaredTypeNamesKey(moduleName string, version dang.Version, files []dangS
 
 // parseDeclaredTypeNames parses the module's source files for its declared
 // type names.
-func parseDeclaredTypeNames(ctx context.Context, modSrcDir, moduleName string, files []dangSourceFile) []string {
+func parseDeclaredTypeNames(moduleName string, files []dangSourceFile, parse func(dangSourceFile) (*dang.FileBlock, error)) []string {
 	seen := map[string]struct{}{}
 	var names []string
 	add := func(name string) {
@@ -628,7 +686,7 @@ func parseDeclaredTypeNames(ctx context.Context, modSrcDir, moduleName string, f
 	add(strcase.ToCamel(moduleName))
 
 	for _, src := range files {
-		file, err := parseDangSource(ctx, filepath.Join(modSrcDir, src.name))
+		file, err := parse(src)
 		if err != nil {
 			slog.Debug("ensureModuleSelfTypes: parse module file", "file", src.name, "error", err)
 			continue

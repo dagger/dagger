@@ -7,7 +7,6 @@ import (
 	"io"
 	"io/fs"
 	"maps"
-	"os"
 	"path"
 	"regexp"
 	"slices"
@@ -300,14 +299,16 @@ func withDangScope(
 	}); err != nil {
 		return missing(err)
 	}
-	mounted := false
-	err = dir.Self().Mount(ctx, dir, func(mnt string) error {
-		mounted = true
+	// run scopes fn to the module's directory, as mnt has it: the directory
+	// itself, or, with atRoot, the root of the workspace.
+	run := func(mnt string, atRoot bool) error {
+		fsys := subdirFS{prefix: loc.dir, fsys: confinedFS{root: mnt}, stripPrefix: !atRoot}
+		moduleSchema := schema
 		if selfSource != nil {
-			schema = ensureModuleSelfTypes(ctx, schema, selfSource, mnt)
+			moduleSchema = ensureModuleSelfTypesFS(ctx, schema, selfSource, fsys, loc.dir)
 		}
 		sc := &dangScope{
-			fsys:   subdirFS{prefix: loc.dir, fsys: os.DirFS(mnt)},
+			fsys:   fsys,
 			dir:    loc.dir,
 			cwd:    cwd,
 			module: true,
@@ -315,7 +316,7 @@ func withDangScope(
 			pos:    pos,
 			label:  label,
 			sdk:    moduleSDK(loc.src.Self()),
-			schema: schema,
+			schema: moduleSchema,
 		}
 		if loc.file != "" {
 			if _, err := fs.Stat(sc.fsys, loc.file); err != nil {
@@ -326,9 +327,46 @@ func withDangScope(
 			return err
 		}
 		return fn(ctx, sc, rt)
+	}
+
+	// The directory is mounted alone: importing a host-backed workspace's
+	// whole root, which a mount of it does, costs time in proportion to what
+	// else the workspace holds. A link in a .dang file or dang.toml resolves
+	// within the workspace though, so a directory that has one is mounted
+	// again, from the workspace root.
+	mounted, linked := false, false
+	err = dir.Self().Mount(ctx, dir, func(mnt string) error {
+		mounted = true
+		if loc.dir != "." && dangEntriesLinked(mnt) {
+			linked = true
+			return nil
+		}
+		return run(mnt, false)
 	})
 	if err != nil && !mounted {
 		return missing(err)
+	}
+	if err != nil || !linked {
+		return err
+	}
+	var root dagql.ObjectResult[*core.Directory]
+	if err := env.Server.Select(ctx, ws, &root, dagql.Selector{
+		View:  env.Server.View,
+		Field: "directory",
+		Args:  []dagql.NamedInput{{Name: "path", Value: dagql.NewString(workspaceAPIPath("."))}},
+	}); err != nil {
+		return fmt.Errorf("at %q: the workspace root: %w", at, err)
+	}
+	mounted = false
+	err = root.Self().Mount(ctx, root, func(mnt string) error {
+		mounted = true
+		if _, err := resolveDirInRoot("stat", mnt, loc.dir); err != nil {
+			return missing(err)
+		}
+		return run(mnt, true)
+	})
+	if err != nil && !mounted {
+		return fmt.Errorf("at %q: the workspace root: %w", at, err)
 	}
 	return err
 }
@@ -590,31 +628,27 @@ func withInstalledModuleScope(
 		return err
 	}
 
-	// Only the module's source directory, not the whole repository it came
-	// from: its files are named by their path in that repository.
+	// The scope sees only the module's source directory, not the whole
+	// repository it came from: its files are named by their path in that
+	// repository, which is the root a link in it resolves in.
 	dirPath := cleanWorkspacePath(src.Self().SourceSubpath)
 	dir := src.Self().ContextDirectory
 	if dir.Self() == nil {
 		return &dangAtError{at: at, msg: fmt.Sprintf("module %s (%s) has no source to scope to", loc.installed, loc.source)}
 	}
-	if dirPath != "." {
-		if err := env.Server.Select(ctx, dir, &dir, dagql.Selector{
-			View:  env.Server.View,
-			Field: "directory",
-			Args:  []dagql.NamedInput{{Name: "path", Value: dagql.NewString(dirPath)}},
-		}); err != nil {
-			return fmt.Errorf("at %q: the source of %s: %w", at, label, err)
-		}
-	}
 	rt := dangRuntime{src: src, mod: mod, bound: scope.BoundMods}
 	return dir.Self().Mount(ctx, dir, func(mnt string) error {
+		if _, err := resolveDirInRoot("stat", mnt, dirPath); err != nil {
+			return fmt.Errorf("at %q: the source of %s: %w", at, label, err)
+		}
+		fsys := subdirFS{prefix: dirPath, fsys: confinedFS{root: mnt}}
 		sc := &dangScope{
-			fsys:   subdirFS{prefix: dirPath, fsys: os.DirFS(mnt)},
+			fsys:   fsys,
 			dir:    dirPath,
 			module: true,
 			label:  label,
 			sdk:    moduleSDK(src.Self()),
-			schema: ensureModuleSelfTypes(ctx, schema, selfSource, mnt),
+			schema: ensureModuleSelfTypesFS(ctx, schema, selfSource, fsys, dirPath),
 		}
 		if err := bindDangValues(env, scope, sc, moduleScopeNames(ctx, sc.fsys, sc.dir, source)); err != nil {
 			return err
@@ -910,10 +944,16 @@ func displayWorkspacePath(cwd, p string) string {
 // system, so files read from a mounted module directory are named by their
 // workspace path. Nothing above prefix exists, so neither does a dang.toml
 // above the module directory, which the engine never reads either (see
-// dangSourceDir).
+// ModuleSource.DangVersion).
+//
+// fsys is either the directory prefix itself (stripPrefix), or a directory that
+// holds it at prefix, such as the root of the workspace. A link in a module's
+// source resolves within fsys, so in the second case it can name any file of
+// that directory.
 type subdirFS struct {
-	prefix string
-	fsys   fs.FS
+	prefix      string
+	fsys        fs.FS
+	stripPrefix bool
 }
 
 var (
@@ -922,6 +962,7 @@ var (
 	_ fs.StatFS     = subdirFS{}
 )
 
+// rel is name as fsys has it.
 func (s subdirFS) rel(op, name string) (string, error) {
 	if !fs.ValidPath(name) {
 		return "", &fs.PathError{Op: op, Path: name, Err: fs.ErrInvalid}
@@ -930,11 +971,27 @@ func (s subdirFS) rel(op, name string) (string, error) {
 	case s.prefix == "." || s.prefix == "":
 		return name, nil
 	case name == s.prefix:
+		if !s.stripPrefix {
+			return name, nil
+		}
 		return ".", nil
 	case strings.HasPrefix(name, s.prefix+"/"):
+		if !s.stripPrefix {
+			return name, nil
+		}
 		return strings.TrimPrefix(name, s.prefix+"/"), nil
 	}
 	return "", &fs.PathError{Op: op, Path: name, Err: fs.ErrNotExist}
+}
+
+// named gives an error of fsys the name it was asked for, so that a file is
+// named by its workspace path whichever directory fsys is.
+func named(err error, name, rel string) error {
+	var pathErr *fs.PathError
+	if errors.As(err, &pathErr) && pathErr.Path == rel && rel != name {
+		return &fs.PathError{Op: pathErr.Op, Path: name, Err: pathErr.Err}
+	}
+	return err
 }
 
 func (s subdirFS) Open(name string) (fs.File, error) {
@@ -942,7 +999,8 @@ func (s subdirFS) Open(name string) (fs.File, error) {
 	if err != nil {
 		return nil, err
 	}
-	return s.fsys.Open(rel)
+	file, err := s.fsys.Open(rel)
+	return file, named(err, name, rel)
 }
 
 func (s subdirFS) ReadDir(name string) ([]fs.DirEntry, error) {
@@ -950,7 +1008,8 @@ func (s subdirFS) ReadDir(name string) ([]fs.DirEntry, error) {
 	if err != nil {
 		return nil, err
 	}
-	return fs.ReadDir(s.fsys, rel)
+	entries, err := fs.ReadDir(s.fsys, rel)
+	return entries, named(err, name, rel)
 }
 
 func (s subdirFS) ReadFile(name string) ([]byte, error) {
@@ -958,7 +1017,8 @@ func (s subdirFS) ReadFile(name string) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	return fs.ReadFile(s.fsys, rel)
+	content, err := fs.ReadFile(s.fsys, rel)
+	return content, named(err, name, rel)
 }
 
 func (s subdirFS) Stat(name string) (fs.FileInfo, error) {
@@ -966,5 +1026,6 @@ func (s subdirFS) Stat(name string) (fs.FileInfo, error) {
 	if err != nil {
 		return nil, err
 	}
-	return fs.Stat(s.fsys, rel)
+	info, err := fs.Stat(s.fsys, rel)
+	return info, named(err, name, rel)
 }
