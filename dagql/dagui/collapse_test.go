@@ -194,6 +194,22 @@ func TestCollapseShapeKeys(t *testing.T) {
 		callShape(nthNamed("T"), &callpbv1.Call{Field: "f"}))
 }
 
+func TestCollapseWaitsForExactCall(t *testing.T) {
+	ct := newCollapseTrace(t)
+	item := ct.item(1)
+	creator := ct.call(collapseCheckID, item, "value", strArg("x", "a"))
+	ct.snaps[creator].Output = "late"
+	idx := ct.span(collapseCheckID, "Artifact.value")
+	ct.snaps[idx].CallDigest = "late"
+	db := ct.importAll()
+	span := db.Spans.Map[ct.snaps[idx].ID]
+	require.Equal(t, ct.snaps[creator].CallDigest, span.Call().GetDigest())
+	_, ok := db.shapeOf(span)
+	require.False(t, ok, "a creator's arguments aren't necessarily the call's")
+	db.addCall("late", &callpbv1.Call{Digest: "late", ReceiverDigest: item, Field: "value", Args: []*callpbv1.Argument{strArg("x", "b")}})
+	require.NotEqual(t, mustShape(t, db, ct.snaps[creator].ID), mustShape(t, db, span.ID))
+}
+
 func TestCollapseThreshold(t *testing.T) {
 	for n := 1; n <= 4; n++ {
 		ct := newCollapseTrace(t)
@@ -333,6 +349,17 @@ func TestCollapseNotCandidates(t *testing.T) {
 	}
 }
 
+func TestCollapsePreservesProgressRollup(t *testing.T) {
+	ct := newCollapseTrace(t)
+	for i := range 3 {
+		idx := ct.call(collapseCheckID, ct.item(i+1), "value")
+		ct.span(idx, "transfer")
+	}
+	db := ct.importAll()
+	db.IngestProgress(ct.snaps[len(ct.snaps)-1].ID, "download", 42, 100, "B")
+	require.Len(t, db.RowsView(collapseOpts()).Body, 3)
+}
+
 func TestCollapseFailureSurfaces(t *testing.T) {
 	ct := newCollapseTrace(t)
 	var members []int
@@ -363,6 +390,14 @@ func TestCollapseFailureSurfaces(t *testing.T) {
 	require.True(t, rows.BySpan[group.Span.ID].Expanded)
 	require.NotNil(t, rows.BySpan[failedSpan.ID], "the failed member shows")
 	require.NotNil(t, view.HomeTree(originSpan), "its error origin has a home")
+
+	// While another effect is running, count the member once but keep
+	// showing the failure and its cause.
+	failedSpan.Activity.EarliestRunning = failedSpan.StartTime
+	group = db.RowsView(opts).Body[0]
+	require.Equal(t, GroupCounts{Running: 1, Succeeded: 3}, group.Group.Counts)
+	require.True(t, group.IsExpanded(opts))
+	require.True(t, group.Span.ErrorOrigins.Has(originSpan.ID))
 
 	// collapsed by hand, it still leads to the origin
 	opts.SpanExpanded = map[SpanID]bool{group.Span.ID: false}

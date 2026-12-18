@@ -127,13 +127,13 @@ func (counts *GroupCounts) add(status memberStatus) {
 // beneath them, progress rows, and calls a later call chains onto (which
 // would break its chain). The end of a chain can: Check.pass on the item's
 // Check, say, which then ends its own chain (see group). Spans with logs of
-// their own can too: the logs show once the group is expanded.
+// their own can too: open the group, then a member, to see its logs.
 func collapsible(tree *TraceTree) bool {
 	span := tree.Span
 	if span.CallDigest == "" || tree.revealedCopy || !tree.Final ||
 		tree.RevealedChildren || span.Reveal || span.Encapsulate ||
 		span.RollUpSpans || span.RollUpLogs || span.Message != "" ||
-		span.IsSurfacedKind() || span.HasProgress() {
+		span.IsSurfacedKind() || span.HasProgress() || span.ProgressSpans.Len() > 0 {
 		return false
 	}
 	return true
@@ -145,13 +145,15 @@ func collapsible(tree *TraceTree) bool {
 //
 // A receiver this client hasn't seen -- a trace loaded from Cloud holds the
 // calls with spans of their own, not the list elements they're called on --
-// is typed as the span's own row would type it (Span.Base, from the span's
-// Type.field name). That shape is memoized until the receiver arrives.
+// is typed from the span's Type.field name. That shape is memoized until
+// the exact receiver payload arrives.
 func (db *DB) shapeOf(span *Span) (uint64, bool) {
 	if shape, ok := db.shapes[span.CallDigest]; ok {
 		return shape, shape != 0
 	}
-	call := span.Call()
+	// A creator can stand in for a missing payload in Span.Call, but
+	// its field and arguments needn't match the call that will arrive.
+	call := db.Calls[span.CallDigest]
 	if call == nil {
 		return 0, false
 	}
@@ -161,12 +163,12 @@ func (db *DB) shapeOf(span *Span) (uint64, bool) {
 		db.memoShape(span.CallDigest, 0)
 		return 0, false
 	}
-	if recv := db.Call(call.ReceiverDigest); recv != nil {
+	if recv := db.Calls[call.ReceiverDigest]; recv != nil {
 		shape := callShape(recv.GetType(), call)
 		db.memoShape(span.CallDigest, shape)
 		return shape, true
 	}
-	base := span.Base()
+	base := span.baseFromName(call)
 	if base == nil || base.GetType().GetNamedType() == "" {
 		return 0, false
 	}
@@ -461,10 +463,10 @@ func (sc *collapseScratch) slot(shape uint64) int32 {
 
 // fillGroupSpan builds a group's synthetic span: named for its first member,
 // lasting from the first member's start to the last one's end, running while
-// any member is, and failing with any member that fails (as GroupCounts
-// counts them), whose error origins it carries (a failed member without any
-// is an origin itself). It's cached, canceled or pending only when every
-// member is.
+// any member is, and failing with any member that fails, even one whose
+// other effects are still running. It carries the failed members' origins
+// (a failed member without any is an origin itself). It's cached, canceled
+// or pending only when every member is.
 //
 // It holds no call and no DB: what renders a group reads its SpanGroup.
 // intervals is room for its activity's one interval.
@@ -489,7 +491,7 @@ func fillGroupSpan(span *Span, id SpanID, parent *Span, group *SpanGroup, interv
 	for _, member := range group.Members {
 		status := statusOf(member)
 		group.Counts.add(status)
-		if status == memberFailed {
+		if member.IsFailedOrCausedFailure() {
 			failed = append(failed, member)
 		}
 		if start.IsZero() || member.StartTime.Before(start) {
@@ -518,7 +520,8 @@ func fillGroupSpan(span *Span, id SpanID, parent *Span, group *SpanGroup, interv
 		span.EndTime = time.Time{}
 		span.Activity.EarliestRunning = start
 	} else {
-		span.Activity.CompletedIntervals = append(intervals, Interval{Start: start, End: span.EndTime})
+		intervals = append(intervals, Interval{Start: start, End: span.EndTime})
+		span.Activity.CompletedIntervals = intervals
 	}
 	if len(failed) > 0 {
 		span.FailedLinks = NewSpanSet(failed...)

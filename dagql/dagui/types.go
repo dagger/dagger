@@ -337,7 +337,7 @@ func (row *TraceTree) IsExpanded(opts FrontendOpts) bool {
 		// A group stays collapsed, even where everything else expands --
 		// that's what it's for -- unless a member failed: failures always
 		// show.
-		return row.Group.Counts.Failed > 0
+		return row.Span.IsFailedOrCausedFailure()
 	}
 
 	verbosity := opts.Verbosity
