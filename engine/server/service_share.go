@@ -137,14 +137,17 @@ func (srv *Server) serveServiceShare(w http.ResponseWriter, r *http.Request, cli
 		names = append(names, ep.Name)
 		tunnel = tunnel || ep.Endpoint.EffectiveTCPPort() != nil
 	}
-	if err := json.NewEncoder(w).Encode(engine.ServiceShare{Owner: owner.verifiedIdentity, Endpoints: names, Tunnel: tunnel}); err != nil {
-		return nil
-	}
-	if err := http.NewResponseController(w).Flush(); err != nil {
+	if !sendShareResponse(w, engine.ServiceShare{Owner: owner.verifiedIdentity, Endpoints: names, Tunnel: tunnel}) {
 		return nil
 	}
 	_ = running.Wait(ctx)
 	return nil
+}
+
+// After the response starts, a failed write ends the watch. Returning an
+// error to the HTTP handler would append a second response to this stream.
+func sendShareResponse(w http.ResponseWriter, value any) bool {
+	return json.NewEncoder(w).Encode(value) == nil && http.NewResponseController(w).Flush() == nil
 }
 
 func sharedEndpoints(eps []core.NamedEndpoint, names []string) ([]core.NamedEndpoint, error) {
@@ -204,10 +207,7 @@ func (srv *Server) serveServiceImport(w http.ResponseWriter, r *http.Request, cl
 	if err != nil {
 		return err
 	}
-	if err := json.NewEncoder(w).Encode(imported); err != nil {
-		return nil
-	}
-	if err := http.NewResponseController(w).Flush(); err != nil {
+	if !sendShareResponse(w, imported) {
 		return nil
 	}
 	// The stream only watches this grant. The recipient can close it
