@@ -421,37 +421,50 @@ func (s *session) renew(req *dagql.RenewalRequest) {
 	if err == nil {
 		err = env.Decode(&renewed)
 	}
+	// The reply closes req.Done, which the decision to log reads, so the
+	// decision comes before it. The line comes after it: the engine's log
+	// waits for a warning to be written, and the read is waiting for the reply.
+	var failed error
 	if err != nil {
-		s.logRenewFailure(req, err)
+		failed = s.renewFailureToLog(req, err)
 	} else if !renewed.Unavailable {
 		reply.Unavailable = false
 		reply.Addresses = renewed.Addresses
 	}
 	s.adapter.ReplyRenewal(reply)
+	if failed != nil {
+		s.cfg.Logger.Warn("remote cache: renew failed",
+			"renewal_key", req.RenewalKey,
+			"needed_blob", req.NeededBlob,
+			"error", failed)
+	}
 }
 
-// logRenewFailure tells the engine's log that a renewal request failed. The
-// read that asked sees only that no address is available, the same as when
-// the service answers that it has none, so the log is where the two differ.
-// It names the renewal key and the blob the read needed, and no address: an
-// address is a presigned URL. A session that has ended, and a read that gave
-// up or was answered before its deadline, are not the service failing. Done
-// also closes at the deadline, and then the request is logged.
-func (s *session) logRenewFailure(req *dagql.RenewalRequest, err error) {
+// renewFailureToLog is the error that the engine's log tells of a failed
+// renewal request, or nil when the service did not fail it. The read that
+// asked sees only that no address is available, the same as when the service
+// answers that it has none, so the log is where the two differ. The log names
+// the renewal key and the blob the read needed, and no address: an address is
+// a presigned URL. A session that has ended, and a read that gave up or was
+// answered before its deadline, are not the service failing. Done also closes
+// at the deadline, and then the request is logged as the deadline passing: the
+// read's timer can close Done before the request's own context times out, and
+// the request then ends as canceled.
+func (s *session) renewFailureToLog(req *dagql.RenewalRequest, err error) error {
 	if s.ctx.Err() != nil {
-		return
+		return nil
 	}
 	select {
 	case <-req.Done:
 		if time.Now().Before(req.Deadline) {
-			return
+			return nil
+		}
+		if errors.Is(err, context.Canceled) {
+			return context.DeadlineExceeded
 		}
 	default:
 	}
-	s.cfg.Logger.Warn("remote cache: renew failed",
-		"renewal_key", req.RenewalKey,
-		"needed_blob", req.NeededBlob,
-		"error", err)
+	return err
 }
 
 func (s *session) handleExport(env protocol.Envelope) {

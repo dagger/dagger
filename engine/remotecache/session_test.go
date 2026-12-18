@@ -126,6 +126,10 @@ type fakeAdapter struct {
 	offer    func(context.Context, protocol.Offer) (protocol.Offered, error)
 	renewals chan *dagql.RenewalRequest
 	replies  chan dagql.RenewalReply
+	// dones are the Done channels of the renewal requests it made, by ID, so
+	// that a reply closes its request's Done as the bridge's does.
+	dones  sync.Map
+	doneMu sync.Mutex
 	// known is the known set the last export was given, and mergeKnown the
 	// one the last merge was.
 	known      atomic.Pointer[dagql.KnownRows]
@@ -349,8 +353,24 @@ func (a *fakeAdapter) TakeRenewalRequest(ctx context.Context) (*dagql.RenewalReq
 }
 
 func (a *fakeAdapter) ReplyRenewal(reply dagql.RenewalReply) dagql.RenewalReplyDisposition {
+	a.closeDone(reply.ID)
 	a.replies <- reply
 	return dagql.RenewalReplyAccepted
+}
+
+// closeDone closes the Done of the request with id once, as the bridge does
+// when it ends a request.
+func (a *fakeAdapter) closeDone(id dagql.RenewalRequestID) {
+	a.doneMu.Lock()
+	defer a.doneMu.Unlock()
+	if v, ok := a.dones.Load(id); ok {
+		done := v.(chan struct{})
+		select {
+		case <-done:
+		default:
+			close(done)
+		}
+	}
 }
 
 func (a *fakeAdapter) StartLookups() { a.lookups <- true }
@@ -425,7 +445,7 @@ func TestBackoff(t *testing.T) {
 func TestHello(t *testing.T) {
 	adapter := newFakeAdapter()
 	adapter.image = []uint64{1, 2, 3, 7}
-	adapter.renewals <- renewalRequest(time.Minute)
+	adapter.renewals <- adapter.renewalRequest(time.Minute)
 	s, conn := testSession(t, adapter)
 	served := make(chan bool, 1)
 	go func() {
@@ -1530,7 +1550,9 @@ func TestUnexpectedRequest(t *testing.T) {
 	require.Equal(t, uint64(7), reply.Re)
 }
 
-func renewalRequest(deadline time.Duration) *dagql.RenewalRequest {
+func (a *fakeAdapter) renewalRequest(deadline time.Duration) *dagql.RenewalRequest {
+	done := make(chan struct{})
+	a.dones.Store(dagql.RenewalRequestID{Sequence: 1}, done)
 	return &dagql.RenewalRequest{
 		ID:         dagql.RenewalRequestID{Sequence: 1},
 		Chain:      digest.FromString("chain"),
@@ -1538,7 +1560,7 @@ func renewalRequest(deadline time.Duration) *dagql.RenewalRequest {
 		NeededBlob: digest.FromString("blob"),
 		Packs:      map[digest.Digest]digest.Digest{digest.FromString("blob"): digest.FromString("pack")},
 		Deadline:   time.Now().Add(deadline),
-		Done:       make(chan struct{}),
+		Done:       done,
 	}
 }
 
@@ -1609,7 +1631,7 @@ func TestRenewal(t *testing.T) {
 			adapter := newFakeAdapter()
 			s, conn, logs := loggedSession(t, adapter)
 			s.go_(s.renewals)
-			req := renewalRequest(tc.deadline)
+			req := adapter.renewalRequest(tc.deadline)
 			adapter.renewals <- req
 			renew := conn.next(t)
 			require.Equal(t, protocol.TypeRenew, renew.Type)
@@ -1621,7 +1643,8 @@ func TestRenewal(t *testing.T) {
 			tc.want.ID, tc.want.Chain = req.ID, req.Chain
 			require.Equal(t, tc.want, reply)
 
-			// The log line is written before the read is answered.
+			// The line follows the reply: closing the session waits for it.
+			s.close()
 			failed := logs.lines(t, "remote cache: renew failed")
 			if tc.failedAs == "" {
 				require.Empty(t, failed)
@@ -1674,7 +1697,7 @@ func TestRenewalTimingOutBehindTheWriterKeepsTheSession(t *testing.T) {
 	// A large reply has the connection's writer.
 	conn.writeSlot <- struct{}{}
 	s.go_(s.renewals)
-	adapter.renewals <- renewalRequest(20 * time.Millisecond)
+	adapter.renewals <- adapter.renewalRequest(20 * time.Millisecond)
 	select {
 	case reply := <-adapter.replies:
 		require.True(t, reply.Unavailable)
@@ -1693,7 +1716,7 @@ func TestRequestsFailWhenTheConnectionDrops(t *testing.T) {
 	adapter := newFakeAdapter()
 	s, conn, logs := loggedSession(t, adapter)
 	s.go_(s.renewals)
-	adapter.renewals <- renewalRequest(time.Minute)
+	adapter.renewals <- adapter.renewalRequest(time.Minute)
 	conn.next(t)
 	s.cancel(errors.New("connection dropped"))
 	select {
@@ -1702,6 +1725,7 @@ func TestRequestsFailWhenTheConnectionDrops(t *testing.T) {
 	case <-time.After(10 * time.Second):
 		t.Fatal("the renewal did not fail")
 	}
+	s.close()
 	require.Empty(t, logs.lines(t, "remote cache: renew failed"), "a session that ended is not logged as the service failing")
 }
 
@@ -1711,19 +1735,117 @@ func TestRenewalGivenUpByTheReadIsNotLogged(t *testing.T) {
 	adapter := newFakeAdapter()
 	s, conn, logs := loggedSession(t, adapter)
 	s.go_(s.renewals)
-	done := make(chan struct{})
-	req := renewalRequest(time.Minute)
-	req.Done = done
+	req := adapter.renewalRequest(time.Minute)
 	adapter.renewals <- req
 	conn.next(t)
-	close(done)
+	adapter.closeDone(req.ID)
 	select {
 	case reply := <-adapter.replies:
 		require.True(t, reply.Unavailable)
 	case <-time.After(10 * time.Second):
 		t.Fatal("the renewal did not give up")
 	}
+	s.close()
 	require.Empty(t, logs.lines(t, "remote cache: renew failed"))
+}
+
+// A read whose timer ends it at its deadline, which can be before the
+// request's own context times out, is a deadline that passed: the line is
+// logged, as a timeout and not as a cancellation.
+func TestRenewalEndedByTheReadAtItsDeadlineIsLogged(t *testing.T) {
+	adapter := newFakeAdapter()
+	s, conn, logs := loggedSession(t, adapter)
+	s.go_(s.renewals)
+	req := adapter.renewalRequest(100 * time.Millisecond)
+	time.AfterFunc(time.Until(req.Deadline), func() { adapter.closeDone(req.ID) })
+	adapter.renewals <- req
+	conn.next(t)
+	select {
+	case reply := <-adapter.replies:
+		require.True(t, reply.Unavailable)
+	case <-time.After(10 * time.Second):
+		t.Fatal("the renewal did not end")
+	}
+	s.close()
+	lines := logs.lines(t, "remote cache: renew failed")
+	require.Len(t, lines, 1)
+	require.Contains(t, lines[0]["error"], "deadline exceeded")
+}
+
+// What a failed renewal logs is the service's failure: not a session that
+// ended, and not a read that left before its deadline.
+func TestRenewFailureToLog(t *testing.T) {
+	failure := errors.New("renew: no")
+	for _, tc := range []struct {
+		name         string
+		deadline     time.Duration // from now, negative once it has passed
+		doneClosed   bool
+		sessionEnded bool
+		err          error
+		want         error // nil when nothing is logged
+	}{
+		{name: "the service failed", deadline: time.Minute, err: failure, want: failure},
+		{name: "the request timed out", deadline: -time.Millisecond, err: context.DeadlineExceeded, want: context.DeadlineExceeded},
+		{name: "the read left before its deadline", deadline: time.Minute, doneClosed: true, err: context.Canceled},
+		{name: "the read's timer ended the request at its deadline", deadline: -time.Millisecond, doneClosed: true, err: context.Canceled, want: context.DeadlineExceeded},
+		{name: "the service failed as the deadline passed", deadline: -time.Millisecond, doneClosed: true, err: failure, want: failure},
+		{name: "the session ended", deadline: time.Minute, sessionEnded: true, err: failure},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			adapter := newFakeAdapter()
+			s, _ := testSession(t, adapter)
+			req := adapter.renewalRequest(tc.deadline)
+			if tc.doneClosed {
+				adapter.closeDone(req.ID)
+			}
+			if tc.sessionEnded {
+				s.cancel(errConnectionClosed)
+			}
+			require.Equal(t, tc.want, s.renewFailureToLog(req, tc.err))
+		})
+	}
+}
+
+// blockingHandler holds every record in Handle until release closes, as the
+// engine's log holds a warning until it is written.
+type blockingHandler struct {
+	slog.Handler
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (h *blockingHandler) Handle(ctx context.Context, r slog.Record) error {
+	h.entered <- struct{}{}
+	<-h.release
+	return h.Handler.Handle(ctx, r)
+}
+
+// The line for a failed renewal is logged after the read has its reply: the
+// engine's log waits for a warning to be written, and the read waits for the
+// reply, which a log that is slow to write must not hold up.
+func TestRenewalReplyDoesNotWaitForItsLogLine(t *testing.T) {
+	adapter := newFakeAdapter()
+	s, conn := testSession(t, adapter)
+	logs := &uploadLogs{}
+	handler := &blockingHandler{Handler: slog.NewJSONHandler(logs, nil), entered: make(chan struct{}, 1), release: make(chan struct{})}
+	release := sync.OnceFunc(func() { close(handler.release) })
+	t.Cleanup(release)
+	s.cfg.Logger = slog.New(handler)
+	s.go_(s.renewals)
+	adapter.renewals <- adapter.renewalRequest(time.Minute)
+	renew := conn.next(t)
+	env, err := protocol.NewEnvelope(1, renew.ID, protocol.TypeError, protocol.Error{Message: "no"})
+	require.NoError(t, err)
+	s.dispatch(env)
+	select {
+	case reply := <-adapter.replies:
+		require.True(t, reply.Unavailable)
+	case <-time.After(10 * time.Second):
+		t.Fatal("the reply waited for the log line")
+	}
+	<-handler.entered
+	release()
+	logs.waitLines(t, "remote cache: renew failed", 1)
 }
 
 // Run returns promptly when cancelled, while it waits to reconnect and while
