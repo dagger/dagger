@@ -1691,6 +1691,14 @@ func (GeneratorsSuite) TestWorkspaceCallNarrowsByCliNameAndMain(ctx context.Cont
 		require.NotContains(t, out, "intentionally invalid")
 	})
 
+	t.Run("main constructor flag skips the broken module", func(ctx context.Context, t *testctx.T) {
+		out, err := base.
+			With(daggerExec("api", "call", "--greeting=hi", "greet")).
+			Stdout(ctx)
+		require.NoError(t, err)
+		require.Equal(t, "hi from workspace main", out)
+	})
+
 	t.Run("kebab-case functions listing skips the broken module", func(ctx context.Context, t *testctx.T) {
 		out, err := base.
 			With(daggerExec("api", "functions", "good-mod")).

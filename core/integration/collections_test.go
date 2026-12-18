@@ -389,6 +389,26 @@ func selectorsWorkspace(t testing.TB, c *dagger.Client, source string) *core.Con
 		WithNewFile("selectors/main.dang", source)
 }
 
+func (CollectionsSuite) TestCallSelectorWithMatchingModuleName(ctx context.Context, t *testctx.T) {
+	c := connect(ctx, t)
+	// The first function, suites, is a method on the selected project.
+	// A workspace module with the same name must not hide the project's type.
+	base := selectorsWorkspace(t, c, matrixLinksModule).
+		WithNewFile("dagger.toml", `[modules.selectors]
+source = "./selectors"
+[modules.suites]
+source = "./selectors"
+`)
+	for _, args := range [][]string{
+		{"api", "call", "--selectors-project", "./api", "suites", "keys"},
+		{"api", "call", "--selectors-project=./api", "suites", "keys"},
+	} {
+		out, err := base.With(daggerExec(args...)).Stdout(ctx)
+		require.NoError(t, err, args)
+		require.Equal(t, "e2e.test.ts\nunit.test.ts\napi.test.ts\n", out)
+	}
+}
+
 func (CollectionsSuite) TestMatrixRowLinks(ctx context.Context, t *testctx.T) {
 	c := connect(ctx, t)
 	base := selectorsWorkspace(t, c, matrixLinksModule)
