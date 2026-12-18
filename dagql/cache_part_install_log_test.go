@@ -79,10 +79,10 @@ func (l offerLine) duration(t *testing.T, key string) time.Duration {
 
 // offerTimingFields are the timing fields of both install lines, in order,
 // after duration; commit follows them.
-var offerTimingFields = []string{"layers", "requests", "resumes", "ttfb", "conns_new", "renew", "read_wait", "idle_max", "layer_wait", "fetch", "apply", "import"}
+var offerTimingFields = []string{"layers", "requests", "resumes", "ttfb", "conns_new", "renew", "read_wait", "idle_max", "layer_wait", "slot_wait", "fetch", "apply", "import"}
 
 // requireOfferTiming checks the identities every install line's timing
-// holds: the request wait is part of the read wait, the import's three sums
+// holds: the request wait is part of the read wait, the import's four sums
 // of the import, and the import and commit of the whole install. The read
 // wait sums the layers' reads, which run at once, so it can exceed the
 // import.
@@ -92,7 +92,7 @@ func requireOfferTiming(t *testing.T, line offerLine) {
 		require.GreaterOrEqual(t, line.int(t, key), int64(0), key)
 	}
 	require.LessOrEqual(t, line.duration(t, "ttfb"), line.duration(t, "read_wait"))
-	require.LessOrEqual(t, line.duration(t, "layer_wait")+line.duration(t, "fetch")+line.duration(t, "apply"), line.duration(t, "import"))
+	require.LessOrEqual(t, line.duration(t, "layer_wait")+line.duration(t, "slot_wait")+line.duration(t, "fetch")+line.duration(t, "apply"), line.duration(t, "import"))
 	require.LessOrEqual(t, line.duration(t, "import")+line.duration(t, "commit"), line.duration(t, "duration"))
 }
 
@@ -366,6 +366,7 @@ func TestOfferInstallOnItsSpan(t *testing.T) {
 				telemetryattrs.CacheOfferRenewAttr:     "renew",
 				telemetryattrs.CacheOfferReadWaitAttr:  "read_wait",
 				telemetryattrs.CacheOfferLayerWaitAttr: "layer_wait",
+				telemetryattrs.CacheOfferSlotWaitAttr:  "slot_wait",
 				telemetryattrs.CacheOfferFetchAttr:     "fetch",
 				telemetryattrs.CacheOfferApplyAttr:     "apply",
 				telemetryattrs.CacheOfferImportAttr:    "import",

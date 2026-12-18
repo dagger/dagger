@@ -20,6 +20,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"unsafe"
 
 	"github.com/opencontainers/go-digest"
 	"github.com/stretchr/testify/require"
@@ -1068,6 +1069,41 @@ func TestSaveIsTheSameWhateverItsReadsAndBuffers(t *testing.T) {
 		})
 		require.Equal(t, want.State.ManifestDigest, got.State.ManifestDigest, "workers %d, reads %d, buffers %d", c.workers, c.reads, c.window)
 		require.Equal(t, want.Objects, got.Objects, "workers %d, reads %d, buffers %d", c.workers, c.reads, c.window)
+	}
+}
+
+// A save compresses its packs into buffers it keeps for the next pack: the
+// workers and the packs waiting to be written hold two for each worker at
+// most, whatever the number of packs. A save of 12 packs that made a buffer
+// for each, as it did before, compressed into 12. The copy is the same as one
+// compressed by a single worker, which a buffer given back to be compressed
+// into before its pack was written would change.
+func TestSaveCompressesIntoBuffersItKeeps(t *testing.T) {
+	t.Parallel()
+	fx := newFixture(t)
+	for i := range 12 {
+		fx.write(fmt.Sprintf("file%02d", i), fx.random(3<<20), 0o644, i)
+	}
+	pass()
+	var want *Saved
+	for _, workers := range []int{1, 3} {
+		buffers, written := map[*byte]bool{}, 0
+		got, _ := saveTree(t, fx.root, nil, func(o *SaveOptions) {
+			o.Workers = workers
+			o.outHook = func(comp []byte) {
+				buffers[unsafe.SliceData(comp)] = true
+				written++
+			}
+		})
+		require.Equal(t, 12, got.Stats.NewPacks, "a pack for each file, as 3 MiB files don't share one")
+		require.Equal(t, got.Stats.NewPacks, written, "the hook is told of each pack the writer writes")
+		require.LessOrEqual(t, len(buffers), 2*workers, "buffers that %d workers compressed 12 packs into", workers)
+		if want == nil {
+			want = got
+			continue
+		}
+		require.Equal(t, want.State.ManifestDigest, got.State.ManifestDigest, "workers %d", workers)
+		require.Equal(t, want.Objects, got.Objects, "workers %d", workers)
 	}
 }
 

@@ -59,6 +59,10 @@ type SaveOptions struct {
 	// stop a save, or change a file, while it reads.
 	readHook func(path string)
 	hashHook func(ctx context.Context, path string)
+	// outHook is called by the writer with each pack's compressed bytes, before
+	// their buffer goes back to be compressed into again; a test counts the
+	// buffers.
+	outHook func(comp []byte)
 }
 
 // DefaultReads is how many files a save reads at once when SaveOptions.Reads is
@@ -801,11 +805,8 @@ func (sv *saver) pack(ctx context.Context, segs []seg, plans []packPlan, packBas
 		results: make([]chan packed, len(plans)),
 		reads:   make([]packReads, len(plans)),
 		bufs:    make([][]byte, len(plans)),
-		// A worker takes a slot before it takes a plan, and the writer gives the
-		// slot back once it has written the pack, so no more than 2*workers packs
-		// wait to be written.
-		slots: make(chan struct{}, 2*workers),
-		tasks: make(chan readTask, 4*sv.opts.Reads),
+		tasks:   make(chan readTask, 4*sv.opts.Reads),
+		outs:    make(chan []byte, 2*workers),
 	}
 	for i, p := range plans {
 		pk.results[i] = make(chan packed, 1)
@@ -821,6 +822,9 @@ func (sv *saver) pack(ctx context.Context, segs []seg, plans []packPlan, packBas
 	pk.free = make(chan []byte, min(window, len(plans)))
 	for range cap(pk.free) {
 		pk.free <- nil
+	}
+	for range cap(pk.outs) {
+		pk.outs <- nil
 	}
 
 	eg.Go(pk.dispatch)
@@ -845,7 +849,11 @@ func (sv *saver) pack(ctx context.Context, segs []seg, plans []packPlan, packBas
 				return err
 			}
 			packs = append(packs, Pack{Object: uint32(objBase + obj), Off: off, Size: int64(len(r.comp)), Raw: int64(r.raw), Sum: r.sum})
-			<-pk.slots
+			if sv.opts.outHook != nil {
+				sv.opts.outHook(r.comp)
+			}
+			// It never waits: no more buffers are made than there is room for.
+			pk.outs <- r.comp[:0]
 		}
 		return w.finish()
 	})
@@ -875,10 +883,13 @@ type packer struct {
 	// use, and the ones not yet allocated as nil.
 	bufs [][]byte
 	free chan []byte
-	// tasks are the reads queued for the readers, and slots bound the packs
-	// that wait to be written.
+	// tasks are the reads queued for the readers. outs holds the buffers that
+	// the workers compress packs into and that are not in use, and the ones not
+	// yet made as nil. A worker takes one before it takes a plan, and the writer
+	// gives it back once it has written the pack, so no more than 2*workers
+	// packs wait to be written, and the save makes no more buffers than that.
 	tasks chan readTask
-	slots chan struct{}
+	outs  chan []byte
 	next  atomic.Int64
 }
 
@@ -942,14 +953,15 @@ func (pk *packer) compress() error {
 	}
 	defer enc.Close()
 	for {
+		var out []byte
 		select {
-		case pk.slots <- struct{}{}:
+		case out = <-pk.outs:
 		case <-pk.ctx.Done():
 			return context.Cause(pk.ctx)
 		}
 		i := int(pk.next.Add(1) - 1)
 		if i >= len(pk.plans) {
-			<-pk.slots
+			pk.outs <- out
 			return nil
 		}
 		select {
@@ -966,7 +978,10 @@ func (pk *packer) compress() error {
 				pk.sv.entries[s.entry].Hash = xxh3.Hash128(raw[s.ext.Off : s.ext.Off+s.ext.Len]).Bytes()
 			}
 		}
-		comp := enc.EncodeAll(raw, nil)
+		// EncodeAll appends to the buffer, which grows when this pack
+		// compresses to more than the ones before it, and the writer keeps it
+		// at that size.
+		comp := enc.EncodeAll(raw, out)
 		if pg := pk.sv.opts.Progress; pg != nil {
 			pg.PackedRawBytes.Add(int64(len(raw)))
 			pg.PackedBytes.Add(int64(len(comp)))
