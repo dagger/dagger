@@ -1,93 +1,99 @@
 ---
 title: "Dang SDK"
 slug: /reference/sdks/dang
-description: "Develop Dagger modules with Dang, Dagger's native DSL. No codegen, no build step, no generated client files."
+description: "Write Dagger modules in Dang, call dependencies directly, and run checks, generators and services with the built-in runtime."
 ---
-
-import { daggerVersion } from '../../partials/version.js';
 
 # Dang SDK
 
-Dang is Dagger's native DSL. It maps directly to the Dagger API, so what you write is what runs. There is no codegen, no generated client files to commit, no build step, and no language runtime to carry around. In the common case a Dang module is one `main.dang` file plus a `dagger-module.toml`.
+Dang is Dagger's native language. The engine runs `.dang` files directly. A module can call the [Dagger API](../api/index.mdx) and other modules without a build step or generated client files.
 
-Use Dang when your module mostly orchestrates the Dagger API: containers, files, directories, services, secrets, and other modules. If you need external libraries (a Go parser, a Python ML library, a Node.js bundler API), use the [Go](./go.mdx), [Python](./python.mdx), or [TypeScript](./typescript.mdx) SDK instead. Those give you a full host language alongside the Dagger client.
-
-Every SDK shares a few platform concepts. Read these first if they are new to you:
-
-- [SDKs overview](./index.mdx) explains what a module is and how it fits into a workspace.
-- [Types](../api/index.mdx) covers the types your functions accept and return.
-- [Generating code](../../using/generating.mdx) shows how Dagger represents file diffs. `init` and generators both use them.
-
-## A note on tooling: Dang is delivered as a Dagger module
-
-The Dang SDK is a Dagger module, `dagger.io/sdk/dang`. Install it once, then create and maintain modules with the CLI module commands:
-
-```shell
-# Install the Dang SDK into your workspace (once)
-dagger module install dagger.io/sdk/dang
-
-# Create a module
-dagger module init dang --name my-ci
-```
-
-The commands you will use most often:
-
-| Command | Purpose |
-|---|---|
-| `dagger module init dang` | Create a module and generate its configuration. |
-| `dagger module client add`, `rm`, `update`, `list` | Manage module clients from the module directory. |
-| `dagger generate` | Regenerate configuration for registered modules. |
-| `dagger sdk scope list --sdk=dang --is-module` | List Dang modules. |
+Use Dang to orchestrate containers and services or work with workspace files. For access to external libraries, see the [Go](./go.mdx), [Python](./python.mdx) or [TypeScript](./typescript.mdx) SDKs. The [SDKs overview](./index.mdx) explains how modules fit into a workspace.
 
 ## Create a module
 
-:::note
-Run these commands from inside a Git repository. That is where Dagger creates the new module.
-:::
+Use the Dagger CLI and engine v1.0.0-beta.33 or later for the [native manifest](#native-manifest). Dang needs no separate toolchain.
 
-Install the Dang SDK into your workspace, then create a new module with `dagger module init`. By default it creates the module beside the active `dagger.toml`:
-
-```
-<dagger.toml directory>/.dagger/modules/<name>
-```
+Run the commands from the root of a Git repository. In an existing workspace, start beside the active `dagger.toml`. The first install creates this file if it's missing.
 
 ```shell
 dagger module install dagger.io/sdk/dang
-dagger module init dang --name my-ci
+dagger module init dang --name my-ci -y
 ```
 
-`dagger module init` returns a [changeset](../../using/generating.mdx). Dagger shows it to you for review before writing any files into your workspace. Pass `-y` to apply it without the prompt. A headless run, such as CI or a coding agent, has no prompt and fails without `-y`.
+The install registers `dang-sdk` as the provider for `dang`. This guide describes Dang SDK v1.1.0. A later unversioned install can select a newer release. To request this exact [SDK release](#engine-version), use `dagger module install dagger.io/sdk/dang@v1.1.0` on first install.
 
-`init` takes these arguments:
+`dagger module init` returns a [changeset](../../using/generating.mdx). Omit `-y` to review the diff and confirm interactively. Headless runs require `-y` to apply changes without prompting. Use `--no-apply` to preview only.
 
-- `--name` is optional. Without `--name` or `--path`, Dagger infers `<project>-dev` and installs the module as the workspace main.
-- `--path` selects a directory relative to the current directory. A custom path is registered for generation but is not installed; use `dagger module install <path>` to install it.
-- `--template` selects the starter template. `minimal` is the only template and the default. Despite the name, it is a small working module with a Check, a test environment, a service, and a generator, shown below.
-- `--fat` also generates a `dagger.json` file for older engines. It is disabled by default.
+With `--name my-ci`, Dagger installs `my-ci` and registers its directory as a Dang generation scope. It leaves the workspace's main module selection unchanged. In a new workspace, `dagger.toml` contains the following entries.
+
+```toml title="dagger.toml"
+[modules]
+
+[modules.dang-sdk]
+source = "dagger.io/sdk/dang"
+
+[sdks.dang]
+module = "dang-sdk"
+
+[modules.my-ci]
+source = ".dagger/modules/my-ci"
+
+[sdks.dang.scopes.".dagger/modules/my-ci"]
+is-module = true
+name = "my-ci"
+```
+
+### Initialization options
+
+By default, the module directory is `.dagger/modules/<name>` beside the active `dagger.toml`.
+
+| Option | Effect |
+| --- | --- |
+| Omit both `--name` and `--path` | Infer `<project>-dev` from the config directory or workspace root, install the module and select it as main. |
+| `--path tools/lint` | Create a scope relative to the current directory. The directory name supplies the module name unless `--name` is given. A custom path skips automatic installation. |
+| `--install` | Install even with `--path`. Use `--install=false` to skip installation at the default path. |
+| `--main` | Install and select the module as main. Use `--main=false` to skip main selection. `--main` conflicts with `--install=false`. |
+| `--template minimal` | Select the default and only template in Dang SDK v1.1.0. |
+| `--fat` | Generate `dagger.json` for a legacy `[runtime]` module. Native modules omit it even with this flag. Off by default. |
+| `--lock` | Write Git commit pins in `dang.toml` for native modules or `dagger-module.toml` for legacy modules. Off by default. The workspace still has a `dagger.lock`. |
 
 ### Generated layout
 
-```
-.dagger/
-  modules/
-    my-ci/
-      dagger-module.toml
-      main.dang
+```text
+dagger.toml                       # workspace configuration
+dagger.lock                       # generated workspace lockfile
+.dagger/modules/my-ci/
+├── dagger-module.toml            # generated module manifest
+├── dang.toml                     # SDK-managed language version and Dagger imports
+└── main.dang                     # starter source to edit
 ```
 
-The generated `dagger-module.toml`:
+Commit all five files. There are no downloaded language packages or build artifacts to ignore. Dagger records resolved Git references and image pins in `dagger.lock`. Commit updates to it alongside the changes that use them.
 
-```toml title=".dagger/modules/my-ci/dagger-module.toml" template
+The native entrypoint tells the engine to run the module's Dang source with its built-in interpreter. These files show the result of initialization on Dagger v1.0.0-beta.34.
+
+```toml title=".dagger/modules/my-ci/dagger-module.toml"
 name = "my-ci"
-engineVersion = "v{{ version }}"
 
-[runtime]
-  source = "dang"
+[entrypoint]
+kind = "native"
 ```
 
-Setting `runtime.source` to `"dang"` tells Dagger to run this module with the Dang runtime. `engineVersion` declares the engine version the module requires. See [Engine version](#engine-version).
+The SDK records the Dang language version and the [required Dagger version](#engine-version) in a separate file.
 
-The generated `main.dang` entry point is a working example of the things a module does. It has a base container, a Check, a test environment that mounts workspace files and binds a service, a service that `dagger start` can start, and a generator that writes a test script:
+```toml title=".dagger/modules/my-ci/dang.toml"
+dang = "2.5"
+
+[imports]
+
+[imports.Dagger]
+dagger = "v1.0.0-beta.34"
+```
+
+### Starter module
+
+The main type `MyCi` is the module's entry point. The starter exposes a check, a test container, a backend service and a generator. The private `backend` helper supplies the same service to `myBackend` and `myTestEnv`.
 
 ````dang title=".dagger/modules/my-ci/main.dang"
 """
@@ -109,7 +115,7 @@ type MyCi {
   """
   Check this module.
   """
-  myCheck: Void @check {
+  pub myCheck: Void @check {
     if (chaosMode) {
       raise "chaos mode!"
     }
@@ -119,7 +125,7 @@ type MyCi {
   """
   Return a shell environment with test scripts and the backend service.
   """
-  myTestEnv(ws: Workspace!): Container! {
+  pub myTestEnv(ws: Workspace!): Container! {
     base
       .withWorkdir("/work")
       .withMountedDirectory(
@@ -134,14 +140,14 @@ type MyCi {
   Start a small web backend.
   """
   @up
-  myBackend: Service! {
+  pub myBackend: Service! {
     backend
   }
 
   """
   Generate an example backend test.
   """
-  myGenerate(ws: Workspace!): Changeset! @generate {
+  pub myGenerate(ws: Workspace!): Changeset! @generate {
     ws.withNewFile(
       "my-tests.sh",
       ```sh
@@ -167,44 +173,34 @@ type MyCi {
 }
 ````
 
-Replace it with your own type once you have seen it run. Because `--name` installs the module into the workspace, its Checks and services appear as soon as the changeset is applied:
-
-```shell
-dagger check -l
-```
-
-```text
-MODULE    CHECK     DESCRIPTION
-dang-sdk  stale     staleness check: re-generate modules and clients managed by the Dang SDK
-my-ci     my-check  Check this module.
-my-ci     stale     staleness check: generate an example backend test
-```
+From the workspace root, run the starter check and generate the test script. Then run the script inside the test container.
 
 ```shell
 dagger check dag://my-ci/my-check
+dagger generate -y
+dagger api call my-ci my-test-env with-exec --args=sh,my-tests.sh stdout
+# OK
 ```
 
-A module created with `--path` is not installed. Call it by pointing `-m` at its directory instead, or install it with `dagger module install <path>`.
+`myGenerate` writes `my-tests.sh` to the workspace. `myTestEnv` mounts it and binds the backend at `my-backend`. The script checks the HTTP response. Use `dagger check -l` to list checks, including the generated-file checks.
 
 ## Language basics
 
-Dang is small on purpose. The whole language fits in a short list:
+- **Types.** Declare `type Name { ... }` at the top level. The type matching the module name is the main type
+- **Visibility.** The starter marks public functions with `pub`. Typed members are public by default, so `hello: String! { ... }` and `pub hello: String! { ... }` expose the same function. Use `let` for private helpers and state
+- **Functions.** The last expression in the body supplies the result
+- **Arguments.** Declare arguments in parentheses, as in `build(source: Directory!): Container! { ... }`. Pass values by name or position, as in `build(source: src)` or `build(src)`
+- **Zero-argument calls.** Omit parentheses, as in `container.from("alpine").stdout`
+- **Non-null types.** Use `!` for a non-null value. Types are nullable by default
+- **Directives.** Use annotations such as `@check`, `@generate`, `@up` and `@cache` on functions
+- **Descriptions.** Put a triple-quoted docstring above the declaration it describes
+- **Blocks.** Pass a trailing block to a function, as in ``paths.map { p => `${p}.bak` }``
+- **Records.** Use double braces for an anonymous record, as in `{{ name: "app", port: 8080 }}`
+- **Comments.** Start a comment with `#`
 
-- **Types.** Declare one with `type Name { ... }` at the top level of a file. The type whose name matches the module name is the main type and its entry point.
-- **Visibility.** Members are public by default. `let` makes a member private to its type. Older modules mark public members with `pub`, which has no effect.
-- **Functions.** A function is a member with a body: `build: Container! { ... }`. The last expression in the body is the result, so there is no `return` for the normal result.
-- **Arguments.** They go in parentheses: `build(source: Directory!): Container! { ... }`. Callers pass them by name or position: `build(source: src)`.
-- **Zero-argument calls.** They take no parentheses, so a field and a function read the same: `container.from("alpine").stdout`.
-- **Non-null.** Mark it with `!`. Nullable is the default and has no marker.
-- **Directives.** They mark functions for Dagger: `@check`, `@generate`, `@up`, `@cache`.
-- **Descriptions.** Put a triple-quoted string (`""" ... """`) above the thing it describes.
-- **Strings.** Double quotes process escapes, triple double quotes are raw, and backticks interpolate `${...}`. See [Strings](#strings).
-- **Blocks.** A trailing `{ x => ... }` passes a block to a function: ``paths.map { p => `${p}.bak` }``.
-- **Records.** Double braces build an anonymous record: `{{ name: "app", port: 8080 }}`.
-- **Comments.** Start them with `#`.
-- **Module metadata.** A triple-quoted docstring at the top of the file, above the main `type`.
+The following examples are independent replacements for `main.dang`. For examples with another main type, use a module with the matching name. Add individual function examples inside the main type.
 
-A minimal module is a type with at least one public function:
+A minimal `my-ci` module can expose a single greeting.
 
 ```dang
 """
@@ -220,9 +216,7 @@ type MyCi {
 }
 ```
 
-`hello` is public, so callers see it. The docstring at the top of the file is the module's summary. `dagger api functions` and `dagger api call --help` show it. Per-member docstrings document individual functions and arguments.
-
-Try it. An installed module is called by its install name, and the workspace's main module is called without one:
+The docstring above `MyCi` supplies the module summary shown by `dagger api call my-ci --help`. Use `dagger api functions -m my-ci` to see the public functions and their descriptions. Call an installed module by its install name. Omit the name for the workspace main module.
 
 ```shell
 dagger api call my-ci hello
@@ -231,7 +225,7 @@ dagger api call my-ci hello
 
 ### Expressions and chaining
 
-Dang chains method calls on the Dagger API. A function body is a sequence of expressions separated by newlines, and the function returns the value of the last one. The chain reads top to bottom:
+Dang chains calls to the Dagger API. In a function that takes a `source: Directory!` argument, the following expression returns a container with the project's npm dependencies installed.
 
 ```dang
 container
@@ -241,40 +235,36 @@ container
   .withExec(["npm", "install"])
 ```
 
-Every method returns a new immutable value. Nothing mutates in place. Dagger caches each step by its inputs, so a re-run skips unchanged work. It is the same model as Docker layer caching, applied to the entire API. See the [type reference](../api/index.mdx) for the underlying model.
+Each step returns a new container. Dagger can reuse cached results for unchanged inputs. See the [type reference](../api/index.mdx).
 
 ### Strings
 
-Dang has four ways to write a string. They differ in whether they span lines, process escapes, and interpolate:
+The starter declares Dang 2.5 in `dang.toml`. Use double quotes for strings with escape sequences and single quotes for literal text. Backticks support interpolation while preserving most backslashes.
 
-| Form | Spans lines | Escapes | Interpolates `${...}` |
+| Delimiters | Multiple lines | Escapes | Interpolates `${...}` |
 | --- | --- | --- | --- |
-| Double quotes | No | Yes | No |
-| Triple double quotes | Yes | None, the text is raw | No |
+| Double quotes | No | Yes | Yes |
+| Triple double quotes | Yes | Yes | Yes |
+| Single quotes | No | None | No |
+| Triple single quotes | Yes | None | No |
 | Backticks | No | Only `\${` | Yes |
-| Triple backticks | Yes | Only `\${` | Yes |
+| Three or more backticks | Yes | Only `\${` | Yes |
 
-**Double quotes** hold one line and process escapes:
+Double-quoted strings support the following escapes. An unknown escape is an error. For a regular expression, write `'\d+'` or `"\\d+"`.
 
 | Escape | Meaning |
 | --- | --- |
 | `\n` `\r` `\t` | Line feed, carriage return, tab |
-| `\"` `\\` | A double quote, a backslash |
+| `\"` `\\` `\/` `\$` | A double quote, backslash, slash or dollar sign |
 | `\a` `\b` `\f` `\v` | Bell, backspace, form feed, vertical tab |
 | `\ooo` `\xNN` | A byte in octal or hex |
 | `\uNNNN` `\UNNNNNNNN` | A Unicode code point |
 
-Any other backslash sequence is kept as written, so `"\d+"` is the three characters `\d+`. `${name}` inside double quotes is literal text. A line break inside double quotes is a parse error:
+`${...}` takes a Dang expression. For example, `"${1 + 2}"` evaluates to `"3"`. Lists render as Dang literals. A Dagger object renders as its lazy query without forcing execution or showing argument values. Select `.id` for the object's ID.
 
-```text
-no match found, expected: "\"", "\\" or [^\\"\n]
-```
+In a multiline string, put the content on the lines between the delimiters. Dang removes common indentation and the line breaks next to the delimiters. An optional language tag after the opening delimiter helps with editor highlighting. To include triple backticks in a script, use a longer backtick fence.
 
-**Triple double quotes** hold many lines and are raw: no escapes and no interpolation, so `\n` and `${name}` come out exactly as typed. The indentation common to every line is removed, and so are the line break after the opening `"""` and the one before the closing `"""`. This is the form docstrings use, and it suits a script or config file full of `$` and backslashes.
-
-**Backticks** interpolate. `${...}` takes any Dang expression: an argument, a field, arithmetic, or a call that returns a value. Values that are not strings are rendered as the Dang literal they would be written as, so `${1 + 2}` is `3` and a list reads `["a", "b"]`. A Dagger object renders as the lazy query it is, such as `<Container: container.from(address: …)>`, without running it or showing argument values; select `.id` where you need its ID. The only escape is `\${`, which produces a literal `${`. Every other backslash is literal, and so is a `$` that is not followed by `{`, so a regular expression or `$HOME` needs no escaping.
-
-**Triple backticks** are the multi-line form of backticks, with the same interpolation and the same indentation handling as triple double quotes. A language tag after the opening fence, as in a Markdown code block, is for editor highlighting and is not part of the value. When the text itself contains triple backticks, open and close with a longer fence of four or more:
+In Dang 2.1, double-quoted strings have no interpolation and triple double quotes hold raw text. Backtick interpolation works in both versions. This example uses `\${HOME}` to leave a shell variable for the shell to expand.
 
 ````dang
 type MyCi {
@@ -298,17 +288,11 @@ dagger api call my-ci script --name=dagger
 # echo "home is ${HOME}, also $HOME"
 ```
 
-In a backtick string, Dang reads a shell variable written as `${HOME}` as a Dang expression, and the module fails to load:
-
-```text
-Error: "HOME" not found
-```
-
-Write it as `\${HOME}` or `$HOME`. When the text needs no interpolation at all, use triple double quotes.
+Writing `${HOME}` without the backslash looks up a Dang name. For literal shell syntax, use `\${HOME}`, `$HOME` or a single-quoted string.
 
 ## Define objects and functions
 
-A module is a `type`. Functions are its public members. The function body returns a value of the declared return type:
+Define functions on the main `type`. The return value must match the declared type. The Node.js examples assume a project with a `package.json` and a `build` script at the workspace root.
 
 ```dang
 """
@@ -335,7 +319,7 @@ type MyCi {
 
 ### Private state with `let`
 
-`let` defines a private member, such as internal state or a helper function that callers cannot see. Use `let` for shared setup that several functions reuse:
+Use `let` for internal state or a helper shared by several functions. In a module named `security`, callers can invoke `scanSource`. Only the module can use `trivyBase`.
 
 ```dang
 type Security {
@@ -369,9 +353,7 @@ type Security {
 
 ### Custom types
 
-Define additional `type`s to model what your module produces, for example to return several related values from one function. Declare each one at the top level of a file, beside the main type. A type declared inside another type's body is not part of the module's API.
-
-A `type` is also its constructor. Its fields without a default are the constructor's arguments, in declaration order:
+Declare additional types at the top level of a file to return several related values together. Without an explicit `new` constructor, fields without defaults supply constructor arguments in declaration order. This example builds a Go program at the workspace root.
 
 ```dang
 type MyCi {
@@ -382,7 +364,7 @@ type MyCi {
     self
   }
 
-  build(platform: String! = "linux/amd64"): BuildResult! {
+  build: BuildResult! {
     let bin = container
       .from("golang:1.22")
       .withDirectory("/app", source)
@@ -390,7 +372,7 @@ type MyCi {
       .withExec(["go", "build", "-o", "/out/app", "."])
       .file("/out/app")
 
-    BuildResult(binary: bin, version: "1.0.0", platform: platform)
+    BuildResult(binary: bin, version: "1.0.0")
   }
 }
 
@@ -400,7 +382,6 @@ Build result containing the binary and metadata.
 type BuildResult {
   binary: File!
   version: String!
-  platform: String!
 }
 ```
 
@@ -408,7 +389,7 @@ Dagger prefixes custom type names in the API schema (for example `MyCiBuildResul
 
 ### Enumerations
 
-Use `enum` to restrict an argument to a fixed set of values. Declare it at the top level of a file, like a custom type. An enum value is not a `String`, so convert it with a template string where a string is expected:
+Use `enum` to restrict an argument to a fixed set of values. Declare it at the top level of a file, like a custom type. Use a template string to pass an enum value as a `String`.
 
 ```dang
 type Security {
@@ -429,16 +410,16 @@ enum Severity {
 }
 ```
 
-Compare enum values with `==`, as in `severity == Severity.CRITICAL`. An invalid value produces an error that lists the allowed choices:
+Compare enum values with `==`, as in `severity == Severity.CRITICAL`. The CLI lists the allowed choices when passed an invalid value.
 
 ```shell
 dagger api call security scan --ref=alpine:latest --severity=FOO
-# ! invalid argument "FOO" for "--severity" flag: value should be one of UNKNOWN,LOW,MEDIUM,HIGH,CRITICAL
+# ! invalid argument "FOO" for "--severity" flag: value should be one of CRITICAL,HIGH,LOW,MEDIUM,UNKNOWN
 ```
 
 ### Interfaces
 
-Interfaces let your module accept types from other modules without depending on them. Declare an `interface` at the top level of the file. List the members you need as signatures only, with no body:
+An interface lets a module accept objects from other modules without adding dependencies on them. Declare an `interface` at the top level of the file. List the required members as signatures. This `deployer` example is for module callers. The CLI skips functions with interface arguments.
 
 ```dang
 """
@@ -455,7 +436,7 @@ type Deployer {
 }
 ```
 
-A concrete type declares that it satisfies an interface with `implements`. It provides the interface's members. Dagger supplies the `id` field that every interface carries:
+Use `implements` to declare that a concrete type provides the interface's members. Dagger supplies the `id` field.
 
 ```dang
 type WebApp implements Buildable {
@@ -471,16 +452,17 @@ type WebApp implements Buildable {
       .from("node:20")
       .withDirectory("/app", source)
       .withWorkdir("/app")
+      .withExec(["npm", "install"])
       .withExec(["npm", "run", "build"])
   }
 }
 ```
 
-Across module boundaries Dagger also matches structurally. You can pass any object from another module whose functions match `Buildable` where the interface is expected, even without an explicit `implements` declaration.
+Dagger also matches interfaces structurally across modules. An object with methods matching `Buildable` can satisfy the interface without explicitly declaring `implements`.
 
 ## Arguments and return values
 
-Functions accept typed arguments in parentheses. An argument with a default value is optional; an argument with a `!` type and no default is required:
+Functions accept typed arguments in parentheses. A non-null argument without a default requires a value. Dagger supplies [workspace inputs](#workspace-inputs) automatically.
 
 ```dang
 type MyCi {
@@ -507,19 +489,16 @@ type MyCi {
 }
 ```
 
-An argument can carry:
+Arguments accept scalars such as `String`, `Int` and `Boolean`, core types such as `Directory`, `File` and `Secret`, and module types, enums and interfaces. A docstring above the argument describes it in help.
 
-- **Types.** `String!`, `Int!`, `Boolean!`, `Directory!`, `File!`, `Secret!`, `Container!`, custom types, enums, interfaces, and so on.
-- **Defaults.** `= "20"` makes the argument optional. Inside the body, a `String! = "20"` argument is still non-null, so it needs no null checks.
-- **Descriptions.** A triple-quoted string above the argument.
-- **Non-null markers.** `!` means required when there is no default. Without it the argument is nullable and optional: `config: File = null`.
+The default `"20"` makes `--node-version` optional while keeping `nodeVersion` non-null in the function. A nullable argument can use `null`, as in `config: File = null`.
 
 ```shell
 dagger api call my-ci build
 dagger api call my-ci build --node-version=18
 ```
 
-Constructor arguments, which are members on the primary type set in `new(...)`, give users knobs they can override globally. The constructor also receives the user's [Workspace](#workspace-inputs). Dagger fills that in, and the module reads project files from it:
+Use a `new` constructor for settings shared by several functions. Assign fields on `self` and return `self`. The registry example assumes push access to the destination repository.
 
 ```dang
 type MyCi {
@@ -554,18 +533,14 @@ type MyCi {
 ```
 
 ```shell
-# CLI override
 dagger api call my-ci --node-version=18 build
-
-# Or in dagger.toml
-# [modules.my-ci.settings]
-# nodeVersion = "18"
-# registry = "docker.io"
 ```
+
+To persist constructor values, set `nodeVersion = "18"` and `registry = "docker.io"` under `[modules.my-ci.settings]` in `dagger.toml`.
 
 ## Working with core Dagger types
 
-Dang exposes the full Dagger API directly. These are the types you will use most:
+The examples in this section use the `source: Directory!` field from [Define objects and functions](#define-objects-and-functions).
 
 ### Containers
 
@@ -582,7 +557,7 @@ build: Container! {
 
 ### Files and directories
 
-Functions can return `File!` or `Directory!`, and accept them as arguments. Reach into a container's filesystem with `.file(path)` or `.directory(path)`:
+Functions can accept or return `File` and `Directory` values. Select a container's output with `.file(path)` or `.directory(path)`. This example assumes the build writes `dist/server.js`.
 
 ```dang
 binary: File! {
@@ -592,7 +567,7 @@ binary: File! {
 
 ### Secrets
 
-Accept secrets as the `Secret` type, never as plain strings. Dagger scrubs secret values from all output streams, including crash reports:
+Accept credentials as `Secret` arguments. Dagger redacts secret values in logs. Pass the secret to the process with `withSecretVariable`. This example assumes a `deploy` npm script that reads `DEPLOY_TOKEN`.
 
 ```dang
 deploy(
@@ -601,23 +576,24 @@ deploy(
   """
   token: Secret!,
 ): Void {
-  container
-    .from("alpine")
+  build
     .withSecretVariable("DEPLOY_TOKEN", token)
-    .withExec(["sh", "-c", "deploy --token=$DEPLOY_TOKEN"])
+    .withExec(["npm", "run", "deploy"])
     .sync
   null
 }
 ```
 
-Callers supply secrets through providers:
+Choose a [secret provider](../../config/secrets.mdx) available in the calling environment.
+
+Keep the token file outside the workspace. `build` copies workspace files into `/app` even if Git ignores them. Passing the token as a `Secret` to `deploy` cannot prevent a separate plaintext copy from entering the build cache.
 
 ```shell
 dagger api call my-ci deploy --token=env://DEPLOY_TOKEN        # environment variable
-dagger api call my-ci deploy --token=file://./token.txt        # file
+dagger api call my-ci deploy --token="file://$HOME/.config/my-ci/token.txt" # file
 dagger api call my-ci deploy --token="cmd://gh auth token"     # command output
 dagger api call my-ci deploy --token=op://vault/item/field   # 1Password
-dagger api call my-ci deploy --token=vault://path/to/secret  # HashiCorp Vault
+dagger api call my-ci deploy --token=vault://secret/foo/bar.token  # HashiCorp Vault
 dagger api call my-ci deploy --token=gcp://secret-name       # Google Cloud Secret Manager
 ```
 
@@ -625,7 +601,7 @@ A secret is scoped to the module that defines it. To share one across modules, p
 
 ### Services
 
-Start services for integration tests or dev environments. Services are content-addressed, so the same definition always gets the same hostname and there are no port conflicts:
+Bind a service to a container by hostname with `withServiceBinding`. Dagger starts the service when the container runs. This example expects a Go project with integration tests that read `DATABASE_URL`.
 
 ```dang
 type MyCi {
@@ -648,6 +624,7 @@ type MyCi {
     container
       .from("golang:1.22")
       .withDirectory("/app", source)
+      .withWorkdir("/app")
       .withServiceBinding("db", db)
       .withEnvVariable("DATABASE_URL", "postgres://postgres:test@db:5432/postgres")
       .withExec(["go", "test", "-tags=integration", "./..."])
@@ -659,7 +636,7 @@ type MyCi {
 
 ### Cache volumes
 
-Use cache volumes for package manager caches and other data a tool can recreate. `cacheVolume("name")` is keyed by name. Its contents can be absent on any run, so a pipeline must be correct with the volume empty:
+Use cache volumes for package manager caches and other data a tool can recreate. `cacheVolume("name")` is keyed by name. Its contents can be absent on any run, so the build must work with an empty volume.
 
 ```dang
 build: Container! {
@@ -677,122 +654,125 @@ A cache volume is scoped to the module that defines it. To share one across modu
 
 ## Module dependencies
 
-A Dang module can depend on modules written in any SDK. Run the client commands from the module directory:
+A Dang module can call modules written in any SDK. From the workspace root, enter the `my-ci` directory and add a dependency.
 
 ```shell
 cd .dagger/modules/my-ci
-
-dagger module client add github.com/shykes/daggerverse/hello@v0.3.0 --sdk=dang
+dagger module client scope --sdk=dang
+dagger module client add github.com/shykes/daggerverse/hello@v0.3.0 --sdk=dang -y
 dagger module client list --sdk=dang
-dagger module client update --sdk=dang
-dagger module client rm github.com/shykes/daggerverse/hello@v0.3.0 --sdk=dang
 ```
 
-Client add and remove commands update targets in `dagger.toml`. Client update refreshes `dagger.lock`. All three regenerate the module configuration. Review and apply each changeset. The SDK writes the runtime dependencies shown below; generation replaces manual dependency edits in `dagger-module.toml`.
+`client scope` prints the scope path. `add` selects the deepest matching scope that contains the working directory. Use `--sdk=dang` to disambiguate when several SDKs share a scope. Supply a module address or an explicit local path such as `../formatter`. An installed workspace name alone won't work.
 
-The result lands in `dagger-module.toml`:
+For a Git dependency, append `@<version>` to the repository and optional module path. The version can be a tag, branch or commit. Without a version, Dagger looks for the latest stable release, preferring tags prefixed by the module path. It falls back to the default branch if there is no release.
 
-```toml title="dagger-module.toml" template
-name = "my-ci"
-engineVersion = "v{{ version }}"
+The example adds `clients = ["github.com/shykes/daggerverse/hello@v0.3.0"]` to `[sdks.dang.scopes.".dagger/modules/my-ci"]` in `dagger.toml`. Dagger records the resolved Git reference in `dagger.lock`.
 
-[runtime]
-source = "dang"
+The SDK regenerates `dang.toml` with a dependency named `hello` under `imports.Dagger.modules`. Each dependency has a `source` and an optional `pin`. Relative paths resolve from the directory containing `dang.toml`.
 
-[[dependencies]]
-name = "hello"
+```toml title=".dagger/modules/my-ci/dang.toml"
+dang = "2.5"
+
+[imports]
+
+[imports.Dagger]
+dagger = "v1.0.0-beta.34"
+
+[imports.Dagger.modules]
+
+[imports.Dagger.modules.hello]
 source = "github.com/shykes/daggerverse/hello@v0.3.0"
-
-[[dependencies]]
-name = "local"
-source = "./path/to/module"
 ```
 
-A dependency reference follows `[proto://]host/repo[/subpath][@version]`:
-
-```
-github.com/shykes/daggerverse/hello@v0.3.0
-#          ^^^^^^ ^^^^^^^^^^^^^ ^^^^^ ^^^^^^
-#          host   repo          path  version
-```
-
-- `proto://` is optional (`ssh://` or `https://`). If you omit it, Dagger chooses based on the authentication available.
-- `@version` can be a tag, branch, or commit. If you omit it, Dagger uses the default branch.
-- Local dependencies use a relative path (`./path/to/module`).
-
-Once added, call a dependency in your code by its name, like a function:
+Add `greeting` inside the starter's `MyCi` type in `main.dang`. In `hello.hello`, the first `hello` selects the module and the second calls its function.
 
 ```dang
-type MyCi {
-  """
-  Greet the team.
-  """
-  greeting: String! {
-    # 'hello' is the dependency module, called by its name
-    hello.hello(greeting: "hi", name: "team")
-  }
+"""
+Greet the team.
+"""
+pub greeting: String! {
+  hello.hello(greeting: "hi", name: "team")
 }
 ```
 
+Return to the workspace root to call the function.
+
 ```shell
+cd ../../..
 dagger api call my-ci greeting
 # hi, team!
 ```
 
-## Generate and module metadata
+### Update or remove a dependency
 
-Most SDKs use a generate step to produce client bindings from the Dagger API schema, which you then commit. Dang has no such step. Because Dang maps directly to the Dagger API, there are no generated client files and nothing language-specific to check in. What you write in `main.dang` is what runs.
+`list` and `update` select every scope that contains the working directory, including parent scopes. Use `--all` with either command to include every scope in the workspace. In both cases, `--sdk=dang` limits the selection to Dang scopes.
 
-`dagger generate` regenerates module configuration from the registered SDK scopes. Dang still produces no client source files.
+Without a target, `update` refreshes all clients in the selected scopes. To update only `hello`, pass the exact `TARGET` from `list`. This refreshes `hello` in every selected scope that records that target. The explicit version `v0.3.0` still applies.
+
+An update can change the selected targets' pins in `dagger.lock`. The SDK regenerates the full dependency list in `dang.toml` for each affected native module. With `lock` enabled, this includes Git commit pins. The [legacy runtime](#native-manifest) stores dependencies in `dagger-module.toml` instead.
 
 ```shell
-dagger generate
-dagger sdk scope list --sdk=dang --is-module
+cd .dagger/modules/my-ci
+dagger module client list --sdk=dang
+dagger module client update github.com/shykes/daggerverse/hello@v0.3.0 --sdk=dang -y
 ```
+
+To drop the dependency, first remove the `greeting` function from `main.dang`. From the same directory, pass the exact `TARGET` from `list` to `rm`. With `--sdk=dang`, `rm` selects the deepest enclosing Dang scope that records the target.
+
+```shell
+dagger module client rm github.com/shykes/daggerverse/hello@v0.3.0 --sdk=dang -y
+cd ../../..
+```
+
+This removes the target from the scope in `dagger.toml` and the `hello` table from `dang.toml`. To change a version in the address, remove the old target and add the new one.
+
+## Generate and module metadata
+
+Run `dagger generate` from the workspace root after changing SDK settings or client targets in `dagger.toml`, or after updating the SDK. Client `add`, `update` and `rm` already regenerate the affected scopes. A change to Dang functions alone takes effect on the next call.
+
+```shell
+dagger sdk scope list --sdk=dang --is-module
+dagger generate -y
+```
+
+For each native module, the SDK manages the name and entrypoint in `dagger-module.toml`. It writes the language version, required Dagger version and dependencies to `dang.toml`. Manage dependencies through the scope in `dagger.toml` because generation replaces the entire dependency list. There are no generated client files.
+
+The SDK writes the starter only when `dagger-module.toml` is missing. Keep the manifest alongside `main.dang` to preserve edits.
+
+The same command runs the workspace's [generators](#generators). For the starter this creates `my-tests.sh` at the workspace root. Commit the script if keeping that generator so the generated-file check passes.
 
 ## Engine version
 
-A module with a `[runtime]` table declares its required engine version with `engineVersion` in `dagger-module.toml`. The Dang SDK writes this field during generation. A manual edit can be replaced by the next generation. The value must be a concrete version (for example <code>v{daggerVersion}</code>).
+The SDK release controls how module files are generated. Check the `git-latest` and `git-sha` entries for `github.com/dagger/dang-sdk` in `dagger.lock` for the selected tag and commit. To select v1.1.0 for an existing install, run `dagger module update dang-sdk --version v1.1.0` and regenerate.
+
+Dang SDK v1.1.0 has no `targetVersion` setting. A new module requires the version of the engine running at initialization. To target a specific release, initialize with that engine. Regeneration preserves the module's requirement even on a newer engine.
+
+In `dang.toml`, `dagger` under `[imports.Dagger]` selects the Dagger API version. The top-level `dang` key selects the language version separately. Generation keeps an existing language version and defaults to Dang 2.5 for native modules. See [Strings](#strings) for syntax differences.
 
 ## Native manifest
 
-Dang runs inside the engine, so a Dang module can name the `native` entrypoint kind in `dagger-module.toml` instead of a runtime:
+Dang SDK v1.1.0 generates a native manifest for modules that require Dagger v1.0.0-beta.33 or later. The engine loads the module directory directly. A native manifest has no `entrypoint.source`, `include` or `[[dependencies]]`. It requires a sibling `dang.toml` with a concrete Dagger version. Generation removes `dagger.json` even with `fat` enabled.
+
+Modules targeting earlier versions use the same built-in interpreter through `[runtime]`. For example, initialization on v1.0.0-beta.32 produces this manifest.
 
 ```toml title=".dagger/modules/my-ci/dagger-module.toml"
 name = "my-ci"
+engineVersion = "v1.0.0-beta.32"
 
-[entrypoint]
-kind = "native"
+[runtime]
+source = "dang"
 ```
 
-The `native` kind requires Dagger v1.0.0-beta.33 or later. Older engines refuse it as an unsupported entrypoint kind.
+For this form, the SDK writes dependencies as `[[dependencies]]` in `dagger-module.toml`. The `fat` setting controls whether generation writes or removes `dagger.json`. A concrete Dagger version in an optional `dang.toml` takes precedence over `engineVersion`. Without an explicit language version, a requirement of v1.0.0-beta.28 or later selects Dang 2.5.
 
-Dagger runs such a module as it runs a module with `runtime.source = "dang"`. The module's `dang.toml`, next to `dagger-module.toml`, declares its engine version and its dependencies:
+Regeneration converts a `[runtime]` module to the native form when it requires v1.0.0-beta.33 or later. It writes the Dagger requirement and the scope's configured dependencies to `dang.toml`. The SDK keeps `[runtime]` if the manifest sets `source` or `disableDefaultFunctionCaching`, or if `include` reaches outside the module directory (for example, `../shared/**`).
 
-```toml title=".dagger/modules/my-ci/dang.toml" template
-[imports.Dagger]
-dagger = "v{{ version }}"
-
-[imports.Dagger.modules.hello]
-source = "github.com/shykes/daggerverse/hello@v0.3.0"
-
-[imports.Dagger.modules.local]
-source = "./path/to/module"
-```
-
-- `dang.toml` is required, and its Dagger import must declare a concrete version. Dagger refuses the module otherwise.
-- Each `modules` table is one dependency, named by its key. It takes the `source` and optional `pin` of a `[[dependencies]]` entry. Code calls a dependency by its name, as shown in [Module dependencies](#module-dependencies).
-- The `modules` tables belong under the import that declares the Dagger version.
-- A relative `source` is relative to the directory that holds `dang.toml`.
-- The manifest takes no `[[dependencies]]` and no `entrypoint.source`.
-- Engine commands never write `dang.toml`. Change the Dagger version and the dependencies in the file itself.
-- `dagger module client add` needs a Dang SDK release that supports the `native` kind.
-
-An entrypoint of kind `dang` can declare its dependencies the same way, in the `dang.toml` that governs the entrypoint directory. These dependencies feed the entrypoint only. The manifest's `[[dependencies]]` still apply, and Dagger refuses a name declared in both.
+A separate [entrypoint of kind `dang`](../config-files/dagger-module-toml.mdx) names an entrypoint source. Its own `dang.toml` can supply dependencies for the entrypoint alongside those in the manifest. These dependencies are visible only to the entrypoint. Declaring the same name in both files is an error.
 
 ## Workspace inputs
 
-A module reads the surrounding project's files through a `Workspace` argument on its constructor. Dagger fills in this argument from the current workspace. The caller passes nothing, and nothing uploads up front. The module reads project content lazily, only when it uses it:
+Dagger supplies a `Workspace!` argument to a constructor or function. Read project files through this argument. Dagger loads the contents lazily.
 
 ```dang
 type MyCi {
@@ -806,13 +786,13 @@ type MyCi {
 }
 ```
 
-`Workspace` has three readers:
+Use these methods to find and read project files.
 
-- `ws.directory(path)` reads a directory from the workspace.
-- `ws.file(path)` reads a single file.
-- `ws.findUp(name:, from:)` searches upward from a start path for a file or directory by name and returns a nullable path. Use it to locate a config file that may live in a parent directory.
+- `ws.directory(path)` reads a directory from the workspace
+- `ws.file(path)` reads a single file
+- `ws.findUp("package.json", from: ".")` searches upward to the workspace root and returns an absolute workspace path or `null`
 
-A private `let ws: Workspace!` field with no default is a constructor argument too, and Dagger fills it the same way. Use it to keep the workspace and read from it in each function:
+A private `let ws: Workspace!` field without a default is also a constructor argument. Dagger fills it automatically. Use it to read the workspace in several functions. A public field cannot store a `Workspace`.
 
 ```dang
 type MyCi {
@@ -832,7 +812,7 @@ type MyCi {
 
 A function can also take its own `Workspace!` argument, as `myTestEnv` does in the generated module.
 
-Relative paths resolve from the workspace cwd, where the user invoked `dagger`. Absolute paths, which begin with `/`, resolve from the workspace root.
+Relative paths resolve from the working directory of the `dagger` invocation. Absolute paths, which begin with `/`, resolve from the workspace root.
 
 ```dang
 type MyCi {
@@ -849,7 +829,7 @@ type MyCi {
 }
 ```
 
-`ws.directory` accepts an `exclude` list to filter out files you don't need. This matters for caching. Excluding `node_modules`, `.git`, build output, and similar paths avoids needless cache invalidations:
+Use `include` and `exclude` to limit the files in `ws.directory`. Excluding build output and installed packages avoids unnecessary cache invalidations.
 
 ```dang
 type MyCi {
@@ -866,9 +846,7 @@ type MyCi {
 }
 ```
 
-**Read only what you need.** Don't load the whole repo if you only need `src/`. Read specific paths and use tight `exclude` lists to keep cache invalidations down. Reads are lazy, so content the module never touches never uploads.
-
-A complete example, modeled on [`dagger/eslint`](https://github.com/dagger/eslint):
+Read a specific directory such as `src/` when only that path matters. For a project-wide check, this `eslint` module takes its Node.js image as a setting. It expects a project with ESLint configured and a `package-lock.json`.
 
 ```dang
 type Eslint {
@@ -886,7 +864,13 @@ type Eslint {
   }
 
   lint: Void @check {
-    nodejs(source, baseImageAddress).base.withExec(["npx", "eslint", "."]).sync
+    container
+      .from(baseImageAddress)
+      .withDirectory("/app", source)
+      .withWorkdir("/app")
+      .withExec(["npm", "ci"])
+      .withExec(["npx", "eslint", "."])
+      .sync
     null
   }
 }
@@ -894,17 +878,17 @@ type Eslint {
 
 ## Checks, generators, services, directives
 
-Dang has three first-class function types, each run by a verb. Checks and generators are marked with a directive. A service needs no directive. A useful module provides at least one of them:
+Workspace commands discover public functions that can run without caller-supplied arguments. Dagger supplies `Workspace!`. Give other required inputs defaults or move them into module settings.
 
-| Directive | Returns | Run by | Purpose |
-|---|---|---|---|
-| `@check` | `Void` | `dagger check` | Validate something, such as a lint, test, or scan. |
-| `@generate` | `Changeset` | `dagger generate` | Produce a diff of generated files for review. |
-| none | `Service!` | `dagger start` | Start a long-running service. |
+| Directive | Return type | Command | Purpose |
+| --- | --- | --- | --- |
+| `@check` | `Void` | `dagger check` | Validate a project. |
+| `@generate` | `Changeset!` | `dagger generate` | Produce a file diff. |
+| `@up` (optional) | `Service!` | `dagger start` | Start a long-running service. |
 
 ### Checks {#checks}
 
-A check validates something without requiring arguments. Mark it with `@check` and `dagger check` discovers and runs it. A check returns `Void` and passes if it completes without error. Run the container with `.sync`: a `withExec` that exits non-zero fails the check.
+Mark a check with `@check`. A check passes if it completes without error. Call `.sync` to run the container before returning `null`. A non-zero exit from `withExec` fails the check.
 
 ```dang
 type MyCi {
@@ -932,7 +916,7 @@ type MyCi {
 
 ### Generators {#generators}
 
-A generator produces a [changeset](../../using/generating.mdx), a diff between the current source and freshly generated output. Mark it with `@generate`. `.changes(source)` computes the diff against the original source. `dagger generate` runs all generators and presents the combined changeset for review:
+Mark a function returning a [changeset](../../using/generating.mdx) with `@generate`. In this example, `source` is the workspace root directory of a project configured for Buf. The generator compares the directory after `buf generate` with the original source.
 
 ```dang
 generateProto: Changeset! @generate {
@@ -946,14 +930,15 @@ generateProto: Changeset! @generate {
 }
 ```
 
-> These `@generate` generators are your module's own code generation pipelines, such as protobuf or OpenAPI. They have nothing to do with SDK client codegen, which Dang does not have.
+`dagger generate` combines generator changesets for review. This project code generation runs alongside the SDK's updates to `dagger-module.toml` and `dang.toml`.
 
 ### Services {#up-services}
 
-A service function returns a long-running `Service!`. `dagger start` starts every public function that returns `Service!` and takes no required arguments. Build the service from a container with `.asService`, and expose the ports it should listen on:
+`dagger start` discovers public functions returning `Service!` with no required caller arguments. The starter uses `@up` to have Dagger validate that signature when loading the module. Build the service with `.asService` after exposing the ports it needs.
 
 ```dang
-web: Service! {
+@up
+pub web: Service! {
   container
     .from("nginx:alpine")
     .withExposedPort(80)
@@ -961,39 +946,39 @@ web: Service! {
 }
 ```
 
-A module can expose several services, and `dagger start` starts each one. This differs from the private `let db: Service! { ... }` pattern shown under [Services](#services) above. A `let` service is internal plumbing, such as a database wired into a check with `withServiceBinding`. A public service is an entry point that users start directly.
+List available services with `dagger start -l`. To keep a service internal, use a private helper like `let db` in the [integration test](#services) and bind it to the test container.
 
 ### Caching directives
 
-By default Dagger caches function results, keyed by inputs (arguments, parent state, module source). Tune it per function with `@cache`:
+Dagger caches function results by inputs, including arguments, parent state and module source. Use `@cache` to change the policy per function.
 
 ```dang
 # Cache for 10 minutes (e.g. external data that changes)
 latestRelease: String! @cache(ttl: "10m") { ... }
 
 # Cache only for the current session
-sessionId: String! @cache(policy: FunctionCachePolicy.PerSession) { ... }
+sessionId: String! @cache(policy: FunctionCachePolicy.PER_SESSION) { ... }
 
 # Never cache (always re-execute)
-currentTime: String! @cache(policy: FunctionCachePolicy.Never) { ... }
+currentTime: String! @cache(policy: FunctionCachePolicy.NEVER) { ... }
 ```
 
-`policy` takes a `FunctionCachePolicy` value: `Default`, `PerSession`, or `Never`. `ttl` takes a duration string and applies only to the `Default` policy. A function cache hit skips the function entirely. A miss runs it, but individual operations inside may still hit the layer cache. `@cache(policy: FunctionCachePolicy.Never)` forces the function to run every call but does not disable layer caching for the operations inside it.
+`policy` accepts `FunctionCachePolicy.DEFAULT`, `FunctionCachePolicy.PER_SESSION` or `FunctionCachePolicy.NEVER`. Only `DEFAULT` accepts a `ttl` duration. A function cache hit skips the function body. Even with `NEVER`, individual container operations can reuse cached results.
 
 ## Collections {#collections}
 
-A **collection** is a set of objects that a module discovers at run time, each with a unique key: the packages in a repository, the test files in a project, or the scripts in a directory. Return a collection when users should be able to run a check or generator on one item. Dagger adds a flag for each collection to `dagger check` and `dagger generate`, and users select items with it. See [Select collection items](../../using/checking.mdx#select-collection-items).
+A collection holds objects discovered at runtime, each identified by a unique key. Dagger adds a flag to `dagger check` and `dagger generate` to [select collection items](../../using/checking.mdx#select-collection-items).
 
 ### Declare a collection
 
-Mark a type with `@collection`. A collection has two members:
+Mark the type with `@collection`. A collection needs two members.
 
-- A **keys** field, marked `@keys`. It is a non-null list of a scalar or enum type, such as `[String!]!`, and holds one unique key per item.
-- A **get** function, marked `@get`. It takes one key and returns the item for it.
+- A stored `@keys` field holding a non-null list of unique non-null scalars or enum values, such as `[String!]!`
+- A `@get` function taking exactly one argument of that key type and returning a non-null object
 
-Without the directives, the members must be named `keys` and `get`.
+The member names `keys` and `get` work without the corresponding directives.
 
-This module discovers the shell scripts in a workspace and lints them with ShellCheck. `Scripts` is the collection, keyed by path, and `Script` is the item:
+To try this example, run `dagger module init dang --name shellcheck -y` from the workspace root and replace `.dagger/modules/shellcheck/main.dang`. The `Scripts` collection discovers shell scripts by path. Each `Script` runs ShellCheck independently.
 
 ```dang title="main.dang"
 """
@@ -1026,19 +1011,6 @@ type Scripts @collection {
   script(path: String!): Script! @get {
     Script(path: path, source: source)
   }
-
-  """
-  Lint the selected scripts with one ShellCheck run.
-  """
-  lint: Void @check {
-    container
-      .from("koalaman/shellcheck-alpine:stable")
-      .withMountedDirectory("/src", source)
-      .withWorkdir("/src")
-      .withExec(["shellcheck"] + paths)
-      .sync
-    null
-  }
 }
 
 """
@@ -1067,68 +1039,65 @@ type Script {
 }
 ```
 
-The flag is named after the item type, with the module name in front, so `Script` in the `shellcheck` module adds `--shellcheck-script`. Its placeholder comes from the get function's argument name:
+The flag comes from the item type and module name. For `Script` in a module named `shellcheck`, use `--shellcheck-script`. From a workspace containing `scripts/deploy.sh`, list the available keys and lint one script.
 
 ```shell
+dagger api call shellcheck scripts keys
 dagger check --shellcheck-script=scripts/deploy.sh
-dagger list shellcheck-scripts -a
 ```
 
-### Batch functions
+### Collection functions
 
-Callers see the same API on every collection, whatever its type holds:
+Dagger supplies four operations for every collection.
 
 | Function | Returns |
-|---|---|
-| `keys` | The keys, in the order the module returned them |
-| `list` | Every item |
+| --- | --- |
+| `keys` | The keys in discovery order |
+| `list` | Every item in the current selection |
 | `get` | The item with the given key |
-| `subset` | A collection of the items with the given keys |
-| `batch` | The collection's other functions |
+| `subset` | A collection containing the requested keys in discovery order |
 
-Every other function on the collection is a **batch function**, reached through `batch`. Dagger calls it on a copy of the collection whose keys field holds only the selected keys, so `paths` above lists the scripts the user selected. The collection's other fields are internal to the module.
-
-A batch check or generator replaces the check or generator with the same name on the item type. `dagger check --shellcheck` calls `Scripts.lint` once with every script, not `Script.lint` once per script. A batch function runs once for each parent item: the batch of a collection nested inside another collection's items runs once per parent. Without a batch function of the same name, the item's check runs once per selected item.
+The `lint` check on `Script` runs for each selected script. To process several scripts in one invocation, define a separate method on `Scripts`. Call collection methods directly. Use `subset` to narrow the keys a method sees.
 
 ### Collection delta
 
-A batch function can tell whether the user narrowed the selection. Add a `CollectionDelta` field marked `@delta`, or named `delta`. Dagger fills it before each call with the keys added and removed since the module created the collection:
+A collection method can inspect changes since discovery. Add the following members inside `Scripts`. Mark the `CollectionDelta` field with `@delta` or name it `delta`.
 
 ```dang
-type Scripts @collection {
-  paths: [String!]! @keys
+selection: CollectionDelta @delta
 
-  """
-  Scripts selected in or out since discovery.
-  """
-  selection: CollectionDelta @delta
+"""
+Paths left out of this selection.
+"""
+omitted: [String!]! {
+  selection!.removedKeys
 }
 ```
 
-`selection!.addedKeys` and `selection!.removedKeys` return the changes. When both are empty, the collection holds every item the module discovered. The Go module uses this to run `go test` on a whole package when every test is selected, and `go test -run` with the selected names otherwise.
+```shell
+dagger api call shellcheck scripts subset --keys=scripts/deploy.sh omitted
+```
+
+Dagger fills `selection` before the call. `selection!.addedKeys` and `selection!.removedKeys` compare the current keys with the original set. In this example `omitted` returns the paths of the other scripts.
 
 ## Testing Dang modules
 
-The most direct way to test a Dang module is to call its functions and run its checks:
+From the workspace root, test the starter after [generating the script](#starter-module).
 
 ```shell
-# Smoke test. Does it build?
-dagger api call my-ci build
-
-# Run all checks
+dagger api call my-ci my-test-env with-exec --args=sh,my-tests.sh stdout
 dagger check
-
-# Run generators and verify there's no drift
-dagger check --generated=true
 ```
 
-For more thorough testing, write a separate test module (in any SDK) that depends on yours, exercises its functions, and asserts on the results.
+`dagger check` runs workspace checks and includes generated-file checks by default. Use `dagger check --generated=true` to include them even when disabled in workspace configuration. For integration tests, a separate test module can depend on `my-ci` and assert on its results.
 
 ### CI
 
-Wire `dagger check` into CI. Pin the engine version (see [Engine version](#engine-version)) for reproducibility:
+Pin a Dagger release that supports the module's [engine requirement](#engine-version). This GitHub Actions workflow runs the workspace checks on pushes and pull requests.
 
-```yaml title=".github/workflows/ci.yml"
+```yaml title=".github/workflows/ci.yml" template
+name: Dagger
+on: [push, pull_request]
 jobs:
   dagger:
     runs-on: ubuntu-latest
@@ -1136,40 +1105,33 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dagger/dagger-for-github@v6
         with:
+          version: "{{ version }}"
           verb: check
 ```
 
-`dagger check` runs every `@check` function in the module and fails the build if any check fails.
-
 ## Packaging and release
 
-A Dang module is just source: `main.dang`, `dagger-module.toml`, and any extra `.dang` files. There is no build step. Run `dagger generate` to update the module configuration before publishing.
+A Dang module ships as source. Before tagging a release, run `dagger generate` and `dagger check`. Review the Dagger version and dependency sources in `dang.toml`. Commit `dagger.toml`, `dagger.lock` and the module directory, including any extra `.dang` files and generator output.
 
-To release:
-
-1. Commit `dagger-module.toml`, `main.dang`, and any other source files.
-2. Check the engine requirement in the generated `dagger-module.toml`.
-3. Tag the repository (`git tag v0.1.0 && git push --tags`).
-
-Consumers install your module into their workspace with the `dagger` CLI:
+Tag the repository and push the tag. For example, if the repository is `github.com/yourorg/yourrepo` and the tag is `v0.1.0`, consumers can install the module by its path.
 
 ```shell
-dagger module install github.com/yourorg/yourrepo/path@v0.1.0
+dagger module install github.com/yourorg/yourrepo/.dagger/modules/my-ci@v0.1.0
 ```
 
-They can then call its functions by its install name (`dagger api call <name> ...`) and run its checks (`dagger check`).
+Call functions by the install name with `dagger api call my-ci <function>`. Installed checks participate in `dagger check`.
 
 ## Troubleshooting
 
-- **Module not found.** Check `dagger module list`. A module created with `--path` needs a separate `dagger module install <path>`, or use `-m <path>` for one command.
-- **SDK not found.** Install `dagger.io/sdk/dang`, then check `dagger sdk list`.
-- **Parser and type errors.** Dang reports these straight from the module source. Check the non-null markers (`!`), that the last expression in a function body matches the declared return type, and that every custom type and enum name you reference exists.
-- **A type or enum is missing from the API.** Only top-level declarations become module types. Move a `type`, `enum`, or `interface` out of another type's body to the top level of a file.
-- **`no common type between Severity! and String!`.** An enum value is not a string. Convert it with a template string, such as `` `${severity}` ``.
-- **`"NAME" not found` in a string, or a string that fails to parse.** A `${...}` in a backtick string is a Dang expression, and double quotes hold one line. See [Strings](#strings).
-- **A `Void` function must end in `null`.** A `Void` function usually calls `.sync` on a container or service to force evaluation, then returns `null` as its final expression.
-- **Changeset not written.** `dagger module init`, module client commands, and `dagger generate` present a [changeset](../../using/generating.mdx). Review and apply it to write the files, or pass `-y` to apply it without the prompt. A headless run fails with `interactive prompts are unavailable in report mode` until it does.
-- **Stale generation expectations.** Dang has no client codegen, so there are no generated bindings to regenerate. If a tutorial tells you to commit generated SDK files, skip that step.
+- **Module not found.** Check `dagger module list`. For a custom path, run `dagger module install ./tools/lint` or use `dagger api call -m ./tools/lint` for one command
+- **SDK not found.** Install `dagger.io/sdk/dang`, then check `dagger sdk list`
+- **Parser or type errors.** Check non-null markers and the final expression in each function. Verify that referenced types exist and the syntax matches the [Dang language version](#engine-version)
+- **Missing type or enum.** Declare public types, enums and interfaces at the top level of a source file
+- **Incompatible enum and string types.** Convert the enum with a template string such as `` `${severity}` ``
+- **Unknown name in a string.** Dang evaluates `${...}` in interpolated strings. For shell variables, see [Strings](#strings)
+- **Unexpected result in a `Void` function.** Force container execution with `.sync` and end the body with `null`
+- **Changeset not written.** Confirm the diff interactively or supply `-y` to `module init`, client changes and `dagger generate` in headless runs
+- **Missing dependency.** From the module directory, run `dagger module client scope --sdk=dang` and `dagger module client list --sdk=dang`. Check the name under `imports.Dagger.modules` in `dang.toml` or in `[[dependencies]]` in a [legacy runtime manifest](#native-manifest). There is no generated client to import
 
 ## Next steps
 

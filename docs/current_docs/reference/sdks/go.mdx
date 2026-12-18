@@ -1,607 +1,516 @@
 ---
 title: "Go SDK"
 slug: /reference/sdks/go
-description: "Develop Dagger modules in Go: create modules with the Go SDK module, define objects and functions, manage dependencies, regenerate bindings, and ship releases."
+description: "Develop Dagger modules in Go with the shared core library, generated dependency clients and a Dang entrypoint. Define functions, run checks and publish a module."
 ---
 
 # Go SDK
 
-The Go SDK lets you write Dagger modules in Go. You define plain Go structs and methods; the SDK turns them into Dagger objects and functions that anyone can call from the CLI, from another module, or over the API. In return, your module gets a generated, fully-typed Go client (`dag`) for the entire Dagger API: containers, directories, files, secrets, services, and every module you depend on.
+The Go SDK exposes Go structs as Dagger objects and their exported methods as functions. Import `dagger.io/dagger/core` for the [core API](../api/index.mdx). Each [module dependency](#module-dependencies) gets a separate Go package with its own constructor.
 
-This page is a standalone guide to the Go SDK. It assumes you already understand the platform concepts covered in the [SDKs overview](./index.mdx):
-
-- [Types](../api/index.mdx) explains how SDK types map to the Dagger API
-- [Generating code](../../using/generating.mdx) explains how generators and tooling return diffs for you to apply
-
-A useful, reusable module provides at least one of the three first-class function types: a **check**, a **generator**, or a **service**. See [Checks, generators, services, directives, and ignore patterns](#checks-generators-services-directives-and-ignore-patterns) for the Go syntax.
-
-The Go SDK is itself a Dagger module, `dagger.io/sdk/go`. Install it into your workspace once, then scaffold, generate, and maintain Go modules with Dagger's module commands:
-
-```shell
-# Install the Go SDK into your workspace (once)
-dagger module install dagger.io/sdk/go
-
-# Create a Go module
-dagger module init go --name my-module
-```
+For the development workflow across languages, see the [SDKs overview](./index.mdx).
 
 ## Create a module
 
-:::note
-Run these commands from inside a Git repository. That's where the new module is created.
-:::
-
-Install the Go SDK into your workspace, then create a new module:
+Run these commands at the root of a Git repository with the [Dagger CLI](../../getting-started/install.mdx) and access to a Dagger Engine. Dagger runs the Go toolchain in containers. Local builds, tests and editor tooling for this starter use Go 1.27 or later.
 
 ```shell
 dagger module install dagger.io/sdk/go
-dagger module init go --name my-module
+dagger module init go --name build-tools -y
 ```
 
-`dagger module init` returns a [changeset](../../using/generating.mdx), a structured diff of the files to create. Dagger shows you the changeset to review before anything is written to disk.
+Install the SDK once per workspace. Installation updates the active `dagger.toml` or creates one at the workspace root. Use `dagger module install --here dagger.io/sdk/go` to create a config in the current subdirectory instead. Dagger records resolved versions in `dagger.lock`.
 
-:::tip
-If the repository does not have a `dagger.toml` yet, use `dagger module install --here dagger.io/sdk/go` to create it in the current directory.
-:::
+Initialization returns a [changeset](../../using/generating.mdx) with the starter, generated files and workspace registration. Review and accept it interactively or use `-y` (`--auto-apply`) to write the files without prompting. Use `--no-apply` to preview only. A coding agent must choose explicitly. Use `-y` to apply changes in non-interactive runs.
 
 ### Where the module is created
 
-By default, `dagger module init go` places the new module beside the `dagger.toml`
-it is editing:
+The default location is `.dagger/modules/<name>` beside the active `dagger.toml`. The example installs `build-tools` by name and registers its directory as a Go module scope for generation. It leaves the workspace main module unchanged.
 
+```toml title="dagger.toml"
+# Dagger workspace configuration
+# Install modules with: dagger module install <module>
+# Example:
+#   dagger module install dagger.io/linux/wolfi
+
+[modules]
+
+[modules.go-sdk]
+source = "dagger.io/sdk/go"
+
+[sdks.go]
+module = "go-sdk"
+
+[modules.build-tools]
+source = ".dagger/modules/build-tools"
+
+[sdks.go.scopes.".dagger/modules/build-tools"]
+is-module = true
+name = "build-tools"
 ```
-<dagger.toml directory>/.dagger/modules/<name>
-```
 
-That is the workspace root unless the config lives in a subdirectory, as it does
-when several projects share one repository.
+| Init options | Location and name | Automatic registration |
+|---|---|---|
+| Neither `--name` nor `--path` | Default location, name inferred from the config directory or workspace root with `-dev` appended | Go scope, installed as main |
+| `--name build-tools` | `.dagger/modules/build-tools` beside the config | Go scope, installed by name |
+| `--path ci` | `ci` under the current directory, named `ci` unless `--name` overrides it | Go scope only |
 
-Pass `--path` to choose a different location. It is relative to your current directory, like any other path you type; a leading `/` means the workspace root.
+A leading `/` in `--path` starts at the workspace root. Pass `--install` to install a custom path or run `dagger module install ./ci` later. Use `--install=false` for a scope only.
 
-```shell
-dagger module init go --name my-module --path ci     # ./ci
-dagger module init go --name my-module --path /ci    # <workspace root>/ci
-```
+If the workspace already has a main module, pass `--name` to add another module or `--main=false` to suppress automatic main selection. Explicit `--main` installs and selects the module as main, so it conflicts with `--install=false`.
 
-A custom path is registered as a module authored by the SDK, but is not automatically installed as a callable workspace module. Use `dagger module install ./ci` to install it too.
-
-Pass `--template legacy` to use the Go SDK's legacy starter:
-
-```shell
-dagger module init go --name my-module --template legacy
-```
-
-List the Go SDK's module initialization options with:
-
-```shell
-dagger module init go --help
-```
+`dagger module init go --help` lists the installed SDK's settings. The `default` template includes a constructor and a container function. `--template empty` starts with just the package and main object in `main.go`. The [legacy template](#legacy-modules) requires different settings.
 
 ### Resulting file layout
 
-Once initialized and generated, a Go module looks like this:
+With Go SDK v1.13.0, the commands above produce these files in a new repository.
 
 ```text
-my-module/
-├── dagger-module.toml
-├── go.mod
-├── go.sum
-├── main.go                       # your code
-├── dagger.gen.go                 # generated: top-level helpers
-├── .gitattributes                # marks generated files for linguist
-├── .gitignore                    # ignores local-only files such as .env
-└── internal/
-    └── dagger/                   # generated: the typed Dagger client
-        ├── dagger.gen.go
-        ├── my-module.gen.go
-        └── core/
-            ├── core.gen.go
-            └── my-module.gen.go
+.
+├── dagger.toml                         # workspace configuration
+├── dagger.lock                         # workspace lockfile
+└── .dagger/modules/build-tools/
+    ├── main.go                         # starter source to edit
+    ├── go.mod                          # Go module and requirements
+    ├── go.sum                          # Go dependency checksums
+    ├── dagger-module.toml              # generated module manifest
+    ├── .dagger-generated.json          # generated file checksums
+    ├── dagger.gen.go                   # generated object codecs and dispatch
+    ├── cmd/build-tools-dispatch/
+    │   └── main.go                     # generated executable source
+    └── internal/dagger/
+        ├── dagger.gen.go               # generated client support
+        └── entrypoint/
+            ├── main.dang               # generated API and runner
+            └── dang.toml               # generated Dang and API versions
 ```
 
-:::note
-`dagger module init` writes `dagger-module.toml` and `main.go`, updates the workspace config, and runs the Go SDK's generator for the new module, so `go.mod`, `go.sum`, and the generated Go files shown above are part of the same changeset. Commit the generated Go files along with the rest of the module. Dagger needs the generated client to load the module, both from your local checkout and from a Git reference.
-:::
+Commit all the files shown, including the hidden checksum file. Commit generated dependency clients when added. Dagger needs the generated entrypoint to load the module from a checkout or Git reference. Keep build binaries, local secrets such as `.env` and tool caches out of Git. This starter creates neither `.gitignore` nor `.gitattributes`.
 
-The module config records the runtime separately from the SDK that authors it:
+Go downloads `dagger.io/dagger` and the other requirements into the Go module cache. With unified clients, the module and its dependency packages share the published core types. The SDK generates only the support code needed locally.
 
-```toml title="dagger-module.toml" template
-name = "my-module"
-engineVersion = "v{{ version }}"
+```toml title="dagger-module.toml"
+name = "build-tools"
+include = []
 
-[runtime]
-source = "go"
+[entrypoint]
+kind = "dang"
+source = "./internal/dagger/entrypoint"
+
+[[dependencies]]
+name = "go"
+source = "github.com/dagger/go@f69d10fa111c67caf715581f36918ccf72bb0dc0"
 ```
 
-`runtime.source = "go"` tells the engine to use the Go runtime. The workspace's `dagger.toml` records the SDK under `sdks.go` and records the module path as one of its scopes. That scope is how Go binding generation discovers the module. The generated files in `dagger.gen.go` and `internal/` are not handwritten; see [Regenerate bindings](#regenerate-bindings-and-generated-files).
+The engine reads the schema from `main.dang` without executing Go code. For a call, the entrypoint uses the pinned `go` build module in the [manifest](../config-files/dagger-module-toml.mdx) to compile the dispatch command. That command decodes the request and invokes `DaggerDispatch` in `dagger.gen.go` to call the constructor or method.
 
 ## Define objects and functions
 
-A Go module is an ordinary Go package named `main`. The **main object** is a struct whose name matches your module (Dagger PascalCases the module name): a module named `my-module` has a `MyModule` struct. Every **exported method** on that struct becomes a callable Dagger Function.
+The starter uses an importable package, `build_tools`, in the Go module `dagger/build-tools`. The dispatch command imports that package. The SDK also supports `package main` with a `go.mod` in the module directory. In that case generation puts the command in `dagger.dispatch.gen.go` alongside the module code. Leave the executable's `main` function to the SDK.
 
 ```go title="main.go"
-// A simple example module to say hello.
-
-// Further documentation for the module here.
-
-package main
+package build_tools
 
 import (
-	"fmt"
-	"strings"
+	"dagger.io/dagger/core"
 )
 
-type MyModule struct{}
+type BuildTools struct {
+	// Image the build runs on.
+	BaseImageAddress string
 
-// Return a greeting.
-func (m *MyModule) Hello(
-	// Who to greet
-	name string,
-	// The greeting to display
-	greeting string,
-) string {
-	return fmt.Sprintf("%s, %s!", greeting, name)
+	// +private
+	Source *core.Directory
 }
 
-// Return a loud greeting.
-func (m *MyModule) LoudHello(
-	// Who to greet
-	name string,
-	// The greeting to display
-	greeting string,
-) string {
-	out := fmt.Sprintf("%s, %s!", greeting, name)
-	return strings.ToUpper(out)
+func New(
+	ws *core.Workspace,
+	// +default="alpine:3.21"
+	baseImageAddress string,
+) *BuildTools {
+	return &BuildTools{
+		BaseImageAddress: baseImageAddress,
+		Source: ws.Directory("/", core.WorkspaceDirectoryOpts{
+			Exclude: []string{"**/.git", "**/.dagger", "**/vendor"},
+		}),
+	}
+}
+
+// A container with the source mounted, ready to build on.
+func (m *BuildTools) Container() *core.Container {
+	return core.NewContainer().
+		From(m.BaseImageAddress).
+		WithDirectory("/src", m.Source).
+		WithWorkdir("/src")
 }
 ```
 
-Key rules:
-
-- The package is always `package main`.
-- Method receivers may be value (`func (m MyModule)`) or pointer (`func (m *MyModule)`). Be consistent within a type.
-- **Exported** (capitalized) methods become Dagger Functions. Unexported methods are private Go helpers, invisible to callers.
-- The first parameter may be a `context.Context`; it does not appear as a Dagger argument and is supplied by the runtime.
-- A method may return an error as its last value; a non-nil error fails the function.
-
-Call your functions exactly like any other installed module, by its install name. The workspace's main module is called without a name, and `-m <path>` loads a module by path for one command:
-
-```shell
-dagger api call my-module hello --name=World --greeting=Hello
-# Hello, World!
-
-dagger api call my-module loud-hello --name=World --greeting=Hello
-# HELLO, WORLD!
-```
-
-Go method and argument names are converted to kebab-case on the CLI (`LoudHello` → `loud-hello`, `name` → `--name`).
+The main object's name is the PascalCase form of the module name, here `BuildTools`. Exported methods can have pointer or value receivers. Keep helper methods unexported. CLI names use kebab case, so `BaseImageAddress` becomes `base-image-address`.
 
 ### The constructor
 
-If you define a `New` function in the same package, it becomes the module's **constructor**. Its arguments become arguments of the main object, and its return value is the initialized main object. Use it for module-wide configuration and shared state.
+The package-level `New` function initializes the main object. The CLI supplies `ws` from the current workspace. The starter stores a filtered `*core.Directory` for later calls. Exported fields carry state between calls. `// +private` keeps `Source` in that state while hiding it from the public API.
 
-A common pattern is to accept a `*dagger.Workspace` so the module can read the project it runs against (see [Workspace inputs](#workspace-inputs)). Dagger auto-populates it from the current workspace, and content is pulled lazily, so you store the project directory once and reuse it:
+Pass constructor arguments before the first method. The first command returns `/src`. The second overrides the default image.
 
-```go title="main.go"
-package main
+```shell
+dagger api call build-tools container workdir
+dagger api call build-tools --base-image-address=alpine:3.22 base-image-address
+```
+
+Omit the install name for the workspace main module. To load a module by path for one call, use `dagger -m ./.dagger/modules/build-tools api call container workdir`.
+
+The following examples add files beside the starter's `main.go`. Keep the starter in place. After adding or changing functions, run `dagger generate -y` before calling them. Run Dagger commands from the workspace root unless a different directory is specified.
+
+## Arguments and return values
+
+An initial `context.Context` is supplied by the runtime and stays out of the public arguments. A method can return a value, a value and an `error`, or only an `error`. A non-nil error fails the call.
+
+| Go type | Dagger type |
+|---|---|
+| `string`, `int`, `float64`, `bool` | `String`, `Int`, `Float`, `Boolean` |
+| `[]T` | List of `T` |
+| `*core.Workspace` | `Workspace` input |
+| `*core.Directory`, `*core.File` | `Directory`, `File` |
+| `*core.Container`, `*core.Service` | `Container`, `Service` |
+| `*core.Secret` | `Secret` |
+| `*core.Changeset` | `Changeset` |
+| Custom struct or pointer to it | Module object |
+| Named string type with typed constants | Enum |
+
+### Documentation
+
+A package comment documents the module. Comments on types, fields, methods and parameters describe the corresponding API elements. Inspect the generated documentation with `dagger api functions build-tools` and `dagger api call build-tools container --help`.
+
+### Optional and default arguments
+
+Arguments are required by default. Use `// +default` with a JSON value to supply a default. Use `// +optional` to accept the Go zero value when omitted.
+
+```go title="hello.go"
+package build_tools
+
+import "strings"
+
+// Return a greeting.
+func (m *BuildTools) Hello(
+	// Who to greet.
+	// +default="world"
+	name string,
+	// Use uppercase letters.
+	// +optional
+	loud bool,
+) string {
+	message := "Hello, " + name + "!"
+	if loud {
+		return strings.ToUpper(message)
+	}
+	return message
+}
+```
+
+```shell
+dagger api call build-tools hello
+dagger api call build-tools hello --name=team --loud
+```
+
+### Nullability
+
+Core objects use pointers even for required arguments. Mark a parameter such as `token *core.Secret` with `// +optional` and check for `nil` before using it if the caller can omit it. A required object result must have a value. Return an error if the function cannot produce one.
+
+### Enums
+
+Use a named string type and typed constants to restrict the accepted values. The CLI validates the severity before running the scanner.
+
+```go title="scan.go"
+package build_tools
 
 import (
 	"context"
 
-	"dagger/my-module/internal/dagger"
+	"dagger.io/dagger/core"
 )
 
-type MyModule struct {
-	Source *dagger.Directory
-}
-
-func New(
-	// The current workspace, auto-populated by Dagger.
-	ws *dagger.Workspace,
-) *MyModule {
-	return &MyModule{
-		// Read the workspace root; nothing is uploaded until a function uses it.
-		Source: ws.Directory("/"),
-	}
-}
-
-func (m *MyModule) Foo(ctx context.Context) ([]string, error) {
-	return dag.Container().
-		From("alpine:latest").
-		WithMountedDirectory("/app", m.Source).
-		Directory("/app").
-		Entries(ctx)
-}
-```
-
-Exported struct fields (like `Source` above) are part of the object's state and are serialized between functions in a chain. To keep a field present in Go but hidden from the API, mark it private to Dagger with a `+private` comment:
-
-```go
-type LintRun struct {
-	// +private
-	Source *dagger.Directory
-}
-```
-
-## Arguments and return values
-
-Dagger derives a function's argument and return types from the Go signature. The mapping is:
-
-| Go type | Dagger type |
-|---|---|
-| `string` | `String` |
-| `int` | `Int` |
-| `float64` | `Float` |
-| `bool` | `Boolean` |
-| `[]T` | `[T]` (list) |
-| `*dagger.Directory` | `Directory` |
-| `*dagger.File` | `File` |
-| `*dagger.Container` | `Container` |
-| `*dagger.Secret` | `Secret` |
-| `*dagger.Service` | `Service` |
-| a custom struct `T` | object `T` |
-| a custom `string` type with consts | enum |
-
-### Documentation
-
-Doc comments become API documentation, surfaced in `dagger api functions` and `dagger api call --help`. A comment directly above a method documents the function; a comment directly above a parameter documents that argument; a comment above the `package main` declaration documents the whole module.
-
-```go
-// Return a greeting.
-func (m *MyModule) Hello(
-	// Who to greet
-	name string,
-) string {
-	return fmt.Sprintf("Hello, %s!", name)
-}
-```
-
-### Optional and default arguments
-
-Dagger arguments are required by default. Make one optional, or give it a default, with a magic comment on the parameter:
-
-```go title="optional"
-func (m *MyModule) Hello(
-	ctx context.Context,
-	// +optional
-	name string,
-) (string, error) {
-	if name != "" {
-		return fmt.Sprintf("Hello, %s", name), nil
-	}
-	return "Hello, world", nil
-}
-```
-
-```go title="default value"
-func (m *MyModule) Hello(
-	ctx context.Context,
-	// +default="world"
-	name string,
-) (string, error) {
-	return fmt.Sprintf("Hello, %s", name), nil
-}
-```
-
-- `+optional` makes the argument optional. For scalar types it defaults to the Go zero value; for pointer types (`*dagger.Directory`, etc.) it defaults to `nil`, so you can detect "not passed."
-- `+default="..."` makes the argument optional and supplies a default value when the caller omits it.
-
-### Nullability
-
-Use a pointer to a core type (e.g. `*dagger.Secret`) when an argument or return value may be absent. A `nil` pointer corresponds to a null/omitted value. Non-pointer scalars (`string`, `int`, `bool`) are always present.
-
-### Enums
-
-Model a closed set of string values as a named `string` type with a block of typed constants. Dagger turns it into an enum and validates inputs:
-
-```go title="main.go"
-package main
-
-import "context"
-
-type MyModule struct{}
-
-// Vulnerability severity levels
+// Vulnerability severity.
 type Severity string
 
 const (
-	// Undetermined risk; analyze further.
-	Unknown Severity = "UNKNOWN"
-
-	// Minimal risk; routine fix.
-	Low Severity = "LOW"
-
-	// Moderate risk; timely fix.
-	Medium Severity = "MEDIUM"
-
-	// Serious risk; quick fix needed.
-	High Severity = "HIGH"
-
-	// Severe risk; immediate action.
+	Unknown  Severity = "UNKNOWN"
+	Low      Severity = "LOW"
+	Medium   Severity = "MEDIUM"
+	High     Severity = "HIGH"
 	Critical Severity = "CRITICAL"
 )
 
-func (m *MyModule) Scan(ctx context.Context, ref string, severity Severity) (string, error) {
-	return dag.Container().
-		From("aquasec/trivy:0.50.4").
-		WithExec([]string{
-			"trivy", "image",
-			"--severity=" + string(severity),
-			ref,
-		}).Stdout(ctx)
+// Scan an image with Trivy.
+func (m *BuildTools) Scan(
+	ctx context.Context,
+	// Image address.
+	ref string,
+	// Severity to report.
+	severity Severity,
+) (string, error) {
+	return core.NewContainer().
+		From("aquasec/trivy:0.69.3").
+		WithExec([]string{"trivy", "image", "--severity", string(severity), ref}).
+		Stdout(ctx)
 }
 ```
 
-Passing a value outside the enum produces a clear error listing the allowed choices:
-
 ```shell
-dagger api call my-module scan --ref=alpine:latest --severity=FOO
-# Error: value should be one of UNKNOWN, LOW, MEDIUM, HIGH, CRITICAL
+dagger api call build-tools scan --ref=alpine:3.21 --severity=HIGH
 ```
 
 ### Custom object types
 
-Return a struct to expose a custom object. Exported fields become readable values, and exported methods on the type become chainable functions. Dagger prefixes custom type names with the module name in the API schema (e.g. `MyModuleOrganization`) to avoid collisions:
+An exported field becomes a readable value. An exported method on a returned object becomes a chainable function. Dagger prefixes module-defined object names in the schema, for example `BuildToolsOrganization`.
 
-```go title="main.go"
-package main
+```go title="organization.go"
+package build_tools
 
-import "dagger/my-module/internal/dagger"
-
-type MyModule struct{}
-
-func (module *MyModule) DaggerOrganization() *Organization {
-	url := "https://github.com/dagger"
-	return &Organization{
-		URL:          url,
-		Repositories: []*dagger.GitRepository{dag.Git(url + "/dagger")},
-		Members: []*Account{
-			{"jane", "jane@example.com"},
-			{"john", "john@example.com"},
-		},
-	}
-}
+import "dagger.io/dagger/core"
 
 type Organization struct {
 	URL          string
-	Repositories []*dagger.GitRepository
+	Repositories []*core.GitRepository
 	Members      []*Account
 }
 
 type Account struct {
 	Username string
-	Email    string
 }
 
-func (account *Account) URL() string {
-	return "https://github.com/" + account.Username
+// Return the member's GitHub profile.
+func (a Account) URL() string {
+	return "https://github.com/" + a.Username
+}
+
+// Return an organization with sample members.
+func (m *BuildTools) Organization() *Organization {
+	url := "https://github.com/dagger"
+	return &Organization{
+		URL:          url,
+		Repositories: []*core.GitRepository{core.Git(url + "/dagger")},
+		Members:      []*Account{{Username: "jane"}, {Username: "john"}},
+	}
 }
 ```
-
-This enables chaining on the CLI and API:
 
 ```shell
-dagger api call my-module dagger-organization members url
+dagger api call build-tools organization members url
 ```
 
-### Interfaces
+### Interfaces {#interfaces}
 
-Interfaces let your module accept arbitrary objects from other modules without depending on their concrete types. Declare a Go interface that embeds `DaggerObject` and lists the functions you need; any object that provides matching functions can be passed in:
+An interface accepts objects from other modules that provide the listed functions. Embed `core.DaggerObject` so the SDK can generate the interface client. Here `Report` returns a lazy file handle. `Contents` reads the file and can return an error.
 
-```go title="main.go"
-package main
+```go title="reporter.go"
+package build_tools
 
 import (
 	"context"
-	"dagger/my-module/internal/dagger"
+
+	"dagger.io/dagger/core"
 )
 
-type MyModule struct{}
-
-type Fooer interface {
-	DaggerObject
-	Foo(ctx context.Context, bar int) (string, error)
+type Reporter interface {
+	core.DaggerObject
+	Report() *core.File
 }
 
-func (m *MyModule) Foo(ctx context.Context, fooer Fooer) (string, error) {
-	return fooer.Foo(ctx, 42)
+// Read a report from another module.
+func (m *BuildTools) ReadReport(
+	ctx context.Context,
+	// Object that produces a report file.
+	reporter Reporter,
+) (string, error) {
+	return reporter.Report().Contents(ctx)
 }
 ```
 
-The `DaggerObject` marker (provided by the generated client) is required so Dagger knows this interface describes a Dagger object rather than a plain Go interface.
+Pass the implementing object's ID through the GraphQL API. For example, `ReadReport` accepts the `LintRun` object from the [Ruff wrapper](#a-larger-example). The CLI skips functions that take interface arguments.
 
 ## Working with core Dagger types
 
-The generated client exposes the entire Dagger API through a package-level variable named `dag`. You use it to build containers, mount directories and files, handle secrets, and run services. Core types live in the `internal/dagger` package, imported as `dagger`.
-
 ### Containers
 
-Each builder method returns a new, immutable `*dagger.Container`. Nothing mutates in place, and every step is content-addressed and cached automatically.
+`core.NewContainer()` creates a container on the shared Dagger session. Each builder method returns a new value. A read such as `Stdout(ctx)` or an explicit `Sync(ctx)` evaluates the result.
 
-```go
-package main
+This build assumes a Node.js project with a `package-lock.json` and a `build` script at the workspace root.
 
-import (
-	"dagger/my-module/internal/dagger"
-)
+```go title="build.go"
+package build_tools
 
-type MyModule struct{}
+import "dagger.io/dagger/core"
 
-// Build and return a container
-func (m *MyModule) Build(source *dagger.Directory) *dagger.Container {
-	return dag.Container().
-		From("node:20").
-		WithDirectory("/app", source).
+// Build the Node.js project at the workspace root.
+func (m *BuildTools) Build() *core.Container {
+	return core.NewContainer().
+		From("node:24-alpine").
+		WithDirectory("/app", m.Source, core.ContainerWithDirectoryOpts{
+			Exclude: []string{"node_modules", "dist"},
+		}).
 		WithWorkdir("/app").
-		WithExec([]string{"npm", "install"}).
+		WithExec([]string{"npm", "ci"}).
 		WithExec([]string{"npm", "run", "build"})
 }
+```
+
+```shell
+dagger api call build-tools build sync
 ```
 
 ### Directories and files
 
-`*dagger.Directory` and `*dagger.File` are first-class, "just-in-time" artifacts you can accept as arguments, produce as return values, mount into containers, and export to the host. Some builder methods take an options struct for less-common parameters. For example, `WithDirectory` accepts `dagger.ContainerWithDirectoryOpts`:
+Accept or return `*core.Directory` and `*core.File` to pass filesystem content between functions. `WithDirectory` copies content into a container. `WithMountedDirectory` makes it available as a mount. Required parameters are positional. Optional parameters use an options struct such as `core.ContainerWithDirectoryOpts` in `Build`.
 
-```go
-func (m *MyModule) CopyDirectoryWithExclusions(
-	ctx context.Context,
-	// Source directory
-	source *dagger.Directory,
-	// Exclusion pattern
-	// +optional
-	exclude []string,
-) *dagger.Container {
-	return dag.Container().
-		From("alpine:latest").
-		WithDirectory("/src", source, dagger.ContainerWithDirectoryOpts{Exclude: exclude})
-}
-```
-
-The pattern is consistent. Required parameters are positional Go arguments, and optional ones live in a generated `XxxOpts` struct.
+Use `--output` to save a returned file or directory locally. To propose edits to the workspace, return a [changeset](#generators).
 
 ### Workspace inputs {#workspace-inputs}
 
-When a module needs to read the user's project, it takes a `*dagger.Workspace` argument, almost always on the **constructor**. That is how it reaches the source tree, config files, and lockfiles. You don't pass it. Dagger **auto-populates** it from the current workspace, and nothing is uploaded up front. Project content is pulled **lazily, on demand** when a function actually reads a path, so a module can declare access to the whole workspace cheaply and only pay for what it touches.
+Declare a `*core.Workspace` argument on a constructor or method. The CLI supplies it automatically. In a direct GraphQL query, pass the ID of `currentWorkspace`. Store the resulting directory or file on an object instead of storing the workspace itself. Dagger reads project content on demand.
 
-```go title="main.go"
-package main
+| Call on `ws *core.Workspace` | Result |
+|---|---|
+| `ws.Directory(path, opts...)` with `core.WorkspaceDirectoryOpts` | `*core.Directory` |
+| `ws.File(path)` | `*core.File` |
+| `ws.FindUp(ctx, name, opts...)` with `core.WorkspaceFindUpOpts` | `(string, error)` |
 
-import (
-	"dagger/my-module/internal/dagger"
-)
+Paths starting with `/` resolve from the workspace root. Relative paths start at the workspace working directory. `FindUp` searches from `.` or the specified `From` path up to the workspace boundary. It returns the absolute workspace path of the first match.
 
-type MyModule struct {
-	Source *dagger.Directory
-}
+Use a path default on a file or directory argument when the caller should be able to substitute another input.
 
-func New(
-	// The current workspace, auto-populated by Dagger.
-	ws *dagger.Workspace,
-) *MyModule {
-	return &MyModule{
-		// Pull the workspace root as a Directory (lazy, no upload yet).
-		Source: ws.Directory("/"),
-	}
-}
-
-// Functions reuse the pulled Directory like any other.
-func (m *MyModule) Build() *dagger.Container {
-	return dag.Container().
-		From("node:20").
-		WithDirectory("/app", m.Source).
-		WithWorkdir("/app").
-		WithExec([]string{"npm", "install"}).
-		WithExec([]string{"npm", "run", "build"})
-}
-```
-
-The `Workspace` client type exposes accessors for reading project content:
-
-| Accessor | Signature | Returns |
-|---|---|---|
-| `Directory` | `ws.Directory(path string, opts ...dagger.WorkspaceDirectoryOpts) *dagger.Directory` | a `Directory` at `path` |
-| `File` | `ws.File(path string) *dagger.File` | a `File` at `path` |
-| `FindUp` | `ws.FindUp(ctx, name string, opts ...dagger.WorkspaceFindUpOpts) (string, error)` | the workspace path of `name`, searching upward |
-
-**Path resolution.** A **relative** path resolves from the workspace's current working directory; an **absolute** path (starting with `/`) resolves from the workspace root (boundary). So `ws.Directory("/")` is the whole project root, while `ws.Directory(".")` is wherever the user invoked Dagger from.
-
-**Excluding files.** `Directory` takes a `dagger.WorkspaceDirectoryOpts` options struct to filter what gets pulled. Tight filters matter for cache efficiency, since loading less means fewer cache invalidations:
-
-```go
-func New(ws *dagger.Workspace) *MyModule {
-	return &MyModule{
-		Source: ws.Directory("/", dagger.WorkspaceDirectoryOpts{
-			Exclude:   []string{"node_modules", ".git", "dist"},
-			// Include:   []string{"app/", "package.*"}, // allowlist instead
-			// Gitignore: true,                          // apply .gitignore rules
-		}),
-	}
-}
-```
-
-`FindUp` walks up from a start path (relative paths resolve from the workspace cwd; pass `dagger.WorkspaceFindUpOpts{From: "..."}` to change it) and returns the absolute workspace path of the first match, stopping at the workspace boundary. Use it to locate a project root marker such as `package.json` or `go.mod`.
-
-:::tip
-To use the current workspace, declare a `*dagger.Workspace` argument on the module constructor or function. Dagger injects it automatically and omits it from the CLI arguments.
-:::
-
-### Secrets
-
-Accept sensitive values as `*dagger.Secret`, never as plain strings. Dagger scrubs secret plaintext from logs, caches, and crash reports:
-
-```go
-package main
+```go title="inputs.go"
+package build_tools
 
 import (
 	"context"
-	"dagger/my-module/internal/dagger"
+
+	"dagger.io/dagger/core"
 )
 
-type MyModule struct{}
-
-// Query the GitHub API
-func (m *MyModule) GithubApi(
+// Locate the nearest workspace configuration.
+func (m *BuildTools) ConfigPath(
 	ctx context.Context,
-	// GitHub API token
-	token *dagger.Secret,
+	// Current workspace.
+	ws *core.Workspace,
 ) (string, error) {
-	return dag.Container().
-		From("alpine:3.17").
-		WithSecretVariable("GITHUB_API_TOKEN", token).
-		WithExec([]string{"apk", "add", "curl"}).
-		WithExec([]string{"sh", "-c", `curl "https://api.github.com/repos/dagger/dagger/issues" --header "Authorization: Bearer $GITHUB_API_TOKEN"`}).
-		Stdout(ctx)
+	return ws.FindUp(ctx, "dagger.toml", core.WorkspaceFindUpOpts{From: "."})
+}
+
+// Return source files for packaging.
+func (m *BuildTools) Archive(
+	// Project source.
+	// +defaultPath="/"
+	// +ignore=[".git", ".dagger", "node_modules"]
+	source *core.Directory,
+) *core.Directory {
+	return source
 }
 ```
 
-Callers supply secrets through providers on the CLI:
+```shell
+dagger api call build-tools config-path
+dagger api call build-tools archive entries
+```
+
+### Secrets
+
+Accept a `*core.Secret` and pass it to the process that needs it. `WithSecretVariable` makes the secret available in the container. Avoid printing the value or including it in an output file.
+
+```go title="secret.go"
+package build_tools
+
+import (
+	"context"
+
+	"dagger.io/dagger/core"
+)
+
+// Verify that the build receives a nonempty token.
+func (m *BuildTools) VerifyToken(
+	ctx context.Context,
+	// Token supplied by the caller.
+	token *core.Secret,
+) error {
+	_, err := m.Container().
+		WithSecretVariable("BUILD_TOKEN", token).
+		WithExec([]string{"sh", "-c", `test -n "$BUILD_TOKEN"`}).
+		Sync(ctx)
+	return err
+}
+```
+
+Choose a provider for the token. These alternatives read an environment variable, a local file, the output of a command or a 1Password field.
+
+Keep the token file outside the workspace. The starter copies workspace files into `/src` even if Git ignores them. A token file copied this way can end up in the build cache as plaintext.
 
 ```shell
-dagger api call my-module github-api --token=env://GITHUB_TOKEN     # environment variable
-dagger api call my-module github-api --token=file://./token.txt      # file
-dagger api call my-module github-api --token="cmd://gh auth token"   # command output
-dagger api call my-module github-api --token=op://vault/item/field # 1Password
+dagger api call build-tools verify-token --token=env://BUILD_TOKEN
+dagger api call build-tools verify-token --token="file://$HOME/.config/build-tools/token.txt"
+dagger api call build-tools verify-token --token="cmd://gh auth token"
+dagger api call build-tools verify-token --token=op://vault/item/field
 ```
 
 ### Services
 
-Return `*dagger.Service` to expose a long-running service, and bind it into other containers with `WithServiceBinding`. Services are content-addressed, so a given definition always gets the same hostname, with no port conflicts:
+Return a `*core.Service` to expose a long-running process. `WithServiceBinding` gives another container access to it by name. Here `Get` can reach `www` without publishing a host port.
 
-```go
-package main
+```go title="web.go"
+package build_tools
 
 import (
 	"context"
-	"dagger/my-module/internal/dagger"
+
+	"dagger.io/dagger/core"
 )
 
-type MyModule struct{}
-
-// Start and return an HTTP service
-func (m *MyModule) HttpService() *dagger.Service {
-	return dag.Container().
-		From("python").
+// Serve a test page on port 8080.
+func (m *BuildTools) Web() *core.Service {
+	return core.NewContainer().
+		From("python:3.13-alpine").
 		WithWorkdir("/srv").
 		WithNewFile("index.html", "Hello, world!").
 		WithExposedPort(8080).
-		AsService(dagger.ContainerAsServiceOpts{Args: []string{"python", "-m", "http.server", "8080"}})
+		AsService(core.ContainerAsServiceOpts{
+			Args: []string{"python", "-m", "http.server", "8080"},
+		})
 }
 
-// Send a request to an HTTP service and return the response
-func (m *MyModule) Get(ctx context.Context) (string, error) {
-	return dag.Container().
-		From("alpine").
-		WithServiceBinding("www", m.HttpService()).
-		WithExec([]string{"wget", "-O-", "http://www:8080"}).
+// Fetch the page over the service binding.
+func (m *BuildTools) Get(ctx context.Context) (string, error) {
+	return m.Container().
+		WithServiceBinding("www", m.Web()).
+		WithExec([]string{"wget", "-qO-", "http://www:8080"}).
 		Stdout(ctx)
 }
 ```
 
+```shell
+dagger api call build-tools get
+```
+
 ### Read two results concurrently
 
-`dagger check` already runs independent checks in parallel. Inside a single function, start independent reads before waiting for either result. For example, this module function reads two report files and returns their contents in argument order. Add `golang.org/x/sync/errgroup` to the module with `go get golang.org/x/sync/errgroup` and import it alongside `context`.
+Independent checks already run in parallel. Within one function, use `errgroup` to read independent files concurrently. The starter already requires `golang.org/x/sync` indirectly. Regeneration makes it a direct requirement after adding this file.
 
-```go
-func (m *MyModule) Reports(ctx context.Context, lint, test *dagger.File) ([]string, error) {
+```go title="reports.go"
+package build_tools
+
+import (
+	"context"
+
+	"dagger.io/dagger/core"
+	"golang.org/x/sync/errgroup"
+)
+
+// Read two reports in parallel.
+func (m *BuildTools) Reports(
+	ctx context.Context,
+	// Linter output.
+	lint *core.File,
+	// Test output.
+	test *core.File,
+) ([]string, error) {
 	group, ctx := errgroup.WithContext(ctx)
 	var lintText, testText string
 	group.Go(func() error {
@@ -621,229 +530,276 @@ func (m *MyModule) Reports(ctx context.Context, lint, test *dagger.File) ([]stri
 }
 ```
 
-Each goroutine writes a separate result. If either read fails, the group cancels the other read's context. `Wait` waits for both to finish and returns the first error.
+Each goroutine writes a separate result. The first error cancels the shared context. `Wait` waits for both reads before the function returns the results in argument order.
 
 ### A larger example
 
-Real modules combine these pieces. This is adapted from Dagger's own `ruff` module (a Go SDK module in the Dagger repo). Note custom types, chaining, error returns, and the use of `dag.CurrentModule()` to reach the module's own source:
+This Ruff wrapper separates a JSON report from the decision to fail a build. `--exit-zero` lets Ruff return its findings as a file. `Assert` reads that file and reports an error for findings or invalid JSON. A tool failure also fails the read.
 
-```go
-package main
+```go title="ruff.go"
+package build_tools
 
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"strings"
 
-	"github.com/dagger/dagger/modules/ruff/internal/dagger"
+	"dagger.io/dagger/core"
 )
 
-// Ruff is a fast Python linter implemented in Rust
-type Ruff struct{}
+type LintRun struct {
+	// +private
+	Source *core.Directory
+}
 
-// Lint a Python codebase
-func (ruff Ruff) Lint(
-	// The Python source directory to lint
-	source *dagger.Directory,
+// Prepare a Ruff run.
+func (m *BuildTools) Lint(
+	// Python sources to check.
+	source *core.Directory,
 ) *LintRun {
 	return &LintRun{Source: source}
 }
 
-// The result of running the Ruff lint tool
-type LintRun struct {
-	// +private
-	Source *dagger.Directory
+// Save the JSON report even if Ruff finds issues.
+func (run *LintRun) Report() *core.File {
+	return core.NewContainer().
+		From("ghcr.io/astral-sh/ruff:0.11.12").
+		WithMountedDirectory("/src", run.Source).
+		WithWorkdir("/src").
+		WithExec([]string{"/ruff", "check", "--exit-zero", "--output-format", "json", "."},
+			core.ContainerWithExecOpts{RedirectStdout: "/report.json"}).
+		File("/report.json")
 }
 
-// Return a JSON report file for this run
-func (run LintRun) Report() *dagger.File {
-	cmd := []string{"/ruff", "check", "--exit-zero", "--output-format", "json", "."}
-	return dag.
-		CurrentModule().
-		Source().
-		Directory("build").
-		DockerBuild().
-		WithMountedDirectory("", run.Source).
-		WithExec(cmd, dagger.ContainerWithExecOpts{RedirectStdout: "ruff-report.json"}).
-		File("ruff-report.json")
-}
-
-// Return an error if the run reported any issues
-func (run LintRun) Assert(ctx context.Context) error {
-	contents, err := run.Report().Contents(ctx)
+// Fail on tool errors, invalid JSON or lint findings.
+func (run *LintRun) Assert(ctx context.Context) error {
+	text, err := run.Report().Contents(ctx)
 	if err != nil {
 		return err
 	}
+	return checkReport(text)
+}
+
+func checkReport(text string) error {
 	var issues []struct {
 		Message string `json:"message"`
 	}
-	if err := json.Unmarshal([]byte(contents), &issues); err != nil {
+	if err := json.Unmarshal([]byte(text), &issues); err != nil {
 		return err
 	}
-	if len(issues) > 0 {
-		var lines []string
-		for _, i := range issues {
-			lines = append(lines, " - "+i.Message)
-		}
-		return errors.New(fmt.Sprintf("%d issues\n%s", len(issues), strings.Join(lines, "\n")))
+	if len(issues) == 0 {
+		return nil
 	}
-	return nil
+	var lines []string
+	for _, issue := range issues {
+		lines = append(lines, issue.Message)
+	}
+	return fmt.Errorf("findings (%d): %s", len(issues), strings.Join(lines, "\n"))
 }
+```
+
+Run these commands against a Python project. The first prints the report even when Ruff finds issues. The second fails on those issues.
+
+```shell
+dagger api call build-tools lint --source=. report contents
+dagger api call build-tools lint --source=. assert
 ```
 
 ## Module dependencies
 
-A module can depend on other Dagger modules and call them through `dag`, for example `dag.Ruff()` once `ruff` is a dependency. Dependencies are recorded in `dagger-module.toml` under `dependencies`:
-
-```toml title="dagger-module.toml" template
-name = "dev"
-engineVersion = "v{{ version }}"
-
-[runtime]
-source = "go"
-
-[[dependencies]]
-name = "go"
-source = "../../modules/go"
-
-[[dependencies]]
-name = "wolfi"
-source = "../wolfi"
-```
-
-A `source` may be a local path (`../wolfi`) or a remote reference of the form `[proto://]host/repo[/subpath][@version]`, e.g. `github.com/shykes/daggerverse/hello@v0.3.0`.
-
-Manage dependencies from the module directory with `dagger module client`:
+Run client commands from the module directory. `add` takes a module address or an explicit local path such as `../build-env`. An installed name alone won't work. `add` selects the deepest enclosing scope. Use `--sdk=go` to select Go when several SDKs share that scope. Use `-y` to apply client changes without prompting, including when running as a coding agent.
 
 ```shell
-dagger module client add ../wolfi --sdk=go
+cd .dagger/modules/build-tools
+dagger module client scope --sdk=go
+dagger module client add github.com/shykes/daggerverse/hello@v0.3.0 --sdk=go -y
 dagger module client list --sdk=go
-dagger module client update --sdk=go
-dagger module client rm <TARGET> --sdk=go
 ```
 
-Use the exact `TARGET` from `client list` for removal. Client add and remove commands update targets in `dagger.toml`. Client update refreshes `dagger.lock`. All three regenerate the module. The SDK writes the corresponding `[[dependencies]]` entries shown above. Manual dependency edits in `dagger-module.toml` are replaced by generation.
+The scope is `.dagger/modules/build-tools`. Dagger adds `clients = ["github.com/shykes/daggerverse/hello@v0.3.0"]` to that scope in `dagger.toml` and records the resolution in `dagger.lock`. The SDK generates `internal/dagger/clients/hello/` with `dagger.gen.go`, `hello.gen.go` and `.dagger-generated.json`. The generated client carries the dependency address and commit. The entrypoint's `[[dependencies]]` in `dagger-module.toml` still lists only the Go build module.
 
-After changing dependencies, [regenerate bindings](#regenerate-bindings-and-generated-files) so the new module's functions appear on `dag`.
+Import the client using the Go module path from `go.mod`. Each client exposes `New` with the dependency's constructor arguments. Here `hello.New()` takes none. The name to greet is an option on `Hello`.
 
-## Regenerate bindings and generated files {#regenerate-bindings-and-generated-files}
+```go title="greeting.go"
+package build_tools
 
-A Go module uses generated code alongside your handwritten `main.go`:
+import (
+	"context"
 
-- `dagger.gen.go` holds top-level helpers
-- `internal/dagger/` is the typed Dagger client, including `dag`, all core types (`Container`, `Directory`, …), every dependency's functions, and the `XxxOpts` option structs
-- `internal/telemetry/` holds supporting generated code when required
+	"dagger/build-tools/internal/dagger/clients/hello"
+)
 
-You do not edit these files by hand, but you do commit them. Dagger does not regenerate them when it loads a module configured with `dagger-module.toml`, including a module installed from Git. If required generated files are missing, the module cannot load. The generated `.gitattributes` marks them as `linguist-generated`:
-
-```text title=".gitattributes"
-/dagger.gen.go linguist-generated
-/internal/dagger/** linguist-generated
-/internal/telemetry/** linguist-generated
-```
-
-Regenerate them whenever you change your module's functions, bump the engine version, or add or remove a dependency. Use `dagger generate`, which returns a changeset:
-
-```shell
-# Review the regenerated files, then apply
-dagger generate
-```
-
-`dagger generate` discovers and runs every generator in the workspace; for modules registered under the Go SDK, that includes binding regeneration.
-
-Apply and commit the resulting changeset. This keeps the generated client in sync with the functions and dependencies available to your module.
-
-:::tip
-Generated SDK bindings are not added to `.gitignore`; commit them with your module.
-
-By default, Dagger still adds local-only files such as `.env` to `.gitignore`. Set `codegen.automaticGitignore = false` only if you want to manage all `.gitignore` entries yourself.
-:::
-
-## Engine version
-
-Each module declares its required engine version in the `engineVersion` field of `dagger-module.toml`. The Go SDK writes this field during generation. A manual edit can be replaced by the next generation.
-
-Bumping the engine version usually means the generated bindings should change too, so follow with `dagger generate`.
-
-## Checks, generators, services, directives, and ignore patterns
-
-A useful, reusable module provides at least one of the three first-class function types: a **check**, a **generator**, or a **service**. That gives the platform verbs (`dagger check`, `dagger generate`, `dagger start`) something to run. These work the same in Go as in any SDK; see the [SDKs overview](./index.mdx) for the full treatment. In Go, you mark checks and generators with a doc-comment **pragma** on the function. A service needs no pragma:
-
-| Pragma | Return type | Run by | Purpose |
-|---|---|---|---|
-| `// +check` | `error` | `dagger check` | validate the project (test/lint/scan) |
-| `// +generate` | `*dagger.Changeset` | `dagger generate` | produce a diff to apply to the workspace |
-| none | `*dagger.Service` | `dagger start` | start a long-running service |
-
-The parts specific to Go are the `// +directive` comments and the `Exclude` option on workspace directories:
-
-### Magic comment directives
-
-Go modules use `// +directive` comments to add Dagger metadata that Go's type system can't express:
-
-| Directive | Placement | Meaning |
-|---|---|---|
-| `// +optional` | above an argument | argument is optional |
-| `// +default="x"` | above an argument | optional with a default value |
-| `// +private` | above a struct field | keep the field out of the API |
-| `// +check` | above a method | mark the function as a [check](#checks) |
-| `// +generate` | above a method | mark the function as a [generator](#generators) |
-| `// +collection` | above a struct | mark the type as a [collection](#collections) |
-| `// +keys` | above a struct field | the collection's keys |
-| `// +get` | above a method | the function that returns one item of a collection |
-| `// +delta` | above a struct field | receives the changes to a collection's keys |
-
-### Ignore patterns
-
-A module reads the user's project through a `*dagger.Workspace` argument (see [Workspace inputs](#workspace-inputs)), not a path-defaulted `*dagger.Directory`. To filter what gets pulled, use the **exclude option** when reading a workspace directory. Tight filters are essential for cache efficiency (load less → fewer cache invalidations):
-
-```go
-func New(ws *dagger.Workspace) *MyModule {
-	return &MyModule{
-		Source: ws.Directory("/", dagger.WorkspaceDirectoryOpts{
-			Exclude: []string{"node_modules", ".git", "dist"},
-		}),
-	}
+// Greet the build team.
+func (m *BuildTools) Greeting(ctx context.Context) (string, error) {
+	return hello.New().Hello(ctx, hello.HelloHelloOpts{Name: "team"})
 }
 ```
 
+From the workspace root, regenerate the module's dispatch code for `Greeting` and call it. The result is `hello, team!`.
+
+```shell
+dagger generate -y
+dagger api call build-tools greeting
+```
+
+### List, update and remove clients
+
+From the module directory, list the Go clients and update the `hello` client using the exact `TARGET` from `list`.
+
+```shell
+dagger module client list --sdk=go
+dagger module client update github.com/shykes/daggerverse/hello@v0.3.0 --sdk=go -y
+```
+
+`list` and `update` select every scope that contains the working directory, including parent scopes. Use `--all` to include all scopes in the workspace. In either case, `--sdk=go` limits the selection to Go scopes.
+
+With a target, `update` refreshes that client in every selected scope that records it. Without a target, it refreshes all clients in the selected scopes. Dagger updates the relevant lock entries within the requested versions and regenerates the affected scopes.
+
+To remove this dependency, delete `greeting.go` first so the module can compile without the client. Run `rm` from the module directory with the exact `TARGET` from `list`. It selects the deepest enclosing scope that records the target.
+
+```shell
+dagger module client rm github.com/shykes/daggerverse/hello@v0.3.0 --sdk=go -y
+```
+
+This removes the target from the scope and regenerates it. The generated client Go files disappear. An empty checksum record can remain. Commit the resulting changes, including workspace files.
+
+## Regenerate bindings and generated files {#regenerate-bindings-and-generated-files}
+
+Run generation after changing the public API, documentation or directives, updating the SDK or changing its settings. Client commands already regenerate their scope. Regenerate again after adding the Go code that calls a new client.
+
+```shell
+dagger generate -y
+```
+
+This runs workspace generators, including the Go SDK generator. Use `--no-apply` instead of `-y` to inspect the proposed changes. The SDK preserves authored source and updates the following files as needed.
+
+- The Go bindings, object codecs, dispatch command and dependency client packages
+- The Dang entrypoint, including schema, source locations and build inputs
+- `dagger-module.toml`, the entrypoint's `dang.toml` and generated file checksums
+- `go.mod` and `go.sum` as generation resolves and tidies Go requirements
+
+If an existing project generator still calls an old signature, refresh the SDK output first. Then run all generators against the new API.
+
+```shell
+dagger generate dag://go-sdk/generate -y
+dagger generate -y
+```
+
+### Build inputs outside the module
+
+For local `replace` directives in `go.mod`, keep the targets inside the workspace. Generation records the files needed from those targets in the manifest's `include` list and the entrypoint's `sources` function. These can include other Go modules' `go.mod` files, imported package sources and embedded files. Regenerate after changing local replacements, imports from them or their `//go:embed` directives.
+
+These are inputs to the module build. Use [workspace inputs](#workspace-inputs) for project files that a function processes at run time.
+
+## SDK and engine versions {#engine-version}
+
+The SDK release selects the generator. Check `dagger.lock` for the resolved `github.com/dagger/go-sdk` tag and commit. To request a specific release at installation, use `dagger module install dagger.io/sdk/go@v1.13.0`. For an existing installation, use `dagger module update go-sdk --version v1.13.0` and regenerate.
+
+Go SDK v1.13.0 declares a minimum engine version of `v1.0.0-beta.26`. Its default API target is `v1.0.0-beta.32`. Use a matching CLI and engine that provide the APIs the module calls.
+
+To pin the target independently of SDK upgrades, pass `--target-version v1.0.0-beta.31` at init or set `targetVersion` in the scope's settings in `dagger.toml`. This example adds the following table to the workspace configuration.
+
+```toml
+[sdks.go.scopes.".dagger/modules/build-tools".settings]
+targetVersion = "v1.0.0-beta.31"
+```
+
+Run `dagger generate -y` after changing the setting. Remove it to follow the SDK's default again. This SDK accepts targets from `v1.0.0-beta.26` through `v1.0.0-beta.33`. Targeting a release ahead of the SDK requires a suitable engine and a published Go library for that release.
+
+Generation pins `dagger.io/dagger` in `go.mod` to the target. It writes the same version to `DAGGER_CLIENT_VERSION` in `main.dang` and the `Dagger` import in `internal/dagger/entrypoint/dang.toml`. The `dang` value in that file selects the Dang language version. Leave those values to generation. An engine upgrade alone leaves the core library pin in place. Dependency clients can change when the running engine's schema for a dependency changes.
+
+### Legacy modules
+
+Existing modules can retain older bindings and runners. That explains examples with a global `dag`, `dag.Container()` or local `dagger.*` types. With a Dang entrypoint, `globalClient = true` enables the global client. `unifiedClients = false` keeps embedded bindings, which don't support module dependencies with this entrypoint. New modules use unified clients and omit the global by default.
+
+The legacy template requires both `dangEntrypoint = false` and `unifiedClients = false` in the Go scope's settings in `dagger.toml`. This command sets both options for a separate legacy module.
+
+```shell
+dagger module init go --name pipeline --template legacy --dang-entrypoint=false --unified-clients=false -y
+```
+
+The legacy Go runtime uses `package main` and retains its global client. It uses the manifest's `engineVersion` and rejects `targetVersion`. The default Dang entrypoint uses the [SDK target setting](#engine-version) instead.
+
+## Checks, generators, services, directives, and ignore patterns
+
+Design the constructor and these methods so Dagger can call them without user input. Dagger supplies the workspace and `context.Context` automatically.
+
+| Go declaration | Command | Purpose |
+|---|---|---|
+| `// +check` with an `error` result | `dagger check` | Validate the project |
+| `// +generate` with a `*core.Changeset` result | `dagger generate` | Propose changes to project files |
+| `*core.Service` result | `dagger start` | Start a service |
+
+### Magic comment directives
+
+Place each directive on its own comment line above the declaration it describes.
+
+| Directive | Placement | Meaning |
+|---|---|---|
+| `// +optional` | Argument | Allow omission |
+| `// +default="x"` | Argument | Use the supplied JSON default |
+| `// +defaultPath="/"` | File or directory argument | Read a workspace path by default |
+| `// +ignore=["dist"]` | Directory argument | Filter the input |
+| `// +private` | Exported field | Hide the field from callers |
+| `// +check` | Method | Expose a [check](#checks) |
+| `// +generate` | Method | Expose a [generator](#generators) |
+| `// +up` | Service method | Explicitly mark a [service](#up-services) |
+| `// +cache="session"` | Method | Limit reuse to the current session |
+| `// +collection` | Struct | Declare a [collection](#collections) |
+| `// +keys` | Field | Store the keys |
+| `// +get` | Method | Select one item |
+| `// +delta` | Field | Receive changes to the selection |
+
+### Ignore patterns
+
+The starter uses `core.WorkspaceDirectoryOpts.Exclude` to skip Git metadata, Dagger modules and vendored files. Set `Include` to request specific paths or `Gitignore: true` to apply `.gitignore` rules. Narrow inputs reduce cache invalidations. For a directory argument, see `+ignore` in [workspace inputs](#workspace-inputs).
+
 ### Checks {#checks}
 
-Mark a function with the `// +check` pragma to make it a **check**, a validation function (test, lint, scan) that takes no caller arguments. `dagger check` discovers and runs every check a module exposes. A check returns only an `error`, and fails when that error is non-nil. To check a command, run the container with `Sync` and return its error: a non-zero exit fails the check.
+For a workspace with a Go project at the root, this check runs `go vet`. `Sync` evaluates the command. A nonzero exit produces an error and fails the check.
 
-```go
-// Lint the project.
+```go title="vet.go"
+package build_tools
+
+import (
+	"context"
+
+	"dagger.io/dagger/core"
+)
+
+// Vet the Go packages at the workspace root.
 //
 // +check
-func (m *MyModule) Lint(ctx context.Context) error {
-	_, err := dag.Container().
-		From("golangci/golangci-lint:latest").
+func (m *BuildTools) Vet(ctx context.Context) error {
+	_, err := core.NewContainer().
+		From("golang:1.27-alpine").
 		WithMountedDirectory("/src", m.Source).
 		WithWorkdir("/src").
-		WithExec([]string{"golangci-lint", "run"}).
+		WithExec([]string{"go", "vet", "./..."}).
 		Sync(ctx)
 	return err
 }
 ```
 
-To keep a report when a tool finds issues, separate the report function from the check. In the [Ruff example](#a-larger-example), `Report` runs Ruff with `--exit-zero` so lint findings do not prevent it from returning the JSON file. `Assert` reads that same report and returns an error for findings, unreadable output, or invalid JSON. A check should return the error from `Assert(ctx)`; calling `Report()` alone neither evaluates the file nor fails the check on findings.
-
-The pragma may be placed on its own line within the doc comment (a blank `//` line separates the human-readable description from the pragma, as shown above). Checks can also be declared on custom object types, so you can group them (for example a `Test` object with `Lint` and `Unit` checks).
+Checks can also live on objects returned by the main object. For tools that produce reports, return the error from an assertion such as `m.Lint(m.Source).Assert(ctx)` in the [Ruff example](#a-larger-example). Returning a file handle alone doesn't evaluate the report or fail on findings.
 
 ### Generators {#generators}
 
-Mark a function with the `// +generate` pragma to make it a **generator**. It returns a `*dagger.Changeset`. It runs a tool, captures the resulting directory, and diffs it against the source. `dagger generate` discovers and runs every generator and presents the combined [changeset](../../using/generating.mdx) for you to review and apply.
+A generator returns the difference between the desired directory and the original. This method formats the Go files in the starter's filtered source directory.
 
-```go
-// Format the source.
+```go title="format.go"
+package build_tools
+
+import "dagger.io/dagger/core"
+
+// Format Go source files.
 //
 // +generate
-func (m *MyModule) Format() *dagger.Changeset {
-	formatted := dag.Container().
-		From("golang:latest").
-		WithMountedDirectory("/src", m.Source).
+func (m *BuildTools) Format() *core.Changeset {
+	formatted := core.NewContainer().
+		From("golang:1.27-alpine").
+		WithDirectory("/src", m.Source).
 		WithWorkdir("/src").
 		WithExec([]string{"gofmt", "-w", "."}).
 		Directory("/src")
@@ -851,293 +807,247 @@ func (m *MyModule) Format() *dagger.Changeset {
 }
 ```
 
-:::note
-This author-written `// +generate` function is distinct from the SDK's client binding generator. The user-facing `dagger generate` command runs both kinds of generator.
-:::
-
-See [Generating code](../../using/generating.mdx).
+After adding `Format`, run `dagger generate dag://go-sdk/generate -y` to expose the method. Then `dagger generate -y` runs both the SDK generator and `Format`. See [Generating code](../../using/generating.mdx).
 
 ### Services {#up-services}
 
-A function that returns a `*dagger.Service` and takes no required arguments is a **service**. `dagger start` discovers and starts every service the module exposes, exposing their ports on the host.
+A method like [`Web`](#services) that returns a `*core.Service` and needs no caller input is discoverable without a directive. A service can also live on a nested object. List services or start the test server on host port 8080.
 
-```go
-// Run the web server.
-func (m *MyModule) Web() *dagger.Service {
-	return dag.Container().
-		From("nginx:alpine").
-		WithExposedPort(80).
-		AsService()
-}
+```shell
+dagger start -l
+dagger start build-tools/web
 ```
 
-Like checks, services can also be declared on custom object types so you can group related services (for example an `Infra` object exposing a `Database` service). This is the same `*dagger.Service` type described under [Services](#services) above.
+Keep the command running while accessing `http://localhost:8080`. Press Ctrl+C to stop it.
 
 ## Collections {#collections}
 
-A **collection** is a set of objects that a module discovers at run time, each with a unique key: the packages in a repository, the test files in a project, or the scripts in a directory. Return a collection when users should be able to run a check or generator on one item. Dagger adds a flag for each collection to `dagger check` and `dagger generate`, and users select items with it. See [Select collection items](../../using/checking.mdx#select-collection-items).
+A collection exposes objects discovered at run time, each with a unique key. Use one to [select individual items](../../using/checking.mdx#select-collection-items) for checks and generators.
 
 ### Declare a collection
 
-Mark a struct with the `// +collection` pragma. A collection has two members:
+Mark the struct with `// +collection`. The keys field holds a slice of scalar or enum values. The get method takes one required key of the same type and returns one object. Use `// +keys` and `// +get` for custom names, or name the members `Keys` and `Get`.
 
-- A **keys** field, marked `// +keys`. It is a slice of a scalar or enum type, such as `[]string`, and holds one unique key per item.
-- A **get** function, marked `// +get`. It takes one key and returns the item for it.
+This example runs ShellCheck on scripts discovered in the starter's source directory.
 
-Without the pragmas, the members must be named `Keys` and `Get`.
-
-This module discovers the shell scripts in a workspace and lints them with ShellCheck. `Scripts` is the collection, keyed by path, and `Script` is the item:
-
-```go title="main.go"
-package main
+```go title="scripts.go"
+package build_tools
 
 import (
 	"context"
 
-	"dagger/shellcheck/internal/dagger"
+	"dagger.io/dagger/core"
 )
 
-type Shellcheck struct{}
-
-// Shell scripts in the workspace, keyed by path.
-func (m *Shellcheck) Scripts(ctx context.Context, ws *dagger.Workspace) (*Scripts, error) {
-	source := ws.Directory("/", dagger.WorkspaceDirectoryOpts{Include: []string{"**/*.sh"}})
-	paths, err := source.Glob(ctx, "**/*.sh")
+// Discover shell scripts by path.
+func (m *BuildTools) Scripts(ctx context.Context) (*Scripts, error) {
+	paths, err := m.Source.Glob(ctx, "**/*.sh")
 	if err != nil {
 		return nil, err
 	}
-	return &Scripts{Paths: paths, Source: source}, nil
+	return &Scripts{Paths: paths, Source: m.Source}, nil
 }
 
-// Shell scripts, keyed by path.
+// Shell scripts keyed by workspace path.
 //
 // +collection
 type Scripts struct {
-	// Script paths, relative to the workspace root.
-	//
 	// +keys
 	Paths []string
 
+	// +delta
+	Selection *core.CollectionDelta
+
 	// +private
-	Source *dagger.Directory
+	Source *core.Directory
 }
 
-// The script at this path.
+// Return one script.
 //
 // +get
-func (s *Scripts) Script(path string) *Script {
+func (s *Scripts) Script(
+	// Path relative to the workspace root.
+	path string,
+) *Script {
 	return &Script{Path: path, Source: s.Source}
 }
 
-// Lint the selected scripts with one ShellCheck run.
-//
-// +check
-func (s *Scripts) Lint(ctx context.Context) error {
+// Lint the selected scripts together.
+func (s *Scripts) LintAll(ctx context.Context) error {
 	return shellcheck(ctx, s.Source, s.Paths...)
 }
 
-// A shell script.
+// List paths omitted from this selection.
+func (s *Scripts) Omitted(ctx context.Context) ([]string, error) {
+	return s.Selection.RemovedKeys(ctx)
+}
+
 type Script struct {
-	// Script path, relative to the workspace root.
 	Path string
 
 	// +private
-	Source *dagger.Directory
+	Source *core.Directory
 }
 
-// Lint this script.
+// Lint one script.
 //
 // +check
 func (s *Script) Lint(ctx context.Context) error {
 	return shellcheck(ctx, s.Source, s.Path)
 }
 
-func shellcheck(ctx context.Context, source *dagger.Directory, paths ...string) error {
-	_, err := dag.Container().
+func shellcheck(ctx context.Context, source *core.Directory, paths ...string) error {
+	if len(paths) == 0 {
+		return nil
+	}
+	_, err := core.NewContainer().
 		From("koalaman/shellcheck-alpine:stable").
 		WithMountedDirectory("/src", source).
 		WithWorkdir("/src").
-		WithExec(append([]string{"shellcheck"}, paths...)).
+		WithExec(append([]string{"shellcheck", "--"}, paths...)).
 		Sync(ctx)
 	return err
 }
 ```
 
-The flag is named after the item type, with the module name in front, so `Script` in the `shellcheck` module adds `--shellcheck-script`. Its placeholder comes from the get function's argument name:
+Generation adds build copies under `internal/dagger/entrypoint/runtime/` for collection state. Commit them with the entrypoint. Keep editing `scripts.go` in the module directory.
+
+Here the item type `Script` in `build-tools` gives the flag `--build-tools-script`. In a workspace containing `scripts/deploy.sh`, the following commands list the keys and check that script.
 
 ```shell
-dagger check --shellcheck-script=scripts/deploy.sh
-dagger list shellcheck-scripts -a
+dagger list build-tools-scripts -a
+dagger check --build-tools-script=scripts/deploy.sh
 ```
 
 ### Batch functions
 
-Callers see the same API on every collection, whatever its Go struct holds:
+`keys` returns the keys in discovery order. `list` returns all items, `get` selects one by key and `subset` narrows the collection. Other methods on the collection operate on the selected keys as a batch.
 
-| Function | Returns |
-|---|---|
-| `keys` | The keys, in the order the module returned them |
-| `list` | Every item |
-| `get` | The item with the given key |
-| `subset` | A collection of the items with the given keys |
-| `batch` | The collection's other functions |
+```shell
+dagger api call build-tools scripts keys
+dagger api call build-tools scripts list path
+dagger api call build-tools scripts get --key=scripts/deploy.sh path
+```
 
-Every other method on the collection struct is a **batch function**, reached through `batch`. Dagger calls it on a copy of the collection whose keys field holds only the selected keys, so `s.Paths` above lists the scripts the user selected. The collection's other fields are internal to the module.
+`dagger check` runs `Script.Lint` once per selected script. The separate `Scripts.LintAll` method passes the selected paths to one ShellCheck invocation. Call it on the full collection or a subset.
 
-A batch check or generator replaces the check or generator with the same name on the item type. `dagger check --shellcheck` calls `Scripts.Lint` once with every script, not `Script.Lint` once per script. A batch function runs once for each parent item: the batch of a collection nested inside another collection's items runs once per parent. Without a batch function of the same name, the item's check runs once per selected item.
+```shell
+dagger api call build-tools scripts lint-all
+dagger api call build-tools scripts subset --keys=scripts/deploy.sh lint-all
+```
 
 ### Collection delta
 
-A batch function can tell whether the user narrowed the selection. Add a `*dagger.CollectionDelta` field marked `// +delta`, or named `Delta`. Dagger fills it before each call with the keys added and removed since the module created the collection:
+Name a `*core.CollectionDelta` field `Delta` or mark it with `// +delta`. Dagger supplies the changes to the original key set for a batch call. `AddedKeys(ctx)` and `RemovedKeys(ctx)` each return `([]string, error)`. The example's `Omitted` method reports the keys excluded by this selection.
 
-```go
-// +collection
-type Scripts struct {
-	// +keys
-	Paths []string
-
-	// Scripts selected in or out since discovery.
-	//
-	// +delta
-	Selection *dagger.CollectionDelta
-}
+```shell
+dagger api call build-tools scripts subset --keys=scripts/deploy.sh omitted
 ```
-
-`s.Selection.AddedKeys(ctx)` and `s.Selection.RemovedKeys(ctx)` return the changes. When both are empty, the collection holds every item the module discovered. The Go module uses this to run `go test` on a whole package when every test is selected, and `go test -run` with the selected names otherwise.
 
 ## Testing Go modules
 
-Because a Go module is ordinary Go, you have two complementary testing strategies.
-
 ### Idiomatic Go tests
 
-Functions that contain pure Go logic can be unit-tested with the standard `testing` package, with no engine involved. Parsing reports, formatting summaries, and computing counts are all candidates:
+Test pure Go logic with the standard `testing` package. This file exercises `checkReport` from [the Ruff wrapper](#a-larger-example) without an engine.
 
-```go title="main_test.go"
-package main
+```go title="ruff_test.go"
+package build_tools
 
 import "testing"
 
-func TestIssueSummary(t *testing.T) {
-	issue := Issue{
-		AbsFilename: "/src/app/main.py",
-		Message:     "undefined name",
-		Location:    Location{Row: 12},
+func TestCheckReport(t *testing.T) {
+	if err := checkReport("[]"); err != nil {
+		t.Fatal(err)
 	}
-	got := issue.Summary()
-	want := "app/main.py:12 error: undefined name"
-	if got != want {
-		t.Fatalf("got %q, want %q", got, want)
+	err := checkReport(`[{"message":"unused import"}]`)
+	if err == nil || err.Error() != "findings (1): unused import" {
+		t.Fatalf("unexpected report error: %v", err)
+	}
+	if checkReport("invalid") == nil {
+		t.Fatal("accepted invalid JSON")
 	}
 }
 ```
 
-Run them like any Go test (these don't require the engine):
+Run the tests from `.dagger/modules/build-tools`. Building all packages also compiles the generated dispatch command.
 
 ```shell
+go build ./...
 go test ./...
 ```
 
 ### Functional tests via checks
 
-For behavior that exercises containers and the Dagger API, write functions in your module and invoke them, or model them as checks so they run under `dagger check`. A check that builds, lints, or tests your project doubles as both a CI gate and a smoke test:
-
-```shell
-# Smoke test: does it build?
-dagger api call my-module build
-
-# Run all checks
-dagger check
-
-# Run generators and confirm there's no drift
-dagger check --generated=true
-```
+Use `dagger api call build-tools container workdir` as a smoke test for the starter. Run `dagger check` from the workspace root to exercise checks across installed modules. Use `dagger check --generated=true` to include staleness checks for generated files.
 
 ### In CI
 
-Run `dagger check` in CI to execute every check the module exposes. Because the heavy lifting happens in content-addressed containers, the same command runs identically on a laptop and on a CI runner, with full caching:
+Check out the repository with its generated files and run the same checks in CI. Pin a Dagger release compatible with the module.
 
 ```yaml title=".github/workflows/ci.yml"
+name: Check
+on: [push, pull_request]
 jobs:
   ci:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: dagger/dagger-for-github@v6
+      - uses: dagger/dagger-for-github@v8
         with:
+          version: v1.0.0-beta.32
           verb: check
+          args: --generated=true
 ```
 
 ## IDE setup, `go.mod` and `go.work`
 
-`dagger module init go` creates a `go.mod` and `go.sum` inside your Dagger module. These files tell Go which dependencies the generated client needs. If the Dagger module lives inside a larger Go project, the additional `go.mod` can make an editor choose the wrong Go module for a file.
+Open the directory containing the module's `go.mod` in the editor. Keep the module's own `go.mod` and `go.sum` even when the repository root is another Go project.
 
-Two options:
-
-1. **Reuse a parent `go.mod`.** If a parent directory already has a `go.mod` you want to use, delete the module's generated `go.mod`/`go.sum`; Dagger will fall back to the parent. Avoid this if your module pulls in dependencies irrelevant to the rest of the project, since most consumers prefer a narrower dependency set.
-
-2. **Use a Go workspace.** Keep the generated `go.mod` and stitch everything together with [`go.work`](https://go.dev/doc/tutorial/workspaces):
-
-   ```shell
-   # in the root of your repository
-   go work init
-   go work use ./
-   go work use ./path/to/module
-   ```
-
-   Restart your IDE and features like go-to-definition will work across both modules.
-
-`go.work` should usually stay out of version control:
+To work on both Go modules together, run this command at the repository root if it has a `go.mod` and no `go.work`.
 
 ```shell
-echo go.work >> .gitignore
-echo go.work.sum >> .gitignore
+go work init . ./.dagger/modules/build-tools
 ```
+
+For an existing Go workspace, use `go work use ./.dagger/modules/build-tools`. Reload the editor after changing the workspace. Keep personal `go.work` and `go.work.sum` files out of version control. SDK generation runs with `GOWORK=off`, so declare build dependencies in `go.mod`.
 
 ### Source maps
 
-The Go SDK attaches source maps to type and function definitions, `./path/to/file:line` annotations recorded during generation. Most IDEs can follow these (natively or via a plugin such as the [Open file plugin](https://marketplace.visualstudio.com/items?itemName=Fr43nk.seito-openfile) for VS Code), so you can click straight from a Dagger Function in one module to its declaration in another.
+The generated entrypoint records source files and line and column numbers for API declarations. Regenerate after moving declarations to keep these locations accurate. Generated client comments can link back to a dependency's Go source.
 
 ## Packaging and release
 
-A Go SDK module is distributed as a Git repository. There is no build artifact to publish. Consumers fetch the source by reference.
+Publish the module source and generated files together in Git. Consumers build from source.
 
-Recommended release checklist:
+1. Select the [SDK and API target](#engine-version) and run `dagger generate -y`
+2. Review and commit the workspace configuration, lockfile and complete module directory
+3. Run `dagger check --generated=true` and the module's Go tests
+4. Tag and push the tested commit
 
-1. **Pin the engine version.** Set `engineVersion` in `dagger-module.toml` to the oldest engine version your module supports.
-2. **Commit the generated bindings.** Run `dagger generate`, review the changes, and commit the generated files with your module.
-3. **Version with Git tags.** Tag a release (for example, `v1.2.0`) and push it. Consumers can pin that version with `@v1.2.0`.
-
-Before publishing, run `dagger check --generated=true` to confirm that the committed bindings are up to date.
-
-Consumers can install your module into a workspace with:
+Use a reference of the form `host/repository[/subpath]@version`. For example, tag the tested commit in `github.com/acme/automation` as `v1.2.0`. Git forbids tag components that start with a dot. Keep `.dagger/modules/build-tools` in the install address and use the repository tag for the version.
 
 ```shell
-dagger module install github.com/you/your-module@v1.2.0
+dagger module install github.com/acme/automation/.dagger/modules/build-tools@v1.2.0
 ```
 
-To add it as a dependency of another module, add a `[[dependencies]]` entry to that module's `dagger-module.toml`, then run `dagger generate`.
-
-A module reference follows `[proto://]host/repo[/subpath][@version]`; the version may be a tag, branch, or commit, and is resolved over HTTPS or SSH depending on available authentication.
+To call it from another Go module, use the same address with [`dagger module client add`](#module-dependencies) in that module's scope. A reference can also select a branch or commit.
 
 ## Troubleshooting
 
-**`dagger init` created a workspace but no module.** `dagger init` sets up the workspace's `dagger.toml`. Install the Go SDK with `dagger module install dagger.io/sdk/go`, scaffold the module with `dagger module init go --name <name>`, and regenerate bindings with `dagger generate`.
-
-**`dagger develop` not found.** Regenerate bindings with `dagger generate`.
-
-**Nothing was written after `dagger module init go`.** The command returns a changeset. Review and accept it, or rerun with `-y` to apply without prompting.
-
-**A new function or dependency doesn't show up.** Run `dagger generate`. The API you can call through `dag`, including dependencies, comes from the generated `internal/dagger` package, which must be in sync with your code and `dagger-module.toml`.
-
-**`dagger generate` does not regenerate bindings.** Check that the module is registered with `dagger sdk scope list --sdk=go`.
-
-**Build/import errors referencing `internal/dagger` or `dag`.** The generated client is stale or missing. Regenerate as above; if `go.mod`/`go.sum` drifted, ensure they match the regenerated code (a workspace `go.work` can help your IDE here).
-
-**Engine version mismatch.** Align the module's `engineVersion` in `dagger-module.toml`, then regenerate.
+| Symptom | Resolution |
+|---|---|
+| Workspace exists but has no Go module | Install the SDK and run [module init](#create-a-module) |
+| Init wrote no files | Accept the changeset or use `-y` to apply it |
+| Module missing from `dagger api functions` | Check the install in `dagger.toml`, especially after using `--path` |
+| New function missing or dispatch out of date | Run `dagger generate dag://go-sdk/generate -y` from the workspace root, then `dagger generate -y` |
+| Generation skips the module | Check `is-module = true` in its Go scope in `dagger.toml` and run `dagger module client scope --sdk=go` from the module directory |
+| Missing dependency import | Check `dagger module client list --sdk=go` from the module directory and use the `go.mod` module path as the import prefix |
+| Missing files outside the module | Check the local replacements and [regenerate build inputs](#build-inputs-outside-the-module) |
+| Go requires a later `dagger.io/dagger` | Raise `targetVersion` within the SDK's range or choose a compatible dependency version and regenerate |
+| Engine lacks a required API | Use a compatible CLI and engine, then check the [target](#engine-version) and generated versions |
 
 ## Next steps
 
-- [SDKs overview](./index.mdx) covers platform concepts that apply to every SDK
+- [SDKs overview](./index.mdx)
 - [Types](../api/index.mdx)
 - [Generating code](../../using/generating.mdx)
