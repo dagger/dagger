@@ -45,6 +45,11 @@ type artifactRootSelection struct {
 func (fc *FuncCommand) rootFlagNames(cmd *cobra.Command) map[string]bool {
 	names := map[string]bool{}
 	cmd.Flags().VisitAll(func(flag *pflag.Flag) { names[cliName(flag.Name)] = true })
+	// Before connecting, only static flags are known. A constructor
+	// argument could still be a collection selector at this point.
+	if fc.mod == nil {
+		return names
+	}
 	add := func(fn *modFunction) {
 		if fn == nil {
 			return
