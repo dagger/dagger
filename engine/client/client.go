@@ -33,6 +33,7 @@ import (
 	"github.com/dagger/dagger/internal/buildkit/session/filesync"
 	"github.com/dagger/dagger/internal/buildkit/session/secrets"
 	"github.com/dagger/dagger/internal/buildkit/session/sshforward"
+	"github.com/dagger/dagger/internal/clientidentity"
 	"github.com/docker/cli/cli/config"
 	"github.com/google/uuid"
 	"github.com/vektah/gqlparser/v2/gqlerror"
@@ -779,6 +780,16 @@ func (c *Client) startSession(ctx context.Context) (rerr error) {
 	clientMetadata := c.clientMetadata()
 	c.internalCtx = engine.ContextWithClientMetadata(c.internalCtx, &clientMetadata)
 
+	// Nested clients and scale-out proxies never sign as the host.
+	var signer clientidentity.Signer
+	if c.nestedSessionPort == 0 {
+		var err error
+		signer, err = clientidentity.ForSession()
+		if err != nil {
+			return fmt.Errorf("load client identity: %w", err)
+		}
+	}
+
 	attachables, err := c.sessionAttachables(ctx)
 	if err != nil {
 		return err
@@ -795,9 +806,9 @@ func (c *Client) startSession(ctx context.Context) (rerr error) {
 	}()
 
 	attachables = append(attachables, &c.nativeServers)
-	c.sessionSrv, err = ConnectSessionAttachables(ctx,
+	c.sessionSrv, err = connectSessionAttachablesWithIdentity(ctx,
 		sessionConn,
-		c.AppendHTTPRequestHeaders(http.Header{}),
+		c.AppendHTTPRequestHeaders(http.Header{}), signer,
 		attachables...,
 	)
 	if err != nil {
@@ -976,6 +987,13 @@ func ConnectSessionAttachables(
 	headers http.Header,
 	attachables ...SessionAttachable,
 ) (_ *SessionAttachablesServer, rerr error) {
+	return connectSessionAttachablesWithIdentity(ctx, conn, headers, clientidentity.Signer{}, attachables...)
+}
+
+func connectSessionAttachablesWithIdentity(ctx context.Context, conn net.Conn, headers http.Header, signer clientidentity.Signer, attachables ...SessionAttachable) (_ *SessionAttachablesServer, rerr error) {
+	if signer.Enabled() {
+		headers.Set(clientidentity.OfferHeader, clientidentity.Protocol)
+	}
 	// The handshake reads and writes conn directly, so neither ctx nor any
 	// transport timeout reaches it. Unblock it by closing conn if ctx ends or
 	// the engine doesn't answer in time. Closing, not a deadline: conns from
@@ -1028,13 +1046,10 @@ func ConnectSessionAttachables(
 		return nil, fmt.Errorf("unexpected status %d: %s", resp.StatusCode, string(respBody))
 	}
 
-	// We tell the server that we have fully read the response and will now switch to serving gRPC
-	// by sending a single byte ack. This prevents the server from starting to send gRPC client
-	// traffic while we are still reading the previous HTTP response.
-	if _, err := conn.Write([]byte{0}); err != nil {
-		return nil, fmt.Errorf("write ack: %w", err)
+	// Finish reading the HTTP response before allowing gRPC traffic.
+	if err := signer.Respond(conn, resp.Header.Get(clientidentity.ChallengeHeader), headers.Get(engine.ClientMetadataMetaKey)); err != nil {
+		return nil, fmt.Errorf("acknowledge session attachables: %w", err)
 	}
-
 	return sessionSrv, nil
 }
 
