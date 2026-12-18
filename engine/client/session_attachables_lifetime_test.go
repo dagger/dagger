@@ -21,8 +21,10 @@ import (
 	"github.com/stretchr/testify/require"
 	"golang.org/x/sync/errgroup"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/health/grpc_health_v1"
+	"google.golang.org/grpc/status"
 )
 
 // The fake engine performs the real attachables upgrade, then calls the real
@@ -249,7 +251,7 @@ func TestDefaultMacProviderClosesBeforeSessionStarts(t *testing.T) {
 			cancel()
 			require.Eventually(t, func() bool {
 				_, err := host.Resolve(t.Context(), &mac.Requirements{})
-				return errors.Is(err, grpc.ErrClientConnClosing)
+				return status.Code(err) == codes.Canceled
 			}, time.Second, 10*time.Millisecond)
 			return
 		}
