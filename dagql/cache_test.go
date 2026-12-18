@@ -422,9 +422,10 @@ func TestSharedCallReleasesLeaseWhenLastWaiterCancelsAfterCompletion(t *testing.
 	defer cancel(nil)
 
 	// The callback finishes successfully while its only waiter is still
-	// admitted, so it delegates publication and lease release to the waiters.
-	// That waiter is then canceled before it observes completion, which is what
-	// happens to every in-flight call of a query whose client disconnects.
+	// admitted. That waiter is then canceled before the run publishes, which is
+	// what happens to every in-flight call of a query whose client disconnects.
+	// The run sees no waiter left and publishes nothing, so it releases the
+	// shared-work lease and the value its callback made, which no entry holds.
 	waiterDone := make(chan struct{})
 	cache.testAfterCallbackWaiterCheck = func() {
 		cancel(errors.New("client disconnected"))
@@ -433,13 +434,21 @@ func TestSharedCallReleasesLeaseWhenLastWaiterCancelsAfterCompletion(t *testing.
 
 	frame := cacheTestIntCall("orphaned-completion")
 	req := &CallRequest{ResultCall: frame, ConcurrencyKey: "orphaned-completion"}
+	var valueReleased atomic.Int32
 	_, err = cache.GetOrInitCall(ctx, "session", noopTypeResolver{}, req, func(context.Context) (AnyResult, error) {
-		return cacheTestIntResult(frame, 1), nil
+		return cacheTestIntResultWithOnRelease(frame, 1, func(context.Context) error {
+			// The lease is still held when the value is released: the value's
+			// release may need what the lease keeps.
+			assert.Check(t, released.Load() == 0, "the run released its lease before the value")
+			valueReleased.Add(1)
+			return nil
+		}), nil
 	})
 	close(waiterDone)
 	assert.ErrorContains(t, err, "client disconnected")
 	require.Eventually(t, func() bool { return released.Load() == 1 }, time.Second, time.Millisecond,
 		"shared-work lease orphaned: the callback saw a waiter and the waiter left without publishing")
+	assert.Equal(t, int32(1), valueReleased.Load(), "the abandoned value is released exactly once, before the lease")
 }
 
 func TestAttachResultAllowsAlreadyAttachedResultWithoutFrame(t *testing.T) {

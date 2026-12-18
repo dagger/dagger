@@ -656,6 +656,12 @@ func (op *cacheOperation) finish(valueBearingSuccess bool) bool {
 	return lateRefusal
 }
 
+// sessionReleased reports whether the operation's session has been released.
+// An operation that is not bound to a session reports false.
+func (op *cacheOperation) sessionReleased() bool {
+	return op != nil && op.session != nil && op.session.lifecycle.Load()&cacheSessionReleasedBit != 0
+}
+
 func (c *Cache) endCacheOperation() {
 	if c.activeGlobalOperations.Add(-1) != 0 {
 		return
@@ -1287,7 +1293,7 @@ func (c *Cache) acquireAttachmentClaimLocked(ctx context.Context, sessionID stri
 	if err == nil || !errors.Is(err, ErrCacheSessionReleased) {
 		return already, trackedCount, err
 	}
-	oc, _ := ctx.Value(ongoingCallContextKey{}).(*ongoingCall)
+	oc, _ := ctx.Value(publishingRunContextKey{}).(*ongoingCall)
 	if oc == nil || !oc.foreignJoined.Load() {
 		return false, 0, err
 	}
@@ -6349,6 +6355,12 @@ type cacheContextKey struct {
 // ongoingCallContextKey holds the ongoing call whose work a context runs.
 type ongoingCallContextKey struct{}
 
+// publishingRunContextKey holds the run whose publication a context belongs
+// to, which is only the context the run publishes under, not the one its
+// callback runs under. It scopes the run's attach hold to the publication:
+// work the callback left behind claims nothing through it.
+type publishingRunContextKey struct{}
+
 type lazyEvalStackCtxKey struct{}
 type lazyEvalStackNode struct {
 	id sharedResultID
@@ -8647,6 +8659,9 @@ func (c *Cache) runCall(
 	execOp *wcprof.Op,
 	execSpan trace.Span,
 ) {
+	// However the run ends, it lets go of its session and wakes its waiters.
+	defer c.endRun(oc)
+
 	val, err := fn(oc.sharedWorkCtx)
 	oc.err = err
 	oc.val = val
@@ -8682,16 +8697,64 @@ func (c *Cache) runCall(
 	c.callsMu.Unlock()
 	if publish {
 		c.publishRun(oc)
-	} else {
-		_ = oc.releaseSharedWorkLeases(context.WithoutCancel(oc.sharedWorkCtx))
+		return
 	}
-	// The run lets go of the producer's session before it wakes the waiters,
-	// so a caller that returns and releases its session finds the run no
-	// longer holding it: the session's cleanup then runs in that release, as it
-	// did when no run held the session. If the session was released while the
-	// run went on, the cleanup that was held back runs here.
+	if err == nil {
+		// No waiter is left to receive the value, so nothing publishes it and
+		// nothing owns it: the run releases it, which no collection will.
+		c.releaseUnownedValue(context.WithoutCancel(oc.sharedWorkCtx), oc, val)
+	}
+	_ = oc.releaseSharedWorkLeases(context.WithoutCancel(oc.sharedWorkCtx))
+}
+
+// endRun is the end of every run. It lets go of the run's operation on the
+// producer's session and then wakes the waiters, so a caller that returns and
+// releases its session finds the run no longer holding it: the session's
+// cleanup then runs in that release, as it did when no run held the session.
+//
+// If the session was released while the run went on, the cleanup that was held
+// back runs when the operation ends, and it can take long, since it releases
+// everything the session claimed. The waiters then belong to other sessions,
+// since the producer's own call has failed, and need nothing of that cleanup,
+// so they wake first.
+func (c *Cache) endRun(oc *ongoingCall) {
+	if oc.session.sessionReleased() {
+		close(oc.waitCh)
+		oc.session.finish(false)
+		return
+	}
 	oc.session.finish(false)
 	close(oc.waitCh)
+}
+
+// freshValueRelease returns the release hook of a value that a call made and
+// the cache does not own yet, or nil if the value has none or is owned
+// elsewhere: a result the cache already holds, or an inline borrow, whose
+// storage belongs to its host.
+func freshValueRelease(val AnyResult) OnReleaseFunc {
+	if val == nil {
+		return nil
+	}
+	if shared := val.cacheSharedResult(); shared != nil && (shared.id != 0 || shared.inlineBorrow != nil) {
+		return nil
+	}
+	if onReleaser, ok := UnwrapAs[OnReleaser](val); ok {
+		return onReleaser.OnRelease
+	}
+	return nil
+}
+
+// releaseUnownedValue releases a fresh value that no publication took, once.
+// A failure is recorded with the cache's release cleanup errors, since nobody
+// is left to receive it.
+func (c *Cache) releaseUnownedValue(ctx context.Context, oc *ongoingCall, val AnyResult) {
+	release := freshValueRelease(val)
+	if release == nil {
+		return
+	}
+	if err := release(ctx); err != nil {
+		c.recordReleaseCleanupError(oc.producerSession, false, fmt.Errorf("release a value that nothing published: %w", err))
+	}
 }
 
 // publishRun publishes the result of a run whose callback succeeded, with the
@@ -8719,7 +8782,7 @@ func (c *Cache) publishRun(oc *ongoingCall) {
 		oc.pubSpan = pubSpan
 		RecordOpSpan(pubOp, pubSpan)
 	}
-	pubCtx := context.WithoutCancel(oc.sharedWorkCtx)
+	pubCtx := context.WithValue(context.WithoutCancel(oc.sharedWorkCtx), publishingRunContextKey{}, oc)
 	if pubOp != nil {
 		// what publication waits for is publication's, not the ended
 		// execution's
@@ -8731,6 +8794,14 @@ func (c *Cache) publishRun(oc *ongoingCall) {
 	// longer needed: the published result owns what it attached.
 	if err := c.releaseAttachHold(pubCtx, oc); err != nil {
 		c.recordReleaseCleanupError(oc.producerSession, false, fmt.Errorf("release the publication's temporary holds: %w", err))
+	}
+	if oc.initCompletedResultErr != nil && (oc.res == nil || oc.res.id == 0) {
+		// The publication failed before it registered anything, so nothing
+		// owns the value and no collection reaches it. A publication that
+		// failed after registering the result released the value itself, by
+		// rolling the result back or collecting it, and an adopted or cache-backed
+		// result is owned by the cache.
+		c.releaseUnownedValue(pubCtx, oc, oc.val)
 	}
 	if pubOp != nil {
 		var resID uint64
