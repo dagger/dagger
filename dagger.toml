@@ -281,7 +281,7 @@ clients = ["github.com/dagger/alpine@f1e5587f2693e89e50da7b279b9c2fdfcfea2900"]
 
 [sdks.dang.scopes.".dagger/modules/ruby-client-dev"]
 is-module = true
-clients = ["./.dagger/modules/engine-schema", "github.com/dagger/ruby-sdk@v1.6.0"]
+clients = ["./.dagger/modules/engine-schema", "github.com/dagger/ruby-sdk@v1.7.1"]
 
 [sdks.dang.scopes.".dagger/modules/security"]
 is-module = true
@@ -388,7 +388,7 @@ targetVersion = "v1.0.0-beta.27"
 
 [sdks.go.scopes.".dagger/modules/python-client-dev"]
 is-module = true
-clients = ["./.dagger/modules/engine-dev", "./.dagger/modules/engine-schema", "./.dagger/modules/python-client-dev/dockerd", "github.com/dagger/pytest", "github.com/dagger/wolfi@fdec349f9aad840f2853bc2e6534f2555788da04", "github.com/dagger/python-sdk@970e37261cab8a67f9640dfe19f4a6a7f027b76c"]
+clients = ["./.dagger/modules/engine-dev", "./.dagger/modules/engine-schema", "./.dagger/modules/python-client-dev/dockerd", "github.com/dagger/pytest", "github.com/dagger/wolfi@fdec349f9aad840f2853bc2e6534f2555788da04", "github.com/dagger/python-sdk@7c002cc1fc700dd37971f701a40f74258cb9c8cf"]
 
 [sdks.go.scopes.".dagger/modules/python-client-dev".settings]
 dangEntrypoint = true
