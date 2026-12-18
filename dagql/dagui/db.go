@@ -304,6 +304,11 @@ type DB struct {
 	// own subtrees in the same frame; the rest are single-entry.
 	surfacedChecks surfacedTreeMemo[CheckNode]
 
+	// A group's surfaced children depend on the surfacing root as well as
+	// db.mutations, so cache by surfaced node, not just representative span.
+	collectionTables   map[*CheckNode]*CollectionTable
+	collectionTablesAt uint64
+
 	surfacedConversation     []*MessageNode
 	surfacedConversationAt   uint64
 	surfacedConversationRoot SpanID
