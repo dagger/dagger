@@ -515,13 +515,13 @@ func (ClientSuite) TestServiceShare(ctx context.Context, t *testctx.T) {
 export NO_COLOR=1
 alice=$(XDG_STATE_HOME=/alice dagger identity)
 bob=$(XDG_STATE_HOME=/bob dagger identity)
-address="$alice::preview"
-XDG_STATE_HOME=/alice dagger --progress plain share web --as preview --endpoint tcp-8080 --allow-peer "$bob" >/tmp/share 2>&1 &
+address="$alice::web"
+XDG_STATE_HOME=/alice dagger --progress plain share web --only-endpoint tcp-8080 --allow-peer "$bob" >/tmp/share 2>&1 &
 owner=$!
 trap 'cat /tmp/share /tmp/other /tmp/start 2>/dev/null || true; kill $owner ${guest:-} 2>/dev/null || true' EXIT
 for i in $(seq 1 180); do
   kill -0 $owner
-  grep -q 'Sharing preview' /tmp/share && break
+  grep -q 'Sharing web' /tmp/share && break
   sleep 1
 done
 grep -q "dagger start $address" /tmp/share

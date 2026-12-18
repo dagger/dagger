@@ -19,9 +19,12 @@ import (
 
 var shareName = regexp.MustCompile("^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$")
 
+// ValidShareName reports whether name can identify a shared service.
+func ValidShareName(name string) bool { return shareName.MatchString(name) }
+
 func sharedAddress(address string) (string, string, bool) {
 	owner, name, ok := strings.Cut(address, "::")
-	return owner, name, ok && clientidentity.ValidFingerprint(owner) && shareName.MatchString(name)
+	return owner, name, ok && clientidentity.ValidFingerprint(owner) && ValidShareName(name)
 }
 
 // Connect only to the named endpoint on the service selected by the user.

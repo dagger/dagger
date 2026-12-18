@@ -26,7 +26,7 @@ dagger [options] [subcommand | file...]
 * [dagger check](#dagger-check)	 - Verify your project — tests, linters, type checks, security scans, etc.
 * [dagger cloud](#dagger-cloud)	 - Manage Dagger Cloud (checks, engines, traces, billing, etc.)
 * [dagger generate](#dagger-generate)	 - Generate derived files for your project — code, SDKs, types, docs, etc.
-* [dagger identity](#dagger-identity)	 - Print the public fingerprint of this Dagger client
+* [dagger identity](#dagger-identity)	 - Print the public peer ID of this Dagger client
 * [dagger init](#dagger-init)	 - Initialize a workspace and show the next commands
 * [dagger install](#dagger-install)	 - Install a module into your workspace
 * [dagger list](#dagger-list)	 - List artifacts or collection items
@@ -80,12 +80,12 @@ dagger agent [MATRIX | LINK]... [OPTIONS]
   -d, --debug                           Enable engine and trace diagnostics
       --engine string                   Select the engine: cloud, image://, container://, tcp://, tls://, ssh://, kube-pod://, unix:// (or set DAGGER_ENGINE; run 'dagger help engine' for details)
       --env string                      Apply a named env overlay; writes target it, creating it if missing
-      --git-auth-provider socket        Get Git HTTP credentials from a trusted socket (FINGERPRINT::NAME, unix:///path or unencrypted tcp://host:port)
-      --mac-provider socket             Run Mac commands on a trusted provider at socket (FINGERPRINT::NAME, unix:///path or unencrypted tcp://host:port)
+      --git-auth-provider socket        Get Git HTTP credentials from a trusted socket (PEER::NAME, unix:///path or unencrypted tcp://host:port)
+      --mac-provider socket             Run Mac commands on a trusted provider at socket (PEER::NAME, unix:///path or unencrypted tcp://host:port)
   -E, --no-exit                         Leave the TUI running after completion
       --progress string                 Progress output format (auto, plain, tty, dots, logs, report) (default "auto")
   -q, --quiet count                     Reduce verbosity (show progress, but clean up at the end)
-      --registry-auth-provider socket   Get registry credentials from a trusted socket (FINGERPRINT::NAME, unix:///path or unencrypted tcp://host:port)
+      --registry-auth-provider socket   Get registry credentials from a trusted socket (PEER::NAME, unix:///path or unencrypted tcp://host:port)
       --secret-provider string          Resolve one secret scheme with a trusted provider (SCHEME=ADDRESS)
   -i, --shell-on-error                  Open a shell when a Linux or Mac container command fails (needs an interactive terminal)
   -s, --silent                          Do not show progress at all
@@ -152,12 +152,12 @@ dagger api call [options] [function]...
   -d, --debug                           Enable engine and trace diagnostics
       --engine string                   Select the engine: cloud, image://, container://, tcp://, tls://, ssh://, kube-pod://, unix:// (or set DAGGER_ENGINE; run 'dagger help engine' for details)
       --env string                      Apply a named env overlay; writes target it, creating it if missing
-      --git-auth-provider socket        Get Git HTTP credentials from a trusted socket (FINGERPRINT::NAME, unix:///path or unencrypted tcp://host:port)
-      --mac-provider socket             Run Mac commands on a trusted provider at socket (FINGERPRINT::NAME, unix:///path or unencrypted tcp://host:port)
+      --git-auth-provider socket        Get Git HTTP credentials from a trusted socket (PEER::NAME, unix:///path or unencrypted tcp://host:port)
+      --mac-provider socket             Run Mac commands on a trusted provider at socket (PEER::NAME, unix:///path or unencrypted tcp://host:port)
   -E, --no-exit                         Leave the TUI running after completion
       --progress string                 Progress output format (auto, plain, tty, dots, logs, report) (default "auto")
   -q, --quiet count                     Reduce verbosity (show progress, but clean up at the end)
-      --registry-auth-provider socket   Get registry credentials from a trusted socket (FINGERPRINT::NAME, unix:///path or unencrypted tcp://host:port)
+      --registry-auth-provider socket   Get registry credentials from a trusted socket (PEER::NAME, unix:///path or unencrypted tcp://host:port)
       --secret-provider string          Resolve one secret scheme with a trusted provider (SCHEME=ADDRESS)
   -i, --shell-on-error                  Open a shell when a Linux or Mac container command fails (needs an interactive terminal)
   -s, --silent                          Do not show progress at all
@@ -269,12 +269,12 @@ EOF
   -d, --debug                           Enable engine and trace diagnostics
       --engine string                   Select the engine: cloud, image://, container://, tcp://, tls://, ssh://, kube-pod://, unix:// (or set DAGGER_ENGINE; run 'dagger help engine' for details)
       --env string                      Apply a named env overlay; writes target it, creating it if missing
-      --git-auth-provider socket        Get Git HTTP credentials from a trusted socket (FINGERPRINT::NAME, unix:///path or unencrypted tcp://host:port)
-      --mac-provider socket             Run Mac commands on a trusted provider at socket (FINGERPRINT::NAME, unix:///path or unencrypted tcp://host:port)
+      --git-auth-provider socket        Get Git HTTP credentials from a trusted socket (PEER::NAME, unix:///path or unencrypted tcp://host:port)
+      --mac-provider socket             Run Mac commands on a trusted provider at socket (PEER::NAME, unix:///path or unencrypted tcp://host:port)
   -E, --no-exit                         Leave the TUI running after completion
       --progress string                 Progress output format (auto, plain, tty, dots, logs, report) (default "auto")
   -q, --quiet count                     Reduce verbosity (show progress, but clean up at the end)
-      --registry-auth-provider socket   Get registry credentials from a trusted socket (FINGERPRINT::NAME, unix:///path or unencrypted tcp://host:port)
+      --registry-auth-provider socket   Get registry credentials from a trusted socket (PEER::NAME, unix:///path or unencrypted tcp://host:port)
       --secret-provider string          Resolve one secret scheme with a trusted provider (SCHEME=ADDRESS)
   -i, --shell-on-error                  Open a shell when a Linux or Mac container command fails (needs an interactive terminal)
   -s, --silent                          Do not show progress at all
@@ -335,12 +335,12 @@ dagger api with-session python main.py
   -d, --debug                           Enable engine and trace diagnostics
       --engine string                   Select the engine: cloud, image://, container://, tcp://, tls://, ssh://, kube-pod://, unix:// (or set DAGGER_ENGINE; run 'dagger help engine' for details)
       --env string                      Apply a named env overlay; writes target it, creating it if missing
-      --git-auth-provider socket        Get Git HTTP credentials from a trusted socket (FINGERPRINT::NAME, unix:///path or unencrypted tcp://host:port)
-      --mac-provider socket             Run Mac commands on a trusted provider at socket (FINGERPRINT::NAME, unix:///path or unencrypted tcp://host:port)
+      --git-auth-provider socket        Get Git HTTP credentials from a trusted socket (PEER::NAME, unix:///path or unencrypted tcp://host:port)
+      --mac-provider socket             Run Mac commands on a trusted provider at socket (PEER::NAME, unix:///path or unencrypted tcp://host:port)
   -E, --no-exit                         Leave the TUI running after completion
       --progress string                 Progress output format (auto, plain, tty, dots, logs, report) (default "auto")
   -q, --quiet count                     Reduce verbosity (show progress, but clean up at the end)
-      --registry-auth-provider socket   Get registry credentials from a trusted socket (FINGERPRINT::NAME, unix:///path or unencrypted tcp://host:port)
+      --registry-auth-provider socket   Get registry credentials from a trusted socket (PEER::NAME, unix:///path or unencrypted tcp://host:port)
       --secret-provider string          Resolve one secret scheme with a trusted provider (SCHEME=ADDRESS)
   -i, --shell-on-error                  Open a shell when a Linux or Mac container command fails (needs an interactive terminal)
   -s, --silent                          Do not show progress at all
@@ -387,12 +387,12 @@ dagger check [--fail-fast] [MATRIX | LINK]... [OPTIONS]
   -d, --debug                           Enable engine and trace diagnostics
       --engine string                   Select the engine: cloud, image://, container://, tcp://, tls://, ssh://, kube-pod://, unix:// (or set DAGGER_ENGINE; run 'dagger help engine' for details)
       --env string                      Apply a named env overlay; writes target it, creating it if missing
-      --git-auth-provider socket        Get Git HTTP credentials from a trusted socket (FINGERPRINT::NAME, unix:///path or unencrypted tcp://host:port)
-      --mac-provider socket             Run Mac commands on a trusted provider at socket (FINGERPRINT::NAME, unix:///path or unencrypted tcp://host:port)
+      --git-auth-provider socket        Get Git HTTP credentials from a trusted socket (PEER::NAME, unix:///path or unencrypted tcp://host:port)
+      --mac-provider socket             Run Mac commands on a trusted provider at socket (PEER::NAME, unix:///path or unencrypted tcp://host:port)
   -E, --no-exit                         Leave the TUI running after completion
       --progress string                 Progress output format (auto, plain, tty, dots, logs, report) (default "auto")
   -q, --quiet count                     Reduce verbosity (show progress, but clean up at the end)
-      --registry-auth-provider socket   Get registry credentials from a trusted socket (FINGERPRINT::NAME, unix:///path or unencrypted tcp://host:port)
+      --registry-auth-provider socket   Get registry credentials from a trusted socket (PEER::NAME, unix:///path or unencrypted tcp://host:port)
       --secret-provider string          Resolve one secret scheme with a trusted provider (SCHEME=ADDRESS)
   -i, --shell-on-error                  Open a shell when a Linux or Mac container command fails (needs an interactive terminal)
   -s, --silent                          Do not show progress at all
@@ -1254,12 +1254,12 @@ dagger generate [MATRIX | LINK]... [OPTIONS]
   -d, --debug                           Enable engine and trace diagnostics
       --engine string                   Select the engine: cloud, image://, container://, tcp://, tls://, ssh://, kube-pod://, unix:// (or set DAGGER_ENGINE; run 'dagger help engine' for details)
       --env string                      Apply a named env overlay; writes target it, creating it if missing
-      --git-auth-provider socket        Get Git HTTP credentials from a trusted socket (FINGERPRINT::NAME, unix:///path or unencrypted tcp://host:port)
-      --mac-provider socket             Run Mac commands on a trusted provider at socket (FINGERPRINT::NAME, unix:///path or unencrypted tcp://host:port)
+      --git-auth-provider socket        Get Git HTTP credentials from a trusted socket (PEER::NAME, unix:///path or unencrypted tcp://host:port)
+      --mac-provider socket             Run Mac commands on a trusted provider at socket (PEER::NAME, unix:///path or unencrypted tcp://host:port)
   -E, --no-exit                         Leave the TUI running after completion
       --progress string                 Progress output format (auto, plain, tty, dots, logs, report) (default "auto")
   -q, --quiet count                     Reduce verbosity (show progress, but clean up at the end)
-      --registry-auth-provider socket   Get registry credentials from a trusted socket (FINGERPRINT::NAME, unix:///path or unencrypted tcp://host:port)
+      --registry-auth-provider socket   Get registry credentials from a trusted socket (PEER::NAME, unix:///path or unencrypted tcp://host:port)
       --secret-provider string          Resolve one secret scheme with a trusted provider (SCHEME=ADDRESS)
   -i, --shell-on-error                  Open a shell when a Linux or Mac container command fails (needs an interactive terminal)
   -s, --silent                          Do not show progress at all
@@ -1275,11 +1275,11 @@ dagger generate [MATRIX | LINK]... [OPTIONS]
 
 ## dagger identity
 
-Print the public fingerprint of this Dagger client
+Print the public peer ID of this Dagger client
 
 ### Synopsis
 
-Print the public fingerprint of this Dagger client.
+Print the public peer ID of this Dagger client.
 
 The first run creates a private key in the user's Dagger state directory.
 Set DAGGER_IDENTITY to the path of an existing private key to use it instead.
@@ -2739,18 +2739,25 @@ dagger settings [module] [key] [value...]
 Give one peer access to a service on the same engine until you stop this command
 
 ```
-dagger share MATRIX|LINK --as NAME --allow-peer FINGERPRINT
+dagger share MATRIX|LINK --allow-peer PEER [--as NAME]
+```
+
+### Examples
+
+```
+  dagger share web --allow-peer bob
+  dagger -m core share host-providers --only-endpoint mac --allow-peer ci
 ```
 
 ### Options
 
 ```
-      --allow-llm strings          List of URLs of remote modules allowed to access LLM APIs, or 'all' to allow every loaded module for the entire session
-      --allow-peer string          Recipient fingerprint from dagger identity
-      --allow-secret stringArray   Allow an exact op:// reference on the secrets endpoint (repeat for more)
-      --as string                  Name for the shared service
-      --endpoint stringArray       Share only this named endpoint (repeat for more, required for providers and endpoints without TCP bindings)
-  -m, --load-module string         Use a one-off module (local path or git ref)
+      --allow-llm strings           List of URLs of remote modules allowed to access LLM APIs, or 'all' to allow every loaded module for the entire session
+      --allow-peer string           Recipient alias from [peers] or ID from dagger identity
+      --allow-secret stringArray    Allow an exact op:// reference on the secrets endpoint (repeat for more)
+      --as string                   Shared name (defaults to the service name)
+  -m, --load-module string          Use a one-off module (local path or git ref)
+      --only-endpoint stringArray   Share only this endpoint (repeat for more, required for host providers and endpoints without TCP bindings)
 ```
 
 ### Options inherited from parent commands
@@ -2801,12 +2808,12 @@ dagger shell [MATRIX | LINK] [OPTIONS]
   -d, --debug                           Enable engine and trace diagnostics
       --engine string                   Select the engine: cloud, image://, container://, tcp://, tls://, ssh://, kube-pod://, unix:// (or set DAGGER_ENGINE; run 'dagger help engine' for details)
       --env string                      Apply a named env overlay; writes target it, creating it if missing
-      --git-auth-provider socket        Get Git HTTP credentials from a trusted socket (FINGERPRINT::NAME, unix:///path or unencrypted tcp://host:port)
-      --mac-provider socket             Run Mac commands on a trusted provider at socket (FINGERPRINT::NAME, unix:///path or unencrypted tcp://host:port)
+      --git-auth-provider socket        Get Git HTTP credentials from a trusted socket (PEER::NAME, unix:///path or unencrypted tcp://host:port)
+      --mac-provider socket             Run Mac commands on a trusted provider at socket (PEER::NAME, unix:///path or unencrypted tcp://host:port)
   -E, --no-exit                         Leave the TUI running after completion
       --progress string                 Progress output format (auto, plain, tty, dots, logs, report) (default "auto")
   -q, --quiet count                     Reduce verbosity (show progress, but clean up at the end)
-      --registry-auth-provider socket   Get registry credentials from a trusted socket (FINGERPRINT::NAME, unix:///path or unencrypted tcp://host:port)
+      --registry-auth-provider socket   Get registry credentials from a trusted socket (PEER::NAME, unix:///path or unencrypted tcp://host:port)
       --secret-provider string          Resolve one secret scheme with a trusted provider (SCHEME=ADDRESS)
   -i, --shell-on-error                  Open a shell when a Linux or Mac container command fails (needs an interactive terminal)
   -s, --silent                          Do not show progress at all
@@ -2845,12 +2852,12 @@ dagger start [MATRIX | LINK]... [OPTIONS]
   -d, --debug                           Enable engine and trace diagnostics
       --engine string                   Select the engine: cloud, image://, container://, tcp://, tls://, ssh://, kube-pod://, unix:// (or set DAGGER_ENGINE; run 'dagger help engine' for details)
       --env string                      Apply a named env overlay; writes target it, creating it if missing
-      --git-auth-provider socket        Get Git HTTP credentials from a trusted socket (FINGERPRINT::NAME, unix:///path or unencrypted tcp://host:port)
-      --mac-provider socket             Run Mac commands on a trusted provider at socket (FINGERPRINT::NAME, unix:///path or unencrypted tcp://host:port)
+      --git-auth-provider socket        Get Git HTTP credentials from a trusted socket (PEER::NAME, unix:///path or unencrypted tcp://host:port)
+      --mac-provider socket             Run Mac commands on a trusted provider at socket (PEER::NAME, unix:///path or unencrypted tcp://host:port)
   -E, --no-exit                         Leave the TUI running after completion
       --progress string                 Progress output format (auto, plain, tty, dots, logs, report) (default "auto")
   -q, --quiet count                     Reduce verbosity (show progress, but clean up at the end)
-      --registry-auth-provider socket   Get registry credentials from a trusted socket (FINGERPRINT::NAME, unix:///path or unencrypted tcp://host:port)
+      --registry-auth-provider socket   Get registry credentials from a trusted socket (PEER::NAME, unix:///path or unencrypted tcp://host:port)
       --secret-provider string          Resolve one secret scheme with a trusted provider (SCHEME=ADDRESS)
   -i, --shell-on-error                  Open a shell when a Linux or Mac container command fails (needs an interactive terminal)
   -s, --silent                          Do not show progress at all
@@ -3221,12 +3228,12 @@ dagger workspace exec [OPTIONS] [--] COMMAND [ARGS...] [flags]
   -d, --debug                           Enable engine and trace diagnostics
       --engine string                   Select the engine: cloud, image://, container://, tcp://, tls://, ssh://, kube-pod://, unix:// (or set DAGGER_ENGINE; run 'dagger help engine' for details)
       --env string                      Apply a named env overlay; writes target it, creating it if missing
-      --git-auth-provider socket        Get Git HTTP credentials from a trusted socket (FINGERPRINT::NAME, unix:///path or unencrypted tcp://host:port)
-      --mac-provider socket             Run Mac commands on a trusted provider at socket (FINGERPRINT::NAME, unix:///path or unencrypted tcp://host:port)
+      --git-auth-provider socket        Get Git HTTP credentials from a trusted socket (PEER::NAME, unix:///path or unencrypted tcp://host:port)
+      --mac-provider socket             Run Mac commands on a trusted provider at socket (PEER::NAME, unix:///path or unencrypted tcp://host:port)
   -E, --no-exit                         Leave the TUI running after completion
       --progress string                 Progress output format (auto, plain, tty, dots, logs, report) (default "auto")
   -q, --quiet count                     Reduce verbosity (show progress, but clean up at the end)
-      --registry-auth-provider socket   Get registry credentials from a trusted socket (FINGERPRINT::NAME, unix:///path or unencrypted tcp://host:port)
+      --registry-auth-provider socket   Get registry credentials from a trusted socket (PEER::NAME, unix:///path or unencrypted tcp://host:port)
       --secret-provider string          Resolve one secret scheme with a trusted provider (SCHEME=ADDRESS)
   -i, --shell-on-error                  Open a shell when a Linux or Mac container command fails (needs an interactive terminal)
   -s, --silent                          Do not show progress at all

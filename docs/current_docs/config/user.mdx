@@ -52,7 +52,7 @@ A repository with multiple remotes is keyed by `origin` only; a repository with 
 
 ## Client identity
 
-Run `dagger identity` to print the public fingerprint of this client. The command runs locally. It does not connect to an engine or grant access to resources.
+Run `dagger identity` to print the public ID of this client. The command runs locally. It does not connect to an engine or grant access to resources.
 
 The first run creates an ML-DSA-44 private key in `$XDG_STATE_HOME/dagger/identity`. The default path on Linux is `~/.local/state/dagger/identity`. Keep this file private. Anyone with a copy can use the same identity.
 
@@ -91,6 +91,23 @@ leave_old_engines = true
 
 The `DAGGER_LEAVE_OLD_ENGINE` environment variable, when set, takes precedence over this setting. The setting takes precedence over the `cleanup` parameter of an `image://` engine URL.
 
+## Peer aliases
+
+Use a short name for a client you trust. Run `dagger identity` on that client.
+Verify its ID with the owner. Then add the full ID to your own `config.toml`.
+
+```toml
+[peers]
+studio = "PASTE_THE_STUDIO_ID_HERE"
+```
+
+Use 1 to 32 lowercase letters, digits or hyphens. Start the alias with a letter.
+Only your CLI uses this alias. It resolves the name to the peer ID before it connects.
+An alias does not grant access.
+
+You can use an alias or the full ID with `--allow-peer`, `dagger start` and provider addresses.
+The CLI checks the ID for typing errors. It also accepts the earlier `sha256:` format.
+
 ## Default providers
 
 Default providers apply to commands that run pipelines or serve the Dagger API.
@@ -126,18 +143,18 @@ A host policy blocks provider sockets.
 ### Use a shared provider
 
 Connect both clients to the same trusted engine. Run `dagger identity` on each client.
-Set `CI_ID` on the Mac to the runner's fingerprint. Set `STUDIO_ID` on the runner to the Mac's fingerprint.
+Use [peer aliases](#peer-aliases). On the Mac, name the runner `ci`. On the runner, name the Mac `studio`.
 
 On the Mac, share only the Mac endpoint. Keep the command running.
 
 ```shell
-dagger -m core share providers --as providers --endpoint mac --allow-peer "$CI_ID"
+dagger -m core share host-providers --only-endpoint mac --allow-peer ci
 ```
 
-On the runner, use the address that the Mac prints. Existing calls to `dag.mac()` use this provider.
+On the runner, use the command that the Mac prints or use the alias. Existing calls to `dag.mac()` use this provider.
 
 ```shell
-dagger --mac-provider "$STUDIO_ID::providers" check
+dagger --mac-provider studio::host-providers check
 ```
 
 You can also set `mac` in `[providers]` to the same address.
@@ -146,21 +163,21 @@ The recipient can read credentials from each endpoint you select.
 
 ### Share selected 1Password secrets
 
-On the bastion, grant the runner access to one exact reference. Repeat `--allow-secret` for each additional reference.
+On the bastion, name the runner `ci` and grant it access to one exact reference. Repeat `--allow-secret` for each additional reference.
 The built-in `secrets` endpoint denies all other lookups.
 
 ```shell
-dagger -m core share providers --as vault --endpoint secrets \
-  --allow-secret op://team/ci/token --allow-peer "$CI_ID"
+dagger -m core share host-providers --as vault --only-endpoint secrets \
+  --allow-secret op://team/ci/token --allow-peer ci
 ```
 
-On the runner, set `BASTION_ID` to the bastion's fingerprint.
+On the runner, name the bastion `bastion`.
 
 ```shell
-dagger --secret-provider "op=$BASTION_ID::vault" check
+dagger --secret-provider op=bastion::vault check
 ```
 
-To save this setting, set `secret` in `[providers]` to `op=FINGERPRINT::vault`.
+To save this setting, set `secret` in `[providers]` to `op=bastion::vault`.
 Only `op://` requests go to the bastion. If the bastion rejects a request, Dagger stops that lookup.
 The runner can read the granted values. Stopping the share cannot revoke values the runner has read.
 

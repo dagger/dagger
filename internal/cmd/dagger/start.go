@@ -50,11 +50,13 @@ var startCmd = &cobra.Command{
 			opts.RootFilter = (*dagui.DB).ServiceDisplaySpans
 			defer func() { opts.RootFilter = previous }()
 		}
-		if len(args) > 0 && strings.HasPrefix(args[0], "sha256:") && strings.Contains(args[0], "::") {
-			if len(args) != 1 || startListMode {
-				return fmt.Errorf("start expects one shared service address")
+		if len(args) > 0 {
+			if _, _, shared := splitPeerAddress(args[0]); shared {
+				if len(args) != 1 || startListMode {
+					return fmt.Errorf("start expects one shared service address")
+				}
+				return startSharedService(cmd.Context(), args[0])
 			}
-			return startSharedService(cmd.Context(), args[0])
 		}
 		params, err := artifactClientParams(client.Params{SkipWorkspaceModules: true}, args)
 		if err != nil {
