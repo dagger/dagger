@@ -1992,11 +1992,9 @@ func (src *ModuleSource) LoadContextDir(
 		if err != nil {
 			return inst, fmt.Errorf("failed to content-hash contextual directory: %w", err)
 		}
-		if dgst != "" {
-			inst, err = inst.WithContentDigest(ctx, dgst)
-			if err != nil {
-				return inst, fmt.Errorf("failed to set contextual directory content digest: %w", err)
-			}
+		inst, err = inst.WithContentDigest(ctx, dgst)
+		if err != nil {
+			return inst, fmt.Errorf("failed to set contextual directory content digest: %w", err)
 		}
 	}
 
@@ -2265,9 +2263,6 @@ func (src *ModuleSource) loadContextFromSource(
 		dgst, _, err := GetContentHashFromDirectory(ctx, snapshot, dirPath)
 		if err != nil {
 			return inst, err
-		}
-		if dgst == "" {
-			return ctxDir, nil
 		}
 		inst, err = ctxDir.WithContentDigest(ctx, dgst)
 		if err != nil {

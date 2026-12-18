@@ -645,9 +645,10 @@ func withDirectoryContentDigest(
 // copied to the same place from two roots are one result. A directory rooted
 // at / is keyed by its files alone, and one with no files hash by what its
 // content digest says, so for those it is src's content digest. A copy that
-// applies .gitignore rules also reads rules above src's root, so it is keyed
-// by src's content digest, which says where src is rooted. It is "" when src
-// has no content digest.
+// applies .gitignore rules reads them only from src's root down, so the files
+// are all it needs. It is still keyed by src's content digest, which also says
+// where src is rooted: a stricter key than the copy needs, kept as it was. It
+// is "" when src has no content digest.
 func copySourceDigest(src dagql.ObjectResult[*core.Directory], gitignore bool) (digest.Digest, error) {
 	srcCall, err := src.ResultCall()
 	if err != nil {
