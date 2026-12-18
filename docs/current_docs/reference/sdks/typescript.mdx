@@ -27,7 +27,11 @@ dagger module init typescript --name build-tools -y
 
 Install uses the active `dagger.toml` or creates one at the workspace root.
 To create the configuration in a subdirectory instead, run install there with
-`--here`. The examples use a new root configuration and TypeScript SDK v1.6.0.
+`--here`. The examples start with a new root configuration.
+
+This guide covers TypeScript SDK v1.7.0 with the Dagger CLI and engine at
+v1.0.0-beta.34. A later unversioned install can resolve a newer SDK.
+To install v1.7.0 exactly, [pin the SDK release](#engine-version).
 
 Init returns a [changeset](../../using/generating.mdx) with the starter,
 generated files and workspace edits. Use `-y` (`--auto-apply`) to write the
@@ -109,16 +113,17 @@ the entrypoint installs dependencies in a container, bundles the dispatcher
 with esbuild and runs it with Node. The dispatcher loads the module classes,
 restores object state and invokes the requested constructor or method.
 
-The SDK writes the package and compiler settings below on a beta.32 engine
-with the matching core package available on npm. The core range depends on
-the [engine version](#engine-version).
+Init uses the running engine's release for `@dagger.io/core` when the
+matching package is available on npm. Otherwise it uses the
+[SDK bundle target](#engine-version). The files below show the fallback
+to beta.33 when npm has no core package for the beta.34 engine.
 
 ```json title="package.json"
 {
   "type": "module",
   "dependencies": {
     "@dagger.io/connect": "1.0.0-beta.5",
-    "@dagger.io/core": ">=1.0.0-beta.32 <1.0.0-beta.33",
+    "@dagger.io/core": ">=1.0.0-beta.33 <1.0.0-beta.34",
     "@dagger.io/module": "1.0.0-beta.5",
     "@dagger.io/session": "1.0.0-beta.5",
     "@dagger.io/telemetry": "1.0.0-beta.5",
@@ -349,10 +354,14 @@ export class BuildTools {
 }
 ```
 
-Pass an object implementing `Formatter` from another module. The CLI skips
-functions with interface arguments. Returning an interface requires an
-object with an engine ID, such as an object from a generated client or an
-interface argument passed through from the caller.
+The CLI skips functions with interface arguments. Call `render` from
+another module. If the caller gets `formatter` from a separate generated
+client, run `await formatter.id()` first to load that dependency into
+the session. Then pass the object to `buildTools().render(formatter, text)`.
+
+Returning an interface requires an object with an engine ID, such as an
+object from a generated client or an interface argument passed through
+from the caller.
 
 ## Core Dagger types
 
@@ -576,29 +585,37 @@ files with the source changes that required them. Run
 
 The SDK release selects the generator. Check `dagger.lock` for the resolved
 tag and Git revision of `github.com/dagger/typescript-sdk`. To pin a new
-installation, use `dagger module install dagger.io/sdk/typescript@v1.6.0`.
-For an existing installation, use `dagger module update typescript-sdk@v1.6.0`
+installation, use `dagger module install dagger.io/sdk/typescript@v1.7.0`.
+For an existing installation, use `dagger module update typescript-sdk@v1.7.0`
 and regenerate.
 
 | Version | Where to find it |
 |---|---|
-| Engine requirement | The SDK module's own manifest requires `v1.0.0-beta.26` or later at SDK v1.6.0. Use a matching CLI and engine that support the selected API versions |
-| SDK bundle target | `dagger api call typescript-sdk bundle-engine-version` returns `v1.0.0-beta.28` for v1.6.0. Generation writes this Dagger import and the Dang language version `2.1` to `entrypoint/dang.toml` |
+| Engine requirement | The SDK v1.7.0 manifest requires `v1.0.0-beta.26` or later. Use a matching CLI and engine that support the selected API versions |
+| SDK bundle target | `dagger api call typescript-sdk bundle-engine-version` returns `v1.0.0-beta.33` for v1.7.0. Generation writes this Dagger import and the Dang language version `2.1` to `entrypoint/dang.toml` |
 | TypeScript API | The installed `@dagger.io/core` version determines the API requested by the TypeScript process. Check the range in `package.json` or `deno.json` and the resolved package in the package-manager lockfile |
 
 Leave `targetVersion` unset for the default. The init flag
-`--target-version=v1.0.0-beta.28` records `targetVersion` in the scope's
+`--target-version=v1.0.0-beta.33` records `targetVersion` in the scope's
 `settings` in `dagger.toml`. This SDK release accepts only its own bundle
 target, with or without the `v` prefix. Choose a different SDK release for
-a different bundle target.
+a different bundle target. The default module manifest has no `engineVersion`
+to edit.
 
-For the default npm packages, init uses the engine release if its core
-package is published and reachable. Otherwise it falls back to the bundle
-release. Regeneration advances an SDK-generated core range to a newer engine
-release when that package is available. It leaves an exact version such as
-`"1.0.0-beta.32"` alone. To hold the core API at a specific published
-release, use such a pin in the package manifest and refresh the package lock.
-The default module manifest has no `engineVersion` to edit.
+`dagger generate` preserves the module's `@dagger.io/core` range or exact
+version even on a newer engine. It selects a version [as init does](#file-layout)
+only when the entry is missing.
+
+To upgrade on Node or Bun, edit the entry in `package.json` or delete it
+to let the SDK choose again. Keep the space after the colon, as in
+`"@dagger.io/core": "1.0.0-beta.33"`, so the SDK recognizes the pin.
+Run `dagger generate -y` to update the dependency clients, then reinstall
+packages to refresh the lockfile.
+
+Deno keeps the pin in `deno.json` under `imports`. Keep the
+`npm:@dagger.io/core@` prefix. The generated range
+`npm:@dagger.io/core@~1.0.0-beta.33` allows later betas. Use
+`npm:@dagger.io/core@1.0.0-beta.33` to hold that release.
 
 ### Compatibility settings
 
@@ -607,7 +624,7 @@ Older modules may import `@dagger.io/dagger` and call dependencies through
 layout. Use their init flags for new scopes or change the scope's `settings`
 in `dagger.toml` and regenerate for existing ones.
 
-| Setting | Effect in v1.6.0 |
+| Setting | Effect in v1.7.0 |
 |---|---|
 | `globalClient` (`--global-client`) | Generate the aggregate `@dagger.io/dagger` package in `clients/dagger/`. With dependencies, `clients/compat.gen.ts` adds their root functions to the client |
 | `noRemoteCoreLib` (`--no-remote-core-lib`) | Include the bundled library under `clients/dagger/`. This implies the aggregate client |
@@ -615,6 +632,13 @@ in `dagger.toml` and regenerate for existing ones.
 
 The SDK seeds the matching imports at init. When switching layouts in an
 existing module, update authored imports to match.
+
+With `globalClient` on Node or Bun, the core pin normally lives in
+`clients/dagger/package.json`. If the module's own `package.json` also
+declares `@dagger.io/core`, edit that entry instead. It takes precedence.
+To let the SDK choose again, remove the entry from both files and regenerate.
+With `noRemoteCoreLib` or `legacyRuntime`, the SDK bundle supplies the core
+bindings.
 
 ## Checks, generators, directives and ignore
 
@@ -909,7 +933,7 @@ assert on the results in a check.
 Run the same checks from a clean checkout. For example, pin the CLI in
 a GitHub Actions workflow.
 
-```yaml title=".github/workflows/ci.yml"
+```yaml title=".github/workflows/ci.yml" template
 name: ci
 on: [push, pull_request]
 jobs:
@@ -919,7 +943,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dagger/dagger-for-github@v6
         with:
-          version: "v1.0.0-beta.32"
+          version: "v{{ version }}"
           verb: check
           args: --generated=true
 ```
