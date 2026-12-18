@@ -1,12 +1,8 @@
 name = "dagger-dev"
-engineVersion = "v1.0.0-beta.32"
+engineVersion = "v1.0.0-0"
 
 [runtime]
   source = "dang"
-
-[[dependencies]]
-  name = "cli-dev"
-  source = "../cli-dev"
 
 [[dependencies]]
   name = "engine-dev"
