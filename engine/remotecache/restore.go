@@ -1252,22 +1252,23 @@ func (g goneSet) names(chain *dagql.OfferedChain) bool {
 	return false
 }
 
-// leaveGoneUnoffered empties the offer of each output of the part whose chain
-// names a gone layer (goneSet.names), and returns how many it emptied. It
-// takes the output's renewal key and its addresses, so that a read of the
-// part has nothing to download and nothing to renew: the offer fails at once,
-// with no request, and the engine makes the part itself, as it does for a
-// value its cache lost. Otherwise the read would ask the service to renew a
-// layer the service has said is gone. The output stays in the part, with its
-// owner, so that its rows keep their place in the records' closure, which
+// leaveGoneUnoffered turns each output of the part whose chain names a gone
+// layer (goneSet.names) into a pending output with no chain, and returns how
+// many it turned. That is the representation of a part its producer knows has
+// no source: the merge attaches no offer to the row, so a read of the part has
+// nothing to download, nothing to renew and no provider for other reads to
+// join, and the engine makes the part itself, as it does for a value its cache
+// lost. Otherwise the read would ask the service to renew a layer the service
+// has said is gone. The output stays in the part, with its owner, so that the
+// rows its owner names keep their place in the records' closure, which
 // dropping the output would break.
 //
 // An output that names a prefix of another output's chain is judged by the
 // layers it names, as a merge reads them (dagql.ResolveChainPrefixes). When
 // none of those layers is gone, it becomes a chain of its own and keeps the
 // renewal key and the addresses of the chain it names, even when that chain
-// is emptied. It runs after fillAddresses, so that an emptied chain also
-// loses the addresses the table gave it.
+// is gone. It runs after fillAddresses, which gives the table's addresses to
+// the chains that stay.
 func leaveGoneUnoffered(bundle *dagql.ValueBundle, gone goneSet) int {
 	if gone.empty() || len(bundle.Outputs) == 0 {
 		return 0
@@ -1278,11 +1279,11 @@ func leaveGoneUnoffered(bundle *dagql.ValueBundle, gone goneSet) int {
 		// The part's check says what is wrong with it.
 		return 0
 	}
-	emptied := make([]bool, len(resolved.Outputs))
+	goneOutputs := make([]bool, len(resolved.Outputs))
 	left := 0
 	for i, out := range resolved.Outputs {
 		if out.Chain != nil && gone.names(out.Chain) {
-			emptied[i] = true
+			goneOutputs[i] = true
 			left++
 		}
 	}
@@ -1292,10 +1293,8 @@ func leaveGoneUnoffered(bundle *dagql.ValueBundle, gone goneSet) int {
 	for i := range bundle.Outputs {
 		out := &bundle.Outputs[i]
 		switch {
-		case emptied[i]:
-			chain := *resolved.Outputs[i].Chain
-			chain.RenewalKey, chain.Addresses = "", nil
-			out.Chain, out.Layers, out.Prefix = &chain, nil, nil
+		case goneOutputs[i]:
+			out.State, out.Value, out.Chain, out.Layers, out.Prefix = "pending", nil, nil, nil, nil
 		case out.Prefix != nil:
 			out.Chain, out.Layers, out.Prefix = resolved.Outputs[i].Chain, nil, nil
 		}

@@ -686,9 +686,29 @@ type chainFixture struct {
 // newChainFixture builds a real two-layer chain in its own store.
 func newChainFixture(t *testing.T, tag string) chainFixture {
 	t.Helper()
-	ctx := context.Background()
 	store := testutil.NewStore(t)
 	lower, _ := store.Build(t, nil, "lower.txt", "lower bytes "+tag)
+	return chainFixtureOver(t, store, lower, tag)
+}
+
+// newSharingChainFixtures builds a real two-layer chain for each tag, all over
+// one lower layer: the chains share their first blob.
+func newSharingChainFixtures(t *testing.T, tags ...string) []chainFixture {
+	t.Helper()
+	store := testutil.NewStore(t)
+	lower, _ := store.Build(t, nil, "lower.txt", "lower bytes shared")
+	var fixtures []chainFixture
+	for _, tag := range tags {
+		fixtures = append(fixtures, chainFixtureOver(t, store, lower, tag))
+	}
+	return fixtures
+}
+
+// chainFixtureOver builds a real chain of lower and an upper layer of the
+// tag's, in store.
+func chainFixtureOver(t *testing.T, store *testutil.Store, lower snapshots.ImmutableRef, tag string) chainFixture {
+	t.Helper()
+	ctx := context.Background()
 	upper, _ := store.Build(t, lower, "upper.txt", "upper bytes "+tag)
 	export := func(ref snapshots.ImmutableRef) *snapshots.ExportChain {
 		chain, err := ref.ExportChain(ctx, config.RefConfig{Compression: compression.New(compression.Uncompressed)})
@@ -1227,20 +1247,6 @@ func TestRenewalExhaustion(t *testing.T) {
 		f.attach(t, f.receiver, exhaustionOffer(chain, "", false))
 		requireFallback(t, f, f.run(), "offer has no renewal key")
 		require.Empty(t, taken())
-		f.requireOneLinePerAttempt(t)
-	})
-	t.Run("offer left without addresses or key", func(t *testing.T) {
-		// A restore leaves a chain unoffered when its file's objects are gone:
-		// the part is made at once, with no download and no renewal request.
-		f := newExhaustionFixture(t, chain)
-		taken := renewalConsumer(t, attachTestBridge(t, f.cache.PartContentSource()), renewChain(chain))
-		offer := exhaustionOffer(chain, "", false)
-		offer.Chain.Addresses = nil
-		f.attach(t, f.receiver, offer)
-		requireFallback(t, f, f.run(), "offer has no renewal key")
-		require.Empty(t, taken(), "no renewal request")
-		require.Zero(t, f.transport.total(), "no download")
-		require.EqualValues(t, 1, f.demand.revision, "the offer was tried once and exhausted")
 		f.requireOneLinePerAttempt(t)
 	})
 	t.Run("full mailbox", func(t *testing.T) {

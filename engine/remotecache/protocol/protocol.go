@@ -789,8 +789,8 @@ type AddressTable struct {
 
 // GoneObjects are the blobs, by digest, and the packs, by ID, that a set
 // file's parts name and the service's own records say the store no longer
-// has. The engine empties the offer of each chain that names one, so that no
-// read has to ask the service to renew a layer it has already said is gone.
+// has. The engine offers no part of a chain that names one, so that none is
+// read, or asked of the service to renew, once the service has said it is gone.
 type GoneObjects struct {
 	Blobs []digest.Digest `json:"blobs,omitempty"`
 	Packs []digest.Digest `json:"packs,omitempty"`
