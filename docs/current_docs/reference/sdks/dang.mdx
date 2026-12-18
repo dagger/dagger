@@ -12,14 +12,16 @@ Use Dang to orchestrate containers and services or work with workspace files. Fo
 
 ## Create a module
 
-Run the commands from the root of a Git repository with the Dagger CLI and a working engine. Dang needs no separate toolchain. In an existing workspace, start beside the active `dagger.toml`. The first install creates this file if it's missing.
+Use the Dagger CLI and engine v1.0.0-beta.33 or later for the [native manifest](#native-manifest). Dang needs no separate toolchain.
+
+Run the commands from the root of a Git repository. In an existing workspace, start beside the active `dagger.toml`. The first install creates this file if it's missing.
 
 ```shell
 dagger module install dagger.io/sdk/dang
 dagger module init dang --name my-ci -y
 ```
 
-The install registers `dang-sdk` as the provider for `dang`. The SDK manages module files. The engine supplies the runtime.
+The install registers `dang-sdk` as the provider for `dang`. This guide describes Dang SDK v1.1.0. A later unversioned install can select a newer release. To request this exact [SDK release](#engine-version), use `dagger module install dagger.io/sdk/dang@v1.1.0` on first install.
 
 `dagger module init` returns a [changeset](../../using/generating.mdx). Omit `-y` to review the diff and confirm interactively. Headless runs require `-y` to apply changes without prompting. Use `--no-apply` to preview only.
 
@@ -52,9 +54,9 @@ By default, the module directory is `.dagger/modules/<name>` beside the active `
 | `--path tools/lint` | Create a scope relative to the current directory. The directory name supplies the module name unless `--name` is given. A custom path skips automatic installation. |
 | `--install` | Install even with `--path`. Use `--install=false` to skip installation at the default path. |
 | `--main` | Install and select the module as main. Use `--main=false` to skip main selection. `--main` conflicts with `--install=false`. |
-| `--template minimal` | Select the only template in Dang SDK v1.0.1, also the default. |
-| `--fat` | Also generate `dagger.json` for older engines. Off by default. |
-| `--lock` | Include selected Git commits as dependency pins in the module manifest. Off by default. The workspace still has a `dagger.lock`. |
+| `--template minimal` | Select the default and only template in Dang SDK v1.1.0. |
+| `--fat` | Generate `dagger.json` for a legacy `[runtime]` module. Native modules omit it even with this flag. Off by default. |
+| `--lock` | Write Git commit pins in `dang.toml` for native modules or `dagger-module.toml` for legacy modules. Off by default. The workspace still has a `dagger.lock`. |
 
 ### Generated layout
 
@@ -63,19 +65,30 @@ dagger.toml                       # workspace configuration
 dagger.lock                       # generated workspace lockfile
 .dagger/modules/my-ci/
 ├── dagger-module.toml            # generated module manifest
+├── dang.toml                     # SDK-managed language version and Dagger imports
 └── main.dang                     # starter source to edit
 ```
 
-Commit all four files. There are no downloaded language packages or build artifacts to ignore. Dagger records resolved Git references and image pins in `dagger.lock`. Commit updates to it alongside the changes that use them.
+Commit all five files. There are no downloaded language packages or build artifacts to ignore. Dagger records resolved Git references and image pins in `dagger.lock`. Commit updates to it alongside the changes that use them.
 
-The `[runtime]` table selects the engine's built-in Dang interpreter. The [engine version](#engine-version) depends on the engine running at initialization. For example, initialization on v1.0.0-beta.32 produces this manifest.
+The native entrypoint tells the engine to run the module's Dang source with its built-in interpreter. These files show the result of initialization on Dagger v1.0.0-beta.34.
 
 ```toml title=".dagger/modules/my-ci/dagger-module.toml"
 name = "my-ci"
-engineVersion = "v1.0.0-beta.32"
 
-[runtime]
-source = "dang"
+[entrypoint]
+kind = "native"
+```
+
+The SDK records the Dang language version and the [required Dagger version](#engine-version) in a separate file.
+
+```toml title=".dagger/modules/my-ci/dang.toml"
+dang = "2.5"
+
+[imports]
+
+[imports.Dagger]
+dagger = "v1.0.0-beta.34"
 ```
 
 ### Starter module
@@ -226,7 +239,7 @@ Each step returns a new container. Dagger can reuse cached results for unchanged
 
 ### Strings
 
-The starter's engine requirement selects Dang 2.5. Use double quotes for strings with escape sequences and single quotes for literal text. Backticks support interpolation while preserving most backslashes.
+The starter declares Dang 2.5 in `dang.toml`. Use double quotes for strings with escape sequences and single quotes for literal text. Backticks support interpolation while preserving most backslashes.
 
 | Delimiters | Multiple lines | Escapes | Interpolates `${...}` |
 | --- | --- | --- | --- |
@@ -654,17 +667,21 @@ dagger module client list --sdk=dang
 
 For a Git dependency, append `@<version>` to the repository and optional module path. The version can be a tag, branch or commit. Without a version, Dagger looks for the latest stable release, preferring tags prefixed by the module path. It falls back to the default branch if there is no release.
 
-The example adds `clients = ["github.com/shykes/daggerverse/hello@v0.3.0"]` to `[sdks.dang.scopes.".dagger/modules/my-ci"]` in `dagger.toml`. Dagger records the resolved Git reference in `dagger.lock` and regenerates the module manifest with a dependency named `hello`.
+The example adds `clients = ["github.com/shykes/daggerverse/hello@v0.3.0"]` to `[sdks.dang.scopes.".dagger/modules/my-ci"]` in `dagger.toml`. Dagger records the resolved Git reference in `dagger.lock`.
 
-```toml title=".dagger/modules/my-ci/dagger-module.toml"
-name = "my-ci"
-engineVersion = "v1.0.0-beta.32"
+The SDK regenerates `dang.toml` with a dependency named `hello` under `imports.Dagger.modules`. Each dependency has a `source` and an optional `pin`. Relative paths resolve from the directory containing `dang.toml`.
 
-[runtime]
-source = "dang"
+```toml title=".dagger/modules/my-ci/dang.toml"
+dang = "2.5"
 
-[[dependencies]]
-name = "hello"
+[imports]
+
+[imports.Dagger]
+dagger = "v1.0.0-beta.34"
+
+[imports.Dagger.modules]
+
+[imports.Dagger.modules.hello]
 source = "github.com/shykes/daggerverse/hello@v0.3.0"
 ```
 
@@ -693,7 +710,7 @@ dagger api call my-ci greeting
 
 Without a target, `update` refreshes all clients in the selected scopes. To update only `hello`, pass the exact `TARGET` from `list`. This refreshes `hello` in every selected scope that records that target. The explicit version `v0.3.0` still applies.
 
-An update can change the selected targets' pins in `dagger.lock`. The Dang SDK regenerates `dagger-module.toml` in each affected scope and writes `dagger.json` if `fat` is enabled.
+An update can change the selected targets' pins in `dagger.lock`. The SDK regenerates the full dependency list in `dang.toml` for each affected native module. With `lock` enabled, this includes Git commit pins. The [legacy runtime](#native-manifest) stores dependencies in `dagger-module.toml` instead.
 
 ```shell
 cd .dagger/modules/my-ci
@@ -708,51 +725,48 @@ dagger module client rm github.com/shykes/daggerverse/hello@v0.3.0 --sdk=dang -y
 cd ../../..
 ```
 
-This removes the target from the scope and the corresponding dependency from the manifest. To change a version in the address, remove the old target and add the new one.
+This removes the target from the scope in `dagger.toml` and the `hello` table from `dang.toml`. To change a version in the address, remove the old target and add the new one.
 
 ## Generate and module metadata
 
-Run `dagger generate` from the workspace root after changing SDK settings or client targets in `dagger.toml`, or after updating the SDK. Client commands already regenerate the affected scope. A change to Dang functions alone takes effect on the next call.
+Run `dagger generate` from the workspace root after changing SDK settings or client targets in `dagger.toml`, or after updating the SDK. Client `add`, `update` and `rm` already regenerate the affected scopes. A change to Dang functions alone takes effect on the next call.
 
 ```shell
 dagger sdk scope list --sdk=dang --is-module
 dagger generate -y
 ```
 
-For each registered Dang module, the SDK writes the module name, Dang runtime and complete dependency list to `dagger-module.toml`. Manage dependencies through the scope because generation replaces that list. The `fat` setting controls whether generation writes or removes `dagger.json`. The SDK writes starter source only when the module manifest is missing. Keep the manifest alongside `main.dang` to preserve edits. There are no client source files to regenerate.
+For each native module, the SDK manages the name and entrypoint in `dagger-module.toml`. It writes the language version, required Dagger version and dependencies to `dang.toml`. Manage dependencies through the scope in `dagger.toml` because generation replaces the entire dependency list. There are no generated client files.
+
+The SDK writes the starter only when `dagger-module.toml` is missing. Keep the manifest alongside `main.dang` to preserve edits.
 
 The same command runs the workspace's [generators](#generators). For the starter this creates `my-tests.sh` at the workspace root. Commit the script if keeping that generator so the generated-file check passes.
 
 ## Engine version
 
-The SDK release controls how module files are generated. The unversioned install above resolved to `dang-sdk` v1.0.1. Check the `git-latest` and `git-sha` entries for `github.com/dagger/dang-sdk` in `dagger.lock` for the selected tag and commit. To request a specific release on first install, use `dagger module install dagger.io/sdk/dang@v1.0.1`. For an existing install, use `dagger module update dang-sdk --version v1.0.1`.
+The SDK release controls how module files are generated. Check the `git-latest` and `git-sha` entries for `github.com/dagger/dang-sdk` in `dagger.lock` for the selected tag and commit. To select v1.1.0 for an existing install, run `dagger module update dang-sdk --version v1.1.0` and regenerate.
 
-Dang SDK v1.0.1 has no `targetVersion` setting. On a fresh module it writes the running engine version to `engineVersion`. This declares the module's Dagger API requirement. Regeneration keeps an existing version. To target a specific release at initialization, run the corresponding Dagger engine.
+Dang SDK v1.1.0 has no `targetVersion` setting. A new module requires the version of the engine running at initialization. To target a specific release, initialize with that engine. Regeneration preserves the module's requirement even on a newer engine.
 
-A runtime module can also supply `dang.toml` beside `dagger-module.toml`. A concrete version under `[imports.Dagger]` takes precedence over `engineVersion`. The top-level `dang` key selects the language version separately. Without that key, an engine requirement of v1.0.0-beta.28 or later selects Dang 2.5. See [Strings](#strings) for syntax differences.
+In `dang.toml`, `dagger` under `[imports.Dagger]` selects the Dagger API version. The top-level `dang` key selects the language version separately. Generation keeps an existing language version and defaults to Dang 2.5 for native modules. See [Strings](#strings) for syntax differences.
 
 ## Native manifest
 
-Engines from v1.0.0-beta.33 also accept a native manifest. This uses the same built-in interpreter. Dang SDK v1.0.1 generates the `[runtime]` form and manages its dependencies there. Keep a hand-written native module outside those generation scopes and manage its dependencies directly in `dang.toml`.
+Dang SDK v1.1.0 generates a native manifest for modules that require Dagger v1.0.0-beta.33 or later. The engine loads the module directory directly. A native manifest has no `entrypoint.source`, `include` or `[[dependencies]]`. It requires a sibling `dang.toml` with a concrete Dagger version. Generation removes `dagger.json` even with `fat` enabled.
 
-```toml title="dagger-module.toml"
+Modules targeting earlier versions use the same built-in interpreter through `[runtime]`. For example, initialization on v1.0.0-beta.32 produces this manifest.
+
+```toml title=".dagger/modules/my-ci/dagger-module.toml"
 name = "my-ci"
+engineVersion = "v1.0.0-beta.32"
 
-[entrypoint]
-kind = "native"
+[runtime]
+source = "dang"
 ```
 
-The native manifest has no `entrypoint.source` or `[[dependencies]]`. The engine requires a sibling `dang.toml` with a concrete Dagger version.
+For this form, the SDK writes dependencies as `[[dependencies]]` in `dagger-module.toml`. The `fat` setting controls whether generation writes or removes `dagger.json`. A concrete Dagger version in an optional `dang.toml` takes precedence over `engineVersion`. Without an explicit language version, a requirement of v1.0.0-beta.28 or later selects Dang 2.5.
 
-```toml title="dang.toml"
-[imports.Dagger]
-dagger = "v1.0.0-beta.33"
-
-[imports.Dagger.modules.hello]
-source = "github.com/shykes/daggerverse/hello@v0.3.0"
-```
-
-Each table under `imports.Dagger.modules` names a dependency by its key. It takes a `source` and an optional `pin`. Relative paths resolve from the directory containing `dang.toml`. The `hello` call in [Module dependencies](#module-dependencies) uses the same name here. Commit both manifests with the source.
+Regeneration converts a `[runtime]` module to the native form when it requires v1.0.0-beta.33 or later. It writes the Dagger requirement and the scope's configured dependencies to `dang.toml`. The SDK keeps `[runtime]` if the manifest sets `source` or `disableDefaultFunctionCaching`, or if `include` reaches outside the module directory (for example, `../shared/**`).
 
 A separate [entrypoint of kind `dang`](../config-files/dagger-module-toml.mdx) names an entrypoint source. Its own `dang.toml` can supply dependencies for the entrypoint alongside those in the manifest. These dependencies are visible only to the entrypoint. Declaring the same name in both files is an error.
 
@@ -916,7 +930,7 @@ generateProto: Changeset! @generate {
 }
 ```
 
-`dagger generate` combines generator changesets for review. This project code generation runs alongside the SDK's manifest updates.
+`dagger generate` combines generator changesets for review. This project code generation runs alongside the SDK's updates to `dagger-module.toml` and `dang.toml`.
 
 ### Services {#up-services}
 
@@ -1097,7 +1111,7 @@ jobs:
 
 ## Packaging and release
 
-A Dang module ships as source. Before tagging a release, run `dagger generate` and `dagger check`. Review the engine requirement and dependency sources in the manifest. Commit `dagger.toml`, `dagger.lock` and the module directory, including any extra `.dang` files and generator output.
+A Dang module ships as source. Before tagging a release, run `dagger generate` and `dagger check`. Review the Dagger version and dependency sources in `dang.toml`. Commit `dagger.toml`, `dagger.lock` and the module directory, including any extra `.dang` files and generator output.
 
 Tag the repository and push the tag. For example, if the repository is `github.com/yourorg/yourrepo` and the tag is `v0.1.0`, consumers can install the module by its path.
 
@@ -1117,7 +1131,7 @@ Call functions by the install name with `dagger api call my-ci <function>`. Inst
 - **Unknown name in a string.** Dang evaluates `${...}` in interpolated strings. For shell variables, see [Strings](#strings)
 - **Unexpected result in a `Void` function.** Force container execution with `.sync` and end the body with `null`
 - **Changeset not written.** Confirm the diff interactively or supply `-y` to `module init`, client changes and `dagger generate` in headless runs
-- **Missing dependency.** From the module directory, run `dagger module client scope --sdk=dang` and `dagger module client list --sdk=dang`. The runtime gets the dependency name from `dagger-module.toml`. There is no generated client to import
+- **Missing dependency.** From the module directory, run `dagger module client scope --sdk=dang` and `dagger module client list --sdk=dang`. Check the name under `imports.Dagger.modules` in `dang.toml` or in `[[dependencies]]` in a [legacy runtime manifest](#native-manifest). There is no generated client to import
 
 ## Next steps
 
