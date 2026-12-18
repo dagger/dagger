@@ -30,6 +30,7 @@ func DialHostProvider(ctx context.Context, register func(*grpc.Server)) net.Conn
 		rpc := grpc.NewServer()
 		defer rpc.Stop()
 		register(rpc)
+		//nolint:staticcheck // SA1019: Like session attachables, this serves one existing pipe. net/http.Server.Serve requires a listener.
 		(&http2.Server{}).ServeConn(server, &http2.ServeConnOpts{Context: ctx, Handler: rpc})
 	}()
 	return client
