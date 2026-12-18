@@ -19,6 +19,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 	"unsafe"
 
@@ -838,43 +839,77 @@ func TestFillCancelledWhileItWritesStopsAtTheNextFile(t *testing.T) {
 // A fill is idle only while it works and makes no progress. A fill that waits
 // for the pool's connections or memory behind other fills has not stalled,
 // and a long step of finishing the files is progress.
+//
+// Each subtest runs in a synctest bubble, with a pool of its own that its fill
+// measures time by. Time moves only while every goroutine waits, so the speed
+// of the host can neither make a fill that works idle, nor give an idle fill
+// more time.
 func TestFillIdleOnlyWhileWorking(t *testing.T) {
 	t.Parallel()
-	pool := NewPool(PoolOptions{Idle: 200 * time.Millisecond})
-	watch := func() (*fill, context.Context, func()) {
-		ctx, cancel := context.WithCancelCause(context.Background())
-		fl := &fill{p: pool, cancel: cancel}
-		fl.touch()
-		stop := fl.watch(ctx)
-		return fl, ctx, func() { stop(); cancel(nil) }
+	const idle = 200 * time.Millisecond
+	// watched runs check on a fill that has a watchdog.
+	watched := func(t *testing.T, check func(t *testing.T, fl *fill, ctx context.Context)) {
+		t.Helper()
+		synctest.Test(t, func(t *testing.T) {
+			pool := NewPool(PoolOptions{Idle: idle})
+			ctx, cancel := context.WithCancelCause(context.Background())
+			defer cancel(nil)
+			fl := &fill{p: pool, cancel: cancel}
+			fl.touch()
+			defer fl.watch(ctx)()
+			check(t, fl, ctx)
+		})
 	}
 	t.Run("waiting for the pool", func(t *testing.T) {
-		_, ctx, done := watch()
-		defer done()
-		time.Sleep(3 * pool.idle)
-		require.NoError(t, ctx.Err())
+		watched(t, func(t *testing.T, _ *fill, ctx context.Context) {
+			time.Sleep(3 * idle)
+			synctest.Wait()
+			require.NoError(t, ctx.Err())
+		})
 	})
 	t.Run("working with no progress", func(t *testing.T) {
-		fl, ctx, done := watch()
-		defer done()
-		fl.begin()
-		select {
-		case <-ctx.Done():
-			require.ErrorIs(t, context.Cause(ctx), errIdle)
-		case <-time.After(5 * time.Second):
-			t.Fatal("a fill that works and makes no progress is not stopped")
-		}
+		watched(t, func(t *testing.T, fl *fill, ctx context.Context) {
+			began := time.Now()
+			fl.begin()
+			select {
+			case <-ctx.Done():
+				require.ErrorIs(t, context.Cause(ctx), errIdle)
+				// The watchdog looks every quarter of the idle time, and stops the
+				// fill at the first look that finds it idle for longer than that.
+				stopped := time.Since(began)
+				require.Greater(t, stopped, idle)
+				require.LessOrEqual(t, stopped, idle+idle/4)
+			case <-time.After(5 * time.Second):
+				t.Fatal("a fill that works and makes no progress is not stopped")
+			}
+		})
 	})
 	t.Run("working with progress", func(t *testing.T) {
-		fl, ctx, done := watch()
-		defer done()
-		fl.begin()
-		for range 12 {
-			time.Sleep(50 * time.Millisecond)
-			fl.touch()
-		}
-		fl.end()
-		require.NoError(t, ctx.Err())
+		// The fill works for 600 ms, three times the idle time, and is touched
+		// every 50 ms, so the watchdog stops it only if it does not count a touch
+		// as progress.
+		watched(t, func(t *testing.T, fl *fill, ctx context.Context) {
+			fl.begin()
+			for range 12 {
+				time.Sleep(50 * time.Millisecond)
+				fl.touch()
+			}
+			fl.end()
+			synctest.Wait()
+			require.NoError(t, ctx.Err())
+		})
+	})
+	t.Run("working after waiting", func(t *testing.T) {
+		// A fill that has waited for longer than the idle time, and then begins
+		// to work, has just made progress: it is not idle for what it waited.
+		watched(t, func(t *testing.T, fl *fill, ctx context.Context) {
+			time.Sleep(idle + 50*time.Millisecond)
+			fl.begin()
+			time.Sleep(idle / 2)
+			fl.end()
+			synctest.Wait()
+			require.NoError(t, ctx.Err())
+		})
 	})
 }
 
