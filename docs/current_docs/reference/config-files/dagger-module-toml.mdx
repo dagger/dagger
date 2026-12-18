@@ -28,7 +28,7 @@ source = "github.com/dagger/go@262b66dc9683ed6c2bcd55a8f5b85eff62b1c152"
 | Field | Meaning |
 | --- | --- |
 | `name` | The module's name. A workspace can install it under another name. |
-| `entrypoint.kind` | The entrypoint language, `dang`. This does not require the module implementation to be written in Dang. |
+| `entrypoint.kind` | Optional. The entrypoint language, `dang`, which is the default. This does not require the module implementation to be written in Dang. |
 | `entrypoint.source` | A path relative to the manifest, a module reference, or an address that resolves to the entrypoint directory. |
 | `include` | Ignored in an entrypoint-only manifest. The entrypoint returns the files it builds from outside the module directory from its `sources` member. A manifest that still has the key loads, and the engine runs `sources`. |
 | `[[dependencies]]` | One module the entrypoint calls. `source` identifies the module; `name` overrides its default name and `pin` records a pinned revision. |
