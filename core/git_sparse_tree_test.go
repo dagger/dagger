@@ -971,61 +971,57 @@ func gitSparseTestPartialMirror(t *testing.T, held ...string) (mirror, sha strin
 	return mirror, sha, oids
 }
 
-// TestGitTreeFilesAsksOnlyAboutTheObjectsItFetches asserts that reading a
-// commit's tree in a blobless mirror lists the tree and asks the mirror about
-// the contents a fetch would take, and no more: not every object of the
-// commit, which on an empty mirror is all of them. What it would fetch is
-// exactly the contents the mirror lacks.
-func TestGitTreeFilesAsksOnlyAboutTheObjectsItFetches(t *testing.T) {
+// TestGitTreeFilesListsOnlyTheTree asserts that reading a commit's tree in a
+// blobless mirror lists the tree and no more: not every object of the commit,
+// which on an empty mirror is all of them.
+func TestGitTreeFilesListsOnlyTheTree(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()
-	mirror, sha, oids := gitSparseTestPartialMirror(t, "held.txt")
+	mirror, sha, _ := gitSparseTestPartialMirror(t, "held.txt")
 
-	type run struct {
-		args  []string
-		stdin string
-	}
-	var runs []run
+	var commands []string
 	git := gitutil.NewGitCLI(gitutil.WithGitDir(mirror), gitutil.WithEnv("GIT_NO_LAZY_FETCH=1"),
 		gitutil.WithExec(func(_ context.Context, cmd *exec.Cmd) error {
-			r := run{args: slices.Clone(cmd.Args)}
+			commands = append(commands, strings.Join(cmd.Args[1:], " "))
+			return cmd.Run()
+		}))
+
+	files, err := loadGitTreeFiles(ctx, git, sha)
+	require.NoError(t, err)
+	require.True(t, files.Has("dir/also-missing.txt"))
+	require.NotEmpty(t, commands)
+	for _, c := range commands {
+		require.NotContains(t, c, "rev-list", "reading the tree must not walk the commit's objects")
+	}
+}
+
+// TestGitMissingObjects asserts that what a fetch of some objects would take is
+// exactly the ones the mirror lacks, and that it asks the mirror about those
+// objects only.
+func TestGitMissingObjects(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	mirror, _, oids := gitSparseTestPartialMirror(t, "held.txt")
+
+	var stdin []string
+	git := gitutil.NewGitCLI(gitutil.WithGitDir(mirror), gitutil.WithEnv("GIT_NO_LAZY_FETCH=1"),
+		gitutil.WithExec(func(_ context.Context, cmd *exec.Cmd) error {
 			if cmd.Stdin != nil {
 				in, err := io.ReadAll(cmd.Stdin)
 				if err != nil {
 					return err
 				}
-				r.stdin = string(in)
-				cmd.Stdin = strings.NewReader(r.stdin)
+				stdin = append(stdin, string(in))
+				cmd.Stdin = strings.NewReader(string(in))
 			}
-			runs = append(runs, r)
 			return cmd.Run()
 		}))
-	commands := func() []string {
-		var out []string
-		for _, r := range runs {
-			out = append(out, strings.Join(r.args[1:], " "))
-		}
-		return out
-	}
 
-	files, err := loadGitTreeFiles(ctx, &RemoteGitRepository{URL: &gitutil.GitURL{Scheme: "file", Path: mirror}}, git, sha)
-	require.NoError(t, err)
-	require.True(t, files.Has("dir/also-missing.txt"))
-	for _, c := range commands() {
-		require.NotContains(t, c, "rev-list", "reading the tree must not walk the commit's objects")
-	}
-
-	// Contents the mirror holds need nothing fetched, and only they are asked about.
-	runs = nil
-	require.NoError(t, files.Fetch(ctx, []string{"held.txt", "no/such/path"}))
-	require.Len(t, runs, 1, "commands run: %v", commands())
-	require.Contains(t, strings.Join(runs[0].args, " "), "cat-file --batch-check")
-	require.Equal(t, oids["held.txt"]+"\n", runs[0].stdin)
-
-	// What a fetch of all three would take is the two the mirror lacks.
-	lacking, err := gitMissingObjects(ctx, git, []string{oids["held.txt"], oids["missing.txt"], oids["dir/also-missing.txt"]})
+	asked := []string{oids["held.txt"], oids["missing.txt"], oids["dir/also-missing.txt"]}
+	lacking, err := gitMissingObjects(ctx, git, asked)
 	require.NoError(t, err)
 	require.ElementsMatch(t, []string{oids["missing.txt"], oids["dir/also-missing.txt"]}, lacking)
+	require.Equal(t, []string{strings.Join(slices.Sorted(slices.Values(asked)), "\n") + "\n"}, stdin)
 }
 
 // TestGitTreeFilesLoadsContentsByObjectID asserts what a workspace's plan gets
@@ -1057,15 +1053,15 @@ func TestGitTreeFilesLoadsContentsByObjectID(t *testing.T) {
 	sha := gitMirrorTestRun(t, source, "rev-parse", "HEAD")
 
 	git := gitutil.NewGitCLI(gitutil.WithGitDir(filepath.Join(source, ".git")))
-	files, err := loadGitTreeFiles(ctx, &RemoteGitRepository{URL: &gitutil.GitURL{Scheme: "file", Path: source}}, git, sha)
+	files, err := loadGitTreeFiles(ctx, git, sha)
 	require.NoError(t, err)
 	oid := func(p string) string { return gitMirrorTestRun(t, source, "rev-parse", sha+":"+p) }
 
-	// What the mirror gives is what Read returned before files were loaded.
+	// What the mirror holds for each file is the bytes of its object.
 	asked := []string{"dagger.toml", "mod/dagger-module.toml"}
 	want := map[string][]byte{}
 	for _, p := range asked {
-		want[p], err = files.Read(ctx, p)
+		want[p], err = git.Run(ctx, "cat-file", "blob", oid(p))
 		require.NoError(t, err)
 		require.NotContains(t, string(want[p]), "\r")
 	}
@@ -1079,7 +1075,6 @@ func TestGitTreeFilesLoadsContentsByObjectID(t *testing.T) {
 			return os.ReadFile(filepath.Join(root, gitSparseTreeDir, p))
 		}
 	}
-	files.git = nil
 	files.load = func(_ context.Context, list []string) (GitFileReader, error) {
 		loads = append(loads, list)
 		return written(list), nil
@@ -1282,7 +1277,7 @@ func TestGitSparseTreeFromLoadedFilesIsTheTreeFromTheMirror(t *testing.T) {
 	planned := []string{"dagger.toml", "sub/deep/held.txt", "run.sh", "sub/deep/raw.dat"}
 	git := gitutil.NewGitCLI(gitutil.WithGitDir(filepath.Join(source, ".git")))
 	build := func(sha string) (reference, loaded map[string]gitTestTreeEntry, held []string) {
-		files, err := loadGitTreeFiles(ctx, &RemoteGitRepository{URL: &gitutil.GitURL{Scheme: "file", Path: source}}, git, sha)
+		files, err := loadGitTreeFiles(ctx, git, sha)
 		require.NoError(t, err)
 		marks := parseGitSparseManifest(files.sparseManifest(planned)).entries
 
@@ -1328,7 +1323,7 @@ func TestGitSparseTreeFromLoadedFilesIsTheTreeFromTheMirror(t *testing.T) {
 	require.NotEqual(t, heldAt["y"], heldAt["z"])
 
 	// Nothing held: a tree of directories and no read of any files.
-	files, err := loadGitTreeFiles(ctx, &RemoteGitRepository{URL: &gitutil.GitURL{Scheme: "file", Path: source}}, git, x)
+	files, err := loadGitTreeFiles(ctx, git, x)
 	require.NoError(t, err)
 	root := t.TempDir()
 	require.NoError(t, files.writeSparseTree(ctx, layercopy.Mount{Root: root}, nil, func(context.Context, []string, func(string) error) error {
@@ -1420,7 +1415,7 @@ func TestGitSparseTreeFilesHaveTheirObjectTimes(t *testing.T) {
 	sha := gitMirrorTestRun(t, source, "rev-parse", "HEAD")
 
 	git := gitutil.NewGitCLI(gitutil.WithGitDir(filepath.Join(source, ".git")))
-	files, err := loadGitTreeFiles(ctx, &RemoteGitRepository{URL: &gitutil.GitURL{Scheme: "file", Path: source}}, git, sha)
+	files, err := loadGitTreeFiles(ctx, git, sha)
 	require.NoError(t, err)
 	// The lists and the tree are two snapshots, as __sparseWorkspaceLists and
 	// __sparseWorkspaceTree write them.
