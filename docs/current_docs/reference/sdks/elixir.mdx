@@ -375,11 +375,17 @@ defn issues(token: {Dagger.Secret.t(), doc: "GitHub API token"}) :: String.t() d
 end
 ```
 
-Supply a secret reference on the CLI, for example `dagger api call build-tools issues --token=env://GITHUB_TOKEN`. Other providers include `file://./token.txt`, `"cmd://gh auth token"` and `op://vault/item/field`.
+Keep token files outside the workspace and any directory passed to `build`. With `--source=.`, the build can copy a token file into `/app` as plaintext and cache it. Passing the same file to `issues` as a `Secret` does not protect that copy.
+
+```shell
+dagger api call build-tools issues --token="file://$HOME/.config/build-tools/token.txt"
+```
+
+Other secret references include `env://GITHUB_TOKEN`, `"cmd://gh auth token"` and `op://vault/item/field`.
 
 ## Module dependencies
 
-Run client commands in the consuming module's directory. The Elixir SDK looks for the nearest `mix.exs` and treats the vendored SDK as part of its parent project. Dagger chooses the deepest matching scope across installed SDKs. Use `--sdk=elixir` to resolve a tie. Supply a module address or an explicit local path such as `../lint`. An installed name alone is insufficient.
+Run client commands in the consuming module's directory. The Elixir SDK looks for the nearest `mix.exs` and treats the vendored SDK as part of its parent project. `add` selects the deepest enclosing scope recorded in `dagger.toml` or detected by an installed SDK. Use `--sdk=elixir` to select Elixir if several SDKs match at the same depth. Supply a module address or an explicit local path such as `../lint`. An installed name alone is insufficient.
 
 From the workspace root, add a client for the `hello` module.
 
@@ -411,14 +417,21 @@ dagger generate -y
 dagger api call build-tools greeting
 ```
 
-For maintenance, run these commands from `.dagger/modules/build-tools`. `list` shows the client targets for scopes containing the current directory. `update` refreshes selected pins and regenerates the affected scopes. Omit the target to update all clients in the current scope. Both commands accept `--all` for all scopes.
+From `.dagger/modules/build-tools`, list the affected clients before updating. Both `list` and `update` select every scope containing the current directory, including parent scopes. Use `--all` to include every scope in the workspace. In either case, `--sdk=elixir` limits selection to Elixir scopes.
 
 ```shell
-dagger module client list --all
+dagger module client list --sdk=elixir
+```
+
+Pass the exact `TARGET` from `list` to update that client in every selected scope that records it. Without a target, `update` refreshes all clients in the selected scopes.
+
+The update can change the `dagger.lock` pins used to resolve the selected remote targets. An explicit tag such as `v0.3.0` stays on that tag. Dagger regenerates `dagger_sdk/`, including `clients.ex` and the bindings, in each affected Elixir scope. For modules, it also rewrites the Dang entrypoint and `dagger-module.toml`.
+
+```shell
 dagger module client update github.com/shykes/daggerverse/hello@v0.3.0 --sdk=elixir -y
 ```
 
-To remove the client, first remove the `greeting` function and any other calls to the client. Pass the exact `TARGET` from `list` to `rm`. This removes the scope entry for the client and regenerates the bindings.
+To remove the client, first remove the `greeting` function and any other calls to the client. Pass the exact `TARGET` from `list` to `rm`. It removes the client from the deepest enclosing scope that records it and regenerates that scope's bindings.
 
 ```shell
 dagger module client rm github.com/shykes/daggerverse/hello@v0.3.0 --sdk=elixir -y
@@ -442,7 +455,16 @@ The SDK release selects the authoring tools. The version in the module's `mix.ex
 
 Elixir SDK v1.0.0 declares `engineVersion = "v1.0.0-beta.31"` in its own manifest. Use that engine version or later to run the SDK, even when generating a module for an older engine.
 
-The generated module targets the Dagger API at `v1.0.0-beta.31` by default. The SDK accepts targets from `v1.0.0-beta.26` through `v1.0.0-beta.31`. Use `--target-version v1.0.0-beta.30` at init or set `targetVersion` under `[sdks.elixir.settings]` in `dagger.toml` for all Elixir scopes. To override the target for just this module, add this table to `dagger.toml` and regenerate.
+The generated module targets the Dagger API at `v1.0.0-beta.31` by default. The SDK accepts targets from `v1.0.0-beta.26` through `v1.0.0-beta.31`. Use `--target-version v1.0.0-beta.30` at init to set the module's target.
+
+To set a workspace default for Elixir scopes, add `targetVersion` to the installed SDK module's settings in `dagger.toml` and regenerate.
+
+```toml
+[modules.elixir-sdk.settings]
+targetVersion = "v1.0.0-beta.29"
+```
+
+Scope settings override the workspace default. To target `v1.0.0-beta.30` for `build-tools` alone, set `targetVersion` in its scope in `dagger.toml` and run `dagger generate -y` again.
 
 ```toml
 [sdks.elixir.scopes.".dagger/modules/build-tools".settings]
