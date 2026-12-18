@@ -69,9 +69,24 @@ func (m *sessionAttachableManager) Register(ctx context.Context, clientID string
 	return m.register(ctx, clientID, conn, methodURLs, "")
 }
 
+// A verified channel has one transport. Revoke the proof as soon as
+// gRPC drops it, even if the session outlives this connection.
+type verifiedAttachableConn struct {
+	net.Conn
+	cancel context.CancelCauseFunc
+}
+
+func (c *verifiedAttachableConn) Close() error {
+	c.cancel(net.ErrClosed)
+	return c.Conn.Close()
+}
+
 func (m *sessionAttachableManager) register(ctx context.Context, clientID string, conn net.Conn, methodURLs []string, verified string) error {
 	ctx, cancel := context.WithCancelCause(ctx)
 	defer cancel(context.Canceled)
+	if verified != "" {
+		conn = &verifiedAttachableConn{Conn: conn, cancel: cancel}
+	}
 
 	// A nested exec's session helper exits once the engine closes its
 	// connection, and /.init then reports only that it exited, with status 0.

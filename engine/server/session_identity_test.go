@@ -65,7 +65,12 @@ func TestSessionIdentityProof(t *testing.T) {
 		} else {
 			require.Error(t, signer.Respond(conn, challenge, "wrong metadata"))
 		}
-		cancel()
+		if valid {
+			// Leave the session alive. Only the proof channel goes away.
+			require.NoError(t, conn.Close())
+		} else {
+			cancel()
+		}
 		select {
 		case err := <-done:
 			if valid {
@@ -76,6 +81,7 @@ func TestSessionIdentityProof(t *testing.T) {
 		case <-time.After(5 * time.Second):
 			t.Fatal("identity handshake did not exit")
 		}
+		cancel()
 		_, ok = sess.attachables.Lookup("cli")
 		require.False(t, ok)
 	}
