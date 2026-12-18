@@ -265,8 +265,8 @@ func (c *dagqlCacheMetadataCollector) Collect(ch chan<- prometheus.Metric) {
 // that waited on a run of another session, those of them that had to run the
 // call themselves afterwards by reason, and how long those had waited.
 type sharedCallCollector struct {
-	read                                                  func() dagql.SharedCallStats
-	joinsDesc, releasesDesc, releaseWaitDesc, runningDesc *prometheus.Desc
+	read                                                                     func() dagql.SharedCallStats
+	joinsDesc, releasesDesc, releaseWaitDesc, runningDesc, cycleRefusalsDesc *prometheus.Desc
 }
 
 func newSharedCallCollector(read func() dagql.SharedCallStats) *sharedCallCollector {
@@ -280,6 +280,8 @@ func newSharedCallCollector(read func() dagql.SharedCallStats) *sharedCallCollec
 			"Seconds that the calls counted as released had waited on the runs they were released from", nil, nil),
 		runningDesc: prometheus.NewDesc("dagger_shared_call_running",
 			"Runs that take calls of other sessions now", nil, nil),
+		cycleRefusalsDesc: prometheus.NewDesc("dagger_shared_call_cycle_refusals_total",
+			"Calls that were refused a run of another session because waiting on it would have closed a cycle, and ran the call themselves without waiting", nil, nil),
 	}
 }
 
@@ -288,6 +290,7 @@ func (c *sharedCallCollector) Describe(ch chan<- *prometheus.Desc) {
 	ch <- c.releasesDesc
 	ch <- c.releaseWaitDesc
 	ch <- c.runningDesc
+	ch <- c.cycleRefusalsDesc
 }
 
 func (c *sharedCallCollector) Collect(ch chan<- prometheus.Metric) {
@@ -298,6 +301,7 @@ func (c *sharedCallCollector) Collect(ch chan<- prometheus.Metric) {
 	}
 	ch <- prometheus.MustNewConstMetric(c.releaseWaitDesc, prometheus.CounterValue, stats.ReleaseWait.Seconds())
 	ch <- prometheus.MustNewConstMetric(c.runningDesc, prometheus.GaugeValue, float64(stats.Running))
+	ch <- prometheus.MustNewConstMetric(c.cycleRefusalsDesc, prometheus.CounterValue, float64(stats.CycleRefusals))
 }
 
 // externalMemoryCollector reports the two sources of the external bytes of the

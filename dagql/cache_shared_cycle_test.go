@@ -3,6 +3,7 @@ package dagql
 import (
 	"context"
 	"errors"
+	"sync"
 	"testing"
 	"time"
 
@@ -46,6 +47,21 @@ func (f *cacheTestShare) awaitWaitsOf(session string, n int) {
 		}
 		return false
 	}, 5*time.Second, time.Millisecond, "the run of %s did not wait on %d nodes", session, n)
+}
+
+// awaitPublishingWaiters waits until a run that is publishing has n waiters.
+func (f *cacheTestShare) awaitPublishingWaiters(n int) {
+	f.t.Helper()
+	require.Eventually(f.t, func() bool {
+		f.cache.callsMu.Lock()
+		defer f.cache.callsMu.Unlock()
+		for _, oc := range f.cache.ongoingCalls {
+			if oc.publishing && oc.waiters >= n {
+				return true
+			}
+		}
+		return false
+	}, 5*time.Second, time.Millisecond, "no run that publishes has %d waiters", n)
 }
 
 // Sharing can make work wait on itself in a cycle that no session makes alone.
@@ -400,6 +416,66 @@ func TestCacheRunWhoseWorkEndedRecordsNoWait(t *testing.T) {
 	}
 }
 
+// A run whose callback has returned waits on nothing any more, whatever a
+// request it started still waits on, and it is publishing. A request that its
+// callback left waiting joins it, as any call does, and gets its result. Here f's
+// callback starts a request for g, which is still waiting when f's callback
+// returns, and g's callback then calls f, which is publishing.
+func TestCacheRunThatEndedItsWorkIsJoinedByARequestItLeftWaiting(t *testing.T) {
+	t.Parallel()
+
+	f := newCacheTestShare(t, "xleft")
+	fReq, gReq := f.callNamed("a", "f"), f.callNamed("a", "g")
+	gStarted, gGo := make(chan struct{}), newCacheTestGate(t)
+	publication := newCacheTestGate(t)
+	var holdOnce sync.Once
+	f.cache.testBeforePublicationIndex = func(*ongoingCall) {
+		holdOnce.Do(func() {
+			close(publication.started)
+			<-publication.proceed
+		})
+	}
+	gErr := make(chan error, 1)
+	gFn := func(ctx context.Context) (AnyResult, error) {
+		f.callbacks.Add(1)
+		close(gStarted)
+		<-gGo.proceed
+		res, err := f.nested(ctx, "a", fReq, f.mustNotRun)
+		if err != nil {
+			return nil, err
+		}
+		return f.value(gReq, cacheTestShareInt(t, res)+1), nil
+	}
+	fFn := func(ctx context.Context) (AnyResult, error) {
+		f.callbacks.Add(1)
+		node := CurrentWaitNode(ctx)
+		go func() {
+			_, err := f.cache.GetOrInitCall(ContextWithWaitNode(f.ctx("a"), node), "a", noopTypeResolver{}, gReq, gFn)
+			gErr <- err
+		}()
+		// The request is made, and waits, before the callback returns.
+		<-gStarted
+		return f.value(fReq, 1), nil
+	}
+
+	aF := f.call(f.ctx("a"), "a", fReq, fFn)
+	publication.awaitStarted(t) // f's callback has returned, and f publishes
+	gGo.release()               // g's callback calls f
+	f.awaitPublishingWaiters(2) // and joins the run, which waits on nothing
+	publication.release()
+
+	f1 := f.receive(aF, "f's call")
+	assert.NilError(t, f1.err)
+	select {
+	case err := <-gErr:
+		assert.NilError(t, err, "g's call of f failed")
+	case <-time.After(10 * time.Second):
+		t.Fatal("g's call did not end")
+	}
+	assert.Equal(t, int32(2), f.callbacks.Load(), "f and g ran once each")
+	f.releaseSessions("a")
+}
+
 // waitGraphTest builds a wait graph by hand, to test how the engine finds and
 // breaks a cycle in it without the timing of real calls.
 type waitGraphTest struct {
@@ -670,6 +746,72 @@ func TestWaitGraphIgnoresANodeWhoseWorkIsOver(t *testing.T) {
 	g.cache.callsMu.Unlock()
 	endWait()
 	assert.Equal(t, 0, recorded)
+}
+
+// A node whose work is over waits on nothing, so the search for a cycle follows
+// none of its edges, though a wait recorded before its end still lasts: a run
+// that is publishing is joined by the request it left waiting, and no join is
+// refused, released or failed for a cycle through it.
+func TestWaitGraphFollowsNoWaitOfANodeWhoseWorkIsOver(t *testing.T) {
+	t.Parallel()
+
+	end := func(g *waitGraphTest, nodes ...*ongoingCall) {
+		g.cache.callsMu.Lock()
+		defer g.cache.callsMu.Unlock()
+		for _, node := range nodes {
+			node.workEnded = true
+		}
+	}
+
+	t.Run("a join of the ended run by the request it waits on", func(t *testing.T) {
+		g := newWaitGraphTest(t)
+		r, req := g.run("a"), g.run("a")
+		g.local(r, req)
+		end(g, r)
+		assert.NilError(t, g.check(req, r, false))
+	})
+
+	t.Run("a join across sessions of the ended run", func(t *testing.T) {
+		g := newWaitGraphTest(t)
+		r, req := g.run("a"), g.run("b")
+		fw := g.foreign(r, req)
+		end(g, r)
+		assert.NilError(t, g.check(req, r, true))
+		assert.Equal(t, uint64(0), g.cache.SharedCallStats().CycleRefusals)
+		assert.Equal(t, "", fw.excludedBy)
+	})
+
+	t.Run("a join through an ended run", func(t *testing.T) {
+		g := newWaitGraphTest(t)
+		x, mid, z := g.run("a"), g.run("b"), g.run("a")
+		outer, inner := g.foreign(x, mid), g.foreign(mid, z)
+		end(g, mid)
+		assert.NilError(t, g.check(z, x, false))
+		assert.Equal(t, "", outer.excludedBy)
+		assert.Equal(t, "", inner.excludedBy)
+	})
+
+	t.Run("a lazy wait on an evaluation that waits on an ended run", func(t *testing.T) {
+		g := newWaitGraphTest(t)
+		x, y, attempt := g.run("a"), g.run("b"), &lazyEvalAttempt{}
+		g.local(x, attempt)
+		fw := g.foreign(attempt, y)
+		g.local(y, x)
+		end(g, y)
+		g.checkLazy(x, attempt)
+		assert.Equal(t, "", fw.excludedBy)
+	})
+
+	t.Run("a search that starts at an ended node", func(t *testing.T) {
+		g := newWaitGraphTest(t)
+		from, to := g.run("a"), g.run("a")
+		g.local(from, to)
+		end(g, from)
+		g.cache.callsMu.Lock()
+		_, found := waitPathLocked(from, to, (*waitEdge).active)
+		g.cache.callsMu.Unlock()
+		assert.Assert(t, !found)
+	})
 }
 
 // An edge holds one count for every wait on it, and ends with the last.

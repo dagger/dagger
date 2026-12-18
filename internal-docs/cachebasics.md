@@ -398,7 +398,9 @@ nothing of the context they were started from, so the engine hands the node
 over, as it does the caller's recipe (`ContextWithWaitNode`, taken from
 `FunctionCall.ContextForRequests` and `ExecutionMetadata.ContextForRequests`).
 A node whose work is over records no wait, since what it left running, such as a
-service, makes its requests under it after its end.
+service, makes its requests under it after its end, and the search follows no
+wait it recorded before: a run that is publishing waits on nothing, whatever a
+request its callback left behind still waits on.
 
 Every join looks for the cycle it would close, under `callsMu`:
 

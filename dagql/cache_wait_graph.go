@@ -138,11 +138,16 @@ type waitStep struct {
 }
 
 // waitPathLocked finds a path along the edges that usable accepts, from one node
-// to another, and whether there is one. A node's path to itself is empty.
-// callsMu must be held.
+// to another, and whether there is one. A node's path to itself is empty. The
+// path follows no edge out of a node whose work is over: such a node waits on
+// nothing, whatever a wait recorded before its end still waits on, as a run that
+// is publishing after its callback returned. callsMu must be held.
 func waitPathLocked(from, to waitNode, usable func(*waitEdge) bool) ([]waitStep, bool) {
 	if from == to {
 		return nil, true
+	}
+	if len(from.waitSet().edges) == 0 || from.waitEnded() {
+		return nil, false
 	}
 	type hop struct {
 		from waitNode
@@ -161,7 +166,9 @@ func waitPathLocked(from, to waitNode, usable func(*waitEdge) bool) ([]waitStep,
 			seen[next] = struct{}{}
 			prev[next] = hop{from: cur, step: waitStep{to: next, edge: edge}}
 			if next != to {
-				queue = append(queue, next)
+				if !next.waitEnded() {
+					queue = append(queue, next)
+				}
 				continue
 			}
 			var path []waitStep
@@ -296,8 +303,9 @@ func (c *Cache) checkLazyJoinCycleLocked(ctx context.Context, attempt *lazyEvalA
 // reached from the target: while a path leads from the target to the waiter, it
 // ends the newest edge of the path that the engine can end, by releasing every
 // foreign waiter on it, since the node waits on the target through each of them.
-// A path with no such edge is one that is about to end by itself, and the join
-// goes on. callsMu must be held.
+// The loop ends when no path is left. A path with no edge the engine can end is
+// all of unbreakable edges, which the caller looked for first, so the return for
+// it only guarantees that the loop ends. callsMu must be held.
 func (c *Cache) breakCyclesLocked(target, waiter waitNode) {
 	for {
 		path, found := waitPathLocked(target, waiter, (*waitEdge).active)
@@ -338,10 +346,13 @@ func (c *Cache) beginLazyWait(ctx context.Context, attempt *lazyEvalAttempt) (en
 		return func() {}
 	}
 	c.callsMu.Lock()
-	if !from.waitEnded() {
-		from.waitSet().add(attempt, nil)
-		c.checkLazyJoinCycleLocked(ctx, attempt)
+	if from.waitEnded() {
+		// The wait holds nothing up, so no edge is recorded, and none is removed.
+		c.callsMu.Unlock()
+		return func() {}
 	}
+	from.waitSet().add(attempt, nil)
+	c.checkLazyJoinCycleLocked(ctx, attempt)
 	c.callsMu.Unlock()
 	return func() {
 		c.callsMu.Lock()

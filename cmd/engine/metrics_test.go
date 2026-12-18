@@ -157,3 +157,36 @@ func TestExternalMemoryCollectorShowsOneReadingOfTheParts(t *testing.T) {
 	require.Equal(t, want(2), gather())
 	require.EqualValues(t, 2, reads.Load())
 }
+
+// The metrics of shared calls show the calls that were refused a join because it
+// would have closed a cycle, beside the joins and the releases: those calls
+// never joined, so they are neither.
+func TestSharedCallCollectorShowsTheRefusalsOfCycles(t *testing.T) {
+	t.Parallel()
+
+	collector := newSharedCallCollector(func() dagql.SharedCallStats {
+		return dagql.SharedCallStats{
+			Joins:         5,
+			Releases:      map[string]uint64{"cycle": 2},
+			CycleRefusals: 3,
+		}
+	})
+	registry := prometheus.NewPedanticRegistry()
+	registry.MustRegister(collector)
+
+	families, err := registry.Gather()
+	require.NoError(t, err)
+	got := map[string]float64{}
+	for _, family := range families {
+		for _, metric := range family.GetMetric() {
+			name := family.GetName()
+			for _, label := range metric.GetLabel() {
+				name += "{" + label.GetName() + "=" + label.GetValue() + "}"
+			}
+			got[name] = metric.GetCounter().GetValue()
+		}
+	}
+	require.Equal(t, 3.0, got["dagger_shared_call_cycle_refusals_total"])
+	require.Equal(t, 5.0, got["dagger_shared_call_joins_total"])
+	require.Equal(t, 2.0, got["dagger_shared_call_releases_total{reason=cycle}"])
+}
