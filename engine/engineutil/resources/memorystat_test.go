@@ -166,11 +166,29 @@ func TestMemoryEventsWhenTheCgroupIsUnavailable(t *testing.T) {
 	sampler, ctx, readings := memoryEventsSampler(t, cgroup)
 	sampler.DisableCgroupSamples()
 	require.NoError(t, sampler.SampleUsage(ctx))
-	got, _ := collectReadings(t, ctx, readings)
+	scopes, err := readings.Produce(ctx)
+	require.NoError(t, err)
+	got := map[string]int64{}
+	at := map[string]time.Time{}
+	for _, scope := range scopes {
+		for _, m := range scope.Metrics {
+			for _, point := range m.Data.(metricdata.Gauge[int64]).DataPoints {
+				name := m.Name
+				if source, ok := point.Attributes.Value("source"); ok {
+					name = "available " + source.AsString()
+				}
+				got[name], at[name] = point.Value, point.Time
+			}
+		}
+	}
 	require.Equal(t, map[string]int64{
 		enginetel.MemoryOOMKillName: 1,
 		enginetel.MemoryOOMName:     0,
 		"available cpu.stat":        0,
 		"available memory.current":  0,
 	}, got)
+	// Nothing set a time for this sample, and the two counts are one read of
+	// memory.events, so they have one time.
+	require.False(t, at[enginetel.MemoryOOMName].IsZero())
+	require.Equal(t, at[enginetel.MemoryOOMName], at[enginetel.MemoryOOMKillName])
 }
