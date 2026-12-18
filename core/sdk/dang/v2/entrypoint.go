@@ -611,23 +611,18 @@ func (c *entrypointContract) workspaceArgs(
 	return []*core.FunctionCallArgValue{arg}, nil
 }
 
-func runEntrypointDir(ctx context.Context, sourceDir string, dangVersion string, sources bool) (dang.ValueScope, error) {
-	ctx, err := contextWithEntrypointVersion(ctx, dangVersion)
-	if err != nil {
-		return nil, err
-	}
-	dir, err := copyEntrypointDir(sourceDir)
-	if err != nil {
-		return nil, err
-	}
-	defer os.RemoveAll(dir)
-	return runCopiedEntrypoint(ctx, dir, sources)
-}
-
 // copyEntrypointDir copies the entrypoint's top-level Dang files, and nothing
 // else, to a new temporary directory, where the engine installs the
 // entrypoint interface beside them and runs them. The caller removes it.
+//
+// sourceDir is the root the files are read in, as readConfinedDangFiles reads
+// them: a link in the entrypoint's source resolves within the directory the
+// engine loaded it as.
 func copyEntrypointDir(sourceDir string) (_ string, rerr error) {
+	files, err := readConfinedDangFiles(sourceDir, ".")
+	if err != nil {
+		return "", fmt.Errorf("read module entrypoint source: %w", err)
+	}
 	dir, err := os.MkdirTemp("", "dagger-module-entrypoint-")
 	if err != nil {
 		return "", fmt.Errorf("create module entrypoint directory: %w", err)
@@ -637,18 +632,9 @@ func copyEntrypointDir(sourceDir string) (_ string, rerr error) {
 			os.RemoveAll(dir)
 		}
 	}()
-	files, err := entrypointFiles(sourceDir)
-	if err != nil {
-		return "", err
-	}
-	for _, path := range files {
-		name := filepath.Base(path)
-		data, err := os.ReadFile(path)
-		if err != nil {
-			return "", fmt.Errorf("read module entrypoint file %q: %w", name, err)
-		}
-		if err := os.WriteFile(filepath.Join(dir, name), data, 0o600); err != nil {
-			return "", fmt.Errorf("copy module entrypoint file %q: %w", name, err)
+	for _, file := range files {
+		if err := os.WriteFile(filepath.Join(dir, file.name), file.content, 0o600); err != nil {
+			return "", fmt.Errorf("copy module entrypoint file %q: %w", file.name, err)
 		}
 	}
 	return dir, nil

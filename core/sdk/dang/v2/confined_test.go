@@ -91,6 +91,21 @@ func TestReadConfinedDangFilesClampsLinksAtTheRoot(t *testing.T) {
 	require.Equal(t, []string{"shared.dang"}, fileNames(files))
 }
 
+// returnsWithin is the error of f, which must return within ten seconds: a
+// read of a named pipe that opened it would wait for a writer instead.
+func returnsWithin(t *testing.T, f func() error) error {
+	t.Helper()
+	done := make(chan error, 1)
+	go func() { done <- f() }()
+	select {
+	case err := <-done:
+		return err
+	case <-time.After(10 * time.Second):
+		t.Fatal("reading a named pipe did not return")
+		return nil
+	}
+}
+
 // Only a regular file is read: a named pipe is an error, not a wait for a
 // writer, and so is a link to a directory.
 func TestReadConfinedDangFilesReadsOnlyRegularFiles(t *testing.T) {
@@ -99,18 +114,10 @@ func TestReadConfinedDangFilesReadsOnlyRegularFiles(t *testing.T) {
 	require.NoError(t, syscall.Mkfifo(filepath.Join(mod, "pipe.dang"), 0o600))
 
 	read := func() error {
-		done := make(chan error, 1)
-		go func() {
+		return returnsWithin(t, func() error {
 			_, err := readConfinedDangFiles(root, "mod")
-			done <- err
-		}()
-		select {
-		case err := <-done:
 			return err
-		case <-time.After(10 * time.Second):
-			t.Fatal("reading a named pipe did not return")
-			return nil
-		}
+		})
 	}
 	err := read()
 	require.EqualError(t, err, "read mod/pipe.dang: not a regular file")
@@ -141,4 +148,64 @@ func TestReadConfinedDangFilesMissingDirectory(t *testing.T) {
 	files, err := readConfinedDangFiles(root, "")
 	require.NoError(t, err)
 	require.Equal(t, []string{"shared.dang"}, fileNames(files), "the root itself")
+}
+
+// An entrypoint's source is read within its own directory, the root its links
+// resolve in: a link inside that directory is the file it names, and a link out
+// of it, even to a file of the same context, is a file the directory does not
+// have. The copy holds only regular files.
+func TestCopyEntrypointDirReadsWithinItsDirectory(t *testing.T) {
+	root := confinedContext(t)
+	mod := filepath.Join(root, "mod")
+	link(t, "/main.dang", filepath.Join(mod, "abs.dang"))
+	link(t, "main.dang", filepath.Join(mod, "same.dang"))
+
+	dir, err := copyEntrypointDir(mod)
+	require.NoError(t, err)
+	t.Cleanup(func() { os.RemoveAll(dir) })
+	entries, err := os.ReadDir(dir)
+	require.NoError(t, err)
+	var names []string
+	for _, entry := range entries {
+		require.True(t, entry.Type().IsRegular(), "%s is a regular file", entry.Name())
+		names = append(names, entry.Name())
+	}
+	require.Equal(t, []string{"abs.dang", "main.dang", "same.dang"}, names)
+	copied, err := os.ReadFile(filepath.Join(dir, "abs.dang"))
+	require.NoError(t, err)
+	require.Equal(t, "type Main {\n  pub n: Int! { 1 }\n}\n", string(copied))
+
+	// A sibling of the directory is in the context, but not in the directory.
+	link(t, "../shared.dang", filepath.Join(mod, "sib.dang"))
+	_, err = copyEntrypointDir(mod)
+	require.ErrorIs(t, err, fs.ErrNotExist)
+	require.Equal(t, "read module entrypoint source: read sib.dang: no such file or directory", err.Error())
+	require.NotContains(t, err.Error(), root)
+
+	// A named pipe is an error, not a wait for a writer.
+	require.NoError(t, os.Remove(filepath.Join(mod, "sib.dang")))
+	require.NoError(t, syscall.Mkfifo(filepath.Join(mod, "pipe.dang"), 0o600))
+	err = returnsWithin(t, func() error {
+		_, err := copyEntrypointDir(mod)
+		return err
+	})
+	require.EqualError(t, err, "read module entrypoint source: read pipe.dang: not a regular file")
+}
+
+// The check of the sources member is made on that copy, so a link out of the
+// entrypoint's directory is an error of the load, as it is of the run.
+func TestDeclaresEntrypointSourcesReadsWithinItsDirectory(t *testing.T) {
+	root := confinedContext(t)
+	mod := filepath.Join(root, "mod")
+	writeDangFilesIn(t, mod, map[string]string{"main.dang": entrypointSource(sourcesMember, goSDKMethods)})
+	link(t, "../shared.dang", filepath.Join(mod, "sib.dang"))
+
+	_, err := DeclaresEntrypointSources(t.Context(), mod, "2.1")
+	require.ErrorIs(t, err, fs.ErrNotExist)
+	require.NotContains(t, err.Error(), root)
+
+	require.NoError(t, os.Remove(filepath.Join(mod, "sib.dang")))
+	declared, err := DeclaresEntrypointSources(t.Context(), mod, "2.1")
+	require.NoError(t, err)
+	require.True(t, declared)
 }
