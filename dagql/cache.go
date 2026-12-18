@@ -5056,8 +5056,9 @@ type ongoingCall struct {
 	foreign       []*foreignWaiter
 	foreignActive atomic.Int32
 	// foreignOperations are the operations the run began on the sessions of its
-	// foreign waiters while it decided for them. Only the run's goroutine touches
-	// them, and it ends them once the waiters are woken.
+	// foreign waiters while it decided for them, and that outlast the decision
+	// because the session was released meanwhile. Only the run's goroutine
+	// touches them, and it ends them once the waiters are woken.
 	foreignOperations []cacheOperation
 	// sharedRecipe, sharedTerm, termSelf and termInputs are what a run that takes
 	// callers of other sessions is found by, and inputIDs the cached results its
@@ -8823,7 +8824,8 @@ func (c *Cache) endRun(oc *ongoingCall) {
 		close(oc.waitCh)
 	}
 	// The same holds for a session of a foreign waiter that was released while
-	// the run decided for it.
+	// the run decided for it: the other foreign sessions' operations ended with
+	// their decisions, before the wake.
 	oc.finishForeignOperations()
 }
 
@@ -9165,12 +9167,14 @@ func (c *Cache) wait(
 
 	if completed && fw != nil {
 		// The select above picks at random among the channels that are ready. A
-		// foreign waiter whose caller was cancelled leaves whatever the run
-		// decided for it. One whose session was released needs no check here:
-		// GetOrInitCall refuses a result for a released session when it ends.
+		// foreign waiter whose caller was cancelled, or whose session was
+		// released, leaves whatever the run decided for it.
 		if ctx.Err() != nil {
 			completed = false
 			canceledErr = context.Cause(ctx)
+		} else if c.sessionIsReleased(sessionID) {
+			completed = false
+			canceledErr = fmt.Errorf("%w: %q", ErrCacheSessionReleased, sessionID)
 		}
 	}
 	if completed && joined && oc.persistDecline.isReuseDeclined() {

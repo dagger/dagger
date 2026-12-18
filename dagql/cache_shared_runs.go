@@ -337,7 +337,7 @@ func (c *Cache) sharedCandidateUsableLocked(sessionID string, cand *sharedCandid
 func (c *Cache) confirmSharedCandidates(ctx context.Context, sessionID string, req *CallRequest, id requestIdentity, cands []sharedCandidate) (join *sharedCandidate, stale []*ongoingCall) {
 	read := c.lookupReadLockGraph(ctx)
 	defer read.Unlock()
-	nowUnix := time.Now().Unix()
+	nowUnix := c.clockNow().Unix()
 	for i := range cands {
 		cand := &cands[i]
 		oc := cand.oc
@@ -463,9 +463,14 @@ func (oc *ongoingCall) foreignWaitersLocked() []*foreignWaiter {
 // session was released gets no decision, so a departure never shortens an
 // entry's expiry or teaches it a recipe afterwards. The decision of a waiter
 // that is still there runs inside an operation of its session, so releasing the
-// session waits for it, as it does for any call of the session. Those
-// operations end with the run (finishForeignOperations), after the waiters are
-// woken, because ending one can start the cleanup of a released session.
+// session waits for it, as it does for any call of the session.
+//
+// The operation ends with the decision, before any waiter is woken, so that a
+// waiter that returns and releases its session finds nothing of the run on it
+// and its release cleans the session up itself, as it does for the producer's.
+// An operation whose session was released meanwhile ends after the waiters are
+// woken (finishForeignOperations), because ending it starts the cleanup of the
+// session, which can take long.
 func (c *Cache) decideForeignWaiters(ctx context.Context, oc *ongoingCall, waiters []*foreignWaiter) {
 	for _, fw := range waiters {
 		if !c.foreignWaiterStillWaiting(fw) {
@@ -476,7 +481,6 @@ func (c *Cache) decideForeignWaiters(ctx context.Context, oc *ongoingCall, waite
 			fw.decision = foreignDecision{err: err}
 			continue
 		}
-		oc.foreignOperations = append(oc.foreignOperations, op)
 		if c.testBeforeForeignDecision != nil {
 			c.testBeforeForeignDecision(fw.sessionID)
 		}
@@ -493,6 +497,11 @@ func (c *Cache) decideForeignWaiters(ctx context.Context, oc *ongoingCall, waite
 				hit.res = Result[Typed]{shared: hit.shared}
 			}
 			fw.decision = foreignDecision{hit: hit, found: true, joined: joined}
+		}
+		if op.sessionReleased() {
+			oc.foreignOperations = append(oc.foreignOperations, op)
+		} else {
+			op.finish(false)
 		}
 	}
 }
@@ -513,8 +522,8 @@ func (c *Cache) sessionIsReleased(sessionID string) bool {
 	return state != nil && state.lifecycle.Load()&cacheSessionReleasedBit != 0
 }
 
-// finishForeignOperations ends the operations the run began on the sessions of
-// its foreign waiters.
+// finishForeignOperations ends the operations that the run began on the sessions
+// of its foreign waiters and that outlasted the decisions.
 func (oc *ongoingCall) finishForeignOperations() {
 	for _, op := range oc.foreignOperations {
 		op.finish(false)
