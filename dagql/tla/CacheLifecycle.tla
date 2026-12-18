@@ -296,6 +296,41 @@ CONSTANTS
                         \* its fn failed or no waiter is left, never
                         \* releases its shared leases (FnComplete's error
                         \* arms, FnWindDown)
+    \* --- shared runs --------------------------------------------------------
+    ModelSharedRuns,    \* a call that misses, and finds no run of its own
+                        \* session to join, may join a run of ANOTHER session
+                        \* that is the same call or one in its class: a
+                        \* FOREIGN waiter (cache_shared_runs.go). Off: only
+                        \* a run of the call's own session is ever joined and
+                        \* every action about foreign waiters is disabled.
+    BoundHandle,        \* the handle the first session's runs may bind
+                        \* their result to their session with
+                        \* (BindToSession, boundSessionHandle), a member of
+                        \* Handles, or "none" for no binding. Only that
+                        \* session ever holds it (BindResource never gives
+                        \* it away).
+    SharedMutation,     \* "none", or one deliberate break of the shared-run
+                        \* rules, which its configuration must see violate
+                        \* the property named there:
+                        \*   "noAttachHold"        the producer's release
+                        \*       fails an attachment with a foreign waiter
+                        \*       waiting (ReleaseRefusalNeverFailsSharedRun)
+                        \*   "decideUnderProducer" the decision claims for
+                        \*       the producer's session, not the waiter's
+                        \*       (ReturnedOwned)
+                        \*   "takesFailure"        a foreign waiter returns
+                        \*       the run's failure (ForeignFailureIsOwn)
+                        \*   "joinUnchecked"       a join ignores the
+                        \*       handles the run's result requires
+                        \*       (ForeignWaitersHoldRequired)
+                        \*   "bindKeepsWaiters"    binding does not exclude
+                        \*       the foreign waiters (NoForeignWaiterOnBoundRun)
+                        \*   "decideIgnoresHandles" the decision skips the
+                        \*       session-resource filter (ReturnedHitSatisfied)
+                        \*   "servedNoPersist"     a foreign waiter served
+                        \*       through its decision does not apply its own
+                        \*       persistence request
+                        \*       (ForeignPersistIntentDurable)
     ReaderCanCancel,    \* a caller's context may cancel while it waits at
                         \* the read barrier (ensurePersistedHitValueLoaded's
                         \* ctx.Done arms, cache_persistence_import.go:595,
@@ -328,6 +363,11 @@ ASSUME /\ DOMAIN ClassOf = Calls
        /\ Calls # {}
        /\ ReleaseSessions \subseteq Sessions
        /\ PersistableIntent \in BOOLEAN
+       /\ ModelSharedRuns \in BOOLEAN
+       /\ BoundHandle \in Handles \cup {"none"}
+       /\ SharedMutation \in {"none", "noAttachHold", "decideUnderProducer",
+                              "takesFailure", "joinUnchecked", "bindKeepsWaiters",
+                              "decideIgnoresHandles", "servedNoPersist"}
        /\ AllowExpire \in BOOLEAN
        /\ ModelMerge \in BOOLEAN
 
@@ -649,13 +689,18 @@ DepParentCount(r) ==
 HoldCount(r) ==
     Cardinality({o \in OngoingCallIds : ongoingCalls[o].hold /\ ongoingCalls[o].resId = r})
 
+\* How many publications currently pin r with the temporary attachment hold
+\* of a run whose producer's session was released.
+AttachHoldCount(r) ==
+    Cardinality({o \in OngoingCallIds : r \in ongoingCalls[o].attachHeld})
+
 \* 1 if r has a persisted edge, else 0.
 PersistedCount(r) == IF res[r].persisted THEN 1 ELSE 0
 
 \* Every ownership edge pointing at r, recounted from scratch.
 DerivedOwn(r) ==
     SessEdgeCount(r) + DepParentCount(r)
-      + HoldCount(r) + PersistedCount(r)
+      + HoldCount(r) + AttachHoldCount(r) + PersistedCount(r)
 
 (***************************************************************************)
 (* Recomputing session-resource requirements from scratch.                 *)
@@ -833,6 +878,106 @@ FinishSessionOperation(sr, s) ==
 \* a deadline, so an orphaned one wedges the session; the AbandonKeepsLeases
 \* mutation reproduces that.
 RunLeaseAfterAbandon(o) == ongoingCalls[o].sharedLease /\ AbandonKeepsLeases
+
+\* What run o requires of a session that joins it: what the results its
+\* resolver borrowed session resources through require (requiredByRunLocked).
+\* The call's own input results are abstracted away: no call has inputs here.
+RunRequired(o) == UNION {res[r].required : r \in ongoingCalls[o].borrowed}
+
+\* The foreign waiters still waiting on run o, those the run has not begun to
+\* decide for, and those in the middle of its decision.
+ForeignWaiting(o) ==
+    {w \in InvocationIds :
+        /\ invocations[w].foreign /\ invocations[w].fwRun = o
+        /\ invocations[w].phase = "waiting"}
+UndecidedForeign(o) ==
+    {w \in ForeignWaiting(o) : invocations[w].fwState = "waiting"}
+DecidingForeign(o) ==
+    {w \in InvocationIds :
+        /\ invocations[w].fwRun = o
+        /\ invocations[w].fwState \in {"deciding", "claimed"}}
+
+\* The decisions the run still has to make before it can set published: a
+\* publication that failed decides for nobody (decideForeignWaiters runs
+\* only for a clean publication).
+PendingDecisions(o) ==
+    DecidingForeign(o) \cup
+      (IF ongoingCalls[o].pubState = "done" THEN UndecidedForeign(o) ELSE {})
+
+\* Whether the last of the run's waiters leaving now retires the run and
+\* cancels its fn: only while the run is not publishing (wait's
+\* !completed branch).
+LeaveRetires(o) ==
+    /\ ongoingCalls[o].waiters = 1
+    /\ ongoingCalls[o].pubState \in {"none", "skipped"}
+
+\* Run o after one of its waiters leaves while the run goes on.
+RunAfterLeave(o) ==
+    [ongoingCalls[o] EXCEPT
+        !.waiters = @ - 1,
+        !.fnState = IF LeaveRetires(o) /\ @ = "running" THEN "canceled" ELSE @,
+        !.inIndex = @ /\ ~LeaveRetires(o)]
+
+\* The invocation runs its call itself, after it left a run: the call enters
+\* the cache again with ownRun set (getOrInitCallTakingOver). A session that
+\* was released meanwhile has nothing left to run it for.
+FwOwnRun(inv, live) ==
+    IF live
+    THEN [inv EXCEPT !.phase = "lookup", !.oc = 0, !.path = "none", !.resId = 0,
+                     !.foreign = FALSE, !.fwState = "none", !.fwDecision = "none",
+                     !.fwHit = 0, !.fwServed = FALSE, !.ownRun = TRUE,
+                     !.selRequired = {}]
+    ELSE [inv EXCEPT !.phase = "refusing", !.oc = 0, !.path = "none", !.resId = 0,
+                     !.foreign = FALSE, !.fwState = "none", !.fwDecision = "none",
+                     !.fwHit = 0, !.fwServed = FALSE, !.ownRun = TRUE,
+                     !.refusedEpoch = epoch]
+
+\* Scenario scoping for shared runs with three calls (a configuration names it
+\* as a CONSTRAINT, as the declined-persistence scenarios do; states outside it
+\* are not explored): the first call is of one recipe in the first session, the
+\* second is of the other recipe, in the same class, in the first session too,
+\* and the third is of the second's recipe from the other session. So the
+\* second call can become a run, the first can publish an entry before it
+\* decides for a foreign waiter, and the third can wait for the second's run
+\* as a foreign waiter. It leaves out every other assignment of sessions and
+\* recipes to the three calls. The choices are CHOOSE-based, so a
+\* configuration that names it declares no session or call symmetry.
+SharedFirstSession == CHOOSE s \in Sessions : TRUE
+SharedOtherSession == CHOOSE s \in Sessions : s # SharedFirstSession
+SharedFirstSessionSet == {SharedFirstSession}
+SharedFirstCall == CHOOSE c \in Calls : TRUE
+SharedOtherCall == CHOOSE c \in Calls : c # SharedFirstCall
+SharedThreeScenario ==
+    \A i \in InvocationIds :
+        /\ invocations[i].sess =
+             IF i = 3 THEN SharedOtherSession ELSE SharedFirstSession
+        /\ invocations[i].call =
+             IF i = 1 THEN SharedOtherCall ELSE SharedFirstCall
+
+\* The same three calls with the first one finished, and never canceled, before
+\* the second starts (CONSTRAINT): the first call's entry is published, its
+\* session holds it and its run is over when the second call and its foreign
+\* waiter begin, so a configuration about the second call's run (the
+\* attachment of an earlier result, a result it borrows) does not pay for the
+\* first call's own interleavings. A first call that left early would leave its
+\* run going beside the others, which multiplies the states by thousands: a
+\* first configuration without this form did not finish in 25 minutes.
+SharedEarlierScenario ==
+    /\ SharedThreeScenario
+    /\ Len(invocations) >= 1 => ~invocations[1].ownCancel
+    /\ Len(invocations) >= 2 => invocations[1].phase \in TerminalPhases
+
+\* The two-call form for the liveness configuration (CONSTRAINT): the first
+\* call is in the first session and the second in the other, so the second
+\* can wait for the first's run as a foreign waiter, or run itself.
+SharedTwoScenario ==
+    \A i \in InvocationIds :
+        invocations[i].sess = IF i = 1 THEN SharedFirstSession ELSE SharedOtherSession
+
+\* The session whose runs bind their results to it (BoundHandle): the first
+\* session, which the shared-run configurations name s1. The scenario needs no
+\* session symmetry.
+BindingSession == CHOOSE s \in Sessions : TRUE
 
 \* The index after run o leaves it (retireOngoingCallLocked): the entry of its
 \* (call, session) goes only while o is still the one it names.
@@ -1147,6 +1292,19 @@ NewInvocation(s, c, p, o, admitted) ==
      \* Property-only ghost: TRUE once an action modeling THIS invocation's
      \* own ctx.Done arm has fired. See CancelOnlyOwn.
      ownCancel |-> FALSE,
+     \* Shared runs (ModelSharedRuns). The invocation joined a run of
+     \* another session (foreign), which run (fwRun, kept for the decision's
+     \* operation), where the run's decision for it is (fwState: waiting,
+     \* excluded, deciding, claimed, decided) and what it decided
+     \* (fwDecision), the result it claimed (fwHit), whether the result it is
+     \* served came from that decision (fwServed), whether it runs its call
+     \* itself after leaving a run (ownRun), and the decision's operation on
+     \* its session (fwOp), kept until the run wakes its waiters (fwOpHeld)
+     \* when the session was released meanwhile. failedByRun is a
+     \* property-only ghost: the invocation returned the run's failure.
+     foreign |-> FALSE, fwRun |-> 0, fwState |-> "none", fwDecision |-> "none",
+     fwHit |-> 0, fwServed |-> FALSE, ownRun |-> FALSE,
+     fwOp |-> FALSE, fwOpHeld |-> FALSE, failedByRun |-> FALSE,
      retLive |-> TRUE, retOwned |-> TRUE,
      retBarrierOK |-> TRUE, retClean |-> TRUE, retResourcesBound |-> TRUE,
      \* Property-only ghost, captured at the hit serve (ReadBarrierOk):
@@ -1412,6 +1570,18 @@ CreateOc(i) ==
              \* hold was still held, so the run itself releases the hold
              \* (RunReleaseHold); false once it did
              runReleases |-> FALSE,
+             \* the run's call bound its result to its session
+             \* (BindToSession): it takes no join of another session, and
+             \* its result requires the session's bound handle
+             bound |-> FALSE,
+             \* the results the run's resolver borrowed session resources
+             \* through (borrowedResults): a joiner must hold what they
+             \* require
+             borrowed |-> {},
+             \* the results the publication's attachment pinned for the
+             \* released producer session's sake while a foreign waiter was
+             \* waiting (attachHold): one ownership unit each
+             attachHeld |-> {},
              \* the callback goroutine holds the operation lease and the
              \* client shared-work lease from creation; see
              \* SharedLeaseReleasedWhenRetired
@@ -1734,14 +1904,9 @@ WaiterCancel(i) ==
     /\ invocations[i].phase = "waiting"
     /\ LET o == invocations[i].oc
            last == ongoingCalls[o].waiters = 1
-           publishing == ongoingCalls[o].pubState \notin {"none", "skipped"}
-           retire == last /\ ~publishing
            dropHold == last /\ ongoingCalls[o].published /\ ongoingCalls[o].hold
-       IN /\ ongoingCalls' = [ongoingCalls EXCEPT
-                ![o].waiters = @ - 1,
-                ![o].fnState = IF retire /\ @ = "running" THEN "canceled" ELSE @,
-                ![o].inIndex = @ /\ ~retire]
-          /\ ongoingCallIndex' = IF retire THEN IndexWithout(o) ELSE ongoingCallIndex
+       IN /\ ongoingCalls' = [ongoingCalls EXCEPT ![o] = RunAfterLeave(o)]
+          /\ ongoingCallIndex' = IF LeaveRetires(o) THEN IndexWithout(o) ELSE ongoingCallIndex
           /\ invocations' = [invocations EXCEPT
                 ![i].phase = IF dropHold THEN "cancelDropHold" ELSE "canceling",
                 ![i].ownCancel = TRUE]
@@ -1826,6 +1991,7 @@ WaiterDropHoldCanceled(i) ==
 \* failed. Go: wait's completionErr path.
 WaiterObserveFnErr(i) ==
     /\ invocations[i].phase = "waiting"
+    /\ ~invocations[i].foreign
     /\ LET o == invocations[i].oc
        IN /\ ongoingCalls[o].waitClosed
           /\ ongoingCalls[o].fnState = "done" /\ ongoingCalls[o].fnErr
@@ -1946,7 +2112,9 @@ LazyArmChoices == IF ModelLazy THEN {"none", "armed"} ELSE {"none"}
 \* recompute. A handle the session never bound is not publishable as this
 \* result's own.
 HandleChoices(o) ==
-    {"none"} \cup {h \in Handles : h \in sessionRelease[ongoingCalls[o].sess].handles}
+    IF ongoingCalls[o].bound
+    THEN {BoundHandle}
+    ELSE {"none"} \cup {h \in Handles : h \in sessionRelease[ongoingCalls[o].sess].handles}
 
 \* Structural deps are results the fn's resolver acquired through inner
 \* loads (FnInnerLoadClaim/Deliver): claim and session unit recorded there,
@@ -2356,6 +2524,8 @@ PubAttachClaimRefused(o) ==
     /\ ongoingCalls[o].pubState = "attaching"
     /\ ongoingCalls[o].attachTarget # 0
     /\ sessionRelease[ongoingCalls[o].sess].phase # "live"
+    \* with a foreign waiter waiting the claim is held instead (PubAttachClaimHeld)
+    /\ (ForeignWaiting(o) = {} \/ SharedMutation = "noAttachHold")
     /\ ongoingCalls' = [ongoingCalls EXCEPT ![o].attachTarget = 0,
                                             ![o].attachRefused = TRUE]
     /\ UNCHANGED <<invocations, res, ongoingCallIndex, sessionEdges, countedEdges,
@@ -2369,6 +2539,46 @@ PubAttachClaimRefused(o) ==
 \* was replaced, so no dependent keeps it; a reader that hit it while its
 \* attachment was open keeps it until that session releases, as for any
 \* failed publication.
+\* PubAttachClaimHeld: the producer's session was released and a foreign waiter
+\* is waiting, so the publication does not fail: the refused claim becomes an
+\* ownership unit of the run's temporary hold (acquireAttachmentClaimLocked,
+\* attachHold), which ends with the publication (RunReleaseAttachHold). The
+\* value embeds only children the fn possessed, so the claim stands for
+\* possession, and the child is registered or the claim fails as before.
+PubAttachClaimHeld(o) ==
+    /\ ModelSharedRuns
+    /\ SharedMutation # "noAttachHold"
+    /\ ongoingCalls[o].pubState = "attaching"
+    /\ ongoingCalls[o].attachTarget # 0
+    /\ sessionRelease[ongoingCalls[o].sess].phase # "live"
+    /\ ForeignWaiting(o) # {}
+    /\ res[ongoingCalls[o].attachTarget].registered
+    /\ LET r == ongoingCalls[o].attachTarget IN
+       /\ res' = IF r \in ongoingCalls[o].attachHeld THEN res
+                  ELSE [res EXCEPT ![r].own = @ + 1]
+       /\ ongoingCalls' = [ongoingCalls EXCEPT ![o].acq = @ \cup {r},
+                                               ![o].attachHeld = @ \cup {r},
+                                               ![o].attachTarget = 0]
+    /\ UNCHANGED <<invocations, ongoingCallIndex, sessionEdges, countedEdges,
+                   sessionRelease, evals, epoch, flushed>>
+
+\* RunReleaseAttachHold: the publication ended, so what the temporary hold
+\* pinned is no longer needed (releaseAttachHold): the published result owns
+\* what it attached. Each unit drops and the cascade collects what that
+\* leaves unowned.
+RunReleaseAttachHold(o) ==
+    \* holds egraphMu for writing; see WriteLockAvailable
+    /\ WriteLockAvailable
+    /\ ongoingCalls[o].pubState \in {"done", "failed"}
+    /\ ongoingCalls[o].attachHeld # {}
+    /\ LET drop == [x \in DOMAIN res |->
+              IF x \in ongoingCalls[o].attachHeld
+              THEN [res[x] EXCEPT !.own = @ - 1] ELSE res[x]]
+       IN res' = Cascade(drop)
+    /\ ongoingCalls' = [ongoingCalls EXCEPT ![o].attachHeld = {}]
+    /\ UNCHANGED <<invocations, ongoingCallIndex, sessionEdges, countedEdges,
+                   sessionRelease, evals, epoch, flushed>>
+
 PubAttachFailDropHold(o) ==
     \* holds egraphMu for writing; see WriteLockAvailable
     /\ WriteLockAvailable
@@ -2418,12 +2628,16 @@ PubAttachFailCloseBarrier(o) ==
 \* run for the rest of the trace. Then the run releases its shared leases.
 PubUnregister(o) ==
     /\ ongoingCalls[o].pubState \in {"done", "failed"}
+    /\ ongoingCalls[o].attachHeld = {}
     /\ ongoingCalls[o].inIndex
     /\ ongoingCallIndex' = IndexWithout(o)
+    \* With no foreign waiter to decide for, the run sets published at once;
+    \* otherwise the decisions come first (RunDecide*, RunPublished).
     /\ ongoingCalls' = [ongoingCalls EXCEPT ![o].inIndex = FALSE,
-          ![o].published = TRUE,
-          ![o].runReleases = (ongoingCalls[o].waiters = 0 /\ ongoingCalls[o].hold),
-          ![o].sharedLease = FALSE,
+          ![o].published = (PendingDecisions(o) = {}),
+          ![o].runReleases = (PendingDecisions(o) = {} /\ ongoingCalls[o].waiters = 0
+                                /\ ongoingCalls[o].hold),
+          ![o].sharedLease = ongoingCalls[o].sharedLease /\ PendingDecisions(o) # {},
           ![o].needsPersistedEdge =
               /\ ongoingCalls[o].pubState = "done"
               /\ ongoingCalls[o].resId # 0
@@ -2484,6 +2698,314 @@ RunFinishOp(o) ==
     /\ UNCHANGED <<invocations, res, ongoingCallIndex, sessionEdges, countedEdges,
                    evals, epoch, flushed>>
 
+(***************************************************************************)
+(* SHARED RUNS (ModelSharedRuns). A call that missed and finds no run of   *)
+(* its own session to join may join a run of ANOTHER session that is the   *)
+(* same call or one in its class: a FOREIGN waiter. The model leaves out   *)
+(* cycles between runs and DeclineReuse, which the Go tests cover, and     *)
+(* abstracts the call's input results away (RunRequired).                  *)
+(*                                                                         *)
+(* A foreign waiter differs from a waiter of the producer's session:       *)
+(*   - the run decides for it when the publication finished and before     *)
+(*     any waiter wakes: the ordinary selection and claim of a hit, under  *)
+(*     the waiter's own session, in an operation of that session           *)
+(*     (RunDecideBegin, RunDecideClaim, RunDecideEnd)                      *)
+(*   - the run's failure is never its own: it runs the call itself (FwWake) *)
+(*   - the run may exclude it while it goes on, because the run's result   *)
+(*     is not for its session (RunBinds, RunBorrow, FwExcludedLeave)       *)
+(*   - it leaves when its own session is released (FwSessionReleased)      *)
+(*   - it never makes the run persistable; its own claim, a hit served     *)
+(*     through the read barrier, applies its own persistence request       *)
+(***************************************************************************)
+
+\* JoinForeign: the call finds no run of its own session, and the cache joins
+\* it to a run of another session that takes joins (getOrInitCallInner's
+\* shared candidates, joinRunLocked). The join may be missed (CreateOc is
+\* enabled too): a candidate that fails its check, or a probe that finds none.
+\* A call that already ran itself after a run (ownRun) joins no run of another
+\* session again. The check is what a hit would check as far as it is known
+\* before the run ends: the session holds every handle the run's result
+\* requires so far.
+JoinForeign(i, o) ==
+    /\ ModelSharedRuns
+    /\ invocations[i].phase = "join"
+    /\ ~invocations[i].ownRun
+    /\ LET s == invocations[i].sess
+           c == invocations[i].call
+       IN /\ ongoingCallIndex[<<c, s>>] = 0
+          /\ ongoingCalls[o].sess # s
+          \* the run takes joins: it is in the index, no call bound it to its
+          \* session, and its session is not being released
+          /\ ongoingCalls[o].inIndex
+          /\ ~ongoingCalls[o].bound
+          /\ sessionRelease[ongoingCalls[o].sess].phase = "live"
+          /\ ClassOf[ongoingCalls[o].call] = ClassOf[c]
+          /\ (SharedMutation = "joinUnchecked"
+              \/ RunRequired(o) \subseteq sessionRelease[s].handles)
+    /\ ongoingCalls' = [ongoingCalls EXCEPT ![o].waiters = @ + 1]
+    /\ invocations' = [invocations EXCEPT ![i].phase = "waiting", ![i].oc = o,
+                           ![i].path = "wait", ![i].foreign = TRUE,
+                           ![i].fwRun = o, ![i].fwState = "waiting"]
+    /\ UNCHANGED <<res, ongoingCallIndex, sessionEdges, countedEdges,
+                   sessionRelease, evals, epoch, flushed>>
+
+\* RunBinds: the run's resolver binds its result to its session
+\* (BindToSession, bindRunToProducer). The session holds the bound handle
+\* from now on, the run leaves the shared indexes, and every foreign waiter
+\* the run has not begun to decide for is excluded: the run's result is not
+\* for it. The result the run publishes requires the bound handle, so no
+\* other session is ever served it (the decision's filter), whether or not
+\* the exclusion came.
+RunBinds(o) ==
+    /\ ModelSharedRuns
+    /\ BoundHandle # "none"
+    /\ ongoingCalls[o].fnState \in {"running", "canceled"}
+    /\ ~ongoingCalls[o].bound
+    /\ ongoingCalls[o].sess = BindingSession
+    /\ sessionRelease[ongoingCalls[o].sess].phase = "live"
+    /\ ongoingCalls' = [ongoingCalls EXCEPT ![o].bound = TRUE]
+    /\ sessionRelease' = [sessionRelease EXCEPT
+         ![ongoingCalls[o].sess].handles = @ \cup {BoundHandle}]
+    /\ invocations' = [w \in InvocationIds |->
+         IF w \in UndecidedForeign(o) /\ SharedMutation # "bindKeepsWaiters"
+         THEN [invocations[w] EXCEPT !.fwState = "excluded"]
+         ELSE invocations[w]]
+    /\ UNCHANGED <<res, ongoingCallIndex, sessionEdges, countedEdges,
+                   evals, epoch, flushed>>
+
+\* RunBorrow: the run's resolver borrowed session resources through a result
+\* it holds (borrowedResults). The foreign waiters whose sessions lack a
+\* handle that result requires are excluded at once; a call that joins later
+\* is checked against it (RunRequired).
+RunBorrow(o, r) ==
+    /\ ModelSharedRuns
+    /\ ongoingCalls[o].fnState \in {"running", "canceled"}
+    /\ r \in ongoingCalls[o].acq \ ongoingCalls[o].borrowed
+    /\ res[r].required # {}
+    /\ ongoingCalls' = [ongoingCalls EXCEPT ![o].borrowed = @ \cup {r}]
+    /\ invocations' = [w \in InvocationIds |->
+         IF /\ w \in UndecidedForeign(o)
+            /\ ~(res[r].required \subseteq sessionRelease[invocations[w].sess].handles)
+         THEN [invocations[w] EXCEPT !.fwState = "excluded"]
+         ELSE invocations[w]]
+    /\ UNCHANGED <<res, ongoingCallIndex, sessionEdges, countedEdges,
+                   sessionRelease, evals, epoch, flushed>>
+
+\* RunDecideBegin: the publication finished and the run takes its turn for a
+\* foreign waiter that is still waiting (decideForeignWaiters). From here the
+\* decision is the waiter's outcome and the run cannot exclude it. The run
+\* begins an operation on the waiter's session, so releasing that session
+\* waits for the decision. A session that is released already gets no
+\* decision.
+RunDecideBegin(o, w) ==
+    /\ ModelSharedRuns
+    /\ ongoingCalls[o].pubState = "done"
+    /\ ~ongoingCalls[o].inIndex
+    /\ ~ongoingCalls[o].published
+    /\ w \in UndecidedForeign(o)
+    /\ LET s == invocations[w].sess IN
+       IF sessionRelease[s].phase = "live"
+       THEN /\ sessionRelease' = [sessionRelease EXCEPT ![s].active = @ + 1]
+            /\ invocations' = [invocations EXCEPT ![w].fwState = "deciding",
+                                                  ![w].fwOp = TRUE]
+       ELSE /\ UNCHANGED sessionRelease
+            /\ invocations' = [invocations EXCEPT ![w].fwState = "decided",
+                                                  ![w].fwDecision = "none"]
+    /\ UNCHANGED <<res, ongoingCalls, ongoingCallIndex, sessionEdges, countedEdges,
+                   evals, epoch, flushed>>
+
+\* RunDecideClaim: selectAndClaim, the selection and claim of a hit, with the
+\* waiter's own session and request. The handoff hold pins the run's result
+\* meanwhile. The run's own result is "joined"; another entry is an ordinary
+\* hit; nothing the waiter's session may use is "notFound"; a session
+\* released since the begin refuses the claim, which is the waiter's own
+\* error. The requirement generation is captured with the selection, as for
+\* any hit.
+RunDecideClaim(o, w) ==
+    /\ ModelSharedRuns
+    /\ invocations[w].fwRun = o
+    /\ invocations[w].fwState = "deciding"
+    /\ LET s == invocations[w].sess
+           holder == IF SharedMutation = "decideUnderProducer"
+                     THEN ongoingCalls[o].sess ELSE s
+           cands == {r \in LookupEligibleInClass(ClassOf[invocations[w].call]) :
+                       \/ SharedMutation = "decideIgnoresHandles"
+                       \/ res[r].required \subseteq sessionRelease[s].handles}
+       IN IF sessionRelease[s].phase # "live"
+          THEN /\ invocations' = [invocations EXCEPT ![w].fwState = "claimed",
+                                                     ![w].fwDecision = "err"]
+               /\ UNCHANGED <<res, sessionEdges, countedEdges>>
+          ELSE IF cands = {}
+          THEN /\ invocations' = [invocations EXCEPT ![w].fwState = "claimed",
+                                                     ![w].fwDecision = "notFound"]
+               /\ UNCHANGED <<res, sessionEdges, countedEdges>>
+          ELSE \E r \in cands :
+               /\ res' = IF <<holder, r>> \in sessionEdges THEN res
+                         ELSE [res EXCEPT ![r].own = @ + 1]
+               /\ sessionEdges' = sessionEdges \cup {<<holder, r>>}
+               /\ countedEdges' = countedEdges \cup {<<holder, r>>}
+               /\ invocations' = [invocations EXCEPT
+                    ![w].fwState = "claimed",
+                    ![w].fwDecision = IF r = ongoingCalls[o].resId
+                                      THEN "joined" ELSE "hit",
+                    ![w].fwHit = r,
+                    ![w].selRequired = res[r].required,
+                    ![w].lookupBarrierAtSelection = res[r].barrier]
+    /\ UNCHANGED <<ongoingCalls, ongoingCallIndex, sessionRelease, evals, epoch, flushed>>
+
+\* RunDecideEnd: the decision's operation on the waiter's session ends. It
+\* ends before any waiter wakes, so a waiter that returns and releases its
+\* session finds nothing of the run on it; an operation whose session was
+\* released meanwhile ends after the waiters are woken
+\* (RunFinishForeignOp), because ending it starts the session's cleanup,
+\* which can take long.
+RunDecideEnd(o, w) ==
+    /\ ModelSharedRuns
+    /\ invocations[w].fwRun = o
+    /\ invocations[w].fwState = "claimed"
+    /\ LET s == invocations[w].sess IN
+       IF sessionRelease[s].phase = "live"
+       THEN /\ sessionRelease' = FinishSessionOperation(sessionRelease, s)
+            /\ invocations' = [invocations EXCEPT ![w].fwState = "decided",
+                                                  ![w].fwOp = FALSE]
+       ELSE /\ UNCHANGED sessionRelease
+            /\ invocations' = [invocations EXCEPT ![w].fwState = "decided",
+                                                  ![w].fwOpHeld = TRUE]
+    /\ UNCHANGED <<res, ongoingCalls, ongoingCallIndex, sessionEdges, countedEdges,
+                   evals, epoch, flushed>>
+
+\* RunPublished, for a run with foreign waiters: the decisions are made, and
+\* the run sets published and notes whether any waiter is left, as
+\* PubUnregister does when there is none to decide for.
+RunPublished(o) ==
+    /\ ModelSharedRuns
+    /\ ongoingCalls[o].pubState \in {"done", "failed"}
+    /\ ~ongoingCalls[o].inIndex
+    /\ ~ongoingCalls[o].published
+    /\ PendingDecisions(o) = {}
+    /\ ongoingCalls' = [ongoingCalls EXCEPT ![o].published = TRUE,
+          ![o].runReleases = (ongoingCalls[o].waiters = 0 /\ ongoingCalls[o].hold),
+          ![o].sharedLease = FALSE]
+    /\ UNCHANGED <<invocations, res, ongoingCallIndex, sessionEdges, countedEdges,
+                   sessionRelease, evals, epoch, flushed>>
+
+\* RunFinishForeignOp: endRun ends the operations of the foreign waiters'
+\* sessions that outlasted the decisions (finishForeignOperations), after its
+\* own two steps.
+RunFinishForeignOp(o, w) ==
+    /\ ModelSharedRuns
+    /\ invocations[w].fwRun = o
+    /\ invocations[w].fwOpHeld
+    /\ ongoingCalls[o].waitClosed
+    /\ ~ongoingCalls[o].runOp
+    /\ sessionRelease[invocations[w].sess].active > 0
+    /\ sessionRelease' = FinishSessionOperation(sessionRelease, invocations[w].sess)
+    /\ invocations' = [invocations EXCEPT ![w].fwOp = FALSE, ![w].fwOpHeld = FALSE]
+    /\ UNCHANGED <<res, ongoingCalls, ongoingCallIndex, sessionEdges, countedEdges,
+                   evals, epoch, flushed>>
+
+\* FwExcludedLeave: the run excluded the waiter while it went on, and the
+\* waiter's select takes the exclusion: it leaves and runs its call itself.
+\* A waiter whose session was released meanwhile fails as any call of a
+\* released session does instead. Like any waiter that leaves, the last one
+\* releases the hold on a published result.
+FwExcludedLeave(i) ==
+    /\ ModelSharedRuns
+    /\ invocations[i].phase = "waiting"
+    /\ invocations[i].foreign
+    /\ invocations[i].fwState = "excluded"
+    /\ LET o == invocations[i].oc
+           live == sessionRelease[invocations[i].sess].phase = "live"
+           dropHold == ongoingCalls[o].waiters = 1 /\ ongoingCalls[o].published
+                       /\ ongoingCalls[o].hold
+       IN /\ ongoingCalls' = [ongoingCalls EXCEPT ![o] = RunAfterLeave(o)]
+          /\ ongoingCallIndex' = IF LeaveRetires(o) THEN IndexWithout(o) ELSE ongoingCallIndex
+          /\ invocations' = [invocations EXCEPT ![i] =
+                IF dropHold THEN [invocations[i] EXCEPT !.phase = "fwOwnDropHold"]
+                ELSE FwOwnRun(invocations[i], live)]
+    /\ UNCHANGED <<res, sessionEdges, countedEdges, sessionRelease,
+                   evals, epoch, flushed>>
+
+\* FwSessionReleased: the waiter's own session was released while it waits,
+\* so nothing is left to serve it, and its wait ends with the release
+\* refusal, whatever the run decided for it. Like any waiter that leaves,
+\* the last one releases the hold on a published result.
+FwSessionReleased(i) ==
+    /\ ModelSharedRuns
+    /\ invocations[i].phase = "waiting"
+    /\ invocations[i].foreign
+    /\ sessionRelease[invocations[i].sess].phase # "live"
+    /\ LET o == invocations[i].oc
+           dropHold == ongoingCalls[o].waiters = 1 /\ ongoingCalls[o].published
+                       /\ ongoingCalls[o].hold
+       IN /\ ongoingCalls' = [ongoingCalls EXCEPT ![o] = RunAfterLeave(o)]
+          /\ ongoingCallIndex' = IF LeaveRetires(o) THEN IndexWithout(o) ELSE ongoingCallIndex
+          /\ invocations' = [invocations EXCEPT
+                ![i].phase = IF dropHold THEN "refusedReleaseHold" ELSE "refusing",
+                ![i].refusedEpoch = epoch]
+    /\ UNCHANGED <<res, sessionEdges, countedEdges, sessionRelease,
+                   evals, epoch, flushed>>
+
+\* FwWake: the run closed waitCh and the foreign waiter reads what the run
+\* decided for it (finishForeignWait). The run's failure, of its fn or of its
+\* publication, is never the waiter's: nothing in it says whether the waiter's
+\* own session would have failed too, so the waiter runs its call itself, as
+\* it does when the cache has nothing for it. A failure of the waiter's own
+\* claim is its own error. A decision that found an entry is served as a hit
+\* is, through the read barrier and the recheck of the session-resource
+\* filter. Like any waiter that leaves, the last one releases the hold on the
+\* published result; the model does that before the barrier, which only
+\* leaves the waiter's own claim to protect the result there.
+FwWake(i) ==
+    /\ ModelSharedRuns
+    /\ invocations[i].phase = "waiting"
+    /\ invocations[i].foreign
+    /\ invocations[i].fwState \in {"waiting", "decided"}
+    /\ sessionRelease[invocations[i].sess].phase = "live"
+    /\ LET o == invocations[i].oc
+           p == ongoingCalls[o]
+           d == invocations[i].fwDecision
+           dropHold == p.waiters = 1 /\ p.hold
+           runFailed == p.fnErr \/ p.pubState = "failed"
+           failure == SharedMutation = "takesFailure" /\ runFailed
+           ownRun == ~failure /\ (runFailed \/ d \in {"none", "notFound"})
+           refused == ~failure /\ ~runFailed /\ d = "err"
+           ready == [invocations[i] EXCEPT !.fwServed = TRUE, !.ownRun = TRUE,
+                       !.resId = invocations[i].fwHit, !.path = "hit"]
+       IN /\ p.waitClosed
+          /\ ongoingCalls' = [ongoingCalls EXCEPT ![o].waiters = @ - 1]
+          /\ invocations' = [invocations EXCEPT ![i] =
+                IF failure
+                THEN [invocations[i] EXCEPT
+                        !.phase = IF dropHold THEN "pubErrDropHold" ELSE "failing",
+                        !.failedByRun = TRUE]
+                ELSE IF ownRun
+                THEN IF dropHold
+                     THEN [invocations[i] EXCEPT !.phase = "fwOwnDropHold"]
+                     ELSE FwOwnRun(invocations[i], TRUE)
+                ELSE IF refused
+                THEN [invocations[i] EXCEPT
+                        !.phase = IF dropHold THEN "refusedReleaseHold" ELSE "refusing",
+                        !.refusedEpoch = epoch]
+                ELSE [ready EXCEPT !.phase = IF dropHold THEN "releaseHold"
+                                             ELSE "readBarrier"]]
+    /\ UNCHANGED <<res, ongoingCallIndex, sessionEdges, countedEdges,
+                   sessionRelease, evals, epoch, flushed>>
+
+\* FwOwnDropHold: the last waiter to leave drops the handoff hold in its own
+\* egraphMu section and then runs its call itself.
+FwOwnDropHold(i) ==
+    \* holds egraphMu for writing; see WriteLockAvailable
+    /\ WriteLockAvailable
+    /\ invocations[i].phase = "fwOwnDropHold"
+    /\ LET o == invocations[i].oc IN
+       /\ ongoingCalls' = [ongoingCalls EXCEPT ![o].hold = FALSE]
+       /\ res' = PersistThenDropHold(o)
+       /\ invocations' = [invocations EXCEPT ![i] =
+            FwOwnRun(invocations[i], sessionRelease[invocations[i].sess].phase = "live")]
+    /\ UNCHANGED <<ongoingCallIndex, sessionEdges, countedEdges, sessionRelease,
+                   evals, epoch, flushed>>
+
 \* WaiterObservePubErr: publication failed and the run ended; each waiter
 \* observes the error and returns it, decrementing the waiter count under
 \* callsMu. If the departing waiter is the last one and the handoff hold is
@@ -2492,6 +3014,7 @@ RunFinishOp(o) ==
 \* WaiterDropHoldPubErr. Go: wait's initCompletedResultErr path.
 WaiterObservePubErr(i) ==
     /\ invocations[i].phase = "waiting"
+    /\ ~invocations[i].foreign
     /\ LET o == invocations[i].oc
            last == ongoingCalls[o].waiters = 1
            dropHold == last /\ ongoingCalls[o].hold
@@ -2544,6 +3067,7 @@ WaiterDropHoldPubErr(i) ==
 
 WaiterClaim(i) ==
     /\ invocations[i].phase = "waiting"
+    /\ ~invocations[i].foreign
     \* Ordering note: a waiter wakes only when the run closes waitCh, which
     \* is after the run left the index (PubUnregister). So no Join can
     \* interleave with waiter claims.
@@ -2651,8 +3175,10 @@ ReadBarrierOk(i) ==
                \/ res[r].required = invocations[i].selRequired
                \/ satisfiedNow
           /\ invocations' = [invocations EXCEPT
-               ![i].phase = IF invocations[i].path = "hit"
-                                  /\ invocations[i].persistable
+               ![i].phase = IF /\ invocations[i].path = "hit"
+                              /\ invocations[i].persistable
+                              /\ ~(SharedMutation = "servedNoPersist"
+                                    /\ invocations[i].fwServed)
                              THEN "persistHit" ELSE "returning",
                ![i].retHitSatisfied = IF invocations[i].path = "hit"
                                       THEN satisfiedNow ELSE @]
@@ -2678,8 +3204,12 @@ ReadBarrierResourceMismatchMiss(i) ==
           /\ ~res[r].persistSyncPending
           /\ res[r].required # invocations[i].selRequired
           /\ ~(res[r].required \subseteq sessionRelease[invocations[i].sess].handles)
+          \* a hit the run's decision gave the waiter that fails its recheck
+          \* makes the caller run the call itself, through the cache again
           /\ invocations' = [invocations EXCEPT
-               ![i].phase = "join", ![i].resId = 0, ![i].path = "none",
+               ![i].phase = IF invocations[i].fwServed THEN "lookup" ELSE "join",
+               ![i].fwServed = FALSE,
+               ![i].resId = 0, ![i].path = "none",
                ![i].selRequired = {}]
     /\ UNCHANGED <<res, ongoingCalls, ongoingCallIndex, sessionEdges, countedEdges,
                    sessionRelease, evals, epoch, flushed>>
@@ -2733,7 +3263,9 @@ ReadBarrierRefusalMiss(i) ==
     /\ res[invocations[i].resId].barrier = "closedErr"
     /\ res[invocations[i].resId].attachErrRefusal
     /\ invocations' = [invocations EXCEPT
-         ![i].phase = "join", ![i].resId = 0, ![i].path = "none",
+         ![i].phase = IF invocations[i].fwServed THEN "lookup" ELSE "join",
+         ![i].fwServed = FALSE,
+         ![i].resId = 0, ![i].path = "none",
          ![i].selRequired = {}]
     /\ UNCHANGED <<res, ongoingCalls, ongoingCallIndex, sessionEdges, countedEdges,
                    sessionRelease, evals, epoch, flushed>>
@@ -3211,6 +3743,7 @@ ReleaseWaitReturn(s) ==
 (***************************************************************************)
 BindResource ==
     /\ \E s \in Sessions, h \in Handles :
+        /\ h # BoundHandle
         /\ sessionRelease[s].phase = "live"
         /\ h \notin sessionRelease[s].handles
         /\ sessionRelease' = [sessionRelease EXCEPT ![s].handles = @ \cup {h}]
@@ -4469,6 +5002,8 @@ Next ==
          \/ LookupHit(i) \/ LookupMiss(i)
          \/ LookupHitSelect(i) \/ LookupHitClaim(i)
          \/ Join(i) \/ CreateOc(i) \/ CreateOcLeaseFail(i) \/ CreateOcRefused(i)
+         \/ \E o \in OngoingCallIds : JoinForeign(i, o)
+         \/ FwExcludedLeave(i) \/ FwSessionReleased(i) \/ FwWake(i) \/ FwOwnDropHold(i)
          \/ WaiterCancel(i) \/ WaiterObserveFnErr(i)
          \/ WaiterObservePubErr(i) \/ WaiterDropHoldPubErr(i)
          \/ WaiterDropHoldCanceled(i)
@@ -4496,7 +5031,13 @@ Next ==
          \/ PubAttachAddDep(o) \/ PubFinishOk(o)
          \/ PubAttachFailDropHold(o) \/ PubAttachFailCloseBarrier(o)
          \/ PubUnregister(o) \/ FnWindDown(o)
-         \/ RunReleaseHold(o) \/ RunEnd(o) \/ RunFinishOp(o)
+         \/ RunReleaseHold(o) \/ RunPublished(o) \/ RunBinds(o)
+         \/ PubAttachClaimHeld(o) \/ RunReleaseAttachHold(o)
+         \/ \E r \in ResultIds : RunBorrow(o, r)
+         \/ \E w \in InvocationIds :
+              RunDecideBegin(o, w) \/ RunDecideClaim(o, w) \/ RunDecideEnd(o, w)
+                \/ RunFinishForeignOp(o, w)
+         \/ RunEnd(o) \/ RunFinishOp(o)
     \/ \E s \in Sessions :
          ReleaseSessionMark(s) \/ ReleaseSessionSnapshot(s)
            \/ ReleaseSessionCollect(s) \/ ReleaseSessionDelete(s)
@@ -4575,7 +5116,9 @@ SystemProgress(o) ==
     \/ PubUnregister(o)
     \* the run ends: it skips or finishes publishing, releases the hold if it
     \* must, ends its operation and wakes its waiters
-    \/ RunReleaseHold(o) \/ RunEnd(o) \/ RunFinishOp(o)
+    \/ RunReleaseHold(o) \/ RunPublished(o)
+    \/ PubAttachClaimHeld(o) \/ RunReleaseAttachHold(o)
+    \/ RunEnd(o) \/ RunFinishOp(o)
 
 WaiterProgress(i) ==
     \/ LookupHit(i) \/ LookupMiss(i) \/ Join(i) \/ CreateOc(i)
@@ -4592,6 +5135,11 @@ WaiterProgress(i) ==
     \/ DecodeJoin(i) \/ DecodeWake(i)
     \/ DecodeFailHit(i) \/ DecodeFailWait(i)
     \/ InvocationOperationExit(i)
+    \* a foreign waiter's own forward steps, and the run's decision for it
+    \/ FwExcludedLeave(i) \/ FwSessionReleased(i) \/ FwWake(i) \/ FwOwnDropHold(i)
+    \/ \E o \in OngoingCallIds :
+         RunDecideBegin(o, i) \/ RunDecideClaim(o, i) \/ RunDecideEnd(o, i)
+           \/ RunFinishForeignOp(o, i)
 
 \* An evaluator's own forward steps. Abandoning is deliberately NOT here:
 \* giving up is a caller's choice, never an obligation. Resolution
@@ -4737,6 +5285,8 @@ DerivedSessionActive(s) ==
         ongoingCalls[o].sess = s /\ ongoingCalls[o].acqAdmitted})
       + Cardinality({o \in OngoingCallIds :
         ongoingCalls[o].sess = s /\ ongoingCalls[o].runOp})
+      + Cardinality({i \in InvocationIds :
+        invocations[i].sess = s /\ invocations[i].fwOp})
       + Cardinality({e \in EvalIds :
         evals[e].sess = s /\ evals[e].opActive})
       + Cardinality({<<r, g>> \in ResultIds \X LazyGroups :
@@ -4780,6 +5330,9 @@ TypeOK ==
          /\ ongoingCalls[o].runReleases \in BOOLEAN
          \* only a held hold is left for the run to release
          /\ ongoingCalls[o].runReleases => ongoingCalls[o].hold
+         /\ ongoingCalls[o].bound \in BOOLEAN
+         /\ ongoingCalls[o].borrowed \subseteq 1..Len(res)
+         /\ ongoingCalls[o].attachHeld \subseteq 1..Len(res)
          /\ ongoingCalls[o].pubState \in
               {"none", "skipped", "begun", "attaching", "adopted", "attachFailClosing",
                "done", "failed"}
@@ -4881,6 +5434,17 @@ TypeOK ==
          /\ invocations[i].retResourcesBound \in BOOLEAN
          /\ invocations[i].selRequired \subseteq Handles
          /\ invocations[i].retHitSatisfied \in BOOLEAN
+         /\ invocations[i].foreign \in BOOLEAN
+         /\ invocations[i].fwRun \in 0..Len(ongoingCalls)
+         /\ invocations[i].fwState \in
+              {"none", "waiting", "excluded", "deciding", "claimed", "decided"}
+         /\ invocations[i].fwDecision \in {"none", "err", "notFound", "joined", "hit"}
+         /\ invocations[i].fwHit \in 0..Len(res)
+         /\ invocations[i].fwServed \in BOOLEAN
+         /\ invocations[i].ownRun \in BOOLEAN
+         /\ invocations[i].fwOp \in BOOLEAN
+         /\ invocations[i].fwOpHeld => invocations[i].fwOp
+         /\ invocations[i].failedByRun \in BOOLEAN
     /\ \A s \in Sessions : sessionRelease[s].handles \subseteq Handles
 \* Ownership accounting is exact: for every registered result, the
 \* incrementally-maintained counter equals the recount of its edges
@@ -5019,6 +5583,51 @@ ProbeArmedWithOfferManaged ==
         /\ res[r].armedWithOffer
         /\ \E g \in LazyGroups : res[r].lazyCb[g] = "armed"
 
+\* Reachability probes for shared runs (each expected violated, in its own
+\* probe configuration, so that the scenario of a pass configuration is known
+\* to reach the path it claims to):
+\*   - the run's decision serves a foreign waiter its own result;
+\*   - the run's decision serves an entry other than the run's own result;
+\*   - the cache has nothing for a waiter whose run published (the entry
+\*     expired before the decision), and the waiter runs the call itself;
+\*   - the run holds a refused attachment claim for a foreign waiter;
+\*   - the run excludes a foreign waiter while it goes on (a binding, or a
+\*     borrowed result whose requirements the waiter's session lacks);
+\*   - a foreign waiter completes its own run after the run left it nothing;
+\*   - the run's fn returns after its producer's own call left, with a foreign
+\*     waiter still waiting;
+\*   - the run publishes while its producer's session is released, with a
+\*     foreign waiter still waiting;
+\*   - a foreign waiter is served while the run still holds its operation on
+\*     the released producer's session (waitCh closed before the operation
+\*     ended).
+ProbeNoServed == \A i \in InvocationIds : ~invocations[i].fwServed
+ProbeNoHitDecision == \A i \in InvocationIds : invocations[i].fwDecision # "hit"
+ProbeNoNotFound == \A i \in InvocationIds : invocations[i].fwDecision # "notFound"
+ProbeNoAttachHeld == \A o \in OngoingCallIds : ongoingCalls[o].attachHeld = {}
+ProbeNoExcluded == \A i \in InvocationIds : invocations[i].fwState # "excluded"
+ProbeNoOwnRun ==
+    \A i \in InvocationIds :
+        ~(invocations[i].ownRun /\ ~invocations[i].fwServed
+          /\ invocations[i].phase = "done")
+ProbeNoFnCompleteAfterProducerLeft ==
+    [][\A o \in OngoingCallIds :
+         ~(/\ ongoingCalls[o].fnState = "running"
+           /\ ongoingCalls'[o].fnState = "done"
+           /\ \E j \in InvocationIds :
+                /\ invocations[j].oc = o /\ ~invocations[j].foreign
+                /\ invocations[j].ownCancel
+           /\ ForeignWaiting(o) # {})]_vars
+ProbeNoPublishAfterProducerRelease ==
+    [][\A o \in OngoingCallIds :
+         ~(/\ ongoingCalls[o].pubState # "done" /\ ongoingCalls'[o].pubState = "done"
+           /\ sessionRelease[ongoingCalls[o].sess].phase # "live"
+           /\ ForeignWaiting(o) # {})]_vars
+ProbeNoServedDuringCleanup ==
+    \A i \in InvocationIds :
+        ~(invocations[i].fwServed /\ invocations[i].oc # 0
+          /\ ongoingCalls[invocations[i].oc].runOp)
+
 \* Persistence intent is never lost: once a successful call's admission has
 \* closed and its handoff hold has been released, an admitted persistable
 \* request implies the persisted edge exists. This includes a refused or
@@ -5113,6 +5722,56 @@ SharedLeaseReleasedWhenRetired ==
         ongoingCalls[o].waitClosed =>
             /\ ~ongoingCalls[o].sharedLease
             /\ (RunSessionLive(o) => ~ongoingCalls[o].runOp)
+
+\* A call that waited on another session's run is never given the run's
+\* failure: nothing in a failure says whether its own session would have
+\* failed too, so it runs the call itself. failedByRun is a property-only
+\* ghost, set only by an action that returns the run's failure to a foreign
+\* waiter.
+ForeignFailureIsOwn ==
+    \A i \in InvocationIds : ~invocations[i].failedByRun
+
+\* A run whose call bound its result to its session takes no foreign waiter:
+\* the callers of other sessions that joined it were excluded and run the call
+\* themselves, and none joins it after (bindRunToProducer). The decision's
+\* resource filter would keep the bound result from them anyway, so the
+\* exclusion saves the wait, not the result.
+NoForeignWaiterOnBoundRun ==
+    \A o \in OngoingCallIds :
+        ongoingCalls[o].bound => UndecidedForeign(o) = {}
+
+\* A foreign waiter the run has not decided for holds every handle the run's
+\* result requires so far: it was checked when it joined and again when the
+\* run borrowed more. A waiter whose session was released is no longer judged;
+\* it leaves through FwSessionReleased.
+ForeignWaitersHoldRequired ==
+    \A o \in OngoingCallIds :
+        \A w \in UndecidedForeign(o) :
+            sessionRelease[invocations[w].sess].phase = "live" =>
+                RunRequired(o) \subseteq sessionRelease[invocations[w].sess].handles
+
+\* A foreign waiter that the run's decision served the run's own result, or
+\* any entry, and that asked for persistence, has the entry persisted when it
+\* returns: its own claim applies its own persistence request, as a cache hit
+\* does, whatever the run's intent was (a foreign waiter never makes the run
+\* persistable). A value that was declined, or collected since, is left out.
+ForeignPersistIntentDurable ==
+    \A i \in InvocationIds :
+        (/\ invocations[i].fwServed /\ invocations[i].phase = "done"
+         /\ invocations[i].persistable
+         /\ res[invocations[i].resId].registered
+         /\ ~res[invocations[i].resId].declined)
+            => res[invocations[i].resId].persisted
+
+\* The publication of a run is not failed by its producer's release while a
+\* foreign waiter waits: the refused claim is held instead. A refusal can
+\* latch only with no foreign waiter waiting. (A waiter that joins after the
+\* refusal latched does not make it wrong: the hold is for those waiting when
+\* the claim is refused.)
+ReleaseRefusalNeverFailsSharedRun ==
+    [][\A o \in OngoingCallIds :
+         (/\ ~ongoingCalls[o].attachRefused /\ ongoingCalls'[o].attachRefused)
+            => ForeignWaiting(o) = {}]_vars
 
 \* Racing alone never manufactures an execution failure: if no failure
 \* injection is enabled, no invocation ends in "failed". Cancellation and a

@@ -204,6 +204,41 @@ var expectedOutcome = map[string]string{
 	"persist_decline_retire":   "DeclinedNeverPersisted",
 	"persist_decline_flush":    "DeclinedNeverPersisted",
 
+	// green: shared runs (ModelSharedRuns). A call that misses can join a run
+	// of another session: a foreign waiter, which the run decides for with
+	// the ordinary selection and claim of a hit, never given the run's
+	// failure, excluded when the run's result is not for its session, and
+	// refused when its own session is released. Each mutation drops one
+	// rule; each probe must reach its witness. See the config headers.
+	"shared_runs":                             "",
+	"shared_runs_fail":                        "",
+	"shared_runs_bind":                        "",
+	"shared_runs_expire":                      "",
+	"shared_runs_hit":                         "",
+	"shared_runs_attach":                      "",
+	"shared_runs_borrow":                      "",
+	"shared_runs_release":                     "",
+	"shared_runs_live":                        "",
+	"shared_runs_live_release":                "",
+	"shared_runs_decide_under_producer":       "ReturnedOwned",
+	"shared_runs_takes_failure":               "ForeignFailureIsOwn",
+	"shared_runs_bind_keeps":                  "NoForeignWaiterOnBoundRun",
+	"shared_runs_decide_ignores":              "ReturnedHitSatisfied",
+	"shared_runs_served_no_persist":           "ForeignPersistIntentDurable",
+	"shared_runs_attach_nohold":               "ReleaseRefusalNeverFailsSharedRun",
+	"shared_runs_join_unchecked":              "ForeignWaitersHoldRequired",
+	"probe_shared_runs_served":                "ProbeNoServed",
+	"probe_shared_runs_live_served":           "ProbeNoServed",
+	"probe_shared_runs_hit":                   "ProbeNoHitDecision",
+	"probe_shared_runs_not_found":             "ProbeNoNotFound",
+	"probe_shared_runs_attach_held":           "ProbeNoAttachHeld",
+	"probe_shared_runs_bind_excluded":         "ProbeNoExcluded",
+	"probe_shared_runs_borrow_excluded":       "ProbeNoExcluded",
+	"probe_shared_runs_own_run":               "ProbeNoOwnRun",
+	"probe_shared_runs_producer_left":         "ProbeNoFnCompleteAfterProducerLeft",
+	"probe_shared_runs_publish_after_release": "ProbeNoPublishAfterProducerRelease",
+	"probe_shared_runs_served_during_cleanup": "ProbeNoServedDuringCleanup",
+
 	// green: part sources. A merged row with no download address
 	// decodes armed and evaluates natively, as a restored row does; a row
 	// with an offer, or a shell, goes managed at a demand unless a native
@@ -288,6 +323,17 @@ var quickConfigs = []string{
 	"lost_cancel",
 	"orphan_edges",
 	"orphaned_lease",
+	"shared_runs",
+	"shared_runs_fail",
+	"shared_runs_expire",
+	"shared_runs_live",
+	"shared_runs_decide_under_producer",
+	"shared_runs_takes_failure",
+	"shared_runs_bind_keeps",
+	"shared_runs_decide_ignores",
+	"shared_runs_served_no_persist",
+	"probe_shared_runs_served",
+	"probe_shared_runs_producer_left",
 	"attach_error",
 	"attach_error_restart",
 	"release_claim_race",

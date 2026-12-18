@@ -46,7 +46,7 @@ Run the checks (the module is dev-env scoped and deliberately does NOT
 run in CI):
 
 ```sh
-# fast subset (about 2.5 minutes on four cores): the right default while iterating
+# fast subset (about 3 minutes on four cores): the right default while iterating
 dagger --env dev check tla-check:quick
 
 # chosen configurations, expectations enforced
@@ -58,8 +58,9 @@ dagger --env dev call tla-check one --config=resources
 # the full suite: REQUIRED before pushing changes under dagql/tla,
 # expensive otherwise - well over an hour wall with four TLC JVMs; the
 # largest configurations each exceed 40 million distinct states
-# (resources_requirement_growth ~114M, resources_restart ~110M,
-# lazy_import ~62M, resources_latedep_cascade ~57M, persist ~47M)
+# (lazy_import ~168M, resources_restart stopped at ~274M at its cap,
+# rollback_decode ~100M, release_prune ~49M, resources_latedep_recheck ~45M,
+# rollback ~44M; counts from the full suite before the run lifecycle model)
 dagger --env dev check tla-check:cache-lifecycle
 ```
 
@@ -1024,9 +1025,174 @@ the import and restart ones) were not run on this model either. The full suite
 is required before pushing changes under `dagql/tla` unless a selected set is
 approved.
 
-`Quick` now holds 18 configurations. `release_inflight` (the same scenario as
-`release_claim_race`) left it, because it takes more than 30 seconds now;
-`orphaned_lease` joined it. On four cores it takes about 2.5 minutes (2 minutes
-28 seconds measured), and with four TLC JVMs running at once it peaks at about
-14 GiB of memory. On a smaller machine the kernel kills JVMs, which shows as
-`Killed` in the output of a configuration.
+`Quick` held 18 configurations at the end of the run lifecycle model.
+`release_inflight` (the same scenario as `release_claim_race`) left it,
+because it takes more than 30 seconds now; `orphaned_lease` joined it. The
+shared runs below add 11, so it holds 29 now. On four cores it takes about 3
+minutes (3 minutes 7 seconds measured), and with four TLC JVMs running at
+once it peaks at about 14 GiB of memory. On a smaller machine the kernel
+kills JVMs, which shows as `Killed` in the output of a configuration.
+
+## Shared runs
+
+A call that misses and finds no run of its own session can join a run of
+another session when the two are the same call or in one equivalence class
+(`cache_shared_runs.go`). The joining call is a **foreign waiter**. The model
+describes this under the constant `ModelSharedRuns`, which every
+configuration sets. It is `FALSE` in all the older ones, where the new record
+fields have one fixed inert value, so the older configurations keep the state
+counts of [Re-measured configurations](#re-measured-configurations) exactly.
+The 22
+configurations of that table ran again on this model, and each clean one has
+the state count it had in that table. `orphaned_lease` and
+`persist_decline_adopt` stop at their first violation, so their counts vary.
+
+### What a foreign waiter changes
+
+A foreign waiter differs from a waiter of the run's own session in these
+ways, each with an action in the model:
+
+- It joins a run that is in the index, takes joins, and whose result the
+  waiter's session can use (`JoinForeign`). The join may be missed: a
+  candidate that fails its check, or a probe that finds none, leaves
+  `CreateOc` enabled.
+- When the publication ends and before any waiter wakes, the run decides for
+  it with the ordinary selection and claim of a hit, under the waiter's own
+  session and inside an operation of that session (`RunDecideBegin`,
+  `RunDecideClaim`, `RunDecideEnd`, then `RunPublished`). The decision finds
+  the run's own result, another entry, nothing (the entry expired), or a
+  refusal, because the waiter's session was released.
+- The run's failure is never its own. A waiter whose run failed, or whose
+  decision found nothing, runs the call itself (`FwWake`, `FwOwnRun`).
+- The run can exclude it while it goes on, because the run's result is not
+  for its session: the run binds its result to its session (`RunBinds`), or
+  its resolver borrows a result whose handles the waiter's session lacks
+  (`RunBorrow`). The waiter then leaves and runs the call itself
+  (`FwExcludedLeave`).
+- It leaves with a release refusal when its own session is released, whatever
+  the run decided for it (`FwSessionReleased`).
+- It never makes the run persistable (see below).
+
+When the producer's session is released during the publication's attachment
+and a foreign waiter waits, the refused claim is held by a temporary hold of
+the run instead of failing the publication (`PubAttachClaimHeld`), and the
+run drops it when the publication ends (`RunReleaseAttachHold`).
+
+### What the model leaves out
+
+- Cycles between runs (`checkJoinCycleLocked`) and `DeclineReuse`. The model
+  does not check them. The Go tests cover them.
+- The call's input results. They are abstracted into the results the run's
+  resolver borrowed (`RunRequired`).
+- The run's closing (`BeginClosing`): after a session's release starts the
+  closing, joins stop and the fn may fail. The next part of this change adds
+  it.
+
+### Persistence intent
+
+A foreign waiter never marks the run persistable, because it might be
+cancelled or released and the producer's result would then be persisted for
+nobody (`joinRunLocked`). The decision's claim is `selectAndClaim` with the
+waiter's own request, so it applies the waiter's own persistence request the way
+any cache hit does. In the model the served waiter returns through the read
+barrier and `PersistHit`, and `ForeignPersistIntentDurable` requires the edge
+to exist when a persistable foreign waiter that was served returns. The
+producer's own waiters keep `PersistableIntentDurable`. `shared_runs`, with two
+recipes of one class, persistable requests and no session releasing, judges
+both; `shared_runs_served_no_persist` drops the waiter's own application and
+must violate `ForeignPersistIntentDurable`.
+
+### Why `RunEnd` stays one step with foreign waiters
+
+The merged `RunEnd` of [The run lifecycle](#the-run-lifecycle) rests on this: a
+waiter left in the gap holds an operation of its own in the producer's
+session. A foreign waiter's operation is in its own session instead. When
+only foreign waiters are left, ending the run's operation can bring the
+producer's operation count to zero, and a release that marks the producer's session in the gap starts its cleanup
+before `waitCh` closes. The merge still loses nothing, because no waiter
+action has a `~waitClosed` guard: every step a foreign waiter can take in the
+gap (its cancellation, its exclusion, its session's release), it can take
+after `waitCh` closes, and the cleanup steps are separate actions that
+interleave with a woken waiter in either case. `RunEnd` is the only action
+guarded by `~waitClosed`.
+
+### Properties
+
+- `ForeignFailureIsOwn`: no foreign waiter is ever given the run's failure.
+- `NoForeignWaiterOnBoundRun`: a run that bound its result to its session takes
+  no foreign waiter, and none stays on it.
+- `ForeignWaitersHoldRequired`: a foreign waiter that the run has not begun to
+  decide for holds every handle the run's result requires so far.
+- `ForeignPersistIntentDurable`: see above.
+- `ReleaseRefusalNeverFailsSharedRun` (an action property): the producer's
+  release does not fail a publication that a foreign waiter waits for.
+- The older invariants `ReturnedOwned`, `ReturnedHitSatisfied`,
+  `NoSpuriousErrors`, `CancelOnlyOwn` and `RefusedOnlyAfterRelease` cover what
+  a foreign waiter is served. A result bound to a session requires the
+  session's bound handle, which is a requirement like any session resource's,
+  so the decision's session-resource filter keeps a bound result from other
+  sessions whether or not the exclusion came.
+
+### Configurations
+
+The three-call configurations name a scenario as a `CONSTRAINT`, as the
+declined-persistence ones do: `SharedThreeScenario` fixes the sessions and the
+recipes of three calls, and `SharedEarlierScenario` also has the first call
+finish before the second starts. `SharedTwoScenario` is the two-call form for
+the liveness configurations. They use `CHOOSE`, so none of these declares a
+symmetry. The liveness configurations list no invariants and no symmetry,
+because TLC's symmetry is unsound with liveness.
+
+| Configuration | What it covers | Outcome | States | TLC seconds |
+| --- | --- | --- | ---: | ---: |
+| `shared_runs` | two sessions, two calls of one class; the run decides for the foreign waiter; persistence intent on; no release | clean | 121,801 | 4 |
+| `shared_runs_fail` | the run's fn and its publication's attachment may fail | clean | 220,941 | 7 |
+| `shared_runs_bind` | the run binds its result to its session (`BindToSession`, handle `h1`) | clean | 691,245 | 19 |
+| `shared_runs_expire` | the run's result may expire before the decision | clean | 406,211 | 13 |
+| `shared_runs_attach` | an earlier entry, and the producer's release in the attachment window (`SharedEarlierScenario`) | clean | 935,677 | 35 |
+| `shared_runs_borrow` | the run's resolver borrows a result that requires `h1` (`SharedEarlierScenario`) | clean | 902,464 | 34 |
+| `shared_runs_hit` | an earlier entry of the class that the decision may pick over the run's result (`SharedThreeScenario`) | clean | 8,700,912 | 387 |
+| `shared_runs_release` | the first session's release at any point, either session as the producer | clean | 4,192,562 | 110 |
+| `shared_runs_live` | fair scheduling, one call (`SharedTwoScenario`), `EventuallyTerminal` | clean | 29,001 | 5 |
+| `shared_runs_live_release` | as `shared_runs_live`, and the producer's session may be released | clean | 519,794 | 111 |
+
+Sizes are from TLC 1.7.4 with four workers on four cores of the same kind of
+machine as the table above, `-Xmx8g`. A scenario with two sessions that may
+both be released (`shared_runs_release`, `shared_runs_attach` with
+`ReleaseSessions = AllSessions`) was measured once and not kept: it reached
+30,825,204 states in 16 minutes 41 seconds and 16,753,298 states in 9 minutes
+50 seconds. `shared_runs_release` releases the first session only, and either
+session may be the producer, which covers both the producer's release and the
+foreign waiter's own.
+
+Mutations: each drops one rule and must violate the named property. They stop
+at the first violation, so their counts vary from run to run.
+
+| Configuration | Rule dropped | Violates | States |
+| --- | --- | --- | ---: |
+| `shared_runs_decide_under_producer` | the decision claims the entry for the producer's session | `ReturnedOwned` | 48,743 |
+| `shared_runs_takes_failure` | a foreign waiter returns the run's failure | `ForeignFailureIsOwn` | 2,804 |
+| `shared_runs_bind_keeps` | binding the run to its session does not exclude its foreign waiters | `NoForeignWaiterOnBoundRun` | 1,208 |
+| `shared_runs_decide_ignores` | the decision skips the session-resource filter | `ReturnedHitSatisfied` | 279,414 |
+| `shared_runs_served_no_persist` | a served foreign waiter does not apply its own persistence request | `ForeignPersistIntentDurable` | 53,462 |
+| `shared_runs_attach_nohold` | the producer's release fails the attachment while a foreign waiter waits | `ReleaseRefusalNeverFailsSharedRun` | 5,129 |
+| `shared_runs_join_unchecked` | a call joins a run without checking the handles its result requires | `ForeignWaitersHoldRequired` | 9,517 |
+
+Probes: each probe configuration defines a witness for a path of a pass
+configuration and must violate it, so that the scenario of that configuration
+reaches the path. A pass that never reaches its path proves nothing. They stop
+at the first violation, so their counts vary too.
+
+| Probe configuration | Path reached | States |
+| --- | --- | ---: |
+| `probe_shared_runs_served` | the run serves a foreign waiter its result (`ProbeNoServed`) | 26,729 |
+| `probe_shared_runs_live_served` | the same, in the scenario of `shared_runs_live` (`ProbeNoServed`) | 6,271 |
+| `probe_shared_runs_not_found` | the decision finds nothing because the result expired (`ProbeNoNotFound`) | 15,118 |
+| `probe_shared_runs_bind_excluded` | binding excludes a foreign waiter (`ProbeNoExcluded`) | 680 |
+| `probe_shared_runs_borrow_excluded` | a borrowed result excludes a foreign waiter (`ProbeNoExcluded`) | 6,221 |
+| `probe_shared_runs_own_run` | a foreign waiter runs the call itself and completes (`ProbeNoOwnRun`) | 175,050 |
+| `probe_shared_runs_producer_left` | the fn returns after the producer's own call left, a foreign waiter still waiting (`ProbeNoFnCompleteAfterProducerLeft`) | 1,409 |
+| `probe_shared_runs_publish_after_release` | the run publishes while its producer's session is released, a foreign waiter still waiting (`ProbeNoPublishAfterProducerRelease`) | 19,048 |
+| `probe_shared_runs_served_during_cleanup` | a foreign waiter is served while the run still holds its operation on the released producer's session (`ProbeNoServedDuringCleanup`) | 744,414 |
+| `probe_shared_runs_hit` | the decision picks an earlier entry, not the run's result (`ProbeNoHitDecision`) | 58,575 |
+| `probe_shared_runs_attach_held` | the refused attachment claim is held by the run's temporary hold (`ProbeNoAttachHeld`) | 5,345 |
