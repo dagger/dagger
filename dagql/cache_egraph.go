@@ -790,19 +790,10 @@ func (c *Cache) appendTermSetResultsLocked(candidates *set.TreeSet[*sharedResult
 }
 
 func (c *Cache) sessionSatisfiesResourceRequirementsLocked(sessionID string, res *sharedResult) bool {
-	if res == nil || res.requiredSessionResources == nil || res.requiredSessionResources.Empty() {
+	if res == nil {
 		return true
 	}
-
-	// The set is immutable once published (BindSessionResource replaces it),
-	// so it can be read after sessionMu is dropped.
-	c.sessionMu.Lock()
-	available := c.sessionHandlesBySession[sessionID]
-	c.sessionMu.Unlock()
-	if available == nil {
-		return false
-	}
-	return available.Subset(res.requiredSessionResources)
+	return c.sessionHoldsAll(sessionID, res.requiredSessionResources)
 }
 
 // sessionStillSatisfiesResourceRequirements re-runs the lookup filter after
@@ -1305,7 +1296,7 @@ func (c *Cache) claimLookupHitLocked(ctx context.Context, sessionID string, retR
 	if hitShared == nil || hitShared.id == 0 {
 		return nil, 0, 0, fmt.Errorf("lookup cache for request: hit missing shared result ID")
 	}
-	_, trackedCount, err := c.acquireAttachmentClaimLocked(ctx, sessionID, hitShared)
+	trackedCount, err := c.acquireAttachmentClaimLocked(ctx, sessionID, hitShared)
 	if err != nil {
 		return nil, 0, 0, err
 	}
@@ -1347,16 +1338,17 @@ func (c *Cache) lookupCacheForRequest(
 	if resolver == nil {
 		return nil, false, errors.New("lookup cache for request: type resolver is nil")
 	}
-	hit, err := c.selectAndClaim(ctx, sessionID, req, requestDigest, requestSelf, requestInputs, requestInputRefs)
-	if err != nil || hit == nil {
+	hit, found, err := c.selectAndClaim(ctx, sessionID, req, requestDigest, requestSelf, requestInputs, requestInputRefs)
+	if err != nil || !found {
 		return nil, false, err
 	}
 	return c.finishHit(ctx, sessionID, resolver, req, hit)
 }
 
 // selectAndClaim looks the request up for the session and, on a hit, records
-// the session's ownership of the chosen result. A miss returns a nil hit and
-// no error. The hit still has to be loaded and checked, which finishHit does.
+// the session's ownership of the chosen result. A miss returns no hit and no
+// error. The hit still has to be loaded and checked, which finishHit does. The
+// hit is returned by value, so an ordinary hit allocates nothing for it.
 func (c *Cache) selectAndClaim(
 	ctx context.Context,
 	sessionID string,
@@ -1365,12 +1357,12 @@ func (c *Cache) selectAndClaim(
 	requestSelf digest.Digest,
 	requestInputs []digest.Digest,
 	requestInputRefs []ResultCallStructuralInputRef,
-) (*claimedHit, error) {
+) (claimedHit, bool, error) {
 	if sessionID == "" {
-		return nil, errors.New("lookup cache for request: empty session ID")
+		return claimedHit{}, false, errors.New("lookup cache for request: empty session ID")
 	}
 	if req == nil || req.ResultCall == nil {
-		return nil, nil
+		return claimedHit{}, false, nil
 	}
 
 	// Most lookups are a miss or a plain recipe-digest hit. Neither changes
@@ -1381,7 +1373,7 @@ func (c *Cache) selectAndClaim(
 	retRes, hit, persistedEdgeExpiresAtUnix, needsWrite, err := c.lookupCacheForRequestLocked(ctx, sessionID, req, requestDigest, requestSelf, requestInputs, requestInputRefs, true)
 	if err != nil || (!hit && !needsWrite) {
 		readHold.Unlock()
-		return nil, err
+		return claimedHit{}, false, err
 	}
 	var (
 		hitShared              *sharedResult
@@ -1401,19 +1393,19 @@ func (c *Cache) selectAndClaim(
 		}
 		c.egraphMu.Unlock()
 		if err == nil && !hit {
-			return nil, nil
+			return claimedHit{}, false, nil
 		}
 	}
 	if err != nil {
-		return nil, err
+		return claimedHit{}, false, err
 	}
-	return &claimedHit{
+	return claimedHit{
 		res:                        retRes,
 		shared:                     hitShared,
 		trackedCount:               trackedCount,
 		requiredGen:                requiredGenAtSelection,
 		persistedEdgeExpiresAtUnix: persistedEdgeExpiresAtUnix,
-	}, nil
+	}, true, nil
 }
 
 // finishHit loads a claimed hit, rechecks that the session still satisfies
@@ -1424,7 +1416,7 @@ func (c *Cache) finishHit(
 	sessionID string,
 	resolver TypeResolver,
 	req *CallRequest,
-	hit *claimedHit,
+	hit claimedHit,
 ) (AnyResult, bool, error) {
 	hitShared := hit.shared
 

@@ -9,9 +9,17 @@ type CallRequest struct {
 	*ResultCall
 
 	ConcurrencyKey string
-	TTL            int64
-	DoNotCache     bool
-	IsPersistable  bool
+
+	// CrossSessionJoin lets the call join a run of another session, and other
+	// sessions' calls join its run, when it misses the cache: they wait for the
+	// run and are served the result the way a cache hit is. It applies only to a
+	// call whose ConcurrencyKey is its session ID. Like ConcurrencyKey it is part
+	// of the request's policy, not its identity.
+	CrossSessionJoin bool
+
+	TTL           int64
+	DoNotCache    bool
+	IsPersistable bool
 
 	// ListItem marks a read of item Nth of the receiver, a cache-backed list
 	// whose value holds the item inline. Such a read is answered only by the
@@ -97,6 +105,7 @@ func (req *CallRequest) Clone() *CallRequest {
 	return &CallRequest{
 		ResultCall:                frame,
 		ConcurrencyKey:            req.ConcurrencyKey,
+		CrossSessionJoin:          req.CrossSessionJoin,
 		TTL:                       req.TTL,
 		DoNotCache:                req.DoNotCache,
 		IsPersistable:             req.IsPersistable,

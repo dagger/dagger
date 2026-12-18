@@ -162,11 +162,19 @@ type EGraphDebugEqClass struct {
 type CacheDebugOngoingCall struct {
 	CallKey        string `json:"call_key"`
 	ConcurrencyKey string `json:"concurrency_key,omitempty"`
-	Waiters        int    `json:"waiters"`
-	IsPersistable  bool   `json:"is_persistable"`
-	TTLSeconds     int64  `json:"ttl_seconds,omitempty"`
-	Completed      bool   `json:"completed"`
-	Error          string `json:"error,omitempty"`
+	// Session is the one session whose callers join the run, for the run a caller
+	// of another session made to run its call itself.
+	Session string `json:"session,omitempty"`
+	// ProducerSession started the run. Shared is whether the run takes callers
+	// of other sessions, and ForeignWaiters how many of them wait on it.
+	ProducerSession string `json:"producer_session,omitempty"`
+	Shared          bool   `json:"shared,omitempty"`
+	ForeignWaiters  int    `json:"foreign_waiters,omitempty"`
+	Waiters         int    `json:"waiters"`
+	IsPersistable   bool   `json:"is_persistable"`
+	TTLSeconds      int64  `json:"ttl_seconds,omitempty"`
+	Completed       bool   `json:"completed"`
+	Error           string `json:"error,omitempty"`
 }
 
 type CacheDebugArbitraryCall struct {
@@ -1658,6 +1666,10 @@ func (c *Cache) WriteDebugCacheSnapshot(w io.Writer) error {
 					return -1
 				case a.concurrencyKey > b.concurrencyKey:
 					return 1
+				case a.session < b.session:
+					return -1
+				case a.session > b.session:
+					return 1
 				default:
 					return 0
 				}
@@ -1680,12 +1692,16 @@ func (c *Cache) WriteDebugCacheSnapshot(w io.Writer) error {
 				default:
 				}
 				entry := CacheDebugOngoingCall{
-					CallKey:        key.callKey,
-					ConcurrencyKey: key.concurrencyKey,
-					Waiters:        call.waiters,
-					IsPersistable:  call.isPersistable.Load(),
-					TTLSeconds:     call.ttlSeconds,
-					Completed:      completed,
+					CallKey:         key.callKey,
+					ConcurrencyKey:  key.concurrencyKey,
+					Session:         key.session,
+					ProducerSession: call.producerSession,
+					Shared:          call.sharedRecipe != "" && c.sharedRunsByRecipe[call.sharedRecipe] == call,
+					ForeignWaiters:  int(call.foreignActive.Load()),
+					Waiters:         call.waiters,
+					IsPersistable:   call.isPersistable.Load(),
+					TTLSeconds:      call.ttlSeconds,
+					Completed:       completed,
 				}
 				if callErr != nil {
 					entry.Error = callErr.Error()

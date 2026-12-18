@@ -315,7 +315,7 @@ func TestCacheSharedCallPublishesLateChildAfterProducerRelease(t *testing.T) {
 			assert.Assert(t, errors.Is(a.err, ErrCacheSessionReleased), "the producer's own call fails: its session is released; got %v", a.err)
 
 			// The producer's cleanup ends once the run is done with the session.
-			assert.NilError(t, f.cache.WaitSessionRelease(t.Context(), "a"))
+			cacheTestWaitSessionRelease(t, f.cache, "a")
 			assert.NilError(t, f.cache.ReleaseSession(bCtx, "b"))
 			f.awaitEntries(0, "after both sessions are released")
 			assert.Equal(t, int32(1), f.released.Load(), "the published value is released exactly once")
@@ -367,7 +367,7 @@ func TestCacheSharedCallPublishesWhenOneJoinerLeavesDuringPublication(t *testing
 	assert.Equal(t, 1, len(f.parentDeps(c.res)))
 	assert.Assert(t, errors.Is(f.receive(aDone, "the producer's call").err, ErrCacheSessionReleased))
 
-	assert.NilError(t, f.cache.WaitSessionRelease(t.Context(), "a"))
+	cacheTestWaitSessionRelease(t, f.cache, "a")
 	assert.NilError(t, f.cache.ReleaseSession(cCtx, "c"))
 	assert.NilError(t, f.cache.ReleaseSession(f.ctx("b"), "b"))
 	f.awaitEntries(0, "after every session is released")
@@ -404,7 +404,7 @@ func TestCacheSharedCallReleasesPublishedResultWhenEveryWaiterLeavesDuringPublic
 		"the published value must be released once")
 	assert.NilError(t, f.cache.ReleaseSession(f.ctx("a"), "a"))
 	assert.NilError(t, f.cache.ReleaseSession(f.ctx("b"), "b"))
-	assert.NilError(t, f.cache.WaitSessionRelease(t.Context(), "a"))
+	cacheTestWaitSessionRelease(t, f.cache, "a")
 	assert.Equal(t, int32(1), f.released.Load())
 }
 
@@ -437,7 +437,7 @@ func TestCacheSharedCallPublishesAfterProducerReleaseBeforePublication(t *testin
 	assert.Equal(t, 7, cacheTestAttachingIntValue(t, b.res))
 	assert.Assert(t, errors.Is(f.receive(aDone, "the producer's call").err, ErrCacheSessionReleased))
 
-	assert.NilError(t, f.cache.WaitSessionRelease(t.Context(), "a"))
+	cacheTestWaitSessionRelease(t, f.cache, "a")
 	assert.NilError(t, f.cache.ReleaseSession(bCtx, "b"))
 	f.awaitEntries(0, "after both sessions are released")
 	assert.Equal(t, int32(1), f.released.Load())
@@ -504,7 +504,7 @@ func TestCacheSharedCallKeepsWhatTheCallbackLoadedUntilItPublishes(t *testing.T)
 	assert.Equal(t, 7, cacheTestAttachingIntValue(t, b.res))
 	assert.Equal(t, 1, len(f.parentDeps(b.res)), "the published result owns the result the callback loaded")
 
-	assert.NilError(t, f.cache.WaitSessionRelease(t.Context(), "a"))
+	cacheTestWaitSessionRelease(t, f.cache, "a")
 	assert.NilError(t, f.cache.ReleaseSession(bCtx, "b"))
 	f.awaitEntries(0, "after both sessions are released")
 	assert.Equal(t, int32(1), f.released.Load())
@@ -512,8 +512,8 @@ func TestCacheSharedCallKeepsWhatTheCallbackLoadedUntilItPublishes(t *testing.T)
 
 // A hook that needs the producer's live session fails once the session is
 // released: the publication rolls back once, and the value is released once.
-// The joiner of another session gets the failure, since nothing closed the
-// producer's client scope here.
+// The joiner of another session is not given the failure: it runs the call
+// itself.
 func TestCacheSharedCallPublicationFailsOnceWhenItsHookNeedsTheReleasedSession(t *testing.T) {
 	t.Parallel()
 
@@ -540,7 +540,11 @@ func TestCacheSharedCallPublicationFailsOnceWhenItsHookNeedsTheReleasedSession(t
 
 	aDone := f.call(aCtx, "a", f.produce)
 	f.awaitStarted()
-	bDone := f.call(bCtx, "b", f.joinerMustNotRun)
+	var ownRuns atomic.Int32
+	bDone := f.call(bCtx, "b", func(context.Context) (AnyResult, error) {
+		ownRuns.Add(1)
+		return cacheTestDetachedResult(f.frame, cacheTestAttachingInt{Int: NewInt(8)}), nil
+	})
 	f.awaitWaiters(2)
 	f.letCallbackReturn()
 	f.awaitAttachStarted()
@@ -548,12 +552,14 @@ func TestCacheSharedCallPublicationFailsOnceWhenItsHookNeedsTheReleasedSession(t
 	f.letHookGoOn()
 
 	b := f.receive(bDone, "the joiner's call")
-	assert.Assert(t, errors.Is(b.err, ErrCacheSessionReleased), "got %v", b.err)
+	assert.NilError(t, b.err, "the publication's failure is the producer's, not the joiner's")
+	assert.Equal(t, 8, cacheTestAttachingIntValue(t, b.res))
+	assert.Equal(t, int32(1), ownRuns.Load(), "the joiner ran the call itself")
 	assert.Assert(t, errors.Is(f.receive(aDone, "the producer's call").err, ErrCacheSessionReleased))
 	assert.Equal(t, int32(1), hookRuns.Load())
 	assert.Equal(t, int32(1), f.callbacks.Load())
 
-	assert.NilError(t, f.cache.WaitSessionRelease(t.Context(), "a"))
+	cacheTestWaitSessionRelease(t, f.cache, "a")
 	assert.NilError(t, f.cache.ReleaseSession(bCtx, "b"))
 	f.awaitEntries(0, "after the failed publication and both sessions are released")
 	assert.Equal(t, int32(1), f.released.Load(), "the rolled back value is released exactly once")
@@ -563,7 +569,8 @@ func TestCacheSharedCallPublicationFailsOnceWhenItsHookNeedsTheReleasedSession(t
 // The producer's session is released before the run publishes a result bound
 // to that session. Publication fails without claiming anything for the
 // released session, nothing is left behind, and the value the callback made,
-// which no entry holds, is released once.
+// which no entry holds, is released once. The joiner of another session is not
+// given the failure: it makes the call itself.
 func TestCacheSharedCallBoundResultOfReleasedProducerAbandonsWithoutClaim(t *testing.T) {
 	t.Parallel()
 
@@ -599,9 +606,10 @@ func TestCacheSharedCallBoundResultOfReleasedProducerAbandonsWithoutClaim(t *tes
 	case <-time.After(10 * time.Second):
 		t.Fatal("timed out waiting for the callback to start")
 	}
+	var joinerRuns atomic.Int32
 	bDone := call(bCtx, "b", func(context.Context) (AnyResult, error) {
-		t.Error("the joiner's callback must not run")
-		return nil, errors.New("ran")
+		joinerRuns.Add(1)
+		return cacheTestIntResult(frame, 4), nil
 	})
 	keys := callConcurrencyKeys{callKey: cacheTestCallDigest(frame).String(), concurrencyKey: "bound-released"}
 	require.Eventually(t, func() bool {
@@ -613,16 +621,29 @@ func TestCacheSharedCallBoundResultOfReleasedProducerAbandonsWithoutClaim(t *tes
 	assert.NilError(t, cache.ReleaseSession(aCtx, "a"))
 	close(proceed)
 
-	for _, out := range []<-chan cacheTestCallOutcome{aDone, bDone} {
-		select {
-		case got := <-out:
-			assert.Assert(t, errors.Is(got.err, ErrCacheSessionReleased), "got %v", got.err)
-		case <-time.After(10 * time.Second):
-			t.Fatal("timed out waiting for a call to end")
-		}
+	select {
+	case got := <-aDone:
+		assert.Assert(t, errors.Is(got.err, ErrCacheSessionReleased), "got %v", got.err)
+	case <-time.After(10 * time.Second):
+		t.Fatal("timed out waiting for the producer's call to end")
 	}
-	assert.NilError(t, cache.WaitSessionRelease(t.Context(), "a"))
+	// The joiner's session is live: the failed publication is not its outcome, and
+	// it makes the call itself.
+	select {
+	case got := <-bDone:
+		assert.NilError(t, got.err)
+		assert.Equal(t, 4, cacheTestUnwrapInt(t, got.res))
+	case <-time.After(10 * time.Second):
+		t.Fatal("timed out waiting for the joiner's call to end")
+	}
+	assert.Equal(t, int32(1), joinerRuns.Load())
+	cacheTestWaitSessionRelease(t, cache, "a")
 	assert.NilError(t, cache.ReleaseSession(bCtx, "b"))
+	require.Eventually(t, func() bool {
+		cache.egraphMu.RLock()
+		defer cache.egraphMu.RUnlock()
+		return len(cache.resultsByID) == 0
+	}, 5*time.Second, time.Millisecond)
 	cache.egraphMu.RLock()
 	entries := len(cache.resultsByID)
 	cache.egraphMu.RUnlock()
@@ -707,11 +728,11 @@ func TestCacheSharedCallAbandonedRunDoesNotReleaseAResultTheCacheHolds(t *testin
 
 	// The session's cleanup waits for the run, so the run is over when it ends.
 	assert.NilError(t, cache.ReleaseSession(bCtx, "a"))
-	assert.NilError(t, cache.WaitSessionRelease(t.Context(), "a"))
+	cacheTestWaitSessionRelease(t, cache, "a")
 	assert.Equal(t, int32(0), heldReleased.Load(), "the run released a result the cache holds")
 
 	assert.NilError(t, cache.ReleaseSession(bCtx, "b"))
-	assert.NilError(t, cache.WaitSessionRelease(t.Context(), "b"))
+	cacheTestWaitSessionRelease(t, cache, "b")
 	require.Eventually(t, func() bool { return heldReleased.Load() == 1 }, 5*time.Second, time.Millisecond,
 		"the held result must be released with its session")
 }
@@ -777,7 +798,7 @@ func TestCacheSharedCallWakesForeignWaitersBeforeTheReleasedProducersCleanup(t *
 		t.Fatal("the producer's cleanup never ran")
 	}
 	letCleanupGo()
-	assert.NilError(t, f.cache.WaitSessionRelease(t.Context(), "a"))
+	cacheTestWaitSessionRelease(t, f.cache, "a")
 	assert.NilError(t, f.cache.ReleaseSession(bCtx, "b"))
 	f.awaitEntries(0, "after both sessions are released")
 }

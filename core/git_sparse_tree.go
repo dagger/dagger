@@ -398,7 +398,7 @@ func (repo *RemoteGitRepository) servicesKey(ctx context.Context) (string, error
 }
 
 // maxGitSparseTreeTakeovers bounds how many times one call takes a build over
-// from a removed session's, as dagql's maxSharedCallTakeovers does for calls.
+// from a removed session's.
 const maxGitSparseTreeTakeovers = 3
 
 // shareGitSparseTree gives the caller a directory of its own over the snapshot
@@ -443,10 +443,9 @@ func shareGitSparseTree(
 // A build whose session was removed fails when it next reaches for what the
 // session held, such as its credentials. A caller still waiting then runs the
 // build again with its own session: the first to do so starts it, and the
-// others join. dagql takes a shared call over the same way (sharedWorkTakeover).
-// The cache keeps a failed build for the sessions waiting on it, so each run is
-// a build of its own, under a key of its own, which only the sessions taking
-// over share.
+// others join. The cache keeps a failed build for the sessions waiting on it,
+// so each run is a build of its own, under a key of its own, which only the
+// sessions taking over share.
 func joinGitSparseTreeBuild(
 	ctx context.Context,
 	query *Query,

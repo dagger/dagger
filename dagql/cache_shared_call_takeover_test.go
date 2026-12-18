@@ -77,13 +77,12 @@ func sharedCallTakeoverScope(t *testing.T, ctx context.Context, session string) 
 	return scoped, authority
 }
 
-// A waiter takes a shared call over from a removed producer at most
-// maxSharedCallTakeovers times. Each producer's session is removed while the
-// waiter waits on its call, and the next producer has started the call again
-// before the waiter wakes, so the waiter joins it instead of running the work
-// itself. Once the budget is spent the waiter fails with the last producer's
-// failure instead of waiting for more.
-func TestCacheSharedCallTakeoverBudget(t *testing.T) {
+// A caller of another session that joined a shared call, whose producer's
+// session is then removed, runs the call itself in a run of its own session. It
+// joins no other session's run of the call, even one that another producer
+// started before the caller woke: it has waited for one run already, and a
+// failure of that run is not its outcome.
+func TestCacheSharedCallTakeoverRunsTheWaitersOwnCall(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		logs := &producerRemovedLogs{}
 		base := cacheTestContext(t.Context())
@@ -95,10 +94,9 @@ func TestCacheSharedCallTakeoverBudget(t *testing.T) {
 			require.NoError(t, c.Close(ctx))
 		})
 		base = logs.into(ContextWithCache(base, c))
-		frame := cacheTestIntCall("shared-call-takeover-budget")
-		const concurrencyKey = "shared-call-takeover-budget"
+		frame := cacheTestIntCall("shared-call-takeover")
+		const concurrencyKey = "shared-call-takeover"
 
-		const producers = maxSharedCallTakeovers + 1
 		type producer struct {
 			session   string
 			ctx       context.Context
@@ -108,7 +106,7 @@ func TestCacheSharedCallTakeoverBudget(t *testing.T) {
 			release   chan struct{}
 			done      chan error
 		}
-		ps := make([]*producer, producers)
+		ps := make([]*producer, 2)
 		for i := range ps {
 			p := &producer{
 				session: fmt.Sprintf("producer-%d", i),
@@ -142,14 +140,13 @@ func TestCacheSharedCallTakeoverBudget(t *testing.T) {
 			}
 		})
 
-		// Before a failed call wakes its waiters, the next producer starts the
+		// Before the failed call wakes its waiter, the second producer starts the
 		// call again.
-		round := 0
+		var round atomic.Int32
 		c.testAfterCallbackWaiterCheck = func() {
-			round++
-			if round < producers {
-				start(ps[round])
-				<-ps[round].started
+			if round.Add(1) == 1 {
+				start(ps[1])
+				<-ps[1].started
 			}
 		}
 
@@ -165,36 +162,36 @@ func TestCacheSharedCallTakeoverBudget(t *testing.T) {
 			})
 			waiterDone <- err
 		}()
-		for _, p := range ps {
-			// The waiter waits on p's call; then p's session is removed and the
-			// work fails.
-			synctest.Wait()
-			c.callsMu.Lock()
-			waiters := -1
-			for keys, oc := range c.ongoingCalls {
-				if keys.concurrencyKey == concurrencyKey {
-					waiters = oc.waiters
-				}
+		// The waiter waits on the first producer's call; then that producer's
+		// session is removed and the work fails.
+		synctest.Wait()
+		c.callsMu.Lock()
+		waiters := -1
+		for keys, oc := range c.ongoingCalls {
+			if keys.concurrencyKey == concurrencyKey {
+				waiters = oc.waiters
 			}
-			c.callsMu.Unlock()
-			require.Equal(t, 2, waiters, "the waiter joined %s's call", p.session)
-			p.authority.Close()
-			p.cancel()
-			require.ErrorIs(t, <-p.done, context.Canceled)
-			close(p.release)
 		}
+		c.callsMu.Unlock()
+		require.Equal(t, 2, waiters, "the waiter joined the first producer's call")
+		ps[0].authority.Close()
+		ps[0].cancel()
+		require.ErrorIs(t, <-ps[0].done, context.Canceled)
+		close(ps[0].release)
 
-		err = <-waiterDone
-		require.ErrorContains(t, err, fmt.Sprintf("shared call takeover budget exhausted after %d foreign-session takeovers", maxSharedCallTakeovers))
-		require.ErrorContains(t, err, ps[producers-1].session+"'s dependency is gone")
-		require.False(t, waiterRan, "the waiter only ever joined another producer's call")
-		lines := logs.lines()
-		require.Len(t, lines, producers, "each removed producer's failure is logged once: %v", lines)
-		for i, line := range lines {
-			require.Contains(t, line, "failed after its producer's session was removed")
-			require.Contains(t, line, "work=call")
-			require.Contains(t, line, fmt.Sprintf("producerSession=producer-%d", i))
+		require.NoError(t, <-waiterDone, "the producer's failure is not the waiter's outcome")
+		require.True(t, waiterRan, "the waiter ran the call itself, not the second producer's")
+		select {
+		case <-ps[1].done:
+			t.Fatal("the second producer's call ended: the waiter must not have waited for it")
+		default:
 		}
+		lines := logs.lines()
+		require.Len(t, lines, 1, "only the removed producer's failure is logged: %v", lines)
+		require.Contains(t, lines[0], "failed after its producer's session was removed")
+		require.Contains(t, lines[0], "producerSession=producer-0")
+		stats := c.SharedCallStats()
+		require.Equal(t, uint64(1), stats.Releases[sharedReleaseProducerClosed])
 	})
 }
 

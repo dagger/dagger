@@ -330,6 +330,25 @@ That lets equivalent in-flight calls from different clients in the same session
 be deduped together. Calls from different sessions have different default
 concurrency keys.
 
+### Joining a run of another session
+
+A call whose request sets `CrossSessionJoin`, and whose concurrency key is its
+own session, may also join a run that another session started, so two sessions
+that ask for the same work at the same time run it once. Such a run is indexed
+by its recipe digest and by its e-graph term digest, and a call joins it only
+after the cache confirmed that the call could use the run's result: the session
+holds every session resource the call's inputs need, and the run's term is
+still the call's own.
+
+The run belongs to the session that started it (its producer session), so it
+goes on, publishes and is released on that session's behalf even when other
+sessions have joined it. A caller of another session that joined it (a foreign
+waiter) never gets the run's failure. When the run fails, or its producer
+session closes, or the published result is not usable for the waiter, the
+waiter makes the call itself in a run of its own session, which no other
+session joins. `SharedCallStats` counts the joins, and the calls that had to
+run themselves by reason, with how long they had waited.
+
 ## The short mental model
 
 If you just need the shortest usable mental model, it is:

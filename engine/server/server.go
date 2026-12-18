@@ -1470,6 +1470,13 @@ func (srv *Server) DagqlCacheEntryStats() dagql.CacheEntryStats {
 	return srv.engineCache.EntryStats()
 }
 
+func (srv *Server) DagqlSharedCallStats() dagql.SharedCallStats {
+	if srv.engineCache == nil {
+		return dagql.SharedCallStats{}
+	}
+	return srv.engineCache.SharedCallStats()
+}
+
 func (srv *Server) DagqlDebugSnapshot() *dagql.EGraphDebugSnapshot {
 	if srv.engineCache == nil {
 		return nil
