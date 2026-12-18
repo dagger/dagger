@@ -16,7 +16,7 @@ Install `dagger.io/sdk/python` once per workspace. This module supplies the star
 
 ## Create a module
 
-Start at the root of a Git repository with the Dagger CLI and a matching engine. Dagger runs Python and [uv](https://docs.astral.sh/uv/) in containers. Install them locally for [editor support](#ide-and-package-manager-setup).
+Start at the root of a Git repository with the Dagger CLI and a matching engine that supports the [target API](#engine-version). For example, use v1.0.0-beta.34 for both. Dagger runs Python and [uv](https://docs.astral.sh/uv/) in containers. Install them locally for [editor support](#ide-and-package-manager-setup).
 
 ```shell
 dagger module install dagger.io/sdk/python
@@ -24,7 +24,9 @@ dagger module init python --name build-tools -y
 dagger api call build-tools container workdir
 ```
 
-The install command creates `dagger.toml` at the workspace root if there's no active configuration. It installs `python-sdk` and registers it as the `python` SDK. The workspace lockfile `dagger.lock` pins the resolved SDK. This guide describes Python SDK v1.12.0.
+The install command creates `dagger.toml` at the workspace root if there's no active configuration. It installs `python-sdk` and registers it as the `python` SDK. The workspace lockfile `dagger.lock` pins the resolved SDK.
+
+This guide describes Python SDK v1.13.1. An unversioned install can resolve a newer release. To install this exact release, use `dagger module install dagger.io/sdk/python@v1.13.1` for the first command.
 
 Initialization returns a [changeset](../../using/generating.mdx). In an interactive terminal, omit `-y` (`--auto-apply`) to review and approve the changes. Non-interactive runs require `-y` to apply changes. Coding agents must choose `-y` to apply or `--no-apply` to preview at initialization. Use `-y` for unattended generation and client changes as well.
 
@@ -101,7 +103,7 @@ The starter requires Python 3.14 or later and uses `uv_build`. Generation pins t
 name = "build-tools"
 version = "0.1.0"
 requires-python = ">=3.14"
-dependencies = ["dagger-io==1.0.0-beta.32", "dagger-clients-core==1.0.0-beta.32"]
+dependencies = ["dagger-io==1.0.0-beta.33", "dagger-clients-core==1.0.0-beta.33"]
 
 [build-system]
 requires = ["uv_build>=0.8.4,<0.14.0"]
@@ -172,7 +174,7 @@ The remaining examples use independent definitions of `BuildTools` unless they d
 
 ## Module dependencies
 
-Run client commands inside the consuming module. For this example, use the v1.0.0-beta.32 CLI and engine to match the core schema in the starter's `dagger-clients-core` package.
+Run client commands inside the consuming module.
 
 `add` selects the deepest enclosing scope. Use `--sdk=python` to select Python when multiple SDKs match. Supply a module address or an explicit local path such as `../api`. An installed workspace name alone isn't a client target.
 
@@ -251,18 +253,19 @@ dagger api call python-sdk mod --path .dagger/modules/build-tools generate -y
 
 ## Engine version
 
-The SDK release selects the generation code. Pin it at installation with `dagger module install dagger.io/sdk/python@v1.12.0`. For an installed SDK, use `dagger module update python-sdk --version v1.12.0`. Check `dagger.lock` for the resolved tag and commit.
+The SDK release selects the generation code. To pin an installed SDK, run `dagger module update python-sdk --version v1.13.1`. Check `dagger.lock` for the resolved tag and commit.
 
-Python SDK v1.12.0 requires an engine with the v1.0.0-beta.26 APIs or later. Its default target is v1.0.0-beta.32. Use a matching CLI and engine that support the target. The target selects the API used by the module and the versions of the Python libraries.
+Python SDK v1.13.1 requires an engine with the v1.0.0-beta.26 APIs or later. It targets v1.0.0-beta.33 by default. The target selects the module's API and the versions of the published Python libraries. A newer engine can serve that API without changing the target.
 
-To pin a target between v1.0.0-beta.26 and v1.0.0-beta.32, pass `--target-version v1.0.0-beta.32` at initialization or set `targetVersion = "v1.0.0-beta.32"` under `[sdks.python.scopes.".dagger/modules/build-tools".settings]` in `dagger.toml`. Run `dagger generate -y` after changing the setting.
+The SDK accepts targets from v1.0.0-beta.26 through v1.0.0-beta.33. To pin the target, pass `--target-version v1.0.0-beta.33` at initialization or set `targetVersion = "v1.0.0-beta.33"` under `[sdks.python.scopes.".dagger/modules/build-tools".settings]` in `dagger.toml`. Run `dagger generate -y` after changing the setting.
 
 Generation writes the Dagger import version in `sdk/entrypoint/dang.toml` and sets `DAGGER_CLIENT_VERSION` in `main.dang`. The default module manifest has no `engineVersion`. Change the scope setting to update generated versions.
 
 ### Compatibility settings
 
-- Targets before v1.0.0-beta.31 use locally generated libraries. `--generate-libraries` (`generateLibraries = true` in the scope settings) also generates the SDK and core client locally
-- `global-client = true` under `[tool.dagger]` in `pyproject.toml` enables the temporary aggregate client for existing code and requires local libraries
+- Targets from v1.0.0-beta.31 through v1.0.0-beta.33 use the matching PyPI packages by default. Earlier supported targets generate the SDK in `sdk/` and the core client in `clients/core/`
+- To generate both libraries locally for any supported target, pass `--generate-libraries` at initialization or set `generateLibraries = true` in the scope settings and regenerate
+- `global-client = true` under `[tool.dagger]` in `pyproject.toml` enables the temporary aggregate client for existing code. Regeneration also creates both libraries locally
 - `--legacy-runtime` selects the SDK's published runtime for modules that need a runtime manifest
 
 ## Working with Python objects
@@ -511,7 +514,7 @@ class BuildTools:
 
 ### Interfaces
 
-Decorate a `typing.Protocol` with `@interface` and declare the required methods with `@function`. A function can accept objects from other modules that implement the protocol. Call it from a module that can supply the object. The CLI skips functions with interface arguments in `dagger api call`.
+Decorate a `typing.Protocol` with `@interface` and declare the required methods with `@function`. A function can accept objects from other modules that implement the protocol. In the calling module, pass the object returned by a [generated dependency client](#module-dependencies). The CLI skips functions with interface arguments in `dagger api call`.
 
 ```python
 import typing
@@ -1041,7 +1044,7 @@ asyncio.run(main())
 In a virtual environment with Python 3.11 or later, install `dagger-clients-core` and run the program. The core package brings in the matching `dagger-io`.
 
 ```shell
-python -m pip install "dagger-clients-core==1.0.0-beta.32"
+python -m pip install "dagger-clients-core==1.0.0-beta.33"
 python main.py
 ```
 
