@@ -16,15 +16,26 @@ import (
 	"github.com/dagger/dagger/engine"
 	"github.com/dagger/dagger/engine/client"
 	"github.com/dagger/dagger/internal/clientidentity"
+	"github.com/dagger/dagger/internal/shareauth"
 	"github.com/spf13/cobra"
 )
 
 const hostProvidersName = "host-providers"
 
 var shareCmd = &cobra.Command{
-	Use:     "share MATRIX|LINK --allow-peer PEER [--as NAME]",
-	Short:   "Give one peer access to a service on the same engine until you stop this command",
-	Example: "  dagger share web --allow-peer bob\n  dagger -m core share host-providers --only-endpoint mac --allow-peer ci",
+	Use:   "share MATRIX|LINK --allow IDENTITY [--as NAME]",
+	Short: "Share a service with clients on the same engine",
+	Long: `Share a service with clients on the same engine. Press Ctrl+C to stop sharing.
+
+Each --allow rule grants access independently.
+
+  - peer://ID
+  - github://github.com/OWNER/REPO@BRANCH
+  - gitlab://HOST/GROUP/PROJECT@BRANCH
+  - user://EMAIL
+  - org://ORG
+  - token://ORG/TOKEN_NAME`,
+	Example: "  dagger share web --allow user://bob@example.com\n  dagger -m core share host-providers --only-endpoint mac --allow github://github.com/acme/app@main",
 	GroupID: "daily",
 	Args:    cobra.ExactArgs(1),
 	RunE:    runShare,
@@ -33,7 +44,7 @@ var shareCmd = &cobra.Command{
 func init() {
 	flags := shareCmd.Flags()
 	flags.String("as", "", "Shared name (defaults to the service name)")
-	flags.String("allow-peer", "", "Recipient alias from [peers] or ID from dagger identity")
+	flags.StringArray("allow", nil, "Grant access to an `identity` (repeat for more)")
 	flags.StringArray("allow-secret", nil, "Allow an exact op:// reference on the secrets endpoint (repeat for more)")
 	flags.StringArray("only-endpoint", nil, "Share only this endpoint (repeat for more, required for host providers and endpoints without TCP bindings)")
 	// Keep commands from the first preview working.
@@ -43,14 +54,12 @@ func init() {
 
 func runShare(cmd *cobra.Command, args []string) error {
 	name, _ := cmd.Flags().GetString("as")
-	recipient, _ := cmd.Flags().GetString("allow-peer")
-	if recipient == "" {
-		return errors.New("use --allow-peer to specify the recipient's alias or peer ID")
-	}
-	peer, err := resolvePeer(recipient)
+	values, _ := cmd.Flags().GetStringArray("allow")
+	rules, err := shareRules(cmd.Context(), values)
 	if err != nil {
 		return err
 	}
+	recipient := strings.Join(values, ", ")
 	endpoints, _ := cmd.Flags().GetStringArray("only-endpoint")
 	if cmd.Flags().Changed("endpoint") {
 		if cmd.Flags().Changed("only-endpoint") {
@@ -94,7 +103,8 @@ func runShare(cmd *cobra.Command, args []string) error {
 		if !client.ValidShareName(name) {
 			return errors.New("use --as to specify a name with up to 63 lowercase letters, digits or internal hyphens")
 		}
-		data, err := json.Marshal(engine.ShareServiceRequest{ServiceID: string(id), Name: name, AllowPeer: peer, Endpoints: endpoints})
+		request := engine.ShareServiceRequest{ServiceID: string(id), Name: name, Allow: rules, Endpoints: endpoints}
+		data, err := json.Marshal(request)
 		if err != nil {
 			return err
 		}
@@ -134,18 +144,18 @@ func printShare(out io.Writer, granted engine.ServiceShare, name, recipient stri
 	if err != nil {
 		return err
 	}
-	if clientidentity.ValidFingerprint(recipient) {
-		recipient, err = clientidentity.PeerID(recipient)
-		if err != nil {
-			return err
-		}
-	}
 	for _, ep := range granted.Endpoints {
 		if !client.ValidShareName(ep) {
 			return errors.New("invalid endpoint in share response")
 		}
 	}
 	fmt.Fprintf(out, "Sharing %s (%s) with %s\n", name, strings.Join(granted.Endpoints, ", "), recipient)
+	if strings.Contains(recipient, "gitlab://") {
+		fmt.Fprintf(out, "GitLab CI job settings\n  id_tokens:\n    DAGGER_OIDC_TOKEN:\n      aud: %s\n", shareauth.Audience(granted.Owner, name))
+	}
+	if strings.Contains(recipient, "github://") {
+		fmt.Fprintln(out, "Give the GitHub Actions job id-token: write permission.")
+	}
 	address := owner + "::" + name
 	if providers {
 		var flags []string
@@ -166,12 +176,18 @@ func printShare(out io.Writer, granted engine.ServiceShare, name, recipient stri
 	return nil
 }
 
+// Leave socket URLs (including IPv6 literals) and artifact links alone.
+func splitPeerAddress(address string) (string, string, bool) {
+	owner, name, ok := strings.Cut(address, "::")
+	return owner, name, ok && (strings.HasPrefix(owner, "sha256:") || !strings.ContainsAny(owner, "/:=?#[]"))
+}
+
 func startSharedService(ctx context.Context, address string) error {
 	peer, name, ok := splitPeerAddress(address)
 	if !ok || !client.ValidShareName(name) {
 		return errors.New("expected PEER::NAME")
 	}
-	owner, err := resolvePeer(peer)
+	owner, err := clientidentity.ParsePeerID(peer)
 	if err != nil {
 		return err
 	}

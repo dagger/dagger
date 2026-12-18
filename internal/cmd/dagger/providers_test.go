@@ -82,3 +82,28 @@ func TestDefaultProviderSettings(t *testing.T) {
 	write("broken = [")
 	require.NoError(t, applyProviderDefaults(&client.Params{}))
 }
+
+func TestProviderPeerIDs(t *testing.T) {
+	t.Setenv("DAGGER_SESSION_PORT", "")
+	require.NoError(t, os.Unsetenv("DAGGER_SESSION_PORT"))
+	saved := providerFlags
+	t.Cleanup(func() { providerFlags = saved })
+	providerFlags = client.DefaultProviders{
+		Mac:          peerTestID + "::host-providers",
+		GitAuth:      peerTestID + "::git",
+		RegistryAuth: "tcp://[::1]:9999",
+	}
+	path := filepath.Join(t.TempDir(), "config.toml")
+	t.Setenv("DAGGER_CONFIG", path)
+	require.NoError(t, os.WriteFile(path, []byte("[providers]\nsecret='op="+peerTestID+"::keys'\nmac='ignored::mac'\n"), 0600))
+	var params client.Params
+	require.NoError(t, applyProviderDefaults(&params))
+	require.Equal(t, client.DefaultProviders{
+		Mac:          peerTestFingerprint + "::host-providers",
+		GitAuth:      peerTestFingerprint + "::git",
+		RegistryAuth: "tcp://[::1]:9999",
+		Secret:       "op=" + peerTestFingerprint + "::keys",
+	}, params.DefaultProviders)
+	providerFlags.Mac = "unknown::mac"
+	require.ErrorContains(t, applyProviderDefaults(&client.Params{}), "invalid peer ID")
+}

@@ -52,31 +52,68 @@ dagger start web --all-interfaces
 
 This opens the forwarded TCP ports on all host interfaces. Dagger still prints a local address. On another machine, replace `127.0.0.1` with the host's network address.
 
-## Share a service with one peer
+## Share a service with another user
 
-Alice and Bob use the same trusted Dagger Engine. Alice wants Bob to test her `web` service. Bob does not need a copy of Alice's workspace.
-
-Alice and Bob each run `dagger identity` and verify each other's public IDs.
-Alice adds the [peer alias](../config/user.mdx#peer-aliases) `bob` to her user configuration.
-Bob adds the alias `alice` to his.
-
-Alice shares only the `tcp-8080` endpoint.
+Alice and Bob use the same trusted Dagger Engine. Both sign in with `dagger cloud login`.
+Alice shares the `tcp-8080` endpoint of her `web` service with Bob.
 
 ```shell
-dagger share web --only-endpoint tcp-8080 --allow-peer bob
+dagger share web --only-endpoint tcp-8080 --allow user://bob@example.com
 ```
 
-By default, the share takes the service name. Use `--as preview` to give it a different name.
-Alice can send Bob the command that Dagger prints. It includes her full public ID.
-Bob can also use his alias for Alice.
-
-```shell
-dagger start alice::web
-```
+Alice keeps the command running and sends Bob the printed `dagger start` command.
+It includes her full public ID and the service name. Use `--as preview` to change the shared name.
+Bob runs the command. He does not need a copy of Alice's workspace.
 
 Bob opens the local address that Dagger prints. His CLI opens a TCP tunnel to Alice's running service. He can press Ctrl+C to close the tunnel. When Alice stops `dagger share`, the engine closes active connections and blocks new connections. Bob’s CLI exits and releases the local port.
 
-Repeat `--only-endpoint` to share several endpoints. If all endpoints have TCP bindings, you can omit `--only-endpoint` to share them all. If any endpoint has no TCP binding, specify each endpoint to share. Only endpoints with TCP bindings are available through `dagger start`. The command rejects endpoints that require IP forwarding, including UDP. Anyone with Bob's private key can use the share. Keep [private keys](../config/user.mdx#client-identity) separate.
+Repeat `--only-endpoint` to share several endpoints. If all endpoints have TCP bindings, you can omit `--only-endpoint` to share them all. If any endpoint has no TCP binding, specify each endpoint to share. Only endpoints with TCP bindings are available through `dagger start`. The command rejects endpoints that require IP forwarding, including UDP. Keep [private keys](../config/user.mdx#client-identity) separate.
+
+## Choose who can use a service
+
+Use one `--allow` flag for each identity. A client needs to match **one** rule.
+All recipients get the same endpoints. The owner and each recipient must use the same trusted engine.
+
+| Rule | Who gets access |
+| --- | --- |
+| `peer://ID` | The client that holds the key for this full public ID. The ID is the part before `::` in an address that client shares. |
+| `github://github.com/acme/app@main` | GitHub Actions jobs on the `main` branch of `acme/app`. |
+| `gitlab://gitlab.com/acme/app@main` | GitLab CI jobs on the `main` branch of `acme/app`. |
+| `user://alice@example.com` | The Dagger Cloud user with this verified email address. |
+| `org://acme` | Members of this Dagger Cloud organization. API tokens need a separate rule. |
+| `token://acme/nightly-ci` | The client that uses the Dagger Cloud API token named `nightly-ci` in `acme`. |
+
+### Give CI access to a Mac
+
+On the Mac, run the command below. Replace the example projects with your projects. Remove any rule you do not need.
+
+```shell
+dagger -m core share host-providers --only-endpoint mac \
+  --allow github://github.com/acme/app@main \
+  --allow gitlab://gitlab.com/acme/app@main
+```
+
+Keep the command running. Copy the printed `dagger --mac-provider ... check` command into the CI job.
+
+- **GitHub Actions** — Give the job `id-token: write` permission. The CLI requests the token.
+- **GitLab CI** — Copy the printed `id_tokens` block into the job. GitLab sets `DAGGER_OIDC_TOKEN`.
+- **Self-managed GitLab** — Use your GitLab hostname in the rule. Add it to `DAGGER_GITLAB_HOSTS` on the engine. Separate multiple hostnames with commas. The engine must be able to read the server's public signing keys over HTTPS.
+
+CI issues a short-lived OpenID Connect (OIDC) token for this service. You can use a new runner for each job.
+The rule matches the exact project path and branch. It excludes tags and pull or merge request pipelines.
+Protect the branch and remove the rule before you transfer the project or release its name.
+
+### Give a Dagger Cloud identity access
+
+The owner runs `dagger cloud login` before the first share. Use a token's **name** in a rule. Keep its secret value in the recipient's `DAGGER_CLOUD_TOKEN`.
+For a user or organization rule, the recipient runs `dagger cloud login`.
+
+The CLI saves the Cloud ID for each name in the owner's Dagger state directory.
+Restarting the command uses the saved ID. Rotating the token preserves access.
+A new account, organization, or token with the same name does not inherit access on that machine.
+
+The engine checks credentials when a client imports the service. Token expiration does not close an open session.
+To disconnect all clients immediately, press Ctrl+C in the terminal that runs `dagger share`.
 
 ## Use a server already running on the host {#host-to-container-networking}
 

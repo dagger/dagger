@@ -10,8 +10,11 @@ package core
 import (
 	"bufio"
 	"context"
+	"crypto/mldsa"
 	"crypto/rand"
+	"crypto/x509"
 	"encoding/json"
+	"encoding/pem"
 	"fmt"
 	"io"
 	"net/http"
@@ -30,6 +33,7 @@ import (
 	"go.opentelemetry.io/otel"
 
 	"github.com/dagger/dagger/engine"
+	"github.com/dagger/dagger/internal/clientidentity"
 	"github.com/dagger/dagger/internal/testutil"
 	"github.com/dagger/testctx"
 )
@@ -198,13 +202,27 @@ func (ClientSuite) TestMultiSameTrace(ctx context.Context, t *testctx.T) {
 	require.NotContains(t, out3.String(), c1msg)
 }
 
+// Give the test client its own key and put the public ID in the named
+// shell variable. XDG_STATE_HOME selects the client for each command.
+func withTestPeer(t *testctx.T, client *core.Container, name string) *core.Container {
+	key, err := mldsa.GenerateKey(mldsa.MLDSA44())
+	require.NoError(t, err)
+	der, err := x509.MarshalPKCS8PrivateKey(key)
+	require.NoError(t, err)
+	fp, err := clientidentity.Fingerprint(key.PublicKey())
+	require.NoError(t, err)
+	id, err := clientidentity.PeerID(fp)
+	require.NoError(t, err)
+	return client.WithNewFile("/"+name+"/dagger/identity", string(pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der})), core.ContainerWithNewFileOpts{Permissions: 0600}).WithEnvVariable(name, id)
+}
+
 // Requiring a provisioned key makes this fail if either side skips the proof.
 func (ClientSuite) TestClientIdentity(ctx context.Context, t *testctx.T) {
 	c := connect(ctx, t)
 	client := engineClientContainer(ctx, t, c, devEngineContainerAsService(devEngineContainer(c))).
 		WithEnvVariable("XDG_STATE_HOME", "/state").
-		WithNewFile("/query.graphql", `{version}`).
-		WithExec([]string{"dagger", "identity"}, core.ContainerWithExecOpts{DisableDaggerInDagger: true})
+		WithNewFile("/query.graphql", `{version}`)
+	client = withTestPeer(t, client, "state")
 	query := []string{"dagger", "api", "query", "--doc", "/query.graphql"}
 	for _, explicit := range []bool{false, true} {
 		run := client
@@ -511,12 +529,12 @@ func (ClientSuite) TestServiceShare(ctx context.Context, t *testctx.T) {
       .asService(args: ["httpd","-f","-p","8080","-h","/www"])
   }
 }`)
+	client = withTestPeer(t, client, "alice")
+	client = withTestPeer(t, client, "bob")
 	out, err := client.WithExec([]string{"sh", "-ec", `
 export NO_COLOR=1
-alice=$(XDG_STATE_HOME=/alice dagger identity)
-bob=$(XDG_STATE_HOME=/bob dagger identity)
 address="$alice::web"
-XDG_STATE_HOME=/alice dagger --progress plain share web --only-endpoint tcp-8080 --allow-peer "$bob" >/tmp/share 2>&1 &
+XDG_STATE_HOME=/alice dagger --progress plain share web --only-endpoint tcp-8080 --allow "peer://$bob" >/tmp/share 2>&1 &
 owner=$!
 trap 'cat /tmp/share /tmp/other /tmp/start 2>/dev/null || true; kill $owner ${guest:-} 2>/dev/null || true' EXIT
 for i in $(seq 1 180); do

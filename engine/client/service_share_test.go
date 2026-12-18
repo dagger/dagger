@@ -2,13 +2,16 @@ package client
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/dagger/dagger/engine"
+	"github.com/dagger/dagger/internal/shareauth"
 	"github.com/stretchr/testify/require"
 )
 
@@ -42,4 +45,43 @@ func TestServiceShareNotProxied(t *testing.T) {
 		c.ServeHTTP(w, httptest.NewRequest(http.MethodPost, path, nil))
 		require.Equal(t, http.StatusForbidden, w.Code)
 	}
+}
+
+func TestImportServiceCredentials(t *testing.T) {
+	const peer = "sha256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+	audience := shareauth.Audience(peer, "preview")
+	// The client's disclosure filter reads the audience. Only the engine can
+	// authenticate the signer.
+	token := func(aud string) string {
+		enc := base64.RawURLEncoding.EncodeToString
+		claims, err := json.Marshal(map[string]string{"aud": aud, "iss": "https://gitlab.com"})
+		require.NoError(t, err)
+		return enc([]byte(`{"alg":"RS256","kid":"test"}`)) + "." + enc(claims) + ".AA"
+	}
+	calls := 0
+	c := &Client{sharingPeer: peer}
+	c.IdentityTokens = []string{token("other"), token(audience)}
+	c.ShareCredentials = func(_ context.Context, a, p string) []string {
+		require.Equal(t, audience, a)
+		require.Equal(t, peer, p)
+		return []string{token(audience)}
+	}
+	c.httpClient = &httpClient{inner: &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		calls++
+		var got engine.ImportServiceRequest
+		require.NoError(t, json.NewDecoder(req.Body).Decode(&got))
+		if calls == 3 {
+			require.Empty(t, got.IdentityTokens)
+		} else {
+			require.Equal(t, []string{token(audience)}, got.IdentityTokens)
+		}
+		return &http.Response{StatusCode: 404, Status: "404", Body: io.NopCloser(strings.NewReader("unavailable")), Request: req}, nil
+	})}}
+	_, _, err := c.ImportService(t.Context(), peer, "preview")
+	require.Error(t, err)
+	require.Equal(t, 2, calls)
+	c.nestedSessionPort = 1
+	_, _, err = c.ImportService(t.Context(), peer, "preview")
+	require.Error(t, err)
+	require.Equal(t, 3, calls)
 }

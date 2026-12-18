@@ -10,23 +10,44 @@ import (
 	"strings"
 
 	"github.com/dagger/dagger/engine"
+	"github.com/dagger/dagger/internal/shareauth"
 )
 
 // ImportService returns session-local IDs and a stream that ends when this
 // grant expires. Close the stream to stop watching. Closing it does not
 // revoke the IDs.
 func (c *Client) ImportService(ctx context.Context, owner, name string) (*engine.ImportedService, io.ReadCloser, error) {
-	data, err := json.Marshal(engine.ImportServiceRequest{Owner: owner, Name: name})
+	request := func(tokens []string) (*http.Response, error) {
+		data, err := json.Marshal(engine.ImportServiceRequest{Owner: owner, Name: name, IdentityTokens: tokens})
+		if err != nil {
+			return nil, err
+		}
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://dagger"+engine.ImportServiceEndpoint, bytes.NewReader(data))
+		if err != nil {
+			return nil, err
+		}
+		return EngineConn(c).Do(req)
+	}
+	// Credentials belong to one service. Do not send tokens for other
+	// audiences, or let nested sessions request the host's credentials.
+	var audience string
+	var tokens []string
+	if c.sharingPeer != "" && c.nestedSessionPort == 0 && ValidShareName(name) {
+		audience = shareauth.Audience(owner, name)
+		tokens = shareauth.ForAudience(c.IdentityTokens, audience)
+	}
+	resp, err := request(tokens)
 	if err != nil {
 		return nil, nil, err
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://dagger"+engine.ImportServiceEndpoint, bytes.NewReader(data))
-	if err != nil {
-		return nil, nil, err
-	}
-	resp, err := EngineConn(c).Do(req)
-	if err != nil {
-		return nil, nil, err
+	if resp.StatusCode == http.StatusNotFound && audience != "" && c.ShareCredentials != nil {
+		if extra := shareauth.ForAudience(c.ShareCredentials(ctx, audience, c.sharingPeer), audience); len(extra) > 0 {
+			resp.Body.Close()
+			resp, err = request(extra)
+			if err != nil {
+				return nil, nil, err
+			}
+		}
 	}
 	if resp.StatusCode != http.StatusOK {
 		defer resp.Body.Close()

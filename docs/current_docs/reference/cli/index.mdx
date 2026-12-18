@@ -26,7 +26,6 @@ dagger [options] [subcommand | file...]
 * [dagger check](#dagger-check)	 - Verify your project — tests, linters, type checks, security scans, etc.
 * [dagger cloud](#dagger-cloud)	 - Manage Dagger Cloud (checks, engines, traces, billing, etc.)
 * [dagger generate](#dagger-generate)	 - Generate derived files for your project — code, SDKs, types, docs, etc.
-* [dagger identity](#dagger-identity)	 - Print the public peer ID of this Dagger client
 * [dagger init](#dagger-init)	 - Initialize a workspace and show the next commands
 * [dagger install](#dagger-install)	 - Install a module into your workspace
 * [dagger list](#dagger-list)	 - List artifacts or collection items
@@ -36,7 +35,7 @@ dagger [options] [subcommand | file...]
 * [dagger module](#dagger-module)	 - Install, use, and develop Dagger modules
 * [dagger sdk](#dagger-sdk)	 - Inspect and configure SDKs
 * [dagger settings](#dagger-settings)	 - Get, set, or unset module settings (use --env for an env overlay)
-* [dagger share](#dagger-share)	 - Give one peer access to a service on the same engine until you stop this command
+* [dagger share](#dagger-share)	 - Share a service with clients on the same engine
 * [dagger shell](#dagger-shell)	 - Open a terminal for a container, directory, or Mac in your project
 * [dagger start](#dagger-start)	 - Run your project's services for local development — databases, APIs, dev servers, etc.
 * [dagger uninstall](#dagger-uninstall)	 - Uninstall a module from your workspace
@@ -1267,32 +1266,6 @@ dagger generate [MATRIX | LINK]... [OPTIONS]
   -v, --verbose count                   Increase verbosity (use -vv or -vvv for more)
   -w, --web                             Open trace URL in a web browser
   -W, --workspace string                Select the workspace location to load from (local path or git ref)
-```
-
-### SEE ALSO
-
-* [dagger](#dagger)	 - A tool to run composable workflows in containers
-
-## dagger identity
-
-Print the public peer ID of this Dagger client
-
-### Synopsis
-
-Print the public peer ID of this Dagger client.
-
-The first run creates a private key in the user's Dagger state directory.
-Set DAGGER_IDENTITY to the path of an existing private key to use it instead.
-This command runs locally and does not connect to an engine.
-
-```
-dagger identity
-```
-
-### Options inherited from parent commands
-
-```
-  -v, --verbose count   Increase verbosity (use -vv or -vvv for more)
 ```
 
 ### SEE ALSO
@@ -2736,24 +2709,37 @@ dagger settings [module] [key] [value...]
 
 ## dagger share
 
-Give one peer access to a service on the same engine until you stop this command
+Share a service with clients on the same engine
+
+### Synopsis
+
+Share a service with clients on the same engine. Press Ctrl+C to stop sharing.
+
+Each --allow rule grants access independently.
+
+  - peer://ID
+  - github://github.com/OWNER/REPO@BRANCH
+  - gitlab://HOST/GROUP/PROJECT@BRANCH
+  - user://EMAIL
+  - org://ORG
+  - token://ORG/TOKEN_NAME
 
 ```
-dagger share MATRIX|LINK --allow-peer PEER [--as NAME]
+dagger share MATRIX|LINK --allow IDENTITY [--as NAME]
 ```
 
 ### Examples
 
 ```
-  dagger share web --allow-peer bob
-  dagger -m core share host-providers --only-endpoint mac --allow-peer ci
+  dagger share web --allow user://bob@example.com
+  dagger -m core share host-providers --only-endpoint mac --allow github://github.com/acme/app@main
 ```
 
 ### Options
 
 ```
+      --allow identity              Grant access to an identity (repeat for more)
       --allow-llm strings           List of URLs of remote modules allowed to access LLM APIs, or 'all' to allow every loaded module for the entire session
-      --allow-peer string           Recipient alias from [peers] or ID from dagger identity
       --allow-secret stringArray    Allow an exact op:// reference on the secrets endpoint (repeat for more)
       --as string                   Shared name (defaults to the service name)
   -m, --load-module string          Use a one-off module (local path or git ref)

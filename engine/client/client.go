@@ -99,6 +99,13 @@ const (
 )
 
 type Params struct {
+	// IdentityTokens are short-lived credentials for service imports only.
+	// Never copy them into ClientMetadata or forward them to nested clients.
+	IdentityTokens []string `json:"-"`
+	// ShareCredentials obtains audience-specific credentials if the initial
+	// import was denied. Arguments are the audience and local peer fingerprint.
+	ShareCredentials func(context.Context, string, string) []string `json:"-"`
+
 	DefaultProviders DefaultProviders
 	SharedSecrets    []string
 
@@ -225,6 +232,7 @@ type Params struct {
 }
 
 type Client struct {
+	sharingPeer   string
 	nativeServers sockets.Router
 	Params
 
@@ -808,6 +816,9 @@ func (c *Client) startSession(ctx context.Context) (rerr error) {
 			}
 		}
 		signer, err = clientidentity.ForSession()
+		if err == nil {
+			c.sharingPeer, err = signer.Fingerprint()
+		}
 		if err != nil {
 			return fmt.Errorf("load client identity: %w", err)
 		}
