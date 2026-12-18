@@ -49,6 +49,10 @@ func sdkCommandExamples() []Example {
 				}
 				assertCheckOriginIsExec(t, db, failing, failingExecCmd)
 			},
+			LogTest: func(t *testctx.T, db *dagui.DB, logs []sdklog.Record) {
+				// The passing check logged even though the report omits its detail.
+				assertLoggedOnCheck(t, db, logs, passing, lang+" check passed")
+			},
 		})
 	}
 	generated := filepath.Join(workspace("dang"), "generated.txt")
