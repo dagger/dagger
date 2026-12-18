@@ -430,9 +430,15 @@ Accept a `Secret` and pass it to `withSecretVariable`. Avoid returning or
 printing the value. The caller can supply a secret from the environment,
 a file or a command.
 
+Keep the token file outside the workspace. The starter copies workspace
+files into `/src` and `build --source=.` copies project files into `/app`.
+By default, `ws.directory` includes files listed in `.gitignore`.
+Passing the token as a `Secret` doesn't protect a separate file copy,
+which Dagger can cache as plaintext.
+
 ```shell
 dagger api call build-tools verify-token --token=env://DEPLOY_TOKEN
-dagger api call build-tools verify-token --token=file://./token.txt
+dagger api call build-tools verify-token --token="file://$HOME/.config/build-tools/token.txt"
 dagger api call build-tools verify-token --token="cmd://gh auth token"
 ```
 
@@ -463,9 +469,9 @@ working directory change local to this block.
 
 Use a module address such as `github.com/shykes/daggerverse/hello@v0.3.0`
 or an explicit local path such as `../api`. A version can be a tag, branch
-or commit. An installed name alone is insufficient. Without `--sdk`, `add`
-selects the deepest enclosing scope across installed SDKs. Specify the SDK
-when several share that scope.
+or commit. An installed name alone is insufficient. `add` selects the
+deepest enclosing scope. Use `--sdk=typescript` to consider only TypeScript
+scopes. Specify the SDK when several share the deepest scope.
 
 The `.dagger/modules/build-tools` scope in `dagger.toml` gains
 `clients = ["github.com/shykes/daggerverse/hello@v0.3.0"]`. Dagger records
@@ -501,18 +507,32 @@ The call returns `hello, team!`. For local type-checking, refresh the
 
 ### Update or remove clients
 
-`dagger module client list` shows targets in enclosing scopes. Use
-`--all` to see every scope. Update refreshes the lock entries reachable
-from selected targets and regenerates clients. With no target it updates
-all clients in the current scope.
+`dagger module client list` and `dagger module client update` select every
+scope that contains the working directory, including parent scopes.
+Use `--all` to include every scope in the workspace. In either case,
+`--sdk=typescript` limits the selection to TypeScript scopes.
+
+Check the `SCOPE` and `TARGET` columns from `list` before updating. Pass an
+exact `TARGET` to update that client in every selected scope that records it.
+With no target, `update` refreshes all clients in the selected scopes.
+
+Dagger refreshes only the `dagger.lock` pins reachable from the selected
+remote targets. Local paths have no pin. The SDK regenerates each affected
+scope, including its other clients under `clients/`. In a default Node
+module this can also rewrite `package.json`, `tsconfig.json`,
+`dagger-module.toml` and the files under `entrypoint/`.
 
 ```shell
-(cd .dagger/modules/build-tools && dagger module client update --sdk=typescript -y)
+(
+  cd .dagger/modules/build-tools
+  dagger module client update github.com/shykes/daggerverse/hello@v0.3.0 --sdk=typescript -y
+)
 ```
 
 Before removing a client, remove the import and calls from the source,
 for example by restoring the starter. Pass the exact `TARGET` from the list.
-Removal updates the scope and regenerates it without that client.
+`rm` selects the deepest enclosing scope that records the target and
+regenerates that scope without the client.
 
 ```shell
 (
