@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"fmt"
 	"net"
 	"net/url"
 	"os"
@@ -195,8 +196,11 @@ func (c *Client) Wait(ctx context.Context) error {
 }
 
 // WaitInfo waits for the server to answer, like Wait, and returns its info.
-// The info is nil from a server too old to have the info API.
+// The info is nil from a server too old to have the info API. A wait that its
+// context ends between two attempts says why the server could not be reached.
 func (c *Client) WaitInfo(ctx context.Context) (*Info, error) {
+	// unreachable is the error of the last attempt that did not reach the server.
+	var unreachable error
 	for {
 		res, err := c.ControlClient().Info(ctx, &controlapi.InfoRequest{})
 		if err == nil {
@@ -208,6 +212,7 @@ func (c *Client) WaitInfo(ctx context.Context) (*Info, error) {
 
 		switch code := grpcerrors.Code(err); code {
 		case codes.Unavailable:
+			unreachable = err
 		case codes.Unimplemented:
 			// only buildkit v0.11+ supports the info api, but an unimplemented
 			// response error is still a response so we can ignore it
@@ -218,11 +223,21 @@ func (c *Client) WaitInfo(ctx context.Context) (*Info, error) {
 
 		select {
 		case <-ctx.Done():
-			return nil, context.Cause(ctx)
+			return nil, endOfWait(ctx, unreachable)
 		case <-time.After(time.Second):
 		}
 		c.conn.ResetConnectBackoff()
 	}
+}
+
+// endOfWait is the error of a wait that its context ended: the cause of the
+// context, with the error of the last attempt that did not reach the server.
+func endOfWait(ctx context.Context, unreachable error) error {
+	cause := context.Cause(ctx)
+	if unreachable == nil {
+		return cause
+	}
+	return fmt.Errorf("%w; the last attempt to reach the server failed: %w", cause, unreachable)
 }
 
 func (c *Client) Close() error {

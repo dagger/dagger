@@ -83,6 +83,21 @@ func refusingEngine(t *testing.T) (remote *url.URL, addr string, connector drive
 	}), attempts
 }
 
+// A client that cannot reach its engine ends with an error that says which
+// engine and why. A caller that gives up first has nothing else to show its
+// user, and the error is all of a client that is canceled during the wait.
+func TestNewBuildkitClientNamesTheEngineItCannotReach(t *testing.T) {
+	t.Parallel()
+	remote, addr, connector, _ := refusingEngine(t)
+
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	_, _, err := newBuildkitClient(ctx, remote, connector, engineWaitReport{})
+	require.Error(t, err)
+	require.ErrorContains(t, err, addr)
+	require.ErrorContains(t, err, "connection refused")
+}
+
 // While a client waits for an engine that does not answer, it says which
 // engine and why, so a program that runs the CLI as its session can show it
 // before it gives up. It says so at most once in a while.
