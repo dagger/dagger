@@ -510,6 +510,10 @@ func otelFoldInfo(s sdktrace.ReadOnlySpan) foldInfo {
 			info.output = attr.Value.AsString()
 		case telemetryattrs.UIResumeOutputAttr:
 			info.resume = attr.Value.AsString()
+		case telemetryattrs.WaitSessionAttr:
+			// a wait on a run of another session, which no span of the trace
+			// stands for
+			info.foreignWaits = attr.Value.AsBool()
 		default:
 			info.flags |= foldAttrFlag(key, attr.Value.AsBool(), attr.Value.AsString())
 		}
@@ -554,6 +558,7 @@ func snapshotFoldInfo(s *SpanSnapshot) foldInfo {
 	set(s.Agent, foldAgent)
 	set(s.Reveal, foldReveal)
 	set(s.FunctionPlumbing, foldFunctionPlumbing)
+	info.foreignWaits = s.WaitsOnSession
 	if kind, _ := s.ExtraAttributes.String(telemetryattrs.WcprofOpKindAttr); kind == "exec" {
 		info.flags |= foldExecOp
 	}

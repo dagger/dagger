@@ -383,6 +383,28 @@ The run excludes a waiter only until it begins to decide for it at its end: a
 waiter excluded before that gets no decision. The decision, once begun, is the
 waiter's outcome.
 
+### What a wait on a run shows in the trace
+
+A caller that waits on a run records the wait as a wait link on its own span
+(`EmitOTelWait`), and in the profile as a wait, when profiling is on. The run's
+publication has its own op and span, and goes on after the execution ended, so a
+wait that goes on through the publication is recorded as two (`endCallWait`):
+one on the execution, which ends where the publication began, and one on the
+publication, from there, or from where the caller joined if that was later. A
+wait that ends before the publication begins, or on a run whose publication has
+no op or span to wait on, is the one wait it always was. This holds for a caller
+of the run's own session as for one of another.
+
+A caller of another session also starts a span, `waiting on another session`
+(`dagger.io/wait.session`), when it joins, as a child of its own span. It ends
+it when the wait ends, however it ends: the run's end, the caller leaving, its
+session's release, or the run releasing it. The wait link is emitted only when
+the wait ends, so while the wait goes on, a view of the trace reads this span
+instead (`dagql/dagui`: the row shows "waiting on another session"). The span
+is internal and names nothing of the producer or its session. A call that joined
+a run is not a hit: its span is not `cached`, and its profile outcome is
+`joined`.
+
 ### Cycles between sessions
 
 Sharing can make work wait on itself through the runs of different sessions:

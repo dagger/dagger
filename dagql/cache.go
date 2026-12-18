@@ -5105,6 +5105,10 @@ type ongoingCall struct {
 	// pubSpan is the OTel dagql.publishResult span of the result's
 	// publication, while it runs.
 	pubSpan trace.Span
+	// publication is where the run's publication began, once it has: a wait on
+	// the run that goes on through it ends as two (endCallWait). Set once under
+	// callsMu, and never changed.
+	publication *runPublication
 
 	// profSkip snapshots the target call's frame ProfileSkip at claim time (oc.res
 	// is not yet set when joiners wait). Every singleflight wait checks this
@@ -5125,6 +5129,15 @@ type ongoingCall struct {
 }
 
 func (oc *ongoingCall) waitSet() *waitSet { return &oc.waits }
+
+// runPublication is the beginning of a run's publication: when it began, and
+// the op and the span that record it, which a wait on the run through the
+// publication targets.
+type runPublication struct {
+	at      time.Time
+	opID    uint64
+	spanCtx trace.SpanContext
+}
 
 func (oc *ongoingCall) waitEnded() bool { return oc.workEnded }
 
@@ -8860,6 +8873,7 @@ func (c *Cache) releaseUnownedValue(ctx context.Context, oc *ongoingCall, val An
 // shared leases. The run keeps the hold on the published result until the last
 // waiter leaves, and releases it itself if no waiter is left.
 func (c *Cache) publishRun(oc *ongoingCall) {
+	begunAt := time.Now()
 	var pubOp *wcprof.Op
 	if oc.profOpID != 0 {
 		// result publication (indexing, dependency attachment) parented
@@ -8878,6 +8892,16 @@ func (c *Cache) publishRun(oc *ongoingCall) {
 		oc.pubSpan = pubSpan
 		RecordOpSpan(pubOp, pubSpan)
 	}
+	publication := &runPublication{at: begunAt}
+	if pubOp != nil {
+		publication.opID = pubOp.ID()
+	}
+	if pubSpan != nil {
+		publication.spanCtx = pubSpan.SpanContext()
+	}
+	c.callsMu.Lock()
+	oc.publication = publication
+	c.callsMu.Unlock()
 	pubCtx := context.WithValue(context.WithoutCancel(oc.sharedWorkCtx), publishingRunContextKey{}, oc)
 	if pubOp != nil {
 		// what publication waits for is publication's, not the ended
@@ -9084,6 +9108,59 @@ func (c *Cache) lookupCacheForDigests(
 	return loadedHit, true, nil
 }
 
+// endCallWait records, in the profile and in the trace, that the caller waited
+// on the run oc until now.
+//
+// A wait that went on through the run's publication is recorded as two. The
+// first is a wait on the call's execution, which ends where publication began,
+// and the second a wait on the publication, which has its own op and span:
+// publication goes on after the execution ended, so the time the wait spent
+// there is not a wait on the execution. A wait that ended before publication
+// began, or on a run whose publication has no op or no span to wait on, is the
+// one wait it always was.
+func (c *Cache) endCallWait(ctx context.Context, oc *ongoingCall, reason wcprof.WaitReason, profWait *wcprof.Wait, startNS int64) {
+	endNS := time.Now().UnixNano()
+	var (
+		pub     *runPublication
+		splitNS int64
+	)
+	if p := c.publicationOf(oc); p != nil && p.at.UnixNano() < endNS {
+		pub, splitNS = p, p.at.UnixNano()
+	}
+	// The wait on the publication begins where the publication did, or where
+	// the wait did if it began later.
+	pubFromNS := max(startNS, splitNS)
+	if pub != nil && pub.opID != 0 {
+		profWait.EndAt(time.Unix(0, splitNS))
+		wcprof.RecordWaitOn(ctx, pub.opID, reason, time.Unix(0, pubFromNS), time.Unix(0, endNS))
+	} else {
+		profWait.End()
+	}
+	if oc.profSkip {
+		// check the TARGET's flag (oc.profSkip): a skipped target never minted
+		// oc.execSpanCtx, so a recording joiner must not emit a targetless wait that
+		// the structural validation would count as unresolved (distinct from a genuine
+		// invalid target, which we DO emit so mixed-recording loss still fails loud)
+		return
+	}
+	if pub == nil || !pub.spanCtx.IsValid() {
+		EmitOTelWait(ctx, oc.execSpanCtx, reason, startNS, endNS)
+		return
+	}
+	if splitNS > startNS {
+		EmitOTelWait(ctx, oc.execSpanCtx, reason, startNS, splitNS)
+	}
+	EmitOTelWait(ctx, pub.spanCtx, reason, pubFromNS, endNS)
+}
+
+// publicationOf returns where the run's publication began, or nil if it has
+// not begun.
+func (c *Cache) publicationOf(oc *ongoingCall) *runPublication {
+	c.callsMu.Lock()
+	defer c.callsMu.Unlock()
+	return oc.publication
+}
+
 //nolint:gocyclo // wait is a state machine; splitting it obscures the control flow.
 func (c *Cache) wait(
 	ctx context.Context,
@@ -9127,6 +9204,12 @@ func (c *Cache) wait(
 	// cache layer because a telemetry-suppressed caller never enters AroundFunc,
 	// and absolute Unix nanos so the loader can rebase to the trace epoch.
 	otelWaitStartNS := time.Now().UnixNano()
+	// A foreign waiter's span says, while it runs, that the call waits on
+	// another session: the wait edge above is emitted only when the wait ends.
+	var sessionWait trace.Span
+	if fw != nil {
+		sessionWait = beginOTelSessionWait(ctx)
+	}
 	// A caller that joined the call is released when the resolver declines
 	// reuse. The call's own caller isn't: its result is its own.
 	var released <-chan struct{}
@@ -9157,17 +9240,13 @@ func (c *Cache) wait(
 	case <-ctx.Done():
 		canceledErr = context.Cause(ctx)
 	}
+	if sessionWait != nil {
+		sessionWait.End()
+	}
 	if fw != nil && c.testAfterWaitSelect != nil {
 		c.testAfterWaitSelect(completed)
 	}
-	profWait.End()
-	if !oc.profSkip {
-		// check the TARGET's flag (oc.profSkip): a skipped target never minted
-		// oc.execSpanCtx, so a recording joiner must not emit a targetless wait that
-		// the structural validation would count as unresolved (distinct from a genuine
-		// invalid target, which we DO emit so mixed-recording loss still fails loud)
-		EmitOTelWait(ctx, oc.execSpanCtx, reason, otelWaitStartNS, time.Now().UnixNano())
-	}
+	c.endCallWait(ctx, oc, reason, profWait, otelWaitStartNS)
 
 	if fw != nil && (completed || canceledErr == errRunOwnCall || canceledErr == errJoinedCallDeclinedReuse) {
 		// The select above picks at random among the channels that are ready. A

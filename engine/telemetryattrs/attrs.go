@@ -625,6 +625,14 @@ const (
 	// marks a span link as a runtime wait edge for the wcprof analyzer.
 	LinkPurposeWait = "wait"
 
+	// WaitSessionAttr (bool true) marks the span of a call that waits on the
+	// run of another session, started when the call joins that run and ended
+	// when the wait ends, as a child of the call's span. It is what a live view
+	// reads of a joined call that is still waiting, since the wait edge
+	// (LinkPurposeWait) is emitted only when a wait ends: the call shows as
+	// waiting on another session while the span runs.
+	WaitSessionAttr = "dagger.io/wait.session"
+
 	// Completeness checksum (leaf-drop detection). The reference-based
 	// validation signals (OrphanedParents/UnresolvedWaitTargets) catch loss that breaks an
 	// EDGE, but a dropped LEAF span that nothing references leaves no evidence — so a

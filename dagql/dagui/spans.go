@@ -361,6 +361,10 @@ type SpanSnapshot struct {
 	// without being its body (telemetryattrs.UIFunctionPlumbingAttr).
 	FunctionPlumbing bool `json:",omitempty"`
 
+	// WaitsOnSession marks the span a call keeps while it waits on a run of
+	// another session, a child of the call's span (telemetryattrs.WaitSessionAttr).
+	WaitsOnSession bool `json:",omitempty"`
+
 	// Check status (see CheckName)
 	CheckPassed bool `json:",omitempty"`
 
@@ -633,6 +637,9 @@ func (snapshot *SpanSnapshot) ProcessAttribute(name string, val any) { //nolint:
 
 	case telemetryattrs.UIFunctionPlumbingAttr:
 		snapshot.FunctionPlumbing = val.(bool)
+
+	case telemetryattrs.WaitSessionAttr:
+		snapshot.WaitsOnSession = val.(bool)
 
 	case telemetry.UIEncapsulatedAttr:
 		snapshot.Encapsulated = val.(bool)

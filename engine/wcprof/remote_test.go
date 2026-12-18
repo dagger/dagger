@@ -143,3 +143,59 @@ func TestRemoteHooksDisabled(t *testing.T) {
 	var op *Op
 	op.SetBytes(1)
 }
+
+// A wait that goes on as another is recorded as two: the first ends where the
+// second, on another op, begins (Wait.EndAt, RecordWaitOn).
+func TestWaitThatGoesOnAsAnotherWaitIsRecordedAsTwo(t *testing.T) {
+	r := withTestRecorder(t, 0)
+	ctx, waiter := BeginOp(context.Background(), OpKindCall, "Container.stdout", OpOpts{})
+	w := BeginWait(ctx, 11, WaitReasonSingleflight)
+	start := time.Now()
+	split := start.Add(2 * time.Millisecond)
+	end := start.Add(5 * time.Millisecond)
+	w.EndAt(split)
+	RecordWaitOn(ctx, 12, WaitReasonSingleflight, split, end)
+	waiter.End(OutcomeOK)
+
+	var first, second *Event
+	for _, ev := range drainEvents(r) {
+		if ev.Type != EventTypeWait || ev.ParentID != waiter.ID() {
+			continue
+		}
+		switch ev.TargetID {
+		case 11:
+			first = &ev
+		case 12:
+			second = &ev
+		}
+	}
+	if first == nil || second == nil {
+		t.Fatalf("want a wait on each op, got %+v and %+v", first, second)
+	}
+	if first.EndNS != second.StartNS || second.EndNS <= second.StartNS || second.Reason != WaitReasonSingleflight {
+		t.Fatalf("the second wait begins where the first ended: %+v, %+v", first, second)
+	}
+	if want := r.at(split); second.StartNS != want {
+		t.Fatalf("the second wait begins at the split %d, got %d", want, second.StartNS)
+	}
+}
+
+// A wait that ends before it began records nothing, and neither does one with
+// no start or no duration: the caller records a wait that began inside another
+// from where it began.
+func TestWaitEndedBeforeItBeganRecordsNothing(t *testing.T) {
+	r := withTestRecorder(t, 0)
+	ctx, waiter := BeginOp(context.Background(), OpKindCall, "Container.stdout", OpOpts{})
+	w := BeginWait(ctx, 11, WaitReasonSingleflight)
+	now := time.Now()
+	w.EndAt(now.Add(-time.Hour))
+	RecordWaitOn(ctx, 12, WaitReasonSingleflight, time.Time{}, now)
+	RecordWaitOn(ctx, 12, WaitReasonSingleflight, now, now)
+	RecordWaitOn(ctx, 12, WaitReasonSingleflight, now, now.Add(-time.Millisecond))
+	waiter.End(OutcomeOK)
+	for _, ev := range drainEvents(r) {
+		if ev.Type == EventTypeWait {
+			t.Fatalf("no wait should be recorded, got %+v", ev)
+		}
+	}
+}

@@ -199,6 +199,27 @@ func beginOTelPublishResult(ctx context.Context) trace.Span {
 	return span
 }
 
+// sessionWaitSpanName names the span of a call that waits on the run of
+// another session.
+const sessionWaitSpanName = "waiting on another session"
+
+// beginOTelSessionWait starts the span that says the call whose span ctx
+// carries is waiting on a run of another session, as a child of that span, or
+// returns nil when there is no span that records. The caller ends it when the
+// wait ends. A live view reads it as the call's waiting: the call's wait edge
+// (EmitOTelWait) exists only once the wait is over. It is internal, so it never
+// becomes a row; the time it covers shows as a segment of the call's own row.
+func beginOTelSessionWait(ctx context.Context) trace.Span {
+	if !trace.SpanFromContext(ctx).IsRecording() {
+		return nil
+	}
+	_, span := Tracer(ctx).Start(ctx, sessionWaitSpanName,
+		telemetry.Internal(),
+		trace.WithAttributes(attribute.Bool(telemetryattrs.WaitSessionAttr, true)),
+	)
+	return span
+}
+
 // User-facing attribution across profiling spans.
 //
 // A profiling span (the call_exec twin, exec.run, service.start, a lazy op)
