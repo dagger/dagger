@@ -3352,6 +3352,11 @@ type Cache struct {
 	// hasStore says the cache has a persistence database. It is set when the
 	// cache opens it, and never changes.
 	hasStore bool
+	// follower says the cache is a copy of a store another process writes
+	// (OpenFollowerCache): it never writes the store, and a close of it
+	// discards it. followedSeq is the number of the save its copy holds.
+	follower    bool
+	followedSeq int64
 	// persistKept is what the persistence database holds, as the last
 	// committed save wrote it or the open read it, and persistSeed the seed
 	// of its fingerprints, made when the cache opens: a save writes only
@@ -3623,6 +3628,9 @@ type Cache struct {
 	testAfterSessionOperationEnter  func(string)
 	testBeforeSessionOperationExit  func(string)
 	testAfterCacheClosing           func()
+	// testAfterFollowerSnapshot runs once a follower's read transaction has its
+	// snapshot, before it reads the store's tables.
+	testAfterFollowerSnapshot func()
 	// testBeforePrunePolicy runs at the start of each disk prune policy.
 	testBeforePrunePolicy func(policyIdx int)
 	// testAfterLazyAttemptReleased runs on the attempt's goroutine after its
@@ -7165,6 +7173,10 @@ func (c *Cache) Close(ctx context.Context) error {
 // Close's once, as does CloseDiscardingPersistence: after either has run, it
 // returns that earlier result and makes no checkpoint attempt.
 func (c *Cache) CloseWithShutdownError(ctx context.Context, cause error) error {
+	if c.follower {
+		// A copy of a store another process writes has nothing to save.
+		return c.CloseDiscardingPersistence()
+	}
 	c.closeOnce.Do(func() {
 		if testCacheClosing != nil {
 			testCacheClosing(c)

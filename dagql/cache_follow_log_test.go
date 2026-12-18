@@ -245,7 +245,7 @@ func TestTheSaveLogNamesEveryKindOfUnit(t *testing.T) {
 	}
 	tx, err := cloud.sqlDB.BeginTx(ctx, nil)
 	require.NoError(t, err)
-	require.NoError(t, cloud.writeSaveLog(ctx, cloud.pdb.WithTx(tx), &snapshot))
+	require.NoError(t, cloud.writeSaveLog(ctx, cloud.pdb.WithTx(tx), &snapshot, true))
 	require.NoError(t, tx.Commit())
 
 	require.Equal(t, []persistdb.SaveLogRow{
@@ -453,8 +453,7 @@ func TestDetachingAFollowerRacesTheCachesClose(t *testing.T) {
 // An attach or a detach that is admitted, and waits for a save, when a close
 // that doesn't wait for it releases the cache's handles, goes on without
 // reading the cache's handles, which the close has set to nil: the attach
-// finds the cache closing, when a cancelled close began, and fails, and the
-// detach finds nothing to do. A cancelled close returns without waiting for
+// finds the cache closing, and fails, and the detach finds nothing to do. A cancelled close returns without waiting for
 // the operations it found, and a discarding one never waits.
 func TestAnAttachOrADetachRunningWhenACloseThatDoesNotWaitReleasesTheHandlesLeavesThemAlone(t *testing.T) {
 	t.Parallel()
@@ -502,9 +501,7 @@ func TestAnAttachOrADetachRunningWhenACloseThatDoesNotWaitReleasesTheHandlesLeav
 			cloud.checkpointMu.Unlock()
 			err := <-attached
 			checkCloseResult(t, name, closeErr)
-			if name == "a cancelled close" {
-				require.ErrorIs(t, err, ErrCacheClosed, "the attach finds the cache closing")
-			}
+			require.ErrorIs(t, err, ErrCacheClosed, "the attach finds the cache closing")
 		})
 	}
 }
