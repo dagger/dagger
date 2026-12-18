@@ -920,13 +920,28 @@ func collectDangLocalTypes(env dang.ValueScope) dangLocalTypes {
 	return local
 }
 
+// isDangLocalValueBinding reports whether the public binding name of env is a
+// declaration of the module itself. env's bindings also hold what the module
+// does not declare: its imports, and the declarations of Dang's prelude, which
+// Dang binds in a frame below the module's, such as the type LocalDateTime.
+// Only the module's own declarations are recorded in its scope as local, the
+// way collectDangLocalTypes finds its local types, so a binding with no
+// recorded origin is not the module's. The scope records a declaration by its
+// name, whether or not Dang binds a value of the module for it, as it does not
+// for a computed variable while the module is only declared. So the module's
+// own frame must also hold the binding, or a variable named like a prelude
+// type would make the prelude's binding of that name the module's.
 func isDangLocalValueBinding(env dang.ValueScope, name string) bool {
 	mod, ok := dangEvalModule(env)
 	if !ok {
 		return true
 	}
 	origin, found := mod.LocalValueOrigin(name)
-	return !found || origin.Kind == dang.BindingOriginLocal
+	if !found || origin.Kind != dang.BindingOriginLocal {
+		return false
+	}
+	_, own := env.LookupLocal(name)
+	return own
 }
 
 func (local dangLocalTypes) contains(mod *dang.Type) bool {

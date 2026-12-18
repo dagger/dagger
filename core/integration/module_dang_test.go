@@ -489,6 +489,40 @@ func (DangSuite) TestInterfaces(_ context.Context, t *testctx.T) {
 	})
 }
 
+// TestPreludeTypes covers the types a Dang module's schema holds. Dang's
+// prelude declares types of its own, such as LocalDateTime, that every module
+// can use. They are Dang's, not the module's, so they must not become types of
+// the module's schema, or of the clients generated from it.
+func (DangSuite) TestPreludeTypes(ctx context.Context, t *testctx.T) {
+	c := connect(ctx, t)
+	ctr := dangModule(t, c, "test-prelude-types")
+
+	t.Run("the schema holds only the module's own types", func(ctx context.Context, t *testctx.T) {
+		// Every type a module declares is named after the module, so what
+		// the module adds to the schema is every type with that prefix.
+		var got []string
+		for _, typ := range currentSchema(ctx, t, ctr).Types {
+			if strings.HasPrefix(typ.Name, "TestPreludeTypes") {
+				got = append(got, typ.Name)
+			}
+		}
+		require.ElementsMatch(t, []string{
+			"TestPreludeTypes",
+			"TestPreludeTypesWidget",
+			"TestPreludeTypesColor",
+			"TestPreludeTypesGreeter",
+		}, got)
+	})
+
+	t.Run("a function uses a prelude type without exposing it", func(ctx context.Context, t *testctx.T) {
+		out, err := ctr.
+			With(daggerCall("local-hour")).
+			Stdout(ctx)
+		require.NoError(t, err)
+		require.Equal(t, "2", strings.TrimSpace(out))
+	})
+}
+
 // TestVersionedSyntax covers the default Dang language version: modules pinned
 // to an engineVersion before v0.21.5 are parsed as Dang 1.0 (`.{ }` is
 // selection), and modules at v0.21.5+ as Dang 2 (`.{ }` is dot-block

@@ -1,0 +1,39 @@
+"""
+Test module for the types a Dang module's schema holds: the ones it declares,
+and none of Dang's prelude.
+"""
+type TestPreludeTypes {
+  # Uses a prelude type, LocalDateTime, in a function body without exposing it.
+  pub localHour: Int! {
+    DateTime("2026-12-31T23:30:00Z").local(150).hour
+  }
+
+  pub widget(label: String!): Widget! {
+    Widget(label)
+  }
+
+  pub paint: Color! {
+    Color.RED
+  }
+
+  pub greetWith(g: Greeter!): String! {
+    g.greet("world")
+  }
+}
+
+type Widget implements Greeter {
+  pub label: String!
+
+  pub greet(name: String!): String! {
+    label + ", " + name
+  }
+}
+
+enum Color {
+  RED
+  GREEN
+}
+
+interface Greeter {
+  pub greet(name: String!): String!
+}
