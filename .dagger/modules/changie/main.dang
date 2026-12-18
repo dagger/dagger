@@ -3,8 +3,20 @@ pub description = "A module to generate changelog with `changie`"
 type Changie {
   source: Directory!
 
-  new(ws: Workspace!) {
-    self.source = ws.directory("/", include: ["**/.changes/", "**/CHANGELOG.md", "**/changelog.md", "**/.changie.yaml"])
+  new(
+    ws: Workspace!,
+    """
+    Read only the unreleased entries at the workspace root, which requireAccepted
+    reads. A check that holds this holds nothing else of the release notes, so
+    only a change to an unreleased entry changes the check.
+    """
+    unreleasedOnly: Boolean! = false,
+  ) {
+    self.source = if (unreleasedOnly) {
+      ws.directory("/", include: [".changes/unreleased/*.yaml"])
+    } else {
+      ws.directory("/", include: ["**/.changes/", "**/CHANGELOG.md", "**/changelog.md", "**/.changie.yaml"])
+    }
     self
   }
 
@@ -19,6 +31,106 @@ type Changie {
       .withExec(["/changie", "merge"])
       .directory(".")
       .changes(source)
+  }
+
+  """
+  Fail for each patch that no unreleased release-note entry names.
+
+  A check that accepts an API difference on purpose records it as a patch, and
+  calls this with the patches' names, so that the difference is also in the
+  release notes. An entry names a patch in the Accepts value of its custom
+  values: one plain or quoted value, with several names separated by spaces.
+
+      custom:
+          Accepts: v1.0.0-beta.33-artifacts.patch
+
+  Changie ignores Accepts, so the notes do not show it: the entry's body tells
+  readers about the change. This reads only .changes/unreleased in the
+  workspace root, builds nothing and runs no container. Make this with
+  unreleasedOnly, and hold it only when there are patches, so that the notes
+  are not part of what a check that holds it reads when there is nothing to
+  name.
+  """
+  pub requireAccepted(
+    """
+    The names of the patches, or their paths: only the file name counts
+    """
+    patches: [String!]!,
+  ): Void {
+    let missing = unaccepted(source.directory(".changes/unreleased"), patches)
+    if (!missing.isEmpty) {
+      raise "No unreleased release-note entry names " + missing.join(", ") + ". Name each in the entry that tells readers about the change, in .changes/unreleased/*.yaml, under custom:\n    Accepts: <patch file name>\nand separate several names with spaces."
+    }
+    null
+  }
+
+  """
+  The patches, as given, that none of the entries names in Accepts. It reads
+  the Accepts of an entry only inside the entry's custom mapping, the indented
+  lines after its custom: line, so a line of the body, a line after the
+  mapping, or a comment names nothing. With no patches it reads no entry.
+  """
+  let unaccepted(unreleased: Directory!, patches: [String!]!): [String!]! {
+    if (patches.isEmpty) {
+      return patches
+    }
+    let named = unreleased.entries
+      .filter { name => name.hasSuffix(".yaml") }
+      .flatMap { name => acceptedBy(unreleased.file(name).contents) }
+    patches.filter { path => !named.contains(path.split("/").takeLast(1).join("")) }
+  }
+
+  """
+  The patch names that the Accepts lines of one entry's custom mapping hold
+  """
+  let acceptedBy(entry: String!): [String!]! {
+    entry.split("\n")
+      .dropWhile { line => line != "custom:" }
+      .dropFirst
+      .takeWhile { line => line.isEmpty or line.hasPrefix(" ") }
+      .filter { line => line.trimSpace.hasPrefix("Accepts:") }
+      .flatMap { line => acceptedNames(line.trimSpace.trimPrefix("Accepts:").trimSpace) }
+  }
+
+  """
+  The names in an Accepts value: a plain value ends at a comment, a quoted one
+  at its closing quote
+  """
+  let acceptedNames(value: String!): [String!]! {
+    let text = if (value.hasPrefix("\"")) {
+      value.split("\"")[1] ?? ""
+    } else if (value.hasPrefix("'")) {
+      value.split("'")[1] ?? ""
+    } else if (value.hasPrefix("#")) {
+      ""
+    } else {
+      value.split(" #")[0] ?? ""
+    }
+    text.split(" ").filter { name => name != "" }
+  }
+
+  """
+  Test that requireAccepted reports the patches that no entry names, and only those
+  """
+  pub testRequireAccepted: Void @check {
+    let entries = directory
+      .withNewFile("Changed-20261217-000000.yaml", "kind: Changed\nbody: Entry that names two patches\ntime: 2026-12-17T00:00:00.000000-08:00\ncustom:\n    Accepts: v1-a.patch v1-b.patch\n    Author: someone\n    PR: \"1\"\n")
+      .withNewFile("Fixed-20261217-000001.yaml", "kind: Fixed\nbody: |-\n  Entry whose body has a line that looks like the field\n  Accepts: v1-body.patch\ntime: 2026-12-17T00:00:01.000000-08:00\ncustom:\n    Accepts: \"v1-c.patch\"\n    Author: someone\n    PR: \"2\"\n")
+      .withNewFile("Added-20261217-000002.yaml", "kind: Added\nbody: Entry with no Accepts\ntime: 2026-12-17T00:00:02.000000-08:00\ncustom:\n    Author: someone\n    PR: \"3\"\n")
+      .withNewFile("Changed-20261217-000003.yaml", "kind: Changed\nbody: Entry whose value has a comment\ntime: 2026-12-17T00:00:03.000000-08:00\ncustom:\n    Accepts: v1-cm.patch # v1-comment.patch\n    Author: someone\n    PR: \"4\"\n")
+      .withNewFile("Changed-20261217-000004.yaml", "kind: Changed\nbody: Entry with a line after the mapping\ntime: 2026-12-17T00:00:04.000000-08:00\ncustom:\n    Author: someone\n    PR: \"5\"\nAccepts: v1-flush.patch\n")
+      .withNewFile("Changed-20261217-000005.yaml", "kind: Changed\nbody: Entry with a single-quoted value\ntime: 2026-12-17T00:00:05.000000-08:00\ncustom:\n    Accepts: 'v1-sq.patch v1-sq2.patch'\n    Author: someone\n    PR: \"6\"\n")
+      .withNewFile("Changed-20261217-000006.yaml", "kind: Changed\nbody: Entry with an empty value and a comment value\ntime: 2026-12-17T00:00:06.000000-08:00\ncustom:\n    Accepts:\n    Accepts: # v1-empty.patch\n    Author: someone\n")
+      .withNewFile("note.txt", "custom:\n    Accepts: v1-txt.patch\n")
+    let named = unaccepted(entries, ["v1-a.patch", "v1-b.patch", "v1-c.patch", "some/dir/v1-a.patch", "v1-cm.patch", "v1-sq.patch", "v1-sq2.patch"])
+    if (!named.isEmpty) {
+      raise "patches that the entries name are reported: " + named.join(", ")
+    }
+    let unnamed = unaccepted(entries, ["v1-a.patch", "v1-d.patch", "v1-body.patch", "v1-txt.patch", "dir/v1-e.patch", "v1-comment.patch", "v1-flush.patch", "v1-empty.patch", "v1-sq.patch"])
+    if (unnamed.join(" ") != "v1-d.patch v1-body.patch v1-txt.patch dir/v1-e.patch v1-comment.patch v1-flush.patch v1-empty.patch") {
+      raise "the patches that no entry names are not reported as they are: " + unnamed.join(" ")
+    }
+    null
   }
 
   """

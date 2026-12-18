@@ -326,6 +326,16 @@ after a successful publish job.
   git checkout -b post-release-$ENGINE_VERSION
   ```
 
+- [ ] Delete the accepted released-schema differences, if any: the patches in
+  `.dagger/modules/test-split/accepted/` (see its `README.md`). They record
+  differences from the release just cut, which the check now compares against
+  the next one. The check `test-released-schema` fails for them until you
+  delete them, once the PR moves `internal/version/VERSION`.
+
+  ```console
+  git rm .dagger/modules/test-split/accepted/*.patch
+  ```
+
 - [ ] Snapshot the released docs from the tag for the post-release PR:
 
   ```console

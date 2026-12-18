@@ -289,7 +289,7 @@ clients = ["./.dagger/modules/engine-dev"]
 
 [sdks.dang.scopes.".dagger/modules/test-split"]
 is-module = true
-clients = ["./.dagger/modules/engine-tests"]
+clients = ["./.dagger/modules/changie", "./.dagger/modules/engine-tests"]
 
 [sdks.dang.scopes.".dagger/modules/typescript-client-dev"]
 is-module = true

@@ -37,6 +37,13 @@ type TestSplit {
   """
   let releasedSchemaDump: File!
 
+  """
+  The unreleased release-note entries, which name the accepted differences, only
+  when accepted/ holds a patch: with none, the notes are not part of what any
+  check reads, and editing one changes no check
+  """
+  let changes: Changie
+
   # What the tests run is read here, so a check holds it and not the
   # workspace: it is the same check for as long as that is the same.
   new(
@@ -56,6 +63,8 @@ type TestSplit {
     # makes the read a copy identified by those files alone.
     self.fastboltDifftest = ws.directory("/hack/fastbolt-difftest", include: ["**"])
     self.releasedSchemaDump = ws.file("/core/schema/released_schema_test.go")
+    let accepted = currentModule.source.directory("accepted").entries.filter { name => name.hasSuffix(".patch") }
+    self.changes = if (accepted.isEmpty) { null } else { changie(ws: ws, unreleasedOnly: true) }
     self
   }
 
@@ -436,39 +445,91 @@ type TestSplit {
   }
 
   """
-  Compare this tree's API with the newest release below internal/version/VERSION.
-  For beta.32, allow the Artifacts changes in the release notes.
+  The newest release's API dump test, run on this tree: this tree's API at
+  every view a module can still request, in /tmp/dump
+  """
+  let releasedSchemaCurrent: Container! {
+    testRunner.goEnv(source: testSource)
+      .withEnvVariable("RELEASED_SCHEMA_OUT", "/tmp/dump")
+      .withEnvVariable("RELEASED_SCHEMA_TAGS", releasedSchemaTags)
+      .withExec(releasedSchemaRun)
+  }
+
+  """
+  The newest release below internal/version/VERSION: the baseline of the
+  released schema check
+  """
+  let releasedSchemaBaseline: String! {
+    releasedSchemaCurrent.file("/tmp/dump/version").contents
+  }
+
+  let releasedSchemaTags: String! {
+    git("https://github.com/dagger/dagger").tags(patterns: ["refs/tags/v*"]).join(" ")
+  }
+
+  let releasedSchemaRun: [String!]! {
+    ["go", "test", "./core/schema", "-run", "^TestWriteReleasedViewSDL$", "-count=1"]
+  }
+
+  """
+  The released schema check's inputs in one container: the dumps of this tree
+  and of the baseline's tree, the accepted differences, and the script that
+  compares them
+  """
+  let releasedSchemaComparison: Container! {
+    let baseline = releasedSchemaBaseline
+    let released = testRunner
+      .goEnv(source: git("https://github.com/dagger/dagger").tag(baseline).tree.withFile("core/schema/released_schema_test.go", releasedSchemaDump))
+      .withEnvVariable("RELEASED_SCHEMA_OUT", "/tmp/dump")
+      .withEnvVariable("RELEASED_SCHEMA_TAGS", releasedSchemaTags)
+      .withEnvVariable("RELEASED_SCHEMA_VERSION", baseline)
+      .withExec(releasedSchemaRun)
+    releasedSchemaCurrent
+      .withDirectory("/dump/current", releasedSchemaCurrent.directory("/tmp/dump"))
+      .withDirectory("/dump/released", released.directory("/tmp/dump"))
+      .withDirectory("/dump/accepted", currentModule.source.directory("accepted"))
+      .withFile("/dump/released-schema.sh", currentModule.source.file("released-schema.sh"))
+      .withEnvVariable("RELEASED_SCHEMA_VERSION", baseline)
+      .withEnvVariable("RELEASED_SCHEMA_NEXT", testSource.file("internal/version/VERSION").contents.trimSpace)
+  }
+
+  """
+  Compare this tree's API with the newest release below internal/version/VERSION,
+  at every API view a module can still request, from the oldest engineVersion
+  the engine accepts. A difference passes only when a patch in accepted/ records
+  it and an unreleased release-note entry names that patch in Accepts.
   """
   pub testReleasedSchema: Void @check {
-    let repo = git("https://github.com/dagger/dagger")
-    let dump = "core/schema/released_schema_test.go"
-    let run = ["go", "test", "./core/schema", "-run", "^TestWriteReleasedViewSDL$", "-count=1"]
-    let branch = testRunner.goEnv(source: testSource)
-      .withEnvVariable("RELEASED_SCHEMA_OUT", "/tmp")
-      .withEnvVariable("RELEASED_SCHEMA_TAGS", repo.tags(patterns: ["refs/tags/v*"]).join(" "))
-      .withExec(run)
-    let version = branch.file("/tmp/version").contents
-    let released = testRunner
-      .goEnv(source: repo.tag(version).tree.withFile(dump, releasedSchemaDump))
-      .withEnvVariable("RELEASED_SCHEMA_OUT", "/tmp")
-      .withEnvVariable("RELEASED_SCHEMA_VERSION", version)
-      .withExec(run)
-    let expected = if (version == "v1.0.0-beta.32") {
-      released
-        .withFile("/tmp/artifacts.patch", currentModule.source.file("beta.32-artifacts.patch"))
-        .withExec(["git", "-C", "/tmp", "apply", "/tmp/artifacts.patch"])
-    } else { released }
-    branch
-      .withFile("/tmp/released.graphqls", expected.file("/tmp/schema.graphqls"))
-      .withEnvVariable("RELEASED_SCHEMA_VERSION", version)
-      .withExec(["sh", "-c", """
-        diff -u /tmp/released.graphqls /tmp/schema.graphqls || {
-          echo "Lines with - show the expected $RELEASED_SCHEMA_VERSION API. Lines with + show the API this tree serves." >&2
-          echo "Gate the new API with View(AfterVersion(<next release from internal/version/VERSION>))." >&2
-          exit 1
-        }
-      """])
+    let baseline = releasedSchemaBaseline
+    let patches = currentModule.source.directory("accepted").entries.filter { name => name.hasSuffix(".patch") }
+    let stale = patches.reject { name => name.hasPrefix(baseline + "-") }
+    if (!stale.isEmpty) {
+      raise "accepted/ holds patches for a release other than " + baseline + ", the newest release: " + stale.join(", ") + ". They record differences from an earlier release, which this release now holds: delete them. The pull request that moves internal/version/VERSION to the next release deletes them, because this check cannot pass until it does."
+    }
+    if (!patches.isEmpty) {
+      changes!.requireAccepted(patches: patches)
+    }
+    releasedSchemaComparison
+      .withExec(["sh", "/dump/released-schema.sh", "compare"])
       .sync
     null
+  }
+
+  """
+  The patch that accepts this tree's differences from the newest release's API,
+  in every view, after the patches already accepted. Save it in accepted/ and
+  name it in an unreleased release-note entry, as the failure of
+  testReleasedSchema says
+  """
+  pub releasedSchemaPatch(
+    """
+    What the difference is, in lower-case words joined by hyphens: it ends the
+    patch's name, which is the newest release's version, a hyphen and the topic
+    """
+    topic: String!,
+  ): File! {
+    releasedSchemaComparison
+      .withExec(["sh", "/dump/released-schema.sh", "patch", topic])
+      .file("/out/" + releasedSchemaBaseline + "-" + topic + ".patch")
   }
 }
