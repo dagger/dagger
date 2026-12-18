@@ -6,6 +6,7 @@ import (
 	"github.com/dagger/dagger/core"
 	"github.com/dagger/dagger/core/modules"
 	"github.com/dagger/dagger/core/workspace"
+	"github.com/dagger/dagger/engine"
 )
 
 type workspaceMigrationModuleConfigConversion struct {
@@ -87,6 +88,9 @@ func legacyModuleConfigAsCurrent(cfg *modules.ModuleConfig) ([]byte, error) {
 		cloned := *cfg
 		if cloned.Source == "." {
 			cloned.Source = ""
+		}
+		if cloned.EngineVersion == "" {
+			cloned.EngineVersion = engine.MinimumModuleVersion
 		}
 		return modules.MarshalModuleConfigForFormat(&modules.ModuleConfigWithUserFields{
 			ModuleConfig: cloned,

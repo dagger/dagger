@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 
 	"github.com/dagger/dagger/core/sdk/sdkmeta"
@@ -74,6 +75,10 @@ func parseCurrentModuleConfigTOML(src []byte) (*ModuleConfigWithUserFields, erro
 	tree, err := toml.LoadBytes(src)
 	if err != nil {
 		return nil, fmt.Errorf("failed to decode module config: %w", err)
+	}
+
+	if slices.Equal(tree.Keys(), []string{"name"}) {
+		tree.Set("entrypoint.kind", string(ModuleEntrypointKindNative))
 	}
 
 	// The entrypoint table selects the manifest version 2 format. The format has
