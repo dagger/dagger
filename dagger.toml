@@ -281,7 +281,7 @@ clients = ["github.com/dagger/alpine@f1e5587f2693e89e50da7b279b9c2fdfcfea2900"]
 
 [sdks.dang.scopes.".dagger/modules/ruby-client-dev"]
 is-module = true
-clients = ["./.dagger/modules/engine-schema", "github.com/dagger/ruby-sdk@v1.6.0"]
+clients = ["./.dagger/modules/engine-schema", "github.com/dagger/ruby-sdk@v1.7.1"]
 
 [sdks.dang.scopes.".dagger/modules/security"]
 is-module = true
