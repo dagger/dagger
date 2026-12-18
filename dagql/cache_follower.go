@@ -27,7 +27,8 @@ var ErrFollowerStoreMismatch = errors.New("follower: the store is not one this c
 //
 // The cache is a copy of the store as of that save, with what a restore of the
 // store would hold: it serves nothing, and writes nothing, until it becomes
-// the store's writer. A close of it discards it, and Checkpoint refuses.
+// the store's writer. CatchUpFollower brings it up to the store's later
+// saves. A close of it discards it, and Checkpoint refuses.
 func OpenFollowerCache(ctx context.Context, dbPath string, opts ...CacheOption) (*Cache, error) {
 	c := &Cache{
 		traceBootID:       newTraceBootID(),
@@ -100,7 +101,7 @@ func (c *Cache) restoreFollower(ctx context.Context) error {
 			return fmt.Errorf("read the save number %q: %w", val, err)
 		}
 	}
-	c.followedSeq = seq
+	c.followedSeq.Store(seq)
 	// The numbers the writer had allocated by that save, as a restart takes
 	// them back (openIdentity), but not its generation: the follower writes
 	// nothing.
@@ -125,5 +126,5 @@ func (c *Cache) restoreFollower(ctx context.Context) error {
 // FollowedSave is the number of the save a follower's copy holds
 // (persistdb.MetaKeySaveSeq), which is 0 for a store whose saves wrote no log.
 func (c *Cache) FollowedSave() int64 {
-	return c.followedSeq
+	return c.followedSeq.Load()
 }

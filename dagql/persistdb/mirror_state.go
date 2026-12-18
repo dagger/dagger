@@ -477,7 +477,12 @@ func (q *Queries) ListMirrorResults(ctx context.Context) ([]MirrorResult, error)
 // caller decides what of a row outlives the call. An error from fn stops the
 // read and is returned.
 func (q *Queries) EachMirrorResult(ctx context.Context, fn func(MirrorResult) error) error {
-	rows, err := q.db.QueryContext(ctx, listMirrorResults)
+	return q.eachMirrorResult(ctx, listMirrorResults, fn)
+}
+
+// eachMirrorResult is EachMirrorResult for the rows query selects, with args.
+func (q *Queries) eachMirrorResult(ctx context.Context, query string, fn func(MirrorResult) error, args ...any) error {
+	rows, err := q.db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return err
 	}
