@@ -986,7 +986,7 @@ func TestGitTreeFilesListsOnlyTheTree(t *testing.T) {
 			return cmd.Run()
 		}))
 
-	files, err := loadGitTreeFiles(ctx, git, sha)
+	files, err := LoadGitTreeFiles(ctx, git, sha, nil)
 	require.NoError(t, err)
 	require.True(t, files.Has("dir/also-missing.txt"))
 	require.NotEmpty(t, commands)
@@ -1053,7 +1053,7 @@ func TestGitTreeFilesLoadsContentsByObjectID(t *testing.T) {
 	sha := gitMirrorTestRun(t, source, "rev-parse", "HEAD")
 
 	git := gitutil.NewGitCLI(gitutil.WithGitDir(filepath.Join(source, ".git")))
-	files, err := loadGitTreeFiles(ctx, git, sha)
+	files, err := LoadGitTreeFiles(ctx, git, sha, nil)
 	require.NoError(t, err)
 	oid := func(p string) string { return gitMirrorTestRun(t, source, "rev-parse", sha+":"+p) }
 
@@ -1097,7 +1097,9 @@ func TestGitTreeFilesLoadsContentsByObjectID(t *testing.T) {
 		require.Equal(t, string(want[p]), string(got), p)
 	}
 	_, err = files.Read(ctx, "link.toml")
-	require.Error(t, err, "a symlink's contents are its target, which a loaded file can't give")
+	require.ErrorIs(t, err, ErrGitTreeEntryHasNoContents, "a symlink's contents are its target, which a loaded file can't give")
+	_, err = files.Read(ctx, "no/such/path")
+	require.ErrorIs(t, err, os.ErrNotExist)
 
 	// What was loaded isn't loaded again.
 	require.NoError(t, files.Fetch(ctx, asked))
@@ -1277,7 +1279,7 @@ func TestGitSparseTreeFromLoadedFilesIsTheTreeFromTheMirror(t *testing.T) {
 	planned := []string{"dagger.toml", "sub/deep/held.txt", "run.sh", "sub/deep/raw.dat"}
 	git := gitutil.NewGitCLI(gitutil.WithGitDir(filepath.Join(source, ".git")))
 	build := func(sha string) (reference, loaded map[string]gitTestTreeEntry, held []string) {
-		files, err := loadGitTreeFiles(ctx, git, sha)
+		files, err := LoadGitTreeFiles(ctx, git, sha, nil)
 		require.NoError(t, err)
 		marks := parseGitSparseManifest(files.sparseManifest(planned)).entries
 
@@ -1323,7 +1325,7 @@ func TestGitSparseTreeFromLoadedFilesIsTheTreeFromTheMirror(t *testing.T) {
 	require.NotEqual(t, heldAt["y"], heldAt["z"])
 
 	// Nothing held: a tree of directories and no read of any files.
-	files, err := loadGitTreeFiles(ctx, git, x)
+	files, err := LoadGitTreeFiles(ctx, git, x, nil)
 	require.NoError(t, err)
 	root := t.TempDir()
 	require.NoError(t, files.writeSparseTree(ctx, layercopy.Mount{Root: root}, nil, func(context.Context, []string, func(string) error) error {
@@ -1415,7 +1417,7 @@ func TestGitSparseTreeFilesHaveTheirObjectTimes(t *testing.T) {
 	sha := gitMirrorTestRun(t, source, "rev-parse", "HEAD")
 
 	git := gitutil.NewGitCLI(gitutil.WithGitDir(filepath.Join(source, ".git")))
-	files, err := loadGitTreeFiles(ctx, git, sha)
+	files, err := LoadGitTreeFiles(ctx, git, sha, nil)
 	require.NoError(t, err)
 	// The lists and the tree are two snapshots, as __sparseWorkspaceLists and
 	// __sparseWorkspaceTree write them.

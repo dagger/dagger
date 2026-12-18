@@ -70,6 +70,11 @@ type GitFilesLoader func(ctx context.Context, files []string) (GitFileReader, er
 // loaded, by its path.
 type GitFileReader func(ctx context.Context, path string) ([]byte, error)
 
+// ErrGitTreeEntryHasNoContents is the error of reading a symlink or a submodule
+// of a GitTreeFiles: a file's contents are what a loaded file gives, which a
+// symlink's target and a submodule's commit are not.
+var ErrGitTreeEntryHasNoContents = errors.New("has no contents to read")
+
 // GitTreeFiles is a commit's tree: every path and object ID is known from its
 // listing, and file contents are loaded by object ID when asked for (Fetch),
 // from the repository's cached reads of those objects (GitFilesLoader), so a
@@ -89,12 +94,15 @@ type gitTreeEntry struct {
 	oid  string
 }
 
-func loadGitTreeFiles(ctx context.Context, git *gitutil.GitCLI, sha string) (*GitTreeFiles, error) {
+// LoadGitTreeFiles lists the tree of a commit in the repository git reads, and
+// nothing of its files: they are loaded by load, when asked for (Fetch), and
+// never from that repository, so the list is the only read it makes of it.
+func LoadGitTreeFiles(ctx context.Context, git *gitutil.GitCLI, sha string, load GitFilesLoader) (*GitTreeFiles, error) {
 	listing, err := git.Run(ctx, "ls-tree", "-r", "-z", "--full-tree", sha)
 	if err != nil {
 		return nil, fmt.Errorf("list tree: %w", err)
 	}
-	files := &GitTreeFiles{entries: map[string]gitTreeEntry{}}
+	files := &GitTreeFiles{entries: map[string]gitTreeEntry{}, load: load}
 	var paths []string
 	for line := range bytes.SplitSeq(listing, []byte{0}) {
 		if len(line) == 0 {
@@ -188,7 +196,7 @@ func (files *GitTreeFiles) Named(names ...string) []string {
 // in the order of a read of the same files (GitSparseReadFiles), so a commit
 // that changes none of them sends the same list as the commit before it. A path
 // the tree doesn't have needs nothing. A symlink's contents are its target,
-// which a loaded file can't give, so it has none to load, and Read of it fails.
+// which a loaded file can't give, so it has none to load.
 //
 // It holds only the files asked for, never an attribute file, so none is
 // converted as a checkout converts it: Read gives the bytes of the object.
@@ -223,10 +231,17 @@ func (files *GitTreeFiles) Fetch(ctx context.Context, paths []string) error {
 	return nil
 }
 
-// Read returns a file's contents as Git stores them, after Fetch.
+// Read returns a file's contents as Git stores them, after Fetch. It fails with
+// os.ErrNotExist for a path the tree doesn't have, and with
+// ErrGitTreeEntryHasNoContents for a symlink or a submodule, which Fetch skips.
+// Any other error is a failure to load or read the file.
 func (files *GitTreeFiles) Read(ctx context.Context, p string) ([]byte, error) {
-	if _, ok := files.entries[p]; !ok {
+	entry, ok := files.entries[p]
+	if !ok {
 		return nil, fmt.Errorf("read %q: %w", p, os.ErrNotExist)
+	}
+	if entry.mode == gitModeGitlink || entry.mode == gitModeSymlink {
+		return nil, fmt.Errorf("read %q: %w", p, ErrGitTreeEntryHasNoContents)
 	}
 	read, ok := files.readers[p]
 	if !ok {
@@ -441,14 +456,13 @@ func (ref *RemoteGitRef) buildSparseWorkspaceLists(
 		var files *GitTreeFiles
 		err := repo.mount(ctx, 1, false, []GitRefBackend{ref}, func(ctx context.Context, git *gitutil.GitCLI) error {
 			var err error
-			files, err = loadGitTreeFiles(ctx, git, ref.SHA)
+			files, err = LoadGitTreeFiles(ctx, git, ref.SHA, load)
 			return err
 		})
 		if err != nil {
 			return err
 		}
 		// The mirror is released: the files are loaded from here on.
-		files.load = load
 		var manifest, objects []byte
 		listsObjects := !files.hasSubmodules()
 		if listsObjects {
