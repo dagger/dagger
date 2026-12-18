@@ -840,7 +840,7 @@ func (c *Client) sessionAttachables(ctx context.Context) ([]SessionAttachable, e
 	}
 	providers := newHostProviders(gitProvider, registryAuth)
 	c.DefaultProviders.configureAuth(providers)
-	macProvider, err := mac.NewVMHostAttachable(trace.ContextWithSpan(c.internalCtx, trace.SpanFromContext(ctx)), c.clientMetadata().ClientStableID, c.Params.DesktopCredentials, c.Params.ConfirmXcode)
+	macProvider, localMac, err := mac.NewVMHostAttachable(trace.ContextWithSpan(c.internalCtx, trace.SpanFromContext(ctx)), c.clientMetadata().ClientStableID, c.Params.DesktopCredentials, c.Params.ConfirmXcode)
 	if err != nil {
 		return nil, err
 	}
@@ -852,7 +852,7 @@ func (c *Client) sessionAttachables(ctx context.Context) ([]SessionAttachable, e
 		macProvider = mac.WithExecutionSocket(macProvider, cc)
 	}
 	providers[sockets.ProviderURL(sockets.Mac)] = func(s *grpc.Server) {
-		mac.RegisterExecutionServer(s, macProvider)
+		mac.RegisterExecutionServer(s, localMac)
 	}
 	attachables := []SessionAttachable{
 		macProvider,

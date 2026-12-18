@@ -234,7 +234,7 @@ func TestSessionClosedByEngineReportsCause(t *testing.T) {
 func TestEngineDisconnectClosesSSHMacProvider(t *testing.T) {
 	t.Setenv("DAGGER_MAC_HOST", "test-mac")
 	t.Setenv("PATH", t.TempDir())
-	host, err := mac.NewVMHostAttachable(t.Context(), "test", nil, nil)
+	host, local, err := mac.NewVMHostAttachable(t.Context(), "test", nil, nil)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = host.Close() })
 
@@ -248,6 +248,8 @@ func TestEngineDisconnectClosesSSHMacProvider(t *testing.T) {
 	require.NoError(t, c.eg.Wait())
 	_, err = host.Resolve(t.Context(), &mac.Requirements{})
 	require.ErrorIs(t, err, grpc.ErrClientConnClosing)
+	_, err = local.Resolve(t.Context(), &mac.Requirements{})
+	require.ErrorContains(t, err, "Mac provider is closed")
 }
 
 func TestSessionClosedByEngineDuringShutdownIsNotLost(t *testing.T) {

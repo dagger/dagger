@@ -12,6 +12,7 @@ import (
 
 	"dagger.io/dagger"
 	"dagger.io/dagger/core"
+	"dagger.io/dagger/core/registryauth"
 	"dagger.io/dagger/engineconn/streams"
 	"github.com/dagger/dagger/engine/session/mac"
 	"github.com/dagger/testctx"
@@ -21,13 +22,17 @@ import (
 	"google.golang.org/grpc/status"
 )
 
-func configuredProvider(ctx context.Context, t testing.TB, name string) (*dagger.Client, func(func(*grpc.Server))) {
+func configuredProvider(ctx context.Context, t testing.TB, names ...string) (*dagger.Client, func(func(*grpc.Server))) {
 	t.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = ln.Close() })
 	config := filepath.Join(t.TempDir(), "config.toml")
-	require.NoError(t, os.WriteFile(config, fmt.Appendf(nil, "[providers]\n%s = \"tcp://%s\"\n", name, ln.Addr()), 0600))
+	data := []byte("[providers]\n")
+	for _, name := range names {
+		data = fmt.Appendf(data, "%s = \"tcp://%s\"\n", name, ln.Addr())
+	}
+	require.NoError(t, os.WriteFile(config, data, 0600))
 	srv := grpc.NewServer()
 	t.Cleanup(srv.Stop)
 	c := connect(ctx, t, dagger.WithEnvironmentVariable("DAGGER_CONFIG", config))
@@ -120,11 +125,20 @@ func (ContainerSuite) TestDefaultRegistryAuthPrecedence(ctx context.Context, t *
 	require.Equal(t, ref, data)
 	require.Zero(t, calls.Load())
 
-	// Selecting the very same socket explicitly makes it exclusive.
-	socket := dag.Host().Providers().EndpointByName("registry-auth").Socket()
+	// An explicit provider is exclusive even with valid session credentials.
+	listener, err := dag.SocketListener(ctx)
+	require.NoError(t, err)
+	var explicit atomic.Bool
+	server, err := registryauth.Serve(ctx, listener, func(context.Context, string, string, bool) (string, string, error) {
+		explicit.Store(true)
+		return "", "", status.Error(codes.PermissionDenied, "denied")
+	}, registryauth.WithClient(c))
+	require.NoError(t, err)
+	defer server.Close()
 	_, err = image.Publish(ctx, privateRegistryRef("registry-auth-exclusive"), core.ContainerPublishOpts{
-		RegistryAuthProvider: dag.ContainerRegistryAuthProvider(socket),
+		RegistryAuthProvider: dag.ContainerRegistryAuthProvider(listener.Socket()),
 	})
 	require.Error(t, err)
-	require.Positive(t, calls.Load())
+	require.True(t, explicit.Load())
+	require.Zero(t, calls.Load())
 }

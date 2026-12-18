@@ -73,7 +73,10 @@ func hostProviders(ctx context.Context, host dagql.ObjectResult[*core.Host], _ s
 	return svc, nil
 }
 
-func hostProviderSocket(ctx context.Context, _ *core.Host, args struct{ Name string }) (result dagql.Result[*core.Socket], err error) {
+func hostProviderSocket(ctx context.Context, _ *core.Host, args struct {
+	Name       string
+	Configured bool `default:"false"`
+}) (result dagql.Result[*core.Socket], err error) {
 	if !slices.Contains(hostProviderNames, args.Name) {
 		return result, fmt.Errorf("unknown host provider %q", args.Name)
 	}
@@ -94,6 +97,9 @@ func hostProviderSocket(ctx context.Context, _ *core.Host, args struct{ Name str
 		return result, status.Error(codes.Unavailable, "host providers require an attached client")
 	}
 	address := sockets.ProviderURL(args.Name)
+	if args.Configured {
+		address = sockets.DefaultProviderURL(args.Name)
+	}
 	if _, err := sshforward.NewSSHClient(conn).CheckAgent(ctx, &sshforward.CheckAgentRequest{ID: address}); err != nil {
 		return result, err
 	}

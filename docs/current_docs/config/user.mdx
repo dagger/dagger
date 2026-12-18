@@ -90,6 +90,7 @@ Otherwise, Dagger uses credentials from `withRegistryAuth` for the target regist
 It calls the default registry provider only if the session has no credentials for that registry.
 Nested clients on the Mac provisioning route inherit the Mac default. They do not inherit access to credential sockets.
 The Mac socket supports commands and terminals. It does not support desktop access or VM management.
+`host.providers()` exposes only the client's own providers. It does not forward configured defaults or `DAGGER_MAC_HOST`.
 A host policy blocks provider sockets.
 
 ## Stop timeout

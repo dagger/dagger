@@ -79,12 +79,12 @@ func providerConn(address string) (*grpc.ClientConn, error) {
 // more than one. Do not pass the engine's metadata to the provider.
 func (p DefaultProviders) configureAuth(providers sockets.HostProviders) {
 	if p.GitAuth != "" {
-		providers[sockets.ProviderURL(sockets.GitAuth)] = func(s *grpc.Server) {
+		providers[sockets.DefaultProviderURL(sockets.GitAuth)] = func(s *grpc.Server) {
 			streams.RegisterGitHTTPAuthServer(s, &gitAuthSocket{address: p.GitAuth})
 		}
 	}
 	if p.RegistryAuth != "" {
-		providers[sockets.ProviderURL(sockets.RegistryAuth)] = func(s *grpc.Server) {
+		providers[sockets.DefaultProviderURL(sockets.RegistryAuth)] = func(s *grpc.Server) {
 			streams.RegisterContainerRegistryAuthServer(s, &registryAuthSocket{address: p.RegistryAuth})
 		}
 	}

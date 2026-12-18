@@ -57,7 +57,10 @@ func setDefaultProvider[T dagql.Typed](ctx context.Context, req *dagql.CallReque
 	err = srv.Select(ctx, srv.Root(), &socket, dagql.Selector{Field: "host"}, dagql.Selector{
 		Field: "__hostProviderSocket",
 		View:  call.View(hostProviderView),
-		Args:  []dagql.NamedInput{{Name: "name", Value: dagql.String(name)}},
+		Args: []dagql.NamedInput{
+			{Name: "name", Value: dagql.String(name)},
+			{Name: "configured", Value: dagql.Boolean(true)},
+		},
 	})
 	if err != nil {
 		return err
