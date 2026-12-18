@@ -36,6 +36,16 @@ func TestServiceEndpoints(t *testing.T) {
 }
 
 // socatContainer is alpine with socat.
+//
+// The servers of these tests answer a connection with the contents of a file
+// (socat's OPEN:/reply,rdonly), not with the output of a command
+// (SYSTEM:echo text). At startup the engine connects to the exposed TCP ports
+// and unix sockets of these containers and closes each connection at once. On
+// a unix socket, a socat server with fork that runs a command for each
+// connection can lose the reply of a real connection that arrives at that
+// moment: the forked process that serves it exits with status 1 before it
+// relays the command's output, and the client reads an empty string. A server
+// that reads a file has no command to run.
 func socatContainer(c *dagger.Client) *core.Container {
 	return core.NewQuery(c).Container().From(alpineImage).
 		WithExec([]string{"apk", "add", "--no-cache", "socat"})
@@ -45,9 +55,10 @@ func socatContainer(c *dagger.Client) *core.Container {
 // then closes the connection.
 func textService(c *dagger.Client, port int, text string) *core.Service {
 	return socatContainer(c).
+		WithNewFile("/reply", text+"\n").
 		WithExposedPort(port).
 		AsService(core.ContainerAsServiceOpts{Args: []string{
-			"socat", fmt.Sprintf("TCP-LISTEN:%d,fork,reuseaddr", port), "SYSTEM:echo " + text,
+			"socat", fmt.Sprintf("TCP-LISTEN:%d,fork,reuseaddr", port), "OPEN:/reply,rdonly",
 		}})
 }
 
@@ -55,9 +66,10 @@ func textService(c *dagger.Client, port int, text string) *core.Service {
 // socket. The socket appears after delay seconds.
 func unixTextService(c *dagger.Client, sockPath, text string, delay int) *core.Service {
 	return socatContainer(c).
+		WithNewFile("/reply", text+"\n").
 		WithExposedUnixSocket(sockPath).
 		AsService(core.ContainerAsServiceOpts{Args: []string{
-			"sh", "-c", fmt.Sprintf("sleep %d; exec socat UNIX-LISTEN:%s,fork 'SYSTEM:echo %s'", delay, sockPath, text),
+			"sh", "-c", fmt.Sprintf("sleep %d; exec socat UNIX-LISTEN:%s,fork OPEN:/reply,rdonly", delay, sockPath),
 		}})
 }
 
@@ -600,7 +612,7 @@ func (ServiceEndpointSuite) TestComposition(ctx context.Context, t *testctx.T) {
 			WithExposedPort(80).
 			WithEnvVariable("BUST", rand.Text()).
 			AsService(core.ContainerAsServiceOpts{Args: []string{"sh", "-c",
-				"cat /proc/sys/kernel/random/uuid > /id; exec socat TCP-LISTEN:80,fork,reuseaddr 'SYSTEM:cat /id'"}})
+				"cat /proc/sys/kernel/random/uuid > /id; exec socat TCP-LISTEN:80,fork,reuseaddr OPEN:/id,rdonly"}})
 		a := q.Service().WithEndpoint("a", shared.EndpointByName("tcp-80"))
 		b := q.Service().WithEndpoint("b", shared.EndpointByName("tcp-80").WithTCPPort(81))
 		out, err := socatContainer(c).
@@ -632,7 +644,7 @@ func (ServiceEndpointSuite) TestBindings(ctx context.Context, t *testctx.T) {
 			WithExposedPort(80).
 			WithExposedPort(81).
 			AsService(core.ContainerAsServiceOpts{Args: []string{"sh", "-c",
-				"socat TCP-LISTEN:80,fork,reuseaddr 'SYSTEM:echo 80' & exec socat TCP-LISTEN:81,fork,reuseaddr 'SYSTEM:echo 81'"}})
+				"echo 80 > /r80; echo 81 > /r81; socat TCP-LISTEN:80,fork,reuseaddr OPEN:/r80,rdonly & exec socat TCP-LISTEN:81,fork,reuseaddr OPEN:/r81,rdonly"}})
 		out, err := bindingOutput(ctx, c, "app", svc, "socat -u TCP:tcp-80.app:80 -; socat -u TCP:tcp-81.app:81 -; socat -u TCP:app:81 -")
 		require.NoError(t, err, out)
 		require.Equal(t, "80\n81\n81\n", out)
@@ -725,9 +737,10 @@ func (ServiceEndpointSuite) TestBindings(ctx context.Context, t *testctx.T) {
 	newWeb := func() *core.Service {
 		return socatContainer(c).
 			WithEnvVariable("BUST", rand.Text()).
+			WithNewFile("/reply", "web\n").
 			WithExposedPort(80).
 			AsService(core.ContainerAsServiceOpts{Args: []string{
-				"socat", "TCP-LISTEN:80,fork,reuseaddr", "SYSTEM:echo web",
+				"socat", "TCP-LISTEN:80,fork,reuseaddr", "OPEN:/reply,rdonly",
 			}})
 	}
 	echo := func(text string) *core.ServiceEndpoint {
@@ -965,8 +978,9 @@ func (ServiceEndpointSuite) TestHostTunnel(ctx context.Context, t *testctx.T) {
 	newWeb := func() *core.Service {
 		return socatContainer(c).
 			WithEnvVariable("BUST", rand.Text()).
+			WithNewFile("/reply", "web\n").
 			WithExposedPort(80).
-			AsService(core.ContainerAsServiceOpts{Args: []string{"socat", "TCP-LISTEN:80,fork,reuseaddr", "SYSTEM:echo web"}})
+			AsService(core.ContainerAsServiceOpts{Args: []string{"socat", "TCP-LISTEN:80,fork,reuseaddr", "OPEN:/reply,rdonly"}})
 	}
 
 	read := func(t *testctx.T, addr string) (string, error) {
@@ -1174,9 +1188,10 @@ func (ServiceEndpointSuite) TestHostTunnel(ctx context.Context, t *testctx.T) {
 	t.Run("a UDP endpoint is skipped", func(ctx context.Context, t *testctx.T) {
 		svc := q.Container().From(alpineImage).
 			WithExec([]string{"apk", "add", "--no-cache", "socat"}).
+			WithNewFile("/reply", "web\n").
 			WithExposedPort(80).
 			WithExposedPort(53, core.ContainerWithExposedPortOpts{Protocol: core.NetworkProtocolUdp}).
-			AsService(core.ContainerAsServiceOpts{Args: []string{"socat", "TCP-LISTEN:80,fork,reuseaddr", "SYSTEM:echo web"}})
+			AsService(core.ContainerAsServiceOpts{Args: []string{"socat", "TCP-LISTEN:80,fork,reuseaddr", "OPEN:/reply,rdonly"}})
 		svc = svc.WithEndpoint("tcp-80", svc.EndpointByName("tcp-80").WithTCPPort(0))
 		tunnel, err := q.Host().Tunnel(svc).Start(ctx)
 		require.NoError(t, err)
@@ -1367,7 +1382,7 @@ func (ServiceEndpointSuite) TestBackendExit(ctx context.Context, t *testctx.T) {
 			WithEnvVariable("BUST", rand.Text()).
 			WithExposedPort(80).
 			AsService(core.ContainerAsServiceOpts{Args: []string{"sh", "-c", fmt.Sprintf(
-				"timeout %d socat TCP-LISTEN:80,fork,reuseaddr 'SYSTEM:echo bye'; exit 3", secs)}})
+				"echo bye > /reply; timeout %d socat TCP-LISTEN:80,fork,reuseaddr OPEN:/reply,rdonly; exit 3", secs)}})
 	}
 
 	t.Run("a service exits when a backend exits", func(ctx context.Context, t *testctx.T) {
@@ -1411,8 +1426,8 @@ func (ServiceEndpointSuite) TestUpLoopback(ctx context.Context, t *testctx.T) {
 		for _, all := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s/all=%t", kind, all), func(ctx context.Context, t *testctx.T) {
 				c := connect(ctx, t)
-				ctr := socatContainer(c).WithExposedPort(80).
-					WithDefaultArgs([]string{"socat", "TCP-LISTEN:80,fork,reuseaddr", "SYSTEM:echo web"})
+				ctr := socatContainer(c).WithNewFile("/reply", "web\n").WithExposedPort(80).
+					WithDefaultArgs([]string{"socat", "TCP-LISTEN:80,fork,reuseaddr", "OPEN:/reply,rdonly"})
 				port := freeHostPort(t)
 				ports := []core.PortForward{{Frontend: port, Backend: 80, Protocol: core.NetworkProtocolTcp}}
 				upCtx, cancel := context.WithCancel(ctx)
