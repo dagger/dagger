@@ -3803,9 +3803,16 @@ type Cache struct {
 	testAfterLazyEvalFinish         func(*lazyEvalAttempt)
 	testAfterLazyEvalJoin           func(*lazyEvalAttempt)
 	testAfterCallbackWaiterCheck    func()
-	// testAfterForeignDecisions runs in a run after it decided for its foreign
-	// waiters and before it wakes any waiter.
+	// testBeforeForeignDecision runs in a run, in the operation it began on the
+	// session of a foreign waiter, before it decides for the waiter, and
+	// testAfterForeignDecisions after it decided for
+	// all of them and before it wakes any waiter. testAfterWaitSelect runs in a
+	// foreign waiter once it is woken, and testBeforeOwnRunRetry in a caller
+	// released from a run, before it runs its call itself.
+	testBeforeForeignDecision      func(string)
 	testAfterForeignDecisions      func(*ongoingCall)
+	testAfterWaitSelect            func(bool)
+	testBeforeOwnRunRetry          func(string)
 	testAfterSessionOperationEnter func(string)
 	testBeforeSessionOperationExit func(string)
 	testAfterCacheClosing          func()
@@ -5048,15 +5055,20 @@ type ongoingCall struct {
 	// joinRunLocked, which classifies the caller by its session.
 	foreign       []*foreignWaiter
 	foreignActive atomic.Int32
+	// foreignOperations are the operations the run began on the sessions of its
+	// foreign waiters while it decided for them. Only the run's goroutine touches
+	// them, and it ends them once the waiters are woken.
+	foreignOperations []cacheOperation
 	// sharedRecipe, sharedTerm, termSelf and termInputs are what a run that takes
-	// callers of other sessions is found by, and inputResources the session
-	// resources its input results require (indexSharedRunLocked). They are set
-	// before the run is indexed and never change.
-	sharedRecipe   digest.Digest
-	sharedTerm     string
-	termSelf       digest.Digest
-	termInputs     []digest.Digest
-	inputResources *set.TreeSet[SessionResourceHandle]
+	// callers of other sessions is found by, and inputIDs the cached results its
+	// call's frame refers to, whose session resource requirements a call joining
+	// the run reads (indexSharedRunLocked). They are set before the run is
+	// indexed and never change.
+	sharedRecipe digest.Digest
+	sharedTerm   string
+	termSelf     digest.Digest
+	termInputs   []digest.Digest
+	inputIDs     []sharedResultID
 	// joinClosed is set under callsMu when the run stops taking joins: it
 	// failed, or published, or every waiter left.
 	joinClosed bool
@@ -8216,9 +8228,14 @@ func (c *Cache) getOrInitCall(
 //     in a call that joins no other, so it can't be released again.
 //   - A caller of another session that joined the run of a call (errRunOwnCall)
 //     runs the call itself in a run of its own session, which no other session
-//     can join, so that nobody joins what is already a second attempt. The
+//     can join, so that nobody joins what is already a second attempt. It
+//     joins, though, a run of its own session that another of the session's
+//     calls started meanwhile, as the session's calls always share one. The
 //     retry takes no budget, since a caller that is not a foreign waiter of a
 //     run never gets that error, and every run it starts is its own.
+//
+// Before either retry the caller's context and session are checked again: a
+// caller that is gone, or whose session is released, makes no call.
 func (c *Cache) getOrInitCallTakingOver(
 	ctx context.Context,
 	sessionID string,
@@ -8234,9 +8251,16 @@ func (c *Cache) getOrInitCallTakingOver(
 		// Only the bare signals release the caller: joined with another failure,
 		// it is that failure's to return.
 		if err == errJoinedCallDeclinedReuse || err == errRunOwnCall {
+			if c.testBeforeOwnRunRetry != nil {
+				c.testBeforeOwnRunRetry(sessionID)
+			}
 			if ctx.Err() != nil {
 				// The caller left as well: the call isn't its to make.
 				return nil, context.Cause(ctx)
+			}
+			if c.sessionIsReleased(sessionID) {
+				// So did its session: nothing is left to run the call for.
+				return nil, fmt.Errorf("get or init call: %w: %q", ErrCacheSessionReleased, sessionID)
 			}
 			if err == errJoinedCallDeclinedReuse {
 				// The call this one joined declined reuse of its result, which
@@ -8250,9 +8274,10 @@ func (c *Cache) getOrInitCallTakingOver(
 				ownRun = true
 			}
 			if ev := req.CacheEvidence; ev != nil {
-				// The new attempt decides again; the joined outcome was the
-				// first attempt's.
-				ev.Outcome = ""
+				// The new attempt decides again, and nothing of the first attempt's
+				// lookup, decision or hit is a fact about it. Core only allocates
+				// the carrier, so nothing the caller set goes with the reset.
+				*ev = *NewCacheDecision()
 			}
 			continue
 		}
@@ -8484,6 +8509,7 @@ func (c *Cache) getOrInitCallInner(
 	// by its session too, and only that session's callers find it. A call looks
 	// for such a run of its own session first, and only then for one that other
 	// sessions can join.
+	plainKeys := callConcKeys
 	ownKeys := callConcKeys
 	ownKeys.session = sessionID
 	if ownRun {
@@ -8522,6 +8548,7 @@ func (c *Cache) getOrInitCallInner(
 
 	var (
 		confirmed   *sharedCandidate
+		stale       []*ongoingCall
 		sharedTries int
 	)
 	for {
@@ -8532,8 +8559,15 @@ func (c *Cache) getOrInitCallInner(
 		var oc *ongoingCall
 		if req.ConcurrencyKey != "" {
 			oc = c.ongoingCalls[ownKeys]
-			if oc == nil && !ownRun {
-				oc = c.ongoingCalls[callConcKeys]
+			if oc == nil {
+				oc = c.ongoingCalls[plainKeys]
+				if ownRun && oc != nil && oc.producerSession != sessionID {
+					// A call that runs itself after it waited for another session's
+					// run joins no run of another session again. A run of its own
+					// session is another matter: that session's calls share one, as
+					// they always did.
+					oc = nil
+				}
 			}
 		}
 		if oc == nil && confirmed != nil {
@@ -8548,7 +8582,9 @@ func (c *Cache) getOrInitCallInner(
 			if cands := c.sharedCandidatesLocked(sessionID, callDigest, probe.term); len(cands) > 0 {
 				sharedTries++
 				c.callsMu.Unlock()
-				confirmed = c.confirmSharedCandidates(ctx, sessionID, req, identity, cands)
+				var staleNow []*ongoingCall
+				confirmed, staleNow = c.confirmSharedCandidates(ctx, sessionID, req, identity, cands)
+				stale = append(stale, staleNow...)
 				if confirmed == nil {
 					// None of them fits: the call runs itself.
 					sharedTries = maxSharedJoinChecks
@@ -8693,7 +8729,7 @@ func (c *Cache) getOrInitCallInner(
 		c.ongoingCalls[callConcKeys] = oc
 	}
 	if shareable {
-		c.indexSharedRunLocked(oc, identity, probe)
+		c.indexSharedRunLocked(oc, identity, probe, stale)
 	}
 
 	go c.runCall(oc, callKey, fn, execOp, execSpan)
@@ -8782,10 +8818,13 @@ func (c *Cache) endRun(oc *ongoingCall) {
 	if oc.session.sessionReleased() {
 		close(oc.waitCh)
 		oc.session.finish(false)
-		return
+	} else {
+		oc.session.finish(false)
+		close(oc.waitCh)
 	}
-	oc.session.finish(false)
-	close(oc.waitCh)
+	// The same holds for a session of a foreign waiter that was released while
+	// the run decided for it.
+	oc.finishForeignOperations()
 }
 
 // freshValueRelease returns the release hook of a value that a call made and
@@ -9112,6 +9151,9 @@ func (c *Cache) wait(
 	case <-ctx.Done():
 		canceledErr = context.Cause(ctx)
 	}
+	if fw != nil && c.testAfterWaitSelect != nil {
+		c.testAfterWaitSelect(completed)
+	}
 	profWait.End()
 	if !oc.profSkip {
 		// check the TARGET's flag (oc.profSkip): a skipped target never minted
@@ -9121,6 +9163,16 @@ func (c *Cache) wait(
 		EmitOTelWait(ctx, oc.execSpanCtx, reason, otelWaitStartNS, time.Now().UnixNano())
 	}
 
+	if completed && fw != nil {
+		// The select above picks at random among the channels that are ready. A
+		// foreign waiter whose caller was cancelled leaves whatever the run
+		// decided for it. One whose session was released needs no check here:
+		// GetOrInitCall refuses a result for a released session when it ends.
+		if ctx.Err() != nil {
+			completed = false
+			canceledErr = context.Cause(ctx)
+		}
+	}
 	if completed && joined && oc.persistDecline.isReuseDeclined() {
 		// The call finished as it declined reuse, before this caller was
 		// released: its outcome isn't this caller's either. Leaving through
@@ -9150,7 +9202,11 @@ func (c *Cache) wait(
 		}
 		c.callsMu.Unlock()
 		if releaseHandoff {
-			if relErr := c.releaseOngoingCallHandoff(ctx, oc); relErr != nil {
+			if fw != nil {
+				// What the release of the producer's value returns is the
+				// producer's, not the waiter's.
+				c.releaseHandoffForForeignWaiter(oc)
+			} else if relErr := c.releaseOngoingCallHandoff(ctx, oc); relErr != nil {
 				return nil, errors.Join(canceledErr, relErr)
 			}
 		}

@@ -335,19 +335,25 @@ concurrency keys.
 A call whose request sets `CrossSessionJoin`, and whose concurrency key is its
 own session, may also join a run that another session started, so two sessions
 that ask for the same work at the same time run it once. Such a run is indexed
-by its recipe digest and by its e-graph term digest, and a call joins it only
-after the cache confirmed that the call could use the run's result: the session
-holds every session resource the call's inputs need, and the run's term is
-still the call's own.
+by its recipe digest and by its e-graph term digest. A call joins it only if the
+cache finds nothing against it among what is known before the run ends: the
+call's session holds every session resource that the run's input results (as
+they are now) and the results its resolver borrowed through require, and, for a
+join by term, the run's term is still the call's own. That does not say that the
+run's result will be usable, which only the result tells.
 
 The run belongs to the session that started it (its producer session), so it
 goes on, publishes and is released on that session's behalf even when other
 sessions have joined it. A caller of another session that joined it (a foreign
-waiter) never gets the run's failure. When the run fails, or its producer
-session closes, or the published result is not usable for the waiter, the
-waiter makes the call itself in a run of its own session, which no other
-session joins. `SharedCallStats` counts the joins, and the calls that had to
-run themselves by reason, with how long they had waited.
+waiter) gets, when the run publishes, the cache's ordinary decision for a hit,
+made with the waiter's own session and request, before any waiter wakes. A
+foreign waiter never gets the run's failure. When the run fails, or its
+publication fails, or the cache has nothing the waiter's session may use, the
+waiter makes the call itself, in a run of its own session, which no other
+session joins. A waiter that already holds a successful result keeps it,
+whatever happens to the producer's session afterwards. `SharedCallStats` counts
+the joins, and the calls that had to run themselves by reason, with how long
+they had waited.
 
 ## The short mental model
 

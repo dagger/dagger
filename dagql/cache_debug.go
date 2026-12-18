@@ -1696,7 +1696,7 @@ func (c *Cache) WriteDebugCacheSnapshot(w io.Writer) error {
 					ConcurrencyKey:  key.concurrencyKey,
 					Session:         key.session,
 					ProducerSession: call.producerSession,
-					Shared:          call.sharedRecipe != "" && c.sharedRunsByRecipe[call.sharedRecipe] == call,
+					Shared:          c.sharedRunIndexedLocked(call),
 					ForeignWaiters:  int(call.foreignActive.Load()),
 					Waiters:         call.waiters,
 					IsPersistable:   call.isPersistable.Load(),
