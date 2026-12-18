@@ -12,6 +12,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 	"weak"
 
@@ -529,31 +530,26 @@ func TestDecompressStreamKeepsNoMoreIdleDecodersThanItsBudget(t *testing.T) {
 }
 
 // An idle decoder is freed by the collector: after streams that were open at
-// once are closed and one collection runs, no decoder is alive and none left
-// a goroutine, as an idle decoder of a sync.Pool is freed only by the second
-// collection after it was put. Close returns when the decoder is reset, and
-// the reset doesn't wait for the goroutine that was decoding the stream to
-// return, which can still refer to the decoder: the collection waits for the
-// goroutines of the closed streams to end first. Not parallel: it counts the
-// goroutines.
+// once are closed and one collection runs, no decoder is alive, as an idle
+// decoder of a sync.Pool is freed only by the second collection after it was
+// put. Close returns when the decoder is reset, and the reset doesn't wait for
+// the goroutine that was decoding the stream to return, which can still refer
+// to the decoder: so the streams are opened and closed in a synctest bubble,
+// which returns only when every goroutine started in it has ended, whatever
+// goroutines other tests left running, and the collection comes after. Not
+// parallel: it counts the decoders made and sets the collector's pace.
 func TestDecompressStreamFreesIdleDecodersToTheCollector(t *testing.T) {
 	w := watchDecoders(t)
 	emptyKept()
-	before := runtime.NumGoroutine()
+	// Decoders made in a bubble are not for another test to take if this one fails.
+	t.Cleanup(emptyKept)
 	stream := zstdStreamWithWindow(t, payload(2, 200_000), 4<<10)
 	n := decodersKept + 8
 
-	openAtOnce(t, n, stream)()
+	synctest.Test(t, func(t *testing.T) {
+		openAtOnce(t, n, stream)()
+	})
 	require.Equal(t, n, w.count())
-	goroutinesEnd := func() bool {
-		deadline := time.Now().Add(10 * time.Second)
-		for runtime.NumGoroutine() > before && time.Now().Before(deadline) {
-			time.Sleep(10 * time.Millisecond)
-		}
-		return runtime.NumGoroutine() <= before
-	}
-	require.True(t, goroutinesEnd(), "goroutines left by the streams after they closed")
 	runtime.GC()
 	require.Zero(t, w.alive(), "decoders alive after the streams closed and the collector ran once: more than the budget kept, %d", decodersKept)
-	require.True(t, goroutinesEnd(), "goroutines left by decoders of closed streams")
 }
