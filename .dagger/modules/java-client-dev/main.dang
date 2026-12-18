@@ -190,8 +190,10 @@ type JavaClientDev {
   """
   Sign, checksum and zip /bundle, upload it, and wait for its final state.
   CI passes a secret that does not exist as an empty one, so each is checked
-  before anything is uploaded. Maven Central lists a version some minutes
-  after the Portal publishes it, so a release run again in that window
+  before anything is uploaded. A deployment that is still PUBLISHING after
+  publishing_wait seconds succeeds: the Portal has validated it and finishes
+  copying it to Maven Central on its own. Maven Central lists a version some
+  minutes after the Portal publishes it, so a release run again in that window
   uploads again, and the Portal refuses the version it already has.
   """
   let publishScript: String! = """
@@ -212,6 +214,7 @@ zip -qr /bundle.zip .
 printf 'Authorization: Bearer %s\n' "$(printf '%s' "$CENTRAL_TOKEN" | base64 | tr -d '\n')" > /auth
 id="$(curl -sS --fail-with-body -H @/auth -F "bundle=@/bundle.zip;type=application/octet-stream" "$CENTRAL_URL/api/v1/publisher/upload?publishingType=AUTOMATIC&name=dagger-java-$VERSION")"
 echo "uploaded deployment $id"
+publishing_wait=600
 for _ in $(seq 360); do
   status="$(curl -sS --fail-with-body --retry 3 --retry-all-errors -X POST -H @/auth "$CENTRAL_URL/api/v1/publisher/status?id=$id")"
   state="$(printf '%s' "$status" | jq -r .deploymentState)"
@@ -221,9 +224,16 @@ for _ in $(seq 360); do
       echo "deployment $id failed: $status" >&2
       echo "if it says io.dagger $VERSION already exists, an earlier run published it: Maven Central lists a version some minutes after it is published" >&2
       exit 1 ;;
+    PUBLISHING)
+      publishing_wait=$((publishing_wait - 10))
+      [ "$publishing_wait" -gt 0 ] || break ;;
   esac
   sleep 10
 done
+if [ "$state" = PUBLISHING ]; then
+  echo "deployment $id is still PUBLISHING: the Portal finishes it on its own, see $CENTRAL_URL/publishing/deployments"
+  exit 0
+fi
 echo "deployment $id still $state after an hour: see $CENTRAL_URL/publishing/deployments" >&2
 exit 1
 """
