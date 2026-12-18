@@ -8,6 +8,7 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/require"
@@ -228,33 +229,116 @@ func TestFillMergeLeavesOutACopyThatCannotBeRead(t *testing.T) {
 	require.Error(t, err)
 }
 
+// inBubble runs f in a synctest bubble, for a test of a fill. The package's
+// shared zstd decoder and encoder make their channels when they are first used,
+// and a bubble that makes them owns them: a test outside of it that uses them
+// next, as the tests that run at the same time do, crashes the test binary. So
+// they are made here, outside of the bubble.
+func inBubble(t *testing.T, f func(t *testing.T)) {
+	t.Helper()
+	manifestEncoder()
+	manifestDecoder()
+	synctest.Test(t, f)
+}
+
 // A fill that waits for the pool's connections behind other fills has not
 // stalled, whether it reads one manifest or several.
+//
+// The test runs in a synctest bubble, where time moves only while every
+// goroutine waits. It waits until the fill's goroutines wait for the
+// connection that the test holds, and then moves time to three times the
+// pool's idle time. A fill that waits is not working, so it is not stalled
+// however long that is, and a fill that counted its wait as work would be
+// stopped as stalled during it. The test ends by cancelling the fill while it
+// still waits. TestFillMergeFinishesAfterWaitingForConnections lets the fill
+// go on.
 func TestFillMergeWaitingForConnectionsIsNotStalling(t *testing.T) {
 	t.Parallel()
 	a := tree(t, 1, map[string]string{"a": "a"})
 	b := tree(t, 2, map[string]string{"b": "b"})
 	resA, dirA := saveTree(t, a, nil, nil)
 	resB, dirB := saveTree(t, b, nil, nil)
-	pool := NewPool(PoolOptions{Connections: 1, Workers: 2, Idle: 300 * time.Millisecond})
-	// Another fill has the connection.
-	require.NoError(t, pool.conns.Acquire(context.Background(), 1))
-
 	root := t.TempDir()
 	t.Cleanup(func() { makeWritable(root) })
-	done := make(chan error, 1)
-	go func() {
-		_, err := pool.FillMerged(context.Background(), &dirFetcher{dirs: []string{dirA, dirB}}, [][]Object{resA.Objects, resB.Objects}, root)
-		done <- err
-	}()
-	select {
-	case err := <-done:
-		t.Fatalf("the fill ended while it had no connection: %v", err)
-	case <-time.After(3 * pool.idle):
-	}
-	pool.conns.Release(1)
-	require.NoError(t, <-done)
-	require.Equal(t, "b", readFile(t, root, "b"))
+
+	inBubble(t, func(t *testing.T) {
+		pool := NewPool(PoolOptions{Connections: 1, Workers: 2, Idle: 300 * time.Millisecond})
+		// Another fill has the connection, until the test ends.
+		require.NoError(t, pool.conns.Acquire(context.Background(), 1))
+		t.Cleanup(func() { pool.conns.Release(1) })
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		done := make(chan error, 1)
+		go func() {
+			_, err := pool.FillMerged(ctx, &dirFetcher{dirs: []string{dirA, dirB}}, [][]Object{resA.Objects, resB.Objects}, root)
+			done <- err
+		}()
+		// The fill's goroutines wait for the connection.
+		synctest.Wait()
+		time.Sleep(3 * pool.idle)
+		synctest.Wait()
+		select {
+		case err := <-done:
+			t.Fatalf("the fill ended while it had no connection: %v", err)
+		default:
+		}
+
+		cancel()
+		select {
+		case err := <-done:
+			require.ErrorIs(t, err, context.Canceled)
+			require.NotErrorIs(t, err, errIdle)
+		case <-time.After(30 * time.Second):
+			t.Fatal("the fill did not end when it was cancelled")
+		}
+	})
+}
+
+// A fill that has waited for the pool's connection behind another fill goes on
+// to read the manifests of all its copies and to make the merged volume. The
+// pool's idle time is long, so the test says nothing of the stops of the
+// watchdog.
+func TestFillMergeFinishesAfterWaitingForConnections(t *testing.T) {
+	t.Parallel()
+	a := tree(t, 1, map[string]string{"a": "a"})
+	b := tree(t, 2, map[string]string{"b": "b"})
+	resA, dirA := saveTree(t, a, nil, nil)
+	resB, dirB := saveTree(t, b, nil, nil)
+	root := t.TempDir()
+	t.Cleanup(func() { makeWritable(root) })
+
+	inBubble(t, func(t *testing.T) {
+		pool := NewPool(PoolOptions{Connections: 1, Workers: 2, Idle: time.Minute})
+		// Another fill has the connection.
+		require.NoError(t, pool.conns.Acquire(context.Background(), 1))
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		done := make(chan error, 1)
+		go func() {
+			_, err := pool.FillMerged(ctx, &dirFetcher{dirs: []string{dirA, dirB}}, [][]Object{resA.Objects, resB.Objects}, root)
+			done <- err
+		}()
+		// The fill's goroutines wait for the connection.
+		synctest.Wait()
+		select {
+		case err := <-done:
+			t.Fatalf("the fill ended while it had no connection: %v", err)
+		default:
+		}
+
+		pool.conns.Release(1)
+		select {
+		case err := <-done:
+			require.NoError(t, err)
+		case <-time.After(30 * time.Second):
+			cancel()
+			t.Fatal("the fill did not finish once it had its connection")
+		}
+		require.Equal(t, "a", readFile(t, root, "a"))
+		require.Equal(t, "b", readFile(t, root, "b"))
+	})
 }
 
 // When the first copy cannot be read, the fill ends at once, and does not wait
