@@ -1,3 +1,5 @@
 Expected stderr:
 
-check "no-cases/check" has no items to check
+✔ Artifacts.types: [TypeDef!]! X.Xs
+
+check "dag://#ViztestDangEmptyCase.check" has no items to check

@@ -103,8 +103,8 @@ type ViztestDang {
   """
   A collection of test cases with no cases.
   """
-  noCases: CheckCases! {
-    CheckCases(names: [])
+  noCases: EmptyCases! {
+    EmptyCases(names: [])
   }
 
   """
@@ -139,6 +139,16 @@ Test cases, each with a check of its own.
 type CheckCases @collection {
   names: [String!]! @keys
   item(name: String!): CheckCase! @get { CheckCase(name: name) }
+}
+
+# A separate item type gives the empty collection its own check matrix.
+type EmptyCases @collection {
+  names: [String!]! @keys
+  item(name: String!): EmptyCase! @get { EmptyCase() }
+}
+
+type EmptyCase {
+  check: Void @check { raise "empty collection ran an item" }
 }
 
 """

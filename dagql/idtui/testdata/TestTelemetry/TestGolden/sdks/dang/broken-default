@@ -5,13 +5,13 @@ Expected stderr:
 ┇ load module: ./viztest/sdks/broken-dang ›
 ✘ typecheck viztest-dang X.Xs ERROR
 Error: syntax error: unexpected 'this is not'
-  --> viztest/sdks/broken-dang/main.dang:163:1
+  --> viztest/sdks/broken-dang/main.dang:173:1
      |
- 161 | }
- 162 |
- 163 | this is not dang
+ 171 | }
+ 172 |
+ 173 | this is not dang
        ^^^^^^^^^^^
- 164 |
+ 174 |
      |
 ! syntax error: unexpected 'this is not'
 
