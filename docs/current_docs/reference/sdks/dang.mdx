@@ -573,9 +573,11 @@ deploy(
 
 Choose a [secret provider](../../config/secrets.mdx) available in the calling environment.
 
+Keep the token file outside the workspace. `build` copies workspace files into `/app` even if Git ignores them. Passing the token as a `Secret` to `deploy` cannot prevent a separate plaintext copy from entering the build cache.
+
 ```shell
 dagger api call my-ci deploy --token=env://DEPLOY_TOKEN        # environment variable
-dagger api call my-ci deploy --token=file://./token.txt        # file
+dagger api call my-ci deploy --token="file://$HOME/.config/my-ci/token.txt" # file
 dagger api call my-ci deploy --token="cmd://gh auth token"     # command output
 dagger api call my-ci deploy --token=op://vault/item/field   # 1Password
 dagger api call my-ci deploy --token=vault://secret/foo/bar.token  # HashiCorp Vault
@@ -648,7 +650,7 @@ dagger module client add github.com/shykes/daggerverse/hello@v0.3.0 --sdk=dang -
 dagger module client list --sdk=dang
 ```
 
-`client scope` prints the scope path. By default, `add` selects the deepest enclosing scope. Use `--sdk=dang` to disambiguate when several SDKs share a scope. Supply a module address or an explicit local path such as `../formatter`. An installed workspace name alone won't work.
+`client scope` prints the scope path. `add` selects the deepest matching scope that contains the working directory. Use `--sdk=dang` to disambiguate when several SDKs share a scope. Supply a module address or an explicit local path such as `../formatter`. An installed workspace name alone won't work.
 
 For a Git dependency, append `@<version>` to the repository and optional module path. The version can be a tag, branch or commit. Without a version, Dagger looks for the latest stable release, preferring tags prefixed by the module path. It falls back to the default branch if there is no release.
 
@@ -687,14 +689,19 @@ dagger api call my-ci greeting
 
 ### Update or remove a dependency
 
-Run client commands from the scope shown by `dagger module client list`. Use `--all` with `list` to include other scopes. `update` refreshes lock entries for the selected targets and regenerates their scopes. With no target it updates all clients in the current scope. An explicit version in a target still applies.
+`list` and `update` select every scope that contains the working directory, including parent scopes. Use `--all` with either command to include every scope in the workspace. In both cases, `--sdk=dang` limits the selection to Dang scopes.
+
+Without a target, `update` refreshes all clients in the selected scopes. To update only `hello`, pass the exact `TARGET` from `list`. This refreshes `hello` in every selected scope that records that target. The explicit version `v0.3.0` still applies.
+
+An update can change the selected targets' pins in `dagger.lock`. The Dang SDK regenerates `dagger-module.toml` in each affected scope and writes `dagger.json` if `fat` is enabled.
 
 ```shell
 cd .dagger/modules/my-ci
-dagger module client update --sdk=dang -y
+dagger module client list --sdk=dang
+dagger module client update github.com/shykes/daggerverse/hello@v0.3.0 --sdk=dang -y
 ```
 
-To drop the dependency, first remove the `greeting` function from `main.dang`. From the same directory, pass the exact `TARGET` from `list` to `rm`.
+To drop the dependency, first remove the `greeting` function from `main.dang`. From the same directory, pass the exact `TARGET` from `list` to `rm`. With `--sdk=dang`, `rm` selects the deepest enclosing Dang scope that records the target.
 
 ```shell
 dagger module client rm github.com/shykes/daggerverse/hello@v0.3.0 --sdk=dang -y
@@ -1110,7 +1117,7 @@ Call functions by the install name with `dagger api call my-ci <function>`. Inst
 - **Unknown name in a string.** Dang evaluates `${...}` in interpolated strings. For shell variables, see [Strings](#strings)
 - **Unexpected result in a `Void` function.** Force container execution with `.sync` and end the body with `null`
 - **Changeset not written.** Confirm the diff interactively or supply `-y` to `module init`, client changes and `dagger generate` in headless runs
-- **Missing dependency.** Check the current `dagger module client scope` and `dagger module client list`. The runtime gets the dependency name from `dagger-module.toml`. There is no generated client to import
+- **Missing dependency.** From the module directory, run `dagger module client scope --sdk=dang` and `dagger module client list --sdk=dang`. The runtime gets the dependency name from `dagger-module.toml`. There is no generated client to import
 
 ## Next steps
 
