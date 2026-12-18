@@ -761,6 +761,11 @@ func (r *renderer) renderCall( //nolint: gocyclo
 	// Artifact.items. It carries the list call's field and arguments itself,
 	// so those still come from call (frontendPlain strips a finished step's).
 	sel := r.db.SelectorOf(call)
+	// Compact arguments and plain steps don't pass a span. Look up the
+	// element's span for the name fallback on incomplete traces.
+	if sel.Indexed() && span == nil && !chained && sel.Receiver != "" && r.db.Call(sel.Receiver).GetType() == nil {
+		span = r.db.MostInterestingSpan(call.Digest)
+	}
 
 	var specialTitle bool
 	var elideArgs map[string]struct{}

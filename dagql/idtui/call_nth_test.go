@@ -97,8 +97,8 @@ func TestRenderCallNthFrameAsIndex(t *testing.T) {
 		})
 	}
 
-	// frontendPlain renders a copy of a step's call, without its digest,
-	// and without its arguments once the step is done
+	// frontendPlain renders a copy of a step's call without its arguments
+	// once the step is done
 	entry := db.Calls["xxh3:entry3"]
 	done := &callpbv1.Call{Field: entry.Field, ReceiverDigest: entry.ReceiverDigest, Nth: entry.Nth}
 	require.Equal(t, "Directory.entries[3]", renderNthTestCall(t, db, done, false, false))
@@ -135,6 +135,42 @@ func TestRenderCallNthFrameLateReceiver(t *testing.T) {
 		span := db.Spans.Map[prettyTestSpanID(1)]
 		require.NoError(t, r.renderCall(out, span, span.Call(), "", false, 0, false, nil, false))
 		require.Equal(t, "Artifacts.items[26]: Artifact!", buf.String(), "after %s", digest)
+	}
+}
+
+func TestRenderCallNthFrameMissingType(t *testing.T) {
+	db := nthTestDB()
+	delete(db.Calls, "xxh3:artifacts")
+	untyped := &callpbv1.Call{Digest: "xxh3:artifacts", Field: "artifacts"}
+	payload, err := untyped.Encode()
+	require.NoError(t, err)
+	db.ImportSnapshots([]dagui.SpanSnapshot{{ID: prettyTestSpanID(2), CallDigest: untyped.Digest, CallPayload: payload}})
+	item := db.Calls["xxh3:item26"]
+	require.Equal(t, "Missing.items[26]: Artifact!", renderNthTestCall(t, db, item, false, false))
+
+	// Only the element's span is available to identify the list receiver.
+	id := prettyTestSpanID(1)
+	db.ImportSnapshots([]dagui.SpanSnapshot{{ID: id, Name: "Artifacts.items", CallDigest: item.Digest}})
+	use := widthTestCall(db, "take", "take", widthTestRef("item", item))
+	for _, width := range []int{8, 200} {
+		r := newRenderer(db, -1, dagui.FrontendOpts{}, true)
+		r.enableCallSimplification(width)
+		var buf strings.Builder
+		out := termenv.NewOutput(&buf, termenv.WithProfile(termenv.Ascii))
+		require.NoError(t, r.renderCall(out, nil, use, "", false, 0, false, nil, false))
+		require.Contains(t, buf.String(), "Artifacts.items[26]")
+	}
+	var buf strings.Builder
+	fe := newPlain(&buf, db)
+	defer fe.ticker.Stop()
+	fe.output = termenv.NewOutput(&buf, termenv.WithProfile(termenv.Ascii))
+	fe.Verbosity = dagui.ShowDigestsVerbosity + 1
+	fe.data[id] = &spanData{}
+	for _, done := range []bool{false, true} {
+		buf.Reset()
+		fe.renderStep(db.Spans.Map[id], 0, done)
+		require.Contains(t, buf.String(), "Artifacts@xxh3:artifacts.items[26]")
+		require.Contains(t, buf.String(), " = xxh3:item26")
 	}
 }
 

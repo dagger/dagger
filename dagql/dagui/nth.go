@@ -56,9 +56,10 @@ func (db *DB) SelectorOf(call *callpbv1.Call) Selector {
 // receiver (the list). The list may arrive before its receiver. Use the
 // same name fallback as Span.Base, preferring the list's own span.
 func (db *DB) ListBase(list *callpbv1.Call, element *Span) *callpbv1.Call {
-	if base := db.Call(list.ReceiverDigest); base != nil {
+	if base := db.Call(list.ReceiverDigest); base.GetType() != nil {
 		return base
 	}
+	db.fold.ask(list.Digest, digestCall)
 	for _, span := range db.Intervals[list.Digest] {
 		if base := span.baseFromName(list); base != nil {
 			return base
@@ -69,7 +70,7 @@ func (db *DB) ListBase(list *callpbv1.Call, element *Span) *callpbv1.Call {
 			return base
 		}
 	}
-	return db.MustCall(list.ReceiverDigest)
+	return &callpbv1.Call{Digest: list.ReceiverDigest, Type: &callpbv1.Type{NamedType: "Missing"}}
 }
 
 // NthList returns the list call that call, an nth frame, selects an element
