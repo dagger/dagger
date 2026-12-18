@@ -38,7 +38,7 @@ import (
 
 const (
 	chartPath       = "helm/dagger"
-	helmImage       = "cgr.dev/chainguard/wolfi-base"
+	helmImage       = "cgr.dev/chainguard/wolfi-base:latest@sha256:349d1adbd25aa286f696c7b98fecf82e61949dffb6bc10f408958125ef678464"
 	testEngineImage = "registry.dagger.io/engine:main"
 
 	// diagnosticsReserve is how long before go test's deadline TestInstallK3S
