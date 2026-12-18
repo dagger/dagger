@@ -198,6 +198,25 @@ func (ClientSuite) TestMultiSameTrace(ctx context.Context, t *testctx.T) {
 	require.NotContains(t, out3.String(), c1msg)
 }
 
+// Requiring a provisioned key makes this fail if either side skips the proof.
+func (ClientSuite) TestClientIdentity(ctx context.Context, t *testctx.T) {
+	c := connect(ctx, t)
+	client := engineClientContainer(ctx, t, c, devEngineContainerAsService(devEngineContainer(c))).
+		WithEnvVariable("XDG_STATE_HOME", "/state").
+		WithNewFile("/query.graphql", `{version}`).
+		WithExec([]string{"dagger", "identity"}, core.ContainerWithExecOpts{DisableDaggerInDagger: true})
+	query := []string{"dagger", "api", "query", "--doc", "/query.graphql"}
+	for _, explicit := range []bool{false, true} {
+		run := client
+		if explicit {
+			run = client.WithEnvVariable("DAGGER_IDENTITY", "/state/dagger/identity")
+		}
+		out, err := run.WithExec(query, core.ContainerWithExecOpts{DisableDaggerInDagger: true}).Stdout(ctx)
+		require.NoError(t, err)
+		require.Contains(t, out, "version")
+	}
+}
+
 func (ClientSuite) TestClientStableID(ctx context.Context, t *testctx.T) {
 	c := connect(ctx, t)
 	devEngine := devEngineContainer(c)

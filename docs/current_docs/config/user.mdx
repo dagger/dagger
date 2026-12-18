@@ -56,6 +56,12 @@ Run `dagger identity` to print the public fingerprint of this client. The comman
 
 The first run creates an ML-DSA-44 private key in `$XDG_STATE_HOME/dagger/identity`. The default path on Linux is `~/.local/state/dagger/identity`. Keep this file private. Anyone with a copy can use the same identity.
 
+When the CLI opens a session, a compatible engine asks it to prove that it holds the private key. The engine verifies a signature and records the public fingerprint for that connection. This grants no resource access. Engines can recognize the same client across sessions.
+
+- Without a key, the CLI connects without a verified identity. Connecting never creates a key.
+- With a default key, the CLI can still connect to an older engine without verification.
+- With `DAGGER_IDENTITY`, the connection fails if the engine cannot verify the key.
+
 Dagger rejects a symlink at the default key or its Dagger state directory. On Unix, you must own both. Other users must not have write access to the directory.
 
 File sync excludes the default and configured keys. Searches and recursive exports that cover a key can fail. Other host services, such as commands that run on the client, can still access the key. Connect only to trusted engines.
