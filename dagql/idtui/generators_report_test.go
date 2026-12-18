@@ -13,6 +13,33 @@ import (
 	"github.com/dagger/dagger/dagql/dagui"
 )
 
+func TestRerunFailedGeneratorItem(t *testing.T) {
+	t.Setenv("NO_COLOR", "1")
+	db := dagui.NewDB()
+	start := time.Unix(100, 0)
+	root := prettyTestSpanID(1)
+	item := func(id byte, key string, status codes.Code) dagui.SpanSnapshot {
+		return dagui.SpanSnapshot{
+			ID: prettyTestSpanID(id), TraceID: prettyTestTraceID(), ParentID: root,
+			Name: key, GeneratorName: "dag://#Docs.generate&docs=" + key,
+			StartTime: start, EndTime: start.Add(time.Second), Final: true,
+			Status: sdktrace.Status{Code: status},
+		}
+	}
+	db.ImportSnapshots([]dagui.SpanSnapshot{
+		{ID: root, TraceID: prettyTestTraceID(), Name: "generate", StartTime: start, EndTime: start.Add(time.Second), Final: true},
+		item(2, "ok", codes.Ok),
+		item(3, "a%2Fb", codes.Error),
+	})
+	db.SetPrimarySpan(root)
+	fe := NewWithDB(io.Discard, db)
+	fe.recalculateViewLocked()
+	got := strings.Join(fe.renderRerunSection(nil), "\n")
+	if want := "RUN LOCALLY\n  dagger generate 'dag://#Docs.generate&docs=a%2Fb'"; got != want {
+		t.Fatalf("want %q, got %q", want, got)
+	}
+}
+
 // TestGeneratorsReportSurfacesRuns covers the reveal-independent GENERATORS
 // section: a `dagger generate` run's generator spans surface in the final
 // report -- failed ones with a red row sorted first -- without any span setting

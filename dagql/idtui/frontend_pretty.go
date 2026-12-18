@@ -4914,18 +4914,18 @@ func (fe *frontendPretty) renderSuggestionsSection(zoomed *dagui.Span) []string 
 	return reportSectionLines(out, fe.agentStyle(), "MORE DETAILS", body)
 }
 
-// renderRerunSection prints copy-paste commands to re-run the failed checks,
-// split by intent so the two very different actions read distinctly. For a Cloud
+// renderRerunSection prints copy-paste commands to re-run failed checks
+// and generators, split by intent. For a Cloud
 // trace that ran in Dagger native CI it emits a "RE-RUN IN CI" section ('dagger
 // cloud checks rerun' scoped to the trace's commit) followed by "RUN LOCALLY" ('dagger
-// check'); otherwise it emits just "RUN LOCALLY". The "RUN LOCALLY" section can
+// check' or 'dagger generate'); otherwise it emits just "RUN LOCALLY". The local section can
 // be overridden by FrontendOpts.RerunSuggestion, for consumers that don't have
 // a CLI to run. Only outermost
 // checks are re-runnable, so sub-checks roll up to their root; a collection
 // group is the exception, since each of its items is re-runnable locally. A failed
 // staleness check also gets a "REGENERATE" section ('dagger generate' for its
 // generator), since running the generator is what fixes it. Returns nil when
-// no failed check applies. Controlled by showSuggestions at the call site.
+// no failed check or generator applies. Controlled by showSuggestions at the call site.
 //
 //nolint:gocyclo // one section per rerun kind; splitting obscures the layout
 func (fe *frontendPretty) renderRerunSection(zoomed *dagui.Span) []string {
@@ -5027,7 +5027,17 @@ func (fe *frontendPretty) renderRerunSection(zoomed *dagui.Span) []string {
 		}
 	}
 
-	if len(ciNames) == 0 && len(names) == 0 {
+	// Only direct generator runs are re-runnable here. A staleness check
+	// that failed because its generator errored is not a generate run.
+	var failedGenerators []string
+	if zoomed == nil || zoomed.GeneratorName != "" {
+		for _, n := range fe.reportGenerators() {
+			if n.Failed() && (zoomed == nil || n.Name == zoomed.GeneratorName) {
+				failedGenerators = append(failedGenerators, n.Name)
+			}
+		}
+	}
+	if len(ciNames) == 0 && len(names) == 0 && len(failedGenerators) == 0 {
 		return nil
 	}
 
@@ -5056,11 +5066,17 @@ func (fe *frontendPretty) renderRerunSection(zoomed *dagui.Span) []string {
 		lines = append(lines, reportSectionLines(out, fe.agentStyle(), "RE-RUN IN CI", body)...)
 	}
 
-	if len(names) == 0 {
+	if len(names) == 0 && len(failedGenerators) == 0 {
 		return lines
 	}
 
-	// Run the check locally to reproduce (and then fix) the failure against your
+	// An agent can't answer the apply prompt (see generateChangesetDisposition).
+	generateCmd := "dagger generate"
+	if fe.agentStyle() {
+		generateCmd += " -y"
+	}
+
+	// Run the failed item locally to reproduce the failure against your
 	// working tree. A caller may inject its own vocabulary here (e.g. a tool
 	// call instead of a CLI command) via FrontendOpts.RerunSuggestion.
 	heading := "RUN LOCALLY"
@@ -5068,7 +5084,10 @@ func (fe *frontendPretty) renderRerunSection(zoomed *dagui.Span) []string {
 	for _, name := range names {
 		body = appendCommand(body, "dagger check", name)
 	}
-	if hook := fe.RerunSuggestion; hook != nil {
+	for _, name := range failedGenerators {
+		body = appendCommand(body, generateCmd, name)
+	}
+	if hook := fe.RerunSuggestion; hook != nil && len(names) > 0 {
 		hookHeading, hookBody := hook(names)
 		if hookHeading != "" {
 			heading = hookHeading
@@ -5084,17 +5103,11 @@ func (fe *frontendPretty) renderRerunSection(zoomed *dagui.Span) []string {
 		lines = append(lines, reportSectionLines(out, fe.agentStyle(), heading, body)...)
 	}
 
-	// Run the generators whose staleness checks failed, to fix them. An agent
-	// must choose what to do with the changeset up front (see
-	// generateChangesetDisposition), so spell out applying it.
+	// Run the generators whose staleness checks failed, to fix them.
 	if len(generators) > 0 {
-		cmd := "dagger generate"
-		if fe.agentStyle() {
-			cmd += " -y"
-		}
 		body := make([]string, 0, len(generators))
 		for _, gen := range generators {
-			body = appendCommand(body, cmd, gen)
+			body = appendCommand(body, generateCmd, gen)
 		}
 		if len(lines) > 0 {
 			lines = append(lines, "")
