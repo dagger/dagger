@@ -13,10 +13,9 @@ at the top of each config says what the scenario is and whether the run
 is expected to pass or to violate one named invariant. Expected
 violations are reserved for deliberate mutations that prove a gate can
 fail, and for deliberately accepted model findings.
-`CacheLifecycle_orphaned_lease.cfg` restores the release rule under
-which a completed call's operation and client leases were orphaned when
-its last waiter left through cancellation, and must violate
-`SharedLeaseReleasedWhenRetired`. None
+`CacheLifecycle_orphaned_lease.cfg` restores the rule under which a run
+that publishes nothing never released its operation and client leases,
+and must violate `SharedLeaseReleasedWhenRetired`. None
 is tracked today: every configuration is a green regression check, and
 the `expectedOutcome` map is the authoritative list. (The most
 recently closed findings: `attach_release_reader` — a session's release
@@ -47,7 +46,7 @@ Run the checks (the module is dev-env scoped and deliberately does NOT
 run in CI):
 
 ```sh
-# fast subset (~1 minute): the right default while iterating
+# fast subset (about 2.5 minutes on four cores): the right default while iterating
 dagger --env dev check tla-check:quick
 
 # chosen configurations, expectations enforced
@@ -627,6 +626,11 @@ on a local engine, against this specification:
 | `persist_decline_retire` | `PubReplaceInPlace` without its guard | violates `DeclinedNeverPersisted` | 952,685 | | 51 |
 | `persist_decline_flush` | `Flush` without saving the mark | violates `DeclinedNeverPersisted` | 32,721 | | 3 |
 
+> The counts in the tables above and below were measured before the model
+> followed the run (see [The run lifecycle](#the-run-lifecycle)). Every
+> configuration that has calls has more states now; the re-measured ones are
+> in that section.
+
 **The full suite on this model.** Every configuration in the tla-check
 module's `expectedOutcome` map ran one at a time on the committed
 specification, with the pinned TLC 1.7.4 and 6 workers. Wall seconds
@@ -881,3 +885,112 @@ never armed. A scratch invariant (`tla-check one`), violated when an
 imported row is armed and managed with no offer and no shell, shows the
 armed case too: it is violated under that mutation (depth 6) and holds in
 `part_sources_import` and `part_sources_merge`.
+
+## The run lifecycle
+
+A call that misses the cache starts a **run**: a goroutine (`runCall`) that
+executes the call's function, publishes its result if a waiter is left to
+receive it (`publishRun`), releases what it holds, and wakes its waiters
+(`endRun`). Every caller, the one that started the run included, is a waiter.
+Before this change the model let one waiter publish, as the code did when the
+publication ran in the waiter's `sync.Once`; the model now follows the run.
+
+What the model describes now, and what changed in it:
+
+- A run holds an operation on its producer's session from its start to its
+  end (`CreateOc`, `RunFinishOp`), so that session's cleanup waits for the
+  run. A released session starts no run (`CreateOcRefused`).
+- A waiter that leaves does not stop a publication. The run reads the waiter
+  count when it leaves the index (`PubUnregister`), and if no waiter is left,
+  it releases the hold on the published result itself (`RunReleaseHold`).
+  Otherwise the last waiter to leave does.
+- A waiter can leave at any point, because Go's `select` picks among its ready
+  arms: while the fn runs, while the run publishes, and after the run closed
+  `waitCh`. `WaiterCancel` is that one action; it replaces `WaiterCancel` and
+  `WaiterCancelLate`, which were guarded to the windows the old publisher
+  allowed.
+- A run whose fn fails leaves the index at once (`FnComplete`), so a call that
+  arrives later runs itself. The run releases its leases on every path that
+  publishes nothing (`FnComplete`'s error arms, `FnWindDown`).
+- A canceled executor always ends (`FnWindDown` no longer depends on
+  `ModelNestedCalls`), because the run it belongs to holds an operation on its
+  session.
+- `endRun` has two orders. If the producer's session was released, `waitCh`
+  closes first and the operation ends after, because ending it can start the
+  session's cleanup (`RunEndCloseFirst`, `RunFinishOp`). Otherwise the
+  operation ends first (`RunEndFinishFirst`, `RunClose`). The read of the
+  session and the first step are one action; the session's cleanup is a
+  separate set of actions in either order.
+- The mutation constant `DelegatedReleaseOnly` became `AbandonKeepsLeases`:
+  a run that publishes nothing never releases its leases.
+
+Two steps are merged, each because the gap between them shows nothing the
+model does not already reach:
+
+- `FnComplete` also makes `runCall`'s decision to publish. A fn that is
+  running has a waiter (the last waiter to leave cancels it), so a success is
+  always published. A waiter that leaves in the gap leaves the fn running or
+  the publication under way just as well.
+- `PubUnregister` also sets `published`. There is no foreign waiter yet for
+  the run to decide for between the two.
+
+### Why every state count grew
+
+The model has more reachable states because the run is a thread of its own.
+A publication can now run with no waiter left, so the states of the
+publication, of the run's end and of each waiter's departure combine. With
+waiter cancellation switched off (a measurement, not a configuration),
+`liveness` has 3,351 states, against 36,769 with it, so most of the growth is
+waiters leaving while the run goes on. Restricting a leaving waiter to the
+start and the end of a publication, which its departure does not otherwise
+affect, changes no count: it only removes transitions. The configurations
+that make calls grow by about 2 to 16 times, most of them by 7 to 14; the
+lazy-evaluation ones barely grow.
+
+### Re-measured configurations
+
+TLC 1.7.4, `-workers auto` on four cores of one machine, `-Xmx8g`. The
+before column is the same configuration on the model before the run
+lifecycle. "TLC seconds" is TLC's own wall time.
+
+| Configuration | Outcome | States before | States now | TLC seconds |
+| --- | --- | ---: | ---: | ---: |
+| `lost_cancel` | clean | 45 | 101 | 0 |
+| `orphan_edges` | clean | 538 | 1,472 | 0 |
+| `orphaned_lease` | violates `SharedLeaseReleasedWhenRetired` | 175 | 779 | 0 |
+| `attach_error` | clean | 6,095 | 50,307 | 1 |
+| `lazy_release` | clean | 2,806 | 4,472 | 1 |
+| `lazy_liveness` | clean | 6,977 | 7,079 | 1 |
+| `lazy_stale_cancel` | clean | 28,017 | 28,119 | 1 |
+| `liveness` | clean | 4,941 | 36,769 | 6 |
+| `drain_orphan` | clean | 25,503 | 246,149 | 5 |
+| `attach_error_restart` | clean | 27,978 | 383,728 | 7 |
+| `flush_drained` | clean | 74,948 | 676,464 | 11 |
+| `flush_roundtrip` | clean | 55,370 | 759,310 | 13 |
+| `release_claim_race` | clean | 85,670 | 925,196 | 16 |
+| `drain_nested_call` | clean | 25,503 | 246,149 | 18 |
+| `lazy_parts_liveness` | clean | 145,457 | 145,559 | 21 |
+| `lazy_parts_release` | clean | 424,114 | 425,780 | 32 |
+| `flush_closure` | clean | 148,890 | 2,368,014 | 43 |
+| `flush_inflight` | clean | 269,558 | 2,736,816 | 46 |
+| `release_inflight` | clean | 85,670 | 925,196 | 73 |
+| `recipe_adopt_liveness` | clean | 30,205 | 276,277 | 42 |
+| `persist_decline_adopt` | violates `DeclinedNeverPersisted` | 737,528 | 560,521 | 6 |
+
+`orphaned_lease` and `persist_decline_adopt` stop at their first violation,
+so their counts vary from run to run and are not comparable.
+
+Two configurations did not finish within a 20-minute cap on four cores:
+`attach_error_adoption` (17,010,279 states and 333 seconds in the earlier
+table) and `persist_decline_live` (6,980,920 states and 228 seconds). The
+module returns TLC's output only when TLC exits, so a stopped run leaves no
+progress line and their size is not known; at the growth above they would be
+about ten times larger. The other large configurations (for
+example `attach_release_reader`, `persist`, `persist_liveness`,
+`decode_cancel_liveness`, `release_prune`, `resources` and the import and
+restart ones) were not run on this model. The full suite is required before
+pushing changes under `dagql/tla` unless a selected set is approved.
+
+`Quick` now holds 16 configurations. `release_inflight` (the same scenario as
+`release_claim_race`), `flush_closure` and `flush_inflight` left it, because
+each takes more than 40 seconds now; `orphaned_lease` joined it.

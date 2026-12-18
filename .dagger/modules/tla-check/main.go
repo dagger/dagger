@@ -267,16 +267,14 @@ func (m *TlaCheck) base(source *dagger.Directory) *dagger.Container {
 }
 
 // quickConfigs is the curated cheap subset for Quick: every configuration
-// that finishes in seconds (roughly 100k distinct states or fewer). It
-// catches a spec that stops parsing and registration drift without paying
-// for the big state spaces. Keep it in sync when configurations are added
-// or their costs change materially.
+// that finishes in about half a minute or less on four cores (roughly one
+// million distinct states or fewer). It catches a spec that stops parsing and
+// registration drift without paying for the big state spaces. Keep it in sync
+// when configurations are added or their costs change materially.
 var quickConfigs = []string{
 	"drain_nested_call",
 	"drain_orphan",
-	"flush_closure",
 	"flush_drained",
-	"flush_inflight",
 	"flush_roundtrip",
 	"lazy_liveness",
 	"lazy_parts_liveness",
@@ -286,9 +284,9 @@ var quickConfigs = []string{
 	"liveness",
 	"lost_cancel",
 	"orphan_edges",
+	"orphaned_lease",
 	"attach_error",
 	"attach_error_restart",
-	"release_inflight",
 	"release_claim_race",
 }
 
