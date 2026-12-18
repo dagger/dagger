@@ -8933,10 +8933,12 @@ func (c *Cache) publishRun(oc *ongoingCall) {
 	// Publication runs under the producer's scope too; see the callback.
 	oc.producerClosed = oc.initCompletedResultErr != nil && oc.clientScopeLease.SessionClosing()
 	// The run takes no join from here on, so the foreign waiters it decides for
-	// are those it has now.
+	// are those it has now. A run that declined reuse released every joiner
+	// already, so it decides for none: a claim made for a waiter that is gone
+	// would take an entry for a session that discards the decision.
 	c.retireOngoingCallLocked(oc)
 	var foreign []*foreignWaiter
-	if oc.initCompletedResultErr == nil {
+	if oc.initCompletedResultErr == nil && !oc.persistDecline.isReuseDeclined() {
 		foreign = oc.foreignWaitersLocked()
 	}
 	c.callsMu.Unlock()
@@ -9179,10 +9181,11 @@ func (c *Cache) wait(
 		EmitOTelWait(ctx, oc.execSpanCtx, reason, otelWaitStartNS, time.Now().UnixNano())
 	}
 
-	if completed && fw != nil {
+	if fw != nil && (completed || canceledErr == errRunOwnCall || canceledErr == errJoinedCallDeclinedReuse) {
 		// The select above picks at random among the channels that are ready. A
 		// foreign waiter whose caller was cancelled, or whose session was
-		// released, leaves whatever the run decided for it.
+		// released, leaves with its own error whatever the run decided for it or
+		// released it for, and a release it did not make is not counted.
 		if ctx.Err() != nil {
 			completed = false
 			canceledErr = context.Cause(ctx)

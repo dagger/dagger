@@ -2,8 +2,11 @@ package dagql
 
 import (
 	"context"
+	"errors"
+	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"gotest.tools/v3/assert"
 )
@@ -283,4 +286,123 @@ func TestCacheCrossSessionRunDoesNotExcludeAWaiterItDecidesFor(t *testing.T) {
 	assert.Equal(t, a.res.cacheSharedResult(), b.res.cacheSharedResult())
 	assert.Equal(t, 0, len(f.cache.SharedCallStats().Releases))
 	f.releaseSessions("a", "b")
+}
+
+// A run that declined reuse has released every joiner, so when it publishes it
+// decides for none of them: a claim for a waiter that is about to discard its
+// decision would take an entry for a session that never uses it, and would
+// teach it that session's request. The waiter is held at its wake until the
+// run has been through its decisions, so that it is still among the run's
+// waiters when they are taken.
+func TestCacheCrossSessionRunThatDeclinedReuseDecidesForNoOne(t *testing.T) {
+	t.Parallel()
+
+	f := newCacheTestShare(t, "xdeclined")
+	aReq, bReq := f.request("a"), f.request("b")
+	gate := newCacheTestGate(t)
+	decisionsOver := make(chan struct{})
+	var over sync.Once
+	t.Cleanup(func() { over.Do(func() { close(decisionsOver) }) })
+	var decided []string
+	var mu sync.Mutex
+	f.cache.testBeforeForeignDecision = func(session string) {
+		mu.Lock()
+		defer mu.Unlock()
+		decided = append(decided, session)
+	}
+	f.cache.testAfterForeignDecisions = func(*ongoingCall) { over.Do(func() { close(decisionsOver) }) }
+	f.cache.testAfterWaitSelect = func(bool) {
+		select {
+		case <-decisionsOver:
+		case <-time.After(10 * time.Second):
+			t.Error("the run's decisions did not end")
+		}
+	}
+	produce := func(ctx context.Context) (AnyResult, error) {
+		f.callbacks.Add(1)
+		gate.once.Do(func() { close(gate.started) })
+		<-gate.proceed
+		DeclineReuse(ctx)
+		return f.value(aReq, 1), nil
+	}
+	aDone := f.call(f.ctx("a"), "a", aReq, produce)
+	gate.awaitStarted(t)
+	bDone := f.call(f.ctx("b"), "b", bReq, f.immediate(bReq, 2))
+	f.awaitForeign("a", 1)
+	gate.release()
+
+	assert.NilError(t, f.receive(aDone, "the producer's call").err)
+	b := f.receive(bDone, "the released waiter's call")
+	assert.NilError(t, b.err)
+	assert.Equal(t, 2, cacheTestShareInt(t, b.res), "the released waiter ran its call itself")
+	mu.Lock()
+	assert.Equal(t, 0, len(decided), "a run that declined reuse decides for no one")
+	mu.Unlock()
+	assert.Equal(t, uint64(1), f.cache.SharedCallStats().Releases[sharedReleaseReuseDeclined])
+	f.releaseSessions("a", "b")
+}
+
+// A waiter whose caller was cancelled, or whose session was released, as the run
+// released it leaves with its own error, and is no release: the call it would
+// have run is never made, and the cache counts only the calls that were. The
+// test cancels the waiter as it wakes, so that the release and the departure
+// are both ready whichever the select picks.
+func TestCacheCrossSessionWaiterGoneAsTheRunReleasesItLeavesWithItsOwnError(t *testing.T) {
+	t.Parallel()
+
+	for _, release := range []string{"it binds to its session", "it declines reuse"} {
+		for _, gone := range []string{"caller cancelled", "session released"} {
+			t.Run(release+", "+gone, func(t *testing.T) {
+				t.Parallel()
+
+				f := newCacheTestShare(t, "xgone")
+				aReq, bReq := f.request("a"), f.request("b")
+				first, second := newCacheTestGate(t), newCacheTestGate(t)
+				bCtx, cancelB := context.WithCancelCause(f.ctx("b"))
+				defer cancelB(nil)
+				f.cache.testAfterWaitSelect = func(completed bool) {
+					if completed {
+						return
+					}
+					if gone == "caller cancelled" {
+						cancelB(errors.New("the caller left"))
+					} else {
+						assert.Check(t, f.cache.ReleaseSession(f.ctx("b"), "b"))
+					}
+				}
+				produce := func(ctx context.Context) (AnyResult, error) {
+					f.callbacks.Add(1)
+					first.once.Do(func() { close(first.started) })
+					<-first.proceed
+					if release == "it declines reuse" {
+						DeclineReuse(ctx)
+					} else {
+						BindToSession(ctx)
+					}
+					second.once.Do(func() { close(second.started) })
+					<-second.proceed
+					return f.value(aReq, 1), nil
+				}
+				aDone := f.call(f.ctx("a"), "a", aReq, produce)
+				first.awaitStarted(t)
+				bDone := f.call(bCtx, "b", bReq, f.mustNotRun)
+				f.awaitForeign("a", 1)
+				first.release()
+				second.awaitStarted(t)
+
+				b := f.receive(bDone, "the waiter that left as it was released")
+				assert.Assert(t, b.res == nil, "a caller that is gone got a result")
+				if gone == "caller cancelled" {
+					assert.ErrorContains(t, b.err, "the caller left")
+				} else {
+					assert.Assert(t, errors.Is(b.err, ErrCacheSessionReleased), "got %v", b.err)
+				}
+				assert.Equal(t, 0, len(f.cache.SharedCallStats().Releases), "a waiter that left is not a release")
+				second.release()
+				assert.NilError(t, f.receive(aDone, "the producer's call").err)
+				assert.Equal(t, int32(1), f.callbacks.Load())
+				f.releaseSessions("a", "b")
+			})
+		}
+	}
 }
