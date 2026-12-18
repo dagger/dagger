@@ -42,6 +42,35 @@ func (r *EngineDev) WithGraphQLQuery(q *querybuilder.Selection) *EngineDev {
 	}
 }
 
+// What the newest release generates stays up to date after an upgrade to this
+// source's engine and CLI, but for the differences that a patch in
+// .dagger/accepted/all-sdks-upgrade accepts and an unreleased release-note
+// entry names. The release is the newest below internal/version/VERSION, as
+// for test-released-schema.
+func (r *EngineDev) AllSDKsUpgrade(ws *Workspace) *Check { // engine-dev (../../all_sdks_upgrade.go:131:1)
+	assertNotNil("ws", ws)
+	q := r.query.Select("allSdksUpgrade")
+	q = q.Arg("ws", ws)
+
+	return new(Check).WithGraphQLQuery(q)
+}
+
+// The changes that this source's engine and CLI make to what the newest
+// release generates, from the result of the patches already accepted: the
+// patch that accepts them is their asPatch. The release's CLI and engine make
+// a workspace with the dagger.io/sdk modules of seven SDKs at their newest
+// versions, a Dang module greetings, and a module of each SDK with a client of
+// greetings, whose function greet calls greetings.hello and whose function
+// mount mounts the workspace in a container. This source's CLI and engine call
+// greet and mount in each module, then regenerate the workspace.
+func (r *EngineDev) AllSDKsUpgradeChanges(ws *Workspace) *Changeset { // engine-dev (../../all_sdks_upgrade.go:182:1)
+	assertNotNil("ws", ws)
+	q := r.query.Select("allSdksUpgradeChanges")
+	q = q.Arg("ws", ws)
+
+	return new(Changeset).WithGraphQLQuery(q)
+}
+
 // The engine's source as cli-dev takes it: what a CLI of this source is built
 // from. A CLI is built from it, rather than from cli-dev's default path, so
 // that a check that builds one holds the source.

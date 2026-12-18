@@ -349,7 +349,7 @@ targetVersion = "v1.0.0-beta.27"
 
 [sdks.go.scopes.".dagger/modules/engine-dev"]
 is-module = true
-clients = ["./.dagger/modules/cli-dev", "github.com/dagger/go@v0.7.0", "github.com/dagger/wolfi@fdec349f9aad840f2853bc2e6534f2555788da04", "./.dagger/modules/engine-dev/notify", "./.dagger/modules/qemu", "./.dagger/modules/sshfs", "./.dagger/modules/cni-plugins", "./.dagger/modules/tini", "./.dagger/modules/python-client-payload"]
+clients = ["./.dagger/modules/changie", "./.dagger/modules/cli-dev", "github.com/dagger/go@v0.7.0", "github.com/dagger/wolfi@fdec349f9aad840f2853bc2e6534f2555788da04", "./.dagger/modules/engine-dev/notify", "./.dagger/modules/qemu", "./.dagger/modules/sshfs", "./.dagger/modules/cni-plugins", "./.dagger/modules/tini", "./.dagger/modules/python-client-payload"]
 
 [sdks.go.scopes.".dagger/modules/engine-dev".settings]
 dangEntrypoint = true

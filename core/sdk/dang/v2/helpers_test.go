@@ -584,7 +584,7 @@ func TestDangLocalValueBindings(t *testing.T) {
 			return dang.RunDir(ctx, dir, false)
 		},
 	}
-	localBindings := func(t *testing.T, load dangSourceRunner, files map[string]string) []string {
+	localBindings := func(t *testing.T, load dangSourceRunner, files map[string]string, preludeTypes bool) []string {
 		t.Helper()
 		dir := t.TempDir()
 		writeDangFilesIn(t, dir, files)
@@ -592,7 +592,7 @@ func TestDangLocalValueBindings(t *testing.T) {
 		require.NoError(t, err)
 		var names []string
 		for _, binding := range env.Bindings(dang.PublicVisibility) {
-			if isDangLocalValueBinding(env, binding.Key) {
+			if isDangLocalValueBinding(env, binding.Key, preludeTypes) {
 				names = append(names, binding.Key)
 			}
 		}
@@ -614,7 +614,7 @@ func TestDangLocalValueBindings(t *testing.T) {
 						"union Either = Widget | Probe\n\n" +
 						"pub topFn(x: Int!): Int! { x }\n",
 					"b.dang": "type Other implements Greeter {\n  pub greet(name: String!): String! { \"hi\" }\n}\n",
-				}))
+				}, false))
 		})
 
 		// The module's scope records the variable as the module's own, by its
@@ -627,7 +627,18 @@ func TestDangLocalValueBindings(t *testing.T) {
 				[]string{"Thing"},
 				localBindings(t, load, map[string]string{
 					"main.dang": "type Thing {\n  pub name: String! { \"thing\" }\n}\n\nlet LocalDateTime: Int! = 1 + 2\n",
-				}))
+				}, false))
+		})
+
+		// A module that declares an engine version before v1.0.0-beta.34
+		// keeps the prelude's types, as the engines of those versions served it.
+		t.Run(name+"/prelude types before v1.0.0-beta.34", func(t *testing.T) {
+			t.Parallel()
+			names := localBindings(t, load, map[string]string{
+				"main.dang": "type Thing {\n  pub name: String! { \"thing\" }\n}\n",
+			}, true)
+			require.Contains(t, names, "Thing")
+			require.Contains(t, names, "LocalDateTime")
 		})
 	}
 }

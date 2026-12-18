@@ -43,6 +43,8 @@ type functionSpec struct {
 
 var functions = []functionSpec{
 	{Name: "engineDev", Receiver: "EngineDev", FnName: "", Args: map[string]argumentSpec{"ws": {Required: false, Default: "", Encoding: "string"}, "subnetNumber": {Required: false, Default: "90", Encoding: "json"}, "clientDockerConfig": {Required: false, Default: "", Encoding: "string"}, "vcsCommit": {Required: false, Default: "", Encoding: "string"}, "vcsDirty": {Required: false, Default: "", Encoding: "json"}}},
+	{Name: "allSdksUpgrade", Receiver: "EngineDev", FnName: "AllSdksUpgrade", Args: map[string]argumentSpec{"ws": {Required: false, Default: "", Encoding: "string"}}},
+	{Name: "allSdksUpgradeChanges", Receiver: "EngineDev", FnName: "AllSdksUpgradeChanges", Args: map[string]argumentSpec{"ws": {Required: false, Default: "", Encoding: "string"}}},
 	{Name: "clisource", Receiver: "EngineDev", FnName: "CLISource", Args: map[string]argumentSpec{}},
 	{Name: "container", Receiver: "EngineDev", FnName: "Container", Args: map[string]argumentSpec{"platform": {Required: false, Default: "", Encoding: "string"}, "gpuSupport": {Required: false, Default: "", Encoding: "json"}, "version": {Required: false, Default: "", Encoding: "string"}}},
 	{Name: "engineConstants", Receiver: "EngineDev", FnName: "EngineConstants", Args: map[string]argumentSpec{}},

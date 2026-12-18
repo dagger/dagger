@@ -32,6 +32,19 @@ type Entrypoint implements ModuleEntrypoint {
     [
       typeDef.withObject("EngineDev", description: "Builds the engine and the CLI from the workspace's source, and runs them:\nthe engine container, an engine service, and client containers of it", sourceMap: sourceMap("main.go", 148, 6))
         .withFunction(
+          function("AllSdksUpgrade", typeDef.withKind(TypeDefKind.VOID_KIND).withOptional(true))
+            .withDescription("What the newest release generates stays up to date after an upgrade to this\nsource's engine and CLI, but for the differences that a patch in\n.dagger/accepted/all-sdks-upgrade accepts and an unreleased release-note\nentry names. The release is the newest below internal/version/VERSION, as\nfor test-released-schema.")
+            .withSourceMap(sourceMap("all_sdks_upgrade.go", 131, 1))
+            .withCheck
+            .withArg("ws", typeDef.withObject("Workspace"), sourceMap: sourceMap("all_sdks_upgrade.go", 131, 59))
+        )
+        .withFunction(
+          function("AllSdksUpgradeChanges", typeDef.withObject("Changeset"))
+            .withDescription("The changes that this source's engine and CLI make to what the newest\nrelease generates, from the result of the patches already accepted: the\npatch that accepts them is their asPatch. The release's CLI and engine make\na workspace with the dagger.io/sdk modules of seven SDKs at their newest\nversions, a Dang module greetings, and a module of each SDK with a client of\ngreetings, whose function greet calls greetings.hello and whose function\nmount mounts the workspace in a container. This source's CLI and engine call\ngreet and mount in each module, then regenerate the workspace.")
+            .withSourceMap(sourceMap("all_sdks_upgrade.go", 182, 1))
+            .withArg("ws", typeDef.withObject("Workspace"), sourceMap: sourceMap("all_sdks_upgrade.go", 182, 66))
+        )
+        .withFunction(
           function("CLISource", typeDef.withObject("Directory"))
             .withDescription("The engine's source as cli-dev takes it: what a CLI of this source is built\nfrom. A CLI is built from it, rather than from cli-dev's default path, so\nthat a check that builds one holds the source.")
             .withSourceMap(sourceMap("clidev.go", 31, 1))

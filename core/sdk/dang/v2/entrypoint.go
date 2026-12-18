@@ -683,7 +683,7 @@ func findModuleEntrypoint(env dang.ValueScope) (string, error) {
 
 	var matches []string
 	for _, binding := range env.Bindings(dang.PublicVisibility) {
-		if !isDangLocalValueBinding(env, binding.Key) {
+		if !isDangLocalValueBinding(env, binding.Key, false) {
 			continue
 		}
 		constructor, ok := binding.Value.(*dang.ConstructorFunction)
