@@ -1272,6 +1272,98 @@ func TestGitTreeFilesAsksOnlyAboutTheObjectsItFetches(t *testing.T) {
 	require.ElementsMatch(t, []string{oids["missing.txt"], oids["dir/also-missing.txt"]}, lacking)
 }
 
+// TestGitTreeFilesLoadsContentsByObjectID asserts what a workspace's plan gets
+// when it reads files by their object IDs, as __sparseFiles reads them, rather
+// than from the mirror: the bytes the mirror holds for each file, in one load
+// of the files it asks for, with nothing loaded twice and no mirror held.
+//
+// The bytes are not a given. checkout-index applies the attributes of the
+// files it writes, and cat-file blob doesn't, so a tree whose attributes say
+// `* text eol=crlf` writes a file with CRLF line ends when its .gitattributes is
+// written along with it. The list the plan sends holds only the files it asks
+// for, so none is converted.
+func TestGitTreeFilesLoadsContentsByObjectID(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	source := historyRepo(t, "sha1")
+	for p, content := range map[string]string{
+		".gitattributes":         "* text eol=crlf\n",
+		"dagger.toml":            "name = \"ws\"\nsource = \"mod\"\n",
+		"mod/dagger-module.toml": "name = \"mod\"\nsdk = \"go\"\n",
+		"mod/other.txt":          "not asked for\n",
+	} {
+		require.NoError(t, os.MkdirAll(filepath.Join(source, filepath.Dir(p)), 0o755))
+		require.NoError(t, os.WriteFile(filepath.Join(source, p), []byte(content), 0o644))
+	}
+	require.NoError(t, os.Symlink("dagger.toml", filepath.Join(source, "link.toml")))
+	gitMirrorTestRun(t, source, "add", "-A")
+	gitMirrorTestRun(t, source, "commit", "-m", "base")
+	sha := gitMirrorTestRun(t, source, "rev-parse", "HEAD")
+
+	git := gitutil.NewEngineGitCLI(gitutil.WithGitDir(filepath.Join(source, ".git")))
+	files, err := LoadGitTreeFiles(ctx, &RemoteGitRepository{URL: &gitutil.GitURL{Scheme: "file", Path: source}}, git, sha)
+	require.NoError(t, err)
+	oid := func(p string) string { return gitMirrorTestRun(t, source, "rev-parse", sha+":"+p) }
+
+	// What the mirror gives is what Read returned before files were loaded.
+	asked := []string{"dagger.toml", "mod/dagger-module.toml"}
+	want := map[string][]byte{}
+	for _, p := range asked {
+		want[p], err = files.Read(ctx, p)
+		require.NoError(t, err)
+		require.NotContains(t, string(want[p]), "\r")
+	}
+
+	// The write that loads one list, the same one __sparseFiles runs.
+	var loads [][]string
+	written := func(list []string) GitFileReader {
+		root := t.TempDir()
+		require.NoError(t, writeSparseFiles(ctx, git, root, list, nil))
+		return func(_ context.Context, p string) ([]byte, error) {
+			return os.ReadFile(filepath.Join(root, gitSparseTreeDir, p))
+		}
+	}
+	files.git = nil
+	files.load = func(_ context.Context, list []string) (GitFileReader, error) {
+		loads = append(loads, list)
+		return written(list), nil
+	}
+
+	_, err = files.Read(ctx, "dagger.toml")
+	require.ErrorContains(t, err, "weren't loaded", "a file is read after it is loaded")
+
+	// A symlink and a path the tree doesn't have have nothing to load; the
+	// others are loaded in one request, as the list a read of them would send.
+	require.NoError(t, files.Fetch(ctx, []string{"mod/dagger-module.toml", "link.toml", "no/such/path", "dagger.toml", "dagger.toml"}))
+	// The list is sorted as a read's is, by what each entry says.
+	require.Equal(t, [][]string{slices.Sorted(slices.Values([]string{
+		gitModeFile + " " + oid("dagger.toml") + " dagger.toml",
+		gitModeFile + " " + oid("mod/dagger-module.toml") + " mod/dagger-module.toml",
+	}))}, loads)
+	for _, p := range asked {
+		got, err := files.Read(ctx, p)
+		require.NoError(t, err)
+		require.Equal(t, string(want[p]), string(got), p)
+	}
+	_, err = files.Read(ctx, "link.toml")
+	require.Error(t, err, "a symlink's contents are its target, which a loaded file can't give")
+
+	// What was loaded isn't loaded again.
+	require.NoError(t, files.Fetch(ctx, asked))
+	require.Len(t, loads, 1)
+
+	// The difference this guards: with the attribute file among the files
+	// written, the same objects are written with CRLF line ends.
+	converted := written([]string{
+		gitModeFile + " " + oid(".gitattributes") + " .gitattributes",
+		gitModeFile + " " + oid("dagger.toml") + " dagger.toml",
+	})
+	got, err := converted(ctx, "dagger.toml")
+	require.NoError(t, err)
+	require.Contains(t, string(got), "\r\n")
+	require.NotEqual(t, string(want["dagger.toml"]), string(got))
+}
+
 // TestGitSparseDirs asserts the plan of a sparse tree's directories: every
 // directory of the tree, each once, each after its parent.
 func TestGitSparseDirs(t *testing.T) {

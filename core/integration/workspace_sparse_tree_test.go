@@ -711,7 +711,9 @@ func requireWorkspaceListsMatch(ctx context.Context, t *testctx.T, c *dagger.Cli
 // for a workspace named by its full commit SHA, as CI names one; and that a read
 // of a file the commit changed reads the new commit's file. Two sessions of one
 // engine read the workspace, at base and then at moved, and the engine reports
-// each read's cache outcome to Cloud.
+// each read's cache outcome to Cloud. The reads by object ID that loading the
+// workspace makes, for the plan of its lists and for its sparse tree, are told
+// from the workspace's own reads by the span they are made under.
 func (WorkspaceSuite) TestGitWorkspaceSparseReadsAcrossCommits(ctx context.Context, t *testctx.T) {
 	c := connect(ctx, t)
 
@@ -764,11 +766,19 @@ func (WorkspaceSuite) TestGitWorkspaceSparseReadsAcrossCommits(ctx context.Conte
 	require.Equal(t, "moved\n", atMoved.CurrentWorkspace.Changed.File.Contents, "a read of a file the commit changed must read the new commit's file")
 
 	type span struct {
-		Session string            `json:"session"`
-		Name    string            `json:"name"`
-		Attrs   map[string]string `json:"attrs"`
+		SpanID   string            `json:"spanID"`
+		ParentID string            `json:"parentID"`
+		Session  string            `json:"session"`
+		Name     string            `json:"name"`
+		Attrs    map[string]string `json:"attrs"`
 	}
 	spans := readTelemetrySplitLines[span](ctx, t, cloud, "v1/traces.json.spans")
+	// A span is on a line when it starts and on another when it ends, and a
+	// span names its parent by its ID.
+	spanName := map[string]string{}
+	for _, s := range spans {
+		spanName[s.SpanID] = s.Name
+	}
 	// Both sessions run under the test's trace. The engine names each span's
 	// session, and parsing each session's workspace ref names its commit.
 	commitOf := map[string]string{}
@@ -779,25 +789,43 @@ func (WorkspaceSuite) TestGitWorkspaceSparseReadsAcrossCommits(ctx context.Conte
 			}
 		}
 	}
+	// The cache outcomes of the reads by object ID, by the span each is made
+	// under: the workspace's own reads (Workspace.directory) and the loads of
+	// the plan of its lists (GitRef.__sparseWorkspaceLists). A read made under
+	// another span fails the test, so that none drops out of these silently.
 	outcomes := map[string][]string{}
+	planOutcomes := map[string][]string{}
 	// the routes of the workspace's reads that were answered
 	routes := map[string][]string{}
 	for _, s := range spans {
 		sha := commitOf[s.Session]
 		switch {
 		case s.Name == "GitRepository.__sparseFiles" && s.Attrs["dagger.io/cache.outcome"] != "":
-			outcomes[sha] = append(outcomes[sha], s.Attrs["dagger.io/cache.outcome"])
+			outcome := s.Attrs["dagger.io/cache.outcome"]
+			switch parent := spanName[s.ParentID]; parent {
+			case "Workspace.directory":
+				outcomes[sha] = append(outcomes[sha], outcome)
+			case "GitRef.__sparseWorkspaceLists":
+				planOutcomes[sha] = append(planOutcomes[sha], outcome)
+			default:
+				require.Failf(t, "a read by object ID is made under a span the test does not know", "%q is under %q", s.Name, parent)
+			}
 		case s.Name == "Workspace.directory" && s.Attrs["dagger.io/cache.outcome"] == "hit":
 			routes[sha] = append(routes[sha], s.Attrs["dagger.io/cache.hit.route"])
 		}
 	}
-	t.Logf("sparse read outcomes: base %v, moved %v, other %v; answered reads: base %v, moved %v", outcomes[base], outcomes[moved], outcomes[""], routes[base], routes[moved])
+	t.Logf("sparse read outcomes: base %v, moved %v, other %v; the plan's loads: base %v, moved %v; answered reads: base %v, moved %v", outcomes[base], outcomes[moved], outcomes[""], planOutcomes[base], planOutcomes[moved], routes[base], routes[moved])
 	require.NotEmpty(t, outcomes[base], "the first session's reads must be found by their session")
 	require.NotEmpty(t, outcomes[moved], "the second session's reads must be found by their session")
 	require.NotContains(t, outcomes[base], "hit", "the first session's reads have nothing to reuse")
 	require.NotContains(t, routes[base], "digest", "the first session's reads have nothing to reuse")
 	require.Contains(t, routes[moved], "digest", "a read of files the commit didn't change must be found by the files it selects, as at the commit before")
 	require.Equal(t, []string{"executed"}, outcomes[moved], "only the read of a file the commit changed makes a sparse tree, which it makes again")
+	// Loading the workspace reads its config files by object ID. The plan's loads
+	// at base have nothing to reuse, and moved changed none of the files they
+	// read, so base's loads answer both.
+	require.Equal(t, []string{"executed", "executed"}, planOutcomes[base], "the plan's two loads, of the config files and of the config they include, have nothing to reuse")
+	require.Equal(t, []string{"hit", "hit"}, planOutcomes[moved], "base's loads answer the plan's two at moved, which changed none of the files they read")
 }
 
 // TestGitWorkspaceFullReadsStayInsideAfterASparseRead asserts that a read of
