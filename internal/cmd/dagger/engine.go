@@ -416,6 +416,20 @@ func finalizeEngineParams(ctx context.Context, params client.Params) (client.Par
 		}
 	}
 
+	params.EngineWaitCallback = func(line string) {
+		if silent {
+			// A silent run shows no log of its spans and has no diagnostics
+			// stream, and a program that runs the CLI as its session, such as
+			// an SDK, tells its user only what the CLI wrote to stderr while
+			// it waited. So the line goes to stderr, as xReleaseLogLine's do.
+			fmt.Fprintln(stderr, line)
+			return
+		}
+		// The diagnostics stream shows it in the TUI while one draws on the
+		// terminal, and on stderr otherwise.
+		slog.Warn(line)
+	}
+
 	// Engine telemetry goes everywhere this process's own does, but back to
 	// the engine through local telemetry.
 	spanProcessors := telemetry.SpanProcessors
