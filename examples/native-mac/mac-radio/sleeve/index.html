@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Mac Radio · Morning broadcast</title>
+<style>
+  :root { color-scheme: dark; font: 100%/1.5 "Avenir Next", system-ui, sans-serif; }
+  * { box-sizing: border-box; }
+  body { margin: 0; min-height: 100svh; display: grid; place-items: center; background: #17201d; color: #f4f0de; }
+  main { width: min(35rem, 90vw); padding: clamp(1.5rem, 6vw, 3.5rem); border: 1px solid #53605b; border-radius: 1rem; background: #202d27; box-shadow: 0 1rem 3rem #1118; }
+  header { display: flex; align-items: center; justify-content: space-between; border-bottom: 1px solid #677168; padding-bottom: .8rem; font: .85rem/1.5 ui-monospace, monospace; }
+  .lamp { color: #ffd793; }
+  h1 { font-size: clamp(3.25rem, 13vw, 6.5rem); line-height: .9; letter-spacing: -.07em; margin: 2.5rem 0 1.25rem; }
+  .dial { height: 2.25rem; position: relative; background: repeating-linear-gradient(90deg, #d7d7b7 0 1px, transparent 1px .6rem) bottom / 100% 45% no-repeat; border-bottom: 2px solid #c0c5a9; }
+  .dial::after { content: ""; position: absolute; left: 63%; height: 100%; width: 3px; background: #ff9b56; }
+  h2 { font-size: 1.2rem; font-weight: 500; margin: 1.8rem 0 .8rem; }
+  audio { display: block; width: 100%; }
+</style>
+<main>
+  <header><span>MAC RADIO</span><span class="lamp">● &nbsp;RECORDED</span></header>
+  <h1>Morning<br>broadcast</h1>
+  <div class="dial" aria-hidden="true"></div>
+  <h2>Play the bulletin</h2>
+  <audio controls preload="metadata" aria-label="Morning broadcast" src="on-air.m4a"></audio>
+</main>
+</html>

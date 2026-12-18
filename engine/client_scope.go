@@ -160,7 +160,10 @@ type ClientScope struct {
 	// Like the two fields above, InertAttachables is not on the wire, so the
 	// JSON snapshot drops it: without this, every request of a host-inert
 	// client would see metadata claiming it has a host.
-	inertAttachables bool
+	inertAttachables         bool
+	macProvisioningAuthority string
+	useMacProvisioning       func(context.Context) error
+	nativeMacAncestor        bool
 	// callerAgent is ClientMetadata.CallerAgent, also off the wire: shared,
 	// not copied, as the agent result is immutable.
 	callerAgent any
@@ -213,6 +216,34 @@ func (scope ClientScope) CallerAgent() any { return scope.callerAgent }
 
 func (scope ClientScope) Lease() *ClientLifecycleLease { return scope.lease }
 
+// WithMacProvisioningAuthority binds the server-verified Mac owner to this scope.
+func (scope ClientScope) WithMacProvisioningAuthority(authority string) ClientScope {
+	scope.macProvisioningAuthority = authority
+	return scope
+}
+
+func (scope ClientScope) MacProvisioningAuthority() string {
+	if !scope.lease.Held() || scope.lease.SessionClosed() {
+		return ""
+	}
+	return scope.macProvisioningAuthority
+}
+
+// WithMacProvisioningRoute links cache hits to enclosing execs and records
+// whether one of them may already hold a VM.
+func (scope ClientScope) WithMacProvisioningRoute(use func(context.Context) error, nativeAncestor bool) ClientScope {
+	scope.useMacProvisioning = use
+	scope.nativeMacAncestor = nativeAncestor
+	return scope
+}
+
+func (scope ClientScope) RecordMacProvisioningUse(ctx context.Context) error {
+	if scope.MacProvisioningAuthority() != "" && scope.useMacProvisioning != nil {
+		return scope.useMacProvisioning(ctx)
+	}
+	return nil
+}
+
 // Metadata returns an independent copy of the scope's sealed metadata.
 func (scope ClientScope) Metadata() (*ClientMetadata, error) {
 	if len(scope.metadata) == 0 {
@@ -244,15 +275,18 @@ func (scope ClientScope) Clone(kind ClientLeaseKind, ownerID string) (ClientScop
 		return ClientScope{}, err
 	}
 	return ClientScope{
-		sessionID:             scope.sessionID,
-		clientID:              scope.clientID,
-		metadata:              scope.metadata,
-		useRecipeIDsByDefault: scope.useRecipeIDsByDefault,
-		sdkEntrypoint:         scope.sdkEntrypoint,
-		inertAttachables:      scope.inertAttachables,
-		callerAgent:           scope.callerAgent,
-		lineageAgent:          scope.lineageAgent,
-		lease:                 lease,
+		sessionID:                scope.sessionID,
+		clientID:                 scope.clientID,
+		metadata:                 scope.metadata,
+		useRecipeIDsByDefault:    scope.useRecipeIDsByDefault,
+		sdkEntrypoint:            scope.sdkEntrypoint,
+		inertAttachables:         scope.inertAttachables,
+		macProvisioningAuthority: scope.macProvisioningAuthority,
+		useMacProvisioning:       scope.useMacProvisioning,
+		nativeMacAncestor:        scope.nativeMacAncestor,
+		callerAgent:              scope.callerAgent,
+		lineageAgent:             scope.lineageAgent,
+		lease:                    lease,
 	}, nil
 }
 
@@ -274,15 +308,18 @@ func (scope ClientScope) Delegate(kind ClientLeaseKind, ownerID string) (ClientS
 		return ClientScope{}, err
 	}
 	return ClientScope{
-		sessionID:             scope.sessionID,
-		clientID:              scope.clientID,
-		metadata:              scope.metadata,
-		useRecipeIDsByDefault: scope.useRecipeIDsByDefault,
-		sdkEntrypoint:         scope.sdkEntrypoint,
-		inertAttachables:      scope.inertAttachables,
-		callerAgent:           scope.callerAgent,
-		lineageAgent:          scope.lineageAgent,
-		lease:                 lease,
+		sessionID:                scope.sessionID,
+		clientID:                 scope.clientID,
+		metadata:                 scope.metadata,
+		useRecipeIDsByDefault:    scope.useRecipeIDsByDefault,
+		sdkEntrypoint:            scope.sdkEntrypoint,
+		inertAttachables:         scope.inertAttachables,
+		macProvisioningAuthority: scope.macProvisioningAuthority,
+		useMacProvisioning:       scope.useMacProvisioning,
+		nativeMacAncestor:        scope.nativeMacAncestor,
+		callerAgent:              scope.callerAgent,
+		lineageAgent:             scope.lineageAgent,
+		lease:                    lease,
 	}, nil
 }
 

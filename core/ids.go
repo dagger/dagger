@@ -64,6 +64,7 @@ type GitRefID = dagql.ID[*GitRef]
 
 type GitCommitID = dagql.ID[*GitCommit]
 
+type MacProviderID = dagql.ID[*MacProvider]
 type ContainerRegistryAuthProviderID = dagql.ID[*ContainerRegistryAuthProvider]
 
 type GitHTTPAuthProviderID = dagql.ID[*GitHTTPAuthProvider]

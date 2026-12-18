@@ -23,7 +23,7 @@ class Host extends Client\AbstractObject implements Client\IdAble, Node
     }
 
     /**
-     * The current client's git-auth and registry-auth sockets. Only give these endpoints to trusted code. Each endpoint can read credentials from its host provider.
+     * The current client's git-auth, mac and registry-auth sockets. Only give these endpoints to trusted code. The auth endpoints can read credentials. The mac endpoint grants VM execution and terminal access.
      */
     public function providers(): Service
     {
@@ -132,5 +132,46 @@ class Host extends Client\AbstractObject implements Client\IdAble, Node
         $innerQueryBuilder = new \Dagger\Client\QueryBuilder('containerImage');
         $innerQueryBuilder->setArgument('name', $name);
         return new \Dagger\Container($this->client, $this->queryBuilderChain->chain($innerQueryBuilder));
+    }
+
+    /**
+     * List VM reservations on the current client's host and report any inventory warnings.
+     */
+    public function machineInventory(): HostMachineInventory
+    {
+        $innerQueryBuilder = new \Dagger\Client\QueryBuilder('machineInventory');
+        return new \Dagger\HostMachineInventory($this->client, $this->queryBuilderChain->chain($innerQueryBuilder));
+    }
+
+    /**
+     * Inspect a VM reservation on the current client's host.
+     */
+    public function machine(string $name): HostMachine
+    {
+        $innerQueryBuilder = new \Dagger\Client\QueryBuilder('machine');
+        $innerQueryBuilder->setArgument('name', $name);
+        return new \Dagger\HostMachine($this->client, $this->queryBuilderChain->chain($innerQueryBuilder));
+    }
+
+    /**
+     * Read VM capacity from the current client's host.
+     */
+    public function machineCapacity(): HostMachineCapacity
+    {
+        $innerQueryBuilder = new \Dagger\Client\QueryBuilder('machineCapacity');
+        return new \Dagger\HostMachineCapacity($this->client, $this->queryBuilderChain->chain($innerQueryBuilder));
+    }
+
+    /**
+     * Stop a VM reservation on the current client's host.
+     */
+    public function stopMachine(string $name, ?bool $force = false): void
+    {
+        $leafQueryBuilder = new \Dagger\Client\QueryBuilder('stopMachine');
+        $leafQueryBuilder->setArgument('name', $name);
+        if (null !== $force) {
+        $leafQueryBuilder->setArgument('force', $force);
+        }
+        $this->queryLeaf($leafQueryBuilder, 'stopMachine');
     }
 }

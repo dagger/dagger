@@ -51,6 +51,11 @@ const (
 )
 
 type Service struct {
+	// MacDesktop describes the machine whose screen-sharing port this service exposes.
+	MacDesktop          *Mac
+	MacDesktopAffinity  string
+	MacDesktopContainer dagql.ObjectResult[*MacContainer]
+
 	// A custom hostname set by the user.
 	CustomHostname string
 
@@ -101,6 +106,9 @@ var _ dagql.PersistedObjectDecoder = (*Service)(nil)
 var _ dagql.HasDependencyResults = (*Service)(nil)
 
 type persistedServicePayload struct {
+	MacDesktop                    *persistedMac                 `json:"macDesktop,omitempty"`
+	MacDesktopAffinity            string                        `json:"macDesktopAffinity,omitempty"`
+	MacDesktopContainerResultID   uint64                        `json:"macDesktopContainerResultID,omitempty"`
 	CustomHostname                string                        `json:"customHostname,omitempty"`
 	ContainerResultID             uint64                        `json:"containerResultID,omitempty"`
 	Args                          []string                      `json:"args,omitempty"`
@@ -139,6 +147,7 @@ func (svc *Service) EncodePersistedObject(ctx context.Context, enc *dagql.Persis
 		return dagql.PersistedObjectEncoding{}, fmt.Errorf("encode persisted service: nil service")
 	}
 	payload := persistedServicePayload{
+		MacDesktopAffinity:            svc.MacDesktopAffinity,
 		CustomHostname:                svc.CustomHostname,
 		Args:                          slices.Clone(svc.Args),
 		ExperimentalPrivilegedNesting: svc.ExperimentalPrivilegedNesting,
@@ -151,7 +160,20 @@ func (svc *Service) EncodePersistedObject(ctx context.Context, enc *dagql.Persis
 		TunnelAllInterfaces:           svc.TunnelAllInterfaces,
 		HostSockets:                   make([]persistedServiceHostSocket, 0, len(svc.HostSockets)),
 	}
+	if svc.MacDesktop != nil {
+		desktop, err := svc.MacDesktop.persisted(enc)
+		if err != nil {
+			return dagql.PersistedObjectEncoding{}, err
+		}
+		payload.MacDesktop = &desktop
+	}
 	var err error
+	if svc.MacDesktopContainer.Self() != nil {
+		payload.MacDesktopContainerResultID, err = encodePersistedObjectRef(enc, svc.MacDesktopContainer, "Mac desktop container")
+		if err != nil {
+			return dagql.PersistedObjectEncoding{}, err
+		}
+	}
 	if svc.Container.Self() != nil {
 		payload.ContainerResultID, err = encodePersistedObjectRef(enc, svc.Container, "service container")
 		if err != nil {
@@ -224,6 +246,13 @@ func (*Service) DecodePersistedObject(ctx context.Context, dec *dagql.PersistDec
 			SourceClientID: sock.SourceClientID,
 		})
 	}
+	var desktop *Mac
+	if persisted.MacDesktop != nil {
+		desktop, err = persisted.MacDesktop.decode(ctx, dec)
+		if err != nil {
+			return nil, err
+		}
+	}
 	var endpoints []NamedEndpoint
 	for _, ep := range persisted.Endpoints {
 		decoded, err := decodeServiceEndpointPayload(ctx, dec, ep.Endpoint)
@@ -232,9 +261,16 @@ func (*Service) DecodePersistedObject(ctx context.Context, dec *dagql.PersistDec
 		}
 		endpoints = append(endpoints, NamedEndpoint{Name: ep.Name, Endpoint: decoded})
 	}
+	desktopContainer, err := loadPersistedObjectResultByResultID[*MacContainer](ctx, dec, persisted.MacDesktopContainerResultID, "Mac desktop container")
+	if err != nil {
+		return nil, err
+	}
 	return &Service{
 		Composite:                     persisted.Composite,
 		Endpoints:                     endpoints,
+		MacDesktop:                    desktop,
+		MacDesktopAffinity:            persisted.MacDesktopAffinity,
+		MacDesktopContainer:           desktopContainer,
 		CustomHostname:                persisted.CustomHostname,
 		Container:                     container,
 		Args:                          slices.Clone(persisted.Args),
@@ -257,11 +293,22 @@ func (svc *Service) AttachDependencyResults(
 	_ dagql.AnyResult,
 	attach func(dagql.AnyResult) (dagql.AnyResult, error),
 ) ([]dagql.AnyResult, error) {
-	_ = ctx
 	if svc == nil {
 		return nil, nil
 	}
 	var owned []dagql.AnyResult
+	if svc.MacDesktop != nil {
+		desktop := *svc.MacDesktop
+		deps, err := desktop.AttachDependencyResults(ctx, nil, attach)
+		if err != nil {
+			return nil, err
+		}
+		svc.MacDesktop = &desktop
+		owned = append(owned, deps...)
+	}
+	if err := attachMacInput(&svc.MacDesktopContainer, &owned, attach); err != nil {
+		return nil, err
+	}
 	if svc.Container.Self() != nil {
 		container, err := attachContainerResult(attach, svc.Container, "attach service container")
 		if err != nil {
@@ -391,7 +438,7 @@ func (svc *Service) Hostname(ctx context.Context, dig digest.Digest) (string, er
 		}
 
 		return upstream.Host, nil
-	case svc.Container.Self() != nil, // container=>container
+	case svc.MacDesktop != nil, svc.Container.Self() != nil, // container=>container
 		len(svc.HostSockets) > 0, // container=>host
 		svc.Composite:            // endpoints
 		if dig == "" {
@@ -403,6 +450,17 @@ func (svc *Service) Hostname(ctx context.Context, dig digest.Digest) (string, er
 	}
 }
 
+// DeclaredPorts reports ports known before a service starts.
+func (svc *Service) DeclaredPorts() []Port {
+	if svc.MacDesktop != nil {
+		return []Port{{Port: macDesktopPort, Protocol: NetworkProtocolTCP}}
+	}
+	if c := svc.Container.Self(); c != nil {
+		return c.Ports
+	}
+	return nil
+}
+
 func (svc *Service) Ports(ctx context.Context, dig digest.Digest) ([]Port, error) {
 	query, err := CurrentQuery(ctx)
 	if err != nil {
@@ -410,6 +468,8 @@ func (svc *Service) Ports(ctx context.Context, dig digest.Digest) ([]Port, error
 	}
 
 	switch {
+	case svc.MacDesktop != nil:
+		return svc.DeclaredPorts(), nil
 	case svc.TunnelUpstream.Self() != nil, len(svc.HostSockets) > 0:
 		svcs, err := query.Services(ctx)
 		if err != nil {
@@ -447,6 +507,14 @@ func (svc *Service) Endpoint(ctx context.Context, dig digest.Digest, port int, s
 	}
 
 	switch {
+	case svc.MacDesktop != nil:
+		host, err = svc.Hostname(ctx, dig)
+		if err != nil {
+			return "", err
+		}
+		if port == 0 {
+			port = macDesktopPort
+		}
 	case svc.Container.Self() != nil:
 		host, err = svc.Hostname(ctx, dig)
 		if err != nil {
@@ -623,6 +691,8 @@ func (svc *Service) Start(
 		return svc.startReverseTunnel(ctx, running, dig, opts)
 	case svc.Composite:
 		return svc.startComposite(ctx, running, dig, opts)
+	case svc.MacDesktop != nil:
+		return svc.startMacDesktop(ctx, running, dig, opts)
 	default:
 		return fmt.Errorf("unknown service type")
 	}
@@ -983,7 +1053,7 @@ func (svc *Service) startContainer(
 	runErr := make(chan error)
 	go func() {
 		err := bk.Run(
-			ctx,
+			engine.WithoutInheritedMacProvisioning(ctx),
 			svcID,
 			p.Root,
 			p.Mounts,
@@ -1397,6 +1467,9 @@ func (svc *Service) startTunnel(ctx context.Context, running *RunningService, op
 	cancel()
 	if err != nil {
 		return fmt.Errorf("start upstream: %w", err)
+	}
+	if svc.TunnelUpstream.Self().MacDesktop != nil {
+		bindHost = "127.0.0.1"
 	}
 	const dialHost = "127.0.0.1"
 	stopErr := errors.New("service stop called")
@@ -1814,6 +1887,22 @@ type ServiceBinding struct {
 	Service  dagql.ObjectResult[*Service]
 	Hostname string
 	Aliases  AliasSet
+}
+
+func newServiceBinding(ctx context.Context, svc dagql.ObjectResult[*Service], alias string) (ServiceBinding, digest.Digest, error) {
+	svcDigest, err := svc.ContentPreferredDigest(ctx)
+	if err != nil {
+		return ServiceBinding{}, "", err
+	}
+	host, err := svc.Self().Hostname(ctx, svcDigest)
+	if err != nil {
+		return ServiceBinding{}, "", err
+	}
+	binding := ServiceBinding{Service: svc, Hostname: host}
+	if alias != "" {
+		binding.Aliases = AliasSet{alias}
+	}
+	return binding, svcDigest, nil
 }
 
 // Build aliases only after StartBindings has paired each binding with its

@@ -167,21 +167,19 @@ func (opts FrontendOpts) ShouldShow(db *DB, span *Span) bool {
 		// routine 401 auth challenge); those are handled internal details
 		return true
 	}
-	if span.Call() != nil {
-		if strings.HasPrefix(span.Call().Field, "_") && verbosity < ShowInternalVerbosity {
-			// treat underscore-prefixed calls as internal
-			//
-			// NOTE: this should arguably be done at emitting side, but we'll "defense
-			// in depth" against ugliness anyhow
+	if call := span.Call(); call != nil {
+		// The walker hides passthrough rows and visits their children. Keep
+		// internal calls such as __check_<name> reachable when marked passthrough.
+		if !span.Passthrough && strings.HasPrefix(call.Field, "_") && verbosity < ShowInternalVerbosity {
 			return false
 		}
-		if span.Call().ReceiverDigest == "" {
-			if ShouldSkipFunction("Query", span.Call().Field) {
+		if call.ReceiverDigest == "" {
+			if ShouldSkipFunction("Query", call.Field) {
 				return false
 			}
 		} else {
-			rcvr := db.MustCall(span.Call().ReceiverDigest)
-			if ShouldSkipFunction(rcvr.Type.NamedType, span.Call().Field) {
+			rcvr := db.MustCall(call.ReceiverDigest)
+			if ShouldSkipFunction(rcvr.Type.NamedType, call.Field) {
 				return false
 			}
 		}

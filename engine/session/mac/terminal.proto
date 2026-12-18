@@ -1,0 +1,75 @@
+syntax = "proto3";
+package dagger.mac;
+option go_package = "github.com/dagger/dagger/engine/session/mac";
+
+import "mac.proto";
+
+service Interactive {
+  // Send start, then the workspace archive and its end marker if requested.
+  // Subsequent requests carry terminal input and window size changes.
+  rpc Terminal(stream TerminalRequest) returns (stream TerminalResponse);
+}
+
+message TerminalSize {
+  uint32 rows = 1;
+  uint32 cols = 2;
+}
+
+message TerminalStart {
+  string environment = 1;
+  string state = 2;
+  repeated Command replay = 3;
+  string affinity = 4;
+  repeated string args = 5;
+  TerminalSize initial_size = 6;
+  // Empty means a VM terminal with no workspace archive.
+  string workdir = 7;
+  map<string, string> env = 8;
+  string workspace_root = 9;
+  string nested_session_token = 10;
+  string nested_session_client_id = 11;
+  // Older SSH proxies discard this field and keep the legacy response format.
+  bool report_progress = 12;
+  repeated ServiceBinding service_endpoints = 13;
+  repeated TerminalEndpointVariable endpoint_variables = 14;
+}
+
+message TerminalEndpointVariable {
+  string name = 1;
+  string alias = 2;
+  uint32 port = 3;
+  string scheme = 4;
+}
+
+message TerminalRequest {
+  oneof message {
+    TerminalStart start = 1;
+    bytes archive = 2;
+    bool archive_end = 3;
+    bytes input = 4;
+    TerminalSize resize = 5;
+  }
+}
+
+message TerminalResponse {
+  oneof message {
+    bytes output = 1;
+    int32 exit = 2;
+    TerminalProgress progress = 3;
+    TerminalReady ready = 4;
+  }
+}
+
+message TerminalProgress {
+  string stage = 1;
+  uint64 bytes_done = 2;
+  uint64 bytes_total = 3;
+}
+
+message TerminalReady {
+  // Identifies the relay for service bindings and the nested session.
+  string nested_lease = 1;
+  // Zero when the terminal does not have a nested session.
+  uint32 nested_port = 2;
+  repeated ServiceBinding service_endpoints = 3;
+}

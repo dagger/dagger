@@ -127,10 +127,10 @@ func (c *Cache) sharedResultByResultID(ctx context.Context, sessionID string, re
 		// attachment is still open or has failed, and the load then inherits
 		// that sibling's barrier wait or attachment error even though the
 		// exact result it asked for is settled and healthy.
-		res = c.canonicalEquivalentSharedResultLocked(sessionID, res, time.Now().Unix(), true)
+		res = c.canonicalEquivalentSharedResultLocked(resultResourceScopeFromContext(ctx, sessionID), res, time.Now().Unix(), true)
 	}
 	if mode == sharedResultLookupCanonicalEquivalentForSession &&
-		!c.sessionSatisfiesResourceRequirementsLocked(sessionID, res) {
+		!c.resultResourcesSatisfiedLocked(resultResourceScopeFromContext(ctx, sessionID), res) {
 		return sharedResultLookup{}, fmt.Errorf("resolve result %d: session %q has not bound the session resources this result requires", resultID, sessionID)
 	}
 	// Captured inside the same critical section as the requirement pre-check
@@ -185,6 +185,9 @@ func (c *Cache) loadSelectedResultByResultID(ctx context.Context, sessionID stri
 			// sharedResultByResultID; refuse rather than serve. The session
 			// edge recorded there stays until session release.
 			return nil, fmt.Errorf("resolve result %d: session %q has not bound the session resources this result requires", resultID, sessionID)
+		}
+		if err := c.observeMacProvisioningAccess(ctx, loaded); err != nil {
+			return nil, err
 		}
 	}
 	if sessionID != "" && c.traceEnabled() {

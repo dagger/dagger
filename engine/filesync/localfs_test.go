@@ -147,6 +147,23 @@ func writeTree(t *testing.T, files map[string]string) string {
 	return root
 }
 
+func TestSyncSyntheticRootHasStableTime(t *testing.T) {
+	t.Parallel()
+
+	store := testutil.NewStore(t)
+	client, err := fsutil.NewFS(writeTree(t, map[string]string{"file": "same inputs"}))
+	assert.NilError(t, err)
+	local, err := newLocalFS(NewMirrorSharedState(t.TempDir()), "", nil, nil, nil, "")
+	assert.NilError(t, err)
+	ref, owner := syncPublished(t, store, local, client)
+	defer ref.Release(context.Background())
+	defer store.Manager.RemoveLease(context.Background(), owner)
+
+	st, err := os.Stat(testutil.Root(t, ref))
+	assert.NilError(t, err)
+	assert.Equal(t, st.ModTime().UnixNano(), int64(0))
+}
+
 // A snapshot reused by content hash must be owned by the syncing operation,
 // so its donor's release and GC before publication cannot collect it.
 func TestSyncReusedSnapshotSurvivesDonorRelease(t *testing.T) {

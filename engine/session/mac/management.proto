@@ -1,0 +1,39 @@
+syntax = "proto3";
+package dagger.mac;
+option go_package = "github.com/dagger/dagger/engine/session/mac";
+
+// The client session owns this service. It manages VMs on its selected host.
+service Management {
+  rpc Inventory(MachineInventoryRequest) returns (MachineInventoryResponse);
+  rpc Capacity(MachineCapacityRequest) returns (MachineCapacity);
+  rpc StopMachine(StopMachineRequest) returns (StopMachineResponse);
+}
+
+message MachineInventoryRequest {}
+message MachineInventoryResponse {
+  repeated MachineInfo machines = 1;
+  repeated string warnings = 2;
+}
+message MachineInfo {
+  string host = 1;
+  string provider = 2;
+  string name = 3;
+  string mode = 4;
+  string state = 5;
+  int32 active_operations = 6; // -1 when unknown
+  string idle_until = 7; // RFC 3339, empty when unknown
+  repeated string trace_ids = 8;
+}
+message MachineCapacityRequest {}
+message MachineCapacity {
+  string host = 1;
+  int32 limit = 2; // -1 when unknown
+  int32 observed_running = 3; // lower bound, -1 when unknown
+  int32 waiting = 4; // -1 when unknown
+  repeated string warnings = 5;
+}
+message StopMachineRequest {
+  string name = 1;
+  bool force = 2;
+}
+message StopMachineResponse {}

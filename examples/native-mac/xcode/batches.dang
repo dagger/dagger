@@ -1,0 +1,81 @@
+"""
+Batches of tests from the Xcode scheme, keyed by batch number.
+"""
+type NativeXcodeBatches @collection {
+  names: [String!]! @keys
+  let runner: MacContainer!
+  let spec: String!
+  let tests: [String!]!
+  let count: Int!
+
+  new(runner: MacContainer!, spec: String!, tests: [String!]!, parallelism: Int!) {
+    self.runner = runner
+    self.spec = spec
+    self.tests = tests
+    self.names = tests.takeFirst(parallelism).map { test, index => toString(index + 1) }
+    self.count = self.names.length
+    self
+  }
+
+  """
+  Select one batch. Partition the full test list before applying any batch filter.
+  """
+  batch(name: String!): NativeXcodeBatch! @get {
+    let index = name.toInt - 1
+    let start = index * tests.length / count
+    let end = (index + 1) * tests.length / count
+    NativeXcodeBatch(name, runner, spec, tests.dropFirst(start).takeFirst(end - start))
+  }
+}
+
+"""
+A set of tests to run together in an iPhone simulator.
+"""
+type NativeXcodeBatch {
+  name: String!
+  identifiers: [String!]!
+  let runner: MacContainer!
+  let spec: String!
+
+  new(
+    name: String!,
+    runner: MacContainer!,
+    spec: String!,
+    identifiers: [String!]!,
+  ) {
+    self.name = name
+    self.runner = runner
+    self.spec = spec
+    self.identifiers = identifiers
+    self
+  }
+
+  let execute(mode: String!): MacContainer! {
+    runner.withExec(
+      ["/usr/bin/python3", "run_tests.py", mode, spec] + identifiers,
+      noCache: true,
+    )
+  }
+
+  """
+  Run these tests. Use dagger -i check to inspect the failed command.
+  """
+  @cache(policy: FunctionCachePolicy.NEVER)
+  test: Void @check {
+    execute("check").sync
+    null
+  }
+
+  """
+  Run these tests and keep the log, result bundle and attachments even on failure.
+  """
+  @cache(policy: FunctionCachePolicy.NEVER)
+  report: Directory! { execute("report").directory("report").sync }
+}
+
+let single(paths: [String!]!, kind: String!, setting: String!): String! {
+  if (paths.length != 1) {
+    raise "Expected one " + kind + ". Set " + setting + " in the Xcode module settings. Found " + toString(paths.length) + "."
+  }
+  paths[0]!
+}

@@ -471,6 +471,15 @@ func (c *forwardConn) Close() error {
 	return nil
 }
 
+// A provider RPC can end while the server is still waiting for input.
+// A half-close alone does not release a service-backed connection.
+func pipeProviderConn(ctx context.Context, local net.Conn, remote SocketConn) {
+	conn := &endpointConn{SocketConn: remote, release: func() {}}
+	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	defer stop()
+	PipeSocketConn(local, conn)
+}
+
 // PipeSocketConn copies data in both directions between a local connection
 // and a socket connection, then closes both. Each end of data closes the
 // write direction of the other side. An abort closes both at once.

@@ -26,7 +26,7 @@ func commandArtifactTypes(cmd *cobra.Command) []string {
 	case "agent":
 		return []string{"Expertise"}
 	case "shell":
-		return []string{"Container", "Directory"}
+		return []string{"Container", "Directory", "MacContainer"}
 	}
 	return nil
 }

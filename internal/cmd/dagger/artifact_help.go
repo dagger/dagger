@@ -150,7 +150,7 @@ func artifactFlagGroup(flag *pflag.Flag) (string, string) {
 	case "allow-llm":
 		group, usage = "Execution options", "Allow `module` to access LLM APIs; use 'all' for all modules"
 	case "shell-on-error":
-		group, usage = "Execution options", "Open a shell when a container command fails"
+		group, usage = "Execution options", "Open a shell when a Linux or Mac container command fails"
 	case "progress":
 		group, usage = "Tracing options", "Select progress `mode`"
 	case "quiet":

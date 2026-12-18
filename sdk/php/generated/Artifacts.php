@@ -68,6 +68,15 @@ class Artifacts extends Client\AbstractObject implements Client\IdAble, Node
     }
 
     /**
+     * Evaluate the selected artifacts and return their MacContainer values. Fails if a selected artifact has another type or its module cannot load.
+     */
+    public function asMacContainers(): array
+    {
+        $leafQueryBuilder = new \Dagger\Client\QueryBuilder('asMacContainers');
+        return (array)$this->queryLeaf($leafQueryBuilder, 'asMacContainers');
+    }
+
+    /**
      * List dimensions on the selected schema paths, including empty collections. Does not read runtime values.
      */
     public function dimensionDefinitions(): array

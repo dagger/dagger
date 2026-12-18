@@ -108,6 +108,29 @@ defmodule Dagger.Artifacts do
   end
 
   @doc """
+  Evaluate the selected artifacts and return their MacContainer values. Fails if a selected artifact has another type or its module cannot load.
+  """
+  @spec as_mac_containers(t()) :: {:ok, [Dagger.MacContainer.t()]} | {:error, term()}
+  def as_mac_containers(%__MODULE__{} = artifacts) do
+    query_builder =
+      artifacts.query_builder |> QB.select("asMacContainers") |> QB.select("id")
+
+    with {:ok, items} <- Client.execute(artifacts.client, query_builder) do
+      {:ok,
+       for %{"id" => id} <- items do
+         %Dagger.MacContainer{
+           query_builder:
+             QB.query()
+             |> QB.select("node")
+             |> QB.put_arg("id", id)
+             |> QB.inline_fragment("MacContainer"),
+           client: artifacts.client
+         }
+       end}
+    end
+  end
+
+  @doc """
   Convert the selection to Services. Fail if any artifact is not a Service; a module load failure fails with its load error. Does not apply command filters or start the services.
   """
   @spec as_services(t()) :: {:ok, [Dagger.Service.t()]} | {:error, term()}

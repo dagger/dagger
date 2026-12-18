@@ -20,7 +20,7 @@ import (
 
 const hostProviderView = dagql.ExactView("internal-host-provider")
 
-var hostProviderNames = []string{sockets.GitAuth, sockets.RegistryAuth}
+var hostProviderNames = []string{sockets.GitAuth, sockets.Mac, sockets.RegistryAuth}
 
 // Compose through the ordinary service API. Each endpoint keeps its own
 // session resource dependency, even when separated from the service.

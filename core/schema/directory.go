@@ -480,6 +480,15 @@ func (s *directorySchema) subdirectory(
 	parent dagql.ObjectResult[*core.Directory],
 	args subdirectoryArgs,
 ) (res dagql.ObjectResult[*core.Directory], err error) {
+	if !args.ResolveBrokenSymlinks {
+		name := path.Clean(strings.TrimLeft(args.Path, "/"))
+		if name != "." {
+			projected, ok, err := core.ProjectMacWorkspace(ctx, parent, name, false)
+			if ok || err != nil {
+				return projected, err
+			}
+		}
+	}
 	query, err := core.CurrentQuery(ctx)
 	if err != nil {
 		return res, err
@@ -1071,6 +1080,17 @@ func (s *directorySchema) file(ctx context.Context, parent dagql.ObjectResult[*c
 	srv, err := core.CurrentDagqlServer(ctx)
 	if err != nil {
 		return inst, fmt.Errorf("failed to get dagql server: %w", err)
+	}
+
+	name := path.Clean(strings.TrimLeft(args.Path, "/"))
+	if name != "." {
+		projected, ok, err := core.ProjectMacWorkspace(ctx, parent, name, true)
+		if err != nil {
+			return inst, err
+		}
+		if ok {
+			parent, args.Path = projected, path.Base(name)
+		}
 	}
 
 	f, err := parent.Self().Subfile(ctx, parent, args.Path)

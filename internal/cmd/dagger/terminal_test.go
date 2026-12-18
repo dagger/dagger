@@ -1,13 +1,49 @@
 package daggercmd
 
 import (
+	"encoding/json"
 	"fmt"
 	"io"
+	"net/http"
+	"strings"
 	"testing"
 
+	"dagger.io/dagger"
 	"github.com/spf13/cobra"
 	"github.com/stretchr/testify/require"
 )
+
+func TestOpenMacArtifactTerminal(t *testing.T) {
+	calls := 0
+	dag, err := dagger.Connect(t.Context(), dagger.WithConn(agentTestConn{do: func(req *http.Request) (*http.Response, error) {
+		var query dagger.Request
+		require.NoError(t, json.NewDecoder(req.Body).Decode(&query))
+		calls++
+		var body string
+		switch calls {
+		case 1:
+			require.Contains(t, query.Query, `node(id:"artifact-id")`)
+			require.Contains(t, query.Query, "... on Artifact")
+			require.Contains(t, query.Query, "value")
+			body = `{"data":{"node":{"value":{"id":"mac-id"}}}}`
+		case 2:
+			require.Contains(t, query.Query, "... on MacContainer { terminal { id } }")
+			require.Equal(t, map[string]any{"id": "mac-id"}, query.Variables)
+			body = `{"data":{"node":{"terminal":{"id":"mac-id"}}}}`
+		default:
+			t.Fatalf("unexpected GraphQL request %s", query.Query)
+		}
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": {"application/json"}},
+			Body:       io.NopCloser(strings.NewReader(body)),
+		}, nil
+	}}))
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, dag.Close()) })
+	require.NoError(t, openMacArtifactTerminal(t.Context(), dag, shellArtifact{ID: "artifact-id", Type: "MacContainer"}))
+	require.Equal(t, 2, calls)
+}
 
 func TestShellCommandFlagValidation(t *testing.T) {
 	parent := shellCmd.Parent()

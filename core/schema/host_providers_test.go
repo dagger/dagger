@@ -62,7 +62,7 @@ func TestHostProvidersCurrentClient(t *testing.T) {
 		require.NoError(t, err)
 		require.JSONEq(t, expected, string(encoded))
 	}
-	query(ctxA, `{host {providers {endpoints}}}`, `{"host":{"providers":{"endpoints":["git-auth","registry-auth"]}}}`)
+	query(ctxA, `{host {providers {endpoints}}}`, `{"host":{"providers":{"endpoints":["git-auth","mac","registry-auth"]}}}`)
 	// Even when workspace metadata names A, only B can export a host
 	// provider from B's held execution scope.
 	var socket dagql.ObjectResult[*core.Socket]

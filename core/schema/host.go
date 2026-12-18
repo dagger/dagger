@@ -91,7 +91,7 @@ func (s *hostSchema) Install(srv *dagql.Server) {
 		dagql.NodeFunc("providers", hostProviders).
 			View(serviceEndpointsView).WithInput(dagql.PerCallInput).
 			NotReplayable("Host provider sockets belong to the serving client session.").
-			Doc("The current client's git-auth and registry-auth sockets. Only give these endpoints to trusted code. Each endpoint can read credentials from its host provider."),
+			Doc("The current client's git-auth, mac and registry-auth sockets. Only give these endpoints to trusted code. The auth endpoints can read credentials. The mac endpoint grants VM execution and terminal access."),
 		dagql.Func("__hostProviderSocket", hostProviderSocket).
 			View(hostProviderView).WithInput(dagql.PerCallInput).
 			NotReplayable("Host provider sockets belong to the serving client session."),
@@ -219,6 +219,7 @@ func (s *hostSchema) Install(srv *dagql.Server) {
 				dagql.Arg("token").Doc(`Selects the pin. A new token reads the checkout's live state again.`),
 			),
 	}.Install(srv)
+	installHostMachineSchema(srv)
 }
 
 type bundledDirectoryArgs struct {
@@ -907,14 +908,14 @@ func (s *hostSchema) tunnel(ctx context.Context, parent *core.Host, args hostTun
 
 	svc := inst.Self()
 
-	if svc.Container.Self() == nil {
-		return nil, errors.New("tunneling to non-Container services is not supported")
+	if svc.Container.Self() == nil && svc.MacDesktop == nil {
+		return nil, errors.New("this service type does not support host tunnels")
 	}
 
 	ports := []core.PortForward{}
 
 	if args.Native {
-		for _, port := range svc.Container.Self().Ports {
+		for _, port := range svc.DeclaredPorts() {
 			frontend := port.Port
 			ports = append(ports, core.PortForward{
 				Frontend: &frontend,
@@ -929,7 +930,7 @@ func (s *hostSchema) tunnel(ctx context.Context, parent *core.Host, args hostTun
 	}
 
 	if len(ports) == 0 {
-		for _, port := range svc.Container.Self().Ports {
+		for _, port := range svc.DeclaredPorts() {
 			ports = append(ports, core.PortForward{
 				Frontend: nil, // pick a random port on the host
 				Backend:  port.Port,

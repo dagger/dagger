@@ -162,6 +162,7 @@ func (c *Cache) replaceResultValueInPlaceLocked(ctx context.Context, cur, fresh 
 	cur.persistDeclined = fresh.persistDeclined
 	cur.inlineBorrow = fresh.inlineBorrow
 	cur.requiredSessionResources = fresh.requiredSessionResources
+	cur.updateMacProvisioningResourceFlag()
 	cur.expiresAtUnix = 0
 	cur.recordType = fresh.recordType
 	cur.description = fresh.description

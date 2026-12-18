@@ -214,6 +214,7 @@ func parentAndSource[T any](sourceField string, parent, source func(*T) *uint64)
 // persistedDirectoryLazyVisitors declares the references of every Directory
 // lazy kind, mirroring decodePersistedDirectoryLazy.
 var persistedDirectoryLazyVisitors = map[string]persistedLazyVisitor{
+	persistedDirectoryLazyKindMacWorkspace: persistedMacWorkspaceVisitor,
 	persistedDirectoryLazyKindScratch: func(raw json.RawMessage, _ *persistedRefWalker) (json.RawMessage, error) {
 		if err := validateDirectoryScratchPayload(raw); err != nil {
 			return nil, err
@@ -500,6 +501,14 @@ var persistedContainerVisitor = persistedPayloadVisitorFunc(func(v dagql.Persist
 })
 
 var persistedServiceVisitor = persistedStructVisitor("", func(p *persistedServicePayload, w *persistedRefWalker) error {
+	if p.MacDesktop != nil {
+		if err := p.MacDesktop.visit(w.at("macDesktop")); err != nil {
+			return err
+		}
+	}
+	if err := w.child("macDesktopContainerResultID", &p.MacDesktopContainerResultID); err != nil {
+		return err
+	}
 	if err := w.child("containerResultID", &p.ContainerResultID); err != nil {
 		return err
 	}
@@ -528,7 +537,7 @@ var persistedSocketVisitor = persistedStructVisitor("", func(p *persistedSocketP
 	return w.socket(p)
 })
 
-var persistedAuthProviderVisitor = persistedStructVisitor("", func(p *persistedAuthProviderPayload, w *persistedRefWalker) error {
+var persistedProviderVisitor = persistedStructVisitor("", func(p *persistedProviderPayload, w *persistedRefWalker) error {
 	return w.child("socketResultID", &p.SocketResultID)
 })
 

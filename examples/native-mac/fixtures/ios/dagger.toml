@@ -1,0 +1,7 @@
+[modules.xcode]
+source = "../../xcode"
+main = true
+
+[modules.xcode.settings]
+macOSVersion = "15"
+xcodeVersion = "16.4"

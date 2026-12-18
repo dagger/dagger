@@ -9,6 +9,7 @@ import (
 )
 
 const (
+	Mac          = "mac"
 	GitAuth      = "git-auth"
 	RegistryAuth = "registry-auth"
 )

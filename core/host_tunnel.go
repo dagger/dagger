@@ -94,6 +94,9 @@ func (t *HostTunnel) Start(ctx context.Context, running *RunningService, _ diges
 		if err := ep.Endpoint.Validate(); err != nil {
 			return fmt.Errorf("endpoint %q: %w", ep.Name, err)
 		}
+		if t.AllInterfaces && ep.Endpoint.isMacDesktop() {
+			return fmt.Errorf("endpoint %q: a Mac desktop tunnel must listen on loopback", ep.Name)
+		}
 		if ep.Endpoint.IsUDP() {
 			continue
 		}

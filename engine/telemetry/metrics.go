@@ -5,11 +5,25 @@ import (
 	"fmt"
 
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
+	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 	colmetricspb "go.opentelemetry.io/proto/otlp/collector/metrics/v1"
 	"golang.org/x/sync/errgroup"
 
 	telemetry "github.com/dagger/otel-go"
 )
+
+type timedMetricExporterKey struct{}
+
+// WithTimedMetricExporter installs the route for metrics with explicit measurement times.
+func WithTimedMetricExporter(ctx context.Context, export func(context.Context, *metricdata.ResourceMetrics) error) context.Context {
+	return context.WithValue(ctx, timedMetricExporterKey{}, export)
+}
+
+// TimedMetricExporter returns the route for metrics with explicit measurement times, if configured.
+func TimedMetricExporter(ctx context.Context) func(context.Context, *metricdata.ResourceMetrics) error {
+	export, _ := ctx.Value(timedMetricExporterKey{}).(func(context.Context, *metricdata.ResourceMetrics) error)
+	return export
+}
 
 func ReexportMetricsFromPB(ctx context.Context, exps []sdkmetric.Exporter, req *colmetricspb.ExportMetricsServiceRequest) error {
 	for _, reqResourceMetrics := range req.GetResourceMetrics() {

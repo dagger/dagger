@@ -19,7 +19,7 @@ import (
 
 const ModuleName = "daggercore"
 
-var TypesToIgnoreForModuleIntrospection = []string{"Host"}
+var TypesToIgnoreForModuleIntrospection = []string{"Host", "HostMachine", "HostMachineCapacity", "HostMachineInventory"}
 
 var FieldsToIgnoreForModuleIntrospection = []string{
 	"Query.currentWorkspace",

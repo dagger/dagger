@@ -20,7 +20,7 @@ import (
 
 // SDK and module listeners already have a reverse gRPC connection. Only
 // ordinary endpoints (for example a container port) need a new gRPC client.
-func (p *AuthProviderSocket) lookup(ctx context.Context, call func(context.Context, grpc.ClientConnInterface) error) error {
+func (p *ProviderSocket) lookup(ctx context.Context, call func(context.Context, grpc.ClientConnInterface) error) error {
 	ctx = metadata.NewOutgoingContext(ctx, nil)
 	socket := p.Socket.Self()
 	if socket.Kind == SocketKindModule {

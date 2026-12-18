@@ -29,6 +29,7 @@ type artifactsSchema struct{}
 const readsArtifact = "Only reads its artifact"
 
 func (s *artifactsSchema) Install(srv *dagql.Server) {
+	macView := AfterVersion(macAPIViewVersion)
 	srv.InstallObject(dagql.NewClass[*core.ArtifactMatrix](srv).View(AfterVersion("v1.0.0-0")))
 	dagql.Fields[*core.ArtifactMatrix]{
 		dagql.Func("count", s.matrixCount).Doc("The exact number of selected artifacts in this matrix. Resolves collection keys."),
@@ -86,6 +87,7 @@ func (s *artifactsSchema) Install(srv *dagql.Server) {
 		dagql.NodeFunc("asChecks", s.asChecks).View(AllVersion).DoNotCache("Each selection gets checks that run per their own cache policy.").Doc("Convert the selection to Checks. Fail if any artifact is not a Check. A module load failure is a Check that fails with its load error. Does not apply command filters or run the checks."),
 		dagql.NodeFunc("asChangesets", s.asChangesets).View(AllVersion).Doc("Convert the selection to Changesets. Fail if any artifact is not a Changeset; a module load failure fails with its load error. Does not apply command filters."),
 		dagql.NodeFunc("asServices", s.asServices).View(AllVersion).Doc("Convert the selection to Services. Fail if any artifact is not a Service; a module load failure fails with its load error. Does not apply command filters or start the services."),
+		dagql.NodeFunc("asMacContainers", s.asMacContainers).View(macView).DoNotCache("Evaluate each Mac container artifact with its own cache policy.").Doc("Evaluate the selected artifacts and return their MacContainer values. Fails if a selected artifact has another type or its module cannot load."),
 		dagql.Func("dimensionDefinitions", s.dimensionDefinitions).View(AllVersion).Doc("List dimensions on the selected schema paths, including empty collections. Does not read runtime values."),
 		dagql.Func("modules", s.modules).Doc("List the modules represented in this selection without evaluating artifact values."),
 		dagql.Func("types", s.types).Doc("List concrete type definitions represented in this selection, sorted by name with no duplicates."),
@@ -1284,6 +1286,10 @@ func (*artifactsSchema) asChangesets(ctx context.Context, parent dagql.ObjectRes
 }
 func (*artifactsSchema) asServices(ctx context.Context, parent dagql.ObjectResult[*core.Artifacts], _ struct{}) (dagql.ObjectResultArray[*core.Service], error) {
 	return artifactValuesAs[*core.Service](ctx, parent)
+}
+
+func (*artifactsSchema) asMacContainers(ctx context.Context, parent dagql.ObjectResult[*core.Artifacts], _ struct{}) (dagql.ObjectResultArray[*core.MacContainer], error) {
+	return artifactValuesAs[*core.MacContainer](ctx, parent)
 }
 
 func artifactValuesAs[T dagql.Typed](ctx context.Context, parent dagql.ObjectResult[*core.Artifacts]) (dagql.ObjectResultArray[T], error) {

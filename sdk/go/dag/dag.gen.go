@@ -252,6 +252,20 @@ func LLMContent() *core.LLMContent {
 	return core.NewLLMContent()
 }
 
+// Create an empty native macOS workspace. Dagger acquires a matching VM when an operation needs it.
+//
+// Deprecated: use dagger.io/dagger/core.Mac instead.
+func Mac(opts ...core.MacOpts) *core.MacContainer {
+	return core.Mac(opts...)
+}
+
+// Use a server on this socket to supply macOS VMs on demand.
+//
+// Deprecated: use dagger.io/dagger/core.NewMacProvider instead.
+func MacProvider(socket *core.Socket) *core.MacProvider {
+	return core.NewMacProvider(socket)
+}
+
 // Create a new module.
 //
 // Deprecated: use dagger.io/dagger/core.NewModule instead.

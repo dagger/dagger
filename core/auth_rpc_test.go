@@ -36,7 +36,7 @@ func TestAuthProviderDeadlines(t *testing.T) {
 	callerDeadline, _ := ctx.Deadline()
 
 	socket := &Socket{Kind: SocketKindModule}
-	var provider AuthProviderSocket
+	var provider ProviderSocket
 	result, err := dagql.NewResultForCall(socket, moduleObjectTestSyntheticCall("provider", socket))
 	require.NoError(t, err)
 	provider.Socket.Result = result

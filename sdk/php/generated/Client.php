@@ -86,6 +86,41 @@ class Client extends Client\AbstractClient implements Client\IdAble, Node
     }
 
     /**
+     * Use a server on this socket to supply macOS VMs on demand.
+     */
+    public function macProvider(Socket $socket): MacProvider
+    {
+        $innerQueryBuilder = new \Dagger\Client\QueryBuilder('macProvider');
+        $innerQueryBuilder->setArgument('socket', $socket);
+        return new \Dagger\MacProvider($this->client, $this->queryBuilderChain->chain($innerQueryBuilder));
+    }
+
+    /**
+     * Create an empty native macOS workspace. Dagger acquires a matching VM when an operation needs it.
+     */
+    public function mac(
+        ?string $arch = '',
+        ?string $macOSVersion = '',
+        ?string $xcodeVersion = '',
+        ?MacProvider $provider = null,
+    ): MacContainer {
+        $innerQueryBuilder = new \Dagger\Client\QueryBuilder('mac');
+        if (null !== $arch) {
+        $innerQueryBuilder->setArgument('arch', $arch);
+        }
+        if (null !== $macOSVersion) {
+        $innerQueryBuilder->setArgument('macOSVersion', $macOSVersion);
+        }
+        if (null !== $xcodeVersion) {
+        $innerQueryBuilder->setArgument('xcodeVersion', $xcodeVersion);
+        }
+        if (null !== $provider) {
+        $innerQueryBuilder->setArgument('provider', $provider);
+        }
+        return new \Dagger\MacContainer($this->client, $this->queryBuilderChain->chain($innerQueryBuilder));
+    }
+
+    /**
      * Creates a file with the specified contents.
      */
     public function file(string $name, string $contents, ?int $permissions = 420): File

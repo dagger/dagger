@@ -2495,6 +2495,15 @@ class Artifacts(Type):
         _ctx = self._select("asGenerators", _args)
         return await _ctx.execute_object_list(Generator)
 
+    async def as_mac_containers(self) -> list["MacContainer"]:
+        """Evaluate the selected artifacts and return their MacContainer values.
+        Fails if a selected artifact has another type or its module cannot
+        load.
+        """
+        _args: list[Arg] = []
+        _ctx = self._select("asMacContainers", _args)
+        return await _ctx.execute_object_list(MacContainer)
+
     async def as_services(self) -> list["Service"]:
         """Convert the selection to Services. Fail if any artifact is not a
         Service; a module load failure fails with its load error. Does not
@@ -12489,10 +12498,38 @@ class Host(Type):
         _ctx = self._select("id", _args)
         return await _ctx.execute(str)
 
+    def machine(self, name: str) -> "HostMachine":
+        """Inspect a VM reservation on the current client's host.
+
+        Parameters
+        ----------
+        name:
+            Exact name as reported by the VM inventory.
+        """
+        _args = [
+            Arg("name", name),
+        ]
+        _ctx = self._select("machine", _args)
+        return HostMachine(_ctx)
+
+    def machine_capacity(self) -> "HostMachineCapacity":
+        """Read VM capacity from the current client's host."""
+        _args: list[Arg] = []
+        _ctx = self._select("machineCapacity", _args)
+        return HostMachineCapacity(_ctx)
+
+    def machine_inventory(self) -> "HostMachineInventory":
+        """List VM reservations on the current client's host and report any
+        inventory warnings.
+        """
+        _args: list[Arg] = []
+        _ctx = self._select("machineInventory", _args)
+        return HostMachineInventory(_ctx)
+
     def providers(self) -> "Service":
-        """The current client's git-auth and registry-auth sockets. Only give
-        these endpoints to trusted code. Each endpoint can read credentials
-        from its host provider.
+        """The current client's git-auth, mac and registry-auth sockets. Only
+        give these endpoints to trusted code. The auth endpoints can read
+        credentials. The mac endpoint grants VM execution and terminal access.
         """
         _args: list[Arg] = []
         _ctx = self._select("providers", _args)
@@ -12524,6 +12561,41 @@ class Host(Type):
         ]
         _ctx = self._select("service", _args)
         return Service(_ctx)
+
+    async def stop_machine(
+        self,
+        name: str,
+        *,
+        force: bool | None = False,
+    ) -> Void | None:
+        """Stop a VM reservation on the current client's host.
+
+        Parameters
+        ----------
+        name:
+            Exact name as reported by the VM inventory.
+        force:
+            Permit stopping a VM with active operations.
+
+        Returns
+        -------
+        Void | None
+            The absence of a value.  A Null Void is used as a placeholder for
+            resolvers that do not return anything.
+
+        Raises
+        ------
+        ExecuteTimeoutError
+            If the time to execute the query exceeds the configured timeout.
+        QueryError
+            If the API returns an error.
+        """
+        _args = [
+            Arg("name", name),
+            Arg("force", force, False),
+        ]
+        _ctx = self._select("stopMachine", _args)
+        await _ctx.execute()
 
     def tunnel(
         self,
@@ -12568,6 +12640,405 @@ class Host(Type):
         ]
         _ctx = self._select("unixSocket", _args)
         return Socket(_ctx)
+
+
+@typecheck
+class HostMachine(Type):
+    """A VM reservation on the current client's host."""
+
+    async def active_operations(self) -> int | None:
+        """Number of active operations, if known.
+
+        Returns
+        -------
+        int | None
+            The `Int` scalar type represents non-fractional signed whole
+            numeric values. Int can represent values between -(2^31) and 2^31
+            - 1.
+
+        Raises
+        ------
+        ExecuteTimeoutError
+            If the time to execute the query exceeds the configured timeout.
+        QueryError
+            If the API returns an error.
+        """
+        _args: list[Arg] = []
+        _ctx = self._select("activeOperations", _args)
+        return await _ctx.execute(int | None)
+
+    async def host(self) -> str:
+        """Host that supplies this VM.
+
+        Returns
+        -------
+        str
+            The `String` scalar type represents textual data, represented as
+            UTF-8 character sequences. The String type is most often used by
+            GraphQL to represent free-form human-readable text.
+
+        Raises
+        ------
+        ExecuteTimeoutError
+            If the time to execute the query exceeds the configured timeout.
+        QueryError
+            If the API returns an error.
+        """
+        _args: list[Arg] = []
+        _ctx = self._select("host", _args)
+        return await _ctx.execute(str)
+
+    async def id(self) -> str:
+        """A unique identifier for this HostMachine.
+
+        Note
+        ----
+        This is lazily evaluated, no operation is actually run.
+
+        Returns
+        -------
+        str
+            The `ID` scalar type represents a unique identifier, often used to
+            refetch an object or as key for a cache. The ID type appears in a
+            JSON response as a String; however, it is not intended to be
+            human-readable. When expected as an input type, any string (such
+            as `"4"`) or integer (such as `4`) input value will be accepted as
+            an ID.
+
+        Raises
+        ------
+        ExecuteTimeoutError
+            If the time to execute the query exceeds the configured timeout.
+        QueryError
+            If the API returns an error.
+        """
+        _args: list[Arg] = []
+        _ctx = self._select("id", _args)
+        return await _ctx.execute(str)
+
+    async def idle_until(self) -> str | None:
+        """Idle grace deadline in RFC 3339 format, if known.
+
+        Returns
+        -------
+        str | None
+            The `String` scalar type represents textual data, represented as
+            UTF-8 character sequences. The String type is most often used by
+            GraphQL to represent free-form human-readable text.
+
+        Raises
+        ------
+        ExecuteTimeoutError
+            If the time to execute the query exceeds the configured timeout.
+        QueryError
+            If the API returns an error.
+        """
+        _args: list[Arg] = []
+        _ctx = self._select("idleUntil", _args)
+        return await _ctx.execute(str | None)
+
+    async def mode(self) -> str:
+        """Reservation mode.
+
+        Returns
+        -------
+        str
+            The `String` scalar type represents textual data, represented as
+            UTF-8 character sequences. The String type is most often used by
+            GraphQL to represent free-form human-readable text.
+
+        Raises
+        ------
+        ExecuteTimeoutError
+            If the time to execute the query exceeds the configured timeout.
+        QueryError
+            If the API returns an error.
+        """
+        _args: list[Arg] = []
+        _ctx = self._select("mode", _args)
+        return await _ctx.execute(str)
+
+    async def name(self) -> str:
+        """VM name on the provider.
+
+        Returns
+        -------
+        str
+            The `String` scalar type represents textual data, represented as
+            UTF-8 character sequences. The String type is most often used by
+            GraphQL to represent free-form human-readable text.
+
+        Raises
+        ------
+        ExecuteTimeoutError
+            If the time to execute the query exceeds the configured timeout.
+        QueryError
+            If the API returns an error.
+        """
+        _args: list[Arg] = []
+        _ctx = self._select("name", _args)
+        return await _ctx.execute(str)
+
+    async def provider(self) -> str:
+        """VM provider.
+
+        Returns
+        -------
+        str
+            The `String` scalar type represents textual data, represented as
+            UTF-8 character sequences. The String type is most often used by
+            GraphQL to represent free-form human-readable text.
+
+        Raises
+        ------
+        ExecuteTimeoutError
+            If the time to execute the query exceeds the configured timeout.
+        QueryError
+            If the API returns an error.
+        """
+        _args: list[Arg] = []
+        _ctx = self._select("provider", _args)
+        return await _ctx.execute(str)
+
+    async def state(self) -> str:
+        """State of the reservation record.
+
+        Returns
+        -------
+        str
+            The `String` scalar type represents textual data, represented as
+            UTF-8 character sequences. The String type is most often used by
+            GraphQL to represent free-form human-readable text.
+
+        Raises
+        ------
+        ExecuteTimeoutError
+            If the time to execute the query exceeds the configured timeout.
+        QueryError
+            If the API returns an error.
+        """
+        _args: list[Arg] = []
+        _ctx = self._select("state", _args)
+        return await _ctx.execute(str)
+
+    async def trace_ids(self) -> list[str]:
+        """Trace IDs of the recorded operations.
+
+        Returns
+        -------
+        list[str]
+            The `String` scalar type represents textual data, represented as
+            UTF-8 character sequences. The String type is most often used by
+            GraphQL to represent free-form human-readable text.
+
+        Raises
+        ------
+        ExecuteTimeoutError
+            If the time to execute the query exceeds the configured timeout.
+        QueryError
+            If the API returns an error.
+        """
+        _args: list[Arg] = []
+        _ctx = self._select("traceIds", _args)
+        return await _ctx.execute(list[str])
+
+
+@typecheck
+class HostMachineCapacity(Type):
+    """A snapshot of VM capacity on the current client's host."""
+
+    async def host(self) -> str:
+        """Host that supplies these VMs.
+
+        Returns
+        -------
+        str
+            The `String` scalar type represents textual data, represented as
+            UTF-8 character sequences. The String type is most often used by
+            GraphQL to represent free-form human-readable text.
+
+        Raises
+        ------
+        ExecuteTimeoutError
+            If the time to execute the query exceeds the configured timeout.
+        QueryError
+            If the API returns an error.
+        """
+        _args: list[Arg] = []
+        _ctx = self._select("host", _args)
+        return await _ctx.execute(str)
+
+    async def id(self) -> str:
+        """A unique identifier for this HostMachineCapacity.
+
+        Note
+        ----
+        This is lazily evaluated, no operation is actually run.
+
+        Returns
+        -------
+        str
+            The `ID` scalar type represents a unique identifier, often used to
+            refetch an object or as key for a cache. The ID type appears in a
+            JSON response as a String; however, it is not intended to be
+            human-readable. When expected as an input type, any string (such
+            as `"4"`) or integer (such as `4`) input value will be accepted as
+            an ID.
+
+        Raises
+        ------
+        ExecuteTimeoutError
+            If the time to execute the query exceeds the configured timeout.
+        QueryError
+            If the API returns an error.
+        """
+        _args: list[Arg] = []
+        _ctx = self._select("id", _args)
+        return await _ctx.execute(str)
+
+    async def limit(self) -> int | None:
+        """Configured limit on running VMs, if known.
+
+        Returns
+        -------
+        int | None
+            The `Int` scalar type represents non-fractional signed whole
+            numeric values. Int can represent values between -(2^31) and 2^31
+            - 1.
+
+        Raises
+        ------
+        ExecuteTimeoutError
+            If the time to execute the query exceeds the configured timeout.
+        QueryError
+            If the API returns an error.
+        """
+        _args: list[Arg] = []
+        _ctx = self._select("limit", _args)
+        return await _ctx.execute(int | None)
+
+    async def observed_running(self) -> int | None:
+        """Observed number of running VMs, if known. More VMs can be running.
+
+        Returns
+        -------
+        int | None
+            The `Int` scalar type represents non-fractional signed whole
+            numeric values. Int can represent values between -(2^31) and 2^31
+            - 1.
+
+        Raises
+        ------
+        ExecuteTimeoutError
+            If the time to execute the query exceeds the configured timeout.
+        QueryError
+            If the API returns an error.
+        """
+        _args: list[Arg] = []
+        _ctx = self._select("observedRunning", _args)
+        return await _ctx.execute(int | None)
+
+    async def waiting(self) -> int | None:
+        """Number of requests waiting for capacity, if known.
+
+        Returns
+        -------
+        int | None
+            The `Int` scalar type represents non-fractional signed whole
+            numeric values. Int can represent values between -(2^31) and 2^31
+            - 1.
+
+        Raises
+        ------
+        ExecuteTimeoutError
+            If the time to execute the query exceeds the configured timeout.
+        QueryError
+            If the API returns an error.
+        """
+        _args: list[Arg] = []
+        _ctx = self._select("waiting", _args)
+        return await _ctx.execute(int | None)
+
+    async def warnings(self) -> list[str]:
+        """Problems that limited this snapshot.
+
+        Returns
+        -------
+        list[str]
+            The `String` scalar type represents textual data, represented as
+            UTF-8 character sequences. The String type is most often used by
+            GraphQL to represent free-form human-readable text.
+
+        Raises
+        ------
+        ExecuteTimeoutError
+            If the time to execute the query exceeds the configured timeout.
+        QueryError
+            If the API returns an error.
+        """
+        _args: list[Arg] = []
+        _ctx = self._select("warnings", _args)
+        return await _ctx.execute(list[str])
+
+
+@typecheck
+class HostMachineInventory(Type):
+    """A snapshot of VM reservations on the current client's host."""
+
+    async def id(self) -> str:
+        """A unique identifier for this HostMachineInventory.
+
+        Note
+        ----
+        This is lazily evaluated, no operation is actually run.
+
+        Returns
+        -------
+        str
+            The `ID` scalar type represents a unique identifier, often used to
+            refetch an object or as key for a cache. The ID type appears in a
+            JSON response as a String; however, it is not intended to be
+            human-readable. When expected as an input type, any string (such
+            as `"4"`) or integer (such as `4`) input value will be accepted as
+            an ID.
+
+        Raises
+        ------
+        ExecuteTimeoutError
+            If the time to execute the query exceeds the configured timeout.
+        QueryError
+            If the API returns an error.
+        """
+        _args: list[Arg] = []
+        _ctx = self._select("id", _args)
+        return await _ctx.execute(str)
+
+    async def machines(self) -> list[HostMachine]:
+        """VM reservations in this snapshot."""
+        _args: list[Arg] = []
+        _ctx = self._select("machines", _args)
+        return await _ctx.execute_object_list(HostMachine)
+
+    async def warnings(self) -> list[str]:
+        """Problems that limited this snapshot.
+
+        Returns
+        -------
+        list[str]
+            The `String` scalar type represents textual data, represented as
+            UTF-8 character sequences. The String type is most often used by
+            GraphQL to represent free-form human-readable text.
+
+        Raises
+        ------
+        ExecuteTimeoutError
+            If the time to execute the query exceeds the configured timeout.
+        QueryError
+            If the API returns an error.
+        """
+        _args: list[Arg] = []
+        _ctx = self._select("warnings", _args)
+        return await _ctx.execute(list[str])
 
 
 @typecheck
@@ -14996,6 +15467,410 @@ class ListTypeDef(Type):
         _args: list[Arg] = []
         _ctx = self._select("id", _args)
         return await _ctx.execute(str)
+
+
+@typecheck
+class MacContainer(Type):
+    """An immutable workspace for trusted native macOS builds. Changes
+    return a new MacContainer. The workspace tracks inputs and outputs.
+    Use withExec for unprivileged commands that keep workspace changes.
+    Eligible commands can share a VM. In a shared VM, each command can
+    write only in its workspace and in its own temporary directory. Use
+    TMPDIR for temporary files.  Use withSystemExec to run as root in a
+    private VM and keep both workspace and VM filesystem changes.  A
+    service binding gives a command an endpoint in the VM. Any process in
+    the VM that knows the address and port can connect."""
+
+    def desktop(self) -> "Service":
+        """Return the macOS desktop as a VNC service on TCP port 5900. Tunnel it
+        to connect a VNC viewer. Desktop edits are discarded when the service
+        stops. Requires a container without service bindings.
+        """
+        _args: list[Arg] = []
+        _ctx = self._select("desktop", _args)
+        return Service(_ctx)
+
+    def directory(self, path: str) -> Directory:
+        """Read a directory from the resulting Mac filesystem as a Dagger
+        Directory. Use . for the working directory.
+
+        Parameters
+        ----------
+        path:
+            Path relative to the working directory, or an absolute VM path.
+        """
+        _args = [
+            Arg("path", path),
+        ]
+        _ctx = self._select("directory", _args)
+        return Directory(_ctx)
+
+    def file(self, path: str) -> File:
+        """Read a file from the resulting Mac filesystem as a Dagger File for
+        export or use by another module.
+
+        Parameters
+        ----------
+        path:
+            Path relative to the working directory, or an absolute VM path.
+        """
+        _args = [
+            Arg("path", path),
+        ]
+        _ctx = self._select("file", _args)
+        return File(_ctx)
+
+    async def id(self) -> str:
+        """A unique identifier for this MacContainer.
+
+        Note
+        ----
+        This is lazily evaluated, no operation is actually run.
+
+        Returns
+        -------
+        str
+            The `ID` scalar type represents a unique identifier, often used to
+            refetch an object or as key for a cache. The ID type appears in a
+            JSON response as a String; however, it is not intended to be
+            human-readable. When expected as an input type, any string (such
+            as `"4"`) or integer (such as `4`) input value will be accepted as
+            an ID.
+
+        Raises
+        ------
+        ExecuteTimeoutError
+            If the time to execute the query exceeds the configured timeout.
+        QueryError
+            If the API returns an error.
+        """
+        _args: list[Arg] = []
+        _ctx = self._select("id", _args)
+        return await _ctx.execute(str)
+
+    async def stdout(self) -> str:
+        """Read standard output from the last command. Fails if no command has
+        run.
+
+        Returns
+        -------
+        str
+            The `String` scalar type represents textual data, represented as
+            UTF-8 character sequences. The String type is most often used by
+            GraphQL to represent free-form human-readable text.
+
+        Raises
+        ------
+        ExecuteTimeoutError
+            If the time to execute the query exceeds the configured timeout.
+        QueryError
+            If the API returns an error.
+        """
+        _args: list[Arg] = []
+        _ctx = self._select("stdout", _args)
+        return await _ctx.execute(str)
+
+    def sync(self) -> Self:
+        """Evaluate pending commands and validate staged files. Return this
+        container, or the first error.
+        """
+        _args: list[Arg] = []
+        _ctx = self._select("sync", _args)
+        return MacContainer(_ctx)
+
+    def terminal(
+        self,
+        *,
+        cmd: list[str] | None = None,
+        disable_dagger_in_dagger: bool | None = False,
+    ) -> Self:
+        """Open an interactive shell in the working directory. Edits are
+        discarded on exit. Bound services and their endpoint variables are
+        available. Secret variables are omitted.
+
+        Parameters
+        ----------
+        cmd:
+            Executable and arguments for the interactive session. An empty
+            list opens /bin/zsh.
+        disable_dagger_in_dagger:
+            Omit the nested Dagger session and its CLI. By default the VM can
+            call the parent Dagger engine.
+        """
+        _args = [
+            Arg("cmd", [] if cmd is None else cmd, []),
+            Arg("disableDaggerInDagger", disable_dagger_in_dagger, False),
+        ]
+        _ctx = self._select("terminal", _args)
+        return MacContainer(_ctx)
+
+    def with_directory(self, path: str, directory: Directory) -> Self:
+        """Copy the contents of a Dagger directory into the Mac filesystem.
+        Entries at other paths are preserved.
+
+        Parameters
+        ----------
+        path:
+            Destination relative to the working directory, or an absolute VM
+            path. Paths outside the workspace change the VM filesystem.
+        directory:
+            Directory whose contents to copy.
+        """
+        _args = [
+            Arg("path", path),
+            Arg("directory", directory),
+        ]
+        _ctx = self._select("withDirectory", _args)
+        return MacContainer(_ctx)
+
+    def with_env_variable(self, name: str, value: str) -> Self:
+        """Set a literal environment variable for later commands and terminals.
+        Replaces any previous setting for this name.
+
+        Parameters
+        ----------
+        name:
+            Environment variable name, for example HOME. Use letters, digits,
+            and underscores, starting with a letter or underscore.
+        value:
+            Literal value. Use withSecretVariable for credentials.
+        """
+        _args = [
+            Arg("name", name),
+            Arg("value", value),
+        ]
+        _ctx = self._select("withEnvVariable", _args)
+        return MacContainer(_ctx)
+
+    def with_exec(
+        self,
+        args: list[str],
+        *,
+        no_cache: bool | None = False,
+        timeout_seconds: int | None = 0,
+        disable_dagger_in_dagger: bool | None = False,
+    ) -> Self:
+        """Run a command as the unprivileged VM user in the working directory.
+        Keep changes to the workspace and discard other VM changes. Eligible
+        commands can share a VM. Use TMPDIR for temporary files.
+
+        Parameters
+        ----------
+        args:
+            Executable and arguments. Use an explicit shell such as /bin/sh -c
+            for pipes or variable expansion.
+        no_cache:
+            Run even if Dagger has a cached result for these inputs.
+        timeout_seconds:
+            Command timeout in seconds. Zero selects the default of 1800
+            seconds. Maximum 7200.
+        disable_dagger_in_dagger:
+            Omit the nested Dagger session and its CLI. By default the VM can
+            call the parent Dagger engine.
+        """
+        _args = [
+            Arg("args", args),
+            Arg("noCache", no_cache, False),
+            Arg("timeoutSeconds", timeout_seconds, 0),
+            Arg("disableDaggerInDagger", disable_dagger_in_dagger, False),
+        ]
+        _ctx = self._select("withExec", _args)
+        return MacContainer(_ctx)
+
+    def with_file(self, path: str, file: File) -> Self:
+        """Copy a Dagger file into the Mac filesystem. Include the filename in
+        the destination.
+
+        Parameters
+        ----------
+        path:
+            Destination relative to the working directory, or an absolute VM
+            path. Paths outside the workspace change the VM filesystem.
+        file:
+            File whose contents to copy.
+        """
+        _args = [
+            Arg("path", path),
+            Arg("file", file),
+        ]
+        _ctx = self._select("withFile", _args)
+        return MacContainer(_ctx)
+
+    def with_secret_variable(self, name: str, secret: "Secret") -> Self:
+        """Pass a secret to later withExec commands as an environment variable. A
+        terminal omits secret variables.
+
+        Parameters
+        ----------
+        name:
+            Environment variable name, for example HOME. Use letters, digits,
+            and underscores, starting with a letter or underscore.
+        secret:
+            Secret whose value the command receives.
+        """
+        _args = [
+            Arg("name", name),
+            Arg("secret", secret),
+        ]
+        _ctx = self._select("withSecretVariable", _args)
+        return MacContainer(_ctx)
+
+    def with_service_binding(self, alias: str, service: "Service") -> Self:
+        """Bind a service for later commands. Use withServiceEndpointVariable to
+        give a command its VM address and allocated TCP port. Service bindings
+        bypass command result caching.
+
+        Parameters
+        ----------
+        alias:
+            Hostname in the VM for the service. An empty alias uses the
+            service hostname. Binding the same alias again replaces its
+            target.
+        service:
+            Dagger service with at least one exposed TCP port. If using
+            host.tunnel elsewhere, pass the original service here.
+        """
+        _args = [
+            Arg("alias", alias),
+            Arg("service", service),
+        ]
+        _ctx = self._select("withServiceBinding", _args)
+        return MacContainer(_ctx)
+
+    def with_service_endpoint_variable(
+        self,
+        name: str,
+        alias: str,
+        port: int,
+        *,
+        scheme: str | None = "",
+    ) -> Self:
+        """Set a command variable to a bound service endpoint. Each command gets
+        its own listener port. For a Docker client, use name DOCKER_HOST,
+        alias docker, port 2375, and scheme tcp.
+
+        Parameters
+        ----------
+        name:
+            Environment variable name, for example HOME. Use letters, digits,
+            and underscores, starting with a letter or underscore.
+        alias:
+            Name of the service binding in this container, or its bound
+            hostname.
+        port:
+            Exposed TCP port on the service. Read the allocated VM port from
+            the variable at runtime.
+        scheme:
+            URL scheme, for example tcp or http. An empty scheme returns
+            host:port.
+        """
+        _args = [
+            Arg("name", name),
+            Arg("alias", alias),
+            Arg("port", port),
+            Arg("scheme", scheme, ""),
+        ]
+        _ctx = self._select("withServiceEndpointVariable", _args)
+        return MacContainer(_ctx)
+
+    def with_system_exec(
+        self,
+        args: list[str],
+        *,
+        no_cache: bool | None = False,
+        timeout_seconds: int | None = 0,
+        disable_dagger_in_dagger: bool | None = False,
+    ) -> Self:
+        """Run a command as root inside a private VM in the working directory.
+        Keep workspace and VM filesystem changes. Requires a provider that
+        permits root and VM state capture. Secret variables are not supported.
+
+        Parameters
+        ----------
+        args:
+            Executable and arguments. Use an explicit shell such as /bin/sh -c
+            for pipes or variable expansion.
+        no_cache:
+            Run even if Dagger has a cached result for these inputs.
+        timeout_seconds:
+            Command timeout in seconds. Zero selects the default of 1800
+            seconds. Maximum 7200.
+        disable_dagger_in_dagger:
+            Omit the nested Dagger session and its CLI. By default the VM can
+            call the parent Dagger engine.
+        """
+        _args = [
+            Arg("args", args),
+            Arg("noCache", no_cache, False),
+            Arg("timeoutSeconds", timeout_seconds, 0),
+            Arg("disableDaggerInDagger", disable_dagger_in_dagger, False),
+        ]
+        _ctx = self._select("withSystemExec", _args)
+        return MacContainer(_ctx)
+
+    def with_workdir(self, path: str) -> Self:
+        """Set the working directory for later commands, terminals, and path
+        arguments. It starts at the workspace root.
+
+        Parameters
+        ----------
+        path:
+            Absolute VM path or path relative to the current working
+            directory. Missing workspace directories are created.
+        """
+        _args = [
+            Arg("path", path),
+        ]
+        _ctx = self._select("withWorkdir", _args)
+        return MacContainer(_ctx)
+
+    def with_(self, cb: Callable[["MacContainer"], "MacContainer"]) -> "MacContainer":
+        """Call the provided callable with current MacContainer.
+
+        This is useful for reusability and readability by not breaking the calling chain.
+        """
+        return cb(self)
+
+
+@typecheck
+class MacProvider(Type):
+    """A server that supplies macOS virtual machines."""
+
+    async def id(self) -> str:
+        """A unique identifier for this MacProvider.
+
+        Note
+        ----
+        This is lazily evaluated, no operation is actually run.
+
+        Returns
+        -------
+        str
+            The `ID` scalar type represents a unique identifier, often used to
+            refetch an object or as key for a cache. The ID type appears in a
+            JSON response as a String; however, it is not intended to be
+            human-readable. When expected as an input type, any string (such
+            as `"4"`) or integer (such as `4`) input value will be accepted as
+            an ID.
+
+        Raises
+        ------
+        ExecuteTimeoutError
+            If the time to execute the query exceeds the configured timeout.
+        QueryError
+            If the API returns an error.
+        """
+        _args: list[Arg] = []
+        _ctx = self._select("id", _args)
+        return await _ctx.execute(str)
+
+    def socket(self) -> "Socket":
+        """The dedicated execution socket of a host Mac provider. Custom
+        providers cannot expose their underlying socket.
+        """
+        _args: list[Arg] = []
+        _ctx = self._select("socket", _args)
+        return Socket(_ctx)
 
 
 @typecheck
@@ -17944,6 +18819,59 @@ class Query(Root):
         _ctx = self._select("llmContent", _args)
         return LLMContent(_ctx)
 
+    def mac(
+        self,
+        *,
+        arch: str | None = "",
+        mac_os_version: str | None = "",
+        xcode_version: str | None = "",
+        provider: MacProvider | None = None,
+    ) -> MacContainer:
+        """Create an empty native macOS workspace. Dagger acquires a matching VM
+        when an operation needs it.
+
+        Parameters
+        ----------
+        arch:
+            Required VM CPU architecture, for example arm64. Leave empty to
+            accept any available architecture.
+        mac_os_version:
+            Required macOS version. Leave empty to accept any available
+            version. The built-in image provider accepts 15 or 15.3.1. Other
+            providers match the configured version exactly.
+        xcode_version:
+            Exact Xcode release, such as 16.4. The managed VM installs it on
+            first use. On the VM host, save the requested archive in
+            ~/Downloads. Dagger opens Apple Developer in your browser if the
+            archive is missing. Omit to skip Xcode setup.
+        provider:
+            Use this trusted VM provider instead of the client default. It
+            receives the workspace, commands, and any secrets and nested
+            session access you give them.
+        """
+        _args = [
+            Arg("arch", arch, ""),
+            Arg("macOSVersion", mac_os_version, ""),
+            Arg("xcodeVersion", xcode_version, ""),
+            Arg("provider", provider, None),
+        ]
+        _ctx = self._select("mac", _args)
+        return MacContainer(_ctx)
+
+    def mac_provider(self, socket: "Socket") -> MacProvider:
+        """Use a server on this socket to supply macOS VMs on demand.
+
+        Parameters
+        ----------
+        socket:
+            A socket serving dagger.mac.Machines and dagger.mac.Interactive.
+        """
+        _args = [
+            Arg("socket", socket),
+        ]
+        _ctx = self._select("macProvider", _args)
+        return MacProvider(_ctx)
+
     def module(self) -> Module:
         """Create a new module."""
         _args: list[Arg] = []
@@ -19059,8 +19987,9 @@ class Service(Type):
         Parameters
         ----------
         declared:
-            Return only container ports declared before startup. Other service
-            types return an empty list.
+            Return ports declared before startup, including exposed container
+            ports and the Mac desktop VNC port. Returns an empty list for
+            tunnels.
         """
         _args = [
             Arg("declared", declared, False),
@@ -23010,6 +23939,9 @@ __all__ = [
     "HTTPState",
     "HealthcheckConfig",
     "Host",
+    "HostMachine",
+    "HostMachineCapacity",
+    "HostMachineInventory",
     "HostTunnel",
     "Identifier",
     "IdentifierWord",
@@ -23032,6 +23964,8 @@ __all__ = [
     "LLMTokenUsage",
     "Label",
     "ListTypeDef",
+    "MacContainer",
+    "MacProvider",
     "Module",
     "ModuleConfigClient",
     "ModuleNaming",

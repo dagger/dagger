@@ -67,6 +67,22 @@ func RequireSessionResourcesOf(ctx context.Context, results ...AnyResult) error 
 	return nil
 }
 
+// RequiresSessionResourcesExcept reports whether a result depends on a
+// session resource other than the explicitly allowed handle.
+func (c *Cache) RequiresSessionResourcesExcept(result AnyResult, allowed SessionResourceHandle) bool {
+	if result == nil {
+		return false
+	}
+	shared := result.cacheSharedResult()
+	if shared == nil {
+		return false
+	}
+	c.egraphMu.RLock()
+	defer c.egraphMu.RUnlock()
+	required := shared.requiredSessionResources
+	return required != nil && !required.Empty() && (required.Size() != 1 || !required.Contains(allowed))
+}
+
 // requireBorrowedSessionResourcesLocked gives res a dependency on every
 // session-resource result in the closures of the results its call's
 // resolver borrowed through, so res requires what they require. Callers hold

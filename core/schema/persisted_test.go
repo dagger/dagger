@@ -22,7 +22,8 @@ const persistedSchemaTestSession = "persisted-schema-session"
 // persistedSchemaTestEnv builds the actual core schema over a path-backed
 // cache so fixtures exercise real installed classes and loaders.
 type persistedSchemaTestEnv struct {
-	dbPath string
+	dbPath   string
+	platform core.Platform
 }
 
 func (env *persistedSchemaTestEnv) open(t *testing.T) (context.Context, *dagql.Cache, *dagql.Server) {
@@ -34,7 +35,7 @@ func (env *persistedSchemaTestEnv) open(t *testing.T) (context.Context, *dagql.C
 	require.Equal(t, dagql.CachePersistenceResetNone, cache.PersistenceResetReason())
 	ctx = dagql.ContextWithCache(ctx, cache)
 	ctx = engine.ContextWithClientMetadata(ctx, &engine.ClientMetadata{ClientID: "persisted-schema-client", SessionID: persistedSchemaTestSession})
-	srv := &currentTypeDefsTestServer{}
+	srv := &currentTypeDefsTestServer{platform: env.platform}
 	base, err := NewCoreSchemaBase(ctx, srv)
 	require.NoError(t, err)
 	root := core.NewRoot(srv)
@@ -87,7 +88,7 @@ func TestCoreSchemaObjectsHavePersistedFamilies(t *testing.T) {
 		families[name] = family.Name
 	}
 	require.Equal(t, persistedSchemaExpectedWithoutCodec, missing, "every installed core object either has a codec pair with a registered family or is one of the documented exceptions")
-	for _, name := range []string{"EnvVariable", "Port", "Label", "HealthcheckConfig", "SDKConfig", "ModuleConfigClient", "Schema", "GitBundleRef", "CurrentModule", "WorkspaceMigration", "WorkspaceMigrationStep", "Cloud", "Terminal", "Artifact", "Artifacts", "CollectionTypeDef", "CollectionDelta", "Address", "WorkspaceSDK", "Check", "Container", "Directory", "GitRepository"} {
+	for _, name := range []string{"EnvVariable", "Port", "Label", "HealthcheckConfig", "SDKConfig", "ModuleConfigClient", "Schema", "GitBundleRef", "CurrentModule", "WorkspaceMigration", "WorkspaceMigrationStep", "Cloud", "Terminal", "Artifact", "Artifacts", "CollectionTypeDef", "CollectionDelta", "Address", "WorkspaceSDK", "Check", "Container", "Directory", "GitRepository", "MacContainer"} {
 		require.Contains(t, families, name, "%s is an installed core object with a family", name)
 	}
 }
@@ -115,8 +116,13 @@ var persistedSchemaExpectedWithoutCodec = []string{
 	// Generators, like checks, wrap an unevaluated artifact function and
 	// are never returned from a persistable field.
 	"Generator(*core.Generator encode=false decode=false family=false)",
-	// These conversation values have no persisted representation.
 	"GitPushResult(*core.GitPushResult encode=false decode=false family=false)",
+	// Host machine queries read live reservations on each call. The results
+	// belong to the current client and cannot be replayed from the cache.
+	"HostMachine(*core.HostMachine encode=false decode=false family=false)",
+	"HostMachineCapacity(*core.HostMachineCapacity encode=false decode=false family=false)",
+	"HostMachineInventory(*core.HostMachineInventory encode=false decode=false family=false)",
+	// These conversation values have no persisted representation.
 	"LLM(*core.LLM encode=false decode=false family=false)",
 	"LLMContentBlock(*core.LLMContentBlock encode=false decode=false family=false)",
 	"LLMMessage(*core.LLMMessage encode=false decode=false family=false)",

@@ -9,6 +9,7 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/containerd/containerd/v2/core/mount"
 	"github.com/containerd/continuity/sysx"
@@ -76,6 +77,23 @@ func TestCopyFileDisableHardlinks(t *testing.T) {
 	got, err := os.ReadFile(filepath.Join(dstRoot, "copied.txt"))
 	require.NoError(t, err)
 	require.Equal(t, "hello", string(got))
+}
+
+func TestCopyDirectoryContentsPreserveNewDestinationTime(t *testing.T) {
+	src, dst := t.TempDir(), t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(src, "file"), nil, 0644))
+	mtime := time.Unix(123456789, 123456)
+	require.NoError(t, os.Chtimes(src, mtime, mtime))
+	copier, err := NewCopier(Mount{Root: dst})
+	require.NoError(t, err)
+	defer copier.Close()
+	require.NoError(t, copier.Copy(t.Context(), Mount{Root: src}, "/", "/new", CopyOptions{
+		CopyDirContents: true,
+		ReplaceExisting: true,
+	}))
+	got, err := os.Stat(filepath.Join(dst, "new"))
+	require.NoError(t, err)
+	require.True(t, mtime.Equal(got.ModTime()))
 }
 
 func TestCopyDirectoryDisableSourceHardlinksPreservesInternalHardlinks(t *testing.T) {

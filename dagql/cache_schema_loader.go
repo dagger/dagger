@@ -56,7 +56,7 @@ func (c *Cache) schemaModuleLookup(ctx context.Context, sessionID string, record
 		}
 		// An inaccessible installed candidate does not suppress the recorded
 		// row or the ordinary canonical fallback.
-		if !c.sessionSatisfiesResourceRequirementsLocked(sessionID, operational) || !c.sessionSatisfiesResourceRequirementsLocked(sessionID, scoped) {
+		if !c.resultResourcesSatisfiedLocked(resultResourceScopeFromContext(ctx, sessionID), operational) || !c.resultResourcesSatisfiedLocked(resultResourceScopeFromContext(ctx, sessionID), scoped) {
 			continue
 		}
 		for scopedClass := range c.outputEqClassesForResultLocked(scoped.id) {
@@ -71,13 +71,13 @@ func (c *Cache) schemaModuleLookup(ctx context.Context, sessionID string, record
 	}
 	if selected == nil {
 		now := time.Now().Unix()
-		if (recorded.expiresAtUnix == 0 || recorded.expiresAtUnix > now) && c.sessionSatisfiesResourceRequirementsLocked(sessionID, recorded) {
+		if (recorded.expiresAtUnix == 0 || recorded.expiresAtUnix > now) && c.resultResourcesSatisfiedLocked(resultResourceScopeFromContext(ctx, sessionID), recorded) {
 			selected = recorded
 		} else {
-			selected = c.canonicalEquivalentSharedResultLocked(sessionID, recorded, now, true)
+			selected = c.canonicalEquivalentSharedResultLocked(resultResourceScopeFromContext(ctx, sessionID), recorded, now, true)
 		}
 	}
-	if !c.sessionSatisfiesResourceRequirementsLocked(sessionID, selected) {
+	if !c.resultResourcesSatisfiedLocked(resultResourceScopeFromContext(ctx, sessionID), selected) {
 		return sharedResultLookup{}, fmt.Errorf("resolve result %d: session %q has not bound the session resources this result requires", recordedID, sessionID)
 	}
 	generation := selected.requiredSessionResourcesGen.Load()

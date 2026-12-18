@@ -23,6 +23,29 @@ func TestArtifactPreviewFlagsAreIndependent(t *testing.T) {
 	require.Equal(t, "LINK\n"+links.String(), table.String())
 }
 
+func TestArtifactPreviewMacShells(t *testing.T) {
+	const input = `[
+ {"Module":"app","Path":["app","machine"],"LocalPath":["machine"],"Type":"MacContainer","Items":[{"Keys":[]}]},
+ {"Module":"app","Path":["app","workspace"],"LocalPath":["workspace"],"Type":"MacContainer","Items":[{"Keys":[]}]},
+ {"Module":"app","Path":["app","check"],"LocalPath":["check"],"Type":"Check","Items":[{"Keys":[]}]}
+ ]`
+	preview := func(selectors ...string) string {
+		t.Helper()
+		var links, diagnostics bytes.Buffer
+		args := append([]string{"shell", "-l", "-f=link"}, selectors...)
+		require.NoError(t, PreviewArtifacts(strings.NewReader(input), &links, &diagnostics, args))
+		require.Empty(t, diagnostics.String())
+		return strings.TrimSpace(links.String())
+	}
+	links := strings.Split(preview(), "\n")
+	require.ElementsMatch(t, []string{"dag+mac-container://?name=machine", "dag+mac-container://?name=workspace"}, links)
+	for _, link := range links {
+		require.Equal(t, link, preview(link))
+	}
+	require.Equal(t, "dag+mac-container://?name=machine", preview("--mac-container=app/machine"))
+	require.Equal(t, "dag+mac-container://?name=workspace", preview("--mac-container=app/workspace"))
+}
+
 func TestArtifactPreviewCanonicalTable(t *testing.T) {
 	const input = `[
  {"Module":"golang","Path":["golang","modules","generate","stale"],"LocalPath":["generate","stale"],"Type":"Check","Collections":[{"Fields":["modules"],"Type":"GolangModules","ItemType":"GolangModule"}],"Items":[{"Keys":["."]},{"Keys":["sdk"]}]},

@@ -31,7 +31,7 @@ func TestPartSourceSelectionLaterRoute(t *testing.T) {
 		c.egraphMu.Lock()
 		defer c.egraphMu.Unlock()
 		match := c.lookupMatchForCallLocked(frame, lookup.recipe, lookup.self, lookup.inputs, time.Now().Unix())
-		return c.selectLookupCandidateForSessionLocked(session, match.candidates), match.route
+		return c.selectLookupCandidateForSessionLocked(resultResourceScope{sessionID: session}, match.candidates), match.route
 	}
 	before, route := ordinary()
 	require.Same(t, receiver.cacheSharedResult(), before)
