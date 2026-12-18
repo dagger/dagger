@@ -59,8 +59,24 @@ const (
 
 const gitignoreFile = ".gitignore"
 
+// GitFilesLoader reads files of a repository by object ID, each as "mode oid
+// path", and gives the reader of what it read. The files come from the
+// repository's cached reads of those objects, not from the mirror, so the
+// same objects are read once by every engine that holds the record, and the
+// loader doesn't hold the mirror.
+type GitFilesLoader func(ctx context.Context, files []string) (GitFileReader, error)
+
+// GitFileReader returns the contents of one of the files a GitFilesLoader
+// loaded, by its path.
+type GitFileReader func(ctx context.Context, path string) ([]byte, error)
+
 // GitTreeFiles is a commit's tree in a blobless mirror: every path and object
 // ID is known, and file contents are fetched by ID when asked for.
+//
+// Contents come from one of two places. With git set, which is valid only
+// while the mirror is held, Fetch fetches them into the mirror and Read reads
+// them there. With load set, which holds no mirror, Fetch loads them by object
+// ID and Read reads what was loaded.
 type GitTreeFiles struct {
 	// Tree is the commit's paths.
 	Tree *layercopy.PathTree
@@ -68,6 +84,9 @@ type GitTreeFiles struct {
 	repo    *RemoteGitRepository
 	git     *gitutil.GitCLI
 	entries map[string]gitTreeEntry
+
+	load    GitFilesLoader
+	readers map[string]GitFileReader
 }
 
 type gitTreeEntry struct {
@@ -178,7 +197,15 @@ func (files *GitTreeFiles) Named(names ...string) []string {
 // whose contents the mirror holds, needs nothing. It asks the mirror only
 // about these paths' objects, not the commit's whole tree: on an empty mirror
 // that is every object of the commit.
+//
+// Where contents are loaded by object ID instead (load), Fetch loads those of
+// paths not loaded before in one read, and fetches nothing into the mirror. A
+// symlink's contents are its target, which a loaded file can't give, so it has
+// none to load, and Read of it fails.
 func (files *GitTreeFiles) Fetch(ctx context.Context, paths []string) error {
+	if files.load != nil {
+		return files.loadContents(ctx, paths)
+	}
 	var oids []string
 	for _, p := range paths {
 		if entry, ok := files.entries[p]; ok && entry.mode != gitModeGitlink {
@@ -198,13 +225,57 @@ func (files *GitTreeFiles) Fetch(ctx context.Context, paths []string) error {
 	return nil
 }
 
+// loadContents is Fetch of contents that are loaded by object ID. The list it
+// sends depends only on the objects and their paths, in the order of a read of
+// the same files (GitSparseReadFiles), so a commit that changes none of them
+// sends the same list as the commit before it. It holds only the files asked
+// for, never an attribute file, so none is converted as a checkout converts it:
+// Read gives the bytes of the object.
+func (files *GitTreeFiles) loadContents(ctx context.Context, paths []string) error {
+	var list, loading []string
+	for _, p := range paths {
+		entry, ok := files.entries[p]
+		if !ok || entry.mode == gitModeGitlink || entry.mode == gitModeSymlink {
+			continue
+		}
+		if _, loaded := files.readers[p]; loaded {
+			continue
+		}
+		list = append(list, entry.mode+" "+entry.oid+" "+p)
+		loading = append(loading, p)
+	}
+	if len(list) == 0 {
+		return nil
+	}
+	slices.Sort(list)
+	list = slices.Compact(list)
+	read, err := files.load(ctx, list)
+	if err != nil {
+		return fmt.Errorf("load file contents: %w", err)
+	}
+	if files.readers == nil {
+		files.readers = map[string]GitFileReader{}
+	}
+	for _, p := range loading {
+		files.readers[p] = read
+	}
+	return nil
+}
+
 // Read returns a file's contents as Git stores them, after Fetch.
 func (files *GitTreeFiles) Read(ctx context.Context, p string) ([]byte, error) {
 	entry, ok := files.entries[p]
 	if !ok {
 		return nil, fmt.Errorf("read %q: %w", p, os.ErrNotExist)
 	}
-	return files.git.Run(ctx, "cat-file", "blob", entry.oid)
+	if files.load == nil {
+		return files.git.Run(ctx, "cat-file", "blob", entry.oid)
+	}
+	read, ok := files.readers[p]
+	if !ok {
+		return nil, fmt.Errorf("read %q: its contents weren't loaded", p)
+	}
+	return read(ctx, p)
 }
 
 // sparseManifest marks each path of the commit's tree that isn't a directory:
@@ -326,9 +397,10 @@ func (files *GitTreeFiles) writeSparseDirs(snapshotRoot string) error {
 // commit's tree: the manifest, which marks every path of the tree that isn't a
 // directory as one the sparse tree holds or one only the full tree has, with the
 // files plan picks among the held ones, and the objects, each path's mode and
-// object ID. It holds the blobless mirror for all of it, and fetches only what
-// plan reads. The lists are small, and are all a read needs to be identified by
-// the files it selects.
+// object ID. It holds the blobless mirror only to list the tree. plan reads
+// files by load, which fetches only what it reads, and takes the mirror itself
+// when it has to. The lists are small, and are all a read needs to be identified
+// by the files it selects.
 //
 // Sessions that ask for the same lists at the same moment share one build, as
 // they do for the tree (SparseTree): key identifies it, and must differ from the
@@ -340,6 +412,7 @@ func (ref *RemoteGitRef) SparseWorkspaceLists(
 	ctx context.Context,
 	dag *dagql.Server,
 	key string,
+	load GitFilesLoader,
 	plan func(context.Context, *GitTreeFiles) ([]string, error),
 ) (*Directory, error) {
 	query, err := CurrentQuery(ctx)
@@ -357,15 +430,22 @@ func (ref *RemoteGitRef) SparseWorkspaceLists(
 		return nil, err
 	}
 	return shareGitSparseBuild(ctx, query, key+services, "/", func(ctx context.Context) (bkcache.ImmutableRef, error) {
-		return ref.buildSparseWorkspaceLists(ctx, repo, plan)
+		return ref.buildSparseWorkspaceLists(ctx, repo, load, plan)
 	})
 }
 
 // buildSparseWorkspaceLists writes the lists of this commit's tree into a new
 // snapshot (SparseWorkspaceLists).
+//
+// Only the listing of the tree is read under the mirror's lock, from the commit
+// fetched there. plan then reads the files the listing names by their object
+// IDs, which no later change to the mirror can alter, and the loads that do it
+// take the lock themselves, so the lists describe the commit's tree as the
+// listing read it, and plan never holds the lock while it asks for them.
 func (ref *RemoteGitRef) buildSparseWorkspaceLists(
 	ctx context.Context,
 	repo *RemoteGitRepository,
+	load GitFilesLoader,
 	plan func(context.Context, *GitTreeFiles) ([]string, error),
 ) (_ bkcache.ImmutableRef, rerr error) {
 	query, err := CurrentQuery(ctx)
@@ -384,26 +464,27 @@ func (ref *RemoteGitRef) buildSparseWorkspaceLists(
 		}
 	}()
 	err = MountRef(ctx, listsRef, func(root string, _ *mount.Mount) error {
-		var manifest, objects []byte
-		var listsObjects bool
+		var files *GitTreeFiles
 		err := repo.mount(ctx, 1, false, []GitRefBackend{ref}, func(ctx context.Context, git *gitutil.GitCLI) error {
-			files, err := loadGitTreeFiles(ctx, repo, git, ref.SHA)
-			if err != nil {
-				return err
-			}
-			if files.hasSubmodules() {
-				manifest = files.submodulesManifest()
-				return nil
-			}
+			var err error
+			files, err = loadGitTreeFiles(ctx, repo, git, ref.SHA)
+			return err
+		})
+		if err != nil {
+			return err
+		}
+		// The mirror is released: its CLI is valid no longer.
+		files.git, files.load = nil, load
+		var manifest, objects []byte
+		listsObjects := !files.hasSubmodules()
+		if listsObjects {
 			paths, err := plan(ctx, files)
 			if err != nil {
 				return err
 			}
-			manifest, objects, listsObjects = files.sparseManifest(paths), files.objectList(), true
-			return nil
-		})
-		if err != nil {
-			return err
+			manifest, objects = files.sparseManifest(paths), files.objectList()
+		} else {
+			manifest = files.submodulesManifest()
 		}
 		if listsObjects {
 			if err := os.WriteFile(filepath.Join(root, gitSparseObjectsFile), objects, 0o600); err != nil {
@@ -1734,7 +1815,6 @@ func (repo *RemoteGitRepository) SparseFiles(ctx context.Context, dag *dagql.Ser
 	if err != nil {
 		return nil, err
 	}
-	var index bytes.Buffer
 	oids := make([]string, 0, len(files))
 	// The files are timed by their object IDs, as a full checkout times them.
 	objects := make(gitCheckoutObjects, len(files))
@@ -1748,7 +1828,6 @@ func (repo *RemoteGitRepository) SparseFiles(ctx context.Context, dag *dagql.Ser
 			oids = append(oids, oid)
 			objects[path.Join(gitSparseTreeDir, filepath.ToSlash(p))] = oid
 		}
-		fmt.Fprintf(&index, "%s %s\t%s\x00", mode, oid, p)
 	}
 	poolAny, _ := gitBlobPools.LoadOrStore(poolKey, &gitBlobPool{pending: map[string]struct{}{}})
 	pool := poolAny.(*gitBlobPool)
@@ -1775,34 +1854,7 @@ func (repo *RemoteGitRepository) SparseFiles(ctx context.Context, dag *dagql.Ser
 			if err != nil {
 				return fmt.Errorf("fetch file contents: %w", err)
 			}
-			dest := filepath.Join(root, gitSparseTreeDir)
-			if err := os.Mkdir(dest, 0o755); err != nil {
-				return err
-			}
-			for _, d := range dirs {
-				if !filepath.IsLocal(d) {
-					return fmt.Errorf("sparse files: bad directory %q", d)
-				}
-				if err := os.MkdirAll(filepath.Join(dest, d), 0o755); err != nil {
-					return err
-				}
-			}
-			for _, f := range files {
-				_, rest, _ := strings.Cut(f, " ")
-				_, p, _ := strings.Cut(rest, " ")
-				if err := os.MkdirAll(filepath.Join(dest, filepath.Dir(p)), 0o755); err != nil {
-					return err
-				}
-			}
-			indexFile := filepath.Join(root, "index")
-			git = git.New(gitutil.WithWorkTree(dest), gitutil.WithIndexFile(indexFile))
-			if _, err := git.RunWithStdin(ctx, &index, "update-index", "-z", "--add", "--index-info"); err != nil {
-				return fmt.Errorf("build index: %w", err)
-			}
-			if _, err := git.Run(ctx, "checkout-index", "--all", "--force"); err != nil {
-				return fmt.Errorf("write files: %w", err)
-			}
-			return os.Remove(indexFile)
+			return writeSparseFiles(ctx, git, root, files, dirs)
 		})
 		if err != nil {
 			return err
@@ -1825,6 +1877,44 @@ func (repo *RemoteGitRepository) SparseFiles(ctx context.Context, dag *dagql.Ser
 	dir.SetPath("/" + gitSparseTreeDir)
 	dir.SetSnapshot(snap)
 	return dir, nil
+}
+
+// writeSparseFiles writes files, each "mode oid path", and the directories
+// dirs under gitSparseTreeDir of snapshotRoot, from a mirror that holds their
+// objects, as a checkout writes them. The files alone make the index, so no
+// attribute file applies to a file unless it is one of them: a file is written
+// as the object has it unless the files hold the attributes that convert it.
+func writeSparseFiles(ctx context.Context, git *gitutil.GitCLI, snapshotRoot string, files, dirs []string) error {
+	dest := filepath.Join(snapshotRoot, gitSparseTreeDir)
+	if err := os.Mkdir(dest, 0o755); err != nil {
+		return err
+	}
+	for _, d := range dirs {
+		if !filepath.IsLocal(d) {
+			return fmt.Errorf("sparse files: bad directory %q", d)
+		}
+		if err := os.MkdirAll(filepath.Join(dest, d), 0o755); err != nil {
+			return err
+		}
+	}
+	var index bytes.Buffer
+	for _, f := range files {
+		mode, rest, _ := strings.Cut(f, " ")
+		oid, p, _ := strings.Cut(rest, " ")
+		if err := os.MkdirAll(filepath.Join(dest, filepath.Dir(p)), 0o755); err != nil {
+			return err
+		}
+		fmt.Fprintf(&index, "%s %s\t%s\x00", mode, oid, p)
+	}
+	indexFile := filepath.Join(snapshotRoot, "index")
+	git = git.New(gitutil.WithWorkTree(dest), gitutil.WithIndexFile(indexFile))
+	if _, err := git.RunWithStdin(ctx, &index, "update-index", "-z", "--add", "--index-info"); err != nil {
+		return fmt.Errorf("build index: %w", err)
+	}
+	if _, err := git.Run(ctx, "checkout-index", "--all", "--force"); err != nil {
+		return fmt.Errorf("write files: %w", err)
+	}
+	return os.Remove(indexFile)
 }
 
 // fetchPooled fetches whatever own and pooled, the objects other readers are
