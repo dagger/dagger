@@ -95,6 +95,7 @@ Before submitting your pull request, follow this checklist.
 - Generate API docs, client bindings, and other generated files with `dagger generate`, and include the output in your git commit.
 - Call all linters: `dagger check *:lint`
 - If your change is user-facing, add a release note: run `changie new` then follow instructions. Add produced files to your commit.
+  - If the check `test-split:test-released-schema` fails because the API a released view serves changes on purpose, the note must also tell readers who it affects, and name the patch that accepts the difference: add `Accepts: <patch file name>` under `custom:` in the note's file. The failure of the check says how. See `.dagger/modules/test-split/accepted/README.md`.
 - Understand the license. All contributions are made under the Apache License 2.0 (Apache-2.0). Make sure you are willing and able to honor the terms of the license.
 - Make sure all your commits are accompanied by a [Developer Certificate of Origin (DCO)](https://developercertificate.org). You can do this with `git commit -s`. The `Signed-off-by` line must match the author's real name.
 - Make sure your git commit messages are useful, accurate and concise. See [How to Write a Git Commit Message](https://chris.beams.io/posts/git-commit/)
