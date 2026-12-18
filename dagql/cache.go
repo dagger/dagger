@@ -5024,8 +5024,8 @@ type ongoingCall struct {
 	releaseOperationLeaseFn     func(context.Context) error
 	releaseSharedWorkLeasesOnce sync.Once
 	// producerClosed is set under callsMu when the callback or the result's
-	// publication failed after the session whose scope the work runs under was
-	// removed. The call is retired from ongoingCalls at the same time, so a
+	// publication failed after the session whose scope the work runs under began
+	// closing. The call is retired from ongoingCalls at the same time, so a
 	// waiter from a live session can take the work over with its own callback.
 	producerClosed bool
 
@@ -8771,10 +8771,11 @@ func (c *Cache) runCall(
 		// A failed call takes no more joiners: a caller that arrives now runs
 		// the call itself, not the failure of the one that ended.
 		//
-		// Session removal closes the producer's scope before it tears down any of
-		// the work's dependencies, so a failure after the closure may be any
-		// error teardown causes. The waiters take the work over.
-		oc.producerClosed = oc.clientScopeLease.SessionClosed()
+		// A session that begins closing stops the work that needs it, and removal
+		// closes the producer's scope before it tears down any of the work's
+		// dependencies, so a failure after the closing began may be what either
+		// causes. The waiters take the work over.
+		oc.producerClosed = oc.clientScopeLease.SessionClosing()
 		c.retireOngoingCallLocked(oc)
 		c.callsMu.Unlock()
 		// A successful callback's outcome is its publication's, logged there.
@@ -8925,7 +8926,7 @@ func (c *Cache) publishRun(oc *ongoingCall) {
 		oc.pendingEdge = &pendingRetention{expiresAtUnix: oc.persistedEdgeExpiresAtUnix}
 	}
 	// Publication runs under the producer's scope too; see the callback.
-	oc.producerClosed = oc.initCompletedResultErr != nil && oc.clientScopeLease.SessionClosed()
+	oc.producerClosed = oc.initCompletedResultErr != nil && oc.clientScopeLease.SessionClosing()
 	// The run takes no join from here on, so the foreign waiters it decides for
 	// are those it has now.
 	c.retireOngoingCallLocked(oc)

@@ -278,11 +278,14 @@ func (c *Cache) sharedRunIndexedLocked(oc *ongoingCall) bool {
 }
 
 // sharedCandidatesLocked returns the shared runs of other sessions that a call
-// of the session may join, the one with its recipe digest first. callsMu must
-// be held.
+// of the session may join, the one with its recipe digest first. A run whose
+// producer's session is closing takes no more joins: the work that needs that
+// session stops, so a call that joined it would wait for a run that is likely
+// to end in a failure. Callers that joined before keep waiting. callsMu must be
+// held.
 func (c *Cache) sharedCandidatesLocked(sessionID string, recipe digest.Digest, term string) []sharedCandidate {
 	usable := func(oc *ongoingCall) bool {
-		return oc != nil && !oc.joinClosed && oc.producerSession != sessionID
+		return oc != nil && !oc.joinClosed && oc.producerSession != sessionID && !oc.clientScopeLease.SessionClosing()
 	}
 	var cands []sharedCandidate
 	byRecipe := c.sharedRunsByRecipe[recipe]

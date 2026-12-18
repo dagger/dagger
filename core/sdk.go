@@ -8,6 +8,7 @@ import (
 	"slices"
 
 	"github.com/dagger/dagger/dagql"
+	"github.com/dagger/dagger/engine"
 	"github.com/dagger/dagger/engine/engineutil"
 )
 
@@ -249,6 +250,11 @@ func (r *ContainerRuntime) Call(
 	fnCall *FunctionCall,
 	moduleContext dagql.ObjectResult[*Module],
 ) error {
+	// The function's process works through the client of the session that
+	// called it, so it can't finish once that session begins closing. It stops
+	// then, instead of running on while others wait for it.
+	ctx, stop := engine.StopWhenSessionCloses(ctx)
+	defer stop()
 	hideCtx := dagql.WithSkip(ctx)
 
 	ctr := r.Container
