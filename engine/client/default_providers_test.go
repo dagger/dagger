@@ -49,6 +49,8 @@ func (socketMachineHost) Resolve(context.Context, *mac.Requirements) (*mac.Envir
 }
 
 func TestDefaultProviderMacExecutionOnly(t *testing.T) {
+	// The default macOS temporary directory can exceed the Unix socket path limit.
+	t.Setenv("TMPDIR", "/tmp")
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
 	serve := func(register func(*grpc.Server)) *grpc.ClientConn {

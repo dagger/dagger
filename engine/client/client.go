@@ -849,6 +849,8 @@ func (c *Client) sessionAttachables(ctx context.Context) ([]SessionAttachable, e
 		if err != nil {
 			return nil, errors.Join(err, macProvider.Close())
 		}
+		// Session setup can fail before runSessionAttachables takes ownership.
+		context.AfterFunc(c.internalCtx, func() { _ = cc.Close() })
 		macProvider = mac.WithExecutionSocket(macProvider, cc)
 	}
 	providers[sockets.ProviderURL(sockets.Mac)] = func(s *grpc.Server) {

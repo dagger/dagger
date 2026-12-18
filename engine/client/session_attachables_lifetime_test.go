@@ -231,6 +231,32 @@ func TestSessionClosedByEngineReportsCause(t *testing.T) {
 	}
 }
 
+func TestDefaultMacProviderClosesBeforeSessionStarts(t *testing.T) {
+	t.Setenv("DAGGER_MAC_HOST", "")
+	t.Setenv("DOCKER_CONFIG", t.TempDir())
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	c := &Client{
+		Params:      Params{DefaultProviders: DefaultProviders{Mac: "unix://" + t.TempDir() + "/mac.sock"}},
+		internalCtx: ctx,
+	}
+	attachables, err := c.sessionAttachables(t.Context())
+	require.NoError(t, err)
+	for _, a := range attachables {
+		if host, ok := a.(mac.VMHostAttachable); ok {
+			t.Cleanup(func() { _ = host.Close() })
+			// A failed handshake cancels the client before runSessionAttachables starts.
+			cancel()
+			require.Eventually(t, func() bool {
+				_, err := host.Resolve(t.Context(), &mac.Requirements{})
+				return errors.Is(err, grpc.ErrClientConnClosing)
+			}, time.Second, 10*time.Millisecond)
+			return
+		}
+	}
+	t.Fatal("missing Mac provider")
+}
+
 func TestEngineDisconnectClosesSSHMacProvider(t *testing.T) {
 	t.Setenv("DAGGER_MAC_HOST", "test-mac")
 	t.Setenv("PATH", t.TempDir())

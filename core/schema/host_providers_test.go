@@ -143,6 +143,8 @@ func TestDefaultProviderKeepsExplicitCredentials(t *testing.T) {
 	var ctr dagql.ObjectResult[*core.Container]
 	// These calls must not select a host socket. There is no client connection.
 	for _, a := range []gitArgs{
+		// Git tries HTTPS and SSH separately when the protocol is missing.
+		{URL: "example.org/org/repo.git"},
 		{URL: "git@example.org:org/repo.git"},
 		{URL: "https://user@example.org/repo"},
 		{URL: "https://example.org/repo", HTTPAuthToken: dagql.Opt(core.SecretID{})},

@@ -2,7 +2,6 @@ package schema
 
 import (
 	"context"
-	"errors"
 
 	"github.com/dagger/dagger/core"
 	"github.com/dagger/dagger/dagql"
@@ -22,10 +21,9 @@ func defaultGitAuth(ctx context.Context, _ dagql.ObjectResult[*core.Query], a gi
 	if md == nil || !md.DefaultGitAuth {
 		return nil
 	}
+	// For a URL without a scheme, git selects each candidate separately.
+	// Apply the default to the HTTPS candidate so Git can still try SSH.
 	remote, err := gitutil.ParseURL(a.URL)
-	if errors.Is(err, gitutil.ErrUnknownProtocol) {
-		remote, err = gitutil.ParseURL("https://" + a.URL)
-	}
 	if err != nil || remote.User != nil || (remote.Scheme != gitutil.HTTPProtocol && remote.Scheme != gitutil.HTTPSProtocol) {
 		return nil
 	}
