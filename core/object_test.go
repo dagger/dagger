@@ -456,6 +456,46 @@ func TestModuleObjectSDKInputInlineChild(t *testing.T) {
 	}
 }
 
+func TestModuleObjectSDKInputExpiredReceiver(t *testing.T) {
+	t.Parallel()
+	f := newModuleOwnershipTest(t)
+	ctx := f.session("producer")
+	batch := f.batchType(ctx)
+	batch.Fields = map[string]any{
+		"items": []any{map[string]any{"message": "first"}, map[string]any{"message": "second"}},
+	}
+	frame := moduleObjectTestSyntheticCall("batch", batch)
+	parent, err := f.cache.GetOrInitCall(ctx, "producer", f.dag, &dagql.CallRequest{ResultCall: frame}, func(ctx context.Context) (dagql.AnyResult, error) {
+		dagql.ExpireBy(ctx, 1)
+		return dagql.NewObjectResultForCall(batch, f.dag, frame)
+	})
+	assert.NilError(t, err)
+
+	// The next method still receives the batch, even though its recipe
+	// can no longer be used to look it up when converting inline items.
+	fields, err := moduleFunctionReceiverFields(ctx, &CallOpts{ParentTyped: parent})
+	assert.NilError(t, err)
+	assert.DeepEqual(t, batch.Fields, fields)
+
+	// A view must keep the source as the receiver of its stored fields.
+	viewCall, err := dagql.ChildFieldCallForResult(parent, artifactViewField, batch.Type())
+	assert.NilError(t, err)
+	view := *batch
+	view.ArtifactView = &ArtifactView{}
+	wrapped, err := dagql.NewObjectResultForCall(&view, f.dag, viewCall)
+	assert.NilError(t, err)
+	scope := &privateCollectionIdentityScope{}
+	fields, err = moduleFunctionReceiverFields(dagql.WithResultScope(ctx, scope), &CallOpts{ParentTyped: wrapped})
+	assert.NilError(t, err)
+	assert.DeepEqual(t, batch.Fields, fields)
+	assert.Equal(t, 3, len(scope.results)) // the wrapper and both items
+	for _, item := range scope.results[1:] {
+		call, err := item.ResultCall()
+		assert.NilError(t, err)
+		assert.Equal(t, resultID(t, parent), call.Receiver.ResultID)
+	}
+}
+
 func TestModuleObjectConvertFromSDKResultOwnsFields(t *testing.T) {
 	obj := NewObjectTypeDef("StoredSelection", "", nil)
 	ctx := dagql.ContextWithCall(t.Context(), moduleObjectTestSyntheticCall("storedSelection", &ModuleObject{TypeDef: obj}))
@@ -1404,14 +1444,15 @@ func TestModuleObjectAttachmentRetainsRewrittenInlineFields(t *testing.T) {
 	installTypeDefTestClasses(dag)
 	typ := &ModuleObjectType{typeDef: NewObjectTypeDef("Child", "", nil)}
 	ctx = dagql.ContextWithCall(ctx, moduleObjectTestSyntheticCall("inline", &ModuleObject{TypeDef: typ.typeDef}))
-	original := map[string]any{"handle": "old-engine-id"}
+	old, err := dagql.NewResultForCall(dagql.String("old"), moduleObjectTestSyntheticCall("old", dagql.String("")))
+	assert.NilError(t, err)
+	original := map[string]any{"handle": old}
 	relocated, err := dagql.NewResultForCall(dagql.String("relocated"), moduleObjectTestSyntheticCall("relocated", dagql.String("")))
 	assert.NilError(t, err)
 	updated, deps, err := attachTypedModuleObjectValue(ctx, typ, original, func(value dagql.AnyResult) (dagql.AnyResult, error) {
-		obj, ok := dagql.UnwrapAs[*ModuleObject](value)
-		assert.Assert(t, ok)
-		obj.Fields["handle"] = relocated
-		return value, nil
+		// Only the handle is attached: the inline object holding it is not.
+		assert.Assert(t, value == old, "attached %T, not the inline field's handle", value.Unwrap())
+		return relocated, nil
 	})
 	assert.NilError(t, err)
 	fields, ok := updated.(map[string]any)
@@ -1422,7 +1463,7 @@ func TestModuleObjectAttachmentRetainsRewrittenInlineFields(t *testing.T) {
 	// The owner's state refers to the handle, so the owner depends on it.
 	assert.Equal(t, len(deps), 1)
 	assert.Assert(t, deps[0] == handle, "the dependency is the inline field's handle, got %T", deps[0].Unwrap())
-	assert.Equal(t, original["handle"], any("old-engine-id"), "attachment must not change the caller's map")
+	assert.Assert(t, original["handle"] == old, "attachment must not change the caller's map")
 }
 
 func TestModuleObjectAttachmentRetainsInlineCollectionBase(t *testing.T) {
@@ -1490,17 +1531,11 @@ func TestModuleObjectAttachmentOmitsInlineCollectionSelfBase(t *testing.T) {
 	typ := &ModuleObjectType{typeDef: original.TypeDef}
 	ctx = dagql.ContextWithCall(ctx, moduleObjectTestSyntheticCall("inline-self-base", original))
 	input := map[string]any{"Keys": []any{"a", "b"}}
-	var attachedObj *ModuleObject
 	updated, deps, err := attachTypedModuleObjectValue(ctx, typ, input, func(value dagql.AnyResult) (dagql.AnyResult, error) {
-		// As the cache's attachment does, a new collection becomes its own base.
-		obj, ok := dagql.UnwrapAs[*ModuleObject](value)
-		assert.Assert(t, ok)
-		obj.InitializeResultReference(value)
-		attachedObj = obj
+		t.Errorf("attached %T: an inline collection is not a result, and holds none", value.Unwrap())
 		return value, nil
 	})
 	assert.NilError(t, err)
-	assert.Assert(t, attachedObj.CollectionBase.Unwrap() == attachedObj, "the attached collection is its own base")
 	fields, ok := updated.(map[string]any)
 	assert.Assert(t, ok)
 	_, hasBase := fields[collectionBaseField]

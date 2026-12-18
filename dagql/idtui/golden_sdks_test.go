@@ -10,13 +10,18 @@ import (
 	"testing"
 
 	"github.com/dagger/testctx"
+	"github.com/iancoleman/strcase"
 	"github.com/stretchr/testify/require"
+	sdklog "go.opentelemetry.io/otel/sdk/log"
+
+	"github.com/dagger/dagger/dagql/dagui"
 )
 
 // sdkFixture is a module of viztest/sdks, written with one of the external,
 // entrypoint-style SDKs (github.com/dagger/<lang>-sdk) rather than the
-// engine's built-in runtimes. Every fixture has the same functions, so the
-// goldens of one case line up across SDKs; see viztest/sdks/go/main.go.
+// engine's built-in runtimes. Every fixture has sdkCases' functions, so the
+// goldens of one case line up across SDKs; see viztest/sdks/go/main.go. The
+// check functions of sdkCheckCases are only in the fixtures each names.
 //
 // These goldens were hand-edited to the output we WANT: no module entrypoint
 // plumbing on screen, the original failure as the origin of the outermost
@@ -237,6 +242,105 @@ func sdkExamples() []Example {
 	return examples
 }
 
+// sdkCheckCase is a check function SDK fixtures implement, run with
+// `dagger check` in the fixture's own workspace, viztest/sdks/checks/<lang>,
+// whose only module is the fixture.
+type sdkCheckCase struct {
+	function string
+	// the fixtures that implement it
+	langs []string
+	// what a golden can't show; see golden_checks_test.go
+	db   func(t *testctx.T, db *dagui.DB, address string)
+	logs func(t *testctx.T, db *dagui.DB, logs []sdklog.Record, lang, address string)
+}
+
+// failingExecCmd is the command of the fixtures' failingExec.
+const failingExecCmd = "echo exec stdout; sleep 0.1; echo exec stderr >&2; exit 1"
+
+var sdkCheckCases = []sdkCheckCase{
+	// Logs, then fails with an error of its own: the check is the error's
+	// origin, and the logs are the check's, as a function's are its row's.
+	// Not the hidden Type.__check_<fn> span the function runs under, which
+	// rendered as a cryptic row of its own.
+	{
+		function: "check-fail-native",
+		langs:    []string{"dang", "python"},
+		db:       assertCheckIsOwnOrigin,
+		logs: func(t *testctx.T, db *dagui.DB, logs []sdklog.Record, lang, address string) {
+			assertLoggedOnCheck(t, db, logs, address, lang+" function stdout")
+		},
+	},
+	// Raises a Dagger Error, which the function returns as an SDK's module
+	// process returns one (FunctionCall.returnError): the engine gives it the
+	// check as its origin, not the hidden span.
+	{
+		function: "check-returned-error",
+		langs:    []string{"dang"},
+		db:       assertCheckIsOwnOrigin,
+	},
+	// A call through a Dang handle selects another check's body directly.
+	// Its error must not be attributed to the successful POST /query.
+	{
+		function: "check-nested",
+		langs:    []string{"dang"},
+		db:       assertCheckIsOwnOrigin,
+	},
+	// Runs a withExec that fails, the error unhandled: the exec stays the
+	// origin, with its logs.
+	{
+		function: "check-fail-exec",
+		langs:    []string{"dang", "python"},
+		db: func(t *testctx.T, db *dagui.DB, address string) {
+			assertCheckOriginIsExec(t, db, address, failingExecCmd)
+		},
+	},
+	// Trace f63854c7 (typesafe-core): a Python check runs its steps under
+	// spans of its own, one of which fails, then raises. The SDK reports
+	// the error with an origin the engine gives it, the check; the spans
+	// and the logs are the check's too.
+	{
+		function: "check-spans",
+		langs:    []string{"python"},
+		db: func(t *testctx.T, db *dagui.DB, address string) {
+			assertCheckIsOwnOrigin(t, db, address)
+			assertNotUnderCheckRun(t, db, "tsc core", "tsc web")
+		},
+		logs: func(t *testctx.T, db *dagui.DB, logs []sdklog.Record, _, address string) {
+			assertLoggedOnCheck(t, db, logs, address, "web: 2 type errors")
+		},
+	},
+}
+
+// sdkCheckExamples are the golden examples of sdkCheckCases.
+func sdkCheckExamples() []Example {
+	var examples []Example
+	for _, c := range sdkCheckCases {
+		for _, lang := range c.langs {
+			address := "dag://#Viztest" + strcase.ToCamel(lang) + "." + strcase.ToLowerCamel(c.function)
+			ex := Example{
+				Name:         "sdks-" + lang + "-" + c.function,
+				Golden:       "sdks/" + lang + "/" + c.function,
+				Module:       "./viztest/sdks/checks/" + lang,
+				Function:     address,
+				Check:        true,
+				Fail:         true,
+				NormalizeSDK: true,
+				OutputTest: func(t *testctx.T, out string) {
+					require.NotContains(t, out, "__check_", "the report must not name a check's run span")
+				},
+			}
+			if c.db != nil {
+				ex.DBTest = func(t *testctx.T, db *dagui.DB) { c.db(t, db, address) }
+			}
+			if c.logs != nil {
+				ex.LogTest = func(t *testctx.T, db *dagui.DB, logs []sdklog.Record) { c.logs(t, db, logs, lang, address) }
+			}
+			examples = append(examples, ex)
+		}
+	}
+	return examples
+}
+
 // dangSourceDir matches the directory the engine copies a Dang module's
 // source to, named for the module and a digest of its source.
 var dangSourceDir = regexp.MustCompile(`(/tmp/dagger-dang/[\w.-]+)-[0-9a-f]{32}/`)
@@ -251,6 +355,11 @@ var httpDate = regexp.MustCompile(`\b(Mon|Tue|Wed|Thu|Fri|Sat|Sun), \d{2} [A-Z][
 // it, on a row it takes for cached.
 var waitedSuffix = regexp.MustCompile(`(?m)(X\.Xs(?: CACHED)?) ⋯ waited X\.Xs(?: on .*?)?((?: (?:ERROR|CACHED|OK|RUNNING))?)$`)
 
+// dropWaited removes the "⋯ waited" suffix of a duration from out.
+func dropWaited(out string) string {
+	return waitedSuffix.ReplaceAllString(out, "$1$2")
+}
+
 // normalizeSDKOutput replaces every mention of the engine's native platform,
 // and of its architecture as GOARCH, so goldens that render an SDK's build for
 // the default platform are architecture-independent, and the digests in Dang
@@ -264,7 +373,7 @@ func normalizeSDKOutput(out, nativePlatform string, expanded bool) string {
 	if expanded {
 		out = elideEntrypointInternals(out)
 	}
-	out = waitedSuffix.ReplaceAllString(out, "$1$2")
+	out = dropWaited(out)
 	out = dangSourceDir.ReplaceAllString(out, "$1-XXXXXXXX/")
 	out = httpDate.ReplaceAllString(out, "XXX, XX XXX XXXX ")
 	if nativePlatform == "" {
@@ -371,6 +480,21 @@ $ sdkDep: SDKDep! X.Xs ⋯ waited X.Xs CACHED
 ├╴$ Container.from(address: "alpine"): Container! X.Xs CACHED ⋯ waited X.Xs on resolve image
 ┃ log line ⋯ waited X.Xs on nothing
 `, "", false))
+}
+
+// An example's output has no "⋯ waited" suffix unless the example keeps it:
+// rows that waited a second or more on an exec, as two goldens' did on a busy
+// engine, would otherwise differ from a golden that was made on an idle one.
+func TestExampleDropsWaitedUnlessKept(t *testing.T) {
+	out := `├╴✔ .stdout: String! X.Xs ⋯ waited X.Xs on redis-cli -h redis ping
+╰╴✔ .stdout: String! X.Xs ⋯ waited X.Xs on echo hello from TypeScript! it is currently 202…
+╰╴✘ withExec false X.Xs ⋯ waited X.Xs on sleep 1 ERROR
+`
+	require.Equal(t, `├╴✔ .stdout: String! X.Xs
+╰╴✔ .stdout: String! X.Xs
+╰╴✘ withExec false X.Xs ERROR
+`, Example{}.normalizeWaited(out))
+	require.Equal(t, out, Example{KeepWaited: true}.normalizeWaited(out))
 }
 
 func TestElideEntrypointInternals(t *testing.T) {

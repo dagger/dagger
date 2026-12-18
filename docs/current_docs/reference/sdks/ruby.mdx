@@ -1,85 +1,122 @@
 ---
 title: "Ruby SDK"
 slug: /reference/sdks/ruby
-description: "Develop Dagger modules in Ruby: declare objects and functions with RBS annotations, generate clients, type-check with Steep, and call modules from plain Ruby programs."
+description: "Write Dagger modules in Ruby with RBS annotations, add module clients, check types with Steep and call modules from plain Ruby programs."
 ---
 
 # Ruby SDK
 
-The Ruby SDK lets you write Dagger modules in Ruby. You write plain Ruby classes and declare each function with `function` and an RBS type annotation. Dagger exposes those functions as API functions that anyone can call from the CLI, from another module, or over the API. Inside your functions you orchestrate containers, files, services, and secrets through generated Ruby clients: one for the core API, and one for each module you use.
+The [Ruby SDK](https://github.com/dagger/ruby-sdk) turns Ruby classes and inline RBS signatures into a Dagger API. The SDK itself is a module, `dagger.io/sdk/ruby`. It generates a [Dang](./dang.mdx) entrypoint that describes the API and runs the Ruby code in a container.
 
-This page assumes you already understand the Dagger module model. If you don't, read these first:
-
-- [SDKs overview](./index.mdx) covers what a module is and how it runs
-- [Types](../api/index.mdx) covers how language types map to the Dagger API
-- [Generating code](../../using/generating.mdx) covers how generated files are reviewed and applied
+See the [SDKs overview](./index.mdx) for the module model and [Types](../api/index.mdx) for the Dagger type system.
 
 :::warning
-The Ruby SDK is experimental. Generated files, the declaration methods and the API may change without notice between releases. It is not recommended for production yet.
-:::
-
-:::important
-**The Ruby SDK is itself a Dagger module**, `dagger.io/sdk/ruby`, developed in [github.com/dagger/ruby-sdk](https://github.com/dagger/ruby-sdk). The CLI module commands use the installed SDK for source and client generation.
+The Ruby SDK is experimental. Its declarations, generated files and API can change between releases. The SDK maintainers recommend against production use for now.
 :::
 
 ## Create a module
 
-:::note
-Run these commands from inside a Git repository. That's where the new module is created.
-:::
-
-Install the Ruby SDK into your workspace, then use the module initialization command:
+Run the commands from the root of a Git repository with matching versions of the Dagger CLI and engine. The examples use Ruby SDK v1.6.0 with Dagger v1.0.0-beta.32, the release its published gems target. Ruby and Bundler run in containers. A local Ruby installation is only needed for [editor tooling](#ide-setup) or a [plain Ruby program](#plain-ruby-programs).
 
 ```shell
 dagger module install dagger.io/sdk/ruby
-dagger module init ruby --name ci-tools
+dagger module init ruby --name ci-tools -y
+dagger api call ci-tools container with-exec --args=pwd stdout
 ```
 
-The install records the SDK module and an `[sdks.ruby]` table in the workspace's `dagger.toml`, and pins the SDK's latest release tag in `dagger.lock`. `dagger module init` returns a [changeset](../../using/generating.mdx) describing the files to create, which Dagger shows you to review before anything is written to disk. Add `-y` to apply it without prompting.
+The last command prints `/src`, the working directory of the Alpine container returned by the starter.
 
-:::tip
-If the repository does not have a `dagger.toml` yet, use `dagger module install --here dagger.io/sdk/ruby` to create it in the current directory.
-:::
+`dagger module install` adds `ruby-sdk` to the active `dagger.toml` and registers the SDK as `ruby`. With no active config, it creates one at the workspace root. Use `dagger module install --here dagger.io/sdk/ruby` to create one in the current directory instead. The workspace lockfile, `dagger.lock`, records the resolved release and commit.
 
-`dagger module init` arguments:
+`dagger module init` returns a [changeset](../../using/generating.mdx). Omit `-y` to review it interactively, or use `--no-apply` to preview it. Use `-y` to apply changes without a prompt. A coding agent must choose explicitly. Use `-y` for client changes and generation in unattended runs too.
 
-| Argument | Required | Description |
-|---|---|---|
-| `--name` | no | Module name. Without `--name` or `--path`, inferred as `<project>-dev` and installed as the workspace main. |
-| `--path` | no | Where to create the module. Defaults to `<dagger.toml directory>/.dagger/modules/<name>`. |
-| `--template` | no | The starter: `default` (a constructor over the workspace and a `container` function) or `empty` (the main class alone). |
-| `--ruby-version` | no | Written to `.ruby-version`. The module then builds on the `ruby:<version>` image instead of the SDK's pinned Ruby 4.0 image. |
+The named module is installed at `.dagger/modules/ci-tools` beside the active config. Its Ruby scope tells the SDK where to generate files. Naming the module leaves the workspace main unchanged. A new workspace has these entries and no main module.
 
-`dagger.toml` keeps `--template` and `--ruby-version` as settings of the module's scope, and every `dagger generate` passes them again. A module needs no Ruby on the host. It builds and runs in containers.
+```toml title="dagger.toml"
+# Dagger workspace configuration
+# Install modules with: dagger module install <module>
+# Example:
+#   dagger module install dagger.io/linux/wolfi
+
+[modules]
+
+[modules.ruby-sdk]
+source = "dagger.io/sdk/ruby"
+
+[sdks.ruby]
+module = "ruby-sdk"
+
+[modules.ci-tools]
+source = ".dagger/modules/ci-tools"
+
+[sdks.ruby.scopes.".dagger/modules/ci-tools"]
+is-module = true
+name = "ci-tools"
+```
+
+### Initialization options
+
+| Option | Effect |
+|---|---|
+| Neither `--name` nor `--path` | Infer `<project>-dev` from the config directory or workspace root, install the module under `.dagger/modules/` and select it as main |
+| `--name` alone | Install under `.dagger/modules/<name>` without selecting a main module |
+| `--path tools/quality` | Register a scope at the given path relative to the current directory. With no `--name`, infer `quality`. A custom path skips installation by default, even with `--name` |
+| `--install`, `--install=false` | Override the installation default |
+| `--main`, `--main=false` | Install and select as main, or skip main selection. `--main` conflicts with `--install=false` |
+| `--template` | `default` creates a workspace constructor and a `container` function. `empty` creates the main class without them |
+| `--ruby-version` | Write `.ruby-version` to use `ruby:<version>` for locking and running the module in place of the SDK's pinned Ruby 4.0 image. The library requires Ruby 3.4 or later |
+| `--generate-libraries` | [Vendor the libraries](#optional-vendoring) in this scope |
+
+The workspace saves explicit SDK options under the scope's `settings` table. Generation uses those settings again. The template only supplies missing starter files when initializing a module without a manifest.
 
 ### File layout
 
-Once created and generated, a Ruby module looks like this:
+The default init creates the following files, including the generated code needed for the first call.
 
+```text
+dagger.toml                             # Workspace configuration
+dagger.lock                             # Workspace pins
+.dagger/modules/ci-tools/
+├── .gitattributes                      # Marks generated files for GitHub
+├── .gitignore                          # Local Bundler files
+├── Gemfile                             # Editable gem manifest
+├── Gemfile.lock                        # Bundler lockfile
+├── Steepfile                           # Editable type checker configuration
+├── dagger-module.toml                  # Generated module manifest
+├── dagger.gemfile                      # Generated Dagger gem requirements
+├── lib/ci_tools.rb                     # Editable module source
+├── clients/roots/                      # Generated local gem
+│   ├── .dagger-generated
+│   ├── dagger-clients-roots.gemspec
+│   ├── lib/dagger/clients/roots.rb
+│   └── sig/dagger/clients/roots.rbs
+└── sdk/                                # Generated launcher and entrypoint
+    ├── .dagger-generated
+    ├── exe/dagger-mod
+    └── entrypoint/
+        ├── build.dang                  # Container build
+        ├── dang.toml                   # Dang and Dagger versions
+        ├── main.dang                   # Dispatch to Ruby
+        ├── module.rbs                  # Field and enum signatures for Steep
+        ├── signatures.json             # Annotations and source locations
+        └── types.dang                  # API declarations
 ```
-ci-tools/
-├── dagger-module.toml   # generated: name and entrypoint
-├── Gemfile              # yours; evaluates dagger.gemfile
-├── Gemfile.lock         # written by the module image's Bundler
-├── dagger.gemfile       # generated: one path gem per SDK and client
-├── Steepfile            # yours, from the template
-├── .gitattributes       # marks generated files for linguist
-├── .gitignore
-├── lib/
-│   └── ci_tools.rb      # your module code
-├── sdk/                 # generated: the dagger-sdk gem and the module's entrypoint
-└── clients/
-    ├── core/            # generated: the core API
-    └── roots/           # generated: one method per client, for your classes
+
+Commit the whole tree, including the dotfiles and both lockfiles. Keep `.bundle/` and `vendor/bundle/` out of Git, as the starter's `.gitignore` specifies. Generation replaces the directories it marks with `.dagger-generated`. It refuses to overwrite an unmarked directory at the same path.
+
+```toml title="dagger-module.toml"
+name = "ci-tools"
+
+[entrypoint]
+kind = "dang"
+source = "./sdk/entrypoint"
 ```
 
-The engine names the main class after the module (`ci-tools` gives `CiTools`, `http-server` gives `HTTPServer`). Its file is `lib/<snake_case name>.rb`.
+The engine loads `sdk/entrypoint`. Its `main.dang` calls `sdk/exe/dagger-mod`, a launcher for the executable in the installed `dagger-sdk` gem.
 
-Each generated directory holds a `.dagger-generated` marker. Generation refuses to write over a directory without that marker, so a directory you created under `clients/` is safe. The `Gemfile` gets one line, `eval_gemfile "dagger.gemfile"`, when it lacks it, and nothing else.
+### Gems and Bundler
 
-The module manifest contains the module's name and an `[entrypoint]` table that points at `./sdk/entrypoint`, a generated [Dang](./dang.mdx) module that Dagger runs and that calls your Ruby code in the module's container.
-
-The `Gemfile` from the template:
+Add project-specific dependencies for the module to its `Gemfile`. Keep the `eval_gemfile` line. It loads the Dagger gems from `dagger.gemfile`, so avoid declaring them again in `Gemfile`. The module image installs without the `development` group. The SDK's Steep check includes it.
 
 ```ruby title="Gemfile"
 source "https://rubygems.org"
@@ -92,13 +129,184 @@ group :development do
 end
 ```
 
-Add the gems your functions need to it. The module's container installs the `Gemfile` without its `development` group.
+The SDK writes the Dagger requirements separately.
+
+```ruby title="dagger.gemfile"
+# Code generated by dagger. DO NOT EDIT.
+gem "dagger-sdk", "1.0.0.beta.32"
+gem "dagger-clients-core", "1.0.0.beta.32"
+gem "dagger-clients-roots", path: "clients/roots"
+```
+
+Bundler downloads `dagger-sdk` and `dagger-clients-core` from RubyGems. The generated `dagger-clients-roots` path gem supplies private methods for the core API and any [module clients](#module-dependencies). The module image's Bundler resolves these dependencies and records the versions and local paths in `Gemfile.lock`.
 
 ## Define objects and functions
 
-A module is a set of Ruby classes. A class that does `extend Dagger::Mod::Object` is an object type. `function "description"` declares the next method as a Dagger function. Its type is an RBS annotation in a `#:` comment right above the `def`. `dagger generate` reads these annotations, and [Steep](#type-checking-with-steep) checks the code against them.
+The engine derives the main class from the module name. For example, `http-server` gives `HTTPServer`. For `ci-tools` the starter is `CiTools` in `lib/ci_tools.rb`.
 
-Generation checks every declaration and annotation. When one is wrong, such as a function without an annotation or a type the API cannot carry, it stops with an error that names the file and line. See [Troubleshooting](#troubleshooting) for an example.
+```ruby title="lib/ci_tools.rb"
+require "dagger"
+require "dagger/clients/roots"
+
+class CiTools
+  extend Dagger::Mod::Object
+  # core, and each client of this scope by its name, as private methods:
+  # core.container, or lib(...) for a client lib. dagger generate keeps them.
+  include Dagger::Clients::Roots
+
+  # Types are RBS in #: comments, after a field and above a def: dagger
+  # generate reads them, and bundle exec steep check checks the code.
+  field :source, private: true #: Dagger::Clients::Core::Directory
+  field :base_image_address #: String
+
+  constructor
+  #: (ws: Dagger::Clients::Core::Workspace, ?base_image_address: String) -> CiTools
+  def self.create(ws:, base_image_address: "alpine:3.24")
+    exclude = ["**/.dagger", "**/.git", "**/.bundle", "**/vendor/bundle", "**/node_modules"]
+    new(source: ws.directory(path: "/", exclude:), base_image_address:)
+  end
+
+  function "A container with the workspace source, ready to build."
+  #: () -> Dagger::Clients::Core::Container
+  def container
+    core.container.from(address: base_image_address)
+        .with_directory(path: "/src", source:)
+        .with_workdir(path: "/src")
+  end
+end
+```
+
+`extend Dagger::Mod::Object` registers the class. `function` exposes the next instance method and supplies its description. Put the RBS method type in a `#:` comment immediately above `def`. Generation loads the file to read the declarations without an engine session, so keep API calls inside methods.
+
+`include Dagger::Clients::Roots` makes `core` available to instances. Core types live under `Dagger::Clients::Core`. Client calls take keyword arguments. A Ruby keyword gets a trailing underscore, as in `with_service_binding(alias_: ...)`.
+
+### The constructor
+
+`constructor` exposes `def self.create` on the main class. It returns an instance built with `new`. Each `field` declares state with a trailing RBS annotation and supplies a reader. The constructor stores the workspace directory privately. The image address is public. Without an explicit constructor the main class's fields become constructor arguments. A declaration such as `field :name, default: "release" #: String` supplies a default.
+
+Pass constructor arguments before selecting a function. This changes the container returned by `container`. The module itself still runs on Ruby.
+
+```shell
+dagger api call ci-tools --base-image-address=alpine:3.23 container with-exec --args=cat,/etc/alpine-release stdout
+```
+
+### Workspace inputs
+
+Dagger supplies a `Dagger::Clients::Core::Workspace` argument when the caller omits it. Read files lazily through that argument. Store the resulting `Directory` or `File` in a field if needed. A `Workspace` itself cannot be a field.
+
+- `ws.directory(path:, exclude:, include:, gitignore:)` returns a `Directory`. Only `path:` is required. Exclude files that should stay out of the cache key
+- `ws.file(path:)` returns a `File`
+- `ws.glob(pattern:)` matches paths relative to the workspace root
+
+Directory and file paths resolve from the workspace's current directory or, with a leading `/`, from its root. A path supplied by the caller refers to the caller's workspace. Use `Dagger::Mod.module_source` during a call for files shipped with the module.
+
+## Module dependencies
+
+Run client commands from the consuming module's directory. The Ruby SDK finds the nearest `Gemfile`. For `add`, the CLI selects the deepest matching scope across installed SDKs. Pass `--sdk=ruby` to disambiguate. The target must be a module address or an explicit path such as `../rubocop`. An installed name alone is invalid.
+
+```shell
+cd .dagger/modules/ci-tools
+dagger module client scope --sdk=ruby
+dagger module client add github.com/shykes/daggerverse/hello@v0.3.0 --sdk=ruby -y
+dagger module client list
+```
+
+The scope is `.dagger/modules/ci-tools`. Dagger adds the address to that scope's `clients` array in `dagger.toml` and pins the Git dependency in `dagger.lock`. The SDK generates the `dagger-clients-hello` gem under `clients/hello/`, adds its path to `dagger.gemfile` and relocks `Gemfile.lock`. The module manifest stays the same.
+
+By default, the SDK stops generating module clients if the engine's core schema differs from the schema in the published `dagger-clients-core` gem. In that case, [vendor the libraries](#optional-vendoring) to generate the core client from the engine's schema.
+
+The roots gem now supplies a private `hello` method. It constructs the module client, whose `hello` function takes the greeting arguments. Add this method inside the starter's `CiTools` class in `lib/ci_tools.rb`.
+
+```ruby
+function "Greet the team through the hello module."
+#: () -> String
+def greet = hello.hello(name: "team")
+```
+
+Return to the workspace root to expose and call the new function.
+
+```shell
+cd ../../..
+dagger generate -y
+dagger api call ci-tools greet
+```
+
+The call prints `hello, team!`.
+
+A root method takes the dependency's constructor arguments. Its name comes from the API constructor in snake case. In `self.create` or another class without the instance methods, use `Dagger::Clients::Hello.hello` or `Dagger::Clients::Core.core`. Avoid naming fields, methods or constructor arguments after a root method.
+
+### Update or remove a client
+
+`dagger module client list` and `dagger module client update` select all scopes that contain the current directory. Add `--all` for the whole workspace. Pass a `TARGET` from the listing to `update` to refresh only that target in the selected scopes. An explicit tag stays on that tag.
+
+Run the following from the workspace root to refresh all clients in the `ci-tools` scope and any enclosing Ruby scopes.
+
+```shell
+(cd .dagger/modules/ci-tools && dagger module client update --sdk=ruby -y)
+```
+
+To remove the client, first delete the `greet` method that uses it. Pass the exact `TARGET` from the listing, even for a local path. The CLI selects the deepest matching scope and regenerates it.
+
+```shell
+(cd .dagger/modules/ci-tools && dagger module client rm github.com/shykes/daggerverse/hello@v0.3.0 --sdk=ruby -y)
+```
+
+## Regenerate modules and clients {#regenerate-bindings}
+
+Run generation from the workspace root after changing declarations, RBS annotations, scope settings, gems or the SDK release. Client commands already regenerate the affected scopes.
+
+```shell
+dagger generate -y
+```
+
+In each registered Ruby scope, the SDK refreshes the generated gems in `clients/`, `dagger.gemfile` and the launcher in `sdk/`. For a module it also writes `Gemfile.lock`, `dagger-module.toml` and `sdk/entrypoint/`. The command runs project generators too. Review and commit the resulting changes along with the source.
+
+A new function only appears in the API after generation. Edits to a function body run on the next call. If an edit shifts line numbers, regenerate to keep `signatures.json` current for the staleness check.
+
+If the module defines its own generator, that generator can run with the previous signatures and report a missing annotation for a new method. Refresh the Ruby scopes first, then run all generators.
+
+```shell
+dagger generate dag://ruby-sdk/generate -y
+dagger generate -y
+```
+
+The module's container installs gems from the Gemfiles, lockfile and path gem specifications before copying in `lib/`. Editing Ruby source reuses that installation. Gem installation has no Dagger session.
+
+### Gems outside the module
+
+A module can use a gem from elsewhere in the workspace. For a gem in `gems/shared/`, add this line to `.dagger/modules/ci-tools/Gemfile`.
+
+```ruby
+gem "shared", path: "../../../gems/shared"
+```
+
+Use a literal path relative to the file that names it. It must stay inside the workspace and point to content visible under Git ignore rules. Regenerate after changing the path or gemspec. The entrypoint declares the external gem as a build input, so editing the gem invalidates the installation. A `require_relative` or `File.read` alone does not bring external files into the module.
+
+## SDK and API versions {#engine-version}
+
+To select a particular SDK release at installation, append its tag.
+
+```shell
+dagger module install dagger.io/sdk/ruby@v1.6.0
+```
+
+For an existing installation, `dagger module update ruby-sdk` refreshes the current version request. Use `dagger module update ruby-sdk --version v1.6.0` to set a specific request. Follow an SDK update with `dagger generate -y`.
+
+- The SDK release in `dagger.lock` selects the generator. The v1.6.0 SDK module itself declares `engineVersion = "v1.0.0-beta.32"`. The engine must support that version
+- Ruby SDK v1.6.0 fixes `targetVersion` internally at `v1.0.0-beta.32`. Choose the SDK release to change its target. There is no `--target-version` option in this release
+- Check `imports.Dagger.dagger` in `sdk/entrypoint/dang.toml` for the generated API target. Generation also sets the entrypoint's `DAGGER_CLIENT_VERSION` and pins the matching published gems to `1.0.0.beta.32`. `dang = "2.1"` is the Dang language version
+
+The engine checks the Ruby module's version against its entrypoint's `dang.toml`. Generation rewrites the version entries. Adding `engineVersion`, `[runtime]` or `[[dependencies]]` to the Ruby module's `dagger-module.toml` causes generation to fail.
+
+### Optional vendoring
+
+Use `--generate-libraries` at init or set `generateLibraries = true` under `[sdks.ruby.scopes.".dagger/modules/ci-tools".settings]` in `dagger.toml` and regenerate. The SDK copies `dagger-sdk` into `sdk/` and generates `dagger-clients-core` in `clients/core/` from the engine's schema. Both become path gems. Returning to the default removes the generated library and core sources at the next generation.
+
+## Build a Ruby project
+
+The following examples use a Ruby gem project at the workspace root. Its `Gemfile` includes Rake and its `Rakefile` defines a `test` task. The packaging example assumes `greeting.gemspec` and `lib/greeting.rb` with a `Greeting::VERSION` constant. The test examples use `test/greeting_test.rb` and `test/version_test.rb`.
+
+Replace the starter in `.dagger/modules/ci-tools/lib/ci_tools.rb` with this class. Later method examples go inside this class. Load additional files with `require_relative` after `require "dagger/clients/roots"`. Run `dagger generate -y` after each change to the API, before calling it.
 
 ```ruby title="lib/ci_tools.rb"
 require "dagger"
@@ -133,64 +341,17 @@ class CiTools
 end
 ```
 
-Call your functions like any other installed module, by its install name:
+The `ruby_version` argument selects the project's build image independently of the module's runtime.
 
 ```shell
+dagger generate -y
 dagger api call ci-tools build with-exec --args=bundle,exec,rake,--version stdout
-```
-
-```
-rake, version 13.4.2
-```
-
-Key points:
-
-- `include Dagger::Clients::Roots` gives the class one private method per client of the module: `core` for the core API, and one for each [module client](#module-dependencies). Both templates put it in the main class.
-- Core types are constants under `Dagger::Clients::Core`, such as `Dagger::Clients::Core::Directory`. Names in an annotation resolve as constants in the class body do.
-- Every API argument is a Ruby keyword argument: `from(address: ...)`, `with_exec(args: ...)`. A name that is a Ruby keyword gets a trailing underscore, as in `with_service_binding(alias_: ...)`.
-- The Dagger API is lazy. Each builder method returns a new object, and nothing runs until a leaf such as `stdout`, `sync` or `size` is called. Return an unevaluated `Container` and let the caller decide what to run.
-- A module's Ruby names become API names in the engine's style. `next_version(current:)` is `nextVersion(current:)` in the API and `dagger api call ci-tools next-version --current` on the CLI. A method name that ends in `?` or `!` needs an API name, given with `function "...", name: "negate"`.
-- Top-level code in a module file must not call the API. Generation loads the files without a session.
-
-### The constructor
-
-`constructor` declares `def self.create` on the main class. Its arguments become the module's constructor arguments, which callers (or workspace settings) set when they reference the module. Its annotation returns the class, and it builds the object with `new`.
-
-`field` declares state. Its type is the `#:` comment that ends its line. `new` takes one keyword per field, and each field has a reader. A field is part of the API unless it is `private: true`. Without `constructor`, the fields of the main class are the constructor's arguments, and `field :name, default: "value"` gives one a default.
-
-Constructor arguments are set like any other argument:
-
-```shell
 dagger api call ci-tools --ruby-version=3.3 build with-exec --args=ruby,--version stdout
 ```
 
-```
-ruby 3.3.14 (2026-11-19 revision f4c37f481b) [x86_64-linux]
-```
-
-### Workspace inputs
-
-To read the user's project files, declare a `Dagger::Clients::Core::Workspace` argument. Dagger fills it from the current workspace when the caller omits it. Nothing is uploaded up front. The module reads project content lazily, so only the paths it touches are loaded and become part of the cache key.
-
-The constructor above reads the workspace root once and keeps it as a private `source` field:
-
-```ruby
-source = ws.directory(path: "/", exclude: ["**/.dagger", "**/.git", "**/vendor/bundle"])
-```
-
-A `Workspace` exposes lazy accessors for project content:
-
-- `ws.directory(path:, exclude:, include:, gitignore:)` returns a `Directory` for `path`. Use `exclude` to keep the cache key tight.
-- `ws.file(path:)` returns a `File` for `path`.
-- `ws.glob(pattern:)` returns the paths that match `pattern`.
-
-For `directory` and `file`, relative paths resolve from the workspace cwd, and absolute paths, such as `"/"`, resolve from the workspace root. `glob` patterns always match paths relative to the workspace root.
-
-A `Directory` argument cannot default to a path inside the module. The engine resolves it against the caller's workspace, which contains the module only when the module lives inside that workspace. To read the module's own files, use `Dagger::Mod.module_source`.
-
 ## Arguments and return values
 
-A function's annotation is its method type: keyword arguments only, one signature. RBS types map onto the Dagger type system:
+A function takes keyword arguments and has one RBS signature. Type names resolve as Ruby constants in the class body.
 
 | Annotation | Dagger API | Notes |
 |---|---|---|
@@ -202,14 +363,30 @@ A function's annotation is its method type: keyword arguments only, one signatur
 | a class with `extend Dagger::Mod::Object` | object | `self` or `instance` for the class itself |
 | a module with `extend Dagger::Mod::Interface` | interface | |
 | a `Dagger::Mod::Enum` subclass | enum | |
-| `Dagger::Clients::Core::Directory`, any core or client class | that object | |
+| `Dagger::Clients::Core::Directory`, or another core object | that object | |
 | `Dagger::Clients::Core::JSON`, any core scalar | that scalar | |
 
 Other RBS types, such as `untyped`, `Hash` or a record, have no API equivalent.
 
+Keep dependency objects inside the implementation. Expose core types, local objects or interfaces in the public API.
+
+### Enums
+
+Declare the following enum in `lib/ci_tools/bump.rb`. Load it with `require_relative "ci_tools/bump"` in the main file. Each upper snake case member becomes a constant. Omitting explicit values keeps the wire values identical to the names and usable as Ruby constants in generated clients.
+
+```ruby title="lib/ci_tools/bump.rb"
+class Bump < Dagger::Mod::Enum
+  description "The part of a version to increment."
+
+  member :MAJOR, doc: "Breaking changes."
+  member :MINOR, doc: "New features."
+  member :PATCH, doc: "Bug fixes."
+end
+```
+
 ### Documenting arguments and functions
 
-The string after `function` is the function's description. `arg :name, doc: "..."` describes an argument, and comes after `function` and before the annotation. `description "..."` describes a class, and `field ..., doc:` a field. All of them appear in `dagger api functions` and `dagger api call --help`:
+`description` describes a class and `doc:` describes a field. For methods, place `arg` declarations between `function` and the annotation. Use `name:` to override an API name, including for Ruby methods ending in `?` or `!`. The `deprecated:` option accepts a reason for deprecating a function, argument or field.
 
 ```ruby
 function "The version after a release."
@@ -227,27 +404,21 @@ def next_version(current:, bump: Bump::MINOR)
 end
 ```
 
+Dagger exposes `next_version` as `nextVersion` in the API and `next-version` on the CLI. The help includes the descriptions and enum choices.
+
 ```shell
 dagger api call ci-tools next-version --help
+dagger api call ci-tools next-version --current=0.3.0
+dagger api call ci-tools next-version --current=0.3.0 --bump=PATCH
 ```
 
-```
-The version after a release.
-
-USAGE
-  dagger api call ci-tools next-version [arguments]
-
-ARGUMENTS
-      --current string           The version released last. [required]
-      --bump MAJOR,MINOR,PATCH   The part of the version to increment.
-                                 (default MINOR)
-```
+The default `MINOR` gives `0.4.0`. The explicit `PATCH` gives `0.3.1`. The CLI rejects a value outside the declared members.
 
 ### Defaults and optional arguments
 
-A `?` keyword in the annotation is optional, and its default is in the `def`. The default is the API's when it is a literal, or a constant that holds one or names an enum member. Any other default is Ruby's alone, and the argument is then optional to callers with no default in the API. A keyword without `?` is required.
+A prefix `?` marks an optional keyword. Give it a default in the Ruby method. Generation exposes literal defaults and constants holding literals or enum members in the API. Other defaults take effect in Ruby when the argument is omitted.
 
-`T?` makes an argument nullable. With a `nil` default, the caller may omit it and the function decides what to do:
+A suffix `?` makes the type nullable. Here `paths` can be omitted or set to `nil`.
 
 ```ruby
 function "Check the syntax of Ruby files."
@@ -266,56 +437,12 @@ end
 
 ```shell
 dagger api call ci-tools syntax
-```
-
-```
-lib/greeting.rb: Syntax OK
-```
-
-```shell
 dagger api call ci-tools syntax --paths=lib/greeting.rb,test/greeting_test.rb --warnings=false
-```
-
-```
-lib/greeting.rb: Syntax OK
-test/greeting_test.rb: Syntax OK
-```
-
-### Enums
-
-A subclass of `Dagger::Mod::Enum` is an enum. Its members are upper snake case, each with an optional `doc:`. Declare members without a value, so each member's value is its name:
-
-```ruby title="lib/ci_tools/bump.rb"
-class Bump < Dagger::Mod::Enum
-  description "The part of a version to increment."
-
-  member :MAJOR, doc: "Breaking changes."
-  member :MINOR, doc: "New features."
-  member :PATCH, doc: "Bug fixes."
-end
-```
-
-Each member is a constant of the class, `Bump::MINOR`, which the `next_version` function above uses as its default. Callers pass members by name:
-
-```shell
-dagger api call ci-tools next-version --current=0.3.0
-dagger api call ci-tools next-version --current=0.3.0 --bump=PATCH
-```
-
-```
-0.4.0
-0.3.1
-```
-
-Passing an invalid value produces an error listing the valid choices:
-
-```
-Error: invalid argument "HOTFIX" for "--bump" flag: value should be one of MAJOR,MINOR,PATCH
 ```
 
 ### Custom object types
 
-To return several related values, declare another object class. Its fields are its API, and `new` builds it:
+To return related values together, define an object with public fields. Load its file with `require_relative "ci_tools/build_result"`. The engine prefixes the object's API name with the module name to avoid collisions.
 
 ```ruby title="lib/ci_tools/build_result.rb"
 class BuildResult
@@ -343,16 +470,9 @@ dagger api call ci-tools package version
 dagger api call ci-tools package gem size
 ```
 
-```
-0.3.0
-4096
-```
-
-A file per class under `lib/ci_tools/`, loaded with `require_relative` from the main file, keeps a module readable. Dagger prefixes custom type names in the schema (`CiToolsBuildResult`) to avoid collisions when several modules are loaded together.
-
 ### Interfaces
 
-An interface lets a function accept any object that provides the functions it needs, whatever module it comes from. A Ruby module that does `extend Dagger::Mod::Interface` declares one. Its functions are declarations only:
+An interface accepts any object that provides its functions. Load the following file with `require_relative "ci_tools/linter"`. An interface declares methods without implementing them. An interface function can return another interface, a scalar or a core object. The generated entrypoint rejects an interface function returning a module-defined object.
 
 ```ruby title="lib/ci_tools/linter.rb"
 module Linter
@@ -366,6 +486,8 @@ module Linter
 end
 ```
 
+Add a function to `CiTools` that accepts a `Linter`.
+
 ```ruby
 function "Lint the project with any linter."
 arg :linter, doc: "The linter to run."
@@ -373,7 +495,11 @@ arg :linter, doc: "The linter to run."
 def lint(linter:) = linter.lint_report(source:)
 ```
 
-Any object with a matching `lint_report` function satisfies `Linter`. This `rubocop` module, created with `--template empty`, provides one:
+The implementing object must come from a module declared as a client. For example, create a second module and replace its source with the implementation below.
+
+```shell
+dagger module init ruby --name rubocop --template empty -y
+```
 
 ```ruby title=".dagger/modules/rubocop/lib/rubocop.rb"
 require "dagger"
@@ -399,68 +525,64 @@ class Rubocop
 end
 ```
 
-An interface argument arrives as the implementing object, and its calls are served through the module's clients. So the implementation must come from a module that `ci-tools` declares as a [client](#module-dependencies):
+Generate its API before adding the local client.
 
 ```shell
-cd .dagger/modules/ci-tools
-dagger module client add ../rubocop
+dagger generate -y
+(cd .dagger/modules/ci-tools && dagger module client add ../rubocop --sdk=ruby -y)
 ```
 
-Pass the `rubocop` module where `ci-tools` expects a `Linter`:
+The Dagger shell can pass the `rubocop` object to the interface argument.
 
 ```shell
 dagger -c 'ci-tools | lint $(rubocop)'
 ```
 
-```
-== lib/greeting.rb ==
-C:  1:  1: Style/Documentation: Missing top-level documentation comment for module Greeting.
-...
-1 file inspected, 4 offenses detected, 3 offenses autocorrectable
+To call that implementation directly, add this method to `CiTools` and regenerate.
+
+```ruby
+function "Lint the project with RuboCop."
+#: () -> String
+def rubocop_report = rubocop.lint_report(source:)
 ```
 
-An interface function returns scalars, core objects or other interfaces, not a module object.
+```shell
+dagger api call ci-tools rubocop-report
+```
 
 ## Core Dagger types
 
-The `core` client exposes the full Dagger API. The patterns below are the ones you'll reach for most.
-
 ### Containers and files
 
-The `build` function above shows the common container chain. `core.container.from(address:)` starts from an image, `with_directory` copies a `Directory` in, and `with_exec` runs a command. `with_mounted_cache` with `core.cache_volume(key:)` gives a persistent cache keyed by name, here for installed gems. Every operation is cached by its inputs.
+`core.container.from(address:)` starts from an image. `with_directory` copies files into the container. `with_mounted_cache` and `core.cache_volume(key:)` give Bundler a persistent cache. Each operation returns a new object. Work runs when a call requests a result such as `stdout` or `sync`.
 
-`Container#file(path:)` and `Container#directory(path:)` read results back out, as `package` does with `built.file(path: "greeting.gem")`.
+Read results with `Container#file(path:)` or `Container#directory(path:)`. The `package` function returns the built gem as a `File` so callers can request its size or export it.
 
 ### Secrets
 
-Accept secrets as `Dagger::Clients::Core::Secret`, never as a plain string. Dagger scrubs secret values from logs, caches and output.
+Accept credentials as `Dagger::Clients::Core::Secret`. Use `with_secret_variable` to make a secret available to a process. Avoid printing the value. For example, check for a RubyGems API key before running a release.
 
 ```ruby
-function "Show the environment a gem release runs in."
+function "Check for a RubyGems API key."
 arg :api_key, doc: "A RubyGems API key."
 #: (api_key: Dagger::Clients::Core::Secret) -> String
 def release_env(api_key:)
   core.container.from(address: "ruby:#{ruby_version}-slim")
       .with_secret_variable(name: "GEM_HOST_API_KEY", secret: api_key)
-      .with_exec(args: ["sh", "-c", "env | grep ^GEM_"])
+      .with_exec(args: ["sh", "-c", 'test -n "$GEM_HOST_API_KEY" && echo ready'])
       .stdout
 end
 ```
 
-Callers supply secrets through providers, such as `env://`, `file://`, `cmd://` or `op://`:
+Use a secret provider such as `env://` to read the key from an exported environment variable.
 
 ```shell
 dagger api call ci-tools release-env --api-key=env://GEM_HOST_API_KEY
 ```
 
-```
-GEM_HOST_API_KEY=***
-GEM_HOME=/usr/local/bundle
-```
-
 ### Services
 
-A `Service` is a long-running container. Bind one to another container with `with_service_binding`, and reach it by the alias as a hostname:
+Bind a service to another container with `with_service_binding`. Its alias becomes the hostname. The Ruby keyword `alias` takes a trailing underscore in the client.
 
 ```ruby
 function "A Redis server for integration tests."
@@ -482,134 +604,21 @@ end
 dagger api call ci-tools redis-ping
 ```
 
-```
-+PONG
-```
+A successful Redis ping returns `+PONG`.
 
-## Module dependencies
+## Checks, generators and services {#checks-generators-and-services}
 
-A module calls another module through a generated client. Manage clients from the module directory:
+The workspace discovers functions it can call without caller-supplied arguments. Regenerate the API after adding these declarations.
 
-```shell
-cd .dagger/modules/ci-tools
-dagger module client add ../rubocop
-dagger module client list
-```
-
-`dagger module client list` shows each client's exact target. Pass that target to `dagger module client rm` to remove the client:
-
-```
-SCOPE                     SDK   TARGET
-.dagger/modules/ci-tools  ruby  ./.dagger/modules/rubocop
-```
-
-Client add and remove commands update the scope's `clients` in `dagger.toml`, and run generation. No client reaches the module manifest:
-
-```toml title="dagger.toml"
-[sdks.ruby.scopes.".dagger/modules/ci-tools"]
-is-module = true
-name = "ci-tools"
-clients = ["./.dagger/modules/rubocop"]
-```
-
-Generation writes `clients/rubocop/`, adds a line to `dagger.gemfile`, relocks `Gemfile.lock`, and adds a `rubocop` method to `clients/roots/`. A client loads a module of the workspace by its path, also in a workspace opened from a Git ref.
-
-In a class that includes `Dagger::Clients::Roots`, call the client by its method. The method's name is the module's name in snake case, and it takes the module's constructor arguments:
-
-```ruby
-function "Lint the project with RuboCop."
-#: () -> String
-def rubocop_report = rubocop.lint_report(source:)
-```
-
-`dagger api call ci-tools rubocop-report` prints the same report as `lint` above.
-
-The methods are instance methods. `def self.create`, the class body and other classes use the long form, `Dagger::Clients::Rubocop.rubocop`. A field, function or argument of the class cannot share the name of a client method.
-
-### Gems outside the module
-
-A module's `Gemfile` can name gems elsewhere in its repository, with a path relative to the `Gemfile`:
-
-```ruby title=".dagger/modules/ci-tools/Gemfile"
-source "https://rubygems.org"
-
-eval_gemfile "dagger.gemfile"
-
-gem "shared", path: "../../../gems/shared"
-```
-
-`dagger generate` finds these paths, and the engine then loads them with the module. Each path must be a string literal inside the workspace. Run `dagger generate` after changing which gems outside the module the `Gemfile` names, or a gem's gemspec. Until then a call fails with Bundler's error and a hint:
-
-```
-The gemspecs for path gems changed, but the lockfile can't be updated because
-frozen mode is set
-...
-ruby-sdk: if you changed declarations, clients or gems, run `dagger generate`
-```
-
-Only what the `Gemfile` names is loaded. A file that module code reads outside its directory, with `require_relative` or `File.read`, is not there.
-
-## Regenerate bindings
-
-`dagger generate` regenerates every Ruby scope: the generated gems, `dagger.gemfile`, the lock, and for a module its entrypoint in `sdk/entrypoint/`.
-
-```shell
-dagger generate
-```
-
-A module needs it after a change to what it declares (a function, an argument, an annotation, a field), to its clients, or to its gems. A function declared since the last generation is unknown to the engine, so `dagger api call` reports an unknown command.
-
-An edit to a function's body runs at once. A call builds the module's container from its current source. Gem installation is cached by the contents of `Gemfile`, `Gemfile.lock`, `dagger.gemfile` and the gemspecs of the module's path gems, and by the contents of the gems and files outside the module that the `Gemfile` names. An edit to `lib/` reuses the installed gems. An edit to a gem outside the module runs the installation again.
-
-The generated entrypoint records the line of each function. An edit that moves functions up or down a file leaves the module callable, but its staleness check fails until the next `dagger generate`:
-
-```
-✘ dag://?check=ruby-sdk/generate/stale 4.1s ERROR
-  ┃ diff --git a/.dagger/modules/ci-tools/sdk/entrypoint/signatures.json b/.dagger/modules/ci-tools/sdk/entrypoint/signatures.json
-  ┃ ...
-  ┃ -          "line": 70,
-  ┃ +          "line": 68,
-```
-
-### Commit vs. generate
-
-Commit the generated files with the change that required them. A module runs from its committed generated files, from a local checkout as from a Git ref. The generated `.gitattributes` marks them as `linguist-generated`:
-
-```text title=".gitattributes"
-/sdk/** linguist-generated
-/clients/** linguist-generated
-/dagger.gemfile linguist-generated
-```
-
-`sdk/` vendors the SDK library, so a module runs the SDK it was generated with until it is generated again.
-
-## Engine version
-
-A Ruby module's manifest has no `engineVersion`, and generation refuses one. The Dagger API version a module uses is recorded in `sdk/entrypoint/dang.toml`:
-
-```toml title="sdk/entrypoint/dang.toml"
-dang = "2.1"
-
-[imports]
-[imports.Dagger]
-dagger = "v1.0.0-beta.27"
-```
-
-The SDK release sets this version, and the module gets a new one at its next `dagger generate` after an SDK update.
-
-## Checks, generators, services, and cache
-
-A useful, reusable module provides at least one first-class function type: a **check** (run by `dagger check`), a **generator** (run by `dagger generate`), or a **service** (started by `dagger start`). Checks and generators are marked with an option of `function`. A service needs no marker.
-
-| Option | Return type | Run by | Purpose |
+| Role | `function` option | Result | Command |
 |---|---|---|---|
-| `check: true` | `void` | `dagger check` | validate the project (test, lint, scan) |
-| `generator: true` | `Dagger::Clients::Core::Changeset` | `dagger generate` | produce a diff to apply to the workspace |
-| none | `Dagger::Clients::Core::Service` | `dagger start` | start a long-running service |
+| Check | `check: true` | `void` | `dagger check` |
+| Generator | `generator: true` | `Dagger::Clients::Core::Changeset` | `dagger generate` |
+| Service | No marker required | `Dagger::Clients::Core::Service` | `dagger start` |
 
 ### Checks {#checks}
 
-A check validates something and fails when it raises. Mark it with `check: true`:
+A check fails if it raises. Calling `sync` runs the command and raises `Dagger::ExecError` on a nonzero exit.
 
 ```ruby
 function "Run the test suite.", check: true
@@ -620,30 +629,16 @@ def test
 end
 ```
 
-`sync` runs the container. A non-zero exit raises `Dagger::ExecError`, which fails the check. `dagger check` discovers and runs every check in the workspace. List them with `-l`:
+List the checks or run the test alone.
 
 ```shell
 dagger check -l
-```
-
-```
-MODULE    CHECK  DESCRIPTION
-ci-tools  stale  staleness check: lock the project's gems
-ci-tools  test   Run the test suite.
-ci-tools  run    Run this test file.
-ruby-sdk  stale  staleness check: re-generate modules and clients managed by the ruby SDK
-ruby-sdk  steep  dagger generate accepts every Ruby module this SDK generated in the workspace, ...
-```
-
-Each generator adds a `stale` check, which fails when `dagger generate` would change files. The SDK module adds `ruby-sdk:steep`, described in [Type checking with Steep](#type-checking-with-steep). Run one check by name:
-
-```shell
-dagger check ci-tools:test
+dagger check dag://ci-tools/test
 ```
 
 ### Generators {#generators}
 
-A generator produces a [changeset](../../using/generating.mdx), a diff between the current source and generated output. Mark it with `generator: true` and return a `Changeset`. `Directory#changes(from:)` computes it:
+A generator returns the changes to apply to the workspace. `Directory#changes(from:)` compares the output with the original source. This generator locks the project's gems at the workspace root. The SDK manages the separate module lockfile.
 
 ```ruby
 function "Lock the project's gems.", generator: true
@@ -658,40 +653,24 @@ def lockfile
 end
 ```
 
-`dagger generate` runs every generator in the workspace, including the SDK's own `ruby-sdk:generate`, and presents the combined changeset for review. List the generators with `-l`:
+List generators or run the lockfile generator alone.
 
 ```shell
 dagger generate -l
+dagger generate dag://ci-tools/lockfile -y
 ```
 
-```
-MODULE    GENERATOR  DESCRIPTION
-ci-tools  lockfile   Lock the project's gems.
-ruby-sdk  generate   re-generate modules and clients managed by the ruby SDK
-```
+By default `dagger check` includes a staleness check for each generator. It fails if generation would change files.
 
-Run one by name. The changeset of `ci-tools:lockfile` adds `Gemfile.lock` at the workspace root:
+### Start services {#up-services}
 
-```shell
-dagger generate ci-tools:lockfile
-```
-
-### Services {#up-services}
-
-A function that returns a `Service` and takes no required arguments is a service. `dagger start` starts every service in the workspace. See [Services](../../using/services.mdx). The `redis` function in [Services](#services) is one:
-
-```shell
-dagger start -l
-```
-
-```
-MODULE    SERVICE  DESCRIPTION
-ci-tools  redis    A Redis server for integration tests.
-```
+The [Redis function](#services) returns a `Service` and takes no arguments. It appears in `dagger start -l`. Run `dagger start` to start the workspace [services](../../using/services.mdx). The SDK also accepts `start: true` to mark a service explicitly. The engine validates that a marked function returns a non-null `Service` and requires no caller input.
 
 ### Cache
 
-`cache:` sets how the engine reuses a function's result:
+Without a `cache:` setting, function results have no time-based expiry. The engine can reuse a result across sessions as long as the inputs stay the same and the result remains in the cache.
+
+Set `cache:` when a function reads external data that can change independently of its inputs. For example, `latest_rake` limits reuse of the release version to one hour. Add `require "json"` to the main file for this example.
 
 ```ruby
 function "The time this function ran.", cache: "never"
@@ -702,36 +681,29 @@ function "A random ID, the same for every call in one session.", cache: "session
 #: () -> String
 def session_id = rand(1_000_000).to_s
 
-function "The latest rake release, looked up at most once an hour.", cache: "1h"
+function "The latest rake release, cached for up to an hour.", cache: "1h"
 #: () -> String
 def latest_rake
   JSON.parse(core.http(url: "https://rubygems.org/api/v1/versions/rake/latest.json").contents).fetch("version")
 end
 ```
 
-`latest_rake` needs `require "json"` at the top of the file.
+Ruby SDK v1.6.0 accepts explicit durations from `"1s"` to `"168h"`, such as `"5m"` or `"1h30m"`. Use `cache: "session"` to limit reuse to one session or `cache: "never"` to run the function on every call.
 
-- `"never"` runs the function on every call.
-- `"session"` reuses a result within one session.
-- A time to live, from `"1s"` to `"168h"`, such as `"5m"` or `"1h30m"`, reuses a result across sessions for that long.
-- Without `cache:`, the engine reuses a result across sessions for up to a week.
-
-Generation refuses any other value. Operations inside the function keep their own layer cache whatever the setting.
+Operations inside the function retain their own cache policies. For example, `core.http` can reuse the same response within a session even if the function runs again.
 
 ## Collections {#collections}
 
-A **collection** is a set of objects that a module discovers at run time, each with a unique key: the packages in a repository, the test files in a project, or the scripts in a directory. Return a collection when users should be able to run a check or generator on one item. Dagger adds a flag for each collection to `dagger check` and `dagger generate`, and users select items with it. See [Select collection items](../../using/checking.mdx#select-collection-items).
+Use a collection to expose items discovered at run time, such as a project's test files. Call `collection` inside an object class and provide two members.
+
+- A public `keys` field lists unique, non-null keys. Keys can be strings, numbers, booleans, scalars or enum members
+- A `get` method takes one required keyword of the key type and returns a non-null item object
+
+Use `keys: true` and `get: true` to give these members other Ruby names. An optional public `delta` field of type `Dagger::Clients::Core::CollectionDelta?` exposes `added_keys` and `removed_keys` when comparing selections. Use `delta: true` for another field name.
 
 ### Declare a collection
 
-Call `collection` in an object class. A collection has two members:
-
-- A **keys** field, a list of strings, numbers, booleans, scalars or enum members, none of them `nil`. It holds one unique key per item.
-- A **get** function, which takes one required argument of the key type and returns the item for it.
-
-The members are named `keys` and `get`, or marked with `keys: true` on the field and `get: true` on the function.
-
-This collection holds the project's test files, keyed by path. `TestFiles` is the collection and `TestFile` is the item:
+Load the following file with `require_relative "ci_tools/test_files"`. The item runs one test. The collection can also run a batch of files in one Ruby process.
 
 ```ruby title="lib/ci_tools/test_files.rb"
 class TestFile
@@ -773,7 +745,7 @@ class TestFiles
 end
 ```
 
-The main class returns it:
+Return the collection from `CiTools`.
 
 ```ruby
 function "The project's test files."
@@ -781,139 +753,124 @@ function "The project's test files."
 def test_files = TestFiles.new(paths: source.glob(pattern: "test/**/*_test.rb"), runner: build)
 ```
 
-The flag is named after the item type, with the module name in front, so `TestFile` in the `ci-tools` module adds `--ci-tools-test-file`:
-
-```shell
-dagger list ci-tools-test-files -a
-```
-
-```
-MODULE    CI-TOOLS-TEST-FILE     DESCRIPTION
-ci-tools  test/greeting_test.rb  The test file at this path.
-ci-tools  test/version_test.rb   The test file at this path.
-```
-
-```shell
-dagger check --ci-tools-test-file=test/version_test.rb
-```
-
 ### Batch functions
 
-The engine gives every collection `keys`, `get`, `list` and `subset`. A check of the item type runs once per item. The collection's other functions run on a selection: Dagger calls them on a copy of the collection whose keys field holds only the selected keys. `TestFiles#run` above runs once, with `paths` listing the selected files, while `TestFile#run` runs once per selected file. `dagger check -l -a` lists both:
+The engine exposes `keys`, `get`, `list` and `subset`. The API uses `get(key:)` even though the Ruby method is named `test_file(path:)`. An item check runs once per selected key. A batch function sees a copy of the collection with only the selected keys in `paths`.
 
-```
-MODULE    CI-TOOLS-TEST-FILE     CHECK  DESCRIPTION
-ci-tools                         run    Run the selected test files in one Ruby process.
-ci-tools  test/greeting_test.rb  run    Run this test file.
-ci-tools  test/version_test.rb   run    Run this test file.
+The [selection flag](../../using/checking.mdx#select-collection-items) uses the item type and module name. Here `TestFile` gives `--ci-tools-test-file`. List the keys, inspect the checks and select one test file.
+
+```shell
+dagger api call ci-tools test-files keys
+dagger api call ci-tools test-files get --key=test/version_test.rb path
+dagger check -l --all
+dagger check --ci-tools-test-file=test/version_test.rb
 ```
 
 ## Plain Ruby programs
 
-A plain Ruby program calls the Dagger API and modules through the same generated clients. Give it a directory with a `Gemfile`, and add a client from that directory. `dagger module client add ../.dagger/modules/ci-tools`, run in `scripts/`, registers `scripts` as a Ruby scope that is not a module and generates its clients. The program uses the long form of each client:
+A standalone script needs Ruby 3.4 or later, Bundler and the Dagger CLI. It can use either a generated module client or just the published core client.
 
-```ruby title="scripts/release.rb"
+### Call a local module
+
+This example calls the original `ci-tools` starter with its `container` function. From the workspace root, create a separate Ruby project with a `Gemfile`.
+
+```shell
+mkdir scripts
+cd scripts
+echo 'source "https://rubygems.org"' > Gemfile
+dagger module client add ../.dagger/modules/ci-tools --sdk=ruby -y
+bundle install
+```
+
+The CLI registers `scripts` as a Ruby scope with the target `./.dagger/modules/ci-tools`. The SDK adds `eval_gemfile "dagger.gemfile"` to `Gemfile` and generates the requirements, `clients/roots` and the `dagger-clients-ci_tools` gem in `clients/ci_tools`. This scope gets the SDK launcher but no module manifest or entrypoint. Bundler creates `Gemfile.lock` on the first install. Generation refreshes it once it exists.
+
+Save the script in that directory. Pass the current workspace to the generated Ruby constructor explicitly.
+
+```ruby title="scripts/build.rb"
 require "dagger"
 require "dagger/clients/ci_tools"
 
 ws = Dagger::Clients::Core.core.current_workspace
 ci_tools = Dagger::Clients::CiTools.ci_tools(ws:)
-
-current = ci_tools.package.version
-bump = Dagger::Clients::CiTools::CiToolsBump::PATCH
-puts "greeting #{current} -> #{ci_tools.next_version(current:, bump:)}"
+puts ci_tools.container.with_exec(args: ["pwd"]).stdout
 ```
 
-The program needs Ruby 3.4 or later and Bundler on the host. Run it under `dagger run`, or on its own, in which case it starts a `dagger session` and stops it on exit:
+Run either command from `scripts/`. Both print `/src`. The first uses the session provided by `dagger run`. In the absence of a session, the library starts `dagger session` and stops it at exit.
+
+```shell
+dagger run ruby -rbundler/setup build.rb
+ruby -rbundler/setup build.rb
+```
+
+Commit the script, Gemfiles, lockfile, generated directories and workspace changes. See [Client libraries](../client-libraries/index.mdx) for other targets.
+
+### Call only the core API
+
+For a standalone project without a generated scope, install the core gem directly. It requires the same version of `dagger-sdk`. The unrelated `dagger` gem also provides `require "dagger"` and can conflict with the SDK.
+
+```ruby title="Gemfile"
+source "https://rubygems.org"
+
+gem "dagger-clients-core", "1.0.0.beta.32"
+```
+
+```ruby title="hello.rb"
+require "dagger/clients/core"
+
+puts Dagger::Clients::Core.core.container.from(address: "alpine:3.24")
+    .with_exec(args: %w[echo ok]).stdout
+```
 
 ```shell
 bundle install
-dagger run ruby -rbundler/setup release.rb
-ruby -rbundler/setup release.rb
+ruby -rbundler/setup hello.rb
 ```
-
-```
-greeting 0.3.0 -> 0.3.1
-```
-
-See [Client libraries](../client-libraries/index.mdx) for client commands and targets.
 
 ## Testing Ruby modules
 
-Call the module's functions, and run its checks:
-
-```shell
-dagger api call ci-tools build
-dagger check
-```
-
-In a workspace with Ruby modules, `dagger check` also runs each generator's staleness check and `ruby-sdk:steep`, so the same command catches stale generated files and type errors, locally and in CI.
+From the workspace root, use `dagger api call` to exercise individual functions. Run `dagger check` locally and in CI for project checks, generated file staleness and the SDK's Steep check.
 
 ### Type checking with Steep
 
-Steep reads `lib/` and its annotations, and checks them against the SDK's signatures, each client's signatures, and `sdk/entrypoint/module.rbs`. `dagger generate` writes that file with the readers and initializer of each object's fields and the constants of each enum's members. So a function body that returns another type than its annotation, or a call to a client with a wrong argument, fails Steep.
+```shell
+dagger check dag://ruby-sdk/steep
+```
 
-The SDK module runs Steep from Dagger, on every Ruby module of the workspace, each in its own image with its `development` group installed. The host needs no Ruby:
+The SDK finds Ruby modules by their `Gemfile`, module manifest and SDK marker. It validates declarations using the last generated clients and builds fresh RBS for fields and enum constants. It runs Steep in each module image with development gems installed. A module without a `Steepfile` still gets declaration checks. Plain Ruby scopes are outside this check.
+
+The starter's `Steepfile` checks `lib/` with inline RBS. It reads signatures from the installed `dagger-sdk` and `dagger-clients-core` libraries, the generated clients and `sdk/entrypoint/module.rbs`. For example, Steep checks both the keywords passed to `new` and the return type of `container`. A method with no annotation can pass Steep as untyped, but generation rejects it if declared as a Dagger function.
+
+### IDE setup
+
+For local type checking, open the module directory as a Ruby project. Use Ruby 3.4 or later and a Bundler compatible with `Gemfile.lock`. Include the `development` group.
 
 ```shell
-dagger check ruby-sdk:steep
+cd .dagger/modules/ci-tools
+bundle install
+bundle exec steep check
 ```
 
-The check runs generation's own checks on each module first, then Steep. Here `next_version` destructured an array, so Steep sees each part as `Integer | nil`:
-
-```
-The Steep check failed in 1 of 1 Ruby modules: .dagger/modules/ci-tools
-...
-lib/ci_tools.rb:72:35: [error] Type `(::Integer | nil)` does not have method `+`
-└     when Bump::MAJOR then "#{major + 1}.0.0"
-...
-steep ok: none
-```
-
-Reading each part with `fetch`, as the `next_version` function above does, gives Steep an `Integer`. A module without a `Steepfile` gets generation's checks and no Steep.
-
-## IDE setup
-
-A new module has a `Steepfile` and Steep in the `development` group of its `Gemfile`. With Ruby on the host, run `bundle install` and then `bundle exec steep check` in the module directory to run the same Steep outside Dagger. The template's `.gitignore` excludes `/vendor/bundle/` and `/.bundle/`.
+Generation keeps an existing `Steepfile`. For an older project that reads `"sdk/sig"` directly, remove that signature path and use `library "dagger-sdk", "dagger-clients-core"` in the Steep target. Keep `"clients"` and `"sdk/entrypoint"` as signature paths. Add `ignore_signature "clients/core"` so Steep loads the core signatures once, even with vendoring enabled.
 
 ## Packaging and release
 
-A Ruby module is published as a Git repository, like any Dagger module. Keep `sdk/` and `clients/` committed: they are the module's vendored SDK and generated clients, and Dagger loads the module from them. Before tagging, confirm that `dagger check` passes, including the staleness checks and `ruby-sdk:steep`.
-
-The SDK itself is released by tags of `github.com/dagger/ruby-sdk`, which `dagger module install dagger.io/sdk/ruby@<tag>` takes. Nothing is published to RubyGems.
+Publish the module from Git. Before tagging a release, regenerate from the workspace root and run `dagger check`. Commit the source and generated files together, including `sdk/`, `clients/`, `dagger.gemfile` and both lockfiles. A caller loading the module from a Git ref uses the committed entrypoint and Bundler dependencies. The SDK module has its own Git tags. Dagger releases publish the library and core client gems to RubyGems.
 
 ## Troubleshooting
 
-**`dagger generate` refuses a module.** The error names the file and line, and what to write:
-
-```
-! ruby-sdk: RubySdk::Error: .dagger/modules/rubocop: describing the module failed: dagger-mod: Dagger::Mod::RegistrationError: lib/rubocop.rb:23: Rubocop.version has no annotation that generation read; write its type on the line above the def, as #: (name: String) -> String
-```
-
-**A new function doesn't show up, or a call fails with a hint to run `dagger generate`.** The module changed what it declares, its clients, or its gems since the last generation. Run `dagger generate`.
-
-**`dagger generate` does not regenerate a module.** Check that the module is registered as a Ruby scope:
-
-```shell
-dagger sdk scope list --sdk=ruby
-```
-
-```
-NAME      PATH                      SDK   IS-MODULE
-ci-tools  .dagger/modules/ci-tools  ruby  true
-rubocop   .dagger/modules/rubocop   ruby  true
-          scripts                   ruby  false
-```
-
-**A client of a module fails to generate with `cannot be a Ruby constant`.** Declare enum members without a value (`member :MAJOR`). A lowercase value, such as `member :MAJOR, "major"`, fails client generation with `codegen: "major" cannot be a Ruby constant`.
-
-**`Dagger::StaleClientError`.** A client was generated for another core than the scope's, or queries a field its module no longer has. Run `dagger generate`.
-
-**A call to another module fails with `Dagger::ExecError`.** A function that raises fails its call. A calling module receives an `ExecError` whose stderr holds the error.
+| Symptom | Action |
+|---|---|
+| `Dagger::Mod::RegistrationError` | Check the file and line in the error. Place the `#:` annotation directly above the method and match every keyword to the definition |
+| A new function is missing or Bundler reports a frozen lockfile | Run `dagger generate -y` after changing declarations or dependencies |
+| Generation skips the module | Run `dagger sdk scope list --sdk=ruby` and check the path and `IS-MODULE` column |
+| A client fails with `cannot be a Ruby constant` | Check the dependency's enum values. Use `member :MAJOR` to keep the value uppercase |
+| `Dagger::StaleClientError` | Regenerate the scope against the current module API and matching core client |
+| `Dagger::ExecError` | Inspect the failed command's exit code, standard output and standard error |
+| `Dagger::ConnectionError` in a script | Check that the Dagger CLI is available and can start a session |
 
 ## Next steps
 
-- [SDKs overview](./index.mdx) covers platform concepts that apply to every SDK
+- [SDKs overview](./index.mdx)
 - [Types](../api/index.mdx)
 - [Generating code](../../using/generating.mdx)
-- [Ruby SDK repository](https://github.com/dagger/ruby-sdk), whose README documents the declaration options
+- [Ruby SDK repository](https://github.com/dagger/ruby-sdk)

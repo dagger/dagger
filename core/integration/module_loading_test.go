@@ -450,7 +450,7 @@ func (ModuleLoadingSuite) TestAmbientWorkspaceModuleLoading(ctx context.Context,
 	})
 
 	t.Run("main module with workspace arg", func(ctx context.Context, t *testctx.T) {
-		ctr := workspaceFixture(t, c, "module-loading/entrypoint-greeter").
+		ctr := workspaceFixture(t, c, "module-loading/main-greeter").
 			WithNewFile("hello.txt", "hello from workspace")
 
 		out, err := ctr.With(daggerCall("read")).Stdout(ctx)
@@ -480,7 +480,7 @@ func (ModuleLoadingSuite) TestAmbientWorkspaceModuleLoading(ctx context.Context,
 // configurations before any runtime loading occurs.
 func (ModuleLoadingSuite) TestAmbientWorkspaceValidation(ctx context.Context, t *testctx.T) {
 	c := connect(ctx, t)
-	ctr := workspaceFixture(t, c, "module-loading/multiple-entrypoints")
+	ctr := workspaceFixture(t, c, "module-loading/multiple-main-modules")
 
 	out, err := ctr.With(moduleLoadingDaggerExecFail("api", "functions")).CombinedOutput(ctx)
 	require.NoError(t, err)
@@ -573,7 +573,7 @@ func (ModuleLoadingSuite) TestModuleLoadingDedupeAndConflicts(ctx context.Contex
 
 	t.Run("multiple distinct ambient mains are rejected", func(ctx context.Context, t *testctx.T) {
 		c := connect(ctx, t)
-		ctr := workspaceFixture(t, c, "module-loading/multiple-entrypoints")
+		ctr := workspaceFixture(t, c, "module-loading/multiple-main-modules")
 
 		out, err := ctr.With(moduleLoadingDaggerExecFail("api", "functions")).CombinedOutput(ctx)
 		require.NoError(t, err)

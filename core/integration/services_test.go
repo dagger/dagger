@@ -141,6 +141,44 @@ func (ServiceSuite) TestNestingNewSession(ctx context.Context, t *testctx.T) {
 			time.Minute, time.Second, "the service's session outlived the service")
 	})
 
+	t.Run("asService when the client's close never arrives", func(ctx context.Context, t *testctx.T) {
+		// Taking the service's loopback down stops the nested client's last
+		// packets, including the close of its connection to the engine, from
+		// reaching the engine's side of that connection. The engine must end
+		// the session because the service ended, not because the client said so.
+		// The script reports success only when the loopback went down, so a
+		// service that lacks the capability fails the test instead of passing
+		// as an ordinary asService.
+		const loopbackDown = "#!/bin/sh\necho 'Content-Type: text/plain'\necho\nip link set lo down && echo loopback-down\n"
+
+		c := connect(ctx, t)
+		clientID := rand.Text()
+		svc, err := newSessionService(c, clientID).
+			WithNewFile("/www/cgi-bin/loopback-down", loopbackDown, core.ContainerWithNewFileOpts{Permissions: 0o755}).
+			AsService(core.ContainerAsServiceOpts{
+				Args:                     []string{"sh", "-c", serve},
+				DaggerInDaggerNewSession: true,
+				InsecureRootCapabilities: true,
+			}).
+			Start(ctx)
+		require.NoError(t, err)
+
+		require.Eventually(t, func() bool { return engineHasClient(ctx, c, clientID) },
+			3*time.Minute, time.Second, "the service's client never started a session")
+
+		out, err := core.NewQuery(c).Container().From(busyboxImage).
+			WithServiceBinding("svc", svc).
+			WithExec([]string{"wget", "-q", "-O-", "http://svc:8080/cgi-bin/loopback-down"}).
+			Stdout(ctx)
+		require.NoError(t, err)
+		require.Equal(t, "loopback-down\n", out)
+
+		_, err = svc.Stop(ctx)
+		require.NoError(t, err)
+		require.Eventually(t, func() bool { return engineLacksClient(ctx, c, clientID) },
+			time.Minute, time.Second, "the service's session outlived the service")
+	})
+
 	t.Run("up", func(ctx context.Context, t *testctx.T) {
 		// up keeps its service running until the calling client closes, so
 		// close that client and observe from another one.

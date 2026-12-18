@@ -31,6 +31,15 @@ import (
 // (poolRecountLocked). The counts rely on the dependency graph having no
 // cycle, as the cache's collection, a reference count over the same edges,
 // already does. VerifyPoolMeasure checks the kept measure against the walk.
+//
+// The measure also tells what stops being named. A blob or a pack that the
+// last entry of the pool naming it stops naming is one the write left named by
+// no entry of the pool, and the write's change reports it
+// (RemoteChange.UnnamedBlobs, UnnamedPacks): an entry leaving the pool, a
+// stored part dropped, or one replaced, each ends in the same count going
+// to zero, which is where the cache sees it. An entry outside the pool is
+// not counted, so one that still names the object is no reason for the
+// cache to keep it from the report.
 
 // testCacheClosing, nil but in tests, runs as a cache closes: the package's
 // tests check there that a blob-backed cache's kept measure of its pool
@@ -49,6 +58,9 @@ type poolMeasure struct {
 	// sum of the blobs' sizes.
 	blobs     map[digest.Digest]*poolBlob
 	blobBytes int64
+	// packs counts, for each distinct pack the pool's stored parts name, the
+	// entries of the pool whose parts name it.
+	packs map[digest.Digest]int32
 }
 
 // poolBlob is one blob of the pool's kept measure: how many of the pool's
@@ -69,8 +81,9 @@ type poolBlobSize struct {
 	refs int32
 }
 
-// add counts an entry naming the blob at size into the measure.
-func (m *poolMeasure) add(blob digest.Digest, size int64) {
+// add counts an entry naming the blob at size into the measure, and reports
+// whether the blob is new to it: no entry of the pool named it before.
+func (m *poolMeasure) add(blob digest.Digest, size int64) (entered bool) {
 	b := m.blobs[blob]
 	if b == nil {
 		if m.blobs == nil {
@@ -78,7 +91,7 @@ func (m *poolMeasure) add(blob digest.Digest, size int64) {
 		}
 		m.blobs[blob] = &poolBlob{sizes: []poolBlobSize{{size: size, refs: 1}}, size: size}
 		m.blobBytes += size
-		return
+		return true
 	}
 	i := slices.IndexFunc(b.sizes, func(s poolBlobSize) bool { return s.size == size })
 	if i < 0 {
@@ -90,34 +103,63 @@ func (m *poolMeasure) add(blob digest.Digest, size int64) {
 		m.blobBytes += size - b.size
 		b.size = size
 	}
+	return false
 }
 
-// remove counts an entry naming the blob at size out of the measure. A blob
-// or size the measure doesn't count can't be taken out of it: the kept
-// measure has drifted, which VerifyPoolMeasure reports.
-func (m *poolMeasure) remove(blob digest.Digest, size int64) {
+// remove counts an entry naming the blob at size out of the measure, and
+// reports whether the blob is gone from it: no entry of the pool names it
+// now. A blob or size the measure doesn't count can't be taken out of it: the
+// kept measure has drifted, which VerifyPoolMeasure reports.
+func (m *poolMeasure) remove(blob digest.Digest, size int64) (left bool) {
 	b := m.blobs[blob]
 	if b == nil {
-		return
+		return false
 	}
 	i := slices.IndexFunc(b.sizes, func(s poolBlobSize) bool { return s.size == size })
 	if i < 0 {
-		return
+		return false
 	}
 	if b.sizes[i].refs--; b.sizes[i].refs > 0 {
-		return
+		return false
 	}
 	b.sizes = slices.Delete(b.sizes, i, i+1)
 	if len(b.sizes) == 0 {
 		m.blobBytes -= b.size
 		delete(m.blobs, blob)
-		return
+		return true
 	}
 	if size == b.size {
 		largest := slices.MaxFunc(b.sizes, func(a, c poolBlobSize) int { return cmp.Compare(a.size, c.size) }).size
 		m.blobBytes -= b.size - largest
 		b.size = largest
 	}
+	return false
+}
+
+// addPack counts an entry naming the pack into the measure, and reports
+// whether the pack is new to it.
+func (m *poolMeasure) addPack(pack digest.Digest) (entered bool) {
+	if m.packs == nil {
+		m.packs = map[digest.Digest]int32{}
+	}
+	m.packs[pack]++
+	return m.packs[pack] == 1
+}
+
+// removePack counts an entry naming the pack out of the measure, and reports
+// whether the pack is gone from it. A pack the measure doesn't count can't be
+// taken out of it, as a blob (remove).
+func (m *poolMeasure) removePack(pack digest.Digest) (left bool) {
+	refs := m.packs[pack]
+	if refs == 0 {
+		return false
+	}
+	if refs > 1 {
+		m.packs[pack] = refs - 1
+		return false
+	}
+	delete(m.packs, pack)
+	return true
 }
 
 // poolSettleLocked brings res's membership of the pool up to date, and that
@@ -143,7 +185,7 @@ func (c *Cache) poolSettleLocked(res *sharedResult) {
 		}
 		c.pool.values += int(sign)
 		c.pool.bytes += sign * res.storedValueBytes()
-		c.poolBlobsLocked(res.storedBlobsLocked(nil), sign)
+		c.poolNamesLocked(res, sign)
 		for _, depID := range res.deps {
 			if dep := c.resultsByID[depID]; dep != nil {
 				dep.poolRefs += int32(sign)
@@ -153,15 +195,28 @@ func (c *Cache) poolSettleLocked(res *sharedResult) {
 	}
 }
 
-// poolBlobsLocked counts blobs, an entry's distinct blobs at their sizes
-// (storedBlobsLocked), into the pool's blobs (sign 1) or out of them (sign
-// -1). Requires egraphMu for writing.
-func (c *Cache) poolBlobsLocked(blobs []storedBlob, sign int64) {
-	for _, blob := range blobs {
+// poolNamesLocked counts the distinct blobs and packs res's stored parts name
+// into the pool's (sign 1) or out of them (sign -1), and marks the ones that
+// leave as named by no entry of the pool (unnamedLocked), or take back the
+// ones that return before the marks are handed back. Requires egraphMu for
+// writing.
+func (c *Cache) poolNamesLocked(res *sharedResult, sign int64) {
+	for _, blob := range res.storedBlobsLocked(nil) {
 		if sign > 0 {
-			c.pool.add(blob.digest, blob.size)
-		} else {
-			c.pool.remove(blob.digest, blob.size)
+			if c.pool.add(blob.digest, blob.size) {
+				c.namedAgainLocked(false, blob.digest)
+			}
+		} else if c.pool.remove(blob.digest, blob.size) {
+			c.unnamedLocked(false, blob.digest)
+		}
+	}
+	for _, pack := range res.storedPacksLocked(nil) {
+		if sign > 0 {
+			if c.pool.addPack(pack) {
+				c.namedAgainLocked(true, pack)
+			}
+		} else if c.pool.removePack(pack) {
+			c.unnamedLocked(true, pack)
 		}
 	}
 }
@@ -205,9 +260,9 @@ func (c *Cache) changeStoredPartsLocked(res *sharedResult, change func()) {
 		change()
 		return
 	}
-	c.poolBlobsLocked(res.storedBlobsLocked(nil), -1)
+	c.poolNamesLocked(res, -1)
 	change()
-	c.poolBlobsLocked(res.storedBlobsLocked(nil), 1)
+	c.poolNamesLocked(res, 1)
 }
 
 // poolRecountLocked counts the pool's kept measure afresh from the walk, as
@@ -244,12 +299,17 @@ func (c *Cache) walkPoolLocked() walkedPool {
 		}
 	}
 	var blobs []storedBlob
+	var packs []digest.Digest
 	for _, res := range w.members {
 		w.measure.values++
 		w.measure.bytes += res.storedValueBytes()
 		blobs = res.storedBlobsLocked(blobs)
 		for _, blob := range blobs {
 			w.measure.add(blob.digest, blob.size)
+		}
+		packs = res.storedPacksLocked(packs)
+		for _, pack := range packs {
+			w.measure.addPack(pack)
 		}
 		for _, depID := range res.deps {
 			if c.resultsByID[depID] != nil {
@@ -290,6 +350,9 @@ func (c *Cache) VerifyPoolMeasure() error {
 			errs = append(errs, fmt.Errorf("pool blob %s: kept %+v, walked %+v", blob, k, *b))
 			break
 		}
+	}
+	if !maps.Equal(kept.packs, walked.measure.packs) {
+		errs = append(errs, fmt.Errorf("pool packs: kept %d packs; walked %d packs, counted differently", len(kept.packs), len(walked.measure.packs)))
 	}
 	var named int
 	for _, id := range slices.Sorted(maps.Keys(c.resultsByID)) {

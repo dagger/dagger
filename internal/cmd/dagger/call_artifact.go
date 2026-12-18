@@ -185,6 +185,15 @@ func (fc *FuncCommand) selectArtifactRoot(ctx context.Context, cmd *cobra.Comman
 
 	typeDef := fc.mod.GetTypeDef(value.Type)
 	if typeDef == nil {
+		// The first schema query can be scoped to a module whose name
+		// matches the item's method. The scope applies only once, so
+		// query again to include the module that defines the item.
+		if err := fc.mod.loadTypeDefs(ctx, dag, loadTypeDefsOpts{HideCore: true}); err != nil {
+			return err
+		}
+		typeDef = fc.mod.GetTypeDef(value.Type)
+	}
+	if typeDef == nil {
 		return fmt.Errorf("type %q of artifact %s is not in the loaded schema", value.Type, items[0].URI)
 	}
 	fc.q = fc.q.Select("node").Arg("id", value.ID).InlineFragment(value.Type)

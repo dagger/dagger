@@ -60,6 +60,45 @@ func TestSessionResourcesNameSessionAndCache(t *testing.T) {
 	require.False(t, named)
 }
 
+// A session's spans and logs say whether the engine runs with the remote
+// cache: an engine whose remote cache integration is attached names
+// dagger.io/engine.remote_cache on them, and any other engine names nothing
+// in its place, though both name their cache.
+func TestSessionResourcesNameRemoteCache(t *testing.T) {
+	t.Parallel()
+	cache, err := dagql.NewCache(t.Context(), filepath.Join(t.TempDir(), "cache.db"), nil, nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, cache.CloseDiscardingPersistence()) })
+	identity := cache.Identity()
+
+	for _, tc := range []struct {
+		name    string
+		adapter *RemoteCacheAdapter
+	}{
+		{name: "without the remote cache"},
+		{name: "with the remote cache", adapter: &RemoteCacheAdapter{}},
+	} {
+		srv := &Server{engineInstanceID: "instance-1", engineCache: cache, remoteCacheAdapter: tc.adapter}
+		attrs := srv.sessionResourceAttrs("session-1")
+		spans, err := sessionTracerResource(telemetry.Resource, attrs, false)
+		require.NoError(t, err)
+		logs, err := withSessionResource(telemetry.Resource, attrs)
+		require.NoError(t, err)
+		for kind, res := range map[string]*resource.Resource{"spans": spans, "logs": logs} {
+			requireResourceAttr(t, res.Set(), telemetryattrs.EngineCacheAttr, identity.ID+"/1")
+			// The name a reader of the telemetry selects on.
+			value, named := res.Set().Value(attribute.Key("dagger.io/engine.remote_cache"))
+			if tc.adapter == nil {
+				require.False(t, named, "%s, %s: %v", tc.name, kind, value.String())
+				continue
+			}
+			require.True(t, named, "%s, %s", tc.name, kind)
+			require.Equal(t, attribute.BOOL, value.Type(), "%s, %s", tc.name, kind)
+			require.True(t, value.AsBool(), "%s, %s", tc.name, kind)
+		}
+	}
+}
+
 // A session's spans name the engine that ran them, as its logs and the
 // engine's own spans do, rather than the SDK's unknown_service default.
 func TestSessionSpansNameEngine(t *testing.T) {

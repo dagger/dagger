@@ -737,8 +737,11 @@ type Restored struct {
 // segment, part by part and within a part in its bundle's Values order. A
 // record a later part carries again in full, as a later segment carries
 // one that changed, keeps its place and takes the entry its later copy
-// landed on. A record that landed on no entry, such as a root that had
-// expired, is 0. CompleteParts, with PartsTable, are the parts each of
+// landed on. A record that landed on no entry is 0. A root that had expired
+// lands as any record does, on an entry the engine releases when the file
+// ends, unless an unexpired root of the file retains or needs it: its number
+// then names an entry the cache no longer has. CompleteParts, with
+// PartsTable, are the parts each of
 // those entries had complete as the merge of the record's last copy that
 // landed left it (PackCompleteParts): the engine's own parts for a record
 // it kept. Both

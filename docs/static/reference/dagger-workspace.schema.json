@@ -110,7 +110,8 @@
           "type": "object"
         },
         "main": {
-          "type": "boolean"
+          "type": "boolean",
+          "description": "Main selects the workspace main module. Its functions can be called without the module name."
         },
         "legacy-default-path": {
           "type": "boolean"
@@ -126,7 +127,7 @@
         },
         "entrypoint": {
           "type": "boolean",
-          "description": "Deprecated alias for main.",
+          "description": "Deprecated. Use main instead.",
           "deprecated": true
         }
       },

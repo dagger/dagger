@@ -38,6 +38,7 @@ type DirectoryWithNewFileOpts = core.DirectoryWithNewFileOpts
 const ExistsTypeRegularType = core.ExistsTypeRegularType
 
 type File = core.File
+type GitRepositoryTagsOpts = core.GitRepositoryTagsOpts
 type ID = core.ID
 
 const ImageLayerCompressionGzip = core.ImageLayerCompressionGzip

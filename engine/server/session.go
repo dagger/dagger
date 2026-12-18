@@ -1178,8 +1178,9 @@ func (srv *Server) initializeSessionTelemetry(sess *daggerSession, clientMetadat
 		sdktrace.WithSpanProcessor(telemetryOriginSpanProcessor{sessionID: sess.sessionID}),
 	}
 	// Every session span and log record names this engine instance, the
-	// session and the engine's cache, so a span's dagger.io/cache.result.id
-	// names one entry of one cache.
+	// session, the engine's cache and whether the engine runs with the remote
+	// cache, so a span's dagger.io/cache.result.id names one entry of one
+	// cache.
 	resourceAttrs := srv.sessionResourceAttrs(sess.sessionID)
 	tracerResource, err := sessionTracerResource(telemetry.Resource, resourceAttrs, cloudEngine)
 	if err != nil {

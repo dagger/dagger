@@ -1,0 +1,9 @@
+Expected stderr:
+
+CHECKS  ✘ 1 failed
+✘ ViztestDang.checkFailNative X.Xs ERROR
+  ┃ dang function stdout
+  ! dang check failed natively
+
+RUN LOCALLY
+  dagger check 'dag://#ViztestDang.checkFailNative'

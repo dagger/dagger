@@ -337,6 +337,71 @@ func TestAllExpansion(t *testing.T) {
 	}
 }
 
+// A line can hold a secret, and the errors of a line that fails reach the
+// engine's log and the client, so they name the variable and never quote the
+// line.
+func TestErrorsDoNotQuoteTheLine(t *testing.T) {
+	const marker = "example_marker_not_a_real_secret"
+	tests := []struct {
+		name string
+		line string
+		// want is what the error holds besides the marker's absence.
+		want []string
+	}{
+		{
+			name: "an unterminated quote",
+			line: `TOKEN="` + marker,
+			want: []string{"the line of TOKEN", " at column "},
+		},
+		{
+			name: "an unterminated quote after export",
+			line: `export TOKEN='` + marker,
+			want: []string{"the line of TOKEN"},
+		},
+		{
+			name: "a line that is not an assignment",
+			line: `TOKEN="` + marker + `" | cat`,
+			want: []string{"the line of TOKEN", "not a bare assignment"},
+		},
+		{
+			name: "several variables",
+			line: `ONE="1" TWO="` + marker + `"`,
+			want: []string{"the line of ONE", "can't assign multiple variables"},
+		},
+		{
+			name: "a command, which has no variable name",
+			line: `echo "` + marker + `"`,
+			want: []string{"a line with no variable name", "not a bare assignment"},
+		},
+		{
+			name: "an unterminated quote with no variable name",
+			line: `"` + marker,
+			want: []string{"a line with no variable name", " at column "},
+		},
+		{
+			name: "a text before the equal sign that is no variable name",
+			line: `echo ` + marker + `="x`,
+			want: []string{"a line with no variable name"},
+		},
+		{
+			name: "a command substitution",
+			line: `TOKEN=$(echo ` + marker + `)`,
+			want: []string{"TOKEN", "unexpected command substitution"},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := All([]string{tt.line}, nil, true)
+			require.Error(t, err)
+			for _, want := range tt.want {
+				require.ErrorContains(t, err, want)
+			}
+			require.NotContains(t, err.Error(), marker)
+			require.NotContains(t, err.Error(), tt.line)
+		})
+	}
+}
+
 func TestLookup(t *testing.T) {
 	environ := []string{
 		"FOO=bar",

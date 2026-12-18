@@ -25,8 +25,8 @@ func TestArtifactPreviewFlagsAreIndependent(t *testing.T) {
 
 func TestArtifactPreviewCanonicalTable(t *testing.T) {
 	const input = `[
- {"Module":"golang","Path":["golang","modules","generate","stale"],"LocalPath":["generate","stale"],"Type":"Check","Collections":[{"Fields":["modules"],"Type":"GolangModules","ItemType":"GolangModule"}],"Items":[{"Keys":["."]},{"Keys":["sdk"]}]},
- {"Module":"golang","Path":["golang","modules","test"],"LocalPath":["test"],"Type":"Check","Collections":[{"Fields":["modules"],"Type":"GolangModules","ItemType":"GolangModule"}],"Items":[{"Keys":["."]},{"Keys":["sdk"]}]}
+ {"Module":"golang","Path":["golang","modules","generate","stale"],"LocalPath":["generate","stale"],"Type":"Check","Collections":[{"Fields":["modules"],"Type":"GolangModules","ItemType":"GolangModule","OwnItem":true}],"Items":[{"Keys":["."]},{"Keys":["sdk"]}]},
+ {"Module":"golang","Path":["golang","modules","test"],"LocalPath":["test"],"Type":"Check","Collections":[{"Fields":["modules"],"Type":"GolangModules","ItemType":"GolangModule","OwnItem":true}],"Items":[{"Keys":["."]},{"Keys":["sdk"]}]}
  ]`
 	var table, links, cli, diagnostics bytes.Buffer
 	for _, pair := range []struct {
@@ -54,7 +54,7 @@ func TestArtifactPreviewCanonicalTable(t *testing.T) {
 }
 
 func TestArtifactPreviewCollectionListsItems(t *testing.T) {
-	const input = `[{"Module":"golang","Path":["golang","modules"],"LocalPath":[],"Type":"GolangModule","Collections":[{"Fields":["modules"],"Type":"GolangModules","ItemType":"GolangModule"}],"Items":[{"Keys":["."]},{"Keys":["sdk"]}]}]`
+	const input = `[{"Module":"golang","Path":["golang","modules"],"LocalPath":[],"Type":"GolangModule","Collections":[{"Fields":["modules"],"Type":"GolangModules","ItemType":"GolangModule","OwnItem":true}],"Items":[{"Keys":["."]},{"Keys":["sdk"]}]}]`
 	var table, links, cli, diagnostics bytes.Buffer
 	for _, pair := range []struct {
 		format string
@@ -72,7 +72,7 @@ func TestArtifactPreviewCollectionListsItems(t *testing.T) {
 }
 
 func TestArtifactPreviewLinksUseCompleteCapturedItems(t *testing.T) {
-	const schema = `[{"Module":"docker","Path":["docker","services","containers"],"LocalPath":[],"Type":"Container","Collections":[{"Fields":["services"],"Type":"Services","ItemType":"Service"},{"Fields":["containers"],"Type":"Containers","ItemType":"Container"}],"Items":%s}]`
+	const schema = `[{"Module":"docker","Path":["docker","services","containers"],"LocalPath":[],"Type":"Container","Collections":[{"Fields":["services"],"Type":"Services","ItemType":"Service","OwnItem":true},{"Fields":["containers"],"Type":"Containers","ItemType":"Container","OwnItem":true}],"Items":%s}]`
 	links := func(input string, selector ...string) []string {
 		t.Helper()
 		var output, diagnostics bytes.Buffer
@@ -122,8 +122,8 @@ func TestArtifactPreviewNameFlag(t *testing.T) {
 
 func TestArtifactPreviewFilteredChecksKeepEachItem(t *testing.T) {
 	const input = `[
- {"Module":"golang","Path":["golang","modules","packages","generate","stale"],"LocalPath":["generate","stale"],"Type":"Check","Collections":[{"Fields":["modules"],"Type":"GolangModules","ItemType":"GolangModule"},{"Fields":["packages"],"Type":"GolangPackages","ItemType":"GolangPackage"}],"Items":[{"Keys":[".","pkg"]}]},
- {"Module":"golang","Path":["golang","modules","packages","tests","test"],"LocalPath":["test"],"Type":"Check","Collections":[{"Fields":["modules"],"Type":"GolangModules","ItemType":"GolangModule"},{"Fields":["packages"],"Type":"GolangPackages","ItemType":"GolangPackage"},{"Fields":["tests"],"Type":"GolangTests","ItemType":"GolangTest"}],"Items":[{"Keys":[".","pkg","One"]},{"Keys":[".","pkg","Two"]},{"Keys":[".","pkg","Three"]},{"Keys":[".","pkg","Four"]},{"Keys":[".","pkg","Five"]},{"Keys":[".","pkg","Six"]},{"Keys":[".","pkg","Seven"]}]}
+ {"Module":"golang","Path":["golang","modules","packages","generate","stale"],"LocalPath":["generate","stale"],"Type":"Check","Collections":[{"Fields":["modules"],"Type":"GolangModules","ItemType":"GolangModule","OwnItem":true},{"Fields":["packages"],"Type":"GolangPackages","ItemType":"GolangPackage","OwnItem":true}],"Items":[{"Keys":[".","pkg"]}]},
+ {"Module":"golang","Path":["golang","modules","packages","tests","test"],"LocalPath":["test"],"Type":"Check","Collections":[{"Fields":["modules"],"Type":"GolangModules","ItemType":"GolangModule","OwnItem":true},{"Fields":["packages"],"Type":"GolangPackages","ItemType":"GolangPackage","OwnItem":true},{"Fields":["tests"],"Type":"GolangTests","ItemType":"GolangTest","OwnItem":true}],"Items":[{"Keys":[".","pkg","One"]},{"Keys":[".","pkg","Two"]},{"Keys":[".","pkg","Three"]},{"Keys":[".","pkg","Four"]},{"Keys":[".","pkg","Five"]},{"Keys":[".","pkg","Six"]},{"Keys":[".","pkg","Seven"]}]}
  ]`
 	for _, format := range []string{"table", "link", "cli"} {
 		t.Run(format, func(t *testing.T) {
@@ -177,7 +177,7 @@ func TestArtifactPreviewPreservesLiteralFieldNames(t *testing.T) {
 }
 
 func TestArtifactPreviewExactCollectionTypeSelector(t *testing.T) {
-	const input = `[{"Module":"golang","Path":["golang","modules","test"],"LocalPath":["test"],"Type":"Check","Collections":[{"Fields":["modules"],"Type":"GolangModules","ItemType":"GolangModule"}],"Items":[{"Keys":["."]},{"Keys":["sdk"]}]}]`
+	const input = `[{"Module":"golang","Path":["golang","modules","test"],"LocalPath":["test"],"Type":"Check","Collections":[{"Fields":["modules"],"Type":"GolangModules","ItemType":"GolangModule","OwnItem":true}],"Items":[{"Keys":["."]},{"Keys":["sdk"]}]}]`
 	var output, diagnostics bytes.Buffer
 	require.NoError(t, PreviewArtifacts(strings.NewReader(input), &output, &diagnostics, []string{"check", "-l", "-f=link", "dag://?GolangModules=sdk"}))
 	require.Equal(t, "dag+check://?golang-module=sdk\n", output.String())
@@ -199,8 +199,8 @@ func TestArtifactPreviewMatchesCanonicalCollectionKeys(t *testing.T) {
 
 func TestArtifactPreviewSharedPathNeedsAbsentDimension(t *testing.T) {
 	const input = `[
- {"Module":"grid","Path":["grid","rows","check"],"LocalPath":["check"],"Type":"Check","Collections":[{"Fields":["rows"],"Type":"Rows","ItemType":"Row"}],"Items":[{"Keys":["top"]}]},
- {"Module":"grid","Path":["grid","rows","check"],"LocalPath":["check"],"Type":"Check","Collections":[{"Fields":["rows"],"Type":"Rows","ItemType":"Row"},{"Fields":[],"Type":"Row","ItemType":"Cell"}],"Items":[{"Keys":["top","left"]}]}
+ {"Module":"grid","Path":["grid","rows","check"],"LocalPath":["check"],"Type":"Check","Collections":[{"Fields":["rows"],"Type":"Rows","ItemType":"Row","OwnItem":true}],"Items":[{"Keys":["top"]}]},
+ {"Module":"grid","Path":["grid","rows","check"],"LocalPath":["check"],"Type":"Check","Collections":[{"Fields":["rows"],"Type":"Rows","ItemType":"Row","OwnItem":true},{"Fields":[],"Type":"Row","ItemType":"Cell","OwnItem":true}],"Items":[{"Keys":["top","left"]}]}
  ]`
 	for _, expanded := range []bool{false, true} {
 		t.Run(fmt.Sprintf("replay links expanded=%t", expanded), func(t *testing.T) {
@@ -270,7 +270,7 @@ func TestArtifactPreviewCollectionLabelsUseCompleteSchema(t *testing.T) {
 }
 
 func TestArtifactPreviewReservedFlagDoesNotRenameColumn(t *testing.T) {
-	field := flattening.Field{Module: "app", Type: "Check", LocalPath: []string{"check"}, Collections: []flattening.Collection{{Fields: []string{"items"}, Type: "Items", ItemType: "All"}}}
+	field := flattening.Field{Module: "app", Type: "Check", LocalPath: []string{"check"}, Collections: []flattening.Collection{{Fields: []string{"items"}, Type: "Items", ItemType: "All", OwnItem: true}}}
 	schema, err := flattening.NewSchema([]flattening.Field{field})
 	require.NoError(t, err)
 	for _, dimension := range schema.Dimensions() {
@@ -278,7 +278,7 @@ func TestArtifactPreviewReservedFlagDoesNotRenameColumn(t *testing.T) {
 			require.Equal(t, "all", dimension.Name)
 		}
 	}
-	const input = `[{"Module":"app","Path":["app","items","check"],"LocalPath":["check"],"Type":"Check","Collections":[{"Fields":["items"],"Type":"Items","ItemType":"All"}],"Items":[{"Keys":["one"]},{"Keys":["two"]}]}]`
+	const input = `[{"Module":"app","Path":["app","items","check"],"LocalPath":["check"],"Type":"Check","Collections":[{"Fields":["items"],"Type":"Items","ItemType":"All","OwnItem":true}],"Items":[{"Keys":["one"]},{"Keys":["two"]}]}]`
 	var table, cli, diagnostics bytes.Buffer
 	require.NoError(t, PreviewArtifacts(strings.NewReader(input), &table, &diagnostics, []string{"check", "-la"}))
 	require.Regexp(t, `(?m)^ALL +LINK$`, table.String())
@@ -333,7 +333,7 @@ func TestArtifactPreviewFallbackExcludesChildDimension(t *testing.T) {
 func TestArtifactPreviewCrossModuleSharedPath(t *testing.T) {
 	const input = `[
  {"Module":"app","Path":["foo","check","unit"],"LocalPath":["foo","check","unit"],"Type":"Check","Items":[{"Keys":[]}]},
- {"Module":"foo","Path":["foo","check","unit"],"LocalPath":["unit"],"Type":"Check","Collections":[{"Fields":["check"],"Type":"FooTests","ItemType":"FooTest"}],"Items":[{"Keys":["one"]},{"Keys":["two"]}]}
+ {"Module":"foo","Path":["foo","check","unit"],"LocalPath":["unit"],"Type":"Check","Collections":[{"Fields":["check"],"Type":"FooTests","ItemType":"FooTest","OwnItem":true}],"Items":[{"Keys":["one"]},{"Keys":["two"]}]}
  ]`
 	for _, expanded := range []bool{false, true} {
 		t.Run(fmt.Sprintf("expanded=%t", expanded), func(t *testing.T) {

@@ -24,6 +24,13 @@ type Dimension struct {
 	ItemType       string
 	KeyName        string
 	KeyDescription string
+	// OwnItem reports that a collection dimension's item type is its collection
+	// type's own: the module that defines the collection type also defines the
+	// item type, and no other collection type of that module has the same item
+	// type. NameDimensions labels such a dimension by its item type and every
+	// other collection dimension by its collection type, so a label depends only
+	// on the modules that define the two types, not on what else is loaded.
+	OwnItem bool
 }
 
 // Dimensions is the set of dimensions in a selected schema scope.
@@ -44,6 +51,10 @@ func Union(sets ...Dimensions) Dimensions {
 	return result
 }
 
+// NameDimensions labels each collection dimension: by its item type when it has
+// its own item type (Dimension.OwnItem), otherwise by its collection type. A
+// label that another label or a reserved name already holds falls back to the
+// collection type, and a conflict that remains is an error.
 func NameDimensions(dimensions Dimensions) (Dimensions, error) {
 	result := make(Dimensions, len(dimensions))
 	canonical := make([]bool, len(dimensions))
@@ -54,6 +65,10 @@ func NameDimensions(dimensions Dimensions) (Dimensions, error) {
 		canonical[i] = copy.Kind == "COLLECTION" && copy.CollectionType != "" && copy.Identifier == copy.CollectionType
 		if canonical[i] {
 			copy.Name = latestName(copy.ItemType)
+			if !copy.OwnItem {
+				copy.Name = latestName(copy.CollectionType)
+				fallback[i] = true
+			}
 			copy.QualifiedName = copy.Identifier
 		}
 	}
@@ -152,7 +167,8 @@ func (dims Dimensions) Names(dim *Dimension, wholeCollection bool) []string {
 }
 
 // Resolve binds an identifier or alias. Collection aliases take priority over
-// type aliases. Unknown names match no artifacts.
+// type aliases, and a collection's item type name is an alias of the collection
+// when it is the only one that has it. Unknown names match no artifacts.
 func (dims Dimensions) Resolve(name string) (string, error) {
 	for _, dim := range dims {
 		if dim.Identifier == name {
@@ -170,6 +186,21 @@ func (dims Dimensions) Resolve(name string) (string, error) {
 	}
 	if len(canonical) > 1 {
 		return "", fmt.Errorf("ambiguous dimension %q: use %s", name, strings.Join(canonical, " or "))
+	}
+	// A collection labelled by its collection type, because its item type is
+	// not its own, answers to its item type's name too when no other collection
+	// does. Before an item type was labelled by the modules that define it, a
+	// collection took that name whenever it was the only one to have it, and
+	// inputs such as ?file=one still say it. With two such collections the name
+	// is the type's, as it was when both fell back to their collection types.
+	var aliased []string
+	for _, dim := range dims {
+		if dim.Kind == "COLLECTION" && dim.Identifier == dim.CollectionType && !dim.OwnItem && latestName(dim.ItemType) == name {
+			aliased = append(aliased, dim.Identifier)
+		}
+	}
+	if len(aliased) == 1 {
+		return aliased[0], nil
 	}
 	var matches, types []string
 	qualified := slices.ContainsFunc(dims, func(d *Dimension) bool { return d.QualifiedName == name })

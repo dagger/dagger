@@ -394,14 +394,9 @@ func artifactWorkspaceConfig(ctx context.Context, ws *core.Workspace) (*workspac
 	return workspace.ParseConfig([]byte(config))
 }
 
-// commandArtifacts applies shared filters to one selection of paths.
-func commandArtifacts(ctx context.Context, dag *dagger.Client, ws *core.Workspace, addresses []string, strict bool, keys ...dagaddress.Pair) (*core.Artifacts, error) {
-	return commandArtifactsAt(ctx, dag, ws, addresses, nil, strict, keys...)
-}
-
-// commandArtifactsAt is commandArtifacts listing the paths at, when there are
-// any, in place of those the addresses name: paths of what they select.
-func commandArtifactsAt(ctx context.Context, dag *dagger.Client, ws *core.Workspace, addresses, at []string, strict bool, keys ...dagaddress.Pair) (*core.Artifacts, error) {
+// commandArtifactsAt applies shared filters to the selected artifacts. If at
+// is set, list the selected paths there instead of looking them up again.
+func commandArtifactsAt(ctx context.Context, dag *dagger.Client, ws *core.Workspace, cmd *cobra.Command, addresses, at []string, strict bool, keys ...dagaddress.Pair) (*core.Artifacts, error) {
 	parsed, err := parseArtifactAddresses(addresses)
 	if err != nil {
 		return nil, err
@@ -411,6 +406,10 @@ func commandArtifactsAt(ctx context.Context, dag *dagger.Client, ws *core.Worksp
 		return nil, err
 	}
 	ws = core.Ref[*core.Workspace](core.NewQuery(dag), workspaceID)
+	parsed, err = resolveMatrixSelectors(ctx, dag, ws, cmd, addresses, parsed, keys)
+	if err != nil {
+		return nil, err
+	}
 	for _, address := range parsed {
 		if address.Matrix != "" || len(address.Query) == 0 {
 			continue
@@ -566,7 +565,7 @@ func commandArtifactsWithFlagsAt(ctx context.Context, dag *dagger.Client, ws *co
 			return nil, err
 		}
 	}
-	return commandArtifactsAt(ctx, dag, ws, addresses, at, strict, keys...)
+	return commandArtifactsAt(ctx, dag, ws, cmd, addresses, at, strict, keys...)
 }
 
 func validateArtifactListFlags(cmd *cobra.Command) error {

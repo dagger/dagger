@@ -5,5 +5,9 @@ engineVersion = "v0.21.9"
   source = "dang"
 
 [[dependencies]]
+  name = "changie"
+  source = "../changie"
+
+[[dependencies]]
   name = "engine-tests"
   source = "../engine-tests"

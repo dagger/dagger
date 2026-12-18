@@ -143,11 +143,7 @@ func (t *ModuleObjectType) ConvertToSDKInput(ctx context.Context, value dagql.Ty
 			}
 			x = scoped.(dagql.ObjectResult[*ModuleObject])
 		}
-		parentCall, err := x.ResultCall()
-		if err != nil {
-			return nil, fmt.Errorf("module object SDK input call frame: %w", err)
-		}
-		return t.objectToSDKInput(ctx, parentCall, x.Self())
+		return t.objectToSDKInput(ctx, x, x.Self())
 	case dagql.AnyResult:
 		// Nullable wrapping can erase the ObjectResult wrapper while keeping
 		// its shared result and call frame. Restore the selectable view before
@@ -166,7 +162,7 @@ func (t *ModuleObjectType) ConvertToSDKInput(ctx context.Context, value dagql.Ty
 		}
 		return t.ConvertToSDKInput(ctx, obj)
 	case *ModuleObject:
-		return t.objectToSDKInput(ctx, dagql.CurrentCall(ctx), x)
+		return t.objectToSDKInput(ctx, nil, x)
 	case dagql.IDable:
 		dag, err := CurrentDagqlServer(ctx)
 		if err != nil {
@@ -185,11 +181,7 @@ func (t *ModuleObjectType) ConvertToSDKInput(ctx context.Context, value dagql.Ty
 		}
 		switch x := val.(type) {
 		case dagql.ObjectResult[*ModuleObject]:
-			parentCall, err := x.ResultCall()
-			if err != nil {
-				return nil, fmt.Errorf("loaded module object SDK input call frame: %w", err)
-			}
-			return t.objectToSDKInput(ctx, parentCall, x.Self())
+			return t.objectToSDKInput(ctx, x, x.Self())
 		default:
 			return nil, fmt.Errorf("unexpected value type %T", x)
 		}
@@ -198,10 +190,22 @@ func (t *ModuleObjectType) ConvertToSDKInput(ctx context.Context, value dagql.Ty
 	}
 }
 
-func (t *ModuleObjectType) objectToSDKInput(ctx context.Context, parentCall *dagql.ResultCall, obj *ModuleObject) (map[string]any, error) {
+// objectToSDKInput converts obj to the fields an SDK takes. parent is the
+// attached result holding obj, or nil when obj is not one: the field calls of
+// its stored objects then derive from the current call.
+func (t *ModuleObjectType) objectToSDKInput(ctx context.Context, parent dagql.AnyResult, obj *ModuleObject) (map[string]any, error) {
+	parentCall := dagql.CurrentCall(ctx)
+	var source *dagql.ResultCallRef
+	if parent != nil {
+		var err error
+		parentCall, err = parent.ResultCall()
+		if err != nil {
+			return nil, fmt.Errorf("module object SDK input call frame: %w", err)
+		}
+	}
 	if obj.ArtifactView != nil {
 		var err error
-		parentCall, err = artifactViewSourceCall(ctx, parentCall)
+		parentCall, source, err = artifactViewSourceCall(ctx, parentCall)
 		if err != nil {
 			return nil, err
 		}
@@ -210,10 +214,6 @@ func (t *ModuleObjectType) objectToSDKInput(ctx context.Context, parentCall *dag
 	if err != nil {
 		return nil, err
 	}
-	return moduleObjectFieldsToSDKInput(ctx, t, parentCall, fields)
-}
-
-func moduleObjectFieldsToSDKInput(ctx context.Context, t *ModuleObjectType, parentCall *dagql.ResultCall, fields map[string]any) (map[string]any, error) {
 	if len(fields) == 0 {
 		return map[string]any{}, nil
 	}
@@ -240,8 +240,19 @@ func moduleObjectFieldsToSDKInput(ctx context.Context, t *ModuleObjectType, pare
 		if !ok {
 			return nil, fmt.Errorf("could not find mod type for field %q", name)
 		}
+		var fieldCall *dagql.ResultCall
+		fieldType := fieldTypeDef.TypeDef.Self().ToType()
+		if parent != nil && source == nil {
+			fieldCall, err = dagql.ChildFieldCallForResult(parent, fieldTypeDef.Name, fieldType)
+			if err != nil {
+				return nil, fmt.Errorf("convert field %q: resolve parent call: %w", name, err)
+			}
+		} else {
+			// A view's inline fields belong to its source, not the wrapper.
+			fieldCall = dagql.ChildFieldCallForRef(parentCall, source, fieldTypeDef.Name, fieldType)
+		}
 		fieldCtx := ctx
-		if fieldCall := dagql.ChildFieldCall(parentCall, fieldTypeDef.Name, fieldTypeDef.TypeDef.Self().ToType()); fieldCall != nil {
+		if fieldCall != nil {
 			fieldCtx = dagql.ContextWithCall(ctx, fieldCall)
 		}
 		updated, err := moduleObjectValueToSDKInput(fieldCtx, modType, value)
@@ -719,6 +730,22 @@ func (obj *ModuleObject) AttachDependencyResults(
 		return owned, nil
 	}
 
+	fieldsOwned, err := obj.attachFields(ctx, attach)
+	if err != nil {
+		return nil, err
+	}
+	return append(owned, fieldsOwned...), nil
+}
+
+// attachFields attaches the results that obj's fields hold, replacing each in
+// place with its attached form, and returns the attached results. Inline
+// objects among the fields are not published: only the results inside them are
+// attached, and the object keeps its fields as a map.
+func (obj *ModuleObject) attachFields(
+	ctx context.Context,
+	attach func(dagql.AnyResult) (dagql.AnyResult, error),
+) ([]dagql.AnyResult, error) {
+	var owned []dagql.AnyResult
 	if obj.Module.Self() == nil || obj.TypeDef == nil {
 		for _, name := range slices.Sorted(maps.Keys(obj.Fields)) {
 			updated, deps, err := attachModuleObjectValue(ctx, attach, obj.Fields[name])
@@ -729,15 +756,6 @@ func (obj *ModuleObject) AttachDependencyResults(
 			owned = append(owned, deps...)
 		}
 		return owned, nil
-	}
-
-	var parentCall *dagql.ResultCall
-	if self != nil {
-		call, err := self.ResultCall()
-		if err != nil {
-			return nil, fmt.Errorf("module object attach owned results: resolve parent call: %w", err)
-		}
-		parentCall = call
 	}
 
 	modInst := NewUserMod(obj.Module)
@@ -761,12 +779,7 @@ func (obj *ModuleObject) AttachDependencyResults(
 			return nil, fmt.Errorf("attach module object field %q: missing mod type", name)
 		}
 
-		fieldCtx := ctx
-		if fieldCall := dagql.ChildFieldCall(parentCall, fieldTypeDef.Name, fieldTypeDef.TypeDef.Self().ToType()); fieldCall != nil {
-			fieldCtx = dagql.ContextWithCall(ctx, fieldCall)
-		}
-
-		updated, deps, err := attachTypedModuleObjectValue(fieldCtx, modType, obj.Fields[name], attach)
+		updated, deps, err := attachTypedModuleObjectValue(ctx, modType, obj.Fields[name], attach)
 		if err != nil {
 			return nil, fmt.Errorf("attach module object field %q: %w", name, err)
 		}
@@ -799,16 +812,7 @@ func attachTypedModuleObjectValue(
 		updatedItems := make([]any, 0, len(items))
 		owned := make([]dagql.AnyResult, 0)
 		for i, item := range items {
-			itemCtx := ctx
-			if curCall := dagql.CurrentCall(ctx); curCall != nil {
-				itemCall := cloneResultCall(curCall)
-				itemCall.Nth = int64(i + 1)
-				if itemCall.Type != nil {
-					itemCall.Type = itemCall.Type.Elem
-				}
-				itemCtx = dagql.ContextWithCall(ctx, itemCall)
-			}
-			updated, deps, err := attachTypedModuleObjectValue(itemCtx, x.Underlying, item, attach)
+			updated, deps, err := attachTypedModuleObjectValue(ctx, x.Underlying, item, attach)
 			if err != nil {
 				return nil, nil, fmt.Errorf("item %d: %w", i, err)
 			}
@@ -820,6 +824,13 @@ func attachTypedModuleObjectValue(
 
 	switch modType.Kind() {
 	case TypeDefKindObject, TypeDefKindInterface:
+		// An inline object is part of its owner's state, not a result of its
+		// own: attach what its fields hold and keep it as a map.
+		if inline, ok := val.(map[string]any); ok {
+			if objType, ok := modType.(*ModuleObjectType); ok {
+				return attachInlineModuleObject(ctx, objType, inline, attach)
+			}
+		}
 		typed, err := modType.ConvertFromSDKResult(ctx, val)
 		if err != nil {
 			return nil, nil, err
@@ -831,26 +842,6 @@ func attachTypedModuleObjectValue(
 		if err != nil {
 			return nil, nil, err
 		}
-		// Keep rewritten child references in inline maps too. Conversion owns
-		// a copy of the SDK map, so the original still contains pre-attachment
-		// IDs which cannot be restored in another engine.
-		if _, inline := val.(map[string]any); inline {
-			if obj, ok := dagql.UnwrapAs[*ModuleObject](attached); ok {
-				fields := maps.Clone(obj.Fields)
-				// Decoding moves the collection base out of Fields. Keep its
-				// attached reference in the inline representation so decoding
-				// it again preserves the original keys and collection identity.
-				// A base that is the object itself is set again on decoding.
-				if obj.CollectionBase != nil && obj.CollectionBase.Unwrap() != obj {
-					fields[collectionBaseField] = obj.CollectionBase
-				}
-				// The owner's state is these fields, not the object: the
-				// object is a field call on the owner, so it depends on the
-				// owner and owning it would make each depend on the other.
-				// The owner owns the results the fields refer to instead.
-				return fields, inlineModuleObjectResults(fields), nil
-			}
-		}
 		// Handles retain the attached result so persistence can relocate them.
 		switch val.(type) {
 		case dagql.AnyResult, dagql.IDable, string:
@@ -861,6 +852,47 @@ func attachTypedModuleObjectValue(
 	default:
 		return val, nil, nil
 	}
+}
+
+// attachInlineModuleObject attaches the results held by the fields of an
+// inline object, which an SDK returns as a map, and returns the map with them
+// replaced by their attached forms. The object is not published: it has no
+// result of its own, so nothing about it can depend on the recipe of the
+// object that holds it, which may have expired by now. Conversion owns a copy
+// of the SDK map, so the original still contains pre-attachment IDs which
+// cannot be restored in another engine.
+func attachInlineModuleObject(
+	ctx context.Context,
+	t *ModuleObjectType,
+	val map[string]any,
+	attach func(dagql.AnyResult) (dagql.AnyResult, error),
+) (any, []dagql.AnyResult, error) {
+	obj := &ModuleObject{
+		Module:  t.mod,
+		TypeDef: t.typeDef,
+		Fields:  maps.Clone(val),
+	}
+	if err := obj.restoreCollectionBase(ctx); err != nil {
+		return nil, nil, err
+	}
+	if _, err := obj.attachFields(ctx, attach); err != nil {
+		return nil, nil, err
+	}
+	fields := maps.Clone(obj.Fields)
+	// Decoding moves the collection base out of Fields. Keep its attached
+	// reference in the inline representation so decoding it again preserves the
+	// original keys and collection identity. A base that is the object itself
+	// is set again on decoding.
+	if obj.CollectionBase != nil {
+		base, err := attach(obj.CollectionBase)
+		if err != nil {
+			return nil, nil, err
+		}
+		fields[collectionBaseField] = base
+	}
+	// The owner's state is these fields, not the object. The owner owns the
+	// results the fields refer to.
+	return fields, inlineModuleObjectResults(fields), nil
 }
 
 // inlineModuleObjectResults returns the attached results an inline object's
@@ -1779,11 +1811,15 @@ func (obj *ModuleObject) functions(ctx context.Context, dag *dagql.Server) ([]da
 		// return, so a result is kept only when the whole check passed.
 		runSpec := *field.Spec
 		runSpec.Name = checkRunFieldName(fun.Name)
-		// Its span is plumbing between the check and the function's own
-		// work: frontends show that work in its place. Without this, a failed
-		// check shows a Type.__check_<function> row, since failed spans show
-		// even when they're internal.
+		// Its span is the check function's call, which the check's own span
+		// reports: frontends show the function's work in its place. Without
+		// this, a failed check shows a Type.__check_<function> row, since
+		// failed spans show even when they're internal.
 		runSpec.PassthroughTelemetry = true
+		// For the same reason, the function's error origin, its output and
+		// its SDK's spans belong on the check's span, not on this one, which
+		// no frontend renders.
+		runSpec.CallerAttributedTelemetry = true
 		authoredFunc := field.Func
 		fields = append(fields, dagql.Field[*ModuleObject]{
 			Spec: &runSpec,

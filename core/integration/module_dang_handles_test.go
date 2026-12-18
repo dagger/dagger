@@ -82,7 +82,7 @@ type Case {
 func (DangSuite) TestModuleObjectHandles(ctx context.Context, t *testctx.T) {
 	c := connect(ctx, t)
 	base := artifactViewWorkspace(t, c, handlesSource).
-		WithNewFile("dagger.toml", "[modules.view]\nsource = \"./view\"\nentrypoint = true\n[modules.view.settings]\nprefix = \"chosen\"\n")
+		WithNewFile("dagger.toml", "[modules.view]\nsource = \"./view\"\nmain = true\n[modules.view.settings]\nprefix = \"chosen\"\n")
 
 	out, err := base.With(daggerExecFail("--progress=report", "check", "--generated=false", "packages/tests/verify",
 		"--view-package=left", "--view-package=right", "--view-case=Foo", "--view-case=Bar")).CombinedOutput(ctx)

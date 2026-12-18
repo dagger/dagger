@@ -38,6 +38,7 @@ func CanonicalDimensions(module string, dimensions Dimensions) Dimensions {
 		result = append(result, (Collection{
 			Type: dimension.CollectionType, ItemType: dimension.ItemType,
 			KeyName: dimension.KeyName, KeyDescription: dimension.KeyDescription,
+			OwnItem: dimension.OwnItem,
 		}).CanonicalDimension())
 	}
 	return append(result, &Dimension{

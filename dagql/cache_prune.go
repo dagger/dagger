@@ -1239,10 +1239,14 @@ func (c *Cache) collectPruneCandidatesCancelable(
 	if err := checker.checkNow(); err != nil {
 		return nil, err
 	}
+	// now places the keep-duration cutoff against the entries' use, which is
+	// stamped in wall time. Whether an entry has expired is judged by the
+	// cache's clock.
 	cutoffUnixNano := int64(0)
 	if policy.KeepDuration > 0 {
 		cutoffUnixNano = now.Add(-policy.KeepDuration).UnixNano()
 	}
+	expiryNow := c.clockNow()
 
 	candidates := make([]pruneCandidate, 0, len(snapshot.results))
 	for resultID, res := range snapshot.results {
@@ -1272,7 +1276,7 @@ func (c *Cache) collectPruneCandidatesCancelable(
 		case resultInActiveClosure(activeClosure, resultID):
 			c.tracePruneCandidateSkipped(ctx, policyIndex, "active_closure", res)
 			continue
-		case cutoffUnixNano > 0 && entryRecentlyUsed(res.entry, cutoffUnixNano) && !persistedEdgeExpired(now, persistedEdge{expiresAtUnix: res.expiresAtUnix}):
+		case cutoffUnixNano > 0 && entryRecentlyUsed(res.entry, cutoffUnixNano) && !persistedEdgeExpired(expiryNow, persistedEdge{expiresAtUnix: res.expiresAtUnix}):
 			c.tracePruneCandidateSkipped(ctx, policyIndex, "recently_used_and_not_expired", res)
 			continue
 		case !cachePrunePolicyMatchesEntry(policy, res.entry):
@@ -1286,7 +1290,7 @@ func (c *Cache) collectPruneCandidatesCancelable(
 		})
 	}
 
-	if err := sortPruneCandidatesCancelable(candidates, now, checker); err != nil {
+	if err := sortPruneCandidatesCancelable(candidates, expiryNow, checker); err != nil {
 		return nil, err
 	}
 

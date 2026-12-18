@@ -5,7 +5,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math/rand/v2"
 	"path/filepath"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -20,7 +22,9 @@ import (
 	"github.com/dagger/dagger/core"
 	"github.com/dagger/dagger/dagql"
 	"github.com/dagger/dagger/engine"
+	"github.com/dagger/dagger/engine/cachevolumedir"
 	"github.com/dagger/dagger/engine/remotecache"
+	"github.com/dagger/dagger/engine/remotecache/protocol"
 	enginetel "github.com/dagger/dagger/engine/telemetry"
 	"github.com/dagger/dagger/engine/telemetryattrs"
 )
@@ -462,6 +466,99 @@ func TestEngineStopEventCountsUncountedMisses(t *testing.T) {
 	stop := events[len(events)-1]
 	require.Equal(t, telemetryattrs.EngineEventStop, stop.kind)
 	require.Equal(t, uncounted, decodeEngineEvent[telemetryattrs.EngineStopEvent](t, stop).UncountedMisses)
+}
+
+// The stop event carries what the cache volume filler was offered and filled:
+// the counts of its stop line. Cloud reads them from the event, because an
+// engine's log lines do not reach Cloud.
+func TestEngineStopEventCarriesTheCacheVolumeFillCounts(t *testing.T) {
+	logs := captureLogs(t, nil)
+	ctx := boundedContext(t)
+	cache := openEngineEventTestCache(t, "")
+	srv, exporter := engineEventTestServer(cache)
+	srv.startEngineEvents()
+	adapter := newTestRemoteCacheAdapter(t, cache)
+	srv.remoteCacheAdapter = adapter
+	env := newFillerEnv(t)
+	adapter.fills = env.filler
+
+	// The volumes the service offers differ in size, the one that a step mounts
+	// the smaller, so that the counts say which of the fills they count.
+	var copies []protocol.VolumeCopy
+	var names []protocol.VolumeName
+	random := rand.New(rand.NewPCG(1, 2))
+	for _, v := range []struct {
+		key  string
+		size int
+	}{{"go-build", 3_000}, {"go-mod", 5_000}, {"uv-cache", 40_000}, {"cargo-home", 5_000}} {
+		name := protocol.VolumeName{Key: v.key, Platform: "linux/amd64"}
+		data := make([]byte, v.size)
+		for i := range data {
+			data[i] = byte(random.Uint64())
+		}
+		c := savedCopyOf(t, name, "run 7", map[string]string{"data": string(data)})
+		names, copies = append(names, name), append(copies, c)
+	}
+	// cargo-home is on the engine before the service offers it.
+	there, err := env.store.Acquire(env.ctx, volumeIdentity(names[3]), true, nil)
+	require.NoError(t, err)
+	there.Release()
+	// The service's store serves each object but go-mod's packs, which fail
+	// after its manifest, and the engine counts what it read.
+	var read atomic.Int64
+	var readOf [4]atomic.Int64
+	g := &fileGetter{gate: make(chan struct{})}
+	get := func(ctx context.Context, a dagql.BlobAddress, off int64, p []byte) error {
+		if slices.ContainsFunc(copies[1].Objects[1:], func(o protocol.VolumeObject) bool { return o.Address.URL == a.URL }) {
+			return errors.New("the blob store failed")
+		}
+		if err := g.get(ctx, a, off, p); err != nil {
+			return err
+		}
+		read.Add(int64(len(p)))
+		for i, c := range copies {
+			if slices.ContainsFunc(c.Objects, func(o protocol.VolumeObject) bool { return o.Address.URL == a.URL }) {
+				readOf[i].Add(int64(len(p)))
+			}
+		}
+		return nil
+	}
+	env.filler.fill(copies, get)
+	// The engine reconnects and the service offers the volumes again, while its
+	// fills are reading.
+	env.filler.fill(copies, get)
+	close(g.gate)
+	require.NoError(t, env.filler.wait(env.ctx))
+	// go-build, filled, is mounted by a step. uv-cache, filled, is not, and the
+	// engine's garbage collection removes both volumes before it stops.
+	r := <-env.step(names[0], nil)
+	require.NoError(t, r.err)
+	r.pin.Release()
+	_, err = env.store.Collect(env.ctx, cachevolumedir.Policy{All: true})
+	require.NoError(t, err)
+	require.NoError(t, env.store.WaitRemovals(env.ctx))
+	require.NoError(t, env.filler.stop(env.ctx))
+	require.Positive(t, read.Load())
+
+	require.NoError(t, cache.Close(ctx))
+	srv.stopEngineEvents(ctx, true)
+	events := exporter.events(t)
+	stop := decodeEngineEvent[telemetryattrs.EngineStopEvent](t, events[len(events)-1])
+	// go-build was mounted, go-mod failed, and uv-cache is the fill that was of no use.
+	require.Positive(t, readOf[0].Load())
+	require.Greater(t, readOf[2].Load(), readOf[0].Load()*2, "the unmounted fill is the larger, so that bytes of the wrong fill are told apart")
+	require.Positive(t, readOf[1].Load(), "go-mod's manifest was read before its packs failed")
+	require.Zero(t, readOf[3].Load(), "cargo-home was on the engine already")
+	want := telemetryattrs.EngineVolumeFills{Offered: 4, Started: 3, Unmounted: 1, UnmountedBytes: readOf[2].Load(), DownloadedBytes: read.Load()}
+	require.Equal(t, want, stop.VolumeFills, "four volumes offered twice, three of them filled (go-build, go-mod whose packs failed, uv-cache), one of those mounted and one failed, and the unmounted one's removal leaves it counted")
+	stops := logs.records(t, "cache volume copies at the engine's stop")
+	require.Len(t, stops, 1)
+	require.EqualValues(t, want.Offered, stops[0]["offered"])
+	require.EqualValues(t, want.Started, stops[0]["started"])
+	require.EqualValues(t, want.Unmounted, stops[0]["unmounted"])
+	require.EqualValues(t, want.DownloadedBytes, stops[0]["downloadedBytes"])
+	require.EqualValues(t, want.UnmountedBytes, stops[0]["unmountedBytes"])
+	require.Greater(t, want.DownloadedBytes, want.UnmountedBytes, "the bytes of the other fills are in the total only")
 }
 
 // The stop event carries, for each restored file, its parts' own stages

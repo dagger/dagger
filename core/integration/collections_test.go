@@ -389,6 +389,26 @@ func selectorsWorkspace(t testing.TB, c *dagger.Client, source string) *core.Con
 		WithNewFile("selectors/main.dang", source)
 }
 
+func (CollectionsSuite) TestCallSelectorWithMatchingModuleName(ctx context.Context, t *testctx.T) {
+	c := connect(ctx, t)
+	// The first function, suites, is a method on the selected project.
+	// A workspace module with the same name must not hide the project's type.
+	base := selectorsWorkspace(t, c, matrixLinksModule).
+		WithNewFile("dagger.toml", `[modules.selectors]
+source = "./selectors"
+[modules.suites]
+source = "./selectors"
+`)
+	for _, args := range [][]string{
+		{"api", "call", "--selectors-project", "./api", "suites", "keys"},
+		{"api", "call", "--selectors-project=./api", "suites", "keys"},
+	} {
+		out, err := base.With(daggerExec(args...)).Stdout(ctx)
+		require.NoError(t, err, args)
+		require.Equal(t, "e2e.test.ts\nunit.test.ts\napi.test.ts\n", out)
+	}
+}
+
 func (CollectionsSuite) TestMatrixRowLinks(ctx context.Context, t *testctx.T) {
 	c := connect(ctx, t)
 	base := selectorsWorkspace(t, c, matrixLinksModule)
@@ -678,7 +698,7 @@ func (item *Item) Verify() error {
 	require.Contains(t, out, "--collections-item")
 	require.NotContains(t, out, "--container")
 	require.NotContains(t, out, "--part")
-	require.Contains(t, out, "--check NAME")
+	require.NotContains(t, out, "--check NAME")
 	require.Contains(t, out, "--all")
 }
 
@@ -715,6 +735,19 @@ func (*Part) Verify() error { return nil }
 			require.Equal(t, out, replay)
 		})
 	}
+
+	t.Run("matrix selectors", func(ctx context.Context, t *testctx.T) {
+		out, err := base.With(daggerExec("check", "-la", "-f=link", "CollectionsItem.verify", "--collections-item=items.a")).Stdout(ctx)
+		require.NoError(t, err)
+		require.Equal(t, "dag://#CollectionsItem.verify&collections-item=items.a\n", out)
+
+		out, err = base.With(daggerExec("check", "-l", "-f=link", "--generated=false", "CollectionsItem", "--skip", "*.otherCheck")).Stdout(ctx)
+		require.NoError(t, err)
+		require.Equal(t, "dag://#CollectionsItem.verify\n", out)
+
+		_, err = base.With(daggerExec("start", "-l", "CollectionsItem.serve", "CollectionsItem.typo")).Stdout(ctx)
+		requireErrOut(t, err, "no matrix matches")
+	})
 
 	t.Run("list flags cannot execute work", func(ctx context.Context, t *testctx.T) {
 		for _, command := range []string{"check", "generate", "start", "shell", "agent"} {

@@ -51,6 +51,11 @@ func TestWorkspaceSchemaAcceptsLegacyEntrypoint(t *testing.T) {
 	require.NotNil(t, moduleEntry)
 	require.NotNil(t, moduleEntry.Properties)
 
+	mainField, ok := moduleEntry.Properties.Get("main")
+	require.True(t, ok)
+	require.Equal(t, "boolean", mainField.Type)
+	require.False(t, mainField.Deprecated)
+
 	got, ok := moduleEntry.Properties.Get("entrypoint")
 	require.True(t, ok)
 	require.Equal(t, "boolean", got.Type)

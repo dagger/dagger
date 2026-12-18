@@ -162,6 +162,9 @@ func (s *moduleSourceSchema) Install(dag *dagql.Server) {
 		dagql.Func("originalSubpath", s.moduleSourceOriginalSubpath).
 			Doc(`The original subpath used when instantiating this module source, relative to the context directory.`),
 
+		dagql.Func("userDefaults", s.moduleSourceUserDefaults).
+			Doc(`User-defined defaults read from local .env files`),
+
 		dagql.Func("digest", s.moduleSourceDigest).
 			Doc(`A content-hash of the module source. Module sources with the same digest will output the same generated context and convert into the same module instance.`),
 
@@ -1906,6 +1909,19 @@ func (s *moduleSourceSchema) moduleSourceSubpath(
 	args struct{},
 ) (string, error) {
 	return src.SourceSubpath, nil
+}
+
+// moduleSourceUserDefaults is the source's user defaults, as the calling
+// session read them. Its result is bound to that session: it holds the
+// lines, which the source holds only by their secret's handle
+// (ModuleSource.UserDefaults), so it is neither saved nor sent.
+func (s *moduleSourceSchema) moduleSourceUserDefaults(
+	ctx context.Context,
+	src *core.ModuleSource,
+	args struct{},
+) (*core.EnvFile, error) {
+	dagql.BindToSession(ctx)
+	return src.UserDefaultsEnvFile(ctx)
 }
 
 func (s *moduleSourceSchema) moduleSourceOriginalSubpath(
@@ -5038,10 +5054,16 @@ var eagerRuntimeInput = dagql.ImplicitInput{
 
 // keepWithWhatItRead keeps the result of the resolver running under
 // resolverCtx no wider and no longer than the calls scopes recorded: in its
-// session when one of them was keyed per call, session or client, and not
-// past their earliest expiry. what names the result in the debug log. It
-// does nothing when the resolver failed (err).
+// session when one of them was keyed per call, session or client, not past
+// their earliest expiry, and not reused at all when one of them declined
+// reuse (dagql.DeclineReuse). what names the result in the debug log. When
+// the resolver failed (err) it only declines reuse, as the call that catches
+// its error must know that it stands for a call that declined it.
 func keepWithWhatItRead(resolverCtx context.Context, scopes *dagql.CallScopes, what string, err error) {
+	if scopes.ReuseDeclined() {
+		// What is read from a result that declined reuse isn't reused either.
+		dagql.DeclineReuse(resolverCtx)
+	}
 	if err != nil {
 		return
 	}

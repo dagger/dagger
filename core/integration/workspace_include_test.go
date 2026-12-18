@@ -84,7 +84,7 @@ func (WorkspaceIncludeSuite) TestMergesIncludedConfig(ctx context.Context, t *te
 
 [modules.greeter]
 source = "`+moduleRef+`"
-entrypoint = true
+main = true
 
 [modules.greeter.settings]
 greeting = "hello"
@@ -730,7 +730,7 @@ func (WorkspaceIncludeSuite) TestGitIncludeIsPinnedInTheLockfile(ctx context.Con
 	baseConfig := func(greeting string) string {
 		return `[modules.greeter]
 source = "` + moduleRef + `"
-entrypoint = true
+main = true
 
 [modules.greeter.settings]
 greeting = "` + greeting + `"

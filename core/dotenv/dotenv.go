@@ -1,6 +1,7 @@
 package dotenv
 
 import (
+	"errors"
 	"fmt"
 	"regexp"
 	"slices"
@@ -85,7 +86,7 @@ func (g *GraphEvaluator) parseEntry(line string) (*parsedEntry, error) {
 	parser := syntax.NewParser()
 	file, err := parser.Parse(strings.NewReader(line), "")
 	if err != nil {
-		return nil, fmt.Errorf("parse error: %q: %w", line, err)
+		return nil, fmt.Errorf("parse error in %s%s", lineRef(line), parsePosition(err))
 	}
 	if len(file.Stmts) == 0 {
 		return nil, nil // blank line
@@ -94,17 +95,17 @@ func (g *GraphEvaluator) parseEntry(line string) (*parsedEntry, error) {
 	stmt := file.Stmts[0]
 	call, ok := stmt.Cmd.(*syntax.CallExpr)
 	if !ok || len(call.Assigns) == 0 {
-		return nil, fmt.Errorf("parse error: %q: not a bare assignment", line)
+		return nil, fmt.Errorf("parse error in %s: not a bare assignment", lineRef(line))
 	}
 
 	assigns := call.Assigns
 	if len(assigns) != 1 {
-		return nil, fmt.Errorf("can't assign multiple variables: %q", line)
+		return nil, fmt.Errorf("can't assign multiple variables in %s", lineRef(line))
 	}
 
 	assign := assigns[0]
 	if assign.Name == nil {
-		return nil, fmt.Errorf("missing name in variable assignment: %q", line)
+		return nil, fmt.Errorf("missing name in variable assignment in %s", lineRef(line))
 	}
 
 	return &parsedEntry{
@@ -112,6 +113,34 @@ func (g *GraphEvaluator) parseEntry(line string) (*parsedEntry, error) {
 		value: assign.Value,
 		args:  call.Args,
 	}, nil
+}
+
+// lineRef names a line in an error without quoting it: a line can hold a
+// secret, and these errors reach the engine's log and the client. It names the
+// variable the line assigns, read as the text before its first "=" when that
+// is a variable name, and says so when the line has none. The line is given
+// without its leading export keyword.
+func lineRef(line string) string {
+	name, _, _ := strings.Cut(line, "=")
+	if !simpleKeyRegexp.MatchString(name) {
+		return "a line with no variable name"
+	}
+	return "the line of " + name
+}
+
+// parsePosition says where the shell parser stopped in a line, as " at column
+// N" (or " at line L, column N" past the first line), and says nothing else of
+// what the parser reports: its message can quote tokens of a value. An error of
+// another type than the parser's gives no position.
+func parsePosition(err error) string {
+	var perr syntax.ParseError
+	if !errors.As(err, &perr) || !perr.Pos.IsValid() {
+		return ""
+	}
+	if line := perr.Pos.Line(); line > 1 {
+		return fmt.Sprintf(" at line %d, column %d", line, perr.Pos.Col())
+	}
+	return fmt.Sprintf(" at column %d", perr.Pos.Col())
 }
 
 // Lookup gets the expanded value of a variable with memoization

@@ -1,7 +1,7 @@
 [modules.alpha]
 source = ".dagger/modules/alpha"
-entrypoint = true
+main = true
 
 [modules.beta]
 source = ".dagger/modules/beta"
-entrypoint = true
+main = true

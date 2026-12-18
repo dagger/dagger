@@ -232,16 +232,18 @@ func (srv *Server) stopEngineEvents(ctx context.Context, clean bool) {
 	}
 	if srv.engineCache != nil {
 		srv.engineEvents.Emit(telemetryattrs.EngineEventStop, srv.engineCache.Identity(), time.Now(), telemetryattrs.EngineStopEvent{
-			Clean:              clean,
-			SavedEntries:       srv.engineCache.PersistedResults(),
-			PeakResident:       remotecache.PeakResident(),
-			Restores:           srv.restoreEvents(),
-			PartsWithoutSource: srv.engineCache.PartsWithoutSource(),
-			PackReads:          srv.engineCache.PartContentSource().PackReads(),
-			UncountedMisses:    srv.uncountedMisses(),
-			FirstUse:           engineFirstUse(srv.engineCache.FirstUse()),
-			LookupLockWaits:    engineLookupLockWaits(srv.engineCache.LookupLockWaits()),
-			StopCuts:           srv.stopCuts(),
+			Clean:                clean,
+			SavedEntries:         srv.engineCache.PersistedResults(),
+			PeakResident:         remotecache.PeakResident(),
+			Restores:             srv.restoreEvents(),
+			PartsWithoutSource:   srv.engineCache.PartsWithoutSource(),
+			RecordRerunsNoOffers: srv.engineCache.RecordRerunsNoOffers(),
+			PackReads:            srv.engineCache.PartContentSource().PackReads(),
+			UncountedMisses:      srv.uncountedMisses(),
+			FirstUse:             engineFirstUse(srv.engineCache.FirstUse()),
+			LookupLockWaits:      engineLookupLockWaits(srv.engineCache.LookupLockWaits()),
+			StopCuts:             srv.stopCuts(),
+			VolumeFills:          srv.volumeFills(),
 		})
 	}
 	shutdownCtx := context.WithoutCancel(ctx)
@@ -278,6 +280,16 @@ func (srv *Server) stopCuts() telemetryattrs.EngineStopCuts {
 		return telemetryattrs.EngineStopCuts{}
 	}
 	return srv.remoteCacheAdapter.paused.stopCuts()
+}
+
+// volumeFills is what the remote cache offered the engine's cache volumes and
+// what the engine did with the offers (volumeFiller.counts), for the
+// engine.stop event.
+func (srv *Server) volumeFills() telemetryattrs.EngineVolumeFills {
+	if srv.remoteCacheAdapter == nil || srv.remoteCacheAdapter.fills == nil {
+		return telemetryattrs.EngineVolumeFills{}
+	}
+	return srv.remoteCacheAdapter.fills.counts()
 }
 
 // restoreEvents are what the remote cache's restores did with each file,

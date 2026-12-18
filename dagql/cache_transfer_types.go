@@ -365,7 +365,9 @@ type ImportedValue struct {
 // ValueBundle.SenderCache).
 // 13: a call names, for each of its inputs, the row that places it, an
 // entry of the input's class (TransferredCall.Inputs).
-const ValueBundleVersion = 13
+// 14: a module source carries its .env user defaults as a session secret's
+// handle, never the lines (core.ModuleSource.UserDefaults).
+const ValueBundleVersion = 14
 
 // PersistedTransferCodec operates only on encoded copies, without resolving
 // schemas, operations, result references or storage.

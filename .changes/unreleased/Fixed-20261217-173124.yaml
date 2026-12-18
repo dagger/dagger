@@ -1,0 +1,6 @@
+kind: Fixed
+body: '`dagger api call` now accepts `--selector=value` when a collection item method has the same name as a workspace module.'
+time: 2026-12-17T17:31:24.090107-08:00
+custom:
+    Author: shykes
+    PR: ""

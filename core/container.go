@@ -7629,20 +7629,29 @@ func filterEmptyContainers(containers []*Container) []*Container {
 }
 
 func getVariantRefs(ctx context.Context, variants []*Container) (map[string]engineutil.ContainerExport, error) {
-	inputByPlatform := map[string]engineutil.ContainerExport{}
-	var eg errgroup.Group
-	var mu sync.Mutex
-	for _, variant := range variants {
+	// Settle every variant's metadata and check the platforms for duplicates
+	// before any goroutine starts. A failure here then leaves no goroutine
+	// running, and the duplicate check reads a map that only this goroutine
+	// touches: the goroutines below write inputByPlatform.
+	platformKeys := make([]string, len(variants))
+	seen := make(map[string]struct{}, len(variants))
+	for i, variant := range variants {
 		if err := variant.evaluatePartsDirect(ctx, ContainerPartMetadata); err != nil {
 			return nil, err
 		}
 		platformString := variant.Platform.Format()
-		if _, ok := inputByPlatform[platformString]; ok {
+		if _, ok := seen[platformString]; ok {
 			return nil, fmt.Errorf("duplicate platform %q", platformString)
 		}
+		seen[platformString] = struct{}{}
+		platformKeys[i] = platformString
+	}
 
-		variant := variant
-		platformKey := platformString
+	inputByPlatform := map[string]engineutil.ContainerExport{}
+	var eg errgroup.Group
+	var mu sync.Mutex
+	for i, variant := range variants {
+		platformKey := platformKeys[i]
 		eg.Go(func() error {
 			if err := variant.evaluatePartsDirect(ctx, ContainerPartMetadata, ContainerPartFS); err != nil {
 				return err

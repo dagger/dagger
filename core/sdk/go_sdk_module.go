@@ -25,9 +25,9 @@ const (
 	goSDKDefaultGoProxy = "https://proxy.golang.org|https://proxy.golang.org/|direct"
 
 	// goSDKLibVersion is the dagger.io/dagger version module codegen pins in
-	// generated code: v1.0.0-beta.12. The engine image's module cache is
+	// generated code: v1.0.0-beta.33. The engine image's module cache is
 	// seeded for it (engine-dev's goModuleSeed reads it from this file).
-	goSDKLibVersion = "f70383e0aa389216628d304482664359300c9be1"
+	goSDKLibVersion = "662e2e812b902c3b461aa5882e9ba1a8211714d2"
 )
 
 // loadBuiltinGoSDK loads the Go SDK the engine image carries: a Dang module

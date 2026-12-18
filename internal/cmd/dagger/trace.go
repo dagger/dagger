@@ -885,10 +885,8 @@ func (l *traceLoader) listen(id dagui.SpanID) {
 	l.listenAll([]dagui.SpanID{id})
 }
 
-// listenAll backfills several spans' subtrees through one request -- the
-// server's listen argument takes a list, so a batch (e.g. the
-// surfaced-failure prefetch: each failed check plus its error origins and
-// links) costs one round trip instead of one per span.
+// listenAll backfills spans' subtrees in one background fetch, splitting
+// large batches into successive requests at the server's listen limit.
 func (l *traceLoader) listenAll(ids []dagui.SpanID) {
 	if l.ctx.Err() != nil {
 		return
@@ -929,25 +927,33 @@ func (l *traceLoader) listenAll(ids []dagui.SpanID) {
 			return l.ctx.Err()
 		}
 		defer func() { <-l.sem }()
-		if err := l.client.FetchSpans(l.ctx, l.traceID, cloud.SpanSelection{
-			NoRoot:      true,
-			Listen:      fetch,
-			Incremental: true,
-			Before:      before,
-			DagUIView:   true,
-		}, l.ingest); err != nil {
-			// Warn for interactive mode, where post-drain lazy expands have
-			// no one waiting on the error; the pre-report drain also
-			// collects it.
-			slog.Warn("error backfilling span children", "spans", strings.Join(fetch, ","), "err", err)
-			return fmt.Errorf("backfill %d span(s): %w", len(fetch), err)
+		var fetchErr error
+		for len(fetch) > 0 {
+			if err := l.ctx.Err(); err != nil {
+				fetchErr = err
+				break
+			}
+			chunk := fetch[:min(len(fetch), archive.MaxListenSpans)]
+			fetch = fetch[len(chunk):]
+			if err := l.client.FetchSpans(l.ctx, l.traceID, cloud.SpanSelection{
+				NoRoot:      true,
+				Listen:      chunk,
+				Incremental: true,
+				Before:      before,
+				DagUIView:   true,
+			}, l.ingest); err != nil {
+				// Interactive expands can happen after the last drain.
+				slog.Warn("error backfilling span children", "spans", strings.Join(chunk, ","), "err", err)
+				fetchErr = fmt.Errorf("backfill %d span(s): %w", len(chunk), err)
+				break
+			}
 		}
 		// The trace is over (the initial load ended); a backfilled span the
 		// capture shows running never ended either.
 		if err := l.seal(l.ctx); err != nil {
-			return fmt.Errorf("seal backfilled span(s): %w", err)
+			return errors.Join(fetchErr, fmt.Errorf("seal backfilled span(s): %w", err))
 		}
-		return nil
+		return fetchErr
 	})
 }
 

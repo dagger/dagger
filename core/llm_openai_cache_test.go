@@ -5,6 +5,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 
@@ -219,6 +220,101 @@ func TestCodexConversationAffinity(t *testing.T) {
 	assert.Equal(t, "turn-2", seen[3].turnState)
 }
 
+// The ChatGPT backend gets the system prompt as the leading developer message,
+// which it caches with the conversation, instead of top-level instructions,
+// which it never caches.
+func TestCodexInstructionsAsDeveloperMessage(t *testing.T) {
+	server, requests := codexStubServer(t, func(int) string { return "" })
+	client := newOpenAICodexClient(&LLMEndpoint{
+		Model: "openai-codex/gpt-5", Provider: OpenAICodex, BaseURL: server.URL, AuthToken: "tok",
+	})
+	tools := []LLMTool{{Name: "read", Schema: map[string]any{"type": "object"}}}
+
+	system := func(text string) *LLMMessage {
+		return &LLMMessage{Role: LLMMessageRoleSystem, Content: []*LLMContentBlock{{Kind: LLMContentText, Text: text}}}
+	}
+	user := func(text string) *LLMMessage {
+		return &LLMMessage{Role: LLMMessageRoleUser, Content: []*LLMContentBlock{{Kind: LLMContentText, Text: text}}}
+	}
+	call := &LLMMessage{Role: LLMMessageRoleAssistant, Content: []*LLMContentBlock{
+		{Kind: LLMContentToolCall, CallID: "call_1", ToolName: "read", Arguments: JSON(`{"path":"a.go"}`)},
+	}}
+	result := &LLMMessage{Role: LLMMessageRoleUser, Content: []*LLMContentBlock{
+		{Kind: LLMContentToolResult, CallID: "call_1", Text: "package a"},
+	}}
+
+	type item struct {
+		Type    string `json:"type"`
+		Role    string `json:"role"`
+		ID      string `json:"id"`
+		Content any    `json:"content"`
+		CallID  string `json:"call_id"`
+	}
+	send := func(history ...*LLMMessage) (map[string]json.RawMessage, []item, string) {
+		t.Helper()
+		_, err := client.SendQuery(t.Context(), history, tools, &LLMCallOpts{})
+		require.NoError(t, err)
+		seen := requests()
+		body := seen[len(seen)-1].body
+		var payload map[string]json.RawMessage
+		require.NoError(t, json.Unmarshal(body, &payload))
+		var input []item
+		require.NoError(t, json.Unmarshal(payload["input"], &input))
+		return payload, input, string(body)
+	}
+	developer := func(t *testing.T, it item, text string) {
+		t.Helper()
+		assert.Equal(t, "message", it.Type)
+		assert.Equal(t, "developer", it.Role)
+		assert.Equal(t, []any{map[string]any{"type": "input_text", "text": text}}, it.Content)
+		assert.Regexp(t, `^msg_[0-9a-f-]{36}$`, it.ID)
+	}
+
+	// Several system prompts become one developer message ahead of the
+	// history, joined as they were for instructions; nothing else moves.
+	opening := []*LLMMessage{system("be terse"), user("review the PR"), system("cite files")}
+	payload, first, body := send(opening...)
+	assert.NotContains(t, payload, "instructions")
+	require.Len(t, first, 2)
+	developer(t, first[0], "be terse\n\ncite files")
+	assert.Equal(t, "user", first[1].Role)
+	assert.Equal(t, []any{map[string]any{"type": "input_text", "text": "review the PR"}}, first[1].Content)
+	assert.Equal(t, 1, strings.Count(body, "be terse"), "the instructions are sent exactly once")
+	var sentTools []map[string]any
+	require.NoError(t, json.Unmarshal(payload["tools"], &sentTools))
+	require.Len(t, sentTools, 1, "tools stay top-level")
+	assert.Equal(t, "read", sentTools[0]["name"])
+	var key string
+	require.NoError(t, json.Unmarshal(payload["prompt_cache_key"], &key))
+	assert.Equal(t, openAIPromptCacheKey(opening), key)
+
+	// As the conversation grows, the prefix stays byte-identical, ID
+	// included, and tool calls and results replay after it in order.
+	payload, grown, _ := send(append(opening, call, result)...)
+	assert.NotContains(t, payload, "instructions")
+	require.Len(t, grown, 4)
+	assert.Equal(t, first[:2], grown[:2])
+	assert.Equal(t, "function_call", grown[2].Type)
+	assert.Equal(t, "function_call_output", grown[3].Type)
+	assert.Equal(t, "call_1", grown[3].CallID)
+
+	// Other instructions are another message, with another ID.
+	_, changed, _ := send(system("be verbose"), user("review the PR"))
+	developer(t, changed[0], "be verbose")
+	assert.NotEqual(t, first[0].ID, changed[0].ID)
+
+	// The same instructions in another conversation get another ID too.
+	_, other, _ := send(system("be terse"), user("review the other PR"), system("cite files"))
+	developer(t, other[0], "be terse\n\ncite files")
+	assert.NotEqual(t, first[0].ID, other[0].ID)
+
+	// No system prompt, no developer message and no instructions.
+	payload, bare, _ := send(user("hi"))
+	assert.NotContains(t, payload, "instructions")
+	require.Len(t, bare, 1)
+	assert.Equal(t, "user", bare[0].Role)
+}
+
 func TestCodexTurnIndex(t *testing.T) {
 	system := &LLMMessage{Role: LLMMessageRoleSystem, Content: []*LLMContentBlock{{Kind: LLMContentText, Text: "be terse"}}}
 	prompt := &LLMMessage{Role: LLMMessageRoleUser, Content: []*LLMContentBlock{{Kind: LLMContentText, Text: "hi"}}}
@@ -240,7 +336,9 @@ func TestCodexTurnIndex(t *testing.T) {
 
 func TestOpenAIResponsesRequest(t *testing.T) {
 	server, requests := codexStubServer(t, func(int) string { return "turn" })
-	history := llmTestHistory()
+	history := append([]*LLMMessage{{
+		Role: LLMMessageRoleSystem, Content: []*LLMContentBlock{{Kind: LLMContentText, Text: "be terse"}},
+	}}, llmTestHistory()...)
 	tools := []LLMTool{{Name: "read", Schema: map[string]any{"type": "object"}}}
 	send := func(endpoint *LLMEndpoint) map[string]any {
 		t.Helper()
@@ -259,6 +357,10 @@ func TestOpenAIResponsesRequest(t *testing.T) {
 	payload := send(&LLMEndpoint{Model: "gpt-6.1-sol", Provider: OpenAI, BaseURL: server.URL, Key: "sk", ReasoningEffort: "high"})
 	assert.Equal(t, "gpt-6.1-sol", payload["model"])
 	assert.Len(t, payload["tools"], 1)
+	// Only the ChatGPT backend moves the system prompt into the input.
+	assert.Equal(t, "be terse", payload["instructions"])
+	require.Len(t, payload["input"], 1)
+	assert.Equal(t, "user", payload["input"].([]any)[0].(map[string]any)["role"])
 	assert.Equal(t, openAIPromptCacheKey(history), payload["prompt_cache_key"])
 	assert.EqualValues(t, 100, payload["max_output_tokens"])
 	// No summary: OpenAI's API refuses it to unverified organizations.

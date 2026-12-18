@@ -37,6 +37,11 @@ type CallRequest struct {
 	// doesn't cache never reaches telemetry, so it never carries the mark.
 	NoTelemetry bool
 
+	// CallerAttributedTelemetry gives the call span's user-facing attribution
+	// to the span that was current when it started (see
+	// FieldSpec.CallerAttributedTelemetry).
+	CallerAttributedTelemetry bool
+
 	// ReceiverTypeName is the immediate receiver's GraphQL type name, stamped
 	// lookup-free at the object call site (objects.go) from r.class.inner.Type().Name().
 	// It is request-only carrier state (never digested, never persisted) consumed by
@@ -53,6 +58,12 @@ type CallRequest struct {
 	// the service can't know a call telemetry never reports. Like
 	// ReceiverTypeName it is request-only carrier state.
 	CacheReported bool
+
+	// ReuseDeclined is set when the call finishes, if its resolver declined
+	// reuse of its result (DeclineReuse), for what runs after the call to read,
+	// such as the scopes that record it (CallScopes.ReuseDeclined) and its span.
+	// Like CacheEvidence it is per-invocation state, and Clone leaves it out.
+	ReuseDeclined bool
 
 	// CacheEvidence is the per-invocation cache-decision evidence carrier.
 	// Like ReceiverTypeName it is request-only carrier state (never digested,
@@ -77,16 +88,17 @@ func (req *CallRequest) Clone() *CallRequest {
 		frame = &ResultCall{}
 	}
 	return &CallRequest{
-		ResultCall:           frame,
-		ConcurrencyKey:       req.ConcurrencyKey,
-		TTL:                  req.TTL,
-		DoNotCache:           req.DoNotCache,
-		IsPersistable:        req.IsPersistable,
-		ListItem:             req.ListItem,
-		DeduplicateTelemetry: req.DeduplicateTelemetry,
-		PassthroughTelemetry: req.PassthroughTelemetry,
-		NoTelemetry:          req.NoTelemetry,
-		ReceiverTypeName:     req.ReceiverTypeName,
+		ResultCall:                frame,
+		ConcurrencyKey:            req.ConcurrencyKey,
+		TTL:                       req.TTL,
+		DoNotCache:                req.DoNotCache,
+		IsPersistable:             req.IsPersistable,
+		ListItem:                  req.ListItem,
+		DeduplicateTelemetry:      req.DeduplicateTelemetry,
+		PassthroughTelemetry:      req.PassthroughTelemetry,
+		NoTelemetry:               req.NoTelemetry,
+		CallerAttributedTelemetry: req.CallerAttributedTelemetry,
+		ReceiverTypeName:          req.ReceiverTypeName,
 		// CacheEvidence is deliberately NOT carried over: it is per-invocation
 		// state owned by the one AroundFunc-wrapped invocation that allocated
 		// it; a cloned request is a different (or internal) invocation and

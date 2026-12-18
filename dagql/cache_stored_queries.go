@@ -102,10 +102,18 @@ const (
 )
 
 // PartAvailability is AvailablePart's answer. Donor is the number of the
-// entry whose stored part or record it is. ValidUntilUnix is the soonest
-// moment, after the clock it was read at, that one of the entries the answer
-// considered expires (0: none does): before it, only a write can change the
-// answer, and the write's change names the entry (RemoteChange.Entries).
+// entry whose stored part or record it is: the entry itself if it holds the
+// part in the answer's state, and else the lowest-numbered entry of its class
+// that does, as of the read. ValidUntilUnix is the moment, after the clock it
+// was read at, from which time alone can lower the answer: when the last of
+// the entries that hold the part in its state expires, the latest of their
+// expiries. It is 0 when none does: a holder that never expires, the entry's
+// own record that marks the part absent, which answers whether or not the
+// entry has expired, an answer that is unavailable or uploading. Before it,
+// only a write changes the state, and the write's change names the entry
+// (RemoteChange.Entries) when it can raise or lower the state or bring that
+// moment sooner. The donor, and the moment when another holder expires, can
+// change with no write that names the entry.
 //
 // It carries no part: its readers read what the cache has, from whom and
 // until when, and a stored part's contents reach a reader in a stored bundle
@@ -247,58 +255,92 @@ func (c *Cache) availablePartLocked(number uint64, key string, nowUnix int64) (P
 
 // heldPartLocked is the answer for the part key of res from its class's
 // holders alone, a stored copy or a record that marks it absent, and whether
-// one answered: when none does, the answer is unavailable, with the moment
-// time alone may change it, and an upload in progress is the caller's to
-// count (classUploadLocked). Requires egraphMu.
+// one answered: when none does, the answer is unavailable, and an upload in
+// progress is the caller's to count (classUploadLocked). It reads the class
+// once, keeping for each state only what the answer takes of its holders: the
+// donor, the lowest-numbered holder, res first, and the end, the latest
+// expiry among them (partHolders). Requires egraphMu.
 func (c *Cache) heldPartLocked(res *sharedResult, key string, nowUnix int64) (PartAvailability, bool) {
+	var stored, absent partHolders
+	// res answers for itself first: its own copy while it has not expired, and
+	// its own record's mark whether or not it has, so that mark never ends.
+	if res.storedParts.has(key) && !c.resultExpiredAtLocked(res, nowUnix) {
+		stored.add(res.id, res.expiresAtUnix, true)
+	}
+	if res.marksAbsentLocked(func(k string) bool { return k == key }) {
+		absent.add(res.id, 0, true)
+	}
 	// Only the part's holders in the class answer for it: the members that
-	// store it, or whose stored record marks it absent (holdsPartLocked).
-	// Whether a member holds it is asked first: most members of a large class
-	// hold nothing, and the checks after it walk a member's holdings.
-	candidates := []*sharedResult{res}
-	var others []sharedResultID
+	// store it, or whose stored record marks it absent. Whether a member holds
+	// it is asked first: most members of a large class hold nothing, and the
+	// checks after it walk a member's holdings. A member of two of res's
+	// classes is read twice, which changes nothing.
 	for root := range c.outputEqClassRootsLocked(res.id) {
 		for id := range c.outputEqClassResults.All(root) {
 			other := c.resultsByID[id]
-			if other == nil || other == res || !other.holdsPartLocked(key) || other.noValueLocked() || c.resultExpiredAtLocked(other, nowUnix) {
+			if other == nil || other == res {
 				continue
 			}
-			others = append(others, id)
-		}
-	}
-	slices.Sort(others)
-	for _, id := range slices.Compact(others) {
-		candidates = append(candidates, c.resultsByID[id])
-	}
-	// Time alone changes the answer only when a holder expires: the entry
-	// itself, or another holder of the class, which then stops answering.
-	// Expired ones never come back but by a write, and a member that holds
-	// nothing never answers, whenever it expires.
-	var validUntil int64
-	for _, candidate := range candidates {
-		if candidate == res && !res.holdsPartLocked(key) {
-			continue
-		}
-		if expires := candidate.expiresAtUnix; expires > nowUnix && (validUntil == 0 || expires < validUntil) {
-			validUntil = expires
-		}
-	}
-	for _, candidate := range candidates {
-		if candidate == res && c.resultExpiredAtLocked(res, nowUnix) {
-			continue
-		}
-		if candidate.storedParts.has(key) {
-			return PartAvailability{State: PartStored, Donor: uint64(candidate.id), ValidUntilUnix: validUntil}, true
-		}
-	}
-	for _, candidate := range candidates {
-		for _, part := range candidate.declaredPartsLocked() {
-			if part.key == key && part.state == "absent" {
-				return PartAvailability{State: PartAbsent, Donor: uint64(candidate.id), ValidUntilUnix: validUntil}, true
+			isStored := other.storedParts.has(key)
+			isAbsent := other.marksAbsentLocked(func(k string) bool { return k == key })
+			if !isStored && !isAbsent || other.noValueLocked() || c.resultExpiredAtLocked(other, nowUnix) {
+				continue
+			}
+			if isStored {
+				stored.add(other.id, other.expiresAtUnix, false)
+			}
+			if isAbsent {
+				absent.add(other.id, other.expiresAtUnix, false)
 			}
 		}
 	}
-	return PartAvailability{ValidUntilUnix: validUntil}, false
+	switch {
+	case stored.found():
+		return PartAvailability{State: PartStored, Donor: uint64(stored.donor), ValidUntilUnix: stored.until()}, true
+	case absent.found():
+		return PartAvailability{State: PartAbsent, Donor: uint64(absent.donor), ValidUntilUnix: absent.until()}, true
+	}
+	return PartAvailability{}, false
+}
+
+// partHolders are the holders of one part in one state that a read of a
+// class found, as the answer for that state takes them (heldPartLocked).
+type partHolders struct {
+	// donor is the lowest-numbered holder, the entry asked itself first: 0
+	// when none holds.
+	donor sharedResultID
+	asked bool
+	// end is the latest expiry among the holders that expire, and forever
+	// whether one never does.
+	end     int64
+	forever bool
+}
+
+// add notes the holder id, which expires at expiresAtUnix (0: never), and is
+// the entry asked if asked.
+func (h *partHolders) add(id sharedResultID, expiresAtUnix int64, asked bool) {
+	switch {
+	case asked:
+		h.donor, h.asked = id, true
+	case !h.asked && (h.donor == 0 || id < h.donor):
+		h.donor = id
+	}
+	if expiresAtUnix == 0 {
+		h.forever = true
+	} else {
+		h.end = max(h.end, expiresAtUnix)
+	}
+}
+
+func (h *partHolders) found() bool { return h.donor != 0 }
+
+// until is the moment the state stands to by time alone: when its last holder
+// expires, or 0 if one never does.
+func (h *partHolders) until() int64 {
+	if h.forever {
+		return 0
+	}
+	return h.end
 }
 
 // classUploadLocked is the lowest-numbered entry of res's class, res
@@ -382,8 +424,12 @@ func (c *Cache) StoredParts(number uint64) []PersistedPartAddress {
 }
 
 // LiveBlobs returns every layer blob a stored part names, in the pool or
-// not, sorted: the blobs a sweep of the blob store keeps. Only a blob-backed
-// cache answers.
+// not, and every blob a write left named by no entry of the pool that no
+// change has reported yet (RemoteChange.UnnamedBlobs), sorted: the blobs a
+// sweep of the blob store keeps. A blob that the marks of a write still hold
+// is kept until the change that reports it has been handed back, so that a
+// sweep never reads a blob as free before its caller has the change that
+// tells it to hold the blob. Only a blob-backed cache answers.
 func (c *Cache) LiveBlobs() ([]digest.Digest, error) {
 	if !c.blobBacked {
 		return nil, fmt.Errorf("live blobs: the cache has no blob store")
@@ -398,12 +444,17 @@ func (c *Cache) LiveBlobs() ([]digest.Digest, error) {
 			}
 		}
 	}
+	if c.changes != nil {
+		maps.Copy(live, c.changes.unnamedBlobs)
+	}
 	return slices.Sorted(maps.Keys(live)), nil
 }
 
 // LivePacks returns every pack a stored part's chain names, in the pool or
-// not, sorted: the packs a sweep of the blob store keeps. Only a blob-backed
-// cache answers.
+// not, and every pack a write left named by no entry of the pool that no
+// change has reported yet (RemoteChange.UnnamedPacks), sorted: the packs a
+// sweep of the blob store keeps, for the reason LiveBlobs keeps the blobs of
+// such a write. Only a blob-backed cache answers.
 func (c *Cache) LivePacks() ([]digest.Digest, error) {
 	if !c.blobBacked {
 		return nil, fmt.Errorf("live packs: the cache has no blob store")
@@ -419,6 +470,9 @@ func (c *Cache) LivePacks() ([]digest.Digest, error) {
 				}
 			}
 		}
+	}
+	if c.changes != nil {
+		maps.Copy(live, c.changes.unnamedPacks)
 	}
 	return slices.Sorted(maps.Keys(live)), nil
 }

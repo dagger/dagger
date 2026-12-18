@@ -229,12 +229,7 @@ func aroundFuncTelemetry(
 		attrs = append(attrs, attribute.StringSlice(telemetry.DagInputsAttr, inputs))
 	}
 
-	if isUIInternal(ctx, internalRoot) {
-		attrs = append(attrs, attribute.Bool(telemetry.UIInternalAttr, true))
-	}
-	if req.PassthroughTelemetry {
-		attrs = append(attrs, attribute.Bool(telemetry.UIPassthroughAttr, true))
-	}
+	attrs = appendCallUIAttrs(ctx, attrs, req, internalRoot)
 
 	// Claim the root's payload before starting the span: Start hands the
 	// span's live snapshot to the export pipeline, whose exporter settles this
@@ -247,7 +242,18 @@ func aroundFuncTelemetry(
 	if plumbing, ok := moduleProcessPlumbingParent(ctx, spanName, req.Field); ok {
 		startCtx = trace.ContextWithSpanContext(ctx, plumbing)
 	}
+	prev := trace.SpanContextFromContext(startCtx)
 	ctx, span := Tracer(ctx).Start(startCtx, spanName, trace.WithAttributes(attrs...))
+	// A span whose attribution goes to its caller is, for attribution, a
+	// profiling span: the caller's span is the one users see, so the call's
+	// error origin, its containers' traceparent (their logs and SDK spans)
+	// and its function's output name that span (see dagql.MarkProfilingSpan),
+	// and its end never stamps it as an origin (dagql.EndProfSpan).
+	end := telemetry.EndWithCause
+	if req.CallerAttributedTelemetry {
+		ctx = dagql.MarkProfilingSpan(ctx, callerAttributionSpan(ctx, q, prev))
+		end = dagql.EndProfSpan
+	}
 	initCacheEvidence(span, req)
 
 	// Fill any gaps in this call's recipe closure over the payload log lane.
@@ -265,7 +271,7 @@ func aroundFuncTelemetry(
 			"digest", callDigest.String(),
 		)
 
-		defer EndCallSpan(ctx, span, err)
+		defer endCallSpan(ctx, span, err, end)
 		span.SetAttributes(callEndAttrs(ctx, span, req, res, cached)...)
 		logResult(ctx, res, req.ResultCall)
 	}
@@ -275,12 +281,16 @@ func aroundFuncTelemetry(
 // Preserve the error for the caller and cache: the call was canceled, so
 // it did not produce a result. Unexpected cancellation still fails the span.
 func EndCallSpan(ctx context.Context, span trace.Span, err *error) {
+	endCallSpan(ctx, span, err, telemetry.EndWithCause)
+}
+
+func endCallSpan(ctx context.Context, span trace.Span, err *error, end func(trace.Span, *error)) {
 	if err != nil && *err != nil && isSocketServerStop(ctx, *err) {
 		span.SetAttributes(attribute.Bool(telemetry.CanceledAttr, true))
 		span.End()
 		return
 	}
-	telemetry.EndWithCause(span, err)
+	end(span, err)
 }
 
 // hiddenCallEvidence reports the cache decision of a call hidden from the
@@ -355,6 +365,33 @@ func hiddenCallEvidence(ctx context.Context, req *dagql.CallRequest) (context.Co
 // report, apart from its shown calls' keys (hiddenCallEvidence).
 func hiddenCallSeenKey(callDigest string) string {
 	return "hidden:" + callDigest
+}
+
+func appendCallUIAttrs(ctx context.Context, attrs []attribute.KeyValue, req *dagql.CallRequest, internalRoot bool) []attribute.KeyValue {
+	// Passthrough keeps the check body wrapper from becoming a row.
+	// UIInternal would also hide its descendants from ReadLogs on the check.
+	// Keep dagql.IsInternal for callerAttributionSpan.
+	checkBody := req.CallerAttributedTelemetry && req.PassthroughTelemetry
+	if !checkBody && isUIInternal(ctx, internalRoot) {
+		attrs = append(attrs, attribute.Bool(telemetry.UIInternalAttr, true))
+	}
+	if req.PassthroughTelemetry {
+		attrs = append(attrs, attribute.Bool(telemetry.UIPassthroughAttr, true))
+	}
+	return attrs
+}
+
+func callerAttributionSpan(ctx context.Context, q *Query, parent trace.SpanContext) trace.SpanContext {
+	// Check.runFunction selects the body internally, under the check.
+	// A Dang handle selects it directly through GraphQL instead: its
+	// caller is the enclosing function, not the POST /query span.
+	if !dagql.IsInternal(ctx) && q != nil {
+		caller, _ := q.CurrentFunctionCall(ctx)
+		if sc := caller.ProcessSpanContext(); sc.IsValid() {
+			return sc
+		}
+	}
+	return parent
 }
 
 // isUIInternal reports whether a call's span is internal machinery rather
@@ -798,12 +835,28 @@ func normalizeRef(ref string) string {
 func callEndAttrs(ctx context.Context, span trace.Span, req *dagql.CallRequest, res dagql.AnyResult, cached bool) []attribute.KeyValue {
 	attrs := make([]attribute.KeyValue, 0, 16)
 	attrs = appendStatusAttrs(ctx, attrs, res, cached, req.ResultCall)
-	if span.IsRecording() {
+	// A call that declined reuse of its result says nothing of its content:
+	// it would join the request to a result no other call may be answered
+	// with.
+	if span.IsRecording() && !req.ReuseDeclined {
 		attrs = dagql.AppendContentPreferredDigestAttr(ctx, attrs, req.ResultCall, res)
 	}
 	attrs = appendPendingAttrs(attrs, res)
 	attrs = appendCacheEvidenceAttrs(ctx, attrs, req.CacheEvidence, res)
-	return appendFollowsFromInputsAttr(attrs, req)
+	attrs = appendFollowsFromInputsAttr(attrs, req)
+	return appendReuseDeclinedAttr(attrs, req)
+}
+
+// appendReuseDeclinedAttr stamps a call's declaration that its result is its
+// caller's alone (dagql.DeclineReuse). It doesn't wait for a cache decision:
+// the span reports the request's recipe and the output the call returned
+// whatever the evidence is, and a reader must never read the one as an
+// answer to the other when the call declined reuse.
+func appendReuseDeclinedAttr(attrs []attribute.KeyValue, req *dagql.CallRequest) []attribute.KeyValue {
+	if !req.ReuseDeclined {
+		return attrs
+	}
+	return append(attrs, attribute.String(telemetryattrs.CacheReuseDeclinedAttr, "true"))
 }
 
 // appendFollowsFromInputsAttr stamps the declaration that the call's result

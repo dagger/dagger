@@ -1,0 +1,8 @@
+"""
+A module that tries to expose a type of Dang's prelude, which is not the module's.
+"""
+type TestPreludeTypesPub {
+  pub when: LocalDateTime! {
+    DateTime("2026-12-31T23:30:00Z").local(150)
+  }
+}

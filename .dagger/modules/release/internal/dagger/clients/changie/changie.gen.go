@@ -12,7 +12,8 @@ import (
 type Changie struct { // changie (../../:0:0)
 	query *querybuilder.Selection
 
-	id *ID
+	id              *ID
+	requireAccepted *Void
 }
 
 func (r *Changie) WithGraphQLQuery(q *querybuilder.Selection) *Changie {
@@ -86,10 +87,43 @@ func (r *Changie) LookupEntry(component string, version string) *File { // chang
 	return new(File).WithGraphQLQuery(q)
 }
 
+// Fail for each patch that no unreleased release-note entry names.
+//
+// A check that accepts an API difference on purpose records it as a patch, and
+// calls this with the patches' names, so that the difference is also in the
+// release notes. An entry names a patch in the Accepts value of its custom
+// values: one plain or quoted value, with several names separated by spaces.
+//
+//	custom:
+//	    Accepts: v1.0.0-beta.33-artifacts.patch
+//
+// Changie ignores Accepts, so the notes do not show it: the entry's body tells
+// readers about the change. This reads only .changes/unreleased in the
+// workspace root, builds nothing and runs no container. Make this with
+// unreleasedOnly, and hold it only when there are patches, so that the notes
+// are not part of what a check that holds it reads when there is nothing to
+// name.
+func (r *Changie) RequireAccepted(ctx context.Context, patches []string) error { // changie (../../:0:0)
+	if r.requireAccepted != nil {
+		return nil
+	}
+	q := r.query.Select("requireAccepted")
+	q = q.Arg("patches", patches)
+
+	return q.Execute(ctx)
+}
+
 func (r *Changie) Source() *Directory { // changie (../../:0:0)
 	q := r.query.Select("source")
 
 	return new(Directory).WithGraphQLQuery(q)
+}
+
+// Test that requireAccepted reports the patches that no entry names, and only those
+func (r *Changie) TestRequireAccepted() *Check { // changie (../../:0:0)
+	q := r.query.Select("testRequireAccepted")
+
+	return new(Check).WithGraphQLQuery(q)
 }
 
 // AsNode returns this Changie as a Node.
@@ -383,9 +417,25 @@ func (r *ChangieLocalDateTime) AsNode() Node {
 	return new(NodeClient).WithGraphQLQuery(r.query)
 }
 
-func (r *Query) Changie(ws *Workspace) *Changie { // changie (../../:0:0)
+// ChangieOpts contains options for Query.Changie
+type ChangieOpts struct {
+	//
+	// Read only the unreleased entries at the workspace root, which requireAccepted
+	// reads. A check that holds this holds nothing else of the release notes, so
+	// only a change to an unreleased entry changes the check.
+	//
+	UnreleasedOnly bool // changie (../../:0:0)
+}
+
+func (r *Query) Changie(ws *Workspace, opts ...ChangieOpts) *Changie { // changie (../../:0:0)
 	assertNotNil("ws", ws)
 	q := r.query.Select("changie")
+	for i := len(opts) - 1; i >= 0; i-- {
+		// `unreleasedOnly` optional argument
+		if !querybuilder.IsZeroValue(opts[i].UnreleasedOnly) {
+			q = q.Arg("unreleasedOnly", opts[i].UnreleasedOnly)
+		}
+	}
 	q = q.Arg("ws", ws)
 
 	return &Changie{
@@ -395,6 +445,6 @@ func (r *Query) Changie(ws *Workspace) *Changie { // changie (../../:0:0)
 
 // New calls Changie on the default connection.
 // Use Connect(connection).Changie to call it on an explicit connection.
-func New(ws *Workspace) *Changie {
-	return Connect().Changie(ws)
+func New(ws *Workspace, opts ...ChangieOpts) *Changie {
+	return Connect().Changie(ws, opts...)
 }

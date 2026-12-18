@@ -12,6 +12,8 @@ type Collection struct {
 	ItemType       string
 	KeyName        string
 	KeyDescription string
+	// OwnItem is Dimension.OwnItem of the collection's dimension.
+	OwnItem bool
 }
 
 func (c Collection) Dimension(module string, parent *Dimension, name func(string) string) *Dimension {
@@ -38,14 +40,19 @@ func (c Collection) Dimension(module string, parent *Dimension, name func(string
 	}
 	return &Dimension{Kind: "COLLECTION", CollectionType: c.Type, Identifier: id,
 		Name: itemName, QualifiedName: strings.Join(append(qualified, item), "-"), ItemType: c.ItemType,
-		KeyName: c.KeyName, KeyDescription: c.KeyDescription}
+		KeyName: c.KeyName, KeyDescription: c.KeyDescription, OwnItem: c.OwnItem}
 }
 
 func (c Collection) CanonicalDimension() *Dimension {
+	name := latestName(c.Type)
+	if c.OwnItem {
+		name = latestName(c.ItemType)
+	}
 	return &Dimension{
 		Kind: "COLLECTION", Identifier: c.Type, CollectionType: c.Type,
-		Name: latestName(c.ItemType), QualifiedName: c.Type,
+		Name: name, QualifiedName: c.Type,
 		ItemType: c.ItemType, KeyName: c.KeyName, KeyDescription: c.KeyDescription,
+		OwnItem: c.OwnItem,
 	}
 }
 

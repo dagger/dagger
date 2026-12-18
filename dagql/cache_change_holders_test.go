@@ -21,9 +21,9 @@ type holderTestClass struct {
 	snapshot PersistedPartAddress
 }
 
-func newHolderTestClass(t *testing.T) *holderTestClass {
+func newHolderTestClass(t *testing.T, opts ...CacheOption) *holderTestClass {
 	t.Helper()
-	ctx, cloud := storedPartTestCache(t, WithBlobStore())
+	ctx, cloud := storedPartTestCache(t, append([]CacheOption{WithBlobStore()}, opts...)...)
 	h := &holderTestClass{ctx: ctx, cloud: cloud, now: time.Now().Unix(), snapshot: PersistedPartAddress{Part: "snapshot"}}
 
 	actx, a, asrv := transferTestCache(t)
@@ -257,4 +257,52 @@ func TestChangeReportsAnAbsenceDonorPrunedNamesItsClassMates(t *testing.T) {
 	gone := cloud.resultsByID[sharedResultID(absent)] == nil
 	cloud.egraphMu.RUnlock()
 	require.True(t, gone, "the prune took the absent value whole")
+}
+
+// A kept call that brings the end of a class's only stored holder sooner
+// changes its class mates' answers: M answers its snapshot stored until R
+// expires, and that moment comes sooner. Its write names M, though R still
+// stores the part. The call's request differs from its recipe, as a call
+// kept on an entry does (keepCallLocked), and its expiry is before R's end.
+func TestChangeReportsAKeptCallThatShortensTheLastHoldersEndNamesItsClassMates(t *testing.T) {
+	t.Parallel()
+	h := newHolderTestClass(t)
+	before, err := h.cloud.AvailablePart(h.m, h.snapshot, h.now)
+	require.NoError(t, err)
+	require.Equal(t, PartStored, before.State)
+	require.Equal(t, h.r, before.Donor)
+	h.cloud.egraphMu.RLock()
+	rExpires := h.cloud.resultsByID[sharedResultID(h.r)].expiresAtUnix
+	h.cloud.egraphMu.RUnlock()
+	require.True(t, rExpires == 0 || rExpires > h.now+600, "R outlives the call's expiry: %d", rExpires)
+	require.Equal(t, rExpires, before.ValidUntilUnix, "M's answer holds while R does")
+
+	rRecipe, rField := changeTestRecipe(h.cloud, h.r)
+	change := h.attach(t, HolderKey{"cache-c", 10}, RemoteHolding{Recipe: rRecipe, Request: testDigest("holder-r-call"), Field: rField, TypeName: "Directory", ContentDigest: testDigest("holder-content"), Parts: []PersistedPartAddress{h.snapshot}, Executed: true, ExpiresAtUnix: h.now + 600})
+	after, err := h.cloud.AvailablePart(h.m, h.snapshot, h.now)
+	require.NoError(t, err)
+	require.Equal(t, PartStored, after.State)
+	require.Equal(t, h.now+600, after.ValidUntilUnix, "M's answer ends when R does, sooner")
+	require.Contains(t, change.Entries, h.m, "M's answer ends sooner")
+}
+
+// A write's change reaches the change hook with the entries the ledger names:
+// the take names a class's members at its hand-back, and hands the change to
+// the hook at the end of the same take, not before it. The kept call of the
+// test above names M, which no mark of the write names and only the ledger
+// does, to the hook as to the write's caller.
+func TestChangeHookGetsTheEntriesTheLedgerNames(t *testing.T) {
+	t.Parallel()
+	log := &changeHookLog{}
+	h := newHolderTestClass(t, WithChangeHook(log.add))
+	seen := len(log.all())
+
+	rRecipe, rField := changeTestRecipe(h.cloud, h.r)
+	change := h.attach(t, HolderKey{"cache-c", 10}, RemoteHolding{Recipe: rRecipe, Request: testDigest("holder-r-call"), Field: rField, TypeName: "Directory", ContentDigest: testDigest("holder-content"), Parts: []PersistedPartAddress{h.snapshot}, Executed: true, ExpiresAtUnix: h.now + 600})
+	require.Contains(t, change.Entries, h.m, "the write names M, through the ledger")
+
+	got := log.all()[seen:]
+	require.Len(t, got, 1, "one take, one call of the hook")
+	requireTheHookGot(t, change, got[0])
+	require.Contains(t, got[0].Entries, h.m, "the hook's change names M")
 }

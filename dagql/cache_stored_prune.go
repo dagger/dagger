@@ -103,6 +103,7 @@ func (c *Cache) dropValueLocked(ctx context.Context, res *sharedResult) ([]*shar
 	}
 	// The cache takes the value back only from a cache that computes it
 	// after the drop.
+	before := c.holderBeforeLocked(res)
 	c.markEntryClassLocked(res.id, StampPruned)
 	for _, ref := range res.holderRefsLocked() {
 		if ref.h.is(heldExecuted) {
@@ -159,6 +160,7 @@ func (c *Cache) dropValueLocked(ctx context.Context, res *sharedResult) ([]*shar
 	res.payloadMu.Unlock()
 	c.setResultPayloadBytesLocked(res, 0)
 	c.poolSettleLocked(res)
+	c.holderChangedLocked(res, before)
 	return deps, rerr
 }
 
@@ -266,6 +268,25 @@ func (res *sharedResult) storedBlobsLocked(blobs []storedBlob) []storedBlob {
 		return cmp.Or(strings.Compare(string(a.digest), string(b.digest)), cmp.Compare(b.size, a.size))
 	})
 	return slices.CompactFunc(blobs, func(a, b storedBlob) bool { return a.digest == b.digest })
+}
+
+// storedPacksLocked returns the distinct packs res's stored parts' layers are
+// stored in, sorted, in packs, which it empties first, as storedBlobsLocked
+// does. Requires egraphMu.
+func (res *sharedResult) storedPacksLocked(packs []digest.Digest) []digest.Digest {
+	packs = packs[:0]
+	for _, part := range res.storedParts {
+		for _, layer := range part.layers {
+			if layer.pack != "" {
+				packs = append(packs, layer.pack)
+			}
+		}
+	}
+	if len(packs) < 2 {
+		return packs
+	}
+	slices.Sort(packs)
+	return slices.Compact(packs)
 }
 
 // storedBlobUsage is the disk stage's measure of a blob-backed cache: each

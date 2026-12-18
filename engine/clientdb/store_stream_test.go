@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -326,4 +327,93 @@ func TestLogStreamSpillInPlaceKeepsRows(t *testing.T) {
 	require.NoError(t, stream.flush(t.Context()))
 	require.Equal(t, want, readAll())
 	require.NoError(t, stream.close())
+}
+
+// An append reports where it spent its time besides the cap wait, so that a
+// slow telemetry write says whether it waited for the stream's mutex, ran the
+// index under it, or found the spiller in the middle of a slow append to its
+// file.
+func TestLogStreamAppendStatsSayWhereTheTimeWent(t *testing.T) {
+	const pause = 30 * time.Millisecond
+	row := []Metric{{Data: bytes.Repeat([]byte("x"), 64)}}
+
+	var indexPause atomic.Int64
+	stream, err := openLogStream(t.Context(), filepath.Join(t.TempDir(), "metrics.log"), metricCodec, 64, nil, func([]Metric) {
+		time.Sleep(time.Duration(indexPause.Load()))
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, stream.close()) })
+	require.NoError(t, stream.ensureIndexed(t.Context()))
+
+	t.Run("the index runs under the mutex", func(t *testing.T) {
+		indexPause.Store(int64(pause))
+		defer indexPause.Store(0)
+		stats, err := stream.append(row)
+		require.NoError(t, err)
+		require.GreaterOrEqual(t, stats.IndexDuration, pause)
+	})
+
+	t.Run("the mutex is held by someone else", func(t *testing.T) {
+		reached := make(chan struct{})
+		var reachedOnce sync.Once
+		stream.testBeforeLock = func() { reachedOnce.Do(func() { close(reached) }) }
+		defer func() { stream.testBeforeLock = nil }()
+
+		stream.mu.Lock()
+		unlock := sync.OnceFunc(stream.mu.Unlock)
+		defer unlock()
+		type result struct {
+			stats AppendStats
+			err   error
+		}
+		done := make(chan result, 1)
+		go func() {
+			stats, err := stream.append(row)
+			done <- result{stats, err}
+		}()
+		select {
+		case <-reached:
+		case <-time.After(10 * time.Second):
+			t.Fatal("the append never started waiting for the mutex")
+		}
+		// The append timed its wait before it signaled, so a mutex held for
+		// the pause from here is a wait of at least the pause, however long
+		// the append took to reach it.
+		time.Sleep(pause)
+		unlock()
+		select {
+		case res := <-done:
+			require.NoError(t, res.err)
+			require.GreaterOrEqual(t, res.stats.LockWait, pause)
+		case <-time.After(10 * time.Second):
+			t.Fatal("the append never finished")
+		}
+	})
+
+	t.Run("the spiller is in the middle of an append to its file", func(t *testing.T) {
+		// Let the spiller finish what the earlier appends gave it, so that
+		// nothing reads the write hook as the test sets it.
+		require.NoError(t, stream.flush(t.Context()))
+		started, release := blockSpillWrites(stream)
+		unblock := sync.OnceFunc(func() { close(release) })
+		defer unblock()
+		_, err := stream.append(row)
+		require.NoError(t, err)
+		select {
+		case <-started:
+		case <-time.After(10 * time.Second):
+			t.Fatal("the spiller never started writing")
+		}
+		time.Sleep(pause)
+		stats, err := stream.append(row)
+		require.NoError(t, err)
+		require.GreaterOrEqual(t, stats.SpillAppendRunning, pause)
+
+		unblock()
+		require.NoError(t, stream.flush(t.Context()))
+		stats, err = stream.append(nil)
+		require.NoError(t, err)
+		require.Zero(t, stats.SpillAppendRunning)
+		require.Positive(t, stats.SpillLastAppend)
+	})
 }

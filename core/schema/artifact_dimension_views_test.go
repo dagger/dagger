@@ -84,7 +84,7 @@ func TestArtifactDimensionDefinitionsUseGlobalLabels(t *testing.T) {
 	collection := func(typ, itemType string) *core.ArtifactDimension {
 		return &core.ArtifactDimension{
 			Identifier: typ, Kind: "COLLECTION", CollectionType: typ,
-			ItemType: itemType, Name: strings.ToLower(itemType), KeyName: "name",
+			ItemType: itemType, Name: strings.ToLower(itemType), KeyName: "name", OwnItem: true,
 		}
 	}
 	packages := collection("Packages", "Package")
