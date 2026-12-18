@@ -944,6 +944,17 @@ func isDangLocalValueBinding(env dang.ValueScope, name string) bool {
 	return own
 }
 
+// isDangPreludeType reports whether t is a type that Dang's prelude declares,
+// such as LocalDateTime, and not one that the module declares or imports.
+func isDangPreludeType(t *dang.Type) bool {
+	for _, declared := range dang.PreludeModule().NamedTypes() {
+		if declared == dang.TypeScope(t) {
+			return true
+		}
+	}
+	return false
+}
+
 func (local dangLocalTypes) contains(mod *dang.Type) bool {
 	_, ok := local.modules[mod]
 	return ok
@@ -1529,6 +1540,12 @@ func dangTypeToTypeDef(ctx context.Context, srv *dagql.Server, dangType hm.Type,
 		case "":
 			return res, fmt.Errorf("cannot directly expose ad-hoc object type: %s", t)
 		default:
+			// The prelude's scalars, such as DateTime, are exposed as strings,
+			// as the module's own are. Its other types are not the module's, so
+			// the module's schema does not hold them.
+			if t.Kind != dang.ScalarKind && isDangPreludeType(t) {
+				return res, fmt.Errorf("%s is declared by Dang's prelude, not by the module, so it cannot appear in the module's API; use it inside function bodies, and expose a value made from it, such as a DateTime, a String or an Int", t.Named)
+			}
 			switch t.Kind {
 			case dang.EnumKind:
 				sels = append(sels, dagql.Selector{

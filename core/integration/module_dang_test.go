@@ -521,6 +521,13 @@ func (DangSuite) TestPreludeTypes(ctx context.Context, t *testctx.T) {
 		require.NoError(t, err)
 		require.Equal(t, "2", strings.TrimSpace(out))
 	})
+
+	t.Run("exposing a prelude type errors", func(ctx context.Context, t *testctx.T) {
+		_, err := dangModule(t, c, "test-prelude-types-pub").
+			With(daggerCall("when")).
+			Stdout(ctx)
+		requireErrOut(t, err, "declared by Dang's prelude")
+	})
 }
 
 // TestVersionedSyntax covers the default Dang language version: modules pinned
