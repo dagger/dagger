@@ -795,6 +795,7 @@ func NewCache(
 	c.sqlDB = db
 	c.pdb = persistDB
 	c.persistSeed = maphash.MakeSeed()
+	c.hasStore = true
 
 	schemaVersionVal, found, err := c.pdb.SelectMetaValue(ctx, persistdb.MetaKeySchemaVersion)
 	if err != nil {
@@ -861,7 +862,7 @@ func NewCache(
 		if err := runOnReleaseFuncs(context.WithoutCancel(ctx), releases); err != nil {
 			return nil, errors.Join(err, closeCacheDBs(db, persistDB))
 		}
-		c = &Cache{traceBootID: c.traceBootID, snapshotManager: snapshotManager, snapshotGC: snapshotGC, partContentSource: c.partContentSource, storedLayers: &storedLayers{}, persistenceResetReason: CachePersistenceResetImportFailure, wipedCacheID: c.wipedCacheID, sqlDB: db, pdb: persistDB}
+		c = &Cache{traceBootID: c.traceBootID, snapshotManager: snapshotManager, snapshotGC: snapshotGC, partContentSource: c.partContentSource, storedLayers: &storedLayers{}, persistenceResetReason: CachePersistenceResetImportFailure, wipedCacheID: c.wipedCacheID, sqlDB: db, pdb: persistDB, hasStore: true}
 		for _, opt := range opts {
 			opt(c)
 		}
@@ -3348,6 +3349,14 @@ type Cache struct {
 	// followers is how many followers are attached (AttachFollower): while
 	// any is, a save writes the save log. It changes under checkpointMu.
 	followers atomic.Int32
+	// saveLogReset says the next save deletes the save log before it writes
+	// its own, if a follower is attached: one has attached since the last
+	// save, or the last has detached. It changes under checkpointMu, and a
+	// save clears it once it commits (applyPersistStateSnapshot).
+	saveLogReset bool
+	// hasStore says the cache has a persistence database. It is set when the
+	// cache opens it, and never changes.
+	hasStore bool
 	// persistKept is what the persistence database holds, as the last
 	// committed save wrote it or the open read it, and persistSeed the seed
 	// of its fingerprints, made when the cache opens: a save writes only
@@ -3620,10 +3629,6 @@ type Cache struct {
 	testAfterSessionOperationEnter  func(string)
 	testBeforeSessionOperationExit  func(string)
 	testAfterCacheClosing           func()
-	// testBeforeFollowerLogClear runs in the last follower's detach, which
-	// holds an operation and the checkpoint lock, just before it deletes the
-	// save log.
-	testBeforeFollowerLogClear func()
 	// testBeforePrunePolicy runs at the start of each disk prune policy.
 	testBeforePrunePolicy func(policyIdx int)
 	// testAfterLazyAttemptReleased runs on the attempt's goroutine after its

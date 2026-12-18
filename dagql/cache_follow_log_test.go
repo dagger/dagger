@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -260,10 +261,11 @@ func TestTheSaveLogNamesEveryKindOfUnit(t *testing.T) {
 	}, saveLogOf(t, ctx, cloud)[1])
 }
 
-// The log is written for as long as a follower is attached, and deleted with
-// the last one: a log an earlier process left is not the log of the saves to
-// come. The save numbers go on across the cache's opens, so a follower's
-// position taken from an earlier open compares with the later saves.
+// The log is written for as long as a follower is attached. The save after the
+// first attach deletes what an earlier process left, which is not the log of
+// the saves to come, and the save after the last detach deletes the log. The
+// save numbers go on across the cache's opens, so a follower's position taken
+// from an earlier open compares with the later saves.
 func TestTheSaveLogIsKeptWhileAFollowerIsAttached(t *testing.T) {
 	t.Parallel()
 	path := filepath.Join(t.TempDir(), "cloud.db")
@@ -277,11 +279,11 @@ func TestTheSaveLogIsKeptWhileAFollowerIsAttached(t *testing.T) {
 	stale()
 	first, err := cloud.AttachFollower(ctx)
 	require.NoError(t, err)
-	require.Empty(t, saveLogOf(t, ctx, cloud), "the first attach deletes what an earlier process left")
+	require.Len(t, saveLogOf(t, ctx, cloud), 1, "the attach itself writes nothing")
 	a, _ := mergeTestSource(t, "log-kept-a", "value")
 	storedPersistenceTestMerge(t, ctx, cloud, a)
 	require.NoError(t, cloud.Checkpoint(ctx))
-	require.Len(t, saveLogOf(t, ctx, cloud), 1)
+	require.Equal(t, []int64{1}, saveLogSeqs(t, ctx, cloud), "the first save deletes what an earlier process left")
 
 	second, err := cloud.AttachFollower(ctx)
 	require.NoError(t, err)
@@ -293,15 +295,15 @@ func TestTheSaveLogIsKeptWhileAFollowerIsAttached(t *testing.T) {
 	b, _ := mergeTestSource(t, "log-kept-b", "value")
 	storedPersistenceTestMerge(t, ctx, cloud, b)
 	require.NoError(t, cloud.Checkpoint(ctx))
-	require.Len(t, saveLogOf(t, ctx, cloud), 2, "the log goes on for the follower that is attached")
+	require.Equal(t, []int64{1, 2}, saveLogSeqs(t, ctx, cloud), "the log goes on for the follower that is attached")
 	second()
-	require.Empty(t, saveLogOf(t, ctx, cloud), "the last detach deletes the log")
 	require.Zero(t, cloud.followers.Load())
+	require.Equal(t, []int64{1, 2}, saveLogSeqs(t, ctx, cloud), "the detach itself writes nothing")
 
 	c, _ := mergeTestSource(t, "log-kept-c", "value")
 	storedPersistenceTestMerge(t, ctx, cloud, c)
 	require.NoError(t, cloud.Checkpoint(ctx))
-	require.Empty(t, saveLogOf(t, ctx, cloud), "no follower is attached: the save writes no log")
+	require.Empty(t, saveLogOf(t, ctx, cloud), "no follower is attached: the save after the last detach deletes the log, and writes none")
 
 	// The numbers go on across opens.
 	again, err := cloud.AttachFollower(ctx)
@@ -309,14 +311,14 @@ func TestTheSaveLogIsKeptWhileAFollowerIsAttached(t *testing.T) {
 	d, _ := mergeTestSource(t, "log-kept-d", "value")
 	storedPersistenceTestMerge(t, ctx, cloud, d)
 	require.NoError(t, cloud.Checkpoint(ctx))
-	require.Contains(t, saveLogOf(t, ctx, cloud), int64(3))
+	require.Equal(t, []int64{3}, saveLogSeqs(t, ctx, cloud))
 	// The close makes a save of its own, as the last follower to attach, which
 	// has not detached, would read it.
 	require.NoError(t, cloud.Close(ctx))
 	again()
 	ctx, cloud = storedPersistenceTestCloud(t, path)
 	defer func() { require.NoError(t, cloud.Close(ctx)) }()
-	require.Contains(t, saveLogOf(t, ctx, cloud), int64(4), "the save the close made is in the log the next open finds")
+	require.Equal(t, []int64{3, 4}, saveLogSeqs(t, ctx, cloud), "the save the close made is in the log the next open finds")
 	stale()
 	last, err := cloud.AttachFollower(ctx)
 	require.NoError(t, err)
@@ -324,13 +326,13 @@ func TestTheSaveLogIsKeptWhileAFollowerIsAttached(t *testing.T) {
 	e, _ := mergeTestSource(t, "log-kept-e", "value")
 	storedPersistenceTestMerge(t, ctx, cloud, e)
 	require.NoError(t, cloud.Checkpoint(ctx))
-	require.Equal(t, []int64{5}, slices.Collect(func(yield func(int64) bool) {
-		for seq := range saveLogOf(t, ctx, cloud) {
-			if !yield(seq) {
-				return
-			}
-		}
-	}), "the next save has the next number after the close's, and the stale rows are gone")
+	require.Equal(t, []int64{5}, saveLogSeqs(t, ctx, cloud), "the next save has the next number after the close's, and the rows an earlier open left are gone")
+}
+
+// saveLogSeqs are the numbers of the saves the log names, in order.
+func saveLogSeqs(t *testing.T, ctx context.Context, c *Cache) []int64 {
+	t.Helper()
+	return slices.Sorted(maps.Keys(saveLogOf(t, ctx, c)))
 }
 
 // An attach waits for a save that is running, which does not write the log:
@@ -448,15 +450,15 @@ func TestDetachingAFollowerRacesTheCachesClose(t *testing.T) {
 	}
 }
 
-// A detach that is admitted, and has passed its checks, when a close that
-// doesn't wait for it releases the cache's handles, deletes the log through
-// the handle it found when it attached: that fails safely, with the database
-// closed, and the detach doesn't read the cache's handles, which the close has
-// set to nil. A cancelled close returns without waiting for the operations it
-// found, and a discarding one never waits.
-func TestADetachRunningWhenACloseThatDoesNotWaitReleasesTheHandlesLeavesThemAlone(t *testing.T) {
+// An attach or a detach that is admitted, and waits for a save, when a close
+// that doesn't wait for it releases the cache's handles, goes on without
+// reading the cache's handles, which the close has set to nil: the attach
+// finds the cache closing, when a cancelled close began, and fails, and the
+// detach finds nothing to do. A cancelled close returns without waiting for
+// the operations it found, and a discarding one never waits.
+func TestAnAttachOrADetachRunningWhenACloseThatDoesNotWaitReleasesTheHandlesLeavesThemAlone(t *testing.T) {
 	t.Parallel()
-	for name, closer := range map[string]func(ctx context.Context, c *Cache) error{
+	closers := map[string]func(ctx context.Context, c *Cache) error{
 		"a cancelled close": func(ctx context.Context, c *Cache) error {
 			cancelled, cancel := context.WithCancel(ctx)
 			cancel()
@@ -465,33 +467,53 @@ func TestADetachRunningWhenACloseThatDoesNotWaitReleasesTheHandlesLeavesThemAlon
 		"a discarding close": func(_ context.Context, c *Cache) error {
 			return c.CloseDiscardingPersistence()
 		},
-	} {
-		t.Run(name, func(t *testing.T) {
+	}
+	for name, closer := range closers {
+		t.Run("a detach, "+name, func(t *testing.T) {
 			t.Parallel()
 			ctx, cloud := storedPersistenceTestCloud(t, filepath.Join(t.TempDir(), "cloud.db"))
 			detach, err := cloud.AttachFollower(ctx)
 			require.NoError(t, err)
-
-			atClear, release := make(chan struct{}), make(chan struct{})
-			cloud.testBeforeFollowerLogClear = func() {
-				close(atClear)
-				<-release
-			}
+			cloud.checkpointMu.Lock()
 			done := make(chan struct{})
 			go func() {
 				defer close(done)
 				detach()
 			}()
-			<-atClear
+			require.Eventually(t, func() bool { return cloud.activeGlobalOperations.Load() > 0 }, 10*time.Second, time.Millisecond, "the detach is admitted")
 			closeErr := closer(ctx, cloud)
-			require.Nil(t, cloud.pdb, "the close released the handles with the detach running")
-			close(release)
+			require.Nil(t, cloud.pdb, "the close released the handles with the detach waiting")
+			cloud.checkpointMu.Unlock()
 			<-done
+			checkCloseResult(t, name, closeErr)
+		})
+		t.Run("an attach, "+name, func(t *testing.T) {
+			t.Parallel()
+			ctx, cloud := storedPersistenceTestCloud(t, filepath.Join(t.TempDir(), "cloud.db"))
+			cloud.checkpointMu.Lock()
+			attached := make(chan error, 1)
+			go func() {
+				_, err := cloud.AttachFollower(ctx)
+				attached <- err
+			}()
+			require.Eventually(t, func() bool { return cloud.activeGlobalOperations.Load() > 0 }, 10*time.Second, time.Millisecond, "the attach is admitted")
+			closeErr := closer(ctx, cloud)
+			require.Nil(t, cloud.pdb, "the close released the handles with the attach waiting")
+			cloud.checkpointMu.Unlock()
+			err := <-attached
+			checkCloseResult(t, name, closeErr)
 			if name == "a cancelled close" {
-				require.ErrorIs(t, closeErr, context.Canceled)
-			} else {
-				require.NoError(t, closeErr)
+				require.ErrorIs(t, err, ErrCacheClosed, "the attach finds the cache closing")
 			}
 		})
+	}
+}
+
+func checkCloseResult(t *testing.T, name string, closeErr error) {
+	t.Helper()
+	if name == "a cancelled close" {
+		require.ErrorIs(t, closeErr, context.Canceled)
+	} else {
+		require.NoError(t, closeErr)
 	}
 }

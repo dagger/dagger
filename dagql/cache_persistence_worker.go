@@ -496,6 +496,9 @@ func (c *Cache) applyPersistStateSnapshot(ctx context.Context, db *sql.DB, pdb *
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("commit persistence mirror tx: %w", err)
 	}
+	if snapshot.clearedSaveLog {
+		c.saveLogReset = false
+	}
 	snapshot.written = 0
 	for i := range snapshot.results {
 		if result := &snapshot.results[i]; result.recordWritten || result.write&^persistWriteRecord != 0 {
