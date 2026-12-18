@@ -148,3 +148,22 @@ func releaseArchiveBase() *dagger.Container {
 		}).
 		Container()
 }
+
+// Platforms for which we publish the CLI.
+func (cli *CliDev) ReleasePlatforms() []string {
+	platforms := make([]string, 0, len(cliReleaseTargets))
+	for _, target := range cliReleaseTargets {
+		platforms = append(platforms, target.Platform)
+	}
+	return platforms
+}
+
+// Package one CLI binary and its license in the release archive format.
+func (cli *CliDev) Archive(platform dagger.Platform) (*dagger.File, error) {
+	for _, target := range cliReleaseTargets {
+		if target.Platform == string(platform) {
+			return cli.releaseArchive("dev", target), nil
+		}
+	}
+	return nil, fmt.Errorf("no CLI release archive for %q", platform)
+}
