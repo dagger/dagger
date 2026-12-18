@@ -346,8 +346,9 @@ func goBinary(source *dagger.Directory, pkg string, platform ocispecs.Platform, 
 }
 
 // gitRemoteEntireBin is the git remote helper for entire:// remotes, taken
-// from the checksummed Entire CLI release. Entire publishes it for amd64 and
-// arm64 only; engines for other architectures do not support entire://.
+// from the checksummed git-remote-entire archive of an Entire CLI release.
+// Entire publishes it for amd64 and arm64 only; engines for other
+// architectures do not support entire://.
 func (build *Builder) gitRemoteEntireBin() *dagger.File {
 	arch := build.platformSpec.Architecture
 	checksum, ok := entireCLIChecksums[arch]
@@ -355,13 +356,13 @@ func (build *Builder) gitRemoteEntireBin() *dagger.File {
 		return nil
 	}
 	archive := releaseFile(
-		"https://github.com/entireio/cli/releases/download/v"+entireCLIVersion+"/entire_linux_"+arch+".tar.gz",
+		"https://github.com/entireio/cli/releases/download/v"+entireCLIVersion+"/git-remote-entire-linux-"+arch+".tar.gz",
 		checksum,
 	)
 	return core.NewContainer().
 		From(settings.alpineImage()).
-		WithMountedFile("/entire.tar.gz", archive).
-		WithExec([]string{"tar", "xzf", "/entire.tar.gz", "-C", "/", "git-remote-entire"}).
+		WithMountedFile("/git-remote-entire.tar.gz", archive).
+		WithExec([]string{"tar", "xzf", "/git-remote-entire.tar.gz", "-C", "/", "git-remote-entire"}).
 		File("/git-remote-entire")
 }
 
