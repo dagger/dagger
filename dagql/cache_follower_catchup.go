@@ -269,13 +269,9 @@ func (c *Cache) readFollowedUnits(ctx context.Context) (*followedUnits, *followe
 	}
 	defer tx.Rollback()
 	q := persistdb.New(tx)
-	var to int64
-	if val, found, err := q.SelectMetaValue(ctx, persistdb.MetaKeySaveSeq); err != nil {
-		return nil, nil, 0, fmt.Errorf("read the save number: %w", err)
-	} else if found {
-		if to, err = strconv.ParseInt(val, 10, 64); err != nil {
-			return nil, nil, 0, fmt.Errorf("read the save number %q: %w", val, err)
-		}
+	to, err := storedSaveSeq(ctx, q)
+	if err != nil {
+		return nil, nil, 0, err
 	}
 	from := c.FollowedSave()
 	switch {

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"hash/maphash"
+	"log/slog"
 	"net/url"
 	"strconv"
 
@@ -28,7 +29,8 @@ var ErrFollowerStoreMismatch = errors.New("follower: the store is not one this c
 // The cache is a copy of the store as of that save, with what a restore of the
 // store would hold: it serves nothing, and writes nothing, until it becomes
 // the store's writer. CatchUpFollower brings it up to the store's later
-// saves. A close of it discards it, and Checkpoint refuses.
+// saves, and TakeOver makes it the store's writer. Until then a close of it
+// discards it, and Checkpoint refuses.
 func OpenFollowerCache(ctx context.Context, dbPath string, opts ...CacheOption) (*Cache, error) {
 	c := &Cache{
 		traceBootID:       newTraceBootID(),
@@ -67,6 +69,7 @@ func OpenFollowerCache(ctx context.Context, dbPath string, opts ...CacheOption) 
 	c.persistSeed = maphash.MakeSeed()
 	c.hasStore = true
 	c.follower = true
+	c.dbPath = dbPath
 	if err := c.restoreFollower(ctx); err != nil {
 		return nil, errors.Join(err, closeCacheDBs(c.sqlDB, c.pdb))
 	}
@@ -93,13 +96,9 @@ func (c *Cache) restoreFollower(ctx context.Context) error {
 	if version != c.persistenceSchemaVersion() {
 		return fmt.Errorf("%w: its schema version is %q, not %q", ErrFollowerStoreMismatch, version, c.persistenceSchemaVersion())
 	}
-	var seq int64
-	if val, found, err := q.SelectMetaValue(ctx, persistdb.MetaKeySaveSeq); err != nil {
-		return fmt.Errorf("read the save number: %w", err)
-	} else if found {
-		if seq, err = strconv.ParseInt(val, 10, 64); err != nil {
-			return fmt.Errorf("read the save number %q: %w", val, err)
-		}
+	seq, err := storedSaveSeq(ctx, q)
+	if err != nil {
+		return err
 	}
 	c.followedSeq.Store(seq)
 	// The numbers the writer had allocated by that save, as a restart takes
@@ -127,4 +126,94 @@ func (c *Cache) restoreFollower(ctx context.Context) error {
 // (persistdb.MetaKeySaveSeq), which is 0 for a store whose saves wrote no log.
 func (c *Cache) FollowedSave() int64 {
 	return c.followedSeq.Load()
+}
+
+// storedSaveSeq is the number of the store's last save, as q reads it, which is
+// 0 for a store whose saves have not been numbered.
+func storedSaveSeq(ctx context.Context, q *persistdb.Queries) (int64, error) {
+	val, found, err := q.SelectMetaValue(ctx, persistdb.MetaKeySaveSeq)
+	if err != nil {
+		return 0, fmt.Errorf("read the save number: %w", err)
+	}
+	if !found {
+		return 0, nil
+	}
+	seq, err := strconv.ParseInt(val, 10, 64)
+	if err != nil {
+		return 0, fmt.Errorf("read the save number %q: %w", val, err)
+	}
+	return seq, nil
+}
+
+// TakeOver makes a follower the writer of its store, as a start that opens the
+// store would, but with the copy it holds: it opens the store for writing,
+// takes the store's identity as the next generation of it, and starts the
+// work a cache does once it holds a restore, so that its next save writes
+// what its copy holds beyond the store's last save, which is nothing unless
+// it has changed since.
+//
+// The caller has caught the follower up (CatchUpFollower) to the store's last
+// save, and the store's last writer writes nothing more, nor will any other
+// process: the cache does not keep the store from a writer that does. TakeOver
+// does not wait for one. A store whose last save the copy does not hold
+// fails with ErrFollowerLogGap, and the cache is as it was, a follower that
+// can catch up and try again. Any other error leaves it so too.
+//
+// Nothing else may use the cache while it takes the store over. Once it
+// returns, the cache is an ordinary one that serves, and saves with Checkpoint.
+func (c *Cache) TakeOver(ctx context.Context) error {
+	if !c.follower {
+		return errors.New("take over: the cache is not a follower")
+	}
+	db, pdb, err := prepareCacheDBs(ctx, c.dbPath, true)
+	if err != nil {
+		return fmt.Errorf("take over: open the store for writing: %w", err)
+	}
+	identity, existing, err := c.claimStore(ctx, db)
+	if err != nil {
+		return errors.Join(err, closeCacheDBs(db, pdb))
+	}
+
+	// The store is this cache's now: its reads and its writes go through the
+	// new handles, and the follower's are done with.
+	follows, followsPDB := c.sqlDB, c.pdb
+	c.sqlDB, c.pdb = db, pdb
+	c.identity, c.openedExisting = identity, existing
+	c.follower = false
+	if err := closeCacheDBs(follows, followsPDB); err != nil {
+		slog.Warn("dagql follower: closing the read-only handles of the store it took over", "err", err)
+	}
+
+	c.countBootRestored()
+	c.startStoredBodyWorker()
+	c.queueRestoredTaughtContent()
+	return nil
+}
+
+// claimStore checks, in one write transaction of the store db opens for
+// writing, that the store's last save is the one the copy holds, and takes
+// the store's identity as its next generation: no save can commit between the
+// two.
+func (c *Cache) claimStore(ctx context.Context, db *sql.DB) (_ CacheIdentity, existing bool, _ error) {
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return CacheIdentity{}, false, fmt.Errorf("take over: begin the write transaction: %w", err)
+	}
+	defer tx.Rollback()
+	q := persistdb.New(tx)
+	seq, err := storedSaveSeq(ctx, q)
+	if err != nil {
+		return CacheIdentity{}, false, fmt.Errorf("take over: %w", err)
+	}
+	if held := c.FollowedSave(); seq != held {
+		return CacheIdentity{}, false, fmt.Errorf("take over: %w: the store's last save is %d, and the copy holds %d", ErrFollowerLogGap, seq, held)
+	}
+	identity, existing, err := c.readIdentity(ctx, q)
+	if err != nil {
+		return CacheIdentity{}, false, fmt.Errorf("take over: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return CacheIdentity{}, false, fmt.Errorf("take over: commit the identity: %w", err)
+	}
+	return identity, existing, nil
 }
