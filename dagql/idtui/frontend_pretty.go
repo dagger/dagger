@@ -5030,10 +5030,15 @@ func (fe *frontendPretty) renderRerunSection(zoomed *dagui.Span) []string {
 	// Only direct generator runs are re-runnable here. A staleness check
 	// that failed because its generator errored is not a generate run.
 	var failedGenerators []string
-	if zoomed == nil || zoomed.GeneratorName != "" {
+	if fe.RerunSuggestion == nil && (zoomed == nil || zoomed.GeneratorName != "") {
 		for _, n := range fe.reportGenerators() {
-			if n.Failed() && (zoomed == nil || n.Name == zoomed.GeneratorName) {
-				failedGenerators = append(failedGenerators, n.Name)
+			if !n.Failed() {
+				continue
+			}
+			for _, item := range generatorItems(n) {
+				if item.Failed() && (zoomed == nil || zoomed.GeneratorName == n.Name || zoomed.GeneratorName == item.Name) {
+					failedGenerators = append(failedGenerators, item.Name)
+				}
 			}
 		}
 	}
@@ -5087,7 +5092,7 @@ func (fe *frontendPretty) renderRerunSection(zoomed *dagui.Span) []string {
 	for _, name := range failedGenerators {
 		body = appendCommand(body, generateCmd, name)
 	}
-	if hook := fe.RerunSuggestion; hook != nil && len(names) > 0 {
+	if hook := fe.RerunSuggestion; hook != nil {
 		hookHeading, hookBody := hook(names)
 		if hookHeading != "" {
 			heading = hookHeading

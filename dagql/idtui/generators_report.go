@@ -140,12 +140,34 @@ func (fe *frontendPretty) generatorStatusLine(out TermOutput, r *renderer, node 
 // so not the failure color, but did more than pass.
 const generatorChangedColor = termenv.ANSICyan
 
+// generatorItems returns the generator itself or, for a synthetic matrix
+// group, its keyed items. The group has no changeset and rerunning the
+// group could apply changes for unselected keys.
+func generatorItems(node *dagui.GeneratorNode) []*dagui.GeneratorNode {
+	var items []*dagui.GeneratorNode
+	if strings.HasPrefix(node.Name, "dag://#") {
+		for _, child := range node.Children {
+			if strings.HasPrefix(child.Name, node.Name+"&") {
+				items = append(items, child)
+			}
+		}
+	}
+	if len(items) == 0 {
+		return []*dagui.GeneratorNode{node}
+	}
+	return items
+}
+
 // generatorStatus is surfacedSpanStatus for a generator, which reports
 // CHANGED instead of OK when it produced changes.
 func generatorStatus(node *dagui.GeneratorNode) (icon string, color termenv.Color, status string) {
 	icon, color, status = surfacedSpanStatus(node.Span)
-	if status == "OK" && node.Changes() != nil {
-		return IconSuccess, generatorChangedColor, "CHANGED"
+	if status == "OK" {
+		for _, item := range generatorItems(node) {
+			if item.Changes() != nil {
+				return IconSuccess, generatorChangedColor, "CHANGED"
+			}
+		}
 	}
 	return icon, color, status
 }

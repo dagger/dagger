@@ -300,6 +300,25 @@ func TestGeneratorsReportShowsChanges(t *testing.T) {
 		}
 	}
 
+	// A condensed matrix only shows its group. Keep the changed status
+	// visible without copying the item's stat to the group.
+	group := gen(4, "dag://#Docs.generate", nil, false)
+	item := gen(5, "dag://#Docs.generate&docs=api", many, false)
+	item.ParentID = group.ID
+	db = dagui.NewDB()
+	db.ImportSnapshots([]dagui.SpanSnapshot{
+		{ID: rootID, TraceID: prettyTestTraceID(), Name: "generate", StartTime: start, EndTime: start.Add(2 * time.Second), Final: true},
+		group, item,
+	})
+	db.SetPrimarySpan(rootID)
+	fe = NewWithDB(io.Discard, db)
+	fe.recalculateViewLocked()
+	r = newRenderer(fe.db, 0, fe.FrontendOpts, true)
+	report = strings.Join(fe.generatorsRollupLines(tuist.Context{Width: 120}, r, fe.reportGenerators(), 2), "\n")
+	if !strings.Contains(report, "GENERATORS  ✔ 1 changed") || !strings.Contains(report, "CHANGED") || strings.Contains(report, "gen/00.go") {
+		t.Errorf("a condensed generator matrix must show its changed status:\n%s", report)
+	}
+
 	// A failed generator is an error, not a change.
 	db = dagui.NewDB()
 	db.ImportSnapshots([]dagui.SpanSnapshot{
