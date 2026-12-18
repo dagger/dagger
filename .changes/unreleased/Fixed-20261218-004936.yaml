@@ -5,5 +5,6 @@ body: |-
   A module whose functions return or take a `LocalDateTime` now fails to load, with an error that says to expose a `DateTime`, `String` or `Int` made from it instead.
 time: 2026-12-18T00:49:36.000000000+00:00
 custom:
+    Accepts: v1.0.0-beta.33-dang-prelude-types.patch
     Author: sipsma
     PR: "15594"
