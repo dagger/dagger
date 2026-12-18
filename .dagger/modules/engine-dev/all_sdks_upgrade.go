@@ -26,12 +26,18 @@ const greetingsModule = `type Greetings {
 }
 `
 
-// greetSmokes give the module of each SDK a function greet that returns the
-// output of greetings.hello through the module's client: in a file of its own,
-// or in the file the release made, before the last occurrence of before.
-var greetSmokes = []struct{ sdk, file, before, code string }{
+// smokes give the module of each SDK a function greet that returns the output
+// of greetings.hello through the module's client, and a function mount that
+// mounts the workspace it takes in a container of the core API: in a file of
+// their own, or in the file the release made, before the last occurrence of
+// before.
+var smokes = []struct{ sdk, file, before, code string }{
 	{"dang", "main.dang", "}", `  pub greet: String! {
     greetings.hello.stdout
+  }
+
+  pub mount(ws: Workspace!): Container! {
+    container.from("alpine:3.22").withMountedDirectory("/ws", ws.directory("/"))
   }
 `},
 	{"go", "upgrade_smoke.go", "", `package my_go_mod
@@ -39,11 +45,17 @@ var greetSmokes = []struct{ sdk, file, before, code string }{
 import (
 	"context"
 
+	"dagger.io/dagger/core"
+
 	"dagger/my-go-mod/internal/dagger/clients/greetings"
 )
 
 func (m *MyGoMod) Greet(ctx context.Context) (string, error) {
 	return greetings.New().Hello().Stdout(ctx)
+}
+
+func (m *MyGoMod) Mount(ws *core.Workspace) *core.Container {
+	return core.NewContainer().From("alpine:3.22").WithMountedDirectory("/ws", ws.Directory("/"))
 }
 `},
 	{"typescript", "src/index.ts", "}", `
@@ -52,6 +64,11 @@ func (m *MyGoMod) Greet(ctx context.Context) (string, error) {
     const { greetings } = await import("@dagger.io/greetings")
     return greetings().hello().stdout()
   }
+
+  @func()
+  mount(ws: Workspace): Container {
+    return dag.container().from("alpine:3.22").withMountedDirectory("/ws", ws.directory("/"))
+  }
 `},
 	{"python", "src/my_python_mod/__init__.py", "\n", `
 
@@ -59,11 +76,20 @@ func (m *MyGoMod) Greet(ctx context.Context) (string, error) {
     async def greet(self) -> str:
         from dagger_clients.greetings import greetings
 
-        return await greetings().hello().stdout()`},
+        return await greetings().hello().stdout()
+
+    @function
+    def mount(self, ws: Workspace) -> Container:
+        return core().container().from_("alpine:3.22").with_mounted_directory("/ws", ws.directory("/"))`},
 	{"java", "src/main/java/io/dagger/modules/myjavamod/MyJavaMod.java", "}", `
   @Function
   public String greet() throws ExecutionException, DaggerQueryException, InterruptedException {
     return io.dagger.client.modules.greetings.Greetings.greetings().hello().stdout();
+  }
+
+  @Function
+  public Container mount(Workspace ws) {
+    return core().container().from("alpine:3.22").withMountedDirectory("/ws", ws.directory("/"));
   }
 `},
 	{"ruby", "lib/my_ruby_mod.rb", "end", `
@@ -72,12 +98,24 @@ func (m *MyGoMod) Greet(ctx context.Context) (string, error) {
   def greet
     greetings.hello.stdout
   end
+
+  function "Mount the workspace in a container."
+  #: (ws: Dagger::Clients::Core::Workspace) -> Dagger::Clients::Core::Container
+  def mount(ws:)
+    core.container.from(address: "alpine:3.22").with_mounted_directory(path: "/ws", source: ws.directory(path: "/"))
+  end
 `},
 	{"php", "src/MyPhpMod.php", "}", `
     #[DaggerFunction]
     public function greet(): string
     {
         return \Dagger\Clients\Greetings\Client::greetings()->hello()->stdout();
+    }
+
+    #[DaggerFunction]
+    public function mount(Workspace $ws): Container
+    {
+        return core()->container()->from('alpine:3.22')->withMountedDirectory('/ws', $ws->directory('/'));
     }
 `},
 }
@@ -138,8 +176,9 @@ func (dev *EngineDev) AllSdksUpgrade(ctx context.Context, ws *dagger.Workspace) 
 // patch that accepts them is their asPatch. The release's CLI and engine make
 // a workspace with the dagger.io/sdk modules of seven SDKs at their newest
 // versions, a Dang module greetings, and a module of each SDK with a client of
-// greetings, whose function greet calls greetings.hello. This source's CLI and
-// engine call greet in each module, then regenerate the workspace.
+// greetings, whose function greet calls greetings.hello and whose function
+// mount mounts the workspace in a container. This source's CLI and engine call
+// greet and mount in each module, then regenerate the workspace.
 func (dev *EngineDev) AllSdksUpgradeChanges(ctx context.Context, ws *dagger.Workspace) (*dagger.Changeset, error) {
 	release, err := dev.releaseBefore(ctx)
 	if err != nil {
@@ -181,7 +220,7 @@ func (dev *EngineDev) AllSdksUpgradeChanges(ctx context.Context, ws *dagger.Work
 		run("/ws", "module", "init", sdk, "--name", name, "-y")
 		run("/ws/.dagger/modules/"+name, "module", "client", "add", "../../../modules/greetings", "--sdk="+sdk, "-y")
 	}
-	for _, smoke := range greetSmokes {
+	for _, smoke := range smokes {
 		file := "/ws/.dagger/modules/my-" + smoke.sdk + "-mod/" + smoke.file
 		code := smoke.code
 		if smoke.before != "" {
@@ -191,14 +230,14 @@ func (dev *EngineDev) AllSdksUpgradeChanges(ctx context.Context, ws *dagger.Work
 			}
 			at := strings.LastIndex(made, smoke.before)
 			if at < 0 {
-				return nil, fmt.Errorf("%s: %s, as %s makes it, has no %q to add greet before", smoke.sdk, smoke.file, release, smoke.before)
+				return nil, fmt.Errorf("%s: %s, as %s makes it, has no %q to add greet and mount before", smoke.sdk, smoke.file, release, smoke.before)
 			}
 			code = made[:at] + smoke.code + made[at:]
 		}
 		old = old.WithNewFile(file, code)
 	}
-	// greet's entrypoints are the release's too, so the calls below run only
-	// what the release generated.
+	// The entrypoints of greet and mount are the release's too, so the calls
+	// below run only what the release generated.
 	run("/ws", "--progress=report", "generate", "-y", "dag://#WorkspaceSDK.generate")
 	generated := old.Directory("/ws")
 
@@ -208,23 +247,30 @@ func (dev *EngineDev) AllSdksUpgradeChanges(ctx context.Context, ws *dagger.Work
 	}
 	current = current.WithDirectory("/ws", generated).WithWorkdir("/ws")
 
-	greets := make([]error, len(greetSmokes))
+	failed := make([]error, len(smokes))
 	var calls sync.WaitGroup
-	for i, smoke := range greetSmokes {
+	for i, smoke := range smokes {
 		calls.Go(func() {
-			out, err := current.
-				WithWorkdir("/ws/.dagger/modules/my-" + smoke.sdk + "-mod").
-				WithExec(withoutOuterSession("dagger", "--progress=report", "-m", ".", "call", "greet")).
-				Stdout(ctx)
+			mod := current.WithWorkdir("/ws/.dagger/modules/my-" + smoke.sdk + "-mod")
+			out, err := mod.WithExec(withoutOuterSession("dagger", "--progress=report", "-m", ".", "call", "greet")).Stdout(ctx)
 			if err != nil {
-				greets[i] = fmt.Errorf("%s: calling greetings.hello with the client %s generated: %w", smoke.sdk, release, err)
-			} else if got := strings.TrimSpace(out); got != "Hello, world!" {
-				greets[i] = fmt.Errorf("%s: calling greetings.hello with the client %s generated returned %q, want %q", smoke.sdk, release, got, "Hello, world!")
+				failed[i] = fmt.Errorf("%s: calling greetings.hello with the client %s generated: %w", smoke.sdk, release, err)
+				return
+			}
+			if got := strings.TrimSpace(out); got != "Hello, world!" {
+				failed[i] = fmt.Errorf("%s: calling greetings.hello with the client %s generated returned %q, want %q", smoke.sdk, release, got, "Hello, world!")
+				return
+			}
+			out, err = mod.WithExec(withoutOuterSession("dagger", "--progress=report", "-m", ".", "call", "mount", "directory", "--path=/ws", "entries")).Stdout(ctx)
+			if err != nil {
+				failed[i] = fmt.Errorf("%s: calling mount as %s generated it: %w", smoke.sdk, release, err)
+			} else if strings.TrimSpace(out) == "" {
+				failed[i] = fmt.Errorf("%s: mount, as %s generated it, mounted an empty workspace", smoke.sdk, release)
 			}
 		})
 	}
 	calls.Wait()
-	if err := errors.Join(greets...); err != nil {
+	if err := errors.Join(failed...); err != nil {
 		return nil, err
 	}
 
