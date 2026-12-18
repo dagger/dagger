@@ -1,0 +1,8 @@
+Expected stderr:
+
+CHECKS  ✘ 1 failed
+✘ ViztestDang.checkReturnedError X.Xs ERROR
+  ! dang check returned an error
+
+RUN LOCALLY
+  dagger check 'dag://#ViztestDang.checkReturnedError'
