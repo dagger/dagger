@@ -256,3 +256,20 @@ func LoadGitSparseFiles(
 	err := dag.Select(ctx, repo, &root, dagql.Selector{Field: "__sparseFiles", Args: args})
 	return root, err
 }
+
+// GitFilesLoaderOf loads the files a workspace's plan reads from repo, its
+// workspace's repository without the head it pins it to, as reads by object ID
+// (LoadGitSparseFiles). A read is identified by its objects and not by a
+// commit, so the commits that don't change a file read it once, and an engine
+// that holds the record reads it without the mirror.
+func GitFilesLoaderOf(dag *dagql.Server, repo dagql.ObjectResult[*GitRepository]) GitFilesLoader {
+	return func(ctx context.Context, files []string) (GitFileReader, error) {
+		root, err := LoadGitSparseFiles(ctx, dag, repo, &GitSparseReadFiles{Files: files})
+		if err != nil {
+			return nil, err
+		}
+		return func(ctx context.Context, p string) ([]byte, error) {
+			return DirectoryReadFile(ctx, root, p)
+		}, nil
+	}
+}
