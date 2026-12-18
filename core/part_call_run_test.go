@@ -193,8 +193,10 @@ func withCallRunChainOnB(t *testing.T, levels int, fileReplayable bool, check fu
 // the chain above the Directory runs its call, because the one below it could
 // not be made, and none runs its operation again.
 func TestPartCallRunsWhenAnInputPartIsUnavailable(t *testing.T) {
+	t.Parallel()
 	for _, levels := range []int{0, 2} {
 		t.Run(map[int]string{0: "the file reads the head", 2: "the file reads the head through two copies"}[levels], func(t *testing.T) {
+			t.Parallel()
 			withCallRunChainOnB(t, levels, true, func(b *callRunB) {
 				require.NoError(t, b.cache.Evaluate(b.ctx, b.file))
 				require.Positive(t, b.provider.Reads.Load(), "the head's offered layers were tried first")
@@ -223,6 +225,7 @@ func TestPartCallRunsWhenAnInputPartIsUnavailable(t *testing.T) {
 // When the call of a File whose input cannot be made is one that no engine
 // but the first may run, nothing runs it, and the part stays unavailable.
 func TestPartCallStaysUnavailableWhenTheCallCannotBeReplayed(t *testing.T) {
+	t.Parallel()
 	withCallRunChainOnB(t, 2, false, func(b *callRunB) {
 		require.ErrorIs(t, b.cache.Evaluate(b.ctx, b.file), dagql.ErrUnavailablePart)
 		require.Zero(t, b.runs.file.Load(), "the file's call was not run")
