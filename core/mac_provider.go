@@ -59,7 +59,7 @@ func (m *Mac) openProvider(ctx context.Context) (mac.Client, func(), error) {
 				return nil, err
 			}
 			client, server := net.Pipe()
-			go PipeSocketConn(server, remote)
+			go pipeProviderConn(ctx, server, remote)
 			return client, nil
 		}))
 	if err != nil {
