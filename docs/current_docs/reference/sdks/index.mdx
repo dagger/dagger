@@ -66,7 +66,7 @@ Each guide covers project layout, dependencies, testing and release. By default,
 
 | SDK guide | How to define the API | What the SDK generates by default |
 |---|---|---|
-| [Dang](./dang.mdx) | Write public declarations in `main.dang` | Runtime and dependency entries in the manifest. Call dependencies directly without generated client files |
+| [Dang](./dang.mdx) | Write public declarations in `main.dang` | A native manifest on Dagger v1.0.0-beta.33 or later. The SDK records the required Dagger version and dependencies in `dang.toml`. Calls use no generated client files |
 | [Go](./go.mdx) | Use structs and exported methods with `dagger.io/dagger/core` | Dispatch code, an entrypoint under `internal/dagger/` and a Go package per dependency |
 | [TypeScript](./typescript.mdx) | Decorate classes and methods. Node is the default runtime, with Bun and Deno available | An entrypoint and dispatcher in `entrypoint/`, a loader and separate dependency packages in `clients/` |
 | [Python](./python.mdx) | Use type hints and decorators from `dagger` | An entrypoint in `sdk/entrypoint/` and local dependency packages in the uv workspace |
