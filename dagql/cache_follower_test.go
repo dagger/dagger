@@ -70,7 +70,7 @@ func liveGraphOf(c *Cache) liveGraph {
 		termsByOutput:   map[eqClassID][]egraphTermID{},
 		classResults:    map[eqClassID][]sharedResultID{},
 		results:         map[sharedResultID]string{},
-		edges:           maps.Clone(c.persistedEdgesByResult),
+		edges:           nonEmpty(maps.Clone(c.persistedEdgesByResult)),
 		indexedDigests:  map[sharedResultID][]string{},
 		live:            c.liveEqClasses,
 		nextTerm:        c.nextEgraphTermID,
@@ -168,11 +168,17 @@ func fullSaveTables(t *testing.T, ctx context.Context, c *Cache) map[string][]st
 	t.Helper()
 	snapshot, err := c.snapshotPersistState(ctx)
 	require.NoError(t, err)
-	require.NotNil(t, snapshot.full, "the test run keeps a full save of each save it reads (testPersistFullSave)")
+	full := snapshot.full
+	if full == nil && c.persistKept.empty() {
+		// A cache that holds nothing of the store has nothing to compare a
+		// save with: its save is a full save.
+		full = &snapshot
+	}
+	require.NotNil(t, full, "the test run keeps a full save of each save it reads (testPersistFullSave)")
 	db, pdb, err := prepareCacheDBs(ctx, filepath.Join(t.TempDir(), "full.db"), c.blobBacked)
 	require.NoError(t, err)
 	defer closeCacheDBs(db, pdb)
-	require.NoError(t, c.applyPersistStateSnapshot(ctx, db, pdb, snapshot.full))
+	require.NoError(t, c.applyPersistStateSnapshot(ctx, db, pdb, full))
 	tables := map[string][]string{}
 	for _, table := range persistCompareTables {
 		rows, err := persistTableRows(ctx, db, table)
@@ -368,4 +374,13 @@ func TestAFollowerLeavesAStoreItCantReadAlone(t *testing.T) {
 	// A cache with no blob store can't follow.
 	_, err = OpenFollowerCache(ctx, path)
 	require.ErrorContains(t, err, "no blob store")
+}
+
+// nonEmpty is m, or nil if it holds nothing: a map that has never held a key
+// and one that has lost them all hold the same.
+func nonEmpty[K comparable, V any](m map[K]V) map[K]V {
+	if len(m) == 0 {
+		return nil
+	}
+	return m
 }

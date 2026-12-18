@@ -148,3 +148,11 @@ func (q *Queries) MaxMirrorTermID(ctx context.Context) (int64, error) {
 	err := q.db.QueryRowContext(ctx, `SELECT COALESCE(MAX(id), 0) FROM terms`).Scan(&id)
 	return id, err
 }
+
+// MirrorStoreEmpty reports whether the store holds no entry, no class and no
+// term: a store a restore reads nothing from.
+func (q *Queries) MirrorStoreEmpty(ctx context.Context) (bool, error) {
+	var held bool
+	err := q.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM results) OR EXISTS(SELECT 1 FROM eq_classes) OR EXISTS(SELECT 1 FROM terms)`).Scan(&held)
+	return !held, err
+}

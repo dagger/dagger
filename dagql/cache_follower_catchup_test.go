@@ -3,7 +3,9 @@ package dagql
 import (
 	"context"
 	"fmt"
+	"maps"
 	"math/rand"
+	"slices"
 	"strconv"
 	"testing"
 
@@ -36,12 +38,25 @@ func newCatchUpWorld(t *testing.T) *catchUpWorld {
 	t.Helper()
 	ctx, leader, path, detach := followerTestStore(t)
 	t.Cleanup(detach)
-	w := &catchUpWorld{t: t, ctx: ctx, leader: leader, path: path, engines: []CacheID{"cache-a", "cache-h"}}
-	follower, err := OpenFollowerCache(ctx, path, WithBlobStore())
-	require.NoError(t, err)
-	t.Cleanup(func() { require.NoError(t, follower.Close(ctx)) })
-	w.follower = follower
+	w := &catchUpWorld{t: t, ctx: ctx, path: path, engines: []CacheID{"cache-a", "cache-h"}}
+	w.leads(leader)
+	w.follow()
 	return w
+}
+
+// leads makes c, a writer of the store, the cache the changes are made to.
+func (w *catchUpWorld) leads(c *Cache) {
+	w.leader = c
+}
+
+// follow opens a follower of the store. A follower that has taken the store
+// over has become a writer by the time the test ends, and saves at its close.
+func (w *catchUpWorld) follow() {
+	w.t.Helper()
+	follower, err := OpenFollowerCache(w.ctx, w.path, WithBlobStore())
+	require.NoError(w.t, err)
+	w.t.Cleanup(func() { require.NoError(w.t, follower.Close(context.WithoutCancel(w.ctx))) })
+	w.follower = follower
 }
 
 // merge brings a new entry with a dependency, and another entry, into the
@@ -78,13 +93,39 @@ func (w *catchUpWorld) store(i int) {
 // prune drops the value of an entry, and collects what that leaves no holding.
 func (w *catchUpWorld) prune(i int) {
 	w.t.Helper()
-	_, _, _, err := w.leader.removePrunedEdge(w.ctx, sharedResultID(w.roots[i%len(w.roots)]))
+	w.drop(sharedResultID(w.roots[i%len(w.roots)]))
+	w.collect()
+}
+
+// drop prunes the entry numbered id.
+func (w *catchUpWorld) drop(id sharedResultID) {
+	w.t.Helper()
+	_, _, _, err := w.leader.removePrunedEdge(w.ctx, id)
 	require.NoError(w.t, err)
+}
+
+// pruneAll prunes every entry the leader holds, and collects what that leaves
+// no holding: the store then holds no entry.
+func (w *catchUpWorld) pruneAll() {
+	w.t.Helper()
+	w.leader.egraphMu.RLock()
+	ids := slices.Sorted(maps.Keys(w.leader.resultsByID))
+	w.leader.egraphMu.RUnlock()
+	for _, id := range ids {
+		w.drop(id)
+	}
+	w.collect()
+}
+
+// collect releases the engines' holdings, and collects the entries no holding
+// keeps.
+func (w *catchUpWorld) collect() {
+	w.t.Helper()
 	var candidates []HolderKey
 	for _, engine := range w.engines {
 		candidates = append(candidates, w.leader.ReleaseRemoteCache(w.ctx, engine).Candidates...)
 	}
-	_, _, err = w.leader.CollectRemoteHoldings(w.ctx, candidates, nil)
+	_, _, err := w.leader.CollectRemoteHoldings(w.ctx, candidates, nil)
 	require.NoError(w.t, err)
 }
 
@@ -156,6 +197,10 @@ func (w *catchUpWorld) catchUp() {
 	require.True(w.t, ok)
 	require.Equal(w.t, seq, strconv.FormatInt(w.follower.FollowedSave(), 10), "the number of the last save it caught up to")
 	compareLiveGraphs(w.t, w.ctx, restoreOfCopy(w.t, w.ctx, w.path), w.follower)
+	w.follower.egraphMu.RLock()
+	pending := w.follower.changesPendingLocked()
+	w.follower.egraphMu.RUnlock()
+	require.False(w.t, pending, "a catch-up leaves no change for a reader to be handed")
 }
 
 // A follower that catches up holds what a restore of the store as of the save
@@ -335,4 +380,74 @@ func TestAFollowerCatchesUpToTheCallsTheCloudKeeps(t *testing.T) {
 	w.prune(len(w.roots) - 1)
 	w.save()
 	w.catchUp()
+}
+
+// A store emptied of every entry has no write count a restore takes back, and
+// a follower that catches up to it holds none either: no position, as a
+// restore of it holds, until the store holds entries again.
+func TestAFollowerCatchesUpToAStoreThatLostEveryEntry(t *testing.T) {
+	t.Parallel()
+	w := newCatchUpWorld(t)
+	w.merge()
+	w.store(0)
+	w.save()
+	w.catchUp()
+	require.NotZero(t, w.follower.RestoredPosition(), "the store the follower opened on has a write count")
+
+	w.pruneAll()
+	w.save()
+	w.catchUp()
+	restored := restoreOfCopy(t, w.ctx, w.path)
+	require.Empty(t, restored.resultsByID, "no entry is left")
+	require.True(t, w.follower.persistKept.empty(), "it keeps nothing of what the store held")
+	require.Zero(t, w.follower.BundlePosition())
+	require.Zero(t, w.follower.RestoredPosition())
+	require.Equal(t, restored.RestoredPosition(), w.follower.RestoredPosition())
+
+	w.merge()
+	w.store(0)
+	w.save()
+	w.catchUp()
+	require.NotZero(t, w.follower.RestoredPosition(), "and again once it holds entries")
+	require.Equal(t, restoreOfCopy(t, w.ctx, w.path).RestoredPosition(), w.follower.RestoredPosition())
+}
+
+// The session resources an entry requires reach every entry that depends on
+// it, however the entries that changed are ordered: P depends on M and X, and
+// M on L, and L comes to require a resource. P is taken before M, and again
+// once M requires it.
+func TestRequiredSessionResourcesReachEveryDependentInAnyOrder(t *testing.T) {
+	t.Parallel()
+	handle := cacheTestVolatileSessionResourceHandle("catch-up-order")
+	for _, lowLeaf := range []bool{false, true} {
+		t.Run(fmt.Sprint("leaf below sibling: ", lowLeaf), func(t *testing.T) {
+			t.Parallel()
+			l, x := sharedResultID(1), sharedResultID(2)
+			if !lowLeaf {
+				l, x = x, l
+			}
+			const m, p = sharedResultID(3), sharedResultID(4)
+			c := &Cache{resultsByID: map[sharedResultID]*sharedResult{}}
+			for _, id := range []sharedResultID{l, x, m, p} {
+				c.resultsByID[id] = &sharedResult{id: id}
+			}
+			depend := func(parent, dep sharedResultID) {
+				c.resultsByID[parent].deps.add(dep)
+				c.resultsByID[dep].depParents.add(parent)
+			}
+			depend(p, m)
+			depend(m, l)
+			depend(p, x)
+			c.resultsByID[l].sessionResourceHandle = handle
+			_, err := c.recomputeRequiredSessionResourcesLocked(c.resultsByID[l])
+			require.NoError(t, err)
+
+			require.NoError(t, c.recomputeRequiredByDependentsLocked(map[sharedResultID]struct{}{l: {}, x: {}}))
+			require.NoError(t, cacheRequiredSessionResourcesError(c))
+			for _, id := range []sharedResultID{l, m, p} {
+				require.True(t, c.resultsByID[id].requiredSessionResources.Contains(handle), "entry %d requires the resource", id)
+			}
+			require.Nil(t, c.resultsByID[x].requiredSessionResources)
+		})
+	}
 }

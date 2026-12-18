@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strconv"
 
@@ -81,8 +82,11 @@ type followedRows struct {
 	taught        []persistdb.MirrorResultTaught
 	deps          []persistdb.MirrorResultDep
 	snapshots     []persistdb.MirrorResultSnapshotLink
-	// maxTermID is the highest number the store's terms have.
+	// maxTermID is the highest number the store's terms have, and empty says
+	// the store holds no entry, class or term, which a restore reads nothing
+	// from.
 	maxTermID int64
+	empty     bool
 	// bundleWrites is the write count the store holds, if it holds one.
 	bundleWrites    uint64
 	hasBundleWrites bool
@@ -143,6 +147,7 @@ func (c *Cache) readFollowedRows(ctx context.Context, q *persistdb.Queries, unit
 	}
 
 	read("the highest term number", func() (err error) { rows.maxTermID, err = q.MaxMirrorTermID(ctx); return })
+	read("whether the store is empty", func() (err error) { rows.empty, err = q.MirrorStoreEmpty(ctx); return })
 	read("the write count", func() error {
 		val, found, err := q.SelectMetaValue(ctx, persistdb.MetaKeyBundleWrites)
 		if err != nil || !found {
@@ -197,6 +202,11 @@ func (c *Cache) CatchUpFollower(ctx context.Context) error {
 	}
 	c.persistKept = c.followedKept(units, rows)
 	c.followedSeq.Store(to)
+	// What indexing the entries marked is not a change for any reader either:
+	// the follower serves none, and a restore leaves none.
+	c.egraphMu.Lock()
+	c.clearChangesLocked()
+	c.egraphMu.Unlock()
 	return nil
 }
 
@@ -417,12 +427,19 @@ func (c *Cache) applyFollowedUnits(ctx context.Context, units *followedUnits, ro
 	// What the store holds as a whole.
 	c.raiseNextResultID(rows.maxResultNumber + 1)
 	c.nextEgraphTermID = egraphTermID(rows.maxTermID) + 1
-	if rows.hasBundleWrites {
+	switch {
+	case rows.empty:
+		// A restore of a store with no entry, class or term returns before it
+		// reads the write count: the cache counts from none.
+		c.writes, c.restoredWrites = 0, 0
+	case rows.hasBundleWrites:
 		c.writes, c.restoredWrites = rows.bundleWrites, rows.bundleWrites
 	}
 	c.settleFollowedClassesLocked()
 	c.maybeResetEgraphLocked()
 	c.poolRecountLocked()
+	// The marks of the units' changes name classes that are gone now, which no
+	// check of a collection that comes before the catch-up ends may find.
 	c.clearChangesLocked()
 	return indexed, finalOffers, nil
 }
@@ -488,21 +505,29 @@ func (c *Cache) takeBackFollowedClassLocked(id eqClassID, deleted bool) error {
 // recomputeRequiredByDependentsLocked recomputes the session resources the
 // dependents of the entries named require, and those of their dependents for
 // as long as one changes, as a restore does for each entry from its
-// dependencies. Requires egraphMu for writing.
+// dependencies. An entry is recomputed again whenever a dependency of it
+// changed after it was, so the sets do not depend on the order the queue is
+// taken in (as in AddExplicitDependency). Requires egraphMu for writing.
 func (c *Cache) recomputeRequiredByDependentsLocked(named map[sharedResultID]struct{}) error {
 	var queue []sharedResultID
-	for id := range named {
-		if res := c.resultsByID[id]; res != nil {
-			queue = append(queue, res.depParents...)
+	queued := map[sharedResultID]struct{}{}
+	enqueueParents := func(res *sharedResult) {
+		for _, parent := range res.depParents {
+			if _, waiting := queued[parent]; !waiting {
+				queued[parent] = struct{}{}
+				queue = append(queue, parent)
+			}
 		}
 	}
-	seen := map[sharedResultID]struct{}{}
+	for _, id := range slices.Sorted(maps.Keys(named)) {
+		if res := c.resultsByID[id]; res != nil {
+			enqueueParents(res)
+		}
+	}
 	for len(queue) > 0 {
 		id := queue[len(queue)-1]
 		queue = queue[:len(queue)-1]
-		if _, done := seen[id]; done {
-			continue
-		}
+		delete(queued, id)
 		res := c.resultsByID[id]
 		if res == nil {
 			continue
@@ -513,10 +538,8 @@ func (c *Cache) recomputeRequiredByDependentsLocked(named map[sharedResultID]str
 		}
 		if changed {
 			// Its own dependents read what it requires now.
-			queue = append(queue, res.depParents...)
-			continue
+			enqueueParents(res)
 		}
-		seen[id] = struct{}{}
 	}
 	return nil
 }
