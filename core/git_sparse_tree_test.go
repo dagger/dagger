@@ -1343,7 +1343,9 @@ func TestGitTreeFilesLoadsContentsByObjectID(t *testing.T) {
 		require.Equal(t, string(want[p]), string(got), p)
 	}
 	_, err = files.Read(ctx, "link.toml")
-	require.Error(t, err, "a symlink's contents are its target, which a loaded file can't give")
+	require.ErrorIs(t, err, ErrGitTreeEntryHasNoContents, "a symlink's contents are its target, which a loaded file can't give")
+	_, err = files.Read(ctx, "no/such/path")
+	require.ErrorIs(t, err, os.ErrNotExist)
 
 	// What was loaded isn't loaded again.
 	require.NoError(t, files.Fetch(ctx, asked))
