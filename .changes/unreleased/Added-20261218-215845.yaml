@@ -1,0 +1,8 @@
+kind: Added
+body: |-
+  The CLI says which engine it is still waiting for, and why, while the engine does not answer
+  When the CLI has been unable to connect to its engine for 10 seconds, it prints `Still waiting for the engine at <scheme>://<host:port> after <time>: <the error of the connection>`, and again at most every 30 seconds while the wait lasts. When the wait ends, its error includes the error of the last connection that failed. Before this, the CLI retried without a word for up to 10 minutes.
+time: 2026-12-18T21:58:45.000000000+00:00
+custom:
+    Author: sipsma
+    PR: "15605"
