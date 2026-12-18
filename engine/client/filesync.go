@@ -198,36 +198,7 @@ func (s FilesyncSource) DiffCopy(stream filesync.FileSync_DiffCopyServer) error 
 		return stream.SendMsg(stat)
 
 	case opts.SearchOpts != nil:
-		if len(keys.keys) > 0 && keys.overlaps(absPath) {
-			return identityDenied()
-		}
-		// Run ripgrep (or grep fallback) on the host
-		results, err := searchHostPath(ctx, absPath, opts.SearchOpts)
-		for _, result := range results {
-			if keys.protected(filepath.Join(absPath, result.FilePath)) {
-				return identityDenied()
-			}
-		}
-		if err != nil {
-			return fmt.Errorf("search: %w", err)
-		}
-		// Without HTML escaping, which would make each <, > and & six bytes.
-		var data bytes.Buffer
-		enc := json.NewEncoder(&data)
-		enc.SetEscapeHTML(false)
-		if err := enc.Encode(results); err != nil {
-			return fmt.Errorf("marshal search results: %w", err)
-		}
-		if data.Len() > maxSearchResultsMessage {
-			// The budgets estimate the results' size; escaping can still
-			// make them too large to send.
-			unit := "lines"
-			if opts.SearchOpts.FilesOnly {
-				unit = "files"
-			}
-			return fmt.Errorf("search: %w", &ripgrep.BudgetError{Unit: unit, MaxBytes: ripgrep.DefaultMaxBytes, Limited: opts.SearchOpts.Limit != nil})
-		}
-		return stream.SendMsg(&filesync.BytesMessage{Data: data.Bytes()})
+		return sendHostSearch(ctx, stream, absPath, opts.SearchOpts, keys)
 
 	case opts.GlobPattern != "":
 		// Walk the directory and match files against the glob pattern
@@ -306,6 +277,39 @@ func (s FilesyncSource) DiffCopy(stream filesync.FileSync_DiffCopyServer) error 
 	}
 }
 
+func sendHostSearch(ctx context.Context, stream filesync.FileSync_DiffCopyServer, absPath string, opts *engine.LocalSearchOpts, keys identityFiles) error {
+	if len(keys.keys) > 0 && keys.overlaps(absPath) {
+		return identityDenied()
+	}
+	// Run ripgrep (or grep fallback) on the host
+	results, err := searchHostPath(ctx, absPath, opts)
+	for _, result := range results {
+		if keys.protected(filepath.Join(absPath, result.FilePath)) {
+			return identityDenied()
+		}
+	}
+	if err != nil {
+		return fmt.Errorf("search: %w", err)
+	}
+	// Without HTML escaping, which would make each <, > and & six bytes.
+	var data bytes.Buffer
+	enc := json.NewEncoder(&data)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(results); err != nil {
+		return fmt.Errorf("marshal search results: %w", err)
+	}
+	if data.Len() > maxSearchResultsMessage {
+		// The budgets estimate the results' size; escaping can still
+		// make them too large to send.
+		unit := "lines"
+		if opts.FilesOnly {
+			unit = "files"
+		}
+		return fmt.Errorf("search: %w", &ripgrep.BudgetError{Unit: unit, MaxBytes: ripgrep.DefaultMaxBytes, Limited: opts.Limit != nil})
+	}
+	return stream.SendMsg(&filesync.BytesMessage{Data: data.Bytes()})
+}
+
 func normalizeLocalImportStat(st *fstypes.Stat) {
 	st.Uid = 0
 	st.Gid = 0
@@ -339,25 +343,8 @@ func (t FilesyncTarget) DiffCopy(stream filesync.FileSend_DiffCopyServer) (rerr 
 	if keys.protected(absPath) || (!opts.IsFileStream && keys.overlaps(absPath)) {
 		return identityDenied()
 	}
-	for _, removePath := range opts.RemovePaths {
-		isDir := strings.HasSuffix(removePath, "/")
-		cleanRemovePath, err := safeLocalExportRemovePath(absPath, removePath)
-		if err != nil {
-			return err
-		}
-		removePath = cleanRemovePath
-		if keys.overlaps(removePath) {
-			return identityDenied()
-		}
-		if isDir {
-			if err := os.RemoveAll(removePath); err != nil {
-				return fmt.Errorf("remove path %s: %w", removePath, err)
-			}
-		} else {
-			if err := os.Remove(removePath); err != nil && !errors.Is(err, os.ErrNotExist) {
-				return fmt.Errorf("remove path %s: %w", removePath, err)
-			}
-		}
+	if err := removeExportPaths(absPath, opts.RemovePaths, keys); err != nil {
+		return err
 	}
 
 	if !opts.IsFileStream {
@@ -489,6 +476,30 @@ func createSyncTargetFile(destParentDir, finalDestPath string, replaceAtomically
 		return nil, nil, err
 	}
 	return f, removeTemp, nil
+}
+
+func removeExportPaths(absPath string, paths []string, keys identityFiles) error {
+	for _, removePath := range paths {
+		isDir := strings.HasSuffix(removePath, "/")
+		cleanRemovePath, err := safeLocalExportRemovePath(absPath, removePath)
+		if err != nil {
+			return err
+		}
+		removePath = cleanRemovePath
+		if keys.overlaps(removePath) {
+			return identityDenied()
+		}
+		if isDir {
+			if err := os.RemoveAll(removePath); err != nil {
+				return fmt.Errorf("remove path %s: %w", removePath, err)
+			}
+		} else {
+			if err := os.Remove(removePath); err != nil && !errors.Is(err, os.ErrNotExist) {
+				return fmt.Errorf("remove path %s: %w", removePath, err)
+			}
+		}
+	}
+	return nil
 }
 
 func safeLocalExportRemovePath(absRoot, removePath string) (string, error) {
