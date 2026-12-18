@@ -57,15 +57,22 @@ func (c *Cache) AttachFollower(ctx context.Context) (detach func(), err error) {
 		}
 	}
 	c.followers.Add(1)
+	// The detach deletes the log through the handle found here, not the
+	// cache's: a close that is cancelled while it waits for operations
+	// releases the cache's handles with this one still running, and a close
+	// that discards doesn't wait at all.
+	pdb := c.pdb
 	var once sync.Once
-	return func() { once.Do(c.detachFollower) }, nil
+	return func() { once.Do(func() { c.detachFollower(pdb) }) }, nil
 }
 
 // detachFollower is an attached follower's detach. The last one's deletes the
-// log, which no follower reads. A cache that is closing or closed keeps its
-// log and its count: the save its close makes is a follower's to read, and
-// the cache's database handles are the close's to release (beginCacheOperation).
-func (c *Cache) detachFollower() {
+// log, which no follower reads, through pdb, the handle the attach found. A
+// cache that is closing or closed keeps its log and its count: the save its
+// close makes is the follower's to read (beginCacheOperation). A detach that
+// is admitted and finds the handle released by a close that didn't wait for it
+// fails to delete the log, which the close's database no longer holds open.
+func (c *Cache) detachFollower(pdb *persistdb.Queries) {
 	op, err := c.beginCacheOperation()
 	if err != nil {
 		return
@@ -73,10 +80,13 @@ func (c *Cache) detachFollower() {
 	defer op.finish(false)
 	c.checkpointMu.Lock()
 	defer c.checkpointMu.Unlock()
-	if c.followers.Add(-1) != 0 || c.sqlDB == nil || c.pdb == nil {
+	if c.followers.Add(-1) != 0 {
 		return
 	}
-	if err := c.pdb.ClearSaveLog(context.Background()); err != nil {
+	if c.testBeforeFollowerLogClear != nil {
+		c.testBeforeFollowerLogClear()
+	}
+	if err := pdb.ClearSaveLog(context.Background()); err != nil {
 		slog.Warn("dagql: clear the save log after the last follower detached", "err", err)
 	}
 }
