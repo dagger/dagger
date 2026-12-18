@@ -3,6 +3,7 @@ package schema
 import (
 	"context"
 	"fmt"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -48,11 +49,13 @@ func planTestRepo(t *testing.T, files, links map[string]string) (*gitutil.GitCLI
 }
 
 // planTestLoader answers the plan's loads from the contents it holds, as the
-// reads by object ID do, and records the list of each load. A read of a file
-// that its own load didn't ask for fails, so a plan that reads what it didn't
-// load doesn't pass as one that skips it.
+// reads by object ID do, records the list of each load, and fails the loads and
+// reads a test names. A read of a file that its own load didn't ask for fails,
+// so a plan that reads what it didn't load doesn't pass as one that skips it.
 type planTestLoader struct {
 	contents map[string]string
+	failLoad func(n int) bool
+	failRead func(p string) bool
 
 	loads int
 	lists [][]string
@@ -62,6 +65,9 @@ type planTestLoader struct {
 func (l *planTestLoader) load(_ context.Context, list []string) (core.GitFileReader, error) {
 	l.loads++
 	l.lists = append(l.lists, list)
+	if l.failLoad != nil && l.failLoad(l.loads) {
+		return nil, fmt.Errorf("load %d: the session was removed", l.loads)
+	}
 	loaded := map[string]bool{}
 	for _, entry := range list {
 		fields := strings.SplitN(entry, " ", 3)
@@ -69,6 +75,9 @@ func (l *planTestLoader) load(_ context.Context, list []string) (core.GitFileRea
 	}
 	return func(_ context.Context, p string) ([]byte, error) {
 		l.reads = append(l.reads, p)
+		if l.failRead != nil && l.failRead(p) {
+			return nil, fmt.Errorf("read %q: the session was removed", p)
+		}
 		if !loaded[p] {
 			return nil, fmt.Errorf("read %q: its load didn't ask for it", p)
 		}
@@ -121,4 +130,124 @@ func TestPlanGitWorkspaceFilesFetchesEveryDangConfigWithTheConfigFiles(t *testin
 		require.Contains(t, asked, p, "the load does not ask for %s", p)
 	}
 	require.NotContains(t, asked, "unrelated/file.txt")
+}
+
+// planTestFiles is a workspace whose config includes another and declares two
+// modules, one with a legacy config and one with an entrypoint that has its
+// own dang.toml, so the plan makes a read of each kind of file it follows.
+func planTestFiles() map[string]string {
+	return map[string]string{
+		"dagger.toml":                  "[[include]]\nsource = \"inc/shared.toml\"\n\n[modules.app]\nsource = \".dagger\"\n\n[modules.mod]\nsource = \"mod\"\n",
+		"inc/shared.toml":              "# an included config\n",
+		"mod/dagger.json":              `{"name": "mod"}`,
+		"mod/main.go":                  "package main\n",
+		".dagger/dagger-module.toml":   "name = \"app\"\n\n[entrypoint]\nkind = \"dang\"\nsource = \"./entrypoint\"\n",
+		".dagger/entrypoint/dang.toml": "dang = \"2.1\"\n\n[imports.Dagger]\ndagger = \"v1.0.0-beta.27\"\n",
+		".dagger/entrypoint/main.dang": "# the entrypoint\n",
+	}
+}
+
+// A failure to load or read a file of the tree fails the plan. A plan that goes
+// on without the file is kept as the plan of its commit for every session, and
+// the build of a session that was removed, which fails when it next reaches for
+// the session, would otherwise end as a plan that left out what it couldn't
+// read, and not as the failure its waiting sessions take over.
+func TestPlanGitWorkspaceFilesFailsWhenAFileCantBeLoaded(t *testing.T) {
+	t.Parallel()
+	git, sha := planTestRepo(t, planTestFiles(), nil)
+	for _, tc := range []struct {
+		name     string
+		failLoad func(int) bool
+		failRead string
+	}{
+		{name: "a load after the configs fails", failLoad: func(n int) bool { return n == 2 }},
+		{name: "the read of the workspace config fails", failRead: "dagger.toml"},
+		{name: "the read of a module's config fails", failRead: "mod/dagger.json"},
+		{name: "the read of an entrypoint's dang.toml fails", failRead: ".dagger/entrypoint/dang.toml"},
+		{name: "the read of an included config fails", failRead: "inc/shared.toml"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			loader := &planTestLoader{contents: planTestFiles(), failLoad: tc.failLoad}
+			if tc.failRead != "" {
+				loader.failRead = func(p string) bool { return p == tc.failRead }
+			}
+			files, err := core.LoadGitTreeFiles(t.Context(), git, sha, loader.load)
+			require.NoError(t, err)
+			planned, err := planGitWorkspaceFiles(t.Context(), files, ".")
+			require.Error(t, err)
+			require.Nil(t, planned, "a plan that failed lists nothing")
+			require.True(t, isGitPlanLoadError(err), "%v", err)
+			if tc.failRead != "" {
+				require.Contains(t, loader.reads, tc.failRead, "the plan reached the read that fails")
+			} else {
+				require.GreaterOrEqual(t, loader.loads, 2, "the plan reached the load that fails")
+			}
+		})
+	}
+}
+
+// What the plan skips is a path the tree has no contents for, and a config it
+// can't parse: the rest of its files are still planned.
+func TestPlanGitWorkspaceFilesSkipsWhatHasNoContents(t *testing.T) {
+	t.Parallel()
+	without := func(p string) map[string]string {
+		files := planTestFiles()
+		delete(files, p)
+		return files
+	}
+	badInclude := planTestFiles()
+	badInclude["inc/shared.toml"] = "[[[ not toml"
+	for _, tc := range []struct {
+		name         string
+		files, links map[string]string
+		planned      []string
+		notPlanned   []string
+	}{
+		{
+			name:    "every file loads",
+			files:   planTestFiles(),
+			planned: []string{"dagger.toml", "inc/shared.toml", "mod/dagger.json", ".dagger/dagger-module.toml"},
+		},
+		{
+			name:       "an included config that is a symlink",
+			files:      without("inc/shared.toml"),
+			links:      map[string]string{"inc/shared.toml": "../mod/dagger.json"},
+			planned:    []string{"dagger.toml", "mod/dagger.json", ".dagger/dagger-module.toml"},
+			notPlanned: []string{"inc/shared.toml"},
+		},
+		{
+			name:       "an included config the tree doesn't have",
+			files:      without("inc/shared.toml"),
+			planned:    []string{"dagger.toml", "mod/dagger.json", ".dagger/dagger-module.toml"},
+			notPlanned: []string{"inc/shared.toml"},
+		},
+		{
+			name:    "an included config that doesn't parse",
+			files:   badInclude,
+			planned: []string{"dagger.toml", "inc/shared.toml", "mod/dagger.json", ".dagger/dagger-module.toml"},
+		},
+		{
+			name:    "a module's config that is a symlink",
+			files:   without("mod/dagger.json"),
+			links:   map[string]string{"mod/dagger.json": "main.go"},
+			planned: []string{"dagger.toml", "inc/shared.toml", ".dagger/dagger-module.toml"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			git, sha := planTestRepo(t, tc.files, tc.links)
+			loader := &planTestLoader{contents: maps.Clone(tc.files)}
+			files, err := core.LoadGitTreeFiles(t.Context(), git, sha, loader.load)
+			require.NoError(t, err)
+			planned, err := planGitWorkspaceFiles(t.Context(), files, ".")
+			require.NoError(t, err)
+			for _, p := range tc.planned {
+				require.Contains(t, planned, p)
+			}
+			for _, p := range tc.notPlanned {
+				require.NotContains(t, planned, p)
+			}
+		})
+	}
 }

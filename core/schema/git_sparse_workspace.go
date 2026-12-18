@@ -2,8 +2,10 @@ package schema
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"maps"
+	"os"
 	"path"
 	"path/filepath"
 	"slices"
@@ -129,8 +131,12 @@ func (s *gitSchema) sparseWorkspaceTree(ctx context.Context, parent dagql.Object
 //
 // The plan only decides how much of a run avoids the full checkout. Every read
 // checks by itself whether the sparse tree holds what it selects, so a file
-// this misses makes that read slower, not wrong; and a config this can't parse
-// is left for module loading to report.
+// this misses makes that read slower, not wrong. It skips a path the tree has no
+// contents for (a symlink, a submodule, a file the tree doesn't have), and a
+// config it can't parse, which is left for module loading to report. A failure
+// to load or read a file fails the plan (gitPlanLoadError).
+//
+//nolint:gocyclo // visits workspace configs, includes, and local module graphs in one pass; the metric counts the nested closures together
 func planGitWorkspaceFiles(ctx context.Context, files *core.GitTreeFiles, cwd string) ([]string, error) {
 	configNames := []string{
 		workspace.ConfigFileName,
@@ -163,19 +169,22 @@ func planGitWorkspaceFiles(ctx context.Context, files *core.GitTreeFiles, cwd st
 	}
 
 	visited := map[string]struct{}{}
-	var visitModule func(dir string)
-	visitModule = func(dir string) {
+	var visitModule func(dir string) error
+	visitModule = func(dir string) error {
 		dir = path.Clean(dir)
 		if _, seen := visited[dir]; seen || !filepath.IsLocal(dir) {
-			return
+			return nil
 		}
 		visited[dir] = struct{}{}
 		src, err := gitWorkspaceModuleConfig(ctx, files, dir)
+		if isGitPlanLoadError(err) {
+			return err
+		}
 		if src == nil {
 			if err != nil {
 				slog.Debug("sparse workspace tree: skipping module config", "dir", dir, "error", err)
 			}
-			return
+			return nil
 		}
 		selected, err := files.Tree.SelectedFiles("", layercopy.Filter{Include: moduleSourceContextIncludes(src)})
 		if err != nil {
@@ -185,53 +194,99 @@ func planGitWorkspaceFiles(ctx context.Context, files *core.GitTreeFiles, cwd st
 			planned[p] = struct{}{}
 		}
 		for _, dep := range gitWorkspaceModuleLocalDeps(src) {
-			visitModule(path.Join(dir, dep))
+			if err := visitModule(path.Join(dir, dep)); err != nil {
+				return err
+			}
 		}
+		return nil
 	}
-	visitConfig := func(file string) *workspace.Config {
+	visitConfig := func(file string) (*workspace.Config, error) {
 		// An included config can have any name, so it may not be fetched yet.
-		if err := files.Fetch(ctx, []string{file}); err != nil {
-			slog.Debug("sparse workspace tree: skipping workspace config", "file", file, "error", err)
-			return nil
+		data, err := readGitPlanFile(ctx, files, file)
+		if isGitPlanLoadError(err) {
+			return nil, err
 		}
-		data, err := files.Read(ctx, file)
 		if err != nil {
-			return nil
+			slog.Debug("sparse workspace tree: skipping workspace config", "file", file, "error", err)
+			return nil, nil
 		}
 		planned[file] = struct{}{}
 		dir := path.Dir(file)
 		cfg, err := workspace.ParseConfigAt(ctx, data, dir)
 		if err != nil {
 			slog.Debug("sparse workspace tree: skipping workspace config", "file", file, "error", err)
+			return nil, nil
+		}
+		visitSource := func(source string) error {
+			if source != "" && workspace.IsLocalRef(source, "") {
+				return visitModule(workspace.ResolveModuleEntrySource(dir, source))
+			}
 			return nil
 		}
-		visitSource := func(source string) {
-			if source != "" && workspace.IsLocalRef(source, "") {
-				visitModule(workspace.ResolveModuleEntrySource(dir, source))
+		for _, name := range slices.Sorted(maps.Keys(cfg.Modules)) {
+			if err := visitSource(cfg.Modules[name].Source); err != nil {
+				return nil, err
 			}
 		}
-		for _, name := range slices.Sorted(maps.Keys(cfg.Modules)) {
-			visitSource(cfg.Modules[name].Source)
-		}
 		for _, name := range slices.Sorted(maps.Keys(cfg.SDKs)) {
-			visitSource(cfg.SDKs[name].Module)
+			if err := visitSource(cfg.SDKs[name].Module); err != nil {
+				return nil, err
+			}
 		}
 		for _, envName := range slices.Sorted(maps.Keys(cfg.Env)) {
 			env := cfg.Env[envName]
 			for _, name := range slices.Sorted(maps.Keys(env.Modules)) {
-				visitSource(env.Modules[name].Source)
+				if err := visitSource(env.Modules[name].Source); err != nil {
+					return nil, err
+				}
 			}
 		}
-		return cfg
+		return cfg, nil
 	}
-	if cfg := visitConfig(ws.ConfigFile); cfg != nil {
+	cfg, err := visitConfig(ws.ConfigFile)
+	if err != nil {
+		return nil, err
+	}
+	if cfg != nil {
 		for _, include := range cfg.Include {
 			if workspace.IsLocalRef(include.Source, "") {
-				visitConfig(workspace.ResolveModuleEntrySource(path.Dir(ws.ConfigFile), include.Source))
+				if _, err := visitConfig(workspace.ResolveModuleEntrySource(path.Dir(ws.ConfigFile), include.Source)); err != nil {
+					return nil, err
+				}
 			}
 		}
 	}
 	return slices.Sorted(maps.Keys(planned)), nil
+}
+
+// gitPlanLoadError is a failure to load or read a file the plan asked for. It
+// fails the plan, for two reasons. A plan that goes on without the file is kept
+// as the plan of its commit, so every later session at the commit takes the slow
+// path for what it missed. And the load runs under the session that started the
+// build: when that session is removed, the build has to fail for the sessions
+// waiting on it to take it over (joinGitSparseTreeBuild).
+type gitPlanLoadError struct{ err error }
+
+func (e *gitPlanLoadError) Error() string { return e.err.Error() }
+func (e *gitPlanLoadError) Unwrap() error { return e.err }
+
+func isGitPlanLoadError(err error) bool {
+	var loadErr *gitPlanLoadError
+	return errors.As(err, &loadErr)
+}
+
+// readGitPlanFile loads a file of the tree and reads it. Its error is a
+// gitPlanLoadError, unless the path has no contents to read, which the plan
+// skips: the tree doesn't have it, or it is a symlink or a submodule.
+func readGitPlanFile(ctx context.Context, files *core.GitTreeFiles, p string) ([]byte, error) {
+	if err := files.Fetch(ctx, []string{p}); err != nil {
+		return nil, &gitPlanLoadError{err}
+	}
+	data, err := files.Read(ctx, p)
+	if err != nil && !errors.Is(err, os.ErrNotExist) && !errors.Is(err, core.ErrGitTreeEntryHasNoContents) {
+		return nil, &gitPlanLoadError{err}
+	}
+	return data, err
 }
 
 // gitWorkspaceModuleLocalDeps returns the sources a module's config names that
@@ -262,7 +317,7 @@ func gitWorkspaceModuleConfig(ctx context.Context, files *core.GitTreeFiles, dir
 		if !files.Has(file) {
 			continue
 		}
-		data, err := files.Read(ctx, file)
+		data, err := readGitPlanFile(ctx, files, file)
 		if err != nil {
 			return nil, err
 		}
@@ -272,10 +327,7 @@ func gitWorkspaceModuleConfig(ctx context.Context, files *core.GitTreeFiles, dir
 		}
 		if src.NativeManifest {
 			dangConfigPath := path.Join(dir, dangv2.ConfigFilename)
-			if err := files.Fetch(ctx, []string{dangConfigPath}); err != nil {
-				return nil, err
-			}
-			dangConfig, err := files.Read(ctx, dangConfigPath)
+			dangConfig, err := readGitPlanFile(ctx, files, dangConfigPath)
 			if err != nil {
 				return nil, err
 			}
@@ -287,11 +339,7 @@ func gitWorkspaceModuleConfig(ctx context.Context, files *core.GitTreeFiles, dir
 		entrypointDeps, err := entrypointDangDependenciesFrom(src.Entrypoint,
 			func(p string) (bool, error) { return files.Has(path.Join(dir, p)), nil },
 			func(p string) ([]byte, error) {
-				p = path.Join(dir, p)
-				if err := files.Fetch(ctx, []string{p}); err != nil {
-					return nil, err
-				}
-				return files.Read(ctx, p)
+				return readGitPlanFile(ctx, files, path.Join(dir, p))
 			})
 		if err != nil {
 			return nil, err

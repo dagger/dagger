@@ -79,6 +79,11 @@ type GitFilesLoader func(ctx context.Context, files []string) (GitFileReader, er
 // loaded, by its path.
 type GitFileReader func(ctx context.Context, path string) ([]byte, error)
 
+// ErrGitTreeEntryHasNoContents is the error of reading a symlink or a submodule
+// of a GitTreeFiles: a file's contents are what a loaded file gives, which a
+// symlink's target and a submodule's commit are not.
+var ErrGitTreeEntryHasNoContents = errors.New("has no contents to read")
+
 // GitTreeFiles is a commit's tree: every path and object ID is known from its
 // listing, and file contents are loaded by object ID when asked for (Fetch),
 // from the repository's cached reads of those objects (GitFilesLoader), so a
@@ -200,7 +205,7 @@ func (files *GitTreeFiles) Named(names ...string) []string {
 // in the order of a read of the same files (GitSparseReadFiles), so a commit
 // that changes none of them sends the same list as the commit before it. A path
 // the tree doesn't have needs nothing. A symlink's contents are its target,
-// which a loaded file can't give, so it has none to load, and Read of it fails.
+// which a loaded file can't give, so it has none to load.
 //
 // It holds only the files asked for, never an attribute file, so none is
 // converted as a checkout converts it: Read gives the bytes of the object.
@@ -235,10 +240,17 @@ func (files *GitTreeFiles) Fetch(ctx context.Context, paths []string) error {
 	return nil
 }
 
-// Read returns a file's contents as Git stores them, after Fetch.
+// Read returns a file's contents as Git stores them, after Fetch. It fails with
+// os.ErrNotExist for a path the tree doesn't have, and with
+// ErrGitTreeEntryHasNoContents for a symlink or a submodule, which Fetch skips.
+// Any other error is a failure to load or read the file.
 func (files *GitTreeFiles) Read(ctx context.Context, p string) ([]byte, error) {
-	if _, ok := files.entries[p]; !ok {
+	entry, ok := files.entries[p]
+	if !ok {
 		return nil, fmt.Errorf("read %q: %w", p, os.ErrNotExist)
+	}
+	if entry.mode == gitModeGitlink || entry.mode == gitModeSymlink {
+		return nil, fmt.Errorf("read %q: %w", p, ErrGitTreeEntryHasNoContents)
 	}
 	read, ok := files.readers[p]
 	if !ok {
