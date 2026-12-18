@@ -450,7 +450,7 @@ func TestGitTreeFilesAsksOnlyAboutTheObjectsItFetches(t *testing.T) {
 		return out
 	}
 
-	files, err := loadGitTreeFiles(ctx, &RemoteGitRepository{URL: &gitutil.GitURL{Scheme: "file", Path: mirror}}, git, sha)
+	files, err := LoadGitTreeFiles(ctx, &RemoteGitRepository{URL: &gitutil.GitURL{Scheme: "file", Path: mirror}}, git, sha)
 	require.NoError(t, err)
 	require.True(t, files.Has("dir/also-missing.txt"))
 	for _, c := range commands() {
@@ -557,7 +557,7 @@ func TestGitSparseTreeFilesHaveTheirObjectTimes(t *testing.T) {
 	sha := gitMirrorTestRun(t, source, "rev-parse", "HEAD")
 
 	git := gitutil.NewGitCLI(gitutil.WithGitDir(filepath.Join(source, ".git")))
-	files, err := loadGitTreeFiles(ctx, &RemoteGitRepository{URL: &gitutil.GitURL{Scheme: "file", Path: source}}, git, sha)
+	files, err := LoadGitTreeFiles(ctx, &RemoteGitRepository{URL: &gitutil.GitURL{Scheme: "file", Path: source}}, git, sha)
 	require.NoError(t, err)
 	root := t.TempDir()
 	manifest, err := files.writeSparseTree(ctx, root, []string{"a.txt", "dir/deeper/c.txt"})

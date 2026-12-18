@@ -68,7 +68,9 @@ type gitTreeEntry struct {
 	oid  string
 }
 
-func loadGitTreeFiles(ctx context.Context, repo *RemoteGitRepository, git *gitutil.GitCLI, sha string) (*GitTreeFiles, error) {
+// LoadGitTreeFiles lists the commit sha's tree in the blobless mirror git
+// reads, without fetching any file's contents. Fetch gets them through repo.
+func LoadGitTreeFiles(ctx context.Context, repo *RemoteGitRepository, git *gitutil.GitCLI, sha string) (*GitTreeFiles, error) {
 	listing, err := git.Run(ctx, "ls-tree", "-r", "-z", "--full-tree", sha)
 	if err != nil {
 		return nil, fmt.Errorf("list tree: %w", err)
@@ -585,7 +587,7 @@ func (ref *RemoteGitRef) buildSparseTree(
 		var written *GitTreeFiles
 		var manifest []byte
 		err := repo.mount(ctx, 1, false, []GitRefBackend{ref}, func(ctx context.Context, git *gitutil.GitCLI) error {
-			files, err := loadGitTreeFiles(ctx, repo, git, ref.SHA)
+			files, err := LoadGitTreeFiles(ctx, repo, git, ref.SHA)
 			if err != nil {
 				return err
 			}
