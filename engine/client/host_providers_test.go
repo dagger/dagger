@@ -31,6 +31,12 @@ func (*testGitSource) GetCredential(_ context.Context, req *git.GitCredentialReq
 type testRegistrySource struct{ auth.UnimplementedAuthServer }
 
 func (*testRegistrySource) Credentials(_ context.Context, req *auth.CredentialsRequest) (*auth.CredentialsResponse, error) {
+	if req.Host == "public.example" {
+		return &auth.CredentialsResponse{}, nil
+	}
+	if req.Host == "incomplete.example" {
+		return &auth.CredentialsResponse{Username: "registry-user"}, nil
+	}
 	if req.Host == "registry-1.docker.io" {
 		return &auth.CredentialsResponse{Secret: "hub-token"}, nil
 	}
@@ -72,6 +78,11 @@ func TestHostProviderSockets(t *testing.T) {
 	hub, err := registryClient.GetRegistryCredential(ctx, &streams.RegistryCredentialRequest{Host: "docker.io", Repository: "library/alpine"})
 	require.NoError(t, err)
 	require.Equal(t, "hub-token", hub.Password)
+
+	_, err = registryClient.GetRegistryCredential(ctx, &streams.RegistryCredentialRequest{Host: "public.example"})
+	require.Equal(t, codes.NotFound, status.Code(err))
+	_, err = registryClient.GetRegistryCredential(ctx, &streams.RegistryCredentialRequest{Host: "incomplete.example"})
+	require.Equal(t, codes.Unauthenticated, status.Code(err))
 
 	// Only the selected credential protocol is available on each connection.
 	_, err = streams.NewGitHTTPAuthClient(registryConn).GetGitCredential(ctx, gitReq)

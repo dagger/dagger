@@ -12,6 +12,7 @@ import (
 	serverresolver "github.com/dagger/dagger/engine/server/resolver"
 	"github.com/distribution/reference"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
@@ -102,11 +103,18 @@ func WithRegistryAuth(ctx context.Context, transport serverresolver.RegistryTran
 			destination = domain
 		}
 		var cred *streams.RegistryCredential
+		var anonymous bool
 		err := provider.Self().lookup(ctx, func(ctx context.Context, cc grpc.ClientConnInterface) error {
 			var err error
 			cred, err = streams.NewContainerRegistryAuthClient(cc).GetRegistryCredential(ctx, &streams.RegistryCredentialRequest{Host: destination, Repository: reference.Path(named), Push: push})
+			// Only the credential RPC may signal that a pull can proceed
+			// anonymously. A failure to start or reach the provider is fatal.
+			anonymous = !push && status.Code(err) == codes.NotFound
 			return err
 		})
+		if anonymous {
+			return "", "", nil
+		}
 		if err != nil {
 			return "", "", fmt.Errorf("registry credential lookup failed (%s)", status.Code(err))
 		}

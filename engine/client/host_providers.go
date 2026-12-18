@@ -65,6 +65,10 @@ func (p *hostRegistryAuth) GetRegistryCredential(ctx context.Context, req *strea
 		host = "registry-1.docker.io"
 	}
 	res, err := p.source.Credentials(ctx, &auth.CredentialsRequest{Host: host})
+	// Docker returns an empty record when the registry is not configured.
+	if err == nil && res != nil && res.GetSecret() == "" && res.GetUsername() == "" {
+		return nil, status.Error(codes.NotFound, "no credentials configured for this registry")
+	}
 	if err != nil || res.GetSecret() == "" {
 		return nil, status.Error(codes.Unauthenticated, "registry credentials unavailable")
 	}
