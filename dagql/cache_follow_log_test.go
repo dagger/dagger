@@ -260,7 +260,7 @@ func TestTheSaveLogNamesEveryKindOfUnit(t *testing.T) {
 	require.NoError(t, cloud.writeSaveLog(ctx, cloud.pdb.WithTx(tx), &snapshot, true))
 	require.NoError(t, tx.Commit())
 
-	slot := func(base, plan string) string { return persistdb.SaveLogSlotKey(base, plan) }
+	slot := persistdb.SaveLogSlotKey
 	require.Equal(t, []persistdb.SaveLogRow{
 		{Seq: 1, Kind: persistdb.SaveLogSave},
 		{Seq: 1, Kind: persistdb.SaveLogResult, ID: 1, Gone: true},

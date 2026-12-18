@@ -230,6 +230,11 @@ func (c *Cache) CatchUpFollower(ctx context.Context) error {
 	if !c.follower {
 		return errors.New("catch up: the cache is not a follower")
 	}
+	op, err := c.beginCacheOperation()
+	if err != nil {
+		return fmt.Errorf("catch up: %w", err)
+	}
+	defer op.finish(false)
 	units, rows, to, err := c.readFollowedUnits(ctx)
 	if err != nil || units == nil {
 		return err
@@ -304,6 +309,8 @@ func (c *Cache) readFollowedUnits(ctx context.Context) (*followedUnits, *followe
 // pool) is taken again, all in one hold of the graph lock. It returns the
 // entries a restore indexes by their recipe once the lock is released, and
 // the offers it settles.
+//
+//nolint:gocyclo // one pass over the kinds of unit a save names; split by kind it would hide the order they must be applied in
 func (c *Cache) applyFollowedUnits(ctx context.Context, units *followedUnits, rows *followedRows) (indexed map[sharedResultID]struct{}, finalOffers []restoredFinalOffer, _ error) {
 	importRunID := c.nextImportRunID()
 	plans := rows.plans
