@@ -28,7 +28,7 @@ func TestConcurrentFirstUse(t *testing.T) {
 	}
 	close(start)
 	group.Wait()
-	saved, err := readKey(path)
+	saved, err := readDefault(path)
 	require.NoError(t, err)
 	for i, key := range keys {
 		require.NoError(t, errs[i])
@@ -112,4 +112,47 @@ func TestInvalidIdentityIsNeverReplaced(t *testing.T) {
 		require.NoError(t, err)
 		require.True(t, key.Equal(saved))
 	}
+}
+
+func TestConfiguredIdentityErrorsRedactPath(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "SINGLE_LINE_SECRET")
+	t.Setenv("DAGGER_IDENTITY", path)
+	for _, create := range []bool{false, true} {
+		if create {
+			require.NoError(t, os.WriteFile(path, []byte("invalid"), 0600))
+		}
+		_, err := Load()
+		require.ErrorContains(t, err, "DAGGER_IDENTITY")
+		require.NotContains(t, err.Error(), "SINGLE_LINE_SECRET")
+	}
+}
+
+func TestDefaultIdentityRequiresPrivateStorage(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Unix permissions")
+	}
+	dir := t.TempDir()
+	path := filepath.Join(dir, "identity")
+	real := filepath.Join(t.TempDir(), "identity")
+	original, err := loadOrCreate(real)
+	require.NoError(t, err)
+	require.NoError(t, os.Symlink(real, path))
+	_, err = loadOrCreate(path)
+	require.ErrorContains(t, err, "regular identity file")
+	t.Setenv("DAGGER_IDENTITY", path)
+	mounted, err := Load()
+	require.NoError(t, err)
+	require.True(t, original.Equal(mounted))
+	link := filepath.Join(t.TempDir(), "dagger")
+	require.NoError(t, os.Symlink(filepath.Dir(real), link))
+	_, err = loadOrCreate(filepath.Join(link, "identity"))
+	require.ErrorContains(t, err, "identity directory")
+	insecure := t.TempDir()
+	require.NoError(t, os.Chmod(insecure, 0777))
+	_, err = loadOrCreate(filepath.Join(insecure, "identity"))
+	require.ErrorContains(t, err, "identity directory")
+	require.NoFileExists(t, filepath.Join(insecure, "identity"))
+	require.NoError(t, os.Chmod(filepath.Dir(real), 0770))
+	_, err = loadOrCreate(real)
+	require.ErrorContains(t, err, "identity directory")
 }
