@@ -9,6 +9,7 @@ import (
 
 	"github.com/adrg/xdg"
 	"github.com/dagger/dagger/engine/slog"
+	"github.com/gofrs/flock"
 )
 
 // StableIDFileName is the name of the filesync cache ID file.
@@ -40,19 +41,39 @@ func internalGetStableID(parentDirPath string) (string, error) {
 		return "", fmt.Errorf("failed to read filesync cache ID: %w", err)
 	}
 
-	// Keep the existing cache on upgrade. An older CLI can recreate the
-	// old file, so always prefer the new name when both exist.
+	return initFilesyncCacheID(parentDirPath)
+}
+
+// Serialize migration and creation. An older CLI may recreate stable_client_id
+// as soon as the first migration moves it.
+func initFilesyncCacheID(parentDirPath string) (string, error) {
+	if err := os.MkdirAll(parentDirPath, 0o700); err != nil {
+		return "", fmt.Errorf("failed to create parent directory: %w", err)
+	}
+
+	stableIDPath := filepath.Join(parentDirPath, StableIDFileName)
 	legacyPath := filepath.Join(parentDirPath, legacyStableIDFileName)
+	lock := flock.New(stableIDPath + ".lock")
+	if err := lock.Lock(); err != nil {
+		// A read-only state directory can still supply the original ID.
+		if id, readErr := os.ReadFile(legacyPath); readErr == nil {
+			return string(id), nil
+		}
+		return "", fmt.Errorf("failed to lock filesync cache ID: %w", err)
+	}
+	defer lock.Unlock()
+
+	// Another CLI may have finished the upgrade while we waited.
+	if id, err := os.ReadFile(stableIDPath); err == nil {
+		return string(id), nil
+	} else if !os.IsNotExist(err) {
+		return "", fmt.Errorf("failed to read filesync cache ID: %w", err)
+	}
 	if id, err := os.ReadFile(legacyPath); err == nil {
-		// The existing ID still works if the state directory is read-only.
 		_ = os.Rename(legacyPath, stableIDPath)
 		return string(id), nil
 	} else if !os.IsNotExist(err) {
 		return "", fmt.Errorf("failed to read legacy filesync cache ID: %w", err)
-	}
-
-	if err := os.MkdirAll(parentDirPath, 0o700); err != nil {
-		return "", fmt.Errorf("failed to create parent directory: %w", err)
 	}
 
 	tmpFile, err := os.CreateTemp(parentDirPath, StableIDFileName)
@@ -65,14 +86,6 @@ func internalGetStableID(parentDirPath string) (string, error) {
 	stableID := rand.Text()
 	if _, err := tmpFile.WriteString(stableID); err != nil {
 		return "", fmt.Errorf("failed to write filesync cache ID: %w", err)
-	}
-
-	// A concurrent upgrade can move the ID between the two reads above.
-	// Check once more before publishing a new ID.
-	if id, err := os.ReadFile(stableIDPath); err == nil {
-		return string(id), nil
-	} else if !os.IsNotExist(err) {
-		return "", fmt.Errorf("failed to read filesync cache ID: %w", err)
 	}
 
 	if err := os.Rename(tmpFile.Name(), stableIDPath); err != nil {

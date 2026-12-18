@@ -57,3 +57,23 @@ func TestFilesyncCacheIDConcurrentUpgrade(t *testing.T) {
 		})
 	}
 }
+
+func TestFilesyncCacheIDDelayedUpgrade(t *testing.T) {
+	dir := t.TempDir()
+	old := filepath.Join(dir, legacyStableIDFileName)
+	require.NoError(t, os.WriteFile(old, []byte("original"), 0o600))
+
+	// Two new CLIs miss the new file. The first completes the migration.
+	first, err := initFilesyncCacheID(dir)
+	require.NoError(t, err)
+	require.Equal(t, "original", first)
+
+	// An old CLI recreates the old file before the second CLI resumes.
+	require.NoError(t, os.WriteFile(old, []byte("replacement"), 0o600))
+	second, err := initFilesyncCacheID(dir)
+	require.NoError(t, err)
+	require.Equal(t, first, second)
+	stored, err := os.ReadFile(filepath.Join(dir, StableIDFileName))
+	require.NoError(t, err)
+	require.Equal(t, first, string(stored))
+}
