@@ -331,6 +331,11 @@ func engineConnectionParams(params client.Params) (client.Params, error) {
 		return params, errors.New("--profile-ebpf needs --profile")
 	}
 	params.ProfileEBPF = slices.Clone(profileEBPFFlag)
+	if useProviderSettings {
+		if err := applyProviderDefaults(&params); err != nil {
+			return params, err
+		}
+	}
 	return params, nil
 }
 

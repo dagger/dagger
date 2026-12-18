@@ -21,7 +21,11 @@ func (*GitHTTPAuthProvider) TypeDescription() string {
 }
 
 // ContainerRegistryAuthProvider answers registry challenges for one pull or push.
-type ContainerRegistryAuthProvider struct{ ProviderSocket }
+type ContainerRegistryAuthProvider struct {
+	ProviderSocket
+	// Fallback checks session credentials for the destination before using this socket.
+	Fallback bool
+}
 
 // ProviderSocket retains the socket, including its session dependencies.
 type ProviderSocket struct{ Socket dagql.ObjectResult[*Socket] }
@@ -34,6 +38,7 @@ func (*ContainerRegistryAuthProvider) TypeDescription() string {
 }
 
 type persistedProviderPayload struct {
+	Fallback       bool   `json:"fallback,omitempty"`
 	SocketResultID uint64 `json:"socketResultID,omitempty"`
 }
 
@@ -42,11 +47,19 @@ var _ dagql.PersistedObjectDecoder = (*GitHTTPAuthProvider)(nil)
 var _ dagql.HasDependencyResults = (*GitHTTPAuthProvider)(nil)
 
 func (p *ProviderSocket) EncodePersistedObject(ctx context.Context, enc *dagql.PersistEncodeContext) (dagql.PersistedObjectEncoding, error) {
+	return p.encodeSocket(enc, false)
+}
+
+func (p *ContainerRegistryAuthProvider) EncodePersistedObject(_ context.Context, enc *dagql.PersistEncodeContext) (dagql.PersistedObjectEncoding, error) {
+	return p.encodeSocket(enc, p.Fallback)
+}
+
+func (p *ProviderSocket) encodeSocket(enc *dagql.PersistEncodeContext, fallback bool) (dagql.PersistedObjectEncoding, error) {
 	id, err := encodePersistedObjectRef(enc, p.Socket, "provider socket")
 	if err != nil {
 		return dagql.PersistedObjectEncoding{}, err
 	}
-	return encodePersistedObjectPayload(persistedProviderPayload{SocketResultID: id})
+	return encodePersistedObjectPayload(persistedProviderPayload{SocketResultID: id, Fallback: fallback})
 }
 
 func (*GitHTTPAuthProvider) DecodePersistedObject(ctx context.Context, dec *dagql.PersistDecodeContext, payload json.RawMessage) (dagql.Typed, error) {
@@ -58,11 +71,15 @@ func (*GitHTTPAuthProvider) DecodePersistedObject(ctx context.Context, dec *dagq
 }
 
 func (*ContainerRegistryAuthProvider) DecodePersistedObject(ctx context.Context, dec *dagql.PersistDecodeContext, payload json.RawMessage) (dagql.Typed, error) {
-	sock, err := decodeProviderSocket(ctx, dec, payload)
+	var persisted persistedProviderPayload
+	if err := json.Unmarshal(payload, &persisted); err != nil {
+		return nil, fmt.Errorf("decode registry provider: %w", err)
+	}
+	sock, err := persisted.socket(ctx, dec)
 	if err != nil {
 		return nil, err
 	}
-	return &ContainerRegistryAuthProvider{sock}, nil
+	return &ContainerRegistryAuthProvider{ProviderSocket: sock, Fallback: persisted.Fallback}, nil
 }
 
 func decodeProviderSocket(ctx context.Context, dec *dagql.PersistDecodeContext, payload json.RawMessage) (ProviderSocket, error) {
@@ -70,6 +87,10 @@ func decodeProviderSocket(ctx context.Context, dec *dagql.PersistDecodeContext, 
 	if err := json.Unmarshal(payload, &persisted); err != nil {
 		return ProviderSocket{}, fmt.Errorf("decode persisted provider payload: %w", err)
 	}
+	return persisted.socket(ctx, dec)
+}
+
+func (persisted persistedProviderPayload) socket(ctx context.Context, dec *dagql.PersistDecodeContext) (ProviderSocket, error) {
 	sock, err := loadPersistedObjectResultByResultID[*Socket](ctx, dec, persisted.SocketResultID, "provider socket")
 	return ProviderSocket{Socket: sock}, err
 }

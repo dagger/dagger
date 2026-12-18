@@ -20,6 +20,10 @@ type HostProviders map[string]func(*grpc.Server)
 
 func ProviderURL(name string) string { return "dagger-provider://" + name }
 
+// Configured credentials are inputs to this session. They must never
+// replace the local endpoints that Host.providers exposes.
+func DefaultProviderURL(name string) string { return "dagger-provider://default/" + name }
+
 // DialHostProvider gives each connection its own server. Never serve the
 // session's gRPC server here: its other attachables are private to the client.
 func DialHostProvider(ctx context.Context, register func(*grpc.Server)) net.Conn {

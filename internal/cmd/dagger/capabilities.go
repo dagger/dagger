@@ -17,6 +17,7 @@ type commandCapability string
 
 const (
 	mayCallEngine           commandCapability = "MayCallEngine"
+	maySelectProviders      commandCapability = "MaySelectProviders"
 	maySelectWorkspace      commandCapability = "MaySelectWorkspace"
 	mayReadWorkspaceConfig  commandCapability = "MayReadWorkspaceConfig"
 	mayWriteWorkspaceConfig commandCapability = "MayWriteWorkspaceConfig"
@@ -294,6 +295,17 @@ func init() {
 	} {
 		setCommandCapabilities(cmd, mayCallEngine, maySelectWorkspace, mayReadWorkspaceConfig, mayRenderPipeline)
 	}
+	// Only commands that run user code or serve the API select providers.
+	// In particular, VM management always targets the original host.
+	for _, cmd := range []*cobra.Command{
+		checksCmd, generateCmd, startCmd, agentCmd, shellCmd, scriptCmd, workspaceExecCmd,
+		apiCallCmd.Command(), callModCmd.Command(), callCoreCmd.Command(),
+		apiQueryCmd, queryCmd, apiWithSessionCmd, runCmd, apiListenCmd, listenCmd,
+		apiSessionCmd, sessionAliasCmd, mcpCmd,
+	} {
+		setCommandCapabilities(cmd, maySelectProviders)
+	}
+
 	// 'dagger trace' reads the engine's retained telemetry store before
 	// falling back to Cloud, without selecting a workspace. The 'dagger
 	// cloud' trace commands read Cloud only and never call the engine.

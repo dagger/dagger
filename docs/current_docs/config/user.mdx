@@ -61,6 +61,38 @@ leave_old_engines = true
 
 The `DAGGER_LEAVE_OLD_ENGINE` environment variable, when set, takes precedence over this setting. The setting takes precedence over the `cleanup` parameter of an `image://` engine URL.
 
+## Default providers
+
+Default providers apply to commands that run pipelines or serve the Dagger API.
+Other commands ignore these settings.
+Set only the keys you need.
+
+```toml
+[providers]
+mac = "tcp://127.0.0.1:4242"
+git-auth = "unix:///run/dagger/git.sock"
+registry-auth = "unix:///run/dagger/registry.sock"
+```
+
+The CLI connects to the socket on first use. Each socket must serve the corresponding Dagger provider protocol.
+Use a trusted Unix socket or a secure tunnel. TCP alone does not authenticate the provider or encrypt traffic.
+A Mac provider receives commands, files, secrets, and any access you give those commands to Dagger.
+
+To override a setting for one session, use `--mac-provider`, `--git-auth-provider`, or `--registry-auth-provider`.
+This example uses a tunnel on the CI runner.
+
+```shell
+dagger --mac-provider tcp://127.0.0.1:4242 check
+```
+
+An explicit provider in an API call takes precedence.
+Otherwise, Dagger uses credentials from `withRegistryAuth` for the target registry.
+It calls the default registry provider only if the session has no credentials for that registry.
+Nested clients on the Mac provisioning route inherit the Mac default. They do not inherit access to credential sockets.
+The Mac socket supports commands and terminals. It does not support desktop access or VM management.
+`host.providers()` exposes only the client's own providers. It does not forward configured defaults or `DAGGER_MAC_HOST`.
+A host policy blocks provider sockets.
+
 ## Stop timeout
 
 When you interrupt a run (Ctrl-C, or SIGTERM to the CLI), Dagger sends SIGTERM to its running services and execs, and SIGKILL to any still running after the stop timeout. A second interrupt sends SIGKILL at once. The stop timeout is 10 seconds by default. To change it, set a duration:

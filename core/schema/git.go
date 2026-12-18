@@ -68,7 +68,7 @@ func (s *gitSchema) Install(srv *dagql.Server) {
 	}.Install(srv)
 
 	dagql.Fields[*core.Query]{
-		dagql.NodeFunc("git", s.git).
+		dagql.NodeFuncWithDynamicInputs("git", s.git, defaultGitAuth).
 			WithInput(gitPerClientInput).
 			View(AllVersion).
 			Doc(`Queries a Git repository.`).

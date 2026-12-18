@@ -98,6 +98,8 @@ const (
 )
 
 type Params struct {
+	DefaultProviders DefaultProviders
+
 	// The id to connect to the API server with. If blank, will be set to a
 	// new random value.
 	ID string
@@ -329,6 +331,12 @@ func Connect(ctx context.Context, params Params) (_ *Client, rerr error) {
 	params.LoadWorkspaceModules = loadWorkspaceModules
 	params.SkipWorkspaceModules = false
 
+	if err := params.DefaultProviders.Validate(); err != nil {
+		return nil, err
+	}
+	if params.HostPolicy != nil && params.DefaultProviders != (DefaultProviders{}) {
+		return nil, errors.New("host policy does not allow provider sockets")
+	}
 	c := &Client{Params: params}
 
 	if params.HostPolicy != nil {
@@ -831,12 +839,22 @@ func (c *Client) sessionAttachables(ctx context.Context) ([]SessionAttachable, e
 		return nil, errors.New("the registry auth provider does not serve credentials")
 	}
 	providers := newHostProviders(gitProvider, registryAuth)
-	macProvider, err := mac.NewVMHostAttachable(trace.ContextWithSpan(c.internalCtx, trace.SpanFromContext(ctx)), c.clientMetadata().ClientStableID, c.Params.DesktopCredentials, c.Params.ConfirmXcode)
+	c.DefaultProviders.configureAuth(providers)
+	macProvider, localMac, err := mac.NewVMHostAttachable(trace.ContextWithSpan(c.internalCtx, trace.SpanFromContext(ctx)), c.clientMetadata().ClientStableID, c.Params.DesktopCredentials, c.Params.ConfirmXcode)
 	if err != nil {
 		return nil, err
 	}
+	if addr := c.DefaultProviders.Mac; addr != "" {
+		cc, err := providerConn(addr)
+		if err != nil {
+			return nil, errors.Join(err, macProvider.Close())
+		}
+		// Session setup can fail before runSessionAttachables takes ownership.
+		context.AfterFunc(c.internalCtx, func() { _ = cc.Close() })
+		macProvider = mac.WithExecutionSocket(macProvider, cc)
+	}
 	providers[sockets.ProviderURL(sockets.Mac)] = func(s *grpc.Server) {
-		mac.RegisterExecutionServer(s, macProvider)
+		mac.RegisterExecutionServer(s, localMac)
 	}
 	attachables := []SessionAttachable{
 		macProvider,
@@ -2316,6 +2334,8 @@ func (c *Client) clientMetadata() engine.ClientMetadata {
 		ClientSecretToken:              c.SecretToken,
 		ClientHostname:                 c.hostname,
 		ClientStableID:                 c.stableClientID,
+		DefaultGitAuth:                 c.DefaultProviders.GitAuth != "",
+		DefaultRegistryAuth:            c.DefaultProviders.RegistryAuth != "",
 		UpstreamCacheImportConfig:      c.upstreamCacheImportOptions,
 		UpstreamCacheExportConfig:      c.upstreamCacheExportOptions,
 		Labels:                         c.labels.AsMap(),

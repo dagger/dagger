@@ -21,8 +21,10 @@ import (
 	"github.com/stretchr/testify/require"
 	"golang.org/x/sync/errgroup"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/health/grpc_health_v1"
+	"google.golang.org/grpc/status"
 )
 
 // The fake engine performs the real attachables upgrade, then calls the real
@@ -231,10 +233,36 @@ func TestSessionClosedByEngineReportsCause(t *testing.T) {
 	}
 }
 
+func TestDefaultMacProviderClosesBeforeSessionStarts(t *testing.T) {
+	t.Setenv("DAGGER_MAC_HOST", "")
+	t.Setenv("DOCKER_CONFIG", t.TempDir())
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	c := &Client{
+		Params:      Params{DefaultProviders: DefaultProviders{Mac: "unix://" + t.TempDir() + "/mac.sock"}},
+		internalCtx: ctx,
+	}
+	attachables, err := c.sessionAttachables(t.Context())
+	require.NoError(t, err)
+	for _, a := range attachables {
+		if host, ok := a.(mac.VMHostAttachable); ok {
+			t.Cleanup(func() { _ = host.Close() })
+			// A failed handshake cancels the client before runSessionAttachables starts.
+			cancel()
+			require.Eventually(t, func() bool {
+				_, err := host.Resolve(t.Context(), &mac.Requirements{})
+				return status.Code(err) == codes.Canceled
+			}, time.Second, 10*time.Millisecond)
+			return
+		}
+	}
+	t.Fatal("missing Mac provider")
+}
+
 func TestEngineDisconnectClosesSSHMacProvider(t *testing.T) {
 	t.Setenv("DAGGER_MAC_HOST", "test-mac")
 	t.Setenv("PATH", t.TempDir())
-	host, err := mac.NewVMHostAttachable(t.Context(), "test", nil, nil)
+	host, local, err := mac.NewVMHostAttachable(t.Context(), "test", nil, nil)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = host.Close() })
 
@@ -248,6 +276,8 @@ func TestEngineDisconnectClosesSSHMacProvider(t *testing.T) {
 	require.NoError(t, c.eg.Wait())
 	_, err = host.Resolve(t.Context(), &mac.Requirements{})
 	require.ErrorIs(t, err, grpc.ErrClientConnClosing)
+	_, err = local.Resolve(t.Context(), &mac.Requirements{})
+	require.ErrorContains(t, err, "Mac provider is closed")
 }
 
 func TestSessionClosedByEngineDuringShutdownIsNotLost(t *testing.T) {

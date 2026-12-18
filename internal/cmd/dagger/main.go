@@ -465,6 +465,7 @@ func installGlobalFlags(flags *pflag.FlagSet) {
 	setFlagAnyCapabilities(flags.Lookup("debug"), mayCallEngine, mayRenderPipeline)
 
 	installMayCallEngineFlags(flags)
+	installProviderFlags(flags)
 	installMayRenderPipelineFlags(flags)
 
 	if err := flags.MarkHidden("workdir"); err != nil {
@@ -749,6 +750,9 @@ func parseGlobalFlags(root *cobra.Command, args []string) []string {
 	if err := flags.Parse(commandArgs); err != nil && !errors.Is(err, pflag.ErrHelp) {
 		os.Exit(commandFlagErrorStatus(cmd, err, ""))
 	}
+	// Discovery opens a session before Cobra runs the selected command.
+	// Apply the same capability check to saved defaults as to provider flags.
+	useProviderSettings = commandHasCapability(rootShellFallbackCommand(cmd, flags), maySelectProviders)
 	globalXRelease := root.PersistentFlags().Lookup("x-release")
 	if globalXRelease == nil || cmd.Flags().Lookup("x-release") != globalXRelease || !flags.Changed("x-release") {
 		xRelease = os.Getenv(daggerXReleaseEnv)

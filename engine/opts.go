@@ -134,6 +134,10 @@ type ClientMetadata struct {
 	// tell buildkit which filesync cache ref to re-use when syncing dirs+files to the engine.
 	ClientStableID string `json:"client_stable_id"`
 
+	// Only advertise the configured protocols. Socket addresses stay on the caller.
+	DefaultGitAuth      bool `json:"default_git_auth,omitempty"`
+	DefaultRegistryAuth bool `json:"default_registry_auth,omitempty"`
+
 	// ClientVersion is the version string of the client that make the request.
 	ClientVersion         string `json:"client_version"`
 	ClientVersionDeclared bool   `json:"-"`

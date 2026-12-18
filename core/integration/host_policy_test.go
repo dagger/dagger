@@ -245,3 +245,22 @@ func (HostPolicySuite) TestPolicyFailsClosed(ctx context.Context, t *testctx.T) 
 		require.Contains(t, string(out), "a host policy cannot apply to a nested session")
 	})
 }
+
+func (HostPolicySuite) TestSavedProvidersFollowCommandCapabilities(ctx context.Context, t *testctx.T) {
+	dir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "dagger.toml"), nil, 0600))
+	policy := hostPolicyBase + hostPolicyReads(dir) + "[providers]\nmac = \"tcp://127.0.0.1:4242\"\n"
+	out, err := hostPolicyCLI(ctx, t, dir, policy, nil, "workspace", "cwd").CombinedOutput()
+	require.NoError(t, err, string(out))
+
+	// A command that can use the configured socket must still respect the policy.
+	query := hostPolicyCLI(ctx, t, dir, policy, nil, "api", "query")
+	query.Stdin = strings.NewReader(`{version}`)
+	out, err = query.CombinedOutput()
+	require.Error(t, err)
+	require.Contains(t, string(out), "host policy does not allow provider sockets")
+
+	out, err = hostPolicyCLI(ctx, t, dir, policy, nil, "machine", "stop", "unused", "--mac-provider=tcp://127.0.0.1:4242").CombinedOutput()
+	require.Error(t, err)
+	require.Contains(t, string(out), `flag --mac-provider is not supported by command "dagger machine stop"`)
+}

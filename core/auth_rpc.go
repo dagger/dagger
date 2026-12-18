@@ -10,6 +10,7 @@ import (
 	"dagger.io/dagger/engineconn/streams"
 	"github.com/dagger/dagger/dagql"
 	serverresolver "github.com/dagger/dagger/engine/server/resolver"
+	bkauth "github.com/dagger/dagger/internal/buildkit/session/auth"
 	"github.com/distribution/reference"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -101,6 +102,25 @@ func WithRegistryAuth(ctx context.Context, transport serverresolver.RegistryTran
 		destination := host
 		if domain == "docker.io" && host == "registry-1.docker.io" {
 			destination = domain
+		}
+		// Check the actual destination at challenge time, including deferred
+		// layer downloads. Only a missing entry permits the default provider.
+		if provider.Self().Fallback {
+			q, err := CurrentQuery(ctx)
+			if err != nil {
+				return "", "", err
+			}
+			session, err := q.Auth(ctx)
+			if err != nil {
+				return "", "", err
+			}
+			cred, err := session.Credentials(ctx, &bkauth.CredentialsRequest{Host: destination})
+			if err == nil {
+				return cred.Username, cred.Secret, nil
+			}
+			if status.Code(err) != codes.NotFound {
+				return "", "", err
+			}
 		}
 		var cred *streams.RegistryCredential
 		var anonymous bool

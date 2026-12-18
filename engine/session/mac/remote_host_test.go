@@ -144,7 +144,7 @@ case "$*" in
 esac
 `), 0700))
 			creds := make(chan [2]string, 1)
-			proxy, err := NewVMHostAttachable(ctx, "test-client", func(user string, password []byte, _ error) {
+			proxy, _, err := NewVMHostAttachable(ctx, "test-client", func(user string, password []byte, _ error) {
 				creds <- [2]string{user, string(password)}
 			}, nil)
 			require.NoError(t, err)

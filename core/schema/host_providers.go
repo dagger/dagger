@@ -22,6 +22,20 @@ const hostProviderView = dagql.ExactView("internal-host-provider")
 
 var hostProviderNames = []string{sockets.GitAuth, sockets.Mac, sockets.RegistryAuth}
 
+// Repeated calls must keep the same provider identity. Otherwise the same
+// image pull can describe a different service each time it is selected.
+// Use the held client scope, not mutable workspace metadata.
+var hostProviderOwner = dagql.ImplicitInput{
+	Name: "hostProviderOwner",
+	Resolver: func(ctx context.Context, _ map[string]dagql.Input) (dagql.Input, error) {
+		scope, ok := engine.ClientScopeFromContext(ctx)
+		if !ok || !scope.Lease().Held() {
+			return nil, status.Error(codes.PermissionDenied, "host providers require a current client scope")
+		}
+		return dagql.NewString(hashutil.HashStrings(scope.SessionID(), scope.ClientID()).String()), nil
+	},
+}
+
 // Compose through the ordinary service API. Each endpoint keeps its own
 // session resource dependency, even when separated from the service.
 func hostProviders(ctx context.Context, host dagql.ObjectResult[*core.Host], _ struct{}) (svc dagql.ObjectResult[*core.Service], err error) {
@@ -59,7 +73,10 @@ func hostProviders(ctx context.Context, host dagql.ObjectResult[*core.Host], _ s
 	return svc, nil
 }
 
-func hostProviderSocket(ctx context.Context, _ *core.Host, args struct{ Name string }) (result dagql.Result[*core.Socket], err error) {
+func hostProviderSocket(ctx context.Context, _ *core.Host, args struct {
+	Name       string
+	Configured bool `default:"false"`
+}) (result dagql.Result[*core.Socket], err error) {
 	if !slices.Contains(hostProviderNames, args.Name) {
 		return result, fmt.Errorf("unknown host provider %q", args.Name)
 	}
@@ -80,6 +97,9 @@ func hostProviderSocket(ctx context.Context, _ *core.Host, args struct{ Name str
 		return result, status.Error(codes.Unavailable, "host providers require an attached client")
 	}
 	address := sockets.ProviderURL(args.Name)
+	if args.Configured {
+		address = sockets.DefaultProviderURL(args.Name)
+	}
 	if _, err := sshforward.NewSSHClient(conn).CheckAgent(ctx, &sshforward.CheckAgentRequest{ID: address}); err != nil {
 		return result, err
 	}

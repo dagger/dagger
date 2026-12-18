@@ -65,12 +65,20 @@ func TestHostProvidersCurrentClient(t *testing.T) {
 	query(ctxA, `{host {providers {endpoints}}}`, `{"host":{"providers":{"endpoints":["git-auth","mac","registry-auth"]}}}`)
 	// Even when workspace metadata names A, only B can export a host
 	// provider from B's held execution scope.
-	var socket dagql.ObjectResult[*core.Socket]
-	require.NoError(t, dag.Select(ctxB, dag.Root(), &socket,
-		dagql.Selector{Field: "host"}, dagql.Selector{Field: "providers"},
-		dagql.Selector{Field: "endpointByName", Args: []dagql.NamedInput{{Name: "name", Value: dagql.String("git-auth")}}},
-		dagql.Selector{Field: "socket"},
-	))
+	gitSocket := func(ctx context.Context) dagql.ObjectResult[*core.Socket] {
+		t.Helper()
+		var socket dagql.ObjectResult[*core.Socket]
+		require.NoError(t, dag.Select(ctx, dag.Root(), &socket,
+			dagql.Selector{Field: "host"}, dagql.Selector{Field: "providers"},
+			dagql.Selector{Field: "endpointByName", Args: []dagql.NamedInput{{Name: "name", Value: dagql.String("git-auth")}}},
+			dagql.Selector{Field: "socket"},
+		))
+		return socket
+	}
+	socket := gitSocket(ctxB)
+	require.NotEmpty(t, socket.Self().Handle)
+	require.Equal(t, socket.Self().Handle, gitSocket(ctxB).Self().Handle)
+	require.NotEqual(t, socket.Self().Handle, gitSocket(ctxA).Self().Handle)
 	id, err := socket.ID()
 	require.NoError(t, err)
 	var exposed dagql.ObjectResult[*core.Socket]
@@ -127,4 +135,25 @@ func newHostProviderConn(t *testing.T) *grpc.ClientConn {
 		_ = listener.Close()
 	})
 	return conn
+}
+
+func TestDefaultProviderKeepsExplicitCredentials(t *testing.T) {
+	ctx := engine.ContextWithClientMetadata(t.Context(), &engine.ClientMetadata{DefaultGitAuth: true, DefaultRegistryAuth: true})
+	var root dagql.ObjectResult[*core.Query]
+	var ctr dagql.ObjectResult[*core.Container]
+	// These calls must not select a host socket. There is no client connection.
+	for _, a := range []gitArgs{
+		// Git tries HTTPS and SSH separately when the protocol is missing.
+		{URL: "example.org/org/repo.git"},
+		{URL: "git@example.org:org/repo.git"},
+		{URL: "https://user@example.org/repo"},
+		{URL: "https://example.org/repo", HTTPAuthToken: dagql.Opt(core.SecretID{})},
+		{URL: "https://example.org/repo", HTTPAuthHeader: dagql.Opt(core.SecretID{})},
+		{URL: "https://example.org/repo", HTTPAuthProvider: dagql.Opt(core.GitHTTPAuthProviderID{})},
+	} {
+		require.NoError(t, defaultGitAuth(ctx, root, a, nil))
+	}
+	explicit := dagql.Opt(core.ContainerRegistryAuthProviderID{})
+	require.NoError(t, defaultPullAuth(ctx, ctr, containerFromArgs{RegistryAuthProvider: explicit}, nil))
+	require.NoError(t, defaultPushAuth(ctx, ctr, containerPublishArgs{RegistryAuthProvider: explicit}, nil))
 }

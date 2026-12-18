@@ -43,6 +43,7 @@ func sshVMHostCommand(ctx context.Context, host string, args ...string) (*exec.C
 // VMHostAttachable serves one client's Mac requests until the session ends.
 type VMHostAttachable interface {
 	ExecutionProvider
+	ManagementServer
 	Register(*grpc.Server)
 	io.Closer
 }
@@ -50,14 +51,14 @@ type VMHostAttachable interface {
 // ConfirmXcodeFunc asks the user to accept the license for an Xcode release.
 type ConfirmXcodeFunc func(ctx context.Context, version string) (bool, error)
 
-// NewVMHostAttachable selects the allocator on the CLI host or on a remote
-// SSH host. The remote connection starts only when a Mac RPC needs it.
-func NewVMHostAttachable(ctx context.Context, clientID string, desktop DesktopCredentialsHandler, confirmXcode ConfirmXcodeFunc) (VMHostAttachable, error) {
+// NewVMHostAttachable returns the session route and the local provider for
+// Host.providers. Closing the route also closes the local provider.
+func NewVMHostAttachable(ctx context.Context, clientID string, desktop DesktopCredentialsHandler, confirmXcode ConfirmXcodeFunc) (VMHostAttachable, *Provider, error) {
+	local := NewProvider(ctx, clientID).WithDesktopCredentials(desktop)
+	local.cua.confirmXcode = confirmXcode
 	host := os.Getenv("DAGGER_MAC_HOST")
 	if host == "" {
-		p := NewProvider(ctx, clientID).WithDesktopCredentials(desktop)
-		p.cua.confirmXcode = confirmXcode
-		return p, nil
+		return local, local, nil
 	}
 	conn, err := grpc.NewClient("passthrough:///mac-vm-host", grpc.WithTransportCredentials(insecure.NewCredentials()),
 		grpc.WithContextDialer(func(dialCtx context.Context, _ string) (net.Conn, error) {
@@ -72,11 +73,23 @@ func NewVMHostAttachable(ctx context.Context, clientID string, desktop DesktopCr
 			return startProviderSSH(cmd)
 		}))
 	if err != nil {
-		return nil, err
+		return nil, nil, errors.Join(err, local.Close())
 	}
-	p := &remoteVMHost{credentials: desktop, conn: conn, machines: NewMachinesClient(conn), interactive: NewInteractiveClient(conn)}
+	p := &sshVMHost{
+		remoteVMHost: &remoteVMHost{credentials: desktop, conn: conn, machines: NewMachinesClient(conn), interactive: NewInteractiveClient(conn)},
+		local:        local,
+	}
 	context.AfterFunc(ctx, func() { _ = p.Close() })
-	return p, nil
+	return p, local, nil
+}
+
+type sshVMHost struct {
+	*remoteVMHost
+	local *Provider
+}
+
+func (p *sshVMHost) Close() error {
+	return errors.Join(p.remoteVMHost.Close(), p.local.Close())
 }
 
 func startProviderSSH(cmd *exec.Cmd) (net.Conn, error) {
