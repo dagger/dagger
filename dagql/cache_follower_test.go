@@ -40,6 +40,21 @@ type liveGraph struct {
 	dependencyEdges   int64
 	nextResult        sharedResultID
 	storedEntryStates map[uint64]storedPersistenceTestEntry
+	// The indexes an entry is found by: the entries posted under each
+	// digest, the terms under each term digest, the entries of each term and
+	// the terms of each entry, the entry of each recipe, and for each entry
+	// the classes it was posted under as restored (members and digests).
+	postings        map[string][]sharedResultID
+	termDigests     map[string][]egraphTermID
+	termResults     map[egraphTermID][]sharedResultID
+	resultTerms     map[sharedResultID][]egraphTermID
+	recipes         map[string]sharedResultID
+	postingGroups   map[sharedResultID][]string
+	payloadBytes    int64
+	frameBytes      int64
+	restoredTaught  []sharedResultID
+	nextEgraphTerm  egraphTermID
+	callInputCounts map[string]map[sharedResultID]int
 }
 
 func liveGraphOf(c *Cache) liveGraph {
@@ -90,11 +105,51 @@ func liveGraphOf(c *Cache) liveGraph {
 	for id, res := range c.resultsByID {
 		deps := slices.Clone(res.deps)
 		slices.Sort(deps)
+		parents := slices.Clone(res.depParents)
+		slices.Sort(parents)
 		g.results[id] = fmt.Sprint(res.expiresAtUnix, res.replacements, res.createdAtUnixNano, res.lastUsedAtUnixNano,
-			res.description, res.recordType, res.changedAt, res.storedRecordBytes, res.incomingOwnershipCount.Load(), deps)
+			res.description, res.recordType, res.changedAt, res.storedRecordBytes, res.incomingOwnershipCount.Load(), deps, parents,
+			res.inPool, res.poolRefs, res.requiredSessionResources != nil)
 	}
 	for id, digests := range c.resultIndexedDigests {
 		g.indexedDigests[id] = slices.Sorted(slices.Values(digests))
+	}
+	g.postings = map[string][]sharedResultID{}
+	for dig := range c.egraphResultsByDigest.Digests() {
+		g.postings[dig] = slices.Sorted(c.egraphResultsByDigest.Items(dig))
+	}
+	g.termDigests = map[string][]egraphTermID{}
+	for dig := range c.egraphTermsByTermDigest.Keys() {
+		g.termDigests[dig] = slices.Sorted(c.egraphTermsByTermDigest.All(dig))
+	}
+	g.termResults = map[egraphTermID][]sharedResultID{}
+	for term := range c.termResults.Keys() {
+		g.termResults[term] = slices.Sorted(c.termResults.All(term))
+	}
+	g.resultTerms = map[sharedResultID][]egraphTermID{}
+	for id := range c.resultTerms.Keys() {
+		g.resultTerms[id] = slices.Sorted(c.resultTerms.All(id))
+	}
+	g.recipes = map[string]sharedResultID{}
+	for recipe, id := range c.entriesByRecipe {
+		g.recipes[string(recipe)] = id
+	}
+	g.postingGroups = map[sharedResultID][]string{}
+	for id, groups := range c.restoredDigestGroups {
+		for _, group := range groups {
+			g.postingGroups[id] = append(g.postingGroups[id], fmt.Sprint(slices.Sorted(group.members.All()), slices.Sorted(slices.Values(group.digests))))
+		}
+		slices.Sort(g.postingGroups[id])
+	}
+	g.payloadBytes, g.frameBytes = c.resultPayloadBytes.Load(), c.resultFrameBytes.Load()
+	for _, res := range c.restoredTaught {
+		g.restoredTaught = append(g.restoredTaught, res.id)
+	}
+	slices.Sort(g.restoredTaught)
+	g.nextEgraphTerm = c.nextEgraphTermID
+	g.callInputCounts = map[string]map[sharedResultID]int{}
+	for dig, entries := range c.callInputEntries {
+		g.callInputCounts[dig] = maps.Clone(entries)
 	}
 	g.broadlyIndexed = slices.Sorted(maps.Keys(c.broadlyIndexedResults))
 	g.free = slices.Sorted(slices.Values(c.freeEqClassIDs))
@@ -149,6 +204,9 @@ func followerTestStore(t *testing.T) (ctx context.Context, leader *Cache, path s
 	require.NoError(t, err)
 	t.Cleanup(detach)
 	followerTestMerge(t, ctx, leader, "follow-root")
+	// Numbers allocated and never given to an entry the save names: a restart
+	// takes them back from the store, and so does a follower.
+	leader.takeResultIDs(7)
 	require.NoError(t, leader.Checkpoint(ctx))
 	return ctx, leader, path, detach
 }
@@ -195,6 +253,13 @@ func TestAFollowerHoldsWhatARestoreOfTheStoreWould(t *testing.T) {
 	require.EqualValues(t, 1, follower.FollowedSave(), "the save the store was left by")
 	restored := restoreOfCopy(t, ctx, path)
 	compareLiveGraphs(t, ctx, restored, follower)
+	var highest sharedResultID
+	for id := range liveGraphOf(follower).results {
+		if id > highest {
+			highest = id
+		}
+	}
+	require.Greater(t, liveGraphOf(follower).nextResult, highest+1, "the numbers the leader allocated and no entry holds are not given out again")
 	require.Equal(t, statBefore, storeFilesState(t, path), "a follower writes neither the database nor its log")
 
 	// It refuses to save, a close of it saves nothing, and its handle can't write.

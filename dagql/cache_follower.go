@@ -13,8 +13,10 @@ import (
 )
 
 // ErrFollowerStoreMismatch says the store a follower was asked to open is
-// not one it can read: it has another persistence schema version than the
-// cache's, or it was never saved. A follower never wipes a store.
+// not one it can read: its schema version is not the cache's, or it holds
+// none, as a database that was never saved holds none. A file that is no
+// database, or that is missing, fails with the database's own error. A
+// follower never wipes a store.
 var ErrFollowerStoreMismatch = errors.New("follower: the store is not one this cache reads")
 
 // OpenFollowerCache opens a blob-backed cache on the store at dbPath, which
@@ -99,6 +101,12 @@ func (c *Cache) restoreFollower(ctx context.Context) error {
 		}
 	}
 	c.followedSeq = seq
+	// The numbers the writer had allocated by that save, as a restart takes
+	// them back (openIdentity), but not its generation: the follower writes
+	// nothing.
+	if err := c.raiseNextResultIDFromStore(ctx, q); err != nil {
+		return err
+	}
 	if c.testAfterFollowerSnapshot != nil {
 		c.testAfterFollowerSnapshot()
 	}
