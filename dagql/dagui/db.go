@@ -1708,8 +1708,9 @@ func (db *DB) integrateSpan(span *Span) { //nolint: gocyclo
 		span.recreditAncestors()
 	}
 
-	// keep track of intervals seen for a digest, one span per start time
-	if span.CallDigest != "" {
+	// keep track of intervals seen for a digest, one span per start time; a
+	// copy of another session's call is none of this trace's
+	if span.CallDigest != "" && !span.Copy {
 		spans := db.Intervals[span.CallDigest]
 		i := slices.IndexFunc(spans, func(other *Span) bool {
 			// ==, not Equal: the key equality a map[time.Time] used

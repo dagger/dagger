@@ -372,10 +372,11 @@ func (st *rowWaitsState) compute(span *Span) *waitSummary {
 			// an effect linked to span, not beneath it
 			continue
 		}
-		if child.WaitsOnSession {
+		if child.WaitsOnSession || child.Copy {
 			// the call's wait on another session, which its own breakdown
-			// counts as waiting (selftime.go): it is not work under the call, and
-			// nothing rises from it
+			// counts as waiting (selftime.go), or a copy of what the run it
+			// waited on did: neither is work under the call, and nothing rises
+			// from either
 			continue
 		}
 		csum := st.summary(child)
@@ -567,7 +568,7 @@ func (span *Span) mayWait() bool {
 		return true
 	}
 	for _, child := range span.ChildSpans.Spans() {
-		if child.isLazyEvaluation() || child.WaitsOnSession {
+		if child.isLazyEvaluation() || child.sessionWait() {
 			return true
 		}
 		if child.Name != span.Name {
@@ -577,7 +578,7 @@ func (span *Span) mayWait() bool {
 			return true
 		}
 		for _, gc := range child.ChildSpans.Spans() {
-			if gc.isLazyEvaluation() || gc.WaitsOnSession {
+			if gc.isLazyEvaluation() || gc.sessionWait() {
 				return true
 			}
 		}

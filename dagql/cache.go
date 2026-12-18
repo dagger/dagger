@@ -3474,6 +3474,10 @@ type Cache struct {
 	operationWaitMu        sync.Mutex
 	operationWaitCh        chan struct{}
 
+	// runTelemetry copies what a run emits to the calls of other sessions that
+	// wait on it (RunTelemetry). Nil when nothing does.
+	runTelemetry RunTelemetry
+
 	// owedPartReport receives the complete parts entries' spans left out; see
 	// WithOwedPartReport. Set at construction.
 	owedPartReport func([]OwedPart)
@@ -4984,6 +4988,10 @@ type pendingRetention struct {
 
 type ongoingCall struct {
 	callConcurrencyKeys callConcurrencyKeys
+	// runTelemetry is the telemetry of the run, which a caller of another
+	// session that joins it follows (RunTelemetry). Set before the run is
+	// published, by its leader, and nil if the run has none to copy.
+	runTelemetry RunTelemetrySource
 	// isPersistable is monotonic persistence intent aggregated from every
 	// request admitted to this call. The call-state path uses callsMu, while
 	// debug snapshots can read independently, so all accesses remain atomic.
@@ -5166,6 +5174,11 @@ func (c *Cache) releaseJoinersOfDeclinedReuse(oc *ongoingCall) {
 	c.callsMu.Lock()
 	defer c.callsMu.Unlock()
 	c.retireOngoingCallLocked(oc)
+	// What the run does from here is not for the waiters of other sessions
+	// either, whose copies of it end before it goes on.
+	for _, fw := range oc.foreignWaitersLocked() {
+		cutCopyLocked(fw)
+	}
 	close(oc.reuseDeclinedCh)
 }
 
@@ -8690,7 +8703,12 @@ func (c *Cache) getOrInitCallInner(
 	// per-invocation evidence.
 	producerReq := *req
 	producerReq.CacheEvidence = nil
+	var runTelemetry RunTelemetrySource
+	if shareable {
+		runTelemetry = c.beginRunTelemetry(ctx, req)
+	}
 	oc := &ongoingCall{
+		runTelemetry:            runTelemetry,
 		callConcurrencyKeys:     callConcKeys,
 		ttlSeconds:              req.TTL,
 		waitCh:                  make(chan struct{}),
@@ -9231,9 +9249,11 @@ func (c *Cache) wait(
 		sessionReleased <-chan struct{}
 		excluded        <-chan struct{}
 	)
+	var runCopy RunTelemetryCopy
 	if fw != nil {
 		sessionReleased = c.sessionLifecycle(sessionID).released
 		excluded = fw.excluded
+		runCopy = c.followRun(ctx, oc, fw, req)
 	}
 	select {
 	case <-oc.waitCh:
@@ -9246,6 +9266,13 @@ func (c *Cache) wait(
 		canceledErr = fmt.Errorf("%w: %q", ErrCacheSessionReleased, sessionID)
 	case <-ctx.Done():
 		canceledErr = context.Cause(ctx)
+	}
+	if runCopy != nil {
+		// The copy of the run's telemetry is complete before the call returns,
+		// so the waiter's call span ends after it. A waiter that stops waiting
+		// with the run's end reached gets the copy to that end, and one that
+		// leaves before it gets what was copied.
+		runCopy.Stop(ctx, completed && ctx.Err() == nil && !c.sessionIsReleased(sessionID))
 	}
 	if sessionWait != nil {
 		sessionWait.End()

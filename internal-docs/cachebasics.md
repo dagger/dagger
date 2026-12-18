@@ -407,6 +407,47 @@ is internal and names nothing of the producer or its session. A call that joined
 a run is not a hit: its span is not `cached`, and its profile outcome is
 `joined`.
 
+### What a waiter's trace holds of the run
+
+While a caller of another session waits, its trace also shows what the run did:
+a copy of the spans and logs the run emits beneath its call, hung beneath the
+waiter's own call span, at the times they happened (a caller that joined late
+shows spans that began before its call). A session with no such waiter does
+nothing of this.
+
+The cache knows nothing of where telemetry is kept. A run's leader tells the hook
+(`RunTelemetry`, `dagql/cache_run_telemetry.go`) when the run begins, with the
+span of its own call. Each foreign waiter follows the run with the span of its
+own call, and stops the copy when its wait ends. `engine/server/run_telemetry.go`
+implements it: one goroutine per waiter reads the run's client store for what is
+beneath the run's call (`clientdb.SubtreeTail`), rewrites it for the waiter
+(`engine/telemetry/copy.go`), and posts it through the waiter's session as the
+waiter's own client would, so routing, the delivery of call frames and the
+publication to Cloud work as they do for anything the waiter emitted.
+
+A copy is not the run's telemetry, and it says nothing the run's own would not
+show to the waiter:
+
+- A copy keeps only what the UI draws from, by an allowlist of attributes
+  (`copiedSpanAttrs`, `copiedLogAttrs`). It drops the cache's facts, wcprof,
+  checks, tests, modules, the engine's identity, and the run's origin. A span's
+  status becomes unset, with the error text on `dagger.io/telemetry.copy.error`:
+  the run's failure is not the waiter's. Links and events are dropped, and the
+  resource is the waiter's own session's. Only text logs are copied.
+- A copy hangs beneath the waiter's call, under new span IDs
+  (`CopySpanID`), and carries `dagger.io/telemetry.copy`, which a reader treats
+  as what the run did, not as work of the session that shows it: no row's time
+  breakdown counts it (`dagql/dagui`), the remote cache reads none (`cacheSpanRow`),
+  and it is no call of the trace's own in the digest indexes.
+- The run cuts a waiter's copy where it excludes the waiter (`session_bound`,
+  `borrowed`, `cycle`, `reuse_declined`), before it goes on, and the waiter's
+  copy ends there, marked `dagger.io/telemetry.copy.cut`. A waiter that leaves
+  before the run ends keeps what it has copied. One that receives the run's end
+  has the copy brought to that end first, which is one flush of the run's
+  session for all the waiters of the run.
+- A copy holds at most `runCopyMaxSpans` spans and `runCopyMaxLogBytes` bytes of
+  log rows. Past either, it posts a span saying so, and ends what it holds open.
+
 ### Cycles between sessions
 
 Sharing can make work wait on itself through the runs of different sessions:

@@ -363,10 +363,34 @@ read:
 }
 
 // cacheSpanRow reports whether a stored span is one the remote cache reads,
-// by its encoded attributes (cacheSpanMarks), without decoding them.
+// by its encoded attributes (cacheSpanMarks), without decoding them. A copy of
+// another session's run (telemetryattrs.TelemetryCopyAttr) carries the frame of
+// a call it never made, and is none the remote cache reads: it is the waiter's
+// to display, not a cache decision of the waiter's session.
 func cacheSpanRow(row *clientdb.Span) bool {
 	for _, mark := range cacheSpanMarks {
 		if bytes.Contains(row.Attributes, mark) {
+			return !copiedRow(row.Attributes)
+		}
+	}
+	return false
+}
+
+var copiedAttrKey = []byte(telemetryattrs.TelemetryCopyAttr)
+
+// copiedRow reports whether a row's stored attributes mark it as a copy of
+// another session's telemetry. The byte search keeps the common case cheap; a
+// hit is confirmed by decoding.
+func copiedRow(attrs []byte) bool {
+	if !bytes.Contains(attrs, copiedAttrKey) {
+		return false
+	}
+	var kvs []*otlpcommonv1.KeyValue
+	if err := clientdb.UnmarshalProtoList(attrs, &otlpcommonv1.KeyValue{}, &kvs); err != nil {
+		return false
+	}
+	for _, kv := range kvs {
+		if kv.GetKey() == telemetryattrs.TelemetryCopyAttr && kv.GetValue().GetBoolValue() {
 			return true
 		}
 	}

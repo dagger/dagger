@@ -96,6 +96,11 @@ type foreignWaiter struct {
 	// decision is made by the run before it wakes its waiters, and read by the
 	// waiter once it is woken.
 	decision foreignDecision
+
+	// runCopy is the waiter's copy of the run's telemetry, which the run cuts
+	// when it excludes the waiter. Set under callsMu, once the waiter follows
+	// the run.
+	runCopy RunTelemetryCopy
 }
 
 // foreignDecision is what a run decided for a foreign waiter when it published.
@@ -486,6 +491,11 @@ func excludeForeignLocked(fw *foreignWaiter, reason string) {
 		return
 	}
 	fw.excludedBy = reason
+	// The run goes on to use what the waiter's session lacks, or to wait on what
+	// the waiter's own call reaches, and the waiter wakes after that: its copy
+	// of the run's telemetry ends here, so nothing the run does after this point
+	// reaches the waiter's trace.
+	cutCopyLocked(fw)
 	close(fw.excluded)
 }
 

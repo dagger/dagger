@@ -346,6 +346,11 @@ func (span *Span) paintedIntervals(clk *breakdownClock) []Interval {
 			// time is the evaluated call's
 			continue
 		}
+		if child.Copy {
+			// what the run this row waited on did, at the time it did it,
+			// which may be before the row began: not work of this row
+			continue
+		}
 		if ival := clk.observed(child); ival.End.After(ival.Start) {
 			painted = append(painted, ival)
 		}
@@ -733,7 +738,7 @@ func (span *Span) collectOwnWaits(dst *[]waitWindow, row *Span, clk *breakdownCl
 	// as the wait does: the call's wait edge to the run is emitted only when
 	// the wait ends.
 	for _, child := range span.ChildSpans.Spans() {
-		if !child.WaitsOnSession {
+		if !child.sessionWait() {
 			continue
 		}
 		if ival := clk.observed(child); ival.End.After(ival.Start) {
@@ -999,7 +1004,7 @@ func (span *Span) TimeBreakdownSpans(visit func(*Span)) {
 // the breakdown of its row draws on (collectOwnWaits).
 func (span *Span) visitSessionWaits(visit func(*Span)) {
 	for _, child := range span.ChildSpans.Spans() {
-		if child.WaitsOnSession {
+		if child.sessionWait() {
 			visit(child)
 		}
 	}
@@ -1022,8 +1027,11 @@ func resolveBlockerPath(target *Span, visit func(*Span)) *Span {
 		// A resume resolves through its causes. So does any lazy evaluation
 		// it reaches: a later evaluation of a lazy result may link an earlier
 		// one rather than the call that returned the result.
-		if !strings.HasPrefix(target.Name, "resume ") &&
-			(depth == 0 || !target.isLazyEvaluation()) {
+		//
+		// A copy of another session's span is none: it keeps no links to
+		// resolve through, so it stands for itself, whatever it is named.
+		if target.Copy || (!strings.HasPrefix(target.Name, "resume ") &&
+			(depth == 0 || !target.isLazyEvaluation())) {
 			return target
 		}
 		var next *Span

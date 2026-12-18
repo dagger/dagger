@@ -365,6 +365,13 @@ type SpanSnapshot struct {
 	// another session, a child of the call's span (telemetryattrs.WaitSessionAttr).
 	WaitsOnSession bool `json:",omitempty"`
 
+	// Copy marks a span that is a copy of what a run of another session
+	// emitted, shown beneath the call that waits on that run
+	// (telemetryattrs.TelemetryCopyAttr). It is what the run did, not work of
+	// the session that shows it: no row's time breakdown counts it, and it
+	// stands for no call of its own trace.
+	Copy bool `json:",omitempty"`
+
 	// Check status (see CheckName)
 	CheckPassed bool `json:",omitempty"`
 
@@ -640,6 +647,9 @@ func (snapshot *SpanSnapshot) ProcessAttribute(name string, val any) { //nolint:
 
 	case telemetryattrs.WaitSessionAttr:
 		snapshot.WaitsOnSession = val.(bool)
+
+	case telemetryattrs.TelemetryCopyAttr:
+		snapshot.Copy = val.(bool)
 
 	case telemetry.UIEncapsulatedAttr:
 		snapshot.Encapsulated = val.(bool)
@@ -1666,9 +1676,17 @@ func (span *Span) laterContinuations(evaluated bool, f func(*Span) bool, seen ma
 }
 
 // isLazyEvaluation reports whether the span evaluates a lazy result for the
-// call that returned it: a resume, or the opening of a stored part.
+// call that returned it: a resume, or the opening of a stored part. A copy of
+// one, which the copy of a run holds without the link to the call, is none.
 func (span *Span) isLazyEvaluation() bool {
-	return isLazyEvaluationName(span.Name)
+	return !span.Copy && isLazyEvaluationName(span.Name)
+}
+
+// sessionWait reports whether the span is the wait of its parent call on a run
+// of another session. A copy of one, which the copy of a run holds, is the
+// run's wait, not the call's own.
+func (span *Span) sessionWait() bool {
+	return span.WaitsOnSession && !span.Copy
 }
 
 func isLazyEvaluationName(name string) bool {
