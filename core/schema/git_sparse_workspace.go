@@ -62,7 +62,14 @@ func (s *gitSchema) sparseWorkspaceLists(ctx context.Context, parent dagql.Objec
 	if err != nil {
 		return inst, err
 	}
-	dir, err := backend.SparseWorkspaceLists(ctx, srv, hashutil.HashStrings("lists", refDigest.String(), args.Cwd).String(), func(ctx context.Context, files *core.GitTreeFiles) ([]string, error) {
+	// The plan reads the config files by their object IDs, as every other read
+	// of the workspace does, so its reads are cached calls of their own: the
+	// commits that keep a config file's object keep the read.
+	repo, err := gitRepositoryWithoutHead(ctx, srv, parent.Self().Repo)
+	if err != nil {
+		return inst, fmt.Errorf("sparse workspace lists: %w", err)
+	}
+	dir, err := backend.SparseWorkspaceLists(ctx, srv, hashutil.HashStrings("lists", refDigest.String(), args.Cwd).String(), core.GitFilesLoaderOf(srv, repo), func(ctx context.Context, files *core.GitTreeFiles) ([]string, error) {
 		return planGitWorkspaceFiles(ctx, files, args.Cwd)
 	})
 	if err != nil {
