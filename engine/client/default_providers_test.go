@@ -61,7 +61,7 @@ func TestDefaultProviderMacExecutionOnly(t *testing.T) {
 		register(server)
 		go func() { _ = server.Serve(listener) }()
 		t.Cleanup(server.Stop)
-		conn, err := providerConn("unix://" + listener.Addr().String())
+		conn, err := (&Client{}).providerDialer("unix://"+listener.Addr().String(), "mac").connect()
 		require.NoError(t, err)
 		return conn
 	}
@@ -80,4 +80,18 @@ func TestDefaultProviderMacExecutionOnly(t *testing.T) {
 	inventory, err := mac.NewManagementClient(session).Inventory(ctx, &mac.MachineInventoryRequest{})
 	require.NoError(t, err)
 	require.Equal(t, []string{"local"}, inventory.Warnings)
+}
+
+func TestSharedProviderAddress(t *testing.T) {
+	const peer = "sha256:feG6zZ-fmjaIgD2LEq9ONTb-IXaBkNtZSw2WyZODxUg"
+	for _, address := range []string{peer + "::studio", peer + "::ci-2"} {
+		p := DefaultProviders{Mac: address, GitAuth: address, RegistryAuth: address}
+		require.NoError(t, p.Validate())
+		require.True(t, p.shared())
+	}
+	for _, address := range []string{peer + "::", peer + "::-a", peer + "::a/b", peer + "::a#mac", "studio::mac", peer + "::a::b", peer + "::a\n"} {
+		require.Error(t, DefaultProviders{Mac: address}.Validate())
+	}
+	_, err := Connect(t.Context(), Params{DefaultProviders: DefaultProviders{Mac: peer + "::studio"}, HostPolicy: &HostPolicy{}})
+	require.ErrorContains(t, err, "host policy does not allow provider sockets")
 }

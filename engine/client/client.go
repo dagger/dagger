@@ -288,6 +288,8 @@ type Client struct {
 	// A client for the dagger API that is directly hooked up to this engine client.
 	// Currently used for the dagger CLI so it can avoid making a subprocess of itself...
 	daggerClient *dagger.Client
+	providerMu   sync.Mutex
+	imports      map[string]*engine.ImportedService
 
 	upstreamCacheImportOptions []*controlapi.CacheOptionsEntry
 	upstreamCacheExportOptions []*controlapi.CacheOptionsEntry
@@ -337,6 +339,9 @@ func Connect(ctx context.Context, params Params) (_ *Client, rerr error) {
 	}
 	if params.HostPolicy != nil && params.DefaultProviders != (DefaultProviders{}) {
 		return nil, errors.New("host policy does not allow provider sockets")
+	}
+	if NestedSession() && (params.DefaultProviders != (DefaultProviders{})) {
+		return nil, errors.New("select providers on the client that starts the session")
 	}
 	c := &Client{Params: params}
 
@@ -444,15 +449,12 @@ func Connect(ctx context.Context, params Params) (_ *Client, rerr error) {
 	defer func() {
 		if rerr != nil {
 			c.sessionSrv.Stop()
+			_ = c.daggerClient.Close()
 		}
 	}()
 
 	if err := c.subscribeTelemetry(connectCtx); err != nil {
 		return nil, fmt.Errorf("subscribe to telemetry: %w", err)
-	}
-
-	if err := c.daggerConnect(ctx); err != nil {
-		return nil, fmt.Errorf("failed to connect to dagger: %w", err)
 	}
 
 	return c, nil
@@ -796,6 +798,11 @@ func (c *Client) startSession(ctx context.Context) (rerr error) {
 	var signer clientidentity.Signer
 	if c.nestedSessionPort == 0 {
 		var err error
+		if c.DefaultProviders.shared() {
+			if _, err := clientidentity.Load(); err != nil {
+				return fmt.Errorf("load provider identity: %w", err)
+			}
+		}
 		signer, err = clientidentity.ForSession()
 		if err != nil {
 			return fmt.Errorf("load client identity: %w", err)
@@ -827,9 +834,15 @@ func (c *Client) startSession(ctx context.Context) (rerr error) {
 		return fmt.Errorf("connect session attachables: %w", err)
 	}
 
-	c.runSessionAttachables()
-
+	// A shared provider can call back into the SDK as soon as the engine
+	// opens the session. Initialize both clients before serving requests.
 	c.httpClient = c.newHTTPClient()
+	if c.nestedSessionPort == 0 {
+		if err := c.daggerConnect(ctx); err != nil {
+			return fmt.Errorf("failed to connect to dagger: %w", err)
+		}
+	}
+	c.runSessionAttachables()
 	return nil
 }
 
@@ -850,13 +863,13 @@ func (c *Client) sessionAttachables(ctx context.Context) ([]SessionAttachable, e
 		return nil, errors.New("the registry auth provider does not serve credentials")
 	}
 	providers := newHostProviders(gitProvider, registryAuth)
-	c.DefaultProviders.configureAuth(providers)
+	c.configureAuth(providers)
 	macProvider, localMac, err := mac.NewVMHostAttachable(trace.ContextWithSpan(c.internalCtx, trace.SpanFromContext(ctx)), c.clientMetadata().ClientStableID, c.Params.DesktopCredentials, c.Params.ConfirmXcode)
 	if err != nil {
 		return nil, err
 	}
 	if addr := c.DefaultProviders.Mac; addr != "" {
-		cc, err := providerConn(addr)
+		cc, err := c.providerDialer(addr, sockets.Mac).connect()
 		if err != nil {
 			return nil, errors.Join(err, macProvider.Close())
 		}
@@ -1185,6 +1198,10 @@ func (srv *SessionAttachablesServer) Run(ctx context.Context) {
 
 func (c *Client) daggerConnect(ctx context.Context) error {
 	var err error
+	if c.DefaultProviders.shared() {
+		c.daggerClient, err = c.providerSDK(context.WithoutCancel(ctx))
+		return err
+	}
 	c.daggerClient, err = dagger.Connect(
 		context.WithoutCancel(ctx),
 		dagger.WithConn(EngineConn(c)),
