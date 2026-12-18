@@ -19,14 +19,21 @@ var useProviderSettings bool
 
 func installProviderFlags(parent *pflag.FlagSet) {
 	flags := pflag.NewFlagSet(string(maySelectProviders), pflag.ContinueOnError)
-	flags.StringVar(&providerFlags.Mac, "mac-provider", "", "Run Mac commands on a trusted provider at `socket` (unix:///path or unencrypted tcp://host:port)")
-	flags.StringVar(&providerFlags.GitAuth, "git-auth-provider", "", "Get Git HTTP credentials from a trusted `socket` (unix:///path or unencrypted tcp://host:port)")
-	flags.StringVar(&providerFlags.RegistryAuth, "registry-auth-provider", "", "Get registry credentials from a trusted `socket` (unix:///path or unencrypted tcp://host:port)")
+	flags.StringVar(&providerFlags.Mac, "mac-provider", "", "Run Mac commands on a trusted provider at `socket` (FINGERPRINT::NAME, unix:///path or unencrypted tcp://host:port)")
+	flags.StringVar(&providerFlags.GitAuth, "git-auth-provider", "", "Get Git HTTP credentials from a trusted `socket` (FINGERPRINT::NAME, unix:///path or unencrypted tcp://host:port)")
+	flags.StringVar(&providerFlags.RegistryAuth, "registry-auth-provider", "", "Get registry credentials from a trusted `socket` (FINGERPRINT::NAME, unix:///path or unencrypted tcp://host:port)")
 	setFlagSetCapabilities(flags, maySelectProviders)
 	parent.AddFlagSet(flags)
 }
 
 func applyProviderDefaults(params *client.Params) error {
+	// Joining a session uses the parent client's provider settings.
+	if client.NestedSession() {
+		if providerFlags != (client.DefaultProviders{}) {
+			return errors.New("select providers on the client that starts the session")
+		}
+		return nil
+	}
 	cfg, err := readProviderDefaults(userconfig.Path())
 	if err != nil {
 		return err

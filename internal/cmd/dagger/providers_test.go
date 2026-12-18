@@ -34,7 +34,24 @@ func TestDefaultProviderFlags(t *testing.T) {
 	}
 }
 
+func TestNestedProviderSettings(t *testing.T) {
+	saved := providerFlags
+	t.Cleanup(func() { providerFlags = saved })
+	providerFlags = client.DefaultProviders{}
+	t.Setenv("DAGGER_SESSION_PORT", "3030")
+	path := filepath.Join(t.TempDir(), "config.toml")
+	t.Setenv("DAGGER_CONFIG", path)
+	require.NoError(t, os.WriteFile(path, []byte("[providers]\nmac='tcp://studio:4242'\n"), 0600))
+	var params client.Params
+	require.NoError(t, applyProviderDefaults(&params))
+	require.Zero(t, params.DefaultProviders)
+	providerFlags.Mac = "tcp://mini:4242"
+	require.ErrorContains(t, applyProviderDefaults(&params), "starts the session")
+}
+
 func TestDefaultProviderSettings(t *testing.T) {
+	t.Setenv("DAGGER_SESSION_PORT", "")
+	require.NoError(t, os.Unsetenv("DAGGER_SESSION_PORT"))
 	saved := providerFlags
 	t.Cleanup(func() { providerFlags = saved })
 	flags := pflag.NewFlagSet("providers", pflag.ContinueOnError)

@@ -142,3 +142,34 @@ func (ContainerSuite) TestDefaultRegistryAuthPrecedence(ctx context.Context, t *
 	require.True(t, explicit.Load())
 	require.Zero(t, calls.Load())
 }
+
+// The two empty machine inventories have different paths. A failed Resolve
+// identifies the host that received the call without needing a macOS VM.
+func (ServiceSuite) TestSharedMacProvider(ctx context.Context, t *testctx.T) {
+	c := connect(ctx, t)
+	client := engineClientContainer(ctx, t, c, devEngineContainerAsService(devEngineContainer(c))).
+		WithNewFile("/studio.toml", "").WithNewFile("/ci.toml", "").
+		WithNewFile("/mac.graphql", `{mac {withExec(args:["true"],disableDaggerInDagger:true) {stdout}}}`)
+	out, err := client.WithExec([]string{"sh", "-ec", `
+export NO_COLOR=1
+studio=$(XDG_STATE_HOME=/studio dagger identity)
+export XDG_STATE_HOME=/ci DAGGER_CONFIG=/ci.toml
+ci=$(dagger identity)
+XDG_STATE_HOME=/studio DAGGER_CONFIG=/studio.toml dagger --progress plain -m core share providers --as providers --endpoint mac --allow-peer "$ci" >/tmp/share 2>&1 &
+publisher=$!
+trap 'cat /tmp/share /tmp/mac 2>/dev/null || true; kill $publisher 2>/dev/null || true' EXIT
+for i in $(seq 1 45); do
+  kill -0 $publisher
+  grep -q 'Sharing providers' /tmp/share && break
+  sleep 1
+done
+grep -q 'Sharing providers (mac)' /tmp/share
+if timeout 30 dagger --progress plain --mac-provider "$studio::providers" -m core api query --doc=/mac.graphql >/tmp/mac 2>&1; then exit 1; fi
+grep -F 'no matching [[machines]] in /studio.toml' /tmp/mac
+kill -TERM $publisher
+wait $publisher || true
+echo 'reached studio'
+`}, core.ContainerWithExecOpts{DisableDaggerInDagger: true}).CombinedOutput(ctx)
+	require.NoError(t, err, out)
+	require.Contains(t, out, "reached studio")
+}

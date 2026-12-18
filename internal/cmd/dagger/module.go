@@ -116,6 +116,7 @@ func init() {
 	moduleAddFlags(scriptCmd, scriptCmd.PersistentFlags(), true)
 	shellAddFlags(scriptCmd)
 	moduleAddFlags(checksCmd, checksCmd.PersistentFlags(), false)
+	moduleAddFlags(shareCmd, shareCmd.PersistentFlags(), false)
 	moduleAddFlags(rootCmd, rootCmd.Flags(), true)
 	shellAddFlags(rootCmd)
 

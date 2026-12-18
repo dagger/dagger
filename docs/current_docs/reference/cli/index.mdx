@@ -80,12 +80,12 @@ dagger agent [MATRIX | LINK]... [OPTIONS]
   -d, --debug                           Enable engine and trace diagnostics
       --engine string                   Select the engine: cloud, image://, container://, tcp://, tls://, ssh://, kube-pod://, unix:// (or set DAGGER_ENGINE; run 'dagger help engine' for details)
       --env string                      Apply a named env overlay; writes target it, creating it if missing
-      --git-auth-provider socket        Get Git HTTP credentials from a trusted socket (unix:///path or unencrypted tcp://host:port)
-      --mac-provider socket             Run Mac commands on a trusted provider at socket (unix:///path or unencrypted tcp://host:port)
+      --git-auth-provider socket        Get Git HTTP credentials from a trusted socket (FINGERPRINT::NAME, unix:///path or unencrypted tcp://host:port)
+      --mac-provider socket             Run Mac commands on a trusted provider at socket (FINGERPRINT::NAME, unix:///path or unencrypted tcp://host:port)
   -E, --no-exit                         Leave the TUI running after completion
       --progress string                 Progress output format (auto, plain, tty, dots, logs, report) (default "auto")
   -q, --quiet count                     Reduce verbosity (show progress, but clean up at the end)
-      --registry-auth-provider socket   Get registry credentials from a trusted socket (unix:///path or unencrypted tcp://host:port)
+      --registry-auth-provider socket   Get registry credentials from a trusted socket (FINGERPRINT::NAME, unix:///path or unencrypted tcp://host:port)
   -i, --shell-on-error                  Open a shell when a Linux or Mac container command fails (needs an interactive terminal)
   -s, --silent                          Do not show progress at all
       --stop-timeout duration           How long services and execs get to stop after an interrupt (Ctrl-C, SIGTERM) before they are killed; 0 kills them at once. Overrides stopTimeout in the user config file (default 10s)
@@ -151,12 +151,12 @@ dagger api call [options] [function]...
   -d, --debug                           Enable engine and trace diagnostics
       --engine string                   Select the engine: cloud, image://, container://, tcp://, tls://, ssh://, kube-pod://, unix:// (or set DAGGER_ENGINE; run 'dagger help engine' for details)
       --env string                      Apply a named env overlay; writes target it, creating it if missing
-      --git-auth-provider socket        Get Git HTTP credentials from a trusted socket (unix:///path or unencrypted tcp://host:port)
-      --mac-provider socket             Run Mac commands on a trusted provider at socket (unix:///path or unencrypted tcp://host:port)
+      --git-auth-provider socket        Get Git HTTP credentials from a trusted socket (FINGERPRINT::NAME, unix:///path or unencrypted tcp://host:port)
+      --mac-provider socket             Run Mac commands on a trusted provider at socket (FINGERPRINT::NAME, unix:///path or unencrypted tcp://host:port)
   -E, --no-exit                         Leave the TUI running after completion
       --progress string                 Progress output format (auto, plain, tty, dots, logs, report) (default "auto")
   -q, --quiet count                     Reduce verbosity (show progress, but clean up at the end)
-      --registry-auth-provider socket   Get registry credentials from a trusted socket (unix:///path or unencrypted tcp://host:port)
+      --registry-auth-provider socket   Get registry credentials from a trusted socket (FINGERPRINT::NAME, unix:///path or unencrypted tcp://host:port)
   -i, --shell-on-error                  Open a shell when a Linux or Mac container command fails (needs an interactive terminal)
   -s, --silent                          Do not show progress at all
       --stop-timeout duration           How long services and execs get to stop after an interrupt (Ctrl-C, SIGTERM) before they are killed; 0 kills them at once. Overrides stopTimeout in the user config file (default 10s)
@@ -267,12 +267,12 @@ EOF
   -d, --debug                           Enable engine and trace diagnostics
       --engine string                   Select the engine: cloud, image://, container://, tcp://, tls://, ssh://, kube-pod://, unix:// (or set DAGGER_ENGINE; run 'dagger help engine' for details)
       --env string                      Apply a named env overlay; writes target it, creating it if missing
-      --git-auth-provider socket        Get Git HTTP credentials from a trusted socket (unix:///path or unencrypted tcp://host:port)
-      --mac-provider socket             Run Mac commands on a trusted provider at socket (unix:///path or unencrypted tcp://host:port)
+      --git-auth-provider socket        Get Git HTTP credentials from a trusted socket (FINGERPRINT::NAME, unix:///path or unencrypted tcp://host:port)
+      --mac-provider socket             Run Mac commands on a trusted provider at socket (FINGERPRINT::NAME, unix:///path or unencrypted tcp://host:port)
   -E, --no-exit                         Leave the TUI running after completion
       --progress string                 Progress output format (auto, plain, tty, dots, logs, report) (default "auto")
   -q, --quiet count                     Reduce verbosity (show progress, but clean up at the end)
-      --registry-auth-provider socket   Get registry credentials from a trusted socket (unix:///path or unencrypted tcp://host:port)
+      --registry-auth-provider socket   Get registry credentials from a trusted socket (FINGERPRINT::NAME, unix:///path or unencrypted tcp://host:port)
   -i, --shell-on-error                  Open a shell when a Linux or Mac container command fails (needs an interactive terminal)
   -s, --silent                          Do not show progress at all
       --stop-timeout duration           How long services and execs get to stop after an interrupt (Ctrl-C, SIGTERM) before they are killed; 0 kills them at once. Overrides stopTimeout in the user config file (default 10s)
@@ -332,12 +332,12 @@ dagger api with-session python main.py
   -d, --debug                           Enable engine and trace diagnostics
       --engine string                   Select the engine: cloud, image://, container://, tcp://, tls://, ssh://, kube-pod://, unix:// (or set DAGGER_ENGINE; run 'dagger help engine' for details)
       --env string                      Apply a named env overlay; writes target it, creating it if missing
-      --git-auth-provider socket        Get Git HTTP credentials from a trusted socket (unix:///path or unencrypted tcp://host:port)
-      --mac-provider socket             Run Mac commands on a trusted provider at socket (unix:///path or unencrypted tcp://host:port)
+      --git-auth-provider socket        Get Git HTTP credentials from a trusted socket (FINGERPRINT::NAME, unix:///path or unencrypted tcp://host:port)
+      --mac-provider socket             Run Mac commands on a trusted provider at socket (FINGERPRINT::NAME, unix:///path or unencrypted tcp://host:port)
   -E, --no-exit                         Leave the TUI running after completion
       --progress string                 Progress output format (auto, plain, tty, dots, logs, report) (default "auto")
   -q, --quiet count                     Reduce verbosity (show progress, but clean up at the end)
-      --registry-auth-provider socket   Get registry credentials from a trusted socket (unix:///path or unencrypted tcp://host:port)
+      --registry-auth-provider socket   Get registry credentials from a trusted socket (FINGERPRINT::NAME, unix:///path or unencrypted tcp://host:port)
   -i, --shell-on-error                  Open a shell when a Linux or Mac container command fails (needs an interactive terminal)
   -s, --silent                          Do not show progress at all
       --stop-timeout duration           How long services and execs get to stop after an interrupt (Ctrl-C, SIGTERM) before they are killed; 0 kills them at once. Overrides stopTimeout in the user config file (default 10s)
@@ -383,12 +383,12 @@ dagger check [--fail-fast] [MATRIX | LINK]... [OPTIONS]
   -d, --debug                           Enable engine and trace diagnostics
       --engine string                   Select the engine: cloud, image://, container://, tcp://, tls://, ssh://, kube-pod://, unix:// (or set DAGGER_ENGINE; run 'dagger help engine' for details)
       --env string                      Apply a named env overlay; writes target it, creating it if missing
-      --git-auth-provider socket        Get Git HTTP credentials from a trusted socket (unix:///path or unencrypted tcp://host:port)
-      --mac-provider socket             Run Mac commands on a trusted provider at socket (unix:///path or unencrypted tcp://host:port)
+      --git-auth-provider socket        Get Git HTTP credentials from a trusted socket (FINGERPRINT::NAME, unix:///path or unencrypted tcp://host:port)
+      --mac-provider socket             Run Mac commands on a trusted provider at socket (FINGERPRINT::NAME, unix:///path or unencrypted tcp://host:port)
   -E, --no-exit                         Leave the TUI running after completion
       --progress string                 Progress output format (auto, plain, tty, dots, logs, report) (default "auto")
   -q, --quiet count                     Reduce verbosity (show progress, but clean up at the end)
-      --registry-auth-provider socket   Get registry credentials from a trusted socket (unix:///path or unencrypted tcp://host:port)
+      --registry-auth-provider socket   Get registry credentials from a trusted socket (FINGERPRINT::NAME, unix:///path or unencrypted tcp://host:port)
   -i, --shell-on-error                  Open a shell when a Linux or Mac container command fails (needs an interactive terminal)
   -s, --silent                          Do not show progress at all
       --stop-timeout duration           How long services and execs get to stop after an interrupt (Ctrl-C, SIGTERM) before they are killed; 0 kills them at once. Overrides stopTimeout in the user config file (default 10s)
@@ -1249,12 +1249,12 @@ dagger generate [MATRIX | LINK]... [OPTIONS]
   -d, --debug                           Enable engine and trace diagnostics
       --engine string                   Select the engine: cloud, image://, container://, tcp://, tls://, ssh://, kube-pod://, unix:// (or set DAGGER_ENGINE; run 'dagger help engine' for details)
       --env string                      Apply a named env overlay; writes target it, creating it if missing
-      --git-auth-provider socket        Get Git HTTP credentials from a trusted socket (unix:///path or unencrypted tcp://host:port)
-      --mac-provider socket             Run Mac commands on a trusted provider at socket (unix:///path or unencrypted tcp://host:port)
+      --git-auth-provider socket        Get Git HTTP credentials from a trusted socket (FINGERPRINT::NAME, unix:///path or unencrypted tcp://host:port)
+      --mac-provider socket             Run Mac commands on a trusted provider at socket (FINGERPRINT::NAME, unix:///path or unencrypted tcp://host:port)
   -E, --no-exit                         Leave the TUI running after completion
       --progress string                 Progress output format (auto, plain, tty, dots, logs, report) (default "auto")
   -q, --quiet count                     Reduce verbosity (show progress, but clean up at the end)
-      --registry-auth-provider socket   Get registry credentials from a trusted socket (unix:///path or unencrypted tcp://host:port)
+      --registry-auth-provider socket   Get registry credentials from a trusted socket (FINGERPRINT::NAME, unix:///path or unencrypted tcp://host:port)
   -i, --shell-on-error                  Open a shell when a Linux or Mac container command fails (needs an interactive terminal)
   -s, --silent                          Do not show progress at all
       --stop-timeout duration           How long services and execs get to stop after an interrupt (Ctrl-C, SIGTERM) before they are killed; 0 kills them at once. Overrides stopTimeout in the user config file (default 10s)
@@ -2739,9 +2739,11 @@ dagger share MATRIX|LINK --as NAME --allow-peer FINGERPRINT
 ### Options
 
 ```
+      --allow-llm strings      List of URLs of remote modules allowed to access LLM APIs, or 'all' to allow every loaded module for the entire session
       --allow-peer string      Recipient fingerprint from dagger identity
       --as string              Name for the shared service
-      --endpoint stringArray   Share only this named endpoint (repeat for more, required for endpoints without TCP bindings)
+      --endpoint stringArray   Share only this named endpoint (repeat for more, required for providers and endpoints without TCP bindings)
+  -m, --load-module string     Use a one-off module (local path or git ref)
 ```
 
 ### Options inherited from parent commands
@@ -2792,12 +2794,12 @@ dagger shell [MATRIX | LINK] [OPTIONS]
   -d, --debug                           Enable engine and trace diagnostics
       --engine string                   Select the engine: cloud, image://, container://, tcp://, tls://, ssh://, kube-pod://, unix:// (or set DAGGER_ENGINE; run 'dagger help engine' for details)
       --env string                      Apply a named env overlay; writes target it, creating it if missing
-      --git-auth-provider socket        Get Git HTTP credentials from a trusted socket (unix:///path or unencrypted tcp://host:port)
-      --mac-provider socket             Run Mac commands on a trusted provider at socket (unix:///path or unencrypted tcp://host:port)
+      --git-auth-provider socket        Get Git HTTP credentials from a trusted socket (FINGERPRINT::NAME, unix:///path or unencrypted tcp://host:port)
+      --mac-provider socket             Run Mac commands on a trusted provider at socket (FINGERPRINT::NAME, unix:///path or unencrypted tcp://host:port)
   -E, --no-exit                         Leave the TUI running after completion
       --progress string                 Progress output format (auto, plain, tty, dots, logs, report) (default "auto")
   -q, --quiet count                     Reduce verbosity (show progress, but clean up at the end)
-      --registry-auth-provider socket   Get registry credentials from a trusted socket (unix:///path or unencrypted tcp://host:port)
+      --registry-auth-provider socket   Get registry credentials from a trusted socket (FINGERPRINT::NAME, unix:///path or unencrypted tcp://host:port)
   -i, --shell-on-error                  Open a shell when a Linux or Mac container command fails (needs an interactive terminal)
   -s, --silent                          Do not show progress at all
       --stop-timeout duration           How long services and execs get to stop after an interrupt (Ctrl-C, SIGTERM) before they are killed; 0 kills them at once. Overrides stopTimeout in the user config file (default 10s)
@@ -2835,12 +2837,12 @@ dagger start [MATRIX | LINK]... [OPTIONS]
   -d, --debug                           Enable engine and trace diagnostics
       --engine string                   Select the engine: cloud, image://, container://, tcp://, tls://, ssh://, kube-pod://, unix:// (or set DAGGER_ENGINE; run 'dagger help engine' for details)
       --env string                      Apply a named env overlay; writes target it, creating it if missing
-      --git-auth-provider socket        Get Git HTTP credentials from a trusted socket (unix:///path or unencrypted tcp://host:port)
-      --mac-provider socket             Run Mac commands on a trusted provider at socket (unix:///path or unencrypted tcp://host:port)
+      --git-auth-provider socket        Get Git HTTP credentials from a trusted socket (FINGERPRINT::NAME, unix:///path or unencrypted tcp://host:port)
+      --mac-provider socket             Run Mac commands on a trusted provider at socket (FINGERPRINT::NAME, unix:///path or unencrypted tcp://host:port)
   -E, --no-exit                         Leave the TUI running after completion
       --progress string                 Progress output format (auto, plain, tty, dots, logs, report) (default "auto")
   -q, --quiet count                     Reduce verbosity (show progress, but clean up at the end)
-      --registry-auth-provider socket   Get registry credentials from a trusted socket (unix:///path or unencrypted tcp://host:port)
+      --registry-auth-provider socket   Get registry credentials from a trusted socket (FINGERPRINT::NAME, unix:///path or unencrypted tcp://host:port)
   -i, --shell-on-error                  Open a shell when a Linux or Mac container command fails (needs an interactive terminal)
   -s, --silent                          Do not show progress at all
       --stop-timeout duration           How long services and execs get to stop after an interrupt (Ctrl-C, SIGTERM) before they are killed; 0 kills them at once. Overrides stopTimeout in the user config file (default 10s)
@@ -3210,12 +3212,12 @@ dagger workspace exec [OPTIONS] [--] COMMAND [ARGS...] [flags]
   -d, --debug                           Enable engine and trace diagnostics
       --engine string                   Select the engine: cloud, image://, container://, tcp://, tls://, ssh://, kube-pod://, unix:// (or set DAGGER_ENGINE; run 'dagger help engine' for details)
       --env string                      Apply a named env overlay; writes target it, creating it if missing
-      --git-auth-provider socket        Get Git HTTP credentials from a trusted socket (unix:///path or unencrypted tcp://host:port)
-      --mac-provider socket             Run Mac commands on a trusted provider at socket (unix:///path or unencrypted tcp://host:port)
+      --git-auth-provider socket        Get Git HTTP credentials from a trusted socket (FINGERPRINT::NAME, unix:///path or unencrypted tcp://host:port)
+      --mac-provider socket             Run Mac commands on a trusted provider at socket (FINGERPRINT::NAME, unix:///path or unencrypted tcp://host:port)
   -E, --no-exit                         Leave the TUI running after completion
       --progress string                 Progress output format (auto, plain, tty, dots, logs, report) (default "auto")
   -q, --quiet count                     Reduce verbosity (show progress, but clean up at the end)
-      --registry-auth-provider socket   Get registry credentials from a trusted socket (unix:///path or unencrypted tcp://host:port)
+      --registry-auth-provider socket   Get registry credentials from a trusted socket (FINGERPRINT::NAME, unix:///path or unencrypted tcp://host:port)
   -i, --shell-on-error                  Open a shell when a Linux or Mac container command fails (needs an interactive terminal)
   -s, --silent                          Do not show progress at all
       --stop-timeout duration           How long services and execs get to stop after an interrupt (Ctrl-C, SIGTERM) before they are killed; 0 kills them at once. Overrides stopTimeout in the user config file (default 10s)

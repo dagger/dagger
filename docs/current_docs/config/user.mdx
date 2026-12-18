@@ -123,6 +123,27 @@ The Mac socket supports commands and terminals. It does not support desktop acce
 `host.providers()` exposes only the client's own providers. It does not forward configured defaults or `DAGGER_MAC_HOST`.
 A host policy blocks provider sockets.
 
+### Use a shared provider
+
+Connect both clients to the same trusted engine. Run `dagger identity` on each client.
+Set `CI_ID` on the Mac to the runner's fingerprint. Set `STUDIO_ID` on the runner to the Mac's fingerprint.
+
+On the Mac, share only the Mac endpoint. Keep the command running.
+
+```shell
+dagger -m core share providers --as providers --endpoint mac --allow-peer "$CI_ID"
+```
+
+On the runner, use the address that the Mac prints. Existing calls to `dag.mac()` use this provider.
+
+```shell
+dagger --mac-provider "$STUDIO_ID::providers" check
+```
+
+You can also set `mac` in `[providers]` to the same address.
+For Git or registry credentials, select the `git-auth` or `registry-auth` endpoint and use the corresponding flag.
+The recipient can read credentials from each endpoint you select.
+
 ## Stop timeout
 
 When you interrupt a run (Ctrl-C, or SIGTERM to the CLI), Dagger sends SIGTERM to its running services and execs, and SIGKILL to any still running after the stop timeout. A second interrupt sends SIGKILL at once. The stop timeout is 10 seconds by default. To change it, set a duration:
