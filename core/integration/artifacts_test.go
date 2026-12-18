@@ -1131,7 +1131,7 @@ func (ArtifactsSuite) TestHelpProgress(ctx context.Context, t *testctx.T) {
 				require.NotContains(t, out, action)
 				progress, err := result.Stderr(ctx)
 				require.NoError(t, err)
-				if mode == "verbose" {
+				if mode == "verbose" && command == "list" {
 					require.Contains(t, progress, action)
 				} else {
 					require.NotContains(t, progress, action)

@@ -29,6 +29,9 @@ func TestArtifactPathsUseModuleSelectors(t *testing.T) {
 		{name: "unscoped alternative", addresses: []string{"dag://?module=go", "dag://"}},
 		{name: "collection is not a module", addresses: []string{"dag://?go-module=api"}},
 		{name: "collection binding keeps its scope", addresses: []string{"dag://?module=go&python-package=api"}},
+		{name: "exact matrix", addresses: []string{"Docs.server"}, want: []string{"dag://#Docs.server"}},
+		{name: "matrix glob needs all modules", addresses: []string{"*.test"}},
+		{name: "explicit path", addresses: []string{"dag://Docs"}, want: []string{"Docs"}},
 		{name: "a matrix", addresses: []string{"dag://#Project.lint"}, want: []string{"dag://#Project.lint"}},
 		{name: "a matrix keeps its row selectors for the filter", addresses: []string{"dag://#Project.lint&suite=go"}, want: []string{"dag://#Project.lint"}},
 		{name: "a matrix with a flag that is no module", addresses: []string{"dag://#Project.lint"}, keys: []dagaddress.Pair{{Dimension: "suite", Key: "go", HasKey: true}}, want: []string{"dag://#Project.lint"}},
@@ -60,7 +63,7 @@ func TestArtifactDimensionHelp(t *testing.T) {
 	help := artifactCommandFlags(cmd)
 	require.Contains(t, help, "--go-module PATH")
 	require.Contains(t, help, "--go-modules ")
-	require.Contains(t, help, "--artifact-go-module NAME")
+	require.NotContains(t, help, "--artifact-go-module NAME")
 	require.NotContains(t, help, "stringArray")
 	keys := artifactKeyFlags(cmd)
 	require.Contains(t, keys, dagaddress.Pair{Dimension: "go/modules"})
@@ -86,7 +89,7 @@ func TestArtifactDimensionHelpSelection(t *testing.T) {
 	require.Nil(t, child.Flag("artifact-go-module"))
 	require.NotNil(t, child.Flag("check"))
 	require.Equal(t, list.Flag("go-module").Usage, child.Flag("go-module").Usage)
-	require.Contains(t, child.Flag("go-module").Usage, "values: 'dagger list go-modules -a'")
+	require.Contains(t, child.Flag("go-module").Usage, "dagger list go-modules -a")
 }
 
 func TestArtifactListFlagsRequireList(t *testing.T) {
@@ -129,11 +132,13 @@ func TestArtifactPreparationDoesNotConnect(t *testing.T) {
 		{"list", "--type=Check"},
 		{"list", "--help"},
 		{"help", "list"},
+		{"start", "--help"},
+		{"help", "start"},
 	} {
 		t.Run(args[1], func(t *testing.T) {
 			root := &cobra.Command{Use: "dagger"}
 			listCmd = newListCommand()
-			root.AddCommand(listCmd)
+			root.AddCommand(listCmd, &cobra.Command{Use: "start"})
 			ctx, cancel := context.WithCancel(t.Context())
 			cancel() // Any engine call during preparation must fail.
 			discovery, err := prepareArtifactCommands(ctx, root, parseGlobalFlags(root, args), args)
@@ -198,9 +203,8 @@ func TestArtifactSelectorFlags(t *testing.T) {
 			require.Nil(t, cmd.Flag(name), name)
 		}
 		help := artifactCommandFlags(cmd)
-		require.Regexp(t, `(?m)^\s+--go\s+Select artifacts from module go`, help)
-		require.Regexp(t, `(?m)^\s+--check NAME\s+Select checks by`, help)
-		require.NotRegexp(t, `(?m)^\s+--by-go\s`, help)
+		require.Contains(t, help, "--module NAME")
+		require.NotRegexp(t, `(?m)^\s+--(go|by-go|check)\s`, help)
 		require.NoError(t, cmd.ParseFlags([]string{"--go", "--module=missing", "--check=test", "--check=stale"}))
 		require.ElementsMatch(t, []dagaddress.Pair{
 			{Dimension: "module", Key: "go", HasKey: true},
@@ -281,10 +285,7 @@ func TestArtifactNameHelp(t *testing.T) {
 	cmd := &cobra.Command{Use: "check"}
 	registerCommandArtifactFlags(cmd)
 	registerArtifactDimensionHelp(cmd, definitions, definitions)
-	require.NotNil(t, cmd.Flag("name"))
-	require.Equal(t, "Select artifacts by their full local field path `NAME`", cmd.Flag("name").Usage)
-	require.Regexp(t, `(?m)^\s+--name NAME\s+Select artifacts`, artifactCommandFlags(cmd))
-	require.NotContains(t, artifactCommandFlags(cmd), "stringArray")
+	require.True(t, cmd.Flag("name").Hidden)
 	require.NoError(t, cmd.ParseFlags([]string{"--name=generate.stale", "--name=test"}))
 	require.Equal(t, []dagaddress.Pair{{Dimension: "name", Key: "generate.stale", HasKey: true}, {Dimension: "name", Key: "test", HasKey: true}}, artifactKeyFlags(cmd))
 	require.Empty(t, artifactDimensionFlagNames(cmd, definitions)["name"].Presence)

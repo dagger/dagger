@@ -1309,6 +1309,14 @@ func (GeneratorsSuite) TestWorkspaceGenerateNarrowsToRequestedModule(ctx context
 		require.NotContains(t, out, "intentionally invalid")
 	})
 
+	t.Run("matrix patterns respect --require-load", func(ctx context.Context, t *testctx.T) {
+		out, err := base.With(daggerExec("generate", "-l", "*.generate")).Stdout(ctx)
+		require.NoError(t, err)
+		require.Contains(t, out, "Good.generate")
+		_, err = base.With(daggerExec("generate", "-l", "*.generate", "--require-load")).Stdout(ctx)
+		requireErrOut(t, err, "workspace modules could not be loaded")
+	})
+
 	t.Run("generating only the healthy module succeeds", func(ctx context.Context, t *testctx.T) {
 		// generate -y is multi-request (list, then run+apply); the later
 		// requests must keep recognizing the already-loaded module instead of

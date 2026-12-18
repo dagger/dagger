@@ -29,14 +29,14 @@ var (
 
 func init() {
 	registerCommandArtifactFlags(shellCmd)
-	shellCmd.Flags().BoolVarP(&terminalListMode, "list", "l", false, "List available shells")
+	shellCmd.Flags().BoolVarP(&terminalListMode, "list", "l", false, "List containers and directories")
 	shellCmd.Flags().StringVarP(&terminalCommand, "command", "c", "", "Run a shell `command` and return its exit code")
 	shellCmd.Flags().StringArrayVar(&terminalCopies, "copy", nil, "Copy a directory into the container: `[PATH=]SOURCE` (repeatable)")
 	shellCmd.Flags().StringArrayVar(&terminalInits, "init", nil, "Run a shell `command` before opening the shell (repeatable)")
 }
 
 var shellCmd = &cobra.Command{
-	Use:     "shell [FILTERS] [OPTIONS]",
+	Use:     "shell [MATRIX | LINK] [OPTIONS]",
 	Aliases: []string{"sh"},
 	Annotations: map[string]string{
 		visibleAliasesAnnotation: "sh",

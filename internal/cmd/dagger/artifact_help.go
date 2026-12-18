@@ -30,13 +30,15 @@ func artifactCommandUsage(cmd *cobra.Command) string {
 	case "start":
 		run, list = "Start services", "List services"
 	case "shell":
-		run, list = "Open a shell", "List shells"
+		run, list = "Open a shell", "List containers and directories"
 	case "agent":
-		run, list = "Start agents", "List agents"
+		run, list = "Start one agent", "List available expertise"
 	}
-	listUsage := cmd.CommandPath() + " -l [FILTERS] [OPTIONS]"
-	width := max(len(cmd.UseLine()), len(listUsage))
-	return fmt.Sprintf("  %-*s   %s\n  %-*s   %s", width, cmd.UseLine(), run, width, listUsage, list)
+	runUsage := cmd.UseLine()
+	_, args, _ := strings.Cut(cmd.Use, " ")
+	listUsage := cmd.CommandPath() + " -l " + strings.TrimPrefix(args, "[--fail-fast] ")
+	width := max(len(runUsage), len(listUsage))
+	return fmt.Sprintf("  %-*s   %s\n  %-*s   %s", width, runUsage, run, width, listUsage, list)
 }
 
 func artifactCommandFlags(cmd *cobra.Command) string {
@@ -69,64 +71,22 @@ func artifactCommandFlags(cmd *cobra.Command) string {
 		}
 		groups[group].AddFlag(&copy)
 	})
-	filters := pflag.NewFlagSet("filters", pflag.ContinueOnError)
-	filters.SortFlags = false
-	if group := groups["Filters"]; group != nil {
-		group.VisitAll(func(flag *pflag.Flag) {
-			if flag.Name != "generated[=true|false]" && flag.Name != "skip" {
-				filters.AddFlag(flag)
-			}
-		})
-		if generated := group.Lookup("generated[=true|false]"); generated != nil {
-			filters.AddFlag(generated)
-		}
-	}
-	link, target := "LINK...", "artifacts"
-	switch cmd.Name() {
-	case "check":
-		target = "checks"
-	case "generate":
-		target = "generators"
-	case "start":
-		target = "services"
-	case "agent":
-		target = "agents"
-	case "shell":
-		link, target = "LINK", "containers and directories"
-	}
-	// This help-only entry lets pflag align and wrap the positional argument
-	// with the flags. It is never registered on the command.
-	filters.Bool(link, false, "Filter "+target+" by their DAG link. See 'dagger help links'")
-	if group := groups["Filters"]; group != nil {
-		if skip := group.Lookup("skip"); skip != nil {
-			filters.AddFlag(skip)
-		}
-	}
-	groups["Filters"] = filters
 	var out strings.Builder
+	fmt.Fprintf(&out, "  Use a name from the MATRIX column, a type, a glob or a DAG link.\n  Run %s MATRIX --help for collection flags.\n\n", cmd.CommandPath())
 	for _, title := range []string{"Filters", "Options", "List options", "Workspace options", "Execution options", "Tracing options"} {
 		group := groups[title]
-		if title != "Filters" && (group == nil || !group.HasAvailableFlags()) {
+		if group == nil || !group.HasAvailableFlags() {
 			continue
 		}
 		out.WriteString(toUpperBold(title) + "\n")
-		if group != nil {
-			ordered := group
-			if title != "Filters" {
-				ordered = sortRequiredFlags(group)
+		usage := flagUsagesWrapped(sortRequiredFlags(group))
+		group.VisitAll(func(flag *pflag.Flag) {
+			name, _ := pflag.UnquoteUsage(flag)
+			if name != "" {
+				usage = strings.Replace(usage, "--"+flag.Name+" "+name+" ", "--"+flag.Name+" "+strings.ToUpper(name)+" ", 1)
 			}
-			usage := flagUsagesWrapped(ordered)
-			if title == "Filters" {
-				usage = strings.Replace(usage, "--"+link+" ", link+"   ", 1)
-			}
-			group.VisitAll(func(flag *pflag.Flag) {
-				name, _ := pflag.UnquoteUsage(flag)
-				if name != "" {
-					usage = strings.Replace(usage, "--"+flag.Name+" "+name+" ", "--"+flag.Name+" "+strings.ToUpper(name)+" ", 1)
-				}
-			})
-			out.WriteString(usage)
-		}
+		})
+		out.WriteString(usage)
 		out.WriteByte('\n')
 	}
 	return out.String()
