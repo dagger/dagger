@@ -349,6 +349,48 @@ func pushSpan(t *testctx.T, c *client.Client, name string) {
 	require.Equal(t, http.StatusCreated, resp.Code, resp.Body.String())
 }
 
+// TestInterruptLeavesSession checks that interrupting any client of a detached
+// session, the creator included, stops none of the session's work: a detached
+// session ends only when it is stopped.
+func (DetachedSessionSuite) TestInterruptLeavesSession(ctx context.Context, t *testctx.T) {
+	for _, who := range []string{"creator", "joiner"} {
+		t.Run(who, func(ctx context.Context, t *testctx.T) {
+			creator := connectEngineClient(ctx, t, client.Params{DetachedSession: true})
+			stopSessionOnCleanup(ctx, t, creator.SessionID)
+			joiner := connectEngineClient(ctx, t, client.Params{SessionID: creator.SessionID})
+			c := creator.Dagger()
+
+			// The service serves a body made when it starts, so the same body
+			// twice means the same running instance.
+			svc, err := core.NewQuery(c).Container().
+				From(busyboxImage).
+				WithExposedPort(8080).
+				AsService(core.ContainerAsServiceOpts{
+					Args: []string{"sh", "-c", "mkdir -p /www && cat /proc/sys/kernel/random/uuid > /www/index.html && exec httpd -f -p 8080 -h /www"},
+				}).
+				Start(ctx)
+			require.NoError(t, err)
+			before, err := fetchFromService(ctx, c, svc)
+			require.NoError(t, err)
+			require.NotEmpty(t, before)
+
+			interrupted := creator
+			if who == "joiner" {
+				interrupted = joiner
+			}
+			require.NoError(t, interrupted.Interrupt(ctx, 10*time.Second, false))
+			require.NoError(t, interrupted.Interrupt(ctx, 0, true))
+
+			// A graceful stop of the services would take effect well within this
+			// wait, and fetching again would start the service anew.
+			time.Sleep(5 * time.Second)
+			after, err := fetchFromService(ctx, c, svc)
+			require.NoError(t, err)
+			require.Equal(t, before, after, "the interrupt stopped the session's service")
+		})
+	}
+}
+
 func (DetachedSessionSuite) TestSessionTelemetry(ctx context.Context, t *testctx.T) {
 	marker := identity.NewID()
 	creator := connectEngineClient(ctx, t, client.Params{DetachedSession: true})

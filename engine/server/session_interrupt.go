@@ -136,9 +136,17 @@ func (i *sessionInterrupt) interrupted() bool {
 
 // serveInterrupt handles the main client's interrupts: the first starts a
 // graceful interrupt of the session, which stops its services right away;
-// a forced one kills what is still stopping.
+// a forced one kills what is still stopping. In a detached session an
+// interrupt of any client does nothing: the session ends only when it is
+// stopped, and its services are meant to keep running.
 func (srv *Server) serveInterrupt(w http.ResponseWriter, r *http.Request, client *clientRuntime) error {
 	sess := client.daggerSession
+	if sess.detached {
+		// Answer success to every client: the CLI interrupts each session it
+		// is connected to, attached ones included, and warns when one refuses.
+		w.WriteHeader(http.StatusNoContent)
+		return nil
+	}
 	if sess.interrupt == nil {
 		return httpErr(errors.New("session cannot be interrupted"), http.StatusConflict)
 	}
