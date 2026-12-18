@@ -79,19 +79,14 @@ type GitFilesLoader func(ctx context.Context, files []string) (GitFileReader, er
 // loaded, by its path.
 type GitFileReader func(ctx context.Context, path string) ([]byte, error)
 
-// GitTreeFiles is a commit's tree in a blobless mirror: every path and object
-// ID is known, and file contents are fetched by ID when asked for.
-//
-// Contents come from one of two places. With git set, which is valid only
-// while the mirror is held, Fetch fetches them into the mirror and Read reads
-// them there. With load set, which holds no mirror, Fetch loads them by object
-// ID and Read reads what was loaded.
+// GitTreeFiles is a commit's tree: every path and object ID is known from its
+// listing, and file contents are loaded by object ID when asked for (Fetch),
+// from the repository's cached reads of those objects (GitFilesLoader), so a
+// tree holds no mirror and reads nothing from one.
 type GitTreeFiles struct {
 	// Tree is the commit's paths.
 	Tree *layercopy.PathTree
 
-	repo    *RemoteGitRepository
-	git     *gitutil.GitCLI
 	entries map[string]gitTreeEntry
 
 	load    GitFilesLoader
@@ -103,18 +98,15 @@ type gitTreeEntry struct {
 	oid  string
 }
 
-// LoadGitTreeFiles lists the commit sha's tree in the blobless mirror git
-// reads, without fetching any file's contents. Fetch gets them through repo.
-func LoadGitTreeFiles(ctx context.Context, repo *RemoteGitRepository, git *gitutil.GitCLI, sha string) (*GitTreeFiles, error) {
+// LoadGitTreeFiles lists the tree of a commit in the repository git reads, and
+// nothing of its files: they are loaded by load, when asked for (Fetch), and
+// never from that repository, so the list is the only read it makes of it.
+func LoadGitTreeFiles(ctx context.Context, git *gitutil.GitCLI, sha string, load GitFilesLoader) (*GitTreeFiles, error) {
 	listing, err := git.Run(ctx, "ls-tree", "-r", "-z", "--full-tree", sha)
 	if err != nil {
 		return nil, fmt.Errorf("list tree: %w", err)
 	}
-	files := &GitTreeFiles{
-		repo:    repo,
-		git:     git,
-		entries: map[string]gitTreeEntry{},
-	}
+	files := &GitTreeFiles{entries: map[string]gitTreeEntry{}, load: load}
 	var paths []string
 	for line := range bytes.SplitSeq(listing, []byte{0}) {
 		if len(line) == 0 {
@@ -203,46 +195,16 @@ func (files *GitTreeFiles) Named(names ...string) []string {
 	return paths
 }
 
-// Fetch gets the contents of paths in one request, as Git itself asks a
-// promisor remote for a batch of objects. A path the tree doesn't have, or
-// whose contents the mirror holds, needs nothing. It asks the mirror only
-// about these paths' objects, not the commit's whole tree: on an empty mirror
-// that is every object of the commit.
+// Fetch loads the contents of paths, the ones not loaded before, in one read
+// by object ID. The list it sends depends only on the objects and their paths,
+// in the order of a read of the same files (GitSparseReadFiles), so a commit
+// that changes none of them sends the same list as the commit before it. A path
+// the tree doesn't have needs nothing. A symlink's contents are its target,
+// which a loaded file can't give, so it has none to load, and Read of it fails.
 //
-// Where contents are loaded by object ID instead (load), Fetch loads those of
-// paths not loaded before in one read, and fetches nothing into the mirror. A
-// symlink's contents are its target, which a loaded file can't give, so it has
-// none to load, and Read of it fails.
+// It holds only the files asked for, never an attribute file, so none is
+// converted as a checkout converts it: Read gives the bytes of the object.
 func (files *GitTreeFiles) Fetch(ctx context.Context, paths []string) error {
-	if files.load != nil {
-		return files.loadContents(ctx, paths)
-	}
-	var oids []string
-	for _, p := range paths {
-		if entry, ok := files.entries[p]; ok && entry.mode != gitModeGitlink {
-			oids = append(oids, entry.oid)
-		}
-	}
-	lacking, err := gitMissingObjects(ctx, files.git, oids)
-	if err != nil {
-		return fmt.Errorf("fetch file contents: %w", err)
-	}
-	if len(lacking) == 0 {
-		return nil
-	}
-	if err := files.repo.fetchBlobs(ctx, files.git, strings.NewReader(strings.Join(lacking, "\n")+"\n"), false); err != nil {
-		return fmt.Errorf("fetch file contents: %w", err)
-	}
-	return nil
-}
-
-// loadContents is Fetch of contents that are loaded by object ID. The list it
-// sends depends only on the objects and their paths, in the order of a read of
-// the same files (GitSparseReadFiles), so a commit that changes none of them
-// sends the same list as the commit before it. It holds only the files asked
-// for, never an attribute file, so none is converted as a checkout converts it:
-// Read gives the bytes of the object.
-func (files *GitTreeFiles) loadContents(ctx context.Context, paths []string) error {
 	var list, loading []string
 	for _, p := range paths {
 		entry, ok := files.entries[p]
@@ -275,12 +237,8 @@ func (files *GitTreeFiles) loadContents(ctx context.Context, paths []string) err
 
 // Read returns a file's contents as Git stores them, after Fetch.
 func (files *GitTreeFiles) Read(ctx context.Context, p string) ([]byte, error) {
-	entry, ok := files.entries[p]
-	if !ok {
+	if _, ok := files.entries[p]; !ok {
 		return nil, fmt.Errorf("read %q: %w", p, os.ErrNotExist)
-	}
-	if files.load == nil {
-		return files.git.Run(ctx, "cat-file", "blob", entry.oid)
 	}
 	read, ok := files.readers[p]
 	if !ok {
@@ -495,14 +453,13 @@ func (ref *RemoteGitRef) buildSparseWorkspaceLists(
 		var files *GitTreeFiles
 		err := repo.mount(ctx, 1, false, []GitRefBackend{ref}, func(ctx context.Context, git *gitutil.GitCLI) error {
 			var err error
-			files, err = LoadGitTreeFiles(ctx, repo, git, ref.SHA)
+			files, err = LoadGitTreeFiles(ctx, git, ref.SHA, load)
 			return err
 		})
 		if err != nil {
 			return err
 		}
-		// The mirror is released: its CLI is valid no longer.
-		files.git, files.load = nil, load
+		// The mirror is released: the files are loaded from here on.
 		var manifest, objects []byte
 		listsObjects := !files.hasSubmodules()
 		if listsObjects {
