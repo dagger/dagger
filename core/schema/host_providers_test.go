@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"net"
+	"slices"
 	"testing"
 
 	"github.com/dagger/dagger/core"
@@ -22,7 +23,7 @@ import (
 func TestHostProvidersCurrentClient(t *testing.T) {
 	srv := &hostProviderTestServer{
 		currentTypeDefsTestServer: &currentTypeDefsTestServer{},
-		connections:               map[string]*grpc.ClientConn{"a": newHostProviderConn(t), "b": newHostProviderConn(t)},
+		connections:               map[string]*grpc.ClientConn{"a": newHostProviderConn(t), "b": newHostProviderConn(t), "legacy": newHostProviderConn(t, sockets.Secrets)},
 	}
 	cache, err := dagql.NewCache(t.Context(), "", nil, nil)
 	require.NoError(t, err)
@@ -62,7 +63,8 @@ func TestHostProvidersCurrentClient(t *testing.T) {
 		require.NoError(t, err)
 		require.JSONEq(t, expected, string(encoded))
 	}
-	query(ctxA, `{host {providers {endpoints}}}`, `{"host":{"providers":{"endpoints":["git-auth","mac","registry-auth"]}}}`)
+	query(ctxA, `{host {providers {endpoints}}}`, `{"host":{"providers":{"endpoints":["git-auth","mac","registry-auth","secrets"]}}}`)
+	query(caller("legacy"), `{host {providers {endpoints}}}`, `{"host":{"providers":{"endpoints":["git-auth","mac","registry-auth"]}}}`)
 	// Even when workspace metadata names A, only B can export a host
 	// provider from B's held execution scope.
 	gitSocket := func(ctx context.Context) dagql.ObjectResult[*core.Socket] {
@@ -114,12 +116,15 @@ func (s *hostProviderTestServer) SpecificClientAttachableConn(_ context.Context,
 	return nil, false, status.Error(codes.PermissionDenied, "provider attachable is unavailable")
 }
 
-func newHostProviderConn(t *testing.T) *grpc.ClientConn {
+func newHostProviderConn(t *testing.T, omit ...string) *grpc.ClientConn {
 	t.Helper()
 	listener := bufconn.Listen(1024 * 1024)
 	server := grpc.NewServer()
 	providers := sockets.HostProviders{}
 	for _, name := range hostProviderNames {
+		if slices.Contains(omit, name) {
+			continue
+		}
 		providers[sockets.ProviderURL(name)] = func(*grpc.Server) {}
 	}
 	engineclient.SocketProvider{EnableHostNetworkAccess: true, Providers: providers}.Register(server)

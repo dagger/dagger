@@ -15,7 +15,7 @@ func TestDefaultProviderFlags(t *testing.T) {
 	check, _, err := root.Find([]string{"check"})
 	require.NoError(t, err)
 
-	for _, name := range []string{"mac-provider", "git-auth-provider", "registry-auth-provider"} {
+	for _, name := range []string{"mac-provider", "git-auth-provider", "registry-auth-provider", "secret-provider"} {
 		arg := "--" + name + "=tcp://localhost:4242"
 		require.NoError(t, validateFlagCapabilities(root, []string{arg, "check"}))
 		require.NoError(t, validateFlagCapabilities(root, []string{"check", arg}))

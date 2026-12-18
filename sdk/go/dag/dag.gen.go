@@ -325,6 +325,13 @@ func Secret(uri string, opts ...core.SecretOpts) *core.Secret {
 	return core.NewSecret(uri, opts...)
 }
 
+// Use a socket that serves the secret provider protocol.
+//
+// Deprecated: use dagger.io/dagger/core.NewSecretProvider instead.
+func SecretProvider(socket *core.Socket) *core.SecretProvider {
+	return core.NewSecretProvider(socket)
+}
+
 // Load the module at the given address and serve its API in the current session.
 //
 // A local address resolves against the caller's workspace, so a generated client can serve the module it is bound to without reaching for the workspace itself.

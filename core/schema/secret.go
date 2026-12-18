@@ -10,6 +10,7 @@ import (
 	"github.com/dagger/dagger/dagql"
 	"github.com/dagger/dagger/engine"
 	"github.com/dagger/dagger/engine/client/secretprovider"
+	"github.com/dagger/dagger/engine/session/sockets"
 	"github.com/dagger/dagger/engine/slog"
 	"github.com/opencontainers/go-digest"
 )
@@ -19,7 +20,24 @@ type secretSchema struct{}
 var _ SchemaResolvers = &secretSchema{}
 
 func (s *secretSchema) Install(srv *dagql.Server) {
+	srv.InstallObject(dagql.NewClass[*core.SecretProvider](srv).View(serviceEndpointsView))
+	dagql.Fields[*core.SecretProvider]{
+		dagql.Func("socket", func(ctx context.Context, p *core.SecretProvider, _ struct{}) (dagql.ObjectResult[*core.Socket], error) {
+			return dedicatedProviderSocket(ctx, p.Socket, sockets.Secrets)
+		}).View(serviceEndpointsView).WithInput(dagql.PerCallInput).
+			Doc("The current client's dedicated secret socket. Custom providers cannot expose their underlying socket."),
+	}.Install(srv)
 	dagql.Fields[*core.Query]{
+		dagql.Func("secretProvider", func(ctx context.Context, _ *core.Query, args struct{ Socket core.SocketID }) (*core.SecretProvider, error) {
+			sock, err := args.Socket.Load(ctx, dagql.CurrentDagqlServer(ctx))
+			if err != nil {
+				return nil, err
+			}
+			return &core.SecretProvider{ProviderSocket: core.ProviderSocket{Socket: sock}}, nil
+		}).View(serviceEndpointsView).
+			Doc("Use a socket that serves the secret provider protocol.").
+			Args(dagql.Arg("socket").Doc("The socket that receives secret lookup requests.")),
+
 		dagql.NodeFunc("secret", s.secret).
 			WithInput(dagql.PerCallInput).
 			Doc(`Creates a new secret.`).
@@ -30,6 +48,7 @@ func (s *secretSchema) Install(srv *dagql.Server) {
 					`For example, two secrets with the same cache key provided as secret env vars to other wise equivalent containers will result in the container withExecs hitting the cache for each other.`,
 					`If not set, the cache key for the secret will be derived from its plaintext value as looked up when the secret is constructed.`,
 				),
+				dagql.Arg("provider").View(serviceEndpointsView).Doc("Resolve this URI with the specified provider. The provider receives the full URI. A failed lookup stops the call."),
 			),
 
 		dagql.NodeFunc("setSecret", s.setSecret).
@@ -62,6 +81,7 @@ func (s *secretSchema) Install(srv *dagql.Server) {
 type secretArgs struct {
 	URI      string
 	CacheKey dagql.Optional[dagql.String]
+	Provider dagql.Optional[dagql.ID[*core.SecretProvider]]
 }
 
 func (s *secretSchema) secret(
@@ -84,21 +104,37 @@ func (s *secretSchema) secret(
 	if err != nil {
 		return dagql.ObjectResult[*core.Secret]{}, fmt.Errorf("failed to get dagql cache: %w", err)
 	}
-	if _, _, err := secretprovider.ResolverForID(args.URI); err != nil {
-		return dagql.ObjectResult[*core.Secret]{}, err
+	var owner *engine.ClientMetadata
+	if !args.Provider.Valid {
+		if _, _, err := secretprovider.ResolverForID(args.URI); err != nil {
+			return dagql.ObjectResult[*core.Secret]{}, err
+		}
+		// Ask which client the secret is read through before reading it: minting
+		// reads the plaintext right away (below) to derive the handle, so this is
+		// where an agent-driven module asking for the owner's host secret is
+		// approved or denied (see Server.AuthorizeSecret).
+		owner, err = parent.Self().AuthorizeSecret(ctx, args.URI)
+		if err != nil {
+			return dagql.ObjectResult[*core.Secret]{}, err
+		}
 	}
-	// Ask which client the secret is read through before reading it: minting
-	// reads the plaintext right away (below) to derive the handle, so this is
-	// where an agent-driven module asking for the owner's host secret is
-	// approved or denied (see Server.AuthorizeSecret).
-	owner, err := parent.Self().AuthorizeSecret(ctx, args.URI)
-	if err != nil {
-		return dagql.ObjectResult[*core.Secret]{}, err
-	}
-
 	var concreteVal *core.Secret
 	var handle dagql.SessionResourceHandle
 	switch {
+	case args.Provider.Valid:
+		provider, err := args.Provider.Value.Load(ctx, srv)
+		if err != nil {
+			return dagql.ObjectResult[*core.Secret]{}, err
+		}
+		plaintext, err := provider.Self().Resolve(ctx, args.URI)
+		if err != nil {
+			return dagql.ObjectResult[*core.Secret]{}, err
+		}
+		concreteVal = &core.Secret{URIVal: args.URI, PlaintextVal: plaintext, PlaintextHeld: true}
+		handle = core.SecretHandleFromPlaintext(parent.Self().SecretSalt(), plaintext)
+		if args.CacheKey.Valid {
+			handle = core.SecretHandleFromCacheKey(string(args.CacheKey.Value))
+		}
 	case owner != nil:
 		// An approved read of the owner's host: read it once, now, and hold
 		// the value, so the one approval does not let every later use read

@@ -13844,7 +13844,7 @@ func (r *Host) MachineInventory() *HostMachineInventory {
 	}
 }
 
-// The current client's git-auth, mac and registry-auth sockets. Only give these endpoints to trusted code. The auth endpoints can read credentials. The mac endpoint grants VM execution and terminal access.
+// The current client's git-auth, mac, registry-auth and secrets sockets. The secrets endpoint denies all requests unless the owner grants specific references. Only give these endpoints to trusted code. The auth endpoints can read credentials. The mac endpoint grants VM execution and terminal access.
 func (r *Host) Providers() *Service {
 	q := r.query.Select("providers")
 
@@ -21419,6 +21419,8 @@ type SecretOpts struct {
 	//
 	// If not set, the cache key for the secret will be derived from its plaintext value as looked up when the secret is constructed.
 	CacheKey string
+	// Resolve this URI with the specified provider. The provider receives the full URI. A failed lookup stops the call.
+	Provider *SecretProvider
 }
 
 // Creates a new secret.
@@ -21429,12 +21431,28 @@ func (r *Query) Secret(uri string, opts ...SecretOpts) *Secret {
 		if !querybuilder.IsZeroValue(opts[i].CacheKey) {
 			q = q.Arg("cacheKey", opts[i].CacheKey)
 		}
+		// `provider` optional argument
+		if !querybuilder.IsZeroValue(opts[i].Provider) {
+			q = q.Arg("provider", opts[i].Provider)
+		}
 	}
 	q = q.Arg("uri", uri)
 
 	return &Secret{
 		query:     q,
 		refetchID: true,
+	}
+}
+
+// Use a socket that serves the secret provider protocol.
+func (r *Query) SecretProvider(socket *Socket) *SecretProvider {
+	assertNotNil("socket", socket)
+	q := r.query.Select("secretProvider")
+	q = q.Arg("socket", socket)
+
+	return &SecretProvider{
+		query:     q,
+		refetchID: r.refetchID,
 	}
 }
 
@@ -22437,6 +22455,97 @@ func (r *Secret) URI(ctx context.Context) (string, error) {
 // AsNode returns this Secret as a Node.
 // This is a local type conversion — no GraphQL call.
 func (r *Secret) AsNode() Node {
+	return &NodeClient{
+		query:     r.query,
+		refetchID: r.refetchID,
+	}
+}
+
+// A server that resolves secret URIs.
+type SecretProvider struct {
+	query *querybuilder.Selection
+	// refetchID is set when this object is built through a field marked
+	// @reevaluate: it fetches its ID on every use, so each use evaluates that
+	// field again.
+	refetchID bool
+
+	id *ID
+}
+
+func (r *SecretProvider) WithGraphQLQuery(q *querybuilder.Selection) *SecretProvider {
+	return &SecretProvider{
+		query: q,
+		// The query's origin is unknown: it may go through a field that
+		// must be reevaluated.
+		refetchID: true,
+	}
+}
+
+// withLoadedID is the SecretProvider that q, a query of the node whose
+// ID is id, selects, knowing that ID (Loaded).
+func (r *SecretProvider) withLoadedID(q *querybuilder.Selection, id ID) *SecretProvider {
+	return &SecretProvider{query: q, id: &id}
+}
+
+// A unique identifier for this SecretProvider.
+func (r *SecretProvider) ID(ctx context.Context) (ID, error) {
+	if r.id != nil {
+		return *r.id, nil
+	}
+	q := r.query.Select("id")
+
+	var response ID
+
+	q = q.Bind(&response)
+	if r.refetchID {
+		return response, q.Execute(ctx)
+	}
+	return memoizedID(ctx, r.query, func() (ID, error) {
+		err := q.Execute(ctx)
+		return response, err
+	})
+}
+
+// XXX_GraphQLType is an internal function. It returns the native GraphQL type name
+func (r *SecretProvider) XXX_GraphQLType() string {
+	return "SecretProvider"
+}
+
+// XXX_GraphQLIDType is an internal function. It returns the native GraphQL type name for the ID of this object
+func (r *SecretProvider) XXX_GraphQLIDType() string {
+	return "ID"
+}
+
+// XXX_GraphQLID is an internal function. It returns the underlying type ID
+func (r *SecretProvider) XXX_GraphQLID(ctx context.Context) (string, error) {
+	id, err := r.ID(ctx)
+	if err != nil {
+		return "", err
+	}
+	return string(id), nil
+}
+
+func (r *SecretProvider) MarshalJSON() ([]byte, error) {
+	id, err := r.ID(marshalCtx)
+	if err != nil {
+		return nil, err
+	}
+	return json.Marshal(id)
+}
+
+// The current client's dedicated secret socket. Custom providers cannot expose their underlying socket.
+func (r *SecretProvider) Socket() *Socket {
+	q := r.query.Select("socket")
+
+	return &Socket{
+		query:     q,
+		refetchID: true,
+	}
+}
+
+// AsNode returns this SecretProvider as a Node.
+// This is a local type conversion — no GraphQL call.
+func (r *SecretProvider) AsNode() Node {
 	return &NodeClient{
 		query:     r.query,
 		refetchID: r.refetchID,
@@ -29921,6 +30030,12 @@ func NewSchema(json JSON) *Schema {
 func NewSecret(uri string, opts ...SecretOpts) *Secret {
 	root := initRoot()
 	return root.Secret(uri, opts...)
+}
+
+// Use a socket that serves the secret provider protocol.
+func NewSecretProvider(socket *Socket) *SecretProvider {
+	root := initRoot()
+	return root.SecretProvider(socket)
 }
 
 // Load the module at the given address and serve its API in the current session.

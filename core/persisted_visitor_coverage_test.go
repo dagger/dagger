@@ -32,6 +32,7 @@ var persistedVisitorPayloadTypes = map[string]any{
 	"core.MacTenant":                     persistedMacTenant{},
 	"core.MacContainer":                  persistedMacTenant{},
 	"core.MacProvider":                   persistedProviderPayload{},
+	"core.SecretProvider":                persistedProviderPayload{},
 	"core.HostTunnel":                    persistedHostTunnelPayload{},
 	"core.Volume":                        persistedVolumePayload{},
 	"core.GitRepository":                 persistedGitRepositoryPayload{},

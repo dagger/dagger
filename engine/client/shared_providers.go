@@ -82,7 +82,8 @@ func (dial providerDialer) connect() (*grpc.ClientConn, error) {
 }
 
 func (p DefaultProviders) shared() bool {
-	for _, addr := range []string{p.Mac, p.GitAuth, p.RegistryAuth} {
+	_, secret, _ := strings.Cut(p.Secret, "=")
+	for _, addr := range []string{secret, p.Mac, p.GitAuth, p.RegistryAuth} {
 		if _, _, ok := sharedAddress(addr); ok {
 			return true
 		}
