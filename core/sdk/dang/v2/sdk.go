@@ -79,7 +79,7 @@ func (Impl) ModuleTypes(
 
 	err = typecheckDangModule(ctx, src.Self().ModuleName, func(ctx context.Context) error {
 		_, err := evalDangSource(ctx, query, src, schemaJSONFile, nestedClientMetadata, true /* inert attachables */, nil, scopedMod, true /* for typedefs */, runner, func(ctx context.Context, env dang.ValueScope) ([]byte, error) {
-			mod, err := initDangModule(ctx, dag, env)
+			mod, err := initDangModule(ctx, dag, env, src.Self().EngineVersion)
 			if err != nil {
 				return nil, err
 			}

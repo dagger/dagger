@@ -81,7 +81,7 @@ func (r *runtime) eval(
 			if err != nil {
 				return nil, fmt.Errorf("get dagql server: %w", err)
 			}
-			dagMod, err := initDangModule(ctx, srv, env)
+			dagMod, err := initDangModule(ctx, srv, env, src.EngineVersion)
 			if err != nil {
 				return nil, err
 			}
@@ -892,6 +892,10 @@ func dangObjectDefs(mod *core.Module) map[string]*core.ObjectTypeDef {
 
 type dangLocalTypes struct {
 	modules map[*dang.Type]struct{}
+	// preludeTypes keeps the types of Dang's prelude in the schema of a module
+	// that declares an engine version before v1.0.0-beta.34, as its engines
+	// served it, so that its generated clients do not change.
+	preludeTypes bool
 }
 
 func dangEvalModule(env dang.ValueScope) (dang.TypeScope, bool) {
@@ -930,18 +934,24 @@ func collectDangLocalTypes(env dang.ValueScope) dangLocalTypes {
 // name, whether or not Dang binds a value of the module for it, as it does not
 // for a computed variable while the module is only declared. So the module's
 // own frame must also hold the binding, or a variable named like a prelude
-// type would make the prelude's binding of that name the module's.
-func isDangLocalValueBinding(env dang.ValueScope, name string) bool {
+// type would make the prelude's binding of that name the module's. With
+// preludeTypes, it keeps the rule of the engines before v1.0.0-beta.34, under
+// which a binding with no recorded origin, such as the prelude's, is the
+// module's.
+func isDangLocalValueBinding(env dang.ValueScope, name string, preludeTypes bool) bool {
 	mod, ok := dangEvalModule(env)
 	if !ok {
 		return true
 	}
 	origin, found := mod.LocalValueOrigin(name)
-	if !found || origin.Kind != dang.BindingOriginLocal {
+	if !found {
+		return preludeTypes
+	}
+	if origin.Kind != dang.BindingOriginLocal {
 		return false
 	}
 	_, own := env.LookupLocal(name)
-	return own
+	return own || preludeTypes
 }
 
 // isDangPreludeType reports whether t is a type that Dang's prelude declares,
@@ -1017,8 +1027,9 @@ func markDangLocalType(ctx context.Context, srv *dagql.Server, typeDef dagql.Obj
 	}
 }
 
-func initDangModule(ctx context.Context, srv *dagql.Server, env dang.ValueScope) (res dagql.ObjectResult[*core.Module], _ error) {
+func initDangModule(ctx context.Context, srv *dagql.Server, env dang.ValueScope, engineVersion string) (res dagql.ObjectResult[*core.Module], _ error) {
 	localTypes := collectDangLocalTypes(env)
+	localTypes.preludeTypes = !engine.APIVersionAtLeast(engineVersion, "v1.0.0-beta.34")
 	sels := []dagql.Selector{
 		{
 			Field: "module",
@@ -1027,7 +1038,7 @@ func initDangModule(ctx context.Context, srv *dagql.Server, env dang.ValueScope)
 
 	binds := env.Bindings(dang.PublicVisibility)
 	for _, binding := range binds {
-		if !isDangLocalValueBinding(env, binding.Key) {
+		if !isDangLocalValueBinding(env, binding.Key, localTypes.preludeTypes) {
 			continue
 		}
 		switch val := binding.Value.(type) {
@@ -1543,7 +1554,7 @@ func dangTypeToTypeDef(ctx context.Context, srv *dagql.Server, dangType hm.Type,
 			// The prelude's scalars, such as DateTime, are exposed as strings,
 			// as the module's own are. Its other types are not the module's, so
 			// the module's schema does not hold them.
-			if t.Kind != dang.ScalarKind && isDangPreludeType(t) {
+			if t.Kind != dang.ScalarKind && !localTypes.preludeTypes && isDangPreludeType(t) {
 				return res, fmt.Errorf("%s is declared by Dang's prelude, not by the module, so it cannot appear in the module's API; use it inside function bodies, and expose a value made from it, such as a DateTime, a String or an Int", t.Named)
 			}
 			switch t.Kind {
