@@ -172,7 +172,9 @@ The remaining examples use independent definitions of `BuildTools` unless they d
 
 ## Module dependencies
 
-Run client commands inside the consuming module. Dagger chooses the deepest matching scope. Use `--sdk=python` to select Python when multiple SDKs match. Supply a module address or an explicit local path such as `../api`. An installed workspace name alone isn't a client target.
+Run client commands inside the consuming module. For this example, use the v1.0.0-beta.32 CLI and engine to match the core schema in the starter's `dagger-clients-core` package.
+
+`add` selects the deepest enclosing scope. Use `--sdk=python` to select Python when multiple SDKs match. Supply a module address or an explicit local path such as `../api`. An installed workspace name alone isn't a client target.
 
 ```shell
 cd .dagger/modules/build-tools
@@ -206,15 +208,23 @@ dagger generate -y
 dagger api call build-tools greeting
 ```
 
-The result is `hello, Dagger!`. To refresh the recorded clients, run the following commands from the workspace root. The update respects the requested version and refreshes lock entries for the selected targets.
+The result is `hello, Dagger!`.
+
+`list` and `update` select every scope that contains the working directory, including parent scopes. Use `--all` to include every scope in the workspace. In either case, `--sdk=python` limits the selection to Python scopes.
+
+Without a target, `update` refreshes all clients in the selected scopes. Pass the exact `TARGET` from `list` to refresh only that target in every selected scope that records it.
+
+Dagger refreshes only the `dagger.lock` pins used by the selected targets. An explicit tag such as `v0.3.0` stays on that tag. Regenerating each affected Python scope can change `clients/`, `pyproject.toml` and an existing `uv.lock`. For modules, it can also update `dagger-module.toml` and `sdk/entrypoint/`.
+
+From the workspace root, enter the module directory and check the listed scopes before updating `hello`.
 
 ```shell
 cd .dagger/modules/build-tools
-dagger module client update --sdk=python -y
 dagger module client list --sdk=python
+dagger module client update github.com/shykes/daggerverse/hello@v0.3.0 --sdk=python -y
 ```
 
-To remove a client, first remove its imports and uses from the source. From the same directory, pass the exact `TARGET` from the list. Dagger removes the target and regenerates the scope, including the uv workspace membership.
+To remove a client, first remove its imports and uses from the source. From the same directory, pass the exact `TARGET` from the list. `rm` removes the target from the deepest enclosing scope that records it. Dagger regenerates that scope, including the uv workspace membership.
 
 ```shell
 dagger module client rm github.com/shykes/daggerverse/hello@v0.3.0 --sdk=python -y
@@ -229,9 +239,11 @@ Run generation after changing public signatures, decorators or documentation, ed
 dagger generate -y
 ```
 
-Dagger runs the SDK for each registered scope and runs [module generators](#checks-generators-and-services). The Python SDK updates the module manifest, `sdk/entrypoint/`, dependency clients and their package declarations. It refreshes an existing `uv.lock` when resolving workspace members. Review and commit the changes with the source.
+Dagger selects [module generators](#checks-generators-and-services) from the existing entrypoint. It runs them and the SDK generators before applying any changes. After adding a generator, run `dagger generate -y` once to register it in the entrypoint and again to run it. A generator removed from the source can still be selected until the entrypoint is refreshed.
 
-To regenerate just the Python module from the workspace root, call the SDK directly.
+The Python SDK updates dependency clients and their package declarations in each registered Python scope. It refreshes an existing `uv.lock` when resolving workspace members. For modules, it also updates the module manifest and `sdk/entrypoint/`. Review and commit the changes with the source.
+
+To refresh just the Python module's generated files, call the SDK directly from the workspace root. Use this command after removing a generator to avoid calling the old function.
 
 ```shell
 dagger api call python-sdk mod --path .dagger/modules/build-tools generate -y
@@ -717,7 +729,15 @@ dagger check --module build-tools
 dagger api call build-tools test-report --output=./junit.xml
 ```
 
-A generator returns a `Changeset`. Here `scripts/codegen.py` writes files inside the container. Comparing the updated directory with its input gives Dagger the edits to propose to the workspace.
+A generator returns a `Changeset`. For this example, create `scripts/codegen.py` at the workspace root.
+
+```python title="scripts/codegen.py"
+from pathlib import Path
+
+Path("api_client.py").write_text('API_VERSION = "v1"\n')
+```
+
+Replace the starter in `.dagger/modules/build-tools/src/build_tools/__init__.py` with the following module. It runs the script inside the container and compares the updated directory with its input to find the workspace edits.
 
 ```python
 from dagger import function, generate, object_type
@@ -747,7 +767,12 @@ class BuildTools:
         return generated.changes(self.source)
 ```
 
-The CLI includes this generator in `dagger generate` alongside [SDK generation](#regenerate-bindings).
+Run both commands from the workspace root. Dagger selects generators from the existing entrypoint before applying [SDK changes](#regenerate-bindings). The first run registers `codegen` in `sdk/entrypoint/types.dang`. The second runs `codegen` and writes `api_client.py` at the workspace root.
+
+```shell
+dagger generate -y
+dagger generate -y
+```
 
 Mark a service with `@up` to expose it through `dagger start`. A function that only returns `Service` can still supply a [service binding](#services). The example uses a disposable local test database.
 
