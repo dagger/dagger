@@ -35,7 +35,11 @@ const (
 	// latency before its first byte, and many at once keep the link busy.
 	DefaultConnections = 64
 	// DefaultInFlight is the most packed bytes a pool holds that are
-	// downloaded and not yet unpacked, or are being downloaded.
+	// downloaded and not yet unpacked, or are being downloaded. Each pack is
+	// downloaded into a buffer of its own size, so these are the bytes the pool
+	// holds for its packs, and it keeps no buffer for the packs after them. The
+	// zstd decoder a worker unpacks a pack with may still point into it until
+	// the pool drops the decoder (scratch).
 	DefaultInFlight = 128 << 20
 	// DefaultIdle is how long a fill may go without receiving a pack.
 	DefaultIdle = time.Minute
@@ -63,7 +67,6 @@ type Pool struct {
 	// start is the instant the fills measure their idle time from, on the
 	// monotonic clock.
 	start   time.Time
-	bufs    sync.Pool
 	scratch sync.Pool
 	// writeHook is called by a worker with the path of each file of a pack,
 	// before it writes it; a test sets it to stop a fill while it writes.
@@ -93,6 +96,14 @@ func NewPool(opts PoolOptions) *Pool {
 		nworkers:  opts.Workers,
 		start:     time.Now(),
 	}
+}
+
+// charge is what a pack of size bytes takes of the pool's budget while it is
+// held: its size, which is the size of the buffer it is downloaded into. A
+// pack larger than the budget is charged all of it and goes once nothing else
+// is held.
+func (p *Pool) charge(size int64) int64 {
+	return min(size, p.budgetMax)
 }
 
 // scratch is what a worker unpacks with.
@@ -536,7 +547,7 @@ func (fl *fill) unpackAll(ctx context.Context) error {
 		if len(refs[i]) == 0 {
 			continue
 		}
-		size := min(m.Packs[i].Size, fl.p.budgetMax)
+		size := fl.p.charge(m.Packs[i].Size)
 		if err := fl.p.budget.Acquire(ectx, size); err != nil {
 			loopErr = context.Cause(ectx)
 			break
@@ -562,15 +573,10 @@ func (fl *fill) unpackAll(ctx context.Context) error {
 func (fl *fill) unpackOne(ctx context.Context, i int, refs []ref) error {
 	pk := fl.m.Packs[i]
 	obj := fl.m.Objects[pk.Object]
-	bp, _ := fl.p.bufs.Get().(*[]byte)
-	if bp == nil {
-		bp = new([]byte)
-	}
-	if int64(cap(*bp)) < pk.Size {
-		*bp = make([]byte, pk.Size)
-	}
-	comp := (*bp)[:pk.Size]
-	defer fl.p.bufs.Put(bp)
+	// The pack's size is in the manifest, so its buffer is made to it: what
+	// the fill holds for the pack is what it charged, and nothing is kept
+	// for another pack.
+	comp := make([]byte, pk.Size)
 	fl.begin()
 	err := fl.fetch(ctx, obj, pk.Off, comp, func(b []byte) error {
 		if sha256.Sum256(b) != pk.Sum {
