@@ -50,6 +50,26 @@ The key is the normalized `origin` remote: host and path, with no scheme, no use
 
 A repository with multiple remotes is keyed by `origin` only; a repository with no remote matches no user-level overrides. Remote workspaces selected with `-W` are keyed by their clone address.
 
+## Client identity
+
+Run `dagger identity` to print the public fingerprint of this client. The command runs locally. It does not connect to an engine or grant access to resources.
+
+The first run creates an ML-DSA-44 private key in `$XDG_STATE_HOME/dagger/identity`. The default path on Linux is `~/.local/state/dagger/identity`. Keep this file private. Anyone with a copy can use the same identity.
+
+A CI runner with an empty state directory gets a new identity. To keep the same identity across jobs, supply the key as a protected file and set `DAGGER_IDENTITY` to its path.
+
+```shell
+DAGGER_IDENTITY=/run/secrets/dagger-identity dagger identity
+```
+
+Use a separate key for CI. The file must contain one ML-DSA-44 key in the seed-only PKCS#8 PEM format. On Unix, restrict access to the owner (`chmod 600`). If the specified file is missing or invalid, the command fails.
+
+To create a CI key with OpenSSL 3.6, run this command once in a private directory outside the workspace. Store the file in your CI secret store.
+
+```shell
+openssl genpkey -algorithm ML-DSA-44 -provparam ml-dsa.output_formats=seed-only -out dagger-identity.pem
+```
+
 ## Old engines
 
 A Dagger CLI that starts its engine container removes engine containers of other Dagger versions. To keep them, for example when several CLI versions share one host, set:
