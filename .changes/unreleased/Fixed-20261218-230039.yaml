@@ -1,0 +1,9 @@
+kind: Fixed
+body: |-
+  Links in Dang source now resolve within their root (module context, entrypoint directory, or workspace root), matching Directory operations
+  A link to a target the root does not have is a missing file named by its path, and a named pipe is an error instead of blocking.
+  This covers module loading and calls, prebuild, entrypoint sources, and the DangCheck and DangEval tools.
+time: 2026-12-18T23:00:39.000000000+00:00
+custom:
+    Author: sipsma
+    PR: "0"
