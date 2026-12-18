@@ -27,6 +27,16 @@ func protectedIdentities() identityFiles {
 		if name == "" {
 			continue
 		}
+		// Use the same path as the key loader. Abs cleans the path, which can
+		// change its target when a symlink precedes a ".." component.
+		if info, err := os.Stat(name); err == nil && info.Mode().IsRegular() {
+			files.keys = append(files.keys, info)
+		}
+		if filepath.Clean(name) != name {
+			if resolved, err := filepath.EvalSymlinks(name); err == nil {
+				name = resolved
+			}
+		}
 		abs, err := filepath.Abs(name)
 		if err != nil {
 			continue
@@ -40,9 +50,6 @@ func protectedIdentities() identityFiles {
 			if i == 0 {
 				files.staging = append(files.staging, filepath.Join(filepath.Dir(resolved), ".identity-"))
 			}
-		}
-		if info, err := os.Stat(abs); err == nil && info.Mode().IsRegular() {
-			files.keys = append(files.keys, info)
 		}
 	}
 	return files

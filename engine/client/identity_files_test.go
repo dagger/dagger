@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 
 	"github.com/adrg/xdg"
@@ -102,4 +103,36 @@ func TestFileSyncProtectsIdentity(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, "private", string(data))
 	}
+}
+
+func TestFileSyncProtectsIdentityThroughSymlinkParent(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Unix path resolution")
+	}
+	root := t.TempDir()
+	dir := filepath.Join(root, "secrets")
+	child := filepath.Join(dir, "child")
+	require.NoError(t, os.MkdirAll(child, 0700))
+	link := filepath.Join(root, "mount")
+	require.NoError(t, os.Symlink(child, link))
+	key := filepath.Join(dir, "ci.pem")
+	require.NoError(t, os.WriteFile(key, []byte("private"), 0600))
+	alias := filepath.Join(root, "alias")
+	require.NoError(t, os.Link(key, alias))
+
+	// filepath.Join would remove the parent component before following mount.
+	t.Setenv("DAGGER_IDENTITY", link+"/../ci.pem")
+	f, err := NewFilesyncer()
+	require.NoError(t, err)
+	for _, path := range []string{key, alias} {
+		opts := engine.LocalImportOpts{Path: path, ReadSingleFileOnly: true, MaxFileSize: 128}
+		stream := &identityStream{}
+		stream.ctx = metadata.NewIncomingContext(t.Context(), opts.ToGRPCMD())
+		err := f.AsSource().DiffCopy(stream)
+		require.Equal(t, codes.PermissionDenied, status.Code(err), path)
+		require.Empty(t, stream.data)
+	}
+	keys := protectedIdentities()
+	require.True(t, keys.overlaps(dir))
+	require.False(t, keys.protected(filepath.Join(root, "ci.pem")))
 }
