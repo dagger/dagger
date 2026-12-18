@@ -2974,6 +2974,12 @@ func (srv *Server) serveClientEndpoints(w http.ResponseWriter, r *http.Request, 
 	mixedIn := len(sess.endpoints) > 0
 	sess.endpointMu.RUnlock()
 	switch path := r.URL.Path; {
+	case path == engine.ImportServiceEndpoint:
+		httpHandlerFunc(srv.serveServiceImport, client).ServeHTTP(w, r)
+		return
+	case path == engine.ShareServiceEndpoint:
+		httpHandlerFunc(srv.serveServiceShare, client).ServeHTTP(w, r)
+		return
 	case path == streams.ServerPath && client.nestedTransport != nil:
 		client.nativeServers.ServeHTTP(w, r.WithContext(sess.withClosingCancel(r.Context())))
 		return

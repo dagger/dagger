@@ -1963,6 +1963,12 @@ func (c *Client) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// A local SDK request may have no child metadata. Do not proxy a
+	// sharing operation as the client that signed the session challenge.
+	if r.URL.Path == engine.ShareServiceEndpoint || r.URL.Path == engine.ImportServiceEndpoint {
+		http.Error(w, "service sharing requires a top-level client", http.StatusForbidden)
+		return
+	}
 	if r.URL.Path == streams.ServerPath {
 		c.nativeServers.ServeHTTP(w, r)
 		return

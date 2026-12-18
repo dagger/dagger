@@ -495,3 +495,61 @@ func (ClientSuite) TestSendsLabelsInTelemetry(ctx context.Context, t *testctx.T)
 		Sync(ctx)
 	require.NoError(t, err)
 }
+
+// A service grant is specific to a verified peer and a live publisher.
+func (ClientSuite) TestServiceShare(ctx context.Context, t *testctx.T) {
+	c := connect(ctx, t)
+	client := engineClientContainer(ctx, t, c, devEngineContainerAsService(devEngineContainer(c))).
+		WithWorkdir("/work").
+		WithNewFile("dagger.json", `{"name":"demo","sdk":{"source":"dang"},"engineVersion":"v0.21.9"}`).
+		WithNewFile("main.dang", `type Demo {
+  @up
+  pub web: Service! {
+    container.from("busybox:1.37")
+      .withNewFile("/www/index.html", "hello from alice")
+      .withExposedPort(8080)
+      .asService(args: ["httpd","-f","-p","8080","-h","/www"])
+  }
+}`)
+	out, err := client.WithExec([]string{"sh", "-ec", `
+export NO_COLOR=1
+alice=$(XDG_STATE_HOME=/alice dagger identity)
+bob=$(XDG_STATE_HOME=/bob dagger identity)
+address="$alice::preview"
+XDG_STATE_HOME=/alice dagger --progress plain share web --as preview --endpoint tcp-8080 --allow-peer "$bob" >/tmp/share 2>&1 &
+owner=$!
+trap 'cat /tmp/share /tmp/other /tmp/start 2>/dev/null || true; kill $owner ${guest:-} 2>/dev/null || true' EXIT
+for i in $(seq 1 180); do
+  kill -0 $owner
+  grep -q 'Sharing preview' /tmp/share && break
+  sleep 1
+done
+grep -q "dagger start $address" /tmp/share
+echo "service ready"
+if XDG_STATE_HOME=/other timeout 30 dagger --progress plain start "$address" >/tmp/other 2>&1; then exit 1; fi
+grep -q 'shared service unavailable' /tmp/other
+echo 'other peer denied'
+XDG_STATE_HOME=/bob dagger --progress plain start "$address" >/tmp/start 2>&1 &
+guest=$!
+for i in $(seq 1 60); do
+  kill -0 $guest
+  if wget -q -T 2 -O - http://127.0.0.1:8080 | grep -q 'hello from alice'; then break; fi
+  sleep 1
+done
+wget -q -T 2 -O - http://127.0.0.1:8080 | grep -q 'hello from alice'
+echo "recipient connected"
+kill -TERM $owner
+wait $owner || true
+for i in $(seq 1 30); do
+  kill -0 $guest 2>/dev/null || break
+  sleep 1
+done
+if kill -0 $guest 2>/dev/null; then echo "recipient did not exit"; exit 1; fi
+wait $guest || true
+grep -q "service sharing stopped" /tmp/start
+if wget -q -T 3 -O - http://127.0.0.1:8080 | grep -q 'hello from alice'; then exit 1; fi
+echo 'revoked'
+`}, core.ContainerWithExecOpts{DisableDaggerInDagger: true}).CombinedOutput(ctx)
+	require.NoError(t, err, out)
+	require.Contains(t, out, "revoked")
+}

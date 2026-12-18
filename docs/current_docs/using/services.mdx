@@ -52,6 +52,26 @@ dagger start web --all-interfaces
 
 This opens the forwarded TCP ports on all host interfaces. Dagger still prints a local address. On another machine, replace `127.0.0.1` with the host's network address.
 
+## Share a service with one peer
+
+Alice and Bob use the same trusted Dagger Engine. Alice wants Bob to test her `web` service. Bob does not need a copy of Alice's workspace.
+
+Bob runs `dagger identity` and gives Alice the public fingerprint. Alice checks that the fingerprint belongs to Bob and sets `BOB` to that value. She shares only the endpoint named `tcp-8080`.
+
+```shell
+dagger share web --as preview --endpoint tcp-8080 --allow-peer "$BOB"
+```
+
+Alice sends Bob the command that Dagger prints. It includes Alice's public fingerprint and the name she chose.
+
+```shell
+dagger start "${ALICE}::preview"
+```
+
+Bob opens the local address that Dagger prints. His CLI opens a TCP tunnel to Alice's running service. He can press Ctrl+C to close the tunnel. When Alice stops `dagger share`, the engine closes active connections and blocks new connections. Bob’s CLI exits and releases the local port.
+
+Repeat `--endpoint` to share several endpoints. If all endpoints have TCP bindings, you can omit `--endpoint` to share them all. If any endpoint has no TCP binding, specify each endpoint to share. Only endpoints with TCP bindings are available through `dagger start`. The command rejects endpoints that require IP forwarding, including UDP. Anyone with Bob's private key can use the share. Keep [private keys](../config/user.mdx#client-identity) separate.
+
 ## Use a server already running on the host {#host-to-container-networking}
 
 A command that accepts a service can use a server on the local machine. For example, pass the address of a local database to an integration test.

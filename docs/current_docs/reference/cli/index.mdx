@@ -34,6 +34,7 @@ dagger [options] [subcommand | file...]
 * [dagger module](#dagger-module)	 - Install, use, and develop Dagger modules
 * [dagger sdk](#dagger-sdk)	 - Inspect and configure SDKs
 * [dagger settings](#dagger-settings)	 - Get, set, or unset module settings (use --env for an env overlay)
+* [dagger share](#dagger-share)	 - Give one peer access to a service on the same engine until you stop this command
 * [dagger shell](#dagger-shell)	 - Open a terminal for a container or directory in your project
 * [dagger start](#dagger-start)	 - Run your project's services for local development — databases, APIs, dev servers, etc.
 * [dagger uninstall](#dagger-uninstall)	 - Uninstall a module from your workspace
@@ -2473,6 +2474,43 @@ dagger settings [module] [key] [value...]
   -i, --shell-on-error          Open a shell when a container exec fails (needs an interactive terminal)
       --stop-timeout duration   How long services and execs get to stop after an interrupt (Ctrl-C, SIGTERM) before they are killed; 0 kills them at once. Overrides stopTimeout in the user config file (default 10s)
   -v, --verbose count           Increase verbosity (use -vv or -vvv for more)
+  -W, --workspace string        Select the workspace location to load from (local path or git ref)
+```
+
+### SEE ALSO
+
+* [dagger](#dagger)	 - A tool to run composable workflows in containers
+
+## dagger share
+
+Give one peer access to a service on the same engine until you stop this command
+
+```
+dagger share MATRIX|LINK --as NAME --allow-peer FINGERPRINT
+```
+
+### Options
+
+```
+      --allow-peer string      Recipient fingerprint from dagger identity
+      --as string              Name for the shared service
+      --endpoint stringArray   Share only this named endpoint (repeat for more, required for endpoints without TCP bindings)
+```
+
+### Options inherited from parent commands
+
+```
+  -d, --debug                   Enable engine and trace diagnostics
+      --engine string           Select the engine: cloud, image://, container://, tcp://, tls://, ssh://, kube-pod://, unix:// (or set DAGGER_ENGINE; run 'dagger help engine' for details)
+      --env string              Apply a named env overlay; writes target it, creating it if missing
+  -E, --no-exit                 Leave the TUI running after completion
+      --progress string         Progress output format (auto, plain, tty, dots, logs, report) (default "auto")
+  -q, --quiet count             Reduce verbosity (show progress, but clean up at the end)
+  -i, --shell-on-error          Open a shell when a container exec fails (needs an interactive terminal)
+  -s, --silent                  Do not show progress at all
+      --stop-timeout duration   How long services and execs get to stop after an interrupt (Ctrl-C, SIGTERM) before they are killed; 0 kills them at once. Overrides stopTimeout in the user config file (default 10s)
+  -v, --verbose count           Increase verbosity (use -vv or -vvv for more)
+  -w, --web                     Open trace URL in a web browser
   -W, --workspace string        Select the workspace location to load from (local path or git ref)
 ```
 

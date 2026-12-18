@@ -42,6 +42,7 @@ type SocketKind string
 
 const (
 	SocketKindModule     SocketKind = "module"
+	SocketKindShared     SocketKind = "shared"
 	SocketKindNative     SocketKind = "native"
 	SocketKindSSHHandle  SocketKind = "ssh_handle"
 	SocketKindUnixOpaque SocketKind = "unix_opaque"
@@ -59,6 +60,8 @@ const (
 type Socket struct {
 	// Native is present only in the session binding. A persisted handle
 	// cannot reconnect to a process in another session.
+	// SharedDial is present only on the recipient's session binding.
+	SharedDial     func(context.Context, string) (SocketConn, error)
 	Native         *sockets.Binding
 	Server         dagql.ObjectResult[*ModuleObject]
 	Kind           SocketKind
@@ -508,7 +511,7 @@ func (socket *Socket) MountSSHAgent(ctx context.Context) (string, func() error, 
 				cancel(nil)
 			}
 		}()
-		if socket.Kind == SocketKindModule || socket.Kind == SocketKindNative || socket.Service.Self() != nil || socket.Owner.Self() != nil {
+		if socket.Kind == SocketKindModule || socket.Kind == SocketKindNative || socket.Kind == SocketKindShared || socket.Service.Self() != nil || socket.Owner.Self() != nil {
 			return ServeSocket(egCtx, l, socket)
 		}
 		for {

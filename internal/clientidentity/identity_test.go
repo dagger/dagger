@@ -156,3 +156,15 @@ func TestDefaultIdentityRequiresPrivateStorage(t *testing.T) {
 	_, err = loadOrCreate(real)
 	require.ErrorContains(t, err, "identity directory")
 }
+
+func TestValidFingerprint(t *testing.T) {
+	const id = "sha256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+	if !ValidFingerprint(id) {
+		t.Fatal("valid fingerprint rejected")
+	}
+	for _, invalid := range []string{"", "bob", id + "=", id[:len(id)-1] + "B", id[:len(id)-1], id[7:]} {
+		if ValidFingerprint(invalid) {
+			t.Errorf("accepted %q", invalid)
+		}
+	}
+}
