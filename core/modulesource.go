@@ -200,7 +200,8 @@ type ModuleSource struct {
 	// runtime does: they feed only the entrypoint, not the module's schema.
 	EntrypointOnlyDependencies bool
 
-	// NativeManifest reports a native entrypoint, written back in version 2.
+	// NativeManifest reports a native module, written back as a manifest without
+	// an entrypoint.
 	NativeManifest bool
 
 	// DangVersion is the Dang language version a Dang module's source is

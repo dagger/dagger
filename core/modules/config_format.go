@@ -11,8 +11,7 @@ import (
 type ModuleEntrypointKind string
 
 const (
-	ModuleEntrypointKindDang   ModuleEntrypointKind = "dang"
-	ModuleEntrypointKindNative ModuleEntrypointKind = "native"
+	ModuleEntrypointKindDang ModuleEntrypointKind = "dang"
 )
 
 // ModuleManifestV2 is the version 2 dagger-module.toml schema. The presence of
@@ -242,6 +241,9 @@ func validateModuleManifestV2TOML(tree *toml.Tree) error {
 		return fmt.Errorf("%s manifest version 2 does not support %q", Filename, key)
 	}
 
+	if !tree.Has("entrypoint") {
+		return nil
+	}
 	entrypoint, ok := tree.Get("entrypoint").(*toml.Tree)
 	if !ok {
 		return fmt.Errorf("%s manifest version 2 requires an [entrypoint] table", Filename)
