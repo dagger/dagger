@@ -79,15 +79,22 @@ func (w *catchUpWorld) storeDep(i int) {
 	if len(w.deps) == 0 {
 		return
 	}
-	_, _, _ = w.leader.SetStoredPart(w.ctx, w.deps[i%len(w.deps)], testLiveOffer(), 0)
+	w.setPart(w.deps[i%len(w.deps)])
+}
+
+// setPart gives an entry a stored part. An entry the leader has collected
+// takes none, and the change is not the test's.
+func (w *catchUpWorld) setPart(number uint64) {
+	w.t.Helper()
+	_, _, err := w.leader.SetStoredPart(w.ctx, number, testLiveOffer(), 0)
+	_ = err
 }
 
 // store gives an entry's record a stored part, which changes the record the
 // save writes.
 func (w *catchUpWorld) store(i int) {
 	w.t.Helper()
-	// An entry the leader has collected takes no part.
-	_, _, _ = w.leader.SetStoredPart(w.ctx, w.roots[i%len(w.roots)], testLiveOffer(), 0)
+	w.setPart(w.roots[i%len(w.roots)])
 }
 
 // prune drops the value of an entry, and collects what that leaves no holding.
@@ -100,8 +107,10 @@ func (w *catchUpWorld) prune(i int) {
 // drop prunes the entry numbered id.
 func (w *catchUpWorld) drop(id sharedResultID) {
 	w.t.Helper()
-	_, _, _, err := w.leader.removePrunedEdge(w.ctx, id)
+	// Whether the entry had an edge to remove is not the test's concern.
+	_, removed, _, err := w.leader.removePrunedEdge(w.ctx, id)
 	require.NoError(w.t, err)
+	_ = removed
 }
 
 // pruneAll prunes every entry the leader holds, and collects what that leaves
@@ -317,36 +326,27 @@ func TestAFollowerThatCatchesUpHoldsWhatARestoreWould(t *testing.T) {
 			w := newCatchUpWorld(t)
 			w.merge()
 			w.save()
-			dirty := false
 			for step := 0; step < 14; step++ {
 				switch n := rng.Intn(10); {
 				case n < 3:
 					w.merge()
-					dirty = true
 				case n < 4:
 					w.store(rng.Intn(1 << 10))
-					dirty = true
 				case n < 5:
 					w.storeDep(rng.Intn(1 << 10))
-					dirty = true
 				case n < 6:
 					w.unite(rng.Intn(1<<10), rng.Intn(1<<10))
-					dirty = true
 				case n < 8:
 					w.prune(rng.Intn(1 << 10))
-					dirty = true
 				default:
 					w.teach()
-					dirty = true
 				}
-				if dirty && rng.Intn(3) != 0 {
+				if rng.Intn(3) != 0 {
 					w.save()
-					dirty = false
 				}
 				if rng.Intn(4) == 0 {
 					w.save()
 					w.catchUp()
-					dirty = false
 				}
 			}
 			w.save()

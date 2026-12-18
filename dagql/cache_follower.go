@@ -157,7 +157,8 @@ func storedSaveSeq(ctx context.Context, q *persistdb.Queries) (int64, error) {
 // process: the cache does not keep the store from a writer that does. TakeOver
 // does not wait for one. A store whose last save the copy does not hold
 // fails with ErrFollowerLogGap, and the cache is as it was, a follower that
-// can catch up and try again. Any other error leaves it so too.
+// can catch up and try again. Any other error leaves it so too. A follower that
+// has been closed fails with ErrCacheClosed.
 //
 // Nothing else may use the cache while it takes the store over. Once it
 // returns, the cache is an ordinary one that serves, and saves with Checkpoint.
@@ -165,6 +166,13 @@ func (c *Cache) TakeOver(ctx context.Context) error {
 	if !c.follower {
 		return errors.New("take over: the cache is not a follower")
 	}
+	// A follower that has been closed holds no store: it has closed its handles,
+	// and nothing would close the ones this opens.
+	op, err := c.beginCacheOperation()
+	if err != nil {
+		return fmt.Errorf("take over: %w", err)
+	}
+	defer op.finish(false)
 	db, pdb, err := prepareCacheDBs(ctx, c.dbPath, true)
 	if err != nil {
 		return fmt.Errorf("take over: open the store for writing: %w", err)

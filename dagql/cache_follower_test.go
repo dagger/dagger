@@ -91,7 +91,7 @@ func liveGraphOf(c *Cache) liveGraph {
 		g.terms[id] = fmt.Sprint(term.selfDigest, term.inputEqIDs, term.termDigest, term.outputEqID)
 	}
 	for id, provenance := range c.termInputProvenance {
-		g.provenance[id] = fmt.Sprint(provenance)
+		g.provenance[id] = fmt.Sprintf("%d", provenance)
 	}
 	for class := range c.inputEqClassToTerms.Keys() {
 		g.termsByInput[class] = slices.Sorted(c.inputEqClassToTerms.All(class))
