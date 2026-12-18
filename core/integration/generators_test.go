@@ -1309,6 +1309,14 @@ func (GeneratorsSuite) TestWorkspaceGenerateNarrowsToRequestedModule(ctx context
 		require.NotContains(t, out, "intentionally invalid")
 	})
 
+	t.Run("matrix patterns respect --require-load", func(ctx context.Context, t *testctx.T) {
+		out, err := base.With(daggerExec("generate", "-l", "*.generate")).Stdout(ctx)
+		require.NoError(t, err)
+		require.Contains(t, out, "Good.generate")
+		_, err = base.With(daggerExec("generate", "-l", "*.generate", "--require-load")).Stdout(ctx)
+		requireErrOut(t, err, "workspace modules could not be loaded")
+	})
+
 	t.Run("generating only the healthy module succeeds", func(ctx context.Context, t *testctx.T) {
 		// generate -y is multi-request (list, then run+apply); the later
 		// requests must keep recognizing the already-loaded module instead of
@@ -1382,7 +1390,7 @@ func (GeneratorsSuite) TestWorkspaceGenerateNarrowsToRequestedModule(ctx context
 func (GeneratorsSuite) TestWorkspaceGenerateSkipsBrokenMain(ctx context.Context, t *testctx.T) {
 	c := connect(ctx, t)
 
-	base := workspaceFixture(t, c, "generators-broken-entrypoint")
+	base := workspaceFixture(t, c, "generators-broken-main")
 
 	t.Run("listing enumerates healthy generators despite a broken main", func(ctx context.Context, t *testctx.T) {
 		listed := base.
@@ -1740,6 +1748,166 @@ generate.skip = ["generate-other-files", "other-generators:*"]
 	require.NotContains(t, listOut, "otherGenerators.genThings")
 }
 
+// A module whose +defaultPath context is the workspace (legacy-default-path)
+// inherits the generate.skip of the raw install of its source, and replaces it
+// in the workspace's generators. Listing the contextual module alone lists what
+// the whole workspace lists of it.
+func (GeneratorsSuite) TestScopedGenerateKeepsInheritedSkip(ctx context.Context, t *testctx.T) {
+	c := connect(ctx, t)
+
+	modGen, err := generatorsTestEnv(t, c)
+	require.NoError(t, err)
+
+	ctr := modGen.WithNewFile("dagger.toml", `[modules.raw]
+source = "hello-with-generators"
+generate.skip = ["generate-other-files", "other-generators:*"]
+
+[modules.project]
+source = "hello-with-generators"
+legacy-default-path = true
+`)
+
+	full, err := ctr.With(daggerExec("generate", "-l", "-f=link")).Stdout(ctx)
+	require.NoError(t, err)
+	require.Contains(t, full, "generateFiles")
+	require.NotContains(t, full, "generateOtherFiles")
+
+	scoped, err := ctr.With(daggerExec("generate", "-l", "-f=link", "project")).Stdout(ctx)
+	require.NoError(t, err)
+	require.Equal(t, full, scoped)
+}
+
+// The raw install and the contextual module of a value workspace (a Directory
+// or Git ref as a workspace) are loaded from its own tree, and the contextual
+// module inherits the raw install's generate.skip there too.
+func (GeneratorsSuite) TestScopedGenerateKeepsInheritedSkipInAValueWorkspace(ctx context.Context, t *testctx.T) {
+	c := connect(ctx, t)
+
+	modGen, err := generatorsTestEnv(t, c)
+	require.NoError(t, err)
+
+	ws := modGen.Directory("/work/modules").WithNewFile("dagger.toml", `[modules.raw]
+source = "hello-with-generators"
+generate.skip = ["generate-other-files", "other-generators:*"]
+
+[modules.project]
+source = "hello-with-generators"
+legacy-default-path = true
+`).AsWorkspace()
+
+	uris := func(artifacts *core.Artifacts) []string {
+		t.Helper()
+		items, err := artifacts.FilterTypes([]string{"Generator"}).Items(ctx)
+		require.NoError(t, err)
+		uris := make([]string, len(items))
+		for i := range items {
+			uris[i], err = items[i].URI(ctx)
+			require.NoError(t, err)
+		}
+		return uris
+	}
+	full := uris(ws.Artifacts().FilterURI("project/**"))
+	require.NotEmpty(t, full)
+	for _, uri := range full {
+		require.NotContains(t, uri, "generateOtherFiles")
+	}
+	require.ElementsMatch(t, full, uris(ws.Artifacts(core.WorkspaceArtifactsOpts{Include: []string{"project"}})))
+}
+
+// A scoped listing keeps the workspace main, whose paths do not begin with its
+// name: the item generate-other-files of the main project is selected by the
+// install of that name. The main is contextual, so it inherits the generate.skip
+// of the raw install of its source, though raw is not included.
+func (GeneratorsSuite) TestScopedGenerateKeepsTheInheritedSkipOfAMainOutsideTheInclude(ctx context.Context, t *testctx.T) {
+	c := connect(ctx, t)
+
+	modGen, err := generatorsTestEnv(t, c)
+	require.NoError(t, err)
+
+	newWorkspace := func(rawSettings string) *core.Workspace {
+		return modGen.Directory("/work/modules").
+			WithNewFile("dagger.toml", `[modules.raw]
+source = "hello-with-generators"
+`+rawSettings+`
+[modules.project]
+source = "hello-with-generators"
+legacy-default-path = true
+main = true
+
+[modules.generate-other-files]
+source = "./generate-other-files"
+`).
+			WithNewFile("generate-other-files/dagger-module.toml", "name = \"generate-other-files\"\nengineVersion = \"v1.0.0-beta.20\"\n[runtime]\nsource = \"dang\"\n").
+			WithNewFile("generate-other-files/main.dang", "type GenerateOtherFiles {\n  pub verify: Void @check {\n    null\n  }\n}\n").
+			AsWorkspace()
+	}
+	uris := func(ws *core.Workspace, include ...string) []string {
+		t.Helper()
+		items, err := ws.Artifacts(core.WorkspaceArtifactsOpts{Include: include}).FilterTypes([]string{"Generator"}).Items(ctx)
+		require.NoError(t, err)
+		uris := []string{}
+		for i := range items {
+			uri, err := items[i].URI(ctx)
+			require.NoError(t, err)
+			uris = append(uris, uri)
+		}
+		return uris
+	}
+
+	t.Run("without the skip the main's item is selected", func(ctx context.Context, t *testctx.T) {
+		got := uris(newWorkspace(""), "generate-other-files")
+		require.Len(t, got, 1)
+		require.Contains(t, got[0], "generateOtherFiles")
+	})
+	t.Run("with the skip of the install of its source", func(ctx context.Context, t *testctx.T) {
+		ws := newWorkspace(`generate.skip = ["generate-other-files", "other-generators:*"]`)
+		for _, uri := range uris(ws) {
+			require.NotContains(t, uri, "generateOtherFiles", "the whole workspace skips it")
+		}
+		require.Empty(t, uris(ws, "generate-other-files"), "so does the scoped listing")
+	})
+}
+
+// A workspace with a contextual module (legacy-default-path) lists a scoped
+// command for the modules it names, and reports no failure of another module,
+// even when another module has a generate.skip that the listing then reads.
+func (GeneratorsSuite) TestScopedGenerateWithAContextualInstallIgnoresABrokenSibling(ctx context.Context, t *testctx.T) {
+	c := connect(ctx, t)
+	base := workspaceFixture(t, c, "call-narrowing")
+
+	for name, config := range map[string]string{
+		"no skip anywhere": `[modules.goodMod]
+source = ".dagger/modules/goodMod"
+legacy-default-path = true
+
+[modules.entry]
+source = ".dagger/modules/entry"
+entrypoint = true
+
+[modules.bad]
+source = ".dagger/modules/bad"
+`,
+		"a sibling with a skip": `[modules.goodMod]
+source = ".dagger/modules/goodMod"
+legacy-default-path = true
+
+[modules.entry]
+source = ".dagger/modules/entry"
+entrypoint = true
+generate.skip = ["anything"]
+
+[modules.bad]
+source = ".dagger/modules/bad"
+`,
+	} {
+		t.Run(name, func(ctx context.Context, t *testctx.T) {
+			out, err := base.WithNewFile("dagger.toml", config).With(daggerExec("generate", "-l", "good-mod")).CombinedOutput(ctx)
+			require.NoError(t, err)
+			require.NotContains(t, out, "intentionally invalid")
+		})
+	}
+}
+
 func (GeneratorsSuite) TestWorkspaceGeneratorsVisibleFromModule(ctx context.Context, t *testctx.T) {
 	c := connect(ctx, t)
 	modGen, err := generatorsTestEnv(t, c)
@@ -2086,14 +2254,14 @@ name = "foo"
 	require.False(t, nested, "export must not prefix the module directory twice")
 }
 
-// generatorViewWorkspace connects a client to a checkout that installs a module
-// with source as its entrypoint, and returns the ID of its current workspace.
+// generatorViewWorkspace connects a client to a workspace whose main module
+// uses the supplied source. It returns the client and the workspace ID.
 func generatorViewWorkspace(ctx context.Context, t *testctx.T, source string, files map[string]string) (*dagger.Client, string) {
 	t.Helper()
 	workdir := t.TempDir()
 	initGitRepo(ctx, t, workdir)
 	all := map[string]string{
-		"dagger.toml":             "[modules.view]\nsource = \"./view\"\nentrypoint = true\n",
+		"dagger.toml":             "[modules.view]\nsource = \"./view\"\nmain = true\n",
 		"view/dagger-module.toml": "name = \"view\"\nengineVersion = \"v1.0.0\"\n[runtime]\nsource = \"dang\"\n",
 		"view/main.dang":          source,
 	}

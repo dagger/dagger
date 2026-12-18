@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"slices"
 	"strconv"
+	"strings"
 
 	"dagger.io/dagger/core"
 
@@ -58,27 +60,32 @@ func artifactTypeCommands(types []string, collectionTypes map[string]*artifact.D
 // instead of running it: see artifactDiscovery.
 func prepareArtifactCommands(ctx context.Context, root *cobra.Command, args, rawArgs []string) (*artifactDiscovery, error) {
 	helpCommand := len(args) > 0 && args[0] == "help"
-	completing := false
-	discover := false
-	if len(args) > 0 {
-		switch args[0] {
-		case "help", cobra.ShellCompRequestCmd, cobra.ShellCompNoDescRequestCmd:
-			completing = args[0] != "help"
-			discover = true
-			args = args[1:]
-		}
+	completing := isShellCompletionRequest(args)
+	if helpCommand || completing {
+		args = args[1:]
 	}
 	cmd, commandArgs := resolveCommand(root, args)
 	if cmd != listCmd && cmd.Parent() != listCmd && !isArtifactCommand(cmd) {
 		return nil, nil
 	}
-	_, rawCommandArgs := resolveCommand(root, rawArgs)
-	if !discover {
-		discover = needsArtifactDiscovery(cmd, rawCommandArgs)
+	var prefix string
+	if completing {
+		rawArgs, commandArgs, prefix = splitArtifactCompletion(rawArgs, commandArgs)
 	}
-	withDiscovery := func(action string, params client.Params, fn runClientCallback) (*artifactDiscovery, error) {
+	_, rawCommandArgs := resolveCommand(root, rawArgs)
+	if !completing {
+		needed, err := needsArtifactPreparation(cmd, commandArgs, rawCommandArgs, helpCommand)
+		if err != nil || !needed {
+			return nil, err
+		}
+	}
+	params, err := artifactClientParams(client.Params{SkipWorkspaceModules: true}, commandArgs)
+	if err != nil {
+		return nil, err
+	}
+	withDiscovery := func(action string, fn runClientCallback) (*artifactDiscovery, error) {
 		if completing {
-			return nil, withEngineSilent(ctx, params, fn)
+			return &artifactDiscovery{cmd: cmd, params: params, discover: fn, completionArgs: rawArgs}, nil
 		}
 		if !helpCommand {
 			d, err := sessionDiscovery(cmd, rawCommandArgs, commandArgs)
@@ -93,63 +100,90 @@ func prepareArtifactCommands(ctx context.Context, root *cobra.Command, args, raw
 		return nil, withEngineMetadata(ctx, action, params, fn)
 	}
 	if cmd == listCmd {
-		// Root help discovers commands after the progress frontend is ready.
-		if !completing && len(commandArgs) == 0 && (!discover || helpCommand) {
-			return nil, nil
-		}
-		if !completing && len(commandArgs) == 0 {
-			help, err := helpFlag(cmd, rawCommandArgs)
-			if err != nil {
-				return nil, err
-			}
-			if help {
-				return nil, nil
-			}
-		}
 		requested := ""
 		if len(commandArgs) > 0 {
 			requested = commandArgs[0]
 		}
-		params, err := artifactClientParams(client.Params{SkipWorkspaceModules: true}, commandArgs)
-		if err != nil {
-			return nil, err
-		}
-		return withDiscovery("Load available types", params, func(ctx context.Context, ec *client.Client) error {
+		return withDiscovery("Load available types", func(ctx context.Context, ec *client.Client) error {
 			if err := loadListCommands(ctx, ec, requested); err != nil {
 				return err
 			}
-			return listCmd.RegisterFlagCompletionFunc("type", completeArtifactTypes)
+			return listCmd.RegisterFlagCompletionFunc("type", artifactTypeCompletions(ctx, ec.Dagger()))
 		})
 	}
-	if !discover {
-		return nil, nil
-	}
-	params, err := artifactClientParams(client.Params{SkipWorkspaceModules: true}, commandArgs)
-	if err != nil {
-		return nil, err
-	}
-	// Help and completion list every module's flags.
+	// Contextual help shows the dimensions of the requested matrices.
 	help, _ := helpFlag(cmd, rawCommandArgs)
 	narrow := !helpCommand && !completing && !help
-	return withDiscovery("Load "+cmd.Name()+" filters", params, func(ctx context.Context, ec *client.Client) error {
-		return loadCommandArtifactFilters(ctx, ec.Dagger(), cmd, rawCommandArgs, narrow)
+	return withDiscovery("Load "+cmd.Name()+" filters", func(ctx context.Context, ec *client.Client) error {
+		if completing && !strings.HasPrefix(prefix, "-") && !needsArtifactDiscovery(cmd, rawCommandArgs) {
+			return nil
+		}
+		return loadCommandArtifactFilters(ctx, ec.Dagger(), cmd, rawCommandArgs, commandArgs, narrow, help)
 	})
+}
+
+func needsArtifactPreparation(cmd *cobra.Command, args, rawArgs []string, helpCommand bool) (bool, error) {
+	if helpCommand {
+		return len(args) > 0, nil
+	}
+	if cmd == listCmd && len(args) > 0 {
+		return true, nil // The workspace defines the list subcommands.
+	}
+	if !needsArtifactDiscovery(cmd, rawArgs) {
+		return false, nil
+	}
+	if cmd == listCmd {
+		// Root list help discovers commands after the progress frontend is ready.
+		help, err := helpFlag(cmd, rawArgs)
+		return !help, err
+	}
+	return true, nil
+}
+
+// Cobra passes the word under the cursor last. Keep it out of workspace
+// discovery, which would reject an unfinished name such as "Docs.".
+func splitArtifactCompletion(rawArgs, args []string) ([]string, []string, string) {
+	prefix := rawArgs[len(rawArgs)-1]
+	request := slices.IndexFunc(rawArgs, func(arg string) bool {
+		return arg == cobra.ShellCompRequestCmd || arg == cobra.ShellCompNoDescRequestCmd
+	})
+	if len(args) > 0 && args[len(args)-1] == prefix {
+		args = args[:len(args)-1]
+	}
+	return rawArgs[request+1 : len(rawArgs)-1], args, prefix
 }
 
 // loadCommandArtifactFilters registers cmd's flags for the workspace's
 // artifacts. When narrow, a command line that selects modules by flag gets
 // only the flags it can use.
-func loadCommandArtifactFilters(ctx context.Context, dag *dagger.Client, cmd *cobra.Command, rawCommandArgs []string, narrow bool) error {
+func loadCommandArtifactFilters(ctx context.Context, dag *dagger.Client, cmd *cobra.Command, rawCommandArgs, args []string, narrow, help bool) error {
 	workspaceID, err := core.NewQuery(dag).CurrentWorkspace().ID(ctx)
 	if err != nil {
 		return err
 	}
 	ws := core.Ref[*core.Workspace](core.NewQuery(dag), workspaceID)
+	var include []string
+	// A matrix determines its own collection flags. If a legacy flag needs
+	// another module, retry with the full schema below.
+	if len(args) > 0 && (help || narrow) {
+		parsed, err := parseArtifactAddresses(args)
+		if err != nil {
+			return err
+		}
+		if help {
+			parsed, err = resolveMatrixSelectors(ctx, dag, ws, cmd, args, parsed, nil)
+			if err != nil {
+				return err
+			}
+			include = artifactPaths(parsed)
+		} else if !slices.ContainsFunc(parsed, func(addr *dagaddress.Address) bool { return addr.Matrix == "" }) {
+			include = artifactPaths(parsed)
+		}
+	}
 	// A command line that selects modules by flag selects nothing outside
 	// them, so it needs only their flags, and the flags of the modules
 	// that name theirs.
-	var include []string
-	if narrow {
+	if narrow && include == nil {
 		modules, err := workspaceModuleNames(ctx, ws)
 		if err != nil {
 			return err
@@ -161,12 +195,20 @@ func loadCommandArtifactFilters(ctx context.Context, dag *dagger.Client, cmd *co
 	if err := registerCommandArtifactFilters(ctx, dag, cmd, ws, include); err != nil {
 		return err
 	}
-	if include != nil && !acceptsArtifactArgs(cmd, rawCommandArgs) {
-		// Cobra rejects the command line with the command's usage, or
-		// another module's flag makes it valid: register them all.
-		return registerCommandArtifactFilters(ctx, dag, cmd, ws, nil)
+	if include == nil {
+		return nil
 	}
-	return nil
+	// A legacy alias can belong to a module outside the matrix's scope.
+	if help {
+		flags := copyCommandFlags(cmd, "matrix help")
+		flags.ParseErrorsAllowlist.UnknownFlags = false
+		if err := flags.ParseAll(rawCommandArgs, func(*pflag.Flag, string) error { return nil }); err == nil {
+			return nil
+		}
+	} else if acceptsArtifactArgs(cmd, rawCommandArgs) {
+		return nil
+	}
+	return registerCommandArtifactFilters(ctx, dag, cmd, ws, nil)
 }
 
 // registerCommandArtifactFilters registers cmd's flags for the artifacts of
@@ -195,13 +237,33 @@ func registerCommandArtifactFilters(ctx context.Context, dag *dagger.Client, cmd
 // engine call takes the open session (see takeOpenSession), with the
 // workspace's modules already loaded.
 type artifactDiscovery struct {
-	cmd      *cobra.Command
-	action   string
-	params   client.Params
-	discover runClientCallback
+	cmd            *cobra.Command
+	action         string
+	params         client.Params
+	discover       runClientCallback
+	completionArgs []string
 }
 
 func (d *artifactDiscovery) execute(ctx context.Context, run func(context.Context) error) error {
+	// Complete names after Cobra parses the filters, in the discovery session.
+	if d.completionArgs != nil {
+		return withEngineSilent(ctx, d.params, func(ctx context.Context, ec *client.Client) error {
+			if err := d.discover(ctx, ec); err != nil {
+				return err
+			}
+			target, _ := resolveCommand(d.cmd.Root(), d.completionArgs)
+			if target != listCmd {
+				complete := matrixCompletions(ctx, ec.Dagger())
+				target.ValidArgsFunction = complete
+				if target == checksCmd {
+					if err := target.RegisterFlagCompletionFunc("skip", complete); err != nil {
+						return err
+					}
+				}
+			}
+			return run(ctx)
+		})
+	}
 	// PersistentPreRunE runs these once the frontend is up. Signing in waits
 	// for the user, so do it before the frontend hides its instructions.
 	if err := checkCloudToken(ctx, rootCmd.OutOrStdout()); err != nil {
@@ -358,13 +420,14 @@ func loadListCommands(ctx context.Context, ec *client.Client, requested string) 
 
 func addListCommand(name, short, group, key, value string) *cobra.Command {
 	cmd := &cobra.Command{
-		Use:               name + " [address...]",
-		Short:             short,
-		GroupID:           group,
-		Args:              cobra.ArbitraryArgs,
-		RunE:              runArtifacts,
-		Annotations:       map[string]string{key: value},
-		ValidArgsFunction: cobra.NoFileCompletions,
+		Use:                   name + " [MATRIX | LINK]... [OPTIONS]",
+		DisableFlagsInUseLine: true,
+		Short:                 short,
+		GroupID:               group,
+		Args:                  cobra.ArbitraryArgs,
+		RunE:                  runArtifacts,
+		Annotations:           map[string]string{key: value},
+		ValidArgsFunction:     cobra.NoFileCompletions,
 	}
 	registerArtifactListFlags(cmd)
 	cmd.Flags().StringP("format", "f", "table", "Output `FORMAT`: table, link, or cli")
@@ -442,5 +505,6 @@ func needsArtifactDiscovery(cmd *cobra.Command, args []string) bool {
 		}
 		return nil
 	})
-	return err != nil || help
+	// Plain command help is static. Unknown flags still need discovery.
+	return err != nil || help && (!isArtifactCommand(cmd) || flags.NArg() > 0)
 }

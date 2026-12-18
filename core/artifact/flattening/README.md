@@ -41,11 +41,19 @@ Do not include a module prefix or synthetic `get` operations. The utility does
 not derive this path from a legacy `Artifact.Path`.
 
 `collections` lists the collection boundaries from parent to child. Each entry
-requires its exact schema `type` and `itemType`. One collection type defines one
-column, with its item type name in kebab case. If two collection types have the
-same item type name, both labels use their collection type names in kebab case.
-Thus `Packages` and `Dependencies` with item type `Package` use labels `packages`
-and `dependencies`. An unresolved label conflict causes an error.
+requires its exact schema `type` and `itemType`. `ownItem` reports that the
+item type is the collection type's own: the module that defines the collection
+type also defines the item type, and no other collection type of that module has
+the same item type. One collection type defines one column. With `ownItem`, its
+label is the item type name in kebab case. Without it, the label is the
+collection type name in kebab case. The caller decides `ownItem` from the
+modules that define the two types, so a label does not change when other
+modules load or unload. Thus `Tests` with `ownItem` and item type `Test` has the
+label `test`. `Packages` and `Dependencies` with item type `Package` have no
+`ownItem`, because one module defines two collection types with that item type.
+They use labels `packages` and `dependencies`. A label that another label or a
+reserved name already holds also falls back to the collection type name. An
+unresolved label conflict causes an error.
 Reserve `module` and `name`. Apply fallback to every conflict, and repeat for
 any new conflict. Reject a label that equals another collection's identifier.
 `NewSchema` calls `NameDimensions` on the complete schema before any row filter.
@@ -113,9 +121,9 @@ a function on a collection, and an empty collection.
 `testdata/canonical-dagger.json` covers real `dagger/dagger` fields: docs
 `check` and `references.stale`, Python `python310.unit` and `python310.slow`,
 a Go package generator and its `generate.stale` check, and Go test items.
-`testdata/canonical-columns.json` shows the global label fallback for two
-collection types with the same item type, and the route prefix for one
-collection type at two fields.
+`testdata/canonical-columns.json` shows the collection type label for two
+collection types with the same item type (no `ownItem`), and the route prefix for
+one collection type at two fields.
 The source of the Dagger fields is commit `7976c6f655aecf3d8de37326bfc09e01e666c98a`
 (November 6, 2026). The matching `.txt` files contain exact expected output.
 

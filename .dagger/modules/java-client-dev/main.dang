@@ -200,7 +200,7 @@ set -eu
 : "${SIGNING_KEY:?the signing key is empty}"
 : "${SIGNING_PASSPHRASE:?the signing passphrase is empty}"
 export GNUPGHOME="$(mktemp -d)"
-trap 'rm -rf "$GNUPGHOME" /auth' EXIT
+trap 'gpgconf --kill gpg-agent || true; rm -rf "$GNUPGHOME" /auth' EXIT
 printf '%s\n' "$SIGNING_KEY" | gpg --batch --quiet --import
 cd /bundle
 for f in $(find . -type f); do

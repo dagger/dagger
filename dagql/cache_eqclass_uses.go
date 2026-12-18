@@ -123,6 +123,7 @@ func (c *Cache) freeEndedEqClassesLocked() {
 			}
 		}
 		c.changes.joined = joined
+		c.rootLedgerClassesLocked()
 	}
 	ended := c.endedEqClasses
 	if c.testFreeEndedEqClasses != nil {
@@ -165,7 +166,7 @@ func (c *Cache) freeEqClassLocked(id eqClassID) {
 	c.noteSavedClassLocked(id)
 	if c.changes != nil {
 		delete(c.changes.left, id)
-		delete(c.changes.leftNamed, id)
+		delete(c.changes.named, id)
 	}
 	c.freeEqClassIDs = append(c.freeEqClassIDs, id)
 }
@@ -270,10 +271,17 @@ func (c *Cache) verifyEqClassSlotsLocked() error {
 	}
 	if c.changes != nil {
 		checkClassKeys(bad, live, "the change marks", c.changes.left)
-		checkClassKeys(bad, live, "the change marks", c.changes.leftNamed)
+		checkClassKeys(bad, live, "the change marks", c.changes.named)
 		for _, id := range c.changes.joined {
 			if !live(id) {
 				bad("the change marks' joins", id)
+			}
+		}
+		for _, removal := range c.changes.removals {
+			for _, id := range removal.roots {
+				if id != 0 && !live(id) {
+					bad("the change marks' removals", id)
+				}
 			}
 		}
 	}

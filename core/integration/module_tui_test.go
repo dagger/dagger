@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/creack/pty"
@@ -120,8 +121,12 @@ func (m *Progress) Fail(ctx context.Context) (string, error) {
 // some other writer: on a real terminal, whatever follows it starts in the
 // middle of the line, and the TUI's frames come apart.
 //
-// The command logs a warning through slog while the TUI runs, which must
-// show up in the TUI instead.
+// The command logs a warning through slog while its session closes. The
+// warning must not be written behind the TUI's back, and it must reach the
+// user. It need not appear in a live frame: the command's cleanups flush the
+// queued diagnostics to the frontend while the TUI still owns the terminal,
+// but the TUI can quit before it draws another live frame, and the final
+// render then prints the warning after the cursor is restored.
 func (ModuleSuite) TestInteractiveTUIOwnsTerminal(ctx context.Context, t *testctx.T) {
 	workdir := t.TempDir()
 	require.NoError(t, os.WriteFile(filepath.Join(workdir, "query.graphql"), []byte(`{ version }`), 0o644))
@@ -157,6 +162,7 @@ func (ModuleSuite) TestInteractiveTUIOwnsTerminal(ctx context.Context, t *testct
 				live[max(0, i-300):i+1])
 		}
 	}
-	require.Contains(t, live, "invalid _EXPERIMENTAL_DAGGER_SHUTDOWN_TIMEOUT value",
-		"the TUI never showed the warning")
+	require.Eventually(t, func() bool {
+		return strings.Contains(console.output.String(), "invalid _EXPERIMENTAL_DAGGER_SHUTDOWN_TIMEOUT value")
+	}, 10*time.Second, 50*time.Millisecond, "the warning never reached the terminal")
 }

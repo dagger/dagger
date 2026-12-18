@@ -415,7 +415,8 @@ func (s policyFilesyncSource) FindUp(ctx context.Context, req *filesync.FindUpRe
 	if err != nil {
 		return nil, fmt.Errorf("get full root path: %w", err)
 	}
-	return findUp(start, req.Names, s.policy.canRead)
+	keys := protectedIdentities()
+	return findUp(start, req.Names, func(path string) bool { return s.policy.canRead(path) && keys.visible(path) })
 }
 
 type policyGitCredentials struct {

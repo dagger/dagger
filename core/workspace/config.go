@@ -127,7 +127,8 @@ type ModuleEntry struct {
 	Source   string         `json:"source,omitempty" toml:"source"`
 	Pin      string         `json:"pin,omitempty" toml:"pin,omitempty"`
 	Settings map[string]any `json:"settings,omitempty" toml:"settings,omitempty"`
-	Main     bool           `json:"main,omitempty" toml:"main,omitempty"`
+	// Main selects the workspace main module. Its functions can be called without the module name.
+	Main bool `json:"main,omitempty" toml:"main,omitempty"`
 	// Entrypoint is the deprecated name for Main.
 	//
 	// Deprecated: use Main. This field will be removed after the compatibility

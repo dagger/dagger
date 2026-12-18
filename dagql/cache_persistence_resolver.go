@@ -3,7 +3,6 @@ package dagql
 import (
 	"context"
 	"fmt"
-	"time"
 )
 
 type sharedResultLookupMode uint8
@@ -127,7 +126,7 @@ func (c *Cache) sharedResultByResultID(ctx context.Context, sessionID string, re
 		// attachment is still open or has failed, and the load then inherits
 		// that sibling's barrier wait or attachment error even though the
 		// exact result it asked for is settled and healthy.
-		res = c.canonicalEquivalentSharedResultLocked(resultResourceScopeFromContext(ctx, sessionID), res, time.Now().Unix(), true)
+		res = c.canonicalEquivalentSharedResultLocked(resultResourceScopeFromContext(ctx, sessionID), res, c.clockNow().Unix(), true)
 	}
 	if mode == sharedResultLookupCanonicalEquivalentForSession &&
 		!c.resultResourcesSatisfiedLocked(resultResourceScopeFromContext(ctx, sessionID), res) {

@@ -59,6 +59,7 @@
         ],
         "type": "GolangModules",
         "itemType": "GolangModule",
+        "ownItem": true,
         "keyName": "key"
       },
       {
@@ -67,6 +68,7 @@
         ],
         "type": "GolangPackages",
         "itemType": "GolangPackage",
+        "ownItem": true,
         "keyName": "key"
       }
     ],
@@ -95,6 +97,7 @@
         ],
         "type": "GolangModules",
         "itemType": "GolangModule",
+        "ownItem": true,
         "keyName": "key"
       },
       {
@@ -103,6 +106,7 @@
         ],
         "type": "GolangPackages",
         "itemType": "GolangPackage",
+        "ownItem": true,
         "keyName": "key"
       }
     ],
@@ -130,6 +134,7 @@
         ],
         "type": "GolangModules",
         "itemType": "GolangModule",
+        "ownItem": true,
         "keyName": "key"
       },
       {
@@ -138,6 +143,7 @@
         ],
         "type": "GolangPackages",
         "itemType": "GolangPackage",
+        "ownItem": true,
         "keyName": "key"
       },
       {
@@ -146,6 +152,7 @@
         ],
         "type": "GolangTests",
         "itemType": "GolangTest",
+        "ownItem": true,
         "keyName": "key"
       }
     ],

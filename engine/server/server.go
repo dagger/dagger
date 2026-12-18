@@ -85,6 +85,8 @@ type Server struct {
 	newSessionGRPCOnce sync.Once
 	newSessionGRPC     *grpc.Server
 
+	sharedServices serviceShares
+
 	// streamGRPC serves client streams after session and client resolution.
 	streamGRPCOnce sync.Once
 	streamGRPC     *grpc.Server
@@ -605,6 +607,7 @@ func NewServer(ctx context.Context, opts *NewServerOpts) (*Server, error) {
 	// garbage collect client DBs
 	go srv.gcClientDBs()
 	srv.startEngineCPU(srv.shutdownCtx)
+	startEngineStall(srv.shutdownCtx)
 
 	// initialize the secret salt
 	srv.secretSalt, err = loadSecretSalt(srv.rootDir)

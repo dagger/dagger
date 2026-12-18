@@ -161,7 +161,7 @@ func TestLegacyEntrypointConfigCompatibility(t *testing.T) {
 
 	legacy := []byte(`[modules.greeter]
 source = "modules/greeter"
-entrypoint = true # retained until the config is edited
+entrypoint = true # Deprecated. Dagger rewrites this key to main on edit.
 `)
 	cfg, err := ParseConfig(legacy)
 	require.NoError(t, err)

@@ -288,6 +288,24 @@ type containerSetupOpts struct {
 	middleware func(*core.Container) *core.Container
 }
 
+// dockerHubMirror is the mirror that the test engine and the dev engines the
+// tests start pull Docker Hub images through (registry."docker.io" in
+// .dagger/modules/engine-tests/container.go, and engine.json in
+// .dagger/modules/engine-dev/config.go). The daemons that dockerSetup and
+// nerdctlSetup start pull images themselves. Without the mirror those pulls
+// go to Docker Hub, which can answer them with HTTP 429. When the mirror
+// fails, they go on to Docker Hub.
+const dockerHubMirror = "mirror.gcr.io"
+
+// nerdctlDockerHubHosts is the containerd hosts file that makes nerdctl pull
+// from Docker Hub through dockerHubMirror. nerdctl reads
+// /etc/containerd/certs.d/<registry>/hosts.toml by default.
+const nerdctlDockerHubHosts = `server = "https://registry-1.docker.io"
+
+[host."https://` + dockerHubMirror + `"]
+  capabilities = ["pull", "resolve"]
+`
+
 const dockerdKernelCompatEntrypoint = `#!/bin/sh
 set -eu
 
@@ -418,6 +436,7 @@ func dockerSetup(ctx context.Context, t *testctx.T, dag *dagger.Client, opts con
 					"dockerd",
 					"--host=tcp://0.0.0.0:" + strconv.Itoa(port),
 					"--tls=false",
+					"--registry-mirror=https://" + dockerHubMirror,
 				},
 				InsecureRootCapabilities: true,
 			},
@@ -492,23 +511,23 @@ func podmanSetup(ctx context.Context, t *testctx.T, dag *dagger.Client, opts con
 	return dockerc
 }
 
-func nerdctlSetup(ctx context.Context, t *testctx.T, dag *dagger.Client, opts containerSetupOpts) *core.Container {
-	repo := core.NewQuery(dag).Git("https://github.com/containerd/nerdctl.git")
-	var ref *core.GitRef
-	if opts.version == "" {
-		ref = repo.Tag("v2.1.2")
-	} else {
-		ref = repo.Tag(opts.version)
-	}
+// nerdctlImage is the image that each nerdctl release publishes: the
+// distribution that nerdctl's Dockerfile builds, with containerd, runc, nerdctl,
+// the CNI plugins and BuildKit in /usr/local on Ubuntu. Building it in every
+// run fetched from two apt archives, GitHub and the Go proxy, and a failure of
+// any of them failed the test. Docker Hub's mirror, dockerHubMirror, does not
+// serve ghcr.io, so a run pulls this image from ghcr.io itself.
+const nerdctlImage = "ghcr.io/containerd/nerdctl"
 
-	// build nerdctl from scratch (annoying, but there *is no upstream package*)
-	base := withRetryingGoProxy(ctx, t, ref.Tree(), "AS build-base\n").
-		DockerBuild().
+func nerdctlSetup(ctx context.Context, t *testctx.T, dag *dagger.Client, opts containerSetupOpts) *core.Container {
+	base := core.NewQuery(dag).Container().
+		From(nerdctlImage+":"+cmp.Or(opts.version, "v2.1.2")).
 		WithMountedCache("/run/containerd", core.NewQuery(dag).CacheVolume(opts.name+"-run-containerd")).
 		WithMountedCache("/var/lib/containerd", core.NewQuery(dag).CacheVolume(opts.name+"-containerd")).
 		WithMountedCache("/var/lib/buildkit", core.NewQuery(dag).CacheVolume(opts.name+"-buildkit")).
 		WithMountedCache("/var/lib/containerd-stargz-grpc", core.NewQuery(dag).CacheVolume(opts.name+"-containerd-stargz-grpc")).
 		WithMountedCache("/var/lib/nerdctl", core.NewQuery(dag).CacheVolume(opts.name+"-nerdctl")).
+		WithNewFile("/etc/containerd/certs.d/docker.io/hosts.toml", nerdctlDockerHubHosts).
 		WithEnvVariable("CACHEBUST", rand.Text()) // use a new service every test run
 	if opts.middleware != nil {
 		base = base.With(opts.middleware)
@@ -557,23 +576,6 @@ func nerdctlSetup(ctx context.Context, t *testctx.T, dag *dagger.Client, opts co
 	})
 
 	return ctr
-}
-
-// proxy.golang.org sometimes resets a module zip download mid-stream
-// ("stream error: ... INTERNAL_ERROR"). With Go's default GOPROXY
-// ("https://proxy.golang.org,direct") only a 404 or 410 falls through to the
-// next entry, so that fails the build. "|" falls through on any error: retry
-// the proxy once, then fetch from the origin.
-const retryingGoProxy = "https://proxy.golang.org|https://proxy.golang.org|direct"
-
-// withRetryingGoProxy sets retryingGoProxy in the Go build stage of an
-// upstream Dockerfile, right after the line ending in stageSuffix.
-func withRetryingGoProxy(ctx context.Context, t *testctx.T, dir *core.Directory, stageSuffix string) *core.Directory {
-	dockerfile, err := dir.File("Dockerfile").Contents(ctx)
-	require.NoError(t, err)
-	require.Contains(t, dockerfile, stageSuffix)
-	dockerfile = strings.Replace(dockerfile, stageSuffix, stageSuffix+"ENV GOPROXY="+retryingGoProxy+"\n", 1)
-	return dir.WithNewFile("Dockerfile", dockerfile)
 }
 
 func dockerLoadEngine(ctx context.Context, dag *dagger.Client, ctr *core.Container, engineTag string) (*core.Container, error) {

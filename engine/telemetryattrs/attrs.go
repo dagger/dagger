@@ -953,6 +953,19 @@ const (
 	// it from the row, as it learns each record, without the schema.
 	CacheFollowsFromInputsAttr = "dagger.io/cache.follows_from_inputs"
 
+	// CacheReuseDeclinedAttr ("true", absent otherwise) is the call's
+	// resolver's declaration that its result is its caller's alone
+	// (dagql.DeclineReuse): no other call may be answered with it, whatever
+	// the call's key says. It rides every call span that ends with the mark,
+	// whether the call made its result or returned one the cache held, and
+	// whether or not the span has cache evidence. The span's request recipe
+	// (dag.digest) is the call's key, which names no result the call
+	// answered: a reader that learns calls from spans, as the remote cache
+	// service does, must not attach the request, its term or the result's
+	// content digest to the result, and must learn the result only under its
+	// own recipe (dag.output).
+	CacheReuseDeclinedAttr = "dagger.io/cache.reuse_declined"
+
 	// CacheResultIDAttr is the decimal-string engine-local result number of
 	// the call's cache-backed result, stamped for any stamped outcome that
 	// returned one. Together with the cache identity resource attribute
@@ -1078,6 +1091,10 @@ const (
 	// CacheOfferLayerWaitAttr is the decimal-string count of nanoseconds spent
 	// waiting for another import of the same layer onto the same parent.
 	CacheOfferLayerWaitAttr = "dagger.io/cache.offer.layer_wait_ns"
+	// CacheOfferSlotWaitAttr is the decimal-string count of nanoseconds the
+	// import's layers spent waiting for one of the engine's decode slots,
+	// because as many layers as the slots were decoding already.
+	CacheOfferSlotWaitAttr = "dagger.io/cache.offer.slot_wait_ns"
 	// CacheOfferFetchAttr is the decimal-string count of nanoseconds the
 	// import spent, layer by layer, getting each layer's blob into the local
 	// content store: waiting for its download, or downloading it, and
@@ -1088,8 +1105,8 @@ const (
 	// applying the fetched blobs to their snapshots.
 	CacheOfferApplyAttr = "dagger.io/cache.offer.apply_ns"
 	// CacheOfferImportAttr is the decimal-string count of nanoseconds the
-	// chain's import took: CacheOfferLayerWaitAttr, CacheOfferFetchAttr,
-	// CacheOfferApplyAttr and the snapshots' bookkeeping.
+	// chain's import took: CacheOfferLayerWaitAttr, CacheOfferSlotWaitAttr,
+	// CacheOfferFetchAttr, CacheOfferApplyAttr and the snapshots' bookkeeping.
 	CacheOfferImportAttr = "dagger.io/cache.offer.import_ns"
 	// CacheOfferCommitAttr is the decimal-string count of nanoseconds from
 	// the end of the import to the install: preparing and committing the
@@ -1355,6 +1372,37 @@ type EngineStopEvent struct {
 	// had not reached the service when the engine gave up on them, over its
 	// life.
 	StopCuts EngineStopCuts `json:"stopCuts,omitzero"`
+	// VolumeFills are what the remote cache service offered the engine's
+	// cache volumes, and what the engine did with the offers, over its life.
+	VolumeFills EngineVolumeFills `json:"volumeFills,omitzero"`
+}
+
+// EngineVolumeFills counts, over the engine's life, the cache volumes the
+// remote cache service offered the engine and what became of them. The engine
+// fills a volume from its copy when it connects, before a step mounts it, so a
+// volume that no step mounts is downloaded for nothing. An engine that was
+// offered no volume has none of these counts.
+type EngineVolumeFills struct {
+	// Offered counts the volumes the service sent copies of, each once however
+	// often the service offered it, such as again after the engine
+	// reconnected, and those already on the engine included.
+	Offered int `json:"offered"`
+	// Started counts the fills begun. A volume that was on the engine already,
+	// or was being created, starts none.
+	Started int `json:"started"`
+	// Unmounted counts the fills that no step mounted the volume of before the
+	// engine stopped, among them those whose volume garbage collection removed
+	// before a step mounted it. A fill that failed or was cancelled leaves no
+	// volume, and is not counted.
+	Unmounted int `json:"unmounted"`
+	// UnmountedBytes is the bytes the fills counted in Unmounted downloaded,
+	// which were downloaded for nothing. The bytes of a fill that failed or was
+	// cancelled are in DownloadedBytes only.
+	UnmountedBytes int64 `json:"unmountedBytes"`
+	// DownloadedBytes is the bytes the fills read from the service's store,
+	// counted as each read ends, those of a fill that failed or was cancelled
+	// included.
+	DownloadedBytes int64 `json:"downloadedBytes"`
 }
 
 // EngineStopCuts counts the remote cache exports and cache volume copies that

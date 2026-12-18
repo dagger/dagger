@@ -8,12 +8,12 @@ import (
 	"slices"
 	"strings"
 
-	telemetry "github.com/dagger/otel-go"
 	"golang.org/x/sync/errgroup"
 
 	"github.com/dagger/dagger/core"
 	"github.com/dagger/dagger/core/artifact"
 	"github.com/dagger/dagger/core/dagaddress"
+	coresdk "github.com/dagger/dagger/core/sdk"
 	"github.com/dagger/dagger/core/workspace"
 	"github.com/dagger/dagger/dagql"
 	"github.com/dagger/dagger/dagql/call"
@@ -756,9 +756,9 @@ func (s *workspaceSchema) artifacts(ctx context.Context, parent dagql.ObjectResu
 		return nil, err
 	}
 	if len(matrices) == 0 {
-		return s.collectArtifacts(ctx, parent, include)
+		return s.collectArtifacts(ctx, parent, include, nil)
 	}
-	all, err := s.collectArtifacts(ctx, parent, nil)
+	all, err := s.collectArtifacts(ctx, parent, paths, matrices)
 	if err != nil {
 		return nil, err
 	}
@@ -784,14 +784,16 @@ func (s *workspaceSchema) artifactsCacheKey(ctx context.Context, parent dagql.Ob
 		return err
 	}
 	include := workspaceIncludePatterns(args.Include)
-	_, matrices, err := core.ArtifactIncludes(include)
+	paths, matrices, err := core.ArtifactIncludes(include)
 	if err != nil {
 		return err
 	}
 	if len(matrices) > 0 {
-		include = nil
+		// The matrices narrow the modules the discovery loads, as they do for
+		// artifacts, so its key covers the same modules.
+		include = paths
 	}
-	inputs, err := s.artifactDiscoveryInputs(ctx, parent, artifactModuleIncludes(include))
+	inputs, err := s.artifactDiscoveryInputs(ctx, parent, artifactModuleIncludes(include), matrices)
 	if err != nil {
 		return err
 	}
@@ -819,20 +821,33 @@ type artifactDiscoveryInputs struct {
 
 // artifactDiscoveryInputs reads them with ctx already in the workspace's
 // client context (see withWorkspaceClientContext).
-func (s *workspaceSchema) artifactDiscoveryInputs(ctx context.Context, parent dagql.ObjectResult[*core.Workspace], include []string) (*artifactDiscoveryInputs, error) {
+func (s *workspaceSchema) artifactDiscoveryInputs(ctx context.Context, parent dagql.ObjectResult[*core.Workspace], include, matrices []string) (*artifactDiscoveryInputs, error) {
 	cfg, err := workspaceEffectiveConfig(ctx, parent.Self())
 	if err != nil {
 		return nil, err
 	}
-	mods, failures, err := s.workspaceTargetModules(ctx, parent, include, core.ModuleLoadRepairing)
+	load, supplies, none := matrixModuleLoad(cfg, include, matrices, coreObjectType(ctx))
+	if none {
+		// The rows of the workspace's SDKs come from the configuration.
+		mains, err := workspaceMainNames(ctx, parent.Self())
+		if err != nil {
+			return nil, err
+		}
+		withPendingProviderMains(cfg, mains)
+		return &artifactDiscoveryInputs{cfg: cfg, mains: mains}, nil
+	}
+	mods, failures, err := s.workspaceTargetModules(ctx, parent, load, core.ModuleLoadRepairing)
 	if err != nil {
 		return nil, err
 	}
-	if include != nil {
-		metadataCtx, span := telemetry.Tracer(ctx, InstrumentationLibrary).Start(ctx, "load workspace schema",
-			telemetry.Internal(), telemetry.Encapsulate())
-		mods, failures, err = s.workspaceTargetModules(metadataCtx, parent, nil, core.ModuleLoadMetadata)
-		telemetry.EndWithCause(span, &err)
+	// Some modules load beside the included ones, quietly: their failures are
+	// not the discovery's (see discoveryQuietModules).
+	quiet := discoveryQuietModules(cfg, load, len(matrices) == 0)
+	var extra []dagql.ObjectResult[*core.Module]
+	if len(quiet) > 0 {
+		slices.Sort(quiet)
+		quiet = slices.Compact(quiet)
+		extra, _, err = s.workspaceTargetModules(ctx, parent, quiet, core.ModuleLoadMetadata)
 		if err != nil {
 			return nil, err
 		}
@@ -841,7 +856,244 @@ func (s *workspaceSchema) artifactDiscoveryInputs(ctx context.Context, parent da
 	if err != nil {
 		return nil, err
 	}
+	withPendingProviderMains(cfg, mains)
+	// An include of paths keeps the main that is served already, such as the
+	// client's own, as it keeps the modules that can supply a matrix.
+	keep := supplies
+	if len(matrices) == 0 {
+		keep = func(name string) bool { return mains[name] }
+	}
+	mods = includedWorkspaceModules(cfg, mods, load, keep)
+	for _, mod := range includedWorkspaceModules(cfg, extra, quiet, nil) {
+		if !slices.ContainsFunc(mods, func(have dagql.ObjectResult[*core.Module]) bool { return have.Self().Name() == mod.Self().Name() }) {
+			mods = append(mods, mod)
+		}
+	}
 	return &artifactDiscoveryInputs{cfg: cfg, mods: mods, failures: failures, mains: mains}, nil
+}
+
+// discoveryQuietModules names the modules that a discovery loads beside the
+// ones its include names, and whose failures it does not report:
+//   - the workspace main, for an include of paths. Its paths do not begin with
+//     its name, so a path that begins with another install's name can be an
+//     item of the main. A matrix names its types, which the main's paths do not
+//     change;
+//   - the modules whose settings the listing of the included modules, and of the
+//     main, reads (see workspacePolicyModules). They load as the workspace loads
+//     its modules, from its own tree for a value.
+func discoveryQuietModules(cfg *workspace.Config, include []string, paths bool) []string {
+	var quiet []string
+	if paths {
+		quiet = workspaceMainInstalls(cfg, include)
+	}
+	quiet = append(quiet, workspacePolicyModules(cfg, slices.Concat(include, quiet))...)
+	slices.Sort(quiet)
+	return slices.Compact(quiet)
+}
+
+// workspaceMainInstalls names the installs that are the workspace main, besides
+// the modules the include patterns name. It is nil when the patterns select
+// every module.
+func workspaceMainInstalls(cfg *workspace.Config, include []string) []string {
+	wanted := overlayIncludedModuleNames(slices.Collect(maps.Keys(cfg.Modules)), include)
+	if wanted == nil {
+		return nil
+	}
+	providers := sdkProviderInstalls(cfg)
+	var names []string
+	for name, entry := range cfg.Modules {
+		if _, ok := wanted[canonicalOverlayModuleName(name)]; !ok && entry.Main && !slices.Contains(providers.builtin, name) {
+			names = append(names, name)
+		}
+	}
+	slices.Sort(names)
+	return names
+}
+
+// matrixModuleLoad is what a discovery loads for matrices, with the include
+// patterns it has: the patterns for the loader, nil to load every module, and
+// the test of the served modules that it keeps besides (the client's own, which
+// the loader serves whatever it loads). none is set when no module is needed.
+//
+// A matrix that starts with type T has suppliers only among the installs that
+// core.MatrixSuppliers finds. A built-in SDK provider is no install the loader
+// has (it is no module), so it is not one of them: naming it would make the
+// loader load every module.
+//
+// Every module loads when:
+//   - the include has paths too. A path can name an item of a workspace main
+//     whose first segment is another install, and the loader leaves the main
+//     out when it names that install;
+//   - a matrix starts with a core type, or no install can supply a matrix.
+//
+// The matrices of the workspace's SDKs need no module, unless an SDK provider is
+// contextual (legacy-default-path) and another install has a generate.skip: the
+// provider inherits it from that install (workspacePolicyModules), so the
+// provider loads, and the discovery loads the install with the skip, which can
+// be an SDK provider too.
+func matrixModuleLoad(cfg *workspace.Config, include, matrices []string, coreType func(name string) bool) (load []string, supplies func(name string) bool, none bool) {
+	if len(matrices) == 0 {
+		return include, nil, false
+	}
+	if len(include) > 0 {
+		return nil, nil, false
+	}
+	suppliers := core.NewMatrixSuppliers(matrices, coreType)
+	if suppliers.Any() {
+		return nil, nil, false
+	}
+	providers := sdkProviderInstalls(cfg)
+	var installs []string
+	for name := range cfg.Modules {
+		if suppliers.Can(name) && !slices.Contains(providers.builtin, name) {
+			installs = append(installs, name)
+		}
+	}
+	if len(installs) == 0 && !suppliers.None() {
+		return nil, nil, false
+	}
+	load = installs
+	if suppliers.WorkspaceSDK() {
+		// A provider that inherits a skip needs its module loaded, as the
+		// listing reads whether it is contextual from there. That is decided
+		// for each provider: another provider can be the install that skips
+		// (workspacePolicyModules leaves out the modules it is given), and a
+		// provider that inherits nothing needs no load.
+		for _, provider := range providers.loadable {
+			if len(workspacePolicyModules(cfg, []string{provider})) > 0 {
+				load = append(load, provider)
+			}
+		}
+	}
+	slices.Sort(load)
+	load = slices.Compact(load)
+	if len(load) == 0 {
+		return nil, nil, true
+	}
+	return load, suppliers.Can, false
+}
+
+// sdkProviderSet is the installs that provide the workspace's SDKs.
+type sdkProviderSet struct {
+	// loadable are the providers that are modules the loader loads.
+	loadable []string
+	// builtin are the installs of a built-in SDK, whose source is a runtime
+	// name and not a module (workspaceConfigPendingModules).
+	builtin []string
+}
+
+func sdkProviderInstalls(cfg *workspace.Config) sdkProviderSet {
+	var providers sdkProviderSet
+	for _, sdk := range cfg.SDKs {
+		entry, ok := cfg.Modules[sdk.Module]
+		switch {
+		case !ok:
+		case coresdk.IsBuiltinSDKName(entry.Source):
+			providers.builtin = append(providers.builtin, sdk.Module)
+		default:
+			providers.loadable = append(providers.loadable, sdk.Module)
+		}
+	}
+	slices.Sort(providers.loadable)
+	slices.Sort(providers.builtin)
+	return providers
+}
+
+// withPendingProviderMains records, as main, an SDK provider that is a main
+// install and is not served: the discovery's SDK rows take their path from it
+// (reparentWorkspaceTreeRoot), and the path of a provider that is main is
+// without the module's name, as it is when the provider is served. Another
+// main served first, such as a client's, leaves the install no main.
+func withPendingProviderMains(cfg *workspace.Config, mains map[string]bool) {
+	if slices.Contains(slices.Collect(maps.Values(mains)), true) {
+		return
+	}
+	for _, name := range sdkProviderInstalls(cfg).loadable {
+		if cfg.Modules[name].Main {
+			mains[name] = true
+		}
+	}
+}
+
+// workspacePolicyModules names the modules, besides the included ones, whose
+// settings the listing of the included modules reads. A contextual module (one
+// whose +defaultPath context is the workspace, legacy-default-path) inherits
+// generate.skip from the raw install of its source. The modules that can be
+// that install are the ones with a generate.skip of their own, so a
+// workspace with no such module reads nothing besides the included modules.
+func workspacePolicyModules(cfg *workspace.Config, include []string) []string {
+	wanted := overlayIncludedModuleNames(slices.Collect(maps.Keys(cfg.Modules)), include)
+	if wanted == nil {
+		return nil
+	}
+	contextual := false
+	for name, entry := range cfg.Modules {
+		if _, ok := wanted[canonicalOverlayModuleName(name)]; ok && entry.LegacyDefaultPath {
+			contextual = true
+		}
+	}
+	if !contextual {
+		return nil
+	}
+	var names []string
+	for name, entry := range cfg.Modules {
+		if _, ok := wanted[canonicalOverlayModuleName(name)]; !ok && len(entry.Generate.Skip) > 0 {
+			names = append(names, name)
+		}
+	}
+	slices.Sort(names)
+	return names
+}
+
+// includedWorkspaceModules keeps the served modules that the include patterns
+// name, as the loader selects them (overlayIncludedModuleNames): the modules a
+// discovery with an include reads, and nothing the session served for another
+// call, so that the discovery and its key cover the same modules whatever else
+// is served. Patterns that name no module of the workspace, such as an item of
+// a workspace main, select every module. supplies, when set, adds the modules
+// that can supply the matrices of the discovery: the client's own modules
+// (dagger -m) are no install of the workspace, and the loader serves them
+// whatever it loads.
+func includedWorkspaceModules(cfg *workspace.Config, mods []dagql.ObjectResult[*core.Module], include []string, supplies func(name string) bool) []dagql.ObjectResult[*core.Module] {
+	keep := includedModuleFilter(cfg, include)
+	if keep == nil {
+		return mods
+	}
+	return slices.DeleteFunc(slices.Clone(mods), func(mod dagql.ObjectResult[*core.Module]) bool {
+		name := mod.Self().Name()
+		return !keep(name) && (supplies == nil || !supplies(name))
+	})
+}
+
+// coreObjectType reports whether a name is an object type of the core API, and
+// not one a module defines. A matrix that starts with a core type can come from
+// any module (see core.MatrixSuppliers).
+func coreObjectType(ctx context.Context) func(name string) bool {
+	dag, err := core.CurrentDagqlServer(ctx)
+	if err != nil {
+		return nil
+	}
+	return func(name string) bool {
+		class, ok := dag.ObjectType(name)
+		if !ok {
+			return false
+		}
+		_, module := class.Typed().(*core.ModuleObject)
+		return !module
+	}
+}
+
+// includedModuleFilter reports whether a module is one the include patterns
+// name. It is nil when they select every module.
+func includedModuleFilter(cfg *workspace.Config, include []string) func(name string) bool {
+	wanted := overlayIncludedModuleNames(slices.Collect(maps.Keys(cfg.Modules)), include)
+	if wanted == nil {
+		return nil
+	}
+	return func(name string) bool {
+		_, ok := wanted[canonicalOverlayModuleName(name)]
+		return ok
+	}
 }
 
 // digest identifies the inputs. A module counts by its implementation,
@@ -856,7 +1108,7 @@ func (inputs *artifactDiscoveryInputs) digest(ctx context.Context) (string, erro
 	if err != nil {
 		return "", err
 	}
-	parts := []string{artifactDiscoveryInput + "/v10", "config", string(cfg)}
+	parts := []string{artifactDiscoveryInput + "/v11", "config", string(cfg)}
 	mods := make([]string, 0, len(inputs.mods))
 	for _, mod := range inputs.mods {
 		var scoped dagql.ObjectResult[*core.Module]
@@ -900,28 +1152,39 @@ func artifactModuleIncludes(include []string) []string {
 	return patterns
 }
 
-func (s *workspaceSchema) collectArtifacts(ctx context.Context, parent dagql.ObjectResult[*core.Workspace], include []string) (*core.Artifacts, error) {
+// collectArtifacts lists the artifacts that the include patterns select. For a
+// matrix include, include holds the module patterns that come with the
+// matrices, which only decide the modules loaded: the listing selects every
+// entry of the modules loaded, and the matrices select among them afterwards
+// (Artifacts.IncludeMatrices).
+func (s *workspaceSchema) collectArtifacts(ctx context.Context, parent dagql.ObjectResult[*core.Workspace], include, matrices []string) (*core.Artifacts, error) {
 	ctx, err := s.withWorkspaceClientContext(ctx, parent.Self())
 	if err != nil {
 		return nil, err
 	}
-	inputs, err := s.artifactDiscoveryInputs(ctx, parent, artifactModuleIncludes(include))
+	inputs, err := s.artifactDiscoveryInputs(ctx, parent, artifactModuleIncludes(include), matrices)
 	if err != nil {
 		return nil, err
+	}
+	if len(matrices) > 0 {
+		include = nil
 	}
 	return s.listArtifacts(ctx, parent, include, inputs)
 }
 
 // sessionArtifacts is collectArtifacts with its listing shared in a session by
 // the calls that read the same discovery inputs for the same workspace.
-func (s *workspaceSchema) sessionArtifacts(ctx context.Context, parent dagql.ObjectResult[*core.Workspace], include []string) (*core.Artifacts, error) {
+func (s *workspaceSchema) sessionArtifacts(ctx context.Context, parent dagql.ObjectResult[*core.Workspace], include, matrices []string) (*core.Artifacts, error) {
 	ctx, err := s.withWorkspaceClientContext(ctx, parent.Self())
 	if err != nil {
 		return nil, err
 	}
-	inputs, err := s.artifactDiscoveryInputs(ctx, parent, artifactModuleIncludes(include))
+	inputs, err := s.artifactDiscoveryInputs(ctx, parent, artifactModuleIncludes(include), matrices)
 	if err != nil {
 		return nil, err
+	}
+	if len(matrices) > 0 {
+		include = nil
 	}
 	list := func(ctx context.Context) (*core.Artifacts, error) {
 		return s.listArtifacts(ctx, parent, include, inputs)
@@ -950,7 +1213,7 @@ func (s *workspaceSchema) sessionArtifacts(ctx context.Context, parent dagql.Obj
 		client = clientMD.ClientID
 	}
 	// The arbitrary cache's keys are not scoped by session, so the key is.
-	key := fmt.Sprintf("workspace-artifacts:%s:%s:%d:%#v:%s", clientMD.SessionID, client, wsID.EngineResultID(), include, discovery)
+	key := fmt.Sprintf("workspace-artifacts:%s:%s:%d:%#v:%#v:%s", clientMD.SessionID, client, wsID.EngineResultID(), include, matrices, discovery)
 	res, err := cache.GetOrInitArbitrary(ctx, clientMD.SessionID, key, func(ctx context.Context) (any, error) {
 		return list(ctx)
 	})

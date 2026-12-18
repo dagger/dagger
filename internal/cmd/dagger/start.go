@@ -35,7 +35,7 @@ func init() {
 }
 
 var startCmd = &cobra.Command{
-	Use:     "start [FILTERS] [OPTIONS]",
+	Use:     "start [MATRIX | LINK]... [OPTIONS]",
 	Aliases: []string{"up"},
 	Short:   "Run your project's services for local development — databases, APIs, dev servers, etc.",
 	Args:    cobra.ArbitraryArgs,
@@ -49,6 +49,12 @@ var startCmd = &cobra.Command{
 			previous := opts.RootFilter
 			opts.RootFilter = (*dagui.DB).ServiceDisplaySpans
 			defer func() { opts.RootFilter = previous }()
+		}
+		if len(args) > 0 && strings.HasPrefix(args[0], "sha256:") && strings.Contains(args[0], "::") {
+			if len(args) != 1 || startListMode {
+				return fmt.Errorf("start expects one shared service address")
+			}
+			return startSharedService(cmd.Context(), args[0])
 		}
 		params, err := artifactClientParams(client.Params{SkipWorkspaceModules: true}, args)
 		if err != nil {
@@ -163,25 +169,7 @@ func runServices(ctx context.Context, dag *dagger.Client, services *core.Artifac
 	jobs, runCtx := errgroup.WithContext(ctx)
 	for i, result := range results {
 		jobs.Go(func() (err error) {
-			serviceCtx, span := Tracer().Start(runCtx, result.Artifact.URI, trace.WithAttributes(attribute.String(telemetryattrs.ServiceNameAttr, result.Artifact.URI), attribute.Bool(telemetry.UIRollUpLogsAttr, true)))
-			defer telemetry.EndWithCause(span, &err)
-			tunnel, err := core.NewQuery(dag).Host().Tunnel(tunnels[i], core.HostTunnelOpts{AllInterfaces: startAllInterfaces}).Start(serviceCtx)
-			if err != nil {
-				return err
-			}
-			urls := make([]string, 0, len(endpoints[i]))
-			for _, ep := range endpoints[i] {
-				addr, err := tunnel.Address(serviceCtx, ep.Name)
-				if err != nil {
-					return err
-				}
-				urls = append(urls, ep.scheme(addr)+"://"+addr)
-			}
-			span.SetAttributes(attribute.StringSlice(telemetryattrs.ServiceURLsAttr, urls))
-			_, ready := Tracer().Start(serviceCtx, "ready "+strings.Join(urls, " "), trace.WithAttributes(attribute.StringSlice(telemetryattrs.ServiceURLsAttr, urls)))
-			defer ready.End()
-			<-serviceCtx.Done()
-			return nil
+			return runServiceTunnel(runCtx, dag, result.Artifact.URI, tunnels[i], endpoints[i])
 		})
 	}
 	err = jobs.Wait()
@@ -323,4 +311,26 @@ func hostPortFree(port int) bool {
 	}
 	_ = l.Close()
 	return true
+}
+
+func runServiceTunnel(ctx context.Context, dag *dagger.Client, name string, service *core.Service, endpoints []startEndpoint) (err error) {
+	serviceCtx, span := Tracer().Start(ctx, name, trace.WithAttributes(attribute.String(telemetryattrs.ServiceNameAttr, name), attribute.Bool(telemetry.UIRollUpLogsAttr, true)))
+	defer telemetry.EndWithCause(span, &err)
+	tunnel, err := core.NewQuery(dag).Host().Tunnel(service, core.HostTunnelOpts{AllInterfaces: startAllInterfaces}).Start(serviceCtx)
+	if err != nil {
+		return err
+	}
+	urls := make([]string, 0, len(endpoints))
+	for _, ep := range endpoints {
+		addr, err := tunnel.Address(serviceCtx, ep.Name)
+		if err != nil {
+			return err
+		}
+		urls = append(urls, ep.scheme(addr)+"://"+addr)
+	}
+	span.SetAttributes(attribute.StringSlice(telemetryattrs.ServiceURLsAttr, urls))
+	_, ready := Tracer().Start(serviceCtx, "ready "+strings.Join(urls, " "), trace.WithAttributes(attribute.StringSlice(telemetryattrs.ServiceURLsAttr, urls)))
+	defer ready.End()
+	<-serviceCtx.Done()
+	return nil
 }

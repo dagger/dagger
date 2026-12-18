@@ -12,6 +12,7 @@ import (
 	"sync"
 
 	telemetry "github.com/dagger/otel-go"
+	"github.com/google/uuid"
 	"github.com/openai/openai-go/v3"
 	"github.com/openai/openai-go/v3/option"
 	"github.com/openai/openai-go/v3/packages/param"
@@ -210,16 +211,26 @@ func (c *OpenAIResponsesClient) SendQuery(ctx context.Context, history []*LLMMes
 	cacheKey := openAIPromptCacheKey(history)
 
 	params := responses.ResponseNewParams{
-		Model:        strings.TrimPrefix(c.endpoint.Model, "openai-codex/"),
-		Instructions: param.NewOpt(systemPrompt),
-		Input: responses.ResponseNewParamsInputUnion{
-			OfInputItemList: inputItems,
-		},
+		Model: strings.TrimPrefix(c.endpoint.Model, "openai-codex/"),
 		Store: param.NewOpt(false),
 		// Pin the conversation to a cache node, as Codex does with its thread
 		// id (see openAIPromptCacheKey).
 		PromptCacheKey: param.NewOpt(cacheKey),
 	}
+	switch {
+	case !c.codex:
+		params.Instructions = param.NewOpt(systemPrompt)
+	case systemPrompt != "":
+		// The ChatGPT backend never serves top-level instructions from the
+		// prompt cache: every request of a conversation reports all of them
+		// as uncached input, while the history after them hits. Like Codex,
+		// send them as the leading developer message instead, which caches
+		// with the rest of the prefix.
+		inputItems = append([]responses.ResponseInputItemUnionParam{
+			codexInstructionsItem(systemPrompt, cacheKey),
+		}, inputItems...)
+	}
+	params.Input = responses.ResponseNewParamsInputUnion{OfInputItemList: inputItems}
 	canReason := c.endpoint.ReasoningMode != LLMReasoningUnsupported
 	if canReason {
 		// Return the encrypted reasoning chain so it can be resubmitted on the
@@ -535,6 +546,26 @@ func convertToCodexResponsesFormat(history []*LLMMessage) (systemPrompt string, 
 
 	systemPrompt = strings.Join(systemParts, "\n\n")
 	return systemPrompt, items, nil
+}
+
+// codexInstructionsItem is the developer message carrying a conversation's
+// system prompt to the ChatGPT backend, in place of top-level instructions.
+// Like Codex, it carries an ID derived from the conversation (its prompt cache
+// key) and the instructions, so it is the same on every request of the
+// conversation, resumed ones included.
+func codexInstructionsItem(instructions, cacheKey string) responses.ResponseInputItemUnionParam {
+	msg := &responses.ResponseInputItemMessageParam{
+		Type: "message",
+		Role: "developer",
+		Content: responses.ResponseInputMessageContentListParam{{
+			OfInputText: &responses.ResponseInputTextParam{Text: instructions},
+		}},
+	}
+	conversation := uuid.NewSHA1(uuid.NameSpaceOID, []byte(cacheKey))
+	msg.SetExtraFields(map[string]any{
+		"id": "msg_" + uuid.NewSHA1(conversation, []byte(instructions)).String(),
+	})
+	return responses.ResponseInputItemUnionParam{OfInputMessage: msg}
 }
 
 func codexContentPart(block *LLMContentBlock) (responses.ResponseInputContentUnionParam, error) {

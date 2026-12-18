@@ -74,7 +74,9 @@ func TestArtifactCollectionCurrentSpelling(t *testing.T) {
 	collection.TypeDef.SourceModuleName = "e2e-tests"
 	members, err := collection.TypeDef.CollectionMembers()
 	require.NoError(t, err)
-	members.Get.ReturnType.Self().AsObject.Value.Self().Name = "E2ETestsK8SCluster"
+	item := members.Get.ReturnType.Self().AsObject.Value.Self()
+	item.Name = "E2ETestsK8SCluster"
+	item.SourceModuleName = "e2e-tests"
 	mod, err := dagql.NewResultForCall(&Module{NameField: "e2e-tests", SourceOverrides: &SourceOverrides{EngineVersion: "v1.0.0-beta.20"}}, moduleObjectTestSyntheticCall("legacy-collection-module", &Module{}))
 	require.NoError(t, err)
 	module := dagql.ObjectResult[*Module]{Result: mod}

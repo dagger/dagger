@@ -2,8 +2,11 @@ package schema
 
 import (
 	"context"
+	"errors"
+	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 
@@ -140,6 +143,10 @@ func TestModuleLoadedLazilyIsNotAnEagerClients(t *testing.T) {
 // module, as the load stops the prebuild it no longer needs, still keeps
 // the module to its session: the load reads what it made only once the
 // prebuild has stopped.
+//
+// A load that stops a prebuild before it has started skips it, and a module
+// without dependencies loads at once, so the module here has a dependency
+// whose load waits for the prebuild to start.
 func TestModuleLoadKeepsAPrebuildsLateReadInItsSession(t *testing.T) {
 	t.Parallel()
 	ctx, cache, srv, _ := prebuildTestEnv(t, "first")
@@ -150,7 +157,20 @@ func TestModuleLoadKeepsAPrebuildsLateReadInItsSession(t *testing.T) {
 			return "read", nil
 		}).WithInput(dagql.PerCallInput),
 	}.Install(srv)
+	prebuildStarted := make(chan struct{})
+	var startOnce sync.Once
+	depSDK := &prebuildTestSDK{runtime: func(ctx context.Context) error {
+		select {
+		case <-prebuildStarted:
+			return nil
+		case <-time.After(30 * time.Second):
+			return errors.New("the dependency finished loading before the module's prebuild started")
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}}
 	sdk := &prebuildTestSDK{prebuild: func(ctx context.Context) error {
+		startOnce.Do(func() { close(prebuildStarted) })
 		<-ctx.Done()
 		var read dagql.String
 		if err := srv.Select(context.WithoutCancel(ctx), srv.Root(), &read, dagql.Selector{Field: "perCallProbe"}); err != nil {
@@ -159,11 +179,13 @@ func TestModuleLoadKeepsAPrebuildsLateReadInItsSession(t *testing.T) {
 		return ctx.Err()
 	}}
 
-	_, err := selectAsModule(ctx, srv, prebuildTestSource(t, ctx, cache, srv, "first", "late", sdk))
+	dep := prebuildTestSource(t, ctx, cache, srv, "first", "dep", depSDK)
+	_, err := selectAsModule(ctx, srv, prebuildTestSource(t, ctx, cache, srv, "first", "late", sdk, dep))
 	require.NoError(t, err)
 	require.EqualValues(t, 1, probes.Load(), "the prebuild read once the load stopped it")
 	later := withClient(ctx, "later", "later")
-	mod, err := selectAsModule(later, srv, prebuildTestSource(t, later, cache, srv, "later", "late", sdk))
+	laterDep := prebuildTestSource(t, later, cache, srv, "later", "dep", depSDK)
+	mod, err := selectAsModule(later, srv, prebuildTestSource(t, later, cache, srv, "later", "late", sdk, laterDep))
 	require.NoError(t, err)
 	require.False(t, mod.HitCache(), "the later session loads the module itself")
 }
@@ -213,28 +235,80 @@ func TestModuleSourceIdentityHoldsItsResolvedSDK(t *testing.T) {
 
 // A source's identity holds its user defaults as a function sees them,
 // expanded from the main client's environment: two clients whose .env reads
-// the same, but whose environments differ, hold different defaults.
+// the same, but whose environments differ, hold different defaults, and two
+// whose environments agree hold the same.
 func TestModuleSourceIdentityHoldsItsExpandedUserDefaults(t *testing.T) {
 	t.Parallel()
 	e := newTransferTestEngine(t, transferTestSalt(t))
-	src := &core.ModuleSource{
-		Kind:               core.ModuleSourceKindDir,
-		ModuleName:         "demo",
-		ModuleOriginalName: "demo",
-		UserDefaults:       &core.EnvFile{Expand: true, Environ: []string{"greeting=${GREETING}"}},
-	}
 	identityFor := func(name, greeting string) string {
 		t.Helper()
 		md := &engine.ClientMetadata{ClientID: name + "-client", SessionID: name + "-session"}
 		e.srv.attachables[md.ClientID] = newLLMAuthAttachable(t, &llmAuthSecrets{vars: map[string]string{"env://GREETING": greeting}})
 		e.srv.parent = md
-		id, ok, err := src.ContentIdentity(engine.ContextWithClientMetadata(e.base, md))
+		ctx := engine.ContextWithClientMetadata(e.base, md)
+		src := &core.ModuleSource{
+			Kind:               core.ModuleSourceKindDir,
+			ModuleName:         "demo",
+			ModuleOriginalName: "demo",
+		}
+		require.NoError(t, src.SetUserDefaults(ctx, &core.EnvFile{Expand: true, Environ: []string{"greeting=${GREETING}"}}))
+		id, ok, err := src.ContentIdentity(ctx)
 		require.NoError(t, err)
 		require.True(t, ok)
 		return id.String()
 	}
-	require.NotEqual(t, identityFor("first", "hello"), identityFor("later", "bonjour"),
+	hello := identityFor("first", "hello")
+	require.NotEqual(t, hello, identityFor("later", "bonjour"),
 		"defaults expanded from different environments are different defaults")
+	require.Equal(t, hello, identityFor("again", "hello"),
+		"defaults expanded from the same environment are the same defaults")
+}
+
+// A source's user defaults set again by another client of the same session,
+// with the same lines, stand for that client's expansion of them: a value
+// that names the client's environment expands otherwise there, so the
+// source holds another handle, and its identity is that of a source whose
+// defaults were set by that client alone. The session's earlier binding of
+// the same lines is no reason to keep the first client's handle.
+func TestModuleSourceUserDefaultsFollowTheClientThatSetsThem(t *testing.T) {
+	t.Parallel()
+	e := newTransferTestEngine(t, transferTestSalt(t))
+	clientOf := func(session, name, greeting string) context.Context {
+		t.Helper()
+		md := &engine.ClientMetadata{ClientID: name + "-client", SessionID: session + "-session"}
+		e.srv.attachables[md.ClientID] = newLLMAuthAttachable(t, &llmAuthSecrets{vars: map[string]string{"env://GREETING": greeting}})
+		e.srv.parent = md
+		return engine.ContextWithClientMetadata(e.base, md)
+	}
+	lines := func() *core.EnvFile {
+		return &core.EnvFile{Expand: true, Environ: []string{"greeting=${GREETING}"}}
+	}
+	newSource := func() *core.ModuleSource {
+		return &core.ModuleSource{Kind: core.ModuleSourceKindDir, ModuleName: "demo", ModuleOriginalName: "demo"}
+	}
+	identity := func(ctx context.Context, src *core.ModuleSource) string {
+		t.Helper()
+		id, ok, err := src.ContentIdentity(ctx)
+		require.NoError(t, err)
+		require.True(t, ok)
+		return id.String()
+	}
+
+	alone := clientOf("other", "alone", "bonjour")
+	bonjourAlone := newSource()
+	require.NoError(t, bonjourAlone.SetUserDefaults(alone, lines()))
+	bonjour := identity(alone, bonjourAlone)
+
+	src := newSource()
+	first := clientOf("shared", "first", "hello")
+	require.NoError(t, src.SetUserDefaults(first, lines()))
+	hello := identity(first, src)
+	require.NotEqual(t, hello, bonjour, "defaults expanded from different environments are different defaults")
+
+	later := clientOf("shared", "later", "bonjour")
+	require.NoError(t, src.SetUserDefaults(later, lines()))
+	require.Equal(t, bonjour, identity(later, src),
+		"the source's defaults are the later client's expansion of the same lines")
 }
 
 // Cloning an SDK config copies its maps: the experimental-feature fields

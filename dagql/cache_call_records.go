@@ -8,7 +8,6 @@ import (
 	"strconv"
 	"strings"
 	"sync/atomic"
-	"time"
 
 	"github.com/dagger/dagger/dagql/call/callpbv1"
 	"github.com/opencontainers/go-digest"
@@ -124,12 +123,12 @@ func (c *Cache) keepCallLocked(entry *sharedResult, desc RemoteHolding, kept *ke
 	if desc.Request == "" || desc.Request == desc.Recipe {
 		return false
 	}
-	if desc.ExpiresAtUnix != 0 && desc.ExpiresAtUnix <= time.Now().Unix() {
+	if desc.ExpiresAtUnix != 0 && desc.ExpiresAtUnix <= c.clockNow().Unix() {
 		return false
 	}
 	changed := false
 	if expires := mergeSharedResultExpiryUnix(entry.expiresAtUnix, desc.ExpiresAtUnix); expires != entry.expiresAtUnix {
-		entry.expiresAtUnix = expires
+		c.setExpiryLocked(entry, expires)
 		c.markEntryClassLocked(entry.id, StampCallExpiry)
 		changed = true
 	}
@@ -389,7 +388,7 @@ func (c *Cache) keptCallTermKeyLocked(kept *keptCall) string {
 // call's inputs alike. placementNone means no bundle can place it. Requires
 // egraphMu.
 func (c *Cache) keptCallPlacementLocked(kept *keptCall) callPlacement {
-	rank, _ := c.callPlacementLocked(kept, time.Now().Unix(), func(*sharedResult) bool { return false })
+	rank, _ := c.callPlacementLocked(kept, c.clockNow().Unix(), func(*sharedResult) bool { return false })
 	return rank
 }
 

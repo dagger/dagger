@@ -35,9 +35,10 @@ var agentFocus string
 var agentBackfill bool
 
 var agentCmd = &cobra.Command{
-	Use:   "agent [FILTERS] [OPTIONS]",
-	Short: "Compose your installed agent modules and drop into an interactive prompt.",
-	Long: `Compose your installed agent modules and drop into an interactive prompt.
+	Use:   "agent [MATRIX | LINK]... [OPTIONS]",
+	Short: "Combine expertise from installed modules into one interactive agent.",
+	Long: `Combine expertise from installed modules into one interactive agent.
+Run dagger list expertise to see what each module provides.
 
 If no LLM provider is configured, interactive setup runs automatically.
 Use /setup to connect an AI account, /model to choose a model and optionally
@@ -267,7 +268,7 @@ func resolveResumeFlags(resume agentResumeFlag, resumeSet bool, traceAlias strin
 
 func init() {
 	registerCommandArtifactFlags(agentCmd)
-	agentCmd.Flags().BoolVarP(&agentListMode, "list", "l", false, "List available agents")
+	agentCmd.Flags().BoolVarP(&agentListMode, "list", "l", false, "List available expertise")
 	agentCmd.Flags().VarP(&agentResume, "resume", "r",
 		"Restore agents from a past session's trace: a retained engine archive, falling back to Dagger Cloud. With no trace ID, pick a retained session to resume (or list them when not interactive)")
 	// A bare -r resolves to the list keyword; -r <trace-id> and -r=<trace-id>

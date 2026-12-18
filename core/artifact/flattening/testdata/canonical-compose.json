@@ -23,6 +23,7 @@
         ],
         "type": "DockerComposeProjects",
         "itemType": "DockerComposeProject",
+        "ownItem": true,
         "keyName": "name"
       },
       {
@@ -31,6 +32,7 @@
         ],
         "type": "DockerComposeServices",
         "itemType": "DockerComposeService",
+        "ownItem": true,
         "keyName": "name"
       }
     ],
@@ -60,6 +62,7 @@
         ],
         "type": "DockerComposeProjects",
         "itemType": "DockerComposeProject",
+        "ownItem": true,
         "keyName": "name"
       },
       {
@@ -68,6 +71,7 @@
         ],
         "type": "DockerComposeServices",
         "itemType": "DockerComposeService",
+        "ownItem": true,
         "keyName": "name"
       }
     ],
@@ -98,6 +102,7 @@
         ],
         "type": "DockerComposeProjects",
         "itemType": "DockerComposeProject",
+        "ownItem": true,
         "keyName": "name"
       }
     ],
@@ -121,6 +126,7 @@
         ],
         "type": "DockerComposeProjects",
         "itemType": "DockerComposeProject",
+        "ownItem": true,
         "keyName": "name"
       },
       {
@@ -129,6 +135,7 @@
         ],
         "type": "DockerComposeVolumes",
         "itemType": "DockerComposeVolume",
+        "ownItem": true,
         "keyName": "name"
       }
     ],

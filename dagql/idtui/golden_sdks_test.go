@@ -251,6 +251,11 @@ var httpDate = regexp.MustCompile(`\b(Mon|Tue|Wed|Thu|Fri|Sat|Sun), \d{2} [A-Z][
 // it, on a row it takes for cached.
 var waitedSuffix = regexp.MustCompile(`(?m)(X\.Xs(?: CACHED)?) ⋯ waited X\.Xs(?: on .*?)?((?: (?:ERROR|CACHED|OK|RUNNING))?)$`)
 
+// dropWaited removes the "⋯ waited" suffix of a duration from out.
+func dropWaited(out string) string {
+	return waitedSuffix.ReplaceAllString(out, "$1$2")
+}
+
 // normalizeSDKOutput replaces every mention of the engine's native platform,
 // and of its architecture as GOARCH, so goldens that render an SDK's build for
 // the default platform are architecture-independent, and the digests in Dang
@@ -264,7 +269,7 @@ func normalizeSDKOutput(out, nativePlatform string, expanded bool) string {
 	if expanded {
 		out = elideEntrypointInternals(out)
 	}
-	out = waitedSuffix.ReplaceAllString(out, "$1$2")
+	out = dropWaited(out)
 	out = dangSourceDir.ReplaceAllString(out, "$1-XXXXXXXX/")
 	out = httpDate.ReplaceAllString(out, "XXX, XX XXX XXXX ")
 	if nativePlatform == "" {
@@ -371,6 +376,21 @@ $ sdkDep: SDKDep! X.Xs ⋯ waited X.Xs CACHED
 ├╴$ Container.from(address: "alpine"): Container! X.Xs CACHED ⋯ waited X.Xs on resolve image
 ┃ log line ⋯ waited X.Xs on nothing
 `, "", false))
+}
+
+// An example's output has no "⋯ waited" suffix unless the example keeps it:
+// rows that waited a second or more on an exec, as two goldens' did on a busy
+// engine, would otherwise differ from a golden that was made on an idle one.
+func TestExampleDropsWaitedUnlessKept(t *testing.T) {
+	out := `├╴✔ .stdout: String! X.Xs ⋯ waited X.Xs on redis-cli -h redis ping
+╰╴✔ .stdout: String! X.Xs ⋯ waited X.Xs on echo hello from TypeScript! it is currently 202…
+╰╴✘ withExec false X.Xs ⋯ waited X.Xs on sleep 1 ERROR
+`
+	require.Equal(t, `├╴✔ .stdout: String! X.Xs
+╰╴✔ .stdout: String! X.Xs
+╰╴✘ withExec false X.Xs ERROR
+`, Example{}.normalizeWaited(out))
+	require.Equal(t, out, Example{KeepWaited: true}.normalizeWaited(out))
 }
 
 func TestElideEntrypointInternals(t *testing.T) {

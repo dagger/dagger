@@ -30,6 +30,7 @@ import (
 	"github.com/dagger/dagger/internal/buildkit/executor/oci"
 	"github.com/dagger/dagger/internal/buildkit/util/bklog"
 	"github.com/dagger/dagger/internal/buildkit/util/flightcontrol"
+	"github.com/dagger/dagger/internal/clientidentity"
 	telemetry "github.com/dagger/otel-go"
 	"github.com/sirupsen/logrus"
 	"github.com/vektah/gqlparser/v2/gqlerror"
@@ -3020,6 +3021,12 @@ func (srv *Server) serveClientEndpoints(w http.ResponseWriter, r *http.Request, 
 	mixedIn := len(sess.endpoints) > 0
 	sess.endpointMu.RUnlock()
 	switch path := r.URL.Path; {
+	case path == engine.ImportServiceEndpoint:
+		httpHandlerFunc(srv.serveServiceImport, client).ServeHTTP(w, r)
+		return
+	case path == engine.ShareServiceEndpoint:
+		httpHandlerFunc(srv.serveServiceShare, client).ServeHTTP(w, r)
+		return
 	case path == streams.ServerPath && client.nestedTransport != nil:
 		client.nativeServers.ServeHTTP(w, r.WithContext(sess.withClosingCancel(r.Context())))
 		return
@@ -3117,6 +3124,14 @@ func (srv *Server) serveSessionAttachables(w http.ResponseWriter, r *http.Reques
 		return httpErr(err, http.StatusBadRequest)
 	}
 
+	var challenge string
+	if offer := r.Header.Values(clientidentity.OfferHeader); len(offer) > 0 {
+		if len(offer) != 1 || offer[0] != clientidentity.Protocol || record.clientID != record.daggerSession.mainClientCallerID || len(r.Header.Values(engine.ChildClientMetadataMetaKey)) != 0 {
+			return httpErr(errors.New("invalid client identity offer"), http.StatusBadRequest)
+		}
+		challenge = clientidentity.NewChallenge()
+	}
+
 	// hijack the connection so we can use it for our gRPC client
 	hijacker, ok := w.(http.Hijacker)
 	if !ok {
@@ -3136,8 +3151,9 @@ func (srv *Server) serveSessionAttachables(w http.ResponseWriter, r *http.Reques
 			rerr = hijackedError{rerr}
 		}
 	}()
-	if err := conn.SetDeadline(time.Time{}); err != nil {
-		return fmt.Errorf("failed to clear deadline: %w", err)
+	// Bound the handshake even when the peer never sends its proof.
+	if err := conn.SetDeadline(time.Now().Add(time.Minute)); err != nil {
+		return err
 	}
 
 	// confirm to the client that everything went swimmingly and we're ready to become a gRPC client
@@ -3147,16 +3163,19 @@ func (srv *Server) serveSessionAttachables(w http.ResponseWriter, r *http.Reques
 	}
 	resp.Header.Set("Connection", "Upgrade")
 	resp.Header.Set("Upgrade", "h2c")
+	if challenge != "" {
+		resp.Header.Set(clientidentity.ChallengeHeader, challenge)
+	}
 	if err := resp.Write(conn); err != nil {
 		return fmt.Errorf("failed to write response: %w", err)
 	}
 
-	// The client confirms it has fully read the response and is ready to serve gRPC by sending
-	// a single byte ack. This prevents race conditions where we start trying to connect gRPC clients
-	// before the response has been fully read, which can mix http and gRPC traffic.
-	ack := make([]byte, 1)
-	if _, err := conn.Read(ack); err != nil {
-		return fmt.Errorf("failed to read ack: %w", err)
+	verified, err := clientidentity.Verify(conn, challenge, r.Header.Get(engine.ClientMetadataMetaKey))
+	if err != nil {
+		return fmt.Errorf("session attachables handshake: %w", err)
+	}
+	if err := conn.SetDeadline(time.Time{}); err != nil {
+		return err
 	}
 
 	ctx = record.daggerSession.withAttachablesCancel(ctx, record.clientID)
@@ -3165,7 +3184,7 @@ func (srv *Server) serveSessionAttachables(w http.ResponseWriter, r *http.Reques
 	// they add noticeable memory allocation overhead, especially for heavy filesync use cases.
 	ctx = trace.ContextWithSpan(ctx, trace.SpanFromContext(nil)) //nolint:staticcheck // we have to provide a nil context...
 
-	err = record.daggerSession.attachables.Register(ctx, record.clientID, conn, r.Header.Values(engine.SessionMethodNameMetaKey))
+	err = record.daggerSession.attachables.register(ctx, record.clientID, conn, r.Header.Values(engine.SessionMethodNameMetaKey), verified)
 	if err != nil {
 		panic(fmt.Errorf("handle session attachables: %w", err))
 	}

@@ -108,7 +108,7 @@ func TestCanonicalTypesCanShareCoordinates(t *testing.T) {
 }
 
 func TestCanonicalReservedFlagDoesNotRenameColumn(t *testing.T) {
-	const input = `[{"module":"app","type":"Check","localPath":["check"],"collections":[{"fields":["items"],"type":"Items","itemType":"All"}],"items":[["one"],["two"]]}]`
+	const input = `[{"module":"app","type":"Check","localPath":["check"],"collections":[{"fields":["items"],"type":"Items","itemType":"All","ownItem":true}],"items":[["one"],["two"]]}]`
 	var out bytes.Buffer
 	if err := run(nil, strings.NewReader(input), &out); err != nil {
 		t.Fatal(err)

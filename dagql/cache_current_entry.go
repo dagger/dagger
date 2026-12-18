@@ -130,6 +130,7 @@ func (c *Cache) replaceResultValueInPlaceLocked(ctx context.Context, cur, fresh 
 		queue collectionQueue
 		rerr  error
 	)
+	before := c.holderBeforeLocked(cur)
 	c.markEntryClassLocked(cur.id, StampReplaced)
 	// The stored parts, like the offers, belonged to the old value, and so
 	// did its normalized record and its place in a list's items
@@ -194,6 +195,7 @@ func (c *Cache) replaceResultValueInPlaceLocked(ctx context.Context, cur, fresh 
 	c.setUsageMapsLocked(cur, nil, nil)
 	cur.payloadMu.Unlock()
 	c.poolSettleLocked(cur)
+	c.holderChangedLocked(cur, before)
 
 	if edge, retained := c.persistedEdgesByResult[cur.id]; retained && !edge.unpruneable {
 		edge.expiresAtUnix = retentionExpiresAtUnix

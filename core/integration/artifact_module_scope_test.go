@@ -25,7 +25,7 @@ source = "dang"
 }`)
 	for _, command := range [][]string{{"check"}, {"start"}, {"shell"}, {"agent"}, {"generate", "--require-load"}} {
 		t.Run(strings.Join(command, " "), func(ctx context.Context, t *testctx.T) {
-			for _, selector := range []string{"--good", "--module=good", "dag://?module=good"} {
+			for _, selector := range []string{"--good", "--module=good", "dag://?module=good", "Good", "Good.*"} {
 				args := append(slices.Clone(command), "-l", "-f=link", selector)
 				out, err := listing.With(daggerExec(args...)).Stdout(ctx)
 				require.NoError(t, err, strings.Join(args, " "))
@@ -49,6 +49,11 @@ source = "dang"
 			}
 		})
 	}
+	t.Run("complete only matching checks", func(ctx context.Context, t *testctx.T) {
+		out, err := listing.With(daggerExec("__complete", "check", "--generated=false", "Good.")).Stdout(ctx)
+		require.NoError(t, err)
+		require.Equal(t, "Good.verify\n:4\n", out)
+	})
 	t.Run("check execution preserves selected load failures", func(ctx context.Context, t *testctx.T) {
 		out, err := base.With(daggerExec("check", "--good", "--generated=false")).CombinedOutput(ctx)
 		require.NoError(t, err, out)

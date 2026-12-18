@@ -678,7 +678,7 @@ func (item *Item) Verify() error {
 	require.Contains(t, out, "--collections-item")
 	require.NotContains(t, out, "--container")
 	require.NotContains(t, out, "--part")
-	require.Contains(t, out, "--check NAME")
+	require.NotContains(t, out, "--check NAME")
 	require.Contains(t, out, "--all")
 }
 
@@ -715,6 +715,19 @@ func (*Part) Verify() error { return nil }
 			require.Equal(t, out, replay)
 		})
 	}
+
+	t.Run("matrix selectors", func(ctx context.Context, t *testctx.T) {
+		out, err := base.With(daggerExec("check", "-la", "-f=link", "CollectionsItem.verify", "--collections-item=items.a")).Stdout(ctx)
+		require.NoError(t, err)
+		require.Equal(t, "dag://#CollectionsItem.verify&collections-item=items.a\n", out)
+
+		out, err = base.With(daggerExec("check", "-l", "-f=link", "--generated=false", "CollectionsItem", "--skip", "*.otherCheck")).Stdout(ctx)
+		require.NoError(t, err)
+		require.Equal(t, "dag://#CollectionsItem.verify\n", out)
+
+		_, err = base.With(daggerExec("start", "-l", "CollectionsItem.serve", "CollectionsItem.typo")).Stdout(ctx)
+		requireErrOut(t, err, "no matrix matches")
+	})
 
 	t.Run("list flags cannot execute work", func(ctx context.Context, t *testctx.T) {
 		for _, command := range []string{"check", "generate", "start", "shell", "agent"} {

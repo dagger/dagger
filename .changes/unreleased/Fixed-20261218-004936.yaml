@@ -1,0 +1,9 @@
+kind: Fixed
+body: |-
+  Dang modules no longer hold the types of Dang's prelude, such as `LocalDateTime`, in their API
+  Since v1.0.0-beta.33 every Dang module's schema, and every client generated from it, held `<Module>LocalDateTime`; it disappears when the client is next generated.
+  A module whose functions return or take a `LocalDateTime` now fails to load, with an error that says to expose a `DateTime`, `String` or `Int` made from it instead.
+time: 2026-12-18T00:49:36.000000000+00:00
+custom:
+    Author: sipsma
+    PR: "15594"

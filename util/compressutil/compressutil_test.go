@@ -8,10 +8,12 @@ import (
 	"io"
 	"math/rand"
 	"runtime"
+	"runtime/debug"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+	"weak"
 
 	"github.com/containerd/containerd/v2/pkg/archive/compression"
 	"github.com/klauspost/compress/zstd"
@@ -41,6 +43,19 @@ func zstdStream(t testing.TB, data []byte) []byte {
 	t.Helper()
 	var b bytes.Buffer
 	w, err := zstd.NewWriter(&b)
+	require.NoError(t, err)
+	_, err = w.Write(data)
+	require.NoError(t, err)
+	require.NoError(t, w.Close())
+	return b.Bytes()
+}
+
+// zstdStreamWithWindow is zstdStream with a frame whose window is the given
+// size, so that a decoder of it allocates little.
+func zstdStreamWithWindow(t testing.TB, data []byte, window int) []byte {
+	t.Helper()
+	var b bytes.Buffer
+	w, err := zstd.NewWriter(&b, zstd.WithWindowSize(window))
 	require.NoError(t, err)
 	_, err = w.Write(data)
 	require.NoError(t, err)
@@ -124,10 +139,9 @@ func TestDecompressStreamDecompressesAsContainerdDoes(t *testing.T) {
 
 // A decoder reused after a stream that was read in part, closed unread,
 // truncated or corrupt decodes the next stream exactly. Not parallel: the
-// next stream should get the decoder the last one returned. Every stream is
-// made before the first is opened: making one between a close and the next
-// open allocates enough for the garbage collector to empty the pool, which
-// left the count of reuses inside the race detector's noise.
+// next stream should get the decoder the last one returned, which a
+// collection between the two would have freed, so the collector is off from
+// the first open, and on while the streams are made, which allocate far more.
 func TestDecompressStreamReusesDecodersWithoutStateBetweenStreams(t *testing.T) {
 	var last *zstd.Decoder
 	reused := 0
@@ -151,6 +165,10 @@ func TestDecompressStreamReusesDecodersWithoutStateBetweenStreams(t *testing.T) 
 		r.nextStream = zstdStream(t, r.next)
 		r.corrupt = corrupt(r.stream)
 	}
+	// no decoder is kept from before, so that the first open makes the one
+	// that every later open takes in turn
+	emptyKept()
+	defer debug.SetGCPercent(debug.SetGCPercent(-1))
 	for i, r := range streams {
 		stream := r.stream
 		rc := open(stream)
@@ -178,9 +196,9 @@ func TestDecompressStreamReusesDecodersWithoutStateBetweenStreams(t *testing.T) 
 		require.NoError(t, rc.Close())
 		require.True(t, bytes.Equal(r.next, got), "round %d: the stream after a reused decoder's last one decoded wrong", i)
 	}
-	// 99 opens follow another. The race detector drops a quarter of returned
-	// decoders on purpose, so about three quarters are reused under it.
-	require.Greater(t, reused, rounds/2, "streams got a decoder the last stream returned %d times", reused)
+	// 100 opens, 99 of them after a close, which keeps its decoder whatever
+	// its stream was
+	require.Equal(t, 99, reused, "streams that got the decoder the last stream returned")
 }
 
 // A closed stream's reader is let go of while its decoder is kept for the
@@ -279,8 +297,7 @@ func TestDecompressStreamStopsDecodingOnClose(t *testing.T) {
 		w.closed.Store(true)
 	}
 	// Drop every returned decoder, as the garbage collector may.
-	for zstdDecoders.Get() != nil {
-	}
+	emptyKept()
 	deadline := time.Now().Add(10 * time.Second)
 	for runtime.NumGoroutine() > before && time.Now().Before(deadline) {
 		time.Sleep(10 * time.Millisecond)
@@ -362,7 +379,14 @@ func TestDecompressStreamDecodesStreamsAtOnce(t *testing.T) {
 // reused one keeps them.
 func TestDecompressStreamAllocatesLessThanANewDecoderPerZstdStream(t *testing.T) {
 	stream := zstdStream(t, payload(7, 1<<20))
-	perStream := func(open func(io.Reader) (compression.DecompressReadCloser, error)) uint64 {
+	// A collection between two streams frees the idle decoder, as it should
+	// of one that sits idle, and the next stream makes a new one: it is off
+	// while the reused decoder's streams are counted, and on for the new
+	// decoders', whose garbage would otherwise stay until the test ends.
+	perStream := func(open func(io.Reader) (compression.DecompressReadCloser, error), collectorOff bool) uint64 {
+		if collectorOff {
+			defer debug.SetGCPercent(debug.SetGCPercent(-1))
+		}
 		decompress := func() {
 			rc, err := open(bytes.NewReader(stream))
 			require.NoError(t, err)
@@ -380,10 +404,8 @@ func TestDecompressStreamAllocatesLessThanANewDecoderPerZstdStream(t *testing.T)
 		runtime.ReadMemStats(&after)
 		return (after.TotalAlloc - before.TotalAlloc) / streams
 	}
-	fresh := perStream(compression.DecompressStream)
-	reused := perStream(DecompressStream)
-	// Under half: the race detector drops a share of returned decoders on
-	// purpose, and those streams make a new one.
+	fresh := perStream(compression.DecompressStream, false)
+	reused := perStream(DecompressStream, true)
 	require.Less(t, reused, fresh/2, "allocated %d bytes per stream, against %d with a new decoder each", reused, fresh)
 }
 
@@ -397,13 +419,9 @@ func TestDecompressStreamDecoderHoldsWhatItsStreamNeeds(t *testing.T) {
 	require.EqualValues(t, 8<<20, h.WindowSize)
 
 	// A decoder kept from an earlier test would already hold its buffers
-	// before the stream: empty the pool, and let the collector free what it
+	// before the stream: empty the keep, and let the collector free what it
 	// held, so the stream gets a new decoder that allocates its own.
-	for {
-		dec, _ := zstdDecoders.Get().(*zstd.Decoder)
-		if dec == nil {
-			break
-		}
+	for dec := zstdDecoders.Get(); dec != nil; dec = zstdDecoders.Get() {
 		dec.Close()
 	}
 	runtime.GC()
@@ -425,4 +443,109 @@ func TestDecompressStreamDecoderHoldsWhatItsStreamNeeds(t *testing.T) {
 	// would hold twice the window and 2.3 MB more per block decoder: about
 	// 28 MB.
 	require.Less(t, held, int64(h.WindowSize)+4<<20)
+}
+
+// decoderWatch is told of each decoder DecompressStream makes and holds it
+// weakly, so that whether it is alive after a collection says whether anything
+// holds it.
+type decoderWatch struct {
+	mu   sync.Mutex
+	made []weak.Pointer[zstd.Decoder]
+}
+
+func watchDecoders(t *testing.T) *decoderWatch {
+	w := &decoderWatch{}
+	prev := decoderMade
+	decoderMade = func(dec *zstd.Decoder) {
+		w.mu.Lock()
+		defer w.mu.Unlock()
+		w.made = append(w.made, weak.Make(dec))
+	}
+	t.Cleanup(func() { decoderMade = prev })
+	return w
+}
+
+func (w *decoderWatch) count() int {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return len(w.made)
+}
+
+func (w *decoderWatch) alive() int {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	n := 0
+	for _, p := range w.made {
+		if p.Value() != nil {
+			n++
+		}
+	}
+	return n
+}
+
+// openAtOnce opens n streams of stream, each read in part so that its decoder
+// is running, and returns a function that closes them all.
+func openAtOnce(t *testing.T, n int, stream []byte) (closeAll func()) {
+	var open []compression.DecompressReadCloser
+	for range n {
+		rc, err := DecompressStream(bytes.NewReader(stream))
+		require.NoError(t, err)
+		_, err = io.ReadFull(rc, make([]byte, 100))
+		require.NoError(t, err)
+		open = append(open, rc)
+	}
+	return func() {
+		for _, rc := range open {
+			require.NoError(t, rc.Close())
+		}
+	}
+}
+
+// emptyKept takes the decoders earlier tests left idle.
+func emptyKept() {
+	for zstdDecoders.Get() != nil {
+	}
+}
+
+// No more decoders are kept idle than decodersKept, however many streams were
+// open at once: with the collector off, the next streams opened at once take
+// those kept and make new ones for the rest, so a burst of layers decoding
+// doesn't leave a decoder for each of them behind it. Not parallel: it counts
+// the decoders made and kept.
+func TestDecompressStreamKeepsNoMoreIdleDecodersThanItsBudget(t *testing.T) {
+	defer debug.SetGCPercent(debug.SetGCPercent(-1))
+	w := watchDecoders(t)
+	emptyKept()
+	stream := zstdStreamWithWindow(t, payload(1, 200_000), 4<<10)
+	n := 3 * decodersKept
+
+	openAtOnce(t, n, stream)()
+	require.Equal(t, n, w.count(), "decoders made by the first %d streams, open at once", n)
+
+	openAtOnce(t, n, stream)()
+	require.Equal(t, n+n-decodersKept, w.count(),
+		"decoders made after the %d the second %d streams, open at once, could take from the %d kept", n, n, decodersKept)
+	emptyKept()
+}
+
+// An idle decoder is freed by the collector: after streams that were open at
+// once are closed and one collection runs, no decoder is alive and none left
+// a goroutine, as an idle decoder of a sync.Pool is freed only by the second
+// collection after it was put. Not parallel: it counts the goroutines.
+func TestDecompressStreamFreesIdleDecodersToTheCollector(t *testing.T) {
+	w := watchDecoders(t)
+	emptyKept()
+	before := runtime.NumGoroutine()
+	stream := zstdStreamWithWindow(t, payload(2, 200_000), 4<<10)
+	n := decodersKept + 8
+
+	openAtOnce(t, n, stream)()
+	require.Equal(t, n, w.count())
+	runtime.GC()
+	require.Zero(t, w.alive(), "decoders alive after the streams closed and the collector ran once: more than the budget kept, %d", decodersKept)
+	deadline := time.Now().Add(10 * time.Second)
+	for runtime.NumGoroutine() > before && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	require.LessOrEqual(t, runtime.NumGoroutine(), before, "goroutines left by decoders of closed streams")
 }

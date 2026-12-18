@@ -21,9 +21,10 @@ type callScopesKey struct{}
 // makes are recorded as direct ones, as DeclinePersistence within it applies
 // to its caller.
 type CallScopes struct {
-	mu        sync.Mutex
-	bound     string
-	expiresAt int64
+	mu            sync.Mutex
+	bound         string
+	expiresAt     int64
+	reuseDeclined bool
 }
 
 // WithCallScopes returns a context that records the scopes of the calls made
@@ -48,6 +49,15 @@ func (s *CallScopes) ExpiresAtUnix() int64 {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.expiresAt
+}
+
+// ReuseDeclined reports whether any recorded call declined reuse of its result
+// (DeclineReuse). A resolver whose result stands for those calls declines it
+// too: nothing computed from a result no other call may reuse can be reused.
+func (s *CallScopes) ReuseDeclined() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.reuseDeclined
 }
 
 func (s *CallScopes) record(req *CallRequest) {
@@ -132,6 +142,19 @@ func sessionBoundInputs(inputs []*ResultCallArg) bool {
 func callScopesFrom(ctx context.Context) *CallScopes {
 	scopes, _ := ctx.Value(callScopesKey{}).(*CallScopes)
 	return scopes
+}
+
+// recordCallReuseDeclined records that a call made under scopes declined reuse
+// of its result, which its resolver decides while it runs, after the call is
+// recorded, and whether or not the call then failed. An uncached call is the
+// calls it makes (CallScopes), so its own mark counts for nothing.
+func (s *CallScopes) recordCallReuseDeclined(req *CallRequest) {
+	if s == nil || req == nil || req.DoNotCache || !req.ReuseDeclined {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.reuseDeclined = true
 }
 
 // recordCallResultExpiry records when a recorded call's result expires.

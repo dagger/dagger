@@ -21,7 +21,7 @@ func commandArtifactTypes(cmd *cobra.Command) []string {
 		return []string{"Check"}
 	case "generate":
 		return []string{"Generator"}
-	case "start":
+	case "start", "share":
 		return []string{"Service"}
 	case "agent":
 		return []string{"Expertise"}
@@ -90,9 +90,21 @@ func commandArtifactTargets(ctx context.Context, dag *dagger.Client, ws *core.Wo
 	}
 	if cmd.Name() == "check" {
 		for _, skip := range checksSkip {
-			address, err := dagaddress.Parse(skip)
+			address, err := parseArtifactSelector(skip)
 			if err != nil {
 				return nil, err
+			}
+			if isMatrixPattern(address) {
+				matrices, err := matrixNames(ctx, dag, selected)
+				if err != nil {
+					return nil, err
+				}
+				for _, matrix := range matrices {
+					if matchesMatrix(skip, matrix.Name) {
+						selected = selected.WithoutURI((&dagaddress.Address{Matrix: matrix.Name}).String())
+					}
+				}
+				continue
 			}
 			address.Absolute = false
 			if address.Path != "" && !strings.ContainsAny(address.Path, "*?[{") {

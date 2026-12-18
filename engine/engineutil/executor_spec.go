@@ -1541,6 +1541,7 @@ func (c *Client) setupNewSessionEndpoint(ctx context.Context, state *execState) 
 		return fmt.Errorf("listen for new session clients: %w", err)
 	}
 	state.cleanups.Add("close new session listener", cleanups.IgnoreErrs(listener.Close, net.ErrClosed))
+	tracked := newConnTrackingListener(listener)
 
 	state.spec.Process.Env = append(state.spec.Process.Env, DaggerEngineEnv+"=tcp://"+listener.Addr().String())
 
@@ -1561,13 +1562,29 @@ func (c *Client) setupNewSessionEndpoint(ctx context.Context, state *execState) 
 	}
 	srvPool := pool.New().WithErrors()
 	srvPool.Go(func() error {
-		err := httpSrv.Serve(listener)
+		err := httpSrv.Serve(tracked)
 		if err != nil && !errors.Is(err, http.ErrServerClosed) && !errors.Is(err, net.ErrClosed) {
 			return fmt.Errorf("serve new session listener: %w", err)
 		}
 		return nil
 	})
 	state.cleanups.Add("wait for new session server", srvPool.Wait)
+	// The exec's end is the one certain sign that no client of this endpoint
+	// is left to close its connections, so end them here instead of waiting for
+	// the engine to notice. http.Server.Close, which runs first, skips the
+	// hijacked connection that carries a client's session attachables.
+	state.cleanups.Add("close new session connections", func() error {
+		if open := tracked.closeOpenConns(); open > 0 {
+			slog.Info("closed connections that a new session endpoint still had open when its exec ended",
+				"open", open,
+				"execID", state.id,
+				"hostname", state.procInfo.Meta.Hostname,
+				"sessionID", state.sessionID,
+				"callerClientID", state.callerClientID,
+			)
+		}
+		return nil
+	})
 	state.cleanups.Add("close new session http server", httpSrv.Close)
 	return nil
 }

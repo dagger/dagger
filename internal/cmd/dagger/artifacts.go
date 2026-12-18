@@ -61,26 +61,16 @@ func registerArtifactListFlags(cmd *cobra.Command) {
 // Register only the allocated names. Plural flags select a collection; they do not take keys.
 func registerArtifactDimensionHelp(cmd *cobra.Command, dimensions, selected artifact.Dimensions) {
 	names := artifactDimensionFlagNames(cmd, dimensions)
-	var types []string
-	collections := map[string]*artifact.Dimension{}
-	for _, dimension := range dimensions {
-		if dimension.Kind == "TYPE" {
-			types = append(types, dimension.ItemType)
-		} else if dimension.CollectionType != "" {
-			types = append(types, dimension.CollectionType)
-			collections[dimension.CollectionType] = dimension
-		}
-	}
-	slices.Sort(types)
-	typeCommands := artifactTypeCommands(slices.Compact(types), collections)
 	for _, dimension := range selected {
 		allocated := names[dimension.Identifier]
 		if dimension.Kind == "MODULE" {
 			continue
 		}
-		if dimension.Kind == "NAME" {
+		// Preserve legacy flags for scripts.
+		if dimension.Kind == "NAME" || dimension.Kind == "TYPE" {
 			if cmd.Flag(allocated.Key) == nil {
-				cmd.Flags().StringArray(allocated.Key, nil, "Select artifacts by their full local field path `NAME`")
+				cmd.Flags().StringArray(allocated.Key, nil, "")
+				cmd.Flags().Lookup(allocated.Key).Hidden = true
 				cmd.Flags().Lookup(allocated.Key).Annotations = map[string][]string{artifactDimensionFlag: {dimension.Identifier}}
 			}
 			continue
@@ -91,19 +81,7 @@ func registerArtifactDimensionHelp(cmd *cobra.Command, dimensions, selected arti
 				key = "key"
 			}
 			values := "dagger list " + cliName(dimension.CollectionType) + " -a"
-			if dimension.Kind == "TYPE" {
-				values = "dagger list --type=" + dimension.ItemType
-				if collections[dimension.ItemType] == nil {
-					for name, typ := range typeCommands {
-						if typ == dimension.ItemType {
-							values = "dagger list " + name
-							break
-						}
-					}
-				}
-				key = "name"
-			}
-			usage := fmt.Sprintf("Select %s by `%s`. values: '%s'", artifactItemLabel(dimension.ItemType), key, values)
+			usage := fmt.Sprintf("Select %s by `%s`. Run '%s' to list keys.", artifactItemLabel(dimension.ItemType), key, values)
 			if description := strings.TrimSpace(dimension.KeyDescription); description != "" {
 				usage += "\n" + strings.ToUpper(key) + ": " + description
 			}
@@ -137,7 +115,7 @@ func parseArtifactAddresses(addresses []string) ([]*dagaddress.Address, error) {
 	}
 	var parsed []*dagaddress.Address
 	for _, address := range addresses {
-		addr, err := dagaddress.Parse(address)
+		addr, err := parseArtifactSelector(address)
 		if err != nil {
 			return nil, err
 		}
@@ -173,7 +151,17 @@ func artifactClientParams(params client.Params, addresses []string) (client.Para
 func artifactPaths(addresses []*dagaddress.Address, keys ...dagaddress.Pair) []string {
 	var paths []string
 	for _, addr := range addresses {
-		if len(addresses) > 1 && addr.Matrix != "" {
+		if isMatrixPattern(addr) {
+			return nil
+		}
+		// A matrix is included whole, so that the engine loads only the modules
+		// that can supply it; the row selectors stay with the filter that
+		// follows. A single matrix that a module selector scopes keeps that
+		// selector's narrowing below, except a matrix of the workspace's SDKs:
+		// its module key names an SDK provider, which can be a built-in one that
+		// is no module (the engine loads every module for a path that names it),
+		// and the matrix needs no module.
+		if addr.Matrix != "" && (len(addresses) > 1 || !selectsModule(addr, keys) || artifact.IsWorkspaceSDKMatrix(addr.Matrix)) {
 			paths = append(paths, (&dagaddress.Address{Matrix: addr.Matrix}).String())
 			continue
 		}
@@ -209,6 +197,14 @@ func artifactPaths(addresses []*dagaddress.Address, keys ...dagaddress.Pair) []s
 		paths = append(paths, path)
 	}
 	return paths
+}
+
+// selectsModule reports whether the address or the flags select a module by
+// the module dimension.
+func selectsModule(addr *dagaddress.Address, keys []dagaddress.Pair) bool {
+	return slices.ContainsFunc(slices.Concat(addr.Query, keys), func(pair dagaddress.Pair) bool {
+		return pair.Dimension == artifact.ModuleDimension
+	})
 }
 
 func applyArtifactFilters(cmd *cobra.Command, addr *dagaddress.Address, artifacts *core.Artifacts) *core.Artifacts {
@@ -277,30 +273,28 @@ func artifactKeyFlags(cmd *cobra.Command) []dagaddress.Pair {
 	return pairs
 }
 
-func completeArtifactTypes(cmd *cobra.Command, args []string, _ string) ([]string, cobra.ShellCompDirective) {
-	addresses, err := parseArtifactAddresses(args)
-	if err != nil {
-		return nil, cobra.ShellCompDirectiveError
-	}
-	var types []string
-	params, err := artifactClientParams(client.Params{SkipWorkspaceModules: true}, args)
-	if err != nil {
-		return nil, cobra.ShellCompDirectiveError
-	}
-	err = withEngineSilent(cmd.Context(), params, func(ctx context.Context, ec *client.Client) error {
-		definitions, err := readArtifactTypes(ctx, ec.Dagger(), core.NewQuery(ec.Dagger()).CurrentWorkspace().Artifacts(core.WorkspaceArtifactsOpts{Include: artifactPaths(addresses)}))
-		types = artifactTypeNames(definitions)
-		return err
-	})
-	if err != nil {
-		return nil, cobra.ShellCompDirectiveError
-	}
-	for _, typ := range types {
-		if name := cliName(typ); name != typ {
-			types = append(types, name)
+func artifactTypeCompletions(ctx context.Context, dag *dagger.Client) cobra.CompletionFunc {
+	return func(_ *cobra.Command, args []string, prefix string) ([]string, cobra.ShellCompDirective) {
+		addresses, err := parseArtifactAddresses(args)
+		if err != nil {
+			return nil, cobra.ShellCompDirectiveError
 		}
+		all := core.NewQuery(dag).CurrentWorkspace().Artifacts(core.WorkspaceArtifactsOpts{Include: artifactPaths(addresses)})
+		types, err := readArtifactTypes(ctx, dag, all)
+		if err != nil {
+			return nil, cobra.ShellCompDirectiveError
+		}
+		var names []string
+		for _, typ := range types {
+			if strings.HasPrefix(typ.Name, prefix) {
+				names = append(names, typ.Name)
+			}
+			if name := cliName(typ.Name); name != typ.Name && strings.HasPrefix(name, prefix) {
+				names = append(names, name)
+			}
+		}
+		return names, cobra.ShellCompDirectiveNoFileComp
 	}
-	return types, cobra.ShellCompDirectiveNoFileComp
 }
 
 func runArtifacts(cmd *cobra.Command, addresses []string) error {
@@ -330,7 +324,7 @@ func runArtifacts(cmd *cobra.Command, addresses []string) error {
 		if err := bindArtifactDimensions(flags, defs); err != nil {
 			return err
 		}
-		selected, err := commandArtifacts(ctx, ec.Dagger(), ws, addresses, false, flags...)
+		selected, err := commandArtifactsAt(ctx, ec.Dagger(), ws, cmd, addresses, nil, false, flags...)
 		if err != nil {
 			return err
 		}

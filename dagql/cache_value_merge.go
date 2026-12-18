@@ -47,9 +47,10 @@ import (
 // record's replacement count. Unexpired roots are retained. An engine admits
 // the bundle's parts as offers by what the target kept; the Cloud admits none
 // until it has the bytes (SetStoredPart). An expired root is answered expired,
-// and only what the live roots need is merged. An engine merges its image's
-// entries without the expiries the cache that built the image gave them, so
-// none is left out however old the image.
+// and only what the live roots need is merged; but a part of a set file, cut
+// from one bundle, lands its expired roots too (valueMergePrep.restore). An
+// engine merges its image's entries without the expiries the cache that built
+// the image gave them, so none is left out however old the image.
 //
 // A held row names by recipe a value the recipient holds: the Cloud's, in a
 // bundle the Cloud sends an engine, or the engine's own, in an export an
@@ -158,6 +159,7 @@ func (c *Cache) CheckRestoreValues(bundle ValueBundle) (*CheckedValues, error) {
 	if err != nil {
 		return nil, err
 	}
+	prep.restore = true
 	return &CheckedValues{cache: c, input: bundle, prep: prep, took: time.Since(began)}, nil
 }
 
@@ -450,6 +452,7 @@ func (c *Cache) CommitValueMerge(ctx context.Context, p *PreparedValueMerge) (Me
 			}
 			prep.lockWaits.addAll(waited)
 			prep.unretained = p.unretained
+			prep.restore = restore
 			prep.origin = origin
 			if len(prep.stale) > 0 {
 				return c.staleMergeReply(prep.stale, prep.staleReasons()), nil
@@ -636,8 +639,10 @@ type MergedValue struct {
 // MergedRoot is one root of the bundle: its target and retention, or expired.
 type MergedRoot struct {
 	Ordinal TransferOrdinal
-	// Expired marks a root that had expired when the merge decided: it was
-	// skipped, with whatever only it needed.
+	// Expired marks a root that had expired when the merge decided: it has
+	// no number and no retention edge. The merge skipped it, with whatever
+	// only it needed, unless it is a part of a set file's
+	// (valueMergePrep.restore), which lands it.
 	Expired                bool
 	Number                 uint64
 	Retained               bool
@@ -680,8 +685,17 @@ type valueMergePrep struct {
 	// unretained are the bundle's roots the commit gives no retention edge
 	// (PreparedValueMerge.Unretained).
 	unretained map[TransferOrdinal]bool
-	order      []uint64
-	index      map[uint64]*TransferredValue
+	// restore marks a part of a set file (RestoreValues): the bundle the
+	// file's parts were cut from, merged one part after another. Its later
+	// parts name its earlier parts' records as held rows, and a part can't
+	// tell which of its expired roots a later part's unexpired root needs,
+	// as the bundle merged whole could. So the merge lands the closure of
+	// every root, an expired root included (liveClosure), and the restore's
+	// hold keeps them until the file ends, when what no unexpired root
+	// retained or needs is released.
+	restore bool
+	order   []uint64
+	index   map[uint64]*TransferredValue
 	// rows are the bundle's ordinals by sender number, which its records'
 	// own references name rows by, and senders the reverse
 	// (transferSenderNumbers).
@@ -1287,7 +1301,7 @@ func (c *Cache) earlyMergeRows(ctx context.Context, prep *valueMergePrep) *value
 	if !prep.preparesPayloads() {
 		return nil
 	}
-	commit := &valueMergeCommit{prep: prep, byOrdinal: map[uint64]*mergeRow{}, now: time.Now().Unix()}
+	commit := &valueMergeCommit{prep: prep, byOrdinal: map[uint64]*mergeRow{}, now: c.clockNow().Unix()}
 	read := c.readLockGraphGathered(ctx, workMerge)
 	c.decideMergeRowsLocked(commit)
 	read.Unlock()
@@ -1379,7 +1393,7 @@ func (prep *valueMergePrep) checkHeldRecipes() error {
 func (c *Cache) resolveHeldRows(ctx context.Context, prep *valueMergePrep) map[uint64]entryFrame {
 	frames := map[uint64]entryFrame{}
 	read := c.readLockGraphGathered(ctx, workMerge)
-	now := time.Now().Unix()
+	now := c.clockNow().Unix()
 	for _, row := range prep.bundle.Values {
 		if row.Held == "" || prep.callOnly[uint64(row.Ordinal)] {
 			continue
@@ -1580,7 +1594,7 @@ func (prep *valueMergePrep) prepareRecordPayload(id uint64, relocateRecord, relo
 // correctness: planValueMergeLocked refuses to install a light record.
 func (c *Cache) keptMergeRecords(ctx context.Context, prep *valueMergePrep) map[uint64]bool {
 	kept := map[uint64]bool{}
-	now := time.Now().Unix()
+	now := c.clockNow().Unix()
 	read := c.readLockGraphGathered(ctx, workMerge)
 	defer read.Unlock()
 	for _, id := range prep.order {
@@ -1963,7 +1977,7 @@ func (c *Cache) planValueMergeLocked(ctx context.Context, from CacheID, prep *va
 		return nil, err
 	}
 	// Every expiry is judged by the clock read under the lock that decides.
-	now := time.Now().Unix()
+	now := c.clockNow().Unix()
 	commit := &valueMergeCommit{prep: prep, from: from, byOrdinal: map[uint64]*mergeRow{}, now: now, targets: targets}
 
 	// A held row holds when merge would keep its recipe's current entry's
@@ -2011,7 +2025,8 @@ func (c *Cache) planValueMergeLocked(ctx context.Context, from CacheID, prep *va
 // least.
 func (c *Cache) decideMergeRowsLocked(commit *valueMergeCommit) {
 	prep, now := commit.prep, commit.now
-	// An expired root is skipped, with whatever only it needs.
+	// An expired root is skipped, with whatever only it needs, unless the
+	// bundle is a part of a set file (valueMergePrep.restore).
 	var merged map[uint64]bool
 	merged, commit.roots = prep.liveClosure(now)
 
@@ -2053,6 +2068,16 @@ func (c *Cache) decideMergeRowsLocked(commit *valueMergeCommit) {
 // liveClosure returns the rows the bundle's unexpired roots need, judged at
 // now, and each root, in order, marked expired or not: an expired root is
 // skipped, with whatever only it needs. It reads the prepared bundle alone.
+//
+// A part of a set file (valueMergePrep.restore) is one bundle cut into parts,
+// so it skips nothing. The bundle merged whole lands an expired record when
+// an unexpired root's closure needs it, and the cache keeps such a record
+// for as long as that root does, though no lookup hits it. A part can't
+// tell whether a root of a later part needs one of its expired roots, which
+// that part names as a held row, so every root lands, an expired one
+// unretained (MergedRoot.Expired), and the restore's hold keeps it until the
+// file ends. Then the entries nothing retains or depends on are released:
+// those the bundle merged whole would not have landed.
 func (prep *valueMergePrep) liveClosure(now int64) (map[uint64]bool, []MergedRoot) {
 	merged := map[uint64]bool{}
 	var roots []MergedRoot
@@ -2076,7 +2101,7 @@ func (prep *valueMergePrep) liveClosure(now int64) (map[uint64]bool, []MergedRoo
 		expiry := prep.index[uint64(root.Ordinal)].ExpiresAtUnix
 		expired := root.ExpiresAtUnix != 0 && root.ExpiresAtUnix <= now || expiry != 0 && expiry <= now
 		roots = append(roots, MergedRoot{Ordinal: root.Ordinal, Expired: expired})
-		if !expired {
+		if !expired || prep.restore {
 			need(uint64(root.Ordinal))
 		}
 	}
@@ -2481,7 +2506,7 @@ func (c *Cache) prerelocationDecision(ctx context.Context, prep *valueMergePrep)
 	if c.blobBacked && prep.early != nil {
 		return prep.early
 	}
-	commit := &valueMergeCommit{prep: prep, byOrdinal: map[uint64]*mergeRow{}, now: time.Now().Unix()}
+	commit := &valueMergeCommit{prep: prep, byOrdinal: map[uint64]*mergeRow{}, now: c.clockNow().Unix()}
 	read := c.readLockGraphGathered(ctx, workMerge)
 	c.decideMergeRowsLocked(commit)
 	read.Unlock()
@@ -3164,7 +3189,7 @@ func (c *Cache) commitValueMergeLocked(ctx context.Context, commit *valueMergeCo
 				t.frame++
 			}
 			c.queueTaughtContentLocked(row.res)
-			row.res.expiresAtUnix = row.value.ExpiresAtUnix
+			c.setExpiryLocked(row.res, row.value.ExpiresAtUnix)
 			// The old value's release runs after the lock; until it has,
 			// readers wait on the entry's attachment.
 			// A merge has no span of its own to target.
@@ -3370,7 +3395,7 @@ func (c *Cache) applyMergedIdentitiesLocked(ctx context.Context, commit *valueMe
 		if !ok {
 			continue
 		}
-		res.expiresAtUnix = mergeSharedResultExpiryUnix(res.expiresAtUnix, value.ExpiresAtUnix)
+		c.setExpiryLocked(res, mergeSharedResultExpiryUnix(res.expiresAtUnix, value.ExpiresAtUnix))
 		c.markEntryClassLocked(res.id, StampMergeExpiry)
 		for i, place := range places {
 			if place != nil {
@@ -3535,6 +3560,7 @@ type mergeReplacement struct {
 // replacement. Requires egraphMu for writing.
 func (c *Cache) installMergedRecordLocked(res *sharedResult, row *mergeRow, origin *mergeOrigin) {
 	rec := row.rec
+	before := c.holderBeforeLocked(res)
 	// On the Cloud, the stored record names the row's run, which goes with
 	// it, and whether that run ran its step as far as the Cloud knows yet.
 	res.run, res.runRan = nil, runNotRan
@@ -3604,6 +3630,7 @@ func (c *Cache) installMergedRecordLocked(res *sharedResult, row *mergeRow, orig
 	res.transferRevision++
 	if c.resultsByID[res.id] == res {
 		c.markEntryClassLocked(res.id, StampMergeInstall)
+		c.holderChangedLocked(res, before)
 	}
 	c.poolSettleLocked(res)
 }
@@ -3869,6 +3896,7 @@ func completePartKeysCoverageLocked(res *sharedResult) ([]string, bool) {
 // egraphMu for writing.
 func (c *Cache) failMergedEntryLocked(ctx context.Context, res *sharedResult, queue collectionQueue) collectionQueue {
 	if c.blobBacked {
+		before := c.holderBeforeLocked(res)
 		c.markEntryClassLocked(res.id, StampMergeFailed)
 		c.setStoredRecordBytesLocked(res, 0)
 		res.storedTransfer.Store(nil)
@@ -3880,6 +3908,7 @@ func (c *Cache) failMergedEntryLocked(ctx context.Context, res *sharedResult, qu
 		res.payloadMu.Unlock()
 		c.setResultPayloadBytesLocked(res, 0)
 		c.poolSettleLocked(res)
+		c.holderChangedLocked(res, before)
 		return queue
 	}
 	c.unindexRecipesLocked(res)

@@ -13,6 +13,7 @@ import (
 	"path"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 
 	containerdfs "github.com/containerd/continuity/fs"
@@ -113,7 +114,7 @@ func (s FilesyncSource) FindUp(ctx context.Context, req *filesync.FindUpRequest)
 	if err != nil {
 		return nil, fmt.Errorf("get full root path: %w", err)
 	}
-	return findUp(start, req.Names, nil)
+	return findUp(start, req.Names, protectedIdentities().visible)
 }
 
 // findUp searches start and its parents for names. A non-nil searchable stops
@@ -168,6 +169,13 @@ func (s FilesyncSource) DiffCopy(stream filesync.FileSync_DiffCopyServer) error 
 		return fmt.Errorf("get full root path: %w", err)
 	}
 
+	keys := protectedIdentities()
+	if keys.protected(absPath) {
+		if opts.StatPathOnly || opts.GetAbsPathOnly {
+			return status.Error(codes.NotFound, "file not found")
+		}
+		return identityDenied()
+	}
 	switch {
 	case opts.GetAbsPathOnly:
 		return stream.SendMsg(&fstypes.Stat{
@@ -190,28 +198,7 @@ func (s FilesyncSource) DiffCopy(stream filesync.FileSync_DiffCopyServer) error 
 		return stream.SendMsg(stat)
 
 	case opts.SearchOpts != nil:
-		// Run ripgrep (or grep fallback) on the host
-		results, err := searchHostPath(ctx, absPath, opts.SearchOpts)
-		if err != nil {
-			return fmt.Errorf("search: %w", err)
-		}
-		// Without HTML escaping, which would make each <, > and & six bytes.
-		var data bytes.Buffer
-		enc := json.NewEncoder(&data)
-		enc.SetEscapeHTML(false)
-		if err := enc.Encode(results); err != nil {
-			return fmt.Errorf("marshal search results: %w", err)
-		}
-		if data.Len() > maxSearchResultsMessage {
-			// The budgets estimate the results' size; escaping can still
-			// make them too large to send.
-			unit := "lines"
-			if opts.SearchOpts.FilesOnly {
-				unit = "files"
-			}
-			return fmt.Errorf("search: %w", &ripgrep.BudgetError{Unit: unit, MaxBytes: ripgrep.DefaultMaxBytes, Limited: opts.SearchOpts.Limit != nil})
-		}
-		return stream.SendMsg(&filesync.BytesMessage{Data: data.Bytes()})
+		return sendHostSearch(ctx, stream, absPath, opts.SearchOpts, keys)
 
 	case opts.GlobPattern != "":
 		// Walk the directory and match files against the glob pattern
@@ -219,6 +206,7 @@ func (s FilesyncSource) DiffCopy(stream filesync.FileSync_DiffCopyServer) error 
 		if err != nil {
 			return fmt.Errorf("glob: %w", err)
 		}
+		matches = slices.DeleteFunc(matches, func(name string) bool { return keys.protected(filepath.Join(absPath, name)) })
 		data, err := json.Marshal(matches)
 		if err != nil {
 			return fmt.Errorf("marshal glob results: %w", err)
@@ -227,12 +215,24 @@ func (s FilesyncSource) DiffCopy(stream filesync.FileSync_DiffCopyServer) error 
 
 	case opts.ReadSingleFileOnly:
 		// just stream the file bytes to the caller
-		fileContents, err := os.ReadFile(absPath)
+		file, err := os.Open(absPath)
 		if err != nil {
 			if errors.Is(err, os.ErrNotExist) {
 				return status.Errorf(codes.NotFound, "read path: %s", err)
 			}
 			return fmt.Errorf("read file: %w", err)
+		}
+		defer file.Close()
+		info, err := file.Stat()
+		if err != nil {
+			return err
+		}
+		if keys.sameFile(info) {
+			return identityDenied()
+		}
+		fileContents, err := io.ReadAll(file)
+		if err != nil {
+			return err
 		}
 		if len(fileContents) > int(opts.MaxFileSize) {
 			// NOTE: can lift this size restriction by chunking if ever needed
@@ -246,11 +246,15 @@ func (s FilesyncSource) DiffCopy(stream filesync.FileSync_DiffCopyServer) error 
 		if err != nil {
 			return err
 		}
+		fs = identityFS{FS: fs, files: keys}
 		filteredFS, err := fsutil.NewFilterFS(fs, &fsutil.FilterOpt{
 			IncludePatterns: opts.IncludePatterns,
 			ExcludePatterns: opts.ExcludePatterns,
 			FollowPaths:     opts.FollowPaths,
 			Map: func(p string, st *fstypes.Stat) fsutil.MapResult {
+				if keys.exclude(filepath.Join(absPath, p), st.Size_, os.FileMode(st.Mode)) {
+					return fsutil.MapResultExclude
+				}
 				normalizeLocalImportStat(st)
 				return fsutil.MapResultKeep
 			},
@@ -271,6 +275,39 @@ func (s FilesyncSource) DiffCopy(stream filesync.FileSync_DiffCopyServer) error 
 		}
 		return fsutil.Send(stream.Context(), stream, filteredFS, nil)
 	}
+}
+
+func sendHostSearch(ctx context.Context, stream filesync.FileSync_DiffCopyServer, absPath string, opts *engine.LocalSearchOpts, keys identityFiles) error {
+	if len(keys.keys) > 0 && keys.overlaps(absPath) {
+		return identityDenied()
+	}
+	// Run ripgrep (or grep fallback) on the host
+	results, err := searchHostPath(ctx, absPath, opts)
+	for _, result := range results {
+		if keys.protected(filepath.Join(absPath, result.FilePath)) {
+			return identityDenied()
+		}
+	}
+	if err != nil {
+		return fmt.Errorf("search: %w", err)
+	}
+	// Without HTML escaping, which would make each <, > and & six bytes.
+	var data bytes.Buffer
+	enc := json.NewEncoder(&data)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(results); err != nil {
+		return fmt.Errorf("marshal search results: %w", err)
+	}
+	if data.Len() > maxSearchResultsMessage {
+		// The budgets estimate the results' size; escaping can still
+		// make them too large to send.
+		unit := "lines"
+		if opts.FilesOnly {
+			unit = "files"
+		}
+		return fmt.Errorf("search: %w", &ripgrep.BudgetError{Unit: unit, MaxBytes: ripgrep.DefaultMaxBytes, Limited: opts.Limit != nil})
+	}
+	return stream.SendMsg(&filesync.BytesMessage{Data: data.Bytes()})
 }
 
 func normalizeLocalImportStat(st *fstypes.Stat) {
@@ -302,22 +339,12 @@ func (t FilesyncTarget) DiffCopy(stream filesync.FileSend_DiffCopyServer) (rerr 
 		return fmt.Errorf("get full root path: %w", err)
 	}
 
-	for _, removePath := range opts.RemovePaths {
-		isDir := strings.HasSuffix(removePath, "/")
-		cleanRemovePath, err := safeLocalExportRemovePath(absPath, removePath)
-		if err != nil {
-			return err
-		}
-		removePath = cleanRemovePath
-		if isDir {
-			if err := os.RemoveAll(removePath); err != nil {
-				return fmt.Errorf("remove path %s: %w", removePath, err)
-			}
-		} else {
-			if err := os.Remove(removePath); err != nil && !errors.Is(err, os.ErrNotExist) {
-				return fmt.Errorf("remove path %s: %w", removePath, err)
-			}
-		}
+	keys := protectedIdentities()
+	if keys.protected(absPath) || (!opts.IsFileStream && keys.overlaps(absPath)) {
+		return identityDenied()
+	}
+	if err := removeExportPaths(absPath, opts.RemovePaths, keys); err != nil {
+		return err
 	}
 
 	if !opts.IsFileStream {
@@ -383,6 +410,9 @@ func (t FilesyncTarget) DiffCopy(stream filesync.FileSend_DiffCopyServer) (rerr 
 		finalDestPath = filepath.Join(destParentDir, fileOriginalName)
 	}
 
+	if keys.overlaps(finalDestPath) {
+		return identityDenied()
+	}
 	if err := user.MkdirAllAndChown(filepath.FromSlash(destParentDir), 0o700, int(t.uid), int(t.gid), user.WithOnlyNew); err != nil {
 		return fmt.Errorf("failed to create synctarget dest dir %s: %w", absPath, err)
 	}
@@ -446,6 +476,30 @@ func createSyncTargetFile(destParentDir, finalDestPath string, replaceAtomically
 		return nil, nil, err
 	}
 	return f, removeTemp, nil
+}
+
+func removeExportPaths(absPath string, paths []string, keys identityFiles) error {
+	for _, removePath := range paths {
+		isDir := strings.HasSuffix(removePath, "/")
+		cleanRemovePath, err := safeLocalExportRemovePath(absPath, removePath)
+		if err != nil {
+			return err
+		}
+		removePath = cleanRemovePath
+		if keys.overlaps(removePath) {
+			return identityDenied()
+		}
+		if isDir {
+			if err := os.RemoveAll(removePath); err != nil {
+				return fmt.Errorf("remove path %s: %w", removePath, err)
+			}
+		} else {
+			if err := os.Remove(removePath); err != nil && !errors.Is(err, os.ErrNotExist) {
+				return fmt.Errorf("remove path %s: %w", removePath, err)
+			}
+		}
+	}
+	return nil
 }
 
 func safeLocalExportRemovePath(absRoot, removePath string) (string, error) {

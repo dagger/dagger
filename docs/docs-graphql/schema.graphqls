@@ -6588,6 +6588,9 @@ type ModuleSource implements Node & Syncer {
   """
   originalSubpath: String!
 
+  """User-defined defaults read from local .env files"""
+  userDefaults: EnvFile!
+
   """
   A content-hash of the module source. Module sources with the same digest will
   output the same generated context and convert into the same module instance.
@@ -6858,9 +6861,6 @@ type ModuleSource implements Node & Syncer {
 
   """The toolchains referenced by the module source."""
   toolchains: [ModuleSource!]! @deprecated(reason: "Legacy dagger.json field. Generic module loading no longer honors it; use workspace modules in dagger.toml instead.")
-
-  """User-defined defaults read from local .env files"""
-  userDefaults: EnvFile!
 
   """The clients generated for the module."""
   configClients: [ModuleConfigClient!]!
@@ -7479,10 +7479,9 @@ type Query implements Node {
   Answers are remembered for the session, per asking module, message and kind of
   answer (and, for a choice, the choices offered).
 
-  A module function that asks is never reused for another call. Calls on an
-  object it returns are cached by the function call, though: a function
-  returning an object built from an answer should declare a per-session (or
-  never) cache policy, so another session gets its own.
+  A module function that asks is never reused for another call, and neither is
+  what it returns: calls on an object it returns are made again for each call of
+  the function.
   """
   prompt(
     """The question, as Markdown."""

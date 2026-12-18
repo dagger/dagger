@@ -170,14 +170,27 @@ func TestClassJoinOfClassesThatHoldNothingMarksNothing(t *testing.T) {
 	require.LessOrEqual(t, c.resultsByID[y].changedAt, start, "y gained nothing to borrow")
 }
 
-// holds reports whether an entry of side holds a part (holdsAnyPartLocked).
-func (c *joinTestCache) holds(side idMembers[sharedResultID]) bool {
+// strongest is the highest state in which an entry of side holds the part
+// the test entries hold, as a rank: 3 stored, 2 marked absent, 1 uploading, 0
+// none (PartAvailabilityState.rank).
+func (c *joinTestCache) strongest(side idMembers[sharedResultID]) int {
+	best := 0
 	for id := range side.All() {
-		if c.holdsAnyPartLocked(c.resultsByID[id]) {
-			return true
+		res := c.resultsByID[id]
+		rank := 0
+		switch {
+		case len(res.storedParts) > 0:
+			rank = PartStored.rank()
+		case res.marksAbsentLocked(func(k string) bool { return k == "part" }):
+			rank = PartAbsent.rank()
+		case c.uploads[id]["part"] > 0:
+			rank = PartUploading.rank()
+		}
+		if rank > best {
+			best = rank
 		}
 	}
-	return false
+	return best
 }
 
 // lends reports whether an entry of side stores a part.
@@ -191,17 +204,18 @@ func (c *joinTestCache) lends(side idMembers[sharedResultID]) bool {
 }
 
 // checkedJoin joins the classes rooted at ra and rb, requires the join to
-// name every entry the exact rule names, and adds those to wantNamed and the
-// entries the rule stamps to wantStamped. It returns how many entries the
+// name every entry the exact rule names, which is every entry of a side where
+// the other side holds the part in a higher state than any entry of it does,
+// and adds those to wantNamed and the entries the rule stamps to wantStamped. It returns how many entries the
 // rule named and how many the join named.
 func (c *joinTestCache) checkedJoin(t *testing.T, seed uint64, ra, rb eqClassID, wantNamed, wantStamped map[sharedResultID]bool) (exact, named int) {
 	t.Helper()
 	dst, src := c.outputEqClassResults.Members(ra), c.outputEqClassResults.Members(rb)
 	joinNames := map[sharedResultID]bool{}
 	for _, side := range []struct{ names, other idMembers[sharedResultID] }{{dst, src}, {src, dst}} {
-		otherHolds, otherLends := c.holds(side.other), c.lends(side.other)
+		raised, otherLends := c.strongest(side.other) > c.strongest(side.names), c.lends(side.other)
 		for id := range side.names.All() {
-			if otherHolds {
+			if raised {
 				joinNames[id] = true
 				wantNamed[id] = true
 			}
@@ -216,7 +230,7 @@ func (c *joinTestCache) checkedJoin(t *testing.T, seed uint64, ra, rb eqClassID,
 		gotNamed[id] = true
 	}
 	for id := range joinNames {
-		require.True(t, gotNamed[id], "seed %d: entry %d gained a holder in a join, and the join doesn't name it", seed, id)
+		require.True(t, gotNamed[id], "seed %d: entry %d's answer was raised by a join, and the join doesn't name it", seed, id)
 	}
 	return len(joinNames), len(got)
 }
@@ -224,11 +238,11 @@ func (c *joinTestCache) checkedJoin(t *testing.T, seed uint64, ra, rb eqClassID,
 // A join of two classes marks, for readers and for the stamps of the bundles
 // that borrow from the class, at least what each side gains from the other
 // (markJoinLocked): by the exact rule, a side's entries are named when the
-// other side holds a part, by storing one, uploading one or marking one
-// absent, and stamped when the other side stores one. Over random classes of
-// entries, some in two classes, and random writes, joins, parts stored and
-// dropped, entries leaving, collections freeing the classes that ended and
-// holds ending, every entry the exact rule
+// other side holds a part in a higher state than any of them does, by storing
+// one, marking one absent or uploading one, and stamped when the other side
+// stores one. Over random classes of entries, some in two classes, and random
+// writes, joins, parts stored and dropped, entries leaving, collections
+// freeing the classes that ended and holds ending, every entry the exact rule
 // names at a join is named by that join and in the change the write hands
 // back, and every entry it stamps has a stamp past the hold's start as soon
 // as the hold ends, unless it has left since.
@@ -353,7 +367,7 @@ func checkClassJoinMarks(t *testing.T, seed uint64) (exact, named int) {
 		}
 		for id := range wantNamed {
 			if c.resultsByID[id] != nil {
-				require.True(t, handed[uint64(id)], "seed %d: entry %d gained a holder in a join, and the change handed back doesn't name it", seed, id)
+				require.True(t, handed[uint64(id)], "seed %d: entry %d's answer was raised by a join, and the change handed back doesn't name it", seed, id)
 			}
 		}
 	}

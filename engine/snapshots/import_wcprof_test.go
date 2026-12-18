@@ -73,13 +73,12 @@ func profiledOp(ctx context.Context, class string) (context.Context, *wcprof.Op)
 type importPhase struct{ class, ident string }
 
 // importPhases returns the import phases recorded under root by digest and
-// class, checking each is root's child and ended ok, and counts the lock
-// waits among them.
-func importPhases(t *testing.T, root uint64) (map[importPhase]profiledEvent, []importPhase, int) {
+// class, checking each is root's child and ended ok, and counts the waits for
+// an import lock and for a decode slot among them.
+func importPhases(t *testing.T, root uint64) (_ map[importPhase]profiledEvent, _ []importPhase, lockWaits, slotWaits int) {
 	t.Helper()
 	byPhase := map[importPhase]profiledEvent{}
 	var ops []importPhase
-	var lockWaits int
 	for _, ev := range profiledUnder(t, root) {
 		switch ev.Type {
 		case "op":
@@ -97,12 +96,18 @@ func importPhases(t *testing.T, root uint64) (map[importPhase]profiledEvent, []i
 				continue
 			}
 			require.Equal(t, "lock", ev.Reason)
-			require.Equal(t, "snapshots.importLayer", ev.ident)
 			require.LessOrEqual(t, ev.StartNS, ev.EndNS)
-			lockWaits++
+			switch ev.ident {
+			case "snapshots.importLayer":
+				lockWaits++
+			case "snapshots.decodeSlot":
+				slotWaits++
+			default:
+				t.Fatalf("a wait on %s", ev.ident)
+			}
 		}
 	}
-	return byPhase, ops, lockWaits
+	return byPhase, ops, lockWaits, slotWaits
 }
 
 // A profiled chain import records, for each layer it needs bytes for, the
@@ -190,7 +195,7 @@ func TestImportChainProfiled(t *testing.T) {
 			}
 			root.End(wcprof.OutcomeOK)
 
-			byPhase, ops, lockWaits := importPhases(t, root.ID())
+			byPhase, ops, lockWaits, slotWaits := importPhases(t, root.ID())
 			source := map[string]string{lower.Digest.String(): "download", upper.Digest.String(): tc.upper}
 			var want []importPhase
 			for _, layer := range chain.Layers {
@@ -199,6 +204,7 @@ func TestImportChainProfiled(t *testing.T) {
 			}
 			require.ElementsMatch(t, want, ops, "the second import reuses both layers")
 			require.Equal(t, 3, lockWaits, "one lock wait per layer the first import applies, and one for the second, which takes the chain whole")
+			require.Equal(t, 2, slotWaits, "one wait for a decode slot per layer the first import applies")
 			for _, layer := range chain.Layers {
 				dgst := layer.Descriptor.Digest.String()
 				fetch := byPhase[importPhase{"snapshot.import.fetch[" + source[dgst] + "]", dgst}]
@@ -330,7 +336,7 @@ func TestImportChainProfiledStoredMeanwhile(t *testing.T) {
 	root.End(wcprof.OutcomeOK)
 	require.True(t, stored.Load(), "the blob was stored meanwhile")
 
-	byPhase, ops, _ := importPhases(t, root.ID())
+	byPhase, ops, _, _ := importPhases(t, root.ID())
 	dgst := desc.Digest.String()
 	require.ElementsMatch(t, []importPhase{{"snapshot.import.fetch[present]", dgst}, {"snapshot.import.apply", dgst}}, ops)
 	require.Zero(t, byPhase[importPhase{"snapshot.import.fetch[present]", dgst}].Bytes, "nothing was moved")

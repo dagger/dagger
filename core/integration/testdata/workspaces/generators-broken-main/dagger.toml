@@ -3,4 +3,4 @@ source = ".dagger/modules/good"
 
 [modules.bad]
 source = ".dagger/modules/bad"
-entrypoint = true
+main = true

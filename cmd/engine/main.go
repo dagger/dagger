@@ -669,7 +669,7 @@ func main() { //nolint:gocyclo
 			}
 		}
 
-		go logMetrics(context.Background(), bkcfg.Root, srv)
+		go logMetrics(context.Background(), bkcfg.Root, srv.LogMetrics)
 		if bkcfg.Trace {
 			go logTraceMetrics(context.Background())
 		}

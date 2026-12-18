@@ -21,11 +21,12 @@ dagger [options] [subcommand | file...]
 
 ### SEE ALSO
 
-* [dagger agent](#dagger-agent)	 - Compose your installed agent modules and drop into an interactive prompt.
+* [dagger agent](#dagger-agent)	 - Combine expertise from installed modules into one interactive agent.
 * [dagger api](#dagger-api)	 - Interact with the Dagger API (advanced)
 * [dagger check](#dagger-check)	 - Verify your project — tests, linters, type checks, security scans, etc.
 * [dagger cloud](#dagger-cloud)	 - Manage Dagger Cloud (checks, engines, traces, billing, etc.)
 * [dagger generate](#dagger-generate)	 - Generate derived files for your project — code, SDKs, types, docs, etc.
+* [dagger identity](#dagger-identity)	 - Print the public fingerprint of this Dagger client
 * [dagger init](#dagger-init)	 - Initialize a workspace and show the next commands
 * [dagger install](#dagger-install)	 - Install a module into your workspace
 * [dagger list](#dagger-list)	 - List artifacts or collection items
@@ -35,6 +36,7 @@ dagger [options] [subcommand | file...]
 * [dagger module](#dagger-module)	 - Install, use, and develop Dagger modules
 * [dagger sdk](#dagger-sdk)	 - Inspect and configure SDKs
 * [dagger settings](#dagger-settings)	 - Get, set, or unset module settings (use --env for an env overlay)
+* [dagger share](#dagger-share)	 - Give one peer access to a service on the same engine until you stop this command
 * [dagger shell](#dagger-shell)	 - Open a terminal for a container, directory, or Mac in your project
 * [dagger start](#dagger-start)	 - Run your project's services for local development — databases, APIs, dev servers, etc.
 * [dagger uninstall](#dagger-uninstall)	 - Uninstall a module from your workspace
@@ -43,11 +45,12 @@ dagger [options] [subcommand | file...]
 
 ## dagger agent
 
-Compose your installed agent modules and drop into an interactive prompt.
+Combine expertise from installed modules into one interactive agent.
 
 ### Synopsis
 
-Compose your installed agent modules and drop into an interactive prompt.
+Combine expertise from installed modules into one interactive agent.
+Run dagger list expertise to see what each module provides.
 
 If no LLM provider is configured, interactive setup runs automatically.
 Use /setup to connect an AI account, /model to choose a model and optionally
@@ -55,7 +58,7 @@ save it as your default, and /logout to disconnect a saved account.
 Use /help for everyday commands and advanced options.
 
 ```
-dagger agent [FILTERS] [OPTIONS]
+dagger agent [MATRIX | LINK]... [OPTIONS]
 ```
 
 ### Options
@@ -66,7 +69,7 @@ dagger agent [FILTERS] [OPTIONS]
   -a, --all                   Expand matrices and list each item
       --backfill              With -r, import the session's full telemetry history in the background, so every span, check and test is browsable as in the original session. By default only the agents' conversations load, and a span's children and logs load as it is expanded or shown, so a session too large to reload (e.g. one that ran out of memory) still resumes, and /backfill loads the rest from inside it. Applies to sealed engine archives; unsealed archives and Dagger Cloud traces always load whole
   -f, --format FORMAT         Output FORMAT: table, link, or cli (requires --list) (default "table")
-  -l, --list                  List available agents
+  -l, --list                  List available expertise
       --module NAME           Select artifacts from module NAME
   -r, --resume trace[=list]   Restore agents from a past session's trace: a retained engine archive, falling back to Dagger Cloud. With no trace ID, pick a retained session to resume (or list them when not interactive)
 ```
@@ -352,7 +355,7 @@ dagger api with-session python main.py
 Verify your project — tests, linters, type checks, security scans, etc.
 
 ```
-dagger check [--fail-fast] [FILTERS] [OPTIONS]
+dagger check [--fail-fast] [MATRIX | LINK]... [OPTIONS]
 ```
 
 ### Options
@@ -370,7 +373,7 @@ dagger check [--fail-fast] [FILTERS] [OPTIONS]
       --module NAME          Select artifacts from module NAME
   -j, --parallel int         Run at most this many checks at once; 0 means no limit. Defaults to $DAGGER_CHECK_PARALLEL
       --since REV            Only the checks affected by the changes since the merge base of REV and HEAD, and by your uncommitted changes
-      --skip link            Exclude checks selected by this link
+      --skip selector        Exclude checks that match this selector
       --uncommitted          Only the checks your uncommitted changes affect
 ```
 
@@ -1223,7 +1226,7 @@ EXAMPLES
 Generate derived files for your project — code, SDKs, types, docs, etc.
 
 ```
-dagger generate [FILTERS] [OPTIONS]
+dagger generate [MATRIX | LINK]... [OPTIONS]
 ```
 
 ### Options
@@ -1258,6 +1261,32 @@ dagger generate [FILTERS] [OPTIONS]
   -v, --verbose count                   Increase verbosity (use -vv or -vvv for more)
   -w, --web                             Open trace URL in a web browser
   -W, --workspace string                Select the workspace location to load from (local path or git ref)
+```
+
+### SEE ALSO
+
+* [dagger](#dagger)	 - A tool to run composable workflows in containers
+
+## dagger identity
+
+Print the public fingerprint of this Dagger client
+
+### Synopsis
+
+Print the public fingerprint of this Dagger client.
+
+The first run creates a private key in the user's Dagger state directory.
+Set DAGGER_IDENTITY to the path of an existing private key to use it instead.
+This command runs locally and does not connect to an engine.
+
+```
+dagger identity
+```
+
+### Options inherited from parent commands
+
+```
+  -v, --verbose count   Increase verbosity (use -vv or -vvv for more)
 ```
 
 ### SEE ALSO
@@ -1374,31 +1403,36 @@ FILTERS
   dag://github.com/acme/project@main:go/test  Absolute path
   dag+check://go/test                        Filter by artifact type
 
+MATRICES
+    dagger check GolangTest.test       One matrix from 'dagger check -l'
+    dagger check GolangTest            All checks on GolangTest
+    dagger check 'Golang*'             Names that start with Golang
+    dagger check '*.test'              Names that end in .test
+
+  Use 'dagger check -la' to see rows. Use 'dagger check MATRIX --help'
+  to see collection flags. Quote patterns so the shell passes them unchanged.
+
 SELECTION
   A path selects that artifact and its children. Several links select their
   combined results. With no link, commands use their default selection.
 
-  The dag:// prefix is optional for short paths: go/test is a relative link.
-  The legacy form go:test is also accepted.
+  Use dag://Docs or 'dag://*.test' to match a path that looks like a
+  type or matrix pattern. Short paths such as go/test and go:test still work.
 
   Path patterns accept wildcards: * matches within a path segment, and **
   matches across segments. Quote links with wildcards or query parameters.
 
-  --skip accepts the same link filters and excludes their matches from the
-  selected checks. Its workspace prefix does not change the selected workspace.
+  --skip excludes checks by matrix, type, glob or DAG link. A workspace
+  prefix on a skip link does not change the selected workspace.
 
 DIMENSIONS
   Query parameters select dimension keys:
     'dag://go/modules/test?go-module=./app&go-module=./lib'
 
-  Select a module with --module=go, or --go when available.
-  If --go conflicts with another flag, use --by-go.
-  The equivalent link is 'dag://?module=go'. Module names come from the
-  workspace configuration. A module filter does not load collection keys.
-
-  Type flags match path suffixes. For example, --check=stale selects all
-  matching checks. Use --check=/go/generate/stale to match a complete path.
-  Use 'dagger check --help' to see available filters.
+  Select a module with --module=go, equivalent to 'dag://?module=go'.
+  Select one Go module or all checks that belong to a Go module.
+    dagger check GolangTest.test --golang-module=./app
+    dagger check --golang-modules
 
   Repeated keys in one dimension select alternatives. Different dimensions
   must all match. Named flags, such as --go-module=./app, apply to all links.
@@ -2694,12 +2728,49 @@ dagger settings [module] [key] [value...]
 
 * [dagger](#dagger)	 - A tool to run composable workflows in containers
 
+## dagger share
+
+Give one peer access to a service on the same engine until you stop this command
+
+```
+dagger share MATRIX|LINK --as NAME --allow-peer FINGERPRINT
+```
+
+### Options
+
+```
+      --allow-peer string      Recipient fingerprint from dagger identity
+      --as string              Name for the shared service
+      --endpoint stringArray   Share only this named endpoint (repeat for more, required for endpoints without TCP bindings)
+```
+
+### Options inherited from parent commands
+
+```
+  -d, --debug                   Enable engine and trace diagnostics
+      --engine string           Select the engine: cloud, image://, container://, tcp://, tls://, ssh://, kube-pod://, unix:// (or set DAGGER_ENGINE; run 'dagger help engine' for details)
+      --env string              Apply a named env overlay; writes target it, creating it if missing
+  -E, --no-exit                 Leave the TUI running after completion
+      --progress string         Progress output format (auto, plain, tty, dots, logs, report) (default "auto")
+  -q, --quiet count             Reduce verbosity (show progress, but clean up at the end)
+  -i, --shell-on-error          Open a shell when a Linux or Mac container command fails (needs an interactive terminal)
+  -s, --silent                  Do not show progress at all
+      --stop-timeout duration   How long services and execs get to stop after an interrupt (Ctrl-C, SIGTERM) before they are killed; 0 kills them at once. Overrides stopTimeout in the user config file (default 10s)
+  -v, --verbose count           Increase verbosity (use -vv or -vvv for more)
+  -w, --web                     Open trace URL in a web browser
+  -W, --workspace string        Select the workspace location to load from (local path or git ref)
+```
+
+### SEE ALSO
+
+* [dagger](#dagger)	 - A tool to run composable workflows in containers
+
 ## dagger shell
 
 Open a terminal for a container, directory, or Mac in your project
 
 ```
-dagger shell [FILTERS] [OPTIONS]
+dagger shell [MATRIX | LINK] [OPTIONS]
 ```
 
 ### Options
@@ -2711,7 +2782,7 @@ dagger shell [FILTERS] [OPTIONS]
       --copy [PATH=]SOURCE   Copy a directory into the container: [PATH=]SOURCE (repeatable)
   -f, --format FORMAT        Output FORMAT: table, link, or cli (requires --list) (default "table")
       --init command         Run a shell command before opening the shell (repeatable)
-  -l, --list                 List available shells
+  -l, --list                 List containers and directories
       --module NAME          Select artifacts from module NAME
 ```
 
@@ -2744,7 +2815,7 @@ dagger shell [FILTERS] [OPTIONS]
 Run your project's services for local development — databases, APIs, dev servers, etc.
 
 ```
-dagger start [FILTERS] [OPTIONS]
+dagger start [MATRIX | LINK]... [OPTIONS]
 ```
 
 ### Options
@@ -2894,7 +2965,7 @@ applies a named overlay; dagger.toml is the source of truth.
 * [dagger workspace git](#dagger-workspace-git)	 - Inspect Git metadata for the selected workspace
 * [dagger workspace grep](#dagger-workspace-grep)	 - Search file contents in the selected workspace
 * [dagger workspace ls](#dagger-workspace-ls)	 - List directories or files in the selected workspace
-* [dagger workspace main](#dagger-workspace-main)	 - Get or set the workspace main
+* [dagger workspace main](#dagger-workspace-main)	 - Get or set the workspace main module
 * [dagger workspace migrate](#dagger-workspace-migrate)	 - Migrate the workspace and its installed local modules
 * [dagger workspace remote](#dagger-workspace-remote)	 - Print the selectable remote address for the current workspace
 * [dagger workspace remotes](#dagger-workspace-remotes)	 - List selectable remote workspace addresses
@@ -3532,16 +3603,16 @@ dagger workspace ls [PATH...] [flags]
 
 ## dagger workspace main
 
-Get or set the workspace main
+Get or set the workspace main module
 
 ### Synopsis
 
-Print the installed name of the current workspace main.
-Print nothing if no workspace main is set.
+Print the installed name of the workspace main module.
+Print nothing if the workspace has no main module.
 
-With NAME, select that installed module and clear the previous workspace main.
+With NAME, set main = true for that module in dagger.toml and clear the previous selection.
 Use --unset to clear the selection. NAME must be an exact installed name.
-Changes are written to the selected dagger.toml.
+Call functions of the main module without the module name.
 
 ```
 dagger workspace main [NAME] [flags]
@@ -3550,7 +3621,7 @@ dagger workspace main [NAME] [flags]
 ### Options
 
 ```
-      --unset   Clear the workspace main
+      --unset   Clear the workspace main module selection
 ```
 
 ### Options inherited from parent commands

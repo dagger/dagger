@@ -14,7 +14,9 @@ import (
 	"crypto/rand"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -1155,6 +1157,170 @@ source = "../%s"
 			require.NoError(t, err)
 		})
 	}
+}
+
+// The matrices of the workspace's SDKs, WorkspaceSDK.generate and its stale
+// check, are built from the [sdks.*] configuration, and no module supplies
+// them: a module's collection of WorkspaceSDK items contributes the items and
+// nothing under them. A discovery of one of them loads no module, and lists the
+// rows, with the paths, that the whole workspace lists for it. It loads the
+// modules of a contextual SDK provider and of the install that skips its
+// generator, which the provider inherits the skip from.
+func (ChecksSuite) TestChecksSyntheticSDKGenerateMatrixLoadsNoModule(ctx context.Context, t *testctx.T) {
+	c := connect(ctx, t)
+	const sdks = `
+[sdks.alpha]
+module = "alpha-sdk"
+
+[sdks.alpha.scopes."alpha"]
+is-module = true
+name = "alpha"
+`
+	const beta = `
+[modules.beta-sdk]
+source = ".dagger/modules/beta-sdk"
+
+[sdks.beta]
+module = "beta-sdk"
+
+[sdks.beta.scopes."beta"]
+clients = ["./alpha"]
+`
+	const alphaSource = `source = ".dagger/modules/alpha-sdk"`
+	install := func(extra string) string {
+		return "[modules.alpha-sdk]\n" + alphaSource + "\n" + extra + sdks
+	}
+	// discover lists the paths of the rows of a query's artifacts, by address,
+	// and the plain progress of the session, in a session of its own.
+	discover := func(ctx context.Context, t *testctx.T, config, artifacts string) (paths map[string]string, progress string) {
+		t.Helper()
+		ran := workspaceFixture(t, c, "sdk-generate-check").
+			WithNewFile("dagger.toml", config).
+			WithEnvVariable("NO_COLOR", "1").
+			WithExec([]string{"dagger", "--progress=plain", "-vvv", "query", "-m", "core"}, core.ContainerWithExecOpts{
+				Stdin: `{ currentWorkspace { artifacts` + artifacts + ` { items { uri path } } } }`,
+			})
+		out, err := ran.Stdout(ctx)
+		require.NoError(t, err)
+		progress, err = ran.Stderr(ctx)
+		require.NoError(t, err)
+		var decoded struct {
+			CurrentWorkspace struct {
+				Artifacts struct {
+					Items []struct {
+						URI  string
+						Path []string
+					}
+				}
+			}
+		}
+		require.NoError(t, json.Unmarshal([]byte(out), &decoded), out)
+		paths = map[string]string{}
+		for _, item := range decoded.CurrentWorkspace.Artifacts.Items {
+			paths[item.URI] = strings.Join(item.Path, "/")
+		}
+		return paths, progress
+	}
+	const stale = "dag://#WorkspaceSDK.generate.stale"
+	rows := func(matrix string) []string {
+		return []string{matrix + "&module=alpha-sdk", matrix + "&module=beta-sdk"}
+	}
+
+	for _, matrix := range []string{stale, "dag://#WorkspaceSDK.generate"} {
+		t.Run(matrix, func(ctx context.Context, t *testctx.T) {
+			paths, progress := discover(ctx, t, install("")+beta, `(include: ["`+matrix+`"])`)
+			require.Empty(t, loadedModules(progress, "alpha-sdk", "beta-sdk"), progress)
+			require.ElementsMatch(t, rows(matrix), slices.Collect(maps.Keys(paths)))
+		})
+	}
+	t.Run("the whole workspace loads the SDKs' modules and lists the same rows", func(ctx context.Context, t *testctx.T) {
+		matrix, _ := discover(ctx, t, install("")+beta, `(include: ["`+stale+`"])`)
+		whole, progress := discover(ctx, t, install("")+beta, ``)
+		require.Equal(t, []string{"alpha-sdk", "beta-sdk"}, loadedModules(progress, "alpha-sdk", "beta-sdk"), progress)
+		for uri, path := range matrix {
+			require.Equal(t, path, whole[uri], uri)
+		}
+	})
+	t.Run("a workspace main provider drops the module prefix", func(ctx context.Context, t *testctx.T) {
+		// Each session is fresh: the provider is not served when the matrix's
+		// discovery reads which module is main.
+		config := install("main = true\n")
+		matrix, progress := discover(ctx, t, config, `(include: ["`+stale+`"])`)
+		require.Empty(t, loadedModules(progress, "alpha-sdk"), progress)
+		whole, _ := discover(ctx, t, config, ``)
+		// One SDK has no module key in its address.
+		require.Equal(t, "generate/stale", whole[stale], "the whole workspace")
+		require.Equal(t, map[string]string{stale: "generate/stale"}, matrix, "the matrix")
+	})
+	t.Run("a contextual provider inherits the skip of another install", func(ctx context.Context, t *testctx.T) {
+		const raw = `
+[modules.raw]
+` + alphaSource + `
+generate.skip = ["generate"]
+`
+		config := install("legacy-default-path = true\n") + raw
+		matrix, progress := discover(ctx, t, config, `(include: ["`+stale+`"])`)
+		whole, _ := discover(ctx, t, config, ``)
+		require.Contains(t, loadedModules(progress, "alpha-sdk", "raw"), "alpha-sdk", progress)
+		require.NotContains(t, whole, stale, "the whole workspace skips the check")
+		require.Empty(t, matrix, "so does the matrix")
+	})
+	t.Run("the install that skips can provide an SDK too", func(ctx context.Context, t *testctx.T) {
+		// raw skips its own generator, and alpha-sdk inherits the skip from it.
+		config := install("legacy-default-path = true\n") + `
+[modules.raw]
+` + alphaSource + `
+generate.skip = ["generate"]
+
+[sdks.second]
+module = "raw"
+`
+		matrix, progress := discover(ctx, t, config, `(include: ["`+stale+`"])`)
+		whole, _ := discover(ctx, t, config, ``)
+		require.Contains(t, loadedModules(progress, "alpha-sdk", "raw"), "alpha-sdk", progress)
+		// With two SDKs the rows carry their module key.
+		for uri := range whole {
+			require.False(t, strings.HasPrefix(uri, stale), "the whole workspace skips both checks: %s", uri)
+		}
+		require.Empty(t, matrix, "so does the matrix")
+	})
+	// dagger check prints a row with its module key, which names the provider of
+	// the SDK, and a replay of it selects that row of the matrix, loading no
+	// module. A built-in provider (go) is no module the engine can load.
+	cli := func(ctx context.Context, t *testctx.T, config, row string) (rows []string, progress string) {
+		t.Helper()
+		ran := workspaceFixture(t, c, "sdk-generate-check").
+			WithNewFile("dagger.toml", config).
+			WithEnvVariable("NO_COLOR", "1").
+			WithExec([]string{"dagger", "--progress=plain", "-vvv", "check", "-l", "--all", "-f=link", row})
+		out, err := ran.Stdout(ctx)
+		require.NoError(t, err)
+		progress, err = ran.Stderr(ctx)
+		require.NoError(t, err)
+		return strings.Fields(out), progress
+	}
+	t.Run("the command line replays a row with its module key", func(ctx context.Context, t *testctx.T) {
+		row := stale + "&module=alpha-sdk"
+		rows, progress := cli(ctx, t, install("")+beta, row)
+		require.Empty(t, loadedModules(progress, "alpha-sdk", "beta-sdk"), progress)
+		require.Equal(t, []string{row}, rows)
+	})
+	t.Run("the command line replays a row of a built-in provider", func(ctx context.Context, t *testctx.T) {
+		row := stale + "&module=go"
+		rows, progress := cli(ctx, t, install("")+beta+`
+[modules.go]
+source = "go"
+
+[sdks.go]
+module = "go"
+
+[sdks.go.scopes."gox"]
+is-module = true
+name = "gox"
+`, row)
+		require.Empty(t, loadedModules(progress, "alpha-sdk", "beta-sdk"), progress)
+		require.Equal(t, []string{row}, rows)
+	})
 }
 
 // TestChecksSyntheticSDKGenerateAsCheck covers the check `dagger check`

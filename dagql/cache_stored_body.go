@@ -758,20 +758,8 @@ func (s sharedResultPayloadState) wholeEnvelope(number uint64) (*PersistedResult
 	return &rec.Envelope, nil
 }
 
-// holdsPartLocked reports whether res holds the part whose address key is
-// key for its class: it stores the part, or its stored record marks it
-// absent. Only a holder answers for a part (AvailablePart), so only a write
-// that changes a holder changes what its class mates answer (changeMarks).
-// Requires egraphMu.
-func (res *sharedResult) holdsPartLocked(key string) bool {
-	if res.storedParts.has(key) {
-		return true
-	}
-	return res.marksAbsentLocked(func(k string) bool { return k == key })
-}
-
-// holdsAnyPartLocked reports whether res holds any part for its class
-// (holdsPartLocked), or an upload of one is in progress for it
+// holdsAnyPartLocked reports whether res holds any part for its class, one it
+// stores or its record marks absent, or an upload of one is in progress for it
 // (StartPartUploads): whether a change to it can change what a reader keeps
 // of its class mates' part answers. Requires egraphMu; takes uploadsMu.
 func (c *Cache) holdsAnyPartLocked(res *sharedResult) bool {

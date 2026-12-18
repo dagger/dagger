@@ -268,6 +268,7 @@ func init() {
 		checksCmd,
 		generateCmd,
 		startCmd,
+		shareCmd,
 		agentCmd,
 		apiCallCmd.Command(),
 		callModCmd.Command(),

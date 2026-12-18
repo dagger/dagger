@@ -75,7 +75,7 @@ func workloadSpanAttribute(key attribute.Key) bool {
 		telemetryattrs.WorkloadTransferKindAttr, telemetryattrs.WorkloadTransferBytesAttr, telemetryattrs.WorkloadTransferIdentityAttr,
 		telemetryattrs.WorkloadUseDigestAttr,
 		telemetryattrs.CacheOutcomeAttr, telemetryattrs.CacheHitRouteAttr, telemetryattrs.CacheResultIDAttr,
-		telemetryattrs.CacheFollowsFromInputsAttr,
+		telemetryattrs.CacheFollowsFromInputsAttr, telemetryattrs.CacheReuseDeclinedAttr,
 		telemetryattrs.WcprofOpKindAttr, telemetryattrs.WcprofParentAttr,
 		telemetryattrs.MacSimulatorScopeAttr, telemetryattrs.MacSimulatorSamplesAttr,
 		telemetryattrs.TelemetryOriginClientIDAttr, ExecutionInternalAttr,

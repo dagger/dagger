@@ -355,6 +355,8 @@ func (ModuleSuite) TestModuleEntrypointMarkedProcessServesModule(ctx context.Con
 // The build steps of an entrypoint that marks its module process keep their
 // own span and logs; only the module process's output shows on the function
 // call (trace 150bc33a: a failed Java build's output was on the function).
+// The exec that runs the CLI also logs the CLI's rendering of that output on
+// its own span, which the test leaves out.
 func (ModuleSuite) TestModuleEntrypointBuildLogsStayOnBuild(ctx context.Context, t *testctx.T) {
 	if _, nested := os.LookupEnv("DAGGER_SESSION_PORT"); nested {
 		t.Skip("needs its own CLI session to forward telemetry to the sink")
@@ -374,11 +376,29 @@ func (ModuleSuite) TestModuleEntrypointBuildLogsStayOnBuild(ctx context.Context,
 	const fnSpan = "MProbe.stdio"
 	// output -> name of the span it was logged on, and of that span's
 	// nearest function call ancestor. The sink gets each record twice (see
-	// TestModuleEntrypointStdoutLogs).
+	// TestModuleEntrypointStdoutLogs). ids lists the spans of each output, to
+	// name them when the test fails.
 	type owner struct{ span, fn string }
 	got := map[string]map[owner]bool{}
+	ids := map[string][]string{}
 	_, exports := sink.capture()
 	sink.read(func(db *dagui.DB) {
+		// The exec that runs the CLI prints the logs frontend's rendering of
+		// the function's output on its stderr, and the engine logs a stream
+		// as one record for each chunk it reads. The lines of the output come
+		// in one record or in several, as the engine's reads fall, and a
+		// record of one line has the body that the process printed. That exec
+		// is an ancestor of the function call, and the module's own spans,
+		// the process's among them, are below it, so the records of the
+		// ancestors are left out.
+		echo := map[dagui.SpanID]bool{}
+		for span := range db.Spans.Iter() {
+			if span.Name == fnSpan {
+				for parent := span.ParentSpan; parent != nil; parent = parent.ParentSpan {
+					echo[parent.ID] = true
+				}
+			}
+		}
 		for _, req := range exports {
 			for _, rl := range req.ResourceLogs {
 				for _, sl := range rl.ScopeLogs {
@@ -387,9 +407,10 @@ func (ModuleSuite) TestModuleEntrypointBuildLogsStayOnBuild(ctx context.Context,
 						copy(id[:], lr.SpanId)
 						span := db.Spans.Map[dagui.SpanID{SpanID: id}]
 						body := strings.TrimSpace(lr.GetBody().GetStringValue())
-						if span == nil || !strings.HasSuffix(body, nonce) {
+						if span == nil || echo[span.ID] || !strings.HasSuffix(body, nonce) {
 							continue
 						}
+						ids[body] = append(ids[body], span.Name+" "+span.ID.SpanID.String())
 						o := owner{span: span.Name, fn: span.Name}
 						if o.fn != fnSpan {
 							o.fn = nearestAncestor(span, fnSpan).Name
@@ -403,9 +424,9 @@ func (ModuleSuite) TestModuleEntrypointBuildLogsStayOnBuild(ctx context.Context,
 			}
 		}
 	})
-	require.Equal(t, map[owner]bool{{span: fnSpan, fn: fnSpan}: true}, got[stdout], got)
-	require.Equal(t, map[owner]bool{{span: fnSpan, fn: fnSpan}: true}, got[stderr], got)
-	require.Len(t, got[build], 1, got)
+	require.Equal(t, map[owner]bool{{span: fnSpan, fn: fnSpan}: true}, got[stdout], "owners %v, spans %v", got, ids)
+	require.Equal(t, map[owner]bool{{span: fnSpan, fn: fnSpan}: true}, got[stderr], "owners %v, spans %v", got, ids)
+	require.Len(t, got[build], 1, "owners %v, spans %v", got, ids)
 	for o := range got[build] {
 		require.Contains(t, o.span, "withExec", "the build's output is on its own exec")
 		require.Equal(t, fnSpan, o.fn, "under the function call")

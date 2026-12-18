@@ -306,3 +306,65 @@ func TestArtifactCollectionExclusions(t *testing.T) {
 		}
 	}
 }
+
+// A collection type owns its item type when its own module defines both and no
+// other collection type of that module has the same item type. Only then is the
+// collection labelled by its item type, so the label never depends on which
+// other modules a session loads.
+func TestArtifactCollectionOwnsItem(t *testing.T) {
+	newCollection := func(t *testing.T, collectionModule, itemModule string) (*ObjectTypeDef, *ObjectTypeDef, *dagql.Server) {
+		t.Helper()
+		collection, srv := collectionTestObject(t, TypeDefKindString, []any{"one"})
+		collection.TypeDef.SourceModuleName = collectionModule
+		members, err := collection.TypeDef.CollectionMembers()
+		require.NoError(t, err)
+		item := members.Get.ReturnType.Self().AsObject.Value.Self()
+		item.SourceModuleName = itemModule
+		return collection.TypeDef, item, srv
+	}
+	// node holds the given collection types as its module and dependencies' types.
+	node := func(t *testing.T, srv *dagql.Server, defs ...*ObjectTypeDef) *ModTreeNode {
+		t.Helper()
+		types := map[string]dagql.ObjectResult[*TypeDef]{}
+		for _, def := range defs {
+			obj := newTypeDefDetachedResult(t, srv, "owner-object-"+def.Name, def)
+			types[def.Name] = newTypeDefDetachedResult(t, srv, "owner-type-"+def.Name, (&TypeDef{}).WithObjectTypeDef(obj))
+		}
+		return &ModTreeNode{types: types}
+	}
+	renamed := func(def *ObjectTypeDef, name, module string) *ObjectTypeDef {
+		sibling := *def
+		sibling.Name = name
+		sibling.SourceModuleName = module
+		return &sibling
+	}
+
+	t.Run("one module defines the collection and its item type", func(t *testing.T) {
+		collection, item, srv := newCollection(t, "app", "app")
+		require.True(t, node(t, srv, collection).ownsCollectionItem(collection, item))
+	})
+	t.Run("a core type is the item type", func(t *testing.T) {
+		collection, item, srv := newCollection(t, "app", "")
+		require.False(t, node(t, srv, collection).ownsCollectionItem(collection, item))
+	})
+	t.Run("a second collection type of the module with the same item type", func(t *testing.T) {
+		collection, item, srv := newCollection(t, "app", "app")
+		sibling := renamed(collection, "MoreItems", "app")
+		n := node(t, srv, collection, sibling)
+		require.False(t, n.ownsCollectionItem(collection, item))
+		require.False(t, n.ownsCollectionItem(sibling, item))
+	})
+	t.Run("a collection type of another module with the same item type", func(t *testing.T) {
+		collection, item, srv := newCollection(t, "app", "app")
+		sibling := renamed(collection, "MoreItems", "lib")
+		require.True(t, node(t, srv, collection, sibling).ownsCollectionItem(collection, item))
+	})
+	t.Run("a second collection type of the module with another item type", func(t *testing.T) {
+		collection, item, srv := newCollection(t, "app", "app")
+		other, otherItem, _ := newCollection(t, "app", "app")
+		otherItem.Name = "OtherItem"
+		sibling := renamed(other, "OtherItems", "app")
+		n := node(t, srv, collection, sibling)
+		require.True(t, n.ownsCollectionItem(collection, item))
+	})
+}

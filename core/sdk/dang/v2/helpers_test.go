@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -567,4 +568,66 @@ func TestModuleSourceParsesAtDangVersion(t *testing.T) {
 	require.Equal(t, "marked", directives[0].Name)
 
 	require.Error(t, retainDangObjectDirectives(dang.ContextWithVersion(ctx, dang.CurrentVersion), env, dir, true))
+}
+
+// A module's public bindings hold what the module declares and what it
+// inherits: the declarations of Dang's prelude, such as the type LocalDateTime,
+// which Dang binds in a frame below the module's. The types of a module are
+// registered from its bindings, so the module's own are the only ones that may
+// pass, however the module is loaded.
+func TestDangLocalValueBindings(t *testing.T) {
+	t.Parallel()
+
+	loaders := map[string]dangSourceRunner{
+		"declared": runDangDirForModuleTypes,
+		"run": func(ctx context.Context, dir string) (dang.ValueScope, error) {
+			return dang.RunDir(ctx, dir, false)
+		},
+	}
+	localBindings := func(t *testing.T, load dangSourceRunner, files map[string]string) []string {
+		t.Helper()
+		dir := t.TempDir()
+		writeDangFilesIn(t, dir, files)
+		env, err := load(t.Context(), dir)
+		require.NoError(t, err)
+		var names []string
+		for _, binding := range env.Bindings(dang.PublicVisibility) {
+			if isDangLocalValueBinding(env, binding.Key) {
+				names = append(names, binding.Key)
+			}
+		}
+		slices.Sort(names)
+		return names
+	}
+
+	for name, load := range loaders {
+		t.Run(name+"/declarations of the module", func(t *testing.T) {
+			t.Parallel()
+			require.Equal(t,
+				[]string{"Color", "Either", "Greeter", "Other", "Probe", "Slug", "Widget", "topFn"},
+				localBindings(t, load, map[string]string{
+					"a.dang": "type Probe {\n  pub widget: Widget! { Widget(\"w\") }\n  pub color: Color! { Color.RED }\n  pub greet(g: Greeter!): String! { g.greet(\"x\") }\n}\n\n" +
+						"type Widget {\n  pub label: String!\n}\n\n" +
+						"enum Color {\n  RED\n  GREEN\n}\n\n" +
+						"interface Greeter {\n  pub greet(name: String!): String!\n}\n\n" +
+						"scalar Slug\n\n" +
+						"union Either = Widget | Probe\n\n" +
+						"pub topFn(x: Int!): Int! { x }\n",
+					"b.dang": "type Other implements Greeter {\n  pub greet(name: String!): String! { \"hi\" }\n}\n",
+				}))
+		})
+
+		// The module's scope records the variable as the module's own, by its
+		// name, though Dang binds no value of the module for a computed variable
+		// while the module is only declared. The binding of that name is then
+		// the prelude's.
+		t.Run(name+"/variable named like a prelude type", func(t *testing.T) {
+			t.Parallel()
+			require.Equal(t,
+				[]string{"Thing"},
+				localBindings(t, load, map[string]string{
+					"main.dang": "type Thing {\n  pub name: String! { \"thing\" }\n}\n\nlet LocalDateTime: Int! = 1 + 2\n",
+				}))
+		})
+	}
 }

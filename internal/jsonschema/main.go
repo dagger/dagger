@@ -69,7 +69,7 @@ func addWorkspaceCompatibilityAliases(schema *jsonschema.Schema) error {
 	}
 	moduleEntry.Properties.Set("entrypoint", &jsonschema.Schema{
 		Type:        "boolean",
-		Description: "Deprecated alias for main.",
+		Description: "Deprecated. Use main instead.",
 		Deprecated:  true,
 	})
 	return nil

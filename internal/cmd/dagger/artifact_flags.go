@@ -171,17 +171,14 @@ func registerArtifactModuleFlags(cmd *cobra.Command, dimensions artifact.Dimensi
 			continue
 		}
 		name := names[module]
-		usage := "Select artifacts from module " + module
-		if name != qualified {
-			usage += " (alias: --" + qualified + ")"
-		}
-		cmd.Flags().Bool(qualified, false, usage)
+		// Keep both spellings for scripts. Advertise only --module NAME.
+		cmd.Flags().Bool(qualified, false, "")
 		flag := cmd.Flags().Lookup(qualified)
-		flag.Hidden = name != qualified
+		flag.Hidden = true
 		flag.Annotations = map[string][]string{artifactDimensionFlag: {artifact.ModuleDimension}, artifactSelectorKeyFlag: {module}}
 		if name != qualified {
 			alias := *flag
-			alias.Name, alias.Hidden = name, false
+			alias.Name = name
 			cmd.Flags().AddFlag(&alias)
 		}
 	}

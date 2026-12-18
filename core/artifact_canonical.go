@@ -19,7 +19,7 @@ func (a *Artifact) ProjectionField() flattening.Field {
 		parent := &Artifact{ModuleName: a.ModuleName, Node: node.Parent}
 		field.Collections = append(field.Collections, flattening.Collection{
 			Fields: append([]string{}, parent.LocalPath()...), Type: dimension.CollectionType, ItemType: dimension.ItemType,
-			KeyName: dimension.KeyName, KeyDescription: dimension.KeyDescription,
+			KeyName: dimension.KeyName, KeyDescription: dimension.KeyDescription, OwnItem: dimension.OwnItem,
 		})
 	}
 	slices.Reverse(field.Collections)
