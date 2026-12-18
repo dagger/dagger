@@ -20,8 +20,8 @@ func nthStringArg(name, value string) *callpbv1.Argument {
 	return &callpbv1.Argument{Name: name, Value: &callpbv1.Literal{Value: &callpbv1.Literal_String_{String_: value}}}
 }
 
-// nthChainDB holds the chain the CLI resolves a check through,
-// currentWorkspace.artifacts.filterTypes(types: ["Check"]).__evaluationItems#26.value,
+// nthChainDB holds a chain selecting a check,
+// currentWorkspace.artifacts.filterTypes(types: ["Check"]).items#26.value,
 // beside directory.entries(path: "x")#3, a list of lists, matrix#2#3, an
 // nth frame on an element with the same field, and one whose list call is
 // unknown.
@@ -34,8 +34,8 @@ func nthChainDB() *DB {
 			Args: []*callpbv1.Argument{{Name: "types", Value: &callpbv1.Literal{Value: &callpbv1.Literal_List{List: &callpbv1.List{
 				Values: []*callpbv1.Literal{{Value: &callpbv1.Literal_String_{String_: "Check"}}},
 			}}}}}},
-		{Digest: "xxh3:items", ReceiverDigest: "xxh3:filter", Field: "__evaluationItems", Type: nthListOf(nthNamed("Artifact"))},
-		{Digest: "xxh3:item26", ReceiverDigest: "xxh3:items", Field: "__evaluationItems", Nth: 26, Type: nthNamed("Artifact")},
+		{Digest: "xxh3:items", ReceiverDigest: "xxh3:filter", Field: "items", Type: nthListOf(nthNamed("Artifact"))},
+		{Digest: "xxh3:item26", ReceiverDigest: "xxh3:items", Field: "items", Nth: 26, Type: nthNamed("Artifact")},
 		{Digest: "xxh3:value", ReceiverDigest: "xxh3:item26", Field: "value", Type: nthNamed("Check")},
 
 		// a list call with arguments: its nth frame carries them too
@@ -57,7 +57,7 @@ func nthChainDB() *DB {
 		{Digest: "xxh3:child1", ReceiverDigest: "xxh3:child2", Field: "children", Nth: 1, Type: nthNamed("Node")},
 
 		// an nth frame whose list call never reached this client
-		{Digest: "xxh3:orphan", ReceiverDigest: "xxh3:missing", Field: "__evaluationItems", Nth: 4, Type: nthNamed("Artifact")},
+		{Digest: "xxh3:orphan", ReceiverDigest: "xxh3:missing", Field: "items", Nth: 4, Type: nthNamed("Artifact")},
 	} {
 		db.Calls[c.Digest] = c
 	}
@@ -75,14 +75,14 @@ func TestSelectorOf(t *testing.T) {
 		label    string
 	}{
 		{"xxh3:value", "xxh3:value", nil, "xxh3:item26", "", "value"},
-		{"xxh3:items", "xxh3:items", nil, "xxh3:filter", "", "__evaluationItems"},
-		{"xxh3:item26", "xxh3:items", []int64{26}, "xxh3:filter", "[26]", "__evaluationItems[26]"},
+		{"xxh3:items", "xxh3:items", nil, "xxh3:filter", "", "items"},
+		{"xxh3:item26", "xxh3:items", []int64{26}, "xxh3:filter", "[26]", "items[26]"},
 		{"xxh3:entry3", "xxh3:entries", []int64{3}, "xxh3:dir", "[3]", "entries[3]"},
 		{"xxh3:row2", "xxh3:matrix", []int64{2}, "", "[2]", "matrix[2]"},
 		{"xxh3:cell", "xxh3:matrix", []int64{2, 3}, "", "[2][3]", "matrix[2][3]"},
 		{"xxh3:child1", "xxh3:child1", []int64{1}, "xxh3:child2", "[1]", "children[1]"},
 		{"xxh3:child2", "xxh3:child2", []int64{2}, "xxh3:node", "[2]", "children[2]"},
-		{"xxh3:orphan", "xxh3:orphan", []int64{4}, "xxh3:missing", "[4]", "__evaluationItems[4]"},
+		{"xxh3:orphan", "xxh3:orphan", []int64{4}, "xxh3:missing", "[4]", "items[4]"},
 		{"xxh3:ws", "xxh3:ws", nil, "", "", "currentWorkspace"},
 	} {
 		t.Run(tc.digest, func(t *testing.T) {

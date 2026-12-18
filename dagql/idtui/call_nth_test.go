@@ -21,8 +21,8 @@ func nthTestList(elem *callpbv1.Type) *callpbv1.Type {
 	return &callpbv1.Type{Elem: elem, NonNull: true}
 }
 
-// nthTestDB holds the chain the CLI resolves a check through,
-// currentWorkspace.artifacts.__evaluationItems#26.value, beside
+// nthTestDB holds a chain selecting an artifact,
+// currentWorkspace.artifacts.items#26.value, beside
 // directory.entries(path: "x")#3, a list of lists, matrix#2#3, and an nth
 // frame on an element with the same field, children#1 on children#2.
 func nthTestDB() *dagui.DB {
@@ -30,8 +30,8 @@ func nthTestDB() *dagui.DB {
 	for _, c := range []*callpbv1.Call{
 		{Digest: "xxh3:ws", Field: "currentWorkspace", Type: nthTestNamed("Workspace")},
 		{Digest: "xxh3:artifacts", ReceiverDigest: "xxh3:ws", Field: "artifacts", Type: nthTestNamed("Artifacts")},
-		{Digest: "xxh3:items", ReceiverDigest: "xxh3:artifacts", Field: "__evaluationItems", Type: nthTestList(nthTestNamed("Artifact"))},
-		{Digest: "xxh3:item26", ReceiverDigest: "xxh3:items", Field: "__evaluationItems", Nth: 26, Type: nthTestNamed("Artifact")},
+		{Digest: "xxh3:items", ReceiverDigest: "xxh3:artifacts", Field: "items", Type: nthTestList(nthTestNamed("Artifact"))},
+		{Digest: "xxh3:item26", ReceiverDigest: "xxh3:items", Field: "items", Nth: 26, Type: nthTestNamed("Artifact")},
 		{Digest: "xxh3:value", ReceiverDigest: "xxh3:item26", Field: "value", Type: nthTestNamed("Check")},
 
 		{Digest: "xxh3:dir", Field: "directory", Type: nthTestNamed("Directory")},
@@ -77,9 +77,9 @@ func TestRenderCallNthFrameAsIndex(t *testing.T) {
 		want     string
 	}{
 		// on what the list call is on, not the list's element type
-		{"no args", "xxh3:item26", false, false, "Artifacts.__evaluationItems[26]: Artifact!"},
-		{"no args, chained", "xxh3:item26", true, false, ".__evaluationItems[26]: Artifact!"},
-		{"no args, abridged", "xxh3:item26", false, true, "Artifacts.__evaluationItems[26]"},
+		{"no args", "xxh3:item26", false, false, "Artifacts.items[26]: Artifact!"},
+		{"no args, chained", "xxh3:item26", true, false, ".items[26]: Artifact!"},
+		{"no args, abridged", "xxh3:item26", false, true, "Artifacts.items[26]"},
 		// the index follows the arguments
 		{"args", "xxh3:entry3", false, false, `Directory.entries(path: "x")[3]: String!`},
 		{"args, chained", "xxh3:entry3", true, false, `.entries(path: "x")[3]: String!`},
@@ -88,7 +88,7 @@ func TestRenderCallNthFrameAsIndex(t *testing.T) {
 		// its receiver is an element, not the list: it keeps it
 		{"same-field element", "xxh3:child1", false, false, "Node.children[1]: Node!"},
 		{"call on an element", "xxh3:value", false, false, "Artifact.value: Check!"},
-		{"list", "xxh3:items", false, false, "Artifacts.__evaluationItems: [Artifact!]!"},
+		{"list", "xxh3:items", false, false, "Artifacts.items: [Artifact!]!"},
 		{"element argument", "xxh3:use", false, false, `use(entry: Directory.entries(path: "x")[3]: String!): Result!`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -109,15 +109,15 @@ func TestRenderCallNthFrameAsIndex(t *testing.T) {
 func TestRenderCallNthFrameWithUnknownList(t *testing.T) {
 	db := nthTestDB()
 	db.Calls["xxh3:orphan"] = &callpbv1.Call{Digest: "xxh3:orphan", ReceiverDigest: "xxh3:missing",
-		Field: "__evaluationItems", Nth: 4, Type: nthTestNamed("Artifact")}
+		Field: "items", Nth: 4, Type: nthTestNamed("Artifact")}
 	db.ImportSnapshots([]dagui.SpanSnapshot{
-		{ID: prettyTestSpanID(1), Name: "Artifacts.__evaluationItems", CallDigest: "xxh3:orphan"},
+		{ID: prettyTestSpanID(1), Name: "Artifacts.items", CallDigest: "xxh3:orphan"},
 	})
 	r := newRenderer(db, -1, dagui.FrontendOpts{}, true)
 	var buf strings.Builder
 	out := termenv.NewOutput(&buf, termenv.WithProfile(termenv.Ascii))
 	require.NoError(t, r.renderCall(out, db.Spans.Map[prettyTestSpanID(1)], db.Calls["xxh3:orphan"], "", false, 0, false, nil, false))
-	require.Equal(t, "Artifacts.__evaluationItems[4]: Artifact!", buf.String())
+	require.Equal(t, "Artifacts.items[4]: Artifact!", buf.String())
 }
 
 func TestRenderCallNthFrameIndexIsFaint(t *testing.T) {
@@ -153,7 +153,7 @@ func TestLogPrefixOfNthFrame(t *testing.T) {
 		{ID: prettyTestSpanID(2), Name: "value", CallDigest: "xxh3:value"},
 	})
 	logs := &prettyLogs{DB: db}
-	require.Equal(t, "__evaluationItems[26]", logs.extractSpanContext(db.Spans.Map[prettyTestSpanID(1)]))
+	require.Equal(t, "items[26]", logs.extractSpanContext(db.Spans.Map[prettyTestSpanID(1)]))
 	require.Equal(t, "value", logs.extractSpanContext(db.Spans.Map[prettyTestSpanID(2)]))
 }
 

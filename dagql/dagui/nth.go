@@ -10,9 +10,8 @@ import (
 // dagql selects an element of a list with an "nth" frame: a call with the
 // list call's Field (and arguments), Nth set to the element's 1-based index,
 // and the list call as its receiver. Read as an ordinary selector, it repeats
-// the list's field (.__evaluationItems.__evaluationItems), so a receiver
-// chain renders it as an index on the selector it indexes instead:
-// .__evaluationItems[26].
+// the list's field (.items.items). Render the index on the list selector
+// instead: .items[26].
 
 // Selector is one selector of a receiver chain as it renders.
 type Selector struct {
@@ -84,8 +83,7 @@ func (sel Selector) Index() string {
 	return b.String()
 }
 
-// Label is the selector's field and indexes, without arguments, as
-// __evaluationItems[26].
+// Label is the selector's field and indexes without arguments, e.g. items[26].
 func (sel Selector) Label() string {
 	if sel.Call == nil {
 		return ""
