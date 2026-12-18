@@ -37,9 +37,15 @@ import (
 )
 
 const (
-	chartPath       = "helm/dagger"
-	helmImage       = "cgr.dev/chainguard/wolfi-base:latest@sha256:349d1adbd25aa286f696c7b98fecf82e61949dffb6bc10f408958125ef678464"
-	testEngineImage = "registry.dagger.io/engine:main"
+	chartPath = "helm/dagger"
+	helmImage = "cgr.dev/chainguard/wolfi-base:latest@sha256:349d1adbd25aa286f696c7b98fecf82e61949dffb6bc10f408958125ef678464"
+	// publishedEngineImage is the engine the chart installs. The test's
+	// engine pulls it, and k3s gets it preloaded as testEngineImage.
+	publishedEngineImage = "registry.dagger.io/engine:main"
+	// testEngineImage names the preloaded engine in k3s. The .invalid
+	// domain never resolves, so no registry can serve it, and the chart
+	// installs it with pullPolicy Never.
+	testEngineImage = "dagger-helm-e2e.invalid/engine:preloaded"
 
 	// diagnosticsReserve is how long before go test's deadline TestInstallK3S
 	// stops waiting, so it can log diagnostics instead of being killed.
@@ -56,7 +62,7 @@ func TestInstallK3S(t *testing.T) {
 	}
 	dag := connect(t)
 
-	k3s := newK3S(dag, "helm-test")
+	k3s := newK3S(dag, "helm-test", engineImageTarball(dag))
 	k3sSvc, err := k3s.service.Start(ctx)
 	if err != nil {
 		t.Fatalf("start k3s: %v", err)
@@ -96,6 +102,27 @@ exit 1
 	if err != nil {
 		logDiagnostics(t, k3s, kube, "")
 		t.Fatalf("wait for k3s readiness: %v", err)
+	}
+
+	// k3s imports the preloaded engine before its kubelet starts, and the node
+	// lists it within a status update. Without it no engine pod could start,
+	// since the chart installs them with pullPolicy Never, so fail here
+	// instead of in each subtest's wait for its pod.
+	_, err = kubectl.
+		WithEnvVariable("TEST_ENGINE_IMAGE", testEngineImage).
+		WithExec([]string{"sh", "-c", `
+for i in $(seq 1 30); do
+	if kubectl --request-timeout=5s get nodes --output=jsonpath='{.items[*].status.images[*].names}' | grep -qF "$TEST_ENGINE_IMAGE"; then
+		exit 0
+	fi
+	sleep 1
+done
+exit 1
+`}).
+		Sync(ctx)
+	if err != nil {
+		logDiagnostics(t, k3s, kube, "")
+		t.Fatalf("k3s has no image %s, so the preloaded engine was not imported: %v", testEngineImage, err)
 	}
 
 	tests := []struct {
@@ -145,6 +172,7 @@ exit 1
 			args := []string{
 				"helm", "install", "--wait", "--create-namespace", "--namespace=dagger",
 				"--set=engine.image.ref=" + testEngineImage,
+				"--set=engine.image.pullPolicy=Never",
 			}
 			for _, value := range test.setValues {
 				args = append(args, "--set="+value)
@@ -205,6 +233,29 @@ func logDiagnostics(t *testing.T, k3s k3sCluster, kube *dagger.Container, engine
 		cluster = fmt.Sprintf("get cluster state: %v", err)
 	}
 	t.Logf("cluster state:\n%s", cluster)
+}
+
+// engineImageTarball is publishedEngineImage as an OCI image tarball that
+// names it testEngineImage, for k3s to import when it starts. The test's
+// engine pulls the image, so its pull doesn't run inside the chart's wait for
+// the engine pod: k3s's own pull of it took 5 to 8 minutes in CI. The
+// tarball names no image, so the index's io.containerd.image.name
+// annotation, which containerd's import reads, gives it testEngineImage.
+func engineImageTarball(dag *dagger.Client) *dagger.File {
+	return dag.Container().
+		From(helmImage).
+		WithExec([]string{"apk", "add", "--no-cache", "jq"}).
+		WithMountedFile("/engine.tar", dag.Container().From(publishedEngineImage).AsTarball()).
+		WithEnvVariable("TEST_ENGINE_IMAGE", testEngineImage).
+		WithExec([]string{"sh", "-c", `
+set -eu
+mkdir /layout
+tar -xf /engine.tar -C /layout
+jq --arg name "$TEST_ENGINE_IMAGE" '.manifests |= map(.annotations += {"io.containerd.image.name": $name})' /layout/index.json > /index.json
+mv /index.json /layout/index.json
+tar -cf /named.tar -C /layout .
+`}).
+		File("/named.tar")
 }
 
 func connect(t *testing.T) *dagger.Client {

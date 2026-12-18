@@ -19,7 +19,13 @@ type k3sCluster struct {
 // The k3s server log, in configCache.
 const k3sLogName = "k3s.log"
 
-func newK3S(dag *dagger.Client, name string) k3sCluster {
+// k3sImagesDir is where k3s finds image tarballs to import into its
+// containerd when it starts, before its kubelet runs.
+const k3sImagesDir = "/var/lib/rancher/k3s/agent/images"
+
+// newK3S makes a k3s cluster whose containerd holds image, an OCI image
+// tarball that names its image, before any pod is scheduled.
+func newK3S(dag *dagger.Client, name string, image *dagger.File) k3sCluster {
 	kubeconfigName := fmt.Sprintf("k3s-%d.yaml", time.Now().UnixNano())
 	// Each cluster owns its mutable state, even when service names match.
 	cacheKey := name + "_" + kubeconfigName
@@ -48,6 +54,7 @@ func newK3S(dag *dagger.Client, name string) k3sCluster {
 		WithEnvVariable("CACHEBUST", time.Now().String()).
 		WithExec([]string{"rm", "-rf", "/var/lib/rancher/k3s/", "/etc/rancher/k3s/k3s.yaml", kubeconfigPath}).
 		WithMountedTemp("/var/log").
+		WithMountedFile(k3sImagesDir+"/image.tar", image).
 		WithExposedPort(6443).
 		AsService(dagger.ContainerAsServiceOpts{
 			Args: []string{
