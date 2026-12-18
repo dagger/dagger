@@ -1229,6 +1229,20 @@ func TestRenewalExhaustion(t *testing.T) {
 		require.Empty(t, taken())
 		f.requireOneLinePerAttempt(t)
 	})
+	t.Run("offer left without addresses or key", func(t *testing.T) {
+		// A restore leaves a chain unoffered when its file's objects are gone:
+		// the part is made at once, with no download and no renewal request.
+		f := newExhaustionFixture(t, chain)
+		taken := renewalConsumer(t, attachTestBridge(t, f.cache.PartContentSource()), renewChain(chain))
+		offer := exhaustionOffer(chain, "", false)
+		offer.Chain.Addresses = nil
+		f.attach(t, f.receiver, offer)
+		requireFallback(t, f, f.run(), "offer has no renewal key")
+		require.Empty(t, taken(), "no renewal request")
+		require.Zero(t, f.transport.total(), "no download")
+		require.EqualValues(t, 1, f.demand.revision, "the offer was tried once and exhausted")
+		f.requireOneLinePerAttempt(t)
+	})
 	t.Run("full mailbox", func(t *testing.T) {
 		f := newExhaustionFixture(t, chain)
 		bridge := attachTestBridge(t, f.cache.PartContentSource())
