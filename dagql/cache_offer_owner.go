@@ -451,8 +451,10 @@ func offerMetadataBytes(owner *offerOwner) int64 {
 	return 128 + int64(len(owner.record.DependencyIDs))*16
 }
 
-func (c *Cache) restoreOfferOwnersLocked(ctx context.Context) error {
-	for _, res := range c.resultsByID {
+// restoreOfferOwnersLocked attaches the offers restored entries saved, of every
+// entry or of those only names.
+func (c *Cache) restoreOfferOwnersLocked(ctx context.Context, only map[sharedResultID]struct{}) error {
+	for res := range c.restoredResultsLocked(only) {
 		env := res.persistedEnvelope
 		if env == nil {
 			continue
@@ -505,13 +507,33 @@ func (c *Cache) debugOfferOwnersLocked() []CacheDebugOfferOwner {
 	return owners
 }
 
+// restoredResultsLocked are the entries a restore's whole-graph steps visit:
+// every entry, or those only names. Requires egraphMu.
+func (c *Cache) restoredResultsLocked(only map[sharedResultID]struct{}) iter.Seq[*sharedResult] {
+	return func(yield func(*sharedResult) bool) {
+		if only == nil {
+			for _, res := range c.resultsByID {
+				if !yield(res) {
+					return
+				}
+			}
+			return
+		}
+		for id := range only {
+			if res := c.resultsByID[id]; res != nil && !yield(res) {
+				return
+			}
+		}
+	}
+}
+
 // validateStoredOwnershipLocked scopes offer references to their own owners.
 // The ordinary envelope walker receives a copy without those separate edges.
 // Rows are checked on all cores: a check reads only its own row, and nothing
 // writes rows while the caller holds egraphMu.
-func (c *Cache) validateStoredOwnershipLocked() error {
+func (c *Cache) validateStoredOwnershipLocked(only map[sharedResultID]struct{}) error {
 	results := make([]*sharedResult, 0, len(c.resultsByID))
-	for _, res := range c.resultsByID {
+	for res := range c.restoredResultsLocked(only) {
 		if res.persistedEnvelope != nil {
 			results = append(results, res)
 		}

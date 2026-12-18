@@ -3374,7 +3374,7 @@ type Cache struct {
 	// (OpenFollowerCache): it never writes the store, and a close of it
 	// discards it. followedSeq is the number of the save its copy holds.
 	follower    bool
-	followedSeq int64
+	followedSeq atomic.Int64
 	// persistKept is what the persistence database holds, as the last
 	// committed save wrote it or the open read it, and persistSeed the seed
 	// of its fingerprints, made when the cache opens: a save writes only

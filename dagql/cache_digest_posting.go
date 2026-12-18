@@ -2,6 +2,7 @@ package dagql
 
 import (
 	"iter"
+	"slices"
 )
 
 // digestPostings are, for each digest, the results posted under it: the
@@ -194,6 +195,8 @@ func (p *digestPostings) Len() int {
 // the digests that share it. Class merges do not add digests or results to an
 // imported snapshot.
 type importedPostingGroup struct {
+	// class is the output class whose membership the group retains.
+	class   eqClassID
 	members *idSet[sharedResultID]
 	digests []string
 }
@@ -204,22 +207,50 @@ func (c *Cache) restoreDigestPostingsLocked() {
 	// Rebuild both directions together, including when restoring more than once.
 	c.restoredDigestGroups = make(map[sharedResultID][]*importedPostingGroup, len(c.resultsByID))
 	for outputEqID, resultIDs := range c.outputEqClassResults.Entries() {
-		group := &importedPostingGroup{
-			members: resultIDs.Clone(),
-			digests: make([]string, 0, c.eqClassToDigests[outputEqID].Size()),
+		c.restoreClassPostingsLocked(outputEqID, resultIDs.Clone())
+	}
+}
+
+// restoreClassPostingsLocked posts the results of the output class outputEqID,
+// members, under each digest of the class, as one snapshot of the class that
+// they and the digests share. Requires egraphMu.
+func (c *Cache) restoreClassPostingsLocked(outputEqID eqClassID, members *idSet[sharedResultID]) {
+	group := &importedPostingGroup{
+		class:   outputEqID,
+		members: members,
+		digests: make([]string, 0, c.eqClassToDigests[outputEqID].Size()),
+	}
+	for resultID := range group.members.All() {
+		c.markResultBroadlyIndexedLocked(resultID)
+		if resultID != 0 {
+			c.restoredDigestGroups[resultID] = append(c.restoredDigestGroups[resultID], group)
 		}
-		for resultID := range group.members.All() {
-			c.markResultBroadlyIndexedLocked(resultID)
-			if resultID != 0 {
-				c.restoredDigestGroups[resultID] = append(c.restoredDigestGroups[resultID], group)
-			}
+	}
+	for dig := range c.eqClassToDigests[outputEqID].All() {
+		// A digest's postings become its class's snapshot alone.
+		deleteCounted(c.egraphResultsByDigest.one, dig, &c.egraphResultsByDigest.oneSlack)
+		c.egraphResultsByDigest.putRest(dig, &digestPosting{imported: group.members})
+		group.digests = append(group.digests, dig)
+	}
+}
+
+// forgetClassPostingsLocked takes back what restoreClassPostingsLocked posted
+// for the output class outputEqID: its digests' postings, and the group each
+// of its results holds. The class's results and digests are as they were
+// when it posted them. Requires egraphMu.
+func (c *Cache) forgetClassPostingsLocked(outputEqID eqClassID) {
+	for dig := range c.eqClassToDigests[outputEqID].All() {
+		deleteCounted(c.egraphResultsByDigest.one, dig, &c.egraphResultsByDigest.oneSlack)
+		deleteCounted(c.egraphResultsByDigest.rest, dig, &c.egraphResultsByDigest.restSlack)
+	}
+	for resultID := range c.outputEqClassResults.All(outputEqID) {
+		groups := c.restoredDigestGroups[resultID]
+		groups = slices.DeleteFunc(groups, func(group *importedPostingGroup) bool { return group.class == outputEqID })
+		if len(groups) == 0 {
+			delete(c.restoredDigestGroups, resultID)
+			continue
 		}
-		for dig := range c.eqClassToDigests[outputEqID].All() {
-			// A digest's postings become its class's snapshot alone.
-			deleteCounted(c.egraphResultsByDigest.one, dig, &c.egraphResultsByDigest.oneSlack)
-			c.egraphResultsByDigest.putRest(dig, &digestPosting{imported: group.members})
-			group.digests = append(group.digests, dig)
-		}
+		c.restoredDigestGroups[resultID] = groups
 	}
 }
 

@@ -1160,7 +1160,7 @@ func (c *Cache) privateMergeCache(ctx context.Context, prep *valueMergePrep, hel
 	}
 	// The bundle's offers are checked in its own ownership graph here, and
 	// against the cache's when the merge decides.
-	if err := private.restoreOfferOwnersLocked(ctx); err != nil {
+	if err := private.restoreOfferOwnersLocked(ctx, nil); err != nil {
 		return nil, err
 	}
 	if c.testPrivateMergeCache != nil {
