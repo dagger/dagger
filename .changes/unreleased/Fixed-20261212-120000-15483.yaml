@@ -1,0 +1,7 @@
+kind: Fixed
+body: |
+  A change-set prompt in `--progress plain`, `logs`, `dots` or `--silent` mode gives the `-y`/`--auto-apply` hint when there is no terminal, instead of failing with `huh: could not open a new TTY`.
+time: 2026-12-12T14:07:02.000000000Z
+custom:
+    Author: Neirda24
+    PR: "15483"
