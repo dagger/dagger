@@ -77,3 +77,16 @@ func TestFilesyncCacheIDDelayedUpgrade(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, first, string(stored))
 }
+
+func TestFilesyncCacheIDLockFailure(t *testing.T) {
+	dir := t.TempDir()
+	require.NoError(t, os.Mkdir(filepath.Join(dir, StableIDFileName+".lock"), 0700))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, legacyStableIDFileName), []byte("old"), 0600))
+	id, err := initFilesyncCacheID(dir)
+	require.NoError(t, err)
+	require.Equal(t, "old", id)
+	require.NoError(t, os.WriteFile(filepath.Join(dir, StableIDFileName), []byte("new"), 0600))
+	id, err = initFilesyncCacheID(dir)
+	require.NoError(t, err)
+	require.Equal(t, "new", id)
+}

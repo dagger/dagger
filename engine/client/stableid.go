@@ -54,14 +54,10 @@ func initFilesyncCacheID(parentDirPath string) (string, error) {
 	stableIDPath := filepath.Join(parentDirPath, StableIDFileName)
 	legacyPath := filepath.Join(parentDirPath, legacyStableIDFileName)
 	lock := flock.New(stableIDPath + ".lock")
-	if err := lock.Lock(); err != nil {
-		// A read-only state directory can still supply the original ID.
-		if id, readErr := os.ReadFile(legacyPath); readErr == nil {
-			return string(id), nil
-		}
-		return "", fmt.Errorf("failed to lock filesync cache ID: %w", err)
+	lockErr := lock.Lock()
+	if lockErr == nil {
+		defer lock.Unlock()
 	}
-	defer lock.Unlock()
 
 	// Another CLI may have finished the upgrade while we waited.
 	if id, err := os.ReadFile(stableIDPath); err == nil {
@@ -70,10 +66,16 @@ func initFilesyncCacheID(parentDirPath string) (string, error) {
 		return "", fmt.Errorf("failed to read filesync cache ID: %w", err)
 	}
 	if id, err := os.ReadFile(legacyPath); err == nil {
-		_ = os.Rename(legacyPath, stableIDPath)
+		if lockErr == nil {
+			_ = os.Rename(legacyPath, stableIDPath)
+		}
 		return string(id), nil
 	} else if !os.IsNotExist(err) {
 		return "", fmt.Errorf("failed to read legacy filesync cache ID: %w", err)
+	}
+
+	if lockErr != nil {
+		return "", fmt.Errorf("failed to lock filesync cache ID: %w", lockErr)
 	}
 
 	tmpFile, err := os.CreateTemp(parentDirPath, StableIDFileName)
