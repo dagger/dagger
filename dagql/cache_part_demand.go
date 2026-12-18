@@ -263,11 +263,31 @@ func (c *Cache) demandPart(ctx context.Context, res AnyResult, address Persisted
 	ctx = context.WithValue(ctx, partDemandContextKey{}, demand)
 	outer := partReselectWatch{loop: "demandPart"}
 	// ranCall is set once the demand has run the value's call for a part no
-	// source supplies, and callErr is why that run failed.
+	// source supplies, and callErr is why that run failed. inputErr is set
+	// when that run was for a part of an input that cannot be made (see
+	// callForUnavailableInput): the error that said so.
 	var (
-		ranCall bool
-		callErr error
+		ranCall  bool
+		callErr  error
+		inputErr error
 	)
+	// callForUnavailableInput runs the value's call, once in this demand, when
+	// err says that a part the value's operation or delegated parent needs of
+	// an input is unavailable and no source supplies it. A value whose input
+	// cannot be made is the value of an entry that was pruned: a miss, whose
+	// call runs. It reports whether the call ran without error, which is when
+	// the demand selects a source again.
+	callForUnavailableInput := func(ctx context.Context, key string, err error) bool {
+		if ranCall || !errors.Is(err, ErrUnavailablePart) || res.cacheSharedResult().loadResultCall() == nil {
+			return false
+		}
+		ranCall, inputErr = true, err
+		c.partsWithoutSource.count("call_run_input")
+		callCtx, endCall := profDemandStep(ctx, "call")
+		callErr = c.runCallForPart(callCtx, res, key, "an input's part is unavailable")
+		endCall(callErr)
+		return callErr == nil
+	}
 	for {
 		outer.again(ctx, res.cacheSharedResult(), address)
 		// opened is the row's state the body probed the part at, when it
@@ -395,6 +415,12 @@ func (c *Cache) demandPart(ctx context.Context, res AnyResult, address Persisted
 					return err
 				}
 				if pendingParent != nil {
+					if inputErr != nil {
+						// The call ran for the parent's part and no source came of
+						// it. The parent is not demanded again: that would demand
+						// every level below it once more.
+						return errors.Join(demand.causes(), inputErr, pendingParent.Release(ctx))
+					}
 					if err := c.demandDelegatedParent(ctx, pendingParent); err != nil {
 						if partCanReselect(err) {
 							if stuck := retry(err); stuck != nil {
@@ -402,7 +428,10 @@ func (c *Cache) demandPart(ctx context.Context, res AnyResult, address Persisted
 							}
 							continue
 						}
-						return errors.Join(demand.causes(), err)
+						if callForUnavailableInput(ctx, key, err) {
+							continue
+						}
+						return errors.Join(demand.causes(), err, callErr)
 					}
 					continue
 				}
@@ -414,13 +443,19 @@ func (c *Cache) demandPart(ctx context.Context, res AnyResult, address Persisted
 						ranCall = true
 						c.partsWithoutSource.count("call_run")
 						callCtx, endCall := profDemandStep(ctx, "call")
-						callErr = c.runCallForPart(callCtx, res, key)
+						callErr = c.runCallForPart(callCtx, res, key, "no operation makes it")
 						endCall(callErr)
 						if callErr == nil {
 							continue
 						}
 					}
 					return errors.Join(fmt.Errorf("%w: %s", ErrUnavailablePart, key), demand.causes(), callErr)
+				}
+				if inputErr != nil {
+					// The call ran for the part of an input that the operation
+					// needs, and no source came of it. The operation is not run
+					// again: it would demand every level below it once more.
+					return errors.Join(demand.causes(), inputErr)
 				}
 				decideCtx, endDecide := profDemandStep(ctx, "decide")
 				err = c.runLazyOperationDecision(decideCtx, res, address, route, demand)
@@ -432,7 +467,10 @@ func (c *Cache) demandPart(ctx context.Context, res AnyResult, address Persisted
 					continue
 				}
 				if err != nil {
-					return errors.Join(demand.causes(), err)
+					if callForUnavailableInput(ctx, key, err) {
+						continue
+					}
+					return errors.Join(demand.causes(), err, callErr)
 				}
 			}
 		}})
@@ -790,12 +828,14 @@ func (c *Cache) RecordRerunsNoOffers() uint64 {
 }
 
 // runCallForPart runs again the call that made res, for res's part key that
-// no source supplies and no operation of res makes: another engine sent the
-// value without the part, and its offer of the part is gone or failed. From
-// now until the part is complete, a lookup passes res by (servableLocked), so
-// the call computes its value here, as on an engine that never had res, and
-// that value, evaluated, is a ready source of the part for res.
-func (c *Cache) runCallForPart(ctx context.Context, res AnyResult, key string) error {
+// no source supplies and that res cannot make: another engine sent the value
+// without the part, and its offer of the part is gone or failed, and either no
+// operation of res makes the part, or the operation needs a part of an input
+// that is unavailable in turn. why says which. From now until the part is
+// complete, a lookup passes res by (servableLocked), so the call computes its
+// value here, as on an engine that never had res, and that value, evaluated,
+// is a ready source of the part for res.
+func (c *Cache) runCallForPart(ctx context.Context, res AnyResult, key, why string) error {
 	row := res.cacheSharedResult()
 	frame := row.loadResultCall()
 	if frame == nil {
@@ -831,6 +871,7 @@ func (c *Cache) runCallForPart(ctx context.Context, res AnyResult, key string) e
 		"entry", uint64(row.id),
 		"field", frame.Field,
 		"part", key,
+		"why", why,
 		"kept_parts", kept,
 		"merged_dependents", dependents,
 		"merged_dependents_more", more)
@@ -889,8 +930,11 @@ func (p *partsWithoutSource) count(reason string) {
 // PartsWithoutSource returns how many parts work read with no source over
 // the cache's life, by reason: those an operation of the value made again,
 // by why no source served them (no_offer, download_failed,
-// offer_unavailable, holder_busy), and call_run for those with no such
-// operation, whose call ran again. It is nil when there were none.
+// offer_unavailable, holder_busy), call_run for those with no such
+// operation, whose call ran again, and call_run_input for those whose
+// operation or delegated parent needed a part of an input that was
+// unavailable, so that the value's own call ran again. It is nil when there
+// were none.
 func (c *Cache) PartsWithoutSource() map[string]uint64 {
 	c.partsWithoutSource.mu.Lock()
 	defer c.partsWithoutSource.mu.Unlock()
