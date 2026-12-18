@@ -1382,7 +1382,7 @@ func (GeneratorsSuite) TestWorkspaceGenerateNarrowsToRequestedModule(ctx context
 func (GeneratorsSuite) TestWorkspaceGenerateSkipsBrokenMain(ctx context.Context, t *testctx.T) {
 	c := connect(ctx, t)
 
-	base := workspaceFixture(t, c, "generators-broken-entrypoint")
+	base := workspaceFixture(t, c, "generators-broken-main")
 
 	t.Run("listing enumerates healthy generators despite a broken main", func(ctx context.Context, t *testctx.T) {
 		listed := base.
@@ -2246,14 +2246,14 @@ name = "foo"
 	require.False(t, nested, "export must not prefix the module directory twice")
 }
 
-// generatorViewWorkspace connects a client to a checkout that installs a module
-// with source as its entrypoint, and returns the ID of its current workspace.
+// generatorViewWorkspace connects a client to a workspace whose main module
+// uses the supplied source. It returns the client and the workspace ID.
 func generatorViewWorkspace(ctx context.Context, t *testctx.T, source string, files map[string]string) (*dagger.Client, string) {
 	t.Helper()
 	workdir := t.TempDir()
 	initGitRepo(ctx, t, workdir)
 	all := map[string]string{
-		"dagger.toml":             "[modules.view]\nsource = \"./view\"\nentrypoint = true\n",
+		"dagger.toml":             "[modules.view]\nsource = \"./view\"\nmain = true\n",
 		"view/dagger-module.toml": "name = \"view\"\nengineVersion = \"v1.0.0\"\n[runtime]\nsource = \"dang\"\n",
 		"view/main.dang":          source,
 	}

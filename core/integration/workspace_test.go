@@ -103,7 +103,7 @@ func (WorkspaceSuite) TestSingleQueryWorkspaceModuleLoadingSkipsUnreferencedBrok
 func (WorkspaceSuite) TestSingleQueryCoreRootFieldSkipsBrokenMain(ctx context.Context, t *testctx.T) {
 	c := connect(ctx, t)
 
-	base := workspaceFixture(t, c, "generators-broken-entrypoint")
+	base := workspaceFixture(t, c, "generators-broken-main")
 
 	out, err := base.With(daggerQuery(`{ blob(name: "probe.txt", contents: "aGVsbG8=") { contents } }`)).Stdout(ctx)
 	require.NoError(t, err)
@@ -409,7 +409,7 @@ func (WorkspaceSuite) TestWorkspaceWorktreePlainParity(ctx context.Context, t *t
 func (WorkspaceSuite) TestMainWithFieldHidden(ctx context.Context, t *testctx.T) {
 	c := connect(ctx, t)
 
-	base := workspaceFixture(t, c, "workspace-entrypoint")
+	base := workspaceFixture(t, c, "workspace-main")
 
 	t.Run("dagger functions omits with", func(ctx context.Context, t *testctx.T) {
 		out, err := base.With(daggerFunctions()).Stdout(ctx)

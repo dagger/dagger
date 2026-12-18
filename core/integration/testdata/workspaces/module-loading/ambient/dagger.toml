@@ -1,6 +1,6 @@
 [modules.ci]
 source = ".dagger/modules/ci"
-entrypoint = true
+main = true
 
 [modules.lint]
 source = ".dagger/modules/lint"

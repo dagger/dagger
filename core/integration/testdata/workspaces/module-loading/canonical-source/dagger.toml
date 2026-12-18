@@ -1,7 +1,7 @@
 [modules.real]
 source = ".dagger/modules/app"
-entrypoint = true
+main = true
 
 [modules.canonical]
 source = "./.dagger/modules/app"
-entrypoint = true
+main = true
