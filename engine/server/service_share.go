@@ -163,7 +163,7 @@ func sharedEndpoints(eps []core.NamedEndpoint, names []string) ([]core.NamedEndp
 			return nil, fmt.Errorf("cannot share imported endpoint %q", ep.Name)
 		}
 		if len(names) == 0 && ep.Endpoint.EffectiveTCPPort() == nil {
-			return nil, fmt.Errorf("endpoint %q has no TCP binding: select the endpoints to share with --endpoint", ep.Name)
+			return nil, fmt.Errorf("endpoint %q has no TCP binding: select the endpoints to share with --only-endpoint", ep.Name)
 		}
 		selected = append(selected, ep)
 	}

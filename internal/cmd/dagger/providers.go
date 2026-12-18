@@ -1,15 +1,11 @@
 package daggercmd
 
 import (
-	"bytes"
 	"cmp"
 	"errors"
-	"fmt"
-	"os"
 	"strings"
 
 	"github.com/dagger/dagger/engine/client"
-	"github.com/dagger/dagger/internal/userconfig"
 	toml "github.com/pelletier/go-toml"
 	"github.com/spf13/pflag"
 )
@@ -20,9 +16,9 @@ var useProviderSettings bool
 func installProviderFlags(parent *pflag.FlagSet) {
 	flags := pflag.NewFlagSet(string(maySelectProviders), pflag.ContinueOnError)
 	flags.StringVar(&providerFlags.Secret, "secret-provider", "", "Resolve one secret scheme with a trusted provider (SCHEME=ADDRESS)")
-	flags.StringVar(&providerFlags.Mac, "mac-provider", "", "Run Mac commands on a trusted provider at `socket` (FINGERPRINT::NAME, unix:///path or unencrypted tcp://host:port)")
-	flags.StringVar(&providerFlags.GitAuth, "git-auth-provider", "", "Get Git HTTP credentials from a trusted `socket` (FINGERPRINT::NAME, unix:///path or unencrypted tcp://host:port)")
-	flags.StringVar(&providerFlags.RegistryAuth, "registry-auth-provider", "", "Get registry credentials from a trusted `socket` (FINGERPRINT::NAME, unix:///path or unencrypted tcp://host:port)")
+	flags.StringVar(&providerFlags.Mac, "mac-provider", "", "Run Mac commands on a trusted provider at `socket` (PEER::NAME, unix:///path or unencrypted tcp://host:port)")
+	flags.StringVar(&providerFlags.GitAuth, "git-auth-provider", "", "Get Git HTTP credentials from a trusted `socket` (PEER::NAME, unix:///path or unencrypted tcp://host:port)")
+	flags.StringVar(&providerFlags.RegistryAuth, "registry-auth-provider", "", "Get registry credentials from a trusted `socket` (PEER::NAME, unix:///path or unencrypted tcp://host:port)")
 	setFlagSetCapabilities(flags, maySelectProviders)
 	parent.AddFlagSet(flags)
 }
@@ -35,7 +31,11 @@ func applyProviderDefaults(params *client.Params) error {
 		}
 		return nil
 	}
-	cfg, err := readProviderDefaults(userconfig.Path())
+	doc, err := readSharingConfig()
+	if err != nil {
+		return err
+	}
+	cfg, err := readProviderDefaults(doc)
 	if err != nil {
 		return err
 	}
@@ -44,33 +44,31 @@ func applyProviderDefaults(params *client.Params) error {
 	p.Mac = cmp.Or(providerFlags.Mac, p.Mac, cfg.Mac)
 	p.GitAuth = cmp.Or(providerFlags.GitAuth, p.GitAuth, cfg.GitAuth)
 	p.RegistryAuth = cmp.Or(providerFlags.RegistryAuth, p.RegistryAuth, cfg.RegistryAuth)
+	scheme, secret, _ := strings.Cut(p.Secret, "=")
+	for _, addr := range []*string{&p.Mac, &p.GitAuth, &p.RegistryAuth, &secret} {
+		if owner, name, ok := splitPeerAddress(*addr); ok {
+			id, err := lookupPeer(doc, owner)
+			if err != nil {
+				return err
+			}
+			*addr = id + "::" + name
+		}
+	}
+	if secret != "" {
+		p.Secret = scheme + "=" + secret
+	}
 	return p.Validate()
 }
 
-// Only read the user file. A workspace cannot select a provider. Ignore
-// unrelated settings, but never fall back after a misspelled provider key.
-func readProviderDefaults(path string) (client.DefaultProviders, error) {
+// Ignore unrelated settings, but never fall back after a misspelled provider key.
+func readProviderDefaults(doc *toml.Tree) (client.DefaultProviders, error) {
 	var p client.DefaultProviders
-	data, err := os.ReadFile(path)
-	if errors.Is(err, os.ErrNotExist) {
-		return p, nil
-	}
-	if err != nil {
-		return p, fmt.Errorf("read provider config: %w", err)
-	}
-	doc, err := toml.LoadBytes(data)
-	if err != nil {
-		if !bytes.Contains(data, []byte("providers")) {
-			return p, nil
-		}
-		return p, fmt.Errorf("invalid provider config in %s", path)
-	}
-	if doc.Get("providers") == nil {
+	if doc == nil || doc.Get("providers") == nil {
 		return p, nil
 	}
 	table, ok := doc.Get("providers").(*toml.Tree)
 	if !ok || toml.NewDecoder(strings.NewReader(table.String())).Strict(true).Decode(&p) != nil {
-		return p, fmt.Errorf("invalid [providers] in %s: expected mac, git-auth, registry-auth or secret", path)
+		return p, errors.New("invalid [providers] in config.toml: expected mac, git-auth, registry-auth or secret")
 	}
 	return p, nil
 }

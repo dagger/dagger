@@ -51,7 +51,7 @@ func TestServiceShareEndpointSelection(t *testing.T) {
 	}
 	eps[1].Endpoint = core.NewServiceEndpoint(&core.Socket{Kind: core.SocketKindServiceUnix, Path: "/run/admin.sock"})
 	_, err = sharedEndpoints(eps, nil)
-	require.ErrorContains(t, err, "--endpoint")
+	require.ErrorContains(t, err, "--only-endpoint")
 	selected, err = sharedEndpoints(eps, []string{"admin"})
 	require.NoError(t, err)
 	require.Equal(t, eps[1:], selected)

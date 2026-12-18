@@ -56,21 +56,27 @@ This opens the forwarded TCP ports on all host interfaces. Dagger still prints a
 
 Alice and Bob use the same trusted Dagger Engine. Alice wants Bob to test her `web` service. Bob does not need a copy of Alice's workspace.
 
-Bob runs `dagger identity` and gives Alice the public fingerprint. Alice checks that the fingerprint belongs to Bob and sets `BOB` to that value. She shares only the endpoint named `tcp-8080`.
+Alice and Bob each run `dagger identity` and verify each other's public IDs.
+Alice adds the [peer alias](../config/user.mdx#peer-aliases) `bob` to her user configuration.
+Bob adds the alias `alice` to his.
+
+Alice shares only the `tcp-8080` endpoint.
 
 ```shell
-dagger share web --as preview --endpoint tcp-8080 --allow-peer "$BOB"
+dagger share web --only-endpoint tcp-8080 --allow-peer bob
 ```
 
-Alice sends Bob the command that Dagger prints. It includes Alice's public fingerprint and the name she chose.
+By default, the share takes the service name. Use `--as preview` to give it a different name.
+Alice can send Bob the command that Dagger prints. It includes her full public ID.
+Bob can also use his alias for Alice.
 
 ```shell
-dagger start "${ALICE}::preview"
+dagger start alice::web
 ```
 
 Bob opens the local address that Dagger prints. His CLI opens a TCP tunnel to Alice's running service. He can press Ctrl+C to close the tunnel. When Alice stops `dagger share`, the engine closes active connections and blocks new connections. Bob’s CLI exits and releases the local port.
 
-Repeat `--endpoint` to share several endpoints. If all endpoints have TCP bindings, you can omit `--endpoint` to share them all. If any endpoint has no TCP binding, specify each endpoint to share. Only endpoints with TCP bindings are available through `dagger start`. The command rejects endpoints that require IP forwarding, including UDP. Anyone with Bob's private key can use the share. Keep [private keys](../config/user.mdx#client-identity) separate.
+Repeat `--only-endpoint` to share several endpoints. If all endpoints have TCP bindings, you can omit `--only-endpoint` to share them all. If any endpoint has no TCP binding, specify each endpoint to share. Only endpoints with TCP bindings are available through `dagger start`. The command rejects endpoints that require IP forwarding, including UDP. Anyone with Bob's private key can use the share. Keep [private keys](../config/user.mdx#client-identity) separate.
 
 ## Use a server already running on the host {#host-to-container-networking}
 

@@ -16,5 +16,5 @@ func TestShareCommand(t *testing.T) {
 	require.Equal(t, []string{"Service"}, commandArtifactTypes(cmd))
 	require.NoError(t, validateFlagCapabilities(root, []string{"share", "web", "--engine=cloud", "-W", "."}))
 	require.ErrorContains(t, runShare(cmd, []string{"web"}), "--allow-peer")
-	require.ErrorContains(t, startSharedService(t.Context(), "sha256:bad::web"), "FINGERPRINT")
+	require.ErrorContains(t, startSharedService(t.Context(), "sha256:bad::web"), "invalid peer ID")
 }

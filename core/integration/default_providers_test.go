@@ -156,16 +156,19 @@ export NO_COLOR=1
 studio=$(XDG_STATE_HOME=/studio dagger identity)
 export XDG_STATE_HOME=/ci DAGGER_CONFIG=/ci.toml
 ci=$(dagger identity)
-XDG_STATE_HOME=/studio DAGGER_CONFIG=/studio.toml dagger --progress plain -m core share providers --as providers --endpoint mac --allow-peer "$ci" >/tmp/share 2>&1 &
+printf '[peers]\nci="%s"\n' "$ci" >/studio.toml
+printf '[peers]\nstudio="%s"\n' "$studio" >/ci.toml
+XDG_STATE_HOME=/studio DAGGER_CONFIG=/studio.toml dagger --progress plain -m core share host-providers --only-endpoint mac --allow-peer ci >/tmp/share 2>&1 &
 publisher=$!
 trap 'cat /tmp/share /tmp/mac 2>/dev/null || true; kill $publisher 2>/dev/null || true' EXIT
 for i in $(seq 1 45); do
   kill -0 $publisher
-  grep -q 'Sharing providers' /tmp/share && break
+  grep -q 'Sharing host-providers' /tmp/share && break
   sleep 1
 done
-grep -q 'Sharing providers (mac)' /tmp/share
-if timeout 30 dagger --progress plain --mac-provider "$studio::providers" -m core api query --doc=/mac.graphql >/tmp/mac 2>&1; then exit 1; fi
+grep -q 'Sharing host-providers (mac) with ci' /tmp/share
+grep -F "dagger --mac-provider $studio::host-providers check" /tmp/share
+if timeout 30 dagger --progress plain --mac-provider studio::host-providers -m core api query --doc=/mac.graphql >/tmp/mac 2>&1; then exit 1; fi
 grep -F 'no matching [[machines]] in /studio.toml' /tmp/mac
 kill -TERM $publisher
 wait $publisher || true
@@ -220,7 +223,7 @@ func (ServiceSuite) TestSharedSecretProvider(ctx context.Context, t *testctx.T) 
 export NO_COLOR=1 XDG_STATE_HOME=/ci ROLE=ci
 ci=$(dagger identity)
 owner=$(XDG_STATE_HOME=/vault dagger identity)
-XDG_STATE_HOME=/vault ROLE=bastion dagger --progress plain -m core share providers --as vault --endpoint secrets --allow-secret op://team/ci/token --allow-peer "$ci" >/tmp/share 2>&1 &
+XDG_STATE_HOME=/vault ROLE=bastion dagger --progress plain -m core share host-providers --as vault --only-endpoint secrets --allow-secret op://team/ci/token --allow-peer "$ci" >/tmp/share 2>&1 &
 publisher=$!
 trap 'cat /tmp/share /tmp/ok /tmp/denied 2>/dev/null || true; kill $publisher 2>/dev/null || true' EXIT
 for i in $(seq 1 45); do

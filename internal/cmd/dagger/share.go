@@ -2,6 +2,7 @@ package daggercmd
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -18,9 +19,12 @@ import (
 	"github.com/spf13/cobra"
 )
 
+const hostProvidersName = "host-providers"
+
 var shareCmd = &cobra.Command{
-	Use:     "share MATRIX|LINK --as NAME --allow-peer FINGERPRINT",
+	Use:     "share MATRIX|LINK --allow-peer PEER [--as NAME]",
 	Short:   "Give one peer access to a service on the same engine until you stop this command",
+	Example: "  dagger share web --allow-peer bob\n  dagger -m core share host-providers --only-endpoint mac --allow-peer ci",
 	GroupID: "daily",
 	Args:    cobra.ExactArgs(1),
 	RunE:    runShare,
@@ -28,27 +32,48 @@ var shareCmd = &cobra.Command{
 
 func init() {
 	flags := shareCmd.Flags()
-	flags.String("as", "", "Name for the shared service")
-	flags.String("allow-peer", "", "Recipient fingerprint from dagger identity")
+	flags.String("as", "", "Shared name (defaults to the service name)")
+	flags.String("allow-peer", "", "Recipient alias from [peers] or ID from dagger identity")
 	flags.StringArray("allow-secret", nil, "Allow an exact op:// reference on the secrets endpoint (repeat for more)")
-	flags.StringArray("endpoint", nil, "Share only this named endpoint (repeat for more, required for providers and endpoints without TCP bindings)")
+	flags.StringArray("only-endpoint", nil, "Share only this endpoint (repeat for more, required for host providers and endpoints without TCP bindings)")
+	// Keep commands from the first preview working.
+	flags.StringArray("endpoint", nil, "")
+	_ = flags.MarkHidden("endpoint")
 }
 
 func runShare(cmd *cobra.Command, args []string) error {
 	name, _ := cmd.Flags().GetString("as")
-	peer, _ := cmd.Flags().GetString("allow-peer")
-	endpoints, _ := cmd.Flags().GetStringArray("endpoint")
-	if name == "" || !clientidentity.ValidFingerprint(peer) {
-		return errors.New("provide --as NAME and --allow-peer with the recipient's dagger identity fingerprint")
+	recipient, _ := cmd.Flags().GetString("allow-peer")
+	if recipient == "" {
+		return errors.New("use --allow-peer to specify the recipient's alias or peer ID")
+	}
+	peer, err := resolvePeer(recipient)
+	if err != nil {
+		return err
+	}
+	endpoints, _ := cmd.Flags().GetStringArray("only-endpoint")
+	if cmd.Flags().Changed("endpoint") {
+		if cmd.Flags().Changed("only-endpoint") {
+			return errors.New("cannot combine --endpoint and --only-endpoint")
+		}
+		endpoints, _ = cmd.Flags().GetStringArray("endpoint")
+	}
+	if isCoreModuleSelected() {
+		if args[0] != hostProvidersName && args[0] != "providers" {
+			return errors.New("use -m core share host-providers to share host providers")
+		}
+		if len(endpoints) == 0 {
+			return errors.New("select each host provider to share with --only-endpoint")
+		}
 	}
 	params, err := artifactClientParams(client.Params{SkipWorkspaceModules: true}, args)
 	if err != nil {
 		return err
 	}
 	refs, _ := cmd.Flags().GetStringArray("allow-secret")
-	sharesSecrets := isCoreModuleSelected() && args[0] == "providers" && slices.Contains(endpoints, "secrets")
+	sharesSecrets := isCoreModuleSelected() && slices.Contains(endpoints, "secrets")
 	if sharesSecrets != (len(refs) > 0) {
-		return errors.New("use --allow-secret with -m core share providers --endpoint secrets")
+		return errors.New("use --allow-secret with -m core share host-providers --only-endpoint secrets")
 	}
 	if err := client.ValidateSharedSecrets(refs); err != nil {
 		return err
@@ -61,9 +86,13 @@ func runShare(cmd *cobra.Command, args []string) error {
 	// The recipient needs the address while this command is still running.
 	out := cmd.OutOrStdout()
 	return withArtifactEngine(cmd.Context(), params, func(ctx context.Context, c *client.Client) error {
-		id, err := serviceToShare(ctx, c, cmd, args)
+		id, defaultName, err := serviceToShare(ctx, c, cmd, args)
 		if err != nil {
 			return err
+		}
+		name := cmp.Or(name, defaultName)
+		if !client.ValidShareName(name) {
+			return errors.New("use --as to specify a name with up to 63 lowercase letters, digits or internal hyphens")
 		}
 		data, err := json.Marshal(engine.ShareServiceRequest{ServiceID: string(id), Name: name, AllowPeer: peer, Endpoints: endpoints})
 		if err != nil {
@@ -86,19 +115,8 @@ func runShare(cmd *cobra.Command, args []string) error {
 		if err := json.NewDecoder(resp.Body).Decode(&granted); err != nil {
 			return err
 		}
-		fmt.Fprintf(out, "Sharing %s (%s) with %s\n", name, strings.Join(granted.Endpoints, ", "), peer)
-		if isCoreModuleSelected() {
-			for _, endpoint := range granted.Endpoints {
-				if endpoint == "secrets" {
-					fmt.Fprintf(out, "  --secret-provider op=%s::%s\n", granted.Owner, name)
-					continue
-				}
-				fmt.Fprintf(out, "  --%s-provider %s::%s\n", endpoint, granted.Owner, name)
-			}
-		} else if granted.Tunnel {
-			fmt.Fprintf(out, "Run on the recipient machine\n  dagger start %s::%s\n", granted.Owner, name)
-		} else {
-			fmt.Fprintf(out, "Shared service address: %s::%s\n", granted.Owner, name)
+		if err := printShare(out, granted, name, recipient, isCoreModuleSelected()); err != nil {
+			return err
 		}
 		_, err = io.Copy(io.Discard, resp.Body)
 		if ctx.Err() != nil {
@@ -111,10 +129,51 @@ func runShare(cmd *cobra.Command, args []string) error {
 	})
 }
 
+func printShare(out io.Writer, granted engine.ServiceShare, name, recipient string, providers bool) error {
+	owner, err := clientidentity.PeerID(granted.Owner)
+	if err != nil {
+		return err
+	}
+	if clientidentity.ValidFingerprint(recipient) {
+		recipient, err = clientidentity.PeerID(recipient)
+		if err != nil {
+			return err
+		}
+	}
+	for _, ep := range granted.Endpoints {
+		if !client.ValidShareName(ep) {
+			return errors.New("invalid endpoint in share response")
+		}
+	}
+	fmt.Fprintf(out, "Sharing %s (%s) with %s\n", name, strings.Join(granted.Endpoints, ", "), recipient)
+	address := owner + "::" + name
+	if providers {
+		var flags []string
+		for _, endpoint := range granted.Endpoints {
+			if endpoint == "secrets" {
+				flags = append(flags, "--secret-provider op="+address)
+			} else {
+				flags = append(flags, "--"+endpoint+"-provider "+address)
+			}
+		}
+		fmt.Fprintf(out, "Run on the recipient machine\n  dagger %s check\n", strings.Join(flags, " "))
+	} else if granted.Tunnel {
+		fmt.Fprintf(out, "Run on the recipient machine\n  dagger start %s\n", address)
+	} else {
+		fmt.Fprintf(out, "Shared service address: %s\n", address)
+	}
+	fmt.Fprintln(out, "Press Ctrl+C to stop sharing.")
+	return nil
+}
+
 func startSharedService(ctx context.Context, address string) error {
-	owner, name, _ := strings.Cut(address, "::")
-	if !clientidentity.ValidFingerprint(owner) || name == "" {
-		return errors.New("expected FINGERPRINT::NAME")
+	peer, name, ok := splitPeerAddress(address)
+	if !ok || !client.ValidShareName(name) {
+		return errors.New("expected PEER::NAME")
+	}
+	owner, err := resolvePeer(peer)
+	if err != nil {
+		return err
 	}
 	if _, err := clientidentity.Load(); err != nil {
 		return err
@@ -153,37 +212,36 @@ func startSharedService(ctx context.Context, address string) error {
 	})
 }
 
-func serviceToShare(ctx context.Context, c *client.Client, cmd *cobra.Command, args []string) (core.ID, error) {
+func serviceToShare(ctx context.Context, c *client.Client, cmd *cobra.Command, args []string) (core.ID, string, error) {
 	if isCoreModuleSelected() {
-		if args[0] != "providers" {
-			return "", errors.New("use -m core share providers to share host providers")
-		}
-		if !cmd.Flags().Changed("endpoint") {
-			return "", errors.New("select each host provider to share with --endpoint")
-		}
-		return core.NewQuery(c.Dagger()).Host().Providers().ID(ctx)
+		id, err := core.NewQuery(c.Dagger()).Host().Providers().ID(ctx)
+		return id, hostProvidersName, err
 	}
 	dag := c.Dagger()
 	ws := core.NewQuery(dag).CurrentWorkspace()
 	all, err := commandArtifactsWithFlags(ctx, dag, ws, cmd, args, true)
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	services, err := commandArtifactTargets(ctx, dag, ws, cmd, all)
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	ctx = artifactExecutionContext(ctx)
 	results, err := evaluateArtifacts(ctx, dag, services, false, 0)
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	if err := artifactResultErrors(results); err != nil {
-		return "", err
+		return "", "", err
 	}
 	if len(results) != 1 || results[0].Value == nil || results[0].Value.Type != "Service" {
-		return "", errors.New("select exactly one service to share")
+		return "", "", errors.New("select exactly one service to share")
 	}
 
-	return results[0].Value.ID, nil
+	var name string
+	if path := results[0].Artifact.Path; len(path) > 0 {
+		name = cliName(path[len(path)-1])
+	}
+	return results[0].Value.ID, name, nil
 }

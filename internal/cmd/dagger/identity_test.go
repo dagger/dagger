@@ -46,7 +46,7 @@ func TestIdentityCommand(t *testing.T) {
 	require.NoError(t, os.WriteFile(path, pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der}), 0600))
 	first, err := run()
 	require.NoError(t, err)
-	require.Equal(t, "sha256:feG6zZ-fmjaIgD2LEq9ONTb-IXaBkNtZSw2WyZODxUg\n", first)
+	require.Equal(t, "PXQ3VTM-7T6NDNE-CEAHWFR-FL2OGU7-3P4ILWQ-GINWWKY-LBWLMTE-4DYVEAG\n", first)
 	same, err := run()
 	require.NoError(t, err)
 	require.Equal(t, first, same)
