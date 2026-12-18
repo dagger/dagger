@@ -1544,6 +1544,8 @@ func renewalRequest(deadline time.Duration) *dagql.RenewalRequest {
 
 // A read that needs fresh addresses gets the service's, or unavailable when
 // the service has none, errs, or does not answer within the read's deadline.
+// The request that failed is logged, with the renewal key and the blob the
+// read needed and nothing else; an answer that the service has none is not.
 func TestRenewal(t *testing.T) {
 	blob := digest.FromString("blob")
 	for _, tc := range []struct {
@@ -1551,6 +1553,7 @@ func TestRenewal(t *testing.T) {
 		deadline time.Duration
 		answer   func(t *testing.T, renew protocol.Envelope) *protocol.Envelope
 		want     dagql.RenewalReply
+		failedAs string
 	}{
 		{
 			name:     "renewed",
@@ -1580,18 +1583,31 @@ func TestRenewal(t *testing.T) {
 				require.NoError(t, err)
 				return &env
 			},
-			want: dagql.RenewalReply{Unavailable: true},
+			want:     dagql.RenewalReply{Unavailable: true},
+			failedAs: "renew: no",
+		},
+		{
+			name:     "wrong reply type",
+			deadline: 10 * time.Second,
+			answer: func(t *testing.T, renew protocol.Envelope) *protocol.Envelope {
+				env, err := protocol.NewEnvelope(1, renew.ID, protocol.TypeMerged, protocol.Merged{})
+				require.NoError(t, err)
+				return &env
+			},
+			want:     dagql.RenewalReply{Unavailable: true},
+			failedAs: "unexpected reply type",
 		},
 		{
 			name:     "deadline",
 			deadline: 20 * time.Millisecond,
 			answer:   func(*testing.T, protocol.Envelope) *protocol.Envelope { return nil },
 			want:     dagql.RenewalReply{Unavailable: true},
+			failedAs: "deadline exceeded",
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			adapter := newFakeAdapter()
-			s, conn := testSession(t, adapter)
+			s, conn, logs := loggedSession(t, adapter)
 			s.go_(s.renewals)
 			req := renewalRequest(tc.deadline)
 			adapter.renewals <- req
@@ -1604,6 +1620,24 @@ func TestRenewal(t *testing.T) {
 			reply := <-adapter.replies
 			tc.want.ID, tc.want.Chain = req.ID, req.Chain
 			require.Equal(t, tc.want, reply)
+
+			// The log line is written before the read is answered.
+			failed := logs.lines(t, "remote cache: renew failed")
+			if tc.failedAs == "" {
+				require.Empty(t, failed)
+				return
+			}
+			require.Len(t, failed, 1)
+			line := failed[0]
+			require.Equal(t, "WARN", line["level"])
+			require.Equal(t, "12/fs", line["renewal_key"])
+			require.Equal(t, req.NeededBlob.String(), line["needed_blob"])
+			require.Contains(t, line["error"], tc.failedAs)
+			var keys []string
+			for key := range line {
+				keys = append(keys, key)
+			}
+			require.ElementsMatch(t, []string{"time", "level", "msg", "renewal_key", "needed_blob", "error"}, keys, "the line holds no address")
 		})
 	}
 }
@@ -1657,7 +1691,7 @@ func TestRenewalTimingOutBehindTheWriterKeepsTheSession(t *testing.T) {
 // When the connection drops, the engine's requests in flight fail at once.
 func TestRequestsFailWhenTheConnectionDrops(t *testing.T) {
 	adapter := newFakeAdapter()
-	s, conn := testSession(t, adapter)
+	s, conn, logs := loggedSession(t, adapter)
 	s.go_(s.renewals)
 	adapter.renewals <- renewalRequest(time.Minute)
 	conn.next(t)
@@ -1668,6 +1702,28 @@ func TestRequestsFailWhenTheConnectionDrops(t *testing.T) {
 	case <-time.After(10 * time.Second):
 		t.Fatal("the renewal did not fail")
 	}
+	require.Empty(t, logs.lines(t, "remote cache: renew failed"), "a session that ended is not logged as the service failing")
+}
+
+// A read that gives up before its deadline, as one does when the value it
+// reads is no longer needed, leaves no log line: the service did not fail.
+func TestRenewalGivenUpByTheReadIsNotLogged(t *testing.T) {
+	adapter := newFakeAdapter()
+	s, conn, logs := loggedSession(t, adapter)
+	s.go_(s.renewals)
+	done := make(chan struct{})
+	req := renewalRequest(time.Minute)
+	req.Done = done
+	adapter.renewals <- req
+	conn.next(t)
+	close(done)
+	select {
+	case reply := <-adapter.replies:
+		require.True(t, reply.Unavailable)
+	case <-time.After(10 * time.Second):
+		t.Fatal("the renewal did not give up")
+	}
+	require.Empty(t, logs.lines(t, "remote cache: renew failed"))
 }
 
 // Run returns promptly when cancelled, while it waits to reconnect and while
