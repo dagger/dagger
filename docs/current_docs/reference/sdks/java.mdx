@@ -165,7 +165,7 @@ SCOPE                        SDK   TARGET
 .dagger/modules/build-tools  java  ./.dagger/modules/build-env
 ```
 
-The Java SDK finds the nearest `pom.xml` at or above the current directory. By default the CLI chooses the deepest matching scope across SDKs. Specify `--sdk java` to resolve a tie. Supply an explicit local path or a module address such as a Git reference. An installed name alone won't work.
+The Java SDK finds the nearest `pom.xml` at or above the current directory. By default, `client add` chooses the deepest enclosing scope across SDKs. Specify `--sdk java` to resolve a tie. Supply an explicit local path or a module address such as a Git reference. An installed name alone won't work.
 
 `client add` records `clients = ["./.dagger/modules/build-env"]` in the `build-tools` scope in `dagger.toml`. It leaves dependencies out of `dagger-module.toml`.
 
@@ -199,14 +199,21 @@ dagger generate -y
 dagger api call build-tools build-path
 ```
 
-Local clients load a target in the calling module's tree. Include `build-env` in the same repository when releasing this example. A Git client loads the commit resolved at generation time. Use client update to refresh the selected target's lock entries and regenerate. Omit the target to update all clients in the current scope. Use `--all` with `list` or `update` to cover every scope.
+Local clients load a target in the calling module's tree. Include `build-env` in the same repository when releasing this example. A Git client loads the commit resolved at generation time.
+
+Check the `SCOPE` and `TARGET` columns before updating. Both `client list` and `client update` select every scope that contains the current directory, including parent scopes. Use `--all` to include every scope in the workspace. In either case, `--sdk java` limits the selection to Java scopes.
+
+Pass the exact `TARGET` from `list` to update that client in every selected scope that records it. Omit the target to update all clients in the selected scopes. Dagger refreshes only the `dagger.lock` pins reachable from the selected remote targets. Local paths have no pin.
+
+In each affected scope, the Java SDK regenerates the sources under `clients/` and its profiles in `pom.xml`. For modules, it also rewrites `dagger-module.toml` and the Java and Dang entrypoints and checksums under `src/generated/`.
 
 ```shell
 cd .dagger/modules/build-tools
+dagger module client list --sdk java
 dagger module client update ./.dagger/modules/build-env --sdk java -y
 ```
 
-To remove the dependency, first delete `buildPath` and its static import so the module compiles without the client. From the same module directory, use the exact `TARGET` from `list`. Removal regenerates the scope and drops the `dagger-clients` profile with the last client.
+To remove the dependency, first delete `buildPath` and its static import so the module compiles without the client. From the same module directory, use the exact `TARGET` from `list`. `client rm` selects the deepest enclosing scope that records that target. Removal regenerates that scope and drops the `dagger-clients` profile with the last client.
 
 ```shell
 dagger module client rm ./.dagger/modules/build-env --sdk java -y
@@ -547,7 +554,13 @@ Supply a secret through a provider. For example, with `API_TOKEN` set in the cal
 dagger api call build-tools verify-token --token=env://API_TOKEN
 ```
 
-Other providers include `file://./token.txt`, `cmd://gh auth token` and `op://vault/item/field`. Quote shell arguments containing spaces.
+Keep the token file outside the workspace. The starter copies workspace files into `/src`, including files ignored by Git. `withSecretVariable` protects only the injected value. A separate copy of the file can enter the build cache as plaintext.
+
+```shell
+dagger api call build-tools verify-token --token="file://$HOME/.config/build-tools/token.txt"
+```
+
+Other providers include `cmd://gh auth token` and `op://vault/item/field`. Quote shell arguments containing spaces.
 
 ### Services
 
