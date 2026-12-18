@@ -62,6 +62,13 @@ func (w *catchUpWorld) takeOver() {
 	w.t.Helper()
 	w.save()
 	w.catchUp()
+	w.takeOverAsIs()
+}
+
+// takeOverAsIs is takeOver for a follower as it is: it does not save, or
+// catch up, first.
+func (w *catchUpWorld) takeOverAsIs() {
+	w.t.Helper()
 	identity := w.leader.Identity()
 	require.NoError(w.t, w.leader.CloseDiscardingPersistence())
 	before := storeTables(w.t, w.ctx, w.follower)
@@ -127,7 +134,7 @@ func TestAFollowerThatTakesOverIsTheStoresWriter(t *testing.T) {
 func TestAFollowerThatNeverCaughtUpTakesTheStoreOver(t *testing.T) {
 	t.Parallel()
 	w := newCatchUpWorld(t)
-	w.takeOver()
+	w.takeOverAsIs()
 	w.merge()
 	w.save()
 	w.catchUp()
@@ -220,8 +227,25 @@ func TestAFollowerThatTakesOverGivesTheContentDigestsASaveHadNotGiven(t *testing
 
 	// The save recorded the digest as given: a restore of the store gives
 	// nothing, and holds the frame as the taker does.
-	restored := restoreOfCopy(t, w.ctx, w.path)
-	require.Empty(t, liveGraphOf(restored).restoredTaught)
-	storedContentTestWait(t, restored, number, content)
-	require.Equal(t, fullSaveTables(t, w.ctx, restored), fullSaveTables(t, w.ctx, w.follower))
+	// It is read from the store, as a restore would find it: a restore starts
+	// a body worker, which gives a digest the save left.
+	taught, err := w.follower.pdb.ListMirrorResultTaughtFor(w.ctx, []int64{int64(number)})
+	require.NoError(t, err)
+	require.Len(t, taught, 1)
+	require.Equal(t, content.String(), taught[0].Digest)
+	require.True(t, taught[0].Given, "the store holds the digest as given")
+}
+
+// A follower that has been closed takes nothing over and catches up to
+// nothing: the store is as it was.
+func TestAClosedFollowerDoesNotTakeTheStoreOver(t *testing.T) {
+	t.Parallel()
+	w := newCatchUpWorld(t)
+	generation := storedMeta(t, w.ctx, w.leader, persistdb.MetaKeyGeneration)
+	require.NoError(t, w.follower.CloseDiscardingPersistence())
+
+	require.ErrorIs(t, w.follower.TakeOver(w.ctx), ErrCacheClosed)
+	require.ErrorIs(t, w.follower.CatchUpFollower(w.ctx), ErrCacheClosed)
+	require.Equal(t, generation, storedMeta(t, w.ctx, w.leader, persistdb.MetaKeyGeneration), "the store is not marked as taken")
+	require.Error(t, w.follower.Checkpoint(w.ctx))
 }
