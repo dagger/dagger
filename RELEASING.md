@@ -254,7 +254,16 @@ dagger -W "$W" call elixir-client publish --tag "$ENGINE_VERSION" --hex-api-key 
 dagger -W "$W" -c "rust-client | release $ENGINE_VERSION env://CARGO_REGISTRY_TOKEN"
 ```
 
-- Publish the Java libraries again only when
+- Never publish the Java libraries again while their deployment is
+  `PUBLISHING`: a second upload makes a second deployment of the same version.
+  The report checks `☕ Java SDK` when the deployment is still `PUBLISHING`
+  after 10 minutes, and the Java release log prints
+  `deployment <id> is still PUBLISHING`. The Central Portal finishes that
+  deployment on its own. Check the deployment's state on
+  `https://central.sonatype.com/publishing/deployments`, or with
+  `POST https://central.sonatype.com/api/v1/publisher/status?id=<id>`.
+  Publish the Java libraries again only when no deployment of the version is
+  `PUBLISHING` and
   `https://repo1.maven.org/maven2/io/dagger/dagger-clients-core/<version>/`
   does not exist an hour after the tag push. Maven Central lists a version some
   minutes after the report checks `☕ Java SDK`, and the Central Portal refuses
