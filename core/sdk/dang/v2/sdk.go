@@ -69,16 +69,12 @@ func (Impl) ModuleTypes(
 	}
 	// Run the source from where it is staged, as its calls do, so its
 	// errors name the same files.
-	runner = func(run dangSourceRunner) dangSourceRunner {
-		return func(ctx context.Context, modSrcDir string) (dang.ValueScope, error) {
-			return runStagedDangSource(ctx, src.Self(), modSrcDir, func(ctx context.Context, source stagedDangSource, _ bool) (dang.ValueScope, error) {
-				return run(ctx, source.dir)
-			})
-		}
-	}(runner)
+	stagedRunner := func(ctx context.Context, source stagedDangSource) (dang.ValueScope, error) {
+		return runner(ctx, source.dir)
+	}
 
 	err = typecheckDangModule(ctx, src.Self().ModuleName, func(ctx context.Context) error {
-		_, err := evalDangSource(ctx, query, src, schemaJSONFile, nestedClientMetadata, true /* inert attachables */, nil, scopedMod, true /* for typedefs */, runner, func(ctx context.Context, env dang.ValueScope) ([]byte, error) {
+		_, err := evalDangSource(ctx, query, src, schemaJSONFile, nestedClientMetadata, true /* inert attachables */, nil, scopedMod, true /* for typedefs */, stagedRunner, func(ctx context.Context, env dang.ValueScope) ([]byte, error) {
 			mod, err := initDangModule(ctx, dag, env, src.Self().EngineVersion)
 			if err != nil {
 				return nil, err

@@ -2,7 +2,7 @@ package dangv2
 
 import (
 	"context"
-	"path/filepath"
+	"log/slog"
 
 	lru "github.com/hashicorp/golang-lru/v2"
 
@@ -42,24 +42,38 @@ func (Impl) PrebuildRuntime(ctx context.Context, src dagql.ObjectResult[*core.Mo
 	if err != nil {
 		return err
 	}
+	parsed := false
 	err = modCtx.Self().Mount(ctx, modCtx, func(path string) error {
-		dir, cleanup, err := dangSourceDir(
-			filepath.Join(path, self.SourceSubpath),
-			filepath.Join(path, self.SourceRootSubpath),
-		)
-		if err != nil {
-			return err
-		}
-		defer cleanup()
-		// ModuleTypes reads the types under the module's original name.
-		moduleDeclaredTypeNames(ctx, dir, self.ModuleOriginalName)
+		parsed = prebuildSourceTypes(ctx, path, self)
 		return nil
 	})
 	if err != nil {
 		return err
 	}
-	prebuiltSources.Add(key, struct{}{})
+	if parsed {
+		prebuiltSources.Add(key, struct{}{})
+	}
 	return nil
+}
+
+// prebuildSourceTypes reads the source of src in the directory SourceSubpath
+// of root, the root of the mount of the module's context, and parses it for
+// the module's declared type names, which ModuleTypes reads under the
+// module's original name. It reports whether it parsed the source.
+//
+// The prebuild only warms what the module's load reads next, so a source it
+// cannot read, such as one with a link to a file its context does not have, is
+// left to that load, which reports it to the user: the prebuild logs it and
+// carries on.
+func prebuildSourceTypes(ctx context.Context, root string, src *core.ModuleSource) bool {
+	source, err := stageDangSource(ctx, root, src.SourceSubpath, src.ModuleOriginalName)
+	if err != nil {
+		slog.Debug("prebuild Dang module source", "module", src.ModuleOriginalName, "error", err)
+		return false
+	}
+	defer source.release()
+	moduleDeclaredTypeNames(ctx, source.dir, src.ModuleOriginalName)
+	return true
 }
 
 // prebuiltSources holds the sources PrebuildRuntime has parsed, by their

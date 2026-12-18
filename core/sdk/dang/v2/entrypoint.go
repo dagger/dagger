@@ -67,7 +67,7 @@ func EntrypointModuleTypes(
 		nil,
 		moduleContext,
 		false, /* the entrypoint's own types() builds the typedefs */
-		contract.run,
+		contract.runStaged,
 		func(ctx context.Context, env dang.ValueScope) ([]byte, error) {
 			entrypointName, err := findModuleEntrypoint(env)
 			if err != nil {
@@ -206,7 +206,7 @@ func (r *entrypointRuntime) Call(
 		fnCall,
 		moduleContext,
 		false, /* a function call reads no object directives */
-		contract.run,
+		contract.runStaged,
 		func(ctx context.Context, env dang.ValueScope) ([]byte, error) {
 			entrypointName, err := findModuleEntrypoint(env)
 			if err != nil {
@@ -399,7 +399,7 @@ func evalEntrypointMember(
 		fnCall,
 		mod,
 		false, /* the member reads no object directives */
-		contract.run,
+		contract.runStaged,
 		func(ctx context.Context, env dang.ValueScope) ([]byte, error) {
 			if !contract.declaresMember {
 				return nil, nil
@@ -561,6 +561,12 @@ type entrypointContract struct {
 	// and declaresMember whether the entrypoint declares it.
 	member         string
 	declaresMember bool
+}
+
+// runStaged runs the entrypoint from the directory its source is staged in
+// (see stageDangSource), a directory of regular files the engine owns.
+func (c *entrypointContract) runStaged(ctx context.Context, source stagedDangSource) (dang.ValueScope, error) {
+	return c.run(ctx, source.dir)
 }
 
 func (c *entrypointContract) run(ctx context.Context, sourceDir string) (dang.ValueScope, error) {

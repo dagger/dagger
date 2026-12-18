@@ -7,14 +7,13 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"errors"
-	"log/slog"
+	"fmt"
 	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
 	"sync"
 
-	"github.com/dagger/dagger/core"
 	"github.com/vito/dang/v2/pkg/dang"
 )
 
@@ -30,41 +29,31 @@ import (
 // content, which stays the same for as long as the content does:
 //
 //	<tmp>/dagger-dang/<module>-<digest>/<source subpath>/main.dang
+//
+// The files are read within the mount (see readConfinedDangFiles), so what
+// Dang reads is those regular files and nothing else of the mount.
 type stagedDangSource struct {
 	// dir holds the staged .dang files.
 	dir string
-	// version is the Dang version the source is written in, as the
-	// directory it was staged from decides it. No dang.toml governs dir, so
-	// the source must be run with ContextWithVersion(version).
+	// version is the Dang version the source is written in, as the context it
+	// was staged with decided it: the version ModuleSource.DangVersion holds,
+	// which the engine resolves from the dang.toml that governs the module.
+	// No dang.toml governs dir, so the source must be run with
+	// ContextWithVersion(version).
 	version dang.Version
 	// release ends this use of dir.
 	release func()
 }
 
-// runStagedDangSource runs the source of the module src in srcDir with run,
-// from where it is staged (see stageDangSource), and with its version. When
-// the source cannot be staged, run gets srcDir itself, and staged is false.
-func runStagedDangSource(ctx context.Context, src *core.ModuleSource, srcDir string, run func(ctx context.Context, source stagedDangSource, staged bool) (dang.ValueScope, error)) (dang.ValueScope, error) {
-	source, ok := stageDangSource(ctx, srcDir, src.ModuleOriginalName, src.SourceSubpath)
-	if !ok {
-		return run(ctx, stagedDangSource{dir: srcDir}, false)
-	}
-	defer source.release()
-	return run(dang.ContextWithVersion(ctx, source.version), source, true)
-}
-
-// stageDangSource stages the module source in srcDir, the module's source
-// subpath of its context, for the module named moduleName. It returns false
-// when the source cannot be staged (it has no .dang files, they cannot all be
-// read, or written); the source then runs from srcDir.
-func stageDangSource(ctx context.Context, srcDir, moduleName, subpath string) (stagedDangSource, bool) {
-	files, complete := readDangSourceFiles(srcDir)
-	if !complete || len(files) == 0 {
-		return stagedDangSource{}, false
-	}
-	version, err := dang.VersionForDir(ctx, srcDir)
+// stageDangSource stages the module source in the directory subpath of root,
+// the root of the mount of the module's context, for the module named
+// moduleName. Its files are read as readConfinedDangFiles reads them, and an
+// error that reading gives, such as a link to a file the context does not
+// have, is the module's: it names the file by its path in the context.
+func stageDangSource(ctx context.Context, root, subpath, moduleName string) (stagedDangSource, error) {
+	files, err := readConfinedDangFiles(root, subpath)
 	if err != nil {
-		return stagedDangSource{}, false
+		return stagedDangSource{}, err
 	}
 	subpath = filepath.Clean(subpath)
 	if !filepath.IsLocal(subpath) {
@@ -84,13 +73,12 @@ func stageDangSource(ctx context.Context, srcDir, moduleName, subpath string) (s
 		writeField([]byte(file.name))
 		writeField(file.content)
 	}
-	root := filepath.Join(stagedDangSources.root, name+"-"+hex.EncodeToString(h.Sum(nil))[:32])
-	dir, release, err := stagedDangSources.use(root, subpath, files)
+	stagedRoot := filepath.Join(stagedDangSources.root, name+"-"+hex.EncodeToString(h.Sum(nil))[:32])
+	dir, release, err := stagedDangSources.use(stagedRoot, subpath, files)
 	if err != nil {
-		slog.Warn("stage Dang module source", "module", moduleName, "error", err)
-		return stagedDangSource{}, false
+		return stagedDangSource{}, fmt.Errorf("stage module source: %w", err)
 	}
-	return stagedDangSource{dir: dir, version: version, release: release}, true
+	return stagedDangSource{dir: dir, version: dang.VersionFromContext(ctx), release: release}, nil
 }
 
 // stagedDangName is moduleName as a directory name.
@@ -154,7 +142,12 @@ func (s *stagedDangDirs) use(root, subpath string, files []dangSourceFile) (stri
 	elem, ok := s.entries[root]
 	if ok {
 		s.lru.MoveToFront(elem)
-		if _, err := os.Stat(filepath.Join(dir, files[0].name)); err != nil {
+		// A source with no files is the directory itself.
+		probe := dir
+		if len(files) > 0 {
+			probe = filepath.Join(dir, files[0].name)
+		}
+		if _, err := os.Stat(probe); err != nil {
 			// Removed by someone else: write it again.
 			if err := writeStagedDangFiles(dir, files); err != nil {
 				return "", nil, err

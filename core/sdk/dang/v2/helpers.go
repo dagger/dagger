@@ -38,6 +38,10 @@ import (
 
 type dangSourceRunner func(context.Context, string) (dang.ValueScope, error)
 
+// stagedDangSourceRunner runs a module's source from where it is staged (see
+// stageDangSource), at the version it was staged with.
+type stagedDangSourceRunner func(context.Context, stagedDangSource) (dang.ValueScope, error)
+
 // dangModule identifies the module currently being evaluated. It lets the
 // runtime map the module's own local type names (e.g. an interface "Overlay")
 // to the namespaced names present in its runtime schema (e.g. "ModuleAOverlay")
@@ -66,15 +70,13 @@ func (r *runtime) eval(
 	src := r.modSource.Self()
 	// The objects built in a shared evaluation, which its calls share.
 	var built *builtObjects
-	return evalDangSource(ctx, query, r.modSource, schemaFile, nestedClientMetadata, inertAttachables, fnCall, moduleContext, forTypeDefs, func(ctx context.Context, modSrcDir string) (dang.ValueScope, error) {
-		return runStagedDangSource(ctx, src, modSrcDir, func(ctx context.Context, source stagedDangSource, staged bool) (dang.ValueScope, error) {
-			if forTypeDefs || !staged {
-				return dang.RunDir(ctx, source.dir, false)
-			}
-			env, shared, err := runPreparedDangDir(ctx, source, src.EngineVersion, schemaFile, moduleContext)
-			built = shared
-			return env, err
-		})
+	return evalDangSource(ctx, query, r.modSource, schemaFile, nestedClientMetadata, inertAttachables, fnCall, moduleContext, forTypeDefs, func(ctx context.Context, source stagedDangSource) (dang.ValueScope, error) {
+		if forTypeDefs {
+			return dang.RunDir(ctx, source.dir, false)
+		}
+		env, shared, err := runPreparedDangDir(ctx, source, src.EngineVersion, schemaFile, moduleContext)
+		built = shared
+		return env, err
 	}, func(ctx context.Context, env dang.ValueScope) ([]byte, error) {
 		if fnCall.ParentName == "" {
 			srv, err := core.CurrentDagqlServer(ctx)
@@ -142,16 +144,17 @@ func evalDangSource(
 	fnCall *core.FunctionCall,
 	moduleContext dagql.ObjectResult[*core.Module],
 	forTypeDefs bool,
-	runSource dangSourceRunner,
+	runSource stagedDangSourceRunner,
 	withEnv func(context.Context, dang.ValueScope) ([]byte, error),
 ) ([]byte, error) {
 	ctx = withDangSyntaxCache(ctx)
 	if src := modSource.Self(); src != nil {
 		// Name the module's typedefs by the module's naming rules.
 		ctx = dangshared.WithModuleNaming(ctx, src)
-		// Parse the module's source as the Dang version it is written in,
-		// unless a dang.toml Dang finds declares one (the same one, as the
-		// engine reads it; see ModuleSource.DangVersion).
+		// Parse the module's source as the Dang version it is written in
+		// (ModuleSource.DangVersion, which the engine resolves from the
+		// dang.toml that governs the module). The staged source has no
+		// dang.toml of its own for Dang to find.
 		var err error
 		ctx, err = ContextWithDangVersion(ctx, moduleDangVersion(src))
 		if err != nil {
@@ -183,14 +186,15 @@ func evalDangSource(
 		modCtx := modSource.Self().ContextDirectory
 		var env dang.ValueScope
 		err = modCtx.Self().Mount(ctx, modCtx, func(path string) error {
-			modSrcDir, cleanup, err := dangSourceDir(
-				filepath.Join(path, modSource.Self().SourceSubpath),
-				filepath.Join(path, modSource.Self().SourceRootSubpath),
-			)
+			// The source is read within the mount and run from its staged
+			// copy, so Dang and the engine's reads of the source see only
+			// the files that were read.
+			source, err := stageDangSource(ctx, path, modSource.Self().SourceSubpath, modSource.Self().ModuleOriginalName)
 			if err != nil {
 				return err
 			}
-			defer cleanup()
+			defer source.release()
+			modSrcDir := source.dir
 
 			// During the typedef/declaration phase (ModuleTypes) the schema
 			// handed to us is deps-only: it does not yet carry the module's own
@@ -215,7 +219,7 @@ func evalDangSource(
 				Name: "Dagger", Client: dangCallClient{}, Schema: ensureModuleSelfTypes(ctx, schema, selfSource, modSrcDir), AutoImport: true,
 			})
 
-			env, err = runSource(ctx, modSrcDir)
+			env, err = runSource(ctx, source)
 			if err != nil {
 				if isDangSourceError(err) {
 					return reportDangSourceError(stdio.Stderr, err)
@@ -241,51 +245,6 @@ func evalDangSource(
 // evalDangSource).
 func userFacingStdio(ctx context.Context) telemetry.SpanStreams {
 	return telemetry.SpanStdio(trace.ContextWithSpanContext(ctx, dagql.UserFacingSpanContext(ctx)), core.InstrumentationLibrary)
-}
-
-// dangSourceDir returns the directory to read a module's source in srcDir
-// from, whose version Dang decides as the engine does. The module runtime
-// stages the source from there (see runStagedDangSource) and runs the staged
-// copy, at the version this directory decides. Dang finds the dang.toml that
-// decides the source's version by walking up from it, to a .git or the
-// filesystem root, while the engine reads only one up to the module directory
-// moduleDir (see ModuleSource.DangVersion), whatever else the module context
-// holds above it. When Dang's walk would reach a dang.toml above moduleDir,
-// the source is read from a copy of its .dang files that no dang.toml
-// governs, so the version the engine resolved, set with
-// ContextWithDangVersion, decides; otherwise from srcDir itself. cleanup
-// removes the copy.
-func dangSourceDir(srcDir, moduleDir string) (dir string, cleanup func(), rerr error) {
-	noop := func() {}
-	configPath, _, err := dang.FindProjectConfig(srcDir)
-	if err == nil {
-		if configPath == "" {
-			return srcDir, noop, nil
-		}
-		configDir := filepath.Dir(configPath)
-		if configDir == filepath.Clean(srcDir) {
-			// The source directory's own, which the engine reads too.
-			return srcDir, noop, nil
-		}
-		if rel, err := filepath.Rel(moduleDir, configDir); err == nil && filepath.IsLocal(rel) {
-			return srcDir, noop, nil
-		}
-	}
-	// A dang.toml above the module directory, or one that does not even
-	// parse there: Dang must not see it.
-	files, _ := readDangSourceFiles(srcDir)
-	tmp, err := os.MkdirTemp("", "dagger-dang-module-")
-	if err != nil {
-		return "", noop, fmt.Errorf("isolate module source: %w", err)
-	}
-	cleanup = func() { os.RemoveAll(tmp) }
-	for _, file := range files {
-		if err := os.WriteFile(filepath.Join(tmp, file.name), file.content, 0o600); err != nil {
-			cleanup()
-			return "", noop, fmt.Errorf("isolate module source: %w", err)
-		}
-	}
-	return tmp, cleanup, nil
 }
 
 // loadDangSchema reuses decoding of an immutable schema File through the engine
