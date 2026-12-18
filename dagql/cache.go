@@ -1096,34 +1096,46 @@ func (c *Cache) readWipedCacheID(ctx context.Context) {
 // result counter past the numbers the previous process allocated, saved or
 // not, so a number names one entry for the life of the identity.
 func (c *Cache) openIdentity(ctx context.Context) error {
-	id, found, err := c.pdb.SelectMetaValue(ctx, persistdb.MetaKeyCacheID)
+	identity, existing, err := c.readIdentity(ctx, c.pdb)
 	if err != nil {
-		return fmt.Errorf("read cache_id metadata: %w", err)
+		return err
+	}
+	c.identity = identity
+	c.openedExisting = existing
+	return nil
+}
+
+// readIdentity is openIdentity's work on the store q reads and writes: a
+// follower that takes the store over does it in the transaction that checks
+// the store (TakeOver). It reports whether the store held an identity
+// already.
+func (c *Cache) readIdentity(ctx context.Context, q *persistdb.Queries) (_ CacheIdentity, existing bool, _ error) {
+	id, found, err := q.SelectMetaValue(ctx, persistdb.MetaKeyCacheID)
+	if err != nil {
+		return CacheIdentity{}, false, fmt.Errorf("read cache_id metadata: %w", err)
 	}
 	if !found {
 		id = uuid.NewString()
-		if err := c.pdb.UpsertMeta(ctx, persistdb.MetaKeyCacheID, id); err != nil {
-			return fmt.Errorf("set cache_id metadata: %w", err)
+		if err := q.UpsertMeta(ctx, persistdb.MetaKeyCacheID, id); err != nil {
+			return CacheIdentity{}, false, fmt.Errorf("set cache_id metadata: %w", err)
 		}
 	}
 	var generation uint64
-	if val, found, err := c.pdb.SelectMetaValue(ctx, persistdb.MetaKeyGeneration); err != nil {
-		return fmt.Errorf("read generation metadata: %w", err)
+	if val, found, err := q.SelectMetaValue(ctx, persistdb.MetaKeyGeneration); err != nil {
+		return CacheIdentity{}, false, fmt.Errorf("read generation metadata: %w", err)
 	} else if found {
 		if generation, err = strconv.ParseUint(val, 10, 64); err != nil {
-			return fmt.Errorf("parse generation metadata %q: %w", val, err)
+			return CacheIdentity{}, false, fmt.Errorf("parse generation metadata %q: %w", val, err)
 		}
 	}
 	generation++
-	if err := c.pdb.UpsertMeta(ctx, persistdb.MetaKeyGeneration, strconv.FormatUint(generation, 10)); err != nil {
-		return fmt.Errorf("set generation metadata: %w", err)
+	if err := q.UpsertMeta(ctx, persistdb.MetaKeyGeneration, strconv.FormatUint(generation, 10)); err != nil {
+		return CacheIdentity{}, false, fmt.Errorf("set generation metadata: %w", err)
 	}
-	if err := c.raiseNextResultIDFromStore(ctx, c.pdb); err != nil {
-		return err
+	if err := c.raiseNextResultIDFromStore(ctx, q); err != nil {
+		return CacheIdentity{}, false, err
 	}
-	c.identity = CacheIdentity{ID: id, Generation: generation}
-	c.openedExisting = found
-	return nil
+	return CacheIdentity{ID: id, Generation: generation}, found, nil
 }
 
 // raiseNextResultIDFromStore moves the result counter past the numbers the
@@ -3375,6 +3387,9 @@ type Cache struct {
 	// discards it. followedSeq is the number of the save its copy holds.
 	follower    bool
 	followedSeq atomic.Int64
+	// dbPath is where a follower's store is, for the open it makes when it
+	// takes the store over (TakeOver).
+	dbPath string
 	// persistKept is what the persistence database holds, as the last
 	// committed save wrote it or the open read it, and persistSeed the seed
 	// of its fingerprints, made when the cache opens: a save writes only

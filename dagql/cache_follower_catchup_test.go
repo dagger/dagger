@@ -351,6 +351,14 @@ func TestAFollowerThatCatchesUpHoldsWhatARestoreWould(t *testing.T) {
 			}
 			w.save()
 			w.catchUp()
+
+			// The leader ends, and the follower takes the store over and goes
+			// on from there.
+			w.takeOver()
+			w.merge()
+			w.prune(rng.Intn(1 << 10))
+			w.save()
+			w.catchUp()
 		})
 	}
 }
