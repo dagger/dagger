@@ -187,7 +187,8 @@ func TestSessionEndsItsEngineWaitWhenStdinCloses(t *testing.T) {
 	case err := <-exited:
 		var exit *exec.ExitError
 		require.ErrorAs(t, err, &exit)
-		require.NotZero(t, exit.ExitCode(), stderr.String())
+		// 2 is the status of a command that was canceled, which prints nothing.
+		require.Equal(t, 2, exit.ExitCode(), stderr.String())
 	case <-time.After(10 * time.Second):
 		cancel()
 		<-exited

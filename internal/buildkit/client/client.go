@@ -197,7 +197,8 @@ func (c *Client) Wait(ctx context.Context) error {
 
 // WaitInfo waits for the server to answer, like Wait, and returns its info.
 // The info is nil from a server too old to have the info API. A wait that its
-// context ends between two attempts says why the server could not be reached.
+// context ends returns the error of the context, with the error of the last
+// attempt that did not reach the server.
 func (c *Client) WaitInfo(ctx context.Context) (*Info, error) {
 	// unreachable is the error of the last attempt that did not reach the server.
 	var unreachable error
@@ -218,6 +219,12 @@ func (c *Client) WaitInfo(ctx context.Context) (*Info, error) {
 			// response error is still a response so we can ignore it
 			return nil, nil
 		default:
+			// A call that the end of ctx interrupts fails with a status of its
+			// own, such as one that waits for a connection that is in progress,
+			// and that status does not match the error of ctx.
+			if ctx.Err() != nil {
+				return nil, endOfWait(ctx, unreachable)
+			}
 			return nil, err
 		}
 

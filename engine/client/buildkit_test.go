@@ -98,6 +98,32 @@ func TestNewBuildkitClientNamesTheEngineItCannotReach(t *testing.T) {
 	require.ErrorContains(t, err, "connection refused")
 }
 
+// A wait that ends while the first connection to the engine is in progress
+// ends with the error of the context, as one that ends between two attempts
+// does. A connection that hangs, such as the handshake with an engine that
+// does not answer, holds the client in its call to the engine until the wait
+// ends, and the call then fails with a status of its own, which is not an
+// error of the context. A caller that cancels the wait relies on the error of
+// the context to tell its own cancel from a failure.
+func TestNewBuildkitClientEndsWithTheErrorOfTheContextWhenTheWaitEndsDuringADial(t *testing.T) {
+	t.Parallel()
+	remote, err := url.Parse("tcp://engine")
+	require.NoError(t, err)
+
+	var dials atomic.Int32
+	connector := connectorFunc(func(ctx context.Context) (net.Conn, error) {
+		dials.Add(1)
+		<-ctx.Done()
+		return nil, ctx.Err()
+	})
+
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	_, _, err = newBuildkitClient(ctx, remote, connector, engineWaitReport{})
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	require.EqualValues(t, 1, dials.Load(), "the wait did not end during the first dial")
+}
+
 // While a client waits for an engine that does not answer, it says which
 // engine and why, so a program that runs the CLI as its session can show it
 // before it gives up. It says so at most once in a while.
