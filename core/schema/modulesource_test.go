@@ -519,11 +519,13 @@ func TestNativeManifestModuleSource(t *testing.T) {
 // The readers that load no module context find a Dang entrypoint's dang.toml
 // as the engine does: the nearest from the entrypoint directory up to the
 // module directory, never asking above it, and none for an entrypoint outside
-// the module.
+// the module. They read the module's own dang.toml too, the nearest from its
+// code directory, once when it is the entrypoint's.
 func TestEntrypointDangDependenciesFrom(t *testing.T) {
 	declares := func(name, source string) string {
 		return fmt.Sprintf("[imports.Dagger]\ndagger = \"v1.0.0-beta.32\"\n[imports.Dagger.modules.%s]\nsource = %q\n", name, source)
 	}
+	const versions = "[imports.Dagger]\ndagger = \"v1.0.0-beta.32\"\n"
 	for _, tc := range []struct {
 		name   string
 		source string
@@ -537,12 +539,37 @@ func TestEntrypointDangDependenciesFrom(t *testing.T) {
 				"entrypoint/dang/dang.toml": declares("dep", "../../../dep"),
 				"dang.toml":                 declares("parent", "../parent"),
 			},
-			want: []*modules.ModuleConfigDependency{{Name: "dep", Source: "../dep"}},
+			want: []*modules.ModuleConfigDependency{{Name: "dep", Source: "../dep"}, {Name: "parent", Source: "../parent"}},
 		},
 		{
 			name:   "the nearest above it",
 			source: "./entrypoint/dang",
 			files:  map[string]string{"entrypoint/dang.toml": declares("dep", "../../dep")},
+			want:   []*modules.ModuleConfigDependency{{Name: "dep", Source: "../dep"}},
+		},
+		{
+			name:   "the module's own",
+			source: "internal/dagger/entrypoint",
+			files: map[string]string{
+				"internal/dagger/entrypoint/dang.toml": versions,
+				"dang.toml":                            declares("dep", "../dep"),
+			},
+			want: []*modules.ModuleConfigDependency{{Name: "dep", Source: "../dep"}},
+		},
+		{
+			name:   "the module's own in a code subdirectory",
+			source: "src/internal/dagger/entrypoint",
+			files: map[string]string{
+				"src/internal/dagger/entrypoint/dang.toml": versions,
+				"src/dang.toml": declares("dep", "../../dep"),
+				"dang.toml":     declares("parent", "../parent"),
+			},
+			want: []*modules.ModuleConfigDependency{{Name: "dep", Source: "../dep"}},
+		},
+		{
+			name:   "one file for both",
+			source: "internal/dagger/entrypoint",
+			files:  map[string]string{"dang.toml": declares("dep", "../dep")},
 			want:   []*modules.ModuleConfigDependency{{Name: "dep", Source: "../dep"}},
 		},
 		{

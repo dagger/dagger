@@ -169,6 +169,12 @@ type selfCallsAlwaysEnabler interface {
 	AlwaysEnablesSelfCalls() bool
 }
 
+// IsCodeDependency reports whether dep, one of src.Dependencies, feeds the
+// module's code (CodeDependencyNames).
+func (src *ModuleSource) IsCodeDependency(dep *ModuleSource) bool {
+	return slices.Contains(src.CodeDependencyNames, dep.ModuleName)
+}
+
 // SelfCallsEnabled reports whether self calls are enabled for this source,
 // either via the SELF_CALLS experimental flag or because the SDK always
 // requires them. All call sites must use this rather than checking the flag
@@ -199,6 +205,10 @@ type ModuleSource struct {
 	// dependencies as its entrypoint's own, as a version 2 manifest without a
 	// runtime does: they feed only the entrypoint, not the module's schema.
 	EntrypointOnlyDependencies bool
+	// CodeDependencyNames names the Dependencies that the module's own
+	// dang.toml declares: they feed the module's code, whatever
+	// EntrypointOnlyDependencies says of the others.
+	CodeDependencyNames []string
 
 	// NativeManifest reports a native entrypoint, written back in version 2.
 	NativeManifest bool
@@ -349,6 +359,7 @@ func (src ModuleSource) Clone() *ModuleSource {
 	origManifestDependencies := src.ManifestDependencies
 	src.ManifestDependencies = make([]*modules.ModuleConfigDependency, len(origManifestDependencies))
 	copy(src.ManifestDependencies, origManifestDependencies)
+	src.CodeDependencyNames = slices.Clone(src.CodeDependencyNames)
 	origDependencies := src.Dependencies
 	src.Dependencies = make([]dagql.ObjectResult[*ModuleSource], len(origDependencies))
 	copy(src.Dependencies, origDependencies)
@@ -587,6 +598,7 @@ type persistedModuleSourcePayload struct {
 	ConfigFilename                      string                                `json:"configFilename,omitempty"`
 	Entrypoint                          *modules.ModuleEntrypointConfig       `json:"entrypoint,omitempty"`
 	EntrypointOnlyDependencies          bool                                  `json:"entrypointOnlyDependencies,omitempty"`
+	CodeDependencyNames                 []string                              `json:"codeDependencyNames,omitempty"`
 	NativeManifest                      bool                                  `json:"nativeManifest,omitempty"`
 	ModuleName                          string                                `json:"moduleName,omitempty"`
 	ModuleOriginalName                  string                                `json:"moduleOriginalName,omitempty"`
@@ -957,6 +969,7 @@ func (src *ModuleSource) persistedPayload(ref func(res dagql.AnyResult, label st
 		ConfigFilename:                      src.ConfigFilename,
 		Entrypoint:                          src.Entrypoint,
 		EntrypointOnlyDependencies:          src.EntrypointOnlyDependencies,
+		CodeDependencyNames:                 slices.Clone(src.CodeDependencyNames),
 		NativeManifest:                      src.NativeManifest,
 		ModuleName:                          src.ModuleName,
 		ModuleOriginalName:                  src.ModuleOriginalName,
@@ -1217,6 +1230,7 @@ func (*ModuleSource) DecodePersistedObject(ctx context.Context, dec *dagql.Persi
 		ConfigFilename:                      persisted.ConfigFilename,
 		Entrypoint:                          persisted.Entrypoint,
 		EntrypointOnlyDependencies:          persisted.EntrypointOnlyDependencies,
+		CodeDependencyNames:                 slices.Clone(persisted.CodeDependencyNames),
 		NativeManifest:                      persisted.NativeManifest,
 		ModuleName:                          persisted.ModuleName,
 		ModuleOriginalName:                  persisted.ModuleOriginalName,

@@ -1605,24 +1605,43 @@ func (s *moduleSourceSchema) loadConfiguredModuleSource(ctx context.Context, src
 	if err := eg.Wait(); err != nil {
 		return err
 	}
+	appendDeps := func(deps []*modules.ModuleConfigDependency) error {
+		var depsEg errgroup.Group
+		resolved := resolveDeps(&depsEg, deps)
+		if err := depsEg.Wait(); err != nil {
+			return err
+		}
+		src.ConfigDependencies = append(src.ConfigDependencies, deps...)
+		src.Dependencies = append(src.Dependencies, resolved...)
+		return nil
+	}
 	// Finding the entrypoint's dang.toml, as resolveDangVersions does, needs
 	// the module context, so its dependencies resolve after it loads.
-	entrypointDeps, err := entrypointDangDependencies(ctx, dag, src)
+	entrypointPath, entrypointDeps, err := entrypointDangDependencies(ctx, dag, src)
 	if err != nil {
 		return err
 	}
-	var entrypointEg errgroup.Group
-	resolved := resolveDeps(&entrypointEg, entrypointDeps)
-	if err := entrypointEg.Wait(); err != nil {
+	if err := appendDeps(entrypointDeps); err != nil {
 		return err
 	}
-	src.ConfigDependencies = append(src.ConfigDependencies, entrypointDeps...)
-	src.Dependencies = append(src.Dependencies, resolved...)
+	src.CodeDependencyNames = nil
 	if err := s.resolveModuleSourceVersions(ctx, src); err != nil {
 		return err
 	}
 	if err := s.loadEntrypointSources(ctx, src); err != nil {
 		return err
+	}
+	// The module's code runs from the context that sources returns, so its
+	// own dependencies are read after it, unlike the entrypoint's.
+	codeDeps, err := codeDangDependencies(ctx, src, entrypointPath)
+	if err != nil {
+		return err
+	}
+	if err := appendDeps(codeDeps); err != nil {
+		return err
+	}
+	for _, dep := range codeDeps {
+		src.CodeDependencyNames = append(src.CodeDependencyNames, dep.Name)
 	}
 	if err := src.LoadUserDefaults(ctx); err != nil {
 		return fmt.Errorf("load module source user defaults: %w", err)
@@ -1631,48 +1650,91 @@ func (s *moduleSourceSchema) loadConfiguredModuleSource(ctx context.Context, src
 }
 
 // entrypointDangDependencies reads the dependencies that the dang.toml
-// governing a Dang entrypoint declares (see dangv2.ModuleDependencies). They
-// feed the entrypoint only, as its manifest's do, and a name both declare is
-// refused.
-func entrypointDangDependencies(ctx context.Context, dag *dagql.Server, src *core.ModuleSource) ([]*modules.ModuleConfigDependency, error) {
+// governing a Dang entrypoint declares, and returns its path, or "" without
+// one. They feed the entrypoint only, as its manifest's do.
+func entrypointDangDependencies(ctx context.Context, dag *dagql.Server, src *core.ModuleSource) (string, []*modules.ModuleConfigDependency, error) {
 	if src.Entrypoint == nil {
-		return nil, nil
+		return "", nil, nil
 	}
 	configPath, contents, found, err := entrypoint.FindConfigFile(ctx, dag, src, dangv2.ConfigFilename)
 	if err != nil {
-		return nil, fmt.Errorf("module %q entrypoint: find %s: %w", src.ModuleName, dangv2.ConfigFilename, err)
+		return "", nil, fmt.Errorf("module %q entrypoint: find %s: %w", src.ModuleName, dangv2.ConfigFilename, err)
 	}
 	if !found {
+		return "", nil, nil
+	}
+	deps, err := dangConfigDependencies(ctx, src, configPath, contents, "")
+	return configPath, deps, err
+}
+
+// codeDangDependencies reads the dependencies that the module's own dang.toml
+// declares, for a module whose entrypoint is a directory inside it: the
+// dang.toml governing its code directory (entrypoint.CodeDir), unless that is
+// the entrypoint's, at entrypointPath. They feed the module's code, whatever
+// its SDK (core.ModuleSource.CodeDependencyNames): a Go module's root dang.toml
+// declares its Go code's. They are read from the context that the code runs
+// from, the one the entrypoint's sources returns. The engine reads no version
+// there, though Dang reads its language version there when it parses the code.
+func codeDangDependencies(ctx context.Context, src *core.ModuleSource, entrypointPath string) ([]*modules.ModuleConfigDependency, error) {
+	if src.Entrypoint == nil || src.ContextDirectory.Self() == nil {
 		return nil, nil
 	}
+	local, err := entrypoint.IsLocalSource(ctx, src)
+	if err != nil || !local {
+		return nil, err
+	}
+	root := cmp.Or(src.SourceRootSubpath, ".")
+	codeDir := filepath.Join(root, entrypoint.CodeDir(src.Entrypoint.Source, local))
+	configPath, contents, found, err := entrypoint.FindConfigFileInContext(ctx, src.ContextDirectory, codeDir, root, dangv2.ConfigFilename)
+	if err != nil {
+		return nil, fmt.Errorf("module %q: find %s: %w", src.ModuleName, dangv2.ConfigFilename, err)
+	}
+	if !found || configPath == entrypointPath {
+		return nil, nil
+	}
+	return dangConfigDependencies(ctx, src, configPath, contents, entrypointPath)
+}
+
+// dangConfigDependencies reads the dependencies that the dang.toml at
+// configPath declares (see dangv2.ModuleDependencies), and refuses a name that
+// src declares already, in its manifest or in the entrypoint's dang.toml at
+// entrypointPath.
+func dangConfigDependencies(ctx context.Context, src *core.ModuleSource, configPath string, contents []byte, entrypointPath string) ([]*modules.ModuleConfigDependency, error) {
 	local, err := entrypoint.IsLocalSource(ctx, src)
 	if err != nil {
 		return nil, err
 	}
 	var dir string
 	if local {
-		dir, err = filepath.Rel(cmp.Or(src.SourceRootSubpath, "."), filepath.Dir(configPath))
-		if err != nil {
+		if dir, err = filepath.Rel(cmp.Or(src.SourceRootSubpath, "."), filepath.Dir(configPath)); err != nil {
 			return nil, err
 		}
 	}
 	deps, err := dangv2.ModuleDependencies(configPath, filepath.ToSlash(dir), contents)
 	if err != nil {
-		return nil, fmt.Errorf("module %q entrypoint: %w", src.ModuleName, err)
+		return nil, fmt.Errorf("module %q: %w", src.ModuleName, err)
 	}
 	for _, dep := range deps {
-		if slices.ContainsFunc(src.ConfigDependencies, func(d *modules.ModuleConfigDependency) bool { return d.Name == dep.Name }) {
-			return nil, fmt.Errorf("module %q: dependency %q is declared in both %s and %s", src.ModuleName, dep.Name, moduleSourceConfigFilename(src), configPath)
+		named := func(d *modules.ModuleConfigDependency) bool { return d.Name == dep.Name }
+		if !slices.ContainsFunc(src.ConfigDependencies, named) {
+			continue
 		}
+		other := moduleSourceConfigFilename(src)
+		if !slices.ContainsFunc(src.ManifestDependencies, named) {
+			other = entrypointPath
+		}
+		return nil, fmt.Errorf("module %q: dependency %q is declared in both %s and %s", src.ModuleName, dep.Name, other, configPath)
 	}
 	return deps, nil
 }
 
-// entrypointDangDependenciesFrom is entrypointDangDependencies for the readers
-// that load no module context, through exists and read, which take paths
-// relative to the module directory. It finds the file as
-// entrypoint.FindConfigFile does, for an entrypoint whose source is a path
-// these readers can tell without the context, and none otherwise.
+// entrypointDangDependenciesFrom is entrypointDangDependencies and
+// codeDangDependencies together, unchecked, for the readers that load no
+// module context, through exists and read, which take paths relative to the
+// module directory. It finds the files as entrypoint.FindConfigFile does, for
+// an entrypoint whose source is a path these readers can tell without the
+// context, and none otherwise. It reads the files as stored, before sources
+// and .gitignore, so it can follow a dang.toml that the engine leaves out.
 func entrypointDangDependenciesFrom(
 	ep *modules.ModuleEntrypointConfig,
 	exists func(string) (bool, error),
@@ -1685,24 +1747,46 @@ func entrypointDangDependenciesFrom(
 	if !filepath.IsLocal(dir) {
 		return nil, nil
 	}
-	for {
-		configPath := filepath.Join(dir, dangv2.ConfigFilename)
-		found, err := exists(configPath)
+	find := func(from string) (string, error) {
+		for {
+			configPath := filepath.Join(from, dangv2.ConfigFilename)
+			found, err := exists(configPath)
+			if err != nil {
+				return "", err
+			}
+			if found {
+				return configPath, nil
+			}
+			if from == "." {
+				return "", nil
+			}
+			from = filepath.Dir(from)
+		}
+	}
+	dependencies := func(configPath string) ([]*modules.ModuleConfigDependency, error) {
+		if configPath == "" {
+			return nil, nil
+		}
+		data, err := read(configPath)
 		if err != nil {
 			return nil, err
 		}
-		if found {
-			data, err := read(configPath)
-			if err != nil {
-				return nil, err
-			}
-			return dangv2.ModuleDependencies(configPath, dir, data)
-		}
-		if dir == "." {
-			return nil, nil
-		}
-		dir = filepath.Dir(dir)
+		return dangv2.ModuleDependencies(configPath, filepath.Dir(configPath), data)
 	}
+	entrypointConfig, err := find(dir)
+	if err != nil {
+		return nil, err
+	}
+	deps, err := dependencies(entrypointConfig)
+	if err != nil {
+		return nil, err
+	}
+	moduleConfig, err := find(entrypoint.CodeDir(ep.Source, true))
+	if err != nil || moduleConfig == entrypointConfig {
+		return deps, err
+	}
+	moduleDeps, err := dependencies(moduleConfig)
+	return append(deps, moduleDeps...), err
 }
 
 // reloadModuleSourceContext starts from raw files again, resolves the current
@@ -1759,8 +1843,13 @@ func (s *moduleSourceSchema) loadEntrypointSources(ctx context.Context, src *cor
 	}
 	// Evaluating sources type-checks the whole entrypoint, so the schema holds
 	// the dependencies the rest of it calls, such as dagger/go for a Go
-	// module's dispatch.
+	// module's dispatch, and not those of the module's code.
 	for _, depSrc := range src.Dependencies {
+		// Only a reload finds the code's own here: a load reads them after
+		// sources.
+		if src.IsCodeDependency(depSrc.Self()) {
+			continue
+		}
 		var depMod dagql.ObjectResult[*core.Module]
 		if err := dag.Select(ctx, depSrc, &depMod, dagql.Selector{Field: "asModule"}); err != nil {
 			return fail(fmt.Errorf("load entrypoint dependency: %w", err))
@@ -5167,10 +5256,11 @@ func BuildLegacyAsModuleArgs(
 }
 
 // loadDependencyModules loads src's dependencies as modules, into the
-// schema they feed: the module's own (moduleDeps), or, when src lists them
-// as its entrypoint's own (ModuleSource.EntrypointOnlyDependencies), the
-// entrypoint's (entrypointDeps), leaving the module's own schema the core's
-// alone. entrypointDeps is nil when the entrypoint has none of its own.
+// schema they feed: the module's own (moduleDeps), or, for those src lists as
+// its entrypoint's own (ModuleSource.EntrypointOnlyDependencies, except
+// ModuleSource.CodeDependencyNames), the entrypoint's (entrypointDeps), which
+// holds the module's own too. entrypointDeps is nil when the entrypoint has
+// none of its own.
 func (s *moduleSourceSchema) loadDependencyModules(
 	ctx context.Context,
 	src dagql.ObjectResult[*core.ModuleSource],
@@ -5262,15 +5352,19 @@ func (s *moduleSourceSchema) loadDependencyModulesForEngineVersion(
 	if err != nil {
 		return nil, nil, err
 	}
-	mods := make([]core.Mod, len(depMods))
+	var codeMods, entrypointMods []core.Mod
 	for i, depMod := range depMods {
-		mods[i] = core.NewUserMod(depMod)
+		if src.Self().EntrypointOnlyDependencies && !src.Self().IsCodeDependency(src.Self().Dependencies[i].Self()) {
+			entrypointMods = append(entrypointMods, core.NewUserMod(depMod))
+		} else {
+			codeMods = append(codeMods, core.NewUserMod(depMod))
+		}
 	}
-	deps := base.Append(mods...)
-	if src.Self().EntrypointOnlyDependencies && len(mods) > 0 {
-		return base, deps, nil
+	moduleDeps = base.Append(codeMods...)
+	if len(entrypointMods) == 0 {
+		return moduleDeps, nil, nil
 	}
-	return deps, nil, nil
+	return moduleDeps, moduleDeps.Append(entrypointMods...), nil
 }
 
 // defaultSchemaBuilderForEngineVersion returns a SchemaBuilder seeded with

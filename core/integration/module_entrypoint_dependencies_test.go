@@ -134,9 +134,11 @@ source = "./entrypoint"
 
 // An entrypoint's dang.toml can declare its dependencies too, as a native
 // module's does, and they feed only the entrypoint. They come from the
-// dang.toml that governs the entrypoint, alone: the modules of a file above
-// it don't leak in. A relative source is relative to the file. A name the
-// manifest declares too is refused.
+// dang.toml that governs the entrypoint: the modules of a file above the
+// module don't leak in, and a module's own dang.toml that declares none keeps
+// them there. The modules that the module's own declares feed its code, as a
+// Go module's root dang.toml does. A relative source is relative to the file.
+// A name the manifest declares too is refused.
 func (ModuleSuite) TestDangModuleEntrypointDangTomlDependencies(ctx context.Context, t *testctx.T) {
 	c := connect(ctx, t)
 	const ghost = "[imports.Dagger]\ndagger = \"v1.0.0-beta.32\"\n\n[imports.Dagger.modules.ghost]\nsource = \"./ghost\"\n"
@@ -147,7 +149,7 @@ func (ModuleSuite) TestDangModuleEntrypointDangTomlDependencies(ctx context.Cont
 		WithNewFile(".dagger/modules/dep/dagger-module.toml", "name = \"dep\"\n\n[runtime]\nsource = \"dang\"\n").
 		WithNewFile(".dagger/modules/dep/main.dang", "type Dep {\n  pub greeting: String! {\n    \"hello from dep\"\n  }\n}\n").
 		WithNewFile(".dagger/modules/app/dagger-module.toml", manifest).
-		WithNewFile(".dagger/modules/app/dang.toml", ghost).
+		WithNewFile(".dagger/modules/app/dang.toml", "[imports.Dagger]\ndagger = \"v1.0.0-beta.32\"\n").
 		WithNewFile(".dagger/modules/app/entrypoint/dang.toml", "[imports.Dagger]\ndagger = \"v1.0.0-beta.32\"\n\n[imports.Dagger.modules.dep]\nsource = \"../../dep\"\n").
 		WithNewFile(".dagger/modules/app/entrypoint/main.dang", fmt.Sprintf(dependencyEntrypoint, ""))
 	requireEntrypointOnlyDependency(ctx, t, ctr)
@@ -158,6 +160,18 @@ func (ModuleSuite) TestDangModuleEntrypointDangTomlDependencies(ctx context.Cont
 			With(daggerCallAt("app", "greet")).
 			Sync(ctx)
 		requireErrOut(t, err, `dependency "dep" is declared in both dagger-module.toml and`)
+	})
+
+	t.Run("declared in the module's own dang.toml", func(ctx context.Context, t *testctx.T) {
+		out, err := ctr.
+			WithNewFile(".dagger/modules/other/dagger-module.toml", "name = \"other\"\n\n[runtime]\nsource = \"dang\"\n").
+			WithNewFile(".dagger/modules/other/main.dang", "type Other {\n  pub greeting: String! {\n    \"hello from other\"\n  }\n}\n").
+			WithNewFile(".dagger/modules/app/dang.toml", "[imports.Dagger]\ndagger = \"v1.0.0-beta.32\"\n\n[imports.Dagger.modules.other]\nsource = \"../other\"\n").
+			With(daggerQuery(`{moduleSource(refString:".dagger/modules/app"){asModule{dependencies{name}}}}`)).
+			Stdout(ctx)
+		require.NoError(t, err)
+		require.Contains(t, out, `"other"`, "the module lists its own dang.toml's dependency")
+		require.NotContains(t, out, `"dep"`, "the module doesn't list its entrypoint's dependency")
 	})
 }
 
