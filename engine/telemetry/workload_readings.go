@@ -182,6 +182,11 @@ func RecordWorkloadMemoryStat(ctx context.Context, anon, inactiveFile int64) {
 // happened.
 func RecordWorkloadMemoryEvents(ctx context.Context, oom, oomKill int64) {
 	if o, _ := ctx.Value(workloadReadingsKey{}).(*WorkloadReadings); o != nil {
+		// The two counts are one read of memory.events, so both readings get
+		// one time, even when the caller has set none.
+		if at, _ := ctx.Value(workloadReadingTimeKey{}).(time.Time); at.IsZero() {
+			ctx = WithWorkloadReadingTime(ctx, time.Now())
+		}
 		o.record(ctx, workloadReadingInstrument{workloadReadingScope, MemoryOOMName, "1"}, oom)
 		o.record(ctx, workloadReadingInstrument{workloadReadingScope, MemoryOOMKillName, "1"}, oomKill)
 	}
