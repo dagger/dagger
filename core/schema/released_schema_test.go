@@ -4,12 +4,14 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 	"golang.org/x/mod/semver"
 
+	codegenintrospection "github.com/dagger/dagger/cmd/codegen/introspection"
 	"github.com/dagger/dagger/cmd/codegen/introspection/sdl"
 	"github.com/dagger/dagger/core"
 	"github.com/dagger/dagger/dagql"
@@ -54,8 +56,18 @@ func TestWriteReleasedViewSDL(t *testing.T) {
 	schemaJSON, err := getSchemaJSON(nil, nil, view, dag)
 	require.NoError(t, err)
 
+	schema := decodeSchemaResponse(t, schemaJSON).Schema
+	// A client calls a field by its name, whatever its place among its type's
+	// fields, and a field that becomes computed changes places: dagql lists a
+	// type's explicit fields before its struct fields. So both sides list
+	// fields by name.
+	for _, tp := range schema.Types {
+		slices.SortFunc(tp.Fields, func(a, b *codegenintrospection.Field) int {
+			return strings.Compare(a.Name, b.Name)
+		})
+	}
 	var got strings.Builder
-	sdl.Format(&got, decodeSchemaResponse(t, schemaJSON).Schema)
+	sdl.Format(&got, schema)
 	require.NoError(t, os.WriteFile(filepath.Join(out, "version"), []byte(released), 0o644))
 	require.NoError(t, os.WriteFile(filepath.Join(out, "schema.graphqls"), []byte(got.String()), 0o644))
 }
