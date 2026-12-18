@@ -2,8 +2,12 @@ package core
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/dagger/dagger/dagql"
 	"github.com/dagger/dagger/engine"
@@ -14,25 +18,7 @@ import (
 // result from being reused, but never expires a result the cache already
 // holds for everyone, such as a build it returns.
 func TestDeclineOwnerSecretReuse(t *testing.T) {
-	var newLease func(engine.ClientLeaseKind, string) *engine.ClientLifecycleLease
-	newLease = func(kind engine.ClientLeaseKind, owner string) *engine.ClientLifecycleLease {
-		return engine.NewClientLifecycleLease(kind, owner, nil, func(kind engine.ClientLeaseKind, owner string) (*engine.ClientLifecycleLease, error) {
-			return newLease(kind, owner), nil
-		})
-	}
-	lease := newLease(engine.ClientLeaseRequest, "test")
-	t.Cleanup(lease.Release)
-	scope, err := engine.NewClientScope(&engine.ClientMetadata{ClientID: "client", SessionID: "session"}, lease)
-	require.NoError(t, err)
-	ctx, err := engine.ContextWithClientScope(t.Context(), scope)
-	require.NoError(t, err)
-	cache, err := dagql.NewCache(ctx, "", nil, nil)
-	require.NoError(t, err)
-	t.Cleanup(func() { require.NoError(t, cache.Close(context.Background())) })
-	ctx = dagql.ContextWithCache(ctx, cache)
-	srv, err := dagql.NewServer(ctx, &Query{})
-	require.NoError(t, err)
-	srv.InstallObject(dagql.NewClass[*Agent](srv))
+	ctx, srv := declineReuseTestServer(t)
 
 	marked := newFunctionCall(FunctionCall{})
 	marked.MarkOwnerSecretRead()
@@ -108,6 +94,174 @@ func TestDeclineOwnerSecretReuse(t *testing.T) {
 	selectTwice("askedBuild")
 	require.Equal(t, 1, runs["returnsBuild"], "a held build read with an owner's secret is reused")
 	require.Equal(t, 2, runs["askedBuild"], "a call that asked the user is not reused")
+}
+
+// declineReuseTestServer is a server with a cache and a session, and the Agent
+// class, for tests of the function calls that decline reuse of their results.
+func declineReuseTestServer(t *testing.T) (context.Context, *dagql.Server) {
+	t.Helper()
+	var newLease func(engine.ClientLeaseKind, string) *engine.ClientLifecycleLease
+	newLease = func(kind engine.ClientLeaseKind, owner string) *engine.ClientLifecycleLease {
+		return engine.NewClientLifecycleLease(kind, owner, nil, func(kind engine.ClientLeaseKind, owner string) (*engine.ClientLifecycleLease, error) {
+			return newLease(kind, owner), nil
+		})
+	}
+	lease := newLease(engine.ClientLeaseRequest, "test")
+	t.Cleanup(lease.Release)
+	scope, err := engine.NewClientScope(&engine.ClientMetadata{ClientID: "client", SessionID: "session"}, lease)
+	require.NoError(t, err)
+	ctx, err := engine.ContextWithClientScope(t.Context(), scope)
+	require.NoError(t, err)
+	cache, err := dagql.NewCache(ctx, "", nil, nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, cache.Close(context.Background())) })
+	ctx = dagql.ContextWithCache(ctx, cache)
+	srv, err := dagql.NewServer(ctx, &Query{})
+	require.NoError(t, err)
+	srv.InstallObject(dagql.NewClass[*Agent](srv))
+	return ctx, srv
+}
+
+// A function call that asks the user declines reuse of its result when it
+// asks, before the answer comes: a caller that arrives while the user is
+// asked makes the call itself, to ask the user itself, rather than joining the
+// call and being given its answer. A call that doesn't ask is joined.
+func TestPromptedFunctionCallDeclinesReuseWhenItAsks(t *testing.T) {
+	for _, asks := range []bool{true, false} {
+		t.Run(fmt.Sprintf("asks=%t", asks), func(t *testing.T) {
+			ctx, srv := declineReuseTestServer(t)
+			var (
+				runs     atomic.Int64
+				handles  sync.Map
+				answered = make(chan struct{})
+				started  = make(chan *FunctionCall, 2)
+			)
+			t.Cleanup(func() {
+				select {
+				case <-answered:
+				default:
+					close(answered)
+				}
+			})
+			dagql.Fields[*Query]{
+				dagql.NodeFunc("call", func(ctx context.Context, _ dagql.ObjectResult[*Query], _ struct{}) (dagql.ObjectResult[*Agent], error) {
+					n := runs.Add(1)
+					// What ModuleFunction.Call does for the function it runs.
+					fnCall := newFunctionCall(FunctionCall{})
+					fnCall.declineReuseWhenPrompted(ctx)
+					started <- fnCall
+					if n == 1 {
+						<-answered
+					}
+					res, err := dagql.NewObjectResultForCurrentCall(ctx, srv, &Agent{Handle: fmt.Sprintf("call-%d", n)})
+					if err == nil {
+						declineOwnerSecretReuse(ctx, fnCall, res)
+					}
+					return res, err
+				}),
+			}.Install(srv)
+			call := func(wg *sync.WaitGroup) {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					var res dagql.ObjectResult[*Agent]
+					if err := srv.Select(ctx, srv.Root(), &res, dagql.Selector{Field: "call"}); err != nil {
+						t.Error(err)
+						return
+					}
+					handles.Store(res.Self().Handle, true)
+				}()
+			}
+
+			var wg sync.WaitGroup
+			call(&wg)
+			first := <-started
+			require.EqualValues(t, 1, runs.Load())
+			if asks {
+				// The user is asked: the call declines reuse here, though it
+				// hasn't returned.
+				first.MarkPrompted()
+			}
+			call(&wg)
+			if asks {
+				require.Eventually(t, func() bool { return runs.Load() == 2 }, 20*time.Second, time.Millisecond,
+					"a call that arrives while the user is asked makes the call itself")
+			} else {
+				require.Never(t, func() bool { return runs.Load() > 1 }, 300*time.Millisecond, 5*time.Millisecond,
+					"a call that arrives while the function runs joins it")
+			}
+			close(answered)
+			wg.Wait()
+			var got []string
+			handles.Range(func(handle, _ any) bool {
+				got = append(got, handle.(string))
+				return true
+			})
+			if asks {
+				require.ElementsMatch(t, []string{"call-1", "call-2"}, got, "each call has its own result")
+			} else {
+				require.Equal(t, []string{"call-1"}, got, "the calls share one result")
+			}
+		})
+	}
+}
+
+// A function call that fails after it asked the user, or read a secret through
+// its owner's host, declines reuse as one that succeeded does: the error may
+// say what it read, and the caller that catches it must learn that the call
+// stands alone. A call that did neither says nothing.
+func TestFailedFunctionCallDeclinesReuseAsASuccessfulOneDoes(t *testing.T) {
+	ctx, srv := declineReuseTestServer(t)
+	for i, tc := range []struct {
+		name     string
+		mark     func(*FunctionCall)
+		declined bool
+	}{
+		{"asked", (*FunctionCall).MarkPrompted, true},
+		{"read the owner's secret", (*FunctionCall).MarkOwnerSecretRead, true},
+		{"neither", func(*FunctionCall) {}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			field := fmt.Sprintf("fails%d", i)
+			dagql.Fields[*Query]{
+				dagql.NodeFunc(field, func(ctx context.Context, _ dagql.ObjectResult[*Query], _ struct{}) (res dagql.ObjectResult[*Agent], err error) {
+					fnCall := newFunctionCall(FunctionCall{})
+					tc.mark(fnCall)
+					// What ModuleFunction.Call defers.
+					defer func() { declineReuseOfFailedCall(ctx, fnCall, err) }()
+					return res, errors.New("the function failed")
+				}),
+			}.Install(srv)
+			scoped, scopes := dagql.WithCallScopes(ctx)
+			var res dagql.ObjectResult[*Agent]
+			require.Error(t, srv.Select(scoped, srv.Root(), &res, dagql.Selector{Field: field}))
+			require.Equal(t, tc.declined, scopes.ReuseDeclined())
+		})
+	}
+}
+
+// The call's mark of having asked is shared by its copies, and the call
+// declines reuse once, whoever marks it, however often and at once.
+func TestFunctionCallPromptedMarkIsSharedByCopies(t *testing.T) {
+	fnCall := newFunctionCall(FunctionCall{})
+	var declined atomic.Int64
+	decline := func() { declined.Add(1) }
+	fnCall.prompted.onFirst.Store(&decline)
+	copied := *fnCall
+	require.False(t, fnCall.Prompted())
+
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Add(2)
+		go func() { defer wg.Done(); fnCall.MarkPrompted() }()
+		go func() { defer wg.Done(); copied.MarkPrompted() }()
+	}
+	wg.Wait()
+	require.True(t, fnCall.Prompted())
+	require.True(t, copied.Prompted(), "a copy of the call is marked with it")
+	require.EqualValues(t, 1, declined.Load(), "the call declines reuse once")
+
+	require.NotPanics(t, func() { (*FunctionCall)(nil).MarkPrompted() })
 }
 
 // The same module call made by two agents, or by an agent and by no agent,

@@ -2102,6 +2102,39 @@ func (c *Cache) addFramePostingsLocked(resID sharedResultID, recipe digest.Diges
 	}
 }
 
+// egraphTermToIndex is a term that indexing a result associates it with.
+type egraphTermToIndex struct {
+	selfDigest   digest.Digest
+	inputDigests []digest.Digest
+	inputRefs    []ResultCallStructuralInputRef
+}
+
+// resultTermsToIndex returns the terms a result is indexed under: the request's,
+// when it has a request frame, and its own result's when it differs. A result
+// without a request frame is indexed as its own call alone (DeclineReuse): no
+// request term points at it.
+func resultTermsToIndex(
+	hasRequest bool,
+	requestSelf digest.Digest,
+	requestInputs []digest.Digest,
+	requestInputRefs []ResultCallStructuralInputRef,
+	hasResultTerm bool,
+	resultTermSelf digest.Digest,
+	resultTermInputs []digest.Digest,
+	resultTermInputRefs []ResultCallStructuralInputRef,
+) []egraphTermToIndex {
+	var terms []egraphTermToIndex
+	if hasRequest {
+		terms = append(terms, egraphTermToIndex{requestSelf, requestInputs, requestInputRefs})
+	}
+	// Only index both input+return terms if they are actually different
+	sameAsRequest := hasRequest && requestSelf == resultTermSelf && slices.Equal(requestInputs, resultTermInputs)
+	if hasResultTerm && !sameAsRequest {
+		terms = append(terms, egraphTermToIndex{resultTermSelf, resultTermInputs, resultTermInputRefs})
+	}
+	return terms
+}
+
 func (c *Cache) indexWaitResultInEgraphLocked(
 	ctx context.Context,
 	requestFrame *ResultCall,
@@ -2199,33 +2232,9 @@ func (c *Cache) indexWaitResultInEgraphLocked(
 	// associate the result with the relevant terms and apply any necessary eq class unions + repairs
 	//
 
-	termsToIndex := []struct {
-		selfDigest   digest.Digest
-		inputDigests []digest.Digest
-		inputRefs    []ResultCallStructuralInputRef
-	}{
-		{
-			selfDigest:   requestSelf,
-			inputDigests: requestInputs,
-			inputRefs:    requestInputRefs,
-		},
-	}
-	// Only index both input+return terms if they are actually different
-	shouldIndexResultTerm := hasResultTerm
-	if shouldIndexResultTerm && requestSelf == resultTermSelf && slices.Equal(requestInputs, resultTermInputs) {
-		shouldIndexResultTerm = false
-	}
-	if shouldIndexResultTerm {
-		termsToIndex = append(termsToIndex, struct {
-			selfDigest   digest.Digest
-			inputDigests []digest.Digest
-			inputRefs    []ResultCallStructuralInputRef
-		}{
-			selfDigest:   resultTermSelf,
-			inputDigests: resultTermInputs,
-			inputRefs:    resultTermInputRefs,
-		})
-	}
+	termsToIndex := resultTermsToIndex(requestFrame != nil,
+		requestSelf, requestInputs, requestInputRefs,
+		hasResultTerm, resultTermSelf, resultTermInputs, resultTermInputRefs)
 
 	for _, term := range termsToIndex {
 		inputProvenance, err := c.inputProvenanceForRefs(term.inputRefs)

@@ -256,6 +256,18 @@ func (PromptSuite) TestSessionMemory(ctx context.Context, t *testctx.T) {
 		s.answer(tc.answer)
 		s.finish("\n" + tc.want)
 	}
+
+	// A function that asks is never reused, whatever cache policy it declares,
+	// and neither are the calls on the object it returns: each session asks,
+	// and a call made on its object, cached by the call that returned it,
+	// is made again.
+	for _, tc := range []struct{ answer, want string }{{"y", "yes"}, {"n", "no"}} {
+		s = startPromptSession(ctx, t, workdir, configHome, `asker | verdict --message="Verdict?" | sentence`)
+		s.expect(`Verdict?`)
+		s.expect(`(requested by module "asker", function "Asker.verdict")`)
+		s.answer(tc.answer)
+		s.finish("the answer is " + tc.want)
+	}
 }
 
 func (PromptSuite) TestPersistentKey(ctx context.Context, t *testctx.T) {

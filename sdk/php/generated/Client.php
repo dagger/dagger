@@ -296,7 +296,7 @@ class Client extends Client\AbstractClient implements Client\IdAble, Node
      *
      * Answers are remembered for the session, per asking module, message and kind of answer (and, for a choice, the choices offered).
      *
-     * A module function that asks is never reused for another call. Calls on an object it returns are cached by the function call, though: a function returning an object built from an answer should declare a per-session (or never) cache policy, so another session gets its own.
+     * A module function that asks is never reused for another call, and neither is what it returns: calls on an object it returns are made again for each call of the function.
      */
     public function prompt(string $message, ?string $key = null): Prompt
     {

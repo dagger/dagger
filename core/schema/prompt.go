@@ -18,6 +18,11 @@ var _ SchemaResolvers = &promptSchema{}
 // promptVersion is the first engine version with the prompt API.
 const promptVersion = "v1.0.0-beta.33"
 
+// promptReuseVersion is the first engine version whose description of
+// Query.prompt says that a function that asks is not reused, nor what it
+// returns.
+const promptReuseVersion = "v1.0.0-beta.34"
+
 // promptExperimental marks every entry point of the prompt API, so codegen
 // flags them all.
 const promptExperimental = "Prompt APIs are likely to change."
@@ -30,13 +35,29 @@ func (s *promptSchema) Install(srv *dagql.Server) {
 	dagql.Fields[core.PromptChoiceAnswer]{}.Install(srv)
 
 	dagql.Fields[*core.Query]{
+		// Views before promptReuseVersion retain the original field description.
 		dagql.Func("prompt", s.prompt).
-			View(view).
+			View(core.ViewIntersection{view, BeforeVersion(promptReuseVersion)}).
 			Experimental(promptExperimental).
 			Doc(`Ask the user a question.`,
 				`Nothing is asked until an answer is selected from the returned Prompt, in the terminal of the client running the session, which shows who asks: the agent, module and function, as the engine knows them.`,
 				`Answers are remembered for the session, per asking module, message and kind of answer (and, for a choice, the choices offered).`,
 				`A module function that asks is never reused for another call. Calls on an object it returns are cached by the function call, though: a function returning an object built from an answer should declare a per-session (or never) cache policy, so another session gets its own.`).
+			Args(
+				dagql.Arg("message").Doc(`The question, as Markdown.`),
+				dagql.Arg("key").Doc(
+					`Remember answers beyond the session under this key, in the user's configuration (prompt-answers.json in Dagger's configuration directory, where they can be removed), for the asking module only. The user is told so when asked.`,
+					`Only modules loaded from git are remembered so; secrets never are.`,
+				),
+			),
+
+		dagql.Func("prompt", s.prompt).
+			View(AfterVersion(promptReuseVersion)).
+			Experimental(promptExperimental).
+			Doc(`Ask the user a question.`,
+				`Nothing is asked until an answer is selected from the returned Prompt, in the terminal of the client running the session, which shows who asks: the agent, module and function, as the engine knows them.`,
+				`Answers are remembered for the session, per asking module, message and kind of answer (and, for a choice, the choices offered).`,
+				`A module function that asks is never reused for another call, and neither is what it returns: calls on an object it returns are made again for each call of the function.`).
 			Args(
 				dagql.Arg("message").Doc(`The question, as Markdown.`),
 				dagql.Arg("key").Doc(

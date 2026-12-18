@@ -2573,7 +2573,7 @@ type FunctionCall struct {
 
 	// prompted records that the call, or a call it made, asked the user a
 	// question (see MarkPrompted). Engine-side only; shared by copies.
-	prompted *atomic.Bool
+	prompted *promptedMark
 
 	// parentTyped is the receiver object the function was called on, carrying its
 	// dagql ID. It is engine-side only (not persisted, not sent to the module),
@@ -2841,21 +2841,57 @@ func (fnCall *FunctionCall) OwnerSecretRead() bool {
 	return fnCall != nil && fnCall.ownerSecretRead != nil && fnCall.ownerSecretRead.Load()
 }
 
+// promptedMark is whether a function call asked the user a question, and what
+// to do when it first does. Copies of the call share it.
+type promptedMark struct {
+	marked atomic.Bool
+	// onFirst is the call's decision to decline reuse of its result
+	// (FunctionCall.declineReuseWhenPrompted), made by the call's own
+	// resolver. It can be set after the call is marked, so whoever sets it
+	// checks marked, and it is safe to run twice.
+	onFirst atomic.Pointer[func()]
+}
+
 // MarkPrompted records that the call asked the user a question (see
 // Query.prompt). Its result may depend on the answer, which nothing in its
 // cache key says, so it is never reused: unlike a call that read its owner's
 // secret, not even when it returns a result the cache already holds, since
 // that result can encode the answer too (a build made only on a yes, say)
 // without carrying anything another session lacks.
+//
+// The call declines reuse (dagql.DeclineReuse) as it is first marked, before
+// the answer comes: the callers that joined the call while the user is asked
+// are released at once, to ask the user themselves, rather than being given the
+// answer of one.
 func (fnCall *FunctionCall) MarkPrompted() {
-	if fnCall != nil && fnCall.prompted != nil {
-		fnCall.prompted.Store(true)
+	if fnCall == nil || fnCall.prompted == nil {
+		return
+	}
+	if !fnCall.prompted.marked.CompareAndSwap(false, true) {
+		return
+	}
+	if decline := fnCall.prompted.onFirst.Load(); decline != nil {
+		(*decline)()
+	}
+}
+
+// declineReuseWhenPrompted has the call decline reuse of its result when it
+// asks the user a question: ctx is the context of the call's own resolver
+// (dagql.DeclineReuse reads it).
+func (fnCall *FunctionCall) declineReuseWhenPrompted(ctx context.Context) {
+	if fnCall == nil || fnCall.prompted == nil {
+		return
+	}
+	decline := func() { dagql.DeclineReuse(ctx) }
+	fnCall.prompted.onFirst.Store(&decline)
+	if fnCall.prompted.marked.Load() {
+		decline()
 	}
 }
 
 // Prompted reports whether MarkPrompted was called.
 func (fnCall *FunctionCall) Prompted() bool {
-	return fnCall != nil && fnCall.prompted != nil && fnCall.prompted.Load()
+	return fnCall != nil && fnCall.prompted != nil && fnCall.prompted.marked.Load()
 }
 
 // EngineWork reports whether the call was made as the engine's own work
@@ -2894,7 +2930,7 @@ type functionCallReturn struct {
 func newFunctionCall(fnCall FunctionCall) *FunctionCall {
 	fnCall.returnState = &functionCallReturnState{}
 	fnCall.ownerSecretRead = &atomic.Bool{}
-	fnCall.prompted = &atomic.Bool{}
+	fnCall.prompted = &promptedMark{}
 	return &fnCall
 }
 

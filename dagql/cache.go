@@ -4796,7 +4796,10 @@ type ongoingCall struct {
 	keptOverRemote         bool
 	keptOverRemoteMergedAt int64
 
-	waitCh                      chan struct{}
+	waitCh chan struct{}
+	// reuseDeclinedCh is closed when the resolver declines reuse
+	// (DeclineReuse), to release the callers that joined the call.
+	reuseDeclinedCh             chan struct{}
 	cancel                      context.CancelCauseFunc
 	waiters                     int
 	err                         error
@@ -4896,6 +4899,21 @@ func (c *Cache) retireOngoingCallLocked(oc *ongoingCall) {
 	if c.ongoingCalls[oc.callConcurrencyKeys] == oc {
 		delete(c.ongoingCalls, oc.callConcurrencyKeys)
 	}
+}
+
+// errJoinedCallDeclinedReuse tells a caller that joined a call whose resolver
+// declined reuse (DeclineReuse) that the call's result isn't its own: it runs
+// the call itself (getOrInitCallTakingOver).
+var errJoinedCallDeclinedReuse = errors.New("the call it joined declined reuse of its result")
+
+// releaseJoinersOfDeclinedReuse is the call's DeclineReuse: it takes oc out of
+// ongoingCalls, so no caller joins it from now on, and releases the callers
+// that joined it. Called once, by the resolver, so the channel closes once.
+func (c *Cache) releaseJoinersOfDeclinedReuse(oc *ongoingCall) {
+	c.callsMu.Lock()
+	defer c.callsMu.Unlock()
+	c.retireOngoingCallLocked(oc)
+	close(oc.reuseDeclinedCh)
 }
 
 // sharedWorkTakeoverError tells a waiter of a shared call to run the call again
@@ -7870,6 +7888,8 @@ func (c *Cache) GetOrInitCall(
 		}
 		c.recordCallResultExpiry(ctx, scopes, req, res)
 	}
+	// A call that declined reuse and failed stands alone as one that didn't.
+	scopes.recordCallReuseDeclined(req)
 	if op.finish(callErr == nil && res != nil) {
 		return nil, fmt.Errorf("get or init call: %w: %q", ErrCacheSessionReleased, sessionID)
 	}
@@ -7956,8 +7976,35 @@ func (c *Cache) getOrInitCallTakingOver(
 	fn func(context.Context) (AnyResult, error),
 	profOp *wcprof.Op,
 ) (AnyResult, error) {
-	for takeovers := 0; ; takeovers++ {
-		res, err := c.getOrInitCallInner(ctx, sessionID, resolver, req, fn, profOp)
+	attempt := req
+	for takeovers := 0; ; {
+		res, err := c.getOrInitCallInner(ctx, sessionID, resolver, attempt, fn, profOp)
+		// Only the bare signal releases the caller: joined with another
+		// failure, it is that failure's to return.
+		if err == errJoinedCallDeclinedReuse {
+			if ctx.Err() != nil {
+				// The caller left as well: the call isn't its to make.
+				return nil, context.Cause(ctx)
+			}
+			// The call this one joined declined reuse of its result, which
+			// isn't this caller's own. It makes the call itself: a call that
+			// joins no other, so it can't be released again, and no part of
+			// the budget for the calls a removed session started.
+			own := *req
+			own.ConcurrencyKey = ""
+			own.ReuseDeclined = false
+			attempt = &own
+			if ev := req.CacheEvidence; ev != nil {
+				// The new attempt decides again; the joined outcome was the
+				// first attempt's.
+				ev.Outcome = ""
+			}
+			continue
+		}
+		if attempt != req {
+			// What runs after the call reads the caller's request.
+			req.ReuseDeclined = attempt.ReuseDeclined
+		}
 		var takeover *sharedWorkTakeoverError
 		if !errors.As(err, &takeover) {
 			return res, err
@@ -7965,6 +8012,7 @@ func (c *Cache) getOrInitCallTakingOver(
 		if takeovers == maxSharedCallTakeovers {
 			return nil, fmt.Errorf("shared call takeover budget exhausted after %d foreign-session takeovers: %w", maxSharedCallTakeovers, takeover.err)
 		}
+		takeovers++
 	}
 }
 
@@ -8299,6 +8347,7 @@ func (c *Cache) getOrInitCallInner(
 		callConcurrencyKeys:     callConcKeys,
 		ttlSeconds:              req.TTL,
 		waitCh:                  make(chan struct{}),
+		reuseDeclinedCh:         make(chan struct{}),
 		cancel:                  cancel,
 		waiters:                 1,
 		clientScopeLease:        clientScopeLease,
@@ -8315,6 +8364,7 @@ func (c *Cache) getOrInitCallInner(
 		profSkip: req.ResultCall.ProfileSkip,
 	}
 	oc.sharedWorkCtx = context.WithValue(oc.sharedWorkCtx, ongoingCallContextKey{}, oc)
+	decline.raise = func() { c.releaseJoinersOfDeclinedReuse(oc) }
 	addWaitLocked(ctx, oc)
 	if req.IsPersistable {
 		oc.isPersistable.Store(true)
@@ -8514,6 +8564,14 @@ func (c *Cache) wait(
 	joined bool,
 ) (AnyResult, error) {
 	defer c.removeWait(ctx, oc)
+	// The caller of the call reads its mark whatever the call's outcome: a call
+	// that declined reuse and then failed, as a prompt that was cancelled does,
+	// still stands alone, and so does what stands for it (CallScopes). A caller
+	// that joined the call never ran it: it reads the mark of the call it makes
+	// itself once released (getOrInitCallTakingOver).
+	if !joined {
+		defer func() { req.ReuseDeclined = oc.persistDecline.isReuseDeclined() }()
+	}
 	var (
 		completionErr error
 		canceledErr   error
@@ -8538,9 +8596,17 @@ func (c *Cache) wait(
 	// cache layer because a telemetry-suppressed caller never enters AroundFunc,
 	// and absolute Unix nanos so the loader can rebase to the trace epoch.
 	otelWaitStartNS := time.Now().UnixNano()
+	// A caller that joined the call is released when the resolver declines
+	// reuse. The call's own caller isn't: its result is its own.
+	var released <-chan struct{}
+	if joined {
+		released = oc.reuseDeclinedCh
+	}
 	select {
 	case <-oc.waitCh:
 		completed = true
+	case <-released:
+		canceledErr = errJoinedCallDeclinedReuse
 	case <-ctx.Done():
 		canceledErr = context.Cause(ctx)
 	}
@@ -8553,6 +8619,14 @@ func (c *Cache) wait(
 		EmitOTelWait(ctx, oc.execSpanCtx, reason, otelWaitStartNS, time.Now().UnixNano())
 	}
 
+	if completed && joined && oc.persistDecline.isReuseDeclined() {
+		// The call finished as it declined reuse, before this caller was
+		// released: its outcome isn't this caller's either. Leaving through
+		// the path below, as a caller that stops waiting does, whatever the
+		// outcome was.
+		completed = false
+		canceledErr = errJoinedCallDeclinedReuse
+	}
 	if completed {
 		completionErr = oc.err
 	}
@@ -8803,6 +8877,9 @@ func (c *Cache) initCompletedResult(ctx context.Context, resolver TypeResolver, 
 	now := time.Now()
 	nowUnix := c.clockNow().Unix()
 	oc.persistedEdgeExpiresAtUnix = oc.candidateExpiryUnix(nowUnix)
+	// One decision for the whole publication: whether the resolver declined
+	// reuse (DeclineReuse) is read once, so the stamp and the indexing agree.
+	reuseDeclined := oc.persistDecline.isReuseDeclined()
 	var (
 		resultTermSelf   digest.Digest
 		resultTermInputs []digest.Digest
@@ -8893,6 +8970,21 @@ func (c *Cache) initCompletedResult(ctx context.Context, resolver TypeResolver, 
 				return fmt.Errorf("bind result to session: %w", err)
 			}
 			oc.res.boundSession = handle
+		}
+		if reuseDeclined {
+			// The result's recipe is its own before anything is derived from
+			// the frame or indexed. A call answered with nothing has no frame
+			// yet, so it takes the request's.
+			frame := oc.res.loadResultCall()
+			if frame == nil {
+				frame = req.ResultCall
+			}
+			stamped, err := declinedReuseFrame(ctx, frame)
+			if err != nil {
+				return fmt.Errorf("stamp result that declined reuse: %w", err)
+			}
+			oc.res.storeResultCall(stamped)
+			c.traceResultCallFrameUpdated(ctx, oc.res, "init_completed_result_declined_reuse_frame", frame, stamped)
 		}
 	}
 	requestForIndex := req
@@ -9250,27 +9342,44 @@ func (c *Cache) initCompletedResult(ctx context.Context, resolver TypeResolver, 
 	// - 0 means "no TTL for this writer", not necessarily "never expire globally".
 	// - if any writer provides TTL, we keep the earliest non-zero expiry.
 	// - 0 only remains when all writers are 0.
-	c.markEntryClassLocked(oc.res.id, StampCallReturned)
-	c.setExpiryLocked(oc.res, mergeSharedResultExpiryUnix(
-		oc.res.expiresAtUnix,
-		oc.candidateExpiryUnix(nowUnix),
-	))
+	//
+	// A result the cache already held, returned by a call that declined reuse,
+	// is left as it is: it is shared with every call that reaches it, so the
+	// call neither lowers its expiry nor is taught to it.
+	heldAfterDeclinedReuse := reuseDeclined && resWasCacheBacked
+	if !heldAfterDeclinedReuse {
+		c.markEntryClassLocked(oc.res.id, StampCallReturned)
+		c.setExpiryLocked(oc.res, mergeSharedResultExpiryUnix(
+			oc.res.expiresAtUnix,
+			oc.candidateExpiryUnix(nowUnix),
+		))
+	}
 	resultCall := oc.res.loadResultCall()
-	indexErr := c.indexWaitResultInEgraphLocked(
-		ctx,
-		requestForIndex.ResultCall,
-		resultCall,
-		requestDigest,
-		responseDigest,
-		requestSelf,
-		requestInputs,
-		requestInputRefs,
-		resultTermSelf,
-		resultTermInputs,
-		resultTermRefs,
-		hasResultTerm,
-		oc.res,
-	)
+	var indexErr error
+	if !heldAfterDeclinedReuse {
+		// A new result that declined reuse is indexed under its own recipe
+		// alone: the request's recipe and term, which another call at the same
+		// request would find it by, are left out (requestFrame nil).
+		indexedRequest := requestForIndex.ResultCall
+		if reuseDeclined {
+			indexedRequest = nil
+		}
+		indexErr = c.indexWaitResultInEgraphLocked(
+			ctx,
+			indexedRequest,
+			resultCall,
+			requestDigest,
+			responseDigest,
+			requestSelf,
+			requestInputs,
+			requestInputRefs,
+			resultTermSelf,
+			resultTermInputs,
+			resultTermRefs,
+			hasResultTerm,
+			oc.res,
+		)
+	}
 	// Indexing registers the fresh result and makes it lookup-visible, but
 	// nothing owns it until the handoff hold below, so a failure anywhere in
 	// this critical section must roll the partial publication back before
@@ -9317,8 +9426,9 @@ func (c *Cache) initCompletedResult(ctx context.Context, resolver TypeResolver, 
 		c.indexRecipeLocked(recipeDigest, oc.res)
 	}
 	// A session that does not cover the recorded item's requirements keeps
-	// its new item beside it, unrecorded.
-	if req.ListItem && !resWasCacheBacked && c.listItemLocked(req, nowUnix) == nil {
+	// its new item beside it, unrecorded, and so does an item whose call
+	// declined reuse: no other read of the position may find it.
+	if req.ListItem && !resWasCacheBacked && !reuseDeclined && c.listItemLocked(req, nowUnix) == nil {
 		c.recordListItemLocked(req, oc.res)
 	}
 	for _, dep := range resultCallDeps {
