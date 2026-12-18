@@ -45,11 +45,6 @@ type artifactRootSelection struct {
 func (fc *FuncCommand) rootFlagNames(cmd *cobra.Command) map[string]bool {
 	names := map[string]bool{}
 	cmd.Flags().VisitAll(func(flag *pflag.Flag) { names[cliName(flag.Name)] = true })
-	// Before connecting, only static flags are known. A constructor
-	// argument could still be a collection selector at this point.
-	if fc.mod == nil {
-		return names
-	}
 	add := func(fn *modFunction) {
 		if fn == nil {
 			return
@@ -189,6 +184,15 @@ func (fc *FuncCommand) selectArtifactRoot(ctx context.Context, cmd *cobra.Comman
 	value := results[0].Value
 
 	typeDef := fc.mod.GetTypeDef(value.Type)
+	if typeDef == nil {
+		// The first schema query can be scoped to a module whose name
+		// matches the item's method. The scope applies only once, so
+		// query again to include the module that defines the item.
+		if err := fc.mod.loadTypeDefs(ctx, dag, loadTypeDefsOpts{HideCore: true}); err != nil {
+			return err
+		}
+		typeDef = fc.mod.GetTypeDef(value.Type)
+	}
 	if typeDef == nil {
 		return fmt.Errorf("type %q of artifact %s is not in the loaded schema", value.Type, items[0].URI)
 	}
