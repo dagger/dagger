@@ -186,6 +186,7 @@
 ["","oci-sha",["registry.dagger.io/engine:v1.0.0-beta.25"],"sha256:39abecfe0eba4c91035dcfc9f72c8a3963ae60481326082b48d78f2230202834"]
 ["","oci-sha",["registry.dagger.io/engine:v1.0.0-beta.27"],"sha256:ad121f720ed9bfb8e740f99dd783fa8472965a5e262fc64ff3ef2634cea1e6dd"]
 ["","oci-sha",["registry.dagger.io/engine:v1.0.0-beta.32"],"sha256:ac2122a679df84de06ab841a92a4255580e6b1262538a8b684b3087b4c483ee3"]
+["","oci-sha",["registry.dagger.io/engine:v1.0.0-beta.33"],"sha256:8a06c8ce9be6a1773ec97b0f6a29f512b76b72229a9800b10767c93d75c0fb65"]
 ["","vanity-url",["https://dagger.io/dotnet/PsScriptAnalyzer"],"https://github.com/dagger/PsScriptAnalyzer"]
 ["","vanity-url",["https://dagger.io/go"],"https://github.com/dagger/go"]
 ["","vanity-url",["https://dagger.io/kubernetes/helm"],"https://github.com/dagger/helm"]

@@ -32,3 +32,18 @@ check passes while the release notes tell readers about it.
 - **Delete it** in the pull request that moves `internal/version/VERSION` to
   the next release: its difference is part of the newest release from then on,
   and the check fails for a patch that names an earlier release.
+
+## Regenerated modules
+
+The `engine-dev` check `all-sdks-upgrade` fails when this tree's engine and CLI
+regenerate the modules that the newest release generated differently. A patch
+in `.dagger/accepted/all-sdks-upgrade/` records such a difference accepted on
+purpose, under the same rules: the same name, the same `Accepts` in a release
+note, the same deletion. It lives outside every module's source, so adding one
+changes no module. It applies at the root of the workspace that the release
+generated, and the regenerated workspace must match the result exactly. Write
+it with:
+
+```console
+dagger api call engine-dev all-sdks-upgrade-changes as-patch export --path .dagger/accepted/all-sdks-upgrade/<newest release>-<topic>.patch
+```
