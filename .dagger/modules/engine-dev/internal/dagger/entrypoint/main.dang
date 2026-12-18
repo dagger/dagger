@@ -34,15 +34,15 @@ type Entrypoint implements ModuleEntrypoint {
         .withFunction(
           function("AllSdksUpgrade", typeDef.withKind(TypeDefKind.VOID_KIND).withOptional(true))
             .withDescription("What the newest release generates stays up to date after an upgrade to this\nsource's engine and CLI, but for the differences that a patch in\n.dagger/accepted/all-sdks-upgrade accepts and an unreleased release-note\nentry names. The release is the newest below internal/version/VERSION, as\nfor test-released-schema.")
-            .withSourceMap(sourceMap("all_sdks_upgrade.go", 35, 1))
+            .withSourceMap(sourceMap("all_sdks_upgrade.go", 93, 1))
             .withCheck
-            .withArg("ws", typeDef.withObject("Workspace"), sourceMap: sourceMap("all_sdks_upgrade.go", 35, 59))
+            .withArg("ws", typeDef.withObject("Workspace"), sourceMap: sourceMap("all_sdks_upgrade.go", 93, 59))
         )
         .withFunction(
           function("AllSdksUpgradeChanges", typeDef.withObject("Changeset"))
-            .withDescription("The changes that this source's engine and CLI make to what the newest\nrelease generates, from the result of the patches already accepted: the\npatch that accepts them is their asPatch. The release's CLI and engine make\na workspace with the dagger.io/sdk modules of seven SDKs at their newest\nversions, a Dang module greetings, and a module of each SDK with a client of\ngreetings, and this source's CLI and engine regenerate it.")
-            .withSourceMap(sourceMap("all_sdks_upgrade.go", 84, 1))
-            .withArg("ws", typeDef.withObject("Workspace"), sourceMap: sourceMap("all_sdks_upgrade.go", 84, 66))
+            .withDescription("The changes that this source's engine and CLI make to what the newest\nrelease generates, from the result of the patches already accepted: the\npatch that accepts them is their asPatch. The release's CLI and engine make\na workspace with the dagger.io/sdk modules of seven SDKs at their newest\nversions, a Dang module greetings, and a module of each SDK with a client of\ngreetings, whose function greet calls greetings.hello. This source's CLI and\nengine call greet in each module, then regenerate the workspace.")
+            .withSourceMap(sourceMap("all_sdks_upgrade.go", 143, 1))
+            .withArg("ws", typeDef.withObject("Workspace"), sourceMap: sourceMap("all_sdks_upgrade.go", 143, 66))
         )
         .withFunction(
           function("CLISource", typeDef.withObject("Directory"))
