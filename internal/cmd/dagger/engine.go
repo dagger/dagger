@@ -8,9 +8,11 @@ import (
 	"os"
 	"reflect"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
+	"dagger.io/dagger/core"
 	"github.com/dagger/dagger/dagql/dagui"
 	"github.com/dagger/dagger/dagql/idtui"
 	"github.com/dagger/dagger/engine"
@@ -202,7 +204,19 @@ func withEngineAction(
 			detachInterrupts()
 			return nil
 		})
-		cleanup.Add("close dagger session", sess.Close)
+		cleanup.Add("close dagger session", func() error {
+			// A command that created its session and failed before it
+			// started leaves nothing to attach to, and the user never saw the
+			// session's ID: end the session. The command's telemetry is handed
+			// to the engine before this runs.
+			if params.Background && rerr != nil && params.DetachedSession && !backgroundStatus.hasStarted() {
+				stopErr := core.NewQuery(sess.Dagger()).Engine().Session(sess.SessionID).Stop(context.WithoutCancel(ctx))
+				if stopErr != nil {
+					slog.Warn("failed to stop the session of a command that did not start", "error", stopErr)
+				}
+			}
+			return sess.Close()
+		})
 		detach := cliLocalTelemetry.attach(ctx, sess)
 		traceID := dagui.TraceID{TraceID: trace.SpanContextFromContext(ctx).TraceID()}
 		if live := startLiveLogs(ctx, Frontend, sess, sess.LogsPresence(), traceID); live != nil {
@@ -242,6 +256,25 @@ func withEngineAction(
 		})
 
 		Frontend.SetClient(sess.Dagger())
+
+		if params.Background {
+			reportBackgroundSession(sess.SessionID)
+			// A background client exits when the engine closes it or ends
+			// its session.
+			var cancel context.CancelCauseFunc
+			ctx, cancel = context.WithCancelCause(ctx)
+			cleanup.Add("stop watching the session", func() error {
+				cancel(nil)
+				return nil
+			})
+			go func() {
+				select {
+				case <-sess.AttachablesDone():
+					cancel(errors.New("the session ended or closed this client"))
+				case <-ctx.Done():
+				}
+			}()
+		}
 
 		return cleanup.Run, fn(ctx, sess)
 	})
@@ -406,6 +439,17 @@ func frontendCanPrompt(fe idtui.Frontend) bool {
 // after initEngineTelemetry. Shared by withEngine and withSetupSessions.
 func finalizeEngineParams(ctx context.Context, params client.Params) (client.Params, error) {
 	params.GitRemote, params.WorkspacePath = cloudWorkspace(ctx, params.Workspace)
+
+	if sessionFlag != "" {
+		if inNestedSession() {
+			return params, errors.New("--session is not supported inside another Dagger session (DAGGER_SESSION_PORT is set)")
+		}
+		params.SessionID = sessionFlag
+		params.JoinExistingSession = true
+	}
+	if params.Command == "" {
+		params.Command = strings.Join(append([]string{"dagger"}, os.Args[1:]...), " ")
+	}
 
 	params.CloudURLCallback = func(ctx context.Context, url string, msg string, logged bool) {
 		Frontend.SetCloudURL(ctx, url, msg, logged)
