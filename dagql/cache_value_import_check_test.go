@@ -98,3 +98,38 @@ func TestAStoredBundlesCheckFindsEachFault(t *testing.T) {
 	stored[1] = []declaredPart{absent, stored[1][0]}
 	require.NoError(t, validateStoredBundle(bundle, stored), "the last part declared at the address")
 }
+
+// A part its producer knows has no source is an output that is pending and
+// has no chain: it offers nothing, so a merge attaches no offer to its row,
+// and the part is made. It may keep its owner, which holds the rows the owner
+// names in the bundle's closure, as it does with a chain: a bundle refuses a
+// row its roots don't reach. Only a pending output may: another state with an
+// owner and no chain is refused.
+func TestAPendingOutputWithoutAChainMayKeepItsOwner(t *testing.T) {
+	t.Parallel()
+	// The bundle has a row, 3, that only the output's owner reaches.
+	build := func(t *testing.T) (ValueBundle, map[uint64][]declaredPart) {
+		t.Helper()
+		bundle, stored := checkTestBundle(t)
+		bundle.Values = append(bundle.Values, TransferredValue{Ordinal: 3, SenderNumber: 9, Record: PersistedRecord{ResultID: 9}, Held: "xxh3:fedcba9876543210"})
+		bundle.Outputs = []TransferredOutput{{Ordinal: 1, Address: bundle.Outputs[0].Address, State: "pending", Owner: &PersistedOfferOwner{DependencyIDs: []uint64{3}}}}
+		return bundle, stored
+	}
+	bundle, stored := build(t)
+	require.NoError(t, validateStoredBundle(bundle, stored), "the owner keeps row 3 in the closure")
+
+	bundle.Outputs[0].Owner = nil
+	require.ErrorContains(t, validateStoredBundle(bundle, stored), "outside its root closure", "without the owner, row 3 is no part of it")
+
+	for _, state := range []string{"absent", "metadata"} {
+		t.Run(state, func(t *testing.T) {
+			t.Parallel()
+			bundle, stored := build(t)
+			bundle.Outputs[0].State = state
+			part := stored[1][0]
+			part.state = state
+			stored[1] = []declaredPart{part}
+			require.ErrorContains(t, validateStoredBundle(bundle, stored), "output owner without chain")
+		})
+	}
+}

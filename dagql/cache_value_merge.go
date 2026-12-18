@@ -1631,7 +1631,8 @@ func (c *Cache) keptMergeRecords(ctx context.Context, prep *valueMergePrep) map[
 }
 
 // embedMergedParts prepares the bundle's parts for the cache. On an engine,
-// the outputs with chains become offers embedded in their records, and every
+// the outputs with chains become offers embedded in their records (one with
+// none offers nothing, and its part has no offer), and every
 // offer the records carry has its chain's layers taken from the cache's
 // table (valueMergePrep.chains), by ordinal and part key: the bundle's check
 // refused a row that offers one part twice. The Cloud drops every part,
