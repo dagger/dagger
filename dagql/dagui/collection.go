@@ -28,6 +28,9 @@ type CollectionRow struct {
 // CollectionTable returns a read-only table for a surfaced collection group,
 // or nil if it has no comparable matrix items. Use the actual surfaced
 // children: repeated runs can contribute items from different group spans.
+// Intended for views showing each item's full test tree: keys named in that
+// tree may be omitted, even if another item reported the same tests. Rows
+// distinguish items, not reconstruct their original selector lists.
 func (db *DB) CollectionTable(group *CheckNode) *CollectionTable {
 	if group == nil || group.Span == nil || !group.Span.CheckCollectionGroup || len(group.Children) < 2 {
 		return nil
@@ -145,15 +148,12 @@ func coverKeys(view *TestView, pending map[string]bool) {
 			_, name, _ = strings.Cut(name, "/")
 		}
 	}
-	var suite string
-	for _, test := range view.BySpan {
+	// ByID includes the virtual suites that the test tree actually shows.
+	// A nested case's suite attribute alone does not create a suite.
+	for _, test := range view.ByID {
 		cover(test.Name)
 		if test.FullName != test.Name {
 			cover(test.FullName)
-		}
-		if test.Span != nil && test.Span.TestSuiteName != suite {
-			suite = test.Span.TestSuiteName
-			cover(suite)
 		}
 		if len(pending) == 0 {
 			return

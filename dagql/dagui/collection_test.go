@@ -82,6 +82,20 @@ func TestCollectionTableRestoresCoveredColumn(t *testing.T) {
 	}
 }
 
+func TestCollectionTableNestedSuiteMetadata(t *testing.T) {
+	db := collectionDB(testMatrix+"&module=app&pkg=a", testMatrix+"&module=lib&pkg=b")
+	for i, pkg := range []string{"a", "b"} {
+		parent := testSnapshot(byte(4+i), "TestParent", testID(byte(2+i)), TestStatusSuccess)
+		child := testSnapshot(byte(6+i), "TestParent/sub", parent.ID, TestStatusSuccess)
+		child.TestSuiteName = pkg
+		db.ImportSnapshots([]SpanSnapshot{parent, child})
+	}
+	table := db.CollectionTable(db.SurfacedChecks()[0])
+	if table == nil || !slices.Equal(table.Columns, []string{"module", "pkg"}) {
+		t.Fatalf("no suite in the tree covers pkg: %+v", table)
+	}
+}
+
 func TestCollectionTableExplicitAbsence(t *testing.T) {
 	db := collectionDB(testMatrix+"&pkg=a&!os", testMatrix+"&pkg=b&os=linux")
 	db.ImportSnapshots([]SpanSnapshot{testSnapshot(5, "TestOS/linux", testID(3), TestStatusSuccess)})
