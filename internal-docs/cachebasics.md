@@ -363,6 +363,26 @@ that `engine.StopWhenSessionCloses` cancels. Callers that joined before keep
 waiting. If the run then succeeds they get its result. If it fails, they make the
 call themselves, and the release counts as `producer_closed`.
 
+A run can also learn, while it goes on, that its result is not for a foreign
+waiter's session. It then releases that waiter at once, in the same way: the
+waiter makes the call itself, and the release counts under the reason below.
+
+- `session_bound`: the call is bound to its producer's session. The resolver says
+  so (`BindToSession`), or reads a call keyed to the session, as module loading
+  and a collection listing do (`CallScopes`). The run releases every foreign
+  waiter and leaves the shared indexes, so no other session joins it. Callers of
+  its own session still do.
+- `borrowed`: the resolver borrowed session resources (`RequireSessionResourcesOf`,
+  which a module function calls as its work records what it borrowed, not only
+  at its end) that the waiter's session lacks. A waiter whose session holds
+  them keeps waiting.
+- `reuse_declined`: the resolver declined reuse of its result (`DeclineReuse`).
+  Callers of the producer's session are released too, as they always were.
+
+The run excludes a waiter only until it begins to decide for it at its end: a
+waiter excluded before that gets no decision. The decision, once begun, is the
+waiter's outcome.
+
 ## The short mental model
 
 If you just need the shortest usable mental model, it is:

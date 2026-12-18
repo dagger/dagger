@@ -8134,8 +8134,11 @@ func (c *Cache) GetOrInitCall(
 		return nil, errors.New("get or init call: empty session ID")
 	}
 	scopes := callScopesFrom(ctx)
-	if scopes != nil {
-		scopes.record(req)
+	if scopes != nil && scopes.record(req) {
+		// What stands for this call is bound to its session, so the run whose
+		// resolver made it is its session's own, whether or not the resolver says so
+		// itself at its end.
+		announceBoundRun(ctx)
 	}
 	op, err := c.beginSessionOperation(sessionID)
 	if err != nil {
@@ -8716,6 +8719,8 @@ func (c *Cache) getOrInitCallInner(
 	}
 	oc.sharedWorkCtx = context.WithValue(oc.sharedWorkCtx, ongoingCallContextKey{}, oc)
 	decline.raise = func() { c.releaseJoinersOfDeclinedReuse(oc) }
+	decline.bindRun = func() { c.bindRunToProducer(oc) }
+	borrowed.onBorrow = func() { c.releaseWaitersLackingBorrowed(oc) }
 	addWaitLocked(ctx, oc)
 	if req.IsPersistable {
 		oc.isPersistable.Store(true)
@@ -9139,16 +9144,24 @@ func (c *Cache) wait(
 		released = oc.reuseDeclinedCh
 	}
 	// A foreign waiter's own session can be released while it waits: nothing is
-	// left to serve it, and the run's decision for it is moot.
-	var sessionReleased <-chan struct{}
+	// left to serve it, and the run's decision for it is moot. The run can also
+	// exclude it while it goes on, because the run's result is not for the
+	// waiter's session.
+	var (
+		sessionReleased <-chan struct{}
+		excluded        <-chan struct{}
+	)
 	if fw != nil {
 		sessionReleased = c.sessionLifecycle(sessionID).released
+		excluded = fw.excluded
 	}
 	select {
 	case <-oc.waitCh:
 		completed = true
 	case <-released:
 		canceledErr = errJoinedCallDeclinedReuse
+	case <-excluded:
+		canceledErr = errRunOwnCall
 	case <-sessionReleased:
 		canceledErr = fmt.Errorf("%w: %q", ErrCacheSessionReleased, sessionID)
 	case <-ctx.Done():
@@ -9191,6 +9204,16 @@ func (c *Cache) wait(
 	}
 
 	if !completed {
+		if fw != nil {
+			// A foreign waiter that the run released while it went on runs its call
+			// itself: the cache counts it as it counts one released at the run's end.
+			switch canceledErr {
+			case errJoinedCallDeclinedReuse:
+				c.noteSharedRelease(ctx, oc, sessionID, sharedReleaseReuseDeclined, time.Since(fw.joinedAt))
+			case errRunOwnCall:
+				c.noteSharedRelease(ctx, oc, sessionID, c.excludedReason(fw), time.Since(fw.joinedAt))
+			}
+		}
 		c.callsMu.Lock()
 		c.leaveRunLocked(oc, fw)
 		lastWaiter := oc.waiters == 0

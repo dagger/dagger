@@ -60,9 +60,12 @@ func (s *CallScopes) ReuseDeclined() bool {
 	return s.reuseDeclined
 }
 
-func (s *CallScopes) record(req *CallRequest) {
+// record notes a call made under the scopes, and reports whether it is one that
+// a later session would make again, which binds what stands for it to its
+// session.
+func (s *CallScopes) record(req *CallRequest) (sessionBound bool) {
 	if req == nil || req.ResultCall == nil || req.DoNotCache || !sessionBoundInputs(req.ImplicitInputs) {
-		return
+		return false
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -72,6 +75,7 @@ func (s *CallScopes) record(req *CallRequest) {
 			s.bound = req.ReceiverTypeName + "." + req.Field
 		}
 	}
+	return true
 }
 
 func (s *CallScopes) recordExpiry(expiresAt int64) {

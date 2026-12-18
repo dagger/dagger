@@ -1268,7 +1268,11 @@ func (fn *ModuleFunction) Call(ctx context.Context, opts *CallOpts) (t dagql.Any
 	}
 	fnCall.cacheTTLSeconds = fn.explicitCacheTTLSeconds()
 	if declaresGitClients(curCall) {
-		fnCall.trackBorrowing()
+		fnCall.trackBorrowing(func(res dagql.AnyResult) {
+			// Only an early notice: a result the cache doesn't hold is reported when
+			// the call ends, by the call below that requires what the call borrowed.
+			_ = dagql.RequireSessionResourcesOf(ctx, res)
+		})
 	}
 	// Carry the receiver object (with its dagql ID) engine-side so the module can
 	// reach it via Query.currentNode. It rides the fnCall by reference into the

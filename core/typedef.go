@@ -2939,14 +2939,20 @@ func newFunctionCall(fnCall FunctionCall) *FunctionCall {
 type functionCallBorrowed struct {
 	mu      sync.Mutex
 	results []dagql.AnyResult
+	// notify is told of each result as it is recorded, outside mu: the cache
+	// learns what the call's result requires while the call runs, not only when
+	// it ends.
+	notify func(dagql.AnyResult)
 }
 
 // trackBorrowing has the call record what its work borrows, so its result
 // can require it. A call of a module that declares git clients does: its
 // code may be lent the session's git credentials, which its key doesn't
-// name.
-func (fnCall *FunctionCall) trackBorrowing() {
-	fnCall.borrowed = &functionCallBorrowed{}
+// name. Each result is also told to notify as it is recorded, so that the
+// callers of other sessions that joined the call and lack what the result
+// requires are released at once (dagql.RequireSessionResourcesOf).
+func (fnCall *FunctionCall) trackBorrowing(notify func(dagql.AnyResult)) {
+	fnCall.borrowed = &functionCallBorrowed{notify: notify}
 }
 
 // TracksBorrowing reports whether the call records what its work borrows
@@ -2981,8 +2987,11 @@ func (fnCall *FunctionCall) NoteWorkResult(res dagql.AnyResult) {
 
 func (b *functionCallBorrowed) add(res dagql.AnyResult) {
 	b.mu.Lock()
-	defer b.mu.Unlock()
 	b.results = append(b.results, res)
+	b.mu.Unlock()
+	if b.notify != nil {
+		b.notify(res)
+	}
 }
 
 func (fnCall *FunctionCall) borrowedResults() []dagql.AnyResult {

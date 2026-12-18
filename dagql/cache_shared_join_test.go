@@ -697,9 +697,9 @@ func TestCacheCrossSessionCallDoesNotJoinByTermWhenItsDigestsHaveAnEntry(t *test
 
 // A run's resolver can borrow session resources that the producer's session
 // holds, which its result then requires. A call of a session without them does
-// not join a run that borrowed them already, and is released at the run's end
-// from a run that borrowed them after it joined: the cache has nothing for it,
-// so it runs its call itself.
+// not join a run that borrowed them already, and is released, as the run
+// borrows them, from a run that borrowed them after it joined: the run's result
+// is not for it, so it runs its call itself.
 func TestCacheCrossSessionCallRunsItsOwnWhenTheRunResultNeedsAHandleItLacks(t *testing.T) {
 	t.Parallel()
 
@@ -758,14 +758,16 @@ func TestCacheCrossSessionCallRunsItsOwnWhenTheRunResultNeedsAHandleItLacks(t *t
 				f.awaitForeign("a", 1)
 				close(borrowNow)
 				cacheTestAwaitClosed(t, borrowed, "the producer's resolver to borrow the handle")
-				gate.release()
+				// The waiter is released as the resolver borrows, while the run goes on
+				// (TestCacheCrossSessionRunThatBorrowsReleasesOnlyTheWaitersThatLackWhatItBorrowed).
 				b := f.receive(bDone, "the released call")
 				assert.NilError(t, b.err)
 				assert.Equal(t, 2, cacheTestShareInt(t, b.res), "the released call ran itself")
+				gate.release()
 				assert.NilError(t, f.receive(aDone, "the producer's call").err)
 				stats := f.cache.SharedCallStats()
 				assert.Equal(t, uint64(1), stats.Joins)
-				assert.Equal(t, uint64(1), stats.Releases[sharedReleaseNotUsable])
+				assert.Equal(t, uint64(1), stats.Releases[sharedReleaseBorrowed])
 			}
 			assert.Equal(t, int32(2), f.callbacks.Load())
 			f.releaseSessions("a", "b")
@@ -1221,7 +1223,6 @@ func TestCacheCrossSessionForeignWaiterIsNotGivenTheProducersReleaseError(t *tes
 			t.Parallel()
 
 			f := newCacheTestShare(t, "xrelerr")
-			srv := cacheTestServer(t)
 			handle := cacheTestVolatileSessionResourceHandle("XJOIN_RELERR")
 			aCtx, cancelA := context.WithCancelCause(f.ctx("a"))
 			defer cancelA(nil)
@@ -1243,20 +1244,26 @@ func TestCacheCrossSessionForeignWaiterIsNotGivenTheProducersReleaseError(t *tes
 				f.callbacks.Add(1)
 				gate.once.Do(func() { close(gate.started) })
 				<-gate.proceed
-				leaf, err := cacheTestSessionResourceLeaf(ctx, handle)
-				if err != nil {
-					return nil, err
-				}
-				attached, err := f.cache.AttachResult(ctx, "a", srv, leaf)
-				if err != nil {
-					return nil, err
-				}
-				if err := RequireSessionResourcesOf(ctx, attached); err != nil {
-					return nil, err
-				}
-				return cacheTestIntResultWithOnRelease(aReq.ResultCall, 1, func(context.Context) error {
-					released.Add(1)
-					return releaseErr
+				// The value requires the handle, which the run learns only as it
+				// publishes the value: nothing tells a waiter that lacks it before the
+				// run's end (a run that borrows it releases the waiter as it does).
+				return cacheTestDetachedResult(aReq.ResultCall, cacheTestAttachingInt{
+					Int: NewInt(1),
+					attach: func(ctx context.Context, attach func(AnyResult) (AnyResult, error)) ([]AnyResult, error) {
+						leaf, err := cacheTestSessionResourceLeaf(ctx, handle)
+						if err != nil {
+							return nil, err
+						}
+						attached, err := attach(leaf)
+						if err != nil {
+							return nil, err
+						}
+						return []AnyResult{attached}, nil
+					},
+					onRelease: func(context.Context) error {
+						released.Add(1)
+						return releaseErr
+					},
 				}), nil
 			}
 			aDone := f.call(aCtx, "a", aReq, produce)

@@ -46,6 +46,13 @@ const (
 	sharedReleasePublicationFailed = "publication_failed"
 	sharedReleaseNotUsable         = "not_usable"
 	sharedReleaseRecheckFailed     = "recheck_failed"
+	// The reasons a foreign waiter is released while the run goes on: the run's
+	// result became its producer's session's own, the run borrowed session
+	// resources the waiter's session lacks, or the run's resolver declined reuse
+	// of its result.
+	sharedReleaseSessionBound  = "session_bound"
+	sharedReleaseBorrowed      = "borrowed"
+	sharedReleaseReuseDeclined = "reuse_declined"
 )
 
 // requestIdentity is what a call's cache lookup derived from its request.
@@ -71,6 +78,16 @@ type foreignWaiter struct {
 
 	// left is set under callsMu when the waiter stops waiting.
 	left bool
+
+	// excluded is closed, and excludedBy says why, when the run learns while it
+	// goes on that its result is not for the waiter's session: the waiter stops
+	// waiting and runs its call itself. Both are set under callsMu, by
+	// excludeLocked, and not once the run has begun to decide for the waiter
+	// (deciding): the decision, which is the cache's own, is then the waiter's
+	// outcome.
+	excluded   chan struct{}
+	excludedBy string
+	deciding   bool
 
 	// decision is made by the run before it wakes its waiters, and read by the
 	// waiter once it is woken.
@@ -353,14 +370,7 @@ func (c *Cache) confirmSharedCandidates(ctx context.Context, sessionID string, r
 		}
 		borrowed := oc.borrowed.load()
 		cand.borrowed = len(borrowed)
-		var required *set.TreeSet[SessionResourceHandle]
-		for _, inputID := range oc.inputIDs {
-			required = unionRequiredResources(required, c.resultsByID[inputID])
-		}
-		for _, res := range borrowed {
-			required = unionRequiredResources(required, res)
-		}
-		if !c.sessionHoldsAll(sessionID, required) {
+		if !c.sessionHoldsAll(sessionID, c.requiredByRunLocked(oc, borrowed)) {
 			continue
 		}
 		if cand.byTerm && !c.termJoinHoldsLocked(req, id, oc, nowUnix) {
@@ -425,6 +435,7 @@ func (c *Cache) joinRunLocked(ctx context.Context, oc *ongoingCall, sessionID st
 	}
 	fw := &foreignWaiter{
 		sessionID: sessionID,
+		excluded:  make(chan struct{}),
 		ctx:       ctx,
 		req:       &scratch,
 		identity:  id,
@@ -455,6 +466,88 @@ func (oc *ongoingCall) foreignWaitersLocked() []*foreignWaiter {
 		}
 	}
 	return waiting
+}
+
+// excludeLocked releases a foreign waiter from the run while it goes on, for
+// the reason: the run has learned that its result is not for the waiter's
+// session, so the waiter need not wait for the end to run its call itself. A
+// waiter that left, that was excluded already, or that the run has begun to
+// decide for stays as it is. callsMu must be held.
+func (oc *ongoingCall) excludeLocked(fw *foreignWaiter, reason string) {
+	if fw.left || fw.deciding || fw.excludedBy != "" {
+		return
+	}
+	fw.excludedBy = reason
+	close(fw.excluded)
+}
+
+// excludedReason is why the run excluded the foreign waiter, or "" if it did
+// not.
+func (c *Cache) excludedReason(fw *foreignWaiter) string {
+	c.callsMu.Lock()
+	defer c.callsMu.Unlock()
+	return fw.excludedBy
+}
+
+// bindRunToProducer is what a run does when its call is known to be bound to
+// the producer's session: no other session is served its result, so no call of
+// another session joins it from now on, and the callers of other sessions that
+// joined are released at once, to run their calls themselves. Callers of the
+// producer's own session keep joining it.
+func (c *Cache) bindRunToProducer(oc *ongoingCall) {
+	c.callsMu.Lock()
+	defer c.callsMu.Unlock()
+	c.unindexSharedRunLocked(oc)
+	for _, fw := range oc.foreignWaitersLocked() {
+		oc.excludeLocked(fw, sharedReleaseSessionBound)
+	}
+}
+
+// requiredByRunLocked is the session resource handles that the run's result
+// requires so far: what its input results require now, and what the results its
+// resolver borrowed session resources through require. The caller holds the
+// graph lock.
+func (c *Cache) requiredByRunLocked(oc *ongoingCall, borrowed []*sharedResult) *set.TreeSet[SessionResourceHandle] {
+	var required *set.TreeSet[SessionResourceHandle]
+	for _, inputID := range oc.inputIDs {
+		required = unionRequiredResources(required, c.resultsByID[inputID])
+	}
+	for _, res := range borrowed {
+		required = unionRequiredResources(required, res)
+	}
+	return required
+}
+
+// releaseWaitersLackingBorrowed is what a run does when its resolver borrowed
+// session resources through more results: the callers of other sessions that
+// joined and whose sessions lack a handle that the run's result now requires
+// are released at once, to run their calls themselves. The others keep
+// waiting. A call that joins later is checked against the same requirements
+// (confirmSharedCandidates).
+func (c *Cache) releaseWaitersLackingBorrowed(oc *ongoingCall) {
+	c.callsMu.Lock()
+	waiters := oc.foreignWaitersLocked()
+	c.callsMu.Unlock()
+	if len(waiters) == 0 {
+		return
+	}
+	read := c.lookupReadLockGraph(oc.sharedWorkCtx)
+	required := c.requiredByRunLocked(oc, oc.borrowed.load())
+	read.Unlock()
+	var lacking []*foreignWaiter
+	for _, fw := range waiters {
+		if !c.sessionHoldsAll(fw.sessionID, required) {
+			lacking = append(lacking, fw)
+		}
+	}
+	if len(lacking) == 0 {
+		return
+	}
+	c.callsMu.Lock()
+	defer c.callsMu.Unlock()
+	for _, fw := range lacking {
+		oc.excludeLocked(fw, sharedReleaseBorrowed)
+	}
 }
 
 // decideForeignWaiters makes the cache's ordinary decision for each foreign
@@ -513,13 +606,19 @@ func (c *Cache) decideForeignWaiters(ctx context.Context, oc *ongoingCall, waite
 }
 
 // foreignWaiterStillWaiting reports whether a foreign waiter is still waiting:
-// it has not left, its caller is not cancelled, and its session is not
-// released.
+// it has not left, the run has not excluded it, its caller is not cancelled, and
+// its session is not released. A waiter that is still waiting is then one the
+// run decides for.
 func (c *Cache) foreignWaiterStillWaiting(fw *foreignWaiter) bool {
 	c.callsMu.Lock()
-	left := fw.left
+	waiting := !fw.left && fw.excludedBy == ""
+	if waiting {
+		// From here the run's decision is the waiter's outcome: an exclusion that
+		// comes after it changes nothing (excludeLocked).
+		fw.deciding = true
+	}
 	c.callsMu.Unlock()
-	return !left && fw.ctx.Err() == nil && !c.sessionIsReleased(fw.sessionID)
+	return waiting && fw.ctx.Err() == nil && !c.sessionIsReleased(fw.sessionID)
 }
 
 // sessionIsReleased reports whether the session's release has begun.
@@ -545,7 +644,11 @@ func (oc *ongoingCall) finishForeignOperations() {
 // owns, such as the release of its value, is the waiter's error.
 func (c *Cache) finishForeignWait(ctx context.Context, sessionID string, resolver TypeResolver, oc *ongoingCall, req *CallRequest, fw *foreignWaiter) (AnyResult, error) {
 	var reason string
-	switch {
+	switch excluded := c.excludedReason(fw); {
+	case excluded != "":
+		// The run excluded the waiter while it went on, and decided nothing for
+		// it. Its wait ended with the run's only because both were ready.
+		reason = excluded
 	case oc.err != nil:
 		reason = sharedReleaseRunFailed
 		if oc.producerClosed {
