@@ -5016,9 +5016,10 @@ type Host implements Node {
   id: ID!
 
   """
-  The current client's git-auth, mac and registry-auth sockets. Only give these
-  endpoints to trusted code. The auth endpoints can read credentials. The mac
-  endpoint grants VM execution and terminal access.
+  The current client's git-auth, mac, registry-auth and secrets sockets. The
+  secrets endpoint denies all requests unless the owner grants specific
+  references. Only give these endpoints to trusted code. The auth endpoints can
+  read credentials. The mac endpoint grants VM execution and terminal access.
   """
   providers: Service! @reevaluate
 
@@ -7435,6 +7436,12 @@ type Query implements Node {
     followSymlinks: Boolean = false
   ): Volume!
 
+  """Use a socket that serves the secret provider protocol."""
+  secretProvider(
+    """The socket that receives secret lookup requests."""
+    socket: ID! @expectedType(name: "Socket")
+  ): SecretProvider!
+
   """Creates a new secret."""
   secret(
     """The URI of the secret store"""
@@ -7454,6 +7461,11 @@ type Query implements Node {
     value as looked up when the secret is constructed.
     """
     cacheKey: String
+
+    """
+    Resolve this URI with the specified provider. The provider receives the full URI. A failed lookup stops the call.
+    """
+    provider: ID @expectedType(name: "SecretProvider")
   ): Secret! @reevaluate
 
   """
@@ -7880,6 +7892,17 @@ type Secret implements Node {
 
   """The value of this secret."""
   plaintext: String!
+}
+
+"""A server that resolves secret URIs."""
+type SecretProvider implements Node {
+  """A unique identifier for this SecretProvider."""
+  id: ID!
+
+  """
+  The current client's dedicated secret socket. Custom providers cannot expose their underlying socket.
+  """
+  socket: Socket! @reevaluate
 }
 
 """

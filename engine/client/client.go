@@ -100,6 +100,7 @@ const (
 
 type Params struct {
 	DefaultProviders DefaultProviders
+	SharedSecrets    []string
 
 	// The id to connect to the API server with. If blank, will be set to a
 	// new random value.
@@ -334,13 +335,16 @@ func Connect(ctx context.Context, params Params) (_ *Client, rerr error) {
 	params.LoadWorkspaceModules = loadWorkspaceModules
 	params.SkipWorkspaceModules = false
 
+	if err := ValidateSharedSecrets(params.SharedSecrets); err != nil {
+		return nil, err
+	}
 	if err := params.DefaultProviders.Validate(); err != nil {
 		return nil, err
 	}
-	if params.HostPolicy != nil && params.DefaultProviders != (DefaultProviders{}) {
+	if params.HostPolicy != nil && (params.DefaultProviders != (DefaultProviders{}) || len(params.SharedSecrets) != 0) {
 		return nil, errors.New("host policy does not allow provider sockets")
 	}
-	if NestedSession() && (params.DefaultProviders != (DefaultProviders{})) {
+	if NestedSession() && (params.DefaultProviders != (DefaultProviders{}) || len(params.SharedSecrets) != 0) {
 		return nil, errors.New("select providers on the client that starts the session")
 	}
 	c := &Client{Params: params}
@@ -863,6 +867,9 @@ func (c *Client) sessionAttachables(ctx context.Context) ([]SessionAttachable, e
 		return nil, errors.New("the registry auth provider does not serve credentials")
 	}
 	providers := newHostProviders(gitProvider, registryAuth)
+	providers[sockets.ProviderURL(sockets.Secrets)] = func(s *grpc.Server) {
+		streams.RegisterSecretProviderServer(s, sharedSecrets{allowed: c.SharedSecrets})
+	}
 	c.configureAuth(providers)
 	macProvider, localMac, err := mac.NewVMHostAttachable(trace.ContextWithSpan(c.internalCtx, trace.SpanFromContext(ctx)), c.clientMetadata().ClientStableID, c.Params.DesktopCredentials, c.Params.ConfirmXcode)
 	if err != nil {
@@ -883,7 +890,7 @@ func (c *Client) sessionAttachables(ctx context.Context) ([]SessionAttachable, e
 	attachables := []SessionAttachable{
 		macProvider,
 		SocketProvider{EnableHostNetworkAccess: true, Providers: providers},
-		secretprovider.NewSecretProvider(),
+		c.secretProvider(),
 		registryProvider,
 		h2c.NewTunnelListenerAttachable(ctx),
 		terminal.NewTerminalAttachable(ctx, c.Params.WithTerminal),

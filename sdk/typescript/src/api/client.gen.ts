@@ -4064,6 +4064,11 @@ export type ClientSecretOpts = {
    * If not set, the cache key for the secret will be derived from its plaintext value as looked up when the secret is constructed.
    */
   cacheKey?: string
+
+  /**
+   * Resolve this URI with the specified provider. The provider receives the full URI. A failed lookup stops the call.
+   */
+  provider?: SecretProvider
 }
 
 export type ClientServeModuleOpts = {
@@ -13812,7 +13817,7 @@ export class Host extends BaseClient {
   }
 
   /**
-   * The current client's git-auth, mac and registry-auth sockets. Only give these endpoints to trusted code. The auth endpoints can read credentials. The mac endpoint grants VM execution and terminal access.
+   * The current client's git-auth, mac, registry-auth and secrets sockets. The secrets endpoint denies all requests unless the owner grants specific references. Only give these endpoints to trusted code. The auth endpoints can read credentials. The mac endpoint grants VM execution and terminal access.
    */
   providers = (): Service => {
     const ctx = this._ctx.select("providers")
@@ -19012,10 +19017,20 @@ export class Client extends BaseClient {
    * For example, two secrets with the same cache key provided as secret env vars to other wise equivalent containers will result in the container withExecs hitting the cache for each other.
    *
    * If not set, the cache key for the secret will be derived from its plaintext value as looked up when the secret is constructed.
+   * @param opts.provider Resolve this URI with the specified provider. The provider receives the full URI. A failed lookup stops the call.
    */
   secret = (uri: string, opts?: ClientSecretOpts): Secret => {
     const ctx = this._ctx.select("secret", { uri, ...opts })
     return new Secret(ctx)
+  }
+
+  /**
+   * Use a socket that serves the secret provider protocol.
+   * @param socket The socket that receives secret lookup requests.
+   */
+  secretProvider = (socket: Socket): SecretProvider => {
+    const ctx = this._ctx.select("secretProvider", { socket })
+    return new SecretProvider(ctx)
   }
 
   /**
@@ -19677,6 +19692,45 @@ export class Secret extends BaseClient {
     const response: Awaited<string> = await ctx.execute()
 
     return response
+  }
+}
+
+/**
+ * A server that resolves secret URIs.
+ */
+export class SecretProvider extends BaseClient {
+  private readonly _id?: ID = undefined
+
+  /**
+   * Constructor is used for internal usage only, do not create object from it.
+   */
+  constructor(ctx?: Context, _id?: ID) {
+    super(ctx)
+
+    this._id = _id
+  }
+
+  /**
+   * A unique identifier for this SecretProvider.
+   */
+  id = async (): Promise<ID> => {
+    if (this._id) {
+      return this._id
+    }
+
+    const ctx = this._ctx.select("id")
+
+    const response: Awaited<ID> = await ctx.execute()
+
+    return response
+  }
+
+  /**
+   * The current client's dedicated secret socket. Custom providers cannot expose their underlying socket.
+   */
+  socket = (): Socket => {
+    const ctx = this._ctx.select("socket")
+    return new Socket(ctx)
   }
 }
 

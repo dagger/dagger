@@ -12592,7 +12592,7 @@ impl Host {
         let query = self.selection.select("id");
         query.execute(self.graphql_client.clone()).await
     }
-    /// The current client's git-auth, mac and registry-auth sockets. Only give these endpoints to trusted code. The auth endpoints can read credentials. The mac endpoint grants VM execution and terminal access.
+    /// The current client's git-auth, mac, registry-auth and secrets sockets. The secrets endpoint denies all requests unless the owner grants specific references. Only give these endpoints to trusted code. The auth endpoints can read credentials. The mac endpoint grants VM execution and terminal access.
     pub fn providers(&self) -> Service {
         let query = self.selection.select("providers");
         Service {
@@ -17875,6 +17875,9 @@ pub struct QuerySecretOpts<'a> {
     /// If not set, the cache key for the secret will be derived from its plaintext value as looked up when the secret is constructed.
     #[builder(setter(into, strip_option), default)]
     pub cache_key: Option<&'a str>,
+    /// Resolve this URI with the specified provider. The provider receives the full URI. A failed lookup stops the call.
+    #[builder(setter(into, strip_option), default)]
+    pub provider: Option<Id>,
 }
 #[derive(Builder, Debug, PartialEq)]
 pub struct QueryPromptOpts<'a> {
@@ -18472,6 +18475,26 @@ impl Query {
             graphql_client: self.graphql_client.clone(),
         }
     }
+    /// Use a socket that serves the secret provider protocol.
+    ///
+    /// # Arguments
+    ///
+    /// * `socket` - The socket that receives secret lookup requests.
+    pub fn secret_provider(&self, socket: impl IntoID<Id>) -> SecretProvider {
+        let mut query = self.selection.select("secretProvider");
+        query = query.arg_lazy(
+            "socket",
+            Box::new(move || {
+                let socket = socket.clone();
+                Box::pin(async move { socket.into_id().await.unwrap().quote() })
+            }),
+        );
+        SecretProvider {
+            proc: self.proc.clone(),
+            selection: query,
+            graphql_client: self.graphql_client.clone(),
+        }
+    }
     /// Creates a new secret.
     ///
     /// # Arguments
@@ -18498,6 +18521,9 @@ impl Query {
         query = query.arg("uri", uri.into());
         if let Some(cache_key) = opts.cache_key {
             query = query.arg("cacheKey", cache_key);
+        }
+        if let Some(provider) = opts.provider {
+            query = query.arg("provider", provider);
         }
         Secret {
             proc: self.proc.clone(),
@@ -19491,6 +19517,58 @@ impl Secret {
     }
 }
 impl Node for Secret {
+    fn id(&self) -> impl core::future::Future<Output = Result<Id, DaggerError>> + Send {
+        let query = self.selection.select("id");
+        let graphql_client = self.graphql_client.clone();
+        async move { query.execute(graphql_client).await }
+    }
+}
+#[derive(Clone)]
+pub struct SecretProvider {
+    pub proc: Option<Arc<DaggerSessionProc>>,
+    pub selection: Selection,
+    pub graphql_client: DynGraphQLClient,
+}
+impl IntoID<Id> for SecretProvider {
+    fn into_id(
+        self,
+    ) -> std::pin::Pin<Box<dyn core::future::Future<Output = Result<Id, DaggerError>> + Send>> {
+        Box::pin(async move { self.id().await })
+    }
+}
+impl Loadable for SecretProvider {
+    fn graphql_type() -> &'static str {
+        "SecretProvider"
+    }
+    fn from_query(
+        proc: Option<Arc<DaggerSessionProc>>,
+        selection: Selection,
+        graphql_client: DynGraphQLClient,
+    ) -> Self {
+        Self {
+            proc,
+            selection,
+            graphql_client,
+        }
+    }
+}
+impl SecretProvider {
+    /// A unique identifier for this SecretProvider.
+    pub async fn id(&self) -> Result<Id, DaggerError> {
+        let query = self.selection.select("id");
+        query.execute(self.graphql_client.clone()).await
+    }
+    /// The current client's dedicated secret socket. Custom providers cannot expose their underlying socket.
+    pub fn socket(&self) -> Socket {
+        let query = self.selection.select("socket");
+        Socket {
+            proc: self.proc.clone(),
+            selection: query,
+            graphql_client: self.graphql_client.clone(),
+        }
+    }
+}
+impl Node for SecretProvider {
     fn id(&self) -> impl core::future::Future<Output = Result<Id, DaggerError>> + Send {
         let query = self.selection.select("id");
         let graphql_client = self.graphql_client.clone();

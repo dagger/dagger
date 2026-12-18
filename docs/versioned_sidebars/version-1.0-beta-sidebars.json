@@ -259,6 +259,7 @@
                 "reference/api/sdk-config",
                 "reference/api/search-result",
                 "reference/api/search-submatch",
+                "reference/api/secret-provider",
                 "reference/api/service-endpoint",
                 "reference/api/socket",
                 "reference/api/socket-listener",

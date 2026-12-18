@@ -7,10 +7,12 @@ import (
 	"net"
 	"net/url"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 
 	"dagger.io/dagger/engineconn/streams"
+	"github.com/dagger/dagger/engine/client/secretprovider"
 	"github.com/dagger/dagger/engine/session/sockets"
 	"google.golang.org/grpc"
 )
@@ -18,14 +20,20 @@ import (
 // DefaultProviders selects trusted sockets on the client host. Addresses
 // stay on the client. The engine cannot choose a dial target.
 type DefaultProviders struct {
+	Secret       string `toml:"secret"`
 	Mac          string `toml:"mac"`
 	GitAuth      string `toml:"git-auth"`
 	RegistryAuth string `toml:"registry-auth"`
 }
 
 func (p DefaultProviders) Validate() error {
+	scheme, address, ok := strings.Cut(p.Secret, "=")
+	if p.Secret != "" && (!ok || address == "" || !slices.Contains(secretprovider.Schemes(), scheme)) {
+		return errors.New("secret provider: expected SCHEME=ADDRESS")
+	}
+
 	for _, item := range []struct{ name, address string }{
-		{"mac", p.Mac}, {"git-auth", p.GitAuth}, {"registry-auth", p.RegistryAuth},
+		{"secret", address}, {"mac", p.Mac}, {"git-auth", p.GitAuth}, {"registry-auth", p.RegistryAuth},
 	} {
 		if _, _, shared := sharedAddress(item.address); shared || item.address == "" {
 			continue

@@ -774,15 +774,38 @@ defmodule Dagger.Client do
   @doc """
   Creates a new secret.
   """
-  @spec secret(t(), String.t(), [{:cache_key, String.t() | nil}]) :: Dagger.Secret.t()
+  @spec secret(t(), String.t(), [
+          {:cache_key, String.t() | nil},
+          {:provider, Dagger.SecretProvider.t() | nil}
+        ]) :: Dagger.Secret.t()
   def secret(%__MODULE__{} = client, uri, optional_args \\ []) do
     query_builder =
       client.query_builder
       |> QB.select("secret")
       |> QB.put_arg("uri", uri)
       |> QB.maybe_put_arg("cacheKey", optional_args[:cache_key])
+      |> QB.maybe_put_arg(
+        "provider",
+        if(optional_args[:provider], do: Dagger.ID.id!(optional_args[:provider]), else: nil)
+      )
 
     %Dagger.Secret{
+      query_builder: query_builder,
+      client: client.client
+    }
+  end
+
+  @doc """
+  Use a socket that serves the secret provider protocol.
+  """
+  @spec secret_provider(t(), Dagger.Socket.t()) :: Dagger.SecretProvider.t()
+  def secret_provider(%__MODULE__{} = client, socket) do
+    query_builder =
+      client.query_builder
+      |> QB.select("secretProvider")
+      |> QB.put_arg("socket", Dagger.ID.id!(socket))
+
+    %Dagger.SecretProvider{
       query_builder: query_builder,
       client: client.client
     }

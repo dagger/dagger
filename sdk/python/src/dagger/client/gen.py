@@ -12527,9 +12527,11 @@ class Host(Type):
         return HostMachineInventory(_ctx)
 
     def providers(self) -> "Service":
-        """The current client's git-auth, mac and registry-auth sockets. Only
-        give these endpoints to trusted code. The auth endpoints can read
-        credentials. The mac endpoint grants VM execution and terminal access.
+        """The current client's git-auth, mac, registry-auth and secrets sockets.
+        The secrets endpoint denies all requests unless the owner grants
+        specific references. Only give these endpoints to trusted code. The
+        auth endpoints can read credentials. The mac endpoint grants VM
+        execution and terminal access.
         """
         _args: list[Arg] = []
         _ctx = self._select("providers", _args)
@@ -19007,6 +19009,7 @@ class Query(Root):
         uri: str,
         *,
         cache_key: str | None = None,
+        provider: "SecretProvider | None" = None,
     ) -> "Secret":
         """Creates a new secret.
 
@@ -19024,13 +19027,31 @@ class Query(Root):
             the container withExecs hitting the cache for each other.
             If not set, the cache key for the secret will be derived from its
             plaintext value as looked up when the secret is constructed.
+        provider:
+            Resolve this URI with the specified provider. The provider
+            receives the full URI. A failed lookup stops the call.
         """
         _args = [
             Arg("uri", uri),
             Arg("cacheKey", cache_key, None),
+            Arg("provider", provider, None),
         ]
         _ctx = self._select("secret", _args)
         return Secret(_ctx)
+
+    def secret_provider(self, socket: "Socket") -> "SecretProvider":
+        """Use a socket that serves the secret provider protocol.
+
+        Parameters
+        ----------
+        socket:
+            The socket that receives secret lookup requests.
+        """
+        _args = [
+            Arg("socket", socket),
+        ]
+        _ctx = self._select("secretProvider", _args)
+        return SecretProvider(_ctx)
 
     async def serve_module(
         self,
@@ -19857,6 +19878,47 @@ class Secret(Type):
         _args: list[Arg] = []
         _ctx = self._select("uri", _args)
         return await _ctx.execute(str)
+
+
+@typecheck
+class SecretProvider(Type):
+    """A server that resolves secret URIs."""
+
+    async def id(self) -> str:
+        """A unique identifier for this SecretProvider.
+
+        Note
+        ----
+        This is lazily evaluated, no operation is actually run.
+
+        Returns
+        -------
+        str
+            The `ID` scalar type represents a unique identifier, often used to
+            refetch an object or as key for a cache. The ID type appears in a
+            JSON response as a String; however, it is not intended to be
+            human-readable. When expected as an input type, any string (such
+            as `"4"`) or integer (such as `4`) input value will be accepted as
+            an ID.
+
+        Raises
+        ------
+        ExecuteTimeoutError
+            If the time to execute the query exceeds the configured timeout.
+        QueryError
+            If the API returns an error.
+        """
+        _args: list[Arg] = []
+        _ctx = self._select("id", _args)
+        return await _ctx.execute(str)
+
+    def socket(self) -> "Socket":
+        """The current client's dedicated secret socket. Custom providers cannot
+        expose their underlying socket.
+        """
+        _args: list[Arg] = []
+        _ctx = self._select("socket", _args)
+        return Socket(_ctx)
 
 
 @typecheck
@@ -23993,6 +24055,7 @@ __all__ = [
     "SearchResult",
     "SearchSubmatch",
     "Secret",
+    "SecretProvider",
     "Service",
     "ServiceEndpoint",
     "Socket",

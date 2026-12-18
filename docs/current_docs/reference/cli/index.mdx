@@ -86,6 +86,7 @@ dagger agent [MATRIX | LINK]... [OPTIONS]
       --progress string                 Progress output format (auto, plain, tty, dots, logs, report) (default "auto")
   -q, --quiet count                     Reduce verbosity (show progress, but clean up at the end)
       --registry-auth-provider socket   Get registry credentials from a trusted socket (FINGERPRINT::NAME, unix:///path or unencrypted tcp://host:port)
+      --secret-provider string          Resolve one secret scheme with a trusted provider (SCHEME=ADDRESS)
   -i, --shell-on-error                  Open a shell when a Linux or Mac container command fails (needs an interactive terminal)
   -s, --silent                          Do not show progress at all
       --stop-timeout duration           How long services and execs get to stop after an interrupt (Ctrl-C, SIGTERM) before they are killed; 0 kills them at once. Overrides stopTimeout in the user config file (default 10s)
@@ -157,6 +158,7 @@ dagger api call [options] [function]...
       --progress string                 Progress output format (auto, plain, tty, dots, logs, report) (default "auto")
   -q, --quiet count                     Reduce verbosity (show progress, but clean up at the end)
       --registry-auth-provider socket   Get registry credentials from a trusted socket (FINGERPRINT::NAME, unix:///path or unencrypted tcp://host:port)
+      --secret-provider string          Resolve one secret scheme with a trusted provider (SCHEME=ADDRESS)
   -i, --shell-on-error                  Open a shell when a Linux or Mac container command fails (needs an interactive terminal)
   -s, --silent                          Do not show progress at all
       --stop-timeout duration           How long services and execs get to stop after an interrupt (Ctrl-C, SIGTERM) before they are killed; 0 kills them at once. Overrides stopTimeout in the user config file (default 10s)
@@ -273,6 +275,7 @@ EOF
       --progress string                 Progress output format (auto, plain, tty, dots, logs, report) (default "auto")
   -q, --quiet count                     Reduce verbosity (show progress, but clean up at the end)
       --registry-auth-provider socket   Get registry credentials from a trusted socket (FINGERPRINT::NAME, unix:///path or unencrypted tcp://host:port)
+      --secret-provider string          Resolve one secret scheme with a trusted provider (SCHEME=ADDRESS)
   -i, --shell-on-error                  Open a shell when a Linux or Mac container command fails (needs an interactive terminal)
   -s, --silent                          Do not show progress at all
       --stop-timeout duration           How long services and execs get to stop after an interrupt (Ctrl-C, SIGTERM) before they are killed; 0 kills them at once. Overrides stopTimeout in the user config file (default 10s)
@@ -338,6 +341,7 @@ dagger api with-session python main.py
       --progress string                 Progress output format (auto, plain, tty, dots, logs, report) (default "auto")
   -q, --quiet count                     Reduce verbosity (show progress, but clean up at the end)
       --registry-auth-provider socket   Get registry credentials from a trusted socket (FINGERPRINT::NAME, unix:///path or unencrypted tcp://host:port)
+      --secret-provider string          Resolve one secret scheme with a trusted provider (SCHEME=ADDRESS)
   -i, --shell-on-error                  Open a shell when a Linux or Mac container command fails (needs an interactive terminal)
   -s, --silent                          Do not show progress at all
       --stop-timeout duration           How long services and execs get to stop after an interrupt (Ctrl-C, SIGTERM) before they are killed; 0 kills them at once. Overrides stopTimeout in the user config file (default 10s)
@@ -389,6 +393,7 @@ dagger check [--fail-fast] [MATRIX | LINK]... [OPTIONS]
       --progress string                 Progress output format (auto, plain, tty, dots, logs, report) (default "auto")
   -q, --quiet count                     Reduce verbosity (show progress, but clean up at the end)
       --registry-auth-provider socket   Get registry credentials from a trusted socket (FINGERPRINT::NAME, unix:///path or unencrypted tcp://host:port)
+      --secret-provider string          Resolve one secret scheme with a trusted provider (SCHEME=ADDRESS)
   -i, --shell-on-error                  Open a shell when a Linux or Mac container command fails (needs an interactive terminal)
   -s, --silent                          Do not show progress at all
       --stop-timeout duration           How long services and execs get to stop after an interrupt (Ctrl-C, SIGTERM) before they are killed; 0 kills them at once. Overrides stopTimeout in the user config file (default 10s)
@@ -1255,6 +1260,7 @@ dagger generate [MATRIX | LINK]... [OPTIONS]
       --progress string                 Progress output format (auto, plain, tty, dots, logs, report) (default "auto")
   -q, --quiet count                     Reduce verbosity (show progress, but clean up at the end)
       --registry-auth-provider socket   Get registry credentials from a trusted socket (FINGERPRINT::NAME, unix:///path or unencrypted tcp://host:port)
+      --secret-provider string          Resolve one secret scheme with a trusted provider (SCHEME=ADDRESS)
   -i, --shell-on-error                  Open a shell when a Linux or Mac container command fails (needs an interactive terminal)
   -s, --silent                          Do not show progress at all
       --stop-timeout duration           How long services and execs get to stop after an interrupt (Ctrl-C, SIGTERM) before they are killed; 0 kills them at once. Overrides stopTimeout in the user config file (default 10s)
@@ -2739,11 +2745,12 @@ dagger share MATRIX|LINK --as NAME --allow-peer FINGERPRINT
 ### Options
 
 ```
-      --allow-llm strings      List of URLs of remote modules allowed to access LLM APIs, or 'all' to allow every loaded module for the entire session
-      --allow-peer string      Recipient fingerprint from dagger identity
-      --as string              Name for the shared service
-      --endpoint stringArray   Share only this named endpoint (repeat for more, required for providers and endpoints without TCP bindings)
-  -m, --load-module string     Use a one-off module (local path or git ref)
+      --allow-llm strings          List of URLs of remote modules allowed to access LLM APIs, or 'all' to allow every loaded module for the entire session
+      --allow-peer string          Recipient fingerprint from dagger identity
+      --allow-secret stringArray   Allow an exact op:// reference on the secrets endpoint (repeat for more)
+      --as string                  Name for the shared service
+      --endpoint stringArray       Share only this named endpoint (repeat for more, required for providers and endpoints without TCP bindings)
+  -m, --load-module string         Use a one-off module (local path or git ref)
 ```
 
 ### Options inherited from parent commands
@@ -2800,6 +2807,7 @@ dagger shell [MATRIX | LINK] [OPTIONS]
       --progress string                 Progress output format (auto, plain, tty, dots, logs, report) (default "auto")
   -q, --quiet count                     Reduce verbosity (show progress, but clean up at the end)
       --registry-auth-provider socket   Get registry credentials from a trusted socket (FINGERPRINT::NAME, unix:///path or unencrypted tcp://host:port)
+      --secret-provider string          Resolve one secret scheme with a trusted provider (SCHEME=ADDRESS)
   -i, --shell-on-error                  Open a shell when a Linux or Mac container command fails (needs an interactive terminal)
   -s, --silent                          Do not show progress at all
       --stop-timeout duration           How long services and execs get to stop after an interrupt (Ctrl-C, SIGTERM) before they are killed; 0 kills them at once. Overrides stopTimeout in the user config file (default 10s)
@@ -2843,6 +2851,7 @@ dagger start [MATRIX | LINK]... [OPTIONS]
       --progress string                 Progress output format (auto, plain, tty, dots, logs, report) (default "auto")
   -q, --quiet count                     Reduce verbosity (show progress, but clean up at the end)
       --registry-auth-provider socket   Get registry credentials from a trusted socket (FINGERPRINT::NAME, unix:///path or unencrypted tcp://host:port)
+      --secret-provider string          Resolve one secret scheme with a trusted provider (SCHEME=ADDRESS)
   -i, --shell-on-error                  Open a shell when a Linux or Mac container command fails (needs an interactive terminal)
   -s, --silent                          Do not show progress at all
       --stop-timeout duration           How long services and execs get to stop after an interrupt (Ctrl-C, SIGTERM) before they are killed; 0 kills them at once. Overrides stopTimeout in the user config file (default 10s)
@@ -3218,6 +3227,7 @@ dagger workspace exec [OPTIONS] [--] COMMAND [ARGS...] [flags]
       --progress string                 Progress output format (auto, plain, tty, dots, logs, report) (default "auto")
   -q, --quiet count                     Reduce verbosity (show progress, but clean up at the end)
       --registry-auth-provider socket   Get registry credentials from a trusted socket (FINGERPRINT::NAME, unix:///path or unencrypted tcp://host:port)
+      --secret-provider string          Resolve one secret scheme with a trusted provider (SCHEME=ADDRESS)
   -i, --shell-on-error                  Open a shell when a Linux or Mac container command fails (needs an interactive terminal)
   -s, --silent                          Do not show progress at all
       --stop-timeout duration           How long services and execs get to stop after an interrupt (Ctrl-C, SIGTERM) before they are killed; 0 kills them at once. Overrides stopTimeout in the user config file (default 10s)

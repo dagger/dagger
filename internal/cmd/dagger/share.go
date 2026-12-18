@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"slices"
 	"strings"
 
 	"dagger.io/dagger/core"
@@ -29,6 +30,7 @@ func init() {
 	flags := shareCmd.Flags()
 	flags.String("as", "", "Name for the shared service")
 	flags.String("allow-peer", "", "Recipient fingerprint from dagger identity")
+	flags.StringArray("allow-secret", nil, "Allow an exact op:// reference on the secrets endpoint (repeat for more)")
 	flags.StringArray("endpoint", nil, "Share only this named endpoint (repeat for more, required for providers and endpoints without TCP bindings)")
 }
 
@@ -43,6 +45,15 @@ func runShare(cmd *cobra.Command, args []string) error {
 	if err != nil {
 		return err
 	}
+	refs, _ := cmd.Flags().GetStringArray("allow-secret")
+	sharesSecrets := isCoreModuleSelected() && args[0] == "providers" && slices.Contains(endpoints, "secrets")
+	if sharesSecrets != (len(refs) > 0) {
+		return errors.New("use --allow-secret with -m core share providers --endpoint secrets")
+	}
+	if err := client.ValidateSharedSecrets(refs); err != nil {
+		return err
+	}
+	params.SharedSecrets = refs
 	if _, err := clientidentity.Load(); err != nil {
 		return err
 	}
@@ -78,6 +89,10 @@ func runShare(cmd *cobra.Command, args []string) error {
 		fmt.Fprintf(out, "Sharing %s (%s) with %s\n", name, strings.Join(granted.Endpoints, ", "), peer)
 		if isCoreModuleSelected() {
 			for _, endpoint := range granted.Endpoints {
+				if endpoint == "secrets" {
+					fmt.Fprintf(out, "  --secret-provider op=%s::%s\n", granted.Owner, name)
+					continue
+				}
 				fmt.Fprintf(out, "  --%s-provider %s::%s\n", endpoint, granted.Owner, name)
 			}
 		} else if granted.Tunnel {

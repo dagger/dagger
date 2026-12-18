@@ -144,6 +144,29 @@ You can also set `mac` in `[providers]` to the same address.
 For Git or registry credentials, select the `git-auth` or `registry-auth` endpoint and use the corresponding flag.
 The recipient can read credentials from each endpoint you select.
 
+### Share selected 1Password secrets
+
+On the bastion, grant the runner access to one exact reference. Repeat `--allow-secret` for each additional reference.
+The built-in `secrets` endpoint denies all other lookups.
+
+```shell
+dagger -m core share providers --as vault --endpoint secrets \
+  --allow-secret op://team/ci/token --allow-peer "$CI_ID"
+```
+
+On the runner, set `BASTION_ID` to the bastion's fingerprint.
+
+```shell
+dagger --secret-provider "op=$BASTION_ID::vault" check
+```
+
+To save this setting, set `secret` in `[providers]` to `op=FINGERPRINT::vault`.
+Only `op://` requests go to the bastion. If the bastion rejects a request, Dagger stops that lookup.
+The runner can read the granted values. Stopping the share cannot revoke values the runner has read.
+
+For a custom provider, pass a socket to `secretProvider`. Pass the result to `secret` as the `provider` argument.
+The provider receives the full URI.
+
 ## Stop timeout
 
 When you interrupt a run (Ctrl-C, or SIGTERM to the CLI), Dagger sends SIGTERM to its running services and execs, and SIGKILL to any still running after the stop timeout. A second interrupt sends SIGKILL at once. The stop timeout is 10 seconds by default. To change it, set a duration:

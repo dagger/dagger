@@ -19,6 +19,7 @@ var useProviderSettings bool
 
 func installProviderFlags(parent *pflag.FlagSet) {
 	flags := pflag.NewFlagSet(string(maySelectProviders), pflag.ContinueOnError)
+	flags.StringVar(&providerFlags.Secret, "secret-provider", "", "Resolve one secret scheme with a trusted provider (SCHEME=ADDRESS)")
 	flags.StringVar(&providerFlags.Mac, "mac-provider", "", "Run Mac commands on a trusted provider at `socket` (FINGERPRINT::NAME, unix:///path or unencrypted tcp://host:port)")
 	flags.StringVar(&providerFlags.GitAuth, "git-auth-provider", "", "Get Git HTTP credentials from a trusted `socket` (FINGERPRINT::NAME, unix:///path or unencrypted tcp://host:port)")
 	flags.StringVar(&providerFlags.RegistryAuth, "registry-auth-provider", "", "Get registry credentials from a trusted `socket` (FINGERPRINT::NAME, unix:///path or unencrypted tcp://host:port)")
@@ -39,6 +40,7 @@ func applyProviderDefaults(params *client.Params) error {
 		return err
 	}
 	p := &params.DefaultProviders
+	p.Secret = cmp.Or(providerFlags.Secret, p.Secret, cfg.Secret)
 	p.Mac = cmp.Or(providerFlags.Mac, p.Mac, cfg.Mac)
 	p.GitAuth = cmp.Or(providerFlags.GitAuth, p.GitAuth, cfg.GitAuth)
 	p.RegistryAuth = cmp.Or(providerFlags.RegistryAuth, p.RegistryAuth, cfg.RegistryAuth)
@@ -68,7 +70,7 @@ func readProviderDefaults(path string) (client.DefaultProviders, error) {
 	}
 	table, ok := doc.Get("providers").(*toml.Tree)
 	if !ok || toml.NewDecoder(strings.NewReader(table.String())).Strict(true).Decode(&p) != nil {
-		return p, fmt.Errorf("invalid [providers] in %s: expected mac, git-auth or registry-auth socket addresses", path)
+		return p, fmt.Errorf("invalid [providers] in %s: expected mac, git-auth, registry-auth or secret", path)
 	}
 	return p, nil
 }

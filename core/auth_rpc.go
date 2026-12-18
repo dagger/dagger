@@ -46,6 +46,12 @@ func (p *ProviderSocket) lookup(ctx context.Context, call func(context.Context, 
 		}
 		return call(routed, cc)
 	}
+	return lookupOnSocket(ctx, socket, call)
+}
+
+// A byte-stream listener can serve any provider protocol, even when
+// the SDK has no built-in reverse RPC for it.
+func lookupOnSocket(ctx context.Context, socket *Socket, call func(context.Context, grpc.ClientConnInterface) error) error {
 	cc, err := grpc.NewClient("passthrough:///provider", grpc.WithTransportCredentials(insecure.NewCredentials()),
 		grpc.WithContextDialer(func(context.Context, string) (net.Conn, error) {
 			// The RPC owns the connection. gRPC cancels its dial context as soon as the dial succeeds.
@@ -54,7 +60,7 @@ func (p *ProviderSocket) lookup(ctx context.Context, call func(context.Context, 
 				return nil, err
 			}
 			client, server := net.Pipe()
-			go PipeSocketConn(server, remote)
+			go pipeProviderConn(ctx, server, remote)
 			return client, nil
 		}))
 	if err != nil {

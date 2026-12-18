@@ -91,7 +91,7 @@ func (s *hostSchema) Install(srv *dagql.Server) {
 		dagql.NodeFunc("providers", hostProviders).
 			View(serviceEndpointsView).WithInput(dagql.PerCallInput).
 			NotReplayable("Host provider sockets belong to the serving client session.").
-			Doc("The current client's git-auth, mac and registry-auth sockets. Only give these endpoints to trusted code. The auth endpoints can read credentials. The mac endpoint grants VM execution and terminal access."),
+			Doc("The current client's git-auth, mac, registry-auth and secrets sockets. The secrets endpoint denies all requests unless the owner grants specific references. Only give these endpoints to trusted code. The auth endpoints can read credentials. The mac endpoint grants VM execution and terminal access."),
 		dagql.Func("__hostProviderSocket", hostProviderSocket).
 			View(hostProviderView).WithInput(hostProviderOwner).
 			NotReplayable("Host provider sockets belong to the serving client session."),

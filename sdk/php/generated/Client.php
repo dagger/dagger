@@ -299,14 +299,27 @@ class Client extends Client\AbstractClient implements Client\IdAble, Node
     }
 
     /**
+     * Use a socket that serves the secret provider protocol.
+     */
+    public function secretProvider(Socket $socket): SecretProvider
+    {
+        $innerQueryBuilder = new \Dagger\Client\QueryBuilder('secretProvider');
+        $innerQueryBuilder->setArgument('socket', $socket);
+        return new \Dagger\SecretProvider($this->client, $this->queryBuilderChain->chain($innerQueryBuilder));
+    }
+
+    /**
      * Creates a new secret.
      */
-    public function secret(string $uri, ?string $cacheKey = null): Secret
+    public function secret(string $uri, ?string $cacheKey = null, ?SecretProvider $provider = null): Secret
     {
         $innerQueryBuilder = new \Dagger\Client\QueryBuilder('secret');
         $innerQueryBuilder->setArgument('uri', $uri);
         if (null !== $cacheKey) {
         $innerQueryBuilder->setArgument('cacheKey', $cacheKey);
+        }
+        if (null !== $provider) {
+        $innerQueryBuilder->setArgument('provider', $provider);
         }
         return new \Dagger\Secret($this->client, $this->queryBuilderChain->chain($innerQueryBuilder));
     }

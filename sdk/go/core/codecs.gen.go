@@ -829,6 +829,15 @@ func (r *Secret) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
+func (r *SecretProvider) UnmarshalJSON(data []byte) error {
+	var id string
+	if err := json.Unmarshal(data, &id); err != nil {
+		return err
+	}
+	*r = SecretProvider{query: selectNode(initRoot().QueryBuilder(), id, "SecretProvider")}
+	return nil
+}
+
 func (r *Service) UnmarshalJSON(data []byte) error {
 	var id string
 	if err := json.Unmarshal(data, &id); err != nil {

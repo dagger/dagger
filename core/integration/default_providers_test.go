@@ -13,6 +13,7 @@ import (
 	"dagger.io/dagger"
 	"dagger.io/dagger/core"
 	"dagger.io/dagger/core/registryauth"
+	"dagger.io/dagger/core/socket"
 	"dagger.io/dagger/engineconn/streams"
 	"github.com/dagger/dagger/engine/session/mac"
 	"github.com/dagger/testctx"
@@ -172,4 +173,69 @@ echo 'reached studio'
 `}, core.ContainerWithExecOpts{DisableDaggerInDagger: true}).CombinedOutput(ctx)
 	require.NoError(t, err, out)
 	require.Contains(t, out, "reached studio")
+}
+
+type testSecretProvider struct {
+	streams.UnimplementedSecretProviderServer
+}
+
+func (testSecretProvider) GetSecret(_ context.Context, req *streams.SecretRequest) (*streams.SecretValue, error) {
+	if req.GetUri() != "test://token" {
+		return nil, status.Error(codes.PermissionDenied, "private provider diagnostic")
+	}
+	return &streams.SecretValue{Data: []byte("explicit value")}, nil
+}
+
+func (ServiceSuite) TestSecretProvider(ctx context.Context, t *testctx.T) {
+	c := connect(ctx, t)
+	dag := core.NewQuery(c)
+	target, err := dag.SocketListener(ctx)
+	require.NoError(t, err)
+	ln, err := socket.Listen(ctx, target, socket.WithClient(c))
+	require.NoError(t, err)
+	defer ln.Close()
+	srv := grpc.NewServer()
+	streams.RegisterSecretProviderServer(srv, testSecretProvider{})
+	go func() { _ = srv.Serve(ln) }()
+	defer srv.Stop()
+	provider := dag.SecretProvider(target.Socket())
+	opts := core.SecretOpts{Provider: provider}
+	value, err := dag.Secret("test://token", opts).Plaintext(ctx)
+	require.NoError(t, err)
+	require.Equal(t, "explicit value", value)
+	_, err = dag.Secret("env://PATH", opts).Plaintext(ctx)
+	require.ErrorContains(t, err, "secret provider lookup failed")
+	require.NotContains(t, err.Error(), "private provider diagnostic")
+	_, err = provider.Socket().ID(ctx)
+	require.Error(t, err)
+}
+
+func (ServiceSuite) TestSharedSecretProvider(ctx context.Context, t *testctx.T) {
+	c := connect(ctx, t)
+	client := engineClientContainer(ctx, t, c, devEngineContainerAsService(devEngineContainer(c))).
+		WithNewFile("/usr/local/bin/op", "#!/bin/sh\nprintf 'token-from-%s' \"$ROLE\"\n", core.ContainerWithNewFileOpts{Permissions: 0755}).
+		WithNewFile("/ok.graphql", `{remote:secret(uri:"op://team/ci/token"){plaintext} local:secret(uri:"env://ROLE"){plaintext}}`).
+		WithNewFile("/denied.graphql", `{secret(uri:"op://team/other/token"){plaintext}}`)
+	out, err := client.WithExec([]string{"sh", "-ec", `
+export NO_COLOR=1 XDG_STATE_HOME=/ci ROLE=ci
+ci=$(dagger identity)
+owner=$(XDG_STATE_HOME=/vault dagger identity)
+XDG_STATE_HOME=/vault ROLE=bastion dagger --progress plain -m core share providers --as vault --endpoint secrets --allow-secret op://team/ci/token --allow-peer "$ci" >/tmp/share 2>&1 &
+publisher=$!
+trap 'cat /tmp/share /tmp/ok /tmp/denied 2>/dev/null || true; kill $publisher 2>/dev/null || true' EXIT
+for i in $(seq 1 45); do
+  kill -0 $publisher
+  grep -q 'Sharing vault' /tmp/share && break
+  sleep 1
+done
+grep -F -- "--secret-provider op=$owner::vault" /tmp/share
+timeout 30 dagger --progress plain --secret-provider "op=$owner::vault" -m core api query --doc=/ok.graphql >/tmp/ok 2>&1
+grep -q 'token-from-bastion' /tmp/ok
+grep -q '"ci"' /tmp/ok
+if timeout 30 dagger --progress plain --secret-provider "op=$owner::vault" -m core api query --doc=/denied.graphql >/tmp/denied 2>&1; then exit 1; fi
+grep -q 'secret provider lookup failed' /tmp/denied
+echo 'access verified'
+`}, core.ContainerWithExecOpts{DisableDaggerInDagger: true}).CombinedOutput(ctx)
+	require.NoError(t, err, out)
+	require.Contains(t, out, "access verified")
 }
