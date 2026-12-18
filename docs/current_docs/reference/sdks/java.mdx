@@ -1,215 +1,277 @@
 ---
 title: "Java SDK"
 slug: /reference/sdks/java
-description: "Develop Dagger modules in Java: create modules with the Java SDK module, define objects and functions with annotations, manage dependencies, regenerate the vendored SDK and entrypoint, and ship releases."
+description: "Build Dagger modules in Java with Maven, expose annotated functions, generate dependency clients and entrypoints, and test and release a module."
 ---
 
 # Java SDK
 
-The Java SDK lets you write Dagger modules in Java. You write plain Java classes and methods, mark them with a few annotations, and the SDK turns them into Dagger objects and functions that anyone can call from the CLI, from another module, or over the API. Your module also gets generated, typed Java clients: `core()` for the whole Dagger API (containers, directories, files, secrets, services), and one for every module you call.
+A Java module is a Maven project. Write the API as annotated Java classes and call Dagger through `core()`. The Java SDK generates a [Dang](./dang.mdx) entrypoint that describes the API and a Java entrypoint that dispatches calls to the classes. Both live in the module so Dagger can load it from Git.
 
-This page is a standalone guide to the Java SDK. It assumes you already know the platform concepts covered in the [SDKs overview](./index.mdx):
-
-- [Types](../api/index.mdx) covers how SDK types map to the Dagger API
-- [Generating code](../../using/generating.mdx) covers how generators and tooling return diffs for you to apply
-
-A module worth sharing provides at least one of the three first-class function types: a check, a generator, or a service. See [Checks, generators, services, directives, and ignore patterns](#checks-generators-services-directives-and-ignore-patterns) for the Java syntax.
-
-The Java SDK is itself a Dagger module, `dagger.io/sdk/java`. Install it into your workspace once, then use Dagger's module commands to scaffold, generate, and maintain Java modules:
-
-```shell
-# Install the Java SDK into your workspace (once)
-dagger module install dagger.io/sdk/java
-
-# Create a Java module
-dagger module init java --name my-module
-```
-
-Java modules are self-contained. The SDK library, annotation processor, and generated clients live in the module as real, buildable source, and the generated entrypoint is committed next to your code. Nothing is generated when the module loads; Dagger builds and packages only what is in Git. The Go SDK works differently. The upside of the Java approach is that a plain `mvn package` builds the module in an IDE or CI without Dagger. The cost is that you commit generated files and regenerate them yourself when the module's shape changes. See [Resulting file layout](#resulting-file-layout).
+For shared concepts, see the [SDKs overview](./index.mdx) and the [API reference](../api/index.mdx). To call a module from an application, see [Plain Java programs](#plain-java-programs).
 
 ## Create a module
 
-:::note
-Run these commands from inside a Git repository. That's where Dagger creates the new module.
-:::
-
-Install the Java SDK into your workspace, then create a new module. The SDK argument is required. This example also sets the optional module name:
+Run these commands from the root of a Git repository. The Dagger CLI needs an engine it can start or connect to. Dagger runs Maven in containers with access to Maven Central. Only local builds need a JDK and Maven on the host.
 
 ```shell
 dagger module install dagger.io/sdk/java
-dagger module init java --name my-module
+dagger module init java --name build-tools -y
+dagger api functions build-tools
+dagger api call build-tools container workdir
 ```
 
-`dagger module init` returns a [changeset](../../using/generating.mdx), a structured diff of the files to create. Dagger shows it to you for review before writing anything to disk.
+The last command returns `/src`. The examples use Java SDK `v1.7.0`. An unversioned install can resolve a newer release. See [Versions](#engine-version) to pin the SDK.
 
-:::tip
-If the repository does not have a `dagger.toml` yet, use `dagger module install --here dagger.io/sdk/java` to create it in the current directory.
-:::
+Install the SDK once per workspace. Installation updates the active `dagger.toml` or creates one at the workspace root. To create the config in a subdirectory, run `dagger module install --here dagger.io/sdk/java` there. Dagger records the resolved Git references in `dagger.lock`.
+
+Initialization returns a [changeset](../../using/generating.mdx) with the starter, generated files and workspace registration. In an interactive terminal, omit `-y` to review and accept the changes. Use `-y` (`--auto-apply`) to write the changes without a prompt or `--no-apply` to preview only. A coding agent must pass one of these flags.
 
 ### Where the module is created
 
-By default, `dagger module init` places the new module beside the `dagger.toml`
-it is editing:
+The default location is `.dagger/modules/<name>` beside the active `dagger.toml`. The named example installs `build-tools` and registers that directory as a Java module scope for generation. It leaves the workspace main module unchanged. A fresh workspace has these entries.
 
+```toml title="dagger.toml"
+# Dagger workspace configuration
+# Install modules with: dagger module install <module>
+# Example:
+#   dagger module install dagger.io/linux/wolfi
+
+[modules]
+
+[modules.java-sdk]
+source = "dagger.io/sdk/java"
+
+[sdks.java]
+module = "java-sdk"
+
+[modules.build-tools]
+source = ".dagger/modules/build-tools"
+
+[sdks.java.scopes.".dagger/modules/build-tools"]
+is-module = true
+name = "build-tools"
 ```
-<dagger.toml directory>/.dagger/modules/<name>
-```
 
-That is the workspace root unless the config lives in a subdirectory, as it does
-when several projects share one repository.
-
-Pass `--path` to choose a different location. The path is relative to your current directory, like any other path you type; a leading `/` means the workspace root.
-
-```shell
-dagger module init java --name my-module --path ci     # ./ci
-dagger module init java --name my-module --path /ci    # <workspace root>/ci
-```
-
-Dagger registers a module at a custom path as authored by the SDK, but does not install it as a callable workspace module. Use `dagger module install ./ci` to install it too.
-
-The Java SDK ships three starter templates. Pick one with `--template`:
-
-| Template | Contents |
+| Init options | Effect |
 |---|---|
-| `default` | A main object with a constructor that reads the workspace and a `container` function (shown below) |
-| `empty` | The `pom.xml` and an empty main object, for starting from scratch |
-| `legacy` | The classic `containerEcho` / `grepDir` starter from earlier Dagger versions |
+| Neither `--path` nor `--name` | Infer `<project>-dev` from the config directory or workspace root, install the module and select it as main. If a main already exists, supply a name for an additional module |
+| `--name build-tools` | Install the module under that name. Use the name in calls. A main module's functions can be called directly |
+| `--path ci` | Register a scope at `./ci` without installing it. The name defaults to the directory name. A leading `/` resolves from the workspace root |
+| `--install` or `--install=false` | Override installation, for example to install a custom path. An explicit path still disables automatic main selection |
+| `--main` or `--main=false` | Select the module as main or suppress automatic selection. Selecting a main requires installation and conflicts with `--install=false` |
 
-```shell
-dagger module init java --name my-module --template empty
-```
+To install a custom path later, run `dagger module install ./ci`. To call it once by path, use `dagger api call -m ./ci container workdir` with the default template.
 
-List the Java SDK's module initialization options with:
-
-```shell
-dagger module init java --help
-```
+`dagger module init java --help` lists the SDK settings. The `default` template includes the workspace constructor and `container` function. Use `--template empty` for a bare object or `--template legacy` for the older `containerEcho` and `grepDir` example. All three use the generated entrypoint.
 
 ### Resulting file layout
 
-Once initialized and generated, a Java module looks like this:
-
 ```text
-my-module/
-├── dagger-module.toml
-├── pom.xml                       # Maven build; also registers the vendored sources
-├── .gitattributes                # marks generated files for linguist
-├── .gitignore                    # ignores target/ and local-only files such as .env
-├── src/
-│   ├── main/java/io/dagger/modules/mymodule/
-│   │   ├── MyModule.java         # your code: the main object
-│   │   └── package-info.java     # the @Module annotation
-│   ├── generated/java/io/dagger/gen/entrypoint/
-│   │   └── Entrypoint.java       # generated: registers and dispatches your functions
-│   ├── generated/dang/entrypoint/
-│   │   ├── main.dang             # generated: the module's types and its calls
-│   │   ├── build.dang            # generated: the jar's Maven build
-│   │   └── dang.toml             # generated: the Dang and Dagger versions it targets
-│   └── generated/sha256sums      # generated: every generated file, with its SHA-256
-├── sdk/                          # generated: the vendored Java SDK
-│   └── src/
-│       ├── main/java/            # the SDK library (io.dagger.client, io.dagger.module.annotation)
-│       ├── processor/java/       # the annotation processor that produces Entrypoint.java
-│       └── processor/resources/  # META-INF service descriptor for the processor
-└── clients/                      # generated: one package per client
-    └── core/src/main/java/       # the core API, io.dagger.client.modules.core
+.
+├── dagger.toml                    # workspace configuration
+├── dagger.lock                    # workspace pins
+└── .dagger/modules/build-tools/
+    ├── .gitattributes             # Git attributes for generated files
+    ├── .gitignore                 # target/ and /.env
+    ├── dagger-module.toml         # generated module manifest
+    ├── pom.xml                    # Maven project with generated profiles
+    └── src/
+        ├── main/java/io/dagger/modules/buildtools/
+        │   ├── BuildTools.java    # editable main object
+        │   └── package-info.java  # editable package annotation
+        └── generated/
+            ├── java/io/dagger/gen/entrypoint/Entrypoint.java
+            ├── dang/entrypoint/
+            │   ├── main.dang      # API and call handler
+            │   ├── build.dang     # Maven build and JRE
+            │   └── dang.toml      # language version and Dagger import
+            └── sha256sums         # checksums of generated sources and config
 ```
 
-The module name drives every Java identifier: `my-module` becomes the `mymodule` package segment, the `MyModule` class, and the `my-module` Maven `artifactId`.
+Commit all these files. The template supplies both Git files and the initial Maven and Java sources. The SDK adds `clients/<name>/src/main/java/` only for [module dependencies](#module-dependencies). Commit those sources too. Keep Maven's local repository, `target/`, any `dependency-reduced-pom.xml` left by the Shade plugin and local secrets out of Git. There is no separate Maven lockfile in the starter.
 
-:::note
-`dagger module init` writes `dagger-module.toml`, updates the workspace config, and applies the SDK template (`pom.xml`, `.gitignore`, `.gitattributes`, and the `src/main/java` sources). It then runs the Java SDK's generator for the new module, so `sdk/`, `clients/` and `src/generated/` land in the same changeset. Commit the generated files with the rest of the module. Dagger needs them to load the module, from your local checkout and from a Git reference alike, and never regenerates them at load time.
-:::
-
-The module manifest contains the module's name and an `[entrypoint]` table that points at `./src/generated/dang/entrypoint`, a generated [Dang](./dang.mdx) module:
+The module manifest points to the generated Dang code.
 
 ```toml title="dagger-module.toml"
-name = "my-module"
+name = "build-tools"
 
 [entrypoint]
 kind = "dang"
 source = "./src/generated/dang/entrypoint"
 ```
 
-The workspace's `dagger.toml` records the SDK under `sdks.java` and records the module path as one of its scopes. That scope is how the Java SDK discovers which modules to generate. You never write the files under `sdk/`, `clients/` and `src/generated/` by hand; see [Regenerate the SDK and entrypoint](#regenerate-bindings-and-generated-files).
+### Maven libraries and annotation processing
+
+Maven downloads the Dagger libraries from Maven Central. The generated `dagger-sdk` profile in `pom.xml` contains the two direct dependencies.
+
+```xml title="pom.xml — generated profile"
+<profile>
+    <id>dagger-sdk</id>
+    <activation>
+        <property>
+            <name>!dagger.sdk.skip</name>
+        </property>
+    </activation>
+    <dependencies>
+        <dependency>
+            <groupId>io.dagger</groupId>
+            <artifactId>dagger-clients-core</artifactId>
+            <version>1.0.0-beta.32</version>
+        </dependency>
+        <dependency>
+            <groupId>io.dagger</groupId>
+            <artifactId>dagger-java-annotation-processor</artifactId>
+            <version>1.0.0-beta.32</version>
+            <scope>provided</scope>
+        </dependency>
+    </dependencies>
+</profile>
+```
+
+`dagger-clients-core` supplies `io.dagger.client.modules.core`. It brings in `io.dagger:dagger-java-sdk` at the same version for the session, exceptions and annotations. The annotation processor has `provided` scope so it stays out of the runtime jar. There are no SDK sources under `sdk/` or core sources under `clients/core/` in a fresh module.
+
+Keep the template's build plugins in place.
+
+- `build-helper-maven-plugin` registers `src/generated/java` as a source root
+- `maven-compiler-plugin` builds local dependency clients in `default-compile` with processing off. Its `compile-module` execution compiles `io.dagger.modules.*` and `io.dagger.gen.*` with `<proc>${dagger.proc}</proc>`
+- `maven-shade-plugin` packages the runtime dependencies in the jar and sets `io.dagger.gen.entrypoint.Entrypoint` as the main class
 
 ### How the module is built and run
 
-Dagger reads the module's types from the committed `main.dang`, so `dagger api functions` lists them without a build. Each call builds the jar in a Maven container and runs it in a JRE container. The build moves the committed `src/generated/java` aside and runs `mvn package -DskipTests -Ddagger.proc=full`, so the annotation processor generates the entrypoint again from your code. The `pom.xml` compiles the module in two passes from that single command: first the vendored SDK, processor, and core client; then your `io.dagger.modules.*` classes together with the fresh `io.dagger.gen.*` entrypoint. The build then compares the fresh `Entrypoint.java` and `main.dang` with the committed ones, and a call refuses a module whose committed entrypoint differs. A plain `mvn package` leaves the processor off (`<dagger.proc>none</dagger.proc>` in the `pom.xml`) and compiles the committed entrypoint.
+| Operation | What runs |
+|---|---|
+| `dagger api functions build-tools` | Dagger reads the API from the committed `main.dang` without building the jar |
+| `dagger generate -y` | The SDK runs `mvn compile -Ddagger.proc=full` in a clean container build without the old generated entrypoints. It copies the processor's Java source and `main.dang` into `src/generated/` and writes the supporting files |
+| `dagger api call build-tools container workdir` | The generated build checks the recorded hashes, omits the committed Java entrypoint and runs `mvn package -Ddagger.proc=full -DskipTests`. It compares the fresh Java entrypoint and `main.dang` with the committed copies. Dagger runs the shaded jar in a JRE and can cache the build |
+| `mvn package` from the module directory | With `dagger.proc` set to `none` by default, Maven compiles the committed entrypoint, runs tests and packages the jar without Dagger |
 
-The build downloads third-party Maven dependencies and caches them in a shared Maven cache volume. The build container never takes `target/` from your checkout, so stale IDE build output cannot leak into the packaged module.
+The generated build uses Maven 3.9.9 with Temurin 21 and a Temurin 21 JRE. Dagger caches downloaded Maven artifacts and excludes local `target/` directories. A local package build can succeed with an outdated API. Use Dagger to regenerate and check the entrypoints.
+
+## Module dependencies
+
+Create a second default Java module to supply the build environment. From the workspace root, add a client to `build-tools` for that module.
+
+```shell
+dagger module init java --name build-env -y
+cd .dagger/modules/build-tools
+dagger module client scope --sdk java
+dagger module client add ../build-env --sdk java -y
+dagger module client list --sdk java
+```
+
+```text
+SCOPE                        SDK   TARGET
+.dagger/modules/build-tools  java  ./.dagger/modules/build-env
+```
+
+The Java SDK finds the nearest `pom.xml` at or above the current directory. By default the CLI chooses the deepest matching scope across SDKs. Specify `--sdk java` to resolve a tie. Supply an explicit local path or a module address such as a Git reference. An installed name alone won't work.
+
+`client add` records `clients = ["./.dagger/modules/build-env"]` in the `build-tools` scope in `dagger.toml`. It leaves dependencies out of `dagger-module.toml`.
+
+The SDK generates `clients/build-env/src/main/java/io/dagger/client/modules/buildenv/BuildEnv.java` and adds its source root to the `dagger-clients` profile in `pom.xml`. The package suffix is the lowercase module name with only ASCII letters and digits retained.
+
+Add this static import to `BuildTools.java` alongside the import of `core`.
+
+```java
+import static io.dagger.client.modules.buildenv.BuildEnv.buildEnv;
+```
+
+Add this method inside `BuildTools`. Dagger supplies `ws` to the exposed function. Pass it explicitly to the generated client's constructor. The overload `buildEnv(ws, new BuildEnv.BuildEnvArguments().withBaseImageAddress("alpine:3.23"))` also accepts an image override when the `BuildEnv` class is imported.
+
+```java
+  /**
+   * Report the working directory in the shared build environment.
+   *
+   * @param ws The current workspace
+   */
+  @Function
+  public String buildPath(Workspace ws) throws Exception {
+    return buildEnv(ws).container().withExec(List.of("pwd")).stdout().trim();
+  }
+```
+
+Return to the workspace root. Regenerate to expose the new function, then call it. The result is `/src`.
+
+```shell
+cd ../../..
+dagger generate -y
+dagger api call build-tools build-path
+```
+
+Local clients load a target in the calling module's tree. Include `build-env` in the same repository when releasing this example. A Git client loads the commit resolved at generation time. Use client update to refresh the selected target's lock entries and regenerate. Omit the target to update all clients in the current scope. Use `--all` with `list` or `update` to cover every scope.
+
+```shell
+cd .dagger/modules/build-tools
+dagger module client update ./.dagger/modules/build-env --sdk java -y
+```
+
+To remove the dependency, first delete `buildPath` and its static import so the module compiles without the client. From the same module directory, use the exact `TARGET` from `list`. Removal regenerates the scope and drops the `dagger-clients` profile with the last client.
+
+```shell
+dagger module client rm ./.dagger/modules/build-env --sdk java -y
+cd ../../..
+```
+
+### A client to the module itself
+
+To call a function through the engine from the same module, run `dagger module client add . --sdk java -y` in the module directory. For the starter, the generated constructor is `io.dagger.client.modules.buildtools.BuildTools.buildTools(ws)`. Import the method statically to avoid a class name collision. The client reads the previous entrypoint. With a self-client present, run generation twice after adding a function before referencing it through the client.
+
+## Regeneration {#regenerate-bindings-and-generated-files}
+
+Run generation from the workspace root after changing an exposed signature, object, annotation or API documentation, or after updating the SDK or its settings. Client commands already regenerate the affected scopes. An edit confined to a method body usually needs only a new call.
+
+```shell
+dagger generate -y
+dagger check --generated=true
+```
+
+Workspace generation also runs project generators. To refresh just the Java SDK output first, run `dagger generate dag://java-sdk/generate -y`. This helps when a project's own generator needs to call a module with a stale entrypoint.
+
+For Java modules, generation rewrites the manifest, the marked Maven profiles, dependency client packages, Java and Dang entrypoints and `src/generated/sha256sums`. It preserves authored Java source. Add application dependencies in the project's own `<dependencies>` section. Changes inside the generated profiles will be lost. Review and commit the generated diff with the source changes and workspace files.
+
+## Versions {#engine-version}
+
+The SDK module, running engine and target API have separate versions.
+
+- To select the authoring SDK on a fresh install, use `dagger module install dagger.io/sdk/java@v1.7.0`. For an existing installation use `dagger module update dagger.io/sdk/java@v1.7.0` and regenerate. Inspect `dagger.lock` for the resolved tag and commit
+- Java SDK `v1.7.0` checks for an engine of at least `v1.0.0-beta.26`. Use a matching CLI and engine that support the target API
+- The default target is `v1.0.0-beta.32`. It selects the API view and the Maven libraries at `1.0.0-beta.32`. The module's Maven project version `1.0-SNAPSHOT` is independent
+
+Use `--target-version v1.0.0-beta.32` at init to pin the target. For an existing module, set the scope in `dagger.toml` and regenerate. A scope setting overrides the workspace default under `[modules.java-sdk.settings]`.
+
+```toml title="dagger.toml — optional scope setting"
+[sdks.java.scopes.".dagger/modules/build-tools".settings]
+targetVersion = "v1.0.0-beta.32"
+```
+
+The SDK accepts releases from beta.26 through beta.32, with or without the leading `v`. Maven also needs published artifacts for that release. The three libraries on Maven Central start at beta.32, so selecting beta.31 fails dependency resolution. For development, a `-SNAPSHOT` target selects snapshot libraries from the Sonatype snapshot repository and keeps the default engine API target.
+
+Read the generated target in `src/generated/dang/entrypoint/dang.toml`. The entrypoint also sets `DAGGER_CLIENT_VERSION` when invoking Java. Generation owns these values and omits `engineVersion` from the module manifest.
+
+```toml title="src/generated/dang/entrypoint/dang.toml"
+dang = "2.1"
+
+[imports]
+[imports.Dagger]
+dagger = "v1.0.0-beta.32"
+```
 
 ## Define objects and functions
 
-A Java module is a Maven project whose sources live in the package `io.dagger.modules.<name>`. `package-info.java` annotates the package with `@Module`. The main object is a public class annotated with `@Object` whose name is the PascalCase form of your module name, so a module named `my-module` has a `MyModule` class. Every public method annotated with `@Function` becomes a callable Dagger Function.
+The name `build-tools` gives the Maven artifact ID, the package suffix `buildtools` and the main class `BuildTools`. The default starter marks the package with `@Module`.
 
-```java title="src/main/java/io/dagger/modules/mymodule/package-info.java"
-/** A simple example module to say hello. */
+```java title="src/main/java/io/dagger/modules/buildtools/package-info.java"
 @Module
-package io.dagger.modules.mymodule;
+package io.dagger.modules.buildtools;
 
 import io.dagger.module.annotation.Module;
 ```
 
-```java title="src/main/java/io/dagger/modules/mymodule/MyModule.java"
-package io.dagger.modules.mymodule;
+The starter stores the workspace root as a `Directory` and uses it in a container. The listing omits two unused exception imports.
 
-import io.dagger.module.annotation.Function;
-import io.dagger.module.annotation.Object;
-
-@Object
-public class MyModule {
-  /**
-   * Return a greeting.
-   *
-   * @param name Who to greet
-   * @param greeting The greeting to display
-   */
-  @Function
-  public String hello(String name, String greeting) {
-    return "%s, %s!".formatted(greeting, name);
-  }
-
-  /**
-   * Return a loud greeting.
-   *
-   * @param name Who to greet
-   * @param greeting The greeting to display
-   */
-  @Function
-  public String loudHello(String name, String greeting) {
-    return "%s, %s!".formatted(greeting, name).toUpperCase();
-  }
-}
-```
-
-The rules:
-
-- Every class annotated with `@Object` must be `public` and must have a public no-argument constructor (or no constructors at all). The runtime instantiates objects reflectively and restores their state between calls.
-- Dagger exposes only methods annotated with `@Function`, and they must be `public`. Other methods stay private Java helpers that callers never see.
-- A method may throw any exception. A thrown exception fails the function, and its message is the error the caller sees, so make it actionable (`throw new IllegalArgumentException("cannot divide by zero")`). Generated client calls that resolve against the engine declare `ExecutionException`, `DaggerQueryException`, and `InterruptedException`. A container command that exits non-zero throws `DaggerExecException`, which forwards the exit code, command, and output to the caller. Functions that use these calls declare those exceptions, or a broad `throws Exception`.
-- `@Function(value = "name")` renames a function in the API; `@Function(description = "...")` and `@Object(description = "...")` override the Javadoc description.
-
-Call your functions exactly like any other installed module, by its install name. The workspace's main module is called without a name, and `-m <path>` loads a module by path for one command:
-
-```shell
-dagger api call my-module hello --name=World --greeting=Hello
-# Hello, World!
-
-dagger api call my-module loud-hello --name=World --greeting=Hello
-# HELLO, WORLD!
-```
-
-The CLI converts Java method and argument names to kebab-case: `loudHello` becomes `loud-hello`, and `name` becomes `--name`.
-
-### The constructor
-
-If the main object declares a public constructor with parameters, that constructor becomes the module's constructor. Its parameters become arguments of the main object, and the instance it builds is the main object. Use it for module-wide configuration and shared state. The main object may declare only one such constructor, and it must keep a public no-argument constructor too.
-
-A common pattern is to accept a `Workspace` so the module can read the project it runs against (see [Workspace inputs](#workspace-inputs)). Dagger auto-populates it from the current workspace and pulls content lazily, so you store the project directory once and reuse it. The default template does exactly this:
-
-```java title="MyModule.java"
-package io.dagger.modules.mymodule;
+```java title="src/main/java/io/dagger/modules/buildtools/BuildTools.java"
+package io.dagger.modules.buildtools;
 
 import static io.dagger.client.modules.core.Core.core;
 
@@ -219,20 +281,16 @@ import io.dagger.client.modules.core.Workspace;
 import io.dagger.module.annotation.Default;
 import io.dagger.module.annotation.Function;
 import io.dagger.module.annotation.Object;
+import java.util.List;
 
 @Object
-public class MyModule {
+public class BuildTools {
   private Directory source;
   private String baseImageAddress;
 
-  public MyModule() {}
+  public BuildTools() {}
 
-  /**
-   * @param ws The current workspace, auto-populated by Dagger.
-   * @param baseImageAddress The image to build on
-   */
-  public MyModule(Workspace ws, @Default("alpine:3.24") String baseImageAddress) {
-    // Read the workspace root; nothing is uploaded until a function uses it.
+  public BuildTools(Workspace ws, @Default("alpine:3.24") String baseImageAddress) {
     this.source = ws.directory("/");
     this.baseImageAddress = baseImageAddress;
   }
@@ -249,511 +307,294 @@ public class MyModule {
 }
 ```
 
+### The constructor
+
+Every `@Object` class must be public and have a public no-argument constructor, explicit or implicit, so the dispatcher can restore state. The main class can also have one parameterized constructor. Make it public. Its parameters become module arguments. On other objects, additional constructors are Java helpers.
+
+Dagger supplies the current `Workspace` and defaults the image to `alpine:3.24`. Override the image before selecting the function.
+
+```shell
+dagger api call build-tools --base-image-address=alpine:3.23 container file --path=/etc/alpine-release contents
+```
+
 ### Object state and fields
 
-Non-static, non-final fields are the object's state. Dagger serializes them between functions in a chain, whether they are public or private. What differs is API visibility:
+Use non-static, non-final fields for state. Dagger serializes private fields between calls too. A public field or a field annotated with `@Function` is readable through the API. Use an unannotated private field for internal state and `transient` for scratch data that shouldn't survive a call. Store the directory or file read from a workspace. The workspace itself belongs in a parameter.
 
-- A `public` field, or a field annotated with `@Function`, appears in the API as a readable value.
-- A `private` field without `@Function` stays as state but is hidden from callers. It is the Java equivalent of Go's `+private`.
-- A `transient` field is not state at all. Dagger never serializes it, so its value does not survive between function calls.
+### Functions and documentation
+
+Mark each exposed method `public` and annotate it with `@Function`. Leave the annotation off internal helpers. Dagger converts names to kebab-case on the CLI. A thrown exception fails the call, so give it a message that explains the problem.
+
+Javadoc on the package, object and method supplies API descriptions. Use `@param` for argument descriptions. The `description` attribute of `@Module`, `@Object` or `@Function` overrides the corresponding Javadoc. Use `@Function("name")` to change a method's API name or `@Object("Name")` to set an object name.
+
+The following method examples extend the original `BuildTools` class. Add these imports as needed, keeping the starter's `java.util.List` import. After adding methods or classes, run `dagger generate -y` before calling them from the workspace root.
 
 ```java
-@Object
-public class LintRun {
-  /** The report format */
-  public String format;
-
-  @Function
-  private String version;     // exposed as `version`, despite being private
-
-  private Directory source;   // state only, not in the API
-
-  private transient String scratch;  // neither state nor API
-
-  public LintRun() {}
-}
+import io.dagger.client.modules.core.Changeset;
+import io.dagger.client.modules.core.File;
+import io.dagger.client.modules.core.Secret;
+import io.dagger.client.modules.core.Service;
+import io.dagger.module.annotation.Check;
+import io.dagger.module.annotation.DefaultPath;
+import io.dagger.module.annotation.Generate;
+import io.dagger.module.annotation.Ignore;
+import java.util.Optional;
 ```
 
 ## Arguments and return values
 
-Dagger derives a function's argument and return types from the Java signature. The mapping is:
-
-| Java type | Dagger type |
+| Java type | Dagger API |
 |---|---|
 | `String` | `String` |
-| `int`, `long`, `short`, `byte` (and boxed forms) | `Int` |
-| `float`, `double` (and boxed forms) | `Float` |
-| `boolean` / `Boolean` | `Boolean` |
-| `void` | no return value (functions and checks) |
-| `List<T>` or `T[]` | `[T]` (list) |
-| `Optional<T>` | optional argument, or nullable object return |
-| `io.dagger.client.modules.core.Directory` | `Directory` |
-| `io.dagger.client.modules.core.File` | `File` |
-| `io.dagger.client.modules.core.Container` | `Container` |
-| `io.dagger.client.modules.core.Secret` | `Secret` |
-| `io.dagger.client.modules.core.Service` | `Service` |
-| `io.dagger.client.modules.core.Changeset` | `Changeset` |
-| a class annotated with `@Object` | object |
-| an enum annotated with `@Enum` | enum |
+| `int`, `Integer` | `Int` |
+| `float`, `Float` | `Float` |
+| `boolean`, `Boolean` | `Boolean` |
+| `void` | No result |
+| `List<T>` or `T[]` | A list of the corresponding element type |
+| `Optional<T>` | Optional argument or nullable return |
+| `Directory`, `File`, `Container`, `Secret`, `Service`, `Changeset` | Corresponding core object |
+| `Workspace` | Current workspace input |
+| `@Object` class or `@Enum` enum | Module object or enum |
 
-### Documentation
-
-Javadoc comments become API documentation, shown by `dagger api functions` and `dagger api call --help`. A method's Javadoc description documents the function, and each `@param` tag documents the matching argument. The Javadoc on an `@Object` class documents the object. The Javadoc on the `@Module` package declaration (or `@Module(description = "...")`) documents the whole module.
-
-```java
-/**
- * Return a greeting.
- *
- * @param name Who to greet
- */
-@Function
-public String hello(String name) {
-  return "Hello, " + name + "!";
-}
-```
+For numeric signatures prefer the types in the table. The processor maps primitive `long`, `short` and `byte` to `int` and `double` to `float` in dispatch code. Signatures that require narrowing can fail to compile. The corresponding boxed types don't all map to Dagger scalars.
 
 ### Optional and default arguments
 
-Dagger arguments are required by default. Make one optional by wrapping its type in `Optional<T>`, or give it a default with the `@Default` annotation on the parameter:
+Arguments are required by default. Use `Optional<T>` to detect omission or `@Default` to supply a value. For a string use `@Default("Hello")`. For numbers and booleans use JSON literals such as `@Default("3")` and `@Default("true")`.
 
-```java title="optional"
-@Function
-public String hello(Optional<String> name) {
-  return "Hello, " + name.orElse("world");
-}
+```java
+  /**
+   * Return a greeting.
+   *
+   * @param name Who to greet
+   * @param greeting Opening word
+   */
+  @Function
+  public String loudHello(Optional<String> name, @Default("Hello") String greeting) {
+    return "%s, %s!".formatted(greeting, name.orElse("world")).toUpperCase(java.util.Locale.ROOT);
+  }
 ```
 
-```java title="default value"
-@Function
-public String hello(@Default("world") String name) {
-  return "Hello, " + name;
-}
+```shell
+dagger api call build-tools loud-hello
+dagger api call build-tools loud-hello --name=team --greeting=Hi
 ```
 
-- `Optional<T>` makes the argument optional. When the caller omits it, the function receives `Optional.empty()`, so you can detect "not passed."
-- `@Default("...")` makes the argument optional and supplies a default value when the caller omits it. The value is a JSON literal: `@Default("true")` is a boolean, `@Default("3")` an integer. For `String` parameters the SDK adds the quotes for you, so `@Default("world")` and `@Default("\"world\"")` are equivalent.
-- The two combine. `@Default("world") Optional<String> name` is optional with a default, and the `Optional` is always present.
-- `@Default("null")` on a non-primitive parameter marks it nullable with a `null` default.
+The first call returns `HELLO, WORLD!` and the second returns `HI, TEAM!`.
 
 ### Nullability
 
-Use `Optional<T>` for an argument or return value that may be absent. A function can return `Optional<Directory>` (or any other object type) to signal "no result". Return `Optional.empty()` and the caller sees a null. Primitive scalars such as `int` and `boolean` are always present; use boxed types (`Integer`, `Boolean`) when the value itself may be null.
+An omitted optional argument reaches Java as `Optional.empty()`. A default on an optional argument supplies a value when omitted. Boxing a primitive alone doesn't make an argument optional. For a nullable object result, return `Optional<Directory>` and use `Optional.empty()` for no result.
 
 ### Enums
 
-Model a closed set of values as a Java `enum` annotated with `@Enum`. Dagger turns it into an enum and validates inputs. Javadoc on the constants becomes the value descriptions:
+Put each enum in its own source file in the module package. Use unique simple names across packages. Javadoc on constants documents their values.
 
 ```java title="Severity.java"
-package io.dagger.modules.mymodule;
+package io.dagger.modules.buildtools;
 
 import io.dagger.module.annotation.Enum;
 
-/** Vulnerability severity levels */
+/** Vulnerability severity. */
 @Enum
 public enum Severity {
-  /** Undetermined risk; analyze further. */
-  UNKNOWN,
-  /** Minimal risk; routine fix. */
-  LOW,
-  /** Moderate risk; timely fix. */
-  MEDIUM,
-  /** Serious risk; quick fix needed. */
-  HIGH,
-  /** Severe risk; immediate action. */
-  CRITICAL
+  UNKNOWN, LOW, MEDIUM, HIGH, CRITICAL
 }
 ```
 
-```java title="MyModule.java"
-package io.dagger.modules.mymodule;
+Use the type directly in `BuildTools`. The CLI validates `--severity` against the enum before calling the function.
 
-import static io.dagger.client.modules.core.Core.core;
-
-import io.dagger.module.annotation.Function;
-import io.dagger.module.annotation.Object;
-import java.util.List;
-
-@Object
-public class MyModule {
+```java
   /**
-   * Scan an image for vulnerabilities.
+   * Choose a minimum severity for a Trivy scan.
    *
-   * @param ref The image to scan
-   * @param severity The minimum severity to report
+   * @param severity The threshold to report
    */
   @Function
-  public String scan(String ref, Severity severity) throws Exception {
-    return core()
-        .container()
-        .from("aquasec/trivy:0.50.4")
-        .withExec(List.of("trivy", "image", "--severity=" + severity.name(), ref))
-        .stdout();
+  public String severityFlag(Severity severity) {
+    return "--severity=" + severity.name();
   }
-}
 ```
-
-Enums also work as return values and inside lists (`List<Severity>`, `Severity[]`). Pass a value outside the enum and you get an error listing the allowed choices:
 
 ```shell
-dagger api call my-module scan --ref=alpine:latest --severity=FOO
-# Error: invalid argument "FOO" for "--severity" flag: value should be one of CRITICAL,HIGH,LOW,MEDIUM,UNKNOWN
+dagger api call build-tools severity-flag --severity=HIGH
 ```
-
-Enum simple names must be unique within a module, even across packages.
 
 ### Custom object types
 
-Return a class annotated with `@Object` to expose a custom object. Public fields become readable values, and `@Function` methods on the type become chainable functions. Like the main object, a custom object must be public with a public no-argument constructor. Dagger prefixes custom type names with the module name in the API schema (e.g. `MyModuleOrganization`) to avoid collisions:
-
-```java title="MyModule.java"
-package io.dagger.modules.mymodule;
-
-import static io.dagger.client.modules.core.Core.core;
-
-import io.dagger.module.annotation.Function;
-import io.dagger.module.annotation.Object;
-import java.util.List;
-
-@Object
-public class MyModule {
-  @Function
-  public Organization daggerOrganization() {
-    String url = "https://github.com/dagger";
-    Organization org = new Organization();
-    org.url = url;
-    org.repositories = List.of(core().git(url + "/dagger"));
-    org.members = List.of(new Account("jane", "jane@example.com"), new Account("john", "john@example.com"));
-    return org;
-  }
-}
-```
-
-```java title="Organization.java"
-package io.dagger.modules.mymodule;
-
-import io.dagger.client.modules.core.GitRepository;
-import io.dagger.module.annotation.Object;
-import java.util.List;
-
-@Object
-public class Organization {
-  public String url;
-  public List<GitRepository> repositories;
-  public List<Account> members;
-
-  public Organization() {}
-}
-```
-
-```java title="Account.java"
-package io.dagger.modules.mymodule;
-
-import io.dagger.module.annotation.Function;
-import io.dagger.module.annotation.Object;
-
-@Object
-public class Account {
-  public String username;
-  public String email;
-
-  public Account() {}
-
-  public Account(String username, String email) {
-    this.username = username;
-    this.email = email;
-  }
-
-  @Function
-  public String url() {
-    return "https://github.com/" + username;
-  }
-}
-```
-
-Only the main object's parameterized constructor becomes a Dagger constructor. On other objects, extra constructors are plain Java conveniences.
-
-You can then chain on the CLI and API:
-
-```shell
-dagger api call my-module dagger-organization members url
-```
+Return another `@Object` class to let callers chain operations. The schema prefixes the object's name with the module name, for example `BuildToolsLintRun`. See [A larger example](#a-larger-example) for a public field and two functions on the returned object.
 
 ### Interfaces
 
-The Java SDK does not currently support interfaces that accept arbitrary objects from other modules. Accept concrete core types or your own `@Object` types instead.
+The Java SDK has no annotation for a Dagger interface that accepts arbitrary objects from other modules. Expose concrete core types or the module's own annotated objects.
 
 ## Working with core Dagger types
 
-The generated core client exposes the entire Dagger API through the static `core()` method of `io.dagger.client.modules.core.Core`, usually imported with `import static io.dagger.client.modules.core.Core.core;`. You use it to build containers, mount directories and files, handle secrets, and run services. Core types live in the `io.dagger.client.modules.core` package.
+Import `io.dagger.client.modules.core.Core.core` statically. Core types and their argument builders live in `io.dagger.client.modules.core`. The Java names include `Json`, `Id` and `Llm` for `JSON`, `ID` and `LLM`. For example, `File.asJson()` returns a `JsonValue`.
 
-Generated names follow Java's conventions as the engine formats them: `Json`, `Id` and `Llm` for the `JSON`, `ID` and `LLM` types, `asJson()` for `asJSON`, and `PER_SESSION` for the `PerSession` enum value.
+Use a [workspace input](#workspace-inputs) for access to project files. The published client also exposes `core().host()` for [standalone programs](#plain-java-programs). Inside the Java module's container, the process runs in `/opt/module`. Reading `.` through the host client there can return the directory containing the jar.
 
 ### Containers
 
-Each builder method returns a new, immutable `Container`. Nothing mutates in place, and Dagger content-addresses and caches every step. Builder methods are lazy. Methods that return data from the engine (`stdout`, `entries`, `contents`, `sync`, and so on) run the pipeline and declare checked exceptions.
+Container operations return new objects. Dagger evaluates the pipeline when a caller requests data such as `stdout()` or forces execution with `sync()`. These calls declare `InterruptedException`, `ExecutionException` and `DaggerQueryException`. Declare or catch them in the function. A `DaggerExecException` carries command details such as exit code and stderr.
+
+This function expects a Node.js project with a lockfile and a build script.
 
 ```java
-package io.dagger.modules.mymodule;
-
-import static io.dagger.client.modules.core.Core.core;
-
-import io.dagger.client.modules.core.Container;
-import io.dagger.client.modules.core.Directory;
-import io.dagger.module.annotation.Function;
-import io.dagger.module.annotation.Object;
-import java.util.List;
-
-@Object
-public class MyModule {
-  /** Build and return a container */
+  /**
+   * Build a Node.js project with a package-lock.json and a build script.
+   *
+   * @param project The project root
+   */
   @Function
-  public Container build(Directory source) {
-    return core()
-        .container()
-        .from("node:20")
-        .withDirectory("/app", source)
+  public Container build(Directory project) {
+    return core().container().from("node:22-alpine")
+        .withDirectory("/app", project,
+            new Container.WithDirectoryArguments().withExclude(List.of("node_modules", "dist")))
         .withWorkdir("/app")
-        .withExec(List.of("npm", "install"))
+        .withExec(List.of("npm", "ci"))
         .withExec(List.of("npm", "run", "build"));
   }
-}
 ```
+
+With the project in `demo/`, run `dagger api call build-tools build --project=demo stdout` to execute the build and read its output.
 
 ### Directories and files
 
-`Directory` and `File` are first-class, "just-in-time" artifacts. You can accept them as arguments, return them, mount them into containers, and export them to the host. Methods with optional parameters have an overload that takes a generated `XxxArguments` builder. For example, `withDirectory` accepts a `Container.WithDirectoryArguments`:
-
-```java
-/**
- * Copy a directory into a container, leaving some paths out.
- *
- * @param source Source directory
- * @param exclude Exclusion patterns
- */
-@Function
-public Container copyDirectoryWithExclusions(Directory source, Optional<List<String>> exclude) {
-  return core()
-      .container()
-      .from("alpine:latest")
-      .withDirectory(
-          "/src",
-          source,
-          new Container.WithDirectoryArguments().withExclude(exclude.orElse(List.of())));
-}
-```
-
-The pattern is the same everywhere. Required parameters are positional Java arguments. Optional ones live in a generated `XxxArguments` inner class of the type that declares the method, and you set them with `withXxx` methods.
+Use `Directory` and `File` as arguments or return values. A caller can inspect or export them. Pass required core arguments positionally. Overloads accept an additional options object for optional arguments, such as `Container.WithDirectoryArguments` above. Use `withDirectory` to copy files or `withMountedDirectory` to mount a directory for the duration of the operation.
 
 ### Workspace inputs {#workspace-inputs}
 
-A module that needs to read the user's project, whether its source tree, config files, or lockfiles, takes a `Workspace` argument, almost always on the constructor. You don't pass it. Dagger auto-populates it from the current workspace and uploads nothing up front. Dagger pulls project content lazily, when a function actually reads a path, so a module can declare access to the whole workspace cheaply and pay only for what it touches.
+Declare a `Workspace` parameter on the constructor or a function. Dagger injects it without a CLI flag. Paths starting with `/` resolve from the workspace root. Relative paths resolve from the workspace working directory. Dagger reads content lazily.
 
-```java title="MyModule.java"
-package io.dagger.modules.mymodule;
+| Accessor | Result |
+|---|---|
+| `ws.directory("/")`, `ws.directory(".", options)` | A `Directory`. Use `Workspace.DirectoryArguments` with `withInclude`, `withExclude` or `withGitignore` to limit the inputs |
+| `ws.file("pom.xml")` | A `File` at the given path |
+| `ws.findUp("pom.xml")` | The first matching absolute workspace path or `null`. The search stops at the workspace root. To change the start, pass a second argument such as `new Workspace.FindUpArguments().withFrom("app")` |
 
-import static io.dagger.client.modules.core.Core.core;
-
-import io.dagger.client.modules.core.Container;
-import io.dagger.client.modules.core.Directory;
-import io.dagger.client.modules.core.Workspace;
-import io.dagger.module.annotation.Function;
-import io.dagger.module.annotation.Object;
-import java.util.List;
-
-@Object
-public class MyModule {
-  private Directory source;
-
-  public MyModule() {}
-
-  /** @param ws The current workspace, auto-populated by Dagger. */
-  public MyModule(Workspace ws) {
-    // Pull the workspace root as a Directory (lazy, no upload yet).
-    this.source = ws.directory("/");
-  }
-
-  /** Functions reuse the pulled Directory like any other. */
-  @Function
-  public Container build() {
-    return core()
-        .container()
-        .from("node:20")
-        .withDirectory("/app", source)
-        .withWorkdir("/app")
-        .withExec(List.of("npm", "install"))
-        .withExec(List.of("npm", "run", "build"));
-  }
-}
-```
-
-The `Workspace` client type has these accessors for reading project content:
-
-| Accessor | Signature | Returns |
-|---|---|---|
-| `directory` | `ws.directory(String path)` / `ws.directory(String path, Workspace.DirectoryArguments opts)` | a `Directory` at `path` |
-| `file` | `ws.file(String path)` | a `File` at `path` |
-| `findUp` | `ws.findUp(String name)` / `ws.findUp(String name, Workspace.FindUpArguments opts)` | the workspace path of `name`, searching upward, or `null` |
-
-**Path resolution.** A relative path resolves from the workspace's current working directory. An absolute path (starting with `/`) resolves from the workspace root, also called the boundary. So `ws.directory("/")` is the whole project root, while `ws.directory(".")` is wherever the user invoked Dagger from.
-
-**Excluding files.** `directory` takes a `Workspace.DirectoryArguments` builder to filter what gets pulled. Tight filters matter for caching. The less you load, the fewer cache invalidations you get:
+`findUp` resolves against the engine and declares checked exceptions. Filtering directory inputs can prevent unrelated changes from invalidating cached work.
 
 ```java
-public MyModule(Workspace ws) {
-  this.source =
-      ws.directory(
-          "/",
-          new Workspace.DirectoryArguments()
-              .withExclude(List.of("node_modules", ".git", "dist")));
-              // .withInclude(List.of("app/", "package.*"))  // allowlist instead
-              // .withGitignore(true)                        // apply .gitignore rules
-}
+  /**
+   * Read the project sources, respecting Git ignore rules.
+   *
+   * @param ws The current workspace
+   */
+  @Function
+  public Directory sources(Workspace ws) {
+    return ws.directory("/", new Workspace.DirectoryArguments()
+        .withGitignore(true)
+        .withExclude(List.of("node_modules", "dist", "**/target")));
+  }
 ```
-
-`findUp` walks up from a start path and returns the absolute workspace path of the first match, stopping at the workspace boundary. Relative start paths resolve from the workspace cwd; pass `new Workspace.FindUpArguments().withFrom("...")` to change that. Because it resolves against the engine, it declares checked exceptions. Use it to find a project root marker such as `pom.xml` or `package.json`.
-
-:::tip
-To use the current workspace, declare a `Workspace` parameter on the module constructor or a function. Dagger injects it and leaves it out of the CLI arguments.
-:::
 
 ### Path-defaulted directories and files
 
-For a function that needs a specific file or directory rather than the whole workspace, annotate a `Directory`, `File`, `GitRepository`, or `GitRef` parameter with `@DefaultPath`. Dagger resolves the path when the caller omits the argument, and callers can still pass their own:
+Use `@DefaultPath` on a `Directory`, `File`, `GitRepository` or `GitRef` parameter. A relative default like `pom.xml` here selects the module's own POM. The caller can override it, for example with `--pom=./pom.xml` for a POM in the current directory. A parameter can have only one of `@DefaultPath` and `@Default`.
 
 ```java
-/**
- * Print the project's dependencies.
- *
- * @param pom The Maven project file
- */
-@Function
-public String dependencies(@DefaultPath("pom.xml") File pom) throws Exception {
-  return pom.contents();
-}
+  /**
+   * Read the project's Maven configuration.
+   *
+   * @param pom The project file
+   */
+  @Function
+  public String dependencies(@DefaultPath("pom.xml") File pom) throws Exception {
+    return pom.contents();
+  }
 ```
 
-A `Directory` parameter may also carry `@Ignore` to filter what is loaded; see [Ignore patterns](#ignore-patterns).
+### Ignore patterns {#ignore-patterns}
+
+Use `@Ignore` on a `Directory` parameter. Patterns follow Git ignore syntax. A leading `!` brings matching paths back into the selection. This example reads Java files under the module's `src/`, including generated Java files.
+
+```java
+  /**
+   * List Java sources in the current project.
+   *
+   * @param project Source tree
+   */
+  @Function
+  public List<String> javaFiles(
+      @DefaultPath(".") @Ignore({"**", "!src/**/*.java"}) Directory project) throws Exception {
+    return project.glob("**/*.java");
+  }
+```
 
 ### Secrets
 
-Accept sensitive values as `Secret`, never as plain strings. Dagger scrubs secret plaintext from logs, caches, and crash reports:
+Accept a `Secret` and pass it to the process with `withSecretVariable`. Keep plaintext out of arguments, logs and returned data.
 
 ```java
-package io.dagger.modules.mymodule;
-
-import static io.dagger.client.modules.core.Core.core;
-
-import io.dagger.client.modules.core.Secret;
-import io.dagger.module.annotation.Function;
-import io.dagger.module.annotation.Object;
-import java.util.List;
-
-@Object
-public class MyModule {
   /**
-   * Query the GitHub API
+   * Verify that a token is available to a process without printing it.
    *
-   * @param token GitHub API token
+   * @param token Credential supplied by the caller
    */
   @Function
-  public String githubApi(Secret token) throws Exception {
-    return core()
-        .container()
-        .from("alpine:3.17")
-        .withSecretVariable("GITHUB_API_TOKEN", token)
-        .withExec(List.of("apk", "add", "curl"))
-        .withExec(
-            List.of(
-                "sh",
-                "-c",
-                "curl \"https://api.github.com/repos/dagger/dagger/issues\""
-                    + " --header \"Authorization: Bearer $GITHUB_API_TOKEN\""))
-        .stdout();
+  public void verifyToken(Secret token) throws Exception {
+    core().container().from("alpine:3.24")
+        .withSecretVariable("API_TOKEN", token)
+        .withExec(List.of("sh", "-c", "test -n \"$API_TOKEN\""))
+        .sync();
   }
-}
 ```
 
-Callers supply secrets through providers on the CLI:
+Supply a secret through a provider. For example, with `API_TOKEN` set in the caller's environment, run the following command.
 
 ```shell
-dagger api call my-module github-api --token=env://GITHUB_TOKEN     # environment variable
-dagger api call my-module github-api --token=file://./token.txt      # file
-dagger api call my-module github-api --token="cmd://gh auth token"   # command output
-dagger api call my-module github-api --token=op://vault/item/field # 1Password
+dagger api call build-tools verify-token --token=env://API_TOKEN
 ```
+
+Other providers include `file://./token.txt`, `cmd://gh auth token` and `op://vault/item/field`. Quote shell arguments containing spaces.
 
 ### Services
 
-Return `Service` to expose a long-running service, and bind it into other containers with `withServiceBinding`. Services are content-addressed, so a given definition always gets the same hostname and port conflicts never come up:
+Return a `Service` to let other containers connect to it. The binding below gives the service the hostname `www` inside the requesting container.
 
 ```java
-package io.dagger.modules.mymodule;
-
-import static io.dagger.client.modules.core.Core.core;
-
-import io.dagger.client.modules.core.Container;
-import io.dagger.client.modules.core.Service;
-import io.dagger.module.annotation.Function;
-import io.dagger.module.annotation.Object;
-import java.util.List;
-
-@Object
-public class MyModule {
-  /** Start and return an HTTP service */
+  /** Serve a page on port 8080. */
   @Function
-  public Service httpService() {
-    return core()
-        .container()
-        .from("python")
+  public Service web() {
+    return core().container().from("python:3.13-alpine")
         .withWorkdir("/srv")
         .withNewFile("index.html", "Hello, world!")
         .withExposedPort(8080)
-        .asService(
-            new Container.AsServiceArguments()
-                .withArgs(List.of("python", "-m", "http.server", "8080")));
+        .asService(new Container.AsServiceArguments()
+            .withArgs(List.of("python", "-m", "http.server", "8080")));
   }
 
-  /** Send a request to an HTTP service and return the response */
+  /** Fetch the page over the private service binding. */
   @Function
-  public String get() throws Exception {
-    return core()
-        .container()
-        .from("alpine")
-        .withServiceBinding("www", httpService())
-        .withExec(List.of("wget", "-O-", "http://www:8080"))
+  public String getPage() throws Exception {
+    return core().container().from("alpine:3.24")
+        .withServiceBinding("www", web())
+        .withExec(List.of("wget", "-qO-", "http://www:8080"))
         .stdout();
   }
-}
 ```
+
+Run `dagger api call build-tools get-page` to fetch the page inside Dagger. To reach it from the host, see [Start a service](#up-services).
 
 ### A larger example
 
-Real modules combine these pieces. This lint module takes a source directory, returns a custom `LintRun` object, and exposes both a report file and an assertion on it. Note the custom type, the chaining, and `core().currentModule().source()`, which reaches the module's own files:
+The following method returns a lint run. Add it to `BuildTools` and put `LintRun.java` beside the main class.
 
-```java title="Ruff.java"
-package io.dagger.modules.ruff;
-
-import io.dagger.client.modules.core.Directory;
-import io.dagger.module.annotation.Function;
-import io.dagger.module.annotation.Object;
-
-/** Ruff is a fast Python linter implemented in Rust */
-@Object
-public class Ruff {
+```java
   /**
-   * Lint a Python codebase
+   * Run Ruff on a Python project.
    *
-   * @param source The Python source directory to lint
+   * @param project Python source tree
    */
   @Function
-  public LintRun lint(Directory source) {
-    return new LintRun(source);
+  public LintRun lint(Directory project) {
+    return new LintRun(project);
   }
-}
 ```
 
 ```java title="LintRun.java"
-package io.dagger.modules.ruff;
+package io.dagger.modules.buildtools;
 
 import static io.dagger.client.modules.core.Core.core;
 
@@ -763,407 +604,144 @@ import io.dagger.client.modules.core.File;
 import io.dagger.module.annotation.Function;
 import io.dagger.module.annotation.Object;
 import jakarta.json.Json;
-import jakarta.json.JsonArray;
-import jakarta.json.JsonObject;
 import java.io.StringReader;
 import java.util.List;
-import java.util.stream.Collectors;
 
-/** The result of running the Ruff lint tool */
 @Object
 public class LintRun {
-  private Directory source;
+  public String format;
+  private Directory project;
 
   public LintRun() {}
 
-  public LintRun(Directory source) {
-    this.source = source;
+  LintRun(Directory project) {
+    this.project = project;
+    this.format = "json";
   }
 
-  /** Return a JSON report file for this run */
+  /** Keep the report even when Ruff finds issues. */
   @Function
   public File report() {
-    List<String> cmd = List.of("/ruff", "check", "--exit-zero", "--output-format", "json", ".");
-    return core()
-        .currentModule()
-        .source()
-        .directory("build")
-        .dockerBuild()
-        .withMountedDirectory("/src", source)
+    return core().container().from("ghcr.io/astral-sh/ruff:0.11.12")
+        .withMountedDirectory("/src", project)
         .withWorkdir("/src")
-        .withExec(cmd, new Container.WithExecArguments().withRedirectStdout("ruff-report.json"))
-        .file("ruff-report.json");
+        .withExec(List.of("/ruff", "check", "--exit-zero", "--output-format", format, "."),
+            new Container.WithExecArguments().withRedirectStdout("/report.json"))
+        .file("/report.json");
   }
 
-  /** Fail if the run reported any issues */
+  /** Fail if the report contains any issues. */
   @Function
   public void assertClean() throws Exception {
-    JsonArray issues = Json.createReader(new StringReader(report().contents())).readArray();
-    if (!issues.isEmpty()) {
-      String lines =
-          issues.stream()
-              .map(v -> " - " + ((JsonObject) v).getString("message"))
-              .collect(Collectors.joining("\n"));
-      throw new RuntimeException("%d issues\n%s".formatted(issues.size(), lines));
+    try (var reader = Json.createReader(new StringReader(report().contents()))) {
+      var issues = reader.readArray();
+      if (!issues.isEmpty()) {
+        throw new IllegalStateException(issues.size() + " issues. First issue is "
+            + issues.getJsonObject(0).getString("message"));
+      }
     }
   }
 }
 ```
 
-The Jakarta JSON API used here is already a dependency of every Java module, because the SDK itself uses it. Add other libraries to the `<dependencies>` section of your `pom.xml` as you would in any Maven project.
-
-## Module dependencies
-
-A module calls other modules through generated clients. Manage clients from the module directory with `dagger module client`:
+The starter already includes Jakarta JSON. Ruff writes the report even when it finds lint violations. The caller can read the file or fail the call on a nonempty report. For a project in `py/`, use these commands.
 
 ```shell
-cd .dagger/modules/my-module
-dagger module client add ../shellcheck
-dagger module client list
-dagger module client update
-dagger module client rm <TARGET>
+dagger generate -y
+dagger api call build-tools lint --project=py report contents
+dagger api call build-tools lint --project=py assert-clean
 ```
 
-`dagger module client list` shows each client's exact target. Use that `TARGET` for removal:
-
-```
-SCOPE                      SDK   TARGET
-.dagger/modules/my-module  java  ./.dagger/modules/shellcheck
-```
-
-Client add and remove commands update the scope's `clients` in `dagger.toml`. Client update refreshes `dagger.lock`. All three regenerate the module. No client reaches the module manifest:
-
-```toml title="dagger.toml"
-[sdks.java.scopes.".dagger/modules/my-module"]
-is-module = true
-name = "my-module"
-clients = ["./.dagger/modules/shellcheck"]
-```
-
-A target may be a local path (`../shellcheck`) or a remote reference of the form `[proto://]host/repo[/subpath][@version]`, e.g. `github.com/shykes/daggerverse/hello@v0.3.0`. A local target is named by its path from the workspace root. A Git target is loaded at the commit its ref resolved to when the client was generated. `dagger generate` moves the client to a newer commit.
-
-Generation writes each client as a package of its own, `io.dagger.client.modules.<pkg>`, under `clients/<name>`. `<pkg>` is the module name in lowercase, with only its letters and digits. Generation also adds a `dagger-clients` profile to `pom.xml`, which compiles each client's package. It rewrites the profile on every generation and removes it with the last client, so do not edit it.
-
-Module code enters a client by static import, as it enters core. The static method takes the module's required constructor arguments. A client's functions follow the same conventions as the core API. Required arguments are positional, and optional ones go in an `XxxArguments` builder. Dagger does not fill a `Workspace` argument of a client call, so pass one along. This function calls the `shellcheck` module from [Collections](#collections):
-
-```java
-import static io.dagger.client.modules.shellcheck.Shellcheck.shellcheck;
-
-/**
- * The shell scripts ShellCheck finds in the workspace.
- *
- * @param ws The current workspace, auto-populated by Dagger.
- */
-@Function
-public List<String> scripts(Workspace ws) throws Exception {
-  return shellcheck().scripts(ws).keys();
-}
-```
-
-```shell
-dagger api call my-module scripts
-```
-
-```
-scripts/build.sh
-scripts/deploy.sh
-```
-
-### A client to the module itself
-
-A module calls one of its own functions through the engine with a client to itself. Add it from the module's directory:
-
-```shell
-dagger module client add .
-```
-
-The client is a package like any other, and its target is the module's own path. The constructor of `my-module` takes a `Workspace`, so `myModule` does too:
-
-```java
-import static io.dagger.client.modules.mymodule.MyModule.myModule;
-
-/** Greet through the engine, with a client to this module. */
-@Function
-public String selfHello(Workspace ws) throws Exception {
-  return myModule(ws).loudHello("self", "hello");
-}
-```
-
-```shell
-dagger api call my-module self-hello
-# HELLO, SELF!
-```
-
-Generation reads the client's schema from the module's committed entrypoint, which the same generation then rewrites. A new function therefore reaches the client one `dagger generate` after the one that adds it to the module. Add the function and run `dagger generate` twice before you call it through the client.
-
-### Clients on the runtime
-
-An existing module keeps the runtime it has: `github.com/dagger/java-sdk/runtime`, or the engine's builtin `java` runtime for a module configured by `dagger.json`. On the runtime, the client set becomes the module's dependency set. Each client is recorded in the module's manifest, and module code reaches it through `core()`, as `core().shellcheck()`.
-
-:::warning
-On the runtime, the client set is the whole dependency set. A module that recorded dependencies before clients existed has no clients recorded for them, so the first `dagger generate` drops them. Re-register each one with `dagger module client add <module-ref>` first.
-:::
-
-Set `dangEntrypoint = true` in the scope's settings to move a module to the entrypoint. Generation then removes each dependency that a client already covers. It refuses a dependency that has no client.
-
-## Regenerate the SDK and entrypoint {#regenerate-bindings-and-generated-files}
-
-A Java module uses generated code alongside your handwritten sources:
-
-- `sdk/src/main/java/` holds the Java SDK library: the `io.dagger.client` runtime and the `io.dagger.module.annotation` annotations
-- `sdk/src/processor/java/` and `sdk/src/processor/resources/` hold the annotation processor that turns your annotated classes into the entrypoint
-- `clients/core/src/main/java/` holds the core client, including `core()`, all core types (`Container`, `Directory`, and the rest), and the `XxxArguments` builders
-- `clients/<name>/src/main/java/` holds the client of each module the module calls
-- `src/generated/java/io/dagger/gen/entrypoint/Entrypoint.java` is the entrypoint that registers your objects and functions with the engine and dispatches calls to them
-- `src/generated/dang/entrypoint/` holds the Dang entrypoint that Dagger loads, and `src/generated/sha256sums` lists every generated file with its SHA-256
-
-You do not edit these files by hand, but you do commit them. Dagger does not regenerate them when it loads a module, including a module installed from Git. The generated `.gitattributes` marks them as `linguist-generated`:
-
-```text title=".gitattributes"
-/sdk/** linguist-generated
-/clients/** linguist-generated
-/src/generated/** linguist-generated
-```
-
-Regenerate them whenever you change your module's objects, functions, or annotations, update the SDK, or add or remove a client. Use `dagger generate`, which returns a changeset:
-
-```shell
-# Review the regenerated files, then apply
-dagger generate
-```
-
-`dagger generate` discovers and runs every generator in the workspace. For modules registered under the Java SDK, that includes regenerating the vendored SDK and entrypoint. Generation runs Maven in containers Dagger controls. It generates the core client from the engine's schema and each module client from its target's schema, vendors the SDK library and annotation processor under `sdk/`, and compiles your module once with the annotation processor enabled to produce `Entrypoint.java` and `main.dang`. It never touches your local Maven installation.
-
-:::note
-Editing a function's body needs no regeneration. Changing the *shape* of your module does, and not only when clients change: a new `@Function`, a renamed argument, a new `@Object`. If you forget, a call refuses the module and names the stale files:
-
-```
-call module entrypoint: evaluating receiver: the module's code no longer generates these committed files: src/generated/java, src/generated/dang/entrypoint/main.dang. Run dagger generate, and commit what it writes.
-```
-
-A generated file edited by hand fails the call the same way. `dagger check --generated=true` catches this drift.
-:::
-
-Apply and commit the resulting changeset. This keeps the generated client in sync with the functions and dependencies available to your module.
-
-:::tip
-The `.gitignore` does not cover generated files; commit them with your module. It ignores only `target/` (Maven build output) and local-only files such as `.env`.
-:::
-
-### Committing a prebuilt SDK jar
-
-By default the module build compiles the vendored SDK sources on every fresh build. To shorten module builds, the SDK can also commit a compiled SDK jar under `sdk/repo/`. The `pom.xml` detects it and compiles only your own code against it, while the sources stay checked in for IDE navigation. This is opt-in because it puts a binary in version control, and that is a trade-off worth making on purpose rather than by default. Enable it as a setting on the SDK module in `dagger.toml`, then regenerate:
-
-```toml title="dagger.toml"
-[modules.java-sdk.settings]
-vendorSdkJar = true
-```
-
-With the jar, the build has no annotation processor, so a call checks only that the generated files are unchanged.
-
-### Upgrade a module written against `dag()` {#upgrade-from-dag}
-
-`Dagger.dag()` now returns an `io.dagger.client.Session`, which has no API of its own. Module code that calls `dag().container()` or imports a core type from `io.dagger.client` no longer compiles. `dagger generate` refuses a `pom.xml` that still compiles `sdk/src/generated/java`:
-
-```
-pom.xml does not compile the core client: in the add-dagger-sdk-sources execution of build-helper-maven-plugin, replace <source>sdk/src/generated/java</source> with <source>clients/core/src/main/java</source>
-```
-
-To upgrade the module:
-
-1. In `pom.xml`, replace `<source>sdk/src/generated/java</source>` with `<source>clients/core/src/main/java</source>`.
-2. Replace `import static io.dagger.client.Dagger.dag;` with `import static io.dagger.client.modules.core.Core.core;`.
-3. Replace each `dag().` call with `core().`.
-4. Replace each import of a core type, such as `io.dagger.client.Container`, with the same class in `io.dagger.client.modules.core`.
-5. Replace each use of the class `Client` with `Core`, such as `Client.ClientDepArguments` with `Core.ClientDepArguments`.
-6. Run `dagger generate`.
-
-## Engine version
-
-A Java module on the entrypoint has no `engineVersion` in its manifest, and generation removes one. The Dagger API version a module uses is recorded in `src/generated/dang/entrypoint/dang.toml`:
-
-```toml title="src/generated/dang/entrypoint/dang.toml"
-dang = "2.1"
-
-[imports]
-[imports.Dagger]
-dagger = "v1.0.0-beta.28"
-```
-
-The SDK release sets this version, and the module gets a new one at its next `dagger generate` after an SDK update. The Java SDK needs an engine `v1.0.0-beta.26` or newer. On an older engine, `dagger module init` and `dagger generate` stop before they write anything, with a message that names that floor and the engine's version.
+To build a custom tool image from a Dockerfile under the module's own `build/` directory, use `core().currentModule().source().directory("build").dockerBuild()` in place of the published image. Make sure the image contains the executable at the path used in `withExec`.
 
 ## Checks, generators, services, directives, and ignore patterns
 
-A module worth reusing provides at least one of the three first-class function types, a check, a generator, or a service, so that the platform verbs (`dagger check`, `dagger generate`, `dagger start`) have something to run. These work the same in Java as in any SDK; see the [SDKs overview](./index.mdx) for the full treatment. In Java, you mark checks and generators with an annotation next to `@Function`. Both annotations are required. A service needs only `@Function`:
+Java directives are annotations from `io.dagger.module.annotation`. Keep `@Function` on each exposed method. For automatic discovery, make the function and the path to it callable without required user input. This also lets checks and services live on objects returned by the main class.
 
-| Annotation | Return type | Run by | Purpose |
+| Role | Additional annotation | Return | Command |
 |---|---|---|---|
-| `@Check` | `void` | `dagger check` | validate the project (test/lint/scan) |
-| `@Generate` | `Changeset` | `dagger generate` | produce a diff to apply to the workspace |
-| none | `Service` | `dagger start` | start a long-running service |
+| [Check](#checks) | `@Check` | `void` | `dagger check` |
+| [Generator](#generators) | `@Generate` | `Changeset` | `dagger generate` |
+| [Service](#up-services) | None required | `Service` | `dagger start` |
 
-The parts specific to Java follow.
-
-### Annotations
-
-Java modules use annotations from `io.dagger.module.annotation` to add Dagger metadata that Java's type system can't express:
-
-| Annotation | Placement | Meaning |
-|---|---|---|
-| `@Module` | the package (`package-info.java`) | marks the package as the module; optional `description` |
-| `@Object` | a class | expose the class as a Dagger object; optional `value` (name) and `description` |
-| `@Function` | a public method, or a field | expose the method as a function, or the field as a readable value; optional `value` (name), `description` and [`cache`](#cache) |
-| `@Enum` | an enum | expose the enum as a Dagger enum |
-| `@Default("json")` | a parameter | optional argument with a default value |
-| `@DefaultPath("path")` | a `Directory`, `File`, `GitRepository`, or `GitRef` parameter | load from this path when the caller omits the argument |
-| `@Ignore({...})` | a `Directory` parameter | patterns to leave out when loading the directory |
-| `@Check` | a `@Function` method | mark the function as a [check](#checks) |
-| `@Generate` | a `@Function` method | mark the function as a [generator](#generators) |
-| `@Collection` | a class annotated with `@Object` | mark the object as a [collection](#collections) |
-| `@Keys` | a field of a collection | the collection's keys |
-| `@Get` | a `@Function` method of a collection | the function that returns the item for a key |
-| `@Delta` | a `CollectionDelta` field of a collection | the keys added and removed since the module returned the collection |
-
-### Ignore patterns {#ignore-patterns}
-
-A module reads the user's project through a `Workspace` argument (see [Workspace inputs](#workspace-inputs)) and filters what gets pulled with the exclude option when reading a workspace directory. Tight filters matter for caching. The less you load, the fewer cache invalidations you get:
-
-```java
-public MyModule(Workspace ws) {
-  this.source =
-      ws.directory(
-          "/",
-          new Workspace.DirectoryArguments()
-              .withExclude(List.of("node_modules", ".git", "dist")));
-}
-```
-
-For a `Directory` parameter loaded with `@DefaultPath`, use `@Ignore` instead. Patterns are gitignore-style; a leading `!` re-includes a path, so `{"**", "!**/*.java"}` keeps only Java sources:
-
-```java
-/**
- * @param source The Java sources to compile
- */
-@Function
-public Container compile(
-    @DefaultPath(".") @Ignore({"**", "!src/**/*.java", "!pom.xml"}) Directory source) {
-  return core().container().from("maven:3.9-eclipse-temurin-21").withDirectory("/src", source);
-}
-```
+For filters on directory arguments see [Ignore patterns](#ignore-patterns). For selectors on dynamically discovered objects see [Collections](#collections).
 
 ### Checks {#checks}
 
-Annotate a function with `@Check` (in addition to `@Function`) to make it a check, a validation function such as a test, lint, or scan that takes no caller arguments. `dagger check` discovers and runs every check a module exposes. A check returns `void` and fails when it throws. To check a command, run the container with `sync()`: a non-zero exit throws `DaggerExecException`, which fails the check.
+A check fails when it throws. Force lazy operations to execute inside the method, for example with `sync()` so a nonzero exit fails the check.
 
 ```java
-/** Lint the project. */
-@Function
-@Check
-public void lint() throws Exception {
-  core()
-      .container()
-      .from("golangci/golangci-lint:latest")
-      .withMountedDirectory("/src", source)
-      .withWorkdir("/src")
-      .withExec(List.of("golangci-lint", "run"))
-      .sync();
-}
+  /** Verify that the build image provides a shell. */
+  @Function
+  @Check
+  public void checkShell() throws Exception {
+    container().withExec(List.of("sh", "-c", "test -x /bin/sh")).sync();
+  }
 ```
-
-A check must actually execute something, such as `sync()`, `stdout()`, or another resolving call, because builder methods alone are lazy. You can also declare checks on custom object types to group them, for example a `Test` object with `lint` and `unit` checks reached through a `test()` function on the main object.
 
 ### Generators {#generators}
 
-Annotate a function with `@Generate` (in addition to `@Function`) to make it a generator. It runs a tool, captures the resulting directory, diffs that against the source, and returns the result as a `Changeset`. `dagger generate` discovers and runs every generator and presents the combined [changeset](../../using/generating.mdx) for you to review and apply.
+A project generator returns a [changeset](../../using/generating.mdx). This example compares an updated directory with the original workspace source.
 
 ```java
-/** Format the source. */
-@Function
-@Generate
-public Changeset format() {
-  Directory formatted =
-      core()
-          .container()
-          .from("maven:3.9-eclipse-temurin-21")
-          .withMountedDirectory("/src", source)
-          .withWorkdir("/src")
-          .withExec(List.of("mvn", "-q", "com.spotify.fmt:fmt-maven-plugin:format"))
-          .directory("/src");
-  return formatted.changes(source);
-}
+  /** Record the configured image in the workspace. */
+  @Function
+  @Generate
+  public Changeset writeImage() {
+    return source.withNewFile("build-image.txt", baseImageAddress + "\n").changes(source);
+  }
 ```
 
-:::note
-A `@Generate` function you write is distinct from the SDK's own generator, which vendors the SDK and entrypoint. `dagger generate` runs both kinds.
-:::
+Run `dagger generate dag://java-sdk/generate -y` to register the function, then `dagger generate -y` to run both generators. The SDK refreshes the module files. The project generator writes `build-image.txt` at the workspace root.
 
-See [Generating code](../../using/generating.mdx).
+### Start a service {#up-services}
 
-### Services {#up-services}
+The `web` method in [Services](#services) is discoverable by its return type. The optional `@Up` annotation requires a function that returns `Service` and can run without caller-supplied arguments.
 
-A `@Function` that returns a `Service` and takes no required arguments is a service. `dagger start` discovers and starts every service the module exposes and opens their ports on the host.
-
-```java
-/** Run the web server. */
-@Function
-public Service web() {
-  return core().container().from("nginx:alpine").withExposedPort(80).asService();
-}
+```shell
+dagger start -l
+dagger start dag://build-tools/web
 ```
 
-Like checks, services can live on custom object types so you can group related services, for example an `Infra` object with a `database` service, which `dagger start -l` lists as `infra/database`. This is the same `Service` type described under [Services](#services) above.
+With port 8080 available, open `http://localhost:8080` while the command runs.
 
 ### Cache {#cache}
 
-`@Function(cache = ...)` sets how the engine reuses a function's result:
+The default policy applies when `cache` is omitted. Set `@Function(cache = ...)` to disable reuse, limit it to one session or set an expiry such as `10m` or `1h`.
 
 ```java
-/** The time this function ran. */
-@Function(cache = "never")
-public String builtAt() {
-  return LocalTime.now().toString();
-}
+  /** Return the current time on each execution. */
+  @Function(cache = "never")
+  public String builtAt() {
+    return java.time.Instant.now().toString();
+  }
 
-/** A random ID, the same for every call in one session. */
-@Function(cache = "session")
-public String sessionId() {
-  return UUID.randomUUID().toString();
-}
+  /** Keep an identifier for this session. */
+  @Function(cache = "session")
+  public String sessionId() {
+    return java.util.UUID.randomUUID().toString();
+  }
 
-/** The release of Maven on Maven Central, looked up at most once an hour. */
-@Function(cache = "1h")
-public String latestMaven() throws Exception {
-  String url = "https://repo.maven.apache.org/maven2/org/apache/maven/maven-core/maven-metadata.xml";
-  String metadata = core().http(url).contents();
-  return metadata.replaceAll("(?s).*<release>(.*?)</release>.*", "$1");
-}
-```
-
-- `"never"` runs the function on every call.
-- `"session"` reuses a result within one session.
-- A duration, such as `"10m"` or `"1h"`, reuses a result across sessions for that long.
-- Without `cache`, the engine applies its default policy.
-
-Generation refuses any other value:
-
-```
-failed to parse time to live duration "forever": time: invalid duration "forever"
+  /** Refresh the timestamp after an hour. */
+  @Function(cache = "1h")
+  public String refreshedAt() {
+    return java.time.Instant.now().toString();
+  }
 ```
 
 ## Collections {#collections}
 
-A **collection** is a set of objects that a module discovers at run time, each with a unique key: the packages in a repository, the test files in a project, or the scripts in a directory. Return a collection when users should be able to run a check or generator on one item. Dagger adds a flag for each collection to `dagger check` and `dagger generate`, and users select items with it. See [Select collection items](../../using/checking.mdx#select-collection-items).
+A collection exposes objects discovered at runtime, each with a unique key. Checks and generators on the item type run once per selected item. See [Select collection items](../../using/checking.mdx#select-collection-items).
 
 ### Declare a collection
 
-Annotate an `@Object` class with `@Collection`. A collection has two members:
+Create a separate module from the workspace root.
 
-- A **keys** field, marked with `@Keys`. Its type is a list of a scalar or an enum, such as `List<String>`, and it holds one unique key per item.
-- A **get** function, a `@Function` method marked with `@Get`. It takes one argument of the key type and returns the item for that key.
+```shell
+dagger module init java --name shellcheck --template empty -y
+```
 
-Without these markers, the members must be named `keys` and `get`.
-
-This module discovers the shell scripts in a workspace and lints them with ShellCheck. It was created with `--template empty`. `Scripts` is the collection, keyed by path, and `Script` is the item:
+Replace `Shellcheck.java` and add the other two classes in `.dagger/modules/shellcheck/src/main/java/io/dagger/modules/shellcheck/`. This example discovers shell scripts by path.
 
 ```java title="Shellcheck.java"
 package io.dagger.modules.shellcheck;
@@ -1187,11 +765,15 @@ public class Shellcheck {
 }
 ```
 
+Use `@Collection` on the collection object. Mark a list of unique scalar or enum keys with `@Keys`. Mark its lookup method with both `@Function` and `@Get`. The method takes one key and returns one item. With the conventional names `keys` and `get`, the corresponding markers are optional.
+
 ```java title="Scripts.java"
 package io.dagger.modules.shellcheck;
 
+import io.dagger.client.modules.core.CollectionDelta;
 import io.dagger.client.modules.core.Directory;
 import io.dagger.module.annotation.Collection;
+import io.dagger.module.annotation.Delta;
 import io.dagger.module.annotation.Function;
 import io.dagger.module.annotation.Get;
 import io.dagger.module.annotation.Keys;
@@ -1205,6 +787,7 @@ public class Scripts {
   /** Script paths, relative to the workspace root. */
   @Keys public List<String> paths;
 
+  @Delta private CollectionDelta selection;
   private Directory source;
 
   public Scripts() {}
@@ -1212,6 +795,12 @@ public class Scripts {
   Scripts(List<String> paths, Directory source) {
     this.paths = paths;
     this.source = source;
+  }
+
+  /** Scripts excluded from the original selection. */
+  @Function
+  public List<String> removed() throws Exception {
+    return selection.removedKeys();
   }
 
   /** The script at this path. */
@@ -1264,87 +853,85 @@ public class Script {
 }
 ```
 
-The flag is named after the item type, with the module name in front, so `Script` in the `shellcheck` module adds `--shellcheck-script`:
+The item type `Script` in the `shellcheck` module gives the selector `--shellcheck-script`. With `scripts/build.sh` and `scripts/deploy.sh` present, inspect the keys, look up one item and lint the deployment script.
 
 ```shell
-dagger list shellcheck-scripts -a
-```
-
-```
-MODULE      SHELLCHECK-SCRIPT  DESCRIPTION
-shellcheck  scripts/build.sh   The script at this path.
-shellcheck  scripts/deploy.sh  The script at this path.
-```
-
-A check of the item type runs once per selected item:
-
-```shell
+dagger generate dag://java-sdk/generate -y
+dagger api call shellcheck scripts keys
+dagger api call shellcheck scripts get --key=scripts/build.sh path
 dagger check --shellcheck-script=scripts/deploy.sh
 ```
 
 ### Batch functions
 
-The engine replaces the collection's API with the same functions on every collection: `keys`, `get`, `list` and `subset`. The collection keeps its other functions. Dagger calls them on a copy of the collection whose keys field holds only the selected keys.
+Dagger exposes `keys`, `get`, `list` and `subset` on the collection. Additional functions run on a copy whose key list contains the selected items. Use those functions for work that processes several items in one call.
 
 ### Collection delta
 
-A field marked with `@Delta`, or named `delta`, receives the changes since the module created the collection. Its type is `CollectionDelta`, a core type. Dagger fills it before each call:
+The `CollectionDelta` field marked with `@Delta` (or named `delta`) tracks changes since the collection was returned. Read `addedKeys()` and `removedKeys()` to compare a selection with that original set. Returning `this` preserves the baseline. A new collection instance starts a new baseline.
 
-```java
-@Delta private CollectionDelta selection;
+```shell
+dagger api call shellcheck scripts subset --keys=scripts/build.sh removed
 ```
 
-`selection.removedKeys()` and `selection.addedKeys()` return the keys removed and added. Both are empty when the collection holds every item the module returned.
-
-A function that returns its receiver, `this`, keeps the receiver's delta. A new instance of the collection starts a delta of its own.
+With just those two scripts, the result is `scripts/deploy.sh`.
 
 ## Plain Java programs
 
-A plain Maven project, a `pom.xml` with no `dagger-module.toml`, calls modules through clients too. Add a client from inside the project. Dagger registers the project as a Java scope that is not a module:
+A Maven application can call a module without exposing a Dagger API. For example, create `release/pom.xml` in the workspace containing [the build environment module](#module-dependencies). Use JDK 17 or newer and a recent Maven 3.9 release.
+
+```xml title="release/pom.xml"
+<project xmlns="http://maven.apache.org/POM/4.0.0">
+  <modelVersion>4.0.0</modelVersion>
+  <groupId>dev.example</groupId>
+  <artifactId>release</artifactId>
+  <version>1.0-SNAPSHOT</version>
+  <properties>
+    <maven.compiler.release>17</maven.compiler.release>
+  </properties>
+</project>
+```
+
+From the workspace root, register the client in the application directory.
 
 ```shell
 cd release
-dagger module client add ../.dagger/modules/my-module --sdk java
+dagger module client add ../.dagger/modules/build-env --sdk java -y
 ```
 
-Generation writes the tree a module gets, without the module's own files: `sdk/`, `clients/core/`, and one package per client under `clients/`. It adds a `dagger-sdk` profile to `pom.xml`, which compiles `sdk/` and `clients/core/` and adds the dependencies they need, and the `dagger-clients` profile, as in a module. Generation rewrites both profiles every time, so do not edit them.
-
-A client package is the same in a project as in a module. Core is not: a project gets the engine's client API, which has `host()`, `currentWorkspace()` and the other functions that a module's core hides. A program calls a client with no connection code:
+Dagger records a Java scope with `clients` in `dagger.toml`. The generated `dagger-sdk` profile depends on the published core client, which brings in the SDK library. The `dagger-clients` profile compiles the generated `clients/build-env/` sources. Commit the profiles, client, workspace files and program. This project needs no module manifest, annotation processor or generated entrypoint.
 
 ```java title="release/src/main/java/App.java"
+import static io.dagger.client.modules.buildenv.BuildEnv.buildEnv;
 import static io.dagger.client.modules.core.Core.core;
-import static io.dagger.client.modules.mymodule.MyModule.myModule;
 
 public class App {
   public static void main(String[] args) throws Exception {
-    System.out.println(myModule(core().currentWorkspace()).hello("World", "Hello"));
+    System.out.println(buildEnv(core().currentWorkspace()).container().workdir());
   }
 }
 ```
 
-The project builds with `mvn package` and no engine. Its `pom.xml` decides how to package the program. Here the program runs from the build output:
+Building requires only Maven and a JDK. Run the program inside the workspace so Dagger can resolve the local module. These commands use a Unix classpath separator and print `/src` from the program.
 
 ```shell
 mvn -q package
-mvn -q dependency:build-classpath -Dmdep.outputFile=cp.txt
-java -cp target/classes:$(cat cp.txt) App
+mvn -q dependency:build-classpath -Dmdep.outputFile=target/cp.txt
+java -cp "target/classes:$(cat target/cp.txt)" App
+cd ..
 ```
 
-```
-Hello, World!
-```
+The client uses an existing Dagger session when available. Otherwise the first call starts `dagger session` in the working directory. The SDK uses the CLI named by `_EXPERIMENTAL_DAGGER_CLI_BIN` if set, or `dagger` on `PATH`. It closes the session it started on exit. Add an SLF4J provider such as `slf4j-simple` to see session logs.
 
-The first call starts `dagger session` in the program's working directory, with the `dagger` on the `PATH`, and stops it before the program exits. A local target is named by its path from the workspace root, so run the program inside the workspace. The SDK logs through SLF4J and adds no backend for it. Add one, such as `slf4j-simple`, to see the session's progress.
+For a program using only the core API, depend directly on `io.dagger:dagger-clients-core:1.0.0-beta.32`. No local client generation is needed.
 
 ## Testing Java modules
 
-Because a Java module is an ordinary Maven project, you can test it two ways, and they complement each other.
-
 ### Idiomatic Java tests
 
-Pure Java logic, such as parsing reports, formatting summaries, or computing counts, can be unit-tested with JUnit with no engine involved. Add JUnit to the `<dependencies>` in your `pom.xml` (the Surefire plugin is already configured):
+Test pure Java logic with JUnit without an engine. For the [greeting example](#optional-and-default-arguments), add this dependency to the top-level `<dependencies>` in the module's `pom.xml`. The starter already configures Surefire.
 
-```xml title="pom.xml"
+```xml
 <dependency>
   <groupId>org.junit.jupiter</groupId>
   <artifactId>junit-jupiter</artifactId>
@@ -1353,120 +940,102 @@ Pure Java logic, such as parsing reports, formatting summaries, or computing cou
 </dependency>
 ```
 
-```java title="src/test/java/io/dagger/modules/mymodule/IssueTest.java"
-package io.dagger.modules.mymodule;
+```java title="src/test/java/io/dagger/modules/buildtools/BuildToolsTest.java"
+package io.dagger.modules.buildtools;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 
+import java.util.Optional;
 import org.junit.jupiter.api.Test;
 
-class IssueTest {
+class BuildToolsTest {
   @Test
-  void summary() {
-    Issue issue = new Issue("/src/app/main.py", "undefined name", 12);
-    assertEquals("app/main.py:12 error: undefined name", issue.summary());
+  void greetsEveryoneWhenNameIsAbsent() {
+    assertEquals("HELLO, WORLD!", new BuildTools().loudHello(Optional.empty(), "Hello"));
   }
 }
 ```
 
-Run them like any Maven test. They don't need the engine, because the vendored SDK and committed entrypoint compile without Dagger:
-
-```shell
-mvn test
-```
-
-The Dagger runtime packages the module with `-DskipTests`, so unit tests never run as part of loading the module. They run when you, or a check, invoke Maven.
+Run `mvn test` from `.dagger/modules/build-tools`. Dagger skips running Maven tests when packaging a function call.
 
 ### Functional tests via checks
 
-For behavior that exercises containers and the Dagger API, write functions in your module and invoke them, or model them as checks so they run under `dagger check`. A check that builds, lints, or tests your project doubles as both a CI gate and a smoke test:
+Use the CLI to test the API and checks for behavior that needs the engine. From the workspace root, run the starter and check the workspace for failures and generated file drift.
 
 ```shell
-# Smoke test: does it build?
-dagger api call my-module build
-
-# Run all checks
-dagger check
-
-# Run generators and confirm there's no drift
+dagger api call build-tools container workdir
 dagger check --generated=true
 ```
 
 ### In CI
 
-Run `dagger check` in CI to run every check the module exposes. The heavy lifting happens in content-addressed containers, so the same command behaves the same on a laptop and on a CI runner, with full caching:
+Run the Maven tests and Dagger checks as separate steps. For example, this workflow uses the runner's Maven installation and pins the Dagger CLI.
 
 ```yaml title=".github/workflows/ci.yml"
+name: Java module
+on: [push, pull_request]
 jobs:
   ci:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - run: mvn -B test
+        working-directory: .dagger/modules/build-tools
       - uses: dagger/dagger-for-github@v6
         with:
+          version: "1.0.0-beta.32"
           verb: check
+          args: --generated=true
 ```
 
 ## IDE and Maven setup
 
-Open the module's `pom.xml` as a Maven project in your IDE. The `build-helper-maven-plugin` configuration registers the vendored SDK (`sdk/src/main/java`, `sdk/src/processor/java`), the core client (`clients/core/src/main/java`) and the committed entrypoint (`src/generated/java`) as source roots, and the `dagger-clients` profile adds each module client. Code completion and go-to-definition work for `core()`, every core type, and every client with no extra setup, because all of it is ordinary source in your checkout.
+Import the module's `pom.xml` as a Maven project. Set the project JDK to 17 or newer. The template sets `maven.compiler.release` to 17. Reload the project after adding clients or changing the target release.
 
-A few things to keep in mind:
+Keep the generated profiles active. The properties `dagger.sdk.skip` and `dagger.clients.skip` disable the corresponding profiles when set. Keep annotation processing off for local builds that compile the committed Java entrypoint. For source navigation, download the Maven sources for the published libraries. The SDK uses [google-java-format](https://github.com/google/google-java-format).
 
-- **Java version.** The module compiles with `<maven.compiler.release>17</maven.compiler.release>`; Dagger builds and runs it on a Temurin 21 JDK/JRE. Use JDK 17 or newer locally.
-- **Do not edit generated files.** The next `dagger generate` overwrites anything under `sdk/`, `clients/` or `src/generated/`.
-- **Keep the Dagger plugin configuration.** Dagger needs the `maven-compiler-plugin` two-pass setup and the `maven-shade-plugin` execution that sets `io.dagger.gen.entrypoint.Entrypoint` as the main class to build and run the module. Add your own plugins and dependencies around them.
-- **`target/` is build output only.** It is git-ignored, and the module build and generator both exclude it, so an IDE build never affects what Dagger packages.
-- **Formatting.** The SDK sources follow [google-java-format](https://github.com/google/google-java-format); the samples in this guide use the same style.
+## Older modules
+
+### Upgrade a module written against `dag()` {#upgrade-from-dag}
+
+Earlier templates compiled SDK and processor sources from `sdk/` and core bindings from generated source directories. Generation with Java SDK `v1.7.0` removes the old SDK and core packages it recognizes. Compare the POM with a fresh module and keep project dependencies while adopting the [current compiler and profile setup](#maven-libraries-and-annotation-processing). Remove obsolete source roots such as `sdk/src/generated/java`. The old prebuilt SDK jar setting `vendorSdkJar` isn't a setting in this release.
+
+`Dagger.dag()` now returns a session. Import `io.dagger.client.modules.core.Core.core` statically and replace API calls like `dag().container()` with `core().container()`. Move core type imports from `io.dagger.client` to `io.dagger.client.modules.core`. Use `Core` for core argument builders previously nested in `Client`. Use a separate generated client for each module dependency.
+
+### Runtime manifests
+
+Java SDK `v1.7.0` generates a Dang entrypoint for every module. `dangEntrypoint = true` and `lock` have no effect. Generation rejects `dangEntrypoint = false`. A runtime pinned to an older release such as `github.com/dagger/java-sdk/runtime@v1.6.0` can still load at that version.
+
+Before upgrading, register clients for dependencies listed in the old manifest. Generation refuses dependencies without matching clients and settings it cannot preserve. It recognizes the built-in `java` runtime and `github.com/dagger/java-sdk/runtime`. For a supported pre-1.0 `dagger.json`, it replaces that file with `dagger-module.toml`. Review the changeset and commit the new entrypoints.
 
 ## Packaging and release
 
-You distribute a Java SDK module as a Git repository. There is no build artifact to publish. Consumers fetch the source by reference, and the committed `sdk/`, `clients/` and `src/generated/` directories are what make that work. A consumer's engine builds the module from source and never has to run code generation.
+Release the module as source in Git. Run generation and tests, check for drift and commit the generated files alongside the source. Include the workspace configuration, lockfile and any local module dependencies. Consumers build the jar through the committed entrypoint. Releasing a module doesn't require publishing the jar to Maven Central.
 
-Recommended release checklist:
-
-1. **Commit the generated files.** Run `dagger generate`, review the changes, and commit `sdk/`, `clients/` and `src/generated/` with your module.
-2. **Version with Git tags.** Tag a release (for example, `v1.2.0`) and push it. Consumers can pin that version with `@v1.2.0`.
-
-Before publishing, run `dagger check --generated=true` to confirm that the committed files are up to date.
-
-Consumers can install your module into a workspace with:
+Tag the repository and push the tag. For a repository named `automation` under `acme`, a consumer can install the module at its subpath with a reference like the following.
 
 ```shell
-dagger module install github.com/you/your-module@v1.2.0
+dagger module install github.com/acme/automation/.dagger/modules/build-tools@v1.2.0
 ```
 
-To call it from another module, add a [client](#module-dependencies) from that module's directory with `dagger module client add github.com/you/your-module@v1.2.0`.
-
-A module reference follows `[proto://]host/repo[/subpath][@version]`. The version may be a tag, branch, or commit. Dagger resolves it over HTTPS or SSH depending on the authentication available.
+A reference can select a tag, branch or commit. To call the release from another module, pass the same reference to `dagger module client add` from the consuming scope.
 
 ## Troubleshooting
 
-**`dagger init` created a workspace but no module.** `dagger init` sets up the workspace's `dagger.toml`. Install the Java SDK with `dagger module install dagger.io/sdk/java`, scaffold the module with `dagger module init java --name <name>`, and regenerate with `dagger generate`.
-
-**`dagger develop` not found.** Regenerate with `dagger generate`.
-
-**Nothing was written after `dagger module init`.** The command returns a changeset. Review and accept it, or rerun with `-y` to apply without prompting.
-
-**"the module's code no longer generates these committed files" or "these generated files changed since dagger generate wrote them".** A call refuses a module whose generated files are stale. Run `dagger generate`, apply the changeset, and commit the result. That applies when the module is consumed from Git too.
-
-**`dagger generate` fails with "the module's code no longer generates these committed files".** A generator of the module itself, such as a `@Generate` function, runs the stale module. Run the SDK's generator alone first, with `dagger generate java-sdk:generate`, then `dagger generate`.
-
-**A new function or object doesn't show up.** Run `dagger generate`. The entrypoint under `src/generated/` registers your functions with the engine and must be regenerated whenever annotated code changes, not only when clients change.
-
-**"The class … must be public if annotated with @Object" / "must have a public no-argument constructor".** Every `@Object` class must be public and instantiable without arguments. Keep the no-argument constructor even when you add a parameterized one.
-
-**"The class … must have a single non-empty constructor".** The main object may have only one parameterized constructor, since that one becomes the module constructor. Move the alternatives to static factory methods.
-
-**Compile errors mentioning `dag()` or a core type in `io.dagger.client`.** The module was written against an earlier release of the Java SDK. See [Upgrade a module written against `dag()`](#upgrade-from-dag).
-
-**Maven build failures at a call.** Dagger prints Maven's output in the trace, and `mvn package` locally reproduces the same build. The processor reports annotation misuse during `dagger generate`, for example `@DefaultPath` on a type other than `Directory`, `File`, `GitRepository`, or `GitRef`, `@Ignore` on a non-`Directory`, or `@Default` combined with `@DefaultPath`.
-
-**`dagger module init` or `dagger generate` refuses the engine.** The Java SDK needs an engine `v1.0.0-beta.26` or newer. Upgrade Dagger.
+| Symptom | Action |
+|---|---|
+| Workspace exists but no Java module appeared | Install the SDK and run `dagger module init java --name build-tools -y`. A preview leaves the changes unapplied |
+| Module exists but isn't callable by name | Check the active config for a module installation. An explicit `--path` normally registers just the SDK scope |
+| New function missing, generated files changed or committed entrypoint stale | Run `dagger generate -y` and commit the diff. Use this command in place of older `dagger develop` instructions |
+| A project generator fails on stale code | Run `dagger generate dag://java-sdk/generate -y` before full generation |
+| Processor rejects a class or constructor | Check for a public `@Object` class with a public no-argument constructor and at most one parameterized constructor on the main object |
+| Maven can't resolve a Dagger artifact | Check repository access and the [target release](#engine-version). Keep the core client and processor versions aligned through `targetVersion` |
+| Local compilation succeeds but Dagger rejects the module | Inspect the Maven output in the Dagger trace. Local builds skip the processor and stale-file checks. Review changed annotations and imports, then regenerate |
+| SDK refuses the engine | Check the SDK's engine requirement and upgrade the CLI and engine together |
 
 ## Next steps
 
-- [SDKs overview](./index.mdx) for the platform concepts that apply to every SDK
+- [SDKs overview](./index.mdx)
 - [Types](../api/index.mdx)
 - [Generating code](../../using/generating.mdx)
 - [Quickstart](../../getting-started/quickstart.mdx)
