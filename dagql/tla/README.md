@@ -1042,9 +1042,8 @@ describes this under the constant `ModelSharedRuns`, which every
 configuration sets. It is `FALSE` in all the older ones, where the new record
 fields have one fixed inert value, so the older configurations keep the state
 counts of [Re-measured configurations](#re-measured-configurations) exactly.
-The 22
-configurations of that table ran again on this model, and each clean one has
-the state count it had in that table. `orphaned_lease` and
+The 22 configurations of that table ran again on this model, and each clean
+one has the state count it had in that table. `orphaned_lease` and
 `persist_decline_adopt` stop at their first violation, so their counts vary.
 
 ### What a foreign waiter changes
@@ -1084,6 +1083,27 @@ run drops it when the publication ends (`RunReleaseAttachHold`).
   does not check them. The Go tests cover them.
 - The call's input results. They are abstracted into the results the run's
   resolver borrowed (`RunRequired`).
+- Late dependencies. Every shared-run configuration sets `ModelLateDeps =
+  FALSE`, so no result's required set grows while a foreign waiter waits. The
+  code compares a waiter's handles with the run's requirements only at the join
+  (`confirmSharedCandidates`) and when the resolver borrows through another
+  result (`releaseWaitersLackingBorrowed`), so a waiter whose session lacks a
+  handle that a late dependency added keeps waiting until the decision. That
+  is still correct: the decision's selection and `finishHit`'s recheck of the
+  requirement generation are the ones of an ordinary hit, and send that waiter
+  to run the call itself. The `resources_latedep*` configurations check those
+  two with `ReturnedHitSatisfied`. `ForeignWaitersHoldRequired` below is
+  therefore a property of the configurations without late dependencies, not a
+  guarantee of the code at every instant.
+- The order in which a woken foreign waiter drops the handoff hold. `FwWake`
+  drops it before the read barrier, the recheck and the persisted-edge upsert,
+  while `finishForeignWait` runs `finishHit` first and `leaveForeign` after it,
+  so the code keeps the hold through the barrier. The model's order covers the
+  code's. For safety, the hold is one ownership unit, so dropping it earlier
+  only allows more collections of the waiter's result during the barrier, not
+  fewer. For liveness, nothing waits for the hold's release: `handoffHoldActive`
+  is read only by the waiters that leave and by the run itself, so a hold kept
+  through a blocked barrier stalls nothing else.
 - The run's closing (`BeginClosing`): after a session's release starts the
   closing, joins stop and the fn may fail. The next part of this change adds
   it.
@@ -1108,13 +1128,13 @@ The merged `RunEnd` of [The run lifecycle](#the-run-lifecycle) rests on this: a
 waiter left in the gap holds an operation of its own in the producer's
 session. A foreign waiter's operation is in its own session instead. When
 only foreign waiters are left, ending the run's operation can bring the
-producer's operation count to zero, and a release that marks the producer's session in the gap starts its cleanup
-before `waitCh` closes. The merge still loses nothing, because no waiter
-action has a `~waitClosed` guard: every step a foreign waiter can take in the
-gap (its cancellation, its exclusion, its session's release), it can take
-after `waitCh` closes, and the cleanup steps are separate actions that
-interleave with a woken waiter in either case. `RunEnd` is the only action
-guarded by `~waitClosed`.
+producer's operation count to zero, and a release that marks the producer's
+session in the gap starts its cleanup before `waitCh` closes. The merge still
+loses nothing, because no waiter action has a `~waitClosed` guard: every step
+a foreign waiter can take in the gap (its cancellation, its exclusion, its
+session's release), it can take after `waitCh` closes, and the cleanup steps
+are separate actions that interleave with a woken waiter in either case.
+`RunEnd` is the only action guarded by `~waitClosed`.
 
 ### Properties
 
@@ -1122,7 +1142,8 @@ guarded by `~waitClosed`.
 - `NoForeignWaiterOnBoundRun`: a run that bound its result to its session takes
   no foreign waiter, and none stays on it.
 - `ForeignWaitersHoldRequired`: a foreign waiter that the run has not begun to
-  decide for holds every handle the run's result requires so far.
+  decide for holds every handle the run's result requires so far. It holds in
+  the configurations without late dependencies (see above).
 - `ForeignPersistIntentDurable`: see above.
 - `ReleaseRefusalNeverFailsSharedRun` (an action property): the producer's
   release does not fail a publication that a foreign waiter waits for.
