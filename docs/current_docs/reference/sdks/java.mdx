@@ -21,9 +21,9 @@ dagger api functions build-tools
 dagger api call build-tools container workdir
 ```
 
-The last command returns `/src`. The examples use Java SDK `v1.7.0`. An unversioned install can resolve a newer release. See [Versions](#engine-version) to pin the SDK.
+The last command returns `/src`. This guide covers Java SDK `v1.8.0`. An unversioned install can resolve a newer release. See [Versions](#engine-version) to install this exact release.
 
-Install the SDK once per workspace. Installation updates the active `dagger.toml` or creates one at the workspace root. To create the config in a subdirectory, run `dagger module install --here dagger.io/sdk/java` there. Dagger records the resolved Git references in `dagger.lock`.
+Install the SDK once per workspace. Installation updates the active `dagger.toml` or creates one at the workspace root. To create the config in a subdirectory, run `dagger module install --here dagger.io/sdk/java` there. Dagger records the resolved Git references in `dagger.lock`. Initialization and calls can add image pins, including the starter's Alpine image.
 
 Initialization returns a [changeset](../../using/generating.mdx) with the starter, generated files and workspace registration. In an interactive terminal, omit `-y` to review and accept the changes. Use `-y` (`--auto-apply`) to write the changes without a prompt or `--no-apply` to preview only. A coding agent must pass one of these flags.
 
@@ -63,7 +63,7 @@ name = "build-tools"
 
 To install a custom path later, run `dagger module install ./ci`. To call it once by path, use `dagger api call -m ./ci container workdir` with the default template.
 
-`dagger module init java --help` lists the SDK settings. The `default` template includes the workspace constructor and `container` function. Use `--template empty` for a bare object or `--template legacy` for the older `containerEcho` and `grepDir` example. All three use the generated entrypoint.
+`dagger module init java --help` lists the SDK settings. The `default` template includes the workspace constructor and `container` function. Use `--template empty` for a bare object or `--template legacy` for the older `containerEcho` and `grepDir` example. The `kotlin` and `clojure` templates provide starters in those languages. All five templates use a generated Dang entrypoint.
 
 ### Resulting file layout
 
@@ -117,12 +117,12 @@ Maven downloads the Dagger libraries from Maven Central. The generated `dagger-s
         <dependency>
             <groupId>io.dagger</groupId>
             <artifactId>dagger-clients-core</artifactId>
-            <version>1.0.0-beta.32</version>
+            <version>1.0.0-beta.33</version>
         </dependency>
         <dependency>
             <groupId>io.dagger</groupId>
             <artifactId>dagger-java-annotation-processor</artifactId>
-            <version>1.0.0-beta.32</version>
+            <version>1.0.0-beta.33</version>
             <scope>provided</scope>
         </dependency>
     </dependencies>
@@ -213,7 +213,7 @@ dagger module client list --sdk java
 dagger module client update ./.dagger/modules/build-env --sdk java -y
 ```
 
-To remove the dependency, first delete `buildPath` and its static import so the module compiles without the client. From the same module directory, use the exact `TARGET` from `list`. `client rm` selects the deepest enclosing scope that records that target. Removal regenerates that scope and drops the `dagger-clients` profile with the last client.
+To remove the dependency, first delete `buildPath` and its static import so the module compiles without the client. From the same module directory, use the exact `TARGET` from `list`. `client rm` selects the deepest enclosing scope that records that target. For a Java module, removal regenerates the scope and drops the `dagger-clients` profile with the last client.
 
 ```shell
 dagger module client rm ./.dagger/modules/build-env --sdk java -y
@@ -241,18 +241,18 @@ For Java modules, generation rewrites the manifest, the marked Maven profiles, d
 
 The SDK module, running engine and target API have separate versions.
 
-- To select the authoring SDK on a fresh install, use `dagger module install dagger.io/sdk/java@v1.7.0`. For an existing installation use `dagger module update dagger.io/sdk/java@v1.7.0` and regenerate. Inspect `dagger.lock` for the resolved tag and commit
-- Java SDK `v1.7.0` checks for an engine of at least `v1.0.0-beta.26`. Use a matching CLI and engine that support the target API
-- The default target is `v1.0.0-beta.32`. It selects the API view and the Maven libraries at `1.0.0-beta.32`. The module's Maven project version `1.0-SNAPSHOT` is independent
+- To select the authoring SDK on a fresh install, use `dagger module install dagger.io/sdk/java@v1.8.0`. For an existing installation use `dagger module update dagger.io/sdk/java@v1.8.0` and regenerate. Inspect `dagger.lock` for the resolved tag and commit
+- Java SDK `v1.8.0` checks for an engine of at least `v1.0.0-beta.26`. Use a matching CLI and engine that support the target API
+- The default target is `v1.0.0-beta.33`. It selects the API view and the Maven libraries at `1.0.0-beta.33`. The module's Maven project version `1.0-SNAPSHOT` is independent
 
-Use `--target-version v1.0.0-beta.32` at init to pin the target. For an existing module, set the scope in `dagger.toml` and regenerate. A scope setting overrides the workspace default under `[modules.java-sdk.settings]`.
+Use `--target-version v1.0.0-beta.33` at init to pin the target. For an existing module, set the scope in `dagger.toml` and regenerate. A scope setting overrides the workspace default under `[modules.java-sdk.settings]`.
 
 ```toml title="dagger.toml — optional scope setting"
 [sdks.java.scopes.".dagger/modules/build-tools".settings]
-targetVersion = "v1.0.0-beta.32"
+targetVersion = "v1.0.0-beta.33"
 ```
 
-The SDK accepts releases from beta.26 through beta.32, with or without the leading `v`. Maven also needs published artifacts for that release. The three libraries on Maven Central start at beta.32, so selecting beta.31 fails dependency resolution. For development, a `-SNAPSHOT` target selects snapshot libraries from the Sonatype snapshot repository and keeps the default engine API target.
+The SDK accepts releases from beta.26 through beta.33, with or without the leading `v`. Within that range, Maven Central has all three Java libraries only for beta.32 and beta.33. Earlier targets fail Maven dependency resolution. For development, a `-SNAPSHOT` target selects snapshot libraries from the Sonatype snapshot repository and keeps the default engine API target.
 
 Read the generated target in `src/generated/dang/entrypoint/dang.toml`. The entrypoint also sets `DAGGER_CLIENT_VERSION` when invoking Java. Generation owns these values and omits `engineVersion` from the module manifest.
 
@@ -260,8 +260,9 @@ Read the generated target in `src/generated/dang/entrypoint/dang.toml`. The entr
 dang = "2.1"
 
 [imports]
+
 [imports.Dagger]
-dagger = "v1.0.0-beta.32"
+dagger = "v1.0.0-beta.33"
 ```
 
 ## Define objects and functions
@@ -367,7 +368,7 @@ For numeric signatures prefer the types in the table. The processor maps primiti
 
 ### Optional and default arguments
 
-Arguments are required by default. Use `Optional<T>` to detect omission or `@Default` to supply a value. For a string use `@Default("Hello")`. For numbers and booleans use JSON literals such as `@Default("3")` and `@Default("true")`.
+Arguments are required by default. Use `Optional<T>` or a [nullable parameter](#nullability) to detect omission. Use `@Default` to supply a value. For a string use `@Default("Hello")`. For numbers and booleans use JSON literals such as `@Default("3")` and `@Default("true")`.
 
 ```java
   /**
@@ -391,7 +392,11 @@ The first call returns `HELLO, WORLD!` and the second returns `HI, TEAM!`.
 
 ### Nullability
 
-An omitted optional argument reaches Java as `Optional.empty()`. A default on an optional argument supplies a value when omitted. Boxing a primitive alone doesn't make an argument optional. For a nullable object result, return `Optional<Directory>` and use `Optional.empty()` for no result.
+The processor treats a reference parameter such as `@Nullable String name` as optional. It recognizes any annotation named `Nullable` on the parameter declaration or its type. Import the annotation from a project dependency such as JSpecify.
+
+Without a default, omitting a nullable argument passes `null` to Java. Omitting an `Optional<T>` argument passes `Optional.empty()`. A default supplies the missing value in either case. Boxing a primitive alone doesn't make an argument optional.
+
+For a nullable object result, return `Optional<Directory>` and use `Optional.empty()` for no result.
 
 ### Enums
 
@@ -936,7 +941,9 @@ cd ..
 
 The client uses an existing Dagger session when available. Otherwise the first call starts `dagger session` in the working directory. The SDK uses the CLI named by `_EXPERIMENTAL_DAGGER_CLI_BIN` if set, or `dagger` on `PATH`. It closes the session it started on exit. Add an SLF4J provider such as `slf4j-simple` to see session logs.
 
-For a program using only the core API, depend directly on `io.dagger:dagger-clients-core:1.0.0-beta.32`. No local client generation is needed.
+For a program using only the core API, depend directly on `io.dagger:dagger-clients-core:1.0.0-beta.33`. No local client generation is needed.
+
+In a plain Maven project, `dagger module client rm` removes the last target from `dagger.toml` but leaves the generated client sources and Maven profiles in place. Java SDK `v1.8.0` skips generation for a plain project with no clients. Review those files when removing the last dependency.
 
 ## Testing Java modules
 
@@ -984,7 +991,7 @@ dagger check --generated=true
 
 Run the Maven tests and Dagger checks as separate steps. For example, this workflow uses the runner's Maven installation and pins the Dagger CLI.
 
-```yaml title=".github/workflows/ci.yml"
+```yaml title=".github/workflows/ci.yml" template
 name: Java module
 on: [push, pull_request]
 jobs:
@@ -996,7 +1003,7 @@ jobs:
         working-directory: .dagger/modules/build-tools
       - uses: dagger/dagger-for-github@v6
         with:
-          version: "1.0.0-beta.32"
+          version: "v{{ version }}"
           verb: check
           args: --generated=true
 ```
@@ -1011,13 +1018,13 @@ Keep the generated profiles active. The properties `dagger.sdk.skip` and `dagger
 
 ### Upgrade a module written against `dag()` {#upgrade-from-dag}
 
-Earlier templates compiled SDK and processor sources from `sdk/` and core bindings from generated source directories. Generation with Java SDK `v1.7.0` removes the old SDK and core packages it recognizes. Compare the POM with a fresh module and keep project dependencies while adopting the [current compiler and profile setup](#maven-libraries-and-annotation-processing). Remove obsolete source roots such as `sdk/src/generated/java`. The old prebuilt SDK jar setting `vendorSdkJar` isn't a setting in this release.
+Earlier templates compiled SDK and processor sources from `sdk/` and core bindings from generated source directories. Generation with Java SDK `v1.8.0` removes the old SDK and core packages it recognizes. Compare the POM with a fresh module and keep project dependencies while adopting the [current compiler and profile setup](#maven-libraries-and-annotation-processing). Remove obsolete source roots such as `sdk/src/generated/java`. The old prebuilt SDK jar setting `vendorSdkJar` isn't a setting in this release.
 
 `Dagger.dag()` now returns a session. Import `io.dagger.client.modules.core.Core.core` statically and replace API calls like `dag().container()` with `core().container()`. Move core type imports from `io.dagger.client` to `io.dagger.client.modules.core`. Use `Core` for core argument builders previously nested in `Client`. Use a separate generated client for each module dependency.
 
 ### Runtime manifests
 
-Java SDK `v1.7.0` generates a Dang entrypoint for every module. `dangEntrypoint = true` and `lock` have no effect. Generation rejects `dangEntrypoint = false`. A runtime pinned to an older release such as `github.com/dagger/java-sdk/runtime@v1.6.0` can still load at that version.
+Java SDK `v1.8.0` generates a Dang entrypoint for every module. `dangEntrypoint = true` and `lock` have no effect. Generation rejects `dangEntrypoint = false`. A runtime pinned to an older release such as `github.com/dagger/java-sdk/runtime@v1.6.0` can still load at that version.
 
 Before upgrading, register clients for dependencies listed in the old manifest. Generation refuses dependencies without matching clients and settings it cannot preserve. It recognizes the built-in `java` runtime and `github.com/dagger/java-sdk/runtime`. For a supported pre-1.0 `dagger.json`, it replaces that file with `dagger-module.toml`. Review the changeset and commit the new entrypoints.
 
