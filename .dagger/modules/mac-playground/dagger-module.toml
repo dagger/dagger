@@ -1,0 +1,13 @@
+name = "mac-playground"
+engineVersion = "v1.0.0-beta.32"
+
+[runtime]
+  source = "dang"
+
+[[dependencies]]
+  name = "cli-dev"
+  source = "../cli-dev"
+
+[[dependencies]]
+  name = "dagger-dev"
+  source = "../dagger-dev"
