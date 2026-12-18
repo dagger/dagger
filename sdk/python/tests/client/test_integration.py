@@ -231,6 +231,26 @@ async def test_return_list_of_objects(alpine_image: str):
     assert await envs[0].name() == "PATH"
 
 
+async def test_return_nullable_object():
+    # Directory.stat is a nullable object field that returns the object for
+    # a path that exists.
+    stat = await dag.directory().with_new_file("f", "data").stat("f")
+    assert stat is not None
+    assert await stat.name() == "f"
+    assert await stat.size() == 4
+
+    # TypeDef.as_object returns the object when the type is an object.
+    obj = await dag.type_def().with_object("Foo").as_object()
+    assert obj is not None
+    assert await obj.name() == "Foo"
+
+
+async def test_return_nullable_object_null():
+    # TypeDef.as_object is null when the type isn't an object.
+    type_def = dag.type_def().with_kind(dagger.TypeDefKind.STRING_KIND)
+    assert await type_def.as_object() is None
+
+
 async def test_service_start_stop(alpine_image: str):
     svc = (
         dag.host()
