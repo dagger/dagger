@@ -73,6 +73,9 @@ type SpecificClientAttachableConnOpts struct {
 
 // APIs from the server+session+client that are needed by core APIs
 type Server interface {
+	// SharedService imports only the endpoints granted to the current client.
+	SharedService(ctx context.Context, owner, name string) (dagql.Result[*Service], error)
+
 	// Register a unique nested transport using the creating context's held
 	// client scope before the proxy begins serving.
 	RegisterNestedClientTransport(context.Context, *engine.ClientMetadata, string) (*engine.NestedClientTransport, error)

@@ -21,7 +21,7 @@ func commandArtifactTypes(cmd *cobra.Command) []string {
 		return []string{"Check"}
 	case "generate":
 		return []string{"Generator"}
-	case "start":
+	case "start", "share":
 		return []string{"Service"}
 	case "agent":
 		return []string{"Expertise"}

@@ -32,6 +32,13 @@ func (s *serviceEndpointSchema) Install(srv *dagql.Server) {
 	}.Install(srv)
 
 	dagql.Fields[*core.Query]{
+		dagql.Func("__sharedService", func(ctx context.Context, q *core.Query, args struct{ Owner, Name string }) (dagql.Result[*core.Service], error) {
+			return q.SharedService(ctx, args.Owner, args.Name)
+		}).View(serviceEndpointsView).
+			WithInput(dagql.PerCallInput).
+			NotReplayable("A shared service belongs to a live session").
+			Doc("Resolve a service shared with this client."),
+
 		dagql.Func("__newSocketListener", newSocketListener).
 			View(serviceEndpointsView).
 			WithInput(dagql.PerCallInput).

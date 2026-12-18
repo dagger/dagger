@@ -203,6 +203,7 @@ func init() {
 		traceCmd,
 		checksCmd,
 		startCmd,
+		shareCmd,
 		shellCmd,
 		agentCmd,
 		generateCmd,

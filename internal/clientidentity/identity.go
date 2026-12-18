@@ -180,3 +180,13 @@ func readKey(path string, mounted bool) (*mldsa.PrivateKey, error) {
 	}
 	return key, nil
 }
+
+// ValidFingerprint accepts only the canonical encoding printed by dagger identity.
+func ValidFingerprint(id string) bool {
+	s, ok := strings.CutPrefix(id, "sha256:")
+	if !ok || len(s) != base64.RawURLEncoding.EncodedLen(sha256.Size) {
+		return false
+	}
+	b, err := base64.RawURLEncoding.Strict().DecodeString(s)
+	return err == nil && len(b) == sha256.Size
+}

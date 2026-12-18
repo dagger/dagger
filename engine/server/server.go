@@ -85,6 +85,8 @@ type Server struct {
 	newSessionGRPCOnce sync.Once
 	newSessionGRPC     *grpc.Server
 
+	sharedServices serviceShares
+
 	// streamGRPC serves client streams after session and client resolution.
 	streamGRPCOnce sync.Once
 	streamGRPC     *grpc.Server

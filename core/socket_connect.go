@@ -97,6 +97,15 @@ func (socket *Socket) connectBackend(ctx context.Context) (SocketConn, error) {
 	switch socket.Kind {
 	case SocketKindModule:
 		return socket.connectModule(ctx)
+	case SocketKindShared:
+		bound, err := ResolveSessionSocket(ctx, socket)
+		if err != nil {
+			return nil, err
+		}
+		if bound.SharedDial == nil {
+			return nil, errors.New("shared service unavailable")
+		}
+		return bound.SharedDial(ctx, socket.Path)
 	case SocketKindNative:
 		return socket.connectNative(ctx)
 	case SocketKindServiceTCP, SocketKindServiceUnix:
