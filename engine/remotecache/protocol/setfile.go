@@ -156,14 +156,11 @@ func ReadSetFile(data []byte) (SetFileHeader, [][]byte, error) {
 	return header, parts, nil
 }
 
-// DecodeSetFilePart decodes one part of a set file with dec.
+// DecodeSetFilePart decodes one part of a set file with dec, as json.Unmarshal
+// decodes the JSON of its frame (decodeBundle).
 func DecodeSetFilePart(dec *zstd.Decoder, part []byte) (dagql.ValueBundle, error) {
 	var bundle dagql.ValueBundle
-	raw, err := dec.DecodeAll(part, nil)
-	if err != nil {
-		return bundle, fmt.Errorf("set file part: %w", err)
-	}
-	if err := json.Unmarshal(raw, &bundle); err != nil {
+	if err := decodeBundle(dec, part, &bundle); err != nil {
 		return bundle, fmt.Errorf("set file part: %w", err)
 	}
 	return bundle, nil
