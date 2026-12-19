@@ -109,6 +109,65 @@ func (tr sharedCheckTree) holds(recs []sharedCheckRecord, text string) bool {
 	return false
 }
 
+// reports counts what the tree's session reports of its own calls of the
+// check's run: spans beneath the check span, under the name that a copy leaves
+// out.
+func (tr sharedCheckTree) reports() int {
+	n := 0
+	for _, s := range tr.spans {
+		if s.ParentID == tr.check.SpanID && s.Name == core.CheckRunSpanName {
+			n++
+		}
+	}
+	return n
+}
+
+// directCopies counts the copied spans that hang directly on the tree's check
+// span.
+func (tr sharedCheckTree) directCopies() int {
+	n := 0
+	for _, s := range tr.copies() {
+		if s.ParentID == tr.check.SpanID {
+			n++
+		}
+	}
+	return n
+}
+
+// ends counts the records that end an output stream of the tree's check span.
+func (tr sharedCheckTree) ends(recs []sharedCheckRecord) int {
+	n := 0
+	for _, r := range recs {
+		if r.EOF && r.SpanID == tr.check.SpanID {
+			n++
+		}
+	}
+	return n
+}
+
+// ownCall is the tree's session's own call of the check's function, and not a
+// copy of another session's. It is the zero span when the tree has none.
+func (tr sharedCheckTree) ownCall() sharedCheckSpan {
+	var call sharedCheckSpan
+	for _, s := range tr.spans {
+		if s.Name == "HelloWithChecks.__check_slowCheck" && s.Attrs[telemetryattrs.TelemetryCopyOfAttr] == "" {
+			call = s
+		}
+	}
+	return call
+}
+
+// waitsOf counts the spans beneath call that say it waited on another session.
+func (tr sharedCheckTree) waitsOf(call sharedCheckSpan) int {
+	n := 0
+	for _, s := range tr.spans {
+		if s.ParentID == call.SpanID && s.Name == "waiting on another session" {
+			n++
+		}
+	}
+	return n
+}
+
 // sharedCheckTrees groups the spans that Cloud received by the root they hang
 // beneath, and keeps the trees of the `dagger check` of the slow check, with
 // the check span of each. A client's root span is not told by its trace: the
@@ -219,21 +278,79 @@ func (r sharedCheckRun) runClients(firstClient, secondClient *sdkcore.Container)
 	require.NoError(r.t, r.ended("second", second))
 }
 
-// snapshot reads what Cloud received. The engine publishes what its sessions
-// emitted a moment after they end, so it reads until each client's trace holds
-// both lines of the function beneath its check span, and returns the one
-// snapshot that holds them.
-func (r sharedCheckRun) snapshot() ([]sharedCheckTree, []sharedCheckRecord) {
-	var trees []sharedCheckTree
-	var recs []sharedCheckRecord
-	for deadline := time.Now().Add(60 * time.Second); ; time.Sleep(3 * time.Second) {
-		trees = sharedCheckTrees(readTelemetrySplitLines[sharedCheckSpan](r.ctx, r.t, r.cloud, "v1/traces.json.spans"))
-		recs = r.records()
-		complete := len(trees) == 2
-		for i := range trees {
-			complete = complete && trees[i].holds(recs, r.marker+"-start") && trees[i].holds(recs, r.marker+"-end")
+// sharedCheckMissing says what the snapshot of what Cloud received lacks of
+// what the test looks for, and is empty when it lacks nothing. The engine
+// publishes spans, the cache's evidence and logs as separate uploads, so that a
+// snapshot can hold some of it before the rest. The snapshot has to hold both
+// lines of the function beneath each client's check span, and then, for the
+// client that copied the other's run, its own call of the function with the
+// cache's outcome, which the call has once it ends, the span that says it
+// waited, and the copied spans on its check span, and for the client that ran
+// the check, its reports of the run and the end of its function's output. What
+// the test asserts to be absent is not part of this: a snapshot lacking what it
+// should hold would pass those assertions.
+func sharedCheckMissing(marker string, trees []sharedCheckTree, recs []sharedCheckRecord) string {
+	if len(trees) != 2 {
+		return fmt.Sprintf("%d trees of a client's check, not 2", len(trees))
+	}
+	var producer, waiter *sharedCheckTree
+	for i := range trees {
+		for _, line := range []string{"start", "end"} {
+			if !trees[i].holds(recs, marker+"-"+line) {
+				return fmt.Sprintf("the %q line of the function, beneath the check span of the client whose trace has %d copied spans", line, len(trees[i].copies()))
+			}
 		}
-		if complete || time.Now().After(deadline) {
+		if len(trees[i].copies()) > 0 {
+			waiter = &trees[i]
+		} else {
+			producer = &trees[i]
+		}
+	}
+	call := sharedCheckSpan{}
+	if waiter != nil {
+		call = waiter.ownCall()
+	}
+	for _, m := range []struct {
+		what string
+		has  bool
+	}{
+		{"a client that copied the other's run", waiter != nil},
+		{"a client that did not", producer != nil},
+		{"the reports of the producer's calls of the check's run", producer != nil && producer.reports() > 0},
+		{"the end of the producer's function's output", producer != nil && producer.ends(recs) > 0},
+		{"copied spans on the waiter's check span", waiter != nil && waiter.directCopies() > 0},
+		{"the cache's outcome on the waiter's own call", call.Attrs[telemetryattrs.CacheOutcomeAttr] != ""},
+		{"the span that says the waiter's call waited", waiter != nil && waiter.waitsOf(call) > 0},
+	} {
+		if !m.has {
+			return m.what
+		}
+	}
+	return ""
+}
+
+// sharedCheckSnapshotDeadline is how long the test reads Cloud for a snapshot
+// that holds what it looks for. In a run of the test that took 46 s from the
+// first read, which a bound of a minute left little room for.
+const sharedCheckSnapshotDeadline = 3 * time.Minute
+
+// snapshot reads what Cloud received. The engine publishes what its sessions
+// emitted a moment after they end, so it reads until the snapshot lacks nothing
+// that the test looks for, and returns the one snapshot that does. It returns
+// the last one it read when that does not happen in time, for the assertions to
+// say what is wrong, and logs what was missing.
+func (r sharedCheckRun) snapshot() ([]sharedCheckTree, []sharedCheckRecord) {
+	start := time.Now()
+	for deadline := start.Add(sharedCheckSnapshotDeadline); ; time.Sleep(3 * time.Second) {
+		trees := sharedCheckTrees(readTelemetrySplitLines[sharedCheckSpan](r.ctx, r.t, r.cloud, "v1/traces.json.spans"))
+		recs := r.records()
+		missing := sharedCheckMissing(r.marker, trees, recs)
+		if missing == "" {
+			r.t.Logf("the snapshot of Cloud lacked nothing after %s", time.Since(start).Round(time.Second))
+			return trees, recs
+		}
+		if time.Now().After(deadline) {
+			r.t.Logf("the snapshot of Cloud still lacked %s after %s", missing, time.Since(start).Round(time.Second))
 			return trees, recs
 		}
 	}
@@ -261,13 +378,7 @@ func producerAndWaiter(t *testctx.T, trees []sharedCheckTree) (producer, waiter 
 // own calls of the check's run hangs beneath its check span, under the name
 // that the copy leaves out.
 func requireReportsOfTheRun(t *testctx.T, producer *sharedCheckTree) {
-	reports := 0
-	for _, s := range producer.spans {
-		if s.ParentID == producer.check.SpanID && s.Name == core.CheckRunSpanName {
-			reports++
-		}
-	}
-	require.NotZero(t, reports, "the check span of the run holds the reports of its calls of %s", core.CheckRunSpanName)
+	require.NotZero(t, producer.reports(), "the check span of the run holds the reports of its calls of %s", core.CheckRunSpanName)
 }
 
 // requireOutputBeneathEachCheck checks that the function's output is in both
@@ -284,52 +395,28 @@ func requireOutputBeneathEachCheck(t *testctx.T, marker string, recs []sharedChe
 // process ends its output streams on the check span, and that the copy leaves
 // those ends out: the waiter's span has streams of its own, which it ends itself.
 func requireOnlyTheProducerEndsTheOutput(t *testctx.T, recs []sharedCheckRecord, producer, waiter *sharedCheckTree) {
-	ends := func(tr *sharedCheckTree) int {
-		n := 0
-		for _, r := range recs {
-			if r.EOF && r.SpanID == tr.check.SpanID {
-				n++
-			}
-		}
-		return n
-	}
-	require.NotZero(t, ends(producer), "the producer's function ends its output on the check span")
-	require.Zero(t, ends(waiter), "the end of the producer's output is not the end of the waiter's")
+	require.NotZero(t, producer.ends(recs), "the producer's function ends its output on the check span")
+	require.Zero(t, waiter.ends(recs), "the end of the producer's output is not the end of the waiter's")
 }
 
 // requireCopyHangsOnTheCheck checks that the waiter's copy hangs the function's
 // requests directly on its own check span, as real children, and holds none of
 // the producer's own reports.
 func requireCopyHangsOnTheCheck(t *testctx.T, waiter *sharedCheckTree) {
-	direct := 0
 	for _, s := range waiter.copies() {
 		require.NotEqual(t, core.CheckRunSpanName, s.Name, "a report of the producer's own call of the check's run is not copied")
-		if s.ParentID == waiter.check.SpanID {
-			direct++
-		}
 	}
-	require.NotZero(t, direct, "the copy hangs what the function made directly on the waiter's check span")
+	require.NotZero(t, waiter.directCopies(), "the copy hangs what the function made directly on the waiter's check span")
 }
 
 // requireWaiterJoined checks that the waiter joined the producer's run: its own
 // call of the function says so, and holds a span that says it waited on another
 // session.
 func requireWaiterJoined(t *testctx.T, waiter *sharedCheckTree) {
-	var call sharedCheckSpan
-	for _, s := range waiter.spans {
-		if s.Name == "HelloWithChecks.__check_slowCheck" && s.Attrs[telemetryattrs.TelemetryCopyOfAttr] == "" {
-			call = s
-		}
-	}
+	call := waiter.ownCall()
 	require.NotEmpty(t, call.SpanID, "the waiter's trace holds its own call of the function")
 	require.Equal(t, telemetryattrs.CacheOutcomeJoined, call.Attrs[telemetryattrs.CacheOutcomeAttr], "the waiter's call joined the run")
-	waits := 0
-	for _, s := range waiter.spans {
-		if s.ParentID == call.SpanID && s.Name == "waiting on another session" {
-			waits++
-		}
-	}
-	require.NotZero(t, waits, "the waiter's call holds a span that says it waited on another session")
+	require.NotZero(t, waiter.waitsOf(call), "the waiter's call holds a span that says it waited on another session")
 }
 
 // TestSharedCheckBodyOutputReachesTheSessionThatJoinsIt has two clients run the
