@@ -6,7 +6,6 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
-	"github.com/dagger/dagger/engine/session/windowsvm/workspace"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -15,6 +14,7 @@ import (
 	"time"
 
 	"github.com/dagger/dagger/cmd/windows-provider/internal/capture"
+	"github.com/dagger/dagger/engine/session/windowsvm/workspace"
 	"golang.org/x/sys/windows"
 )
 
@@ -26,32 +26,29 @@ func main() {
 }
 
 func run() error {
-	if len(os.Args) != 3 {
+	if len(os.Args) != 5 {
 		return fmt.Errorf("expected plan and command index")
 	}
 	data, err := os.ReadFile(os.Args[1])
 	if err != nil {
 		return err
 	}
-	var plan struct {
-		Export   bool `json:"export_workspace"`
-		Commands []struct {
-			Env     map[string]string
-			Timeout int `json:"timeout_seconds"`
-			Workdir string
-			Overlay bool
-			Args    []string
-			System  bool
-		}
+	var step struct {
+		Env     map[string]string
+		Timeout int `json:"timeout_seconds"`
+		Workdir string
+		Overlay bool
+		Args    []string
+		System  bool
 	}
-	if err := json.Unmarshal(data, &plan); err != nil {
+	if err := json.Unmarshal(data, &step); err != nil {
 		return err
 	}
 	i, err := strconv.Atoi(os.Args[2])
-	if err != nil || i < 0 || i >= len(plan.Commands) {
+	if err != nil || i < 0 {
 		return fmt.Errorf("invalid command index")
 	}
-	step := plan.Commands[i]
+
 	if len(step.Args) == 0 {
 		return fmt.Errorf("missing executable")
 	}
@@ -108,7 +105,7 @@ func run() error {
 	cmd.WaitDelay = 5 * time.Second
 	stderr := capture.New(2048)
 	cmd.Stderr = stderr
-	last := i == len(plan.Commands)-1
+	last := os.Args[3] == "1"
 	out := capture.New(capture.MaxOutput)
 	if last {
 		cmd.Stdout = out
@@ -123,7 +120,7 @@ func run() error {
 		return fmt.Errorf("Windows command stdout exceeds 1 MiB")
 	}
 	if last {
-		if plan.Export {
+		if os.Args[4] == "1" {
 			f, err := os.OpenFile(filepath.Join(root, "result", "output.tar"), os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
 			if err != nil {
 				return err

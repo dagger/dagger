@@ -45,6 +45,24 @@ func valid(name string) bool {
 	return true
 }
 
+// Windows normally treats names that differ only in case as the same entry.
+type names map[string]string
+
+func (seen names) add(name string) error {
+	for name != "." {
+		key := strings.ToUpper(name)
+		if prev, ok := seen[key]; ok {
+			if prev != name {
+				return fmt.Errorf("Windows path collision between %q and %q", prev, name)
+			}
+			return nil
+		}
+		seen[key] = name
+		name = path.Dir(name)
+	}
+	return nil
+}
+
 func Pack(ctx context.Context, dir string, w io.Writer) error {
 	root, err := os.OpenRoot(dir)
 	if err != nil {
@@ -53,6 +71,7 @@ func Pack(ctx context.Context, dir string, w io.Writer) error {
 	defer root.Close()
 	out := tar.NewWriter(w)
 	var total int64
+	seen := names{}
 	err = fs.WalkDir(root.FS(), ".", func(name string, entry fs.DirEntry, err error) error {
 		if err != nil {
 			return err
@@ -65,6 +84,9 @@ func Pack(ctx context.Context, dir string, w io.Writer) error {
 		}
 		if !valid(name) || (!entry.IsDir() && !entry.Type().IsRegular()) {
 			return fmt.Errorf("cannot transfer %q to or from Windows", name)
+		}
+		if err := seen.add(name); err != nil {
+			return err
 		}
 		info, err := entry.Info()
 		if err != nil {
@@ -108,6 +130,7 @@ func Extract(ctx context.Context, dir string, r io.Reader) error {
 	defer root.Close()
 	tr := tar.NewReader(io.LimitReader(r, MaxBytes))
 	var total int64
+	seen := names{}
 	for {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -121,6 +144,9 @@ func Extract(ctx context.Context, dir string, r io.Reader) error {
 		}
 		if !valid(h.Name) || h.Name == "." || h.Size > MaxBytes-total {
 			return errors.New("invalid Windows workspace archive")
+		}
+		if err := seen.add(h.Name); err != nil {
+			return err
 		}
 		total += h.Size
 		name, err := filepath.Localize(h.Name)

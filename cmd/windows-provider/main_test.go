@@ -9,7 +9,9 @@ import (
 
 	"github.com/dagger/dagger/engine/session/windowsvm"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
 )
 
@@ -68,4 +70,21 @@ func TestProviderRetainsVMOnFailedRemoval(t *testing.T) {
 		require.False(t, slot.retiring)
 		require.NoError(t, os.WriteFile(logPath, nil, 0600))
 	}
+}
+
+// This exercises the actual supervisor ACLs in a disposable Windows guest.
+func TestWindowsCommandInputsLive(t *testing.T) {
+	socket := os.Getenv("DAGGER_TEST_WINDOWS_SOCKET")
+	if socket == "" {
+		t.Skip("requires the Windows provider with system execution enabled")
+	}
+	conn, err := grpc.NewClient("unix://"+socket, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	require.NoError(t, err)
+	defer conn.Close()
+	res, err := windowsvm.NewProviderClient(conn).Execute(t.Context(), &windowsvm.Plan{Commands: []*windowsvm.Command{
+		{Args: []string{"powershell.exe", "-NoProfile", "-Command", `foreach($file in @('..\plan.json','..\1.json')) { try { $null=[IO.File]::ReadAllText((Join-Path (Get-Location) $file)); exit 12 } catch [System.UnauthorizedAccessException] {} }; 'ok' > proof.txt`}},
+		{System: true, Env: map[string]string{"LATER": "test value"}, Args: []string{"powershell.exe", "-NoProfile", "-Command", "if ($env:LATER -ne 'test value') {exit 13}; Get-Content proof.txt"}},
+	}})
+	require.NoError(t, err)
+	require.Equal(t, "ok", strings.TrimSpace(string(res.Stdout)))
 }

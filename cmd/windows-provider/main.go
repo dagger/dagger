@@ -242,7 +242,7 @@ func remove(vm string) error {
 func run(ctx context.Context, vm string, plan *windowsvm.Plan, transfer string) (*windowsvm.Result, error) {
 	job := "dg" + strings.ToLower(rand.Text()[:12])
 	path := `C:\dgvm\` + job
-	if _, err := guest(ctx, vm, "cmd.exe /c mkdir "+path); err != nil {
+	if _, err := guest(ctx, vm, `powershell.exe -NoProfile -NonInteractive -File C:\dgvm\run.ps1 `+job+" -Prepare"); err != nil {
 		return nil, err
 	}
 	dir, err := os.MkdirTemp("", "win-plan-")
@@ -250,18 +250,27 @@ func run(ctx context.Context, vm string, plan *windowsvm.Plan, transfer string) 
 		return nil, err
 	}
 	defer os.RemoveAll(dir)
-	payload, err := json.Marshal(plan)
-	if err != nil {
-		return nil, err
+	stage := func(name string, value any) error {
+		payload, err := json.Marshal(value)
+		if err != nil {
+			return err
+		}
+		file := filepath.Join(dir, name)
+		if err := os.WriteFile(file, payload, 0600); err != nil {
+			return err
+		}
+		_, err = cua(ctx, "cp", "--local", file, vm+":"+path+`\`+name)
+		return err
 	}
-	file := filepath.Join(dir, "plan.json")
-	if err := os.WriteFile(file, payload, 0600); err != nil {
-		return nil, err
-	}
-	if _, err := cua(ctx, "cp", "--local", file, vm+":"+path+`\plan.json`); err != nil {
+	if err := stage("plan.json", plan); err != nil {
 		return nil, err
 	}
 	for i, c := range plan.Commands {
+		// The full plan stays private to the elevated supervisor. The standard
+		// account gets read access only to the inputs for its current step.
+		if err := stage(strconv.Itoa(i)+".json", c); err != nil {
+			return nil, err
+		}
 		if !c.Overlay {
 			continue
 		}

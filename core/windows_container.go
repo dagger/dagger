@@ -216,10 +216,7 @@ func (c *WindowsContainer) execute(ctx context.Context, client windowsvm.Provide
 	if first.Result == nil || len(first.Data) > 0 {
 		return errors.New("missing Windows result")
 	}
-	stdout := string(first.Result.Stdout)
-	for _, value := range secrets {
-		stdout = strings.ReplaceAll(stdout, value, "***")
-	}
+	stdout := redactWindowsOutput(string(first.Result.Stdout), secrets)
 	if err := os.WriteFile(filepath.Join(root, "stdout"), []byte(stdout), 0600); err != nil {
 		return err
 	}
@@ -289,4 +286,39 @@ func (c *WindowsContainer) Run(ctx context.Context) (*Directory, error) {
 	dir.SetPath("/")
 	dir.SetSnapshot(snap)
 	return dir, nil
+}
+
+// Mark every match against the original bytes, including overlapping matches.
+func redactWindowsOutput(s string, secrets []string) string {
+	if len(secrets) == 0 {
+		return s
+	}
+	marks := make([]int, len(s)+1)
+	for _, value := range secrets {
+		if value == "" {
+			continue
+		}
+		for offset := 0; offset < len(s); {
+			pos := strings.Index(s[offset:], value)
+			if pos < 0 {
+				break
+			}
+			pos += offset
+			marks[pos]++
+			marks[pos+len(value)]--
+			offset = pos + 1
+		}
+	}
+	var out strings.Builder
+	depth := 0
+	for i := 0; i < len(s); i++ {
+		if depth == 0 && marks[i] > 0 {
+			out.WriteString("***")
+		}
+		depth += marks[i]
+		if depth == 0 {
+			out.WriteByte(s[i])
+		}
+	}
+	return out.String()
 }

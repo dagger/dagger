@@ -38,3 +38,9 @@ func TestWorkspacePaths(t *testing.T) {
 		require.Error(t, Extract(t.Context(), t.TempDir(), &buf))
 	}
 }
+func TestCaseCollision(t *testing.T) {
+	seen := names{}
+	require.NoError(t, seen.add("Src/Build.cs"))
+	require.Error(t, seen.add("src/Second.cs"))
+	require.Error(t, seen.add("Src/build.cs"))
+}

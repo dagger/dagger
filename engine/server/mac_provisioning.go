@@ -96,7 +96,7 @@ func (srv *Server) macProvisioningClient(ctx context.Context, method string) (ma
 }
 
 func (srv *Server) windowsProvisioningClient(ctx context.Context) (windowsvm.ProviderClient, error) {
-	conn, _, err := srv.vmProvisioningConn(ctx, windowsvm.Provider_Execute_FullMethodName, errors.New("select a Windows provider with --windows-provider"))
+	conn, _, err := srv.vmProvisioningConn(ctx, windowsvm.Provider_Run_FullMethodName, errors.New("select a Windows provider with --windows-provider"))
 	if err != nil {
 		return nil, err
 	}
