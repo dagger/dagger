@@ -165,6 +165,10 @@ type Adapter interface {
 	// Restored records what a restore did with one file, for the engine's
 	// stop event.
 	Restored(RestoreReport)
+	// RestoresIdle reports that the connection's restores went idle: the last
+	// file queued ended, or was abandoned as the connection ended. The engine
+	// gives back the memory the restores held. It returns at once.
+	RestoresIdle()
 	// StartLookups starts queuing the cache's lookup misses for this
 	// connection, with nothing asked yet, and StopLookups stops it.
 	StartLookups()

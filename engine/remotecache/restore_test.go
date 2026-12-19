@@ -1735,3 +1735,179 @@ func TestRestoreWindowSumsThreadsRunqWait(t *testing.T) {
 	_, ok = threadsRunqWait(filepath.Join(dir, "missing"))
 	require.False(t, ok)
 }
+
+// idleReports waits until the adapter has been told n times that the restores
+// went idle, and checks that no further report follows: the report comes right
+// after the last file's answer, so a wait for the connection to stay quiet
+// lets a wrong second one in.
+func idleReports(t *testing.T, adapter *fakeAdapter, conn *recordingConn, n int64) {
+	t.Helper()
+	require.Eventually(t, func() bool { return adapter.idles.Load() >= n }, 10*time.Second, time.Millisecond, "the restores' idleness was not reported")
+	conn.none(t)
+	require.Equal(t, n, adapter.idles.Load())
+}
+
+// The adapter is told when the restorer has no file left in flight, once the
+// last file's reply is sent, so that the engine can give back the memory the
+// restores held. A file whose merge is still going is in flight.
+func TestRestoreReportsIdleOnceItsLastFileEnds(t *testing.T) {
+	t.Parallel()
+	adapter := newFakeAdapter()
+	release := make(chan struct{})
+	var released sync.Once
+	adapter.restore = func(_ context.Context, part dagql.ValueBundle, _ *dagql.KnownRows) (dagql.MergeReply, error) {
+		if part.Values[0].SenderNumber == 2 {
+			<-release
+		}
+		return merged(part, time.Now()), nil
+	}
+	s, conn := restoreSession(t, adapter)
+	t.Cleanup(func() { released.Do(func() { close(release) }) })
+	files := newFileServer(t)
+	whole := files.add("whole", setFile(t, dagql.ValueBundleVersion, part(1), part(2)))
+
+	s.dispatch(request(t, 1, protocol.TypeRestore, restoreOf("a", nil, &whole)))
+	require.Equal(t, []uint64{1, 2}, seen(t, adapter, 2), "the second part's merge is going")
+	conn.none(t)
+	require.Zero(t, adapter.idles.Load())
+
+	released.Do(func() { close(release) })
+	require.Equal(t, uint64(1), conn.next(t).Re)
+	idleReports(t, adapter, conn, 1)
+}
+
+// A head and a whole merge on lanes of their own, and the restorer is idle
+// only once both lanes' files have ended, whichever ends first.
+func TestRestoreReportsIdleOnlyOnceHeadsAndWholesHaveEnded(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name string
+		// held is the sender of the part whose merge waits for the test.
+		held uint64
+	}{
+		{"the head ends first", 101},
+		{"the whole ends first", 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			adapter := newFakeAdapter()
+			release := make(chan struct{})
+			var released sync.Once
+			adapter.restore = func(_ context.Context, part dagql.ValueBundle, _ *dagql.KnownRows) (dagql.MergeReply, error) {
+				if part.Values[0].SenderNumber == tc.held {
+					<-release
+				}
+				return merged(part, time.Now()), nil
+			}
+			s, conn := restoreSession(t, adapter)
+			t.Cleanup(func() { released.Do(func() { close(release) }) })
+			files := newFileServer(t)
+			head := files.add("head", setFile(t, dagql.ValueBundleVersion, part(1)))
+			whole := files.add("whole", setFile(t, dagql.ValueBundleVersion, part(101)))
+
+			s.dispatch(request(t, 1, protocol.TypeRestore, restoreOf("a", &head, &whole)))
+			require.ElementsMatch(t, []uint64{1, 101}, seen(t, adapter, 2))
+			nextReport(t, adapter)
+			conn.none(t)
+			require.Zero(t, adapter.idles.Load(), "the other file is still merging")
+
+			released.Do(func() { close(release) })
+			require.Equal(t, uint64(1), conn.next(t).Re)
+			idleReports(t, adapter, conn, 1)
+		})
+	}
+}
+
+// Each burst of restores is reported once, however many files it has: a
+// restore that comes while another's file is in flight joins its burst, a
+// restore that comes after the last file ended starts the next, and a file
+// merged whole already, which starts no work, is no burst.
+func TestRestoreReportsIdleOncePerBurst(t *testing.T) {
+	t.Parallel()
+	adapter := newFakeAdapter()
+	release := make(chan struct{})
+	var released sync.Once
+	adapter.restore = func(_ context.Context, part dagql.ValueBundle, _ *dagql.KnownRows) (dagql.MergeReply, error) {
+		if part.Values[0].SenderNumber == 2 {
+			<-release
+		}
+		return merged(part, time.Now()), nil
+	}
+	s, conn := restoreSession(t, adapter)
+	t.Cleanup(func() { released.Do(func() { close(release) }) })
+	files := newFileServer(t)
+	a := files.add("a", setFile(t, dagql.ValueBundleVersion, part(1), part(2)))
+	b := files.add("b", setFile(t, dagql.ValueBundleVersion, part(11)))
+	c := files.add("c", setFile(t, dagql.ValueBundleVersion, part(21)))
+	d := files.add("d", setFile(t, dagql.ValueBundleVersion, part(31)))
+
+	// b comes while a's second part is merging, and ends before it.
+	s.dispatch(request(t, 1, protocol.TypeRestore, restoreOf("a", nil, &a)))
+	require.Equal(t, []uint64{1, 2}, seen(t, adapter, 2))
+	s.dispatch(request(t, 2, protocol.TypeRestore, restoreOf("b", nil, &b)))
+	require.Equal(t, []uint64{11}, seen(t, adapter, 1))
+	require.Equal(t, uint64(2), conn.next(t).Re)
+	conn.none(t)
+	require.Zero(t, adapter.idles.Load(), "a is still in flight")
+
+	released.Do(func() { close(release) })
+	require.Equal(t, uint64(1), conn.next(t).Re)
+	idleReports(t, adapter, conn, 1)
+
+	// c comes after: the next burst.
+	s.dispatch(request(t, 3, protocol.TypeRestore, restoreOf("c", nil, &c)))
+	require.Equal(t, []uint64{21}, seen(t, adapter, 1))
+	require.Equal(t, uint64(3), conn.next(t).Re)
+	idleReports(t, adapter, conn, 2)
+
+	// b again is answered with no work, and reports nothing.
+	s.dispatch(request(t, 4, protocol.TypeRestore, restoreOf("b", nil, &b)))
+	require.True(t, decode[protocol.Restored](t, conn.next(t)).Files[0].Already)
+	conn.none(t)
+	require.EqualValues(t, 2, adapter.idles.Load())
+
+	// And it leaves the next burst's end to be reported, as any other.
+	s.dispatch(request(t, 5, protocol.TypeRestore, restoreOf("d", nil, &d)))
+	require.Equal(t, []uint64{31}, seen(t, adapter, 1))
+	require.Equal(t, uint64(5), conn.next(t).Re)
+	idleReports(t, adapter, conn, 3)
+}
+
+// A connection that ends with files left, which no lane will merge, ends the
+// burst too: the memory their restores held is the same. A connection that
+// ends with no file in flight ends no burst, and reports nothing more.
+func TestRestoreReportsIdleWhenItsConnectionEndsWithFilesLeft(t *testing.T) {
+	t.Parallel()
+	adapter := newFakeAdapter()
+	adapter.restore = func(_ context.Context, part dagql.ValueBundle, _ *dagql.KnownRows) (dagql.MergeReply, error) {
+		return merged(part, time.Now()), nil
+	}
+	s, conn := restoreSession(t, adapter)
+	files := newFileServer(t)
+	done := files.add("done", setFile(t, dagql.ValueBundleVersion, part(1)))
+	queued := files.add("queued", setFile(t, dagql.ValueBundleVersion, part(2)))
+	files.gate("queued")
+
+	s.dispatch(request(t, 1, protocol.TypeRestore, restoreOf("a", nil, &done)))
+	require.Equal(t, uint64(1), conn.next(t).Re)
+	idleReports(t, adapter, conn, 1)
+
+	s.dispatch(request(t, 2, protocol.TypeRestore, restoreOf("b", nil, &queued)))
+	require.Eventually(t, func() bool { return files.getsOf("queued") == 1 }, 10*time.Second, time.Millisecond)
+	conn.none(t)
+	require.EqualValues(t, 1, adapter.idles.Load(), "the file is still downloading")
+	s.close()
+	left := map[string]string{}
+	for range 2 {
+		report := nextReport(t, adapter)
+		left[report.Check] = report.Error
+	}
+	require.Equal(t, errRestoreConnectionEnded.Error(), left["b"])
+	require.EqualValues(t, 2, adapter.idles.Load(), "the file left ended the second burst")
+
+	// A connection that ends with nothing left reports nothing.
+	quiet := newFakeAdapter()
+	other, _ := restoreSession(t, quiet)
+	other.close()
+	require.Zero(t, quiet.idles.Load())
+}

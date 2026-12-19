@@ -802,6 +802,14 @@ func (a *RemoteCacheAdapter) Restored(report remotecache.RestoreReport) {
 	a.restores = append(a.restores, report)
 }
 
+// RestoresIdle gives back the memory the connection's restores held, when the
+// server asked for it (restoresIdle). It never waits for the return.
+func (a *RemoteCacheAdapter) RestoresIdle() {
+	if a.restoresIdle != nil {
+		a.restoresIdle()
+	}
+}
+
 // uncountedMisses returns how many lookup misses the cache dropped before
 // a restored part could count them as late, before or after the adapter
 // closed.

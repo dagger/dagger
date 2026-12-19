@@ -190,6 +190,30 @@ func TestRemoteCacheAdapterLifetime(t *testing.T) {
 	})
 }
 
+// The adapter of a started integration passes the end of a burst of restores
+// to the server's memory returner, which frees the memory without copying the
+// databases. An adapter of no server has none to pass it to.
+func TestRemoteCacheAdapterReturnsMemoryWhenRestoresGoIdle(t *testing.T) {
+	t.Parallel()
+
+	cache := newGCTestCache(t)
+	srv := &Server{engineCache: cache, shutdownCtx: t.Context()}
+	var copies atomic.Int32
+	freed := make(chan struct{}, 4)
+	srv.memoryReturner.copyDatabases = func() { copies.Add(1) }
+	srv.memoryReturner.free = func() { freed <- struct{}{} }
+	require.NoError(t, srv.startRemoteCacheIntegration(&RemoteCacheIntegrationConfig{Run: func(ctx context.Context, _ *RemoteCacheAdapter) error {
+		<-ctx.Done()
+		return context.Cause(ctx)
+	}}))
+	srv.remoteCacheAdapter.RestoresIdle()
+	within(t, freed)
+	require.Zero(t, copies.Load(), "the databases were copied")
+	require.NoError(t, srv.stopRemoteCacheIntegration(boundedContext(t)))
+
+	(&RemoteCacheAdapter{}).RestoresIdle()
+}
+
 // newGracefulStopServer has the state GracefulStop closes, with a persistent
 // cache and no sessions.
 func newGracefulStopServer(t *testing.T, cachePath string) *Server {

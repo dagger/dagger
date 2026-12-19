@@ -108,6 +108,10 @@ type RemoteCacheAdapter struct {
 	// ledger is the server's, whose settle state the adapter reports to Run;
 	// nil for an adapter of no server.
 	ledger *sessionLedger
+	// restoresIdle is called when the connection's restores go idle
+	// (RestoresIdle): the server's, which gives back the memory they held, and
+	// returns at once; nil for an adapter of no server.
+	restoresIdle func()
 	// fills fills the engine's cache volumes from the service's copies, and
 	// saver saves them when sessions end; nil when they are snapshots.
 	fills *volumeFiller
@@ -565,6 +569,7 @@ func (srv *Server) startRemoteCacheIntegration(cfg *RemoteCacheIntegrationConfig
 		adapter.stopReserve = DiscardedStateStopReserve
 	}
 	adapter.ledger = &srv.sessionLedger
+	adapter.restoresIdle = srv.memoryReturner.freeLater
 	srv.sessionLedger.attachRemote(adapter.exports.count, adapter.paused.pause, adapter.paused.resume)
 	// The graceful stop's start cancels shutdownCtx; Stop cancels Run once the
 	// exports in progress finish.

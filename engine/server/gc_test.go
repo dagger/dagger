@@ -1415,6 +1415,113 @@ func TestMemoryReturnerCopiesTheDatabasesBeforeItFrees(t *testing.T) {
 	require.Equal(t, []string{"copy", "free"}, order)
 }
 
+// memoryReturnerIdle waits until no run of returner is going.
+func memoryReturnerIdle(t *testing.T, returner *memoryReturner) {
+	t.Helper()
+	require.Eventually(t, func() bool {
+		returner.mu.Lock()
+		defer returner.mu.Unlock()
+		return !returner.running
+	}, 10*time.Second, time.Millisecond, "the memory returner never went idle")
+}
+
+// The return that the end of a burst of restores asks for only frees the
+// memory: a database is due after any writes that replaced enough of its
+// entries, and its copy holds its writer lock while sessions run.
+func TestMemoryReturnerFreeLaterDoesNotCopyTheDatabases(t *testing.T) {
+	t.Parallel()
+
+	var copies, frees atomic.Int32
+	returner := &memoryReturner{
+		copyDatabases: func() { copies.Add(1) },
+		free:          func() { frees.Add(1) },
+	}
+	returner.freeLater()
+	memoryReturnerIdle(t, returner)
+	require.Equal(t, int32(1), frees.Load())
+	require.Zero(t, copies.Load(), "the databases were copied")
+}
+
+// Requests for a free that come while one runs are one more run, as a prune's
+// are.
+func TestMemoryReturnerCoalescesFreeRequestsMadeWhileItRuns(t *testing.T) {
+	t.Parallel()
+
+	var (
+		runs    atomic.Int32
+		started = make(chan struct{}, 8)
+		release = make(chan struct{}, 8)
+	)
+	returner := &memoryReturner{free: func() {
+		runs.Add(1)
+		started <- struct{}{}
+		<-release
+	}}
+
+	returner.freeLater()
+	<-started // the first run is in progress
+	for range 5 {
+		returner.freeLater()
+	}
+	require.Equal(t, int32(1), runs.Load(), "requests made while a run is in progress don't start another")
+
+	release <- struct{}{} // the first run ends, and the five requests are answered by one more
+	<-started
+	require.Equal(t, int32(2), runs.Load())
+	release <- struct{}{}
+	memoryReturnerIdle(t, returner)
+	require.Equal(t, int32(2), runs.Load(), "five requests are one run")
+}
+
+// A prune's request that comes while a free runs is answered by a run that
+// copies the databases, as it asked, and a free's request that comes while a
+// prune's return runs is answered by one that doesn't copy them again.
+func TestMemoryReturnerCopiesTheDatabasesOnlyWhenAPruneAsked(t *testing.T) {
+	t.Parallel()
+
+	setup := func() (returner *memoryReturner, copies *atomic.Int32, started, release chan struct{}) {
+		copies = &atomic.Int32{}
+		started, release = make(chan struct{}, 8), make(chan struct{}, 8)
+		return &memoryReturner{
+			copyDatabases: func() { copies.Add(1) },
+			free: func() {
+				started <- struct{}{}
+				<-release
+			},
+		}, copies, started, release
+	}
+
+	t.Run("a prune asks while a free runs", func(t *testing.T) {
+		t.Parallel()
+		returner, copies, started, release := setup()
+		returner.freeLater()
+		<-started
+		require.Zero(t, copies.Load())
+		returner.returnLater()
+		returner.freeLater()
+		release <- struct{}{}
+		<-started
+		require.Equal(t, int32(1), copies.Load(), "the one more run copies the databases")
+		release <- struct{}{}
+		memoryReturnerIdle(t, returner)
+		require.Equal(t, int32(1), copies.Load())
+	})
+
+	t.Run("a free asks while a prune's return runs", func(t *testing.T) {
+		t.Parallel()
+		returner, copies, started, release := setup()
+		returner.returnLater()
+		<-started
+		require.Equal(t, int32(1), copies.Load())
+		returner.freeLater()
+		release <- struct{}{}
+		<-started
+		release <- struct{}{}
+		memoryReturnerIdle(t, returner)
+		require.Equal(t, int32(1), copies.Load(), "the one more run doesn't copy them again")
+	})
+}
+
 // openMetadataDBThatLostMostOfItsKeys opens a database like the engine's
 // metadata, as a prune that removed most of the results leaves it: of 2,000
 // keys, one in ten remains.
