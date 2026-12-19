@@ -27,6 +27,12 @@ type crossSessionWiring struct {
 	// first is closed when the first resolver run is in flight, second when a
 	// second one starts, and release lets the first run return.
 	first, second, release chan struct{}
+	releaseOnce            sync.Once
+}
+
+// open lets the first run return, once.
+func (w *crossSessionWiring) open() {
+	w.releaseOnce.Do(func() { close(w.release) })
 }
 
 func newCrossSessionWiring(t *testing.T, install func(field func(context.Context, dagql.ObjectResult[Query], struct{}) (int, error)) dagql.Fields[Query]) *crossSessionWiring {
@@ -58,7 +64,7 @@ func newCrossSessionWiring(t *testing.T, install func(field func(context.Context
 }
 
 func (w *crossSessionWiring) call(session string) (int, error) {
-	ctx := engine.ContextWithClientMetadata(context.Background(), &engine.ClientMetadata{
+	ctx := engine.ContextWithClientMetadata(w.t.Context(), &engine.ClientMetadata{
 		ClientID:  session + "-client",
 		SessionID: session,
 	})
@@ -73,6 +79,8 @@ func (w *crossSessionWiring) call(session string) (int, error) {
 // run ends. It opens the barrier once until reached, which tells the two
 // sessions apart: the second is waiting on the first's run, or running itself.
 func (w *crossSessionWiring) both(until func() bool) (results [2]int, errs [2]error) {
+	// However the test ends, the first run returns and no call stays parked.
+	w.t.Cleanup(w.open)
 	var wg sync.WaitGroup
 	wg.Add(1)
 	go func() {
@@ -94,7 +102,7 @@ func (w *crossSessionWiring) both(until func() bool) (results [2]int, errs [2]er
 		require.True(w.t, time.Now().Before(deadline), "the second call neither joined the run nor ran")
 		time.Sleep(10 * time.Millisecond)
 	}
-	close(w.release)
+	w.open()
 	wg.Wait()
 	return results, errs
 }
