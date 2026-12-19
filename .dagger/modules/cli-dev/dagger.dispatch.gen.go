@@ -43,11 +43,13 @@ type functionSpec struct {
 
 var functions = []functionSpec{
 	{Name: "cliDev", Receiver: "CliDev", FnName: "", Args: map[string]argumentSpec{"runnerHost": {Required: false, Default: "", Encoding: "string"}, "source": {Required: false, Default: "", Encoding: "string"}, "base": {Required: false, Default: "", Encoding: "string"}, "version": {Required: false, Default: "", Encoding: "string"}, "vcsCommit": {Required: false, Default: "", Encoding: "string"}, "vcsDirty": {Required: false, Default: "", Encoding: "json"}}},
+	{Name: "archive", Receiver: "CliDev", FnName: "Archive", Args: map[string]argumentSpec{"platform": {Required: true, Default: "", Encoding: "string"}}},
 	{Name: "binary", Receiver: "CliDev", FnName: "Binary", Args: map[string]argumentSpec{"platform": {Required: false, Default: "", Encoding: "string"}}},
 	{Name: "devBinaries", Receiver: "CliDev", FnName: "DevBinaries", Args: map[string]argumentSpec{"platform": {Required: false, Default: "", Encoding: "string"}}},
 	{Name: "publish", Receiver: "CliDev", FnName: "Publish", Args: map[string]argumentSpec{"tag": {Required: true, Default: "", Encoding: "string"}, "commit": {Required: true, Default: "", Encoding: "string"}, "githubOrgName": {Required: true, Default: "", Encoding: "string"}, "githubToken": {Required: false, Default: "", Encoding: "string"}, "githubHost": {Required: false, Default: "", Encoding: "string"}, "githubCaCert": {Required: false, Default: "", Encoding: "string"}, "awsAccessKeyID": {Required: false, Default: "", Encoding: "string"}, "awsSecretAccessKey": {Required: false, Default: "", Encoding: "string"}, "awsRegion": {Required: false, Default: "", Encoding: "string"}, "awsBucket": {Required: false, Default: "", Encoding: "string"}, "artefactsFQDN": {Required: false, Default: "", Encoding: "string"}, "awsEndpointURL": {Required: false, Default: "", Encoding: "string"}, "dryRun": {Required: false, Default: "", Encoding: "json"}}},
 	{Name: "publishMetadata", Receiver: "CliDev", FnName: "PublishMetadata", Args: map[string]argumentSpec{"awsAccessKeyID": {Required: false, Default: "", Encoding: "string"}, "awsSecretAccessKey": {Required: false, Default: "", Encoding: "string"}, "awsRegion": {Required: true, Default: "", Encoding: "string"}, "awsBucket": {Required: true, Default: "", Encoding: "string"}, "awsCloudfrontDistribution": {Required: true, Default: "", Encoding: "string"}, "awsEndpointURL": {Required: false, Default: "", Encoding: "string"}}},
 	{Name: "releaseDryRun", Receiver: "CliDev", FnName: "ReleaseDryRun", Args: map[string]argumentSpec{}},
+	{Name: "releasePlatforms", Receiver: "CliDev", FnName: "ReleasePlatforms", Args: map[string]argumentSpec{}},
 }
 
 func main() {

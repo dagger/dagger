@@ -96,6 +96,20 @@ func DaggerDispatch(ctx context.Context, parentJSON []byte, parentName string, f
 			fnName = ""
 		}
 		switch fnName {
+		case "Archive":
+			var parent CliDev
+			err = json.Unmarshal(parentJSON, &parent)
+			if err != nil {
+				panic(fmt.Errorf("%s: %w", "failed to unmarshal parent object", err))
+			}
+			var platform core.Platform
+			if inputArgs["platform"] != nil {
+				err = json.Unmarshal([]byte(inputArgs["platform"]), &platform)
+				if err != nil {
+					panic(fmt.Errorf("%s: %w", "failed to unmarshal input arg platform", err))
+				}
+			}
+			return (*CliDev).Archive(&parent, platform)
 		case "Binary":
 			var parent CliDev
 			err = json.Unmarshal(parentJSON, &parent)
@@ -278,6 +292,13 @@ func DaggerDispatch(ctx context.Context, parentJSON []byte, parentName string, f
 				panic(fmt.Errorf("%s: %w", "failed to unmarshal parent object", err))
 			}
 			return nil, (*CliDev).ReleaseDryRun(&parent, ctx)
+		case "ReleasePlatforms":
+			var parent CliDev
+			err = json.Unmarshal(parentJSON, &parent)
+			if err != nil {
+				panic(fmt.Errorf("%s: %w", "failed to unmarshal parent object", err))
+			}
+			return (*CliDev).ReleasePlatforms(&parent), nil
 		case "":
 			var parent CliDev
 			err = json.Unmarshal(parentJSON, &parent)
