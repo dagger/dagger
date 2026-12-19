@@ -101,6 +101,9 @@ func (c *AnthropicClient) IsRetryable(err error) bool {
 
 //nolint:gocyclo
 func (c *AnthropicClient) SendQuery(ctx context.Context, history []*LLMMessage, tools []LLMTool, opts *LLMCallOpts) (res *LLMResponse, rerr error) {
+	if err := checkReasoningNoteTail(history, true); err != nil {
+		return nil, err
+	}
 	// Stream this turn's content into per-block display spans (thinking, text
 	// response, tool-call arguments) as it arrives.
 	dp := newDisplayPhases(ctx, opts.CallDigest, tools)
@@ -248,7 +251,9 @@ func (c *AnthropicClient) SendQuery(ctx context.Context, history []*LLMMessage, 
 		case LLMMessageRoleUser:
 			messages = appendOrMerge(messages, anthropic.MessageParamRoleUser, blocks)
 		case LLMMessageRoleAssistant:
-			messages = appendOrMerge(messages, anthropic.MessageParamRoleAssistant, blocks)
+			if len(blocks) != 0 { // dropping thinking may have removed the whole turn
+				messages = appendOrMerge(messages, anthropic.MessageParamRoleAssistant, blocks)
+			}
 		default:
 			return nil, fmt.Errorf("anthropic: unexpected role %s", msg.Role)
 		}
@@ -564,6 +569,11 @@ func (c *AnthropicClient) reasoningParams(history []*LLMMessage, tools []LLMTool
 	maxTokens = clampMaxTokensToContext(maxTokens, c.endpoint.ContextWindow, history, tools)
 
 	if c.endpoint.ReasoningMode == LLMReasoningBudget {
+		// Budget thinking cannot be enabled mid-tool-loop without the
+		// original signed thinking. Resume it on the next ordinary prompt.
+		if opts != nil && opts.foreignToolTurn {
+			return anthropicReasoning{maxTokens: maxTokens}
+		}
 		budget, ok := anthropicThinkingBudgets[effort]
 		if !ok {
 			budget = anthropicDefaultThinkingBudget
