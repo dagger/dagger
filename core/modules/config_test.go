@@ -46,17 +46,17 @@ source = "./entrypoint"
 	require.Nil(t, cfg.SDK)
 }
 
-func TestParseNativeModuleManifest(t *testing.T) {
+func TestParseModuleManifestV2WithoutKind(t *testing.T) {
 	t.Parallel()
 
-	for _, entrypoint := range []string{"kind = \"native\"\n", "kind = \"native\"\nsource = \"\"\n"} {
-		cfg, err := ParseModuleConfigForFilename([]byte("name = \"ci\"\n\n[entrypoint]\n"+entrypoint), Filename)
-		require.NoError(t, err)
-		require.Equal(t, "ci", cfg.Name)
-		require.Nil(t, cfg.Entrypoint)
-		require.Equal(t, &SDK{Source: "dang"}, cfg.SDK)
-		require.True(t, cfg.NativeManifest)
-	}
+	cfg, err := ParseModuleConfigForFilename([]byte("name = \"tiny\"\n\n[entrypoint]\nsource = \"./entrypoint\"\n"), Filename)
+	require.NoError(t, err)
+	require.Equal(t, &ModuleEntrypointConfig{
+		Kind:   ModuleEntrypointKindDang,
+		Source: "./entrypoint",
+	}, cfg.Entrypoint)
+	require.Nil(t, cfg.SDK)
+	require.False(t, cfg.NativeManifest)
 }
 
 func TestParseNameOnlyModuleManifest(t *testing.T) {
@@ -344,9 +344,9 @@ func TestParseModuleManifestV2RejectsInvalidFields(t *testing.T) {
 			want: "unsupported entrypoint kind",
 		},
 		{
-			name: "missing kind",
-			cfg:  "name = \"tiny\"\n[entrypoint]\nsource = \".\"\n",
-			want: "requires entrypoint.kind",
+			name: "empty entrypoint",
+			cfg:  "name = \"tiny\"\n[entrypoint]\n",
+			want: "requires entrypoint.source; omit the [entrypoint] table for a native module",
 		},
 		{
 			name: "missing source",
@@ -354,14 +354,9 @@ func TestParseModuleManifestV2RejectsInvalidFields(t *testing.T) {
 			want: "requires entrypoint.source",
 		},
 		{
-			name: "native with source",
-			cfg:  "name = \"tiny\"\n[entrypoint]\nkind = \"native\"\nsource = \".\"\n",
-			want: "does not support entrypoint.source",
-		},
-		{
-			name: "native with dependencies",
-			cfg:  "name = \"tiny\"\n[entrypoint]\nkind = \"native\"\n[[dependencies]]\nname = \"dep\"\nsource = \"../dep\"\n",
-			want: "does not support dependencies",
+			name: "native kind",
+			cfg:  "name = \"tiny\"\n[entrypoint]\nkind = \"native\"\n",
+			want: "entrypoint kind \"native\" is not supported: omit the [entrypoint] table",
 		},
 		{
 			name: "unknown field",

@@ -149,7 +149,7 @@ func TestModuleMigrationNativeDependenciesWithoutWorkspace(t *testing.T) {
 
 func TestModuleMigrationFollowsNativeDangDependencies(t *testing.T) {
 	p := testModuleMigrationPlanner(t, map[string]string{
-		"app/dagger-module.toml": "name = \"app\"\n\n[entrypoint]\nkind = \"native\"\n",
+		"app/dagger-module.toml": "name = \"app\"\n",
 		"app/dang.toml":          "[imports.Dagger]\ndagger = \"v1.0.0-beta.32\"\n\n[imports.Dagger.modules.dep]\nsource = \"../dep\"\n",
 		"dep/dagger.json":        `{"name":"dep","sdk":"go"}`,
 	})

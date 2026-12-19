@@ -3251,13 +3251,11 @@ func (s *moduleSourceSchema) buildModuleConfig(
 		// are not the manifest's to list.
 		cfg := &modules.ModuleConfigWithUserFields{
 			ModuleConfig: modules.ModuleConfig{
-				Name:         src.ModuleOriginalName,
-				Entrypoint:   src.Entrypoint,
-				Dependencies: slices.Clone(src.ManifestDependencies),
+				Name:           src.ModuleOriginalName,
+				Entrypoint:     src.Entrypoint,
+				Dependencies:   slices.Clone(src.ManifestDependencies),
+				NativeManifest: src.NativeManifest,
 			},
-		}
-		if src.NativeManifest {
-			cfg.Entrypoint = &modules.ModuleEntrypointConfig{Kind: modules.ModuleEntrypointKindNative}
 		}
 		return cfg, nil
 	}

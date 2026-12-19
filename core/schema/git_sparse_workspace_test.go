@@ -89,7 +89,7 @@ func TestPlanGitWorkspaceFilesFetchesEveryDangConfigWithTheConfigFiles(t *testin
 	)
 	mirror, sha, oids := planTestBloblessMirror(t, map[string]string{
 		"dagger.toml":                "[modules.native]\nsource = \"./native\"\n\n[modules.entry]\nsource = \"./entry\"\n",
-		"native/dagger-module.toml":  "name = \"native\"\n\n[entrypoint]\nkind = \"native\"\n",
+		"native/dagger-module.toml":  "name = \"native\"\n",
 		nativeDang:                   "dang = \"2.5\"\n\n[imports.Dagger]\ndagger = \"v1.0.0-beta.32\"\n",
 		"entry/dagger-module.toml":   "name = \"entry\"\n\n[entrypoint]\nkind = \"dang\"\nsource = \"./entrypoint\"\n",
 		entryDang:                    "dang = \"2.1\"\n\n[imports.Dagger]\ndagger = \"v1.0.0-beta.32\"\n",

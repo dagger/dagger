@@ -278,7 +278,7 @@ func (WorkspaceSuite) TestGitWorkspaceNativeDangDependenciesWithoutItsWholeTree(
 
 	content := core.NewQuery(c).Directory().
 		WithNewFile("dagger.toml", "[modules.probe]\nsource = \".dagger/modules/probe\"\n").
-		WithNewFile(".dagger/modules/probe/dagger-module.toml", "name = \"probe\"\n\n[entrypoint]\nkind = \"native\"\n").
+		WithNewFile(".dagger/modules/probe/dagger-module.toml", "name = \"probe\"\n").
 		WithNewFile(".dagger/modules/probe/dang.toml", "[imports.Dagger]\ndagger = \"v1.0.0-beta.32\"\n\n[imports.Dagger.modules.dep]\nsource = \"../dep\"\n").
 		WithNewFile(".dagger/modules/probe/main.dang", "type Probe {\n  hello: String! {\n    \"hello from \" + dep.name\n  }\n}\n").
 		WithNewFile(".dagger/modules/dep/dagger.json", `{"name":"dep","sdk":{"source":"dang"}}`).

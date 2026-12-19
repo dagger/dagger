@@ -77,14 +77,11 @@ func parseCurrentModuleConfigTOML(src []byte) (*ModuleConfigWithUserFields, erro
 		return nil, fmt.Errorf("failed to decode module config: %w", err)
 	}
 
-	if slices.Equal(tree.Keys(), []string{"name"}) {
-		tree.Set("entrypoint.kind", string(ModuleEntrypointKindNative))
-	}
-
-	// The entrypoint table selects the manifest version 2 format. The format has
+	// The entrypoint table selects the manifest version 2 format, and so does a
+	// manifest with only a name, which declares a native module. The format has
 	// no version key. See config_fat_manifest.go for the transitional rule that
 	// keeps a manifest with a runtime and dependencies on the pre-v2 format.
-	if selectModuleManifestFormat(tree) == moduleManifestFormatV2 {
+	if slices.Equal(tree.Keys(), []string{"name"}) || selectModuleManifestFormat(tree) == moduleManifestFormatV2 {
 		return parseModuleManifestV2TOML(tree)
 	}
 
@@ -126,21 +123,23 @@ func parseModuleManifestV2TOML(tree *toml.Tree) (*ModuleConfigWithUserFields, er
 	if strings.TrimSpace(manifest.Name) == "" {
 		return nil, fmt.Errorf("%s manifest version 2 requires name", Filename)
 	}
+	native := !tree.Has("entrypoint")
+	hasSource := strings.TrimSpace(manifest.Entrypoint.Source) != ""
 	switch manifest.Entrypoint.Kind {
-	case ModuleEntrypointKindDang, ModuleEntrypointKindNative:
+	case ModuleEntrypointKindDang:
 	case "":
-		return nil, fmt.Errorf("%s manifest version 2 requires entrypoint.kind", Filename)
+		if !native && !hasSource {
+			return nil, fmt.Errorf("%s entrypoint requires entrypoint.source; omit the [entrypoint] table for a native module", Filename)
+		}
+		if hasSource {
+			manifest.Entrypoint.Kind = ModuleEntrypointKindDang
+		}
+	case "native":
+		return nil, fmt.Errorf("%s entrypoint kind %q is not supported: omit the [entrypoint] table for a native module", Filename, manifest.Entrypoint.Kind)
 	default:
 		return nil, fmt.Errorf("%s manifest version 2 has unsupported entrypoint kind %q", Filename, manifest.Entrypoint.Kind)
 	}
-	native := manifest.Entrypoint.Kind == ModuleEntrypointKindNative
-	hasSource := strings.TrimSpace(manifest.Entrypoint.Source) != ""
-	switch {
-	case native && hasSource:
-		return nil, fmt.Errorf("%s entrypoint kind %q does not support entrypoint.source", Filename, ModuleEntrypointKindNative)
-	case native && tree.Has("dependencies"):
-		return nil, fmt.Errorf("%s entrypoint kind %q does not support dependencies: declare them in dang.toml", Filename, ModuleEntrypointKindNative)
-	case !native && !hasSource:
+	if !native && !hasSource {
 		return nil, fmt.Errorf("%s manifest version 2 requires entrypoint.source", Filename)
 	}
 
@@ -214,13 +213,18 @@ func MarshalModuleConfigForFormat(modCfg *ModuleConfigWithUserFields, format Con
 	case ConfigFormatCurrent:
 		var buf bytes.Buffer
 		encoder := toml.NewEncoder(&buf).Order(toml.OrderPreserve)
-		if modCfg.Entrypoint != nil {
+		switch {
+		case modCfg.NativeManifest:
+			err = encoder.Encode(&struct {
+				Name string `toml:"name"`
+			}{modCfg.Name})
+		case modCfg.Entrypoint != nil:
 			err = encoder.Encode(&ModuleManifestV2{
 				Name:         modCfg.Name,
 				Entrypoint:   *modCfg.Entrypoint,
 				Dependencies: currentModuleConfigDependencies(modCfg.Dependencies),
 			})
-		} else {
+		default:
 			err = encoder.Encode(newCurrentModuleConfigWithUserFields(modCfg))
 		}
 		out = buf.Bytes()
@@ -272,7 +276,7 @@ type ModuleConfig struct {
 	// Paths to explicitly include from the module, relative to the configuration file.
 	Include []string `json:"include,omitempty"`
 
-	// NativeManifest reports a native entrypoint: dang.toml declares the dependencies.
+	// NativeManifest reports a native module: dang.toml declares the dependencies.
 	NativeManifest bool `json:"-"`
 
 	// The modules this module depends on.

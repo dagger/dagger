@@ -12,7 +12,7 @@ Use Dang to orchestrate containers and services or work with workspace files. Fo
 
 ## Create a module
 
-Use the Dagger CLI and engine v1.0.0-beta.33 or later for the [native manifest](#native-manifest). Dang needs no separate toolchain.
+The engine runs a module with a [native manifest](#native-manifest) directly. Dang needs no separate toolchain.
 
 Run the commands from the root of a Git repository. In an existing workspace, start beside the active `dagger.toml`. The first install creates this file if it's missing.
 
@@ -71,13 +71,10 @@ dagger.lock                       # generated workspace lockfile
 
 Commit all five files. There are no downloaded language packages or build artifacts to ignore. Dagger records resolved Git references and image pins in `dagger.lock`. Commit updates to it alongside the changes that use them.
 
-The native entrypoint tells the engine to run the module's Dang source with its built-in interpreter. These files show the result of initialization on Dagger v1.0.0-beta.34.
+A manifest with only a name tells the engine to run the module's Dang source with its built-in interpreter.
 
 ```toml title=".dagger/modules/my-ci/dagger-module.toml"
 name = "my-ci"
-
-[entrypoint]
-kind = "native"
 ```
 
 The SDK records the Dang language version and the [required Dagger version](#engine-version) in a separate file.
@@ -736,7 +733,7 @@ dagger sdk scope list --sdk=dang --is-module
 dagger generate -y
 ```
 
-For each native module, the SDK manages the name and entrypoint in `dagger-module.toml`. It writes the language version, required Dagger version and dependencies to `dang.toml`. Manage dependencies through the scope in `dagger.toml` because generation replaces the entire dependency list. There are no generated client files.
+For each native module, the SDK manages the name in `dagger-module.toml`. It writes the language version, required Dagger version and dependencies to `dang.toml`. Manage dependencies through the scope in `dagger.toml` because generation replaces the entire dependency list. There are no generated client files.
 
 The SDK writes the starter only when `dagger-module.toml` is missing. Keep the manifest alongside `main.dang` to preserve edits.
 
@@ -752,9 +749,9 @@ In `dang.toml`, `dagger` under `[imports.Dagger]` selects the Dagger API version
 
 ## Native manifest
 
-Dang SDK v1.1.0 generates a native manifest for modules that require Dagger v1.0.0-beta.33 or later. The engine loads the module directory directly. A native manifest has no `entrypoint.source`, `include` or `[[dependencies]]`. It requires a sibling `dang.toml` with a concrete Dagger version. Generation removes `dagger.json` even with `fat` enabled.
+A native module manifest sets only `name`. It has no `[entrypoint]` table, `include` or `[[dependencies]]`. It requires a sibling `dang.toml` with a concrete Dagger version. The engine loads the module directory directly. Generation removes `dagger.json` even with `fat` enabled.
 
-Modules targeting earlier versions use the same built-in interpreter through `[runtime]`. For example, initialization on v1.0.0-beta.32 produces this manifest.
+A module can also use the same built-in interpreter through `[runtime]`. For example, initialization on v1.0.0-beta.32 produces this manifest.
 
 ```toml title=".dagger/modules/my-ci/dagger-module.toml"
 name = "my-ci"
@@ -766,9 +763,9 @@ source = "dang"
 
 For this form, the SDK writes dependencies as `[[dependencies]]` in `dagger-module.toml`. The `fat` setting controls whether generation writes or removes `dagger.json`. A concrete Dagger version in an optional `dang.toml` takes precedence over `engineVersion`. Without an explicit language version, a requirement of v1.0.0-beta.28 or later selects Dang 2.5.
 
-Regeneration converts a `[runtime]` module to the native form when it requires v1.0.0-beta.33 or later. It writes the Dagger requirement and the scope's configured dependencies to `dang.toml`. The SDK keeps `[runtime]` if the manifest sets `source` or `disableDefaultFunctionCaching`, or if `include` reaches outside the module directory (for example, `../shared/**`).
+Regeneration can convert a `[runtime]` module to the native form. It writes the Dagger requirement and the scope's configured dependencies to `dang.toml`. The SDK keeps `[runtime]` if the manifest sets `source` or `disableDefaultFunctionCaching`, or if `include` reaches outside the module directory (for example, `../shared/**`).
 
-A separate [entrypoint of kind `dang`](../config-files/dagger-module-toml.mdx) names an entrypoint source. Its own `dang.toml` can supply dependencies for the entrypoint alongside those in the manifest. These dependencies are visible only to the entrypoint. Declaring the same name in both files is an error.
+A separate [`[entrypoint]` table](../config-files/dagger-module-toml.mdx) names an entrypoint source. Its own `dang.toml` can supply dependencies for the entrypoint alongside those in the manifest. These dependencies are visible only to the entrypoint. Declaring the same name in both files is an error.
 
 ## Workspace inputs
 

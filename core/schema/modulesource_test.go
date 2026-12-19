@@ -496,8 +496,8 @@ func TestDangSDKVersionMutations(t *testing.T) {
 	}
 }
 
-// A native module is written back as a version 2 manifest with a native
-// entrypoint, and stops being native when its SDK changes away from Dang.
+// A native module is written back as a manifest with only a name, and stops
+// being native when its SDK changes away from Dang.
 func TestNativeManifestModuleSource(t *testing.T) {
 	ctx, s, src := versionMutationSource(t, nil)
 	src.NativeManifest = true
@@ -509,7 +509,7 @@ func TestNativeManifestModuleSource(t *testing.T) {
 	require.NoError(t, err)
 	out, err := modules.MarshalModuleConfigForFilename(cfg, modules.Filename)
 	require.NoError(t, err)
-	require.Equal(t, "name = \"tiny\"\n\n[entrypoint]\n  kind = \"native\"\n", string(out))
+	require.Equal(t, "name = \"tiny\"\n", string(out))
 
 	got, err = s.moduleSourceWithSDK(ctx, src, struct{ Source string }{""})
 	require.NoError(t, err)

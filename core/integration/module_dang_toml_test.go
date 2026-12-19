@@ -533,19 +533,19 @@ func withDevEngineVersion(ctx context.Context, t *testctx.T, c *dagger.Client, v
 	}
 }
 
-// A module whose manifest has a native entrypoint runs on the Dang SDK. Its
+// A module whose manifest has no entrypoint runs natively on the Dang SDK. Its
 // dang.toml declares its Dagger version and, under that import, the modules it
 // depends on, which its code calls by name. Its main object is the type named
 // after it, whatever type comes first.
 func (DangSuite) TestNativeModule(ctx context.Context, t *testctx.T) {
 	c := connect(ctx, t)
-	const manifest = "name = \"ci\"\n\n[entrypoint]\nkind = \"native\"\n"
+	const manifest = "name = \"ci\"\n"
 
 	gitDaemon, repoURL := gitService(ctx, t, c, core.NewQuery(c).Directory().
-		WithNewFile("greeter/dagger-module.toml", "name = \"greeter\"\n\n[entrypoint]\nkind = \"native\"\n").
+		WithNewFile("greeter/dagger-module.toml", "name = \"greeter\"\n").
 		WithNewFile("greeter/dang.toml", "[imports.Dagger]\ndagger = \"v1.0.0-beta.32\"\n\n[imports.Dagger.modules.word]\nsource = \"../word\"\n").
 		WithNewFile("greeter/main.dang", "type Greeter {\n  hello: String! {\n    word.value\n  }\n}\n").
-		WithNewFile("word/dagger-module.toml", "name = \"word\"\n\n[entrypoint]\nkind = \"native\"\n").
+		WithNewFile("word/dagger-module.toml", "name = \"word\"\n").
 		WithNewFile("word/dang.toml", "[imports.Dagger]\ndagger = \"v1.0.0-beta.32\"\n").
 		WithNewFile("word/main.dang", "type Word {\n  value: String! {\n    \"hello\"\n  }\n}\n"))
 	gitHost, err := gitDaemon.Hostname(ctx)
