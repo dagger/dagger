@@ -6444,6 +6444,16 @@ func (r *ContainerRegistryAuthProvider) MarshalJSON() ([]byte, error) {
 	return json.Marshal(id)
 }
 
+// The dedicated socket of this host provider. Custom providers cannot expose their underlying socket.
+func (r *ContainerRegistryAuthProvider) Socket() *Socket {
+	q := r.query.Select("socket")
+
+	return &Socket{
+		query:     q,
+		refetchID: true,
+	}
+}
+
 // AsNode returns this ContainerRegistryAuthProvider as a Node.
 // This is a local type conversion — no GraphQL call.
 func (r *ContainerRegistryAuthProvider) AsNode() Node {
@@ -12172,6 +12182,16 @@ func (r *GitHTTPAuthProvider) MarshalJSON() ([]byte, error) {
 	return json.Marshal(id)
 }
 
+// The dedicated socket of this host provider. Custom providers cannot expose their underlying socket.
+func (r *GitHTTPAuthProvider) Socket() *Socket {
+	q := r.query.Select("socket")
+
+	return &Socket{
+		query:     q,
+		refetchID: true,
+	}
+}
+
 // AsNode returns this GitHTTPAuthProvider as a Node.
 // This is a local type conversion — no GraphQL call.
 func (r *GitHTTPAuthProvider) AsNode() Node {
@@ -13757,6 +13777,16 @@ func (r *Host) MarshalJSON() ([]byte, error) {
 		return nil, err
 	}
 	return json.Marshal(id)
+}
+
+// The current client's git-auth and registry-auth sockets. Only give these endpoints to trusted code. Each endpoint can read credentials from its host provider.
+func (r *Host) Providers() *Service {
+	q := r.query.Select("providers")
+
+	return &Service{
+		query:     q,
+		refetchID: true,
+	}
 }
 
 // HostServiceOpts contains options for Host.Service

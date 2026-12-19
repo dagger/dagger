@@ -2865,6 +2865,11 @@ type Container implements Exportable & Node & Syncer {
 type ContainerRegistryAuthProvider implements Node {
   """A unique identifier for this ContainerRegistryAuthProvider."""
   id: ID!
+
+  """
+  The dedicated socket of this host provider. Custom providers cannot expose their underlying socket.
+  """
+  socket: Socket! @reevaluate
 }
 
 """Reflective module API provided to functions at runtime."""
@@ -4521,6 +4526,11 @@ type GitCommit implements Node {
 type GitHTTPAuthProvider implements Node {
   """A unique identifier for this GitHTTPAuthProvider."""
   id: ID!
+
+  """
+  The dedicated socket of this host provider. Custom providers cannot expose their underlying socket.
+  """
+  socket: Socket! @reevaluate
 }
 
 """How a Git push updated the remote ref."""
@@ -4998,6 +5008,13 @@ type HealthcheckConfig implements Node {
 type Host implements Node {
   """A unique identifier for this Host."""
   id: ID!
+
+  """
+  The current client's git-auth and registry-auth sockets. Only give these
+  endpoints to trusted code. Each endpoint can read credentials from its host
+  provider.
+  """
+  providers: Service! @reevaluate
 
   """Accesses a directory on the host."""
   directory(
