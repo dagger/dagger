@@ -11,6 +11,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -31,6 +32,7 @@ import (
 	bkconfig "github.com/dagger/dagger/internal/buildkit/cmd/buildkitd/config"
 	"github.com/dagger/dagger/internal/testutil"
 	"github.com/dagger/testctx"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/sync/errgroup"
 
@@ -2768,5 +2770,100 @@ grep -q 'var versionAnnotation = ocispecs.AnnotationVersion + "-test"' /app/.dag
 			})
 		}
 		require.NoError(t, eg.Wait())
+	})
+
+	// A function that returns a list of lists must return the same items on
+	// the first call, on a repeat call from the engine's own memory and on a
+	// call after a restart, from what the first engine saved. Every item
+	// differs from every other, so an item answered with another's value
+	// shows. The module returns lists of lists of strings, of its own objects
+	// and of core files, an owner that holds lists of its own objects, which
+	// hold core files, and a list of collections. The SDK reads the owner's
+	// list of lists and each collection, from what the engine sends back.
+	t.Run("a list of lists a module returns keeps its items across a repeat call and a restart", func(ctx context.Context, t *testctx.T) {
+		c := connect(ctx, t)
+		stateKey := "persist-nested-list-state-" + rand.Text()
+		opts := snapshotTestOptions(ctx, t)
+
+		// The methods that the SDK runs take the step, which the answer echoes,
+		// so that each step runs them in the SDK on what the engine sends back,
+		// and the owner and the collections are read through the cache.
+		type read struct{ name, query, want string }
+		reads := func(step string) []read {
+			return []read{
+				{"strings", `{ strs }`, `{"strs": [["a", "b"], ["c"]]}`},
+				{"module objects", `{ objs { name } }`, `{"objs": [[{"name": "a"}, {"name": "b"}], [{"name": "c"}]]}`},
+				{"core files", `{ files { name contents } }`, `{"files": [[{"name": "a.txt", "contents": "a"}, {"name": "b.txt", "contents": "b"}], [{"name": "c.txt", "contents": "c"}]]}`},
+				{"an owner's list of objects", `{ owner { pairs { name file { contents } } } }`, `{"owner": {"pairs": [{"name": "p", "file": {"contents": "P"}}, {"name": "q", "file": {"contents": "Q"}}]}}`},
+				{"an owner's list of lists of objects, read by the SDK", fmt.Sprintf(`{ owner { describe(step: %q) } }`, step), fmt.Sprintf(`{"owner": {"describe": "%s: a:A,b:B|c:C"}}`, step)},
+				// A collection's stored list has the name of its list operation.
+				// The operation is read first on one list of collections, so
+				// that the SDK's conversion of the stored list comes after it,
+				// and second on the other, so that it comes before.
+				{"a collection's list operation, first", `{ colls { list { name } } }`, `{"colls": [{"list": [{"name": "a"}, {"name": "b"}]}, {"list": [{"name": "c"}]}]}`},
+				{"collections, read by the SDK", fmt.Sprintf(`{ colls { joined(step: %q) } }`, step), fmt.Sprintf(`{"colls": [{"joined": "%[1]s: a,b / stored-ab"}, {"joined": "%[1]s: c / stored-c"}]}`, step)},
+				{"collections read by the SDK, first", fmt.Sprintf(`{ colls2 { joined(step: %q) } }`, step), fmt.Sprintf(`{"colls2": [{"joined": "%s: x,y / stored-xy"}]}`, step)},
+				{"a collection's list operation, second", `{ colls2 { list { name } } }`, `{"colls2": [{"list": [{"name": "x"}, {"name": "y"}]}]}`},
+			}
+		}
+		// Each read is a new session, so a repeat is answered by the cache,
+		// not by the session's own state. A failed read is reported with the
+		// others, so one run shows every function at every step.
+		readAll := func(step string, client *dagger.Client) {
+			t.Helper()
+			for _, read := range reads(step) {
+				out, err := moduleFixture(t, client, "go/nested-lists").
+					WithEnvVariable("CACHE_BUST", rand.Text()).
+					With(daggerQueryAt(".", read.query)).
+					Stdout(ctx)
+				var execErr *core.ExecError
+				if errors.As(err, &execErr) {
+					err = fmt.Errorf("%w\nstderr: %s", err, execErr.Stderr)
+				}
+				if !assert.NoError(t, err, "%s: %s", step, read.name) {
+					continue
+				}
+				assert.JSONEq(t, read.want, out, "%s: %s", step, read.name)
+			}
+		}
+		// logItems prints the call of every item the engine holds: the
+		// function it came from, its position and its receiver.
+		logItems := func(step string, svc *core.Service) {
+			t.Helper()
+			rows := readSnapshotRows(ctx, t, c, svc)
+			ids := make([]uint64, 0, len(rows))
+			for id := range rows {
+				ids = append(ids, id)
+			}
+			sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
+			for _, id := range ids {
+				call := rows[id].Call
+				if call == nil || call.Nth == 0 || (call.Field != "strs" && call.Field != "objs" && call.Field != "files" && call.Field != "pairs" && call.Field != "grid" && call.Field != "colls" && call.Field != "colls2") {
+					continue
+				}
+				var receiver uint64
+				if call.Receiver != nil {
+					receiver = call.Receiver.ResultID
+				}
+				typ, err := json.Marshal(call.Type)
+				require.NoError(t, err)
+				t.Logf("%s: result %d is item %d of %s, type %s, receiver result %d", step, id, call.Nth, call.Field, typ, receiver)
+			}
+		}
+
+		upstreamSvcA, engineSvcA, engineClientA := startEngine(c, ctx, t, stateKey, opts...)
+		t.Cleanup(func() { stopEngine(ctx, t, upstreamSvcA, engineSvcA, engineClientA) })
+		readAll("first call", engineClientA)
+		readAll("repeat call", engineClientA)
+		logItems("before the restart", upstreamSvcA)
+		stopEngine(ctx, t, upstreamSvcA, engineSvcA, engineClientA)
+		upstreamSvcA = nil
+		engineSvcA = nil
+		engineClientA = nil
+
+		upstreamSvcB, engineSvcB, engineClientB := startEngine(c, ctx, t, stateKey, opts...)
+		t.Cleanup(func() { stopEngine(ctx, t, upstreamSvcB, engineSvcB, engineClientB) })
+		readAll("call after the restart", engineClientB)
+		logItems("after the restart", upstreamSvcB)
 	})
 }

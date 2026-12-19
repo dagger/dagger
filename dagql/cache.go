@@ -453,7 +453,12 @@ type persistedEdge struct {
 // 28: a module source holds its .env user defaults as a session secret's
 // handle, never the lines (core.ModuleSource.UserDefaults). Older stores
 // hold sources with the lines in them, so they are wiped on import.
-const cachePersistenceSchemaVersion = "28"
+//
+// 29: a list a module returns is saved with its items inline, and an item
+// that holds no result of its own has no row. An older store holds a row for
+// each item, and at the second level of a list of lists those rows hold the
+// items of the wrong positions, so older stores are wiped on import.
+const cachePersistenceSchemaVersion = "29"
 
 // blobBackedStoreFormat names the format a blob-backed cache saves its stored
 // records in (encodeStoredRow), on top of the schema: it saves in a format of
@@ -5683,16 +5688,27 @@ func (r Result[T]) NthValue(ctx context.Context, nth int) (ret AnyResult, rerr e
 		return nil, fmt.Errorf("load %dth value from %T: current dagql cache: %w", nth, self, err)
 	}
 	if child := detached.cacheSharedResult(); child != nil {
+		// The borrow belongs to this read. The item is shared by every reader
+		// of the list, so nothing is stored on it.
 		if binding, ok := UnwrapAs[HasPartHostBinding](detached); ok {
-			child.inlineBorrow = binding.PartHostBinding()
+			req.inlineBorrow = binding.PartHostBinding()
 		}
-		if child.inlineBorrow == nil {
-			if _, list := UnwrapAs[Enumerable](detached); list {
-				host := cache.partHostFor(r.shared)
-				if r.shared.inlineBorrow != nil {
-					host = r.shared.inlineBorrow
+		if req.inlineBorrow == nil && child.inlineBorrow == nil {
+			// An item of a module's list that holds results stays inline in
+			// the list, and its attach hook ran when the list was attached,
+			// so its row borrows the list's value and the cache doesn't run
+			// the hook again. A present optional is looked through.
+			item, present := detached.DerefValue()
+			if present && item != nil {
+				_, list := UnwrapAs[Enumerable](item)
+				_, moduleList := any(self).(DynamicResultArrayOutput)
+				if list || (moduleList && holdsResults(item)) {
+					host := cache.partHostFor(r.shared)
+					if r.shared.inlineBorrow != nil {
+						host = r.shared.inlineBorrow
+					}
+					req.inlineBorrow = host.at(host.path.Field("items").Index(nth - 1))
 				}
-				child.inlineBorrow = host.at(host.path.Field("items").Index(nth - 1))
 			}
 		}
 	}
@@ -8923,13 +8939,35 @@ func (c *Cache) initCompletedResult(ctx context.Context, resolver TypeResolver, 
 
 			resWasCacheBacked = true
 		} else {
-			if source := oc.val.cacheSharedResult(); source != nil && source.inlineBorrow != nil {
-				if err := c.validateInlineBorrow(source.inlineBorrow, req, oc.val); err != nil {
+			borrow := req.inlineBorrow
+			if source := oc.val.cacheSharedResult(); borrow == nil && source != nil {
+				borrow = source.inlineBorrow
+			}
+			if borrow != nil {
+				if err := c.validateInlineBorrow(borrow, req, oc.val); err != nil {
 					return err
 				}
-				oc.res.inlineBorrow = source.inlineBorrow
+				oc.res.inlineBorrow = borrow
 			}
-			oc.res.self = oc.val.Unwrap()
+			rowSelf := oc.val.Unwrap()
+			var rowReference HasResultReference
+			if req.ListItem {
+				// A list item's row gets its own copy of the list's inline
+				// item, and the copy's reference to its own row is set here,
+				// before the row is published and only because the row is new.
+				rowSelf, rowReference = listItemRowValue(rowSelf)
+			}
+			oc.res.self = rowSelf
+			if rowReference != nil {
+				// The reference is the row itself, as the plain value an
+				// optional item holds, and not through the optional that its
+				// declared type gives the item.
+				reference := decodedResultReference(oc.res, oc.val)
+				if plain, ok := reference.DerefValue(); ok && plain != nil {
+					reference = plain
+				}
+				rowReference.InitializeResultReference(reference)
+			}
 			oc.res.payloadBytes.Store(cachePayloadBytes(oc.res.self))
 			if shared := oc.val.cacheSharedResult(); shared != nil {
 				if frame := shared.loadResultCall(); frame != nil {
@@ -9600,8 +9638,11 @@ func AttachmentResolverServer(ctx context.Context) *Server {
 }
 
 func (c *Cache) attachDependencyResults(ctx context.Context, sessionID string, resolver TypeResolver, parent *sharedResult, val AnyResult) error {
-	if parent == nil || val == nil || parent.inlineBorrow != nil {
+	if parent == nil || val == nil {
 		return nil
+	}
+	if parent.inlineBorrow != nil {
+		return c.retainBorrowedHeldResults(ctx, parent, val)
 	}
 	withKinds, hasKinds := UnwrapAs[HasDependencyResultsKinds](val)
 	withDeps, hasDeps := UnwrapAs[HasDependencyResults](val)
@@ -9692,6 +9733,37 @@ func (c *Cache) attachDependencyResults(ctx context.Context, sessionID string, r
 		c.captureSessionResultInstallSpan(ctx, sessionID, dep)
 	}
 
+	return nil
+}
+
+// retainBorrowedHeldResults adds the explicit dependency edges of a row that
+// borrows its value from its host's inline value (inlineBorrow). The host ran
+// the value's attach hook and owns what it returned, so the hook does not run
+// for the row. The row's record names the results its value holds, though, and
+// a record may name only direct dependencies of its row, so the row depends on
+// each result the value reports (HasHeldResults). A borrowed value that does not
+// report any holds nothing the row has to depend on. The row of a present
+// optional item is the item's own row seen through its optional, so the report
+// is the item's.
+func (c *Cache) retainBorrowedHeldResults(ctx context.Context, row *sharedResult, val AnyResult) error {
+	if row.id == 0 {
+		return nil
+	}
+	item, present := val.DerefValue()
+	if !present || item == nil {
+		return nil
+	}
+	held, ok := UnwrapAs[HasHeldResults](item)
+	if !ok {
+		return nil
+	}
+	deps := held.HeldResults()
+	if len(deps) == 0 {
+		return nil
+	}
+	if err := c.addExplicitDependencies(ctx, Result[Typed]{shared: row}, deps, "borrowed_held_result"); err != nil {
+		return fmt.Errorf("retain the results held by borrowed row %d: %w", row.id, err)
+	}
 	return nil
 }
 
