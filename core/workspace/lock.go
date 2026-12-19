@@ -185,6 +185,17 @@ func LockfileMergeConflictError(err error) error {
 	return nil
 }
 
+// LockfileInvalidEntryError turns an invalid entry in a lockfile of the
+// supported version into actionable guidance, so that its other pins are not
+// discarded. It returns nil for all other parse errors.
+func LockfileInvalidEntryError(err error) error {
+	var entryErr *lockfile.InvalidEntryError
+	if !errors.As(err, &entryErr) {
+		return nil
+	}
+	return fmt.Errorf("workspace lockfile contains an invalid entry; fix or remove the line before running Dagger: %w", entryErr)
+}
+
 // NewLock returns an empty workspace lock.
 func NewLock() *Lock {
 	return &Lock{file: lockfile.New()}

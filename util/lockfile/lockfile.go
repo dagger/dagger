@@ -80,6 +80,21 @@ func (err *UnsupportedVersionError) IsNewer() bool {
 	return versionErr == nil && supportedErr == nil && version > supported
 }
 
+// InvalidEntryError reports a line that does not parse as an entry in a lockfile
+// of a supported version.
+type InvalidEntryError struct {
+	Line int
+	Err  error
+}
+
+func (err *InvalidEntryError) Error() string {
+	return fmt.Sprintf("lockfile line %d: %v", err.Line, err.Err)
+}
+
+func (err *InvalidEntryError) Unwrap() error {
+	return err.Err
+}
+
 // New returns an empty lockfile.
 func New() *Lockfile {
 	return &Lockfile{entries: map[tupleKey]lockEntry{}}
@@ -117,7 +132,7 @@ func Parse(data []byte) (*Lockfile, error) {
 
 		entry, err := parseEntry([]byte(line), version)
 		if err != nil {
-			return nil, fmt.Errorf("lockfile line %d: %w", i+1, err)
+			return nil, &InvalidEntryError{Line: i + 1, Err: err}
 		}
 		lock.entries[entryKey(entry.namespace, entry.operation, entry.inputsJSON)] = entry
 	}

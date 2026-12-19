@@ -181,6 +181,17 @@ func TestLockfileMergeConflictError(t *testing.T) {
 	require.NoError(t, LockfileMergeConflictError(err))
 }
 
+func TestLockfileInvalidEntryError(t *testing.T) {
+	_, err := ParseLock([]byte("[[\"version\",\"2\"]]\n[\"\",\"oci-sha\"]"))
+	require.EqualError(t, LockfileInvalidEntryError(err),
+		"workspace lockfile contains an invalid entry; fix or remove the line before running Dagger: "+
+			"lockfile line 2: invalid tuple length 2: expected 4 for lockfile version 2",
+	)
+
+	_, err = ParseLock([]byte(`[["version","1"]]`))
+	require.NoError(t, LockfileInvalidEntryError(err))
+}
+
 func TestEntries(t *testing.T) {
 	lock := NewLock()
 	inputs := []any{"alpine:latest", "linux/amd64"}

@@ -1208,6 +1208,9 @@ func (s *workspaceSchema) workspaceMigrationLegacyLockMoves(
 			if conflictErr := workspace.LockfileMergeConflictError(err); conflictErr != nil {
 				return nil, conflictErr
 			}
+			if entryErr := workspace.LockfileInvalidEntryError(err); entryErr != nil {
+				return nil, entryErr
+			}
 			slog.WarnContext(ctx, "invalid legacy workspace lockfile; deleting it", "path", sourcePath, "error", err)
 			data = nil
 		}
