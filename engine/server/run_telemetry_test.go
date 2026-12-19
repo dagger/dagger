@@ -611,6 +611,51 @@ func TestRunCopyDeliversAFrameThatReachesTheStoreAfterTheCallThatReferencesIt(t 
 	require.Empty(t, cp.pending)
 }
 
+// A frame the store cannot serve is asked for again only when the rows that
+// could carry it change, not at each step for as long as it is missing: a frame
+// that is absent, and one whose span carries a frame that does not decode, would
+// otherwise be read again by each step of a run that goes on.
+func TestRunCopyAsksForAMissingFrameAgainOnlyWhenItsRowsChange(t *testing.T) {
+	e := newRunCopyEnv(t)
+	cp := e.copier()
+	garbled := func(spanID trace.SpanID) {
+		e.emit(rcSpan{id: spanID, parent: rcRunCall, name: "garbled", ended: true, attrs: []attribute.KeyValue{
+			attribute.String(telemetry.DagCallAttr, "not a frame"),
+			attribute.String(telemetry.DagDigestAttr, "xxh3:garbled"),
+		}})
+	}
+	want := func(digests ...string) {
+		for _, digest := range digests {
+			cp.pending[digest] = struct{}{}
+		}
+		cp.pendingAdded = true
+		require.NoError(t, cp.postFrames(t.Context()))
+	}
+
+	garbled(trace.SpanID{0xe1})
+	want("xxh3:absent", "xxh3:garbled")
+	require.Equal(t, 2, cp.framesAsked, "both are asked for the first time")
+
+	want("xxh3:another")
+	require.Equal(t, 3, cp.framesAsked, "only the frame wanted since is asked for, though the others are still missing")
+
+	e.emit(rcSpan{id: trace.SpanID{0xe2}, parent: rcRunCall, name: "unrelated", ended: true})
+	want()
+	require.Equal(t, 3, cp.framesAsked, "a store that gained rows that carry none of them changes none of the answers")
+
+	garbled(trace.SpanID{0xe1})
+	want()
+	require.Equal(t, 4, cp.framesAsked, "a newer snapshot of the span that carries a frame is asked for again")
+
+	body, digest := serverCallPayload(t, "absent", "now")
+	e.payload(body, digest)
+	cp.pending[digest] = struct{}{}
+	cp.asked[digest] = [2]int64{}
+	want()
+	require.Equal(t, 5, cp.framesAsked, "a frame whose payload reached the store is asked for again, and delivered")
+	require.Contains(t, e.deliveredFrames(), digest)
+}
+
 // The copy asks for the frames of the calls that its copied spans name, which is
 // what they carry as dagger.io/dag.digest, and for nothing else: not the frame
 // of the run's own call, which is not copied, and not the profile's operation

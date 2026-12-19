@@ -45,8 +45,9 @@ import (
 // call frame among them, and lines of about 120 bytes, one waiter's copy of a
 // run at these limits took 1 to 2 CPU seconds and 70 to 100 MiB of heap while
 // it ran, and posted 40 to 60 MiB of telemetry to the waiter's session. A run
-// whose copied calls name frames that never reach its store took about six
-// times the CPU.
+// whose copied calls name frames that never reach its store costs no more: the
+// copy asks for such a frame once, and again only when the rows that could
+// carry it change (postFrames).
 var (
 	runCopyMaxSpans    = 20_000
 	runCopyMaxLogBytes = int64(16 << 20)
@@ -182,6 +183,24 @@ func (c *runCopy) run() {
 	defer cp.db.Close()
 	cut := cp.loop(c.ctx)
 	cp.end(c.ctx, cut)
+	cp.report(cut)
+}
+
+// report logs what the copy held when it ended. A copy that ended with frames
+// still pending, or at its limit, is logged as a notice, since it shows less
+// than the run did.
+func (cp *runCopier) report(cut bool) {
+	args := []any{
+		"waiterSession", cp.c.waiterSession, "runSession", cp.c.src.sessionID,
+		"spans", cp.nSpans, "logBytes", cp.nLogBytes,
+		"framesDelivered", len(cp.delivered), "framesPending", len(cp.pending), "framesAsked", cp.framesAsked,
+		"capped", cp.capped, "cut", cut,
+	}
+	if len(cp.pending) > 0 || cp.capped {
+		slog.Info("the copy of a run's telemetry ended short of the run", args...)
+		return
+	}
+	slog.Debug("the copy of a run's telemetry ended", args...)
 }
 
 // runCopier is what a copy reads, rewrites and posts with.
@@ -208,6 +227,13 @@ type runCopier struct {
 	delivered    map[string]struct{}
 	pendingAdded bool
 	lastFrameHW  clientdb.HighWater
+	// asked holds, for each frame the store could not serve when the copy asked
+	// for it, the rows that carried it then (clientdb.DB.CallRows). The store
+	// answers from those rows alone, so the copy asks for the frame again only
+	// when they have changed, and not at each step for as long as the frame is
+	// missing. framesAsked counts the frames the copy asked for.
+	asked       map[string][2]int64
+	framesAsked int
 
 	nSpans    int
 	nLogBytes int64
@@ -454,6 +480,9 @@ func (cp *runCopier) postFrames(ctx context.Context) error {
 	}
 	roots := make([]string, 0, len(cp.pending))
 	for digest := range cp.pending {
+		if rows, tried := cp.asked[digest]; tried && rows == cp.frameRows(digest, hw) {
+			continue
+		}
 		roots = append(roots, digest)
 	}
 	known := make([]string, 0, len(cp.delivered))
@@ -465,9 +494,14 @@ func (cp *runCopier) postFrames(ctx context.Context) error {
 		return fmt.Errorf("read the frames of copied calls: %w", err)
 	}
 	cp.pendingAdded, cp.lastFrameHW = false, hw
+	cp.framesAsked += len(roots)
 	for _, digest := range missing {
 		if _, done := cp.delivered[digest]; !done {
 			cp.pending[digest] = struct{}{}
+			if cp.asked == nil {
+				cp.asked = map[string][2]int64{}
+			}
+			cp.asked[digest] = cp.frameRows(digest, hw)
 		}
 	}
 	if len(rows) == 0 {
@@ -482,6 +516,13 @@ func (cp *runCopier) postFrames(ctx context.Context) error {
 		delete(cp.pending, digest)
 	}
 	return nil
+}
+
+// frameRows is the rows of the run's store that carry a call's frame within the
+// cut.
+func (cp *runCopier) frameRows(digest string, hw clientdb.HighWater) [2]int64 {
+	spanRow, logRow := cp.db.CallRows(digest, hw)
+	return [2]int64{spanRow, logRow}
 }
 
 func payloadDigests(out []*logspb.ResourceLogs) []string {
