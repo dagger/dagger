@@ -159,8 +159,7 @@ The example binds two Linux HTTP services to one Mac command. Both services list
 For automatic Xcode and simulator setup, use the [Xcode module and Counter sample](https://github.com/dagger/apple/tree/xcode-dev/xcode#try-the-sample-app). A plain `mac()` skips Xcode. To install and check a specific version on a managed VM, run this command in a terminal on the VM host.
 
 ```sh
-dagger --progress=tty -m core api call mac --xcode-version=16.4 \
-  with-exec --args=/usr/bin/xcodebuild,-version stdout
+dagger mac setup --xcode 16.4
 ```
 
 When prompted, review the Xcode license. If Dagger opens Apple Developer, sign in and find **Xcode 16.4** with the hammer icon. Select **View Details**. Save `Xcode_16.4.xip` in `~/Downloads`. Dagger detects the file and continues.

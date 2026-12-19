@@ -42,7 +42,7 @@ func (c *cuaMachines) downloadXcode(ctx context.Context, version string) (*xcode
 	if setup, err := cachedXcode(ctx, dest); err != nil || setup != nil {
 		return setup, err
 	}
-	hint := fmt.Sprintf("Run once in an interactive terminal on the VM host: dagger --progress=tty -m core api call mac --xcode-version=%s with-exec --args=/usr/bin/xcodebuild,-version stdout", version)
+	hint := fmt.Sprintf("On the Mac that provides VMs, open a terminal and run dagger --progress=tty mac setup --xcode %s", version)
 	if c.confirmXcode == nil {
 		return nil, status.Errorf(codes.FailedPrecondition, "Xcode %s needs initial setup. %s", version, hint)
 	}

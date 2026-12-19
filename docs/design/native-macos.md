@@ -594,8 +594,7 @@ The VM host checks the archive against the requested release and caches a privat
 For SSH, CI, or a first call to `terminal()`, run this once in a local terminal on the Mac that runs the VMs. Use the same macOS account and leave `DAGGER_MAC_HOST` unset.
 
 ```sh
-dagger --progress=tty -m core api call mac --xcode-version=16.4 \
-  with-exec --args=/usr/bin/xcodebuild,-version stdout
+dagger mac setup --xcode 16.4
 ```
 
 The [Xcode module](https://github.com/dagger/apple/tree/xcode-dev/xcode) reads `.xcode-version` in the project. Its `xcodeVersion` setting takes precedence. For test execution it prepares the [iOS simulator runtime](https://developer.apple.com/documentation/xcode/downloading-and-installing-additional-xcode-components) with `withSystemExec` before adding the test products. Changes to the project can reuse that snapshot. Each test batch starts from an independent copy.
