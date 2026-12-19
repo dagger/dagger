@@ -8,10 +8,10 @@ const (
 	golangciLintCommit   = "124019e8bb1fdc33a818759ba78e32ab429e28d5"
 	golangciLintChecksum = "sha256:c2c2b608f0adb8cf992e2ad7ba25ba486ff9a7ebff4612b014f705b395b97897"
 
-	entireCLIVersion = "0.12.2"
+	entireCLIVersion = "0.14.1"
 )
 
 var entireCLIChecksums = map[string]string{
-	"amd64": "sha256:bfc5c8d5b599f328775b89b735db020c963e307b6a324fc30ce371fe8fa789e8",
-	"arm64": "sha256:f08a1b8c6352d3f78076268dc67b0b273d7f62dbab94b15aec028e7b4257ad0c",
+	"amd64": "sha256:d6899b38b1bf1f67f45fc601b8b19437106ba47f147542a8e2b9838dd4c4b9fa",
+	"arm64": "sha256:26583ccab1e724da77ec39a8ca3e5dec24061a80525a9968f4a15a2396b1a0be",
 }
