@@ -5901,10 +5901,20 @@ ReleaseRefusalNeverFailsSharedRun ==
 \* zero-ownership selectable record. The property stays strict.
 NoSpuriousErrors ==
     (~FnCanFail /\ ~AttachCanFail /\ ~LeaseCanFail /\ ~DecodeCanFail) =>
-        \* A session that began to close may fail its own calls (its module
-        \* runtime stopped); no other call fails.
+        \* Without ModelClosing no invocation fails. With it, the one failure
+        \* left is the closing's: the fn of a run whose producer's session began
+        \* to close failed (FnComplete's closing arm, not the loadRefused one,
+        \* whose fnErrRefusal marks a refusal), and the call waited on that run
+        \* from the producer's own session. No other call fails, and no other
+        \* failure of a closing session is accepted.
         \A i \in InvocationIds :
-            invocations[i].phase = "failed" => sessionRelease[invocations[i].sess].closing
+            invocations[i].phase = "failed" =>
+                /\ ModelClosing
+                /\ invocations[i].oc # 0
+                /\ ongoingCalls[invocations[i].oc].fnErr
+                /\ ~ongoingCalls[invocations[i].oc].fnErrRefusal
+                /\ ongoingCalls[invocations[i].oc].sess = invocations[i].sess
+                /\ sessionRelease[invocations[i].sess].closing
 
 \* An invocation reports cancellation only for its own context. Contract:
 \* the ctx.Done arms in wait and ensurePersistedHitValueLoaded return

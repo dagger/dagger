@@ -1138,10 +1138,12 @@ things:
   work that can finish goes on, and its foreign waiters are served as before.
   A failed run leaves the index and its foreign waiters run the call
   themselves, as for any failure (`FwWake`).
-- **Only the closing session fails.** `NoSpuriousErrors` lets an invocation of a
-  session that began to close end in failure. Every other invocation still
-  never fails without an injected failure, a foreign waiter whose own session is
-  live included.
+- **Only the closing's failure is accepted.** `NoSpuriousErrors` accepts one
+  failure without an injected one: a call that waits, from the producer's own
+  session, on a run whose fn failed because that session began to close. Every
+  other failure is still reported, a refusal that ends as a failure in a
+  closing session included, and a foreign waiter whose own session is live
+  never fails.
 
 `NoJoinOnClosingRun` judges the first rule through the ghost field
 `fwJoinedClosing`, set when an invocation joins a run whose producer's session is
