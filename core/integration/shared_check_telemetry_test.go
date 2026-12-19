@@ -98,6 +98,17 @@ func (tr sharedCheckTree) beneathCheck(spanID string) bool {
 	return false
 }
 
+// holds reports whether the log records hold a line with text that is of a span
+// beneath the tree's check span.
+func (tr sharedCheckTree) holds(recs []sharedCheckRecord, text string) bool {
+	for _, r := range recs {
+		if _, ours := tr.spans[r.SpanID]; ours && strings.Contains(r.Body, text) && tr.beneathCheck(r.SpanID) {
+			return true
+		}
+	}
+	return false
+}
+
 // sharedCheckTrees groups the spans that Cloud received by the root they hang
 // beneath, and keeps the trees of the `dagger check` of the slow check, with
 // the check span of each. A client's root span is not told by its trace: the
@@ -156,6 +167,8 @@ func (ClientSuite) TestSharedCheckBodyOutputReachesTheSessionThatJoinsIt(ctx con
 	require.NoError(t, err)
 
 	marker := rand.Text()
+	// The containers of the clients are built here, on the test goroutine: building
+	// one can fail the test, which only this goroutine may do.
 	client := func(who string) *sdkcore.Container {
 		return telemetrySplitClient(ctx, t, c, cli, engine, cloud).
 			WithExec([]string{"apk", "add", "git"}).
@@ -165,44 +178,63 @@ func (ClientSuite) TestSharedCheckBodyOutputReachesTheSessionThatJoinsIt(ctx con
 			WithWorkdir("/work/mod").
 			WithEnvVariable("CLIENT", who)
 	}
-	check := func(who string) chan error {
+	firstClient, secondClient := client("first"), client("second")
+	check := func(ctr *sdkcore.Container) <-chan error {
 		done := make(chan error, 1)
 		go func() {
-			_, err := client(who).
+			_, err := ctr.
 				WithExec([]string{"/bin/dagger", "--progress=plain", "check", "slow-check"}, sdkcore.ContainerWithExecOpts{DisableDaggerInDagger: true}).
 				Sync(ctx)
 			done <- err
 		}()
 		return done
 	}
+	ended := func(who string, done <-chan error) error {
+		select {
+		case err := <-done:
+			return err
+		case <-time.After(10 * time.Minute):
+			t.Fatalf("the %s client's check did not end", who)
+			return nil
+		}
+	}
 	records := func() []sharedCheckRecord {
 		return readTelemetrySplitLines[sharedCheckRecord](ctx, t, cloud, "v1/logs.json.records")
 	}
-	printed := func(line string) int {
-		n := 0
-		for _, r := range records() {
-			if strings.Contains(r.Body, marker+"-"+line) {
-				n++
-			}
-		}
-		return n
-	}
 
-	first := check("first")
-	for deadline := time.Now().Add(6 * time.Minute); printed("start") == 0; time.Sleep(3 * time.Second) {
-		require.True(t, time.Now().Before(deadline), "the first client's function never started")
+	first := check(firstClient)
+	for deadline := time.Now().Add(6 * time.Minute); ; {
+		printed := false
+		for _, r := range records() {
+			printed = printed || strings.Contains(r.Body, marker+"-start")
+		}
+		if printed {
+			break
+		}
+		require.True(t, time.Now().Before(deadline), "the first client's function never printed")
+		select {
+		case err := <-first:
+			t.Fatalf("the first client's check ended before its function printed: %v", err)
+		case <-time.After(3 * time.Second):
+		}
 	}
-	second := check("second")
-	require.NoError(t, <-first)
-	require.NoError(t, <-second)
+	second := check(secondClient)
+	require.NoError(t, ended("first", first))
+	require.NoError(t, ended("second", second))
 
 	// The engine publishes what its sessions emitted a moment after they end.
+	// What the test reads is one snapshot of Cloud's, taken when each client's
+	// trace holds both lines of the function beneath its check span.
 	var trees []sharedCheckTree
 	var recs []sharedCheckRecord
-	for deadline := time.Now().Add(45 * time.Second); ; time.Sleep(3 * time.Second) {
+	for deadline := time.Now().Add(60 * time.Second); ; time.Sleep(3 * time.Second) {
 		trees = sharedCheckTrees(readTelemetrySplitLines[sharedCheckSpan](ctx, t, cloud, "v1/traces.json.spans"))
 		recs = records()
-		if len(trees) == 2 && printed("end") >= 2 || time.Now().After(deadline) {
+		complete := len(trees) == 2
+		for i := range trees {
+			complete = complete && trees[i].holds(recs, marker+"-start") && trees[i].holds(recs, marker+"-end")
+		}
+		if complete || time.Now().After(deadline) {
 			break
 		}
 	}
@@ -234,14 +266,7 @@ func (ClientSuite) TestSharedCheckBodyOutputReachesTheSessionThatJoinsIt(ctx con
 	// The function's output is in both traces, beneath each one's own check span.
 	for who, tr := range map[string]*sharedCheckTree{"producer": producer, "waiter": waiter} {
 		for _, line := range []string{"start", "end"} {
-			found := false
-			for _, r := range recs {
-				if _, ours := tr.spans[r.SpanID]; ours && strings.Contains(r.Body, marker+"-"+line) {
-					found = true
-					require.True(t, tr.beneathCheck(r.SpanID), "the %s's %q line is beneath its check span", who, line)
-				}
-			}
-			require.True(t, found, "the %s's trace holds the %q line of the function", who, line)
+			require.True(t, tr.holds(recs, marker+"-"+line), "the %s's trace holds the %q line of the function beneath its check span", who, line)
 		}
 	}
 
