@@ -129,9 +129,8 @@ type ClientMetadata struct {
 	// used to help identify clients in the logs more clearly; nothing functional.
 	ClientHostname string `json:"client_hostname"`
 
-	// ClientStableID is an ID that's persisted in a client's XDG state directory.
-	// It's currently used to identify clients that are executing on the same host in order to
-	// tell buildkit which filesync cache ref to re-use when syncing dirs+files to the engine.
+	// ClientStableID selects the filesync cache for the client's filesystem.
+	// It does not authenticate the client.
 	ClientStableID string `json:"client_stable_id"`
 
 	// ClientVersion is the version string of the client that make the request.
