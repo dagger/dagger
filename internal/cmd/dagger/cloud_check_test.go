@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"os/exec"
 	"strings"
 	"testing"
@@ -32,6 +33,24 @@ func TestCloudChecksCommandAndHiddenAlias(t *testing.T) {
 	}
 	require.NotContains(t, renderHelp(t, cloudCheckCmd), "ALIASES")
 	require.NotContains(t, renderHelp(t, cloudCmd), "checks, check")
+}
+
+func TestCloudChecksListTokenOrg(t *testing.T) {
+	startFakeCloudChecks(t, func(operation string, variables map[string]any) string {
+		if operation == "GetModuleChecks" && variables["org"] == "acme" {
+			return `{"org":{"moduleChecks":[]}}`
+		}
+		return ""
+	})
+	daggerCloudWithConfig(t, []string{"DAGGER_CLOUD_TOKEN=dag_acme_secret", "DAGGER_CLOUD_URL=" + os.Getenv("DAGGER_CLOUD_URL")},
+		[]string{"cloud", "checks", "list", "-W", "github.com/acme/project@main"},
+		map[string]string{"credentials.json": `{"access_token":"local"}`, "org.json": `{"name":"other"}`},
+		func(t *testing.T, err error, out, stderr *bytes.Buffer) {
+			require.NoError(t, err, stderr.String())
+			require.Equal(t, 1, strings.Count(stderr.String(), "Using DAGGER_CLOUD_TOKEN"))
+			require.NotContains(t, stderr.String(), "secret")
+			require.NotContains(t, out.String(), "DAGGER_CLOUD_TOKEN")
+		})
 }
 
 func TestCloudChecksCommandPrompt(t *testing.T) {

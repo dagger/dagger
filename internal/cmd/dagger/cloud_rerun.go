@@ -101,10 +101,10 @@ func (cli *CloudCLI) Rerun(cmd *cobra.Command, _ []string) error {
 		return err
 	}
 	if len(res.Rows) == 0 {
-		if cloudOrgFlag == "" {
+		if cloudChecksOrg() == "" {
 			return fmt.Errorf("no Cloud checks found for the target commit in the Cloud orgs you are a member of; has CI run on it yet? (pass --org to search another org; use 'dagger check' to run locally)")
 		}
-		return fmt.Errorf("no Cloud checks found for the target commit in Cloud org %q; has CI run on it yet? (use 'dagger check' to run locally)", cloudOrgFlag)
+		return fmt.Errorf("no Cloud checks found for the target commit in Cloud org %q; has CI run on it yet? (use 'dagger check' to run locally)", cloudChecksOrg())
 	}
 
 	commit, _, err := selectCloudCheckCommit(res.Rows, selectors)
