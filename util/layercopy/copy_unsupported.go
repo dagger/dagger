@@ -27,6 +27,14 @@ func (c *Copier) CopyFileFromLayer(context.Context, string, string, string, Copy
 	return false, errors.New("layercopy is only implemented on linux")
 }
 
+func (c *Copier) CopySelection(context.Context, string, string, ...SelectionOptions) error {
+	return errors.New("layercopy is only implemented on linux")
+}
+
+func ResolveSelectionPath(SelectionSource, string) (string, error) {
+	return "", errors.New("layercopy is only implemented on linux")
+}
+
 func (c *Copier) Mkdir(context.Context, string, CopyOptions) error {
 	return errors.New("layercopy is only implemented on linux")
 }

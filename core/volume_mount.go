@@ -18,7 +18,6 @@ import (
 	ctrdfs "github.com/containerd/continuity/fs"
 	bkcache "github.com/dagger/dagger/engine/snapshots"
 	"github.com/moby/sys/userns"
-	"golang.org/x/sys/unix"
 
 	"github.com/dagger/dagger/dagql"
 	"github.com/dagger/dagger/engine/slog"
@@ -515,17 +514,6 @@ func plaintextSecret(ctx context.Context, secret dagql.ObjectResult[*Secret], la
 		return nil, fmt.Errorf("%s: %w", label, err)
 	}
 	return plaintext, nil
-}
-
-func unmountWithDetachFallback(dir string) func() error {
-	return func() error {
-		if err := ctrdmount.Unmount(dir, 0); err != nil {
-			if detachErr := ctrdmount.Unmount(dir, unix.MNT_DETACH); detachErr != nil {
-				return errors.Join(err, detachErr)
-			}
-		}
-		return nil
-	}
 }
 
 func joinCleanup(first, second func() error) func() error {
