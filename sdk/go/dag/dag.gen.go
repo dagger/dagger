@@ -409,3 +409,10 @@ func Version(ctx context.Context) (string, error) {
 func Windows(opts ...core.WindowsOpts) *core.WindowsContainer {
 	return core.Windows(opts...)
 }
+
+// Use a trusted socket serving dagger.windows.Provider.
+//
+// Deprecated: use dagger.io/dagger/core.NewWindowsProvider instead.
+func WindowsProvider(socket *core.Socket) *core.WindowsProvider {
+	return core.NewWindowsProvider(socket)
+}

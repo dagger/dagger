@@ -4,8 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/url"
+	"os"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -117,15 +119,21 @@ func (p *registryAuthSocket) GetRegistryCredential(ctx context.Context, req *str
 	return streams.NewContainerRegistryAuthClient(cc).GetRegistryCredential(ctx, req)
 }
 
-// A configured Windows provider is an input only. Never re-export its socket.
-func (c *Client) configureWindows(providers sockets.HostProviders) {
-	if addr := c.DefaultProviders.Windows; addr != "" {
-		dial := c.providerDialer(addr, sockets.Windows)
-		providers[sockets.DefaultProviderURL(sockets.Windows)] = func(s *grpc.Server) {
-			windowsvm.RegisterProviderServer(s, &windowsSocket{dial: dial})
-		}
+// Only the provider installed on this host may be shared. A configured
+// provider can replace the execution route, never the local endpoint.
+func (c *Client) configureWindows(providers sockets.HostProviders) *windowsSocket {
+	var local *windowsSocket
+	if path := localWindowsProvider(); path != "" {
+		local = &windowsSocket{dial: c.providerDialer((&url.URL{Scheme: "unix", Path: path}).String(), sockets.Windows)}
+		providers[sockets.ProviderURL(sockets.Windows)] = local.Register
 	}
+	if addr := c.DefaultProviders.Windows; addr != "" {
+		return &windowsSocket{dial: c.providerDialer(addr, sockets.Windows)}
+	}
+	return local
 }
+
+func (p *windowsSocket) Register(s *grpc.Server) { windowsvm.RegisterProviderServer(s, p) }
 
 type windowsSocket struct {
 	windowsvm.UnimplementedProviderServer
@@ -139,4 +147,67 @@ func (p *windowsSocket) Execute(ctx context.Context, plan *windowsvm.Plan) (*win
 	}
 	defer cc.Close()
 	return windowsvm.NewProviderClient(cc).Execute(ctx, plan)
+}
+
+// Both ends of Run send the request in full before the first response.
+func (p *windowsSocket) Run(in windowsvm.Provider_RunServer) error {
+	ctx, cancel := context.WithCancel(in.Context())
+	defer cancel()
+	conn, err := p.dial.connect()
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	out, err := windowsvm.NewProviderClient(conn).Run(ctx)
+	if err != nil {
+		return err
+	}
+	for {
+		frame, err := in.Recv()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return err
+		}
+		if err := out.Send(frame); err == io.EOF {
+			break
+		} else if err != nil {
+			return err
+		}
+	}
+	if err := out.CloseSend(); err != nil {
+		return err
+	}
+	for {
+		frame, err := out.Recv()
+		if err == io.EOF {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if err := in.Send(frame); err != nil {
+			return err
+		}
+	}
+}
+
+// HasLocalWindowsProvider reports whether the client can use the installed VM host.
+func HasLocalWindowsProvider() bool { return localWindowsProvider() != "" }
+
+func localWindowsProvider() string {
+	home, err := os.UserHomeDir()
+	if err != nil || !filepath.IsAbs(home) {
+		return ""
+	}
+	dir := filepath.Join(home, ".dagger-windows")
+	if d, err := os.Lstat(dir); err != nil || !d.IsDir() || d.Mode().Perm()&0077 != 0 {
+		return ""
+	}
+	path := filepath.Join(dir, "windows.sock")
+	if info, err := os.Lstat(path); err != nil || info.Mode()&os.ModeSocket == 0 {
+		return ""
+	}
+	return path
 }

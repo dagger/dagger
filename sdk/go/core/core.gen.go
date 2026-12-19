@@ -21618,7 +21618,13 @@ func (r *Query) Version(ctx context.Context) (string, error) {
 
 // WindowsOpts contains options for Query.Windows
 type WindowsOpts struct {
-	// Reserve a private VM for this command sequence. Commands keep their standard user privileges.
+	// Required CPU architecture. The current provider supports amd64.
+	Arch string
+	// Require an exact Windows version including the build, for example 10.0.20348.
+	WindowsVersion string
+	// Send commands, files and secret variables to this trusted provider instead of the client default.
+	Provider *WindowsProvider
+	// Reserve a private VM for this sequence. Commands keep standard user privileges.
 	Exclusive bool
 }
 
@@ -21626,6 +21632,18 @@ type WindowsOpts struct {
 func (r *Query) Windows(opts ...WindowsOpts) *WindowsContainer {
 	q := r.query.Select("windows")
 	for i := len(opts) - 1; i >= 0; i-- {
+		// `arch` optional argument
+		if !querybuilder.IsZeroValue(opts[i].Arch) {
+			q = q.Arg("arch", opts[i].Arch)
+		}
+		// `windowsVersion` optional argument
+		if !querybuilder.IsZeroValue(opts[i].WindowsVersion) {
+			q = q.Arg("windowsVersion", opts[i].WindowsVersion)
+		}
+		// `provider` optional argument
+		if !querybuilder.IsZeroValue(opts[i].Provider) {
+			q = q.Arg("provider", opts[i].Provider)
+		}
 		// `exclusive` optional argument
 		if !querybuilder.IsZeroValue(opts[i].Exclusive) {
 			q = q.Arg("exclusive", opts[i].Exclusive)
@@ -21633,6 +21651,18 @@ func (r *Query) Windows(opts ...WindowsOpts) *WindowsContainer {
 	}
 
 	return &WindowsContainer{
+		query:     q,
+		refetchID: r.refetchID,
+	}
+}
+
+// Use a trusted socket serving dagger.windows.Provider.
+func (r *Query) WindowsProvider(socket *Socket) *WindowsProvider {
+	assertNotNil("socket", socket)
+	q := r.query.Select("windowsProvider")
+	q = q.Arg("socket", socket)
+
+	return &WindowsProvider{
 		query:     q,
 		refetchID: r.refetchID,
 	}
@@ -24423,7 +24453,7 @@ func (r *Volume) AsNode() Node {
 	}
 }
 
-// An experimental Windows workspace for trusted commands. Each evaluation runs the command sequence from the start.
+// A Windows workspace for trusted commands. Each sequence runs in a fresh user account.
 type WindowsContainer struct {
 	query *querybuilder.Selection
 	// refetchID is set when this object is built through a field marked
@@ -24456,6 +24486,28 @@ func (r *WindowsContainer) WithGraphQLQuery(q *querybuilder.Selection) *WindowsC
 // ID is id, selects, knowing that ID (Loaded).
 func (r *WindowsContainer) withLoadedID(q *querybuilder.Selection, id ID) *WindowsContainer {
 	return &WindowsContainer{query: q, id: &id}
+}
+
+// Read a Windows workspace directory. Use . for the working directory.
+func (r *WindowsContainer) Directory(path string) *Directory {
+	q := r.query.Select("directory")
+	q = q.Arg("path", path)
+
+	return &Directory{
+		query:     q,
+		refetchID: r.refetchID,
+	}
+}
+
+// Read a file for export or use by another module.
+func (r *WindowsContainer) File(path string) *File {
+	q := r.query.Select("file")
+	q = q.Arg("path", path)
+
+	return &File{
+		query:     q,
+		refetchID: r.refetchID,
+	}
 }
 
 // A unique identifier for this WindowsContainer.
@@ -24504,7 +24556,7 @@ func (r *WindowsContainer) MarshalJSON() ([]byte, error) {
 	return json.Marshal(id)
 }
 
-// Run the command sequence and return the last command's standard output.
+// Read standard output from the last command.
 func (r *WindowsContainer) Stdout(ctx context.Context) (string, error) {
 	if r.stdout != nil {
 		return *r.stdout, nil
@@ -24517,10 +24569,9 @@ func (r *WindowsContainer) Stdout(ctx context.Context) (string, error) {
 	return response, q.Execute(ctx)
 }
 
-// Run a command as a standard Windows user.
-func (r *WindowsContainer) WithExec(args []string) *WindowsContainer {
-	q := r.query.Select("withExec")
-	q = q.Arg("args", args)
+// Run the command sequence and wait for completion.
+func (r *WindowsContainer) Sync() *WindowsContainer {
+	q := r.query.Select("sync")
 
 	return &WindowsContainer{
 		query:     q,
@@ -24528,10 +24579,123 @@ func (r *WindowsContainer) WithExec(args []string) *WindowsContainer {
 	}
 }
 
-// Run this command as administrator in a private VM. The provider must allow system commands.
-func (r *WindowsContainer) WithSystemExec(args []string) *WindowsContainer {
-	q := r.query.Select("withSystemExec")
+// Copy a directory into the Windows workspace.
+func (r *WindowsContainer) WithDirectory(path string, directory *Directory) *WindowsContainer {
+	assertNotNil("directory", directory)
+	q := r.query.Select("withDirectory")
+	q = q.Arg("path", path)
+	q = q.Arg("directory", directory)
+
+	return &WindowsContainer{
+		query:     q,
+		refetchID: r.refetchID,
+	}
+}
+
+// Set a Windows environment variable for subsequent commands.
+func (r *WindowsContainer) WithEnvVariable(name string, value string) *WindowsContainer {
+	q := r.query.Select("withEnvVariable")
+	q = q.Arg("name", name)
+	q = q.Arg("value", value)
+
+	return &WindowsContainer{
+		query:     q,
+		refetchID: r.refetchID,
+	}
+}
+
+// WindowsContainerWithExecOpts contains options for WindowsContainer.WithExec
+type WindowsContainerWithExecOpts struct {
+	// Command timeout in seconds. Zero selects 1800 seconds. Maximum 7200.
+	TimeoutSeconds int
+	// Run a fresh sequence even if this client already evaluated it.
+	NoCache bool
+}
+
+// Run a command as a standard Windows user.
+func (r *WindowsContainer) WithExec(args []string, opts ...WindowsContainerWithExecOpts) *WindowsContainer {
+	q := r.query.Select("withExec")
+	refetchID := r.refetchID
+	for i := len(opts) - 1; i >= 0; i-- {
+		// `timeoutSeconds` optional argument
+		if !querybuilder.IsZeroValue(opts[i].TimeoutSeconds) {
+			q = q.Arg("timeoutSeconds", opts[i].TimeoutSeconds)
+		}
+		// `noCache` optional argument
+		if !querybuilder.IsZeroValue(opts[i].NoCache) {
+			q = q.Arg("noCache", opts[i].NoCache)
+			refetchID = true
+		}
+	}
 	q = q.Arg("args", args)
+
+	return &WindowsContainer{
+		query:     q,
+		refetchID: refetchID,
+	}
+}
+
+// Copy a file into the Windows workspace.
+func (r *WindowsContainer) WithFile(path string, file *File) *WindowsContainer {
+	assertNotNil("file", file)
+	q := r.query.Select("withFile")
+	q = q.Arg("path", path)
+	q = q.Arg("file", file)
+
+	return &WindowsContainer{
+		query:     q,
+		refetchID: r.refetchID,
+	}
+}
+
+// Pass a secret as an environment variable to subsequent commands on the trusted provider.
+func (r *WindowsContainer) WithSecretVariable(name string, secret *Secret) *WindowsContainer {
+	assertNotNil("secret", secret)
+	q := r.query.Select("withSecretVariable")
+	q = q.Arg("name", name)
+	q = q.Arg("secret", secret)
+
+	return &WindowsContainer{
+		query:     q,
+		refetchID: r.refetchID,
+	}
+}
+
+// WindowsContainerWithSystemExecOpts contains options for WindowsContainer.WithSystemExec
+type WindowsContainerWithSystemExecOpts struct {
+	// Command timeout in seconds. Zero selects 1800 seconds. Maximum 7200.
+	TimeoutSeconds int
+	// Run a fresh sequence even if this client already evaluated it.
+	NoCache bool
+}
+
+// Run this command as administrator in a private VM. The provider must allow system commands.
+func (r *WindowsContainer) WithSystemExec(args []string, opts ...WindowsContainerWithSystemExecOpts) *WindowsContainer {
+	q := r.query.Select("withSystemExec")
+	refetchID := r.refetchID
+	for i := len(opts) - 1; i >= 0; i-- {
+		// `timeoutSeconds` optional argument
+		if !querybuilder.IsZeroValue(opts[i].TimeoutSeconds) {
+			q = q.Arg("timeoutSeconds", opts[i].TimeoutSeconds)
+		}
+		// `noCache` optional argument
+		if !querybuilder.IsZeroValue(opts[i].NoCache) {
+			q = q.Arg("noCache", opts[i].NoCache)
+			refetchID = true
+		}
+	}
+	q = q.Arg("args", args)
+
+	return &WindowsContainer{
+		query:     q,
+		refetchID: refetchID,
+	}
+}
+
+// Set the working directory relative to the current workspace directory. Create it if necessary.
+func (r *WindowsContainer) WithWorkdir(path string) *WindowsContainer {
+	q := r.query.Select("withWorkdir")
+	q = q.Arg("path", path)
 
 	return &WindowsContainer{
 		query:     q,
@@ -24542,6 +24706,97 @@ func (r *WindowsContainer) WithSystemExec(args []string) *WindowsContainer {
 // AsNode returns this WindowsContainer as a Node.
 // This is a local type conversion — no GraphQL call.
 func (r *WindowsContainer) AsNode() Node {
+	return &NodeClient{
+		query:     r.query,
+		refetchID: r.refetchID,
+	}
+}
+
+// A server that supplies Windows virtual machines.
+type WindowsProvider struct {
+	query *querybuilder.Selection
+	// refetchID is set when this object is built through a field marked
+	// @reevaluate: it fetches its ID on every use, so each use evaluates that
+	// field again.
+	refetchID bool
+
+	id *ID
+}
+
+func (r *WindowsProvider) WithGraphQLQuery(q *querybuilder.Selection) *WindowsProvider {
+	return &WindowsProvider{
+		query: q,
+		// The query's origin is unknown: it may go through a field that
+		// must be reevaluated.
+		refetchID: true,
+	}
+}
+
+// withLoadedID is the WindowsProvider that q, a query of the node whose
+// ID is id, selects, knowing that ID (Loaded).
+func (r *WindowsProvider) withLoadedID(q *querybuilder.Selection, id ID) *WindowsProvider {
+	return &WindowsProvider{query: q, id: &id}
+}
+
+// A unique identifier for this WindowsProvider.
+func (r *WindowsProvider) ID(ctx context.Context) (ID, error) {
+	if r.id != nil {
+		return *r.id, nil
+	}
+	q := r.query.Select("id")
+
+	var response ID
+
+	q = q.Bind(&response)
+	if r.refetchID {
+		return response, q.Execute(ctx)
+	}
+	return memoizedID(ctx, r.query, func() (ID, error) {
+		err := q.Execute(ctx)
+		return response, err
+	})
+}
+
+// XXX_GraphQLType is an internal function. It returns the native GraphQL type name
+func (r *WindowsProvider) XXX_GraphQLType() string {
+	return "WindowsProvider"
+}
+
+// XXX_GraphQLIDType is an internal function. It returns the native GraphQL type name for the ID of this object
+func (r *WindowsProvider) XXX_GraphQLIDType() string {
+	return "ID"
+}
+
+// XXX_GraphQLID is an internal function. It returns the underlying type ID
+func (r *WindowsProvider) XXX_GraphQLID(ctx context.Context) (string, error) {
+	id, err := r.ID(ctx)
+	if err != nil {
+		return "", err
+	}
+	return string(id), nil
+}
+
+func (r *WindowsProvider) MarshalJSON() ([]byte, error) {
+	id, err := r.ID(marshalCtx)
+	if err != nil {
+		return nil, err
+	}
+	return json.Marshal(id)
+}
+
+// The dedicated execution socket of a local Windows provider.
+func (r *WindowsProvider) Socket() *Socket {
+	q := r.query.Select("socket")
+
+	return &Socket{
+		query:     q,
+		refetchID: true,
+	}
+}
+
+// AsNode returns this WindowsProvider as a Node.
+// This is a local type conversion — no GraphQL call.
+func (r *WindowsProvider) AsNode() Node {
 	return &NodeClient{
 		query:     r.query,
 		refetchID: r.refetchID,
@@ -30257,4 +30512,10 @@ func Version(ctx context.Context) (string, error) {
 func Windows(opts ...WindowsOpts) *WindowsContainer {
 	root := initRoot()
 	return root.Windows(opts...)
+}
+
+// Use a trusted socket serving dagger.windows.Provider.
+func NewWindowsProvider(socket *Socket) *WindowsProvider {
+	root := initRoot()
+	return root.WindowsProvider(socket)
 }

@@ -22,11 +22,15 @@ const (
 )
 
 type Command struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Args          []string               `protobuf:"bytes,1,rep,name=args,proto3" json:"args,omitempty"`
-	System        bool                   `protobuf:"varint,2,opt,name=system,proto3" json:"system,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	state          protoimpl.MessageState `protogen:"open.v1"`
+	Args           []string               `protobuf:"bytes,1,rep,name=args,proto3" json:"args,omitempty"`
+	System         bool                   `protobuf:"varint,2,opt,name=system,proto3" json:"system,omitempty"`
+	Workdir        string                 `protobuf:"bytes,3,opt,name=workdir,proto3" json:"workdir,omitempty"`
+	Env            map[string]string      `protobuf:"bytes,4,rep,name=env,proto3" json:"env,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
+	TimeoutSeconds int32                  `protobuf:"varint,5,opt,name=timeout_seconds,json=timeoutSeconds,proto3" json:"timeout_seconds,omitempty"`
+	Overlay        bool                   `protobuf:"varint,6,opt,name=overlay,proto3" json:"overlay,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
 }
 
 func (x *Command) Reset() {
@@ -73,12 +77,42 @@ func (x *Command) GetSystem() bool {
 	return false
 }
 
+func (x *Command) GetWorkdir() string {
+	if x != nil {
+		return x.Workdir
+	}
+	return ""
+}
+
+func (x *Command) GetEnv() map[string]string {
+	if x != nil {
+		return x.Env
+	}
+	return nil
+}
+
+func (x *Command) GetTimeoutSeconds() int32 {
+	if x != nil {
+		return x.TimeoutSeconds
+	}
+	return 0
+}
+
+func (x *Command) GetOverlay() bool {
+	if x != nil {
+		return x.Overlay
+	}
+	return false
+}
+
 type Plan struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Exclusive     bool                   `protobuf:"varint,1,opt,name=exclusive,proto3" json:"exclusive,omitempty"`
-	Commands      []*Command             `protobuf:"bytes,2,rep,name=commands,proto3" json:"commands,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	state           protoimpl.MessageState `protogen:"open.v1"`
+	Exclusive       bool                   `protobuf:"varint,1,opt,name=exclusive,proto3" json:"exclusive,omitempty"`
+	Commands        []*Command             `protobuf:"bytes,2,rep,name=commands,proto3" json:"commands,omitempty"`
+	ExportWorkspace bool                   `protobuf:"varint,3,opt,name=export_workspace,json=exportWorkspace,proto3" json:"export_workspace,omitempty"`
+	WindowsVersion  string                 `protobuf:"bytes,4,opt,name=windows_version,json=windowsVersion,proto3" json:"windows_version,omitempty"`
+	unknownFields   protoimpl.UnknownFields
+	sizeCache       protoimpl.SizeCache
 }
 
 func (x *Plan) Reset() {
@@ -125,6 +159,20 @@ func (x *Plan) GetCommands() []*Command {
 	return nil
 }
 
+func (x *Plan) GetExportWorkspace() bool {
+	if x != nil {
+		return x.ExportWorkspace
+	}
+	return false
+}
+
+func (x *Plan) GetWindowsVersion() string {
+	if x != nil {
+		return x.WindowsVersion
+	}
+	return ""
+}
+
 type Result struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Stdout        []byte                 `protobuf:"bytes,1,opt,name=stdout,proto3" json:"stdout,omitempty"`
@@ -169,21 +217,150 @@ func (x *Result) GetStdout() []byte {
 	return nil
 }
 
+type Input struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Plan          *Plan                  `protobuf:"bytes,1,opt,name=plan,proto3" json:"plan,omitempty"`
+	Step          uint32                 `protobuf:"varint,2,opt,name=step,proto3" json:"step,omitempty"`
+	Data          []byte                 `protobuf:"bytes,3,opt,name=data,proto3" json:"data,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *Input) Reset() {
+	*x = Input{}
+	mi := &file_windows_proto_msgTypes[3]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *Input) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*Input) ProtoMessage() {}
+
+func (x *Input) ProtoReflect() protoreflect.Message {
+	mi := &file_windows_proto_msgTypes[3]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use Input.ProtoReflect.Descriptor instead.
+func (*Input) Descriptor() ([]byte, []int) {
+	return file_windows_proto_rawDescGZIP(), []int{3}
+}
+
+func (x *Input) GetPlan() *Plan {
+	if x != nil {
+		return x.Plan
+	}
+	return nil
+}
+
+func (x *Input) GetStep() uint32 {
+	if x != nil {
+		return x.Step
+	}
+	return 0
+}
+
+func (x *Input) GetData() []byte {
+	if x != nil {
+		return x.Data
+	}
+	return nil
+}
+
+type Output struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Result        *Result                `protobuf:"bytes,1,opt,name=result,proto3" json:"result,omitempty"`
+	Data          []byte                 `protobuf:"bytes,2,opt,name=data,proto3" json:"data,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *Output) Reset() {
+	*x = Output{}
+	mi := &file_windows_proto_msgTypes[4]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *Output) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*Output) ProtoMessage() {}
+
+func (x *Output) ProtoReflect() protoreflect.Message {
+	mi := &file_windows_proto_msgTypes[4]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use Output.ProtoReflect.Descriptor instead.
+func (*Output) Descriptor() ([]byte, []int) {
+	return file_windows_proto_rawDescGZIP(), []int{4}
+}
+
+func (x *Output) GetResult() *Result {
+	if x != nil {
+		return x.Result
+	}
+	return nil
+}
+
+func (x *Output) GetData() []byte {
+	if x != nil {
+		return x.Data
+	}
+	return nil
+}
+
 var File_windows_proto protoreflect.FileDescriptor
 
 const file_windows_proto_rawDesc = "" +
 	"\n" +
-	"\rwindows.proto\x12\x0edagger.windows\"5\n" +
+	"\rwindows.proto\x12\x0edagger.windows\"\xfe\x01\n" +
 	"\aCommand\x12\x12\n" +
 	"\x04args\x18\x01 \x03(\tR\x04args\x12\x16\n" +
-	"\x06system\x18\x02 \x01(\bR\x06system\"Y\n" +
+	"\x06system\x18\x02 \x01(\bR\x06system\x12\x18\n" +
+	"\aworkdir\x18\x03 \x01(\tR\aworkdir\x122\n" +
+	"\x03env\x18\x04 \x03(\v2 .dagger.windows.Command.EnvEntryR\x03env\x12'\n" +
+	"\x0ftimeout_seconds\x18\x05 \x01(\x05R\x0etimeoutSeconds\x12\x18\n" +
+	"\aoverlay\x18\x06 \x01(\bR\aoverlay\x1a6\n" +
+	"\bEnvEntry\x12\x10\n" +
+	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
+	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\xad\x01\n" +
 	"\x04Plan\x12\x1c\n" +
 	"\texclusive\x18\x01 \x01(\bR\texclusive\x123\n" +
-	"\bcommands\x18\x02 \x03(\v2\x17.dagger.windows.CommandR\bcommands\" \n" +
+	"\bcommands\x18\x02 \x03(\v2\x17.dagger.windows.CommandR\bcommands\x12)\n" +
+	"\x10export_workspace\x18\x03 \x01(\bR\x0fexportWorkspace\x12'\n" +
+	"\x0fwindows_version\x18\x04 \x01(\tR\x0ewindowsVersion\" \n" +
 	"\x06Result\x12\x16\n" +
-	"\x06stdout\x18\x01 \x01(\fR\x06stdout2C\n" +
+	"\x06stdout\x18\x01 \x01(\fR\x06stdout\"Y\n" +
+	"\x05Input\x12(\n" +
+	"\x04plan\x18\x01 \x01(\v2\x14.dagger.windows.PlanR\x04plan\x12\x12\n" +
+	"\x04step\x18\x02 \x01(\rR\x04step\x12\x12\n" +
+	"\x04data\x18\x03 \x01(\fR\x04data\"L\n" +
+	"\x06Output\x12.\n" +
+	"\x06result\x18\x01 \x01(\v2\x16.dagger.windows.ResultR\x06result\x12\x12\n" +
+	"\x04data\x18\x02 \x01(\fR\x04data2}\n" +
 	"\bProvider\x127\n" +
-	"\aExecute\x12\x14.dagger.windows.Plan\x1a\x16.dagger.windows.ResultB3Z1github.com/dagger/dagger/engine/session/windowsvmb\x06proto3"
+	"\aExecute\x12\x14.dagger.windows.Plan\x1a\x16.dagger.windows.Result\x128\n" +
+	"\x03Run\x12\x15.dagger.windows.Input\x1a\x16.dagger.windows.Output(\x010\x01B3Z1github.com/dagger/dagger/engine/session/windowsvmb\x06proto3"
 
 var (
 	file_windows_proto_rawDescOnce sync.Once
@@ -197,21 +374,29 @@ func file_windows_proto_rawDescGZIP() []byte {
 	return file_windows_proto_rawDescData
 }
 
-var file_windows_proto_msgTypes = make([]protoimpl.MessageInfo, 3)
+var file_windows_proto_msgTypes = make([]protoimpl.MessageInfo, 6)
 var file_windows_proto_goTypes = []any{
 	(*Command)(nil), // 0: dagger.windows.Command
 	(*Plan)(nil),    // 1: dagger.windows.Plan
 	(*Result)(nil),  // 2: dagger.windows.Result
+	(*Input)(nil),   // 3: dagger.windows.Input
+	(*Output)(nil),  // 4: dagger.windows.Output
+	nil,             // 5: dagger.windows.Command.EnvEntry
 }
 var file_windows_proto_depIdxs = []int32{
-	0, // 0: dagger.windows.Plan.commands:type_name -> dagger.windows.Command
-	1, // 1: dagger.windows.Provider.Execute:input_type -> dagger.windows.Plan
-	2, // 2: dagger.windows.Provider.Execute:output_type -> dagger.windows.Result
-	2, // [2:3] is the sub-list for method output_type
-	1, // [1:2] is the sub-list for method input_type
-	1, // [1:1] is the sub-list for extension type_name
-	1, // [1:1] is the sub-list for extension extendee
-	0, // [0:1] is the sub-list for field type_name
+	5, // 0: dagger.windows.Command.env:type_name -> dagger.windows.Command.EnvEntry
+	0, // 1: dagger.windows.Plan.commands:type_name -> dagger.windows.Command
+	1, // 2: dagger.windows.Input.plan:type_name -> dagger.windows.Plan
+	2, // 3: dagger.windows.Output.result:type_name -> dagger.windows.Result
+	1, // 4: dagger.windows.Provider.Execute:input_type -> dagger.windows.Plan
+	3, // 5: dagger.windows.Provider.Run:input_type -> dagger.windows.Input
+	2, // 6: dagger.windows.Provider.Execute:output_type -> dagger.windows.Result
+	4, // 7: dagger.windows.Provider.Run:output_type -> dagger.windows.Output
+	6, // [6:8] is the sub-list for method output_type
+	4, // [4:6] is the sub-list for method input_type
+	4, // [4:4] is the sub-list for extension type_name
+	4, // [4:4] is the sub-list for extension extendee
+	0, // [0:4] is the sub-list for field type_name
 }
 
 func init() { file_windows_proto_init() }
@@ -225,7 +410,7 @@ func file_windows_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_windows_proto_rawDesc), len(file_windows_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   3,
+			NumMessages:   6,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

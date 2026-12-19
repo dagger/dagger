@@ -17,6 +17,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -111,6 +112,9 @@ func (p *provider) placement(plan *windowsvm.Plan) (bool, error) {
 		if len(cmd.GetArgs()) == 0 || cmd.Args[0] == "" {
 			return false, status.Error(codes.InvalidArgument, "missing executable")
 		}
+		if cmd.TimeoutSeconds < 0 || cmd.TimeoutSeconds > 7200 {
+			return false, status.Error(codes.InvalidArgument, "Windows timeout must be between 0 and 7200 seconds")
+		}
 		if cmd.System && !p.allowSystem {
 			return false, status.Error(codes.PermissionDenied, "the Windows provider does not allow system commands")
 		}
@@ -120,11 +124,25 @@ func (p *provider) placement(plan *windowsvm.Plan) (bool, error) {
 }
 
 func (p *provider) Execute(ctx context.Context, plan *windowsvm.Plan) (result *windowsvm.Result, err error) {
+	if plan.GetExportWorkspace() {
+		return nil, errors.New("use Run for Windows file transfer")
+	}
+	return p.execute(ctx, plan, "")
+}
+func (p *provider) execute(ctx context.Context, plan *windowsvm.Plan, transfer string) (result *windowsvm.Result, err error) {
 	private, err := p.placement(plan)
 	if err != nil {
 		return nil, err
 	}
-	ctx, cancel := context.WithTimeout(ctx, 5*time.Minute)
+	limit := 3 * time.Minute
+	for _, c := range plan.Commands {
+		seconds := c.TimeoutSeconds
+		if seconds == 0 {
+			seconds = 1800
+		}
+		limit += time.Duration(seconds) * time.Second
+	}
+	ctx, cancel := context.WithTimeout(ctx, min(limit, 24*time.Hour))
 	defer cancel()
 	slot := &p.shared
 	if private {
@@ -157,7 +175,7 @@ func (p *provider) Execute(ctx context.Context, plan *windowsvm.Plan) (result *w
 	}
 	vm := slot.name
 	log.Printf("execute vm=%s private=%t commands=%d", vm, private, len(plan.Commands))
-	return run(ctx, vm, &windowsvm.Plan{Exclusive: private, Commands: plan.Commands})
+	return run(ctx, vm, &windowsvm.Plan{Exclusive: private, Commands: plan.Commands, ExportWorkspace: plan.ExportWorkspace, WindowsVersion: plan.WindowsVersion}, transfer)
 }
 
 func cua(ctx context.Context, args ...string) (string, error) {
@@ -221,7 +239,7 @@ func remove(vm string) error {
 	return err
 }
 
-func run(ctx context.Context, vm string, plan *windowsvm.Plan) (*windowsvm.Result, error) {
+func run(ctx context.Context, vm string, plan *windowsvm.Plan, transfer string) (*windowsvm.Result, error) {
 	job := "dg" + strings.ToLower(rand.Text()[:12])
 	path := `C:\dgvm\` + job
 	if _, err := guest(ctx, vm, "cmd.exe /c mkdir "+path); err != nil {
@@ -243,9 +261,30 @@ func run(ctx context.Context, vm string, plan *windowsvm.Plan) (*windowsvm.Resul
 	if _, err := cua(ctx, "cp", "--local", file, vm+":"+path+`\plan.json`); err != nil {
 		return nil, err
 	}
-	raw, err := guest(ctx, vm, `powershell.exe -NoProfile -NonInteractive -File C:\dgvm\run.ps1 `+job)
+	for i, c := range plan.Commands {
+		if !c.Overlay {
+			continue
+		}
+		if transfer == "" {
+			return nil, errors.New("missing Windows input")
+		}
+		name := strconv.Itoa(i) + ".tar"
+		if _, err := cua(ctx, "cp", "--local", filepath.Join(transfer, name), vm+":"+path+`\`+name); err != nil {
+			return nil, err
+		}
+	}
+	deadline, _ := ctx.Deadline()
+	raw, err := cua(ctx, "exec", "--local", "--timeout", strconv.Itoa(max(1, int(time.Until(deadline).Seconds()))), vm, `powershell.exe -NoProfile -NonInteractive -File C:\dgvm\run.ps1 `+job)
 	if err != nil {
 		return nil, err
+	}
+	if plan.ExportWorkspace {
+		if _, err := cua(ctx, "cp", "--local", vm+":"+path+`\result\output.tar`, filepath.Join(transfer, "output.tar")); err != nil {
+			return nil, fmt.Errorf("copy Windows workspace: %w", err)
+		}
+		if _, err := guest(ctx, vm, `cmd.exe /c rmdir /s /q `+path); err != nil {
+			return nil, err
+		}
 	}
 	encoded, ok := strings.CutPrefix(raw, "result=")
 	if !ok {

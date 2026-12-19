@@ -5,18 +5,38 @@ option go_package = "github.com/dagger/dagger/engine/session/windowsvm";
 // An execution owns the VM lease until all commands and cleanup finish.
 service Provider {
   rpc Execute(Plan) returns (Result);
+  // Transfer workspace archives in bounded chunks. The first message in each
+  // direction contains only the plan or result. Input steps start at zero.
+  rpc Run(stream Input) returns (stream Output);
 }
 
 message Command {
   repeated string args = 1;
   bool system = 2;
+  string workdir = 3;
+  map<string, string> env = 4;
+  int32 timeout_seconds = 5;
+  bool overlay = 6;
 }
 
 message Plan {
   bool exclusive = 1;
   repeated Command commands = 2;
+  bool export_workspace = 3;
+  string windows_version = 4;
 }
 
 message Result {
   bytes stdout = 1;
+}
+
+message Input {
+  Plan plan = 1;
+  uint32 step = 2;
+  bytes data = 3;
+}
+
+message Output {
+  Result result = 1;
+  bytes data = 2;
 }

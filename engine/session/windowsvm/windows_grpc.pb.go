@@ -20,6 +20,7 @@ const _ = grpc.SupportPackageIsVersion9
 
 const (
 	Provider_Execute_FullMethodName = "/dagger.windows.Provider/Execute"
+	Provider_Run_FullMethodName     = "/dagger.windows.Provider/Run"
 )
 
 // ProviderClient is the client API for Provider service.
@@ -29,6 +30,9 @@ const (
 // An execution owns the VM lease until all commands and cleanup finish.
 type ProviderClient interface {
 	Execute(ctx context.Context, in *Plan, opts ...grpc.CallOption) (*Result, error)
+	// Transfer workspace archives in bounded chunks. The first message in each
+	// direction contains only the plan or result. Input steps start at zero.
+	Run(ctx context.Context, opts ...grpc.CallOption) (grpc.BidiStreamingClient[Input, Output], error)
 }
 
 type providerClient struct {
@@ -49,6 +53,19 @@ func (c *providerClient) Execute(ctx context.Context, in *Plan, opts ...grpc.Cal
 	return out, nil
 }
 
+func (c *providerClient) Run(ctx context.Context, opts ...grpc.CallOption) (grpc.BidiStreamingClient[Input, Output], error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	stream, err := c.cc.NewStream(ctx, &Provider_ServiceDesc.Streams[0], Provider_Run_FullMethodName, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	x := &grpc.GenericClientStream[Input, Output]{ClientStream: stream}
+	return x, nil
+}
+
+// This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
+type Provider_RunClient = grpc.BidiStreamingClient[Input, Output]
+
 // ProviderServer is the server API for Provider service.
 // All implementations must embed UnimplementedProviderServer
 // for forward compatibility.
@@ -56,6 +73,9 @@ func (c *providerClient) Execute(ctx context.Context, in *Plan, opts ...grpc.Cal
 // An execution owns the VM lease until all commands and cleanup finish.
 type ProviderServer interface {
 	Execute(context.Context, *Plan) (*Result, error)
+	// Transfer workspace archives in bounded chunks. The first message in each
+	// direction contains only the plan or result. Input steps start at zero.
+	Run(grpc.BidiStreamingServer[Input, Output]) error
 	mustEmbedUnimplementedProviderServer()
 }
 
@@ -68,6 +88,9 @@ type UnimplementedProviderServer struct{}
 
 func (UnimplementedProviderServer) Execute(context.Context, *Plan) (*Result, error) {
 	return nil, status.Error(codes.Unimplemented, "method Execute not implemented")
+}
+func (UnimplementedProviderServer) Run(grpc.BidiStreamingServer[Input, Output]) error {
+	return status.Error(codes.Unimplemented, "method Run not implemented")
 }
 func (UnimplementedProviderServer) mustEmbedUnimplementedProviderServer() {}
 func (UnimplementedProviderServer) testEmbeddedByValue()                  {}
@@ -108,6 +131,13 @@ func _Provider_Execute_Handler(srv interface{}, ctx context.Context, dec func(in
 	return interceptor(ctx, in, info, handler)
 }
 
+func _Provider_Run_Handler(srv interface{}, stream grpc.ServerStream) error {
+	return srv.(ProviderServer).Run(&grpc.GenericServerStream[Input, Output]{ServerStream: stream})
+}
+
+// This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
+type Provider_RunServer = grpc.BidiStreamingServer[Input, Output]
+
 // Provider_ServiceDesc is the grpc.ServiceDesc for Provider service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -120,6 +150,13 @@ var Provider_ServiceDesc = grpc.ServiceDesc{
 			Handler:    _Provider_Execute_Handler,
 		},
 	},
-	Streams:  []grpc.StreamDesc{},
+	Streams: []grpc.StreamDesc{
+		{
+			StreamName:    "Run",
+			Handler:       _Provider_Run_Handler,
+			ServerStreams: true,
+			ClientStreams: true,
+		},
+	},
 	Metadata: "windows.proto",
 }

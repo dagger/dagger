@@ -20,7 +20,7 @@ import (
 
 const hostProviderView = dagql.ExactView("internal-host-provider")
 
-var hostProviderNames = []string{sockets.GitAuth, sockets.Mac, sockets.RegistryAuth, sockets.Secrets}
+var hostProviderNames = []string{sockets.GitAuth, sockets.Mac, sockets.RegistryAuth, sockets.Secrets, sockets.Windows}
 
 // Repeated calls must keep the same provider identity. Otherwise the same
 // image pull can describe a different service each time it is selected.
@@ -56,8 +56,8 @@ func hostProviders(ctx context.Context, host dagql.ObjectResult[*core.Host], _ s
 			},
 			dagql.Selector{Field: "asServiceEndpoint"},
 		)
-		// Older clients reject the secrets socket as an unknown address.
-		if name == sockets.Secrets && status.Code(err) == codes.InvalidArgument {
+		// Skip optional endpoints that the attached client does not serve.
+		if (name == sockets.Secrets || name == sockets.Windows) && status.Code(err) == codes.InvalidArgument {
 			continue
 		}
 		if err != nil {
@@ -81,7 +81,7 @@ func hostProviderSocket(ctx context.Context, _ *core.Host, args struct {
 	Name       string
 	Configured bool `default:"false"`
 }) (result dagql.Result[*core.Socket], err error) {
-	if !slices.Contains(hostProviderNames, args.Name) && !(args.Configured && args.Name == sockets.Windows) {
+	if !slices.Contains(hostProviderNames, args.Name) {
 		return result, fmt.Errorf("unknown host provider %q", args.Name)
 	}
 	// Use the held scope even when workspace metadata points to another client.

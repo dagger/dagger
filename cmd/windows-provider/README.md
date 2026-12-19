@@ -29,6 +29,31 @@ docker run --rm --init --network none --device /dev/kvm \
 
 To permit administrator commands in the guest, append `-allow-system` to the last line. This grants that access to every client that can use the socket. Keep the provider running during the build.
 
+## Test the VM host
+
+In a second terminal, set `DAGGER_ENGINE` to the preview engine. Use the preview CLI on the VM host. The CLI detects `~/.dagger-windows/windows.sock` in a private directory. Run the local test.
+
+```sh
+dagger windows setup
+```
+
+## Share with CI
+
+Use one trusted engine for the VM host and CI. Replace the project and branch in this example.
+
+```sh
+dagger -m core share host-providers --only-endpoint windows \
+  --allow gitlab://gitlab.com/acme/app@main
+```
+
+Leave the command running. Copy the printed token settings to the CI job. Set `WINDOWS_PROVIDER` to the address after `--windows-provider`. Run this in CI.
+
+```sh
+dagger --windows-provider "$WINDOWS_PROVIDER" check
+```
+
+Modules inherit the selected provider. Sharing exposes only the local provider. A configured remote provider stays private.
+
 ## Run a command
 
 Use the CLI and engine built from the same Windows branch. In another terminal on the VM host, run the following query.
@@ -45,22 +70,25 @@ dagger --windows-provider "unix://$HOME/.dagger-windows/windows.sock" -m core ap
 GRAPHQL
 ```
 
-In a standalone Go client, use the generated core package.
+In a Go module, use the generated core package. This example sends a file to Windows and returns the result as a Dagger file.
 
 ```go
 import dag "dagger.io/dagger/core"
 
 // In a function with a context named ctx
-out, err := dag.Windows(dag.WindowsOpts{Exclusive: true}).
-    WithExec([]string{"whoami.exe"}).
-    Stdout(ctx)
+result := dag.Windows(dag.WindowsOpts{Exclusive: true}).
+    WithWorkdir("src").
+    WithFile("input.txt", input).
+    WithEnvVariable("TARGET", "result.txt").
+    WithExec([]string{"cmd.exe", "/c", "type input.txt > %TARGET%"}).
+    File("result.txt")
 ```
 
 ## Limits
 
-- Configure the provider on the client that runs the query. Nested modules do not inherit it. The host-providers service does not expose it.
+- Use paths relative to the workspace. Transfer regular files and directories only. Each transfer has a 512 MiB limit, including archive headers.
 - Only the final command returns standard output. If it exceeds 1 MiB, the sequence fails.
 - The provider uses Cua and QEMU. Guest networking is off. The prototype runs commands directly in the guest. It does not use the Buildbarn benchmark runner.
-- Reading `stdout` runs the whole sequence from the start. Commands in one sequence share a workspace. There is no file export or VM snapshot between evaluations.
+- Commands in one sequence share a workspace. `stdout`, `file`, `directory` and `sync` use the same result in the client session. Set `noCache: true` to request a fresh run. There is no persistent VM snapshot.
 - The provider runs one reusable VM and at most one private VM at a time. It discards a private VM after use. A failed command also discards the reusable VM if it ran there.
-- The live test needs an offline provider with `-allow-system`. Set `DAGGER_TEST_WINDOWS_SOCKET` to the socket path and run `go test ./core/schema -run '^TestWindowsContainerLive$' -count=1 -v` on Linux.
+- The live test needs an offline provider with `-allow-system`. Set `DAGGER_TEST_WINDOWS_SOCKET` to the socket path and run `go test ./core/schema -run '^TestWindows(Container|Workspace)Live$' -count=1 -v` on Linux.

@@ -6,6 +6,9 @@ if ($JobName -notmatch '^dg[a-z0-9]{12}$') { throw 'Invalid job' }
 $root = "C:\dgvm\$JobName"
 $work = "$root\work"
 $plan = Get-Content "$root\plan.json" -Raw -Encoding UTF8 | ConvertFrom-Json
+if ($plan.windows_version -and [Environment]::OSVersion.Version.ToString(3) -ne $plan.windows_version) {
+    throw "Windows version mismatch. Expected $($plan.windows_version), found $([Environment]::OSVersion.Version.ToString(3))"
+}
 $password = [System.Security.SecureString]::new()
 foreach ($character in ("aA1!" + [guid]::NewGuid().ToString('N')).ToCharArray()) {
     $password.AppendChar($character)
@@ -19,6 +22,13 @@ try {
     }
     New-Item -Type Directory $work | Out-Null
     $sid = "*$($user.SID)"
+    icacls.exe $root /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' "${sid}:(OI)(CI)RX" | Out-Null
+    if ($LASTEXITCODE) { throw 'Cannot protect job files' }
+    if ($plan.export_workspace) {
+        New-Item -Type Directory "$root\result" | Out-Null
+        icacls.exe "$root\result" /grant:r "${sid}:(OI)(CI)M" | Out-Null
+        if ($LASTEXITCODE) { throw 'Cannot prepare Windows output' }
+    }
     icacls.exe $work /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' "${sid}:(OI)(CI)M" | Out-Null
     if ($LASTEXITCODE) { throw 'Cannot protect workspace' }
     icacls.exe "$env:PUBLIC\Documents" /deny "${sid}:(WD,AD)" | Out-Null
@@ -62,5 +72,5 @@ try {
     icacls.exe "$env:PUBLIC\Documents" /remove:d $sid | Out-Null
     if ($LASTEXITCODE) { throw 'Cannot restore Public Documents' }
     Remove-LocalUser -SID $user.SID
-    Remove-Item -LiteralPath $root -Recurse -Force
+    if (!$plan.export_workspace) { Remove-Item -LiteralPath $root -Recurse -Force }
 }

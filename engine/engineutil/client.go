@@ -48,6 +48,7 @@ import (
 	"github.com/dagger/dagger/engine/session/pipe"
 	"github.com/dagger/dagger/engine/session/store"
 	"github.com/dagger/dagger/engine/session/terminal"
+	"github.com/dagger/dagger/engine/session/windowsvm"
 	"github.com/dagger/dagger/engine/slog"
 	"github.com/dagger/dagger/util/gitutil"
 )
@@ -98,7 +99,8 @@ type Opts struct {
 	GetMainClientCaller  func(context.Context) (SessionCaller, error)
 	GetRegistryResolver  func(context.Context) (*serverresolver.Resolver, error)
 	// GetMacProvisioningClient uses the held execution scope and its Mac route.
-	GetMacProvisioningClient func(context.Context, string) (mac.Client, error)
+	GetMacProvisioningClient     func(context.Context, string) (mac.Client, error)
+	GetWindowsProvisioningClient func(context.Context) (windowsvm.ProviderClient, error)
 
 	Interactive        bool
 	InteractiveCommand []string

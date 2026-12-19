@@ -1,8 +1,11 @@
 package schema
 
 import (
+	"archive/tar"
+	"bytes"
 	"context"
 	"encoding/json"
+	"io"
 	"net"
 	"os"
 	"strings"
@@ -11,9 +14,9 @@ import (
 	"github.com/dagger/dagger/core"
 	"github.com/dagger/dagger/dagql"
 	"github.com/dagger/dagger/engine"
-	engineclient "github.com/dagger/dagger/engine/client"
-	"github.com/dagger/dagger/engine/session/sockets"
+	"github.com/dagger/dagger/engine/engineutil"
 	"github.com/dagger/dagger/engine/session/windowsvm"
+	"github.com/dagger/dagger/engine/snapshots/testutil"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
@@ -29,19 +32,66 @@ func (p testWindowsProvider) Execute(ctx context.Context, plan *windowsvm.Plan) 
 	return p.run(ctx, plan)
 }
 
+func (p testWindowsProvider) Run(s windowsvm.Provider_RunServer) error {
+	f, err := s.Recv()
+	if err != nil {
+		return err
+	}
+	for {
+		_, err = s.Recv()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return err
+		}
+	}
+	res, err := p.run(s.Context(), f.Plan)
+	if err != nil {
+		return err
+	}
+	if err = s.Send(&windowsvm.Output{Result: res}); err != nil {
+		return err
+	}
+	var buf bytes.Buffer
+	w := tar.NewWriter(&buf)
+	if err = w.WriteHeader(&tar.Header{Name: "proof.txt", Mode: 0644, Size: 2}); err != nil {
+		return err
+	}
+	if _, err = w.Write([]byte("ok")); err != nil {
+		return err
+	}
+	if err = w.Close(); err != nil {
+		return err
+	}
+	return s.Send(&windowsvm.Output{Data: buf.Bytes()})
+}
+
+type windowsTestServer struct {
+	*scratchTestServer
+	provider windowsvm.ProviderClient
+}
+
+func (s *windowsTestServer) Engine(context.Context) (*engineutil.Client, error) {
+	return &engineutil.Client{Opts: &engineutil.Opts{GetWindowsProvisioningClient: func(context.Context) (windowsvm.ProviderClient, error) { return s.provider, nil }}}, nil
+}
 func windowsTestQuery(t *testing.T, provider windowsvm.ProviderServer) func(string) string {
 	t.Helper()
 	listener := bufconn.Listen(1 << 20)
 	server := grpc.NewServer()
-	providers := sockets.HostProviders{sockets.DefaultProviderURL(sockets.Windows): func(s *grpc.Server) { windowsvm.RegisterProviderServer(s, provider) }}
-	engineclient.SocketProvider{EnableHostNetworkAccess: true, Providers: providers}.Register(server)
+	windowsvm.RegisterProviderServer(server, provider)
 	go func() { _ = server.Serve(listener) }()
 	conn, err := grpc.NewClient("passthrough:provider", grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) { return listener.DialContext(ctx) }), grpc.WithTransportCredentials(insecure.NewCredentials()))
 	require.NoError(t, err)
 	t.Cleanup(func() { conn.Close(); server.Stop(); listener.Close() })
+	return windowsQuery(t, windowsvm.NewProviderClient(conn))
+}
+func windowsQuery(t *testing.T, provider windowsvm.ProviderClient) func(string) string {
+	t.Helper()
 	md := &engine.ClientMetadata{SessionID: "windows-session", ClientID: "host"}
-	srv := &inertSecretServer{currentTypeDefsTestServer: &currentTypeDefsTestServer{mainClient: md}, conns: map[string]*grpc.ClientConn{"host": conn}}
-	cache, err := dagql.NewCache(t.Context(), "", nil, nil)
+	store := testutil.NewStore(t)
+	srv := &windowsTestServer{scratchTestServer: &scratchTestServer{currentTypeDefsTestServer: &currentTypeDefsTestServer{mainClient: md, platform: core.Platform{OS: "linux", Architecture: "amd64"}}, manager: store.Manager}, provider: provider}
+	cache, err := dagql.NewCache(t.Context(), "", store.Manager, nil)
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, cache.Close(context.Background())) })
 	root := core.NewRoot(srv)
@@ -116,10 +166,8 @@ func TestWindowsContainerLive(t *testing.T) {
 	conn, err := grpc.NewClient("unix://"+path, grpc.WithTransportCredentials(insecure.NewCredentials()))
 	require.NoError(t, err)
 	defer conn.Close()
-	query := windowsTestQuery(t, testWindowsProvider{run: func(ctx context.Context, p *windowsvm.Plan) (*windowsvm.Result, error) {
-		return windowsvm.NewProviderClient(conn).Execute(ctx, p)
-	}})
-	const probe = `withExec(args:["powershell.exe","-NoProfile","-Command","(Get-CimInstance Win32_OperatingSystem).LastBootUpTime.Ticks; whoami"]){stdout}`
+	query := windowsQuery(t, windowsvm.NewProviderClient(conn))
+	const probe = `withExec(args:["powershell.exe","-NoProfile","-Command","(Get-CimInstance Win32_OperatingSystem).LastBootUpTime.Ticks; whoami"],noCache:true){stdout}`
 	run := func(selector string) []string {
 		t.Helper()
 		var data struct {
@@ -140,4 +188,39 @@ func TestWindowsContainerLive(t *testing.T) {
 	result := query(`{windows{withSystemExec(args:["cmd.exe","/c","echo OK>proof.txt"]){withExec(args:["cmd.exe","/c","type proof.txt && whoami"]){stdout}}}}`)
 	require.Contains(t, result, "OK")
 	require.Contains(t, result, `\\dg`)
+}
+
+func TestWindowsResult(t *testing.T) {
+	plans := make(chan *windowsvm.Plan, 5)
+	query := windowsTestQuery(t, testWindowsProvider{run: func(_ context.Context, p *windowsvm.Plan) (*windowsvm.Result, error) {
+		plans <- p
+		return &windowsvm.Result{Stdout: []byte("ok")}, nil
+	}})
+	data := query(`{windows(windowsVersion:"10.0.20348"){withEnvVariable(name:"Test",value:"first"){withExec(args:["whoami"]){withEnvVariable(name:"TEST",value:"second"){withExec(args:["whoami"],timeoutSeconds:20){stdout file(path:"proof.txt"){contents} directory(path:"."){entries} sync{id}}}}}}}`)
+	require.Contains(t, data, `"contents":"ok"`)
+	require.Contains(t, data, `"entries":["proof.txt"]`)
+	require.Len(t, plans, 1)
+	p := <-plans
+	require.Equal(t, "10.0.20348", p.WindowsVersion)
+	require.Equal(t, map[string]string{"Test": "first"}, p.Commands[0].Env)
+	require.Equal(t, map[string]string{"TEST": "second"}, p.Commands[1].Env)
+	require.EqualValues(t, 20, p.Commands[1].TimeoutSeconds)
+}
+
+func TestWindowsWorkspaceLive(t *testing.T) {
+	socket := os.Getenv("DAGGER_TEST_WINDOWS_SOCKET")
+	if socket == "" {
+		t.Skip("requires the Windows provider")
+	}
+	conn, err := grpc.NewClient("unix://"+socket, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	require.NoError(t, err)
+	defer conn.Close()
+	query := windowsQuery(t, windowsvm.NewProviderClient(conn))
+	var src struct {
+		Directory struct{ WithNewFile struct{ ID string } }
+	}
+	require.NoError(t, json.Unmarshal([]byte(query(`{directory{withNewFile(path:"input.txt",contents:"from Linux"){id}}}`)), &src))
+	data := query(`{windows{withWorkdir(path:"src"){withDirectory(path:".",directory:"` + src.Directory.WithNewFile.ID + `"){withEnvVariable(name:"GUEST",value:"Windows"){withExec(args:["cmd.exe","/c","type input.txt > result.txt && echo %GUEST%>>result.txt"]){withExec(args:["cmd.exe","/c","type result.txt"]){stdout file(path:"result.txt"){contents} directory(path:"."){entries}}}}}}}}`)
+	require.Contains(t, data, `"contents":"from LinuxWindows\r\n"`)
+	require.Contains(t, data, `"stdout":"from LinuxWindows\r\n"`)
 }
