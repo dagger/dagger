@@ -75,6 +75,10 @@ type foreignWaiter struct {
 	req      *CallRequest
 	identity requestIdentity
 	joinedAt time.Time
+	// waited is how long the waiter waited on the run: from joinedAt to the end of
+	// its wait, which is before it stops its copy of the run's telemetry. The
+	// waiter's own goroutine sets it, once, before it reads it.
+	waited time.Duration
 
 	// left is set under callsMu when the waiter stops waiting.
 	left bool
@@ -691,7 +695,7 @@ func (c *Cache) finishForeignWait(ctx context.Context, sessionID string, resolve
 		// The failed run's last waiter ends what is left of it, as it does within
 		// a session.
 		c.leaveForeign(oc, fw, oc.err)
-		c.noteSharedRelease(ctx, oc, sessionID, reason, time.Since(fw.joinedAt))
+		c.noteSharedRelease(ctx, oc, sessionID, reason, fw.waited)
 		return nil, errRunOwnCall
 	}
 
@@ -719,7 +723,7 @@ func (c *Cache) finishForeignWait(ctx context.Context, sessionID string, resolve
 		return nil, err
 	case !ok:
 		// The hit can't be served: the call runs instead, as for any hit.
-		c.noteSharedRelease(ctx, oc, sessionID, sharedReleaseRecheckFailed, time.Since(fw.joinedAt))
+		c.noteSharedRelease(ctx, oc, sessionID, sharedReleaseRecheckFailed, fw.waited)
 		return nil, errRunOwnCall
 	}
 	c.captureSessionLazySpanContext(ctx, sessionID, res)

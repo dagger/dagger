@@ -12,6 +12,8 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/otel/trace"
 	"gotest.tools/v3/assert"
+
+	"github.com/dagger/dagger/engine/wcprof"
 )
 
 // fakeRunTelemetry records what the cache tells the run telemetry hook.
@@ -22,13 +24,16 @@ type fakeRunTelemetry struct {
 	mu      sync.Mutex
 	begun   []RunSpans
 	sources []*fakeRunSource
+	// onStop, if set, runs where each copy is stopped, before it records the
+	// stop, and the stop waits for it.
+	onStop func()
 }
 
 func (f *fakeRunTelemetry) BeginRun(_ context.Context, spans RunSpans) RunTelemetrySource {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.begun = append(f.begun, spans)
-	src := &fakeRunSource{run: spans.Call, cache: f.cache}
+	src := &fakeRunSource{run: spans.Call, cache: f.cache, onStop: f.onStop}
 	f.sources = append(f.sources, src)
 	return src
 }
@@ -46,8 +51,9 @@ func (f *fakeRunTelemetry) begins() []RunSpans {
 }
 
 type fakeRunSource struct {
-	run   trace.SpanContext
-	cache *Cache
+	run    trace.SpanContext
+	cache  *Cache
+	onStop func()
 
 	mu     sync.Mutex
 	copies []*fakeRunCopy
@@ -67,7 +73,7 @@ func (s *fakeRunSource) Follow(_ context.Context, spans RunSpans) RunTelemetryCo
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.heldAtFollow = append(s.heldAtFollow, held)
-	cp := &fakeRunCopy{waiter: spans.Call, spans: spans}
+	cp := &fakeRunCopy{waiter: spans.Call, spans: spans, onStop: s.onStop}
 	s.copies = append(s.copies, cp)
 	return cp
 }
@@ -87,8 +93,9 @@ func (s *fakeRunSource) followed() []*fakeRunCopy {
 type fakeRunCopy struct {
 	waiter trace.SpanContext
 	// spans are the spans the waiter's call was given.
-	spans RunSpans
-	cuts  atomic.Int32
+	spans  RunSpans
+	onStop func()
+	cuts   atomic.Int32
 
 	mu    sync.Mutex
 	stops []bool
@@ -99,6 +106,9 @@ type fakeRunCopy struct {
 func (c *fakeRunCopy) Cut() { c.cuts.Add(1) }
 
 func (c *fakeRunCopy) Stop(_ context.Context, drain bool) {
+	if c.onStop != nil {
+		c.onStop()
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.stops = append(c.stops, drain)
@@ -384,6 +394,95 @@ func TestCacheRunTelemetryIsCutWhereTheRunReleasesItsWaiter(t *testing.T) {
 			f.releaseSessions("a", "b")
 		})
 	}
+}
+
+// A waiter that the run excludes stops waiting on the run where it wakes, and
+// then stops its copy of the run's telemetry, which can take a while. What it
+// waited on is the run's execution: the span that says it waits on another
+// session ends, and the wait is recorded, before the copy stops. A run that goes
+// on to its publication meanwhile is not what the waiter waited on, so the wait
+// does not name it.
+func TestCacheExcludedWaiterEndsItsWaitBeforeItStopsItsCopy(t *testing.T) {
+	t.Parallel()
+
+	wcprof.EnsureRecorder()
+	rt := &fakeRunTelemetry{}
+	f := newCacheTestShare(t, "rtwaitend", WithRunTelemetry(rt))
+	rt.cache = f.cache
+	sr, rootCtx, root := newRecordingRoot("run-telemetry")
+	aReq, bReq := f.request("a"), f.request("b")
+	first, second := newCacheTestGate(t), newCacheTestGate(t)
+	produce := func(ctx context.Context) (AnyResult, error) {
+		f.callbacks.Add(1)
+		first.once.Do(func() { close(first.started) })
+		<-first.proceed
+		BindToSession(ctx)
+		second.once.Do(func() { close(second.started) })
+		<-second.proceed
+		return f.value(aReq, 1), nil
+	}
+	// The waiter's copy stops when the test lets it. What the waiter's span says
+	// of its wait when the copy begins to stop is what is read.
+	stopping, letStop := make(chan struct{}), make(chan struct{})
+	var releaseStop sync.Once
+	t.Cleanup(func() { releaseStop.Do(func() { close(letStop) }) })
+	var waitEndedWhenStopping atomic.Bool
+	var stoppedAt atomic.Int64
+	rt.onStop = func() {
+		stoppedAt.Store(time.Now().UnixNano())
+		waitEndedWhenStopping.Store(len(sessionWaitSpans(sr.Ended())) == 1)
+		close(stopping)
+		<-letStop
+	}
+	// A call that records into the profile as well as the trace, under the span
+	// the server's telemetry started for it, as the publication's span needs.
+	traced := func(session, name string, req *CallRequest) (context.Context, trace.Span) {
+		ctx, span := f.tracedCtx(session, rootCtx, name)
+		return withOwnCallSpan(wcprof.ContextWithProfiling(ctx), req.ResultCall, span), span
+	}
+	aCtx, aSpan := traced("a", "Query.producer", aReq)
+	aDone := f.call(aCtx, "a", aReq, produce)
+	first.awaitStarted(t)
+	bCtx, bSpan := traced("b", "Query.foreign", bReq)
+	bDone := f.call(bCtx, "b", bReq, f.immediate(bReq, 2))
+	f.awaitForeign("a", 1)
+	require.Eventually(t, func() bool { return len(rt.source(0).followed()) == 1 }, 5*time.Second, time.Millisecond,
+		"the foreign call did not follow the run")
+
+	first.release()
+	select {
+	case <-stopping:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the run did not exclude the waiter")
+	}
+	assert.Assert(t, waitEndedWhenStopping.Load(), "the span of the wait was still running when the waiter began to stop its copy")
+
+	// The run goes on to its publication while the copy is still stopping.
+	second.release()
+	assert.NilError(t, f.receive(aDone, "the producer's call").err)
+	releaseStop.Do(func() { close(letStop) })
+	assert.NilError(t, f.receive(bDone, "the waiter the run excluded").err)
+	aSpan.End()
+	bSpan.End()
+	root.End()
+
+	ended := sr.Ended()
+	// The waiter's own call that follows the run's exclusion waits on its own
+	// execution too, under another reason, and is not the wait read here.
+	var waits []recordedWait
+	for _, w := range recordedWaits(spanBySpanID(t, ended, bSpan.SpanContext().SpanID())) {
+		if w.reason == wcprof.WaitReasonSingleflight.String() {
+			waits = append(waits, w)
+		}
+	}
+	require.Len(t, waits, 1, "the waiter waited on the run's execution, and on nothing more")
+	for _, s := range ended {
+		if s.Name() == publishResultSpanName {
+			assert.Assert(t, waits[0].target.SpanID() != s.SpanContext().SpanID(), "the wait names the run's publication, which began after the wait ended")
+		}
+	}
+	assert.Assert(t, waits[0].end <= stoppedAt.Load(), "the wait was recorded as going on while the waiter stopped its copy")
+	f.releaseSessions("a", "b")
 }
 
 // A waiter that the run excluded, or whose run declined reuse, before the

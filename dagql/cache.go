@@ -9267,6 +9267,20 @@ func (c *Cache) wait(
 	case <-ctx.Done():
 		canceledErr = context.Cause(ctx)
 	}
+	// The wait ends where the select does. What the waiter does after it, such
+	// as stopping its copy of the run's telemetry, is not a wait on the run, and
+	// the run may have gone on to its publication meanwhile, which the wait must
+	// not name.
+	if fw != nil {
+		fw.waited = time.Since(fw.joinedAt)
+	}
+	if sessionWait != nil {
+		sessionWait.End()
+	}
+	if fw != nil && c.testAfterWaitSelect != nil {
+		c.testAfterWaitSelect(completed)
+	}
+	c.endCallWait(ctx, oc, reason, profWait, joined, waitStart)
 	if runCopy != nil {
 		// The copy of the run's telemetry is complete before the call returns,
 		// so the waiter's call span ends after it. Only a waiter that takes the
@@ -9280,13 +9294,6 @@ func (c *Cache) wait(
 			fw.decision.joined
 		runCopy.Stop(ctx, takesRun)
 	}
-	if sessionWait != nil {
-		sessionWait.End()
-	}
-	if fw != nil && c.testAfterWaitSelect != nil {
-		c.testAfterWaitSelect(completed)
-	}
-	c.endCallWait(ctx, oc, reason, profWait, joined, waitStart)
 
 	if fw != nil && (completed || canceledErr == errRunOwnCall || canceledErr == errJoinedCallDeclinedReuse) {
 		// The select above picks at random among the channels that are ready. A
@@ -9319,9 +9326,9 @@ func (c *Cache) wait(
 			// itself: the cache counts it as it counts one released at the run's end.
 			switch canceledErr {
 			case errJoinedCallDeclinedReuse:
-				c.noteSharedRelease(ctx, oc, sessionID, sharedReleaseReuseDeclined, time.Since(fw.joinedAt))
+				c.noteSharedRelease(ctx, oc, sessionID, sharedReleaseReuseDeclined, fw.waited)
 			case errRunOwnCall:
-				c.noteSharedRelease(ctx, oc, sessionID, c.excludedReason(fw), time.Since(fw.joinedAt))
+				c.noteSharedRelease(ctx, oc, sessionID, c.excludedReason(fw), fw.waited)
 			}
 		}
 		c.callsMu.Lock()
