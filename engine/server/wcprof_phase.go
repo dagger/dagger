@@ -99,7 +99,7 @@ type engineReading struct {
 
 func readEngine() engineReading {
 	var c engineReading
-	us := func(tv unix.Timeval) int64 { return tv.Sec*1_000_000 + tv.Usec }
+	us := timevalMicros
 	var ru unix.Rusage
 	if unix.Getrusage(unix.RUSAGE_SELF, &ru) == nil {
 		c.process = wcprof.Usage{CPUUserUS: us(ru.Utime), CPUSystemUS: us(ru.Stime), MinorFaults: ru.Minflt, MajorFaults: ru.Majflt}
@@ -130,7 +130,7 @@ func readProcessCPU() (wcprof.Usage, bool) {
 	if unix.Getrusage(unix.RUSAGE_SELF, &ru) != nil {
 		return wcprof.Usage{}, false
 	}
-	us := func(tv unix.Timeval) int64 { return tv.Sec*1_000_000 + tv.Usec }
+	us := timevalMicros
 	return wcprof.Usage{CPUUserUS: us(ru.Utime), CPUSystemUS: us(ru.Stime)}, true
 }
 

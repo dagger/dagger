@@ -14,7 +14,6 @@ import (
 
 	"golang.org/x/sys/unix"
 
-	"github.com/containerd/containerd/v2/core/mount"
 	"github.com/dagger/dagger/core"
 	"github.com/dagger/dagger/engine/slog"
 	"github.com/dagger/dagger/internal/buildkit/util/disk"
@@ -178,7 +177,7 @@ func (srv *Server) sweepLocalCacheTrash(ctx context.Context, trashDirs []string)
 		// descending into mounted filesystems. Mount paths follow the rename,
 		// so they show up under the trash dir. Best-effort: anything missed
 		// is caught by the EBUSY fallback in removeOnePaced.
-		if err := mount.UnmountRecursive(trashDir, unix.MNT_DETACH); err != nil {
+		if err := detachMountsUnder(trashDir); err != nil {
 			slog.Warn("failed to unmount leftover mounts under discarded local cache state", "dir", trashDir, "err", err)
 		}
 		err := removeAllPaced(ctx, trashDir, pacer)
@@ -303,7 +302,7 @@ func removeOnePaced(ctx context.Context, path string, pacer *trashPacer) error {
 	if errors.Is(err, unix.EBUSY) {
 		// Likely a mountpoint left behind by an unclean shutdown; detach it
 		// and retry. MNT_DETACH succeeds even while the mount is in use.
-		if unmountErr := unix.Unmount(path, unix.MNT_DETACH); unmountErr == nil {
+		if unmountErr := detachMount(path); unmountErr == nil {
 			err = os.Remove(path)
 			if err == nil || errors.Is(err, fs.ErrNotExist) {
 				return nil
