@@ -1,0 +1,6 @@
+kind: Added
+body: 'The prompt to apply or discard changes offers a third choice, `Show diff`, which prints the full diff of the changes before you decide.'
+time: 2026-12-17T16:37:00Z
+custom:
+  Author: eunomie
+  PR: "15576"

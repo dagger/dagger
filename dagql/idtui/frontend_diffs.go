@@ -654,7 +654,7 @@ func (st *diffDetailState) bodyLines(profile termenv.Profile, width int) []strin
 	case st.loading:
 		body = append(body, faint("Loading diff…"))
 	case st.err != nil:
-		for _, line := range strings.Split(sanitizeDiffText("failed to load diff: "+st.err.Error()), "\n") {
+		for _, line := range strings.Split(SanitizeDiffText("failed to load diff: "+st.err.Error()), "\n") {
 			body = append(body, out.String(line).Foreground(termenv.ANSIRed).String())
 		}
 	default:
@@ -688,12 +688,12 @@ func prepareDiffDetail(profile termenv.Profile, detail DiffDetail, err error) *d
 	if err != nil {
 		return st
 	}
-	if header := strings.TrimRight(sanitizeDiffText(detail.Header), "\n "); header != "" {
+	if header := strings.TrimRight(SanitizeDiffText(detail.Header), "\n "); header != "" {
 		for _, line := range strings.Split(header, "\n") {
 			st.header = append(st.header, tuist.ExpandTabs(line, diffTabWidth))
 		}
 	}
-	patch := strings.TrimRight(sanitizeDiffText(detail.Patch), "\n")
+	patch := strings.TrimRight(SanitizeDiffText(detail.Patch), "\n")
 	if patch == "" {
 		return st
 	}
@@ -768,10 +768,10 @@ func diffStatEntries(lines []string) []patchpreview.Entry {
 	return entries
 }
 
-// sanitizeDiffText neutralizes control characters in repository data (file
+// SanitizeDiffText neutralizes control characters in repository data (file
 // contents, commit messages) so they are displayed, never interpreted by the
 // terminal. Newlines and tabs are kept for layout; CRLF becomes LF.
-func sanitizeDiffText(s string) string {
+func SanitizeDiffText(s string) string {
 	s = strings.ReplaceAll(s, "\r\n", "\n")
 	return strings.Map(func(r rune) rune {
 		if r == '\n' || r == '\t' {
@@ -784,7 +784,7 @@ func sanitizeDiffText(s string) string {
 	}, s)
 }
 
-// sanitizeDiffLine is sanitizeDiffText for a single line.
+// sanitizeDiffLine is SanitizeDiffText for a single line.
 func sanitizeDiffLine(s string) string {
 	return strings.Map(func(r rune) rune {
 		if unicode.IsControl(r) {

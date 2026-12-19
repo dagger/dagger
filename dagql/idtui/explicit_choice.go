@@ -23,15 +23,17 @@ type ExplicitChoice[T comparable] struct {
 	description string
 	theme       *huh.Theme
 	keymap      huh.SelectKeyMap
+	shortcuts   map[string]T
 }
 
 var _ huh.Field = (*ExplicitChoice[string])(nil)
 
 func NewExplicitChoice[T comparable](value *T, options ...huh.Option[T]) *ExplicitChoice[T] {
 	field := &ExplicitChoice[T]{
-		options: options,
-		value:   value,
-		keymap:  huh.NewDefaultKeyMap().Select,
+		options:   options,
+		value:     value,
+		keymap:    huh.NewDefaultKeyMap().Select,
+		shortcuts: map[string]T{},
 	}
 	field.selectField = huh.NewSelect[T]().Options(options...).Value(value).Inline(true)
 	return field
@@ -54,9 +56,23 @@ func (field *ExplicitChoice[T]) Description(description string) *ExplicitChoice[
 	return field
 }
 
+// Shortcut submits value when one of keys is pressed.
+func (field *ExplicitChoice[T]) Shortcut(value T, keys ...string) *ExplicitChoice[T] {
+	for _, k := range keys {
+		field.shortcuts[k] = value
+	}
+	return field
+}
+
 func (field *ExplicitChoice[T]) Init() tea.Cmd { return field.selectField.Init() }
 
 func (field *ExplicitChoice[T]) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	if msg, ok := msg.(tea.KeyMsg); ok {
+		if value, ok := field.shortcuts[msg.String()]; ok {
+			*field.value = value
+			return field, huh.NextField
+		}
+	}
 	model, cmd := field.selectField.Update(msg)
 	field.selectField = model.(*huh.Select[T])
 	return field, cmd
