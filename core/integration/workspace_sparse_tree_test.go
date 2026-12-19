@@ -554,15 +554,16 @@ func (WorkspaceSuite) TestGitWorkspaceSparseReadsAcrossCommits(ctx context.Conte
 	require.Contains(t, outcomes[moved], "executed", "a read of a file the commit changed must be made again")
 }
 
-// TestGitWorkspaceFullReadsReachOutsideASparseRead asserts that a read of a
-// directory without a filter, a view into the whole tree, reaches what's outside
-// it, after a filtered read of the same directory that the whole tree wasn't
-// needed for, and before one. The two directories' own files are the same, so
-// work on one must not stand in for the other. The filtered read comes from
-// the sparse tree where it holds the directory's files (the module's, "planned")
-// and from a tree of the read's own where it doesn't ("own"), and the
-// directory has a symlink that leads out of it.
-func (WorkspaceSuite) TestGitWorkspaceFullReadsReachOutsideASparseRead(ctx context.Context, t *testctx.T) {
+// TestGitWorkspaceFullReadsStayInsideAfterASparseRead asserts that a read of
+// a directory without a filter, after a filtered read of the same directory
+// that the whole tree wasn't needed for, and before one, holds only its own
+// files: a link in it leading outside it reaches nothing, as it does in the
+// filtered copy, while the workspace itself still reads what's outside the
+// directory. The filtered read comes from the sparse tree where it holds the
+// directory's files (the module's, "planned") and from a tree of the read's own
+// where it doesn't ("own"), and the directory has a symlink that leads out of
+// it.
+func (WorkspaceSuite) TestGitWorkspaceFullReadsStayInsideAfterASparseRead(ctx context.Context, t *testctx.T) {
 	c := connect(ctx, t)
 
 	type read struct {
@@ -594,12 +595,16 @@ func (WorkspaceSuite) TestGitWorkspaceFullReadsReachOutsideASparseRead(ctx conte
 		t.Run(route.name, func(ctx context.Context, t *testctx.T) {
 			// The reads run in subtests that run in parallel, so each takes the
 			// context and test of the one that calls it.
-			view := func(ctx context.Context, t *testctx.T, ref, want string) {
+			view := func(ctx context.Context, t *testctx.T, ref string) {
 				t.Helper()
-				out, err := workspaceQuery(ctx, t, c, ref,
-					fmt.Sprintf(`{currentWorkspace{directory(path: %q){file(path: %q){contents}}}}`, route.dir, route.link))
+				// The workspace itself reads the file the symlink leads to, so
+				// the view failing to is the boundary, not a missing file.
+				out, err := workspaceQuery(ctx, t, c, ref, `{currentWorkspace{file(path: "/outside/also.txt"){contents}}}`)
 				require.NoError(t, err)
-				require.Contains(t, out, want, "the view reaches the file its symlink leads to")
+				require.Contains(t, out, "also")
+				_, err = workspaceQuery(ctx, t, c, ref,
+					fmt.Sprintf(`{currentWorkspace{directory(path: %q){file(path: %q){contents}}}}`, route.dir, route.link))
+				require.Error(t, err, "a link out of a directory read must not reach outside it")
 			}
 			copied := func(ctx context.Context, t *testctx.T, ref string, opts core.WorkspaceDirectoryOpts) {
 				t.Helper()
@@ -618,7 +623,7 @@ func (WorkspaceSuite) TestGitWorkspaceFullReadsReachOutsideASparseRead(ctx conte
 				ref := complete + "@base"
 				_, err := workspaceReadDigest(ctx, t, c, ref, route.dir, core.WorkspaceDirectoryOpts{Include: []string{route.one}})
 				require.NoError(t, err)
-				view(ctx, t, ref, "also")
+				view(ctx, t, ref)
 			})
 			for _, r := range route.reads {
 				t.Run(r.name+", copy first", func(ctx context.Context, t *testctx.T) {
@@ -626,16 +631,16 @@ func (WorkspaceSuite) TestGitWorkspaceFullReadsReachOutsideASparseRead(ctx conte
 					ref := complete + "@base"
 					_, err := workspaceReadDigest(ctx, t, c, ref, route.dir, r.opts)
 					require.NoError(t, err)
-					view(ctx, t, ref, "also")
+					view(ctx, t, ref)
 					copied(ctx, t, ref, r.opts)
 				})
 				t.Run(r.name+", view first", func(ctx context.Context, t *testctx.T) {
 					complete, _ := sparseWorkspaceRepo(ctx, t, c, "type Probe { pub name: String! { \"probe\" } }\n")
 					ref := complete + "@base"
-					view(ctx, t, ref, "also")
+					view(ctx, t, ref)
 					_, err := workspaceReadDigest(ctx, t, c, ref, route.dir, r.opts)
 					require.NoError(t, err)
-					view(ctx, t, ref, "also")
+					view(ctx, t, ref)
 					copied(ctx, t, ref, r.opts)
 				})
 			}
