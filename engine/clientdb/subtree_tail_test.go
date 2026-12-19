@@ -18,6 +18,12 @@ func tailSpan(id, parent string) Span {
 	return row
 }
 
+func tailNamed(id, parent, name string) Span {
+	row := tailSpan(id, parent)
+	row.Name = name
+	return row
+}
+
 func tailSpanIDs(rows []Span) []string {
 	ids := make([]string, len(rows))
 	for i, row := range rows {
@@ -192,4 +198,139 @@ func TestSubtreeTailStartedLateFindsTheWholeSubtree(t *testing.T) {
 
 	require.ElementsMatch(t, []string{"a", "b", "c"}, tailSpanIDs(batch.Spans))
 	require.Equal(t, []string{"one", "two"}, tailLogBodies(t, batch.Logs))
+}
+
+// leavesOutSkipped is the skip rule of the tests: a direct child named
+// "skipped" is left out.
+func leavesOutSkipped(row Span) bool { return row.Name == "skipped" }
+
+// A tail that also follows a second root returns what is beneath it and its
+// own logs, and not its own span, except the direct children that skip leaves
+// out, with what is beneath them and their logs. The root's own subtree is
+// followed even where the root lies beneath a child that is left out, which
+// is where a check's call lies beneath the report of the check's run.
+func TestSubtreeTailAlsoFollowsTheSecondRootLeavingOutWhatSkipSays(t *testing.T) {
+	db := openTailStore(t)
+	_, err := db.AppendSpans([]Span{
+		tailNamed("attr", "", "check"),
+		tailNamed("run-report", "attr", "skipped"),
+		tailSpan("run", "run-report"),
+		tailSpan("fn", "run"),
+		tailNamed("request", "attr", "request"),
+		tailSpan("exec", "request"),
+		tailNamed("rerun-report", "attr", "skipped"),
+		tailSpan("rerun-fn", "rerun-report"),
+		tailSpan("elsewhere", "other"),
+	})
+	require.NoError(t, err)
+	_, err = db.AppendLogs([]Log{
+		selectionLog(t, "attr", selectionText("on the second root")),
+		selectionLog(t, "run-report", selectionText("on a report")),
+		selectionLog(t, "run", selectionText("on the root")),
+		selectionLog(t, "fn", selectionText("on the root's child")),
+		selectionLog(t, "exec", selectionText("on the output")),
+		selectionLog(t, "rerun-fn", selectionText("on a left out child's child")),
+		selectionLog(t, "elsewhere", selectionText("on elsewhere")),
+	})
+	require.NoError(t, err)
+
+	batch, err := db.TailSubtree("run", TailAlso("attr", leavesOutSkipped)).Next(t.Context(), 100)
+	require.NoError(t, err)
+
+	require.ElementsMatch(t, []string{"fn", "request", "exec"}, tailSpanIDs(batch.Spans),
+		"neither root, nor a child that is left out, nor what is beneath one")
+	require.ElementsMatch(t,
+		[]string{"on the second root", "on the root", "on the root's child", "on the output"},
+		tailLogBodies(t, batch.Logs))
+}
+
+// A span is judged when its row arrives, whenever that is, and what lies beneath
+// it follows the judgement: it is placed with the child that is kept, though it
+// arrived first, and is never placed beneath a child that is left out, whether
+// it arrived before the child or after the judgement.
+func TestSubtreeTailAlsoJudgesAChildWhenItArrives(t *testing.T) {
+	db := openTailStore(t)
+	tail := db.TailSubtree("run", TailAlso("attr", leavesOutSkipped))
+
+	_, err := db.AppendSpans([]Span{tailSpan("early-kept", "request"), tailSpan("early-left-out", "report")})
+	require.NoError(t, err)
+	_, err = db.AppendLogs([]Log{
+		selectionLog(t, "early-kept", selectionText("kept, early")),
+		selectionLog(t, "early-left-out", selectionText("left out, early")),
+	})
+	require.NoError(t, err)
+	batch, err := tail.Next(t.Context(), 100)
+	require.NoError(t, err)
+	require.Empty(t, batch.Spans, "the parents have not arrived")
+
+	_, err = db.AppendSpans([]Span{tailNamed("request", "attr", "request"), tailNamed("report", "attr", "skipped")})
+	require.NoError(t, err)
+	var spans, logs []string
+	for range 3 {
+		batch, err = tail.Next(t.Context(), 100)
+		require.NoError(t, err)
+		spans = append(spans, tailSpanIDs(batch.Spans)...)
+		logs = append(logs, tailLogBodies(t, batch.Logs)...)
+	}
+	require.ElementsMatch(t, []string{"request", "early-kept"}, spans)
+	require.Equal(t, []string{"kept, early"}, logs)
+
+	_, err = db.AppendSpans([]Span{tailSpan("late-kept", "request"), tailSpan("late-left-out", "report"), tailSpan("deeper-left-out", "early-left-out")})
+	require.NoError(t, err)
+	_, err = db.AppendLogs([]Log{
+		selectionLog(t, "late-kept", selectionText("kept, late")),
+		selectionLog(t, "late-left-out", selectionText("left out, late")),
+	})
+	require.NoError(t, err)
+	batch, err = tail.Next(t.Context(), 100)
+	require.NoError(t, err)
+	require.Equal(t, []string{"late-kept"}, tailSpanIDs(batch.Spans))
+	require.Equal(t, []string{"kept, late"}, tailLogBodies(t, batch.Logs))
+}
+
+// Only a direct child of the second root is judged, once, with its newest row:
+// the tail reads the row of a span it places by its parent edges alone, so what
+// the reading costs follows the second root's children, and not its subtree.
+func TestSubtreeTailAlsoJudgesEachDirectChildOnceAndNothingElse(t *testing.T) {
+	db := openTailStore(t)
+	judged := map[string]int{}
+	tail := db.TailSubtree("run", TailAlso("attr", func(row Span) bool {
+		judged[row.SpanID]++
+		return row.Name == "skipped"
+	}))
+	_, err := db.AppendSpans([]Span{tailNamed("a", "attr", "a"), tailSpan("a-child", "a"), tailNamed("b", "attr", "skipped"), tailSpan("b-child", "b")})
+	require.NoError(t, err)
+	_, err = tail.Next(t.Context(), 100)
+	require.NoError(t, err)
+
+	// a snapshot that ends a child, and more of the subtree
+	ended := tailNamed("a", "attr", "a")
+	ended.Name = "a, ended"
+	_, err = db.AppendSpans([]Span{ended, tailSpan("a-grandchild", "a-child"), tailNamed("c", "attr", "c")})
+	require.NoError(t, err)
+	batch, err := tail.Next(t.Context(), 100)
+	require.NoError(t, err)
+
+	require.ElementsMatch(t, []string{"a", "c", "a-grandchild"}, tailSpanIDs(batch.Spans), "the new snapshot of a placed child is sent again, as of any span")
+	require.Equal(t, map[string]int{"a": 1, "b": 1, "c": 1}, judged)
+}
+
+// A tail follows a second root that is not in the store yet, and a tail
+// without one follows only its root, whatever hangs on a span beside it.
+func TestSubtreeTailFollowsASecondRootThatIsNotInTheStoreYet(t *testing.T) {
+	db := openTailStore(t)
+	_, err := db.AppendSpans([]Span{tailNamed("request", "attr", "request")})
+	require.NoError(t, err)
+	_, err = db.AppendLogs([]Log{selectionLog(t, "attr", selectionText("on the second root"))})
+	require.NoError(t, err)
+
+	only, err := db.TailSubtree("run").Next(t.Context(), 100)
+	require.NoError(t, err)
+	require.Empty(t, only.Spans)
+	require.Empty(t, only.Logs)
+
+	both, err := db.TailSubtree("run", TailAlso("attr", leavesOutSkipped)).Next(t.Context(), 100)
+	require.NoError(t, err)
+	require.Equal(t, []string{"request"}, tailSpanIDs(both.Spans))
+	require.Equal(t, []string{"on the second root"}, tailLogBodies(t, both.Logs))
 }
