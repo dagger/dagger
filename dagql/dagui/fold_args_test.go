@@ -28,6 +28,25 @@ func callAttrs(t *testing.T, call *callpbv1.Call, output string) []attribute.Key
 	return attrs
 }
 
+func TestFoldListBase(t *testing.T) {
+	list := &callpbv1.Call{Field: "items", Digest: "xxh3:000000000000000d", ReceiverDigest: "xxh3:000000000000000e", Type: nthListOf(nthNamed("Artifact"))}
+	db, store := newFoldedDB(nil)
+	if err := store.ExportSpans(t.Context(), []sdktrace.ReadOnlySpan{
+		lateTestSpan(1, 0, true), lateTestSpan(2, 1, false),
+		lateTestSpan(3, 2, false, callAttrs(t, list, "")...),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if !db.Fold().IsFolded(testID(3)) {
+		t.Fatal("list span should be folded before rendering")
+	}
+	db.ListBase(list, nil)
+	db.Fold().RetainAsked()
+	if len(db.Intervals[list.Digest]) == 0 {
+		t.Fatal("missing list span after requesting the receiver")
+	}
+}
+
 // The spans a row's call renders its ID arguments through -- the span
 // running an argument, the span producing it, at any depth rendering reaches
 // -- are retained once rendering asks for them, as a full DB renders them:
