@@ -135,7 +135,7 @@ func moduleTestScope(t *testing.T, files map[string]string) *dangScope {
 		fsys[name] = &fstest.MapFile{Data: []byte(text)}
 	}
 	return &dangScope{
-		fsys:   subdirFS{prefix: "mod", fsys: fsys},
+		fsys:   subdirFS{prefix: "mod", fsys: fsys, stripPrefix: true},
 		dir:    "mod",
 		module: true,
 		label:  "module mod (mod)",

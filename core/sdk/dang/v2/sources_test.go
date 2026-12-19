@@ -80,6 +80,21 @@ func writeDangFiles(t *testing.T, files map[string]string) string {
 	return dir
 }
 
+// runEntrypointDir runs the entrypoint in sourceDir as the engine runs it: from
+// a copy, at the entrypoint's Dang version.
+func runEntrypointDir(ctx context.Context, sourceDir string, dangVersion string, sources bool) (dang.ValueScope, error) {
+	ctx, err := contextWithEntrypointVersion(ctx, dangVersion)
+	if err != nil {
+		return nil, err
+	}
+	dir, err := copyEntrypointDir(sourceDir)
+	if err != nil {
+		return nil, err
+	}
+	defer os.RemoveAll(dir)
+	return runCopiedEntrypoint(ctx, dir, sources)
+}
+
 func TestDeclaresEntrypointSources(t *testing.T) {
 	t.Parallel()
 
