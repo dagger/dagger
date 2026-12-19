@@ -72,6 +72,38 @@ func TestSecretScrubWriterWrite(t *testing.T) {
 	})
 }
 
+func TestScrubSecretValues(t *testing.T) {
+	t.Parallel()
+
+	t.Run("replaces every value", func(t *testing.T) {
+		got := ScrubSecretValues(
+			[]string{"hunter2", "s3cr3t"},
+			"token=hunter2, again hunter2; other=s3cr3t.",
+		)
+		require.Equal(t, "token=***, again ***; other=***.", got)
+	})
+
+	t.Run("replaces the trimmed variant", func(t *testing.T) {
+		// A secret read from a file usually ends in a newline that printing
+		// it back (e.g. through $(cat ...)) drops.
+		got := ScrubSecretValues([]string{"hunter2\n"}, "value: hunter2 and hunter2\n")
+		require.Equal(t, "value: *** and ***", got)
+	})
+
+	t.Run("no values is a no-op", func(t *testing.T) {
+		const s = "nothing to see: hunter2"
+		require.Equal(t, s, ScrubSecretValues(nil, s))
+		require.Equal(t, s, ScrubSecretValues([]string{}, s))
+		require.Equal(t, s, ScrubSecretValues([]string{""}, s))
+	})
+
+	t.Run("text without values is unchanged", func(t *testing.T) {
+		const s = "multi\nline\ttext with no secret"
+		require.Equal(t, s, ScrubSecretValues([]string{"hunter2"}, s))
+		require.Equal(t, "", ScrubSecretValues([]string{"hunter2"}, ""))
+	})
+}
+
 func TestLoadSecretsToScrubFromEnv(t *testing.T) {
 	t.Parallel()
 	secretValue := "my secret value"

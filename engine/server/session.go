@@ -259,7 +259,10 @@ type daggerSession struct {
 	services    *core.Services
 	agents      *core.AgentRuntimes
 	mcpSessions *core.MCPSessions
-	resolver    *serverresolver.Resolver
+	// secrets holds every secret plaintext resolved for the session, to scrub
+	// from LLM tool results; dropped with the session.
+	secrets  *core.SessionSecrets
+	resolver *serverresolver.Resolver
 
 	analytics analytics.Tracker
 
@@ -1285,6 +1288,7 @@ func (srv *Server) initializeDaggerSession(
 	sess.services = core.NewServices()
 	sess.agents = core.NewAgentRuntimesWithIndex(srv.agentIndex)
 	sess.mcpSessions = core.NewMCPSessions()
+	sess.secrets = core.NewSessionSecrets()
 	sess.authProvider = auth.NewRegistryAuthProvider()
 	sess.resolver = serverresolver.New(serverresolver.Opts{
 		Hosts: srv.registryHosts,
@@ -5045,6 +5049,15 @@ func (srv *Server) MCPSessions(ctx context.Context) (*core.MCPSessions, error) {
 		return nil, err
 	}
 	return client.daggerSession.mcpSessions, nil
+}
+
+// The secret plaintexts the current client's session has resolved
+func (srv *Server) SessionSecrets(ctx context.Context) (*core.SessionSecrets, error) {
+	client, err := srv.executableClientFromContext(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return client.daggerSession.secrets, nil
 }
 
 // The default platform for the engine as a whole

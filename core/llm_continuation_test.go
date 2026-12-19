@@ -219,7 +219,7 @@ func TestToolResultSelectors(t *testing.T) {
 
 	t.Run("result whose call is in the adopted history appends normally", func(t *testing.T) {
 		target := &LLM{Messages: []*LLMMessage{toolCallMsg("call-1", "reload")}}
-		sels, err := toolResultSelectors(target, []*LLMMessage{resultMsg("call-1", "ok")}, names)
+		sels, err := toolResultSelectors(target, []*LLMMessage{resultMsg("call-1", "ok")}, names, nil)
 		require.NoError(t, err)
 		require.Len(t, sels, 1)
 		require.Equal(t, "withToolResult", sels[0].Field)
@@ -235,7 +235,7 @@ func TestToolResultSelectors(t *testing.T) {
 			toolCallMsg("call-1", "reload"),
 			textMsg(LLMMessageRoleAssistant, "carried on"),
 		}}
-		sels, err := toolResultSelectors(target, []*LLMMessage{resultMsg("call-1", "ok")}, names)
+		sels, err := toolResultSelectors(target, []*LLMMessage{resultMsg("call-1", "ok")}, names, nil)
 		require.NoError(t, err)
 		require.Len(t, sels, 1)
 		require.Equal(t, "withPrompt", sels[0].Field)
@@ -249,7 +249,7 @@ func TestToolResultSelectors(t *testing.T) {
 			toolCallMsg("call-1", "reload"),
 			resultMsg("call-1", "answered by the continuation"),
 		}}
-		sels, err := toolResultSelectors(target, []*LLMMessage{resultMsg("call-1", "ok")}, names)
+		sels, err := toolResultSelectors(target, []*LLMMessage{resultMsg("call-1", "ok")}, names, nil)
 		require.NoError(t, err)
 		require.Len(t, sels, 1)
 		require.Equal(t, "withPrompt", sels[0].Field)
@@ -265,7 +265,7 @@ func TestToolResultSelectors(t *testing.T) {
 			}},
 			resultMsg("call-2", "read ok"),
 		}}
-		sels, err := toolResultSelectors(target, []*LLMMessage{resultMsg("call-1", "ok")}, names)
+		sels, err := toolResultSelectors(target, []*LLMMessage{resultMsg("call-1", "ok")}, names, nil)
 		require.NoError(t, err)
 		require.Len(t, sels, 1)
 		require.Equal(t, "withToolResult", sels[0].Field)
@@ -276,7 +276,7 @@ func TestToolResultSelectors(t *testing.T) {
 		// summarize-and-restart): a tool_result block with no matching tool_use
 		// would be protocol-invalid, so the information is carried as prose.
 		target := &LLM{Messages: []*LLMMessage{textMsg(LLMMessageRoleUser, "summary so far")}}
-		sels, err := toolResultSelectors(target, []*LLMMessage{resultMsg("call-1", "ok")}, names)
+		sels, err := toolResultSelectors(target, []*LLMMessage{resultMsg("call-1", "ok")}, names, nil)
 		require.NoError(t, err)
 		require.Len(t, sels, 1)
 		require.Equal(t, "withPrompt", sels[0].Field)
@@ -286,7 +286,7 @@ func TestToolResultSelectors(t *testing.T) {
 
 	t.Run("unknown tool name falls back to the call ID", func(t *testing.T) {
 		target := &LLM{}
-		sels, err := toolResultSelectors(target, []*LLMMessage{resultMsg("call-9", "ok")}, names)
+		sels, err := toolResultSelectors(target, []*LLMMessage{resultMsg("call-9", "ok")}, names, nil)
 		require.NoError(t, err)
 		require.Len(t, sels, 1)
 		require.Equal(t, "withPrompt", sels[0].Field)
@@ -294,7 +294,7 @@ func TestToolResultSelectors(t *testing.T) {
 	})
 
 	t.Run("a nil target keeps tool results as tool results", func(t *testing.T) {
-		sels, err := toolResultSelectors(nil, []*LLMMessage{resultMsg("call-1", "ok")}, names)
+		sels, err := toolResultSelectors(nil, []*LLMMessage{resultMsg("call-1", "ok")}, names, nil)
 		require.NoError(t, err)
 		require.Len(t, sels, 1)
 		require.Equal(t, "withToolResult", sels[0].Field)
