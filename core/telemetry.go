@@ -385,6 +385,11 @@ func callerAttributionSpan(ctx context.Context, q *Query, parent trace.SpanConte
 	// Check.runFunction selects the body internally, under the check.
 	// A Dang handle selects it directly through GraphQL instead: its
 	// caller is the enclosing function, not the POST /query span.
+	//
+	// So the span of an internal select is the check's alone, and the span of
+	// the enclosing function is not: only the first is copied to the sessions
+	// that wait on a run of the body (dagql.RunSpans.Attribution, which follows
+	// the same rule).
 	if !dagql.IsInternal(ctx) && q != nil {
 		caller, _ := q.CurrentFunctionCall(ctx)
 		if sc := caller.ProcessSpanContext(); sc.IsValid() {

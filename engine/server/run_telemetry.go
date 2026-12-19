@@ -17,6 +17,7 @@ import (
 	logspb "go.opentelemetry.io/proto/otlp/logs/v1"
 	tracepb "go.opentelemetry.io/proto/otlp/trace/v1"
 
+	"github.com/dagger/dagger/core"
 	"github.com/dagger/dagger/dagql"
 	"github.com/dagger/dagger/engine"
 	"github.com/dagger/dagger/engine/clientdb"
@@ -35,6 +36,11 @@ import (
 // waiter's own client would. The session routes it, delivers the frames of the
 // calls in it, and publishes it to Cloud as it does anything its client
 // emitted. A session with no waiter of another session does nothing of this.
+//
+// A check function's output hangs beneath the check's own span, not beneath the
+// call that runs the function (dagql.RunSpans). When the call's span and the
+// waiter's both have such a span, the copy follows the run's as well, and puts
+// what hangs directly beneath it directly beneath the waiter's.
 
 // A copy holds at most this many spans and this many bytes of log rows, as its
 // waiter's share of what the run emits. Past either, it stops, says so with a
@@ -68,9 +74,9 @@ type runTelemetry struct {
 }
 
 // BeginRun records where the run's telemetry is: the client that made the call,
-// and the span of the call. It reads nothing of any store, since the cache
+// and the spans of the call. It reads nothing of any store, since the cache
 // calls it with its lock held.
-func (rt runTelemetry) BeginRun(ctx context.Context, span trace.SpanContext) dagql.RunTelemetrySource {
+func (rt runTelemetry) BeginRun(ctx context.Context, spans dagql.RunSpans) dagql.RunTelemetrySource {
 	md, err := engine.ClientMetadataFromContext(ctx)
 	if err != nil || md.SessionID == "" {
 		return nil
@@ -79,7 +85,7 @@ func (rt runTelemetry) BeginRun(ctx context.Context, span trace.SpanContext) dag
 	if origin == "" {
 		return nil
 	}
-	return &runSource{srv: rt.srv, sessionID: md.SessionID, origin: origin, span: span}
+	return &runSource{srv: rt.srv, sessionID: md.SessionID, origin: origin, span: spans.Call, attribution: spans.Attribution}
 }
 
 // runSource is the telemetry of one run.
@@ -88,6 +94,10 @@ type runSource struct {
 	sessionID string
 	origin    string
 	span      trace.SpanContext
+	// attribution is the span that the run's output hangs beneath, when that
+	// span is the run's alone (dagql.RunSpans.Attribution), and is invalid
+	// when the output hangs beneath the call's own span.
+	attribution trace.SpanContext
 
 	// flushOnce flushes the run's session once for all the waiters that
 	// receive the end of the run.
@@ -110,7 +120,7 @@ func (s *runSource) flush(ctx context.Context) {
 }
 
 // Follow starts the copy that a waiter holds. It does nothing that waits.
-func (s *runSource) Follow(ctx context.Context, span trace.SpanContext) dagql.RunTelemetryCopy {
+func (s *runSource) Follow(ctx context.Context, spans dagql.RunSpans) dagql.RunTelemetryCopy {
 	md, err := engine.ClientMetadataFromContext(ctx)
 	if err != nil || md.SessionID == "" || s.srv.clientDBs == nil {
 		return nil
@@ -120,12 +130,13 @@ func (s *runSource) Follow(ctx context.Context, span trace.SpanContext) dagql.Ru
 		return nil
 	}
 	c := &runCopy{
-		src:           s,
-		waiterSession: md.SessionID,
-		waiterOrigin:  origin,
-		waiterSpan:    span,
-		stopCh:        make(chan struct{}),
-		done:          make(chan struct{}),
+		src:               s,
+		waiterSession:     md.SessionID,
+		waiterOrigin:      origin,
+		waiterSpan:        spans.Call,
+		waiterAttribution: spans.Attribution,
+		stopCh:            make(chan struct{}),
+		done:              make(chan struct{}),
 	}
 	// The copy outlives the call's context by the little it takes to end: Stop
 	// is what ends it.
@@ -140,6 +151,9 @@ type runCopy struct {
 	waiterSession string
 	waiterOrigin  string
 	waiterSpan    trace.SpanContext
+	// waiterAttribution is the waiter's span that its own output hangs beneath,
+	// when it has one (dagql.RunSpans.Attribution).
+	waiterAttribution trace.SpanContext
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -280,23 +294,45 @@ func (c *runCopy) open() (*runCopier, error) {
 	}
 	runTrace, runCall := c.src.span.TraceID(), c.src.span.SpanID()
 	waiterTrace, waiterCall := c.waiterSpan.TraceID(), c.waiterSpan.SpanID()
+	target := enginetel.CopyTarget{
+		TraceID:          waiterTrace[:],
+		CallSpanID:       waiterCall[:],
+		SourceCallSpanID: runCall[:],
+		Resource:         telemetry.ResourcePtrToPB(resource),
+	}
+	var opts []clientdb.TailOption
+	// The run's output has a span of the waiter's to hang beneath only if the
+	// waiter's call has one as well. Otherwise the copy follows the call alone.
+	if c.src.attribution.IsValid() && c.waiterAttribution.IsValid() {
+		// A check function's output hangs beneath the check's own span, not
+		// beneath the span of the call that runs the function, so the copy follows
+		// that span too, and puts what hangs there beneath the waiter's check span.
+		// The reports of the run's session's own calls of the check's run hang
+		// there as well. The waiter's session makes those calls itself, so they
+		// are not copied.
+		runAttribution, waiterAttribution := c.src.attribution.SpanID(), c.waiterAttribution.SpanID()
+		target.SourceAttributionSpanID, target.AttributionSpanID = runAttribution[:], waiterAttribution[:]
+		opts = append(opts, clientdb.TailAlso(runAttribution.String(), isCheckRunSpan))
+	}
 	return &runCopier{
-		c:     c,
-		db:    db,
-		tail:  db.TailSubtree(runCall.String()),
-		trace: runTrace.String(),
-		target: enginetel.CopyTarget{
-			TraceID:          waiterTrace[:],
-			CallSpanID:       waiterCall[:],
-			SourceCallSpanID: runCall[:],
-			Resource:         telemetry.ResourcePtrToPB(resource),
-		},
+		c:         c,
+		db:        db,
+		tail:      db.TailSubtree(runCall.String(), opts...),
+		trace:     runTrace.String(),
+		target:    target,
 		spans:     waiterSess.postedSpanExporter(c.waiterOrigin),
 		logs:      waiterSess.postedLogExporter(c.waiterOrigin),
 		open:      map[string]openCopy{},
 		pending:   map[string]struct{}{},
 		delivered: map[string]struct{}{},
 	}, nil
+}
+
+// isCheckRunSpan reports whether row is the report of a call of a check's run
+// (core.CheckRunSpanName): the run's session's own, and not a part of the
+// output that the waiter's session is shown.
+func isCheckRunSpan(row clientdb.Span) bool {
+	return row.Name == core.CheckRunSpanName
 }
 
 // loop copies what the run emits until the waiter stops, the copy is cut, it

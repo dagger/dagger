@@ -17,19 +17,36 @@ import (
 // block, wait for another lock of the cache, or touch a store.
 type RunTelemetry interface {
 	// BeginRun is called once by the leader of a run that other sessions may
-	// join, with the leader's context and the span of the leader's own call,
+	// join, with the leader's context and the spans of the leader's own call,
 	// before the run starts. It returns the source of the run's telemetry, or
 	// nil when the run has none to copy.
-	BeginRun(ctx context.Context, span trace.SpanContext) RunTelemetrySource
+	BeginRun(ctx context.Context, spans RunSpans) RunTelemetrySource
+}
+
+// RunSpans are the spans of one call, which the run telemetry hook is told of
+// for the leader of a run and for each caller that joins it.
+type RunSpans struct {
+	// Call is the span of the call's own.
+	Call trace.SpanContext
+	// Attribution is the span that the call's output hangs beneath, when it
+	// does not hang beneath Call, and the span is the call's alone. It is set
+	// for a call whose telemetry is attributed to its caller
+	// (FieldSpec.CallerAttributedTelemetry) that the engine made on its own
+	// behalf, as a check makes its function's call: the caller's span then is
+	// one that the engine opened for that call, and holds nothing else of the
+	// session. A call made on behalf of a module function is attributed to the
+	// span of that function, which holds that function's other calls too, so it
+	// has no such span. Zero when the call has none.
+	Attribution trace.SpanContext
 }
 
 // RunTelemetrySource is the telemetry of one run.
 type RunTelemetrySource interface {
 	// Follow is called by a caller of another session that joined the run,
-	// with its context and the span of its own call, and returns the copy of
+	// with its context and the spans of its own call, and returns the copy of
 	// the run's telemetry that the call holds. It starts the copy and returns
 	// at once, or returns nil when there is nothing to copy.
-	Follow(ctx context.Context, span trace.SpanContext) RunTelemetryCopy
+	Follow(ctx context.Context, spans RunSpans) RunTelemetryCopy
 }
 
 // RunTelemetryCopy is the copy of a run's telemetry that one waiter holds.
@@ -59,11 +76,24 @@ func (c *Cache) beginRunTelemetry(ctx context.Context, req *CallRequest) RunTele
 	if c.runTelemetry == nil {
 		return nil
 	}
-	span, _ := ownCallSpan(ctx, req.ResultCall)
-	if !span.IsValid() {
+	spans := callRunSpans(ctx, req)
+	if !spans.Call.IsValid() {
 		return nil
 	}
-	return c.runTelemetry.BeginRun(ctx, span)
+	return c.runTelemetry.BeginRun(ctx, spans)
+}
+
+// callRunSpans is the spans of the call of req, made in ctx. The call has none
+// of its own when the server's telemetry started no span for it.
+func callRunSpans(ctx context.Context, req *CallRequest) RunSpans {
+	call, _ := ownCallSpan(ctx, req.ResultCall)
+	spans := RunSpans{Call: call}
+	if call.IsValid() && req.CallerAttributedTelemetry && IsInternal(ctx) {
+		if attribution := UserFacingSpanContext(ctx); attribution.IsValid() && attribution.SpanID() != call.SpanID() {
+			spans.Attribution = attribution
+		}
+	}
+	return spans
 }
 
 // followRun starts the copy of oc's telemetry that the foreign waiter fw holds,
@@ -78,8 +108,8 @@ func (c *Cache) followRun(ctx context.Context, oc *ongoingCall, fw *foreignWaite
 	if oc.runTelemetry == nil || req == nil || req.ResultCall == nil {
 		return nil
 	}
-	span, _ := ownCallSpan(ctx, req.ResultCall)
-	if !span.IsValid() {
+	spans := callRunSpans(ctx, req)
+	if !spans.Call.IsValid() {
 		return nil
 	}
 	c.callsMu.Lock()
@@ -87,7 +117,7 @@ func (c *Cache) followRun(ctx context.Context, oc *ongoingCall, fw *foreignWaite
 	if fw.excludedBy != "" || oc.persistDecline.isReuseDeclined() {
 		return nil
 	}
-	cp := oc.runTelemetry.Follow(ctx, span)
+	cp := oc.runTelemetry.Follow(ctx, spans)
 	if cp == nil {
 		return nil
 	}

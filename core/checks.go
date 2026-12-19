@@ -50,6 +50,16 @@ func (c *Check) ResultScope() dagql.ResultScope {
 	return nil
 }
 
+// CheckRunField is the hidden field that runs a check and keeps its result.
+const CheckRunField = "__run"
+
+// CheckRunSpanName is the name of the span that a call of CheckRunField reports.
+// Such a call shows no span of its own, but reports its cache decision on a
+// span of this name, beneath the check's span. That span belongs to the session
+// that made the call, so a session that waits on the check's run in another
+// session is not shown the other's (see engine/server's copy of a run).
+var CheckRunSpanName = (*Check)(nil).Type().NamedType + "." + CheckRunField
+
 func (*Check) Type() *ast.Type { return &ast.Type{NamedType: "Check", NonNull: true} }
 func (*Check) TypeDescription() string {
 	return "One deferred check. Reading pass, error, or sync runs it."

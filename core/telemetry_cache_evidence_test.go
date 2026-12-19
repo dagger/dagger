@@ -995,8 +995,8 @@ func TestAroundFuncNoTelemetryCallReportsOnALeaf(t *testing.T) {
 	ctx = dagql.ContextWithCache(ctx, cache)
 
 	req := &dagql.CallRequest{
-		ResultCall:       evidenceTestFrame("__run"),
-		ReceiverTypeName: "Check",
+		ResultCall:       evidenceTestFrame(CheckRunField),
+		ReceiverTypeName: (*Check)(nil).Type().NamedType,
 		NoTelemetry:      true,
 	}
 	callCtx, done := AroundFunc(ctx, req)
@@ -1033,6 +1033,8 @@ func TestAroundFuncNoTelemetryCallReportsOnALeaf(t *testing.T) {
 			sawOutput = true
 		}
 	}
+	assert.Equal(t, CheckRunSpanName, ended[0].Name(), "a copy of a run leaves out the spans of this name, which belong to the session that made the call")
+	assert.Equal(t, "Check.__run", CheckRunSpanName, "the name a trace shows")
 	assert.Assert(t, enginetelemetry.IsProtectedSpan(ended[0]), "the call's span takes the protected export lane, as the cache report of any call span does")
 	assert.Assert(t, !sawOutput, "the call's span names no output: it would be the result's creator in the session's rendering")
 	assert.Assert(t, internal, "the call's span is internal")

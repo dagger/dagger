@@ -438,6 +438,22 @@ beneath the run's call (`clientdb.SubtreeTail`), rewrites it for the waiter
 waiter's own client would, so routing, the delivery of call frames and the
 publication to Cloud work as they do for anything the waiter emitted.
 
+A check function's output is the exception to "beneath the run's call": it hangs
+beneath the check's own span, which is not beneath the call that runs the function
+(`FieldSpec.CallerAttributedTelemetry`). When the engine made the call on its own
+behalf, as `Check.runFunction` does, that span is the check's alone, and the cache
+tells the hook of it (`RunSpans.Attribution`). When the leader's call and the
+waiter's both have one, the copy follows the leader's span as well
+(`clientdb.TailAlso`): the spans beneath it and its logs, except its direct
+children that report the leader's own calls of `Check.__run`
+(`core.CheckRunSpanName`), which the waiter's session makes for itself. What
+hangs directly on the leader's span hangs directly on the waiter's, as real
+children, and the end of the leader's output streams is not copied, since the
+waiter's span has streams of its own. A call made for a module function, which a
+Dang handle's direct selection of `__check_<fn>` is, is attributed to that
+function's span, which holds the function's other calls too, so it has no such
+span and its output is not copied.
+
 A copy is not the run's telemetry, and it says nothing the run's own would not
 show to the waiter:
 

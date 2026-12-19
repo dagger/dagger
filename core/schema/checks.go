@@ -22,7 +22,7 @@ const checkCollectionMetadataVersion = "v1.0.0-beta.26"
 
 func (s checksSchema) Install(srv *dagql.Server) {
 	srv.InstallObject(dagql.NewClass[*core.Check](srv).View(AfterVersion("v1.0.0-0")))
-	run := keptFromContent(dagql.NodeFuncWithDynamicInputs("__run", s.run, s.cachePolicy), runFromContent)
+	run := keptFromContent(dagql.NodeFuncWithDynamicInputs(core.CheckRunField, s.run, s.cachePolicy), runFromContent)
 	// The check's own span, which sync starts, is the one frontends show, so
 	// a call of __run shows none of its own. It is cached, so it still reports
 	// its cache decision, on a span no view shows (CallRequest.NoTelemetry):
@@ -179,13 +179,13 @@ func (s checksSchema) sync(ctx context.Context, check dagql.ObjectResult[*core.C
 			return dagql.ObjectResult[*core.Check]{}, failure
 		}
 	}
-	if failure = srv.Select(ctx, target, &result, dagql.Selector{Field: "__run"}); failure != nil {
+	if failure = srv.Select(ctx, target, &result, dagql.Selector{Field: core.CheckRunField}); failure != nil {
 		return result, failure
 	}
 	if result.HitCache() && !result.Self().Passed {
 		// A failure is never reused, as for a failed call: run the check
 		// again. Requests that joined the failed run while it ran share it.
-		if failure = srv.Select(context.WithValue(ctx, checkRerunKey{}, true), target, &result, dagql.Selector{Field: "__run"}); failure != nil {
+		if failure = srv.Select(context.WithValue(ctx, checkRerunKey{}, true), target, &result, dagql.Selector{Field: core.CheckRunField}); failure != nil {
 			return result, failure
 		}
 	}

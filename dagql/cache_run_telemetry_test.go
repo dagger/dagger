@@ -20,15 +20,15 @@ type fakeRunTelemetry struct {
 	// holds callsMu when it calls the hook.
 	cache   *Cache
 	mu      sync.Mutex
-	begun   []trace.SpanContext
+	begun   []RunSpans
 	sources []*fakeRunSource
 }
 
-func (f *fakeRunTelemetry) BeginRun(_ context.Context, span trace.SpanContext) RunTelemetrySource {
+func (f *fakeRunTelemetry) BeginRun(_ context.Context, spans RunSpans) RunTelemetrySource {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.begun = append(f.begun, span)
-	src := &fakeRunSource{run: span, cache: f.cache}
+	f.begun = append(f.begun, spans)
+	src := &fakeRunSource{run: spans.Call, cache: f.cache}
 	f.sources = append(f.sources, src)
 	return src
 }
@@ -39,7 +39,7 @@ func (f *fakeRunTelemetry) source(i int) *fakeRunSource {
 	return f.sources[i]
 }
 
-func (f *fakeRunTelemetry) begins() []trace.SpanContext {
+func (f *fakeRunTelemetry) begins() []RunSpans {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return slices.Clone(f.begun)
@@ -55,7 +55,7 @@ type fakeRunSource struct {
 	heldAtFollow []bool
 }
 
-func (s *fakeRunSource) Follow(_ context.Context, span trace.SpanContext) RunTelemetryCopy {
+func (s *fakeRunSource) Follow(_ context.Context, spans RunSpans) RunTelemetryCopy {
 	held := false
 	if s.cache != nil {
 		// Held by someone: the caller of Follow, when the cache does what it
@@ -67,7 +67,7 @@ func (s *fakeRunSource) Follow(_ context.Context, span trace.SpanContext) RunTel
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.heldAtFollow = append(s.heldAtFollow, held)
-	cp := &fakeRunCopy{waiter: span}
+	cp := &fakeRunCopy{waiter: spans.Call, spans: spans}
 	s.copies = append(s.copies, cp)
 	return cp
 }
@@ -86,7 +86,9 @@ func (s *fakeRunSource) followed() []*fakeRunCopy {
 
 type fakeRunCopy struct {
 	waiter trace.SpanContext
-	cuts   atomic.Int32
+	// spans are the spans the waiter's call was given.
+	spans RunSpans
+	cuts  atomic.Int32
 
 	mu    sync.Mutex
 	stops []bool
@@ -114,6 +116,97 @@ func (c *fakeRunCopy) stopped() []bool {
 func (f *cacheTestShare) ownCtx(session string, rootCtx context.Context, name string, req *CallRequest) (context.Context, trace.Span) {
 	ctx, span := f.tracedCtx(session, rootCtx, name)
 	return withOwnCallSpan(ctx, req.ResultCall, span), span
+}
+
+// attributedCtx is ownCtx for a call whose telemetry is attributed to its
+// caller: the call's span is a profiling span, and attribution is the span its
+// output is attributed to. internal says whether the engine made the call on its
+// own behalf.
+func (f *cacheTestShare) attributedCtx(session string, rootCtx context.Context, name string, req *CallRequest, attribution trace.SpanContext, internal bool) (context.Context, trace.Span) {
+	req.CallerAttributedTelemetry = true
+	ctx, span := f.ownCtx(session, rootCtx, name, req)
+	ctx = MarkProfilingSpan(ctx, attribution)
+	if internal {
+		ctx = withInternal(ctx)
+	}
+	return ctx, span
+}
+
+// A call whose telemetry is attributed to its caller, which the engine made on
+// its own behalf, as a check makes its function's call, has its output on the
+// caller's span, which the engine opened for the check alone. The leader's
+// call and each waiter's are told of that span. A call made on behalf of a
+// module function is attributed to the span of that function, which holds that
+// function's other calls as well, so a call of it, and a call that is not
+// attributed to its caller, are told of none. Nor is a call whose span nothing
+// attributed elsewhere: its output hangs beneath it.
+func TestCacheRunTelemetryIsToldTheSpanThatACheckBodysOutputHangsOn(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name                  string
+		attributed, internal  bool
+		marked                bool
+		wantsAttributionSpans bool
+	}{
+		{"an internal call attributed to its caller", true, true, true, true},
+		{"a call made for a module function", true, false, true, false},
+		{"a call that is not attributed to its caller", false, true, true, false},
+		{"a call whose span nothing attributed elsewhere", true, true, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			rt := &fakeRunTelemetry{}
+			f := newCacheTestShare(t, "rtattr", WithRunTelemetry(rt))
+			rt.cache = f.cache
+			_, rootCtx, root := newRecordingRoot("run-telemetry")
+			_, checkSpan := Tracer(rootCtx).Start(rootCtx, "check")
+			gate := newCacheTestGate(t)
+			callCtx := func(session, name string) (context.Context, trace.Span, *CallRequest) {
+				req := f.request(session)
+				switch {
+				case !tc.attributed:
+					ctx, span := f.ownCtx(session, rootCtx, name, req)
+					return withInternal(ctx), span, req
+				case !tc.marked:
+					req.CallerAttributedTelemetry = true
+					ctx, span := f.ownCtx(session, rootCtx, name, req)
+					return withInternal(ctx), span, req
+				}
+				ctx, span := f.attributedCtx(session, rootCtx, name, req, checkSpan.SpanContext(), tc.internal)
+				return ctx, span, req
+			}
+			aCtx, aSpan, aReq := callCtx("a", "Query.producer")
+			aDone := f.call(aCtx, "a", aReq, f.gated(gate, aReq, 7, nil))
+			gate.awaitStarted(t)
+			bCtx, bSpan, bReq := callCtx("b", "Query.foreign")
+			bDone := f.call(bCtx, "b", bReq, f.mustNotRun)
+			f.awaitForeign("a", 1)
+			require.Eventually(t, func() bool {
+				return len(rt.begins()) == 1 && len(rt.source(0).followed()) == 1
+			}, 5*time.Second, time.Millisecond, "the foreign call did not follow the run")
+
+			want := trace.SpanContext{}
+			if tc.wantsAttributionSpans {
+				want = checkSpan.SpanContext()
+			}
+			assert.Equal(t, aSpan.SpanContext().SpanID(), rt.begins()[0].Call.SpanID())
+			assert.Equal(t, want.SpanID(), rt.begins()[0].Attribution.SpanID(), "the leader's call")
+			cp := rt.source(0).followed()[0]
+			assert.Equal(t, bSpan.SpanContext().SpanID(), cp.spans.Call.SpanID())
+			assert.Equal(t, want.SpanID(), cp.spans.Attribution.SpanID(), "the waiter's call")
+
+			gate.release()
+			assert.NilError(t, f.receive(aDone, "the producer's call").err)
+			assert.NilError(t, f.receive(bDone, "the foreign call").err)
+			aSpan.End()
+			bSpan.End()
+			checkSpan.End()
+			root.End()
+			f.releaseSessions("a", "b")
+		})
+	}
 }
 
 // A caller of another session that joins a run follows the run's telemetry from
@@ -146,7 +239,7 @@ func TestCacheRunTelemetryIsFollowedByAForeignWaiterToTheRunsEnd(t *testing.T) {
 	}, 5*time.Second, time.Millisecond, "the foreign call did not follow the run")
 
 	assert.Equal(t, 1, len(rt.begins()), "the run began once")
-	assert.Equal(t, aSpan.SpanContext().SpanID(), rt.begins()[0].SpanID(), "with the span of the run's own call")
+	assert.Equal(t, aSpan.SpanContext().SpanID(), rt.begins()[0].Call.SpanID(), "with the span of the run's own call")
 	copies := rt.source(0).followed()
 	assert.Equal(t, 1, len(copies), "only the caller of another session follows the run")
 	assert.Equal(t, bSpan.SpanContext().SpanID(), copies[0].waiter.SpanID(), "from its own call's span")
@@ -317,7 +410,7 @@ func TestCacheRunTelemetryIsNotFollowedByAWaiterThatTheRunLeftAlready(t *testing
 			_, rootCtx, root := newRecordingRoot("run-telemetry")
 			req := f.request("b")
 			ctx, span := f.ownCtx("b", rootCtx, "Query.foreign", req)
-			oc := &ongoingCall{runTelemetry: rt.BeginRun(ctx, span.SpanContext()), persistDecline: &persistDecline{}}
+			oc := &ongoingCall{runTelemetry: rt.BeginRun(ctx, RunSpans{Call: span.SpanContext()}), persistDecline: &persistDecline{}}
 			fw := &foreignWaiter{}
 			tc.setup(oc, fw)
 

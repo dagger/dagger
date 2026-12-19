@@ -23,6 +23,7 @@ import (
 
 	telemetry "github.com/dagger/otel-go"
 
+	"github.com/dagger/dagger/core"
 	"github.com/dagger/dagger/dagql"
 	"github.com/dagger/dagger/dagql/call/callpbv1"
 	"github.com/dagger/dagger/engine"
@@ -149,9 +150,24 @@ func (e *runCopyEnv) payload(body []byte, callDigest string) {
 // at the span of the waiter's own call.
 func (e *runCopyEnv) follow() dagql.RunTelemetryCopy {
 	e.t.Helper()
-	src := runTelemetry{srv: e.srv}.BeginRun(e.runCtx, trace.NewSpanContext(trace.SpanContextConfig{TraceID: rcRunTrace, SpanID: rcRunCall, TraceFlags: trace.FlagsSampled}))
+	return e.followAttributed(trace.SpanID{}, trace.SpanID{})
+}
+
+// followAttributed is follow for a call whose output hangs on a span of its
+// own, which is runAttribution in the run's trace and waiterAttribution in the
+// waiter's. A zero span ID says the call has none.
+func (e *runCopyEnv) followAttributed(runAttribution, waiterAttribution trace.SpanID) dagql.RunTelemetryCopy {
+	e.t.Helper()
+	spans := func(traceID trace.TraceID, call, attribution trace.SpanID) dagql.RunSpans {
+		out := dagql.RunSpans{Call: trace.NewSpanContext(trace.SpanContextConfig{TraceID: traceID, SpanID: call, TraceFlags: trace.FlagsSampled})}
+		if attribution.IsValid() {
+			out.Attribution = trace.NewSpanContext(trace.SpanContextConfig{TraceID: traceID, SpanID: attribution, TraceFlags: trace.FlagsSampled})
+		}
+		return out
+	}
+	src := runTelemetry{srv: e.srv}.BeginRun(e.runCtx, spans(rcRunTrace, rcRunCall, runAttribution))
 	require.NotNil(e.t, src)
-	cp := src.Follow(e.waitCtx, trace.NewSpanContext(trace.SpanContextConfig{TraceID: rcWaiterTrace, SpanID: rcWaiterCall, TraceFlags: trace.FlagsSampled}))
+	cp := src.Follow(e.waitCtx, spans(rcWaiterTrace, rcWaiterCall, waiterAttribution))
 	require.NotNil(e.t, cp)
 	return cp
 }
@@ -681,4 +697,146 @@ func TestRunCopyWantsTheFramesOfTheCallsItCopiesOnly(t *testing.T) {
 
 	require.Equal(t, map[string]struct{}{"xxh3:inline": {}, "xxh3:log-lane": {}}, cp.pending)
 	require.True(t, cp.pendingAdded)
+}
+
+var (
+	// rcRunAttribution is the span that the run's output hangs on, in the run's
+	// trace: the check's own span. rcWaiterAttribution is the waiter's.
+	rcRunAttribution    = trace.SpanID{0xa1}
+	rcWaiterAttribution = trace.SpanID{0xb2}
+)
+
+// logEOF has the run's client export the end of a span's output.
+func (e *runCopyEnv) logEOF(span trace.SpanID) {
+	e.t.Helper()
+	rec := rcLogRecord(e.t, span, attribute.StringValue(""), attribute.Bool(telemetry.StdioEOFAttr, true))
+	require.NoError(e.t, e.run.postedLogExporter("rclient").Export(e.runCtx, []sdklog.Record{rec}))
+}
+
+// waiterLogs is the text the waiter's store holds, by the span it hangs on, and
+// the number of records that end a stream, by span.
+func (e *runCopyEnv) waiterLogs() (text map[string][]string, ends map[string]int) {
+	e.t.Helper()
+	_, logs, err := e.waiterRows()
+	require.NoError(e.t, err)
+	text, ends = map[string][]string{}, map[string]int{}
+	for _, l := range logs {
+		rec := clientdb.LogsToPB([]clientdb.Log{l})[0].GetScopeLogs()[0].GetLogRecords()[0]
+		eof := false
+		for _, kv := range rec.GetAttributes() {
+			if kv.GetKey() == telemetry.StdioEOFAttr {
+				eof = kv.GetValue().GetBoolValue()
+			}
+		}
+		if eof {
+			ends[l.SpanID.String]++
+			continue
+		}
+		text[l.SpanID.String] = append(text[l.SpanID.String], rec.GetBody().GetStringValue())
+	}
+	return text, ends
+}
+
+// attributedRunIDs are the spans of a check's run in the run's store that the
+// tests below name.
+var (
+	rcReportFirst  = trace.SpanID{0x91}
+	rcReportSecond = trace.SpanID{0x92}
+	rcRequest      = trace.SpanID{0x93}
+	rcExec         = trace.SpanID{0x94}
+	rcSetup        = trace.SpanID{0x95}
+)
+
+// emitAttributedRun has the run's client export what a check's run leaves in
+// its store at first: the check's own span, with beneath it two reports of the
+// run's session's own calls of the check's run (the first holds the run's call,
+// which holds its setup) and a request that the check's function made of the
+// engine.
+func (e *runCopyEnv) emitAttributedRun() {
+	e.t.Helper()
+	e.emit(
+		rcSpan{id: rcRunAttribution, name: "HelloWithChecks.slowCheck"},
+		rcSpan{id: rcReportFirst, parent: rcRunAttribution, name: core.CheckRunSpanName, ended: true},
+		rcSpan{id: rcReportSecond, parent: rcRunAttribution, name: core.CheckRunSpanName, ended: true},
+		rcSpan{id: rcRunCall, parent: rcReportFirst, name: "HelloWithChecks.__check_slowCheck"},
+		rcSpan{id: rcSetup, parent: rcRunCall, name: "load sdk runtime", ended: true},
+		rcSpan{id: rcRequest, parent: rcRunAttribution, name: "POST /query"},
+	)
+}
+
+// A check function's output hangs beneath the check's own span, not beneath
+// its call. When the run's call and the waiter's both have such a span, the
+// waiter's store holds what hangs directly on the run's, directly on the
+// waiter's own, as real children, with what is beneath it and the output on the
+// span, and nothing else of the span: not the span itself, and not the reports
+// of the run's own calls of the check's run, which the waiter's session makes
+// for itself, wherever the run's call lies beneath them. The end of the output
+// is the waiter's span's own to say.
+func TestRunCopyHangsWhatIsOnTheAttributionSpanOnTheWaitersOwn(t *testing.T) {
+	e := newRunCopyEnv(t)
+	e.emitAttributedRun()
+	cp := e.followAttributed(rcRunAttribution, rcWaiterAttribution)
+	e.awaitCopied("POST /query", "load sdk runtime") // while the run goes on
+
+	e.emit(rcSpan{id: rcExec, parent: rcRequest, name: "Container.withExec"})
+	e.log(rcExec, "what the exec printed")
+	e.log(rcRunAttribution, "what the function printed")
+	e.logEOF(rcRunAttribution)
+	e.log(rcReportFirst, "what a report holds")
+	e.log(rcSetup, "what the setup printed")
+	cp.Stop(t.Context(), true)
+
+	newest := e.newest()
+	require.NotContains(t, newest, "HelloWithChecks.slowCheck", "the waiter's own span stands for the check's")
+	require.NotContains(t, newest, core.CheckRunSpanName, "the reports belong to the run's session")
+	require.NotContains(t, newest, "HelloWithChecks.__check_slowCheck", "the run's call is the waiter's call")
+	require.Equal(t, rcWaiterAttribution.String(), newest["POST /query"].ParentSpanID.String, "a real child of the waiter's span, not of a copy")
+	require.Equal(t, rcCopyID(rcRequest), newest["POST /query"].SpanID)
+	require.Equal(t, rcCopyID(rcRequest), newest["Container.withExec"].ParentSpanID.String)
+	require.Equal(t, rcWaiterCall.String(), newest["load sdk runtime"].ParentSpanID.String, "what is beneath the call is as it was")
+
+	text, ends := e.waiterLogs()
+	require.Equal(t, map[string][]string{
+		rcWaiterAttribution.String(): {"what the function printed"},
+		rcCopyID(rcExec):             {"what the exec printed"},
+		rcCopyID(rcSetup):            {"what the setup printed"},
+	}, text, "the output of the span, and not what the reports hold")
+	require.Empty(t, ends, "the waiter's span has streams of its own, which it ends itself")
+}
+
+// A call whose output hangs on a span of its own is copied as any call is
+// unless both the run's call and the waiter's have one: a run with no span of
+// its own has none to follow, and a waiter with none has nowhere to put it.
+func TestRunCopyFollowsTheAttributionSpanOnlyWhenBothCallsHaveOne(t *testing.T) {
+	for _, tc := range []struct {
+		name                  string
+		runSpan, waiterSpan   trace.SpanID
+		followsAttributedSpan bool
+	}{
+		{"both", rcRunAttribution, rcWaiterAttribution, true},
+		{"the run's call alone", rcRunAttribution, trace.SpanID{}, false},
+		{"the waiter's call alone", trace.SpanID{}, rcWaiterAttribution, false},
+		{"neither", trace.SpanID{}, trace.SpanID{}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newRunCopyEnv(t)
+			e.emitAttributedRun()
+			cp := e.followAttributed(tc.runSpan, tc.waiterSpan)
+			e.awaitCopied("load sdk runtime")
+			e.log(rcRunAttribution, "what the function printed")
+			cp.Stop(t.Context(), true)
+
+			newest := e.newest()
+			require.Contains(t, newest, "load sdk runtime", "the call's own subtree is always copied")
+			require.NotContains(t, newest, core.CheckRunSpanName)
+			text, _ := e.waiterLogs()
+			if tc.followsAttributedSpan {
+				require.Contains(t, newest, "POST /query")
+				require.Contains(t, text, rcWaiterAttribution.String())
+				return
+			}
+			require.NotContains(t, newest, "POST /query", "what hangs on the attribution span is not the call's")
+			require.Empty(t, text)
+		})
+	}
 }
