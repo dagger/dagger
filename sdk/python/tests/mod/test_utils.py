@@ -130,6 +130,7 @@ def test_no_annotated_doc(annotation):
         ("__init__", "__init__"),
         ("_private_", "_private_"),
         ("mangled__", "mangled__"),
+        ("_", "_"),
     ],
 )
 def test_normalize_name(name: str, expected: str):
