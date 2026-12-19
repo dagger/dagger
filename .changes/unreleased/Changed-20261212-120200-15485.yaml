@@ -1,0 +1,7 @@
+kind: Changed
+body: |
+  `dagger develop` says that it is gone and points to `dagger generate`.
+time: 2026-12-12T14:07:18.000000000Z
+custom:
+    Author: Neirda24
+    PR: "15485"
