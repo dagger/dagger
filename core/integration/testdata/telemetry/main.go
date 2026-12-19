@@ -40,6 +40,7 @@ import (
 	colmetricspb "go.opentelemetry.io/proto/otlp/collector/metrics/v1"
 	coltracepb "go.opentelemetry.io/proto/otlp/collector/trace/v1"
 	commonpb "go.opentelemetry.io/proto/otlp/common/v1"
+	logspb "go.opentelemetry.io/proto/otlp/logs/v1"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -309,7 +310,8 @@ func metricWriterLines(r *http.Request, body []byte) []string {
 const clientIngestedAttr = "dagger.io/telemetry.client_ingested"
 
 // logRecordLine is one exported log record, other than an engine cache
-// event, as the fake cloud received it.
+// event, as the fake cloud received it. TraceID and SpanID are the span the
+// record is of, and EOF says that it ends a stream of the span's output.
 type logRecordLine struct {
 	Writer   string `json:"writer"`
 	Service  string `json:"service"`
@@ -317,6 +319,9 @@ type logRecordLine struct {
 	Ingested string `json:"ingested,omitempty"`
 	Scope    string `json:"scope"`
 	Body     string `json:"body"`
+	TraceID  string `json:"traceID,omitempty"`
+	SpanID   string `json:"spanID,omitempty"`
+	EOF      bool   `json:"eof,omitempty"`
 }
 
 func logRecordLines(r *http.Request, body []byte) []string {
@@ -346,11 +351,25 @@ func logRecordLines(r *http.Request, body []byte) []string {
 					Ingested: ingested,
 					Scope:    scopeLogs.GetScope().GetName(),
 					Body:     body,
+					TraceID:  hex.EncodeToString(rec.TraceId),
+					SpanID:   hex.EncodeToString(rec.SpanId),
+					EOF:      endsStream(rec),
 				}))
 			}
 		}
 	}
 	return lines
+}
+
+// endsStream reports whether a record ends a stream of its span's output, which
+// is the empty record that closing the span's stdio emits.
+func endsStream(rec *logspb.LogRecord) bool {
+	for _, kv := range rec.Attributes {
+		if kv.Key == "stdio.eof" {
+			return kv.Value.GetBoolValue()
+		}
+	}
+	return false
 }
 
 func stringAttrs(attrs []*commonpb.KeyValue) map[string]string {
