@@ -38,8 +38,15 @@ import (
 
 // A copy holds at most this many spans and this many bytes of log rows, as its
 // waiter's share of what the run emits. Past either, it stops, says so with a
-// span, and ends what it holds open. The numbers are the first that the cost
-// measurement of the copies will set. A test lowers them.
+// span, and ends what it holds open. A test lowers them.
+//
+// What a copy costs grows in proportion to what it holds, and to the number of
+// waiters of the run. Measured with spans of about 2.3 KiB of attributes, a
+// call frame among them, and lines of about 120 bytes, one waiter's copy of a
+// run at these limits took 1 to 2 CPU seconds and 70 to 100 MiB of heap while
+// it ran, and posted 40 to 60 MiB of telemetry to the waiter's session. A run
+// whose copied calls name frames that never reach its store took about six
+// times the CPU.
 var (
 	runCopyMaxSpans    = 20_000
 	runCopyMaxLogBytes = int64(16 << 20)
