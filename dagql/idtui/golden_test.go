@@ -278,6 +278,8 @@ main = true
 		// merge must surface the underlying exec error -- the failed command and
 		// its stderr -- not a bare "exit code: N" (dagger/dagger#13606).
 		{Name: "generate-fail", Function: "generate-fail", Generate: true, Fail: true},
+		// Rerun the suggested address as an agent, which can't answer the apply prompt.
+		{Name: "generate-fail-agent", Function: "dag://#Viztest.generateFail", Generate: true, Fail: true, Env: []string{"AGENT=1"}},
 
 		// a failing staleness check must show the changes its generator would
 		// make, as a patch typed for diff highlighting, on the check's own span.
@@ -768,6 +770,9 @@ func removeFixtureWorkspaceLocks() {
 	for _, path := range append(locks, "viztest/sdks/checks/dang/generated.txt") {
 		os.Remove(path)
 	}
+	// The subdirectory sdks-dang-generate-file-subdir runs from.
+	os.Remove("viztest/sdks/checks/dang/sub/generated.txt")
+	os.Remove("viztest/sdks/checks/dang/sub")
 }
 
 // warmupOnce runs an example's command once, to cache what it caches, without
