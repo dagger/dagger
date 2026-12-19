@@ -156,6 +156,9 @@ type execState struct {
 	profUsageWanted bool
 	profUsageMu     sync.Mutex
 	profUsage       map[string]wcprof.Usage
+	// memoryEvents is the exec's memory.events once its container ended. It
+	// is nil when the container never ran or the file couldn't be read.
+	memoryEvents *resources.MemoryEvents
 	// profEBPF is the exec as the eBPF programs a recording asked for
 	// measure it (engine/ebpf/wcbpf), from before its first mount helper to
 	// its cgroups' final reading; nil when none measures it.
@@ -1918,6 +1921,9 @@ func (c *Client) runContainer(ctx context.Context, state *execState) (rerr error
 	readWorkloads := enginetel.HasWorkloadReadings(ctx)
 	hasCallDigest := state.execMD != nil && state.execMD.CallDigest != ""
 	sampleCgroup := cgroupPath != "" && (hasCallDigest || readWorkloads)
+	// setExitMemoryEvents gives the sampler the memory.events that the end of
+	// the container read, for its final sample.
+	var setExitMemoryEvents func(resources.MemoryEvents)
 
 	// Reserve the workload's network counters before runc starts it, so its
 	// first packet counts. Cleanups run in reverse, so the release runs after
@@ -1985,6 +1991,7 @@ func (c *Client) runContainer(ctx context.Context, state *execState) (rerr error
 			cgroupSamplerPool.Wait()
 		})
 		state.stopResourceSampler = stopSampler
+		setExitMemoryEvents = cgroupSampler.SetExitMemoryEvents
 
 		cgroupSamplerPool.Go(func() {
 			ticker := time.NewTicker(cgroupSampleInterval)
@@ -2249,7 +2256,11 @@ func (c *Client) runContainer(ctx context.Context, state *execState) (rerr error
 		releasedWall = workloadReleasedAt(pidFile, profStartedWallTime)
 	}
 	emitOTelExecSplit(ctx, state.id, profStartWall, profStartedWallTime, releasedWall, endWall, runErr, profArgv, phaseOps)
-	return exitError(ctx, state.exitCodePath, state.resourceCgroupPath, runErr, state.procInfo.Meta.ValidExitCodes)
+	state.memoryEvents = readExecMemoryEvents(ctx, state)
+	if setExitMemoryEvents != nil && state.memoryEvents != nil {
+		setExitMemoryEvents(*state.memoryEvents)
+	}
+	return exitError(ctx, state.exitCodePath, state.memoryEvents, runErr, state.procInfo.Meta.ValidExitCodes)
 }
 
 // runtimeBoundMount reports whether the container runtime, not the engine,

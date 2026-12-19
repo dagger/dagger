@@ -52,6 +52,19 @@ const (
 	// input learned its content lazily.
 	ExecutionContentPreferredDigestAttr = "dagger.io/execution.content_preferred_digest"
 
+	// ExecutionMemoryOOMKillAttr and ExecutionMemoryOOMAttr are the counts of
+	// the exec's cgroup memory.events when the execution ended, on exec.run
+	// (int64). They are absent when the file couldn't be read, and 0 is a
+	// reading.
+	//
+	// OOMKill is the number of processes of the exec that an OOM killer
+	// killed, also when the exec itself exited 0. OOM is the number of times
+	// that a cgroup inside the exec went over its own memory limit. A kill
+	// with OOM 0 came from outside the exec: the machine's memory or the
+	// limit of a cgroup above it, which these counts can't tell apart.
+	ExecutionMemoryOOMKillAttr = "dagger.io/execution.memory.oom_kill"
+	ExecutionMemoryOOMAttr     = "dagger.io/execution.memory.oom"
+
 	// CloudEngineAttr reports that telemetry was produced by a Dagger Cloud
 	// Engine. It is a resource attribute on client and engine telemetry. (bool)
 	CloudEngineAttr = "dagger.io/cloud.engine"
