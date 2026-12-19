@@ -790,6 +790,7 @@ func NewCache(
 	c.sqlDB = db
 	c.pdb = persistDB
 	c.persistSeed = maphash.MakeSeed()
+	c.hasStore = true
 
 	schemaVersionVal, found, err := c.pdb.SelectMetaValue(ctx, persistdb.MetaKeySchemaVersion)
 	if err != nil {
@@ -856,7 +857,7 @@ func NewCache(
 		if err := runOnReleaseFuncs(context.WithoutCancel(ctx), releases); err != nil {
 			return nil, errors.Join(err, closeCacheDBs(db, persistDB))
 		}
-		c = &Cache{traceBootID: c.traceBootID, snapshotManager: snapshotManager, snapshotGC: snapshotGC, partContentSource: c.partContentSource, storedLayers: &storedLayers{}, persistenceResetReason: CachePersistenceResetImportFailure, wipedCacheID: c.wipedCacheID, sqlDB: db, pdb: persistDB}
+		c = &Cache{traceBootID: c.traceBootID, snapshotManager: snapshotManager, snapshotGC: snapshotGC, partContentSource: c.partContentSource, storedLayers: &storedLayers{}, persistenceResetReason: CachePersistenceResetImportFailure, wipedCacheID: c.wipedCacheID, sqlDB: db, pdb: persistDB, hasStore: true}
 		for _, opt := range opts {
 			opt(c)
 		}
@@ -1090,39 +1091,64 @@ func (c *Cache) readWipedCacheID(ctx context.Context) {
 // result counter past the numbers the previous process allocated, saved or
 // not, so a number names one entry for the life of the identity.
 func (c *Cache) openIdentity(ctx context.Context) error {
-	id, found, err := c.pdb.SelectMetaValue(ctx, persistdb.MetaKeyCacheID)
+	identity, existing, err := c.readIdentity(ctx, c.pdb)
 	if err != nil {
-		return fmt.Errorf("read cache_id metadata: %w", err)
+		return err
+	}
+	c.identity = identity
+	c.openedExisting = existing
+	return nil
+}
+
+// readIdentity is openIdentity's work on the store q reads and writes: a
+// follower that takes the store over does it in the transaction that checks
+// the store (TakeOver). It reports whether the store held an identity
+// already.
+func (c *Cache) readIdentity(ctx context.Context, q *persistdb.Queries) (_ CacheIdentity, existing bool, _ error) {
+	id, found, err := q.SelectMetaValue(ctx, persistdb.MetaKeyCacheID)
+	if err != nil {
+		return CacheIdentity{}, false, fmt.Errorf("read cache_id metadata: %w", err)
 	}
 	if !found {
 		id = uuid.NewString()
-		if err := c.pdb.UpsertMeta(ctx, persistdb.MetaKeyCacheID, id); err != nil {
-			return fmt.Errorf("set cache_id metadata: %w", err)
+		if err := q.UpsertMeta(ctx, persistdb.MetaKeyCacheID, id); err != nil {
+			return CacheIdentity{}, false, fmt.Errorf("set cache_id metadata: %w", err)
 		}
 	}
 	var generation uint64
-	if val, found, err := c.pdb.SelectMetaValue(ctx, persistdb.MetaKeyGeneration); err != nil {
-		return fmt.Errorf("read generation metadata: %w", err)
+	if val, found, err := q.SelectMetaValue(ctx, persistdb.MetaKeyGeneration); err != nil {
+		return CacheIdentity{}, false, fmt.Errorf("read generation metadata: %w", err)
 	} else if found {
 		if generation, err = strconv.ParseUint(val, 10, 64); err != nil {
-			return fmt.Errorf("parse generation metadata %q: %w", val, err)
+			return CacheIdentity{}, false, fmt.Errorf("parse generation metadata %q: %w", val, err)
 		}
 	}
 	generation++
-	if err := c.pdb.UpsertMeta(ctx, persistdb.MetaKeyGeneration, strconv.FormatUint(generation, 10)); err != nil {
-		return fmt.Errorf("set generation metadata: %w", err)
+	if err := q.UpsertMeta(ctx, persistdb.MetaKeyGeneration, strconv.FormatUint(generation, 10)); err != nil {
+		return CacheIdentity{}, false, fmt.Errorf("set generation metadata: %w", err)
 	}
-	if val, found, err := c.pdb.SelectMetaValue(ctx, persistdb.MetaKeyNextResultID); err != nil {
+	if err := c.raiseNextResultIDFromStore(ctx, q); err != nil {
+		return CacheIdentity{}, false, err
+	}
+	return CacheIdentity{ID: id, Generation: generation}, found, nil
+}
+
+// raiseNextResultIDFromStore moves the result counter past the numbers the
+// store's last save says were allocated, which no entry the store holds may
+// carry: a number allocated and pruned before the save is not in its rows.
+func (c *Cache) raiseNextResultIDFromStore(ctx context.Context, q *persistdb.Queries) error {
+	val, found, err := q.SelectMetaValue(ctx, persistdb.MetaKeyNextResultID)
+	if err != nil {
 		return fmt.Errorf("read next_result_id metadata: %w", err)
-	} else if found {
-		next, err := strconv.ParseUint(val, 10, 64)
-		if err != nil {
-			return fmt.Errorf("parse next_result_id metadata %q: %w", val, err)
-		}
-		c.raiseNextResultID(sharedResultID(next))
 	}
-	c.identity = CacheIdentity{ID: id, Generation: generation}
-	c.openedExisting = found
+	if !found {
+		return nil
+	}
+	next, err := strconv.ParseUint(val, 10, 64)
+	if err != nil {
+		return fmt.Errorf("parse next_result_id metadata %q: %w", val, err)
+	}
+	c.raiseNextResultID(sharedResultID(next))
 	return nil
 }
 
@@ -3340,6 +3366,25 @@ type Cache struct {
 
 	// checkpointMu serializes Checkpoint's saves.
 	checkpointMu sync.Mutex
+	// followers is how many followers are attached (AttachFollower): while
+	// any is, a save writes the save log. It changes under checkpointMu.
+	followers atomic.Int32
+	// saveLogReset says the next save deletes the save log before it writes
+	// its own, if a follower is attached: one has attached since the last
+	// save, or the last has detached. It changes under checkpointMu, and a
+	// save clears it once it commits (applyPersistStateSnapshot).
+	saveLogReset bool
+	// hasStore says the cache has a persistence database. It is set when the
+	// cache opens it, and never changes.
+	hasStore bool
+	// follower says the cache is a copy of a store another process writes
+	// (OpenFollowerCache): it never writes the store, and a close of it
+	// discards it. followedSeq is the number of the save its copy holds.
+	follower    bool
+	followedSeq atomic.Int64
+	// dbPath is where a follower's store is, for the open it makes when it
+	// takes the store over (TakeOver).
+	dbPath string
 	// persistKept is what the persistence database holds, as the last
 	// committed save wrote it or the open read it, and persistSeed the seed
 	// of its fingerprints, made when the cache opens: a save writes only
@@ -3611,6 +3656,9 @@ type Cache struct {
 	testAfterSessionOperationEnter  func(string)
 	testBeforeSessionOperationExit  func(string)
 	testAfterCacheClosing           func()
+	// testAfterFollowerSnapshot runs once a follower's read transaction has its
+	// snapshot, before it reads the store's tables.
+	testAfterFollowerSnapshot func()
 	// testBeforePrunePolicy runs at the start of each disk prune policy.
 	testBeforePrunePolicy func(policyIdx int)
 	// testAfterLazyAttemptReleased runs on the attempt's goroutine after its
@@ -7153,6 +7201,10 @@ func (c *Cache) Close(ctx context.Context) error {
 // Close's once, as does CloseDiscardingPersistence: after either has run, it
 // returns that earlier result and makes no checkpoint attempt.
 func (c *Cache) CloseWithShutdownError(ctx context.Context, cause error) error {
+	if c.follower {
+		// A copy of a store another process writes has nothing to save.
+		return c.CloseDiscardingPersistence()
+	}
 	c.closeOnce.Do(func() {
 		if testCacheClosing != nil {
 			testCacheClosing(c)
