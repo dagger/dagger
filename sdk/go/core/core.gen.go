@@ -21226,6 +21226,8 @@ type MacOpts struct {
 	XcodeVersion string
 	// Use this trusted VM provider instead of the client default. It receives the workspace, commands, and any secrets and nested session access you give them.
 	Provider *MacProvider
+	// Run each command in a private VM. This does not grant administrator privileges or retain VM changes between commands.
+	Exclusive bool
 }
 
 // Create an empty native macOS workspace. Dagger acquires a matching VM when an operation needs it.
@@ -21247,6 +21249,10 @@ func (r *Query) Mac(opts ...MacOpts) *MacContainer {
 		// `provider` optional argument
 		if !querybuilder.IsZeroValue(opts[i].Provider) {
 			q = q.Arg("provider", opts[i].Provider)
+		}
+		// `exclusive` optional argument
+		if !querybuilder.IsZeroValue(opts[i].Exclusive) {
+			q = q.Arg("exclusive", opts[i].Exclusive)
 		}
 	}
 

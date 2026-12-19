@@ -4010,6 +4010,11 @@ export type ClientMacOpts = {
    * Use this trusted VM provider instead of the client default. It receives the workspace, commands, and any secrets and nested session access you give them.
    */
   provider?: MacProvider
+
+  /**
+   * Run each command in a private VM. This does not grant administrator privileges or retain VM changes between commands.
+   */
+  exclusive?: boolean
 }
 
 export type ClientModuleSourceOpts = {
@@ -18906,6 +18911,7 @@ export class Client extends BaseClient {
    * @param opts.macOSVersion Required macOS version. Leave empty to accept any available version. The built-in image provider accepts 15 or 15.3.1. Other providers match the configured version exactly.
    * @param opts.xcodeVersion Exact Xcode release, such as 16.4. The managed VM installs it on first use. On the VM host, save the requested archive in ~/Downloads. Dagger opens Apple Developer in your browser if the archive is missing. Omit to skip Xcode setup.
    * @param opts.provider Use this trusted VM provider instead of the client default. It receives the workspace, commands, and any secrets and nested session access you give them.
+   * @param opts.exclusive Run each command in a private VM. This does not grant administrator privileges or retain VM changes between commands.
    */
   mac = (opts?: ClientMacOpts): MacContainer => {
     const ctx = this._ctx.select("mac", { ...opts })

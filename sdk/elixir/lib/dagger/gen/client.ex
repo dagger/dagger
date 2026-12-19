@@ -605,7 +605,8 @@ defmodule Dagger.Client do
           {:arch, String.t() | nil},
           {:mac_os_version, String.t() | nil},
           {:xcode_version, String.t() | nil},
-          {:provider, Dagger.MacProvider.t() | nil}
+          {:provider, Dagger.MacProvider.t() | nil},
+          {:exclusive, boolean() | nil}
         ]) :: Dagger.MacContainer.t()
   def mac(%__MODULE__{} = client, optional_args \\ []) do
     query_builder =
@@ -618,6 +619,7 @@ defmodule Dagger.Client do
         "provider",
         if(optional_args[:provider], do: Dagger.ID.id!(optional_args[:provider]), else: nil)
       )
+      |> QB.maybe_put_arg("exclusive", optional_args[:exclusive])
 
     %Dagger.MacContainer{
       query_builder: query_builder,

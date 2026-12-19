@@ -103,6 +103,7 @@ class Client extends Client\AbstractClient implements Client\IdAble, Node
         ?string $macOSVersion = '',
         ?string $xcodeVersion = '',
         ?MacProvider $provider = null,
+        ?bool $exclusive = false,
     ): MacContainer {
         $innerQueryBuilder = new \Dagger\Client\QueryBuilder('mac');
         if (null !== $arch) {
@@ -116,6 +117,9 @@ class Client extends Client\AbstractClient implements Client\IdAble, Node
         }
         if (null !== $provider) {
         $innerQueryBuilder->setArgument('provider', $provider);
+        }
+        if (null !== $exclusive) {
+        $innerQueryBuilder->setArgument('exclusive', $exclusive);
         }
         return new \Dagger\MacContainer($this->client, $this->queryBuilderChain->chain($innerQueryBuilder));
     }

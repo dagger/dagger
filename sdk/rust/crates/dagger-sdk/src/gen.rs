@@ -17768,6 +17768,9 @@ pub struct QueryMacOpts<'a> {
     /// Required VM CPU architecture, for example arm64. Leave empty to accept any available architecture.
     #[builder(setter(into, strip_option), default)]
     pub arch: Option<&'a str>,
+    /// Run each command in a private VM. This does not grant administrator privileges or retain VM changes between commands.
+    #[builder(setter(into, strip_option), default)]
+    pub exclusive: Option<bool>,
     /// Required macOS version. Leave empty to accept any available version. The built-in image provider accepts 15 or 15.3.1. Other providers match the configured version exactly.
     #[builder(setter(into, strip_option), default)]
     pub mac_os_version: Option<&'a str>,
@@ -18100,6 +18103,9 @@ impl Query {
         }
         if let Some(provider) = opts.provider {
             query = query.arg("provider", provider);
+        }
+        if let Some(exclusive) = opts.exclusive {
+            query = query.arg("exclusive", exclusive);
         }
         MacContainer {
             proc: self.proc.clone(),

@@ -7244,6 +7244,11 @@ type Query implements Node {
     them.
     """
     provider: ID @expectedType(name: "MacProvider")
+
+    """
+    Run each command in a private VM. This does not grant administrator privileges or retain VM changes between commands.
+    """
+    exclusive: Boolean = false
   ): MacContainer!
 
   """Creates a file with the specified contents."""

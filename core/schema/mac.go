@@ -58,6 +58,7 @@ func (s macSchema) Install(srv *dagql.Server) {
 				dagql.Arg("macOSVersion").Doc("Required macOS version. Leave empty to accept any available version. The built-in image provider accepts 15 or 15.3.1. Other providers match the configured version exactly."),
 				dagql.Arg("xcodeVersion").Doc("Exact Xcode release, such as 16.4. The managed VM installs it on first use. On the VM host, save the requested archive in ~/Downloads. Dagger opens Apple Developer in your browser if the archive is missing. Omit to skip Xcode setup."),
 				dagql.Arg("provider").View(serviceEndpointsView).Doc("Use this trusted VM provider instead of the client default. It receives the workspace, commands, and any secrets and nested session access you give them."),
+				dagql.Arg("exclusive").Doc("Run each command in a private VM. This does not grant administrator privileges or retain VM changes between commands."),
 			),
 	}.Install(srv)
 	dagql.Fields[*core.MacProvider]{
@@ -140,10 +141,11 @@ type macArgs struct {
 	MacOSVersion string `name:"macOSVersion" default:""`
 	XcodeVersion string `default:""`
 	Provider     dagql.Optional[core.MacProviderID]
+	Exclusive    bool `default:"false"`
 }
 
 func (a macArgs) requirements() mac.Requirements {
-	return mac.Requirements{Arch: a.Arch, MacosVersion: a.MacOSVersion, XcodeVersion: a.XcodeVersion}
+	return mac.Requirements{Arch: a.Arch, MacosVersion: a.MacOSVersion, XcodeVersion: a.XcodeVersion, PrivateMachine: a.Exclusive}
 }
 
 func (macSchema) machine(ctx context.Context, _ *core.Query, a macArgs) (*core.Mac, error) {
@@ -165,6 +167,9 @@ func (macSchema) container(ctx context.Context, _ *core.Query, a macArgs) (*core
 		{Name: "arch", Value: dagql.String(a.Arch)},
 		{Name: "macOSVersion", Value: dagql.String(a.MacOSVersion)},
 		{Name: "xcodeVersion", Value: dagql.String(a.XcodeVersion)},
+	}
+	if a.Exclusive {
+		args = append(args, dagql.NamedInput{Name: "exclusive", Value: dagql.Boolean(true)})
 	}
 	if a.Provider.Valid {
 		args = append(args, dagql.NamedInput{Name: "provider", Value: a.Provider})

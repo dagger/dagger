@@ -334,6 +334,7 @@ func TestMacSchemaViewsAndCodegen(t *testing.T) {
 			require.NotNil(t, container)
 			require.Equal(t, "MacContainer", mac.TypeRef.OfType.Name)
 			require.True(t, schemaArgument(t, mac, "macOSVersion").IsOptional())
+			require.Equal(t, "false", *schemaArgument(t, mac, "exclusive").DefaultValue)
 			require.False(t, slices.ContainsFunc(mac.Args, func(arg codegenintrospection.InputValue) bool { return arg.Name == "flavor" }))
 			for _, field := range []string{"desktop", "terminal", "sync", "directory", "file", "stdout"} {
 				require.NotNil(t, schemaField(container, field))
