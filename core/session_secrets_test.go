@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"strings"
 	"testing"
 
@@ -38,6 +39,26 @@ func TestSessionSecretsRecord(t *testing.T) {
 	var none *SessionSecrets
 	none.Record([]byte("hunter2"))
 	require.Equal(t, "a hunter2 b", none.Scrub("a hunter2 b"))
+}
+
+func TestScrubSessionSecretsWriter(t *testing.T) {
+	secrets := NewSessionSecrets()
+	ctx := ContextWithQuery(t.Context(), &Query{Server: &mockServer{sessionSecrets: secrets}})
+
+	var buf strings.Builder
+	w := ScrubSessionSecretsWriter(ctx, &buf)
+	_, err := io.WriteString(w, "before: hunter2\n")
+	require.NoError(t, err)
+	// A secret resolved after the writer was made, as a running snippet
+	// resolves one, is scrubbed from what is written after.
+	RecordSessionSecret(ctx, []byte("hunter2"))
+	n, err := io.WriteString(w, "after: hunter2\n")
+	require.NoError(t, err)
+	require.Equal(t, len("after: hunter2\n"), n, "reports the bytes it was given")
+	require.Equal(t, "before: hunter2\nafter: ***\n", buf.String())
+
+	// Outside a session, the writer is returned as it is.
+	require.Same(t, &buf, ScrubSessionSecretsWriter(t.Context(), &buf))
 }
 
 func TestToolResultSelectorsScrubResolvedSecrets(t *testing.T) {
