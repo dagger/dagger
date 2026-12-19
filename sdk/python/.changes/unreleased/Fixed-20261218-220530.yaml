@@ -1,0 +1,6 @@
+kind: Fixed
+body: Fix calls to fields that return a nullable object, such as `Directory.stat`, which raised a `TypeError`
+time: 2026-12-18T22:05:30Z
+custom:
+  Author: sipsma
+  PR: "15626"
