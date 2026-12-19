@@ -12,6 +12,8 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/dagger/dagger/core"
 	"github.com/dagger/dagger/core/workspace"
@@ -999,6 +1001,9 @@ func (s *gitSchema) git(ctx context.Context, parent dagql.ObjectResult[*core.Que
 			// the public probe and always ask for credentials.
 			var metadata *gitutil.Remote
 			if remote.Scheme != gitutil.EntireProtocol {
+				if len(gitServices) == 0 && pinnedPublicRemote(ctx, remote) {
+					break
+				}
 				metadata, err = cachedPublicRemote(netconfhttp.WithDNSConfig(ctx, dnsConfig), remote, len(gitServices) > 0)
 			}
 			if err != nil {
@@ -1602,7 +1607,13 @@ func cachedPublicRemote(
 
 	cacheKey := hashutil.HashStrings("gitRemoteVisibility", clientMetadata.SessionID, remote.Remote()).String()
 	cacheRes, err := cache.GetOrInitArbitrary(ctx, clientMetadata.SessionID, cacheKey, func(ctx context.Context) (any, error) {
-		return probePublicRemote(ctx, remote)
+		metadata, err := probePublicRemote(ctx, remote)
+		if metadata != nil {
+			publicRemotes.Store(remote.Remote(), time.Now())
+		} else if err == nil {
+			publicRemotes.Delete(remote.Remote())
+		}
+		return metadata, err
 	})
 	if err != nil {
 		return nil, err
@@ -1612,6 +1623,17 @@ func cachedPublicRemote(
 		return nil, fmt.Errorf("unexpected git remote visibility cache value type %T", cacheRes.Value())
 	}
 	return metadata, nil
+}
+
+const publicRemoteTTL = 5 * time.Minute
+
+var publicRemotes sync.Map
+
+// A pin answers the refs, so a recent public answer from another session can stand in for the probe's credentials choice.
+func pinnedPublicRemote(ctx context.Context, remote *gitutil.GitURL) bool {
+	found, ok := publicRemotes.Load(remote.Remote())
+	return ok && time.Since(found.(time.Time)) < publicRemoteTTL &&
+		!workspaceLookupLockRefresh(ctx) && gitRemoteHasWorkspacePin(ctx, remote.Remote())
 }
 
 // IsRemotePublic checks anonymous access without attaching caller credentials.
