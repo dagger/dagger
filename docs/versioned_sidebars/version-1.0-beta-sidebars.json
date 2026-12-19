@@ -270,6 +270,7 @@
                 "reference/api/terminal",
                 "reference/api/type-def",
                 "reference/api/volume",
+                "reference/api/windows-container",
                 "reference/api/workspace-commit-pick",
                 "reference/api/workspace-git",
                 "reference/api/workspace-migration",

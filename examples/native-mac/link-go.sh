@@ -1,3 +1,4 @@
+#!/bin/sh
 set -eu
 
 printf '%s\n' 'packagefile example.com/native-mac-demo/first=first.a' \
