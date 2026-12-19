@@ -177,8 +177,12 @@ func TestCacheRunTelemetryIsToldTheSpanThatACheckBodysOutputHangsOn(t *testing.T
 				req := f.request(session)
 				switch {
 				case !tc.attributed:
-					ctx, span := f.ownCtx(session, rootCtx, name, req)
-					return withInternal(ctx), span, req
+					// The span of the call is attributed to the check's span, and the engine
+					// made the call on its own behalf, as in the first case, so only the
+					// field's own setting tells this call from that one.
+					ctx, span := f.attributedCtx(session, rootCtx, name, req, checkSpan.SpanContext(), true)
+					req.CallerAttributedTelemetry = false
+					return ctx, span, req
 				case !tc.marked:
 					req.CallerAttributedTelemetry = true
 					ctx, span := f.ownCtx(session, rootCtx, name, req)
