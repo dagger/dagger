@@ -937,6 +937,24 @@ func (r *Volume) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
+func (r *WindowsContainer) UnmarshalJSON(data []byte) error {
+	var id string
+	if err := json.Unmarshal(data, &id); err != nil {
+		return err
+	}
+	*r = WindowsContainer{query: selectNode(initRoot().QueryBuilder(), id, "WindowsContainer")}
+	return nil
+}
+
+func (r *WindowsProvider) UnmarshalJSON(data []byte) error {
+	var id string
+	if err := json.Unmarshal(data, &id); err != nil {
+		return err
+	}
+	*r = WindowsProvider{query: selectNode(initRoot().QueryBuilder(), id, "WindowsProvider")}
+	return nil
+}
+
 func (r *Workspace) UnmarshalJSON(data []byte) error {
 	var id string
 	if err := json.Unmarshal(data, &id); err != nil {

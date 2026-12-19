@@ -882,6 +882,7 @@ func (c *Client) sessionAttachables(ctx context.Context) ([]SessionAttachable, e
 		streams.RegisterSecretProviderServer(s, sharedSecrets{allowed: c.SharedSecrets})
 	}
 	c.configureAuth(providers)
+	windowsProvider := c.configureWindows(providers)
 	macProvider, localMac, err := mac.NewVMHostAttachable(trace.ContextWithSpan(c.internalCtx, trace.SpanFromContext(ctx)), c.clientMetadata().ClientStableID, c.Params.DesktopCredentials, c.Params.ConfirmXcode)
 	if err != nil {
 		return nil, err
@@ -908,6 +909,9 @@ func (c *Client) sessionAttachables(ctx context.Context) ([]SessionAttachable, e
 		gitProvider,
 	}
 
+	if windowsProvider != nil {
+		attachables = append(attachables, windowsProvider)
+	}
 	if c.Params.Stdin != nil && c.Params.Stdout != nil {
 		// pipe
 		attachables = append(attachables, pipe.NewPipeAttachable(ctx, c.Params.Stdin, c.Params.Stdout))

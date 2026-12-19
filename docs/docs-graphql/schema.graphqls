@@ -7251,6 +7251,32 @@ type Query implements Node {
     exclusive: Boolean = false
   ): MacContainer!
 
+  """Use a trusted socket serving dagger.windows.Provider."""
+  windowsProvider(socket: ID! @expectedType(name: "Socket")): WindowsProvider!
+
+  """
+  Create an empty Windows workspace. The client selects the Windows provider.
+  """
+  windows(
+    """Required CPU architecture. The current provider supports amd64."""
+    arch: String = ""
+
+    """
+    Require an exact Windows version including the build, for example 10.0.20348.
+    """
+    windowsVersion: String = ""
+
+    """
+    Send commands, files and secret variables to this trusted provider instead of the client default.
+    """
+    provider: ID @expectedType(name: "WindowsProvider")
+
+    """
+    Reserve a private VM for this sequence. Commands keep standard user privileges.
+    """
+    exclusive: Boolean = false
+  ): WindowsContainer!
+
   """Creates a file with the specified contents."""
   file(
     """
@@ -8523,6 +8549,84 @@ scalar Void
 type Volume implements Node {
   """A unique identifier for this Volume."""
   id: ID!
+}
+
+"""
+A Windows workspace for trusted commands. Each sequence runs in a fresh user account.
+"""
+type WindowsContainer implements Node {
+  """A unique identifier for this WindowsContainer."""
+  id: ID!
+
+  """Run a command as a standard Windows user."""
+  withExec(
+    """
+    Executable and arguments. Use an explicit shell for pipes and redirection.
+    """
+    args: [String!]!
+
+    """Command timeout in seconds. Zero selects 1800 seconds. Maximum 7200."""
+    timeoutSeconds: Int = 0
+
+    """Run a fresh sequence even if this client already evaluated it."""
+    noCache: Boolean = false
+  ): WindowsContainer! @reevaluate(when: ["noCache"])
+
+  """
+  Run this command as administrator in a private VM. The provider must allow system commands.
+  """
+  withSystemExec(
+    """
+    Executable and arguments. Use an explicit shell for pipes and redirection.
+    """
+    args: [String!]!
+
+    """Command timeout in seconds. Zero selects 1800 seconds. Maximum 7200."""
+    timeoutSeconds: Int = 0
+
+    """Run a fresh sequence even if this client already evaluated it."""
+    noCache: Boolean = false
+  ): WindowsContainer! @reevaluate(when: ["noCache"])
+
+  """
+  Set the working directory relative to the current workspace directory. Create it if necessary.
+  """
+  withWorkdir(path: String!): WindowsContainer!
+
+  """Copy a directory into the Windows workspace."""
+  withDirectory(path: String!, directory: ID! @expectedType(name: "Directory")): WindowsContainer!
+
+  """Copy a file into the Windows workspace."""
+  withFile(path: String!, file: ID! @expectedType(name: "File")): WindowsContainer!
+
+  """Set a Windows environment variable for subsequent commands."""
+  withEnvVariable(name: String!, value: String!): WindowsContainer!
+
+  """
+  Pass a secret as an environment variable to subsequent commands on the trusted provider.
+  """
+  withSecretVariable(name: String!, secret: ID! @expectedType(name: "Secret")): WindowsContainer!
+
+  """Run the command sequence and wait for completion."""
+  sync: WindowsContainer!
+
+  """Read standard output from the last command."""
+  stdout: String!
+
+  """Read a Windows workspace directory. Use . for the working directory."""
+  directory(path: String!): Directory!
+
+  """Read a file for export or use by another module."""
+  file(path: String!): File!
+}
+
+"""A server that supplies Windows virtual machines."""
+type WindowsProvider implements Node {
+  """A unique identifier for this WindowsProvider."""
+  id: ID!
+
+  """The dedicated execution socket of a local Windows provider."""
+  socket: Socket! @reevaluate
 }
 
 """

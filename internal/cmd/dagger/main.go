@@ -225,6 +225,7 @@ func init() {
 		scriptCmd,
 		mcpCmd,
 		newMacCommand(),
+		newWindowsCommand(),
 		newMachineCommand(),
 	)
 
