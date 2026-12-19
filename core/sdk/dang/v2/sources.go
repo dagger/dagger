@@ -29,7 +29,8 @@ const EntrypointSourcesMember = "sources"
 // sources member. A comment, a string, a private member or a member of another
 // type does not count. A file that does not parse declares nothing, so its
 // error surfaces when the entrypoint runs. dangVersion is the Dang version the
-// files are written in (ModuleSource.DangVersion).
+// files are written in (ModuleSource.DangVersion). The files are read within
+// dir (see copyEntrypointDir).
 func DeclaresEntrypointSources(ctx context.Context, dir string, dangVersion string) (bool, error) {
 	ctx, err := contextWithEntrypointVersion(ctx, dangVersion)
 	if err != nil {
@@ -169,13 +170,24 @@ func EntrypointSources(
 			if err != nil {
 				return err
 			}
+			// The entrypoint's source is read within its directory, and the
+			// module's own types and the run read that copy of it.
+			runDir, err := copyEntrypointDir(dir)
+			if err != nil {
+				return err
+			}
+			defer os.RemoveAll(runDir)
 			ctx = dang.ContextWithImportConfigs(ctx, dang.ImportConfig{
 				Name:       "Dagger",
 				Client:     client,
-				Schema:     ensureModuleSelfTypes(ctx, intro.Schema, src, dir),
+				Schema:     ensureModuleSelfTypes(ctx, intro.Schema, src, runDir),
 				AutoImport: true,
 			})
-			env, err := runEntrypointDir(ctx, dir, src.DangVersion, true)
+			runCtx, err := contextWithEntrypointVersion(ctx, src.DangVersion)
+			if err != nil {
+				return err
+			}
+			env, err := runCopiedEntrypoint(runCtx, runDir, true)
 			if err != nil {
 				if isDangSourceError(err) {
 					return &dangSourceError{err: err}

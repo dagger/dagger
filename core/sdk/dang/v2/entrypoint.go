@@ -67,7 +67,7 @@ func EntrypointModuleTypes(
 		nil,
 		moduleContext,
 		false, /* the entrypoint's own types() builds the typedefs */
-		contract.run,
+		contract.runStaged,
 		func(ctx context.Context, env dang.ValueScope) ([]byte, error) {
 			entrypointName, err := findModuleEntrypoint(env)
 			if err != nil {
@@ -206,7 +206,7 @@ func (r *entrypointRuntime) Call(
 		fnCall,
 		moduleContext,
 		false, /* a function call reads no object directives */
-		contract.run,
+		contract.runStaged,
 		func(ctx context.Context, env dang.ValueScope) ([]byte, error) {
 			entrypointName, err := findModuleEntrypoint(env)
 			if err != nil {
@@ -399,7 +399,7 @@ func evalEntrypointMember(
 		fnCall,
 		mod,
 		false, /* the member reads no object directives */
-		contract.run,
+		contract.runStaged,
 		func(ctx context.Context, env dang.ValueScope) ([]byte, error) {
 			if !contract.declaresMember {
 				return nil, nil
@@ -563,6 +563,12 @@ type entrypointContract struct {
 	declaresMember bool
 }
 
+// runStaged runs the entrypoint from the directory its source is staged in
+// (see stageDangSource), a directory of regular files the engine owns.
+func (c *entrypointContract) runStaged(ctx context.Context, source stagedDangSource) (dang.ValueScope, error) {
+	return c.run(ctx, source.dir)
+}
+
 func (c *entrypointContract) run(ctx context.Context, sourceDir string) (dang.ValueScope, error) {
 	// The sources check parses through the syntax cache at the version on
 	// ctx, so set the entrypoint's version before it, not only for the run.
@@ -605,23 +611,18 @@ func (c *entrypointContract) workspaceArgs(
 	return []*core.FunctionCallArgValue{arg}, nil
 }
 
-func runEntrypointDir(ctx context.Context, sourceDir string, dangVersion string, sources bool) (dang.ValueScope, error) {
-	ctx, err := contextWithEntrypointVersion(ctx, dangVersion)
-	if err != nil {
-		return nil, err
-	}
-	dir, err := copyEntrypointDir(sourceDir)
-	if err != nil {
-		return nil, err
-	}
-	defer os.RemoveAll(dir)
-	return runCopiedEntrypoint(ctx, dir, sources)
-}
-
 // copyEntrypointDir copies the entrypoint's top-level Dang files, and nothing
 // else, to a new temporary directory, where the engine installs the
 // entrypoint interface beside them and runs them. The caller removes it.
+//
+// sourceDir is the root the files are read in, as readConfinedDangFiles reads
+// them: a link in the entrypoint's source resolves within the directory the
+// engine loaded it as.
 func copyEntrypointDir(sourceDir string) (_ string, rerr error) {
+	files, err := readConfinedDangFiles(sourceDir, ".")
+	if err != nil {
+		return "", fmt.Errorf("read module entrypoint source: %w", err)
+	}
 	dir, err := os.MkdirTemp("", "dagger-module-entrypoint-")
 	if err != nil {
 		return "", fmt.Errorf("create module entrypoint directory: %w", err)
@@ -631,18 +632,9 @@ func copyEntrypointDir(sourceDir string) (_ string, rerr error) {
 			os.RemoveAll(dir)
 		}
 	}()
-	files, err := entrypointFiles(sourceDir)
-	if err != nil {
-		return "", err
-	}
-	for _, path := range files {
-		name := filepath.Base(path)
-		data, err := os.ReadFile(path)
-		if err != nil {
-			return "", fmt.Errorf("read module entrypoint file %q: %w", name, err)
-		}
-		if err := os.WriteFile(filepath.Join(dir, name), data, 0o600); err != nil {
-			return "", fmt.Errorf("copy module entrypoint file %q: %w", name, err)
+	for _, file := range files {
+		if err := os.WriteFile(filepath.Join(dir, file.name), file.content, 0o600); err != nil {
+			return "", fmt.Errorf("copy module entrypoint file %q: %w", file.name, err)
 		}
 	}
 	return dir, nil

@@ -70,14 +70,24 @@ func remountedDangDir(t testing.TB, source string) string {
 	return dir
 }
 
+// counterSubpath is the source subpath of the module remountedDangDir writes.
+const counterSubpath = ".dagger/modules/counter"
+
+// stageRemounted stages the module whose source is mounted at srcDir, a
+// directory remountedDangDir returned, as the runtime does (stageDangSource).
+func stageRemounted(ctx context.Context, srcDir string) (stagedDangSource, error) {
+	root := strings.TrimSuffix(srcDir, string(filepath.Separator)+filepath.FromSlash(counterSubpath))
+	return stageDangSource(ctx, root, counterSubpath, "counter")
+}
+
 // prepareRemounted prepares the module whose source is mounted at srcDir the
-// way the runtime does (runStagedDangSource, runPreparedDangDir): from where
-// it is staged, by the staged source's identity. It returns the program and
-// the directory it was compiled from.
+// way the runtime does (stageDangSource, runPreparedDangDir): from where it is
+// staged, by the staged source's identity. It returns the program and the
+// directory it was compiled from.
 func prepareRemounted(ctx context.Context, srcDir string) (*dang.PreparedDirectory, string, error) {
-	source, ok := stageDangSource(ctx, srcDir, "counter", ".dagger/modules/counter")
-	if !ok {
-		return nil, "", os.ErrNotExist
+	source, err := stageRemounted(ctx, srcDir)
+	if err != nil {
+		return nil, "", err
 	}
 	defer source.release()
 	ctx = dang.ContextWithVersion(ctx, source.version)
@@ -191,8 +201,8 @@ func TestStagedDangDirsBoundAndRestage(t *testing.T) {
 	staged := useStagedDangDirs(t, 2)
 	stage := func(content string) (string, func()) {
 		t.Helper()
-		source, ok := stageDangSource(t.Context(), remountedDangDir(t, content), "counter", ".dagger/modules/counter")
-		require.True(t, ok)
+		source, err := stageRemounted(t.Context(), remountedDangDir(t, content))
+		require.NoError(t, err)
 		return source.dir, source.release
 	}
 	exists := func(dir string) bool {
@@ -231,28 +241,36 @@ func TestStagedDangDirsBoundAndRestage(t *testing.T) {
 	require.Equal(t, "pub a: Int! = 1\n", string(content))
 }
 
-// The staged source is compiled at the Dang version the directory it was
-// staged from decides, though no dang.toml governs the staged directory.
+// The staged source is compiled at the Dang version of the context it was
+// staged with, which the engine resolves from the dang.toml that governs the
+// module (ModuleSource.DangVersion), though no dang.toml governs the staged
+// directory: the one in the source directory is not staged.
 func TestStagedDangSourceKeepsVersion(t *testing.T) {
 	useStagedDangDirs(t, maxStagedDangSources)
 	srcDir := remountedDangDir(t, "pub x: Int! = 1\n")
-	require.NoError(t, os.WriteFile(filepath.Join(srcDir, "dang.toml"), []byte("dang = \"2.0\"\n"), 0o600))
-	source, ok := stageDangSource(t.Context(), srcDir, "counter", ".dagger/modules/counter")
-	require.True(t, ok)
+	require.NoError(t, os.WriteFile(filepath.Join(srcDir, "dang.toml"), []byte("dang = \"1.0\"\n"), 0o600))
+	ctx := dang.ContextWithVersion(t.Context(), dang.Version2_0)
+	source, err := stageRemounted(ctx, srcDir)
+	require.NoError(t, err)
 	defer source.release()
-	require.Equal(t, "2.0", source.version.String())
-	_, err := os.Stat(filepath.Join(source.dir, "dang.toml"))
+	require.Equal(t, "2.0", source.version.String(), "the context decides, not the dang.toml in the source directory")
+	_, err = os.Stat(filepath.Join(source.dir, "dang.toml"))
 	require.True(t, os.IsNotExist(err), "only .dang files are staged")
 	configPath, _, err := dang.FindProjectConfig(source.dir)
 	require.NoError(t, err)
 	require.Empty(t, configPath)
 
-	other, ok := stageDangSource(t.Context(), remountedDangDir(t, "pub x: Int! = 1\n"), "counter", ".dagger/modules/counter")
-	require.True(t, ok)
+	other, err := stageRemounted(ctx, remountedDangDir(t, "pub x: Int! = 1\n"))
+	require.NoError(t, err)
 	defer other.release()
 	require.Equal(t, source.dir, other.dir, "the files decide the directory")
+
+	older, err := stageRemounted(dang.ContextWithVersion(t.Context(), dang.Version1_0), remountedDangDir(t, "pub x: Int! = 1\n"))
+	require.NoError(t, err)
+	defer older.release()
+	require.Equal(t, source.dir, older.dir, "the version is not part of the directory")
 	require.NotEqual(t,
 		preparedDangCompilationKey(source, "v1.0.0", "schema"),
-		preparedDangCompilationKey(other, "v1.0.0", "schema"),
+		preparedDangCompilationKey(older, "v1.0.0", "schema"),
 		"the version decides the compilation")
 }
