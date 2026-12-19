@@ -329,15 +329,31 @@ func withDangScope(
 		return fn(ctx, sc, rt)
 	}
 
-	// The directory is mounted alone: importing a host-backed workspace's
-	// whole root, which a mount of it does, costs time in proportion to what
-	// else the workspace holds. A link in a .dang file or dang.toml resolves
-	// within the workspace though, so a directory that has one is mounted
-	// again, from the workspace root.
+	return mountDangDirectory(ctx, env, at, loc.dir, dir, run, missing)
+}
+
+// mountDangDirectory calls run with the mount of dir, the workspace's
+// directory dirPath, or, if a link in its source needs it, with the mount of
+// the workspace root. atRoot tells run which one it has. missing makes the
+// error of a path the workspace does not have.
+//
+// The directory is mounted alone: importing a host-backed workspace's whole
+// root, which a mount of it does, costs time in proportion to what else the
+// workspace holds. A link in a .dang file or dang.toml resolves within the
+// workspace though, so a directory that has one is mounted again, from the
+// workspace root.
+func mountDangDirectory(
+	ctx context.Context,
+	env core.DangToolEnv,
+	at, dirPath string,
+	dir dagql.ObjectResult[*core.Directory],
+	run func(mnt string, atRoot bool) error,
+	missing func(error) error,
+) error {
 	mounted, linked := false, false
-	err = dir.Self().Mount(ctx, dir, func(mnt string) error {
+	err := dir.Self().Mount(ctx, dir, func(mnt string) error {
 		mounted = true
-		if loc.dir != "." && dangEntriesLinked(mnt) {
+		if dirPath != "." && dangEntriesLinked(mnt) {
 			linked = true
 			return nil
 		}
@@ -350,7 +366,7 @@ func withDangScope(
 		return err
 	}
 	var root dagql.ObjectResult[*core.Directory]
-	if err := env.Server.Select(ctx, ws, &root, dagql.Selector{
+	if err := env.Server.Select(ctx, env.Workspace, &root, dagql.Selector{
 		View:  env.Server.View,
 		Field: "directory",
 		Args:  []dagql.NamedInput{{Name: "path", Value: dagql.NewString(workspaceAPIPath("."))}},
@@ -360,7 +376,7 @@ func withDangScope(
 	mounted = false
 	err = root.Self().Mount(ctx, root, func(mnt string) error {
 		mounted = true
-		if _, err := resolveDirInRoot("stat", mnt, loc.dir); err != nil {
+		if _, err := resolveDirInRoot("stat", mnt, dirPath); err != nil {
 			return missing(err)
 		}
 		return run(mnt, true)
