@@ -9,7 +9,11 @@ package core
 
 import (
 	"context"
+	"encoding/json"
+	"strings"
+	"time"
 
+	"dagger.io/dagger/core"
 	"github.com/dagger/testctx"
 	"github.com/stretchr/testify/require"
 )
@@ -99,6 +103,54 @@ func (ModuleSuite) TestSelfCalls(ctx context.Context, t *testctx.T) {
 			}
 		})
 	}
+}
+
+// A call that waits on itself fails instead of waiting for ever. One session is
+// enough: the second call is the first call, so it joins its run, which waits
+// for it.
+func (ModuleSuite) TestSelfCallThatWaitsOnItsOwnRun(ctx context.Context, t *testctx.T) {
+	c := connect(ctx, t)
+	modGen := moduleFixture(t, c, "go/self-calls")
+
+	t.Run("through a module function", func(ctx context.Context, t *testctx.T) {
+		ctx, cancel := context.WithTimeout(ctx, 5*time.Minute)
+		defer cancel()
+		_, err := modGen.
+			With(daggerQueryAt(".", `{loop(tag:"x")}`)).
+			Stdout(ctx)
+		require.NoError(t, ctx.Err(), "the call failed instead of waiting for ever")
+		var execErr *core.ExecError
+		require.ErrorAs(t, err, &execErr)
+		require.Contains(t, execErr.Stderr, "recursive call detected")
+	})
+
+	t.Run("through an exec", func(ctx context.Context, t *testctx.T) {
+		ctx, cancel := context.WithTimeout(ctx, 5*time.Minute)
+		defer cancel()
+		out, err := modGen.
+			With(daggerQueryAt(".", `{execLoop(tag:"x")}`)).
+			Stdout(ctx)
+		require.NoError(t, err, "the exec's process gets the failure and ends, so the exec returns what it printed")
+		var res struct {
+			ExecLoop string `json:"execLoop"`
+		}
+		require.NoError(t, json.Unmarshal([]byte(out), &res))
+		// The process's call is the call it runs under, so it fails on the spot.
+		// Were it another call, it would run the function again, whose process
+		// would call the function a third time, and the reply would carry that
+		// call's result.
+		var reply struct {
+			Data   json.RawMessage `json:"data"`
+			Errors []struct {
+				Message string `json:"message"`
+			} `json:"errors"`
+		}
+		// The process printed the reply to serving the module, then this one.
+		lines := strings.Split(strings.TrimSpace(res.ExecLoop), "\n")
+		require.NoError(t, json.Unmarshal([]byte(lines[len(lines)-1]), &reply), "the exec printed %q", res.ExecLoop)
+		require.NotEmpty(t, reply.Errors, "the exec printed %q", res.ExecLoop)
+		require.Contains(t, reply.Errors[0].Message, "recursive call detected")
+	})
 }
 
 func (ModuleSuite) TestSelfCallsAsDependency(ctx context.Context, t *testctx.T) {
