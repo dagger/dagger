@@ -104,6 +104,11 @@ var copiedSpanAttrs = setOf(
 	telemetryattrs.UIFunctionPlumbingAttr,
 	telemetryattrs.WaitSessionAttr,
 	"rpc.service",
+	// Why the output of a copied span stopped, which a copy of a copy keeps: the
+	// first copy has no status of its own, and ended where it was cut off, so the
+	// second would show neither otherwise.
+	telemetryattrs.TelemetryCopyCutAttr,
+	telemetryattrs.TelemetryCopyErrorAttr,
 )
 
 // copiedLogAttrs are the attributes of a log record that its copy keeps: the

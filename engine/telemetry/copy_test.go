@@ -130,6 +130,44 @@ func TestCopySpansRootsTheCopiesOnTheWaitersCall(t *testing.T) {
 	require.EqualValues(t, 20, byName["exec"].EndTimeUnixNano)
 }
 
+// A session that waits on a run that a waiter copied copies the waiter's copies
+// as it copies any span, and a copy has no status of its own and ends where it
+// was cut off. So the copy of a copy keeps the marks that say why the output
+// stopped: the first copy's cut and its text of the run's error.
+func TestCopySpansOfCopiesKeepWhyTheirOutputStopped(t *testing.T) {
+	copyOf := func(id byte, name string, attrs ...*commonpb.KeyValue) *tracepb.Span {
+		span := cpSpan(cpSpanID(id), cpRunCall, name, append(cpAttrs(trueAttr(telemetryattrs.TelemetryCopyAttr)), attrs...)...)
+		span.Status = nil
+		return span
+	}
+	in := cpSpans(
+		copyOf(1, "cut", trueAttr(telemetryattrs.TelemetryCopyCutAttr)),
+		copyOf(2, "failed", stringAttr(telemetryattrs.TelemetryCopyErrorAttr, "it failed")),
+		copyOf(3, "plain"),
+	)
+
+	out := CopySpans(in, cpTarget())
+
+	require.Len(t, out, 1)
+	byName := map[string]*tracepb.Span{}
+	for _, s := range out[0].ScopeSpans[0].Spans {
+		byName[s.Name] = s
+		var marks int
+		for _, key := range cpKeys(s.Attributes) {
+			if key == telemetryattrs.TelemetryCopyAttr {
+				marks++
+			}
+		}
+		require.Equal(t, 1, marks, "%s is marked as a copy once", s.Name)
+		require.Equal(t, tracepb.Status_STATUS_CODE_UNSET, s.GetStatus().GetCode())
+	}
+	require.True(t, cpAttr(byName["cut"], telemetryattrs.TelemetryCopyCutAttr).GetBoolValue())
+	require.Equal(t, "it failed", cpAttr(byName["failed"], telemetryattrs.TelemetryCopyErrorAttr).GetStringValue())
+	require.Nil(t, cpAttr(byName["plain"], telemetryattrs.TelemetryCopyCutAttr))
+	require.Nil(t, cpAttr(byName["plain"], telemetryattrs.TelemetryCopyErrorAttr))
+	require.Nil(t, cpAttr(byName["cut"], telemetryattrs.TelemetryCopyErrorAttr))
+}
+
 // A copy's ID follows the call that holds it: the same span copied under two
 // calls has two IDs, and neither is the original's.
 func TestCopySpanIDFollowsTheCallThatHoldsTheCopy(t *testing.T) {
