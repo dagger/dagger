@@ -46,7 +46,7 @@ Run the checks (the module is dev-env scoped and deliberately does NOT
 run in CI):
 
 ```sh
-# fast subset (about 3 minutes on four cores): the right default while iterating
+# fast subset (about 4 minutes on four cores): the right default while iterating
 dagger --env dev check tla-check:quick
 
 # chosen configurations, expectations enforced
@@ -1028,8 +1028,8 @@ approved.
 `Quick` held 18 configurations at the end of the run lifecycle model.
 `release_inflight` (the same scenario as `release_claim_race`) left it,
 because it takes more than 30 seconds now; `orphaned_lease` joined it. The
-shared runs below add 11, so it holds 29 now. On four cores it takes about 3
-minutes (3 minutes 7 seconds measured), and with four TLC JVMs running at
+shared runs below add 13, so it holds 31 now. On four cores it takes about 4
+minutes (3 minutes 44 seconds measured), and with four TLC JVMs running at
 once it peaks at about 14 GiB of memory. On a smaller machine the kernel
 kills JVMs, which shows as `Killed` in the output of a configuration.
 
@@ -1045,6 +1045,10 @@ counts of [Re-measured configurations](#re-measured-configurations) exactly.
 The 22 configurations of that table ran again on this model, and each clean
 one has the state count it had in that table. `orphaned_lease` and
 `persist_decline_adopt` stop at their first violation, so their counts vary.
+
+The constant `ModelClosing` adds the session's closing, with the same rule: it
+is `FALSE` in every configuration but the closing ones, and the new record
+field of a session, `closing`, then stays `FALSE`.
 
 ### What a foreign waiter changes
 
@@ -1104,9 +1108,45 @@ run drops it when the publication ends (`RunReleaseAttachHold`).
   fewer. For liveness, nothing waits for the hold's release: `handoffHoldActive`
   is read only by the waiters that leave and by the run itself, so a hold kept
   through a blocked barrier stalls nothing else.
-- The run's closing (`BeginClosing`): after a session's release starts the
-  closing, joins stop and the fn may fail. The next part of this change adds
-  it.
+- A publication that fails because its producer's session closed
+  (`publishRun`'s `producerClosed`). A call of another session that hit the
+  entry while its publication was open then fails with the read barrier's
+  error, because only a refusal by the producer's release is classified
+  (`errAttachRefusedByProducerRelease`). The first closing configuration let
+  the publication fail at the closing, and TLC reported that failure of a
+  reader from a live session as `NoSpuriousErrors`. The path is not the
+  sharing's: it exists without foreign waiters, and a foreign waiter reaches
+  the barrier only after the run's decision. The model injects no such
+  failure, and `shared_runs_fail` covers what a foreign waiter does when a
+  publication fails, with `AttachCanFail`.
+
+### The producer's closing
+
+Engine session removal begins the session's closing (`beginClosing`) before it
+releases the session's cache references. With `ModelClosing`, the model has the
+same two steps: `BeginClosing` sets the session's `closing`, and a release can
+be marked only after it (`ReleaseSessionMark`). The closing changes three
+things:
+
+- **Joins stop.** A call of another session joins no run whose producer's
+  session is closing (`JoinForeign`, from `sharedCandidatesLocked`). A call that
+  joined earlier keeps waiting. The code lets a live run take the closing run's
+  slot in the indexes (`indexSharedRunLocked`). The model has no slot, since any
+  run in the index may be joined, so a live run is joinable at once.
+- **The fn may fail.** The module runtime of the session stops at once, so the
+  fn of one of its runs may return an error from then on (`FnComplete`). The
+  work that can finish goes on, and its foreign waiters are served as before.
+  A failed run leaves the index and its foreign waiters run the call
+  themselves, as for any failure (`FwWake`).
+- **Only the closing session fails.** `NoSpuriousErrors` lets an invocation of a
+  session that began to close end in failure. Every other invocation still
+  never fails without an injected failure, a foreign waiter whose own session is
+  live included.
+
+`NoJoinOnClosingRun` judges the first rule through the ghost field
+`fwJoinedClosing`, set when an invocation joins a run whose producer's session is
+closing. `shared_runs_closing_joins` removes the rule (`joinsAfterClosing`) and
+must violate it.
 
 ### Persistence intent
 
@@ -1145,6 +1185,8 @@ are separate actions that interleave with a woken waiter in either case.
   decide for holds every handle the run's result requires so far. It holds in
   the configurations without late dependencies (see above).
 - `ForeignPersistIntentDurable`: see above.
+- `NoJoinOnClosingRun`: no call joined a run whose producer's session was
+  closing.
 - `ReleaseRefusalNeverFailsSharedRun` (an action property): the producer's
   release does not fail a publication that a foreign waiter waits for.
 - The older invariants `ReturnedOwned`, `ReturnedHitSatisfied`,
@@ -1153,6 +1195,10 @@ are separate actions that interleave with a woken waiter in either case.
   session's bound handle, which is a requirement like any session resource's,
   so the decision's session-resource filter keeps a bound result from other
   sessions whether or not the exclusion came.
+- `NoOrphanEdgesAtQuiescence` also requires that a run that ended holds no
+  temporary attachment hold, so a leaked hold never passes quiescence even if
+  `PubUnregister`'s guard were broken. `Restart` clears the hold, the binding
+  and the borrowed results of every run along with its other run state.
 
 ### Configurations
 
@@ -1176,6 +1222,8 @@ because TLC's symmetry is unsound with liveness.
 | `shared_runs_release` | the first session's release at any point, either session as the producer | clean | 4,192,562 | 110 |
 | `shared_runs_live` | fair scheduling, one call (`SharedTwoScenario`), `EventuallyTerminal` | clean | 29,001 | 5 |
 | `shared_runs_live_release` | as `shared_runs_live`, and the producer's session may be released | clean | 519,794 | 111 |
+| `shared_runs_closing` | as `shared_runs_release`, and the first session begins to close before its release: its run's fn may fail, and no call of the other session joins its runs afterwards | clean | 5,170,227 | 140 |
+| `shared_runs_closing_live` | as `shared_runs_live_release`, with the closing | clean | 631,595 | 143 |
 
 Sizes are from TLC 1.7.4 with four workers on four cores of the same kind of
 machine as the table above, `-Xmx8g`. A scenario with two sessions that may
@@ -1198,6 +1246,7 @@ at the first violation, so their counts vary from run to run.
 | `shared_runs_served_no_persist` | a served foreign waiter does not apply its own persistence request | `ForeignPersistIntentDurable` | 53,462 |
 | `shared_runs_attach_nohold` | the producer's release fails the attachment while a foreign waiter waits | `ReleaseRefusalNeverFailsSharedRun` | 5,129 |
 | `shared_runs_join_unchecked` | a call joins a run without checking the handles its result requires | `ForeignWaitersHoldRequired` | 9,517 |
+| `shared_runs_closing_joins` | a call joins a run whose producer's session is closing | `NoJoinOnClosingRun` | 1,954 |
 
 Probes: each probe configuration defines a witness for a path of a pass
 configuration and must violate it, so that the scenario of that configuration
@@ -1217,3 +1266,5 @@ at the first violation, so their counts vary too.
 | `probe_shared_runs_served_during_cleanup` | a foreign waiter is served while the run still holds its operation on the released producer's session (`ProbeNoServedDuringCleanup`) | 744,414 |
 | `probe_shared_runs_hit` | the decision picks an earlier entry, not the run's result (`ProbeNoHitDecision`) | 58,575 |
 | `probe_shared_runs_attach_held` | the refused attachment claim is held by the run's temporary hold (`ProbeNoAttachHeld`) | 5,345 |
+| `probe_shared_runs_closing_served` | the run still serves a foreign waiter while its producer's session is closing (`ProbeNoServedWhileClosing`) | 585,403 |
+| `probe_shared_runs_closing_own_run` | the closing failed the run, and a foreign waiter ran the call itself and completed (`ProbeNoOwnRunAfterClosingFail`) | 1,744,773 |

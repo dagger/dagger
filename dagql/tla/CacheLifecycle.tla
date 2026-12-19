@@ -331,6 +331,17 @@ CONSTANTS
                         \*       through its decision does not apply its own
                         \*       persistence request
                         \*       (ForeignPersistIntentDurable)
+                        \*   "joinsAfterClosing"   a call joins a run whose
+                        \*       producer's session is closing
+                        \*       (NoJoinOnClosingRun)
+    ModelClosing,       \* a session CLOSES before its release is marked
+                        \* (BeginClosing, daggerSession.beginClosing): its
+                        \* module runtime stops at once, so the fn of a run
+                        \* of the session may fail (FnComplete), and a call
+                        \* of another session no longer joins the session's
+                        \* runs (JoinForeign). Work that can finish goes on.
+                        \* Off: no session closes, and a release is marked
+                        \* without it, as before the closing was modeled.
     ReaderCanCancel,    \* a caller's context may cancel while it waits at
                         \* the read barrier (ensurePersistedHitValueLoaded's
                         \* ctx.Done arms, cache_persistence_import.go:595,
@@ -367,7 +378,9 @@ ASSUME /\ DOMAIN ClassOf = Calls
        /\ BoundHandle \in Handles \cup {"none"}
        /\ SharedMutation \in {"none", "noAttachHold", "decideUnderProducer",
                               "takesFailure", "joinUnchecked", "bindKeepsWaiters",
-                              "decideIgnoresHandles", "servedNoPersist"}
+                              "decideIgnoresHandles", "servedNoPersist",
+                              "joinsAfterClosing"}
+       /\ ModelClosing \in BOOLEAN
        /\ AllowExpire \in BOOLEAN
        /\ ModelMerge \in BOOLEAN
 
@@ -1249,7 +1262,7 @@ Init ==
     /\ sessionRelease = [s \in Sessions |->
          [phase |-> "live", snap |-> {}, active |-> 0, exitingLazy |-> 0,
           releaseReturned |-> FALSE, waitRequested |-> FALSE,
-          waitReturned |-> FALSE, handles |-> {}]]
+          waitReturned |-> FALSE, handles |-> {}, closing |-> FALSE]]
     /\ evals = <<>>
     /\ epoch = 1
     /\ flushed = [closing |-> FALSE, done |-> FALSE, rows |-> <<>>]
@@ -1302,9 +1315,12 @@ NewInvocation(s, c, p, o, admitted) ==
      \* its session (fwOp), kept until the run wakes its waiters (fwOpHeld)
      \* when the session was released meanwhile. failedByRun is a
      \* property-only ghost: the invocation returned the run's failure.
+     \* fwJoinedClosing is one too: the invocation joined a run whose
+     \* producer's session was closing.
      foreign |-> FALSE, fwRun |-> 0, fwState |-> "none", fwDecision |-> "none",
      fwHit |-> 0, fwServed |-> FALSE, ownRun |-> FALSE,
      fwOp |-> FALSE, fwOpHeld |-> FALSE, failedByRun |-> FALSE,
+     fwJoinedClosing |-> FALSE,
      retLive |-> TRUE, retOwned |-> TRUE,
      retBarrierOK |-> TRUE, retClean |-> TRUE, retResourcesBound |-> TRUE,
      \* Property-only ghost, captured at the hit serve (ReadBarrierOk):
@@ -1817,6 +1833,10 @@ FnInnerLoadDeliver(o) ==
 \* the operation exit refuses after release marked the session: the
 \* claim's edge and unit stay recorded, possession never happens, and
 \* the resolver sees the release refusal (loadRefused) with no injection
+\* RunClosing: the producer's session of the run has begun to close
+\* (BeginClosing).
+RunClosing(o) == sessionRelease[ongoingCalls[o].sess].closing
+
 FnInnerLoadRefused(o) ==
     /\ ongoingCalls[o].fnState \in {"running", "canceled"}
     /\ ongoingCalls[o].acqPending # 0
@@ -1858,7 +1878,9 @@ FnComplete(o) ==
        \* arrives from now on runs the call itself, not the failure of the
        \* one that ended (runCall). The run publishes nothing and releases its
        \* leases (RunAbandons).
-       \/ /\ FnCanFail
+       \/ /\ \/ FnCanFail
+             \* the session's module runtime stopped (BeginClosing)
+             \/ RunClosing(o)
           /\ ongoingCalls' = [ongoingCalls EXCEPT ![o].fnState = "done", ![o].fnErr = TRUE,
                                                   ![o].inIndex = FALSE,
                                                   ![o].pubState = "skipped",
@@ -2739,13 +2761,15 @@ JoinForeign(i, o) ==
           /\ ongoingCalls[o].inIndex
           /\ ~ongoingCalls[o].bound
           /\ sessionRelease[ongoingCalls[o].sess].phase = "live"
+          /\ (SharedMutation = "joinsAfterClosing" \/ ~RunClosing(o))
           /\ ClassOf[ongoingCalls[o].call] = ClassOf[c]
           /\ (SharedMutation = "joinUnchecked"
               \/ RunRequired(o) \subseteq sessionRelease[s].handles)
     /\ ongoingCalls' = [ongoingCalls EXCEPT ![o].waiters = @ + 1]
     /\ invocations' = [invocations EXCEPT ![i].phase = "waiting", ![i].oc = o,
                            ![i].path = "wait", ![i].foreign = TRUE,
-                           ![i].fwRun = o, ![i].fwState = "waiting"]
+                           ![i].fwRun = o, ![i].fwState = "waiting",
+                           ![i].fwJoinedClosing = RunClosing(o)]
     /\ UNCHANGED <<res, ongoingCallIndex, sessionEdges, countedEdges,
                    sessionRelease, evals, epoch, flushed>>
 
@@ -3637,12 +3661,38 @@ InvocationOperationExit(i) ==
 (* mutex. Release can begin at any time permitted by DrainOnRelease.       *)
 (***************************************************************************)
 
+\* BeginClosing: the session begins to close (daggerSession.beginClosing,
+\* which engine session removal runs before it releases the session's cache
+\* references). Closing stops what needs the session's services: its module
+\* runtime ends at once, so the fn of a run of the session may fail from here
+\* on (FnComplete), and a call of another session no longer joins its runs
+\* (sharedCandidatesLocked, SessionClosing). A call that joined before keeps
+\* waiting. Work that can finish goes on, and the session still admits
+\* operations until its release is marked. The model leaves out a
+\* publication that fails because its producer's session closed (publishRun's
+\* producerClosed): a call of another session that hit the entry while its
+\* publication was open then fails with the barrier's error, which only a
+\* release refusal is classified against (errAttachRefusedByProducerRelease).
+\* That path is main's, not the sharing's, and a foreign waiter never reaches
+\* the barrier before the run's decision.
+BeginClosing(s) ==
+    /\ ModelClosing
+    /\ AllowRelease
+    /\ s \in ReleaseSessions
+    /\ sessionRelease[s].phase = "live"
+    /\ ~sessionRelease[s].closing
+    /\ sessionRelease' = [sessionRelease EXCEPT ![s].closing = TRUE]
+    /\ UNCHANGED <<invocations, res, ongoingCalls, ongoingCallIndex,
+                   sessionEdges, countedEdges, evals, epoch, flushed>>
+
 \* Atomic lifecycle-word update: new operation admission and tombstoning are
 \* totally ordered even though neither takes the cache-wide session mutex.
+\* With ModelClosing, the session began to close first.
 ReleaseSessionMark(s) ==
     /\ AllowRelease
     /\ s \in ReleaseSessions
     /\ sessionRelease[s].phase = "live"
+    /\ ModelClosing => sessionRelease[s].closing
     /\ DrainOnRelease =>
          \A i \in InvocationIds :
              (invocations[i].sess = s /\ invocations[i].origin = "handler")
@@ -4125,7 +4175,10 @@ Restart ==
                                  !.replaced = FALSE,
                                  !.runOp = FALSE, !.waitClosed = TRUE,
                                  !.published = TRUE, !.runReleases = FALSE,
-                                 !.waiters = 0]]
+                                 !.waiters = 0,
+                                 \* the process and its holds are gone
+                                 !.bound = FALSE, !.borrowed = {},
+                                 !.attachHeld = {}]]
     /\ ongoingCallIndex' = [k \in Calls \X Sessions |-> 0]
     \* A restart kills the process: evaluator goroutines die with it, so no
     \* evaluator record survives, terminal or not. (Invocations differ:
@@ -4141,7 +4194,7 @@ Restart ==
     /\ sessionRelease' = [s \in Sessions |->
          [phase |-> "live", snap |-> {}, active |-> 0, exitingLazy |-> 0,
           releaseReturned |-> FALSE, waitRequested |-> FALSE,
-          waitReturned |-> FALSE, handles |-> {}]]
+          waitReturned |-> FALSE, handles |-> {}, closing |-> FALSE]]
     /\ flushed' = [flushed EXCEPT !.closing = FALSE,
          !.done = IF ModelContainerPartPersistence THEN FALSE ELSE @]
 
@@ -5039,7 +5092,7 @@ Next ==
                 \/ RunFinishForeignOp(o, w)
          \/ RunEnd(o) \/ RunFinishOp(o)
     \/ \E s \in Sessions :
-         ReleaseSessionMark(s) \/ ReleaseSessionSnapshot(s)
+         BeginClosing(s) \/ ReleaseSessionMark(s) \/ ReleaseSessionSnapshot(s)
            \/ ReleaseSessionCollect(s) \/ ReleaseSessionDelete(s)
            \/ ReleaseSessionReturn(s) \/ ReleaseWaitBegin(s)
            \/ ReleaseWaitReturn(s)
@@ -5310,6 +5363,9 @@ TypeOK ==
          /\ sessionRelease[s].releaseReturned \in BOOLEAN
          /\ sessionRelease[s].waitRequested \in BOOLEAN
          /\ sessionRelease[s].waitReturned \in BOOLEAN
+         /\ sessionRelease[s].closing \in BOOLEAN
+         /\ ~ModelClosing => ~sessionRelease[s].closing
+         /\ ModelClosing => (sessionRelease[s].phase # "live" => sessionRelease[s].closing)
          /\ sessionRelease[s].waitRequested => sessionRelease[s].releaseReturned
          /\ sessionRelease[s].waitReturned =>
               /\ sessionRelease[s].waitRequested
@@ -5445,6 +5501,7 @@ TypeOK ==
          /\ invocations[i].fwOp \in BOOLEAN
          /\ invocations[i].fwOpHeld => invocations[i].fwOp
          /\ invocations[i].failedByRun \in BOOLEAN
+         /\ invocations[i].fwJoinedClosing \in BOOLEAN
     /\ \A s \in Sessions : sessionRelease[s].handles \subseteq Handles
 \* Ownership accounting is exact: for every registered result, the
 \* incrementally-maintained counter equals the recount of its edges
@@ -5600,7 +5657,10 @@ ProbeArmedWithOfferManaged ==
 \*     foreign waiter still waiting;
 \*   - a foreign waiter is served while the run still holds its operation on
 \*     the released producer's session (waitCh closed before the operation
-\*     ended).
+\*     ended);
+\*   - a foreign waiter is served while its run's producer's session is
+\*     closing, and one runs the call itself after the closing failed the run
+\*     (ModelClosing).
 ProbeNoServed == \A i \in InvocationIds : ~invocations[i].fwServed
 ProbeNoHitDecision == \A i \in InvocationIds : invocations[i].fwDecision # "hit"
 ProbeNoNotFound == \A i \in InvocationIds : invocations[i].fwDecision # "notFound"
@@ -5627,6 +5687,21 @@ ProbeNoServedDuringCleanup ==
     \A i \in InvocationIds :
         ~(invocations[i].fwServed /\ invocations[i].oc # 0
           /\ ongoingCalls[invocations[i].oc].runOp)
+\* The producer's session is closing and its run still serves a foreign waiter:
+\* the work that can finish goes on.
+ProbeNoServedWhileClosing ==
+    \A i \in InvocationIds :
+        ~(invocations[i].fwServed /\ invocations[i].fwRun # 0
+          /\ RunClosing(invocations[i].fwRun))
+\* The closing of the producer's session failed the run, and a foreign waiter ran
+\* the call itself and completed.
+ProbeNoOwnRunAfterClosingFail ==
+    \A i \in InvocationIds :
+        ~(/\ invocations[i].ownRun /\ ~invocations[i].fwServed
+          /\ invocations[i].phase = "done"
+          /\ invocations[i].fwRun # 0
+          /\ ongoingCalls[invocations[i].fwRun].fnErr
+          /\ RunClosing(invocations[i].fwRun))
 
 \* Persistence intent is never lost: once a successful call's admission has
 \* closed and its handoff hold has been released, an admitted persistable
@@ -5731,6 +5806,14 @@ SharedLeaseReleasedWhenRetired ==
 ForeignFailureIsOwn ==
     \A i \in InvocationIds : ~invocations[i].failedByRun
 
+\* A run whose producer's session is closing takes no more joins: the work that
+\* needs that session stops, so a call that joined it would wait for a run
+\* that is likely to end in a failure (sharedCandidatesLocked). A call that
+\* joined before keeps waiting. fwJoinedClosing is a property-only ghost,
+\* set when a call joins a run whose producer's session is closing.
+NoJoinOnClosingRun ==
+    \A i \in InvocationIds : ~invocations[i].fwJoinedClosing
+
 \* A run whose call bound its result to its session takes no foreign waiter:
 \* the callers of other sessions that joined it were excluded and run the call
 \* themselves, and none joins it after (bindRunToProducer). The decision's
@@ -5818,7 +5901,10 @@ ReleaseRefusalNeverFailsSharedRun ==
 \* zero-ownership selectable record. The property stays strict.
 NoSpuriousErrors ==
     (~FnCanFail /\ ~AttachCanFail /\ ~LeaseCanFail /\ ~DecodeCanFail) =>
-        \A i \in InvocationIds : invocations[i].phase # "failed"
+        \* A session that began to close may fail its own calls (its module
+        \* runtime stopped); no other call fails.
+        \A i \in InvocationIds :
+            invocations[i].phase = "failed" => sessionRelease[invocations[i].sess].closing
 
 \* An invocation reports cancellation only for its own context. Contract:
 \* the ctx.Done arms in wait and ensurePersistedHitValueLoaded return
@@ -5841,13 +5927,19 @@ CancelOnlyOwn ==
 \* Once every session is released and all activity has settled, no session
 \* ownership may remain.
 NoOrphanEdgesAtQuiescence ==
-    (/\ \A s \in Sessions : sessionRelease[s].phase = "released"
-     /\ Len(invocations) = MaxInvocations
-     /\ \A i \in InvocationIds : invocations[i].phase \in TerminalPhases
-     /\ \A o \in OngoingCallIds :
-          /\ ongoingCalls[o].pubState \in {"none", "skipped", "done", "failed"}
-          /\ ~ongoingCalls[o].hold)
-    => countedEdges = {}
+    LET quiescent ==
+          /\ \A s \in Sessions : sessionRelease[s].phase = "released"
+          /\ Len(invocations) = MaxInvocations
+          /\ \A i \in InvocationIds : invocations[i].phase \in TerminalPhases
+          /\ \A o \in OngoingCallIds :
+               /\ ongoingCalls[o].pubState \in {"none", "skipped", "done", "failed"}
+               /\ ~ongoingCalls[o].hold
+    IN /\ quiescent => countedEdges = {}
+       \* A run that ended holds no temporary attachment hold either
+       \* (releaseAttachHold, RunReleaseAttachHold), so a leaked hold never
+       \* passes quiescence even if PubUnregister's guard were broken.
+       /\ (quiescent /\ \A o \in OngoingCallIds : ongoingCalls[o].waitClosed)
+            => \A o \in OngoingCallIds : ongoingCalls[o].attachHeld = {}
 
 \* A refused claim is explained by the session tombstone. Sessions do not
 \* reopen within one engine lifetime in this model.
