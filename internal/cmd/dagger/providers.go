@@ -1,11 +1,16 @@
 package daggercmd
 
 import (
+	"bytes"
 	"cmp"
 	"errors"
+	"fmt"
+	"os"
 	"strings"
 
 	"github.com/dagger/dagger/engine/client"
+	"github.com/dagger/dagger/internal/clientidentity"
+	"github.com/dagger/dagger/internal/userconfig"
 	toml "github.com/pelletier/go-toml"
 	"github.com/spf13/pflag"
 )
@@ -31,11 +36,7 @@ func applyProviderDefaults(params *client.Params) error {
 		}
 		return nil
 	}
-	doc, err := readSharingConfig()
-	if err != nil {
-		return err
-	}
-	cfg, err := readProviderDefaults(doc)
+	cfg, err := readProviderDefaults(userconfig.Path())
 	if err != nil {
 		return err
 	}
@@ -47,7 +48,7 @@ func applyProviderDefaults(params *client.Params) error {
 	scheme, secret, _ := strings.Cut(p.Secret, "=")
 	for _, addr := range []*string{&p.Mac, &p.GitAuth, &p.RegistryAuth, &secret} {
 		if owner, name, ok := splitPeerAddress(*addr); ok {
-			id, err := lookupPeer(doc, owner)
+			id, err := clientidentity.ParsePeerID(owner)
 			if err != nil {
 				return err
 			}
@@ -61,9 +62,23 @@ func applyProviderDefaults(params *client.Params) error {
 }
 
 // Ignore unrelated settings, but never fall back after a misspelled provider key.
-func readProviderDefaults(doc *toml.Tree) (client.DefaultProviders, error) {
+func readProviderDefaults(path string) (client.DefaultProviders, error) {
 	var p client.DefaultProviders
-	if doc == nil || doc.Get("providers") == nil {
+	data, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return p, nil
+	}
+	if err != nil {
+		return p, fmt.Errorf("read provider config: %w", err)
+	}
+	doc, err := toml.LoadBytes(data)
+	if err != nil {
+		if !bytes.Contains(data, []byte("providers")) {
+			return p, nil
+		}
+		return p, fmt.Errorf("invalid provider config in %s", path)
+	}
+	if doc.Get("providers") == nil {
 		return p, nil
 	}
 	table, ok := doc.Get("providers").(*toml.Tree)

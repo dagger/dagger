@@ -7,7 +7,9 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"os"
 	"slices"
+	"strings"
 	"sync"
 
 	"github.com/dagger/dagger/core"
@@ -15,7 +17,7 @@ import (
 	"github.com/dagger/dagger/dagql"
 	"github.com/dagger/dagger/dagql/call"
 	"github.com/dagger/dagger/engine"
-	"github.com/dagger/dagger/internal/clientidentity"
+	"github.com/dagger/dagger/internal/shareauth"
 	"github.com/dagger/dagger/util/hashutil"
 )
 
@@ -31,7 +33,7 @@ type serviceShares struct {
 type serviceShare struct {
 	generation string
 	ctx        context.Context
-	peer       string
+	policy     *shareauth.Policy
 	endpoints  []core.NamedEndpoint
 	active     sync.WaitGroup
 }
@@ -83,8 +85,9 @@ func (srv *Server) serveServiceShare(w http.ResponseWriter, r *http.Request, cli
 	if err := core.ValidateEndpointName(req.Name); err != nil {
 		return httpErr(err, http.StatusBadRequest)
 	}
-	if !clientidentity.ValidFingerprint(req.AllowPeer) {
-		return httpErr(errors.New("expected a peer fingerprint"), http.StatusBadRequest)
+	policy, err := shareauth.New(owner.verifiedIdentity, req.Name, req.Allow, strings.Split(os.Getenv("DAGGER_GITLAB_HOSTS"), ","))
+	if err != nil {
+		return httpErr(err, http.StatusBadRequest)
 	}
 	ctx, cancel := context.WithCancel(client.daggerSession.withClosingCancel(r.Context()))
 	defer cancel()
@@ -121,7 +124,7 @@ func (srv *Server) serveServiceShare(w http.ResponseWriter, r *http.Request, cli
 		return err
 	}
 	defer svcs.Detach(context.WithoutCancel(ctx), running)
-	share := &serviceShare{ctx: ctx, peer: req.AllowPeer, endpoints: eps}
+	share := &serviceShare{ctx: ctx, policy: policy, endpoints: eps}
 	unpublish, err := srv.sharedServices.publish(shareKey{owner.verifiedIdentity, req.Name}, share)
 	if err != nil {
 		return httpErr(err, http.StatusConflict)
@@ -198,7 +201,7 @@ func (srv *Server) serveServiceImport(w http.ResponseWriter, r *http.Request, cl
 	if err != nil {
 		return httpErr(err, http.StatusForbidden)
 	}
-	grant, err := srv.sharedServices.lookup(shareKey{req.Owner, req.Name}, peer)
+	grant, err := srv.sharedServices.lookup(ctx, shareKey{req.Owner, req.Name}, peer, req.IdentityTokens)
 	if err != nil {
 		return httpErr(err, http.StatusNotFound)
 	}
@@ -281,11 +284,17 @@ func encodeSharedID(obj dagql.IDable) (string, error) {
 	return id.Encode()
 }
 
-func (s *serviceShares) lookup(key shareKey, peer *sessionAttachableCaller) (*serviceGrant, error) {
+func (s *serviceShares) lookup(ctx context.Context, key shareKey, peer *sessionAttachableCaller, tokens []string) (*serviceGrant, error) {
+	s.mu.Lock()
+	share := s.live[key]
+	s.mu.Unlock()
+	// An issuer key fetch must not block publishing or revoking other services.
+	if share == nil || !peer.active() || !share.policy.Allows(ctx, peer.verifiedIdentity, tokens) {
+		return nil, errShareUnavailable
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	share := s.live[key]
-	if share == nil || share.ctx.Err() != nil || !peer.active() || peer.verifiedIdentity == "" || share.peer != peer.verifiedIdentity {
+	if share != s.live[key] || share.ctx.Err() != nil || !peer.active() {
 		return nil, errShareUnavailable
 	}
 	eps := make([]core.NamedEndpoint, len(share.endpoints))

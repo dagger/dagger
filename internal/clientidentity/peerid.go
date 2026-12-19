@@ -40,7 +40,7 @@ func ParsePeerID(id string) (string, error) {
 	if ValidFingerprint(id) {
 		return id, nil
 	}
-	invalid := errors.New("invalid peer ID: copy the full output of dagger identity")
+	invalid := errors.New("invalid peer ID: use the full public ID")
 	if len(id) != 63 {
 		return "", invalid
 	}

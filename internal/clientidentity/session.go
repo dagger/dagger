@@ -47,6 +47,15 @@ func ForSession() (Signer, error) {
 
 func (s Signer) Enabled() bool { return s.key != nil }
 
+// Fingerprint identifies the same key used for this session, even if the
+// identity file is rotated while the session is running.
+func (s Signer) Fingerprint() (string, error) {
+	if !s.Enabled() {
+		return "", nil
+	}
+	return Fingerprint(s.key.PublicKey())
+}
+
 func NewChallenge() string {
 	var nonce [32]byte
 	rand.Read(nonce[:])

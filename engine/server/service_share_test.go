@@ -11,6 +11,7 @@ import (
 	"github.com/dagger/dagger/dagql"
 	"github.com/dagger/dagger/dagql/call"
 	"github.com/dagger/dagger/engine"
+	"github.com/dagger/dagger/internal/shareauth"
 	"github.com/stretchr/testify/require"
 )
 
@@ -64,23 +65,32 @@ func TestServiceShareEndpointSelection(t *testing.T) {
 	}
 }
 
+const testPeerID = "sha256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+
+func testPeerPolicy(t *testing.T) *shareauth.Policy {
+	t.Helper()
+	policy, err := shareauth.New(testPeerID, "web", []shareauth.Rule{{Kind: "peer", ID: testPeerID}}, nil)
+	require.NoError(t, err)
+	return policy
+}
+
 func TestServiceShareIsolation(t *testing.T) {
 	var registry serviceShares
 	key := shareKey{"alice", "web"}
-	bob := &sessionAttachableCaller{verifiedIdentity: "bob", ctx: t.Context()}
+	bob := &sessionAttachableCaller{verifiedIdentity: testPeerID, ctx: t.Context()}
 	ctx, cancel := context.WithCancel(t.Context())
-	share := &serviceShare{ctx: ctx, peer: "bob"}
+	share := &serviceShare{ctx: ctx, policy: testPeerPolicy(t)}
 	closeShare, err := registry.publish(key, share)
 	require.NoError(t, err)
 	_, err = registry.publish(key, share)
 	require.Error(t, err)
-	_, err = registry.lookup(shareKey{"other", "web"}, bob)
+	_, err = registry.lookup(t.Context(), shareKey{"other", "web"}, bob, nil)
 	require.ErrorIs(t, err, errShareUnavailable)
 	for _, id := range []string{"", "eve", "alice"} {
-		_, err = registry.lookup(key, &sessionAttachableCaller{verifiedIdentity: id, ctx: t.Context()})
+		_, err = registry.lookup(t.Context(), key, &sessionAttachableCaller{verifiedIdentity: id, ctx: t.Context()}, nil)
 		require.ErrorIs(t, err, errShareUnavailable)
 	}
-	grant, err := registry.lookup(key, bob)
+	grant, err := registry.lookup(t.Context(), key, bob, nil)
 	require.NoError(t, err)
 	cancel()
 	select {
@@ -88,7 +98,7 @@ func TestServiceShareIsolation(t *testing.T) {
 	default:
 		t.Fatal("watch did not end with the original grant")
 	}
-	_, err = registry.lookup(key, bob)
+	_, err = registry.lookup(t.Context(), key, bob, nil)
 	require.ErrorIs(t, err, errShareUnavailable)
 	closeShare()
 	next := &core.Socket{Kind: core.SocketKindShared, SharedDial: func(context.Context, string) (core.SocketConn, error) {
@@ -96,7 +106,7 @@ func TestServiceShareIsolation(t *testing.T) {
 		return nil, errShareUnavailable
 	}}
 	remove, err := registry.publish(key, &serviceShare{
-		ctx: t.Context(), peer: "bob",
+		ctx: t.Context(), policy: testPeerPolicy(t),
 		endpoints: []core.NamedEndpoint{{Name: "web", Endpoint: core.NewServiceEndpoint(next)}},
 	})
 	require.NoError(t, err)
@@ -118,17 +128,17 @@ func TestServiceShareRevokesOpenConnections(t *testing.T) {
 			defer cancel()
 			recipient, leave := context.WithCancel(t.Context())
 			defer leave()
-			peer := &sessionAttachableCaller{ctx: recipient, verifiedIdentity: "bob"}
+			peer := &sessionAttachableCaller{ctx: recipient, verifiedIdentity: testPeerID}
 			reader, writer := net.Pipe()
 			defer reader.Close()
 			defer writer.Close()
 			sock := &core.Socket{Kind: core.SocketKindShared, SharedDial: func(context.Context, string) (core.SocketConn, error) {
 				return testShareConn{writer}, nil
 			}}
-			share := &serviceShare{ctx: ctx, peer: "bob", endpoints: []core.NamedEndpoint{{Name: "web", Endpoint: core.NewServiceEndpoint(sock)}}}
+			share := &serviceShare{ctx: ctx, policy: testPeerPolicy(t), endpoints: []core.NamedEndpoint{{Name: "web", Endpoint: core.NewServiceEndpoint(sock)}}}
 			remove, err := registry.publish(key, share)
 			require.NoError(t, err)
-			grant, err := registry.lookup(key, peer)
+			grant, err := registry.lookup(t.Context(), key, peer, nil)
 			require.NoError(t, err)
 			_, err = grant.dial(t.Context(), "admin")
 			require.ErrorIs(t, err, errShareUnavailable)

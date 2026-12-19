@@ -9,6 +9,7 @@ import (
 	"reflect"
 	"runtime"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -513,6 +514,12 @@ func finalizeEngineParams(ctx context.Context, params client.Params) (client.Par
 		}
 	}
 	params.CloudAuth = ca
+	if !client.NestedSession() {
+		params.IdentityTokens = append(params.IdentityTokens, strings.Fields(os.Getenv("DAGGER_OIDC_TOKEN"))...)
+		if params.ShareCredentials == nil {
+			params.ShareCredentials = ca.ShareCredentials
+		}
+	}
 
 	if err := applyHostPolicy(&params); err != nil {
 		return params, err
