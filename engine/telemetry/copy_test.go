@@ -24,6 +24,19 @@ var (
 
 func cpSpanID(n byte) []byte { return []byte{0xc, 0, 0, 0, 0, 0, 0, n} }
 
+var (
+	cpRunAttribution    = []byte{0xd, 0, 0, 0, 0, 0, 0, 1}
+	cpWaiterAttribution = []byte{0xe, 0, 0, 0, 0, 0, 0, 1}
+)
+
+// cpAttributedTarget is a target whose copy follows the run's attribution span
+// as well, and puts what hangs on it on the waiter's.
+func cpAttributedTarget() CopyTarget {
+	target := cpTarget()
+	target.SourceAttributionSpanID, target.AttributionSpanID = cpRunAttribution, cpWaiterAttribution
+	return target
+}
+
 func cpAttrs(kvs ...*commonpb.KeyValue) []*commonpb.KeyValue { return kvs }
 
 func cpTarget() CopyTarget {
@@ -335,4 +348,65 @@ func TestCopyLimitSpanHangsBeneathTheWaitersCall(t *testing.T) {
 	require.True(t, cpAttr(span, telemetryattrs.TelemetryCopyAttr).GetBoolValue())
 	require.True(t, cpAttr(span, telemetryattrs.TelemetryCopyCutAttr).GetBoolValue())
 	require.False(t, SpanOpen(span))
+}
+
+// What hangs directly on the run's attribution span hangs on the waiter's own,
+// as real children, and what hangs deeper keeps its copied parents. The
+// attribution span is not copied, since the waiter's stands for it. A target
+// that follows no attribution span copies a span of the run's like any other.
+func TestCopySpansHangWhatIsOnTheAttributionSpanOnTheWaitersOwn(t *testing.T) {
+	request, exec, call := cpSpanID(1), cpSpanID(2), cpSpanID(3)
+	in := cpSpans(
+		cpSpan(cpRunAttribution, nil, "HelloWithChecks.slowCheck"),
+		cpSpan(request, cpRunAttribution, "POST /query"),
+		cpSpan(exec, request, "Container.withExec"),
+		cpSpan(call, cpRunCall, "Container.from"),
+	)
+
+	out := CopySpans(in, cpAttributedTarget())
+
+	require.Len(t, out, 1)
+	byName := map[string]*tracepb.Span{}
+	for _, s := range out[0].ScopeSpans[0].Spans {
+		byName[s.Name] = s
+	}
+	require.NotContains(t, byName, "HelloWithChecks.slowCheck", "the waiter's own attribution span stands for it")
+	require.Len(t, byName, 3)
+	require.Equal(t, cpWaiterAttribution, byName["POST /query"].ParentSpanId, "a real parent, not the copy of a span")
+	require.Equal(t, CopySpanID(request, cpWaiterCall), byName["POST /query"].SpanId)
+	require.Equal(t, byName["POST /query"].SpanId, byName["Container.withExec"].ParentSpanId)
+	require.Equal(t, cpWaiterCall, byName["Container.from"].ParentSpanId, "the call's own children still hang on the waiter's call")
+
+	plain := CopySpans(in, cpTarget())
+	copied := map[string]*tracepb.Span{}
+	for _, s := range plain[0].ScopeSpans[0].Spans {
+		copied[s.Name] = s
+	}
+	require.Contains(t, copied, "HelloWithChecks.slowCheck", "without an attribution span, it is a span like another")
+	require.Equal(t, CopySpanID(cpRunAttribution, cpWaiterCall), copied["POST /query"].ParentSpanId)
+}
+
+// A record of the attribution span goes to the waiter's own, except the end of
+// a stream: the waiter's span has streams of its own, which it ends itself. The
+// end of a stream of any other span is copied with that span.
+func TestCopyLogsOfTheAttributionSpanGoToTheWaitersOwnAndNeverEndItsStreams(t *testing.T) {
+	in := cpLogs(
+		cpLog(cpRunAttribution, "the function's output", stringAttr(otel.StdioStreamAttr, "stdout")),
+		cpLog(cpRunAttribution, "", trueAttr(otel.StdioEOFAttr)),
+		cpLog(cpSpanID(1), "", trueAttr(otel.StdioEOFAttr)),
+		cpLog(cpRunCall, "", trueAttr(otel.StdioEOFAttr)),
+	)
+
+	out := CopyLogs(in, cpAttributedTarget())
+
+	require.Len(t, out, 1)
+	records := out[0].ScopeLogs[0].LogRecords
+	require.Len(t, records, 3)
+	require.Equal(t, cpWaiterAttribution, records[0].SpanId)
+	require.Equal(t, "the function's output", records[0].Body.GetStringValue())
+	require.Equal(t, CopySpanID(cpSpanID(1), cpWaiterCall), records[1].SpanId, "a child's stream ends with the child")
+	require.Equal(t, cpWaiterCall, records[2].SpanId, "the call's stream ends with the call")
+
+	plain := CopyLogs(in, cpTarget())
+	require.Len(t, plain[0].ScopeLogs[0].LogRecords, 4, "without an attribution span, a record is a record of a span")
 }

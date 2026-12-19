@@ -42,10 +42,26 @@ type CopyTarget struct {
 	// run. It is not copied: the waiter's call stands for it, and what is
 	// beneath it is copied beneath CallSpanID.
 	SourceCallSpanID []byte
+	// SourceAttributionSpanID and AttributionSpanID are set when the copy also
+	// follows the span that the run's output is attributed to (a check's own
+	// span, which a check function's output hangs beneath instead of beneath its
+	// call). SourceAttributionSpanID is that span in the run's trace, and
+	// AttributionSpanID the waiter's own, which stands for it: the spans and
+	// logs that hang directly on it are copied directly onto the waiter's, as
+	// real children and not beneath a copy. Neither span is copied, and nor is
+	// the end of the output stream, which is the waiter's span's own to say.
+	SourceAttributionSpanID []byte
+	AttributionSpanID       []byte
 	// Resource replaces the resource of every copy. The copies carry the
 	// waiter's own, never the run's, so nothing of the run's session, client
 	// or host reaches the waiter's trace.
 	Resource *resourcepb.Resource
+}
+
+// isAttribution reports whether id is the attribution span of the run, when the
+// copy follows one.
+func (t CopyTarget) isAttribution(id []byte) bool {
+	return len(t.AttributionSpanID) > 0 && bytes.Equal(id, t.SourceAttributionSpanID)
 }
 
 // CopySpanID is the ID of the copy that the call span callSpan holds of the
@@ -110,7 +126,9 @@ func setOf(keys ...string) map[string]struct{} {
 
 // CopySpans returns the spans of in as the target holds them. The spans of in
 // are the run's own call's descendants and the call itself, which is dropped,
-// as the target describes. in is not changed.
+// as the target describes, and, when the target follows an attribution span,
+// the descendants of that span, and the span, which is dropped as well. in is
+// not changed.
 //
 //nolint:dupl // symmetric with CopyLogs; the two walk different protobuf types, and sharing would hide which rewrites what
 func CopySpans(in []*tracepb.ResourceSpans, t CopyTarget) []*tracepb.ResourceSpans {
@@ -147,12 +165,16 @@ func CopySpans(in []*tracepb.ResourceSpans, t CopyTarget) []*tracepb.ResourceSpa
 
 func copySpan(span *tracepb.Span, t CopyTarget) *tracepb.Span {
 	id := span.GetSpanId()
-	if len(id) == 0 || bytes.Equal(id, t.SourceCallSpanID) {
+	if len(id) == 0 || bytes.Equal(id, t.SourceCallSpanID) || t.isAttribution(id) {
 		return nil
 	}
 	parent := t.CallSpanID
 	if p := span.GetParentSpanId(); len(p) > 0 && !bytes.Equal(p, t.SourceCallSpanID) {
-		parent = CopySpanID(p, t.CallSpanID)
+		if t.isAttribution(p) {
+			parent = t.AttributionSpanID
+		} else {
+			parent = CopySpanID(p, t.CallSpanID)
+		}
 	}
 	attrs := make([]*commonpb.KeyValue, 0, len(span.GetAttributes())+3)
 	for _, kv := range span.GetAttributes() {
@@ -185,8 +207,9 @@ func copySpan(span *tracepb.Span, t CopyTarget) *tracepb.Span {
 
 // CopyLogs returns the log records of in as the target holds them. A record of
 // a span the copy does not hold, or of none, is dropped by the caller's choice
-// of what it passes. A record of the run's own call is the target's call's. in
-// is not changed.
+// of what it passes. A record of the run's own call is the target's call's, and
+// one of the run's attribution span, when the target follows it, the waiter's
+// attribution span's, except for the end of a stream. in is not changed.
 //
 //nolint:dupl // symmetric with CopySpans; the two walk different protobuf types, and sharing would hide which rewrites what
 func CopyLogs(in []*logspb.ResourceLogs, t CopyTarget) []*logspb.ResourceLogs {
@@ -227,7 +250,17 @@ func copyLogRecord(rec *logspb.LogRecord, t CopyTarget) *logspb.LogRecord {
 		return nil
 	}
 	span := t.CallSpanID
-	if !bytes.Equal(id, t.SourceCallSpanID) {
+	switch {
+	case bytes.Equal(id, t.SourceCallSpanID):
+	case t.isAttribution(id):
+		// The run closes the streams of its span. The waiter's span has streams
+		// of its own, which it closes itself, so a stream that ended there is
+		// not ended here.
+		if endsStream(rec) {
+			return nil
+		}
+		span = t.AttributionSpanID
+	default:
 		span = CopySpanID(id, t.CallSpanID)
 	}
 	attrs := make([]*commonpb.KeyValue, 0, len(rec.GetAttributes())+1)
@@ -248,6 +281,17 @@ func copyLogRecord(rec *logspb.LogRecord, t CopyTarget) *logspb.LogRecord {
 		TraceId:              t.TraceID,
 		SpanId:               span,
 	}
+}
+
+// endsStream reports whether rec ends a stream of its span, which is the record
+// that a span's stdio emits, with no text, when it is closed.
+func endsStream(rec *logspb.LogRecord) bool {
+	for _, kv := range rec.GetAttributes() {
+		if kv.GetKey() == otel.StdioEOFAttr {
+			return kv.GetValue().GetBoolValue()
+		}
+	}
+	return false
 }
 
 // copyScope is scope without its attributes: the library that made a span,
