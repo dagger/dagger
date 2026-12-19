@@ -33,6 +33,7 @@ from dagger.mod._types import (
 from dagger.mod._utils import (
     get_alt_constructor,
     get_alt_name,
+    get_batch,
     get_default_address,
     get_default_path,
     get_deprecated,
@@ -204,6 +205,7 @@ class Function(Generic[P, R]):
             default_path=get_default_path(annotated_type),
             default_address=get_default_address(annotated_type),
             deprecated=get_deprecated(annotated_type),
+            batch=get_batch(annotated_type),
             conv=self.converter,
         )
 

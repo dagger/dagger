@@ -5,6 +5,15 @@ Indicates that this function is a source of expertise, composed by dagger agent.
 """
 directive @agent on FIELD_DEFINITION
 
+"""
+Marks a check's argument that takes an enclosing collection only so that the
+checks of its items can share work, such as one build of all of them.
+
+The argument is left out of what identifies the check's run, so the check's
+result must not depend on which items the collection holds.
+"""
+directive @batch on ARGUMENT_DEFINITION
+
 """Controls the caching behavior of a function."""
 directive @cache(
   """The cache policy to use."""
@@ -1513,6 +1522,55 @@ type Container implements Exportable & Node & Syncer {
     expand: Boolean = false
   ): Container!
 
+  """
+  Retrieves this container plus an observed directory mounted at the given path.
+
+  Only the processes of an exec can read the mount: reading a path in it through
+  the container is an error, and so is running a service with it, other than a
+  terminal. What an exec writes to it is discarded.
+
+  The result of an exec also serves the same exec over another directory, if
+  everything the exec read of this one is the same there. A check that passed
+  likewise stays passed while everything its work read is the same.
+
+  Neither happens while a service runs in the session, as the service may tell a
+  run what the mount doesn't show: no earlier result is then taken for another
+  directory, and what runs then is never taken for another directory later.
+
+  Only what is read through the mount counts. What an exec or a check learns of
+  the directory another way is not seen, and can leave a stale result in place.
+  Avoid:
+
+  - a cache volume that another exec fills from files this one doesn't read,
+  such as node_modules installed from a lockfile. A cache whose entries are
+  found by reading the files they were made from, as Go's module and build
+  caches are, is safe.
+
+  - a service of another session, reached by its full domain name or through the host.
+  """
+  withMountedObservedDirectory(
+    """Location of the mounted directory (e.g., "/mnt/directory")."""
+    path: String!
+
+    """Identifier of the observed directory."""
+    source: ID! @expectedType(name: "ObservedDirectory")
+
+    """
+    A user:group to set for the mounted directory and its contents.
+
+    The user and group can either be an ID (1000:1000) or a name (foo:bar).
+
+    If the group is omitted, it defaults to the same as the user.
+    """
+    owner: String = ""
+
+    """
+    Replace "${VAR}" or "$VAR" in the value of path according to the current
+    environment variables defined in the container (e.g. "/$VAR/foo").
+    """
+    expand: Boolean = false
+  ): Container!
+
   """Retrieves this container plus a file mounted at the given path."""
   withMountedFile(
     """Location of the mounted file (e.g., "/tmp/file.txt")."""
@@ -3012,7 +3070,26 @@ type Directory implements Exportable & Node & Syncer {
   id: ID!
 
   """Force evaluation in the engine."""
-  sync: ID! @expectedType(name: "Directory")
+  sync(
+    """
+    Also key the directory by its content, so that what consumes it is cached
+    across any two recipes that produce the same directory. This hashes the
+    directory. A directory below the root of its filesystem that already has a
+    content key keeps that key, so it is not shared with an equal directory made
+    another way.
+    """
+    keyByContent: Boolean
+  ): ID! @expectedType(name: "Directory")
+
+  """
+  Returns this directory as one that can only be mounted
+  (Container.withMountedObservedDirectory), so that the engine can record what
+  is read of it.
+
+  The result of an exec that mounts it also serves the same exec over another
+  directory, if everything the exec read is the same there.
+  """
+  observed: ObservedDirectory!
 
   """Returns the name of the directory."""
   name: String!
@@ -4209,6 +4286,14 @@ type Function implements Node {
     deprecated: String
 
     defaultAddress: String = ""
+
+    """
+    Marks a check's required argument of an enclosing collection as one the
+    check takes only to share work with its other items. It is left out of what
+    identifies the check's run, so the result must not depend on which items it
+    holds.
+    """
+    batch: Boolean
   ): Function!
 
   """Returns the function updated to use the provided cache policy."""
@@ -4293,6 +4378,11 @@ type FunctionArg implements Node {
 
   """The type of the argument."""
   typeDef: TypeDef!
+
+  """
+  Whether the argument is left out of what identifies a check's run, which takes it only to share work.
+  """
+  batch: Boolean!
 }
 
 """The behavior configured for function result caching."""
@@ -6673,6 +6763,15 @@ type ObjectTypeDef implements Node {
 
   """The function used to construct new instances of this object, if any."""
   constructor: Function
+}
+
+"""
+A directory that can only be mounted, so that the engine can record what is read
+of it. Its ID is opaque: don't make what a check does depend on its value.
+"""
+type ObservedDirectory implements Node {
+  """A unique identifier for this ObservedDirectory."""
+  id: ID!
 }
 
 """How to handle patch hunks that no longer apply to the target content."""

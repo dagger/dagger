@@ -71,6 +71,10 @@ type CacheContext interface {
 	HandleChange(kind fsutil.ChangeKind, p string, fi os.FileInfo, err error) error
 }
 
+// Hashed is the fileinfo of a change that has a digest. It may also have a
+// method ContentHashed that says whether the digest covers the content of the
+// file, or the target of the symlink. A change that has no such method is not
+// known to.
 type Hashed interface {
 	Digest() digest.Digest
 }
@@ -168,6 +172,10 @@ type cacheContext struct {
 	// what is in the tree when it starts, so a change made before then needs
 	// no save of its own.
 	saving bool
+
+	// xattrs is whether each path has an extended attribute the digest counts,
+	// for the paths ChecksumFiltered asked about, until the tree changes.
+	xattrs map[string]bool
 
 	// used in HandleChange
 	txn      *iradix.Txn[*CacheRecord]
@@ -357,15 +365,22 @@ func (cc *cacheContext) HandleChange(kind fsutil.ChangeKind, p string, fi os.Fil
 
 	cc.mu.Lock()
 	defer cc.mu.Unlock()
+	cc.xattrs = nil
 	if cc.txn == nil {
 		cc.txn = cc.tree.Txn()
 		cc.node = cc.tree.Root()
 
-		// root is not called by HandleChange. need to fake it
+		// root is not called by HandleChange. need to fake it, as the root a
+		// snapshot is made with, which is a directory of mode 0755 owned by root:
+		// the same tree made in the engine then has the same digest.
 		if _, ok := cc.node.Get([]byte{0}); !ok {
+			root, err := NewFromStat(&fstypes.Stat{Mode: uint32(os.ModeDir | 0o755)})
+			if err != nil {
+				return errors.Wrap(err, "failed to hash the root header")
+			}
 			cc.txn.Insert([]byte{0}, &CacheRecord{
 				Type:   CacheRecordTypeDirHeader,
-				Digest: digest.FromBytes(nil),
+				Digest: digest.NewDigest(digest.SHA256, root),
 			})
 			cc.txn.Insert([]byte(""), &CacheRecord{
 				Type: CacheRecordTypeDir,
@@ -421,17 +436,26 @@ func (cc *cacheContext) HandleChange(kind fsutil.ChangeKind, p string, fi os.Fil
 		p += "/"
 	}
 	cr.Digest = h.Digest()
+	// The change says whether its digest covers the content: a sync hashes the
+	// content of the file it writes, and a symlink's digest has its target. A
+	// hard link made in the sync has a digest of its attributes alone, until the
+	// record of its source is found.
+	if c, ok := fi.(interface{ ContentHashed() bool }); ok {
+		cr.ContentHashed = c.ContentHashed()
+	}
+	hardLink := fi.Mode()&os.ModeSymlink == 0 && stat.Linkname != ""
 
 	// if we receive a hardlink just use the digest of the source
 	// note that the source may be called later because data writing is async
-	if fi.Mode()&os.ModeSymlink == 0 && stat.Linkname != "" {
-		ln := path.Join("/", filepath.ToSlash(stat.Linkname))
-		v, ok := cc.txn.Get(convertPathToKey(ln))
-		if ok {
-			cp := *v
-			cr = &cp
+	if hardLink {
+		if ln, ok := hardLinkSource(stat.Linkname); ok {
+			v, ok := cc.txn.Get(convertPathToKey(ln))
+			if ok && v.Type == CacheRecordTypeFile {
+				cp := *v
+				cr = &cp
+			}
+			cc.linkMap[ln] = append(cc.linkMap[ln], k)
 		}
-		cc.linkMap[ln] = append(cc.linkMap[ln], k)
 	}
 
 	cc.txn.Insert(k, cr)
@@ -439,7 +463,9 @@ func (cc *cacheContext) HandleChange(kind fsutil.ChangeKind, p string, fi os.Fil
 		if links, ok := cc.linkMap[p]; ok {
 			for _, l := range links {
 				pp := convertKeyToPath(l)
-				cc.txn.Insert(l, cr)
+				if cr.Type == CacheRecordTypeFile {
+					cc.txn.Insert(l, cr)
+				}
 				d := path.Dir(pp)
 				if d == "/" {
 					d = ""
@@ -457,6 +483,18 @@ func (cc *cacheContext) HandleChange(kind fsutil.ChangeKind, p string, fi os.Fil
 	cc.dirtyMap[d] = struct{}{}
 
 	return nil
+}
+
+// hardLinkSource is the path in the tree of the source that a hard link's
+// Linkname names, which is relative to the root the paths of the tree are. It
+// is not found for a name that leaves that root, as one that begins with ../
+// does, because the tree has no entry for it.
+func hardLinkSource(linkname string) (string, bool) {
+	name := path.Clean(filepath.ToSlash(linkname))
+	if name == ".." || strings.HasPrefix(name, "../") {
+		return "", false
+	}
+	return path.Join("/", name), true
 }
 
 func (cc *cacheContext) Checksum(ctx context.Context, mountable cache.Mountable, p string, opts ChecksumOpts) (digest.Digest, error) {
@@ -968,9 +1006,10 @@ func (cc *cacheContext) checksum(ctx context.Context, root *iradix.Node[*CacheRe
 	}
 
 	cr2 := &CacheRecord{
-		Digest:   dgst,
-		Type:     cr.Type,
-		Linkname: cr.Linkname,
+		Digest:        dgst,
+		Type:          cr.Type,
+		Linkname:      cr.Linkname,
+		ContentHashed: cr.Type == CacheRecordTypeFile || cr.Type == CacheRecordTypeSymlink,
 	}
 
 	txn.Insert(k, cr2)

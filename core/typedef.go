@@ -576,6 +576,10 @@ type FunctionArg struct {
 
 	// The original name of the argument as provided by the SDK that defined it.
 	OriginalName string
+
+	// Batch marks a check's argument of an enclosing collection that is left
+	// out of what identifies the check's run (@batch).
+	Batch bool
 }
 
 var _ dagql.PersistedObject = (*FunctionArg)(nil)
@@ -754,6 +758,9 @@ func (arg *FunctionArg) isCoreObjectType(name string) bool {
 
 func (arg FunctionArg) Directives() []*ast.Directive {
 	var directives []*ast.Directive
+	if arg.Batch {
+		directives = append(directives, &ast.Directive{Name: "batch"})
+	}
 	if arg.DefaultPath != "" {
 		directives = append(directives, &ast.Directive{
 			Name: "defaultPath",
@@ -2621,6 +2628,11 @@ type FunctionCall struct {
 	// count as reads made under it.
 	readScope dagql.ReadScope
 
+	// observed collects what the call's work is handed, when its inputs hold
+	// observed directories (dagql.ObservedCollector), carried engine-side
+	// only like readScope, for the same reason.
+	observed *dagql.ObservedCollector
+
 	// engineWork marks a call made as the engine's own work (WithEngineWork),
 	// such as an SDK building a module's runtime. It is carried engine-side
 	// only like processSpan: the calls its module makes are the engine's own
@@ -2892,6 +2904,16 @@ func (fnCall *FunctionCall) declineReuseWhenPrompted(ctx context.Context) {
 // Prompted reports whether MarkPrompted was called.
 func (fnCall *FunctionCall) Prompted() bool {
 	return fnCall != nil && fnCall.prompted != nil && fnCall.prompted.marked.Load()
+}
+
+// ObservedCollector returns what collects the gets of this function call's
+// work, or nil, for the requests its module makes to carry
+// (dagql.WithObservedCollector).
+func (fnCall *FunctionCall) ObservedCollector() *dagql.ObservedCollector {
+	if fnCall == nil {
+		return nil
+	}
+	return fnCall.observed
 }
 
 // EngineWork reports whether the call was made as the engine's own work
@@ -3242,6 +3264,7 @@ type persistedFunctionArg struct {
 	Ignore            []string `json:"ignore,omitempty"`
 	Deprecated        *string  `json:"deprecated,omitempty"`
 	OriginalName      string   `json:"originalName,omitempty"`
+	Batch             bool     `json:"batch,omitempty"`
 }
 
 type persistedFunction struct {
@@ -3379,6 +3402,7 @@ func encodePersistedFunctionArg(enc *dagql.PersistEncodeContext, arg *FunctionAr
 		Ignore:         append([]string(nil), arg.Ignore...),
 		Deprecated:     arg.Deprecated,
 		OriginalName:   arg.OriginalName,
+		Batch:          arg.Batch,
 	}
 	typeDefID, err := encodePersistedObjectRef(enc, arg.TypeDef, "function arg type def")
 	if err != nil {
@@ -3413,6 +3437,7 @@ func decodePersistedFunctionArg(ctx context.Context, dec *dagql.PersistDecodeCon
 		Ignore:         append([]string(nil), arg.Ignore...),
 		Deprecated:     arg.Deprecated,
 		OriginalName:   arg.OriginalName,
+		Batch:          arg.Batch,
 	}
 	if arg.SourceMapResultID != 0 {
 		sourceMap, err := loadPersistedObjectResultByResultID[*SourceMap](ctx, dec, arg.SourceMapResultID, "function arg source map")

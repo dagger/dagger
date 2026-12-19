@@ -33,6 +33,7 @@ func (s checksSchema) Install(srv *dagql.Server) {
 			dagql.Arg("collectionItem").View(AfterVersion(checkCollectionMetadataVersion)),
 			dagql.Arg("generatorAddress").View(AfterVersion(core.GeneratorProjectionVersion)),
 			dagql.Arg("workspace").View(AfterVersion(core.GeneratorProjectionVersion)),
+			dagql.Arg("module").View(AfterVersion(core.GeneratorProjectionVersion)),
 		), labelFromContent),
 		dagql.NodeFunc("sync", s.sync).DoNotCache("Report each check execution request.").Doc("Run the check and retain its result."),
 		run,
@@ -47,13 +48,15 @@ type checkLabelArgs struct {
 	CollectionItem   bool   `default:"false"`
 	GeneratorAddress string `default:""`
 	Workspace        dagql.Optional[dagql.ID[*core.Workspace]]
+	Module           dagql.Optional[dagql.ID[*core.Module]]
 }
 
 // withAddress labels a check for the caller that planned it. The label holds
-// the address the caller knows the check by, and the workspace the caller
-// planned it in, or none when the call names none. Running the label binds that
-// workspace and its client (see sync), while the check under it, which equal
-// plans share, holds neither.
+// the address the caller knows the check by, the workspace the caller planned
+// it in, and the module load it planned it through, or none of the last two
+// when the call names none. Running the label binds that workspace and its
+// client, and that load (see sync), while the check under it, which equal plans
+// share, holds none of them.
 func (s checksSchema) withAddress(ctx context.Context, check dagql.ObjectResult[*core.Check], args checkLabelArgs) (*core.Check, error) {
 	copy := check.Self().Clone()
 	copy.Address = args.Address
@@ -61,16 +64,25 @@ func (s checksSchema) withAddress(ctx context.Context, check dagql.ObjectResult[
 	copy.CollectionItem = args.CollectionItem
 	copy.StaleGenerator = args.GeneratorAddress
 	// A check read from an older engine's storage may hold a workspace. A run
-	// binds only the label's.
+	// binds only the label's workspace and module.
 	copy.Workspace = dagql.ObjectResult[*core.Workspace]{}
-	if args.Workspace.Valid {
+	copy.Module = dagql.ObjectResult[*core.Module]{}
+	if args.Workspace.Valid || args.Module.Valid {
 		srv, err := core.CurrentDagqlServer(ctx)
 		if err != nil {
 			return nil, err
 		}
-		copy.Workspace, err = args.Workspace.Value.Load(ctx, srv)
-		if err != nil {
-			return nil, fmt.Errorf("load the workspace of a check label: %w", err)
+		if args.Workspace.Valid {
+			copy.Workspace, err = args.Workspace.Value.Load(ctx, srv)
+			if err != nil {
+				return nil, fmt.Errorf("load the workspace of a check label: %w", err)
+			}
+		}
+		if args.Module.Valid {
+			copy.Module, err = args.Module.Value.Load(ctx, srv)
+			if err != nil {
+				return nil, fmt.Errorf("load the module of a check label: %w", err)
+			}
 		}
 	}
 	if copy.Unaddressed.Self() == nil {
@@ -170,10 +182,16 @@ func (s checksSchema) sync(ctx context.Context, check dagql.ObjectResult[*core.C
 		// equal check holds another label, so no run is bound to a client that
 		// is not the caller or one of its ancestors. A plan reached by a direct
 		// call runs in the caller's context, whatever it holds.
+		//
+		// The label also holds the module load the caller planned the check
+		// through. The plan under it holds the first planner's, which equal
+		// plans share, so the run goes through the caller's (see
+		// core.WithPlanningModule).
 		ctx, failure = core.WithPlanningWorkspace(ctx, check.Self().Workspace)
 		if failure != nil {
 			return dagql.ObjectResult[*core.Check]{}, failure
 		}
+		ctx = core.WithPlanningModule(ctx, check.Self().Module)
 	}
 	if failure = srv.Select(ctx, target, &result, dagql.Selector{Field: "__run"}); failure != nil {
 		return result, failure

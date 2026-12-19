@@ -37,6 +37,7 @@ func TestDagqlCacheMetadataCollectorShowsTheTermsOfOneReading(t *testing.T) {
 			StateBytes:      100*n + 11,
 			UsageBytes:      100*n + 12,
 			UsageChainBytes: 100*n + 13,
+			ObservedBytes:   100*n + 14,
 			// The structures of the last pass add up to less than the term by
 			// what the results that joined since hold.
 			StateByStructure:       [dagql.StateStructureCount]int64{100*n + 20, 100*n + 30, 100*n + 40},
@@ -85,6 +86,7 @@ func TestDagqlCacheMetadataCollectorShowsTheTermsOfOneReading(t *testing.T) {
 			"dagger_dagql_cache_metadata_state_bytes":       100*n + 11,
 			"dagger_dagql_cache_metadata_usage_bytes":       100*n + 12,
 			"dagger_dagql_cache_metadata_usage_chain_bytes": 100*n + 13,
+			"dagger_dagql_cache_metadata_observed_bytes":    100*n + 14,
 
 			"dagger_dagql_cache_metadata_state_structure_bytes/result_snapshots":   100*n + 20,
 			"dagger_dagql_cache_metadata_state_structure_bytes/result_lazy":        100*n + 30,

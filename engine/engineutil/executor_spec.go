@@ -108,7 +108,9 @@ type execState struct {
 	// slot is released when the command first queries the Dagger API.
 	slot *ExecSlot
 
-	cleanups             *cleanups.Cleanups
+	cleanups *cleanups.Cleanups
+	// endObservations ends the recordings of the observed mounts.
+	endObservations      []func()
 	mountResources       enginetel.ExecMountResources
 	resourceCgroupPath   string
 	stopResourceSampler  func()
@@ -861,6 +863,7 @@ func (c *Client) setupRootfs(ctx context.Context, state *execState) error {
 			}
 			return nil
 		})
+		c.observeMount(ctx, state, mnt.Target, dstPath)
 
 		if recursiveReadOnly {
 			if err := unix.MountSetattr(unix.AT_FDCWD, dstPath, unix.AT_RECURSIVE, &unix.MountAttr{
@@ -1493,6 +1496,7 @@ func (c *Client) setupNestedClient(ctx context.Context, state *execState) (rerr 
 			if state.execMD != nil {
 				// Its part reads count as reads made under that call.
 				req = req.WithContext(dagql.ContextWithReadScope(req.Context(), state.execMD.ReadScope))
+				req = req.WithContext(dagql.WithObservedCollector(req.Context(), state.execMD.ObservedCollector))
 			}
 			c.SessionHandler.ServeHTTPToNestedClient(resp, req, transport, metadata, transports.parentClientID, false, state.nestedClientModule, state.nestedClientFunctionCall)
 		}),
@@ -2197,6 +2201,7 @@ func (c *Client) runContainer(ctx context.Context, state *execState) (rerr error
 	}
 
 	runErr := c.callWithIO(ctx, state.procInfo, startedCallback, killer, runcCall)
+	endObservations(state)
 	endWall := time.Now()
 	if _, err := os.Stat(filepath.Join(c.Runc.Root, state.id)); errors.Is(err, os.ErrNotExist) {
 		runtimeRemoved = true

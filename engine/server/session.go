@@ -3220,6 +3220,8 @@ func (srv *Server) clientRequestContext(ctx context.Context, client *clientRunti
 	}
 	// Its part reads count as reads made under that call.
 	ctx = dagql.ContextWithReadScope(ctx, client.fnCall.ReadScope())
+	// And what it is handed, the call was.
+	ctx = dagql.WithObservedCollector(ctx, client.fnCall.ObservedCollector())
 
 	// A module client's typedef constructors name the module's declarations
 	// by the module's rules, even when the client declared a core view of

@@ -40,10 +40,19 @@ func (s *directorySchema) Install(srv *dagql.Server) {
 	core.FileTypes.Install(srv)
 	core.PatchConflicts.Install(srv, AfterVersion("v1.0.0-0"))
 	dagql.Fields[*core.Stat]{}.Install(srv)
+	srv.InstallObject(dagql.NewClass[*core.ObservedDirectory](srv).View(AfterVersion(observedDirectoryVersion)))
 
 	identifyWorkspaceResults(dagql.Fields[*core.Directory]{
-		Syncer[*core.Directory]().
-			Doc(`Force evaluation in the engine.`),
+		dagql.NodeFunc("sync", s.sync).
+			DoNotCache(syncDoNotCacheReason).
+			Doc(`Force evaluation in the engine.`).
+			Args(
+				dagql.Arg("keyByContent").View(AfterVersion(directoryKeyByContentVersion)).Doc(`Also key the directory by its content, so that what consumes it is cached across any two recipes that produce the same directory. This hashes the directory. A directory below the root of its filesystem that already has a content key keeps that key, so it is not shared with an equal directory made another way.`),
+			),
+		dagql.NodeFunc("observed", s.observed).FollowsFromInputs().
+			View(AfterVersion(observedDirectoryVersion)).
+			Doc(`Returns this directory as one that can only be mounted (Container.withMountedObservedDirectory), so that the engine can record what is read of it.`,
+				`The result of an exec that mounts it also serves the same exec over another directory, if everything the exec read is the same there.`),
 		dagql.Func("pipeline", s.pipeline).
 			View(BeforeVersion("v0.13.0")).
 			Deprecated("Explicit pipeline creation is now a no-op").
@@ -149,7 +158,7 @@ func (s *directorySchema) Install(srv *dagql.Server) {
 				dagql.Arg("path").Doc(`Path to stat (e.g., "/file.txt").`),
 				dagql.Arg("doNotFollowSymlinks").Doc(`If specified, do not follow symlinks.`),
 			),
-		dagql.NodeFunc("directory", maintainContentHashing(s.subdirectory)).FollowsFromInputs().
+		dagql.NodeFunc("directory", maintainContentHashing(s.subdirectory, nil)).FollowsFromInputs().
 			Doc(`Retrieves a directory at the given path.`).
 			Args(
 				dagql.Arg("path").Doc(`Location of the directory to retrieve. Example: "/src"`),
@@ -187,7 +196,7 @@ func (s *directorySchema) Install(srv *dagql.Server) {
 					`If the group is omitted, it defaults to the same as the user.`),
 				dagql.Arg("permissions").Doc(`Permission given to the copied directory and contents (e.g., 0755).`),
 			),
-		dagql.NodeFunc("filter", maintainContentHashing(s.filter)).FollowsFromInputs().
+		dagql.NodeFunc("filter", maintainContentHashing(s.filter, keyFilterWithoutCopy)).FollowsFromInputs().
 			Doc(`Return a snapshot with some paths included or excluded`).
 			Args(
 				dagql.Arg("exclude").Doc(`If set, paths matching one of these glob patterns is excluded from the new snapshot. Example: ["node_modules/", ".git*", ".env"]`),
@@ -633,8 +642,8 @@ func withDirectoryContentDigest(
 // at / is keyed by its files alone, and one with no files hash by what its
 // content digest says, so for those it is src's content digest. A copy that
 // applies .gitignore rules also reads rules above src's root, so it is keyed
-// by src's content digest, which says where src is rooted. It is "" when src
-// has no content digest.
+// by src's content digest, which says where src is rooted and holds those
+// rules (GetContentHashFromDirectory). It is "" when src has no content digest.
 func copySourceDigest(src dagql.ObjectResult[*core.Directory], gitignore bool) (digest.Digest, error) {
 	srcCall, err := src.ResultCall()
 	if err != nil {
@@ -837,7 +846,7 @@ func (s *directorySchema) withDirectoryDockerfileCompatResultHashed(
 		return releaseErr(fmt.Errorf("failed to content hash dockerfile copy: %w", err))
 	}
 	res.Self().SetFilesDigest(filesDgst)
-	res, err = res.WithContentDigest(ctx, dgst)
+	res, err = res.WithContentDigest(ctx, dgst, core.TreeLabels(dirPath)...)
 	if err != nil {
 		return releaseErr(fmt.Errorf("failed to content hash dockerfile copy: %w", err))
 	}
@@ -1055,6 +1064,12 @@ func (s *directorySchema) withPatchFile(ctx context.Context, parent dagql.Object
 }
 
 func (s *directorySchema) digest(ctx context.Context, parent dagql.ObjectResult[*core.Directory], args struct{}) (dagql.String, error) {
+	// A directory whose call records the digest of its tree has it already:
+	// reading it evaluates nothing, so the digest of a lazy filter makes no
+	// copy.
+	if dgst, ok := core.TreeDigest(parent); ok {
+		return dagql.NewString(dgst.String()), nil
+	}
 	digest, err := parent.Self().Digest(ctx, parent)
 	if err != nil {
 		return "", err
@@ -2277,8 +2292,14 @@ func (s *directorySchema) chown(
 
 // maintainContentHashing wraps the given directory resolver function and makes the returned directory result content-hashed
 // if the parent directory was content-hashed. This allows us to re-use the content-hashing work on the parent for the returned result.
+//
+// A result is content-hashed by evaluating it. keyWithoutEvaluating, when not
+// nil, is asked first for the digest of the result's content, which it works out
+// without evaluating the result. It returns false when it can't, and then the
+// result is evaluated.
 func maintainContentHashing[A any](
 	fn dagql.NodeFuncHandler[*core.Directory, A, dagql.ObjectResult[*core.Directory]],
+	keyWithoutEvaluating func(ctx context.Context, parent dagql.ObjectResult[*core.Directory], args A) (digest.Digest, bool),
 ) dagql.NodeFuncHandler[*core.Directory, A, dagql.ObjectResult[*core.Directory]] {
 	return func(ctx context.Context, parent dagql.ObjectResult[*core.Directory], args A) (dagql.ObjectResult[*core.Directory], error) {
 		res, err := fn(ctx, parent, args)
@@ -2291,6 +2312,18 @@ func maintainContentHashing[A any](
 			return res, err
 		}
 		if parentCall.ContentDigest() != "" {
+			if keyWithoutEvaluating != nil {
+				if dgst, ok := keyWithoutEvaluating(ctx, parent, args); ok {
+					// That digest is the one contentHashed would give res
+					// (GetContentHashFromDirectory), so it is the digest of
+					// the tree when res is rooted at /.
+					var labels []string
+					if dirPath, ok := res.Self().Dir.Peek(); ok {
+						labels = core.TreeLabels(dirPath)
+					}
+					return res.WithContentDigest(ctx, dgst, labels...)
+				}
+			}
 			res, filesDgst, err := contentHashed(ctx, res)
 			if err != nil {
 				return res, err
@@ -2307,6 +2340,92 @@ func maintainContentHashing[A any](
 		}
 		return res, nil
 	}
+}
+
+// keyFilterWithoutCopy is the content digest of a filter of parent, worked out
+// from the digests of the files of parent that the filter selects, so that the
+// copy a filter is stays lazy until its files are read. It is the digest the
+// copy gets when it is evaluated and hashed (contentHashed), so that the two
+// can't tell one directory from another. It returns false for a filter it
+// can't answer, which then is evaluated and hashed: one with .gitignore rules,
+// which read files. The parent is evaluated, which the copy would do. The
+// copy's own failures, such as a full disk, come when the copy is read, not
+// when it is filtered.
+func keyFilterWithoutCopy(ctx context.Context, parent dagql.ObjectResult[*core.Directory], args FilterArgs) (digest.Digest, bool) {
+	if args.Gitignore {
+		return "", false
+	}
+	// The parent is keyed, so it may be a lazy copy, or a result completed on
+	// another engine, that has no snapshot here yet. The copy this stands for
+	// would bring it here.
+	cache, err := dagql.EngineCache(ctx)
+	if err != nil {
+		return "", false
+	}
+	if err := cache.Evaluate(ctx, parent); err != nil {
+		slog.ExtraDebug("could not evaluate a directory to key its filter without copying it", "error", err)
+		return "", false
+	}
+	snapshot, ok := parent.Self().Snapshot.Peek()
+	if !ok || snapshot == nil {
+		return "", false
+	}
+	dirPath, ok := parent.Self().Dir.Peek()
+	if !ok {
+		return "", false
+	}
+	dgst, err := core.GetContentHashFromFilter(ctx, snapshot, dirPath, args.CopyFilter)
+	if err != nil {
+		slog.ExtraDebug("could not key a filtered directory without copying it", "error", err)
+		return "", false
+	}
+	return dgst, true
+}
+
+// directoryKeyByContentVersion is the first version where Directory.sync can
+// key a directory by its content.
+const directoryKeyByContentVersion = "v1.0.0-beta.34"
+
+type directorySyncArgs struct {
+	// Unset unless the caller sets it, so no client sends it to an engine
+	// without it.
+	KeyByContent dagql.Optional[dagql.Boolean]
+	Recipe       bool `default:"false" internal:"true"`
+}
+
+func (s *directorySchema) sync(ctx context.Context, parent dagql.ObjectResult[*core.Directory], args directorySyncArgs) (res dagql.Result[dagql.ID[*core.Directory]], _ error) {
+	if err := syncEvaluate(ctx, parent); err != nil {
+		return res, err
+	}
+	if args.KeyByContent.Valid && args.KeyByContent.Value.Bool() {
+		if _, err := core.KeyDirectoryByContent(ctx, parent); err != nil {
+			return res, err
+		}
+	}
+	return syncedID(ctx, parent, args.Recipe)
+}
+
+// observedDirectoryVersion is the first version with ObservedDirectory.
+const observedDirectoryVersion = "v1.0.0-beta.34"
+
+func (s *directorySchema) observed(ctx context.Context, parent dagql.ObjectResult[*core.Directory], _ struct{}) (inst dagql.ObjectResult[*core.ObservedDirectory], _ error) {
+	dir, _, err := contentHashed(ctx, parent)
+	if err != nil {
+		return inst, err
+	}
+	dirDigest, err := dir.ContentPreferredDigest(ctx)
+	if err != nil {
+		return inst, fmt.Errorf("observed directory digest: %w", err)
+	}
+	srv, err := core.CurrentDagqlServer(ctx)
+	if err != nil {
+		return inst, err
+	}
+	inst, err = dagql.NewObjectResultForCurrentCall(ctx, srv, &core.ObservedDirectory{Directory: dir})
+	if err != nil {
+		return inst, err
+	}
+	return inst.WithContentDigest(ctx, hashutil.HashStrings("ObservedDirectory", dirDigest.String()))
 }
 
 // contentHashed identifies a directory by what it holds, evaluating it first.
@@ -2333,7 +2452,7 @@ func contentHashed(ctx context.Context, res dagql.ObjectResult[*core.Directory])
 	if err != nil {
 		return res, "", fmt.Errorf("failed to make directory content hashed: %w", err)
 	}
-	res, err = res.WithContentDigest(ctx, dgst)
+	res, err = res.WithContentDigest(ctx, dgst, core.TreeLabels(dirPath)...)
 	if err != nil {
 		return res, "", fmt.Errorf("failed to make directory content hashed: %w", err)
 	}

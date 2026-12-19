@@ -3064,6 +3064,17 @@ pub struct ContainerWithMountedDirectoryOpts<'a> {
     pub read_only: Option<bool>,
 }
 #[derive(Builder, Debug, PartialEq)]
+pub struct ContainerWithMountedObservedDirectoryOpts<'a> {
+    /// Replace "${VAR}" or "$VAR" in the value of path according to the current environment variables defined in the container (e.g. "/$VAR/foo").
+    #[builder(setter(into, strip_option), default)]
+    pub expand: Option<bool>,
+    /// A user:group to set for the mounted directory and its contents.
+    /// The user and group can either be an ID (1000:1000) or a name (foo:bar).
+    /// If the group is omitted, it defaults to the same as the user.
+    #[builder(setter(into, strip_option), default)]
+    pub owner: Option<&'a str>,
+}
+#[derive(Builder, Debug, PartialEq)]
 pub struct ContainerWithMountedFileOpts<'a> {
     /// Replace "${VAR}" or "$VAR" in the value of path according to the current environment variables defined in the container (e.g. "/$VAR/foo.txt").
     #[builder(setter(into, strip_option), default)]
@@ -4417,6 +4428,79 @@ impl Container {
         }
         if let Some(read_only) = opts.read_only {
             query = query.arg("readOnly", read_only);
+        }
+        if let Some(expand) = opts.expand {
+            query = query.arg("expand", expand);
+        }
+        Container {
+            proc: self.proc.clone(),
+            selection: query,
+            graphql_client: self.graphql_client.clone(),
+        }
+    }
+    /// Retrieves this container plus an observed directory mounted at the given path.
+    /// Only the processes of an exec can read the mount: reading a path in it through the container is an error, and so is running a service with it, other than a terminal. What an exec writes to it is discarded.
+    /// The result of an exec also serves the same exec over another directory, if everything the exec read of this one is the same there. A check that passed likewise stays passed while everything its work read is the same.
+    /// Neither happens while a service runs in the session, as the service may tell a run what the mount doesn't show: no earlier result is then taken for another directory, and what runs then is never taken for another directory later.
+    /// Only what is read through the mount counts. What an exec or a check learns of the directory another way is not seen, and can leave a stale result in place. Avoid:
+    /// - a cache volume that another exec fills from files this one doesn't read, such as node_modules installed from a lockfile. A cache whose entries are found by reading the files they were made from, as Go's module and build caches are, is safe.
+    /// - a service of another session, reached by its full domain name or through the host.
+    ///
+    /// # Arguments
+    ///
+    /// * `path` - Location of the mounted directory (e.g., "/mnt/directory").
+    /// * `source` - Identifier of the observed directory.
+    /// * `opt` - optional argument, see inner type for documentation, use <func>_opts to use
+    pub fn with_mounted_observed_directory(
+        &self,
+        path: impl Into<String>,
+        source: impl IntoID<Id>,
+    ) -> Container {
+        let mut query = self.selection.select("withMountedObservedDirectory");
+        query = query.arg("path", path.into());
+        query = query.arg_lazy(
+            "source",
+            Box::new(move || {
+                let source = source.clone();
+                Box::pin(async move { source.into_id().await.unwrap().quote() })
+            }),
+        );
+        Container {
+            proc: self.proc.clone(),
+            selection: query,
+            graphql_client: self.graphql_client.clone(),
+        }
+    }
+    /// Retrieves this container plus an observed directory mounted at the given path.
+    /// Only the processes of an exec can read the mount: reading a path in it through the container is an error, and so is running a service with it, other than a terminal. What an exec writes to it is discarded.
+    /// The result of an exec also serves the same exec over another directory, if everything the exec read of this one is the same there. A check that passed likewise stays passed while everything its work read is the same.
+    /// Neither happens while a service runs in the session, as the service may tell a run what the mount doesn't show: no earlier result is then taken for another directory, and what runs then is never taken for another directory later.
+    /// Only what is read through the mount counts. What an exec or a check learns of the directory another way is not seen, and can leave a stale result in place. Avoid:
+    /// - a cache volume that another exec fills from files this one doesn't read, such as node_modules installed from a lockfile. A cache whose entries are found by reading the files they were made from, as Go's module and build caches are, is safe.
+    /// - a service of another session, reached by its full domain name or through the host.
+    ///
+    /// # Arguments
+    ///
+    /// * `path` - Location of the mounted directory (e.g., "/mnt/directory").
+    /// * `source` - Identifier of the observed directory.
+    /// * `opt` - optional argument, see inner type for documentation, use <func>_opts to use
+    pub fn with_mounted_observed_directory_opts<'a>(
+        &self,
+        path: impl Into<String>,
+        source: impl IntoID<Id>,
+        opts: ContainerWithMountedObservedDirectoryOpts<'a>,
+    ) -> Container {
+        let mut query = self.selection.select("withMountedObservedDirectory");
+        query = query.arg("path", path.into());
+        query = query.arg_lazy(
+            "source",
+            Box::new(move || {
+                let source = source.clone();
+                Box::pin(async move { source.into_id().await.unwrap().quote() })
+            }),
+        );
+        if let Some(owner) = opts.owner {
+            query = query.arg("owner", owner);
         }
         if let Some(expand) = opts.expand {
             query = query.arg("expand", expand);
@@ -6918,6 +7002,12 @@ pub struct Directory {
     pub graphql_client: DynGraphQLClient,
 }
 #[derive(Builder, Debug, PartialEq)]
+pub struct DirectorySyncOpts {
+    /// Also key the directory by its content, so that what consumes it is cached across any two recipes that produce the same directory. This hashes the directory. A directory below the root of its filesystem that already has a content key keeps that key, so it is not shared with an equal directory made another way.
+    #[builder(setter(into, strip_option), default)]
+    pub key_by_content: Option<bool>,
+}
+#[derive(Builder, Debug, PartialEq)]
 pub struct DirectoryEntriesOpts<'a> {
     /// Location of the directory to look at (e.g., "/src").
     #[builder(setter(into, strip_option), default)]
@@ -7152,6 +7242,10 @@ impl Directory {
         query.execute(self.graphql_client.clone()).await
     }
     /// Force evaluation in the engine.
+    ///
+    /// # Arguments
+    ///
+    /// * `opt` - optional argument, see inner type for documentation, use <func>_opts to use
     pub async fn sync(&self) -> Result<Directory, DaggerError> {
         let query = self.selection.select("sync");
         let id: Id = query.execute(self.graphql_client.clone()).await?;
@@ -7164,6 +7258,37 @@ impl Directory {
                 .inline_fragment("Directory"),
             graphql_client: self.graphql_client.clone(),
         })
+    }
+    /// Force evaluation in the engine.
+    ///
+    /// # Arguments
+    ///
+    /// * `opt` - optional argument, see inner type for documentation, use <func>_opts to use
+    pub async fn sync_opts(&self, opts: DirectorySyncOpts) -> Result<Directory, DaggerError> {
+        let mut query = self.selection.select("sync");
+        if let Some(key_by_content) = opts.key_by_content {
+            query = query.arg("keyByContent", key_by_content);
+        }
+        let id: Id = query.execute(self.graphql_client.clone()).await?;
+        Ok(Directory {
+            proc: self.proc.clone(),
+            selection: query
+                .root()
+                .select("node")
+                .arg("id", &id.0)
+                .inline_fragment("Directory"),
+            graphql_client: self.graphql_client.clone(),
+        })
+    }
+    /// Returns this directory as one that can only be mounted (Container.withMountedObservedDirectory), so that the engine can record what is read of it.
+    /// The result of an exec that mounts it also serves the same exec over another directory, if everything the exec read is the same there.
+    pub fn observed(&self) -> ObservedDirectory {
+        let query = self.selection.select("observed");
+        ObservedDirectory {
+            proc: self.proc.clone(),
+            selection: query,
+            graphql_client: self.graphql_client.clone(),
+        }
     }
     /// Returns the name of the directory.
     pub async fn name(&self) -> Result<String, DaggerError> {
@@ -9970,6 +10095,9 @@ pub struct FunctionWithDeprecatedOpts<'a> {
 }
 #[derive(Builder, Debug, PartialEq)]
 pub struct FunctionWithArgOpts<'a> {
+    /// Marks a check's required argument of an enclosing collection as one the check takes only to share work with its other items. It is left out of what identifies the check's run, so the result must not depend on which items it holds.
+    #[builder(setter(into, strip_option), default)]
+    pub batch: Option<bool>,
     #[builder(setter(into, strip_option), default)]
     pub default_address: Option<&'a str>,
     /// If the argument is a Directory or File type, default to load path from context directory, relative to root directory.
@@ -10191,6 +10319,9 @@ impl Function {
         if let Some(default_address) = opts.default_address {
             query = query.arg("defaultAddress", default_address);
         }
+        if let Some(batch) = opts.batch {
+            query = query.arg("batch", batch);
+        }
         Function {
             proc: self.proc.clone(),
             selection: query,
@@ -10396,6 +10527,11 @@ impl FunctionArg {
             selection: query,
             graphql_client: self.graphql_client.clone(),
         }
+    }
+    /// Whether the argument is left out of what identifies a check's run, which takes it only to share work.
+    pub async fn batch(&self) -> Result<bool, DaggerError> {
+        let query = self.selection.select("batch");
+        query.execute(self.graphql_client.clone()).await
     }
 }
 impl Node for FunctionArg {
@@ -16560,6 +16696,49 @@ impl ObjectTypeDef {
     }
 }
 impl Node for ObjectTypeDef {
+    fn id(&self) -> impl core::future::Future<Output = Result<Id, DaggerError>> + Send {
+        let query = self.selection.select("id");
+        let graphql_client = self.graphql_client.clone();
+        async move { query.execute(graphql_client).await }
+    }
+}
+#[derive(Clone)]
+pub struct ObservedDirectory {
+    pub proc: Option<Arc<DaggerSessionProc>>,
+    pub selection: Selection,
+    pub graphql_client: DynGraphQLClient,
+}
+impl IntoID<Id> for ObservedDirectory {
+    fn into_id(
+        self,
+    ) -> std::pin::Pin<Box<dyn core::future::Future<Output = Result<Id, DaggerError>> + Send>> {
+        Box::pin(async move { self.id().await })
+    }
+}
+impl Loadable for ObservedDirectory {
+    fn graphql_type() -> &'static str {
+        "ObservedDirectory"
+    }
+    fn from_query(
+        proc: Option<Arc<DaggerSessionProc>>,
+        selection: Selection,
+        graphql_client: DynGraphQLClient,
+    ) -> Self {
+        Self {
+            proc,
+            selection,
+            graphql_client,
+        }
+    }
+}
+impl ObservedDirectory {
+    /// A unique identifier for this ObservedDirectory.
+    pub async fn id(&self) -> Result<Id, DaggerError> {
+        let query = self.selection.select("id");
+        query.execute(self.graphql_client.clone()).await
+    }
+}
+impl Node for ObservedDirectory {
     fn id(&self) -> impl core::future::Future<Output = Result<Id, DaggerError>> + Send {
         let query = self.selection.select("id");
         let graphql_client = self.graphql_client.clone();

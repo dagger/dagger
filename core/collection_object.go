@@ -313,7 +313,20 @@ func (obj *ModuleObject) collectionFields(ctx context.Context, dag *dagql.Server
 		if !slices.ContainsFunc(keys, func(k collectionKey) bool { return k.text == key.text }) {
 			return nil, fmt.Errorf("collection %q does not contain key %q in the current subset", obj.TypeDef.Name, key.text)
 		}
-		return rawGet(ctx, self, map[string]dagql.Input{members.Get.Args[0].Self().Name: key.input}, view)
+		item, err := rawGet(ctx, self, map[string]dagql.Input{members.Get.Args[0].Self().Name: key.input}, view)
+		if err != nil {
+			return nil, err
+		}
+		// Each item is keyed by what it holds, not by the collection it was
+		// taken from, which changes with what any item holds.
+		itemType, ok, err := NewUserMod(obj.Module).ModTypeFor(ctx, members.Get.ReturnType.Self(), true)
+		if err != nil {
+			return nil, fmt.Errorf("collection %q item type: %w", obj.TypeDef.Name, err)
+		}
+		if !ok {
+			return nil, fmt.Errorf("collection %q item type not found", obj.TypeDef.Name)
+		}
+		return keyMemberByContent(ctx, itemType, item)
 	}
 	installed := newInstalledServer(dag)
 	fields := []dagql.Field[*ModuleObject]{

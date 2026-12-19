@@ -94,6 +94,7 @@ function serializeArgument(arg: DaggerArgument) {
     defaultPath: arg.defaultPath,
     defaultAddress: arg.defaultAddress,
     ignore: arg.ignore,
+    batch: arg.batch,
     location: arg.getLocation(),
   }
 }

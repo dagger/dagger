@@ -40,6 +40,7 @@ func TestRouteEachPartRoutesAsRoutePartsDoes(t *testing.T) {
 		{"withEnvVariable", `{}`, true},
 		{"withEnvVariable", `{}`, false},
 		{"withMountedDirectory", `{"target":"/b"}`, true},
+		{"withMountedObservedDirectory", `{"target":"/b"}`, true},
 		{"withExec", `{}`, true},
 		{"withWorkdir", ``, true},
 		{"notAnOperation", `{}`, true},

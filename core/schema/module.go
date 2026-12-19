@@ -55,6 +55,9 @@ func typeDefNamingView(ctx context.Context) call.View {
 
 var _ SchemaResolvers = &moduleSchema{}
 
+// batchArgVersion is the first version with @batch arguments.
+const batchArgVersion = "v1.0.0-beta.34"
+
 var moduleDirectives = []dagql.DirectiveSpec{
 	{
 		Name:        "collection",
@@ -167,6 +170,17 @@ var moduleDirectives = []dagql.DirectiveSpec{
 		Locations: []dagql.DirectiveLocation{
 			dagql.DirectiveLocationArgumentDefinition,
 		},
+	},
+	{
+		Name: "batch",
+		Description: dagql.FormatDescription(
+			`Marks a check's argument that takes an enclosing collection only so that the checks of its items can share work, such as one build of all of them.`,
+			`The argument is left out of what identifies the check's run, so the check's result must not depend on which items the collection holds.`),
+		Args: dagql.NewInputSpecs(),
+		Locations: []dagql.DirectiveLocation{
+			dagql.DirectiveLocationArgumentDefinition,
+		},
+		ViewFilter: AfterVersion(batchArgVersion),
 	},
 	{
 		Name:        "check",
@@ -543,6 +557,11 @@ func (s *moduleSchema) Install(dag *dagql.Server) {
 				dagql.Arg("ignore").Doc(`Patterns to ignore when loading the contextual argument value.`),
 				dagql.Arg("sourceMap").Doc(`The source map for the argument definition.`),
 				dagql.Arg("deprecated").Doc(`If deprecated, the reason or migration path.`),
+				// Named so that batch comes after it, which keeps the position
+				// of each argument for SDKs that pass them by position.
+				dagql.Arg("defaultAddress"),
+				dagql.Arg("batch").View(AfterVersion(batchArgVersion)).
+					Doc(`Marks a check's required argument of an enclosing collection as one the check takes only to share work with its other items. It is left out of what identifies the check's run, so the result must not depend on which items it holds.`),
 			),
 
 		dagql.Func("withCachePolicy", s.functionWithCachePolicy).
@@ -580,6 +599,10 @@ func (s *moduleSchema) Install(dag *dagql.Server) {
 		dagql.Func("typeDef", s.functionArgTypeDef).
 			DoNotCache("simple field selection").
 			Doc(`The type of the argument.`),
+		dagql.Func("batch", s.functionArgBatch).
+			View(AfterVersion(batchArgVersion)).
+			DoNotCache("simple field selection").
+			Doc(`Whether the argument is left out of what identifies a check's run, which takes it only to share work.`),
 	}.Install(dag)
 
 	dagql.Fields[*core.FunctionCallArgValue]{}.Install(dag)
@@ -806,6 +829,7 @@ func (s *moduleSchema) functionArg(ctx context.Context, _ *core.Query, args stru
 	Ignore         []string  `default:"[]"`
 	SourceMap      dagql.Optional[core.SourceMapID]
 	Deprecated     *string
+	Batch          bool `default:"false"`
 }) (*core.FunctionArg, error) {
 	dag, err := core.CurrentDagqlServer(ctx)
 	if err != nil {
@@ -822,6 +846,7 @@ func (s *moduleSchema) functionArg(ctx context.Context, _ *core.Query, args stru
 		}
 	}
 	arg := core.NamerFromContext(ctx).NewFunctionArg(args.Name, typeDef, args.Description, args.DefaultValue, args.DefaultPath, args.DefaultAddress, args.Ignore, args.Deprecated)
+	arg.Batch = args.Batch
 	sourceMap, err := s.loadSourceMapResult(ctx, args.SourceMap)
 	if err != nil {
 		return nil, err
@@ -842,6 +867,7 @@ func (s *moduleSchema) internalFunctionArg(ctx context.Context, _ *core.Query, a
 	Ignore         []string  `default:"[]"`
 	SourceMap      dagql.Optional[core.SourceMapID]
 	Deprecated     *string
+	Batch          bool `default:"false"`
 }) (*core.FunctionArg, error) {
 	dag, err := core.CurrentDagqlServer(ctx)
 	if err != nil {
@@ -867,6 +893,7 @@ func (s *moduleSchema) internalFunctionArg(ctx context.Context, _ *core.Query, a
 		Ignore:         args.Ignore,
 		Deprecated:     args.Deprecated,
 		OriginalName:   args.Name,
+		Batch:          args.Batch,
 	}
 	sourceMap, err := s.loadSourceMapResult(ctx, args.SourceMap)
 	if err != nil {
@@ -1709,6 +1736,9 @@ func (s *moduleSchema) functionWithArg(ctx context.Context, fn *core.Function, a
 	Ignore         []string  `default:"[]"`
 	SourceMap      dagql.Optional[core.SourceMapID]
 	Deprecated     *string
+	// Unset unless the caller sets it, so no client sends it to an engine
+	// without it.
+	Batch dagql.Optional[dagql.Boolean]
 }) (*core.Function, error) {
 	dag, err := core.CurrentDagqlServer(ctx)
 	if err != nil {
@@ -1793,11 +1823,16 @@ func (s *moduleSchema) functionWithArg(ctx context.Context, fn *core.Function, a
 			{Name: "ignore", Value: dagql.ArrayInput[dagql.String](dagql.NewStringArray(args.Ignore...))},
 			{Name: "sourceMap", Value: optID(sourceMap)},
 			{Name: "deprecated", Value: optString(args.Deprecated)},
+			{Name: "batch", Value: dagql.Boolean(args.Batch.Valid && args.Batch.Value.Bool())},
 		},
 	}); err != nil {
 		return nil, err
 	}
 	return fn.WithArg(arg), nil
+}
+
+func (s *moduleSchema) functionArgBatch(_ context.Context, arg *core.FunctionArg, _ struct{}) (dagql.Boolean, error) {
+	return dagql.Boolean(arg.Batch), nil
 }
 
 func (s *moduleSchema) functionWithArgResult(ctx context.Context, fn *core.Function, args struct {
@@ -2851,6 +2886,7 @@ func currentQueryTypeDef(ctx context.Context, dag *dagql.Server) (dagql.ObjectRe
 				defaultPath    string
 				defaultAddress string
 				ignore         []string
+				batch          bool
 				resolvedSpec   dagql.InputSpec
 			)
 			if fieldSpec, ok := queryObjType.FieldSpec(introspectionField.Name, dag.View); ok {
@@ -2858,6 +2894,8 @@ func currentQueryTypeDef(ctx context.Context, dag *dagql.Server) (dagql.ObjectRe
 					resolvedSpec = argSpec
 					for _, directive := range argSpec.Directives {
 						switch directive.Name {
+						case "batch":
+							batch = true
 						case "defaultPath":
 							if arg := directive.Arguments.ForName("path"); arg != nil && arg.Value != nil {
 								defaultPath = arg.Value.Raw
@@ -2894,6 +2932,7 @@ func currentQueryTypeDef(ctx context.Context, dag *dagql.Server) (dagql.ObjectRe
 					{Name: "defaultAddress", Value: dagql.String(defaultAddress)},
 					{Name: "ignore", Value: dagql.ArrayInput[dagql.String](dagql.NewStringArray(ignore...))},
 					{Name: "deprecated", Value: core.OptString(introspectionArg.DeprecationReason)},
+					{Name: "batch", Value: dagql.Boolean(batch)},
 				},
 			}); err != nil {
 				return dagql.ObjectResult[*core.TypeDef]{}, err

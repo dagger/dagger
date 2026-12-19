@@ -1,0 +1,7 @@
+kind: Added
+body: |-
+  `Directory.observed` and `Container.withMountedObservedDirectory` mount a directory that only the container's processes can read. A later exec that differs only in such directories reuses an earlier successful result when everything that run read of them is unchanged. Reads are recorded with eBPF on Linux (amd64 and arm64); where they can't be, the exec runs and is cached by the whole directory.
+time: 2026-12-11T04:00:00Z
+custom:
+  Author: sipsma
+  PR: "15533"

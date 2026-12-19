@@ -42,6 +42,7 @@ import (
 	"google.golang.org/protobuf/types/known/emptypb"
 
 	"github.com/dagger/dagger/engine"
+	"github.com/dagger/dagger/engine/observer"
 	"github.com/dagger/dagger/engine/session/git"
 	"github.com/dagger/dagger/engine/session/h2c"
 	"github.com/dagger/dagger/engine/session/pipe"
@@ -90,6 +91,10 @@ type Opts struct {
 
 	HostMntNS  *os.File
 	CleanMntNS *os.File
+
+	// Observer records what execs read of the mounts that ask for it. Nil
+	// records nothing.
+	Observer observer.Observer
 
 	Dialer               *net.Dialer
 	GetClientCaller      func(context.Context, string) (SessionCaller, error)

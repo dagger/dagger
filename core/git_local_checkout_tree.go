@@ -263,7 +263,7 @@ func retainedCheckoutHead(ctx context.Context, dest string) (string, error) {
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return "", err
 	}
-	git := gitutil.NewGitCLI(gitutil.WithDir(dest), gitutil.WithGitDir(gitDir), gitutil.WithWorkTree(dest))
+	git := newLocalGitCLI(gitutil.WithDir(dest), gitutil.WithGitDir(gitDir), gitutil.WithWorkTree(dest))
 	out, err := git.New(gitutil.WithIgnoreError()).Run(ctx, "rev-parse", "--verify", "--quiet", "HEAD^{commit}")
 	if err != nil {
 		return "", err

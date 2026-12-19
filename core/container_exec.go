@@ -188,7 +188,7 @@ func (lazy *ContainerExecLazy) ContainerLazyGroups(_ context.Context, ctr *Conta
 			if mnt == nil {
 				return "", fmt.Errorf("container withExec: no mount at target %q", target)
 			}
-			if mnt.Readonly {
+			if mnt.unchangedByExec() {
 				return containerDelegationGroup(part), nil
 			}
 			return ContainerLazyGroupExecOutputs, nil
@@ -199,7 +199,7 @@ func (lazy *ContainerExecLazy) ContainerLazyGroups(_ context.Context, ctr *Conta
 		groups := []dagql.LazyGroupKey{ContainerLazyGroupMetadata, ContainerLazyGroupExecOutputs}
 		for i := range ctr.Mounts {
 			mnt := &ctr.Mounts[i]
-			if mnt.Readonly && (mnt.DirectorySource != nil || mnt.FileSource != nil) {
+			if mnt.unchangedByExec() && (mnt.DirectorySource != nil || mnt.FileSource != nil) {
 				groups = append(groups, containerDelegationGroup(ContainerPartMount(mnt.Target)))
 			}
 		}
@@ -703,6 +703,8 @@ type execMountState struct {
 	Files     *execFilesMountConfig
 	// CacheDir is the pinned directory of a directory-backed cache volume.
 	CacheDir string
+	// Observation takes what the run reads of an observed mount.
+	Observation *executor.Observation
 
 	ApplyOutput func(bkcache.ImmutableRef) error
 	// OutputKind is the kind of mount whose output ApplyOutput installs, when
@@ -1451,7 +1453,7 @@ func (container *Container) WithExec(
 	container.FS = new(LazyAccessor[*Directory, *Container])
 
 	for i, ctrMount := range container.Mounts {
-		if ctrMount.Readonly {
+		if ctrMount.unchangedByExec() {
 			continue
 		}
 		switch {
@@ -1516,6 +1518,19 @@ func (state *ContainerExecState) evaluateOutputs(ctx context.Context, container 
 		if err != nil {
 			return fmt.Errorf("get current client metadata: %w", err)
 		}
+		// A service that runs while the exec does may tell it what no record
+		// of the exec holds.
+		services := dagCache.MarkServices(clientMetadata.SessionID)
+		// An exec of observed directories takes the result of an earlier run
+		// when what that run read holds in them.
+		observed, err := observeExec(ctx, dagCache, inputMounts)
+		if err != nil {
+			return err
+		}
+		if observed.reuse(ctx, dagCache, container) {
+			return nil
+		}
+
 		releaseLockedCaches, err := lockMountedCaches(ctx, inputMounts, false)
 		if err != nil {
 			return err
@@ -1631,7 +1646,7 @@ func (state *ContainerExecState) evaluateOutputs(ctx context.Context, container 
 		}
 		mountOutputBindings := make([]func(bkcache.ImmutableRef) error, len(container.Mounts))
 		for i, ctrMount := range inputMounts {
-			if ctrMount.Readonly {
+			if ctrMount.unchangedByExec() {
 				continue
 			}
 			switch {
@@ -1897,6 +1912,7 @@ func (state *ContainerExecState) evaluateOutputs(ctx context.Context, container 
 				mount.Dest = dest
 				mount.Readonly = state.Readonly
 				mount.Selector = state.Selector
+				mount.Observation = state.Observation
 				execMounts = append(execMounts, mount)
 			}
 
@@ -2037,6 +2053,9 @@ func (state *ContainerExecState) evaluateOutputs(ctx context.Context, container 
 				case ctrMount.FileSource != nil:
 					mountState.OutputKind = execOutputFile
 				}
+			}
+			if ctrMount.observed() {
+				mountState.Observation = observed.readsOf(ctrMount.Target)
 			}
 			if err := materializeState(mountState); err != nil {
 				return failPrepare(err)
@@ -2378,6 +2397,7 @@ func (state *ContainerExecState) evaluateOutputs(ctx context.Context, container 
 		// metaSpec.Args is the fully-resolved command (entrypoint + args); execMD is
 		// the same in-process pointer the executor reads, so both profile sources see
 		// one identical value. ProfArgs is json:"-", so this cannot perturb a cache key.
+		var nested *dagql.ObservedCollector
 		if execMD != nil {
 			execMD.ProfArgs = slices.Clone(metaSpec.Args)
 			// Same in-process pattern, for the executor's "starting
@@ -2393,6 +2413,15 @@ func (state *ContainerExecState) evaluateOutputs(ctx context.Context, container 
 			// through its nested client name the exec's call as their caller.
 			execMD.CallerRecipe = state.callerRecipe
 			execMD.ReadScope = state.readScope
+			// What a Dagger client in the exec is handed, the exec was: it may
+			// load an observed directory by its ID and read it. A module
+			// runtime's client collects for its function call instead.
+			if opts.ExperimentalPrivilegedNesting && state.FunctionCall == nil {
+				nested = dagql.NewObservedCollector(ctx, nil)
+				execMD.ObservedCollector = nested
+				// The metadata is kept with the container.
+				defer nested.Release()
+			}
 			// Same in-process pattern; a module runtime's parent metadata
 			// already names the function call instead.
 			SetExecutionIdentity(ctx, execMD)
@@ -2572,6 +2601,16 @@ func (state *ContainerExecState) evaluateOutputs(ctx context.Context, container 
 		if applyErr != nil {
 			return applyErr
 		}
+		var handed []dagql.ObservedReads
+		var unknown bool
+		if nested != nil {
+			// Carrying on without this could pass a check over what it read.
+			handed, unknown, err = dagCache.HandedObservedReads(ctx, nested, nil)
+			if err != nil {
+				return fmt.Errorf("reads of the exec's nested clients: %w", err)
+			}
+		}
+		observed.record(ctx, container, handed, unknown || services.Overlapped())
 		return nil
 	})
 }
@@ -2587,7 +2626,7 @@ func (state *ContainerExecState) evaluateOutputs(ctx context.Context, container 
 // its mount gone, and until then it silently mounts the failed output.
 func terminalFailureMount(terminalMount, inputMount ContainerMount, outputRef bkcache.ImmutableRef) (ContainerMount, bool) {
 	switch {
-	case inputMount.DirectorySource != nil && !inputMount.Readonly:
+	case inputMount.DirectorySource != nil && !inputMount.unchangedByExec():
 		inputDir, ok := inputMount.DirectorySource.Peek()
 		if !ok || inputDir == nil {
 			return terminalMount, false
@@ -2732,7 +2771,11 @@ func (container *Container) metaFileContents(ctx context.Context, filePath strin
 	if !ok || metaSnapshot == nil {
 		return "", ErrNoCommand
 	}
+	return readMetaFile(ctx, metaSnapshot, filePath)
+}
 
+// readMetaFile reads a file of an exec's metadata snapshot.
+func readMetaFile(ctx context.Context, metaSnapshot bkcache.ImmutableRef, filePath string) (string, error) {
 	query, err := CurrentQuery(ctx)
 	if err != nil {
 		return "", err

@@ -591,6 +591,73 @@ func (t *ModuleObjectType) CollectContent(ctx context.Context, value dagql.AnyRe
 	return nil
 }
 
+// isModuleObjectType reports whether modType is a module's object type,
+// optional or not.
+func isModuleObjectType(modType ModType) bool {
+	for nullable, ok := modType.(*NullableType); ok; nullable, ok = modType.(*NullableType) {
+		modType = nullable.Inner
+	}
+	_, ok := modType.(*ModuleObjectType)
+	return ok
+}
+
+// withModuleObjectContent keys value, a module object of modType, on what it
+// holds, so that two calls that make the same object are one to everything that
+// uses it.
+func withModuleObjectContent(ctx context.Context, modType ModType, value dagql.AnyResult) (dagql.AnyResult, error) {
+	content := NewCollectedContent()
+	if err := modType.CollectContent(ctx, value, content); err != nil {
+		return nil, fmt.Errorf("collect content: %w", err)
+	}
+	keyed, err := value.WithContentDigestAny(ctx, content.Digest())
+	if err != nil {
+		return nil, fmt.Errorf("set content digest: %w", err)
+	}
+	return keyed, nil
+}
+
+// keyMemberByContent keys a member of a content-identified value, such as a
+// collection's item or a field of a keyed object, on what the member holds, so
+// that an edit of what another member holds doesn't change it. Any other value
+// is returned as it is. A member whose content can't be collected keeps the
+// identity of the calls that made it, which only costs reruns.
+func keyMemberByContent(ctx context.Context, modType ModType, value dagql.AnyResult) (dagql.AnyResult, error) {
+	if value == nil || !isModuleObjectType(modType) {
+		return value, nil
+	}
+	// A null has no content, and one digest for every null would make them
+	// all one value.
+	if _, present := value.DerefValue(); !present {
+		return value, nil
+	}
+	keyed, err := withModuleObjectContent(ctx, modType, value)
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil, err
+		}
+		slog.Warn("could not key a module object by its content", "type", value.Type().Name(), "err", err)
+		return value, nil
+	}
+	return keyed, nil
+}
+
+// isContentKeyed reports whether result is keyed by what it holds. A view of
+// an object (ArtifactView) holds what the object does, so it is when the
+// object is.
+func isContentKeyed(ctx context.Context, result dagql.AnyResult) (bool, error) {
+	frame, err := result.ResultCall()
+	if err != nil {
+		return false, err
+	}
+	for frame != nil && frame.Field == artifactViewField {
+		frame, err = frame.ReceiverCall(ctx)
+		if err != nil {
+			return false, err
+		}
+	}
+	return frame.ContentDigest() != "", nil
+}
+
 func (t *ModuleObjectType) Kind() TypeDefKind {
 	return TypeDefKindObject
 }
@@ -730,7 +797,16 @@ func (obj *ModuleObject) AttachDependencyResults(
 		return owned, nil
 	}
 
-	fieldsOwned, err := obj.attachFields(ctx, attach)
+	// An object kept in a field of a content-keyed object is keyed by what it
+	// holds, as reading the field keys it (objField).
+	keyed := false
+	if self != nil && obj.Module.Self() != nil && obj.TypeDef != nil {
+		keyed, err = isContentKeyed(ctx, self)
+		if err != nil {
+			return nil, fmt.Errorf("module object attach owned results: %w", err)
+		}
+	}
+	fieldsOwned, err := obj.attachFields(ctx, attach, keyed)
 	if err != nil {
 		return nil, err
 	}
@@ -740,10 +816,12 @@ func (obj *ModuleObject) AttachDependencyResults(
 // attachFields attaches the results that obj's fields hold, replacing each in
 // place with its attached form, and returns the attached results. Inline
 // objects among the fields are not published: only the results inside them are
-// attached, and the object keeps its fields as a map.
+// attached, and the object keeps its fields as a map. When keyed, obj is keyed
+// by what it holds, and so are the objects its fields keep (see keyMemberByContent).
 func (obj *ModuleObject) attachFields(
 	ctx context.Context,
 	attach func(dagql.AnyResult) (dagql.AnyResult, error),
+	keyed bool,
 ) ([]dagql.AnyResult, error) {
 	var owned []dagql.AnyResult
 	if obj.Module.Self() == nil || obj.TypeDef == nil {
@@ -779,7 +857,21 @@ func (obj *ModuleObject) attachFields(
 			return nil, fmt.Errorf("attach module object field %q: missing mod type", name)
 		}
 
-		updated, deps, err := attachTypedModuleObjectValue(ctx, modType, obj.Fields[name], attach)
+		// An object kept in a field is attached here as what reading the field
+		// returns, so it is keyed here as the field keys it (objField). An inline
+		// object is not attached as a result: what it holds is, keyed the same way.
+		fieldAttach := attach
+		if _, inline := obj.Fields[name].(map[string]any); keyed && !inline && isModuleObjectType(modType) {
+			fieldAttach = func(value dagql.AnyResult) (dagql.AnyResult, error) {
+				value, err := keyMemberByContent(ctx, modType, value)
+				if err != nil {
+					return nil, err
+				}
+				return attach(value)
+			}
+		}
+
+		updated, deps, err := attachTypedModuleObjectValue(ctx, modType, obj.Fields[name], fieldAttach, keyed && isModuleObjectType(modType))
 		if err != nil {
 			return nil, fmt.Errorf("attach module object field %q: %w", name, err)
 		}
@@ -789,18 +881,22 @@ func (obj *ModuleObject) attachFields(
 	return owned, nil
 }
 
+// attachTypedModuleObjectValue attaches the results val holds, as a value of
+// modType. When keyed, val is the value of a field of a content-keyed object
+// and keeps its inline object keyed too.
 func attachTypedModuleObjectValue(
 	ctx context.Context,
 	modType ModType,
 	val any,
 	attach func(dagql.AnyResult) (dagql.AnyResult, error),
+	keyed bool,
 ) (any, []dagql.AnyResult, error) {
 	switch x := modType.(type) {
 	case *NullableType:
 		if val == nil {
 			return nil, nil, nil
 		}
-		return attachTypedModuleObjectValue(ctx, x.Inner, val, attach)
+		return attachTypedModuleObjectValue(ctx, x.Inner, val, attach, keyed)
 	case *ListType:
 		if val == nil {
 			return nil, nil, nil
@@ -812,7 +908,7 @@ func attachTypedModuleObjectValue(
 		updatedItems := make([]any, 0, len(items))
 		owned := make([]dagql.AnyResult, 0)
 		for i, item := range items {
-			updated, deps, err := attachTypedModuleObjectValue(ctx, x.Underlying, item, attach)
+			updated, deps, err := attachTypedModuleObjectValue(ctx, x.Underlying, item, attach, false)
 			if err != nil {
 				return nil, nil, fmt.Errorf("item %d: %w", i, err)
 			}
@@ -828,7 +924,7 @@ func attachTypedModuleObjectValue(
 		// own: attach what its fields hold and keep it as a map.
 		if inline, ok := val.(map[string]any); ok {
 			if objType, ok := modType.(*ModuleObjectType); ok {
-				return attachInlineModuleObject(ctx, objType, inline, attach)
+				return attachInlineModuleObject(ctx, objType, inline, attach, keyed)
 			}
 		}
 		typed, err := modType.ConvertFromSDKResult(ctx, val)
@@ -866,6 +962,7 @@ func attachInlineModuleObject(
 	t *ModuleObjectType,
 	val map[string]any,
 	attach func(dagql.AnyResult) (dagql.AnyResult, error),
+	keyed bool,
 ) (any, []dagql.AnyResult, error) {
 	obj := &ModuleObject{
 		Module:  t.mod,
@@ -875,7 +972,7 @@ func attachInlineModuleObject(
 	if err := obj.restoreCollectionBase(ctx); err != nil {
 		return nil, nil, err
 	}
-	if _, err := obj.attachFields(ctx, attach); err != nil {
+	if _, err := obj.attachFields(ctx, attach, keyed); err != nil {
 		return nil, nil, err
 	}
 	fields := maps.Clone(obj.Fields)
@@ -1820,14 +1917,53 @@ func (obj *ModuleObject) functions(ctx context.Context, dag *dagql.Server) ([]da
 		// its SDK's spans belong on the check's span, not on this one, which
 		// no frontend renders.
 		runSpec.CallerAttributedTelemetry = true
+		// An argument marked @batch is only for sharing work with the other
+		// checks of its collection's items, so it isn't part of the run's
+		// identity: the check runs with it when it runs.
+		var batch []string
+		for _, arg := range fun.Args {
+			if arg.Self().Batch {
+				batch = append(batch, arg.Self().Name)
+			}
+		}
+		runSpec.Args = runSpec.Args.WithVolatile(batch...)
 		authoredFunc := field.Func
+		// A check that returns nothing says all it says by passing, so a pass
+		// can stand for a later run whose observed directories hold what this
+		// one read of them.
+		passes := fun.AuthoredReturnType.Self().Kind == TypeDefKindVoid
+		mod := obj.Module
 		fields = append(fields, dagql.Field[*ModuleObject]{
 			Spec: &runSpec,
 			Func: func(ctx context.Context, receiver dagql.ObjectResult[*ModuleObject], args map[string]dagql.Input, view call.View) (dagql.AnyResult, error) {
-				result, err := authoredFunc(ctx, receiver, args, view)
+				var observed *checkObservation
+				if passes {
+					var err error
+					observed, err = observeCheck(ctx, mod)
+					if err != nil {
+						slog.WarnContext(ctx, "check's observed inputs are compared in full", "error", err)
+					}
+				}
+				if observed.reuse(ctx) {
+					returnType, ok, err := NewUserMod(mod).ModTypeFor(ctx, authored.ReturnType.Self(), true)
+					if err != nil {
+						return nil, err
+					}
+					if !ok {
+						return nil, fmt.Errorf("check %q: return type not found", fun.Name)
+					}
+					return returnType.ConvertFromSDKResult(ctx, nil)
+				}
+				runCtx, err := observed.collect(ctx)
 				if err != nil {
 					return nil, err
 				}
+				defer observed.release()
+				result, err := authoredFunc(runCtx, receiver, args, view)
+				if err != nil {
+					return nil, err
+				}
+				observed.record(ctx)
 				obj, ok := result.(dagql.AnyObjectResult)
 				if !ok {
 					return result, nil
@@ -1920,7 +2056,18 @@ func objField(mod dagql.ObjectResult[*Module], field *FieldTypeDef) (dagql.Field
 				// though the typedef has it) - so just pick a suitable zero value
 				fieldVal = nil
 			}
-			return modType.ConvertFromSDKResult(ctx, fieldVal)
+			value, err := modType.ConvertFromSDKResult(ctx, fieldVal)
+			if err != nil || !isModuleObjectType(modType) {
+				return value, err
+			}
+			keyed, err := isContentKeyed(ctx, obj)
+			if err != nil {
+				return nil, fmt.Errorf("field %q: %w", field.Name, err)
+			}
+			if !keyed {
+				return value, nil
+			}
+			return keyMemberByContent(ctx, modType, value)
 		},
 	}, nil
 }

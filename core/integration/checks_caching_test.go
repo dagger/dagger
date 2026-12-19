@@ -16,6 +16,7 @@ package core
 import (
 	"context"
 	"crypto/rand"
+	"slices"
 	"strings"
 	"testing"
 
@@ -23,6 +24,7 @@ import (
 	"dagger.io/dagger/core"
 	"github.com/dagger/dagger/core/workspace"
 	"github.com/dagger/testctx"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -338,4 +340,328 @@ func (ChecksSuite) TestCheckPlanningFromGitAcrossSessions(ctx context.Context, t
 		workspaceIdentityExec(ctx, t, ctr, false, "check", "-W", remoteRef)
 		checkCachingRun(ctx, t, ctr, core.ReturnTypeSuccess, "check", "-W", remoteRef)
 	})
+}
+
+// observedQueryScript reads the file read of the observed directory whose ID is
+// in DATA, as a Dagger client in an exec does.
+const observedQueryScript = `set -e
+auth=$(printf '%s:' "$DAGGER_SESSION_TOKEN" | base64 | tr -d '\n')
+query='{ container { from(address: \"` + alpineImage + `\") { withMountedObservedDirectory(path: \"/src\", source: \"'"$DATA"'\") { withExec(args: [\"cat\", \"/src/read\"]) { stdout } } } } }'
+wget -qO /out --header "Authorization: Basic $auth" --header 'Content-Type: application/json' \
+	--post-data "{\"query\": \"$query\"}" "http://127.0.0.1:$DAGGER_SESSION_PORT/query"
+grep -q '"stdout"' /out || { cat /out; exit 1; }
+`
+
+// observedCompareScript compares, in a nested Dagger session, the observed
+// directories whose IDs are $DATA and $NONE.
+const observedCompareScript = `set -e
+auth=$(printf '%s:' "$DAGGER_SESSION_TOKEN" | base64 | tr -d '\n')
+query='{ __recipeDifferences(a: [\"'"$DATA"'\"], b: [\"'"$NONE"'\"]) }'
+wget -qO /out --header "Authorization: Basic $auth" --header 'Content-Type: application/json' \
+	--post-data "{\"query\": \"$query\"}" "http://127.0.0.1:$DAGGER_SESSION_PORT/query"
+if grep -q '"error' /out || ! grep -q '__recipeDifferences' /out; then cat /out; exit 1; fi
+`
+
+// observedChecksWorkspace is a workspace of a module whose checks use the
+// observed directory input in different ways, each recording that its body ran.
+// One reads it only through a function of the module reader, two pass only its
+// ID on: to that module, and to a Dagger client in an exec, and one only has it
+// compared. One asks the module wrap, whose function was already answered by
+// the reader's.
+//
+// The modules serving and asking each have one check, of a directory only a
+// Dagger client in a service reads: the first runs the service, and the second
+// takes what a function that asked it answered earlier. Each is checked in a
+// session of its own, as a service running beside a check says nothing of it.
+func observedChecksWorkspace(t testing.TB, c *dagger.Client) *core.Container {
+	t.Helper()
+	toml := func(name string) string {
+		return "name = \"" + name + "\"\nengineVersion = \"v1.0.0-beta.34\"\n[runtime]\nsource = \"dang\"\n"
+	}
+	exec := `container.from("` + alpineImage + `").withMountedObservedDirectory("/src", `
+	// The nonce keeps this test's runs, and its record of them, apart from any
+	// other's.
+	nonce := rand.Text()
+	runs := `container.from("` + alpineImage + `").withMountedCache("/runs", cacheVolume("observed-` + nonce + `"))`
+	return gitRepoBase(t, c).
+		WithEnvVariable("_EXPERIMENTAL_DAGGER_CLI_BIN", testCLIBinPath).
+		With(nonNestedDevEngine(c)).
+		WithNewFile("dagger.toml", "[modules.observed]\nsource = \"./observed\"\n[modules.serving]\nsource = \"./serving\"\n[modules.asking]\nsource = \"./asking\"\n").
+		WithNewFile("reader/dagger-module.toml", toml("reader")).
+		WithNewFile("reader/main.dang", "# "+nonce+"\n"+`type Reader {
+  """Returns a directory it chooses by what it reads of src."""
+  pub choose(src: ObservedDirectory!): Directory! {
+    let read = `+exec+`src).withExec(["cat", "/src/read"]).stdout
+    if (read == "one") { directory } else { directory.withNewFile("other", "") }
+  }
+
+  """Reads the observed directory it is given the ID of."""
+  pub readById(id: String!): String! {
+    let src = node(id: id :: ID!).{{ ... on ObservedDirectory! }}
+    `+exec+`src).withExec(["cat", "/src/read"]).stdout
+  }
+
+  """Asks a service, whose Dagger client reads src, for what it read."""
+  pub askService(src: ObservedDirectory!, query: File!): String! {
+    # nc -lk keeps listening between connections: the engine's port health check connects once before the client does, and a nc that serves one connection is gone by then.
+    let reading = container.from("`+alpineImage+`").
+      withFile("/query.sh", query).
+      withEnvVariable("DATA", toString(src.id)).
+      withNewFile("/resp.sh", "printf 'HTTP/1.0 200 OK\\r\\nContent-Length: %s\\r\\n\\r\\n' $(wc -c </out); cat /out").
+      withExposedPort(8080).
+      asService(args: ["sh", "-c", "sh /query.sh && exec nc -lk -p 8080 -e sh /resp.sh"])
+    container.from("`+alpineImage+`").
+      withServiceBinding("reading", reading).
+      withExec(["wget", "-qO-", "http://reading:8080/"]).
+      stdout
+  }
+
+  pub holding(src: ObservedDirectory!): Holding! { Holding(reading: Reading(src: src)) }
+
+  pub readings(src: ObservedDirectory!): [Reading!]! { [Reading(src: src)] }
+}
+
+type Holding {
+  pub reading: Reading!
+}
+
+type Reading {
+  let src: ObservedDirectory!
+
+  pub read: String! {
+    `+exec+`src).withExec(["cat", "/src/read"]).stdout
+  }
+}`).
+		WithNewFile("wrap/dagger-module.toml", toml("wrap")+"[[dependencies]]\nname = \"reader\"\nsource = \"../reader\"\n").
+		WithNewFile("wrap/main.dang", "# "+nonce+"\n"+`type Wrap {
+  pub wrapById(id: String!): String! { "wrapped " + reader.readById(id) }
+}`).
+		WithNewFile("observed/dagger-module.toml", toml("observed")+"[[dependencies]]\nname = \"reader\"\nsource = \"../reader\"\n[[dependencies]]\nname = \"wrap\"\nsource = \"../wrap\"\n").
+		WithNewFile("observed/query.sh", observedQueryScript).
+		WithNewFile("observed/compare.sh", observedCompareScript).
+		WithNewFile("observed/main.dang", "# "+nonce+"\n"+`type Observed {
+  let data: ObservedDirectory!
+  let query: File!
+  let compare: File!
+
+  new(ws: Workspace!) {
+    self.data = ws.directory("input").observed
+    self.query = ws.file("observed/query.sh")
+    self.compare = ws.file("observed/compare.sh")
+    self
+  }
+
+  """Has the data compared with an empty directory, which says what it holds."""
+  pub compared: Void @check {
+    record("compared")
+    container.from("`+alpineImage+`").
+      withFile("/compare.sh", compare).
+      withEnvVariable("DATA", toString(data.id)).
+      withEnvVariable("NONE", toString(directory.observed.id)).
+      withExec(["sh", "/compare.sh"]).
+      sync
+    null
+  }
+
+  """Gives another module's function only the data's ID."""
+  pub byId: Void @check {
+    record("byid")
+    reader.readById(toString(data.id))
+    null
+  }
+
+  """Has the reader's answer for the data's ID cached, then the wrapper's."""
+  pub warm: String! {
+    reader.readById(toString(data.id))
+    wrap.wrapById(toString(data.id))
+  }
+
+  """Gives only the data's ID to a function that was already answered."""
+  pub wrapped: Void @check {
+    record("wrapped")
+    wrap.wrapById(toString(data.id))
+    null
+  }
+
+  """A Dagger client in its exec is given the data's ID."""
+  pub nested: Void @check {
+    record("nested")
+    container.from("`+alpineImage+`").
+      withFile("/query.sh", query).
+      withEnvVariable("DATA", toString(data.id)).
+      withExec(["sh", "/query.sh"]).
+      sync
+    null
+  }
+
+  """Its exec reaches it only as a string."""
+  pub scalar: Void @check {
+    record("scalar")
+    run("cat /src/read").stdout
+    null
+  }
+
+  """Reads the data only through another module's function."""
+  pub inner(other: Directory! @defaultPath(path: "/other")): Void @check {
+    record("inner")
+    reader.choose(data).entries
+    other.file("value").contents
+    null
+  }
+
+  """Passes though an exec of it failed."""
+  pub rescued: Void @check {
+    record("rescued")
+    let failure: String = { run("cat /src/read; exit 1").sync; "" } rescue { err: Error! => err.message }
+    null
+  }
+
+  """Reads the data through a field of what another module returned."""
+  pub fielded: Void @check {
+    record("fielded")
+    reader.holding(data).reading.read
+    null
+  }
+
+  """Reads the data through each item of a list another module returned."""
+  pub listed: Void @check {
+    record("listed")
+    reader.readings(data).{{ read }}
+    null
+  }
+
+  """Loads an item of such a list by its ID, and reads the data through it."""
+  pub itemized: Void @check {
+    record("itemized")
+    let item = reader.readings(data).{{ id }}[0]!
+    node(id: item.id).{{ ... on ReaderReading! }}.read
+    null
+  }
+
+  """Lists the checks that ran, one line each time."""
+  pub runs(at: String!): String! {
+    `+runs+`.withEnvVariable("AT", at).withExec(["sh", "-c", "cat /runs/log"]).stdout
+  }
+
+  let run(script: String!): Container! {
+    `+exec+`data).withExec(["sh", "-c", script])
+  }
+
+  let record(name: String!): Void {
+    `+runs+`.withEnvVariable("AT", currentTimestamp).withExec(["sh", "-c", "echo " + name + " >> /runs/log"]).sync
+    null
+  }
+}
+`).
+		WithNewFile("serving/dagger-module.toml", toml("serving")).
+		WithNewFile("serving/main.dang", "# "+nonce+"\n"+`type Serving {
+  let served: ObservedDirectory!
+  let query: File!
+
+  new(ws: Workspace!) {
+    self.served = ws.directory("served").observed
+    self.query = ws.file("observed/query.sh")
+    self
+  }
+
+  """Lists the checks that ran, one line each time."""
+  pub runs(at: String!): String! {
+    `+runs+`.withEnvVariable("AT", at).withExec(["sh", "-c", "cat /runs/log"]).stdout
+  }
+
+  """Reads the directory only through a service."""
+  pub service: Void @check {
+    `+runs+`.withEnvVariable("AT", currentTimestamp).withExec(["sh", "-c", "echo served >> /runs/log"]).sync
+    let reading = container.from("`+alpineImage+`").
+      withFile("/query.sh", query).
+      withEnvVariable("DATA", toString(served.id)).
+      withExposedPort(8080).
+      asService(args: ["sh", "-c", "sh /query.sh && while true; do nc -l -p 8080 </dev/null; done"])
+    container.from("`+alpineImage+`").
+      withServiceBinding("reading", reading).
+      withEnvVariable("AT", currentTimestamp).
+      withExec(["true"]).
+      sync
+    null
+  }
+}`).
+		WithNewFile("asking/dagger-module.toml", toml("asking")+"[[dependencies]]\nname = \"reader\"\nsource = \"../reader\"\n").
+		WithNewFile("asking/main.dang", "# "+nonce+"\n"+`type Asking {
+  let served: ObservedDirectory!
+  let query: File!
+
+  new(ws: Workspace!) {
+    self.served = ws.directory("served").observed
+    self.query = ws.file("observed/query.sh")
+    self
+  }
+
+  """Lists the checks that ran, one line each time."""
+  pub runs(at: String!): String! {
+    `+runs+`.withEnvVariable("AT", at).withExec(["sh", "-c", "cat /runs/log"]).stdout
+  }
+
+  """Has the reader's answer cached, in a session of its own."""
+  pub warm: String! { reader.askService(served, query) }
+
+  """Takes that answer, which needs no service."""
+  pub cached: Void @check {
+    `+runs+`.withEnvVariable("AT", currentTimestamp).withExec(["sh", "-c", "echo cached >> /runs/log"]).sync
+    reader.askService(served, query)
+    null
+  }
+}`)
+}
+
+// A check over an observed directory passes without running while what its work
+// read of the directory holds.
+func (ChecksSuite) TestChecksReusedWhileWhatTheyReadHolds(ctx context.Context, t *testctx.T) {
+	c := connect(ctx, t)
+	base := observedChecksWorkspace(t, c)
+	// ran runs every check in a new session and returns those whose bodies ran,
+	// once for each time. Each module keeps its own list of those that did.
+	seen := map[string]int{}
+	ran := func(read, unread, other, served string) []string {
+		out, err := base.
+			WithNewFile("input/read", read).
+			WithNewFile("input/unread", unread).
+			WithNewFile("other/value", other).
+			WithNewFile("served/read", served).
+			WithEnvVariable("XDG_STATE_HOME", "/tmp").
+			WithMountedTemp("/tmp").
+			WithEnvVariable("CACHE_BUST", rand.Text()).
+			// A check that fails doesn't stop the count.
+			WithExec([]string{"sh", "-c", `dagger call observed warm >&2 && dagger call asking warm >&2 || exit 1
+for others in "serving asking" "observed asking" "observed serving"; do
+	set -- $others
+	dagger --progress=report check --skip="dag://?module=$1" --skip="dag://?module=$2" >&2
+done
+for module in observed serving asking; do dagger call $module runs --at=` + rand.Text() + `; echo; done`}, core.ContainerWithExecOpts{
+				DisableDaggerInDagger: true,
+			}).
+			Stdout(ctx)
+		require.NoError(t, err)
+		listed := map[string]int{}
+		for _, name := range strings.Fields(out) {
+			listed[name]++
+		}
+		var names []string
+		for name, n := range listed {
+			for range n - seen[name] {
+				names = append(names, name)
+			}
+		}
+		seen = listed
+		slices.Sort(names)
+		return names
+	}
+
+	assert.Equal(t, []string{"byid", "cached", "compared", "fielded", "inner", "itemized", "listed", "nested", "rescued", "scalar", "served", "wrapped"}, ran("one", "one", "a", "one"))
+	// Only inner takes other. The function it calls takes the same data, so it
+	// doesn't run again, and inner keeps what it had read.
+	assert.Equal(t, []string{"inner"}, ran("one", "one", "b", "one"))
+	// A failed exec may have read anything, and so may a comparison.
+	assert.Equal(t, []string{"compared", "rescued"}, ran("one", "two", "b", "one"), "an unread file changed")
+	assert.Equal(t, []string{"byid", "compared", "fielded", "inner", "itemized", "listed", "nested", "rescued", "scalar", "wrapped"}, ran("two", "two", "b", "one"), "the file read changed")
+	assert.Equal(t, []string{"cached", "served"}, ran("two", "two", "b", "two"), "the file a service read changed")
 }

@@ -605,7 +605,7 @@ func runWorkspacePullGit(ctx context.Context, dir string, env []string, args ...
 	cmd.Env = append(cmd.Env, env...)
 	var stdout, stderr workspacePullOutput
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
-	err := cmd.Run()
+	err := withStandardUmask(cmd.Run)
 	if stdout.exceeded || stderr.exceeded {
 		return "", fmt.Errorf("git %s: pull command output exceeds %d bytes", operation, workspacePullOutputLimit)
 	}

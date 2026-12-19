@@ -37,6 +37,8 @@ func (c *Cache) importPersistedState(ctx context.Context) error {
 		persistedEdgeRows       []persistdb.MirrorPersistedEdge
 		resultCallRows          []persistdb.MirrorResultCall
 		resultTaughtRows        []persistdb.MirrorResultTaught
+		resultObservedRows      []persistdb.MirrorResultObserved
+		observedListRows        []persistdb.MirrorObservedList
 		resultDepRows           []persistdb.MirrorResultDep
 		resultSnapshotRows      []persistdb.MirrorResultSnapshotLink
 		snapshotContentRows     []persistdb.MirrorSnapshotContentLink
@@ -60,6 +62,8 @@ func (c *Cache) importPersistedState(ctx context.Context) error {
 	listMirrorRows(lists, listCtx, "persisted_edges", &persistedEdgeRows, c.pdb.ListMirrorPersistedEdges)
 	listMirrorRows(lists, listCtx, "result_calls", &resultCallRows, c.pdb.ListMirrorResultCalls)
 	listMirrorRows(lists, listCtx, "result_taught", &resultTaughtRows, c.pdb.ListMirrorResultTaught)
+	listMirrorRows(lists, listCtx, "result_observed_records", &resultObservedRows, c.pdb.ListMirrorResultObserved)
+	listMirrorRows(lists, listCtx, "observed_lists", &observedListRows, c.pdb.ListMirrorObservedLists)
 	listMirrorRows(lists, listCtx, "result_deps", &resultDepRows, c.pdb.ListMirrorResultDeps)
 	listMirrorRows(lists, listCtx, "result_snapshot_links", &resultSnapshotRows, c.pdb.ListMirrorResultSnapshotLinks)
 	listMirrorRows(lists, listCtx, "snapshot_content_links", &snapshotContentRows, c.pdb.ListMirrorSnapshotContentLinks)
@@ -329,6 +333,41 @@ func (c *Cache) importPersistedState(ctx context.Context) error {
 			}
 		}
 
+		// A record that can't be read costs the lookups that would have found
+		// it, no more.
+		observedLists := make(map[digest.Digest]*observedList, len(observedListRows))
+		for _, row := range observedListRows {
+			list := &observedList{saved: row.Paths}
+			if err := json.Unmarshal(row.Paths, &list.paths); err != nil {
+				slog.Warn("skipping unreadable observed list", "digest", row.Digest, "error", err)
+				continue
+			}
+			observedLists[digest.Digest(row.Digest)] = list
+		}
+		for _, row := range resultObservedRows {
+			res := c.resultsByID[sharedResultID(row.ResultID)]
+			if res == nil {
+				slog.Warn("skipping observed record of a missing result", "resultID", row.ResultID)
+				continue
+			}
+			entry, err := decodeObservedEntry(row.Record, observedLists)
+			if err != nil {
+				slog.Warn("skipping unreadable observed record", "resultID", row.ResultID, "error", err)
+				continue
+			}
+			c.holdObservedLocked(res, entry)
+		}
+		// The database holds every list read. One no record names goes with the
+		// next save.
+		for _, row := range observedListRows {
+			name := digest.Digest(row.Digest)
+			if list := c.observedLists[name]; list != nil {
+				list.captured.Store(true)
+			} else {
+				c.dropObservedListLocked(name)
+			}
+		}
+
 		for _, row := range persistedEdgeRows {
 			resultID := sharedResultID(row.ResultID)
 			if resultID == 0 {
@@ -574,7 +613,7 @@ func (c *Cache) importPersistedState(ctx context.Context) error {
 	// with it, so what the restore's own work changes from here on, such as
 	// an offer it settles, is written then.
 	kept := keptFromImportedRows(c.persistSeed, resultRows, eqClassRows, eqClassDigestRows, termRows, termInputRows,
-		resultOutputEqClassRows, persistedEdgeRows, resultCallRows, resultTaughtRows, resultDepRows, resultSnapshotRows)
+		resultOutputEqClassRows, persistedEdgeRows, resultCallRows, resultTaughtRows, resultObservedRows, resultDepRows, resultSnapshotRows)
 	if err := c.indexRestoredEntries(indexed); err != nil {
 		return err
 	}

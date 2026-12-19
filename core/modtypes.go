@@ -28,6 +28,10 @@ type CollectedContent struct {
 	// object types were collected, so that each is scoped once.
 	moduleDigests map[*Module]digest.Digest
 
+	// leaveOut, if set, takes each observed directory in the value, whose
+	// contents are then no part of the digest, and returns what stands for it.
+	leaveOut func(context.Context, *call.ID) (digest.Digest, error)
+
 	digest digest.Digest
 }
 
@@ -122,6 +126,14 @@ func (content *CollectedContent) collectID(ctx context.Context, idp *call.ID, un
 			return typ.CollectContent(ctx, loaded, content)
 		}
 	}
+	if _, ok := dagql.UnwrapAs[*ObservedDirectory](res); ok && content.leaveOut != nil {
+		standIn, err := content.leaveOut(ctx, idp)
+		if err != nil {
+			return err
+		}
+		content.hasher.WithString(standIn.String())
+		return nil
+	}
 	call, err := res.ResultCall()
 	if err != nil {
 		return fmt.Errorf("result call: %w", err)
@@ -147,6 +159,8 @@ func collectedContentInvalidID(idp *call.ID) bool {
 // CollectUnknown naively walks a typically JSON-decoded value, e.g. from a
 // module object's private field. It attempts to decode any strings it
 // encounters into IDs, and hashes everything into the rolling content hash.
+// A list and an object are told apart even when they hold nothing: the cache
+// takes values with one content digest for each other.
 //
 // It is also used to content encode anything that is known to be JSONable.
 func (content *CollectedContent) CollectUnknown(ctx context.Context, value any) error {
@@ -174,6 +188,7 @@ func (content *CollectedContent) collectUnknown(ctx context.Context, value any, 
 	case call.ID:
 		return content.collectID(ctx, &value, true, own)
 	case []any:
+		content.hasher.WithString("[]")
 		for i, value := range value {
 			if err := content.CollectIndexed(i, func() error {
 				return content.collectUnknown(ctx, value, own)
@@ -183,6 +198,7 @@ func (content *CollectedContent) collectUnknown(ctx context.Context, value any, 
 		}
 		return nil
 	case map[string]any:
+		content.hasher.WithString("{}")
 		for _, k := range slices.Sorted(maps.Keys(value)) {
 			if err := content.CollectKeyed(k, func() error {
 				return content.collectUnknown(ctx, value[k], own)
@@ -521,12 +537,14 @@ func (t *NullableType) convertToSDKInput(ctx context.Context, value dagql.Typed,
 }
 
 func (t *NullableType) CollectContent(ctx context.Context, value dagql.AnyResult, content *CollectedContent) error {
+	// A null is hashed as one, so it isn't taken for a value that adds
+	// nothing, such as an empty list.
 	if value == nil {
-		return nil
+		return content.CollectJSONable(nil)
 	}
 	val, present := value.DerefValue()
 	if !present {
-		return nil
+		return content.CollectJSONable(nil)
 	}
 	return t.Inner.CollectContent(ctx, val, content)
 }

@@ -4,8 +4,11 @@ import (
 	"cmp"
 	"fmt"
 	"hash/maphash"
+	"maps"
 	"slices"
 	"time"
+
+	"github.com/opencontainers/go-digest"
 
 	persistdb "github.com/dagger/dagger/dagql/persistdb"
 )
@@ -152,6 +155,8 @@ type persistRead struct {
 	// resolved to their roots.
 	edges []sharedResultID
 	ids   []eqClassID
+	// goneObservedLists are the lists the cache had dropped at the last hold.
+	goneObservedLists map[digest.Digest]uint64
 	// units counts the units read.
 	units int
 	// prints are, in tests that note always, each unit's fingerprint of
@@ -344,14 +349,22 @@ func (c *Cache) readEntryLocked(rd *persistRead, id sharedResultID, res *sharedR
 	taught := rd.taught[:0]
 	var taughtPrint rowsPrint
 	if tc := res.taughtContent; tc != nil {
-		for i, digest := range tc.digests {
-			row := persistdb.MirrorResultTaught{ResultID: int64(id), Position: int64(i), Digest: digest.String(), Given: i < tc.given}
+		for i, taughtDigest := range tc.digests {
+			row := persistdb.MirrorResultTaught{ResultID: int64(id), Position: int64(i), Digest: taughtDigest.String(), Given: i < tc.given}
 			taughtPrint.add(rowPrint(seed, row))
 			taught = append(taught, row)
 		}
 	}
 	next.taught = taughtPrint.value(seed)
 	rd.taught = taught
+
+	var observed *persistdb.MirrorResultObserved
+	var observedPrint rowsPrint
+	if entry := c.observedByResult[id]; entry != nil {
+		observed = &persistdb.MirrorResultObserved{ResultID: int64(id), Record: entry.encoded}
+		observedPrint.add(rowPrint(seed, string(entry.encoded)))
+	}
+	next.observed = observedPrint.value(seed)
 
 	var edge *persistdb.MirrorPersistedEdge
 	var edgePrint rowsPrint
@@ -431,6 +444,9 @@ func (c *Cache) readEntryLocked(rd *persistRead, id sharedResultID, res *sharedR
 	if !held || next.taught != prev.taught {
 		writes |= persistWriteTaught
 	}
+	if !held || next.observed != prev.observed {
+		writes |= persistWriteObserved
+	}
 	if !held || next.edge != prev.edge {
 		writes |= persistWriteEdge
 	}
@@ -453,6 +469,10 @@ func (c *Cache) readEntryLocked(rd *persistRead, id sharedResultID, res *sharedR
 		}
 		if writes&persistWriteTaught != 0 {
 			result.taught = slices.Clone(taught)
+		}
+		if writes&persistWriteObserved != 0 {
+			result.observed = observed
+			result.observedLists = c.observedListRowsLocked(id)
 		}
 		if writes&persistWriteEdge != 0 {
 			result.edge = edge
@@ -758,6 +778,7 @@ func (c *Cache) readStore() (rd *persistRead, walk persistWalk, nextResultID sha
 	// (stampPendingLocked), so every row's stamp is at most this count.
 	nextResultID = sharedResultID(c.nextSharedResultID.Load())
 	writes = c.writes
+	rd.goneObservedLists = maps.Clone(c.observedListsDropped)
 	// A save into a database that holds nothing writes everything, as a full
 	// save does: only one that could leave something out is checked.
 	if testPersistFullSave != nil && !c.persistKept.empty() {
@@ -795,7 +816,7 @@ func newPersistPrints() *persistPrints {
 // persistEntryPrint is an entry's fingerprints but its record's, with its
 // results row's taken without its last use.
 type persistEntryPrint struct {
-	Row, RecordInputs, Deps, Classes, Calls, Taught, Edge uint64
+	Row, RecordInputs, Deps, Classes, Calls, Taught, Observed, Edge uint64
 }
 
 // noteEntry keeps an entry read's fingerprints without its last use, which a
@@ -810,6 +831,7 @@ func (p *persistPrints) noteEntry(seed maphash.Seed, e *persistEntryRead, row pe
 		Classes:      e.next.classes,
 		Calls:        e.next.calls,
 		Taught:       e.next.taught,
+		Observed:     e.next.observed,
 		Edge:         e.next.edge,
 	}
 }
@@ -897,6 +919,7 @@ func (rd *persistRead) assemble(nextResultID sharedResultID, writes uint64) (per
 	var snapshot persistStateSnapshot
 	snapshot.nextResultID = nextResultID
 	snapshot.writes = writes
+	snapshot.goneObservedLists = rd.goneObservedLists
 
 	rd.entries = readAgain(rd.entries, rd.again.entries, func(e *persistEntryRead) uint64 { return uint64(e.id) })
 	rd.terms = readAgain(rd.terms, rd.again.terms, func(t *persistTermRead) uint64 { return uint64(t.id) })

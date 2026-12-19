@@ -819,6 +819,11 @@ func (s *workspaceSchema) currentWorkspace(
 	parent dagql.ObjectResult[*core.Query],
 	_ struct{},
 ) (inst dagql.ObjectResult[*core.Workspace], _ error) {
+	// A call made by the work of a check that asks for the workspace, as module
+	// code does with a raw query, reads files that neither the check's key nor
+	// its observed directories hold.
+	dagql.MarkReadsContext(ctx)
+
 	// Prefer a Workspace explicitly bound into the context (an LLM operating on
 	// its own, possibly overlaid, Workspace; a generator/check group threading
 	// the workspace it was rolled up from) over the session's frozen current
@@ -1288,6 +1293,24 @@ func selectsNone(paths []string, filter core.CopyFilter, gitignore bool) (bool, 
 	return len(files) == 0 && len(dirs) == 0, nil
 }
 
+// extraDigestLabelFilteredRead labels, on the call of a filtered workspace
+// read, the content digest contentKeyedFilteredRead gave it: the content hash of
+// the files it selects. A content digest without the label came from elsewhere,
+// and is not that hash. A read is a copy into the empty directory, so where that
+// has a content digest (Directory.observed and Directory.sync give it one), the
+// copy is keyed by the digests of the empty directory and of its source
+// (withDirectoryContentDigest), and for a Git root that is its commit.
+const extraDigestLabelFilteredRead = "filtered-read"
+
+// keyedByFilesOfRead reports whether frame's content digest is the one
+// contentKeyedFilteredRead gave it, and not one that a later digest replaced.
+func keyedByFilesOfRead(frame *dagql.ResultCall) bool {
+	content := frame.ContentDigest()
+	return content != "" && slices.ContainsFunc(frame.ExtraDigests, func(extra call.ExtraDigest) bool {
+		return extra.Label == extraDigestLabelFilteredRead && extra.Digest == content
+	})
+}
+
 // contentKeyedFilteredRead identifies a filtered read by the files it selects.
 // Otherwise its identity is its recipe over the workspace root, and a Git
 // root's identity is its commit, so every commit would give every read, and
@@ -1297,56 +1320,67 @@ func selectsNone(paths []string, filter core.CopyFilter, gitignore bool) (bool, 
 // overlay edits, under a mounted path or from a rootless local workspace read
 // from a Directory root, and come through here.
 //
+// A read can arrive with a content digest that is not the hash of its files, so
+// only one this function gave it (extraDigestLabelFilteredRead) is left as it
+// is. Any other is replaced, and stays on the read as the content digest it
+// replaced.
+//
 // A filtered read is a copy into a fresh directory, so it holds nothing but the
 // selected files and its content hash covers everything it can reach. A
 // subpath read without a filter is a view into the root, which can still
 // reach the root's files, so this adds no content digest to it.
 //
 // Hashing evaluates the read. A read that fails to evaluate or hash, such as
-// one of a subpath the root doesn't have, is returned as it is, with no content
-// digest, since there is none to give it. That must not fail the workspace
-// call: a missing path is something a caller handles where it uses the read,
-// as Directory.exists does by reporting it missing.
+// one of a subpath the root doesn't have, is returned as it is, with the
+// content digest it has, if any, since there is none to give it. That must not
+// fail the workspace call: a missing path is something a caller handles where
+// it uses the read, as Directory.exists does by reporting it missing.
 func contentKeyedFilteredRead(
 	ctx context.Context,
 	resolvedPath string,
 	dir dagql.ObjectResult[*core.Directory],
 ) (dagql.ObjectResult[*core.Directory], error) {
-	call, err := dir.ResultCall()
+	frame, err := dir.ResultCall()
 	if err != nil {
 		return dir, err
 	}
-	if call.ContentDigest() != "" {
+	if keyedByFilesOfRead(frame) {
+		slog.DebugContext(ctx, "filtered workspace read keyed by its files", "branch", "early", "path", resolvedPath)
 		return dir, nil
 	}
 	if dir.Self() == nil {
 		return dir, fmt.Errorf("workspace directory %q: nil directory result", resolvedPath)
 	}
-	dgst, ok := filteredReadContentHash(ctx, dir)
-	if !ok {
+	// hashed: the read has no content digest, as with no digest on the empty
+	// directory. rehashed: it has one that isn't the hash of its files.
+	branch := "hashed"
+	if frame.ContentDigest() != "" {
+		branch = "rehashed"
+	}
+	dgst, err := filteredReadContentHash(ctx, dir)
+	if err != nil {
+		slog.DebugContext(ctx, "filtered workspace read not keyed by its files", "branch", branch, "path", resolvedPath, "error", err)
 		return dir, nil
 	}
-	return dir.WithContentDigest(ctx, dgst)
+	slog.DebugContext(ctx, "filtered workspace read keyed by its files", "branch", branch, "path", resolvedPath)
+	return dir.WithContentDigest(ctx, dgst, extraDigestLabelFilteredRead)
 }
 
 // filteredReadContentHash evaluates a filtered read and returns the content
-// hash of its files, or false if the read fails to evaluate or hash.
-func filteredReadContentHash(ctx context.Context, dir dagql.ObjectResult[*core.Directory]) (digest.Digest, bool) {
+// hash of its files, or the error that stopped it.
+func filteredReadContentHash(ctx context.Context, dir dagql.ObjectResult[*core.Directory]) (digest.Digest, error) {
 	snapshot, err := dir.Self().Snapshot.GetOrEval(ctx, dir.Result)
 	if err != nil {
-		return "", false
+		return "", err
 	}
 	dirPath, err := dir.Self().Dir.GetOrEval(ctx, dir.Result)
 	if err != nil {
-		return "", false
+		return "", err
 	}
 	// A filtered read is a copy rooted at /, which is keyed by its files alone,
 	// so it has no files hash apart from its content digest.
 	dgst, _, err := core.GetContentHashFromDirectory(ctx, snapshot, dirPath)
-	if err != nil {
-		return "", false
-	}
-	return dgst, true
+	return dgst, err
 }
 
 // gitSparseReadRoot picks the tree a Git workspace's read comes from: its sparse

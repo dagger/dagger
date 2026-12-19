@@ -288,6 +288,11 @@ type ResultCall struct {
 	// Cloud, reads it without the schema.
 	FollowsFromInputs bool `json:"followsFromInputs,omitempty"`
 
+	// Trivial is set where the call only takes a part out of its receiver
+	// (FieldSpec.Trivial), as reading a module object's field does. It travels
+	// with the frame as FollowsFromInputs does, and enters no digest.
+	Trivial bool `json:"trivial,omitempty"`
+
 	// ContentPreferred is the content-preferred digest an engine computed
 	// for this frame, with the recipe digest of the frame it computed it for.
 	// A clone writes it (cloneWith): from the frame's own memo once it has
@@ -440,6 +445,7 @@ func (frame *ResultCall) cloneWith(memo *resultCallCloneMemo) *ResultCall {
 		ProfileSkip:  frame.ProfileSkip,
 		// A pure function of the recipe, as ProfileSkip is.
 		FollowsFromInputs: frame.FollowsFromInputs,
+		Trivial:           frame.Trivial,
 		// Immutable once set, so the clone shares it.
 		ContentPreferred: frame.carriedContentPreferred(),
 	}
@@ -488,6 +494,7 @@ func (frame *ResultCall) fork() *ResultCall {
 		ProfileSkip: frame.ProfileSkip,
 		// An element of a list that follows from its inputs does too.
 		FollowsFromInputs: frame.FollowsFromInputs,
+		Trivial:           frame.Trivial,
 	}
 	// What the fork allocated is its spine and four slices. The rest of it is
 	// the nodes it shares with the source, which the record of them counts for
@@ -1095,6 +1102,13 @@ func (frame *ResultCall) derivedRecipeDigest() (digest.Digest, bool, error) {
 
 // Share the byte encoding so content-free graphs have exactly recipe identity.
 func (frame *ResultCall) digestWithInputs(refDigest func(*ResultCallRef) (digest.Digest, error)) (digest.Digest, error) {
+	return frame.digestWithInputsLeaving(refDigest, nil)
+}
+
+// digestWithInputsLeaving is digestWithInputs without the implicit inputs that
+// leaveOut names: their bytes are left out of the hash, so a frame that has
+// none of them, or whose leaveOut names none, hashes as digestWithInputs does.
+func (frame *ResultCall) digestWithInputsLeaving(refDigest func(*ResultCallRef) (digest.Digest, error), leaveOut func(name string) bool) (digest.Digest, error) {
 	field, err := resultCallIdentityField(frame)
 	if err != nil {
 		return "", err
@@ -1142,7 +1156,7 @@ func (frame *ResultCall) digestWithInputs(refDigest func(*ResultCallRef) (digest
 
 	for _, input := range frame.ImplicitInputs {
 		input = redactedCallArgForDigest(input)
-		if input == nil {
+		if input == nil || leaveOut != nil && leaveOut(input.Name) {
 			continue
 		}
 		nextH, err := appendResultCallArgBytes(input, h, refDigest)

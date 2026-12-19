@@ -43,6 +43,10 @@ type contentPreferredDigestTraversal struct {
 	noMemos bool
 	// usedMemo reports that a frame's memo stood in for walking it.
 	usedMemo bool
+	// leaveOut names implicit inputs to leave out of every digest the walk
+	// derives. A frame's memo holds the digest with all of them, so a walk
+	// that leaves any out has noMemos set (see newRecordNamesWalk).
+	leaveOut func(name string) bool
 }
 
 type contentPreferredDigestMemo struct {
@@ -52,6 +56,15 @@ type contentPreferredDigestMemo struct {
 
 func newContentPreferredDigestTraversal(c *Cache) *contentPreferredDigestTraversal {
 	return &contentPreferredDigestTraversal{cache: c, gen: resultCallFrameGeneration.Load()}
+}
+
+// newRecordNamesWalk is the walk that names the calls and inputs of a record's
+// run, with each input counted by its content where that is known, as the
+// content-preferred digest counts it, but without the implicit inputs that
+// records leave out (see LeaveOutOfRecords). It sees one state of the inputs
+// and keeps no memos.
+func newRecordNamesWalk(c *Cache) *contentPreferredDigestTraversal {
+	return &contentPreferredDigestTraversal{cache: c, noMemos: true, leaveOut: LeftOutOfRecords}
 }
 
 // consistentDigest is digest, observing one state of the frames. A memo
@@ -90,7 +103,7 @@ func (walk *contentPreferredDigestTraversal) digest(frame *ResultCall) (digest.D
 		walk.frames = make(map[*ResultCall]digest.Digest)
 	}
 	walk.frames[frame] = ""
-	dig, err := frame.digestWithInputs(walk.refDigest)
+	dig, err := frame.digestWithInputsLeaving(walk.refDigest, walk.leaveOut)
 	if err != nil {
 		return "", err
 	}

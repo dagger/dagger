@@ -11,6 +11,7 @@ package core
 
 import (
 	"context"
+	"crypto/rand"
 	"fmt"
 	"strings"
 	"testing"
@@ -943,6 +944,223 @@ func (ChecksAffectedSuite) TestHeldFiles(ctx context.Context, t *testctx.T) {
 		require.Regexp(t, `verifyReader.*OK`, run)
 		require.NotContains(t, run, "verifyApp")
 	})
+}
+
+// shelvesWorkspace is affectedWorkspace with a module whose collection of books
+// holds one directory of pages for all of them, and whose books each keep only
+// their own: a book has a check, and so does the chapter it keeps in a field,
+// which keeps only the chapter's pages.
+// Each check records its runs, in a cache volume of the test's own. The pages
+// are a filtered read, which an edited workspace tells by its files too.
+// The module declares engineVersion, and bookArgs is the arguments of a book's
+// check, in Dang.
+func shelvesWorkspace(t testing.TB, c *dagger.Client, engineVersion, bookArgs string) *core.Container {
+	t.Helper()
+	nonce := rand.Text()
+	record := func(line string) string {
+		return fmt.Sprintf(`container.from(%q).
+      withMountedCache("/runs", cacheVolume(%q)).
+      withEnvVariable("AT", currentTimestamp).
+      withExec(["sh", "-c", "echo " + %s + " >> /runs/log"]).
+      sync`, alpineImage, "shelves-"+nonce, line)
+	}
+	return affectedWorkspace(t, c).
+		WithNewFile("dagger.toml", `[modules.shelves]
+source = "./shelves-module"
+`).
+		WithNewFile("shelves-module/dagger-module.toml", "name = \"shelves\"\nengineVersion = \""+engineVersion+"\"\n[runtime]\nsource = \"dang\"\n").
+		WithNewFile("shelves-module/main.dang", `type Shelves {
+  books(ws: Workspace!): Books! { Books(names: ["a", "b"], pages: ws.directory("books", include: ["**"])) }
+  """A collection the books are not in."""
+  notes: Notes! { Notes(names: ["n"]) }
+  """Lists the checks that ran, one line each time."""
+  runs(at: String!): String! {
+    container.from("`+alpineImage+`").
+      withMountedCache("/runs", cacheVolume("shelves-`+nonce+`")).
+      withEnvVariable("AT", at).
+      withExec(["sh", "-c", "sort /runs/log"]).
+      stdout
+  }
+}
+type Notes @collection {
+  pub names: [String!]! @keys
+  note(name: String!): Note! @get { Note(name: name) }
+}
+type Note {
+  pub name: String!
+}
+type Books @collection {
+  pub names: [String!]! @keys
+  pub pages: Directory!
+  book(name: String!): Book! @get {
+    Book(name: name, pages: pages.directory(name), chapter: Chapter(name: name, pages: pages.directory(name + "/chapter")))
+  }
+}
+type Book {
+  pub name: String!
+  pub pages: Directory!
+  pub chapter: Chapter!
+  """Reads a book."""
+  pub verifyBook`+bookArgs+`: Void @check {
+    pages.file("page.md").contents
+    `+record(`"book-" + name`)+`
+    null
+  }
+}
+type Chapter {
+  pub name: String!
+  pub pages: Directory!
+  """Reads a chapter."""
+  pub verifyChapter: Void @check {
+    pages.file("page.md").contents
+    `+record(`"chapter-" + name`)+`
+    null
+  }
+}`).
+		WithNewFile("books/a/page.md", "a").
+		WithNewFile("books/a/chapter/page.md", "a1").
+		WithNewFile("books/b/page.md", "b").
+		WithNewFile("books/b/chapter/page.md", "b1").
+		WithExec([]string{"git", "add", "."}).
+		WithExec([]string{"git", "commit", "-m", "shelves"})
+}
+
+// A collection's item, and an object the item keeps, are told by what they hold:
+// an edit affects the checks of those that hold what it edits, not another
+// item's, nor those of a kept object that holds none of it, and only the
+// affected checks run again.
+func (ChecksAffectedSuite) TestItemsKeyedByContent(ctx context.Context, t *testctx.T) {
+	c := connect(ctx, t)
+	base := shelvesWorkspace(t, c, "v1.0.0-beta.22", "")
+	chapterEdited := base.WithNewFile("books/a/chapter/page.md", "edited")
+	bookEdited := base.WithNewFile("books/a/page.md", "edited")
+
+	// The book keeps its chapter's pages too, so both of its checks are
+	// affected by an edit of those, and neither of the other book's.
+	out, info := affectedList(ctx, t, chapterEdited, "--uncommitted", "--shelves-book=a", "--shelves-book=b")
+	require.Contains(t, info, "2 of 4 checks are affected by 1 changed file")
+	require.Contains(t, out, "shelves-book=a")
+	require.NotContains(t, out, "shelves-book=b")
+
+	// The chapter keeps nothing of the book's own page. Without picks, the
+	// same holds.
+	for _, picks := range [][]string{{"--shelves-book=a", "--shelves-book=b"}, nil} {
+		out, info = affectedList(ctx, t, bookEdited, append([]string{"--uncommitted"}, picks...)...)
+		require.Contains(t, info, "1 of 4 checks are affected by 1 changed file")
+		require.NotContains(t, out, "chapter.verifyChapter")
+		require.NotContains(t, out, "shelves-book=b")
+	}
+
+	checkShelves(ctx, t, base)
+	require.Equal(t, []string{"book-a", "book-b", "chapter-a", "chapter-b"}, shelvesRuns(ctx, t, base))
+	checkShelves(ctx, t, bookEdited)
+	require.Equal(t, []string{"book-a", "book-a", "book-b", "chapter-a", "chapter-b"}, shelvesRuns(ctx, t, base))
+}
+
+// A listing plans checks in the engine's copy of the commit, which has no file
+// Git ignores. A check run after it reads the checkout's files, those too.
+func (ChecksAffectedSuite) TestCheckAfterListing(ctx context.Context, t *testctx.T) {
+	c := connect(ctx, t)
+	toml := func(name string) string {
+		return "name = \"" + name + "\"\nengineVersion = \"v1.0.0-beta.22\"\n[runtime]\nsource = \"dang\"\n"
+	}
+	base := affectedWorkspace(t, c).
+		WithNewFile("dagger.toml", "[modules.reader]\nsource = \"./reader-module\"\n").
+		WithNewFile("stamp-module/dagger-module.toml", toml("stamp")).
+		WithNewFile("stamp-module/main.dang", `type Stamp {
+  pub read(config: File! @defaultPath(path: "/config.log")): String! { config.contents }
+}`).
+		WithNewFile("reader-module/dagger-module.toml", toml("reader")+"[[dependencies]]\nname = \"stamp\"\nsource = \"../stamp-module\"\n").
+		WithNewFile("reader-module/main.dang", `type Reader {
+  """Reads a file Git ignores, through a dependency's default."""
+  pub verify: Void @check {
+    container.from("`+alpineImage+`").withExec(["test", stamp.read, "=", "live"]).sync
+    null
+  }
+}`).
+		WithExec([]string{"git", "add", "."}).
+		WithExec([]string{"git", "commit", "-m", "reader"}).
+		WithNewFile("config.log", "live")
+
+	affectedList(ctx, t, base.WithNewFile("README.md", "edited"), "--uncommitted")
+	out, err := base.
+		WithExec([]string{"git", "commit", "--allow-empty", "-m", "moved"}).
+		With(daggerNonNestedExec("--progress=report", "check")).
+		CombinedOutput(ctx)
+	require.NoError(t, err)
+	t.Logf("dagger check\n%s", out)
+}
+
+// checkShelves runs every check of a shelvesWorkspace.
+func checkShelves(ctx context.Context, t *testctx.T, ctr *core.Container) {
+	t.Helper()
+	out, err := ctr.
+		WithEnvVariable("CACHE_BUST", rand.Text()).
+		With(daggerNonNestedExec("--progress=report", "check")).
+		CombinedOutput(ctx)
+	require.NoError(t, err)
+	t.Logf("dagger check\n%s", out)
+}
+
+// shelvesRuns is the checks of a shelvesWorkspace that have run, one for each
+// time.
+func shelvesRuns(ctx context.Context, t *testctx.T, ctr *core.Container) []string {
+	t.Helper()
+	out, err := ctr.
+		WithEnvVariable("CACHE_BUST", rand.Text()).
+		With(daggerNonNestedExec("call", "shelves", "runs", "--at="+rand.Text())).
+		Stdout(ctx)
+	require.NoError(t, err)
+	return strings.Fields(out)
+}
+
+// The collection a check takes as @batch is no part of what tells its run: an
+// edit of what one item holds changes the collection every check takes, and
+// runs only that item's checks again.
+func (ChecksAffectedSuite) TestBatchArgument(ctx context.Context, t *testctx.T) {
+	c := connect(ctx, t)
+	base := shelvesWorkspace(t, c, "v1.0.0-beta.34", "(books: Books! @batch)")
+
+	checkShelves(ctx, t, base)
+	require.Equal(t, []string{"book-a", "book-b", "chapter-a", "chapter-b"}, shelvesRuns(ctx, t, base))
+	checkShelves(ctx, t, base.WithNewFile("books/a/page.md", "edited"))
+	require.Equal(t, []string{"book-a", "book-a", "book-b", "chapter-a", "chapter-b"}, shelvesRuns(ctx, t, base))
+
+	// Any other argument is part of what tells a run, so it takes no @batch,
+	// and neither does a collection the check is not in.
+	for _, tc := range []struct{ args, err string }{
+		{"(title: String! @batch)", "@batch is only for a check's required argument of a collection"},
+		{"(notes: Notes! @batch)", "@batch takes a collection that encloses the check"},
+	} {
+		out, err := shelvesWorkspace(t, c, "v1.0.0-beta.34", tc.args).
+			With(daggerNonNestedExecFail("--progress=report", "check")).
+			CombinedOutput(ctx)
+		require.NoError(t, err)
+		require.Contains(t, out, tc.err)
+	}
+	// Nor is it enough that the check's object is reached nowhere else: here it
+	// takes a name to reach at all, so Notes does not enclose it.
+	out, err := shelvesWorkspace(t, c, "v1.0.0-beta.34", "").
+		WithNewFile("shelves-module/main.dang", `type Shelves {
+  book(title: String!): Book! { Book(name: title) }
+  notes: Notes! { Notes(names: ["n"]) }
+}
+type Notes @collection {
+  pub names: [String!]! @keys
+  note(name: String!): Note! @get { Note(name: name) }
+}
+type Note {
+  pub name: String!
+}
+type Book {
+  pub name: String!
+  """Reads a book."""
+  pub verifyBook(notes: Notes! @batch): Void @check { null }
+}`).
+		With(daggerNonNestedExecFail("--progress=report", "check")).
+		CombinedOutput(ctx)
+	require.NoError(t, err)
+	require.Contains(t, out, "Book is not reached through Notes")
 }
 
 // groupedWorkspace is affectedWorkspace with a module that has a collection of

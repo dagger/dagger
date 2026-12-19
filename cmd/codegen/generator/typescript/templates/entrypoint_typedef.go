@@ -63,6 +63,7 @@ type TypedefArgument struct {
 	DefaultPath    string           `json:"defaultPath,omitempty"`
 	DefaultAddress string           `json:"defaultAddress,omitempty"`
 	Ignore         []string         `json:"ignore,omitempty"`
+	Batch          bool             `json:"batch,omitempty"`
 	Location       *TypedefLocation `json:"location,omitempty"`
 }
 
