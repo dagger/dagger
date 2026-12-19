@@ -115,6 +115,8 @@ func TestManagedXcodeResolution(t *testing.T) {
 	require.NotEqual(t, env.Id, tahoe.Id)
 	req.XcodeVersion = "latest"
 	_, err = p.ResolveCache(t.Context(), req)
+	require.ErrorContains(t, err, "16.4")
+	require.ErrorContains(t, err, "26.4")
 	require.Equal(t, codes.NotFound, status.Code(err))
 	require.Nil(t, p.cua.host)
 	cache, err := os.UserCacheDir()
@@ -127,7 +129,7 @@ func TestXcodeSetupRequiresHostConsent(t *testing.T) {
 	c := new(cuaMachines)
 	_, err := c.downloadXcode(t.Context(), "16.4")
 	require.Equal(t, codes.FailedPrecondition, status.Code(err))
-	require.ErrorContains(t, err, "dagger --progress=tty -m core api call mac --xcode-version=16.4")
+	require.ErrorContains(t, err, "dagger --progress=tty mac setup --xcode 16.4")
 
 	prompts := 0
 	c.confirmXcode = func(_ context.Context, version string) (bool, error) {

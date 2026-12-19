@@ -478,3 +478,26 @@ func TestMacContainerServiceBinding(t *testing.T) {
 	require.Empty(t, copyAction.Spec.Action.ServiceEndpoints)
 	require.False(t, copyAction.Spec.AllowSharedMachine)
 }
+
+func TestMacContainerExclusive(t *testing.T) {
+	env := &persistedSchemaTestEnv{dbPath: filepath.Join(t.TempDir(), "cache.db")}
+	ctx, _, srv := env.open(t)
+	installMacSyncTestWorkspace(srv)
+	var base, private, system, child dagql.ObjectResult[*core.MacContainer]
+	exec := dagql.Selector{Field: "withExec", Args: []dagql.NamedInput{{Name: "args", Value: dagql.ArrayInput[dagql.String]{"id", "-u"}}}}
+	require.NoError(t, srv.Select(ctx, srv.Root(), &base, dagql.Selector{Field: "mac"}, exec))
+	require.NoError(t, srv.Select(ctx, srv.Root(), &private, dagql.Selector{Field: "mac", Args: []dagql.NamedInput{{Name: "exclusive", Value: dagql.Boolean(true)}}}, exec))
+	require.NoError(t, srv.Select(ctx, private, &system, dagql.Selector{Field: "withSystemExec", Args: exec.Args}))
+	require.NoError(t, srv.Select(ctx, system, &child, exec))
+	spec := func(c dagql.ObjectResult[*core.MacContainer]) core.MacWorkspaceSpec {
+		return c.Self().LastAction.Self().Lazy.(*core.MacWorkspaceLazy).Spec
+	}
+	require.True(t, spec(base).AllowSharedMachine)
+	for _, c := range []dagql.ObjectResult[*core.MacContainer]{private, system, child} {
+		require.True(t, spec(c).PrivateMachine)
+		require.False(t, spec(c).AllowSharedMachine)
+		require.Equal(t, c.Self() == system.Self(), spec(c).AsRoot)
+		require.Equal(t, spec(c).AsRoot, spec(c).CaptureMachine)
+	}
+	require.NotSame(t, base.Self().LastAction.Self(), private.Self().LastAction.Self())
+}

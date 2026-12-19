@@ -76,6 +76,7 @@ extend type Query {
     macOSVersion: String = ""
     xcodeVersion: String = ""
     provider: ID @expectedType(name: "MacProvider")
+    exclusive: Boolean = false
   ): MacContainer!
 }
 
@@ -175,6 +176,8 @@ For `withSystemExec`, run Buildbarn on a private VM. Collect and validate the wo
 Include the resolved base and input VM state, container contents, working directory, environment, args, execution method, and relevant runner revision in the action identity. A Buildbarn file-output hit alone cannot satisfy VM state capture. An enclosing DagQL cache hit must have access to every retained component. A provider can restore a saved snapshot across sessions on the same host. The Engine checks the provider’s private store, the selected base, root permission and checkpoint availability before it accepts a cache hit. The provider pins the checkpoint for the session so cleanup cannot remove it during use. If the checkpoint is missing, rerun the command. The VM disk stays on its provider host. Keep credentials and secret-derived disk state out of reusable snapshots. A provider without private, safe handling for a secret-bearing VM state capture must reject it.
 
 ## 5. Isolation and capacity
+
+Use `mac(exclusive: true)` when a command needs the VM to itself. Each `withExec` runs as a standard user on a private VM. Only workspace changes persist. A later command can run on a different VM. Use `withSystemExec` for commands that need root access and VM state capture.
 
 The VM host owns allocations and cleanup across clients. Eligible `withExec` commands in the same client session can share a running VM from the same base image or saved snapshot. They must use a workspace-relative working directory and cannot use secret variables. Provider support and available capacity determine placement. Concurrent commands use separate macOS accounts, runner processes and build directories. If the first command can share a VM, its inputs, command settings, and bound services determine its workspace path. Repeating that recipe gives the same path, even with `noCache`. Descendants keep the path so generated scripts can use absolute paths. If two commands from a saved snapshot need the same workspace path, they take turns on the VM. For a base image, the provider can use a second VM for that path. A macOS sandbox restricts file writes. Use `TMPDIR` for temporary files. Processes in the VM share its network. Each service binding gets its own listener port.
 
@@ -594,8 +597,7 @@ The VM host checks the archive against the requested release and caches a privat
 For SSH, CI, or a first call to `terminal()`, run this once in a local terminal on the Mac that runs the VMs. Use the same macOS account and leave `DAGGER_MAC_HOST` unset.
 
 ```sh
-dagger --progress=tty -m core api call mac --xcode-version=16.4 \
-  with-exec --args=/usr/bin/xcodebuild,-version stdout
+dagger mac setup --xcode 16.4
 ```
 
 The [Xcode module](https://github.com/dagger/apple/tree/xcode-dev/xcode) reads `.xcode-version` in the project. Its `xcodeVersion` setting takes precedence. For test execution it prepares the [iOS simulator runtime](https://developer.apple.com/documentation/xcode/downloading-and-installing-additional-xcode-components) with `withSystemExec` before adding the test products. Changes to the project can reuse that snapshot. Each test batch starts from an independent copy.

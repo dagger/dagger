@@ -6,10 +6,12 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -63,7 +65,8 @@ func (m machine) resolveCua(ctx context.Context, req *Requirements) (machine, er
 	} else {
 		release, ok := managedXcodeReleases[version]
 		if !ok {
-			return machine{}, status.Errorf(codes.NotFound, "no automatic download for Xcode %q. Select a supported release or configure machines.xcode on the VM host", version)
+			versions := strings.Join(slices.Sorted(maps.Keys(managedXcodeReleases)), ", ")
+			return machine{}, status.Errorf(codes.NotFound, "no automatic download for Xcode %q. Choose one of %s or configure machines.xcode on the VM host", version, versions)
 		}
 		// Of the two managed images, only Sequoia supports Xcode 16
 		// and only Tahoe supports Xcode 26.

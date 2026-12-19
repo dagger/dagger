@@ -18828,6 +18828,7 @@ class Query(Root):
         mac_os_version: str | None = "",
         xcode_version: str | None = "",
         provider: MacProvider | None = None,
+        exclusive: bool | None = False,
     ) -> MacContainer:
         """Create an empty native macOS workspace. Dagger acquires a matching VM
         when an operation needs it.
@@ -18850,12 +18851,16 @@ class Query(Root):
             Use this trusted VM provider instead of the client default. It
             receives the workspace, commands, and any secrets and nested
             session access you give them.
+        exclusive:
+            Run each command in a private VM. This does not grant administrator
+            privileges or retain VM changes between commands.
         """
         _args = [
             Arg("arch", arch, ""),
             Arg("macOSVersion", mac_os_version, ""),
             Arg("xcodeVersion", xcode_version, ""),
             Arg("provider", provider, None),
+            Arg("exclusive", exclusive, False),
         ]
         _ctx = self._select("mac", _args)
         return MacContainer(_ctx)

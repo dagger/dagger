@@ -332,7 +332,9 @@ func macContainerExec(ctx context.Context, c *MacContainer, a MacContainerExecAr
 func (spec MacWorkspaceSpec) canShareMacContainerMachine(machine *Mac, hasSystemState bool) bool {
 	// A lazy checkpoint can cover the VM recipe. Only the resolved lease can
 	// confirm that no changes remain to replay.
-	return !spec.CaptureMachine && !spec.AsRoot && len(spec.SecretNames) == 0 &&
+	// Only an explicit exclusive request sets this on the original recipe.
+	// Resolution also requires private VM support for shared candidates.
+	return !machine.Requirements.PrivateMachine && !spec.CaptureMachine && !spec.AsRoot && len(spec.SecretNames) == 0 &&
 		(hasSystemState || !machine.HasSystemChanges()) && !path.IsAbs(spec.Action.Workdir)
 }
 

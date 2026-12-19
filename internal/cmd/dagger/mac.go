@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"dagger.io/dagger"
 	"dagger.io/dagger/core"
 	"github.com/dagger/dagger/engine/client"
 	"github.com/spf13/cobra"
@@ -34,8 +35,52 @@ func newMacCommand() *cobra.Command {
 	}
 	setCommandCapabilities(desktop, mayCallEngine, mayRenderPipeline)
 	cmd := &cobra.Command{Use: "mac", Short: "Use a native Mac", GroupID: "toolbox"}
-	cmd.AddCommand(desktop, newMachinePSCommand())
+	cmd.AddCommand(desktop, newMacSetupCommand(), newMachinePSCommand())
 	return cmd
+}
+
+func newMacSetupCommand() *cobra.Command {
+	var version string
+	cmd := &cobra.Command{
+		Use:     "setup",
+		Short:   "Prepare and test a macOS VM on this Mac",
+		Long:    "Run this command on the Mac that will provide VMs. To install Xcode in the VM, specify its version and review the license in an interactive terminal.",
+		Example: "  dagger mac setup\n  dagger mac setup --xcode 16.4",
+		Args:    cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			if os.Getenv("DAGGER_MAC_HOST") != "" {
+				return errors.New("run setup on the Mac that provides VMs with DAGGER_MAC_HOST unset")
+			}
+			if runtime.GOOS != "darwin" || runtime.GOARCH != "arm64" || client.NestedSession() {
+				return errors.New("run setup directly on an Apple silicon Mac")
+			}
+			if cmd.Flags().Changed("xcode") && strings.TrimSpace(version) == "" {
+				return errors.New("specify an Xcode version, for example --xcode 16.4")
+			}
+			return withMachineEngine(cmd, func(ctx context.Context, dag *dagger.Client) error {
+				out, err := checkMacSetup(ctx, core.NewQuery(dag), version)
+				if err != nil {
+					return err
+				}
+				_, err = fmt.Fprintln(cmd.OutOrStdout(), strings.TrimSpace(out))
+				return err
+			})
+		},
+	}
+	cmd.Flags().StringVar(&version, "xcode", "", "Install and verify this Xcode version in the VM")
+	setCommandCapabilities(cmd, mayCallEngine, mayRenderPipeline)
+	return cmd
+}
+
+func checkMacSetup(ctx context.Context, dag *core.Query, version string) (string, error) {
+	args := []string{"/usr/bin/sw_vers"}
+	if version != "" {
+		args = []string{"/usr/bin/xcodebuild", "-version"}
+	}
+	// A cached command result cannot verify that the provider is ready on this Mac.
+	return dag.Mac(core.MacOpts{XcodeVersion: version}).WithExec(args, core.MacContainerWithExecOpts{
+		NoCache: true, DisableDaggerInDagger: true,
+	}).Stdout(ctx)
 }
 
 func openMacDesktop(cmd *cobra.Command) error {
