@@ -72,6 +72,7 @@ func (db *DB) addCall(digest string, decoded *callpbv1.Call) bool {
 	}
 	db.internCall(decoded)
 	db.Calls[db.internDigest(digest)] = decoded
+	db.forgetNamedShapes(digest)
 	for _, span := range db.Intervals[digest] {
 		// the call names the span as a blocker (blockerLabel)
 		db.noteRowWaitsChange(span)
