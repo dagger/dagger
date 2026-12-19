@@ -334,13 +334,26 @@ concurrency keys.
 
 A call whose request sets `CrossSessionJoin`, and whose concurrency key is its
 own session, may also join a run that another session started, so two sessions
-that ask for the same work at the same time run it once. Such a run is indexed
-by its recipe digest and by its e-graph term digest. A call joins it only if the
-cache finds nothing against it among what is known before the run ends: the
-call's session holds every session resource that the run's input results (as
-they are now) and the results its resolver borrowed through require, and, for a
-join by term, the run's term is still the call's own. That does not say that the
-run's result will be usable, which only the result tells.
+that ask for the same work at the same time run it once. `preselect` sets the
+field, next to the concurrency key, for every call of a field, so a cacheable
+call may join unless something keeps it with its session:
+
+- a field's cache hook clears the field (`Check.__run` does, because whether a
+  check passes is learned only when it ends, and a failed check returns a
+  result bound to its session);
+- a hook extends the concurrency key beyond the session ID, as a module function
+  called on an agent's behalf does (`agentConcurrencyKey`), so the call joins
+  only calls with that key;
+- the call is not cached (`DoNotCache`), which runs inline and joins no run, or
+  it reads an item of a list (`ListItem`).
+
+A run that takes joins is indexed by its recipe digest and by its e-graph term
+digest. A call joins it only if the cache finds nothing against it among what is
+known before the run ends: the call's session holds every session resource that
+the run's input results (as they are now) and the results its resolver borrowed
+through require, and, for a join by term, the run's term is still the call's
+own. That does not say that the run's result will be usable, which only the
+result tells.
 
 The run belongs to the session that started it (its producer session), so it
 goes on, publishes and is released on that session's behalf even when other

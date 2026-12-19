@@ -112,6 +112,10 @@ func generatedSDK(check *core.Check) (*core.WorkspaceSDK, bool) {
 }
 
 func (s checksSchema) cachePolicy(ctx context.Context, check dagql.ObjectResult[*core.Check], _ struct{}, req *dagql.CallRequest) error {
+	// A check's outcome is learned only when it ends, and a failed check
+	// returns a result bound to its session, so another session may not join
+	// the run of a check that will fail.
+	req.CrossSessionJoin = false
 	req.TTL = check.Self().CacheTTL
 	req.DoNotCache = check.Self().Completed
 	if check.Self().Completed {
