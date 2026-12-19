@@ -17,6 +17,10 @@ message Command {
   map<string, string> env = 4;
   int32 timeout_seconds = 5;
   bool overlay = 6;
+  repeated Listener listeners = 7;
+  bool terminal = 8;
+  string nested_client_id = 9;
+  string nested_token = 10;
 }
 
 message Plan {
@@ -34,9 +38,28 @@ message Input {
   Plan plan = 1;
   uint32 step = 2;
   bytes data = 3;
+  bool uploaded = 4;
+  Bridge bridge = 5;
 }
 
 message Output {
   Result result = 1;
   bytes data = 2;
+  Bridge bridge = 3;
+}
+
+// A service has a private loopback address in the disposable guest. The
+// engine retains its real destination and validates each stream index.
+message Listener {
+  repeated string names = 1;
+  uint32 port = 2;
+  uint32 address = 3;
+}
+
+// One connection per live command. Carry HTTP/2 over this ordered byte
+// stream so independent service connections get individual flow control.
+message Bridge {
+  uint32 step = 1;
+  bytes data = 2;
+  bool end = 3;
 }

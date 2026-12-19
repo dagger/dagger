@@ -6,6 +6,7 @@ Use `windows(exclusive: true)` to run a command sequence alone in a disposable W
 |---|---|---|
 | `windows().withExec(...)` | Reusable | New standard user per sequence |
 | `windows(exclusive: true).withExec(...)` | Private | New standard user |
+| A bound service, terminal or nested Dagger session | Private | Standard user by default |
 | `withSystemExec(...)` anywhere in the sequence | Private | Administrator for that command only |
 
 The provider checks the account before each command. It denies system commands by default. Only use this preview for mutually trusted builds. A standard user can still leave state outside the workspace.
@@ -84,11 +85,42 @@ result := dag.Windows(dag.WindowsOpts{Exclusive: true}).
     File("result.txt")
 ```
 
+## Connect to a service
+
+Bind a Dagger service to a name. This example uses a service that listens on TCP port 8080.
+
+```go
+out, err := dag.Windows().
+    WithServiceBinding("api", api).
+    WithExec([]string{"powershell.exe", "-NoProfile", "-Command",
+        `(New-Object Net.WebClient).DownloadString("http://api:8080/health")`}).
+    Stdout(ctx)
+```
+
+Use `withServiceEndpointVariable` if a tool needs an address in an environment variable. For a new request to a live service, set `noCache: true` on the command.
+
+## Open a terminal
+
+Run this query from an interactive client.
+
+```graphql
+{
+  windows {
+    terminal(cmd: ["powershell.exe", "-NoProfile"]) { id }
+  }
+}
+```
+
+The terminal opens a private VM with a copy of the workspace. It keeps the service bindings and omits secret variables. Dagger discards your edits when you exit.
+
+Set `experimentalPrivilegedNesting: true` on `withExec`, `withSystemExec` or `terminal` to give that command the Windows CLI and access to the parent Dagger session. Only use this option for trusted commands.
+
 ## Limits
 
 - Use paths relative to the workspace. Transfer regular files and directories only. Each transfer has a 512 MiB limit, including archive headers.
 - Only the final command returns standard output. If it exceeds 1 MiB, the sequence fails.
-- The provider uses Cua and QEMU. Guest networking is off. The prototype runs commands directly in the guest. It does not use the Buildbarn benchmark runner.
+- The provider uses Cua and QEMU. The provider has no external network. The relay connects only to bound TCP services and the optional Dagger session. The prototype runs commands directly in the guest. It does not use the Buildbarn benchmark runner.
 - Commands in one sequence share a workspace. `stdout`, `file`, `directory` and `sync` use the same result in the client session. Set `noCache: true` to request a fresh run. There is no persistent VM snapshot.
 - The provider runs one reusable VM and at most one private VM at a time. It discards a private VM after use. A failed command also discards the reusable VM if it ran there.
-- The live test needs an offline provider with `-allow-system`. Set `DAGGER_TEST_WINDOWS_SOCKET` to the socket path and run `go test ./core/schema -run '^TestWindows(Container|Workspace)Live$' -count=1 -v` on Linux.
+- To test services, terminal output and nested client registration, set `DAGGER_TEST_WINDOWS_SOCKET` and run `go test ./cmd/windows-provider -run TestWindowsRelayLive -count=1 -v` on Linux.
+- The workspace test needs an offline provider with `-allow-system`. Set `DAGGER_TEST_WINDOWS_SOCKET` to the socket path and run `go test ./core/schema -run '^TestWindows(Container|Workspace)Live$' -count=1 -v` on Linux.

@@ -24579,6 +24579,34 @@ func (r *WindowsContainer) Sync() *WindowsContainer {
 	}
 }
 
+// WindowsContainerTerminalOpts contains options for WindowsContainer.Terminal
+type WindowsContainerTerminalOpts struct {
+	// Install the Windows CLI and connect this command to a nested Dagger session in a private VM.
+	ExperimentalPrivilegedNesting bool
+
+	Cmd []string
+}
+
+// Open a standard-user console in a private VM with the current workspace. Omit secret variables and discard changes on exit.
+func (r *WindowsContainer) Terminal(opts ...WindowsContainerTerminalOpts) *WindowsContainer {
+	q := r.query.Select("terminal")
+	for i := len(opts) - 1; i >= 0; i-- {
+		// `experimentalPrivilegedNesting` optional argument
+		if !querybuilder.IsZeroValue(opts[i].ExperimentalPrivilegedNesting) {
+			q = q.Arg("experimentalPrivilegedNesting", opts[i].ExperimentalPrivilegedNesting)
+		}
+		// `cmd` optional argument
+		if !querybuilder.IsZeroValue(opts[i].Cmd) {
+			q = q.Arg("cmd", opts[i].Cmd)
+		}
+	}
+
+	return &WindowsContainer{
+		query:     q,
+		refetchID: r.refetchID,
+	}
+}
+
 // Copy a directory into the Windows workspace.
 func (r *WindowsContainer) WithDirectory(path string, directory *Directory) *WindowsContainer {
 	assertNotNil("directory", directory)
@@ -24606,6 +24634,8 @@ func (r *WindowsContainer) WithEnvVariable(name string, value string) *WindowsCo
 
 // WindowsContainerWithExecOpts contains options for WindowsContainer.WithExec
 type WindowsContainerWithExecOpts struct {
+	// Install the Windows CLI and connect this command to a nested Dagger session in a private VM.
+	ExperimentalPrivilegedNesting bool
 	// Command timeout in seconds. Zero selects 1800 seconds. Maximum 7200.
 	TimeoutSeconds int
 	// Run a fresh sequence even if this client already evaluated it.
@@ -24617,6 +24647,10 @@ func (r *WindowsContainer) WithExec(args []string, opts ...WindowsContainerWithE
 	q := r.query.Select("withExec")
 	refetchID := r.refetchID
 	for i := len(opts) - 1; i >= 0; i-- {
+		// `experimentalPrivilegedNesting` optional argument
+		if !querybuilder.IsZeroValue(opts[i].ExperimentalPrivilegedNesting) {
+			q = q.Arg("experimentalPrivilegedNesting", opts[i].ExperimentalPrivilegedNesting)
+		}
 		// `timeoutSeconds` optional argument
 		if !querybuilder.IsZeroValue(opts[i].TimeoutSeconds) {
 			q = q.Arg("timeoutSeconds", opts[i].TimeoutSeconds)
@@ -24661,8 +24695,47 @@ func (r *WindowsContainer) WithSecretVariable(name string, secret *Secret) *Wind
 	}
 }
 
+// Bind a TCP service by name. Commands with services use a private Windows VM.
+func (r *WindowsContainer) WithServiceBinding(alias string, service *Service) *WindowsContainer {
+	assertNotNil("service", service)
+	q := r.query.Select("withServiceBinding")
+	q = q.Arg("alias", alias)
+	q = q.Arg("service", service)
+
+	return &WindowsContainer{
+		query:     q,
+		refetchID: r.refetchID,
+	}
+}
+
+// WindowsContainerWithServiceEndpointVariableOpts contains options for WindowsContainer.WithServiceEndpointVariable
+type WindowsContainerWithServiceEndpointVariableOpts struct {
+	Scheme string
+}
+
+// Set an environment variable to the address of a bound TCP service.
+func (r *WindowsContainer) WithServiceEndpointVariable(name string, alias string, port int, opts ...WindowsContainerWithServiceEndpointVariableOpts) *WindowsContainer {
+	q := r.query.Select("withServiceEndpointVariable")
+	for i := len(opts) - 1; i >= 0; i-- {
+		// `scheme` optional argument
+		if !querybuilder.IsZeroValue(opts[i].Scheme) {
+			q = q.Arg("scheme", opts[i].Scheme)
+		}
+	}
+	q = q.Arg("name", name)
+	q = q.Arg("alias", alias)
+	q = q.Arg("port", port)
+
+	return &WindowsContainer{
+		query:     q,
+		refetchID: r.refetchID,
+	}
+}
+
 // WindowsContainerWithSystemExecOpts contains options for WindowsContainer.WithSystemExec
 type WindowsContainerWithSystemExecOpts struct {
+	// Install the Windows CLI and connect this command to a nested Dagger session in a private VM.
+	ExperimentalPrivilegedNesting bool
 	// Command timeout in seconds. Zero selects 1800 seconds. Maximum 7200.
 	TimeoutSeconds int
 	// Run a fresh sequence even if this client already evaluated it.
@@ -24674,6 +24747,10 @@ func (r *WindowsContainer) WithSystemExec(args []string, opts ...WindowsContaine
 	q := r.query.Select("withSystemExec")
 	refetchID := r.refetchID
 	for i := len(opts) - 1; i >= 0; i-- {
+		// `experimentalPrivilegedNesting` optional argument
+		if !querybuilder.IsZeroValue(opts[i].ExperimentalPrivilegedNesting) {
+			q = q.Arg("experimentalPrivilegedNesting", opts[i].ExperimentalPrivilegedNesting)
+		}
 		// `timeoutSeconds` optional argument
 		if !querybuilder.IsZeroValue(opts[i].TimeoutSeconds) {
 			q = q.Arg("timeoutSeconds", opts[i].TimeoutSeconds)

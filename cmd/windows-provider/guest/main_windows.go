@@ -26,6 +26,9 @@ func main() {
 }
 
 func run() error {
+	if len(os.Args) > 1 && os.Args[1] == "console" {
+		return runConsole(os.Args[2:])
+	}
 	if len(os.Args) != 5 {
 		return fmt.Errorf("expected plan and command index")
 	}
@@ -34,12 +37,16 @@ func run() error {
 		return err
 	}
 	var step struct {
-		Env     map[string]string
-		Timeout int `json:"timeout_seconds"`
-		Workdir string
-		Overlay bool
-		Args    []string
-		System  bool
+		NestedClientID string `json:"nested_client_id"`
+		NestedToken    string `json:"nested_token"`
+		Listeners      []listener
+		Terminal       bool
+		Env            map[string]string
+		Timeout        int `json:"timeout_seconds"`
+		Workdir        string
+		Overlay        bool
+		Args           []string
+		System         bool
 	}
 	if err := json.Unmarshal(data, &step); err != nil {
 		return err
@@ -101,6 +108,29 @@ func run() error {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(step.Timeout)*time.Second)
 	defer cancel()
+	if step.NestedClientID != "" {
+		step.Listeners = append(step.Listeners, listener{})
+	}
+	if len(step.Listeners) > 0 || step.Terminal {
+		client, err := connectHost(ctx, step.Listeners)
+		if err != nil {
+			return err
+		}
+		defer client.Close()
+		if step.NestedClientID != "" {
+			closeHelper, err := startNested(ctx, step.NestedClientID, step.NestedToken)
+			if err != nil {
+				return err
+			}
+			defer closeHelper()
+		}
+		if step.Terminal {
+			if step.System {
+				return fmt.Errorf("an interactive terminal must use a standard account")
+			}
+			return terminal(ctx, client, step.Args)
+		}
+	}
 	cmd := exec.CommandContext(ctx, step.Args[0], step.Args[1:]...)
 	cmd.WaitDelay = 5 * time.Second
 	stderr := capture.New(2048)

@@ -73,7 +73,7 @@ type windowsTestServer struct {
 }
 
 func (s *windowsTestServer) Engine(context.Context) (*engineutil.Client, error) {
-	return &engineutil.Client{Opts: &engineutil.Opts{GetWindowsProvisioningClient: func(context.Context) (windowsvm.ProviderClient, error) { return s.provider, nil }}}, nil
+	return &engineutil.Client{Opts: &engineutil.Opts{GetWindowsProvisioningClient: func(context.Context, bool) (windowsvm.ProviderClient, error) { return s.provider, nil }}}, nil
 }
 func windowsTestQuery(t *testing.T, provider windowsvm.ProviderServer) func(string) string {
 	t.Helper()
@@ -223,4 +223,40 @@ func TestWindowsWorkspaceLive(t *testing.T) {
 	data := query(`{windows{withWorkdir(path:"src"){withDirectory(path:".",directory:"` + src.Directory.WithNewFile.ID + `"){withEnvVariable(name:"GUEST",value:"Windows"){withExec(args:["cmd.exe","/c","type input.txt > result.txt && echo %GUEST%>>result.txt"]){withExec(args:["cmd.exe","/c","type result.txt"]){stdout file(path:"result.txt"){contents} directory(path:"."){entries}}}}}}}}`)
 	require.Contains(t, data, `"contents":"from LinuxWindows\r\n"`)
 	require.Contains(t, data, `"stdout":"from LinuxWindows\r\n"`)
+}
+
+// Keep the common execution surface aligned when new Mac operations land.
+func TestWindowsContainerOperations(t *testing.T) {
+	ctx := t.Context()
+	cache, err := dagql.NewCache(ctx, "", nil, nil)
+	require.NoError(t, err)
+	defer cache.Close(context.Background())
+	ctx = dagql.ContextWithCache(ctx, cache)
+	ctx = engine.ContextWithClientMetadata(ctx, &engine.ClientMetadata{ClientID: "test", SessionID: "test"})
+	srv := &currentTypeDefsTestServer{}
+	base, err := NewCoreSchemaBase(ctx, srv)
+	require.NoError(t, err)
+	dag, err := base.Fork(ctx, core.NewRoot(srv), "v1.0.0")
+	require.NoError(t, err)
+	data, err := getSchemaJSON(nil, nil, "v1.0.0", dag)
+	require.NoError(t, err)
+	types := decodeSchemaResponse(t, data).Schema.Types
+	mac, win := types.Get("MacContainer"), types.Get("WindowsContainer")
+	require.NotNil(t, mac)
+	require.NotNil(t, win)
+	for _, field := range mac.Fields {
+		if field.Name == "desktop" {
+			continue
+		} // Cua's desktop belongs to the administrator.
+		target := schemaField(win, field.Name)
+		require.NotNil(t, target, "missing WindowsContainer.%s", field.Name)
+		for _, arg := range field.Args {
+			name := arg.Name
+			if name == "disableDaggerInDagger" {
+				name = "experimentalPrivilegedNesting"
+			} // Windows opts in.
+			actual := schemaArgument(t, target, name)
+			require.Equal(t, arg.TypeRef, actual.TypeRef, "%s.%s", field.Name, name)
+		}
+	}
 }

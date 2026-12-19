@@ -62,6 +62,17 @@ try {
         } elseif (!$plan.exclusive) {
             throw 'System commands require a private VM'
         }
+        $hostsFile = "$env:WINDIR\System32\drivers\etc\hosts"
+        $listeners = $plan.commands[$i].listeners
+        if ($listeners) {
+            if (!$plan.exclusive) { throw 'Services require a private VM' }
+            $original = [IO.File]::ReadAllBytes($hostsFile)
+            foreach ($listener in $listeners) {
+                $names = $listener.names -join ' '
+                if ($names -notmatch '^[a-zA-Z0-9. -]+$') { throw 'Invalid service name' }
+                [IO.File]::AppendAllText($hostsFile, "`r`n127.77.0.$([int]$listener.address) $names`r`n")
+            }
+        }
         $process = Start-Process @options
         $null = $process.Handle
         $process.WaitForExit()
@@ -69,11 +80,13 @@ try {
             throw "Command $i failed. $(Get-Content "$root\$i.err" -Raw)"
         }
         $process.Dispose()
+        if ($listeners) { [IO.File]::WriteAllBytes($hostsFile, $original) }
         Remove-Item -LiteralPath "$root\$i.json" -Force
         if ($plan.commands[$i].overlay) { Remove-Item -LiteralPath "$root\$i.tar" -Force }
     }
     $last = $plan.commands.Count - 1
-    $data = [string](Get-Content "$root\$last.out" -Raw)
+    if ($plan.commands[$last].terminal) { return }
+    $data = [IO.File]::ReadAllText("$root\$last.out")
     Write-Output "result=$($data.Trim())"
 } finally {
     # Any cleanup failure makes the provider discard the VM.

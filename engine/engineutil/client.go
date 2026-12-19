@@ -100,7 +100,7 @@ type Opts struct {
 	GetRegistryResolver  func(context.Context) (*serverresolver.Resolver, error)
 	// GetMacProvisioningClient uses the held execution scope and its Mac route.
 	GetMacProvisioningClient     func(context.Context, string) (mac.Client, error)
-	GetWindowsProvisioningClient func(context.Context) (windowsvm.ProviderClient, error)
+	GetWindowsProvisioningClient func(context.Context, bool) (windowsvm.ProviderClient, error)
 
 	Interactive        bool
 	InteractiveCommand []string

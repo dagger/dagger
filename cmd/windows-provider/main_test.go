@@ -88,3 +88,20 @@ func TestWindowsCommandInputsLive(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "ok", strings.TrimSpace(string(res.Stdout)))
 }
+
+func TestWindowsLiveCommandsRequirePrivateVM(t *testing.T) {
+	p := &provider{}
+	cmd := &windowsvm.Command{Args: []string{"cmd.exe"}, Terminal: true}
+	plan := &windowsvm.Plan{Commands: []*windowsvm.Command{cmd}}
+	private, err := p.placement(plan)
+	require.NoError(t, err)
+	require.True(t, private)
+	cmd.Terminal = false
+	cmd.Listeners = []*windowsvm.Listener{{Address: 1, Port: 8080, Names: []string{"app.example"}}}
+	private, err = p.placement(plan)
+	require.NoError(t, err)
+	require.True(t, private)
+	cmd.Listeners[0].Names = []string{"invalid\r\n127.0.0.1 other"}
+	_, err = p.placement(plan)
+	require.Equal(t, codes.InvalidArgument, status.Code(err))
+}

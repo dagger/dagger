@@ -18,12 +18,13 @@ import (
 // macProvisioningRoute is a sealed link to the client that started the
 // nested execution. Cross-session links also end with the exec endpoint.
 type macProvisioningRoute struct {
-	parent         *clientRecord
-	done           <-chan struct{}
-	authority      string
-	used           *atomic.Bool
-	disabled       bool
-	nativeAncestor bool
+	parent          *clientRecord
+	done            <-chan struct{}
+	authority       string
+	used            *atomic.Bool
+	disabled        bool
+	nativeAncestor  bool
+	windowsAncestor bool
 }
 
 func (srv *Server) newMacProvisioningRoute(ctx context.Context) (*macProvisioningRoute, error) {
@@ -35,7 +36,8 @@ func (srv *Server) newMacProvisioningRoute(ctx context.Context) (*macProvisionin
 		parent:    parent.clientRecord,
 		authority: parent.cacheMacProvisioningAuthority(),
 		used:      engine.NestedMacUse(ctx), disabled: engine.InheritedMacProvisioningDisabled(ctx),
-		nativeAncestor: engine.HasNativeMacAncestor(ctx) || parent.macProvisioningParent != nil && parent.macProvisioningParent.nativeAncestor,
+		windowsAncestor: engine.HasNativeWindowsAncestor(ctx) || parent.macProvisioningParent != nil && parent.macProvisioningParent.windowsAncestor,
+		nativeAncestor:  engine.HasNativeMacAncestor(ctx) || parent.macProvisioningParent != nil && parent.macProvisioningParent.nativeAncestor,
 	}
 	if route.disabled {
 		route.authority = ""
@@ -95,10 +97,13 @@ func (srv *Server) macProvisioningClient(ctx context.Context, method string) (ma
 	return mac.NewTracingMachinesClient(conn, native), nil
 }
 
-func (srv *Server) windowsProvisioningClient(ctx context.Context) (windowsvm.ProviderClient, error) {
-	conn, _, err := srv.vmProvisioningConn(ctx, windowsvm.Provider_Run_FullMethodName, errors.New("select a Windows provider with --windows-provider"))
+func (srv *Server) windowsProvisioningClient(ctx context.Context, private bool) (windowsvm.ProviderClient, error) {
+	conn, nested, err := srv.vmProvisioningConn(ctx, windowsvm.Provider_Run_FullMethodName, errors.New("select a Windows provider with --windows-provider"))
 	if err != nil {
 		return nil, err
+	}
+	if nested && private {
+		return nil, status.Error(codes.FailedPrecondition, "the parent command already holds the private Windows VM")
 	}
 	return windowsvm.NewProviderClient(conn), nil
 }
@@ -142,6 +147,9 @@ func (srv *Server) vmProvisioningConn(ctx context.Context, method string, missin
 	conn := caller.Conn()
 	if conn == nil {
 		return nil, false, fmt.Errorf("VM provisioning client %q has no attachable connection", source.clientID)
+	}
+	if method == windowsvm.Provider_Run_FullMethodName {
+		return conn, inherited && route.windowsAncestor, nil
 	}
 	return conn, inherited && route.nativeAncestor, nil
 }

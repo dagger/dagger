@@ -45,6 +45,9 @@ func (p *provider) Run(s windowsvm.Provider_RunServer) error {
 		if err != nil {
 			return err
 		}
+		if f.Uploaded {
+			break
+		}
 		i := int(f.Step)
 		if f.Plan != nil || i < current || i >= len(plan.Commands) || !plan.Commands[i].Overlay || len(f.Data) == 0 {
 			return errors.New("invalid Windows input step")
@@ -75,7 +78,7 @@ func (p *provider) Run(s windowsvm.Provider_RunServer) error {
 		}
 		dst = nil
 	}
-	result, err := p.execute(s.Context(), plan, dir)
+	result, err := p.execute(s.Context(), plan, dir, s)
 	if err != nil {
 		return err
 	}

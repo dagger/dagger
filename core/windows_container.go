@@ -14,6 +14,7 @@ import (
 
 	"github.com/containerd/containerd/v2/core/mount"
 	"github.com/dagger/dagger/dagql"
+	"github.com/dagger/dagger/engine/engineutil"
 	"github.com/dagger/dagger/engine/session/windowsvm"
 	"github.com/dagger/dagger/engine/session/windowsvm/workspace"
 	bkcache "github.com/dagger/dagger/engine/snapshots"
@@ -41,12 +42,15 @@ func (*WindowsProvider) DecodePersistedObject(ctx context.Context, dec *dagql.Pe
 // Each command captures only the changes since the previous command.
 // Secret values are resolved just before the provider call.
 type windowsInputs struct {
-	Workdir string
-	Env     map[string]string
-	Secrets map[string]dagql.ObjectResult[*Secret]
-	Overlay dagql.ObjectResult[*Directory]
+	Services  ServiceBindings
+	Endpoints map[string]WindowsEndpoint
+	Workdir   string
+	Env       map[string]string
+	Secrets   map[string]dagql.ObjectResult[*Secret]
+	Overlay   dagql.ObjectResult[*Directory]
 }
 type windowsStep struct {
+	nested bool
 	windowsInputs
 	args    []string
 	system  bool
@@ -68,7 +72,7 @@ func (*WindowsContainer) TypeDescription() string {
 }
 func (c *WindowsContainer) HasCommands() bool { return len(c.steps) > 0 }
 
-func (c *WindowsContainer) WithCommand(args []string, system bool, timeout int) (*WindowsContainer, error) {
+func (c *WindowsContainer) WithCommand(args []string, system bool, timeout int, nested bool) (*WindowsContainer, error) {
 	if len(args) == 0 || args[0] == "" {
 		return nil, errors.New("specify a Windows executable")
 	}
@@ -81,8 +85,8 @@ func (c *WindowsContainer) WithCommand(args []string, system bool, timeout int) 
 		return nil, errors.New("Windows timeout must be between 0 and 7200 seconds")
 	}
 	next := *c
-	next.Exclusive = c.Exclusive || system
-	next.steps = append(slices.Clip(c.steps), windowsStep{windowsInputs: c.windowsInputs, args: slices.Clone(args), system: system, timeout: timeout})
+	next.Exclusive = c.Exclusive || system || nested || len(c.Services) > 0
+	next.steps = append(slices.Clip(c.steps), windowsStep{nested: nested, windowsInputs: c.windowsInputs, args: slices.Clone(args), system: system, timeout: timeout})
 	next.Overlay = dagql.ObjectResult[*Directory]{}
 	return &next, nil
 }
@@ -94,6 +98,12 @@ func (c *WindowsContainer) AttachDependencyResults(_ context.Context, _ dagql.An
 	inputs := func(i *windowsInputs) error {
 		if err := attachMacInput(&i.Overlay, &deps, attach); err != nil {
 			return err
+		}
+		i.Services = slices.Clone(i.Services)
+		for idx := range i.Services {
+			if err := attachMacInput(&i.Services[idx].Service, &deps, attach); err != nil {
+				return err
+			}
 		}
 		i.Secrets = maps.Clone(i.Secrets)
 		for _, name := range slices.Sorted(maps.Keys(i.Secrets)) {
@@ -138,7 +148,7 @@ func (c *WindowsContainer) withProvider(ctx context.Context, fn func(context.Con
 	if bk == nil || bk.GetWindowsProvisioningClient == nil {
 		return errors.New("Windows requires an attached client")
 	}
-	provider, err := bk.GetWindowsProvisioningClient(ctx)
+	provider, err := bk.GetWindowsProvisioningClient(ctx, c.Exclusive)
 	if err != nil {
 		return err
 	}
@@ -163,10 +173,19 @@ func (w windowsUpload) Write(b []byte) (int, error) {
 	return sent, nil
 }
 
-func (c *WindowsContainer) execute(ctx context.Context, client windowsvm.ProviderClient, root string) error {
-	plan := &windowsvm.Plan{Exclusive: c.Exclusive, ExportWorkspace: true, WindowsVersion: c.Version}
+func (c *WindowsContainer) execute(ctx context.Context, client windowsvm.ProviderClient, root string, term *engineutil.TerminalClient) (rerr error) {
+	ctx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+	defer func() {
+		if cause := context.Cause(ctx); cause != nil {
+			rerr = cause
+		}
+	}()
+	plan := &windowsvm.Plan{Exclusive: c.Exclusive, ExportWorkspace: term == nil, WindowsVersion: c.Version}
 	var secrets []string
-	for _, step := range c.steps {
+	live := false
+	relays := make([]windowsRelay, len(c.steps))
+	for idx, step := range c.steps {
 		cmd := &windowsvm.Command{Args: step.args, System: step.system, Workdir: step.Workdir, TimeoutSeconds: int32(step.timeout), Overlay: step.Overlay.Self() != nil, Env: maps.Clone(step.Env)}
 		for name, secret := range step.Secrets {
 			value, err := secret.Self().Plaintext(ctx)
@@ -184,7 +203,36 @@ func (c *WindowsContainer) execute(ctx context.Context, client windowsvm.Provide
 				secrets = append(secrets, string(value))
 			}
 		}
+		detach, err := step.startServices(ctx, cmd, &relays[idx], cancel)
+		if err != nil {
+			return err
+		}
+		defer detach()
+		if term != nil {
+			cmd.Terminal = true
+			relays[idx].terminal = term
+		}
+		if step.nested {
+			dial, session, err := startNativeSession(ctx, "windows")
+			if err != nil {
+				return err
+			}
+			defer session.close()
+			cmd.NestedClientId = session.clientID
+			cmd.NestedToken = session.token
+			secrets = append(secrets, session.token)
+			relays[idx].routes = append(relays[idx].routes, dial)
+			live = true
+		}
+		live = live || cmd.Terminal || len(cmd.Listeners) > 0
 		plan.Commands = append(plan.Commands, cmd)
+	}
+	if len(secrets) > 0 {
+		defer func() {
+			if rerr != nil {
+				rerr = errors.New("Windows command with secret variables failed")
+			}
+		}()
 	}
 	stream, err := client.Run(ctx)
 	if err != nil {
@@ -203,18 +251,42 @@ func (c *WindowsContainer) execute(ctx context.Context, client windowsvm.Provide
 			return err
 		}
 	}
+	if live {
+		if err := stream.Send(&windowsvm.Input{Uploaded: true}); err != nil {
+			return err
+		}
+		for idx, cmd := range plan.Commands {
+			if !cmd.Terminal && cmd.NestedClientId == "" && len(cmd.Listeners) == 0 {
+				continue
+			}
+			frame, err := stream.Recv()
+			if err != nil {
+				return err
+			}
+			if frame.Bridge == nil || int(frame.Bridge.Step) != idx {
+				return errors.New("Windows provider does not support this live command")
+			}
+			if err := windowsvm.ServeCommand(ctx, stream, uint32(idx), relays[idx]); err != nil {
+				return err
+			}
+		}
+	}
 	if err := stream.CloseSend(); err != nil {
 		return err
 	}
 	first, err := stream.Recv()
 	if err != nil {
-		if len(secrets) > 0 {
-			return errors.New("Windows command with secret variables failed")
-		}
 		return err
 	}
 	if first.Result == nil || len(first.Data) > 0 {
 		return errors.New("missing Windows result")
+	}
+	if term != nil {
+		_, err := stream.Recv()
+		if err == io.EOF {
+			return nil
+		}
+		return err
 	}
 	stdout := redactWindowsOutput(string(first.Result.Stdout), secrets)
 	if err := os.WriteFile(filepath.Join(root, "stdout"), []byte(stdout), 0600); err != nil {
@@ -273,7 +345,9 @@ func (c *WindowsContainer) Run(ctx context.Context) (*Directory, error) {
 	}
 	defer ref.Release(context.WithoutCancel(ctx))
 	err = MountRef(ctx, ref, func(root string, _ *mount.Mount) error {
-		return c.withProvider(ctx, func(ctx context.Context, client windowsvm.ProviderClient) error { return c.execute(ctx, client, root) })
+		return c.withProvider(ctx, func(ctx context.Context, client windowsvm.ProviderClient) error {
+			return c.execute(ctx, client, root, nil)
+		})
 	})
 	if err != nil {
 		return nil, fmt.Errorf("run Windows sequence: %w", err)

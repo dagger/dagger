@@ -8,6 +8,7 @@ import (
 
 	"github.com/dagger/dagger/core"
 	"github.com/dagger/dagger/dagql"
+	"github.com/dagger/dagger/engine/session/mac"
 	"github.com/dagger/dagger/engine/session/sockets"
 	"github.com/dagger/dagger/engine/session/windowsvm/workspace"
 )
@@ -20,9 +21,10 @@ type windowsArgs struct {
 	Provider       dagql.Optional[core.WindowsProviderID]
 }
 type windowsExecArgs struct {
-	Args           []string
-	NoCache        bool `default:"false"`
-	TimeoutSeconds int  `default:"0"`
+	ExperimentalPrivilegedNesting bool `default:"false"`
+	Args                          []string
+	NoCache                       bool `default:"false"`
+	TimeoutSeconds                int  `default:"0"`
 }
 
 func (*windowsSchema) Install(srv *dagql.Server) {
@@ -63,16 +65,17 @@ func (*windowsSchema) Install(srv *dagql.Server) {
 		}).WithInput(dagql.PerCallInput).Doc("The dedicated execution socket of a local Windows provider."),
 	}.Install(srv)
 	execArgs := []dagql.Argument{
+		dagql.Arg("experimentalPrivilegedNesting").Doc("Install the Windows CLI and connect this command to a nested Dagger session in a private VM."),
 		dagql.Arg("args").Doc("Executable and arguments. Use an explicit shell for pipes and redirection."),
 		dagql.Arg("timeoutSeconds").Doc("Command timeout in seconds. Zero selects 1800 seconds. Maximum 7200."),
 		dagql.Arg("noCache").Doc("Run a fresh sequence even if this client already evaluated it."),
 	}
 	dagql.Fields[*core.WindowsContainer]{
 		dagql.Func("withExec", func(_ context.Context, c *core.WindowsContainer, a windowsExecArgs) (*core.WindowsContainer, error) {
-			return c.WithCommand(a.Args, false, a.TimeoutSeconds)
+			return c.WithCommand(a.Args, false, a.TimeoutSeconds, a.ExperimentalPrivilegedNesting)
 		}).WithInput(dagql.PerCallWhen("noCache", dagql.PerClientInput)).Doc("Run a command as a standard Windows user.").Args(execArgs...),
 		dagql.Func("withSystemExec", func(_ context.Context, c *core.WindowsContainer, a windowsExecArgs) (*core.WindowsContainer, error) {
-			return c.WithCommand(a.Args, true, a.TimeoutSeconds)
+			return c.WithCommand(a.Args, true, a.TimeoutSeconds, a.ExperimentalPrivilegedNesting)
 		}).WithInput(dagql.PerCallWhen("noCache", dagql.PerClientInput)).Doc("Run this command as administrator in a private VM. The provider must allow system commands.").Args(execArgs...),
 		dagql.Func("withWorkdir", func(ctx context.Context, c *core.WindowsContainer, a struct{ Path string }) (*core.WindowsContainer, error) {
 			p, err := workspace.Path(c.Workdir, a.Path)
@@ -125,6 +128,42 @@ func (*windowsSchema) Install(srv *dagql.Server) {
 			cp.Secrets[a.Name] = secret
 			return cp, nil
 		}).Doc("Pass a secret as an environment variable to subsequent commands on the trusted provider."),
+		dagql.Func("withServiceBinding", func(ctx context.Context, c *core.WindowsContainer, a containerWithServiceBindingArgs) (*core.WindowsContainer, error) {
+			service, err := a.Service.Load(ctx, dagql.CurrentDagqlServer(ctx))
+			if err != nil {
+				return nil, err
+			}
+			return c.WithServiceBinding(ctx, service, a.Alias)
+		}).Doc("Bind a TCP service by name. Commands with services use a private Windows VM."),
+		dagql.Func("withServiceEndpointVariable", func(_ context.Context, c *core.WindowsContainer, a struct {
+			Name, Alias string
+			Port        int
+			Scheme      string `default:""`
+		}) (*core.WindowsContainer, error) {
+			if !mac.ValidServiceAlias(a.Alias) || a.Port < 1 || a.Port > 65535 || a.Scheme != "" && !macEndpointScheme.MatchString(a.Scheme) {
+				return nil, errors.New("invalid Windows service endpoint")
+			}
+			cp, err := windowsVariable(c, a.Name)
+			if err != nil {
+				return nil, err
+			}
+			cp.Endpoints[a.Name] = core.WindowsEndpoint{Alias: strings.ToLower(a.Alias), Port: a.Port, Scheme: a.Scheme}
+			return cp, nil
+		}).Doc("Set an environment variable to the address of a bound TCP service."),
+		dagql.NodeFunc("terminal", func(ctx context.Context, c dagql.ObjectResult[*core.WindowsContainer], a struct {
+			Cmd                           []string `default:"[]"`
+			ExperimentalPrivilegedNesting bool     `default:"false"`
+		}) (dagql.ObjectResult[*core.WindowsContainer], error) {
+			id, err := c.ID()
+			if err != nil {
+				return c, err
+			}
+			dir, err := windowsWorkspace(ctx, c)
+			if err != nil {
+				return c, err
+			}
+			return c, c.Self().Terminal(ctx, id, dir, a.Cmd, a.ExperimentalPrivilegedNesting)
+		}).DoNotCache("Interactive Windows session").NotReplayable("Requires an active terminal.").Doc("Open a standard-user console in a private VM with the current workspace. Omit secret variables and discard changes on exit.").Args(execArgs[0]),
 		dagql.NodeFunc("__windowsAction", windowsAction).WithInput(dagql.PerClientInput, core.MacExecutionParentInput).NotReplayable("Needs the client's Windows provider.").PassthroughTelemetry(),
 		dagql.NodeFunc("sync", func(ctx context.Context, c dagql.ObjectResult[*core.WindowsContainer], _ struct{}) (dagql.ObjectResult[*core.WindowsContainer], error) {
 			if !c.Self().HasCommands() {
@@ -172,6 +211,15 @@ func windowsVariable(c *core.WindowsContainer, name string) (*core.WindowsContai
 		return nil, errors.New("invalid environment variable name")
 	}
 	cp := *c
+	cp.Endpoints = maps.Clone(c.Endpoints)
+	if cp.Endpoints == nil {
+		cp.Endpoints = map[string]core.WindowsEndpoint{}
+	}
+	for key := range cp.Endpoints {
+		if strings.EqualFold(key, name) {
+			delete(cp.Endpoints, key)
+		}
+	}
 	cp.Env = maps.Clone(c.Env)
 	if cp.Env == nil {
 		cp.Env = map[string]string{}

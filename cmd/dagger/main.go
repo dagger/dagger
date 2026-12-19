@@ -16,7 +16,7 @@ import (
 )
 
 func main() {
-	if len(os.Args) == 2 && os.Args[1] == "internal-mac-session" {
+	if len(os.Args) == 2 && (os.Args[1] == "internal-mac-session" || os.Args[1] == "internal-vm-session") {
 		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGHUP, syscall.SIGTERM)
 		defer stop()
 		ctx = telemetry.Propagator.Extract(ctx, telemetry.NewEnvCarrier(true))

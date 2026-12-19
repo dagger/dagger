@@ -31,7 +31,12 @@ func (c *Client) StartNativeNestedClient(ctx context.Context, md *engine.ClientM
 		_ = listener.Close()
 		return nil, nil, fmt.Errorf("expect native nested client attachables: %w", err)
 	}
-	registrationCtx, cancelRegistration := context.WithCancel(engine.WithNativeMacAncestor(ctx))
+	if md.ClientHostname == "windows" {
+		ctx = engine.WithNativeWindowsAncestor(ctx)
+	} else {
+		ctx = engine.WithNativeMacAncestor(ctx)
+	}
+	registrationCtx, cancelRegistration := context.WithCancel(ctx)
 	// Requests must acquire their own scope in ServeHTTPToNestedClient. Only
 	// transport registration may use the enclosing caller's held scope.
 	serveCtx, cancelHTTP := context.WithCancel(context.Background())
@@ -72,7 +77,7 @@ func (c *Client) StartNativeNestedClient(ctx context.Context, md *engine.ClientM
 			if helperRegistration {
 				// Serving this request ends when the helper's upgraded connection
 				// closes. Wake attachables waiters even if the command is still live.
-				defer fail(errors.New("the Mac nested Dagger session helper disconnected"))
+				defer fail(errors.New("the nested Dagger session helper disconnected"))
 			}
 			transport, requestMD, status, err := transports.transportForRequest(req)
 			if err != nil {

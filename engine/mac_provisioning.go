@@ -5,6 +5,19 @@ import (
 	"sync/atomic"
 )
 
+type nativeWindowsAncestorKey struct{}
+
+// WithNativeWindowsAncestor marks a transport whose caller holds the
+// provider's private Windows VM until the nested call returns.
+func WithNativeWindowsAncestor(ctx context.Context) context.Context {
+	return context.WithValue(ctx, nativeWindowsAncestorKey{}, true)
+}
+
+func HasNativeWindowsAncestor(ctx context.Context) bool {
+	v, _ := ctx.Value(nativeWindowsAncestorKey{}).(bool)
+	return v
+}
+
 type nativeMacAncestorKey struct{}
 
 // WithNativeMacAncestor marks transport registration for a nested Mac client.

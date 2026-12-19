@@ -13,5 +13,5 @@ RUN curl --fail --location --retry 3 --silent --show-error \
     && rm /tmp/cua.tar.gz \
     && cua --version
 WORKDIR /opt/windows
-COPY provider step.exe status.ps1 run.ps1 ./
+COPY provider dagger.exe step.exe status.ps1 run.ps1 ./
 ENTRYPOINT ["/opt/windows/provider"]

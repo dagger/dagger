@@ -149,7 +149,7 @@ func (p *windowsSocket) Execute(ctx context.Context, plan *windowsvm.Plan) (*win
 	return windowsvm.NewProviderClient(cc).Execute(ctx, plan)
 }
 
-// Both ends of Run send the request in full before the first response.
+// Live commands relay service and terminal traffic while Run is in progress.
 func (p *windowsSocket) Run(in windowsvm.Provider_RunServer) error {
 	ctx, cancel := context.WithCancel(in.Context())
 	defer cancel()
@@ -162,23 +162,21 @@ func (p *windowsSocket) Run(in windowsvm.Provider_RunServer) error {
 	if err != nil {
 		return err
 	}
-	for {
-		frame, err := in.Recv()
-		if err == io.EOF {
-			break
+	go func() {
+		defer out.CloseSend()
+		for {
+			f, err := in.Recv()
+			if err != nil {
+				if err != io.EOF {
+					cancel()
+				}
+				return
+			}
+			if err := out.Send(f); err != nil {
+				return
+			}
 		}
-		if err != nil {
-			return err
-		}
-		if err := out.Send(frame); err == io.EOF {
-			break
-		} else if err != nil {
-			return err
-		}
-	}
-	if err := out.CloseSend(); err != nil {
-		return err
-	}
+	}()
 	for {
 		frame, err := out.Recv()
 		if err == io.EOF {

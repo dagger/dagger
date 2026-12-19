@@ -2,6 +2,7 @@ package client
 
 import (
 	"context"
+	"io"
 	"net"
 	"os"
 	"path/filepath"
@@ -136,6 +137,17 @@ func TestDefaultProviderWindows(t *testing.T) {
 	result, err := windowsvm.NewProviderClient(cc).Execute(ctx, &windowsvm.Plan{Exclusive: true, Commands: []*windowsvm.Command{{Args: []string{"whoami"}}}})
 	require.NoError(t, err)
 	require.Equal(t, "ok", string(result.Stdout))
+	stream, err := windowsvm.NewProviderClient(cc).Run(ctx)
+	require.NoError(t, err)
+	for i := range 2 {
+		require.NoError(t, stream.Send(&windowsvm.Input{Bridge: &windowsvm.Bridge{Step: uint32(i)}}))
+		frame, err := stream.Recv()
+		require.NoError(t, err)
+		require.EqualValues(t, i, frame.Bridge.Step)
+	}
+	require.NoError(t, stream.CloseSend())
+	_, err = stream.Recv()
+	require.ErrorIs(t, err, io.EOF)
 	_, err = Connect(ctx, Params{DefaultProviders: c.DefaultProviders, HostPolicy: &HostPolicy{}})
 	require.ErrorContains(t, err, "host policy does not allow provider sockets")
 }
@@ -165,4 +177,21 @@ func TestWindowsLocalProviderAndOverride(t *testing.T) {
 	servers = sockets.HostProviders{}
 	c.configureWindows(servers)
 	require.Empty(t, servers)
+}
+
+// The normal socket proxy must keep both halves of a live session open.
+// A service can reply before the caller finishes sending the request.
+func (testWindowsBackend) Run(stream windowsvm.Provider_RunServer) error {
+	for {
+		f, err := stream.Recv()
+		if err == io.EOF {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if err := stream.Send(&windowsvm.Output{Bridge: f.Bridge}); err != nil {
+			return err
+		}
+	}
 }

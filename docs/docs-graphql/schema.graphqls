@@ -8561,6 +8561,11 @@ type WindowsContainer implements Node {
   """Run a command as a standard Windows user."""
   withExec(
     """
+    Install the Windows CLI and connect this command to a nested Dagger session in a private VM.
+    """
+    experimentalPrivilegedNesting: Boolean = false
+
+    """
     Executable and arguments. Use an explicit shell for pipes and redirection.
     """
     args: [String!]!
@@ -8576,6 +8581,11 @@ type WindowsContainer implements Node {
   Run this command as administrator in a private VM. The provider must allow system commands.
   """
   withSystemExec(
+    """
+    Install the Windows CLI and connect this command to a nested Dagger session in a private VM.
+    """
+    experimentalPrivilegedNesting: Boolean = false
+
     """
     Executable and arguments. Use an explicit shell for pipes and redirection.
     """
@@ -8606,6 +8616,27 @@ type WindowsContainer implements Node {
   Pass a secret as an environment variable to subsequent commands on the trusted provider.
   """
   withSecretVariable(name: String!, secret: ID! @expectedType(name: "Secret")): WindowsContainer!
+
+  """
+  Bind a TCP service by name. Commands with services use a private Windows VM.
+  """
+  withServiceBinding(alias: String!, service: ID! @expectedType(name: "Service")): WindowsContainer!
+
+  """Set an environment variable to the address of a bound TCP service."""
+  withServiceEndpointVariable(name: String!, alias: String!, port: Int!, scheme: String = ""): WindowsContainer!
+
+  """
+  Open a standard-user console in a private VM with the current workspace. Omit
+  secret variables and discard changes on exit.
+  """
+  terminal(
+    """
+    Install the Windows CLI and connect this command to a nested Dagger session in a private VM.
+    """
+    experimentalPrivilegedNesting: Boolean = false
+
+    cmd: [String!] = []
+  ): WindowsContainer!
 
   """Run the command sequence and wait for completion."""
   sync: WindowsContainer!

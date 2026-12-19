@@ -118,7 +118,10 @@ func (p *provider) placement(plan *windowsvm.Plan) (bool, error) {
 		if cmd.System && !p.allowSystem {
 			return false, status.Error(codes.PermissionDenied, "the Windows provider does not allow system commands")
 		}
-		private = private || cmd.System
+		if err := validateListeners(cmd); err != nil {
+			return false, err
+		}
+		private = private || cmd.System || liveCommand(cmd)
 	}
 	return private, nil
 }
@@ -127,9 +130,9 @@ func (p *provider) Execute(ctx context.Context, plan *windowsvm.Plan) (result *w
 	if plan.GetExportWorkspace() {
 		return nil, errors.New("use Run for Windows file transfer")
 	}
-	return p.execute(ctx, plan, "")
+	return p.execute(ctx, plan, "", nil)
 }
-func (p *provider) execute(ctx context.Context, plan *windowsvm.Plan, transfer string) (result *windowsvm.Result, err error) {
+func (p *provider) execute(ctx context.Context, plan *windowsvm.Plan, transfer string, stream windowsvm.Provider_RunServer) (result *windowsvm.Result, err error) {
 	private, err := p.placement(plan)
 	if err != nil {
 		return nil, err
@@ -175,7 +178,15 @@ func (p *provider) execute(ctx context.Context, plan *windowsvm.Plan, transfer s
 	}
 	vm := slot.name
 	log.Printf("execute vm=%s private=%t commands=%d", vm, private, len(plan.Commands))
-	return run(ctx, vm, &windowsvm.Plan{Exclusive: private, Commands: plan.Commands, ExportWorkspace: plan.ExportWorkspace, WindowsVersion: plan.WindowsVersion}, transfer)
+	for _, cmd := range plan.Commands {
+		if cmd.NestedClientId != "" {
+			if _, err := cua(ctx, "cp", "--local", filepath.Join(p.assets, "dagger.exe"), vm+`:C:\dgvm\dagger.exe`); err != nil {
+				return nil, fmt.Errorf("install the nested Windows CLI: %w", err)
+			}
+			break
+		}
+	}
+	return run(ctx, vm, &windowsvm.Plan{Exclusive: private, Commands: plan.Commands, ExportWorkspace: plan.ExportWorkspace, WindowsVersion: plan.WindowsVersion}, transfer, stream)
 }
 
 func cua(ctx context.Context, args ...string) (string, error) {
@@ -239,7 +250,7 @@ func remove(vm string) error {
 	return err
 }
 
-func run(ctx context.Context, vm string, plan *windowsvm.Plan, transfer string) (*windowsvm.Result, error) {
+func run(ctx context.Context, vm string, plan *windowsvm.Plan, transfer string, stream windowsvm.Provider_RunServer) (*windowsvm.Result, error) {
 	job := "dg" + strings.ToLower(rand.Text()[:12])
 	path := `C:\dgvm\` + job
 	if _, err := guest(ctx, vm, `powershell.exe -NoProfile -NonInteractive -File C:\dgvm\run.ps1 `+job+" -Prepare"); err != nil {
@@ -282,8 +293,10 @@ func run(ctx context.Context, vm string, plan *windowsvm.Plan, transfer string) 
 			return nil, err
 		}
 	}
-	deadline, _ := ctx.Deadline()
-	raw, err := cua(ctx, "exec", "--local", "--timeout", strconv.Itoa(max(1, int(time.Until(deadline).Seconds()))), vm, `powershell.exe -NoProfile -NonInteractive -File C:\dgvm\run.ps1 `+job)
+	raw, err := runWithBridge(ctx, vm, plan, stream, func(ctx context.Context) (string, error) {
+		deadline, _ := ctx.Deadline()
+		return cua(ctx, "exec", "--local", "--timeout", strconv.Itoa(max(1, int(time.Until(deadline).Seconds()))), vm, `powershell.exe -NoProfile -NonInteractive -File C:\dgvm\run.ps1 `+job)
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -294,6 +307,10 @@ func run(ctx context.Context, vm string, plan *windowsvm.Plan, transfer string) 
 		if _, err := guest(ctx, vm, `cmd.exe /c rmdir /s /q `+path); err != nil {
 			return nil, err
 		}
+	}
+	if plan.Commands[len(plan.Commands)-1].Terminal {
+		// ConPTY already delivered the output on the interactive stream.
+		return &windowsvm.Result{}, nil
 	}
 	encoded, ok := strings.CutPrefix(raw, "result=")
 	if !ok {
