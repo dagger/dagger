@@ -1,0 +1,62 @@
+# Only for trusted commands in a disposable guest. The caller supplies a
+# random directory name. No user command is interpolated into PowerShell.
+param([string]$JobName)
+$ErrorActionPreference = 'Stop'
+if ($JobName -notmatch '^dg[a-z0-9]{12}$') { throw 'Invalid job' }
+$root = "C:\dgvm\$JobName"
+$work = "$root\work"
+$plan = Get-Content "$root\plan.json" -Raw -Encoding UTF8 | ConvertFrom-Json
+$password = ConvertTo-SecureString ("aA1!" + [guid]::NewGuid().ToString('N')) -AsPlainText -Force
+$user = New-LocalUser -Name $JobName -Password $password
+try {
+    $group = Get-LocalGroup -SID 'S-1-5-32-545'
+    if (!(Get-LocalGroupMember -Group $group | Where-Object { $_.SID -eq $user.SID })) {
+        Add-LocalGroupMember -Group $group -Member $user
+    }
+    New-Item -Type Directory $work | Out-Null
+    $sid = "*$($user.SID)"
+    icacls.exe $work /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' "${sid}:(OI)(CI)M" | Out-Null
+    if ($LASTEXITCODE) { throw 'Cannot protect workspace' }
+    icacls.exe "$env:PUBLIC\Documents" /deny "${sid}:(WD,AD)" | Out-Null
+    if ($LASTEXITCODE) { throw 'Cannot protect Public Documents' }
+    for ($i=0; $i -lt $plan.commands.Count; $i++) {
+        $options = @{
+            FilePath = 'C:\dgvm\step.exe'
+            ArgumentList = "$root\plan.json $i"
+            WorkingDirectory = $work
+            RedirectStandardOutput = "$root\$i.out"
+            RedirectStandardError = "$root\$i.err"
+            PassThru = $true
+        }
+        if (!$plan.commands[$i].system) {
+            $options.Credential = [pscredential]::new("$env:COMPUTERNAME\$JobName",$password)
+            $options.LoadUserProfile = $true
+        } elseif (!$plan.exclusive) {
+            throw 'System commands require a private VM'
+        }
+        $process = Start-Process @options
+        $null = $process.Handle
+        $process.WaitForExit()
+        if ($process.ExitCode -ne 0) {
+            throw "Command $i failed. $(Get-Content "$root\$i.err" -Raw)"
+        }
+        $process.Dispose()
+    }
+    $last = $plan.commands.Count - 1
+    $data = [string](Get-Content "$root\$last.out" -Raw)
+    Write-Output "result=$($data.Trim())"
+} finally {
+    # Any cleanup failure makes the provider discard the VM.
+    $wait = [Diagnostics.Stopwatch]::StartNew()
+    do {
+        $profile = Get-CimInstance Win32_UserProfile -Filter "SID='$($user.SID.Value)'"
+        if (!$profile.Loaded) { break }
+        Start-Sleep -Milliseconds 100
+    } while ($wait.Elapsed.TotalSeconds -lt 10)
+    if ($profile.Loaded) { throw 'Profile still loaded' }
+    if ($profile) { Remove-CimInstance -InputObject $profile }
+    icacls.exe "$env:PUBLIC\Documents" /remove:d $sid | Out-Null
+    if ($LASTEXITCODE) { throw 'Cannot restore Public Documents' }
+    Remove-LocalUser -SID $user.SID
+    Remove-Item -LiteralPath $root -Recurse -Force
+}

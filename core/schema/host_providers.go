@@ -81,7 +81,7 @@ func hostProviderSocket(ctx context.Context, _ *core.Host, args struct {
 	Name       string
 	Configured bool `default:"false"`
 }) (result dagql.Result[*core.Socket], err error) {
-	if !slices.Contains(hostProviderNames, args.Name) {
+	if !slices.Contains(hostProviderNames, args.Name) && !(args.Configured && args.Name == sockets.Windows) {
 		return result, fmt.Errorf("unknown host provider %q", args.Name)
 	}
 	// Use the held scope even when workspace metadata points to another client.

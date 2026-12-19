@@ -7251,6 +7251,16 @@ type Query implements Node {
     exclusive: Boolean = false
   ): MacContainer!
 
+  """
+  Create an empty Windows workspace. The client selects the Windows provider.
+  """
+  windows(
+    """
+    Reserve a private VM for this command sequence. Commands keep their standard user privileges.
+    """
+    exclusive: Boolean = false
+  ): WindowsContainer!
+
   """Creates a file with the specified contents."""
   file(
     """
@@ -8523,6 +8533,37 @@ scalar Void
 type Volume implements Node {
   """A unique identifier for this Volume."""
   id: ID!
+}
+
+"""
+An experimental Windows workspace for trusted commands. Each evaluation runs the command sequence from the start.
+"""
+type WindowsContainer implements Node {
+  """A unique identifier for this WindowsContainer."""
+  id: ID!
+
+  """Run a command as a standard Windows user."""
+  withExec(
+    """
+    Executable and arguments. Use an explicit shell for pipes and redirection.
+    """
+    args: [String!]!
+  ): WindowsContainer!
+
+  """
+  Run this command as administrator in a private VM. The provider must allow system commands.
+  """
+  withSystemExec(
+    """
+    Executable and arguments. Use an explicit shell for pipes and redirection.
+    """
+    args: [String!]!
+  ): WindowsContainer!
+
+  """
+  Run the command sequence and return the last command's standard output.
+  """
+  stdout: String!
 }
 
 """

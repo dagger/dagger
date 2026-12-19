@@ -14,6 +14,7 @@ import (
 	"dagger.io/dagger/engineconn/streams"
 	"github.com/dagger/dagger/engine/client/secretprovider"
 	"github.com/dagger/dagger/engine/session/sockets"
+	"github.com/dagger/dagger/engine/session/windowsvm"
 	"google.golang.org/grpc"
 )
 
@@ -22,6 +23,7 @@ import (
 type DefaultProviders struct {
 	Secret       string `toml:"secret"`
 	Mac          string `toml:"mac"`
+	Windows      string `toml:"windows"`
 	GitAuth      string `toml:"git-auth"`
 	RegistryAuth string `toml:"registry-auth"`
 }
@@ -33,7 +35,7 @@ func (p DefaultProviders) Validate() error {
 	}
 
 	for _, item := range []struct{ name, address string }{
-		{"secret", address}, {"mac", p.Mac}, {"git-auth", p.GitAuth}, {"registry-auth", p.RegistryAuth},
+		{"secret", address}, {"mac", p.Mac}, {"windows", p.Windows}, {"git-auth", p.GitAuth}, {"registry-auth", p.RegistryAuth},
 	} {
 		if _, _, shared := sharedAddress(item.address); shared || item.address == "" {
 			continue
@@ -113,4 +115,28 @@ func (p *registryAuthSocket) GetRegistryCredential(ctx context.Context, req *str
 	}
 	defer cc.Close()
 	return streams.NewContainerRegistryAuthClient(cc).GetRegistryCredential(ctx, req)
+}
+
+// A configured Windows provider is an input only. Never re-export its socket.
+func (c *Client) configureWindows(providers sockets.HostProviders) {
+	if addr := c.DefaultProviders.Windows; addr != "" {
+		dial := c.providerDialer(addr, sockets.Windows)
+		providers[sockets.DefaultProviderURL(sockets.Windows)] = func(s *grpc.Server) {
+			windowsvm.RegisterProviderServer(s, &windowsSocket{dial: dial})
+		}
+	}
+}
+
+type windowsSocket struct {
+	windowsvm.UnimplementedProviderServer
+	dial providerDialer
+}
+
+func (p *windowsSocket) Execute(ctx context.Context, plan *windowsvm.Plan) (*windowsvm.Result, error) {
+	cc, err := p.dial.connect()
+	if err != nil {
+		return nil, err
+	}
+	defer cc.Close()
+	return windowsvm.NewProviderClient(cc).Execute(ctx, plan)
 }

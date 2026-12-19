@@ -22,6 +22,7 @@ func installProviderFlags(parent *pflag.FlagSet) {
 	flags := pflag.NewFlagSet(string(maySelectProviders), pflag.ContinueOnError)
 	flags.StringVar(&providerFlags.Secret, "secret-provider", "", "Resolve one secret scheme with a trusted provider (SCHEME=ADDRESS)")
 	flags.StringVar(&providerFlags.Mac, "mac-provider", "", "Run Mac commands on a trusted provider at `socket` (PEER::NAME, unix:///path or unencrypted tcp://host:port)")
+	flags.StringVar(&providerFlags.Windows, "windows-provider", "", "Run Windows commands on a trusted provider (PEER::NAME, unix:///path or unencrypted tcp://host:port)")
 	flags.StringVar(&providerFlags.GitAuth, "git-auth-provider", "", "Get Git HTTP credentials from a trusted `socket` (PEER::NAME, unix:///path or unencrypted tcp://host:port)")
 	flags.StringVar(&providerFlags.RegistryAuth, "registry-auth-provider", "", "Get registry credentials from a trusted `socket` (PEER::NAME, unix:///path or unencrypted tcp://host:port)")
 	setFlagSetCapabilities(flags, maySelectProviders)
@@ -43,10 +44,11 @@ func applyProviderDefaults(params *client.Params) error {
 	p := &params.DefaultProviders
 	p.Secret = cmp.Or(providerFlags.Secret, p.Secret, cfg.Secret)
 	p.Mac = cmp.Or(providerFlags.Mac, p.Mac, cfg.Mac)
+	p.Windows = cmp.Or(providerFlags.Windows, p.Windows, cfg.Windows)
 	p.GitAuth = cmp.Or(providerFlags.GitAuth, p.GitAuth, cfg.GitAuth)
 	p.RegistryAuth = cmp.Or(providerFlags.RegistryAuth, p.RegistryAuth, cfg.RegistryAuth)
 	scheme, secret, _ := strings.Cut(p.Secret, "=")
-	for _, addr := range []*string{&p.Mac, &p.GitAuth, &p.RegistryAuth, &secret} {
+	for _, addr := range []*string{&p.Mac, &p.Windows, &p.GitAuth, &p.RegistryAuth, &secret} {
 		if owner, name, ok := splitPeerAddress(*addr); ok {
 			id, err := clientidentity.ParsePeerID(owner)
 			if err != nil {
@@ -83,7 +85,7 @@ func readProviderDefaults(path string) (client.DefaultProviders, error) {
 	}
 	table, ok := doc.Get("providers").(*toml.Tree)
 	if !ok || toml.NewDecoder(strings.NewReader(table.String())).Strict(true).Decode(&p) != nil {
-		return p, errors.New("invalid [providers] in config.toml: expected mac, git-auth, registry-auth or secret")
+		return p, errors.New("invalid [providers] in config.toml: expected mac, windows, git-auth, registry-auth or secret")
 	}
 	return p, nil
 }

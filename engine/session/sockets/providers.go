@@ -11,6 +11,7 @@ import (
 const (
 	Secrets      = "secrets"
 	Mac          = "mac"
+	Windows      = "windows"
 	GitAuth      = "git-auth"
 	RegistryAuth = "registry-auth"
 )

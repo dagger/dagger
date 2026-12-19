@@ -220,6 +220,7 @@ func (m *CoreMod) Install(ctx context.Context, dag *dagql.Server, _ ...core.Inst
 		&querySchema{},
 		&directorySchema{},
 		&macSchema{},
+		&windowsSchema{},
 		&fileSchema{},
 		&gitSchema{},
 		&containerSchema{},

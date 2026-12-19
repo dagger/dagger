@@ -1,0 +1,22 @@
+syntax = "proto3";
+package dagger.windows;
+option go_package = "github.com/dagger/dagger/engine/session/windowsvm";
+
+// An execution owns the VM lease until all commands and cleanup finish.
+service Provider {
+  rpc Execute(Plan) returns (Result);
+}
+
+message Command {
+  repeated string args = 1;
+  bool system = 2;
+}
+
+message Plan {
+  bool exclusive = 1;
+  repeated Command commands = 2;
+}
+
+message Result {
+  bytes stdout = 1;
+}

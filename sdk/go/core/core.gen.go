@@ -21616,6 +21616,28 @@ func (r *Query) Version(ctx context.Context) (string, error) {
 	return response, q.Execute(ctx)
 }
 
+// WindowsOpts contains options for Query.Windows
+type WindowsOpts struct {
+	// Reserve a private VM for this command sequence. Commands keep their standard user privileges.
+	Exclusive bool
+}
+
+// Create an empty Windows workspace. The client selects the Windows provider.
+func (r *Query) Windows(opts ...WindowsOpts) *WindowsContainer {
+	q := r.query.Select("windows")
+	for i := len(opts) - 1; i >= 0; i-- {
+		// `exclusive` optional argument
+		if !querybuilder.IsZeroValue(opts[i].Exclusive) {
+			q = q.Arg("exclusive", opts[i].Exclusive)
+		}
+	}
+
+	return &WindowsContainer{
+		query:     q,
+		refetchID: r.refetchID,
+	}
+}
+
 // AsNode returns this Query as a Node.
 // This is a local type conversion — no GraphQL call.
 func (r *Query) AsNode() Node {
@@ -24395,6 +24417,131 @@ func (r *Volume) MarshalJSON() ([]byte, error) {
 // AsNode returns this Volume as a Node.
 // This is a local type conversion — no GraphQL call.
 func (r *Volume) AsNode() Node {
+	return &NodeClient{
+		query:     r.query,
+		refetchID: r.refetchID,
+	}
+}
+
+// An experimental Windows workspace for trusted commands. Each evaluation runs the command sequence from the start.
+type WindowsContainer struct {
+	query *querybuilder.Selection
+	// refetchID is set when this object is built through a field marked
+	// @reevaluate: it fetches its ID on every use, so each use evaluates that
+	// field again.
+	refetchID bool
+
+	id     *ID
+	stdout *string
+}
+type WithWindowsContainerFunc func(r *WindowsContainer) *WindowsContainer
+
+// With calls the provided function with current WindowsContainer.
+//
+// This is useful for reusability and readability by not breaking the calling chain.
+func (r *WindowsContainer) With(f WithWindowsContainerFunc) *WindowsContainer {
+	return f(r)
+}
+
+func (r *WindowsContainer) WithGraphQLQuery(q *querybuilder.Selection) *WindowsContainer {
+	return &WindowsContainer{
+		query: q,
+		// The query's origin is unknown: it may go through a field that
+		// must be reevaluated.
+		refetchID: true,
+	}
+}
+
+// withLoadedID is the WindowsContainer that q, a query of the node whose
+// ID is id, selects, knowing that ID (Loaded).
+func (r *WindowsContainer) withLoadedID(q *querybuilder.Selection, id ID) *WindowsContainer {
+	return &WindowsContainer{query: q, id: &id}
+}
+
+// A unique identifier for this WindowsContainer.
+func (r *WindowsContainer) ID(ctx context.Context) (ID, error) {
+	if r.id != nil {
+		return *r.id, nil
+	}
+	q := r.query.Select("id")
+
+	var response ID
+
+	q = q.Bind(&response)
+	if r.refetchID {
+		return response, q.Execute(ctx)
+	}
+	return memoizedID(ctx, r.query, func() (ID, error) {
+		err := q.Execute(ctx)
+		return response, err
+	})
+}
+
+// XXX_GraphQLType is an internal function. It returns the native GraphQL type name
+func (r *WindowsContainer) XXX_GraphQLType() string {
+	return "WindowsContainer"
+}
+
+// XXX_GraphQLIDType is an internal function. It returns the native GraphQL type name for the ID of this object
+func (r *WindowsContainer) XXX_GraphQLIDType() string {
+	return "ID"
+}
+
+// XXX_GraphQLID is an internal function. It returns the underlying type ID
+func (r *WindowsContainer) XXX_GraphQLID(ctx context.Context) (string, error) {
+	id, err := r.ID(ctx)
+	if err != nil {
+		return "", err
+	}
+	return string(id), nil
+}
+
+func (r *WindowsContainer) MarshalJSON() ([]byte, error) {
+	id, err := r.ID(marshalCtx)
+	if err != nil {
+		return nil, err
+	}
+	return json.Marshal(id)
+}
+
+// Run the command sequence and return the last command's standard output.
+func (r *WindowsContainer) Stdout(ctx context.Context) (string, error) {
+	if r.stdout != nil {
+		return *r.stdout, nil
+	}
+	q := r.query.Select("stdout")
+
+	var response string
+
+	q = q.Bind(&response)
+	return response, q.Execute(ctx)
+}
+
+// Run a command as a standard Windows user.
+func (r *WindowsContainer) WithExec(args []string) *WindowsContainer {
+	q := r.query.Select("withExec")
+	q = q.Arg("args", args)
+
+	return &WindowsContainer{
+		query:     q,
+		refetchID: r.refetchID,
+	}
+}
+
+// Run this command as administrator in a private VM. The provider must allow system commands.
+func (r *WindowsContainer) WithSystemExec(args []string) *WindowsContainer {
+	q := r.query.Select("withSystemExec")
+	q = q.Arg("args", args)
+
+	return &WindowsContainer{
+		query:     q,
+		refetchID: r.refetchID,
+	}
+}
+
+// AsNode returns this WindowsContainer as a Node.
+// This is a local type conversion — no GraphQL call.
+func (r *WindowsContainer) AsNode() Node {
 	return &NodeClient{
 		query:     r.query,
 		refetchID: r.refetchID,
@@ -30104,4 +30251,10 @@ func NewTypeDef() *TypeDef {
 func Version(ctx context.Context) (string, error) {
 	root := initRoot()
 	return root.Version(ctx)
+}
+
+// Create an empty Windows workspace. The client selects the Windows provider.
+func Windows(opts ...WindowsOpts) *WindowsContainer {
+	root := initRoot()
+	return root.Windows(opts...)
 }

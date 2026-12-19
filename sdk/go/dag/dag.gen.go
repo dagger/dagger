@@ -402,3 +402,10 @@ func TypeDef() *core.TypeDef {
 func Version(ctx context.Context) (string, error) {
 	return core.Version(ctx)
 }
+
+// Create an empty Windows workspace. The client selects the Windows provider.
+//
+// Deprecated: use dagger.io/dagger/core.Windows instead.
+func Windows(opts ...core.WindowsOpts) *core.WindowsContainer {
+	return core.Windows(opts...)
+}

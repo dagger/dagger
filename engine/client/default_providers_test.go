@@ -8,6 +8,8 @@ import (
 	"time"
 
 	"github.com/dagger/dagger/engine/session/mac"
+	"github.com/dagger/dagger/engine/session/sockets"
+	"github.com/dagger/dagger/engine/session/windowsvm"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -93,5 +95,45 @@ func TestSharedProviderAddress(t *testing.T) {
 		require.Error(t, DefaultProviders{Mac: address}.Validate())
 	}
 	_, err := Connect(t.Context(), Params{DefaultProviders: DefaultProviders{Mac: peer + "::studio"}, HostPolicy: &HostPolicy{}})
+	require.ErrorContains(t, err, "host policy does not allow provider sockets")
+}
+
+type testWindowsBackend struct {
+	windowsvm.UnimplementedProviderServer
+}
+
+func (testWindowsBackend) Execute(_ context.Context, p *windowsvm.Plan) (*windowsvm.Result, error) {
+	if !p.Exclusive || len(p.Commands) != 1 || p.Commands[0].System {
+		return nil, status.Error(codes.InvalidArgument, "wrong privileges or placement")
+	}
+	return &windowsvm.Result{Stdout: []byte("ok")}, nil
+}
+
+func TestDefaultProviderWindows(t *testing.T) {
+	t.Setenv("TMPDIR", "/tmp")
+	l, err := net.Listen("unix", filepath.Join(t.TempDir(), "windows.sock"))
+	require.NoError(t, err)
+	backend := grpc.NewServer()
+	windowsvm.RegisterProviderServer(backend, testWindowsBackend{})
+	go func() { _ = backend.Serve(l) }()
+	t.Cleanup(backend.Stop)
+	c := &Client{}
+	c.DefaultProviders.Windows = "unix://" + l.Addr().String()
+	servers := sockets.HostProviders{}
+	c.configureWindows(servers)
+	require.NotContains(t, servers, sockets.ProviderURL(sockets.Windows))
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	proxy := servers[sockets.DefaultProviderURL(sockets.Windows)]
+	require.NotNil(t, proxy)
+	cc, err := providerDialer(func(_ context.Context, _ string) (net.Conn, error) {
+		return sockets.DialHostProvider(ctx, proxy), nil
+	}).connect()
+	require.NoError(t, err)
+	defer cc.Close()
+	result, err := windowsvm.NewProviderClient(cc).Execute(ctx, &windowsvm.Plan{Exclusive: true, Commands: []*windowsvm.Command{{Args: []string{"whoami"}}}})
+	require.NoError(t, err)
+	require.Equal(t, "ok", string(result.Stdout))
+	_, err = Connect(ctx, Params{DefaultProviders: c.DefaultProviders, HostPolicy: &HostPolicy{}})
 	require.ErrorContains(t, err, "host policy does not allow provider sockets")
 }

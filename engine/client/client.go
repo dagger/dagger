@@ -882,6 +882,7 @@ func (c *Client) sessionAttachables(ctx context.Context) ([]SessionAttachable, e
 		streams.RegisterSecretProviderServer(s, sharedSecrets{allowed: c.SharedSecrets})
 	}
 	c.configureAuth(providers)
+	c.configureWindows(providers)
 	macProvider, localMac, err := mac.NewVMHostAttachable(trace.ContextWithSpan(c.internalCtx, trace.SpanFromContext(ctx)), c.clientMetadata().ClientStableID, c.Params.DesktopCredentials, c.Params.ConfirmXcode)
 	if err != nil {
 		return nil, err
