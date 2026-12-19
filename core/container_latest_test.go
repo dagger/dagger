@@ -66,6 +66,16 @@ func TestSelectLatestContainerTag(t *testing.T) {
 			want: "25.10",
 		},
 		{
+			name: "dated snapshot tag is ignored",
+			tags: []string{"3.25.0", "20261128"},
+			want: "3.25.0",
+		},
+		{
+			name: "only dated snapshot tags fall back to latest",
+			tags: []string{"20261128", "v20261129"},
+			want: "latest",
+		},
+		{
 			name: "only prereleases",
 			tags: []string{"edge", "v2.0.0-rc.1"},
 			want: "latest",
@@ -102,6 +112,7 @@ func TestValidateContainerLatestTag(t *testing.T) {
 		{name: "calver", tag: "24.04"},
 		{name: "latest fallback", tag: "latest"},
 		{name: "prerelease", tag: "v4.0.0-rc.1", wantErr: "not a stable semantic version"},
+		{name: "dated snapshot", tag: "20261128", wantErr: "not a semantic version"},
 		{name: "non-semver", tag: "edge", wantErr: "not a semantic version"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

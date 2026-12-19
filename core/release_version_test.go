@@ -83,6 +83,33 @@ func TestParseReleaseTagPreservesPrefixedName(t *testing.T) {
 	require.Equal(t, "v24.4.0", got.Semver.Canonical)
 }
 
+func TestParseReleaseTagRejectsEightDigitTag(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		version string
+		wantOK  bool
+	}{
+		{version: "20261128", wantOK: false},
+		{version: "v20261128", wantOK: false},
+		{version: "20261128-rc.1", wantOK: false},
+		{version: "2026.11.28", wantOK: true},
+		{version: "20261128.1", wantOK: true},
+		{version: "24.04", wantOK: true},
+		{version: "1234567", wantOK: true},
+		{version: "123456789", wantOK: true},
+	} {
+		t.Run(tc.version, func(t *testing.T) {
+			t.Parallel()
+			_, ok := parseReleaseTag(releaseTagCandidate{
+				Name:    tc.version,
+				Version: tc.version,
+			})
+			require.Equal(t, tc.wantOK, ok)
+		})
+	}
+}
+
 func TestPreferCanonicalGitReleaseTag(t *testing.T) {
 	t.Parallel()
 
