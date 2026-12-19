@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"strconv"
 
+	"github.com/dagger/dagger/cmd/windows-provider/internal/capture"
 	"golang.org/x/sys/windows"
 )
 
@@ -56,11 +57,21 @@ func run() error {
 		return fmt.Errorf("unexpected administrator privileges")
 	}
 	cmd := exec.Command(step.Args[0], step.Args[1:]...)
-	cmd.Stderr = os.Stderr
-	out, err := cmd.Output()
-	if err != nil {
-		return err
+	stderr := capture.New(2048)
+	cmd.Stderr = stderr
+	last := i == len(plan.Commands)-1
+	out := capture.New(capture.MaxOutput)
+	if last {
+		cmd.Stdout = out
 	}
-	fmt.Print(base64.StdEncoding.EncodeToString(out))
+	if err := cmd.Run(); err != nil {
+		return fmt.Errorf("%w: %s", err, stderr.String())
+	}
+	if out.Overflow {
+		return fmt.Errorf("Windows command stdout exceeds 1 MiB")
+	}
+	if last {
+		fmt.Print(base64.StdEncoding.EncodeToString(out.Bytes()))
+	}
 	return nil
 }

@@ -21,6 +21,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/dagger/dagger/cmd/windows-provider/internal/capture"
 	"github.com/dagger/dagger/engine/session/windowsvm"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -29,11 +30,32 @@ import (
 
 type provider struct {
 	windowsvm.UnimplementedProviderServer
-	disk, assets string
-	allowSystem  bool
-	shared       string
-	// Serialize work in each lane. A private command can run alongside a shared one.
-	sharedLane, privateLane chan struct{}
+	disk, assets    string
+	allowSystem     bool
+	shared, private vmSlot
+}
+
+// Keep ownership until Cua confirms removal. Never reuse a VM after a
+// failed job, an interrupted boot or a failed removal.
+type vmSlot struct {
+	busy     chan struct{}
+	name     string
+	retiring bool
+}
+
+func newSlot() vmSlot { return vmSlot{busy: make(chan struct{}, 1)} }
+
+func (slot *vmSlot) discard() error {
+	if slot.name == "" {
+		return nil
+	}
+	slot.retiring = true
+	if err := remove(slot.name); err != nil {
+		return fmt.Errorf("remove Windows VM %s before starting another: %w", slot.name, err)
+	}
+	slot.name = ""
+	slot.retiring = false
+	return nil
 }
 
 func main() {
@@ -63,7 +85,7 @@ func main() {
 	if err := os.Chmod(*socket, 0600); err != nil {
 		log.Fatal(err)
 	}
-	p := &provider{disk: *disk, assets: *assets, allowSystem: *allow, sharedLane: make(chan struct{}, 1), privateLane: make(chan struct{}, 1)}
+	p := &provider{disk: *disk, assets: *assets, allowSystem: *allow, shared: newSlot(), private: newSlot()}
 	s := grpc.NewServer(grpc.WaitForHandlers(true))
 	windowsvm.RegisterProviderServer(s, p)
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -74,10 +96,8 @@ func main() {
 		log.Print(err)
 	}
 	s.Stop()
-	if p.shared != "" {
-		if err := remove(p.shared); err != nil {
-			log.Print(err)
-		}
+	if err := errors.Join(p.shared.discard(), p.private.discard()); err != nil {
+		log.Print(err)
 	}
 }
 
@@ -106,50 +126,53 @@ func (p *provider) Execute(ctx context.Context, plan *windowsvm.Plan) (result *w
 	}
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Minute)
 	defer cancel()
-	lane := p.sharedLane
+	slot := &p.shared
 	if private {
-		lane = p.privateLane
+		slot = &p.private
 	}
 	select {
-	case lane <- struct{}{}:
-		defer func() { <-lane }()
+	case slot.busy <- struct{}{}:
+		defer func() { <-slot.busy }()
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	}
-	var vm string
-	if !private {
-		vm = p.shared
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
-	if vm == "" {
-		vm = "win-" + strings.ToLower(rand.Text()[:14])
-		if err := p.boot(ctx, vm); err != nil {
-			return nil, errors.Join(err, remove(vm))
-		}
-		if !private {
-			p.shared = vm
+	if slot.retiring {
+		if err := slot.discard(); err != nil {
+			return nil, err
 		}
 	}
 	defer func() {
 		if private || err != nil || ctx.Err() != nil {
-			if !private {
-				p.shared = ""
-			}
-			err = errors.Join(err, remove(vm))
+			err = errors.Join(err, slot.discard())
 		}
 	}()
+	if slot.name == "" {
+		slot.name = "win-" + strings.ToLower(rand.Text()[:14])
+		if err := p.boot(ctx, slot.name); err != nil {
+			return nil, err
+		}
+	}
+	vm := slot.name
 	log.Printf("execute vm=%s private=%t commands=%d", vm, private, len(plan.Commands))
 	return run(ctx, vm, &windowsvm.Plan{Exclusive: private, Commands: plan.Commands})
 }
 
 func cua(ctx context.Context, args ...string) (string, error) {
 	cmd := exec.CommandContext(ctx, "cua", append([]string{"sb"}, args...)...)
-	var stderr strings.Builder
-	cmd.Stderr = &stderr
-	out, err := cmd.Output()
-	if err != nil {
-		return "", fmt.Errorf("cua %s: %w: %.2048s", args[0], err, stderr.String())
+	// The guest returns standard output as Base64 with a short prefix.
+	out := capture.New(2 * capture.MaxOutput)
+	stderr := capture.New(2048)
+	cmd.Stdout, cmd.Stderr = out, stderr
+	if err := cmd.Run(); err != nil {
+		return "", fmt.Errorf("cua %s: %w: %s", args[0], err, stderr.String())
 	}
-	return strings.TrimSpace(string(out)), nil
+	if out.Overflow {
+		return "", errors.New("Cua response exceeded 2 MiB")
+	}
+	return strings.TrimSpace(out.String()), nil
 }
 
 func guest(ctx context.Context, vm, cmd string) (string, error) {

@@ -6,7 +6,11 @@ if ($JobName -notmatch '^dg[a-z0-9]{12}$') { throw 'Invalid job' }
 $root = "C:\dgvm\$JobName"
 $work = "$root\work"
 $plan = Get-Content "$root\plan.json" -Raw -Encoding UTF8 | ConvertFrom-Json
-$password = ConvertTo-SecureString ("aA1!" + [guid]::NewGuid().ToString('N')) -AsPlainText -Force
+$password = [System.Security.SecureString]::new()
+foreach ($character in ("aA1!" + [guid]::NewGuid().ToString('N')).ToCharArray()) {
+    $password.AppendChar($character)
+}
+$password.MakeReadOnly()
 $user = New-LocalUser -Name $JobName -Password $password
 try {
     $group = Get-LocalGroup -SID 'S-1-5-32-545'
@@ -49,12 +53,12 @@ try {
     # Any cleanup failure makes the provider discard the VM.
     $wait = [Diagnostics.Stopwatch]::StartNew()
     do {
-        $profile = Get-CimInstance Win32_UserProfile -Filter "SID='$($user.SID.Value)'"
-        if (!$profile.Loaded) { break }
+        $guestProfile = Get-CimInstance Win32_UserProfile -Filter "SID='$($user.SID.Value)'"
+        if (!$guestProfile.Loaded) { break }
         Start-Sleep -Milliseconds 100
     } while ($wait.Elapsed.TotalSeconds -lt 10)
-    if ($profile.Loaded) { throw 'Profile still loaded' }
-    if ($profile) { Remove-CimInstance -InputObject $profile }
+    if ($guestProfile.Loaded) { throw 'Profile still loaded' }
+    if ($guestProfile) { Remove-CimInstance -InputObject $guestProfile }
     icacls.exe "$env:PUBLIC\Documents" /remove:d $sid | Out-Null
     if ($LASTEXITCODE) { throw 'Cannot restore Public Documents' }
     Remove-LocalUser -SID $user.SID

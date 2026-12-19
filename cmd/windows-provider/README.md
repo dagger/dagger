@@ -12,7 +12,7 @@ The provider checks the account before each command. It denies system commands b
 
 ## Start the provider
 
-Use an x64 Linux host with Docker and KVM. Supply a Windows disk that you can use for two concurrent VMs. The provider checks activation at boot. It does not request a product key.
+Use an x64 Linux host with Docker, KVM and Go 1.27. Supply a Windows disk that you can use for two concurrent VMs. The provider checks activation at boot. It does not request a product key.
 
 The disk must have the Cua guest agent (`cua-spacesd`) running as an elevated local administrator and 64-bit Windows PowerShell 5.1 with the LocalAccounts module. We tested Windows Server 2022. Use a clean image without personal credentials.
 
@@ -45,7 +45,7 @@ dagger --windows-provider "unix://$HOME/.dagger-windows/windows.sock" -m core ap
 GRAPHQL
 ```
 
-In Go, use the generated core package.
+In a standalone Go client, use the generated core package.
 
 ```go
 import dag "dagger.io/dagger/core"
@@ -58,6 +58,8 @@ out, err := dag.Windows(dag.WindowsOpts{Exclusive: true}).
 
 ## Limits
 
+- Configure the provider on the client that runs the query. Nested modules do not inherit it. The host-providers service does not expose it.
+- Only the final command returns standard output. If it exceeds 1 MiB, the sequence fails.
 - The provider uses Cua and QEMU. Guest networking is off. The prototype runs commands directly in the guest. It does not use the Buildbarn benchmark runner.
 - Reading `stdout` runs the whole sequence from the start. Commands in one sequence share a workspace. There is no file export or VM snapshot between evaluations.
 - The provider runs one reusable VM and at most one private VM at a time. It discards a private VM after use. A failed command also discards the reusable VM if it ran there.
