@@ -529,6 +529,12 @@ func (cp *runCopier) postFrames(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("read the frames of copied calls: %w", err)
 	}
+	// As in step, whether the copy was cut is read after the read and before the
+	// post: the high-water mark above is taken after step's check, so a frame
+	// that the run emitted after it excluded the waiter can be among the rows.
+	if cp.c.cut.Load() {
+		return errRunCopyCut
+	}
 	cp.pendingAdded, cp.lastFrameHW = false, hw
 	cp.framesAsked += len(roots)
 	for _, digest := range missing {

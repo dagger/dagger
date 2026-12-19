@@ -259,6 +259,7 @@ func (e *runCopyEnv) copier() *runCopier {
 	e.t.Cleanup(func() { _ = db.Close() })
 	waiter := e.srv.daggerSessions["waiter"]
 	return &runCopier{
+		c:     &runCopy{},
 		db:    db,
 		trace: rcRunTrace.String(),
 		target: enginetel.CopyTarget{
@@ -625,6 +626,37 @@ func TestRunCopyDeliversAFrameThatReachesTheStoreAfterTheCallThatReferencesIt(t 
 	require.NoError(t, cp.postFrames(t.Context()))
 	require.Contains(t, e.deliveredFrames(), receiverDigest, "the receiver's frame reached the store after the call that references it")
 	require.Empty(t, cp.pending)
+}
+
+// A frame that reaches the run's store after the run cut the copy is not posted:
+// the run emitted it after it excluded the waiter, which may be what the waiter's
+// session must not see. step reads the cut after it reads the spans and the logs,
+// and the frames are read afterwards, from a newer mark of the store, so they are
+// read for the cut too.
+func TestRunCopyPostsNoFrameThatReachesTheStoreAfterTheCut(t *testing.T) {
+	e := newRunCopyEnv(t)
+	call, callBody, receiverBody, receiverDigest := rcFrame(t)
+	e.emit(rcSpan{id: trace.SpanID{0xe1}, parent: rcRunCall, name: "Container.from", ended: true, attrs: []attribute.KeyValue{
+		attribute.String(telemetry.DagCallAttr, base64.StdEncoding.EncodeToString(callBody)),
+		attribute.String(telemetry.DagDigestAttr, call.Digest),
+	}})
+	cp := e.copier()
+	cp.pending[call.Digest] = struct{}{}
+	cp.pendingAdded = true
+
+	// The call's frame is posted before the cut. The receiver's has not been
+	// emitted yet.
+	require.NoError(t, cp.postFrames(t.Context()))
+	require.Contains(t, e.deliveredFrames(), call.Digest)
+	require.NotContains(t, e.deliveredFrames(), receiverDigest)
+	require.Contains(t, cp.pending, receiverDigest)
+
+	// The run excludes the waiter, and then emits the receiver's frame.
+	cp.c.Cut()
+	e.payload(receiverBody, receiverDigest)
+	require.ErrorIs(t, cp.postFrames(t.Context()), errRunCopyCut)
+	require.NotContains(t, e.deliveredFrames(), receiverDigest, "the frame the run emitted after the cut is not posted")
+	require.Contains(t, cp.pending, receiverDigest, "and it stays unposted")
 }
 
 // A frame the store cannot serve is asked for again only when the rows that
