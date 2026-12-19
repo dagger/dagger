@@ -1,0 +1,12 @@
+kind: Changed
+body: |
+  Every `_DAGGER_ENGINE_SYSTEMENV_<NAME>` variable set on the engine now
+  reaches every container the engine runs as `<NAME>`, unless the container
+  sets the variable itself. Before, only containers that asked for a variable
+  got it, so containers built by module code missed settings such as
+  `GOPROXY` or `UV_DEFAULT_INDEX` that point at internal mirrors. The values
+  are read when each container runs and are not part of any cache key.
+time: 2026-12-01T12:00:00Z
+custom:
+  Author: suprjinx
+  PR: ""
