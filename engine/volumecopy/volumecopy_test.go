@@ -13,15 +13,19 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"runtime/pprof"
 	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 	"unsafe"
+	"weak"
 
+	"github.com/klauspost/compress/zstd"
 	"github.com/opencontainers/go-digest"
 	"github.com/stretchr/testify/require"
 	"github.com/zeebo/xxh3"
@@ -838,43 +842,77 @@ func TestFillCancelledWhileItWritesStopsAtTheNextFile(t *testing.T) {
 // A fill is idle only while it works and makes no progress. A fill that waits
 // for the pool's connections or memory behind other fills has not stalled,
 // and a long step of finishing the files is progress.
+//
+// Each subtest runs in a synctest bubble, with a pool of its own that its fill
+// measures time by. Time moves only while every goroutine waits, so the speed
+// of the host can neither make a fill that works idle, nor give an idle fill
+// more time.
 func TestFillIdleOnlyWhileWorking(t *testing.T) {
 	t.Parallel()
-	pool := NewPool(PoolOptions{Idle: 200 * time.Millisecond})
-	watch := func() (*fill, context.Context, func()) {
-		ctx, cancel := context.WithCancelCause(context.Background())
-		fl := &fill{p: pool, cancel: cancel}
-		fl.touch()
-		stop := fl.watch(ctx)
-		return fl, ctx, func() { stop(); cancel(nil) }
+	const idle = 200 * time.Millisecond
+	// watched runs check on a fill that has a watchdog.
+	watched := func(t *testing.T, check func(t *testing.T, fl *fill, ctx context.Context)) {
+		t.Helper()
+		synctest.Test(t, func(t *testing.T) {
+			pool := NewPool(PoolOptions{Idle: idle})
+			ctx, cancel := context.WithCancelCause(context.Background())
+			defer cancel(nil)
+			fl := &fill{p: pool, cancel: cancel}
+			fl.touch()
+			defer fl.watch(ctx)()
+			check(t, fl, ctx)
+		})
 	}
 	t.Run("waiting for the pool", func(t *testing.T) {
-		_, ctx, done := watch()
-		defer done()
-		time.Sleep(3 * pool.idle)
-		require.NoError(t, ctx.Err())
+		watched(t, func(t *testing.T, _ *fill, ctx context.Context) {
+			time.Sleep(3 * idle)
+			synctest.Wait()
+			require.NoError(t, ctx.Err())
+		})
 	})
 	t.Run("working with no progress", func(t *testing.T) {
-		fl, ctx, done := watch()
-		defer done()
-		fl.begin()
-		select {
-		case <-ctx.Done():
-			require.ErrorIs(t, context.Cause(ctx), errIdle)
-		case <-time.After(5 * time.Second):
-			t.Fatal("a fill that works and makes no progress is not stopped")
-		}
+		watched(t, func(t *testing.T, fl *fill, ctx context.Context) {
+			began := time.Now()
+			fl.begin()
+			select {
+			case <-ctx.Done():
+				require.ErrorIs(t, context.Cause(ctx), errIdle)
+				// The watchdog looks every quarter of the idle time, and stops the
+				// fill at the first look that finds it idle for longer than that.
+				stopped := time.Since(began)
+				require.Greater(t, stopped, idle)
+				require.LessOrEqual(t, stopped, idle+idle/4)
+			case <-time.After(5 * time.Second):
+				t.Fatal("a fill that works and makes no progress is not stopped")
+			}
+		})
 	})
 	t.Run("working with progress", func(t *testing.T) {
-		fl, ctx, done := watch()
-		defer done()
-		fl.begin()
-		for range 12 {
-			time.Sleep(50 * time.Millisecond)
-			fl.touch()
-		}
-		fl.end()
-		require.NoError(t, ctx.Err())
+		// The fill works for 600 ms, three times the idle time, and is touched
+		// every 50 ms, so the watchdog stops it only if it does not count a touch
+		// as progress.
+		watched(t, func(t *testing.T, fl *fill, ctx context.Context) {
+			fl.begin()
+			for range 12 {
+				time.Sleep(50 * time.Millisecond)
+				fl.touch()
+			}
+			fl.end()
+			synctest.Wait()
+			require.NoError(t, ctx.Err())
+		})
+	})
+	t.Run("working after waiting", func(t *testing.T) {
+		// A fill that has waited for longer than the idle time, and then begins
+		// to work, has just made progress: it is not idle for what it waited.
+		watched(t, func(t *testing.T, fl *fill, ctx context.Context) {
+			time.Sleep(idle + 50*time.Millisecond)
+			fl.begin()
+			time.Sleep(idle / 2)
+			fl.end()
+			synctest.Wait()
+			require.NoError(t, ctx.Err())
+		})
 	})
 }
 
@@ -905,6 +943,200 @@ func TestFillsShareAPool(t *testing.T) {
 		requireSameTree(t, fx.root, roots[i])
 	}
 	require.LessOrEqual(t, f.max.Load(), int64(3), "the fills share the pool's connections")
+}
+
+// packVolume saves a volume of n files of about 3 MiB, which are a pack each
+// as two of them don't share one, of random contents, which stay about as
+// large packed, or of text, which packs into a few KiB.
+func packVolume(t *testing.T, n int, random bool) (*Saved, string) {
+	t.Helper()
+	fx := newFixture(t)
+	for i := range n {
+		size := 3<<20 - i*17
+		var data []byte
+		if random {
+			data = fx.random(size)
+		} else {
+			data = fx.text(size)
+		}
+		fx.write(fmt.Sprintf("file%02d", i), data, 0o644, i)
+	}
+	pass()
+	return saveTree(t, fx.root, nil, nil)
+}
+
+// bufWatch is a Fetcher that keeps, for each pack the fill reads, how large
+// the pack is, how large the buffer it was read into is, and a weak pointer
+// to that buffer.
+type bufWatch struct {
+	Fetcher
+	manifest digest.Digest
+	mu       sync.Mutex
+	packs    []watchedBuf
+}
+
+type watchedBuf struct {
+	size, capacity int
+	buf            weak.Pointer[byte]
+}
+
+func (w *bufWatch) Fetch(ctx context.Context, obj Object, off int64, p []byte) error {
+	if obj.Digest != w.manifest && len(p) > 0 {
+		w.mu.Lock()
+		w.packs = append(w.packs, watchedBuf{size: len(p), capacity: cap(p), buf: weak.Make(unsafe.SliceData(p))})
+		w.mu.Unlock()
+	}
+	return w.Fetcher.Fetch(ctx, obj, off, p)
+}
+
+// fillWatched fills a volume of res on pool, and returns what its fetcher saw
+// of the packs' buffers.
+func fillWatched(t *testing.T, pool *Pool, res *Saved, dir string) *bufWatch {
+	t.Helper()
+	w := &bufWatch{Fetcher: &dirFetcher{dirs: []string{dir}}, manifest: res.Objects[0].Digest}
+	root := t.TempDir()
+	t.Cleanup(func() { makeWritable(root) })
+	_, err := pool.Fill(context.Background(), w, res.Objects, root)
+	require.NoError(t, err)
+	return w
+}
+
+// A pack takes of the pool's budget its own size, which is the size of the
+// buffer it is read into, and the whole budget when it is larger.
+func TestPoolChargesAPackItsSize(t *testing.T) {
+	t.Parallel()
+	pool := testPool()
+	require.Equal(t, int64(1), pool.charge(1))
+	require.Equal(t, int64(3<<20), pool.charge(3<<20))
+	require.Equal(t, int64(4<<20+100), pool.charge(4<<20+100), "a pack of 4 MiB that doesn't compress")
+	require.Equal(t, int64(8<<20), pool.charge(9<<20), "a pack larger than the budget takes all of it")
+}
+
+// A fill holds each pack in a buffer of the size the pack is charged of the
+// pool's budget, so that the pool holds for its packs what its budget says,
+// whatever the packs before it were. The pool here fills a volume of large
+// packs first, as an engine's fills before this one did, and then a volume of
+// small ones: the buffers of the large packs must not carry on to the small
+// ones, which would hold 3 MiB each for a charge of a few hundred bytes.
+func TestFillHoldsWhatItCharges(t *testing.T) {
+	t.Parallel()
+	// Both volumes are saved before the first fill, so that the collections
+	// they cause don't empty the pool between the fills.
+	large, largeDir := packVolume(t, 4, true)
+	small, smallDir := packVolume(t, 8, false)
+	pool := testPool()
+	fillWatched(t, pool, large, largeDir)
+	w := fillWatched(t, pool, small, smallDir)
+
+	require.Len(t, w.packs, 8, "a read for each pack")
+	for _, b := range w.packs {
+		require.Less(t, b.size, 1<<20, "the packs of the second volume are small")
+		require.Equal(t, pool.charge(int64(b.size)), int64(b.capacity), "the buffer of a pack of %d bytes", b.size)
+	}
+}
+
+// A pack is charged the budget its own size from before it is fetched until
+// its worker has unpacked it, and the budget is whole again once the fill
+// ends. The fetcher here probes the budget as the one pack is read: what is
+// left is the budget less the pack's size, to the byte.
+func TestFillChargesTheBudgetTheSizeOfEachPack(t *testing.T) {
+	t.Parallel()
+	res, dir := packVolume(t, 1, true)
+	pool := testPool()
+	probe := &budgetProbe{Fetcher: &dirFetcher{dirs: []string{dir}}, pool: pool, manifest: res.Objects[0].Digest}
+	root := t.TempDir()
+	t.Cleanup(func() { makeWritable(root) })
+	_, err := pool.Fill(context.Background(), probe, res.Objects, root)
+	require.NoError(t, err)
+
+	require.Equal(t, 1, probe.packs, "a read for the pack")
+	require.True(t, probe.leftFits, "the budget less the pack is free while the pack is read")
+	require.False(t, probe.morethanleft, "and a byte more is not")
+	require.True(t, pool.budget.TryAcquire(pool.budgetMax), "the whole budget is free once the fill ended")
+	pool.budget.Release(pool.budgetMax)
+}
+
+// budgetProbe is a Fetcher that tries the pool's budget as a pack is read.
+type budgetProbe struct {
+	Fetcher
+	pool     *Pool
+	manifest digest.Digest
+
+	mu                     sync.Mutex
+	packs                  int
+	leftFits, morethanleft bool
+}
+
+func (b *budgetProbe) Fetch(ctx context.Context, obj Object, off int64, p []byte) error {
+	if obj.Digest != b.manifest {
+		left := b.pool.budgetMax - int64(len(p))
+		fits := b.pool.budget.TryAcquire(left)
+		if fits {
+			b.pool.budget.Release(left)
+		}
+		more := b.pool.budget.TryAcquire(left + 1)
+		if more {
+			b.pool.budget.Release(left + 1)
+		}
+		b.mu.Lock()
+		b.packs++
+		b.leftFits, b.morethanleft = fits, more
+		b.mu.Unlock()
+	}
+	return b.Fetcher.Fetch(ctx, obj, off, p)
+}
+
+// Once a fill ends, the pool keeps no buffer of its packs that the collector
+// can't free, so that what the fill held is not held for the next fill, which
+// may need other sizes, or for none. The zstd decoders in the scratch pool
+// keep a reference to the pack they unpacked last until the pool drops them,
+// one pack for each decoder: that is the decoders' and is not what this test
+// is about, so it clears the scratch pool first.
+func TestFillLeavesNoPackBufferInThePool(t *testing.T) {
+	t.Parallel()
+	pool := testPool()
+	res, dir := packVolume(t, 4, true)
+	w := fillWatched(t, pool, res, dir)
+	require.Len(t, w.packs, 4, "a read for each pack")
+
+	pool.scratch = sync.Pool{}
+	runtime.GC()
+	for _, b := range w.packs {
+		require.Nil(t, b.buf.Value(), "the buffer of a pack of %d bytes, of %d, is held after the fill ended and a collection", b.size, b.capacity)
+	}
+	runtime.KeepAlive(pool)
+}
+
+// The zstd decoder of a worker keeps a reference to the pack it unpacked last,
+// until the pool drops it: a decoder holds no more than that one pack, however
+// many packs it unpacked. The pool here has one worker, and every pack is
+// unpacked by the one decoder the test made, which the test keeps alive. The
+// pack buffers are not what holds the pack, and the budget doesn't count it.
+func TestFillLeavesNoMoreThanAPackForADecoder(t *testing.T) {
+	t.Parallel()
+	dec, err := zstd.NewReader(nil, zstd.WithDecoderConcurrency(1), zstd.WithDecoderMaxMemory(4*PackRawMax))
+	require.NoError(t, err)
+	t.Cleanup(dec.Close)
+	sc := &scratch{dec: dec, raw: make([]byte, 0, PackRawMax)}
+	pool := NewPool(PoolOptions{Connections: 8, Workers: 1, InFlight: 8 << 20, Idle: 10 * time.Second})
+	pool.scratch.New = func() any { return sc }
+	res, dir := packVolume(t, 8, true)
+	w := fillWatched(t, pool, res, dir)
+	require.Len(t, w.packs, 8, "a read for each pack")
+
+	runtime.GC()
+	runtime.GC()
+	held, bytes := 0, 0
+	for _, b := range w.packs {
+		if b.buf.Value() != nil {
+			held++
+			bytes += b.capacity
+		}
+	}
+	t.Logf("%d of %d packs, %d bytes, are held by the one decoder", held, len(w.packs), bytes)
+	require.LessOrEqual(t, held, 1, "a pack for the decoder at most")
+	runtime.KeepAlive(sc)
+	runtime.KeepAlive(pool)
 }
 
 func TestManifest(t *testing.T) {
