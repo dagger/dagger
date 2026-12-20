@@ -7,8 +7,6 @@ import (
 	"log/slog"
 	"maps"
 	"slices"
-	"strconv"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -515,16 +513,19 @@ func (a *RemoteCacheAdapter) Stop(ctx context.Context) error {
 
 // logPartPrefetchCounts logs, as the engine stops, what fetching parts ahead
 // of use did over its life: the bytes it downloaded, the part an install then
-// used, the part released unread and the part still held unread, and its
-// jobs by outcome. The offers accepted for it, and the bytes downloaded and
-// used by tenth of the order they were accepted in, follow.
+// used, the part released unread and the part still held unread, and the
+// bytes installs downloaded themselves (demand), with or without prefetching.
+// Its jobs by outcome follow; the jobs of outcome "held" found every blob of
+// their lane held already.
+//
+// used / (used + demand) is an estimate of the share of the bytes installs
+// needed that prefetching had brought, for two reasons. A blob an install
+// downloads and a planned job then joins can count in both demand and used.
+// And demand counts the bytes the provider read, which for a pack is the
+// pack's, while used counts the blobs' sizes.
 func logPartPrefetchCounts(counts dagql.PartPrefetchCounts) {
-	fetched, used := make([]string, len(counts.ByTenth)), make([]string, len(counts.ByTenth))
-	for i, tenth := range counts.ByTenth {
-		fetched[i], used[i] = strconv.FormatInt(tenth.Fetched, 10), strconv.FormatInt(tenth.Used, 10)
-	}
 	args := []any{"fetched", counts.Fetched, "used", counts.Used, "unread", counts.Unread, "held", counts.Held,
-		"offers", counts.Offers, "fetched_by_tenth", strings.Join(fetched, ","), "used_by_tenth", strings.Join(used, ",")}
+		"demand", counts.Demand}
 	for _, outcome := range slices.Sorted(maps.Keys(counts.Jobs)) {
 		args = append(args, "jobs_"+outcome, counts.Jobs[outcome])
 	}

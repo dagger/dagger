@@ -1,7 +1,7 @@
 package dagql
 
 import (
-	"fmt"
+	"context"
 	"testing"
 	"time"
 
@@ -33,6 +33,7 @@ func TestPartPrefetchCountsFetchedThenUsed(t *testing.T) {
 	require.Equal(t, size, counts.Used, "the install used every fetched byte")
 	require.Zero(t, counts.Held)
 	require.Zero(t, counts.Unread)
+	require.Zero(t, counts.Demand, "the install downloaded nothing itself")
 }
 
 // The bytes of a blob no offer wants any more are released unread.
@@ -66,53 +67,84 @@ func TestPartPrefetchCountsReleasedAtClose(t *testing.T) {
 	require.Zero(t, counts.Held)
 }
 
-// The bytes fetched and used are split by where their offer sits in the
-// order offers were planned, in tenths: with ten offers, each its own tenth.
-func TestPartPrefetchCountsByOrderOfPlanning(t *testing.T) {
-	var chains []chainFixture
-	for i := range 10 {
-		chains = append(chains, newChainFixture(t, fmt.Sprintf("order%d", i)))
-	}
-	f := newExhaustionFixture(t, chains...)
-	f.cache.partPrefetchConfig = &partPrefetchConfig{largeBlob: 1, ttl: time.Hour}
-	t.Cleanup(f.cache.closePartPrefetch)
-	key, err := partAddressKey(f.address)
-	require.NoError(t, err)
-	var offers []*partOffer
-	for i, chain := range chains {
-		row := f.receiver
-		if i > 0 {
-			row = persistedListTestResult(t, f.ctx, f.cache, f.srv, fmt.Sprintf("order-row-%d", i), &transferTestValue{Text: "pending"})
-		}
-		f.planOffer(t, row, chain)
-		f.cache.egraphMu.Lock()
-		offers = append(offers, row.cacheSharedResult().partOfferLocked(key))
-		f.cache.egraphMu.Unlock()
-	}
-	p := f.cache.partPrefetcher.Load()
-	require.NotNil(t, p)
-	for _, i := range []int{0, 4, 9} {
-		p.mu.Lock()
-		job := p.jobs[partPrefetchJobKey{offer: offers[i]}]
-		p.mu.Unlock()
-		require.NotNil(t, job)
-		p.run(f.ctx, job)
-	}
-	// An install of the first offer's part uses its bytes.
-	f.cache.partPrefetchConsumed(f.ctx, chains[0].chain.Layers)
+// A job whose blobs are all held already has nothing to fetch and logs no
+// line, so the summary counts it, as "held".
+func TestPartPrefetchCountsJobsThatFindEveryBlobHeld(t *testing.T) {
+	f := newPrefetchFixture(t, true, nil)
+	require.Equal(t, "done", f.runJob(t).fields["outcome"])
+	second := f.donorOffer(t)
+	f.prefetch.run(context.Background(), f.job(t, second))
 
+	require.Len(t, f.logs.lines(t, "remote cache part prefetched"), 1, "the second job logged no line")
 	counts := f.cache.PartPrefetchCounts()
-	require.Equal(t, int64(10), counts.Offers)
-	for i, tenth := range counts.ByTenth {
-		switch i {
-		case 0:
-			require.Equal(t, PartPrefetchTenth{Fetched: chainBytes(chains[0]), Used: chainBytes(chains[0])}, tenth, "tenth %d", i+1)
-		case 4, 9:
-			require.Equal(t, PartPrefetchTenth{Fetched: chainBytes(chains[i])}, tenth, "tenth %d", i+1)
-		default:
-			require.Zero(t, tenth, "tenth %d", i+1)
-		}
+	require.Equal(t, map[string]int64{"done": 1, "held": 1}, counts.Jobs)
+	require.Equal(t, chainBytes(f.chain), counts.Fetched, "the second job fetched nothing")
+	for d, offers := range f.holdOffers() {
+		require.Contains(t, offers, second, "the held blob %s is for the second offer too", d)
 	}
+}
+
+// The bytes an install downloads itself are counted as demand, and whether
+// the plan named its offer is on its line, with prefetching never started or
+// started with nothing planned.
+func TestPartDemandCountsInstallDownloads(t *testing.T) {
+	check := func(t *testing.T, f *exhaustionFixture) {
+		t.Helper()
+		require.NoError(t, f.run())
+		require.True(t, f.installed())
+		installs := f.logs.lines(t, "remote cache part installed")
+		require.Len(t, installs, 1)
+		downloaded := installs[0].int(t, "bytes")
+		require.Positive(t, downloaded, "nothing was prefetched, so the install downloads the chain")
+		require.Equal(t, false, installs[0].fields["planned"])
+		counts := f.cache.PartPrefetchCounts()
+		require.Equal(t, downloaded, counts.Demand)
+		require.Zero(t, counts.Fetched)
+		require.Empty(t, counts.Jobs)
+	}
+	t.Run("prefetching never started", func(t *testing.T) {
+		chain := newChainFixture(t, "demand")
+		f := newExhaustionFixture(t, chain)
+		f.attach(t, f.receiver, exhaustionOffer(chain, "", true))
+		require.Nil(t, f.cache.partPrefetcher.Load())
+		check(t, f)
+	})
+	t.Run("the offer is not planned", func(t *testing.T) {
+		check(t, newUnplannedPrefetchFixture(t, true, nil).exhaustionFixture)
+	})
+}
+
+// An install reports whether the plan names the offer it was admitted with,
+// not the offer the row holds when its import starts.
+func TestPartInstallPlannedIsTheAdmittedOffer(t *testing.T) {
+	admit := func(t *testing.T, f *prefetchFixture) (*PartSourceLease, bool) {
+		t.Helper()
+		source, _, err := f.cache.scanPartSources(f.ctx, f.receiver, f.address, &PartDemandState{})
+		require.NoError(t, err)
+		require.NotNil(t, source)
+		t.Cleanup(func() { require.NoError(t, source.Release(f.ctx)) })
+		_, planned := f.cache.partPrefetchHeld(f.ctx, source.offer.Chain.Layers, source.admitted)
+		return source, planned
+	}
+	t.Run("the plan names it", func(t *testing.T) {
+		f := newPrefetchFixture(t, true, nil)
+		source, planned := admit(t, f)
+		require.Same(t, f.offer, source.admitted)
+		require.True(t, planned)
+	})
+	t.Run("the plan does not name it, and names its replacement before the import starts", func(t *testing.T) {
+		f := newUnplannedPrefetchFixture(t, true, nil)
+		source, planned := admit(t, f)
+		require.Same(t, f.offer, source.admitted)
+		require.False(t, planned)
+
+		next := f.replace(t, exhaustionOffer(f.chain, "", true))
+		_, planned = f.cache.partPrefetchHeld(f.ctx, source.offer.Chain.Layers, source.admitted)
+		require.False(t, planned, "the plan names the replacement, not the offer admitted")
+		replacement, planned := admit(t, f)
+		require.Same(t, next, replacement.admitted)
+		require.True(t, planned)
+	})
 }
 
 // chainBytes is the size of chain's blobs.

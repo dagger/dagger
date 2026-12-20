@@ -174,17 +174,11 @@ type partPrefetcher struct {
 	// used and unread are the bytes of downloaded blobs that an install
 	// then used, and that were released unread.
 	used, unread int64
-	// offers counts the offers planned, which numbers each offer's place
-	// in the order of planning; placeFetched and placeUsed are the
-	// downloaded bytes, and the part of them an install then used, by the
-	// place of the offer whose job downloaded them.
-	offers                  int64
-	placeFetched, placeUsed map[int64]int64
 
 	// countMu guards outcomes and fetched, which log counts outside mu.
 	countMu sync.Mutex
-	// outcomes counts the jobs by logged outcome, and fetched the bytes
-	// they downloaded.
+	// outcomes counts the jobs by outcome, which is logged but for "held",
+	// and fetched the bytes they downloaded.
 	outcomes map[string]int64
 	fetched  int64
 }
@@ -224,8 +218,6 @@ type partPrefetchJob struct {
 	lane    partPrefetchLane
 	// planned is when the plan named the offer.
 	planned time.Time
-	// place is its offer's place in the order offers were planned, from 1.
-	place int64
 	// size is the offer's chain size.
 	size int64
 	// demand holds the job's renewals, one for all of its offer's jobs the
@@ -255,9 +247,6 @@ type partPrefetchHold struct {
 	// downloaded is set when prefetching downloaded the blob, rather than
 	// holding one already in the content store.
 	downloaded bool
-	// place is the place, in the order of planning, of the offer whose job
-	// downloaded it.
-	place int64
 }
 
 // jobKey is the job's current key. Requires p.mu: a replacement passes the
@@ -292,7 +281,7 @@ func (c *Cache) partPrefetch(ctx context.Context) *partPrefetcher {
 	// The prefetcher's work is the parts': a first use it makes, or a hold of
 	// the graph lock, is named so (withCacheWork).
 	base, cancel := context.WithCancel(withCacheWork(context.Background(), workPart))
-	p := &partPrefetcher{cache: c, cfg: cfg, snapshot: snapshot, importer: importer, ctx: base, cancel: cancel, logger: slog.FromContext(ctx), wake: make(chan struct{}, 1), jobs: map[partPrefetchJobKey]*partPrefetchJob{}, outcomes: map[string]int64{}, placeFetched: map[int64]int64{}, placeUsed: map[int64]int64{}, holds: map[digest.Digest]*partPrefetchHold{}, fetching: map[digest.Digest]*partPrefetchDownload{}, changed: make(chan struct{}), consumed: map[digest.Digest]time.Time{}, aheads: map[*partOffer]*partPrefetchAhead{}, rows: map[*partOffer]sharedResultID{}, aheadBytes: map[digest.Digest]int64{}, aheadLayers: map[digest.Digest]int{}, plannedOffers: map[*partOffer]bool{}}
+	p := &partPrefetcher{cache: c, cfg: cfg, snapshot: snapshot, importer: importer, ctx: base, cancel: cancel, logger: slog.FromContext(ctx), wake: make(chan struct{}, 1), jobs: map[partPrefetchJobKey]*partPrefetchJob{}, outcomes: map[string]int64{}, holds: map[digest.Digest]*partPrefetchHold{}, fetching: map[digest.Digest]*partPrefetchDownload{}, changed: make(chan struct{}), consumed: map[digest.Digest]time.Time{}, aheads: map[*partOffer]*partPrefetchAhead{}, rows: map[*partOffer]sharedResultID{}, aheadBytes: map[digest.Digest]int64{}, aheadLayers: map[digest.Digest]int{}, plannedOffers: map[*partOffer]bool{}}
 	p.cond = sync.NewCond(&p.mu)
 	// The workers run planned offers; the janitor is the one more.
 	p.wg.Add(cfg.workers + 1)
@@ -378,9 +367,7 @@ func (c *Cache) partOfferPlanned(ctx context.Context, row *sharedResult, key str
 	}
 	p.plannedOffers[offer] = true
 	p.rows[offer] = row.id
-	p.offers++
 	for _, job := range jobs {
-		job.place = p.offers
 		p.jobs[job.jobKey()] = job
 		p.planned = append(p.planned, job)
 	}
@@ -607,7 +594,9 @@ func (c *Cache) partOfferReplaced(old, next *partOffer) {
 // became of them. A blob counts in Used, Unread or Held as it lands, and in
 // Fetched once its job ends.
 type PartPrefetchCounts struct {
-	// Jobs counts the jobs by outcome, as their lines log it.
+	// Jobs counts the jobs by outcome, as their lines log it, and the jobs
+	// that found every blob of their lane held already ("held"), which log
+	// no line.
 	Jobs map[string]int64
 	// Fetched is the bytes prefetching downloaded.
 	Fetched int64
@@ -618,24 +607,25 @@ type PartPrefetchCounts struct {
 	Unread int64
 	// Held is the part still held, unread so far.
 	Held int64
-	// Offers is how many offers were accepted for prefetch. ByTenth splits
-	// the downloaded bytes, and the part an install then used, by where
-	// their offer sits in the order of acceptance: the first tenth of the
-	// offers, the second, and so on.
-	Offers  int64
-	ByTenth [10]PartPrefetchTenth
-}
-
-// PartPrefetchTenth is the bytes prefetching downloaded for the offers of one
-// tenth of the order of acceptance, and the part of them an install used.
-type PartPrefetchTenth struct {
-	Fetched, Used int64
+	// Demand is the bytes installs downloaded themselves, which no
+	// prefetch had brought. It counts with or without prefetching, and
+	// counts no image offer's layers, which an install reads from the
+	// engine's image store.
+	//
+	// Used / (Used + Demand) estimates the share of the bytes installs
+	// needed that prefetching had brought. It is an estimate for two
+	// reasons: a blob an install downloads and a planned job then joins
+	// can count in both Demand and Used, and Demand counts the bytes the
+	// provider read, which for a pack is the pack's, while Used counts the
+	// blobs' sizes.
+	Demand int64
 }
 
 // PartPrefetchCounts returns what prefetching has done since the cache
-// started; zero counts when it never started.
+// started, and the bytes its installs downloaded themselves; the prefetch
+// counts are zero when it never started.
 func (c *Cache) PartPrefetchCounts() PartPrefetchCounts {
-	counts := PartPrefetchCounts{Jobs: map[string]int64{}}
+	counts := PartPrefetchCounts{Jobs: map[string]int64{}, Demand: c.partDemandBytes.Load()}
 	p := c.partPrefetcher.Load()
 	if p == nil {
 		return counts
@@ -646,16 +636,6 @@ func (c *Cache) PartPrefetchCounts() PartPrefetchCounts {
 	p.countMu.Unlock()
 	p.mu.Lock()
 	counts.Used, counts.Unread = p.used, p.unread
-	counts.Offers = p.offers
-	if p.offers > 0 {
-		tenth := func(place int64) int { return int((place - 1) * 10 / p.offers) }
-		for place, n := range p.placeFetched {
-			counts.ByTenth[tenth(place)].Fetched += n
-		}
-		for place, n := range p.placeUsed {
-			counts.ByTenth[tenth(place)].Used += n
-		}
-	}
 	for _, h := range p.holds {
 		if h.downloaded {
 			counts.Held += h.bytes
@@ -694,7 +674,6 @@ func (c *Cache) partPrefetchConsumed(ctx context.Context, layers []snapshots.Exp
 			delete(p.holds, d)
 			if h.downloaded {
 				p.used += h.bytes
-				p.placeUsed[h.place] += h.bytes
 			}
 			p.dropped = append(p.dropped, h)
 			idle = true
@@ -712,15 +691,17 @@ func (c *Cache) partPrefetchConsumed(ctx context.Context, layers []snapshots.Exp
 }
 
 // partPrefetchHeld counts the layers whose blob prefetching holds or is
-// fetching.
-func (c *Cache) partPrefetchHeld(ctx context.Context, layers []snapshots.ExportLayer) int {
+// fetching, and reports whether the plan names admitted, the offer an install
+// was admitted with. A cache that never prefetched planned nothing. An offer
+// replaced or retired since its admission is no longer named.
+func (c *Cache) partPrefetchHeld(ctx context.Context, layers []snapshots.ExportLayer, admitted *partOffer) (n int, planned bool) {
 	p := c.partPrefetcher.Load()
 	if p == nil {
-		return 0
+		return 0, false
 	}
 	wcprof.Lock(ctx, &p.mu, partPrefetcherLockIdent)
 	defer p.mu.Unlock()
-	n := 0
+	planned = admitted != nil && p.plannedOffers[admitted]
 	for _, layer := range layers {
 		d := layer.Descriptor.Digest
 		_, fetching := p.fetching[d]
@@ -728,7 +709,7 @@ func (c *Cache) partPrefetchHeld(ctx context.Context, layers []snapshots.ExportL
 			n++
 		}
 	}
-	return n
+	return n, planned
 }
 
 // runAhead runs a planned offer's jobs, one after another. They share one
@@ -801,7 +782,9 @@ func (p *partPrefetcher) run(ctx context.Context, job *partPrefetchJob) {
 	now := time.Now()
 	var wanted []ocispecs.Descriptor
 	var need int64
-	expired := false
+	// expired is set when a blob's address cannot be used; coming, when
+	// another job is downloading a blob the job would otherwise hold.
+	expired, coming := false, false
 	p.mu.Lock()
 	// A retirement since the validation registers nothing: interests are
 	// registered under the mutex goneLocked takes, after this check.
@@ -839,6 +822,7 @@ func (p *partPrefetcher) run(ctx context.Context, job *partPrefetchJob) {
 		if download := p.fetching[desc.Digest]; download != nil {
 			// Another job downloads it: its hold will be for this offer too.
 			download.offers[offer] = struct{}{}
+			coming = true
 			continue
 		}
 		wanted = append(wanted, desc)
@@ -850,13 +834,18 @@ func (p *partPrefetcher) run(ctx context.Context, job *partPrefetchJob) {
 			p.log(job, "skipped_expired", 0, 0, nil, 0, errors.New(why))
 		}
 	}()
-	switch {
-	case len(wanted) == 0:
+	if len(wanted) == 0 {
 		p.checkAheadLocked(offer)
 		p.mu.Unlock()
-		if expired {
+		switch {
+		case expired:
 			p.log(job, "skipped_expired", 0, 0, nil, time.Since(start), nil)
+		case !coming:
+			// Every blob of the lane is held already: no line, but counted.
+			p.count("held", 0)
 		}
+		// Otherwise another job downloads the blobs not held: nothing to
+		// log or count for this one.
 		return
 	}
 	p.pending += need
@@ -1036,20 +1025,16 @@ func (p *partPrefetcher) settle(job *partPrefetchJob, desc ocispecs.Descriptor, 
 	p.cancelUnwantedLocked(job)
 	_, consumed := p.consumed[desc.Digest]
 	delete(p.consumed, desc.Digest)
-	if downloaded {
-		p.placeFetched[job.place] += desc.Size
-	}
 	if !fetched || len(offers) == 0 || consumed || p.closed {
 		switch {
 		case downloaded && consumed:
 			p.used += desc.Size
-			p.placeUsed[job.place] += desc.Size
 		case downloaded:
 			p.unread += desc.Size
 		}
 		return release
 	}
-	p.holds[desc.Digest] = &partPrefetchHold{bytes: desc.Size, release: release, offers: offers, expires: job.planned.Add(p.cfg.ttl), downloaded: downloaded, place: job.place}
+	p.holds[desc.Digest] = &partPrefetchHold{bytes: desc.Size, release: release, offers: offers, expires: job.planned.Add(p.cfg.ttl), downloaded: downloaded}
 	for offer := range offers {
 		p.checkAheadLocked(offer)
 	}
@@ -1305,15 +1290,20 @@ func (p *partPrefetcher) releaseIdle(now time.Time) {
 	}
 }
 
+// count counts a job's outcome and the bytes it downloaded.
+func (p *partPrefetcher) count(outcome string, bytes int64) {
+	p.countMu.Lock()
+	p.outcomes[outcome]++
+	p.fetched += bytes
+	p.countMu.Unlock()
+}
+
 func (p *partPrefetcher) log(job *partPrefetchJob, outcome string, blobs int, bytes int64, stats *partInstallStats, duration time.Duration, err error) {
 	// requests and ttfb are the job's content requests and their summed wait
 	// for response headers, and idle_max the longest any of them waited
 	// without progress, as an install's line gives them: with bytes and the
 	// lane, the store's time to first byte by blob size.
-	p.countMu.Lock()
-	p.outcomes[outcome]++
-	p.fetched += bytes
-	p.countMu.Unlock()
+	p.count(outcome, bytes)
 	var requests int64
 	var ttfb, idleMax time.Duration
 	if stats != nil {

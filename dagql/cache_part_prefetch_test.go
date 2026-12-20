@@ -103,6 +103,7 @@ func TestPartPrefetchThenInstall(t *testing.T) {
 	require.Len(t, installs, 1)
 	require.Zero(t, installs[0].int(t, "bytes"), "the install downloads nothing")
 	require.EqualValues(t, 2, installs[0].int(t, "prefetched"))
+	require.Equal(t, true, installs[0].fields["planned"], "the plan named the offer")
 	require.Equal(t, 2, f.transport.total(), "the install made no request")
 }
 
@@ -380,12 +381,14 @@ func TestPartPrefetchSharedDownload(t *testing.T) {
 	}, 10*time.Second, 10*time.Millisecond)
 	second := f.donorOffer(t)
 	f.prefetch.run(context.Background(), f.job(t, second))
+	require.Zero(t, f.cache.PartPrefetchCounts().Jobs["held"], "the second job's blobs are downloading, not held")
 	f.cache.egraphMu.Lock()
 	_, err := f.cache.retirePartOfferLocked(f.ctx, f.receiver.cacheSharedResult(), f.address)
 	f.cache.egraphMu.Unlock()
 	require.NoError(t, err)
 	close(hold)
 	within(t, done)
+	require.Zero(t, f.cache.PartPrefetchCounts().Jobs["held"])
 	held := f.holdOffers()
 	require.Len(t, held, len(f.chain.blobs))
 	for _, offers := range held {

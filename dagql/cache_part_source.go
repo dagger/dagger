@@ -77,6 +77,9 @@ type PartSourceLease struct {
 	facts      partSourceFacts
 	lookup     partLookup
 	sessionID  string
+	// admitted is the cache's offer the scan copied into offer, which
+	// identifies it to the prefetcher. It holds nothing of the offer.
+	admitted   *partOffer
 	once       sync.Once
 	releaseErr error
 }
@@ -487,6 +490,7 @@ func (c *Cache) scanPartSources(ctx context.Context, receiver AnyResult, address
 		source.offerOwner = selected.owner
 		selected.owner = nil
 		source.offer = selected.offer
+		source.admitted = selected.row.partOfferLocked(key)
 		source.descriptor = PartDescriptor{Address: clonePartAddress(selected.offer.Address), Value: &selected.offer.Value, DependencyIDs: nil}
 		if selected.probe != nil {
 			source.descriptor.Family = selected.probe.Descriptor.Family

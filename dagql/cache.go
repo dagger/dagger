@@ -3588,6 +3588,9 @@ type Cache struct {
 	partPrefetchMu     sync.Mutex
 	partPrefetchConfig *partPrefetchConfig
 	partPrefetchRoom   func(need int64) bool
+	// partDemandBytes is the bytes installs downloaded themselves over the
+	// cache's life, whether or not parts are prefetched.
+	partDemandBytes atomic.Int64
 	// partPlan holds the planned part fetches its worker hasn't found offers
 	// for yet (PlanPartFetch).
 	partPlan partFetchPlan
