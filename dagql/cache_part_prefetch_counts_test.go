@@ -66,42 +66,15 @@ func TestPartPrefetchCountsReleasedAtClose(t *testing.T) {
 	require.Zero(t, counts.Held)
 }
 
-// A job a full lane drops is counted by its outcome, and fetches nothing.
-func TestPartPrefetchCountsDroppedJobs(t *testing.T) {
-	held := newChainFixture(t, "held")
-	var later []chainFixture
-	for i := range 3 {
-		later = append(later, newChainFixture(t, fmt.Sprintf("later%d", i)))
-	}
-	f := newExhaustionFixture(t, append([]chainFixture{held}, later...)...)
-	f.cache.partPrefetchConfig = &partPrefetchConfig{largeBlob: 1, workers: 1, smallWorkers: 1, budget: 1 << 30, ttl: time.Hour, queue: 1}
-	t.Cleanup(f.cache.closePartPrefetch)
-	hold := make(chan struct{})
-	defer close(hold)
-	for i := range held.blobs {
-		f.transport.fault(fmt.Sprintf("https://fixed.invalid/held/%d", i), contentTestFault{stallAfter: -1, hold: hold})
-	}
-	f.acceptOffer(t, f.receiver, held)
-	require.Eventually(t, func() bool {
-		return f.transport.count("https://fixed.invalid/held/0") > 0
-	}, 10*time.Second, 10*time.Millisecond, "the held download takes the lane's only worker")
-	for i, chain := range later {
-		f.acceptOffer(t, persistedListTestResult(t, f.ctx, f.cache, f.srv, fmt.Sprintf("later-row-%d", i), &transferTestValue{Text: "pending"}), chain)
-	}
-	counts := f.cache.PartPrefetchCounts()
-	require.Equal(t, int64(2), counts.Jobs["skipped_queue"], "a lane of one keeps the last of three")
-	require.Zero(t, counts.Fetched)
-}
-
 // The bytes fetched and used are split by where their offer sits in the
-// order offers were accepted, in tenths: with ten offers, each its own tenth.
-func TestPartPrefetchCountsByOrderOfAcceptance(t *testing.T) {
+// order offers were planned, in tenths: with ten offers, each its own tenth.
+func TestPartPrefetchCountsByOrderOfPlanning(t *testing.T) {
 	var chains []chainFixture
 	for i := range 10 {
 		chains = append(chains, newChainFixture(t, fmt.Sprintf("order%d", i)))
 	}
 	f := newExhaustionFixture(t, chains...)
-	f.cache.partPrefetchConfig = &partPrefetchConfig{largeBlob: 1, budget: 1 << 30, ttl: time.Hour, queue: 16}
+	f.cache.partPrefetchConfig = &partPrefetchConfig{largeBlob: 1, ttl: time.Hour}
 	t.Cleanup(f.cache.closePartPrefetch)
 	key, err := partAddressKey(f.address)
 	require.NoError(t, err)
@@ -111,7 +84,7 @@ func TestPartPrefetchCountsByOrderOfAcceptance(t *testing.T) {
 		if i > 0 {
 			row = persistedListTestResult(t, f.ctx, f.cache, f.srv, fmt.Sprintf("order-row-%d", i), &transferTestValue{Text: "pending"})
 		}
-		f.acceptOffer(t, row, chain)
+		f.planOffer(t, row, chain)
 		f.cache.egraphMu.Lock()
 		offers = append(offers, row.cacheSharedResult().partOfferLocked(key))
 		f.cache.egraphMu.Unlock()

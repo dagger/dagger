@@ -153,16 +153,16 @@ func TestPartPrefetchStartsEachPackFirst(t *testing.T) {
 	offer.Chain.Layers = append(offer.Chain.Layers, other.Chain.Layers...)
 	maps.Copy(offer.Chain.Addresses, other.Chain.Addresses)
 	maps.Copy(offer.Chain.Packs, other.Chain.Packs)
-	f.cache.partPrefetchConfig = &partPrefetchConfig{largeBlob: 1 << 30, workers: 1, smallWorkers: 1, smallStreams: 2, budget: 1 << 30, ttl: time.Hour, queue: 8}
+	f.cache.partPrefetchConfig = &partPrefetchConfig{largeBlob: 1 << 30, workers: 1, smallStreams: 2, ttl: time.Hour}
 	t.Cleanup(f.cache.closePartPrefetch)
 	key, err := partAddressKey(f.address)
 	require.NoError(t, err)
 	f.attach(t, f.receiver, offer)
 	f.cache.egraphMu.Lock()
-	accepted := f.receiver.cacheSharedResult().partOfferLocked(key)
+	planned := f.receiver.cacheSharedResult().partOfferLocked(key)
 	f.cache.egraphMu.Unlock()
-	require.NotNil(t, accepted)
-	f.cache.partOfferAccepted(f.ctx, f.receiver.cacheSharedResult(), key, accepted)
+	require.NotNil(t, planned)
+	f.cache.partOfferPlanned(f.ctx, f.receiver.cacheSharedResult(), key, planned)
 	require.Eventually(t, func() bool {
 		return f.transport.count(urlA) == 1 && f.transport.count(urlB) == 1
 	}, 10*time.Second, 10*time.Millisecond, "both packs are requested while the two blobs in flight are held")

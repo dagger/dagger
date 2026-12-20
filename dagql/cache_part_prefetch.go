@@ -7,7 +7,6 @@ import (
 	"maps"
 	"slices"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/containerd/containerd/v2/core/content"
@@ -19,10 +18,10 @@ import (
 	"golang.org/x/sync/semaphore"
 )
 
-// partPrefetchLane is one of the prefetcher's two lanes. A blob of at least
+// partPrefetchLane is how a planned offer's blobs download. A blob of at least
 // the config's largeBlob takes the large lane; any smaller blob, the small
-// one. Each lane has its own queue and workers, so small blobs never wait
-// behind a large download.
+// one. An offer has a job for each lane its blobs take, which a worker runs
+// one after another, the large lane's first.
 type partPrefetchLane int
 
 const (
@@ -43,24 +42,13 @@ func (l partPrefetchLane) String() string {
 	return "large"
 }
 
-// partPrefetchConfig bounds prefetching offered parts: the size from which a
-// blob takes the large lane, each lane's workers, how many requests a large
-// job has in flight and how many of a small job's blobs download at once, the
-// bytes it holds unconsumed, how long it holds them, and how many accepted
-// offers wait in each lane.
-//
-// aheadOffer is the chain size from which an offer's jobs wait in the ahead
-// queue instead of their lanes' queues: nothing is dropped from it to make
-// room, and one worker runs its largest offer first and waits for that
-// offer's import ahead before taking the next, starting each only while no
-// install runs. Only that offer is imported ahead. aheadMax is how many
-// offers the worker takes; after it, large offers go to their lanes, to be
-// downloaded only. Zero aheadOffer queues every offer in its lanes, each
-// imported ahead once a blob of it is held.
+// partPrefetchConfig bounds prefetching the parts the service plans: the size
+// from which a blob takes the large lane, how many workers run planned
+// offers, how many requests a large job has in flight and how many of a small
+// job's blobs download at once, and how long it holds the blobs unconsumed.
 type partPrefetchConfig struct {
-	largeBlob    int64
-	workers      int
-	smallWorkers int
+	largeBlob int64
+	workers   int
 	// largeRequests bounds the requests a large-lane job has in flight at
 	// once, across its blobs: those of the blob being read, and of the next
 	// one, which starts once the blob's last range has its response. Each
@@ -68,25 +56,16 @@ type partPrefetchConfig struct {
 	// partStreams.
 	largeRequests int
 	smallStreams  int
-	budget        int64
 	ttl           time.Duration
-	queue         int
-	aheadOffer    int64
-	aheadMax      int
 }
 
 func defaultPartPrefetchConfig() partPrefetchConfig {
 	return partPrefetchConfig{
 		largeBlob:     8 << 20,
 		workers:       2,
-		smallWorkers:  2,
 		largeRequests: partStreams,
 		smallStreams:  8,
-		budget:        4 << 30,
 		ttl:           30 * time.Minute,
-		queue:         256,
-		aheadOffer:    256 << 20,
-		aheadMax:      4,
 	}
 }
 
@@ -125,15 +104,15 @@ func WithPartPrefetchRoom(room func(need int64) bool) CacheOption {
 	}
 }
 
-// partPrefetcher downloads the blobs of accepted offers in the background,
-// before a call demands the part, so that its install finds
-// them in the content store or joins their download. It fetches content
-// only: it takes no permit and changes no row. Each blob is held by a lease
+// partPrefetcher downloads the blobs of the offers the service's plan names
+// (Cache.PlanPartFetch) in the background, before a call demands the part, so
+// that its install finds them in the content store or joins their download.
+// It fetches content only: it takes no permit and changes no row. Each blob is held by a lease
 // of its own until the offers naming it are gone, which an install's
 // settlement retires, until its TTL passes, or until the cache closes.
 //
-// Once a blob of an offer's chain is held for it, the chain is imported into
-// snapshots too, ahead of demand, each layer as prefetching lands its blob:
+// Once a blob of a planned offer's chain is held for it, the chain is imported
+// into snapshots too, ahead of demand, each layer as prefetching lands its blob:
 // the part's install then finds each layer imported already and unpacks
 // nothing. The import is held like a blob, until the offer is gone, its TTL
 // passes or the cache closes.
@@ -158,19 +137,9 @@ type partPrefetcher struct {
 	mu     sync.Mutex
 	cond   *sync.Cond
 	closed bool
-	queues [partPrefetchLanes][]*partPrefetchJob
-	// ahead are the jobs of offers of at least aheadOffer, kept until the
-	// ahead worker runs them; aheadCurrent is the offer the worker works on,
-	// which a replacement with the same meaning passes on.
-	ahead        []*partPrefetchJob
-	aheadCurrent *partOffer
-	// aheadTaken counts the offers the ahead worker has taken, against
-	// aheadMax.
-	aheadTaken int
 	// planned are the jobs of planned offers (Cache.PlanPartFetch) not yet
-	// run, in the order they were planned, which the planned workers run
-	// ahead of any lane; plannedOffers are the offers planned, whose chains
-	// are imported ahead as their blobs land.
+	// run, in the order they were planned; plannedOffers are the offers
+	// planned, whose chains are imported ahead as their blobs land.
 	planned       []*partPrefetchJob
 	plannedOffers map[*partOffer]bool
 	// jobs are the queued and running jobs, by offer and lane.
@@ -187,16 +156,15 @@ type partPrefetcher struct {
 	// consumed are the blobs an install has pinned since, by when: a hold
 	// made for one after that is released at once.
 	consumed map[digest.Digest]time.Time
-	// held is the bytes holds and running jobs reserve, against the budget;
-	// pending is the part of it not yet written, against the disk.
-	held    int64
+	// pending is the bytes running jobs reserve and have yet to write,
+	// against the disk.
 	pending int64
 	// aheads are the offers whose chains are imported, or importing, ahead
 	// of demand; droppedAheads those taken out of aheads, for the janitor to
 	// release.
 	aheads        map[*partOffer]*partPrefetchAhead
 	droppedAheads []*partPrefetchAhead
-	// rows are the entries of accepted offers, which name them in logs.
+	// rows are the entries of planned offers, which name them in logs.
 	rows map[*partOffer]sharedResultID
 	// aheadBytes is the unpacked size of each layer an import ahead
 	// unpacked that no install has used yet.
@@ -206,8 +174,8 @@ type partPrefetcher struct {
 	// used and unread are the bytes of downloaded blobs that an install
 	// then used, and that were released unread.
 	used, unread int64
-	// offers counts the offers accepted, which numbers each offer's place
-	// in the order of acceptance; placeFetched and placeUsed are the
+	// offers counts the offers planned, which numbers each offer's place
+	// in the order of planning; placeFetched and placeUsed are the
 	// downloaded bytes, and the part of them an install then used, by the
 	// place of the offer whose job downloaded them.
 	offers                  int64
@@ -235,8 +203,6 @@ type partPrefetchAhead struct {
 	// gone is set once it is taken out of aheads: its import, if still
 	// running, then releases what it imported.
 	gone bool
-	// done is closed once its import has ended, kept or not.
-	done chan struct{}
 }
 
 // partPrefetchJobKey names a job: an offer has one in each lane its blobs
@@ -246,30 +212,24 @@ type partPrefetchJobKey struct {
 	lane  partPrefetchLane
 }
 
-// partPrefetchJob is one accepted offer's blobs of one lane to prefetch.
+// partPrefetchJob is one planned offer's blobs of one lane to prefetch.
 type partPrefetchJob struct {
 	row sharedResultID
 	key string
 	// offer is the job's offer, which a replacement of the same meaning
 	// swaps under p.mu; the job reads its chain as it runs. address is the
 	// offer's, the same for every offer of the part.
-	offer    *partOffer
-	address  PersistedPartAddress
-	lane     partPrefetchLane
-	accepted time.Time
-	// place is its offer's place in the order offers were accepted, from 1.
+	offer   *partOffer
+	address PersistedPartAddress
+	lane    partPrefetchLane
+	// planned is when the plan named the offer.
+	planned time.Time
+	// place is its offer's place in the order offers were planned, from 1.
 	place int64
-	// size is the offer's chain size, and ahead whether the job waits in
-	// the ahead queue or the planned queue, and runs as an ahead job does.
-	size  int64
-	ahead bool
-	// planned is set on a planned offer's job, under p.mu, and read there
-	// or by its log line; budgetSkipped is set, under p.mu, once the job,
-	// not planned when it was admitted, was skipped against the budget.
-	planned       atomic.Bool
-	budgetSkipped bool
-	// demand holds an ahead job's renewals, one for all of its offer's
-	// jobs the worker runs together.
+	// size is the offer's chain size.
+	size int64
+	// demand holds the job's renewals, one for all of its offer's jobs the
+	// worker runs together.
 	demand *PartDemandState
 	// gone is set once the offer is retired; cancel stops a running job;
 	// digests are the blobs a running job downloads, set once it registers
@@ -295,8 +255,8 @@ type partPrefetchHold struct {
 	// downloaded is set when prefetching downloaded the blob, rather than
 	// holding one already in the content store.
 	downloaded bool
-	// place is the place, in the order of acceptance, of the offer whose
-	// job downloaded it.
+	// place is the place, in the order of planning, of the offer whose job
+	// downloaded it.
 	place int64
 }
 
@@ -334,19 +294,8 @@ func (c *Cache) partPrefetch(ctx context.Context) *partPrefetcher {
 	base, cancel := context.WithCancel(withCacheWork(context.Background(), workPart))
 	p := &partPrefetcher{cache: c, cfg: cfg, snapshot: snapshot, importer: importer, ctx: base, cancel: cancel, logger: slog.FromContext(ctx), wake: make(chan struct{}, 1), jobs: map[partPrefetchJobKey]*partPrefetchJob{}, outcomes: map[string]int64{}, placeFetched: map[int64]int64{}, placeUsed: map[int64]int64{}, holds: map[digest.Digest]*partPrefetchHold{}, fetching: map[digest.Digest]*partPrefetchDownload{}, changed: make(chan struct{}), consumed: map[digest.Digest]time.Time{}, aheads: map[*partOffer]*partPrefetchAhead{}, rows: map[*partOffer]sharedResultID{}, aheadBytes: map[digest.Digest]int64{}, aheadLayers: map[digest.Digest]int{}, plannedOffers: map[*partOffer]bool{}}
 	p.cond = sync.NewCond(&p.mu)
-	p.wg.Add(cfg.workers + cfg.smallWorkers + 1)
-	for range cfg.workers {
-		go p.work(partPrefetchLarge)
-	}
-	for range cfg.smallWorkers {
-		go p.work(partPrefetchSmall)
-	}
-	if cfg.aheadOffer > 0 {
-		p.wg.Add(1)
-		go p.workAhead()
-	}
-	// The planned queue has as many workers as the large lane.
-	p.wg.Add(cfg.workers)
+	// The workers run planned offers; the janitor is the one more.
+	p.wg.Add(cfg.workers + 1)
 	for range cfg.workers {
 		go p.workPlanned()
 	}
@@ -378,7 +327,7 @@ func (c *Cache) closePartPrefetch() {
 	}
 	holds := append(slices.Collect(maps.Values(p.holds)), p.dropped...)
 	p.holds, p.dropped = map[digest.Digest]*partPrefetchHold{}, nil
-	p.held, p.pending = 0, 0
+	p.pending = 0
 	aheads := append(slices.Collect(maps.Values(p.aheads)), p.droppedAheads...)
 	p.aheads, p.droppedAheads = map[*partOffer]*partPrefetchAhead{}, nil
 	p.aheadLayers = map[digest.Digest]int{}
@@ -399,77 +348,9 @@ func (a *partPrefetchAhead) release(ctx context.Context) {
 	}
 }
 
-// partOfferAccepted queues an offer the cache just attached for prefetch: a
-// job in each lane its blobs take. It never blocks.
-func (c *Cache) partOfferAccepted(ctx context.Context, row *sharedResult, key string, offer *partOffer) {
-	p := c.partPrefetch(ctx)
-	if p == nil || offer == nil {
-		return
-	}
-	if offer.imageLayers() {
-		// The image's blobs are on the engine's own disk: a demand reads
-		// them there, with nothing to fetch ahead.
-		return
-	}
-	var wanted [partPrefetchLanes]bool
-	var size int64
-	for _, layer := range offer.layers {
-		wanted[p.cfg.lane(layer.layer.Descriptor.Size)] = true
-		size += layer.layer.Descriptor.Size
-	}
-	ahead := p.cfg.aheadOffer > 0 && size >= p.cfg.aheadOffer
-	var jobs []*partPrefetchJob
-	now := time.Now()
-	for lane := range partPrefetchLanes {
-		if !wanted[lane] {
-			continue
-		}
-		jobs = append(jobs, &partPrefetchJob{row: row.id, key: key, offer: offer, address: offer.held.Address, lane: lane, accepted: now, size: size, ahead: ahead})
-	}
-	var dropped []*partPrefetchJob
-	p.mu.Lock()
-	if p.closed {
-		p.mu.Unlock()
-		return
-	}
-	p.rows[offer] = row.id
-	p.offers++
-	for _, job := range jobs {
-		if p.jobs[job.jobKey()] != nil {
-			continue
-		}
-		job.place = p.offers
-		// The cap is read under the mutex the worker takes offers under.
-		if job.ahead && p.aheadFullLocked() {
-			job.ahead = false
-		}
-		if job.ahead {
-			p.ahead = append(p.ahead, job)
-			p.jobs[job.jobKey()] = job
-			// The ahead worker may be waiting on this offer's import.
-			p.changedLocked()
-			continue
-		}
-		p.jobs[job.jobKey()] = job
-		dropped = append(dropped, p.queueLaneLocked(job)...)
-	}
-	p.cond.Broadcast()
-	p.mu.Unlock()
-	// Logged outside the mutex, which retirement takes under egraphMu: a
-	// slow log writer must not stall the cache.
-	for _, job := range dropped {
-		p.log(job, "skipped_queue", 0, 0, nil, 0, nil)
-	}
-}
-
 // partOfferPlanned queues a planned offer (PlanPartFetch) in the prefetcher's
-// planned queue: its blobs download ahead of any lane's, in the order the
-// plan fires, and its chain is imported as they land, so that its install
-// finds its layers unpacked. A job of the offer still waiting in a lane or the
-// ahead queue moves to the planned queue. One a worker has taken, whether or
-// not it has started it, is left to it, and its chain is imported ahead all
-// the same: marked planned, it is downloaded whatever the budget, unless it
-// was already skipped against the budget, when a planned job takes its place.
+// planned queue: its blobs download in the order the plan fires, and its chain
+// is imported as they land, so that its install finds its layers unpacked.
 // It never blocks.
 func (c *Cache) partOfferPlanned(ctx context.Context, row *sharedResult, key string, offer *partOffer) {
 	p := c.partPrefetch(ctx)
@@ -488,9 +369,7 @@ func (c *Cache) partOfferPlanned(ctx context.Context, row *sharedResult, key str
 		if !wanted[lane] {
 			continue
 		}
-		job := &partPrefetchJob{row: row.id, key: key, offer: offer, address: offer.held.Address, lane: lane, accepted: now, size: size, ahead: true}
-		job.planned.Store(true)
-		jobs = append(jobs, job)
+		jobs = append(jobs, &partPrefetchJob{row: row.id, key: key, offer: offer, address: offer.held.Address, lane: lane, planned: now, size: size})
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -498,27 +377,9 @@ func (c *Cache) partOfferPlanned(ctx context.Context, row *sharedResult, key str
 		return
 	}
 	p.plannedOffers[offer] = true
-	if _, ok := p.rows[offer]; !ok {
-		p.rows[offer] = row.id
-		p.offers++
-	}
+	p.rows[offer] = row.id
+	p.offers++
 	for _, job := range jobs {
-		if queued := p.jobs[job.jobKey()]; queued != nil {
-			switch {
-			case queued.cancel == nil && p.unqueueLocked(queued):
-				queued.ahead = true
-				queued.planned.Store(true)
-				p.planned = append(p.planned, queued)
-				continue
-			case !queued.budgetSkipped:
-				// Taken by a worker, as the ahead worker takes all of an
-				// offer's jobs before it starts the first.
-				queued.planned.Store(true)
-				continue
-			}
-			// The worker that took it lets it go: only the job it ran is
-			// its to forget (runAhead, work).
-		}
 		job.place = p.offers
 		p.jobs[job.jobKey()] = job
 		p.planned = append(p.planned, job)
@@ -529,27 +390,9 @@ func (c *Cache) partOfferPlanned(ctx context.Context, row *sharedResult, key str
 	p.cond.Broadcast()
 }
 
-// unqueueLocked takes job out of the lane or ahead queue it waits in, and
-// reports whether it was there. Requires p.mu.
-func (p *partPrefetcher) unqueueLocked(job *partPrefetchJob) bool {
-	take := func(queue []*partPrefetchJob) ([]*partPrefetchJob, bool) {
-		if i := slices.Index(queue, job); i >= 0 {
-			return slices.Delete(queue, i, i+1), true
-		}
-		return queue, false
-	}
-	var ok bool
-	if p.queues[job.lane], ok = take(p.queues[job.lane]); ok {
-		return true
-	}
-	p.ahead, ok = take(p.ahead)
-	return ok
-}
-
 // workPlanned runs the planned queue until the prefetcher closes: each time,
-// every queued job of the first planned offer, as the ahead worker runs an
-// offer's jobs, without waiting for the offer's import, which runs as its
-// blobs land.
+// every queued job of the first planned offer, without waiting for the
+// offer's import, which runs as its blobs land.
 func (p *partPrefetcher) workPlanned() {
 	defer p.wg.Done()
 	_, unlabel := wcprof.WithCPUKind(p.ctx, wcprof.CPUKindFetch)
@@ -576,22 +419,6 @@ func (p *partPrefetcher) workPlanned() {
 		p.mu.Unlock()
 		p.runAhead(jobs)
 	}
-}
-
-// queueLaneLocked queues job in its lane, dropping the lane's oldest job
-// when the lane is full, and returns what it dropped, for the caller to log
-// outside the mutex. Requires p.mu.
-func (p *partPrefetcher) queueLaneLocked(job *partPrefetchJob) []*partPrefetchJob {
-	var dropped []*partPrefetchJob
-	if queue := p.queues[job.lane]; len(queue) >= p.cfg.queue {
-		dropped = append(dropped, queue[0])
-		p.queues[job.lane] = queue[1:]
-		delete(p.jobs, queue[0].jobKey())
-		p.changedLocked()
-	}
-	p.queues[job.lane] = append(p.queues[job.lane], job)
-	p.cond.Broadcast()
-	return dropped
 }
 
 // partOfferGone notes that the cache retired offer: the blobs held or
@@ -722,8 +549,8 @@ func (p *partPrefetcher) wakeLocked() {
 // partOfferReplaced notes that next replaced old. With the same meaning,
 // only the addresses changed: old's job, its interests and its holds pass to
 // next, and a queued job takes next's addresses. Otherwise old is gone, and
-// next inherits only its interest in the blobs both chains name; next's own
-// acceptance queues its job. Requires egraphMu; never blocks.
+// next inherits only its interest in the blobs both chains name; a plan of
+// next queues its job. Requires egraphMu; never blocks.
 func (c *Cache) partOfferReplaced(old, next *partOffer) {
 	p := c.partPrefetcher.Load()
 	if p == nil || old == nil || next == nil {
@@ -762,9 +589,6 @@ func (c *Cache) partOfferReplaced(old, next *partOffer) {
 		delete(p.aheads, old)
 		a.offer = next
 		p.aheads[next] = a
-	}
-	if p.aheadCurrent == old {
-		p.aheadCurrent = next
 	}
 	if p.plannedOffers[old] {
 		delete(p.plannedOffers, old)
@@ -868,7 +692,6 @@ func (c *Cache) partPrefetchConsumed(ctx context.Context, layers []snapshots.Exp
 			// Out of holds at once, so no job can take it up again; the
 			// janitor releases its lease outside the mutex.
 			delete(p.holds, d)
-			p.held -= h.bytes
 			if h.downloaded {
 				p.used += h.bytes
 				p.placeUsed[h.place] += h.bytes
@@ -908,186 +731,8 @@ func (c *Cache) partPrefetchHeld(ctx context.Context, layers []snapshots.ExportL
 	return n
 }
 
-// work runs lane's jobs, one at a time, until the prefetcher closes.
-func (p *partPrefetcher) work(lane partPrefetchLane) {
-	defer p.wg.Done()
-	_, unlabel := wcprof.WithCPUKind(p.ctx, wcprof.CPUKindFetch)
-	defer unlabel()
-	for {
-		p.mu.Lock()
-		for !p.closed && len(p.queues[lane]) == 0 {
-			p.cond.Wait()
-		}
-		if p.closed {
-			p.mu.Unlock()
-			return
-		}
-		job := p.queues[lane][0]
-		p.queues[lane] = p.queues[lane][1:]
-		if job.gone {
-			delete(p.jobs, job.jobKey())
-			p.mu.Unlock()
-			continue
-		}
-		ctx, cancel := context.WithCancel(p.ctx)
-		job.cancel = cancel
-		p.mu.Unlock()
-		p.run(ctx, job)
-		cancel()
-		p.mu.Lock()
-		if key := job.jobKey(); p.jobs[key] == job {
-			delete(p.jobs, key)
-		}
-		p.changedLocked()
-		p.mu.Unlock()
-	}
-}
-
-// workAhead runs the ahead queue's jobs until the prefetcher closes: each
-// time, every job of the offer with the largest chain, and then it waits for
-// that offer's import ahead to end, so that one such import at a time
-// competes with the engine's own work.
-func (p *partPrefetcher) workAhead() {
-	defer p.wg.Done()
-	_, unlabel := wcprof.WithCPUKind(p.ctx, wcprof.CPUKindFetch)
-	defer unlabel()
-	for {
-		p.mu.Lock()
-		// An offer starts only while no install runs: an import ahead
-		// competes with the engine's own work for the disk.
-		for !p.closed && (len(p.ahead) == 0 || p.cache.partInstalls.Load() > 0) {
-			p.cond.Wait()
-		}
-		if p.closed {
-			p.mu.Unlock()
-			return
-		}
-		if p.aheadFullLocked() {
-			// What reached the queue meanwhile waits in its lanes.
-			dropped := p.handOffAheadLocked()
-			p.mu.Unlock()
-			for _, job := range dropped {
-				p.log(job, "skipped_queue", 0, 0, nil, 0, nil)
-			}
-			continue
-		}
-		best := -1
-		for i, job := range p.ahead {
-			// An offer whose chain is already imported, or importing, ahead
-			// needs no import of its own: its install reuses those layers.
-			// It is dropped, not counted against aheadMax.
-			if !job.gone && p.chainAheadLocked(job.offer) {
-				job.gone = true
-			}
-			if !job.gone && (best < 0 || job.size > p.ahead[best].size) {
-				best = i
-			}
-		}
-		var jobs []*partPrefetchJob
-		var rest []*partPrefetchJob
-		for _, job := range p.ahead {
-			switch {
-			case job.gone:
-				delete(p.jobs, job.jobKey())
-			case best >= 0 && job.offer == p.ahead[best].offer:
-				jobs = append(jobs, job)
-			default:
-				rest = append(rest, job)
-			}
-		}
-		p.ahead = rest
-		if len(jobs) > 0 {
-			p.aheadCurrent = jobs[0].offer
-			p.aheadTaken++
-		}
-		p.mu.Unlock()
-		if len(jobs) == 0 {
-			continue
-		}
-		p.runAhead(jobs)
-		imported := p.awaitAheadImport()
-		p.mu.Lock()
-		if !imported {
-			// An offer whose import ahead ended without importing gives its
-			// place back.
-			p.aheadTaken--
-		}
-		var dropped []*partPrefetchJob
-		if p.aheadFullLocked() {
-			// The rest wait in their lanes, to be downloaded only.
-			dropped = p.handOffAheadLocked()
-		}
-		p.mu.Unlock()
-		for _, job := range dropped {
-			p.log(job, "skipped_queue", 0, 0, nil, 0, nil)
-		}
-	}
-}
-
-// handOffAheadLocked moves the ahead queue's jobs to their lanes, to be
-// downloaded only, once the worker has taken its aheadMax offers, and
-// returns the jobs the lanes dropped for them, for the caller to log outside
-// the mutex. Requires p.mu.
-func (p *partPrefetcher) handOffAheadLocked() []*partPrefetchJob {
-	var dropped []*partPrefetchJob
-	for _, job := range p.ahead {
-		if job.gone {
-			delete(p.jobs, job.jobKey())
-			continue
-		}
-		job.ahead = false
-		dropped = append(dropped, p.queueLaneLocked(job)...)
-	}
-	p.ahead = nil
-	return dropped
-}
-
-// partInstallStarted and partInstallEnded count an install of an offered
-// part; the last install to end wakes the prefetcher's ahead worker.
-func (c *Cache) partInstallStarted() { c.partInstalls.Add(1) }
-
-func (c *Cache) partInstallEnded() {
-	if c.partInstalls.Add(-1) > 0 {
-		return
-	}
-	if p := c.partPrefetcher.Load(); p != nil {
-		p.mu.Lock()
-		p.cond.Broadcast()
-		p.mu.Unlock()
-	}
-}
-
-// chainAheadLocked reports whether another offer's chain, with the same
-// layers as offer's, is imported or importing ahead. Requires p.mu.
-func (p *partPrefetcher) chainAheadLocked(offer *partOffer) bool {
-	layers := offer.layers
-	for other, a := range p.aheads {
-		if other == offer || a.gone || len(a.layers) != len(layers) {
-			continue
-		}
-		same := true
-		for i, layer := range layers {
-			if a.layers[i] != layer.layer.Descriptor.Digest {
-				same = false
-				break
-			}
-		}
-		if same {
-			return true
-		}
-	}
-	return false
-}
-
-// aheadFullLocked reports whether the ahead worker has taken its aheadMax
-// offers. Requires p.mu.
-func (p *partPrefetcher) aheadFullLocked() bool {
-	return p.cfg.aheadMax > 0 && p.aheadTaken >= p.cfg.aheadMax
-}
-
-// runAhead runs ahead jobs, one after another, as work runs a lane's. The
-// jobs of one offer share one demand, so that the offer's expired addresses
-// renew once.
+// runAhead runs a planned offer's jobs, one after another. They share one
+// demand, so that the offer's expired addresses renew once.
 func (p *partPrefetcher) runAhead(jobs []*partPrefetchJob) {
 	if len(jobs) > 0 {
 		target := clonePartAddress(jobs[0].address)
@@ -1114,81 +759,6 @@ func (p *partPrefetcher) runAhead(jobs []*partPrefetchJob) {
 		}
 		p.changedLocked()
 		p.mu.Unlock()
-	}
-}
-
-// awaitAheadImport waits until the ahead worker's offer has no import ahead
-// to come: its import has ended, or none started and none of its blobs is
-// still coming. A blob another job downloads for it starts its import only
-// once it is held. A job of the offer queued meanwhile, as a replacement
-// queues one for a blob its import waits for, runs here: no other worker
-// would run it. It reports whether the offer's chain was imported ahead and
-// kept, and lets go of the offer.
-func (p *partPrefetcher) awaitAheadImport() bool {
-	p.waitAheadImport()
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	imported := false
-	if offer := p.aheadCurrent; offer != nil {
-		a := p.aheads[offer]
-		imported = a != nil && a.ref != nil
-	}
-	p.aheadCurrent = nil
-	return imported
-}
-
-// waitAheadImport is awaitAheadImport's wait.
-func (p *partPrefetcher) waitAheadImport() {
-	for {
-		p.mu.Lock()
-		offer := p.aheadCurrent
-		if offer == nil || p.closed {
-			p.mu.Unlock()
-			return
-		}
-		var own, rest []*partPrefetchJob
-		for _, job := range p.ahead {
-			if job.offer == offer {
-				own = append(own, job)
-			} else {
-				rest = append(rest, job)
-			}
-		}
-		if len(own) > 0 {
-			p.ahead = rest
-			p.mu.Unlock()
-			p.runAhead(own)
-			continue
-		}
-		var done chan struct{}
-		if a := p.aheads[offer]; a != nil {
-			done = a.done
-			if done == nil {
-				p.mu.Unlock()
-				return
-			}
-		} else {
-			coming := false
-			for _, layer := range offer.layers {
-				if p.holds[layer.layer.Descriptor.Digest] == nil && p.comingLocked(offer, layer.layer.Descriptor) {
-					coming = true
-					break
-				}
-			}
-			if !coming {
-				p.mu.Unlock()
-				return
-			}
-		}
-		changed := p.changed
-		p.mu.Unlock()
-		select {
-		case <-done:
-			return
-		case <-changed:
-		case <-p.ctx.Done():
-			return
-		}
 	}
 }
 
@@ -1241,9 +811,9 @@ func (p *partPrefetcher) run(ctx context.Context, job *partPrefetchJob) {
 		return
 	}
 	offer = job.offer
-	// An ahead job renews a blob's expired address as it reads the blob,
-	// when the offer has a renewal key; it says which blobs it skips.
-	renews := job.ahead && offer.held.Chain.RenewalKey != ""
+	// A job renews a blob's expired address as it reads the blob, when the
+	// offer has a renewal key; it says which blobs it skips.
+	renews := offer.held.Chain.RenewalKey != ""
 	var skipped []string
 	for _, layer := range offer.layers {
 		desc := layer.layer.Descriptor
@@ -1255,13 +825,11 @@ func (p *partPrefetcher) run(ctx context.Context, job *partPrefetchJob) {
 		case use == blobAddressMissing && renews:
 		case use != blobAddressUsable:
 			expired = true
-			if job.ahead {
-				why := "its address is not HTTP(S)"
-				if use == blobAddressMissing {
-					why = "its address is expired or missing, and the offer has no renewal key"
-				}
-				skipped = append(skipped, fmt.Sprintf("blob %s: %s", desc.Digest, why))
+			why := "its address is not HTTP(S)"
+			if use == blobAddressMissing {
+				why = "its address is expired or missing, and the offer has no renewal key"
 			}
+			skipped = append(skipped, fmt.Sprintf("blob %s: %s", desc.Digest, why))
 			continue
 		}
 		if h := p.holds[desc.Digest]; h != nil {
@@ -1290,16 +858,7 @@ func (p *partPrefetcher) run(ctx context.Context, job *partPrefetchJob) {
 			p.log(job, "skipped_expired", 0, 0, nil, time.Since(start), nil)
 		}
 		return
-	case !job.planned.Load() && p.held+need > p.cfg.budget:
-		// The budget bounds what fetching ahead holds unread on a guess; a
-		// planned offer is what the job's runs read, and is bounded by the
-		// disk's room alone.
-		job.budgetSkipped = true
-		p.mu.Unlock()
-		p.log(job, "skipped_budget", 0, 0, nil, time.Since(start), nil)
-		return
 	}
-	p.held += need
 	p.pending += need
 	// The disk check counts every running job's unwritten bytes, not only
 	// this one's: they all fill the same disk.
@@ -1313,14 +872,13 @@ func (p *partPrefetcher) run(ctx context.Context, job *partPrefetchJob) {
 	p.mu.Unlock()
 	if !c.partPrefetchRoom(pending) {
 		p.mu.Lock()
-		p.held -= need
 		p.pending -= need
 		for _, desc := range wanted {
 			delete(p.fetching, desc.Digest)
 		}
 		p.changedLocked()
 		p.mu.Unlock()
-		p.log(job, "skipped_budget", 0, 0, nil, time.Since(start), nil)
+		p.log(job, "skipped_room", 0, 0, nil, time.Since(start), nil)
 		return
 	}
 
@@ -1350,8 +908,8 @@ func (p *partPrefetcher) run(ctx context.Context, job *partPrefetchJob) {
 // line can miss requests, those still awaiting headers when it was logged
 // among them: only a done job's counts are complete.
 func (p *partPrefetcher) fetch(ctx context.Context, job *partPrefetchJob, record PersistedPartOffer, wanted []ocispecs.Descriptor) (blobs int, bytes int64, stats *partInstallStats, failure error) {
-	// An ahead job's reads may renew an expired address, which takes a
-	// demand to hold the renewal: its offer's, set by runAhead.
+	// A job's reads may renew an expired address, which takes a demand to
+	// hold the renewal: its offer's, set by runAhead.
 	provider := p.cache.PartContentSource().Provider(ctx, record, job.demand)
 	if parts, ok := provider.(*partContentProvider); ok {
 		stats = &partInstallStats{}
@@ -1402,9 +960,9 @@ func (p *partPrefetcher) fetch(ctx context.Context, job *partPrefetchJob, record
 			var err error
 			if !failed && p.wanted(job, desc.Digest) {
 				release, fetched, err = p.snapshot.PrefetchContent(ctx, desc, provider, p.cfg.ttl)
-				// An ahead job's chain is applied from holds: a blob already
+				// A job's chain is imported ahead from holds: a blob already
 				// stored is held too, so that its import ahead finds it.
-				if err == nil && !fetched && job.ahead {
+				if err == nil && !fetched {
 					release, held, err = p.snapshot.HoldContent(ctx, desc, p.cfg.ttl)
 				}
 			}
@@ -1482,7 +1040,6 @@ func (p *partPrefetcher) settle(job *partPrefetchJob, desc ocispecs.Descriptor, 
 		p.placeFetched[job.place] += desc.Size
 	}
 	if !fetched || len(offers) == 0 || consumed || p.closed {
-		p.held -= desc.Size
 		switch {
 		case downloaded && consumed:
 			p.used += desc.Size
@@ -1492,7 +1049,7 @@ func (p *partPrefetcher) settle(job *partPrefetchJob, desc ocispecs.Descriptor, 
 		}
 		return release
 	}
-	p.holds[desc.Digest] = &partPrefetchHold{bytes: desc.Size, release: release, offers: offers, expires: job.accepted.Add(p.cfg.ttl), downloaded: downloaded, place: job.place}
+	p.holds[desc.Digest] = &partPrefetchHold{bytes: desc.Size, release: release, offers: offers, expires: job.planned.Add(p.cfg.ttl), downloaded: downloaded, place: job.place}
 	for offer := range offers {
 		p.checkAheadLocked(offer)
 	}
@@ -1501,14 +1058,9 @@ func (p *partPrefetcher) settle(job *partPrefetchJob, desc ocispecs.Descriptor, 
 
 // checkAheadLocked starts importing offer's chain ahead of demand once one
 // of its blobs is held for it, unless it is imported or importing already, or
-// the ahead queue is on and offer isn't its worker's. Requires p.mu.
+// no plan named it: only a planned offer is imported ahead. Requires p.mu.
 func (p *partPrefetcher) checkAheadLocked(offer *partOffer) {
-	if p.importer == nil || p.closed || p.aheads[offer] != nil {
-		return
-	}
-	// With the ahead queue on, only its worker's offer and planned offers
-	// are imported ahead: the lanes download and hold.
-	if p.cfg.aheadOffer > 0 && offer != p.aheadCurrent && !p.plannedOffers[offer] {
+	if p.importer == nil || p.closed || p.aheads[offer] != nil || !p.plannedOffers[offer] {
 		return
 	}
 	layers := offer.layers
@@ -1529,7 +1081,7 @@ func (p *partPrefetcher) checkAheadLocked(offer *partOffer) {
 		return
 	}
 	ctx, cancel := context.WithCancel(p.ctx)
-	a := &partPrefetchAhead{cancel: cancel, expires: expires, done: make(chan struct{})}
+	a := &partPrefetchAhead{cancel: cancel, expires: expires}
 	for _, layer := range layers {
 		a.layers = append(a.layers, layer.layer.Descriptor.Digest)
 	}
@@ -1548,9 +1100,6 @@ func (p *partPrefetcher) importAhead(ctx context.Context, offer *partOffer, row 
 	defer p.wg.Done()
 	ctx, unlabel := wcprof.WithCPUKind(ctx, wcprof.CPUKindFetch)
 	defer unlabel()
-	if a.done != nil {
-		defer close(a.done)
-	}
 	start := time.Now()
 	var size int64
 	for _, layer := range offer.layers {
@@ -1593,7 +1142,7 @@ func (p *partPrefetcher) importAhead(ctx context.Context, offer *partOffer, row 
 	need := p.pending + size
 	p.mu.Unlock()
 	if !p.cache.partPrefetchRoom(need) {
-		outcome = "skipped_budget"
+		outcome = "skipped_room"
 	} else {
 		if ref, err = p.importer.ImportChain(ctx, chain); errors.Is(err, errPartPrefetchNotComing) {
 			outcome = "not_prefetched"
@@ -1608,7 +1157,7 @@ func (p *partPrefetcher) importAhead(ctx context.Context, offer *partOffer, row 
 	} else {
 		p.removeAheadLocked(a)
 	}
-	if a.gone && outcome != "skipped_budget" {
+	if a.gone && outcome != "skipped_room" {
 		outcome, err = "offer_gone", nil
 	}
 	p.mu.Unlock()
@@ -1684,7 +1233,7 @@ func (p *partPrefetcher) notComingLocked(offer *partOffer, desc ocispecs.Descrip
 	}
 	job := "no job"
 	if j := p.jobs[partPrefetchJobKey{offer: offer, lane: p.cfg.lane(desc.Size)}]; j != nil {
-		job = fmt.Sprintf("job gone %t, registered %t, ahead %t", j.gone, j.digests != nil, j.ahead)
+		job = fmt.Sprintf("job gone %t, registered %t", j.gone, j.digests != nil)
 	}
 	return download + "; " + job
 }
@@ -1730,7 +1279,6 @@ func (p *partPrefetcher) releaseIdle(now time.Time) {
 		if len(h.offers) == 0 || !now.Before(h.expires) {
 			idle = append(idle, h)
 			delete(p.holds, d)
-			p.held -= h.bytes
 			if h.downloaded {
 				p.unread += h.bytes
 			}
@@ -1776,8 +1324,6 @@ func (p *partPrefetcher) log(job *partPrefetchJob, outcome string, blobs int, by
 		"output", job.address.OutputPath.String(),
 		"part", string(job.address.Part),
 		"lane", job.lane.String(),
-		"ahead", job.ahead,
-		"planned", job.planned.Load(),
 		"chain_bytes", job.size,
 		"outcome", outcome,
 		"blobs", blobs,
@@ -1786,7 +1332,7 @@ func (p *partPrefetcher) log(job *partPrefetchJob, outcome string, blobs int, by
 		"ttfb", ttfb,
 		"idle_max", idleMax,
 		"duration", duration,
-		"lead", time.Since(job.accepted),
+		"lead", time.Since(job.planned),
 	}
 	if err != nil {
 		args = append(args, "error", err.Error())

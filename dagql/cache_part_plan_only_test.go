@@ -44,8 +44,9 @@ func (f *exhaustionFixture) restoreOffers(t *testing.T, chains ...chainFixture) 
 }
 
 // forEntry is the fixture over the restored entry number, whose part an
-// install can then demand.
-func (f *exhaustionFixture) forEntry(t *testing.T, number uint64) *exhaustionFixture {
+// install can then demand, and a channel closed once an install of it has
+// begun to prepare.
+func (f *exhaustionFixture) forEntry(t *testing.T, number uint64) (*exhaustionFixture, <-chan struct{}) {
 	t.Helper()
 	f.cache.egraphMu.RLock()
 	row := f.cache.resultsByID[sharedResultID(number)]
@@ -55,9 +56,14 @@ func (f *exhaustionFixture) forEntry(t *testing.T, number uint64) *exhaustionFix
 	g.receiver = Result[Typed]{shared: row}
 	g.operation = new(renewalFallbackOperation)
 	g.demand = &PartDemandState{target: f.address}
-	partLazyPreparationHooks.Store(number, func(context.Context) (LazyOperationInvocation, error) { return g.operation, nil })
+	started := make(chan struct{})
+	var once sync.Once
+	partLazyPreparationHooks.Store(number, func(context.Context) (LazyOperationInvocation, error) {
+		once.Do(func() { close(started) })
+		return g.operation, nil
+	})
 	t.Cleanup(func() { partLazyPreparationHooks.Delete(number) })
-	return &g
+	return &g, started
 }
 
 // installs starts the install of the fixture's part, and returns what it ends
@@ -88,7 +94,8 @@ func (f *exhaustionFixture) installLine(t *testing.T, number uint64) offerLine {
 //
 //   - A large part the plan names (planned) downloads slowly, layer by layer,
 //     while an offer of the same meaning replaces its own; an install that
-//     starts then joins the download and finds the first layer unpacked.
+//     starts then overlaps the download, ends only after it, and finds the
+//     first layer unpacked.
 //   - A large and a small part the plan doesn't name (unplanned-large,
 //     unplanned-small) are neither downloaded nor unpacked by anything but
 //     the install that demands them, which prefetching doesn't hold, import
@@ -169,7 +176,7 @@ func TestRestoredOffersAreFetchedAheadOnlyWhenPlanned(t *testing.T) {
 	// 3. An offer of the same meaning replaces the planned part's, at new
 	// addresses: the download goes on at the old ones, and the replacement
 	// takes over what it did.
-	planPart := f.forEntry(t, numbers[planned.tag])
+	planPart, planStarted := f.forEntry(t, numbers[planned.tag])
 	renewed := exhaustionOffer(planned, "", true)
 	for i := range planned.blobs {
 		renewed.Chain.Addresses[planned.digest(i)] = BlobAddress{URL: fmt.Sprintf("https://renewed.invalid/%s/%d", planned.tag, i)}
@@ -179,14 +186,26 @@ func TestRestoredOffersAreFetchedAheadOnlyWhenPlanned(t *testing.T) {
 	require.Len(t, offered, 1)
 	require.Equal(t, OfferAccepted, offered[0].Outcome)
 	require.True(t, offered[0].Replaced)
-	// An install starts while the second layer downloads, and joins it.
+	// An install starts while the second layer downloads. The install is
+	// signalled before its import begins, so this proves that the install
+	// and the download overlap, and that the install ends only after the
+	// download does. It doesn't observe the install waiting on the
+	// download's request.
+	renewedRequests := func() int {
+		return f.transport.count("https://renewed.invalid/planned/0") + f.transport.count("https://renewed.invalid/planned/1")
+	}
 	installed := planPart.installs()
-	require.Eventually(t, func() bool { return f.cache.partInstalls.Load() > 0 }, 10*time.Second, 5*time.Millisecond, "the install starts")
+	select {
+	case <-planStarted:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the install of the planned part never began")
+	}
 	select {
 	case err := <-installed:
 		t.Fatalf("the install ended before the planned part's second layer downloaded: %v", err)
-	default:
+	case <-time.After(100 * time.Millisecond):
 	}
+	require.Zero(t, renewedRequests(), "the install requests nothing while the planned download is in flight")
 	letGoSlow()
 	select {
 	case err := <-installed:
@@ -198,13 +217,12 @@ func TestRestoredOffersAreFetchedAheadOnlyWhenPlanned(t *testing.T) {
 	line := f.installLine(t, numbers[planned.tag])
 	require.EqualValues(t, 2, line.int(t, "prefetched"), "both layers are the plan's")
 	require.EqualValues(t, 2, f.store.Applies.Load()-applied, "each layer is unpacked once")
-	require.Zero(t, f.transport.count("https://renewed.invalid/planned/0")+f.transport.count("https://renewed.invalid/planned/1"),
-		"the replacement downloads nothing the download it took over did not")
+	require.Zero(t, renewedRequests(), "the replacement downloads nothing the download it took over did not")
 
 	// 4. The installs of the parts the plan doesn't name download and unpack
 	// by themselves, and prefetching holds, imports and logs nothing for them.
 	for _, chain := range []chainFixture{unplannedLarge, unplannedSmall} {
-		part := f.forEntry(t, numbers[chain.tag])
+		part, _ := f.forEntry(t, numbers[chain.tag])
 		select {
 		case err := <-part.installs():
 			require.NoError(t, err)
@@ -236,7 +254,7 @@ func TestRestoredOffersAreFetchedAheadOnlyWhenPlanned(t *testing.T) {
 		}
 		return false
 	}, 10*time.Second, 5*time.Millisecond, "the plan's download of the failing part fails")
-	failedPart := f.forEntry(t, numbers[failing.tag])
+	failedPart, _ := f.forEntry(t, numbers[failing.tag])
 	select {
 	case err := <-failedPart.installs():
 		require.NoError(t, err)
@@ -266,5 +284,5 @@ func TestRestoredOffersAreFetchedAheadOnlyWhenPlanned(t *testing.T) {
 	require.Empty(t, p.holds, "no hold is left")
 	require.Empty(t, p.aheads, "no import ahead is left")
 	require.Empty(t, p.fetching, "no download is left")
-	require.Zero(t, p.held, "no bytes are reserved")
+	require.Zero(t, p.pending, "no bytes are reserved")
 }

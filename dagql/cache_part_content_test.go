@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -116,13 +115,6 @@ func (tr *contentTestTransport) count(url string) int {
 	tr.mu.Lock()
 	defer tr.mu.Unlock()
 	return tr.requests[url]
-}
-
-// first is the index of url's first request among all of them, or -1.
-func (tr *contentTestTransport) first(url string) int {
-	tr.mu.Lock()
-	defer tr.mu.Unlock()
-	return slices.Index(tr.urls, url)
 }
 
 func (tr *contentTestTransport) total() int {

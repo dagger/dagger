@@ -3579,10 +3579,11 @@ type Cache struct {
 	imageEntriesCause atomic.Pointer[string]
 	snapshotGC        func(context.Context) error
 
-	// partPrefetcher, started on the first accepted offer, prefetches
-	// offered parts; partPrefetchMu orders its start and its close.
-	// partPrefetchConfig, when set before the first offer, replaces its
-	// bounds, for tests; partPrefetchRoom is WithPartPrefetchRoom's check.
+	// partPrefetcher, started on the first planned offer, prefetches the
+	// parts the service planned; partPrefetchMu orders its start and its
+	// close. partPrefetchConfig, when set before the first planned offer,
+	// replaces its bounds, for tests; partPrefetchRoom is
+	// WithPartPrefetchRoom's check.
 	partPrefetcher     atomic.Pointer[partPrefetcher]
 	partPrefetchMu     sync.Mutex
 	partPrefetchConfig *partPrefetchConfig
@@ -3590,9 +3591,6 @@ type Cache struct {
 	// partPlan holds the planned part fetches its worker hasn't found offers
 	// for yet (PlanPartFetch).
 	partPlan partFetchPlan
-	// partInstalls counts the installs of offered parts running, which
-	// the prefetcher's ahead worker waits for before taking an offer.
-	partInstalls atomic.Int64
 
 	// usageSnapshotChains carries the parent chains the last usage pass
 	// resolved into the next one; see snapshotChains.

@@ -952,8 +952,6 @@ func (d *PartDemandState) causes() error {
 }
 func (c *Cache) installChainPart(ctx context.Context, receiver AnyResult, source *PartSourceLease, permit *PartPermit, demand *PartDemandState) (rerr error) {
 	defer func() { rerr = errors.Join(rerr, source.Release(ctx)); permit.Release() }()
-	c.partInstallStarted()
-	defer c.partInstallEnded()
 	start := time.Now()
 	if c.snapshotManager == nil {
 		return fmt.Errorf("chain acquisition: no snapshot manager")
