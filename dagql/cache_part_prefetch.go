@@ -462,12 +462,6 @@ func (c *Cache) partOfferAccepted(ctx context.Context, row *sharedResult, key st
 	}
 }
 
-// partOfferRestored queues an offer a restore just attached for prefetch,
-// as partOfferAccepted queues any merge's.
-func (c *Cache) partOfferRestored(ctx context.Context, row *sharedResult, key string, offer *partOffer) {
-	c.partOfferAccepted(ctx, row, key, offer)
-}
-
 // partOfferPlanned queues a planned offer (PlanPartFetch) in the prefetcher's
 // planned queue: its blobs download ahead of any lane's, in the order the
 // plan fires, and its chain is imported as they land, so that its install
