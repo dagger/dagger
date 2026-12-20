@@ -1,0 +1,13 @@
+kind: Changed
+body: |
+  The remote cache fetches ahead only the parts it plans
+
+  An engine with the remote cache no longer downloads and unpacks every part a
+  restore offers before a call asks for it. It fetches ahead only the parts the
+  remote cache plans, because the job's earlier runs read them, and any other
+  part is downloaded by the install that needs it. On a fresh 4 CPU engine,
+  short checks ran 1.5-1.9 s faster, and the engine stopped downloading
+  gigabytes that nothing read.
+time: 2026-12-20T19:25:07Z
+custom:
+    Author: sipsma
