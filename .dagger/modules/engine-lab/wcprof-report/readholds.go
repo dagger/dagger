@@ -182,9 +182,6 @@ type noWriteAccount struct {
 	// unknownSides is the unknown time by what lay on either side of each
 	// stretch of it (sideKey).
 	unknownSides map[[2]string]int64
-	// windowed is whether the waits are cut at a window, whose edges then
-	// are the wait's.
-	windowed bool
 	// bands, when there is a series of the engine's CPU use, is the account by
 	// band of it.
 	bands *bandAccount
@@ -225,7 +222,11 @@ const (
 )
 
 // add accounts for the time of the wait segment p, inside the splitter's
-// window if it has one, that no hold for writing covered.
+// window if it has one, that no hold for writing covered. What lies on either
+// side of a stretch of time is read in the whole wait, and the window charges
+// only the part of the stretch inside it, so that a window's edge, which is
+// not where anything was recorded, never gives a stretch a neighbor it did not
+// have.
 func (n *noWriteAccount) add(s *holdSplitter, p *pathNode) {
 	from, to := s.span(p)
 	if to <= from {
@@ -236,44 +237,50 @@ func (n *noWriteAccount) add(s *holdSplitter, p *pathNode) {
 		before := n.named + n.handoff + n.unknown
 		defer func() { n.bands.addSegment(from, n.named+n.handoff+n.unknown-before) }()
 	}
-	// The pieces of [from, to) no hold for writing covers.
+	// The pieces of the whole wait no hold for writing covers.
 	var pieces [][2]int64
-	cursor := from
-	overlapping(s.holds, from, to, func(h *Hold, _ int64) {
-		if start := max(from, h.Start); start > cursor {
+	cursor := p.from
+	overlapping(s.holds, p.from, p.to, func(h *Hold, _ int64) {
+		if start := max(p.from, h.Start); start > cursor {
 			pieces = append(pieces, [2]int64{cursor, start})
 		}
-		cursor = max(cursor, min(h.End, to))
+		cursor = max(cursor, min(h.End, p.to))
 	})
-	if cursor < to {
-		pieces = append(pieces, [2]int64{cursor, to})
+	if cursor < p.to {
+		pieces = append(pieces, [2]int64{cursor, p.to})
 	}
 	// Each piece is cut at the hand-offs in it: what lies between them is for
 	// the holds for reading to explain.
 	for _, piece := range pieces {
+		charged := [2]int64{max(piece[0], from), min(piece[1], to)}
+		if charged[1] <= charged[0] {
+			continue
+		}
 		named, handoff, unknown := n.named, n.handoff, n.unknown
 		// What lay before the piece and what begins after it: a hold for
-		// writing, or the edge of the wait (or the window).
+		// writing, or the edge of the wait.
 		after, before := afterWrite, beforeWrite
-		if piece[0] == from {
+		if piece[0] == p.from {
 			after = afterWait
 		}
-		if piece[1] == to {
+		if piece[1] == p.to {
 			before = beforeWait
 		}
 		cursor := piece[0]
 		handoffsIn(s.holds, piece[0], piece[1], func(h *Hold, a, b int64) {
-			n.readsIn(p, cursor, a, after, beforeHandoff)
-			n.handoff += b - a
-			if n.bands != nil {
-				n.bands.add(a, b, timeHandoff)
+			n.readsIn(p, cursor, a, after, beforeHandoff, from, to)
+			if a, b := max(a, from), min(b, to); b > a {
+				n.handoff += b - a
+				if n.bands != nil {
+					n.bands.add(a, b, timeHandoff)
+				}
+				n.handoffs[h] = true
 			}
-			n.handoffs[h] = true
 			cursor, after = b, afterHandoff
 		})
-		n.readsIn(p, cursor, piece[1], after, before)
+		n.readsIn(p, cursor, piece[1], after, before, from, to)
 		// The stretch is told by its length inside the wait and the window.
-		length := piece[1] - piece[0]
+		length := charged[1] - charged[0]
 		i := 0
 		for i < len(gapLengths)-1 && length >= gapLengths[i].below {
 			i++
@@ -289,12 +296,17 @@ func (n *noWriteAccount) add(s *holdSplitter, p *pathNode) {
 // readsIn accounts for [from, to) of the wait p, time that neither a hold for
 // writing nor the hand-off covers: by the holds for reading that explain it,
 // and the rest as unknown. after is what lay before from and before what began
-// at to, for the unknown stretches that reach them.
-func (n *noWriteAccount) readsIn(p *pathNode, from, to int64, after, before string) {
+// at to, for the unknown stretches that reach them. Only the part inside
+// [charge0, charge1) is charged.
+func (n *noWriteAccount) readsIn(p *pathNode, from, to int64, after, before string, charge0, charge1 int64) {
 	if to <= from {
 		return
 	}
-	left := n.reads.explain(from, to, func(r *ReadHold, a, b int64) {
+	n.reads.explain(from, to, func(r *ReadHold, a, b int64) {
+		a, b = max(a, charge0), min(b, charge1)
+		if b <= a {
+			return
+		}
 		ns := b - a
 		n.named += ns
 		if n.bands != nil {
@@ -324,13 +336,17 @@ func (n *noWriteAccount) readsIn(p *pathNode, from, to int64, after, before stri
 		if b == to {
 			side[1] = before
 		}
+		a, b = max(a, charge0), min(b, charge1)
+		if b <= a {
+			return
+		}
 		n.unknownSides[side] += b - a
+		n.unknown += b - a
+		n.unknownBy[beganBehind(p.via)] += b - a
 		if n.bands != nil {
 			n.bands.add(a, b, kindOfSides(side))
 		}
 	})
-	n.unknown += left
-	n.unknownBy[beganBehind(p.via)] += left
 }
 
 // print says what the noHold time was, in the order named reads, hand-off,
@@ -352,11 +368,7 @@ func (n *noWriteAccount) print(o *out, noHold, readMin int64, top int) {
 		o.printf("      %-36s %10s %5.1f%%", k, fmtDur(n.unknownBy[k]), pct(n.unknownBy[k], noHold))
 	}
 	if n.unknown > 0 {
-		edge := ""
-		if n.windowed {
-			edge = " (a window's edge counts as the wait's)"
-		}
-		o.printf("    unknown, by what was recorded on either side of each stretch of it%s:", edge)
+		o.printf("    unknown, by what was recorded on either side of each stretch of it:")
 		sides := make([][2]string, 0, len(n.unknownSides))
 		for side := range n.unknownSides {
 			sides = append(sides, side)

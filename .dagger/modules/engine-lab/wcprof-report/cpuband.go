@@ -242,16 +242,18 @@ func (c *cpuSeries) bandAt(t int64) int {
 }
 
 // What the time no hold for writing covered was, for the account by band: the
-// named reads; the hand-off of a hold for writing; a stretch between the end of
-// a hold for writing and the start of a read (the readers let in ran once the
-// lock was free); a stretch between the end of a hold for writing and the end of
-// the wait (the waiter itself ran once the lock was free); and the rest of the
-// unknown.
+// named reads; the hand-off of a hold for writing; an unknown stretch between
+// the end of a hold for writing and the start of a read; an unknown stretch
+// between the end of a hold for writing and the end of the wait; and the rest of
+// the unknown. The two stretches are told by what was recorded beside them. That
+// a goroutine was waiting to run in them is a candidate reading, not a record: a
+// read shorter than the minimum that is recorded, or a reader that came later,
+// leaves the same stretch.
 const (
 	timeNamed = iota
 	timeHandoff
-	timeReaderStart
-	timeOwnStart
+	timeWriteToRead
+	timeWriteToEnd
 	timeOther
 	timeKinds
 )
@@ -274,9 +276,9 @@ type bandAcct struct {
 func kindOfSides(side [2]string) int {
 	switch {
 	case side[0] == afterWrite && side[1] == beforeRead:
-		return timeReaderStart
+		return timeWriteToRead
 	case side[0] == afterWrite && side[1] == beforeWait:
-		return timeOwnStart
+		return timeWriteToEnd
 	}
 	return timeOther
 }
@@ -376,12 +378,12 @@ func (c *bandAccount) print(o *out, span [2]int64, lock string) {
 		}
 	}
 
-	o.printf("  what the time no hold for writing covered was, in each band (the share of the band's): named reads; the hand-off of a hold for writing; the readers' hand-off, the stretches between the end of a hold for writing and the start of a read; the waiter's own start, between the end of one and the end of its wait; other unknown. The start latency is the three that are a goroutine waiting to run once the lock was free:")
-	o.printf("  %-14s %10s | %7s %9s %9s %9s %9s | %9s", "band", "no hold", "named", "hand-off", "readers", "own start", "other", "start lat.")
+	o.printf("  what the time no hold for writing covered was, in each band (the share of the band's): named reads; the hand-off of a hold for writing; the unknown stretches between the end of a hold for writing and the start of a read (w->read), and between the end of one and the end of the wait (w->end); other unknown. The last column adds the hand-off and those two stretches: a candidate for the time goroutines spent waiting to run once the lock was free, not a measurement of it, because a read shorter than the recorded minimum or a reader that came later leaves the same stretches:")
+	o.printf("  %-14s %10s | %7s %9s %9s %9s %9s | %9s", "band", "no hold", "named", "hand-off", "w->read", "w->end", "other", "candidate")
 	row := func(name string, b bandAcct) {
 		o.printf("  %-14s %10s | %6.1f%% %8.1f%% %8.1f%% %8.1f%% %8.1f%% | %8.1f%%", name, fmtDur(b.noHold),
-			pct(b.by[timeNamed], b.noHold), pct(b.by[timeHandoff], b.noHold), pct(b.by[timeReaderStart], b.noHold), pct(b.by[timeOwnStart], b.noHold), pct(b.by[timeOther], b.noHold),
-			pct(b.by[timeHandoff]+b.by[timeReaderStart]+b.by[timeOwnStart], b.noHold))
+			pct(b.by[timeNamed], b.noHold), pct(b.by[timeHandoff], b.noHold), pct(b.by[timeWriteToRead], b.noHold), pct(b.by[timeWriteToEnd], b.noHold), pct(b.by[timeOther], b.noHold),
+			pct(b.by[timeHandoff]+b.by[timeWriteToRead]+b.by[timeWriteToEnd], b.noHold))
 	}
 	for band := range c.bands {
 		if c.bands[band].noHold > 0 {

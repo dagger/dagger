@@ -113,13 +113,39 @@ func TestHoldsViewAccountsForTheWindowOnly(t *testing.T) {
 		"named reads 29.00ms 70.7%",
 		"hand-off 3.00ms 7.3% 2 holds' hand-offs",
 		"unknown 9.00ms 22.0%",
-		"unknown, by what was recorded on either side of each stretch of it (a window's edge counts as the wait's):",
+		"unknown, by what was recorded on either side of each stretch of it:",
 		"after a read ended before a hand-off began 7.00ms 17.1%",
 		"after a write hold ended before a read began 2.00ms 4.9%",
 		// The stretches inside the window are 12-20 (8ms: 6 read, 1 hand-off, 1
 		// unknown) and 25-58 (33ms: 23, 2 and 8).
 		"1ms to 10ms 1 8.00ms 19.5% | 75.0% 12.5% 12.5%",
 		"10ms and over 1 33.00ms 80.5% | 69.7% 6.1% 24.2%",
+	)
+}
+
+// What lies on either side of a stretch no hold for writing covered is read in
+// the whole wait, and a window charges only the part of the stretch inside it:
+// its edge is not where anything was recorded. The stretch 25-27 begins at the
+// end of a write hold and ends where a read began, so 25-26 of it is that
+// wherever the window ends; and with the window from 26 to 28, 26-27 of it is
+// still after a write hold, and 27-28 is the read that began at 27.
+func TestHoldsViewReadsWhatLiesBesideAStretchInTheWholeWait(t *testing.T) {
+	g := noHoldDump(t)
+	out := fields(report(t, g, Options{View: "holds", Op: 1, FromMS: 20, ToMS: 26}))
+	assertContains(t, out,
+		"(no write hold) 1.00ms",
+		"unknown 1.00ms 100.0%",
+		"after a write hold ended before a read began 1.00ms 100.0%",
+	)
+	if strings.Contains(out, "before the wait ended") {
+		t.Errorf("the window's edge is taken for the wait's end:\n%s", out)
+	}
+	out = fields(report(t, g, Options{View: "holds", Op: 1, FromMS: 26, ToMS: 28}))
+	assertContains(t, out,
+		"(no write hold) 2.00ms",
+		"named reads 1.00ms 50.0%",
+		"unknown 1.00ms 50.0%",
+		"after a write hold ended before a read began 1.00ms 50.0%",
 	)
 }
 

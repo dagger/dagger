@@ -139,7 +139,8 @@ func TestHoldsViewTellsTheTimeNoWriteHoldCoveredByCPUUse(t *testing.T) {
 		"the CPU pressure of the same seconds (engine_psi_cpu_some_us:",
 		"under 3 CPUs 30.00ms 50.0%",
 		"3.5 and above 70.00ms 25.0%",
-		// what it was: named, hand-off, readers' hand-off, own start, other, start latency
+		// what it was: named, hand-off, the stretches from a write hold's end to a
+		// read's start and to the wait's end, other, and the candidate for start latency
 		"under 3 CPUs 15.00ms | 73.3% 6.7% 13.3% 0.0% 6.7% | 20.0%",
 		"3.5 and above 30.00ms | 66.7% 13.3% 0.0% 0.0% 20.0% | 13.3%",
 		"all 45.00ms | 68.9% 11.1% 4.4% 0.0% 15.6% | 15.6%",
@@ -172,5 +173,22 @@ func TestHoldsViewTellsTheWindowByCPUUse(t *testing.T) {
 		"by the engine's CPU use (usage_usec of the cgroup file",
 		"under 3 CPUs 18.00ms 39.1% | 18.00ms 18.00ms 100.0% | 13.00ms 31.7% 72.2% |",
 		"3.5 and above 28.00ms 60.9% | 28.00ms 28.00ms 100.0% | 28.00ms 68.3% 100.0% |",
+	)
+}
+
+// The account by band is told for a window in which no hold for writing left
+// any time to account for, as for one that did: here the whole window, 21 to
+// 24ms, lies in the write hold 20-25.
+func TestHoldsViewTellsTheBandsOfAWindowNoWriteHoldCovers(t *testing.T) {
+	g := noHoldDump(t)
+	epoch := g.Header.EpochUnixNano
+	series := &cpuSeries{field: "engine_usec", epoch: epoch, ivs: []cpuInterval{
+		{from: epoch, to: epoch + 30*msNS, cpus: 2, band: 0, stall: -1},
+		{from: epoch + 30*msNS, to: epoch + 100*msNS, cpus: 3.8, band: 2, stall: -1},
+	}}
+	out := fields(report(t, g, Options{View: "holds", Op: 1, FromMS: 21, ToMS: 24, CPU: series}))
+	assertContains(t, out,
+		"by the engine's CPU use (engine_usec of the cgroup file",
+		"under 3 CPUs 3.00ms 100.0% | 3.00ms 3.00ms 100.0% | 0ns 0.0% 0.0% |",
 	)
 }

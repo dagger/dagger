@@ -550,7 +550,6 @@ func holdsView(o *out, g *Graph, opts Options) error {
 	)
 	shape := noHoldShape{windowed: windowed}
 	account := newNoWriteAccount(g, lock)
-	account.windowed = windowed
 	if opts.CPU != nil {
 		account.bands = newBandAccount(opts.CPU)
 		for _, r := range roots {
@@ -600,13 +599,13 @@ func holdsView(o *out, g *Graph, opts Options) error {
 		o.printf("")
 		shape.print(o, noHold)
 		account.print(o, noHold, g.Header.ReadHoldMinNS, opts.Top)
-		if account.bands != nil {
-			span := [2]int64{g.Start, g.End}
-			if windowed {
-				span = [2]int64{from, to}
-			}
-			account.bands.print(o, span, lock)
+	}
+	if account.bands != nil {
+		span := [2]int64{g.Start, g.End}
+		if windowed {
+			span = [2]int64{from, to}
 		}
+		account.bands.print(o, span, lock)
 	}
 	o.printf("")
 	printHandoffs(o, holds)
