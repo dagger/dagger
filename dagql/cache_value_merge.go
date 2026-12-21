@@ -447,8 +447,7 @@ func (c *Cache) CommitValueMerge(ctx context.Context, p *PreparedValueMerge) (Me
 			}
 			continue
 		}
-		commit, err := c.planValueMergeLocked(ctx, from, prep, targets)
-		steps.done("plan")
+		commit, err := c.planValueMergeLocked(ctx, from, prep, targets, steps)
 		var stale *mergeStaleError
 		if errors.As(err, &stale) {
 			c.egraphMu.Unlock()
@@ -1986,8 +1985,10 @@ type valueMergeCommit struct {
 
 // planValueMergeLocked decides every record and runs every check that can
 // fail, without changing the cache, by the rows' current entries as the
-// hold finds them (targets). Requires egraphMu for writing.
-func (c *Cache) planValueMergeLocked(ctx context.Context, from CacheID, prep *valueMergePrep, targets mergeTargets) (*valueMergeCommit, error) {
+// hold finds them (targets). Requires egraphMu for writing. It ends a step of
+// steps, which may be nil, as each of its parts is done: they replace one
+// step for the whole plan, so that a recording says which part takes the time.
+func (c *Cache) planValueMergeLocked(ctx context.Context, from CacheID, prep *valueMergePrep, targets mergeTargets, steps *mergeSteps) (*valueMergeCommit, error) {
 	if err := context.Cause(ctx); err != nil {
 		return nil, err
 	}
@@ -2004,6 +2005,7 @@ func (c *Cache) planValueMergeLocked(ctx context.Context, from CacheID, prep *va
 	if stale, why := c.staleHeldPartsLocked(prep, targets); len(stale) > 0 {
 		return nil, &mergeStaleError{ordinals: stale, why: why}
 	}
+	steps.done("plan.stale")
 
 	c.decideMergeRowsLocked(commit)
 	// Everything after the decisions reads the payloads and parts of the
@@ -2012,6 +2014,7 @@ func (c *Cache) planValueMergeLocked(ctx context.Context, from CacheID, prep *va
 	if commit.installsLight() {
 		return nil, errMergeNeedsFullPrep
 	}
+	steps.done("plan.decide")
 	commit.byNumber = make(map[sharedResultID]*sharedResult, len(commit.rows))
 	commit.installed = map[*sharedResult]*mergeRow{}
 	for _, row := range commit.rows {
@@ -2020,16 +2023,20 @@ func (c *Cache) planValueMergeLocked(ctx context.Context, from CacheID, prep *va
 			commit.installed[row.res] = row
 		}
 	}
+	steps.done("plan.maps")
 
 	if err := c.relocateMergeRowsLocked(commit); err != nil {
 		return nil, err
 	}
+	steps.done("plan.relocate")
 	if err := c.selectMergedOffersLocked(commit); err != nil {
 		return nil, err
 	}
+	steps.done("plan.offers")
 	if err := c.checkMergeGraphLocked(ctx, commit); err != nil {
 		return nil, err
 	}
+	steps.done("plan.check")
 	return commit, nil
 }
 
