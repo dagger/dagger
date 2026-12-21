@@ -27,6 +27,13 @@ type waitNode interface {
 	// waitEnded reports whether the node's work is over, so that it waits for
 	// nothing any more. callsMu must be held.
 	waitEnded() bool
+	// waitReuseDeclined reports whether the node is a run whose resolver declined
+	// reuse of its result (DeclineReuse), which releases the callers that joined
+	// it: they make the call themselves, so their waits on it hold nothing up,
+	// though each is recorded until its caller has unwound. The resolver's flag
+	// turns true just before the release takes callsMu, which changes no outcome:
+	// a decline cannot be undone. callsMu must be held.
+	waitReuseDeclined() bool
 }
 
 // waitSet is the edges that go out of a node: the work it waits on.
@@ -39,57 +46,84 @@ type waitSet struct {
 // engine can release its waiter to run its call itself. Every other wait is
 // not.
 type waitEdge struct {
-	// local counts the waits that cannot be broken.
+	// to is the node the edge goes to.
+	to waitNode
+	// local counts the waits that cannot be broken and that nothing releases: the
+	// call that started a run waiting on it, and the waits on lazy evaluations.
 	local int
+	// joins counts the waits of callers of the run's own session that joined it.
+	// They cannot be broken either, but the run releases them when it declines
+	// reuse of its result, and they count for nothing from then (held).
+	joins int
 	// foreign are the foreign call joins that wait now, oldest first.
 	foreign []*foreignWaiter
 }
 
-func (s *waitSet) add(to waitNode, fw *foreignWaiter) {
+// add records a wait of the set's node on to. joined is whether the wait is that
+// of a call that joined the run to, which is not the call that started it, and
+// fw is the waiter when the join is a foreign call join.
+func (s *waitSet) add(to waitNode, joined bool, fw *foreignWaiter) {
 	if s.edges == nil {
 		s.edges = map[waitNode]*waitEdge{}
 	}
 	e := s.edges[to]
 	if e == nil {
-		e = &waitEdge{}
+		e = &waitEdge{to: to}
 		s.edges[to] = e
 	}
-	if fw == nil {
+	switch {
+	case fw != nil:
+		e.foreign = append(e.foreign, fw)
+	case joined:
+		e.joins++
+	default:
 		e.local++
-		return
 	}
-	e.foreign = append(e.foreign, fw)
 }
 
-func (s *waitSet) remove(to waitNode, fw *foreignWaiter) {
+// remove undoes add, with the same joined and fw.
+func (s *waitSet) remove(to waitNode, joined bool, fw *foreignWaiter) {
 	e := s.edges[to]
 	if e == nil {
 		return
 	}
-	if fw == nil {
-		e.local--
-	} else {
+	switch {
+	case fw != nil:
 		for i, waiter := range e.foreign {
 			if waiter == fw {
 				e.foreign = append(e.foreign[:i], e.foreign[i+1:]...)
 				break
 			}
 		}
+	case joined:
+		e.joins--
+	default:
+		e.local--
 	}
-	if e.local <= 0 && len(e.foreign) == 0 {
+	if e.local <= 0 && e.joins <= 0 && len(e.foreign) == 0 {
 		delete(s.edges, to)
 	}
 }
 
 // activeForeign reports whether the foreign waiter still waits, and the run has
-// not released it.
+// not released it: not by excluding it, and not by declining reuse of its result.
 func activeForeign(fw *foreignWaiter) bool {
-	return !fw.left && fw.excludedBy == ""
+	return !fw.left && !fw.releasedByDecline && fw.excludedBy == ""
+}
+
+// held reports whether a wait that the engine cannot break still holds on the
+// edge. The creator's wait and the waits on lazy evaluations hold until they
+// end. A joiner's wait holds until it ends too, unless the run declined reuse of
+// its result and released its joiners: the call that joined it then runs its call
+// itself, so it waits on nothing, though its wait is recorded until it has
+// unwound.
+func (e *waitEdge) held() bool {
+	return e.local > 0 || (e.joins > 0 && !e.to.waitReuseDeclined())
 }
 
 // active reports whether any wait on the edge still holds.
 func (e *waitEdge) active() bool {
-	if e.local > 0 {
+	if e.held() {
 		return true
 	}
 	for _, fw := range e.foreign {
@@ -104,7 +138,7 @@ func (e *waitEdge) active() bool {
 // one it cannot release, and at least one foreign waiter is one the run has not
 // begun to decide for.
 func (e *waitEdge) breakable() bool {
-	if e.local > 0 {
+	if e.held() {
 		return false
 	}
 	for _, fw := range e.foreign {
@@ -223,25 +257,27 @@ func waitNodeOf(ctx context.Context) waitNode {
 // addWaitLocked records that the work ctx runs under, if any, waits on to. The
 // wait of a node whose work is over holds nothing up, so it is not recorded: a
 // service that a run started, and that outlives it, makes its requests under
-// the run's ended node. fw is the waiter when the wait is a foreign call join.
-// callsMu must be held.
-func addWaitLocked(ctx context.Context, to waitNode, fw *foreignWaiter) {
+// the run's ended node. joined is whether the wait is that of a call that joined
+// the run to, and fw the waiter when the join is a foreign call join. The wait of
+// the call that started the run is not a join. callsMu must be held.
+func addWaitLocked(ctx context.Context, to waitNode, joined bool, fw *foreignWaiter) {
 	from := waitNodeOf(ctx)
 	if from == nil || from.waitEnded() {
 		return
 	}
-	from.waitSet().add(to, fw)
+	from.waitSet().add(to, joined, fw)
 }
 
-// removeWait undoes addWaitLocked once the wait on to ends.
-func (c *Cache) removeWait(ctx context.Context, to waitNode, fw *foreignWaiter) {
+// removeWait undoes addWaitLocked once the wait on to ends, with the same joined
+// and fw.
+func (c *Cache) removeWait(ctx context.Context, to waitNode, joined bool, fw *foreignWaiter) {
 	from := waitNodeOf(ctx)
 	if from == nil {
 		return
 	}
 	c.callsMu.Lock()
 	defer c.callsMu.Unlock()
-	from.waitSet().remove(to, fw)
+	from.waitSet().remove(to, joined, fw)
 }
 
 // sharedReleaseCycle is the reason a foreign waiter is released to break a cycle
@@ -351,12 +387,12 @@ func (c *Cache) beginLazyWait(ctx context.Context, attempt *lazyEvalAttempt) (en
 		c.callsMu.Unlock()
 		return func() {}
 	}
-	from.waitSet().add(attempt, nil)
+	from.waitSet().add(attempt, false, nil)
 	c.checkLazyJoinCycleLocked(ctx, attempt)
 	c.callsMu.Unlock()
 	return func() {
 		c.callsMu.Lock()
-		from.waitSet().remove(attempt, nil)
+		from.waitSet().remove(attempt, false, nil)
 		c.callsMu.Unlock()
 	}
 }

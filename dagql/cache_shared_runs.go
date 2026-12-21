@@ -83,6 +83,15 @@ type foreignWaiter struct {
 	// left is set under callsMu when the waiter stops waiting.
 	left bool
 
+	// releasedByDecline is set under callsMu when the run's resolver declines reuse
+	// of its result (DeclineReuse), in the hold that wakes the waiter through
+	// reuseDeclinedCh. From then the waiter waits on nothing that the run does, so
+	// it counts for nothing in the wait graph (activeForeign), and no exclusion
+	// claims it and closes excluded (excludeForeignLocked): the waiter then has one
+	// reason to stop, and runs its call itself as every caller the decline released
+	// does.
+	releasedByDecline bool
+
 	// excluded is closed, and excludedBy says why, when the run learns while it
 	// goes on that its result is not for the waiter's session: the waiter stops
 	// waiting and runs its call itself. Both are set under callsMu, by
@@ -432,7 +441,7 @@ func (c *Cache) joinRunLocked(ctx context.Context, oc *ongoingCall, sessionID st
 	}
 	oc.waiters++
 	if sessionID == oc.producerSession {
-		addWaitLocked(ctx, oc, nil)
+		addWaitLocked(ctx, oc, true, nil)
 		if req.IsPersistable {
 			oc.isPersistable.Store(true)
 		}
@@ -456,7 +465,7 @@ func (c *Cache) joinRunLocked(ctx context.Context, oc *ongoingCall, sessionID st
 		joinedAt:  time.Now(),
 		joinSeq:   c.waitSeq,
 	}
-	addWaitLocked(ctx, oc, fw)
+	addWaitLocked(ctx, oc, true, fw)
 	oc.foreign = append(oc.foreign, fw)
 	oc.foreignActive.Add(1)
 	c.sharedJoins.Add(1)
@@ -488,10 +497,10 @@ func (oc *ongoingCall) foreignWaitersLocked() []*foreignWaiter {
 // the reason: the run has learned that its result is not for the waiter's
 // session, or that the waiter closes a cycle between runs, so the waiter need
 // not wait for the end to run its call itself. A waiter that left, that was
-// excluded already, or that the run has begun to decide for stays as it is.
-// callsMu must be held.
+// excluded already, that the run released by declining reuse, or that the run
+// has begun to decide for stays as it is. callsMu must be held.
 func excludeForeignLocked(fw *foreignWaiter, reason string) {
-	if fw.left || fw.deciding || fw.excludedBy != "" {
+	if fw.deciding || !activeForeign(fw) {
 		return
 	}
 	fw.excludedBy = reason
@@ -628,12 +637,12 @@ func (c *Cache) decideForeignWaiters(ctx context.Context, oc *ongoingCall, waite
 }
 
 // foreignWaiterStillWaiting reports whether a foreign waiter is still waiting:
-// it has not left, the run has not excluded it, its caller is not cancelled, and
-// its session is not released. A waiter that is still waiting is then one the
-// run decides for.
+// it has not left, the run has neither excluded it nor released it by declining
+// reuse, its caller is not cancelled, and its session is not released. A waiter
+// that is still waiting is then one the run decides for.
 func (c *Cache) foreignWaiterStillWaiting(fw *foreignWaiter) bool {
 	c.callsMu.Lock()
-	waiting := !fw.left && fw.excludedBy == ""
+	waiting := activeForeign(fw)
 	if waiting {
 		// From here the run's decision is the waiter's outcome: an exclusion that
 		// comes after it changes nothing (excludeForeignLocked).

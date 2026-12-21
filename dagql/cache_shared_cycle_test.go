@@ -488,13 +488,41 @@ func newWaitGraphTest(t *testing.T) *waitGraphTest {
 	return &waitGraphTest{t: t, cache: &Cache{}}
 }
 
+// run is a run that the session started. Its resolver can decline reuse
+// (decline), which releases the callers that joined it as the run's own does.
 func (g *waitGraphTest) run(session string) *ongoingCall {
-	return &ongoingCall{producerSession: session}
+	oc := &ongoingCall{producerSession: session, reuseDeclinedCh: make(chan struct{}), persistDecline: &persistDecline{}}
+	oc.persistDecline.raise = func() { g.cache.releaseJoinersOfDeclinedReuse(oc) }
+	return oc
 }
 
-// local makes from wait on to as work does that the engine cannot release.
+// local makes from wait on to as the call that started the run to does, or as
+// work does that waits on a lazy evaluation: a wait that the engine cannot
+// release and that nothing else releases.
 func (g *waitGraphTest) local(from, to waitNode) {
-	from.waitSet().add(to, nil)
+	from.waitSet().add(to, false, nil)
+}
+
+// join is the join of the run target by the work of waiter, as a call of the
+// session makes it: checked for a cycle, and recorded if it closes none. It
+// returns the waiter if the call is of another session than the run's.
+func (g *waitGraphTest) join(waiter waitNode, target *ongoingCall, session string) (*foreignWaiter, error) {
+	g.cache.callsMu.Lock()
+	defer g.cache.callsMu.Unlock()
+	return g.cache.joinRunLocked(withWaitNode(context.Background(), waiter), target, session, &CallRequest{}, requestIdentity{})
+}
+
+// decline is the resolver of the run declining reuse, as it does outside
+// callsMu.
+func (g *waitGraphTest) decline(run *ongoingCall) {
+	DeclineReuse(context.WithValue(context.Background(), persistDeclineKey{}, run.persistDecline))
+}
+
+// waitsOn is how many nodes the work of from waits on, as the graph records it.
+func (g *waitGraphTest) waitsOn(from waitNode) int {
+	g.cache.callsMu.Lock()
+	defer g.cache.callsMu.Unlock()
+	return len(from.waitSet().edges)
 }
 
 // foreign makes from wait on to as a call of another session does that joined its
@@ -502,7 +530,7 @@ func (g *waitGraphTest) local(from, to waitNode) {
 func (g *waitGraphTest) foreign(from waitNode, to *ongoingCall) *foreignWaiter {
 	g.seq++
 	fw := &foreignWaiter{excluded: make(chan struct{}), joinSeq: g.seq}
-	from.waitSet().add(to, fw)
+	from.waitSet().add(to, true, fw)
 	to.foreign = append(to.foreign, fw)
 	return fw
 }
@@ -720,7 +748,7 @@ func TestWaitGraphIgnoresANodeWhoseWorkIsOver(t *testing.T) {
 	ended, target := g.run("a"), g.run("a")
 	g.cache.callsMu.Lock()
 	ended.workEnded = true
-	addWaitLocked(withWaitNode(context.Background(), ended), target, nil)
+	addWaitLocked(withWaitNode(context.Background(), ended), target, false, nil)
 	recorded := len(ended.waits.edges)
 	g.cache.callsMu.Unlock()
 	assert.Equal(t, 0, recorded)
@@ -735,7 +763,7 @@ func TestWaitGraphIgnoresANodeWhoseWorkIsOver(t *testing.T) {
 	finished := &lazyEvalAttempt{}
 	g.cache.callsMu.Lock()
 	finished.ended = true
-	addWaitLocked(withWaitNode(context.Background(), finished), target, nil)
+	addWaitLocked(withWaitNode(context.Background(), finished), target, false, nil)
 	recorded = len(finished.waits.edges)
 	g.cache.callsMu.Unlock()
 	assert.Equal(t, 0, recorded)
@@ -822,17 +850,181 @@ func TestWaitGraphEdgeEndsWithItsLastWait(t *testing.T) {
 	from, to := g.run("a"), g.run("b")
 	ctx := withWaitNode(context.Background(), from)
 	g.local(from, to)
-	g.local(from, to)
+	from.waitSet().add(to, true, nil)
 	fw := g.foreign(from, to)
-	edges := func() int {
-		g.cache.callsMu.Lock()
-		defer g.cache.callsMu.Unlock()
-		return len(from.waits.edges)
-	}
-	g.cache.removeWait(ctx, to, nil)
+	g.local(from, to)
+	edges := func() int { return g.waitsOn(from) }
+	g.cache.removeWait(ctx, to, false, nil)
 	assert.Equal(t, 1, edges())
-	g.cache.removeWait(ctx, to, fw)
+	g.cache.removeWait(ctx, to, true, fw)
 	assert.Equal(t, 1, edges())
-	g.cache.removeWait(ctx, to, nil)
+	g.cache.removeWait(ctx, to, true, nil)
+	assert.Equal(t, 1, edges())
+	g.cache.removeWait(ctx, to, false, nil)
 	assert.Equal(t, 0, edges())
+}
+
+// A run whose resolver declines reuse releases the callers of its own session
+// that joined it, so their waits on it count for nothing from then, though each
+// stays recorded until its caller has unwound. The run's work can then call what
+// the joiner runs, which the engine does not refuse as a cycle: the joiner makes
+// its call itself and waits on nothing.
+func TestWaitGraphDeclinedRunIgnoresTheWaitsOfTheCallersItReleased(t *testing.T) {
+	t.Parallel()
+
+	g := newWaitGraphTest(t)
+	x, y := g.run("a"), g.run("a")
+	// x's nested request joins the run of y, and y's work calls x's run.
+	_, err := g.join(x, y, "a")
+	assert.NilError(t, err)
+	assert.ErrorIs(t, g.check(y, x, false), ErrCacheRecursiveCall, "the join closes a cycle until y declines")
+
+	g.decline(y)
+	assert.Equal(t, 1, g.waitsOn(x), "the wait is recorded until its caller has unwound")
+	assert.NilError(t, g.check(y, x, false))
+	_, err = g.join(y, x, "a")
+	assert.NilError(t, err)
+
+	g.cache.removeWait(withWaitNode(context.Background(), x), y, true, nil)
+	assert.Equal(t, 0, g.waitsOn(x), "the wait of the joiner ends with it")
+	assert.Equal(t, 1, g.waitsOn(y))
+}
+
+// The call that started a run waits on it whatever the run declines: only the
+// callers that joined the run are released.
+func TestWaitGraphDeclinedRunStillWaitsOnTheCallThatStartedIt(t *testing.T) {
+	t.Parallel()
+
+	t.Run("the creator", func(t *testing.T) {
+		g := newWaitGraphTest(t)
+		x, y := g.run("a"), g.run("a")
+		g.local(x, y)
+		g.decline(y)
+		assert.ErrorIs(t, g.check(y, x, false), ErrCacheRecursiveCall)
+	})
+
+	t.Run("the creator that joined the run too", func(t *testing.T) {
+		g := newWaitGraphTest(t)
+		x, y := g.run("a"), g.run("a")
+		ctx := withWaitNode(context.Background(), x)
+		g.local(x, y)
+		_, err := g.join(x, y, "a")
+		assert.NilError(t, err)
+		g.decline(y)
+		assert.ErrorIs(t, g.check(y, x, false), ErrCacheRecursiveCall)
+
+		// The joiner unwinds. The creator still waits, and its wait is the one that
+		// ends the edge.
+		g.cache.removeWait(ctx, y, true, nil)
+		assert.Equal(t, 1, g.waitsOn(x))
+		assert.ErrorIs(t, g.check(y, x, false), ErrCacheRecursiveCall)
+		g.cache.removeWait(ctx, y, false, nil)
+		assert.Equal(t, 0, g.waitsOn(x))
+		assert.NilError(t, g.check(y, x, false))
+	})
+}
+
+// A foreign waiter that the decline released waits on nothing that the run does:
+// it refuses no join, no cycle is broken at it, and nothing excludes it, which
+// would close its excluded channel beside the one the decline woke it through
+// and could change which retry it makes.
+func TestWaitGraphDeclinedRunCountsNoForeignWaiterItReleased(t *testing.T) {
+	t.Parallel()
+
+	g := newWaitGraphTest(t)
+	x, y := g.run("b"), g.run("a")
+	// x, of another session, joins the run of y, and y's work then calls x's run.
+	fw, err := g.join(x, y, "b")
+	assert.NilError(t, err)
+	assert.Assert(t, fw != nil)
+	assert.ErrorIs(t, g.check(y, x, true), errRunOwnCall, "the join closes a cycle until y declines")
+	assert.Equal(t, uint64(1), g.cache.SharedCallStats().CycleRefusals)
+
+	g.decline(y)
+	notExcluded := func() {
+		t.Helper()
+		assert.Equal(t, "", fw.excludedBy)
+		select {
+		case <-fw.excluded:
+			t.Fatal("the released waiter was excluded as well")
+		default:
+		}
+	}
+	assert.NilError(t, g.check(y, x, true), "no join is refused for a waiter that is released")
+	assert.Equal(t, uint64(1), g.cache.SharedCallStats().CycleRefusals)
+	notExcluded()
+	assert.NilError(t, g.check(y, x, false), "no cycle is broken at a waiter that is released")
+	notExcluded()
+	g.cache.callsMu.Lock()
+	excludeForeignLocked(fw, sharedReleaseBorrowed)
+	g.cache.callsMu.Unlock()
+	notExcluded()
+
+	// The run does not decide for it, or claim for it, either.
+	assert.Assert(t, !g.cache.foreignWaiterStillWaiting(fw))
+	assert.Assert(t, !fw.deciding)
+
+	g.cache.removeWait(withWaitNode(context.Background(), x), y, true, fw)
+	assert.Equal(t, 0, g.waitsOn(x))
+}
+
+// A call that started a run and ran into its own decline still fails a cycle
+// through the run's creator: its creator waits on it as the run's work waits on
+// its creator's. The call that started the run is not one that joined it, so the
+// decline releases nobody there, and the cycle is one that nothing ends.
+func TestCacheDeclinedRunFailsACycleThroughTheCallThatStartedIt(t *testing.T) {
+	t.Parallel()
+
+	f := newCacheTestShare(t, "xdeclined")
+	x, y := f.callNamed("a", "x"), f.callNamed("a", "y")
+	got := f.receive(f.call(f.ctx("a"), "a", x, func(ctx context.Context) (AnyResult, error) {
+		return f.nested(ctx, "a", y, func(ctx context.Context) (AnyResult, error) {
+			DeclineReuse(ctx)
+			return f.nested(ctx, "a", x, f.mustNotRun)
+		})
+	}), "the call of x")
+	assert.Assert(t, errors.Is(got.err, ErrCacheRecursiveCall), "got %v", got.err)
+	f.releaseSessions("a")
+}
+
+// The wait of a call on a run leaves the graph when it ends, whether the call
+// started the run or joined it: the call removes it as the kind it was recorded
+// as (wait), so no wait of a call that has returned is left to be counted.
+func TestCacheWaitOnARunLeavesTheGraphWhenItEnds(t *testing.T) {
+	t.Parallel()
+
+	f := newCacheTestShare(t, "xleaves")
+	gate := newCacheTestGate(t)
+	x, y, z := f.callNamed("a", "x"), f.callNamed("a", "y"), f.callNamed("a", "z")
+	waitsOf := func(node WaitNode) int {
+		f.cache.callsMu.Lock()
+		defer f.cache.callsMu.Unlock()
+		return len(node.node.waitSet().edges)
+	}
+	yDone := f.call(f.ctx("a"), "a", y, f.gated(gate, y, 7, nil))
+	gate.awaitStarted(t)
+
+	nodes := make(chan WaitNode, 1)
+	var afterJoin, afterStart int
+	xDone := f.call(f.ctx("a"), "a", x, func(ctx context.Context) (AnyResult, error) {
+		nodes <- CurrentWaitNode(ctx)
+		// A nested request that joins the run of y, then one that starts a run of z.
+		if _, err := f.nested(ctx, "a", f.callNamed("a", "y"), f.mustNotRun); err != nil {
+			return nil, err
+		}
+		afterJoin = waitsOf(CurrentWaitNode(ctx))
+		if _, err := f.nested(ctx, "a", z, f.immediate(z, 1)); err != nil {
+			return nil, err
+		}
+		afterStart = waitsOf(CurrentWaitNode(ctx))
+		return f.value(x, 1), nil
+	})
+	node := <-nodes
+	require.Eventually(t, func() bool { return waitsOf(node) == 1 }, 5*time.Second, time.Millisecond, "the call of x did not join the run of y")
+	gate.release()
+	assert.NilError(t, f.receive(xDone, "the call of x").err)
+	assert.NilError(t, f.receive(yDone, "the call of y").err)
+	assert.Equal(t, 0, afterJoin, "the wait on the run it joined stayed in the graph")
+	assert.Equal(t, 0, afterStart, "the wait on the run it started stayed in the graph")
+	f.releaseSessions("a")
 }

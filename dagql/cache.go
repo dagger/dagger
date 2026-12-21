@@ -3960,6 +3960,9 @@ func (a *lazyEvalAttempt) waitSet() *waitSet { return &a.waits }
 
 func (a *lazyEvalAttempt) waitEnded() bool { return a.ended }
 
+// Nobody joins an attempt: a wait on it is the waiter's own.
+func (a *lazyEvalAttempt) waitReuseDeclined() bool { return false }
+
 type sessionResourceBindings struct {
 	latestClientID string
 	byClientID     map[string]any
@@ -5149,6 +5152,8 @@ type runPublication struct {
 
 func (oc *ongoingCall) waitEnded() bool { return oc.workEnded }
 
+func (oc *ongoingCall) waitReuseDeclined() bool { return oc.persistDecline.isReuseDeclined() }
+
 // retireOngoingCallLocked closes the run oc to joins: it removes oc from
 // ongoingCalls if it is still the published call for its keys, since a
 // successor that took the keys over keeps its entry, and from the indexes of
@@ -5175,8 +5180,10 @@ func (c *Cache) releaseJoinersOfDeclinedReuse(oc *ongoingCall) {
 	defer c.callsMu.Unlock()
 	c.retireOngoingCallLocked(oc)
 	// What the run does from here is not for the waiters of other sessions
-	// either, whose copies of it end before it goes on.
+	// either, whose copies of it end before it goes on. Each is marked in this hold
+	// of callsMu, before any is woken, so that no exclusion claims it from now on.
 	for _, fw := range oc.foreignWaitersLocked() {
+		fw.releasedByDecline = true
 		cutCopyLocked(fw)
 	}
 	close(oc.reuseDeclinedCh)
@@ -8736,7 +8743,8 @@ func (c *Cache) getOrInitCallInner(
 	decline.raise = func() { c.releaseJoinersOfDeclinedReuse(oc) }
 	decline.bindRun = func() { c.bindRunToProducer(oc) }
 	borrowed.onBorrow = func() { c.releaseWaitersLackingBorrowed(oc) }
-	addWaitLocked(ctx, oc, nil)
+	// The call that starts the run waits on it, and is not one that joined it.
+	addWaitLocked(ctx, oc, false, nil)
 	if req.IsPersistable {
 		oc.isPersistable.Store(true)
 	}
@@ -9196,7 +9204,7 @@ func (c *Cache) wait(
 	joined bool,
 	fw *foreignWaiter,
 ) (AnyResult, error) {
-	defer c.removeWait(ctx, oc, fw)
+	defer c.removeWait(ctx, oc, joined, fw)
 	// The caller of the call reads its mark whatever the call's outcome: a call
 	// that declined reuse and then failed, as a prompt that was cancelled does,
 	// still stands alone, and so does what stands for it (CallScopes). A caller
