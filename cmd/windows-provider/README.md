@@ -3,7 +3,7 @@
 Use `windows(exclusive: true)` to run a command sequence alone in a disposable Windows VM.
 
 | Request | VM | Account |
-|---|---|---|
+| --- | --- | --- |
 | `windows().withExec(...)` | Reusable | New standard user per sequence |
 | `windows(exclusive: true).withExec(...)` | Private | New standard user |
 | A bound service, terminal or nested Dagger session | Private | Standard user by default |

@@ -24092,8 +24092,8 @@ export class WindowsContainer extends BaseClient {
 
   /**
    * Run a command as a standard Windows user.
-   * @param opts.experimentalPrivilegedNesting Install the Windows CLI and connect this command to a nested Dagger session in a private VM.
    * @param args Executable and arguments. Use an explicit shell for pipes and redirection.
+   * @param opts.experimentalPrivilegedNesting Install the Windows CLI and connect this command to a nested Dagger session in a private VM.
    * @param opts.timeoutSeconds Command timeout in seconds. Zero selects 1800 seconds. Maximum 7200.
    * @param opts.noCache Run a fresh sequence even if this client already evaluated it.
    */
@@ -24156,8 +24156,8 @@ export class WindowsContainer extends BaseClient {
 
   /**
    * Run this command as administrator in a private VM. The provider must allow system commands.
-   * @param opts.experimentalPrivilegedNesting Install the Windows CLI and connect this command to a nested Dagger session in a private VM.
    * @param args Executable and arguments. Use an explicit shell for pipes and redirection.
+   * @param opts.experimentalPrivilegedNesting Install the Windows CLI and connect this command to a nested Dagger session in a private VM.
    * @param opts.timeoutSeconds Command timeout in seconds. Zero selects 1800 seconds. Maximum 7200.
    * @param opts.noCache Run a fresh sequence even if this client already evaluated it.
    */

@@ -1,4 +1,4 @@
-# Build on Linux. Test on Windows and macOS.
+# Build on Linux and test on Windows and macOS
 
 A Linux container builds two Go binaries. Each VM gets its own binary. The two tests can run in parallel.
 
