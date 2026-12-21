@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/containerd/containerd/v2/core/content"
 	"github.com/containerd/containerd/v2/pkg/namespaces"
@@ -229,8 +230,8 @@ func TestExportChainDoesNotCompressContentTheEngineImported(t *testing.T) {
 }
 
 // One file in two layers of an export is compressed once, whether it is held
-// in memory or streamed, however the layers are built at once: the export
-// takes the blob the first layer's file made for the second's.
+// in memory or streamed, when the export builds both layers at once: the layer
+// that reaches the file second takes the blob the first makes.
 func TestExportChainCompressesAFileOnceAcrossItsLayers(t *testing.T) {
 	t.Parallel()
 	for _, c := range []struct {
@@ -255,7 +256,11 @@ func TestExportChainCompressesAFileOnceAcrossItsLayers(t *testing.T) {
 				written.Add(int64(len(p)))
 				return nil
 			}
-			chain := exportChains(t, []bkcache.ImmutableRef{ab}, listingsConfig(compression.New(compression.Zstd)))[0]
+			cfg := listingsConfig(compression.New(compression.Zstd))
+			cfg.Builds = config.LayerBuilds{Workers: 2}
+			peak := trackDiffs(producer, 2, 5*time.Second)
+			chain := exportChains(t, []bkcache.ImmutableRef{ab}, cfg)[0]
+			require.EqualValues(t, 2, peak.Load(), "the two layers were built at once")
 			require.Equal(t, []string{"content", "listing", "listing"}, chainKinds(chain))
 			require.Equal(t, 2, chain.Stats.LayersDiffed)
 			require.Equal(t, 1, chain.Stats.MemoHitContents, "one of the layers found the blob the other made")

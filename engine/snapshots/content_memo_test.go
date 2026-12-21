@@ -20,7 +20,6 @@ import (
 	"github.com/containerd/containerd/v2/plugins/content/local"
 	cerrdefs "github.com/containerd/errdefs"
 	"github.com/dagger/dagger/internal/buildkit/util/compression"
-	"github.com/dagger/dagger/util/compressutil"
 	digest "github.com/opencontainers/go-digest"
 	ocispecs "github.com/opencontainers/image-spec/specs-go/v1"
 	"github.com/stretchr/testify/require"
@@ -219,76 +218,6 @@ func TestSplitStreamsAFileItCannotHashFromItsSnapshot(t *testing.T) {
 	}
 }
 
-// withoutContentSums is listing rewritten without the records that name the
-// digest of a content blob's file, as a listing written before they were is.
-func withoutContentSums(t *testing.T, cs content.Store, listing ocispecs.Descriptor) ocispecs.Descriptor {
-	t.Helper()
-	ctx := context.Background()
-	ra, err := cs.ReaderAt(ctx, listing)
-	require.NoError(t, err)
-	defer ra.Close()
-	rc, err := compressutil.DecompressStream(content.NewReader(ra))
-	require.NoError(t, err)
-	defer rc.Close()
-	compress, _ := compression.Zstd.Compress(ctx, compression.New(compression.Zstd))
-	var out bytes.Buffer
-	zw, err := compress(&out, MediaTypeListingZstd)
-	require.NoError(t, err)
-	tr, tw := tar.NewReader(rc), tar.NewWriter(zw)
-	for {
-		hdr, err := tr.Next()
-		if err == io.EOF {
-			break
-		}
-		require.NoError(t, err)
-		delete(hdr.PAXRecords, paxContentUncompressed)
-		require.NoError(t, tw.WriteHeader(hdr))
-		_, err = io.Copy(tw, tr)
-		require.NoError(t, err)
-	}
-	require.NoError(t, tw.Close())
-	require.NoError(t, zw.Close())
-	return storeListing(t, cs, out.Bytes())
-}
-
-// A listing without the record of a content blob's file digest imports as
-// before: it rebuilds the layer's tar, and names the blobs, without the digest
-// the memo remembers them by. An engine that has only such listings has no
-// entries, and compresses.
-func TestListingWithoutContentSumsGivesTheMemoNoEntries(t *testing.T) {
-	t.Parallel()
-	ctx := context.Background()
-	layer := splitTestTar(t)
-	s := newMemoStore(t)
-	var n atomic.Int64
-	res, listing := splitLayer(t, s, layer, listingSink{memo: s.memo}, &n)
-
-	old := withoutContentSums(t, s, listing)
-	require.NotEqual(t, listing.Digest, old.Digest)
-	requireRebuilds(t, s, old, layer)
-	named, err := listingContents(ctx, s, old)
-	require.NoError(t, err)
-	require.Equal(t, digests(res.contents), digests(named), "it names the same blobs")
-	for _, c := range named {
-		require.NotContains(t, c.Annotations, labels.LabelUncompressed)
-	}
-
-	fresh := newContentMemo(s.memo.pin)
-	fresh.noteAll(named)
-	require.Empty(t, fresh.cur, "a blob that is named without its file's digest is not remembered")
-	current, err := listingContents(ctx, s, listing)
-	require.NoError(t, err)
-	fresh.noteAll(current)
-	require.Len(t, fresh.cur, 6)
-
-	var again atomic.Int64
-	empty := newContentMemo(s.memo.pin)
-	got, _ := splitLayer(t, s, layer, listingSink{memo: empty}, &again)
-	require.EqualValues(t, 6, again.Load(), "it compresses")
-	require.Equal(t, 6, got.recompressed.Contents, "and the store held the blobs")
-	require.Equal(t, 1, got.memoized.Contents, "the second of the two files with one body takes the blob the first made")
-}
-
 // A digest names a sum only if it is a SHA-256 digest: a descriptor with no
 // annotation, a digest of another algorithm and one that is cut short name
 // none, and none of them panics.
@@ -310,6 +239,35 @@ func TestSumOfNamesOnlySHA256Digests(t *testing.T) {
 		_, ok := sumOf(d)
 		require.False(t, ok, name)
 	}
+}
+
+// The memo remembers a blob only if it is a zstd content blob that names the
+// SHA-256 digest of its file. A descriptor with no such annotation, as a layer
+// that no content blob carries gives it, adds no entry and does not panic.
+func TestContentMemoNotesOnlyABlobThatNamesItsFile(t *testing.T) {
+	t.Parallel()
+	blob := digest.FromString("a blob")
+	file := digest.FromString("a file").String()
+	named := ocispecs.Descriptor{
+		MediaType:   MediaTypeContentZstd,
+		Digest:      blob,
+		Annotations: map[string]string{labels.LabelUncompressed: file},
+	}
+	for name, desc := range map[string]ocispecs.Descriptor{
+		"no annotation":      {MediaType: MediaTypeContentZstd, Digest: blob},
+		"annotation no sum":  {MediaType: MediaTypeContentZstd, Digest: blob, Annotations: map[string]string{labels.LabelUncompressed: "not a digest"}},
+		"annotation SHA-512": {MediaType: MediaTypeContentZstd, Digest: blob, Annotations: map[string]string{labels.LabelUncompressed: digest.SHA512.FromString("a file").String()}},
+		"blob is SHA-512":    {MediaType: MediaTypeContentZstd, Digest: digest.SHA512.FromString("a blob"), Annotations: named.Annotations},
+		"not zstd":           {MediaType: MediaTypeContent, Digest: blob, Annotations: named.Annotations},
+	} {
+		m := newContentMemo(nil)
+		m.note(desc)
+		m.noteAll([]ocispecs.Descriptor{desc})
+		require.Empty(t, m.cur, name)
+	}
+	m := newContentMemo(nil)
+	m.noteAll([]ocispecs.Descriptor{named})
+	require.Len(t, m.cur, 1)
 }
 
 // The memo answers a file whose blob the store holds, and only that one: an
