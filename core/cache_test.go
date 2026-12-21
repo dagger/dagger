@@ -244,6 +244,10 @@ func (*cacheVolumeTestImmutableRef) ExportChain(context.Context, bkconfig.RefCon
 	panic("unexpected ExportChain call")
 }
 
+func (*cacheVolumeTestImmutableRef) ChainSnapshotIDs(context.Context) ([]string, error) {
+	panic("unexpected ChainSnapshotIDs call")
+}
+
 func (*cacheVolumeTestImmutableRef) ExportFileChain(context.Context, bkconfig.RefConfig, string) (*bkcache.ExportChain, error) {
 	panic("unexpected ExportFileChain call")
 }
