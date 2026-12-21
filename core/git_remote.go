@@ -726,13 +726,14 @@ func (repo *RemoteGitRepository) mountFetched(ctx context.Context, depth int, in
 		for i, ref := range refs {
 			remoteRefs[i] = ref.(*RemoteGitRef)
 		}
-		// Whether the commit is in the mirror already, which decides whether a
-		// fetch runs.
+		// Whether the commit is in the mirror already, which with includeTags
+		// decides whether a fetch runs: repo.fetch runs for refs to fetch, or
+		// for the tags.
 		fetchRefs, err := ProfStepValue(ctx, "git.mirror.check", ident, func(ctx context.Context, op *wcprof.Op) ([]*RemoteGitRef, error) {
 			fetchRefs, err := gitRefsToFetch(ctx, git, depth, remoteRefs)
 			switch {
 			case err != nil:
-			case len(fetchRefs) > 0:
+			case len(fetchRefs) > 0 || includeTags:
 				wcprof.Fact(ctx, op.ID(), "fetch.needed", 0)
 			default:
 				wcprof.Fact(ctx, op.ID(), "fetch.skipped", 0)

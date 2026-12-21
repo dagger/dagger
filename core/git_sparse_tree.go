@@ -705,8 +705,10 @@ func shareGitSparseBuild(
 // The profile records each caller's part as a git.sparse.build.<kind> op: it
 // ended executed when this caller's session ran the build, joined when it
 // waited for a build another session was running, and hit when the build had
-// finished. The wait the caller's op records targets the build's own op
-// (git.sparse.run.<kind>), which is where the build's time is.
+// finished. The caller whose session runs a build again after taking it over
+// records a "takeover" fact on its op, and no other does. The wait the caller's
+// op records targets the build's own op (git.sparse.run.<kind>), which is where
+// the build's time is.
 func joinGitSparseTreeBuild(
 	ctx context.Context,
 	query *Query,
@@ -747,6 +749,12 @@ func joinGitSparseTreeBuild(
 		var ran atomic.Bool
 		res, err := cache.GetOrInitArbitrary(ctx, metadata.SessionID, callKey, func(ctx context.Context) (any, error) {
 			ran.Store(true)
+			if takeovers > 0 {
+				// Of the waiters that take a build over, only the one that
+				// runs it again is recorded as having done so: the others
+				// join its run.
+				wcprof.Fact(ctx, buildOp.ID(), "takeover", 0)
+			}
 			return startGitSparseTreeBuild(ctx, query, kind, build)
 		})
 		wait := joinedWait
@@ -763,7 +771,6 @@ func joinGitSparseTreeBuild(
 			if takeovers == maxGitSparseTreeTakeovers {
 				return nil, fmt.Errorf("sparse tree build takeover budget exhausted after %d takeovers from removed sessions: %w", maxGitSparseTreeTakeovers, removed.err)
 			}
-			wcprof.Fact(ctx, buildOp.ID(), "takeover", 0)
 			continue
 		}
 		if err != nil {
