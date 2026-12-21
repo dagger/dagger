@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"dagger.io/dagger"
 	"github.com/dagger/dagger/dagql/call"
 	"github.com/dagger/dagger/dagql/call/callpbv1"
 	"github.com/dagger/dagger/dagql/dagui"
@@ -210,6 +211,69 @@ func TestConsoleTranscript(t *testing.T) {
 		return consoleAgentSnapshot{}, nil
 	})
 	require.Equal(t, 502, w.Code)
+}
+
+type compactedSnapshotConn struct{}
+
+func (compactedSnapshotConn) Host() string { return "compaction-test" }
+func (compactedSnapshotConn) Close() error { return nil }
+func (compactedSnapshotConn) Do(req *http.Request) (*http.Response, error) {
+	var query dagger.Request
+	if err := json.NewDecoder(req.Body).Decode(&query); err != nil {
+		return nil, err
+	}
+	if !strings.Contains(query.Query, "messages(includeCompacted: true)") {
+		return nil, fmt.Errorf("requested only active context: %s", query.Query)
+	}
+	const body = `{"data":{"llm":{"agent":{"state":"IDLE","snapshot":{"id":"snap","messages":[
+		{"role":"USER","content":[{"kind":"TEXT","text":"task"}]},
+		{"role":"ASSISTANT","content":[{"kind":"TOOL_CALL","toolName":"edit","callId":"1","arguments":"{}"}]},
+		{"role":"USER","content":[{"kind":"TOOL_RESULT","callId":"1","text":"applied"}]},
+		{"role":"SUMMARY","content":[{"kind":"TEXT","text":"first"}]},
+		{"role":"SUMMARY","content":[{"kind":"TEXT","text":"second"}]}
+	]}}}}}`
+	return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": {"application/json"}}, Body: io.NopCloser(strings.NewReader(body))}, nil
+}
+
+func TestConsoleCompactedCheckpoint(t *testing.T) {
+	dag, err := dagger.Connect(t.Context(), dagger.WithConn(compactedSnapshotConn{}))
+	require.NoError(t, err)
+	t.Cleanup(func() { dag.Close() })
+	live, err := readConsoleAgentSnapshot(t.Context(), dag, "worker", "worker")
+	require.NoError(t, err)
+	llmType := &ast.Type{NamedType: "LLM", NonNull: true}
+	arg := func(name string, value any) *call.Argument {
+		lit, err := call.ToLiteral(value)
+		require.NoError(t, err)
+		return call.NewArgument(name, lit, false)
+	}
+	id := call.New().Append(llmType, "llm").
+		Append(llmType, "withAutoCompaction", call.WithArgs(arg("enabled", true))).
+		Append(llmType, "withCompactionInstructions", call.WithArgs(arg("instructions", "guidance"))).
+		Append(llmType, "withPrompt", call.WithArgs(arg("prompt", "task"))).
+		Append(llmType, "withResponse", call.WithArgs(arg("content", []any{map[string]any{"kind": "TOOL_CALL", "toolName": "edit", "callId": "1", "arguments": "{}"}}))).
+		Append(llmType, "withToolResult", call.WithArgs(arg("callId", "1"), arg("content", "applied"))).
+		Append(llmType, "withCompaction", call.WithArgs(arg("summary", "first"))).
+		Append(llmType, "withCompaction", call.WithArgs(arg("summary", ""), arg("discard", true))).
+		Append(llmType, "withoutAutoCompactionThreshold").
+		Append(llmType, "withCompaction", call.WithArgs(arg("summary", "second")))
+	decode := func(id *call.ID) consoleAgentSnapshot {
+		pb, err := id.ToProto()
+		require.NoError(t, err)
+		db := dagui.NewDB()
+		db.Calls = pb.GetRecipe().CallsByDigest
+		snap, err := decodeConsoleCheckpoint(db, consoleAgent{ID: "worker", SnapshotDigest: id.Digest().String()})
+		require.NoError(t, err)
+		return snap
+	}
+	recorded := decode(id)
+	require.Empty(t, recorded.Gaps)
+	messages := selectConsoleTranscript(live.Snapshot.Messages, "", "", nil)
+	require.Equal(t, messages, recorded.Snapshot.Messages)
+	require.Len(t, selectConsoleTranscript(messages, "SUMMARY", "", nil), 2)
+	require.Len(t, selectConsoleTranscript(messages, "", "edit", nil), 2)
+	require.Empty(t, decode(id.Append(llmType, "withoutMessageHistory")).Snapshot.Messages)
+	require.Len(t, decode(id.Append(llmType, "withCompaction")).Gaps, 1)
 }
 
 func TestConsoleRecordedCheckpoint(t *testing.T) {

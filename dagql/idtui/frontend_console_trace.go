@@ -292,19 +292,22 @@ func decodeLoadedCheckpoint(db *dagui.DB, agent consoleAgent) (consoleAgentSnaps
 // conversation without adding messages to it. Their ID arguments (tools,
 // workspaces, expertise, ...) are never followed.
 var consoleCheckpointConfig = map[string]bool{
-	"withoutDefaultSystemPrompt": true,
-	"withMCPServer":              true,
-	"withMcpServer":              true, // from the identifier casing cut on
-	"withSkills":                 true,
-	"withTools":                  true,
-	"withWorkspace":              true,
-	"withModel":                  true,
-	"withSmallModel":             true,
-	"withReasoningEffort":        true,
-	"attempt":                    true,
-	"__withExpertise":            true,
-	"__withOwnerAgent":           true,
-	"__withImagesFitted":         true, // only re-encodes image bytes
+	"withoutDefaultSystemPrompt":     true,
+	"withMCPServer":                  true,
+	"withMcpServer":                  true, // from the identifier casing cut on
+	"withSkills":                     true,
+	"withTools":                      true,
+	"withWorkspace":                  true,
+	"withModel":                      true,
+	"withSmallModel":                 true,
+	"withReasoningEffort":            true,
+	"withAutoCompaction":             true,
+	"withoutAutoCompactionThreshold": true,
+	"withCompactionInstructions":     true,
+	"attempt":                        true,
+	"__withExpertise":                true,
+	"__withOwnerAgent":               true,
+	"__withImagesFitted":             true, // only re-encodes image bytes
 	// Legacy recorded checkpoints; no longer emitted or evaluated.
 	"__withCompositionOwner": true,
 }
@@ -514,7 +517,7 @@ func (d *consoleCheckpointDecoder) apply(frame *callpbv1.Call) {
 	case "withPromptFile", "withContentFile":
 		fail("a user message was read from a file whose contents are not recorded in the checkpoint")
 		return
-	case "withPrompt", "withSystemPrompt", "withContent", "withResponse", "withToolResult":
+	case "withPrompt", "withSystemPrompt", "withContent", "withResponse", "withToolResult", "withCompaction":
 	default:
 		fail("unrecognized checkpoint selector skipped; it may have changed the conversation")
 		return
@@ -526,6 +529,18 @@ func (d *consoleCheckpointDecoder) apply(frame *callpbv1.Call) {
 	}
 	origin := consoleOrigin(args["origin"])
 	switch frame.Field {
+	case "withCompaction":
+		if discarded, _ := args["discard"].(bool); discarded {
+			return // usage-only update, no new message
+		}
+		summary, _ := args["summary"].(string)
+		if strings.TrimSpace(summary) == "" {
+			fail("missing summary")
+			return
+		}
+		// Like messages(includeCompacted: true), keep the original work
+		// and append the handoff at its commit position, not wire position.
+		d.add("SUMMARY", nil, "", consoleTranscriptBlock{Kind: "TEXT", Text: summary})
 	case "withPrompt", "withSystemPrompt":
 		prompt, ok := args["prompt"].(string)
 		if !ok {
@@ -693,7 +708,7 @@ func consoleLiteralValue(literal *callpbv1.Literal, lenient bool) (any, error) {
 
 const consoleGapRole = "GAP"
 
-var consoleMessageSelectors = []string{"withPrompt", "withSystemPrompt", "withContent", "withResponse", "withToolResult"}
+var consoleMessageSelectors = []string{"withPrompt", "withSystemPrompt", "withContent", "withResponse", "withToolResult", "withCompaction"}
 
 // isConsoleSpineSelector reports whether the decoder knows frame as a core
 // LLM message or configuration selector.
