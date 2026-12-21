@@ -711,8 +711,11 @@ func (c *Client) PackGitTrees(ctx context.Context, checkoutPath, expectedStateDi
 	return pack, nil
 }
 
-// checkGitTreesPack reports whether pack is a plain pack of the trees of HEAD
-// and of commits: nothing else in it, and no history.
+// checkGitTreesPack reports whether the metadata of pack says it is a plain
+// pack of the trees of HEAD and of commits: those commits as its only cut
+// history, and no refs or earlier state. It does not read the pack, so it
+// cannot tell whether the pack holds objects beyond them; the receiver's
+// closure check (reconstructGitTreesDir) shows only that what it needs is there.
 func checkGitTreesPack(pack *GitCheckoutPack, commits []string) error {
 	want := append([]string{pack.HeadSHA}, commits...)
 	slices.Sort(want)

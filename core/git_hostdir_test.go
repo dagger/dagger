@@ -289,6 +289,13 @@ func TestReconstructGitTreesDir(t *testing.T) {
 		require.Equal(t, head+" refs/heads/main", git(dir, "for-each-ref", "--format=%(objectname) %(refname)"),
 			"neither the tag nor the side branch of the client is there")
 		require.Equal(t, head, git(dir, "log", "--format=%H"), "the history stops at HEAD")
+		for _, rev := range shallow {
+			// The repository handed to the caller is this one, with HEAD's
+			// tree beside it (scopedHeadCheckout), so each commit named is in
+			// the repository itself. A retained checkout of HEAD made from it
+			// would keep HEAD alone.
+			git(dir, "cat-file", "-e", rev+"^{commit}")
+		}
 		require.Equal(t, git(src, "ls-tree", "-r", base), git(dir, "ls-tree", "-r", base), "the tree of the other commit is there")
 		require.Equal(t, git(src, "ls-tree", "-r", head), git(dir, "ls-tree", "-r", head))
 		require.Equal(t, "https://example.com/origin", git(dir, "remote", "get-url", "origin"))
