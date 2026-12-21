@@ -776,6 +776,7 @@ func NewCache(
 	for _, opt := range opts {
 		opt(c)
 	}
+	c.nameLocks()
 	c.countsFrames = !c.blobBacked
 
 	if dbPath == "" {
@@ -866,6 +867,7 @@ func NewCache(
 		for _, opt := range opts {
 			opt(c)
 		}
+		c.nameLocks()
 		if err := c.reconcileEmptyOwnerLeases(ctx); err != nil {
 			return nil, errors.Join(err, closeCacheDBs(db, persistDB))
 		}
@@ -3002,6 +3004,13 @@ const (
 	resultDecodeLockIdent  = "dagql.result.decode"
 	resultPayloadLockIdent = "dagql.result.payload"
 )
+
+// nameLocks gives the cache's locks the names their holds are recorded under
+// (wcprof.RWMutex.Name). A cache calls it as it is made, before any other
+// goroutine has the lock.
+func (c *Cache) nameLocks() {
+	c.egraphMu.Name(egraphLockIdent)
+}
 
 // lockGraphAs takes the graph lock for writing as a profile step of its
 // own, name, for a caller whose context may carry no op of its own, such as
