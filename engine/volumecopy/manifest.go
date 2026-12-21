@@ -32,6 +32,8 @@ import (
 
 	"github.com/klauspost/compress/zstd"
 	"github.com/opencontainers/go-digest"
+
+	"github.com/dagger/dagger/util/compressutil"
 )
 
 const (
@@ -476,26 +478,50 @@ func decodeManifest(data []byte) (*Manifest, error) {
 	return m, nil
 }
 
-var (
-	manifestEncoder = sync.OnceValue(func() *zstd.Encoder {
-		e, err := zstd.NewWriter(nil, zstd.WithEncoderLevel(zstd.SpeedDefault), zstd.WithEncoderCRC(true))
-		if err != nil {
-			panic(err)
-		}
-		return e
-	})
-	manifestDecoder = sync.OnceValue(func() *zstd.Decoder {
-		d, err := zstd.NewReader(nil, zstd.WithDecoderMaxMemory(maxManifest))
-		if err != nil {
-			panic(err)
-		}
-		return d
-	})
-)
+// manifestEncoders keeps the idle encoder that compresses manifests and
+// states, at most one, by a weak pointer: the collector frees it once it sits
+// idle. A manifest is compressed when a volume's save or fill ends, one call at
+// a time per volume. An encoder made with the default options is a set of one
+// encoder for each core, each of which keeps the history of a manifest larger
+// than a block, 16 MiB, for as long as the process lives, though a call uses
+// one of them.
+var manifestEncoders = compressutil.NewKept[zstd.Encoder](1)
+
+// newManifestEncoder makes an encoder of manifests: the default level, with a
+// checksum, and one encoder, since EncodeAll uses one at a time. The bytes
+// EncodeAll writes don't depend on how many there are.
+func newManifestEncoder() *zstd.Encoder {
+	e, err := zstd.NewWriter(nil, zstd.WithEncoderLevel(zstd.SpeedDefault), zstd.WithEncoderCRC(true), zstd.WithEncoderConcurrency(1))
+	if err != nil {
+		panic(err)
+	}
+	return e
+}
+
+// compressManifest compresses raw with the idle encoder of encoders, or with
+// a new one when none is idle, and keeps the encoder idle afterwards. Calls at
+// once each use an encoder of their own, of which encoders keeps one.
+func compressManifest(encoders *compressutil.Kept[zstd.Encoder], raw []byte) []byte {
+	enc := encoders.Get()
+	if enc == nil {
+		enc = newManifestEncoder()
+	}
+	compressed := enc.EncodeAll(raw, nil)
+	encoders.Put(enc)
+	return compressed
+}
+
+var manifestDecoder = sync.OnceValue(func() *zstd.Decoder {
+	d, err := zstd.NewReader(nil, zstd.WithDecoderMaxMemory(maxManifest))
+	if err != nil {
+		panic(err)
+	}
+	return d
+})
 
 // Marshal returns the manifest as an object stores it: compressed.
 func (m *Manifest) Marshal() []byte {
-	return manifestEncoder().EncodeAll(m.encode(), nil)
+	return compressManifest(manifestEncoders, m.encode())
 }
 
 // ParseManifest reads a manifest from the bytes of its object.
@@ -524,7 +550,7 @@ func (s *State) Marshal() []byte {
 		b = binary.AppendUvarint(b, s.Stats[i].Ino)
 		b = binary.AppendVarint(b, s.Stats[i].Ctime)
 	}
-	return manifestEncoder().EncodeAll(b, nil)
+	return compressManifest(manifestEncoders, b)
 }
 
 // ParseState reads a state that Marshal wrote.
