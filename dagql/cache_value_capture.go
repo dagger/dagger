@@ -1778,9 +1778,10 @@ func keepNeededRows(bundle *ValueBundle, chains *SelectedChains, order []*captur
 			return order, 0, keptAllOrdinals
 		}
 	}
-	needed, outputDeps := neededBundleRows(*bundle)
-	links := heldRowLinks(*bundle, needed)
-	kept := reachedBundleRows(*bundle, links, outputDeps)
+	needed, outputOwners := neededBundleRows(*bundle)
+	graph := bundleRowGraph(*bundle, outputOwners)
+	links := heldRowLinks(graph, needed)
+	kept := reachedRows(graph, links)
 	for i := range needed {
 		if needed[i] && !kept[i] {
 			return order, 0, keptAllUnreached
@@ -1867,10 +1868,57 @@ func serviceOrdinals(services []TransferredServiceBinding) []uint64 {
 	return out
 }
 
-// heldRowLinks returns, by index, the links each row of bundle keeps: a row
-// in full all of its dependencies, and a held row its children that are
-// needed, and links to needed rows further below it, the fewest that keep
-// each root reaching every needed row it reached in the bundle as captured.
+// rowGraph is the graph that decides which known rows a bundle carries
+// (heldRowLinks, reachedRows): its rows by index, an index being the row's
+// ordinal less one, and the edges a walk of its roots follows. A bundle
+// (bundleRowGraph) and an export's capture make one each, so that the same
+// code decides for both.
+type rowGraph struct {
+	// held marks the held rows.
+	held []bool
+	// deps are each row's dependencies: those of a row in full, which it
+	// keeps, and those a held row has before the links it keeps are chosen.
+	deps [][]int
+	// roots are the rows of the roots, in their order.
+	roots []int
+	// owners are the rows each row's offers and its outputs' owners name,
+	// which the bundle's check walks with the links (checkValueBundle).
+	owners [][]int
+}
+
+// bundleRowGraph is the graph of bundle's rows, given the rows its outputs'
+// owners name, by the output's row (neededBundleRows).
+func bundleRowGraph(bundle ValueBundle, outputOwners map[int][]uint64) rowGraph {
+	n := len(bundle.Values)
+	graph := rowGraph{held: make([]bool, n), deps: make([][]int, n), owners: make([][]int, n)}
+	add := func(rows *[]int, ordinals []uint64) {
+		for _, o := range ordinals {
+			if j := bundleRowIndex(n, o); j >= 0 {
+				*rows = append(*rows, j)
+			}
+		}
+	}
+	for i, v := range bundle.Values {
+		graph.held[i] = v.Held != ""
+		add(&graph.deps[i], v.DependencyIDs)
+		for _, offer := range v.Record.Envelope.PendingOffers {
+			add(&graph.owners[i], offer.Owner.DependencyIDs)
+		}
+	}
+	for i, ordinals := range outputOwners {
+		add(&graph.owners[i], ordinals)
+	}
+	for _, root := range bundle.Roots {
+		add(&graph.roots, []uint64{uint64(root.Ordinal)})
+	}
+	return graph
+}
+
+// heldRowLinks returns, by index, the links each held row of graph keeps: its
+// children that are needed, and links to needed rows further below it, the
+// fewest that keep each root reaching every needed row it reached in the
+// graph as it is. A row in full keeps all of its dependencies, and has no
+// links here.
 //
 // A held row that isn't needed, a link on the way down to something needed,
 // is then reached by nothing, and leaves the bundle. A row in full has only
@@ -1892,46 +1940,44 @@ func serviceOrdinals(services []TransferredServiceBinding) []uint64 {
 // Each row left out keeps, as where links past it can come from, only the
 // needed held rows above it that its roots need, at most one a root, so
 // what the walk holds grows with the rows and the roots, not with the paths.
-func heldRowLinks(bundle ValueBundle, needed []bool) [][]uint64 {
-	n := len(bundle.Values)
-	links := make([][]uint64, n)
+func heldRowLinks(graph rowGraph, needed []bool) [][]int {
+	n := len(graph.held)
+	links := make([][]int, n)
 	leaving := false
-	for i, v := range bundle.Values {
-		if v.Held == "" {
-			links[i] = v.DependencyIDs
+	for i := range links {
+		if !graph.held[i] {
 			continue
 		}
 		leaving = leaving || !needed[i]
-		for _, dep := range v.DependencyIDs {
-			if j := bundleRowIndex(n, dep); j >= 0 && needed[j] {
-				links[i] = append(links[i], dep)
+		for _, j := range graph.deps[i] {
+			if needed[j] {
+				links[i] = append(links[i], j)
 			}
 		}
 	}
-	if !leaving || len(bundle.Roots) == 0 {
+	if !leaving || len(graph.roots) == 0 {
 		return links
 	}
-	deps := bundleDependencyRows(bundle)
-	order, acyclic := bundleRowsTopDown(deps)
+	order, acyclic := bundleRowsTopDown(graph.deps)
 	if !acyclic {
 		// The recipient refuses a cycle (bundleClosure); the bundle goes with
 		// every held row's links, for its check to say so.
-		for i, v := range bundle.Values {
-			if v.Held != "" {
-				links[i] = v.DependencyIDs
+		for i := range links {
+			if graph.held[i] {
+				links[i] = graph.deps[i]
 			}
 		}
 		return links
 	}
 	parents := make([][]int, n)
-	for i, below := range deps {
+	for i, below := range graph.deps {
 		for _, j := range below {
 			parents[j] = append(parents[j], i)
 		}
 	}
-	reached := newRootSets(bundle)
-	reached.pass(order, deps)
-	kept := newRootSets(bundle)
+	reached := newRootSets(n, graph.roots)
+	reached.pass(order, graph.deps)
+	kept := newRootSets(n, graph.roots)
 	// via are, for each row left out, the needed held rows above it that
 	// together hold every root it was reached from.
 	via := make([][]int, n)
@@ -1941,7 +1987,7 @@ func heldRowLinks(bundle ValueBundle, needed []bool) [][]uint64 {
 			switch {
 			case !needed[p]:
 				pool = append(pool, via[p]...)
-			case bundle.Values[p].Held != "":
+			case graph.held[p]:
 				pool = append(pool, p)
 			}
 		}
@@ -1954,18 +2000,20 @@ func heldRowLinks(bundle ValueBundle, needed []bool) [][]uint64 {
 			if best < 0 {
 				break
 			}
-			links[best] = append(links[best], uint64(bundle.Values[i].Ordinal))
+			links[best] = append(links[best], i)
 			kept.add(i, best)
 		}
 		// The kept links pass the roots on.
-		for _, o := range links[i] {
-			if j := bundleRowIndex(n, o); j >= 0 {
-				kept.add(j, i)
-			}
+		below := graph.deps[i]
+		if graph.held[i] {
+			below = links[i]
+		}
+		for _, j := range below {
+			kept.add(j, i)
 		}
 	}
-	for i, v := range bundle.Values {
-		if v.Held != "" && len(links[i]) > 1 {
+	for i := range links {
+		if len(links[i]) > 1 {
 			slices.Sort(links[i])
 			links[i] = slices.Compact(links[i])
 		}
@@ -1973,36 +2021,20 @@ func heldRowLinks(bundle ValueBundle, needed []bool) [][]uint64 {
 	return links
 }
 
-// bundleDependencyRows returns, by index, each row's dependencies' rows.
-func bundleDependencyRows(bundle ValueBundle) [][]int {
-	n := len(bundle.Values)
-	rows := make([][]int, n)
-	for i, v := range bundle.Values {
-		for _, o := range v.DependencyIDs {
-			if j := bundleRowIndex(n, o); j >= 0 {
-				rows[i] = append(rows[i], j)
-			}
-		}
-	}
-	return rows
-}
-
-// rootSets are, for each row of a bundle by index, the bundle's roots it is
+// rootSets are, for each row of a graph by index, the graph's roots it is
 // reached from, one bit a root.
 type rootSets struct {
 	words int
 	bits  []uint64
 }
 
-// newRootSets returns each row's set holding only itself, if it is a root.
-func newRootSets(bundle ValueBundle) rootSets {
-	n := len(bundle.Values)
-	sets := rootSets{words: (len(bundle.Roots) + 63) / 64}
+// newRootSets returns the sets of n rows, each holding only itself, if it is
+// one of the roots.
+func newRootSets(n int, roots []int) rootSets {
+	sets := rootSets{words: (len(roots) + 63) / 64}
 	sets.bits = make([]uint64, n*sets.words)
-	for k, root := range bundle.Roots {
-		if i := bundleRowIndex(n, uint64(root.Ordinal)); i >= 0 {
-			sets.bits[i*sets.words+k/64] |= 1 << (k % 64)
-		}
+	for k, i := range roots {
+		sets.bits[i*sets.words+k/64] |= 1 << (k % 64)
 	}
 	return sets
 }
@@ -2108,18 +2140,12 @@ func bundleRowsTopDown(walks [][]int) ([]int, bool) {
 	return order, acyclic
 }
 
-// reachedBundleRows marks, by index, the rows of bundle its roots reach
-// through links, their offers' owners and their outputs' owners, as the
-// bundle's check walks it (checkValueBundle).
-func reachedBundleRows(bundle ValueBundle, links [][]uint64, outputDeps map[int][]uint64) []bool {
-	n := len(bundle.Values)
-	kept := make([]bool, n)
-	var next []int
-	for _, root := range bundle.Roots {
-		if i := bundleRowIndex(n, uint64(root.Ordinal)); i >= 0 {
-			next = append(next, i)
-		}
-	}
+// reachedRows marks, by index, the rows of graph its roots reach through the
+// dependencies of rows in full, the links of held rows (heldRowLinks) and
+// their owners, as the bundle's check walks it (checkValueBundle).
+func reachedRows(graph rowGraph, links [][]int) []bool {
+	kept := make([]bool, len(graph.held))
+	next := slices.Clone(graph.roots)
 	for len(next) > 0 {
 		i := next[len(next)-1]
 		next = next[:len(next)-1]
@@ -2127,14 +2153,15 @@ func reachedBundleRows(bundle ValueBundle, links [][]uint64, outputDeps map[int]
 			continue
 		}
 		kept[i] = true
-		deps := slices.Clone(links[i])
-		for _, offer := range bundle.Values[i].Record.Envelope.PendingOffers {
-			deps = append(deps, offer.Owner.DependencyIDs...)
+		below := graph.deps[i]
+		if graph.held[i] {
+			below = links[i]
 		}
-		deps = append(deps, outputDeps[i]...)
-		for _, dep := range deps {
-			if j := bundleRowIndex(n, dep); j >= 0 && !kept[j] {
-				next = append(next, j)
+		for _, list := range [][]int{below, graph.owners[i]} {
+			for _, j := range list {
+				if !kept[j] {
+					next = append(next, j)
+				}
 			}
 		}
 	}
@@ -2142,11 +2169,11 @@ func reachedBundleRows(bundle ValueBundle, links [][]uint64, outputDeps map[int]
 }
 
 // renumberKeptRows leaves out of bundle the rows not kept, gives each kept
-// row its links, and renumbers the kept rows, and every ordinal the bundle
-// and chains name, densely in their order. It returns the captured rows
-// kept, renumbered, and how many held rows it left out; with none left
-// out, it changes nothing.
-func renumberKeptRows(bundle *ValueBundle, chains *SelectedChains, order []*capturedTransferRow, kept []bool, links [][]uint64) ([]*capturedTransferRow, int) {
+// held row its links (heldRowLinks), and renumbers the kept rows, and every
+// ordinal the bundle and chains name, densely in their order. It returns the
+// captured rows kept, renumbered, and how many held rows it left out; with
+// none left out, it changes nothing.
+func renumberKeptRows(bundle *ValueBundle, chains *SelectedChains, order []*capturedTransferRow, kept []bool, links [][]int) ([]*capturedTransferRow, int) {
 	n := len(bundle.Values)
 	renumber := make([]uint64, n)
 	keptRows := make([]*capturedTransferRow, 0, n)
@@ -2160,7 +2187,9 @@ func renumberKeptRows(bundle *ValueBundle, chains *SelectedChains, order []*capt
 			continue
 		}
 		renumber[i] = uint64(len(values) + 1)
-		v.DependencyIDs = links[i]
+		if v.Held != "" {
+			v.DependencyIDs = linkOrdinals(links[i])
+		}
 		values = append(values, v)
 		keptRows = append(keptRows, order[i])
 	}
@@ -2195,6 +2224,18 @@ func renumberKeptRows(bundle *ValueBundle, chains *SelectedChains, order []*capt
 		}
 	}
 	return keptRows, leftOut
+}
+
+// linkOrdinals are the ordinals of the rows at indexes, nil for none.
+func linkOrdinals(indexes []int) []uint64 {
+	if len(indexes) == 0 {
+		return nil
+	}
+	ordinals := make([]uint64, len(indexes))
+	for i, j := range indexes {
+		ordinals[i] = uint64(j + 1)
+	}
+	return ordinals
 }
 
 // renumberValue renumbers a value's ordinal, dependencies, and its offers'
