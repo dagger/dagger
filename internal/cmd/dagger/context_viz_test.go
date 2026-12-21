@@ -264,6 +264,32 @@ func TestBuildContextVizSnapshotCalibration(t *testing.T) {
 	assert.False(t, snap.Calls[0].CacheMiss, "the first call is a cold cache, not a miss")
 }
 
+func TestBuildContextVizSnapshotAfterCompaction(t *testing.T) {
+	conv := &vizConversation{
+		AutoCompact: true, Threshold: 160_000, ContextWindow: vizWindow(200_000),
+		ContextTokens: 100,
+		Messages: []vizMessage{
+			{Role: "SUMMARY", Content: []vizBlock{{Kind: "TEXT", Text: "note"}}, TokenUsage: vizUsage{TotalTokens: 180_000}},
+			{Role: "USER", Content: []vizBlock{{Kind: "TEXT", Text: "task"}}},
+			{Role: "ASSISTANT", Content: []vizBlock{{Kind: "TEXT", Text: "kept"}}, TokenUsage: vizUsage{TotalTokens: 160_000}},
+		},
+	}
+	// Before the next request even the most recent usage belongs to the old prefix.
+	first := buildContextVizSnapshot(conv)
+	assert.EqualValues(t, 100, first.ClassifiedTokens)
+	conv.ContextTokens = 2000
+	conv.Messages = append(conv.Messages, vizMessage{
+		Role: "ASSISTANT", Content: []vizBlock{{Kind: "TEXT", Text: "done"}},
+		TokenUsage: vizUsage{InputTokens: 1990, OutputTokens: 10, TotalTokens: 2000},
+	})
+	snap := buildContextVizSnapshot(conv)
+	assert.EqualValues(t, 2000, snap.ClassifiedTokens)
+	assert.EqualValues(t, 500, vizFindCategory(t, snap, vizCatUser).Tokens)
+	assert.EqualValues(t, 1500, vizFindCategory(t, snap, vizCatAssistant).Tokens)
+	assert.Equal(t, 40_000, snap.ReserveTokens)
+	require.Len(t, snap.Calls, 2, "retain actual call statistics separately")
+}
+
 func TestBuildContextVizSnapshotMultiCallWindows(t *testing.T) {
 	// Two calls: each window's growth lands on the blocks added in between,
 	// and a ReadSkill result classifies as a skill read.

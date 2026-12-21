@@ -441,7 +441,13 @@ func buildContextVizSnapshot(conv *vizConversation) *contextVizSnapshot {
 	callIdx := 0
 	callTool := map[string]string{}
 	var prevCache *vizUsage
+	var compacted bool
 	for _, msg := range conv.Messages {
+		if msg.Role == "SUMMARY" {
+			// The handoff precedes all retained exchanges. Their calls may
+			// have measured a different prefix, even the most recent call.
+			compacted = true
+		}
 		isCall := msg.Role == "ASSISTANT" && msg.TokenUsage.hasTokens()
 		firstItem := len(snap.Items)
 		var responseItems []int
@@ -538,6 +544,10 @@ func buildContextVizSnapshot(conv *vizConversation) *contextVizSnapshot {
 			prevCache = &usage
 		}
 		snap.Calls = append(snap.Calls, call)
+		if compacted {
+			window = append(window, responseItems...)
+			continue
+		}
 
 		// Calibrate: this call measured the occupied context, so the growth
 		// since the last calibrated call is the measured size of the window
@@ -557,6 +567,12 @@ func buildContextVizSnapshot(conv *vizConversation) *contextVizSnapshot {
 		unattributed += vizDistribute(snap.Items, window, delta-outBudget)
 		unattributed += vizDistribute(snap.Items, responseItems, outBudget)
 		window = window[:0]
+	}
+
+	if compacted {
+		// Keep historical calls for the cache chart, but distribute the
+		// engine's active context budget once across the whole new prefix.
+		unattributed += vizDistribute(snap.Items, window, int64(conv.ContextTokens))
 	}
 
 	// Total per category from the (now calibrated) items.
