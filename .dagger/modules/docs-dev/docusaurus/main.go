@@ -66,7 +66,15 @@ type Docusaurus struct {
 func (m *Docusaurus) Base() *dagger.Container {
 	ctr := core.NewContainer().
 		From("node:lts-alpine").
-		WithoutEntrypoint().
+		WithoutEntrypoint()
+
+	if m.Yarn {
+		// The node image ships neither yarn nor corepack from Node 25 on.
+		// Installed before the source is mounted, so it stays cached.
+		ctr = ctr.WithExec([]string{"npm", "install", "--global", "--force", "yarn@1.22.22"})
+	}
+
+	ctr = ctr.
 		WithMountedDirectory("/src", m.Src).
 		WithWorkdir(filepath.Join("/src", m.Dir))
 
