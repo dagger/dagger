@@ -52,14 +52,20 @@ func transferShellLocked(res AnyResult, row *sharedResult) bool {
 	return !ok || shell.PartTransferShell()
 }
 
+// usesPartAcquisition reports whether row's parts come through part
+// acquisition rather than the value's own recipe, and starts managing its gate
+// when they do. partAcquisitionLocked decides, once under the read lock and,
+// when only starting to manage the gate or the scan for an equivalent result
+// remains, again under the write lock.
 func (c *Cache) usesPartAcquisition(ctx context.Context, res AnyResult, row *sharedResult) bool {
 	if _, ok := UnwrapAs[HasPartHost](res); !ok {
 		return false
 	}
-	// Only starting to manage a gate writes; every other answer is read under
-	// the read lock.
+	// lazyComplete takes the mutex of the row's lazy state, so it is read
+	// before the graph lock is taken, as the scan's lookup always was.
+	complete := row.lazyComplete()
 	readHold := c.readGraphAs(workPart)
-	settled, uses := c.partAcquisitionSettledLocked(row)
+	settled, uses := c.partAcquisitionLocked(res, row, complete, nil)
 	imported := row.imported
 	readHold.Unlock()
 	if settled {
@@ -72,39 +78,17 @@ func (c *Cache) usesPartAcquisition(ctx context.Context, res AnyResult, row *sha
 	// recipe runs. Its identity is derived outside egraphMu, as the part
 	// source scan derives it.
 	var lookup partLookup
-	if imported && !row.lazyComplete() {
+	if imported && !complete {
 		if l, err := c.partLookupFor(row); err == nil {
 			lookup = l
 		}
 	}
 	c.lockGraphForCtx(ctx, workPart)
 	defer c.egraphMu.Unlock()
-	shell := transferShellLocked(res, row)
-	equivalent := !shell && lookup.frame != nil && !row.hasPartOffersLocked() && c.hasEquivalentLocked(row, lookup)
-	gate := row.writerGate()
-	if !shell && !equivalent && !row.partDelegationRestored() && !row.hasPartOffersLocked() && gate == nil {
-		return false
-	}
-	if gate == nil {
-		gate = row.partGateCell().loadOrCreate()
-	}
-	gate.mu.Lock()
-	defer gate.mu.Unlock()
-	if gate.managed {
-		return true
-	}
-	if !shell && !equivalent && !row.partDelegationRestored() && !row.hasPartOffersLocked() {
-		return false
-	}
-	for _, entry := range gate.groups {
-		if entry.state.phase == LazyEvaluationRunning {
-			return false
-		}
-	}
-	gate.managed = true
-	row.partGateCell().active.Store(true)
-	gate.revision++
-	return true
+	_, uses = c.partAcquisitionLocked(res, row, complete, func() bool {
+		return lookup.frame != nil && c.hasEquivalentLocked(row, lookup)
+	})
+	return uses
 }
 
 // hasEquivalentLocked reports whether a result other than row is recorded as
@@ -130,17 +114,43 @@ func (res *sharedResult) lazyComplete() bool {
 	return lz.evalComplete
 }
 
-// partAcquisitionSettledLocked answers usesPartAcquisition without writing
-// whenever its answer needs no write, in the same order as the write path:
-// true for a managed gate, false for a row with no part state, false while
-// a group of the gate is evaluating. settled is false only when the gate
-// would start being managed, which needs the write lock. The caller holds
-// egraphMu, for reading or writing.
-func (c *Cache) partAcquisitionSettledLocked(row *sharedResult) (settled, uses bool) {
-	noPartState := !row.imported && !row.partDelegationRestored() && !row.hasPartOffersLocked()
+// partAcquisitionLocked decides usesPartAcquisition's answer, for both of its
+// passes. The row has part state, and its parts come through part acquisition,
+// when any of these holds:
+//
+//   - its value is a shell (transferShellLocked);
+//   - another result is recorded as equivalent to it, which only a row decoded
+//     from another engine's record, with its lazy evaluation not complete, no
+//     part offered and no shell, looks for (hasEquivalentLocked);
+//   - it restored a delegation of its parts, or has a part offered.
+//
+// Without part state the answer is false. Whatever the part state, a gate that
+// is already managed answers true, and one with a group evaluating answers
+// false; otherwise a row with part state starts managing its gate.
+//
+// The read pass, scan nil, holds egraphMu for reading and cannot scan, which
+// compresses the e-graph's paths: it takes any row that may have an equivalent
+// result for one that has, and settles every answer that does not depend on
+// the scan or on starting to manage the gate. settled is false for the rest,
+// which the write pass, holding egraphMu for writing, decides: scan tells
+// whether an equivalent result is recorded, and a row with part state starts
+// managing its gate. complete is whether the row's lazy evaluation is
+// complete, read apart from egraphMu (lazyComplete).
+func (c *Cache) partAcquisitionLocked(res AnyResult, row *sharedResult, complete bool, scan func() bool) (settled, uses bool) {
+	write := scan != nil
+	shell := transferShellLocked(res, row)
+	offered := row.hasPartOffersLocked()
+	equivalent := !shell && row.imported && !complete && !offered && (!write || scan())
+	noPartState := !shell && !equivalent && !offered && !row.partDelegationRestored()
 	gate := row.writerGate()
 	if gate == nil {
-		return noPartState, false
+		if noPartState {
+			return true, false
+		}
+		if !write {
+			return false, false
+		}
+		gate = row.partGateCell().loadOrCreate()
 	}
 	gate.mu.Lock()
 	defer gate.mu.Unlock()
@@ -155,8 +165,15 @@ func (c *Cache) partAcquisitionSettledLocked(row *sharedResult) (settled, uses b
 			return true, false
 		}
 	}
-	return false, false
+	if !write {
+		return false, false
+	}
+	gate.managed = true
+	row.partGateCell().active.Store(true)
+	gate.revision++
+	return true, true
 }
+
 func (c *Cache) evaluateAcquiredParts(ctx context.Context, res AnyResult, row *sharedResult, parts []PartKey) (rerr error) {
 	return c.evaluateAcquiredScope(ctx, res, row, nil, parts)
 }
