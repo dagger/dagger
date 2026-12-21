@@ -57,6 +57,10 @@ type RemoteMiss struct {
 	Inputs []digest.Digest
 	// At is when the lookup missed.
 	At time.Time
+	// OpID is the profile op of the call that missed, or 0 when the call isn't
+	// recorded. The service's answer for the miss is recorded as a fact of it
+	// (RecordRemoteLookupAnswer).
+	OpID uint64
 }
 
 // remoteLookups is one bridge's lookup state. Its mutex is a leaf: it is
@@ -237,7 +241,8 @@ func (l *remoteLookups) close() {
 // (CacheReported): the service learns calls only from what telemetry
 // reports, so it can't know any other. It returns what it did
 // (RemoteLookup*), or "". self and inputs are the term the lookup tried. It
-// runs after the lookup, with no lock held.
+// runs after the lookup, with no lock held. opID is the call's profile op, 0
+// when it isn't recorded.
 //
 // A call keyed to its session, one of its clients or itself
 // (ResultCall.SessionBound) names that key in its recipe and in its term,
@@ -245,7 +250,7 @@ func (l *remoteLookups) close() {
 // extra digest, such as the content digest of a call loaded from its ID,
 // can find another engine's value of it: without one, nothing is asked
 // (ResultCall.onlyItsSessionMatches).
-func (c *Cache) noteRemoteMiss(req *CallRequest, recipe, self digest.Digest, inputs []digest.Digest) string {
+func (c *Cache) noteRemoteMiss(req *CallRequest, recipe, self digest.Digest, inputs []digest.Digest, opID uint64) string {
 	b := c.partContentSource.attachedBridge()
 	if b == nil || !b.lookups.on.Load() || recipe == "" || req.ListItem || !req.CacheReported {
 		return ""
@@ -253,7 +258,7 @@ func (c *Cache) noteRemoteMiss(req *CallRequest, recipe, self digest.Digest, inp
 	if req.ResultCall.onlyItsSessionMatches() {
 		return ""
 	}
-	miss := RemoteMiss{Recipe: recipe, Field: req.ResultCall.Field, Self: self, Inputs: inputs, At: time.Now()}
+	miss := RemoteMiss{Recipe: recipe, Field: req.ResultCall.Field, Self: self, Inputs: inputs, At: time.Now(), OpID: opID}
 	for _, extra := range req.ResultCall.ExtraDigests {
 		if len(miss.Extra) == remoteLookupMaxExtras {
 			break

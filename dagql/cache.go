@@ -3190,6 +3190,7 @@ func wipeSQLiteFiles(dbPath string) error {
 const (
 	egraphLockIdent        = "dagql.egraph"
 	sessionsLockIdent      = "dagql.sessions"
+	callsMuIdent           = "dagql.calls"
 	resultDecodeLockIdent  = "dagql.result.decode"
 	resultPayloadLockIdent = "dagql.result.payload"
 )
@@ -5152,12 +5153,16 @@ type ongoingCall struct {
 	adopted         bool
 	adoptedRemote   bool
 	adoptedMergedAt int64
+	// adoptedRoute is the route of that merge.
+	adoptedRoute MergeRoute
 	// keptOverRemote records that publication found the recipe's current
 	// entry holding a Cloud merge's record and kept the new value, whose
 	// content was made, in its place, and keptOverRemoteMergedAt when that
 	// merge committed (cache evidence). Set and read as adopted is.
 	keptOverRemote         bool
 	keptOverRemoteMergedAt int64
+	// keptOverRemoteRoute is the route of that merge.
+	keptOverRemoteRoute MergeRoute
 
 	// waitCh is closed when the run ends: after its callback failed, after
 	// every waiter left, or after it published its result.
@@ -8737,7 +8742,7 @@ func (c *Cache) getOrInitCallInner(
 		// still answer it (serveFromReads).
 		return nil, readVerifyMissFor(req)
 	}
-	if lookup := c.noteRemoteMiss(req, callDigest, requestSelf, requestInputs); ev != nil {
+	if lookup := c.noteRemoteMiss(req, callDigest, requestSelf, requestInputs, profOp.ID()); ev != nil {
 		ev.MissRemoteLookup = lookup
 	}
 	if c.testAfterLookupMiss != nil {
@@ -8771,7 +8776,7 @@ func (c *Cache) getOrInitCallInner(
 		sharedTries int
 	)
 	for {
-		c.callsMu.Lock()
+		wcprof.Lock(ctx, &c.callsMu, callsMuIdent)
 		if c.ongoingCalls == nil {
 			c.ongoingCalls = make(map[callConcurrencyKeys]*ongoingCall)
 		}
@@ -9014,7 +9019,7 @@ func (c *Cache) runCall(
 	EndProfSpan(execSpan, &err)
 
 	if err != nil {
-		c.callsMu.Lock()
+		wcprof.Lock(oc.sharedWorkCtx, &c.callsMu, callsMuIdent)
 		// A failed call takes no more joiners: a caller that arrives now runs
 		// the call itself, not the failure of the one that ended.
 		//
@@ -9032,7 +9037,7 @@ func (c *Cache) runCall(
 		c.testAfterCallbackWaiterCheck()
 	}
 
-	c.callsMu.Lock()
+	wcprof.Lock(oc.sharedWorkCtx, &c.callsMu, callsMuIdent)
 	// Whether it succeeded or failed, the call's work is over, so what the work
 	// left running, such as a service, makes requests under the call that wait on
 	// nothing the call's end depends on.
@@ -9182,7 +9187,7 @@ func (c *Cache) publishRun(oc *ongoingCall) {
 	EndProfSpan(pubSpan, &oc.initCompletedResultErr)
 	oc.pubSpan = nil
 
-	c.callsMu.Lock()
+	wcprof.Lock(pubCtx, &c.callsMu, callsMuIdent)
 	oc.needsPersistedEdge = oc.initCompletedResultErr == nil &&
 		oc.res != nil &&
 		oc.isPersistable.Load() &&
@@ -9572,7 +9577,7 @@ func (c *Cache) wait(
 				c.noteSharedRelease(ctx, oc, sessionID, c.excludedReason(fw), fw.waited)
 			}
 		}
-		c.callsMu.Lock()
+		wcprof.Lock(ctx, &c.callsMu, callsMuIdent)
 		c.leaveRunLocked(oc, fw)
 		lastWaiter := oc.waiters == 0
 		// Once the run has published, the last waiter to leave releases the
@@ -9611,7 +9616,7 @@ func (c *Cache) wait(
 			// the answer was known, is none.
 			ev.Outcome = ""
 		}
-		c.callsMu.Lock()
+		wcprof.Lock(ctx, &c.callsMu, callsMuIdent)
 		oc.waiters--
 		lastWaiter := oc.waiters == 0
 		if lastWaiter {
@@ -9623,7 +9628,7 @@ func (c *Cache) wait(
 	}
 
 	if oc.initCompletedResultErr != nil {
-		c.callsMu.Lock()
+		wcprof.Lock(ctx, &c.callsMu, callsMuIdent)
 		oc.waiters--
 		lastWaiter := oc.waiters == 0
 		c.callsMu.Unlock()
@@ -9635,7 +9640,7 @@ func (c *Cache) wait(
 		return nil, oc.initCompletedResultErr
 	}
 	if oc.res == nil {
-		c.callsMu.Lock()
+		wcprof.Lock(ctx, &c.callsMu, callsMuIdent)
 		oc.waiters--
 		lastWaiter := oc.waiters == 0
 		c.callsMu.Unlock()
@@ -9658,8 +9663,10 @@ func (c *Cache) wait(
 		ev.Adopted = oc.adopted
 		ev.AdoptedRemote = oc.adoptedRemote
 		ev.AdoptedMergedAtUnixNano = oc.adoptedMergedAt
+		ev.AdoptedMergedRoute = oc.adoptedRoute
 		ev.KeptOverRemote = oc.keptOverRemote
 		ev.KeptOverRemoteMergedAtUnixNano = oc.keptOverRemoteMergedAt
+		ev.KeptOverRemoteMergedRoute = oc.keptOverRemoteRoute
 		if !joined {
 			ev.ReadPlansChecked, ev.ReadStepsChecked = oc.readPlansChecked, oc.readStepsChecked
 			ev.ReadStepsByManifest = oc.readStepsByManifest
@@ -10228,6 +10235,7 @@ func (c *Cache) initCompletedResult(ctx context.Context, resolver TypeResolver, 
 				c.setExpiryLocked(cur, nowUnix)
 				oc.keptOverRemote = true
 				oc.keptOverRemoteMergedAt = cur.merged.mergedAt()
+				oc.keptOverRemoteRoute = cur.merged.mergeRoute()
 			} else {
 				// Indexing reads the adopted entry's frame's recipe digest under
 				// egraphMu. A frame stored by another path, such as the copy of
@@ -10257,6 +10265,7 @@ func (c *Cache) initCompletedResult(ctx context.Context, resolver TypeResolver, 
 				oc.adopted = true
 				oc.adoptedRemote = cur.imported
 				oc.adoptedMergedAt = cur.merged.mergedAt()
+				oc.adoptedRoute = cur.merged.mergeRoute()
 				break
 			}
 		}

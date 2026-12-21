@@ -242,6 +242,33 @@ func TestLockRecordsContendedWait(t *testing.T) {
 	}
 }
 
+// A Lock that doesn't block allocates nothing and records nothing, whether
+// work under its context is recorded or not: it is a TryLock and a branch, as
+// Mutex.Lock's own fast path is.
+func TestLockUncontendedAllocatesNothing(t *testing.T) {
+	var mu sync.Mutex
+	acquire := func(ctx context.Context) func() {
+		return func() {
+			Lock(ctx, &mu, "test.mu")
+			mu.Unlock()
+		}
+	}
+	if n := testing.AllocsPerRun(100, acquire(context.Background())); n != 0 {
+		t.Fatalf("an unrecorded Lock allocated %v times", n)
+	}
+
+	r := withTestRecorder(t, 0)
+	ctx, op := BeginOp(context.Background(), OpKindCall, "Query.node", OpOpts{})
+	before := len(drainEvents(r))
+	if n := testing.AllocsPerRun(100, acquire(ctx)); n != 0 {
+		t.Fatalf("a recorded Lock allocated %v times", n)
+	}
+	if got := len(drainEvents(r)); got != before {
+		t.Fatalf("an uncontended Lock recorded %d events", got-before)
+	}
+	op.End(OutcomeOK)
+}
+
 // ReadLock and WriteLock record a blocked acquisition of an RWMutex as Lock
 // does, and nothing for one that doesn't block.
 func TestRWLockRecordsContendedWait(t *testing.T) {

@@ -71,8 +71,9 @@ func (s *session) lookup(ctx context.Context, misses []dagql.RemoteMiss, dropped
 		return
 	}
 	counts := map[protocol.LookupStatus]int{}
-	for _, got := range answer.Misses {
+	for i, got := range answer.Misses {
 		counts[got.Status]++
+		dagql.RecordRemoteLookupAnswer(ctx, misses[i].OpID, string(got.Status))
 	}
 	s.cfg.Logger.Info("remote cache lookup",
 		"lookup", id,
