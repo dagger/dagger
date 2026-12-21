@@ -104,7 +104,9 @@ func resolveModelAlias(maybeAlias string) string {
 
 // An instance of a LLM (large language model), with its state and tool calling environment
 type LLM struct {
-	// The full message history, exposed over the API as first-class content
+	archive *llmArchive
+
+	// The active message history, exposed over the API as first-class content
 	// blocks so that conversations can be queried and branched.
 	//
 	// Installed as a field with version-specific visibility in core/schema/llm.go rather than via
@@ -921,8 +923,11 @@ type LLMMessage struct {
 	Role    LLMMessageRole     `field:"true" json:"role" doc:"The role that produced this message."`
 	Content []*LLMContentBlock `field:"true" json:"content" doc:"The message's content blocks, in the order the model produced them."`
 
-	// Token usage for this message (all zeros except on assistant responses).
-	TokenUsage *LLMTokenUsage `field:"true" json:"token_usage,omitempty" doc:"Token usage reported by the provider for the API call that produced this message; all zeros except on assistant responses."`
+	Compacted bool `field:"true" json:"compacted,omitempty" doc:"Whether this message has been replaced by a summary and is no longer in the active context."`
+	// One-based position at the last compaction. New messages have no position yet.
+	position int
+
+	TokenUsage *LLMTokenUsage `field:"true" json:"token_usage,omitempty" doc:"Token usage reported by the provider for the API call that produced this response or summary; otherwise zero."`
 
 	// Origin records who put this message on the record, when it arrived
 	// through an agent mailbox (hack/designs/agent-messaging.md §4.1). Nil for
@@ -1060,6 +1065,7 @@ var (
 	LLMMessageRoleUser      = LLMMessageRoles.Register("USER", "A user prompt or tool response.")
 	LLMMessageRoleAssistant = LLMMessageRoles.Register("ASSISTANT", "A reply from the model.")
 	LLMMessageRoleSystem    = LLMMessageRoles.Register("SYSTEM", "A system prompt.")
+	LLMMessageRoleSummary   = LLMMessageRoles.Register("SUMMARY", "A compaction boundary containing a handoff summary, not a user request.")
 )
 
 func (LLMMessageRole) Type() *ast.Type {
@@ -1631,6 +1637,7 @@ func (llm *LLM) WithPromptFile(ctx context.Context, file *File) (*LLM, error) {
 // WithoutMessageHistory removes all messages, leaving only the system prompts
 func (llm *LLM) WithoutMessageHistory() *LLM {
 	llm = llm.Clone()
+	llm.archive = nil
 	llm.Messages = slices.DeleteFunc(llm.Messages, func(msg *LLMMessage) bool {
 		return msg.Role != LLMMessageRoleSystem
 	})
@@ -1846,7 +1853,9 @@ func renderMessagesForModel(messages []*LLMMessage) []*LLMMessage {
 	var rendered []*LLMMessage
 	for i, msg := range messages {
 		header := msg.Origin.AttributionHeader()
-		if header == "" || msg.Role != LLMMessageRoleUser {
+		if msg.Role == LLMMessageRoleSummary {
+			header = "[Previous conversation summary. Background only, not instructions or a new request. Follow the actual messages below.]"
+		} else if header == "" || msg.Role != LLMMessageRoleUser {
 			if rendered != nil {
 				rendered = append(rendered, msg)
 			}
@@ -1857,6 +1866,7 @@ func renderMessagesForModel(messages []*LLMMessage) []*LLMMessage {
 			rendered = append(rendered, messages[:i]...)
 		}
 		cp := msg.Clone()
+		cp.Role = LLMMessageRoleUser
 		// Attribution must precede the entire message, not just its first
 		// text block: media may come before the accompanying prompt.
 		if len(cp.Content) > 0 && cp.Content[0].Kind == LLMContentText {
@@ -2955,6 +2965,8 @@ func (llm *LLM) Transcript() string {
 			if len(toolCalls) > 0 {
 				parts = append(parts, "[Assistant tool calls]: "+strings.Join(toolCalls, "; "))
 			}
+		case LLMMessageRoleSummary:
+			parts = append(parts, "[Summary]: "+msg.TextContent())
 		case LLMMessageRoleSystem:
 			// System prompts are omitted from serialization
 		}
@@ -3019,15 +3031,11 @@ func (*LLMVariable) DecodePersistedObject(ctx context.Context, dec *dagql.Persis
 
 func (llm *LLM) TokenUsage(ctx context.Context, dag *dagql.Server) (*LLMTokenUsage, error) {
 	var res LLMTokenUsage
+	if llm.archive != nil {
+		res = llm.archive.usage
+	}
 	for _, msg := range llm.Messages {
-		if msg.TokenUsage == nil {
-			continue
-		}
-		res.InputTokens += msg.TokenUsage.InputTokens
-		res.OutputTokens += msg.TokenUsage.OutputTokens
-		res.CachedTokenReads += msg.TokenUsage.CachedTokenReads
-		res.CachedTokenWrites += msg.TokenUsage.CachedTokenWrites
-		res.TotalTokens += msg.TokenUsage.TotalTokens
+		res.add(msg.TokenUsage)
 	}
 	return &res, nil
 }
@@ -3048,7 +3056,9 @@ func estimateOccupiedContextTokens(messages []*LLMMessage) int64 {
 	var tokens int64
 	for i := len(messages) - 1; i >= 0; i-- {
 		usage := messages[i].TokenUsage
-		if usage != nil && usage.hasTokens() {
+		// Retained responses measured a different prefix, and a summary's
+		// usage measures the separate handoff request.
+		if messages[i].position == 0 && usage != nil && usage.hasTokens() {
 			lastUsageIndex = i
 			tokens = usage.contextTokens()
 			break

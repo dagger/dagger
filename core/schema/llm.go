@@ -137,7 +137,12 @@ func (s llmSchema) Install(srv *dagql.Server) {
 			Doc("The model's total context window in tokens, or null if unknown (e.g. a local or uncatalogued model)."),
 		dagql.Func("messages", s.messages).
 			View(AfterVersion("v1.0.0-0")).
-			Doc("The full message history, as structured messages."),
+			Doc("The active conversation as structured messages, in request order.").
+			Args(includeCompactedArg()),
+		dagql.Func("withCompaction", s.withCompaction).
+			View(AfterVersion("v1.0.0-0")).
+			Doc("Install a handoff summary without calling the model. Retains system prompts, current requests and a recent suffix of complete exchanges. Replaced messages remain available via messages(includeCompacted: true).").
+			Args(dagql.Arg("summary").Doc("Background for continuation, not a new request or system instruction.")),
 		dagql.Func("transcript", s.transcript).
 			View(AfterVersion("v1.0.0-0")).
 			Doc("The message history rendered as a plain-text transcript, suitable for feeding back to an LLM (e.g. for summarization)."),
@@ -1101,17 +1106,40 @@ func (s *llmSchema) llm(ctx context.Context, parent dagql.ObjectResult[*core.Que
 	return dagql.NewObjectResultForCurrentCall(ctx, srv, llm)
 }
 
-func (s *llmSchema) messages(_ context.Context, llm *core.LLM, _ struct{}) ([]*core.LLMMessage, error) {
-	return llmMessageList(llm), nil
+func (s *llmSchema) withCompaction(_ context.Context, llm *core.LLM, args struct {
+	Summary           string
+	InputTokens       int64 `internal:"true" default:"0"`
+	OutputTokens      int64 `internal:"true" default:"0"`
+	CachedTokenReads  int64 `internal:"true" default:"0"`
+	CachedTokenWrites int64 `internal:"true" default:"0"`
+	TotalTokens       int64 `internal:"true" default:"0"`
+}) (*core.LLM, error) {
+	return llm.WithCompaction(args.Summary, core.LLMTokenUsage{
+		InputTokens: args.InputTokens, OutputTokens: args.OutputTokens,
+		CachedTokenReads: args.CachedTokenReads, CachedTokenWrites: args.CachedTokenWrites,
+		TotalTokens: args.TotalTokens,
+	})
+}
+
+type llmMessagesArgs struct {
+	IncludeCompacted bool `default:"false"`
+}
+
+func includeCompactedArg() dagql.Argument {
+	return dagql.Arg("includeCompacted").Doc("Return all messages in original commit order, including replaced messages marked compacted and SUMMARY boundaries at the time of each compaction.")
+}
+
+func (s *llmSchema) messages(_ context.Context, llm *core.LLM, args llmMessagesArgs) ([]*core.LLMMessage, error) {
+	return llmMessageList(llm.MessageHistory(args.IncludeCompacted)), nil
 }
 
 // llmMessageList serves a conversation's history as the messages field
 // returns it (LLM.messages, Agent.messages).
-func llmMessageList(llm *core.LLM) []*core.LLMMessage {
+func llmMessageList(history []*core.LLMMessage) []*core.LLMMessage {
 	// tokenUsage is a non-null field, so messages that never had usage
 	// recorded (prompts, tool results) must serve zeros rather than nil.
-	msgs := make([]*core.LLMMessage, len(llm.Messages))
-	for i, msg := range llm.Messages {
+	msgs := make([]*core.LLMMessage, len(history))
+	for i, msg := range history {
 		if msg.TokenUsage == nil {
 			msg = msg.Clone()
 			msg.TokenUsage = &core.LLMTokenUsage{}

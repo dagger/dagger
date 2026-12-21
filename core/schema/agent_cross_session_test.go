@@ -249,6 +249,28 @@ func TestAgentQueryLookupAcrossSessions(t *testing.T) {
 	require.Equal(t, "remember forty-two", lastText(ctxB, srvB, remote))
 	require.Equal(t, before, lastMessageDigest(t, ctxB, srvB, remote))
 
+	// Full history is also a data-only read, keyed separately from active
+	// context even when both are read from the same committed conversation.
+	var compacted dagql.ObjectResult[*core.LLM]
+	require.NoError(t, srvA.Select(ctxA, ownerSnapshot, &compacted, dagql.Selector{
+		Field: "withCompaction", Args: []dagql.NamedInput{{Name: "summary", Value: dagql.String("first")}},
+	}, dagql.Selector{
+		Field: "withCompaction", Args: []dagql.NamedInput{{Name: "summary", Value: dagql.String("second")}},
+	}))
+	require.NoError(t, arsA.Reseed(ctxA, worker, compacted))
+	var full, active dagql.Array[*core.LLMMessage]
+	require.NoError(t, srvB.Select(ctxB, remote, &full, dagql.Selector{
+		Field: "messages", Args: []dagql.NamedInput{{Name: "includeCompacted", Value: dagql.Boolean(true)}},
+	}))
+	require.NoError(t, srvB.Select(ctxB, remote, &active, dagql.Selector{Field: "messages"}))
+	require.Len(t, full, len(active)+1)
+	require.Equal(t, "first", full[len(full)-2].TextContent())
+	require.True(t, full[len(full)-2].Compacted)
+	require.Equal(t, core.LLMMessageRoleSummary, full[len(full)-1].Role)
+	require.Equal(t, "second", active[len(active)-2].TextContent())
+	require.Equal(t, "remember forty-two", active[len(active)-1].TextContent())
+	require.Equal(t, core.AgentStatePaused, ownerRT.State())
+
 	// The agent dies with its session: lookups fail, and a held reference
 	// reports that rather than an idle agent.
 	require.NoError(t, arsA.KillAll(context.Background(), fmt.Errorf("owner session closed")))

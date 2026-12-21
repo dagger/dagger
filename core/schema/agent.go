@@ -171,7 +171,8 @@ func (s agentSchema) Install(srv *dagql.Server) {
 			Reevaluate().
 			Doc(`The conversation's message history as of the last committed step, as structured messages: what snapshot's messages would return.`,
 				`The seed conversation's messages if the agent never stepped. Unlike snapshot, readable from any session that holds the agent, including one that looked it up with the top-level agent(handle:).`,
-				`Not to be confused with message(ref:), which looks up one message sent to the agent's mailbox.`),
+				`Not to be confused with message(ref:), which looks up one message sent to the agent's mailbox.`).
+			Args(includeCompactedArg()),
 
 		dagql.NodeFunc("transcript", s.transcript).
 			View(AfterVersion(crossSessionVersion)).
@@ -544,7 +545,7 @@ const agentConversationInput = "agentConversation"
 // stores the newer conversation's answer under the older key, which is only
 // ever asked for again if the agent is reseeded back to that very
 // conversation; a read then sees the later history until its next step.
-func agentConversationCacheKey(ctx context.Context, parent dagql.ObjectResult[*core.Agent], _ struct{}, req *dagql.CallRequest) error {
+func agentConversationCacheKey[A any](ctx context.Context, parent dagql.ObjectResult[*core.Agent], _ A, req *dagql.CallRequest) error {
 	agents, err := agentRuntimes(ctx)
 	if err != nil {
 		return err
@@ -560,12 +561,12 @@ func agentConversationCacheKey(ctx context.Context, parent dagql.ObjectResult[*c
 	return req.SetImplicitInput(ctx, agentConversationInput, dagql.NewString(digest.String()))
 }
 
-func (s agentSchema) messages(ctx context.Context, parent dagql.ObjectResult[*core.Agent], _ struct{}) ([]*core.LLMMessage, error) {
+func (s agentSchema) messages(ctx context.Context, parent dagql.ObjectResult[*core.Agent], args llmMessagesArgs) ([]*core.LLMMessage, error) {
 	llm, err := agentConversation(ctx, parent)
 	if err != nil {
 		return nil, err
 	}
-	return llmMessageList(llm), nil
+	return llmMessageList(llm.MessageHistory(args.IncludeCompacted)), nil
 }
 
 func (s agentSchema) transcript(ctx context.Context, parent dagql.ObjectResult[*core.Agent], _ struct{}) (string, error) {
