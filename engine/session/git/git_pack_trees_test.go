@@ -390,6 +390,128 @@ func TestPackTreesPromisorRemoteNotOrigin(t *testing.T) {
 	}
 }
 
+// A remote that is only given a partial clone filter is a promisor remote to
+// git, and so is one a configuration file marks that the checkout's own
+// configuration does not.
+func TestPackTreesPromisorRemoteFromFilterAlone(t *testing.T) {
+	skipIfNoGit(t)
+	home := t.TempDir()
+	isolateHostGit(t, home)
+	_, clone, commits := partialClone(t, home, "blob:none", 4)
+	require.Equal(t, "blob:none", gitCmd(t, home, clone, "config", "remote.origin.partialclonefilter"))
+	gitCmd(t, home, clone, "config", "--unset", "remote.origin.promisor")
+	// A clone made by an older git also names the remote in the extension.
+	_, _ = runHostGit(t.Context(), clone, "config", "--unset-all", "extensions.partialclone")
+	require.Equal(t, []string{"origin"}, promisorRemotesOf(t, clone))
+
+	trace := filepath.Join(t.TempDir(), "trace2")
+	t.Setenv("GIT_TRACE2_EVENT", trace)
+	srv := packTrees(t, clone, &PackTreesRequest{CommitShas: []string{commits[1]}})
+	t.Setenv("GIT_TRACE2_EVENT", "")
+	require.Nil(t, srv.metadata(t).Error)
+	require.Equal(t, 1, fetchCount(t, trace))
+	dest, _ := importTreesPack(t, home, srv)
+	require.Equal(t, "version 2", gitCmd(t, home, dest, "show", commits[1]+":data"))
+}
+
+// A remote that cannot be reached does not fail the pack while another
+// promisor remote has the objects: git's own lazy fetch asks them in turn.
+func TestPackTreesPromisorFallsBackToNextRemote(t *testing.T) {
+	skipIfNoGit(t)
+	home := t.TempDir()
+	isolateHostGit(t, home)
+	_, clone, commits := partialClone(t, home, "blob:none", 4)
+	// The cache comes second in the configuration, and the extension names
+	// origin: origin is asked last, after the cache that cannot be reached.
+	gitCmd(t, home, clone, "config", "remote.cache.url", "file://"+filepath.Join(t.TempDir(), "gone"))
+	gitCmd(t, home, clone, "config", "remote.cache.promisor", "true")
+	gitCmd(t, home, clone, "config", "extensions.partialClone", "origin")
+	require.Equal(t, []string{"cache", "origin"}, promisorRemotesOf(t, clone))
+
+	srv := packTrees(t, clone, &PackTreesRequest{CommitShas: []string{commits[1]}})
+	require.Nil(t, srv.metadata(t).Error)
+	dest, _ := importTreesPack(t, home, srv)
+	gitCmd(t, home, dest, "fsck", "--full")
+	require.Equal(t, "version 2", gitCmd(t, home, dest, "show", commits[1]+":data"))
+	require.Equal(t, "version 4", gitCmd(t, home, dest, "show", commits[3]+":data"))
+}
+
+// Every remote that cannot be reached is in the error.
+func TestPackTreesAllPromisorRemotesUnreachable(t *testing.T) {
+	skipIfNoGit(t)
+	home := t.TempDir()
+	isolateHostGit(t, home)
+	origin, clone, _ := partialClone(t, home, "blob:none", 3)
+	gitCmd(t, home, clone, "config", "remote.cache.url", "file://"+filepath.Join(t.TempDir(), "gone"))
+	gitCmd(t, home, clone, "config", "remote.cache.promisor", "true")
+	require.NoError(t, os.RemoveAll(origin))
+	srv := packTrees(t, clone, &PackTreesRequest{})
+	require.NotNil(t, srv.metadata(t).Error)
+	require.Equal(t, PACK_FAILED, srv.metadata(t).Error.Type)
+	require.Contains(t, srv.metadata(t).Error.Message, `from "origin"`)
+	require.Contains(t, srv.metadata(t).Error.Message, `from "cache"`)
+	require.Zero(t, srv.chunkCount())
+}
+
+func promisorRemotesOf(t *testing.T, repo string) []string {
+	t.Helper()
+	remotes, err := promisorRemotes(t.Context(), repo)
+	require.NoError(t, err)
+	return remotes
+}
+
+// The promisor remotes are those git reads, in the order it asks them.
+func TestPromisorRemotes(t *testing.T) {
+	skipIfNoGit(t)
+	for name, tc := range map[string]struct {
+		config [][2]string
+		want   []string
+	}{
+		"none": {nil, nil},
+		"not marked": {
+			[][2]string{{"remote.a.url", "file:///a"}},
+			nil,
+		},
+		"marked remotes in configuration order": {
+			[][2]string{{"remote.b.promisor", "true"}, {"remote.a.promisor", "yes"}},
+			[]string{"b", "a"},
+		},
+		"marked false": {
+			[][2]string{{"remote.a.promisor", "false"}, {"remote.b.promisor", "1"}},
+			[]string{"b"},
+		},
+		"a filter alone": {
+			[][2]string{{"remote.a.partialclonefilter", "blob:none"}},
+			[]string{"a"},
+		},
+		"a filter and a mark are one remote": {
+			[][2]string{{"remote.a.promisor", "true"}, {"remote.b.promisor", "true"}, {"remote.a.partialclonefilter", "blob:none"}},
+			[]string{"a", "b"},
+		},
+		"extension remote last": {
+			[][2]string{{"remote.a.promisor", "true"}, {"remote.b.promisor", "true"}, {"extensions.partialclone", "a"}},
+			[]string{"b", "a"},
+		},
+		"extension remote alone": {
+			[][2]string{{"extensions.partialclone", "central"}},
+			[]string{"central"},
+		},
+		"name with dots and capitals": {
+			[][2]string{{"remote.Up.stream.promisor", "true"}},
+			[]string{"Up.stream"},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			repo, home := initRepo(t, "main")
+			isolateHostGit(t, home)
+			for _, kv := range tc.config {
+				gitCmd(t, home, repo, "config", "--add", kv[0], kv[1])
+			}
+			require.Equal(t, tc.want, promisorRemotesOf(t, repo))
+		})
+	}
+}
+
 // A clone that omits trees as well needs one fetch for the trees of a commit
 // and one for the blobs they name.
 func TestPackTreesTreelessClone(t *testing.T) {

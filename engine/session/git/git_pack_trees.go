@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 )
 
@@ -200,22 +201,18 @@ func packCommitTrees(ctx context.Context, checkout, scratch string, commits []st
 		if len(missing) == 0 {
 			break
 		}
-		remote, err := promisorRemote(ctx, checkout)
+		remotes, err := promisorRemotes(ctx, checkout)
 		if err != nil {
 			return "", err
 		}
-		if remote == "" {
+		if len(remotes) == 0 {
 			return "", fmt.Errorf("%d objects of the commits are missing, and the checkout is not a partial clone", len(missing))
 		}
 		if round == maxPackTreesFetchRounds {
-			return "", fmt.Errorf("%d objects of the commits are still missing after %d fetches from %q", len(missing), round, remote)
+			return "", fmt.Errorf("%d objects of the commits are still missing after %d fetches from %q", len(missing), round, remotes)
 		}
-		// The request git's own lazy fetch makes, for all the objects at once.
-		// Housekeeping is left to the user: reading must not start it.
-		if _, err := runHostGitBytes(ctx, checkout, nil, strings.NewReader(strings.Join(missing, "\n")+"\n"),
-			"-c", "fetch.negotiationAlgorithm=noop", "-c", "maintenance.auto=false", "-c", "gc.auto=0",
-			"fetch", remote, "--no-tags", "--no-write-fetch-head", "--recurse-submodules=no", "--filter=blob:none", "--stdin"); err != nil {
-			return "", fmt.Errorf("fetch the missing objects from %q: %w", remote, err)
+		if err := fetchFromPromisors(ctx, checkout, remotes, missing); err != nil {
+			return "", err
 		}
 	}
 
@@ -233,31 +230,114 @@ func packCommitTrees(ctx context.Context, checkout, scratch string, commits []st
 	return pack, nil
 }
 
-// promisorRemote is the remote a partial clone fetches the objects it lacks
-// from, or empty when the checkout is no partial clone. Git names it in
-// extensions.partialClone, and a clone made by a newer git only marks it
-// remote.<name>.promisor: git's own lazy fetch asks the marked remotes in
-// order, and this asks the first.
-func promisorRemote(ctx context.Context, checkout string) (string, error) {
-	if out, err := runHostGit(ctx, checkout, "config", "--get", "extensions.partialClone"); err == nil && strings.TrimSpace(out) != "" {
-		return strings.TrimSpace(out), nil
+// fetchFromPromisors fetches the missing objects from the promisor remotes, as
+// git's own lazy fetch does: all of them from the first remote, and what that
+// leaves, or all of them when it cannot be reached, from the next. Each is the
+// request git's lazy fetch makes, for all the objects at once. Housekeeping is
+// left to the user: reading must not start it.
+func fetchFromPromisors(ctx context.Context, checkout string, remotes, missing []string) error {
+	var failures []error
+	for _, remote := range remotes {
+		if _, err := runHostGitBytes(ctx, checkout, nil, strings.NewReader(strings.Join(missing, "\n")+"\n"),
+			"-c", "fetch.negotiationAlgorithm=noop", "-c", "maintenance.auto=false", "-c", "gc.auto=0",
+			"fetch", remote, "--no-tags", "--no-write-fetch-head", "--recurse-submodules=no", "--filter=blob:none", "--stdin"); err != nil {
+			if cause := context.Cause(ctx); cause != nil {
+				return cause
+			}
+			failures = append(failures, fmt.Errorf("fetch the missing objects from %q: %w", remote, err))
+			continue
+		}
+		var err error
+		if missing, err = absentObjects(ctx, checkout, missing); err != nil {
+			return err
+		}
+		if len(missing) == 0 {
+			return nil
+		}
 	}
-	// Exit status 1 is "no such key": no partial clone.
-	out, err := runHostGit(ctx, checkout, "config", "--type=bool", "--get-regexp", `^remote\..+\.promisor$`)
+	if len(failures) == 0 {
+		return fmt.Errorf("%d objects of the commits are not in any of the promisor remotes %q", len(missing), remotes)
+	}
+	return errors.Join(failures...)
+}
+
+// absentObjects are the objects of names that the checkout does not have, in
+// order, found without fetching any.
+func absentObjects(ctx context.Context, checkout string, names []string) ([]string, error) {
+	out, err := runHostGitBytes(ctx, checkout, []string{"GIT_NO_LAZY_FETCH=1", "GIT_NO_REPLACE_OBJECTS=1"}, strings.NewReader(strings.Join(names, "\n")+"\n"),
+		"cat-file", "--batch-check=%(objectname) %(objecttype)")
 	if err != nil {
-		var exitErr *exec.ExitError
-		if errors.As(err, &exitErr) && exitErr.ExitCode() == 1 {
-			return "", nil
-		}
-		return "", err
+		return nil, err
 	}
-	for _, line := range strings.Split(out, "\n") {
-		key, value, _ := strings.Cut(line, " ")
-		if name, ok := strings.CutSuffix(strings.TrimPrefix(key, "remote."), ".promisor"); ok && value == "true" && name != "" {
-			return name, nil
+	lines := strings.Split(strings.TrimSpace(string(out)), "\n")
+	if len(lines) != len(names) {
+		return nil, fmt.Errorf("git cat-file answered %d of %d objects", len(lines), len(names))
+	}
+	var absent []string
+	for i, name := range names {
+		if lines[i] == name+" missing" {
+			absent = append(absent, name)
 		}
 	}
-	return "", nil
+	return absent, nil
+}
+
+// promisorRemotes are the remotes a partial clone fetches the objects it lacks
+// from, in the order git asks them (promisor-remote.c): the remotes the
+// configuration marks remote.<name>.promisor or gives a
+// remote.<name>.partialCloneFilter, in the order it names them, then the one
+// extensions.partialClone names, last. A clone made by git 2.53 marks its
+// remote promisor and has no extension. None is no partial clone.
+func promisorRemotes(ctx context.Context, checkout string) ([]string, error) {
+	var remotes []string
+	// -z, because a value of a filter cannot be told from a key by its spaces.
+	out, err := runHostGit(ctx, checkout, "config", "-z", "--get-regexp", `^remote\..+\.(promisor|partialclonefilter)$`)
+	if err != nil && !isConfigKeyMissing(err) {
+		return nil, err
+	}
+	for _, entry := range strings.Split(out, "\x00") {
+		key, value, hasValue := strings.Cut(entry, "\n")
+		name, ok := strings.CutPrefix(key, "remote.")
+		if !ok {
+			continue
+		}
+		var marks bool
+		if name, ok = strings.CutSuffix(name, ".promisor"); ok {
+			marks = !hasValue || configTrue(value)
+		} else if name, ok = strings.CutSuffix(name, ".partialclonefilter"); ok {
+			// A filter alone makes the remote a promisor, as git reads it.
+			marks = true
+		}
+		if marks && name != "" && !slices.Contains(remotes, name) {
+			remotes = append(remotes, name)
+		}
+	}
+	extension, err := runHostGit(ctx, checkout, "config", "--get", "extensions.partialClone")
+	if err != nil && !isConfigKeyMissing(err) {
+		return nil, err
+	}
+	if extension = strings.TrimSpace(extension); extension != "" {
+		remotes = append(slices.DeleteFunc(remotes, func(name string) bool { return name == extension }), extension)
+	}
+	return remotes, nil
+}
+
+// isConfigKeyMissing reports whether err is git config's exit status 1, "no
+// such key".
+func isConfigKeyMissing(err error) bool {
+	var exitErr *exec.ExitError
+	return errors.As(err, &exitErr) && exitErr.ExitCode() == 1
+}
+
+// configTrue reads a git configuration boolean, as git does: yes, on, true or
+// a number other than zero.
+func configTrue(value string) bool {
+	switch strings.ToLower(strings.TrimSpace(value)) {
+	case "true", "yes", "on":
+		return true
+	}
+	n, err := strconv.Atoi(strings.TrimSpace(value))
+	return err == nil && n != 0
 }
 
 // writeObjectsPack writes a raw pack of the commits and everything in their
