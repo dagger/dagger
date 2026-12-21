@@ -250,6 +250,11 @@ func TestWindowsContainerOperations(t *testing.T) {
 		} // Cua's desktop belongs to the administrator.
 		target := schemaField(win, field.Name)
 		require.NotNil(t, target, "missing WindowsContainer.%s", field.Name)
+		if field.Name == "withExec" || field.Name == "withSystemExec" {
+			// Dang binds positional arguments in schema order.
+			require.NotEmpty(t, target.Args)
+			require.Equal(t, "args", target.Args[0].Name)
+		}
 		for _, arg := range field.Args {
 			name := arg.Name
 			if name == "disableDaggerInDagger" {

@@ -29,54 +29,8 @@ func (p *provider) Run(s windowsvm.Provider_RunServer) error {
 		return err
 	}
 	defer os.RemoveAll(dir)
-	var total int64
-	var dst *os.File
-	var current int = -1
-	defer func() {
-		if dst != nil {
-			dst.Close()
-		}
-	}()
-	for {
-		f, err := s.Recv()
-		if err == io.EOF {
-			break
-		}
-		if err != nil {
-			return err
-		}
-		if f.Uploaded {
-			break
-		}
-		i := int(f.Step)
-		if f.Plan != nil || i < current || i >= len(plan.Commands) || !plan.Commands[i].Overlay || len(f.Data) == 0 {
-			return errors.New("invalid Windows input step")
-		}
-		total += int64(len(f.Data))
-		if total > workspace.MaxBytes {
-			return errors.New("Windows inputs exceed 512 MiB")
-		}
-		if current != i {
-			if dst != nil {
-				if err := dst.Close(); err != nil {
-					return err
-				}
-			}
-			current = i
-			dst, err = os.Create(filepath.Join(dir, strconv.Itoa(i)+".tar"))
-			if err != nil {
-				return err
-			}
-		}
-		if _, err := dst.Write(f.Data); err != nil {
-			return err
-		}
-	}
-	if dst != nil {
-		if err := dst.Close(); err != nil {
-			return err
-		}
-		dst = nil
+	if err := receiveWindowsInput(s, plan, dir); err != nil {
+		return err
 	}
 	result, err := p.execute(s.Context(), plan, dir, s)
 	if err != nil {
@@ -108,4 +62,57 @@ func (p *provider) Run(s windowsvm.Provider_RunServer) error {
 			return err
 		}
 	}
+}
+
+func receiveWindowsInput(s windowsvm.Provider_RunServer, plan *windowsvm.Plan, dir string) error {
+	var total int64
+	var dst *os.File
+	current := -1
+	defer func() {
+		if dst != nil {
+			dst.Close()
+		}
+	}()
+	for {
+		f, err := s.Recv()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return err
+		}
+		if f.Uploaded {
+			break
+		}
+		i := int(f.Step)
+		if f.Plan != nil || i < current || i >= len(plan.Commands) || !plan.Commands[i].Overlay || len(f.Data) == 0 {
+			return errors.New("invalid Windows input step")
+		}
+		total += int64(len(f.Data))
+		if total > workspace.MaxBytes {
+			return errors.New("inputs for Windows exceed 512 MiB")
+		}
+		if current != i {
+			if dst != nil {
+				if err := dst.Close(); err != nil {
+					return err
+				}
+			}
+			current = i
+			dst, err = os.Create(filepath.Join(dir, strconv.Itoa(i)+".tar"))
+			if err != nil {
+				return err
+			}
+		}
+		if _, err := dst.Write(f.Data); err != nil {
+			return err
+		}
+	}
+	if dst != nil {
+		if err := dst.Close(); err != nil {
+			return err
+		}
+		dst = nil
+	}
+	return nil
 }

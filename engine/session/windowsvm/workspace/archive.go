@@ -53,7 +53,7 @@ func (seen names) add(name string) error {
 		key := strings.ToUpper(name)
 		if prev, ok := seen[key]; ok {
 			if prev != name {
-				return fmt.Errorf("Windows path collision between %q and %q", prev, name)
+				return fmt.Errorf("the Windows path collision between %q and %q", prev, name)
 			}
 			return nil
 		}
@@ -100,7 +100,7 @@ func Pack(ctx context.Context, dir string, w io.Writer) error {
 		}
 		total += header.Size + 512
 		if total > MaxBytes {
-			return errors.New("Windows workspace exceeds 512 MiB")
+			return errors.New("the Windows workspace exceeds 512 MiB")
 		}
 		if err := out.WriteHeader(header); err != nil {
 			return err
@@ -179,7 +179,7 @@ func Extract(ctx context.Context, dir string, r io.Reader) error {
 				return err
 			}
 		default:
-			return errors.New("Windows workspaces only support files and directories")
+			return errors.New("workspaces on Windows only support files and directories")
 		}
 	}
 }

@@ -17782,6 +17782,21 @@ pub struct QueryMacOpts<'a> {
     pub xcode_version: Option<&'a str>,
 }
 #[derive(Builder, Debug, PartialEq)]
+pub struct QueryWindowsOpts<'a> {
+    /// Required CPU architecture. The current provider supports amd64.
+    #[builder(setter(into, strip_option), default)]
+    pub arch: Option<&'a str>,
+    /// Reserve a private VM for this sequence. Commands keep standard user privileges.
+    #[builder(setter(into, strip_option), default)]
+    pub exclusive: Option<bool>,
+    /// Send commands, files and secret variables to this trusted provider instead of the client default.
+    #[builder(setter(into, strip_option), default)]
+    pub provider: Option<Id>,
+    /// Require an exact Windows version including the build, for example 10.0.20348.
+    #[builder(setter(into, strip_option), default)]
+    pub windows_version: Option<&'a str>,
+}
+#[derive(Builder, Debug, PartialEq)]
 pub struct QueryFileOpts {
     /// Permissions of the new file. Example: 0600
     #[builder(setter(into, strip_option), default)]
@@ -18108,6 +18123,60 @@ impl Query {
             query = query.arg("exclusive", exclusive);
         }
         MacContainer {
+            proc: self.proc.clone(),
+            selection: query,
+            graphql_client: self.graphql_client.clone(),
+        }
+    }
+    /// Use a trusted socket serving dagger.windows.Provider.
+    pub fn windows_provider(&self, socket: impl IntoID<Id>) -> WindowsProvider {
+        let mut query = self.selection.select("windowsProvider");
+        query = query.arg_lazy(
+            "socket",
+            Box::new(move || {
+                let socket = socket.clone();
+                Box::pin(async move { socket.into_id().await.unwrap().quote() })
+            }),
+        );
+        WindowsProvider {
+            proc: self.proc.clone(),
+            selection: query,
+            graphql_client: self.graphql_client.clone(),
+        }
+    }
+    /// Create an empty Windows workspace. The client selects the Windows provider.
+    ///
+    /// # Arguments
+    ///
+    /// * `opt` - optional argument, see inner type for documentation, use <func>_opts to use
+    pub fn windows(&self) -> WindowsContainer {
+        let query = self.selection.select("windows");
+        WindowsContainer {
+            proc: self.proc.clone(),
+            selection: query,
+            graphql_client: self.graphql_client.clone(),
+        }
+    }
+    /// Create an empty Windows workspace. The client selects the Windows provider.
+    ///
+    /// # Arguments
+    ///
+    /// * `opt` - optional argument, see inner type for documentation, use <func>_opts to use
+    pub fn windows_opts<'a>(&self, opts: QueryWindowsOpts<'a>) -> WindowsContainer {
+        let mut query = self.selection.select("windows");
+        if let Some(arch) = opts.arch {
+            query = query.arg("arch", arch);
+        }
+        if let Some(windows_version) = opts.windows_version {
+            query = query.arg("windowsVersion", windows_version);
+        }
+        if let Some(provider) = opts.provider {
+            query = query.arg("provider", provider);
+        }
+        if let Some(exclusive) = opts.exclusive {
+            query = query.arg("exclusive", exclusive);
+        }
+        WindowsContainer {
             proc: self.proc.clone(),
             selection: query,
             graphql_client: self.graphql_client.clone(),
@@ -21133,6 +21202,462 @@ impl Volume {
     }
 }
 impl Node for Volume {
+    fn id(&self) -> impl core::future::Future<Output = Result<Id, DaggerError>> + Send {
+        let query = self.selection.select("id");
+        let graphql_client = self.graphql_client.clone();
+        async move { query.execute(graphql_client).await }
+    }
+}
+#[derive(Clone)]
+pub struct WindowsContainer {
+    pub proc: Option<Arc<DaggerSessionProc>>,
+    pub selection: Selection,
+    pub graphql_client: DynGraphQLClient,
+}
+#[derive(Builder, Debug, PartialEq)]
+pub struct WindowsContainerWithExecOpts {
+    /// Install the Windows CLI and connect this command to a nested Dagger session in a private VM.
+    #[builder(setter(into, strip_option), default)]
+    pub experimental_privileged_nesting: Option<bool>,
+    /// Run a fresh sequence even if this client already evaluated it.
+    #[builder(setter(into, strip_option), default)]
+    pub no_cache: Option<bool>,
+    /// Command timeout in seconds. Zero selects 1800 seconds. Maximum 7200.
+    #[builder(setter(into, strip_option), default)]
+    pub timeout_seconds: Option<isize>,
+}
+#[derive(Builder, Debug, PartialEq)]
+pub struct WindowsContainerWithSystemExecOpts {
+    /// Install the Windows CLI and connect this command to a nested Dagger session in a private VM.
+    #[builder(setter(into, strip_option), default)]
+    pub experimental_privileged_nesting: Option<bool>,
+    /// Run a fresh sequence even if this client already evaluated it.
+    #[builder(setter(into, strip_option), default)]
+    pub no_cache: Option<bool>,
+    /// Command timeout in seconds. Zero selects 1800 seconds. Maximum 7200.
+    #[builder(setter(into, strip_option), default)]
+    pub timeout_seconds: Option<isize>,
+}
+#[derive(Builder, Debug, PartialEq)]
+pub struct WindowsContainerWithServiceEndpointVariableOpts<'a> {
+    #[builder(setter(into, strip_option), default)]
+    pub scheme: Option<&'a str>,
+}
+#[derive(Builder, Debug, PartialEq)]
+pub struct WindowsContainerTerminalOpts<'a> {
+    #[builder(setter(into, strip_option), default)]
+    pub cmd: Option<Vec<&'a str>>,
+    /// Install the Windows CLI and connect this command to a nested Dagger session in a private VM.
+    #[builder(setter(into, strip_option), default)]
+    pub experimental_privileged_nesting: Option<bool>,
+}
+impl IntoID<Id> for WindowsContainer {
+    fn into_id(
+        self,
+    ) -> std::pin::Pin<Box<dyn core::future::Future<Output = Result<Id, DaggerError>> + Send>> {
+        Box::pin(async move { self.id().await })
+    }
+}
+impl Loadable for WindowsContainer {
+    fn graphql_type() -> &'static str {
+        "WindowsContainer"
+    }
+    fn from_query(
+        proc: Option<Arc<DaggerSessionProc>>,
+        selection: Selection,
+        graphql_client: DynGraphQLClient,
+    ) -> Self {
+        Self {
+            proc,
+            selection,
+            graphql_client,
+        }
+    }
+}
+impl WindowsContainer {
+    /// A unique identifier for this WindowsContainer.
+    pub async fn id(&self) -> Result<Id, DaggerError> {
+        let query = self.selection.select("id");
+        query.execute(self.graphql_client.clone()).await
+    }
+    /// Run a command as a standard Windows user.
+    ///
+    /// # Arguments
+    ///
+    /// * `args` - Executable and arguments. Use an explicit shell for pipes and redirection.
+    /// * `opt` - optional argument, see inner type for documentation, use <func>_opts to use
+    pub fn with_exec(&self, args: Vec<impl Into<String>>) -> WindowsContainer {
+        let mut query = self.selection.select("withExec");
+        query = query.arg(
+            "args",
+            args.into_iter().map(|i| i.into()).collect::<Vec<String>>(),
+        );
+        WindowsContainer {
+            proc: self.proc.clone(),
+            selection: query,
+            graphql_client: self.graphql_client.clone(),
+        }
+    }
+    /// Run a command as a standard Windows user.
+    ///
+    /// # Arguments
+    ///
+    /// * `args` - Executable and arguments. Use an explicit shell for pipes and redirection.
+    /// * `opt` - optional argument, see inner type for documentation, use <func>_opts to use
+    pub fn with_exec_opts(
+        &self,
+        args: Vec<impl Into<String>>,
+        opts: WindowsContainerWithExecOpts,
+    ) -> WindowsContainer {
+        let mut query = self.selection.select("withExec");
+        query = query.arg(
+            "args",
+            args.into_iter().map(|i| i.into()).collect::<Vec<String>>(),
+        );
+        if let Some(experimental_privileged_nesting) = opts.experimental_privileged_nesting {
+            query = query.arg(
+                "experimentalPrivilegedNesting",
+                experimental_privileged_nesting,
+            );
+        }
+        if let Some(timeout_seconds) = opts.timeout_seconds {
+            query = query.arg("timeoutSeconds", timeout_seconds);
+        }
+        if let Some(no_cache) = opts.no_cache {
+            query = query.arg("noCache", no_cache);
+        }
+        WindowsContainer {
+            proc: self.proc.clone(),
+            selection: query,
+            graphql_client: self.graphql_client.clone(),
+        }
+    }
+    /// Run this command as administrator in a private VM. The provider must allow system commands.
+    ///
+    /// # Arguments
+    ///
+    /// * `args` - Executable and arguments. Use an explicit shell for pipes and redirection.
+    /// * `opt` - optional argument, see inner type for documentation, use <func>_opts to use
+    pub fn with_system_exec(&self, args: Vec<impl Into<String>>) -> WindowsContainer {
+        let mut query = self.selection.select("withSystemExec");
+        query = query.arg(
+            "args",
+            args.into_iter().map(|i| i.into()).collect::<Vec<String>>(),
+        );
+        WindowsContainer {
+            proc: self.proc.clone(),
+            selection: query,
+            graphql_client: self.graphql_client.clone(),
+        }
+    }
+    /// Run this command as administrator in a private VM. The provider must allow system commands.
+    ///
+    /// # Arguments
+    ///
+    /// * `args` - Executable and arguments. Use an explicit shell for pipes and redirection.
+    /// * `opt` - optional argument, see inner type for documentation, use <func>_opts to use
+    pub fn with_system_exec_opts(
+        &self,
+        args: Vec<impl Into<String>>,
+        opts: WindowsContainerWithSystemExecOpts,
+    ) -> WindowsContainer {
+        let mut query = self.selection.select("withSystemExec");
+        query = query.arg(
+            "args",
+            args.into_iter().map(|i| i.into()).collect::<Vec<String>>(),
+        );
+        if let Some(experimental_privileged_nesting) = opts.experimental_privileged_nesting {
+            query = query.arg(
+                "experimentalPrivilegedNesting",
+                experimental_privileged_nesting,
+            );
+        }
+        if let Some(timeout_seconds) = opts.timeout_seconds {
+            query = query.arg("timeoutSeconds", timeout_seconds);
+        }
+        if let Some(no_cache) = opts.no_cache {
+            query = query.arg("noCache", no_cache);
+        }
+        WindowsContainer {
+            proc: self.proc.clone(),
+            selection: query,
+            graphql_client: self.graphql_client.clone(),
+        }
+    }
+    /// Set the working directory relative to the current workspace directory. Create it if necessary.
+    pub fn with_workdir(&self, path: impl Into<String>) -> WindowsContainer {
+        let mut query = self.selection.select("withWorkdir");
+        query = query.arg("path", path.into());
+        WindowsContainer {
+            proc: self.proc.clone(),
+            selection: query,
+            graphql_client: self.graphql_client.clone(),
+        }
+    }
+    /// Copy a directory into the Windows workspace.
+    pub fn with_directory(
+        &self,
+        path: impl Into<String>,
+        directory: impl IntoID<Id>,
+    ) -> WindowsContainer {
+        let mut query = self.selection.select("withDirectory");
+        query = query.arg("path", path.into());
+        query = query.arg_lazy(
+            "directory",
+            Box::new(move || {
+                let directory = directory.clone();
+                Box::pin(async move { directory.into_id().await.unwrap().quote() })
+            }),
+        );
+        WindowsContainer {
+            proc: self.proc.clone(),
+            selection: query,
+            graphql_client: self.graphql_client.clone(),
+        }
+    }
+    /// Copy a file into the Windows workspace.
+    pub fn with_file(&self, path: impl Into<String>, file: impl IntoID<Id>) -> WindowsContainer {
+        let mut query = self.selection.select("withFile");
+        query = query.arg("path", path.into());
+        query = query.arg_lazy(
+            "file",
+            Box::new(move || {
+                let file = file.clone();
+                Box::pin(async move { file.into_id().await.unwrap().quote() })
+            }),
+        );
+        WindowsContainer {
+            proc: self.proc.clone(),
+            selection: query,
+            graphql_client: self.graphql_client.clone(),
+        }
+    }
+    /// Set a Windows environment variable for subsequent commands.
+    pub fn with_env_variable(
+        &self,
+        name: impl Into<String>,
+        value: impl Into<String>,
+    ) -> WindowsContainer {
+        let mut query = self.selection.select("withEnvVariable");
+        query = query.arg("name", name.into());
+        query = query.arg("value", value.into());
+        WindowsContainer {
+            proc: self.proc.clone(),
+            selection: query,
+            graphql_client: self.graphql_client.clone(),
+        }
+    }
+    /// Pass a secret as an environment variable to subsequent commands on the trusted provider.
+    pub fn with_secret_variable(
+        &self,
+        name: impl Into<String>,
+        secret: impl IntoID<Id>,
+    ) -> WindowsContainer {
+        let mut query = self.selection.select("withSecretVariable");
+        query = query.arg("name", name.into());
+        query = query.arg_lazy(
+            "secret",
+            Box::new(move || {
+                let secret = secret.clone();
+                Box::pin(async move { secret.into_id().await.unwrap().quote() })
+            }),
+        );
+        WindowsContainer {
+            proc: self.proc.clone(),
+            selection: query,
+            graphql_client: self.graphql_client.clone(),
+        }
+    }
+    /// Bind a TCP service by name. Commands with services use a private Windows VM.
+    pub fn with_service_binding(
+        &self,
+        alias: impl Into<String>,
+        service: impl IntoID<Id>,
+    ) -> WindowsContainer {
+        let mut query = self.selection.select("withServiceBinding");
+        query = query.arg("alias", alias.into());
+        query = query.arg_lazy(
+            "service",
+            Box::new(move || {
+                let service = service.clone();
+                Box::pin(async move { service.into_id().await.unwrap().quote() })
+            }),
+        );
+        WindowsContainer {
+            proc: self.proc.clone(),
+            selection: query,
+            graphql_client: self.graphql_client.clone(),
+        }
+    }
+    /// Set an environment variable to the address of a bound TCP service.
+    ///
+    /// # Arguments
+    ///
+    /// * `opt` - optional argument, see inner type for documentation, use <func>_opts to use
+    pub fn with_service_endpoint_variable(
+        &self,
+        name: impl Into<String>,
+        alias: impl Into<String>,
+        port: isize,
+    ) -> WindowsContainer {
+        let mut query = self.selection.select("withServiceEndpointVariable");
+        query = query.arg("name", name.into());
+        query = query.arg("alias", alias.into());
+        query = query.arg("port", port);
+        WindowsContainer {
+            proc: self.proc.clone(),
+            selection: query,
+            graphql_client: self.graphql_client.clone(),
+        }
+    }
+    /// Set an environment variable to the address of a bound TCP service.
+    ///
+    /// # Arguments
+    ///
+    /// * `opt` - optional argument, see inner type for documentation, use <func>_opts to use
+    pub fn with_service_endpoint_variable_opts<'a>(
+        &self,
+        name: impl Into<String>,
+        alias: impl Into<String>,
+        port: isize,
+        opts: WindowsContainerWithServiceEndpointVariableOpts<'a>,
+    ) -> WindowsContainer {
+        let mut query = self.selection.select("withServiceEndpointVariable");
+        query = query.arg("name", name.into());
+        query = query.arg("alias", alias.into());
+        query = query.arg("port", port);
+        if let Some(scheme) = opts.scheme {
+            query = query.arg("scheme", scheme);
+        }
+        WindowsContainer {
+            proc: self.proc.clone(),
+            selection: query,
+            graphql_client: self.graphql_client.clone(),
+        }
+    }
+    /// Open a standard-user console in a private VM with the current workspace. Omit secret variables and discard changes on exit.
+    ///
+    /// # Arguments
+    ///
+    /// * `opt` - optional argument, see inner type for documentation, use <func>_opts to use
+    pub fn terminal(&self) -> WindowsContainer {
+        let query = self.selection.select("terminal");
+        WindowsContainer {
+            proc: self.proc.clone(),
+            selection: query,
+            graphql_client: self.graphql_client.clone(),
+        }
+    }
+    /// Open a standard-user console in a private VM with the current workspace. Omit secret variables and discard changes on exit.
+    ///
+    /// # Arguments
+    ///
+    /// * `opt` - optional argument, see inner type for documentation, use <func>_opts to use
+    pub fn terminal_opts<'a>(&self, opts: WindowsContainerTerminalOpts<'a>) -> WindowsContainer {
+        let mut query = self.selection.select("terminal");
+        if let Some(experimental_privileged_nesting) = opts.experimental_privileged_nesting {
+            query = query.arg(
+                "experimentalPrivilegedNesting",
+                experimental_privileged_nesting,
+            );
+        }
+        if let Some(cmd) = opts.cmd {
+            query = query.arg("cmd", cmd);
+        }
+        WindowsContainer {
+            proc: self.proc.clone(),
+            selection: query,
+            graphql_client: self.graphql_client.clone(),
+        }
+    }
+    /// Run the command sequence and wait for completion.
+    pub fn sync(&self) -> WindowsContainer {
+        let query = self.selection.select("sync");
+        WindowsContainer {
+            proc: self.proc.clone(),
+            selection: query,
+            graphql_client: self.graphql_client.clone(),
+        }
+    }
+    /// Read standard output from the last command.
+    pub async fn stdout(&self) -> Result<String, DaggerError> {
+        let query = self.selection.select("stdout");
+        query.execute(self.graphql_client.clone()).await
+    }
+    /// Read a Windows workspace directory. Use . for the working directory.
+    pub fn directory(&self, path: impl Into<String>) -> Directory {
+        let mut query = self.selection.select("directory");
+        query = query.arg("path", path.into());
+        Directory {
+            proc: self.proc.clone(),
+            selection: query,
+            graphql_client: self.graphql_client.clone(),
+        }
+    }
+    /// Read a file for export or use by another module.
+    pub fn file(&self, path: impl Into<String>) -> File {
+        let mut query = self.selection.select("file");
+        query = query.arg("path", path.into());
+        File {
+            proc: self.proc.clone(),
+            selection: query,
+            graphql_client: self.graphql_client.clone(),
+        }
+    }
+}
+impl Node for WindowsContainer {
+    fn id(&self) -> impl core::future::Future<Output = Result<Id, DaggerError>> + Send {
+        let query = self.selection.select("id");
+        let graphql_client = self.graphql_client.clone();
+        async move { query.execute(graphql_client).await }
+    }
+}
+#[derive(Clone)]
+pub struct WindowsProvider {
+    pub proc: Option<Arc<DaggerSessionProc>>,
+    pub selection: Selection,
+    pub graphql_client: DynGraphQLClient,
+}
+impl IntoID<Id> for WindowsProvider {
+    fn into_id(
+        self,
+    ) -> std::pin::Pin<Box<dyn core::future::Future<Output = Result<Id, DaggerError>> + Send>> {
+        Box::pin(async move { self.id().await })
+    }
+}
+impl Loadable for WindowsProvider {
+    fn graphql_type() -> &'static str {
+        "WindowsProvider"
+    }
+    fn from_query(
+        proc: Option<Arc<DaggerSessionProc>>,
+        selection: Selection,
+        graphql_client: DynGraphQLClient,
+    ) -> Self {
+        Self {
+            proc,
+            selection,
+            graphql_client,
+        }
+    }
+}
+impl WindowsProvider {
+    /// A unique identifier for this WindowsProvider.
+    pub async fn id(&self) -> Result<Id, DaggerError> {
+        let query = self.selection.select("id");
+        query.execute(self.graphql_client.clone()).await
+    }
+    /// The dedicated execution socket of a local Windows provider.
+    pub fn socket(&self) -> Socket {
+        let query = self.selection.select("socket");
+        Socket {
+            proc: self.proc.clone(),
+            selection: query,
+            graphql_client: self.graphql_client.clone(),
+        }
+    }
+}
+impl Node for WindowsProvider {
     fn id(&self) -> impl core::future::Future<Output = Result<Id, DaggerError>> + Send {
         let query = self.selection.select("id");
         let graphql_client = self.graphql_client.clone();

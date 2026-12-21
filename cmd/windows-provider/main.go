@@ -82,10 +82,11 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	defer l.Close()
 	if err := os.Chmod(*socket, 0600); err != nil {
+		l.Close()
 		log.Fatal(err)
 	}
+	defer l.Close()
 	p := &provider{disk: *disk, assets: *assets, allowSystem: *allow, shared: newSlot(), private: newSlot()}
 	s := grpc.NewServer(grpc.WaitForHandlers(true))
 	windowsvm.RegisterProviderServer(s, p)
@@ -199,7 +200,7 @@ func cua(ctx context.Context, args ...string) (string, error) {
 		return "", fmt.Errorf("cua %s: %w: %s", args[0], err, stderr.String())
 	}
 	if out.Overflow {
-		return "", errors.New("Cua response exceeded 2 MiB")
+		return "", errors.New("the Cua response exceeded 2 MiB")
 	}
 	return strings.TrimSpace(out.String()), nil
 }
@@ -220,7 +221,7 @@ func (p *provider) boot(ctx context.Context, vm string) error {
 		}
 		select {
 		case <-ready.Done():
-			return fmt.Errorf("Windows guest agent did not start: %w", ready.Err())
+			return fmt.Errorf("the Windows guest agent did not start: %w", ready.Err())
 		case <-time.After(2 * time.Second):
 		}
 	}

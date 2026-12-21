@@ -125,6 +125,41 @@ class Client extends Client\AbstractClient implements Client\IdAble, Node
     }
 
     /**
+     * Use a trusted socket serving dagger.windows.Provider.
+     */
+    public function windowsProvider(Socket $socket): WindowsProvider
+    {
+        $innerQueryBuilder = new \Dagger\Client\QueryBuilder('windowsProvider');
+        $innerQueryBuilder->setArgument('socket', $socket);
+        return new \Dagger\WindowsProvider($this->client, $this->queryBuilderChain->chain($innerQueryBuilder));
+    }
+
+    /**
+     * Create an empty Windows workspace. The client selects the Windows provider.
+     */
+    public function windows(
+        ?string $arch = '',
+        ?string $windowsVersion = '',
+        ?WindowsProvider $provider = null,
+        ?bool $exclusive = false,
+    ): WindowsContainer {
+        $innerQueryBuilder = new \Dagger\Client\QueryBuilder('windows');
+        if (null !== $arch) {
+        $innerQueryBuilder->setArgument('arch', $arch);
+        }
+        if (null !== $windowsVersion) {
+        $innerQueryBuilder->setArgument('windowsVersion', $windowsVersion);
+        }
+        if (null !== $provider) {
+        $innerQueryBuilder->setArgument('provider', $provider);
+        }
+        if (null !== $exclusive) {
+        $innerQueryBuilder->setArgument('exclusive', $exclusive);
+        }
+        return new \Dagger\WindowsContainer($this->client, $this->queryBuilderChain->chain($innerQueryBuilder));
+    }
+
+    /**
      * Creates a file with the specified contents.
      */
     public function file(string $name, string $contents, ?int $permissions = 420): File

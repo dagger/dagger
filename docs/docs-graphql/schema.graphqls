@@ -8561,14 +8561,14 @@ type WindowsContainer implements Node {
   """Run a command as a standard Windows user."""
   withExec(
     """
-    Install the Windows CLI and connect this command to a nested Dagger session in a private VM.
-    """
-    experimentalPrivilegedNesting: Boolean = false
-
-    """
     Executable and arguments. Use an explicit shell for pipes and redirection.
     """
     args: [String!]!
+
+    """
+    Install the Windows CLI and connect this command to a nested Dagger session in a private VM.
+    """
+    experimentalPrivilegedNesting: Boolean = false
 
     """Command timeout in seconds. Zero selects 1800 seconds. Maximum 7200."""
     timeoutSeconds: Int = 0
@@ -8582,14 +8582,14 @@ type WindowsContainer implements Node {
   """
   withSystemExec(
     """
-    Install the Windows CLI and connect this command to a nested Dagger session in a private VM.
-    """
-    experimentalPrivilegedNesting: Boolean = false
-
-    """
     Executable and arguments. Use an explicit shell for pipes and redirection.
     """
     args: [String!]!
+
+    """
+    Install the Windows CLI and connect this command to a nested Dagger session in a private VM.
+    """
+    experimentalPrivilegedNesting: Boolean = false
 
     """Command timeout in seconds. Zero selects 1800 seconds. Maximum 7200."""
     timeoutSeconds: Int = 0

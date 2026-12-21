@@ -19,7 +19,7 @@ func ServeCommand(ctx context.Context, s Provider_RunClient, step uint32, h http
 	defer pipe.Close()
 	go func() {
 		defer server.Close()
-		(&http2.Server{}).ServeConn(server, &http2.ServeConnOpts{Context: ctx, Handler: h})
+		(&http2.Server{}).ServeConn(server, &http2.ServeConnOpts{Context: ctx, Handler: h}) //nolint:staticcheck // The relay serves a single pipe without a listener.
 	}()
 	send := make(chan error, 1)
 	go func() {

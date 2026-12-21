@@ -21,15 +21,15 @@ type windowsArgs struct {
 	Provider       dagql.Optional[core.WindowsProviderID]
 }
 type windowsExecArgs struct {
-	ExperimentalPrivilegedNesting bool `default:"false"`
 	Args                          []string
+	ExperimentalPrivilegedNesting bool `default:"false"`
 	NoCache                       bool `default:"false"`
 	TimeoutSeconds                int  `default:"0"`
 }
 
 func (*windowsSchema) Install(srv *dagql.Server) {
-	srv.InstallObject(dagql.NewClass[*core.WindowsContainer](srv).View(serviceEndpointsView))
-	srv.InstallObject(dagql.NewClass[*core.WindowsProvider](srv).View(serviceEndpointsView))
+	srv.InstallObject(dagql.NewClass[*core.WindowsContainer](srv).View(nativeProvidersView))
+	srv.InstallObject(dagql.NewClass[*core.WindowsProvider](srv).View(nativeProvidersView))
 	dagql.Fields[*core.Query]{
 		dagql.Func("windowsProvider", func(ctx context.Context, _ *core.Query, a struct{ Socket core.SocketID }) (*core.WindowsProvider, error) {
 			sock, err := a.Socket.Load(ctx, dagql.CurrentDagqlServer(ctx))
@@ -37,22 +37,8 @@ func (*windowsSchema) Install(srv *dagql.Server) {
 				return nil, err
 			}
 			return &core.WindowsProvider{ProviderSocket: core.ProviderSocket{Socket: sock}}, nil
-		}).View(serviceEndpointsView).Doc("Use a trusted socket serving dagger.windows.Provider."),
-		dagql.Func("windows", func(ctx context.Context, _ *core.Query, a windowsArgs) (*core.WindowsContainer, error) {
-			if a.Arch != "" && a.Arch != "amd64" && a.Arch != "x86_64" {
-				return nil, errors.New("Windows requires amd64")
-			}
-			c := &core.WindowsContainer{Exclusive: a.Exclusive, Version: a.WindowsVersion}
-			c.Workdir = "."
-			if a.Provider.Valid {
-				p, err := a.Provider.Value.Load(ctx, dagql.CurrentDagqlServer(ctx))
-				if err != nil {
-					return nil, err
-				}
-				c.Provider = p
-			}
-			return c, nil
-		}).View(serviceEndpointsView).WithInput(dagql.PerClientInput).
+		}).View(nativeProvidersView).Doc("Use a trusted socket serving dagger.windows.Provider."),
+		dagql.Func("windows", newWindowsContainer).View(nativeProvidersView).WithInput(dagql.PerClientInput).
 			Doc("Create an empty Windows workspace. The client selects the Windows provider.").
 			Args(dagql.Arg("arch").Doc("Required CPU architecture. The current provider supports amd64."),
 				dagql.Arg("windowsVersion").Doc("Require an exact Windows version including the build, for example 10.0.20348."),
@@ -65,8 +51,8 @@ func (*windowsSchema) Install(srv *dagql.Server) {
 		}).WithInput(dagql.PerCallInput).Doc("The dedicated execution socket of a local Windows provider."),
 	}.Install(srv)
 	execArgs := []dagql.Argument{
-		dagql.Arg("experimentalPrivilegedNesting").Doc("Install the Windows CLI and connect this command to a nested Dagger session in a private VM."),
 		dagql.Arg("args").Doc("Executable and arguments. Use an explicit shell for pipes and redirection."),
+		dagql.Arg("experimentalPrivilegedNesting").Doc("Install the Windows CLI and connect this command to a nested Dagger session in a private VM."),
 		dagql.Arg("timeoutSeconds").Doc("Command timeout in seconds. Zero selects 1800 seconds. Maximum 7200."),
 		dagql.Arg("noCache").Doc("Run a fresh sequence even if this client already evaluated it."),
 	}
@@ -163,7 +149,7 @@ func (*windowsSchema) Install(srv *dagql.Server) {
 				return c, err
 			}
 			return c, c.Self().Terminal(ctx, id, dir, a.Cmd, a.ExperimentalPrivilegedNesting)
-		}).DoNotCache("Interactive Windows session").NotReplayable("Requires an active terminal.").Doc("Open a standard-user console in a private VM with the current workspace. Omit secret variables and discard changes on exit.").Args(execArgs[0]),
+		}).DoNotCache("Interactive Windows session").NotReplayable("Requires an active terminal.").Doc("Open a standard-user console in a private VM with the current workspace. Omit secret variables and discard changes on exit.").Args(execArgs[1]),
 		dagql.NodeFunc("__windowsAction", windowsAction).WithInput(dagql.PerClientInput, core.MacExecutionParentInput).NotReplayable("Needs the client's Windows provider.").PassthroughTelemetry(),
 		dagql.NodeFunc("sync", func(ctx context.Context, c dagql.ObjectResult[*core.WindowsContainer], _ struct{}) (dagql.ObjectResult[*core.WindowsContainer], error) {
 			if !c.Self().HasCommands() {
@@ -296,4 +282,20 @@ func windowsWorkspace(ctx context.Context, c dagql.ObjectResult[*core.WindowsCon
 		return dir, err
 	}
 	return macSelectDirectory(ctx, dir, "withDirectory", macPathArg("."), dagql.NamedInput{Name: "source", Value: dagql.NewID[*core.Directory](id)})
+}
+
+func newWindowsContainer(ctx context.Context, _ *core.Query, a windowsArgs) (*core.WindowsContainer, error) {
+	if a.Arch != "" && a.Arch != "amd64" && a.Arch != "x86_64" {
+		return nil, errors.New("running Windows requires amd64")
+	}
+	c := &core.WindowsContainer{Exclusive: a.Exclusive, Version: a.WindowsVersion}
+	c.Workdir = "."
+	if a.Provider.Valid {
+		p, err := a.Provider.Value.Load(ctx, dagql.CurrentDagqlServer(ctx))
+		if err != nil {
+			return nil, err
+		}
+		c.Provider = p
+	}
+	return c, nil
 }

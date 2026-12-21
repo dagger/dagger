@@ -78,11 +78,11 @@ func (c *WindowsContainer) WithCommand(args []string, system bool, timeout int, 
 	}
 	for _, arg := range args {
 		if strings.ContainsRune(arg, 0) {
-			return nil, errors.New("Windows arguments cannot contain NUL")
+			return nil, errors.New("arguments on Windows cannot contain NUL")
 		}
 	}
 	if timeout < 0 || timeout > 7200 {
-		return nil, errors.New("Windows timeout must be between 0 and 7200 seconds")
+		return nil, errors.New("the Windows timeout must be between 0 and 7200 seconds")
 	}
 	next := *c
 	next.Exclusive = c.Exclusive || system || nested || len(c.Services) > 0
@@ -146,7 +146,7 @@ func (c *WindowsContainer) withProvider(ctx context.Context, fn func(context.Con
 		return err
 	}
 	if bk == nil || bk.GetWindowsProvisioningClient == nil {
-		return errors.New("Windows requires an attached client")
+		return errors.New("running Windows requires an attached client")
 	}
 	provider, err := bk.GetWindowsProvisioningClient(ctx, c.Exclusive)
 	if err != nil {
@@ -193,7 +193,7 @@ func (c *WindowsContainer) execute(ctx context.Context, client windowsvm.Provide
 				return err
 			}
 			if strings.IndexByte(string(value), 0) >= 0 {
-				return errors.New("Windows secret variables cannot contain NUL")
+				return errors.New("secret variables on Windows cannot contain NUL")
 			}
 			if cmd.Env == nil {
 				cmd.Env = map[string]string{}
@@ -230,7 +230,7 @@ func (c *WindowsContainer) execute(ctx context.Context, client windowsvm.Provide
 	if len(secrets) > 0 {
 		defer func() {
 			if rerr != nil {
-				rerr = errors.New("Windows command with secret variables failed")
+				rerr = errors.New("the Windows command with secret variables failed")
 			}
 		}()
 	}
@@ -238,6 +238,13 @@ func (c *WindowsContainer) execute(ctx context.Context, client windowsvm.Provide
 	if err != nil {
 		return err
 	}
+	if err := c.sendWindowsPlan(ctx, stream, plan, live, relays); err != nil {
+		return err
+	}
+	return receiveWindowsResult(ctx, stream, root, term != nil, secrets)
+}
+
+func (c *WindowsContainer) sendWindowsPlan(ctx context.Context, stream windowsvm.Provider_RunClient, plan *windowsvm.Plan, live bool, relays []windowsRelay) error {
 	if err := stream.Send(&windowsvm.Input{Plan: plan}); err != nil {
 		return err
 	}
@@ -264,16 +271,17 @@ func (c *WindowsContainer) execute(ctx context.Context, client windowsvm.Provide
 				return err
 			}
 			if frame.Bridge == nil || int(frame.Bridge.Step) != idx {
-				return errors.New("Windows provider does not support this live command")
+				return errors.New("the Windows provider does not support this live command")
 			}
 			if err := windowsvm.ServeCommand(ctx, stream, uint32(idx), relays[idx]); err != nil {
 				return err
 			}
 		}
 	}
-	if err := stream.CloseSend(); err != nil {
-		return err
-	}
+	return stream.CloseSend()
+}
+
+func receiveWindowsResult(ctx context.Context, stream windowsvm.Provider_RunClient, root string, terminal bool, secrets []string) error {
 	first, err := stream.Recv()
 	if err != nil {
 		return err
@@ -281,7 +289,7 @@ func (c *WindowsContainer) execute(ctx context.Context, client windowsvm.Provide
 	if first.Result == nil || len(first.Data) > 0 {
 		return errors.New("missing Windows result")
 	}
-	if term != nil {
+	if terminal {
 		_, err := stream.Recv()
 		if err == io.EOF {
 			return nil

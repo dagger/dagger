@@ -23,7 +23,9 @@ func TestDefaultProviderFlags(t *testing.T) {
 		require.NoError(t, validateFlagCapabilities(root, []string{arg, "-c", "container"}))
 		require.Equal(t, []string{string(maySelectProviders)}, root.PersistentFlags().Lookup(name).Annotations[flagCapabilitiesAnnotation])
 		require.Contains(t, renderHelp(t, check), "--"+name)
-		for _, args := range [][]string{{"version"}, {"machine", "stop"}, {"machine", "ps"}, {"mac", "desktop"}, {"workspace", "cwd"}, {"settings"}, {"trace"}, {"list"}} {
+		group, _ := artifactFlagGroup(root.PersistentFlags().Lookup(name))
+		require.Equal(t, "Execution options", group)
+		for _, args := range [][]string{{"version"}, {"machine", "stop"}, {"machine", "ps"}, {"mac", "desktop"}, {"windows", "setup"}, {"workspace", "cwd"}, {"settings"}, {"trace"}, {"list"}} {
 			cmd, _, err := root.Find(args)
 			require.NoError(t, err)
 			require.Error(t, validateFlagCapabilities(root, append([]string{arg}, args...)), args)

@@ -19282,6 +19282,48 @@ class Query(Root):
         _ctx = self._select("version", _args)
         return await _ctx.execute(str)
 
+    def windows(
+        self,
+        *,
+        arch: str | None = "",
+        windows_version: str | None = "",
+        provider: "WindowsProvider | None" = None,
+        exclusive: bool | None = False,
+    ) -> "WindowsContainer":
+        """Create an empty Windows workspace. The client selects the Windows
+        provider.
+
+        Parameters
+        ----------
+        arch:
+            Required CPU architecture. The current provider supports amd64.
+        windows_version:
+            Require an exact Windows version including the build, for example
+            10.0.20348.
+        provider:
+            Send commands, files and secret variables to this trusted provider
+            instead of the client default.
+        exclusive:
+            Reserve a private VM for this sequence. Commands keep standard
+            user privileges.
+        """
+        _args = [
+            Arg("arch", arch, ""),
+            Arg("windowsVersion", windows_version, ""),
+            Arg("provider", provider, None),
+            Arg("exclusive", exclusive, False),
+        ]
+        _ctx = self._select("windows", _args)
+        return WindowsContainer(_ctx)
+
+    def windows_provider(self, socket: "Socket") -> "WindowsProvider":
+        """Use a trusted socket serving dagger.windows.Provider."""
+        _args = [
+            Arg("socket", socket),
+        ]
+        _ctx = self._select("windowsProvider", _args)
+        return WindowsProvider(_ctx)
+
 
 @typecheck
 class RemoteGitMirror(Type):
@@ -21313,6 +21355,304 @@ class Volume(Type):
         _args: list[Arg] = []
         _ctx = self._select("id", _args)
         return await _ctx.execute(str)
+
+
+@typecheck
+class WindowsContainer(Type):
+    """A Windows workspace for trusted commands. Each sequence runs in a
+    fresh user account."""
+
+    def directory(self, path: str) -> Directory:
+        """Read a Windows workspace directory. Use . for the working directory."""
+        _args = [
+            Arg("path", path),
+        ]
+        _ctx = self._select("directory", _args)
+        return Directory(_ctx)
+
+    def file(self, path: str) -> File:
+        """Read a file for export or use by another module."""
+        _args = [
+            Arg("path", path),
+        ]
+        _ctx = self._select("file", _args)
+        return File(_ctx)
+
+    async def id(self) -> str:
+        """A unique identifier for this WindowsContainer.
+
+        Note
+        ----
+        This is lazily evaluated, no operation is actually run.
+
+        Returns
+        -------
+        str
+            The `ID` scalar type represents a unique identifier, often used to
+            refetch an object or as key for a cache. The ID type appears in a
+            JSON response as a String; however, it is not intended to be
+            human-readable. When expected as an input type, any string (such
+            as `"4"`) or integer (such as `4`) input value will be accepted as
+            an ID.
+
+        Raises
+        ------
+        ExecuteTimeoutError
+            If the time to execute the query exceeds the configured timeout.
+        QueryError
+            If the API returns an error.
+        """
+        _args: list[Arg] = []
+        _ctx = self._select("id", _args)
+        return await _ctx.execute(str)
+
+    async def stdout(self) -> str:
+        """Read standard output from the last command.
+
+        Returns
+        -------
+        str
+            The `String` scalar type represents textual data, represented as
+            UTF-8 character sequences. The String type is most often used by
+            GraphQL to represent free-form human-readable text.
+
+        Raises
+        ------
+        ExecuteTimeoutError
+            If the time to execute the query exceeds the configured timeout.
+        QueryError
+            If the API returns an error.
+        """
+        _args: list[Arg] = []
+        _ctx = self._select("stdout", _args)
+        return await _ctx.execute(str)
+
+    def sync(self) -> Self:
+        """Run the command sequence and wait for completion."""
+        _args: list[Arg] = []
+        _ctx = self._select("sync", _args)
+        return WindowsContainer(_ctx)
+
+    def terminal(
+        self,
+        *,
+        experimental_privileged_nesting: bool | None = False,
+        cmd: list[str] | None = None,
+    ) -> Self:
+        """Open a standard-user console in a private VM with the current
+        workspace. Omit secret variables and discard changes on exit.
+
+        Parameters
+        ----------
+        experimental_privileged_nesting:
+            Install the Windows CLI and connect this command to a nested
+            Dagger session in a private VM.
+        cmd:
+        """
+        _args = [
+            Arg(
+                "experimentalPrivilegedNesting", experimental_privileged_nesting, False
+            ),
+            Arg("cmd", [] if cmd is None else cmd, []),
+        ]
+        _ctx = self._select("terminal", _args)
+        return WindowsContainer(_ctx)
+
+    def with_directory(self, path: str, directory: Directory) -> Self:
+        """Copy a directory into the Windows workspace."""
+        _args = [
+            Arg("path", path),
+            Arg("directory", directory),
+        ]
+        _ctx = self._select("withDirectory", _args)
+        return WindowsContainer(_ctx)
+
+    def with_env_variable(self, name: str, value: str) -> Self:
+        """Set a Windows environment variable for subsequent commands."""
+        _args = [
+            Arg("name", name),
+            Arg("value", value),
+        ]
+        _ctx = self._select("withEnvVariable", _args)
+        return WindowsContainer(_ctx)
+
+    def with_exec(
+        self,
+        args: list[str],
+        *,
+        experimental_privileged_nesting: bool | None = False,
+        timeout_seconds: int | None = 0,
+        no_cache: bool | None = False,
+    ) -> Self:
+        """Run a command as a standard Windows user.
+
+        Parameters
+        ----------
+        args:
+            Executable and arguments. Use an explicit shell for pipes and
+            redirection.
+        experimental_privileged_nesting:
+            Install the Windows CLI and connect this command to a nested
+            Dagger session in a private VM.
+        timeout_seconds:
+            Command timeout in seconds. Zero selects 1800 seconds. Maximum
+            7200.
+        no_cache:
+            Run a fresh sequence even if this client already evaluated it.
+        """
+        _args = [
+            Arg("args", args),
+            Arg(
+                "experimentalPrivilegedNesting", experimental_privileged_nesting, False
+            ),
+            Arg("timeoutSeconds", timeout_seconds, 0),
+            Arg("noCache", no_cache, False),
+        ]
+        _ctx = self._select("withExec", _args)
+        return WindowsContainer(_ctx)
+
+    def with_file(self, path: str, file: File) -> Self:
+        """Copy a file into the Windows workspace."""
+        _args = [
+            Arg("path", path),
+            Arg("file", file),
+        ]
+        _ctx = self._select("withFile", _args)
+        return WindowsContainer(_ctx)
+
+    def with_secret_variable(self, name: str, secret: Secret) -> Self:
+        """Pass a secret as an environment variable to subsequent commands on the
+        trusted provider.
+        """
+        _args = [
+            Arg("name", name),
+            Arg("secret", secret),
+        ]
+        _ctx = self._select("withSecretVariable", _args)
+        return WindowsContainer(_ctx)
+
+    def with_service_binding(self, alias: str, service: Service) -> Self:
+        """Bind a TCP service by name. Commands with services use a private
+        Windows VM.
+        """
+        _args = [
+            Arg("alias", alias),
+            Arg("service", service),
+        ]
+        _ctx = self._select("withServiceBinding", _args)
+        return WindowsContainer(_ctx)
+
+    def with_service_endpoint_variable(
+        self,
+        name: str,
+        alias: str,
+        port: int,
+        *,
+        scheme: str | None = "",
+    ) -> Self:
+        """Set an environment variable to the address of a bound TCP service."""
+        _args = [
+            Arg("name", name),
+            Arg("alias", alias),
+            Arg("port", port),
+            Arg("scheme", scheme, ""),
+        ]
+        _ctx = self._select("withServiceEndpointVariable", _args)
+        return WindowsContainer(_ctx)
+
+    def with_system_exec(
+        self,
+        args: list[str],
+        *,
+        experimental_privileged_nesting: bool | None = False,
+        timeout_seconds: int | None = 0,
+        no_cache: bool | None = False,
+    ) -> Self:
+        """Run this command as administrator in a private VM. The provider must
+        allow system commands.
+
+        Parameters
+        ----------
+        args:
+            Executable and arguments. Use an explicit shell for pipes and
+            redirection.
+        experimental_privileged_nesting:
+            Install the Windows CLI and connect this command to a nested
+            Dagger session in a private VM.
+        timeout_seconds:
+            Command timeout in seconds. Zero selects 1800 seconds. Maximum
+            7200.
+        no_cache:
+            Run a fresh sequence even if this client already evaluated it.
+        """
+        _args = [
+            Arg("args", args),
+            Arg(
+                "experimentalPrivilegedNesting", experimental_privileged_nesting, False
+            ),
+            Arg("timeoutSeconds", timeout_seconds, 0),
+            Arg("noCache", no_cache, False),
+        ]
+        _ctx = self._select("withSystemExec", _args)
+        return WindowsContainer(_ctx)
+
+    def with_workdir(self, path: str) -> Self:
+        """Set the working directory relative to the current workspace directory.
+        Create it if necessary.
+        """
+        _args = [
+            Arg("path", path),
+        ]
+        _ctx = self._select("withWorkdir", _args)
+        return WindowsContainer(_ctx)
+
+    def with_(
+        self, cb: Callable[["WindowsContainer"], "WindowsContainer"]
+    ) -> "WindowsContainer":
+        """Call the provided callable with current WindowsContainer.
+
+        This is useful for reusability and readability by not breaking the calling chain.
+        """
+        return cb(self)
+
+
+@typecheck
+class WindowsProvider(Type):
+    """A server that supplies Windows virtual machines."""
+
+    async def id(self) -> str:
+        """A unique identifier for this WindowsProvider.
+
+        Note
+        ----
+        This is lazily evaluated, no operation is actually run.
+
+        Returns
+        -------
+        str
+            The `ID` scalar type represents a unique identifier, often used to
+            refetch an object or as key for a cache. The ID type appears in a
+            JSON response as a String; however, it is not intended to be
+            human-readable. When expected as an input type, any string (such
+            as `"4"`) or integer (such as `4`) input value will be accepted as
+            an ID.
+
+        Raises
+        ------
+        ExecuteTimeoutError
+            If the time to execute the query exceeds the configured timeout.
+        QueryError
+            If the API returns an error.
+        """
+        _args: list[Arg] = []
+        _ctx = self._select("id", _args)
+        return await _ctx.execute(str)
+
+    def socket(self) -> Socket:
+        """The dedicated execution socket of a local Windows provider."""
+        _args: list[Arg] = []
+        _ctx = self._select("socket", _args)
+        return Socket(_ctx)
 
 
 @typecheck
@@ -24074,6 +24414,8 @@ __all__ = [
     "TypeDefKind",
     "Void",
     "Volume",
+    "WindowsContainer",
+    "WindowsProvider",
     "Workspace",
     "WorkspaceCommitPick",
     "WorkspaceCommitPickReason",

@@ -193,7 +193,7 @@ func (s windowsStep) startServices(ctx context.Context, cmd *vm.Command, relay *
 	}
 	if len(resolved) != len(s.Endpoints) {
 		detach()
-		return nil, errors.New("Windows endpoint must name a bound TCP service and exposed port")
+		return nil, errors.New("the Windows endpoint must name a bound TCP service and exposed port")
 	}
 	_, stop := monitorServiceBindings(ctx, targets, running, cancel)
 	return func() { stop(); detach() }, nil
