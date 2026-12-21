@@ -293,7 +293,7 @@ clients = ["./.dagger/modules/changie", "./.dagger/modules/engine-tests"]
 
 [sdks.dang.scopes.".dagger/modules/typescript-client-dev"]
 is-module = true
-clients = ["./cmd/codegen", "./.dagger/modules/engine-dev", "./.dagger/modules/engine-schema"]
+clients = ["./cmd/codegen", "./.dagger/modules/engine-dev", "./.dagger/modules/engine-schema", "github.com/dagger/typescript-sdk/helpers/codegen@v1.8.0"]
 
 [sdks.dang.scopes.".dagger/modules/cni-plugins"]
 is-module = true

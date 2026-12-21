@@ -561,7 +561,7 @@ type EngineChecks {
   (1.0.0-beta.25.2 did).
   """
   pub coreBindings: Changeset! @generate {
-    let rendered = tsSdkCodegen.library(
+    let rendered = typescriptClientCodegen.library(
       container: dev.installClient(sdk.nodejsBase(sdk.nodeVersionLts)),
       introspectionJson: apiSchema.introspectionJson,
     )
