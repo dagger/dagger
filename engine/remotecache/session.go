@@ -452,7 +452,7 @@ func (s *session) renew(req *dagql.RenewalRequest) {
 // the request then ends as canceled.
 func (s *session) renewFailureToLog(req *dagql.RenewalRequest, err error) error {
 	if s.ctx.Err() != nil {
-		return nil
+		return nil //nolint:nilerr // deliberate: an ended session is not the service failing, so nothing is logged
 	}
 	select {
 	case <-req.Done:
