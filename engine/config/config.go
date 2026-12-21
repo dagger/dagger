@@ -356,8 +356,8 @@ type Security struct {
 
 type SeccompConfig struct {
 	// AllowSyscalls lists system calls to allow in addition to those that
-	// the default seccomp profile allows, e.g.
-	// ["io_uring_setup", "io_uring_enter", "io_uring_register"]. The
+	// the default seccomp profile allows, e.g. the NUMA memory policy calls
+	// ["get_mempolicy", "set_mempolicy", "mbind"] that numactl uses. The
 	// default profile is unchanged when it is empty.
 	AllowSyscalls []string `json:"allowSyscalls,omitempty"`
 }

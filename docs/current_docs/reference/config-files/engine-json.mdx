@@ -96,7 +96,7 @@ seccomp profile. To allow system calls that the profile does not, list them in
 {
   "security": {
     "seccomp": {
-      "allowSyscalls": ["io_uring_setup", "io_uring_enter", "io_uring_register"]
+      "allowSyscalls": ["get_mempolicy", "set_mempolicy", "mbind"]
     }
   }
 }
