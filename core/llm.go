@@ -1830,11 +1830,7 @@ func (llm *LLM) Skills(ctx context.Context) ([]*LLMSkill, error) {
 
 // Return the last message sent by the agent
 func (llm *LLM) LastReply() (string, bool) {
-	return lastAssistantText(llm.Messages)
-}
-
-func lastAssistantText(messages []*LLMMessage) (string, bool) {
-	for _, msg := range slices.Backward(messages) {
+	for _, msg := range slices.Backward(llm.Messages) {
 		if msg.Role == LLMMessageRoleAssistant {
 			if text := msg.TextContent(); text != "" {
 				return text, true

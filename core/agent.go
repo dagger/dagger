@@ -1154,19 +1154,26 @@ func (rt *AgentRuntime) queueEventLocked(subscriberKey string, state AgentState)
 	}
 }
 
-// turnReply is the result for senders and subscribers, not a read of the
-// active context. A boundary edit may have archived the final response
-// after the step committed but before its turn could settle.
-func (llm *LLM) turnReply() (string, bool) {
-	if reply, ok := llm.LastReply(); ok {
-		return reply, true
+// Capture the terminal response before a boundary edit can archive it. An
+// empty response is itself a result, not permission to reuse an older turn.
+func (rt *AgentRuntime) captureStepReplyLocked() {
+	messages := rt.last.Self().Messages
+	text := ""
+	if n := len(messages); n > 0 && messages[n-1].Role == LLMMessageRoleAssistant {
+		text = messages[n-1].TextContent()
 	}
-	for chunk := llm.archive; chunk != nil; chunk = chunk.previous {
-		if reply, ok := lastAssistantText(chunk.removed); ok {
-			return reply, true
-		}
+	rt.stepReply = &text
+}
+
+func (rt *AgentRuntime) turnReplyLocked() (string, bool) {
+	if rt.stepReply == nil {
+		// An inert seed or reseed has no live step to report.
+		return rt.last.Self().LastReply()
 	}
-	return "(no reply)", false
+	if *rt.stepReply == "" {
+		return "(no reply)", false
+	}
+	return *rt.stepReply, true
 }
 
 // eventTextLocked renders the message body for a lifecycle event. IDLE
@@ -1177,8 +1184,8 @@ func (rt *AgentRuntime) eventTextLocked(state AgentState) string {
 	switch state {
 	case AgentStateIdle:
 		text := fmt.Sprintf("Agent %q is now idle.", rt.name)
-		if last := rt.last.Self(); last != nil {
-			if reply, found := last.turnReply(); found {
+		if rt.last.Self() != nil {
+			if reply, found := rt.turnReplyLocked(); found {
 				text += "\n\nIts final reply:\n\n" + reply
 			}
 		}
@@ -1393,6 +1400,7 @@ type AgentRuntime struct {
 	started       bool                     // the loop goroutine was launched
 	stepping      bool                     // a Step is in flight
 	turnOpen      bool                     // a turn has consumed input and not yet resolved
+	stepReply     *string                  // terminal step text (possibly empty), preserved across boundary edits
 	draining      bool                     // a popped message is being recorded into the turn
 	held          bool                     // last's pending input was reseeded in to wait for the next turn, not to be stepped now
 	paused        bool                     // pause requested: park without draining or stepping
@@ -2042,6 +2050,7 @@ func (rt *AgentRuntime) drainMailbox(ctx context.Context) error {
 			// correlated native lifecycle evidence arrives.
 			rt.finalizeDeliveryLocked(rec, rec.deliveryHint, nil)
 			rt.commitLast(ctx, next)
+			rt.stepReply = nil
 			rec.consumed = true
 			rt.consumed = append(rt.consumed, rec)
 			rt.draining = false
@@ -2351,6 +2360,9 @@ func (rt *AgentRuntime) loop(ctx context.Context) {
 				// error, so committing unconditionally preserves the
 				// completed prefix (mirrors LLM.Loop).
 				rt.commitLast(ctx, next)
+				if err == nil && !next.Self().HasPending() {
+					rt.captureStepReplyLocked()
+				}
 			})
 			rt.mu.Unlock()
 			if err != nil {
@@ -2416,7 +2428,7 @@ func (rt *AgentRuntime) continueTurnOrSettle(ctx context.Context) bool {
 	}
 	if rt.turnOpen && !rt.paused && rt.edit == nil {
 		// Reply correlation follows every message through its complete turn.
-		reply, _ := rt.last.Self().turnReply()
+		reply, _ := rt.turnReplyLocked()
 		rt.transitionLocked(func() {
 			for _, rec := range rt.consumed {
 				rt.resolveLocked(rec, reply, nil)
@@ -2825,6 +2837,7 @@ func (rt *AgentRuntime) Reseed(ctx context.Context, next dagql.ObjectResult[*LLM
 			rt.turnOpen = false
 		}
 		rt.publishRewindLocked(ctx, next)
+		rt.stepReply = nil
 		rt.commitLast(ctx, next)
 		// Pending input on the new conversation is HELD: it leads the next
 		// turn instead of being answered on its own.

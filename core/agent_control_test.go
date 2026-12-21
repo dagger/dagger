@@ -25,21 +25,28 @@ func TestIdleNotificationAfterCompaction(t *testing.T) {
 	answer := func(llm *LLM, text string) *LLM {
 		return llm.WithPrompt("request").WithResponse([]*LLMContentBlock{{Kind: LLMContentText, Text: text}}, LLMTokenUsage{})
 	}
-	notice := func(llm *LLM) string {
+	rt := &AgentRuntime{}
+	notice := func(llm *LLM, step bool) string {
 		last, err := dagql.NewObjectResultForCall(llm, srv, testResultCall("llm", &LLM{}, nil))
 		require.NoError(t, err)
-		return (&AgentRuntime{last: last}).eventTextLocked(AgentStateIdle)
+		rt.last = last
+		if step {
+			rt.captureStepReplyLocked()
+		}
+		return rt.eventTextLocked(AgentStateIdle)
 	}
 	llm = answer(llm, "original answer")
-	before := notice(llm)
+	before := notice(llm, true)
 	require.Contains(t, before, "original answer")
 	for range 2 {
 		llm, err = llm.WithCompaction("not an answer", LLMTokenUsage{})
 		require.NoError(t, err)
-		require.Equal(t, before, notice(llm))
+		require.Equal(t, before, notice(llm, false))
 	}
-	require.Contains(t, notice(answer(llm, "new answer")), "new answer")
-	require.NotContains(t, notice(llm.WithoutMessageHistory()), "original answer")
+	require.NotContains(t, notice(answer(llm, ""), true), "final reply")
+	llm = answer(llm, "new answer")
+	require.Contains(t, notice(llm, true), "new answer")
+	require.NotContains(t, notice(answer(llm, ""), true), "final reply", "even a retained answer is not this turn's result")
 }
 
 func TestControlPublishesComposedSeed(t *testing.T) {

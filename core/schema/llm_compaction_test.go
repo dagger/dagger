@@ -255,6 +255,46 @@ func compactionSession(t *testing.T, config *engine.LLMConfig, env *llmAuthSecre
 	return ctx, srv, agents, server
 }
 
+func TestAgentReplyAfterCompactedTurn(t *testing.T) {
+	for _, response := range []string{"", "new answer"} {
+		t.Run("second reply: "+response, func(t *testing.T) {
+			config, env, requests := compactionProvider(t, func(n int, w http.ResponseWriter, _ *http.Request) {
+				switch n {
+				case 1:
+					compactionReply(w, "first answer", "")
+				case 2:
+					compactionReply(w, "handoff", "")
+				case 3:
+					compactionReply(w, response, "")
+				default:
+					http.Error(w, "unexpected request", http.StatusBadRequest)
+				}
+			})
+			ctx, srv, agents, _ := compactionSession(t, config, env)
+			var base dagql.ObjectResult[*core.LLM]
+			require.NoError(t, srv.Select(ctx, srv.Root(), &base, compactionSeed()...))
+			agent, err := spawnIdentityAgent(ctx, srv, base)
+			require.NoError(t, err)
+			send := func(prompt string) string {
+				msg, err := agents.Send(ctx, agent, prompt, "")
+				require.NoError(t, err)
+				reply, err := agents.MessageResponse(ctx, msg)
+				require.NoError(t, err)
+				return reply
+			}
+			require.Equal(t, "first answer", send("first"))
+			var id core.AgentID
+			require.NoError(t, srv.Select(ctx, agent, &id, dagql.Selector{Field: "compact"}))
+			want := response
+			if want == "" {
+				want = "(no reply)"
+			}
+			require.Equal(t, want, send("second"))
+			require.Len(t, requests(), 3)
+		})
+	}
+}
+
 func TestAgentCompactDuringFinalRequest(t *testing.T) {
 	for _, outcome := range []string{"summary", "discard", "provider error"} {
 		t.Run(outcome, func(t *testing.T) {
