@@ -80,7 +80,7 @@ func TestHoldsView(t *testing.T) {
 	if len(g.Holds) != 6 || g.Holds[0].Taker == nil || g.Holds[0].Taker.ID != 10 {
 		t.Fatalf("holds: got %+v, want 6 by start, the first taken by op 10", g.Holds)
 	}
-	out := fields(report(t, g, Options{View: "holds", Op: 1}))
+	out := fields(report(t, g, Options{View: "holds", Op: 1, FromMS: -1, ToMS: -1}))
 	assertContains(t, out,
 		"holds of dagql.egraph: 6 recorded, 0 events dropped by the recorder",
 		"critical paths of 1 ops matching all ops, 100.00ms summed; 1 segments waiting on dagql.egraph, 40.00ms (40.0% of the paths)",
@@ -130,7 +130,7 @@ func TestHoldsViewShapesTheTimeBehindNoHold(t *testing.T) {
 	b.hold(200, 20, "part", "dagql.egraph", "dagql.(*Cache).settlePart", 14, 20)
 	b.hold(201, 21, "part", "dagql.egraph", "dagql.(*Cache).settlePart", 25, 28)
 	b.hold(202, 3, "publication", "dagql.egraph", "dagql.(*Cache).initCompletedResult", 40, 41)
-	out := fields(report(t, b.graph(), Options{View: "holds", Op: 1}))
+	out := fields(report(t, b.graph(), Options{View: "holds", Op: 1, FromMS: -1, ToMS: -1}))
 	assertContains(t, out,
 		"(no write hold) 23.00ms 71.9%",
 		"the time no hold for writing covered (23.00ms), by where in the wait it lay:",
@@ -177,9 +177,12 @@ func TestHoldsViewWindow(t *testing.T) {
 		"(no write hold) 7.00ms 46.7%",
 		"between its holds 5.00ms 71.4%",
 		"after its last hold 2.00ms 28.6%",
+		"the 1 distinct gaps between two holds: 5.00ms of them inside the window, whole lengths p50 5.00ms p99 5.00ms max 5.00ms",
 		// A wait that began behind readers, 10ms before the window.
 		"began behind readers 7.00ms 46.7%",
 		"a writer 7.00ms 100.0%",
+		// The 30ms wait, not the 15ms of it inside the window.
+		"10ms and over 7.00ms 100.0% 1 waits",
 	)
 
 	// No window is the whole wait, and the same as before the window existed.
@@ -196,12 +199,76 @@ func TestHoldsViewWindow(t *testing.T) {
 		"only from": {View: "holds", Op: 1, FromMS: 15, ToMS: -1},
 		"only to":   {View: "holds", Op: 1, FromMS: -1, ToMS: 30},
 		"empty":     {View: "holds", Op: 1, FromMS: 30, ToMS: 15},
+		// Zero is a bound like any other: a window from 0 to 0 is empty, not
+		// the whole recording.
+		"empty at zero": {View: "holds", Op: 1, FromMS: 0, ToMS: 0},
 	} {
 		var buf strings.Builder
 		if err := Report(&buf, g, opts); err == nil || !strings.Contains(err.Error(), "window") {
 			t.Errorf("%s: got error %v, want one about the window", name, err)
 		}
 	}
+}
+
+// A window inside a gap between two holds is still a gap in a wait of the
+// length the wait had: the shape is told from the whole wait, and only the time
+// charged is the window's. The window 21-24ms lies between the holds 14-20 and
+// 25-28 of the writer's 30ms wait, and sees no hold.
+func TestHoldsViewWindowInsideAGap(t *testing.T) {
+	b := newDump(t)
+	b.op(1, 0, "session_phase", "session.serveQuery", "main", "ok", 0, 200)
+	b.call(2, 1, "Query.writer", "main", 0, 50) // exec op 3
+	b.lockWaitBehind(3, "dagql.egraph", wcprof.HolderReaders, "other", 10, 40)
+	b.hold(200, 20, "part", "dagql.egraph", "dagql.(*Cache).settlePart", 14, 20)
+	b.hold(201, 21, "part", "dagql.egraph", "dagql.(*Cache).settlePart", 25, 28)
+	b.hold(202, 3, "publication", "dagql.egraph", "dagql.(*Cache).initCompletedResult", 40, 41)
+	out := fields(report(t, b.graph(), Options{View: "holds", Op: 1, FromMS: 21, ToMS: 24}))
+	assertContains(t, out,
+		"window +21.00ms to +24.00ms (3.00ms): 1 of those segments overlap it, 3.00ms of their time lies inside it (10.0% of the 30.00ms the paths waited)",
+		"(no write hold) 3.00ms 100.0%",
+		"part 0ns 0.0% | 0 0ns 0ns | 2 9.00ms 6.00ms",
+		"before the wait's first hold 0ns 0.0%",
+		"between its holds 3.00ms 100.0%",
+		"after its last hold 0ns 0.0%",
+		"in a wait that overlapped no hold 0ns 0.0%",
+		// The gap is 5ms long, 3ms of it in the window.
+		"the 1 distinct gaps between two holds: 3.00ms of them inside the window, whole lengths p50 5.00ms p99 5.00ms max 5.00ms; the hold before each: p50 6.00ms p99 6.00ms max 6.00ms",
+		"gaps 1ms to 10ms 1 gaps 3.00ms 100.0%",
+		"a writer 3.00ms 100.0%",
+		// The wait lasted 30ms on the path, not the 3ms of the window.
+		"1ms to 10ms 0ns 0.0% 0 waits",
+		"10ms and over 3.00ms 100.0% 1 waits",
+	)
+}
+
+// A wait was one for writing when a hold of its op starts exactly as the wait
+// ends, which is how the recorder writes a take that waited. A hold of the
+// same op during the wait (another goroutine's write), or one that starts just
+// after it (a read, then a write), doesn't make it a writer's.
+func TestHoldsViewWhoWaited(t *testing.T) {
+	b := newDump(t)
+	b.op(1, 0, "session_phase", "session.serveQuery", "main", "ok", 0, 200)
+	b.call(2, 1, "Query.exact", "main", 5, 25)   // exec op 3
+	b.call(4, 1, "Query.during", "main", 28, 45) // exec op 5
+	b.call(6, 1, "Query.after", "main", 48, 65)  // exec op 7
+	b.lockWaitBehind(3, "dagql.egraph", wcprof.HolderReaders, "other", 10, 20)
+	b.lockWaitBehind(5, "dagql.egraph", wcprof.HolderReaders, "other", 30, 40)
+	b.lockWaitBehind(7, "dagql.egraph", wcprof.HolderReaders, "other", 50, 60)
+	b.hold(200, 3, "publication", "dagql.egraph", "dagql.(*Cache).initCompletedResult", 20, 21)
+	b.hold(201, 5, "publication", "dagql.egraph", "dagql.(*Cache).initCompletedResult", 35, 37)
+	// 5µs after the wait ended.
+	b.events = append(b.events, wcprof.DumpEvent{
+		Type: wcprof.DumpTypeHold, OpID: 202, ParentID: 7,
+		ClassID: b.id("publication"), IdentID: b.id("dagql.egraph"), MetaID: b.id("dagql.(*Cache).initCompletedResult"),
+		StartNS: 60*msNS + 5_000, EndNS: 61 * msNS,
+	})
+	out := fields(report(t, b.graph(), Options{View: "holds", Op: 1, FromMS: -1, ToMS: -1}))
+	// 10ms of the exact wait, 8ms of the one with a hold during it, and 10ms
+	// of the last.
+	assertContains(t, out,
+		"a writer 10.00ms 35.7%",
+		"a reader 18.00ms 64.3%",
+	)
 }
 
 // With -holds, critpath attributes a wait on the lock to the kind of work of
@@ -232,7 +299,7 @@ func TestHoldsViewWithoutHolds(t *testing.T) {
 	b.op(1, 0, "session_phase", "session.serveQuery", "main", "ok", 0, 100)
 	b.lockWait(1, "dagql.egraph", "other", 20, 60)
 	g := b.graph()
-	assertContains(t, report(t, g, Options{View: "holds", Op: 1}), "the dump records no hold of dagql.egraph")
+	assertContains(t, report(t, g, Options{View: "holds", Op: 1, FromMS: -1, ToMS: -1}), "the dump records no hold of dagql.egraph")
 	out := report(t, g, Options{View: "critpath", Op: 1, Holds: true})
 	assertContains(t, fields(out), "the dump records no hold of dagql.egraph, so its waits stay whole", "40.00ms 40.0% 1 wait lock dagql.egraph\n")
 }
@@ -249,7 +316,7 @@ func TestHoldsViewLockOption(t *testing.T) {
 	// every lock a view is asked about.
 	b.hold(102, 0, "other", "", "dagql.(*Cache).countBootRestored", 22, 28)
 	g := b.graph()
-	out := fields(report(t, g, Options{View: "holds", Op: 1, Lock: "other.mu"}))
+	out := fields(report(t, g, Options{View: "holds", Op: 1, Lock: "other.mu", FromMS: -1, ToMS: -1}))
 	assertContains(t, out,
 		"holds of other.mu: 1 recorded",
 		"part 10.00ms 50.0% | 1 15.00ms 15.00ms | 1 15.00ms 15.00ms",
@@ -261,14 +328,14 @@ func TestHoldsViewLockOption(t *testing.T) {
 	}
 	// The graph lock has the hold that named no lock, and a lock that has no
 	// hold of its own says so rather than splitting its waits by the graph's.
-	assertContains(t, fields(report(t, g, Options{View: "holds", Op: 1, Lock: "dagql.egraph"})),
+	assertContains(t, fields(report(t, g, Options{View: "holds", Op: 1, Lock: "dagql.egraph", FromMS: -1, ToMS: -1})),
 		"holds of dagql.egraph: 2 recorded", "other 0ns 0.0% | 0 0ns 0ns | 1 6.00ms 6.00ms")
 	b = newDump(t)
 	b.op(1, 0, "session_phase", "session.serveQuery", "main", "ok", 0, 100)
 	b.lockWaitBehind(1, "dagql.sessions", wcprof.HolderUnknown, "other", 10, 30)
 	b.hold(100, 0, "other", "", "dagql.(*Cache).countBootRestored", 5, 25)
 	g = b.graph()
-	assertContains(t, report(t, g, Options{View: "holds", Op: 1, Lock: "dagql.sessions"}), "the dump records no hold of dagql.sessions")
+	assertContains(t, report(t, g, Options{View: "holds", Op: 1, Lock: "dagql.sessions", FromMS: -1, ToMS: -1}), "the dump records no hold of dagql.sessions")
 	assertContains(t, fields(report(t, g, Options{View: "critpath", Op: 1, Holds: true, Lock: "dagql.sessions"})),
 		"the dump records no hold of dagql.sessions, so its waits stay whole", "20.00ms 20.0% 1 wait lock dagql.sessions\n")
 }

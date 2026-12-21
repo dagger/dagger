@@ -104,6 +104,9 @@ type holdSplitter struct {
 	lock  string
 	// takes are the starts of each op's holds, in order.
 	takes map[uint64][]int64
+	// When windowed, only the time of the waits in [from, to) is split.
+	windowed bool
+	from, to int64
 }
 
 func newHoldSplitter(g *Graph, lock string) *holdSplitter {
@@ -116,21 +119,32 @@ func newHoldSplitter(g *Graph, lock string) *holdSplitter {
 	return s
 }
 
-// tookAsWaitEnded reports whether the op that waited took the lock for
-// writing as its wait ended: a hold of its own starts within the wait, or just
-// after it. A wait that ends without one was a wait for reading, or a wait for
-// writing whose hold the dump doesn't tie to the op (an op shared by
-// goroutines can be given a neighbor's hold).
-func (s *holdSplitter) tookAsWaitEnded(w *Wait) bool {
-	starts := s.takes[w.WaiterID]
-	i, _ := slices.BinarySearch(starts, w.Start)
-	return i < len(starts) && starts[i] <= w.End+holdStartSlack
+// window limits the splitter to the time in [from, to).
+func (s *holdSplitter) window(from, to int64) {
+	s.windowed, s.from, s.to = true, from, to
 }
 
-// holdStartSlack is how long after its wait ended a writer's hold may start
-// and still be taken for the hold the wait led to. A hold starts as the
-// writer gets the lock, just before its wait is written down.
-const holdStartSlack = 10_000
+// span is the part of the wait segment p that the splitter reports on: all of
+// it, or the part inside the window. It is empty when to <= from.
+func (s *holdSplitter) span(p *pathNode) (from, to int64) {
+	if !s.windowed {
+		return p.from, p.to
+	}
+	return max(p.from, s.from), min(p.to, s.to)
+}
+
+// tookAsWaitEnded reports whether the op that waited took the lock for
+// writing as its wait ended. A take of the lock for writing that waited ends
+// its wait at the very instant its hold starts (the recorder gives both the
+// same time), so the wait was one for writing when a hold of the waiting op
+// starts exactly as the wait ends. Any other wait was one for reading, or for
+// writing without a hold the dump ties to it: a read that was followed by a
+// write of the same op, or a write that overlapped it, doesn't count.
+func (s *holdSplitter) tookAsWaitEnded(w *Wait) bool {
+	starts := s.takes[w.WaiterID]
+	i, found := slices.BinarySearch(starts, w.End)
+	return found && starts[i] == w.End
+}
 
 // isLockWait reports whether p is a segment of a critical path waiting on the
 // lock.
@@ -139,14 +153,19 @@ func (s *holdSplitter) isLockWait(p *pathNode) bool {
 }
 
 // split calls f with each hold the wait segment p overlaps, and for how long,
-// and then with a nil hold and the time no hold for writing covered.
+// and then with a nil hold and the time no hold for writing covered. Only the
+// time inside the window, if there is one, is split.
 func (s *holdSplitter) split(p *pathNode, f func(h *Hold, ns int64)) {
+	from, to := s.span(p)
+	if to <= from {
+		return
+	}
 	var covered int64
-	overlapping(s.holds, p.from, p.to, func(h *Hold, ns int64) {
+	overlapping(s.holds, from, to, func(h *Hold, ns int64) {
 		covered += ns
 		f(h, ns)
 	})
-	if rest := p.dur() - covered; rest > 0 {
+	if rest := to - from - covered; rest > 0 {
 		f(nil, rest)
 	}
 }
@@ -202,19 +221,29 @@ func (s *holdSplitter) lockWaitSegments(p *pathNode, into *[]*pathNode) {
 
 // noHoldShape says more of the time no hold for writing covered, in the waits
 // that had some: where in its wait the time lay, who waited, and how long the
-// wait lasted on the path.
+// wait lasted on the path. A wait is told apart as the whole wait it was, so
+// that a window inside a gap still says it was a gap and how long the wait
+// lasted; only the time charged is the part inside the window.
 type noHoldShape struct {
 	where [noHoldPlaces]int64
 	side  [2]int64 // a writer, a reader
 	// gaps are the gaps between two holds that a wait overlapped, by the hold
 	// before them, so that a gap that several waits crossed counts once.
-	gaps map[*Hold]int64
-	// length is, per bucket of the wait's length on the path, the waits that
-	// had time no hold covered and that time.
+	gaps map[*Hold]gapShape
+	// length is, per bucket of the wait's whole length on the path, the waits
+	// that had time no hold covered and that time.
 	length [len(noHoldLengths)]struct {
 		waits int
 		ns    int64
 	}
+	// windowed is set when only the time inside a window is charged.
+	windowed bool
+}
+
+// gapShape is a gap between two holds: its whole length, and the part of it
+// that is charged (inside the window, when there is one).
+type gapShape struct {
+	length, charged int64
 }
 
 const (
@@ -259,35 +288,47 @@ var gapLengths = [...]struct {
 	{"10ms and over", 1 << 62},
 }
 
-// add counts the time of the wait segment p that no hold for writing covered.
+// add counts the time of the wait segment p that no hold for writing covered,
+// and, with a window, that lies inside it. The wait is classified whole: the
+// first and last hold it overlapped and the gaps between holds are those of
+// the whole wait, whatever part of it the window holds.
 func (n *noHoldShape) add(s *holdSplitter, p *pathNode) {
-	var covered, between, firstFrom int64
+	from, to := s.span(p)
+	if to <= from {
+		return
+	}
+	// charged is the part of [a, b) inside the window.
+	charged := func(a, b int64) int64 { return max(0, min(b, to)-max(a, from)) }
+	var rest int64
+	put := func(place int, ns int64) {
+		n.where[place] += ns
+		rest += ns
+	}
 	var prev *Hold
 	lastTo := int64(-1)
 	overlapping(s.holds, p.from, p.to, func(h *Hold, _ int64) {
-		from, to := max(p.from, h.Start), min(p.to, h.End)
+		hFrom, hTo := max(p.from, h.Start), min(p.to, h.End)
 		if lastTo < 0 {
-			firstFrom = from
+			put(placeBefore, charged(p.from, hFrom))
 		} else {
-			between += from - lastTo
-			if n.gaps == nil {
-				n.gaps = map[*Hold]int64{}
+			gap := charged(lastTo, hFrom)
+			put(placeBetween, gap)
+			if gap > 0 {
+				if n.gaps == nil {
+					n.gaps = map[*Hold]gapShape{}
+				}
+				n.gaps[prev] = gapShape{length: h.Start - prev.End, charged: charged(prev.End, h.Start)}
 			}
-			n.gaps[prev] = h.Start - prev.End
 		}
-		prev, lastTo = h, to
-		covered += to - from
+		prev, lastTo = h, hTo
 	})
-	rest := p.dur() - covered
+	if lastTo < 0 {
+		put(placeWhole, charged(p.from, p.to))
+	} else {
+		put(placeAfter, charged(lastTo, p.to))
+	}
 	if rest <= 0 {
 		return
-	}
-	if lastTo < 0 {
-		n.where[placeWhole] += rest
-	} else {
-		n.where[placeBefore] += firstFrom - p.from
-		n.where[placeBetween] += between
-		n.where[placeAfter] += p.to - lastTo
 	}
 	if s.tookAsWaitEnded(p.via) {
 		n.side[0] += rest
@@ -312,21 +353,25 @@ func (n *noHoldShape) print(o *out, total int64) {
 		gaps, holds := make([]int64, 0, len(n.gaps)), make([]int64, 0, len(n.gaps))
 		var sum int64
 		for h, gap := range n.gaps {
-			gaps, holds = append(gaps, gap), append(holds, h.Dur())
-			sum += gap
+			gaps, holds = append(gaps, gap.length), append(holds, h.Dur())
+			sum += gap.charged
 		}
-		o.printf("    the %d distinct gaps between two holds: %s in all, p50 %s p99 %s max %s; the hold before each: p50 %s p99 %s max %s",
-			len(gaps), fmtDur(sum), fmtDur(quantile(slices.Clone(gaps), 0.5)), fmtDur(quantile(slices.Clone(gaps), 0.99)), fmtDur(slices.Max(gaps)),
+		inAll, lengths := "in all", ""
+		if n.windowed {
+			inAll, lengths = "of them inside the window", "whole lengths "
+		}
+		o.printf("    the %d distinct gaps between two holds: %s %s, %sp50 %s p99 %s max %s; the hold before each: p50 %s p99 %s max %s",
+			len(gaps), fmtDur(sum), inAll, lengths, fmtDur(quantile(slices.Clone(gaps), 0.5)), fmtDur(quantile(slices.Clone(gaps), 0.99)), fmtDur(slices.Max(gaps)),
 			fmtDur(quantile(slices.Clone(holds), 0.5)), fmtDur(quantile(slices.Clone(holds), 0.99)), fmtDur(slices.Max(holds)))
 		var byLength [len(gapLengths)]struct {
 			gaps int
 			ns   int64
 		}
-		for _, gap := range gaps {
+		for _, gap := range n.gaps {
 			for i, l := range gapLengths {
-				if gap < l.below {
+				if gap.length < l.below {
 					byLength[i].gaps++
-					byLength[i].ns += gap
+					byLength[i].ns += gap.charged
 					break
 				}
 			}
@@ -416,19 +461,18 @@ func holdsView(o *out, g *Graph, opts Options) error {
 	o.printf("critical paths of %d ops matching %s, %s summed; %d segments waiting on %s, %s (%.1f%% of the paths)",
 		len(roots), opts.Filter, fmtDur(total), len(segs), lock, fmtDur(segTotal), pct(segTotal, total))
 	if windowed {
-		var inside []*pathNode
+		split.window(from, to)
+		var inside int
 		var insideTotal int64
 		for _, s := range segs {
-			c := *s
-			c.from, c.to = max(s.from, from), min(s.to, to)
-			if c.to > c.from {
-				inside = append(inside, &c)
-				insideTotal += c.dur()
+			if f, t := split.span(s); t > f {
+				inside++
+				insideTotal += t - f
 			}
 		}
 		o.printf("window %s to %s (%s): %d of those segments overlap it, %s of their time lies inside it (%.1f%% of the %s the paths waited); the rest of the report is of that time",
-			g.fmtAt(from), g.fmtAt(to), fmtDur(to-from), len(inside), fmtDur(insideTotal), pct(insideTotal, segTotal), fmtDur(segTotal))
-		segs, segTotal = inside, insideTotal
+			g.fmtAt(from), g.fmtAt(to), fmtDur(to-from), inside, fmtDur(insideTotal), pct(insideTotal, segTotal), fmtDur(segTotal))
+		segTotal = insideTotal
 	}
 
 	kinds := map[string]*holdKindAgg{}
@@ -455,7 +499,7 @@ func holdsView(o *out, g *Graph, opts Options) error {
 		// waited behind it.
 		pathWait = map[*Hold]int64{}
 	)
-	var shape noHoldShape
+	shape := noHoldShape{windowed: windowed}
 	for _, s := range segs {
 		shape.add(split, s)
 		split.split(s, func(h *Hold, ns int64) {
@@ -643,10 +687,11 @@ func holdsView(o *out, g *Graph, opts Options) error {
 // holdsWindow is the window of the dump that opts bounds the holds view to:
 // the time of the paths' waits that lies in it is what the view reports. It
 // is given by from and to together, in ms from the dump's start, as the window
-// view's are; windowed is false when neither is given.
+// view's are; windowed is false when both are negative (omitted). Zero is a
+// bound like any other.
 func holdsWindow(g *Graph, opts Options) (from, to int64, windowed bool, err error) {
 	switch {
-	case opts.FromMS < 0 && opts.ToMS < 0, opts.FromMS == 0 && opts.ToMS == 0:
+	case opts.FromMS < 0 && opts.ToMS < 0:
 		return 0, 0, false, nil
 	case opts.FromMS < 0 || opts.ToMS < 0:
 		return 0, 0, false, fmt.Errorf("the holds view's window needs both from and to (from %gms, to %gms)", opts.FromMS, opts.ToMS)

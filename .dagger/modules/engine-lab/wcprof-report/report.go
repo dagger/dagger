@@ -42,7 +42,9 @@ type Options struct {
 	Levels int
 	// FromMS and ToMS bound the window view, in ms from the dump's start;
 	// negative means the op's own start or end. The holds view takes both, or
-	// neither, and reports the time of the paths' waits inside them.
+	// neither (both negative), and reports the time of the paths' waits inside
+	// them. Zero is a bound like any other, so the zero Options is the window
+	// from 0 to 0: set both to -1 to leave a window out.
 	FromMS, ToMS float64
 	// Lock is the ident of the lock the holds view reports on, and that the
 	// critpath view splits the waits on when Holds is set ("" = the cache's
