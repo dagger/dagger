@@ -290,6 +290,36 @@ func TestCachePartAcquisitionOfImportedRowsAnswersUnderReadLock(t *testing.T) {
 		underReadLock(t, res, row, true)
 	})
 
+	// A row whose lazy evaluation completes while the call waits for the graph
+	// lock is a complete row to the write pass, which looks for no equivalent
+	// result for it: the gate is not managed, as when the call finds it complete.
+	t.Run("completes while the call waits for the lock", func(t *testing.T) {
+		res, row := partTestRow(t, ctx, c, "imported-completes-meanwhile", false, true, false)
+		donor, _ := partTestRow(t, ctx, c, "imported-completes-meanwhile-donor", false, false, true)
+		partTestEquivalent(t, c, res, donor)
+		c.egraphMu.Lock()
+		done := make(chan bool, 1)
+		go func() { done <- c.usesPartAcquisition(ctx, res, row) }()
+		for deadline := time.Now().Add(10 * time.Second); !c.egraphMu.Waiting(); time.Sleep(time.Millisecond) {
+			if time.Now().After(deadline) {
+				c.egraphMu.Unlock()
+				t.Fatal("the call did not wait for the graph lock")
+			}
+		}
+		lz := row.lazyState()
+		lz.mu.Lock()
+		lz.evalComplete = true
+		lz.mu.Unlock()
+		c.egraphMu.Unlock()
+		select {
+		case uses := <-done:
+			assert.Assert(t, !uses, "a row that completed while the call waited acquires no parts")
+		case <-time.After(10 * time.Second):
+			t.Fatal("the call did not finish")
+		}
+		assert.Assert(t, !row.partGateActive(), "its gate is not managed")
+	})
+
 	for _, complete := range []bool{true, false} {
 		t.Run(fmt.Sprintf("shell, complete %v", complete), func(t *testing.T) {
 			res, row := partTestRow(t, ctx, c, fmt.Sprintf("imported-shell-%v", complete), true, true, complete)

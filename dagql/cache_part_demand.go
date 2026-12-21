@@ -61,8 +61,8 @@ func (c *Cache) usesPartAcquisition(ctx context.Context, res AnyResult, row *sha
 	if _, ok := UnwrapAs[HasPartHost](res); !ok {
 		return false
 	}
-	// lazyComplete takes the mutex of the row's lazy state, so it is read
-	// before the graph lock is taken, as the scan's lookup always was.
+	// lazyComplete takes the mutex of the row's lazy state, which a lazy task
+	// holds while it waits for the graph lock, so it is never read under it.
 	complete := row.lazyComplete()
 	readHold := c.readGraphAs(workPart)
 	settled, uses := c.partAcquisitionLocked(res, row, complete, nil)
@@ -71,6 +71,10 @@ func (c *Cache) usesPartAcquisition(ctx context.Context, res AnyResult, row *sha
 	if settled {
 		return uses
 	}
+	// The row can complete while the call waits for the lock, and a complete
+	// row looks for no equivalent result: the write pass decides by the row as
+	// it is now.
+	complete = row.lazyComplete()
 	// A value merged from another engine with its recipe, and no address for
 	// any part, runs that recipe as a restored value does (decodeArmsRecipe),
 	// unless another result is recorded as equivalent to it: part acquisition
