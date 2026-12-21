@@ -2614,8 +2614,9 @@ func TestMergeCommitNamesItsHolder(t *testing.T) {
 	require.NoError(t, <-merged)
 
 	require.GreaterOrEqual(t, len(taken), 2, "the commit took the lock, waited, and took it again")
+	takers := holdTakers(t, wcprof.Active())
 	for _, h := range taken {
-		require.Equal(t, mergeOp.ID(), h, "each take names the merge")
+		require.Equal(t, mergeOp.ID(), takers[h], "each take's hold names the merge")
 	}
 	require.Equal(t, wcprof.HolderUnknown, released, "each release clears the holder")
 }

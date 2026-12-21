@@ -91,7 +91,7 @@ func TestEndPartTaskBodyWaitsForGraphLockWcprof(t *testing.T) {
 		defer close(done)
 		c.endPartTaskBody(stepCtx, token, true)
 	}()
-	waitBlockedIn(t, "wcprof.WriteLockAs(")
+	waitBlockedIn(t, "wcprof.WriteLockAsFrom(")
 	c.egraphMu.Unlock()
 	<-done
 	step.End(nil)

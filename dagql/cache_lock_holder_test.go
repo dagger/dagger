@@ -84,6 +84,7 @@ func lockTakes(t *testing.T, c *Cache) func() map[string][]lockMark {
 // kind of work on their callers' behalf.
 var graphLockHelpers = map[string]bool{
 	"lockGraphFor":        true,
+	"lockGraphSkipping":   true,
 	"lockGraphForCtx":     true,
 	"lookupReadLockGraph": true,
 	"lookupLockGraph":     true,
@@ -337,4 +338,123 @@ func TestNamedReadersSpanTheirHold(t *testing.T) {
 	require.LessOrEqual(t, reads[0].StartNS, wait.StartNS, "the reader's step began before the wait")
 	require.GreaterOrEqual(t, reads[0].EndNS, wait.StartNS, "and spans its start")
 	require.Len(t, saves, 1, "a save's snapshot reads as a step of its own")
+}
+
+// graphLockHolds reads the holds of the graph lock out of rec's dump, with
+// each hold's kind of work and the function names of its stack, innermost
+// first, and the ops and strings of the dump to look up its taker.
+func graphLockHolds(t *testing.T, rec *wcprof.Recorder) (holds []graphLockHold, ops map[uint64]wcprof.DumpEvent, strs []string) {
+	t.Helper()
+	var buf bytes.Buffer
+	require.NoError(t, rec.WriteDump(&buf, false))
+	header, events, err := wcprof.ReadDump(&buf)
+	require.NoError(t, err)
+	ops = map[uint64]wcprof.DumpEvent{}
+	for _, ev := range events {
+		switch ev.Type {
+		case "op":
+			ops[ev.OpID] = ev
+		case wcprof.DumpTypeHold:
+			holds = append(holds, graphLockHold{
+				event: ev,
+				kind:  header.Strings[ev.ClassID],
+				stack: strings.Split(header.Strings[ev.MetaID], " < "),
+			})
+		}
+	}
+	return holds, ops, header.Strings
+}
+
+// holdTakers maps each hold of a lock for writing that rec recorded, by the
+// ID a wait names it by, to the op of the context that took the lock.
+func holdTakers(t *testing.T, rec *wcprof.Recorder) map[uint64]uint64 {
+	t.Helper()
+	var buf bytes.Buffer
+	require.NoError(t, rec.WriteDump(&buf, false))
+	_, events, err := wcprof.ReadDump(&buf)
+	require.NoError(t, err)
+	takers := map[uint64]uint64{}
+	for _, ev := range events {
+		if ev.Type == wcprof.DumpTypeHold {
+			takers[ev.OpID] = ev.ParentID
+		}
+	}
+	return takers
+}
+
+// graphLockHold is one hold of the graph lock as a dump records it.
+type graphLockHold struct {
+	event wcprof.DumpEvent
+	kind  string
+	stack []string
+}
+
+// TestGraphLockHoldsStartAtTheCodeThatAskedForThem: the cache's helpers that
+// take the graph lock for a kind of work leave themselves out of the hold's
+// stack, so a hold names the code that asked for the lock and the kind of
+// work it asked as, whichever helper it went through.
+func TestGraphLockHoldsStartAtTheCodeThatAskedForThem(t *testing.T) {
+	rec := wcprof.NewRecorder(1 << 16)
+	t.Cleanup(wcprof.SetActiveForTest(rec, true))
+	ctx := cacheTestContext(context.Background())
+	c, err := NewCache(ctx, filepath.Join(t.TempDir(), "cache.db"), nil, nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, c.CloseDiscardingPersistence()) })
+
+	for _, take := range []func(){
+		func() { c.lockGraphFor(ctx, workPublication) },
+		func() { c.lockGraphForCtx(ctx, workPart) },
+		func() { c.lookupLockGraph(ctx) },
+	} {
+		take()
+		c.egraphMu.Unlock()
+	}
+
+	holds, _, strs := graphLockHolds(t, rec)
+	const test = "dagql.TestGraphLockHoldsStartAtTheCodeThatAskedForThem.func"
+	var kinds []string
+	for _, h := range holds {
+		require.NotContains(t, []string{
+			"dagql.(*Cache).lockGraphFor", "dagql.(*Cache).lockGraphForCtx",
+			"dagql.(*Cache).lockGraphSkipping", "dagql.(*Cache).lookupLockGraph",
+		}, h.stack[0], "a %s hold's stack starts in the helper that took the lock: %v", h.kind, h.stack)
+		if strings.HasPrefix(h.stack[0], test) {
+			kinds = append(kinds, h.kind)
+			require.Equal(t, egraphLockIdent, strs[h.event.IdentID])
+		}
+	}
+	require.ElementsMatch(t, []string{"publication", "part", "lookup"}, kinds)
+}
+
+// TestPublicationHoldNamesThePublishingCall: a call's publication of its
+// result holds the graph lock as a step of its own, under the call that
+// published, so a wait behind the hold names the hold, its taker (the
+// publication step), and through it the call whose result was published.
+func TestPublicationHoldNamesThePublishingCall(t *testing.T) {
+	rec := wcprof.NewRecorder(1 << 16)
+	t.Cleanup(wcprof.SetActiveForTest(rec, true))
+	ctx := cacheTestContext(context.Background())
+	c, err := NewCache(ctx, filepath.Join(t.TempDir(), "cache.db"), nil, nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, c.CloseDiscardingPersistence()) })
+
+	frame := cacheTestIntCall("published-by-this-call")
+	_, err = c.GetOrInitCall(ctx, "publication-hold", noopTypeResolver{}, &CallRequest{ResultCall: frame, IsPersistable: true}, ValueFunc(cacheTestIntResult(frame, 1)))
+	require.NoError(t, err)
+
+	holds, ops, strs := graphLockHolds(t, rec)
+	published := 0
+	for _, h := range holds {
+		if h.kind != "publication" || !slices.ContainsFunc(h.stack, func(f string) bool { return strings.HasPrefix(f, "dagql.(*Cache).initCompletedResult") }) {
+			continue
+		}
+		published++
+		taker, ok := ops[h.event.ParentID]
+		require.True(t, ok, "the hold's taker %d is an op in the dump (stack %v)", h.event.ParentID, h.stack)
+		require.Equal(t, "dagql.publishResult", strs[taker.ClassID])
+		call, ok := ops[taker.ParentID]
+		require.True(t, ok, "the publication step's call %d is an op in the dump", taker.ParentID)
+		require.Equal(t, "Query.published-by-this-call", strs[call.ClassID])
+	}
+	require.NotZero(t, published, "the publication took the graph lock under a hold that names it (holds: %+v)", holds)
 }

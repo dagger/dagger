@@ -380,7 +380,7 @@ func ReadLock(ctx context.Context, mu RWLocker, ident string) {
 		return
 	}
 	if m, tracked := mu.(*RWMutex); tracked {
-		m.waitFor(ctx, ident, true)
+		m.waitFor(ctx, ident)
 		return
 	}
 	w := BeginWaitIdent(ctx, ident, WaitReasonLock)
@@ -389,8 +389,8 @@ func ReadLock(ctx context.Context, mu RWLocker, ident string) {
 }
 
 // WriteLock acquires mu for writing, recording a blocked acquisition as Lock
-// does. On an RWMutex the wait names the lock's holder, the op of ctx is
-// its holder from then, and it names no kind of work (WriteLockAs).
+// does. On an RWMutex the wait names the lock's holder, the hold is recorded
+// (see RWMutex), and it names no kind of work (WriteLockAs).
 func WriteLock(ctx context.Context, mu RWLocker, ident string) {
 	m, tracked := mu.(*RWMutex)
 	if !tracked {
@@ -402,12 +402,7 @@ func WriteLock(ctx context.Context, mu RWLocker, ident string) {
 		w.End()
 		return
 	}
-	var lw LockWait
-	if !m.RWMutex.TryLock() {
-		lw = m.waitFor(ctx, ident, false)
-	}
-	m.markOp(ctx)
-	m.took(lw.Waited)
+	m.writeTake(ctx, ident, 0, takeIntentFor(ctx, ident, 0, 0))
 }
 
 // ReadLockWaited acquires m for reading, and returns how long it waited and
@@ -419,7 +414,7 @@ func ReadLockWaited(ctx context.Context, m *RWMutex, ident string) LockWait {
 	if m.TryRLock() {
 		return LockWait{}
 	}
-	return m.waitFor(ctx, ident, true)
+	return m.waitFor(ctx, ident)
 }
 
 // ReadLockAs acquires m for reading as kind of work, and returns the hold,
@@ -431,7 +426,7 @@ func ReadLockAs(ctx context.Context, m *RWMutex, ident string, kind LockHolder) 
 	if m.TryRLock() {
 		return m.readHold(kind, 0, observed), LockWait{}
 	}
-	lw := m.waitFor(ctx, ident, true)
+	lw := m.waitFor(ctx, ident)
 	return m.readHold(kind, lw.Waited, observed), lw
 }
 
@@ -454,15 +449,36 @@ func LockHolderOf(ctx context.Context) (LockHolder, bool) {
 
 // WriteLockAs acquires m for writing as kind of work, so that a waiter it
 // keeps out can tell what it waited behind, and returns how long it waited
-// and the kind of the writer that let it in, as ReadLockWaited does. The op
-// of ctx is m's holder from then, while a recorder is active.
+// and the kind of the writer that let it in, as ReadLockWaited does. While a
+// recorder is active, the hold is recorded as an event naming the op of ctx,
+// the kind, and the code that took the lock (see RWMutex).
 func WriteLockAs(ctx context.Context, m *RWMutex, ident string, kind LockHolder) LockWait {
-	var lw LockWait
+	return m.writeTake(ctx, ident, kind, takeIntentFor(ctx, ident, kind, 0))
+}
+
+// WriteLockAsFrom is WriteLockAs for a function that takes the lock on
+// behalf of its callers: the hold's stack leaves out the skip frames above
+// WriteLockAsFrom's caller, the helper itself and its own helpers, so that
+// it starts at the code that asked for the lock.
+func WriteLockAsFrom(ctx context.Context, m *RWMutex, ident string, kind LockHolder, skip int) LockWait {
+	return m.writeTake(ctx, ident, kind, takeIntentFor(ctx, ident, kind, skip))
+}
+
+// writeTake takes m for writing for WriteLock and WriteLockAs, as kind of
+// work, which in began (takeIntentFor): when it has to wait, the wait is
+// recorded, if ctx records it, along with the hold. The wait names m's
+// holder when it began and the kind of the writer that let it in.
+func (m *RWMutex) writeTake(ctx context.Context, ident string, kind LockHolder, in takeIntent) LockWait {
+	var (
+		lw LockWait
+		w  *Wait
+	)
 	if !m.RWMutex.TryLock() {
-		lw = m.waitFor(ctx, ident, false)
+		w = beginLockWait(ctx, m, ident)
+		lw = m.wait(false)
 	}
 	m.kind = kind
-	m.markOp(ctx)
+	m.begin(in, w, lw)
 	m.took(lw.Waited)
 	return lw
 }
@@ -490,7 +506,11 @@ func (w *Wait) End() {
 	if w == nil {
 		return
 	}
-	endNS := w.r.Now()
+	w.endAtNS(w.r.Now())
+}
+
+// endAtNS records the wait interval ending at endNS, by the recorder.
+func (w *Wait) endAtNS(endNS int64) {
 	sh := w.r.shardFor(w.waiterID)
 	// A wait has no result or bytes: they carry its lock's holder and when
 	// the holder took it (see toDumpEvent).

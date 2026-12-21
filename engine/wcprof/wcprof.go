@@ -48,6 +48,9 @@ const (
 	EventTypeSpan
 	// EventTypeTally is an op's tallied calls of one class (Tally).
 	EventTypeTally
+	// EventTypeHold is a completed hold of an RWMutex for writing: from the
+	// take to the release, naming the code that took it.
+	EventTypeHold
 )
 
 // OpKind classifies operations.
@@ -303,6 +306,11 @@ func (k LinkKind) String() string {
 //     interned identifier (optional), ResultID a dagql result (optional).
 //   - Span: OpID is the op, TargetID and ResultID the high and low halves of
 //     its span's trace ID, ParentID the span ID, all big-endian.
+//   - Hold: OpID is the hold's own ID, the holder a wait on the lock names.
+//     ParentID is the op of the context that took the lock, 0 when it had
+//     none. ClassID is the kind of work the taker named, IdentID the lock's
+//     ident (0 when the take named none), MetaID the code that took it (see
+//     RWMutex).
 //
 // Bytes is a byte count an op moved or a part link names, 0 when none.
 type Event struct {
@@ -373,6 +381,8 @@ type Recorder struct {
 	total    atomic.Int64
 
 	strings stringTable
+	// stacks are the stacks of the holds taken on RWMutexes, interned.
+	stacks stackTable
 
 	shards [numShards]shard
 
