@@ -51,11 +51,19 @@ func (p *sparseBuildProfile) opsUnder(parentID uint64, class string) []wcprof.Du
 	return ops
 }
 
-// waitsOf returns the waits the op recorded, by their reasons.
+// waitsOf returns the waits the op recorded for the build it ran or joined, by
+// their reasons, without the waits for a lock. The sessions' calls and the
+// build's publication take the lock of the cache's in-flight calls
+// (dagql.calls), and a call that finds it held records a lock wait under its
+// op. Whether one does is timing: it happens when the goroutines of two
+// sessions arrive together, as the waiters of a build do when it ends. The
+// profile is right to hold such a wait, and a test can't count on one or on
+// none. The tests of that lock's waits hold the lock to make one
+// (dagql.TestCallWaitsForCallsLockWcprof).
 func (p *sparseBuildProfile) waitsOf(opID uint64) map[string][]wcprof.DumpEvent {
 	waits := map[string][]wcprof.DumpEvent{}
 	for _, ev := range p.events {
-		if ev.Type == "wait" && ev.ParentID == opID {
+		if ev.Type == "wait" && ev.ParentID == opID && ev.Reason != wcprof.WaitReasonLock.String() {
 			waits[ev.Reason] = append(waits[ev.Reason], ev)
 		}
 	}
@@ -130,6 +138,8 @@ func TestSharedGitSparseTreeBuildOutcomesRecorded(t *testing.T) {
 		{"the session that waited for it", bBuild, wcprof.WaitReasonSingleflight.String()},
 		{"the session that came after it", cBuild, wcprof.WaitReasonSingleflight.String()},
 	} {
+		// Each waited for the build in the one way its part in it was, and for
+		// nothing else.
 		waits := p.waitsOf(tc.build.OpID)
 		require.Len(t, waits, 1, tc.name)
 		require.Len(t, waits[tc.reason], 1, tc.name)
