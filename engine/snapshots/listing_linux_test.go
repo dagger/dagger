@@ -113,6 +113,44 @@ func TestExportChainListingsCarryEachContentOnce(t *testing.T) {
 	}
 }
 
+// A content blob that the store already holds, because an earlier export of
+// the layers below put it there, is compressed again and committed as the blob
+// it already was. The export that did so counts those blobs, with the size of
+// their blobs and of the files they hold, and counts none of the blobs it made
+// new.
+func TestExportChainCountsContentsItCompressedAgain(t *testing.T) {
+	t.Parallel()
+	shared, own := listingBody("shared", bkcache.ListingInlineMax+36<<10), listingBody("own", bkcache.ListingInlineMax+26<<10)
+	for _, comp := range []compression.Type{compression.Uncompressed, compression.Zstd} {
+		t.Run(comp.String(), func(t *testing.T) {
+			t.Parallel()
+			producer := testutil.NewStore(t)
+			a, _ := producer.BuildWith(t, nil, func(root string) {
+				writeExportFile(t, root, "a/shared.bin", shared)
+			})
+			ab, _ := producer.BuildWith(t, a, func(root string) {
+				writeExportFile(t, root, "b/shared.bin", shared)
+				writeExportFile(t, root, "b/own.bin", own)
+			})
+			cfg := listingsConfig(compression.New(comp))
+
+			first := exportChains(t, []bkcache.ImmutableRef{a}, cfg)[0]
+			require.Equal(t, []string{"content", "listing"}, chainKinds(first))
+			require.Equal(t, 1, first.Stats.LayersDiffed)
+			require.Zero(t, first.Stats.RecompressedContents, "every blob of the first export is new")
+			require.Zero(t, first.Stats.RecompressedBlobBytes)
+			require.Zero(t, first.Stats.RecompressedRawBytes)
+
+			second := exportChains(t, []bkcache.ImmutableRef{ab}, cfg)[0]
+			require.Equal(t, 1, second.Stats.LayersReused, "the layer below is the first export's")
+			require.Equal(t, 1, second.Stats.LayersDiffed)
+			require.Equal(t, 1, second.Stats.RecompressedContents, "the shared content was compressed again, the layer's own was not")
+			require.Equal(t, first.Layers[0].Descriptor.Size, second.Stats.RecompressedBlobBytes, "the size of the shared content's blob")
+			require.EqualValues(t, len(shared), second.Stats.RecompressedRawBytes, "the size of the shared file")
+		})
+	}
+}
+
 // A file under 256 KiB stays in its layer's listing, and only a larger one
 // gets a content blob of its own: a content blob costs an engine a content
 // commit and a lease entry, under its metadata store's one writer, and on

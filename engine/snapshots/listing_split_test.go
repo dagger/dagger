@@ -108,7 +108,7 @@ func TestListingSplitRebuildsTheTar(t *testing.T) {
 			listingType, contentType, ok := listingMediaType(comp)
 			require.True(t, ok)
 			compress, _ := comp.Compress(ctx, compression.New(comp))
-			listingCompress, contents := listingCompressor(ctx, cs, compress, contentType, "split-test")
+			listingCompress, contents, _ := listingCompressor(ctx, cs, compress, contentType, "split-test")
 
 			var listingBlob bytes.Buffer
 			w, err := listingCompress(&listingBlob, listingType)
@@ -155,7 +155,7 @@ func TestListingRebuildFailsWithoutItsContent(t *testing.T) {
 	cs, err := local.NewStore(t.TempDir())
 	require.NoError(t, err)
 	compress, _ := compression.Uncompressed.Compress(ctx, compression.New(compression.Uncompressed))
-	listingCompress, contents := listingCompressor(ctx, cs, compress, MediaTypeContent, "missing-test")
+	listingCompress, contents, _ := listingCompressor(ctx, cs, compress, MediaTypeContent, "missing-test")
 	var listingBlob bytes.Buffer
 	w, err := listingCompress(&listingBlob, MediaTypeListing)
 	require.NoError(t, err)
@@ -203,7 +203,7 @@ func TestListingSplitDoesNotHoldTheDiffer(t *testing.T) {
 	listingType, contentType, ok := listingMediaType(compression.Zstd)
 	require.True(t, ok)
 	compress, _ := compression.Zstd.Compress(ctx, compression.New(compression.Zstd))
-	listingCompress, contents := listingCompressor(ctx, cs, compress, contentType, "ahead-test")
+	listingCompress, contents, _ := listingCompressor(ctx, cs, compress, contentType, "ahead-test")
 	var listingBlob bytes.Buffer
 	w, err := listingCompress(&listingBlob, listingType)
 	require.NoError(t, err)
@@ -390,7 +390,7 @@ func TestSplitReadsBodiesIntoBuffersItKeeps(t *testing.T) {
 				}
 			}
 			cs, listing := c.held(gate)
-			_, err := splitLayerTar(ctx, cs, bytes.NewReader(layer), listing, compress, contentType, "kept")
+			_, _, err := splitLayerTar(ctx, cs, bytes.NewReader(layer), listing, compress, contentType, "kept")
 			require.NoError(t, err)
 			require.EqualValues(t, c.files, taken.Load())
 			return made.Load()
@@ -414,7 +414,7 @@ func TestListingSplitWithKeptBuffersRebuildsTheTar(t *testing.T) {
 	require.True(t, ok)
 	compress, _ := compression.Zstd.Compress(ctx, compression.New(compression.Zstd))
 	for round, layer := range [][]byte{splitTestTar(t), inlineFilesTar(t, 40, 100<<10), splitTestTar(t), mixedFilesTar(t)} {
-		listingCompress, _ := listingCompressor(ctx, cs, compress, contentType, fmt.Sprintf("kept-%d", round))
+		listingCompress, _, _ := listingCompressor(ctx, cs, compress, contentType, fmt.Sprintf("kept-%d", round))
 		var listingBlob bytes.Buffer
 		w, err := listingCompress(&listingBlob, listingType)
 		require.NoError(t, err)

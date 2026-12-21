@@ -248,10 +248,11 @@ func (cm *snapshotManager) ensureExportBlob(
 		// An export of listings diffs the layer as any export does, through a
 		// compressor that writes the listing in place of the tar.
 		var listed func() []ocispecs.Descriptor
+		var recompressed func() contentsRecompressed
 		if listings {
 			if listingType, contentType, ok := listingMediaType(refCfg.Type); ok {
 				mediaType = listingType
-				compressorFunc, listed = listingCompressor(ctx, cm.ContentStore, compressorFunc, contentType, ref.ID())
+				compressorFunc, listed, recompressed = listingCompressor(ctx, cm.ContentStore, compressorFunc, contentType, ref.ID())
 			}
 		}
 
@@ -358,8 +359,10 @@ func (cm *snapshotManager) ensureExportBlob(
 			desc.Annotations = map[string]string{}
 		}
 		var contents []ocispecs.Descriptor
+		var again contentsRecompressed
 		if listed != nil {
 			contents = listed()
+			again = recompressed()
 		}
 		if finalize != nil {
 			annotations, err := finalize(diffCtx, cm.ContentStore)
@@ -441,6 +444,9 @@ func (cm *snapshotManager) ensureExportBlob(
 		stats.LayersDiffed++
 		stats.RawBytes += usage.Size
 		stats.BlobBytes += desc.Size
+		stats.RecompressedContents += again.Contents
+		stats.RecompressedBlobBytes += again.BlobBytes
+		stats.RecompressedRawBytes += again.RawBytes
 		stats.DiffTime += diffTime
 		compressTime := time.Duration(compressSpent.Load())
 		stats.CompressTime += compressTime

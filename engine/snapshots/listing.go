@@ -105,9 +105,11 @@ func listingMediaType(t compression.Type) (listing, content string, ok bool) {
 // listing with the digest of the tar it wrote, which is the layer's diff ID
 // whether it travels as a tar or as a listing. contents returns the content
 // blobs of the last listing written, in the order it first names them, each
-// once, after its writer has closed.
-func listingCompressor(ctx context.Context, cs content.Store, compress compression.Compressor, contentType, ref string) (_ compression.Compressor, contents func() []ocispecs.Descriptor) {
+// once, after its writer has closed. recompressed returns, then too, what
+// the split made of the content blobs the store already held.
+func listingCompressor(ctx context.Context, cs content.Store, compress compression.Compressor, contentType, ref string) (_ compression.Compressor, contents func() []ocispecs.Descriptor, recompressed func() contentsRecompressed) {
 	var listed []ocispecs.Descriptor
+	var again contentsRecompressed
 	return func(dest io.Writer, mediaType string) (io.WriteCloser, error) {
 		listing, err := compress(dest, mediaType)
 		if err != nil {
@@ -117,7 +119,7 @@ func listingCompressor(ctx context.Context, cs content.Store, compress compressi
 		w := &listingWriter{buf: buf, done: make(chan struct{})}
 		go func() {
 			defer close(w.done)
-			split, err := splitLayerTar(ctx, cs, buf, listing, compress, contentType, ref)
+			split, splitAgain, err := splitLayerTar(ctx, cs, buf, listing, compress, contentType, ref)
 			if err == nil {
 				// The tar reader stops at the archive's end; what the
 				// differ writes after it is read, so its writes end.
@@ -127,10 +129,20 @@ func listingCompressor(ctx context.Context, cs content.Store, compress compressi
 				err = cerr
 			}
 			buf.CloseWithError(err)
-			listed, w.err = split, err
+			listed, again, w.err = split, splitAgain, err
 		}()
 		return w, nil
-	}, func() []ocispecs.Descriptor { return listed }
+	}, func() []ocispecs.Descriptor { return listed }, func() contentsRecompressed { return again }
+}
+
+// contentsRecompressed counts the content blobs a layer's split compressed
+// whose blob the store already held when the split committed it, so that the
+// commit kept the stored blob and the compression's work was not needed: how
+// many, their blobs' size and the size of the files they hold.
+type contentsRecompressed struct {
+	Contents  int
+	BlobBytes int64
+	RawBytes  int64
 }
 
 // listingWriter is a listing compressor's writer: the layer's tar goes
@@ -347,24 +359,27 @@ type splitEntry struct {
 	hdr  *tar.Header
 	body []byte
 	held int64
-	// For a content blob: closed once desc or err is set.
-	done chan struct{}
-	desc ocispecs.Descriptor
-	err  error
+	// For a content blob: closed once desc or err is set, and existed says
+	// whether the store already held the blob (writeCompressedBlob).
+	done    chan struct{}
+	desc    ocispecs.Descriptor
+	existed bool
+	err     error
 }
 
 // splitLayerTar reads a layer's tar from r and writes its listing to listing
 // and the content blobs of its larger files into cs, compressed by compress
 // as contentType, up to splitWorkers at once. The listing is written in the
 // tar's order, each content's entry once its blob is written. It returns the
-// content blobs in the order the listing first names them, each once.
-func splitLayerTar(ctx context.Context, cs content.Store, r io.Reader, listing io.Writer, compress compression.Compressor, contentType, ref string) ([]ocispecs.Descriptor, error) {
+// content blobs in the order the listing first names them, each once, and how
+// many of the blobs it compressed the store already held.
+func splitLayerTar(ctx context.Context, cs content.Store, r io.Reader, listing io.Writer, compress compression.Compressor, contentType, ref string) ([]ocispecs.Descriptor, contentsRecompressed, error) {
 	eg, ctx := errgroup.WithContext(ctx)
 	held := semaphore.NewWeighted(splitHeld)
 	workers := make(chan struct{}, splitWorkers)
 	entries := make(chan *splitEntry, 256)
 	writeContent := func(e *splitEntry, body func(io.Writer) error) {
-		e.desc, e.err = writeCompressedBlob(ctx, cs, ref+"-content-"+rand.Text(), contentType, compress, body)
+		e.desc, e.existed, e.err = writeCompressedBlob(ctx, cs, ref+"-content-"+rand.Text(), contentType, compress, body)
 		if e.err != nil {
 			e.err = errors.Wrapf(e.err, "content of %s", e.hdr.Name)
 		}
@@ -436,6 +451,7 @@ func splitLayerTar(ctx context.Context, cs content.Store, r io.Reader, listing i
 		}
 	})
 	var contents []ocispecs.Descriptor
+	var recompressed contentsRecompressed
 	eg.Go(func() error {
 		seen := map[digest.Digest]bool{}
 		tw := tar.NewWriter(listing)
@@ -459,6 +475,11 @@ func splitLayerTar(ctx context.Context, cs content.Store, r io.Reader, listing i
 			if e.err != nil {
 				return e.err
 			}
+			if e.existed {
+				recompressed.Contents++
+				recompressed.BlobBytes += e.desc.Size
+				recompressed.RawBytes += e.hdr.Size
+			}
 			if !seen[e.desc.Digest] {
 				seen[e.desc.Digest] = true
 				contents = append(contents, e.desc)
@@ -473,9 +494,9 @@ func splitLayerTar(ctx context.Context, cs content.Store, r io.Reader, listing i
 		return tw.Close()
 	})
 	if err := eg.Wait(); err != nil {
-		return nil, err
+		return nil, contentsRecompressed{}, err
 	}
-	return contents, nil
+	return contents, recompressed, nil
 }
 
 // contentHeader is the listing's entry for a file whose body is desc: the
@@ -514,11 +535,13 @@ func clonePAX(in map[string]string) map[string]string {
 // writeCompressedBlob writes what write produces, compressed by compress,
 // into the content store as one blob of mediaType, and returns its
 // descriptor, with the uncompressed digest as its annotation, as a layer's
-// has. A blob the store already has is that blob.
-func writeCompressedBlob(ctx context.Context, cs content.Store, ref, mediaType string, compress compression.Compressor, write func(io.Writer) error) (_ ocispecs.Descriptor, rerr error) {
+// has. A blob the store already has is that blob, and existed says the store
+// had it: the compression made a blob the store held, and its commit kept the
+// stored one.
+func writeCompressedBlob(ctx context.Context, cs content.Store, ref, mediaType string, compress compression.Compressor, write func(io.Writer) error) (_ ocispecs.Descriptor, existed bool, rerr error) {
 	cw, err := content.OpenWriter(ctx, cs, content.WithRef(ref), content.WithDescriptor(ocispecs.Descriptor{MediaType: mediaType}))
 	if err != nil {
-		return ocispecs.Descriptor{}, errors.Wrap(err, "open content writer")
+		return ocispecs.Descriptor{}, false, errors.Wrap(err, "open content writer")
 	}
 	defer func() {
 		if cw != nil {
@@ -528,7 +551,7 @@ func writeCompressedBlob(ctx context.Context, cs content.Store, ref, mediaType s
 		}
 	}()
 	if err := cw.Truncate(0); err != nil {
-		return ocispecs.Descriptor{}, err
+		return ocispecs.Descriptor{}, false, err
 	}
 	buf := bufio.NewWriterSize(cw, 128<<10)
 	// The contents' uncompressed digest, taken beside their compression
@@ -538,36 +561,39 @@ func writeCompressedBlob(ctx context.Context, cs content.Store, ref, mediaType s
 	var dest io.WriteCloser = nopWriteCloser{buf}
 	if compress != nil {
 		if dest, err = compress(buf, mediaType); err != nil {
-			return ocispecs.Descriptor{}, errors.Wrap(err, "compress")
+			return ocispecs.Descriptor{}, false, errors.Wrap(err, "compress")
 		}
 	}
 	if err := write(io.MultiWriter(dest, raw)); err != nil {
 		_ = dest.Close()
-		return ocispecs.Descriptor{}, err
+		return ocispecs.Descriptor{}, false, err
 	}
 	if err := dest.Close(); err != nil {
-		return ocispecs.Descriptor{}, err
+		return ocispecs.Descriptor{}, false, err
 	}
 	if err := buf.Flush(); err != nil {
-		return ocispecs.Descriptor{}, err
+		return ocispecs.Descriptor{}, false, err
 	}
 	dgst := cw.Digest()
 	lbls := map[string]string{labels.LabelUncompressed: raw.Digest().String()}
-	if err := cw.Commit(ctx, 0, dgst, content.WithLabels(lbls)); err != nil && !cerrdefs.IsAlreadyExists(err) {
-		return ocispecs.Descriptor{}, errors.Wrap(err, "commit")
+	if err := cw.Commit(ctx, 0, dgst, content.WithLabels(lbls)); err != nil {
+		if !cerrdefs.IsAlreadyExists(err) {
+			return ocispecs.Descriptor{}, false, errors.Wrap(err, "commit")
+		}
+		existed = true
 	}
 	_ = cw.Close()
 	cw = nil
 	info, err := cs.Info(ctx, dgst)
 	if err != nil {
-		return ocispecs.Descriptor{}, err
+		return ocispecs.Descriptor{}, false, err
 	}
 	return ocispecs.Descriptor{
 		MediaType:   mediaType,
 		Digest:      dgst,
 		Size:        info.Size,
 		Annotations: map[string]string{labels.LabelUncompressed: raw.Digest().String()},
-	}, nil
+	}, existed, nil
 }
 
 type nopWriteCloser struct{ io.Writer }

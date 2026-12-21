@@ -71,6 +71,16 @@ type ExportStats struct {
 	// BlobBytes the size of the blobs computed from them.
 	RawBytes  int64
 	BlobBytes int64
+	// RecompressedContents counts the content blobs the diffed layers'
+	// splits compressed whose blob the store already held when they
+	// committed it: the compression made the stored blob again and the
+	// commit kept the stored one. RecompressedBlobBytes is those blobs' size
+	// and RecompressedRawBytes the size of the files they hold, which is what
+	// the compression read. A file that a layer holds twice counts once for
+	// its second copy.
+	RecompressedContents  int
+	RecompressedBlobBytes int64
+	RecompressedRawBytes  int64
 	// DiffTime is computing the diffed layers' blobs: reading the mounts,
 	// archiving, compressing and writing the content. Layers that build at
 	// once each add their own, so it can exceed the export's wall time.
@@ -112,6 +122,9 @@ func (s *ExportStats) Add(o ExportStats) {
 	s.FilesReused += o.FilesReused
 	s.RawBytes += o.RawBytes
 	s.BlobBytes += o.BlobBytes
+	s.RecompressedContents += o.RecompressedContents
+	s.RecompressedBlobBytes += o.RecompressedBlobBytes
+	s.RecompressedRawBytes += o.RecompressedRawBytes
 	s.DiffTime += o.DiffTime
 	s.CompressTime += o.CompressTime
 	s.LockWait += o.LockWait
