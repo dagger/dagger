@@ -6,6 +6,7 @@ import (
 	"fmt"
 
 	"github.com/dagger/dagger/engine"
+	"github.com/dagger/dagger/engine/wcprof"
 )
 
 func ArbitraryValueFunc(v any) func(context.Context) (any, error) {
@@ -98,7 +99,7 @@ func (c *Cache) getOrInitArbitrary(
 		return nil, ErrCacheRecursiveCall
 	}
 
-	c.callsMu.Lock()
+	wcprof.Lock(ctx, &c.callsMu, callsMuIdent)
 	if c.ongoingArbitraryCalls == nil {
 		c.ongoingArbitraryCalls = make(map[string]*sharedArbitraryResult)
 	}
@@ -172,7 +173,7 @@ func (c *Cache) getOrInitArbitrary(
 		// every waiter observes the terminal lease transition on return.
 		clientScopeLease.Release()
 
-		c.callsMu.Lock()
+		wcprof.Lock(callCtx, &c.callsMu, callsMuIdent)
 		res.err = err
 		if err == nil {
 			res.value = val
@@ -213,7 +214,7 @@ func (c *Cache) waitArbitrary(ctx context.Context, sessionID string, res *shared
 		}
 	}
 
-	c.callsMu.Lock()
+	wcprof.Lock(ctx, &c.callsMu, callsMuIdent)
 	res.waiters--
 	if res.waiters == 0 && res.cancel != nil {
 		res.cancel(err)

@@ -15,6 +15,7 @@ import (
 	"github.com/dagger/dagger/dagql/call"
 	"github.com/dagger/dagger/engine"
 	"github.com/dagger/dagger/engine/slog"
+	"github.com/dagger/dagger/engine/wcprof"
 	"github.com/opencontainers/go-digest"
 )
 
@@ -1266,15 +1267,28 @@ func debugPartsLocked(res *sharedResult) (complete []string, partial bool, offer
 	return complete, partial, offered, holding
 }
 
+// WriteDebugCacheSnapshot writes the cache's debug snapshot to w. It holds the
+// lock of the cache's in-flight calls (callsMu) and the graph for reading while
+// it writes, so a profile records it as an op (dagql.debug_snapshot) with the
+// hold as its child (dagql.debug_snapshot.held): the calls that wait for callsMu
+// meanwhile are the ones that wait for it.
+func (c *Cache) WriteDebugCacheSnapshot(w io.Writer) (rerr error) {
+	ctx, op := wcprof.BeginOp(context.Background(), wcprof.OpKindInternal, "dagql.debug_snapshot", wcprof.OpOpts{})
+	defer func() { op.EndErr(rerr) }()
+	return c.writeDebugCacheSnapshot(ctx, w)
+}
+
 //nolint:gocyclo // intrinsically long state machine; refactoring would hurt clarity
-func (c *Cache) WriteDebugCacheSnapshot(w io.Writer) error {
+func (c *Cache) writeDebugCacheSnapshot(ctx context.Context, w io.Writer) error {
 	callDigests := c.debugResultCallDigests()
 	c.debugWarmCompleteParts(context.Background())
 	sessionResults := c.debugSessionResultsSnapshot()
-	c.callsMu.Lock()
+	wcprof.Lock(ctx, &c.callsMu, callsMuIdent)
 	readHold := c.readGraphAs(workOther)
 	defer readHold.Unlock()
 	defer c.callsMu.Unlock()
+	_, heldOp := wcprof.BeginOp(ctx, wcprof.OpKindInternal, "dagql.debug_snapshot.held", wcprof.OpOpts{})
+	defer heldOp.End(wcprof.OutcomeOK)
 
 	bw := bufio.NewWriterSize(w, 128<<10)
 

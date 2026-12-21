@@ -4,10 +4,15 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
+	"os/exec"
+	"strings"
+	"syscall"
 
 	"github.com/opencontainers/go-digest"
 
 	"github.com/dagger/dagger/engine/wcprof"
+	"github.com/dagger/dagger/util/gitutil"
 )
 
 // The wcprof ops of loading a Git workspace's lists and sparse tree
@@ -62,4 +67,106 @@ func profSparseBuildIdent(ctx context.Context, key string) string {
 		return ""
 	}
 	return digest.FromString(key).Encoded()[:12]
+}
+
+// gitRepositoryRemoteMuIdent names a GitRepository's remoteMu in the lock waits
+// a profile records for it. The mutex is held while the repository lists its
+// remote, and the repository is shared by every session that loads it.
+const gitRepositoryRemoteMuIdent = "core.GitRepository.remoteMu"
+
+// The facts GitRepository.LoadStorageRemote records on the op that called it, saying
+// what it did with the repository's listing of its remote.
+const (
+	// The repository held this session's listing and returned it.
+	factRemoteCached = "git.remote.cached"
+	// The call asked for a live listing, so the repository listed again.
+	factRemoteLive = "git.remote.live"
+	// The repository held no listing and listed.
+	factRemoteListed = "git.remote.listed"
+	// The repository held a listing with no refs, and listed again.
+	factRemoteRelistedEmpty = "git.remote.relisted.empty"
+	// The repository held another session's listing, and listed again.
+	factRemoteRelistedOtherSession = "git.remote.relisted.other_session"
+)
+
+// listRemoteFact is the fact for a LoadStorageRemote that lists the remote: why it did
+// not return the listing the repository held, remote, which session (listedBy)
+// listed, when it is called for session and live is whether the call asked for a
+// live listing. A LoadStorageRemote that returns the listing records factRemoteCached.
+func listRemoteFact(live bool, remote *gitutil.Remote, listedBy, session string) string {
+	switch {
+	case live:
+		return factRemoteLive
+	case remote == nil:
+		return factRemoteListed
+	case remote.Refs == nil && remote.Symrefs == nil:
+		return factRemoteRelistedEmpty
+	case listedBy != session:
+		return factRemoteRelistedOtherSession
+	default:
+		// LoadStorageRemote returns the listing here, and records factRemoteCached.
+		return factRemoteCached
+	}
+}
+
+// beginGitExec begins the op of a git child process, class git.exec, named by
+// the git subcommand it runs. The op is nil unless the work is being profiled.
+func beginGitExec(ctx context.Context, cmd *exec.Cmd) (context.Context, *wcprof.Op) {
+	if !wcprof.Enabled(ctx) {
+		return ctx, nil
+	}
+	return wcprof.BeginOp(ctx, wcprof.OpKindIO, "git.exec", wcprof.OpOpts{Ident: gitSubcommand(cmd.Args), WorkType: wcprof.WorkTypeEngine})
+}
+
+// endGitExec ends the op beginGitExec began, once cmd has run and returned
+// err, with the process's own CPU time, peak memory and page faults.
+func endGitExec(ctx context.Context, op *wcprof.Op, cmd *exec.Cmd, err error) {
+	if op == nil {
+		return
+	}
+	if usage, ok := processUsage(cmd.ProcessState); ok {
+		wcprof.RecordUsage(ctx, op.ID(), wcprof.UsageScopeProcess, usage)
+	}
+	op.End(ProfStepOutcome(err))
+}
+
+// gitSubcommand returns the git subcommand in a command's argv, argv[0] being
+// the git binary: the first argument that no global option takes. An argument
+// that isn't a plain subcommand name is "other", so that a profile names no
+// more than a few dozen subcommands. It returns "" when argv has none.
+func gitSubcommand(argv []string) string {
+	for i := 1; i < len(argv); i++ {
+		switch arg := argv[i]; {
+		case arg == "-c" || arg == "-C" || arg == "--git-dir" || arg == "--work-tree":
+			// the option's value is the next argument
+			i++
+		case strings.HasPrefix(arg, "-"):
+		default:
+			if len(arg) > 24 || strings.Trim(arg, "abcdefghijklmnopqrstuvwxyz-") != "" {
+				return "other"
+			}
+			return arg
+		}
+	}
+	return ""
+}
+
+// processUsage is the reading of a process that has exited, from the kernel's
+// account of it and of the descendants it waited for, or false when there is
+// none (the process never started).
+func processUsage(state *os.ProcessState) (wcprof.Usage, bool) {
+	if state == nil {
+		return wcprof.Usage{}, false
+	}
+	usage := wcprof.Usage{
+		CPUUserUS:   state.UserTime().Microseconds(),
+		CPUSystemUS: state.SystemTime().Microseconds(),
+	}
+	if ru, ok := state.SysUsage().(*syscall.Rusage); ok && ru != nil {
+		// Maxrss is in kilobytes on Linux.
+		usage.MemPeakBytes = ru.Maxrss << 10
+		usage.MinorFaults = ru.Minflt
+		usage.MajorFaults = ru.Majflt
+	}
+	return usage, true
 }
