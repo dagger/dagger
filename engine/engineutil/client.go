@@ -80,7 +80,10 @@ type Opts struct {
 	DNSConfig           *oci.DNSConfig
 	ApparmorProfile     string
 	SELinux             bool
-	Entitlements        entitlements.Set
+	// SeccompAllowSyscalls lists system calls that containers' default
+	// seccomp profile allows in addition to its own.
+	SeccompAllowSyscalls []string
+	Entitlements         entitlements.Set
 	// OOMScoreAdj is every exec's OOM score, set so that the kernel kills an
 	// exec before the engine when memory runs out.
 	OOMScoreAdj int

@@ -48,6 +48,27 @@ type Config struct {
 
 	// State describes what becomes of the engine's state directory.
 	State StateConfig `json:"state,omitempty"`
+
+	// DNS configures the DNS server that the engine runs for its containers.
+	DNS *DNSConfig `json:"dns,omitempty"`
+}
+
+type DNSConfig struct {
+	// StrictOrder makes the engine's DNS server query the upstream name
+	// servers one at a time, in the order the engine's /etc/resolv.conf
+	// lists them, instead of preferring whichever answers fastest. It is
+	// enabled by default. Disable it where the first name server is slow or
+	// unreliable and the others can answer the same queries.
+	StrictOrder *bool `json:"strictOrder,omitempty" jsonschema:"default=true"`
+}
+
+// DNSStrictOrder reports whether the engine's DNS server queries its
+// upstream name servers in order.
+func (cfg Config) DNSStrictOrder() bool {
+	if cfg.DNS == nil || cfg.DNS.StrictOrder == nil {
+		return true
+	}
+	return *cfg.DNS.StrictOrder
 }
 
 type StateConfig struct {
@@ -327,4 +348,16 @@ type Security struct {
 	// Disabling this option ensures that dagger build containers do not run as
 	// privileged, and is a basic form of security hardening.
 	InsecureRootCapabilities *bool `json:"insecureRootCapabilities,omitempty"`
+
+	// Seccomp configures the seccomp profile of containers that run without
+	// insecureRootCapabilities.
+	Seccomp *SeccompConfig `json:"seccomp,omitempty"`
+}
+
+type SeccompConfig struct {
+	// AllowSyscalls lists system calls to allow in addition to those that
+	// the default seccomp profile allows, e.g.
+	// ["io_uring_setup", "io_uring_enter", "io_uring_register"]. The
+	// default profile is unchanged when it is empty.
+	AllowSyscalls []string `json:"allowSyscalls,omitempty"`
 }
