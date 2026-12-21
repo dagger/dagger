@@ -44,16 +44,20 @@ func keepTestKnown(t *testing.T, ctx context.Context, c *Cache, roots ...AnyResu
 	return known, firsts
 }
 
-// keepTestExport exports roots with the snapshot part of each selected row
-// selected, against known.
-func keepTestExport(t *testing.T, ctx context.Context, c *Cache, known *KnownRows, roots, selected []AnyResult) *ExportedValues {
-	t.Helper()
-	selection := ValueSelection{Roots: roots, Known: known}
-	for _, res := range selected {
-		selection.Outputs = append(selection.Outputs, SelectedValueOutput{Result: res, Address: PersistedPartAddress{Part: "snapshot"}})
+// keepTestParts selects the snapshot part of each of rows.
+func keepTestParts(rows ...AnyResult) []SelectedValueOutput {
+	var outputs []SelectedValueOutput
+	for _, res := range rows {
+		outputs = append(outputs, SelectedValueOutput{Result: res, Address: PersistedPartAddress{Part: "snapshot"}})
 	}
+	return outputs
+}
+
+// keepTestExport exports roots with outputs selected, against known.
+func keepTestExport(t *testing.T, ctx context.Context, c *Cache, known *KnownRows, roots []AnyResult, outputs []SelectedValueOutput) *ExportedValues {
+	t.Helper()
 	var values *ExportedValues
-	require.NoError(t, c.WithExportedValues(ctx, selection, config.RefConfig{Builds: config.LayerBuilds{Workers: 4}}, func(_ context.Context, v *ExportedValues) error {
+	require.NoError(t, c.WithExportedValues(ctx, ValueSelection{Roots: roots, Outputs: outputs, Known: known}, config.RefConfig{Builds: config.LayerBuilds{Workers: 4}}, func(_ context.Context, v *ExportedValues) error {
 		values = v
 		return nil
 	}))
@@ -64,7 +68,7 @@ func keepTestExport(t *testing.T, ctx context.Context, c *Cache, known *KnownRow
 // nothing in the bundle stands on, as an export does, and twice with every
 // known row: once leaving them out of the built bundle (KeepNeededBundleRows),
 // and once as it is. It returns the first, the second and the third.
-func keepTestBoth(t *testing.T, ctx context.Context, c *Cache, known *KnownRows, roots, selected []AnyResult) (kept, exact *ExportedValues, whole ValueBundle) {
+func keepTestBoth(t *testing.T, ctx context.Context, c *Cache, known *KnownRows, roots []AnyResult, selected []SelectedValueOutput) (kept, exact *ExportedValues, whole ValueBundle) {
 	t.Helper()
 	kept = keepTestExport(t, ctx, c, known, roots, selected)
 	c.testKeepEveryKnownRow = true
@@ -182,7 +186,7 @@ func TestExportReleasesTheRowsItLeavesOutBeforeItBuildsChains(t *testing.T) {
 		}
 	}
 
-	values := keepTestExport(t, ctx, c, known, []AnyResult{root}, []AnyResult{top})
+	values := keepTestExport(t, ctx, c, known, []AnyResult{root}, keepTestParts(top))
 	require.Equal(t, len(left), values.LeftOutHeld)
 	require.Len(t, values.Bundle.Values, len(kept))
 	require.Positive(t, began, "a chain began")
@@ -324,7 +328,7 @@ func TestExportLeavesOutKnownRowsAsTheBuiltBundleDoes(t *testing.T) {
 					}
 				}
 
-				kept, exact, whole := keepTestBoth(t, ctx, c, known, roots, selected)
+				kept, exact, whole := keepTestBoth(t, ctx, c, known, roots, keepTestParts(selected...))
 				require.Empty(t, kept.KeptEveryRow)
 				require.Equal(t, exact.LeftOutHeld, kept.LeftOutHeld)
 				require.Equal(t, exact.Bundle, kept.Bundle)
@@ -367,7 +371,7 @@ func TestExportKeepsAHeldRowOnASnapshotNoLayerIsBuiltAt(t *testing.T) {
 	known, firsts := keepTestKnown(t, ctx, c, root)
 	linkTestChange(c, topRow)
 
-	kept, exact, whole := keepTestBoth(t, ctx, c, known, []AnyResult{root}, []AnyResult{topRow})
+	kept, exact, whole := keepTestBoth(t, ctx, c, known, []AnyResult{root}, keepTestParts(topRow))
 	require.Nil(t, heldRowOf(exact.Bundle, e), "the bundle of the built chain leaves the row out")
 	require.NotNil(t, heldRowOf(kept.Bundle, e), "the export keeps it, as it can't tell")
 	require.Nil(t, heldRowOf(kept.Bundle, base), "nothing below it is kept")
@@ -399,7 +403,7 @@ func TestExportKeepsAHeldRowWhosePartADelegationServes(t *testing.T) {
 	known, firsts := keepTestKnown(t, ctx, c, root)
 	linkTestChange(c, topRow)
 
-	kept, exact, whole := keepTestBoth(t, ctx, c, known, []AnyResult{root}, []AnyResult{topRow})
+	kept, exact, whole := keepTestBoth(t, ctx, c, known, []AnyResult{root}, keepTestParts(topRow))
 	require.Len(t, exact.Bundle.Outputs, 2, "the top's, and p's, a prefix of its chain")
 	require.Nil(t, heldRowOf(exact.Bundle, child), "delegation serves its part")
 	require.NotNil(t, heldRowOf(kept.Bundle, child), "the export keeps it, as p's prefix isn't offered yet")
@@ -408,4 +412,66 @@ func TestExportKeepsAHeldRowWhosePartADelegationServes(t *testing.T) {
 	require.Equal(t, exact.LeftOutHeld-1, kept.LeftOutHeld, "one row more is kept")
 	requireLandsAs(t, firsts, kept.Bundle, exact.Bundle)
 	requireLandsAs(t, firsts, kept.Bundle, whole)
+}
+
+// A selected part on a row below the one it was selected on, reached through a
+// list's items, is in the bundle at the item's row, and the rows on its way
+// down, the list and its other item, are left out, though the export finds the
+// output by them: it finds it before it leaves them out. The bundle is the one
+// that left them out after.
+func TestExportLeavesOutTheRowsOnAnOutputsWayDown(t *testing.T) {
+	t.Parallel()
+	ctx, c, srv, _ := keepTestCache(t, map[string]*snapshots.ExportChain{"i1": captureReadsChain("i1")})
+	items := []AnyResult{
+		persistedListTestResult(t, ctx, c, srv, "way-item0", &heldPartTestValue{SnapshotID: "i0"}),
+		persistedListTestResult(t, ctx, c, srv, "way-item1", &heldPartTestValue{SnapshotID: "i1"}),
+	}
+	list := persistedListTestResult(t, ctx, c, srv, "way-list", DynamicResultArrayOutput{Elem: &heldPartTestValue{}, Values: items})
+	root := persistedListTestResult(t, ctx, c, srv, "way-root", String("root"))
+	transferTestDependency(c, ctx, root, list)
+	known, firsts := keepTestKnown(t, ctx, c, root)
+	path := PersistedPartAddress{OutputPath: PersistedRefPath{{Field: "items"}, {IsIndex: true, Index: 1}}, Part: "snapshot"}
+
+	kept, exact, whole := keepTestBoth(t, ctx, c, known, []AnyResult{root}, []SelectedValueOutput{{Result: list, Address: path}})
+	require.Len(t, kept.Bundle.Outputs, 1, "the item's part")
+	require.Equal(t, 2, kept.LeftOutHeld, "the list and the other item")
+	require.Nil(t, heldRowOf(kept.Bundle, list))
+	require.NotNil(t, heldRowOf(kept.Bundle, items[1]))
+	require.Equal(t, exact.LeftOutHeld, kept.LeftOutHeld)
+	require.Equal(t, exact.Bundle, kept.Bundle)
+	requireLandsAs(t, firsts, kept.Bundle, whole)
+}
+
+// A File whose content isn't its own exports its snapshot's whole chain, which
+// the plan names no snapshot of: a part on one of that chain's snapshots is no
+// prefix of it. The export plans the rows it keeps by the snapshots the plan
+// names, and so makes no output on such a part, whose row it may have left the
+// rows below out of. Here the root, a row in full with a part on the snapshot
+// "p", has a held row whose own closure the export left out below it; the
+// File's chain walks "p".
+func TestExportMakesNoPrefixOfAFileChainTheFallbackWalks(t *testing.T) {
+	t.Parallel()
+	fallback := captureReadsChain("p", "bin")
+	ctx, c, srv, mgr := keepTestCache(t, map[string]*snapshots.ExportChain{})
+	mgr.fileChains = map[string]*snapshots.ExportChain{"bin": fallback}
+	d := persistedListTestResult(t, ctx, c, srv, "fallback-d", String("d"))
+	n := persistedListTestResult(t, ctx, c, srv, "fallback-n", String("n"))
+	m := persistedListTestResult(t, ctx, c, srv, "fallback-m", String("m"))
+	file := persistedListTestResult(t, ctx, c, srv, "fallback-file", &heldPartTestValue{SnapshotID: "bin", File: "/pkg.test"})
+	root := persistedListTestResult(t, ctx, c, srv, "fallback-root", &heldPartTestValue{SnapshotID: "p"})
+	transferTestDependency(c, ctx, n, d)
+	transferTestDependency(c, ctx, m, n)
+	transferTestDependency(c, ctx, root, file)
+	transferTestDependency(c, ctx, root, m)
+	c.egraphMu.Lock()
+	d.cacheSharedResult().sessionResourceHandle = "socket"
+	c.egraphMu.Unlock()
+	known, _ := keepTestKnown(t, ctx, c, root)
+	linkTestChange(c, root)
+	linkTestChange(c, file)
+
+	kept, exact, _ := keepTestBoth(t, ctx, c, known, []AnyResult{root}, keepTestParts(file))
+	require.Len(t, kept.Bundle.Outputs, 1, "the File's own, and no prefix of the chain it falls back to")
+	require.Equal(t, 2, kept.LeftOutHeld, "n and d, below the held row m")
+	require.Equal(t, exact.Bundle, kept.Bundle)
 }
