@@ -40,6 +40,7 @@ func (c *Cache) importPersistedState(ctx context.Context) error {
 		resultDepRows           []persistdb.MirrorResultDep
 		resultSnapshotRows      []persistdb.MirrorResultSnapshotLink
 		snapshotContentRows     []persistdb.MirrorSnapshotContentLink
+		snapshotDescriptionRows []persistdb.MirrorSnapshotDescription
 		snapshotContentHashRows []persistdb.MirrorSnapshotContentHash
 		importedLayerBlobRows   []persistdb.MirrorImportedLayerBlobIndex
 		importedLayerDiffRows   []persistdb.MirrorImportedLayerDiffIndex
@@ -63,6 +64,7 @@ func (c *Cache) importPersistedState(ctx context.Context) error {
 	listMirrorRows(lists, listCtx, "result_deps", &resultDepRows, c.pdb.ListMirrorResultDeps)
 	listMirrorRows(lists, listCtx, "result_snapshot_links", &resultSnapshotRows, c.pdb.ListMirrorResultSnapshotLinks)
 	listMirrorRows(lists, listCtx, "snapshot_content_links", &snapshotContentRows, c.pdb.ListMirrorSnapshotContentLinks)
+	listMirrorRows(lists, listCtx, "snapshot_descriptions", &snapshotDescriptionRows, c.pdb.ListMirrorSnapshotDescriptions)
 	listMirrorRows(lists, listCtx, "snapshot_content_hashes", &snapshotContentHashRows, c.pdb.ListMirrorSnapshotContentHashes)
 	listMirrorRows(lists, listCtx, "imported_layer_blob_index", &importedLayerBlobRows, c.pdb.ListMirrorImportedLayerBlobIndex)
 	listMirrorRows(lists, listCtx, "imported_layer_diff_index", &importedLayerDiffRows, c.pdb.ListMirrorImportedLayerDiffIndex)
@@ -648,10 +650,17 @@ func (c *Cache) importPersistedState(ctx context.Context) error {
 
 	if c.snapshotManager != nil {
 		rows := bkcache.PersistentMetadataRows{
+			Descriptions:    make([]bkcache.SnapshotDescriptionRow, 0, len(snapshotDescriptionRows)),
 			ContentHashes:   make([]bkcache.SnapshotContentHashRow, 0, len(snapshotContentHashRows)),
 			SnapshotContent: make([]bkcache.SnapshotContentRow, 0, len(snapshotContentRows)),
 			ImportedByBlob:  make([]bkcache.ImportedLayerBlobRow, 0, len(importedLayerBlobRows)),
 			ImportedByDiff:  make([]bkcache.ImportedLayerDiffRow, 0, len(importedLayerDiffRows)),
+		}
+		for _, row := range snapshotDescriptionRows {
+			rows.Descriptions = append(rows.Descriptions, bkcache.SnapshotDescriptionRow{
+				SnapshotID:  row.SnapshotID,
+				Description: row.Description,
+			})
 		}
 		for _, row := range snapshotContentHashRows {
 			rows.ContentHashes = append(rows.ContentHashes, bkcache.SnapshotContentHashRow{

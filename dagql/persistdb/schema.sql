@@ -123,6 +123,11 @@ CREATE TABLE IF NOT EXISTS snapshot_content_links (
     PRIMARY KEY(snapshot_id, digest)
 ) STRICT, WITHOUT ROWID;
 
+CREATE TABLE IF NOT EXISTS snapshot_descriptions (
+    snapshot_id TEXT PRIMARY KEY,
+    description TEXT NOT NULL
+) STRICT, WITHOUT ROWID;
+
 CREATE TABLE IF NOT EXISTS snapshot_content_hashes (
     snapshot_id TEXT PRIMARY KEY,
     data BLOB NOT NULL

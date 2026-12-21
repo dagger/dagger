@@ -320,6 +320,9 @@ func TestCachePersistenceImportHydratesSnapshotMetadataAndSyncsOwnerLeases(t *te
 	dbPath := filepath.Join(t.TempDir(), "cache.db")
 	cacheA, err := NewCache(ctx, dbPath, &fakeSnapshotManager{
 		persistentRows: bkcache.PersistentMetadataRows{
+			Descriptions: []bkcache.SnapshotDescriptionRow{{
+				SnapshotID: "snapshot-a", Description: "RUN echo hello",
+			}},
 			ContentHashes: []bkcache.SnapshotContentHashRow{{
 				SnapshotID: "snapshot-a",
 				Data:       []byte("serialized\x00imported hash records"),
@@ -366,6 +369,9 @@ func TestCachePersistenceImportHydratesSnapshotMetadataAndSyncsOwnerLeases(t *te
 	assert.DeepEqual(t, snapshotManagerB.loadedRows.SnapshotContent, []bkcache.SnapshotContentRow{{
 		SnapshotID: "snapshot-a",
 		Digest:     "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+	}})
+	assert.DeepEqual(t, snapshotManagerB.loadedRows.Descriptions, []bkcache.SnapshotDescriptionRow{{
+		SnapshotID: "snapshot-a", Description: "RUN echo hello",
 	}})
 	assert.DeepEqual(t, snapshotManagerB.loadedRows.ContentHashes, []bkcache.SnapshotContentHashRow{{
 		SnapshotID: "snapshot-a",

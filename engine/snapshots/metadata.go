@@ -239,6 +239,9 @@ func (cm *snapshotManager) ForgetCollectedSnapshots(ctx context.Context) error {
 	for id := range cm.records {
 		candidates[id] = struct{}{}
 	}
+	for id := range cm.pendingDescriptions {
+		candidates[id] = struct{}{}
+	}
 	for id := range cm.snapshotContentDigests {
 		candidates[id] = struct{}{}
 	}
@@ -291,6 +294,7 @@ func (cm *snapshotManager) ForgetCollectedSnapshots(ctx context.Context) error {
 		if _, ok := existing[id]; ok {
 			continue
 		}
+		cm.deletePendingDescriptionLocked(id)
 		cm.forgetContentLocked(id)
 		if rec, ok := cm.records[id]; ok {
 			if rec.mutable && rec.locked {
@@ -756,7 +760,13 @@ func (md *cacheMetadata) ClearValueAndIndex(key string, index string) error {
 }
 
 func (md *cacheMetadata) GetString(key string) string {
-	v := md.Get(key)
+	md.store.mu.RLock()
+	defer md.store.mu.RUnlock()
+	return md.getStringLocked(key)
+}
+
+func (md *cacheMetadata) getStringLocked(key string) string {
+	v := md.values[key]
 	if v == nil {
 		return ""
 	}

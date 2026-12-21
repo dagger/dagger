@@ -116,6 +116,7 @@ type persistStateSnapshot struct {
 	goneTerms             []int64
 	goneClasses           []int64
 	snapshotContentLinks  []persistdb.MirrorSnapshotContentLink
+	snapshotDescriptions  []persistdb.MirrorSnapshotDescription
 	snapshotContentHashes []persistdb.MirrorSnapshotContentHash
 	importedLayerByBlob   []persistdb.MirrorImportedLayerBlobIndex
 	importedLayerByDiff   []persistdb.MirrorImportedLayerDiffIndex

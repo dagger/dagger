@@ -101,6 +101,11 @@ type MirrorSnapshotContentLink struct {
 	Digest     string
 }
 
+type MirrorSnapshotDescription struct {
+	SnapshotID  string
+	Description string
+}
+
 type MirrorSnapshotContentHash struct {
 	SnapshotID string
 	Data       []byte
@@ -136,6 +141,7 @@ const (
 	mirrorInsertPersistedEdge
 	mirrorInsertResultSnapshotLink
 	mirrorInsertSnapshotContentLink
+	mirrorInsertSnapshotDescription
 	mirrorInsertSnapshotContentHash
 	mirrorInsertImportedLayerBlobIndex
 	mirrorInsertImportedLayerDiffIndex
@@ -168,6 +174,7 @@ var mirrorWriteSQL = [mirrorWrites]string{
 	mirrorInsertPersistedEdge:          insertMirrorPersistedEdge,
 	mirrorInsertResultSnapshotLink:     insertMirrorResultSnapshotLink,
 	mirrorInsertSnapshotContentLink:    insertMirrorSnapshotContentLink,
+	mirrorInsertSnapshotDescription:    insertMirrorSnapshotDescription,
 	mirrorInsertSnapshotContentHash:    insertMirrorSnapshotContentHash,
 	mirrorInsertImportedLayerBlobIndex: insertMirrorImportedLayerBlobIndex,
 	mirrorInsertImportedLayerDiffIndex: insertMirrorImportedLayerDiffIndex,
@@ -218,13 +225,14 @@ func (q *Queries) execWrite(ctx context.Context, which mirrorWrite, args ...any)
 
 // ClearMirrorSnapshotMetadata deletes the rows of an engine's snapshot
 // metadata, which a save writes whole (snapshot_content_links,
-// snapshot_content_hashes and the imported layer indexes). A blob-backed
+// snapshot_descriptions, snapshot_content_hashes and the imported layer indexes). A blob-backed
 // cache has none.
 func (q *Queries) ClearMirrorSnapshotMetadata(ctx context.Context) error {
 	for _, stmt := range []string{
 		`DELETE FROM imported_layer_diff_index`,
 		`DELETE FROM imported_layer_blob_index`,
 		`DELETE FROM snapshot_content_links`,
+		`DELETE FROM snapshot_descriptions`,
 		`DELETE FROM snapshot_content_hashes`,
 	} {
 		if _, err := q.exec(ctx, nil, stmt); err != nil {
@@ -424,6 +432,14 @@ INSERT INTO snapshot_content_links (snapshot_id, digest) VALUES (?, ?)
 
 func (q *Queries) InsertMirrorSnapshotContentLink(ctx context.Context, arg MirrorSnapshotContentLink) error {
 	return q.execWrite(ctx, mirrorInsertSnapshotContentLink, arg.SnapshotID, arg.Digest)
+}
+
+const insertMirrorSnapshotDescription = `
+INSERT INTO snapshot_descriptions (snapshot_id, description) VALUES (?, ?)
+`
+
+func (q *Queries) InsertMirrorSnapshotDescription(ctx context.Context, arg MirrorSnapshotDescription) error {
+	return q.execWrite(ctx, mirrorInsertSnapshotDescription, arg.SnapshotID, arg.Description)
 }
 
 const insertMirrorSnapshotContentHash = `
@@ -700,6 +716,25 @@ func (q *Queries) ListMirrorResultSnapshotLinks(ctx context.Context) ([]MirrorRe
 	for rows.Next() {
 		var row MirrorResultSnapshotLink
 		if err := rows.Scan(&row.ResultID, &row.RefKey, &row.Role, &row.OutputPath); err != nil {
+			return nil, err
+		}
+		out = append(out, row)
+	}
+	return out, rows.Err()
+}
+
+const listMirrorSnapshotDescriptions = `SELECT snapshot_id, description FROM snapshot_descriptions`
+
+func (q *Queries) ListMirrorSnapshotDescriptions(ctx context.Context) ([]MirrorSnapshotDescription, error) {
+	rows, err := q.db.QueryContext(ctx, listMirrorSnapshotDescriptions)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []MirrorSnapshotDescription
+	for rows.Next() {
+		var row MirrorSnapshotDescription
+		if err := rows.Scan(&row.SnapshotID, &row.Description); err != nil {
 			return nil, err
 		}
 		out = append(out, row)
