@@ -1,0 +1,29 @@
+dang = "2.5"
+
+[imports]
+
+[imports.Dagger]
+dagger = "v1.0.0-beta.34"
+
+[imports.Dagger.modules]
+
+[imports.Dagger.modules.codegen]
+source = "../../../cmd/codegen"
+
+[imports.Dagger.modules.core-codegen]
+source = "github.com/dagger/go-sdk/helpers/core-codegen@91f1b1a12bff720789ab2d7ed7183df61d2376f6"
+
+[imports.Dagger.modules.engine-dev]
+source = "../engine-dev"
+
+[imports.Dagger.modules.engine-schema]
+source = "../engine-schema"
+
+[imports.Dagger.modules.engine-tests]
+source = "../engine-tests"
+
+[imports.Dagger.modules.git-releaser]
+source = "../../../modules/git-releaser"
+
+[imports.Dagger.modules.go]
+source = "github.com/dagger/go@v0.7.0"

@@ -1,0 +1,11 @@
+dang = "2.5"
+
+[imports]
+
+[imports.Dagger]
+dagger = "v1.0.0-beta.34"
+
+[imports.Dagger.modules]
+
+[imports.Dagger.modules.alpine]
+source = "github.com/dagger/alpine@f1e5587f2693e89e50da7b279b9c2fdfcfea2900"

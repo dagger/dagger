@@ -1,0 +1,20 @@
+dang = "2.5"
+
+[imports]
+
+[imports.Dagger]
+dagger = "v1.0.0-beta.34"
+
+[imports.Dagger.modules]
+
+[imports.Dagger.modules.codegen]
+source = "../../../cmd/codegen"
+
+[imports.Dagger.modules.engine-dev]
+source = "../engine-dev"
+
+[imports.Dagger.modules.engine-schema]
+source = "../engine-schema"
+
+[imports.Dagger.modules.typescript-client-codegen]
+source = "github.com/dagger/typescript-sdk/helpers/codegen@v1.8.0"

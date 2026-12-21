@@ -1,13 +1,1 @@
 name = "test-split"
-engineVersion = "v0.21.9"
-
-[runtime]
-source = "dang"
-
-[[dependencies]]
-name = "changie"
-source = "../changie"
-
-[[dependencies]]
-name = "engine-tests"
-source = "../engine-tests"
