@@ -30,12 +30,16 @@ func (sr *immutableRef) ExportChain(ctx context.Context, refCfg config.RefConfig
 }
 
 // ChainSnapshotIDs are the snapshots ExportChain walks for the ref, root
-// first, as exportChains plans them (chainSnapshotIDs).
+// first, as exportChains plans them (chainSnapshotIDs), but for a scratch
+// root, which the chain maps to no layers at all and many parts hold.
 func (sr *immutableRef) ChainSnapshotIDs(ctx context.Context) ([]string, error) {
 	if sr == nil {
 		return nil, nil
 	}
 	ids, _, err := sr.cm.chainSnapshotIDs(ctx, sr.SnapshotID())
+	if len(ids) > 0 && isScratchSnapshotID(ids[0]) {
+		ids = ids[1:]
+	}
 	return ids, err
 }
 

@@ -2,7 +2,6 @@ package snapshots_test
 
 import (
 	"context"
-	"maps"
 	"slices"
 	"testing"
 
@@ -13,7 +12,8 @@ import (
 
 // ChainSnapshotIDs names, before anything is exported, the snapshots the
 // export walks: root first, and the same ones that ExportChain maps to their
-// prefixes, a scratch root and an empty root that adds no layer among them.
+// prefixes, but for a scratch root, which maps to none and no part needs
+// named. An empty root that adds no layer is named, as its prefix is none.
 func TestChainSnapshotIDsAreTheSnapshotsAnExportWalks(t *testing.T) {
 	t.Parallel()
 	for _, root := range []string{"absent", "scratch", "empty"} {
@@ -35,7 +35,7 @@ func TestChainSnapshotIDsAreTheSnapshotsAnExportWalks(t *testing.T) {
 			ab, _ := store.Build(t, a, "b.txt", "second")
 
 			want := []string{a.SnapshotID(), ab.SnapshotID()}
-			if parent != nil {
+			if parent != nil && root != "scratch" {
 				want = slices.Insert(want, 0, parent.SnapshotID())
 			}
 			ids, err := ab.ChainSnapshotIDs(ctx)
@@ -43,7 +43,15 @@ func TestChainSnapshotIDsAreTheSnapshotsAnExportWalks(t *testing.T) {
 			require.Equal(t, want, ids, "the snapshots of the chain, root first")
 
 			chain := exportChain(t, ab)
-			require.ElementsMatch(t, ids, slices.Collect(maps.Keys(chain.Prefixes)), "the snapshots the export maps to a prefix")
+			for id, layers := range chain.Prefixes {
+				if !slices.Contains(ids, id) {
+					require.Zero(t, layers, "snapshot %s maps to a prefix of layers but isn't named", id)
+				}
+			}
+			for _, id := range ids {
+				_, ok := chain.Prefixes[id]
+				require.True(t, ok, "snapshot %s is named but the export maps it to no prefix", id)
+			}
 		})
 	}
 }
