@@ -375,7 +375,7 @@ type MemoryCake {
   demo15213(
     ref: String! = "main",
     env: [String!]! = [],
-  ): Measurement! @cache(policy: FunctionCachePolicy.PerSession) {
+  ): Measurement! @cache(policy: FunctionCachePolicy.PER_SESSION) {
     measure(pr: "15213", ref: ref, env: env)
   }
 
@@ -389,7 +389,7 @@ type MemoryCake {
   demo15202(
     ref: String! = "main",
     env: [String!]! = [],
-  ): Measurement! @cache(policy: FunctionCachePolicy.PerSession) {
+  ): Measurement! @cache(policy: FunctionCachePolicy.PER_SESSION) {
     measure(pr: "15202", ref: ref, env: env)
   }
 
@@ -403,7 +403,7 @@ type MemoryCake {
   demo15215(
     ref: String! = "main",
     env: [String!]! = [],
-  ): Measurement! @cache(policy: FunctionCachePolicy.PerSession) {
+  ): Measurement! @cache(policy: FunctionCachePolicy.PER_SESSION) {
     measure(pr: "15215", ref: ref, env: env)
   }
 
@@ -416,7 +416,7 @@ type MemoryCake {
   demo15216(
     ref: String! = "main",
     env: [String!]! = [],
-  ): Measurement! @cache(policy: FunctionCachePolicy.PerSession) {
+  ): Measurement! @cache(policy: FunctionCachePolicy.PER_SESSION) {
     measure(pr: "15216", ref: ref, env: env)
   }
 
@@ -430,7 +430,7 @@ type MemoryCake {
   demo15223(
     ref: String! = "main",
     env: [String!]! = [],
-  ): Measurement! @cache(policy: FunctionCachePolicy.PerSession) {
+  ): Measurement! @cache(policy: FunctionCachePolicy.PER_SESSION) {
     measure(pr: "15223", ref: ref, env: env)
   }
 
@@ -443,7 +443,7 @@ type MemoryCake {
   demo15224(
     ref: String! = "main",
     env: [String!]! = [],
-  ): Measurement! @cache(policy: FunctionCachePolicy.PerSession) {
+  ): Measurement! @cache(policy: FunctionCachePolicy.PER_SESSION) {
     measure(pr: "15224", ref: ref, env: env)
   }
 
@@ -457,7 +457,7 @@ type MemoryCake {
   demo15226(
     ref: String! = "main",
     env: [String!]! = [],
-  ): Measurement! @cache(policy: FunctionCachePolicy.PerSession) {
+  ): Measurement! @cache(policy: FunctionCachePolicy.PER_SESSION) {
     measure(pr: "15226", ref: ref, env: env)
   }
 
@@ -473,7 +473,7 @@ type MemoryCake {
   demo15212(
     ref: String! = "main",
     env: [String!]! = [],
-  ): Measurement! @cache(policy: FunctionCachePolicy.PerSession) {
+  ): Measurement! @cache(policy: FunctionCachePolicy.PER_SESSION) {
     measure(pr: "15212", ref: ref, env: env)
   }
 
@@ -488,7 +488,7 @@ type MemoryCake {
   demo15232(
     ref: String! = "main",
     env: [String!]! = [],
-  ): Measurement! @cache(policy: FunctionCachePolicy.PerSession) {
+  ): Measurement! @cache(policy: FunctionCachePolicy.PER_SESSION) {
     measure(pr: "15232", ref: ref, env: env)
   }
 
@@ -502,7 +502,7 @@ type MemoryCake {
   demo15220(
     ref: String! = "main",
     env: [String!]! = [],
-  ): Measurement! @cache(policy: FunctionCachePolicy.PerSession) {
+  ): Measurement! @cache(policy: FunctionCachePolicy.PER_SESSION) {
     measure(pr: "15220", ref: ref, env: env)
   }
 
@@ -516,7 +516,7 @@ type MemoryCake {
   demo15221(
     ref: String! = "main",
     env: [String!]! = [],
-  ): Measurement! @cache(policy: FunctionCachePolicy.PerSession) {
+  ): Measurement! @cache(policy: FunctionCachePolicy.PER_SESSION) {
     measure(pr: "15221", ref: ref, env: env)
   }
 
@@ -533,7 +533,7 @@ type MemoryCake {
   tracePeaks(
     ref: String! = "main",
     env: [String!]! = [],
-  ): String! @cache(policy: FunctionCachePolicy.Never) {
+  ): String! @cache(policy: FunctionCachePolicy.NEVER) {
     traceRun(ref, env)[0] ?? ""
   }
 
@@ -544,7 +544,7 @@ type MemoryCake {
   tracePeaksJson(
     ref: String! = "main",
     env: [String!]! = [],
-  ): String! @cache(policy: FunctionCachePolicy.Never) {
+  ): String! @cache(policy: FunctionCachePolicy.NEVER) {
     traceRun(ref, env)[1] ?? ""
   }
 
@@ -561,7 +561,7 @@ type MemoryCake {
   demo15227(
     ref: String! = "main",
     env: [String!]! = [],
-  ): Measurement! @cache(policy: FunctionCachePolicy.PerSession) {
+  ): Measurement! @cache(policy: FunctionCachePolicy.PER_SESSION) {
     measure(pr: "15227", ref: ref, env: env)
   }
 
@@ -577,7 +577,7 @@ type MemoryCake {
   demo15228(
     ref: String! = "main",
     env: [String!]! = [],
-  ): Measurement! @cache(policy: FunctionCachePolicy.PerSession) {
+  ): Measurement! @cache(policy: FunctionCachePolicy.PER_SESSION) {
     measure(pr: "15228", ref: ref, env: env)
   }
 
@@ -592,7 +592,7 @@ type MemoryCake {
   demo15229(
     ref: String! = "main",
     env: [String!]! = [],
-  ): Measurement! @cache(policy: FunctionCachePolicy.PerSession) {
+  ): Measurement! @cache(policy: FunctionCachePolicy.PER_SESSION) {
     measure(pr: "15229", ref: ref, env: env)
   }
 
@@ -617,7 +617,7 @@ type MemoryCake {
   demoSearch(
     ref: String! = "main",
     env: [String!]! = [],
-  ): Measurement! @cache(policy: FunctionCachePolicy.PerSession) {
+  ): Measurement! @cache(policy: FunctionCachePolicy.PER_SESSION) {
     measure(pr: "search", ref: ref, env: env)
   }
 
@@ -641,7 +641,7 @@ type MemoryCake {
     PR numbers of the demos to run; empty runs them all.
     """
     prs: [String!]! = [],
-  ): String! @cache(policy: FunctionCachePolicy.Never) {
+  ): String! @cache(policy: FunctionCachePolicy.NEVER) {
     let selected = if (prs.isEmpty) {
       demos
     } else {
@@ -669,7 +669,7 @@ type MemoryCake {
     after: String!,
     prs: [String!]! = [],
     traces: Boolean! = false,
-  ): String! @cache(policy: FunctionCachePolicy.Never) {
+  ): String! @cache(policy: FunctionCachePolicy.NEVER) {
     let selected = if (prs.isEmpty) {
       demos
     } else {
@@ -701,7 +701,7 @@ type MemoryCake {
     taking the heap.
     """
     settle: Int! = 10,
-  ): Measurement! @cache(policy: FunctionCachePolicy.PerSession) {
+  ): Measurement! @cache(policy: FunctionCachePolicy.PER_SESSION) {
     let demo = demos.find { d => d.pr == pr }
     if (demo == null) {
       raise "memory-cake: no demo for PR " + pr + " (demos: " + demos.map { d => d.pr }.join(", ") + ")"
@@ -744,7 +744,7 @@ type MemoryCake {
     cli: Boolean! = false,
     env: [String!]! = [],
     settle: Int! = 10,
-  ): Measurement! @cache(policy: FunctionCachePolicy.PerSession) {
+  ): Measurement! @cache(policy: FunctionCachePolicy.PER_SESSION) {
     let eng = buildEngine(ref)
     let scripts = currentModule.source.directory(".").filter(include: ["driver.sh", "session.sh"])
     let base = eng.client
@@ -813,7 +813,7 @@ type MemoryCake {
   container. The service starts when the client first runs, with its own
   state volume. Cached for the session, like the measurements.
   """
-  engine(ref: String! = "main"): Engine! @cache(policy: FunctionCachePolicy.PerSession) {
+  engine(ref: String! = "main"): Engine! @cache(policy: FunctionCachePolicy.PER_SESSION) {
     buildEngine(ref)
   }
 

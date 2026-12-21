@@ -176,7 +176,7 @@ type EngineLab {
   """
   start(
     source: Workspace!,
-  ): EngineLab! @cache(policy: FunctionCachePolicy.Never) {
+  ): EngineLab! @cache(policy: FunctionCachePolicy.NEVER) {
     # @cache(Never): starting a service is a side effect that must actually run
     # every invocation, not be served stale from the dagql session cache.
     if (engine != null) {
@@ -239,7 +239,7 @@ type EngineLab {
   """
   restart(
     source: Workspace!,
-  ): EngineLab! @cache(policy: FunctionCachePolicy.Never) {
+  ): EngineLab! @cache(policy: FunctionCachePolicy.NEVER) {
     start(source: source)
   }
 
@@ -258,7 +258,7 @@ type EngineLab {
   }
 
   # NOTE: every tool that talks to the live engine MUST be
-  # @cache(policy: FunctionCachePolicy.Never). Without it, dagql memoizes the
+  # @cache(policy: FunctionCachePolicy.NEVER). Without it, dagql memoizes the
   # function result by (object id + field + args) across tool-call queries in
   # the session, so a repeated call would reuse the first call's output
   # instead of re-running. The nonce env var busts the exec cache underneath
@@ -270,7 +270,7 @@ type EngineLab {
   dagger(
     source: Workspace!,
     args: [String!]!,
-  ): Void @cache(policy: FunctionCachePolicy.Never) {
+  ): Void @cache(policy: FunctionCachePolicy.NEVER) {
     if (engine == null) {
       print("No engine session. Call the engine-lab start tool first.")
       return null
@@ -291,7 +291,7 @@ type EngineLab {
   query(
     source: Workspace!,
     graphql: String!,
-  ): Void @cache(policy: FunctionCachePolicy.Never) {
+  ): Void @cache(policy: FunctionCachePolicy.NEVER) {
     if (engine == null) {
       print("No engine session. Call the engine-lab start tool first.")
       return null
@@ -314,7 +314,7 @@ type EngineLab {
   """
   debugGet(
     path: String! = "/debug/pprof/",
-  ): String! @cache(policy: FunctionCachePolicy.Never) {
+  ): String! @cache(policy: FunctionCachePolicy.NEVER) {
     if (engine == null) {
       return "No engine session. Call the engine-lab start tool first."
     }
@@ -340,7 +340,7 @@ type EngineLab {
     jq filter expression to apply to the response
     """
     filter: String! = ".",
-  ): String! @cache(policy: FunctionCachePolicy.Never) {
+  ): String! @cache(policy: FunctionCachePolicy.NEVER) {
     if (engine == null) {
       return "No engine session. Call the engine-lab start tool first."
     }
@@ -392,7 +392,7 @@ type EngineLab {
     under this name, e.g. "before" or "after" ("" = don't profile).
     """
     wcprofCapture: String! = "",
-  ): EngineLab! @cache(policy: FunctionCachePolicy.Never) {
+  ): EngineLab! @cache(policy: FunctionCachePolicy.NEVER) {
     # NOTE: engine-tests' test() and testProfile() are +cache="session" on its
     # side, so an identical re-run in one session may be served from the
     # session cache; an edit to what the engine is built from or to the tests
@@ -478,7 +478,7 @@ type EngineLab {
     Keep at most this many lines of output (0 = unlimited).
     """
     limit: Int! = 300,
-  ): String! @cache(policy: FunctionCachePolicy.Never) {
+  ): String! @cache(policy: FunctionCachePolicy.NEVER) {
     let args: [String!]! = []
     if (stats) { args += ["-stats"] }
     if (tree) { args += ["-tree"] }
@@ -512,7 +512,7 @@ type EngineLab {
   """
   wcprofEnable(
     on: Boolean! = true,
-  ): String! @cache(policy: FunctionCachePolicy.Never) {
+  ): String! @cache(policy: FunctionCachePolicy.NEVER) {
     if (engine == null) {
       return "No engine session. Call the engine-lab start tool first."
     }
@@ -551,7 +551,7 @@ type EngineLab {
     Name to keep the capture under, e.g. "before" or "after".
     """
     name: String! = "default",
-  ): EngineLab! @cache(policy: FunctionCachePolicy.Never) {
+  ): EngineLab! @cache(policy: FunctionCachePolicy.NEVER) {
     if (engine == null) {
       print("No engine session. Call the engine-lab start tool first.")
       return self
@@ -624,7 +624,7 @@ type EngineLab {
     one between engines running at once.
     """
     stateVolume: String! = "",
-  ): EngineLab! @cache(policy: FunctionCachePolicy.PerSession) {
+  ): EngineLab! @cache(policy: FunctionCachePolicy.PER_SESSION) {
     let volume = if (stateVolume == "") {
       "engine-lab-profile-state-" + Random.string
     } else {
@@ -914,7 +914,7 @@ type EngineLab {
     Keep at most this many lines of output (0 = unlimited).
     """
     limit: Int! = 200,
-  ): String! @cache(policy: FunctionCachePolicy.Never) {
+  ): String! @cache(policy: FunctionCachePolicy.NEVER) {
     if (wcprofDumps.isEmpty) {
       return "No wcprof capture yet. Call wcprofEnable, reproduce the workload, then wcprofCapture."
     }
@@ -1022,7 +1022,7 @@ type EngineLab {
   """
   Stop the engine session and release the underlying service.
   """
-  stop: Dagger.EngineLab! @cache(policy: FunctionCachePolicy.Never) {
+  stop: Dagger.EngineLab! @cache(policy: FunctionCachePolicy.NEVER) {
     if (engine != null) {
       engine.stop
       print("Stopped engine service")

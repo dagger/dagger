@@ -1,7 +1,7 @@
 {
   "version": 1,
   "files": {
-    "dagger.gen.go": "40a9d9dcf1c134c2cb75da4dfd7d0e6ad8e8888df01eb45ff673cfa3daa25ffa",
+    "dagger.gen.go": "c8f85b484e23d41b45e4892490efa00ddfbb07363ea32164f94ace30671a95e6",
     "pytest.gen.go": "c63f2eea39a05fd5c8de11c4a52cf7d9a484cf11bb2a3822a94504d755850ea0"
   }
 }

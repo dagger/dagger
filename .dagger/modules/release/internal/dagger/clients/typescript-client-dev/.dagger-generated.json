@@ -1,7 +1,7 @@
 {
   "version": 1,
   "files": {
-    "dagger.gen.go": "f7fd4d82462522801309609be087e4d67d468f6fee834fb90e757c3a6e692c6f",
-    "typescript-client-dev.gen.go": "929e4fd48c62f0b1a0f257ccdaa172f3c24eefcfe09a20556b78e96a8aa39532"
+    "dagger.gen.go": "def6edb8a7d78ac9f041762e2d905cd624407960ffc4f034566a39ef8cee054a",
+    "typescript-client-dev.gen.go": "6f5df81c543ca9f2e3c91d8811e1b33a5fff2e89b7c6fa63181a003e180e4b03"
   }
 }

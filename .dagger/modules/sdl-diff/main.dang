@@ -29,7 +29,7 @@ type SdlDiff {
   detected before publishing. Publishing edits GitHub: only do so when asked
   to update/open the PR. No code from the remote PR is executed.
   """
-  @cache(policy: FunctionCachePolicy.Never)
+  @cache(policy: FunctionCachePolicy.NEVER)
   updateSchemaDiff(
     ws: Workspace!,
     """Full https://github.com/OWNER/REPO/pull/NUMBER URL."""

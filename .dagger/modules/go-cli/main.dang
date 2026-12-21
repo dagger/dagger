@@ -23,7 +23,7 @@ type GoCli {
   """
   Run a `go` command and keep its changes.
   """
-  @cache(policy: FunctionCachePolicy.Never)
+  @cache(policy: FunctionCachePolicy.NEVER)
   go(
     ws: Workspace!,
     """

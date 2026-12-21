@@ -1,0 +1,17 @@
+dang = "2.5"
+
+[imports]
+
+[imports.Dagger]
+dagger = "v1.0.0-beta.34"
+
+[imports.Dagger.modules]
+
+[imports.Dagger.modules.engine-dev]
+source = "../engine-dev"
+
+[imports.Dagger.modules.engine-schema]
+source = "../engine-schema"
+
+[imports.Dagger.modules.java-sdk]
+source = "github.com/dagger/java-sdk@201d6aaf1decd10daacdaf4885d5e02f40dad754"

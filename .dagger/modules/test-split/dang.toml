@@ -1,0 +1,14 @@
+dang = "2.5"
+
+[imports]
+
+[imports.Dagger]
+dagger = "v1.0.0-beta.34"
+
+[imports.Dagger.modules]
+
+[imports.Dagger.modules.changie]
+source = "../changie"
+
+[imports.Dagger.modules.engine-tests]
+source = "../engine-tests"

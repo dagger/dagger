@@ -101,7 +101,7 @@ type McpLab {
     Port the bridge's HTTP server listens on inside the container.
     """
     port: Int! = defaultPort,
-  ): McpLab! @cache(policy: FunctionCachePolicy.Never) {
+  ): McpLab! @cache(policy: FunctionCachePolicy.NEVER) {
     # @cache(Never): starting a service is a side effect that must actually run
     # every invocation, not be served stale from the dagql session cache.
     if (service != null) {
@@ -177,13 +177,13 @@ type McpLab {
   }
 
   # NOTE: every tool that talks to the live session MUST be
-  # @cache(policy: FunctionCachePolicy.Never), and the nonce env var busts the
+  # @cache(policy: FunctionCachePolicy.NEVER), and the nonce env var busts the
   # exec cache underneath — same reasoning as tui-qa.
   """
   List the MCP session's tools exactly as a model would see them: names,
   descriptions, and input schemas, verbatim from tools/list.
   """
-  tools: String! @cache(policy: FunctionCachePolicy.Never) {
+  tools: String! @cache(policy: FunctionCachePolicy.NEVER) {
     get("/tools")
   }
 
@@ -196,17 +196,17 @@ type McpLab {
   call(
     name: String!,
     argsJson: String! = "{}",
-  ): String! @cache(policy: FunctionCachePolicy.Never) {
+  ): String! @cache(policy: FunctionCachePolicy.NEVER) {
     post("/call", "{\"name\":\"" + name + "\",\"arguments\":" + argsJson + "}")
   }
 
   # A self-call (`mcpLab`) yields the module's own type as it lives in the
-  # runtime schema — a Dagger.McpLab, which carries a GraphQL id and
+  # runtime schema — a Dagger.MCPLab, which carries a GraphQL id and
   # implements Node.
   """
   Stop the MCP session and release the underlying service.
   """
-  stop: Dagger.McpLab! @cache(policy: FunctionCachePolicy.Never) {
+  stop: Dagger.MCPLab! @cache(policy: FunctionCachePolicy.NEVER) {
     if (service != null) {
       service.stop
       print("Stopped MCP session")

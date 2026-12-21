@@ -73,7 +73,7 @@ type RubyClientDev {
   checked before anything is pushed. A gem the registry has is skipped, so a
   release that failed between the two pushes can run again.
   """
-  let publishScript: String! = """
+  let publishScript: String! = '''
 set -eu
 : "${GEM_HOST_API_KEY:?the RubyGems API key is empty}"
 for name in dagger-sdk dagger-clients-core; do
@@ -84,5 +84,5 @@ for name in dagger-sdk dagger-clients-core; do
     *) echo "$name $VERSION: RubyGems answered $status" >&2; exit 1 ;;
   esac
 done
-"""
+'''
 }
