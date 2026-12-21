@@ -1,8 +1,10 @@
 package wcprof
 
 import (
+	"bytes"
 	"context"
 	"io"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -407,6 +409,234 @@ func TestHoldsOfOneLockTakeTurns(t *testing.T) {
 	}
 	if named == 0 {
 		t.Fatalf("none of %d waits named the hold that kept it out", len(waits))
+	}
+
+	// A take that waited records its handoff, from the end of the hold that
+	// freed the lock: with only writers, the end of a hold recorded here.
+	ends := map[int64]bool{}
+	for _, h := range holds {
+		ends[h.EndNS] = true
+	}
+	handoffs := 0
+	for _, h := range holds {
+		if h.Bytes == 0 {
+			continue
+		}
+		handoffs++
+		if !ends[h.StartNS-h.Bytes] {
+			t.Fatalf("hold %+v: its handoff began at %d, where no hold ended", h, h.StartNS-h.Bytes)
+		}
+	}
+	if handoffs == 0 {
+		t.Fatalf("none of %d holds, %d of them after a wait, recorded a handoff", len(holds), len(waits))
+	}
+}
+
+// holdEventsOf returns the holds for writing recorded so far, by start.
+func holdEventsOf(r *Recorder) []Event {
+	var holds []Event
+	for _, ev := range drainEvents(r) {
+		if ev.Type == EventTypeHold {
+			holds = append(holds, ev)
+		}
+	}
+	slices.SortFunc(holds, func(a, b Event) int { return int(a.StartNS - b.StartNS) })
+	return holds
+}
+
+// A take that waited for a writer records how long it took to get the lock
+// once the writer released it, a handoff that begins where the writer's hold
+// ends; the time the writer held the lock is not in it.
+func TestHandoffBeginsWhereTheWritersHoldEnds(t *testing.T) {
+	r := withTestRecorder(t, 0)
+	var mu RWMutex
+	WriteLockAs(context.Background(), &mu, "test.mu", testHolder)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		WriteLockAs(context.Background(), &mu, "test.mu", testHolder)
+		mu.Unlock()
+	}()
+	blockedIn(t, "wcprof.WriteLockAs(")
+	time.Sleep(50 * time.Millisecond)
+	mu.Unlock()
+	<-done
+
+	holds := holdEventsOf(r)
+	if len(holds) != 2 {
+		t.Fatalf("recorded %d holds, want 2: %+v", len(holds), holds)
+	}
+	first, second := holds[0], holds[1]
+	if first.Bytes != 0 {
+		t.Fatalf("the hold that didn't wait recorded a handoff: %+v", first)
+	}
+	if second.Bytes <= 0 || second.StartNS-second.Bytes != first.EndNS {
+		t.Fatalf("handoff of %+v: want it to begin where %+v ended", second, first)
+	}
+	if second.Bytes >= int64(25*time.Millisecond) {
+		t.Fatalf("handoff of %s counts the time the lock was held", time.Duration(second.Bytes))
+	}
+}
+
+// A writer that waited for readers records its handoff from the last reader
+// leaving, not from the writer's own wait for them: the readers' hold, which
+// is recorded on its own, comes before it.
+func TestHandoffBeginsWhenTheLastReaderLeaves(t *testing.T) {
+	r := withTestRecorder(t, 0)
+	setReadHoldMin(t, time.Millisecond)
+	var mu RWMutex
+	first, second := mu.RLockAs(testReader), mu.RLockAs(testReader)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		WriteLockAs(context.Background(), &mu, "test.mu", testHolder)
+		mu.Unlock()
+	}()
+	blockedIn(t, "wcprof.WriteLockAs(")
+	time.Sleep(20 * time.Millisecond)
+	first.Unlock()
+	time.Sleep(50 * time.Millisecond)
+	second.Unlock()
+	<-done
+
+	holds := holdEventsOf(r)
+	reads := readHoldsOf(r)
+	if len(holds) != 1 || len(reads) != 2 {
+		t.Fatalf("recorded %d holds for writing and %d for reading, want 1 and 2", len(holds), len(reads))
+	}
+	lastEnd := max(reads[0].EndNS, reads[1].EndNS)
+	started := holds[0].StartNS - holds[0].Bytes
+	if holds[0].Bytes <= 0 || started < lastEnd {
+		t.Fatalf("handoff of %+v began at %d, before the last reader left at %d", holds[0], started, lastEnd)
+	}
+	if holds[0].Bytes >= int64(25*time.Millisecond) {
+		t.Fatalf("handoff of %s counts the time the readers held the lock", time.Duration(holds[0].Bytes))
+	}
+}
+
+// A take that didn't wait has no handoff, however long ago the lock was last
+// released with someone waiting.
+func TestTakeThatDidNotWaitHasNoHandoff(t *testing.T) {
+	r := withTestRecorder(t, 0)
+	var mu RWMutex
+	mu.freedAt.Store(r.Now())
+	WriteLockAs(context.Background(), &mu, "test.mu", testHolder)
+	mu.Unlock()
+	holds := holdEventsOf(r)
+	if len(holds) != 1 || holds[0].Bytes != 0 {
+		t.Fatalf("holds %+v: want one with no handoff", holds)
+	}
+}
+
+// A stamp of a release outside the take's wait is not the take's hand-off:
+// the release that let the take in didn't see it wait, so the stamp is an
+// earlier one.
+func TestHandoffIgnoresAStampOutsideTheWait(t *testing.T) {
+	var mu RWMutex
+	waited := LockWait{Waited: 10 * time.Millisecond}
+	now := int64(100 * time.Millisecond)
+	for name, tc := range map[string]struct {
+		freed int64
+		lw    LockWait
+		want  int64
+	}{
+		"inside the wait":       {freed: now - int64(4*time.Millisecond), lw: waited, want: int64(4 * time.Millisecond)},
+		"at the start":          {freed: now - int64(waited.Waited), lw: waited, want: int64(waited.Waited)},
+		"before the wait":       {freed: now - int64(11*time.Millisecond), lw: waited, want: 0},
+		"after the take":        {freed: now + 1, lw: waited, want: 0},
+		"never stamped":         {freed: 0, lw: waited, want: 0},
+		"no wait":               {freed: now - 1000, lw: LockWait{}, want: 0},
+		"the instant of taking": {freed: now, lw: waited, want: 1},
+	} {
+		t.Run(name, func(t *testing.T) {
+			mu.freedAt.Store(tc.freed)
+			if got := mu.handoffAt(now, nil, tc.lw); got != tc.want {
+				t.Fatalf("handoff = %d, want %d", got, tc.want)
+			}
+		})
+	}
+}
+
+// A dump carries a hold for writing's handoff as its own field, a hold for
+// reading as an event of its own type, and, in its header, the runtime's
+// histogram of how long goroutines waited to run.
+func TestDumpCarriesHandoffReadHoldsAndSchedLatencies(t *testing.T) {
+	r := withTestRecorder(t, 0)
+	setReadHoldMin(t, time.Millisecond)
+	var mu RWMutex
+	mu.Name("test.mu")
+	read := mu.RLockAs(testReader)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		WriteLockAs(context.Background(), &mu, "test.mu", testHolder)
+		mu.Unlock()
+	}()
+	blockedIn(t, "wcprof.WriteLockAs(")
+	time.Sleep(2 * time.Millisecond)
+	read.Unlock()
+	<-done
+
+	// Give the runtime goroutines to schedule, so that its histogram has
+	// counts.
+	var wg sync.WaitGroup
+	for range 2000 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			runtime.Gosched()
+		}()
+	}
+	wg.Wait()
+
+	var buf bytes.Buffer
+	if err := r.WriteDump(&buf, false); err != nil {
+		t.Fatal(err)
+	}
+	header, events, err := ReadDump(&buf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var holds, reads []DumpEvent
+	for _, ev := range events {
+		switch ev.Type {
+		case DumpTypeHold:
+			holds = append(holds, ev)
+		case DumpTypeReadHold:
+			reads = append(reads, ev)
+		}
+	}
+	if len(holds) != 1 || len(reads) != 1 {
+		t.Fatalf("dumped %d holds for writing and %d for reading, want 1 each", len(holds), len(reads))
+	}
+	if holds[0].HandoffNS <= 0 || holds[0].Bytes != 0 {
+		t.Fatalf("hold %+v: want its handoff in HandoffNS and nothing in Bytes", holds[0])
+	}
+	if got := header.Strings[reads[0].IdentID]; got != "test.mu" {
+		t.Fatalf("hold for reading %+v: lock %q, want test.mu", reads[0], got)
+	}
+	if got := header.Strings[reads[0].ClassID]; got != testReader.String() {
+		t.Fatalf("hold for reading %+v: kind %q, want %q", reads[0], got, testReader)
+	}
+	if reads[0].EndNS-reads[0].StartNS < int64(2*time.Millisecond) || reads[0].MetaID == 0 {
+		t.Fatalf("hold for reading %+v: want 2ms or more, and a stack", reads[0])
+	}
+
+	if header.ReadHoldMinNS != int64(time.Millisecond) {
+		t.Fatalf("header says holds for reading under %dns aren't recorded, want %dns", header.ReadHoldMinNS, time.Millisecond)
+	}
+
+	var total uint64
+	prevHi := int64(-1)
+	for _, b := range header.SchedLatencies {
+		if b.LoNS >= b.HiNS || b.LoNS < prevHi || b.Count == 0 {
+			t.Fatalf("bucket %+v after one ending at %d: want a non-empty bucket above the last", b, prevHi)
+		}
+		prevHi = b.HiNS
+		total += b.Count
+	}
+	if total == 0 {
+		t.Fatal("the dump's header has no scheduling latencies")
 	}
 }
 

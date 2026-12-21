@@ -51,6 +51,10 @@ const (
 	// EventTypeHold is a completed hold of an RWMutex for writing: from the
 	// take to the release, naming the code that took it.
 	EventTypeHold
+	// EventTypeReadHold is a completed hold of an RWMutex for reading that
+	// lasted at least ReadHoldRecordMin: from the take to the release, naming
+	// the code that released it.
+	EventTypeReadHold
 )
 
 // OpKind classifies operations.
@@ -462,6 +466,16 @@ var (
 // use GloballyEnabled/Enabled to ask whether work is being recorded.
 func Active() *Recorder {
 	return global.Load()
+}
+
+// recording is the recorder while engine-global recording is on, nil
+// otherwise.
+func recording() *Recorder {
+	r := global.Load()
+	if r == nil || !globalOn.Load() {
+		return nil
+	}
+	return r
 }
 
 // GloballyEnabled reports whether engine-global recording is on.

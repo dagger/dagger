@@ -5,6 +5,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"time"
 )
 
 // While recording is on, every hold of an RWMutex for writing is recorded as
@@ -22,6 +23,41 @@ import (
 // (takeIntentFor), and a release appends the records after it has let the
 // lock go (holdState.emit). What remains inside the hold is a read of the
 // clock at each end, the hold's ID, and the copy of the hold's state.
+//
+// A hold for writing that had to wait also records how long it took to get
+// the lock once the lock was free (its handoff): from the release of the
+// writer that kept it out, or from the last reader leaving, to the take. A
+// release stamps the moment only while someone waits (RWMutex.freedAt).
+//
+// While engine-global recording is on, a hold for reading taken with RLockAs
+// or ReadLockAs that lasts at least ReadHoldRecordMin is recorded too
+// (EventTypeReadHold): its kind of work, the lock's name (RWMutex.Name), when
+// it began and ended, and the code that released it. The stack of a release
+// is looked up only for such a hold, once the lock is free again.
+
+// ReadHoldRecordMin is how long a hold of an RWMutex for reading lasts for
+// it to be recorded as an event of its own. Holds for reading are far more
+// numerous than holds for writing, so the minimum bounds the events they add.
+// On the egraph lock of a smoke run (three dumps of about 640 000 events, none
+// dropped), the holds of 1µs or longer were 12% of the events, and those of
+// 10µs or longer 0.3%. The holds for reading explained 7.8 to 9.4% of the time
+// that waits on the lock spent outside every hold for writing with the holds
+// of 1µs or longer, and 4.3 to 5.9% with those of 10µs or longer (the same
+// dumps).
+const ReadHoldRecordMin = time.Microsecond
+
+// readHoldMin is ReadHoldRecordMin, which a test can change.
+var readHoldMin = ReadHoldRecordMin
+
+// SetReadHoldMinForTest sets how long a hold for reading lasts for it to be
+// recorded, and returns a function restoring the previous minimum. It is not
+// safe against goroutines taking holds for reading, so a test sets it before
+// it starts any.
+func SetReadHoldMinForTest(d time.Duration) func() {
+	prev := readHoldMin
+	readHoldMin = d
+	return func() { readHoldMin = prev }
+}
 
 // holdFrames bounds the frames of the code that took an RWMutex that its
 // hold record keeps.
@@ -109,10 +145,7 @@ func recorderForTake(ctx context.Context) *Recorder {
 	if ctx != nil {
 		return recorderFor(ctx)
 	}
-	if r := global.Load(); r != nil && globalOn.Load() {
-		return r
-	}
-	return nil
+	return recording()
 }
 
 // takeIntentFor looks up, while the take is recorded (recorderForTake), what
@@ -172,6 +205,10 @@ type holdState struct {
 	// writer that let the wait in, and the wait ended as the hold began.
 	wait       *Wait
 	waitHolder LockHolder
+	// handoff is how long the take took to get the lock once it was free, in
+	// nanoseconds, when the take waited and the lock's release was stamped
+	// (RWMutex.freedAt), 0 otherwise.
+	handoff int64
 }
 
 // begin starts the hold record of a take of m for writing that has just
@@ -202,12 +239,36 @@ func (m *RWMutex) begin(in takeIntent, w *Wait, lw LockWait) {
 		class:      in.class,
 		wait:       w,
 		waitHolder: lw.Holder,
+		handoff:    m.handoffAt(now, w, lw),
 	}
 	taker := in.taker
 	if taker == 0 {
 		taker = HolderUnknown
 	}
 	m.observed(taker)
+}
+
+// handoffAt is how long a take that has just got m for writing, at now, took
+// to get it once it was free: from the moment m was last stamped as free
+// (freedAt), when that was while the take waited. 0 when the take didn't wait
+// or no stamp lies in its wait: the release that freed m began before the
+// take waited, or didn't see it wait. w is the take's wait record, if it has
+// one; lw is what it waited.
+func (m *RWMutex) handoffAt(now int64, w *Wait, lw LockWait) int64 {
+	if lw.Waited <= 0 {
+		return 0
+	}
+	began := now - int64(lw.Waited)
+	if w != nil {
+		began = w.startNS
+	}
+	freed := m.freedAt.Load()
+	if freed <= 0 || freed < began || freed > now {
+		return 0
+	}
+	// A take is never handed the lock in no time: 1 ns says a hand-off was
+	// seen.
+	return max(now-freed, 1)
 }
 
 // emit records the hold, and the wait that began it, once the lock is free.
@@ -224,7 +285,27 @@ func (h *holdState) emit() {
 		ClassID:  h.class,
 		IdentID:  h.ident,
 		MetaID:   h.stack,
+		Bytes:    h.handoff,
 		StartNS:  h.startNS,
 		EndNS:    h.endNS,
+	})
+}
+
+// recordReadHold records a hold of m for reading that has just ended, at
+// endNS by r, after held: its kind of work, m's name, and the stack of the
+// code that released it. The caller has let m go, and checked that the hold
+// is long enough and that recording is on (r).
+func (m *RWMutex) recordReadHold(r *Recorder, kind LockHolder, endNS int64, held time.Duration) {
+	var pcs holdStack
+	// 0 is Callers, 1 recordReadHold, 2 unlockTimed, 3 Unlock, 4 the code
+	// that released the hold.
+	runtime.Callers(4, pcs[:])
+	r.append(r.shardFor(uint64(endNS)), Event{
+		Type:    EventTypeReadHold,
+		ClassID: r.Intern(kind.String()),
+		IdentID: r.Intern(m.name),
+		MetaID:  r.stacks.intern(r, pcs),
+		StartNS: endNS - int64(held),
+		EndNS:   endNS,
 	})
 }

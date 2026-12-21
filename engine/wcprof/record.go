@@ -418,16 +418,22 @@ func ReadLockWaited(ctx context.Context, m *RWMutex, ident string) LockWait {
 }
 
 // ReadLockAs acquires m for reading as kind of work, and returns the hold,
-// whose Unlock releases m and tells m's read hold observer of it
-// (ObserveReadHolds), and what ReadLockWaited returns: it waits as
+// whose Unlock releases m, tells m's read hold observer of it
+// (ObserveReadHolds), and records it while recording is on, when it lasted
+// long (ReadHoldRecordMin); and what ReadLockWaited returns: it waits as
 // ReadLockWaited does.
 func ReadLockAs(ctx context.Context, m *RWMutex, ident string, kind LockHolder) (ReadHold, LockWait) {
-	observed := m.readHolds.Load() != nil
+	// As RLockAs: nothing times the hold while no recorder has been active
+	// and m has no observer.
+	if global.Load() == nil && m.readHolds.Load() == nil && m.RWMutex.TryRLock() {
+		return ReadHold{m: m, held: uint64(kind)}, LockWait{}
+	}
+	timed := m.timesReads()
 	if m.TryRLock() {
-		return m.readHold(kind, 0, observed), LockWait{}
+		return m.readHold(kind, 0, timed), LockWait{}
 	}
 	lw := m.waitFor(ctx, ident)
-	return m.readHold(kind, lw.Waited, observed), lw
+	return m.readHold(kind, lw.Waited, timed), lw
 }
 
 type lockHolderKey struct{}

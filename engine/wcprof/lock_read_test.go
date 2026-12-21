@@ -2,6 +2,8 @@ package wcprof
 
 import (
 	"context"
+	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -121,9 +123,221 @@ func TestReadHoldOutsideTheObserverIsNotSeen(t *testing.T) {
 	}
 }
 
+// readHoldsOf returns the holds for reading recorded so far, by start.
+func readHoldsOf(r *Recorder) []Event {
+	var holds []Event
+	for _, ev := range drainEvents(r) {
+		if ev.Type == EventTypeReadHold {
+			holds = append(holds, ev)
+		}
+	}
+	slices.SortFunc(holds, func(a, b Event) int { return int(a.StartNS - b.StartNS) })
+	return holds
+}
+
+// releaseReadHold releases h from a function of its own, so that the stack of
+// the hold's release names it.
+//
+//go:noinline
+func releaseReadHold(h *ReadHold) {
+	h.Unlock()
+}
+
+// setReadHoldMin sets how long a hold for reading lasts for it to be recorded,
+// for the test.
+func setReadHoldMin(t *testing.T, d time.Duration) {
+	t.Helper()
+	prev := readHoldMin
+	readHoldMin = d
+	t.Cleanup(func() { readHoldMin = prev })
+}
+
+// While recording is on, a hold for reading that names its kind of work and
+// lasts at least the minimum is recorded, as one event, with its kind,
+// the lock's name, when it began and ended, and the stack of the code that
+// released it, however it was taken. A shorter hold is not, nor is one that
+// names no kind.
+func TestLongReadHoldIsRecorded(t *testing.T) {
+	r := withTestRecorder(t, 0)
+	var mu RWMutex
+	mu.Name("test.mu")
+
+	// A hold shorter than the minimum, and one that names no kind, are not
+	// recorded.
+	setReadHoldMin(t, time.Hour)
+	short := mu.RLockAs(testReader)
+	time.Sleep(2 * time.Millisecond)
+	short.Unlock()
+	setReadHoldMin(t, time.Millisecond)
+	mu.RLock()
+	time.Sleep(2 * time.Millisecond)
+	mu.RUnlock()
+	if holds := readHoldsOf(r); len(holds) != 0 {
+		t.Fatalf("recorded %+v: want no hold for reading", holds)
+	}
+
+	before := r.Now()
+	h := mu.RLockAs(testReader)
+	time.Sleep(2 * time.Millisecond)
+	releaseReadHold(&h)
+	taken, _ := ReadLockAs(context.Background(), &mu, "test.mu", testReader)
+	time.Sleep(2 * time.Millisecond)
+	taken.Unlock()
+	after := r.Now()
+
+	holds := readHoldsOf(r)
+	if len(holds) != 2 {
+		t.Fatalf("recorded %d holds for reading, want the two long ones: %+v", len(holds), holds)
+	}
+	strs := r.strings.snapshot()
+	for i, ev := range holds {
+		if ev.StartNS < before || ev.EndNS > after || ev.EndNS-ev.StartNS < int64(2*time.Millisecond) {
+			t.Fatalf("hold %+v: want an interval of at least 2ms within [%d, %d]", ev, before, after)
+		}
+		if got := strs[ev.ClassID]; got != testReader.String() {
+			t.Fatalf("hold %+v: kind %q, want %q", ev, got, testReader)
+		}
+		if got := strs[ev.IdentID]; got != "test.mu" {
+			t.Fatalf("hold %+v: lock %q, want test.mu", ev, got)
+		}
+		if ev.ParentID != 0 || ev.OpID != 0 {
+			t.Fatalf("hold %+v: a hold for reading names no op", ev)
+		}
+		want := []string{"engine/wcprof.releaseReadHold", "engine/wcprof.TestLongReadHoldIsRecorded"}[i]
+		if stack := strs[ev.MetaID]; !strings.HasPrefix(firstFrame(stack), want) {
+			t.Fatalf("hold %d: stack %q, want it to start at the code that released it, %s", i, stack, want)
+		}
+	}
+}
+
+// A hold for reading is recorded while engine-global recording is on, judged
+// as the hold ends: not once recording is off, though the hold began while it
+// was on. A hold that began with recording off was never timed, so it isn't
+// recorded either when recording is on as it ends.
+func TestReadHoldIsRecordedOnlyWhileRecording(t *testing.T) {
+	r := withTestRecorder(t, 0)
+	setReadHoldMin(t, time.Millisecond)
+	var mu RWMutex
+
+	DisableGlobal()
+	off := mu.RLockAs(testReader)
+	EnableGlobal()
+	time.Sleep(2 * time.Millisecond)
+	off.Unlock()
+	if holds := readHoldsOf(r); len(holds) != 0 {
+		t.Fatalf("a hold that began with recording off was recorded: %+v", holds)
+	}
+
+	ended := mu.RLockAs(testReader)
+	DisableGlobal()
+	time.Sleep(2 * time.Millisecond)
+	ended.Unlock()
+	if holds := readHoldsOf(r); len(holds) != 0 {
+		t.Fatalf("a hold that ended after the recording went off was recorded: %+v", holds)
+	}
+
+	EnableGlobal()
+	on := mu.RLockAs(testReader)
+	time.Sleep(2 * time.Millisecond)
+	on.Unlock()
+	if holds := readHoldsOf(r); len(holds) != 1 {
+		t.Fatalf("recorded %d holds with recording on, want 1", len(holds))
+	}
+}
+
+// With no recorder a hold for reading is untimed, as it was before holds were
+// recorded.
+func TestReadHoldWithNoRecorderIsUntimed(t *testing.T) {
+	withoutRecorder(t)
+	var mu RWMutex
+	h := mu.RLockAs(testReader)
+	if h.held>>readHoldKindBits != 0 {
+		t.Fatal("a hold with no recorder and no observer was timed")
+	}
+	h.Unlock()
+	taken, _ := ReadLockAs(context.Background(), &mu, "test.mu", testReader)
+	if taken.held>>readHoldKindBits != 0 {
+		t.Fatal("a hold taken with ReadLockAs, with no recorder and no observer, was timed")
+	}
+	taken.Unlock()
+}
+
+// A hold that an observer sees and recording records is both: each is told of
+// the same hold.
+func TestObservedReadHoldIsRecordedToo(t *testing.T) {
+	r := withTestRecorder(t, 0)
+	setReadHoldMin(t, time.Millisecond)
+	var mu RWMutex
+	seen := observeReadHolds(t, &mu)
+	h := mu.RLockAs(testReader)
+	time.Sleep(2 * time.Millisecond)
+	h.Unlock()
+	got, holds := seen(), readHoldsOf(r)
+	if len(got) != 1 || len(holds) != 1 {
+		t.Fatalf("observer saw %+v, recorder has %+v: want one hold in each", got, holds)
+	}
+	if recorded := time.Duration(holds[0].EndNS - holds[0].StartNS); recorded != got[0].held {
+		t.Fatalf("recorded a hold of %s, the observer saw %s", recorded, got[0].held)
+	}
+}
+
+// Readers and writers contending, with recording on, in many goroutines: every
+// hold that lasted a sleep of at least the minimum is recorded, whole, and
+// none is recorded that lasted less. Run with -race.
+func TestReadHoldRecordingUnderContention(t *testing.T) {
+	const minHold = 100 * time.Microsecond
+	setReadHoldMin(t, minHold)
+	r := withTestRecorder(t, 0)
+	var mu RWMutex
+	mu.Name("test.mu")
+	const readers, rounds = 16, 200
+	var wg sync.WaitGroup
+	for range readers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := range rounds {
+				h := mu.RLockAs(testReader)
+				time.Sleep(time.Duration(i%4) * minHold)
+				h.Unlock()
+			}
+		}()
+	}
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for range rounds / 4 {
+			WriteLockAs(context.Background(), &mu, "test.mu", testHolder)
+			time.Sleep(20 * time.Microsecond)
+			mu.Unlock()
+		}
+	}()
+	wg.Wait()
+
+	// Holds of 0 minHold are timed in no particular way; the others slept for
+	// as long as the minimum, so they lasted at least that.
+	longest := readers * rounds * 3 / 4
+	holds := readHoldsOf(r)
+	if len(holds) < longest || len(holds) > readers*rounds {
+		t.Fatalf("recorded %d holds, want at least the %d that slept, of %d", len(holds), longest, readers*rounds)
+	}
+	for _, ev := range holds {
+		if ev.EndNS-ev.StartNS < int64(minHold) {
+			t.Fatalf("hold %+v lasted under %s", ev, minHold)
+		}
+		if ev.MetaID == 0 {
+			t.Fatalf("hold %+v has no stack", ev)
+		}
+	}
+	if d := r.dropped.Load(); d != 0 {
+		t.Fatalf("dropped %d events", d)
+	}
+}
+
 // BenchmarkReadHold measures a hold for reading, uncontended: a plain one, a
 // timed one with no observer, as every engine that doesn't observe its
-// holds takes it, and a timed one observed.
+// holds takes it, a timed one observed, and one with recording on whose
+// hold is too short to record.
 func BenchmarkReadHold(b *testing.B) {
 	withoutRecorderB(b)
 	b.Run("plain", func(b *testing.B) {
@@ -144,6 +358,20 @@ func BenchmarkReadHold(b *testing.B) {
 		var mu RWMutex
 		var n atomic.Int64
 		defer mu.ObserveReadHolds(func(_ LockHolder, _, held time.Duration) { n.Add(int64(held)) })()
+		for b.Loop() {
+			h := mu.RLockAs(testReader)
+			h.Unlock()
+		}
+	})
+	b.Run("recording", func(b *testing.B) {
+		prev, prevOn := global.Load(), globalOn.Load()
+		global.Store(NewRecorder(0))
+		globalOn.Store(true)
+		b.Cleanup(func() {
+			global.Store(prev)
+			globalOn.Store(prevOn)
+		})
+		var mu RWMutex
 		for b.Loop() {
 			h := mu.RLockAs(testReader)
 			h.Unlock()
