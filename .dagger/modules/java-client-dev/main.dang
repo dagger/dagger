@@ -196,7 +196,7 @@ type JavaClientDev {
   minutes after the Portal publishes it, so a release run again in that window
   uploads again, and the Portal refuses the version it already has.
   """
-  let publishScript: String! = """
+  let publishScript: String! = '''
 set -eu
 : "${CENTRAL_TOKEN:?the Central Portal token is empty}"
 : "${SIGNING_KEY:?the signing key is empty}"
@@ -236,7 +236,7 @@ if [ "$state" = PUBLISHING ]; then
 fi
 echo "deployment $id still $state after an hour: see $CENTRAL_URL/publishing/deployments" >&2
 exit 1
-"""
+'''
 
   """
   Deploy the libraries as <version>-SNAPSHOT to a Maven snapshot repository,
@@ -255,7 +255,7 @@ exit 1
     Maven snapshot repository URL
     """
     url: String! = "https://central.sonatype.com/repository/maven-snapshots/",
-  ): Void @cache(policy: FunctionCachePolicy.PerSession) {
+  ): Void @cache(policy: FunctionCachePolicy.PER_SESSION) {
     let snapshot = version + "-SNAPSHOT"
     mavenImage
       .withDirectory("/dist", libraries(snapshot))
@@ -272,7 +272,7 @@ exit 1
   Deploy each library in /dist with its sources and javadoc. Snapshots need
   no signature, only the token, which Maven reads from the environment.
   """
-  let deployScript: String! = """
+  let deployScript: String! = '''
 set -eu
 : "${CENTRAL_TOKEN:?the Central Portal token is empty}"
 export CENTRAL_USERNAME="${CENTRAL_TOKEN%%:*}" CENTRAL_PASSWORD="${CENTRAL_TOKEN#*:}"
@@ -287,7 +287,7 @@ for a in *; do
     -DrepositoryId=snapshots -Durl="$REPOSITORY_URL" \
     -Dfile="$f.jar" -DpomFile="$f.pom" -Dsources="$f-sources.jar" -Djavadoc="$f-javadoc.jar"
 done
-"""
+'''
 
   """
   Check dependencies in the Java SDK

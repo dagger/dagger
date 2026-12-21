@@ -192,7 +192,7 @@ type TuiQa {
     does an `agent` session here fail to authenticate.
     """
     engineAddress: String! = "",
-  ): TuiQa! @cache(policy: FunctionCachePolicy.Never) {
+  ): TuiQa! @cache(policy: FunctionCachePolicy.NEVER) {
     # @cache(Never): starting a service is a side effect that must actually run
     # every invocation, not be served stale from the dagql session cache.
 
@@ -303,7 +303,7 @@ type TuiQa {
   }
 
   # NOTE: every tool that reads or drives the live console MUST be
-  # @cache(policy: FunctionCachePolicy.Never). Without it, dagql memoizes the
+  # @cache(policy: FunctionCachePolicy.NEVER). Without it, dagql memoizes the
   # function result by (object id + field + args) across tool-call queries in
   # the session, so the SECOND call returns the FIRST call's frame — a frozen
   # screen — and the Dang body (incl. the curl) never re-runs. `Never` mixes a
@@ -312,7 +312,7 @@ type TuiQa {
   Read the current rendered TUI screen (ANSI-stripped, viewport-clipped exactly
   like a real terminal). Call repeatedly to observe progress.
   """
-  screen: String! @cache(policy: FunctionCachePolicy.Never) {
+  screen: String! @cache(policy: FunctionCachePolicy.NEVER) {
     get("/screen")
   }
 
@@ -341,7 +341,7 @@ type TuiQa {
     Give up after this many seconds and return the screen anyway.
     """
     timeoutSeconds: Int! = 60,
-  ): String! @cache(policy: FunctionCachePolicy.Never) {
+  ): String! @cache(policy: FunctionCachePolicy.NEVER) {
     post(
       "/wait?quiet=" + toString(quietSeconds) + "s&timeout=" + toString(timeoutSeconds) + "s",
       match,
@@ -360,7 +360,7 @@ type TuiQa {
   ←↑↓→ / h j k l move · right/l expand · left/h collapse · enter zoom · esc back ·
   r error origin · L logs · +/- verbosity · / search · T tests.
   """
-  key(keys: String!): String! @cache(policy: FunctionCachePolicy.Never) {
+  key(keys: String!): String! @cache(policy: FunctionCachePolicy.NEVER) {
     post("/key", keys)
   }
 
@@ -368,7 +368,7 @@ type TuiQa {
   Type a literal string into the TUI (verbatim, not tokenized) — e.g. into the
   "/" search field. Returns the resulting screen.
   """
-  typeText(text: String!): String! @cache(policy: FunctionCachePolicy.Never) {
+  typeText(text: String!): String! @cache(policy: FunctionCachePolicy.NEVER) {
     post("/type", text)
   }
 
@@ -377,14 +377,14 @@ type TuiQa {
   omitted/0 to keep it (e.g. "x12" changes only rows). Use a small height to
   reproduce overflow-only rendering. Returns the resulting screen.
   """
-  resize(size: String!): String! @cache(policy: FunctionCachePolicy.Never) {
+  resize(size: String!): String! @cache(policy: FunctionCachePolicy.NEVER) {
     post("/resize", size)
   }
 
   """
   Zoom straight to a span by its hex id (from `spans`). Returns the screen.
   """
-  zoom(spanHex: String!): String! @cache(policy: FunctionCachePolicy.Never) {
+  zoom(spanHex: String!): String! @cache(policy: FunctionCachePolicy.NEVER) {
     post("/zoom", spanHex)
   }
 
@@ -393,7 +393,7 @@ type TuiQa {
   filtered by a name substring. Status is ERROR (span errored), FAIL (caused a
   failure via a link), run, or ok.
   """
-  spans(query: String! = ""): String! @cache(policy: FunctionCachePolicy.Never) {
+  spans(query: String! = ""): String! @cache(policy: FunctionCachePolicy.NEVER) {
     # URL-encode spaces so multi-word span names (e.g. "load SDK: go") don't
     # produce a malformed URL that curl rejects (exit 3).
     let path = if (query == "") { "/spans" } else {
@@ -423,7 +423,7 @@ type TuiQa {
     Also list agents without a recorded checkpoint.
     """
     all: Boolean! = false,
-  ): String! @cache(policy: FunctionCachePolicy.Never) {
+  ): String! @cache(policy: FunctionCachePolicy.NEVER) {
     if (url == "") {
       return "No active TUI session. Call the tui-qa start tool first."
     }
@@ -488,7 +488,7 @@ type TuiQa {
     Bytes kept of each tool call's arguments and each tool result (0 = all).
     """
     clip: Int! = 4000,
-  ): String! @cache(policy: FunctionCachePolicy.Never) {
+  ): String! @cache(policy: FunctionCachePolicy.NEVER) {
     if (url == "") {
       return "No active TUI session. Call the tui-qa start tool first."
     }
@@ -516,7 +516,7 @@ type TuiQa {
   from `spans`; use this to answer "why is this span hidden / why didn't its
   logs roll up", or to walk up and down from a span.
   """
-  span(spanHex: String!): String! @cache(policy: FunctionCachePolicy.Never) {
+  span(spanHex: String!): String! @cache(policy: FunctionCachePolicy.NEVER) {
     get("/span?id=" + spanHex)
   }
 
@@ -537,7 +537,7 @@ type TuiQa {
     Maximum chronological rows to return; 0 means unlimited.
     """
     limit: Int! = 200,
-  ): String! @cache(policy: FunctionCachePolicy.Never) {
+  ): String! @cache(policy: FunctionCachePolicy.NEVER) {
     get("/timings?root=" + root + "&minDuration=" + minDuration
       .replace("%", "%25")
       .replace("+", "%2B")
@@ -556,7 +556,7 @@ type TuiQa {
   callId(
     source: Workspace!,
     digest: String!,
-  ): Workspace! @cache(policy: FunctionCachePolicy.Never) {
+  ): Workspace! @cache(policy: FunctionCachePolicy.NEVER) {
     let encoded = get("/id?dig=" + digest)
     # The console answers errors in prose; a well-formed encoded ID is a
     # single base64 token. Surface errors instead of writing them to a file.
@@ -578,7 +578,7 @@ type TuiQa {
   references this path/image/value" and for walking a chain by grepping the
   digest another line names. Read a match in full with `call`.
   """
-  calls(grep: String!): String! @cache(policy: FunctionCachePolicy.Never) {
+  calls(grep: String!): String! @cache(policy: FunctionCachePolicy.NEVER) {
     get("/calls?grep=" + grep
       .replace("%", "%25")
       .replace("+", "%2B")
@@ -603,7 +603,7 @@ type TuiQa {
     Argument to extract on its own. Empty writes the whole call as JSON.
     """
     arg: String! = "",
-  ): Workspace! @cache(policy: FunctionCachePolicy.Never) {
+  ): Workspace! @cache(policy: FunctionCachePolicy.NEVER) {
     if (url == "") {
       print("No active TUI session. Call the tui-qa start tool first.")
       return source
@@ -658,7 +658,7 @@ type TuiQa {
     Stable handle from `agents`, or a unique display name.
     """
     agent: String!,
-  ): Workspace! @cache(policy: FunctionCachePolicy.Never) {
+  ): Workspace! @cache(policy: FunctionCachePolicy.NEVER) {
     if (url == "") {
       print("No active TUI session. Call the tui-qa start tool first.")
       return source
@@ -687,7 +687,7 @@ type TuiQa {
   agent is listed once `salvage` found it a recoverable head; address it as
   dag://tui-qa/salvaged/head?tui-qa-salvaged-agent=<handle>.
   """
-  salvaged: Salvaged! @cache(policy: FunctionCachePolicy.Never) {
+  salvaged: Salvaged! @cache(policy: FunctionCachePolicy.NEVER) {
     let handles = if (url == "") {
       [] :: [String!]!
     } else {
@@ -710,7 +710,7 @@ type TuiQa {
   a separate listener from the console, so it responds even when the console
   endpoints hang.
   """
-  goroutines: String! @cache(policy: FunctionCachePolicy.Never) {
+  goroutines: String! @cache(policy: FunctionCachePolicy.NEVER) {
     pprofGet("/debug/pprof/goroutine?debug=2", 60)
   }
 
@@ -724,7 +724,7 @@ type TuiQa {
     How long to sample for, e.g. 10 while reproducing a busy loop.
     """
     seconds: Int! = 10,
-  ): String! @cache(policy: FunctionCachePolicy.Never) {
+  ): String! @cache(policy: FunctionCachePolicy.NEVER) {
     # curl must outlive the server-side collection window by a comfortable
     # margin, hence seconds + 60.
     pprofTop("/debug/pprof/profile?seconds=" + toString(seconds), seconds + 60)
@@ -734,7 +734,7 @@ type TuiQa {
   Snapshot the live TUI process's heap and return a `go tool pprof -top`
   table (top 40 nodes) — what's holding memory.
   """
-  heapProfile: String! @cache(policy: FunctionCachePolicy.Never) {
+  heapProfile: String! @cache(policy: FunctionCachePolicy.NEVER) {
     pprofTop("/debug/pprof/heap", 60)
   }
 
@@ -745,7 +745,7 @@ type TuiQa {
   without spending an LLM turn asking the agent itself. Errors with 404 until
   such a session is up in the TUI under test.
   """
-  toolset: String! @cache(policy: FunctionCachePolicy.Never) {
+  toolset: String! @cache(policy: FunctionCachePolicy.NEVER) {
     get("/toolset")
   }
 
@@ -757,13 +757,13 @@ type TuiQa {
   }
 
   # A self-call (`tuiQa`) yields the module's own type as it lives in the
-  # runtime schema — a Dagger.TuiQa, which carries a GraphQL id and implements
-  # Node. Declaring the return as Dagger.TuiQa! (rather than the bare local
+  # runtime schema — a Dagger.TUIQa, which carries a GraphQL id and implements
+  # Node. Declaring the return as Dagger.TUIQa! (rather than the bare local
   # TuiQa!) makes the annotation match what the self-call actually produces.
   """
   Stop the TUI session and release the underlying service.
   """
-  stop: Dagger.TuiQa! @cache(policy: FunctionCachePolicy.Never) {
+  stop: Dagger.TUIQa! @cache(policy: FunctionCachePolicy.NEVER) {
     if (service != null) {
       service.stop
       print("Stopped TUI session")
@@ -922,7 +922,7 @@ type SalvagedAgent {
   so any engine evaluates it to the exact commit and history: check it out,
   cherry-pick or push it.
   """
-  head: GitRef! @cache(policy: FunctionCachePolicy.Never) {
+  head: GitRef! @cache(policy: FunctionCachePolicy.NEVER) {
     let fetched = client
       .withEnvVariable("TUI_QA_NONCE", Random.string)
       .withExec(
