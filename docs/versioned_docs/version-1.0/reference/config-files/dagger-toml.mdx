@@ -1,0 +1,183 @@
+---
+title: "dagger.toml"
+slug: /reference/config-files/dagger-toml
+description: "The dagger.toml workspace configuration file schema."
+---
+
+# dagger.toml
+
+A workspace is configured by a `dagger.toml` file at its root. It records the modules installed in the workspace and their settings. `dagger module install` creates it on first install.
+
+The machine-readable schema is published at [dagger-workspace.schema.json](/reference/dagger-workspace.schema.json).
+
+The adjacent [`dagger.lock`](./dagger-lock.mdx) records the resolved references used by the workspace.
+
+## Top level
+
+| Key | Type | Description |
+| --- | --- | --- |
+| `modules` | table | Installed modules, keyed by install name. See [`[modules.<name>]`](#modulesname). |
+| `sdks` | table | Installed SDK providers and their generation scopes. See [`[sdks.<name>]`](#sdksname). |
+| `ports` | table | Host port mappings for services, keyed by host port. See [`[ports.<port>]`](#portsport). |
+| `env` | table | Named environment overlays. See [`[env.<name>]`](#envname). |
+| `ignore` | array | Path patterns excluded when loading the workspace. |
+| `defaults_from_dotenv` | bool | Read module constructor defaults from a `.env` file. |
+| `check-generated` | bool | Run generators as checks during `dagger check`, failing when generated files are stale. Defaults to `true`; CLI flags override it. |
+| `include` | array of tables | Another config file whose contents are merged underneath this one. See [`[[include]]`](#include). |
+
+## `[[include]]`
+
+```toml
+[[include]]
+source = "../common"
+```
+
+| Key | Type | Description |
+| --- | --- | --- |
+| `source` | string | Config file to inherit from — a workspace-relative path, or a Git ref such as `github.com/org/base@version`. A source with no file extension names a directory and reaches the `dagger.toml` inside it. |
+
+The included config is merged **underneath** this one, so this workspace wins every conflict, and its own modules come with it. Only one `[[include]]` is resolved for now. See [Includes](../../config/includes.mdx).
+
+## `[modules.<name>]`
+
+```toml
+[modules.eslint]
+source = "dagger.io/js/eslint@v0.3.0"
+
+[modules.eslint.settings]
+packageManager = "yarn"
+```
+
+| Key | Type | Description |
+| --- | --- | --- |
+| `source` | string | Module address — a workspace-relative path, or a Git ref such as `github.com/org/mod@version`. |
+| `pin` | string | Resolved version for `source`. |
+| `settings` | table | Module settings. Keys are defined by the module; set them with `dagger module settings`. For a `Secret` setting, use a [provider URI](../../config/secrets.mdx#configure-a-module-in-daggertoml) instead of a credential. |
+| `main` | bool | Selects the workspace main module. |
+| `legacy-default-path` | bool | Compatibility flag recorded by workspace migration. |
+| `check` | table | `skip = [...]` — check functions to exclude from `dagger check`. |
+| `generate` | table | `skip = [...]` — generators to exclude from `dagger generate`. |
+| `up` | table | `skip = [...]` — services to exclude from `dagger start`. |
+
+Settings can point at another module's output instead of a literal value — see [Module wiring](../../config/module-wiring.mdx).
+
+A setting for a string, number, boolean, enum or list argument can read an environment variable instead:
+
+```toml
+[modules.deploy.settings]
+region = "env://AWS_REGION"
+```
+
+Dagger reads `AWS_REGION` from the caller's environment on each call. If the variable is unset, the setting doesn't apply: the module's default is used, and a required argument with no default is reported as missing. The value is a plain argument: it shows in traces and is stored in the cache, so pass credentials as a `Secret` argument instead — see [Secrets](../../config/secrets.mdx).
+
+### Main module
+
+Set `main = true` under `[modules.<name>]` to select the workspace main module.
+A workspace can have one main module or none.
+
+```toml
+[modules.project-dev]
+source = ".dagger/modules/project-dev"
+main = true
+```
+
+Call its functions without the module name. For example, if `project-dev` defines
+`build`, run `dagger api call build`.
+
+Run `dagger workspace main` to see the current selection.
+Run `dagger workspace main project-dev` to select the installed module.
+Use `dagger workspace main --unset` to clear the selection.
+
+**Migration from older versions.** Dagger still reads the deprecated
+`entrypoint` key in `[modules.<name>]` and rewrites it on edit.
+To migrate manually, rename `entrypoint` to `main`. If both keys exist,
+keep only `main`. Set it to `true` if either value was `true`. Otherwise, set it to `false`.
+
+Keep the [`[entrypoint]` table in `dagger-module.toml`](./dagger-module-toml.mdx).
+It tells Dagger how to run the module.
+
+## `[sdks.<name>]`
+
+```toml
+[modules.go-sdk]
+source = "dagger.io/sdk/go"
+
+[sdks.go]
+module = "go-sdk"
+
+[sdks.go.scopes.".dagger/modules/demo"]
+is-module = true
+name = "demo"
+clients = ["github.com/acme/api"]
+
+[sdks.go.scopes.".dagger/modules/demo".settings]
+template = "default"
+```
+
+| Key | Type | Description |
+| --- | --- | --- |
+| `module` | string | Name of the installed module that provides this SDK. |
+| `scopes` | table | Generation scopes, keyed by paths relative to `dagger.toml`. |
+
+Each scope can contain one module, module clients, or both.
+Client paths are relative to the directory containing `dagger.toml`. Use `./api`, `../api`, `.` or `..`; a bare `api` is not a local path.
+
+| Scope key | Type | Description |
+| --- | --- | --- |
+| `is-module` | bool | The scope contains a Dagger module. |
+| `name` | string | Optional scope name. Overrides the inferred module name when `is-module` is true. |
+| `clients` | array | Explicit local paths or module addresses for generated clients. Installed module names are not supported. |
+| `settings` | table | SDK settings for this scope. |
+
+`module init` saves a scope name only when you set `--name`. It preserves an
+existing saved name. Before generation, an unnamed module scope uses the name
+of its local main installation, if one exists. Otherwise, it uses the
+scope directory name. A scope at the workspace root uses the config-parent or
+workspace name with `-dev`. Multiple matching main names require an
+explicit scope name. The inferred name is not written to this field.
+
+Use `dagger sdk scope name -u` to remove an override. An unnamed scope that
+contains only clients passes an empty name to the SDK.
+
+## `[ports.<port>]`
+
+Each table is keyed by the host port it opens, such as `[ports.3000]`. `dagger start` forwards that port to the service.
+
+| Key | Type | Description |
+| --- | --- | --- |
+| `backendService` | string | Service that backs this host port, as `<module>:<service>`. |
+| `backendPort` | int | TCP port exposed by the service. |
+
+For example, to forward host port `3000` to port `8080` on the `web` service in the `shop` module, use the following configuration.
+
+```toml
+[ports.3000]
+backendService = "shop:web"
+backendPort = 8080
+```
+
+The endpoint can have any name. `dagger start` skips UDP and IP-only endpoints. Exactly one remaining endpoint must expose TCP port `8080`. If none does, expose the port in the module or change `backendPort` to a port the service exposes.
+
+## `[env.<name>]`
+
+An environment is a named overlay on the workspace's modules. Select one with `--env <name>`. Without `--env`, no overlay applies.
+
+```toml
+[env.ci.modules.go.settings]
+goflags = "-race"
+
+[env.ci.modules.notify]
+source = "github.com/acme/notify"
+```
+
+| Key | Type | Description |
+| --- | --- | --- |
+| `modules.<name>.settings` | table | Settings that shadow the module's `[modules.<name>.settings]` key by key. |
+| `modules.<name>.source` | string | Installs a module only in this environment. |
+| `modules.<name>.pin` | string | Resolved version for `source`. |
+
+An overlay that names a module missing from `[modules]` must give it a `source`. Write settings into an overlay with `dagger module settings --env <name>`.
+
+## User-level file
+
+The same module settings can be set per-user, outside the repository, in the user-level Dagger config file. See [User configuration](../../config/user.mdx).

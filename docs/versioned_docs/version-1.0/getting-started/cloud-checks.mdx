@@ -1,0 +1,92 @@
+---
+title: "Set up Cloud Checks"
+slug: /cloud-checks
+description: "Run workspace Checks automatically after Git events"
+---
+
+# Set up Cloud Checks
+
+In this guide, you will connect your repository to Dagger Cloud and run your Checks automatically.
+
+Complete the [Quickstart](./quickstart.mdx) before you start.
+
+Cloud Checks run on Cloud Engines in response to Git events, such as a push to the default branch. You do not need a CI workflow file.
+
+Your project must be hosted on GitHub, GitLab.com, or Entire, and its Git `origin` remote must point to that repository.
+
+## Enable Cloud Checks
+
+From your project root:
+
+```shell
+dagger cloud checks on
+```
+
+Dagger gets the repository from the Git `origin` remote. The command prints `checks for repo <repository> enabled` when Cloud Checks are enabled. If they are already enabled, it makes no change.
+
+If setup is needed, the command can open the browser in an interactive terminal. In non-interactive mode, it prints the missing step and exits.
+
+For manual setup, run `dagger cloud signup` if you need to sign in or create an organization. In your Cloud organization, open **Integrations**, select the integration for your repository, and follow the steps to grant access.
+
+If you still need to connect your GitHub account, `dagger cloud integration create github --open` opens the authorization page.
+
+After manual setup, rerun the enable command.
+
+## Trigger Cloud Checks
+
+By default, a push to the repository's default branch starts Checks. On a feature branch, Checks run for a pull request on GitHub, a merge request on GitLab.com, or a Trail on Entire.
+
+Stage the workspace configuration and inspect the remaining changes:
+
+```shell
+git add dagger.toml dagger.lock
+git status --short
+```
+
+If `dagger generate` changed project files, stage those files too. Then commit and push:
+
+```shell
+git commit -m "Set up Dagger"
+git push -u origin HEAD
+```
+
+If this is a feature branch without a pull request, merge request, or Trail, open one for the branch you just pushed. If one is already open, the push updates it.
+
+## Watch the Checks pass
+
+Watch your Checks run:
+
+```shell
+dagger workspace activity
+```
+
+Find the row for `Set up Dagger`. It can take a moment to appear. Run the command again until its `CHECKS` column is green.
+
+Green means that every Check passed.
+
+## Troubleshooting
+
+### No run for a commit
+
+From the checkout, run `git remote get-url origin` and `dagger cloud checks status`. Confirm that the repository matches the one enabled in Cloud. Under **Sources** in Dagger Cloud, check which events are enabled for that repository. With the default settings, pushing a feature branch alone is not enough; see [Trigger Cloud Checks](#trigger-cloud-checks).
+
+### A run failed
+
+Find the trace for the commit Cloud checked. For a pull request, use `dagger cloud traces list --repo github.com/ORG/REPO --pr NUMBER` if the tested SHA differs from the local HEAD.
+
+```shell
+dagger cloud traces list --commit "$(git rev-parse HEAD)"
+```
+
+Run `dagger cloud traces view TRACE_ID` with the ID from the list. Look for the first failing command:
+
+- If loading the workspace failed, checks may never have started. From a clean checkout of the tested commit, run `dagger check -l`. If that fails too, fix the load error first. Check that module sources, the lockfile, and generated files are committed
+- If a check ran and failed, use its name or [selection flags](../using/checking.mdx#filter-checks) to run just that check locally. Compare the failing command's inputs with the committed files, not with uncommitted changes on the laptop
+- If a credential is missing, check which [secret provider](../config/secrets.mdx) the check uses. An environment variable or keychain on a laptop does not supply credentials to Cloud. Configure the credential for the check in Cloud, and verify that the provider can read the requested secret. Cloud Checks withhold secrets from fork pull requests; do not put a secret in the repository to make a fork check pass
+
+Push a fix to start a run on the new commit. If the commit itself did not change (for example, a credential was corrected), use `dagger cloud checks rerun --commit SHA` to retry its failed checks. Rerun only works for a commit on which Cloud already ran checks.
+
+## Next steps
+
+- [Run selected Checks](../using/checking.mdx)
+- [Manage Cloud Checks from the CLI](../reference/cli/index.mdx#dagger-cloud-checks)

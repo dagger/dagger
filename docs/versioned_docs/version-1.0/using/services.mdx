@@ -1,0 +1,67 @@
+---
+title: "Running services"
+slug: /using/services
+description: "List and start workspace services, connect to them locally and control network access."
+---
+
+# Running services
+
+```shell
+dagger start
+```
+
+`dagger start` starts all workspace services and prints their local addresses. Keep the command running while using the services. Press Ctrl+C to stop them.
+
+## List and select services {#listing-and-filtering-services}
+
+List the available services without starting them.
+
+```shell
+dagger start -l
+```
+
+Start one service by name.
+
+```shell
+dagger start web
+```
+
+Start several services together.
+
+```shell
+dagger start web api redis
+```
+
+## Connect from the host {#container-to-host-networking}
+
+Open the address that Dagger prints in a browser. To check an HTTP service on port 8080 from another terminal, use `curl`.
+
+```shell
+curl http://127.0.0.1:8080
+```
+
+Dagger tries to use the service's TCP port on the host. If that port is busy, Dagger selects a free port when the service allows it. If the service requires that exact port, startup fails. To assign a specific host port, configure [port mappings in `dagger.toml`](../reference/config-files/dagger-toml.mdx#portsport).
+
+## Allow connections from other machines
+
+By default, only programs on the local machine can connect. Use `--all-interfaces` to share `web` with other machines on the network.
+
+```shell
+dagger start web --all-interfaces
+```
+
+This opens the forwarded TCP ports on all host interfaces. Dagger still prints a local address. On another machine, replace `127.0.0.1` with the host's network address.
+
+## Use a server already running on the host {#host-to-container-networking}
+
+A command that accepts a service can use a server on the local machine. For example, pass the address of a local database to an integration test.
+
+```shell
+dagger api call integration-test --db=tcp://localhost:5432
+```
+
+## Related topics
+
+- [Wire a service into another module](../config/module-wiring.mdx#wire-a-service-into-a-module)
+- [Connect to a service from an SDK](../reference/api/service.mdx)
+- [`dagger start` command reference](../reference/cli/index.mdx#dagger-start)
