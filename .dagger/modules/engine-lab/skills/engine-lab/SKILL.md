@@ -78,8 +78,9 @@ The loop:
 5. `wcprofReport(view, ...)` slices a capture (`capture`, default the
    latest). `class` (regexp),
    `excludeClass` (regexp to leave out — RE2 has no lookahead, so this is
-   "everything except X"), `client` (substring) and `kind` filter every
-   view; `limit` caps the lines.
+   "everything except X"), `client` (substring; several, separated by
+   commas, match any of them) and `kind` filter every view; `limit` caps
+   the lines.
    - `classes`: per kind+class count, self time total/p50/max, duration,
      duplicate executions and outcomes (hit/executed/joined/do_not_cache).
      Self time = duration minus child ops and waits; `self_tot` sums it
@@ -114,7 +115,23 @@ The loop:
      that never held anything up gets nothing, unlike summed self time.
      Roots are `op`, or every outermost op matching the filters (e.g.
      `class: "^Workspace[.]withCommit$", kind: "call"` for all of them);
-     the longest root's path prints `depth` levels deep.
+     the longest root's path prints `depth` levels deep. With `holds`, an
+     on-path wait on the lock `lock` (default `dagql.egraph`, the cache's
+     graph lock) is attributed to the kind of work of the holds it waited
+     behind, and the path line says which.
+   - `holds`: what the critical paths of the matching ops (the roots
+     `critpath` walks) waited behind on the lock `lock`, from the holds the
+     engine records (each hold for writing, with the op and kind of work
+     that took it and its stack; a capture from an engine that records
+     holds). Per kind of work: the time the paths waited behind its holds,
+     how many holds that was, their whole duration and the longest, beside
+     all of the kind's holds; then the time behind no hold for writing (the
+     lock held for reading, or changing hands). For `publication` it counts
+     the `dagql.publishResult` ops, gives the hold per op (p50, p99, max),
+     keeps the holds no such op took (a waiter's handoff) apart, and lists
+     the calls that published; for `part`, the step that took the lock
+     (install, read on demand, prefetcher, capture) and the function that
+     took it; last, the stacks that kept paths waiting longest.
    - `waits`: who blocks on what — waits by reason, by target (op class or
      resource such as a lock) and by waiter → target, with count, total,
      p50 and max. Filters select waiters. Calls waiting on their own

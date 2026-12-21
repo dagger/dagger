@@ -780,7 +780,23 @@ type EngineLab {
     the roots' duration, unlike summed self time), then the longest root's
     path, `depth` levels deep. Runs of segments under 1% of the path are
     hidden when their total is too; otherwise their largest members print
-    and the rest fold into one line.
+    and the rest fold into one line. With `holds`, each on-path wait on the
+    lock `lock` is attributed to the kind of work of the holds it waited
+    behind (see the `holds` view).
+  - `holds`: what the critical paths of the matching ops (as `critpath`
+    walks them) waited behind on the lock `lock` (default dagql.egraph, the
+    cache's graph lock), from the holds the engine records: each hold for
+    writing, with the op and the kind of work that took it and its stack.
+    Per kind of work: the time the paths waited behind its holds, how many
+    holds that was, their whole duration and the longest, beside all of the
+    kind's holds in the capture; then the time behind no hold for writing,
+    by how the wait began (behind readers, or the holder unknown). For
+    `publication`, the `dagql.publishResult` ops and the hold per op (p50,
+    p99, max), the holds no such op took (a waiter's handoff) apart, and the
+    calls that published; for `part`, the step that took
+    the lock and the function that took it; last, the stacks that kept
+    paths waiting longest. Needs a capture from an engine that records
+    holds.
   - `waits`: recorded waits (waiters matching the filters) by reason, by
     target (op class or resource, e.g. a lock) and by waiter → target, with
     count, total, p50 and max — lock contention, singleflight joins, lazy
@@ -828,8 +844,8 @@ type EngineLab {
   wcprofReport(
     source: Workspace!,
     """
-    classes, breakdown, clients, tree, children, critpath, waits, compare,
-    ancestors, occupancy, window, jq or summary.
+    classes, breakdown, clients, tree, children, critpath, holds, waits,
+    compare, ancestors, occupancy, window, jq or summary.
     """
     view: String! = "classes",
     """
@@ -850,7 +866,8 @@ type EngineLab {
     """
     excludeClass: String! = "",
     """
-    Substring of the client ID (see the summary or the clients view).
+    Substring of the client ID (see the summary or the clients view), or
+    several separated by commas.
     """
     client: String! = "",
     """
@@ -902,6 +919,16 @@ type EngineLab {
     """
     to: Int! = -1,
     """
+    holds view, critpath with `holds`: the ident of the lock ("" =
+    dagql.egraph, the cache's graph lock).
+    """
+    lock: String! = "",
+    """
+    critpath: split each wait on the lock by the kind of work of the holds it
+    waited behind, from the holds the engine records (see the `holds` view).
+    """
+    holds: Boolean! = false,
+    """
     jq: the jq filter applied to each event (jq -c -r), e.g.
     'select(.class == "Query.node") | [.id, .start_ms, .dur_ms] | @tsv'.
     """
@@ -929,7 +956,10 @@ type EngineLab {
       return missing
     }
     let name = wcprofCaptureNames[idx] ?? capture
+    let holdsFlag = if (holds) { "-holds=true" } else { "-holds=false" }
     let args = [
+      holdsFlag,
+      "-lock", lock,
       "-class", class,
       "-exclude-class", excludeClass,
       "-client", client,

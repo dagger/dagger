@@ -43,10 +43,17 @@ type Options struct {
 	// FromMS and ToMS bound the window view, in ms from the dump's start;
 	// negative means the op's own start or end.
 	FromMS, ToMS float64
+	// Lock is the ident of the lock the holds view reports on, and that the
+	// critpath view splits the waits on when Holds is set ("" = the cache's
+	// graph lock, dagql.egraph).
+	Lock string
+	// Holds makes the critpath view split each wait on the lock by the kind
+	// of work of the holds it waited behind (see the holds view).
+	Holds bool
 }
 
 // Views lists the supported report views.
-var Views = []string{"summary", "classes", "breakdown", "clients", "tree", "children", "critpath", "waits", "compare", "ancestors", "occupancy", "window", "events"}
+var Views = []string{"summary", "classes", "breakdown", "clients", "tree", "children", "critpath", "holds", "waits", "compare", "ancestors", "occupancy", "window", "events"}
 
 // Report writes the selected view of g to w.
 func Report(w io.Writer, g *Graph, opts Options) error {
@@ -78,6 +85,8 @@ func Report(w io.Writer, g *Graph, opts Options) error {
 		err = compare(o, g, opts)
 	case "critpath":
 		err = critpath(o, g, opts)
+	case "holds":
+		err = holdsView(o, g, opts)
 	case "waits":
 		waitsView(o, g, opts)
 	case "ancestors":

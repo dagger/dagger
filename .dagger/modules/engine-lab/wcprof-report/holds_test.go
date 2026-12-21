@@ -1,0 +1,243 @@
+package main
+
+import (
+	"strings"
+	"testing"
+
+	"github.com/dagger/dagger/engine/wcprof"
+)
+
+// hold records a hold of a lock for writing: taken by op taker (0 for none)
+// as kind of work, from the code stack names (innermost first, " < "-joined),
+// from start to end ms. lock is "" for a take that named none.
+func (b *dumpBuilder) hold(id, taker uint64, kind, lock, stack string, start, end int64) {
+	b.events = append(b.events, wcprof.DumpEvent{
+		Type: wcprof.DumpTypeHold, OpID: id, ParentID: taker,
+		ClassID: b.id(kind), IdentID: b.id(lock), MetaID: b.id(stack),
+		StartNS: start * msNS, EndNS: end * msNS,
+	})
+}
+
+// lockWaitBehind records a lock wait on ident that began behind the holder
+// holderID (a hold's ID, or wcprof.HolderReaders), and that a writer of kind
+// let in.
+func (b *dumpBuilder) lockWaitBehind(waiter uint64, ident string, holderID uint64, kind string, start, end int64) {
+	b.events = append(b.events, wcprof.DumpEvent{
+		Type: "wait", Reason: "lock", ParentID: waiter, IdentID: b.id(ident), ClassID: b.id(kind),
+		HolderID: holderID, StartNS: start * msNS, EndNS: end * msNS,
+	})
+}
+
+// fields collapses each line of a report to its fields separated by single
+// spaces, so that assertions don't depend on column widths.
+func fields(out string) string {
+	lines := strings.Split(out, "\n")
+	for i, l := range lines {
+		lines[i] = strings.Join(strings.Fields(l), " ")
+	}
+	return strings.Join(lines, "\n")
+}
+
+// holdsDump builds a check whose only critical-path wait is one on the graph
+// lock, from 20 to 60ms, that overlaps four holds and a gap with no hold:
+//
+//	15-35   publication, by the publishResult op of a call the check also ran
+//	35-50   part, taken by the prefetcher
+//	50-55   no hold (the wait began behind readers)
+//	55-58   a direct Lock, naming no lock
+//	58-62   publication again, but the handoff the call's waiter takes under
+//	        its own call op once the publishing op has ended
+//
+// A part hold from 70 to 75 overlaps no wait, nor does a publication hold from
+// 80 to 82 that no op took (an uncached result attached under no op). A second
+// publishResult op, of a call whose result was published without the lock,
+// took none.
+func holdsDump(t *testing.T) *Graph {
+	t.Helper()
+	b := newDump(t)
+	b.op(1, 0, "session_phase", "session.serveQuery", "main", "ok", 0, 100)
+	b.call(2, 1, "Query.slow", "main", 10, 100) // exec op 3
+	b.call(5, 1, "Query.published", "main", 0, 12)
+	b.op(10, 6, "internal", "dagql.publishResult", "main", "ok", 2, 8)
+	b.call(7, 1, "Query.cached", "main", 0, 3) // exec op 8
+	b.op(11, 8, "internal", "dagql.publishResult", "main", "ok", 1, 2)
+	b.lockWaitBehind(3, "dagql.egraph", wcprof.HolderReaders, "other", 20, 60)
+
+	b.hold(100, 10, "publication", "dagql.egraph", "dagql.(*Cache).initCompletedResult < dagql.(*Cache).GetOrInitCall", 15, 35)
+	b.hold(101, 0, "part", "dagql.egraph", "dagql.(*Cache).PrepareReadyPart < dagql.(*partPrefetcher).run", 35, 50)
+	b.hold(102, 0, "other", "", "dagql.(*Cache).offerRestore", 55, 58)
+	b.hold(103, 0, "part", "dagql.egraph", "dagql.(*Cache).holdRowsForCapture < dagql.(*Cache).CapturePersistedRecord", 70, 75)
+	b.hold(104, 5, "publication", "dagql.egraph", "dagql.(*Cache).releaseOngoingCallHandoff < dagql.(*Cache).GetOrInitCall", 58, 62)
+	b.hold(105, 0, "publication", "dagql.egraph", "dagql.(*Cache).AttachResult", 80, 82)
+	return b.graph()
+}
+
+// The holds view splits the time a check's critical path waited on the lock
+// into the holds it waited behind, by kind, publishing call and step, and
+// says what no write hold covered; the parts sum to the wait.
+func TestHoldsView(t *testing.T) {
+	g := holdsDump(t)
+	if len(g.Holds) != 6 || g.Holds[0].Taker == nil || g.Holds[0].Taker.ID != 10 {
+		t.Fatalf("holds: got %+v, want 6 by start, the first taken by op 10", g.Holds)
+	}
+	out := fields(report(t, g, Options{View: "holds", Op: 1}))
+	assertContains(t, out,
+		"holds of dagql.egraph: 6 recorded, 0 events dropped by the recorder",
+		"critical paths of 1 ops matching all ops, 100.00ms summed; 1 segments waiting on dagql.egraph, 40.00ms (40.0% of the paths)",
+		// kind: path_wait % | on-path takes, hold, longest | all takes, hold, longest
+		"publication 17.00ms 42.5% | 2 24.00ms 20.00ms | 3 26.00ms 20.00ms",
+		"part 15.00ms 37.5% | 1 15.00ms 15.00ms | 2 20.00ms 15.00ms",
+		"other 3.00ms 7.5% | 1 3.00ms 3.00ms | 1 3.00ms 3.00ms",
+		// 17 (15 + the handoff's 2) + 15 + 3 + the 5 no hold covered make the
+		// 40ms of the wait.
+		"(no write hold) 5.00ms 12.5%",
+		"began behind readers 5.00ms 12.5%",
+		// Publications are the publishResult ops, two in the recording, one
+		// of which took the lock once; the handoff is not a publication.
+		"publication: 2 dagql.publishResult ops in the recording; 1 of them took the lock, in 1 holds, 20.00ms held:",
+		"hold per op (an op that took none counts 0): p50 0ns p99 20.00ms max 20.00ms",
+		"other publication holds, taken by no dagql.publishResult op (a waiter's handoff, say): 2 holds by 1 ops, 6.00ms held, longest 4.00ms",
+		// The call that published, found from the publishResult op's parent;
+		// the handoff by the function that took it.
+		"Query.published 1 1 15.00ms 20.00ms 20.00ms",
+		"dagql.(*Cache).releaseOngoingCallHandoff 1 1 2.00ms 4.00ms 4.00ms",
+		// The step, and the function that took the lock under it.
+		"prefetcher 1 15.00ms 15.00ms 15.00ms",
+		"dagql.(*Cache).PrepareReadyPart 1 15.00ms 15.00ms 15.00ms",
+		"0ns of the part holds' path wait (0.0%) is under no named step",
+		"15.00ms 1 holds 20.00ms held publication dagql.(*Cache).initCompletedResult < dagql.(*Cache).GetOrInitCall",
+	)
+	// The part hold that no wait overlapped isn't on a path.
+	if strings.Contains(out, "holdRowsForCapture") {
+		t.Errorf("a hold no critical path waited behind is listed on a path:\n%s", out)
+	}
+}
+
+// With -holds, critpath attributes a wait on the lock to the kind of work of
+// the holds it waited behind, and says so on the path.
+func TestCritpathSplitsLockWaitsByHold(t *testing.T) {
+	g := holdsDump(t)
+	whole := fields(report(t, g, Options{View: "critpath", Op: 1}))
+	assertContains(t, whole, "40.00ms 40.0% 1 wait lock dagql.egraph\n")
+
+	out := fields(report(t, g, Options{View: "critpath", Op: 1, Holds: true}))
+	assertContains(t, out,
+		"critpath of op 1: 100.00ms",
+		"17.00ms 17.0% 1 wait lock dagql.egraph held by publication\n",
+		"15.00ms 15.0% 1 wait lock dagql.egraph held by part\n",
+		"3.00ms 3.0% 1 wait lock dagql.egraph held by other\n",
+		"5.00ms 5.0% 1 wait lock dagql.egraph held by (no write hold)\n",
+		"dur 40.00ms own 40.00ms ⏳ lock → dagql.egraph [held by publication 17.00ms, part 15.00ms, (no write hold) 5.00ms, other 3.00ms]\n",
+	)
+	if strings.Contains(out, "% 1 wait lock dagql.egraph\n") {
+		t.Errorf("the lock wait stays whole with -holds:\n%s", out)
+	}
+}
+
+// A dump from an engine that recorded no holds says so, in both views, rather
+// than reporting every wait as behind no hold.
+func TestHoldsViewWithoutHolds(t *testing.T) {
+	b := newDump(t)
+	b.op(1, 0, "session_phase", "session.serveQuery", "main", "ok", 0, 100)
+	b.lockWait(1, "dagql.egraph", "other", 20, 60)
+	g := b.graph()
+	assertContains(t, report(t, g, Options{View: "holds", Op: 1}), "the dump records no hold of dagql.egraph")
+	out := report(t, g, Options{View: "critpath", Op: 1, Holds: true})
+	assertContains(t, fields(out), "the dump records no hold of dagql.egraph, so its waits stay whole", "40.00ms 40.0% 1 wait lock dagql.egraph\n")
+}
+
+// The lock a view reports on is the one its option names; the holds of other
+// locks are left out.
+func TestHoldsViewLockOption(t *testing.T) {
+	b := newDump(t)
+	b.op(1, 0, "session_phase", "session.serveQuery", "main", "ok", 0, 100)
+	b.lockWaitBehind(1, "other.mu", wcprof.HolderUnknown, "other", 10, 30)
+	b.hold(100, 0, "part", "other.mu", "pkg.takeIt", 5, 20)
+	b.hold(101, 0, "part", "dagql.egraph", "pkg.takeItToo", 20, 30)
+	// A direct Lock names no lock: it is a hold of the graph lock, not of
+	// every lock a view is asked about.
+	b.hold(102, 0, "other", "", "dagql.(*Cache).countBootRestored", 22, 28)
+	g := b.graph()
+	out := fields(report(t, g, Options{View: "holds", Op: 1, Lock: "other.mu"}))
+	assertContains(t, out,
+		"holds of other.mu: 1 recorded",
+		"part 10.00ms 50.0% | 1 15.00ms 15.00ms | 1 15.00ms 15.00ms",
+		"(no write hold) 10.00ms 50.0%",
+		"began with the holder unknown 10.00ms 50.0%",
+	)
+	if strings.Contains(out, "takeItToo") || strings.Contains(out, "countBootRestored") {
+		t.Errorf("a hold of another lock is reported:\n%s", out)
+	}
+	// The graph lock has the hold that named no lock, and a lock that has no
+	// hold of its own says so rather than splitting its waits by the graph's.
+	assertContains(t, fields(report(t, g, Options{View: "holds", Op: 1, Lock: "dagql.egraph"})),
+		"holds of dagql.egraph: 2 recorded", "other 0ns 0.0% | 0 0ns 0ns | 1 6.00ms 6.00ms")
+	b = newDump(t)
+	b.op(1, 0, "session_phase", "session.serveQuery", "main", "ok", 0, 100)
+	b.lockWaitBehind(1, "dagql.sessions", wcprof.HolderUnknown, "other", 10, 30)
+	b.hold(100, 0, "other", "", "dagql.(*Cache).countBootRestored", 5, 25)
+	g = b.graph()
+	assertContains(t, report(t, g, Options{View: "holds", Op: 1, Lock: "dagql.sessions"}), "the dump records no hold of dagql.sessions")
+	assertContains(t, fields(report(t, g, Options{View: "critpath", Op: 1, Holds: true, Lock: "dagql.sessions"})),
+		"the dump records no hold of dagql.sessions, so its waits stay whole", "20.00ms 20.0% 1 wait lock dagql.sessions\n")
+}
+
+// A part hold's step is the entry its lock was taken from: the outermost
+// function of its stack that names a step.
+func TestPartStep(t *testing.T) {
+	for name, tc := range map[string]struct {
+		stack []string
+		want  string
+	}{
+		"prefetcher installing": {
+			[]string{"dagql.(*Cache).PrepareReadyPart", "dagql.(*partPrefetcher).run", "dagql.(*partPrefetcher).runAhead.func1"},
+			"prefetcher",
+		},
+		"demand installing": {
+			[]string{"dagql.(*Cache).CommitReadyPart", "dagql.(*Cache).installChainPart", "dagql.(*Cache).demandPart"},
+			"read on demand",
+		},
+		"capture": {
+			[]string{"dagql.(*Cache).holdRowsForCapture", "dagql.(*Cache).CapturePersistedRecord"},
+			"capture",
+		},
+		"install alone": {
+			[]string{"dagql.(*Cache).settlePart", "dagql.(*Cache).RunLazyTask"},
+			"install",
+		},
+		"native evaluation": {
+			[]string{"dagql.(*PartHost).RunNative", "core.(*filesystemOutput).lazyEvalFunc.func3", "dagql.(*Cache).runLazyEvalBody", "dagql.(*Cache).runLazyTask.func1"},
+			"native evaluation",
+		},
+		"end of task body": {
+			[]string{"dagql.(*Cache).endPartTaskBody", "dagql.(*Cache).runLazyEvalBody", "dagql.(*Cache).runLazyTask.func1"},
+			"end of task body",
+		},
+		"release": {
+			[]string{"dagql.(*Cache).releasePartRow", "dagql.(*Cache).runLazyTask.func1.1", "dagql.(*Cache).runLazyTask.func1"},
+			"release",
+		},
+		"unnamed":  {[]string{"dagql.(*Cache).releaseOwned", "dagql.(*Cache).release"}, unmappedStep + "dagql.(*Cache).release"},
+		"no stack": {nil, unmappedStep + "(no stack)"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			if got := partStep(tc.stack); got != tc.want {
+				t.Fatalf("partStep(%v) = %q, want %q", tc.stack, got, tc.want)
+			}
+		})
+	}
+}
+
+// A filter on the client takes several, so that the views walk the critical
+// paths of the checks that share an engine in one report.
+func TestFilterTakesSeveralClients(t *testing.T) {
+	f := Filter{Client: "aa11,bb22"}
+	for client, want := range map[string]bool{"x-aa11-y": true, "bb22": true, "cc33": false, "": false} {
+		if got := f.Match(&Op{Client: client}); got != want {
+			t.Errorf("client %q matches %q: %t, want %t", client, f.Client, got, want)
+		}
+	}
+	if !(Filter{}).Match(&Op{Client: "cc33"}) {
+		t.Error("an empty client filter excludes an op")
+	}
+}

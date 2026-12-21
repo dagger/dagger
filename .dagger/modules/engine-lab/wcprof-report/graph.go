@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"fmt"
 	"io"
 	"regexp"
@@ -63,8 +64,12 @@ type Wait struct {
 	// writer whose release let it in, "readers" when none did; "" when the
 	// dump doesn't say.
 	Holder string
-	Start  int64
-	End    int64
+	// HolderID is, for a lock wait, what held the lock when the wait began:
+	// the ID of a hold (Hold.ID), wcprof.HolderReaders, or
+	// wcprof.HolderUnknown; 0 when the dump doesn't say.
+	HolderID uint64
+	Start    int64
+	End      int64
 }
 
 // Dur is the wait's wall duration.
@@ -87,6 +92,10 @@ type Graph struct {
 	ByID   map[uint64]*Op
 	Waits  []*Wait
 	Links  []*Link
+	// Holds are the recorded holds of locks for writing, by start (see
+	// Hold).
+	Holds       []*Hold
+	holdsByLock map[string][]*Hold
 	// Start/End bound all recorded ops (recorder-relative ns). Reported
 	// times are relative to Start.
 	Start, End int64
@@ -137,8 +146,19 @@ func Build(header *wcprof.DumpHeader, events []wcprof.DumpEvent) *Graph {
 				Reason:   ev.Reason,
 				Ident:    str(ev.IdentID),
 				Holder:   str(ev.ClassID),
+				HolderID: ev.HolderID,
 				Start:    ev.StartNS,
 				End:      max(ev.EndNS, ev.StartNS),
+			})
+		case wcprof.DumpTypeHold:
+			g.Holds = append(g.Holds, &Hold{
+				ID:      ev.OpID,
+				TakerID: ev.ParentID,
+				Kind:    str(ev.ClassID),
+				Lock:    str(ev.IdentID),
+				Stack:   splitStack(str(ev.MetaID)),
+				Start:   ev.StartNS,
+				End:     max(ev.EndNS, ev.StartNS),
 			})
 		case "link":
 			g.Links = append(g.Links, &Link{
@@ -182,6 +202,13 @@ func Build(header *wcprof.DumpHeader, events []wcprof.DumpEvent) *Graph {
 		}
 		return cmpInt64(int64(a.ID), int64(b.ID))
 	})
+
+	slices.SortFunc(g.Holds, func(a, b *Hold) int {
+		return cmp.Or(cmpInt64(a.Start, b.Start), cmpInt64(int64(a.ID), int64(b.ID)))
+	})
+	for _, h := range g.Holds {
+		h.Taker = g.ByID[h.TakerID]
+	}
 
 	// Exec ops by ident, so exec-reason ident waits can resolve to them.
 	execByIdent := make(map[string]*Op)
@@ -352,6 +379,17 @@ type Filter struct {
 	Kind         string
 }
 
+// matchesClient reports whether client contains one of the substrings of
+// f.Client, separated by commas (a client ID holds no comma).
+func (f Filter) matchesClient(client string) bool {
+	for _, sub := range strings.Split(f.Client, ",") {
+		if sub != "" && strings.Contains(client, sub) {
+			return true
+		}
+	}
+	return false
+}
+
 // Match reports whether op passes the filter.
 func (f Filter) Match(op *Op) bool {
 	if op == nil {
@@ -360,7 +398,7 @@ func (f Filter) Match(op *Op) bool {
 	if f.Kind != "" && op.Kind != f.Kind {
 		return false
 	}
-	if f.Client != "" && !strings.Contains(op.Client, f.Client) {
+	if f.Client != "" && !f.matchesClient(op.Client) {
 		return false
 	}
 	if f.Class != nil && !f.Class.MatchString(op.Class) {

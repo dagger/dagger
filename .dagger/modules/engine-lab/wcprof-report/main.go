@@ -1,7 +1,8 @@
 // Command wcprof-report turns an engine wcprof dump (see engine/wcprof) into
 // small, agent-sized reports: per-class self time, per-parent child
 // breakdowns grouped into shapes, per-client activity over time, one op's
-// subtree or direct-children table, its critical path, aggregated waits, a
+// subtree or direct-children table, its critical path, the holds of a lock
+// that its critical paths waited behind, aggregated waits, a
 // per-class comparison against a baseline dump, or name-resolved NDJSON
 // events for jq.
 //
@@ -29,7 +30,7 @@ func main() {
 	flag.StringVar(&opts.View, "view", "summary", "report view: "+strings.Join(Views, ", "))
 	flag.StringVar(&class, "class", "", "regexp over op classes (e.g. '^Query\\.node$')")
 	flag.StringVar(&excludeClass, "exclude-class", "", "regexp over op classes to leave out (e.g. '^Query\\.')")
-	flag.StringVar(&opts.Filter.Client, "client", "", "substring of the client ID")
+	flag.StringVar(&opts.Filter.Client, "client", "", "substring of the client ID, or several separated by commas")
 	flag.StringVar(&opts.Filter.Kind, "kind", "", "exact op kind (call, call_exec, lazy, exec, ...)")
 	flag.Uint64Var(&opts.Op, "op", 0, "tree/children/critpath/window views: root op ID (default: slowest matching op; critpath: every outermost matching op; window: required)")
 	flag.IntVar(&opts.Depth, "depth", 6, "tree/critpath views: levels to print below the root")
@@ -46,6 +47,8 @@ func main() {
 	flag.IntVar(&opts.Levels, "levels", 3, "ancestors view: ancestor classes to key on")
 	flag.Float64Var(&opts.FromMS, "from", -1, "window view: start, ms from the dump's start (default: the op's start)")
 	flag.Float64Var(&opts.ToMS, "to", -1, "window view: end, ms from the dump's start (default: the op's end)")
+	flag.StringVar(&opts.Lock, "lock", "", "holds view, critpath -holds: ident of the lock (default: dagql.egraph, the cache's graph lock)")
+	flag.BoolVar(&opts.Holds, "holds", false, "critpath view: split each wait on the lock by the kind of work of the holds it waited behind (see the holds view)")
 	flag.Usage = func() {
 		fmt.Fprintf(flag.CommandLine.Output(), "usage: wcprof-report [flags] <dump>\n")
 		flag.PrintDefaults()
