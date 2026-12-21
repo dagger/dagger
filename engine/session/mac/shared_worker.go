@@ -56,7 +56,7 @@ test "$(/usr/bin/shasum -a 256 "$worker/dagger" | /usr/bin/awk '{print $1}')" = 
 	config := script + cluster + "\nDAGGER_CLUSTER\n" +
 		"/bin/cat > \"$worker/shared-cluster.libsonnet\" <<'DAGGER_SHARED_CLUSTER'\n" + sharedWorkerCluster + "\nDAGGER_SHARED_CLUSTER\n" +
 		"/bin/cat > \"$worker/start-shared.sh\" <<'DAGGER_SHARED_START'\n" + startSharedWorker + "\nDAGGER_SHARED_START\n"
-	_, err = g.runSharedContainerSetup(ctx, []string{"/bin/sh", "-c", config, "mac-worker", stage, sharedContainerWorkerDir, cli.digest})
+	err = g.runSharedContainerSetup(ctx, []string{"/bin/sh", "-c", config, "mac-worker", stage, sharedContainerWorkerDir, cli.digest})
 	return err
 }
 
@@ -72,7 +72,7 @@ func (g *guest) startSharedWorkerServices(ctx context.Context, state string) err
 		"DAGGER_MAC_SHARED_WORKER=" + sharedGuestWorkerRoot, "DAGGER_MAC_SHARED_SLOTS=" + strconv.Itoa(sharedWorkerSlots),
 		"DAGGER_MAC_CAS_MIB=" + strconv.FormatUint(uint64(casMiB), 10), "MAC_STATE=" + state,
 		"/bin/sh", path.Join(sharedContainerWorkerDir, "start-shared.sh"), sharedContainerWorkerDir}
-	if _, err := g.runSharedContainerSetup(ctx, start); err != nil {
+	if err := g.runSharedContainerSetup(ctx, start); err != nil {
 		return fmt.Errorf("start shared Mac Buildbarn services: %w", err)
 	}
 	return nil
@@ -82,7 +82,7 @@ func (g *guest) provisionSharedWorkerAccounts(ctx context.Context) (rerr error) 
 	ctx, span := startSpan(ctx, "Create shared Mac slot accounts", dagtel.Internal())
 	defer endSpan(span, &rerr)
 	span.SetAttributes(attribute.Int("dagger.mac.worker.slots", sharedWorkerSlots))
-	_, err := g.runSharedContainerSetup(ctx, []string{"/usr/bin/lockf", "-k", sharedContainerUsersLock, "/bin/sh", "-c",
+	err := g.runSharedContainerSetup(ctx, []string{"/usr/bin/lockf", "-k", sharedContainerUsersLock, "/bin/sh", "-c",
 		createSharedWorkerAccounts, "mac-worker-accounts", strconv.Itoa(sharedWorkerSlots), sharedGuestWorkerRoot})
 	if err != nil {
 		return fmt.Errorf("create shared Mac slot accounts: %w", err)

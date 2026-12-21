@@ -731,6 +731,7 @@ func waitForRelease[T any](ctx context.Context, recv func() (T, error)) error {
 	return err
 }
 
+//nolint:gocyclo // The lease owns the VM and releases resources in reverse order on every exit.
 func (p *Provider) Lease(stream Machines_LeaseServer) (rerr error) {
 	ctx, span := p.startRPC(stream.Context(), "Mac worker lease", dagtel.Passthrough())
 	defer endSpan(span, &rerr)

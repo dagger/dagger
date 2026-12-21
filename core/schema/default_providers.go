@@ -25,7 +25,7 @@ func defaultGitAuth(ctx context.Context, _ dagql.ObjectResult[*core.Query], a gi
 	// Apply the default to the HTTPS candidate so Git can still try SSH.
 	remote, err := gitutil.ParseURL(a.URL)
 	if err != nil || remote.User != nil || (remote.Scheme != gitutil.HTTPProtocol && remote.Scheme != gitutil.HTTPSProtocol) {
-		return nil
+		return nil //nolint:nilerr // Only parsed HTTP URLs receive the default credentials.
 	}
 	return setDefaultProvider[*core.GitHTTPAuthProvider](ctx, req, sockets.GitAuth, dagql.Selector{Field: "gitHttpAuthProvider", View: call.View(engine.ServiceEndpointsVersion)}, "httpAuthProvider")
 }

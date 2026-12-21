@@ -124,13 +124,13 @@ func startProviderSSH(cmd *exec.Cmd) (net.Conn, error) {
 func ServeVMHost(ctx context.Context, hostID string, in io.Reader, out io.Writer) error {
 	// A partition can leave SSH waiting without sending EOF. An idle healthy
 	// gRPC client answers these HTTP/2 pings even with no active viewer.
-	return serveVMHost(ctx, hostID, in, out, &http2.Server{
-		ReadIdleTimeout: 30 * time.Second,
-		PingTimeout:     15 * time.Second,
+	return serveVMHost(ctx, hostID, in, out, &http2.Server{ //nolint:staticcheck // SSH carries one HTTP/2 connection without a listener.
+		ReadIdleTimeout: 30 * time.Second, //nolint:staticcheck // SSH carries one HTTP/2 connection without a listener.
+		PingTimeout:     15 * time.Second, //nolint:staticcheck // SSH carries one HTTP/2 connection without a listener.
 	})
 }
 
-func serveVMHost(ctx context.Context, hostID string, in io.Reader, out io.Writer, transport *http2.Server) error {
+func serveVMHost(ctx context.Context, hostID string, in io.Reader, out io.Writer, transport *http2.Server) error { //nolint:staticcheck // SSH carries one HTTP/2 connection without a listener.
 	provider := NewProvider(ctx, hostID)
 	server := grpc.NewServer()
 	RegisterMachinesServer(server, sshHostedMachines{provider})
@@ -140,7 +140,7 @@ func serveVMHost(ctx context.Context, hostID string, in io.Reader, out io.Writer
 	return provider.Close()
 }
 
-func serveVMHostTransport(ctx context.Context, in io.Reader, out io.Writer, server *grpc.Server, transport *http2.Server) {
+func serveVMHostTransport(ctx context.Context, in io.Reader, out io.Writer, server *grpc.Server, transport *http2.Server) { //nolint:staticcheck // SSH carries one HTTP/2 connection without a listener.
 	defer server.Stop()
 	conn, peer := net.Pipe()
 	defer conn.Close()
@@ -149,7 +149,7 @@ func serveVMHostTransport(ctx context.Context, in io.Reader, out io.Writer, serv
 	defer stop()
 	go func() { _, _ = io.Copy(peer, in); _ = peer.Close() }()
 	go func() { _, _ = io.Copy(out, peer); _ = peer.Close() }()
-	transport.ServeConn(conn, &http2.ServeConnOpts{Context: ctx, Handler: server})
+	transport.ServeConn(conn, &http2.ServeConnOpts{Context: ctx, Handler: server}) //nolint:staticcheck // SSH carries one HTTP/2 connection without a listener.
 }
 
 func (p *remoteVMHost) Register(server *grpc.Server) {
@@ -159,7 +159,7 @@ func (p *remoteVMHost) Register(server *grpc.Server) {
 }
 func (p *remoteVMHost) Close() error {
 	err := p.conn.Close()
-	if errors.Is(err, grpc.ErrClientConnClosing) {
+	if errors.Is(err, grpc.ErrClientConnClosing) { //nolint:staticcheck // A second Close returns this sentinel in the pinned gRPC version.
 		return nil
 	}
 	return err
@@ -410,7 +410,7 @@ func (conn desktopViewerConn) Read(buf []byte) (int, error) {
 // CLI over their private SSH connection. Never forward them to the Engine.
 const (
 	desktopSSHUser    = "x-dagger-ssh-desktop-user"
-	desktopSSHPass    = "x-dagger-ssh-desktop-password-bin"
+	desktopSSHPass    = "x-dagger-ssh-desktop-password-bin" //nolint:gosec // This is a metadata name, not a credential.
 	desktopSSHRequest = "x-dagger-ssh-desktop-login"
 )
 

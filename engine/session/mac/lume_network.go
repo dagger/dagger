@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"time"
@@ -179,6 +180,22 @@ func stopSharedGateway(ctx context.Context, dir, rawPID string) error {
 	pid, err := strconv.Atoi(strings.TrimSpace(rawPID))
 	if err != nil || pid < 2 {
 		return errors.New("invalid PID in shared Lume network directory")
+	}
+	// BusyBox ps does not support the Darwin arguments. On Linux check
+	// the exact argument vector, including paths with spaces.
+	if runtime.GOOS == "linux" {
+		data, err := os.ReadFile(filepath.Join("/proc", strconv.Itoa(pid), "cmdline"))
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		argv := strings.Split(strings.TrimSuffix(string(data), "\x00"), "\x00")
+		if len(argv) != 3 || filepath.Base(argv[0]) != "cua-netgw" || argv[1] != "-config" || argv[2] != filepath.Join(dir, "gateway.json") {
+			return nil
+		}
+		return killSharedGateway(pid)
 	}
 	command, err := run(ctx, nil, "/bin/ps", "-ww", "-p", strconv.Itoa(pid), "-o", "command=")
 	if err != nil {

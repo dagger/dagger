@@ -6,10 +6,12 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -63,7 +65,8 @@ func (m machine) resolveCua(ctx context.Context, req *Requirements) (machine, er
 	} else {
 		release, ok := managedXcodeReleases[version]
 		if !ok {
-			return machine{}, status.Errorf(codes.NotFound, "no automatic download for Xcode %q. Select a supported release or configure machines.xcode on the VM host", version)
+			versions := strings.Join(slices.Sorted(maps.Keys(managedXcodeReleases)), ", ")
+			return machine{}, status.Errorf(codes.NotFound, "no automatic download for Xcode %q. Choose one of %s or configure machines.xcode on the VM host", version, versions)
 		}
 		// Of the two managed images, only Sequoia supports Xcode 16
 		// and only Tahoe supports Xcode 26.
@@ -305,7 +308,7 @@ func verifyCuaDigest(dir, name, image string) error {
 		return fmt.Errorf("read the Mac VM image digest: %w", err)
 	}
 	if expected == "" || !strings.EqualFold(strings.TrimSpace(string(digest)), expected) {
-		return fmt.Errorf("Mac VM image digest does not match %q", expected)
+		return fmt.Errorf("the Mac VM image digest does not match %q", expected)
 	}
 	return nil
 }
@@ -352,11 +355,11 @@ func (a *cuaAllocation) dispose(parent context.Context) (rerr error) {
 // away. Keep the call open during cancellation so normal cleanup can delete
 // the VM after it starts. A separate lock records a lost reply or CLI exit
 // without preventing the shared pool from starting a replacement.
-func (api *cuaTransport) forkSandbox(ctx context.Context, source, name string) (*CuaRPCSandboxResponse, error) {
+func (t *cuaTransport) forkSandbox(ctx context.Context, source, name string) (*CuaRPCSandboxResponse, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	pending, err := lockCua(ctx, filepath.Join(api.stateDir, name+".fork"))
+	pending, err := lockCua(ctx, filepath.Join(t.stateDir, name+".fork"))
 	if err != nil {
 		return nil, err
 	}
@@ -373,7 +376,7 @@ func (api *cuaTransport) forkSandbox(ctx context.Context, source, name string) (
 	defer stop()
 	var response CuaRPCSandboxResponse
 	request := &CuaRPCForkRequest{Source: source, Name: name}
-	err = api.conn.Invoke(forkCtx, cuaSandboxRPC+"ForkSandbox", request, &response)
+	err = t.conn.Invoke(forkCtx, cuaSandboxRPC+"ForkSandbox", request, &response)
 	switch status.Code(err) {
 	case codes.Canceled, codes.DeadlineExceeded, codes.Unavailable:
 		return nil, err
@@ -398,8 +401,8 @@ func deleteCuaSandbox(ctx context.Context, api *cuaTransport, name string, cance
 
 // A restore may not be visible yet. Retry on later allocations for the
 // same interval used for interrupted local clones.
-func (api *cuaTransport) reapFork(ctx context.Context, name string) {
-	record := filepath.Join(api.stateDir, name+".fork")
+func (t *cuaTransport) reapFork(ctx context.Context, name string) {
+	record := filepath.Join(t.stateDir, name+".fork")
 	lock := flock.New(record, flock.SetFlag(os.O_RDWR))
 	defer lock.Close()
 	if ok, _ := lock.TryLock(); !ok {
@@ -410,7 +413,7 @@ func (api *cuaTransport) reapFork(ctx context.Context, name string) {
 	if err != nil || !info.Mode().IsRegular() {
 		return
 	}
-	err = api.DeleteSandbox(ctx, name)
+	err = t.DeleteSandbox(ctx, name)
 	if err == nil || status.Code(err) == codes.NotFound && time.Since(info.ModTime()) >= unsettledLumeCloneAge {
 		_ = os.Remove(record)
 	}

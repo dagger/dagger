@@ -239,7 +239,7 @@ func verifyWorkspacePayloads(ctx context.Context, dir string, blobs map[digest.D
 			return err
 		}
 		if actual != expected {
-			return fmt.Errorf("Mac workspace payload digest mismatch: got %s, expected %s", actual, expected)
+			return fmt.Errorf("the Mac workspace payload digest mismatch: got %s, expected %s", actual, expected)
 		}
 	}
 	return ctx.Err()
@@ -336,7 +336,7 @@ func (t *WorkspaceTree) resolve(name string) (*workspaceRecord, error) {
 			continue
 		}
 		if len(pending) != 0 && record.Header.Typeflag != tar.TypeDir {
-			return nil, fmt.Errorf("Mac workspace path %q must be a directory", current)
+			return nil, fmt.Errorf("the Mac workspace path %q must be a directory", current)
 		}
 		parent = append(parent, part)
 	}
@@ -366,7 +366,7 @@ func (t *WorkspaceTree) ExtractFile(ctx context.Context, name, dest string) (rer
 	}
 	record = t.fileRecord(record)
 	if record.Header.Typeflag != tar.TypeReg {
-		return fmt.Errorf("Mac workspace path %q must be a regular file", name)
+		return fmt.Errorf("the Mac workspace path %q must be a regular file", name)
 	}
 	header := record.Header
 	span.SetAttributes(attribute.Int64("dagger.io/mac.output.payload.bytes", header.Size))
@@ -397,7 +397,7 @@ func (t *WorkspaceTree) Extract(ctx context.Context, name, dest string) (rerr er
 		return err
 	}
 	if record.Header.Typeflag != tar.TypeDir {
-		return fmt.Errorf("Mac workspace path %q must be a directory", name)
+		return fmt.Errorf("the Mac workspace path %q must be a directory", name)
 	}
 	base := record.Header.Name
 	entries, bytes, err := materializeWorkspace(dest, func(visit func(string, *tar.Header, io.Reader) error) (int, int64, error) {

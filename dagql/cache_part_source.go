@@ -82,8 +82,8 @@ type PartSourceLease struct {
 	releaseErr   error
 }
 
-func (source *PartSourceLease) resourceScope() resultResourceScope {
-	return resultResourceScope{sessionID: source.sessionID, macAuthority: source.macAuthority}
+func (s *PartSourceLease) resourceScope() resultResourceScope {
+	return resultResourceScope{sessionID: s.sessionID, macAuthority: s.macAuthority}
 }
 
 func (s *PartSourceLease) Descriptor() PartDescriptor {

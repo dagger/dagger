@@ -2380,6 +2380,7 @@ func (state *ContainerExecState) evaluateOutputs(ctx context.Context, container 
 		// metaSpec.Args is the fully-resolved command (entrypoint + args); execMD is
 		// the same in-process pointer the executor reads, so both profile sources see
 		// one identical value. ProfArgs is json:"-", so this cannot perturb a cache key.
+		var legacyInputs *functionCallMacObservations
 		if execMD != nil {
 			execMD.ProfArgs = slices.Clone(metaSpec.Args)
 			// Same in-process pattern, for the executor's "starting
@@ -2413,6 +2414,11 @@ func (state *ContainerExecState) evaluateOutputs(ctx context.Context, container 
 					// one that can't be told apart from the other execs
 					// gets none, or every exec would.
 					execMD.FunctionErrorFile = fnCall.MarksModuleProcess()
+					if !fnCall.MarksModuleProcess() {
+						// Calls through the module API can bypass the ordinary nested
+						// provider route. A legacy process shares its function recorder.
+						legacyInputs = fnCall.macObservations
+					}
 				}
 			}
 		}
@@ -2543,7 +2549,7 @@ func (state *ContainerExecState) evaluateOutputs(ctx context.Context, container 
 			<-execErrCh
 		}
 		stopServiceMonitors()
-		if usedMac != nil && usedMac.Load() {
+		if (usedMac != nil && usedMac.Load()) || legacyInputs.hasObservations() {
 			if err := container.RequireMacProvisioningAuthority(ctx); err != nil {
 				unscopedMacOutput = true
 				return err
@@ -2604,7 +2610,7 @@ func (container *Container) RequireMacProvisioningAuthority(ctx context.Context)
 	}
 	host := container.PartHostBinding()
 	if host == nil {
-		return fmt.Errorf("Mac-dependent exec has no cache result to scope")
+		return fmt.Errorf("a Mac-dependent exec has no cache result to scope")
 	}
 	return host.AddDependencies(ctx, []dagql.AnyResult{marker})
 }

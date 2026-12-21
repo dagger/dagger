@@ -121,7 +121,7 @@ func (srv *Server) macProvisioningClient(ctx context.Context, method string) (ma
 	}
 	conn := caller.Conn()
 	if conn == nil {
-		return nil, fmt.Errorf("Mac provisioning client %q has no attachable connection", source.clientID)
+		return nil, fmt.Errorf("the Mac provisioning client %q has no attachable connection", source.clientID)
 	}
 	return mac.NewTracingMachinesClient(conn, inherited && route.nativeAncestor), nil
 }

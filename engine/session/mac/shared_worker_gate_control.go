@@ -20,6 +20,8 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
+const sharedContainerAuthorizedKeys = "/private/var/db/dagger-mac-ssh"
+
 type sharedWorkerAccountInfo struct {
 	name     string
 	uid, gid int

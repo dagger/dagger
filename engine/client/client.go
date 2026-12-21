@@ -332,6 +332,22 @@ func NestedSession() bool {
 	return ok
 }
 
+func (params Params) validateProviderAccess() error {
+	if err := ValidateSharedSecrets(params.SharedSecrets); err != nil {
+		return err
+	}
+	if err := params.DefaultProviders.Validate(); err != nil {
+		return err
+	}
+	if params.HostPolicy != nil && (params.DefaultProviders != (DefaultProviders{}) || len(params.SharedSecrets) != 0) {
+		return errors.New("host policy does not allow provider sockets")
+	}
+	if NestedSession() && (params.DefaultProviders != (DefaultProviders{}) || len(params.SharedSecrets) != 0) {
+		return errors.New("select providers on the client that starts the session")
+	}
+	return nil
+}
+
 func Connect(ctx context.Context, params Params) (_ *Client, rerr error) {
 	loadWorkspaceModules, err := normalizeWorkspaceModuleLoading(
 		params.LoadWorkspaceModules,
@@ -343,17 +359,8 @@ func Connect(ctx context.Context, params Params) (_ *Client, rerr error) {
 	params.LoadWorkspaceModules = loadWorkspaceModules
 	params.SkipWorkspaceModules = false
 
-	if err := ValidateSharedSecrets(params.SharedSecrets); err != nil {
+	if err := params.validateProviderAccess(); err != nil {
 		return nil, err
-	}
-	if err := params.DefaultProviders.Validate(); err != nil {
-		return nil, err
-	}
-	if params.HostPolicy != nil && (params.DefaultProviders != (DefaultProviders{}) || len(params.SharedSecrets) != 0) {
-		return nil, errors.New("host policy does not allow provider sockets")
-	}
-	if NestedSession() && (params.DefaultProviders != (DefaultProviders{}) || len(params.SharedSecrets) != 0) {
-		return nil, errors.New("select providers on the client that starts the session")
 	}
 	c := &Client{Params: params}
 

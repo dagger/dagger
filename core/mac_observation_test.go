@@ -24,10 +24,12 @@ func TestMacObservationsReachEnclosingModule(t *testing.T) {
 
 	// The cache callback passes observations even if the nested module
 	// returned from cache or failed.
+	require.False(t, call.macObservations.hasObservations())
 	nested := dagql.ObservedInput{Selector: "mac:nested", Identity: "nested"}
 	private := dagql.ObservedInput{Selector: "mac:private"}
 	require.NoError(t, noteMacObservations(ctx, []dagql.ObservedInput{nested, private, nested}))
 
+	require.True(t, call.macObservations.hasObservations())
 	require.Equal(t, []dagql.ObservedInput{nested, private}, call.macObservations.snapshot())
 }
 

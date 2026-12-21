@@ -239,25 +239,11 @@ func macContainerExec(ctx context.Context, c *MacContainer, a MacContainerExecAr
 	if spec.AllowSharedMachine && c.LastAction.Self() == nil {
 		// Keep the first action's path in descendants. Files may contain
 		// absolute paths. The execution nonce must not affect this path.
-		workspace, err := c.Workspace.ContentPreferredDigest(ctx)
+		root, err := c.sharedWorkspaceRoot(ctx, spec)
 		if err != nil {
 			return nil, err
 		}
-		recipe, err := json.Marshal(spec)
-		if err != nil {
-			return nil, err
-		}
-		rootKey := sha256.New()
-		_, _ = io.WriteString(rootKey, string(workspace))
-		_, _ = rootKey.Write(recipe)
-		for _, binding := range c.Services {
-			serviceDigest, err := binding.Service.ContentPreferredDigest(ctx)
-			if err != nil {
-				return nil, err
-			}
-			_, _ = io.WriteString(rootKey, "\x00"+string(serviceDigest))
-		}
-		spec.Action.Root = fmt.Sprintf("/private/tmp/dagger-mac-container-%x/container", rootKey.Sum(nil)[:16])
+		spec.Action.Root = root
 	}
 	if action.SkipCache || len(spec.SecretNames) > 0 {
 		spec.Nonce = rand.Text()
@@ -329,10 +315,34 @@ func macContainerExec(ctx context.Context, c *MacContainer, a MacContainerExecAr
 	return &cp, nil
 }
 
+func (c *MacContainer) sharedWorkspaceRoot(ctx context.Context, spec MacWorkspaceSpec) (string, error) {
+	workspace, err := c.Workspace.ContentPreferredDigest(ctx)
+	if err != nil {
+		return "", err
+	}
+	recipe, err := json.Marshal(spec)
+	if err != nil {
+		return "", err
+	}
+	rootKey := sha256.New()
+	_, _ = io.WriteString(rootKey, string(workspace))
+	_, _ = rootKey.Write(recipe)
+	for _, binding := range c.Services {
+		serviceDigest, err := binding.Service.ContentPreferredDigest(ctx)
+		if err != nil {
+			return "", err
+		}
+		_, _ = io.WriteString(rootKey, "\x00"+string(serviceDigest))
+	}
+	return fmt.Sprintf("/private/tmp/dagger-mac-container-%x/container", rootKey.Sum(nil)[:16]), nil
+}
+
 func (spec MacWorkspaceSpec) canShareMacContainerMachine(machine *Mac, hasSystemState bool) bool {
 	// A lazy checkpoint can cover the VM recipe. Only the resolved lease can
 	// confirm that no changes remain to replay.
-	return !spec.CaptureMachine && !spec.AsRoot && len(spec.SecretNames) == 0 &&
+	// Only an explicit exclusive request sets this on the original recipe.
+	// Resolution also requires private VM support for shared candidates.
+	return !machine.Requirements.PrivateMachine && !spec.CaptureMachine && !spec.AsRoot && len(spec.SecretNames) == 0 &&
 		(hasSystemState || !machine.HasSystemChanges()) && !path.IsAbs(spec.Action.Workdir)
 }
 
@@ -714,13 +724,13 @@ func (dir *Directory) replaceMacWorkspace(ctx context.Context, action dagql.Obje
 	return nil
 }
 
-func (state *resolvedMacState) captureMetadata() *macCapturedState {
-	if !state.lease.GetCaptureMachine() {
+func (s *resolvedMacState) captureMetadata() *macCapturedState {
+	if !s.lease.GetCaptureMachine() {
 		return nil
 	}
 	return &macCapturedState{
-		Environment: state.lease.GetEnvironment(), Scope: state.environment.GetActionStateScope(),
-		AppliedCopies: len(state.recipe.SystemCopies), AppliedCommands: len(state.recipe.System),
+		Environment: s.lease.GetEnvironment(), Scope: s.environment.GetActionStateScope(),
+		AppliedCopies: len(s.recipe.SystemCopies), AppliedCommands: len(s.recipe.System),
 	}
 }
 

@@ -79,6 +79,9 @@ func TestIsModuleProcessExec(t *testing.T) {
 			require.Equal(t, tc.want, IsModuleProcessExec(tc.fnCall, tc.env))
 		})
 	}
+	marked.execNonce, unmarked.execNonce = "attempt", "attempt"
+	require.Equal(t, "attempt", marked.ExecNonce())
+	require.Empty(t, unmarked.ExecNonce())
 	require.True(t, marked.MarksModuleProcess())
 	require.False(t, unmarked.MarksModuleProcess())
 	require.False(t, runtime.MarksModuleProcess())

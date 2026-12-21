@@ -24,7 +24,7 @@ func MacProvisioningResourceHandle(ctx context.Context) (SessionResourceHandle, 
 	scope, _ := engine.ClientScopeFromContext(ctx)
 	authority := scope.MacProvisioningAuthority()
 	if authority == "" {
-		return "", fmt.Errorf("Mac provisioning output requires a verified provisioning authority")
+		return "", fmt.Errorf("the Mac provisioning output requires a verified provisioning authority")
 	}
 	return SessionResourceHandle(macProvisioningResourcePrefix + authority), nil
 }
@@ -60,7 +60,7 @@ func (c *Cache) observeMacProvisioningCallError(ctx context.Context, req *CallRe
 	_, refs, err := req.selfDigestAndInputRefs(c)
 	if err != nil {
 		// The call frame was not valid, so there is no shared evaluation to check.
-		return nil
+		return nil //nolint:nilerr // An invalid call has no shared evaluation.
 	}
 	for _, ref := range refs {
 		if ref.Result != nil && ref.Result != req.Receiver {
@@ -107,14 +107,14 @@ func (c *Cache) observeMacProvisioningRow(ctx context.Context, row *sharedResult
 
 // Store the flag with the requirements so ordinary result reads need no extra
 // graph lock for the Mac-specific authorization and observation.
-func (row *sharedResult) updateMacProvisioningResourceFlag() {
-	if row.requiredSessionResources != nil {
-		for handle := range row.requiredSessionResources.Items() {
+func (res *sharedResult) updateMacProvisioningResourceFlag() {
+	if res.requiredSessionResources != nil {
+		for handle := range res.requiredSessionResources.Items() {
 			if strings.HasPrefix(string(handle), macProvisioningResourcePrefix) {
-				row.flags.Or(entryMacProvisioningScoped)
+				res.flags.Or(entryMacProvisioningScoped)
 				return
 			}
 		}
 	}
-	row.flags.And(^entryMacProvisioningScoped)
+	res.flags.And(^entryMacProvisioningScoped)
 }

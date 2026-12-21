@@ -159,7 +159,7 @@ func ServiceEndpointEnv(env map[string]string, variables []*TerminalEndpointVari
 	for _, v := range variables {
 		name := v.GetName()
 		if _, exists := result[name]; exists {
-			return nil, fmt.Errorf("Mac service endpoint environment variable %q is already set", name)
+			return nil, fmt.Errorf("the Mac service endpoint environment variable %q is already set", name)
 		}
 		b := byName[strings.ToLower(v.GetAlias())]
 		i := slices.Index(b.GetPorts(), v.GetPort())
@@ -354,7 +354,7 @@ func (g *guest) startServiceRelay(ctx context.Context, bindings []*ServiceBindin
 		return relay, nil
 	case <-relay.done:
 		if relay.err == nil {
-			return nil, errors.New("Mac service relay exited before setup completed")
+			return nil, errors.New("the Mac service relay exited before setup completed")
 		}
 		return nil, relay.err
 	case <-ctx.Done():
@@ -364,11 +364,11 @@ func (g *guest) startServiceRelay(ctx context.Context, bindings []*ServiceBindin
 	}
 }
 
-var errServiceRelayStopped = errors.New("Mac service relay stopped")
+var errServiceRelayStopped = errors.New("the Mac service relay stopped")
 
 func (r *serviceRelay) readEvents(stderr *bytes.Buffer, ready chan<- struct{}, nested bool, bindings []*ServiceBinding) {
 	defer close(r.done)
-	defer r.cancel(errors.New("Mac service relay exited"))
+	defer r.cancel(errors.New("the Mac service relay exited"))
 	scanner := bufio.NewScanner(r.output)
 	if scanner.Scan() && r.readReady(scanner.Text(), nested, bindings) {
 		close(ready)
@@ -394,7 +394,7 @@ func (r *serviceRelay) readEvents(stderr *bytes.Buffer, ready chan<- struct{}, n
 	}
 	_ = r.output.Close()
 	if err := r.cmd.Wait(); err != nil {
-		r.err = errors.Join(r.err, fmt.Errorf("Mac service relay: %w: %s", err, strings.TrimSpace(stderr.String())))
+		r.err = errors.Join(r.err, fmt.Errorf("the Mac service relay: %w: %s", err, strings.TrimSpace(stderr.String())))
 	}
 }
 

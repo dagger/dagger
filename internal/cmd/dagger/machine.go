@@ -65,7 +65,7 @@ func newMachinePSCommand() *cobra.Command {
 				return runMachinePS(ctx, dag, out, errOut, jsonOutput, watch)
 			})
 			if watch && cmd.Context().Err() != nil {
-				return nil
+				return nil //nolint:nilerr // Stopping a watch is a successful exit.
 			}
 			return err
 		},
@@ -90,7 +90,7 @@ func runMachinePS(ctx context.Context, dag *dagger.Client, out, errOut io.Writer
 			Query: `query { host { machineInventory { allocations: machines { ` + machineStatusFields + ` } warnings } } }`,
 		}, &dagger.Response{Data: &result})
 		if watch && ctx.Err() != nil {
-			return nil
+			return nil //nolint:nilerr // Stopping a watch is a successful exit.
 		}
 		if err != nil {
 			return err

@@ -295,7 +295,7 @@ func TestMacSchemaViewsAndCodegen(t *testing.T) {
 		{engine.IdentifierCasingVersion, false},
 		{"v1.0.0-beta.31", false},
 		{macAPIViewVersion, true},
-		{engine.ServiceEndpointsVersion, true},
+		{engine.ServiceEndpointsVersion, false},
 		{"v1.0.0", true},
 	} {
 		t.Run(test.version, func(t *testing.T) {
@@ -307,7 +307,7 @@ func TestMacSchemaViewsAndCodegen(t *testing.T) {
 			schema := decodeSchemaResponse(t, encoded).Schema
 			mac := schemaField(schema.Query(), "mac")
 			provider := schemaField(schema.Query(), "macProvider")
-			if serviceEndpointsView.Contains(view) {
+			if nativeProvidersView.Contains(view) {
 				require.NotNil(t, provider)
 				require.Equal(t, "Socket", schemaArgument(t, provider, "socket").Directives.ExpectedType())
 				require.NotNil(t, schema.Types.Get("MacProvider"))
@@ -334,6 +334,7 @@ func TestMacSchemaViewsAndCodegen(t *testing.T) {
 			require.NotNil(t, container)
 			require.Equal(t, "MacContainer", mac.TypeRef.OfType.Name)
 			require.True(t, schemaArgument(t, mac, "macOSVersion").IsOptional())
+			require.Equal(t, "false", *schemaArgument(t, mac, "exclusive").DefaultValue)
 			require.False(t, slices.ContainsFunc(mac.Args, func(arg codegenintrospection.InputValue) bool { return arg.Name == "flavor" }))
 			for _, field := range []string{"desktop", "terminal", "sync", "directory", "file", "stdout"} {
 				require.NotNil(t, schemaField(container, field))

@@ -160,9 +160,12 @@ func printShare(out io.Writer, granted engine.ServiceShare, name, recipient stri
 	if providers {
 		var flags []string
 		for _, endpoint := range granted.Endpoints {
-			if endpoint == "secrets" {
+			switch endpoint {
+			case "registry-auth":
+				flags = append(flags, "--default-registry-auth-provider "+address)
+			case "secrets":
 				flags = append(flags, "--secret-provider op="+address)
-			} else {
+			default:
 				flags = append(flags, "--"+endpoint+"-provider "+address)
 			}
 		}

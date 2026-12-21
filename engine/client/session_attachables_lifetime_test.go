@@ -275,7 +275,7 @@ func TestEngineDisconnectClosesSSHMacProvider(t *testing.T) {
 	require.NoError(t, engineConn.Close())
 	require.NoError(t, c.eg.Wait())
 	_, err = host.Resolve(t.Context(), &mac.Requirements{})
-	require.ErrorIs(t, err, grpc.ErrClientConnClosing)
+	require.ErrorIs(t, err, grpc.ErrClientConnClosing) //nolint:staticcheck // A second Close returns this sentinel in the pinned gRPC version.
 	_, err = local.Resolve(t.Context(), &mac.Requirements{})
 	require.ErrorContains(t, err, "Mac provider is closed")
 }
