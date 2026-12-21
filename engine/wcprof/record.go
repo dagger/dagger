@@ -478,7 +478,9 @@ func (m *RWMutex) writeTake(ctx context.Context, ident string, kind LockHolder, 
 		lw = m.wait(false)
 	}
 	m.kind = kind
-	m.begin(in, w, lw)
+	if in.r != nil || w != nil {
+		m.begin(in, w, lw)
+	}
 	m.took(lw.Waited)
 	return lw
 }

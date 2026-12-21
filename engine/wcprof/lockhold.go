@@ -122,14 +122,26 @@ func recorderForTake(ctx context.Context) *Recorder {
 // op of ctx. When the take isn't recorded it looks nothing up, and ctx may be
 // nil. It must be called by the exported function that takes the lock, as its
 // first step, so that the stack starts at that function's caller.
+//
+// It is only the load of the recorder for an engine that never recorded,
+// which the compiler inlines into the take; the rest is recordedTakeIntent.
 func takeIntentFor(ctx context.Context, ident string, kind LockHolder, skip int) takeIntent {
+	if global.Load() == nil {
+		return takeIntent{}
+	}
+	return recordedTakeIntent(ctx, ident, kind, skip)
+}
+
+// recordedTakeIntent is takeIntentFor for an engine that has a recorder.
+func recordedTakeIntent(ctx context.Context, ident string, kind LockHolder, skip int) takeIntent {
 	r := recorderForTake(ctx)
 	if r == nil {
 		return takeIntent{}
 	}
 	var pcs holdStack
-	// 0 is Callers, 1 takeIntentFor, 2 the exported function, 3 its caller.
-	runtime.Callers(skip+3, pcs[:])
+	// 0 is Callers, 1 recordedTakeIntent, 2 takeIntentFor, 3 the exported
+	// function that takes the lock, 4 its caller.
+	runtime.Callers(skip+4, pcs[:])
 	in := takeIntent{
 		r:     r,
 		stack: r.stacks.intern(r, pcs),

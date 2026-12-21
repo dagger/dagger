@@ -176,7 +176,9 @@ func (m *RWMutex) lock(in takeIntent) time.Duration {
 		waited = time.Since(start)
 		m.waiting.Add(-1)
 	}
-	m.begin(in, nil, LockWait{})
+	if in.r != nil {
+		m.begin(in, nil, LockWait{})
+	}
 	return waited
 }
 
@@ -186,7 +188,9 @@ func (m *RWMutex) TryLock() bool {
 	if !m.RWMutex.TryLock() {
 		return false
 	}
-	m.begin(in, nil, LockWait{})
+	if in.r != nil {
+		m.begin(in, nil, LockWait{})
+	}
 	m.took(0)
 	return true
 }
