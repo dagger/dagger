@@ -15,7 +15,9 @@ import (
 // TestGraphReadHoldsAreRecordedUnderTheLocksName: a read of the graph lock
 // that lasts long enough is recorded with the kind of work it was for, the
 // lock's name, and the code that ended it, whether its take had a context
-// (readGraph) or not (readGraphAs); a read that is quick is not.
+// (readGraph) or not (readGraphAs). That a read that is quick is not recorded
+// is the wcprof package's test: here, a host that stalls between a take and
+// its release makes any read long.
 func TestGraphReadHoldsAreRecordedUnderTheLocksName(t *testing.T) {
 	// Set before the cache starts goroutines that take the lock, and restored
 	// after it is closed.
@@ -29,15 +31,17 @@ func TestGraphReadHoldsAreRecordedUnderTheLocksName(t *testing.T) {
 
 	// Reads from the cache's own start are in the dump: only those of the
 	// test's own code count.
+	//
+	// The read with a context names the kind its context names, as it would
+	// with an observer, though only recording times it: the kind the caller
+	// gave as its fallback is workLookup.
 	long := 5 * time.Millisecond
-	withContext := c.readGraph(ctx, workLookup)
+	withContext := c.readGraph(wcprof.WithLockHolder(ctx, graphHolders[workExport]), workLookup)
 	time.Sleep(long)
 	withContext.Unlock()
 	withoutContext := c.readGraphAs(workUpkeep)
 	time.Sleep(long)
 	withoutContext.Unlock()
-	quick := c.readGraphAs(workPart)
-	quick.Unlock()
 
 	var buf bytes.Buffer
 	require.NoError(t, rec.WriteDump(&buf, false))
@@ -56,5 +60,5 @@ func TestGraphReadHoldsAreRecordedUnderTheLocksName(t *testing.T) {
 		require.GreaterOrEqual(t, ev.EndNS-ev.StartNS, int64(long))
 		kinds[header.Strings[ev.ClassID]] = true
 	}
-	require.Equal(t, map[string]bool{"lookup": true, "upkeep": true}, kinds, "the two long reads, by their kinds of work, and not the quick one")
+	require.Equal(t, map[string]bool{"export": true, "upkeep": true}, kinds, "the two long reads, by their kinds of work: the one the context named, not the fallback")
 }

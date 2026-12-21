@@ -170,11 +170,11 @@ func (c *Cache) lockGraphSkipping(ctx context.Context, work cacheWork, skip int)
 // graphReader is the kind of work a read of the graph lock under ctx is
 // for: the kind ctx names (wcprof.WithLockHolder), or else the work ctx
 // carries, or otherwise when it carries none. It looks in ctx only while
-// the lock's reads are observed (ObserveGraphReadHolds), as looking costs
-// more than the read's own take of the lock; a read that begins as an
-// observer is set can name otherwise.
+// the lock's reads are timed (wcprof.RWMutex.TimingReads: observed, or
+// recorded), as looking costs more than the read's own take of the lock; a
+// read that begins as one starts can name otherwise.
 func (c *Cache) graphReader(ctx context.Context, otherwise cacheWork) wcprof.LockHolder {
-	if !c.egraphMu.ObservingReads() {
+	if !c.egraphMu.TimingReads() {
 		return graphHolders[otherwise]
 	}
 	if kind, ok := wcprof.LockHolderOf(ctx); ok {

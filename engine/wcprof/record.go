@@ -329,6 +329,12 @@ type Wait struct {
 	holderID      uint64
 	holderSinceNS int64
 	holderKind    uint32
+	// readEndNS and readHolder are a reader's wait that ended while the
+	// reader holds the lock: when it took the lock by the recorder's clock,
+	// and the kind of the writer that let it in. The hold's Unlock records
+	// the wait (endRead).
+	readEndNS  int64
+	readHolder LockHolder
 }
 
 // BeginWait starts recording that the current op (from ctx) is blocked on
@@ -409,7 +415,9 @@ func WriteLock(ctx context.Context, mu RWLocker, ident string) {
 // the kind of the writer that let it in (LockWait), whether or not anything
 // records: an acquisition that doesn't wait costs what TryRLock does. While
 // work under ctx is recorded, a blocked acquisition is a lock wait on ident,
-// as Lock records one, naming m's holder when it began and that kind.
+// as Lock records one, naming m's holder when it began and that kind. The wait
+// is recorded as m is taken, so that the recording is work of the hold that
+// follows, which ReadLockAs avoids.
 func ReadLockWaited(ctx context.Context, m *RWMutex, ident string) LockWait {
 	if m.TryRLock() {
 		return LockWait{}
@@ -421,19 +429,37 @@ func ReadLockWaited(ctx context.Context, m *RWMutex, ident string) LockWait {
 // whose Unlock releases m, tells m's read hold observer of it
 // (ObserveReadHolds), and records it while recording is on, when it lasted
 // long (ReadHoldRecordMin); and what ReadLockWaited returns: it waits as
-// ReadLockWaited does.
+// ReadLockWaited does, except that the wait is recorded when the hold ends
+// and m is free, so that nothing is interned or appended while m is held.
 func ReadLockAs(ctx context.Context, m *RWMutex, ident string, kind LockHolder) (ReadHold, LockWait) {
 	// As RLockAs: nothing times the hold while no recorder has been active
-	// and m has no observer.
-	if global.Load() == nil && m.readHolds.Load() == nil && m.RWMutex.TryRLock() {
-		return ReadHold{m: m, held: uint64(kind)}, LockWait{}
+	// and m has no observer. One try either way: a take that failed it waits,
+	// and a take that waited reports it.
+	if global.Load() == nil && m.readHolds.Load() == nil {
+		if m.RWMutex.TryRLock() {
+			return ReadHold{m: m, held: uint64(kind)}, LockWait{}
+		}
+		return m.waitedRead(ctx, ident, kind, 0)
 	}
-	timed := m.timesReads()
+	flags := m.readHoldFlags()
 	if m.TryRLock() {
-		return m.readHold(kind, 0, timed), LockWait{}
+		return m.readHold(kind, 0, flags, nil), LockWait{}
 	}
-	lw := m.waitFor(ctx, ident)
-	return m.readHold(kind, lw.Waited, timed), lw
+	return m.waitedRead(ctx, ident, kind, flags)
+}
+
+// waitedRead takes m for reading once a try to take it at once failed, as
+// ReadLockAs does: the wait, while work under ctx is recorded, is a lock wait
+// of ctx's op on ident, naming m's holder when it began and the kind of the
+// writer that let it in, as ReadLockWaited records one. It ends at the
+// instant m is taken, but is recorded by the hold's Unlock (Wait.endRead).
+func (m *RWMutex) waitedRead(ctx context.Context, ident string, kind LockHolder, flags uint64) (ReadHold, LockWait) {
+	w := beginLockWait(ctx, m, ident)
+	lw := m.wait(true)
+	if w != nil {
+		w.readEndNS, w.readHolder = w.r.Now(), lw.Holder
+	}
+	return m.readHold(kind, lw.Waited, flags, w), lw
 }
 
 type lockHolderKey struct{}
@@ -515,6 +541,14 @@ func (w *Wait) End() {
 		return
 	}
 	w.endAtNS(w.r.Now())
+}
+
+// endRead records the wait of a reader that took the lock at w.readEndNS,
+// once the lock is free: interning the writer's kind and appending the wait
+// are work the reader's hold would otherwise include.
+func (w *Wait) endRead() {
+	w.holderKind = w.r.Intern(w.readHolder.String())
+	w.endAtNS(w.readEndNS)
 }
 
 // endAtNS records the wait interval ending at endNS, by the recorder.

@@ -260,32 +260,49 @@ func (m *RWMutex) ObserveReadHolds(f func(kind LockHolder, waited, held time.Dur
 	return func() { m.readHolds.CompareAndSwap(&f, nil) }
 }
 
-// ObservingReads reports whether m has a read hold observer
-// (ObserveReadHolds): a reader whose kind of work costs something to find
-// finds it only then.
-func (m *RWMutex) ObservingReads() bool {
-	return m.readHolds.Load() != nil
+// TimingReads reports whether a hold of m for reading that begins now is
+// timed: m has a read hold observer (ObserveReadHolds), or recording is on,
+// which records the holds that last long (ReadHoldRecordMin). A reader whose
+// kind of work costs something to find finds it only then.
+func (m *RWMutex) TimingReads() bool {
+	return m.readHoldFlags() != 0
 }
 
 // ReadHold is a hold of an RWMutex for reading that names the kind of work
 // it reads for, as RLockAs and ReadLockAs take it. Unlock ends it, and tells
 // m's read hold observer (ObserveReadHolds), if m had one as the hold began,
-// of its kind, its take's wait and its length. With no observer it reads no
-// clock but to time a take that had to wait. It is three words, so that
-// taking and ending one costs little more than RLock and RUnlock.
+// of its kind, its take's wait and its length, and records it, if recording
+// was on as the hold began and it lasted long (ReadHoldRecordMin). With
+// neither it reads no clock but to time a take that had to wait. It is four
+// words, so that taking and ending one costs little more than RLock and
+// RUnlock.
 type ReadHold struct {
 	m *RWMutex
-	// held is the kind of work in its low readHoldKindBits, and above them
-	// when the hold began, by holdClock, plus one, or 0 when m had no read
-	// hold observer then.
+	// held is the kind of work in its low readHoldKindBits, then the flags
+	// that say why the hold is timed (readHoldObserved, readHoldRecorded),
+	// and above them when the hold began, by holdClock, plus one; the start is
+	// 0 when nothing times the hold.
 	held uint64
 	// waited is how long the take waited.
 	waited time.Duration
+	// wait is the take's wait, when it waited and the context recorded it,
+	// ended once the hold ends and m is free, so that nothing is interned or
+	// appended while m is held.
+	wait *Wait
 }
 
-// readHoldKindBits are the bits of a ReadHold's held that hold its kind:
-// every LockHolder is below LockHolders.
-const readHoldKindBits = 5
+const (
+	// readHoldKindBits are the bits of a ReadHold's held that hold its kind:
+	// every LockHolder is below LockHolders.
+	readHoldKindBits = 5
+	// readHoldObserved is set when m had a read hold observer as the hold
+	// began, and readHoldRecorded when recording was on. A hold that begins
+	// before either is not seen by it, however it is let go.
+	readHoldObserved = 1 << readHoldKindBits
+	readHoldRecorded = 1 << (readHoldKindBits + 1)
+	// readHoldStartShift is where the hold's start is in held.
+	readHoldStartShift = readHoldKindBits + 2
+)
 
 var _ [1]struct{} = [LockHolders >> readHoldKindBits]struct{}{}
 
@@ -304,36 +321,43 @@ func (m *RWMutex) RLockAs(kind LockHolder) ReadHold {
 // rlockAs is RLockAs once a recorder has been active, or m has a read hold
 // observer, or a try to take m at once failed.
 func (m *RWMutex) rlockAs(kind LockHolder) ReadHold {
-	timed := m.timesReads()
+	flags := m.readHoldFlags()
 	if m.TryRLock() {
-		return m.readHold(kind, 0, timed)
+		return m.readHold(kind, 0, flags, nil)
 	}
-	return m.readHold(kind, m.wait(true).Waited, timed)
+	return m.readHold(kind, m.wait(true).Waited, flags, nil)
 }
 
-// timesReads reports whether a hold of m for reading that begins now is
-// timed: m has a read hold observer, or recording is on, which records the
-// holds that last long (ReadHoldRecordMin).
-func (m *RWMutex) timesReads() bool {
-	return m.readHolds.Load() != nil || recording() != nil
+// readHoldFlags are the reasons a hold of m for reading that begins now is
+// timed: m has a read hold observer (readHoldObserved), or recording is on,
+// which records the holds that last long (readHoldRecorded). None: it isn't.
+func (m *RWMutex) readHoldFlags() uint64 {
+	var flags uint64
+	if m.readHolds.Load() != nil {
+		flags |= readHoldObserved
+	}
+	if recording() != nil {
+		flags |= readHoldRecorded
+	}
+	return flags
 }
 
 // readHold is the hold of m for reading its caller has just taken, as kind
-// of work, after waiting waited, timed when timed: when m had a read hold
-// observer, or recording was on, as its caller began to take it. The caller
-// looks for them before it takes m, not after, where on some machines the
-// look would wait for the take's own write to m to be seen.
-func (m *RWMutex) readHold(kind LockHolder, waited time.Duration, timed bool) ReadHold {
-	h := ReadHold{m: m, held: uint64(kind), waited: waited}
-	if timed {
-		h.held |= uint64(time.Since(holdClock)+1) << readHoldKindBits
+// of work, after waiting waited, timed when flags says so (readHoldFlags)
+// or wait, the take's wait that its end records, isn't nil. The caller
+// looks for the flags before it takes m, not after, where on some machines
+// the look would wait for the take's own write to m to be seen.
+func (m *RWMutex) readHold(kind LockHolder, waited time.Duration, flags uint64, wait *Wait) ReadHold {
+	h := ReadHold{m: m, held: uint64(kind) | flags, waited: waited, wait: wait}
+	if flags != 0 || wait != nil {
+		h.held |= uint64(time.Since(holdClock)+1) << readHoldStartShift
 	}
 	return h
 }
 
 // Unlock ends the hold, unlocking m for reading.
 func (h *ReadHold) Unlock() {
-	if h.held>>readHoldKindBits != 0 {
+	if h.held>>readHoldStartShift != 0 {
 		h.unlockTimed()
 		return
 	}
@@ -341,22 +365,30 @@ func (h *ReadHold) Unlock() {
 }
 
 // unlockTimed is Unlock for a hold that was timed: m's read hold observer
-// sees it, and recording records it when it lasted at least ReadHoldRecordMin
-// (recordReadHold). The recording is made once m is free.
+// sees it if it had one as the hold began, and recording records it if it
+// was on then and the hold lasted at least ReadHoldRecordMin
+// (recordReadHold). The records are made once m is free: the take's wait
+// ends, and the hold is recorded.
 func (h *ReadHold) unlockTimed() {
-	held := time.Since(holdClock) + 1 - time.Duration(h.held>>readHoldKindBits)
+	held := time.Since(holdClock) + 1 - time.Duration(h.held>>readHoldStartShift)
 	var (
 		r     *Recorder
 		endNS int64
 	)
-	if held >= readHoldMin {
+	if h.held&readHoldRecorded != 0 && held >= readHoldMin {
 		if r = recording(); r != nil {
 			endNS = r.Now()
 		}
 	}
 	h.m.RUnlock()
-	if f := h.m.readHolds.Load(); f != nil {
-		(*f)(h.kind(), h.waited, held)
+	if h.held&readHoldObserved != 0 {
+		if f := h.m.readHolds.Load(); f != nil {
+			(*f)(h.kind(), h.waited, held)
+		}
+	}
+	if w := h.wait; w != nil {
+		h.wait = nil
+		w.endRead()
 	}
 	if r != nil {
 		h.m.recordReadHold(r, h.kind(), endNS, held)

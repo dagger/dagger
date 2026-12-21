@@ -353,8 +353,10 @@ var schedAbove = [...]int64{1_000_000, 10_000_000}
 // printSchedLatencies says how long goroutines spent runnable before they ran,
 // from the Go runtime's histogram that the dump carries: over the engine
 // process's life up to the dump, and sampled by the runtime. A quantile is the
-// upper bound of the bucket it falls in; a share above a length counts the
-// buckets that begin at or above it.
+// upper bound of the bucket it falls in. The runtime's buckets are not
+// aligned with the lengths asked about, so a share above a length counts the
+// buckets that begin at or above it, and says how many samples more are in the
+// bucket that spans it, which may hold some of them.
 func printSchedLatencies(o *out, buckets []wcprof.DumpBucket) {
 	var total uint64
 	for _, b := range buckets {
@@ -382,13 +384,22 @@ func printSchedLatencies(o *out, buckets []wcprof.DumpBucket) {
 	}
 	shares := make([]string, 0, len(schedAbove))
 	for _, above := range schedAbove {
-		var n uint64
+		var n, spanning uint64
+		var span wcprof.DumpBucket
 		for _, b := range buckets {
-			if b.LoNS >= above {
+			switch {
+			case b.LoNS >= above:
 				n += b.Count
+			case b.HiNS > above:
+				spanning += b.Count
+				span = b
 			}
 		}
-		shares = append(shares, fmt.Sprintf("%d (%.2f%%) from %s up", n, 100*float64(n)/float64(total), fmtDur(above)))
+		share := fmt.Sprintf("%d (%.2f%%) in buckets from %s up", n, 100*float64(n)/float64(total), fmtDur(above))
+		if spanning > 0 {
+			share += fmt.Sprintf(", and %d more in the bucket from %s to %s that spans it", spanning, fmtDur(span.LoNS), strings.TrimPrefix(bound(span), "under "))
+		}
+		shares = append(shares, share)
 	}
 	o.printf("scheduler latency (the Go runtime's sample of how long goroutines were runnable before they ran, over the engine process's life up to the dump): %d samples; p50 %s, p99 %s, max %s; %s",
 		total, quantileOf(0.5), quantileOf(0.99), bound(buckets[len(buckets)-1]), strings.Join(shares, "; "))

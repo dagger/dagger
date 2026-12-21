@@ -187,13 +187,24 @@ func TestHoldsViewSaysTheSchedulerLatency(t *testing.T) {
 		b.hold(100, 0, "part", "dagql.egraph", "dagql.(*Cache).settlePart", 20, 25)
 		return fields(report(t, b.graph(), Options{View: "holds", Op: 1, FromMS: -1, ToMS: -1}))
 	}
+	// The runtime's buckets are powers of two apart, so one spans each length
+	// asked about: 917.5µs to 1.05ms spans 1ms and 8.39ms to 16.78ms spans 10ms.
 	assertContains(t, dump([]wcprof.DumpBucket{
 		{LoNS: 0, HiNS: 1_000, Count: 90},
-		{LoNS: 1_000_000, HiNS: 2_000_000, Count: 9},
-		{LoNS: 16_000_000, HiNS: math.MaxInt64, Count: 1},
+		{LoNS: 917_504, HiNS: 1_048_576, Count: 4},
+		{LoNS: 1_048_576, HiNS: 2_097_152, Count: 3},
+		{LoNS: 8_388_608, HiNS: 16_777_216, Count: 2},
+		{LoNS: 33_554_432, HiNS: math.MaxInt64, Count: 1},
 	}),
-		"scheduler latency (the Go runtime's sample of how long goroutines were runnable before they ran, over the engine process's life up to the dump): 100 samples; p50 under 1.0µs, p99 under 2.00ms, max over 16.00ms; 10 (10.00%) from 1.00ms up; 1 (1.00%) from 10.00ms up",
+		"scheduler latency (the Go runtime's sample of how long goroutines were runnable before they ran, over the engine process's life up to the dump): 100 samples; p50 under 1.0µs, p99 under 16.78ms, max over 33.55ms; "+
+			"6 (6.00%) in buckets from 1.00ms up, and 4 more in the bucket from 917.5µs to 1.05ms that spans it; "+
+			"1 (1.00%) in buckets from 10.00ms up, and 2 more in the bucket from 8.39ms to 16.78ms that spans it",
 		"hand-offs: none recorded",
 	)
+	// A bucket that begins at a length spans nothing.
+	assertContains(t, dump([]wcprof.DumpBucket{
+		{LoNS: 0, HiNS: 1_000_000, Count: 90},
+		{LoNS: 1_000_000, HiNS: 2_000_000, Count: 10},
+	}), "10 (10.00%) in buckets from 1.00ms up; 0 (0.00%) in buckets from 10.00ms up")
 	assertContains(t, dump(nil), "scheduler latency: the dump carries no histogram of it")
 }

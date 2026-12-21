@@ -473,9 +473,9 @@ func TestHandoffBeginsWhereTheWritersHoldEnds(t *testing.T) {
 	if second.Bytes <= 0 || second.StartNS-second.Bytes != first.EndNS {
 		t.Fatalf("handoff of %+v: want it to begin where %+v ended", second, first)
 	}
-	if second.Bytes >= int64(25*time.Millisecond) {
-		t.Fatalf("handoff of %s counts the time the lock was held", time.Duration(second.Bytes))
-	}
+	// That the handoff begins where the hold ended is what leaves out the
+	// time the lock was held: how long a busy host took to run the waiter
+	// is no bound on it.
 }
 
 // A writer that waited for readers records its handoff from the last reader
@@ -509,9 +509,8 @@ func TestHandoffBeginsWhenTheLastReaderLeaves(t *testing.T) {
 	if holds[0].Bytes <= 0 || started < lastEnd {
 		t.Fatalf("handoff of %+v began at %d, before the last reader left at %d", holds[0], started, lastEnd)
 	}
-	if holds[0].Bytes >= int64(25*time.Millisecond) {
-		t.Fatalf("handoff of %s counts the time the readers held the lock", time.Duration(holds[0].Bytes))
-	}
+	// That the handoff begins after the last reader left is what leaves out
+	// the time the readers held the lock.
 }
 
 // A take that didn't wait has no handoff, however long ago the lock was last
