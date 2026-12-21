@@ -217,3 +217,141 @@ func TestReconstructGitDirShallow(t *testing.T) {
 	require.Equal(t, "true", git(checkout, "rev-parse", "--is-shallow-repository"))
 	require.Equal(t, head, git(checkout, "log", "--format=%H"))
 }
+
+// TestReconstructGitTreesDir checks the repository built from the pack of two
+// commits' trees: its history is cut at both commits, HEAD is where the
+// client's HEAD is, no branch or tag of the client is in it, and the engine's
+// checkout of either commit works from it as LocalGitRef.Tree makes one.
+func TestReconstructGitTreesDir(t *testing.T) {
+	ctx := t.Context()
+	home := t.TempDir()
+	git := func(dir string, args ...string) string {
+		t.Helper()
+		cmd := exec.CommandContext(ctx, "git", append([]string{"-C", dir}, args...)...)
+		cmd.Env = append(os.Environ(),
+			"GIT_CONFIG_NOSYSTEM=1", "HOME="+home,
+			"GIT_AUTHOR_NAME=a", "GIT_AUTHOR_EMAIL=a@a", "GIT_COMMITTER_NAME=a", "GIT_COMMITTER_EMAIL=a@a")
+		out, err := cmd.CombinedOutput()
+		require.NoError(t, err, string(out))
+		return strings.TrimSpace(string(out))
+	}
+
+	// The client's checkout: four commits, a tag and a side branch that the
+	// scoped repository must not carry.
+	src := t.TempDir()
+	git(src, "init", "-q", "-b", "main")
+	var commits []string
+	for _, content := range []string{"one", "two", "three", "four"} {
+		require.NoError(t, os.WriteFile(filepath.Join(src, "data.txt"), []byte(content), 0o644))
+		require.NoError(t, os.WriteFile(filepath.Join(src, "same.txt"), []byte("same"), 0o644))
+		git(src, "add", "-A")
+		git(src, "commit", "-qm", content)
+		commits = append(commits, git(src, "rev-parse", "HEAD"))
+	}
+	git(src, "tag", "second", commits[1])
+	git(src, "branch", "other", commits[2])
+	head, base := commits[3], commits[1]
+	shallow := []string{head, base}
+	slices.Sort(shallow)
+
+	// What the client sends: the commits and everything their trees hold, as
+	// one pack, with no parents.
+	treesPack := func(revs ...string) string {
+		t.Helper()
+		listing := git(src, append([]string{"rev-list", "--objects", "--no-walk"}, revs...)...)
+		cmd := exec.CommandContext(ctx, "git", "-C", src, "pack-objects", "--stdout", "--delta-base-offset")
+		cmd.Stdin = strings.NewReader(listing + "\n")
+		out, err := cmd.Output()
+		require.NoError(t, err)
+		path := filepath.Join(t.TempDir(), "trees.pack")
+		require.NoError(t, os.WriteFile(path, out, 0o644))
+		return path
+	}
+	newPack := func(headRef, packPath string) *engineutil.GitCheckoutPack {
+		return &engineutil.GitCheckoutPack{
+			HeadSHA:           head,
+			HeadRef:           headRef,
+			ObjectFormat:      "sha1",
+			HasRemoteMetadata: true,
+			Remotes:           []*gitsession.CheckoutRemote{{Name: "origin", Url: "https://example.com/origin"}},
+			Shallow:           shallow,
+			BundlePath:        packPath,
+		}
+	}
+
+	t.Run("on a branch", func(t *testing.T) {
+		dir := t.TempDir()
+		require.NoError(t, reconstructGitTreesDir(ctx, dir, newPack("refs/heads/main", treesPack(head, base))))
+		git(dir, "fsck", "--connectivity-only", "--no-dangling")
+		require.Equal(t, "true", git(dir, "rev-parse", "--is-shallow-repository"))
+		require.Equal(t, "refs/heads/main", git(dir, "symbolic-ref", "HEAD"))
+		require.Equal(t, head, git(dir, "rev-parse", "HEAD"))
+		require.Equal(t, head+" refs/heads/main", git(dir, "for-each-ref", "--format=%(objectname) %(refname)"),
+			"neither the tag nor the side branch of the client is there")
+		require.Equal(t, head, git(dir, "log", "--format=%H"), "the history stops at HEAD")
+		require.Equal(t, git(src, "ls-tree", "-r", base), git(dir, "ls-tree", "-r", base), "the tree of the other commit is there")
+		require.Equal(t, git(src, "ls-tree", "-r", head), git(dir, "ls-tree", "-r", head))
+		require.Equal(t, "https://example.com/origin", git(dir, "remote", "get-url", "origin"))
+		require.Empty(t, git(dir, "diff-index", "--cached", "--name-only", "HEAD"), "the index matches HEAD")
+
+		for _, rev := range []string{head, base} {
+			checkout := freshRetainedCheckout(t, dir, &gitutil.Ref{Name: "refs/heads/main", SHA: rev})
+			git(checkout, "fsck", "--connectivity-only", "--no-dangling")
+			require.Equal(t, rev, git(checkout, "rev-parse", "HEAD"))
+			require.Equal(t, git(src, "ls-tree", "-r", rev), git(checkout, "ls-tree", "-r", "HEAD"))
+		}
+	})
+
+	t.Run("detached head", func(t *testing.T) {
+		dir := t.TempDir()
+		require.NoError(t, reconstructGitTreesDir(ctx, dir, newPack("", treesPack(head, base))))
+		require.Equal(t, head, git(dir, "rev-parse", "HEAD"))
+		require.Empty(t, git(dir, "for-each-ref"), "no ref but the detached HEAD")
+		git(dir, "fsck", "--connectivity-only", "--no-dangling")
+	})
+
+	t.Run("a pack without the objects of a named commit", func(t *testing.T) {
+		err := reconstructGitTreesDir(ctx, t.TempDir(), newPack("refs/heads/main", treesPack(head)))
+		require.ErrorContains(t, err, "trees pack is incomplete")
+	})
+
+	t.Run("a pack without the blobs of a tree", func(t *testing.T) {
+		// A pack of the commit and its tree objects only, as a partial clone
+		// would send if the client did not fetch the blobs it lacks.
+		listing := git(src, "rev-list", "--objects", "--no-walk", "--filter=blob:none", head, base)
+		cmd := exec.CommandContext(ctx, "git", "-C", src, "pack-objects", "--stdout")
+		cmd.Stdin = strings.NewReader(listing + "\n")
+		out, err := cmd.Output()
+		require.NoError(t, err)
+		path := filepath.Join(t.TempDir(), "treeless.pack")
+		require.NoError(t, os.WriteFile(path, out, 0o644))
+		err = reconstructGitTreesDir(ctx, t.TempDir(), newPack("refs/heads/main", path))
+		require.ErrorContains(t, err, "trees pack is incomplete")
+	})
+
+	t.Run("missing parts", func(t *testing.T) {
+		p := newPack("refs/heads/main", treesPack(head, base))
+		p.Shallow = nil
+		require.Error(t, reconstructGitTreesDir(ctx, t.TempDir(), p))
+		p = newPack("refs/heads/main", "")
+		require.Error(t, reconstructGitTreesDir(ctx, t.TempDir(), p))
+	})
+}
+
+func TestValidateGitTreesCommits(t *testing.T) {
+	a := strings.Repeat("a", 40)
+	b := strings.Repeat("b", 40)
+	require.NoError(t, ValidateGitTreesCommits(nil))
+	require.NoError(t, ValidateGitTreesCommits([]string{a, b}))
+	require.NoError(t, ValidateGitTreesCommits([]string{strings.Repeat("c", 64)}))
+	for name, commits := range map[string][]string{
+		"short name":    {"abc"},
+		"upper case":    {strings.Repeat("A", 40)},
+		"not hex":       {strings.Repeat("g", 40)},
+		"a revision":    {"HEAD"},
+		"unsorted":      {b, a},
+		"repeated name": {a, a},
+	} {
+		require.Error(t, ValidateGitTreesCommits(commits), name)
+	}
+}

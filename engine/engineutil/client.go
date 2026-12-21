@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"slices"
 	"sync"
 	"time"
 
@@ -540,6 +541,7 @@ func (c *Client) GetGitConfig(ctx context.Context, checkoutPath ...string) ([]*g
 const (
 	checkoutStateMethod   = "/dagger.git.Git/CheckoutState"
 	packCheckoutMethod    = "/dagger.git.Git/PackCheckout"
+	packTreesMethod       = "/dagger.git.Git/PackTrees"
 	packUncommittedMethod = "/dagger.git.Git/PackUncommitted"
 )
 
@@ -644,7 +646,7 @@ func (pack *GitCheckoutPack) Close() error {
 // reconstruction the caller already holds, which the pack may be relative to;
 // a client that predates them sends a complete pack. A checkout that is not a
 // git repository reports gitutil.ErrGitNoRepo.
-func (c *Client) PackGitCheckout(ctx context.Context, checkoutPath, expectedStateDigest string, haves []string) (_ *GitCheckoutPack, rerr error) {
+func (c *Client) PackGitCheckout(ctx context.Context, checkoutPath, expectedStateDigest string, haves []string) (*GitCheckoutPack, error) {
 	md, err := engine.ClientMetadataFromContext(ctx)
 	if err != nil {
 		return nil, err
@@ -666,6 +668,76 @@ func (c *Client) PackGitCheckout(ctx context.Context, checkoutPath, expectedStat
 		return nil, fmt.Errorf("failed to open pack stream: %w", err)
 	}
 
+	return receiveGitCheckoutPack(stream, expectedStateDigest)
+}
+
+// PackGitTrees asks the client to pack the trees of its checkout's HEAD and of
+// the named commits, without any history. The pack's BundlePath is a raw pack
+// of exactly those commits with their trees and blobs, none of their parents;
+// Shallow lists the commits, sorted, and HeadSHA, HeadRef and StateDigest are
+// the checkout's own. The client fetches what a partial clone lacks from its
+// promisor remote, in one request.
+//
+// A client that predates the call, or has no git, reports
+// ErrGitPackUnsupported. The caller must close the pack.
+func (c *Client) PackGitTrees(ctx context.Context, checkoutPath, expectedStateDigest string, commits []string) (*GitCheckoutPack, error) {
+	md, err := engine.ClientMetadataFromContext(ctx)
+	if err != nil {
+		return nil, err
+	}
+	caller, err := c.GetHostServiceCaller(ctx, md.ClientID)
+	if err != nil {
+		return nil, fmt.Errorf("failed to get client caller for %q: %w", md.ClientID, err)
+	}
+	if !caller.Supports(packTreesMethod) {
+		return nil, ErrGitPackUnsupported
+	}
+
+	stream, err := git.NewGitClient(caller.Conn()).PackTrees(ctx, &git.PackTreesRequest{
+		CheckoutPath:        checkoutPath,
+		ExpectedStateDigest: expectedStateDigest,
+		CommitShas:          commits,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("failed to open trees pack stream: %w", err)
+	}
+	pack, err := receiveGitCheckoutPack(stream, expectedStateDigest)
+	if err != nil {
+		return nil, err
+	}
+	if err := checkGitTreesPack(pack, commits); err != nil {
+		return nil, errors.Join(err, pack.Close())
+	}
+	return pack, nil
+}
+
+// checkGitTreesPack reports whether pack is a plain pack of the trees of HEAD
+// and of commits: nothing else in it, and no history.
+func checkGitTreesPack(pack *GitCheckoutPack, commits []string) error {
+	want := append([]string{pack.HeadSHA}, commits...)
+	slices.Sort(want)
+	want = slices.Compact(want)
+	switch {
+	case pack.HeadSHA == "" || pack.BundlePath == "":
+		return fmt.Errorf("trees pack has no commits")
+	case pack.RelativeToHaves || len(pack.Refs) > 0:
+		return fmt.Errorf("trees pack is not a plain pack of trees")
+	case !slices.Equal(pack.Shallow, want):
+		return fmt.Errorf("trees pack holds commits %v, not the %v asked for", pack.Shallow, want)
+	}
+	return nil
+}
+
+// gitCheckoutPackStream is the stream of messages a checkout pack arrives in:
+// one metadata message, then the pack in chunks.
+type gitCheckoutPackStream interface {
+	Recv() (*git.PackCheckoutResponse, error)
+}
+
+// receiveGitCheckoutPack receives a whole checkout pack from stream, spooling
+// the bundle to an owned file. It fails with ErrGitCheckoutStateChanged when
+// the pack is of another state than expectedStateDigest.
+func receiveGitCheckoutPack(stream gitCheckoutPackStream, expectedStateDigest string) (_ *GitCheckoutPack, rerr error) {
 	var (
 		pack  *GitCheckoutPack
 		spool *gitPackSpool
@@ -720,10 +792,11 @@ func (c *Client) PackGitCheckout(ctx context.Context, checkoutPath, expectedStat
 		return nil, fmt.Errorf("missing bundle for checkout at %s", pack.HeadSHA)
 	}
 	if spool != nil {
-		pack.BundlePath, err = spool.finish()
+		path, err := spool.finish()
 		if err != nil {
 			return nil, fmt.Errorf("finish checkout pack spool: %w", err)
 		}
+		pack.BundlePath = path
 	}
 	return pack, nil
 }
