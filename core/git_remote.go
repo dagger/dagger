@@ -750,14 +750,6 @@ func (repo *RemoteGitRepository) mountFetched(ctx context.Context, depth int, in
 		if err != nil {
 			return err
 		}
-		err = ProfStep(ctx, "git.mirror.reflog", ident, func(ctx context.Context, _ *wcprof.Op) error {
-			_, err := git.Run(ctx, "reflog", "expire", "--all", "--expire=now")
-			return err
-		})
-		if err != nil {
-			return fmt.Errorf("failed to expire reflog for remote %s: %w", repo.URL.Remote(), err)
-		}
-
 		fetched, err := gitMirrorFetchedForCheckout(remote, created, depth, includeTags, fetchRefs, retried)
 		if err != nil {
 			return err

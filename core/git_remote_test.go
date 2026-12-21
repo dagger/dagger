@@ -167,6 +167,9 @@ func TestGitMirrorFetchNegotiation(t *testing.T) {
 					require.Empty(t, packets, "complete cached refs need no remote contact")
 					require.Zero(t, cachedBytes)
 				}
+				// A bare repository logs no ref updates, and nothing here asks it to,
+				// so a hold has no reflog to expire.
+				require.NoDirExists(t, filepath.Join(mirror, "logs"))
 			})
 		}
 	}
