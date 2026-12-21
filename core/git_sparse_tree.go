@@ -27,6 +27,7 @@ import (
 	"github.com/dagger/dagger/engine"
 	"github.com/dagger/dagger/engine/slog"
 	bkcache "github.com/dagger/dagger/engine/snapshots"
+	"github.com/dagger/dagger/engine/wcprof"
 	bkclient "github.com/dagger/dagger/internal/buildkit/client"
 	"github.com/dagger/dagger/util/gitutil"
 	"github.com/dagger/dagger/util/hashutil"
@@ -107,27 +108,34 @@ type gitTreeEntry struct {
 // nothing of its files: they are loaded by load, when asked for (Fetch), and
 // never from that repository, so the list is the only read it makes of it.
 func LoadGitTreeFiles(ctx context.Context, git *gitutil.GitCLI, sha string, load GitFilesLoader) (*GitTreeFiles, error) {
-	listing, err := git.Run(ctx, "ls-tree", "-r", "-z", "--full-tree", sha)
+	listing, err := ProfStepValue(ctx, "git.sparse.lstree", "", func(ctx context.Context, op *wcprof.Op) ([]byte, error) {
+		listing, err := git.Run(ctx, "ls-tree", "-r", "-z", "--full-tree", sha)
+		op.SetBytes(int64(len(listing)))
+		return listing, err
+	})
 	if err != nil {
 		return nil, fmt.Errorf("list tree: %w", err)
 	}
-	files := &GitTreeFiles{entries: map[string]gitTreeEntry{}, load: load}
-	var paths []string
-	for line := range bytes.SplitSeq(listing, []byte{0}) {
-		if len(line) == 0 {
-			continue
+	return ProfStepValue(ctx, "git.sparse.lstree.parse", "", func(ctx context.Context, op *wcprof.Op) (*GitTreeFiles, error) {
+		files := &GitTreeFiles{entries: map[string]gitTreeEntry{}, load: load}
+		var paths []string
+		for line := range bytes.SplitSeq(listing, []byte{0}) {
+			if len(line) == 0 {
+				continue
+			}
+			meta, name, ok := bytes.Cut(line, []byte{'\t'})
+			fields := bytes.Fields(meta)
+			if !ok || len(fields) != 3 {
+				return nil, fmt.Errorf("list tree: unexpected entry %q", line)
+			}
+			p := string(name)
+			files.entries[p] = gitTreeEntry{mode: string(fields[0]), oid: string(fields[2])}
+			paths = append(paths, p)
 		}
-		meta, name, ok := bytes.Cut(line, []byte{'\t'})
-		fields := bytes.Fields(meta)
-		if !ok || len(fields) != 3 {
-			return nil, fmt.Errorf("list tree: unexpected entry %q", line)
-		}
-		p := string(name)
-		files.entries[p] = gitTreeEntry{mode: string(fields[0]), oid: string(fields[2])}
-		paths = append(paths, p)
-	}
-	files.Tree = layercopy.NewPathTree(paths)
-	return files, nil
+		files.Tree = layercopy.NewPathTree(paths)
+		SetProfIdentf(op, "entries=%d", len(paths))
+		return files, nil
+	})
 }
 
 // submodulesManifest is the manifest of a commit that has submodules: it marks
@@ -227,7 +235,10 @@ func (files *GitTreeFiles) Fetch(ctx context.Context, paths []string) error {
 	}
 	slices.Sort(list)
 	list = slices.Compact(list)
-	read, err := files.load(ctx, list)
+	read, err := ProfStepValue(ctx, "git.sparse.plan.load", "", func(ctx context.Context, op *wcprof.Op) (GitFileReader, error) {
+		SetProfIdentf(op, "files=%d", len(list))
+		return files.load(ctx, list)
+	})
 	if err != nil {
 		return fmt.Errorf("load file contents: %w", err)
 	}
@@ -256,7 +267,11 @@ func (files *GitTreeFiles) Read(ctx context.Context, p string) ([]byte, error) {
 	if !ok {
 		return nil, fmt.Errorf("read %q: its contents weren't loaded", p)
 	}
-	return read(ctx, p)
+	return ProfStepValue(ctx, "git.sparse.plan.read", p, func(ctx context.Context, op *wcprof.Op) ([]byte, error) {
+		data, err := read(ctx, p)
+		op.SetBytes(int64(len(data)))
+		return data, err
+	})
 }
 
 // sparseManifest marks each path of the commit's tree that isn't a directory:
@@ -344,18 +359,21 @@ func (files *GitTreeFiles) writeSparseTree(ctx context.Context, dest layercopy.M
 		return nil
 	}
 	return loadFiles(ctx, held, func(dir string) error {
-		copier, err := layercopy.NewCopier(dest)
-		if err != nil {
-			return err
-		}
-		err = copier.Copy(ctx, layercopy.Mount{Root: dir}, "/", "/"+gitSparseTreeDir, layercopy.CopyOptions{
-			CopyDirContents: true,
-			ReplaceExisting: true,
+		return ProfStep(ctx, "git.sparse.tree.copy", "", func(ctx context.Context, op *wcprof.Op) error {
+			SetProfIdentf(op, "held=%d", len(held))
+			copier, err := layercopy.NewCopier(dest)
+			if err != nil {
+				return err
+			}
+			err = copier.Copy(ctx, layercopy.Mount{Root: dir}, "/", "/"+gitSparseTreeDir, layercopy.CopyOptions{
+				CopyDirContents: true,
+				ReplaceExisting: true,
+			})
+			if err := errors.Join(err, copier.Close()); err != nil {
+				return fmt.Errorf("copy files: %w", err)
+			}
+			return nil
 		})
-		if err := errors.Join(err, copier.Close()); err != nil {
-			return fmt.Errorf("copy files: %w", err)
-		}
-		return nil
 	})
 }
 
@@ -427,7 +445,7 @@ func (ref *RemoteGitRef) SparseWorkspaceLists(
 	if err != nil {
 		return nil, err
 	}
-	return shareGitSparseBuild(ctx, query, key+services, "/", func(ctx context.Context) (bkcache.ImmutableRef, error) {
+	return shareGitSparseBuild(ctx, query, "lists", key+services, "/", func(ctx context.Context) (bkcache.ImmutableRef, error) {
 		return ref.buildSparseWorkspaceLists(ctx, repo, load, plan)
 	})
 }
@@ -450,9 +468,11 @@ func (ref *RemoteGitRef) buildSparseWorkspaceLists(
 	if err != nil {
 		return nil, err
 	}
-	listsRef, err := query.SnapshotManager().New(ctx, nil,
-		bkcache.WithRecordType(bkclient.UsageRecordTypeGitCheckout),
-		bkcache.WithDescription(fmt.Sprintf("git sparse workspace lists for %s (%s %s)", repo.URL.Remote(), ref.Name, ref.SHA)))
+	listsRef, err := ProfStepValue(ctx, "git.sparse.snapshot.new", "", func(ctx context.Context, _ *wcprof.Op) (bkcache.MutableRef, error) {
+		return query.SnapshotManager().New(ctx, nil,
+			bkcache.WithRecordType(bkclient.UsageRecordTypeGitCheckout),
+			bkcache.WithDescription(fmt.Sprintf("git sparse workspace lists for %s (%s %s)", repo.URL.Remote(), ref.Name, ref.SHA)))
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -461,43 +481,55 @@ func (ref *RemoteGitRef) buildSparseWorkspaceLists(
 			listsRef.Release(context.WithoutCancel(ctx))
 		}
 	}()
-	err = MountRef(ctx, listsRef, func(root string, _ *mount.Mount) error {
-		var files *GitTreeFiles
-		err := repo.mount(ctx, 1, false, []GitRefBackend{ref}, func(ctx context.Context, git *gitutil.GitCLI) error {
-			var err error
-			files, err = LoadGitTreeFiles(ctx, git, ref.SHA, load)
-			return err
-		})
-		if err != nil {
-			return err
-		}
-		// The mirror is released: the files are loaded from here on.
-		var manifest, objects []byte
-		listsObjects := !files.hasSubmodules()
-		if listsObjects {
-			paths, err := plan(ctx, files)
+	err = ProfStep(ctx, "git.sparse.snapshot.mount", "", func(ctx context.Context, _ *wcprof.Op) error {
+		return MountRef(ctx, listsRef, func(root string, _ *mount.Mount) error {
+			var files *GitTreeFiles
+			err := repo.mount(ctx, 1, false, []GitRefBackend{ref}, func(ctx context.Context, git *gitutil.GitCLI) error {
+				var err error
+				files, err = LoadGitTreeFiles(ctx, git, ref.SHA, load)
+				return err
+			})
 			if err != nil {
 				return err
 			}
-			manifest, objects = files.sparseManifest(paths), files.objectList()
-		} else {
-			manifest = files.submodulesManifest()
-		}
-		if listsObjects {
-			if err := os.WriteFile(filepath.Join(root, gitSparseObjectsFile), objects, 0o600); err != nil {
+			// The mirror is released: the files are loaded from here on.
+			var manifest, objects []byte
+			listsObjects := !files.hasSubmodules()
+			if listsObjects {
+				paths, err := ProfStepValue(ctx, "git.sparse.plan", "", func(ctx context.Context, _ *wcprof.Op) ([]string, error) {
+					return plan(ctx, files)
+				})
+				if err != nil {
+					return err
+				}
+				manifest, objects = files.sparseManifest(paths), files.objectList()
+			} else {
+				manifest = files.submodulesManifest()
+			}
+			err = ProfStep(ctx, "git.sparse.lists.write", "", func(ctx context.Context, op *wcprof.Op) error {
+				op.SetBytes(int64(len(manifest) + len(objects)))
+				if listsObjects {
+					if err := os.WriteFile(filepath.Join(root, gitSparseObjectsFile), objects, 0o600); err != nil {
+						return err
+					}
+				}
+				return os.WriteFile(filepath.Join(root, gitSparseManifestFile), manifest, 0o600)
+			})
+			if err != nil {
 				return err
 			}
-		}
-		if err := os.WriteFile(filepath.Join(root, gitSparseManifestFile), manifest, 0o600); err != nil {
-			return err
-		}
-		// The lists are files of no checkout: they have the fixed time.
-		return normalizeGitCheckoutTimes(ctx, root, "", nil)
+			// The lists are files of no checkout: they have the fixed time.
+			return ProfStep(ctx, "git.sparse.lists.times", "", func(ctx context.Context, _ *wcprof.Op) error {
+				return normalizeGitCheckoutTimes(ctx, root, "", nil)
+			})
+		})
 	})
 	if err != nil {
 		return nil, fmt.Errorf("sparse workspace lists of %s in %s: %w", ref.Name, repo.URL.Remote(), err)
 	}
-	snap, err := listsRef.Commit(ctx)
+	snap, err := ProfStepValue(ctx, "git.sparse.snapshot.commit", "", func(ctx context.Context, _ *wcprof.Op) (bkcache.ImmutableRef, error) {
+		return listsRef.Commit(ctx)
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -544,21 +576,31 @@ func (ref *RemoteGitRef) SparseTree(
 	if err != nil {
 		return nil, err
 	}
-	manifestData, err := readGitSparseList(ctx, lists, gitSparseListManifest)
+	// Every session reads and parses the lists itself, whether or not it then
+	// builds the tree.
+	var manifest *gitSparseManifest
+	var objects *gitSparseObjects
+	err = ProfStep(ctx, "git.sparse.tree.parse", "", func(ctx context.Context, op *wcprof.Op) error {
+		manifestData, err := readGitSparseList(ctx, lists, gitSparseListManifest)
+		if err != nil {
+			return err
+		}
+		manifest = parseGitSparseManifest(manifestData)
+		SetProfIdentf(op, "entries=%d", len(manifest.entries))
+		if !manifest.submodules {
+			objectsData, err := readGitSparseList(ctx, lists, gitSparseListObjects)
+			if err != nil {
+				return err
+			}
+			if objectsData == nil {
+				return errors.New("sparse tree: the lists hold no objects")
+			}
+			objects = parseGitSparseObjects(objectsData)
+		}
+		return nil
+	})
 	if err != nil {
 		return nil, err
-	}
-	manifest := parseGitSparseManifest(manifestData)
-	var objects *gitSparseObjects
-	if !manifest.submodules {
-		objectsData, err := readGitSparseList(ctx, lists, gitSparseListObjects)
-		if err != nil {
-			return nil, err
-		}
-		if objectsData == nil {
-			return nil, errors.New("sparse tree: the lists hold no objects")
-		}
-		objects = parseGitSparseObjects(objectsData)
 	}
 	services, err := ref.repo.servicesKey(ctx)
 	if err != nil {
@@ -618,19 +660,21 @@ func shareGitSparseTree(
 	key string,
 	build func(context.Context) (bkcache.ImmutableRef, error),
 ) (*Directory, error) {
-	return shareGitSparseBuild(ctx, query, key, "/"+gitSparseTreeDir, build)
+	return shareGitSparseBuild(ctx, query, "tree", key, "/"+gitSparseTreeDir, build)
 }
 
 // shareGitSparseBuild is shareGitSparseTree for a snapshot whose directory is
-// at dirPath of it: the tree's is under tree/, and the lists' is its root.
+// at dirPath of it: the tree's is under tree/, and the lists' is its root. kind
+// names what it builds in the profile, "tree" or "lists".
 func shareGitSparseBuild(
 	ctx context.Context,
 	query *Query,
+	kind string,
 	key string,
 	dirPath string,
 	build func(context.Context) (bkcache.ImmutableRef, error),
 ) (*Directory, error) {
-	shared, err := joinGitSparseTreeBuild(ctx, query, key, build)
+	shared, err := joinGitSparseTreeBuild(ctx, query, kind, key, build)
 	if err != nil {
 		return nil, err
 	}
@@ -657,12 +701,19 @@ func shareGitSparseBuild(
 // others join. The cache keeps a failed build for the sessions waiting on it,
 // so each run is a build of its own, under a key of its own, which only the
 // sessions taking over share.
+//
+// The profile records each caller's part as a git.sparse.build.<kind> op: it
+// ended executed when this caller's session ran the build, joined when it
+// waited for a build another session was running, and hit when the build had
+// finished. The wait the caller's op records targets the build's own op
+// (git.sparse.run.<kind>), which is where the build's time is.
 func joinGitSparseTreeBuild(
 	ctx context.Context,
 	query *Query,
+	kind string,
 	key string,
 	build func(context.Context) (bkcache.ImmutableRef, error),
-) (*gitSparseTreeBuild, error) {
+) (_ *gitSparseTreeBuild, rerr error) {
 	cache, err := dagql.EngineCache(ctx)
 	if err != nil {
 		return nil, err
@@ -671,28 +722,61 @@ func joinGitSparseTreeBuild(
 	if err != nil {
 		return nil, err
 	}
+	// The build runs under the context of the call that starts it, so the
+	// build's ops are children of the op that started it.
+	ctx, buildOp := wcprof.BeginOp(ctx, wcprof.OpKindIO, "git.sparse.build."+kind, wcprof.OpOpts{
+		Ident:    profSparseBuildIdent(ctx, key),
+		WorkType: wcprof.WorkTypeEngine,
+	})
+	outcome := wcprof.OutcomeNone
+	defer func() {
+		if rerr != nil {
+			outcome = ProfStepOutcome(rerr)
+		}
+		buildOp.End(outcome)
+	}()
 	for takeovers := 0; ; takeovers++ {
 		callKey := "git sparse tree build " + key
 		if takeovers > 0 {
 			callKey += " takeover " + strconv.Itoa(takeovers)
 		}
+		// A wait ends once the caller knows whether it ran the build or joined it
+		// (the reason differs), and only then which build it waited for.
+		ranWait := wcprof.BeginWait(ctx, 0, wcprof.WaitReasonCallExec)
+		joinedWait := wcprof.BeginWait(ctx, 0, wcprof.WaitReasonSingleflight)
+		var ran atomic.Bool
 		res, err := cache.GetOrInitArbitrary(ctx, metadata.SessionID, callKey, func(ctx context.Context) (any, error) {
-			return startGitSparseTreeBuild(ctx, query, build)
+			ran.Store(true)
+			return startGitSparseTreeBuild(ctx, query, kind, build)
 		})
+		wait := joinedWait
+		outcome = wcprof.OutcomeJoined
+		switch {
+		case ran.Load():
+			wait, outcome = ranWait, wcprof.OutcomeExecuted
+		case err == nil && res.HitCache():
+			outcome = wcprof.OutcomeHit
+		}
 		var removed *gitSparseProducerRemovedError
 		if errors.As(err, &removed) && ctx.Err() == nil {
+			wait.End()
 			if takeovers == maxGitSparseTreeTakeovers {
 				return nil, fmt.Errorf("sparse tree build takeover budget exhausted after %d takeovers from removed sessions: %w", maxGitSparseTreeTakeovers, removed.err)
 			}
+			wcprof.Fact(ctx, buildOp.ID(), "takeover", 0)
 			continue
 		}
 		if err != nil {
+			wait.End()
 			return nil, err
 		}
 		shared, ok := res.Value().(*gitSparseTreeBuild)
 		if !ok {
+			wait.End()
 			return nil, fmt.Errorf("sparse tree build: unexpected %T", res.Value())
 		}
+		wait.SetTarget(shared.profOpID)
+		wait.End()
 		return shared, nil
 	}
 }
@@ -704,6 +788,9 @@ type gitSparseTreeBuild struct {
 	// releaseLease ends the snapshot lease the build ran under, which holds
 	// the snapshot until its last owner releases it.
 	releaseLease func(context.Context) error
+	// profOpID is the build's wcprof op, which the sessions that waited for the
+	// build name as what they waited for; 0 when it wasn't recorded.
+	profOpID uint64
 }
 
 var _ dagql.OnReleaser = (*gitSparseTreeBuild)(nil)
@@ -733,8 +820,12 @@ func (e *gitSparseProducerRemovedError) Unwrap() error { return e.err }
 func startGitSparseTreeBuild(
 	ctx context.Context,
 	query *Query,
+	kind string,
 	build func(context.Context) (bkcache.ImmutableRef, error),
 ) (_ *gitSparseTreeBuild, rerr error) {
+	// The one run of the build, whichever sessions wait for it (git.sparse.run.<kind>).
+	ctx, runOp := wcprof.BeginOp(ctx, wcprof.OpKindIO, "git.sparse.run."+kind, wcprof.OpOpts{WorkType: wcprof.WorkTypeEngine})
+	defer func() { runOp.End(ProfStepOutcome(rerr)) }()
 	defer func() {
 		if rerr == nil {
 			return
@@ -762,7 +853,7 @@ func startGitSparseTreeBuild(
 		}
 		return nil, err
 	}
-	return &gitSparseTreeBuild{snapshot: snapshot, releaseLease: releaseLease}, nil
+	return &gitSparseTreeBuild{snapshot: snapshot, releaseLease: releaseLease, profOpID: runOp.ID()}, nil
 }
 
 // buildSparseTree writes the files the manifest marks as held from this
@@ -779,9 +870,11 @@ func (ref *RemoteGitRef) buildSparseTree(
 	if err != nil {
 		return nil, err
 	}
-	checkoutRef, err := query.SnapshotManager().New(ctx, nil,
-		bkcache.WithRecordType(bkclient.UsageRecordTypeGitCheckout),
-		bkcache.WithDescription(fmt.Sprintf("git sparse checkout for %s (%s %s)", ref.repo.URL.Remote(), ref.Name, ref.SHA)))
+	checkoutRef, err := ProfStepValue(ctx, "git.sparse.snapshot.new", "", func(ctx context.Context, _ *wcprof.Op) (bkcache.MutableRef, error) {
+		return query.SnapshotManager().New(ctx, nil,
+			bkcache.WithRecordType(bkclient.UsageRecordTypeGitCheckout),
+			bkcache.WithDescription(fmt.Sprintf("git sparse checkout for %s (%s %s)", ref.repo.URL.Remote(), ref.Name, ref.SHA)))
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -790,35 +883,45 @@ func (ref *RemoteGitRef) buildSparseTree(
 			checkoutRef.Release(context.WithoutCancel(ctx))
 		}
 	}()
-	err = MountRef(ctx, checkoutRef, func(root string, mnt *mount.Mount) error {
-		// What a path of the snapshot is timed by is decided once, whichever
-		// way the tree is written (core/git_checkout_times.go): by its object
-		// ID, or the fixed time where it has none.
-		var timed gitCheckoutObjects
-		if manifest.submodules {
-			// The tree of a commit with submodules holds nothing.
-			if err := os.Mkdir(filepath.Join(root, gitSparseTreeDir), 0o755); err != nil {
-				return err
+	err = ProfStep(ctx, "git.sparse.snapshot.mount", "", func(ctx context.Context, _ *wcprof.Op) error {
+		return MountRef(ctx, checkoutRef, func(root string, mnt *mount.Mount) error {
+			// What a path of the snapshot is timed by is decided once, whichever
+			// way the tree is written (core/git_checkout_times.go): by its object
+			// ID, or the fixed time where it has none.
+			var timed gitCheckoutObjects
+			if manifest.submodules {
+				// The tree of a commit with submodules holds nothing.
+				if err := os.Mkdir(filepath.Join(root, gitSparseTreeDir), 0o755); err != nil {
+					return err
+				}
+			} else {
+				files := &GitTreeFiles{entries: objects.byPath}
+				held := files.heldEntries(manifest.entries)
+				err := files.writeSparseTree(ctx, layercopy.Mount{Root: root, Mount: mnt}, held, loadFiles)
+				if err != nil {
+					return err
+				}
+				// The rest of the snapshot, its directories, needs only the
+				// listing.
+				err = ProfStep(ctx, "git.sparse.tree.dirs", "", func(context.Context, *wcprof.Op) error {
+					return files.writeSparseDirs(root)
+				})
+				if err != nil {
+					return err
+				}
+				timed = files.checkoutObjects()
 			}
-		} else {
-			files := &GitTreeFiles{entries: objects.byPath}
-			err := files.writeSparseTree(ctx, layercopy.Mount{Root: root, Mount: mnt}, files.heldEntries(manifest.entries), loadFiles)
-			if err != nil {
-				return err
-			}
-			// The rest of the snapshot, its directories, needs only the
-			// listing.
-			if err := files.writeSparseDirs(root); err != nil {
-				return err
-			}
-			timed = files.checkoutObjects()
-		}
-		return normalizeGitCheckoutTimes(ctx, root, "", timed)
+			return ProfStep(ctx, "git.sparse.tree.times", "", func(ctx context.Context, _ *wcprof.Op) error {
+				return normalizeGitCheckoutTimes(ctx, root, "", timed)
+			})
+		})
 	})
 	if err != nil {
 		return nil, fmt.Errorf("sparse checkout of %s in %s: %w", ref.Name, ref.repo.URL.Remote(), err)
 	}
-	snap, err := checkoutRef.Commit(ctx)
+	snap, err := ProfStepValue(ctx, "git.sparse.snapshot.commit", "", func(ctx context.Context, _ *wcprof.Op) (bkcache.ImmutableRef, error) {
+		return checkoutRef.Commit(ctx)
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -886,12 +989,16 @@ const (
 // the tree alone, so sharing it changes no answer.
 func loadGitSparseList[T any](ctx context.Context, root dagql.ObjectResult[*Directory], kind gitSparseListKind, parse func([]byte) T) (T, error) {
 	read := func(ctx context.Context) (T, error) {
-		var zero T
-		data, err := readGitSparseList(ctx, root, kind)
-		if err != nil {
-			return zero, err
-		}
-		return parse(data), nil
+		// What a session spends reading and parsing a list it asks for the first
+		// time.
+		return ProfStepValue(ctx, "git.sparse.list.load", string(kind), func(ctx context.Context, _ *wcprof.Op) (T, error) {
+			var zero T
+			data, err := readGitSparseList(ctx, root, kind)
+			if err != nil {
+				return zero, err
+			}
+			return parse(data), nil
+		})
 	}
 	cache, err := dagql.EngineCache(ctx)
 	if err != nil {
@@ -949,6 +1056,15 @@ func loadGitSparseManifestWithObjects(ctx context.Context, root dagql.ObjectResu
 // lists. It's nil for an objects list that lists written before sparse trees
 // listed their objects don't have.
 func readGitSparseList(ctx context.Context, root dagql.ObjectResult[*Directory], kind gitSparseListKind) ([]byte, error) {
+	return ProfStepValue(ctx, "git.sparse.list.read", string(kind), func(ctx context.Context, op *wcprof.Op) ([]byte, error) {
+		data, err := readGitSparseListData(ctx, root, kind)
+		op.SetBytes(int64(len(data)))
+		return data, err
+	})
+}
+
+// readGitSparseListData is readGitSparseList without its profile op.
+func readGitSparseListData(ctx context.Context, root dagql.ObjectResult[*Directory], kind gitSparseListKind) ([]byte, error) {
 	// A tree held only as another engine's record decodes its snapshot from the
 	// server in the context, and loading a workspace has none attached.
 	dag, err := CurrentDagqlServer(ctx)

@@ -28,6 +28,7 @@ import (
 	"github.com/dagger/dagger/engine/client/pathutil"
 	"github.com/dagger/dagger/engine/engineutil"
 	"github.com/dagger/dagger/engine/slog"
+	"github.com/dagger/dagger/engine/wcprof"
 	"github.com/dagger/dagger/util/gitutil"
 	"github.com/dagger/dagger/util/hashutil"
 	telemetry "github.com/dagger/otel-go"
@@ -1209,9 +1210,11 @@ func (s *moduleSourceSchema) workspaceModuleSource(
 		if err != nil {
 			return inst, err
 		}
-		if err := dag.Select(ctx, workspaceResult, &src.Git.UnfilteredContextDir, dagql.Selector{
-			Field: "directory",
-			Args:  []dagql.NamedInput{{Name: "path", Value: dagql.String("/")}},
+		if err := core.ProfStep(ctx, "workspace.moduleSource.tree", "", func(ctx context.Context, _ *wcprof.Op) error {
+			return dag.Select(ctx, workspaceResult, &src.Git.UnfilteredContextDir, dagql.Selector{
+				Field: "directory",
+				Args:  []dagql.NamedInput{{Name: "path", Value: dagql.String("/")}},
+			})
 		}); err != nil {
 			return inst, fmt.Errorf("workspace module source tree: %w", err)
 		}
@@ -1219,7 +1222,9 @@ func (s *moduleSourceSchema) workspaceModuleSource(
 		return inst, fmt.Errorf("workspace module source: unsupported workspace backing %T", base)
 	}
 
-	configFilename, found, err := moduleConfigInDir(ctx, core.NewModuleSourceFS(nil, src), ".")
+	configCtx, configOp := wcprof.BeginOp(ctx, wcprof.OpKindIO, "workspace.moduleSource.config", wcprof.OpOpts{WorkType: wcprof.WorkTypeEngine})
+	configFilename, found, err := moduleConfigInDir(configCtx, core.NewModuleSourceFS(nil, src), ".")
+	configOp.End(core.ProfStepOutcome(err))
 	if err != nil {
 		return inst, fmt.Errorf("workspace module source %q: find module config: %w", sourceRootPath, err)
 	}
@@ -1241,12 +1246,16 @@ func (s *moduleSourceSchema) workspaceModuleSource(
 		}
 	} else {
 		src.ConfigFilename = configFilename
-		if err := s.loadConfiguredModuleSource(ctx, src); err != nil {
+		if err := core.ProfStep(ctx, "workspace.moduleSource.load", "", func(ctx context.Context, _ *wcprof.Op) error {
+			return s.loadConfiguredModuleSource(ctx, src)
+		}); err != nil {
 			return inst, fmt.Errorf("load workspace module source: %w", err)
 		}
 	}
 	// A source in a Git workspace is a git source, which keeps none.
-	src.LoadDeclaredGitClients(ctx)
+	clientsCtx, clientsOp := wcprof.BeginOp(ctx, wcprof.OpKindIO, "workspace.moduleSource.clients", wcprof.OpOpts{WorkType: wcprof.WorkTypeEngine})
+	src.LoadDeclaredGitClients(clientsCtx)
+	clientsOp.End(wcprof.OutcomeOK)
 	return dagql.NewObjectResultForCurrentCall(ctx, dag, src)
 }
 

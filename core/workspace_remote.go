@@ -9,6 +9,7 @@ import (
 	"github.com/dagger/dagger/core/gitref"
 	"github.com/dagger/dagger/core/workspace"
 	"github.com/dagger/dagger/dagql"
+	"github.com/dagger/dagger/engine/wcprof"
 	"github.com/dagger/dagger/util/gitutil"
 )
 
@@ -282,12 +283,29 @@ func GitFilesLoaderOf(dag *dagql.Server, repo dagql.ObjectResult[*GitRepository]
 // without the mirror.
 func GitSparseFilesMountOf(dag *dagql.Server, repo dagql.ObjectResult[*GitRepository]) GitSparseFilesMount {
 	return func(ctx context.Context, files []string, use func(dir string) error) error {
-		root, err := LoadGitSparseFiles(ctx, dag, repo, &GitSparseReadFiles{Files: files})
+		root, err := ProfStepValue(ctx, "git.sparse.tree.load", "", func(ctx context.Context, op *wcprof.Op) (dagql.ObjectResult[*Directory], error) {
+			SetProfIdentf(op, "files=%d", len(files))
+			return LoadGitSparseFiles(ctx, dag, repo, &GitSparseReadFiles{Files: files})
+		})
 		if err != nil {
 			return err
 		}
+		// The mount op ends when use starts, so it holds what it takes to have
+		// the files at hand (evaluating the read's snapshot, which installs it
+		// when the read is held only as another engine's record) and not what use
+		// then does with them.
+		mountCtx, mountOp := wcprof.BeginOp(ctx, wcprof.OpKindIO, "git.sparse.tree.mount", wcprof.OpOpts{WorkType: wcprof.WorkTypeEngine})
+		entered := false
 		// A read held only as another engine's record decodes its snapshot
 		// from the server in the context.
-		return root.Self().Mount(dagql.ContextWithServer(ctx, dag), root, use)
+		err = root.Self().Mount(dagql.ContextWithServer(mountCtx, dag), root, func(dir string) error {
+			entered = true
+			mountOp.End(wcprof.OutcomeOK)
+			return use(dir)
+		})
+		if !entered {
+			mountOp.End(ProfStepOutcome(err))
+		}
+		return err
 	}
 }
