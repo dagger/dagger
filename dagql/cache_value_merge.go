@@ -425,13 +425,17 @@ func (c *Cache) CommitValueMerge(ctx context.Context, p *PreparedValueMerge) (Me
 		asked := time.Now()
 		c.lockGraphFor(ctx, work)
 		locked := time.Now()
+		steps := beginMergeSteps(ctx, locked)
 		if c.testMergeCommitLocked != nil {
 			c.testMergeCommitLocked()
 		}
 		// Each row's current entry is looked up once in a hold, for every
 		// step of the commit that reads it: nothing else writes meanwhile.
 		targets := c.mergeTargetsLocked(prep)
-		if target, wait := c.mergeAttachmentWaitLocked(prep, targets); wait != nil {
+		steps.done("targets")
+		target, wait := c.mergeAttachmentWaitLocked(prep, targets)
+		steps.done("attachments")
+		if wait != nil {
 			c.egraphMu.Unlock()
 			if c.testMergeWaitsOnAttachment != nil {
 				c.testMergeWaitsOnAttachment(target)
@@ -444,6 +448,7 @@ func (c *Cache) CommitValueMerge(ctx context.Context, p *PreparedValueMerge) (Me
 			continue
 		}
 		commit, err := c.planValueMergeLocked(ctx, from, prep, targets)
+		steps.done("plan")
 		var stale *mergeStaleError
 		if errors.As(err, &stale) {
 			c.egraphMu.Unlock()
@@ -469,6 +474,7 @@ func (c *Cache) CommitValueMerge(ctx context.Context, p *PreparedValueMerge) (Me
 			return MergeReply{}, err
 		}
 		commit.hold = hold
+		commit.steps = steps
 		reply, parts, finish := c.commitValueMergeLocked(ctx, commit)
 		reply.Committed, reply.CommitHold, reply.Warm = true, time.Since(locked), warmed
 		reply.LockWait = locked.Sub(asked)
@@ -485,6 +491,7 @@ func (c *Cache) CommitValueMerge(ctx context.Context, p *PreparedValueMerge) (Me
 			}
 		}
 		c.checkMergedRecipesForTests(commit)
+		steps.done("after")
 		c.egraphMu.Unlock()
 		c.finishMergeReply(&reply, parts)
 		c.queueStoredBodies(stored)
@@ -498,8 +505,8 @@ func (c *Cache) CommitValueMerge(ctx context.Context, p *PreparedValueMerge) (Me
 			c.mergeCommitted(origin, sent, merged)
 		}
 		// A recording engine records the commit's hold of the graph lock as
-		// an op of the merge's.
-		wcprof.RecordOpAt(ctx, wcprof.OpKindRemoteCache, "remotecache.merge.commit", wcprof.OpOpts{}, locked, locked.Add(reply.CommitHold), wcprof.OutcomeOK)
+		// an op of the merge's, and the steps of the commit as ops of its own.
+		steps.record(ctx, locked, reply.CommitHold, commit.rows)
 		err = finish(ctx)
 		if c.testAfterTransferCommit != nil {
 			c.testAfterTransferCommit()
@@ -1972,6 +1979,9 @@ type valueMergeCommit struct {
 	// targets are the rows' current entries as the commit's hold found
 	// them, nil for a decision made apart from a commit (earlyMergeRows).
 	targets mergeTargets
+	// steps times the steps of the commit's own work under the hold, when a
+	// recording asks for it; nil otherwise (beginMergeSteps).
+	steps *mergeSteps
 }
 
 // planValueMergeLocked decides every record and runs every check that can
@@ -3202,6 +3212,7 @@ func (c *Cache) commitValueMergeLocked(ctx context.Context, commit *valueMergeCo
 			replaced = append(replaced, mergeReplacement{res: row.res, old: old})
 		}
 	}
+	commit.steps.done("values")
 	for _, row := range commit.rows {
 		if !row.action.installs() {
 			continue
@@ -3226,6 +3237,7 @@ func (c *Cache) commitValueMergeLocked(ctx context.Context, commit *valueMergeCo
 			c.installPreparedBodyLocked(res, row.body)
 		}
 	}
+	commit.steps.done("dependencies")
 	// Requirements are recomputed one level deep, so dependencies first: in
 	// the final graph's order, which a recipe's best record can change from
 	// the bundle's. checkMergeGraphLocked refused any cycle.
@@ -3234,9 +3246,11 @@ func (c *Cache) commitValueMergeLocked(ctx context.Context, commit *valueMergeCo
 			errs = errors.Join(errs, err)
 		}
 	}
+	commit.steps.done("requirements")
 
 	// Identity, and the sender's holding.
 	c.applyMergedIdentitiesLocked(ctx, commit, &change)
+	commit.steps.done("identities")
 
 	// Retention: an engine's retention edge, or the Cloud's stored root,
 	// but for a root the caller left unretained (Unretained).
@@ -3247,6 +3261,7 @@ func (c *Cache) commitValueMergeLocked(ctx context.Context, commit *valueMergeCo
 		row := commit.byOrdinal[uint64(root.Ordinal)]
 		c.upsertPersistedEdgeLocked(ctx, row.res, root.ExpiresAtUnix, false)
 	}
+	commit.steps.done("retention")
 
 	// Parts: an engine admits the incoming offers by what each target kept.
 	released, err := c.applyMergedOffersLocked(ctx, commit)
@@ -3265,6 +3280,7 @@ func (c *Cache) commitValueMergeLocked(ctx context.Context, commit *valueMergeCo
 			}
 		}
 	}
+	commit.steps.done("parts")
 	// A restore's commit holds every entry it lands on, before anything
 	// unowned is collected: a root it leaves unretained lives through the
 	// hold alone.
@@ -3280,6 +3296,7 @@ func (c *Cache) commitValueMergeLocked(ctx context.Context, commit *valueMergeCo
 			held = append(held, row.res)
 		}
 	}
+	commit.steps.done("hold")
 	// An entry the merge created that nothing owns, such as a dependency
 	// only a kept record's bundle needed, is collected now; the reply leaves
 	// it out. Roots are retained, and an installed record owns its
@@ -3289,6 +3306,7 @@ func (c *Cache) commitValueMergeLocked(ctx context.Context, commit *valueMergeCo
 	more, collectErr := c.collectUnownedResultsLocked(context.WithoutCancel(ctx), queue)
 	releases = append(releases, more...)
 	errs = errors.Join(errs, collectErr)
+	commit.steps.done("collect")
 
 	reply, parts := c.mergeReplyLocked(commit)
 	c.takeChangesLocked(&change)
@@ -3296,6 +3314,7 @@ func (c *Cache) commitValueMergeLocked(ctx context.Context, commit *valueMergeCo
 	if commit.hold {
 		reply.Release = c.releaseHeld(held)
 	}
+	commit.steps.done("reply")
 	finish := func(ctx context.Context) error {
 		cleanupCtx := context.WithoutCancel(ctx)
 		err := errors.Join(errs, runOnReleaseFuncs(cleanupCtx, releases))
