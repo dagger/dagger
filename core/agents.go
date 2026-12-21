@@ -501,6 +501,12 @@ func claimDependencyContributions(ctx context.Context, srv *dagql.Server, before
 	args := []dagql.NamedInput{{Name: "owner", Value: dagql.String(owner)}}
 	if len(messages) > 0 {
 		args = append(args, dagql.NamedInput{Name: "messages", Value: messages})
+		if next.archive != nil {
+			// A checkpoint reader sees commit order, not the compacted
+			// prefix. Claims only refer to newly appended messages, so
+			// their offsets from the end are identical in both views.
+			args = append(args, dagql.NamedInput{Name: "activeCount", Value: dagql.NewInt(len(next.Messages))})
+		}
 	}
 	if len(skills) > 0 {
 		args = append(args, dagql.NamedInput{Name: "skills", Value: skills})

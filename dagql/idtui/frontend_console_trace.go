@@ -455,9 +455,31 @@ func (d *consoleCheckpointDecoder) drop(remove func(consoleDecodedMessage) bool)
 	d.messages = slices.DeleteFunc(d.messages, remove)
 }
 
-// restamp sets the owner of the system prompt at index in the conversation,
-// counting decoded messages but not gaps. It reports whether there was one.
-func (d *consoleCheckpointDecoder) restamp(index int, owner string) bool {
+// restamp receives an active index, while messages is in commit order.
+// Claims after a handoff name newly appended prompts, so count backwards
+// through the shared suffix. Never guess through a gap or an older handoff.
+func (d *consoleCheckpointDecoder) restamp(index, activeCount int, owner string) bool {
+	if activeCount > 0 {
+		if index < 0 || index >= activeCount || activeCount-index > len(d.messages) {
+			return false
+		}
+		i := len(d.messages) - (activeCount - index)
+		for _, msg := range d.messages[i:] {
+			if msg.message.Role == "GAP" || msg.message.Role == "SUMMARY" {
+				return false
+			}
+		}
+		if d.messages[i].message.Role != "SYSTEM" {
+			return false
+		}
+		d.messages[i].owner = owner
+		return true
+	}
+	// Legacy checkpoints lack the suffix offset. Only use absolute
+	// indices while the active view hasn't diverged from the transcript.
+	if slices.ContainsFunc(d.messages, func(m consoleDecodedMessage) bool { return m.message.Role == "SUMMARY" }) {
+		return false
+	}
 	for i := range d.messages {
 		if d.messages[i].message.Role == "GAP" {
 			continue
@@ -494,9 +516,10 @@ func (d *consoleCheckpointDecoder) apply(frame *callpbv1.Call) {
 		args, _ := consoleFrameArgs(frame, true)
 		owner, _ := args["owner"].(string)
 		indices, _ := args["messages"].([]any)
+		activeCount, _ := args["activeCount"].(int64)
 		for _, raw := range indices {
 			index, ok := raw.(int64)
-			if !ok || !d.restamp(int(index), owner) {
+			if !ok || !d.restamp(int(index), int(activeCount), owner) {
 				fail("message %v is not in the decoded transcript; its owner was not updated", raw)
 			}
 		}

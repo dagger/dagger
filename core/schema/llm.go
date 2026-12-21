@@ -119,9 +119,10 @@ func (s llmSchema) Install(srv *dagql.Server) {
 		// entry's module's own, by position, so replay reproduces it (see
 		// core.ComposeExpertise).
 		dagql.Func("__withContributionOwner", func(_ context.Context, llm *core.LLM, args struct {
-			Owner    string
-			Messages []int `default:"[]"`
-			Skills   []int `default:"[]"`
+			Owner       string
+			Messages    []int `default:"[]"`
+			Skills      []int `default:"[]"`
+			ActiveCount int   `default:"0"` // for checkpoint readers after compaction
 		}) (*core.LLM, error) {
 			return llm.WithContributionOwner(args.Owner, args.Messages, args.Skills)
 		}).View(AfterVersion("v1.0.0-0")),

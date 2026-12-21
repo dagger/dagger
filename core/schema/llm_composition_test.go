@@ -3,12 +3,15 @@ package schema
 import (
 	"context"
 	"fmt"
+	"slices"
 	"testing"
 
 	"github.com/dagger/dagger/core"
 	"github.com/dagger/dagger/dagql"
 	"github.com/dagger/dagger/dagql/call"
 	"github.com/dagger/dagger/dagql/call/callpbv1"
+	"github.com/dagger/dagger/dagql/dagui"
+	"github.com/dagger/dagger/dagql/idtui"
 	"github.com/dagger/dagger/engine"
 	"github.com/stretchr/testify/require"
 )
@@ -718,6 +721,53 @@ func messageOwners(llm *core.LLM) []string {
 // A dependency's prompt, made while an entry ran, becomes the entry's
 // module's: refreshing the module replaces it rather than adding it again
 // beside the old one, and replay reproduces the claim.
+func TestCompactedCheckpointContributionOwner(t *testing.T) {
+	runs := 0
+	ctx, srv := newCompositionScopeSession(t, &runs)
+	content, err := (dagql.ArrayInput[dagql.InputObject[core.LLMContentBlockInput]]{}).Decoder().DecodeInput([]any{
+		map[string]any{"kind": "TEXT", "text": "reply"},
+	})
+	require.NoError(t, err)
+	var seed dagql.ObjectResult[*core.LLM]
+	require.NoError(t, srv.Select(ctx, srv.Root(), &seed,
+		dagql.Selector{Field: "llm", Args: []dagql.NamedInput{{Name: "model", Value: dagql.Opt(dagql.String("test-model"))}}},
+		dagql.Selector{Field: "withPrompt", Args: []dagql.NamedInput{{Name: "prompt", Value: dagql.String("task")}}},
+		dagql.Selector{Field: "withResponse", Args: []dagql.NamedInput{{Name: "content", Value: content}}},
+		dagql.Selector{Field: "withSystemPrompt", Args: []dagql.NamedInput{{Name: "prompt", Value: dagql.String("keep")}}},
+		dagql.Selector{Field: "withCompaction", Args: []dagql.NamedInput{{Name: "summary", Value: dagql.String("handoff")}}}))
+	entry := fixtureEntryID(t, ctx, srv, "contributeViaDependency")
+	composed := composeExpertise(t, ctx, srv, seed, entry)
+	refreshed := composeExpertise(t, ctx, srv, composed, entry)
+	recipe, err := refreshed.RecipeID(ctx)
+	require.NoError(t, err)
+	pb, err := recipe.ToProto()
+	require.NoError(t, err)
+	db := dagui.NewDB()
+	db.Calls = pb.GetRecipe().CallsByDigest
+	decode := func() idtui.TraceTranscript {
+		snap, err := idtui.DecodeTraceConversation(db, idtui.TraceAgent{}, recipe.Digest().String())
+		require.NoError(t, err)
+		return snap
+	}
+	got := decode()
+	require.Empty(t, got.Gaps)
+	var texts []string
+	for _, msg := range got.Snapshot.Messages {
+		texts = append(texts, msg.Content[0].Text)
+	}
+	require.Equal(t, []string{"task", "reply", "keep", "handoff", "donor prompt", "via dependency"}, texts)
+	// A trace without the offset must not silently reassign "keep".
+	for _, frame := range db.Calls {
+		if frame.Field == "__withContributionOwner" {
+			frame.Args = slices.DeleteFunc(frame.Args, func(arg *callpbv1.Argument) bool { return arg.Name == "activeCount" })
+		}
+	}
+	partial := decode()
+	require.NotEmpty(t, partial.Gaps)
+	require.Equal(t, "keep", partial.Snapshot.Messages[2].Content[0].Text)
+}
+
+// Test the same ownership rule without compaction and through engine replay.
 func TestComposeClaimsDependencyContributions(t *testing.T) {
 	runs := 0
 	ctx, srv := newCompositionScopeSession(t, &runs)
