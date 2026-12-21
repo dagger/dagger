@@ -929,7 +929,7 @@ func TestExportLogAttrsPhases(t *testing.T) {
 		UnpredictedLinks: 15,
 		LateMoved:        16,
 		Phases:           dagql.ExportPhases{WalkWait: 6 * time.Microsecond, Walk: 7 * time.Microsecond, Copy: 8 * time.Microsecond, Bundle: 12 * time.Microsecond, BundleKnown: time.Microsecond, BundleCheck: 2 * time.Microsecond, BundleSettle: 3 * time.Microsecond, BundleRecipes: 4 * time.Microsecond, BundleValues: 5 * time.Microsecond, BundleKeep: 13 * time.Microsecond, BundlePasses: 2},
-		Chains:           &dagql.SelectedChains{Stats: bkcache.ExportStats{Layers: 3, Listings: 2, Contents: 4, LayersReused: 1, LayersDiffed: 2, FilesBuilt: 5, FilesReused: 6, RawBytes: 900, BlobBytes: 300, DiffTime: 9 * time.Millisecond, CompressTime: 6 * time.Millisecond, LockWait: 10 * time.Microsecond, BuildWait: 11 * time.Microsecond, LayersMerged: 1, MergedRawBytes: 400, MergedBlobBytes: 100, MergedDiffTime: 3 * time.Millisecond, RecompressedContents: 7, RecompressedBlobBytes: 80, RecompressedRawBytes: 240}},
+		Chains:           &dagql.SelectedChains{Stats: bkcache.ExportStats{Layers: 3, Listings: 2, Contents: 4, LayersReused: 1, LayersDiffed: 2, FilesBuilt: 5, FilesReused: 6, RawBytes: 900, BlobBytes: 300, DiffTime: 9 * time.Millisecond, CompressTime: 6 * time.Millisecond, LockWait: 10 * time.Microsecond, BuildWait: 11 * time.Microsecond, LayersMerged: 1, MergedRawBytes: 400, MergedBlobBytes: 100, MergedDiffTime: 3 * time.Millisecond, RecompressedContents: 7, RecompressedBlobBytes: 80, RecompressedRawBytes: 240, MemoHitContents: 8, MemoHitBlobBytes: 90, MemoHitRawBytes: 270, MemoUnopened: 2, MemoMismatch: 1}},
 	}
 	// One record carries its engine's content-preferred digest, and one is a
 	// service's that carries none.
@@ -975,6 +975,11 @@ func TestExportLogAttrsPhases(t *testing.T) {
 		"recompressed_contents", 7,
 		"recompressed_blob_bytes", int64(80),
 		"recompressed_raw_bytes", int64(240),
+		"memo_hit_contents", 8,
+		"memo_hit_blob_bytes", int64(90),
+		"memo_hit_raw_bytes", int64(270),
+		"memo_unopened", 2,
+		"memo_mismatch", 1,
 		"content_preferred", 1,
 		"content_preferred_bytes", len(carriedJSON),
 		"services_without_content_preferred", 1,
@@ -1023,6 +1028,11 @@ func TestExportLogAttrsPhases(t *testing.T) {
 		"recompressed_contents", 0,
 		"recompressed_blob_bytes", int64(0),
 		"recompressed_raw_bytes", int64(0),
+		"memo_hit_contents", 0,
+		"memo_hit_blob_bytes", int64(0),
+		"memo_hit_raw_bytes", int64(0),
+		"memo_unopened", 0,
+		"memo_mismatch", 0,
 		"content_preferred", 0,
 		"content_preferred_bytes", 0,
 		"services_without_content_preferred", 0,

@@ -367,6 +367,7 @@ func (cm *snapshotManager) fetchListingContents(ctx context.Context, desc ocispe
 			return nil, err
 		}
 	}
+	cm.contentMemo.noteAll(contents)
 	return contents, nil
 }
 

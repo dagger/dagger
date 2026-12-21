@@ -198,6 +198,10 @@ type snapshotManager struct {
 	backgroundReleases *backgroundReleases
 	// sharedMounts keeps one read-only mount per snapshot for its readers.
 	sharedMounts *sharedMounts
+
+	// contentMemo finds the content blob that a file's bytes already have in
+	// the content store, so that an export does not compress them again.
+	contentMemo  *contentMemo
 	localMounter func([]mount.Mount) Mounter
 
 	mountPool sharableMountPool
@@ -257,6 +261,7 @@ func NewSnapshotManager(opt SnapshotManagerOpt) (SnapshotManager, error) {
 		}
 	}
 	cm.sharedMounts = newSharedMounts(opt.SharedMountLinger, opt.MaxIdleSharedMounts, cm.backgroundReleases.run)
+	cm.contentMemo = newContentMemo(cm.pinContentSize)
 
 	p, err := newSharableMountPool(opt.MountPoolRoot)
 	if err != nil {

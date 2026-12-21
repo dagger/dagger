@@ -4,16 +4,20 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"math/rand/v2"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/containerd/containerd/v2/core/content"
+	"github.com/containerd/containerd/v2/pkg/namespaces"
 	bkcache "github.com/dagger/dagger/engine/snapshots"
 	"github.com/dagger/dagger/engine/snapshots/config"
 	"github.com/dagger/dagger/engine/snapshots/testutil"
 	"github.com/dagger/dagger/internal/buildkit/util/compression"
+	digest "github.com/opencontainers/go-digest"
 	ocispecs "github.com/opencontainers/image-spec/specs-go/v1"
 	"github.com/stretchr/testify/require"
 )
@@ -30,6 +34,15 @@ func listingBody(seed string, n int) string {
 		fmt.Fprintf(&b, "%s line %d of a file that is long enough to keep\n", seed, i*7919%104729)
 	}
 	return b.String()[:n]
+}
+
+// randomBody is n bytes that don't compress, different for each seed.
+func randomBody(seed byte, n int) string {
+	var key [32]byte
+	key[0] = seed
+	b := make([]byte, n)
+	_, _ = rand.NewChaCha8(key).Read(b)
+	return string(b)
 }
 
 // chainKinds names each of a chain's entries: a listing, a content blob or
@@ -115,9 +128,12 @@ func TestExportChainListingsCarryEachContentOnce(t *testing.T) {
 
 // A content blob that the store already holds, because an earlier export of
 // the layers below put it there, is compressed again and committed as the blob
-// it already was. The export that did so counts those blobs, with the size of
-// their blobs and of the files they hold, and counts none of the blobs it made
-// new.
+// it already was, unless the engine knows the blob by its file's digest, as it
+// does a zstd blob. The export that compresses again counts those blobs, with
+// the size of their blobs and of the files they hold, and counts none of the
+// blobs it made new. An export that finds the blob counts it as a memo hit,
+// and its blob is not computed: the layer below carried it, and the export
+// that compressed it again computed it.
 func TestExportChainCountsContentsItCompressedAgain(t *testing.T) {
 	t.Parallel()
 	shared, own := listingBody("shared", bkcache.ListingInlineMax+36<<10), listingBody("own", bkcache.ListingInlineMax+26<<10)
@@ -144,9 +160,153 @@ func TestExportChainCountsContentsItCompressedAgain(t *testing.T) {
 			second := exportChains(t, []bkcache.ImmutableRef{ab}, cfg)[0]
 			require.Equal(t, 1, second.Stats.LayersReused, "the layer below is the first export's")
 			require.Equal(t, 1, second.Stats.LayersDiffed)
+			require.Equal(t, []string{"content", "listing", "content", "listing"}, chainKinds(second))
+			require.Equal(t, first.Layers[0].Descriptor.Digest, second.Layers[0].Descriptor.Digest)
+			require.False(t, second.Layers[1].Computed, "the layer below is the first export's")
+			require.True(t, second.Layers[2].Computed, "the layer's own content was compressed")
+			require.True(t, second.Layers[3].Computed)
+			if comp == compression.Zstd {
+				require.Zero(t, second.Stats.RecompressedContents, "the shared content's blob was found")
+				require.Equal(t, 1, second.Stats.MemoHitContents)
+				require.Equal(t, first.Layers[0].Descriptor.Size, second.Stats.MemoHitBlobBytes, "the size of the shared content's blob")
+				require.EqualValues(t, len(shared), second.Stats.MemoHitRawBytes, "the size of the shared file")
+				require.False(t, second.Layers[0].Computed, "the layer that held the shared file did not compress it again")
+				return
+			}
+			require.Zero(t, second.Stats.MemoHitContents, "a blob that is not zstd is not found by its file's digest")
 			require.Equal(t, 1, second.Stats.RecompressedContents, "the shared content was compressed again, the layer's own was not")
 			require.Equal(t, first.Layers[0].Descriptor.Size, second.Stats.RecompressedBlobBytes, "the size of the shared content's blob")
 			require.EqualValues(t, len(shared), second.Stats.RecompressedRawBytes, "the size of the shared file")
+			require.True(t, second.Layers[0].Computed, "the layer that held the shared file did not compress it again, the layer above did")
+		})
+	}
+}
+
+// An engine that imported a chain from the remote cache doesn't compress a
+// file the chain's layers hold again: a layer it builds with the same file, one
+// small enough to be held in memory and one large enough to be read as a
+// stream, names the blobs it imported, and the export writes nothing for them
+// to the content store but the layer's listing.
+func TestExportChainDoesNotCompressContentTheEngineImported(t *testing.T) {
+	t.Parallel()
+	small, large := randomBody(1, bkcache.ListingInlineMax+44<<10), randomBody(2, 9<<20)
+	cfg := listingsConfig(compression.New(compression.Zstd))
+
+	producer, consumer := testutil.NewStore(t), testutil.NewStore(t)
+	a, _ := producer.BuildWith(t, nil, func(root string) {
+		writeExportFile(t, root, "a/small.bin", small)
+		writeExportFile(t, root, "a/large.bin", large)
+	})
+	first := exportChains(t, []bkcache.ImmutableRef{a}, cfg)[0]
+	require.Equal(t, []string{"content", "content", "listing"}, chainKinds(first))
+	require.Zero(t, first.Stats.RecompressedContents)
+	importChain(t, consumer, supplied(first, first.Provider))
+
+	b, _ := consumer.BuildWith(t, nil, func(root string) {
+		writeExportFile(t, root, "b/large.bin", large)
+		writeExportFile(t, root, "b/small.bin", small)
+		writeExportFile(t, root, "b/note.txt", "a file of its own")
+	})
+	var written atomic.Int64
+	consumer.BeforeWrite = func(p []byte) error {
+		written.Add(int64(len(p)))
+		return nil
+	}
+	second := exportChains(t, []bkcache.ImmutableRef{b}, cfg)[0]
+	require.Equal(t, []string{"content", "content", "listing"}, chainKinds(second))
+	require.ElementsMatch(t, []digest.Digest{first.Layers[0].Descriptor.Digest, first.Layers[1].Descriptor.Digest},
+		[]digest.Digest{second.Layers[0].Descriptor.Digest, second.Layers[1].Descriptor.Digest}, "the blobs it imported")
+	require.Zero(t, second.Stats.RecompressedContents, "no content the store held was compressed")
+	require.Less(t, written.Load(), int64(1<<20), "the export wrote its listing, and no content")
+	require.False(t, second.Layers[0].Computed || second.Layers[1].Computed, "no content blob was computed")
+	require.True(t, second.Layers[2].Computed, "the listing was")
+	require.Equal(t, 2, second.Stats.MemoHitContents)
+	require.Equal(t, first.Layers[0].Descriptor.Size+first.Layers[1].Descriptor.Size, second.Stats.MemoHitBlobBytes)
+	require.EqualValues(t, len(small)+len(large), second.Stats.MemoHitRawBytes)
+	require.Zero(t, second.Stats.MemoUnopened, "the streamed file was hashed from its snapshot")
+	require.Zero(t, second.Stats.MemoMismatch)
+	testutil.CheckFile(t, importChain(t, testutil.NewStore(t), supplied(second, second.Provider)), "b/note.txt", "a file of its own")
+}
+
+// One file in two layers of an export is compressed once, whether it is held
+// in memory or streamed, however the layers are built at once: the export
+// takes the blob the first layer's file made for the second's.
+func TestExportChainCompressesAFileOnceAcrossItsLayers(t *testing.T) {
+	t.Parallel()
+	for _, c := range []struct {
+		name string
+		size int
+	}{
+		{"held", bkcache.ListingInlineMax + 44<<10},
+		{"streamed", 9 << 20},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			t.Parallel()
+			body := randomBody(3, c.size)
+			producer := testutil.NewStore(t)
+			a, _ := producer.BuildWith(t, nil, func(root string) {
+				writeExportFile(t, root, "a/x.bin", body)
+			})
+			ab, _ := producer.BuildWith(t, a, func(root string) {
+				writeExportFile(t, root, "b/x.bin", body)
+			})
+			var written atomic.Int64
+			producer.BeforeWrite = func(p []byte) error {
+				written.Add(int64(len(p)))
+				return nil
+			}
+			chain := exportChains(t, []bkcache.ImmutableRef{ab}, listingsConfig(compression.New(compression.Zstd)))[0]
+			require.Equal(t, []string{"content", "listing", "listing"}, chainKinds(chain))
+			require.Equal(t, 2, chain.Stats.LayersDiffed)
+			require.Equal(t, 1, chain.Stats.MemoHitContents, "one of the layers found the blob the other made")
+			require.EqualValues(t, c.size, chain.Stats.MemoHitRawBytes)
+			require.Zero(t, chain.Stats.RecompressedContents)
+			require.Less(t, written.Load(), int64(c.size)+1<<20, "the file's blob was written once")
+			require.True(t, chain.Layers[0].Computed, "the export compressed the blob")
+			testutil.CheckFile(t, importChain(t, testutil.NewStore(t), supplied(chain, chain.Provider)), "b/x.bin", body)
+		})
+	}
+}
+
+// A blob that the engine remembers by its file's digest, and that its store no
+// longer holds, is compressed again: the export that wants it does not name a
+// blob that is not there, and does not fail.
+func TestExportChainCompressesAFileWhoseBlobWasCollected(t *testing.T) {
+	t.Parallel()
+	for _, c := range []struct {
+		name string
+		size int
+	}{
+		{"held", bkcache.ListingInlineMax + 44<<10},
+		{"streamed", 9 << 20},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			t.Parallel()
+			ctx := context.Background()
+			body := randomBody(4, c.size)
+			cfg := listingsConfig(compression.New(compression.Zstd))
+			producer := testutil.NewStore(t)
+			a, _ := producer.BuildWith(t, nil, func(root string) {
+				writeExportFile(t, root, "a/x.bin", body)
+			})
+			other, _ := producer.BuildWith(t, nil, func(root string) {
+				writeExportFile(t, root, "c/x.bin", body)
+			})
+			first, err := bkcache.ExportChains(ctx, []bkcache.ImmutableRef{a}, nil, cfg)
+			require.NoError(t, err)
+			blob := first[0].Layers[0].Descriptor.Digest
+			require.NoError(t, first[0].Release(ctx))
+			require.NoError(t, producer.DB.ContentStore().Delete(namespaces.WithNamespace(ctx, testutil.Namespace), blob))
+			_, err = producer.Content.Info(ctx, blob)
+			require.Error(t, err, "the blob is collected")
+
+			second := exportChains(t, []bkcache.ImmutableRef{other}, cfg)[0]
+			require.Equal(t, []string{"content", "listing"}, chainKinds(second))
+			require.Equal(t, blob, second.Layers[0].Descriptor.Digest, "the blob is the one it was")
+			require.Zero(t, second.Stats.MemoHitContents)
+			require.Zero(t, second.Stats.RecompressedContents)
+			require.True(t, second.Layers[0].Computed)
+			testutil.CheckFile(t, importChain(t, testutil.NewStore(t), supplied(second, second.Provider)), "c/x.bin", body)
 		})
 	}
 }
