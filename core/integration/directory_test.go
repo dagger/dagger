@@ -91,6 +91,102 @@ func (DirectorySuite) TestSyncKeyByContent(ctx context.Context, t *testctx.T) {
 	})
 }
 
+// A subdirectory reaches only its own files, so a path in it that climbs out
+// of it, or a link that does, reads the subdirectory's own file at that place.
+// Two subdirectories with the same files and different parents share a key
+// when synced by content, so a sync must not change what a read returns: a
+// read through the shared key must not reach the other parent's file.
+func (DirectorySuite) TestSyncKeyByContentReadsStayInTheView(ctx context.Context, t *testctx.T) {
+	// parent is a container whose /out holds app and x. Its app is the same for
+	// every parent: a file, an x, and a link to ../x. The x outside app holds
+	// which parent it is. phase changes the recipe and nothing the recipe makes.
+	parent := func(c *dagger.Client, seed, phase, which string) *sdkcore.Container {
+		return sdkcore.NewQuery(c).Container().From(alpineImage).
+			WithEnvVariable("PHASE", phase).
+			WithExec([]string{"sh", "-c", "mkdir -p /out/app && printf %s " + seed + " > /out/app/same.txt && printf %s view-" + seed + " > /out/app/x && ln -s ../x /out/app/link && printf %s " + which + "-" + seed + " > /out/x"})
+	}
+	// read returns what each read out of dir returns, or its error, and adds
+	// them to report.
+	read := func(ctx context.Context, report *strings.Builder, label string, dir *sdkcore.Directory) (got []string) {
+		for _, path := range []string{"../x", "link"} {
+			out, err := dir.File(path).Contents(ctx)
+			if err != nil {
+				out = "error: " + err.Error()
+			}
+			got = append(got, out)
+			fmt.Fprintf(report, "%-34s File(%q): %s\n", label, path, out)
+		}
+		return got
+	}
+	sync := func(ctx context.Context, t *testctx.T, dir *sdkcore.Directory) *sdkcore.Directory {
+		synced, err := dir.Sync(ctx, sdkcore.DirectorySyncOpts{KeyByContent: true})
+		require.NoError(t, err)
+		return synced
+	}
+	// check compares the reads of synced directories with the same reads of
+	// directories that were never synced, which another recipe makes, so that
+	// the key can't reach them. Those hold the file in the subdirectory.
+	check := func(t *testctx.T, seed string, report *strings.Builder, keyed, control []string) {
+		t.Helper()
+		t.Log("\n" + report.String())
+		view := "view-" + seed
+		require.Equal(t, []string{view, view, view, view}, control, "a read without a sync must stay in the subdirectory\n"+report.String())
+		require.Equal(t, control, keyed, "a sync must not change what a read returns\n"+report.String())
+	}
+
+	// The subdirectories of two containers, which are keyed by their own
+	// content when synced.
+	t.Run("a subdirectory of a container", func(ctx context.Context, t *testctx.T) {
+		seed := rand.Text()
+		c := connect(ctx, t)
+		app := func(phase, which string) *sdkcore.Directory {
+			return parent(c, seed, phase, which).Directory("/out/app")
+		}
+		keyedA := sync(ctx, t, app("keyed", "A"))
+		keyedB := sync(ctx, t, app("keyed", "B"))
+		var report strings.Builder
+		keyed := append(read(ctx, &report, "keyed A /out/app", keyedA), read(ctx, &report, "keyed B /out/app", keyedB)...)
+		control := append(read(ctx, &report, "control A /out/app", app("control", "A")), read(ctx, &report, "control B /out/app", app("control", "B"))...)
+		check(t, seed, &report, keyed, control)
+	})
+
+	// The parents are at the root of their snapshots, as a copy into a new
+	// directory is, and the directory read from each is a selection from it.
+	t.Run("a selection from a keyed root", func(ctx context.Context, t *testctx.T) {
+		seed := rand.Text()
+		c := connect(ctx, t)
+		root := func(phase, which string) *sdkcore.Directory {
+			return sdkcore.NewQuery(c).Directory().WithDirectory("/", parent(c, seed, phase, which).Directory("/out"))
+		}
+		keyedA := sync(ctx, t, root("keyed", "A"))
+		keyedB := sync(ctx, t, root("keyed", "B"))
+		var report strings.Builder
+		keyed := append(read(ctx, &report, "keyed A Directory(app)", keyedA.Directory("app")), read(ctx, &report, "keyed B Directory(app)", keyedB.Directory("app"))...)
+		control := append(read(ctx, &report, "control A Directory(app)", root("control", "A").Directory("app")), read(ctx, &report, "control B Directory(app)", root("control", "B").Directory("app"))...)
+		check(t, seed, &report, keyed, control)
+	})
+
+	// A sync gives its key to the result it syncs, which another caller of the
+	// same recipe gets, whether or not it syncs. A's reads go first, to put its
+	// files in the cache under the key. B is synced and not read. Then a chain
+	// of calls with no sync in it, made as B's was, reads B's files.
+	t.Run("the same recipe synced by one caller only", func(ctx context.Context, t *testctx.T) {
+		seed := rand.Text()
+		c := connect(ctx, t)
+		ctrA, ctrB := parent(c, seed, "same", "A"), parent(c, seed, "same", "B")
+		var report strings.Builder
+		synced := read(ctx, &report, "synced A /out/app", sync(ctx, t, ctrA.Directory("/out/app")))
+		sync(ctx, t, ctrB.Directory("/out/app"))
+		unsynced := read(ctx, &report, "unsynced B /out/app", ctrB.Directory("/out/app"))
+		control := read(ctx, &report, "control A /out/app", parent(c, seed, "control", "A").Directory("/out/app"))
+		t.Log("\n" + report.String())
+		view := "view-" + seed
+		require.Equal(t, []string{view, view}, control, "a read without a sync must stay in the subdirectory\n"+report.String())
+		require.Equal(t, control, synced, "a sync must not change what a read returns\n"+report.String())
+		require.Equal(t, control, unsynced, "a read of the same recipe, with no sync in it, must not take another parent's file\n"+report.String())
+	})
+}
+
 // Directory.filter of a directory keyed by its content keys its result by the
 // files it selects without copying them, and by what the copy would be keyed
 // by when it is made: the digest of the files the copy holds. So the filtered
