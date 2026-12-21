@@ -2,4 +2,4 @@ name = "markdown-lint"
 engineVersion = "v0.21.9"
 
 [runtime]
-  source = "dang"
+source = "dang"

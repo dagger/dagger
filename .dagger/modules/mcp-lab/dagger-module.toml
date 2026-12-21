@@ -2,20 +2,20 @@ name = "mcp-lab"
 engineVersion = "v1.0.0-0"
 
 [runtime]
-  source = "dang"
+source = "dang"
 
 [[dependencies]]
-  name = "cli-dev"
-  source = "../cli-dev"
+name = "cli-dev"
+source = "../cli-dev"
 
 [[dependencies]]
-  name = "engine-dev"
-  source = "../engine-dev"
+name = "engine-dev"
+source = "../engine-dev"
 
 [[dependencies]]
-  name = "go"
-  source = "github.com/dagger/go@v0.7.0"
+name = "go"
+source = "github.com/dagger/go@v0.7.0"
 
 [[dependencies]]
-  name = "wolfi"
-  source = "github.com/dagger/wolfi@fdec349f9aad840f2853bc2e6534f2555788da04"
+name = "wolfi"
+source = "github.com/dagger/wolfi@fdec349f9aad840f2853bc2e6534f2555788da04"

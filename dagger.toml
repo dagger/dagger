@@ -160,7 +160,7 @@ source = ".dagger/modules/typescript-client-dev"
 check.skip = ["format/stale"]
 
 [modules.dang-sdk]
-source = "dagger.io/sdk/dang@main"
+source = "dagger.io/sdk/dang@v1.2.0"
 check.skip = ["generate/stale"]
 
 [modules.go-sdk]

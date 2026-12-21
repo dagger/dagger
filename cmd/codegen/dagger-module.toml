@@ -3,8 +3,8 @@ engineVersion = "v1.0.0-0"
 source = ".dagger"
 
 [runtime]
-  source = "dang"
+source = "dang"
 
 [[dependencies]]
-  name = "go"
-  source = "github.com/dagger/go@v0.7.0"
+name = "go"
+source = "github.com/dagger/go@v0.7.0"

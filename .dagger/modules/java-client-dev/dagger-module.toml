@@ -2,16 +2,16 @@ name = "java-client-dev"
 engineVersion = "v0.21.9"
 
 [runtime]
-  source = "dang"
+source = "dang"
 
 [[dependencies]]
-  name = "engine-dev"
-  source = "../engine-dev"
+name = "engine-dev"
+source = "../engine-dev"
 
 [[dependencies]]
-  name = "engine-schema"
-  source = "../engine-schema"
+name = "engine-schema"
+source = "../engine-schema"
 
 [[dependencies]]
-  name = "java-sdk"
-  source = "github.com/dagger/java-sdk@201d6aaf1decd10daacdaf4885d5e02f40dad754"
+name = "java-sdk"
+source = "github.com/dagger/java-sdk@201d6aaf1decd10daacdaf4885d5e02f40dad754"
