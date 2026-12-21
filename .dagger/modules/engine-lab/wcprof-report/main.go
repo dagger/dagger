@@ -2,9 +2,9 @@
 // small, agent-sized reports: per-class self time, per-parent child
 // breakdowns grouped into shapes, per-client activity over time, one op's
 // subtree or direct-children table, its critical path, the holds of a lock
-// that its critical paths waited behind, aggregated waits, a
-// per-class comparison against a baseline dump, or name-resolved NDJSON
-// events for jq.
+// that its critical paths waited behind, the commits of merges under the
+// graph lock, aggregated waits, a per-class comparison against a baseline
+// dump, or name-resolved NDJSON events for jq.
 //
 // It lives in the engine-lab module rather than the repo (the offline
 // analyzer moved out of tree in #13588); engine-lab builds it at tool-call
@@ -49,6 +49,7 @@ func main() {
 	flag.Float64Var(&opts.ToMS, "to", -1, "window view: end, ms from the dump's start (default: the op's end); holds view: with -from, only the time of the waits inside the window")
 	flag.StringVar(&opts.Lock, "lock", "", "holds view, critpath -holds: ident of the lock (default: dagql.egraph, the cache's graph lock)")
 	flag.BoolVar(&opts.Holds, "holds", false, "critpath view: split each wait on the lock by the kind of work of the holds it waited behind (see the holds view)")
+	flag.Float64Var(&opts.MinMS, "min", 10, "commits view: the step-by-step account is of the commits that held the lock at least this many ms")
 	flag.Usage = func() {
 		fmt.Fprintf(flag.CommandLine.Output(), "usage: wcprof-report [flags] <dump>\n")
 		flag.PrintDefaults()

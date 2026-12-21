@@ -18,6 +18,9 @@ type dumpBuilder struct {
 	strs   []string
 	events []wcprof.DumpEvent
 	open   []wcprof.DumpOpenOp
+	// readMin and sched are the header's ReadHoldMinNS and SchedLatencies.
+	readMin int64
+	sched   []wcprof.DumpBucket
 }
 
 func newDump(t *testing.T) *dumpBuilder {
@@ -75,6 +78,8 @@ func (b *dumpBuilder) graph() *Graph {
 		EventCount:     len(b.events),
 		Strings:        b.strs,
 		OpenOps:        b.open,
+		ReadHoldMinNS:  b.readMin,
+		SchedLatencies: b.sched,
 	}
 	var buf bytes.Buffer
 	enc := json.NewEncoder(&buf)

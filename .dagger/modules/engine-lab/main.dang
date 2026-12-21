@@ -790,13 +790,31 @@ type EngineLab {
     Per kind of work: the time the paths waited behind its holds, how many
     holds that was, their whole duration and the longest, beside all of the
     kind's holds in the capture; then the time behind no hold for writing,
-    by how the wait began (behind readers, or the holder unknown). For
-    `publication`, the `dagql.publishResult` ops and the hold per op (p50,
-    p99, max), the holds no such op took (a waiter's handoff) apart, and the
-    calls that published; for `part`, the step that took
-    the lock and the function that took it; last, the stacks that kept
+    by how the wait began (behind readers, or the holder unknown), where in
+    the wait it lay, who waited, and how long the wait lasted; then what
+    that time was: named reads (the holds for reading that lasted at least
+    the capture's threshold, which the header says, by kind of work and by the
+    code that released them; the one that ended latest explains the time back
+    to where it began, as the critical path does), the hand-off (the time a
+    hold for writing, the waiter's or another's, took to get the lock once it
+    was free), or unknown (which includes the holds for reading under the
+    threshold); and that account by the length of the stretch no hold for
+    writing covered. Then the hand-offs of all the holds for writing that
+    waited, and the Go scheduler's latency histogram of the engine process, to
+    compare captures by. For `publication`, the `dagql.publishResult` ops and the
+    hold per op (p50, p99, max), the holds no such op took (a waiter's
+    handoff) apart, and the calls that published; for `part`, the step that
+    took the lock and the function that took it; last, the stacks that kept
     paths waiting longest. Needs a capture from an engine that records
-    holds.
+    holds; one from before holds for reading and hand-offs were recorded
+    says it has none.
+  - `commits`: the commits of merges (`remotecache.merge.commit` ops, each
+    the graph lock held by one `CommitValueMerge`), with the rows of the merge
+    in their ident. Those that held the lock for at least `minMs` ms, by step
+    (each step's total, share, p50, p99, max and time per row, and the time
+    outside any step); all of them by size of merge and as a line fitted to the
+    hold against the rows; and the longest, with the step that took most of
+    each. Needs a capture from an engine that records the commits.
   - `waits`: recorded waits (waiters matching the filters) by reason, by
     target (op class or resource, e.g. a lock) and by waiter → target, with
     count, total, p50 and max — lock contention, singleflight joins, lazy
@@ -844,8 +862,8 @@ type EngineLab {
   wcprofReport(
     source: Workspace!,
     """
-    classes, breakdown, clients, tree, children, critpath, holds, waits,
-    compare, ancestors, occupancy, window, jq or summary.
+    classes, breakdown, clients, tree, children, critpath, holds, commits,
+    waits, compare, ancestors, occupancy, window, jq or summary.
     """
     view: String! = "classes",
     """
@@ -931,6 +949,11 @@ type EngineLab {
     """
     holds: Boolean! = false,
     """
+    commits: the account by step is of the commits that held the lock for at
+    least this many ms.
+    """
+    minMs: Int! = 10,
+    """
     jq: the jq filter applied to each event (jq -c -r), e.g.
     'select(.class == "Query.node") | [.id, .start_ms, .dur_ms] | @tsv'.
     """
@@ -976,6 +999,7 @@ type EngineLab {
       "-levels", toString(levels),
       "-from", toString(from),
       "-to", toString(to),
+      "-min", toString(minMs),
     ]
     if (view == "compare") {
       if (against == "") {

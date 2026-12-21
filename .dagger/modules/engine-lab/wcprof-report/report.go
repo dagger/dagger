@@ -53,10 +53,13 @@ type Options struct {
 	// Holds makes the critpath view split each wait on the lock by the kind
 	// of work of the holds it waited behind (see the holds view).
 	Holds bool
+	// MinMS is the commits view's threshold: the commits that held the lock
+	// for at least this many ms are told apart by step (0 = all of them).
+	MinMS float64
 }
 
 // Views lists the supported report views.
-var Views = []string{"summary", "classes", "breakdown", "clients", "tree", "children", "critpath", "holds", "waits", "compare", "ancestors", "occupancy", "window", "events"}
+var Views = []string{"summary", "classes", "breakdown", "clients", "tree", "children", "critpath", "holds", "commits", "waits", "compare", "ancestors", "occupancy", "window", "events"}
 
 // Report writes the selected view of g to w.
 func Report(w io.Writer, g *Graph, opts Options) error {
@@ -90,6 +93,8 @@ func Report(w io.Writer, g *Graph, opts Options) error {
 		err = critpath(o, g, opts)
 	case "holds":
 		err = holdsView(o, g, opts)
+	case "commits":
+		commitsView(o, g, opts)
 	case "waits":
 		waitsView(o, g, opts)
 	case "ancestors":

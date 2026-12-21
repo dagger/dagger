@@ -39,10 +39,50 @@ type Hold struct {
 	// Stack is the functions that took the lock, innermost first.
 	Stack      []string
 	Start, End int64
+	// Handoff is how long the take took to get the lock once it was free, when
+	// it waited and the release that freed the lock was stamped: from the
+	// writer's release, or the last reader leaving, to Start. 0 when it didn't
+	// wait or no release was stamped in its wait.
+	Handoff int64
 }
 
 // Dur is the hold's wall duration.
 func (h *Hold) Dur() int64 { return h.End - h.Start }
+
+// ReadHold is one recorded hold of a lock for reading that lasted at least
+// the dump's Header.ReadHoldMinNS.
+type ReadHold struct {
+	// Kind is the kind of work the reader named.
+	Kind string
+	// Lock is the lock's ident, "" when the lock has no name.
+	Lock string
+	// Stack is the functions that released the lock, innermost first.
+	Stack      []string
+	Start, End int64
+}
+
+// Dur is the hold's wall duration.
+func (h *ReadHold) Dur() int64 { return h.End - h.Start }
+
+// readHoldsOn returns the holds for reading of the lock ident by start.
+// Unlike holds for writing, they overlap one another. A hold whose lock has
+// no name is taken to be of the cache's graph lock, as one for writing is.
+func (g *Graph) readHoldsOn(ident string) []*ReadHold {
+	if hs, ok := g.readHoldsByLock[ident]; ok {
+		return hs
+	}
+	var hs []*ReadHold
+	for _, h := range g.ReadHolds {
+		if h.Lock == ident || (h.Lock == "" && ident == graphLock) {
+			hs = append(hs, h)
+		}
+	}
+	if g.readHoldsByLock == nil {
+		g.readHoldsByLock = map[string][]*ReadHold{}
+	}
+	g.readHoldsByLock[ident] = hs
+	return hs
+}
 
 // splitStack is the function names of a hold's stack description.
 func splitStack(s string) []string {
@@ -102,18 +142,18 @@ const noWriteHold = "(no write hold)"
 type holdSplitter struct {
 	holds []*Hold
 	lock  string
-	// takes are the starts of each op's holds, in order.
-	takes map[uint64][]int64
+	// takes are each op's holds, by start.
+	takes map[uint64][]*Hold
 	// When windowed, only the time of the waits in [from, to) is split.
 	windowed bool
 	from, to int64
 }
 
 func newHoldSplitter(g *Graph, lock string) *holdSplitter {
-	s := &holdSplitter{holds: g.holdsOn(lock), lock: lock, takes: map[uint64][]int64{}}
+	s := &holdSplitter{holds: g.holdsOn(lock), lock: lock, takes: map[uint64][]*Hold{}}
 	for _, h := range s.holds {
 		if h.TakerID != 0 {
-			s.takes[h.TakerID] = append(s.takes[h.TakerID], h.Start)
+			s.takes[h.TakerID] = append(s.takes[h.TakerID], h)
 		}
 	}
 	return s
@@ -141,9 +181,18 @@ func (s *holdSplitter) span(p *pathNode) (from, to int64) {
 // writing without a hold the dump ties to it: a read that was followed by a
 // write of the same op, or a write that overlapped it, doesn't count.
 func (s *holdSplitter) tookAsWaitEnded(w *Wait) bool {
-	starts := s.takes[w.WaiterID]
-	i, found := slices.BinarySearch(starts, w.End)
-	return found && starts[i] == w.End
+	return s.tookHold(w) != nil
+}
+
+// tookHold is the hold of the waiting op that starts as the wait w ends (see
+// tookAsWaitEnded), nil when there is none.
+func (s *holdSplitter) tookHold(w *Wait) *Hold {
+	holds := s.takes[w.WaiterID]
+	i, found := slices.BinarySearchFunc(holds, w.End, func(h *Hold, t int64) int { return cmpInt64(h.Start, t) })
+	if !found {
+		return nil
+	}
+	return holds[i]
 }
 
 // isLockWait reports whether p is a segment of a critical path waiting on the
@@ -500,8 +549,10 @@ func holdsView(o *out, g *Graph, opts Options) error {
 		pathWait = map[*Hold]int64{}
 	)
 	shape := noHoldShape{windowed: windowed}
+	account := newNoWriteAccount(g, lock)
 	for _, s := range segs {
 		shape.add(split, s)
+		account.add(split, s)
 		split.split(s, func(h *Hold, ns int64) {
 			if h == nil {
 				noHold += ns
@@ -537,7 +588,11 @@ func holdsView(o *out, g *Graph, opts Options) error {
 	if noHold > 0 {
 		o.printf("")
 		shape.print(o, noHold)
+		account.print(o, noHold, g.Header.ReadHoldMinNS, opts.Top)
 	}
+	o.printf("")
+	printHandoffs(o, holds)
+	printSchedLatencies(o, g.Header.SchedLatencies)
 
 	if a := kinds["publication"]; a != nil {
 		ps := publicationsOf(g, holds)

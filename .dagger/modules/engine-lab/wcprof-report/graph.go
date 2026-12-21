@@ -96,6 +96,10 @@ type Graph struct {
 	// Hold).
 	Holds       []*Hold
 	holdsByLock map[string][]*Hold
+	// ReadHolds are the recorded holds of locks for reading that lasted at
+	// least Header.ReadHoldMinNS, by start (see ReadHold).
+	ReadHolds       []*ReadHold
+	readHoldsByLock map[string][]*ReadHold
 	// Start/End bound all recorded ops (recorder-relative ns). Reported
 	// times are relative to Start.
 	Start, End int64
@@ -159,6 +163,15 @@ func Build(header *wcprof.DumpHeader, events []wcprof.DumpEvent) *Graph {
 				Stack:   splitStack(str(ev.MetaID)),
 				Start:   ev.StartNS,
 				End:     max(ev.EndNS, ev.StartNS),
+				Handoff: ev.HandoffNS,
+			})
+		case wcprof.DumpTypeReadHold:
+			g.ReadHolds = append(g.ReadHolds, &ReadHold{
+				Kind:  str(ev.ClassID),
+				Lock:  str(ev.IdentID),
+				Stack: splitStack(str(ev.MetaID)),
+				Start: ev.StartNS,
+				End:   max(ev.EndNS, ev.StartNS),
 			})
 		case "link":
 			g.Links = append(g.Links, &Link{
@@ -209,6 +222,9 @@ func Build(header *wcprof.DumpHeader, events []wcprof.DumpEvent) *Graph {
 	for _, h := range g.Holds {
 		h.Taker = g.ByID[h.TakerID]
 	}
+	slices.SortFunc(g.ReadHolds, func(a, b *ReadHold) int {
+		return cmp.Or(cmpInt64(a.Start, b.Start), cmpInt64(a.End, b.End))
+	})
 
 	// Exec ops by ident, so exec-reason ident waits can resolve to them.
 	execByIdent := make(map[string]*Op)
