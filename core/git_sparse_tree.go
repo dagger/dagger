@@ -109,7 +109,7 @@ type gitTreeEntry struct {
 // never from that repository, so the list is the only read it makes of it.
 func LoadGitTreeFiles(ctx context.Context, git *gitutil.GitCLI, sha string, load GitFilesLoader) (*GitTreeFiles, error) {
 	listing, err := ProfStepValue(ctx, "git.sparse.lstree", "", func(ctx context.Context, op *wcprof.Op) ([]byte, error) {
-		listing, err := git.Run(ctx, "ls-tree", "-r", "-z", "--full-tree", sha)
+		listing, err := listTreeFiles(ctx, git, sha)
 		op.SetBytes(int64(len(listing)))
 		return listing, err
 	})
@@ -136,6 +136,24 @@ func LoadGitTreeFiles(ctx context.Context, git *gitutil.GitCLI, sha string, load
 		SetProfIdentf(op, "entries=%d", len(paths))
 		return files, nil
 	})
+}
+
+// listTreeFiles returns the listing of every file of the commit sha, as `git
+// ls-tree -r -z --full-tree` prints it. For a large tree that is megabytes, so
+// git writes it to a file in the engine's temp dir, which is removed when the
+// listing is read, rather than into a pipe that Go empties 64 KB at a time.
+func listTreeFiles(ctx context.Context, git *gitutil.GitCLI, sha string) (_ []byte, rerr error) {
+	out, err := os.CreateTemp("", "dagger-ls-tree-")
+	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		rerr = errors.Join(rerr, out.Close(), os.Remove(out.Name()))
+	}()
+	if err := git.RunToFile(ctx, out, "ls-tree", "-r", "-z", "--full-tree", sha); err != nil {
+		return nil, err
+	}
+	return os.ReadFile(out.Name())
 }
 
 // submodulesManifest is the manifest of a commit that has submodules: it marks
