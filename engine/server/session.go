@@ -1811,6 +1811,7 @@ func (srv *Server) initializeSessionEngineClient(ctx context.Context, sess *dagg
 	engineUtilOpts.GetClientCaller = sess.getClientCaller
 	engineUtilOpts.GetHostServiceCaller = sess.resolveHostServiceCaller
 	engineUtilOpts.GetMacProvisioningClient = srv.macProvisioningClient
+	engineUtilOpts.GetWindowsProvisioningClient = srv.windowsProvisioningClient
 	engineUtilOpts.GetMainClientCaller = sess.getMainClientCaller
 	engineUtilOpts.GetRegistryResolver = srv.RegistryResolver
 	engineUtilOpts.Interactive = sess.interactive

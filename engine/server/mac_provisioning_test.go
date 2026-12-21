@@ -12,6 +12,7 @@ import (
 	"github.com/dagger/dagger/engine"
 	engineclient "github.com/dagger/dagger/engine/client"
 	"github.com/dagger/dagger/engine/session/mac"
+	"github.com/dagger/dagger/engine/session/windowsvm"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -30,6 +31,17 @@ func TestMacProvisioningInheritsOnlyTheParentProvider(t *testing.T) {
 	mainScope, _ := engine.ClientScopeFromContext(main.ctx)
 	rootAuthority := mainScope.MacProvisioningAuthority()
 	require.NotEmpty(t, rootAuthority)
+
+	winMD := engine.ClientMetadata{SessionID: main.record.daggerSession.sessionID, ClientID: "win-exec", ClientSecretToken: "win-token"}
+	winTransport, err := srv.RegisterNestedClientTransportForExec(engine.WithNativeWindowsAncestor(main.ctx), &winMD, main.record.clientID, winMD.ClientID, false)
+	require.NoError(t, err)
+	t.Cleanup(winTransport.Close)
+	winScope := macProvisioningTestScope(t, main.record.daggerSession, winMD.ClientID)
+	assertNestedMacAncestor(t, srv, winScope, false)
+	_, err = srv.windowsProvisioningClient(winScope, true)
+	require.Equal(t, codes.FailedPrecondition, status.Code(err))
+	_, err = srv.windowsProvisioningClient(winScope, false)
+	require.NoError(t, err)
 
 	// A native Mac exec has its own attachables identity and inherits the Mac route.
 	nestedMetadata := engine.ClientMetadata{
@@ -64,6 +76,11 @@ func TestMacProvisioningInheritsOnlyTheParentProvider(t *testing.T) {
 	sess.scopeMu.Unlock()
 	moduleScope := macProvisioningTestScope(t, sess, moduleMetadata.ClientID)
 	assertMacProvisioningHost(t, srv, moduleScope, "mac-host")
+	windows, err := srv.windowsProvisioningClient(moduleScope, true)
+	require.NoError(t, err)
+	got, err := windows.Execute(moduleScope, &windowsvm.Plan{})
+	require.NoError(t, err)
+	require.Equal(t, "mac-host", string(got.Stdout))
 
 	// A new session has a separate root and a local attachable, as the CLI in a
 	// daggerInDaggerNewSession exec does. Only the Mac provisioning route follows its parent.
@@ -79,6 +96,11 @@ func TestMacProvisioningInheritsOnlyTheParentProvider(t *testing.T) {
 	require.NoError(t, childScope.RecordMacProvisioningUse(child.ctx))
 	require.True(t, moduleUse.Load())
 	assertMacProvisioningHost(t, srv, child.ctx, "mac-host")
+	windows, err = srv.windowsProvisioningClient(child.ctx, true)
+	require.NoError(t, err)
+	got, err = windows.Execute(child.ctx, &windowsvm.Plan{})
+	require.NoError(t, err)
+	require.Equal(t, "mac-host", string(got.Stdout))
 	management, available, err := srv.SpecificClientAttachableConn(child.ctx, child.record.clientID, core.SpecificClientAttachableConnOpts{CurrentClientOnly: true})
 	require.NoError(t, err)
 	require.True(t, available)
@@ -115,6 +137,8 @@ func TestMacProvisioningInheritsOnlyTheParentProvider(t *testing.T) {
 	_, err = srv.macProvisioningClient(service.ctx, "/dagger.mac.Machines/Resolve")
 	require.Equal(t, codes.FailedPrecondition, status.Code(err), "%v", err)
 
+	_, err = srv.windowsProvisioningClient(service.ctx, true)
+	require.Equal(t, codes.FailedPrecondition, status.Code(err))
 	serviceChildEndpoint, err := srv.NewExecSessionHandler(service.ctx)
 	require.NoError(t, err)
 	serviceChild := connectMacProvisioningTestClient(t, srv, serviceChildEndpoint, "service-child-session", "service-child")
@@ -265,6 +289,15 @@ func assertNestedMacAncestor(t *testing.T, srv *Server, ctx context.Context, nes
 	}
 }
 
+type windowsRouteProbe struct {
+	windowsvm.UnimplementedProviderServer
+	host string
+}
+
+func (p *windowsRouteProbe) Execute(context.Context, *windowsvm.Plan) (*windowsvm.Result, error) {
+	return &windowsvm.Result{Stdout: []byte(p.host)}, nil
+}
+
 type macProvisioningTestProvider struct {
 	mac.UnimplementedMachinesServer
 	mac.UnimplementedManagementServer
@@ -274,6 +307,7 @@ type macProvisioningTestProvider struct {
 func (p *macProvisioningTestProvider) Register(srv *grpc.Server) {
 	mac.RegisterMachinesServer(srv, p)
 	mac.RegisterManagementServer(srv, p)
+	windowsvm.RegisterProviderServer(srv, &windowsRouteProbe{host: p.host})
 }
 
 func (p *macProvisioningTestProvider) Resolve(context.Context, *mac.Requirements) (*mac.Environment, error) {

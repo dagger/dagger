@@ -988,6 +988,49 @@ defmodule Dagger.Client do
 
     Client.execute(client.client, query_builder)
   end
+
+  @doc """
+  Create an empty Windows workspace. The client selects the Windows provider.
+  """
+  @spec windows(t(), [
+          {:arch, String.t() | nil},
+          {:windows_version, String.t() | nil},
+          {:provider, Dagger.WindowsProvider.t() | nil},
+          {:exclusive, boolean() | nil}
+        ]) :: Dagger.WindowsContainer.t()
+  def windows(%__MODULE__{} = client, optional_args \\ []) do
+    query_builder =
+      client.query_builder
+      |> QB.select("windows")
+      |> QB.maybe_put_arg("arch", optional_args[:arch])
+      |> QB.maybe_put_arg("windowsVersion", optional_args[:windows_version])
+      |> QB.maybe_put_arg(
+        "provider",
+        if(optional_args[:provider], do: Dagger.ID.id!(optional_args[:provider]), else: nil)
+      )
+      |> QB.maybe_put_arg("exclusive", optional_args[:exclusive])
+
+    %Dagger.WindowsContainer{
+      query_builder: query_builder,
+      client: client.client
+    }
+  end
+
+  @doc """
+  Use a trusted socket serving dagger.windows.Provider.
+  """
+  @spec windows_provider(t(), Dagger.Socket.t()) :: Dagger.WindowsProvider.t()
+  def windows_provider(%__MODULE__{} = client, socket) do
+    query_builder =
+      client.query_builder
+      |> QB.select("windowsProvider")
+      |> QB.put_arg("socket", Dagger.ID.id!(socket))
+
+    %Dagger.WindowsProvider{
+      query_builder: query_builder,
+      client: client.client
+    }
+  end
 end
 
 defimpl Jason.Encoder, for: Dagger.Client do

@@ -4,8 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/url"
+	"os"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -14,6 +16,7 @@ import (
 	"dagger.io/dagger/engineconn/streams"
 	"github.com/dagger/dagger/engine/client/secretprovider"
 	"github.com/dagger/dagger/engine/session/sockets"
+	"github.com/dagger/dagger/engine/session/windowsvm"
 	"google.golang.org/grpc"
 )
 
@@ -22,6 +25,7 @@ import (
 type DefaultProviders struct {
 	Secret       string `toml:"secret"`
 	Mac          string `toml:"mac"`
+	Windows      string `toml:"windows"`
 	GitAuth      string `toml:"git-auth"`
 	RegistryAuth string `toml:"registry-auth"`
 }
@@ -33,7 +37,7 @@ func (p DefaultProviders) Validate() error {
 	}
 
 	for _, item := range []struct{ name, address string }{
-		{"secret", address}, {"mac", p.Mac}, {"git-auth", p.GitAuth}, {"registry-auth", p.RegistryAuth},
+		{"secret", address}, {"mac", p.Mac}, {"windows", p.Windows}, {"git-auth", p.GitAuth}, {"registry-auth", p.RegistryAuth},
 	} {
 		if _, _, shared := sharedAddress(item.address); shared || item.address == "" {
 			continue
@@ -113,4 +117,95 @@ func (p *registryAuthSocket) GetRegistryCredential(ctx context.Context, req *str
 	}
 	defer cc.Close()
 	return streams.NewContainerRegistryAuthClient(cc).GetRegistryCredential(ctx, req)
+}
+
+// Only the provider installed on this host may be shared. A configured
+// provider can replace the execution route, never the local endpoint.
+func (c *Client) configureWindows(providers sockets.HostProviders) *windowsSocket {
+	var local *windowsSocket
+	if path := localWindowsProvider(); path != "" {
+		local = &windowsSocket{dial: c.providerDialer((&url.URL{Scheme: "unix", Path: path}).String(), sockets.Windows)}
+		providers[sockets.ProviderURL(sockets.Windows)] = local.Register
+	}
+	if addr := c.DefaultProviders.Windows; addr != "" {
+		return &windowsSocket{dial: c.providerDialer(addr, sockets.Windows)}
+	}
+	return local
+}
+
+func (p *windowsSocket) Register(s *grpc.Server) { windowsvm.RegisterProviderServer(s, p) }
+
+type windowsSocket struct {
+	windowsvm.UnimplementedProviderServer
+	dial providerDialer
+}
+
+func (p *windowsSocket) Execute(ctx context.Context, plan *windowsvm.Plan) (*windowsvm.Result, error) {
+	cc, err := p.dial.connect()
+	if err != nil {
+		return nil, err
+	}
+	defer cc.Close()
+	return windowsvm.NewProviderClient(cc).Execute(ctx, plan)
+}
+
+// Live commands relay service and terminal traffic while Run is in progress.
+func (p *windowsSocket) Run(in windowsvm.Provider_RunServer) error {
+	ctx, cancel := context.WithCancel(in.Context())
+	defer cancel()
+	conn, err := p.dial.connect()
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	out, err := windowsvm.NewProviderClient(conn).Run(ctx)
+	if err != nil {
+		return err
+	}
+	go func() {
+		defer out.CloseSend()
+		for {
+			f, err := in.Recv()
+			if err != nil {
+				if err != io.EOF {
+					cancel()
+				}
+				return
+			}
+			if err := out.Send(f); err != nil {
+				return
+			}
+		}
+	}()
+	for {
+		frame, err := out.Recv()
+		if err == io.EOF {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if err := in.Send(frame); err != nil {
+			return err
+		}
+	}
+}
+
+// HasLocalWindowsProvider reports whether the client can use the installed VM host.
+func HasLocalWindowsProvider() bool { return localWindowsProvider() != "" }
+
+func localWindowsProvider() string {
+	home, err := os.UserHomeDir()
+	if err != nil || !filepath.IsAbs(home) {
+		return ""
+	}
+	dir := filepath.Join(home, ".dagger-windows")
+	if d, err := os.Lstat(dir); err != nil || !d.IsDir() || d.Mode().Perm()&0077 != 0 {
+		return ""
+	}
+	path := filepath.Join(dir, "windows.sock")
+	if info, err := os.Lstat(path); err != nil || info.Mode()&os.ModeSocket == 0 {
+		return ""
+	}
+	return path
 }

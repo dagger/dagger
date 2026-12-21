@@ -1,0 +1,44 @@
+type Ship {
+  let binaries: Directory! {
+    Dagger.container.from("golang:1.27-alpine")
+      .withWorkdir("/src")
+      .withFile("hello.go", Dagger.currentModule.source.file("hello.go"))
+      .withEnvVariable("CGO_ENABLED", "0")
+      .withExec(["sh", "-ec", """
+        GOOS=windows GOARCH=amd64 go build -trimpath -o /out/hello.exe hello.go
+        GOOS=darwin GOARCH=arm64 go build -trimpath -o /out/hello hello.go
+        """])
+      .directory("/out")
+  }
+
+  let tested: WindowsContainer! {
+    Dagger.windows
+      .withFile("hello.exe", binaries.file("hello.exe"))
+      .withExec(["powershell.exe", "-NoProfile", "-Command", """
+        $output = .\\hello.exe
+        if ($LASTEXITCODE -ne 0 -or $output -cne 'hello from windows/amd64') { exit 1 }
+        Set-Content -Encoding ascii windows.txt $output
+        """])
+      .sync
+  }
+
+  let signed: MacContainer! {
+    Dagger.mac
+      .withFile("hello", binaries.file("hello"))
+      .withExec(["/bin/sh", "-ec", """
+        /usr/bin/codesign --force --sign - --identifier dev.dagger.hello hello
+        /usr/bin/codesign --verify --strict hello
+        ./hello > mac.txt
+        grep -Fx 'hello from darwin/arm64' mac.txt
+        """])
+      .sync
+  }
+
+  pub release: Directory! {
+    Dagger.directory
+      .withFile("hello.exe", tested.file("hello.exe"))
+      .withFile("hello", signed.file("hello"))
+      .withFile("windows.txt", tested.file("windows.txt"))
+      .withFile("mac.txt", signed.file("mac.txt"))
+  }
+}

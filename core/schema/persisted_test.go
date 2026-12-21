@@ -130,6 +130,8 @@ var persistedSchemaExpectedWithoutCodec = []string{
 	"LLMSkill(*core.LLMSkill encode=false decode=false family=false)",
 	// The root has no value of its own.
 	"Query(*core.Query encode=false decode=false family=false)",
+	// The Windows plan contains client-bound provider routes and secret inputs.
+	"WindowsContainer(*core.WindowsContainer encode=false decode=false family=false)",
 	// Introspection reflection helpers returned by the TypeDef directive
 	// fields describe schema, not values, and have no retained route.
 	"WorkspaceCommitPick(*core.WorkspaceCommitPick encode=false decode=false family=false)",

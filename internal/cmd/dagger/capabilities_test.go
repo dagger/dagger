@@ -263,6 +263,7 @@ func TestMayCallEngineCommands(t *testing.T) {
 		"dagger listen",
 		"dagger mac desktop",
 		"dagger mac setup",
+		"dagger windows setup",
 		"dagger mac ps",
 		"dagger machine capacity",
 		"dagger machine inspect",
@@ -367,7 +368,7 @@ func TestMaySelectWorkspaceCommands(t *testing.T) {
 	)
 	// Trace and machine commands can access the engine independently of a workspace.
 	needsWorkspace := func(name string) bool {
-		return name != "dagger trace" && !strings.HasPrefix(name, "dagger mac ") && !strings.HasPrefix(name, "dagger machine ")
+		return name != "dagger trace" && name != "dagger windows setup" && !strings.HasPrefix(name, "dagger mac ") && !strings.HasPrefix(name, "dagger machine ")
 	}
 	expected = slices.DeleteFunc(expected, func(name string) bool {
 		return !needsWorkspace(name)
@@ -690,6 +691,7 @@ func TestMayRenderPipelineCommands(t *testing.T) {
 		"dagger listen",
 		"dagger mac desktop",
 		"dagger mac setup",
+		"dagger windows setup",
 		"dagger mcp",
 		"dagger module client add",
 		"dagger module client rm",

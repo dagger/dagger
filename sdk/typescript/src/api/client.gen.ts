@@ -4110,6 +4110,28 @@ export type ClientSshfsVolumeOpts = {
   followSymlinks?: boolean
 }
 
+export type ClientWindowsOpts = {
+  /**
+   * Required CPU architecture. The current provider supports amd64.
+   */
+  arch?: string
+
+  /**
+   * Require an exact Windows version including the build, for example 10.0.20348.
+   */
+  windowsVersion?: string
+
+  /**
+   * Send commands, files and secret variables to this trusted provider instead of the client default.
+   */
+  provider?: WindowsProvider
+
+  /**
+   * Reserve a private VM for this sequence. Commands keep standard user privileges.
+   */
+  exclusive?: boolean
+}
+
 /**
  * Transport protocol to use for registry operations.
  */
@@ -4526,6 +4548,52 @@ export function TypeDefKindNameToValue(name: string): TypeDefKind {
  * A Null Void is used as a placeholder for resolvers that do not return anything.
  */
 export type Void = string & { __Void: never }
+
+export type WindowsContainerTerminalOpts = {
+  /**
+   * Install the Windows CLI and connect this command to a nested Dagger session in a private VM.
+   */
+  experimentalPrivilegedNesting?: boolean
+  cmd?: string[]
+}
+
+export type WindowsContainerWithExecOpts = {
+  /**
+   * Install the Windows CLI and connect this command to a nested Dagger session in a private VM.
+   */
+  experimentalPrivilegedNesting?: boolean
+
+  /**
+   * Command timeout in seconds. Zero selects 1800 seconds. Maximum 7200.
+   */
+  timeoutSeconds?: number
+
+  /**
+   * Run a fresh sequence even if this client already evaluated it.
+   */
+  noCache?: boolean
+}
+
+export type WindowsContainerWithServiceEndpointVariableOpts = {
+  scheme?: string
+}
+
+export type WindowsContainerWithSystemExecOpts = {
+  /**
+   * Install the Windows CLI and connect this command to a nested Dagger session in a private VM.
+   */
+  experimentalPrivilegedNesting?: boolean
+
+  /**
+   * Command timeout in seconds. Zero selects 1800 seconds. Maximum 7200.
+   */
+  timeoutSeconds?: number
+
+  /**
+   * Run a fresh sequence even if this client already evaluated it.
+   */
+  noCache?: boolean
+}
 
 export type WorkspaceArtifactsOpts = {
   /**
@@ -19155,6 +19223,26 @@ export class Client extends BaseClient {
 
     return response
   }
+
+  /**
+   * Create an empty Windows workspace. The client selects the Windows provider.
+   * @param opts.arch Required CPU architecture. The current provider supports amd64.
+   * @param opts.windowsVersion Require an exact Windows version including the build, for example 10.0.20348.
+   * @param opts.provider Send commands, files and secret variables to this trusted provider instead of the client default.
+   * @param opts.exclusive Reserve a private VM for this sequence. Commands keep standard user privileges.
+   */
+  windows = (opts?: ClientWindowsOpts): WindowsContainer => {
+    const ctx = this._ctx.select("windows", { ...opts })
+    return new WindowsContainer(ctx)
+  }
+
+  /**
+   * Use a trusted socket serving dagger.windows.Provider.
+   */
+  windowsProvider = (socket: Socket): WindowsProvider => {
+    const ctx = this._ctx.select("windowsProvider", { socket })
+    return new WindowsProvider(ctx)
+  }
 }
 
 /**
@@ -21008,6 +21096,231 @@ export class Volume extends BaseClient {
     const response: Awaited<ID> = await ctx.execute()
 
     return response
+  }
+}
+
+/**
+ * A Windows workspace for trusted commands. Each sequence runs in a fresh user account.
+ */
+export class WindowsContainer extends BaseClient {
+  private readonly _id?: ID = undefined
+  private readonly _stdout?: string = undefined
+
+  /**
+   * Constructor is used for internal usage only, do not create object from it.
+   */
+  constructor(ctx?: Context, _id?: ID, _stdout?: string) {
+    super(ctx)
+
+    this._id = _id
+    this._stdout = _stdout
+  }
+
+  /**
+   * A unique identifier for this WindowsContainer.
+   */
+  id = async (): Promise<ID> => {
+    if (this._id) {
+      return this._id
+    }
+
+    const ctx = this._ctx.select("id")
+
+    const response: Awaited<ID> = await ctx.execute()
+
+    return response
+  }
+
+  /**
+   * Read a Windows workspace directory. Use . for the working directory.
+   */
+  directory = (path: string): Directory => {
+    const ctx = this._ctx.select("directory", { path })
+    return new Directory(ctx)
+  }
+
+  /**
+   * Read a file for export or use by another module.
+   */
+  file = (path: string): File => {
+    const ctx = this._ctx.select("file", { path })
+    return new File(ctx)
+  }
+
+  /**
+   * Read standard output from the last command.
+   */
+  stdout = async (): Promise<string> => {
+    if (this._stdout) {
+      return this._stdout
+    }
+
+    const ctx = this._ctx.select("stdout")
+
+    const response: Awaited<string> = await ctx.execute()
+
+    return response
+  }
+
+  /**
+   * Run the command sequence and wait for completion.
+   */
+  sync = (): WindowsContainer => {
+    const ctx = this._ctx.select("sync")
+    return new WindowsContainer(ctx)
+  }
+
+  /**
+   * Open a standard-user console in a private VM with the current workspace. Omit secret variables and discard changes on exit.
+   * @param opts.experimentalPrivilegedNesting Install the Windows CLI and connect this command to a nested Dagger session in a private VM.
+   */
+  terminal = (opts?: WindowsContainerTerminalOpts): WindowsContainer => {
+    const ctx = this._ctx.select("terminal", { ...opts })
+    return new WindowsContainer(ctx)
+  }
+
+  /**
+   * Copy a directory into the Windows workspace.
+   */
+  withDirectory = (path: string, directory: Directory): WindowsContainer => {
+    const ctx = this._ctx.select("withDirectory", { path, directory })
+    return new WindowsContainer(ctx)
+  }
+
+  /**
+   * Set a Windows environment variable for subsequent commands.
+   */
+  withEnvVariable = (name: string, value: string): WindowsContainer => {
+    const ctx = this._ctx.select("withEnvVariable", { name, value })
+    return new WindowsContainer(ctx)
+  }
+
+  /**
+   * Run a command as a standard Windows user.
+   * @param args Executable and arguments. Use an explicit shell for pipes and redirection.
+   * @param opts.experimentalPrivilegedNesting Install the Windows CLI and connect this command to a nested Dagger session in a private VM.
+   * @param opts.timeoutSeconds Command timeout in seconds. Zero selects 1800 seconds. Maximum 7200.
+   * @param opts.noCache Run a fresh sequence even if this client already evaluated it.
+   */
+  withExec = (
+    args: string[],
+    opts?: WindowsContainerWithExecOpts,
+  ): WindowsContainer => {
+    const ctx = this._ctx.select("withExec", { args, ...opts })
+    return new WindowsContainer(ctx)
+  }
+
+  /**
+   * Copy a file into the Windows workspace.
+   */
+  withFile = (path: string, file: File): WindowsContainer => {
+    const ctx = this._ctx.select("withFile", { path, file })
+    return new WindowsContainer(ctx)
+  }
+
+  /**
+   * Pass a secret as an environment variable to subsequent commands on the trusted provider.
+   */
+  withSecretVariable = (name: string, secret: Secret): WindowsContainer => {
+    const ctx = this._ctx.select("withSecretVariable", { name, secret })
+    return new WindowsContainer(ctx)
+  }
+
+  /**
+   * Bind a TCP service by name. Commands with services use a private Windows VM.
+   */
+  withServiceBinding = (alias: string, service: Service): WindowsContainer => {
+    const ctx = this._ctx.select("withServiceBinding", { alias, service })
+    return new WindowsContainer(ctx)
+  }
+
+  /**
+   * Set an environment variable to the address of a bound TCP service.
+   */
+  withServiceEndpointVariable = (
+    name: string,
+    alias: string,
+    port: number,
+    opts?: WindowsContainerWithServiceEndpointVariableOpts,
+  ): WindowsContainer => {
+    const ctx = this._ctx.select("withServiceEndpointVariable", {
+      name,
+      alias,
+      port,
+      ...opts,
+    })
+    return new WindowsContainer(ctx)
+  }
+
+  /**
+   * Run this command as administrator in a private VM. The provider must allow system commands.
+   * @param args Executable and arguments. Use an explicit shell for pipes and redirection.
+   * @param opts.experimentalPrivilegedNesting Install the Windows CLI and connect this command to a nested Dagger session in a private VM.
+   * @param opts.timeoutSeconds Command timeout in seconds. Zero selects 1800 seconds. Maximum 7200.
+   * @param opts.noCache Run a fresh sequence even if this client already evaluated it.
+   */
+  withSystemExec = (
+    args: string[],
+    opts?: WindowsContainerWithSystemExecOpts,
+  ): WindowsContainer => {
+    const ctx = this._ctx.select("withSystemExec", { args, ...opts })
+    return new WindowsContainer(ctx)
+  }
+
+  /**
+   * Set the working directory relative to the current workspace directory. Create it if necessary.
+   */
+  withWorkdir = (path: string): WindowsContainer => {
+    const ctx = this._ctx.select("withWorkdir", { path })
+    return new WindowsContainer(ctx)
+  }
+
+  /**
+   * Call the provided function with current WindowsContainer.
+   *
+   * This is useful for reusability and readability by not breaking the calling chain.
+   */
+  with = (arg: (param: WindowsContainer) => WindowsContainer) => {
+    return arg(this)
+  }
+}
+
+/**
+ * A server that supplies Windows virtual machines.
+ */
+export class WindowsProvider extends BaseClient {
+  private readonly _id?: ID = undefined
+
+  /**
+   * Constructor is used for internal usage only, do not create object from it.
+   */
+  constructor(ctx?: Context, _id?: ID) {
+    super(ctx)
+
+    this._id = _id
+  }
+
+  /**
+   * A unique identifier for this WindowsProvider.
+   */
+  id = async (): Promise<ID> => {
+    if (this._id) {
+      return this._id
+    }
+
+    const ctx = this._ctx.select("id")
+
+    const response: Awaited<ID> = await ctx.execute()
+
+    return response
+  }
+
+  /**
+   * The dedicated execution socket of a local Windows provider.
+   */
+  socket = (): Socket => {
+    const ctx = this._ctx.select("socket")
+    return new Socket(ctx)
   }
 }
 
