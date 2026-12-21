@@ -404,12 +404,15 @@ func (cm *snapshotManager) joinPackRound(ctx context.Context, id digest.Digest, 
 	ps.mu.Lock()
 	defer ps.mu.Unlock()
 	q := ps.queues[id]
-	if q == nil {
-		// A round writes its members before its queue goes under this lock,
-		// so a queue that is gone has stored what its rounds read.
+	if q == nil || (q.running == nil && q.filling == nil) {
+		// A round writes its members before it ends under this lock, so a
+		// pack with no round to join has stored what its rounds read, though
+		// its queue may stay until the goroutine that runs it takes the lock.
 		if cm.storedLocked(ctx, blob) {
 			return nil
 		}
+	}
+	if q == nil {
 		if ps.queues == nil {
 			ps.queues = map[digest.Digest]*packQueue{}
 			ps.slots = make(chan struct{}, packReads)
@@ -461,8 +464,8 @@ func (r *packRound) covers(blob digest.Digest, wantWhole bool) bool {
 }
 
 // storedLocked reports whether the content store has blob. Requires the
-// packs' lock: a round writes its members before its queue leaves the packs
-// under that lock, so a queue that is gone has stored what its rounds read.
+// packs' lock: a round writes its members before it ends under that lock, so
+// a pack with no round to join has stored what its rounds read.
 func (cm *snapshotManager) storedLocked(ctx context.Context, blob digest.Digest) bool {
 	_, err := cm.ContentStore.Info(ctx, blob)
 	return err == nil
