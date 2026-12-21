@@ -340,8 +340,16 @@ func checkValueBundle(bundle ValueBundle, shapeOnly bool, stored, declared map[u
 			return nil, fmt.Errorf("completed selection requires chain")
 		}
 		if output.Chain == nil {
+			// A pending output with no chain says its producer knows the part
+			// has no source: a merge attaches no offer to its row
+			// (embedMergedParts), and the part is made. It may keep its owner,
+			// which holds the rows it names in the closure below, as the owner
+			// of an offer does.
 			if output.Owner != nil {
-				return nil, fmt.Errorf("output owner without chain")
+				if output.State != "pending" {
+					return nil, fmt.Errorf("output owner without chain")
+				}
+				outputDeps[id] = append(outputDeps[id], output.Owner.DependencyIDs...)
 			}
 			continue
 		}

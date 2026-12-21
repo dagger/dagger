@@ -150,6 +150,11 @@ type RestoreReport struct {
 	Error        string
 	PeakBefore   int64
 	PeakAfter    int64
+
+	// GoneOutputs is how many of the file's outputs named a layer its table
+	// lists as gone, and were left with no offer.
+	GoneOutputs int
+
 	// Decode, Precheck, Prepare and Commit are the wall time its parts took
 	// to decode, to check for their merges ahead of them, to prepare the rest
 	// of their merges and to commit them, in all.
@@ -550,12 +555,14 @@ func (r *restorer) open(f *restoreFile) error {
 	if len(parts) > 0 {
 		f.decoded, f.taken, f.stopDecode = make(chan decodedPart, len(parts)), make(chan struct{}, len(parts)), make(chan struct{})
 		decode, check, table, budget, taken, checked, stop := r.s.cfg.decode, r.s.adapter.CheckRestorePart, f.file.Table, r.s.cfg.aheadBytes, f.taken, f.decoded, f.stopDecode
+		gone := newGoneSet(table.Gone)
 		decodeNext := func(data []byte) decodedPart {
 			began := time.Now()
 			bundle, err := decode(data)
 			next := decodedPart{bundle: bundle, took: time.Since(began), err: err}
 			if err == nil {
 				fillAddresses(&next.bundle, table)
+				next.gone = leaveGoneUnoffered(&next.bundle, gone)
 			}
 			return next
 		}
@@ -589,6 +596,9 @@ type decodedPart struct {
 	took    time.Duration
 	check   time.Duration
 	err     error
+	// gone is how many of the part's outputs were left with no offer
+	// (leaveGoneUnoffered).
+	gone int
 }
 
 // decodeAhead decodes a file's parts in order with decode and delivers each
@@ -677,6 +687,7 @@ func (r *restorer) mergePart(ctx context.Context, f *restoreFile) error {
 	decodeWait := time.Since(began)
 	bundle, decoded, err := next.bundle, next.took, next.err
 	f.report.Decode += decoded
+	f.report.GoneOutputs += next.gone
 	f.report.Precheck += next.check
 	if err != nil {
 		return fmt.Errorf("part %d: %w", f.next, err)
@@ -962,6 +973,9 @@ func (r *restorer) logFile(f *restoreFile, level string) {
 	if f.refused > 0 {
 		args = append(args, "refused", f.refused)
 	}
+	if f.report.GoneOutputs > 0 {
+		args = append(args, "gone_outputs", f.report.GoneOutputs)
+	}
 	if !f.report.Fetched.IsZero() {
 		args = append(args, "fetch", f.report.Fetched.Sub(f.report.FetchStarted))
 		if t := f.timing; t.connected {
@@ -1192,6 +1206,100 @@ func fillAddresses(bundle *dagql.ValueBundle, table protocol.AddressTable) {
 			}
 		}
 	}
+}
+
+// goneSet is a table's gone objects, for lookup.
+type goneSet struct {
+	blobs, packs map[digest.Digest]struct{}
+}
+
+func newGoneSet(gone protocol.GoneObjects) goneSet {
+	var set goneSet
+	if len(gone.Blobs) > 0 {
+		set.blobs = make(map[digest.Digest]struct{}, len(gone.Blobs))
+		for _, blob := range gone.Blobs {
+			set.blobs[blob] = struct{}{}
+		}
+	}
+	if len(gone.Packs) > 0 {
+		set.packs = make(map[digest.Digest]struct{}, len(gone.Packs))
+		for _, pack := range gone.Packs {
+			set.packs[pack] = struct{}{}
+		}
+	}
+	return set
+}
+
+func (g goneSet) empty() bool {
+	return len(g.blobs) == 0 && len(g.packs) == 0
+}
+
+// names reports whether a layer of the chain is gone: its blob, when the
+// chain stores the layer alone, or its pack, when the chain stores it in one.
+func (g goneSet) names(chain *dagql.OfferedChain) bool {
+	for _, layer := range chain.Layers {
+		blob := layer.Descriptor.Digest
+		if pack, packed := chain.Packs[blob]; packed {
+			if _, gone := g.packs[pack]; gone {
+				return true
+			}
+			continue
+		}
+		if _, gone := g.blobs[blob]; gone {
+			return true
+		}
+	}
+	return false
+}
+
+// leaveGoneUnoffered turns each output of the part whose chain names a gone
+// layer (goneSet.names) into a pending output with no chain, and returns how
+// many it turned. That is the representation of a part its producer knows has
+// no source: the merge attaches no offer to the row, so a read of the part has
+// nothing to download, nothing to renew and no provider for other reads to
+// join, and the engine makes the part itself, as it does for a value its cache
+// lost. Otherwise the read would ask the service to renew a layer the service
+// has said is gone. The output stays in the part, with its owner, so that the
+// rows its owner names keep their place in the records' closure, which
+// dropping the output would break.
+//
+// An output that names a prefix of another output's chain is judged by the
+// layers it names, as a merge reads them (dagql.ResolveChainPrefixes). When
+// none of those layers is gone, it becomes a chain of its own and keeps the
+// renewal key and the addresses of the chain it names, even when that chain
+// is gone. It runs after fillAddresses, which gives the table's addresses to
+// the chains that stay.
+func leaveGoneUnoffered(bundle *dagql.ValueBundle, gone goneSet) int {
+	if gone.empty() || len(bundle.Outputs) == 0 {
+		return 0
+	}
+	resolved := *bundle
+	resolved.Outputs = slices.Clone(bundle.Outputs)
+	if err := dagql.ResolveChainPrefixes(&resolved); err != nil {
+		// The part's check says what is wrong with it.
+		return 0
+	}
+	goneOutputs := make([]bool, len(resolved.Outputs))
+	left := 0
+	for i, out := range resolved.Outputs {
+		if out.Chain != nil && gone.names(out.Chain) {
+			goneOutputs[i] = true
+			left++
+		}
+	}
+	if left == 0 {
+		return 0
+	}
+	for i := range bundle.Outputs {
+		out := &bundle.Outputs[i]
+		switch {
+		case goneOutputs[i]:
+			out.State, out.Value, out.Chain, out.Layers, out.Prefix = "pending", nil, nil, nil, nil
+		case out.Prefix != nil:
+			out.Chain, out.Layers, out.Prefix = resolved.Outputs[i].Chain, nil, nil
+		}
+	}
+	return left
 }
 
 func addRows(rows *protocol.RowCounts, counts dagql.MergeRowCounts) {

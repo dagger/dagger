@@ -803,6 +803,98 @@ func TestRestoreFillsAddressesFromTheTable(t *testing.T) {
 	require.Len(t, got.Outputs[0].Layers, 3, "the part names its layers by place, as a merge's body does")
 }
 
+// A part whose chain names a layer the table lists as gone (a blob, or the
+// pack a chain stores it in) is sent as a pending output with no chain, which
+// attaches no offer: the part has no source, so the engine makes it itself,
+// as it does for a value its cache lost, instead of asking the service for a
+// layer it has told the engine is gone. The output keeps its owner, which
+// holds the rows it names in the records' closure. A chain without a gone
+// layer keeps its addresses and its key. A prefix output takes the layers it
+// names from its chain, so it is judged by those alone: one whose layers are
+// all there keeps its key when the chain it names is gone, and one that names
+// a gone layer has no chain.
+func TestRestoreLeavesPartsOfGoneLayersWithoutAnOffer(t *testing.T) {
+	t.Parallel()
+	layer := func(name string) snapshots.ExportLayer {
+		return snapshots.ExportLayer{Descriptor: ocispecs.Descriptor{MediaType: ocispecs.MediaTypeImageLayerZstd, Digest: digest.FromString(name), Size: 10}}
+	}
+	base, lost, packedLost, sound, packedSound := layer("base"), layer("lost"), layer("packed-lost"), layer("sound"), layer("packed-sound")
+	lostPack, soundPack := digest.FromString("lost-pack"), digest.FromString("sound-pack")
+	address := func(name string) dagql.PersistedPartAddress {
+		return dagql.PersistedPartAddress{OutputPath: dagql.PersistedRefPath{}.Field("rootfs"), Part: dagql.PartKey(name)}
+	}
+	chainOf := func(key string, packs map[digest.Digest]digest.Digest, layers ...snapshots.ExportLayer) *dagql.OfferedChain {
+		return &dagql.OfferedChain{Layers: layers, Packs: packs, RenewalKey: key}
+	}
+	owner := func(dependency uint64) *dagql.PersistedOfferOwner {
+		return &dagql.PersistedOfferOwner{DependencyIDs: []uint64{dependency}}
+	}
+	value := &dagql.SnapshotValue{Path: "/fs"}
+	bundle := part(5)
+	bundle.Outputs = []dagql.TransferredOutput{
+		{Ordinal: 1, Address: address("names-gone-blob"), State: "completed", Value: value, Owner: owner(11), Chain: chainOf("1/gone-blob", nil, base, lost)},
+		{Ordinal: 1, Address: address("prefix-before-gone-blob"), State: "completed", Value: value, Owner: owner(12), Prefix: &dagql.ChainPrefix{Ordinal: 1, Address: address("names-gone-blob"), Layers: 1}},
+		{Ordinal: 1, Address: address("prefix-of-gone-blob"), State: "completed", Value: value, Owner: owner(13), Prefix: &dagql.ChainPrefix{Ordinal: 1, Address: address("names-gone-blob"), Layers: 2}},
+		{Ordinal: 1, Address: address("names-gone-pack"), State: "completed", Value: value, Owner: owner(14), Chain: chainOf("1/gone-pack", map[digest.Digest]digest.Digest{packedLost.Descriptor.Digest: lostPack}, base, packedLost)},
+		{Ordinal: 1, Address: address("sound"), State: "completed", Value: value, Owner: owner(15), Chain: chainOf("1/sound", nil, base, sound)},
+		{Ordinal: 1, Address: address("sound-pack"), State: "completed", Value: value, Owner: owner(16), Chain: chainOf("1/sound-pack", map[digest.Digest]digest.Digest{packedSound.Descriptor.Digest: soundPack}, base, packedSound)},
+	}
+	adapter := newFakeAdapter()
+	adapter.restore = func(_ context.Context, part dagql.ValueBundle, _ *dagql.KnownRows) (dagql.MergeReply, error) {
+		return merged(part, time.Now()), nil
+	}
+	s, conn := restoreSession(t, adapter)
+	files := newFileServer(t)
+	file := files.add("whole", setFile(t, dagql.ValueBundleVersion, bundle))
+	signed := func(name string) dagql.BlobAddress {
+		return dagql.BlobAddress{URL: "https://blobs/" + name, ExpiresAtUnix: 1790003600}
+	}
+	file.Table = protocol.AddressTable{
+		Blobs: map[digest.Digest]dagql.BlobAddress{base.Descriptor.Digest: signed("base"), sound.Descriptor.Digest: signed("sound")},
+		Packs: map[digest.Digest]dagql.BlobAddress{soundPack: signed("sound-pack")},
+		Gone:  protocol.GoneObjects{Blobs: []digest.Digest{lost.Descriptor.Digest}, Packs: []digest.Digest{lostPack}},
+	}
+	s.dispatch(request(t, 1, protocol.TypeRestore, restoreOf("c", nil, &file)))
+	got := <-adapter.restoreSeen
+	require.Equal(t, protocol.TypeRestored, conn.next(t).Type)
+	require.Equal(t, 3, nextReport(t, adapter).GoneOutputs, "the chain naming the gone blob, its prefix that names it, and the chain naming the gone pack")
+
+	// No output is dropped, and the merge reads each one's chain with its
+	// prefixes resolved.
+	require.Len(t, got.Outputs, 6)
+	resolved := got
+	resolved.Outputs = slices.Clone(got.Outputs)
+	require.NoError(t, dagql.ResolveChainPrefixes(&resolved))
+	outputs := map[dagql.PartKey]dagql.TransferredOutput{}
+	for _, out := range resolved.Outputs {
+		outputs[out.Address.Part] = out
+	}
+	require.Len(t, outputs, 6)
+
+	for name, dependency := range map[dagql.PartKey]uint64{"names-gone-blob": 11, "prefix-of-gone-blob": 13, "names-gone-pack": 14} {
+		out := outputs[name]
+		require.Equal(t, "pending", out.State, "%s: a part its producer knows has no source", name)
+		require.Nil(t, out.Chain, "%s: nothing to read or renew its layers by", name)
+		require.Nil(t, out.Value, "%s", name)
+		require.Nil(t, out.Layers, "%s", name)
+		require.Nil(t, out.Prefix, "%s", name)
+		require.Equal(t, owner(dependency), out.Owner, "%s: its owner keeps the rows it names in the closure", name)
+	}
+	require.Equal(t, "1/sound", outputs["sound"].Chain.RenewalKey)
+	require.Equal(t, "completed", outputs["sound"].State)
+	require.Equal(t, map[digest.Digest]dagql.BlobAddress{base.Descriptor.Digest: signed("base"), sound.Descriptor.Digest: signed("sound")}, outputs["sound"].Chain.Addresses)
+	require.Equal(t, "1/sound-pack", outputs["sound-pack"].Chain.RenewalKey)
+	require.Equal(t, map[digest.Digest]dagql.BlobAddress{base.Descriptor.Digest: signed("base"), packedSound.Descriptor.Digest: signed("sound-pack")}, outputs["sound-pack"].Chain.Addresses)
+
+	before := outputs["prefix-before-gone-blob"]
+	require.Equal(t, "completed", before.State)
+	require.Equal(t, owner(12), before.Owner)
+	require.Equal(t, "1/gone-blob", before.Chain.RenewalKey, "its layers are all there, so the chain it names being gone costs it nothing")
+	require.Len(t, before.Chain.Layers, 1)
+	require.Equal(t, base.Descriptor.Digest, before.Chain.Layers[0].Descriptor.Digest)
+	require.Equal(t, map[digest.Digest]dagql.BlobAddress{base.Descriptor.Digest: signed("base")}, before.Chain.Addresses)
+}
+
 // Heads merge on a lane of their own, and each whole on a lane of its own:
 // two claims' heads, offered together with their wholes, both commit while
 // the first whole is still merging, and so does the second whole, and the

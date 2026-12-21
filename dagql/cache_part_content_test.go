@@ -686,9 +686,29 @@ type chainFixture struct {
 // newChainFixture builds a real two-layer chain in its own store.
 func newChainFixture(t *testing.T, tag string) chainFixture {
 	t.Helper()
-	ctx := context.Background()
 	store := testutil.NewStore(t)
 	lower, _ := store.Build(t, nil, "lower.txt", "lower bytes "+tag)
+	return chainFixtureOver(t, store, lower, tag)
+}
+
+// newSharingChainFixtures builds a real two-layer chain for each tag, all over
+// one lower layer: the chains share their first blob.
+func newSharingChainFixtures(t *testing.T, tags ...string) []chainFixture {
+	t.Helper()
+	store := testutil.NewStore(t)
+	lower, _ := store.Build(t, nil, "lower.txt", "lower bytes shared")
+	var fixtures []chainFixture
+	for _, tag := range tags {
+		fixtures = append(fixtures, chainFixtureOver(t, store, lower, tag))
+	}
+	return fixtures
+}
+
+// chainFixtureOver builds a real chain of lower and an upper layer of the
+// tag's, in store.
+func chainFixtureOver(t *testing.T, store *testutil.Store, lower snapshots.ImmutableRef, tag string) chainFixture {
+	t.Helper()
+	ctx := context.Background()
 	upper, _ := store.Build(t, lower, "upper.txt", "upper bytes "+tag)
 	export := func(ref snapshots.ImmutableRef) *snapshots.ExportChain {
 		chain, err := ref.ExportChain(ctx, config.RefConfig{Compression: compression.New(compression.Uncompressed)})

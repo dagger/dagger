@@ -779,8 +779,19 @@ type RowCounts struct {
 // pack its parts' outputs name, by the layer's digest or the pack's ID. A
 // set file carries none of its own, so that only the table is signed again
 // as addresses expire. One the store couldn't sign is left out: a read of
-// its layer renews it, by its chain's renewal key.
+// its layer renews it, by its chain's renewal key. One the service's records
+// say the store no longer has is in Gone, and is signed for no one.
 type AddressTable struct {
 	Blobs map[digest.Digest]dagql.BlobAddress `json:"blobs,omitempty"`
 	Packs map[digest.Digest]dagql.BlobAddress `json:"packs,omitempty"`
+	Gone  GoneObjects                         `json:"gone,omitzero"`
+}
+
+// GoneObjects are the blobs, by digest, and the packs, by ID, that a set
+// file's parts name and the service's own records say the store no longer
+// has. The engine offers no part of a chain that names one, so that none is
+// read, or asked of the service to renew, once the service has said it is gone.
+type GoneObjects struct {
+	Blobs []digest.Digest `json:"blobs,omitempty"`
+	Packs []digest.Digest `json:"packs,omitempty"`
 }
