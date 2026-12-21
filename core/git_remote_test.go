@@ -175,6 +175,38 @@ func TestGitMirrorFetchNegotiation(t *testing.T) {
 	}
 }
 
+// A blobless mirror's settings are written in one go. Git reads the config
+// they leave as it reads the one three "git config" commands leave.
+func TestInitMirrorRepoConfigMatchesGitConfig(t *testing.T) {
+	t.Parallel()
+	for i, remote := range []string{
+		"https://github.com/dagger/dagger",
+		"git://example.test/dagger.git",
+		"ssh://git@github.com/dagger/dagger.git",
+		"git@github.com:dagger/dagger.git",
+		`https://example.test/a"b\c d.git`,
+	} {
+		for _, blobless := range []bool{true, false} {
+			t.Run(fmt.Sprintf("remote%d/blobless=%v", i, blobless), func(t *testing.T) {
+				t.Parallel()
+				want := t.TempDir()
+				gitMirrorTestRun(t, want, "-c", "init.defaultBranch=main", "init", "--bare", "--quiet")
+				gitMirrorTestRun(t, want, "remote", "add", "origin", remote)
+				if blobless {
+					gitMirrorTestRun(t, want, "config", "extensions.partialClone", "origin")
+					gitMirrorTestRun(t, want, "config", "remote.origin.promisor", "true")
+					gitMirrorTestRun(t, want, "config", "remote.origin.partialCloneFilter", "blob:none")
+				}
+				got := t.TempDir()
+				require.NoError(t, initMirrorRepo(t.Context(), got, remote, blobless))
+				list := func(dir string) string { return gitMirrorTestRun(t, dir, "config", "--list", "--local") }
+				require.Equal(t, list(want), list(got))
+				require.Equal(t, remote, gitMirrorTestRun(t, got, "remote", "get-url", "origin"))
+			})
+		}
+	}
+}
+
 func TestGitMirrorFetchRetainsExistingCommits(t *testing.T) {
 	source, base, _ := gitMirrorTestSource(t)
 	for _, depth := range []int{0, 1} {

@@ -136,8 +136,8 @@ func TestInitMirrorRepoRecordsItsCommands(t *testing.T) {
 			execs[ev.OpID] = true
 		}
 	}
-	// init and remote add for each mirror, and the three settings of a blobless one
-	require.ElementsMatch(t, []string{"init", "remote", "init", "remote", "config", "config", "config"}, idents)
+	// init and remote add for each mirror: a blobless one's settings are a write, not commands
+	require.ElementsMatch(t, []string{"init", "remote", "init", "remote"}, idents)
 	var usages int
 	for _, ev := range events {
 		if ev.Type == wcprof.DumpTypeUsage && execs[ev.OpID] {
