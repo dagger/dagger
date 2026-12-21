@@ -1,167 +1,301 @@
 ---
 title: "Python SDK"
 slug: /reference/sdks/python
-description: "Develop Dagger modules in Python: create, write objects and functions, manage dependencies, regenerate bindings, run checks, and release."
+description: "Create a Python module, expose typed functions, generate the entrypoint and dependency clients, and run checks and services."
 ---
 
 # Python SDK
 
-The Python SDK lets you write Dagger modules in Python. You declare objects with `@object_type` and expose functions with `@function`; the SDK turns your type hints into a Dagger API schema, and generates a typed client (`dagger.dag`) for calling the Dagger API and any module dependencies.
+The [Python SDK](https://github.com/dagger/python-sdk) turns Python type hints into a Dagger API. Import decorators such as `object_type` and `function` from `dagger`. Import core types and the `core` client factory from `dagger_clients.core`. Each module dependency has its own client package.
 
-This page is the standalone reference for developing modules with Python. For platform concepts that apply to every SDK, start with the [SDKs overview](./index.mdx) and the [Types](../api/index.mdx) reference.
+See the [SDKs overview](./index.mdx) for the shared workflow and [Types](../api/index.mdx) for the Dagger API.
 
 ## The Python SDK is a module
 
-The **Python SDK module**, `dagger.io/sdk/python`, supplies the generation code. Install it once, then use the CLI module commands:
-
-```shell
-# Install the Python SDK into your workspace (once)
-dagger module install dagger.io/sdk/python
-
-# Create a module
-dagger module init python --name my-module
-```
-
-```shell
-dagger module init python --help
-```
-
-The commands you use most often:
-
-| Command | What it does |
-|---|---|
-| `dagger module init python` | Create a module and generate its bindings. |
-| `dagger module client add`, `rm`, `update`, `list` | Manage the module's clients from its directory. |
-| `dagger generate` | Regenerate registered modules and clients. |
-| `dagger sdk scope list --sdk=python --is-module` | List Python modules. |
-
-The examples below are run from a project working directory (the directory that contains, or will contain, your `.dagger` folder).
+Install `dagger.io/sdk/python` once per workspace. This module supplies the starter templates and generates the entrypoint and dependency clients. The Python project itself depends on [published packages](#what-init-produces).
 
 ## Create a module
 
-:::note
-Run these commands from inside a Git repository. That's where the new module is created.
-:::
-
-Install the Python SDK into your workspace, then create a new module:
+Start at the root of a Git repository with the Dagger CLI and a matching engine that supports the [target API](#engine-version). For example, use v1.0.0-beta.34 for both. Dagger runs Python and [uv](https://docs.astral.sh/uv/) in containers. Install them locally for [editor support](#ide-and-package-manager-setup).
 
 ```shell
 dagger module install dagger.io/sdk/python
-dagger module init python --name=my-module
+dagger module init python --name build-tools -y
+dagger api call build-tools container workdir
 ```
 
-`dagger module init` returns a [changeset](../../using/generating.mdx), a diff of the files to write. Dagger shows it to you to review before anything is written to disk.
+The install command creates `dagger.toml` at the workspace root if there's no active configuration. It installs `python-sdk` and registers it as the `python` SDK. The workspace lockfile `dagger.lock` pins the resolved SDK.
 
-`init` arguments:
+This guide describes Python SDK v1.13.1. An unversioned install can resolve a newer release. To install this exact release, use `dagger module install dagger.io/sdk/python@v1.13.1` for the first command.
 
-| Argument | Required | Description |
-|---|---|---|
-| `--name` | no | Module name. Without `--name` or `--path`, inferred as `<project>-dev` and installed as the workspace main. |
-| `--path` | no | Where to create the module. Default: `<dagger.toml directory>/.dagger/modules/<name>`. A custom path is registered for generation but is not installed. |
-| `--template` | no | Select `default` or `empty`. Defaults to `default`. |
-| `--python-version` | no | Pin the Python version written into `pyproject.toml`. |
-| `--use-uv` | no | Enable [uv](https://docs.astral.sh/uv/) for the generated project (default on). |
-| `--base-image` | no | Override the runtime base image in `pyproject.toml`. |
+Initialization returns a [changeset](../../using/generating.mdx). In an interactive terminal, omit `-y` (`--auto-apply`) to review and approve the changes. Non-interactive runs require `-y` to apply changes. Coding agents must choose `-y` to apply or `--no-apply` to preview at initialization. Use `-y` for unattended generation and client changes as well.
 
-By default the module is created at `<dagger.toml directory>/.dagger/modules/<name>`. Commit the generated SDK files with the module.
+`dagger module init` creates `.dagger/modules/build-tools` beside the active `dagger.toml`. It registers that directory for Python generation and installs `build-tools` without making it the main module. The last command calls the starter's `container` function and reads its working directory, `/src`.
+
+In a new workspace, `dagger.toml` records both installations and the Python scope.
+
+```toml title="dagger.toml"
+[modules]
+
+[modules.python-sdk]
+source = "dagger.io/sdk/python"
+
+[sdks.python]
+module = "python-sdk"
+
+[modules.build-tools]
+source = ".dagger/modules/build-tools"
+
+[sdks.python.scopes.".dagger/modules/build-tools"]
+is-module = true
+name = "build-tools"
+```
+
+### Initialization options
+
+Run `dagger module init python --help` after installing the SDK to see its flags.
+
+| Option | Effect |
+|---|---|
+| Neither `--name` nor `--path` | Infer `<project>-dev` from the config directory or workspace root. Install the module and select it as main. If the workspace already has a main module, pass `--name` to add another module. |
+| `--name` alone | Create and install `.dagger/modules/<name>`. Keep the existing main module selection. |
+| `--path` | Register the specified directory for generation. Relative paths start at the workspace working directory. By default, skip installation and infer the name from the directory. Use `--name` to override it. |
+| `--install` or `--install=false` | Override automatic installation. |
+| `--main` or `--main=false` | Select the module as main or skip main selection. `--main` implies installation and conflicts with `--install=false`. |
+| `--template` | Use `default` for the working starter or `empty` for a bare object class. |
+| `--python-version`, `--base-image`, `--use-uv=false` | Set the Python version, override the runtime image or use pip for the build. |
+| `--target-version` | Pin the [Dagger API version](#engine-version) for this scope. |
 
 ### What `init` produces
 
-A minimal Python module looks like:
-
-```
-my-module/
-├── dagger-module.toml   # module metadata
-├── pyproject.toml       # Python project + Dagger build config
-├── src/
-│   └── my_module/
-│       └── __init__.py  # @object_type / @function code
-└── sdk/                 # generated dagger-io client (checked in by default)
-```
-
-:::note
-`dagger module init` writes the source and generates the `sdk/` client in the same changeset. Commit the generated files with the module.
-:::
-
-`dagger-module.toml` declares the SDK source:
-
-```toml title="dagger-module.toml" template
-name = "my-module"
-engineVersion = "v{{ version }}"
-
-[runtime]
-source = "python"
+```text
+.
+├── dagger.toml                       # Workspace configuration
+├── dagger.lock                       # Workspace pins
+└── .dagger/modules/build-tools/
+    ├── .gitignore                    # Local environment and build exclusions
+    ├── dagger-module.toml            # Module manifest
+    ├── pyproject.toml                # Python package and build configuration
+    ├── src/build_tools/__init__.py   # Starter source to edit
+    └── sdk/entrypoint/               # Generated files
+        ├── build.dang
+        ├── dang.toml
+        ├── main.dang
+        ├── ruff.toml
+        ├── types.dang
+        └── workspace_reader.py
 ```
 
-A module can use a single `@object_type` whose constructor reads the current workspace into a `source` field (see [Workspace inputs](#workspace-inputs)):
+```toml title="dagger-module.toml"
+name = "build-tools"
 
-```python title="src/my_module/__init__.py"
-import dagger
-from dagger import object_type
-
-
-@object_type
-class MyModule:
-    source: dagger.Directory
-
-    @classmethod
-    def create(cls, ws: dagger.Workspace):
-        return cls(source=ws.directory("/"))
+[entrypoint]
+kind = "dang"
+source = "./sdk/entrypoint"
 ```
 
-This example exposes no functions yet. Add `@function` methods to make it callable. The [next section](#define-objects-and-functions) shows how. Function and argument names are converted from `snake_case` (Python) to `kebab-case` on the CLI (and `camelCase` in the GraphQL API) automatically: a method `container_echo` becomes `container-echo`, and a parameter `string_arg` becomes `--string-arg`.
+The generated Dang entrypoint describes the module's API in `types.dang`. It builds the Python environment and dispatches calls to Python. Dagger loads the committed entrypoint on each checkout. Calling a function doesn't regenerate it.
+
+The starter requires Python 3.14 or later and uses `uv_build`. Generation pins two PyPI packages in `pyproject.toml`. `dagger-io` supplies the `dagger` package, including the module decorators. `dagger-clients-core` supplies `dagger_clients.core`. The fresh uv workspace has no local client members and no `uv.lock`.
+
+```toml title="pyproject.toml"
+[project]
+name = "build-tools"
+version = "0.1.0"
+requires-python = ">=3.14"
+dependencies = ["dagger-io==1.0.0-beta.33", "dagger-clients-core==1.0.0-beta.33"]
+
+[build-system]
+requires = ["uv_build>=0.8.4,<0.14.0"]
+build-backend = "uv_build"
+
+[tool.uv.workspace]
+members = []
+
+[tool.uv.sources]
+```
+
+Commit the whole tree shown above, including the generated entrypoint. Also commit generated `clients/` packages after adding dependencies and `uv.lock` if using a Python lockfile. Keep installed packages in the ignored `.venv/`. Leave bytecode, `__pycache__/` and build output out of Git.
 
 ## Define objects and functions
 
-A module is a Python class decorated with `@object_type`. The class named after the module (PascalCase of the module name) is the **main object**. Its functions are the module's entry points. Functions are instance methods decorated with `@function`.
+The main object is the `@object_type` class named after the module in PascalCase. The default template defines `BuildTools` and exposes its `container` method with `@function`.
 
-```python
-import dagger
-from dagger import dag, function, object_type
+```python title="src/build_tools/__init__.py"
+from __future__ import annotations
+
+from dagger import function, object_type
+from dagger_clients.core import Container, Directory, Workspace, core
 
 
 @object_type
-class MyModule:
+class BuildTools:
+    source: Directory
+    base_image_address: str
+
+    @classmethod
+    def create(
+        cls,
+        ws: Workspace,
+        base_image_address: str = "alpine:3.24",
+    ) -> BuildTools:
+        return cls(
+            source=ws.directory(
+                "/",
+                exclude=[
+                    "**/.dagger",
+                    "**/.git",
+                ],
+                gitignore=True,
+            ),
+            base_image_address=base_image_address,
+        )
+
     @function
-    def build(self, source: dagger.Directory) -> dagger.Container:
+    def container(self) -> Container:
+        """A container with the workspace source, ready to build."""
         return (
-            dag.container()
-            .from_("node:20")
-            .with_directory("/app", source)
-            .with_workdir("/app")
-            .with_exec(["npm", "install"])
-            .with_exec(["npm", "run", "build"])
+            core()
+            .container()
+            .from_(self.base_image_address)
+            .with_directory("/src", self.source)
+            .with_workdir("/src")
         )
 ```
 
-Functions may be synchronous or `async`. Use `async def` whenever you `await` a Dagger API call that returns a leaf value (`stdout()`, `entries()`, `sync()`, `publish()`, …). Lazy chains that return Dagger objects (`Container`, `Directory`, …) do not need to be awaited and can be returned directly.
+Dagger supplies the current `Workspace` to `create`. Pass other constructor arguments before the function name. Python names such as `base_image_address` become `--base-image-address` on the CLI.
+
+```shell
+dagger api functions build-tools
+dagger api call build-tools --base-image-address=python:3.14 container workdir
+```
+
+The remaining examples use independent definitions of `BuildTools` unless they describe a method to add. After changing the public API, run `dagger generate -y` from the workspace root before calling it.
+
+## Module dependencies
+
+Run client commands inside the consuming module.
+
+`add` selects the deepest enclosing scope. Use `--sdk=python` to select Python when multiple SDKs match. Supply a module address or an explicit local path such as `../api`. An installed workspace name alone isn't a client target.
+
+```shell
+cd .dagger/modules/build-tools
+dagger module client scope --sdk=python
+dagger module client add github.com/shykes/daggerverse/hello@v0.3.0 --sdk=python -y
+dagger module client list --sdk=python
+```
+
+Dagger records the target in `clients` on the Python scope in `dagger.toml`. The SDK writes `clients/hello/` and adds `dagger-clients-hello` to `pyproject.toml` as a local uv workspace dependency. Its `dagger_clients.hello` package exports the `hello` client factory.
+
+Add the import alongside the starter's other client imports in `src/build_tools/__init__.py`.
+
+```python
+from dagger_clients.hello import hello
+```
+
+Add this method inside `BuildTools`.
+
+```python
+    @function
+    async def greeting(self) -> str:
+        """Greet the build team."""
+        return await hello().hello(name="Dagger")
+```
+
+Return to the workspace root to regenerate the entrypoint and call the new function.
+
+```shell
+cd ../../..
+dagger generate -y
+dagger api call build-tools greeting
+```
+
+The result is `hello, Dagger!`.
+
+`list` and `update` select every scope that contains the working directory, including parent scopes. Use `--all` to include every scope in the workspace. In either case, `--sdk=python` limits the selection to Python scopes.
+
+Without a target, `update` refreshes all clients in the selected scopes. Pass the exact `TARGET` from `list` to refresh only that target in every selected scope that records it.
+
+Dagger refreshes only the `dagger.lock` pins used by the selected targets. An explicit tag such as `v0.3.0` stays on that tag. Regenerating each affected Python scope can change `clients/`, `pyproject.toml` and an existing `uv.lock`. For modules, it can also update `dagger-module.toml` and `sdk/entrypoint/`.
+
+From the workspace root, enter the module directory and check the listed scopes before updating `hello`.
+
+```shell
+cd .dagger/modules/build-tools
+dagger module client list --sdk=python
+dagger module client update github.com/shykes/daggerverse/hello@v0.3.0 --sdk=python -y
+```
+
+To remove a client, first remove its imports and uses from the source. From the same directory, pass the exact `TARGET` from the list. `rm` removes the target from the deepest enclosing scope that records it. Dagger regenerates that scope, including the uv workspace membership.
+
+```shell
+dagger module client rm github.com/shykes/daggerverse/hello@v0.3.0 --sdk=python -y
+cd ../../..
+```
+
+## Regenerate bindings
+
+Run generation after changing public signatures, decorators or documentation, editing SDK settings or updating the SDK. A function body change alone doesn't change the schema.
+
+```shell
+dagger generate -y
+```
+
+Dagger selects [module generators](#checks-generators-and-services) from the existing entrypoint. It runs them and the SDK generators before applying any changes. After adding a generator, run `dagger generate -y` once to register it in the entrypoint and again to run it. A generator removed from the source can still be selected until the entrypoint is refreshed.
+
+The Python SDK updates dependency clients and their package declarations in each registered Python scope. It refreshes an existing `uv.lock` when resolving workspace members. For modules, it also updates the module manifest and `sdk/entrypoint/`. Review and commit the changes with the source.
+
+To refresh just the Python module's generated files, call the SDK directly from the workspace root. Use this command after removing a generator to avoid calling the old function.
+
+```shell
+dagger api call python-sdk mod --path .dagger/modules/build-tools generate -y
+```
+
+## Engine version
+
+The SDK release selects the generation code. To pin an installed SDK, run `dagger module update python-sdk --version v1.13.1`. Check `dagger.lock` for the resolved tag and commit.
+
+Python SDK v1.13.1 requires an engine with the v1.0.0-beta.26 APIs or later. It targets v1.0.0-beta.33 by default. The target selects the module's API and the versions of the published Python libraries. A newer engine can serve that API without changing the target.
+
+The SDK accepts targets from v1.0.0-beta.26 through v1.0.0-beta.33. To pin the target, pass `--target-version v1.0.0-beta.33` at initialization or set `targetVersion = "v1.0.0-beta.33"` under `[sdks.python.scopes.".dagger/modules/build-tools".settings]` in `dagger.toml`. Run `dagger generate -y` after changing the setting.
+
+Generation writes the Dagger import version in `sdk/entrypoint/dang.toml` and sets `DAGGER_CLIENT_VERSION` in `main.dang`. The default module manifest has no `engineVersion`. Change the scope setting to update generated versions.
+
+### Compatibility settings
+
+- Targets from v1.0.0-beta.31 through v1.0.0-beta.33 use the matching PyPI packages by default. Earlier supported targets generate the SDK in `sdk/` and the core client in `clients/core/`
+- To generate both libraries locally for any supported target, pass `--generate-libraries` at initialization or set `generateLibraries = true` in the scope settings and regenerate
+- `global-client = true` under `[tool.dagger]` in `pyproject.toml` enables the temporary aggregate client for existing code. Regeneration also creates both libraries locally
+- `--legacy-runtime` selects the SDK's published runtime for modules that need a runtime manifest
+
+## Working with Python objects
+
+Functions can return lazy Dagger objects such as `Container` and `Directory` directly. Use `async def` to await operations that read a result, such as `stdout()`, `entries()` or `publish()`. Await `sync()` to force execution and surface errors.
 
 ### Read two results concurrently
 
-`dagger check` runs independent checks in parallel. When one function needs two independent results, use an `asyncio.TaskGroup` (Python 3.11 or later) to start both reads before awaiting either one:
+Use `asyncio.TaskGroup` (Python 3.11 or later) for independent reads within a function. The group waits for both tasks. If one fails, it cancels the other and propagates the failure.
 
 ```python
 import asyncio
 
-import dagger
 from dagger import function, object_type
+from dagger_clients.core import File
 
 
 @object_type
-class MyModule:
+class BuildTools:
     @function
-    async def reports(self, lint: dagger.File, test: dagger.File) -> list[str]:
+    async def reports(self, lint: File, test: File) -> list[str]:
         async with asyncio.TaskGroup() as group:
             lint_text = group.create_task(lint.contents())
             test_text = group.create_task(test.contents())
         return [lint_text.result(), test_text.result()]
 ```
 
-The group waits for both tasks. If one read raises an exception, the group cancels the other and propagates the failure instead of returning a partial report.
-
 ### Fields, state, and constructors
 
-Class attributes with type annotations become **fields**. By default fields are private state. Use `field()` to expose an attribute through the Dagger API (so callers can read it), and to give it a default:
+Annotated attributes hold private state by default. Use `field()` to expose an attribute for callers to read. Without a `create` method, the SDK derives constructor arguments from the fields that take part in initialization, including private ones.
 
 ```python
 from typing import Annotated
@@ -170,7 +304,7 @@ from dagger import Doc, field, function, object_type
 
 
 @object_type
-class MyModule:
+class BuildTools:
     """Functions for greeting the world"""
 
     greeting: Annotated[str, Doc("The greeting to use")] = field(default="Hello")
@@ -182,60 +316,56 @@ class MyModule:
         return f"{self.greeting}, {self.name}!"
 ```
 
-The set of fields that have a value at construction time forms the module's **constructor**. Callers pass them as top-level flags:
-
 ```shell
-dagger api call my-module --greeting=Hi --name=Dagger message
+dagger api call build-tools --greeting=Hi --name=Dagger message
 ```
 
-To derive state from constructor arguments, define a factory class method named `create`. Its arguments become the module's constructor arguments, and it returns an instance built with `cls(...)`:
+To derive state from other inputs, define a `@classmethod` named `create`. Its parameters become the constructor arguments. Use `async def create` if building the instance requires an awaited result.
+
+This example prepares a Python container for a workspace with a `requirements.txt` file. The `container` field is public. The source and optional token stay private.
 
 ```python
 from typing import Annotated
 
-import dagger
-from dagger import Doc, dag, field, object_type
+from dagger import Doc, field, object_type
+from dagger_clients.core import Container, Directory, Secret, Workspace, core
 
 
 @object_type
-class MyModule:
-    source: dagger.Directory
-    token: dagger.Secret | None
+class BuildTools:
+    source: Directory
+    token: Secret | None
 
     container: Annotated[
-        dagger.Container,
+        Container,
         Doc("The container for the workspace"),
     ] = field()
 
     @classmethod
     def create(
         cls,
-        ws: dagger.Workspace,
-        token: Annotated[dagger.Secret | None, Doc("GitHub API token")] = None,
+        ws: Workspace,
+        token: Annotated[Secret | None, Doc("GitHub API token")] = None,
     ):
-        source = ws.directory("/")
+        source = ws.directory("/", exclude=[".dagger", ".git"], gitignore=True)
         container = (
-            dag.container()
-            .from_("python:3.11")
+            core().container()
+            .from_("python:3.14")
             .with_workdir("/app")
             .with_directory("/app", source)
-            .with_mounted_cache("/root/.cache/pip", dag.cache_volume("python-pip"))
+            .with_mounted_cache("/root/.cache/pip", core().cache_volume("python-pip"))
             .with_exec(["pip", "install", "-r", "requirements.txt"])
         )
         return cls(source=source, token=token, container=container)
 ```
 
-The method must be named `create`. It can also be `async def` when a default value needs an awaited Dagger call.
-
-The `ws: dagger.Workspace` argument is special. Dagger **auto-populates** it from the current workspace. The caller passes nothing for it, and no project files are uploaded up front. The module pulls only the paths it asks for. See [Workspace inputs](#workspace-inputs) below.
-
 ### Custom object types
 
-Define additional `@object_type` classes to model your domain and return structured results. Use `field()` to expose their attributes, and add `@function` methods for computed values:
+Return another `@object_type` to expose structured results. The schema prefixes custom types with the main object name, for example `BuildToolsAccount`. Fields expose data and functions can compute values from it.
 
 ```python
-import dagger
-from dagger import dag, field, function, object_type
+from dagger import field, function, object_type
+from dagger_clients.core import GitRepository, core
 
 
 @object_type
@@ -251,18 +381,18 @@ class Account:
 @object_type
 class Organization:
     url: str = field()
-    repositories: list[dagger.GitRepository] = field()
+    repositories: list[GitRepository] = field()
     members: list[Account] = field()
 
 
 @object_type
-class MyModule:
+class BuildTools:
     @function
     def dagger_organization(self) -> Organization:
         url = "https://github.com/dagger"
         return Organization(
             url=url,
-            repositories=[dag.git(f"{url}/dagger")],
+            repositories=[core().git(f"{url}/dagger")],
             members=[
                 Account(username="jane", email="jane@example.com"),
                 Account(username="john", email="john@example.com"),
@@ -270,37 +400,30 @@ class MyModule:
         )
 ```
 
-Custom type names are namespaced in the schema by the module's main object (e.g. `MyModuleAccount`) to avoid conflicts when multiple modules are loaded together.
-
 ## Arguments and return values
 
-Function parameters become typed arguments. Return type hints become the function's return type. Python types map to Dagger types as follows:
+Annotate function parameters and return values. Import the core types in the table from `dagger_clients.core`.
 
-| Python | Dagger / GraphQL | Notes |
-|---|---|---|
-| `str` | `String` | |
-| `int` | `Int` | |
-| `float` | `Float` | |
-| `bool` | `Boolean` | |
-| `list[T]` | list of `T` | e.g. `list[str]`, `list[dagger.File]` |
-| `dagger.Container` | `Container` | core type |
-| `dagger.Directory` | `Directory` | core type |
-| `dagger.File` | `File` | core type |
-| `dagger.Secret` | `Secret` | core type |
-| `dagger.Service` | `Service` | core type |
-| your `@object_type` | object | custom type |
-| your `@enum_type` | enum | custom enum |
-| `None` / `-> None` | `Void` | |
+| Python | Dagger API |
+|---|---|
+| `str` | `String` |
+| `int` | `Int` |
+| `float` | `Float` |
+| `bool` | `Boolean` |
+| `list[T]` | List of `T`, for example `list[File]` |
+| `Workspace`, `Directory`, `File` | Corresponding core object |
+| `Container`, `CacheVolume`, `Secret`, `Service` | Corresponding core object |
+| `Changeset` | `Changeset` |
+| `@object_type` class | Module object |
+| `@enum_type` class | Module enum |
+| `-> None` | `Void` |
 
 ### Documentation
 
-Docstrings document the module, objects, and functions. Use `typing.Annotated` with `Doc(...)` to document arguments and fields:
+Docstrings describe modules, objects and functions. Use `typing.Annotated` with `Doc` for parameters and fields. Inspect descriptions with `dagger api functions build-tools` and `dagger api call build-tools hello --help`.
 
 ```python
-"""A simple example module to say hello.
-
-Further documentation for the module here.
-"""
+"""Greeting functions for builds."""
 
 from typing import Annotated
 
@@ -308,72 +431,59 @@ from dagger import Doc, function, object_type
 
 
 @object_type
-class MyModule:
-    """Simple hello functions."""
+class BuildTools:
+    """Compose greetings for build logs."""
 
     @function
     def hello(
         self,
         name: Annotated[str, Doc("Who to greet")],
-        greeting: Annotated[str, Doc("The greeting to display")],
+        greeting: Annotated[str, Doc("The greeting to display")] = "Hello",
     ) -> str:
         """Return a greeting."""
         return f"{greeting}, {name}!"
 ```
 
-These descriptions appear in `dagger api functions` and `dagger api call --help`.
-
 ### Defaults and nullability
 
-A parameter with a Python default value is **optional**:
-
-```python
-@function
-def build(self, node_version: str = "20") -> dagger.Container: ...
-```
+In `hello`, callers must supply `name` and can omit `greeting`. For a nullable argument, use `T | None`. Set its default to `None` to allow omission, as in the [constructor with an optional token](#fields-state-and-constructors).
 
 ```shell
-dagger api call my-module build              # uses "20"
-dagger api call my-module build --node-version=18
-```
-
-A parameter without a default is **required**. To make an argument nullable (accepts no value, defaulting to `None`), use `T | None`:
-
-```python
-from typing import Annotated
-from dagger import Doc
-
-@function
-def deploy(
-    self,
-    token: Annotated[dagger.Secret | None, Doc("Optional token")] = None,
-) -> str: ...
+dagger api call build-tools hello --name=Dagger
+dagger api call build-tools hello --name=Dagger --greeting=Hi
 ```
 
 ### Renaming and deprecating arguments
 
-When a Python name collides with a builtin or you want a different external name, annotate with `Name`. Mark arguments as deprecated with `Deprecated`:
+Use `Name` to expose a different argument name and `Deprecated` to provide migration guidance. Here the CLI accepts `--from` for the Python argument `from_`.
 
 ```python
 from typing import Annotated
-from dagger import Doc, Name, Deprecated
 
-@function
-def fetch(
-    self,
-    from_: Annotated[str, Name("from"), Doc("Source URL")],
-    legacy: Annotated[str | None, Deprecated("use 'from' instead")] = None,
-) -> str: ...
+from dagger import Deprecated, Doc, Name, function, object_type
+
+
+@object_type
+class BuildTools:
+    @function
+    def source_url(
+        self,
+        from_: Annotated[str, Name("from"), Doc("Source URL")] = "",
+        legacy: Annotated[str | None, Deprecated("Use 'from' instead")] = None,
+    ) -> str:
+        """Select a source URL."""
+        return from_ or legacy or ""
 ```
 
 ### Enums
 
-Define a validated set of string values with `@enum_type` on an `enum.Enum` subclass. Member docstrings document each value:
+Use `@enum_type` on an `enum.Enum` subclass to restrict accepted values. Member docstrings describe the choices.
 
 ```python
 import enum
 
-from dagger import dag, enum_type, function, object_type
+from dagger import enum_type, function, object_type
+from dagger_clients.core import core
 
 
 @enum_type
@@ -381,38 +491,35 @@ class Severity(enum.Enum):
     """Vulnerability severity levels"""
 
     LOW = "LOW"
-    """Minimal risk; routine fix"""
+    """Minimal risk."""
 
     HIGH = "HIGH"
-    """Serious risk; quick fix needed."""
+    """Serious risk."""
 
     CRITICAL = "CRITICAL"
-    """Severe risk; immediate action."""
+    """Severe risk."""
 
 
 @object_type
-class MyModule:
+class BuildTools:
     @function
     async def scan(self, ref: str, severity: Severity) -> str:
         return await (
-            dag.container()
-            .from_("aquasec/trivy:0.50.4")
+            core().container()
+            .from_("aquasec/trivy:0.60.0")
             .with_exec(["trivy", "image", "--severity=" + severity.value, ref])
             .stdout()
         )
 ```
 
-Invalid values are rejected with an error listing the allowed choices.
-
 ### Interfaces
 
-Interfaces let your module accept arbitrary objects from other modules without depending on their concrete types. Declare one with `@interface` on a `typing.Protocol` subclass, listing the `@function` methods you need (signatures with `...` bodies). Any object that provides matching functions can be passed in:
+Decorate a `typing.Protocol` with `@interface` and declare the required methods with `@function`. A function can accept objects from other modules that implement the protocol. In the calling module, pass the object returned by a [generated dependency client](#module-dependencies). The CLI skips functions with interface arguments in `dagger api call`.
 
 ```python
 import typing
 
-import dagger
-from dagger import dag, function, interface, object_type
+from dagger import function, interface, object_type
 
 
 @interface
@@ -422,139 +529,123 @@ class Duck(typing.Protocol):
 
 
 @object_type
-class MyModule:
-    # Accept any object that satisfies the Duck interface.
+class BuildTools:
     @function
     async def quack_it(self, duck: Duck) -> str:
         return await duck.quack()
-
-    # A function can also return an interface value.
-    @function
-    def get_duck(self) -> Duck:
-        return dag.mallard()
 ```
-
-The `typing.Protocol` base is what marks this as a Dagger interface rather than a plain Python protocol. Any object whose functions match the protocol, including objects returned by other modules, can be passed where the interface is expected.
 
 ## Core Dagger types
 
-The generated client `dag` exposes the full Dagger API. The most common core types are `Container`, `Directory`, `File`, `Secret`, `Service`, and `CacheVolume`. They are immutable and lazy: each `with_*` method returns a new value, and nothing executes until you `await` a leaf operation.
+Call `core()` to access the Dagger API. Methods such as `with_directory` and `with_exec` return new objects, so a function can reuse the original container in several chains.
 
 ### Workspace inputs
 
-A module reads the user's project through a **workspace**. Declare a `dagger.Workspace` argument on the module's constructor and Dagger **auto-populates** it from the current workspace. The caller passes nothing for it, and nothing is uploaded up front. The module pulls project content **lazily, on demand**, so only the paths you actually read enter the runtime.
+Dagger supplies the current `Workspace` when the caller omits the argument. Read only the paths the function needs. Relative paths start at the workspace working directory. A leading `/` starts at the workspace root.
 
-Read content from the workspace with these accessors:
-
-| Accessor | Returns | Notes |
+| Accessor | Result | Purpose |
 |---|---|---|
-| `ws.directory(path)` | `dagger.Directory` | Pull a directory. Accepts `exclude` / `include` patterns and `gitignore`. |
-| `ws.file(path)` | `dagger.File` | Pull a single file. |
-| `ws.find_up(name)` | `str \| None` (await) | Walk up looking for `name`; returns the path or `None`. |
+| `ws.directory(path)` | `Directory` | Select a directory with optional `include`, `exclude` and `gitignore` filters |
+| `ws.file(path)` | `File` | Select one file |
+| `await ws.find_up(name)` | `str \| None` | Search up to the workspace root and return an absolute workspace path or `None` |
 
-Paths resolve **relative to the workspace cwd**; paths that start with `/` resolve from the **workspace root**. So `ws.directory("/")` pulls the whole project root, while `ws.directory("src")` pulls `src` relative to where the workspace was invoked.
-
-The idiomatic pattern is to store `ws.directory("/")` as the module's source directory in the constructor, then have functions build on it:
+For a Node.js project with a lockfile and a build script, exclude local dependencies and build output from the input. Use `await` only for the path lookup.
 
 ```python
-import dagger
-from dagger import dag, function, object_type
+from dagger import function, object_type
+from dagger_clients.core import Container, Directory, Workspace, core
 
 
 @object_type
-class MyModule:
-    source: dagger.Directory
+class BuildTools:
+    source: Directory
 
     @classmethod
-    def create(cls, ws: dagger.Workspace):
-        # Pull only what you need; exclude prunes inputs to keep cache keys tight.
-        return cls(source=ws.directory("/", exclude=["node_modules", ".git", "dist"]))
+    def create(cls, ws: Workspace):
+        return cls(
+            source=ws.directory(
+                "/", exclude=["node_modules", ".git", ".dagger", "dist"], gitignore=True
+            )
+        )
 
     @function
-    def build(self) -> dagger.Container:
+    def build(self) -> Container:
         return (
-            dag.container()
-            .from_("node:20")
+            core().container()
+            .from_("node:22")
             .with_directory("/app", self.source)
             .with_workdir("/app")
             .with_exec(["npm", "ci"])
             .with_exec(["npm", "run", "build"])
         )
+
+    @function
+    async def config_path(self, ws: Workspace) -> str | None:
+        """Find the nearest package manifest."""
+        return await ws.find_up("package.json")
 ```
-
-`ws.directory(...)` and `ws.file(...)` are lazy and return Dagger objects directly (no `await`). `ws.find_up(...)` returns a leaf value and must be awaited from an `async` function:
-
-```python
-@function
-async def config_path(self, ws: dagger.Workspace) -> str | None:
-    return await ws.find_up("pyproject.toml")
-```
-
-**Push file access to the leaves and use `exclude`.** Only pull the paths you actually need, and prune with the `exclude` (or `include`) option. The less you load, the fewer cache invalidations.
-
-:::note
-`directory()` and `file()` are synchronous (they return Dagger objects); `find_up()` is `async`. The exact `exclude`/`include`/`gitignore` option names come from your generated `sdk/` client and may vary with your engine version.
-:::
 
 ### Secrets
 
-Accept credentials as `dagger.Secret`, never as `str`. Secrets are scrubbed from logs, caches, and crash reports:
+Accept credentials as `Secret` and pass them to containers through `with_secret_variable`. Dagger scrubs secret values from logs. Avoid printing credentials or writing them to output files.
 
 ```python
 from typing import Annotated
 
-import dagger
-from dagger import Doc, dag, function, object_type
+from dagger import Doc, function, object_type
+from dagger_clients.core import Secret, core
 
 
 @object_type
-class MyModule:
+class BuildTools:
     @function
     async def github_api(
         self,
-        token: Annotated[dagger.Secret, Doc("GitHub API token")],
+        token: Annotated[Secret, Doc("GitHub API token")],
     ) -> str:
         """Query the GitHub API"""
         return await (
-            dag.container()
-            .from_("alpine:3.17")
+            core().container()
+            .from_("alpine:3.24")
             .with_secret_variable("GITHUB_API_TOKEN", token)
             .with_exec(["apk", "add", "curl"])
             .with_exec(
                 [
                     "sh",
                     "-c",
-                    'curl -H "Authorization: Bearer $GITHUB_API_TOKEN" '
-                    "https://api.github.com/repos/dagger/dagger/issues",
+                    (
+                        'curl -fsS -H "Authorization: Bearer $GITHUB_API_TOKEN" '
+                        "https://api.github.com/repos/dagger/dagger/issues"
+                    ),
                 ]
             )
             .stdout()
         )
 ```
 
-Callers supply secrets via providers (`env:`, `file:`, `cmd:`, `op://`, `vault://`, …):
+Supply the token through a secret provider, for example an environment variable.
 
 ```shell
-dagger api call my-module github-api --token=env://GITHUB_TOKEN
+dagger api call build-tools github-api --token=env://GITHUB_TOKEN
 ```
 
 ### Services
 
-Return `dagger.Service` and bind services into other containers with `with_service_binding`:
+Bind a `Service` to a container with `with_service_binding`. The container reaches the service through the specified hostname. Dagger starts the service when the container needs it.
 
 ```python
-import dagger
-from dagger import dag, function, object_type
+from dagger import function, object_type
+from dagger_clients.core import Service, core
 
 
 @object_type
-class MyModule:
+class BuildTools:
     @function
-    def http_service(self) -> dagger.Service:
-        """Start and return an HTTP service."""
+    def http_service(self) -> Service:
+        """Define an HTTP service."""
         return (
-            dag.container()
-            .from_("python")
+            core().container()
+            .from_("python:3.14")
             .with_workdir("/srv")
             .with_new_file("index.html", "Hello, world!")
             .with_exposed_port(8080)
@@ -565,99 +656,48 @@ class MyModule:
     async def get(self) -> str:
         """Send a request to an HTTP service and return the response."""
         return await (
-            dag.container()
-            .from_("alpine")
+            core().container()
+            .from_("alpine:3.24")
             .with_service_binding("www", self.http_service())
             .with_exec(["wget", "-O-", "http://www:8080"])
             .stdout()
         )
 ```
 
-Services are content-addressed: the same definition always resolves to the same hostname, so there are no port conflicts.
-
-## Module dependencies
-
-Modules can depend on other modules. Manage their clients from the module directory:
-
-```shell
-cd .dagger/modules/my-module
-dagger module client add github.com/shykes/daggerverse/hello@v0.3.0 --sdk=python
-dagger module client list --sdk=python
-dagger module client update --sdk=python
-dagger module client rm github.com/shykes/daggerverse/hello@v0.3.0 --sdk=python
-```
-
-Client add and remove commands update targets in `dagger.toml`. Client update refreshes `dagger.lock`. All three regenerate the module. Review and apply the changeset. The SDK writes the runtime dependencies into `dagger-module.toml`.
-
-A module reference follows `[proto://]host/repo[/subpath][@version]`; `@version` may be a tag, branch, or commit. Local dependencies use a relative path source (e.g. `./path/to/module`).
-
-Adding a client also regenerates bindings, so its module appears on `dag` as a typed function:
-
-```python
-@object_type
-class MyModule:
-    @function
-    async def greeting(self) -> str:
-        # 'hello' dependency is available on dag after regeneration
-        return await dag.hello().hello()
-```
-
-## Regenerate bindings
-
-The generated client (the `sdk/` directory and `dagger`/`dag` types) reflects the engine API plus your dependencies. Regenerate it after changing dependencies or the required engine version. `dagger generate` returns a changeset:
-
-```shell
-dagger generate
-```
-
-`dagger generate` runs registered SDK scopes and author-defined generators in the workspace, with one changeset for review.
-
-Commit the generated SDK files. Run `dagger generate` and commit the result when you change the module API or engine version.
-
-## Engine version
-
-`dagger-module.toml` records the Dagger engine version your module requires (`engineVersion`). Edit that field to change the requirement. Then run `dagger generate` to refresh the bindings.
-
 ## Checks, generators, services, directives, and ignore
 
-### Checks, generators, and services
+### Checks, generators, and services {#checks-generators-and-services}
 
-Dagger has three first-class function types, each run by its own verb. You mark checks and generators by stacking a decorator with `@function`. A service needs only `@function`. A useful reusable module provides at least one of them:
+Stack the appropriate decorator under `@function`. Define these functions so Dagger can call them without caller-supplied arguments.
 
-| Decorator | Return type | Run by | Purpose |
-|---|---|---|---|
-| `@check` | `None` | `dagger check` | Validate something (lint, test). |
-| `@generate` | `dagger.Changeset` | `dagger generate` | Produce a changeset of edits to the source. |
-| none | `dagger.Service` | `dagger start` | Start a long-running service. |
+| Decorator | Return type | Command |
+|---|---|---|
+| `@check` | `None` | `dagger check` |
+| `@generate` | `Changeset` | `dagger generate` |
+| `@up` | `Service` | `dagger start` |
 
-Both decorators are exported from `dagger.mod` and re-exported from `dagger`, so you can import them directly:
-
-```python
-from dagger import check, generate
-```
-
-A **check** validates something and returns `None`. To check a command, run the container with `sync()`: a non-zero exit fails the check. Combine `@function` with `@check`:
+A check fails when it raises an exception. Await `sync()` to check a command's exit status. This example assumes a Python project at the workspace root that pip can install in editable mode.
 
 ```python
-import dagger
-from dagger import check, dag, function, object_type
+from dagger import check, function, object_type
+from dagger_clients.core import Container, Directory, File, ReturnType, Workspace, core
 
 
 @object_type
-class MyModule:
-    source: dagger.Directory
+class BuildTools:
+    source: Directory
 
     @classmethod
-    def create(cls, ws: dagger.Workspace):
-        return cls(source=ws.directory("/"))
+    def create(cls, ws: Workspace):
+        return cls(source=ws.directory("/", exclude=[".dagger", ".git"], gitignore=True))
 
     @function
     @check
     async def lint(self) -> None:
         """Lint the code"""
         await (
-            dag.container()
-            .from_("python:3.12")
+            core().container()
+            .from_("python:3.14")
             .with_directory("/app", self.source)
             .with_workdir("/app")
             .with_exec(["pip", "install", "ruff"])
@@ -665,10 +705,10 @@ class MyModule:
             .sync()
         )
 
-    def _pytest(self, expect: dagger.ReturnType) -> dagger.Container:
+    def _pytest(self, expect: ReturnType) -> Container:
         return (
-            dag.container()
-            .from_("python:3.12")
+            core().container()
+            .from_("python:3.14")
             .with_directory("/app", self.source)
             .with_workdir("/app")
             .with_exec(["pip", "install", "pytest", "-e", "."])
@@ -678,45 +718,50 @@ class MyModule:
     @function
     @check
     async def test(self) -> None:
-        await self._pytest(dagger.ReturnType.SUCCESS).sync()
+        await self._pytest(ReturnType.SUCCESS).sync()
 
     @function
-    def test_report(self) -> dagger.File:
-        return self._pytest(dagger.ReturnType.ANY).file("/tmp/junit.xml")
+    def test_report(self) -> File:
+        return self._pytest(ReturnType.ANY).file("/tmp/junit.xml")
 ```
 
-Apply both decorators with `@function` on top, then `@check` directly above the method. The `test` check requires pytest to exit successfully. The separate `test_report` function accepts a nonzero exit from pytest so it can return the JUnit file even when a test fails. It still fails if dependency installation fails or pytest never writes the file.
-
-For a module installed as `my-module`, save the report with:
+The `test` check requires pytest to succeed. The separate `test_report` function uses `ReturnType.ANY` to return the JUnit file even when tests fail. Dependency installation failures and a missing report still fail the export. Use the check for the pass/fail decision.
 
 ```shell
-dagger api call my-module test-report --output=./junit.xml
+dagger check --module build-tools
+dagger api call build-tools test-report --output=./junit.xml
 ```
 
-Use `dagger check` for the pass/fail decision, not the exit status of the report export.
+A generator returns a `Changeset`. For this example, create `scripts/codegen.py` at the workspace root.
 
-A **generator** returns a `dagger.Changeset` describing changes to apply to the source. Combine `@function` with `@generate`:
+```python title="scripts/codegen.py"
+from pathlib import Path
+
+Path("api_client.py").write_text('API_VERSION = "v1"\n')
+```
+
+Replace the starter in `.dagger/modules/build-tools/src/build_tools/__init__.py` with the following module. It runs the script inside the container and compares the updated directory with its input to find the workspace edits.
 
 ```python
-import dagger
-from dagger import dag, function, generate, object_type
+from dagger import function, generate, object_type
+from dagger_clients.core import Changeset, Directory, Workspace, core
 
 
 @object_type
-class MyModule:
-    source: dagger.Directory
+class BuildTools:
+    source: Directory
 
     @classmethod
-    def create(cls, ws: dagger.Workspace):
-        return cls(source=ws.directory("/"))
+    def create(cls, ws: Workspace):
+        return cls(source=ws.directory("/", exclude=[".dagger", ".git"], gitignore=True))
 
     @function
     @generate
-    def codegen(self) -> dagger.Changeset:
+    def codegen(self) -> Changeset:
         """Generate API client code"""
         generated = (
-            dag.container()
-            .from_("python:3.12")
+            core().container()
+            .from_("python:3.14")
             .with_directory("/app", self.source)
             .with_workdir("/app")
             .with_exec(["python", "scripts/codegen.py"])
@@ -725,80 +770,67 @@ class MyModule:
         return generated.changes(self.source)
 ```
 
-`dagger generate` runs all author-written `@generate` functions across the project and presents the unified changeset for review and apply.
+Run both commands from the workspace root. Dagger selects generators from the existing entrypoint before applying [SDK changes](#regenerate-bindings). The first run registers `codegen` in `sdk/entrypoint/types.dang`. The second runs `codegen` and writes `api_client.py` at the workspace root.
 
-:::note
-A `@generate` function is your own generator. `dagger generate` runs these functions and the registered SDK scopes that regenerate the Python client in `sdk/`. See [Regenerate bindings](#regenerate-bindings).
-:::
+```shell
+dagger generate -y
+dagger generate -y
+```
 
-A **service** is a `@function` that returns a `dagger.Service` and takes no required arguments. `dagger start` starts it:
+Mark a service with `@up` to expose it through `dagger start`. A function that only returns `Service` can still supply a [service binding](#services). The example uses a disposable local test database.
 
 ```python
-import dagger
-from dagger import dag, function, object_type
+from dagger import function, object_type, up
+from dagger_clients.core import Service, core
 
 
 @object_type
-class MyModule:
+class BuildTools:
     @function
-    def database(self) -> dagger.Service:
-        """Returns a postgres database service"""
+    @up
+    def database(self) -> Service:
+        """Define a PostgreSQL service."""
         return (
-            dag.container()
+            core().container()
             .from_("postgres:16")
+            .with_env_variable("POSTGRES_PASSWORD", "test")
             .with_exposed_port(5432)
             .as_service()
         )
 ```
 
-`dagger start` starts every service and exposes its ports. A service can also be bound into other containers with `with_service_binding`. See [Services](#services).
-
-See [Generating code](../../using/generating.mdx).
+```shell
+dagger start --module build-tools
+```
 
 ### Directives
 
-The `Name`, `Deprecated`, and `Doc` annotations used above are the Python expression of Dagger's directives. They are applied via `typing.Annotated` (except `Doc`, which can be a plain annotation). The `@check` and `@generate` decorators mark function behavior.
+Use `typing.Annotated` to attach directives to arguments. Alongside `Doc`, `Name` and `Deprecated`, the SDK provides `DefaultAddress` for a default container image and `Ignore` for filtering a `Directory` argument.
 
 ### Ignoring inputs
 
-When you pull project files from a workspace, prune what enters the runtime with the `exclude` (or `include`) option on `ws.directory(...)`:
-
-```python
-@classmethod
-def create(cls, ws: dagger.Workspace):
-    return cls(
-        source=ws.directory(
-            "/src",
-            exclude=["**/__pycache__", "**/*.pyc", ".venv", ".git"],
-        )
-    )
-```
-
-`exclude` patterns reduce what is uploaded into the runtime container, which keeps cache keys stable. Pull the narrowest path you need, `ws.directory("/src")` instead of `ws.directory("/")`, and exclude the rest. See [Workspace inputs](#workspace-inputs).
+In a workspace constructor, use `ws.directory("/src", exclude=["**/__pycache__", "**/*.pyc"], gitignore=True)` to take only the source subtree and filter out bytecode. Changes to excluded files won't invalidate operations that use this input.
 
 ## Collections {#collections}
 
-A **collection** is a set of objects that a module discovers at run time, each with a unique key: the packages in a repository, the test files in a project, or the scripts in a directory. Return a collection when users should be able to run a check or generator on one item. Dagger adds a flag for each collection to `dagger check` and `dagger generate`, and users select items with it. See [Select collection items](../../using/checking.mdx#select-collection-items).
+A collection exposes items discovered at run time, such as packages or scripts, by unique key. Dagger adds a flag to `dagger check` and `dagger generate` to [select collection items](../../using/checking.mdx#select-collection-items).
 
 ### Declare a collection
 
-Stack `@collection` under `@object_type` on a class. A collection has two members:
+Stack `@collection` under `@object_type`. Declare the list of unique scalar or enum keys with `keys()`. Mark a `@function` with `@get` to look up one item by key. The conventional names `keys` and `get` also identify these members.
 
-- A **keys** field, declared with `keys()`. It is a list of a scalar or enum type, such as `list[str]`, and holds one unique key per item.
-- A **get** function, a `@function` marked `@get`. It takes one key and returns the item for it.
+This version of `BuildTools` discovers shell scripts and runs ShellCheck. The `Scripts` collection holds the paths and the source directory. Each `Script` represents one file.
 
-Without these markers, the members must be named `keys` and `get`.
-
-This module discovers the shell scripts in a workspace and lints them with ShellCheck. `Scripts` is the collection, keyed by path, and `Script` is the item:
-
-```python title="src/shellcheck/__init__.py"
-import dagger
-from dagger import check, collection, dag, field, function, get, keys, object_type
+```python
+from dagger import check, collection, field, function, get, keys, object_type
+from dagger_clients.core import Directory, Workspace, core
 
 
-async def shellcheck(source: dagger.Directory, paths: list[str]) -> None:
+async def shellcheck(source: Directory, paths: list[str]) -> None:
+    if not paths:
+        return
     await (
-        dag.container()
+        core().container()
         .from_("koalaman/shellcheck-alpine:stable")
         .with_mounted_directory("/src", source)
         .with_workdir("/src")
@@ -814,7 +846,7 @@ class Script:
     path: str = field()
     """Script path, relative to the workspace root."""
 
-    source: dagger.Directory
+    source: Directory
 
     @function
     @check
@@ -831,7 +863,7 @@ class Scripts:
     paths: list[str] = keys()
     """Script paths, relative to the workspace root."""
 
-    source: dagger.Directory
+    source: Directory
 
     @function
     @get
@@ -847,90 +879,71 @@ class Scripts:
 
 
 @object_type
-class Shellcheck:
+class BuildTools:
     @function
-    async def scripts(self, ws: dagger.Workspace) -> Scripts:
+    async def scripts(self, ws: Workspace) -> Scripts:
         """Shell scripts in the workspace, keyed by path."""
-        source = ws.directory("/", include=["**/*.sh"])
+        source = ws.directory("/", include=["**/*.sh"], gitignore=True)
         return Scripts(paths=await source.glob("**/*.sh"), source=source)
 ```
 
-The flag is named after the item type, with the module name in front, so `Script` in the `shellcheck` module adds `--shellcheck-script`. Its placeholder comes from the get function's argument name:
+The flag uses the module and item names. Read the discovered keys and select one script by path. The example assumes the workspace contains `scripts/deploy.sh`.
 
 ```shell
-dagger check --shellcheck-script=scripts/deploy.sh
-dagger list shellcheck-scripts -a
+dagger api call build-tools scripts keys
+dagger check --build-tools-script=scripts/deploy.sh
 ```
 
 ### Batch functions
 
-Callers see the same API on every collection, whatever its class holds:
-
 | Function | Returns |
 |---|---|
-| `keys` | The keys, in the order the module returned them |
+| `keys` | The keys in discovery order |
 | `list` | Every item |
-| `get` | The item with the given key |
-| `subset` | A collection of the items with the given keys |
+| `get` | The item with the specified key |
+| `subset` | A collection with the requested keys |
 | `batch` | The collection's other functions |
 
-Every other function on the collection is a **batch function**, reached through `batch`. Dagger calls it on a copy of the collection whose keys field holds only the selected keys, so `self.paths` above lists the scripts the user selected. The collection's other fields are internal to the module.
-
-A batch check or generator replaces the check or generator with the same name on the item type. `dagger check --shellcheck` calls `Scripts.lint` once with every script, not `Script.lint` once per script. A batch function runs once for each parent item: the batch of a collection nested inside another collection's items runs once per parent. Without a batch function of the same name, the item's check runs once per selected item.
+Dagger calls a batch function on a copy of the collection with only the selected keys. A batch check or generator replaces the one with the same name on the item. Here `Scripts.lint` runs ShellCheck once for the selected paths in `self.paths`. Without that batch check, `Script.lint` runs once per selected item. Nested collections batch once per parent item.
 
 ### Collection delta
 
-A batch function can tell whether the user narrowed the selection. Add a `CollectionDelta` field declared with `delta()`, or named `delta`. Dagger fills it before each call with the keys added and removed since the module created the collection:
+To track selection changes, import `delta` from `dagger` and `CollectionDelta` from `dagger_clients.core`. Add this field to `Scripts`.
 
 ```python
-from dagger import CollectionDelta, collection, delta, keys, object_type
-
-
-@object_type
-@collection
-class Scripts:
-    paths: list[str] = keys()
-
-    selection: CollectionDelta | None = delta()
-    """Scripts selected in or out since discovery."""
+selection: CollectionDelta | None = delta()
 ```
 
-`await self.selection.added_keys()` and `await self.selection.removed_keys()` return the changes. When both are empty, the collection holds every item the module discovered. The Go module uses this to run `go test` on a whole package when every test is selected, and `go test -run` with the selected names otherwise.
+Dagger fills the field before a batch call. When `self.selection` is present, `await self.selection.added_keys()` and `await self.selection.removed_keys()` report differences from discovery. Two empty lists mean the original selection is intact.
 
 ## Testing Python modules
 
-The most direct test is to call your functions and assert on the output:
+Smoke-test the starter by calling a function. Run checks from the workspace root. Generated-file checks run by default unless workspace settings disable them. Use `--generated=true` to include them explicitly.
 
 ```shell
-# Smoke test: does it build?
-dagger api call my-module build
-
-# Run all checks
-dagger check
-
-# Confirm generated code is up to date
+dagger api call build-tools container workdir
 dagger check --generated=true
 ```
 
-You can also write Python tests that run inside a container built by your module, executed as a check so they run with `dagger check` and in CI:
+For a Python application with a `test` extra that installs pytest, define separate checks for unit tests and integration tests. Mark the latter with `@pytest.mark.integration`. The database runs only for the integration tests.
 
 ```python
-import dagger
-from dagger import check, dag, function, object_type
+from dagger import check, function, object_type
+from dagger_clients.core import Container, Directory, Workspace, core
 
 
 @object_type
-class MyModule:
-    source: dagger.Directory
+class BuildTools:
+    source: Directory
 
     @classmethod
-    def create(cls, ws: dagger.Workspace):
-        return cls(source=ws.directory("/"))
+    def create(cls, ws: Workspace):
+        return cls(source=ws.directory("/", exclude=[".dagger", ".git"], gitignore=True))
 
-    def _app(self) -> dagger.Container:
+    def _app(self) -> Container:
         return (
-            dag.container()
-            .from_("python:3.12")
+            core().container()
+            .from_("python:3.14")
             .with_directory("/app", self.source)
             .with_workdir("/app")
             .with_exec(["pip", "install", "-e", ".[test]"])
@@ -939,15 +952,15 @@ class MyModule:
     @function
     @check
     async def unit_test(self) -> None:
-        """Run pytest"""
-        await self._app().with_exec(["pytest", "-q"]).sync()
+        """Run unit tests."""
+        await self._app().with_exec(["pytest", "-q", "-m", "not integration"]).sync()
 
     @function
     @check
     async def integration_test(self) -> None:
         """Run tests against a Postgres service"""
         db = (
-            dag.container()
+            core().container()
             .from_("postgres:16")
             .with_env_variable("POSTGRES_PASSWORD", "test")
             .with_exposed_port(5432)
@@ -964,9 +977,11 @@ class MyModule:
 
 ### CI
 
-In CI, run `dagger check` to execute every check, including checks that generated code is up to date:
+Run `dagger check` in CI against the committed entrypoint and dependency clients. For example, the following GitHub Actions job uses the same workspace as a local run.
 
 ```yaml title=".github/workflows/ci.yml" template
+name: Check
+on: [push, pull_request]
 jobs:
   ci:
     runs-on: ubuntu-latest
@@ -978,122 +993,80 @@ jobs:
           verb: check
 ```
 
-Because all checks run in containers, local runs and CI runs are identical.
-
 ## IDE and package-manager setup
-
-For autocompletion and type checking, all dependencies must be installed in an activated [virtual environment](https://packaging.python.org/en/latest/tutorials/installing-packages/#creating-virtual-environments) (typically `.venv`, next to `pyproject.toml`). That includes the generated `dagger-io` client in `./sdk`. Make sure the `sdk/` directory has been generated (see [Regenerate bindings](#regenerate-bindings)) before installing.
-
-To open an editor with working completions:
-
-```shell
-uv run code .   # VS Code; replace 'code' with 'vim' for terminal editors
-```
 
 ### Project environment
 
-<Tabs groupId="pytools">
-<TabItem value="uv">
-
-When using a `uv.lock`:
+From the workspace root, install the Python project and select the resulting `.venv` as the editor's interpreter.
 
 ```shell
+cd .dagger/modules/build-tools
 uv sync
+cd ../../..
 ```
 
-For an older module without `uv.lock`:
+`uv sync` installs the published packages and local workspace members. It creates `uv.lock` if absent. Commit the lockfile with `pyproject.toml` and run `uv sync` again after client changes. The module build uses `uv sync --locked` when the lockfile exists.
 
-```shell
-uv add --editable ./sdk
-rm requirements.lock
-```
-
-:::note
-With `uv.lock`, the SDK library (`dagger-io`, generated in `./sdk`) must be a **production** dependency, unlike the other methods where it is a development dependency.
-:::
-
-</TabItem>
-<TabItem value="uv pip">
-
-When using a `requirements.lock`, uv's [pip interface](https://docs.astral.sh/uv/pip/) manages everything:
-
-```shell
-uv venv
-uv pip install -r requirements.lock -e ./sdk -e .
-```
-
-To pin a Python version (e.g. 3.12) both locally and in Dagger:
-
-```shell
-echo 3.12 > .python-version
-```
-
-</TabItem>
-<TabItem value="pip">
-
-Match the Python version Dagger uses (3.14 by default, unless overridden in `pyproject.toml` or `.python-version`):
-
-```shell
-python -m venv .venv
-source .venv/bin/activate
-python -m pip install -r requirements.lock -e ./sdk -e .
-```
-
-</TabItem>
-</Tabs>
-
-:::tip
-If `.venv` lives inside the module, add it to `.gitignore` **and** to `include = ["!.venv"]` in `dagger-module.toml` so it isn't uploaded to the runtime container.
-:::
+For a project managed with pip, create a virtual environment and run `python -m pip install -e .` in the module directory. Include each generated client by path in that same command, for example `python -m pip install ./clients/hello -e .`. Pip doesn't resolve uv workspace sources. For projects using `requirements.lock` with uv's pip interface, refresh the requirements after changing dependencies.
 
 ### Python build configuration (`pyproject.toml`)
 
-`dagger-module.toml` declares `runtime.source = "python"`; the Python-specific build settings (Python version, base image, whether to use uv) live in `pyproject.toml` and can be read or edited with `mod config`:
+Read the Python version or change the build settings from the workspace root.
 
 ```shell
-# Read the current configuration
-dagger api call python-sdk mod --path .dagger/modules/my-module config get
-
-# Set values at once (returns a changeset)
-dagger api call python-sdk \
-  mod --path .dagger/modules/my-module config set --python-version=3.12 --use-uv
+dagger api call python-sdk mod --path .dagger/modules/build-tools config get python-version
+dagger api call python-sdk mod --path .dagger/modules/build-tools config set --python-version=3.13 -y
+dagger generate -y
 ```
 
-`mod config set` accepts `--python-version`, `--base-image`, and `--use-uv`. You can also pass `--python-version`, `--use-uv`, and `--base-image` at `init` time.
+`config set` also accepts `--base-image` and `--use-uv=false`. The base image overrides automatic image selection. Otherwise the runtime reads `.python-version` before the version in `requires-python`. Keep the interpreter compatible with the project and its dependencies.
+
+## Standalone Python programs
+
+Inside a module, Dagger supplies the session. A standalone program opens a connection explicitly. Save the following program as `main.py`.
+
+```python title="main.py"
+import asyncio
+
+from dagger import connection
+from dagger_clients.core import core
+
+
+async def main() -> None:
+    async with connection():
+        container = core().container().from_("alpine:3.24")
+        print(await container.with_exec(["echo", "Hello"]).stdout())
+
+
+asyncio.run(main())
+```
+
+In a virtual environment with Python 3.11 or later, install `dagger-clients-core` and run the program. The core package brings in the matching `dagger-io`.
+
+```shell
+python -m pip install "dagger-clients-core==1.0.0-beta.33"
+python main.py
+```
 
 ## Packaging and release
 
-Modules are distributed as Git repositories. There is no package registry step. Tag a release in your repo, and consumers reference the module by `host/repo[/subpath]@version`.
+Distribute a module through Git. Run `dagger generate -y` and `dagger check` before tagging. Commit the source, manifests, lockfiles and generated files. Push the commit and release tag to the repository.
 
-Set `engineVersion` in `dagger-module.toml` and commit generated bindings before tagging:
-
-```shell template
-dagger generate
-git add -A && git commit -m "release" && git tag v0.1.0 && git push --tags
-```
-
-Consumers install your module into their workspace:
+A consumer uses the path to the directory containing `dagger-module.toml`. For example, for a repository named `acme/automation` with the layout above and a repository tag `v0.1.0`, install the module or load it for one call.
 
 ```shell
-dagger module install github.com/you/your-module@v0.1.0
-```
-
-or call it ad hoc:
-
-```shell
-dagger api call -m github.com/you/your-module@v0.1.0 <function> ...
+dagger module install github.com/acme/automation/.dagger/modules/build-tools@v0.1.0
+dagger api call -m github.com/acme/automation/.dagger/modules/build-tools@v0.1.0 container workdir
 ```
 
 ## Troubleshooting
 
-- **`dagger init` created a workspace but no module.** `dagger init` sets up the workspace's `dagger.toml`. Install the Python SDK with `dagger module install dagger.io/sdk/python`, scaffold the module with `dagger module init python --name <name>`, and regenerate bindings with `dagger generate`.
-- **`dagger develop` not found.** Regenerate bindings with `dagger generate`.
-- **`init` "didn't write any files."** `init` returns a changeset; review and apply it to write the files into your workspace.
-- **IDE has no autocompletion / `import dagger` unresolved.** The `sdk/` client must be generated and installed into an active `.venv`. Run `dagger generate` and `uv sync` / `uv pip install -e ./sdk -e .`.
-- **A dependency isn't showing up on `dag`.** Add it with `dagger module client add <ref> --sdk=python` from the module directory, then apply the changeset.
-- **Engine/API version mismatch errors after upgrading.** Edit `engineVersion` in `dagger-module.toml`, then run `dagger generate` and commit.
-- **Wrong Python version in the runtime.** Set it with `mod config set --python-version=…` (or `.python-version`) and confirm with `mod config get`.
-- **Secrets leaking or rejected.** Type credential arguments as `dagger.Secret`, not `str`, and pass them via a provider (`env:`, `file:`, …). Dagger scrubs `Secret` values from output.
+- **Missing module files.** `dagger init` initializes a workspace. Use `dagger module init python --name build-tools -y` after installing the SDK to apply the module changeset
+- **Missing function.** Run `dagger generate -y` after editing the public API. Inspect `dagger api functions build-tools` to check the generated schema
+- **Unresolved imports.** Run `uv sync` inside the module. Select that environment in the editor. For a missing dependency, check `dagger module client list --sdk=python` from the same directory
+- **Stale Python lockfile.** Run `uv lock` after editing Python dependencies. Regenerate and commit the updated lockfile
+- **Version mismatch.** Compare the resolved SDK in `dagger.lock` and the scope's `targetVersion` with the running engine. Choose a supported target and regenerate
+- **Wrong Python interpreter.** Check the base image override, `.python-version` and `requires-python`
 
 ## Next steps
 
