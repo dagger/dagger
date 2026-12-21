@@ -141,14 +141,28 @@ func (llm *LLM) WithCompaction(summary string, usage LLMTokenUsage) (*LLM, error
 		}
 	}
 	chunk.end++
-	handoff := &LLMMessage{
-		Role: LLMMessageRoleSummary, position: chunk.end, TokenUsage: &usage,
-		Content: []*LLMContentBlock{{Kind: LLMContentText, Text: summary}},
-	}
+	handoff := handoffMessage(summary)
+	handoff.position = chunk.end
+	handoff.TokenUsage = &usage
 	out := llm.Clone()
 	out.archive = chunk
 	out.Messages = append(append(systems, handoff), retained...)
 	return out, nil
+}
+
+func handoffMessage(summary string) *LLMMessage {
+	return &LLMMessage{
+		Role:    LLMMessageRoleSummary,
+		Content: []*LLMContentBlock{{Kind: LLMContentText, Text: summary}},
+	}
+}
+
+func renderedMessageTokens(messages []*LLMMessage) int64 {
+	var total int64
+	for _, msg := range renderMessagesForModel(messages) {
+		total += msg.estimateTokens()
+	}
+	return total
 }
 
 type llmCompactionConfig struct {
@@ -310,13 +324,9 @@ func (llm *LLM) compact(ctx context.Context, inst dagql.ObjectResult[*LLM], ep *
 	// Reject unusable output even there, without dispatching requested tools.
 	discard := summary == "" || len(res.ToolCalls()) != 0 || estimateTextTokens(len(summary)) > int64(limit)
 	if !discard && automatic {
-		candidate, err := llm.WithCompaction(summary, res.TokenUsage)
-		if err != nil {
-			return inst, err
-		}
-		before := estimateOccupiedContextTokens(renderMessagesForModel(llm.Messages))
-		after := estimateOccupiedContextTokens(renderMessagesForModel(candidate.Messages))
-		discard = after >= before
+		// Only these messages change. Provider usage is the trigger, not
+		// a comparable size: it includes e.g. unchanged tool declarations.
+		discard = renderedMessageTokens([]*LLMMessage{handoffMessage(summary)}) >= renderedMessageTokens(history)
 	}
 	if discard {
 		summary = ""

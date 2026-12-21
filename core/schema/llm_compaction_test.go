@@ -34,15 +34,26 @@ func compactionSeed() []dagql.Selector {
 func compactionReply(w http.ResponseWriter, text, toolID string) {
 	w.Header().Set("Content-Type", "text/event-stream")
 	fmt.Fprint(w, "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"m\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-sonnet-4-6\",\"content\":[],\"usage\":{\"input_tokens\":998,\"output_tokens\":0}}}\n\n")
-	reason := "end_turn"
+	reason, lastBlock := "end_turn", 0
 	if toolID != "" {
-		reason = "tool_use"
-		fmt.Fprintf(w, "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"name\":\"ListServices\",\"id\":%q,\"input\":{}}}\n\n", toolID)
+		reason, lastBlock = "tool_use", 1
+		// A real stretch of work for the handoff to shrink, independent of
+		// request overhead reported by the provider.
+		fmt.Fprintf(w, `event: content_block_start
+data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":%q}}
+
+event: content_block_stop
+data: {"type":"content_block_stop","index":0}
+
+event: content_block_start
+data: {"type":"content_block_start","index":1,"content_block":{"type":"tool_use","name":"ListServices","id":%q,"input":{}}}
+
+`, strings.Repeat("progress ", 40), toolID)
 	} else {
 		fmt.Fprint(w, "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n")
 		fmt.Fprintf(w, "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":%q}}\n\n", text)
 	}
-	fmt.Fprintf(w, "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\nevent: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":%q},\"usage\":{\"output_tokens\":1}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n", reason)
+	fmt.Fprintf(w, "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":%d}\n\nevent: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":%q},\"usage\":{\"output_tokens\":1}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n", lastBlock, reason)
 }
 
 func compactionProvider(t *testing.T, respond func(int, http.ResponseWriter, *http.Request)) (*engine.LLMConfig, *llmAuthSecrets, func() []string) {
@@ -138,6 +149,7 @@ func TestLLMCompaction(t *testing.T) {
 		{"manual", 1001, "compact", true},
 		{"failure", 1000, "step", true},
 		{"nonshrinking", 1000, "loop", true},
+		{"tool overhead", 1000, "step", true},
 		{"unexpected tool", 1000, "loop", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -162,7 +174,11 @@ func TestLLMCompaction(t *testing.T) {
 			prompt := func(text string) dagql.Selector {
 				return dagql.Selector{Field: "withPrompt", Args: []dagql.NamedInput{{Name: "prompt", Value: dagql.String(text)}}}
 			}
-			require.NoError(t, dag.Select(ctx, dag.Root(), &base, append(compactionSeed(), prompt("earlier request 123"), dagql.Selector{Field: "step"})...))
+			earlier := "earlier request 123"
+			if tc.name != "tool overhead" {
+				earlier += strings.Repeat(" detail", 100)
+			}
+			require.NoError(t, dag.Select(ctx, dag.Root(), &base, append(compactionSeed(), prompt(earlier), dagql.Selector{Field: "step"})...))
 			// 999 provider tokens plus one new token, independent of spend.
 			require.NoError(t, dag.Select(ctx, base, &pending, dagql.Selector{Field: "withAutoCompaction", Args: []dagql.NamedInput{
 				{Name: "enabled", Value: dagql.Boolean(tc.name != "disabled")}, {Name: "threshold", Value: dagql.Opt(dagql.Int(tc.threshold))},
@@ -203,6 +219,7 @@ func TestLLMCompaction(t *testing.T) {
 					require.Contains(t, last, "handoff")
 					require.NotContains(t, last, "earlier request 123")
 				} else {
+					require.NotEqual(t, core.LLMMessageRoleSummary, result.Self().Messages[1].Role)
 					require.Contains(t, last, "earlier request 123")
 				}
 			}
