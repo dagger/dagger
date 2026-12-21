@@ -271,6 +271,82 @@ func TestHoldsViewWhoWaited(t *testing.T) {
 	)
 }
 
+// holdsByLengthDump is four paths waiting on the graph lock until 90ms, from
+// 19, 31, 45 and 60ms, behind five holds of kind restore and a part hold too
+// short for a share of the wait:
+//
+//	hold             behind it                                 wait    queued  joined
+//	20-22  restore   the first, which began before it          2ms     2ms
+//	30-40  restore   the first, and the second joining at 31   19ms    10ms    9ms
+//	50-80  restore   the first three, and the fourth joining   110ms   90ms    20ms
+//	85-86  restore   all four, queued                          4ms     4ms
+//	88-89  restore   all four, queued                          4ms     4ms
+//	44-45  part      the first and the second                  2ms     2ms
+//
+// The part hold's 2ms are 1.0% of the 205ms the paths waited. The waits of the
+// second and the fourth path are a writer's: in the table, hold 30-40's joined
+// 9ms, hold 50-80's queued 30ms (the second) and joined 20ms (the fourth), and
+// 2ms of the queued time of each of the holds of 1ms.
+func holdsByLengthDump(t *testing.T) *dumpBuilder {
+	b := newDump(t)
+	for i, start := range []int64{19, 31, 45, 60} {
+		session := uint64(1 + 10*i)
+		b.op(session, 0, "session_phase", "session.serveQuery", "main", "ok", 0, 200)
+		b.call(session+1, session, "Query.waits", "main", 0, 200) // exec op session+2
+		b.lockWaitBehind(session+2, "dagql.egraph", wcprof.HolderReaders, "other", start, 90)
+	}
+	for i, h := range [][2]int64{{20, 22}, {30, 40}, {50, 80}, {85, 86}, {88, 89}} {
+		b.hold(uint64(100+i), 0, "restore", "dagql.egraph", "dagql.(*Cache).CommitValueMerge", h[0], h[1])
+	}
+	b.hold(110, 0, "part", "dagql.egraph", "dagql.(*Cache).settlePart", 44, 45)
+	// The second and the fourth path take the lock for writing as their waits
+	// end: their waits are a writer's, the others' a reader's.
+	b.hold(111, 13, "other", "dagql.egraph", "dagql.(*Cache).other", 90, 91)
+	b.hold(112, 33, "other", "dagql.egraph", "dagql.(*Cache).other", 90, 91)
+	return b
+}
+
+// The holds view tells the holds of each kind that kept the paths waiting for
+// a share of their wait by length, with the time the paths waited behind each
+// length, as queued (the path's wait began before the hold did) and joined
+// (while it lasted), and fits the wait of a hold to its length and to its
+// square.
+func TestHoldsViewTellsTheWaitBehindHoldsByLength(t *testing.T) {
+	b := holdsByLengthDump(t)
+	out := fields(report(t, b.graph(), Options{View: "holds", FromMS: -1, ToMS: -1}))
+	assertContains(t, out,
+		"critical paths of 4 ops matching all ops, 800.00ms summed; 4 segments waiting on dagql.egraph, 205.00ms (25.6% of the paths)",
+		"the holds of each kind that kept the paths waiting for 2% or more of their wait on the lock, by the hold's length.",
+		"restore: 5 holds, the paths waited 139.00ms behind them",
+		// holds, held | on path, wait, queued, its writers, joined, its writers, per hold | queued/ms, joined/ms
+		"1 to 3ms 3 4.00ms | 3 10.00ms 10.00ms 4.00ms 0ns 0ns 3.33ms | 2.50 0.00",
+		"10 to 30ms 1 10.00ms | 1 19.00ms 10.00ms 0ns 9.00ms 9.00ms 19.00ms | 1.00 0.90",
+		"30 to 100ms 1 30.00ms | 1 110.00ms 90.00ms 30.00ms 20.00ms 20.00ms 110.00ms | 3.00 0.67",
+		// Fitted on lengths 2, 10, 30, 1, 1ms and waits 2, 19, 110, 4, 4ms.
+		"over the kind's 5 holds, wait = a·length: a = 3.481 ms per ms, explaining 0.96 of the variance; wait = b·length²: b = 0.1231 ms per ms², explaining 0.99",
+	)
+	if strings.Contains(out, "part: 1 holds, the paths waited") {
+		t.Errorf("a kind with 1.0%% of the wait is told by length:\n%s", out)
+	}
+}
+
+// A window clips the time the paths waited behind a hold and leaves the hold
+// whole, so a report of a window doesn't tell the holds by length. The window
+// here lies inside the 50-80ms hold, which all four paths wait behind for the
+// whole of it.
+func TestHoldsViewLeavesOutTheHoldsByLengthForAWindow(t *testing.T) {
+	b := holdsByLengthDump(t)
+	out := fields(report(t, b.graph(), Options{View: "holds", FromMS: 55, ToMS: 65}))
+	assertContains(t, out,
+		// The first three paths wait the window's 10ms, the fourth its last 5ms.
+		"4 of those segments overlap it, 35.00ms of their time lies inside it",
+		"the holds by length are not told for a window: it clips the time the paths waited behind a hold, not the hold",
+	)
+	if strings.Contains(out, "by the hold's length") || strings.Contains(out, "per hold") || strings.Contains(out, "wait = a·length") {
+		t.Errorf("a window's report tells the holds by length:\n%s", out)
+	}
+}
+
 // With -holds, critpath attributes a wait on the lock to the kind of work of
 // the holds it waited behind, and says so on the path.
 func TestCritpathSplitsLockWaitsByHold(t *testing.T) {

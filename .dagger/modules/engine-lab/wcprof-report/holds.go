@@ -562,8 +562,10 @@ func holdsView(o *out, g *Graph, opts Options) error {
 		noHold   int64
 		noHoldBy = map[string]int64{}
 		// pathWait is, per hold that kept a path waiting, the time the paths
-		// waited behind it.
-		pathWait = map[*Hold]int64{}
+		// waited behind it, and waitParts how that time divides by when each
+		// path's wait began and by what it waited for.
+		pathWait  = map[*Hold]int64{}
+		waitParts = map[*Hold]*holdWaitParts{}
 	)
 	shape := noHoldShape{windowed: windowed}
 	account := newNoWriteAccount(g, split)
@@ -591,6 +593,12 @@ func holdsView(o *out, g *Graph, opts Options) error {
 			a.pathWait += ns
 			a.onPath[h] = true
 			pathWait[h] += ns
+			parts := waitParts[h]
+			if parts == nil {
+				parts = &holdWaitParts{}
+				waitParts[h] = parts
+			}
+			parts.add(ns, s.via.Start < h.Start, split.tookAsWaitEnded(s.via))
 		})
 	}
 
@@ -613,6 +621,7 @@ func holdsView(o *out, g *Graph, opts Options) error {
 	for _, k := range sortedKeysByValue(noHoldBy) {
 		o.printf("    %-38s %10s %5.1f%%", k, fmtDur(noHoldBy[k]), pct(noHoldBy[k], segTotal))
 	}
+	printHoldLengths(o, ordered, holds, pathWait, waitParts, segTotal, windowed)
 	if noHold > 0 {
 		o.printf("")
 		shape.print(o, noHold)
