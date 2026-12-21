@@ -148,4 +148,18 @@ When Dagger detects that a coding agent is running `dagger workspace migrate` or
 
 Read `.dagger/migration-report.md` if present. Check module names, dependency paths and settings against the original configuration. If migration rejects custom SDK configuration, record those settings and look up their equivalents in the [SDK reference](../reference/sdks/index.mdx) before removing them from `dagger.json`.
 
-The example above shows the manifest immediately after conversion. [Check the module layout](./modules/layout.mdx) before generating code. An SDK can replace the runtime and change the API target during generation.
+## Find official modules for the project
+
+Before porting a custom module, check whether an [official module](../reference/modules/index.mdx) already handles the same work. Dagger 1.0 workspaces can run checks and generators from several modules together, so a project can keep its custom build steps and use an official module for testing or linting.
+
+From the workspace root, ask Dagger to recommend modules for the tools it detects in the project:
+
+```shell
+dagger module recommend
+```
+
+Select which modules to install. In non-interactive mode, the command prints install commands instead. It skips modules already installed.
+
+For example, if a custom module runs `go test ./...`, try the [Go module](../reference/modules/go.mdx). It groups selected tests into one `go test` invocation per package and shows each test as a separate span in the Dagger terminal UI and Dagger Cloud. To save time during development, run just the package or test under investigation.
+
+Compare the new checks with the ones they replace before removing custom code. For any local modules the project keeps, [check the module layout](./modules/layout.mdx) before generating code. An SDK can replace the runtime and change the API target during generation.
