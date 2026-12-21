@@ -158,7 +158,11 @@ func TestHoldStackIsBounded(t *testing.T) {
 	var mu RWMutex
 	recurse(3*holdFrames, &mu)
 	mu.Unlock()
-	for _, h := range holdsOf(r) {
+	holds := holdsOf(r)
+	if len(holds) != 1 {
+		t.Fatalf("recorded %d holds, want 1", len(holds))
+	}
+	for _, h := range holds {
 		stack := r.strings.snapshot()[h.MetaID]
 		if got := strings.Count(stack, " < ") + 1; got != holdFrames {
 			t.Fatalf("stack %q names %d functions, want %d", stack, got, holdFrames)
@@ -187,6 +191,64 @@ func TestNoRecorderBeginsNoHold(t *testing.T) {
 			t.Fatalf("%s began a hold with no recorder", name)
 		}
 		mu.Unlock()
+	}
+}
+
+// Turning engine-global recording off (DisableGlobal) keeps the recorder to be
+// dumped, but takes no more holds in: a hold that began before it is still
+// recorded when it ends, a take that no recorded flow makes after it records
+// nothing, and a take by a flow that is still recorded records its hold, as
+// its ops and waits are. A take with no context is recorded while global
+// recording is on.
+func TestHoldsAreRecordedOnlyWhileRecording(t *testing.T) {
+	r := withTestRecorder(t, 0)
+	bg := context.Background()
+	var mu, began, after, flow, marked RWMutex
+
+	// A take that began recording, and the recording turned off during it.
+	WriteLockAs(bg, &began, "test.mu", testHolder)
+	DisableGlobal()
+	began.Unlock()
+	if holds := holdsOf(r); len(holds) != 1 {
+		t.Fatalf("a hold begun before the recording went off: recorded %d holds, want 1", len(holds))
+	}
+
+	// New takes that no recorded flow makes record nothing, however they take
+	// the lock.
+	for name, take := range map[string]func(){
+		"Lock":        func() { mu.Lock() },
+		"TryLock":     func() { mu.TryLock() },
+		"WriteLock":   func() { WriteLock(bg, &mu, "test.mu") },
+		"WriteLockAs": func() { WriteLockAs(bg, &mu, "test.mu", testHolder) },
+	} {
+		take()
+		if mu.hold.r != nil {
+			t.Fatalf("%s began a hold with recording off", name)
+		}
+		mu.Unlock()
+	}
+	WriteLockAs(bg, &after, "test.mu", testHolder)
+	after.Unlock()
+	if holds := holdsOf(r); len(holds) != 1 {
+		t.Fatalf("takes after the recording went off: %d holds recorded, want only the earlier 1", len(holds))
+	}
+
+	// A flow that is still recorded (its context carries a recorded op, or the
+	// mark of a profiled session) records its holds.
+	WriteLockAs(ContextWithOpID(bg, 7), &flow, "test.mu", testHolder)
+	flow.Unlock()
+	WriteLockAs(ContextWithProfiling(bg), &marked, "test.mu", testHolder)
+	marked.Unlock()
+	if holds := holdsOf(r); len(holds) != 3 {
+		t.Fatalf("holds of recorded flows: %d recorded, want 3 in all", len(holds))
+	}
+
+	// With recording on again, a take with no context is recorded.
+	EnableGlobal()
+	mu.Lock()
+	mu.Unlock() //nolint:staticcheck // SA2001: a take with no context, recorded as a hold of its own.
+	if holds := holdsOf(r); len(holds) != 4 {
+		t.Fatalf("a take with no context while recording: %d recorded, want 4 in all", len(holds))
 	}
 }
 

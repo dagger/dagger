@@ -142,7 +142,8 @@ type DumpEvent struct {
 	// HolderID the hold that took it for writing (a DumpTypeHold event's
 	// OpID, which names the op and the code that took it),
 	// HolderUnknown when it was released or changed hands as the wait read
-	// it, or HolderReaders when it was held for reading; and HolderSinceNS
+	// it, or its take wasn't recorded, or HolderReaders when it was held
+	// for reading; and HolderSinceNS
 	// when the holder took it, 0 for readers or when not known. Only locks
 	// of type RWMutex have a holder: a wait on another lock has none. A
 	// lock caught between a release and the next taker's making itself the

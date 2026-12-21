@@ -69,9 +69,9 @@ type RWMutex struct {
 	// that reads it before and after its wait tells from the count whether
 	// a writer let it in, and from the kind which.
 	released atomic.Uint64
-	// hold is the record of the hold of m for writing now begun, while a
-	// recorder is active (begin). Only the writer that holds m reads or
-	// writes it.
+	// hold is the record of the hold of m for writing now begun, when the
+	// take is recorded (begin). Only the writer that holds m reads or writes
+	// it.
 	hold holdState
 	// holds, when set, sees each hold of m for writing as it ends
 	// (ObserveHolds). heldAt is when the writer that holds m took it, by
@@ -473,7 +473,7 @@ func (m *RWMutex) readerLeaving() {
 }
 
 // ObserveMarks calls f, in the acquiring goroutine, with the op each
-// exclusive acquisition of m takes it as while a recorder is active
+// exclusive acquisition of m takes it as while the acquisition is recorded
 // (HolderUnknown when the acquisition's context names none), and the kind of
 // work it named (WriteLockAs), until the returned stop is called; for tests,
 // which can tell from f's caller which code took m and whether it named its

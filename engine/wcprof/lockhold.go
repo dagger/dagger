@@ -7,11 +7,16 @@ import (
 	"sync"
 )
 
-// While a recorder is active, every hold of an RWMutex for writing is
-// recorded as an event of its own (EventTypeHold): when it was taken and
-// released, the op of the context that took it, the kind of work it named,
-// and the code that took it, as the names of the functions of its stack.
-// A wait on the lock names the hold that kept it out, by the hold's ID.
+// While recording is on, every hold of an RWMutex for writing is recorded as
+// an event of its own (EventTypeHold): when it was taken and released, the
+// op of the context that took it, the kind of work it named, and the code
+// that took it, as the names of the functions of its stack. A wait on the lock
+// names the hold that kept it out, by the hold's ID. A take is recorded when
+// work under its context would be (recorderFor); a take with no context, as
+// Lock has none, is recorded while engine-global recording is on, which is
+// when the work that waits for it is recorded. Once recording is turned off
+// (DisableGlobal) the recorder is kept to be dumped, and it takes in no more
+// holds, but for those of flows that are still being recorded.
 //
 // A take looks up what it records of itself before it takes the lock
 // (takeIntentFor), and a release appends the records after it has let the
@@ -85,7 +90,7 @@ func describeStack(pcs holdStack) string {
 }
 
 // takeIntent is what a take of an RWMutex for writing knows about itself
-// before it takes the lock: nothing, when no recorder is active.
+// before it takes the lock: nothing, when the take isn't recorded.
 type takeIntent struct {
 	r *Recorder
 	// taker is the op of the context that takes the lock, 0 for none.
@@ -95,15 +100,30 @@ type takeIntent struct {
 	stack, ident, class uint32
 }
 
-// takeIntentFor looks up, while a recorder is active, what a take records of
-// itself: its stack, from the caller of the function that calls
+// recorderForTake is the recorder a take of an RWMutex for writing records
+// its hold in, nil when the take isn't recorded. A take with a context is
+// recorded as work under that context is; a take with none (ctx nil) is
+// recorded while engine-global recording is on, because that is what records
+// the work that waits behind it.
+func recorderForTake(ctx context.Context) *Recorder {
+	if ctx != nil {
+		return recorderFor(ctx)
+	}
+	if r := global.Load(); r != nil && globalOn.Load() {
+		return r
+	}
+	return nil
+}
+
+// takeIntentFor looks up, while the take is recorded (recorderForTake), what
+// it records of itself: its stack, from the caller of the function that calls
 // takeIntentFor (the exported function that takes the lock) up, leaving out
 // skip more frames above it; its ident and kind of work, interned; and the
-// op of ctx. With no recorder it looks nothing up, and ctx may be nil. It
-// must be called by the exported function that takes the lock, as its first
-// step, so that the stack starts at that function's caller.
+// op of ctx. When the take isn't recorded it looks nothing up, and ctx may be
+// nil. It must be called by the exported function that takes the lock, as its
+// first step, so that the stack starts at that function's caller.
 func takeIntentFor(ctx context.Context, ident string, kind LockHolder, skip int) takeIntent {
-	r := global.Load()
+	r := recorderForTake(ctx)
 	if r == nil {
 		return takeIntent{}
 	}

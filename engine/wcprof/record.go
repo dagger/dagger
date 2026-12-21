@@ -449,9 +449,9 @@ func LockHolderOf(ctx context.Context) (LockHolder, bool) {
 
 // WriteLockAs acquires m for writing as kind of work, so that a waiter it
 // keeps out can tell what it waited behind, and returns how long it waited
-// and the kind of the writer that let it in, as ReadLockWaited does. While a
-// recorder is active, the hold is recorded as an event naming the op of ctx,
-// the kind, and the code that took the lock (see RWMutex).
+// and the kind of the writer that let it in, as ReadLockWaited does. While
+// work under ctx is recorded, the hold is recorded as an event naming the op
+// of ctx, the kind, and the code that took the lock (see RWMutex).
 func WriteLockAs(ctx context.Context, m *RWMutex, ident string, kind LockHolder) LockWait {
 	return m.writeTake(ctx, ident, kind, takeIntentFor(ctx, ident, kind, 0))
 }

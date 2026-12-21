@@ -49,7 +49,13 @@ type lockMark struct {
 // lockTakes is lockTakers with each take's kind of work.
 func lockTakes(t *testing.T, c *Cache) func() map[string][]lockMark {
 	t.Helper()
-	wcprof.EnsureRecorder()
+	// A take is recorded, and so observed, only while the recording is on or
+	// its context carries a recorded op: most of these tests' contexts carry
+	// none.
+	if !wcprof.GloballyEnabled() {
+		wcprof.EnableGlobal()
+		t.Cleanup(wcprof.DisableGlobal)
+	}
 	var mu sync.Mutex
 	takes := map[string][]lockMark{}
 	stop := c.egraphMu.ObserveMarks(func(holder uint64, kind wcprof.LockHolder) {

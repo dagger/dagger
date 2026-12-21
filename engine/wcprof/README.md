@@ -48,8 +48,12 @@ Event types, written by hooks at the engine's blocking choke points:
   overlap it, and a wait ends where its own hold begins. A taker records its
   hold and its own wait after it has let the lock go, so the records cost the
   lock's waiters only two reads of the clock, an id and a copy of the hold's
-  state. A hold still held at the dump isn't in it. With no recorder, a take
-  keeps nothing and looks nothing up.
+  state. A hold still held at the dump isn't in it. A take is recorded when
+  work under its context would be (a take with no context, as `Lock` has,
+  while engine-global recording is on); once global recording is turned off,
+  the recorder keeps its buffer for dumping and records the holds of flows
+  that are still recorded, no others. A take that isn't recorded keeps
+  nothing and looks nothing up.
 
 Current hook points:
 
