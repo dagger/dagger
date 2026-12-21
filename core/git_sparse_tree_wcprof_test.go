@@ -137,12 +137,14 @@ func TestSharedGitSparseTreeBuildOutcomesRecorded(t *testing.T) {
 	}
 }
 
-// A session that takes a build over from a removed session records it: the
-// build op of the session that ran the build the second time says so.
+// Of the sessions that wait for a build whose session is removed, the one that
+// runs the build again records the takeover, and the one that joins its run
+// doesn't: the build op of each records what its session did, and the takeover
+// is one run.
 func TestSharedGitSparseTreeTakeoverRecorded(t *testing.T) {
 	env := newSparseShareEnv(t)
-	a, b := env.session(t, "a"), env.session(t, "b")
-	aOp, bOp := a.profile(t), b.profile(t)
+	a, b, c := env.session(t, "a"), env.session(t, "b"), env.session(t, "c")
+	aOp, bOp, cOp := a.profile(t), b.profile(t), c.profile(t)
 	aBuild := env.newBuild("from a")
 	aBuild.fail = func(ctx context.Context) error {
 		if scope, ok := engine.ClientScopeFromContext(ctx); ok && scope.Lease().SessionClosed() {
@@ -150,26 +152,45 @@ func TestSharedGitSparseTreeTakeoverRecorded(t *testing.T) {
 		}
 		return nil
 	}
-	bBuild := env.newBuild("from b")
+	bBuild, cBuild := env.newBuild("from b"), env.newBuild("from c")
 	close(bBuild.proceed)
+	close(cBuild.proceed)
 
 	aResult := a.ask(env, "key", aBuild)
 	awaitBuildWritten(t, aBuild, aResult)
 	bResult := b.ask(env, "key", bBuild)
-	awaitSharedBuildWaiters(t, 2)
+	cResult := c.ask(env, "key", cBuild)
+	awaitSharedBuildWaiters(t, 3)
 	a.remove()
 	a.cancel()
 	require.Error(t, (<-aResult).err)
 	a.endCall()
 	close(aBuild.proceed)
 	require.NoError(t, (<-bResult).err)
-	require.EqualValues(t, 1, bBuild.runs.Load(), "the waiting session took the build over")
+	require.NoError(t, (<-cResult).err)
+	require.EqualValues(t, 1, bBuild.runs.Load()+cBuild.runs.Load(), "one waiting session took the build over, and the other joined its run")
 
 	p := readSparseBuildProfile(t)
-	aRecorded, bRecorded := p.onlyBuildOp(t, aOp), p.onlyBuildOp(t, bOp)
+	aRecorded, bRecorded, cRecorded := p.onlyBuildOp(t, aOp), p.onlyBuildOp(t, bOp), p.onlyBuildOp(t, cOp)
 	require.Contains(t, []string{wcprof.OutcomeCanceled.String(), wcprof.OutcomeError.String()}, aRecorded.Outcome, "the session that gave up didn't finish the build")
-	require.Equal(t, wcprof.OutcomeExecuted.String(), bRecorded.Outcome, "the session ran the build it took over")
-	require.Equal(t, []string{"takeover"}, p.factsOf(bRecorded.OpID))
 	require.Empty(t, p.factsOf(aRecorded.OpID))
+
+	var executed, others []wcprof.DumpEvent
+	for _, recorded := range []wcprof.DumpEvent{bRecorded, cRecorded} {
+		if recorded.Outcome == wcprof.OutcomeExecuted.String() {
+			executed = append(executed, recorded)
+		} else {
+			others = append(others, recorded)
+		}
+	}
+	require.Len(t, executed, 1, "one waiting session ran the build it took over")
+	require.Equal(t, []string{"takeover"}, p.factsOf(executed[0].OpID))
+	require.Len(t, others, 1)
+	require.Contains(t, []string{wcprof.OutcomeJoined.String(), wcprof.OutcomeHit.String()}, others[0].Outcome)
+	require.Empty(t, p.factsOf(others[0].OpID), "the session that joined the run took nothing over")
+
+	runs := len(p.opsUnder(bRecorded.OpID, "git.sparse.run.tree")) + len(p.opsUnder(cRecorded.OpID, "git.sparse.run.tree"))
+	require.Equal(t, 1, runs, "the takeover is one run of the build")
 	require.NoError(t, env.cache.ReleaseSession(t.Context(), "b"))
+	require.NoError(t, env.cache.ReleaseSession(t.Context(), "c"))
 }
