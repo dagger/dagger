@@ -59,6 +59,7 @@
 ["","git-sha",["github.com/dagger/alpine","refs/heads/main"],"ff6a5f4c28364912d92c00e682dd0bf19f524ef9"]
 ["","git-sha",["github.com/dagger/dagger","HEAD"],"ceb5689f9f98b7148f4c4d370d6f1ca50ee9f41a"]
 ["","git-sha",["github.com/dagger/dagger","refs/heads/main"],"717589c9ccacbba7d3cf902647aa5c9ca68085e8"]
+["","git-sha",["github.com/dagger/dagger","v1.0.0"],"022b29eceb53e33a031599ce4e5e5b32574b9cb9"]
 ["","git-sha",["github.com/dagger/dagger","v1.0.0-beta.13"],"6bf59d50654ce9244ebeee1cc090b7dce3fe3083"]
 ["","git-sha",["github.com/dagger/dagger","v1.0.0-beta.14"],"06660c3cde2d9da65d8b009531efd04cfc5578ed"]
 ["","git-sha",["github.com/dagger/dagger","v1.0.0-beta.16"],"2d95ef98b6824c5aaca4a43eb172c9a057c18619"]

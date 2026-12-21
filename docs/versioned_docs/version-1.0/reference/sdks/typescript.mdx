@@ -1,0 +1,1035 @@
+---
+title: "TypeScript SDK"
+slug: /reference/sdks/typescript
+description: "Write Dagger modules in TypeScript with Node, Bun or Deno. Define functions, call dependencies, regenerate the entrypoint, run checks and release a module."
+---
+
+# TypeScript SDK
+
+The TypeScript SDK exposes decorated classes and methods as a Dagger API.
+Import `dag` and core types from `@dagger.io/core`, decorators from
+`@dagger.io/module` and each module dependency from its own package.
+
+See the [SDKs overview](./index.mdx) for the development workflow and
+[Client libraries](../client-libraries/index.mdx) for calling Dagger from a standalone program.
+
+## Create a module
+
+Run these commands at the root of a Git repository with the Dagger CLI and
+a compatible engine. Dagger runs the JavaScript toolchain in containers.
+Local Node and a package manager are only needed for tasks such as editor
+completion and type-checking.
+
+```shell
+dagger module install dagger.io/sdk/typescript
+dagger module init typescript --name build-tools -y
+```
+
+Install uses the active `dagger.toml` or creates one at the workspace root.
+To create the configuration in a subdirectory instead, run install there with
+`--here`. The examples start with a new root configuration.
+
+This guide covers TypeScript SDK v1.7.0 with the Dagger CLI and engine at
+v1.0.0-beta.34. A later unversioned install can resolve a newer SDK.
+To install v1.7.0 exactly, [pin the SDK release](#engine-version).
+
+Init returns a [changeset](../../using/generating.mdx) with the starter,
+generated files and workspace edits. Use `-y` (`--auto-apply`) to write the
+changes without prompting, including in scripts. Omit it for interactive
+review or pass `--no-apply` for a preview. When the CLI detects a coding
+agent, init requires an explicit choice.
+
+Dagger registers the module directory as a TypeScript scope. The SDK
+generates the module and its dependency clients together in that directory.
+With `--name build-tools` and no `--path`, Dagger installs the module
+without making it the workspace main.
+
+```toml title="dagger.toml"
+# Dagger workspace configuration
+# Install modules with: dagger module install <module>
+# Example:
+#   dagger module install dagger.io/linux/wolfi
+
+[modules]
+
+[modules.typescript-sdk]
+source = "dagger.io/sdk/typescript"
+
+[sdks.typescript]
+module = "typescript-sdk"
+
+[modules.build-tools]
+source = ".dagger/modules/build-tools"
+
+[sdks.typescript.scopes.".dagger/modules/build-tools"]
+is-module = true
+name = "build-tools"
+```
+
+| Init option | Effect |
+|---|---|
+| `--name build-tools` | Create `.dagger/modules/build-tools` beside the active `dagger.toml` |
+| Neither `--name` nor `--path` | Infer `<project>-dev` from the configuration directory or workspace root, install it and select it as main. If a main already exists, pass a name |
+| `--path ./tools` | Create a scope at the given path relative to the current directory. The directory supplies the name unless specified. A custom path skips installation by default |
+| `--install` or `--install=false` | Install even with a custom path, or skip installation at the default path |
+| `--main` or `--main=false` | Install and select as main, or suppress main selection. `--main` conflicts with `--install=false` |
+| `--template empty` | Start with a bare exported `@object()` class. The `default` template includes a constructor and a container function |
+
+Run `dagger module init typescript --help` for the installed SDK's settings,
+including [runtime options](#runtimes-and-package-managers).
+
+### File layout
+
+Init includes generation. The default Node module has eight files.
+
+```text
+.
+├── dagger.toml                          # workspace configuration
+├── dagger.lock                          # workspace pins for Git refs and images
+└── .dagger/modules/build-tools/
+    ├── dagger-module.toml               # SDK-managed module manifest
+    ├── package.json                     # npm package manifest
+    ├── tsconfig.json                    # TypeScript compiler settings
+    ├── src/
+    │   └── index.ts                     # starter source to edit
+    ├── clients/
+    │   └── loader.gen.ts                # generated loader for core object IDs
+    └── entrypoint/
+        ├── dang.toml                    # generated language and API versions
+        ├── main.dang                    # generated schema and runtime instructions
+        └── __dagger.dispatch.ts         # generated TypeScript dispatcher
+```
+
+```toml title="dagger-module.toml"
+name = "build-tools"
+
+[entrypoint]
+kind = "dang"
+source = "./entrypoint"
+```
+
+The engine loads `entrypoint/main.dang` to discover the API. For a call,
+the entrypoint installs dependencies in a container, bundles the dispatcher
+with esbuild and runs it with Node. The dispatcher loads the module classes,
+restores object state and invokes the requested constructor or method.
+
+Init uses the running engine's release for `@dagger.io/core` when the
+matching package is available on npm. Otherwise it uses the
+[SDK bundle target](#engine-version). The files below show the fallback
+to beta.33 when npm has no core package for the beta.34 engine.
+
+```json title="package.json"
+{
+  "type": "module",
+  "dependencies": {
+    "@dagger.io/connect": "1.0.0-beta.5",
+    "@dagger.io/core": ">=1.0.0-beta.33 <1.0.0-beta.34",
+    "@dagger.io/module": "1.0.0-beta.5",
+    "@dagger.io/session": "1.0.0-beta.5",
+    "@dagger.io/telemetry": "1.0.0-beta.5",
+    "typescript": "5.9.3"
+  },
+  "devDependencies": {
+    "@types/node": "^24"
+  }
+}
+```
+
+```json title="tsconfig.json"
+{
+  "compilerOptions": {
+    "experimentalDecorators": true,
+    "target": "ES2022",
+    "module": "ESNext",
+    "moduleResolution": "Bundler"
+  }
+}
+```
+
+`@dagger.io/session`, `@dagger.io/connect` and `@dagger.io/telemetry`
+support the generated code. The packages resolve through the package manager.
+Init creates neither `node_modules/` nor a package-manager lockfile.
+
+Commit the whole tree above, including `dagger.lock`. Commit the package-manager
+lockfile when created and any generated dependency packages under `clients/`.
+Ignore `node_modules/`. Add that pattern to the repository's `.gitignore`
+before a local install.
+
+## Define objects and functions
+
+The main object is the exported class named for the module, `BuildTools`
+for `build-tools`. The default starter is ready to call.
+
+```typescript title="src/index.ts"
+import { dag, Workspace, Directory, Container } from "@dagger.io/core"
+import { object, func } from "@dagger.io/module"
+
+@object()
+export class BuildTools {
+  /** Image the build runs on. */
+  @func()
+  baseImageAddress: string
+
+  source: Directory
+
+  constructor(
+    ws: Workspace,
+    baseImageAddress = "alpine:3.21",
+  ) {
+    this.source = ws.directory("/", {
+      exclude: ["**/node_modules", "**/.git", "**/dist", "**/.dagger"],
+    })
+    this.baseImageAddress = baseImageAddress
+  }
+
+  /** A container with the source mounted, ready to build on. */
+  @func()
+  container(): Container {
+    return dag
+      .container()
+      .from(this.baseImageAddress)
+      .withDirectory("/src", this.source)
+      .withWorkdir("/src")
+  }
+}
+```
+
+`@object()` registers a class. `@func()` exposes a method or a readable field.
+The undecorated `source` field holds internal state. Function and argument
+names use kebab case on the CLI.
+
+```shell
+dagger api call build-tools container with-exec --args=pwd stdout
+dagger api call build-tools --base-image-address=alpine:3.22 base-image-address
+dagger -m ./.dagger/modules/build-tools api call container workdir
+```
+
+The first command prints `/src`. The second overrides the constructor default.
+The third loads the module by path for one call. For a workspace main, omit
+the installed name.
+
+Each complete `src/index.ts` below is an alternative to the starter.
+Run `dagger generate -y` from the workspace root after changing the API,
+before type-checking or calling it. Commands start at the workspace root
+unless shown otherwise.
+
+### The constructor
+
+Constructor arguments configure the object before a method runs.
+Dagger supplies `ws: Workspace` automatically. The literal default makes
+`baseImageAddress` optional. This image is the base of the container
+returned by `container`. The SDK's `--base-image` setting controls the
+separate container that runs the TypeScript code.
+
+### Workspace inputs
+
+Use `Workspace` to read project files on demand. Absolute paths start
+at the workspace root. Relative paths start at the workspace working directory.
+
+| Expression | Result |
+|---|---|
+| `ws.directory("/", { include: ["src/**"], gitignore: true })` | A filtered `Directory`. Use `exclude` as in the starter to leave out build output and caches |
+| `ws.file("package.json")` | A `File` in the working directory |
+| `await ws.findUp("package.json", { from: "src" })` | The absolute workspace path of the first match walking toward the root. Handle a missing match before using the path |
+
+A workspace read supplies input to a function. Code that the module imports,
+including relative imports from sibling directories, is part of the module's
+own build. Regenerate after changing those imports.
+
+## Arguments and return values
+
+Function parameters become API arguments. Return a Dagger object directly
+for a lazy result or use `Promise<T>` for asynchronous work.
+
+| TypeScript | [Dagger API](../api/index.mdx) |
+|---|---|
+| `string`, `boolean` | `String`, `Boolean` |
+| `number`, `float` | `Int`, `Float` respectively. Import `float` from `@dagger.io/core` |
+| `T[]` | List of the corresponding type |
+| `Directory`, `File`, `Container`, `Service`, `Secret`, `Workspace` | Core objects from `@dagger.io/core` |
+| `void` or `Promise<void>` | `Void` |
+| An `@object()` class | Module object |
+| A string `enum` with explicit member values | Enum |
+
+### Documenting arguments and functions
+
+Place JSDoc above the method and each parameter. The SDK includes these
+descriptions in the schema. Inspect them with `dagger api call build-tools report --help`
+for the example below.
+
+### Defaults and optional arguments
+
+Use a literal default such as `name = "team"` for a value callers can omit.
+A parameter such as `title?: string` can be omitted without supplying a default.
+Use `title ?? "Scan"` to choose a fallback inside the function.
+
+### Nullability
+
+A union with `null` such as `title: string | null` also makes an argument
+optional. Check for a missing value before using it. An ordinary required
+argument such as `severity: Severity` has to be supplied.
+
+### Enums
+
+Declare explicit values for enum members. In the example below, the CLI
+accepts `HIGH` and `LOW` for `--severity`. An invalid value produces an
+error listing the allowed choices.
+
+### Custom object types
+
+Use a second decorated class to return related values together.
+Dagger prefixes the result type with the
+module name in the schema, here `BuildToolsReport`. Keep class names unique
+and avoid names of core types.
+
+```typescript title="src/index.ts"
+import { dag, File, float } from "@dagger.io/core"
+import { func, object } from "@dagger.io/module"
+
+export enum Severity {
+  Low = "LOW",
+  High = "HIGH",
+}
+
+@object()
+export class Report {
+  @func()
+  file: File
+
+  @func()
+  version: string
+
+  constructor(file: File, version: string) {
+    this.file = file
+    this.version = version
+  }
+}
+
+@object()
+export class BuildTools {
+  /** Create a report with a minimum severity. */
+  @func()
+  report(
+    /** Lowest severity to include. */
+    severity: Severity,
+    /** Optional title. */
+    title?: string,
+  ): Report {
+    const text = (title ?? "Scan") + ": " + severity
+    return new Report(dag.directory().withNewFile("report.txt", text).file("report.txt"), "1.0")
+  }
+
+  /** Calculate the fraction of tests that passed. */
+  @func()
+  ratio(passed: number, total: number): float {
+    return total === 0 ? 0 : passed / total
+  }
+}
+```
+
+```shell
+dagger api call build-tools report --severity=HIGH file contents
+dagger api call build-tools ratio --passed=1 --total=2
+```
+
+### Interfaces
+
+Use an interface to accept an object from another module by the functions
+it exposes. Model remote calls as functions returning promises.
+
+```typescript title="src/index.ts"
+import { func, object } from "@dagger.io/module"
+
+export interface Formatter {
+  format: (text: string) => Promise<string>
+}
+
+@object()
+export class BuildTools {
+  /** Format a message with the caller's formatter. */
+  @func()
+  render(formatter: Formatter, text: string): Promise<string> {
+    return formatter.format(text)
+  }
+}
+```
+
+The CLI skips functions with interface arguments. Call `render` from
+another module. If the caller gets `formatter` from a separate generated
+client, run `await formatter.id()` first to load that dependency into
+the session. Then pass the object to `buildTools().render(formatter, text)`.
+
+Returning an interface requires an object with an engine ID, such as an
+object from a generated client or an interface argument passed through
+from the caller.
+
+## Core Dagger types
+
+`dag` provides the core API inside the module's active session. Builder
+methods return new objects. A caller can extend the lazy result of `build`
+before requesting its output. Operations such as `stdout`, `contents` and
+`sync` evaluate the work needed for the result.
+
+```typescript title="src/index.ts"
+import { dag, Container, Directory, File, Secret, Workspace } from "@dagger.io/core"
+import { argument, func, object } from "@dagger.io/module"
+
+@object()
+export class BuildTools {
+  /** Build an npm project. */
+  @func()
+  build(
+    /** Project containing package-lock.json and a build script. */
+    @argument({ ignore: ["**/node_modules", "**/.git", "**/.dagger"] })
+    source: Directory,
+  ): Container {
+    return dag.container().from("node:24-alpine")
+      .withDirectory("/app", source)
+      .withWorkdir("/app")
+      .withExec(["npm", "ci"])
+      .withExec(["npm", "run", "build"])
+  }
+
+  /** Read two reports concurrently. */
+  @func()
+  reports(first: File, second: File): Promise<string[]> {
+    return Promise.all([first.contents(), second.contents()])
+  }
+
+  /** Check that the deployment token has a value. */
+  @func()
+  async verifyToken(token: Secret): Promise<void> {
+    await dag.container().from("alpine:3.21")
+      .withSecretVariable("DEPLOY_TOKEN", token)
+      .withExec(["sh", "-c", 'test -n "$DEPLOY_TOKEN"'])
+      .sync()
+  }
+
+  /** Locate the nearest package manifest. */
+  @func()
+  async manifest(ws: Workspace): Promise<string> {
+    const path = await ws.findUp("package.json")
+    return path ? ws.file(path).contents() : "No package.json"
+  }
+
+  /** Read the current time on each call. */
+  @func({ cache: "never" })
+  timestamp(): string {
+    return new Date().toISOString()
+  }
+}
+```
+
+### Containers and files
+
+For a project with a `package-lock.json` and a `build` script, call the
+function with the project directory. Requesting `stdout` runs the build.
+
+```shell
+dagger api call build-tools build --source=. stdout
+```
+
+Use `container.file(path)` or `container.directory(path)` to return build
+artifacts. A function that publishes an image can return the promise from
+`container.publish(address)`. Publishing writes to a registry.
+
+### Secrets
+
+Accept a `Secret` and pass it to `withSecretVariable`. Avoid returning or
+printing the value. The caller can supply a secret from the environment,
+a file or a command.
+
+Keep the token file outside the workspace. The starter copies workspace
+files into `/src` and `build --source=.` copies project files into `/app`.
+By default, `ws.directory` includes files listed in `.gitignore`.
+Passing the token as a `Secret` doesn't protect a separate file copy,
+which Dagger can cache as plaintext.
+
+```shell
+dagger api call build-tools verify-token --token=env://DEPLOY_TOKEN
+dagger api call build-tools verify-token --token="file://$HOME/.config/build-tools/token.txt"
+dagger api call build-tools verify-token --token="cmd://gh auth token"
+```
+
+### Services
+
+Call `asService` on a container to run it alongside another container.
+Use `withServiceBinding` to give it a hostname on the client's network.
+See the [HTTP service and integration check](#up-services) for both calls.
+
+### Concurrency
+
+`reports` starts both reads before waiting for either. `Promise.all`
+preserves the argument order and rejects if a read fails.
+
+## Module dependencies
+
+Run client commands in the module directory. The parentheses keep the
+working directory change local to this block.
+
+```shell
+(
+  cd .dagger/modules/build-tools
+  dagger module client scope --sdk=typescript
+  dagger module client add github.com/shykes/daggerverse/hello@v0.3.0 --sdk=typescript -y
+  dagger module client list --sdk=typescript
+)
+```
+
+Use a module address such as `github.com/shykes/daggerverse/hello@v0.3.0`
+or an explicit local path such as `../api`. A version can be a tag, branch
+or commit. An installed name alone is insufficient. `add` selects the
+deepest enclosing scope. Use `--sdk=typescript` to consider only TypeScript
+scopes. Specify the SDK when several share the deepest scope.
+
+The `.dagger/modules/build-tools` scope in `dagger.toml` gains
+`clients = ["github.com/shykes/daggerverse/hello@v0.3.0"]`. Dagger records
+the resolved revision in `dagger.lock`. The SDK creates `clients/hello/package.json`
+and `clients/hello/hello.gen.ts`. It adds `"@dagger.io/hello": "file:./clients/hello"`
+to the module's `package.json`. The generated client loads its dependency
+into the session on demand. The module manifest keeps its Dang entrypoint.
+
+Import the generated `hello` constructor. The first `hello()` returns the
+dependency's main object. Its `hello` method takes an options object.
+
+```typescript title="src/index.ts"
+import { hello } from "@dagger.io/hello"
+import { func, object } from "@dagger.io/module"
+
+@object()
+export class BuildTools {
+  /** Ask the hello module for a greeting. */
+  @func()
+  greet(name = "team"): Promise<string> {
+    return hello().hello({ name })
+  }
+}
+```
+
+```shell
+dagger generate -y
+dagger api call build-tools greet
+```
+
+The call returns `hello, team!`. For local type-checking, refresh the
+[installed packages](#editor-type-resolution) after changing clients.
+
+### Update or remove clients
+
+`dagger module client list` and `dagger module client update` select every
+scope that contains the working directory, including parent scopes.
+Use `--all` to include every scope in the workspace. In either case,
+`--sdk=typescript` limits the selection to TypeScript scopes.
+
+Check the `SCOPE` and `TARGET` columns from `list` before updating. Pass an
+exact `TARGET` to update that client in every selected scope that records it.
+With no target, `update` refreshes all clients in the selected scopes.
+
+Dagger refreshes only the `dagger.lock` pins reachable from the selected
+remote targets. Local paths have no pin. The SDK regenerates each affected
+scope, including its other clients under `clients/`. In a default Node
+module this can also rewrite `package.json`, `tsconfig.json`,
+`dagger-module.toml` and the files under `entrypoint/`.
+
+```shell
+(
+  cd .dagger/modules/build-tools
+  dagger module client update github.com/shykes/daggerverse/hello@v0.3.0 --sdk=typescript -y
+)
+```
+
+Before removing a client, remove the import and calls from the source,
+for example by restoring the starter. Pass the exact `TARGET` from the list.
+`rm` selects the deepest enclosing scope that records the target and
+regenerates that scope without the client.
+
+```shell
+(
+  cd .dagger/modules/build-tools
+  dagger module client rm github.com/shykes/daggerverse/hello@v0.3.0 --sdk=typescript -y
+)
+```
+
+## Regenerate bindings
+
+Run generation after a change to exposed signatures, decorators, documentation,
+imports, dependency APIs, runtime configuration or SDK version. A change
+inside a function that leaves the generated files unchanged can run directly.
+
+```shell
+dagger generate -y
+```
+
+Dagger runs the registered SDK generators and the workspace's own generators.
+The TypeScript SDK scans the source and refreshes the manifest, entrypoint,
+dispatcher, loader and dependency clients. It merges the required package
+and compiler settings into the project configuration. It preserves authored
+source.
+
+A newly declared project generator becomes discoverable after the updated
+entrypoint is applied. To refresh the schema first, including after renaming
+or removing a generator, run the SDK generator separately before the full set.
+
+```shell
+dagger generate dag://typescript-sdk/generate -y
+dagger generate -y
+```
+
+### Commit vs. generate
+
+Consumers load the checked-in entrypoint. Review and commit the generated
+files with the source changes that required them. Run
+`dagger check --generated=true` to detect stale files in CI.
+
+## Engine version
+
+The SDK release selects the generator. Check `dagger.lock` for the resolved
+tag and Git revision of `github.com/dagger/typescript-sdk`. To pin a new
+installation, use `dagger module install dagger.io/sdk/typescript@v1.7.0`.
+For an existing installation, use `dagger module update typescript-sdk@v1.7.0`
+and regenerate.
+
+| Version | Where to find it |
+|---|---|
+| Engine requirement | The SDK v1.7.0 manifest requires `v1.0.0-beta.26` or later. Use a matching CLI and engine that support the selected API versions |
+| SDK bundle target | `dagger api call typescript-sdk bundle-engine-version` returns `v1.0.0-beta.33` for v1.7.0. Generation writes this Dagger import and the Dang language version `2.1` to `entrypoint/dang.toml` |
+| TypeScript API | The installed `@dagger.io/core` version determines the API requested by the TypeScript process. Check the range in `package.json` or `deno.json` and the resolved package in the package-manager lockfile |
+
+Leave `targetVersion` unset for the default. The init flag
+`--target-version=v1.0.0-beta.33` records `targetVersion` in the scope's
+`settings` in `dagger.toml`. This SDK release accepts only its own bundle
+target, with or without the `v` prefix. Choose a different SDK release for
+a different bundle target. The default module manifest has no `engineVersion`
+to edit.
+
+`dagger generate` preserves the module's `@dagger.io/core` range or exact
+version even on a newer engine. It selects a version [as init does](#file-layout)
+only when the entry is missing.
+
+To upgrade on Node or Bun, edit the entry in `package.json` or delete it
+to let the SDK choose again. Keep the space after the colon, as in
+`"@dagger.io/core": "1.0.0-beta.33"`, so the SDK recognizes the pin.
+Run `dagger generate -y` to update the dependency clients, then reinstall
+packages to refresh the lockfile.
+
+Deno keeps the pin in `deno.json` under `imports`. Keep the
+`npm:@dagger.io/core@` prefix. The generated range
+`npm:@dagger.io/core@~1.0.0-beta.33` allows later betas. Use
+`npm:@dagger.io/core@1.0.0-beta.33` to hold that release.
+
+### Compatibility settings
+
+Older modules may import `@dagger.io/dagger` and call dependencies through
+`dag.<name>()`. The following optional scope settings change the generated
+layout. Use their init flags for new scopes or change the scope's `settings`
+in `dagger.toml` and regenerate for existing ones.
+
+| Setting | Effect in v1.7.0 |
+|---|---|
+| `globalClient` (`--global-client`) | Generate the aggregate `@dagger.io/dagger` package in `clients/dagger/`. With dependencies, `clients/compat.gen.ts` adds their root functions to the client |
+| `noRemoteCoreLib` (`--no-remote-core-lib`) | Include the bundled library under `clients/dagger/`. This implies the aggregate client |
+| `legacyRuntime` (`--legacy-runtime`) | Use `[runtime]` with `source = "typescript"`, a generated `engineVersion`, `sdk/` and `__dagger.entrypoint.ts`. This implies the bundled aggregate client |
+
+The SDK seeds the matching imports at init. When switching layouts in an
+existing module, update authored imports to match.
+
+With `globalClient` on Node or Bun, the core pin normally lives in
+`clients/dagger/package.json`. If the module's own `package.json` also
+declares `@dagger.io/core`, edit that entry instead. It takes precedence.
+To let the SDK choose again, remove the entry from both files and regenerate.
+With `noRemoteCoreLib` or `legacyRuntime`, the SDK bundle supplies the core
+bindings.
+
+## Checks, generators, directives and ignore
+
+Mark a method with `@func()` and the decorator for its role. For workspace
+discovery, make the constructor and methods callable without required input
+from the user. A `Workspace` argument can be supplied automatically.
+
+### Checks {#checks}
+
+A check marked with `@check()` succeeds when it finishes without an error.
+This example expects an npm project at the workspace root with a lockfile,
+a `lint` script and tests for Node's built-in test runner. The project being
+tested has its own `package.json`, separate from the module's.
+
+```typescript title="src/index.ts"
+import {
+  dag, Changeset, Container, Directory, File, ReturnType, Service, Workspace,
+} from "@dagger.io/core"
+import { check, func, generate, object, up } from "@dagger.io/module"
+
+@object()
+export class BuildTools {
+  source: Directory
+
+  constructor(ws: Workspace) {
+    this.source = ws.directory("/", {
+      exclude: ["**/node_modules", "**/.git", "**/dist", "**/.dagger"],
+    })
+  }
+
+  private project(): Container {
+    return dag.container().from("node:24-alpine")
+      .withDirectory("/app", this.source)
+      .withWorkdir("/app")
+      .withMountedCache("/root/.npm", dag.cacheVolume("npm-cache"))
+      .withExec(["npm", "ci"])
+  }
+
+  /** Run the project's linter. */
+  @func()
+  @check()
+  async lint(): Promise<void> {
+    await this.project().withExec(["npm", "run", "lint"]).sync()
+  }
+
+  private runTests(expect: ReturnType): Container {
+    return this.project().withExec([
+      "node", "--test", "--test-reporter=junit",
+      "--test-reporter-destination=/tmp/junit.xml",
+    ], { expect })
+  }
+
+  /** Require every test to pass. */
+  @func()
+  @check()
+  async test(): Promise<void> {
+    await this.runTests(ReturnType.Success).sync()
+  }
+
+  /** Collect JUnit output even if a test failed. */
+  @func()
+  testReport(): File {
+    return this.runTests(ReturnType.Any).file("/tmp/junit.xml")
+  }
+}
+```
+
+```shell
+dagger check
+dagger api call build-tools test-report --output=./junit.xml
+```
+
+`sync` forces evaluation. `ReturnType.Success` makes a failing test fail
+the check. `ReturnType.Any` lets `testReport` retrieve the JUnit file after
+a test failure if the runner wrote it. A failed `npm ci` still stops both
+calls.
+
+The cache volume holds npm downloads between runs. The build must also
+work with an empty volume.
+
+### Generators {#generators}
+
+Add this method inside the preceding `BuildTools` class. `@generate()`
+marks a function returning a `Changeset`, here the difference between
+the workspace input and a copy with the Node version recorded.
+
+```typescript
+  /** Record the Node version used for tests. */
+  @func()
+  @generate()
+  async nodeVersion(): Promise<Changeset> {
+    const version = await this.project().withExec(["node", "--version"]).stdout()
+    return this.source.withNewFile("node-version.txt", version).changes(this.source)
+  }
+```
+
+[Regenerate the entrypoint](#regenerate-bindings) first, then run
+`dagger generate -y` to write `node-version.txt`. The project generator
+owns that file. The SDK generator owns the entrypoint.
+
+### Services {#up-services}
+
+Add these methods to the same class. `@up()` exposes a `Service` for
+`dagger start`. The integration check uses the service through a binding
+inside Dagger without opening a host port.
+
+```typescript
+  /** Serve a health endpoint. */
+  @func()
+  @up()
+  web(): Service {
+    return dag.container().from("python:3.13-alpine")
+      .withNewFile("/www/index.html", "ok")
+      .withExposedPort(8080)
+      .asService({ args: ["python", "-m", "http.server", "8080", "--directory", "/www"] })
+  }
+
+  /** Check the server from another container. */
+  @func()
+  @check()
+  async integration(): Promise<void> {
+    await dag.container().from("alpine:3.21")
+      .withServiceBinding("web", this.web())
+      .withExec(["wget", "-qO-", "http://web:8080"])
+      .sync()
+  }
+```
+
+After regeneration, list [services](../../using/services.mdx) or start
+the server for local development.
+
+```shell
+dagger start -l
+dagger start --service=web
+```
+
+### Cache directive
+
+Use `@func({ cache: "10m" })` for a ten-minute lifetime or
+`@func({ cache: "session" })` for reuse within one session.
+`@func({ cache: "never" })` runs the function on each call, as in
+`timestamp` above. The Dagger operations inside it can still reuse cached
+results.
+
+### Ignore
+
+For a directory argument, use `@argument({ ignore: [...] })` as in `build`.
+For [workspace inputs](#workspace-inputs), filter `ws.directory` with
+`include`, `exclude` or `gitignore`. Excluding unrelated files limits the
+inputs that can invalidate cached work.
+
+## Collections {#collections}
+
+A collection exposes items discovered at run time. Give each item a unique
+key so callers can [select items](../../using/checking.mdx#select-collection-items)
+for checks or generators.
+
+### Declare a collection
+
+Mark the class with `@collection()`. The SDK requires one `@keys()` field
+containing an array of scalar or enum keys and one `@get()` method taking
+a single key and returning the item. The field and method can have any
+name. This collection uses paths to select shell scripts for ShellCheck.
+
+```typescript title="src/index.ts"
+import { CollectionDelta, dag, Directory, Workspace } from "@dagger.io/core"
+import { check, collection, delta, func, get, keys, object } from "@dagger.io/module"
+
+@object()
+export class BuildTools {
+  /** Discover shell scripts by workspace path. */
+  @func()
+  async scripts(ws: Workspace): Promise<Scripts> {
+    const source = ws.directory("/", { include: ["**/*.sh"] })
+    return new Scripts(source, await source.glob("**/*.sh"))
+  }
+}
+
+@collection()
+export class Scripts {
+  source: Directory
+
+  @keys()
+  paths: string[]
+
+  @delta()
+  selection?: CollectionDelta
+
+  constructor(source: Directory, paths: string[]) {
+    this.source = source
+    this.paths = paths
+  }
+
+  /** Look up one script by path. */
+  @get()
+  script(path: string): Script {
+    return new Script(this.source, path)
+  }
+
+  /** Lint the selected scripts together. */
+  @func()
+  @check()
+  async lint(): Promise<void> {
+    await shellcheck(this.source, this.paths)
+  }
+
+  /** List scripts left out of the selection. */
+  @func()
+  async omitted(): Promise<string[]> {
+    return this.selection ? await this.selection.removedKeys() : []
+  }
+}
+
+@object()
+export class Script {
+  source: Directory
+
+  @func()
+  path: string
+
+  constructor(source: Directory, path: string) {
+    this.source = source
+    this.path = path
+  }
+
+  /** Lint one script. */
+  @func()
+  @check()
+  async lint(): Promise<void> {
+    await shellcheck(this.source, [this.path])
+  }
+}
+
+async function shellcheck(source: Directory, paths: string[]): Promise<void> {
+  if (paths.length === 0) return
+  await dag.container().from("koalaman/shellcheck-alpine:stable")
+    .withMountedDirectory("/src", source)
+    .withWorkdir("/src")
+    .withExec(["shellcheck", "--", ...paths])
+    .sync()
+}
+```
+
+With `scripts/deploy.sh` in the workspace, list paths and check one script.
+The `Script` item in `build-tools` gives the filter `--build-tools-script`.
+
+```shell
+dagger api call build-tools scripts keys
+dagger api call build-tools scripts get --key=scripts/deploy.sh path
+dagger list build-tools-scripts -a
+dagger check --build-tools-script=scripts/deploy.sh
+```
+
+### Batch functions
+
+Dagger supplies `keys`, `list`, `get` and `subset`. Other exposed methods
+on the collection operate on the batch. The keys field holds the selection
+for that call. In the example, `Scripts.lint` runs ShellCheck once across
+the selected paths. A batch check or generator takes precedence over an
+item function with the same role and name. Without it, Dagger runs the
+item function for each selected key. A nested collection gets a separate
+batch per parent item.
+
+### Collection delta
+
+The optional `@delta()` field receives a `CollectionDelta`. Its
+`addedKeys()` and `removedKeys()` methods compare the current keys with
+the original collection. Call the batch method directly on the subset
+to list the scripts left out.
+
+```shell
+dagger api call build-tools scripts subset --keys=scripts/deploy.sh omitted
+```
+
+## Testing TypeScript modules
+
+Exercise the public API from the workspace root. For the starter, the
+container's working directory should be `/src`.
+
+```shell
+dagger api call build-tools container workdir
+dagger check --generated=true
+```
+
+The second command includes generated-file checks alongside the module's
+checks. It fails on stale output without writing changes. To test a module
+as a dependency, add it by relative path from a separate test module and
+assert on the results in a check.
+
+### In CI
+
+Run the same checks from a clean checkout. For example, pin the CLI in
+a GitHub Actions workflow.
+
+```yaml title=".github/workflows/ci.yml" template
+name: ci
+on: [push, pull_request]
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dagger/dagger-for-github@v6
+        with:
+          version: "v{{ version }}"
+          verb: check
+          args: --generated=true
+```
+
+## IDE and package-manager setup
+
+### Runtimes and package managers
+
+An empty directory defaults to Node. Choose a runtime at init with
+`--runtime node`, `--runtime bun` or `--runtime deno`. The scope stores
+explicit settings in `dagger.toml`. The generated entrypoint uses the
+selected runtime to run the dispatcher.
+
+| Runtime | Project files and resolution |
+|---|---|
+| Node | `package.json` and `tsconfig.json`. The fresh entrypoint uses Node 24 and Yarn Classic |
+| Bun | `package.json` and `tsconfig.json` with an initially empty `bun.lock`. Bun installs dependencies and runs the TypeScript dispatcher directly |
+| Deno | `deno.json` with `imports` for the npm packages, `nodeModulesDir`, unstable flags and decorator support. Deno installs and runs the dispatcher |
+
+Without an explicit runtime, `deno.json` selects Deno. For Node and Bun,
+the SDK checks `dagger.runtime` in `package.json`, then looks for `bun.lock`
+or `bun.lockb` before falling back to Node. Keep `deno.json` and
+`package.json` in separate scopes to avoid ambiguous detection.
+
+For Node, `--package-manager pnpm@8.15.4` sets `packageManager` in
+`package.json`. The SDK honors that field first. Otherwise it checks for
+`package-lock.json` (npm), then `pnpm-lock.yaml` (pnpm), then uses Yarn.
+Bun and Deno have their own installers. The `--package-manager` flag is
+only for Node.
+
+Use `--base-image` to override the runtime image. The SDK records
+`dagger.baseImage` in `package.json` or, for Deno, `deno.json`.
+For Node, choose an Alpine-based Node image because the entrypoint uses
+`apk`. Regenerate after changing the runtime, image or package manager.
+
+### Editor type resolution
+
+Install dependencies in the module directory. With Node 24 and Yarn 1
+on the host, use the project's TypeScript compiler.
+
+```shell
+(
+  cd .dagger/modules/build-tools
+  yarn install
+  yarn tsc --noEmit
+)
+```
+
+Use `moduleResolution: "Bundler"` and `experimentalDecorators: true` as
+in the starter. TypeScript resolves the installed packages and generated
+`file:` dependencies without path aliases. Refresh the install after
+changing package declarations. Dagger's container build runs separately
+from the editor and does not type-check the module.
+
+### Source maps
+
+The Node entrypoint enables source maps for the bundled dispatcher.
+Generated clients also include source locations beside declarations.
+For a Git dependency such as `hello`, follow the link in `hello.gen.ts`
+to the function at the pinned revision.
+
+## Packaging and release
+
+Regenerate and review the output. Run the type-check and
+`dagger check --generated=true`. Commit the source, manifests, lockfiles and
+generated files together. Tag and push the Git repository. Publishing a
+Dagger module requires no npm release.
+
+Include the module subdirectory in the address. For example, replace
+`acme/project` and the tag with the published repository and release.
+A consumer installs the module into a workspace with the first command.
+To call it from TypeScript, run the second command in the consumer's
+TypeScript scope.
+
+```shell
+dagger module install github.com/acme/project/.dagger/modules/build-tools@v1.0.0
+dagger module client add github.com/acme/project/.dagger/modules/build-tools@v1.0.0 --sdk=typescript -y
+```
+
+## Troubleshooting
+
+| Symptom | What to check |
+|---|---|
+| Missing functions or decorator errors | Export the main class under the name derived from the module. Check `@object()`, `@func()` and `experimentalDecorators`. Regenerate before type-checking |
+| A dependency import fails | Run `dagger module client list --sdk=typescript` in the module. Check the target, generated package and local install |
+| A removed method still appears in the dispatcher | Run `dagger generate dag://typescript-sdk/generate -y`, then `dagger generate -y`. Check for a `.typescript-ignore-generate` marker in the scope or a parent directory if generation skips the scope |
+| `dagger check` misses a check | Confirm the module is installed and the method has both `@func()` and `@check()`. Check for required arguments and regenerate |
+| CI cannot load the module | Check that Git includes `entrypoint/` and `clients/`, including `clients/loader.gen.ts` |
+| Generation rejects `targetVersion` | Remove that override or use an SDK built for the requested target. Check the installed core version separately |

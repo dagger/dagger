@@ -1,0 +1,697 @@
+---
+title: "Elixir SDK"
+slug: /reference/sdks/elixir
+description: "Write Dagger modules in Elixir with Mix, expose functions with defn, generate clients and a Dang entrypoint, and release the module."
+---
+
+# Elixir SDK
+
+An Elixir module is a Mix project. Declare its public API with `Dagger.Mod.Object` and `defn`. The SDK generates a Dang entrypoint that exposes that API to the CLI and other modules. Inside a function, `dag()` gives access to the [Dagger API](../api/index.mdx) and any [module dependencies](#module-dependencies).
+
+## Create a module
+
+Run these commands at the root of a Git repository with a matching Dagger CLI and engine. The examples use Elixir SDK v1.0.0. Dagger builds the module in a container. Local Elixir and Mix are only needed for [local development](#ide-and-mix-setup).
+
+```shell
+dagger module install dagger.io/sdk/elixir
+dagger module init elixir --name build-tools -y
+```
+
+Install the SDK once per workspace. The command uses the active `dagger.toml` or creates one at the workspace root. To create a config in the current subdirectory instead, use `dagger module install --here dagger.io/sdk/elixir`. Dagger records the resolved release and commit in `dagger.lock`.
+
+`init` returns a [changeset](../../using/generating.mdx) that includes the module, its generated files and the workspace edits. Omit `-y` to review the changes interactively. Use `--no-apply` to preview or `-y` to apply without a prompt. A coding agent must make that choice explicitly. Pass `-y` in non-interactive scripts, including for changes made with `dagger module client`.
+
+### Where the module is created
+
+The default location is `.dagger/modules/<name>` beside the active `dagger.toml`. With `--name build-tools`, Dagger installs `build-tools` and registers its directory as an Elixir module scope for generation. It leaves the workspace main module unchanged. In a new workspace, no module is main.
+
+```toml title="dagger.toml"
+# Dagger workspace configuration
+# Install modules with: dagger module install <module>
+# Example:
+#   dagger module install dagger.io/linux/wolfi
+
+[modules]
+
+[modules.elixir-sdk]
+source = "dagger.io/sdk/elixir"
+
+[sdks.elixir]
+module = "elixir-sdk"
+
+[modules.build-tools]
+source = ".dagger/modules/build-tools"
+
+[sdks.elixir.scopes.".dagger/modules/build-tools"]
+is-module = true
+name = "build-tools"
+```
+
+| Init options | Result |
+| --- | --- |
+| Neither `--name` nor `--path` | Infer `<project>-dev` from the config directory or workspace root. Install the module and make it main |
+| `--path ci` | Create the module in `ci` relative to the current directory. Use `--path /ci` for `ci` under the workspace root. The directory name supplies the default name. Register the scope without installing it, even with `--name` |
+| `--install` or `--install=false` | Override automatic installation. For example, add `--install` to install a module at a custom path |
+| `--main` or `--main=false` | Install and select the module as main, or suppress main selection. `--main` conflicts with `--install=false` |
+| `--template empty` | Start with a bare object instead of the `default` container example |
+
+Run `dagger module init elixir --help` for the installed SDK's options.
+
+### Resulting file layout
+
+```text
+.
+├── dagger.toml                     # Workspace configuration
+├── dagger.lock                     # Resolved workspace pins
+└── .dagger/modules/build-tools/
+    ├── .formatter.exs              # Mix formatter settings
+    ├── .gitattributes              # Marks the SDK as generated
+    ├── .gitignore                  # Excludes Mix output and keeps the SDK
+    ├── mix.exs                     # Mix project and dependencies
+    ├── lib/build_tools.ex          # Starter source to edit
+    ├── dagger-module.toml          # Generated module manifest
+    └── dagger_sdk/                 # Vendored SDK and generated code
+        ├── .formatter.exs          # SDK formatter settings
+        ├── LICENSE                 # SDK license
+        ├── mix.exs                 # SDK Mix project
+        ├── mix.lock                # SDK dependency pins
+        ├── lib/                    # SDK library
+        │   ├── dagger.ex
+        │   └── dagger/
+        │       ├── clients.ex      # Client targets and pins
+        │       ├── gen/            # Core and module client bindings
+        │       └── …               # SDK support code
+        └── entrypoint/
+            ├── build.dang          # Container build
+            ├── dang.toml           # Dang settings and Dagger API version
+            ├── main.dang           # Builds and invokes the module
+            └── types.dang          # Objects, functions and enums
+```
+
+The template seeds the Git and formatter settings, `mix.exs` and `lib/build_tools.ex`. The starter's `mix.exs` defines the application `:build_tools` and depends on `{:dagger, path: "./dagger_sdk"}`. Edit the starter files as needed. Generation supplies the entire `dagger_sdk/` directory, including the SDK's own Mix project and lockfile. The module gets its own `mix.lock` when Mix resolves its dependencies locally.
+
+```toml title="dagger-module.toml"
+name = "build-tools"
+
+[entrypoint]
+kind = "dang"
+source = "./dagger_sdk/entrypoint"
+```
+
+The engine reads `types.dang` to discover the API. `build.dang` installs production dependencies and compiles the module with `MIX_ENV=prod`. `main.dang` runs the compiled Elixir code for each call. A caller needs the generated files in the checkout.
+
+Commit the files in the tree, including `dagger.lock` and all of `dagger_sdk/`. Commit the module's `mix.lock` once created. Keep downloaded dependencies (`deps/`) and compiled output (`_build/`) out of Git.
+
+## Define objects and functions
+
+The default starter for `build-tools` defines the main object `BuildTools`. Each `defn` declares a Dagger function. The starter exposes `container` and uses `init` as its constructor.
+
+```elixir title="lib/build_tools.ex"
+defmodule BuildTools do
+  @moduledoc """
+  Builds the workspace source in a container.
+  """
+
+  use Dagger.Mod.Object, name: "BuildTools"
+
+  object do
+    field :base_image_address, String.t(), doc: "Image the build runs on."
+    field :source, Dagger.Directory.t(), doc: "The workspace source."
+  end
+
+  defn init(
+         ws: Dagger.Workspace.t(),
+         base_image_address: {String.t(), default: "alpine:3.24"}
+       ) :: BuildTools.t() do
+    source =
+      ws
+      |> Dagger.Workspace.directory("/", exclude: ["**/.dagger", "**/.git"], gitignore: true)
+
+    %__MODULE__{source: source, base_image_address: base_image_address}
+  end
+
+  @doc """
+  A container with the workspace source, ready to build.
+  """
+  defn container(self) :: Dagger.Container.t() do
+    dag()
+    |> Dagger.Client.container()
+    |> Dagger.Container.from(self.base_image_address)
+    |> Dagger.Container.with_directory("/src", self.source)
+    |> Dagger.Container.with_workdir("/src")
+  end
+end
+```
+
+### Fields, state, and the constructor
+
+`object` defines a struct. Each `field` is public in the API and carries state between calls. A field typed `T | nil` can be omitted when building the struct. The other fields are required. Keep private data out of the fields.
+
+`defn init` is the constructor. Here Dagger supplies the workspace and the caller can override the base image. A bare first parameter such as `self` receives the object. The keyword arguments after it define caller inputs. Use `def` and `defp` for helpers that stay outside the Dagger API.
+
+From the workspace root, call the installed module by name. Constructor arguments go before the function. The CLI spells `base_image_address` as `--base-image-address`.
+
+```shell
+dagger api call build-tools container workdir
+dagger api call build-tools --base-image-address=alpine:3.23 container directory --path=/src entries
+```
+
+The first call returns `/src`. The second lists the workspace files copied there. For the workspace main module, omit the module name. To load by path, use `dagger -m ./.dagger/modules/build-tools api call container workdir`.
+
+Add the individual `defn` examples inside `BuildTools`, before its final `end`. After adding or changing a declaration, run `dagger generate -y` from the workspace root so the entrypoint exposes the new API.
+
+To change the image for the rest of a call chain, return a copy of the object.
+
+```elixir
+@doc "Return a copy configured for another image."
+defn with_image(self, address: {String.t(), doc: "Base image"}) :: BuildTools.t() do
+  %{self | base_image_address: address}
+end
+```
+
+```shell
+dagger generate -y
+dagger api call build-tools with-image --address=alpine:3.23 base-image-address
+```
+
+## Arguments and return values
+
+Write `defn name(argument: type) :: return_type do ... end`. The SDK translates these Elixir typespecs into Dagger types.
+
+| Elixir typespec | Dagger type |
+| --- | --- |
+| `String.t()` or `binary()` | `String` |
+| `integer()` | `Int` |
+| `float()` | `Float` |
+| `boolean()` | `Boolean` |
+| `list(T)` or `[T]` | List of `T` |
+| `T \| nil` | Optional `T` |
+| `Dagger.Directory.t()`, `Dagger.File.t()` | `Directory`, `File` |
+| `Dagger.Container.t()`, `Dagger.Service.t()` | `Container`, `Service` |
+| `Dagger.Secret.t()` | `Secret` |
+| `Dagger.Workspace.t()` | `Workspace`, supplied by Dagger |
+| `Dagger.Changeset.t()` | `Changeset` |
+| `Dagger.Void.t()` | `Void`, no result |
+| `Account.t()` with `Dagger.Mod.Object` | Custom object |
+| `Severity.t()` with `Dagger.Mod.Enum` | Enum |
+
+Other generated types such as `Dagger.CacheVolume.t()` map to the corresponding API types. For an unsupported typespec such as `String` in place of `String.t()`, the macro raises `ArgumentError` at compile time.
+
+### Documentation
+
+`@moduledoc` describes the object. Place `@doc` above a `defn` to describe the function. Wrap an argument type and its options in a tuple. After regeneration, inspect the function with `dagger api call build-tools hello --help`.
+
+```elixir
+@doc "Greet a caller by name."
+defn hello(name: {String.t(), doc: "Who to greet", default: "world"}) :: String.t() do
+  "Hello, #{name}!"
+end
+```
+
+| Argument option | Meaning |
+| --- | --- |
+| `doc: "..."` | Description shown in help |
+| `default: value` | Value to use when omitted |
+| `default_path: "..."` | Path to load for an omitted `Directory` or `File` |
+| `ignore: [...]` | Gitignore-style filters on a `Directory` argument |
+| `deprecated: "..."` | Reason to avoid this argument |
+
+### Optional and default arguments
+
+Arguments are required by default. Declare `name: String.t() | nil` to receive `nil` when the caller omits `name`. Use `default:` to supply a value instead. These defaults also apply to Elixir callers. For example, `BuildTools.hello()` returns `"Hello, world!"`. Put required arguments first so that shorter Elixir calls omit the trailing defaults.
+
+```shell
+dagger generate -y
+dagger api call build-tools hello --name=Elixir
+```
+
+### Nullability
+
+Use `T | nil` for optional arguments and fields. For `Dagger.Void.t()` the SDK discards the success value, conventionally `:ok`. For all return types, Dagger unwraps `{:ok, value}` and treats an exception or `{:error, reason}` as a failure.
+
+### Enums
+
+Use `Dagger.Mod.Enum` to restrict inputs to a set of named values. Define the enum in its own file.
+
+```elixir title="lib/severity.ex"
+defmodule Severity do
+  @moduledoc "Vulnerability severity levels."
+  use Dagger.Mod.Enum,
+    name: "Severity",
+    values: [
+      LOW: [doc: "Routine fix"],
+      HIGH: [doc: "Urgent fix"],
+      CRITICAL: [doc: "Immediate action"]
+    ]
+end
+```
+
+Use the generated lowercase accessor for a default. The function receives an atom such as `:HIGH`. Each member can also specify a wire value, for example `HIGH: {"high", doc: "Urgent fix"}`.
+
+```elixir
+@doc "Build the severity filter for an image scan."
+defn scan_filter(severity: {Severity.t(), default: Severity.high()}) :: String.t() do
+  "--severity=#{Atom.to_string(severity)}"
+end
+```
+
+After regeneration, `dagger api call build-tools scan-filter --severity=CRITICAL` returns `--severity=CRITICAL`. The CLI rejects a value outside the enum.
+
+### Custom object types
+
+Return a struct from another `Dagger.Mod.Object` to expose its fields and chain its functions. Generation discovers custom objects through function return types starting at the main object. Dagger prefixes their API names with the module name.
+
+```elixir title="lib/account.ex"
+defmodule Account do
+  @moduledoc "A GitHub account."
+  use Dagger.Mod.Object, name: "Account"
+
+  object do
+    field :username, String.t()
+  end
+
+  @doc "Return the account profile URL."
+  defn url(self) :: String.t() do
+    "https://github.com/#{self.username}"
+  end
+end
+```
+
+Add this function to `BuildTools`.
+
+```elixir
+@doc "Look up an account by username."
+defn account(username: {String.t(), doc: "GitHub handle"}) :: Account.t() do
+  %Account{username: username}
+end
+```
+
+```shell
+dagger generate -y
+dagger api call build-tools account --username=dagger url
+```
+
+### Deprecation
+
+Use `@deprecated "reason"` or `@doc deprecated: "reason"` on a function and `@moduledoc deprecated: "reason"` on an object. Use the `deprecated:` option on arguments, fields and enum members.
+
+### Interfaces
+
+The Elixir SDK supports concrete core types and custom objects. It has no macro for declaring an interface.
+
+## Working with core Dagger types
+
+`dag()` returns a `Dagger.Client`. Generated functions take the receiver first, so they compose with `|>`. Pass required arguments positionally and optional ones in a trailing keyword list. Operations such as `Dagger.Container.stdout/1`, `Dagger.File.contents/1` and `Dagger.Directory.entries/1` evaluate the pipeline and return `{:ok, value}` or `{:error, reason}`. A `defn` can return that tuple directly.
+
+### Containers
+
+Each step produces a new container. Dagger waits to run commands until a result is needed and can reuse cached results. For a Node.js project with a lockfile and a `build` script, add this function.
+
+```elixir
+@doc "Install the project's dependencies and run the build."
+defn build(source: {Dagger.Directory.t(), doc: "Node.js project"}) :: Dagger.Container.t() do
+  dag()
+  |> Dagger.Client.container()
+  |> Dagger.Container.from("node:22-alpine")
+  |> Dagger.Container.with_directory("/app", source, exclude: ["node_modules"])
+  |> Dagger.Container.with_workdir("/app")
+  |> Dagger.Container.with_exec(["npm", "ci"])
+  |> Dagger.Container.with_exec(["npm", "run", "build"])
+end
+```
+
+From the project root, `dagger api call build-tools build --source=. stdout` evaluates the build and prints its output.
+
+### Directories and files
+
+Accept a `Directory` or `File` as an input, copy or mount it in a container, or return it for another function to consume. For example, `build` returns a container so a caller can export the output directory. For a build that writes `/app/dist`, run the following command.
+
+```shell
+dagger api call build-tools build --source=. directory --path=/app/dist export --path=./dist
+```
+
+### Workspace inputs {#workspace-inputs}
+
+Dagger supplies the current `Dagger.Workspace.t()` to the starter's constructor. Reading a directory is lazy. The constructor stores the resulting `Directory` in `self.source` for reuse. Relative paths resolve from the workspace's current directory. Absolute paths start at the workspace root.
+
+| Accessor | Result |
+| --- | --- |
+| `Dagger.Workspace.directory(ws, "/")` | Root `Directory` |
+| `Dagger.Workspace.file(ws, "mix.exs")` | `File` in the current directory |
+| `Dagger.Workspace.find_up(ws, "mix.exs", from: ".")` | On success, `{:ok, absolute_path}` for the nearest match up to the workspace root, or `{:ok, nil}` when absent |
+
+### Ignore patterns
+
+Use `include:`, `exclude:` and `gitignore: true` on `Dagger.Workspace.directory` to limit what Dagger reads. Exclude build output and downloaded dependencies to avoid invalidating cached work when those files change.
+
+To let callers override a default input path, use `default_path:` on a function argument. Use `ignore:` to filter the resulting directory.
+
+```elixir
+@doc "List the top-level inputs to a Mix build."
+defn inputs(
+       source: {Dagger.Directory.t(), default_path: "/", ignore: ["deps", "_build"]}
+     ) :: [String.t()] do
+  Dagger.Directory.entries(source)
+end
+```
+
+### Secrets
+
+Use `Dagger.Secret.t()` for credentials. Pass the secret to the process that needs it with `with_secret_variable`. Avoid printing it or writing it into an output file.
+
+```elixir
+@doc "Fetch the latest issues in the Dagger repository."
+defn issues(token: {Dagger.Secret.t(), doc: "GitHub API token"}) :: String.t() do
+  dag()
+  |> Dagger.Client.container()
+  |> Dagger.Container.from("alpine:3.24")
+  |> Dagger.Container.with_exec(["apk", "add", "--no-cache", "curl"])
+  |> Dagger.Container.with_secret_variable("GITHUB_TOKEN", token)
+  |> Dagger.Container.with_exec([
+    "sh", "-c",
+    ~s(curl -fsS -H "Authorization: Bearer $GITHUB_TOKEN" https://api.github.com/repos/dagger/dagger/issues)
+  ])
+  |> Dagger.Container.stdout()
+end
+```
+
+Keep token files outside the workspace and any directory passed to `build`. With `--source=.`, the build can copy a token file into `/app` as plaintext and cache it. Passing the same file to `issues` as a `Secret` does not protect that copy.
+
+```shell
+dagger api call build-tools issues --token="file://$HOME/.config/build-tools/token.txt"
+```
+
+Other secret references include `env://GITHUB_TOKEN`, `"cmd://gh auth token"` and `op://vault/item/field`.
+
+## Module dependencies
+
+Run client commands in the consuming module's directory. The Elixir SDK looks for the nearest `mix.exs` and treats the vendored SDK as part of its parent project. `add` selects the deepest enclosing scope recorded in `dagger.toml` or detected by an installed SDK. Use `--sdk=elixir` to select Elixir if several SDKs match at the same depth. Supply a module address or an explicit local path such as `../lint`. An installed name alone is insufficient.
+
+From the workspace root, add a client for the `hello` module.
+
+```shell
+cd .dagger/modules/build-tools
+dagger module client scope --sdk=elixir
+dagger module client add github.com/shykes/daggerverse/hello@v0.3.0 --sdk=elixir -y
+dagger module client list
+```
+
+`add` records the target in `clients` under the Elixir scope in `dagger.toml`, pins the remote in `dagger.lock` and regenerates the scope. The SDK records the client and commit in `dagger_sdk/lib/dagger/clients.ex`. In `dagger_sdk/lib/dagger/gen/`, `client.ex` defines the constructor `Dagger.Client.hello/1` and `hello.ex` defines `Dagger.Hello`. The session loads the dependency on first use.
+
+Add the following function inside `BuildTools` in `lib/build_tools.ex`.
+
+```elixir
+@doc "Greet the team through the hello module."
+defn greeting() :: String.t() do
+  dag()
+  |> Dagger.Client.hello()
+  |> Dagger.Hello.hello(name: "team")
+end
+```
+
+Return to the workspace root and regenerate the public API. The call to `greeting` returns `hello, team!`.
+
+```shell
+cd ../../..
+dagger generate -y
+dagger api call build-tools greeting
+```
+
+From `.dagger/modules/build-tools`, list the affected clients before updating. Both `list` and `update` select every scope containing the current directory, including parent scopes. Use `--all` to include every scope in the workspace. In either case, `--sdk=elixir` limits selection to Elixir scopes.
+
+```shell
+dagger module client list --sdk=elixir
+```
+
+Pass the exact `TARGET` from `list` to update that client in every selected scope that records it. Without a target, `update` refreshes all clients in the selected scopes.
+
+The update can change the `dagger.lock` pins used to resolve the selected remote targets. An explicit tag such as `v0.3.0` stays on that tag. Dagger regenerates `dagger_sdk/`, including `clients.ex` and the bindings, in each affected Elixir scope. For modules, it also rewrites the Dang entrypoint and `dagger-module.toml`.
+
+```shell
+dagger module client update github.com/shykes/daggerverse/hello@v0.3.0 --sdk=elixir -y
+```
+
+To remove the client, first remove the `greeting` function and any other calls to the client. Pass the exact `TARGET` from `list` to `rm`. It removes the client from the deepest enclosing scope that records it and regenerates that scope's bindings.
+
+```shell
+dagger module client rm github.com/shykes/daggerverse/hello@v0.3.0 --sdk=elixir -y
+```
+
+## Regenerate bindings and generated files {#regenerate-bindings-and-generated-files}
+
+Run generation at the workspace root after changing the public API, upgrading the SDK or changing its settings. This includes changes to `defn` signatures, flags, documentation, fields and enum members. Editing only a function body does not change its declaration.
+
+```shell
+dagger generate -y
+```
+
+This runs workspace generators, including the Elixir SDK for its registered scopes. Omit `-y` to review the changeset interactively. The SDK compiles the module, replaces `dagger_sdk/` with the library, bindings and entrypoint, and writes `dagger-module.toml`. It keeps the authored source. It also ensures the module's `.gitignore` ends with rules that include `dagger_sdk/` and its contents. Review and commit the results.
+
+For a module with the default settings and no clients, `dagger api call elixir-sdk mod --path .dagger/modules/build-tools generate -y` can regenerate just that module. Use `dagger generate` to pick up the scope's settings and clients.
+
+### Engine version
+
+The SDK release selects the authoring tools. The version in the module's `mix.exs` belongs to the Mix application. Check `dagger.lock` for the Git tag and commit selected by the unversioned install. To select a specific release on first install, use `dagger module install dagger.io/sdk/elixir@v1.0.0`. To change an existing installation, use `dagger module update elixir-sdk --version v1.0.0` and regenerate.
+
+Elixir SDK v1.0.0 declares `engineVersion = "v1.0.0-beta.31"` in its own manifest. Use that engine version or later to run the SDK, even when generating a module for an older engine.
+
+The generated module targets the Dagger API at `v1.0.0-beta.31` by default. The SDK accepts targets from `v1.0.0-beta.26` through `v1.0.0-beta.31`. Use `--target-version v1.0.0-beta.30` at init to set the module's target.
+
+To set a workspace default for Elixir scopes, add `targetVersion` to the installed SDK module's settings in `dagger.toml` and regenerate.
+
+```toml
+[modules.elixir-sdk.settings]
+targetVersion = "v1.0.0-beta.29"
+```
+
+Scope settings override the workspace default. To target `v1.0.0-beta.30` for `build-tools` alone, set `targetVersion` in its scope in `dagger.toml` and run `dagger generate -y` again.
+
+```toml
+[sdks.elixir.scopes.".dagger/modules/build-tools".settings]
+targetVersion = "v1.0.0-beta.30"
+```
+
+Consumers need an engine at least as new as the module's target. Read the effective target from the `Dagger` import in `dagger_sdk/entrypoint/dang.toml`. The SDK generates the bindings for that API and sets `DAGGER_CLIENT_VERSION` in `main.dang`. Change the target in `dagger.toml` because generation rewrites the version metadata. Generation preserves other settings in `dang.toml` but can discard comments and formatting.
+
+Older Elixir modules using `github.com/dagger/elixir-sdk/runtime` can have `[runtime]` and `engineVersion` in the manifest. Generation with SDK v1.0.0 moves compatible modules to the Dang entrypoint. Register any existing module dependencies as scope clients first.
+
+## Checks, generators and services {#checks-generators-and-services}
+
+Place a single flag after the return type, followed by any options. The compiler checks the return type and rejects required arguments on these three roles. `self` does not count as an argument. Other parameters must have a `default:`, a `default_path:` or an optional type (`T | nil`). Take a required `Workspace` on the constructor as in the starter. `init` itself takes no flag.
+
+| Flag | Required return type | Command |
+| --- | --- | --- |
+| `:check` | `Dagger.Void.t()` | `dagger check` |
+| `:generate` | `Dagger.Changeset.t()` | `dagger generate` |
+| `:up` | `Dagger.Service.t()` | `dagger start` |
+
+### Checks {#checks}
+
+Use `Dagger.Container.sync/1` to evaluate a container. A nonzero exit makes `sync` return an error, which fails the check. This check uses the starter's `container` function and expects `dagger.toml` at the workspace root.
+
+```elixir
+@doc "Verify that the container includes the workspace configuration."
+defn check_config(self) :: Dagger.Void.t(), :check do
+  self
+  |> container()
+  |> Dagger.Container.with_exec(["test", "-f", "dagger.toml"])
+  |> Dagger.Container.sync()
+end
+```
+
+### Generators
+
+Return the changes between the updated directory and the original one. The CLI can apply that changeset to the workspace.
+
+```elixir
+@doc "Record the build image in the workspace."
+defn image_file(self) :: Dagger.Changeset.t(), :generate do
+  self.source
+  |> Dagger.Directory.with_new_file("build-image.txt", self.base_image_address <> "\n")
+  |> Dagger.Directory.changes(self.source)
+end
+```
+
+### Services
+
+Mark the service with `:up` so `dagger start` can discover it. A second function can bind the service under a hostname with `with_service_binding`. The binding starts the service for the request without a separate `dagger start`.
+
+```elixir
+@doc "Serve a preview page on port 8080."
+defn preview() :: Dagger.Service.t(), :up do
+  dag()
+  |> Dagger.Client.container()
+  |> Dagger.Container.from("python:3.13-alpine")
+  |> Dagger.Container.with_workdir("/srv")
+  |> Dagger.Container.with_new_file("index.html", "Hello, world!")
+  |> Dagger.Container.with_exposed_port(8080)
+  |> Dagger.Container.as_service(args: ["python", "-m", "http.server", "8080"])
+end
+
+@doc "Fetch the page over the service binding."
+defn fetch_preview() :: String.t() do
+  dag()
+  |> Dagger.Client.container()
+  |> Dagger.Container.from("alpine:3.24")
+  |> Dagger.Container.with_service_binding("www", preview())
+  |> Dagger.Container.with_exec(["wget", "-qO-", "http://www:8080"])
+  |> Dagger.Container.stdout()
+end
+```
+
+After adding the functions, run `dagger generate` twice. The first run registers `image_file` in the entrypoint. The second runs it and creates `build-image.txt` at the workspace root.
+
+```shell
+dagger generate -y
+dagger generate -y
+dagger check
+dagger api call build-tools fetch-preview
+dagger start --list
+```
+
+Run `dagger start` to keep the service running in the foreground.
+
+### Cache policy {#cache-policy}
+
+By default Dagger caches a function by its inputs. Use `cache: :per_session` to limit reuse to a session, `cache: :never` to run on every call, or `cache: {:ttl, "10m"}` to expire the result after ten minutes. `cache: :default` selects the engine's default policy. Operations inside the function can still hit their own caches.
+
+```elixir
+@doc "Read the current time without reusing a previous result."
+defn current_time() :: String.t(), cache: :never do
+  DateTime.utc_now() |> DateTime.to_iso8601()
+end
+```
+
+On a flagged function the flag precedes the option, for example `defn check_config(self) :: Dagger.Void.t(), :check, cache: :per_session do`.
+
+## Collections {#collections}
+
+Mark a custom object with `collection: true` to expose a keyed group of objects. For example, use the [`Account` object](#custom-object-types) as the item type.
+
+```elixir title="lib/accounts.ex"
+defmodule Accounts do
+  @moduledoc "Accounts selected by GitHub handle."
+  use Dagger.Mod.Object, name: "Accounts", collection: true
+
+  object do
+    field :keys, [String.t()]
+  end
+
+  @doc "Return the account for one handle."
+  defn get(key: String.t()) :: Account.t() do
+    %Account{username: key}
+  end
+end
+```
+
+Return the collection from `BuildTools`.
+
+```elixir
+@doc "List the project accounts."
+defn accounts() :: Accounts.t() do
+  %Accounts{keys: ["dagger", "elixir-lang"]}
+end
+```
+
+```shell
+dagger generate -y
+dagger api call build-tools accounts keys
+dagger api call build-tools accounts get --key=dagger url
+dagger api call build-tools accounts subset --keys=dagger keys
+```
+
+`keys` must be a list of non-null scalar or enum values. `get` takes one required argument of the key type and returns an object. Dagger provides `list` and `subset` for enumerating and selecting items. To track changes in the selection, add `field :delta, Dagger.CollectionDelta.t() | nil` to the collection. Dagger supplies the added and removed keys. To use different member names, set `collection: [keys: :names, get: :lookup]`.
+
+## IDE and Mix setup
+
+Open `.dagger/modules/build-tools` as the Mix project in an editor with Elixir support, for example through ElixirLS. The starter declares Elixir `~> 1.17`, but the vendored SDK requires `~> 1.18`. Use Elixir 1.18 or later in the 1.x series for local development. SDK v1.0.0 builds in a pinned Elixir 1.20.5 image with OTP 29.
+
+From the module directory, fetch the dependencies and compile.
+
+```shell
+mix deps.get
+mix compile
+```
+
+The starter's `.formatter.exs` imports `:dagger` so `mix format` recognizes the SDK macros. Add third-party packages to `deps/0` in `mix.exs` alongside the path dependency on `:dagger`. The generated build runs `mix deps.get --only prod` before compiling.
+
+The SDK's default HTTP adapter uses Erlang's `:httpc`. To use [Req](https://hex.pm/packages/req), add `{:req, "~> 0.8.0-rc.0"}` to the dependencies, fetch them and configure the adapter before compiling.
+
+```elixir title="config/config.exs"
+import Config
+
+config :dagger, client: Dagger.Core.GraphQLClient.Req
+```
+
+## Testing Elixir modules
+
+### Idiomatic ExUnit tests
+
+Pure Elixir functions can run under ExUnit without a Dagger engine. For the [greeting function](#documentation), add `test/test_helper.exs` containing `ExUnit.start()` and this test.
+
+```elixir title="test/build_tools_test.exs"
+defmodule BuildToolsTest do
+  use ExUnit.Case, async: true
+
+  test "greets a caller" do
+    assert BuildTools.hello() == "Hello, world!"
+    assert BuildTools.hello("Elixir") == "Hello, Elixir!"
+  end
+end
+```
+
+Run `mix test` from the module directory.
+
+### Functional tests via checks
+
+Run `dagger check` from the workspace root to exercise the module's checks against the project. By default, this also checks for stale generated files. Use `dagger check --generated=true` to include those checks even when the workspace disables them. To test a single function that uses the engine, call it directly, for example `dagger api call build-tools container workdir`.
+
+### In CI
+
+Pin a Dagger version compatible with the workspace in CI. For example, this GitHub Actions workflow checks the project and generated files.
+
+```yaml title=".github/workflows/ci.yml"
+name: Checks
+on: [push, pull_request]
+jobs:
+  ci:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dagger/dagger-for-github@v6
+        with:
+          version: "1.0.0-beta.32"
+          verb: check
+          args: --generated=true
+```
+
+## Packaging and release
+
+Distribute the module as Git source. Select the [target version](#engine-version), run `dagger generate -y` and check the result with `dagger check --generated=true`. Commit the source, configuration, lockfiles and generated SDK together. Tag the release and push the tag.
+
+Consumers install the module by the path containing `dagger-module.toml`. For example, for a repository tagged `v1.2.0` with the module in its default subdirectory, substitute the repository owner and name in this command.
+
+```shell
+dagger module install github.com/OWNER/REPO/.dagger/modules/build-tools@v1.2.0
+```
+
+To call that release from another module, use the same address with [`dagger module client add`](#module-dependencies) in the consuming module's scope.
+
+## Troubleshooting
+
+| Symptom | What to check |
+| --- | --- |
+| `dagger init` or `dagger develop` is missing | Use [`dagger module init elixir`](#create-a-module) and `dagger generate` |
+| No files after init | Apply the changeset with `-y` or accept the interactive prompt |
+| Mix cannot find `./dagger_sdk` or the engine cannot read the entrypoint | Run `dagger generate -y`. Check for a Git ignore rule above the module that hides the generated directory |
+| Generation skips the module | Look for `.dagger-elixir-sdk-skip-generate` at or above the module directory. `skipGenerateFilename` can change the marker name |
+| A new function or client is missing | Check the scope in `dagger.toml`, then regenerate. Check the function in `types.dang` or the client in `dagger_sdk/lib/dagger/gen/` |
+| `type ... is not supported` | Use a [supported typespec](#arguments-and-return-values), for example `String.t()` for a string |
+| Generation cannot find the main object | Check the `name:` on `use Dagger.Mod.Object` against the module name, for example `BuildTools` for `build-tools` |
+| Version mismatch | Compare the running engine with the `Dagger` import in `dang.toml`. Upgrade the engine or select a supported `targetVersion` and regenerate |
+
+## Next steps
+
+- [SDKs overview](./index.mdx)
+- [API types](../api/index.mdx)
+- [Generating code](../../using/generating.mdx)

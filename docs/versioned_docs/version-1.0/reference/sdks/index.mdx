@@ -1,0 +1,76 @@
+---
+slug: /reference/sdks
+title: "SDKs"
+description: "Choose an SDK, develop a Dagger module and design a typed API for automation."
+---
+
+# SDKs
+
+A Dagger module exposes a typed API for automation. Call its functions from the CLI, another module or an agent. Modules written in different languages share the same [type system](../api/index.mdx), so a Go function can pass a `Container` to a Python function.
+
+## When to build a module
+
+Build a module when a workflow runs often or in several places. Give the workflow a name, capture the project's conventions in defaults and expose the inputs that callers need to change. A single command that's already easy to run may need no wrapper.
+
+Install a module in a workspace to make its commands available to the project. Publish a reusable module when several projects need the same capability. See the [Quickstart](../../getting-started/quickstart.mdx).
+
+## Developer workflow
+
+Each SDK is itself a Dagger module. Start at the root of a Git repository with the [Dagger CLI](../../getting-started/install.mdx) and a compatible engine. The commands below use Go. Each [SDK guide](#choose-your-sdk) gives the corresponding commands and starter files for that language.
+
+1. **Install the SDK** once per workspace with `dagger module install dagger.io/sdk/go`. Dagger registers the SDK in the active `dagger.toml`, creating the file if needed. It records the resolved release in `dagger.lock`
+2. **Create the module** with `dagger module init go --name build-tools -y`. The [changeset](../../using/generating.mdx) includes starter source, generated files and workspace configuration. Dagger installs `build-tools` and registers `.dagger/modules/build-tools` beside `dagger.toml` as the directory the SDK manages (its scope). Naming the module leaves the workspace main module unchanged
+3. **Write functions and objects** in the starter source. The [module manifest](../config-files/dagger-module-toml.mdx) tells the engine how to load the API
+4. **Add dependencies** from the module directory with `dagger module client add <target> -y`. Supply a module address such as `github.com/shykes/daggerverse/hello@v0.3.0` or an explicit local path such as `../build-env`. Dagger records the target in the deepest enclosing scope in `dagger.toml` and regenerates that scope. Use `--sdk=go` to select Go when several SDKs share the scope. See the [Go dependency example](./go.mdx#module-dependencies) for the call
+5. **Regenerate** from the workspace root with `dagger generate -y` after changing the public API, SDK settings or SDK release. Dagger selects project generators from each module's existing entrypoint and runs them alongside the SDK generators before applying any changes. After adding or removing a generator, a second run may be needed to use the updated entrypoint. See the [SDK guides](#choose-your-sdk) for the files each SDK updates and how to refresh them. Dang source edits take effect on the next call
+6. **Check and test** with `dagger check --generated=true` to run workspace checks and detect stale generated files. Run the module's language-specific tests as described in its guide
+
+Use `-y` to apply changesets without prompting, including in non-interactive runs. Omit it to review and confirm interactively. Commit the source, generated files, configuration and lockfiles together.
+
+## Designing a good API
+
+Start with the call people should remember.
+
+- **Name for intent.** Choose names that describe the caller's goal
+- **Type inputs honestly.** Use Dagger types for inputs, defaults for conventions, settings for team-wide values and `Secret` for credentials. Avoid implicit environment variables and assumed host paths
+- **Return rich values.** Return a `Container`, a `Directory` or a `Changeset` so another function can continue the workflow
+- **Make side effects explicit.** Return a `Changeset` for file edits and a `Service` for a long-running dependency. Give functions that publish or export clear names
+- **Keep the boundary clean.** Expose a small public API. Keep helpers, intermediate containers and generated files private so callers don't need to know internal paths
+- **Fail usefully.** Validate inputs before expensive work begins. Explain what failed, where the problem lies and what the caller can try next
+
+## Checks, generators, and services
+
+All eight SDKs support checks, generators and services alongside ordinary functions. Define them so Dagger can call them without caller-supplied arguments.
+
+- **Checks** validate the project with tests, linters, scans or policy rules. Run them with [`dagger check`](../../using/checking.mdx) locally or in CI, or use Cloud Checks
+- **Generators** return reviewable [changesets](../../using/generating.mdx) for tasks such as code generation, formatting and lockfile updates. Run them with `dagger generate`
+- **Services** return a `Service` such as a database, web server or proxy. Start them with [`dagger start`](../../using/services.mdx)
+
+Follow the [SDK guide](#choose-your-sdk) for the declarations and return types. For example, Go discovers services by return type. Elixir uses the `:up` flag on a `defn` declaration.
+
+Use settings and environments for team and per-context defaults, explicit `Secret` inputs for credentials and Dagger Cloud for traces and remote execution.
+
+### Collections
+
+A collection exposes objects discovered at runtime, each with a unique key. For example, `dagger check --go-package=sdk/go` [selects one package](../../using/checking.mdx#select-collection-items). A batch function can run a single command over the selected items, such as `go test` for several tests in a package.
+
+See the collection declarations for [Dang](./dang.mdx#collections), [Go](./go.mdx#collections), [TypeScript](./typescript.mdx#collections), [Python](./python.mdx#collections), [Java](./java.mdx#collections), [Elixir](./elixir.mdx#collections) and [Ruby](./ruby.mdx#collections). The PHP SDK doesn't expose collection declarations.
+
+## Quality
+
+Document each public function and argument so callers can use `dagger api call --help`. Cover the main path and important failure modes with tests. Treat the API as a contract. Renaming a function or changing a default can break callers. Publish modules as versioned Git refs for consumers to install with `dagger module install`.
+
+## Choose your SDK
+
+Each guide covers project layout, dependencies, testing and release. By default, all eight SDKs manage `dagger-module.toml`. Dang uses the engine's built-in runtime directly. The other SDKs generate a Dang entrypoint that describes the API and runs the module code.
+
+| SDK guide | How to define the API | What the SDK generates by default |
+|---|---|---|
+| [Dang](./dang.mdx) | Write public declarations in `main.dang` | A native manifest on Dagger v1.0.0-beta.33 or later. The SDK records the required Dagger version and dependencies in `dang.toml`. Calls use no generated client files |
+| [Go](./go.mdx) | Use structs and exported methods with `dagger.io/dagger/core` | Dispatch code, an entrypoint under `internal/dagger/` and a Go package per dependency |
+| [TypeScript](./typescript.mdx) | Decorate classes and methods. Node is the default runtime, with Bun and Deno available | An entrypoint and dispatcher in `entrypoint/`, a loader and separate dependency packages in `clients/` |
+| [Python](./python.mdx) | Use type hints and decorators from `dagger` | An entrypoint in `sdk/entrypoint/` and local dependency packages in the uv workspace |
+| [Java](./java.mdx) | Annotate classes using the published Maven libraries and annotation processor | Java and Dang entrypoints and checksums in `src/generated/`, plus dependency clients in `clients/` |
+| [PHP](./php.mdx) | Apply attributes to classes and methods | A local Composer package in `sdk/` with the dispatcher, entrypoint and dependency clients |
+| [Elixir](./elixir.mdx) | Declare typed functions with `defn` in a Mix project | The SDK library, core and module clients and entrypoint in `dagger_sdk/` |
+| [Ruby](./ruby.mdx) | Annotate classes with inline RBS signatures and check types with Steep. This SDK is experimental | Local client gems, `dagger.gemfile`, `Gemfile.lock` and an entrypoint in `sdk/entrypoint/` |

@@ -1,0 +1,1388 @@
+---
+title: "PHP SDK"
+slug: /reference/sdks/php
+description: "Write Dagger modules in PHP with attributes, call dependencies through generated clients, and run checks, generators and services."
+---
+
+# PHP SDK
+
+The PHP SDK exposes PHP classes and methods as Dagger objects and functions. Use attributes to describe the API and `Dagger\core()` to work with containers, files and other [Dagger types](../api/index.mdx). Each module dependency gets its own PHP client.
+
+See the [SDKs overview](./index.mdx) for the shared workflow.
+
+## Create a module
+
+Run these commands at the root of a Git repository with the Dagger CLI and access to a Dagger Engine. The SDK runs PHP and Composer in containers. Install PHP and Composer locally for [editor support](#ide-and-composer-setup) or to run PHPUnit outside Dagger.
+
+```shell
+dagger module install dagger.io/sdk/php
+dagger module init php --name build-tools -y
+```
+
+`dagger module install` uses the active `dagger.toml` or creates one at the workspace root. Use `dagger module install --here dagger.io/sdk/php` to start a separate configuration in the current directory. Dagger records resolved references in `dagger.lock`.
+
+`dagger module init` returns a [changeset](../../using/generating.mdx) with the workspace registration, starter files and generated entrypoint. Use `-y` (`--auto-apply`) to write the changes without a prompt, including in non-interactive scripts. Omit it to review and confirm interactively. Use `--no-apply` to preview only. Coding agents must choose explicitly.
+
+### Where the module is created
+
+The default location is `.dagger/modules/<name>` beside the active `dagger.toml`. In a fresh workspace, the commands above install `build-tools` by name and register its directory as a PHP scope for generation. Specifying `--name` leaves the workspace main module unset.
+
+```toml title="dagger.toml"
+# Dagger workspace configuration
+# Install modules with: dagger module install <module>
+# Example:
+#   dagger module install dagger.io/linux/wolfi
+
+[modules]
+
+[modules.php-sdk]
+source = "dagger.io/sdk/php"
+
+[sdks.php]
+module = "php-sdk"
+
+[modules.build-tools]
+source = ".dagger/modules/build-tools"
+
+[sdks.php.scopes.".dagger/modules/build-tools"]
+is-module = true
+name = "build-tools"
+```
+
+Run Dagger commands from the workspace root unless indicated otherwise. The starter's `container` function copies the filtered workspace into `/src`. This call prints `/src`.
+
+```shell
+dagger api call build-tools container with-exec --args=pwd stdout
+```
+
+The following options control initialization.
+
+- Omit both `--name` and `--path` to infer `<project>-dev` from the config directory or workspace root and install it as main. Call the main module's functions without a module name
+- Use `--path ci` for a directory relative to the current directory or `--path /ci` for one relative to the workspace root. The directory name supplies the default module name. A custom path registers a scope only. Add `--install` to install the module too, or run `dagger module install ./ci` later for a module in `./ci`
+- Use `--install=false` to register a scope without installing the module. Use `--main` to install and select it as main, or `--main=false` to suppress automatic selection. Combining `--main` with `--install=false` is invalid
+- Use `--template empty` for a class without the starter constructor and function. Dagger records the template in the scope settings. Templates seed directories without a `composer.json`
+
+Run `dagger module init php --help` for the installed SDK's options.
+
+### Resulting file layout
+
+With [PHP SDK v1.6.0](https://github.com/dagger/php-sdk/tree/v1.6.0), the fresh workspace contains these files.
+
+```text
+.
+├── dagger.toml                         # workspace configuration
+├── dagger.lock                         # Dagger lockfile
+└── .dagger/modules/build-tools/
+    ├── .gitignore                      # generated rule for /vendor/
+    ├── dagger-module.toml              # generated module manifest
+    ├── composer.json                   # editable Composer manifest
+    ├── composer.lock                   # resolved Composer packages
+    ├── src/
+    │   └── BuildTools.php              # editable starter source
+    └── sdk/                            # generated local package
+        ├── .gitattributes              # marks generated files
+        ├── LICENSE                     # package license
+        ├── composer.json               # local package manifest
+        ├── bin/dagger-module           # PHP dispatcher
+        └── entrypoint/
+            ├── build.dang              # PHP container and Composer install
+            ├── dang.toml               # Dang language and Dagger API versions
+            ├── main.dang               # entrypoint and function calls
+            └── types.dang              # module API from the PHP declarations
+```
+
+Commit all the files shown, including both lockfiles and the entire `sdk/` directory. Local Composer installs go in `vendor/`, which is absent at init and stays ignored. Check that parent ignore rules allow the module files.
+
+```toml title="dagger-module.toml"
+name = "build-tools"
+
+[entrypoint]
+kind = "dang"
+source = "./sdk/entrypoint"
+```
+
+The engine loads the generated [Dang](./dang.mdx) entrypoint. Its build runs `composer install --no-autoloader` in a PHP 8.4 container before copying the starter source, then runs `composer dump-autoload`. Calls run `php sdk/bin/dagger-module` with the module's `vendor/autoload.php`. A change to a method body can reuse the installed packages.
+
+### Composer packages
+
+The module's Composer manifest maps `DaggerModule\` to `src/`. The path repository supplies `dagger/module-clients` even before the module has any dependencies on other Dagger modules.
+
+```json title="composer.json"
+{
+  "name": "daggermodule/build-tools",
+  "description": "",
+  "version": "1.0.0",
+  "minimum-stability": "dev",
+  "license": "proprietary",
+  "authors": [
+  ],
+  "repositories": [
+    {
+      "type": "path",
+      "url": "./sdk"
+    }
+  ],
+  "require": {
+    "php": "^8.2",
+    "dagger/module-clients": "*@dev"
+  },
+  "autoload": {
+    "psr-4": {
+      "DaggerModule\\": "src/"
+    }
+  },
+  "config": {
+    "platform": {
+      "php": "8.3.7"
+    }
+  }
+}
+```
+
+The local package in `sdk/` requires both published packages from Packagist at the same version. The starter's `minimum-stability` allows the development package and beta releases. Composer records all three packages in the module's `composer.lock`.
+
+```json title="sdk/composer.json"
+{
+    "name": "dagger/module-clients",
+    "license": "Apache-2.0",
+    "require": {
+        "dagger/dagger": "1.0.0-beta.32",
+        "dagger/clients-core": "1.0.0-beta.32"
+    },
+    "autoload": {
+        "psr-4": {
+            "Dagger\\": "generated/"
+        }
+    }
+}
+```
+
+Composer loads the PHP library, including attributes and `core()`, from `dagger/dagger`. Core API classes such as `Dagger\Container` come from `dagger/clients-core`. The local package maps `Dagger\` to `sdk/generated/` for [module clients](#module-dependencies) and interface implementations. That directory appears when there is code to generate.
+
+## Define objects and functions
+
+The SDK scans `src/` for classes marked with `#[DaggerObject]`. The main class name is the PascalCase form of the module name. The default template writes this file.
+
+```php title="src/BuildTools.php"
+<?php
+
+declare(strict_types=1);
+
+namespace DaggerModule;
+
+use Dagger\Attribute\DaggerFunction;
+use Dagger\Attribute\DaggerObject;
+use Dagger\Attribute\Doc;
+use Dagger\Container;
+use Dagger\Directory;
+use Dagger\Workspace;
+
+use function Dagger\core;
+
+#[DaggerObject]
+class BuildTools
+{
+    #[DaggerFunction]
+    #[Doc('Image the build runs on')]
+    public string $baseImageAddress;
+
+    private Directory $source;
+
+    #[DaggerFunction]
+    public function __construct(Workspace $ws, string $baseImageAddress = 'alpine:3.24')
+    {
+        $this->baseImageAddress = $baseImageAddress;
+        $this->source = $ws->directory('/', exclude: ['**/.dagger', '**/.git'], gitignore: true);
+    }
+
+    #[DaggerFunction]
+    #[Doc('A container with the workspace source, ready to build')]
+    public function container(): Container
+    {
+        return core()
+            ->container()
+            ->from($this->baseImageAddress)
+            ->withDirectory('/src', $this->source)
+            ->withWorkdir('/src');
+    }
+}
+```
+
+The constructor receives the current [workspace](#workspace-inputs). Its optional image argument can be set before the function name.
+
+```shell
+dagger api call build-tools --base-image-address=alpine:3.23 container with-exec --args=pwd stdout
+```
+
+Each class belongs in its own PSR-4 file under `src/`. Mark the class with `#[DaggerObject]` and each callable public method with `#[DaggerFunction]`. Other methods remain PHP helpers. Declare named or nullable named types for arguments and return values. Union and intersection types are unsupported. Throw an exception to fail a call.
+
+The examples below are independent. A complete `src/BuildTools.php` replaces the starter. For method examples, add the methods inside the class and any new `use` declarations alongside the existing imports. Regenerate after changing the public API.
+
+For example, this alternative main class exposes two greeting functions.
+
+```php title="src/BuildTools.php"
+<?php
+
+declare(strict_types=1);
+
+namespace DaggerModule;
+
+use Dagger\Attribute\DaggerFunction;
+use Dagger\Attribute\DaggerObject;
+use Dagger\Attribute\Doc;
+
+#[DaggerObject]
+#[Doc('A simple example module to say hello.')]
+class BuildTools
+{
+    #[DaggerFunction]
+    #[Doc('Return a greeting')]
+    public function hello(
+        #[Doc('Who to greet')]
+        string $name,
+        #[Doc('The greeting to display')]
+        string $greeting,
+    ): string {
+        return "{$greeting}, {$name}!";
+    }
+
+    #[DaggerFunction]
+    #[Doc('Return a loud greeting')]
+    public function loudHello(
+        #[Doc('Who to greet')]
+        string $name,
+        #[Doc('The greeting to display')]
+        string $greeting,
+    ): string {
+        return strtoupper("{$greeting}, {$name}!");
+    }
+}
+```
+
+```shell
+dagger generate -y
+dagger api call build-tools hello --name=World --greeting=Hello
+# Hello, World!
+
+dagger api call build-tools loud-hello --name=World --greeting=Hello
+# HELLO, WORLD!
+```
+
+For a one-off call to an uninstalled module, use `dagger api call -m ./ci` followed by the function and arguments. The CLI converts PHP method and argument names to kebab-case (`loudHello` becomes `loud-hello`, `$name` becomes `--name`).
+
+### The constructor
+
+Mark `__construct` on the main class with `#[DaggerFunction]` to make it the module's constructor. Its arguments become arguments of the main object, and the initialized instance is the main object. Use it for module-wide configuration and shared state.
+
+Dagger supplies a `Workspace` automatically. Store a directory on the object to reuse it across calls.
+
+```php title="src/BuildTools.php"
+<?php
+
+declare(strict_types=1);
+
+namespace DaggerModule;
+
+use Dagger\Attribute\DaggerFunction;
+use Dagger\Attribute\DaggerObject;
+use Dagger\Attribute\Doc;
+use Dagger\Attribute\ReturnsListOfType;
+use Dagger\Directory;
+use Dagger\Workspace;
+
+use function Dagger\core;
+
+#[DaggerObject]
+class BuildTools
+{
+    private Directory $source;
+
+    #[DaggerFunction]
+    public function __construct(
+        #[Doc('The current workspace, auto-populated by Dagger.')]
+        Workspace $ws,
+    ) {
+        // Read the workspace root on demand.
+        $this->source = $ws->directory('/');
+    }
+
+    #[DaggerFunction]
+    #[ReturnsListOfType('string')]
+    public function entries(): array
+    {
+        return core()
+            ->container()
+            ->from('alpine:latest')
+            ->withMountedDirectory('/app', $this->source)
+            ->directory('/app')
+            ->entries();
+    }
+}
+```
+
+Dagger serializes instance state, including private properties, between calls in a chain. Only public properties marked with `#[DaggerFunction]` become readable API fields. A private property can hold intermediate results, but its value is still serialized.
+
+```php
+#[DaggerObject]
+class LintRun
+{
+    #[DaggerFunction]
+    #[Doc('The directory that was linted')]
+    public Directory $source;
+
+    // Present in PHP, hidden from the API.
+    private string $report = '';
+}
+```
+
+On a constructor marked with `#[DaggerFunction]`, `public function __construct(private readonly string $greeting = 'Hello')` both declares the argument and stores it. A class that declares fields but no constructor gets an implicit no-argument constructor.
+
+## Arguments and return values
+
+Dagger derives a function's argument and return types from the PHP signature. The table shows common mappings.
+
+| PHP type | Dagger type |
+|---|---|
+| `string` | `String` |
+| `int` | `Int` |
+| `float` | `Float` |
+| `bool` | `Boolean` |
+| `void` or `null` | `Void` |
+| `array` with `#[ListOfType('T')]` / `#[ReturnsListOfType('T')]` | `[T]` (list) |
+| `Dagger\Workspace` | `Workspace` |
+| `Dagger\Directory` | `Directory` |
+| `Dagger\File` | `File` |
+| `Dagger\Container` | `Container` |
+| `Dagger\Secret` | `Secret` |
+| `Dagger\Service` | `Service` |
+| a `#[DaggerObject]` class `T` | object `T` |
+| a `#[DaggerObject]` interface `T` | interface `T` |
+| a `#[DaggerObject]` enum `T` | enum `T` |
+
+### Lists
+
+PHP's `array` type carries no element type, so a list argument or return value must declare its element type with an attribute. Use `#[ListOfType]` on parameters and fields, and `#[ReturnsListOfType]` on methods. The SDK does not read docblock annotations such as `@param string[]`.
+
+```php
+use Dagger\Attribute\ListOfType;
+use Dagger\Attribute\ReturnsListOfType;
+
+#[DaggerFunction]
+#[ReturnsListOfType('string')]
+public function capitalizeStrings(
+    #[ListOfType('string')]
+    array $values,
+): array {
+    return array_map(fn(string $v) => ucwords($v), $values);
+}
+
+#[DaggerFunction]
+#[ReturnsListOfType(Directory::class)]
+public function split(
+    #[ListOfType(Directory::class)]
+    array $dirs,
+): array {
+    return $dirs;
+}
+```
+
+The element type may be a scalar name (`'string'`, `'int'`, `'float'`, `'bool'`), a class name, or a nested `ListOfType` for lists of lists.
+
+### Documentation
+
+The `#[Doc]` attribute supplies API documentation for `dagger api functions build-tools` and `dagger api call build-tools --help`. Place it on a method to document the function, on a parameter to document that argument, and on the main class to document the whole module. The SDK ignores PHP docblocks.
+
+```php
+#[DaggerFunction]
+#[Doc('Return a greeting')]
+public function hello(
+    #[Doc('Who to greet')]
+    string $name,
+): string {
+    return "Hello, {$name}!";
+}
+```
+
+### Optional and default arguments
+
+Dagger arguments are required by default. A PHP default or a nullable type makes an argument optional.
+
+```php title="default value"
+#[DaggerFunction]
+public function hello(string $name = 'world'): string
+{
+    return "Hello, {$name}";
+}
+```
+
+```php title="optional"
+#[DaggerFunction]
+public function hello(?string $name): string
+{
+    if ($name !== null) {
+        return "Hello, {$name}";
+    }
+    return 'Hello, world';
+}
+```
+
+- A PHP default supplies the value of an omitted argument
+- A nullable type with no default (`?string $name`) makes the argument optional and passes `null` when omitted
+- A `Directory` or `File` parameter with `#[DefaultPath]` is also optional. See [Default paths](#default-paths)
+
+### Nullability
+
+Use a nullable type (`?Dagger\Secret`, `?Dagger\Container`) when an argument may be absent. In this alternative to the starter, the constructor computes a fallback container. Replace the starter fields and methods with this code.
+
+```php
+private Container $ctr;
+
+#[DaggerFunction]
+public function __construct(?Container $ctr = null)
+{
+    $this->ctr = $ctr ?? core()->container()->from('alpine:3');
+}
+
+#[DaggerFunction]
+public function container(): Container
+{
+    return $this->ctr;
+}
+```
+
+### Enums
+
+Model a closed set of values as a PHP enum marked with `#[DaggerObject]`. Dagger turns it into an enum and validates inputs. `#[Doc]` works on the enum itself and on each case.
+
+```php title="src/Severity.php"
+<?php
+
+declare(strict_types=1);
+
+namespace DaggerModule;
+
+use Dagger\Attribute\DaggerObject;
+use Dagger\Attribute\Doc;
+
+#[DaggerObject]
+#[Doc('Vulnerability severity levels.')]
+enum Severity: string
+{
+    #[Doc('Undetermined risk.')]
+    case Unknown = 'UNKNOWN';
+
+    #[Doc('Minimal risk.')]
+    case Low = 'LOW';
+
+    #[Doc('Moderate risk.')]
+    case Medium = 'MEDIUM';
+
+    #[Doc('Serious risk.')]
+    case High = 'HIGH';
+
+    #[Doc('Severe risk.')]
+    case Critical = 'CRITICAL';
+}
+```
+
+A function that takes a `Severity` receives a PHP case. This example passes its backing value to Trivy.
+
+```php
+#[DaggerFunction]
+public function scan(string $ref, Severity $severity): string
+{
+    return core()
+        ->container()
+        ->from('aquasec/trivy:0.50.4')
+        ->withExec(['trivy', 'image', "--severity={$severity->value}", $ref])
+        ->stdout();
+}
+```
+
+The SDK discovers enums marked with `#[DaggerObject]`. It supports pure enums and string- or integer-backed enums. An enum needs at least one case. Generation rejects cases whose names collide after conversion, such as `Low` and `LOW`.
+
+API identifiers come from case names (`Critical` becomes `CRITICAL`, `NotFound` becomes `NOT_FOUND`). Use the identifier on the CLI, regardless of the backing value. Matching is case-insensitive. An invalid choice lists the allowed values.
+
+```shell
+dagger api call build-tools scan --ref=alpine:3.24 --severity=FOO
+# invalid argument "FOO" for "--severity" flag: value should be one of CRITICAL,HIGH,LOW,MEDIUM,UNKNOWN
+```
+
+The published core client supplies PHP enums for existing API types, such as `Dagger\NetworkProtocol::TCP`.
+
+### Custom object types
+
+Return an instance of another `#[DaggerObject]` class to expose a custom object. Public properties marked `#[DaggerFunction]` become readable fields, and `#[DaggerFunction]` methods on the class become chainable functions. Dagger prefixes custom type names with the module name in the API schema (for example `BuildToolsOrganization`) to avoid collisions.
+
+```php title="src/BuildTools.php"
+<?php
+
+declare(strict_types=1);
+
+namespace DaggerModule;
+
+use Dagger\Attribute\DaggerFunction;
+use Dagger\Attribute\DaggerObject;
+
+#[DaggerObject]
+class BuildTools
+{
+    #[DaggerFunction]
+    public function daggerOrganization(): Organization
+    {
+        return new Organization(
+            url: 'https://github.com/dagger',
+            members: [
+                new Account('jane', 'jane@example.com'),
+                new Account('john', 'john@example.com'),
+            ],
+        );
+    }
+}
+```
+
+```php title="src/Organization.php"
+<?php
+
+declare(strict_types=1);
+
+namespace DaggerModule;
+
+use Dagger\Attribute\DaggerFunction;
+use Dagger\Attribute\DaggerObject;
+use Dagger\Attribute\ListOfType;
+
+#[DaggerObject]
+class Organization
+{
+    public function __construct(
+        #[DaggerFunction]
+        public string $url,
+        #[DaggerFunction]
+        #[ListOfType(Account::class)]
+        public array $members,
+    ) {
+    }
+}
+```
+
+```php title="src/Account.php"
+<?php
+
+declare(strict_types=1);
+
+namespace DaggerModule;
+
+use Dagger\Attribute\DaggerFunction;
+use Dagger\Attribute\DaggerObject;
+
+#[DaggerObject]
+class Account
+{
+    public function __construct(
+        #[DaggerFunction]
+        public string $username,
+        #[DaggerFunction]
+        public string $email,
+    ) {
+    }
+
+    #[DaggerFunction]
+    public function url(): string
+    {
+        return 'https://github.com/' . $this->username;
+    }
+}
+```
+
+Regenerate the API to chain calls across the list of accounts.
+
+```shell
+dagger generate -y
+dagger api call build-tools dagger-organization members url
+```
+
+```text
+https://github.com/jane
+https://github.com/john
+```
+
+### Interfaces
+
+A module interface accepts objects from any module that provides the required functions. Save this interface beside the starter class. Each method needs `#[DaggerFunction]`.
+
+```php title="src/Linter.php"
+<?php
+
+declare(strict_types=1);
+
+namespace DaggerModule;
+
+use Dagger\Attribute\DaggerFunction;
+use Dagger\Attribute\DaggerObject;
+use Dagger\Attribute\Doc;
+use Dagger\Directory;
+
+#[DaggerObject]
+#[Doc('Anything that lints a directory')]
+interface Linter
+{
+    #[DaggerFunction]
+    #[Doc('The linter\'s report for a directory')]
+    public function lintReport(Directory $source): string;
+}
+```
+
+Add this method to the starter's `BuildTools` class.
+
+```php
+#[DaggerFunction]
+#[Doc('Lint the project with any linter')]
+public function lintWith(
+    #[Doc('The linter to run')]
+    Linter $linter,
+): string {
+    return $linter->lintReport($this->source);
+}
+```
+
+### PHP linter module
+
+The `phpcs` module below works both as a `Linter` and as a [direct dependency](#module-dependencies). Create it from the workspace root. The empty template supplies a class without a workspace constructor.
+
+```shell
+dagger module init php --name phpcs --template empty -y
+```
+
+Replace its class with the following implementation. PHP_CodeSniffer exits with a nonzero status for coding standard violations. `ReturnType::ANY` allows the method to read the report in that case.
+
+```php title=".dagger/modules/phpcs/src/Phpcs.php"
+<?php
+
+declare(strict_types=1);
+
+namespace DaggerModule;
+
+use Dagger\Attribute\DaggerFunction;
+use Dagger\Attribute\DaggerObject;
+use Dagger\Attribute\Doc;
+use Dagger\Directory;
+use Dagger\ReturnType;
+
+use function Dagger\core;
+
+#[DaggerObject]
+#[Doc('Lint PHP code with PHP_CodeSniffer.')]
+class Phpcs
+{
+    #[DaggerFunction]
+    #[Doc('PHP_CodeSniffer\'s report for a directory')]
+    public function lintReport(
+        #[Doc('The PHP code to lint')]
+        Directory $source,
+    ): string {
+        return core()
+            ->container()
+            ->from('composer:2')
+            ->withEnvVariable('COMPOSER_HOME', '/tmp/tools')
+            ->withExec(['composer', 'global', 'require', '--quiet', 'squizlabs/php_codesniffer'])
+            ->withDirectory('/src', $source)
+            ->withWorkdir('/src')
+            ->withExec(['/tmp/tools/vendor/bin/phpcs', '--standard=PSR12', '--report=summary', '.'], expect: ReturnType::ANY)
+            ->stdout();
+    }
+}
+```
+
+Regenerate after saving the file.
+
+```shell
+dagger generate -y
+```
+
+With `Linter` and `lintWith` in place, run this from a workspace with PHP source files. The shell passes the `phpcs` object to `lintWith` because its `lintReport` method matches the interface.
+
+```shell
+dagger -c 'build-tools | lint-with $(phpcs)'
+```
+
+Generation writes the interface implementation to `sdk/generated/ModuleInterfaces/Linter.php`. Functions can accept lists of interface values. They can return an interface value or list received as an argument. The SDK imposes these restrictions.
+
+- Use scalar types (`bool`, `int`, `float`, `string`) or non-null core objects such as `Directory` in method signatures. Methods can also return `void`
+- Avoid static or variadic methods, the reserved method names `id` and `queryLeaf`, and a constant named `GRAPHQL_TYPE`
+- An object field cannot hold an interface
+- A module loaded under a dependency alias cannot take its own interfaces
+
+## Working with core Dagger types
+
+Import `use function Dagger\core;` to build containers, mount directories and files, handle secrets and run services. Core types live in the `Dagger` namespace.
+
+### Containers
+
+Each builder method returns a new immutable `Container`. Dagger caches the steps. This function needs a Node.js project with a build script.
+
+```php
+#[DaggerFunction]
+#[Doc('Build and return a container')]
+public function build(Directory $source): Container
+{
+    return core()
+        ->container()
+        ->from('node:20')
+        ->withDirectory('/app', $source)
+        ->withWorkdir('/app')
+        ->withExec(['npm', 'install'])
+        ->withExec(['npm', 'run', 'build']);
+}
+```
+
+### Directories and files
+
+Functions can accept and return `Directory` and `File` objects. Mount them into containers or export them to the host. Optional arguments such as `exclude` can be passed by name.
+
+```php
+use Dagger\Attribute\ListOfType;
+
+#[DaggerFunction]
+public function copyDirectoryWithExclusions(
+    #[Doc('Source directory')]
+    Directory $source,
+    #[Doc('Exclusion patterns')]
+    #[ListOfType('string')]
+    array $exclude = [],
+): Container {
+    return core()
+        ->container()
+        ->from('alpine:latest')
+        ->withDirectory('/src', $source, exclude: $exclude);
+}
+```
+
+### Workspace inputs {#workspace-inputs}
+
+Declare a `Dagger\Workspace` argument on a constructor or function to read the current project. Dagger supplies it automatically and omits it from the CLI arguments. Project content loads on demand. This variant of `build` reads a Node.js project from the workspace root.
+
+```php title="src/BuildTools.php"
+<?php
+
+declare(strict_types=1);
+
+namespace DaggerModule;
+
+use Dagger\Attribute\DaggerFunction;
+use Dagger\Attribute\DaggerObject;
+use Dagger\Attribute\Doc;
+use Dagger\Container;
+use Dagger\Directory;
+use Dagger\Workspace;
+
+use function Dagger\core;
+
+#[DaggerObject]
+class BuildTools
+{
+    private Directory $source;
+
+    #[DaggerFunction]
+    public function __construct(
+        #[Doc('The current workspace, auto-populated by Dagger.')]
+        Workspace $ws,
+    ) {
+        // Pull the workspace root as a Directory (lazy, no upload yet).
+        $this->source = $ws->directory('/');
+    }
+
+    // Functions reuse the pulled Directory like any other.
+    #[DaggerFunction]
+    public function build(): Container
+    {
+        return core()
+            ->container()
+            ->from('node:20')
+            ->withDirectory('/app', $this->source)
+            ->withWorkdir('/app')
+            ->withExec(['npm', 'install'])
+            ->withExec(['npm', 'run', 'build']);
+    }
+}
+```
+
+These `Workspace` methods read project content.
+
+| Accessor | Signature | Returns |
+|---|---|---|
+| `directory` | `$ws->directory(string $path, ?array $exclude = [], ?array $include = [], ?bool $gitignore = false): Directory` | a `Directory` at `$path` |
+| `file` | `$ws->file(string $path): File` | a `File` at `$path` |
+| `findUp` | `$ws->findUp(string $name, ?string $from = '.'): string` | the workspace path of `$name`, searching upward |
+
+Relative paths start at the workspace's current working directory. Absolute paths start at its root. For example, `$ws->directory('.')` reads the current directory and `$ws->directory('/')` reads the root.
+
+Use `exclude`, `include` or `gitignore` to limit the files that can invalidate cached results. This constructor replaces the one above.
+
+```php
+#[DaggerFunction]
+public function __construct(Workspace $ws)
+{
+    $this->source = $ws->directory(
+        '/',
+        exclude: ['vendor', '.git', 'dist'],
+        // include: ['app/', 'composer.*'],   // allowlist instead
+        // gitignore: true,                   // apply .gitignore rules
+    );
+}
+```
+
+`findUp` searches upward for a marker such as `composer.json`, stopping at the workspace boundary. Use `from:` to change the starting directory. A match gives an absolute workspace path.
+
+### Default paths {#default-paths}
+
+A `Directory` or `File` argument with `#[DefaultPath]` is optional. For a local module, relative defaults start at the module directory. Absolute defaults start at the context root. In this example, omitting `--source` lists the module files.
+
+```php
+use Dagger\Attribute\ReturnsListOfType;
+use Dagger\Attribute\DefaultPath;
+use Dagger\Attribute\Ignore;
+
+#[DaggerFunction]
+#[ReturnsListOfType('string')]
+public function readDir(
+    #[DefaultPath('.')]
+    #[Ignore('vendor/', 'tests/')]
+    Directory $source,
+): array {
+    return $source->entries();
+}
+```
+
+`#[Ignore]` filters paths loaded for a `Directory` argument using Git ignore patterns. Use a `Workspace` argument to read the project from the invocation directory.
+
+### Secrets
+
+Use `Dagger\Secret` for sensitive inputs. Pass the secret directly to the container that needs it. Avoid printing it or writing it to a file in the output.
+
+```php
+use Dagger\Secret;
+
+#[DaggerFunction]
+#[Doc('Query the GitHub API')]
+public function githubApi(
+    #[Doc('GitHub API token')]
+    Secret $token,
+): string {
+    return core()
+        ->container()
+        ->from('alpine:3.24')
+        ->withExec(['apk', 'add', 'curl'])
+        ->withSecretVariable('GITHUB_API_TOKEN', $token)
+        ->withExec(['sh', '-c', 'curl "https://api.github.com/repos/dagger/dagger/issues" --header "Authorization: Bearer $GITHUB_API_TOKEN"'])
+        ->stdout();
+}
+```
+
+The CLI accepts several secret providers. For the file provider, keep the token file outside the workspace. The starter's `container` function copies the filtered workspace into `/src`. A token file included in that copy can enter the build cache as plaintext even when `githubApi` receives the token as a `Secret`.
+
+```shell
+dagger api call build-tools github-api --token=env://GITHUB_TOKEN     # environment variable
+dagger api call build-tools github-api --token="file://$HOME/.config/build-tools/token.txt" # file
+dagger api call build-tools github-api --token="cmd://gh auth token"   # command output
+dagger api call build-tools github-api --token=op://vault/item/field # 1Password
+```
+
+### Services
+
+Return a `Dagger\Service` to expose a long-running process. Use `withServiceBinding` to give it a hostname inside another container. This example calls the HTTP service at `www:8080`.
+
+```php
+use Dagger\Service;
+
+#[DaggerFunction]
+#[Doc('Start and return an HTTP service')]
+public function httpService(): Service
+{
+    return core()
+        ->container()
+        ->from('python')
+        ->withWorkdir('/srv')
+        ->withNewFile('index.html', 'Hello, world!')
+        ->withExposedPort(8080)
+        ->asService(args: ['python', '-m', 'http.server', '8080']);
+}
+
+#[DaggerFunction]
+#[Doc('Send a request to an HTTP service and return the response')]
+public function get(): string
+{
+    return core()
+        ->container()
+        ->from('alpine')
+        ->withServiceBinding('www', $this->httpService())
+        ->withExec(['wget', '-O-', 'http://www:8080'])
+        ->stdout();
+}
+```
+
+### A larger example
+
+This module expects a Composer project at the workspace root with PHPUnit installed as a dependency and a configured test suite. It caches Composer downloads, exposes a build container and runs the tests as a check. The separate `failures` method reads the failure count from a JUnit report.
+
+```php title="src/BuildTools.php"
+<?php
+
+declare(strict_types=1);
+
+namespace DaggerModule;
+
+use Dagger\Attribute\Check;
+use Dagger\Attribute\DaggerFunction;
+use Dagger\Attribute\DaggerObject;
+use Dagger\Attribute\Doc;
+use Dagger\Container;
+use Dagger\Directory;
+use Dagger\Workspace;
+
+use function Dagger\core;
+
+#[DaggerObject]
+#[Doc('Build and test a PHP application')]
+class BuildTools
+{
+    private Directory $source;
+
+    #[DaggerFunction]
+    public function __construct(Workspace $ws)
+    {
+        $this->source = $ws->directory('/', exclude: ['vendor', '.git', '.dagger']);
+    }
+
+    #[DaggerFunction]
+    #[Doc('Return a container with the application and its dependencies installed')]
+    public function build(): Container
+    {
+        return core()
+            ->container()
+            ->from('composer:2')
+            ->withMountedCache('/tmp/cache', core()->cacheVolume('composer'))
+            ->withDirectory('/app', $this->source)
+            ->withWorkdir('/app')
+            ->withExec(['composer', 'install', '--no-interaction']);
+    }
+
+    #[DaggerFunction, Check]
+    #[Doc('Run the test suite')]
+    public function test(): void
+    {
+        $this->build()->withExec(['vendor/bin/phpunit'])->sync();
+    }
+
+    #[DaggerFunction]
+    #[Doc('Return the number of failing tests, parsed from the report')]
+    public function failures(): int
+    {
+        $report = $this->build()
+            ->withExec(['vendor/bin/phpunit', '--log-junit', 'report.xml'], expect: \Dagger\ReturnType::ANY)
+            ->file('report.xml')
+            ->contents();
+
+        $xml = new \SimpleXMLElement($report);
+
+        return (int) $xml->testsuite['failures'];
+    }
+}
+```
+
+## Module dependencies
+
+Use a generated client to call another Dagger module directly. Start with the default `build-tools` starter. Follow the [PHP linter module](#php-linter-module) instructions through `dagger generate -y` to create the local `phpcs` dependency. The caller can use this client without declaring a `Linter` interface.
+
+From the workspace root, enter the caller's directory.
+
+```shell
+cd .dagger/modules/build-tools
+dagger module client scope --sdk=php
+dagger module client add ../phpcs --sdk=php -y
+dagger module client list
+```
+
+PHP finds the nearest enclosing `composer.json`. Inside the generated `sdk/`, the owning project supplies the scope. Without `--sdk`, Dagger selects the deepest detected scope across installed SDKs. Specify the SDK to break a tie. Pass a module address or an explicit local path such as `../phpcs`. An installed name alone won't resolve.
+
+The list shows the recorded target relative to the workspace configuration.
+
+```text
+SCOPE                        SDK  TARGET
+.dagger/modules/build-tools  php  ./.dagger/modules/phpcs
+```
+
+The add command sets `clients = ["./.dagger/modules/phpcs"]` in the `build-tools` scope in `dagger.toml`. It generates `Client.php` and `Phpcs.php` in `sdk/generated/Clients/Phpcs/`. The existing Composer mapping covers the new namespace. The module manifest stays unchanged.
+
+Import the client in `src/BuildTools.php`, then add this method to `BuildTools`. The static constructor shares the session of `core()`, so the method can pass a `Directory` directly. The sample deliberately violates PSR-12.
+
+```php
+use Dagger\Clients\Phpcs\Client as Phpcs;
+
+#[DaggerFunction]
+#[Doc('Check a PHP sample against PSR-12')]
+public function phpcsReport(): string
+{
+    $sample = core()->directory()->withNewFile('sample.php', '<?php echo 1;');
+    return Phpcs::phpcs()->lintReport($sample);
+}
+```
+
+Return to the workspace root. Regenerate to expose the new method, then call it to print the report.
+
+```shell
+cd ../../..
+dagger generate -y
+dagger api call build-tools phpcs-report
+```
+
+Keep dependency types inside the implementation. A public Dagger function cannot take or return a generated module client's type.
+
+### Update or remove a client
+
+Run client commands in the caller's directory. Use the exact `TARGET` from `list`, including the leading `./` for a local target.
+
+```shell
+cd .dagger/modules/build-tools
+dagger module client update ./.dagger/modules/phpcs --sdk=php -y
+```
+
+Update refreshes the selected targets and regenerates affected scopes. Omit the target to update all clients in matching scopes containing the current directory. Use `list --all` or `update --all` to include all scopes. For a remote client, commit the updated `dagger.lock` and regenerated code together.
+
+To remove the dependency, delete `phpcsReport` and its import, then run these commands from the same module directory. Removal regenerates the scope without the client.
+
+```shell
+dagger module client rm ./.dagger/modules/phpcs --sdk=php -y
+cd ../../..
+```
+
+See [Client libraries](../client-libraries/index.mdx) for other client targets.
+
+### The global client
+
+The published `dagger/dagger` library always supplies `Dagger\dag()`. It returns the same core-only client as `Dagger\core()`. Use `core()` for new code. The SDK accepts `globalClient` and `--global-client` for compatibility. Neither changes the published functions or adds module constructors to them.
+
+## Regenerate bindings and generated files {#regenerate-bindings-and-generated-files}
+
+Regenerate after changing exposed PHP types, signatures, documentation or attributes. Also regenerate after changing SDK settings, Composer paths or client APIs. A method body change alone takes effect on the next call.
+
+```shell
+dagger generate -y
+```
+
+This runs workspace generators, including the PHP SDK generator for recorded scopes. Use `--no-apply` to review the changeset without writing it. To refresh only the SDK output, run `dagger generate dag://php-sdk/generate -y`. This is useful when a project generator still refers to an old signature.
+
+The SDK reconciles `dagger-module.toml` and replaces its generated `sdk/` tree, including the entrypoint, clients and interface implementations. It maintains the module's ignore rules.
+
+With an existing `composer.lock`, generation updates the three Dagger packages and their dependencies with Composer's `--minimal-changes` option. Without a lockfile, it runs `composer install`. It preserves authored source and the starter's existing Composer wiring. Review and commit the resulting changes.
+
+The default skip marker is `.dagger-php-sdk-skip-generate`. Place it at or above a module root to exclude that subtree from PHP generation.
+
+## Engine version
+
+The authoring SDK release and the Dagger API version are separate. Check `dagger.lock` for the resolved SDK tag and commit. To select a release at installation, include its tag.
+
+```shell
+dagger module install dagger.io/sdk/php@v1.6.0
+```
+
+For an existing installation named `php-sdk`, update the version request and regenerate.
+
+```shell
+dagger module update php-sdk --version v1.6.0
+dagger generate -y
+```
+
+PHP SDK v1.6.0 requires an engine from `v1.0.0-beta.27` to generate code. It targets `v1.0.0-beta.32` for the published packages, client schema and `DAGGER_CLIENT_VERSION` used for calls. Choose an SDK release with the desired target. PHP SDK v1.6.0 has no `targetVersion` setting.
+
+Generation writes the Dagger API import in `sdk/entrypoint/dang.toml`. The separate `dang` value selects the language version.
+
+```toml title="sdk/entrypoint/dang.toml"
+dang = "2.1"
+
+[imports]
+[imports.Dagger]
+dagger = "v1.0.0-beta.32"
+```
+
+Leave the generated import and package versions to the SDK. The generated module manifest has no `engineVersion`. An engine older than the target can only serve its own API.
+
+## Checks, generators, services, directives, and ignore patterns
+
+Import role attributes from `Dagger\Attribute` and add them alongside `#[DaggerFunction]`. Regenerate the entrypoint after adding or changing an attribute.
+
+| Attribute | Return type | Run by | Purpose |
+|---|---|---|---|
+| `#[Check]` | `void` | `dagger check` | validate the project (test/lint/scan) |
+| `#[Generate]` | `Changeset` | `dagger generate` | produce a diff to apply to the workspace |
+| `#[Up]` | `Service` | `dagger start` | start a long-running service |
+| `#[Agent]` | `LLM` | `dagger agent` | give an LLM a task |
+
+Checks, generators and services can require a `Workspace`. Any other argument needs a default, a nullable type or a supported `#[DefaultPath]`. The constructor must also work without caller-supplied arguments. Generators, services and agents need non-null returns.
+
+### Attributes
+
+The `Dagger\Attribute` namespace provides these attributes.
+
+| Attribute | Placement | Meaning |
+|---|---|---|
+| `#[DaggerObject]` | class, enum, or interface | expose the class as a Dagger object, the enum as a Dagger enum, or the interface as a Dagger interface |
+| `#[DaggerFunction]` | public method or property | expose the method as a function, or the property as a field |
+| `#[Doc('...')]` | class, enum, enum case, method, property or parameter | API documentation |
+| `#[Check]` | method (with `#[DaggerFunction]`) | mark the function as a [check](#checks) |
+| `#[Generate]` | method (with `#[DaggerFunction]`) | mark the function as a [generator](#generators) |
+| `#[Up]` | method (with `#[DaggerFunction]`) | mark the function as a [service](#up-services) |
+| `#[Agent]` | method (with `#[DaggerFunction]`) | mark the function as an [agent](#agents) |
+| `#[ListOfType('T')]` | `array` parameter or property | element type of a list |
+| `#[ReturnsListOfType('T')]` | method returning `array` | element type of the returned list |
+| `#[DefaultPath('...')]` | `Directory` or `File` parameter | default the argument to a path in the caller's project |
+| `#[Ignore('...', ...)]` | `Directory` parameter | exclude paths when loading the argument |
+
+Combine attributes on one line with `#[DaggerFunction, Check]`.
+
+No PHP attribute sets a cache policy, so every function gets the engine's default.
+
+### Ignore patterns
+
+Use `exclude` on [workspace inputs](#workspace-inputs) to skip files that a function doesn't need. For example, `$ws->directory('/', exclude: ['vendor', '.git', 'dist'])` skips installed packages, Git data and build output. Use `#[Ignore]` on `Directory` arguments as shown under [Default paths](#default-paths).
+
+### Checks {#checks}
+
+A check must return `void`. Although PHP SDK v1.6.0 accepts a `Container` return during generation, the engine rejects it when loading the module. Call `sync()` inside the check to run the container. A nonzero exit throws an exception and fails the check.
+
+Add this check to [the Composer example](#a-larger-example) alongside `test`. Both use the directory stored by the constructor.
+
+```php
+#[DaggerFunction, Check]
+#[Doc('Check the syntax of PHP files')]
+public function lint(): void
+{
+    core()
+        ->container()
+        ->from('php:8.4-cli-alpine')
+        ->withMountedDirectory('/src', $this->source)
+        ->withWorkdir('/src')
+        ->withExec(['sh', '-c', 'find . -name "*.php" -print0 | xargs -0 -r -n 1 php -l'])
+        ->sync();
+}
+```
+
+Checks can also be grouped on custom objects. List checks or run one by its address.
+
+```shell
+dagger generate dag://php-sdk/generate -y
+dagger check -l
+dagger check dag://build-tools/lint
+```
+
+By default, each generator also contributes a staleness check that fails if generation would change files. `check-generated = false` disables these checks in workspace configuration. Use `dagger check --generated=true` to include them explicitly.
+
+### Generators {#generators}
+
+A generator returns a `Changeset`. This method in the Composer example updates the application's lockfile at the workspace root. Calling `changes` on the updated directory compares it with the original. The module has a separate `composer.lock` under `.dagger/modules/build-tools/`.
+
+```php
+use Dagger\Attribute\Generate;
+use Dagger\Changeset;
+
+#[DaggerFunction, Generate]
+#[Doc('Lock the project\'s Composer dependencies')]
+public function lockfile(): Changeset
+{
+    $locked = core()
+        ->container()
+        ->from('composer:2')
+        ->withDirectory('/app', $this->source)
+        ->withWorkdir('/app')
+        ->withExec(['composer', 'update', '--no-install', '--no-interaction'])
+        ->directory('/app');
+
+    return $locked->changes($this->source);
+}
+```
+
+Regenerate the PHP entrypoint to register the new function. Then list generators and run the lockfile generator alone.
+
+```shell
+dagger generate dag://php-sdk/generate -y
+dagger generate -l
+dagger generate dag://build-tools/lockfile -y
+```
+
+### Services {#up-services}
+
+Dagger discovers functions that return a non-null `Service` without requiring caller input, including [the unmarked HTTP service](#services). Add `#[Up]` to have the SDK validate the signature. This method uses the Composer example's `build()` and assumes the project has an `app/` directory to serve.
+
+```php
+use Dagger\Attribute\Up;
+use Dagger\Service;
+
+#[DaggerFunction, Up]
+#[Doc('Serve the application on port 8080')]
+public function serve(): Service
+{
+    return $this->build()
+        ->withExposedPort(8080)
+        ->asService(args: ['php', '-S', '0.0.0.0:8080', '-t', 'app']);
+}
+```
+
+After regeneration, use `dagger start -l` to list services. Run `dagger start dag://build-tools/serve` to start this one and expose its port on the host.
+
+### Agents {#agents}
+
+An agent takes exactly one required `Dagger\LLM` and returns a `Dagger\LLM`. The only other required parameters allowed are `Dagger\Workspace` and `Dagger\Agent`. Import the attribute from `Dagger\Attribute`.
+
+```php
+use Dagger\Attribute\Agent;
+use Dagger\LLM;
+
+#[DaggerFunction, Agent]
+#[Doc('Review PHP code')]
+public function review(LLM $base): LLM
+{
+    return $base->withPrompt('Review the supplied PHP code for type errors.');
+}
+```
+
+After regeneration, `dagger agent -l` lists agents. The interactive `dagger agent` command requires an LLM provider.
+
+## Testing PHP modules
+
+### Idiomatic PHP tests
+
+Test pure PHP code with [PHPUnit](https://phpunit.de/) without running Dagger. For example, use `src/Account.php` from [Custom object types](#custom-object-types). Install PHPUnit in the module directory and save the test under `tests/`.
+
+```shell
+cd .dagger/modules/build-tools
+composer require --dev phpunit/phpunit:^11.5
+```
+
+```php title="tests/AccountTest.php"
+<?php
+
+declare(strict_types=1);
+
+namespace DaggerModule\Tests;
+
+use DaggerModule\Account;
+use PHPUnit\Framework\TestCase;
+
+final class AccountTest extends TestCase
+{
+    public function testUrl(): void
+    {
+        $account = new Account('jane', 'jane@example.com');
+        $this->assertSame('https://github.com/jane', $account->url());
+    }
+}
+```
+
+Run the test suite, then return to the workspace root.
+
+```shell
+vendor/bin/phpunit tests
+cd ../../..
+```
+
+### Functional tests via checks
+
+Exercise functions that use the engine directly or run checks. With [the Composer example](#a-larger-example) in place, run these commands from the workspace root.
+
+```shell
+dagger generate -y
+dagger api call build-tools build
+dagger check --generated=true
+```
+
+### In CI
+
+Run the same checks in CI with a CLI version compatible with the installed SDK.
+
+```yaml title=".github/workflows/ci.yml"
+name: Dagger checks
+on: [push, pull_request]
+
+jobs:
+  ci:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dagger/dagger-for-github@v6
+        with:
+          version: "1.0.0-beta.32"
+          verb: check
+          args: --generated=true
+```
+
+## IDE and Composer setup {#ide-and-composer-setup}
+
+For local development, install [Composer](https://getcomposer.org/) and PHP with the extensions required by the locked packages. The starter requires PHP `^8.2` and sets Composer's platform PHP version to `8.3.7` for dependency resolution. The generated build uses PHP 8.4.
+
+Run Composer in the module directory to make the library, core types and generated clients available to the editor.
+
+```shell
+cd .dagger/modules/build-tools
+composer install
+composer check-platform-reqs
+cd ../../..
+```
+
+Repeat the installation after lockfile changes. Use `composer require` in the module directory for ordinary PHP packages. Keep `composer.json` and `composer.lock` under version control. Use [module clients](#module-dependencies) for calls to other Dagger modules.
+
+A standalone PHP program that only uses the core API can require `dagger/dagger` and `dagger/clients-core` directly from Packagist. Select matching versions and allow beta releases for both packages when using a beta. Such a program loads `vendor/autoload.php` itself. It needs no module entrypoint.
+
+## Packaging and release
+
+Distribute a Dagger module through Git. The engine fetches the committed module and runs its generated entrypoint. Publishing a Composer package does not register a Dagger module.
+
+1. Run `dagger generate -y` and review the resulting changes
+2. Run `dagger check --generated=true` to verify the checks and generated files
+3. Commit the [module and workspace files](#resulting-file-layout), including local dependencies and generated clients
+4. Tag and push the release
+
+Consumers install a module by address. Include the module's subdirectory when it lives below the repository root. For example, replace the repository and tag in this command with the published location and release.
+
+```shell
+dagger module install github.com/acme/project/.dagger/modules/build-tools@v1.2.0
+```
+
+A module address can specify a Git tag, branch or commit. To call the published module from another module, pass its address to `dagger module client add` in the caller's scope.
+
+## Migrate from the built-in PHP runtime
+
+For a legacy `ci/dagger.json`, run the following from a workspace with `dagger.toml` and the PHP SDK installed. Preview the conversion before applying it.
+
+```shell
+dagger module migrate ci --no-apply
+dagger module migrate ci -y
+dagger generate -y
+```
+
+Migration converts the module manifest and registers its SDK scope and dependency clients. Without `dagger.toml`, module migration only converts the manifest. For an existing PHP runtime manifest in a registered scope, run generation directly.
+
+For a compatible module, generation replaces the built-in PHP runtime with the Dang entrypoint. It moves dependency access to generated clients and leaves PHP source unchanged. If the module lacks the local `dagger/module-clients` requirement, generation adds the path repository and requirements for all three packages to the module's Composer manifest. Review the changes to `composer.json` and `composer.lock`.
+
+The published library supplies `Dagger\dag()` for core calls regardless of `globalClient`. Use `Dagger\core()` for those calls going forward. Replace runtime dependency calls such as `dag()->phpcs()->lintReport($source)` with the [module client](#module-dependencies). Add `use Dagger\Clients\Phpcs\Client as Phpcs;` and call `Phpcs::phpcs()->lintReport($source)`.
+
+Generation reports blockers such as a separate source directory, a custom Composer `vendor-dir` or a missing client. Keep the source and Composer files beside the module manifest and use the default `vendor/`. Resolve the reported issues before regenerating. See the [PHP SDK migration notes](https://github.com/dagger/php-sdk/blob/v1.6.0/README.md#migrate-from-the-built-in-php-runtime).
+
+## Troubleshooting
+
+- **No files after initialization.** Use `dagger module init php --name build-tools -y` to apply the changeset. The top-level `dagger init` initializes a workspace
+- **Missing function.** Check for a public method with `#[DaggerFunction]` on a `#[DaggerObject]` class. Run `dagger generate -y` after changing the API
+- **Missing type hint or list attribute.** Declare PHP types instead of relying on docblocks. For arrays, use `#[ListOfType]` on parameters and properties or `#[ReturnsListOfType]` on methods
+- **Class not found.** Check the file name and namespace against the PSR-4 mapping. For example, place `DaggerModule\Account` in `src/Account.php`
+- **Missing module client.** Run `dagger module client list` from the module directory. Check the scope and target, then regenerate. PHP SDK v1.6.0 rejects dependencies declaring engine versions before `v1.0.0-beta.26` because the identifier naming rules differ. Choose a compatible dependency release
+- **Generation skips the module.** Check the scope registration and look for `.dagger-php-sdk-skip-generate` in the module or an ancestor
+- **Editor cannot resolve core types or functions.** Run `composer install` in the module directory to install both Packagist packages
+- **Check fails to register.** Use a `void` return and make arguments other than `Workspace` optional. See [Checks](#checks)
+- **Generation refuses a runtime module.** See [Migrate from the built-in PHP runtime](#migrate-from-the-built-in-php-runtime)
+
+## Next steps
+
+- [SDKs overview](./index.mdx) covers platform concepts that apply to every SDK
+- [Types](../api/index.mdx)
+- [Generating code](../../using/generating.mdx)
+- [Quickstart](../../getting-started/quickstart.mdx)
+- [PHP SDK repository](https://github.com/dagger/php-sdk), whose README documents generation in detail

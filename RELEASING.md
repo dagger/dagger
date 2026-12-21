@@ -357,8 +357,8 @@ after a successful publish job.
   - Update the version numbers in the commands below and run:
 
   ```console
-  old_dotted=$(echo $OLD_ENGINE_VERSION | sed -E 's/^v([0-9]+)\.([0-9]+)\.([0-9]+)$/\1\\.\2\\.\3/')
-  new_dotted=$(echo $ENGINE_VERSION | sed -E 's/^v([0-9]+)\.([0-9]+)\.([0-9]+)$/\1\\.\2\\.\3/')
+  old_dotted=$OLD_ENGINE_VERSION
+  new_dotted=$ENGINE_VERSION
   ```
 
   If Linux:
