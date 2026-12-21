@@ -23,9 +23,13 @@ import (
 // and its codec reads the part's snapshot from the record's links. A File's
 // when File is set, its path there, and a directory's otherwise; with no
 // SnapshotID it has no part.
+//
+// Parent, when set, is the entry whose part this value's part delegates to
+// (PartDelegation): it keeps the parent's part unchanged.
 type heldPartTestValue struct {
 	SnapshotID string `json:"snapshotID,omitempty"`
 	File       string `json:"file,omitempty"`
+	Parent     uint64 `json:"parent,omitempty"`
 }
 
 func (*heldPartTestValue) Type() *ast.Type {
@@ -59,6 +63,17 @@ func (heldPartTestCodec) NormalizeForeign(v PersistedPayloadVisit) (ForeignPaylo
 
 func (heldPartTestCodec) ValidateForeign(PersistedPayloadVisit) error { return nil }
 
+func (heldPartTestCodec) RouteParts(v PersistedPayloadVisit, part PartKey) (LazyOperationRoute, error) {
+	var value heldPartTestValue
+	if err := json.Unmarshal(v.Payload, &value); err != nil {
+		return LazyOperationRoute{}, err
+	}
+	if value.Parent == 0 {
+		return LazyOperationRoute{}, nil
+	}
+	return LazyOperationRoute{Delegation: &PartDelegation{ParentResultID: value.Parent, Address: PersistedPartAddress{OutputPath: v.Path, Part: part}}}, nil
+}
+
 func (heldPartTestCodec) MapSnapshotParts(v PersistedPayloadVisit) ([]CapturedCodecOutput, error) {
 	var value heldPartTestValue
 	if err := json.Unmarshal(v.Payload, &value); err != nil {
@@ -76,6 +91,15 @@ func (heldPartTestCodec) MapSnapshotParts(v PersistedPayloadVisit) ([]CapturedCo
 			Role:       "snapshot",
 			SnapshotID: link.RefKey,
 		}
+		if value.File != "" {
+			out.ValueKind, out.Value = "file", &SnapshotValue{Kind: "file", Path: value.File}
+		}
+		return []CapturedCodecOutput{out}, nil
+	}
+	// A record sent to another cache carries no snapshot links: the snapshot
+	// is the sender's, and the part is pending there, for an offer to complete.
+	if value.SnapshotID != "" {
+		out := CapturedCodecOutput{Address: PersistedPartAddress{OutputPath: v.Path, Part: "snapshot"}, State: "pending", ValueKind: "directory", Value: &SnapshotValue{Kind: "directory"}}
 		if value.File != "" {
 			out.ValueKind, out.Value = "file", &SnapshotValue{Kind: "file", Path: value.File}
 		}
