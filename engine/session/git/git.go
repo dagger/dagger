@@ -175,6 +175,16 @@ func (p GitAttachableProxy) PackCommit(req *PackCommitRequest, srv Git_PackCommi
 	return grpcutil.ProxyStream[anypb.Any](ctx, clientStream, srv)
 }
 
+func (p GitAttachableProxy) PackTrees(req *PackTreesRequest, srv Git_PackTreesServer) error {
+	ctx, cancel := context.WithCancelCause(srv.Context())
+	defer cancel(errors.New("proxy stream closed"))
+	clientStream, err := p.client.PackTrees(grpcutil.IncomingToOutgoingContext(ctx), req)
+	if err != nil {
+		return fmt.Errorf("create client stream: %w", err)
+	}
+	return grpcutil.ProxyStream[anypb.Any](ctx, clientStream, srv)
+}
+
 func (p GitAttachableProxy) PackUncommitted(req *PackUncommittedRequest, srv Git_PackUncommittedServer) error {
 	ctx, cancel := context.WithCancelCause(srv.Context())
 	defer cancel(errors.New("proxy stream closed"))
