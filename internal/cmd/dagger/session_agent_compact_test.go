@@ -3,6 +3,7 @@ package daggercmd
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"strings"
@@ -149,15 +150,25 @@ func idleAgent(t *testing.T, leaves map[string]any) (*sessionAgent, *fakeRuntime
 }
 
 func TestCompactInPlaceDoesNotStartATurn(t *testing.T) {
-	a, rt, cd := idleAgent(t, map[string]any{
-		"sync":  "compacted",
-		"model": "test-model",
-	})
+	for _, compactErr := range []error{nil, errors.New("discarded handoff")} {
+		a, rt, cd := idleAgent(t, map[string]any{"model": "test-model"})
+		rt.compactErr = compactErr
+		before, _ := a.llmSnapshot()
+		require.ErrorIs(t, a.CompactInPlace(t.Context()), compactErr)
+		require.Equal(t, []string{"compact"}, rt.verbLog())
+		llm, _ := a.llmSnapshot()
+		require.NotSame(t, before, llm, "refresh even the usage-only update")
+		require.True(t, cd.sawChain("node", "model"))
+		require.False(t, cd.sawChain("withoutMessageHistory"))
+	}
+}
+
+func TestCompactUnspawnedConversation(t *testing.T) {
+	a, _, cd := idleAgent(t, map[string]any{"model": "test-model", "sync": "compacted"})
+	a.dropAgent()
 	require.NoError(t, a.CompactInPlace(t.Context()))
-	require.Equal(t, []string{"beginEdit", "commitEdit"}, rt.verbLog(),
-		"/compact edits at a boundary; an idle agent stays idle without resume or send")
 	require.True(t, cd.sawChain("compact", "sync"))
-	require.False(t, cd.sawChain("withoutMessageHistory"))
+	require.False(t, cd.sawChain("spawn"))
 }
 
 func TestToggleAutoCompactionEditsRuntime(t *testing.T) {

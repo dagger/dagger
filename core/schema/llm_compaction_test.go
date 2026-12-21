@@ -223,6 +223,101 @@ func (s *compactionAgentServer) Services(context.Context) (*core.Services, error
 	return core.NewServices(), nil
 }
 
+func compactionSession(t *testing.T, config *engine.LLMConfig, env *llmAuthSecrets) (context.Context, *dagql.Server, *core.AgentRuntimes, *compactionAgentServer) {
+	t.Helper()
+	cache, err := dagql.NewCache(t.Context(), "", nil, nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, cache.Close(context.Background())) })
+	ctx, srv, agents := agentIdentitySession(t, cache, "auto-compaction")
+	query, err := core.CurrentQuery(ctx)
+	require.NoError(t, err)
+	old := query.Server.(*agentIdentityTestServer)
+	old.mainClient.LLMConfig = config
+	server := &compactionAgentServer{agentEditSchemaServer: &agentEditSchemaServer{agentIdentityTestServer: old, conn: newLLMAuthAttachable(t, env)}}
+	query.Server = server
+	return ctx, srv, agents, server
+}
+
+func TestAgentCompactDuringFinalRequest(t *testing.T) {
+	for _, outcome := range []string{"summary", "discard", "provider error"} {
+		t.Run(outcome, func(t *testing.T) {
+			started, release := make(chan struct{}), make(chan struct{})
+			config, env, requests := compactionProvider(t, func(n int, w http.ResponseWriter, r *http.Request) {
+				if n == 1 {
+					close(started)
+					select {
+					case <-release:
+					case <-r.Context().Done():
+						return
+					}
+					compactionReply(w, "task reply", "")
+					return
+				}
+				switch outcome {
+				case "discard":
+					compactionReply(w, "", "do-not-run")
+				case "provider error":
+					http.Error(w, "unavailable", http.StatusBadRequest)
+				default:
+					compactionReply(w, "handoff", "")
+				}
+			})
+			ctx, srv, agents, server := compactionSession(t, config, env)
+			ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+			defer cancel()
+			var base dagql.ObjectResult[*core.LLM]
+			require.NoError(t, srv.Select(ctx, srv.Root(), &base, compactionSeed()...))
+			agent, err := spawnIdentityAgent(ctx, srv, base)
+			require.NoError(t, err)
+			rt, err := agents.Require(ctx, agent)
+			require.NoError(t, err)
+			msg, err := agents.Send(ctx, agent, "task", "")
+			require.NoError(t, err)
+			select {
+			case <-started:
+			case <-ctx.Done():
+				t.Fatal("task request not started")
+			}
+			done := make(chan error, 1)
+			go func() {
+				var id core.AgentID
+				done <- srv.Select(ctx, agent, &id, dagql.Selector{Field: "compact"})
+			}()
+			require.Eventually(t, func() bool {
+				err := rt.Reseed(ctx, base)
+				return err != nil && strings.Contains(err.Error(), "boundary")
+			}, 5*time.Second, time.Millisecond)
+			close(release)
+			err = <-done
+			wantTokens := 2 * 999
+			switch outcome {
+			case "discard":
+				require.ErrorContains(t, err, "usable compaction summary")
+			case "provider error":
+				require.Error(t, err)
+				wantTokens = 999
+			default:
+				require.NoError(t, err)
+			}
+			reply, err := agents.MessageResponse(ctx, msg)
+			require.NoError(t, err)
+			require.Equal(t, "task reply", reply)
+			var usage dagql.ObjectResult[*core.LLMTokenUsage]
+			require.NoError(t, srv.Select(ctx, agent, &usage, dagql.Selector{Field: "tokenUsage"}))
+			require.EqualValues(t, wantTokens, usage.Self().TotalTokens)
+			require.Zero(t, server.calls.Load())
+			require.Len(t, requests(), 2)
+			var transcript string
+			require.NoError(t, srv.Select(ctx, agent, &transcript, dagql.Selector{Field: "transcript"}))
+			if outcome == "summary" {
+				require.Equal(t, "[Summary]: handoff", transcript)
+			} else {
+				require.Contains(t, transcript, "task reply")
+			}
+		})
+	}
+}
+
 func TestAgentAutoCompaction(t *testing.T) {
 	interrupted := make(chan struct{})
 	config, env, requests := compactionProvider(t, func(n int, w http.ResponseWriter, r *http.Request) {
@@ -244,16 +339,7 @@ func TestAgentAutoCompaction(t *testing.T) {
 			http.Error(w, "unexpected extra request", http.StatusBadRequest)
 		}
 	})
-	cache, err := dagql.NewCache(t.Context(), "", nil, nil)
-	require.NoError(t, err)
-	t.Cleanup(func() { require.NoError(t, cache.Close(context.Background())) })
-	ctx, srv, agents := agentIdentitySession(t, cache, "auto-compaction")
-	query, err := core.CurrentQuery(ctx)
-	require.NoError(t, err)
-	old := query.Server.(*agentIdentityTestServer)
-	old.mainClient.LLMConfig = config
-	server := &compactionAgentServer{agentEditSchemaServer: &agentEditSchemaServer{agentIdentityTestServer: old, conn: newLLMAuthAttachable(t, env)}}
-	query.Server = server
+	ctx, srv, agents, server := compactionSession(t, config, env)
 	var base dagql.ObjectResult[*core.LLM]
 	require.NoError(t, srv.Select(ctx, srv.Root(), &base, compactionSeed()...))
 	agent, err := spawnIdentityAgent(ctx, srv, base)

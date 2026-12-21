@@ -2,6 +2,7 @@ package core
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -267,6 +268,10 @@ func (llm *LLM) summaryRequest(history []*LLMMessage, window int64) ([]*LLMMessa
 	}, int(output), nil
 }
 
+// ErrDiscardedCompaction means Compact returned a usage-only update that
+// a live agent must commit even though it cannot install the handoff.
+var ErrDiscardedCompaction = errors.New("model did not return a usable compaction summary")
+
 // Compact is the manual counterpart of the single pre-request check in Step.
 func (llm *LLM) Compact(ctx context.Context, inst dagql.ObjectResult[*LLM]) (dagql.ObjectResult[*LLM], error) {
 	return llm.compact(ctx, inst, nil, &llmStepApproval{}, false)
@@ -333,7 +338,7 @@ func (llm *LLM) compact(ctx context.Context, inst dagql.ObjectResult[*LLM], ep *
 		return inst, err
 	}
 	if discard && !automatic {
-		return next, fmt.Errorf("model did not return a usable compaction summary")
+		return next, ErrDiscardedCompaction
 	}
 	return next, context.Cause(ctx)
 }

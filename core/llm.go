@@ -1830,20 +1830,18 @@ func (llm *LLM) Skills(ctx context.Context) ([]*LLMSkill, error) {
 
 // Return the last message sent by the agent
 func (llm *LLM) LastReply() (string, bool) {
-	reply := "(no reply)"
-	var foundReply bool
-	for _, msg := range llm.Messages {
-		if msg.Role != LLMMessageRoleAssistant {
-			continue
+	return lastAssistantText(llm.Messages)
+}
+
+func lastAssistantText(messages []*LLMMessage) (string, bool) {
+	for _, msg := range slices.Backward(messages) {
+		if msg.Role == LLMMessageRoleAssistant {
+			if text := msg.TextContent(); text != "" {
+				return text, true
+			}
 		}
-		txt := msg.TextContent()
-		if len(txt) == 0 {
-			continue
-		}
-		foundReply = true
-		reply = txt
 	}
-	return reply, foundReply
+	return "(no reply)", false
 }
 
 // renderMessagesForModel applies each message's recorded origin as a

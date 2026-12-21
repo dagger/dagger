@@ -17,6 +17,31 @@ import (
 	sdklog "go.opentelemetry.io/otel/sdk/log"
 )
 
+func TestIdleNotificationAfterCompaction(t *testing.T) {
+	srv := newCoreDagqlServerForTest(t, &Query{})
+	srv.InstallObject(dagql.NewClass[*LLM](srv))
+	llm, err := (&Query{}).NewLLM(t.Context(), "test", "")
+	require.NoError(t, err)
+	answer := func(llm *LLM, text string) *LLM {
+		return llm.WithPrompt("request").WithResponse([]*LLMContentBlock{{Kind: LLMContentText, Text: text}}, LLMTokenUsage{})
+	}
+	notice := func(llm *LLM) string {
+		last, err := dagql.NewObjectResultForCall(llm, srv, testResultCall("llm", &LLM{}, nil))
+		require.NoError(t, err)
+		return (&AgentRuntime{last: last}).eventTextLocked(AgentStateIdle)
+	}
+	llm = answer(llm, "original answer")
+	before := notice(llm)
+	require.Contains(t, before, "original answer")
+	for range 2 {
+		llm, err = llm.WithCompaction("not an answer", LLMTokenUsage{})
+		require.NoError(t, err)
+		require.Equal(t, before, notice(llm))
+	}
+	require.Contains(t, notice(answer(llm, "new answer")), "new answer")
+	require.NotContains(t, notice(llm.WithoutMessageHistory()), "original answer")
+}
+
 func TestControlPublishesComposedSeed(t *testing.T) {
 	_, ctx := stateRecorderCtx(t)
 	cache, err := dagql.NewCache(ctx, "", nil, nil)

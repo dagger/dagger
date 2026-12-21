@@ -49,6 +49,8 @@ type agentRuntime interface {
 	// SnapshotID is the ID of the runtime's last committed conversation --
 	// the honest chain the client re-roots on.
 	SnapshotID(ctx context.Context) (core.ID, error)
+	// Compact edits in place and can commit usage even on a discarded summary.
+	Compact(ctx context.Context) error
 	// Stop releases the runtime, leaving a readable tombstone.
 	Stop(ctx context.Context) error
 	// Reseed replaces the runtime's committed conversation in place,
@@ -122,6 +124,11 @@ func waitForAgentState(ctx context.Context, rt agentRuntime, want core.AgentStat
 
 func (l liveAgent) SnapshotID(ctx context.Context) (core.ID, error) {
 	return l.agent.Snapshot().ID(ctx)
+}
+
+func (l liveAgent) Compact(ctx context.Context) error {
+	_, err := l.agent.Compact(ctx)
+	return err
 }
 
 func (l liveAgent) Stop(ctx context.Context) error {
@@ -779,9 +786,26 @@ func (a *sessionAgent) settleTurn(ctx context.Context) error {
 // engine preserves any active turn and resumes its existing work after commit;
 // idle/paused agents remain idle/paused and no user message is injected.
 func (a *sessionAgent) CompactInPlace(ctx context.Context) error {
-	return a.editAtBoundary(ctx, "compact agent conversation", func(ctx context.Context, llm *core.LLM) (*core.LLM, error) {
-		return llm.Compact().Sync(ctx)
-	})
+	unlock, err := a.lockConversation(ctx)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	if rt := a.runtime(); rt != nil {
+		// The engine owns the edit lease and records even a billed discard.
+		// Refresh from that committed snapshot on both success and failure.
+		compactErr := rt.Compact(ctx)
+		return errors.Join(compactErr, a.syncFromAgentLocked(rt))
+	}
+	base, _ := a.llmSnapshot()
+	if base == nil {
+		return errors.New("agent has no conversation to compact")
+	}
+	next, err := base.Compact().Sync(ctx)
+	if err != nil {
+		return err
+	}
+	return a.setLLM(next)
 }
 
 // Branch replaces the conversation with an earlier state of it (target), IN

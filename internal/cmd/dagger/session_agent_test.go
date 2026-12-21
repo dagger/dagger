@@ -40,6 +40,7 @@ type fakeRuntime struct {
 	stops      int
 	reseeds    int
 	reseedErr  error
+	compactErr error
 	// refuseRunningReseed makes Reseed fail while the state is RUNNING, as
 	// the engine's Agent.reseed does.
 	refuseRunningReseed bool
@@ -102,6 +103,14 @@ func (f *fakeRuntime) SnapshotID(context.Context) (core.ID, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return f.snapshot, nil
+}
+
+func (f *fakeRuntime) Compact(context.Context) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.verbs = append(f.verbs, "compact")
+	f.snapshot = "after-compact"
+	return f.compactErr
 }
 
 func (f *fakeRuntime) Stop(context.Context) error {

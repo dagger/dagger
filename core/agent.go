@@ -1154,6 +1154,21 @@ func (rt *AgentRuntime) queueEventLocked(subscriberKey string, state AgentState)
 	}
 }
 
+// turnReply is the result for senders and subscribers, not a read of the
+// active context. A boundary edit may have archived the final response
+// after the step committed but before its turn could settle.
+func (llm *LLM) turnReply() (string, bool) {
+	if reply, ok := llm.LastReply(); ok {
+		return reply, true
+	}
+	for chunk := llm.archive; chunk != nil; chunk = chunk.previous {
+		if reply, ok := lastAssistantText(chunk.removed); ok {
+			return reply, true
+		}
+	}
+	return "(no reply)", false
+}
+
 // eventTextLocked renders the message body for a lifecycle event. IDLE
 // carries the turn's final reply — the payload a supervisor's collect
 // exists to fetch — and FAILED carries the loop error. Must be called with
@@ -1163,7 +1178,7 @@ func (rt *AgentRuntime) eventTextLocked(state AgentState) string {
 	case AgentStateIdle:
 		text := fmt.Sprintf("Agent %q is now idle.", rt.name)
 		if last := rt.last.Self(); last != nil {
-			if reply, found := last.LastReply(); found {
+			if reply, found := last.turnReply(); found {
 				text += "\n\nIts final reply:\n\n" + reply
 			}
 		}
@@ -2401,7 +2416,7 @@ func (rt *AgentRuntime) continueTurnOrSettle(ctx context.Context) bool {
 	}
 	if rt.turnOpen && !rt.paused && rt.edit == nil {
 		// Reply correlation follows every message through its complete turn.
-		reply, _ := rt.last.Self().LastReply()
+		reply, _ := rt.last.Self().turnReply()
 		rt.transitionLocked(func() {
 			for _, rec := range rt.consumed {
 				rt.resolveLocked(rec, reply, nil)

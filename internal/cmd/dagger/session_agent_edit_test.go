@@ -376,7 +376,11 @@ func TestBoundaryCommandsPreserveActiveTurn(t *testing.T) {
 				}
 				require.NoError(t, err)
 				require.NoError(t, turnCtx.Err(), "editing must not cancel the active response waiter")
-				require.Equal(t, []string{"beginEdit", "commitEdit"}, rt.verbLog())
+				if operation == "compact" {
+					require.Equal(t, []string{"compact"}, rt.verbLog())
+				} else {
+					require.Equal(t, []string{"beginEdit", "commitEdit"}, rt.verbLog())
+				}
 				require.Same(t, rt, a.runtime())
 				require.Equal(t, "agent-chief", a.agentHandle)
 				gotState, err := rt.State(t.Context())
