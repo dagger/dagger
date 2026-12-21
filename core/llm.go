@@ -104,7 +104,9 @@ func resolveModelAlias(maybeAlias string) string {
 
 // An instance of a LLM (large language model), with its state and tool calling environment
 type LLM struct {
-	archive *llmArchive
+	archive        *llmArchive
+	compaction     llmCompactionConfig
+	discardedUsage LLMTokenUsage
 
 	// The active message history, exposed over the API as first-class content
 	// blocks so that conversations can be queried and branched.
@@ -1638,6 +1640,7 @@ func (llm *LLM) WithPromptFile(ctx context.Context, file *File) (*LLM, error) {
 func (llm *LLM) WithoutMessageHistory() *LLM {
 	llm = llm.Clone()
 	llm.archive = nil
+	llm.discardedUsage = LLMTokenUsage{}
 	llm.Messages = slices.DeleteFunc(llm.Messages, func(msg *LLMMessage) bool {
 		return msg.Role != LLMMessageRoleSystem
 	})
@@ -1927,6 +1930,22 @@ func (llm *LLM) Step(ctx context.Context, inst dagql.ObjectResult[*LLM], maxToke
 			inst, llm = fitted, fitted.Self()
 			if _, err := llm.endpointForStep(ctx, &approval); err != nil {
 				return inst, err
+			}
+		}
+	}
+	// The mailbox has drained, the previous tool batch has settled, and
+	// no tool bindings have been touched yet. Make at most one handoff
+	// here, whether driven by step, loop or a spawned agent.
+	if threshold := llm.compaction.threshold(endpoint, maxTokens); threshold > 0 {
+		occupied := estimateOccupiedContextTokens(renderMessagesForModel(llm.Messages))
+		if occupied >= threshold {
+			inst, err = llm.compact(ctx, inst, endpoint, &approval, true)
+			if err != nil {
+				return inst, fmt.Errorf("auto-compact: %w", err)
+			}
+			llm = inst.Self()
+			if window := endpoint.ContextWindow; window > 0 && estimateOccupiedContextTokens(renderMessagesForModel(llm.Messages)) >= window {
+				return inst, fmt.Errorf("active context still exceeds the %d token window after compaction; reduce pending input or switch models", window)
 			}
 		}
 	}
@@ -2387,6 +2406,10 @@ func emitNewMessageSpans(ctx context.Context, messages []*LLMMessage, llmCallDig
 			// Only display messages appended since the last response.
 			break
 		}
+		if msg.position != 0 && msg.TokenUsage != nil {
+			// A rendered summary isn't a new user prompt.
+			break
+		}
 		// Skip result-only messages without hiding direct prompt content in a
 		// mixed message. emitUserMessageSpan ignores TOOL_RESULT blocks, whose
 		// contents were already emitted by the tool call itself.
@@ -2540,6 +2563,10 @@ func responseSelectorFromBlocks(blocks []*LLMContentBlock, tokenUsage LLMTokenUs
 			Value: contentInputs,
 		},
 	}
+	return dagql.Selector{Field: "withResponse", Args: appendUsageArgs(args, tokenUsage)}, nil
+}
+
+func appendUsageArgs(args []dagql.NamedInput, tokenUsage LLMTokenUsage) []dagql.NamedInput {
 	if tokenUsage.InputTokens != 0 {
 		args = append(args, dagql.NamedInput{
 			Name:  "inputTokens",
@@ -2570,10 +2597,7 @@ func responseSelectorFromBlocks(blocks []*LLMContentBlock, tokenUsage LLMTokenUs
 			Value: dagql.NewInt(tokenUsage.TotalTokens),
 		})
 	}
-	return dagql.Selector{
-		Field: "withResponse",
-		Args:  args,
-	}, nil
+	return args
 }
 
 // Loop sends the context to the LLM endpoint, processes replies and tool calls,
@@ -3034,6 +3058,7 @@ func (llm *LLM) TokenUsage(ctx context.Context, dag *dagql.Server) (*LLMTokenUsa
 	if llm.archive != nil {
 		res = llm.archive.usage
 	}
+	res.add(&llm.discardedUsage)
 	for _, msg := range llm.Messages {
 		res.add(msg.TokenUsage)
 	}

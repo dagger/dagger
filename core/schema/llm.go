@@ -139,6 +139,26 @@ func (s llmSchema) Install(srv *dagql.Server) {
 			View(AfterVersion("v1.0.0-0")).
 			Doc("The active conversation as structured messages, in request order.").
 			Args(includeCompactedArg()),
+		dagql.NodeFunc("compact", func(ctx context.Context, parent dagql.ObjectResult[*core.LLM], _ struct{}) (dagql.ObjectResult[*core.LLM], error) {
+			return parent.Self().Compact(ctx, parent)
+		}).
+			View(AfterVersion("v1.0.0-0")).
+			Doc("Generate and install a handoff summary of older exchanges with one tool-free model pass. Does nothing if there are no eligible exchanges. Does not answer pending input."),
+		dagql.Func("withAutoCompaction", s.withAutoCompaction).
+			View(AfterVersion("v1.0.0-0")).
+			Doc("Configure automatic compaction before each step, including inside loops and spawned agents. Enabled by default.").
+			Args(
+				dagql.Arg("enabled").Doc("Whether to compact automatically."),
+				dagql.Arg("threshold").Doc("Trigger at this many occupied tokens, subject to model headroom. Omit to preserve the setting. Zero restores the default: 80% of the current window capped at 400,000 tokens, reserving room for output. Unknown windows require a positive threshold."),
+			),
+		dagql.Func("autoCompactionEnabled", func(_ context.Context, llm *core.LLM, _ struct{}) (bool, error) {
+			return llm.AutoCompactionEnabled(), nil
+		}).View(AfterVersion("v1.0.0-0")).Doc("Whether automatic compaction is enabled."),
+		dagql.Func("withCompactionInstructions", func(_ context.Context, llm *core.LLM, args struct{ Instructions string }) (*core.LLM, error) {
+			return llm.WithCompactionInstructions(args.Instructions), nil
+		}).View(AfterVersion("v1.0.0-0")).
+			Doc("Set additional guidance for manual and automatic summaries only. The default handoff instructions always apply.").
+			Args(dagql.Arg("instructions").Doc("Additional handoff requirements, or an empty string to clear them.")),
 		dagql.Func("withCompaction", s.withCompaction).
 			View(AfterVersion("v1.0.0-0")).
 			Doc("Install a handoff summary without calling the model. Retains system prompts, current requests and a recent suffix of complete exchanges. Replaced messages remain available via messages(includeCompacted: true).").
@@ -1106,19 +1126,36 @@ func (s *llmSchema) llm(ctx context.Context, parent dagql.ObjectResult[*core.Que
 	return dagql.NewObjectResultForCurrentCall(ctx, srv, llm)
 }
 
+func (s *llmSchema) withAutoCompaction(_ context.Context, llm *core.LLM, args struct {
+	Enabled   bool
+	Threshold dagql.Optional[dagql.Int]
+}) (*core.LLM, error) {
+	var threshold *int64
+	if args.Threshold.Valid {
+		tokens := int64(args.Threshold.Value)
+		threshold = &tokens
+	}
+	return llm.WithAutoCompaction(args.Enabled, threshold)
+}
+
 func (s *llmSchema) withCompaction(_ context.Context, llm *core.LLM, args struct {
 	Summary           string
+	Discard           bool  `internal:"true" default:"false"`
 	InputTokens       int64 `internal:"true" default:"0"`
 	OutputTokens      int64 `internal:"true" default:"0"`
 	CachedTokenReads  int64 `internal:"true" default:"0"`
 	CachedTokenWrites int64 `internal:"true" default:"0"`
 	TotalTokens       int64 `internal:"true" default:"0"`
 }) (*core.LLM, error) {
-	return llm.WithCompaction(args.Summary, core.LLMTokenUsage{
+	usage := core.LLMTokenUsage{
 		InputTokens: args.InputTokens, OutputTokens: args.OutputTokens,
 		CachedTokenReads: args.CachedTokenReads, CachedTokenWrites: args.CachedTokenWrites,
 		TotalTokens: args.TotalTokens,
-	})
+	}
+	if args.Discard {
+		return llm.WithDiscardedCompaction(usage), nil
+	}
+	return llm.WithCompaction(args.Summary, usage)
 }
 
 type llmMessagesArgs struct {

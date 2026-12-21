@@ -614,6 +614,12 @@ func (r *Agent) Message(ref string) *AgentMessage {
 	}
 }
 
+// AgentMessagesOpts contains options for Agent.Messages
+type AgentMessagesOpts struct {
+	// Return all messages in original commit order, including replaced messages marked compacted and SUMMARY boundaries at the time of each compaction.
+	IncludeCompacted bool
+}
+
 // The conversation's message history as of the last committed step, as structured messages: what snapshot's messages would return.
 //
 // The seed conversation's messages if the agent never stepped. Unlike snapshot, readable from any session that holds the agent, including one that looked it up with the top-level agent(handle:).
@@ -621,8 +627,14 @@ func (r *Agent) Message(ref string) *AgentMessage {
 // Not to be confused with message(ref:), which looks up one message sent to the agent's mailbox.
 //
 // Experimental: Agent APIs are likely to change.
-func (r *Agent) Messages(ctx context.Context) ([]LLMMessage, error) {
+func (r *Agent) Messages(ctx context.Context, opts ...AgentMessagesOpts) ([]LLMMessage, error) {
 	q := r.query.Select("messages")
+	for i := len(opts) - 1; i >= 0; i-- {
+		// `includeCompacted` optional argument
+		if !querybuilder.IsZeroValue(opts[i].IncludeCompacted) {
+			q = q.Arg("includeCompacted", opts[i].IncludeCompacted)
+		}
+	}
 
 	q = q.Select("id")
 
@@ -14840,18 +14852,19 @@ type LLM struct {
 	// field again.
 	refetchID bool
 
-	contextTokens   *int
-	contextWindow   *int
-	hasPending      *bool
-	id              *ID
-	lastReply       *string
-	model           *string
-	provider        *string
-	reasoningEffort *string
-	spawn           *ID
-	sync            *ID
-	tools           *string
-	transcript      *string
+	autoCompactionEnabled *bool
+	contextTokens         *int
+	contextWindow         *int
+	hasPending            *bool
+	id                    *ID
+	lastReply             *string
+	model                 *string
+	provider              *string
+	reasoningEffort       *string
+	spawn                 *ID
+	sync                  *ID
+	tools                 *string
+	transcript            *string
 }
 type WithLLMFunc func(r *LLM) *LLM
 
@@ -14918,6 +14931,29 @@ func (r *LLM) Artifacts(opts ...LLMArtifactsOpts) *Artifacts {
 	}
 
 	return &Artifacts{
+		query:     q,
+		refetchID: r.refetchID,
+	}
+}
+
+// Whether automatic compaction is enabled.
+func (r *LLM) AutoCompactionEnabled(ctx context.Context) (bool, error) {
+	if r.autoCompactionEnabled != nil {
+		return *r.autoCompactionEnabled, nil
+	}
+	q := r.query.Select("autoCompactionEnabled")
+
+	var response bool
+
+	q = q.Bind(&response)
+	return response, q.Execute(ctx)
+}
+
+// Generate and install a handoff summary of older exchanges with one tool-free model pass. Does nothing if there are no eligible exchanges. Does not answer pending input.
+func (r *LLM) Compact() *LLM {
+	q := r.query.Select("compact")
+
+	return &LLM{
 		query:     q,
 		refetchID: r.refetchID,
 	}
@@ -15108,9 +15144,21 @@ func (r *LLM) Loop(opts ...LLMLoopOpts) *LLM {
 	}
 }
 
-// The full message history, as structured messages.
-func (r *LLM) Messages(ctx context.Context) ([]LLMMessage, error) {
+// LLMMessagesOpts contains options for LLM.Messages
+type LLMMessagesOpts struct {
+	// Return all messages in original commit order, including replaced messages marked compacted and SUMMARY boundaries at the time of each compaction.
+	IncludeCompacted bool
+}
+
+// The active conversation as structured messages, in request order.
+func (r *LLM) Messages(ctx context.Context, opts ...LLMMessagesOpts) ([]LLMMessage, error) {
 	q := r.query.Select("messages")
+	for i := len(opts) - 1; i >= 0; i-- {
+		// `includeCompacted` optional argument
+		if !querybuilder.IsZeroValue(opts[i].IncludeCompacted) {
+			q = q.Arg("includeCompacted", opts[i].IncludeCompacted)
+		}
+	}
 
 	q = q.Select("id")
 
@@ -15351,6 +15399,51 @@ func (r *LLM) Transcript(ctx context.Context) (string, error) {
 
 	q = q.Bind(&response)
 	return response, q.Execute(ctx)
+}
+
+// LLMWithAutoCompactionOpts contains options for LLM.WithAutoCompaction
+type LLMWithAutoCompactionOpts struct {
+	// Trigger at this many occupied tokens, subject to model headroom. Omit to preserve the setting. Zero restores the default: 80% of the current window capped at 400,000 tokens, reserving room for output. Unknown windows require a positive threshold.
+	Threshold int
+}
+
+// Configure automatic compaction before each step, including inside loops and spawned agents. Enabled by default.
+func (r *LLM) WithAutoCompaction(enabled bool, opts ...LLMWithAutoCompactionOpts) *LLM {
+	q := r.query.Select("withAutoCompaction")
+	for i := len(opts) - 1; i >= 0; i-- {
+		// `threshold` optional argument
+		if !querybuilder.IsZeroValue(opts[i].Threshold) {
+			q = q.Arg("threshold", opts[i].Threshold)
+		}
+	}
+	q = q.Arg("enabled", enabled)
+
+	return &LLM{
+		query:     q,
+		refetchID: r.refetchID,
+	}
+}
+
+// Install a handoff summary without calling the model. Retains system prompts, current requests and a recent suffix of complete exchanges. Replaced messages remain available via messages(includeCompacted: true).
+func (r *LLM) WithCompaction(summary string) *LLM {
+	q := r.query.Select("withCompaction")
+	q = q.Arg("summary", summary)
+
+	return &LLM{
+		query:     q,
+		refetchID: r.refetchID,
+	}
+}
+
+// Set additional guidance for manual and automatic summaries only. The default handoff instructions always apply.
+func (r *LLM) WithCompactionInstructions(instructions string) *LLM {
+	q := r.query.Select("withCompactionInstructions")
+	q = q.Arg("instructions", instructions)
+
+	return &LLM{
+		query:     q,
+		refetchID: r.refetchID,
+	}
 }
 
 // LLMWithContentOpts contains options for LLM.WithContent
@@ -16095,8 +16188,9 @@ type LLMMessage struct {
 	// field again.
 	refetchID bool
 
-	id   *ID
-	role *LLMMessageRole
+	compacted *bool
+	id        *ID
+	role      *LLMMessageRole
 }
 
 func (r *LLMMessage) WithGraphQLQuery(q *querybuilder.Selection) *LLMMessage {
@@ -16112,6 +16206,19 @@ func (r *LLMMessage) WithGraphQLQuery(q *querybuilder.Selection) *LLMMessage {
 // ID is id, selects, knowing that ID (Loaded).
 func (r *LLMMessage) withLoadedID(q *querybuilder.Selection, id ID) *LLMMessage {
 	return &LLMMessage{query: q, id: &id}
+}
+
+// Whether this message has been replaced by a summary and is no longer in the active context.
+func (r *LLMMessage) Compacted(ctx context.Context) (bool, error) {
+	if r.compacted != nil {
+		return *r.compacted, nil
+	}
+	q := r.query.Select("compacted")
+
+	var response bool
+
+	q = q.Bind(&response)
+	return response, q.Execute(ctx)
 }
 
 // The message's content blocks, in the order the model produced them.
@@ -16227,7 +16334,7 @@ func (r *LLMMessage) Role(ctx context.Context) (LLMMessageRole, error) {
 	return response, q.Execute(ctx)
 }
 
-// Token usage reported by the provider for the API call that produced this message; all zeros except on assistant responses.
+// Token usage reported by the provider for the API call that produced this response or summary; otherwise zero.
 func (r *LLMMessage) TokenUsage() *LLMTokenUsage {
 	q := r.query.Select("tokenUsage")
 
@@ -27738,6 +27845,8 @@ func (v LLMMessageRole) Name() string {
 		return "ASSISTANT"
 	case LLMMessageRoleSystem:
 		return "SYSTEM"
+	case LLMMessageRoleSummary:
+		return "SUMMARY"
 	default:
 		return ""
 	}
@@ -27768,6 +27877,8 @@ func (v *LLMMessageRole) UnmarshalJSON(dt []byte) error {
 		*v = ""
 	case "ASSISTANT":
 		*v = LLMMessageRoleAssistant
+	case "SUMMARY":
+		*v = LLMMessageRoleSummary
 	case "SYSTEM":
 		*v = LLMMessageRoleSystem
 	case "USER":
@@ -27787,6 +27898,9 @@ const (
 
 	// A system prompt.
 	LLMMessageRoleSystem LLMMessageRole = "SYSTEM"
+
+	// A compaction boundary containing a handoff summary, not a user request.
+	LLMMessageRoleSummary LLMMessageRole = "SUMMARY"
 )
 
 // Experimental features of a module
