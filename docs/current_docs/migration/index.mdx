@@ -24,13 +24,13 @@ If a module fails to compile on the 1.0 engine, check for [removed API calls](./
 
 | SDK | First decision |
 | --- | --- |
+| [Dang](./sdks/dang.mdx) | Preserve the language version and check imports |
 | [Go](./sdks/go.mdx) | Keep the existing runtime or adopt new bindings |
 | [Python](./sdks/python.mdx) | Put generated packages beside the Python project |
 | [TypeScript](./sdks/typescript.mdx) | Keep the runtime layout or use a generated entrypoint |
 | [Java](./sdks/java.mdx) | Update Maven configuration and imports |
 | [PHP](./sdks/php.mdx) | Place the manifest beside `composer.json` |
 | [Elixir](./sdks/elixir.mdx) | Check the SDK address before workspace migration |
-| [Dang](./sdks/dang.mdx) | Preserve the language version and check imports |
 
 If the module calls other modules, check the [generated clients](./modules/dependencies.mdx). Before changing the [API target](./modules/versions.mdx), review [service connections](./services.mdx) and [agent code](./ai-agents.mdx).
 
