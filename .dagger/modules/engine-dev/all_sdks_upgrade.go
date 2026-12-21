@@ -67,7 +67,7 @@ func (m *MyGoMod) Mount(ws *core.Workspace) *core.Container {
 
   @func()
   mount(ws: Workspace): Container {
-    return dag.container().from("alpine:3.22").withMountedDirectory("/ws", ws.directory("/"))
+    return core.container().from("alpine:3.22").withMountedDirectory("/ws", ws.directory("/"))
   }
 `},
 	{"python", "src/my_python_mod/__init__.py", "\n", `
