@@ -143,7 +143,12 @@ message PackCommitRequest {
 // PackTreesRequest asks the client for the trees of its checkout's HEAD and of
 // the named commits, without any history. The payload is a non-thin raw pack
 // of those commits with their trees and blobs. It holds none of the commits'
-// parents, so the metadata's shallow field lists every commit in it.
+// parents, and the metadata does not list the commits: they are HEAD and those
+// the request names.
+//
+// The metadata describes the history the pack leaves out, as the checkout has
+// it: its shallow field is where the checkout's own history is cut, when it is
+// a shallow clone, and its refs are the checkout's tags and no other ref.
 //
 // A blob a partial clone lacks is fetched from its promisor remote, all in one
 // request; an object only the local store has is read from it. The response

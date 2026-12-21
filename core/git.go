@@ -41,12 +41,12 @@ type GitRepository struct {
 	remoteSession string
 	// completeRemote is the listing of the complete repository of a scoped
 	// local repository (LocalGitRepository.Scoped), whose own storage lists
-	// HEAD alone. It is read once per session, under remoteMu, when a resolver
+	// HEAD alone. It is read once per owner, under remoteMu, when a resolver
 	// first needs a ref that storage does not hold (see LoadRemote), and
-	// completeRemoteSession is the session whose checkout it lists, as
-	// remoteSession is for Remote.
-	completeRemote        *gitutil.Remote
-	completeRemoteSession string
+	// completeRemoteOwner is the client whose checkout it lists, as
+	// remoteSession is the session for Remote.
+	completeRemote      *gitutil.Remote
+	completeRemoteOwner scopedOwner
 
 	DiscardGitDir bool
 
@@ -411,8 +411,8 @@ func NewGitRepository(ctx context.Context, backend GitRepositoryBackend) (*GitRe
 // A scoped local repository holds the trees of HEAD and of a few commits (see
 // LocalGitRepository.Scoped), so its own storage lists HEAD and no tag or
 // branch. Its listing is that of the complete repository of the checkout of the
-// session that asks, read from there on the first call of the session. Only a
-// read of HEAD may use LoadStorageRemote.
+// client that asks, read from there on that client's first call. Only a read of
+// HEAD may use LoadStorageRemote.
 func (repo *GitRepository) LoadRemote(ctx context.Context) (*gitutil.Remote, error) {
 	if local, ok := repo.Backend.(*LocalGitRepository); ok && local.Scoped {
 		return repo.loadCompleteRemote(ctx, local)
@@ -421,15 +421,16 @@ func (repo *GitRepository) LoadRemote(ctx context.Context) (*gitutil.Remote, err
 }
 
 // loadCompleteRemote reads the listing of the complete repository of the
-// checkout of the session. A repository result is shared across sessions, so a
-// listing an earlier session read is never used for a later one: tags and
-// branches move, and that session's client may be gone (see remoteSession).
+// checkout of the client that asks. A repository result is shared across
+// sessions, so a listing an earlier owner read is never used for a later one:
+// tags and branches move, that owner's client may be gone (see remoteSession),
+// and the clients of one session can have checkouts of their own.
 func (repo *GitRepository) loadCompleteRemote(ctx context.Context, local *LocalGitRepository) (*gitutil.Remote, error) {
 	_, owner, err := scopedSession(ctx)
 	if err != nil {
 		return nil, err
 	}
-	return repo.completeRemoteOf(owner.SessionID, func() (*gitutil.Remote, error) {
+	return repo.completeRemoteOf(ownerOf(owner), func() (*gitutil.Remote, error) {
 		complete, err := local.fullHistory(ctx)
 		if err != nil {
 			return nil, err
@@ -438,12 +439,12 @@ func (repo *GitRepository) loadCompleteRemote(ctx context.Context, local *LocalG
 	})
 }
 
-// completeRemoteOf returns the listing of the checkout of session, which load
-// reads the first time the session asks, and again for each other session.
-func (repo *GitRepository) completeRemoteOf(session string, load func() (*gitutil.Remote, error)) (*gitutil.Remote, error) {
+// completeRemoteOf returns the listing of the checkout of owner, which load
+// reads the first time the owner asks, and again for each other owner.
+func (repo *GitRepository) completeRemoteOf(owner scopedOwner, load func() (*gitutil.Remote, error)) (*gitutil.Remote, error) {
 	repo.remoteMu.Lock()
 	defer repo.remoteMu.Unlock()
-	if repo.completeRemote != nil && repo.completeRemoteSession == session {
+	if repo.completeRemote != nil && repo.completeRemoteOwner == owner {
 		return repo.completeRemote, nil
 	}
 	remote, err := load()
@@ -454,7 +455,7 @@ func (repo *GitRepository) completeRemoteOf(session string, load func() (*gituti
 	if repo.Remote != nil && repo.Remote.Head != nil {
 		remote.Head = repo.Remote.Head
 	}
-	repo.completeRemote, repo.completeRemoteSession = remote, session
+	repo.completeRemote, repo.completeRemoteOwner = remote, owner
 	return remote, nil
 }
 

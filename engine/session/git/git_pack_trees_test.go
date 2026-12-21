@@ -47,18 +47,31 @@ func objectNames(t *testing.T, home, repo string, commits ...string) []string {
 }
 
 // importTreesPack indexes the streamed pack in an empty bare repository cut at
-// the commits the metadata lists, and returns the repository and the names of
-// every object in it.
+// the commits the pack holds, and returns the repository and the names of every
+// object in it. The metadata does not list the commits of the pack: they are
+// the commits it holds, as it holds no parent of any.
 func importTreesPack(t *testing.T, home string, srv *fakePackCheckoutServer) (string, []string) {
 	t.Helper()
 	dest := t.TempDir()
-	gitCmd(t, home, dest, "init", "--bare")
+	initArgs := []string{"init", "--bare"}
+	if format := srv.metadata(t).ObjectFormat; format != "sha1" {
+		initArgs = append(initArgs, "--object-format="+format)
+	}
+	gitCmd(t, home, dest, initArgs...)
 	_, err := runHostGitBytes(t.Context(), dest, nil, bytes.NewReader(srv.bundleBytes()), "index-pack", "--stdin")
 	require.NoError(t, err)
-	shallow := strings.Join(srv.metadata(t).Shallow, "\n") + "\n"
-	require.NoError(t, os.WriteFile(filepath.Join(dest, "shallow"), []byte(shallow), 0o600))
+	var commits []string
+	listing := gitCmd(t, home, dest, "cat-file", "--batch-all-objects", "--batch-check=%(objectname) %(objecttype)")
+	for _, line := range strings.Split(listing, "\n") {
+		if name, kind, _ := strings.Cut(line, " "); kind == "commit" {
+			commits = append(commits, name)
+		}
+	}
+	slices.Sort(commits)
+	require.NotEmpty(t, commits)
+	require.NoError(t, os.WriteFile(filepath.Join(dest, "shallow"), []byte(strings.Join(commits, "\n")+"\n"), 0o600))
 	// Refs to the commits make fsck check each is complete down to its blobs.
-	for i, sha := range srv.metadata(t).Shallow {
+	for i, sha := range commits {
 		gitCmd(t, home, dest, "update-ref", "refs/pack/"+strconv.Itoa(i), sha)
 	}
 	names := strings.Fields(gitCmd(t, home, dest, "cat-file", "--batch-all-objects", "--batch-check=%(objectname)"))
@@ -86,6 +99,9 @@ func TestPackTreesOnlyNamedTrees(t *testing.T) {
 	commits := history(t, repo, home, 6)
 	head, base, between := commits[5], commits[1], commits[3]
 	gitCmd(t, home, repo, "tag", "release", base)
+	gitCmd(t, home, repo, "tag", "-a", "-m", "annotated", "notes", between)
+	notes := gitCmd(t, home, repo, "rev-parse", "refs/tags/notes")
+	require.NotEqual(t, between, notes, "an annotated tag is an object of its own")
 	gitCmd(t, home, repo, "branch", "other", between)
 	state := checkoutDigest(t, repo)
 
@@ -98,10 +114,10 @@ func TestPackTreesOnlyNamedTrees(t *testing.T) {
 	require.Equal(t, state, md.StateDigest)
 	require.True(t, md.HasRemoteMetadata)
 	require.False(t, md.RelativeToHaves)
-	require.Empty(t, md.Refs)
-	want := []string{head, base}
-	slices.Sort(want)
-	require.Equal(t, want, md.Shallow)
+	// The checkout's tags stand for its history, which the pack leaves out. Its
+	// branches do not, and no cut: the checkout holds all its history.
+	require.Equal(t, []*CheckoutRef{{Name: "refs/tags/notes", Sha: notes}, {Name: "refs/tags/release", Sha: base}}, md.Refs)
+	require.Empty(t, md.Shallow)
 	require.Equal(t, state, checkoutDigest(t, repo))
 
 	dest, names := importTreesPack(t, home, srv)
@@ -131,7 +147,6 @@ func TestPackTreesHeadAloneAndRepeatedNames(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			srv := packTrees(t, repo, &PackTreesRequest{CommitShas: shas})
 			require.Nil(t, srv.metadata(t).Error)
-			require.Equal(t, []string{head}, srv.metadata(t).Shallow)
 			_, names := importTreesPack(t, home, srv)
 			require.Equal(t, objectNames(t, home, repo, head), names)
 		})
@@ -143,7 +158,8 @@ func TestPackTreesHeadAloneAndRepeatedNames(t *testing.T) {
 		require.Nil(t, srv.metadata(t).Error)
 		require.Equal(t, commits[1], srv.metadata(t).HeadSha)
 		require.Empty(t, srv.metadata(t).HeadRef)
-		require.ElementsMatch(t, []string{commits[1], head}, srv.metadata(t).Shallow)
+		_, names := importTreesPack(t, home, srv)
+		require.Equal(t, objectNames(t, home, repo, commits[1], head), names)
 	})
 }
 
@@ -156,15 +172,26 @@ func TestPackTreesShallowCheckout(t *testing.T) {
 	gitCmd(t, home, "", "clone", "-q", "--depth", "1", "file://"+repo, clone)
 
 	// The checkout's own history is cut at its HEAD, and that is no obstacle.
+	// The cut is the checkout's, which the receiver cannot see in the pack.
 	srv := packTrees(t, clone, &PackTreesRequest{})
 	require.Nil(t, srv.metadata(t).Error)
 	require.Equal(t, []string{commits[4]}, srv.metadata(t).Shallow)
+	cut := srv.metadata(t).StateDigest
 
 	// A commit it never fetched is not there to pack.
 	srv = packTrees(t, clone, &PackTreesRequest{CommitShas: []string{commits[1]}})
 	require.NotNil(t, srv.metadata(t).Error)
 	require.Equal(t, HISTORY_UNAVAILABLE, srv.metadata(t).Error.Type)
 	require.Zero(t, srv.chunkCount())
+
+	// Deepened, with the same HEAD, branches and remotes: the state moves, and
+	// the metadata no longer says the history is cut.
+	gitCmd(t, home, clone, "fetch", "-q", "--unshallow")
+	srv = packTrees(t, clone, &PackTreesRequest{})
+	require.Nil(t, srv.metadata(t).Error)
+	require.Equal(t, commits[4], srv.metadata(t).HeadSha)
+	require.Empty(t, srv.metadata(t).Shallow)
+	require.NotEqual(t, cut, srv.metadata(t).StateDigest)
 }
 
 func TestPackTreesRejectsRequests(t *testing.T) {
@@ -561,7 +588,8 @@ func TestPackTreesSHA256(t *testing.T) {
 	srv := packTrees(t, repo, &PackTreesRequest{CommitShas: []string{commits[0]}})
 	require.Nil(t, srv.metadata(t).Error)
 	require.Equal(t, "sha256", srv.metadata(t).ObjectFormat)
-	require.ElementsMatch(t, []string{commits[0], commits[2]}, srv.metadata(t).Shallow)
+	_, names := importTreesPack(t, home, srv)
+	require.Equal(t, objectNames(t, home, repo, commits[0], commits[2]), names)
 
 	srv = packTrees(t, repo, &PackTreesRequest{CommitShas: []string{strings.Repeat("a", 40)}})
 	require.Equal(t, INVALID_REQUEST, srv.metadata(t).Error.Type)

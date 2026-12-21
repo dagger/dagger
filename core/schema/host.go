@@ -1180,7 +1180,7 @@ func (s *hostSchema) gitTrees(ctx context.Context, host dagql.ObjectResult[*core
 	defer func() { _ = pack.Close() }()
 
 	reconstructCtx, reconstructSpan := core.Tracer(ctx).Start(ctx, "reconstruct host git trees", telemetry.Internal())
-	dir, err := core.MaterializeGitTreesPack(reconstructCtx, pack)
+	dir, err := core.MaterializeGitTreesPack(reconstructCtx, pack, args.Commits)
 	reconstructSpan.End()
 	if err != nil {
 		return inst, fmt.Errorf("failed to materialize git trees pack for %q: %w", args.Path, err)

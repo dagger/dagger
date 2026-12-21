@@ -426,9 +426,13 @@ func MaterializeGitCheckoutPack(ctx context.Context, pack *engineutil.GitCheckou
 // the packed commits, shallow, with HEAD on the checkout's branch or detached
 // and no other ref. The returned Directory is the git directory itself, as in
 // MaterializeGitCheckoutPack, never built on an earlier reconstruction.
-func MaterializeGitTreesPack(ctx context.Context, pack *engineutil.GitCheckoutPack) (*Directory, error) {
+//
+// commits are those the pack was asked for, which with HEAD are the commits it
+// holds. The history of the checkout that the pack leaves out is recorded in
+// the directory as a digest (see checkoutHistoryDigest).
+func MaterializeGitTreesPack(ctx context.Context, pack *engineutil.GitCheckoutPack, commits []string) (*Directory, error) {
 	return materializeGitDir(ctx, nil, "git trees pack repository", func(root string) error {
-		return reconstructGitTreesDir(ctx, root, pack)
+		return reconstructGitTreesDir(ctx, root, pack, commits)
 	})
 }
 
@@ -656,19 +660,33 @@ func ValidateGitTreesCommits(commits []string) error {
 	return nil
 }
 
-// reconstructGitTreesDir builds the scoped repository of a trees pack: the
-// commits' history is cut at them, written first so that nothing below checks
-// for their parents, and the pack is indexed as it is. Its commits, with their
-// trees and blobs, must all be there: a torn pack fails here, not as a
-// missing object when a tree is read.
-func reconstructGitTreesDir(ctx context.Context, root string, pack *engineutil.GitCheckoutPack) error {
-	if pack.HeadSHA == "" || pack.BundlePath == "" || len(pack.Shallow) == 0 {
+// gitTreesCommits is the sorted commits of a trees pack: HEAD and the commits
+// the request named, each once.
+func gitTreesCommits(head string, named []string) []string {
+	commits := append([]string{head}, named...)
+	slices.Sort(commits)
+	return slices.Compact(commits)
+}
+
+// reconstructGitTreesDir builds the scoped repository of a trees pack: its
+// history is cut at HEAD and the named commits, written first so that nothing
+// below checks for their parents, and the pack is indexed as it is. Those
+// commits, with their trees and blobs, must all be there: a torn pack fails
+// here, not as a missing object when a tree is read.
+//
+// The cut of the repository is its own, and not the cut of the checkout: the
+// pack of a checkout that is not shallow is cut too. What the checkout's own
+// cut and tags are is in the pack's metadata, and the repository keeps it as a
+// digest for the identity of what is read from it (see checkoutHistoryDigest).
+func reconstructGitTreesDir(ctx context.Context, root string, pack *engineutil.GitCheckoutPack, named []string) error {
+	if pack.HeadSHA == "" || pack.BundlePath == "" {
 		return fmt.Errorf("trees pack for %q is missing its commits or pack file", pack.HeadSHA)
 	}
+	commits := gitTreesCommits(pack.HeadSHA, named)
 	if err := initCanonicalGitDir(ctx, root, pack); err != nil {
 		return err
 	}
-	shallow := strings.Join(pack.Shallow, "\n") + "\n"
+	shallow := strings.Join(commits, "\n") + "\n"
 	if err := os.WriteFile(filepath.Join(root, ".git", "shallow"), []byte(shallow), 0o644); err != nil {
 		return fmt.Errorf("write shallow boundary: %w", err)
 	}
@@ -683,11 +701,14 @@ func reconstructGitTreesDir(ctx context.Context, root string, pack *engineutil.G
 		return fmt.Errorf("index trees pack: %w", err)
 	}
 	// Every object of the commits and their trees must have come with the pack.
-	closure := append([]string{"rev-list", "--objects", "--no-object-names", "--no-walk", "--missing=error"}, pack.Shallow...)
+	closure := append([]string{"rev-list", "--objects", "--no-object-names", "--no-walk", "--missing=error"}, commits...)
 	if err := runWorkspaceCommitGitStream(ctx, root, nil, nil, io.Discard, closure...); err != nil {
 		return fmt.Errorf("trees pack is incomplete: %w", err)
 	}
 	if err := finishCanonicalGitHead(ctx, root, pack); err != nil {
+		return err
+	}
+	if err := writeGitCheckoutHistory(ctx, root, checkoutHistoryDigest(pack.Shallow, pack.Refs)); err != nil {
 		return err
 	}
 	return finishCanonicalGitDir(ctx, root, pack, "")

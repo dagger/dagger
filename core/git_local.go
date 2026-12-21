@@ -63,17 +63,22 @@ type LocalGitRepository struct {
 	// scopedFullHistory).
 	Scoped bool
 
-	// complete is the repository of the checkout of the session completeSession,
-	// read once for that session, under completeMu. This repository is shared
-	// by sessions, so a session other than completeSession reads its own.
-	completeMu      sync.Mutex
-	complete        *LocalGitRepository
-	completeSession string
+	// complete is the repository of the checkout of completeOwner, read once for
+	// that owner, under completeMu. This repository is shared by sessions, so
+	// an owner other than completeOwner reads its own.
+	completeMu    sync.Mutex
+	complete      *LocalGitRepository
+	completeOwner scopedOwner
 
 	// shallow is ShallowBoundary, read once: Directory doesn't change.
 	shallowMu     sync.Mutex
 	shallowLoaded bool
 	shallow       []string
+
+	// history is CheckoutHistory, read once.
+	historyMu     sync.Mutex
+	historyLoaded bool
+	history       string
 }
 
 // GitUpstream returns the remote repository that storage derived from repo
@@ -212,8 +217,19 @@ func (repo *LocalGitRepository) Remote(ctx context.Context) (*gitutil.Remote, er
 // authorized object database. The raw owned storage is tried first, so a prefix
 // of the anchor or of the workspace's own commits never fetches the remote.
 // Only when nothing matches there does owned shallow storage hydrate its
-// complete history and retry; ambiguity and other local errors are final.
+// complete history and retry; ambiguity and other local errors are final. A
+// scoped repository always resolves it in the checkout's complete repository.
 func (repo *LocalGitRepository) ResolveShortSHA(ctx context.Context, prefix string) (string, error) {
+	if repo.Scoped {
+		// The storage of a scoped repository holds a few commits, so a prefix it
+		// matches once may match another commit of the checkout, which only the
+		// checkout can say.
+		complete, err := repo.fullHistory(ctx)
+		if err != nil {
+			return "", err
+		}
+		return complete.ResolveShortSHA(ctx, prefix)
+	}
 	sha, err := repo.resolveShortSHA(ctx, prefix)
 	if err == nil || !repo.partialHistory() || !errors.Is(err, gitutil.ErrShortSHANotFound) {
 		return sha, err

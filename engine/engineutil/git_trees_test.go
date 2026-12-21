@@ -39,13 +39,12 @@ func TestReceiveGitTreesPack(t *testing.T) {
 		HeadRef:      "refs/heads/main",
 		ObjectFormat: "sha1",
 		StateDigest:  "state",
-		Shallow:      []string{"a", "b"},
 	}
 
 	t.Run("spools the pack", func(t *testing.T) {
 		pack, err := receiveGitCheckoutPack(treesPackStream(md, "pa", "ck"), "state")
 		require.NoError(t, err)
-		require.NoError(t, checkGitTreesPack(pack, []string{"a"}))
+		require.NoError(t, checkGitTreesPack(pack))
 		path := pack.BundlePath
 		data, err := os.ReadFile(path)
 		require.NoError(t, err)
@@ -81,31 +80,31 @@ func TestReceiveGitTreesPack(t *testing.T) {
 
 func TestCheckGitTreesPack(t *testing.T) {
 	pack := func(mutate func(*GitCheckoutPack)) *GitCheckoutPack {
-		p := &GitCheckoutPack{HeadSHA: "b", BundlePath: "/pack", Shallow: []string{"a", "b"}}
+		p := &GitCheckoutPack{HeadSHA: "b", BundlePath: "/pack"}
 		if mutate != nil {
 			mutate(p)
 		}
 		return p
 	}
 
-	require.NoError(t, checkGitTreesPack(pack(nil), []string{"a"}))
-	require.NoError(t, checkGitTreesPack(pack(nil), []string{"b", "a", "a"}), "names are sorted and repeated names count once")
-	require.NoError(t, checkGitTreesPack(pack(func(p *GitCheckoutPack) { p.Shallow = []string{"b"} }), nil))
+	require.NoError(t, checkGitTreesPack(pack(nil)))
+	// A shallow clone says where its history is cut, and any clone its tags:
+	// they describe the history the pack leaves out.
+	require.NoError(t, checkGitTreesPack(pack(func(p *GitCheckoutPack) {
+		p.Shallow = []string{"a", "b"}
+		p.Refs = []*git.CheckoutRef{{Name: "refs/tags/v1", Sha: "a"}, {Name: "refs/tags/v2", Sha: "b"}}
+	})))
 
-	for name, tc := range map[string]struct {
-		pack    *GitCheckoutPack
-		commits []string
-	}{
-		"a commit not asked for":  {pack(nil), nil},
-		"a commit left out":       {pack(nil), []string{"a", "c"}},
-		"no head":                 {pack(func(p *GitCheckoutPack) { p.HeadSHA = "" }), []string{"a"}},
-		"no pack":                 {pack(func(p *GitCheckoutPack) { p.BundlePath = "" }), []string{"a"}},
-		"relative to haves":       {pack(func(p *GitCheckoutPack) { p.RelativeToHaves = true }), []string{"a"}},
-		"refs of the checkout":    {pack(func(p *GitCheckoutPack) { p.Refs = []*git.CheckoutRef{{Name: "refs/heads/x", Sha: "a"}} }), []string{"a"}},
-		"unsorted shallow commit": {pack(func(p *GitCheckoutPack) { p.Shallow = []string{"b", "a"} }), []string{"a"}},
+	for name, p := range map[string]*GitCheckoutPack{
+		"no head":           pack(func(p *GitCheckoutPack) { p.HeadSHA = "" }),
+		"no pack":           pack(func(p *GitCheckoutPack) { p.BundlePath = "" }),
+		"relative to haves": pack(func(p *GitCheckoutPack) { p.RelativeToHaves = true }),
+		"a branch of the checkout": pack(func(p *GitCheckoutPack) {
+			p.Refs = []*git.CheckoutRef{{Name: "refs/tags/v1", Sha: "a"}, {Name: "refs/heads/x", Sha: "a"}}
+		}),
 	} {
 		t.Run(name, func(t *testing.T) {
-			require.Error(t, checkGitTreesPack(tc.pack, tc.commits))
+			require.Error(t, checkGitTreesPack(p))
 		})
 	}
 }

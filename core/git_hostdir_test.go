@@ -251,8 +251,8 @@ func TestReconstructGitTreesDir(t *testing.T) {
 	git(src, "tag", "second", commits[1])
 	git(src, "branch", "other", commits[2])
 	head, base := commits[3], commits[1]
-	shallow := []string{head, base}
-	slices.Sort(shallow)
+	cut := []string{head, base}
+	slices.Sort(cut)
 
 	// What the client sends: the commits and everything their trees hold, as
 	// one pack, with no parents.
@@ -274,22 +274,24 @@ func TestReconstructGitTreesDir(t *testing.T) {
 			ObjectFormat:      "sha1",
 			HasRemoteMetadata: true,
 			Remotes:           []*gitsession.CheckoutRemote{{Name: "origin", Url: "https://example.com/origin"}},
-			Shallow:           shallow,
 			BundlePath:        packPath,
 		}
 	}
 
 	t.Run("on a branch", func(t *testing.T) {
 		dir := t.TempDir()
-		require.NoError(t, reconstructGitTreesDir(ctx, dir, newPack("refs/heads/main", treesPack(head, base))))
+		require.NoError(t, reconstructGitTreesDir(ctx, dir, newPack("refs/heads/main", treesPack(head, base)), []string{base}))
 		git(dir, "fsck", "--connectivity-only", "--no-dangling")
 		require.Equal(t, "true", git(dir, "rev-parse", "--is-shallow-repository"))
+		boundary, err := os.ReadFile(filepath.Join(dir, ".git", "shallow"))
+		require.NoError(t, err)
+		require.Equal(t, strings.Join(cut, "\n")+"\n", string(boundary), "the history is cut at HEAD and the named commit")
 		require.Equal(t, "refs/heads/main", git(dir, "symbolic-ref", "HEAD"))
 		require.Equal(t, head, git(dir, "rev-parse", "HEAD"))
 		require.Equal(t, head+" refs/heads/main", git(dir, "for-each-ref", "--format=%(objectname) %(refname)"),
 			"neither the tag nor the side branch of the client is there")
 		require.Equal(t, head, git(dir, "log", "--format=%H"), "the history stops at HEAD")
-		for _, rev := range shallow {
+		for _, rev := range cut {
 			// The repository handed to the caller is this one, with HEAD's
 			// tree beside it (scopedHeadCheckout), so each commit named is in
 			// the repository itself. A retained checkout of HEAD made from it
@@ -309,16 +311,70 @@ func TestReconstructGitTreesDir(t *testing.T) {
 		}
 	})
 
+	t.Run("the commits are HEAD and those named, once each", func(t *testing.T) {
+		for name, named := range map[string][]string{
+			"head named":      {head, base},
+			"head named last": {base, head},
+		} {
+			dir := t.TempDir()
+			require.NoError(t, reconstructGitTreesDir(ctx, dir, newPack("refs/heads/main", treesPack(head, base)), named), name)
+			boundary, err := os.ReadFile(filepath.Join(dir, ".git", "shallow"))
+			require.NoError(t, err)
+			require.Equal(t, strings.Join(cut, "\n")+"\n", string(boundary), name)
+		}
+		// HEAD alone.
+		dir := t.TempDir()
+		require.NoError(t, reconstructGitTreesDir(ctx, dir, newPack("refs/heads/main", treesPack(head)), nil))
+		boundary, err := os.ReadFile(filepath.Join(dir, ".git", "shallow"))
+		require.NoError(t, err)
+		require.Equal(t, head+"\n", string(boundary))
+	})
+
+	// What the checkout's history is, besides the commits, is in the pack's
+	// metadata and not in the pack: the checkout's tags, and where a shallow
+	// clone's history is cut. The repository records both, so that what is read
+	// from it is identified by them.
+	t.Run("the history of the checkout", func(t *testing.T) {
+		tag := &gitsession.CheckoutRef{Name: "refs/tags/second", Sha: commits[1]}
+		build := func(mutate func(*engineutil.GitCheckoutPack)) (string, string) {
+			t.Helper()
+			p := newPack("refs/heads/main", treesPack(head, base))
+			mutate(p)
+			dir := t.TempDir()
+			require.NoError(t, reconstructGitTreesDir(ctx, dir, p, []string{base}))
+			info, err := os.Stat(filepath.Join(dir, ".git", "config"))
+			require.NoError(t, err)
+			require.True(t, info.ModTime().Equal(gitCheckoutTime), "the configuration is timed as every reconstruction of it is")
+			return git(dir, "config", "--get", gitCheckoutHistoryKey), dir
+		}
+		none, dir := build(func(*engineutil.GitCheckoutPack) {})
+		require.Equal(t, checkoutHistoryDigest(nil, nil).String(), none)
+		// Neither the tag nor the side branch of the client is a ref of the
+		// repository, whatever the metadata says of them.
+		tagged, dir := build(func(p *engineutil.GitCheckoutPack) { p.Refs = []*gitsession.CheckoutRef{tag} })
+		require.Equal(t, checkoutHistoryDigest(nil, []*gitsession.CheckoutRef{tag}).String(), tagged)
+		require.NotEqual(t, none, tagged, "a tag is part of the history")
+		require.Empty(t, git(dir, "tag", "--list"))
+		cutAt, _ := build(func(p *engineutil.GitCheckoutPack) { p.Shallow = []string{commits[2]} })
+		require.NotEqual(t, none, cutAt, "where the history of the checkout is cut is part of it")
+		again, _ := build(func(p *engineutil.GitCheckoutPack) { p.Refs = []*gitsession.CheckoutRef{tag} })
+		require.Equal(t, tagged, again)
+		moved, _ := build(func(p *engineutil.GitCheckoutPack) {
+			p.Refs = []*gitsession.CheckoutRef{{Name: tag.Name, Sha: commits[2]}}
+		})
+		require.NotEqual(t, tagged, moved, "a tag that moved")
+	})
+
 	t.Run("detached head", func(t *testing.T) {
 		dir := t.TempDir()
-		require.NoError(t, reconstructGitTreesDir(ctx, dir, newPack("", treesPack(head, base))))
+		require.NoError(t, reconstructGitTreesDir(ctx, dir, newPack("", treesPack(head, base)), []string{base}))
 		require.Equal(t, head, git(dir, "rev-parse", "HEAD"))
 		require.Empty(t, git(dir, "for-each-ref"), "no ref but the detached HEAD")
 		git(dir, "fsck", "--connectivity-only", "--no-dangling")
 	})
 
 	t.Run("a pack without the objects of a named commit", func(t *testing.T) {
-		err := reconstructGitTreesDir(ctx, t.TempDir(), newPack("refs/heads/main", treesPack(head)))
+		err := reconstructGitTreesDir(ctx, t.TempDir(), newPack("refs/heads/main", treesPack(head)), []string{base})
 		require.ErrorContains(t, err, "trees pack is incomplete")
 	})
 
@@ -332,16 +388,16 @@ func TestReconstructGitTreesDir(t *testing.T) {
 		require.NoError(t, err)
 		path := filepath.Join(t.TempDir(), "treeless.pack")
 		require.NoError(t, os.WriteFile(path, out, 0o644))
-		err = reconstructGitTreesDir(ctx, t.TempDir(), newPack("refs/heads/main", path))
+		err = reconstructGitTreesDir(ctx, t.TempDir(), newPack("refs/heads/main", path), []string{base})
 		require.ErrorContains(t, err, "trees pack is incomplete")
 	})
 
 	t.Run("missing parts", func(t *testing.T) {
 		p := newPack("refs/heads/main", treesPack(head, base))
-		p.Shallow = nil
-		require.Error(t, reconstructGitTreesDir(ctx, t.TempDir(), p))
+		p.HeadSHA = ""
+		require.Error(t, reconstructGitTreesDir(ctx, t.TempDir(), p, []string{base}))
 		p = newPack("refs/heads/main", "")
-		require.Error(t, reconstructGitTreesDir(ctx, t.TempDir(), p))
+		require.Error(t, reconstructGitTreesDir(ctx, t.TempDir(), p, []string{base}))
 	})
 }
 

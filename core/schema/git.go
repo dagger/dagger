@@ -2322,16 +2322,21 @@ func localRepositoryDigestInputs(ctx context.Context, repo *core.GitRepository, 
 	if local.CommittedCheckout {
 		// Its directory also differs with the checked-out branch and where
 		// HEAD is, which say nothing about another commit: take its tags alone.
-		//
-		// Residual: a scoped repository's own storage holds none of the
-		// checkout's tags, so its identity leaves them out, because reading them
-		// here would read the history that scoping avoids. The tags of a scoped
-		// ref or commit are then not part of what it is shared by, so a module
-		// function of one that reads a tag can answer from the result of a
-		// session in which the tag was not what it is now. A remote repository
-		// is shared the same way, by design: the comment on the releaseTag field
-		// of GitCommit (installed in this file) says its tags are read per
-		// session and not mixed into the identity of a commit.
+		if local.Scoped {
+			// A scoped repository's own storage holds none of the checkout's
+			// tags, and its history is cut at the commits it was scoped to, not
+			// where the checkout's is. The checkout said both when the
+			// repository was read from it: one digest of the tags and the cut
+			// that a repository holding the whole history takes from its own
+			// storage, as the code below does. The two kinds are not
+			// interchangeable, whatever they list: a scoped repository reads its
+			// history from the checkout.
+			history, err := local.CheckoutHistory(ctx)
+			if err != nil {
+				return nil, err
+			}
+			return []string{"committedCheckout", "scoped", "history:" + history}, nil
+		}
 		remote, err := repo.LoadStorageRemote(ctx)
 		if err != nil {
 			return nil, err
@@ -2414,12 +2419,17 @@ func (s *gitSchema) commit(ctx context.Context, parent dagql.ObjectResult[*core.
 		}
 		return s.selectCommit(ctx, parent, sha)
 	}
-	remote := parent.Self().Remote
+	// A scoped repository lists its refs under remoteMu (see loadRefListing),
+	// and its Remote is not read here, where a concurrent selection may be
+	// loading it.
+	var remote *gitutil.Remote
 	if local, ok := parent.Self().Backend.(*core.LocalGitRepository); ok && local.Scoped {
 		var err error
 		if remote, err = loadRefListing(ctx, parent.Self(), args.ID); err != nil {
 			return inst, err
 		}
+	} else {
+		remote = parent.Self().Remote
 	}
 	ref, err := remote.Lookup(args.ID)
 	if err != nil {

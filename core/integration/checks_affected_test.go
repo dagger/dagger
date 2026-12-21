@@ -803,6 +803,15 @@ func (ChecksAffectedSuite) TestHistoryOfScopedRepository(ctx context.Context, t 
   """Reads a release tag of HEAD through the workspace."""
   pub verifyWsTag: Void @check { tagged; null }
 }`,
+		"histws": `type Histws {
+  pub previous: String!
+  new(ws: Workspace!) {
+    self.previous = ws.git.head.asRepository.ref("HEAD~1").commit
+    self
+  }
+  """Reads the commit before HEAD through the workspace."""
+  pub verifyWsPrevious: Void @check { previous; null }
+}`,
 		"histrepo": `type Histrepo {
   pub previous: String!
   new(repo: GitRepository! @defaultPath(path: "/")) {
@@ -868,7 +877,7 @@ func (ChecksAffectedSuite) TestHistoryOfScopedRepository(ctx context.Context, t 
 	}
 
 	t.Run("a module that reads history", func(ctx context.Context, t *testctx.T) {
-		names := []string{"taggedrepo", "taggedws", "histrepo"}
+		names := []string{"taggedrepo", "taggedws", "histrepo", "histws"}
 		local := logGit(ctx, workspace(names...)).With(daggerNonNestedExec("check", "-l", "--since=main"))
 		localOut, err := local.Stdout(ctx)
 		require.NoError(t, err)
@@ -885,15 +894,194 @@ func (ChecksAffectedSuite) TestHistoryOfScopedRepository(ctx context.Context, t 
 		t.Logf("dagger -W <url> check -l --since=main\n%s", urlOut)
 
 		// The tag and the earlier commit are what the oracle reads.
-		for _, check := range []string{"verifyRepoTag", "verifyWsTag", "verifyRepoPrevious"} {
+		for _, check := range []string{"verifyRepoTag", "verifyWsTag", "verifyRepoPrevious", "verifyWsPrevious"} {
 			require.Contains(t, urlOut, check)
 			require.Contains(t, localOut, check)
+		}
+		// A module that is given the workspace is built on both sides, and what
+		// it read differs between them: that is why the checks are listed, rather
+		// than a missing history being read as no change.
+		for _, changed := range []string{"field `tagged` of `Query.taggedws` changed", "field `previous` of `Query.histws` changed"} {
+			require.Contains(t, urlOut, changed)
+			require.Contains(t, localOut, changed)
 		}
 		require.Equal(t, urlOut, localOut)
 
 		history, trees := packs(ctx, local)
 		require.Positive(t, trees, "the trees of HEAD and the merge base are packed first")
 		require.Positive(t, history, "and the history when a module reads it")
+	})
+
+	t.Run("an abbreviated SHA that the checkout holds twice", func(ctx context.Context, t *testctx.T) {
+		// Two commits of the history share their first four digits, and the
+		// scoped repository holds only one of them: the base. The checkout says the
+		// abbreviation is ambiguous, as the repository read through its URL does,
+		// and the scoped storage alone would say it is the base.
+		base := affectedWorkspace(t, c).WithExec([]string{"sh", "-c", `set -e
+export GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@t GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@t
+export GIT_AUTHOR_DATE=2024-01-01T00:00:00Z GIT_COMMITTER_DATE=2024-01-01T00:00:00Z
+tree=$(git rev-parse 'HEAD^{tree}'); cur=$(git rev-parse HEAD); : > /tmp/seen; i=0
+while [ $i -lt 6000 ]; do
+  i=$((i+1))
+  cur=$(git commit-tree "$tree" -p "$cur" -m "filler $i")
+  p=$(echo "$cur" | cut -c1-4)
+  if grep -q "^$p " /tmp/seen; then
+    git update-ref refs/heads/main "$cur"
+    echo "$p"
+    exit 0
+  fi
+  echo "$p $cur" >> /tmp/seen
+done
+echo "no two commits share four digits" >&2
+exit 1`})
+		prefix, err := base.Stdout(ctx)
+		require.NoError(t, err)
+		prefix = strings.TrimSpace(prefix)
+		require.Len(t, prefix, 4)
+
+		mod := `type Shortws {
+  pub resolved: String!
+  new(ws: Workspace!) {
+    self.resolved = ws.git.head.asRepository.commit("` + prefix + `").sha
+    self
+  }
+  """Expands an abbreviated SHA through the workspace."""
+  pub verifyShort: Void @check { resolved; null }
+}`
+		ws := base.
+			WithNewFile("dagger.toml", "[modules.app]\nsource = \"./app\"\nsettings.greeting = \"hello\"\n\n[modules.docs]\nsource = \"./docs-module\"\n\n[modules.shortws]\nsource = \"./shortws\"\n").
+			WithNewFile("shortws/dagger-module.toml", tomlOf("shortws")).
+			WithNewFile("shortws/main.dang", mod).
+			WithExec([]string{"git", "checkout", "-q", "-b", "feature"}).
+			WithExec([]string{"git", "add", "."}).
+			WithExec([]string{"git", "commit", "-qm", "shortws"})
+
+		// The check that expands the abbreviation is new on the side of HEAD, and
+		// it fails there: the listing would say a new check either way.
+		localOut, err := logGit(ctx, ws).With(daggerNonNestedExecFail("check", "--since=main")).CombinedOutput(ctx)
+		require.NoError(t, err)
+		t.Logf("prefix %s\ndagger check --since=main\n%s", prefix, localOut)
+
+		remote := workspaceSelectionRemoteRepo(ctx, t, c, makeGitDir(c, ws.Directory("/work"), "feature"))
+		caller := core.NewQuery(c).Container().From(alpineImage).
+			WithMountedFile(testCLIBinPath, daggerCliFile(t, c)).
+			WithEnvVariable("_EXPERIMENTAL_DAGGER_CLI_BIN", testCLIBinPath).
+			With(nonNestedDevEngine(c)).
+			WithWorkdir("/caller")
+		urlOut, err := caller.With(daggerNonNestedExecFail("-W", remote+"#feature", "check", "--since=main")).CombinedOutput(ctx)
+		require.NoError(t, err)
+		t.Logf("dagger -W <url> check --since=main\n%s", urlOut)
+		require.Contains(t, urlOut, "ambiguous short SHA", "the repository read through its URL")
+		require.Contains(t, localOut, "ambiguous short SHA", "the checkout, as its scoped repository would not say")
+
+		// The repository scoped to the base, as the CLI makes it, read directly.
+		scoped, err := ws.
+			WithExec([]string{"sh", "-c", `set -eu
+printf '{ currentWorkspace { git { __repository(commits: ["%s"]) { commit(id: "` + prefix + `") { sha } } } } }' "$(git rev-parse main)" > /short.graphql
+dagger query --no-load-module --doc /short.graphql 2>&1 || true`}, core.ContainerWithExecOpts{DisableDaggerInDagger: true}).
+			Stdout(ctx)
+		require.NoError(t, err)
+		t.Logf("the abbreviation, in the repository scoped to the base\n%s", scoped)
+		require.Contains(t, scoped, "ambiguous short SHA", "the scoped repository holds the base alone")
+	})
+
+	t.Run("a clone deepened between two checks", func(ctx context.Context, t *testctx.T) {
+		// A module counts the commits of the history of HEAD, and its check fails
+		// when there are fewer than three. The clone is shallow when it is checked
+		// first and deepened when it is checked again, with the same HEAD, branch
+		// and remotes, and nothing else edited: what the module reads is what the
+		// clone holds at the time, and not what the first check read of the same
+		// commit. Each check is a session of its own, whose results are gone with
+		// it: this is the outcome a user sees, and the next test is what keeps a
+		// session from sharing a read of the history across the deepening.
+		const depthws = `type Depthws {
+  pub depth: Int!
+  new(ws: Workspace!) {
+    self.depth = ws.git.head.log(limit: 3).{{sha}}.length
+    self
+  }
+  """Fails when the history of HEAD holds fewer than three commits."""
+  pub verifyDepth: Void @check {
+    if (depth < 3) { raise "the history holds fewer than three commits" }
+    null
+  }
+}`
+		// The module is new in the commit of HEAD, so that --since checks it
+		// there, and the clone is cut at the commit before it.
+		clone := affectedWorkspace(t, c).
+			WithNewFile("README.md", "second").
+			WithExec([]string{"git", "commit", "-qam", "second"}).
+			WithNewFile("README.md", "third").
+			WithExec([]string{"git", "commit", "-qam", "third"}).
+			WithExec([]string{"git", "clone", "-q", "--depth", "1", "file:///work", "/shallow"}).
+			WithWorkdir("/shallow").
+			WithExec([]string{"sh", "-c", `printf '\n[modules.depthws]\nsource = "./depthws"\n' >> dagger.toml`}).
+			WithNewFile("depthws/dagger-module.toml", tomlOf("depthws")).
+			WithNewFile("depthws/main.dang", depthws).
+			WithExec([]string{"git", "add", "."}).
+			WithExec([]string{"git", "commit", "-qm", "depthws"})
+		script := `set -u
+dagger check --since=HEAD~1 > /tmp/shallow.out 2>&1; echo "exit $?" >> /tmp/shallow.out
+git fetch -q --unshallow
+dagger check --since=HEAD~1 > /tmp/deepened.out 2>&1; echo "exit $?" >> /tmp/deepened.out
+for state in shallow deepened; do echo "== $state"; cat "/tmp/$state.out"; done
+`
+		out, err := clone.
+			WithEnvVariable("XDG_STATE_HOME", "/tmp").
+			WithMountedTemp("/tmp").
+			WithExec([]string{"sh", "-c", script}, core.ContainerWithExecOpts{DisableDaggerInDagger: true}).
+			Stdout(ctx)
+		require.NoError(t, err)
+		t.Logf("dagger check --since=HEAD~1, before and after git fetch --unshallow\n%s", out)
+		state := func(name string) string {
+			_, rest, ok := strings.Cut(out, "== "+name+"\n")
+			require.True(t, ok, name)
+			body, _, _ := strings.Cut(rest, "\n== ")
+			return body
+		}
+		require.Contains(t, state("shallow"), "the history holds fewer than three commits", "the clone holds HEAD and the commit before it")
+		require.Contains(t, state("shallow"), "exit 1")
+		require.NotContains(t, state("deepened"), "the history holds fewer than three commits", "the check after it finds the commits before")
+		require.Contains(t, state("deepened"), "exit 0")
+	})
+
+	t.Run("a clone deepened between two reads of a session", func(ctx context.Context, t *testctx.T) {
+		// The results of a session are kept while it lives, and the checkout of
+		// the session is deepened while it does, with the same HEAD, branch and
+		// remotes: the log that the second read finds is that of the clone as it
+		// is, and not the first read's, which the same ref would be shared with
+		// if the history of the checkout were not part of what identifies it. The
+		// log is read as the workspace of HEAD gives it, which is how --since reads
+		// the side of a commit.
+		clone := affectedWorkspace(t, c).
+			WithNewFile("README.md", "second").
+			WithExec([]string{"git", "commit", "-qam", "second"}).
+			WithExec([]string{"git", "clone", "-q", "--depth", "1", "file:///work", "/shallow"}).
+			WithWorkdir("/shallow").
+			WithNewFile("/log.graphql", `{ currentWorkspace { git { __repository(commits: []) { head { asWorkspace { git { head { log(limit: 2) { sha } } } } } } } } }`).
+			WithNewFile("/session.sh", `set -eu
+dagger query --no-load-module --doc /log.graphql > /tmp/shallow.json
+git fetch -q --unshallow
+dagger query --no-load-module --doc /log.graphql > /tmp/deepened.json
+`)
+		out, err := clone.
+			WithEnvVariable("XDG_STATE_HOME", "/tmp").
+			WithMountedTemp("/tmp").
+			WithExec([]string{"sh", "-c", `set -eu
+dagger run sh /session.sh
+for state in shallow deepened; do echo "== $state"; cat "/tmp/$state.json"; done
+`}, core.ContainerWithExecOpts{DisableDaggerInDagger: true}).
+			Stdout(ctx)
+		require.NoError(t, err)
+		t.Logf("the log of HEAD, before and after git fetch --unshallow, in one session\n%s", out)
+		commits := func(name string) int {
+			_, rest, ok := strings.Cut(out, "== "+name+"\n")
+			require.True(t, ok, name)
+			body, _, _ := strings.Cut(rest, "\n== ")
+			return strings.Count(body, `"sha"`)
+		}
+		require.Equal(t, 1, commits("shallow"), "a clone of depth 1 holds HEAD alone")
+		require.Equal(t, 2, commits("deepened"), "the read after it finds the commit before")
 	})
 
 	t.Run("no module reads history", func(ctx context.Context, t *testctx.T) {

@@ -27,8 +27,14 @@ const (
 
 // PackTrees packs the trees of the checkout's HEAD and of the named commits,
 // and nothing of their history: a raw pack of those commits with their trees
-// and blobs, none of their parents. It streams one metadata message, whose
-// shallow field lists the commits of the pack, then the pack in chunks.
+// and blobs, none of their parents. It streams one metadata message, then the
+// pack in chunks.
+//
+// The metadata is the checkout's, as PackCheckout sends it for a whole
+// checkout: where its history is cut when it is a shallow clone, and its tags.
+// The pack leaves out the history those two describe, so the receiver cannot
+// read them from it. The commits of the pack are not listed: they are HEAD and
+// the commits the request names, which the receiver knows.
 //
 // It is separate from PackCheckout, which packs everything reachable from
 // every branch and tag. On a partial clone that means fetching every blob of
@@ -122,13 +128,21 @@ func (s GitAttachable) PackTrees(req *PackTreesRequest, srv Git_PackTreesServer)
 				Remotes:           state.remotes,
 				UpstreamRemote:    state.upstreamRemote,
 				HasRemoteMetadata: true,
-				Shallow:           commits,
+				Shallow:           state.shallow,
+				Refs:              state.tagRefs(),
 			},
 		},
 	}); err != nil {
 		return fmt.Errorf("send pack metadata: %w", err)
 	}
 	return sendPackChunks(srv, pack)
+}
+
+// tagRefs returns the tag refs the state records.
+func (state checkoutState) tagRefs() []*CheckoutRef {
+	return slices.DeleteFunc(state.refList(), func(ref *CheckoutRef) bool {
+		return !strings.HasPrefix(ref.Name, "refs/tags/")
+	})
 }
 
 // packTreesObjectFormat is the checkout's object format, sha1 for a git too
