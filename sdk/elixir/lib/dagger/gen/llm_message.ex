@@ -16,6 +16,17 @@ defmodule Dagger.LLMMessage do
   @type t() :: %__MODULE__{}
 
   @doc """
+  Whether this message has been replaced by a summary and is no longer in the active context.
+  """
+  @spec compacted(t()) :: {:ok, boolean()} | {:error, term()}
+  def compacted(%__MODULE__{} = llm_message) do
+    query_builder =
+      llm_message.query_builder |> QB.select("compacted")
+
+    Client.execute(llm_message.client, query_builder)
+  end
+
+  @doc """
   The message's content blocks, in the order the model produced them.
   """
   @spec content(t()) :: {:ok, [Dagger.LLMContentBlock.t()]} | {:error, term()}
@@ -98,7 +109,7 @@ defmodule Dagger.LLMMessage do
   end
 
   @doc """
-  Token usage reported by the provider for the API call that produced this message; all zeros except on assistant responses.
+  Token usage reported by the provider for the API call that produced this response or summary; otherwise zero.
   """
   @spec token_usage(t()) :: Dagger.LLMTokenUsage.t()
   def token_usage(%__MODULE__{} = llm_message) do

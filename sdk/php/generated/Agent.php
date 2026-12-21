@@ -119,9 +119,12 @@ class Agent extends Client\AbstractObject implements Client\IdAble, Node
      *
      * Not to be confused with message(ref:), which looks up one message sent to the agent's mailbox.
      */
-    public function messages(): array
+    public function messages(?bool $includeCompacted = false): array
     {
         $leafQueryBuilder = new \Dagger\Client\QueryBuilder('messages');
+        if (null !== $includeCompacted) {
+        $leafQueryBuilder->setArgument('includeCompacted', $includeCompacted);
+        }
         return (array)$this->queryLeaf($leafQueryBuilder, 'messages');
     }
 
@@ -193,6 +196,16 @@ class Agent extends Client\AbstractObject implements Client\IdAble, Node
         $innerQueryBuilder = new \Dagger\Client\QueryBuilder('message');
         $innerQueryBuilder->setArgument('ref', $ref);
         return new \Dagger\AgentMessage($this->client, $this->queryBuilderChain->chain($innerQueryBuilder));
+    }
+
+    /**
+     * Generate a handoff as with LLM.compact, in place at the next step boundary. Preserves the mailbox and active turn, without starting or resuming the agent. Only the owning session may compact an agent.
+     */
+    public function compact(): Agent
+    {
+        $leafQueryBuilder = new \Dagger\Client\QueryBuilder('compact');
+        $id = $this->queryLeaf($leafQueryBuilder, 'compact');
+        return $this->client->loadObjectFromId(\Dagger\Agent::class, new \Dagger\Id((string)$id), 'Agent');
     }
 
     /**

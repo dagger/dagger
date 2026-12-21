@@ -335,6 +335,9 @@ class LLMMessageRole(Enum):
     ASSISTANT = "ASSISTANT"
     """A reply from the model."""
 
+    SUMMARY = "SUMMARY"
+    """A compaction boundary containing a handoff summary, not a user request."""
+
     SYSTEM = "SYSTEM"
     """A system prompt."""
 
@@ -1097,6 +1100,24 @@ class Agent(Type):
     conversation itself remains observable at any time as an immutable LLM
     value."""
 
+    async def compact(self) -> Self:
+        """Generate a handoff as with LLM.compact, in place at the next step
+        boundary. Preserves the mailbox and active turn, without starting or
+        resuming the agent. Only the owning session may compact an agent.
+
+        .. caution::
+            Experimental: Agent APIs are likely to change.
+
+        Raises
+        ------
+        ExecuteTimeoutError
+            If the time to execute the query exceeds the configured timeout.
+        QueryError
+            If the API returns an error.
+        """
+        _args: list[Arg] = []
+        return await self._ctx.execute_sync(self, "compact", _args)
+
     async def error(self) -> str:
         """Why the loop failed, for a FAILED agent; empty otherwise.
 
@@ -1237,7 +1258,11 @@ class Agent(Type):
         _ctx = self._select("message", _args)
         return AgentMessage(_ctx)
 
-    async def messages(self) -> list["LLMMessage"]:
+    async def messages(
+        self,
+        *,
+        include_compacted: bool | None = False,
+    ) -> list["LLMMessage"]:
         """The conversation's message history as of the last committed step, as
         structured messages: what snapshot's messages would return.
 
@@ -1250,8 +1275,17 @@ class Agent(Type):
 
         .. caution::
             Experimental: Agent APIs are likely to change.
+
+        Parameters
+        ----------
+        include_compacted:
+            Return all messages in original commit order, including replaced
+            messages marked compacted and SUMMARY boundaries at the time of
+            each compaction.
         """
-        _args: list[Arg] = []
+        _args = [
+            Arg("includeCompacted", include_compacted, False),
+        ]
         _ctx = self._select("messages", _args)
         return await _ctx.execute_object_list(LLMMessage)
 
@@ -13334,6 +13368,56 @@ class LLM(Type):
         _ctx = self._select("artifacts", _args)
         return Artifacts(_ctx)
 
+    async def auto_compaction_enabled(self) -> bool:
+        """Whether automatic compaction is enabled.
+
+        Returns
+        -------
+        bool
+            The `Boolean` scalar type represents `true` or `false`.
+
+        Raises
+        ------
+        ExecuteTimeoutError
+            If the time to execute the query exceeds the configured timeout.
+        QueryError
+            If the API returns an error.
+        """
+        _args: list[Arg] = []
+        _ctx = self._select("autoCompactionEnabled", _args)
+        return await _ctx.execute(bool)
+
+    async def auto_compaction_threshold(self) -> int:
+        """Occupied token threshold for the current model with default output
+        limits, or zero when disabled or unknown.
+
+        Returns
+        -------
+        int
+            The `Int` scalar type represents non-fractional signed whole
+            numeric values. Int can represent values between -(2^31) and 2^31
+            - 1.
+
+        Raises
+        ------
+        ExecuteTimeoutError
+            If the time to execute the query exceeds the configured timeout.
+        QueryError
+            If the API returns an error.
+        """
+        _args: list[Arg] = []
+        _ctx = self._select("autoCompactionThreshold", _args)
+        return await _ctx.execute(int)
+
+    def compact(self) -> Self:
+        """Generate and install a handoff summary of older exchanges with one
+        tool-free model pass. Does nothing if there are no eligible exchanges.
+        Does not answer pending input.
+        """
+        _args: list[Arg] = []
+        _ctx = self._select("compact", _args)
+        return LLM(_ctx)
+
     def compose(self, expertise: list[Expertise]) -> Self:
         """Run expertise on this conversation, passing it through each function
         in order, and record it in expertise.
@@ -13519,9 +13603,23 @@ class LLM(Type):
         _ctx = self._select("loop", _args)
         return LLM(_ctx)
 
-    async def messages(self) -> list["LLMMessage"]:
-        """The full message history, as structured messages."""
-        _args: list[Arg] = []
+    async def messages(
+        self,
+        *,
+        include_compacted: bool | None = False,
+    ) -> list["LLMMessage"]:
+        """The active conversation as structured messages, in request order.
+
+        Parameters
+        ----------
+        include_compacted:
+            Return all messages in original commit order, including replaced
+            messages marked compacted and SUMMARY boundaries at the time of
+            each compaction.
+        """
+        _args = [
+            Arg("includeCompacted", include_compacted, False),
+        ]
         _ctx = self._select("messages", _args)
         return await _ctx.execute_object_list(LLMMessage)
 
@@ -13768,6 +13866,65 @@ class LLM(Type):
         _args: list[Arg] = []
         _ctx = self._select("transcript", _args)
         return await _ctx.execute(str)
+
+    def with_auto_compaction(
+        self,
+        enabled: bool,
+        *,
+        threshold: int | None = None,
+    ) -> Self:
+        """Configure automatic compaction before each step, including inside
+        loops and spawned agents. Enabled by default.
+
+        Parameters
+        ----------
+        enabled:
+            Whether to compact automatically.
+        threshold:
+            Trigger at this many occupied tokens, subject to model headroom.
+            Omit to preserve the setting. Zero restores the default: 80% of
+            the current window capped at 400,000 tokens, reserving room for
+            output. Unknown windows require a positive threshold.
+        """
+        _args = [
+            Arg("enabled", enabled),
+            Arg("threshold", threshold, None),
+        ]
+        _ctx = self._select("withAutoCompaction", _args)
+        return LLM(_ctx)
+
+    def with_compaction(self, summary: str) -> Self:
+        """Install a handoff summary without calling the model. Retains system
+        prompts, current requests and a recent suffix of complete exchanges.
+        Replaced messages remain available via messages(includeCompacted:
+        true).
+
+        Parameters
+        ----------
+        summary:
+            Background for continuation, not a new request or system
+            instruction.
+        """
+        _args = [
+            Arg("summary", summary),
+        ]
+        _ctx = self._select("withCompaction", _args)
+        return LLM(_ctx)
+
+    def with_compaction_instructions(self, instructions: str) -> Self:
+        """Set additional guidance for manual and automatic summaries only. The
+        default handoff instructions always apply.
+
+        Parameters
+        ----------
+        instructions:
+            Additional handoff requirements, or an empty string to clear them.
+        """
+        _args = [
+            Arg("instructions", instructions),
+        ]
+        _ctx = self._select("withCompactionInstructions", _args)
+        return LLM(_ctx)
 
     def with_content(
         self,
@@ -14437,6 +14594,26 @@ class LLMContentBlock(Type):
 class LLMMessage(Type):
     """A single message in an LLM conversation."""
 
+    async def compacted(self) -> bool:
+        """Whether this message has been replaced by a summary and is no longer
+        in the active context.
+
+        Returns
+        -------
+        bool
+            The `Boolean` scalar type represents `true` or `false`.
+
+        Raises
+        ------
+        ExecuteTimeoutError
+            If the time to execute the query exceeds the configured timeout.
+        QueryError
+            If the API returns an error.
+        """
+        _args: list[Arg] = []
+        _ctx = self._select("compacted", _args)
+        return await _ctx.execute(bool)
+
     async def content(self) -> list[LLMContentBlock]:
         """The message's content blocks, in the order the model produced them."""
         _args: list[Arg] = []
@@ -14506,7 +14683,7 @@ class LLMMessage(Type):
 
     def token_usage(self) -> "LLMTokenUsage":
         """Token usage reported by the provider for the API call that produced
-        this message; all zeros except on assistant responses.
+        this response or summary; otherwise zero.
         """
         _args: list[Arg] = []
         _ctx = self._select("tokenUsage", _args)

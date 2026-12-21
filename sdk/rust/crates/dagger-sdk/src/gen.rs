@@ -742,6 +742,12 @@ pub struct Agent {
     pub graphql_client: DynGraphQLClient,
 }
 #[derive(Builder, Debug, PartialEq)]
+pub struct AgentMessagesOpts {
+    /// Return all messages in original commit order, including replaced messages marked compacted and SUMMARY boundaries at the time of each compaction.
+    #[builder(setter(into, strip_option), default)]
+    pub include_compacted: Option<bool>,
+}
+#[derive(Builder, Debug, PartialEq)]
 pub struct AgentSendOpts<'a> {
     /// Ordered TEXT, IMAGE, AUDIO, or DOCUMENT user content blocks. File inputs are resolved and all content is validated before enqueueing. Pass an empty message for media-only sends.
     #[builder(setter(into, strip_option), default)]
@@ -863,8 +869,41 @@ impl Agent {
     /// The conversation's message history as of the last committed step, as structured messages: what snapshot's messages would return.
     /// The seed conversation's messages if the agent never stepped. Unlike snapshot, readable from any session that holds the agent, including one that looked it up with the top-level agent(handle:).
     /// Not to be confused with message(ref:), which looks up one message sent to the agent's mailbox.
+    ///
+    /// # Arguments
+    ///
+    /// * `opt` - optional argument, see inner type for documentation, use <func>_opts to use
     pub async fn messages(&self) -> Result<Vec<LlmMessage>, DaggerError> {
         let query = self.selection.select("messages");
+        let query = query.select("id");
+        let ids: Vec<Id> = query.execute(self.graphql_client.clone()).await?;
+        Ok(ids
+            .into_iter()
+            .map(|id| LlmMessage {
+                proc: self.proc.clone(),
+                selection: crate::querybuilder::query()
+                    .select("node")
+                    .arg("id", &id.0)
+                    .inline_fragment("LLMMessage"),
+                graphql_client: self.graphql_client.clone(),
+            })
+            .collect())
+    }
+    /// The conversation's message history as of the last committed step, as structured messages: what snapshot's messages would return.
+    /// The seed conversation's messages if the agent never stepped. Unlike snapshot, readable from any session that holds the agent, including one that looked it up with the top-level agent(handle:).
+    /// Not to be confused with message(ref:), which looks up one message sent to the agent's mailbox.
+    ///
+    /// # Arguments
+    ///
+    /// * `opt` - optional argument, see inner type for documentation, use <func>_opts to use
+    pub async fn messages_opts(
+        &self,
+        opts: AgentMessagesOpts,
+    ) -> Result<Vec<LlmMessage>, DaggerError> {
+        let mut query = self.selection.select("messages");
+        if let Some(include_compacted) = opts.include_compacted {
+            query = query.arg("includeCompacted", include_compacted);
+        }
         let query = query.select("id");
         let ids: Vec<Id> = query.execute(self.graphql_client.clone()).await?;
         Ok(ids
@@ -972,6 +1011,20 @@ impl Agent {
             selection: query,
             graphql_client: self.graphql_client.clone(),
         }
+    }
+    /// Generate a handoff as with LLM.compact, in place at the next step boundary. Preserves the mailbox and active turn, without starting or resuming the agent. Only the owning session may compact an agent.
+    pub async fn compact(&self) -> Result<Agent, DaggerError> {
+        let query = self.selection.select("compact");
+        let id: Id = query.execute(self.graphql_client.clone()).await?;
+        Ok(Agent {
+            proc: self.proc.clone(),
+            selection: query
+                .root()
+                .select("node")
+                .arg("id", &id.0)
+                .inline_fragment("Agent"),
+            graphql_client: self.graphql_client.clone(),
+        })
     }
     /// Stop draining the mailbox once the in-flight step completes, or immediately with interrupt.
     /// Pause takes priority over pending work: a mid-turn pause suspends the turn, which resume continues. Messages sent while paused enqueue with QUEUED delivery until a resume.
@@ -13408,6 +13461,18 @@ pub struct Llm {
     pub graphql_client: DynGraphQLClient,
 }
 #[derive(Builder, Debug, PartialEq)]
+pub struct LlmMessagesOpts {
+    /// Return all messages in original commit order, including replaced messages marked compacted and SUMMARY boundaries at the time of each compaction.
+    #[builder(setter(into, strip_option), default)]
+    pub include_compacted: Option<bool>,
+}
+#[derive(Builder, Debug, PartialEq)]
+pub struct LlmWithAutoCompactionOpts {
+    /// Trigger at this many occupied tokens, subject to model headroom. Omit to preserve the setting. Zero restores the default: 80% of the current window capped at 400,000 tokens, reserving room for output. Unknown windows require a positive threshold.
+    #[builder(setter(into, strip_option), default)]
+    pub threshold: Option<isize>,
+}
+#[derive(Builder, Debug, PartialEq)]
 pub struct LlmArtifactsOpts<'a> {
     /// Include whole matrix addresses or path patterns, as with Workspace.artifacts.
     #[builder(setter(into, strip_option), default)]
@@ -13584,7 +13649,11 @@ impl Llm {
         let query = self.selection.select("contextWindow");
         query.execute(self.graphql_client.clone()).await
     }
-    /// The full message history, as structured messages.
+    /// The active conversation as structured messages, in request order.
+    ///
+    /// # Arguments
+    ///
+    /// * `opt` - optional argument, see inner type for documentation, use <func>_opts to use
     pub async fn messages(&self) -> Result<Vec<LlmMessage>, DaggerError> {
         let query = self.selection.select("messages");
         let query = query.select("id");
@@ -13600,6 +13669,113 @@ impl Llm {
                 graphql_client: self.graphql_client.clone(),
             })
             .collect())
+    }
+    /// The active conversation as structured messages, in request order.
+    ///
+    /// # Arguments
+    ///
+    /// * `opt` - optional argument, see inner type for documentation, use <func>_opts to use
+    pub async fn messages_opts(
+        &self,
+        opts: LlmMessagesOpts,
+    ) -> Result<Vec<LlmMessage>, DaggerError> {
+        let mut query = self.selection.select("messages");
+        if let Some(include_compacted) = opts.include_compacted {
+            query = query.arg("includeCompacted", include_compacted);
+        }
+        let query = query.select("id");
+        let ids: Vec<Id> = query.execute(self.graphql_client.clone()).await?;
+        Ok(ids
+            .into_iter()
+            .map(|id| LlmMessage {
+                proc: self.proc.clone(),
+                selection: crate::querybuilder::query()
+                    .select("node")
+                    .arg("id", &id.0)
+                    .inline_fragment("LLMMessage"),
+                graphql_client: self.graphql_client.clone(),
+            })
+            .collect())
+    }
+    /// Generate and install a handoff summary of older exchanges with one tool-free model pass. Does nothing if there are no eligible exchanges. Does not answer pending input.
+    pub fn compact(&self) -> Llm {
+        let query = self.selection.select("compact");
+        Llm {
+            proc: self.proc.clone(),
+            selection: query,
+            graphql_client: self.graphql_client.clone(),
+        }
+    }
+    /// Configure automatic compaction before each step, including inside loops and spawned agents. Enabled by default.
+    ///
+    /// # Arguments
+    ///
+    /// * `enabled` - Whether to compact automatically.
+    /// * `opt` - optional argument, see inner type for documentation, use <func>_opts to use
+    pub fn with_auto_compaction(&self, enabled: bool) -> Llm {
+        let mut query = self.selection.select("withAutoCompaction");
+        query = query.arg("enabled", enabled);
+        Llm {
+            proc: self.proc.clone(),
+            selection: query,
+            graphql_client: self.graphql_client.clone(),
+        }
+    }
+    /// Configure automatic compaction before each step, including inside loops and spawned agents. Enabled by default.
+    ///
+    /// # Arguments
+    ///
+    /// * `enabled` - Whether to compact automatically.
+    /// * `opt` - optional argument, see inner type for documentation, use <func>_opts to use
+    pub fn with_auto_compaction_opts(&self, enabled: bool, opts: LlmWithAutoCompactionOpts) -> Llm {
+        let mut query = self.selection.select("withAutoCompaction");
+        query = query.arg("enabled", enabled);
+        if let Some(threshold) = opts.threshold {
+            query = query.arg("threshold", threshold);
+        }
+        Llm {
+            proc: self.proc.clone(),
+            selection: query,
+            graphql_client: self.graphql_client.clone(),
+        }
+    }
+    /// Occupied token threshold for the current model with default output limits, or zero when disabled or unknown.
+    pub async fn auto_compaction_threshold(&self) -> Result<isize, DaggerError> {
+        let query = self.selection.select("autoCompactionThreshold");
+        query.execute(self.graphql_client.clone()).await
+    }
+    /// Whether automatic compaction is enabled.
+    pub async fn auto_compaction_enabled(&self) -> Result<bool, DaggerError> {
+        let query = self.selection.select("autoCompactionEnabled");
+        query.execute(self.graphql_client.clone()).await
+    }
+    /// Set additional guidance for manual and automatic summaries only. The default handoff instructions always apply.
+    ///
+    /// # Arguments
+    ///
+    /// * `instructions` - Additional handoff requirements, or an empty string to clear them.
+    pub fn with_compaction_instructions(&self, instructions: impl Into<String>) -> Llm {
+        let mut query = self.selection.select("withCompactionInstructions");
+        query = query.arg("instructions", instructions.into());
+        Llm {
+            proc: self.proc.clone(),
+            selection: query,
+            graphql_client: self.graphql_client.clone(),
+        }
+    }
+    /// Install a handoff summary without calling the model. Retains system prompts, current requests and a recent suffix of complete exchanges. Replaced messages remain available via messages(includeCompacted: true).
+    ///
+    /// # Arguments
+    ///
+    /// * `summary` - Background for continuation, not a new request or system instruction.
+    pub fn with_compaction(&self, summary: impl Into<String>) -> Llm {
+        let mut query = self.selection.select("withCompaction");
+        query = query.arg("summary", summary.into());
+        Llm {
+            proc: self.proc.clone(),
+            selection: query,
+            graphql_client: self.graphql_client.clone(),
+        }
     }
     /// The message history rendered as a plain-text transcript, suitable for feeding back to an LLM (e.g. for summarization).
     pub async fn transcript(&self) -> Result<String, DaggerError> {
@@ -14623,6 +14799,11 @@ impl LlmMessage {
         let query = self.selection.select("id");
         query.execute(self.graphql_client.clone()).await
     }
+    /// Whether this message has been replaced by a summary and is no longer in the active context.
+    pub async fn compacted(&self) -> Result<bool, DaggerError> {
+        let query = self.selection.select("compacted");
+        query.execute(self.graphql_client.clone()).await
+    }
     /// Who put this message on the record, when it arrived through an agent mailbox.
     /// Null for the user's own prompts and for everything the model or tools produced.
     pub async fn origin(&self) -> Result<Option<LlmMessageOrigin>, DaggerError> {
@@ -14661,7 +14842,7 @@ impl LlmMessage {
             })
             .collect())
     }
-    /// Token usage reported by the provider for the API call that produced this message; all zeros except on assistant responses.
+    /// Token usage reported by the provider for the API call that produced this response or summary; otherwise zero.
     pub fn token_usage(&self) -> LlmTokenUsage {
         let query = self.selection.select("tokenUsage");
         LlmTokenUsage {
@@ -23139,6 +23320,8 @@ pub enum LlmMessageOriginKind {
 pub enum LlmMessageRole {
     #[serde(rename = "ASSISTANT")]
     Assistant,
+    #[serde(rename = "SUMMARY")]
+    Summary,
     #[serde(rename = "SYSTEM")]
     System,
     #[serde(rename = "USER")]

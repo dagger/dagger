@@ -73,12 +73,75 @@ class LLM extends Client\AbstractObject implements Client\IdAble, Node, Syncer
     }
 
     /**
-     * The full message history, as structured messages.
+     * The active conversation as structured messages, in request order.
      */
-    public function messages(): array
+    public function messages(?bool $includeCompacted = false): array
     {
         $leafQueryBuilder = new \Dagger\Client\QueryBuilder('messages');
+        if (null !== $includeCompacted) {
+        $leafQueryBuilder->setArgument('includeCompacted', $includeCompacted);
+        }
         return (array)$this->queryLeaf($leafQueryBuilder, 'messages');
+    }
+
+    /**
+     * Generate and install a handoff summary of older exchanges with one tool-free model pass. Does nothing if there are no eligible exchanges. Does not answer pending input.
+     */
+    public function compact(): LLM
+    {
+        $innerQueryBuilder = new \Dagger\Client\QueryBuilder('compact');
+        return new \Dagger\LLM($this->client, $this->queryBuilderChain->chain($innerQueryBuilder));
+    }
+
+    /**
+     * Configure automatic compaction before each step, including inside loops and spawned agents. Enabled by default.
+     */
+    public function withAutoCompaction(bool $enabled, ?int $threshold = null): LLM
+    {
+        $innerQueryBuilder = new \Dagger\Client\QueryBuilder('withAutoCompaction');
+        $innerQueryBuilder->setArgument('enabled', $enabled);
+        if (null !== $threshold) {
+        $innerQueryBuilder->setArgument('threshold', $threshold);
+        }
+        return new \Dagger\LLM($this->client, $this->queryBuilderChain->chain($innerQueryBuilder));
+    }
+
+    /**
+     * Occupied token threshold for the current model with default output limits, or zero when disabled or unknown.
+     */
+    public function autoCompactionThreshold(): int
+    {
+        $leafQueryBuilder = new \Dagger\Client\QueryBuilder('autoCompactionThreshold');
+        return (int)$this->queryLeaf($leafQueryBuilder, 'autoCompactionThreshold');
+    }
+
+    /**
+     * Whether automatic compaction is enabled.
+     */
+    public function autoCompactionEnabled(): bool
+    {
+        $leafQueryBuilder = new \Dagger\Client\QueryBuilder('autoCompactionEnabled');
+        return (bool)$this->queryLeaf($leafQueryBuilder, 'autoCompactionEnabled');
+    }
+
+    /**
+     * Set additional guidance for manual and automatic summaries only. The default handoff instructions always apply.
+     */
+    public function withCompactionInstructions(string $instructions): LLM
+    {
+        $innerQueryBuilder = new \Dagger\Client\QueryBuilder('withCompactionInstructions');
+        $innerQueryBuilder->setArgument('instructions', $instructions);
+        return new \Dagger\LLM($this->client, $this->queryBuilderChain->chain($innerQueryBuilder));
+    }
+
+    /**
+     * Install a handoff summary without calling the model. Retains system prompts, current requests and a recent suffix of complete exchanges. Replaced messages remain available via messages(includeCompacted: true).
+     */
+    public function withCompaction(string $summary): LLM
+    {
+        $innerQueryBuilder = new \Dagger\Client\QueryBuilder('withCompaction');
+        $innerQueryBuilder->setArgument('summary', $summary);
+        return new \Dagger\LLM($this->client, $this->queryBuilderChain->chain($innerQueryBuilder));
     }
 
     /**

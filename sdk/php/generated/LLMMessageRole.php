@@ -21,4 +21,7 @@ enum LLMMessageRole: string
 
     /** A system prompt. */
     case SYSTEM = 'SYSTEM';
+
+    /** A compaction boundary containing a handoff summary, not a user request. */
+    case SUMMARY = 'SUMMARY';
 }

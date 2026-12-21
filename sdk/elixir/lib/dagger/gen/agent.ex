@@ -18,6 +18,31 @@ defmodule Dagger.Agent do
   @type t() :: %__MODULE__{}
 
   @doc """
+  Generate a handoff as with LLM.compact, in place at the next step boundary. Preserves the mailbox and active turn, without starting or resuming the agent. Only the owning session may compact an agent.
+
+  > #### Experimental {: .warning}
+  >
+  > "Agent APIs are likely to change."
+  """
+  @spec compact(t()) :: {:ok, Dagger.Agent.t()} | {:error, term()}
+  def compact(%__MODULE__{} = agent) do
+    query_builder =
+      agent.query_builder |> QB.select("compact")
+
+    with {:ok, id} <- Client.execute(agent.client, query_builder) do
+      {:ok,
+       %Dagger.Agent{
+         query_builder:
+           QB.query()
+           |> QB.select("node")
+           |> QB.put_arg("id", id)
+           |> QB.inline_fragment("Agent"),
+         client: agent.client
+       }}
+    end
+  end
+
+  @doc """
   Why the loop failed, for a FAILED agent; empty otherwise.
 
   The snapshot holds the completed prefix — send or resume retries from it.
@@ -114,10 +139,14 @@ defmodule Dagger.Agent do
   >
   > "Agent APIs are likely to change."
   """
-  @spec messages(t()) :: {:ok, [Dagger.LLMMessage.t()]} | {:error, term()}
-  def messages(%__MODULE__{} = agent) do
+  @spec messages(t(), [{:include_compacted, boolean() | nil}]) ::
+          {:ok, [Dagger.LLMMessage.t()]} | {:error, term()}
+  def messages(%__MODULE__{} = agent, optional_args \\ []) do
     query_builder =
-      agent.query_builder |> QB.select("messages") |> QB.select("id")
+      agent.query_builder
+      |> QB.select("messages")
+      |> QB.maybe_put_arg("includeCompacted", optional_args[:include_compacted])
+      |> QB.select("id")
 
     with {:ok, items} <- Client.execute(agent.client, query_builder) do
       {:ok,
