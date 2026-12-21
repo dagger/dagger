@@ -1,8 +1,11 @@
 package schema
 
 import (
+	"bytes"
 	"context"
 	"fmt"
+	"image"
+	"image/png"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -134,6 +137,52 @@ func TestCompactionProtectsOversizedPendingInput(t *testing.T) {
 	require.ErrorContains(t, err, "reduce pending input")
 	require.Empty(t, requests())
 	require.Equal(t, huge, kept.Self().Messages[2].ToolResultContent())
+}
+
+func TestAutoCompactionRetiresScreenshots(t *testing.T) {
+	var buf bytes.Buffer
+	require.NoError(t, png.Encode(&buf, image.NewGray(image.Rect(0, 0, 1000, 750))))
+	blocks := func(block map[string]any) dagql.Input {
+		input, err := (dagql.ArrayInput[dagql.InputObject[core.LLMContentBlockInput]]{}).Decoder().DecodeInput([]any{block})
+		require.NoError(t, err)
+		return input
+	}
+	shot := blocks(map[string]any{"kind": "IMAGE", "mimeType": "image/png", "data": dagql.Bytes(buf.Bytes())})
+	for _, source := range []string{"prompt", "tool result"} {
+		t.Run(source, func(t *testing.T) {
+			config, env, requests := compactionProvider(t, func(n int, w http.ResponseWriter, _ *http.Request) {
+				if n == 2 {
+					compactionReply(w, "screenshot handoff", "")
+					return
+				}
+				compactionReply(w, "ok", "")
+			})
+			ctx, dag, _ := newLiveLLMMetadataTest(t, false, config, env)
+			chain := append(compactionSeed(), dagql.Selector{Field: "withPrompt", Args: []dagql.NamedInput{{Name: "prompt", Value: dagql.String("look")}}})
+			if source == "prompt" {
+				chain = append(chain, dagql.Selector{Field: "withContent", Args: []dagql.NamedInput{{Name: "content", Value: shot}}})
+			} else {
+				call := blocks(map[string]any{"kind": "TOOL_CALL", "toolName": "shot", "callId": "one", "arguments": "{}"})
+				chain = append(chain,
+					dagql.Selector{Field: "withResponse", Args: []dagql.NamedInput{{Name: "content", Value: call}}},
+					dagql.Selector{Field: "withToolResult", Args: []dagql.NamedInput{
+						{Name: "callId", Value: dagql.String("one")}, {Name: "content", Value: dagql.String("image")},
+						{Name: "errored", Value: dagql.Boolean(false)}, {Name: "blocks", Value: shot},
+					}})
+			}
+			var result dagql.ObjectResult[*core.LLM]
+			require.NoError(t, dag.Select(ctx, dag.Root(), &result, append(chain, dagql.Selector{Field: "step"},
+				dagql.Selector{Field: "withPrompt", Args: []dagql.NamedInput{{Name: "prompt", Value: dagql.String("next")}}},
+				dagql.Selector{Field: "step"})...))
+			wire := requests()
+			require.Len(t, wire, 3)
+			require.Contains(t, wire[0], `"type":"image"`)
+			require.NotContains(t, wire[1], `"type":"image"`)
+			require.Equal(t, core.LLMMessageRoleSummary, result.Self().Messages[1].Role)
+			require.NotContains(t, wire[2], `"type":"image"`)
+			require.Contains(t, wire[2], "screenshot handoff")
+		})
+	}
 }
 
 func TestLLMCompaction(t *testing.T) {

@@ -982,19 +982,19 @@ func (m *LLMMessage) TextContent() string {
 	return sb.String()
 }
 
-// estimateTokens returns a conservative token estimate for a message when the
-// provider has not reported exact usage yet. It mirrors Pi's chars/4 fallback
-// and is only used for messages after the last provider usage record (usually
-// tool results queued for the next call) or before the first model call.
+// estimateTokens sizes unmeasured messages and both sides of a handoff
+// comparison. Text uses the chars/4 fallback; images also occupy visual tokens.
 func (m *LLMMessage) estimateTokens() int64 {
 	var chars int
+	var visual int64
 	for _, b := range m.Content {
+		visual += estimateImageTokens(b)
 		chars += len(b.ContentText())
 		chars += len(b.CallID)
 		chars += len(b.ToolName)
 		chars += len(b.Arguments)
 	}
-	return estimateTextTokens(chars)
+	return estimateTextTokens(chars) + visual
 }
 
 // estimateTextTokens turns a character count into a conservative token estimate
