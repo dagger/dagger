@@ -1324,8 +1324,9 @@ func selectsNone(paths []string, filter core.CopyFilter, gitignore bool) (bool, 
 //
 // A filtered read is a copy into a fresh directory, so it holds nothing but the
 // selected files and its content hash covers everything it can reach. A
-// subpath read without a filter is a view into the root, which can still
-// reach the root's files, so this adds no content digest to it.
+// subpath read without a filter doesn't come through here: it is the root's
+// directory(path), which takes a content digest when the root has one
+// (maintainContentHashing) and otherwise is identified by its recipe.
 //
 // Hashing evaluates the read. A read that fails to evaluate or hash, such as
 // one of a subpath the root doesn't have, is returned as it is, with no content
