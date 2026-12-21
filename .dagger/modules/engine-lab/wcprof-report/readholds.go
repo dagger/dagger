@@ -182,6 +182,11 @@ type noWriteAccount struct {
 	// unknownSides is the unknown time by what lay on either side of each
 	// stretch of it (sideKey).
 	unknownSides map[[2]string]int64
+	// writers are the waits of the takes of the lock for writing, and pending
+	// what the unknown stretches were by whether one of them spanned each
+	// (pendKey).
+	writers *writerWaits
+	pending map[pendKey]*pendAgg
 	// bands, when there is a series of the engine's CPU use, is the account by
 	// band of it.
 	bands *bandAccount
@@ -196,15 +201,17 @@ type stretchAgg struct {
 	named, handoff, unknown int64
 }
 
-func newNoWriteAccount(g *Graph, lock string) *noWriteAccount {
+func newNoWriteAccount(g *Graph, s *holdSplitter) *noWriteAccount {
 	return &noWriteAccount{
-		reads:     newReadIndex(g.readHoldsOn(lock)),
+		reads:     newReadIndex(g.readHoldsOn(s.lock)),
 		byKind:    map[string]*readAgg{},
 		byStack:   map[string]*readAgg{},
 		handoffs:  map[*Hold]bool{},
 		unknownBy: map[string]int64{},
 
 		unknownSides: map[[2]string]int64{},
+		writers:      newWriterWaits(g, s),
+		pending:      map[pendKey]*pendAgg{},
 	}
 }
 
@@ -343,6 +350,7 @@ func (n *noWriteAccount) readsIn(p *pathNode, from, to int64, after, before stri
 		n.unknownSides[side] += b - a
 		n.unknown += b - a
 		n.unknownBy[beganBehind(p.via)] += b - a
+		n.pend(side, p, a, b)
 		if n.bands != nil {
 			n.bands.add(a, b, kindOfSides(side))
 		}
@@ -379,6 +387,7 @@ func (n *noWriteAccount) print(o *out, noHold, readMin int64, top int) {
 		for _, side := range sides {
 			o.printf("      after %-26s before %-26s %10s %5.1f%%", side[0], side[1], fmtDur(n.unknownSides[side]), pct(n.unknownSides[side], noHold))
 		}
+		n.printPending(o)
 	}
 	o.printf("  by the length of the stretch no hold for writing covered, inside the wait (what share of each stretch's time was what):")
 	o.printf("    %-14s %9s %10s %6s | %7s %9s %8s", "length", "stretches", "time", "%", "named", "hand-off", "unknown")

@@ -51,6 +51,7 @@ func main() {
 	flag.BoolVar(&opts.Holds, "holds", false, "critpath view: split each wait on the lock by the kind of work of the holds it waited behind (see the holds view)")
 	cgroup := flag.String("cgroup", "", "holds view: the engine's cgroup file of the run (a line of counters a sample), to tell the time no hold for writing covered by the engine's CPU use")
 	cgroupField := flag.String("cgroup-field", defaultCPUField, "holds view with -cgroup: the counter, in microseconds, that is the engine's CPU use (engine_usec: the engine process; usage_usec: the whole container)")
+	flag.BoolVar(&opts.Seconds, "seconds", false, "holds view with -cgroup: also print the figures of each second, as tab-separated lines")
 	flag.Float64Var(&opts.MinMS, "min", 10, "commits view: the step-by-step account is of the commits that held the lock at least this many ms")
 	flag.Usage = func() {
 		fmt.Fprintf(flag.CommandLine.Output(), "usage: wcprof-report [flags] <dump>\n")

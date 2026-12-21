@@ -60,6 +60,9 @@ type Options struct {
 	// samples of its cgroup, with which the holds view tells the time no hold
 	// for writing covered by the engine's use of CPUs.
 	CPU *cpuSeries
+	// Seconds makes the holds view, given CPU, print the figures of each
+	// second it fits lines to, as tab-separated lines.
+	Seconds bool
 }
 
 // Views lists the supported report views.

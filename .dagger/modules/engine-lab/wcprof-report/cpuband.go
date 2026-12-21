@@ -196,6 +196,18 @@ func parseCPUSeries(r io.Reader, field string) (*cpuSeries, error) {
 // lies in, and for how long; with a nil interval for the time no interval
 // covers.
 func (c *cpuSeries) walk(a, b int64, f func(iv *cpuInterval, ns int64)) {
+	c.walkIndexed(a, b, func(i int, ns int64) {
+		if i < 0 {
+			f(nil, ns)
+		} else {
+			f(&c.ivs[i], ns)
+		}
+	})
+}
+
+// walkIndexed is walk with the index of each interval in c.ivs, -1 for the
+// time no interval covers.
+func (c *cpuSeries) walkIndexed(a, b int64, f func(i int, ns int64)) {
 	if b <= a {
 		return
 	}
@@ -204,16 +216,16 @@ func (c *cpuSeries) walk(a, b int64, f func(iv *cpuInterval, ns int64)) {
 	cursor := wa
 	for cursor < wb {
 		if i == len(c.ivs) || c.ivs[i].from >= wb {
-			f(nil, wb-cursor)
+			f(-1, wb-cursor)
 			return
 		}
 		iv := &c.ivs[i]
 		if iv.from > cursor {
-			f(nil, iv.from-cursor)
+			f(-1, iv.from-cursor)
 			cursor = iv.from
 		}
 		end := min(iv.to, wb)
-		f(iv, end-cursor)
+		f(i, end-cursor)
 		cursor = end
 		i++
 	}
@@ -231,11 +243,20 @@ func (c *cpuSeries) split(a, b int64, f func(band int, ns int64)) {
 	})
 }
 
-// bandAt is the band of the instant t, recorder-relative.
-func (c *cpuSeries) bandAt(t int64) int {
+// indexAt is the index of the interval the instant t, recorder-relative, lies
+// in; -1 when none does.
+func (c *cpuSeries) indexAt(t int64) int {
 	w := c.epoch + t
 	i := sort.Search(len(c.ivs), func(i int) bool { return c.ivs[i].to > w })
 	if i < len(c.ivs) && c.ivs[i].from <= w {
+		return i
+	}
+	return -1
+}
+
+// bandAt is the band of the instant t, recorder-relative.
+func (c *cpuSeries) bandAt(t int64) int {
+	if i := c.indexAt(t); i >= 0 {
 		return c.ivs[i].band
 	}
 	return noSampleBand()
@@ -283,34 +304,86 @@ func kindOfSides(side [2]string) int {
 	return timeOther
 }
 
+// secondAcct is the time of the critical paths, of their waits on the lock and
+// of the part of those no hold for writing covered, that lay in one interval
+// between two samples.
+type secondAcct struct {
+	paths, wait, noHold int64
+}
+
 // bandAccount is the account of the time no hold for writing covered, by band
-// of the engine's CPU use.
+// of the engine's CPU use, and by interval between two samples.
 type bandAccount struct {
 	cpu   *cpuSeries
 	bands []bandAcct
+	// secs is the time by interval, as cpu.ivs.
+	secs []secondAcct
+	// takes are the takes of the lock for writing by interval, as cpu.ivs, by
+	// the label of what took it (takeLabel).
+	takes map[string][]int
 }
 
 func newBandAccount(cpu *cpuSeries) *bandAccount {
-	return &bandAccount{cpu: cpu, bands: make([]bandAcct, cpuBands())}
+	return &bandAccount{cpu: cpu, bands: make([]bandAcct, cpuBands()), secs: make([]secondAcct, len(cpu.ivs)), takes: map[string][]int{}}
+}
+
+// bandOf is the band of the interval i, the last band for -1.
+func (c *bandAccount) bandOf(i int) int {
+	if i < 0 {
+		return noSampleBand()
+	}
+	return c.cpu.ivs[i].band
 }
 
 // addPath adds the time [a, b) of a critical path.
 func (c *bandAccount) addPath(a, b int64) {
-	c.cpu.split(a, b, func(band int, ns int64) { c.bands[band].paths += ns })
+	c.cpu.walkIndexed(a, b, func(i int, ns int64) {
+		c.bands[c.bandOf(i)].paths += ns
+		if i >= 0 {
+			c.secs[i].paths += ns
+		}
+	})
 }
 
 // addWait adds the time [a, b) of a wait on the lock.
 func (c *bandAccount) addWait(a, b int64) {
-	c.cpu.split(a, b, func(band int, ns int64) { c.bands[band].wait += ns })
+	c.cpu.walkIndexed(a, b, func(i int, ns int64) {
+		c.bands[c.bandOf(i)].wait += ns
+		if i >= 0 {
+			c.secs[i].wait += ns
+		}
+	})
 }
 
 // add adds the time [a, b), which no hold for writing covered, and which was
 // of the given kind (timeNamed and the others).
 func (c *bandAccount) add(a, b int64, kind int) {
-	c.cpu.split(a, b, func(band int, ns int64) {
+	c.cpu.walkIndexed(a, b, func(i int, ns int64) {
+		band := c.bandOf(i)
 		c.bands[band].noHold += ns
 		c.bands[band].by[kind] += ns
+		if i >= 0 {
+			c.secs[i].noHold += ns
+		}
 	})
+}
+
+// addTakes counts the takes of the lock for writing in the interval each began
+// in, by label.
+func (c *bandAccount) addTakes(holds []*Hold) {
+	for _, h := range holds {
+		i := c.cpu.indexAt(h.Start)
+		if i < 0 {
+			continue
+		}
+		label := takeLabel(h)
+		v := c.takes[label]
+		if v == nil {
+			v = make([]int, len(c.cpu.ivs))
+			c.takes[label] = v
+		}
+		v[i]++
+	}
 }
 
 // addSegment adds a wait segment that began at from and had noHold of the time

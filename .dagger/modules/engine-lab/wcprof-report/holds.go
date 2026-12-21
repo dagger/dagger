@@ -144,16 +144,21 @@ type holdSplitter struct {
 	lock  string
 	// takes are each op's holds, by start.
 	takes map[uint64][]*Hold
+	// noOp are the holds no op took (a take under a context with no op, which
+	// records its wait with no op as the waiter), by start.
+	noOp map[int64][]*Hold
 	// When windowed, only the time of the waits in [from, to) is split.
 	windowed bool
 	from, to int64
 }
 
 func newHoldSplitter(g *Graph, lock string) *holdSplitter {
-	s := &holdSplitter{holds: g.holdsOn(lock), lock: lock, takes: map[uint64][]*Hold{}}
+	s := &holdSplitter{holds: g.holdsOn(lock), lock: lock, takes: map[uint64][]*Hold{}, noOp: map[int64][]*Hold{}}
 	for _, h := range s.holds {
 		if h.TakerID != 0 {
 			s.takes[h.TakerID] = append(s.takes[h.TakerID], h)
+		} else {
+			s.noOp[h.Start] = append(s.noOp[h.Start], h)
 		}
 	}
 	return s
@@ -193,6 +198,18 @@ func (s *holdSplitter) tookHold(w *Wait) *Hold {
 		return nil
 	}
 	return holds[i]
+}
+
+// tookNoOpHold is the hold no op took that starts as the wait w, which no op
+// made either, ends. There is one only when exactly one hold no op took
+// starts then, and sameEnd, the number of such waits on the lock that end then,
+// is one: a take with no op has no ID to tie its wait to its hold, so a time
+// that two takes share ties neither.
+func (s *holdSplitter) tookNoOpHold(w *Wait, sameEnd int) *Hold {
+	if w.WaiterID != 0 || sameEnd != 1 || len(s.noOp[w.End]) != 1 {
+		return nil
+	}
+	return s.noOp[w.End][0]
 }
 
 // isLockWait reports whether p is a segment of a critical path waiting on the
@@ -549,9 +566,10 @@ func holdsView(o *out, g *Graph, opts Options) error {
 		pathWait = map[*Hold]int64{}
 	)
 	shape := noHoldShape{windowed: windowed}
-	account := newNoWriteAccount(g, lock)
+	account := newNoWriteAccount(g, split)
 	if opts.CPU != nil {
 		account.bands = newBandAccount(opts.CPU)
+		account.bands.addTakes(holds)
 		for _, r := range roots {
 			a, b := r.Start, r.End
 			if windowed {
@@ -606,6 +624,7 @@ func holdsView(o *out, g *Graph, opts Options) error {
 			span = [2]int64{from, to}
 		}
 		account.bands.print(o, span, lock)
+		account.bands.printSeconds(o, span, opts.Top, opts.Seconds)
 	}
 	o.printf("")
 	printHandoffs(o, holds)
