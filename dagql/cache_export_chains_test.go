@@ -96,6 +96,10 @@ type exportChainTestManager struct {
 	// onChain, when set, runs as each snapshot's chain begins to export, with
 	// the snapshot.
 	onChain func(snapshotID string)
+	// fileChains, when set, are the chains the Files of a snapshot export, by
+	// snapshot: those of a File whose content isn't its own, which exports its
+	// snapshot's chain whole.
+	fileChains map[string]*snapshots.ExportChain
 
 	mu       sync.Mutex
 	building int
@@ -177,6 +181,9 @@ func (r *exportChainTestRef) ExportFileChain(ctx context.Context, _ config.RefCo
 	r.manager.mu.Unlock()
 	if fail {
 		return nil, fmt.Errorf("file chain %s failed", r.id)
+	}
+	if chain, ok := r.manager.fileChains[r.id]; ok {
+		return chain, nil
 	}
 	if r.manager.chains != nil {
 		return &snapshots.ExportChain{Layers: []snapshots.ExportLayer{exportChainTestLayer(r.id + ":" + path)}}, nil
