@@ -1336,17 +1336,36 @@ func initMirrorRepo(ctx context.Context, dir, remote string, blobless bool) erro
 	if blobless {
 		// A remote that doesn't support filters ignores this and sends
 		// everything, so such a mirror simply holds it all.
-		for _, config := range [][2]string{
-			{"extensions.partialClone", "origin"},
-			{"remote.origin.promisor", "true"},
-			{"remote.origin.partialCloneFilter", "blob:none"},
-		} {
-			if _, err := git.Run(ctx, "config", config[0], config[1]); err != nil {
-				return fmt.Errorf("failed to configure blobless mirror at %s: %w", dir, err)
-			}
+		if err := appendFile(filepath.Join(dir, "config"), bloblessMirrorConfig); err != nil {
+			return fmt.Errorf("failed to configure blobless mirror at %s: %w", dir, err)
 		}
 	}
 	return nil
+}
+
+// bloblessMirrorConfig makes a mirror a blobless clone's, as setting
+// remote.origin.promisor, remote.origin.partialCloneFilter and
+// extensions.partialClone with "git config" does: the same keys in the same
+// order, which "git config --list --local" shows. None of their values needs
+// escaping, so one write replaces three git commands. The two remote keys sit
+// in a second [remote "origin"] section after the one "git remote add" wrote,
+// where "git config" would put them into that section, and git reads the two
+// as one.
+const bloblessMirrorConfig = "[remote \"origin\"]\n" +
+	"\tpromisor = true\n" +
+	"\tpartialCloneFilter = blob:none\n" +
+	"[extensions]\n" +
+	"\tpartialClone = origin\n"
+
+// appendFile appends data to the existing file at path.
+func appendFile(path, data string) (rerr error) {
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_APPEND, 0)
+	if err != nil {
+		return err
+	}
+	defer func() { rerr = errors.Join(rerr, f.Close()) }()
+	_, err = f.WriteString(data)
+	return err
 }
 
 func (ref *RemoteGitRef) Tree(ctx context.Context, srv *dagql.Server, discardGitDir bool, depth int, includeTags bool, remotes []GitRemote, upstreamRemote *string) (_ *Directory, rerr error) {
