@@ -31,11 +31,11 @@ func buildsConfig(workers int, gate *semaphore.Weighted) config.RefConfig {
 	return cfg
 }
 
-// trackDiffs makes each diff wait, up to wait, until want diffs have run at
-// once, and returns the most that did.
-func trackDiffs(store *testutil.Store, want int64, wait time.Duration) *atomic.Int64 {
+// overlapHook returns a hook that waits, up to wait, until want calls of it
+// have run at once, and the most that did.
+func overlapHook(want int64, wait time.Duration) (func(context.Context) error, *atomic.Int64) {
 	var running, peak atomic.Int64
-	store.BeforeDiff = func(ctx context.Context) error {
+	return func(ctx context.Context) error {
 		n := running.Add(1)
 		defer running.Add(-1)
 		for {
@@ -52,8 +52,17 @@ func trackDiffs(store *testutil.Store, want int64, wait time.Duration) *atomic.I
 			}
 		}
 		return nil
-	}
-	return &peak
+	}, &peak
+}
+
+// trackDiffs makes each diff wait, up to wait, until want diffs have run at
+// once, and returns the most that did. It sees the diffs the fallback differ
+// computes, and none that the manager's own walking differ does, which a
+// process that can mount snapshots reaches first.
+func trackDiffs(store *testutil.Store, want int64, wait time.Duration) *atomic.Int64 {
+	hook, peak := overlapHook(want, wait)
+	store.BeforeDiff = hook
+	return peak
 }
 
 func exportChains(t *testing.T, refs []bkcache.ImmutableRef, cfg config.RefConfig) []*bkcache.ExportChain {

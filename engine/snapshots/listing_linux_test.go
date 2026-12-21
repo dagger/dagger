@@ -229,6 +229,22 @@ func TestExportChainDoesNotCompressContentTheEngineImported(t *testing.T) {
 	testutil.CheckFile(t, importChain(t, testutil.NewStore(t), supplied(second, second.Provider)), "b/note.txt", "a file of its own")
 }
 
+// trackListingWriters makes each listing writer that the store opens wait, up
+// to wait, until want of them have been open at once, and returns the most
+// that were. A layer's diff opens its listing before it writes the layer's tar,
+// whichever differ computes it, so this sees the layers build at once where
+// trackDiffs does not.
+func trackListingWriters(store *testutil.Store, want int64, wait time.Duration) *atomic.Int64 {
+	hook, peak := overlapHook(want, wait)
+	store.BeforeWriter = func(ctx context.Context, desc ocispecs.Descriptor) error {
+		if desc.MediaType != bkcache.MediaTypeListingZstd {
+			return nil
+		}
+		return hook(ctx)
+	}
+	return peak
+}
+
 // One file in two layers of an export is compressed once, whether it is held
 // in memory or streamed, when the export builds both layers at once: the layer
 // that reaches the file second takes the blob the first makes.
@@ -258,7 +274,7 @@ func TestExportChainCompressesAFileOnceAcrossItsLayers(t *testing.T) {
 			}
 			cfg := listingsConfig(compression.New(compression.Zstd))
 			cfg.Builds = config.LayerBuilds{Workers: 2}
-			peak := trackDiffs(producer, 2, 5*time.Second)
+			peak := trackListingWriters(producer, 2, 5*time.Second)
 			chain := exportChains(t, []bkcache.ImmutableRef{ab}, cfg)[0]
 			require.EqualValues(t, 2, peak.Load(), "the two layers were built at once")
 			require.Equal(t, []string{"content", "listing", "listing"}, chainKinds(chain))
