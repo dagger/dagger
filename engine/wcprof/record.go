@@ -369,10 +369,20 @@ func beginWait(ctx context.Context, targetOpID uint64, ident string, reason Wait
 // current op on the resource named ident; otherwise it is mu.Lock with a
 // TryLock in front. Use it for engine-internal mutexes held across slow work,
 // whose waits would otherwise show up as the waiter's own time.
+//
+// An acquisition that doesn't block is a TryLock and a branch, which is what
+// sync.Mutex.Lock's own fast path is, and allocates nothing. The part that
+// blocks is a function of its own so that the fast path stays short.
 func Lock(ctx context.Context, mu *sync.Mutex, ident string) {
 	if mu.TryLock() {
 		return
 	}
+	lockBlocked(ctx, mu, ident)
+}
+
+// lockBlocked takes mu, which is held by someone else, and records the wait
+// when work under ctx is recorded.
+func lockBlocked(ctx context.Context, mu *sync.Mutex, ident string) {
 	w := BeginWaitIdent(ctx, ident, WaitReasonLock)
 	mu.Lock()
 	w.End()

@@ -632,7 +632,10 @@ func (repo *RemoteGitRepository) setupWithSSHAuthSock(ctx context.Context, sshAu
 	}
 
 	opts = append(opts, gitutil.WithExec(func(ctx context.Context, cmd *exec.Cmd) error {
-		return runWithStandardUmaskAndNetOverride(ctx, cmd, "", resolvPath, query.CleanMountNS())
+		ctx, op := beginGitExec(ctx, cmd)
+		err := runWithStandardUmaskAndNetOverride(ctx, cmd, "", resolvPath, query.CleanMountNS())
+		endGitExec(ctx, op, cmd, err)
+		return err
 	}))
 
 	return gitutil.NewEngineGitCLI(opts...), cleanups.Run, nil
@@ -1258,11 +1261,18 @@ func (repo *RemoteGitRepository) initRemote(ctx context.Context, fn func(ctx con
 		}
 	}()
 
-	if err := EnsureBackingSnapshot(prepCtx, repo.Mirror); err != nil {
+	// The steps of the preparation are ops of their own: git.mirror.snapshot,
+	// git.mirror.acquire, git.mirror.mount and, for an empty mirror,
+	// git.mirror.init.
+	if err := ProfStep(prepCtx, "git.mirror.snapshot", lockIdent, func(ctx context.Context, _ *wcprof.Op) error {
+		return EnsureBackingSnapshot(ctx, repo.Mirror)
+	}); err != nil {
 		return err
 	}
 	acquireCtx, acquireSpan := Tracer(prepCtx).Start(prepCtx, "acquiring git mirror: "+repo.URL.RedactedRemote(), telemetry.Internal())
+	acquireCtx, acquireOp := wcprof.BeginOp(acquireCtx, wcprof.OpKindIO, "git.mirror.acquire", wcprof.OpOpts{Ident: lockIdent, WorkType: wcprof.WorkTypeEngine})
 	remoteRef, releaseMirror, err := repo.Mirror.Self().acquire(acquireCtx, query)
+	acquireOp.End(ProfStepOutcome(err))
 	telemetry.EndWithCause(acquireSpan, &err)
 	if err != nil {
 		return err
@@ -1270,14 +1280,17 @@ func (repo *RemoteGitRepository) initRemote(ctx context.Context, fn func(ctx con
 	defer releaseMirror()
 
 	mountCtx, mountSpan := Tracer(prepCtx).Start(prepCtx, "mounting git mirror: "+repo.URL.RedactedRemote(), telemetry.Internal())
+	mountCtx, mountOp := wcprof.BeginOp(mountCtx, wcprof.OpKindIO, "git.mirror.mount", wcprof.OpOpts{Ident: lockIdent, WorkType: wcprof.WorkTypeEngine})
 	mount, err := remoteRef.Mount(mountCtx, false)
 	if err != nil {
+		mountOp.End(ProfStepOutcome(err))
 		telemetry.EndWithCause(mountSpan, &err)
 		return err
 	}
 
 	lm := bkcache.LocalMounter(mount)
 	dir, err := lm.Mount()
+	mountOp.End(ProfStepOutcome(err))
 	telemetry.EndWithCause(mountSpan, &err)
 	if err != nil {
 		return err
@@ -1294,30 +1307,35 @@ func (repo *RemoteGitRepository) initRemote(ctx context.Context, fn func(ctx con
 		return err
 	}
 	if initializeRepo {
-		// Explicitly set the Git config 'init.defaultBranch' to the
-		// implied default to suppress "hint:" output about not having a
-		// default initial branch name set, which otherwise spams unit
-		// test logs.
-		if _, err := git.Run(prepCtx, "-c", "init.defaultBranch=main", "init", "--bare", "--quiet"); err != nil {
-			return fmt.Errorf("failed to init repo at %s: %w", dir, err)
-		}
+		if err := ProfStep(prepCtx, "git.mirror.init", lockIdent, func(ctx context.Context, _ *wcprof.Op) error {
+			// Explicitly set the Git config 'init.defaultBranch' to the
+			// implied default to suppress "hint:" output about not having a
+			// default initial branch name set, which otherwise spams unit
+			// test logs.
+			if _, err := git.Run(ctx, "-c", "init.defaultBranch=main", "init", "--bare", "--quiet"); err != nil {
+				return fmt.Errorf("failed to init repo at %s: %w", dir, err)
+			}
 
-		if _, err := git.Run(prepCtx, "remote", "add", "origin", repo.URL.Remote()); err != nil {
-			return fmt.Errorf("failed add origin repo at %s: %w", dir, err)
-		}
+			if _, err := git.Run(ctx, "remote", "add", "origin", repo.URL.Remote()); err != nil {
+				return fmt.Errorf("failed add origin repo at %s: %w", dir, err)
+			}
 
-		if repo.Mirror.Self().Blobless {
-			// A remote that doesn't support filters ignores this and sends
-			// everything, so such a mirror simply holds it all.
-			for _, config := range [][2]string{
-				{"extensions.partialClone", "origin"},
-				{"remote.origin.promisor", "true"},
-				{"remote.origin.partialCloneFilter", "blob:none"},
-			} {
-				if _, err := git.Run(prepCtx, "config", config[0], config[1]); err != nil {
-					return fmt.Errorf("failed to configure blobless mirror at %s: %w", dir, err)
+			if repo.Mirror.Self().Blobless {
+				// A remote that doesn't support filters ignores this and sends
+				// everything, so such a mirror simply holds it all.
+				for _, config := range [][2]string{
+					{"extensions.partialClone", "origin"},
+					{"remote.origin.promisor", "true"},
+					{"remote.origin.partialCloneFilter", "blob:none"},
+				} {
+					if _, err := git.Run(ctx, "config", config[0], config[1]); err != nil {
+						return fmt.Errorf("failed to configure blobless mirror at %s: %w", dir, err)
+					}
 				}
 			}
+			return nil
+		}); err != nil {
+			return err
 		}
 	}
 
@@ -1587,6 +1605,19 @@ func runWithStandardUmaskAndNetOverride(ctx context.Context, cmd *exec.Cmd, host
 
 // unshareAndRun needs to be called in a locked thread.
 func unshareAndRun(ctx context.Context, cmd *exec.Cmd, hosts, resolv string, cleanMntNS *os.File) error {
+	// git.exec.setup is the thread's namespace setup the command waits for.
+	_, setupOp := wcprof.BeginOp(ctx, wcprof.OpKindIO, "git.exec.setup", wcprof.OpOpts{WorkType: wcprof.WorkTypeEngine})
+	err := setupGitExecNamespace(hosts, resolv, cleanMntNS)
+	setupOp.End(ProfStepOutcome(err))
+	if err != nil {
+		return err
+	}
+	return runProcessGroup(ctx, cmd)
+}
+
+// setupGitExecNamespace gives the calling, locked thread the clean mount
+// namespace of its own that a git command runs in.
+func setupGitExecNamespace(hosts, resolv string, cleanMntNS *os.File) error {
 	// avoid leaking mounts from the engine by using an isolated clean mount namespace (see container start code,
 	// currently in engine/engineutil/executor_spec.go, for more details)
 	if err := unix.Unshare(unix.CLONE_FS); err != nil {
@@ -1603,7 +1634,7 @@ func unshareAndRun(ctx context.Context, cmd *exec.Cmd, hosts, resolv string, cle
 	if err := overrideNetworkConfig(hosts, resolv); err != nil {
 		return fmt.Errorf("failed to override network config: %w", err)
 	}
-	return runProcessGroup(ctx, cmd)
+	return nil
 }
 
 func overrideNetworkConfig(hostsOverride, resolvOverride string) error {
@@ -1636,7 +1667,10 @@ func runProcessGroup(ctx context.Context, cmd *exec.Cmd) error {
 	cmd.SysProcAttr.Pdeathsig = unix.SIGTERM
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
-	if err := cmd.Start(); err != nil {
+	_, startOp := wcprof.BeginOp(ctx, wcprof.OpKindIO, "process.start", wcprof.OpOpts{WorkType: wcprof.WorkTypeEngine})
+	err := cmd.Start()
+	startOp.End(ProfStepOutcome(err))
+	if err != nil {
 		return err
 	}
 	waitDone := make(chan struct{})
@@ -1654,7 +1688,7 @@ func runProcessGroup(ctx context.Context, cmd *exec.Cmd) error {
 		case <-waitDone:
 		}
 	}()
-	err := cmd.Wait()
+	err = cmd.Wait()
 	close(waitDone)
 	return err
 }

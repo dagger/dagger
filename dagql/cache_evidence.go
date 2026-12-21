@@ -186,6 +186,8 @@ type CacheDecision struct {
 	Adopted                 bool
 	AdoptedRemote           bool
 	AdoptedMergedAtUnixNano int64
+	// AdoptedMergedRoute is the route of that merge (MergeRoute).
+	AdoptedMergedRoute MergeRoute
 
 	// KeptOverRemote records that the publication this call executed or
 	// joined found its recipe's current entry holding a Cloud merge's record
@@ -195,6 +197,8 @@ type CacheDecision struct {
 	// unknown).
 	KeptOverRemote                 bool
 	KeptOverRemoteMergedAtUnixNano int64
+	// KeptOverRemoteMergedRoute is the route of that merge (MergeRoute).
+	KeptOverRemoteMergedRoute MergeRoute
 
 	// SelfDigest is the engine-derived structural self digest of the call.
 	// Empty for CacheOutcomeUncached, whose path skips identity derivation.

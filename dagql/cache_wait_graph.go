@@ -3,6 +3,8 @@ package dagql
 import (
 	"context"
 	"log/slog"
+
+	"github.com/dagger/dagger/engine/wcprof"
 )
 
 // The cache's wait graph records which running work waits on which: its nodes
@@ -275,7 +277,7 @@ func (c *Cache) removeWait(ctx context.Context, to waitNode, joined bool, fw *fo
 	if from == nil {
 		return
 	}
-	c.callsMu.Lock()
+	wcprof.Lock(ctx, &c.callsMu, callsMuIdent)
 	defer c.callsMu.Unlock()
 	from.waitSet().remove(to, joined, fw)
 }
