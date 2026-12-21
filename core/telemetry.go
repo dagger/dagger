@@ -195,6 +195,71 @@ func aroundFuncTelemetry(
 		attrs = append(attrs, callAttr)
 	}
 
+	attrs = callStartAttrs(ctx, req, q, spanName, internalRoot, attrs)
+
+	// Claim the root's payload before starting the span: Start hands the
+	// span's live snapshot to the export pipeline, whose exporter settles this
+	// claim once the frame lands. Claiming afterwards could let that export
+	// settle an unclaimed digest first, and the claim's failure would then
+	// skip the closure walk below.
+	rootClaimed, rootRepair := claimCallPayload(payloadKeys, callDigest.String())
+
+	startCtx := ctx
+	if plumbing, ok := moduleProcessPlumbingParent(ctx, spanName, req.Field); ok {
+		startCtx = trace.ContextWithSpanContext(ctx, plumbing)
+	}
+	ctx, span := Tracer(ctx).Start(startCtx, spanName, trace.WithAttributes(attrs...))
+	initCacheEvidence(span, req)
+
+	// Fill any gaps in this call's recipe closure over the payload log lane.
+	// A recording span carries its own frame, so its root is not logged; the
+	// walk still visits the closure and logs only frames that have not been
+	// claimed for this delivery domain. A root claimed elsewhere means that
+	// claimant already walked the closure.
+	recordCallPayloadsForSpan(ctx, payloadKeys, callDigest.String(), req.ResultCall,
+		rootClaimed, rootRepair, callOnSpan && span.IsRecording())
+
+	return ctx, func(res dagql.AnyResult, cached bool, err *error) {
+		slog.ExtraDebugContext(ctx, "end call",
+			"field", spanName,
+			"cached", cached,
+			"digest", callDigest.String(),
+		)
+
+		defer EndCallSpan(ctx, span, err)
+		frame, digest := effectiveCallPayload(ctx, req)
+		if base == "MacContainer" && req.Field == "withExec" {
+			if span.IsRecording() {
+				recordMacExecSpan(ctx, span, res, digest, callDigest.String())
+			}
+		}
+		attrs := callEndAttrs(ctx, span, req, frame, res, cached)
+		if frame != nil && digest != callDigest.String() {
+			rootClaimed, rootRepair := claimCallPayload(payloadKeys, digest)
+			callAttr, callOnSpan := callPayloadAttr(ctx, spanName, frame)
+			if !callOnSpan {
+				// Replace the start payload when the final frame uses the log lane.
+				callAttr = attribute.String(telemetry.DagCallAttr, "")
+			}
+			attrs = append(attrs, attribute.String(telemetry.DagDigestAttr, digest), callAttr)
+			recordCallPayloadsForSpan(ctx, payloadKeys, digest, frame, rootClaimed, rootRepair, callOnSpan && span.IsRecording())
+		}
+		span.SetAttributes(attrs...)
+		logResult(ctx, res, req.ResultCall)
+	}
+}
+
+func recordMacExecSpan(ctx context.Context, span trace.Span, res dagql.AnyResult, digest, fallback string) {
+	if container, ok := dagql.UnwrapAs[*MacContainer](res); ok {
+		originDigest := digest
+		if originDigest == "" {
+			originDigest = fallback
+		}
+		recordMacActionTelemetry(ctx, container.LastAction, originDigest, span.SpanContext())
+	}
+}
+
+func callStartAttrs(ctx context.Context, req *dagql.CallRequest, q *Query, spanName string, internalRoot bool, attrs []attribute.KeyValue) []attribute.KeyValue {
 	// if inside a module call, add call trace metadata. this is useful
 	// since within a single span, we can correlate the caller's and callee's
 	// module and functions calls
@@ -243,60 +308,7 @@ func aroundFuncTelemetry(
 		attrs = append(attrs, attribute.Bool(telemetry.UIPassthroughAttr, true))
 	}
 
-	// Claim the root's payload before starting the span: Start hands the
-	// span's live snapshot to the export pipeline, whose exporter settles this
-	// claim once the frame lands. Claiming afterwards could let that export
-	// settle an unclaimed digest first, and the claim's failure would then
-	// skip the closure walk below.
-	rootClaimed, rootRepair := claimCallPayload(payloadKeys, callDigest.String())
-
-	startCtx := ctx
-	if plumbing, ok := moduleProcessPlumbingParent(ctx, spanName, req.Field); ok {
-		startCtx = trace.ContextWithSpanContext(ctx, plumbing)
-	}
-	ctx, span := Tracer(ctx).Start(startCtx, spanName, trace.WithAttributes(attrs...))
-	initCacheEvidence(span, req)
-
-	// Fill any gaps in this call's recipe closure over the payload log lane.
-	// A recording span carries its own frame, so its root is not logged; the
-	// walk still visits the closure and logs only frames that have not been
-	// claimed for this delivery domain. A root claimed elsewhere means that
-	// claimant already walked the closure.
-	recordCallPayloadsForSpan(ctx, payloadKeys, callDigest.String(), req.ResultCall,
-		rootClaimed, rootRepair, callOnSpan && span.IsRecording())
-
-	return ctx, func(res dagql.AnyResult, cached bool, err *error) {
-		slog.ExtraDebugContext(ctx, "end call",
-			"field", spanName,
-			"cached", cached,
-			"digest", callDigest.String(),
-		)
-
-		defer EndCallSpan(ctx, span, err)
-		frame, digest := effectiveCallPayload(ctx, req)
-		if base == "MacContainer" && req.Field == "withExec" && span.IsRecording() {
-			if container, ok := dagql.UnwrapAs[*MacContainer](res); ok {
-				originDigest := digest
-				if originDigest == "" {
-					originDigest = callDigest.String()
-				}
-				recordMacActionTelemetry(ctx, container.LastAction, originDigest, span.SpanContext())
-			}
-		}
-		attrs := callEndAttrs(ctx, span, req, frame, res, cached)
-		if frame != nil && digest != callDigest.String() {
-			rootClaimed, rootRepair := claimCallPayload(payloadKeys, digest)
-			callAttr, callOnSpan := callPayloadAttr(ctx, spanName, frame)
-			if !callOnSpan {
-				// Replace the start payload when the final frame uses the log lane.
-				callAttr = attribute.String(telemetry.DagCallAttr, "")
-			}
-			attrs = append(attrs, attribute.String(telemetry.DagDigestAttr, digest), callAttr)
-			recordCallPayloadsForSpan(ctx, payloadKeys, digest, frame, rootClaimed, rootRepair, callOnSpan && span.IsRecording())
-		}
-		span.SetAttributes(attrs...)
-		logResult(ctx, res, req.ResultCall)
-	}
+	return attrs
 }
 
 // EndCallSpan keeps normal socket server shutdown out of error traces.

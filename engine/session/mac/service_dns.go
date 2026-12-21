@@ -80,7 +80,7 @@ func (g *guest) startServiceDNS(ctx context.Context, rootAuthorized bool) (stop 
 			cancel()
 		}
 		if err := cmd.Wait(); err != nil {
-			workerErr = errors.Join(workerErr, fmt.Errorf("Mac service DNS: %w: %s", err, strings.TrimSpace(stderr.String())))
+			workerErr = errors.Join(workerErr, fmt.Errorf("the Mac service DNS: %w: %s", err, strings.TrimSpace(stderr.String())))
 		}
 	}()
 
@@ -91,7 +91,7 @@ func (g *guest) startServiceDNS(ctx context.Context, rootAuthorized bool) (stop 
 			defer cancel()
 			select {
 			case <-done:
-				stopErr = errors.Join(errors.New("Mac service DNS exited before cleanup"), workerErr)
+				stopErr = errors.Join(errors.New("the Mac service DNS exited before cleanup"), workerErr)
 				return
 			default:
 			}

@@ -123,12 +123,16 @@ func WithSharedContainer(ctx context.Context) context.Context {
 }
 
 // RunWithState captures the provider state only after the worker outputs have been validated.
+//
+//nolint:gocyclo // Keep lease acquisition, execution, and deferred cleanup in the same scope.
 func RunWithState(ctx context.Context, client mac.MachinesClient, lease *mac.LeaseRequest, action Action, src *WorkspaceInput, dest string) (_ *mac.State, rerr error) {
 	if err := action.Validate(); err != nil {
 		return nil, err
 	}
-	if len(lease.GetServiceBindings()) != 0 {
-		return nil, errors.New("Mac service bindings require allocated frontend ports")
+	// Reject the legacy field when an older client still sends it.
+	legacyBindings := lease.GetServiceBindings() //nolint:staticcheck
+	if len(legacyBindings) != 0 {
+		return nil, errors.New("service bindings on a Mac require allocated frontend ports")
 	}
 	ctx, cancel := context.WithCancelCause(ctx)
 	defer cancel(nil)
@@ -437,57 +441,13 @@ func executeAction(ctx context.Context, conn *grpc.ClientConn, a Action, state s
 	span.SetAttributes(attribute.Bool("dagger.io/mac.reapi.compressed_bytestream", compressed))
 	inputPaths, inputMetadata := src.reapiInputs()
 	remote := rexec.Client{GrpcClient: c, FileMetadataCache: inputMetadata}
-	timeout := a.TimeoutSeconds
-	if timeout == 0 {
-		timeout = DefaultTimeoutSeconds
+	cmd, measureSimulator, err := macWorkerCommand(ctx, a, state, secretFile, src, inputPaths, mode, asRoot, holdFailure, liveCPU.client != nil, sharedLeaseID, workerSlot)
+	if err != nil {
+		return err
 	}
-	measureSimulator := mode == actionMeasured || mode == actionPrivate
 	if measureSimulator {
 		a.SkipCache = true
 	}
-	args := []string{"/usr/bin/perl", "workspace.pl"}
-	if liveCPU.client != nil {
-		args = append(args, "--sample-cpu")
-	}
-	if a.Root != "" {
-		args = append(args, "--container-root", a.Root)
-	}
-	if holdFailure {
-		args = append(args, "--hold-failure")
-	}
-	args = append(args, a.Workdir, secretFile, string(mode))
-	if asRoot {
-		args = append([]string{"/usr/bin/sudo", "-n", "--preserve-env", "--"}, args...)
-	}
-	args = append(args, a.Args...)
-	platform := map[string]string{"dagger.mac.state": state}
-	if sharedLeaseID != "" {
-		args, err = sharedWorkspaceCommand(a.Root, sharedLeaseID, args, workerSlot != "")
-		if err != nil {
-			return err
-		}
-		env := make(map[string]string, len(a.Env)+2)
-		maps.Copy(env, a.Env)
-		if workerSlot != "" {
-			platform[mac.SharedWorkerSlotProperty] = workerSlot
-			env[mac.SharedWorkerLeaseEnv] = sharedLeaseID
-			span.SetAttributes(attribute.String("dagger.mac.worker.slot", workerSlot))
-		}
-		if _, set := env["HOME"]; !set {
-			env["HOME"] = "/private/tmp/dagger-mac-" + sharedLeaseID + "/home"
-		}
-		a.Env = env
-	}
-	outputs := []string{workspaceHeaders, commandTimingFile}
-	if measureSimulator {
-		outputs = append(outputs, simulatorUsageFile)
-	}
-	if holdFailure {
-		outputs = append(outputs, failureMarker)
-	}
-	cmd := &command.Command{Args: args, ExecRoot: src.dir, OutputFiles: outputs, OutputDirs: []string{workspaceBlobs}, Timeout: time.Duration(timeout) * time.Second,
-		Platform:  platform,
-		InputSpec: &command.InputSpec{Inputs: inputPaths, EnvironmentVariables: a.Env}}
 	logs := outerr.NewRecordingOutErr()
 	ec, err := remote.NewContext(ctx, cmd, &command.ExecutionOptions{AcceptCached: !a.SkipCache, DoNotCache: a.SkipCache, DownloadOutErr: true}, logs)
 	if err != nil {
@@ -555,18 +515,7 @@ func executeAction(ctx context.Context, conn *grpc.ClientConn, a Action, state s
 	defer func() {
 		recordActionMetadata(ctx, ec.Metadata, ec.Result, a.SkipCache, simulator, &cpu, timing)
 	}()
-	scrub := func(b []byte) string {
-		s := string(b)
-		if nestedToken != "" {
-			s = strings.ReplaceAll(s, nestedToken, "***")
-		}
-		for _, v := range secrets {
-			if v != "" {
-				s = strings.ReplaceAll(s, v, "***")
-			}
-		}
-		return s
-	}
+	scrub := macOutputScrubber(nestedToken, secrets)
 	out, errOut := scrub(logs.Stdout()), scrub(logs.Stderr())
 	if scrubLive {
 		// The live tap accounts for raw byte offsets. Continue at that offset
@@ -578,13 +527,7 @@ func executeAction(ctx context.Context, conn *grpc.ClientConn, a Action, state s
 		stderr.finish(errOut)
 	}
 	if !ec.Result.IsOk() {
-		resultErr := ec.Result.Err
-		if resultErr != nil {
-			message := resultErr.Error()
-			if redacted := scrub([]byte(message)); redacted != message {
-				resultErr = errors.New(redacted)
-			}
-		}
+		resultErr := scrubMacActionError(ec.Result.Err, scrub)
 		failure := errors.Join(fmt.Errorf("command on Mac exited %d (%s)\n%s", ec.Result.ExitCode, ec.Result.Status, errOut), resultErr)
 		if ec.Result.Status == command.NonZeroExitResultStatus {
 			return &macCommandFailure{
@@ -600,6 +543,85 @@ func executeAction(ctx context.Context, conn *grpc.ClientConn, a Action, state s
 		}
 	}
 	return downloadOutputs(ctx, c, ec, src, a.Root, dest, out, hostBlobs, params, &timing)
+}
+
+func scrubMacActionError(err error, scrub func([]byte) string) error {
+	if err == nil {
+		return nil
+	}
+	message := err.Error()
+	if redacted := scrub([]byte(message)); redacted != message {
+		return errors.New(redacted)
+	}
+	return err
+}
+
+func macWorkerCommand(ctx context.Context, a Action, state, secretFile string, src *WorkspaceInput, inputPaths []string, mode actionMode, asRoot, holdFailure, sampleCPU bool, sharedLeaseID, workerSlot string) (*command.Command, bool, error) {
+	timeout := a.TimeoutSeconds
+	if timeout == 0 {
+		timeout = DefaultTimeoutSeconds
+	}
+	measureSimulator := mode == actionMeasured || mode == actionPrivate
+
+	args := []string{"/usr/bin/perl", "workspace.pl"}
+	if sampleCPU {
+		args = append(args, "--sample-cpu")
+	}
+	if a.Root != "" {
+		args = append(args, "--container-root", a.Root)
+	}
+	if holdFailure {
+		args = append(args, "--hold-failure")
+	}
+	args = append(args, a.Workdir, secretFile, string(mode))
+	if asRoot {
+		args = append([]string{"/usr/bin/sudo", "-n", "--preserve-env", "--"}, args...)
+	}
+	args = append(args, a.Args...)
+	platform := map[string]string{"dagger.mac.state": state}
+	if sharedLeaseID != "" {
+		var err error
+		args, err = sharedWorkspaceCommand(a.Root, sharedLeaseID, args, workerSlot != "")
+		if err != nil {
+			return nil, false, err
+		}
+		env := make(map[string]string, len(a.Env)+2)
+		maps.Copy(env, a.Env)
+		if workerSlot != "" {
+			platform[mac.SharedWorkerSlotProperty] = workerSlot
+			env[mac.SharedWorkerLeaseEnv] = sharedLeaseID
+			trace.SpanFromContext(ctx).SetAttributes(attribute.String("dagger.mac.worker.slot", workerSlot))
+		}
+		if _, set := env["HOME"]; !set {
+			env["HOME"] = "/private/tmp/dagger-mac-" + sharedLeaseID + "/home"
+		}
+		a.Env = env
+	}
+	outputs := []string{workspaceHeaders, commandTimingFile}
+	if measureSimulator {
+		outputs = append(outputs, simulatorUsageFile)
+	}
+	if holdFailure {
+		outputs = append(outputs, failureMarker)
+	}
+	cmd := &command.Command{Args: args, ExecRoot: src.dir, OutputFiles: outputs, OutputDirs: []string{workspaceBlobs}, Timeout: time.Duration(timeout) * time.Second,
+		Platform:  platform,
+		InputSpec: &command.InputSpec{Inputs: inputPaths, EnvironmentVariables: a.Env}}
+	return cmd, measureSimulator, nil
+}
+func macOutputScrubber(nestedToken string, secrets map[string]string) func([]byte) string {
+	return func(b []byte) string {
+		s := string(b)
+		if nestedToken != "" {
+			s = strings.ReplaceAll(s, nestedToken, "***")
+		}
+		for _, v := range secrets {
+			if v != "" {
+				s = strings.ReplaceAll(s, v, "***")
+			}
+		}
+		return s
+	}
 }
 
 func verifiedFailureMarker(ctx context.Context, client *rc.Client, md *command.Metadata, status int) bool {

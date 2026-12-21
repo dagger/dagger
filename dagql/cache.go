@@ -6473,52 +6473,19 @@ func (c *Cache) beginEvaluateOne(ctx context.Context, res AnyResult) (cacheOpera
 	return waiterOp, shared, nil
 }
 
-func (c *Cache) evaluateOne(ctx context.Context, res AnyResult) (rerr error) {
-	waiterOp, shared, err := c.beginEvaluateOne(ctx, res)
-	if err != nil {
-		return err
-	}
-	if shared == nil {
-		return nil
-	}
-	if err := c.observeMacProvisioningAccess(ctx, res); err != nil {
-		waiterOp.finish(false)
-		return err
-	}
-	defer func() {
-		if waiterOp.finish(rerr == nil) {
-			rerr = fmt.Errorf("evaluate: %w: %q", ErrCacheSessionReleased, waiterOp.sessionID)
-		}
-	}()
-
-	// Work read the entry once it asked for it, though the entry may still
-	// be running.
-	c.recordPartRead(ctx, shared.id, nil)
-	// The entry's evaluation is its own call's work, which reads for it.
-	ctx = outsideCountedReads(ctx)
-	watch := partReselectWatch{loop: "evaluateOne"}
-	for {
-		watch.again(ctx, shared, PersistedPartAddress{})
-		err := c.evaluateResolved(ctx, res, shared, nil)
-		if accessErr := c.observeMacProvisioningAccess(ctx, res); accessErr != nil {
-			return accessErr
-		}
-		if partCanReselect(err) {
-			watch.refused(err)
-			continue
-		}
-		if err == nil {
-			c.recordWorkloadUse(ctx, shared, nil)
-		}
-		return err
-	}
+func (c *Cache) evaluateOne(ctx context.Context, res AnyResult) error {
+	return c.evaluateSelectedParts(ctx, res, nil, "evaluateOne")
 }
 
 // EvaluateParts forces only the named parts of one result. On a value
 // that does not implement HasLazyEvaluationParts every part is filled by
 // the whole-result group, so this degenerates to Evaluate; the same
 // conservative fallback applies when no parts are named.
-func (c *Cache) EvaluateParts(ctx context.Context, res AnyResult, parts ...PartKey) (rerr error) {
+func (c *Cache) EvaluateParts(ctx context.Context, res AnyResult, parts ...PartKey) error {
+	return c.evaluateSelectedParts(ctx, res, parts, "EvaluateParts")
+}
+
+func (c *Cache) evaluateSelectedParts(ctx context.Context, res AnyResult, parts []PartKey, loop string) (rerr error) {
 	waiterOp, shared, err := c.beginEvaluateOne(ctx, res)
 	if err != nil {
 		return err
@@ -6541,7 +6508,7 @@ func (c *Cache) EvaluateParts(ctx context.Context, res AnyResult, parts ...PartK
 	c.recordPartRead(ctx, shared.id, parts)
 	// The entry's evaluation is its own call's work, which reads for it.
 	ctx = outsideCountedReads(ctx)
-	watch := partReselectWatch{loop: "EvaluateParts"}
+	watch := partReselectWatch{loop: loop}
 	for {
 		watch.again(ctx, shared, PersistedPartAddress{})
 		err := c.evaluateResolved(ctx, res, shared, parts)

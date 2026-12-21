@@ -18,9 +18,10 @@ import (
 func main() {
 	if len(os.Args) == 2 && os.Args[1] == "internal-mac-session" {
 		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGHUP, syscall.SIGTERM)
-		defer stop()
 		ctx = telemetry.Propagator.Extract(ctx, telemetry.NewEnvCarrier(true))
-		if err := execsession.Serve(ctx, os.Stdout); err != nil {
+		err := execsession.Serve(ctx, os.Stdout)
+		stop()
+		if err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			os.Exit(1)
 		}
@@ -36,13 +37,13 @@ func main() {
 	if (len(os.Args) == 4 && os.Args[1] == "internal-mac-worker-gate") ||
 		(len(os.Args) == 3 && os.Args[1] == "internal-mac-worker-ready") {
 		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-		defer stop()
 		var err error
 		if os.Args[1] == "internal-mac-worker-gate" {
 			err = mac.RunSharedMacWorkerGate(ctx, os.Args[2], os.Args[3])
 		} else {
 			err = mac.WaitForSharedMacWorker(ctx, os.Args[2])
 		}
+		stop()
 		if err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			os.Exit(1)
@@ -53,8 +54,9 @@ func main() {
 		// A lost SSH connection can close stdout before stdin. Release the VMs
 		// even if the next provider response hits a broken pipe.
 		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGHUP, syscall.SIGTERM, syscall.SIGPIPE)
-		defer stop()
-		if err := mac.ServeVMHost(ctx, client.GetHostStableID(slog.Default()), os.Stdin, os.Stdout); err != nil {
+		err := mac.ServeVMHost(ctx, client.GetHostStableID(slog.Default()), os.Stdin, os.Stdout)
+		stop()
+		if err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			os.Exit(1)
 		}
@@ -62,8 +64,9 @@ func main() {
 	}
 	if len(os.Args) == 4 && os.Args[1] == "internal-cua-gateway" {
 		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-		defer stop()
-		if err := mac.RunCUAGateway(ctx, os.Args[2], os.Args[3]); err != nil {
+		err := mac.RunCUAGateway(ctx, os.Args[2], os.Args[3])
+		stop()
+		if err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			os.Exit(1)
 		}

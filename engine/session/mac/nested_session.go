@@ -30,7 +30,8 @@ func (w *sessionTokenWriter) Write(p []byte) (int, error) {
 	if len(w.token) == 0 {
 		return w.dst.Write(p)
 	}
-	data := append(w.pending, p...)
+	w.pending = append(w.pending, p...)
+	data := w.pending
 	for {
 		before, after, found := bytes.Cut(data, w.token)
 		if !found {

@@ -1,3 +1,4 @@
+#!/bin/sh
 set -eu
 
 work=$(mktemp -d "$TMPDIR/go-runtime.XXXXXXXX")

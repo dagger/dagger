@@ -180,6 +180,7 @@ func macDesktopURL(endpoint, username string) (string, error) {
 	return target.String(), nil
 }
 
+//nolint:gosec // The script takes its input through stdin. It contains no password.
 const copyDesktopPasswordScript = `
 ObjC.import('AppKit')
 const board = $.NSPasteboard.generalPasteboard
@@ -207,6 +208,7 @@ func copyMacDesktopPassword(ctx context.Context, password []byte) (string, error
 	return count, nil
 }
 
+//nolint:gosec // The script takes its input through stdin. It contains no password.
 const clearDesktopPasswordScript = `
 ObjC.import('AppKit')
 function run(args) {

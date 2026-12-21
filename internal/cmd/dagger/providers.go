@@ -23,7 +23,7 @@ func installProviderFlags(parent *pflag.FlagSet) {
 	flags.StringVar(&providerFlags.Secret, "secret-provider", "", "Resolve one secret scheme with a trusted provider (SCHEME=ADDRESS)")
 	flags.StringVar(&providerFlags.Mac, "mac-provider", "", "Run Mac commands on a trusted provider at `socket` (PEER::NAME, unix:///path or unencrypted tcp://host:port)")
 	flags.StringVar(&providerFlags.GitAuth, "git-auth-provider", "", "Get Git HTTP credentials from a trusted `socket` (PEER::NAME, unix:///path or unencrypted tcp://host:port)")
-	flags.StringVar(&providerFlags.RegistryAuth, "registry-auth-provider", "", "Get registry credentials from a trusted `socket` (PEER::NAME, unix:///path or unencrypted tcp://host:port)")
+	flags.StringVar(&providerFlags.RegistryAuth, "default-registry-auth-provider", "", "Get registry credentials from a trusted `socket` (PEER::NAME, unix:///path or unencrypted tcp://host:port)")
 	setFlagSetCapabilities(flags, maySelectProviders)
 	parent.AddFlagSet(flags)
 }

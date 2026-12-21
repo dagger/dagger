@@ -117,7 +117,7 @@ func TestRemoteDesktopSharesSSHConnection(t *testing.T) {
 	if mode := os.Getenv("TEST_DAGGER_REMOTE_DESKTOP_MODE"); mode != "" {
 		server := grpc.NewServer()
 		RegisterMachinesServer(server, &remoteDesktopTestProvider{mode: mode, signals: os.Getenv("TEST_DAGGER_REMOTE_DESKTOP_SIGNALS")})
-		serveVMHostTransport(context.Background(), os.Stdin, os.Stdout, server, &http2.Server{})
+		serveVMHostTransport(context.Background(), os.Stdin, os.Stdout, server, &http2.Server{}) //nolint:staticcheck // SSH carries one HTTP/2 connection without a listener.
 		os.Exit(0)
 	}
 	if runtime.GOOS == "windows" {
@@ -324,9 +324,9 @@ func TestRemoteVMHostClosesAfterMissedPing(t *testing.T) {
 
 	done := make(chan error, 1)
 	go func() {
-		done <- serveVMHost(ctx, "test-vm-host", peer, peer, &http2.Server{
-			ReadIdleTimeout: 100 * time.Millisecond,
-			PingTimeout:     500 * time.Millisecond,
+		done <- serveVMHost(ctx, "test-vm-host", peer, peer, &http2.Server{ //nolint:staticcheck // SSH carries one HTTP/2 connection without a listener.
+			ReadIdleTimeout: 100 * time.Millisecond, //nolint:staticcheck // SSH carries one HTTP/2 connection without a listener.
+			PingTimeout:     500 * time.Millisecond, //nolint:staticcheck // SSH carries one HTTP/2 connection without a listener.
 		})
 	}()
 	reader := http2.NewFramer(nil, client)

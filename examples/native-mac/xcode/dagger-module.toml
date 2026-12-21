@@ -1,5 +1,5 @@
 name = "native-xcode"
-engineVersion = "v1.0.0-beta.32"
+engineVersion = "v1.0.0-beta.34"
 
 [runtime]
 source = "dang"

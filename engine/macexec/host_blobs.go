@@ -68,7 +68,7 @@ func hostBlobChunks(ctx context.Context, file *os.File, blob digest.Digest, para
 		data, err := reader.ReadNextChunk()
 		if errors.Is(err, io.EOF) {
 			if offset != blob.Size {
-				return nil, errors.New("Mac input size changed while computing its chunks")
+				return nil, errors.New("the Mac input size changed while computing its chunks")
 			}
 			return chunks, nil
 		}
@@ -215,7 +215,7 @@ func (cache *macHostBlobs) seedFile(ctx context.Context, cas *rc.Client, name st
 		}
 		entry := uploadinfo.EntryFromBlob(data)
 		if entry.Digest != chunk.digest {
-			return errors.New("Mac input chunk changed while uploading")
+			return errors.New("the Mac input chunk changed while uploading")
 		}
 		_, moved, err := cas.UploadIfMissing(ctx, entry)
 		uploaded.Add(moved)
@@ -296,7 +296,7 @@ func (cache *macHostBlobs) transfer(ctx context.Context, operation string, blob 
 	case errors.Is(err, io.EOF):
 		return nil
 	case err == nil:
-		return errors.New("Mac host blob transfer returned unexpected data")
+		return errors.New("the Mac host blob transfer returned unexpected data")
 	default:
 		return err
 	}

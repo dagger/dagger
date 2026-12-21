@@ -44,7 +44,7 @@ func (s *containerSchema) Install(srv *dagql.Server) {
 	dagql.Fields[*core.ContainerRegistryAuthProvider]{
 		dagql.Func("socket", func(ctx context.Context, p *core.ContainerRegistryAuthProvider, _ struct{}) (dagql.ObjectResult[*core.Socket], error) {
 			return dedicatedProviderSocket(ctx, p.Socket, sockets.RegistryAuth)
-		}).View(serviceEndpointsView).WithInput(dagql.PerCallInput).Doc("The dedicated socket of this host provider. Custom providers cannot expose their underlying socket."),
+		}).View(nativeProvidersView).WithInput(dagql.PerCallInput).Doc("The dedicated socket of this host provider. Custom providers cannot expose their underlying socket."),
 	}.Install(srv)
 	dagql.Fields[*core.Query]{
 		// Use a separate call identity even when the user explicitly passes

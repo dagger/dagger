@@ -432,12 +432,12 @@ func cachedMacActionInput(ctx context.Context, a MacActionArgs) (request macActi
 	return request, spec, nil
 }
 
-func (state *resolvedMacState) validateActionRecipe(spec MacActionSpec) error {
+func (s *resolvedMacState) validateActionRecipe(spec MacActionSpec) error {
 	if spec.StateScope == "" {
 		if spec.Root || spec.CaptureMachine || spec.ReplayDigest != "" || spec.AppliedCopies != 0 || spec.AppliedCommands != 0 {
 			return errors.New("cached Mac action requires a provider scope for VM changes")
 		}
-		keys, err := macCopyReplayKeys(state.lease.Replay)
+		keys, err := macCopyReplayKeys(s.lease.Replay)
 		if err != nil {
 			return err
 		}
@@ -446,14 +446,14 @@ func (state *resolvedMacState) validateActionRecipe(spec MacActionSpec) error {
 		}
 		return nil
 	}
-	if !spec.PrivateMachine || (spec.AllowSharedMachine && spec.State == "") || state.recipe == nil ||
-		spec.StateScope != state.environment.GetActionStateScope() || state.environment.GetRevision() == "" || !spec.Persist ||
-		len(spec.CopyReplay) != 0 || spec.ReplayDigest != macActionReplayDigest(state.lease.Replay) ||
-		spec.AppliedCopies != len(state.recipe.SystemCopies) || spec.AppliedCommands != len(state.recipe.System) ||
-		spec.CaptureMachine && !state.environment.GetCaptureMachine() {
+	if !spec.PrivateMachine || (spec.AllowSharedMachine && spec.State == "") || s.recipe == nil ||
+		spec.StateScope != s.environment.GetActionStateScope() || s.environment.GetRevision() == "" || !spec.Persist ||
+		len(spec.CopyReplay) != 0 || spec.ReplayDigest != macActionReplayDigest(s.lease.Replay) ||
+		spec.AppliedCopies != len(s.recipe.SystemCopies) || spec.AppliedCommands != len(s.recipe.System) ||
+		spec.CaptureMachine && !s.environment.GetCaptureMachine() {
 		return errors.New("cached Mac action requires a matching provider and VM recipe")
 	}
-	if spec.Root && !state.environment.GetRootAllowed() {
+	if spec.Root && !s.environment.GetRootAllowed() {
 		return status.Error(codes.PermissionDenied, "enable allowRoot in the trusted Mac configuration to run this action as root")
 	}
 	return nil
@@ -467,8 +467,8 @@ func macActionReplayDigest(replay []*mac.Command) string {
 	return fmt.Sprintf("%x", sha256.Sum256(data))
 }
 
-func (state *resolvedMacState) pinActionState(ctx context.Context, id string, root bool) error {
-	_, err := state.client.PinActionState(ctx, &mac.ActionStatePinRequest{Environment: state.environment.GetId(), State: id, Root: root})
+func (s *resolvedMacState) pinActionState(ctx context.Context, id string, root bool) error {
+	_, err := s.client.PinActionState(ctx, &mac.ActionStatePinRequest{Environment: s.environment.GetId(), State: id, Root: root})
 	if err != nil {
 		return fmt.Errorf("validate retained Mac action state: %w", err)
 	}
@@ -609,24 +609,24 @@ func RunCachedMacAction(ctx context.Context, _ *Query, a MacActionArgs) (res dag
 	return res, nil
 }
 
-func (state *resolvedMacState) recordActionState(ctx context.Context, spec MacActionSpec, captured *mac.State) error {
+func (s *resolvedMacState) recordActionState(ctx context.Context, spec MacActionSpec, captured *mac.State) error {
 	id := spec.State
 	if spec.CaptureMachine {
 		if !captured.GetPersistent() || captured.GetId() == "" {
 			return errors.New("the Mac provider did not return a durable VM state")
 		}
 		id = captured.GetId()
-		if err := state.pinActionState(ctx, id, spec.Root); err != nil {
+		if err := s.pinActionState(ctx, id, spec.Root); err != nil {
 			return err
 		}
 	}
-	observation, err := macStateObservation(&state.requirements, state.environment, id, spec.Root)
+	observation, err := macStateObservation(&s.requirements, s.environment, id, spec.Root)
 	if err != nil {
 		return err
 	}
 	dagql.RecordObservedInputs(ctx, observation)
 	if spec.State != "" && spec.State != id {
-		parent, err := macStateObservation(&state.requirements, state.environment, spec.State, spec.Root)
+		parent, err := macStateObservation(&s.requirements, s.environment, spec.State, spec.Root)
 		if err != nil {
 			return err
 		}

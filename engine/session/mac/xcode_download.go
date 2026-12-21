@@ -2,7 +2,7 @@ package mac
 
 import (
 	"context"
-	"crypto/sha1"
+	"crypto/sha1" //nolint:gosec // Compare the published archive identifier. The guest verifies the Apple signature.
 	"crypto/sha256"
 	"errors"
 	"fmt"
@@ -111,7 +111,7 @@ func (r xcodeRelease) waitForArchives(ctx context.Context, version, downloads st
 			}
 			prior := previous[name]
 			previous[name] = file
-			if prior != nil && os.SameFile(file, prior) && file.Size() == prior.Size() && file.ModTime() == prior.ModTime() {
+			if prior != nil && os.SameFile(file, prior) && file.Size() == prior.Size() && file.ModTime().Equal(prior.ModTime()) {
 				ready = append(ready, path)
 			}
 		}
@@ -171,7 +171,7 @@ func importXcode(ctx context.Context, source, expected, dest string) (_ *xcodeSe
 	defer in.Close()
 	opened, err := in.Stat()
 	if err != nil || !os.SameFile(info, opened) {
-		return nil, errors.New("Xcode archive changed while opening it")
+		return nil, errors.New("the Xcode archive changed while opening it")
 	}
 	stage, err := os.MkdirTemp(filepath.Dir(dest), ".import-")
 	if err != nil {
@@ -183,7 +183,7 @@ func importXcode(ctx context.Context, source, expected, dest string) (_ *xcodeSe
 	if err != nil {
 		return nil, err
 	}
-	release, digest := sha1.New(), sha256.New()
+	release, digest := sha1.New(), sha256.New() //nolint:gosec // Compare the published archive identifier. The guest verifies the Apple signature.
 	stop := context.AfterFunc(ctx, func() { _ = in.Close() })
 	defer stop()
 	n, err := io.Copy(io.MultiWriter(out, release, digest), in)

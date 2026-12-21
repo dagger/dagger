@@ -17,7 +17,6 @@ import (
 
 const sharedContainerWorkerDir = "/private/var/db/dagger-mac-worker-v1"
 const sharedContainerUsersLock = "/private/var/db/dagger-mac-users.lock"
-const sharedContainerAuthorizedKeys = "/private/var/db/dagger-mac-ssh"
 
 type sharedContainerUser struct {
 	name             string
@@ -48,15 +47,16 @@ func (g *guest) scopedCuaPassword() (string, error) {
 	return password, macVMError(err)
 }
 
-func (g *guest) runSharedContainerSetup(ctx context.Context, args []string) (string, error) {
+func (g *guest) runSharedContainerSetup(ctx context.Context, args []string) error {
 	password, err := g.scopedCuaPassword()
 	if err != nil {
-		return "", err
+		return err
 	}
 	command := argv(append([]string{"/usr/bin/sudo", "-S", "-k", "-p", "", "--"}, args...))
 	// The sudo prompt consumes the first line. Directory Service setup
 	// authenticates to the node with the second line.
-	return g.runAt(ctx, g.providerEndpoint(), command, strings.NewReader(password+password))
+	_, err = g.runAt(ctx, g.providerEndpoint(), command, strings.NewReader(password+password))
+	return err
 }
 
 func (g *guest) installSharedContainerWorker(ctx context.Context) error {
@@ -79,7 +79,7 @@ SSHD
 /usr/sbin/sshd -t -f "$config"
 /bin/mv -f "$config" /etc/ssh/sshd_config
 `
-	_, err := g.runSharedContainerSetup(ctx, []string{"/bin/sh", "-c", script, "mac-worker",
+	err := g.runSharedContainerSetup(ctx, []string{"/bin/sh", "-c", script, "mac-worker",
 		sharedContainerWorkerDir, "/Users/" + cuaGuestUser + "/Library/Caches/dagger/mac-worker-v1"})
 	if err != nil {
 		return fmt.Errorf("prepare shared Mac worker: %w", err)
@@ -186,7 +186,7 @@ func (g *guest) prepareSharedContainer(ctx context.Context, root string) (rerr e
 	g.sharedContainer.name = user
 	args := []string{"/usr/bin/lockf", "-k", sharedContainerUsersLock, "/bin/sh", "-c",
 		createSharedContainerUser, "mac-lease", user, g.dir, path.Dir(root)}
-	if _, err := g.runSharedContainerSetup(ctx, args); err != nil {
+	if err := g.runSharedContainerSetup(ctx, args); err != nil {
 		return fmt.Errorf("create shared Mac user: %w", err)
 	}
 	g.endpoint = "ssh://" + user + "@" + address
@@ -305,7 +305,7 @@ func (g *guest) cleanupSharedContainer(parent context.Context) error {
 		}
 		return err
 	}
-	_, err := g.runSharedContainerSetup(ctx, []string{"/usr/bin/lockf", "-k", sharedContainerUsersLock,
+	err := g.runSharedContainerSetup(ctx, []string{"/usr/bin/lockf", "-k", sharedContainerUsersLock,
 		"/bin/sh", "-c", removeSharedContainerUser, "mac-lease", g.sharedContainer.name, g.dir, path.Dir(g.sharedContainer.root)})
 	if err != nil {
 		return fmt.Errorf("remove the shared Mac user: %w", err)

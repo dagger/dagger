@@ -144,8 +144,8 @@ func startServiceBindingRelay(ctx context.Context, cancelAction context.CancelCa
 		for {
 			event, err := stream.Recv()
 			if err != nil {
-				if relayCtx.Err() == nil && !(terminal && errors.Is(err, io.EOF)) {
-					cancelAction(fmt.Errorf("Mac service connection stream closed: %w", err))
+				if relayCtx.Err() == nil && (!terminal || !errors.Is(err, io.EOF)) {
+					cancelAction(fmt.Errorf("the Mac service connection stream closed: %w", err))
 				}
 				return
 			}

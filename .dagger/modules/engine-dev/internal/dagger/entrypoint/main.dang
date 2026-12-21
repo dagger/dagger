@@ -34,7 +34,7 @@ type Entrypoint implements ModuleEntrypoint {
         .withFunction(
           function("CLISource", typeDef.withObject("Directory"))
             .withDescription("The engine's source as cli-dev takes it: what a CLI of this source is built\nfrom. A CLI is built from it, rather than from cli-dev's default path, so\nthat a check that builds one holds the source.")
-            .withSourceMap(sourceMap("clidev.go", 31, 1))
+            .withSourceMap(sourceMap("clidev.go", 33, 1))
         )
         .withFunction(
           function("Container", typeDef.withObject("Container"))

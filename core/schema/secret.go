@@ -20,11 +20,11 @@ type secretSchema struct{}
 var _ SchemaResolvers = &secretSchema{}
 
 func (s *secretSchema) Install(srv *dagql.Server) {
-	srv.InstallObject(dagql.NewClass[*core.SecretProvider](srv).View(serviceEndpointsView))
+	srv.InstallObject(dagql.NewClass[*core.SecretProvider](srv).View(nativeProvidersView))
 	dagql.Fields[*core.SecretProvider]{
 		dagql.Func("socket", func(ctx context.Context, p *core.SecretProvider, _ struct{}) (dagql.ObjectResult[*core.Socket], error) {
 			return dedicatedProviderSocket(ctx, p.Socket, sockets.Secrets)
-		}).View(serviceEndpointsView).WithInput(dagql.PerCallInput).
+		}).View(nativeProvidersView).WithInput(dagql.PerCallInput).
 			Doc("The current client's dedicated secret socket. Custom providers cannot expose their underlying socket."),
 	}.Install(srv)
 	dagql.Fields[*core.Query]{
@@ -34,7 +34,7 @@ func (s *secretSchema) Install(srv *dagql.Server) {
 				return nil, err
 			}
 			return &core.SecretProvider{ProviderSocket: core.ProviderSocket{Socket: sock}}, nil
-		}).View(serviceEndpointsView).
+		}).View(nativeProvidersView).
 			Doc("Use a socket that serves the secret provider protocol.").
 			Args(dagql.Arg("socket").Doc("The socket that receives secret lookup requests.")),
 
@@ -48,7 +48,7 @@ func (s *secretSchema) Install(srv *dagql.Server) {
 					`For example, two secrets with the same cache key provided as secret env vars to other wise equivalent containers will result in the container withExecs hitting the cache for each other.`,
 					`If not set, the cache key for the secret will be derived from its plaintext value as looked up when the secret is constructed.`,
 				),
-				dagql.Arg("provider").View(serviceEndpointsView).Doc("Resolve this URI with the specified provider. The provider receives the full URI. A failed lookup stops the call."),
+				dagql.Arg("provider").View(nativeProvidersView).Doc("Resolve this URI with the specified provider. The provider receives the full URI. A failed lookup stops the call."),
 			),
 
 		dagql.NodeFunc("setSecret", s.setSecret).
