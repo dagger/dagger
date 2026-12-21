@@ -131,7 +131,7 @@ func TestDeclaredClientVersion(t *testing.T) {
 		{name: "beta view", version: "v1.0.0-beta.18", declared: true, moduleVersion: engine.Version, want: engine.APIViewVersion("v1.0.0-beta.18")},
 		// a declared version past the engine's view is capped at it, like a
 		// module's engineVersion (ModuleAPIViewVersion)
-		{name: "declared release past prerelease engine", version: "v1.0.0", declared: true, moduleVersion: engine.Version, want: engine.APIViewVersion(engine.Version)},
+		{name: "declared release past engine", version: "v99.0.0", declared: true, moduleVersion: engine.Version, want: engine.APIViewVersion(engine.Version)},
 		{name: "unprefixed version", version: "0.21.6", declared: true, moduleVersion: engine.Version, want: "v0.21.6"},
 		{name: "declared container client", version: "v0.21.6", declared: true, want: "v0.21.6"},
 		{name: "declared container remains uncapped", version: "v99.0.0", declared: true, want: "v99.0.0"},
