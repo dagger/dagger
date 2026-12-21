@@ -179,6 +179,7 @@ func agentTraceStore(t *testing.T) (*clientdb.DB, *clientdb.DBs) {
 
 	chief := newConversation(t).prompt("chief task: fix the bug").
 		toolCall("staff_spawn", "call-1", `{"task":"find the bug"}`).toolResult("call-1", "spawned worker").
+		step("withCompaction", "summary", "handoff: worker investigating").
 		reply("all done: the bug is fixed")
 	worker := newConversation(t).prompt("worker task: find the bug")
 	for i := range agentWorkerRounds {
@@ -363,6 +364,11 @@ func TestReadTraceAgentViewsThroughDispatch(t *testing.T) {
 	require.False(t, page.Errored, page.Text)
 	require.Contains(t, page.Text, fmt.Sprintf("messages 1-20 of %d", 2+2*agentWorkerRounds), "transcript pages default to 20 messages")
 	require.Contains(t, page.Text, `offset: 20)`)
+	handoff := call(`{"view":"transcript","agent":"chief","role":"summary"}`)
+	require.False(t, handoff.Errored, handoff.Text)
+	require.Contains(t, handoff.Text, "handoff: worker investigating")
+	require.NotContains(t, handoff.Text, "chief task")
+	require.NotContains(t, handoff.Text, "all done")
 	bad := call(`{"view":"transcript","agent":"worker","limit":500}`)
 	require.True(t, bad.Errored)
 	require.Contains(t, bad.Text, "invalid limit")
