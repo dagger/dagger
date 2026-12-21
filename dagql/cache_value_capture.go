@@ -1414,7 +1414,11 @@ func (c *Cache) exportPass(ctx context.Context, selection ValueSelection, cfg co
 		ref.ResultID = uint64(row.ordinal)
 		return nil
 	}
-	bundle := ValueBundle{Version: ValueBundleVersion, Roots: capture.roots}
+	// The bundle has a value for every row of the capture, and a capture of
+	// the known rows below its roots has tens of thousands: appending them to
+	// a slice one at a time allocated several times what they take, and held
+	// two copies of them while it grew.
+	bundle := ValueBundle{Version: ValueBundleVersion, Roots: capture.roots, Values: make([]TransferredValue, 0, len(capture.order))}
 	readSteps := map[*ReadPlan]json.RawMessage{}
 	for _, row := range capture.order {
 		if row.held {
