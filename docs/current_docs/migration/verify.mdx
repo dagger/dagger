@@ -18,7 +18,7 @@ For a module that isn't installed as the workspace main, use `dagger -m ./path/t
 
 ## Run a real function
 
-Repeat the command recorded [before upgrading](./index.mdx). Compare the output, including any generated files or service responses. For a 0.21 starter with `container-echo`, this should print `verified`:
+Run a function the project uses in CI, such as a build that calls a dependency. Check that it produces the expected artifact or output. For a 0.21 starter with `container-echo`, this should print `verified`:
 
 ```shell
 dagger api call container-echo --string-arg=verified stdout

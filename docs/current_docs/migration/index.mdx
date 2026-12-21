@@ -7,19 +7,19 @@ description: "Move a Dagger 0.21 project to a 1.0 workspace and verify that its 
 
 # Migrate to Dagger 1.0
 
-Start with a clean Git checkout. Run a representative command with the existing CLI and save the expected result. For a module, choose a function that exercises a dependency or runs a build, not just `--help`.
-
-Dagger 1.0 can load many 0.21 projects directly from `dagger.json`. Test that first. Converting the configuration and adopting a new SDK or API target are separate decisions.
+Dagger 1.0 can load many 0.21 modules directly from `dagger.json`. Upgrade the CLI and engine when ready, then migrate the workspace separately. The workspace migration splits `dagger.json` into two files: `dagger.toml` for the workspace and `dagger-module.toml` for the module.
 
 ## Upgrade a project
 
-1. [Upgrade the CLI](./cli.mdx) on developer machines and CI runners. Update scripts and run the same command again. If the module fails to compile, check the [API changes](./core-api.mdx) before converting the project
+1. [Upgrade the CLI](./cli.mdx) on developer machines and CI runners. Update scripts that use renamed or removed commands
 2. [Migrate the workspace](./workspaces.mdx). Preview the conversion of `dagger.json`, then apply it and review the migration report
 3. For each local module, [check the layout](./modules/layout.mdx) and follow the SDK guide below **before running `dagger generate`**. A module whose source lives in `.dagger` may need its manifest and SDK scope there too
-4. [Verify the migration](./verify.mdx). Run the original command, commit the generated files and repeat the test from a clean checkout
+4. [Verify the migration](./verify.mdx). Run a module function, commit the generated files and repeat the test from a clean checkout
 
 :::caution
-A module can fail on the 1.0 engine even with its 0.21 API target. Check calls to `GitRepository.latestVersion`, `CurrentModule.generators` and [LLM environments](./ai-agents.mdx). For an Elixir module with `"source": "elixir"` in its SDK configuration, [update the SDK address](./sdks/elixir.mdx) before workspace migration.
+If a module fails to compile on the 1.0 engine, check for [removed API calls](./core-api.mdx) and [LLM environments](./ai-agents.mdx). Keeping the 0.21 API target doesn’t preserve every method.
+
+For an Elixir module with `"source": "elixir"` in its SDK configuration, [update the SDK address](./sdks/elixir.mdx) before workspace migration.
 :::
 
 ## Choose an SDK guide

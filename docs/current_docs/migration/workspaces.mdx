@@ -24,7 +24,7 @@ In Dagger 1.0, these two roles are filled by two different files:
 
 Migrating gives the project the 1.0 workspace features, such as module settings and environments, and modules load faster.
 
-Preview the migration:
+Commit or stash unrelated changes so the migration is easy to review with `git diff`. Preview the migration:
 
 ```shell
 dagger workspace migrate --no-apply
@@ -59,7 +59,11 @@ source = ".dagger"
   source = "go"
 ```
 
-`dagger.toml` installs the module as the workspace main, so commands load it without `-m`. It also installs the SDK as a module and registers the module as a scope of that SDK. See the [`[sdks.<name>]` reference](../reference/config-files/dagger-toml.mdx#sdksname).
+In this Go runtime manifest, `engineVersion = "v0.21.10"` keeps the module targeting the 0.21.10 API even when the running engine is 1.0. It doesn’t install or start a 0.21.10 engine. If the SDK generates an entrypoint instead, [check where the SDK sets the API target](./modules/versions.mdx).
+
+In `dagger.toml`, `main = true` makes `ci` the default module for commands such as `dagger api call` and `dagger api functions`. For example, if `ci` exposes `build`, run `dagger api call build` without specifying `-m`. Use `-m` to select a different module. A workspace can have one main module or none.
+
+The workspace also installs the Go SDK and registers the module directory as a [generation scope](../reference/config-files/dagger-toml.mdx#sdksname).
 
 ```toml
 [modules.ci]
