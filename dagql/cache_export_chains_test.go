@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"path/filepath"
 	"slices"
 	"sync"
@@ -151,6 +152,17 @@ func (r *exportChainTestRef) ExportChain(ctx context.Context, _ config.RefConfig
 		return &snapshots.ExportChain{}, nil
 	}
 	return r.manager.build(ctx)
+}
+
+// ChainSnapshotIDs are the snapshots the ref's chain walks: those the manager's
+// chain for it maps to a prefix, sorted since the fake has no lineage, or the
+// ref's own.
+func (r *exportChainTestRef) ChainSnapshotIDs(context.Context) ([]string, error) {
+	if chain, ok := r.manager.chains[r.id]; ok {
+		ids := slices.Sorted(maps.Keys(chain.Prefixes))
+		return ids, nil
+	}
+	return []string{r.id}, nil
 }
 func (r *exportChainTestRef) ExportFileChain(ctx context.Context, _ config.RefConfig, path string) (*snapshots.ExportChain, error) {
 	r.manager.mu.Lock()
