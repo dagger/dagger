@@ -1562,12 +1562,18 @@ func (c *Cache) exportPass(ctx context.Context, selection ValueSelection, cfg co
 	}
 	// Of the known rows, the bundle carries only those something in it
 	// stands on, a needed held row linking past those on the way down. The
-	// rows left out are released, and never built into values.
+	// rows left out are released, and never built into values. The selected
+	// outputs are found first: the rows on an output's way down may go.
+	selectedOutputs, err := capture.resolveOutputs()
+	if err != nil {
+		finishBundle(err)
+		return nil, err
+	}
 	owners, routes := newOwnerRows(capture), partRoutes{}
 	keepStart := time.Now()
 	leftOutHeld, keptAll := 0, ""
 	if !c.testKeepEveryKnownRow && slices.ContainsFunc(capture.order, func(row *capturedTransferRow) bool { return row.held }) {
-		needed, outputOwners, err := capture.neededRows(plan.chains.Entries, func(snapshotID string) []int { return walkedBy[snapshotID] }, owners, routes)
+		needed, outputOwners, err := capture.neededRows(selectedOutputs, plan.chains.Entries, func(snapshotID string) []int { return walkedBy[snapshotID] }, owners, routes)
 		if err != nil {
 			finishBundle(err)
 			return nil, err
@@ -1657,22 +1663,22 @@ func (c *Cache) exportPass(ctx context.Context, selection ValueSelection, cfg co
 	// carries it, if one does: a prefix of the chain names it. entryOf is
 	// the first chain of each selected output, by ordinal and part, and
 	// prefixesOf the chains that walked each snapshot to a prefix of layers,
-	// in their order.
+	// in their order, as planned: the rows the bundle carries are those the
+	// plan's snapshots tell (walkedBy). A File whose content isn't its own,
+	// as a symlink's, is exported as its snapshot's whole chain, whose
+	// snapshots the plan doesn't name, so they are no part's prefix.
 	carriedBy := make([]*ChainPrefix, len(chains.Entries))
 	entryOf := chainEntryOf(chains.Entries)
 	prefixesOf := map[string][]int{}
 	for i := range chains.Entries {
 		for snapshotID, n := range chains.chains[i].Prefixes {
-			if n > 0 {
+			if n > 0 && slices.Contains(walkedBy[snapshotID], i) {
 				prefixesOf[snapshotID] = append(prefixesOf[snapshotID], i)
 			}
 		}
 	}
-	for _, sel := range capture.outputs {
-		row, out, err := selectedCapturedOutput(capture, sel)
-		if err != nil {
-			return nil, err
-		}
+	for _, resolved := range selectedOutputs {
+		row, out := resolved.row, resolved.out
 		key, _ := partAddressKey(out.Address)
 		selected[outputKey(row.ordinal, key)] = true
 		output := TransferredOutput{Ordinal: row.ordinal, Address: out.Address, State: out.State, Value: out.Value}

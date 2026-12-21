@@ -127,6 +127,29 @@ func chainEntryOf(entries []SelectedChain) map[string]int {
 	return entryOf
 }
 
+// resolvedOutput is a selected output at the row and part it names, found
+// through the rows on its way down from the row it was selected on.
+type resolvedOutput struct {
+	row *capturedTransferRow
+	out CapturedCodecOutput
+}
+
+// resolveOutputs finds the row and part of each of the capture's selected
+// outputs. It does so before the capture leaves any row out, which may be a
+// row on an output's way down: only the row an output ends at is in the
+// bundle.
+func (capture *HeldCapturedClosure) resolveOutputs() ([]resolvedOutput, error) {
+	resolved := make([]resolvedOutput, 0, len(capture.outputs))
+	for _, sel := range capture.outputs {
+		row, out, err := selectedCapturedOutput(capture, sel)
+		if err != nil {
+			return nil, err
+		}
+		resolved = append(resolved, resolvedOutput{row: row, out: out})
+	}
+	return resolved, nil
+}
+
 // prefixParts calls visit, in the capture's order, for each complete part of
 // a row that a selected chain's snapshot walk passed (walkedBy names the
 // chains whose walk did), unless it is a selected output or a part the bundle
@@ -168,7 +191,7 @@ func (capture *HeldCapturedClosure) prefixParts(walkedBy func(snapshotID string)
 // snapshot, stays in the bundle with nothing standing on it. The rows it
 // marks are those of the bundle's outputs and what they name, and every row
 // in full with its dependencies.
-func (capture *HeldCapturedClosure) neededRows(entries []SelectedChain, walkedBy func(snapshotID string) []int, owners *ownerRows, routes partRoutes) ([]bool, map[sharedResultID][]uint64, error) {
+func (capture *HeldCapturedClosure) neededRows(outputs []resolvedOutput, entries []SelectedChain, walkedBy func(snapshotID string) []int, owners *ownerRows, routes partRoutes) ([]bool, map[sharedResultID][]uint64, error) {
 	needed := make([]bool, len(capture.order))
 	need := func(id uint64) {
 		if row := capture.rows[sharedResultID(id)]; row != nil {
@@ -201,11 +224,8 @@ func (capture *HeldCapturedClosure) neededRows(entries []SelectedChain, walkedBy
 	}
 	entryOf := chainEntryOf(entries)
 	selected, offered := map[string]bool{}, map[string]bool{}
-	for _, sel := range capture.outputs {
-		row, out, err := selectedCapturedOutput(capture, sel)
-		if err != nil {
-			return nil, nil, err
-		}
+	for _, resolved := range outputs {
+		row, out := resolved.row, resolved.out
 		needed[row.ordinal-1] = true
 		part, _ := partAddressKey(out.Address)
 		key := outputKey(row.ordinal, part)
