@@ -1241,6 +1241,47 @@ func TestGitTreeFilesListsOnlyTheTree(t *testing.T) {
 	}
 }
 
+// TestListTreeFilesWritesAFileAndRemovesIt asserts that git writes the listing
+// into a file of the engine's temp dir itself, not into a pipe that Go empties,
+// and that the file is gone afterward, whether the listing worked or not.
+func TestListTreeFilesWritesAFileAndRemovesIt(t *testing.T) {
+	// not parallel: it sets the engine's temp dir
+	ctx := t.Context()
+	mirror, sha, _ := gitSparseTestPartialMirror(t, "held.txt")
+	tmp := t.TempDir()
+	t.Setenv("TMPDIR", tmp)
+	left := func() []string {
+		entries, err := os.ReadDir(tmp)
+		require.NoError(t, err)
+		return slices.Collect(func(yield func(string) bool) {
+			for _, e := range entries {
+				if !yield(e.Name()) {
+					return
+				}
+			}
+		})
+	}
+
+	var stdout any
+	git := gitutil.NewEngineGitCLI(gitutil.WithGitDir(mirror), gitutil.WithEnv("GIT_NO_LAZY_FETCH=1"),
+		gitutil.WithExec(func(_ context.Context, cmd *exec.Cmd) error {
+			stdout = cmd.Stdout
+			require.Len(t, left(), 1, "the file exists while git runs")
+			return cmd.Run()
+		}))
+
+	listing, err := listTreeFiles(ctx, git, sha)
+	require.NoError(t, err)
+	require.IsType(t, (*os.File)(nil), stdout, "git writes the listing itself")
+	require.Contains(t, string(listing), "\tdir/also-missing.txt\x00")
+	require.Contains(t, string(listing), "\theld.txt\x00")
+	require.Empty(t, left())
+
+	_, err = listTreeFiles(ctx, git, strings.Repeat("0", 40))
+	require.Error(t, err)
+	require.Empty(t, left(), "a failed listing leaves no file")
+}
+
 // TestGitMissingObjects asserts that what a fetch of some objects would take is
 // exactly the ones the mirror lacks, and that it asks the mirror about those
 // objects only.
