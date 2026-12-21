@@ -23,7 +23,19 @@ pages = [
 [journeys.upgrade]
 reader = "user"
 ends-with = "A Dagger 0.x project runs as a 1.0 workspace."
-pages = ["config/migrate-dagger-json"]
+pages = [
+  "migration/index",
+  "migration/cli",
+  "migration/workspaces",
+  "migration/modules/layout",
+  "migration/modules/dependencies",
+  "migration/modules/versions",
+  "migration/sdks/<language>",
+  "migration/core-api",
+  "migration/services",
+  "migration/ai-agents",
+  "migration/verify",
+]
 
 [journeys.first-module]
 reader = "author"
@@ -91,7 +103,7 @@ depth = "What an operator must decide and set up. Engine settings link to refere
 
 [[route]]
 if = "Moving a project from Dagger 0.x to 1.0."
-to = "config/migrate-dagger-json"
+to = "migration"
 reader = "user"
 depth = "Each thing that changes for an existing project and what to do about it."
 

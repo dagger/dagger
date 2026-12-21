@@ -1,0 +1,37 @@
+---
+title: "Migrate Python Modules"
+sidebar_label: "Python"
+description: "Generate Python packages in the correct directory and choose between aggregate and separate clients."
+---
+
+# Migrate Python Modules
+
+## Put the SDK beside the Python project
+
+After [workspace migration](../workspaces.mdx), check the directory containing `pyproject.toml`. If the project is in `.dagger` and the manifest is at the root, [move the manifest and SDK scope](../modules/layout.mdx) into `.dagger` before generation.
+
+With the scope at the root, generation can write a second `pyproject.toml`, `sdk/` and `clients/` outside the Python project. A runtime looking for `.dagger/sdk/pyproject.toml` may still work locally if the old ignored SDK is present. Review any files generated at the wrong level before retrying.
+
+## Keep existing imports
+
+Run `dagger generate -y`. Inspect the module's `pyproject.toml`. For existing code that imports `dag` and types from `dagger`, keep this setting under `[tool.dagger]`:
+
+```toml
+[tool.dagger]
+global-client = true
+```
+
+Python SDK v1.14.0 enabled this setting for the 0.21 starter during conversion. If adding it manually, regenerate. The SDK can replace `[runtime]` with an entrypoint in `sdk/entrypoint/`.
+
+## Switch to separate clients
+
+To remove the aggregate client, set `global-client = false` and change the imports:
+
+```python
+from dagger import function, object_type
+from dagger_clients.core import Container, Directory, core
+```
+
+Use `Container` instead of `dagger.Container` in type hints and `core().container()` instead of `dag.container()`. Import dependency factories separately, for example `from dagger_clients.hello import hello`.
+
+Regenerate and review `pyproject.toml`, `uv.lock` if present, `sdk/` and `clients/`. [Test a clean checkout](../verify.mdx) without the old virtual environment. See [Python compatibility settings](../../reference/sdks/python.mdx#compatibility-settings).

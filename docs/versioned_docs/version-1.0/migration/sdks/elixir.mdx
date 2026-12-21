@@ -1,0 +1,38 @@
+---
+title: "Migrate Elixir Modules"
+sidebar_label: "Elixir"
+description: "Resolve the Elixir SDK and runtime addresses and generate the module entrypoint."
+---
+
+# Migrate Elixir Modules
+
+The workspace installs the SDK that generates code. The runtime in the module manifest identifies how to execute the existing module. These addresses differ.
+
+## Before workspace migration
+
+If the SDK in `dagger.json` is `"elixir"`, the migration can fail with `required installed module "dagger-elixir-sdk" (elixir): no module configuration found at elixir`. Use the repository address in the SDK field:
+
+```json
+{
+  "name": "demo",
+  "engineVersion": "v0.21.10",
+  "sdk": { "source": "github.com/dagger/elixir-sdk" },
+  "source": ".dagger"
+}
+```
+
+[Migrate the workspace](../workspaces.mdx), then [move the module manifest and SDK scope](../modules/layout.mdx) beside `mix.exs`.
+
+## Set the runtime address
+
+Keep `github.com/dagger/elixir-sdk` in `dagger.toml`. In the moved `dagger-module.toml`, point the runtime at the SDK's `runtime` subdirectory:
+
+```toml
+name = "demo"
+engineVersion = "v0.21.10"
+
+[runtime]
+source = "github.com/dagger/elixir-sdk/runtime"
+```
+
+Run `dagger generate -y`. Elixir SDK v1.0.0 converts this manifest to an entrypoint under `dagger_sdk/entrypoint/`. The 0.21 starter needs no Elixir source changes. Review the generated SDK and Mix files, then [test the checkout](../verify.mdx). See the [Elixir SDK reference](../../reference/sdks/elixir.mdx).

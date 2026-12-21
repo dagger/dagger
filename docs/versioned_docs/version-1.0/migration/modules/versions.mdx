@@ -1,0 +1,30 @@
+---
+title: "Choose an API Target"
+sidebar_label: "API version targeting"
+description: "Distinguish the running engine, SDK release and API version used for generated module code."
+---
+
+# Choose an API Target
+
+Three versions affect a migration:
+
+| Version | Where to check | What it controls |
+| --- | --- | --- |
+| Running CLI and engine | `dagger version` and the connection trace | Available features and compatibility views |
+| SDK release | SDK module source in `dagger.toml` and resolved Git reference in `dagger.lock` | How code is generated and which targets the SDK supports |
+| Module API target | Runtime manifest or SDK settings and generated imports | Which fields and signatures the generated client exposes |
+
+## Keep an existing target
+
+Check the manifest before and after generation. For example, migrating a Go runtime can keep `engineVersion = "v0.21.10"`. That client can still expose `Service.endpoint` and return a `GitRef` from `GitRepository.commit`.
+
+The compatibility view does not preserve every API. If an old method is missing and its replacement is also unavailable, check the [core API changes](../core-api.mdx) and raise the target before rewriting the call.
+
+## Select a new target
+
+- **Go runtime**: Change `engineVersion` in `dagger-module.toml`, then regenerate. Use `"v1.0.0"` to target the 1.0 release
+- **Go entrypoint**: Set [`targetVersion`](../../reference/sdks/go.mdx#engine-version) on the SDK scope instead
+- **Python**: Use the [SDK target setting](../../reference/sdks/python.mdx#engine-version). Generation can select a different target from the original manifest
+- **TypeScript**: Check the [SDK bundle target](../../reference/sdks/typescript.mdx#engine-version) when choosing an SDK release
+
+For generated entrypoints, inspect the Dagger import in the generated `dang.toml`. Change the SDK configuration rather than editing generated imports. Run `dagger generate -y` and [test the module](../verify.mdx) after changing targets.

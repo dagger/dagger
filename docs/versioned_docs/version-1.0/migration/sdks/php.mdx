@@ -1,0 +1,15 @@
+---
+title: "Migrate PHP Modules"
+sidebar_label: "PHP"
+description: "Move a PHP module from the built-in runtime to a generated entrypoint."
+---
+
+# Migrate PHP Modules
+
+The PHP SDK generates a Dang entrypoint instead of the built-in PHP runtime. If generation reports that the module cannot move to the entrypoint because its source is `.dagger`, [move the manifest and SDK scope](../modules/layout.mdx) beside `composer.json`. Keep the PHP source in that project.
+
+Run `dagger generate -y`. Check for an entrypoint in `sdk/entrypoint/` and review changes to `composer.json` and `composer.lock`. The 0.21 starter's PHP code can stay unchanged.
+
+For code that calls another module, use the generated dependency client. `Dagger\dag()` still works for core calls but doesn't expose dependency functions. Check the [PHP runtime migration guide](../../reference/sdks/php.mdx#migrate-from-the-built-in-php-runtime) for missing clients and custom Composer settings.
+
+Commit the generated code, not `vendor/`, and [verify the checkout](../verify.mdx).

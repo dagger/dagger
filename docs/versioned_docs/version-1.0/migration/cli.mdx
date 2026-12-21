@@ -1,0 +1,54 @@
+---
+title: "Upgrade the CLI and Environment"
+sidebar_label: "CLI and environment"
+description: "Update Dagger 0.x commands, flags and environment variables in scripts and CI."
+---
+
+# Upgrade the CLI and Environment
+
+## Upgrade the CLI
+
+Install the Dagger 1.0 CLI on every machine and CI runner that runs Dagger. See [Install the Dagger CLI](../getting-started/install.mdx).
+
+Run a command the project already uses. When Dagger infers a workspace from `dagger.json`, it prints this notice:
+
+```text
+No workspace config found, inferring from dagger.json.
+Run 'dagger workspace migrate' when ready. More info: https://docs.dagger.io/reference/upgrade-to-workspaces
+```
+
+## Fix the commands that changed
+
+These commands were removed or changed meaning in 1.0. Scripts and CI jobs that use them fail or do something different, so update them together with the CLI.
+
+| 0.x | 1.0 |
+| -- | -- |
+| `dagger` with no arguments starts an interactive prompt | `dagger` with no arguments prints usage. |
+| `dagger init` creates a module | `dagger init` creates a workspace. `dagger module init` creates a module. |
+| `dagger install` adds a dependency to a module | `dagger install` installs a module into the workspace. `dagger module client add <ref> --sdk=<SDK>` adds a dependency to a module. |
+| `dagger develop` | Removed. `dagger generate` regenerates SDK code. |
+| `dagger update` | Fails with a pointer to the replacements. `dagger lock update` refreshes the lockfile. `dagger module update` changes the source or version of an installed module. |
+| `dagger toolchain` | Removed. Migration converts toolchains to workspace modules. |
+| `dagger config` | Removed. `dagger workspace config` gets and sets workspace configuration. |
+
+`vault://` secret URIs now take the full path of the secret, including the mount name: `vault://<mount>/<path>.<field>`. A URI that relied on the default mount `secret` needs it added to the path.
+
+## Move to the new command names
+
+These commands, flags, and variables were renamed. The 0.x names still work, but they are hidden from help or print a deprecation notice.
+
+| 0.x | 1.0 |
+| -- | -- |
+| `dagger call`, `dagger functions`, `dagger query` | `dagger api call`, `dagger api functions`, `dagger api query` |
+| `dagger run` | `dagger api with-session` |
+| `dagger core` | `dagger -m core api call` |
+| `dagger login`, `dagger logout` | `dagger cloud login`, `dagger cloud logout` |
+| `dagger up` | `dagger start` |
+| `-m`, `--mod` | `-m`, `--load-module` |
+| `-M`, `--no-mod` | `-M`, `--no-load-module` |
+| `-i`, `--interactive` | `-i`, `--shell-on-error` |
+| `--interactive-command` | `--shell-command-on-error` |
+| `--cloud`, `DAGGER_CLOUD_ENGINE` | `--engine=cloud`, `DAGGER_ENGINE=cloud` |
+| `_EXPERIMENTAL_DAGGER_RUNNER_HOST=<uri>` | `--engine=<uri>`, `DAGGER_ENGINE=<uri>` |
+
+Next, [migrate the workspace](./workspaces.mdx).

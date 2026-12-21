@@ -1,0 +1,56 @@
+---
+title: "Check the Module Layout"
+sidebar_label: "Module layout"
+description: "Choose a runtime or entrypoint layout and place the manifest and SDK scope together."
+---
+
+# Check the Module Layout
+
+After [workspace migration](../workspaces.mdx), find the module's `dagger-module.toml`. Check its `source` and `[runtime]` before generating code.
+
+A runtime manifest can point to source in a subdirectory. A generated Dang entrypoint describes how to run a module from its own directory. It cannot carry the old top-level `source` setting. The SDK generates files relative to its scope.
+
+## Choose the module directory
+
+- If the manifest already sits beside the source, keep it there. For a module at the workspace root, check whether calls [require `-m .`](../workspaces.mdx#modules-with-source-at-the-repository-root)
+- For [Go](../sdks/go.mdx) or [TypeScript with the legacy runtime](../sdks/typescript.mdx), the manifest can stay at the root with `source = ".dagger"`
+- For [Python](../sdks/python.mdx), [PHP](../sdks/php.mdx), [Java](../sdks/java.mdx), [Elixir](../sdks/elixir.mdx) or a TypeScript entrypoint, place the manifest beside the language project
+
+## Move the manifest beside the source
+
+This example starts with `dagger.toml` and `dagger-module.toml` at the repository root and a Python project in `.dagger`. Keep the workspace configuration and lockfile at the root.
+
+```shell
+mv dagger-module.toml .dagger/dagger-module.toml
+```
+
+In the moved manifest, remove only the top-level `source = ".dagger"`. Keep the runtime source so the SDK can identify the existing module:
+
+```toml
+name = "ci"
+engineVersion = "v0.21.10"
+
+[runtime]
+source = "python"
+```
+
+In `dagger.toml`, change the installed module's source from `"."` to `".dagger"`. Rename the scope from `[sdks.python.scopes."."]` to `[sdks.python.scopes.".dagger"]`. Move any settings under the same key. Keep the SDK installation:
+
+```toml
+[modules.ci]
+source = ".dagger"
+main = true
+
+[modules.dagger-python-sdk]
+source = "github.com/dagger/python-sdk"
+
+[sdks.python]
+module = "dagger-python-sdk"
+
+[sdks.python.scopes.".dagger"]
+is-module = true
+```
+
+Use the actual SDK name and project directory for other languages. Review [local client paths](./dependencies.mdx) and any scripts or downstream modules that select the old module address. Moving a published module changes the path consumers must load.
+
+Follow the SDK guide before running `dagger generate -y`. The SDK can replace `[runtime]` with `[entrypoint]` and write a path to generated code. Commit that code with the manifest. Don't copy an entrypoint path from another module.

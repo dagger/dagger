@@ -1,0 +1,37 @@
+---
+title: "Migrate Java Modules"
+sidebar_label: "Java"
+description: "Replace module-specific Maven artifacts and update Java core imports."
+---
+
+# Migrate Java Modules
+
+[Move the manifest and SDK scope](../modules/layout.mdx) beside `pom.xml` if the manifest has a separate source directory. The Java SDK generates a Dang entrypoint and rejects a top-level `source`.
+
+## Update Maven configuration
+
+A 0.21 POM can reference module-specific artifacts such as `io.dagger:dagger-java-annotation-processor:0.21.10-demo-module`. Maven Central doesn't supply those artifacts. Changing the module manifest alone leaves Maven looking for them.
+
+Create a comparison project in a separate empty Git repository. Use the same Java SDK release as the migrated workspace and the same module name. For example, with Java SDK v1.9.0:
+
+```shell
+dagger init -y
+dagger install github.com/dagger/java-sdk@v1.9.0
+dagger module init java --name demo -y
+```
+
+Compare `.dagger/modules/demo/pom.xml` with the project's POM. Use the starter's Dagger dependencies, compiler and annotation processor configuration, and generated source paths. Remove the old `dagger.module.deps` references. Preserve project-specific dependencies, plugins and coordinates.
+
+## Update the Java source
+
+Replace the static import of `io.dagger.client.Dagger.dag` and the core type imports:
+
+```java
+import static io.dagger.client.modules.core.Core.core;
+import io.dagger.client.modules.core.Container;
+import io.dagger.client.modules.core.Directory;
+```
+
+Change `dag().container()` to `core().container()`. Keep module annotations such as `io.dagger.module.annotation.Function`.
+
+Run `dagger generate -y` in the migrated workspace. Review the POM and commit `src/generated/` and any generated dependency clients. [Verify the migration](../verify.mdx) and see the [Java SDK reference](../../reference/sdks/java.mdx) for Maven setup.

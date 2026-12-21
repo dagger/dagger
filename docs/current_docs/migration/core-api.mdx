@@ -1,0 +1,54 @@
+---
+title: "Update Core API Calls"
+sidebar_label: "Core API"
+description: "Identify removed APIs and update Git, execution, workspace and introspection calls for Dagger 1.0."
+---
+
+# Update Core API Calls
+
+Check the [module's API target](./modules/versions.mdx) when a method disappears or a return type changes. The names below use GraphQL spelling. Check the generated SDK for the names in each language.
+
+## Failures before configuration migration
+
+On the 1.0 engine, a Go module targeting 0.21.10 can fail to compile even while it still uses `dagger.json`. Look for these calls first:
+
+| Missing call | What to change |
+| --- | --- |
+| `GitRepository.latestVersion` | Target an API with `GitRepository.latest` and review release selection below |
+| `CurrentModule.generators` | Review how the module discovers and runs generators |
+| `Query.env`, `LLM.withEnv`, `LLM.history` | [Migrate the agent's tools, state and messages](./ai-agents.mdx) |
+
+Some replacement fields require a newer target. Regenerate after changing the target and review the remaining calls below.
+
+## Git references and locking
+
+- `GitRepository.commit(id)` returns a `GitCommit` on the 1.0 API. Use `sha` for its commit SHA. Use `GitRepository.ref(name)` for a `GitRef`
+- On `GitRef`, prefer `commitSha` and `name` over the deprecated `commit` and `ref`
+- `GitRepository.latest` selects a stable release tag and falls back to HEAD if there is no release. Check this fallback before using the result as a published version
+
+Remote lookups such as `head`, `branch`, `tag`, `ref` and `latest` can use lockfile pins. For release discovery that must see the current remote, pass `noLock: true` to the lookup. For reproducible builds, keep the pin and update it deliberately. See [GitRepository](../reference/api/git-repository.mdx).
+
+## Containers and services
+
+- **Redirected output**: When `withExec` redirects output to a file, the output isn't shown in the logs. `Container.stdout` and `Container.stderr` still return it
+- **Dagger in Dagger**: Container commands and services can call the engine by default. `experimentalPrivilegedNesting` is ignored. Set `disableDaggerInDagger: true` to turn nesting off
+- **GPUs**: Use `Container.withGpu` instead of `experimentalWithGPU` or `experimentalWithAllGPUs`
+- **Networking**: [Replace `Service.endpoint` and update host tunnels](./services.mdx) according to where the client runs
+
+## Nullable results and IDs
+
+Check filesystem `stat` calls and nullable module and type metadata. A client may need to evaluate the lookup before selecting another field. In Go, [handle the error and a possible nil result](./sdks/go.mdx#handle-nullable-results). Check ID types and loaders too: [Go uses generic loaders](./sdks/go.mdx#load-objects-by-id).
+
+## Checks, generators and workspace inspection
+
+Code that declares a check doesn't need to change just because the module used to expose a `CheckGroup`. Look for code that discovers or runs groups through `Module`, `CurrentModule` or `Workspace`.
+
+For scripts, use `dagger check`, `dagger generate` and `dagger start` to run workspace operations. For code that already holds a result, inspect [`Check.pass` and `Check.error`](../reference/api/check.mdx) or [`Generator.changeset` and `Generator.stale`](../reference/api/generator.mdx) rather than calling the old group methods.
+
+Review calls to `Workspace.path`, `configPath`, `hasConfig`, `initialized`, `clientID` and `update`. Choose the [workspace operation](../reference/api/workspace.mdx) by intent: `cwd` for the working directory, `configFile` for the configuration path, and `withUpdatedLock` or `withUpdatedModules` for the specific update. These aren't interchangeable renames.
+
+## GraphQL spelling
+
+Spell acronyms like words in field and argument names: `asJson`, `withGpu`, `commitSha`, `htmlUrl`, `withSdk` and `withMcpServer`. Enum values use `SCREAMING_SNAKE_CASE`, for example `FunctionCachePolicy.NEVER`, `ImageMediaTypes.OCI` and `ImageLayerCompression.GZIP`.
+
+Review raw GraphQL queries and code that builds field names dynamically. Generated identifiers follow language conventions. See [Go naming changes](./sdks/go.mdx#check-generated-names).

@@ -1,0 +1,48 @@
+---
+title: "Migrate TypeScript Modules"
+sidebar_label: "TypeScript"
+description: "Keep an existing TypeScript runtime or generate a new entrypoint with aggregate or separate clients."
+---
+
+# Migrate TypeScript Modules
+
+Choose one path after [workspace migration](../workspaces.mdx). If generation says an entrypoint manifest cannot record `source`, either keep the runtime or move the manifest.
+
+## Keep the runtime and imports
+
+For a module at the root with `source = ".dagger"`, add this table to `dagger.toml`:
+
+```toml
+[sdks.typescript.scopes.".".settings]
+legacyRuntime = true
+```
+
+Run `dagger generate -y`. Keep the existing imports from `@dagger.io/dagger`. Commit the generated `sdk/` and `__dagger.entrypoint.ts` under the module source directory, along with changes to `package.json` and `tsconfig.json`.
+
+## Use a generated Dang entrypoint
+
+[Move the manifest and scope](../modules/layout.mdx) beside `package.json`. Remove `legacyRuntime` if set. Choose how the module imports its clients before generating.
+
+### Keep aggregate imports
+
+For a scope in `.dagger`, add this setting to `dagger.toml`:
+
+```toml
+[sdks.typescript.scopes.".dagger".settings]
+globalClient = true
+```
+
+This generates the aggregate package for code importing `@dagger.io/dagger`.
+
+### Use separate packages
+
+Without the aggregate client, split the old import:
+
+```typescript
+import { dag, Container, Directory } from "@dagger.io/core"
+import { object, func } from "@dagger.io/module"
+```
+
+The call `dag.container()` stays the same. Import each module dependency from its own generated package.
+
+Run `dagger generate -y` and [call a function](../verify.mdx). Generation can succeed even if the entrypoint rejects an import from `@dagger.io/dagger` at runtime. See [TypeScript compatibility settings](../../reference/sdks/typescript.mdx#compatibility-settings).

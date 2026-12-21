@@ -1,0 +1,56 @@
+---
+title: "Verify the Migration"
+sidebar_label: "Verify the migration"
+description: "Test migrated modules from a clean checkout without relying on ignored 0.21 SDK files."
+---
+
+# Verify the Migration
+
+Run these commands from the workspace root after following the SDK guide:
+
+```shell
+dagger generate -y
+dagger api functions
+dagger check
+```
+
+For a module that isn't installed as the workspace main, use `dagger -m ./path/to/module api functions`. Read the generator output, including any skipped modules. A successful generator can still leave a module that fails to load or compile.
+
+## Run a real function
+
+Repeat the command recorded [before upgrading](./index.mdx). Compare the output, including any generated files or service responses. For a 0.21 starter with `container-echo`, this should print `verified`:
+
+```shell
+dagger api call container-echo --string-arg=verified stdout
+```
+
+## Review and commit
+
+Check `git status --short` and review the diff. Include:
+
+- `dagger.toml`, `dagger.lock` and each `dagger-module.toml` in place of `dagger.json`
+- Source changes, dependency manifests and language lockfiles
+- Generated entrypoints, dispatch code, SDK files, clients and checksum files
+- Changes to `.gitignore` and `.gitattributes` that allow generated files to be tracked
+
+Keep secrets, installed packages and build caches out of Git. Use `git check-ignore -v PATH` to find a rule hiding a required file.
+
+## Test the commit in a clean checkout
+
+Ignored SDK files left over from 0.21 can make a broken migration work locally. After committing, test a fresh checkout **before** regenerating anything:
+
+```shell
+git clone . ../migration-check
+cd ../migration-check
+dagger api functions
+dagger check
+```
+
+Repeat the real function call here too. Then check that regeneration produces no unexpected changes:
+
+```shell
+dagger generate -y
+git status --short
+```
+
+If files are missing, check the [module directory and SDK scope](./modules/layout.mdx) and the files included in the commit. Running generation in CI before loading the module can hide the same problem.

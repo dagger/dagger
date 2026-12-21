@@ -1,0 +1,39 @@
+---
+title: "Migrate to Dagger 1.0"
+sidebar_label: "Migrate to Dagger 1.0"
+slug: /migrate-to-v1
+description: "Move a Dagger 0.21 project to a 1.0 workspace and verify that its modules still work."
+---
+
+# Migrate to Dagger 1.0
+
+Start with a clean Git checkout. Run a representative command with the existing CLI and save the expected result. For a module, choose a function that exercises a dependency or runs a build, not just `--help`.
+
+Dagger 1.0 can load many 0.21 projects directly from `dagger.json`. Test that first. Converting the configuration and adopting a new SDK or API target are separate decisions.
+
+## Upgrade a project
+
+1. [Upgrade the CLI](./cli.mdx) on developer machines and CI runners. Update scripts and run the same command again. If the module fails to compile, check the [API changes](./core-api.mdx) before converting the project
+2. [Migrate the workspace](./workspaces.mdx). Preview the conversion of `dagger.json`, then apply it and review the migration report
+3. For each local module, [check the layout](./modules/layout.mdx) and follow the SDK guide below **before running `dagger generate`**. A module whose source lives in `.dagger` may need its manifest and SDK scope there too
+4. [Verify the migration](./verify.mdx). Run the original command, commit the generated files and repeat the test from a clean checkout
+
+:::caution
+A module can fail on the 1.0 engine even with its 0.21 API target. Check calls to `GitRepository.latestVersion`, `CurrentModule.generators` and [LLM environments](./ai-agents.mdx). For an Elixir module with `"source": "elixir"` in its SDK configuration, [update the SDK address](./sdks/elixir.mdx) before workspace migration.
+:::
+
+## Choose an SDK guide
+
+| SDK | First decision |
+| --- | --- |
+| [Go](./sdks/go.mdx) | Keep the existing runtime or adopt new bindings |
+| [Python](./sdks/python.mdx) | Put generated packages beside the Python project |
+| [TypeScript](./sdks/typescript.mdx) | Keep the runtime layout or use a generated entrypoint |
+| [Java](./sdks/java.mdx) | Update Maven configuration and imports |
+| [PHP](./sdks/php.mdx) | Place the manifest beside `composer.json` |
+| [Elixir](./sdks/elixir.mdx) | Distinguish the SDK address from the runtime address |
+| [Dang](./sdks/dang.mdx) | Preserve the language version and check imports |
+
+If the module calls other modules, check the [generated clients](./modules/dependencies.mdx). Before changing the [API target](./modules/versions.mdx), review [service connections](./services.mdx) and [agent code](./ai-agents.mdx).
+
+For a standalone Go program without a module, skip the workspace steps and [update the Go client](./sdks/go.mdx#update-standalone-go-programs).

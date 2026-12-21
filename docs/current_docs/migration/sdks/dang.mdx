@@ -1,0 +1,23 @@
+---
+title: "Migrate Dang Modules"
+sidebar_label: "Dang"
+description: "Keep the existing Dang runtime and check dependency imports after conversion."
+---
+
+# Migrate Dang Modules
+
+[Migrate the workspace](../workspaces.mdx) and check the generated manifest. For an existing module with `"sdk": "dang"` and `"engineVersion": "v0.21.5"`, the converted manifest can keep that runtime and version:
+
+```toml
+name = "dot-block"
+engineVersion = "v0.21.5"
+
+[runtime]
+source = "dang"
+```
+
+Run `dagger generate -y`. For a root module that isn't installed as the workspace main, use `dagger -m . api functions` and call an existing function with `-m .`.
+
+Keep the API target unchanged while checking syntax. Before v0.21.5, `.{ }` selects GraphQL fields. In Dang v2, `.{ }` applies a block and `.{{ }}` selects fields.
+
+Check local dependency paths in the manifest or, for native modules, the imports in `dang.toml`. Dang does not generate a separate language package to import for each dependency. See the [Dang SDK reference](../../reference/sdks/dang.mdx) before changing the module format.
