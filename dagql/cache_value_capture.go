@@ -730,30 +730,57 @@ func selectedCapturedOutput(capture *HeldCapturedClosure, selected SelectedValue
 	}
 	return nil, CapturedCodecOutput{}, fmt.Errorf("row %d has no selected part %s", row.shared.id, key)
 }
-func OpenSelectedChains(ctx context.Context, capture *HeldCapturedClosure, outputs []SelectedValueOutput, cfg config.RefConfig) (_ *SelectedChains, rerr error) {
-	chains := &SelectedChains{}
-	defer func() {
-		if rerr != nil {
-			rerr = errors.Join(rerr, chains.Release(ctx))
-		}
-	}()
-	var chainResults []uint64
-	// opened holds each entry's chain. files are the entries of Files,
-	// each of which travels as its own content in a chain of its own;
-	// batched indexes the others, which open as one export.
-	var opened []*snapshots.ExportChain
-	type fileEntry struct {
-		entry int
-		ref   snapshots.ImmutableRef
-		path  string
+
+// OpenSelectedChains plans the chains of the selected outputs (PlanSelectedChains)
+// and builds them at once (SelectedChainsPlan.Open).
+func OpenSelectedChains(ctx context.Context, capture *HeldCapturedClosure, outputs []SelectedValueOutput, cfg config.RefConfig) (*SelectedChains, error) {
+	plan, err := PlanSelectedChains(ctx, capture, outputs)
+	if err != nil {
+		return nil, err
 	}
-	var files []fileEntry
+	return plan.Open(ctx, cfg)
+}
+
+// selectedFileEntry is the entry of a File, which travels as its own content
+// in a chain of its own.
+type selectedFileEntry struct {
+	entry int
+	ref   snapshots.ImmutableRef
+	path  string
+}
+
+// SelectedChainsPlan is the chains of the selected outputs chosen and not yet
+// built: each entry has the snapshot it exports, held, and nothing is built or
+// pinned. It says which snapshots each chain walks (SnapshotIDs) before Open
+// builds the layers, which takes most of an export's time. A plan not opened is
+// released with Release.
+type SelectedChainsPlan struct {
+	// chains has the entries and the refs held for them, which Open's
+	// SelectedChains releases.
+	chains       *SelectedChains
+	chainResults []uint64
+	// files are the entries of Files, each of which travels as its own
+	// content in a chain of its own; batched indexes the others, which open
+	// as one export, with the refs they export.
+	files     []selectedFileEntry
+	batched   []int
+	batchRefs []snapshots.ImmutableRef
 	// sameFile is each File entry's that is the same path in the same
 	// snapshot as an earlier one, by entry: it shares that one's chain.
-	sameFile := map[int]int{}
+	sameFile map[int]int
+}
+
+// PlanSelectedChains chooses the chains of the selected outputs, holding each
+// completed output's snapshot. It builds nothing. It releases what it held
+// when it fails.
+func PlanSelectedChains(ctx context.Context, capture *HeldCapturedClosure, outputs []SelectedValueOutput) (_ *SelectedChainsPlan, rerr error) {
+	plan := &SelectedChainsPlan{chains: &SelectedChains{}, sameFile: map[int]int{}}
+	defer func() {
+		if rerr != nil {
+			rerr = errors.Join(rerr, plan.Release(ctx))
+		}
+	}()
 	firstFile := map[[2]string]int{}
-	var batched []int
-	var batchRefs []snapshots.ImmutableRef
 	seen := map[string]bool{}
 	for _, selected := range outputs {
 		row, out, err := selectedCapturedOutput(capture, selected)
@@ -776,25 +803,61 @@ func OpenSelectedChains(ctx context.Context, capture *HeldCapturedClosure, outpu
 		if err != nil {
 			return nil, err
 		}
-		chains.refs = append(chains.refs, ref)
-		chainResults = append(chainResults, uint64(row.shared.id))
-		chains.Entries = append(chains.Entries, SelectedChain{Ordinal: row.ordinal, Address: out.Address})
-		opened = append(opened, nil)
+		plan.chains.refs = append(plan.chains.refs, ref)
+		plan.chainResults = append(plan.chainResults, uint64(row.shared.id))
+		plan.chains.Entries = append(plan.chains.Entries, SelectedChain{Ordinal: row.ordinal, Address: out.Address})
 		// A File is its content: it travels as a chain of its own, not as
 		// the filesystem it was taken from.
 		if out.ValueKind == "file" && out.Value != nil {
-			entry := len(chains.Entries) - 1
+			entry := len(plan.chains.Entries) - 1
 			if first, ok := firstFile[[2]string{out.SnapshotID, out.Value.Path}]; ok {
-				sameFile[entry] = first
+				plan.sameFile[entry] = first
 				continue
 			}
 			firstFile[[2]string{out.SnapshotID, out.Value.Path}] = entry
-			files = append(files, fileEntry{entry: entry, ref: ref, path: out.Value.Path})
+			plan.files = append(plan.files, selectedFileEntry{entry: entry, ref: ref, path: out.Value.Path})
 			continue
 		}
-		batched = append(batched, len(chains.Entries)-1)
-		batchRefs = append(batchRefs, ref)
+		plan.batched = append(plan.batched, len(plan.chains.Entries)-1)
+		plan.batchRefs = append(plan.batchRefs, ref)
 	}
+	return plan, nil
+}
+
+// SnapshotIDs are the snapshots each entry's chain walks, by entry, root
+// first: the keys of the chain's Prefixes once Open has built it. A File's
+// chain has none.
+func (plan *SelectedChainsPlan) SnapshotIDs(ctx context.Context) ([][]string, error) {
+	ids := make([][]string, len(plan.chains.Entries))
+	for i, entry := range plan.batched {
+		snapshotIDs, err := plan.batchRefs[i].ChainSnapshotIDs(ctx)
+		if err != nil {
+			return nil, err
+		}
+		ids[entry] = snapshotIDs
+	}
+	return ids, nil
+}
+
+// Release releases the snapshots the plan holds. Open returns the same
+// SelectedChains the plan holds them in, which releases once, so releasing the
+// plan and the chains Open returned is the same release.
+func (plan *SelectedChainsPlan) Release(ctx context.Context) error {
+	return plan.chains.Release(ctx)
+}
+
+// Open builds the plan's chains. The SelectedChains it returns holds what the
+// plan held, and its Release releases it. Open releases it too when it fails.
+func (plan *SelectedChainsPlan) Open(ctx context.Context, cfg config.RefConfig) (_ *SelectedChains, rerr error) {
+	chains, chainResults := plan.chains, plan.chainResults
+	files, batched, batchRefs, sameFile := plan.files, plan.batched, plan.batchRefs, plan.sameFile
+	defer func() {
+		if rerr != nil {
+			rerr = errors.Join(rerr, chains.Release(ctx))
+		}
+	}()
+	// opened holds each entry's chain.
+	opened := make([]*snapshots.ExportChain, len(chains.Entries))
 	// The other outputs' chains open as one export, so that their layers
 	// build together and a layer they share builds once. Each chain's
 	// profile op spans its own builds; the export's op spans the rest.

@@ -429,3 +429,25 @@ func TestExportBundleUnchanged(t *testing.T) {
 	require.NoError(t, err)
 	golden.Assert(t, string(encoded)+"\n", "export-bundle.json")
 }
+
+// A plan names the snapshots each entry's chain walks before it builds
+// anything: a directory's chain the snapshots it will map to prefixes, a File's
+// none. Opening it is what builds.
+func TestSelectedChainsPlanNamesEachEntrysSnapshotsBeforeItBuilds(t *testing.T) {
+	t.Parallel()
+	mgr := &exportChainTestManager{fakeSnapshotManager: &fakeSnapshotManager{}, chains: map[string]*snapshots.ExportChain{
+		"top": {Prefixes: map[string]int{"a": 1, "top": 2}},
+	}}
+	plan := &SelectedChainsPlan{
+		chains:    &SelectedChains{Entries: make([]SelectedChain, 3)},
+		files:     []selectedFileEntry{{entry: 0, ref: &exportChainTestRef{id: "f", manager: mgr}, path: "/bin/f"}},
+		batched:   []int{1, 2},
+		batchRefs: []snapshots.ImmutableRef{&exportChainTestRef{id: "top", manager: mgr}, &exportChainTestRef{id: "other", manager: mgr}},
+		sameFile:  map[int]int{},
+	}
+	ids, err := plan.SnapshotIDs(t.Context())
+	require.NoError(t, err)
+	require.Equal(t, [][]string{nil, {"a", "top"}, {"other"}}, ids)
+	require.Zero(t, mgr.fileStarts, "no File's chain was begun")
+	require.Zero(t, mgr.peak, "no chain was built")
+}
