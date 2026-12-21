@@ -62,9 +62,10 @@ func newReadIndex(reads []*ReadHold) *readIndex {
 }
 
 // explain calls f with each hold for reading that explains time in [from, to),
-// and for how long, walking back from to as described above. It returns the
-// time it did not explain.
-func (x *readIndex) explain(from, to int64, f func(r *ReadHold, ns int64)) int64 {
+// and the interval [a, b) of it that it explains, walking back from to as
+// described above, and gap, unless nil, with each stretch it does not explain,
+// from the latest back. It returns the time it did not explain.
+func (x *readIndex) explain(from, to int64, f func(r *ReadHold, a, b int64), gap func(a, b int64)) int64 {
 	if to <= from {
 		return 0
 	}
@@ -95,11 +96,17 @@ func (x *readIndex) explain(from, to int64, f func(r *ReadHold, ns int64)) int64
 		r := cands[i]
 		i++
 		e, s := min(r.End, t), max(r.Start, from)
+		if gap != nil && t > e {
+			gap(e, t)
+		}
 		if e > s {
 			explained += e - s
-			f(r, e-s)
+			f(r, s, e)
 		}
 		t = s
+	}
+	if gap != nil && t > from {
+		gap(from, t)
 	}
 	return (to - from) - explained
 }
@@ -172,6 +179,15 @@ type noWriteAccount struct {
 	handoffs  map[*Hold]bool
 	unknown   int64
 	unknownBy map[string]int64
+	// unknownSides is the unknown time by what lay on either side of each
+	// stretch of it (sideKey).
+	unknownSides map[[2]string]int64
+	// windowed is whether the waits are cut at a window, whose edges then
+	// are the wait's.
+	windowed bool
+	// bands, when there is a series of the engine's CPU use, is the account by
+	// band of it.
+	bands *bandAccount
 	// byLength is what the time was, by the length of the stretch no hold for
 	// writing covered that it lay in (gapLengths).
 	byLength [len(gapLengths)]stretchAgg
@@ -190,8 +206,23 @@ func newNoWriteAccount(g *Graph, lock string) *noWriteAccount {
 		byStack:   map[string]*readAgg{},
 		handoffs:  map[*Hold]bool{},
 		unknownBy: map[string]int64{},
+
+		unknownSides: map[[2]string]int64{},
 	}
 }
+
+// What lay on either side of a stretch of unknown time: what ended before it
+// and what began after it.
+const (
+	afterWait     = "the wait began"
+	afterWrite    = "a write hold ended"
+	afterRead     = "a read ended"
+	afterHandoff  = "a hand-off ended"
+	beforeWait    = "the wait ended"
+	beforeWrite   = "a write hold began"
+	beforeRead    = "a read began"
+	beforeHandoff = "a hand-off began"
+)
 
 // add accounts for the time of the wait segment p, inside the splitter's
 // window if it has one, that no hold for writing covered.
@@ -199,6 +230,11 @@ func (n *noWriteAccount) add(s *holdSplitter, p *pathNode) {
 	from, to := s.span(p)
 	if to <= from {
 		return
+	}
+	if n.bands != nil {
+		n.bands.addWait(from, to)
+		before := n.named + n.handoff + n.unknown
+		defer func() { n.bands.addSegment(from, n.named+n.handoff+n.unknown-before) }()
 	}
 	// The pieces of [from, to) no hold for writing covers.
 	var pieces [][2]int64
@@ -216,14 +252,26 @@ func (n *noWriteAccount) add(s *holdSplitter, p *pathNode) {
 	// the holds for reading to explain.
 	for _, piece := range pieces {
 		named, handoff, unknown := n.named, n.handoff, n.unknown
+		// What lay before the piece and what begins after it: a hold for
+		// writing, or the edge of the wait (or the window).
+		after, before := afterWrite, beforeWrite
+		if piece[0] == from {
+			after = afterWait
+		}
+		if piece[1] == to {
+			before = beforeWait
+		}
 		cursor := piece[0]
 		handoffsIn(s.holds, piece[0], piece[1], func(h *Hold, a, b int64) {
-			n.readsIn(p, cursor, a)
+			n.readsIn(p, cursor, a, after, beforeHandoff)
 			n.handoff += b - a
+			if n.bands != nil {
+				n.bands.add(a, b, timeHandoff)
+			}
 			n.handoffs[h] = true
-			cursor = b
+			cursor, after = b, afterHandoff
 		})
-		n.readsIn(p, cursor, piece[1])
+		n.readsIn(p, cursor, piece[1], after, before)
 		// The stretch is told by its length inside the wait and the window.
 		length := piece[1] - piece[0]
 		i := 0
@@ -240,13 +288,18 @@ func (n *noWriteAccount) add(s *holdSplitter, p *pathNode) {
 
 // readsIn accounts for [from, to) of the wait p, time that neither a hold for
 // writing nor the hand-off covers: by the holds for reading that explain it,
-// and the rest as unknown.
-func (n *noWriteAccount) readsIn(p *pathNode, from, to int64) {
+// and the rest as unknown. after is what lay before from and before what began
+// at to, for the unknown stretches that reach them.
+func (n *noWriteAccount) readsIn(p *pathNode, from, to int64, after, before string) {
 	if to <= from {
 		return
 	}
-	left := n.reads.explain(from, to, func(r *ReadHold, ns int64) {
+	left := n.reads.explain(from, to, func(r *ReadHold, a, b int64) {
+		ns := b - a
 		n.named += ns
+		if n.bands != nil {
+			n.bands.add(a, b, timeNamed)
+		}
 		kind := n.byKind[r.Kind]
 		if kind == nil {
 			kind = &readAgg{kind: r.Kind}
@@ -260,6 +313,21 @@ func (n *noWriteAccount) readsIn(p *pathNode, from, to int64) {
 			n.byStack[r.Kind+"\x00"+key] = stack
 		}
 		stack.add(r, ns)
+	}, func(a, b int64) {
+		// An unexplained stretch lies after the end of a hold for reading
+		// unless it begins where the time to explain does, and ends where a
+		// hold for reading began unless it ends where that time does.
+		side := [2]string{afterRead, beforeRead}
+		if a == from {
+			side[0] = after
+		}
+		if b == to {
+			side[1] = before
+		}
+		n.unknownSides[side] += b - a
+		if n.bands != nil {
+			n.bands.add(a, b, kindOfSides(side))
+		}
 	})
 	n.unknown += left
 	n.unknownBy[beganBehind(p.via)] += left
@@ -282,6 +350,23 @@ func (n *noWriteAccount) print(o *out, noHold, readMin int64, top int) {
 	o.printf("    %-38s %10s %5.1f%%", "unknown", fmtDur(n.unknown), pct(n.unknown, noHold))
 	for _, k := range sortedKeysByValue(n.unknownBy) {
 		o.printf("      %-36s %10s %5.1f%%", k, fmtDur(n.unknownBy[k]), pct(n.unknownBy[k], noHold))
+	}
+	if n.unknown > 0 {
+		edge := ""
+		if n.windowed {
+			edge = " (a window's edge counts as the wait's)"
+		}
+		o.printf("    unknown, by what was recorded on either side of each stretch of it%s:", edge)
+		sides := make([][2]string, 0, len(n.unknownSides))
+		for side := range n.unknownSides {
+			sides = append(sides, side)
+		}
+		slices.SortFunc(sides, func(a, b [2]string) int {
+			return cmp.Or(cmpInt64(n.unknownSides[b], n.unknownSides[a]), cmp.Compare(a[0]+a[1], b[0]+b[1]))
+		})
+		for _, side := range sides {
+			o.printf("      after %-26s before %-26s %10s %5.1f%%", side[0], side[1], fmtDur(n.unknownSides[side]), pct(n.unknownSides[side], noHold))
+		}
 	}
 	o.printf("  by the length of the stretch no hold for writing covered, inside the wait (what share of each stretch's time was what):")
 	o.printf("    %-14s %9s %10s %6s | %7s %9s %8s", "length", "stretches", "time", "%", "named", "hand-off", "unknown")

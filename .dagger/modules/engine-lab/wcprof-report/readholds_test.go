@@ -78,6 +78,11 @@ func TestHoldsViewAccountsForTheTimeNoWriteHoldCovered(t *testing.T) {
 		"hand-off 5.00ms 11.1% 2 holds' hand-offs",
 		"unknown 9.00ms 20.0%",
 		"began behind readers 9.00ms 20.0%",
+		// 18-19 and 50-56 lie between the end of a read and a hand-off, 25-27
+		// between the end of a write hold and the start of a read.
+		"unknown, by what was recorded on either side of each stretch of it:",
+		"after a read ended before a hand-off began 7.00ms 15.6%",
+		"after a write hold ended before a read began 2.00ms 4.4%",
 		// Both stretches no hold for writing covered, 10-20 and 25-60, are 10ms
 		// or longer.
 		"10ms and over 2 45.00ms 100.0% | 68.9% 11.1% 20.0%",
@@ -108,6 +113,9 @@ func TestHoldsViewAccountsForTheWindowOnly(t *testing.T) {
 		"named reads 29.00ms 70.7%",
 		"hand-off 3.00ms 7.3% 2 holds' hand-offs",
 		"unknown 9.00ms 22.0%",
+		"unknown, by what was recorded on either side of each stretch of it (a window's edge counts as the wait's):",
+		"after a read ended before a hand-off began 7.00ms 17.1%",
+		"after a write hold ended before a read began 2.00ms 4.9%",
 		// The stretches inside the window are 12-20 (8ms: 6 read, 1 hand-off, 1
 		// unknown) and 25-58 (33ms: 23, 2 and 8).
 		"1ms to 10ms 1 8.00ms 19.5% | 75.0% 12.5% 12.5%",
@@ -152,26 +160,36 @@ func TestReadIndexExplainsFromTheHoldThatEndsLatest(t *testing.T) {
 	var got []part
 	// 50-60 is inside the long read and the late one; the long one ended
 	// later, so it explains all of it.
-	left := x.explain(50, 60, func(r *ReadHold, ns int64) { got = append(got, part{r.Kind, ns}) })
+	left := x.explain(50, 60, func(r *ReadHold, a, b int64) { got = append(got, part{r.Kind, b - a}) }, nil)
 	if left != 0 || len(got) != 1 || got[0] != (part{"long", 10}) {
 		t.Fatalf("50-60: got %v, %d left; want the long read for 10", got, left)
 	}
 	// 35-80: the long read ended latest (100) and began at 0, so it explains
 	// all 45.
 	got = nil
-	left = x.explain(35, 80, func(r *ReadHold, ns int64) { got = append(got, part{r.Kind, ns}) })
+	left = x.explain(35, 80, func(r *ReadHold, a, b int64) { got = append(got, part{r.Kind, b - a}) }, nil)
 	if left != 0 || len(got) != 1 || got[0] != (part{"long", 45}) {
 		t.Fatalf("35-80: got %v, %d left; want the long read for 45", got, left)
 	}
 	// Without the long read, 35-80 is the late read's 45-70, the short read
 	// 30-40 for its last 5ms, and 5ms (35-40 is explained, 40-45 and 70-80 not).
 	got = nil
-	left = newReadIndex(reads[1:]).explain(35, 80, func(r *ReadHold, ns int64) { got = append(got, part{r.Kind, ns}) })
+	var gaps [][2]int64
+	left = newReadIndex(reads[1:]).explain(35, 80, func(r *ReadHold, a, b int64) { got = append(got, part{r.Kind, b - a}) },
+		func(a, b int64) { gaps = append(gaps, [2]int64{a, b}) })
 	if left != 5+10 || len(got) != 2 || got[0] != (part{"late", 25}) || got[1] != (part{"short", 5}) {
 		t.Fatalf("35-80 without the long read: got %v, %d left; want the late read for 25 and the short one for 5, 15 left", got, left)
 	}
+	if len(gaps) != 2 || gaps[0] != [2]int64{70, 80} || gaps[1] != [2]int64{40, 45} {
+		t.Fatalf("35-80 without the long read: unexplained %v, want 70-80 and 40-45, latest first", gaps)
+	}
 	// Nothing overlaps 100-110.
-	left = x.explain(100, 110, func(r *ReadHold, ns int64) { t.Errorf("%+v explains time it doesn't overlap", r) })
+	gaps = nil
+	left = x.explain(100, 110, func(r *ReadHold, a, b int64) { t.Errorf("%+v explains time it doesn't overlap", r) },
+		func(a, b int64) { gaps = append(gaps, [2]int64{a, b}) })
+	if len(gaps) != 1 || gaps[0] != [2]int64{100, 110} {
+		t.Fatalf("100-110: unexplained %v, want all of it", gaps)
+	}
 	if left != 10 {
 		t.Fatalf("100-110: %d left, want 10", left)
 	}

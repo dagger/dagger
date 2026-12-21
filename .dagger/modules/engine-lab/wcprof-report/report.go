@@ -56,6 +56,10 @@ type Options struct {
 	// MinMS is the commits view's threshold: the commits that held the lock
 	// for at least this many ms are told apart by step (0 = all of them).
 	MinMS float64
+	// CPU, when set, is the CPU the engine used by interval between the
+	// samples of its cgroup, with which the holds view tells the time no hold
+	// for writing covered by the engine's use of CPUs.
+	CPU *cpuSeries
 }
 
 // Views lists the supported report views.

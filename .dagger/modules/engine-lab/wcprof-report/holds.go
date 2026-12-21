@@ -550,6 +550,17 @@ func holdsView(o *out, g *Graph, opts Options) error {
 	)
 	shape := noHoldShape{windowed: windowed}
 	account := newNoWriteAccount(g, lock)
+	account.windowed = windowed
+	if opts.CPU != nil {
+		account.bands = newBandAccount(opts.CPU)
+		for _, r := range roots {
+			a, b := r.Start, r.End
+			if windowed {
+				a, b = max(a, from), min(b, to)
+			}
+			account.bands.addPath(a, b)
+		}
+	}
 	for _, s := range segs {
 		shape.add(split, s)
 		account.add(split, s)
@@ -589,9 +600,19 @@ func holdsView(o *out, g *Graph, opts Options) error {
 		o.printf("")
 		shape.print(o, noHold)
 		account.print(o, noHold, g.Header.ReadHoldMinNS, opts.Top)
+		if account.bands != nil {
+			span := [2]int64{g.Start, g.End}
+			if windowed {
+				span = [2]int64{from, to}
+			}
+			account.bands.print(o, span, lock)
+		}
 	}
 	o.printf("")
 	printHandoffs(o, holds)
+	if opts.CPU != nil {
+		printHandoffBands(o, holds, opts.CPU)
+	}
 	printSchedLatencies(o, g.Header.SchedLatencies)
 
 	if a := kinds["publication"]; a != nil {

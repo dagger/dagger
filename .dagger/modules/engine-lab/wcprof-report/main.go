@@ -49,6 +49,8 @@ func main() {
 	flag.Float64Var(&opts.ToMS, "to", -1, "window view: end, ms from the dump's start (default: the op's end); holds view: with -from, only the time of the waits inside the window")
 	flag.StringVar(&opts.Lock, "lock", "", "holds view, critpath -holds: ident of the lock (default: dagql.egraph, the cache's graph lock)")
 	flag.BoolVar(&opts.Holds, "holds", false, "critpath view: split each wait on the lock by the kind of work of the holds it waited behind (see the holds view)")
+	cgroup := flag.String("cgroup", "", "holds view: the engine's cgroup file of the run (a line of counters a sample), to tell the time no hold for writing covered by the engine's CPU use")
+	cgroupField := flag.String("cgroup-field", defaultCPUField, "holds view with -cgroup: the counter, in microseconds, that is the engine's CPU use (engine_usec: the engine process; usage_usec: the whole container)")
 	flag.Float64Var(&opts.MinMS, "min", 10, "commits view: the step-by-step account is of the commits that held the lock at least this many ms")
 	flag.Usage = func() {
 		fmt.Fprintf(flag.CommandLine.Output(), "usage: wcprof-report [flags] <dump>\n")
@@ -77,6 +79,11 @@ func main() {
 	g, err := loadFile(flag.Arg(0))
 	if err != nil {
 		fatal(err)
+	}
+	if *cgroup != "" {
+		if opts.CPU, err = loadCPUFile(*cgroup, *cgroupField, g.Header.EpochUnixNano); err != nil {
+			fatal(err)
+		}
 	}
 	if *against != "" {
 		if opts.Against, err = loadFile(*against); err != nil {
@@ -119,6 +126,22 @@ func loadFile(path string) (*Graph, error) {
 		return nil, fmt.Errorf("%s: %w", path, err)
 	}
 	return g, nil
+}
+
+// loadCPUFile reads the cgroup file at path for a dump whose recorder began at
+// epoch, in unix nanoseconds.
+func loadCPUFile(path, field string, epoch int64) (*cpuSeries, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	c, err := parseCPUSeries(bufio.NewReaderSize(f, 1<<20), field)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", path, err)
+	}
+	c.epoch = epoch
+	return c, nil
 }
 
 func fatal(err error) {
