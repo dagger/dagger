@@ -131,7 +131,9 @@ The loop:
      keeps the holds no such op took (a waiter's handoff) apart, and lists
      the calls that published; for `part`, the step that took the lock
      (install, read on demand, prefetcher, capture) and the function that
-     took it; last, the stacks that kept paths waiting longest.
+     took it; last, the stacks that kept paths waiting longest. With `from`
+     and `to` (ms from the capture's start) the view reports only the time
+     of those waits inside that window, to ask what the lock was doing then.
    - `waits`: who blocks on what — waits by reason, by target (op class or
      resource such as a lock) and by waiter → target, with count, total,
      p50 and max. Filters select waiters. Calls waiting on their own

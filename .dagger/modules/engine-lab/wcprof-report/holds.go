@@ -102,11 +102,35 @@ const noWriteHold = "(no write hold)"
 type holdSplitter struct {
 	holds []*Hold
 	lock  string
+	// takes are the starts of each op's holds, in order.
+	takes map[uint64][]int64
 }
 
 func newHoldSplitter(g *Graph, lock string) *holdSplitter {
-	return &holdSplitter{holds: g.holdsOn(lock), lock: lock}
+	s := &holdSplitter{holds: g.holdsOn(lock), lock: lock, takes: map[uint64][]int64{}}
+	for _, h := range s.holds {
+		if h.TakerID != 0 {
+			s.takes[h.TakerID] = append(s.takes[h.TakerID], h.Start)
+		}
+	}
+	return s
 }
+
+// tookAsWaitEnded reports whether the op that waited took the lock for
+// writing as its wait ended: a hold of its own starts within the wait, or just
+// after it. A wait that ends without one was a wait for reading, or a wait for
+// writing whose hold the dump doesn't tie to the op (an op shared by
+// goroutines can be given a neighbor's hold).
+func (s *holdSplitter) tookAsWaitEnded(w *Wait) bool {
+	starts := s.takes[w.WaiterID]
+	i, _ := slices.BinarySearch(starts, w.Start)
+	return i < len(starts) && starts[i] <= w.End+holdStartSlack
+}
+
+// holdStartSlack is how long after its wait ended a writer's hold may start
+// and still be taken for the hold the wait led to. A hold starts as the
+// writer gets the lock, just before its wait is written down.
+const holdStartSlack = 10_000
 
 // isLockWait reports whether p is a segment of a critical path waiting on the
 // lock.
@@ -176,6 +200,151 @@ func (s *holdSplitter) lockWaitSegments(p *pathNode, into *[]*pathNode) {
 	}
 }
 
+// noHoldShape says more of the time no hold for writing covered, in the waits
+// that had some: where in its wait the time lay, who waited, and how long the
+// wait lasted on the path.
+type noHoldShape struct {
+	where [noHoldPlaces]int64
+	side  [2]int64 // a writer, a reader
+	// gaps are the gaps between two holds that a wait overlapped, by the hold
+	// before them, so that a gap that several waits crossed counts once.
+	gaps map[*Hold]int64
+	// length is, per bucket of the wait's length on the path, the waits that
+	// had time no hold covered and that time.
+	length [len(noHoldLengths)]struct {
+		waits int
+		ns    int64
+	}
+}
+
+const (
+	// The places in a wait the time no hold covered lies: before the first hold
+	// that overlaps the wait (readers, or a lock that was free), between two
+	// holds, after the last one (the lock was free and the waiter not yet
+	// running, or readers entered), or in a wait that overlaps no hold.
+	placeBefore = iota
+	placeBetween
+	placeAfter
+	placeWhole
+	noHoldPlaces
+)
+
+var noHoldPlaceNames = [noHoldPlaces]string{
+	placeBefore:  "before the wait's first hold",
+	placeBetween: "between its holds",
+	placeAfter:   "after its last hold",
+	placeWhole:   "in a wait that overlapped no hold",
+}
+
+// noHoldLengths are the buckets of a wait's length, each up to below.
+var noHoldLengths = [...]struct {
+	name  string
+	below int64
+}{
+	{"under 100µs", 100_000},
+	{"100µs to 1ms", 1_000_000},
+	{"1ms to 10ms", 10_000_000},
+	{"10ms and over", 1 << 62},
+}
+
+// gapLengths are the buckets of the length of a gap between two holds.
+var gapLengths = [...]struct {
+	name  string
+	below int64
+}{
+	{"under 10µs", 10_000},
+	{"10µs to 100µs", 100_000},
+	{"100µs to 1ms", 1_000_000},
+	{"1ms to 10ms", 10_000_000},
+	{"10ms and over", 1 << 62},
+}
+
+// add counts the time of the wait segment p that no hold for writing covered.
+func (n *noHoldShape) add(s *holdSplitter, p *pathNode) {
+	var covered, between, firstFrom int64
+	var prev *Hold
+	lastTo := int64(-1)
+	overlapping(s.holds, p.from, p.to, func(h *Hold, _ int64) {
+		from, to := max(p.from, h.Start), min(p.to, h.End)
+		if lastTo < 0 {
+			firstFrom = from
+		} else {
+			between += from - lastTo
+			if n.gaps == nil {
+				n.gaps = map[*Hold]int64{}
+			}
+			n.gaps[prev] = h.Start - prev.End
+		}
+		prev, lastTo = h, to
+		covered += to - from
+	})
+	rest := p.dur() - covered
+	if rest <= 0 {
+		return
+	}
+	if lastTo < 0 {
+		n.where[placeWhole] += rest
+	} else {
+		n.where[placeBefore] += firstFrom - p.from
+		n.where[placeBetween] += between
+		n.where[placeAfter] += p.to - lastTo
+	}
+	if s.tookAsWaitEnded(p.via) {
+		n.side[0] += rest
+	} else {
+		n.side[1] += rest
+	}
+	for i, l := range noHoldLengths {
+		if p.dur() < l.below {
+			n.length[i].waits++
+			n.length[i].ns += rest
+			break
+		}
+	}
+}
+
+func (n *noHoldShape) print(o *out, total int64) {
+	o.printf("  the time no hold for writing covered (%s), by where in the wait it lay:", fmtDur(total))
+	for i, name := range noHoldPlaceNames {
+		o.printf("    %-38s %10s %5.1f%%", name, fmtDur(n.where[i]), pct(n.where[i], total))
+	}
+	if len(n.gaps) > 0 {
+		gaps, holds := make([]int64, 0, len(n.gaps)), make([]int64, 0, len(n.gaps))
+		var sum int64
+		for h, gap := range n.gaps {
+			gaps, holds = append(gaps, gap), append(holds, h.Dur())
+			sum += gap
+		}
+		o.printf("    the %d distinct gaps between two holds: %s in all, p50 %s p99 %s max %s; the hold before each: p50 %s p99 %s max %s",
+			len(gaps), fmtDur(sum), fmtDur(quantile(slices.Clone(gaps), 0.5)), fmtDur(quantile(slices.Clone(gaps), 0.99)), fmtDur(slices.Max(gaps)),
+			fmtDur(quantile(slices.Clone(holds), 0.5)), fmtDur(quantile(slices.Clone(holds), 0.99)), fmtDur(slices.Max(holds)))
+		var byLength [len(gapLengths)]struct {
+			gaps int
+			ns   int64
+		}
+		for _, gap := range gaps {
+			for i, l := range gapLengths {
+				if gap < l.below {
+					byLength[i].gaps++
+					byLength[i].ns += gap
+					break
+				}
+			}
+		}
+		for i, l := range gapLengths {
+			o.printf("      gaps %-16s %8d gaps %10s %5.1f%%", l.name, byLength[i].gaps, fmtDur(byLength[i].ns), pct(byLength[i].ns, sum))
+		}
+	}
+	o.printf("  by who waited (a writer took the lock as its wait ended; a reader did not):")
+	for i, name := range [...]string{"a writer", "a reader"} {
+		o.printf("    %-38s %10s %5.1f%%", name, fmtDur(n.side[i]), pct(n.side[i], total))
+	}
+	o.printf("  by how long the wait lasted on the path:")
+	for i, l := range noHoldLengths {
+		o.printf("    %-38s %10s %5.1f%%  %d waits", l.name, fmtDur(n.length[i].ns), pct(n.length[i].ns, total), n.length[i].waits)
+	}
+}
+
 // holdKindAgg is what the holds of one kind of work amount to, over the whole
 // recording and over the critical paths' waits.
 type holdKindAgg struct {
@@ -205,9 +374,15 @@ func (a *holdKindAgg) onPathTotals() (total, most int64) {
 // then the time behind no hold for writing, by how the wait began (behind
 // readers, or the holder unknown or unrecorded). For publications it lists the
 // calls that published, and for parts the steps that took the lock. Last come
-// the stacks that kept paths waiting the longest.
+// the stacks that kept paths waiting the longest. Given a window (from and to),
+// it is all of the time of the waits inside it, and the holds it names are those
+// that kept a path waiting then.
 func holdsView(o *out, g *Graph, opts Options) error {
 	lock := cmp.Or(opts.Lock, graphLock)
+	from, to, windowed, err := holdsWindow(g, opts)
+	if err != nil {
+		return err
+	}
 	roots, err := critRoots(g, opts)
 	if err != nil {
 		return err
@@ -240,6 +415,21 @@ func holdsView(o *out, g *Graph, opts Options) error {
 	}
 	o.printf("critical paths of %d ops matching %s, %s summed; %d segments waiting on %s, %s (%.1f%% of the paths)",
 		len(roots), opts.Filter, fmtDur(total), len(segs), lock, fmtDur(segTotal), pct(segTotal, total))
+	if windowed {
+		var inside []*pathNode
+		var insideTotal int64
+		for _, s := range segs {
+			c := *s
+			c.from, c.to = max(s.from, from), min(s.to, to)
+			if c.to > c.from {
+				inside = append(inside, &c)
+				insideTotal += c.dur()
+			}
+		}
+		o.printf("window %s to %s (%s): %d of those segments overlap it, %s of their time lies inside it (%.1f%% of the %s the paths waited); the rest of the report is of that time",
+			g.fmtAt(from), g.fmtAt(to), fmtDur(to-from), len(inside), fmtDur(insideTotal), pct(insideTotal, segTotal), fmtDur(segTotal))
+		segs, segTotal = inside, insideTotal
+	}
 
 	kinds := map[string]*holdKindAgg{}
 	kindOf := func(k string) *holdKindAgg {
@@ -265,7 +455,9 @@ func holdsView(o *out, g *Graph, opts Options) error {
 		// waited behind it.
 		pathWait = map[*Hold]int64{}
 	)
+	var shape noHoldShape
 	for _, s := range segs {
+		shape.add(split, s)
 		split.split(s, func(h *Hold, ns int64) {
 			if h == nil {
 				noHold += ns
@@ -297,6 +489,10 @@ func holdsView(o *out, g *Graph, opts Options) error {
 	o.printf("  %-14s %10s %5.1f%%", noWriteHold, fmtDur(noHold), pct(noHold, segTotal))
 	for _, k := range sortedKeysByValue(noHoldBy) {
 		o.printf("    %-38s %10s %5.1f%%", k, fmtDur(noHoldBy[k]), pct(noHoldBy[k], segTotal))
+	}
+	if noHold > 0 {
+		o.printf("")
+		shape.print(o, noHold)
 	}
 
 	if a := kinds["publication"]; a != nil {
@@ -442,6 +638,22 @@ func holdsView(o *out, g *Graph, opts Options) error {
 		o.printf("  %10s %6d holds %10s held  %-11s %s", fmtDur(s.wait), s.holds, fmtDur(s.hold), s.kind, cmp.Or(s.key, "(no stack)"))
 	}
 	return nil
+}
+
+// holdsWindow is the window of the dump that opts bounds the holds view to:
+// the time of the paths' waits that lies in it is what the view reports. It
+// is given by from and to together, in ms from the dump's start, as the window
+// view's are; windowed is false when neither is given.
+func holdsWindow(g *Graph, opts Options) (from, to int64, windowed bool, err error) {
+	switch {
+	case opts.FromMS < 0 && opts.ToMS < 0, opts.FromMS == 0 && opts.ToMS == 0:
+		return 0, 0, false, nil
+	case opts.FromMS < 0 || opts.ToMS < 0:
+		return 0, 0, false, fmt.Errorf("the holds view's window needs both from and to (from %gms, to %gms)", opts.FromMS, opts.ToMS)
+	case opts.ToMS <= opts.FromMS:
+		return 0, 0, false, fmt.Errorf("the holds view's window is empty (from %gms, to %gms)", opts.FromMS, opts.ToMS)
+	}
+	return g.Start + int64(opts.FromMS*1e6), g.Start + int64(opts.ToMS*1e6), true, nil
 }
 
 // beganBehind says what held the lock when the wait w began, for the time of

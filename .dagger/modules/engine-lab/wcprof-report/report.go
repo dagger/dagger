@@ -41,7 +41,8 @@ type Options struct {
 	// Levels is how many ancestor classes the ancestors view keys on.
 	Levels int
 	// FromMS and ToMS bound the window view, in ms from the dump's start;
-	// negative means the op's own start or end.
+	// negative means the op's own start or end. The holds view takes both, or
+	// neither, and reports the time of the paths' waits inside them.
 	FromMS, ToMS float64
 	// Lock is the ident of the lock the holds view reports on, and that the
 	// critpath view splits the waits on when Holds is set ("" = the cache's

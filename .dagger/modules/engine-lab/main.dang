@@ -911,11 +911,13 @@ type EngineLab {
     """
     levels: Int! = 3,
     """
-    window: start, ms from the capture's start (-1 = the op's start).
+    window: start, ms from the capture's start (-1 = the op's start). holds:
+    with `to`, report only the time of the paths' waits inside the window.
     """
     from: Int! = -1,
     """
-    window: end, ms from the capture's start (-1 = the op's end).
+    window: end, ms from the capture's start (-1 = the op's end). holds: with
+    `from`, report only the time of the paths' waits inside the window.
     """
     to: Int! = -1,
     """

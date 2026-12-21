@@ -113,6 +113,97 @@ func TestHoldsView(t *testing.T) {
 	}
 }
 
+// The time no hold for writing covered is told apart by where in its wait it
+// lay, who waited and how long the wait was. The fixture has two waits on the
+// graph lock:
+//
+//	10-40   a writer's: holds 14-20 and 25-28 overlap it, and it took the lock
+//	        as it ended (a hold of its own from 40)
+//	70-72   a reader's: no hold overlaps it, and its op took none
+func TestHoldsViewShapesTheTimeBehindNoHold(t *testing.T) {
+	b := newDump(t)
+	b.op(1, 0, "session_phase", "session.serveQuery", "main", "ok", 0, 200)
+	b.call(2, 1, "Query.writer", "main", 0, 50)   // exec op 3
+	b.call(4, 1, "Query.reader", "main", 60, 100) // exec op 5
+	b.lockWaitBehind(3, "dagql.egraph", wcprof.HolderReaders, "other", 10, 40)
+	b.lockWaitBehind(5, "dagql.egraph", wcprof.HolderUnknown, "other", 70, 72)
+	b.hold(200, 20, "part", "dagql.egraph", "dagql.(*Cache).settlePart", 14, 20)
+	b.hold(201, 21, "part", "dagql.egraph", "dagql.(*Cache).settlePart", 25, 28)
+	b.hold(202, 3, "publication", "dagql.egraph", "dagql.(*Cache).initCompletedResult", 40, 41)
+	out := fields(report(t, b.graph(), Options{View: "holds", Op: 1}))
+	assertContains(t, out,
+		"(no write hold) 23.00ms 71.9%",
+		"the time no hold for writing covered (23.00ms), by where in the wait it lay:",
+		"before the wait's first hold 4.00ms 17.4%",
+		"between its holds 5.00ms 21.7%",
+		"after its last hold 12.00ms 52.2%",
+		"in a wait that overlapped no hold 2.00ms 8.7%",
+		// One gap between the two holds (20-25), 5ms, after a 6ms hold.
+		"the 1 distinct gaps between two holds: 5.00ms in all, p50 5.00ms p99 5.00ms max 5.00ms; the hold before each: p50 6.00ms p99 6.00ms max 6.00ms",
+		"gaps 1ms to 10ms 1 gaps 5.00ms 100.0%",
+		"gaps under 10µs 0 gaps 0ns 0.0%",
+		"a writer 21.00ms 91.3%",
+		"a reader 2.00ms 8.7%",
+		"under 100µs 0ns 0.0% 0 waits",
+		"100µs to 1ms 0ns 0.0% 0 waits",
+		"1ms to 10ms 2.00ms 8.7% 1 waits",
+		"10ms and over 21.00ms 91.3% 1 waits",
+	)
+}
+
+// With a window, the holds view reports the time of the waits inside it: a
+// wait that crosses the window's edge counts only the part inside, one outside
+// it not at all, and both edges are needed. In the fixture of the test above,
+// the window 15-30ms has 15ms of the writer's wait, with the 5ms of the hold
+// 14-20 and the 3ms of 25-28 inside it, and none of the reader's.
+func TestHoldsViewWindow(t *testing.T) {
+	b := newDump(t)
+	b.op(1, 0, "session_phase", "session.serveQuery", "main", "ok", 0, 200)
+	b.call(2, 1, "Query.writer", "main", 0, 50)   // exec op 3
+	b.call(4, 1, "Query.reader", "main", 60, 100) // exec op 5
+	b.lockWaitBehind(3, "dagql.egraph", wcprof.HolderReaders, "other", 10, 40)
+	b.lockWaitBehind(5, "dagql.egraph", wcprof.HolderUnknown, "other", 70, 72)
+	b.hold(200, 20, "part", "dagql.egraph", "dagql.(*Cache).settlePart", 14, 20)
+	b.hold(201, 21, "part", "dagql.egraph", "dagql.(*Cache).settlePart", 25, 28)
+	b.hold(202, 3, "publication", "dagql.egraph", "dagql.(*Cache).initCompletedResult", 40, 41)
+	g := b.graph()
+
+	out := fields(report(t, g, Options{View: "holds", Op: 1, FromMS: 15, ToMS: 30}))
+	assertContains(t, out,
+		"window +15.00ms to +30.00ms (15.00ms): 1 of those segments overlap it, 15.00ms of their time lies inside it (46.9% of the 32.00ms the paths waited)",
+		// The holds' own columns say what each kind held in the whole recording.
+		"part 8.00ms 53.3% | 2 9.00ms 6.00ms | 2 9.00ms 6.00ms",
+		"publication 0ns 0.0% | 0 0ns 0ns | 1 1.00ms 1.00ms",
+		"(no write hold) 7.00ms 46.7%",
+		"between its holds 5.00ms 71.4%",
+		"after its last hold 2.00ms 28.6%",
+		// A wait that began behind readers, 10ms before the window.
+		"began behind readers 7.00ms 46.7%",
+		"a writer 7.00ms 100.0%",
+	)
+
+	// No window is the whole wait, and the same as before the window existed.
+	whole := fields(report(t, g, Options{View: "holds", Op: 1, FromMS: -1, ToMS: -1}))
+	assertContains(t, whole, "2 segments waiting on dagql.egraph, 32.00ms")
+	if strings.Contains(whole, "window ") {
+		t.Errorf("a report with no window names one:\n%s", whole)
+	}
+	// A window beyond every wait has none of their time, and says so.
+	assertContains(t, fields(report(t, g, Options{View: "holds", Op: 1, FromMS: 150, ToMS: 180})),
+		"0 of those segments overlap it, 0ns of their time lies inside it (0.0% of the 32.00ms the paths waited)")
+
+	for name, opts := range map[string]Options{
+		"only from": {View: "holds", Op: 1, FromMS: 15, ToMS: -1},
+		"only to":   {View: "holds", Op: 1, FromMS: -1, ToMS: 30},
+		"empty":     {View: "holds", Op: 1, FromMS: 30, ToMS: 15},
+	} {
+		var buf strings.Builder
+		if err := Report(&buf, g, opts); err == nil || !strings.Contains(err.Error(), "window") {
+			t.Errorf("%s: got error %v, want one about the window", name, err)
+		}
+	}
+}
+
 // With -holds, critpath attributes a wait on the lock to the kind of work of
 // the holds it waited behind, and says so on the path.
 func TestCritpathSplitsLockWaitsByHold(t *testing.T) {

@@ -45,8 +45,8 @@ func main() {
 	label := flag.String("label", "", "regexp over each exec's command (argv joined by spaces) whose first submatch labels the op and the ancestors only it is under (e.g. '\\n# ([^\\n]+)\\n')")
 	flag.StringVar(&opts.By, "by", "class", "occupancy and compare views: group by class or label (needs -label)")
 	flag.IntVar(&opts.Levels, "levels", 3, "ancestors view: ancestor classes to key on")
-	flag.Float64Var(&opts.FromMS, "from", -1, "window view: start, ms from the dump's start (default: the op's start)")
-	flag.Float64Var(&opts.ToMS, "to", -1, "window view: end, ms from the dump's start (default: the op's end)")
+	flag.Float64Var(&opts.FromMS, "from", -1, "window view: start, ms from the dump's start (default: the op's start); holds view: with -to, only the time of the waits inside the window")
+	flag.Float64Var(&opts.ToMS, "to", -1, "window view: end, ms from the dump's start (default: the op's end); holds view: with -from, only the time of the waits inside the window")
 	flag.StringVar(&opts.Lock, "lock", "", "holds view, critpath -holds: ident of the lock (default: dagql.egraph, the cache's graph lock)")
 	flag.BoolVar(&opts.Holds, "holds", false, "critpath view: split each wait on the lock by the kind of work of the holds it waited behind (see the holds view)")
 	flag.Usage = func() {
