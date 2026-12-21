@@ -1019,7 +1019,14 @@ func TestCacheWaitOnARunLeavesTheGraphWhenItEnds(t *testing.T) {
 		afterStart = waitsOf(CurrentWaitNode(ctx))
 		return f.value(x, 1), nil
 	})
-	node := <-nodes
+	var node WaitNode
+	select {
+	case node = <-nodes:
+	case got := <-xDone:
+		t.Fatalf("the call of x ended before its callback ran: %v", got.err)
+	case <-time.After(10 * time.Second):
+		t.Fatal("timed out waiting for the callback of x to run")
+	}
 	require.Eventually(t, func() bool { return waitsOf(node) == 1 }, 5*time.Second, time.Millisecond, "the call of x did not join the run of y")
 	gate.release()
 	assert.NilError(t, f.receive(xDone, "the call of x").err)
