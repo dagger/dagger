@@ -13468,7 +13468,7 @@ pub struct LlmMessagesOpts {
 }
 #[derive(Builder, Debug, PartialEq)]
 pub struct LlmWithAutoCompactionOpts {
-    /// Trigger at this many occupied tokens, subject to model headroom. Omit to preserve the setting. Zero restores the default: 80% of the current window capped at 400,000 tokens, reserving room for output. Unknown windows require a positive threshold.
+    /// Trigger at this many occupied tokens, subject to model headroom. Omit to preserve the setting. Explicit zero or withoutAutoCompactionThreshold restores the default: 80% of the current window capped at 400,000 tokens, reserving room for output. Unknown windows require a positive threshold.
     #[builder(setter(into, strip_option), default)]
     pub threshold: Option<isize>,
 }
@@ -13733,6 +13733,15 @@ impl Llm {
         if let Some(threshold) = opts.threshold {
             query = query.arg("threshold", threshold);
         }
+        Llm {
+            proc: self.proc.clone(),
+            selection: query,
+            graphql_client: self.graphql_client.clone(),
+        }
+    }
+    /// Restore the model's default threshold without changing whether automatic compaction is enabled. Use this in SDKs that omit zero-valued options, including Go.
+    pub fn without_auto_compaction_threshold(&self) -> Llm {
+        let query = self.selection.select("withoutAutoCompactionThreshold");
         Llm {
             proc: self.proc.clone(),
             selection: query,

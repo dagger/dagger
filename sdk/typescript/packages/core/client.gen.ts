@@ -3097,7 +3097,7 @@ export type LLMStepOpts = {
 
 export type LLMWithAutoCompactionOpts = {
   /**
-   * Trigger at this many occupied tokens, subject to model headroom. Omit to preserve the setting. Zero restores the default: 80% of the current window capped at 400,000 tokens, reserving room for output. Unknown windows require a positive threshold.
+   * Trigger at this many occupied tokens, subject to model headroom. Omit to preserve the setting. Explicit zero or withoutAutoCompactionThreshold restores the default: 80% of the current window capped at 400,000 tokens, reserving room for output. Unknown windows require a positive threshold.
    */
   threshold?: number
 }
@@ -16482,7 +16482,7 @@ export class LLM extends BaseClient {
   /**
    * Configure automatic compaction before each step, including inside loops and spawned agents. Enabled by default.
    * @param enabled Whether to compact automatically.
-   * @param opts.threshold Trigger at this many occupied tokens, subject to model headroom. Omit to preserve the setting. Zero restores the default: 80% of the current window capped at 400,000 tokens, reserving room for output. Unknown windows require a positive threshold.
+   * @param opts.threshold Trigger at this many occupied tokens, subject to model headroom. Omit to preserve the setting. Explicit zero or withoutAutoCompactionThreshold restores the default: 80% of the current window capped at 400,000 tokens, reserving room for output. Unknown windows require a positive threshold.
    */
   withAutoCompaction = (enabled: boolean, opts?: LLMWithAutoCompactionOpts): LLM => {
 
@@ -16710,6 +16710,17 @@ export class LLM extends BaseClient {
     const ctx = this._ctx.select(
       "withWorkspace",
       { workspace },
+    )
+    return new LLM(ctx)
+  }
+
+  /**
+   * Restore the model's default threshold without changing whether automatic compaction is enabled. Use this in SDKs that omit zero-valued options, including Go.
+   */
+  withoutAutoCompactionThreshold = (): LLM => {
+
+    const ctx = this._ctx.select(
+      "withoutAutoCompactionThreshold",
     )
     return new LLM(ctx)
   }

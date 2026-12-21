@@ -5365,12 +5365,19 @@ type LLM implements Node & Syncer {
 
     """
     Trigger at this many occupied tokens, subject to model headroom. Omit to
-    preserve the setting. Zero restores the default: 80% of the current window
-    capped at 400,000 tokens, reserving room for output. Unknown windows require
-    a positive threshold.
+    preserve the setting. Explicit zero or withoutAutoCompactionThreshold
+    restores the default: 80% of the current window capped at 400,000 tokens,
+    reserving room for output. Unknown windows require a positive threshold.
     """
     threshold: Int
   ): LLM!
+
+  """
+  Restore the model's default threshold without changing whether automatic
+  compaction is enabled. Use this in SDKs that omit zero-valued options,
+  including Go.
+  """
+  withoutAutoCompactionThreshold: LLM!
 
   """
   Occupied token threshold for the current model with default output limits, or zero when disabled or unknown.

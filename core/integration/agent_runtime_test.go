@@ -655,6 +655,22 @@ func (AgentRuntimeSuite) TestCompaction(ctx context.Context, t *testctx.T) {
 	seed := dag.LLM(sdkcore.LLMOpts{Model: model}).
 		WithPrompt("old prompt").WithResponse(text("old reply")).
 		WithCompaction("old handoff").WithCompaction("current handoff")
+	// A recording has no catalog window. A custom threshold survives a
+	// toggle, but an explicit reset must restore the unknown-window default
+	// even in Go, where zero-valued optional arguments are omitted.
+	custom := seed.WithAutoCompaction(true, sdkcore.LLMWithAutoCompactionOpts{Threshold: 1234})
+	off := custom.WithAutoCompaction(false)
+	threshold, err := off.WithAutoCompaction(true).AutoCompactionThreshold(ctx)
+	require.NoError(t, err)
+	require.Equal(t, 1234, threshold)
+	reset := off.WithoutAutoCompactionThreshold()
+	enabled, err := reset.AutoCompactionEnabled(ctx)
+	require.NoError(t, err)
+	require.False(t, enabled)
+	threshold, err = reset.WithAutoCompaction(true).AutoCompactionThreshold(ctx)
+	require.NoError(t, err)
+	require.Zero(t, threshold)
+
 	pending, err := seed.HasPending(ctx)
 	require.NoError(t, err)
 	require.False(t, pending)

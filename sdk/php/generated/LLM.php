@@ -107,6 +107,15 @@ class LLM extends Client\AbstractObject implements Client\IdAble, Node, Syncer
     }
 
     /**
+     * Restore the model's default threshold without changing whether automatic compaction is enabled. Use this in SDKs that omit zero-valued options, including Go.
+     */
+    public function withoutAutoCompactionThreshold(): LLM
+    {
+        $innerQueryBuilder = new \Dagger\Client\QueryBuilder('withoutAutoCompactionThreshold');
+        return new \Dagger\LLM($this->client, $this->queryBuilderChain->chain($innerQueryBuilder));
+    }
+
+    /**
      * Occupied token threshold for the current model with default output limits, or zero when disabled or unknown.
      */
     public function autoCompactionThreshold(): int

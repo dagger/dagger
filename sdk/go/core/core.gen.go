@@ -15434,7 +15434,7 @@ func (r *LLM) Transcript(ctx context.Context) (string, error) {
 
 // LLMWithAutoCompactionOpts contains options for LLM.WithAutoCompaction
 type LLMWithAutoCompactionOpts struct {
-	// Trigger at this many occupied tokens, subject to model headroom. Omit to preserve the setting. Zero restores the default: 80% of the current window capped at 400,000 tokens, reserving room for output. Unknown windows require a positive threshold.
+	// Trigger at this many occupied tokens, subject to model headroom. Omit to preserve the setting. Explicit zero or withoutAutoCompactionThreshold restores the default: 80% of the current window capped at 400,000 tokens, reserving room for output. Unknown windows require a positive threshold.
 	Threshold int
 }
 
@@ -15745,6 +15745,16 @@ func (r *LLM) WithWorkspace(workspace *Workspace) *LLM {
 	assertNotNil("workspace", workspace)
 	q := r.query.Select("withWorkspace")
 	q = q.Arg("workspace", workspace)
+
+	return &LLM{
+		query:     q,
+		refetchID: r.refetchID,
+	}
+}
+
+// Restore the model's default threshold without changing whether automatic compaction is enabled. Use this in SDKs that omit zero-valued options, including Go.
+func (r *LLM) WithoutAutoCompactionThreshold() *LLM {
+	q := r.query.Select("withoutAutoCompactionThreshold")
 
 	return &LLM{
 		query:     q,

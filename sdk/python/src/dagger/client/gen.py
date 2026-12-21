@@ -13882,8 +13882,9 @@ class LLM(Type):
             Whether to compact automatically.
         threshold:
             Trigger at this many occupied tokens, subject to model headroom.
-            Omit to preserve the setting. Zero restores the default: 80% of
-            the current window capped at 400,000 tokens, reserving room for
+            Omit to preserve the setting. Explicit zero or
+            withoutAutoCompactionThreshold restores the default: 80% of the
+            current window capped at 400,000 tokens, reserving room for
             output. Unknown windows require a positive threshold.
         """
         _args = [
@@ -14232,6 +14233,15 @@ class LLM(Type):
             Arg("workspace", workspace),
         ]
         _ctx = self._select("withWorkspace", _args)
+        return LLM(_ctx)
+
+    def without_auto_compaction_threshold(self) -> Self:
+        """Restore the model's default threshold without changing whether
+        automatic compaction is enabled. Use this in SDKs that omit zero-
+        valued options, including Go.
+        """
+        _args: list[Arg] = []
+        _ctx = self._select("withoutAutoCompactionThreshold", _args)
         return LLM(_ctx)
 
     def without_message_history(self) -> Self:

@@ -149,8 +149,12 @@ func (s llmSchema) Install(srv *dagql.Server) {
 			Doc("Configure automatic compaction before each step, including inside loops and spawned agents. Enabled by default.").
 			Args(
 				dagql.Arg("enabled").Doc("Whether to compact automatically."),
-				dagql.Arg("threshold").Doc("Trigger at this many occupied tokens, subject to model headroom. Omit to preserve the setting. Zero restores the default: 80% of the current window capped at 400,000 tokens, reserving room for output. Unknown windows require a positive threshold."),
+				dagql.Arg("threshold").Doc("Trigger at this many occupied tokens, subject to model headroom. Omit to preserve the setting. Explicit zero or withoutAutoCompactionThreshold restores the default: 80% of the current window capped at 400,000 tokens, reserving room for output. Unknown windows require a positive threshold."),
 			),
+		dagql.Func("withoutAutoCompactionThreshold", func(_ context.Context, llm *core.LLM, _ struct{}) (*core.LLM, error) {
+			return llm.WithAutoCompaction(llm.AutoCompactionEnabled(), new(int64))
+		}).View(AfterVersion(core.LLMCompactionVersion)).
+			Doc("Restore the model's default threshold without changing whether automatic compaction is enabled. Use this in SDKs that omit zero-valued options, including Go."),
 		dagql.Func("autoCompactionThreshold", func(ctx context.Context, llm *core.LLM, _ struct{}) (int64, error) {
 			return llm.AutoCompactionThreshold(ctx)
 		}).WithInput(llmSessionInput).View(AfterVersion(core.LLMCompactionVersion)).

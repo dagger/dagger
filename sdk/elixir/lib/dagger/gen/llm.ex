@@ -727,6 +727,20 @@ defmodule Dagger.LLM do
   end
 
   @doc """
+  Restore the model's default threshold without changing whether automatic compaction is enabled. Use this in SDKs that omit zero-valued options, including Go.
+  """
+  @spec without_auto_compaction_threshold(t()) :: Dagger.LLM.t()
+  def without_auto_compaction_threshold(%__MODULE__{} = llm) do
+    query_builder =
+      llm.query_builder |> QB.select("withoutAutoCompactionThreshold")
+
+    %Dagger.LLM{
+      query_builder: query_builder,
+      client: llm.client
+    }
+  end
+
+  @doc """
   Clear the message history, keeping only the system prompts.
   """
   @spec without_message_history(t()) :: Dagger.LLM.t()
