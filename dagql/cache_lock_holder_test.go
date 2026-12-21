@@ -130,7 +130,7 @@ func TestExportCaptureNamesItsHolder(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, release(opCtx))
 
-	requireTakesNamed(t, takers(), op.ID(), "holdTransferClosure", "Release", "HoldEntry")
+	requireTakesNamed(t, takers(), op.ID(), "holdTransferClosure", "releaseResults", "HoldEntry")
 }
 
 // TestExportCaptureRecordsItsLockWaitOnce: a capture that waits for the
