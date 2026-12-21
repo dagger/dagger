@@ -36,6 +36,31 @@ func PackWaiters(m SnapshotManager, id digest.Digest) int {
 	return n
 }
 
+// JoinsPackRoundAfterItsLast reports whether a download of blob, a member of
+// the pack id, joins a round when m's queue for the pack is as the end of a
+// round leaves it: there, and with no round, until the goroutine that runs it
+// takes the packs' lock to delete it. No goroutine runs the queue here.
+func JoinsPackRoundAfterItsLast(ctx context.Context, m SnapshotManager, id digest.Digest, provider PackProvider, blob digest.Digest) bool {
+	cm := m.(*snapshotManager)
+	ps := &cm.packs
+	ps.mu.Lock()
+	if ps.queues == nil {
+		ps.queues = map[digest.Digest]*packQueue{}
+		ps.slots = make(chan struct{}, packReads)
+	}
+	ps.queues[id] = &packQueue{}
+	ps.mu.Unlock()
+	w := cm.joinPackRound(ctx, id, provider, blob, nil, nil)
+	ps.mu.Lock()
+	delete(ps.queues, id)
+	ps.mu.Unlock()
+	if w == nil {
+		return false
+	}
+	w.round.cancel(nil)
+	return true
+}
+
 // PackRoundReadsWhole reports whether m's round that reads the pack id has
 // begun to read it whole, which it does once it has claimed its imports, even
 // if it waits for a slot to open the pack.
