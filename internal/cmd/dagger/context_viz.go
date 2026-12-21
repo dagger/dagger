@@ -52,6 +52,8 @@ const contextVizQuery = `query ContextViz($id: ID!) {
       model
       provider
       contextWindow
+      autoCompactionEnabled
+      autoCompactionThreshold
       contextTokens
       tools
       skills {
@@ -83,7 +85,8 @@ const contextVizQuery = `query ContextViz($id: ID!) {
 // vizConversation is the raw engine snapshot the classifier consumes.
 type vizConversation struct {
 	Agent         string
-	AutoCompact   bool
+	AutoCompact   bool         `json:"autoCompactionEnabled"`
+	Threshold     int          `json:"autoCompactionThreshold"`
 	Model         string       `json:"model"`
 	Provider      string       `json:"provider"`
 	ContextWindow *int         `json:"contextWindow"`
@@ -408,8 +411,8 @@ func buildContextVizSnapshot(conv *vizConversation) *contextVizSnapshot {
 	if conv.ContextWindow != nil {
 		snap.ContextWindow = *conv.ContextWindow
 	}
-	if conv.AutoCompact {
-		snap.ReserveTokens = autoCompactReserveTokens
+	if conv.AutoCompact && conv.Threshold > 0 {
+		snap.ReserveTokens = max(0, snap.ContextWindow-max(conv.ContextTokens, conv.Threshold))
 	}
 
 	addItem := func(item vizItem) int {
@@ -452,7 +455,7 @@ func buildContextVizSnapshot(conv *vizConversation) *contextVizSnapshot {
 				switch msg.Role {
 				case "SYSTEM":
 					item.Category = vizCatSystem
-				case "ASSISTANT":
+				case "ASSISTANT", "SUMMARY":
 					item.Category = vizCatAssistant
 				default:
 					item.Category = vizCatUser
@@ -653,7 +656,6 @@ func (s *LLMSession) fetchContextVizConversation(ctx context.Context) (*vizConve
 	}
 	conv := res.Node
 	conv.Agent = target.Name()
-	conv.AutoCompact = target.ShouldAutocompact()
 	return &conv, nil
 }
 

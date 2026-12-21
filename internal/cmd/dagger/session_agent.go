@@ -237,12 +237,8 @@ type sessionAgent struct {
 	// rather than race the first one's writes to the host checkout.
 	syncOpL sync.Mutex
 
-	// prevContextTokens is the cumulative prompt-token total (input + cache
-	// reads + cache writes) observed after the previous turn, and
-	// prevStepContext is that turn's own prompt size. Together they drive the
-	// per-turn context growth shown in --debug mode (see reportContextUsage).
-	prevContextTokens int
-	prevStepContext   int
+	// Active context after the last turn, for --debug growth reporting.
+	prevStepContext int
 
 	// references tracks the host paths the user has attached with @ this
 	// conversation (see attachReferences). They are mounted read-only in the
@@ -355,17 +351,24 @@ func (a *sessionAgent) ShouldAutocompact() bool {
 }
 
 func (a *sessionAgent) ToggleAutocompact() {
-	a.autoCompactL.Lock()
-	a.autoCompact = !a.autoCompact
-	a.autoCompactL.Unlock()
-	// Refresh the status line so its "(auto)" tag reflects the new state.
-	// Done after releasing autoCompactL, since updateStatusLine reads it back
-	// via ShouldAutocompact.
-	if a.llm != nil {
-		if err := a.updateStatusLine(a.llm); err != nil {
-			slog.Error("failed to update status line after toggling auto-compact", "error", err)
+	// Read the actual policy under the boundary lease: attached or restored
+	// agents may already have overridden it. The local flag is UI-only.
+	var enabled bool
+	err := a.editAtBoundary(a.session.plumbingCtx, "toggle automatic compaction", func(ctx context.Context, llm *core.LLM) (*core.LLM, error) {
+		current, err := llm.AutoCompactionEnabled(ctx)
+		if err != nil {
+			return nil, err
 		}
+		enabled = !current
+		return llm.WithAutoCompaction(enabled), nil
+	})
+	if err != nil {
+		slog.Error("failed to toggle auto-compact", "error", err)
+		return
 	}
+	a.autoCompactL.Lock()
+	a.autoCompact = enabled
+	a.autoCompactL.Unlock()
 }
 
 func (a *sessionAgent) lastSynced() *core.Workspace {
@@ -560,10 +563,9 @@ func (a *sessionAgent) dropAgent() {
 // conversation interruptible and its turn able to absorb submitted messages.
 //
 // It is called at the START of a submit, not when the response opens: sending
-// the prompt takes engine round-trips (compaction, spawn, send), and a message
-// typed during that window must join THIS turn rather than open a rival one --
-// a rival submit would re-run attachReferences and auto-compaction, either of
-// which can replace the LLM wholesale and so stop the runtime mid-turn.
+// the prompt takes engine round-trips (spawn, send), and a message typed
+// during that window must join THIS turn rather than open a rival one and
+// re-run attachReferences, which can replace the LLM mid-turn.
 func (a *sessionAgent) beginTurn(cancel context.CancelCauseFunc) {
 	a.turnL.Lock()
 	a.turnCancel = cancel
@@ -777,7 +779,9 @@ func (a *sessionAgent) settleTurn(ctx context.Context) error {
 // engine preserves any active turn and resumes its existing work after commit;
 // idle/paused agents remain idle/paused and no user message is injected.
 func (a *sessionAgent) CompactInPlace(ctx context.Context) error {
-	return a.editAtBoundary(ctx, "compact agent conversation", compactLLM)
+	return a.editAtBoundary(ctx, "compact agent conversation", func(ctx context.Context, llm *core.LLM) (*core.LLM, error) {
+		return llm.Compact().Sync(ctx)
+	})
 }
 
 // Branch replaces the conversation with an earlier state of it (target), IN
@@ -923,20 +927,6 @@ func (a *sessionAgent) WithPromptInput(ctx context.Context, input idtui.PromptIn
 	a.model = resolvedModel
 	a.llmL.Unlock()
 
-	// Check if we need to compact before adding the prompt.
-	compacted, err := a.maybeAutoCompact(ctx)
-	if err != nil {
-		return fmt.Errorf("auto-compact: %w", err)
-	}
-	if compacted != a.llm {
-		// Compaction rebuilt the conversation: that is a wholesale
-		// replacement (different value digest), so reseed the agent with it
-		// in place before prompting it below.
-		if err := a.updateLLM(compacted); err != nil {
-			return err
-		}
-	}
-
 	rt, err := a.currentAgent(ctx)
 	if err != nil {
 		return err
@@ -1009,8 +999,7 @@ func (a *sessionAgent) WithPromptInput(ctx context.Context, input idtui.PromptIn
 // bound runtime adopts the new conversation in place (Agent.reseed), keeping
 // its identity, roster entry, and mailbox -- whether this session spawned it
 // or attached to it. Every caller is an operation on the conversation the
-// user is driving (/compact, branch, .clear, .model, auto-compaction of the
-// turn they submitted, ...), so swapping it out from under them would be the
+// user is driving (branch, .clear, ...), so swapping it out from under them would be the
 // surprise: detaching instead left the conversation mapped to no roster entry
 // and the next prompt spawned a same-named duplicate.
 //
@@ -1077,40 +1066,16 @@ func (a *sessionAgent) adoptLLM(llm *core.LLM, model modelSelection) {
 	a.scheduleUIRefresh()
 }
 
-// reportContextUsage emits a --debug span showing this turn's context size (the
-// full prompt sent to the model) and how much it grew since the previous turn,
-// so context spikes (e.g. a tool dumping a huge result) are visible between
-// turns. LLM.TokenUsage is cumulative over the message history, so its change
-// since the previous turn is this turn's own prompt growth. Compaction resets
-// the history (WithoutMessageHistory), dropping the cumulative total; a drop is
-// treated as a fresh baseline rather than negative growth.
+// Report active occupancy, not the cost of every request in the turn.
 func (a *sessionAgent) reportContextUsage(ctx context.Context, llm *core.LLM) {
 	if !debugFlag {
 		return
 	}
-	plumbing := a.session.plumbingCtx
-	usage := llm.TokenUsage()
-	input, err := usage.InputTokens(plumbing)
+	stepContext, err := llm.ContextTokens(a.session.plumbingCtx)
 	if err != nil {
 		return
-	}
-	cacheReads, err := usage.CachedTokenReads(plumbing)
-	if err != nil {
-		return
-	}
-	cacheWrites, err := usage.CachedTokenWrites(plumbing)
-	if err != nil {
-		return
-	}
-
-	cumulative := input + cacheReads + cacheWrites
-	stepContext := cumulative - a.prevContextTokens
-	if stepContext < 0 {
-		// Compaction reset the cumulative total; this step is the new baseline.
-		stepContext = cumulative
 	}
 	growth := stepContext - a.prevStepContext
-	a.prevContextTokens = cumulative
 	a.prevStepContext = stepContext
 
 	_, span := Tracer().Start(ctx, fmt.Sprintf("context %s tokens (%s)",
@@ -1140,6 +1105,11 @@ func (a *sessionAgent) updateStatusLine(llm *core.LLM) error {
 		return err
 	}
 
+	if enabled, err := llm.AutoCompactionEnabled(plumbing); err == nil {
+		a.autoCompactL.Lock()
+		a.autoCompact = enabled
+		a.autoCompactL.Unlock()
+	}
 	_, selectedModel := a.llmSnapshot()
 	statusData := idtui.StatusLineData{
 		Model:             selectedModel.Model,
@@ -1433,41 +1403,6 @@ func (a *sessionAgent) ResetWorkspace(ctx context.Context) (rerr error) {
 	return nil
 }
 
-const autoCompactReserveTokens = 16_384
-
-// maybeAutoCompact checks whether the current context is inside the response
-// reserve and automatically compacts if so.
-func (a *sessionAgent) maybeAutoCompact(ctx context.Context) (_ *core.LLM, rerr error) {
-	if !a.ShouldAutocompact() {
-		return a.llm, nil
-	}
-
-	contextTokens, err := a.llm.ContextTokens(a.session.plumbingCtx)
-	if err != nil {
-		return nil, err
-	}
-
-	// The engine reports the model's context window (shared catwalk catalog);
-	// 0 means uncatalogued/local, so we can't determine a threshold — skip.
-	contextWindow, err := a.llm.ContextWindow(a.session.plumbingCtx)
-	if err != nil || contextWindow <= 0 {
-		return a.llm, nil
-	}
-
-	threshold := contextWindow - autoCompactReserveTokens
-	if threshold <= 0 {
-		threshold = int(float64(contextWindow) * 0.80)
-	}
-
-	if contextTokens > threshold {
-		ctx, span := Tracer().Start(ctx, "auto-compacting LLM history", telemetry.Reveal())
-		defer telemetry.EndWithCause(span, &rerr)
-		return a.Compact(ctx)
-	}
-
-	return a.llm, nil
-}
-
 // Clear resets the conversation to its base LLM, dropping history and
 // references.
 //
@@ -1505,33 +1440,6 @@ func (a *sessionAgent) Clear(ctx context.Context) error {
 	a.tunnels = nil
 	a.updateReferencesPreview()
 	return nil
-}
-
-func (a *sessionAgent) Compact(ctx context.Context) (*core.LLM, error) {
-	llm, _ := a.llmSnapshot()
-	return compactLLM(ctx, llm)
-}
-
-func compactLLM(ctx context.Context, llm *core.LLM) (_ *core.LLM, rerr error) {
-	ctx, span := Tracer().Start(ctx, "compact", telemetry.Internal(), telemetry.Encapsulate())
-	defer telemetry.EndWithCause(span, &rerr)
-
-	compactedPrompt, err := llm.
-		WithoutSystemPrompts().
-		WithSystemPrompt("You are a helpful AI assistant tasked with summarizing conversations.").
-		WithPrompt(compactPrompt).
-		Loop().
-		LastReply(ctx)
-	if err != nil {
-		return nil, err
-	}
-
-	return llm.
-		WithoutMessageHistory().
-		WithPrompt(fmt.Sprintf(
-			"This session is being continued from a previous conversation that ran out of context. The conversation is summarized below:\n\n%s",
-			compactedPrompt,
-		)), nil
 }
 
 func (a *sessionAgent) History(ctx context.Context) error {

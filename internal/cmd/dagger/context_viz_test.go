@@ -186,6 +186,7 @@ func TestBuildContextVizSnapshotCalibration(t *testing.T) {
 	conv := &vizConversation{
 		Agent:         "interactive",
 		AutoCompact:   true,
+		Threshold:     400_000,
 		Model:         "claude-fable-5",
 		Provider:      "anthropic",
 		ContextWindow: vizWindow(1000000),
@@ -223,6 +224,8 @@ func TestBuildContextVizSnapshotCalibration(t *testing.T) {
 	}
 
 	snap := buildContextVizSnapshot(conv)
+
+	assert.Equal(t, 600_000, snap.ReserveTokens)
 
 	// Window raw estimates: tools 10 + system 100 + user 50 = 160. The call
 	// measured 2000 occupied, of which 60 is the response's own output, so
