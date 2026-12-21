@@ -654,7 +654,7 @@ func (s *workspaceSchema) Install(srv *dagql.Server) {
 		dagql.NodeFunc("__repository", s.workspaceGitRepository).
 			Doc("(Internal-only) The git repository backing this workspace git state.",
 				"With commits, the repository of a local checkout is scoped: it holds the trees of the checkout's HEAD and of those commits, and none of their history. A partial clone then fetches only the blobs of those trees.",
-				"Reading anything else of its history fails, so a caller that reads commits it did not name must leave commits unset.").
+				"A scoped repository reads any other part of its history, such as its tags, a log or another commit, from the repository of the checkout of the session that reads it, which this field returns without commits, when a read first needs it.").
 			Args(
 				dagql.Arg("commits").Doc("Full names of the commits, besides HEAD, whose trees the repository holds: sorted, without repeats. Empty for HEAD's tree alone. Unset for the whole repository."),
 			),
@@ -4584,7 +4584,7 @@ func (s *workspaceSchema) materializeWorkspaceGitUncommitted(
 	} else if err != nil {
 		return nil, err
 	}
-	return &core.LocalGitRepository{Directory: dirty, Committed: clean}, nil
+	return &core.LocalGitRepository{Directory: dirty, Committed: clean, Scoped: scoped}, nil
 }
 
 // scopedHeadCheckout is the retained checkout of HEAD for a scoped repository:

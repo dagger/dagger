@@ -56,6 +56,19 @@ type LocalGitRepository struct {
 	// contributes objects to this storage and is never a donor: it is the
 	// same capability the caller already held, retained for name resolution.
 	Upstream dagql.ObjectResult[*GitRepository]
+	// Scoped is set when Directory holds the trees of HEAD and of a few named
+	// commits, and none of their history (see Host.__gitTrees). The checkout it
+	// was read from holds all of it, and a read of the history is answered from
+	// that checkout's repository, never from this storage (see
+	// scopedFullHistory).
+	Scoped bool
+
+	// complete is the repository of the checkout of the session completeSession,
+	// read once for that session, under completeMu. This repository is shared
+	// by sessions, so a session other than completeSession reads its own.
+	completeMu      sync.Mutex
+	complete        *LocalGitRepository
+	completeSession string
 
 	// shallow is ShallowBoundary, read once: Directory doesn't change.
 	shallowMu     sync.Mutex
@@ -202,7 +215,7 @@ func (repo *LocalGitRepository) Remote(ctx context.Context) (*gitutil.Remote, er
 // complete history and retry; ambiguity and other local errors are final.
 func (repo *LocalGitRepository) ResolveShortSHA(ctx context.Context, prefix string) (string, error) {
 	sha, err := repo.resolveShortSHA(ctx, prefix)
-	if err == nil || repo.HistorySource.Self() == nil || !errors.Is(err, gitutil.ErrShortSHANotFound) {
+	if err == nil || !repo.partialHistory() || !errors.Is(err, gitutil.ErrShortSHANotFound) {
 		return sha, err
 	}
 	complete, herr := repo.fullHistory(ctx)
@@ -446,7 +459,7 @@ func withTemporaryGitIndex(idx io.Reader, tmp *os.File, run func(string) error) 
 func (repo *LocalGitRepository) mount(ctx context.Context, depth int, includeTags bool, refs []GitRefBackend, fn func(context.Context, *gitutil.GitCLI) error) error {
 	// A nil refs list is a raw-storage request (identity, staging, validation).
 	// Bundle/push/export callers explicitly request refs and complete history.
-	if len(refs) > 0 && repo.HistorySource.Self() != nil {
+	if len(refs) > 0 && repo.partialHistory() {
 		complete, err := repo.fullHistory(ctx)
 		if err != nil {
 			return err

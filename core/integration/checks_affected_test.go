@@ -768,6 +768,147 @@ echo "== uncommitted list"; cat /tmp/uncommitted.out
 	require.NotContains(t, uncommitted, "verifyApp")
 }
 
+// --since gives the engine the trees of HEAD and of the merge base, and none of
+// the history between them (see TestPartialClone). A module that is given the
+// repository, or the workspace, may read more of the history than that: the
+// tags of the checkout, and the commits before HEAD. Those reads are answered
+// from the checkout's whole repository, which the client packs when a module
+// first asks, so that the checks affected are those of a complete repository.
+//
+// The workspace given by a URL is the oracle: its repository is complete.
+func (ChecksAffectedSuite) TestHistoryOfScopedRepository(ctx context.Context, t *testctx.T) {
+	c := connect(ctx, t)
+	tomlOf := func(name string) string {
+		return "name = \"" + name + "\"\nengineVersion = \"v1.0.0-beta.20\"\n[runtime]\nsource = \"dang\"\n"
+	}
+	// A module that is given a repository or a workspace, and exposes what it
+	// read of the history: the release tag of the commit HEAD is at, and the
+	// commit before it.
+	modules := map[string]string{
+		"taggedrepo": `type Taggedrepo {
+  pub tagged: Boolean!
+  new(repo: GitRepository! @defaultPath(path: "/")) {
+    self.tagged = repo.commit(repo.head.commit).releaseTag != null
+    self
+  }
+  """Reads a release tag of the pinned commit through the repository."""
+  pub verifyRepoTag: Void @check { tagged; null }
+}`,
+		"taggedws": `type Taggedws {
+  pub tagged: Boolean!
+  new(ws: Workspace!) {
+    self.tagged = ws.git.head.asRepository.commit(ws.git.head.commit).releaseTag != null
+    self
+  }
+  """Reads a release tag of HEAD through the workspace."""
+  pub verifyWsTag: Void @check { tagged; null }
+}`,
+		"histrepo": `type Histrepo {
+  pub previous: String!
+  new(repo: GitRepository! @defaultPath(path: "/")) {
+    self.previous = repo.ref("HEAD~1").commit
+    self
+  }
+  """Reads the commit before HEAD through the repository."""
+  pub verifyRepoPrevious: Void @check { previous; null }
+}`,
+		// Reads HEAD alone: the trees the engine already has.
+		"headrepo": `type Headrepo {
+  pub head: String!
+  new(repo: GitRepository! @defaultPath(path: "/")) {
+    self.head = repo.head.commit
+    self
+  }
+  """Reads HEAD through the repository."""
+  pub verifyHead: Void @check { head; null }
+}`,
+	}
+	// feature changes a file on top of main, and HEAD is tagged.
+	workspace := func(names ...string) *core.Container {
+		toml := "[modules.app]\nsource = \"./app\"\nsettings.greeting = \"hello\"\n\n[modules.docs]\nsource = \"./docs-module\"\n"
+		ctr := affectedWorkspace(t, c)
+		for _, name := range names {
+			toml += "\n[modules." + name + "]\nsource = \"./" + name + "\"\n"
+			ctr = ctr.
+				WithNewFile(name+"/dagger-module.toml", tomlOf(name)).
+				WithNewFile(name+"/main.dang", modules[name])
+		}
+		return ctr.
+			WithNewFile("dagger.toml", toml).
+			WithExec([]string{"git", "add", "."}).
+			WithExec([]string{"git", "commit", "-qm", "modules"}).
+			WithExec([]string{"git", "checkout", "-q", "-b", "feature"}).
+			WithNewFile("src/a.txt", "changed").
+			WithExec([]string{"git", "commit", "-qam", "src"}).
+			WithExec([]string{"git", "tag", "v1.0.0"})
+	}
+	// Every call of the client's git is logged, to tell what it packed.
+	logGit := func(ctx context.Context, ctr *core.Container) *core.Container {
+		path, err := ctr.EnvVariable(ctx, "PATH")
+		require.NoError(t, err)
+		return ctr.
+			WithNewFile("/shim/git", "#!/bin/sh\necho \"$*\" >> /var/log/git-calls.log\nexec /usr/bin/git \"$@\"\n", core.ContainerWithNewFileOpts{Permissions: 0o755}).
+			WithEnvVariable("PATH", "/shim:"+path)
+	}
+	// packs counts the client's calls of git that pack the whole history of
+	// the checkout, and those that pack the trees of a few commits.
+	packs := func(ctx context.Context, ctr *core.Container) (history, trees int) {
+		calls, err := ctr.WithExec([]string{"cat", "/var/log/git-calls.log"}).Stdout(ctx)
+		require.NoError(t, err)
+		for _, call := range strings.Split(calls, "\n") {
+			// Git's own options may come before the command.
+			switch call = " " + call + " "; {
+			case strings.Contains(call, " bundle create "):
+				history++
+			case strings.Contains(call, " pack-objects "):
+				trees++
+			}
+		}
+		return history, trees
+	}
+
+	t.Run("a module that reads history", func(ctx context.Context, t *testctx.T) {
+		names := []string{"taggedrepo", "taggedws", "histrepo"}
+		local := logGit(ctx, workspace(names...)).With(daggerNonNestedExec("check", "-l", "--since=main"))
+		localOut, err := local.Stdout(ctx)
+		require.NoError(t, err)
+		t.Logf("dagger check -l --since=main\n%s", localOut)
+
+		remote := workspaceSelectionRemoteRepo(ctx, t, c, makeGitDir(c, workspace(names...).Directory("/work"), "feature"))
+		caller := core.NewQuery(c).Container().From(alpineImage).
+			WithMountedFile(testCLIBinPath, daggerCliFile(t, c)).
+			WithEnvVariable("_EXPERIMENTAL_DAGGER_CLI_BIN", testCLIBinPath).
+			With(nonNestedDevEngine(c)).
+			WithWorkdir("/caller")
+		urlOut, err := caller.With(daggerNonNestedExec("-W", remote+"#feature", "check", "-l", "--since=main")).Stdout(ctx)
+		require.NoError(t, err)
+		t.Logf("dagger -W <url> check -l --since=main\n%s", urlOut)
+
+		// The tag and the earlier commit are what the oracle reads.
+		for _, check := range []string{"verifyRepoTag", "verifyWsTag", "verifyRepoPrevious"} {
+			require.Contains(t, urlOut, check)
+			require.Contains(t, localOut, check)
+		}
+		require.Equal(t, urlOut, localOut)
+
+		history, trees := packs(ctx, local)
+		require.Positive(t, trees, "the trees of HEAD and the merge base are packed first")
+		require.Positive(t, history, "and the history when a module reads it")
+	})
+
+	t.Run("no module reads history", func(ctx context.Context, t *testctx.T) {
+		local := logGit(ctx, workspace("headrepo")).With(daggerNonNestedExec("check", "-l", "--since=main"))
+		out, err := local.Stdout(ctx)
+		require.NoError(t, err)
+		t.Logf("dagger check -l --since=main\n%s", out)
+		require.Contains(t, out, "verifyHead")
+
+		history, trees := packs(ctx, local)
+		require.Positive(t, trees)
+		require.Zero(t, history, "the history of the checkout is not packed when no module reads it")
+	})
+}
+
 // With scale-out a check's object is made on a cloud engine, so a change has
 // nothing to compare: the command says so, whichever way scale-out was asked for.
 func (ChecksAffectedSuite) TestScaleOutIsRefused(ctx context.Context, t *testctx.T) {

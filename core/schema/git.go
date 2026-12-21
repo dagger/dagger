@@ -1987,7 +1987,7 @@ func (s *gitSchema) ref(ctx context.Context, parent dagql.ObjectResult[*core.Git
 		return s.commitSHARef(ctx, parent, args.Name)
 	}
 
-	remote, err := repo.LoadRemote(ctx)
+	remote, err := loadRefListing(ctx, repo, args.Name)
 	if err != nil {
 		return inst, err
 	}
@@ -2292,6 +2292,27 @@ func (s *gitSchema) gitRefResult(ctx context.Context, parent dagql.ObjectResult[
 	return inst, nil
 }
 
+// loadRefListing returns the listing that a ref name is resolved in. A scoped
+// repository's own storage lists HEAD, which a read of the trees needs no
+// history to resolve, and a full commit SHA names its commit without a listing.
+// Every other name is resolved in the listing of the checkout's complete
+// repository (see core.GitRepository.LoadRemote), as the storage lists none of
+// the checkout's tags and branches.
+func loadRefListing(ctx context.Context, repo *core.GitRepository, name string) (*gitutil.Remote, error) {
+	if local, ok := repo.Backend.(*core.LocalGitRepository); ok && local.Scoped && (name == "HEAD" || gitutil.IsCommitSHA(name)) {
+		storage, err := repo.LoadStorageRemote(ctx)
+		if err != nil {
+			return nil, err
+		}
+		// A repository pinned at a ref (see GitRef.asRepository) resolves HEAD
+		// to that ref, which the storage need not list.
+		if _, err := storage.Lookup(name); err == nil {
+			return storage, nil
+		}
+	}
+	return repo.LoadRemote(ctx)
+}
+
 // localRepositoryDigestInputs is what a ref or commit of a local repository is
 // identified by besides its SHA and remotes. The URL is empty there, and a SHA
 // alone doesn't identify the repository state it was resolved in: two checkouts
@@ -2301,7 +2322,17 @@ func localRepositoryDigestInputs(ctx context.Context, repo *core.GitRepository, 
 	if local.CommittedCheckout {
 		// Its directory also differs with the checked-out branch and where
 		// HEAD is, which say nothing about another commit: take its tags alone.
-		remote, err := repo.LoadRemote(ctx)
+		//
+		// Residual: a scoped repository's own storage holds none of the
+		// checkout's tags, so its identity leaves them out, because reading them
+		// here would read the history that scoping avoids. The tags of a scoped
+		// ref or commit are then not part of what it is shared by, so a module
+		// function of one that reads a tag can answer from the result of a
+		// session in which the tag was not what it is now. A remote repository
+		// is shared the same way, by design: the comment on the releaseTag field
+		// of GitCommit (installed in this file) says its tags are read per
+		// session and not mixed into the identity of a commit.
+		remote, err := repo.LoadStorageRemote(ctx)
 		if err != nil {
 			return nil, err
 		}
@@ -2383,7 +2414,14 @@ func (s *gitSchema) commit(ctx context.Context, parent dagql.ObjectResult[*core.
 		}
 		return s.selectCommit(ctx, parent, sha)
 	}
-	ref, err := parent.Self().Remote.Lookup(args.ID)
+	remote := parent.Self().Remote
+	if local, ok := parent.Self().Backend.(*core.LocalGitRepository); ok && local.Scoped {
+		var err error
+		if remote, err = loadRefListing(ctx, parent.Self(), args.ID); err != nil {
+			return inst, err
+		}
+	}
+	ref, err := remote.Lookup(args.ID)
 	if err != nil {
 		return inst, err
 	}
@@ -2730,10 +2768,15 @@ func committedGitRef(ctx context.Context, ref dagql.ObjectResult[*core.GitRef]) 
 	if err != nil {
 		return none, err
 	}
+	asGitArgs := []dagql.NamedInput{{Name: "committedCheckout", Value: dagql.NewBoolean(true)}}
+	if local.Scoped {
+		// The committed repository is as scoped as the one it is read from.
+		asGitArgs = append(asGitArgs, dagql.NamedInput{Name: "scoped", Value: dagql.NewBoolean(true)})
+	}
 	var committed dagql.ObjectResult[*core.GitRepository]
 	if err := srv.Select(ctx, local.Committed, &committed, dagql.Selector{
 		Field: "asGit",
-		Args:  []dagql.NamedInput{{Name: "committedCheckout", Value: dagql.NewBoolean(true)}},
+		Args:  asGitArgs,
 	}); err != nil {
 		return none, fmt.Errorf("committed repository: %w", err)
 	}
@@ -2744,6 +2787,18 @@ func committedGitRef(ctx context.Context, ref dagql.ObjectResult[*core.GitRef]) 
 		selector = dagql.Selector{Field: "head"}
 	}
 	var found dagql.ObjectResult[*core.GitRef]
+	if local.Scoped {
+		// A scoped repository lists HEAD, and the branch it is on, from its own
+		// storage; any other name is a read of the checkout's history. Take
+		// HEAD when it is what ref is.
+		var head dagql.ObjectResult[*core.GitRef]
+		if err := srv.Select(ctx, committed, &head, dagql.Selector{Field: "head"}); err != nil {
+			return none, fmt.Errorf("committed repository HEAD: %w", err)
+		}
+		if got := head.Self().Ref; got != nil && got.Name == want.Name && got.SHA == want.SHA {
+			return head, nil
+		}
+	}
 	if err := srv.Select(ctx, committed, &found, selector); err != nil {
 		return none, fmt.Errorf("committed repository ref %q: %w", want.Name, err)
 	}
@@ -3430,8 +3485,15 @@ func selectGitReleaseTag(ctx context.Context, commit *core.GitCommit, includePre
 		depth = 0
 	}
 
+	// The tags of a scoped repository are the checkout's, which its own storage
+	// does not hold: reading them is reading history, however shallow.
+	includeTags := false
+	if local, ok := commit.Repo.Self().Backend.(*core.LocalGitRepository); ok {
+		includeTags = local.Scoped
+	}
+
 	var selected *gitReleaseTag
-	err := commit.Mount(ctx, depth, false, func(ctx context.Context, git *gitutil.GitCLI) error {
+	err := commit.Mount(ctx, depth, includeTags, func(ctx context.Context, git *gitutil.GitCLI) error {
 		localTags := map[string]string{}
 		if _, ok := commit.Repo.Self().Backend.(*core.LocalGitRepository); ok {
 			var err error

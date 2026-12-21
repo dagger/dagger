@@ -201,10 +201,10 @@ func (repo *GitRepository) CachePayloadBytes() int64 {
 	if repo == nil {
 		return 0
 	}
-	var remote *gitutil.Remote
+	var remote, completeRemote *gitutil.Remote
 	var session string
 	if repo.remoteMu.TryLock() {
-		remote, session = repo.Remote, repo.remoteSession
+		remote, completeRemote, session = repo.Remote, repo.completeRemote, repo.remoteSession
 		repo.remoteMu.Unlock()
 	}
 	n := structBytes[GitRepository]() + stringBytes(string(repo.URL.Value), session) + arrayBytes(repo.Remotes)
@@ -214,6 +214,9 @@ func (repo *GitRepository) CachePayloadBytes() int64 {
 	n += stringPointerBytes(repo.UpstreamRemote)
 	if remote != nil {
 		n += gitRemoteBytes(remote)
+	}
+	if completeRemote != nil {
+		n += gitRemoteBytes(completeRemote)
 	}
 	return n
 }

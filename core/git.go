@@ -39,6 +39,14 @@ type GitRepository struct {
 	// than be answered from an earlier session's tags. Empty for backends
 	// whose refs never move, and for restored results, which reload once.
 	remoteSession string
+	// completeRemote is the listing of the complete repository of a scoped
+	// local repository (LocalGitRepository.Scoped), whose own storage lists
+	// HEAD alone. It is read once per session, under remoteMu, when a resolver
+	// first needs a ref that storage does not hold (see LoadRemote), and
+	// completeRemoteSession is the session whose checkout it lists, as
+	// remoteSession is for Remote.
+	completeRemote        *gitutil.Remote
+	completeRemoteSession string
 
 	DiscardGitDir bool
 
@@ -377,7 +385,9 @@ func NewGitRepository(ctx context.Context, backend GitRepositoryBackend) (*GitRe
 		return repo, nil
 	}
 
-	_, err := repo.LoadRemote(ctx)
+	// A scoped repository is read here from its own storage, which holds what
+	// a read of HEAD needs; the rest of its listing is read when it is needed.
+	_, err := repo.LoadStorageRemote(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -394,8 +404,63 @@ func NewGitRepository(ctx context.Context, backend GitRepositoryBackend) (*GitRe
 	return repo, nil
 }
 
-// LoadRemote returns remote metadata, loading it once when a resolver needs it.
-// Lazy loading allows frozen lock lookups to use pins without network access.
+// LoadRemote returns the repository's listing of refs, loading it once when a
+// resolver needs it. Lazy loading allows frozen lock lookups to use pins
+// without network access.
+//
+// A scoped local repository holds the trees of HEAD and of a few commits (see
+// LocalGitRepository.Scoped), so its own storage lists HEAD and no tag or
+// branch. Its listing is that of the complete repository of the checkout of the
+// session that asks, read from there on the first call of the session. Only a
+// read of HEAD may use LoadStorageRemote.
+func (repo *GitRepository) LoadRemote(ctx context.Context) (*gitutil.Remote, error) {
+	if local, ok := repo.Backend.(*LocalGitRepository); ok && local.Scoped {
+		return repo.loadCompleteRemote(ctx, local)
+	}
+	return repo.LoadStorageRemote(ctx)
+}
+
+// loadCompleteRemote reads the listing of the complete repository of the
+// checkout of the session. A repository result is shared across sessions, so a
+// listing an earlier session read is never used for a later one: tags and
+// branches move, and that session's client may be gone (see remoteSession).
+func (repo *GitRepository) loadCompleteRemote(ctx context.Context, local *LocalGitRepository) (*gitutil.Remote, error) {
+	_, owner, err := scopedSession(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return repo.completeRemoteOf(owner.SessionID, func() (*gitutil.Remote, error) {
+		complete, err := local.fullHistory(ctx)
+		if err != nil {
+			return nil, err
+		}
+		return complete.Remote(ctx)
+	})
+}
+
+// completeRemoteOf returns the listing of the checkout of session, which load
+// reads the first time the session asks, and again for each other session.
+func (repo *GitRepository) completeRemoteOf(session string, load func() (*gitutil.Remote, error)) (*gitutil.Remote, error) {
+	repo.remoteMu.Lock()
+	defer repo.remoteMu.Unlock()
+	if repo.completeRemote != nil && repo.completeRemoteSession == session {
+		return repo.completeRemote, nil
+	}
+	remote, err := load()
+	if err != nil {
+		return nil, err
+	}
+	// A repository pinned at a ref (see GitRef.asRepository) keeps its HEAD.
+	if repo.Remote != nil && repo.Remote.Head != nil {
+		remote.Head = repo.Remote.Head
+	}
+	repo.completeRemote, repo.completeRemoteSession = remote, session
+	return remote, nil
+}
+
+// LoadStorageRemote returns the listing of the repository's own storage, loading
+// it once. For every repository but a scoped one, it is the whole listing, and
+// LoadRemote returns it.
 //
 // Under ContextWithLiveGitRemote, a remote repository lists its refs again
 // instead of reusing this session's listing, and stores the new listing
@@ -403,7 +468,7 @@ func NewGitRepository(ctx context.Context, backend GitRepositoryBackend) (*GitRe
 // newer refs rather than keep answering other names from a listing older
 // than one already observed. Refs resolved earlier are unaffected; they hold
 // their own commits.
-func (repo *GitRepository) LoadRemote(ctx context.Context) (*gitutil.Remote, error) {
+func (repo *GitRepository) LoadStorageRemote(ctx context.Context) (*gitutil.Remote, error) {
 	repo.remoteMu.Lock()
 	defer repo.remoteMu.Unlock()
 
@@ -788,6 +853,7 @@ type persistedLocalGitRepositoryPayload struct {
 	CommittedCheckout     bool                      `json:"committedCheckout,omitempty"`
 	Edited                bool                      `json:"edited,omitempty"`
 	CheckoutBase          *persistedGitCheckoutBase `json:"checkoutBase,omitempty"`
+	Scoped                bool                      `json:"scoped,omitempty"`
 }
 
 type persistedGitCheckoutBase struct {
@@ -926,6 +992,7 @@ func (repo *GitRepository) EncodePersistedObject(ctx context.Context, enc *dagql
 			DirectoryResultID: dirID,
 			CommittedCheckout: backend.CommittedCheckout,
 			Edited:            backend.Edited,
+			Scoped:            backend.Scoped,
 		}
 		if backend.Committed.Self() != nil {
 			committedID, err := encodePersistedObjectRef(enc, backend.Committed, "git repository committed directory")
@@ -1020,7 +1087,7 @@ func (*GitRepository) DecodePersistedObject(ctx context.Context, dec *dagql.Pers
 		if err != nil {
 			return nil, err
 		}
-		backend := &LocalGitRepository{Directory: dir, CommittedCheckout: persisted.Local.CommittedCheckout, Edited: persisted.Local.Edited}
+		backend := &LocalGitRepository{Directory: dir, CommittedCheckout: persisted.Local.CommittedCheckout, Edited: persisted.Local.Edited, Scoped: persisted.Local.Scoped}
 		if persisted.Local.CommittedResultID != 0 {
 			committed, err := loadPersistedObjectResultByResultID[*Directory](ctx, dec, persisted.Local.CommittedResultID, "git repository committed directory")
 			if err != nil {
