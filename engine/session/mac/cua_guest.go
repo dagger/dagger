@@ -377,7 +377,7 @@ func waitForCuaSSH(ctx context.Context, dial func(context.Context) (net.Conn, er
 		}
 		// Keep a single cause for retry classification. A second wrapped error
 		// signals that an independent failure, such as cleanup, also occurred.
-		return nil, fmt.Errorf("%w: %w", errCuaSSHSetupTimeout, last)
+		return nil, fmt.Errorf("%w: %s", errCuaSSHSetupTimeout, last.Error())
 	}
 	return nil, errors.Join(ctx.Err(), last)
 }

@@ -2665,8 +2665,13 @@ func (fnCall *FunctionCall) CacheTTLSeconds() int64 {
 	return fnCall.cacheTTLSeconds
 }
 
-// ExecNonce returns the nonce for an execution that collects observed inputs.
+// ExecNonce forces the marked module process to report its inputs again.
+// Legacy entrypoints do not distinguish the process from builds shared
+// with prebuild. Their execs are scoped on actual VM use instead.
 func (fnCall *FunctionCall) ExecNonce() string {
+	if !fnCall.MarksModuleProcess() {
+		return ""
+	}
 	return fnCall.execNonce
 }
 

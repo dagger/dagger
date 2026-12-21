@@ -20,6 +20,15 @@ type functionCallMacObservations struct {
 
 type macObservationRecorderKey struct{}
 
+func (o *functionCallMacObservations) hasObservations() bool {
+	if o == nil {
+		return false
+	}
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return len(o.inputs) != 0
+}
+
 func (o *functionCallMacObservations) snapshot() []dagql.ObservedInput {
 	o.mu.Lock()
 	defer o.mu.Unlock()

@@ -95,11 +95,14 @@ func (s defaultRegistryServer) GetRegistryCredential(_ context.Context, r *strea
 func (ContainerSuite) TestDefaultRegistryAuthProvider(ctx context.Context, t *testctx.T) {
 	c, serve := configuredProvider(ctx, t, "registry-auth")
 	serve(func(s *grpc.Server) { streams.RegisterContainerRegistryAuthServer(s, defaultRegistryServer{}) })
-	// Keep one instance alive across the push and pull. The test registry
-	// stores the new layer only in memory.
-	registry, err := countingOCIRegistryContainer(c).WithEnvVariable("LAYER_PASSWORD", "secret").AsService().Start(ctx)
-	require.NoError(t, err)
+	// Other tests push to the same tag. Give this in-memory registry its
+	// own service identity and keep it alive across the push and pull.
 	marker := rand.Text()
+	registry, err := countingOCIRegistryContainer(c).
+		WithEnvVariable("REGISTRY_INSTANCE", marker).
+		WithEnvVariable("LAYER_PASSWORD", "secret").
+		AsService().Start(ctx)
+	require.NoError(t, err)
 	pushCountingOCIRegistryImage(ctx, t, c, registry, marker)
 	image := core.NewQuery(c).Container().From(countingRegistryRef, core.ContainerFromOpts{RegistryService: registry, Protocol: core.RegistryProtocolHttp})
 	data, err := image.File("/marker.txt").Contents(ctx)
