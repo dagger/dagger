@@ -6,10 +6,6 @@ description: "Convert dagger.json to a workspace and module manifests, including
 
 # Migrate a Workspace
 
-For [Elixir](./sdks/elixir.mdx), check the SDK address first. Start from the directory containing the project's `dagger.json`.
-
-## Migrate the configuration
-
 In Dagger 0.x, `dagger.json` served two roles:
 
 1. A manifest for a *module*: a package of code that the Dagger engine can load and execute
@@ -24,7 +20,9 @@ In Dagger 1.0, these two roles are filled by two different files:
 
 Migrating gives the project the 1.0 workspace features, such as module settings and environments, and modules load faster.
 
-Commit or stash unrelated changes so the migration is easy to review with `git diff`. Preview the migration:
+## Migrate the configuration
+
+Commit or stash unrelated changes so the migration is easy to review with `git diff`. From the directory containing the project's `dagger.json`, preview the migration:
 
 ```shell
 dagger workspace migrate --no-apply
@@ -42,7 +40,9 @@ dagger.toml        +12
 Generated changes were not applied (--no-apply).
 ```
 
-Apply it:
+If the preview fails with `no module configuration found at elixir`, [correct the SDK address](./sdks/elixir.mdx#before-workspace-migration) and retry.
+
+Apply the migration:
 
 ```shell
 dagger workspace migrate -y

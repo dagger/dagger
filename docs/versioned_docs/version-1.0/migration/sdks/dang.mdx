@@ -1,23 +1,52 @@
 ---
 title: "Migrate Dang Modules"
 sidebar_label: "Dang"
-description: "Keep the existing Dang runtime and check dependency imports after conversion."
+description: "Target the Dagger 1.0 API, regenerate the Dang manifest and verify a module call."
 ---
 
 # Migrate Dang Modules
 
-[Migrate the workspace](../workspaces.mdx) and check the generated manifest. For an existing module with `"sdk": "dang"` and `"engineVersion": "v0.21.5"`, the converted manifest can keep that runtime and version:
+[Migrate the workspace](../workspaces.mdx), then set the module's Dagger API version to `v1.0.0`. Workspace migration preserves the old requirement, and running `dagger generate` alone doesn't raise it.
 
-```toml
+## Set the API version
+
+If the module already has a `dang.toml` with a Dagger version under `[imports.Dagger]`, update that value. It takes precedence over `engineVersion`. Keep existing dependency tables and the top-level `dang` language version.
+
+```toml title="dang.toml"
+[imports.Dagger]
+dagger = "v1.0.0"
+```
+
+Otherwise, update `engineVersion` in the runtime manifest. For example, for a module migrated from 0.21.5:
+
+```toml title="dagger-module.toml"
 name = "dot-block"
-engineVersion = "v0.21.5"
+engineVersion = "v1.0.0"
 
 [runtime]
 source = "dang"
 ```
 
-Run `dagger generate -y`. For a root module that isn't installed as the workspace main, use `dagger -m . api functions` and call an existing function with `-m .`.
+If the module relied on the language default before 0.21.5, review GraphQL selections before switching targets. In Dang v2, `.{ }` applies a block. Use `.{{ }}` to select fields, for example `file.{{contents, size}}`.
 
-Keep the API target unchanged while checking syntax. Before v0.21.5, `.{ }` selects GraphQL fields. In Dang v2, `.{ }` applies a block and `.{{ }}` selects fields.
+## Regenerate and verify
 
-Check local dependency paths in the manifest or, for native modules, the imports in `dang.toml`. Dang does not generate a separate language package to import for each dependency. See the [Dang SDK reference](../../reference/sdks/dang.mdx) before changing the module format.
+Run `dagger generate -y` from the workspace root. For the runtime example above, the SDK can convert the module to the [native format](../../reference/sdks/dang.mdx#native-manifest). The manifest then contains only `name = "dot-block"`, and the sibling `dang.toml` records both versions:
+
+```toml title="dang.toml"
+dang = "2.5"
+
+[imports.Dagger]
+dagger = "v1.0.0"
+```
+
+If the module needs a separate `source` directory, the SDK keeps the runtime manifest. Check that the effective Dagger version is `v1.0.0` and that local dependencies still resolve. Native modules use `imports.Dagger.modules` in `dang.toml`; runtime modules use `[[dependencies]]` in `dagger-module.toml`.
+
+For a root module with a `contents` function, list the functions and call it explicitly:
+
+```shell
+dagger -m . api functions
+dagger -m . api call contents
+```
+
+Compare the result with the 0.21 module and [verify the committed files](../verify.mdx).

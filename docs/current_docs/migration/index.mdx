@@ -18,8 +18,6 @@ Dagger 1.0 can load many 0.21 modules directly from `dagger.json`. Upgrade the C
 
 :::caution
 If a module fails to compile on the 1.0 engine, check for [removed API calls](./core-api.mdx) and [LLM environments](./ai-agents.mdx). Keeping the 0.21 API target doesn’t preserve every method.
-
-For an Elixir module with `"source": "elixir"` in its SDK configuration, [update the SDK address](./sdks/elixir.mdx) before workspace migration.
 :::
 
 ## Choose an SDK guide
@@ -31,7 +29,7 @@ For an Elixir module with `"source": "elixir"` in its SDK configuration, [update
 | [TypeScript](./sdks/typescript.mdx) | Keep the runtime layout or use a generated entrypoint |
 | [Java](./sdks/java.mdx) | Update Maven configuration and imports |
 | [PHP](./sdks/php.mdx) | Place the manifest beside `composer.json` |
-| [Elixir](./sdks/elixir.mdx) | Distinguish the SDK address from the runtime address |
+| [Elixir](./sdks/elixir.mdx) | Check the SDK address before workspace migration |
 | [Dang](./sdks/dang.mdx) | Preserve the language version and check imports |
 
 If the module calls other modules, check the [generated clients](./modules/dependencies.mdx). Before changing the [API target](./modules/versions.mdx), review [service connections](./services.mdx) and [agent code](./ai-agents.mdx).
