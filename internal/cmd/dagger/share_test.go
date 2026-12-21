@@ -76,6 +76,10 @@ func TestShareInstructions(t *testing.T) {
 	require.Contains(t, out.String(), "dagger --mac-provider "+addr+" --secret-provider op="+addr+" check\n")
 	require.NotContains(t, out.String(), "sha256:")
 	out.Reset()
+	grant.Endpoints = []string{"registry-auth"}
+	require.NoError(t, printShare(&out, grant, "host-providers", "user://alice@example.com", true))
+	require.Contains(t, out.String(), "--default-registry-auth-provider "+addr)
+	out.Reset()
 	grant.Endpoints = []string{"mac; bad"}
 	require.Error(t, printShare(&out, grant, "host-providers", "user://alice@example.com", true))
 	require.Empty(t, out.String())

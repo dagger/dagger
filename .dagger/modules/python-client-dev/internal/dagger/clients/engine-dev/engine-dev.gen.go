@@ -45,7 +45,7 @@ func (r *EngineDev) WithGraphQLQuery(q *querybuilder.Selection) *EngineDev {
 // The engine's source as cli-dev takes it: what a CLI of this source is built
 // from. A CLI is built from it, rather than from cli-dev's default path, so
 // that a check that builds one holds the source.
-func (r *EngineDev) CLISource() *Directory { // engine-dev (../../clidev.go:31:1)
+func (r *EngineDev) CLISource() *Directory { // engine-dev (../../clidev.go:33:1)
 	q := r.query.Select("cliSource")
 
 	return new(Directory).WithGraphQLQuery(q)

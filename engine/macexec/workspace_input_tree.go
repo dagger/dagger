@@ -97,7 +97,7 @@ func (t *WorkspaceTree) PrepareInput(ctx context.Context) (*WorkspaceInput, erro
 				}
 			}
 			h.PAXRecords = attrs
-			h.Xattrs = nil
+			h.Xattrs = nil //nolint:staticcheck // Clear legacy attributes so tar cannot reintroduce filtered PAX entries.
 			normalizeWorkspaceInputHeader(&h)
 			if err := add(&h, dg, name); err != nil {
 				return err

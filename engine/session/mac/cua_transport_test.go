@@ -119,12 +119,12 @@ func TestCuaDaemonTransport(t *testing.T) {
 		require.NotContains(t, strings.ToLower(span.Name()), "cua")
 		require.NotContains(t, strings.ToLower(span.Status().Description), "cua")
 		for _, attr := range span.Attributes() {
-			require.NotContains(t, strings.ToLower(string(attr.Key)+attr.Value.Emit()), "cua")
+			require.NotContains(t, strings.ToLower(string(attr.Key)+attr.Value.String()), "cua")
 		}
 		for _, event := range span.Events() {
 			require.NotContains(t, strings.ToLower(event.Name), "cua")
 			for _, attr := range event.Attributes {
-				require.NotContains(t, strings.ToLower(string(attr.Key)+attr.Value.Emit()), "cua")
+				require.NotContains(t, strings.ToLower(string(attr.Key)+attr.Value.String()), "cua")
 			}
 		}
 	}
@@ -142,7 +142,7 @@ func TestCuaDaemonTransport(t *testing.T) {
 	require.NotEmpty(t, progress.records)
 	for _, record := range progress.records {
 		record.WalkAttributes(func(attr attribute.KeyValue) bool {
-			require.NotContains(t, strings.ToLower(string(attr.Key)+attr.Value.Emit()), "cua")
+			require.NotContains(t, strings.ToLower(string(attr.Key)+attr.Value.String()), "cua")
 			return true
 		})
 	}

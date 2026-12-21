@@ -33,7 +33,7 @@ func TestConfirmXcodeLicenseWithTUI(t *testing.T) {
 			accepted, busyErr := confirmXcodeLicense(ctx, version)
 			terminalMu.Unlock()
 			if accepted || busyErr == nil || busyErr.Error() != "the terminal is in use" {
-				return fe.Close, fmt.Errorf("unexpected confirmation for a busy terminal: %t, %v", accepted, busyErr)
+				return fe.Close, fmt.Errorf("unexpected confirmation for a busy terminal: %t, %w", accepted, busyErr)
 			}
 
 			accepted, err := confirmXcodeLicense(ctx, version)

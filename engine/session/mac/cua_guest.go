@@ -188,7 +188,7 @@ func (g *guest) configureCuaSSH(dir, name string, proxy *cuaSSHProxy) error {
 	return nil
 }
 
-var errCuaSSHSetup = errors.New("Mac VM did not confirm SSH setup")
+var errCuaSSHSetup = errors.New("the Mac VM did not confirm SSH setup")
 var errCuaSSHSetupTimeout = fmt.Errorf("SSH setup timed out: %w", context.DeadlineExceeded)
 
 func cuaSSHSetupCommandError(ctx context.Context, stage string, err error) error {
@@ -377,7 +377,7 @@ func waitForCuaSSH(ctx context.Context, dial func(context.Context) (net.Conn, er
 		}
 		// Keep a single cause for retry classification. A second wrapped error
 		// signals that an independent failure, such as cleanup, also occurred.
-		return nil, fmt.Errorf("%w: %v", errCuaSSHSetupTimeout, last)
+		return nil, fmt.Errorf("%w: %w", errCuaSSHSetupTimeout, last)
 	}
 	return nil, errors.Join(ctx.Err(), last)
 }

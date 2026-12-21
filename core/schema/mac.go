@@ -20,7 +20,10 @@ import (
 
 type macSchema struct{}
 
-const macAPIViewVersion = "v1.0.0-beta.32"
+const macAPIViewVersion = "v1.0.0-beta.34"
+
+var nativeProvidersView = AfterVersion(macAPIViewVersion)
+
 const macContainerExecVersion = 4
 const macMachineInternalView = dagql.ExactView("internal-mac-machine")
 
@@ -39,7 +42,7 @@ func (s macSchema) Install(srv *dagql.Server) {
 		dagql.Arg("timeoutSeconds").Doc("Command timeout in seconds. Zero selects the default of 1800 seconds. Maximum 7200."),
 		dagql.Arg("disableDaggerInDagger").Doc(macNestedSessionDoc),
 	}
-	srv.InstallObject(dagql.NewClass[*core.MacProvider](srv).View(serviceEndpointsView))
+	srv.InstallObject(dagql.NewClass[*core.MacProvider](srv).View(nativeProvidersView))
 	srv.InstallObject(dagql.NewClass[*core.Mac](srv).View(macMachineInternalView))
 	srv.InstallObject(dagql.NewClass[*core.MacContainer](srv).View(view))
 	dagql.Fields[*core.Query]{
@@ -48,7 +51,7 @@ func (s macSchema) Install(srv *dagql.Server) {
 		dagql.NodeFunc("__macProvisioningResource", core.MacProvisioningResourceMarker).WithInput(dagql.PerCallInput).
 			NotReplayable("Requires a live Mac provisioning authority.").PassthroughTelemetry(),
 		dagql.Func("__macMachine", s.machine).View(macMachineInternalView).WithInput(dagql.PerClientInput).PassthroughTelemetry(),
-		dagql.Func("macProvider", s.provider).View(serviceEndpointsView).
+		dagql.Func("macProvider", s.provider).View(nativeProvidersView).
 			Doc("Use a server on this socket to supply macOS VMs on demand.").
 			Args(dagql.Arg("socket").Doc("A socket serving dagger.mac.Machines and dagger.mac.Interactive.")),
 		dagql.FuncWithDynamicInputs("mac", s.container, s.observeContainer).View(view).WithInput(dagql.PerClientInput).
@@ -57,14 +60,14 @@ func (s macSchema) Install(srv *dagql.Server) {
 				dagql.Arg("arch").Doc("Required VM CPU architecture, for example arm64. Leave empty to accept any available architecture."),
 				dagql.Arg("macOSVersion").Doc("Required macOS version. Leave empty to accept any available version. The built-in image provider accepts 15 or 15.3.1. Other providers match the configured version exactly."),
 				dagql.Arg("xcodeVersion").Doc("Exact Xcode release, such as 16.4. The managed VM installs it on first use. On the VM host, save the requested archive in ~/Downloads. Dagger opens Apple Developer in your browser if the archive is missing. Omit to skip Xcode setup."),
-				dagql.Arg("provider").View(serviceEndpointsView).Doc("Use this trusted VM provider instead of the client default. It receives the workspace, commands, and any secrets and nested session access you give them."),
+				dagql.Arg("provider").View(nativeProvidersView).Doc("Use this trusted VM provider instead of the client default. It receives the workspace, commands, and any secrets and nested session access you give them."),
 				dagql.Arg("exclusive").Doc("Run each command in a private VM. This does not grant administrator privileges or retain VM changes between commands."),
 			),
 	}.Install(srv)
 	dagql.Fields[*core.MacProvider]{
 		dagql.Func("socket", func(ctx context.Context, p *core.MacProvider, _ struct{}) (dagql.ObjectResult[*core.Socket], error) {
 			return dedicatedProviderSocket(ctx, p.Socket, sockets.Mac)
-		}).View(serviceEndpointsView).WithInput(dagql.PerCallInput).Doc("The dedicated execution socket of a host Mac provider. Custom providers cannot expose their underlying socket."),
+		}).View(nativeProvidersView).WithInput(dagql.PerCallInput).Doc("The dedicated execution socket of a host Mac provider. Custom providers cannot expose their underlying socket."),
 	}.Install(srv)
 	dagql.Fields[*core.Mac]{
 		dagql.Func("__macWithCopy", s.guestCopy).View(macMachineInternalView).PassthroughTelemetry(),
@@ -262,7 +265,7 @@ func (macSchema) terminal(ctx context.Context, c dagql.ObjectResult[*core.MacCon
 // or the absolute VM path for an entry outside it.
 func workspacePath(root, workdir, name string) (string, error) {
 	if strings.ContainsRune(name, 0) {
-		return "", errors.New("Mac paths cannot contain NUL")
+		return "", errors.New("paths on a Mac cannot contain NUL")
 	}
 	if !path.IsAbs(name) {
 		if !path.IsAbs(workdir) {

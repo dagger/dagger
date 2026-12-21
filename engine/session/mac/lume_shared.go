@@ -84,7 +84,7 @@ func (p *Provider) bootDedicatedLume(ctx context.Context, m machine, parent, nam
 				return nil, errors.Join(err, checkErr)
 			}
 			if exists {
-				return nil, errors.Join(err, fmt.Errorf("Lume Mac %q still exists after cleanup", name))
+				return nil, errors.Join(err, fmt.Errorf("the Lume Mac %q still exists after cleanup", name))
 			}
 		}
 		return g, err

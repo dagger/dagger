@@ -18852,8 +18852,8 @@ class Query(Root):
             receives the workspace, commands, and any secrets and nested
             session access you give them.
         exclusive:
-            Run each command in a private VM. This does not grant administrator
-            privileges or retain VM changes between commands.
+            Run each command in a private VM. This does not grant
+            administrator privileges or retain VM changes between commands.
         """
         _args = [
             Arg("arch", arch, ""),

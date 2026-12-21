@@ -105,7 +105,7 @@ func artifactFlagGroup(flag *pflag.Flag) (string, string) {
 		group, usage = "Workspace options", "Apply workspace environment `name`"
 	case "load-module":
 		group, usage = "Workspace options", "Use a one-off `module`"
-	case "mac-provider", "git-auth-provider", "registry-auth-provider":
+	case "mac-provider", "git-auth-provider", "default-registry-auth-provider":
 		group = "Execution options"
 	case "engine":
 		group, usage = "Execution options", "Select an `engine` (DAGGER_ENGINE). See 'dagger help engine'"

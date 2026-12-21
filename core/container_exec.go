@@ -2604,7 +2604,7 @@ func (container *Container) RequireMacProvisioningAuthority(ctx context.Context)
 	}
 	host := container.PartHostBinding()
 	if host == nil {
-		return fmt.Errorf("Mac-dependent exec has no cache result to scope")
+		return fmt.Errorf("a Mac-dependent exec has no cache result to scope")
 	}
 	return host.AddDependencies(ctx, []dagql.AnyResult{marker})
 }

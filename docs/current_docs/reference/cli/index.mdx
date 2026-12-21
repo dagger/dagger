@@ -77,23 +77,23 @@ dagger agent [MATRIX | LINK]... [OPTIONS]
 ### Options inherited from parent commands
 
 ```
-  -d, --debug                           Enable engine and trace diagnostics
-      --engine string                   Select the engine: cloud, image://, container://, tcp://, tls://, ssh://, kube-pod://, unix:// (or set DAGGER_ENGINE; run 'dagger help engine' for details)
-      --env string                      Apply a named env overlay; writes target it, creating it if missing
-      --git-auth-provider socket        Get Git HTTP credentials from a trusted socket (PEER::NAME, unix:///path or unencrypted tcp://host:port)
-      --mac-provider socket             Run Mac commands on a trusted provider at socket (PEER::NAME, unix:///path or unencrypted tcp://host:port)
-  -E, --no-exit                         Leave the TUI running after completion
-      --progress string                 Progress output format (auto, plain, tty, dots, logs, report) (default "auto")
-  -q, --quiet count                     Reduce verbosity (show progress, but clean up at the end)
-      --registry-auth-provider socket   Get registry credentials from a trusted socket (PEER::NAME, unix:///path or unencrypted tcp://host:port)
-      --secret-provider string          Resolve one secret scheme with a trusted provider (SCHEME=ADDRESS)
-  -i, --shell-on-error                  Open a shell when a Linux or Mac container command fails (needs an interactive terminal)
-  -s, --silent                          Do not show progress at all
-      --stop-timeout duration           How long services and execs get to stop after an interrupt (Ctrl-C, SIGTERM) before they are killed; 0 kills them at once. Overrides stopTimeout in the user config file (default 10s)
-  -v, --verbose count                   Increase verbosity (use -vv or -vvv for more)
-  -w, --web                             Open trace URL in a web browser
-      --windows-provider string         Run Windows commands on a trusted provider (PEER::NAME, unix:///path or unencrypted tcp://host:port)
-  -W, --workspace string                Select the workspace location to load from (local path or git ref)
+  -d, --debug                                   Enable engine and trace diagnostics
+      --default-registry-auth-provider socket   Get registry credentials from a trusted socket (PEER::NAME, unix:///path or unencrypted tcp://host:port)
+      --engine string                           Select the engine: cloud, image://, container://, tcp://, tls://, ssh://, kube-pod://, unix:// (or set DAGGER_ENGINE; run 'dagger help engine' for details)
+      --env string                              Apply a named env overlay; writes target it, creating it if missing
+      --git-auth-provider socket                Get Git HTTP credentials from a trusted socket (PEER::NAME, unix:///path or unencrypted tcp://host:port)
+      --mac-provider socket                     Run Mac commands on a trusted provider at socket (PEER::NAME, unix:///path or unencrypted tcp://host:port)
+  -E, --no-exit                                 Leave the TUI running after completion
+      --progress string                         Progress output format (auto, plain, tty, dots, logs, report) (default "auto")
+  -q, --quiet count                             Reduce verbosity (show progress, but clean up at the end)
+      --secret-provider string                  Resolve one secret scheme with a trusted provider (SCHEME=ADDRESS)
+  -i, --shell-on-error                          Open a shell when a Linux or Mac container command fails (needs an interactive terminal)
+  -s, --silent                                  Do not show progress at all
+      --stop-timeout duration                   How long services and execs get to stop after an interrupt (Ctrl-C, SIGTERM) before they are killed; 0 kills them at once. Overrides stopTimeout in the user config file (default 10s)
+  -v, --verbose count                           Increase verbosity (use -vv or -vvv for more)
+  -w, --web                                     Open trace URL in a web browser
+      --windows-provider string                 Run Windows commands on a trusted provider (PEER::NAME, unix:///path or unencrypted tcp://host:port)
+  -W, --workspace string                        Select the workspace location to load from (local path or git ref)
 ```
 
 ### SEE ALSO
@@ -149,24 +149,24 @@ dagger api call [options] [function]...
 ### Options inherited from parent commands
 
 ```
-  -y, --auto-apply                      Automatically apply changes when an output is returned
-  -d, --debug                           Enable engine and trace diagnostics
-      --engine string                   Select the engine: cloud, image://, container://, tcp://, tls://, ssh://, kube-pod://, unix:// (or set DAGGER_ENGINE; run 'dagger help engine' for details)
-      --env string                      Apply a named env overlay; writes target it, creating it if missing
-      --git-auth-provider socket        Get Git HTTP credentials from a trusted socket (PEER::NAME, unix:///path or unencrypted tcp://host:port)
-      --mac-provider socket             Run Mac commands on a trusted provider at socket (PEER::NAME, unix:///path or unencrypted tcp://host:port)
-  -E, --no-exit                         Leave the TUI running after completion
-      --progress string                 Progress output format (auto, plain, tty, dots, logs, report) (default "auto")
-  -q, --quiet count                     Reduce verbosity (show progress, but clean up at the end)
-      --registry-auth-provider socket   Get registry credentials from a trusted socket (PEER::NAME, unix:///path or unencrypted tcp://host:port)
-      --secret-provider string          Resolve one secret scheme with a trusted provider (SCHEME=ADDRESS)
-  -i, --shell-on-error                  Open a shell when a Linux or Mac container command fails (needs an interactive terminal)
-  -s, --silent                          Do not show progress at all
-      --stop-timeout duration           How long services and execs get to stop after an interrupt (Ctrl-C, SIGTERM) before they are killed; 0 kills them at once. Overrides stopTimeout in the user config file (default 10s)
-  -v, --verbose count                   Increase verbosity (use -vv or -vvv for more)
-  -w, --web                             Open trace URL in a web browser
-      --windows-provider string         Run Windows commands on a trusted provider (PEER::NAME, unix:///path or unencrypted tcp://host:port)
-  -W, --workspace string                Select the workspace location to load from (local path or git ref)
+  -y, --auto-apply                              Automatically apply changes when an output is returned
+  -d, --debug                                   Enable engine and trace diagnostics
+      --default-registry-auth-provider socket   Get registry credentials from a trusted socket (PEER::NAME, unix:///path or unencrypted tcp://host:port)
+      --engine string                           Select the engine: cloud, image://, container://, tcp://, tls://, ssh://, kube-pod://, unix:// (or set DAGGER_ENGINE; run 'dagger help engine' for details)
+      --env string                              Apply a named env overlay; writes target it, creating it if missing
+      --git-auth-provider socket                Get Git HTTP credentials from a trusted socket (PEER::NAME, unix:///path or unencrypted tcp://host:port)
+      --mac-provider socket                     Run Mac commands on a trusted provider at socket (PEER::NAME, unix:///path or unencrypted tcp://host:port)
+  -E, --no-exit                                 Leave the TUI running after completion
+      --progress string                         Progress output format (auto, plain, tty, dots, logs, report) (default "auto")
+  -q, --quiet count                             Reduce verbosity (show progress, but clean up at the end)
+      --secret-provider string                  Resolve one secret scheme with a trusted provider (SCHEME=ADDRESS)
+  -i, --shell-on-error                          Open a shell when a Linux or Mac container command fails (needs an interactive terminal)
+  -s, --silent                                  Do not show progress at all
+      --stop-timeout duration                   How long services and execs get to stop after an interrupt (Ctrl-C, SIGTERM) before they are killed; 0 kills them at once. Overrides stopTimeout in the user config file (default 10s)
+  -v, --verbose count                           Increase verbosity (use -vv or -vvv for more)
+  -w, --web                                     Open trace URL in a web browser
+      --windows-provider string                 Run Windows commands on a trusted provider (PEER::NAME, unix:///path or unencrypted tcp://host:port)
+  -W, --workspace string                        Select the workspace location to load from (local path or git ref)
 ```
 
 ### SEE ALSO
@@ -268,23 +268,23 @@ EOF
 ### Options inherited from parent commands
 
 ```
-  -d, --debug                           Enable engine and trace diagnostics
-      --engine string                   Select the engine: cloud, image://, container://, tcp://, tls://, ssh://, kube-pod://, unix:// (or set DAGGER_ENGINE; run 'dagger help engine' for details)
-      --env string                      Apply a named env overlay; writes target it, creating it if missing
-      --git-auth-provider socket        Get Git HTTP credentials from a trusted socket (PEER::NAME, unix:///path or unencrypted tcp://host:port)
-      --mac-provider socket             Run Mac commands on a trusted provider at socket (PEER::NAME, unix:///path or unencrypted tcp://host:port)
-  -E, --no-exit                         Leave the TUI running after completion
-      --progress string                 Progress output format (auto, plain, tty, dots, logs, report) (default "auto")
-  -q, --quiet count                     Reduce verbosity (show progress, but clean up at the end)
-      --registry-auth-provider socket   Get registry credentials from a trusted socket (PEER::NAME, unix:///path or unencrypted tcp://host:port)
-      --secret-provider string          Resolve one secret scheme with a trusted provider (SCHEME=ADDRESS)
-  -i, --shell-on-error                  Open a shell when a Linux or Mac container command fails (needs an interactive terminal)
-  -s, --silent                          Do not show progress at all
-      --stop-timeout duration           How long services and execs get to stop after an interrupt (Ctrl-C, SIGTERM) before they are killed; 0 kills them at once. Overrides stopTimeout in the user config file (default 10s)
-  -v, --verbose count                   Increase verbosity (use -vv or -vvv for more)
-  -w, --web                             Open trace URL in a web browser
-      --windows-provider string         Run Windows commands on a trusted provider (PEER::NAME, unix:///path or unencrypted tcp://host:port)
-  -W, --workspace string                Select the workspace location to load from (local path or git ref)
+  -d, --debug                                   Enable engine and trace diagnostics
+      --default-registry-auth-provider socket   Get registry credentials from a trusted socket (PEER::NAME, unix:///path or unencrypted tcp://host:port)
+      --engine string                           Select the engine: cloud, image://, container://, tcp://, tls://, ssh://, kube-pod://, unix:// (or set DAGGER_ENGINE; run 'dagger help engine' for details)
+      --env string                              Apply a named env overlay; writes target it, creating it if missing
+      --git-auth-provider socket                Get Git HTTP credentials from a trusted socket (PEER::NAME, unix:///path or unencrypted tcp://host:port)
+      --mac-provider socket                     Run Mac commands on a trusted provider at socket (PEER::NAME, unix:///path or unencrypted tcp://host:port)
+  -E, --no-exit                                 Leave the TUI running after completion
+      --progress string                         Progress output format (auto, plain, tty, dots, logs, report) (default "auto")
+  -q, --quiet count                             Reduce verbosity (show progress, but clean up at the end)
+      --secret-provider string                  Resolve one secret scheme with a trusted provider (SCHEME=ADDRESS)
+  -i, --shell-on-error                          Open a shell when a Linux or Mac container command fails (needs an interactive terminal)
+  -s, --silent                                  Do not show progress at all
+      --stop-timeout duration                   How long services and execs get to stop after an interrupt (Ctrl-C, SIGTERM) before they are killed; 0 kills them at once. Overrides stopTimeout in the user config file (default 10s)
+  -v, --verbose count                           Increase verbosity (use -vv or -vvv for more)
+  -w, --web                                     Open trace URL in a web browser
+      --windows-provider string                 Run Windows commands on a trusted provider (PEER::NAME, unix:///path or unencrypted tcp://host:port)
+  -W, --workspace string                        Select the workspace location to load from (local path or git ref)
 ```
 
 ### SEE ALSO
@@ -335,23 +335,23 @@ dagger api with-session python main.py
 ### Options inherited from parent commands
 
 ```
-  -d, --debug                           Enable engine and trace diagnostics
-      --engine string                   Select the engine: cloud, image://, container://, tcp://, tls://, ssh://, kube-pod://, unix:// (or set DAGGER_ENGINE; run 'dagger help engine' for details)
-      --env string                      Apply a named env overlay; writes target it, creating it if missing
-      --git-auth-provider socket        Get Git HTTP credentials from a trusted socket (PEER::NAME, unix:///path or unencrypted tcp://host:port)
-      --mac-provider socket             Run Mac commands on a trusted provider at socket (PEER::NAME, unix:///path or unencrypted tcp://host:port)
-  -E, --no-exit                         Leave the TUI running after completion
-      --progress string                 Progress output format (auto, plain, tty, dots, logs, report) (default "auto")
-  -q, --quiet count                     Reduce verbosity (show progress, but clean up at the end)
-      --registry-auth-provider socket   Get registry credentials from a trusted socket (PEER::NAME, unix:///path or unencrypted tcp://host:port)
-      --secret-provider string          Resolve one secret scheme with a trusted provider (SCHEME=ADDRESS)
-  -i, --shell-on-error                  Open a shell when a Linux or Mac container command fails (needs an interactive terminal)
-  -s, --silent                          Do not show progress at all
-      --stop-timeout duration           How long services and execs get to stop after an interrupt (Ctrl-C, SIGTERM) before they are killed; 0 kills them at once. Overrides stopTimeout in the user config file (default 10s)
-  -v, --verbose count                   Increase verbosity (use -vv or -vvv for more)
-  -w, --web                             Open trace URL in a web browser
-      --windows-provider string         Run Windows commands on a trusted provider (PEER::NAME, unix:///path or unencrypted tcp://host:port)
-  -W, --workspace string                Select the workspace location to load from (local path or git ref)
+  -d, --debug                                   Enable engine and trace diagnostics
+      --default-registry-auth-provider socket   Get registry credentials from a trusted socket (PEER::NAME, unix:///path or unencrypted tcp://host:port)
+      --engine string                           Select the engine: cloud, image://, container://, tcp://, tls://, ssh://, kube-pod://, unix:// (or set DAGGER_ENGINE; run 'dagger help engine' for details)
+      --env string                              Apply a named env overlay; writes target it, creating it if missing
+      --git-auth-provider socket                Get Git HTTP credentials from a trusted socket (PEER::NAME, unix:///path or unencrypted tcp://host:port)
+      --mac-provider socket                     Run Mac commands on a trusted provider at socket (PEER::NAME, unix:///path or unencrypted tcp://host:port)
+  -E, --no-exit                                 Leave the TUI running after completion
+      --progress string                         Progress output format (auto, plain, tty, dots, logs, report) (default "auto")
+  -q, --quiet count                             Reduce verbosity (show progress, but clean up at the end)
+      --secret-provider string                  Resolve one secret scheme with a trusted provider (SCHEME=ADDRESS)
+  -i, --shell-on-error                          Open a shell when a Linux or Mac container command fails (needs an interactive terminal)
+  -s, --silent                                  Do not show progress at all
+      --stop-timeout duration                   How long services and execs get to stop after an interrupt (Ctrl-C, SIGTERM) before they are killed; 0 kills them at once. Overrides stopTimeout in the user config file (default 10s)
+  -v, --verbose count                           Increase verbosity (use -vv or -vvv for more)
+  -w, --web                                     Open trace URL in a web browser
+      --windows-provider string                 Run Windows commands on a trusted provider (PEER::NAME, unix:///path or unencrypted tcp://host:port)
+  -W, --workspace string                        Select the workspace location to load from (local path or git ref)
 ```
 
 ### SEE ALSO
@@ -388,23 +388,23 @@ dagger check [--fail-fast] [MATRIX | LINK]... [OPTIONS]
 ### Options inherited from parent commands
 
 ```
-  -d, --debug                           Enable engine and trace diagnostics
-      --engine string                   Select the engine: cloud, image://, container://, tcp://, tls://, ssh://, kube-pod://, unix:// (or set DAGGER_ENGINE; run 'dagger help engine' for details)
-      --env string                      Apply a named env overlay; writes target it, creating it if missing
-      --git-auth-provider socket        Get Git HTTP credentials from a trusted socket (PEER::NAME, unix:///path or unencrypted tcp://host:port)
-      --mac-provider socket             Run Mac commands on a trusted provider at socket (PEER::NAME, unix:///path or unencrypted tcp://host:port)
-  -E, --no-exit                         Leave the TUI running after completion
-      --progress string                 Progress output format (auto, plain, tty, dots, logs, report) (default "auto")
-  -q, --quiet count                     Reduce verbosity (show progress, but clean up at the end)
-      --registry-auth-provider socket   Get registry credentials from a trusted socket (PEER::NAME, unix:///path or unencrypted tcp://host:port)
-      --secret-provider string          Resolve one secret scheme with a trusted provider (SCHEME=ADDRESS)
-  -i, --shell-on-error                  Open a shell when a Linux or Mac container command fails (needs an interactive terminal)
-  -s, --silent                          Do not show progress at all
-      --stop-timeout duration           How long services and execs get to stop after an interrupt (Ctrl-C, SIGTERM) before they are killed; 0 kills them at once. Overrides stopTimeout in the user config file (default 10s)
-  -v, --verbose count                   Increase verbosity (use -vv or -vvv for more)
-  -w, --web                             Open trace URL in a web browser
-      --windows-provider string         Run Windows commands on a trusted provider (PEER::NAME, unix:///path or unencrypted tcp://host:port)
-  -W, --workspace string                Select the workspace location to load from (local path or git ref)
+  -d, --debug                                   Enable engine and trace diagnostics
+      --default-registry-auth-provider socket   Get registry credentials from a trusted socket (PEER::NAME, unix:///path or unencrypted tcp://host:port)
+      --engine string                           Select the engine: cloud, image://, container://, tcp://, tls://, ssh://, kube-pod://, unix:// (or set DAGGER_ENGINE; run 'dagger help engine' for details)
+      --env string                              Apply a named env overlay; writes target it, creating it if missing
+      --git-auth-provider socket                Get Git HTTP credentials from a trusted socket (PEER::NAME, unix:///path or unencrypted tcp://host:port)
+      --mac-provider socket                     Run Mac commands on a trusted provider at socket (PEER::NAME, unix:///path or unencrypted tcp://host:port)
+  -E, --no-exit                                 Leave the TUI running after completion
+      --progress string                         Progress output format (auto, plain, tty, dots, logs, report) (default "auto")
+  -q, --quiet count                             Reduce verbosity (show progress, but clean up at the end)
+      --secret-provider string                  Resolve one secret scheme with a trusted provider (SCHEME=ADDRESS)
+  -i, --shell-on-error                          Open a shell when a Linux or Mac container command fails (needs an interactive terminal)
+  -s, --silent                                  Do not show progress at all
+      --stop-timeout duration                   How long services and execs get to stop after an interrupt (Ctrl-C, SIGTERM) before they are killed; 0 kills them at once. Overrides stopTimeout in the user config file (default 10s)
+  -v, --verbose count                           Increase verbosity (use -vv or -vvv for more)
+  -w, --web                                     Open trace URL in a web browser
+      --windows-provider string                 Run Windows commands on a trusted provider (PEER::NAME, unix:///path or unencrypted tcp://host:port)
+  -W, --workspace string                        Select the workspace location to load from (local path or git ref)
 ```
 
 ### SEE ALSO
@@ -1255,24 +1255,24 @@ dagger generate [MATRIX | LINK]... [OPTIONS]
 ### Options inherited from parent commands
 
 ```
-  -y, --auto-apply                      Automatically apply changes when an output is returned
-  -d, --debug                           Enable engine and trace diagnostics
-      --engine string                   Select the engine: cloud, image://, container://, tcp://, tls://, ssh://, kube-pod://, unix:// (or set DAGGER_ENGINE; run 'dagger help engine' for details)
-      --env string                      Apply a named env overlay; writes target it, creating it if missing
-      --git-auth-provider socket        Get Git HTTP credentials from a trusted socket (PEER::NAME, unix:///path or unencrypted tcp://host:port)
-      --mac-provider socket             Run Mac commands on a trusted provider at socket (PEER::NAME, unix:///path or unencrypted tcp://host:port)
-  -E, --no-exit                         Leave the TUI running after completion
-      --progress string                 Progress output format (auto, plain, tty, dots, logs, report) (default "auto")
-  -q, --quiet count                     Reduce verbosity (show progress, but clean up at the end)
-      --registry-auth-provider socket   Get registry credentials from a trusted socket (PEER::NAME, unix:///path or unencrypted tcp://host:port)
-      --secret-provider string          Resolve one secret scheme with a trusted provider (SCHEME=ADDRESS)
-  -i, --shell-on-error                  Open a shell when a Linux or Mac container command fails (needs an interactive terminal)
-  -s, --silent                          Do not show progress at all
-      --stop-timeout duration           How long services and execs get to stop after an interrupt (Ctrl-C, SIGTERM) before they are killed; 0 kills them at once. Overrides stopTimeout in the user config file (default 10s)
-  -v, --verbose count                   Increase verbosity (use -vv or -vvv for more)
-  -w, --web                             Open trace URL in a web browser
-      --windows-provider string         Run Windows commands on a trusted provider (PEER::NAME, unix:///path or unencrypted tcp://host:port)
-  -W, --workspace string                Select the workspace location to load from (local path or git ref)
+  -y, --auto-apply                              Automatically apply changes when an output is returned
+  -d, --debug                                   Enable engine and trace diagnostics
+      --default-registry-auth-provider socket   Get registry credentials from a trusted socket (PEER::NAME, unix:///path or unencrypted tcp://host:port)
+      --engine string                           Select the engine: cloud, image://, container://, tcp://, tls://, ssh://, kube-pod://, unix:// (or set DAGGER_ENGINE; run 'dagger help engine' for details)
+      --env string                              Apply a named env overlay; writes target it, creating it if missing
+      --git-auth-provider socket                Get Git HTTP credentials from a trusted socket (PEER::NAME, unix:///path or unencrypted tcp://host:port)
+      --mac-provider socket                     Run Mac commands on a trusted provider at socket (PEER::NAME, unix:///path or unencrypted tcp://host:port)
+  -E, --no-exit                                 Leave the TUI running after completion
+      --progress string                         Progress output format (auto, plain, tty, dots, logs, report) (default "auto")
+  -q, --quiet count                             Reduce verbosity (show progress, but clean up at the end)
+      --secret-provider string                  Resolve one secret scheme with a trusted provider (SCHEME=ADDRESS)
+  -i, --shell-on-error                          Open a shell when a Linux or Mac container command fails (needs an interactive terminal)
+  -s, --silent                                  Do not show progress at all
+      --stop-timeout duration                   How long services and execs get to stop after an interrupt (Ctrl-C, SIGTERM) before they are killed; 0 kills them at once. Overrides stopTimeout in the user config file (default 10s)
+  -v, --verbose count                           Increase verbosity (use -vv or -vvv for more)
+  -w, --web                                     Open trace URL in a web browser
+      --windows-provider string                 Run Windows commands on a trusted provider (PEER::NAME, unix:///path or unencrypted tcp://host:port)
+  -W, --workspace string                        Select the workspace location to load from (local path or git ref)
 ```
 
 ### SEE ALSO
@@ -2843,23 +2843,23 @@ dagger shell [MATRIX | LINK] [OPTIONS]
 ### Options inherited from parent commands
 
 ```
-  -d, --debug                           Enable engine and trace diagnostics
-      --engine string                   Select the engine: cloud, image://, container://, tcp://, tls://, ssh://, kube-pod://, unix:// (or set DAGGER_ENGINE; run 'dagger help engine' for details)
-      --env string                      Apply a named env overlay; writes target it, creating it if missing
-      --git-auth-provider socket        Get Git HTTP credentials from a trusted socket (PEER::NAME, unix:///path or unencrypted tcp://host:port)
-      --mac-provider socket             Run Mac commands on a trusted provider at socket (PEER::NAME, unix:///path or unencrypted tcp://host:port)
-  -E, --no-exit                         Leave the TUI running after completion
-      --progress string                 Progress output format (auto, plain, tty, dots, logs, report) (default "auto")
-  -q, --quiet count                     Reduce verbosity (show progress, but clean up at the end)
-      --registry-auth-provider socket   Get registry credentials from a trusted socket (PEER::NAME, unix:///path or unencrypted tcp://host:port)
-      --secret-provider string          Resolve one secret scheme with a trusted provider (SCHEME=ADDRESS)
-  -i, --shell-on-error                  Open a shell when a Linux or Mac container command fails (needs an interactive terminal)
-  -s, --silent                          Do not show progress at all
-      --stop-timeout duration           How long services and execs get to stop after an interrupt (Ctrl-C, SIGTERM) before they are killed; 0 kills them at once. Overrides stopTimeout in the user config file (default 10s)
-  -v, --verbose count                   Increase verbosity (use -vv or -vvv for more)
-  -w, --web                             Open trace URL in a web browser
-      --windows-provider string         Run Windows commands on a trusted provider (PEER::NAME, unix:///path or unencrypted tcp://host:port)
-  -W, --workspace string                Select the workspace location to load from (local path or git ref)
+  -d, --debug                                   Enable engine and trace diagnostics
+      --default-registry-auth-provider socket   Get registry credentials from a trusted socket (PEER::NAME, unix:///path or unencrypted tcp://host:port)
+      --engine string                           Select the engine: cloud, image://, container://, tcp://, tls://, ssh://, kube-pod://, unix:// (or set DAGGER_ENGINE; run 'dagger help engine' for details)
+      --env string                              Apply a named env overlay; writes target it, creating it if missing
+      --git-auth-provider socket                Get Git HTTP credentials from a trusted socket (PEER::NAME, unix:///path or unencrypted tcp://host:port)
+      --mac-provider socket                     Run Mac commands on a trusted provider at socket (PEER::NAME, unix:///path or unencrypted tcp://host:port)
+  -E, --no-exit                                 Leave the TUI running after completion
+      --progress string                         Progress output format (auto, plain, tty, dots, logs, report) (default "auto")
+  -q, --quiet count                             Reduce verbosity (show progress, but clean up at the end)
+      --secret-provider string                  Resolve one secret scheme with a trusted provider (SCHEME=ADDRESS)
+  -i, --shell-on-error                          Open a shell when a Linux or Mac container command fails (needs an interactive terminal)
+  -s, --silent                                  Do not show progress at all
+      --stop-timeout duration                   How long services and execs get to stop after an interrupt (Ctrl-C, SIGTERM) before they are killed; 0 kills them at once. Overrides stopTimeout in the user config file (default 10s)
+  -v, --verbose count                           Increase verbosity (use -vv or -vvv for more)
+  -w, --web                                     Open trace URL in a web browser
+      --windows-provider string                 Run Windows commands on a trusted provider (PEER::NAME, unix:///path or unencrypted tcp://host:port)
+  -W, --workspace string                        Select the workspace location to load from (local path or git ref)
 ```
 
 ### SEE ALSO
@@ -2888,23 +2888,23 @@ dagger start [MATRIX | LINK]... [OPTIONS]
 ### Options inherited from parent commands
 
 ```
-  -d, --debug                           Enable engine and trace diagnostics
-      --engine string                   Select the engine: cloud, image://, container://, tcp://, tls://, ssh://, kube-pod://, unix:// (or set DAGGER_ENGINE; run 'dagger help engine' for details)
-      --env string                      Apply a named env overlay; writes target it, creating it if missing
-      --git-auth-provider socket        Get Git HTTP credentials from a trusted socket (PEER::NAME, unix:///path or unencrypted tcp://host:port)
-      --mac-provider socket             Run Mac commands on a trusted provider at socket (PEER::NAME, unix:///path or unencrypted tcp://host:port)
-  -E, --no-exit                         Leave the TUI running after completion
-      --progress string                 Progress output format (auto, plain, tty, dots, logs, report) (default "auto")
-  -q, --quiet count                     Reduce verbosity (show progress, but clean up at the end)
-      --registry-auth-provider socket   Get registry credentials from a trusted socket (PEER::NAME, unix:///path or unencrypted tcp://host:port)
-      --secret-provider string          Resolve one secret scheme with a trusted provider (SCHEME=ADDRESS)
-  -i, --shell-on-error                  Open a shell when a Linux or Mac container command fails (needs an interactive terminal)
-  -s, --silent                          Do not show progress at all
-      --stop-timeout duration           How long services and execs get to stop after an interrupt (Ctrl-C, SIGTERM) before they are killed; 0 kills them at once. Overrides stopTimeout in the user config file (default 10s)
-  -v, --verbose count                   Increase verbosity (use -vv or -vvv for more)
-  -w, --web                             Open trace URL in a web browser
-      --windows-provider string         Run Windows commands on a trusted provider (PEER::NAME, unix:///path or unencrypted tcp://host:port)
-  -W, --workspace string                Select the workspace location to load from (local path or git ref)
+  -d, --debug                                   Enable engine and trace diagnostics
+      --default-registry-auth-provider socket   Get registry credentials from a trusted socket (PEER::NAME, unix:///path or unencrypted tcp://host:port)
+      --engine string                           Select the engine: cloud, image://, container://, tcp://, tls://, ssh://, kube-pod://, unix:// (or set DAGGER_ENGINE; run 'dagger help engine' for details)
+      --env string                              Apply a named env overlay; writes target it, creating it if missing
+      --git-auth-provider socket                Get Git HTTP credentials from a trusted socket (PEER::NAME, unix:///path or unencrypted tcp://host:port)
+      --mac-provider socket                     Run Mac commands on a trusted provider at socket (PEER::NAME, unix:///path or unencrypted tcp://host:port)
+  -E, --no-exit                                 Leave the TUI running after completion
+      --progress string                         Progress output format (auto, plain, tty, dots, logs, report) (default "auto")
+  -q, --quiet count                             Reduce verbosity (show progress, but clean up at the end)
+      --secret-provider string                  Resolve one secret scheme with a trusted provider (SCHEME=ADDRESS)
+  -i, --shell-on-error                          Open a shell when a Linux or Mac container command fails (needs an interactive terminal)
+  -s, --silent                                  Do not show progress at all
+      --stop-timeout duration                   How long services and execs get to stop after an interrupt (Ctrl-C, SIGTERM) before they are killed; 0 kills them at once. Overrides stopTimeout in the user config file (default 10s)
+  -v, --verbose count                           Increase verbosity (use -vv or -vvv for more)
+  -w, --web                                     Open trace URL in a web browser
+      --windows-provider string                 Run Windows commands on a trusted provider (PEER::NAME, unix:///path or unencrypted tcp://host:port)
+  -W, --workspace string                        Select the workspace location to load from (local path or git ref)
 ```
 
 ### SEE ALSO
@@ -3316,24 +3316,24 @@ dagger workspace exec [OPTIONS] [--] COMMAND [ARGS...] [flags]
 ### Options inherited from parent commands
 
 ```
-  -y, --auto-apply                      Automatically apply changes when an output is returned
-  -d, --debug                           Enable engine and trace diagnostics
-      --engine string                   Select the engine: cloud, image://, container://, tcp://, tls://, ssh://, kube-pod://, unix:// (or set DAGGER_ENGINE; run 'dagger help engine' for details)
-      --env string                      Apply a named env overlay; writes target it, creating it if missing
-      --git-auth-provider socket        Get Git HTTP credentials from a trusted socket (PEER::NAME, unix:///path or unencrypted tcp://host:port)
-      --mac-provider socket             Run Mac commands on a trusted provider at socket (PEER::NAME, unix:///path or unencrypted tcp://host:port)
-  -E, --no-exit                         Leave the TUI running after completion
-      --progress string                 Progress output format (auto, plain, tty, dots, logs, report) (default "auto")
-  -q, --quiet count                     Reduce verbosity (show progress, but clean up at the end)
-      --registry-auth-provider socket   Get registry credentials from a trusted socket (PEER::NAME, unix:///path or unencrypted tcp://host:port)
-      --secret-provider string          Resolve one secret scheme with a trusted provider (SCHEME=ADDRESS)
-  -i, --shell-on-error                  Open a shell when a Linux or Mac container command fails (needs an interactive terminal)
-  -s, --silent                          Do not show progress at all
-      --stop-timeout duration           How long services and execs get to stop after an interrupt (Ctrl-C, SIGTERM) before they are killed; 0 kills them at once. Overrides stopTimeout in the user config file (default 10s)
-  -v, --verbose count                   Increase verbosity (use -vv or -vvv for more)
-  -w, --web                             Open trace URL in a web browser
-      --windows-provider string         Run Windows commands on a trusted provider (PEER::NAME, unix:///path or unencrypted tcp://host:port)
-  -W, --workspace string                Select the workspace location to load from (local path or git ref)
+  -y, --auto-apply                              Automatically apply changes when an output is returned
+  -d, --debug                                   Enable engine and trace diagnostics
+      --default-registry-auth-provider socket   Get registry credentials from a trusted socket (PEER::NAME, unix:///path or unencrypted tcp://host:port)
+      --engine string                           Select the engine: cloud, image://, container://, tcp://, tls://, ssh://, kube-pod://, unix:// (or set DAGGER_ENGINE; run 'dagger help engine' for details)
+      --env string                              Apply a named env overlay; writes target it, creating it if missing
+      --git-auth-provider socket                Get Git HTTP credentials from a trusted socket (PEER::NAME, unix:///path or unencrypted tcp://host:port)
+      --mac-provider socket                     Run Mac commands on a trusted provider at socket (PEER::NAME, unix:///path or unencrypted tcp://host:port)
+  -E, --no-exit                                 Leave the TUI running after completion
+      --progress string                         Progress output format (auto, plain, tty, dots, logs, report) (default "auto")
+  -q, --quiet count                             Reduce verbosity (show progress, but clean up at the end)
+      --secret-provider string                  Resolve one secret scheme with a trusted provider (SCHEME=ADDRESS)
+  -i, --shell-on-error                          Open a shell when a Linux or Mac container command fails (needs an interactive terminal)
+  -s, --silent                                  Do not show progress at all
+      --stop-timeout duration                   How long services and execs get to stop after an interrupt (Ctrl-C, SIGTERM) before they are killed; 0 kills them at once. Overrides stopTimeout in the user config file (default 10s)
+  -v, --verbose count                           Increase verbosity (use -vv or -vvv for more)
+  -w, --web                                     Open trace URL in a web browser
+      --windows-provider string                 Run Windows commands on a trusted provider (PEER::NAME, unix:///path or unencrypted tcp://host:port)
+  -W, --workspace string                        Select the workspace location to load from (local path or git ref)
 ```
 
 ### SEE ALSO
