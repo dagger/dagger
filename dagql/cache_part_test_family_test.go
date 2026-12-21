@@ -323,6 +323,9 @@ func (r *partTestRef) Mount(context.Context, bool) (snapshots.MountableRef, erro
 func (r *partTestRef) ExportChain(context.Context, config.RefConfig) (*snapshots.ExportChain, error) {
 	panic("part test: a reference is never exported")
 }
+func (r *partTestRef) ChainSnapshotIDs(context.Context) ([]string, error) {
+	panic("part test: a reference is never exported")
+}
 func (r *partTestRef) ExportFileChain(context.Context, config.RefConfig, string) (*snapshots.ExportChain, error) {
 	panic("part test: a reference is never exported")
 }
