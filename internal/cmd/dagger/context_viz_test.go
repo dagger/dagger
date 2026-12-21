@@ -268,6 +268,7 @@ func TestBuildContextVizSnapshotAfterCompaction(t *testing.T) {
 	conv := &vizConversation{
 		AutoCompact: true, Threshold: 160_000, ContextWindow: vizWindow(200_000),
 		ContextTokens: 100,
+		Retained:      3,
 		Messages: []vizMessage{
 			{Role: "SUMMARY", Content: []vizBlock{{Kind: "TEXT", Text: "note"}}, TokenUsage: vizUsage{TotalTokens: 180_000}},
 			{Role: "USER", Content: []vizBlock{{Kind: "TEXT", Text: "task"}}},
@@ -277,6 +278,9 @@ func TestBuildContextVizSnapshotAfterCompaction(t *testing.T) {
 	// Before the next request even the most recent usage belongs to the old prefix.
 	first := buildContextVizSnapshot(conv)
 	assert.EqualValues(t, 100, first.ClassifiedTokens)
+	for _, item := range first.Items {
+		assert.True(t, item.Est)
+	}
 	conv.ContextTokens = 2000
 	conv.Messages = append(conv.Messages, vizMessage{
 		Role: "ASSISTANT", Content: []vizBlock{{Kind: "TEXT", Text: "done"}},
@@ -284,10 +288,35 @@ func TestBuildContextVizSnapshotAfterCompaction(t *testing.T) {
 	})
 	snap := buildContextVizSnapshot(conv)
 	assert.EqualValues(t, 2000, snap.ClassifiedTokens)
-	assert.EqualValues(t, 500, vizFindCategory(t, snap, vizCatUser).Tokens)
-	assert.EqualValues(t, 1500, vizFindCategory(t, snap, vizCatAssistant).Tokens)
+	assert.EqualValues(t, 1990/3, vizFindCategory(t, snap, vizCatUser).Tokens)
+	assert.EqualValues(t, 2000-1990/3, vizFindCategory(t, snap, vizCatAssistant).Tokens)
+	assert.EqualValues(t, 10, snap.Items[3].Tokens)
 	assert.Equal(t, 40_000, snap.ReserveTokens)
 	require.Len(t, snap.Calls, 2, "retain actual call statistics separately")
+}
+
+func TestContextVizPendingAfterHandoff(t *testing.T) {
+	conv := &vizConversation{Retained: 1, ContextTokens: 3100, Messages: []vizMessage{
+		{Role: "SUMMARY", Content: []vizBlock{{Kind: "TEXT", Text: "note"}}},
+		{Role: "USER", Content: []vizBlock{{Kind: "TEXT", Text: "next"}}},
+		{Role: "ASSISTANT", Content: []vizBlock{{Kind: "TOOL_CALL", CallID: "1", ToolName: "read"}}, TokenUsage: vizUsage{InputTokens: 2070, OutputTokens: 30}},
+		{Role: "USER", Content: []vizBlock{{Kind: "TOOL_RESULT", CallID: "1", Text: strings.Repeat("x", 4000)}}},
+	}}
+	snap := buildContextVizSnapshot(conv)
+	assert.EqualValues(t, 3100, snap.ClassifiedTokens)
+	assert.EqualValues(t, 30, snap.Items[2].Tokens)
+	assert.False(t, snap.Items[2].Est)
+	assert.EqualValues(t, 1000, snap.Items[3].Tokens)
+	assert.True(t, snap.Items[3].Est)
+
+	conv.ContextTokens = 3200
+	conv.Messages = append(conv.Messages, vizMessage{Role: "ASSISTANT", Content: []vizBlock{{Kind: "TEXT", Text: "done"}}, TokenUsage: vizUsage{InputTokens: 3180, OutputTokens: 20}})
+	snap = buildContextVizSnapshot(conv)
+	assert.EqualValues(t, 3200, snap.ClassifiedTokens)
+	assert.EqualValues(t, 30, snap.Items[2].Tokens)
+	assert.EqualValues(t, 1080, snap.Items[3].Tokens)
+	assert.False(t, snap.Items[3].Est)
+	assert.EqualValues(t, 20, snap.Items[4].Tokens)
 }
 
 func TestBuildContextVizSnapshotMultiCallWindows(t *testing.T) {

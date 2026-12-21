@@ -136,6 +136,10 @@ func (s llmSchema) Install(srv *dagql.Server) {
 			WithInput(llmSessionInput).
 			View(AfterVersion("v1.0.0-0")).
 			Doc("The model's total context window in tokens, or null if unknown (e.g. a local or uncatalogued model)."),
+		// The CLI context visualizer needs the same calibration boundary as contextTokens.
+		dagql.Func("__retainedMessageCount", func(_ context.Context, llm *core.LLM, _ struct{}) (int, error) {
+			return llm.RetainedMessageCount(), nil
+		}).View(AfterVersion(core.LLMCompactionVersion)),
 		dagql.Func("messages", s.messages).
 			View(AfterVersion("v1.0.0-0")).
 			Doc("The active conversation as structured messages, in request order.").

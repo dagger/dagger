@@ -55,6 +55,7 @@ const contextVizQuery = `query ContextViz($id: ID!) {
       autoCompactionEnabled
       autoCompactionThreshold
       contextTokens
+      retained: __retainedMessageCount
       tools
       skills {
         name
@@ -93,6 +94,7 @@ type vizConversation struct {
 	ContextTokens int          `json:"contextTokens"`
 	Tools         string       `json:"tools"`
 	Skills        []vizSkill   `json:"skills"`
+	Retained      int          `json:"retained"`
 	Messages      []vizMessage `json:"messages"`
 }
 
@@ -441,13 +443,7 @@ func buildContextVizSnapshot(conv *vizConversation) *contextVizSnapshot {
 	callIdx := 0
 	callTool := map[string]string{}
 	var prevCache *vizUsage
-	var compacted bool
-	for _, msg := range conv.Messages {
-		if msg.Role == "SUMMARY" {
-			// The handoff precedes all retained exchanges. Their calls may
-			// have measured a different prefix, even the most recent call.
-			compacted = true
-		}
+	for i, msg := range conv.Messages {
 		isCall := msg.Role == "ASSISTANT" && msg.TokenUsage.hasTokens()
 		firstItem := len(snap.Items)
 		var responseItems []int
@@ -544,7 +540,9 @@ func buildContextVizSnapshot(conv *vizConversation) *contextVizSnapshot {
 			prevCache = &usage
 		}
 		snap.Calls = append(snap.Calls, call)
-		if compacted {
+		if i < conv.Retained {
+			// Keep the historical call for the cache chart, but it measured
+			// the old prefix. The first new call will calibrate these items.
 			window = append(window, responseItems...)
 			continue
 		}
@@ -567,12 +565,6 @@ func buildContextVizSnapshot(conv *vizConversation) *contextVizSnapshot {
 		unattributed += vizDistribute(snap.Items, window, delta-outBudget)
 		unattributed += vizDistribute(snap.Items, responseItems, outBudget)
 		window = window[:0]
-	}
-
-	if compacted {
-		// Keep historical calls for the cache chart, but distribute the
-		// engine's active context budget once across the whole new prefix.
-		unattributed += vizDistribute(snap.Items, window, int64(conv.ContextTokens))
 	}
 
 	// Total per category from the (now calibrated) items.

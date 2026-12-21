@@ -47,6 +47,21 @@ func (u *LLMTokenUsage) add(other *LLMTokenUsage) {
 	u.TotalTokens += other.TotalTokens
 }
 
+// RetainedMessageCount is the length of the active prefix installed by
+// the last handoff. Only later calls can measure the new context. Count
+// positions rather than storing a length: system prompts can be removed.
+func (llm *LLM) RetainedMessageCount() int {
+	if llm.archive == nil {
+		return 0
+	}
+	for i, msg := range llm.Messages {
+		if msg.position == 0 {
+			return i
+		}
+	}
+	return len(llm.Messages)
+}
+
 // MessageHistory returns active context in request order or the complete
 // record in commit order, including each summary at the point it was made.
 func (llm *LLM) MessageHistory(includeCompacted bool) []*LLMMessage {

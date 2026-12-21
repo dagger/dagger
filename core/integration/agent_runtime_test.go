@@ -674,6 +674,18 @@ func (AgentRuntimeSuite) TestCompaction(ctx context.Context, t *testctx.T) {
 	pending, err := seed.HasPending(ctx)
 	require.NoError(t, err)
 	require.False(t, pending)
+	// The visualizer must be able to separate retained usage from the
+	// first fresh measurement in request order, without reading the archive.
+	vizID, err := seed.WithPrompt("first").WithResponse(text("reply")).
+		WithPrompt("recent").WithResponse(text("kept")).WithCompaction("handoff").
+		WithPrompt("next").WithResponse(text("fresh")).ID(ctx)
+	require.NoError(t, err)
+	viz, err := testutil.QueryWithClient[struct {
+		Node struct{ Retained int } `json:"node"`
+	}](c, t, `query($id: ID!) { node(id: $id) { ... on LLM { retained: __retainedMessageCount } } }`,
+		&testutil.QueryOptions{Variables: map[string]any{"id": vizID}})
+	require.NoError(t, err)
+	require.Equal(t, 3, viz.Node.Retained, "handoff, recent prompt, retained response")
 	all, err := seed.Messages(ctx, sdkcore.LLMMessagesOpts{IncludeCompacted: true})
 	require.NoError(t, err)
 	require.Len(t, all, 4)
