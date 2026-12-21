@@ -681,6 +681,93 @@ func (ChecksAffectedSuite) TestShallowClone(ctx context.Context, t *testctx.T) {
 	require.Contains(t, out, "depends on `docs/readme.md`")
 }
 
+// A partial clone has the blobs of the commits it checked out and fetches the
+// others from its remote when git needs them. --since and --uncommitted read
+// the trees of HEAD and of the merge base, so the engine has the client fetch
+// the blobs of those and of nothing else: not those of the history between
+// them, which would be downloaded into the user's checkout and packed.
+//
+// The clone is also a sparse checkout, so the blobs of HEAD's own tree outside
+// the directories it checked out are missing too.
+func (ChecksAffectedSuite) TestPartialClone(ctx context.Context, t *testctx.T) {
+	c := connect(ctx, t)
+	// main has 30 versions of a file no check reads, and a directory the clone
+	// will not check out. feature changes the docs on top of it.
+	origin := affectedWorkspace(t, c).
+		WithNewFile("vendor/lib/a.txt", "vendor a").
+		WithNewFile("vendor/lib/b.txt", "vendor b").
+		WithExec([]string{"git", "add", "."}).
+		WithExec([]string{"git", "commit", "-qm", "vendor"}).
+		WithExec([]string{"sh", "-c", `for i in $(seq 1 30); do echo "version $i" > notes.txt; git add notes.txt; git commit -qm "notes $i"; done`}).
+		WithExec([]string{"git", "checkout", "-q", "-b", "feature"}).
+		WithNewFile("docs/readme.md", "changed").
+		WithExec([]string{"git", "commit", "-qam", "docs"}).
+		WithExec([]string{"git", "config", "uploadpack.allowFilter", "true"}).
+		WithExec([]string{"git", "config", "uploadpack.allowAnySHA1InWant", "true"})
+
+	// In the clone, a commit that only the clone has (its blob is on no
+	// remote) and an uncommitted edit. missing counts the blobs of the
+	// history the clone lacks, as the client's packing of a whole checkout
+	// would fetch them.
+	script := `set -eu
+git clone -q --filter=blob:none --sparse file:///work /clone
+cd /clone
+git sparse-checkout set app docs-module src docs
+echo local > src/a.txt
+git commit -qam unpushed
+echo edited > docs/readme.md
+missing() { GIT_NO_LAZY_FETCH=1 git rev-list --objects --branches --tags HEAD --missing=print | grep -c '^?' || true; }
+before=$(missing)
+dagger check -l --since=origin/main > /tmp/since.out 2> /tmp/since.err
+afterSince=$(missing)
+dagger check -l --uncommitted > /tmp/uncommitted.out 2> /tmp/uncommitted.err
+afterUncommitted=$(missing)
+echo "== counts"; echo "$before $afterSince $afterUncommitted"
+echo "== since info"; cat /tmp/since.err
+echo "== since list"; cat /tmp/since.out
+echo "== uncommitted info"; cat /tmp/uncommitted.err
+echo "== uncommitted list"; cat /tmp/uncommitted.out
+`
+	out, err := origin.
+		WithEnvVariable("XDG_STATE_HOME", "/tmp").
+		WithMountedTemp("/tmp").
+		WithExec([]string{"sh", "-c", script}, core.ContainerWithExecOpts{DisableDaggerInDagger: true}).
+		Stdout(ctx)
+	require.NoError(t, err)
+	t.Logf("dagger check -l in a partial clone\n%s", out)
+	section := func(name string) string {
+		_, rest, ok := strings.Cut(out, "== "+name+"\n")
+		require.True(t, ok, name)
+		body, _, _ := strings.Cut(rest, "\n== ")
+		return body
+	}
+
+	var before, afterSince, afterUncommitted int
+	_, err = fmt.Sscanf(section("counts"), "%d %d %d", &before, &afterSince, &afterUncommitted)
+	require.NoError(t, err)
+	require.Greater(t, before, 25, "the clone lacks the blobs of the history")
+	// The tree of the merge base and the tree of HEAD outside the sparse
+	// checkout are fetched: three blobs. Reading the whole history would have
+	// left none of the history's blobs missing.
+	require.LessOrEqual(t, before-afterSince, 4, "only the blobs of the two trees are fetched")
+	require.Greater(t, afterSince, 25, "the blobs of the history between them are not")
+	require.Equal(t, afterSince, afterUncommitted, "HEAD's tree is already there")
+
+	// The same answers as from a full clone: the commit only the clone has is
+	// read from it, as is the edit, and the commit the remote has.
+	require.Contains(t, section("since info"), "2 of 2 checks are affected by 2 changed files")
+	since := section("since list")
+	require.Contains(t, since, "verifyApp")
+	require.Contains(t, since, "verifyDocs")
+	require.Contains(t, since, "depends on `src/a.txt`")
+	require.Contains(t, since, "depends on `docs/readme.md`")
+
+	require.Contains(t, section("uncommitted info"), "1 of 2 checks are affected by 1 changed file")
+	uncommitted := section("uncommitted list")
+	require.Contains(t, uncommitted, "verifyDocs")
+	require.NotContains(t, uncommitted, "verifyApp")
+}
+
 // With scale-out a check's object is made on a cloud engine, so a change has
 // nothing to compare: the command says so, whichever way scale-out was asked for.
 func (ChecksAffectedSuite) TestScaleOutIsRefused(ctx context.Context, t *testctx.T) {
