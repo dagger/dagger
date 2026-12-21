@@ -93,6 +93,9 @@ type exportChainTestManager struct {
 	// the Files' chain builds begun.
 	fail       bool
 	fileStarts int
+	// onChain, when set, runs as each snapshot's chain begins to export, with
+	// the snapshot.
+	onChain func(snapshotID string)
 
 	mu       sync.Mutex
 	building int
@@ -145,6 +148,9 @@ func (r *exportChainTestRef) Mount(context.Context, bool) (snapshots.MountableRe
 	panic("an export's chains don't mount here")
 }
 func (r *exportChainTestRef) ExportChain(ctx context.Context, _ config.RefConfig) (*snapshots.ExportChain, error) {
+	if r.manager.onChain != nil {
+		r.manager.onChain(r.id)
+	}
 	if r.manager.chains != nil {
 		if chain, ok := r.manager.chains[r.id]; ok {
 			return chain, nil
