@@ -18,6 +18,7 @@ import (
 	"github.com/dagger/dagger/dagql"
 	"github.com/dagger/dagger/dagql/call"
 	"github.com/dagger/dagger/engine"
+	"github.com/dagger/dagger/engine/wcprof"
 	"github.com/dagger/dagger/util/hashutil"
 )
 
@@ -769,7 +770,11 @@ func (s *workspaceSchema) artifacts(ctx context.Context, parent dagql.ObjectResu
 // is keyed by those, and shared by every client and session that loads them
 // the same way. Any other workspace is keyed per call anyway (see
 // currentWorkspace), so its discovery stays per client and is not kept.
-func (s *workspaceSchema) artifactsCacheKey(ctx context.Context, parent dagql.ObjectResult[*core.Workspace], args workspaceArtifactsArgs, req *dagql.CallRequest) error {
+func (s *workspaceSchema) artifactsCacheKey(ctx context.Context, parent dagql.ObjectResult[*core.Workspace], args workspaceArtifactsArgs, req *dagql.CallRequest) (rerr error) {
+	// The key's hook runs before the call's op begins, so its time is recorded
+	// as its own op under the caller's.
+	ctx, keyOp := wcprof.BeginOp(ctx, wcprof.OpKindIO, "workspace.artifacts.key", wcprof.OpOpts{WorkType: wcprof.WorkTypeEngine})
+	defer func() { keyOp.End(core.ProfStepOutcome(rerr)) }()
 	if !parent.Self().HasContentIdentity() {
 		client, err := dagql.PerClientInput.Resolver(ctx, nil)
 		if err != nil {
@@ -791,11 +796,11 @@ func (s *workspaceSchema) artifactsCacheKey(ctx context.Context, parent dagql.Ob
 		// artifacts, so its key covers the same modules.
 		include = paths
 	}
-	inputs, err := s.artifactDiscoveryInputs(ctx, parent, artifactModuleIncludes(include), matrices)
+	inputs, err := s.profiledArtifactDiscoveryInputs(ctx, "key", parent, artifactModuleIncludes(include), matrices)
 	if err != nil {
 		return err
 	}
-	key, err := inputs.digest(ctx)
+	key, err := inputs.profiledDigest(ctx)
 	if err != nil {
 		return err
 	}
@@ -817,24 +822,46 @@ type artifactDiscoveryInputs struct {
 	mains    map[string]bool
 }
 
+// profiledArtifactDiscoveryInputs is artifactDiscoveryInputs as an op of the
+// profile, which step names: "key" for the cache key's hook, "resolve" for the
+// resolver of a call that missed, and "session" for a session's shared listing.
+func (s *workspaceSchema) profiledArtifactDiscoveryInputs(ctx context.Context, step string, parent dagql.ObjectResult[*core.Workspace], include, matrices []string) (*artifactDiscoveryInputs, error) {
+	return core.ProfStepValue(ctx, "workspace.artifacts.inputs", step, func(ctx context.Context, _ *wcprof.Op) (*artifactDiscoveryInputs, error) {
+		return s.artifactDiscoveryInputs(ctx, parent, include, matrices)
+	})
+}
+
 // artifactDiscoveryInputs reads them with ctx already in the workspace's
 // client context (see withWorkspaceClientContext).
 func (s *workspaceSchema) artifactDiscoveryInputs(ctx context.Context, parent dagql.ObjectResult[*core.Workspace], include, matrices []string) (*artifactDiscoveryInputs, error) {
-	cfg, err := workspaceEffectiveConfig(ctx, parent.Self())
+	cfg, err := core.ProfStepValue(ctx, "workspace.artifacts.inputs.config", "", func(ctx context.Context, _ *wcprof.Op) (*workspace.Config, error) {
+		return workspaceEffectiveConfig(ctx, parent.Self())
+	})
 	if err != nil {
 		return nil, err
+	}
+	mainNames := func() (map[string]bool, error) {
+		return core.ProfStepValue(ctx, "workspace.artifacts.inputs.mains", "", func(ctx context.Context, _ *wcprof.Op) (map[string]bool, error) {
+			return workspaceMainNames(ctx, parent.Self())
+		})
+	}
+	targetModules := func(step string, names []string, mode core.ModuleLoadMode) ([]dagql.ObjectResult[*core.Module], []core.ModuleLoadFailure, error) {
+		ctx, op := wcprof.BeginOp(ctx, wcprof.OpKindIO, "workspace.artifacts.inputs.modules", wcprof.OpOpts{Ident: step, WorkType: wcprof.WorkTypeEngine})
+		mods, failures, err := s.workspaceTargetModules(ctx, parent, names, mode)
+		op.End(core.ProfStepOutcome(err))
+		return mods, failures, err
 	}
 	load, supplies, none := matrixModuleLoad(cfg, include, matrices, coreObjectType(ctx))
 	if none {
 		// The rows of the workspace's SDKs come from the configuration.
-		mains, err := workspaceMainNames(ctx, parent.Self())
+		mains, err := mainNames()
 		if err != nil {
 			return nil, err
 		}
 		withPendingProviderMains(cfg, mains)
 		return &artifactDiscoveryInputs{cfg: cfg, mains: mains}, nil
 	}
-	mods, failures, err := s.workspaceTargetModules(ctx, parent, load, core.ModuleLoadRepairing)
+	mods, failures, err := targetModules("load", load, core.ModuleLoadRepairing)
 	if err != nil {
 		return nil, err
 	}
@@ -845,12 +872,12 @@ func (s *workspaceSchema) artifactDiscoveryInputs(ctx context.Context, parent da
 	if len(quiet) > 0 {
 		slices.Sort(quiet)
 		quiet = slices.Compact(quiet)
-		extra, _, err = s.workspaceTargetModules(ctx, parent, quiet, core.ModuleLoadMetadata)
+		extra, _, err = targetModules("quiet", quiet, core.ModuleLoadMetadata)
 		if err != nil {
 			return nil, err
 		}
 	}
-	mains, err := workspaceMainNames(ctx, parent.Self())
+	mains, err := mainNames()
 	if err != nil {
 		return nil, err
 	}
@@ -1094,6 +1121,13 @@ func includedModuleFilter(cfg *workspace.Config, include []string) func(name str
 	}
 }
 
+// profiledDigest is digest as an op of the profile.
+func (inputs *artifactDiscoveryInputs) profiledDigest(ctx context.Context) (string, error) {
+	return core.ProfStepValue(ctx, "workspace.artifacts.digest", "", func(ctx context.Context, _ *wcprof.Op) (string, error) {
+		return inputs.digest(ctx)
+	})
+}
+
 // digest identifies the inputs. A module counts by its implementation,
 // which is the same wherever the same module is loaded, as a workspace
 // records its client's modules (see Server.CurrentClientModules).
@@ -1160,14 +1194,14 @@ func (s *workspaceSchema) collectArtifacts(ctx context.Context, parent dagql.Obj
 	if err != nil {
 		return nil, err
 	}
-	inputs, err := s.artifactDiscoveryInputs(ctx, parent, artifactModuleIncludes(include), matrices)
+	inputs, err := s.profiledArtifactDiscoveryInputs(ctx, "resolve", parent, artifactModuleIncludes(include), matrices)
 	if err != nil {
 		return nil, err
 	}
 	if len(matrices) > 0 {
 		include = nil
 	}
-	return s.listArtifacts(ctx, parent, include, inputs)
+	return s.profiledListArtifacts(ctx, parent, include, inputs)
 }
 
 // sessionArtifacts is collectArtifacts with its listing shared in a session by
@@ -1177,7 +1211,7 @@ func (s *workspaceSchema) sessionArtifacts(ctx context.Context, parent dagql.Obj
 	if err != nil {
 		return nil, err
 	}
-	inputs, err := s.artifactDiscoveryInputs(ctx, parent, artifactModuleIncludes(include), matrices)
+	inputs, err := s.profiledArtifactDiscoveryInputs(ctx, "session", parent, artifactModuleIncludes(include), matrices)
 	if err != nil {
 		return nil, err
 	}
@@ -1185,7 +1219,7 @@ func (s *workspaceSchema) sessionArtifacts(ctx context.Context, parent dagql.Obj
 		include = nil
 	}
 	list := func(ctx context.Context) (*core.Artifacts, error) {
-		return s.listArtifacts(ctx, parent, include, inputs)
+		return s.profiledListArtifacts(ctx, parent, include, inputs)
 	}
 	cache, err := dagql.EngineCache(ctx)
 	if err != nil {
@@ -1199,7 +1233,7 @@ func (s *workspaceSchema) sessionArtifacts(ctx context.Context, parent dagql.Obj
 	if err != nil {
 		return nil, err
 	}
-	discovery, err := inputs.digest(ctx)
+	discovery, err := inputs.profiledDigest(ctx)
 	if err != nil {
 		// A module with no source has no digest, and the listing needs no key.
 		return list(ctx)
@@ -1223,6 +1257,13 @@ func (s *workspaceSchema) sessionArtifacts(ctx context.Context, parent dagql.Obj
 		return nil, fmt.Errorf("workspace artifacts: unexpected %T", res.Value())
 	}
 	return artifacts, nil
+}
+
+// profiledListArtifacts is listArtifacts as an op of the profile.
+func (s *workspaceSchema) profiledListArtifacts(ctx context.Context, parent dagql.ObjectResult[*core.Workspace], include []string, inputs *artifactDiscoveryInputs) (*core.Artifacts, error) {
+	return core.ProfStepValue(ctx, "workspace.artifacts.list", "", func(ctx context.Context, _ *wcprof.Op) (*core.Artifacts, error) {
+		return s.listArtifacts(ctx, parent, include, inputs)
+	})
 }
 
 // listArtifacts lists the artifacts that the include patterns match, from what
