@@ -189,13 +189,15 @@ type contentsRecompressed struct {
 // the memo, and did not compress: how many, their blobs' size and the size of
 // the files. A streamed file's digest is taken before it is compressed, from
 // its file in the snapshot: Unopened counts the streamed files that could not
-// be, and Mismatch the streamed files that were compressed whose digest, taken
-// as they were compressed, was not the one taken from the snapshot.
+// be. Checked counts the streamed files that were compressed after they were
+// hashed from the snapshot, and Mismatch those of them whose digest, taken as
+// they were compressed, was not the one taken from the snapshot.
 type contentsMemoized struct {
 	Contents  int
 	BlobBytes int64
 	RawBytes  int64
 	Unopened  int
+	Checked   int
 	Mismatch  int
 }
 
@@ -427,8 +429,8 @@ type splitEntry struct {
 // splitter writes the content blobs of one layer's files.
 type splitter struct {
 	listingSink
-	// unopened and mismatch count what contentsMemoized does.
-	unopened, mismatch atomic.Int64
+	// unopened, checked and mismatch count what contentsMemoized does.
+	unopened, checked, mismatch atomic.Int64
 }
 
 // memoOn reports whether the split looks for a file's blob before it
@@ -523,6 +525,7 @@ func (s *splitter) writeStreamed(ctx context.Context, e *splitEntry, tr *tar.Rea
 	// without a memo: it is the one the blob is remembered under.
 	s.compressInto(ctx, e, stream, "")
 	if e.err == nil {
+		s.checked.Add(1)
 		if got, ok := uncompressedOf(e.desc); !ok || got != sum {
 			s.mismatch.Add(1)
 		}
@@ -665,6 +668,7 @@ func splitLayerTar(ctx context.Context, r io.Reader, listing io.Writer, sink lis
 		return splitResult{}, err
 	}
 	res.memoized.Unopened = int(s.unopened.Load())
+	res.memoized.Checked = int(s.checked.Load())
 	res.memoized.Mismatch = int(s.mismatch.Load())
 	return res, nil
 }

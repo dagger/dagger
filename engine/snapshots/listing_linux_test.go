@@ -251,11 +251,12 @@ func trackListingWriters(store *testutil.Store, want int64, wait time.Duration) 
 func TestExportChainCompressesAFileOnceAcrossItsLayers(t *testing.T) {
 	t.Parallel()
 	for _, c := range []struct {
-		name string
-		size int
+		name    string
+		size    int
+		checked int
 	}{
-		{"held", bkcache.ListingInlineMax + 44<<10},
-		{"streamed", 9 << 20},
+		{"held", bkcache.ListingInlineMax + 44<<10, 0},
+		{"streamed", 9 << 20, 1},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			t.Parallel()
@@ -282,6 +283,8 @@ func TestExportChainCompressesAFileOnceAcrossItsLayers(t *testing.T) {
 			require.Equal(t, 1, chain.Stats.MemoHitContents, "one of the layers found the blob the other made")
 			require.EqualValues(t, c.size, chain.Stats.MemoHitRawBytes)
 			require.Zero(t, chain.Stats.RecompressedContents)
+			require.Equal(t, c.checked, chain.Stats.MemoChecked, "a streamed file is compressed once, and checked once")
+			require.Zero(t, chain.Stats.MemoMismatch)
 			require.Less(t, written.Load(), int64(c.size)+1<<20, "the file's blob was written once")
 			require.True(t, chain.Layers[0].Computed, "the export compressed the blob")
 			testutil.CheckFile(t, importChain(t, testutil.NewStore(t), supplied(chain, chain.Provider)), "b/x.bin", body)

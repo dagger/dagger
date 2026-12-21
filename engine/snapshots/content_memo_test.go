@@ -153,12 +153,14 @@ func TestSplitTakesTheBlobsAnEarlierSplitMade(t *testing.T) {
 	require.EqualValues(t, 6, first.Load())
 	require.Equal(t, 1, one.memoized.Contents)
 	require.Zero(t, one.memoized.Unopened)
+	require.Equal(t, 1, one.memoized.Checked, "the streamed file was compressed after it was hashed")
 	require.Zero(t, one.memoized.Mismatch, "the file of the snapshot is the tar's")
 
 	two, listing2 := splitLayer(t, s, layer, listingSink{memo: s.memo, files: files}, &second)
 	require.Zero(t, second.Load(), "no file was compressed")
 	require.Equal(t, 7, two.memoized.Contents, "each of the files that has a blob")
 	require.Zero(t, two.memoized.Unopened)
+	require.Zero(t, two.memoized.Checked, "no streamed file was compressed")
 	require.Zero(t, two.memoized.Mismatch)
 	require.Zero(t, two.recompressed.Contents)
 	require.Empty(t, two.compressed)
@@ -181,14 +183,14 @@ func TestSplitStreamsAFileItCannotHashFromItsSnapshot(t *testing.T) {
 	other := string(bytes.Repeat([]byte{'x'}, len(body)))
 	layer := oneFileTar(t, "dir/streamed.bin", body)
 	for _, c := range []struct {
-		name               string
-		files              map[string]string
-		unopened, mismatch int
+		name                        string
+		files                       map[string]string
+		unopened, checked, mismatch int
 	}{
-		{"no such file", map[string]string{}, 1, 0},
-		{"a file of another size", map[string]string{"dir/streamed.bin": body[:10]}, 1, 0},
-		{"a file of other bytes", map[string]string{"dir/streamed.bin": other}, 0, 1},
-		{"the file", map[string]string{"dir/streamed.bin": body}, 0, 0},
+		{"no such file", map[string]string{}, 1, 0, 0},
+		{"a file of another size", map[string]string{"dir/streamed.bin": body[:10]}, 1, 0, 0},
+		{"a file of other bytes", map[string]string{"dir/streamed.bin": other}, 0, 1, 1},
+		{"the file", map[string]string{"dir/streamed.bin": body}, 0, 1, 0},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			t.Parallel()
@@ -197,6 +199,7 @@ func TestSplitStreamsAFileItCannotHashFromItsSnapshot(t *testing.T) {
 			res, _ := splitLayer(t, s, layer, listingSink{memo: s.memo, files: snapshotWith(t, c.files)}, &n)
 			require.EqualValues(t, 1, n.Load(), "the file was compressed from the layer's tar")
 			require.Equal(t, c.unopened, res.memoized.Unopened)
+			require.Equal(t, c.checked, res.memoized.Checked)
 			require.Equal(t, c.mismatch, res.memoized.Mismatch)
 			require.Zero(t, res.memoized.Contents)
 			require.Len(t, res.contents, 1)

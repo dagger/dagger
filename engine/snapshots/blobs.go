@@ -461,6 +461,7 @@ func (cm *snapshotManager) ensureExportBlob(
 		stats.MemoHitBlobBytes += splitRes.memoized.BlobBytes
 		stats.MemoHitRawBytes += splitRes.memoized.RawBytes
 		stats.MemoUnopened += splitRes.memoized.Unopened
+		stats.MemoChecked += splitRes.memoized.Checked
 		stats.MemoMismatch += splitRes.memoized.Mismatch
 		stats.DiffTime += diffTime
 		compressTime := time.Duration(compressSpent.Load())

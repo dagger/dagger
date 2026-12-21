@@ -86,13 +86,15 @@ type ExportStats struct {
 	// held the blob already. MemoHitBlobBytes is those blobs' size and
 	// MemoHitRawBytes the size of the files, the compression avoided.
 	// MemoUnopened counts the streamed files that could not be hashed from
-	// their snapshot before they were compressed, and MemoMismatch those
-	// compressed whose digest, taken as they were compressed, was not the one
-	// taken from the snapshot.
+	// their snapshot before they were compressed. MemoChecked counts those
+	// that were compressed after they were, and MemoMismatch those of them
+	// whose digest, taken as they were compressed, was not the one taken from
+	// the snapshot.
 	MemoHitContents  int
 	MemoHitBlobBytes int64
 	MemoHitRawBytes  int64
 	MemoUnopened     int
+	MemoChecked      int
 	MemoMismatch     int
 	// DiffTime is computing the diffed layers' blobs: reading the mounts,
 	// archiving, compressing and writing the content. Layers that build at
@@ -142,6 +144,7 @@ func (s *ExportStats) Add(o ExportStats) {
 	s.MemoHitBlobBytes += o.MemoHitBlobBytes
 	s.MemoHitRawBytes += o.MemoHitRawBytes
 	s.MemoUnopened += o.MemoUnopened
+	s.MemoChecked += o.MemoChecked
 	s.MemoMismatch += o.MemoMismatch
 	s.DiffTime += o.DiffTime
 	s.CompressTime += o.CompressTime

@@ -490,6 +490,7 @@ func exportLogAttrs(req protocol.Export, skipped []protocol.SkippedRoot, values 
 		"memo_hit_blob_bytes", stats.MemoHitBlobBytes,
 		"memo_hit_raw_bytes", stats.MemoHitRawBytes,
 		"memo_unopened", stats.MemoUnopened,
+		"memo_checked", stats.MemoChecked,
 		"memo_mismatch", stats.MemoMismatch,
 		"content_preferred", carried.records,
 		"content_preferred_bytes", carried.bytes,
