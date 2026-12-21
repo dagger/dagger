@@ -467,6 +467,7 @@ type Agent struct {
 	// field again.
 	refetchID bool
 
+	compact    *ID
 	error      *string
 	handle     *string
 	id         *ID
@@ -496,6 +497,22 @@ func (r *Agent) WithGraphQLQuery(q *querybuilder.Selection) *Agent {
 // ID is id, selects, knowing that ID (Loaded).
 func (r *Agent) withLoadedID(q *querybuilder.Selection, id ID) *Agent {
 	return &Agent{query: q, id: &id}
+}
+
+// Generate a handoff as with LLM.compact, in place at the next step boundary. Preserves the mailbox and active turn, without starting or resuming the agent. Only the owning session may compact an agent.
+//
+// Experimental: Agent APIs are likely to change.
+func (r *Agent) Compact(ctx context.Context) (*Agent, error) {
+	q := r.query.Select("compact")
+
+	var id ID
+	if err := q.Bind(&id).Execute(ctx); err != nil {
+		return nil, err
+	}
+	return &Agent{
+		query: selectNode(q.Root(), id, "Agent"),
+		id:    &id,
+	}, nil
 }
 
 // Why the loop failed, for a FAILED agent; empty otherwise.
@@ -14852,19 +14869,20 @@ type LLM struct {
 	// field again.
 	refetchID bool
 
-	autoCompactionEnabled *bool
-	contextTokens         *int
-	contextWindow         *int
-	hasPending            *bool
-	id                    *ID
-	lastReply             *string
-	model                 *string
-	provider              *string
-	reasoningEffort       *string
-	spawn                 *ID
-	sync                  *ID
-	tools                 *string
-	transcript            *string
+	autoCompactionEnabled   *bool
+	autoCompactionThreshold *int
+	contextTokens           *int
+	contextWindow           *int
+	hasPending              *bool
+	id                      *ID
+	lastReply               *string
+	model                   *string
+	provider                *string
+	reasoningEffort         *string
+	spawn                   *ID
+	sync                    *ID
+	tools                   *string
+	transcript              *string
 }
 type WithLLMFunc func(r *LLM) *LLM
 
@@ -14944,6 +14962,19 @@ func (r *LLM) AutoCompactionEnabled(ctx context.Context) (bool, error) {
 	q := r.query.Select("autoCompactionEnabled")
 
 	var response bool
+
+	q = q.Bind(&response)
+	return response, q.Execute(ctx)
+}
+
+// Occupied token threshold for the current model with default output limits, or zero when disabled or unknown.
+func (r *LLM) AutoCompactionThreshold(ctx context.Context) (int, error) {
+	if r.autoCompactionThreshold != nil {
+		return *r.autoCompactionThreshold, nil
+	}
+	q := r.query.Select("autoCompactionThreshold")
+
+	var response int
 
 	q = q.Bind(&response)
 	return response, q.Execute(ctx)

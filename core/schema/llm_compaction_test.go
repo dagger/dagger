@@ -22,7 +22,7 @@ const handoffGuidance = "Keep attempted fixes and exact failing tests"
 
 func compactionSeed() []dagql.Selector {
 	return []dagql.Selector{
-		{Field: "llm", Args: []dagql.NamedInput{{Name: "model", Value: dagql.Opt(dagql.String("claude-sonnet-4-5"))}}},
+		{Field: "llm", Args: []dagql.NamedInput{{Name: "model", Value: dagql.Opt(dagql.String("claude-sonnet-4-6"))}}},
 		{Field: "withSystemPrompt", Args: []dagql.NamedInput{{Name: "prompt", Value: dagql.String("permanent instructions")}}},
 		{Field: "withCompactionInstructions", Args: []dagql.NamedInput{{Name: "instructions", Value: dagql.String(handoffGuidance)}}},
 		{Field: "withAutoCompaction", Args: []dagql.NamedInput{{Name: "enabled", Value: dagql.Boolean(true)}, {Name: "threshold", Value: dagql.Opt(dagql.Int(1000))}}},
@@ -33,7 +33,7 @@ func compactionSeed() []dagql.Selector {
 // request (including tools), not the engine's candidate context or telemetry.
 func compactionReply(w http.ResponseWriter, text, toolID string) {
 	w.Header().Set("Content-Type", "text/event-stream")
-	fmt.Fprint(w, "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"m\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-sonnet-4-5\",\"content\":[],\"usage\":{\"input_tokens\":998,\"output_tokens\":0}}}\n\n")
+	fmt.Fprint(w, "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"m\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-sonnet-4-6\",\"content\":[],\"usage\":{\"input_tokens\":998,\"output_tokens\":0}}}\n\n")
 	reason := "end_turn"
 	if toolID != "" {
 		reason = "tool_use"
@@ -69,6 +69,60 @@ func compactionProvider(t *testing.T, respond func(int, http.ResponseWriter, *ht
 		defer mu.Unlock()
 		return append([]string(nil), requests...)
 	}
+}
+
+func TestCompactionThresholdFollowsModel(t *testing.T) {
+	ctx, dag, _ := newLiveLLMMetadataTest(t, false, &engine.LLMConfig{Providers: map[string]*engine.LLMProviderConfig{
+		"anthropic": {APIKey: "env://ANTHROPIC_API_KEY"},
+	}}, &llmAuthSecrets{})
+	var base, switched dagql.ObjectResult[*core.LLM]
+	require.NoError(t, dag.Select(ctx, dag.Root(), &base, compactionSeed()[0]))
+	var known, unknown, custom, restored int
+	require.NoError(t, dag.Select(ctx, base, &known, dagql.Selector{Field: "autoCompactionThreshold"}))
+	require.Positive(t, known)
+	require.NoError(t, dag.Select(ctx, base, &switched, dagql.Selector{Field: "withModel", Args: []dagql.NamedInput{
+		{Name: "model", Value: dagql.String("claude-not-in-catalog")},
+	}}))
+	require.NoError(t, dag.Select(ctx, switched, &unknown, dagql.Selector{Field: "autoCompactionThreshold"}))
+	require.Zero(t, unknown)
+	require.NoError(t, dag.Select(ctx, switched, &custom, compactionSeed()[3], dagql.Selector{Field: "autoCompactionThreshold"}))
+	require.Equal(t, 1000, custom)
+	require.NoError(t, dag.Select(ctx, switched, &restored, dagql.Selector{Field: "withModel", Args: []dagql.NamedInput{
+		{Name: "model", Value: dagql.String("claude-sonnet-4-6")},
+	}}, dagql.Selector{Field: "autoCompactionThreshold"}))
+	require.Equal(t, known, restored)
+}
+
+func TestCompactionProtectsOversizedPendingInput(t *testing.T) {
+	config, env, requests := compactionProvider(t, func(_ int, w http.ResponseWriter, _ *http.Request) {
+		http.Error(w, "should not send oversized input", http.StatusBadRequest)
+	})
+	ctx, dag, _ := newLiveLLMMetadataTest(t, false, config, env)
+	var base dagql.ObjectResult[*core.LLM]
+	require.NoError(t, dag.Select(ctx, dag.Root(), &base, compactionSeed()[0]))
+	ep, err := base.Self().Route(ctx)
+	require.NoError(t, err)
+	huge := strings.Repeat("X", int(ep.ContextWindow)*4)
+	call, err := (dagql.InputObject[core.LLMContentBlockInput]{}).Decoder().DecodeInput(map[string]any{
+		"kind": "TOOL_CALL", "toolName": "ListServices", "callId": "one", "arguments": "{}",
+	})
+	require.NoError(t, err)
+	content := dagql.ArrayInput[dagql.InputObject[core.LLMContentBlockInput]]{call.(dagql.InputObject[core.LLMContentBlockInput])}
+	var pending dagql.ObjectResult[*core.LLM]
+	require.NoError(t, dag.Select(ctx, base, &pending,
+		dagql.Selector{Field: "withPrompt", Args: []dagql.NamedInput{{Name: "prompt", Value: dagql.String("still needed")}}},
+		dagql.Selector{Field: "withResponse", Args: []dagql.NamedInput{{Name: "content", Value: content}}},
+		dagql.Selector{Field: "withToolResult", Args: []dagql.NamedInput{
+			{Name: "callId", Value: dagql.String("one")},
+			{Name: "content", Value: dagql.String(huge)},
+			{Name: "errored", Value: dagql.Boolean(false)},
+		}}))
+	// The entire batch is protected: no inference, retry or partial
+	// truncation can make an irreducible pending result safe to send.
+	kept, err := pending.Self().Step(ctx, pending, 0)
+	require.ErrorContains(t, err, "reduce pending input")
+	require.Empty(t, requests())
+	require.Equal(t, huge, kept.Self().Messages[2].ToolResultContent())
 }
 
 func TestLLMCompaction(t *testing.T) {
@@ -182,7 +236,7 @@ func TestAgentAutoCompaction(t *testing.T) {
 			case <-time.After(10 * time.Second):
 				t.Error("summary not canceled")
 			}
-		case 4, 6:
+		case 4, 6, 8:
 			compactionReply(w, fmt.Sprintf("handoff-%d", n), "")
 		case 7:
 			compactionReply(w, "done", "")
@@ -262,4 +316,18 @@ func TestAgentAutoCompaction(t *testing.T) {
 	for _, text := range []string{"tool-1", "tool-2", "handoff-4", handoffGuidance} {
 		require.NotContains(t, last, text)
 	}
+
+	// An explicit compact on an idle agent must not wake it or make a
+	// summary pending. A second compact has no new work and costs nothing.
+	for range 2 {
+		var id core.AgentID
+		require.NoError(t, srv.Select(ctx, agent, &id, dagql.Selector{Field: "compact"}))
+		require.Equal(t, core.AgentStateIdle, rt.State())
+		active = nil
+		require.NoError(t, srv.Select(ctx, agent, &active, dagql.Selector{Field: "messages"}))
+		require.Len(t, active, 2)
+		require.Equal(t, "handoff-8", active[1].TextContent())
+	}
+	require.Len(t, requests(), 8)
+	require.Contains(t, requests()[7], handoffGuidance)
 }

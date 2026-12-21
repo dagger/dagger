@@ -2,6 +2,7 @@ package schema
 
 import (
 	"context"
+	"crypto/rand"
 	"fmt"
 
 	"github.com/dagger/dagger/core"
@@ -227,6 +228,12 @@ func (s agentSchema) Install(srv *dagql.Server) {
 			Args(
 				dagql.Arg("ref").Doc(`The message's short ref within this agent's runtime, e.g. "#3": the token its attribution header shows and a reply's replyTo names. A bare ordinal ("3") is accepted too.`),
 			),
+
+		dagql.NodeFunc("compact", s.compact).
+			View(AfterVersion(core.LLMCompactionVersion)).
+			Experimental("Agent APIs are likely to change.").
+			DoNotCache("Compacts the live conversation at a step boundary.").
+			Doc(`Generate a handoff as with LLM.compact, in place at the next step boundary. Preserves the mailbox and active turn, without starting or resuming the agent. Only the owning session may compact an agent.`),
 
 		dagql.NodeFunc("pause", s.pause).
 			Experimental("Agent APIs are likely to change.").
@@ -566,7 +573,7 @@ func (s agentSchema) messages(ctx context.Context, parent dagql.ObjectResult[*co
 	if err != nil {
 		return nil, err
 	}
-	return llmMessageList(llm.MessageHistory(args.IncludeCompacted)), nil
+	return llmMessageList(ctx, llm, args), nil
 }
 
 func (s agentSchema) transcript(ctx context.Context, parent dagql.ObjectResult[*core.Agent], _ struct{}) (string, error) {
@@ -790,6 +797,31 @@ func (s agentSchema) stop(ctx context.Context, parent dagql.ObjectResult[*core.A
 	// one session teardown performs on every surviving entry — the terminal
 	// telemetry record carries the difference (core.AgentStopReason).
 	if err := rt.Stop(ctx, args.Kill, nil, core.AgentStopExplicit); err != nil {
+		return res, err
+	}
+	return agentSelfID(ctx, parent)
+}
+
+func (s agentSchema) compact(ctx context.Context, parent dagql.ObjectResult[*core.Agent], _ struct{}) (res dagql.Result[core.AgentID], _ error) {
+	agents, err := agentRuntimes(ctx)
+	if err != nil {
+		return res, err
+	}
+	rt, err := agents.RequireOwned(ctx, parent, "compaction")
+	if err != nil {
+		return res, err
+	}
+	token := rand.Text()
+	base, err := rt.BeginConversationEdit(ctx, token)
+	if err != nil {
+		return res, err
+	}
+	defer rt.AbortConversationEdit(token)
+	next, err := base.Self().Compact(ctx, base)
+	if err != nil {
+		return res, err
+	}
+	if err := rt.CommitConversationEdit(ctx, token, next); err != nil {
 		return res, err
 	}
 	return agentSelfID(ctx, parent)

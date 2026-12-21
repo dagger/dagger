@@ -925,7 +925,7 @@ type LLMMessage struct {
 	Role    LLMMessageRole     `field:"true" json:"role" doc:"The role that produced this message."`
 	Content []*LLMContentBlock `field:"true" json:"content" doc:"The message's content blocks, in the order the model produced them."`
 
-	Compacted bool `field:"true" json:"compacted,omitempty" doc:"Whether this message has been replaced by a summary and is no longer in the active context."`
+	Compacted bool `json:"compacted,omitempty"`
 	// One-based position at the last compaction. New messages have no position yet.
 	position int
 
@@ -1067,7 +1067,7 @@ var (
 	LLMMessageRoleUser      = LLMMessageRoles.Register("USER", "A user prompt or tool response.")
 	LLMMessageRoleAssistant = LLMMessageRoles.Register("ASSISTANT", "A reply from the model.")
 	LLMMessageRoleSystem    = LLMMessageRoles.Register("SYSTEM", "A system prompt.")
-	LLMMessageRoleSummary   = LLMMessageRoles.Register("SUMMARY", "A compaction boundary containing a handoff summary, not a user request.")
+	LLMMessageRoleSummary   = LLMMessageRoles.RegisterView("SUMMARY", AfterVersion(LLMCompactionVersion), "A compaction boundary containing a handoff summary, not a user request.")
 )
 
 func (LLMMessageRole) Type() *ast.Type {
@@ -1936,17 +1936,16 @@ func (llm *LLM) Step(ctx context.Context, inst dagql.ObjectResult[*LLM], maxToke
 	// The mailbox has drained, the previous tool batch has settled, and
 	// no tool bindings have been touched yet. Make at most one handoff
 	// here, whether driven by step, loop or a spawned agent.
-	if threshold := llm.compaction.threshold(endpoint, maxTokens); threshold > 0 {
-		occupied := estimateOccupiedContextTokens(renderMessagesForModel(llm.Messages))
-		if occupied >= threshold {
-			inst, err = llm.compact(ctx, inst, endpoint, &approval, true)
-			if err != nil {
-				return inst, fmt.Errorf("auto-compact: %w", err)
-			}
-			llm = inst.Self()
-			if window := endpoint.ContextWindow; window > 0 && estimateOccupiedContextTokens(renderMessagesForModel(llm.Messages)) >= window {
-				return inst, fmt.Errorf("active context still exceeds the %d token window after compaction; reduce pending input or switch models", window)
-			}
+	messagesToSend := renderMessagesForModel(llm.Messages)
+	if threshold := llm.compaction.threshold(endpoint, maxTokens); threshold > 0 && estimateOccupiedContextTokens(messagesToSend) >= threshold {
+		inst, err = llm.compact(ctx, inst, endpoint, &approval, true)
+		if err != nil {
+			return inst, fmt.Errorf("auto-compact: %w", err)
+		}
+		llm = inst.Self()
+		messagesToSend = renderMessagesForModel(llm.Messages)
+		if window := endpoint.ContextWindow; window > 0 && estimateOccupiedContextTokens(messagesToSend) >= window {
+			return inst, fmt.Errorf("active context still exceeds the %d token window after compaction; reduce pending input or switch models", window)
 		}
 	}
 	llm = llm.Clone()
@@ -1964,8 +1963,6 @@ func (llm *LLM) Step(ctx context.Context, inst dagql.ObjectResult[*LLM], maxToke
 	if err != nil {
 		return inst, err
 	}
-
-	messagesToSend := renderMessagesForModel(llm.Messages)
 
 	// Compute the LLM call digest for prompt/response span metadata. inst is the
 	// LLM state entering step() (typically the result of withPrompt). Its recipe

@@ -142,25 +142,29 @@ func (s llmSchema) Install(srv *dagql.Server) {
 		dagql.NodeFunc("compact", func(ctx context.Context, parent dagql.ObjectResult[*core.LLM], _ struct{}) (dagql.ObjectResult[*core.LLM], error) {
 			return parent.Self().Compact(ctx, parent)
 		}).
-			View(AfterVersion("v1.0.0-0")).
+			View(AfterVersion(core.LLMCompactionVersion)).
 			Doc("Generate and install a handoff summary of older exchanges with one tool-free model pass. Does nothing if there are no eligible exchanges. Does not answer pending input."),
 		dagql.Func("withAutoCompaction", s.withAutoCompaction).
-			View(AfterVersion("v1.0.0-0")).
+			View(AfterVersion(core.LLMCompactionVersion)).
 			Doc("Configure automatic compaction before each step, including inside loops and spawned agents. Enabled by default.").
 			Args(
 				dagql.Arg("enabled").Doc("Whether to compact automatically."),
 				dagql.Arg("threshold").Doc("Trigger at this many occupied tokens, subject to model headroom. Omit to preserve the setting. Zero restores the default: 80% of the current window capped at 400,000 tokens, reserving room for output. Unknown windows require a positive threshold."),
 			),
+		dagql.Func("autoCompactionThreshold", func(ctx context.Context, llm *core.LLM, _ struct{}) (int64, error) {
+			return llm.AutoCompactionThreshold(ctx)
+		}).WithInput(llmSessionInput).View(AfterVersion(core.LLMCompactionVersion)).
+			Doc("Occupied token threshold for the current model with default output limits, or zero when disabled or unknown."),
 		dagql.Func("autoCompactionEnabled", func(_ context.Context, llm *core.LLM, _ struct{}) (bool, error) {
 			return llm.AutoCompactionEnabled(), nil
-		}).View(AfterVersion("v1.0.0-0")).Doc("Whether automatic compaction is enabled."),
+		}).View(AfterVersion(core.LLMCompactionVersion)).Doc("Whether automatic compaction is enabled."),
 		dagql.Func("withCompactionInstructions", func(_ context.Context, llm *core.LLM, args struct{ Instructions string }) (*core.LLM, error) {
 			return llm.WithCompactionInstructions(args.Instructions), nil
-		}).View(AfterVersion("v1.0.0-0")).
+		}).View(AfterVersion(core.LLMCompactionVersion)).
 			Doc("Set additional guidance for manual and automatic summaries only. The default handoff instructions always apply.").
 			Args(dagql.Arg("instructions").Doc("Additional handoff requirements, or an empty string to clear them.")),
 		dagql.Func("withCompaction", s.withCompaction).
-			View(AfterVersion("v1.0.0-0")).
+			View(AfterVersion(core.LLMCompactionVersion)).
 			Doc("Install a handoff summary without calling the model. Retains system prompts, current requests and a recent suffix of complete exchanges. Replaced messages remain available via messages(includeCompacted: true).").
 			Args(dagql.Arg("summary").Doc("Background for continuation, not a new request or system instruction.")),
 		dagql.Func("transcript", s.transcript).
@@ -404,6 +408,10 @@ func (s llmSchema) Install(srv *dagql.Server) {
 	srv.InstallObject(dagql.NewClass[*core.LLMSkill](srv).View(AfterVersion("v1.0.0-0")))
 	srv.InstallObject(dagql.NewClass[*core.LLMMessageOrigin](srv).View(AfterVersion("v1.0.0-0")))
 	dagql.Fields[*core.LLMMessage]{
+		dagql.Func("compacted", func(_ context.Context, msg *core.LLMMessage, _ struct{}) (bool, error) {
+			return msg.Compacted, nil
+		}).View(AfterVersion(core.LLMCompactionVersion)).
+			Doc("Whether this message has been replaced by a summary and is no longer in the active context."),
 		// Origin is an explicit nullable accessor rather than field:"true":
 		// absent (the user's own prompts, model output, tool results) is the
 		// common case, and a struct-derived pointer field renders non-null.
@@ -1163,16 +1171,20 @@ type llmMessagesArgs struct {
 }
 
 func includeCompactedArg() dagql.Argument {
-	return dagql.Arg("includeCompacted").Doc("Return all messages in original commit order, including replaced messages marked compacted and SUMMARY boundaries at the time of each compaction.")
+	return dagql.Arg("includeCompacted").View(AfterVersion(core.LLMCompactionVersion)).Doc("Return all messages in original commit order, including replaced messages marked compacted and SUMMARY boundaries at the time of each compaction.")
 }
 
-func (s *llmSchema) messages(_ context.Context, llm *core.LLM, args llmMessagesArgs) ([]*core.LLMMessage, error) {
-	return llmMessageList(llm.MessageHistory(args.IncludeCompacted)), nil
+func (s *llmSchema) messages(ctx context.Context, llm *core.LLM, args llmMessagesArgs) ([]*core.LLMMessage, error) {
+	return llmMessageList(ctx, llm, args), nil
 }
 
 // llmMessageList serves a conversation's history as the messages field
 // returns it (LLM.messages, Agent.messages).
-func llmMessageList(history []*core.LLMMessage) []*core.LLMMessage {
+func llmMessageList(ctx context.Context, llm *core.LLM, args llmMessagesArgs) []*core.LLMMessage {
+	history := llm.MessageHistory(args.IncludeCompacted)
+	if BeforeVersion(core.LLMCompactionVersion).Contains(currentCallView(ctx)) {
+		history = llm.LegacyMessages()
+	}
 	// tokenUsage is a non-null field, so messages that never had usage
 	// recorded (prompts, tool results) must serve zeros rather than nil.
 	msgs := make([]*core.LLMMessage, len(history))

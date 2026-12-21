@@ -643,6 +643,47 @@ func (AgentRuntimeSuite) TestResumeStepsPendingSeed(ctx context.Context, t *test
 	require.Equal(t, 1, strings.Count(transcript, prompt))
 }
 
+// A recording exported from active context rejects a replay of the archive.
+// Read both views back through generated SDK IDs, not the telemetry stream.
+func (AgentRuntimeSuite) TestCompaction(ctx context.Context, t *testctx.T) {
+	c := connect(ctx, t)
+	dag := sdkcore.NewQuery(c)
+	text := func(s string) []sdkcore.LLMContentBlockInput {
+		return []sdkcore.LLMContentBlockInput{{Kind: sdkcore.LLMContentBlockKindText, Text: s}}
+	}
+	model := cannedRecordingModel(ctx, t, c, dag.LLM().WithCompaction("current handoff").WithPrompt("continue").WithResponse(text("resumed")))
+	seed := dag.LLM(sdkcore.LLMOpts{Model: model}).
+		WithPrompt("old prompt").WithResponse(text("old reply")).
+		WithCompaction("old handoff").WithCompaction("current handoff")
+	pending, err := seed.HasPending(ctx)
+	require.NoError(t, err)
+	require.False(t, pending)
+	all, err := seed.Messages(ctx, sdkcore.LLMMessagesOpts{IncludeCompacted: true})
+	require.NoError(t, err)
+	require.Len(t, all, 4)
+	agent, err := seed.Spawn(ctx)
+	require.NoError(t, err)
+	msg, err := agent.Send(ctx, "continue")
+	require.NoError(t, err)
+	reply, err := msg.Response(ctx)
+	require.NoError(t, err)
+	require.Equal(t, "resumed", reply)
+	active, err := agent.Messages(ctx)
+	require.NoError(t, err)
+	require.Len(t, active, 3)
+	role, err := active[0].Role(ctx)
+	require.NoError(t, err)
+	require.Equal(t, sdkcore.LLMMessageRoleSummary, role)
+	full, err := agent.Messages(ctx, sdkcore.AgentMessagesOpts{IncludeCompacted: true})
+	require.NoError(t, err)
+	require.Len(t, full, 6)
+	for i, msg := range full {
+		compacted, err := msg.Compacted(ctx)
+		require.NoError(t, err)
+		require.Equal(t, i < 3, compacted)
+	}
+}
+
 // TestSendAwait covers the mailbox happy path: send opens a turn (STARTED),
 // response returns that turn's reply, the consumed message appears in the
 // snapshot's history (influence ⇔ append), and two sequential turns against

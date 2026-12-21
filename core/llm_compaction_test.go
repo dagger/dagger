@@ -93,7 +93,7 @@ func TestCompactionBoundsOversizedHistory(t *testing.T) {
 	base = base.WithPrompt("start").WithResponse([]*LLMContentBlock{{Kind: LLMContentToolCall, CallID: "big"}}, LLMTokenUsage{}).
 		WithToolResult("big", strings.Repeat("😀", 100_000), false).
 		WithResponse([]*LLMContentBlock{{Kind: LLMContentText, Text: "end"}}, LLMTokenUsage{}).WithPrompt("pending")
-	messages, limit, err := base.summaryRequest(8192)
+	messages, limit, err := base.summaryRequest(base.historyToSummarize(), 8192)
 	require.NoError(t, err)
 	require.Less(t, estimateOccupiedContextTokens(messages)+int64(limit), int64(8192))
 	text := messages[1].TextContent()
@@ -102,6 +102,6 @@ func TestCompactionBoundsOversizedHistory(t *testing.T) {
 	require.Contains(t, text, "omitted")
 	require.Contains(t, text, "end")
 	require.NotContains(t, text, "pending")
-	_, _, err = base.WithCompactionInstructions(strings.Repeat("x", 100_000)).summaryRequest(8192)
+	_, _, err = base.WithCompactionInstructions(strings.Repeat("x", 100_000)).summaryRequest(base.historyToSummarize(), 8192)
 	require.Error(t, err)
 }

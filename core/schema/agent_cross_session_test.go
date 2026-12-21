@@ -37,6 +37,20 @@ func TestAgentCrossSessionViews(t *testing.T) {
 	}
 }
 
+func TestCompactionViews(t *testing.T) {
+	for _, view := range []call.View{"v1.0.0-beta.33", "v1.0.0-beta.34"} {
+		_, srv := newNestingTestServer(t, view)
+		schema := srv.SchemaForView(view)
+		available := view == "v1.0.0-beta.34"
+		for _, name := range []string{"Agent", "LLM"} {
+			fields := schema.Types[name].Fields
+			require.Equal(t, available, fields.ForName("compact") != nil)
+			require.Equal(t, available, fields.ForName("messages").Arguments.ForName("includeCompacted") != nil)
+		}
+		require.Equal(t, available, schema.Types["LLMMessageRole"].EnumValues.ForName("SUMMARY") != nil)
+	}
+}
+
 func TestAgentConversationCacheKeyDuringComposition(t *testing.T) {
 	cache, err := dagql.NewCache(t.Context(), "", nil, nil)
 	require.NoError(t, err)
@@ -267,6 +281,9 @@ func TestAgentQueryLookupAcrossSessions(t *testing.T) {
 	require.Equal(t, "first", full[len(full)-2].TextContent())
 	require.True(t, full[len(full)-2].Compacted)
 	require.Equal(t, core.LLMMessageRoleSummary, full[len(full)-1].Role)
+	var foreignEdit core.AgentID
+	err = srvB.Select(ctxB, remote, &foreignEdit, dagql.Selector{Field: "compact"})
+	require.ErrorContains(t, err, "owned by another session")
 	require.Equal(t, "second", active[len(active)-2].TextContent())
 	require.Equal(t, "remember forty-two", active[len(active)-1].TextContent())
 	require.Equal(t, core.AgentStatePaused, ownerRT.State())
