@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"path"
 	"path/filepath"
 	"sort"
@@ -1154,27 +1155,99 @@ func (dev *EngineDev) pushTargets(
 	registryPassword *dagger.Secret,
 ) error {
 	ctr := core.NewContainer()
+	registry, _, _ := strings.Cut(image, "/")
 	if registryUsername != nil && registryPassword != nil {
-		registry, _, _ := strings.Cut(image, "/")
 		ctr = ctr.WithRegistryAuth(registry, *registryUsername, registryPassword)
 	}
+	useCrane := canAliasWithCrane(registry, registryUsername, registryPassword)
 	jobs := parallel.New()
 	for i, target := range targets {
 		result := targetResults[i]
 		jobs = jobs.WithJob(fmt.Sprintf("push target %s", target.Name),
 			func(ctx context.Context) error {
-				for _, tag := range result.Tags {
-					if _, err := ctr.Publish(ctx, image+":"+tag, dagger.ContainerPublishOpts{
-						PlatformVariants: result.Platforms,
-						// use gzip to avoid incompatibility w/ older docker versions
-						ForcedCompression: dagger.ImageLayerCompressionGzip,
-						SourceDateEpoch:   imageSourceDateEpoch,
-					}); err != nil {
-						return err
-					}
+				if len(result.Tags) == 0 {
+					return nil
 				}
-				return nil
+				publishOpts := dagger.ContainerPublishOpts{
+					PlatformVariants: result.Platforms,
+					// use gzip to avoid incompatibility w/ older docker versions
+					ForcedCompression: dagger.ImageLayerCompressionGzip,
+					SourceDateEpoch:   imageSourceDateEpoch,
+				}
+				if !useCrane {
+					for _, tag := range result.Tags {
+						if _, err := ctr.Publish(ctx, image+":"+tag, publishOpts); err != nil {
+							return err
+						}
+					}
+					return nil
+				}
+				// Push the image under its first tag only: publishing it again
+				// for another tag exports and uploads it again.
+				pushed, err := ctr.Publish(ctx, image+":"+result.Tags[0], publishOpts)
+				if err != nil {
+					return err
+				}
+				return tagPushedImage(ctx, pushed, result.Tags[1:], registry, *registryUsername, registryPassword)
 			})
 	}
 	return jobs.Run(ctx)
+}
+
+// canAliasWithCrane reports whether additional tags for registry can be written
+// by crane inside a Wolfi container instead of running Container.Publish again.
+// It requires explicit credentials (so callers relying on session Docker auth
+// keep using the engine) and a standard release or loopback registry (so custom
+// registries with engine.json transport or CA settings keep using the engine).
+func canAliasWithCrane(registry string, username *string, password *dagger.Secret) bool {
+	if username == nil || password == nil {
+		return false
+	}
+	host := registry
+	if h, _, err := net.SplitHostPort(registry); err == nil {
+		host = h
+	}
+	host = strings.ToLower(host)
+	return host == "ghcr.io" ||
+		host == "registry.dagger.io" ||
+		host == "localhost" ||
+		strings.HasSuffix(host, ".localhost")
+}
+
+// tagPushedImage gives the image at ref, which its registry already holds, each
+// of tags too, in order.
+func tagPushedImage(
+	ctx context.Context,
+	ref string,
+	tags []string,
+	registry string,
+	username string,
+	password *dagger.Secret,
+) error {
+	if len(tags) == 0 {
+		return nil
+	}
+	ctr := wolfi.New().
+		Container(wolfi.WolfiContainerOpts{Packages: []string{"ca-certificates", "crane"}}).
+		// Logging in writes the password to a config file, which has to stay
+		// out of the container's layers. A temporary mount lasts for one exec,
+		// so logging in and tagging are one script.
+		WithMountedTemp("/tmp/docker-config").
+		WithEnvVariable("DOCKER_CONFIG", "/tmp/docker-config").
+		WithEnvVariable("REGISTRY", registry).
+		WithEnvVariable("IMAGE_REF", ref).
+		WithEnvVariable("REGISTRY_USERNAME", username).
+		WithSecretVariable("REGISTRY_PASSWORD", password).
+		// Tag every time: a cached run would leave a tag wherever a later
+		// publish moved it.
+		WithEnvVariable("CACHE_BUSTER", rand.Text())
+	script := `printf %s "$REGISTRY_PASSWORD" | crane auth login "$REGISTRY" --username "$REGISTRY_USERNAME" --password-stdin
+for tag; do
+	crane tag "$IMAGE_REF" "$tag"
+done
+`
+	if _, err := ctr.WithExec(append([]string{"sh", "-euc", script, "sh"}, tags...)).Sync(ctx); err != nil {
+		return fmt.Errorf("tag %s as %s: %w", ref, strings.Join(tags, ", "), err)
+	}
+	return nil
 }

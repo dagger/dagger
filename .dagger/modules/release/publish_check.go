@@ -21,11 +21,17 @@ import (
 )
 
 const (
-	publishCheckRegistryUser    = "dagger"
-	publishCheckRegistryPass    = "xFlejaPdjrt25Dvr" // #nosec G101 -- fake password for the local test registry.
-	publishCheckRegistryAddress = "registry:5000"
-	publishCheckRegistryImage   = publishCheckRegistryAddress + "/dagger/engine"
-	publishCheckEngineStateDir  = "/var/lib/dagger"
+	publishCheckRegistryUser = "dagger"
+	publishCheckRegistryPass = "xFlejaPdjrt25Dvr" // #nosec G101 -- fake password for the local test registry.
+	// The engine publish tags its images with crane, which speaks plain HTTP
+	// to a registry named *.localhost, and TLS to any other such as the real
+	// one. curl takes such a name for its own host, so it reaches the registry
+	// by a second name.
+	publishCheckRegistryHost     = "registry.localhost"
+	publishCheckRegistryCurlHost = "registry"
+	publishCheckRegistryAddress  = publishCheckRegistryHost + ":5000"
+	publishCheckRegistryImage    = publishCheckRegistryAddress + "/dagger/engine"
+	publishCheckEngineStateDir   = "/var/lib/dagger"
 
 	// publishCheckEngineCLIPath is where an engine image keeps the dagger CLI
 	// of its own version.
@@ -596,7 +602,7 @@ func (env *publishCheckEnv) releaseEngine() *dagger.Service {
   }
 }`).
 		WithServiceBinding(env.gitHost, env.gitSvc).
-		WithServiceBinding("registry", env.registrySvc).
+		WithServiceBinding(publishCheckRegistryHost, env.registrySvc).
 		WithServiceBinding("moto", env.motoSvc).
 		WithServiceBinding("verdaccio", env.verdaccio).
 		WithServiceBinding("mock", env.mockSvc).
@@ -629,7 +635,7 @@ func (env *publishCheckEnv) client(engine *dagger.Service) *dagger.Container {
 		WithDirectory("/src", env.gitWorktree).
 		WithWorkdir("/src").
 		WithServiceBinding(env.gitHost, env.gitSvc).
-		WithServiceBinding("registry", env.registrySvc).
+		WithServiceBinding(publishCheckRegistryHost, env.registrySvc).
 		WithServiceBinding("moto", env.motoSvc).
 		WithServiceBinding("verdaccio", env.verdaccio).
 		WithServiceBinding("mock", env.mockSvc).
@@ -711,7 +717,7 @@ func (env *publishCheckEnv) runReleasePublish(ctx context.Context, engine *dagge
   --maven-snapshots-url "http://mock:8080/maven-snapshots/" \
   --rubygems-api-key=env://FAKE_RUBYGEMS_API_KEY \
   --rubygems-url "http://mock:8080/rubygems" \
-  --helm-registry "registry:5000/dagger" \
+  --helm-registry "registry.localhost:5000/dagger" \
   markdown > /tmp/publish.log 2>&1
 status=$?
 cat /tmp/publish.log
@@ -2024,7 +2030,7 @@ func (env *publishCheckEnv) assertRegistryTags(ctx context.Context) error {
 		isPrerelease = "1"
 	}
 	tags, err := publishCheckTools("curl").
-		WithServiceBinding("registry", env.registrySvc).
+		WithServiceBinding(publishCheckRegistryCurlHost, env.registrySvc).
 		WithEnvVariable("REGISTRY_USERNAME", publishCheckRegistryUser).
 		WithSecretVariable("REGISTRY_PASSWORD", core.SetSecret("registry-list-password-"+randomID(), publishCheckRegistryPass)).
 		WithExec([]string{"sh", "-ec", `curl -fsS -u "$REGISTRY_USERNAME:$REGISTRY_PASSWORD" http://registry:5000/v2/dagger/engine/tags/list`}).
@@ -2050,7 +2056,7 @@ func (env *publishCheckEnv) assertRegistryTags(ctx context.Context) error {
 	}
 	craneCtr := core.NewContainer(dagger.ContainerOpts{Platform: env.platform}).
 		From("gcr.io/go-containerregistry/crane:debug").
-		WithServiceBinding("registry", env.registrySvc).
+		WithServiceBinding(publishCheckRegistryHost, env.registrySvc).
 		WithEnvVariable("REGISTRY_USERNAME", publishCheckRegistryUser).
 		WithSecretVariable("REGISTRY_PASSWORD", core.SetSecret("registry-manifest-password-"+randomID(), publishCheckRegistryPass)).
 		WithEnvVariable("RELEASE_TAG", env.releaseTag).
@@ -2059,14 +2065,14 @@ func (env *publishCheckEnv) assertRegistryTags(ctx context.Context) error {
 	_, err = craneCtr.
 		WithExec([]string{"sh", "-ec", `
 set -eu
-	crane auth login registry:5000 --insecure --username "$REGISTRY_USERNAME" --password "$REGISTRY_PASSWORD"
+	crane auth login registry.localhost:5000 --insecure --username "$REGISTRY_USERNAME" --password "$REGISTRY_PASSWORD"
 	manifest_tags="main $RELEASE_TAG"
 	if [ "$IS_PRERELEASE" != "1" ]; then
 		manifest_tags="$manifest_tags latest"
 	fi
 	for tag in $manifest_tags; do
-		crane manifest --insecure "registry:5000/dagger/engine:$tag" > "/tmp/default-$tag.json"
-		crane config --insecure "registry:5000/dagger/engine:$tag-gpu" > "/tmp/gpu-$tag.json"
+		crane manifest --insecure "registry.localhost:5000/dagger/engine:$tag" > "/tmp/default-$tag.json"
+		crane config --insecure "registry.localhost:5000/dagger/engine:$tag-gpu" > "/tmp/gpu-$tag.json"
 	done
 check_platform_counts() {
 	file="$1"
@@ -2093,14 +2099,14 @@ check_platform_counts() {
 		fi
 	done
 	if [ "$IS_PRERELEASE" != "1" ]; then
-		release_digest="$(crane digest --insecure "registry:5000/dagger/engine:$RELEASE_TAG")"
-		latest_digest="$(crane digest --insecure "registry:5000/dagger/engine:latest")"
+		release_digest="$(crane digest --insecure "registry.localhost:5000/dagger/engine:$RELEASE_TAG")"
+		latest_digest="$(crane digest --insecure "registry.localhost:5000/dagger/engine:latest")"
 		if [ "$release_digest" != "$latest_digest" ]; then
 			echo "stable release tag and latest should point at the same engine manifest: release=$release_digest latest=$latest_digest" >&2
 			exit 1
 		fi
-		release_gpu_digest="$(crane digest --insecure "registry:5000/dagger/engine:$RELEASE_TAG-gpu")"
-		latest_gpu_digest="$(crane digest --insecure "registry:5000/dagger/engine:latest-gpu")"
+		release_gpu_digest="$(crane digest --insecure "registry.localhost:5000/dagger/engine:$RELEASE_TAG-gpu")"
+		latest_gpu_digest="$(crane digest --insecure "registry.localhost:5000/dagger/engine:latest-gpu")"
 		if [ "$release_gpu_digest" != "$latest_gpu_digest" ]; then
 			echo "stable GPU release tag and latest-gpu should point at the same engine image: release=$release_gpu_digest latest=$latest_gpu_digest" >&2
 			exit 1
@@ -2115,10 +2121,10 @@ check_platform_counts() {
 	engineBinaries := craneCtr.
 		WithExec([]string{"sh", "-ec", `
 set -eu
-	crane auth login registry:5000 --insecure --username "$REGISTRY_USERNAME" --password "$REGISTRY_PASSWORD"
+	crane auth login registry.localhost:5000 --insecure --username "$REGISTRY_USERNAME" --password "$REGISTRY_PASSWORD"
 	mkdir -p /tmp/engine-binaries
 	engine_binary() {
-		crane export --insecure --platform "$1" "registry:5000/dagger/engine:$2" - | tar -xOf - usr/local/bin/dagger-engine > "/tmp/engine-binaries/$3"
+		crane export --insecure --platform "$1" "registry.localhost:5000/dagger/engine:$2" - | tar -xOf - usr/local/bin/dagger-engine > "/tmp/engine-binaries/$3"
 	}
 	# Each export flattens a whole engine image, so run them side by side.
 	engine_binary linux/amd64 "$RELEASE_TAG" default-linux-amd64 & amd64=$!
@@ -2281,7 +2287,7 @@ JS
 
 func (env *publishCheckEnv) assertHelmTags(ctx context.Context) error {
 	tags, err := publishCheckTools("curl").
-		WithServiceBinding("registry", env.registrySvc).
+		WithServiceBinding(publishCheckRegistryCurlHost, env.registrySvc).
 		WithEnvVariable("REGISTRY_USERNAME", publishCheckRegistryUser).
 		WithSecretVariable("REGISTRY_PASSWORD", core.SetSecret("registry-helm-list-password-"+randomID(), publishCheckRegistryPass)).
 		WithExec([]string{"sh", "-ec", `curl -fsS -u "$REGISTRY_USERNAME:$REGISTRY_PASSWORD" http://registry:5000/v2/dagger/dagger-helm/tags/list`}).
@@ -2294,7 +2300,7 @@ func (env *publishCheckEnv) assertHelmTags(ctx context.Context) error {
 	}
 
 	_, err = publishCheckTools("curl", "python3").
-		WithServiceBinding("registry", env.registrySvc).
+		WithServiceBinding(publishCheckRegistryCurlHost, env.registrySvc).
 		WithEnvVariable("REGISTRY_USERNAME", publishCheckRegistryUser).
 		WithSecretVariable("REGISTRY_PASSWORD", core.SetSecret("registry-helm-password-"+randomID(), publishCheckRegistryPass)).
 		WithEnvVariable("RELEASE_VERSION", env.releaseVersion).
