@@ -1,6 +1,7 @@
 # dagql cache TLA+ model
 
-A TLC-checked model of the dagql cache's concurrency kernel: lookup,
+A model of the dagql cache's concurrency kernel, checked with
+[tlx](https://github.com/tlaplus-x/tlx): lookup,
 in-flight call deduplication, publication, session ownership and release,
 per-session release completion waits,
 the read barrier, lazy evaluation, persistence (import, decode, flush,
@@ -43,26 +44,28 @@ joiners — fixed by retrying a departed leader's cancellation and the
 post-install lease sync.)
 
 Run the checks (the module is dev-env scoped and deliberately does NOT
-run in CI):
+run in CI). They run tlx, a native checker that reads the same `.tla` and
+`.cfg` files as TLC:
 
 ```sh
-# fast subset (about 4 minutes on four cores): the right default while iterating
+# every configuration that takes seconds, from all the specs (~2 minutes):
+# the right default while iterating
 dagger --env dev check tla-check:quick
 
 # chosen configurations, expectations enforced
 dagger --env dev call tla-check some --configs=resources,resources_latedep
 
-# one configuration, raw TLC output, optional probe injection
+# one configuration, raw tlx output, optional probe injection
 dagger --env dev call tla-check one --config=resources
 
-# the full suite: REQUIRED before pushing changes under dagql/tla,
-# expensive otherwise - well over an hour wall with four TLC JVMs; the
-# largest configurations each exceed 40 million distinct states
-# (lazy_import ~168M, resources_restart stopped at ~274M at its cap,
-# rollback_decode ~100M, release_prune ~49M, resources_latedep_recheck ~45M,
-# rollback ~44M; counts from the full suite before the run lifecycle model)
+# the full suite: run it once when a model change is finished. It takes
+# hours, and the largest configurations exceed 100 million distinct states
 dagger --env dev check tla-check:cache-lifecycle
 ```
+
+The module runs tlx 0.3.3 as
+`tlx check MODEL.tla -config X.cfg -workers N -deadlock -tlc -checkpoint 0 -maxmem 4000`.
+`-tlc` gives TLC's verdicts and state counts.
 
 Configuration budget: target every configuration under ~20 minutes on a
 dev box. The scenario-scoping constants (`ReleaseSessions`,
@@ -80,8 +83,8 @@ Every run compares each configuration's outcome to the `expectedOutcome`
 map in `.dagger/modules/tla-check/main.go` (a new config must be added
 to that map; cheap ones belong in `quickConfigs` too). On failure, the
 message names the configuration and how its outcome diverged from the
-expectation. Because CI no longer runs any of this, the full suite
-before pushing is the only line of defense: do not skip it.
+expectation. CI runs none of this, so give a finished model change its
+one full run.
 
 Container part persistence is opt-in through `ModelContainerPartPersistence`.
 Existing configurations set it to false. Their new fields have one fixed inert

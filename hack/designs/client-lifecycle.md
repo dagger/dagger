@@ -447,10 +447,10 @@ The modeled actions correspond to concrete serialization points:
 | Stop telemetry | `shutdownTelemetry` |
 
 Changes to these transitions should update the appropriate TLA+ action and
-configuration first, run TLC, then update the Go implementation and focused
-race tests. TLC verifies all interleavings in the bounded model; Go tests remain
-responsible for proving that the real locks, atomics, contexts, and callbacks
-implement those modeled atomic steps.
+configuration first, run the checker, then update the Go implementation and
+focused race tests. The checker verifies all interleavings in the bounded model;
+Go tests remain responsible for proving that the real locks, atomics, contexts,
+and callbacks implement those modeled atomic steps.
 
 ## Rejected shortcuts
 
@@ -647,16 +647,16 @@ registration outside the proxy lock; proxy model removed.
 
 ### Running the model locally
 
-The tla-check module pins tla2tools 1.7.4. The same jar runs locally:
+The tla-check module pins tlx 0.3.3. The same release binary runs locally:
 
 ```sh
-java -cp tla2tools.jar tlc2.TLC -workers auto -deadlock \
-  -config ClientLifecycle_teardown.cfg ClientLifecycle.tla
+tlx check ClientLifecycle.tla -config ClientLifecycle_teardown.cfg \
+  -workers auto -deadlock -tlc
 ```
 
 Every configuration except `blocking_registration` must report no error;
-that one must report a temporal violation. The lifecycle configurations
-complete in seconds.
+that one must report that `TeardownEventuallyCompletes` was violated. The
+lifecycle configurations complete in seconds.
 
 ### Recommendation
 
