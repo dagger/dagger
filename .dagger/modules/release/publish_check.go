@@ -16,6 +16,7 @@ import (
 
 	"dagger.io/dagger/core"
 	"golang.org/x/mod/semver"
+	"golang.org/x/sync/errgroup"
 	"sigs.k8s.io/yaml"
 )
 
@@ -133,17 +134,29 @@ func (r *Release) PublishWithMockEndpoints(
 		return err
 	}
 
-	engine, err := env.releaseEngine().Start(ctx)
-	if err != nil {
-		return err
-	}
-	defer func() {
-		_, err := engine.Stop(ctx, dagger.ServiceStopOpts{Kill: true})
-		if rerr == nil && err != nil {
-			rerr = fmt.Errorf("stop nested release engine: %w", err)
+	var engine *dagger.Service
+	var start errgroup.Group
+	start.Go(func() error {
+		started, err := env.releaseEngine().Start(ctx)
+		if err != nil {
+			return err
 		}
-	}()
-	env.awsCloudfrontDistribution, err = env.createAWSFixtures(ctx)
+		engine = started
+		return nil
+	})
+	start.Go(func() (err error) {
+		env.awsCloudfrontDistribution, err = env.createAWSFixtures(ctx)
+		return err
+	})
+	err = start.Wait()
+	if engine != nil {
+		defer func() {
+			_, err := engine.Stop(ctx, dagger.ServiceStopOpts{Kill: true})
+			if rerr == nil && err != nil {
+				rerr = fmt.Errorf("stop nested release engine: %w", err)
+			}
+		}()
+	}
 	if err != nil {
 		return err
 	}
@@ -191,10 +204,10 @@ func (r *Release) PublishWithMockEndpoints(
 	if err := env.assertPublishOrder(ctx, "main", initialStart); err != nil {
 		return err
 	}
-	if err := env.assertInitialCLIReleaseOutputs(ctx); err != nil {
-		return err
-	}
-	if err := env.assertMavenSnapshots(ctx); err != nil {
+	var initialAsserts errgroup.Group
+	initialAsserts.Go(func() error { return env.assertInitialCLIReleaseOutputs(ctx) })
+	initialAsserts.Go(func() error { return env.assertMavenSnapshots(ctx) })
+	if err := initialAsserts.Wait(); err != nil {
 		return err
 	}
 
@@ -246,57 +259,31 @@ git ls-remote --tags "$REPO_URL" "$RELEASE_TAG"
 		return err
 	}
 
-	if err := env.assertStableCLIReleaseArtifacts(ctx); err != nil {
-		return err
-	}
-	if err := env.assertCLIPublishMetadata(ctx); err != nil {
-		return err
-	}
-
-	if err := env.assertRegistryTags(ctx); err != nil {
-		return err
-	}
-	if err := env.assertEngineVersion(ctx); err != nil {
-		return err
-	}
-	if err := env.assertCLIVersion(ctx); err != nil {
-		return err
-	}
-
-	if err := env.assertCLIPackageManagers(ctx); err != nil {
-		return err
-	}
+	// These only read what the publish left behind, so they run together.
+	var phpRefs string
+	var taggedAsserts errgroup.Group
+	taggedAsserts.Go(func() error { return env.assertStableCLIReleaseArtifacts(ctx) })
+	taggedAsserts.Go(func() error { return env.assertCLIPublishMetadata(ctx) })
+	taggedAsserts.Go(func() error { return env.assertRegistryTags(ctx) })
+	taggedAsserts.Go(func() error { return env.assertCLIVersion(ctx) })
+	taggedAsserts.Go(func() error { return env.assertCLIPackageManagers(ctx) })
 	if !isPrerelease {
-		if err := env.assertCLIGitHubRelease(ctx); err != nil {
-			return err
-		}
-		if err := env.assertComponentGitHubReleases(ctx); err != nil {
-			return err
-		}
-		if err := env.assertMockEvents(ctx); err != nil {
-			return err
-		}
-	} else if err := env.assertPrereleaseStableOutputsAbsent(ctx); err != nil {
-		return err
+		taggedAsserts.Go(func() error { return env.assertCLIGitHubRelease(ctx) })
+		taggedAsserts.Go(func() error { return env.assertComponentGitHubReleases(ctx) })
+		taggedAsserts.Go(func() error { return env.assertMockEvents(ctx) })
+	} else {
+		taggedAsserts.Go(func() error { return env.assertPrereleaseStableOutputsAbsent(ctx) })
 	}
-	if err := env.assertPackageRegistryRequests(ctx, isPrerelease); err != nil {
+	taggedAsserts.Go(func() error { return env.assertPackageRegistryRequests(ctx, isPrerelease) })
+	taggedAsserts.Go(func() error { return env.assertMavenCentralBundle(ctx) })
+	taggedAsserts.Go(func() error { return env.assertNpmVersion(ctx, isPrerelease) })
+	taggedAsserts.Go(func() error { return env.assertHelmTags(ctx) })
+	taggedAsserts.Go(func() error { return env.assertSDKTags(ctx) })
+	taggedAsserts.Go(func() (err error) {
+		phpRefs, err = env.phpRefs(ctx)
 		return err
-	}
-	if err := env.assertMavenCentralBundle(ctx); err != nil {
-		return err
-	}
-	if err := env.assertNpmVersion(ctx, isPrerelease); err != nil {
-		return err
-	}
-	if err := env.assertHelmTags(ctx); err != nil {
-		return err
-	}
-	if err := env.assertSDKTags(ctx); err != nil {
-		return err
-	}
-
-	phpRefs, err := env.phpRefs(ctx)
-	if err != nil {
+	})
+	if err := taggedAsserts.Wait(); err != nil {
 		return err
 	}
 
@@ -481,18 +468,6 @@ git push origin HEAD:main
 		return nil, err
 	}
 
-	commit, err := env.gitStdout(ctx, `git clone "$REPO_URL" .
-git rev-parse HEAD
-`)
-	if err != nil {
-		return nil, err
-	}
-	env.commit = strings.TrimSpace(commit)
-	if env.commit == "" {
-		return nil, fmt.Errorf("created release git repo has empty HEAD commit")
-	}
-	env.moduleRef = env.repoURL + "@" + env.commit
-
 	// The registry's storage lives on a cache volume so assertPublishOrder can
 	// read when each engine tag was pushed.
 	env.registryStorage = core.NewCacheVolume("release-registry-storage-" + randomID())
@@ -526,11 +501,6 @@ gpg --batch --pinentry-mode loopback --passphrase publish-check --quick-gen-key 
 gpg --batch --pinentry-mode loopback --passphrase publish-check --armor --export-secret-keys > /secret.asc
 gpg --armor --export > /public.asc
 `})
-	secretKey, err := keys.File("/secret.asc").Contents(ctx)
-	if err != nil {
-		return nil, fmt.Errorf("make the Maven signing key: %w", err)
-	}
-	env.mavenSigningKey = core.SetSecret("maven-signing-key-"+randomID(), secretKey)
 	env.mavenKeys = keys
 
 	env.certs = newReleaseCheckCerts("ca")
@@ -547,6 +517,33 @@ gpg --armor --export > /public.asc
 		WithExposedPort(8080, dagger.ContainerWithExposedPortOpts{Protocol: dagger.NetworkProtocolTcp}).
 		WithEntrypoint([]string{"python", "/server.py"}).
 		AsService(dagger.ContainerAsServiceOpts{UseEntrypoint: true})
+
+	// The git repository and the Maven signing key both take a while to make,
+	// and neither needs the other.
+	var setup errgroup.Group
+	setup.Go(func() error {
+		commit, err := gitSetup.WithExec([]string{"git", "-C", "/root/repo", "rev-parse", "HEAD"}).Stdout(ctx)
+		if err != nil {
+			return fmt.Errorf("make the release git repo: %w", err)
+		}
+		env.commit = strings.TrimSpace(commit)
+		if env.commit == "" {
+			return fmt.Errorf("created release git repo has empty HEAD commit")
+		}
+		env.moduleRef = env.repoURL + "@" + env.commit
+		return nil
+	})
+	setup.Go(func() error {
+		secretKey, err := keys.File("/secret.asc").Contents(ctx)
+		if err != nil {
+			return fmt.Errorf("make the Maven signing key: %w", err)
+		}
+		env.mavenSigningKey = core.SetSecret("maven-signing-key-"+randomID(), secretKey)
+		return nil
+	})
+	if err := setup.Wait(); err != nil {
+		return nil, err
+	}
 
 	return env, nil
 }
@@ -989,11 +986,21 @@ PY
 }
 
 func (env *publishCheckEnv) assertInitialCLIReleaseOutputs(ctx context.Context) error {
-	if err := env.assertS3ArchiveSet(ctx, "dagger/main/"+env.commit, publishCheckArchiveNames(env.commit), false); err != nil {
-		return fmt.Errorf("check main SHA CLI artifacts: %w", err)
-	}
-	if err := env.assertS3ArchiveSet(ctx, "dagger/main/head", publishCheckArchiveNames("head"), false); err != nil {
-		return fmt.Errorf("check main head CLI artifacts: %w", err)
+	var archiveSets errgroup.Group
+	archiveSets.Go(func() error {
+		if err := env.assertS3ArchiveSet(ctx, "dagger/main/"+env.commit, publishCheckArchiveNames(env.commit), false); err != nil {
+			return fmt.Errorf("check main SHA CLI artifacts: %w", err)
+		}
+		return nil
+	})
+	archiveSets.Go(func() error {
+		if err := env.assertS3ArchiveSet(ctx, "dagger/main/head", publishCheckArchiveNames("head"), false); err != nil {
+			return fmt.Errorf("check main head CLI artifacts: %w", err)
+		}
+		return nil
+	})
+	if err := archiveSets.Wait(); err != nil {
+		return err
 	}
 
 	events, err := env.mockEvents(ctx)
@@ -1164,7 +1171,9 @@ func (env *publishCheckEnv) assertS3ArchiveSet(ctx context.Context, dir string, 
 		inspect = "1"
 	}
 
-	_, err := env.awsCLI("coreutils", "python3", "unzip").
+	// py3.13-boto3 brings python3.13 with boto3. The container has no python3, so
+	// both Python steps of the script name python3.13.
+	_, err := env.awsCLI("coreutils", "py3.13-boto3", "unzip").
 		WithEnvVariable("AWS_BUCKET", env.awsBucket).
 		WithEnvVariable("S3_DIR", dir).
 		WithEnvVariable("INSPECT_ARCHIVES", inspect).
@@ -1173,11 +1182,45 @@ func (env *publishCheckEnv) assertS3ArchiveSet(ctx context.Context, dir string, 
 set -eu
 mkdir -p /tmp/artifacts
 
-while IFS= read -r file; do
-	[ -n "$file" ] || continue
-	aws --endpoint-url "$AWS_ENDPOINT_URL" s3 cp "s3://$AWS_BUCKET/$S3_DIR/$file" "/tmp/artifacts/$file" >/dev/null
-done < /tmp/expected-artifacts
-aws --endpoint-url "$AWS_ENDPOINT_URL" s3 cp "s3://$AWS_BUCKET/$S3_DIR/checksums.txt" /tmp/artifacts/checksums.txt >/dev/null
+# Download every object and check its headers with one S3 client: starting the
+# AWS CLI once per object and header costs far more than the requests.
+python3.13 - <<'PY'
+import os
+import sys
+
+import boto3
+
+def fail(msg):
+    print(msg, file=sys.stderr)
+    raise SystemExit(1)
+
+s3 = boto3.client("s3", endpoint_url=os.environ["AWS_ENDPOINT_URL"], region_name=os.environ["AWS_REGION"])
+with open("/tmp/expected-artifacts", encoding="utf-8") as f:
+    expected = [line.strip() for line in f if line.strip()]
+
+for file in expected + ["checksums.txt"]:
+    if file == "checksums.txt":
+        expected_type = "text/plain; charset=utf-8"
+    elif file.endswith(".tar.gz"):
+        expected_type = "application/x-gzip"
+    elif file.endswith(".zip"):
+        expected_type = "application/zip"
+    else:
+        fail(f"unknown artifact extension for {file}")
+
+    obj = s3.get_object(Bucket=os.environ["AWS_BUCKET"], Key=os.environ["S3_DIR"] + "/" + file)
+    disposition = obj.get("ContentDisposition")
+    if disposition != "attachment;filename=" + file:
+        fail(f"unexpected content disposition for {file}: {disposition}")
+    content_type = obj.get("ContentType")
+    if content_type != expected_type:
+        fail(f"unexpected content type for {file}: expected {expected_type}, got {content_type}")
+    content_encoding = obj.get("ContentEncoding")
+    if content_encoding:
+        fail(f"unexpected content encoding for {file}: {content_encoding}")
+    with open(os.path.join("/tmp/artifacts", file), "wb") as out:
+        out.write(obj["Body"].read())
+PY
 
 cd /tmp/artifacts
 awk '{print $2}' checksums.txt > /tmp/checksum-names
@@ -1198,45 +1241,6 @@ while IFS= read -r file; do
 done < /tmp/expected-artifacts
 sha256sum -c checksums.txt --ignore-missing >/tmp/checksums.out
 cat /tmp/checksums.out
-
-	while IFS= read -r file; do
-		[ -n "$file" ] || continue
-		disposition="$(aws --endpoint-url "$AWS_ENDPOINT_URL" s3api head-object --bucket "$AWS_BUCKET" --key "$S3_DIR/$file" --query ContentDisposition --output text)"
-		if [ "$disposition" != "attachment;filename=$file" ]; then
-			echo "unexpected content disposition for $file: $disposition" >&2
-			exit 1
-		fi
-		case "$file" in
-			*.tar.gz) expected_type="application/x-gzip" ;;
-			*.zip) expected_type="application/zip" ;;
-			*) echo "unknown artifact extension for $file" >&2; exit 1 ;;
-		esac
-		content_type="$(aws --endpoint-url "$AWS_ENDPOINT_URL" s3api head-object --bucket "$AWS_BUCKET" --key "$S3_DIR/$file" --query ContentType --output text)"
-		if [ "$content_type" != "$expected_type" ]; then
-			echo "unexpected content type for $file: expected $expected_type, got $content_type" >&2
-			exit 1
-		fi
-		content_encoding="$(aws --endpoint-url "$AWS_ENDPOINT_URL" s3api head-object --bucket "$AWS_BUCKET" --key "$S3_DIR/$file" --query ContentEncoding --output text)"
-		if [ "$content_encoding" != "None" ] && [ "$content_encoding" != "null" ] && [ -n "$content_encoding" ]; then
-			echo "unexpected content encoding for $file: $content_encoding" >&2
-			exit 1
-		fi
-	done < /tmp/expected-artifacts
-	disposition="$(aws --endpoint-url "$AWS_ENDPOINT_URL" s3api head-object --bucket "$AWS_BUCKET" --key "$S3_DIR/checksums.txt" --query ContentDisposition --output text)"
-	if [ "$disposition" != "attachment;filename=checksums.txt" ]; then
-		echo "unexpected content disposition for checksums.txt: $disposition" >&2
-		exit 1
-	fi
-	content_type="$(aws --endpoint-url "$AWS_ENDPOINT_URL" s3api head-object --bucket "$AWS_BUCKET" --key "$S3_DIR/checksums.txt" --query ContentType --output text)"
-	if [ "$content_type" != "text/plain; charset=utf-8" ]; then
-		echo "unexpected content type for checksums.txt: $content_type" >&2
-		exit 1
-	fi
-	content_encoding="$(aws --endpoint-url "$AWS_ENDPOINT_URL" s3api head-object --bucket "$AWS_BUCKET" --key "$S3_DIR/checksums.txt" --query ContentEncoding --output text)"
-	if [ "$content_encoding" != "None" ] && [ "$content_encoding" != "null" ] && [ -n "$content_encoding" ]; then
-		echo "unexpected content encoding for checksums.txt: $content_encoding" >&2
-		exit 1
-	fi
 
 	if [ "$INSPECT_ARCHIVES" = "1" ]; then
 	while IFS= read -r file; do
@@ -1266,7 +1270,7 @@ cat /tmp/checksums.out
 				;;
 		esac
 	done < /tmp/expected-artifacts
-	python3 - <<'PY'
+	python3.13 - <<'PY'
 import os
 import stat
 import struct
@@ -2113,9 +2117,16 @@ check_platform_counts() {
 set -eu
 	crane auth login registry:5000 --insecure --username "$REGISTRY_USERNAME" --password "$REGISTRY_PASSWORD"
 	mkdir -p /tmp/engine-binaries
-	crane export --insecure --platform linux/amd64 "registry:5000/dagger/engine:$RELEASE_TAG" - | tar -xOf - usr/local/bin/dagger-engine > /tmp/engine-binaries/default-linux-amd64
-	crane export --insecure --platform linux/arm64 "registry:5000/dagger/engine:$RELEASE_TAG" - | tar -xOf - usr/local/bin/dagger-engine > /tmp/engine-binaries/default-linux-arm64
-	crane export --insecure --platform linux/amd64 "registry:5000/dagger/engine:$RELEASE_TAG-gpu" - | tar -xOf - usr/local/bin/dagger-engine > /tmp/engine-binaries/gpu-linux-amd64
+	engine_binary() {
+		crane export --insecure --platform "$1" "registry:5000/dagger/engine:$2" - | tar -xOf - usr/local/bin/dagger-engine > "/tmp/engine-binaries/$3"
+	}
+	# Each export flattens a whole engine image, so run them side by side.
+	engine_binary linux/amd64 "$RELEASE_TAG" default-linux-amd64 & amd64=$!
+	engine_binary linux/arm64 "$RELEASE_TAG" default-linux-arm64 & arm64=$!
+	engine_binary linux/amd64 "$RELEASE_TAG-gpu" gpu-linux-amd64 & gpu=$!
+	wait "$amd64"
+	wait "$arm64"
+	wait "$gpu"
 	`}).
 		Directory("/tmp/engine-binaries")
 	_, err = core.NewContainer().
@@ -2153,16 +2164,18 @@ check_elf("gpu-linux-amd64", 62)
 	if err != nil {
 		return fmt.Errorf("check engine image binary architectures: %w", err)
 	}
-	return nil
+
+	// The native platform's binary also has to run and report the release.
+	_, nativeArch, _ := strings.Cut(string(env.platform), "/")
+	return env.assertEngineVersion(ctx, craneCtr.
+		WithFile("/tmp/dagger-engine", engineBinaries.File("default-linux-"+nativeArch), core.ContainerWithFileOpts{Permissions: 0o755}))
 }
 
-func (env *publishCheckEnv) assertEngineVersion(ctx context.Context) error {
-	version, err := core.NewContainer(dagger.ContainerOpts{Platform: env.platform}).
-		From("gcr.io/go-containerregistry/crane:debug").
-		WithServiceBinding("registry", env.registrySvc).
-		WithEnvVariable("REGISTRY_USERNAME", publishCheckRegistryUser).
-		WithSecretVariable("REGISTRY_PASSWORD", core.SetSecret("registry-crane-password-"+randomID(), publishCheckRegistryPass)).
-		WithExec([]string{"sh", "-ec", "crane auth login registry:5000 --insecure --username \"$REGISTRY_USERNAME\" --password \"$REGISTRY_PASSWORD\" && crane export --insecure --platform " + string(env.platform) + " registry:5000/dagger/engine:" + env.releaseTag + " - | tar -xOf - usr/local/bin/dagger-engine > /tmp/dagger-engine && chmod +x /tmp/dagger-engine && /tmp/dagger-engine --version"}).
+// assertEngineVersion checks the version that /tmp/dagger-engine in ctr, taken
+// from the published engine image, reports.
+func (env *publishCheckEnv) assertEngineVersion(ctx context.Context, ctr *dagger.Container) error {
+	version, err := ctr.
+		WithExec([]string{"/tmp/dagger-engine", "--version"}).
 		Stdout(ctx)
 	if err != nil {
 		return fmt.Errorf("check engine version in published image: %w", err)
