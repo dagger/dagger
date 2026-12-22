@@ -147,23 +147,30 @@ func TestCallRecordOutlivesItsEngine(t *testing.T) {
 	require.True(t, test.freshHits(t, built.Bundle))
 }
 
-// The call is saved with the Cloud's pool and sent after a restore.
+// The call is saved with the Cloud's pool and sent after a restore, as it was
+// sent before.
 func TestCallRecordSurvivesARestore(t *testing.T) {
 	t.Parallel()
 	path := filepath.Join(t.TempDir(), "cloud.db")
 	ctx, cloud := storedPersistenceTestCloud(t, path)
-	test := newCallRecordTest(t, ctx, cloud)
+	frame := callRecordTestFrame("outer")
+	frame.ExtraDigests = []call.ExtraDigest{{Digest: digest.FromString("outer content"), Label: call.ExtraDigestLabelContent}}
+	test := newCallRecordTestOf(t, ctx, cloud, frame)
 	test.attach(t, ctx, test.span(t, true, 0))
 	stored, _, err := cloud.SetStoredPart(ctx, test.number, storedBenchPart(1), 0)
 	require.NoError(t, err)
 	require.True(t, stored)
+	before, err := cloud.StoredBundle(ctx, []uint64{test.number}, time.Now().Unix(), nil)
+	require.NoError(t, err)
+	require.Len(t, before.Bundle.Calls, 1)
+	require.Equal(t, frame.ExtraDigests, before.Bundle.Calls[0].Extras)
 	require.NoError(t, cloud.Close(ctx))
 
 	ctx, cloud = storedPersistenceTestCloud(t, path)
 	defer func() { require.NoError(t, cloud.Close(ctx)) }()
 	built, err := cloud.StoredBundle(ctx, []uint64{test.number}, time.Now().Unix(), nil)
 	require.NoError(t, err)
-	require.Len(t, built.Bundle.Calls, 1)
+	require.Equal(t, before.Bundle.Calls, built.Bundle.Calls)
 	test.cloud = cloud
 	require.True(t, test.freshHits(t, built.Bundle))
 }
@@ -292,39 +299,6 @@ func TestCallRecordKeyedToItsClientIsNotKept(t *testing.T) {
 	require.Equal(t, expires, got)
 }
 
-// A store saved while the Cloud still kept calls keyed to their client is
-// restored without them.
-func TestCallRecordKeyedToItsClientIsDroppedOnRestore(t *testing.T) {
-	t.Parallel()
-	path := filepath.Join(t.TempDir(), "cloud.db")
-	ctx, cloud := storedPersistenceTestCloud(t, path)
-	test := newCallRecordTestOf(t, ctx, cloud, perClientTestFrame("a"))
-	stored, _, err := cloud.SetStoredPart(ctx, test.number, storedBenchPart(1), 0)
-	require.NoError(t, err)
-	require.True(t, stored)
-	require.NoError(t, cloud.Close(ctx))
-
-	// The row such a Cloud saved.
-	request, err := test.frame.deriveRecipeDigest(test.producer)
-	require.NoError(t, err)
-	pb, err := test.frame.callPB(test.producer)
-	require.NoError(t, err)
-	encoded, err := pb.Encode()
-	require.NoError(t, err)
-	db, _, err := prepareCacheDBs(ctx, path, true)
-	require.NoError(t, err)
-	_, err = db.ExecContext(ctx, `INSERT INTO result_calls (result_id, request_digest, call) VALUES (?, ?, ?)`, test.number, request.String(), encoded)
-	require.NoError(t, err)
-	require.NoError(t, db.Close())
-
-	ctx, cloud = storedPersistenceTestCloud(t, path)
-	defer func() { require.NoError(t, cloud.Close(ctx)) }()
-	require.Zero(t, keptCallCount(cloud, test.number))
-	built, err := cloud.StoredBundle(ctx, []uint64{test.number}, time.Now().Unix(), nil)
-	require.NoError(t, err)
-	require.Empty(t, built.Bundle.Calls)
-}
-
 // A span whose encoded call isn't the call it reports attaches its holding,
 // with the call left out.
 func TestCallRecordLeavesOutAMismatchedCall(t *testing.T) {
@@ -347,7 +321,7 @@ func TestCallRecordLeavesOutAMismatchedCall(t *testing.T) {
 }
 
 // A call whose input is a digest-witnessed string's digest, which no entry
-// stands for, is sent: the recipient's own call reproduces the digest.
+// stands for, is sent, and names the input by a list as any other.
 func TestCallRecordWithAWitnessInputIsSent(t *testing.T) {
 	t.Parallel()
 	frame := callRecordTestFrame("outer")
@@ -362,8 +336,8 @@ func TestCallRecordWithAWitnessInputIsSent(t *testing.T) {
 	built, err := cloud.StoredBundle(ctx, []uint64{test.number}, time.Now().Unix(), nil)
 	require.NoError(t, err)
 	require.Len(t, built.Bundle.Calls, 1)
-	require.Equal(t, []int{0}, built.Bundle.Calls[0].Inputs, "the witnessed string is named by no list")
-	require.Empty(t, built.Bundle.InputDigests)
+	require.Equal(t, []int{1}, built.Bundle.Calls[0].Inputs)
+	require.Equal(t, [][]string{{digest.FromString("exec metadata").String()}}, built.Bundle.InputDigests)
 	require.True(t, test.freshHits(t, built.Bundle))
 }
 
@@ -582,7 +556,7 @@ func TestACallWhoseInputTheCloudKnowsOnlyByItsClassIsSent(t *testing.T) {
 	require.Equal(t, len(built.Bundle.Values), sizes[0].Records, "priced as built")
 	require.Empty(t, built.Partial, "inner goes with its call")
 	require.Len(t, built.Bundle.Calls, 1)
-	require.Equal(t, encodedB, built.Bundle.Calls[0].Call, "B's own call")
+	require.Equal(t, requestB, built.Bundle.Calls[0].Recipe, "B's own call")
 	require.Len(t, built.Bundle.Values, 1, "no row of a receiver")
 	require.Equal(t, []int{1}, built.Bundle.Calls[0].Inputs)
 	recipeA, err := receiverTestFrame("a").deriveRecipeDigest(test.producer)
@@ -1297,7 +1271,7 @@ func TestCallsOnOneInputShareItsList(t *testing.T) {
 	unnamed.Calls[1].Inputs = []int{0}
 	ctx, fresh, _ := transferTestCache(t)
 	_, err = fresh.MergeValues(ctx, CloudCacheID, unnamed)
-	require.ErrorContains(t, err, "call 1: input 0 is named by no list")
+	require.ErrorContains(t, err, "call 1: input 0's list 0 is no list")
 }
 
 // Keeping a call on a stored entry, or giving it a call's expiry, is a change

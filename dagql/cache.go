@@ -504,7 +504,10 @@ const cachePersistenceSchemaVersion = "30"
 // whether, and how, the Cloud learned that run ran its step. Older Cloud
 // stores name none, so every record would read as no run's; they are wiped
 // on import.
-const blobBackedStoreFormat = "compressed-records-3"
+//
+// 4: a kept call's saved row holds the call's identity, not its encoding
+// (savedCall).
+const blobBackedStoreFormat = "compressed-records-4"
 
 // persistenceSchemaVersion is the schema version the cache saves under, and
 // restores only from.

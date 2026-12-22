@@ -236,10 +236,10 @@ func TestSavedStoreRecords(t *testing.T) {
 		c.storedLayers = &storedLayers{}
 		c.pool.blobs = nil
 	})
-	step("kept calls: encodings", func() {
+	step("kept calls: saved identities", func() {
 		for _, res := range c.resultsByID {
 			for _, k := range res.keptCallsLocked() {
-				k.encoded = ""
+				k.saved = ""
 			}
 		}
 	})
@@ -287,7 +287,7 @@ func savedStoreEntryCounts(c *Cache, say func(format string, args ...any)) {
 			rootsWithCalls++
 			calls += len(kept)
 			for _, k := range kept {
-				callBytes += len(k.encoded)
+				callBytes += len(k.saved)
 				callInputs += len(k.id.inputs)
 			}
 		}
@@ -475,10 +475,10 @@ func savedStoreCompositionSteps(c *Cache, base uint64, say func(format string, a
 		c.storedLayers = &storedLayers{}
 		c.pool.blobs = nil
 	})
-	step("kept calls' encodings", func() {
+	step("kept calls' saved identities", func() {
 		for _, res := range c.resultsByID {
 			for _, k := range res.keptCallsLocked() {
-				k.encoded = ""
+				k.saved = ""
 			}
 		}
 	})
@@ -556,10 +556,10 @@ func savedStoreCompositionSteps(c *Cache, base uint64, say func(format string, a
 	say("entries %d", entries)
 }
 
-// savedStoreKeptCallCompression reports how kept calls' encodings compress,
+// savedStoreKeptCallCompression reports how kept calls' saved identities compress,
 // one at a time and an entry's together.
 func savedStoreKeptCallCompression(t *testing.T, c *Cache, say func(format string, args ...any)) {
-	// Kept calls: how their encodings compress, alone and an entry's together.
+	// Kept calls: how their saved identities compress, alone and an entry's together.
 	enc, err := zstd.NewWriter(nil, zstd.WithEncoderLevel(storedBodyLevel), zstd.WithEncoderConcurrency(1))
 	if err != nil {
 		t.Fatal(err)
@@ -576,11 +576,11 @@ func savedStoreKeptCallCompression(t *testing.T, c *Cache, say func(format strin
 		var group []byte
 		for _, k := range ks {
 			calls++
-			encBytes += len(k.encoded)
-			zAlone += len(enc.EncodeAll([]byte(k.encoded), nil))
-			group = append(group, k.encoded...)
-			if prefix == "" && len(k.encoded) > 24 {
-				prefix = k.encoded[:24]
+			encBytes += len(k.saved)
+			zAlone += len(enc.EncodeAll([]byte(k.saved), nil))
+			group = append(group, k.saved...)
+			if prefix == "" && len(k.saved) > 24 {
+				prefix = k.saved[:24]
 			}
 		}
 		zEntry += len(enc.EncodeAll(group, nil))
@@ -604,7 +604,7 @@ func savedStoreKeptCallCompression(t *testing.T, c *Cache, say func(format strin
 	}
 	dTook := time.Since(dStart)
 	say("an entry's kept calls together: compress %.1f us an entry, decompress %.1f us an entry, over %d entries, one goroutine", float64(cTook.Microseconds())/float64(max(1, int64(len(groups)))), float64(dTook.Microseconds())/float64(max(1, int64(len(groups)))), len(groups))
-	say("kept calls: %d on %d entries; encodings %.3f GB; zstd each alone %.3f GB (%.2fx); an entry's together %.3f GB (%.2fx); an encoding starts %q",
+	say("kept calls: %d on %d entries; saved identities %.3f GB; zstd each alone %.3f GB (%.2fx); an entry's together %.3f GB (%.2fx); a saved identity starts %q",
 		calls, callEntries, savedStoreGB(uint64(encBytes)), savedStoreGB(uint64(zAlone)), float64(encBytes)/float64(max(1, int64(zAlone))), savedStoreGB(uint64(zEntry)), float64(encBytes)/float64(max(1, int64(zEntry))), prefix)
 }
 
@@ -626,7 +626,7 @@ func savedStoreRecency(c *Cache, n int, say func(format string, args ...any)) {
 			b += int64(len(s.bytes))
 		}
 		for _, k := range res.keptCallsLocked() {
-			b += int64(len(k.encoded))
+			b += int64(len(k.saved))
 		}
 		at := res.lastUsedAtUnixNano
 		if res.createdAtUnixNano > at {

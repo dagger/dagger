@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 
+	"github.com/dagger/dagger/dagql/call"
 	"github.com/dagger/dagger/engine/snapshots"
 	"github.com/opencontainers/go-digest"
 	ocispecs "github.com/opencontainers/image-spec/specs-go/v1"
@@ -339,23 +340,26 @@ type BundleLayer struct {
 	Pack  digest.Digest         `json:"pack,omitempty"`
 }
 
-// TransferredCall is a call that returned an existing entry: the call as its
-// span encodes it (ResultCall.callPB, the dagger.io/dag.call attribute), the
-// row of the entry it returned, and, for each of the call's inputs in the
-// encoding's order, the digests the input is named by: the place, counted
-// from 1, of its list in the bundle's InputDigests, or 0 for a
-// digest-witnessed string's digest, which the recipient's own call
-// reproduces. A list begins with the digest the call's term is derived over,
-// and holds with it digests of the input's class, as the sender holds them. A
-// merge puts a list's digests in one class, derives the call's identity and
-// teaches it onto the entry it returned, as the entry's cache did when the
-// call completed. An input needs no entry: as to a local cache, which knows a
-// call's inputs by their digests alone, the call brings no record of it. It
-// owns nothing.
+// TransferredCall is a call that returned an existing entry, as its identity:
+// the row of the entry it returned, the call's recipe digest, its term (its
+// self digest and, for each of its inputs in order, the digests the input is
+// named by), its extra digests and its field. An input is named by the place,
+// counted from 1, of its list in the bundle's InputDigests. A list begins with
+// the digest the call's term is derived over, and holds with it digests of the
+// input's class, as the sender holds them. A merge puts a list's digests in one
+// class and teaches the identity onto the entry the call returned, as the
+// entry's cache did when the call completed. An input needs no entry: as to a
+// local cache, which knows a call's inputs by their digests alone, the call
+// brings no record of it. It owns nothing.
 type TransferredCall struct {
-	Call   string          `json:"call,omitempty"`
-	Value  TransferOrdinal `json:"value"`
-	Inputs []int           `json:"inputs,omitempty"`
+	// Value is the row of the entry the call returned.
+	Value  TransferOrdinal    `json:"value"`
+	Inputs []int              `json:"inputs,omitempty"`
+	Self   digest.Digest      `json:"self,omitempty"`
+	Recipe digest.Digest      `json:"recipe,omitempty"`
+	Extras []call.ExtraDigest `json:"extras,omitempty"`
+	// Field is read by the recipient's cache trace alone.
+	Field string `json:"field,omitempty"`
 	// Reads are what the call read, if its function's call is one a cache
 	// records the reads of: a call that returned an existing entry is
 	// answered at another commit by that entry, as the call's own entry is by
@@ -423,7 +427,8 @@ type ImportedValue struct {
 // it names a digest-witnessed string, and a merge teaches the call by that
 // input's digest alone. A merge of version 16 refuses such a row.
 // 18: a call names each of its inputs by digests of the input's class, listed
-// in the bundle (ValueBundle.InputDigests), and carries no row for it.
+// in the bundle (ValueBundle.InputDigests), carries no row for it, and travels
+// as its identity rather than as its encoding.
 const ValueBundleVersion = 18
 
 // PersistedTransferCodec operates only on encoded copies, without resolving

@@ -10,7 +10,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/dagger/dagger/dagql/call/callpbv1"
 	"github.com/dagger/dagger/engine/wcprof"
 	"github.com/opencontainers/go-digest"
 )
@@ -777,8 +776,8 @@ type valueMergePrep struct {
 	// relocated to its final numbers as it is prepared, where it can be
 	// (earlyNumbers), and only the others are relocated after.
 	early *valueMergeCommit
-	// calls are the bundle's calls, each with its identity derived from
-	// its encoding, for the rows of the entries they returned.
+	// calls are the bundle's calls, each with its identity, for the rows of
+	// the entries they returned.
 	calls []mergedCall
 	// reads are, on an engine, the records of the calls that made each row's
 	// entry, made again, by ordinal (prepareMergedReads).
@@ -787,7 +786,7 @@ type valueMergePrep struct {
 
 // mergedCall is a bundle's call to teach onto the entry of a row: its
 // identity, and by input the place in the bundle's lists of the digests that
-// name it, counted from 1, 0 for a witness (TransferredCall.Inputs).
+// name it, counted from 1 (TransferredCall.Inputs).
 type mergedCall struct {
 	value  uint64
 	id     callIdentity
@@ -1041,10 +1040,10 @@ func (prep *valueMergePrep) dropRecordCopies() {
 	}
 }
 
-// prepareMergedCalls derives the identity of each of a bundle's calls from its
-// encoding, but for its inputs', each the first of the digests the bundle
-// names it by (lists, ValueBundle.InputDigests). Only an engine merges calls:
-// the Cloud learns calls from spans.
+// prepareMergedCalls gives each of a bundle's calls its identity, each
+// input's digest the first of those the bundle names it by (lists,
+// ValueBundle.InputDigests). checkValueBundle has checked the places. Only an
+// engine merges calls: the Cloud learns calls from spans.
 func (c *Cache) prepareMergedCalls(calls []TransferredCall, lists [][]string) ([]mergedCall, error) {
 	if len(calls) == 0 {
 		return nil, nil
@@ -1053,31 +1052,10 @@ func (c *Cache) prepareMergedCalls(calls []TransferredCall, lists [][]string) ([
 		return nil, fmt.Errorf("merge values: the bundle carries calls, which only an engine merges")
 	}
 	merged := make([]mergedCall, 0, len(calls))
-	for i, transferred := range calls {
-		var pb callpbv1.Call
-		if err := pb.Decode(transferred.Call); err != nil {
-			return nil, fmt.Errorf("merge values: call %d: %w", i, err)
-		}
-		id, err := callIdentityFromPB(&pb)
-		if err != nil {
-			return nil, fmt.Errorf("merge values: call %d: %w", i, err)
-		}
-		// Every input but a witness is named by a list: the call is taught
-		// onto its entry over its inputs' classes, and each list says what
-		// its input's class holds. checkValueBundle has checked the places.
-		if len(transferred.Inputs) != len(id.inputs) {
-			return nil, fmt.Errorf("merge values: call %d: %d input lists for %d inputs", i, len(transferred.Inputs), len(id.inputs))
-		}
+	for _, transferred := range calls {
+		id := callIdentity{field: transferred.Field, recipe: transferred.Recipe, self: transferred.Self, extras: transferred.Extras, inputs: make([]digest.Digest, len(transferred.Inputs))}
 		for j, place := range transferred.Inputs {
-			switch {
-			case id.witnesses[j] && place != 0:
-				return nil, fmt.Errorf("merge values: call %d: input %d is a witness, named by list %d", i, j, place)
-			case !id.witnesses[j] && place == 0:
-				return nil, fmt.Errorf("merge values: call %d: input %d is named by no list", i, j)
-			}
-			if place != 0 {
-				id.inputs[j] = digest.Digest(lists[place-1][0])
-			}
+			id.inputs[j] = digest.Digest(lists[place-1][0])
 		}
 		merged = append(merged, mergedCall{value: uint64(transferred.Value), id: id, inputs: slices.Clone(transferred.Inputs)})
 	}
@@ -3508,7 +3486,7 @@ func (c *Cache) applyMergedIdentitiesLocked(ctx context.Context, commit *valueMe
 		// Cloud, before the call's term is derived over its inputs'
 		// classes: an entry here under any of them is the input.
 		for _, place := range merged.inputs {
-			if place != 0 && !joined[place-1] {
+			if !joined[place-1] {
 				joined[place-1] = true
 				c.classForDigestsLocked(ctx, commit.prep.bundle.InputDigests[place-1])
 			}
