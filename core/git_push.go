@@ -144,7 +144,7 @@ func (ref *GitRef) Push(ctx context.Context, destination *RemoteGitRepository, o
 		if err != nil {
 			return err
 		}
-		_, err = local.Run(prepareCtx, "fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "--no-recurse-submodules", url, ref.Ref.SHA+":refs/dagger/push/source")
+		_, err = gitReadingFrom(prepareCtx, local, source).Run(prepareCtx, "fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "--no-recurse-submodules", url, ref.Ref.SHA+":refs/dagger/push/source")
 		return err
 	})
 	prepareCancel()

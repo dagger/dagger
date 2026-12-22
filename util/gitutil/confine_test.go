@@ -20,9 +20,9 @@ func TestConfinedCLIFailsClosed(t *testing.T) {
 	dir := t.TempDir()
 	view := View{ReadWrite: []string{dir}}
 
-	for name, confiner := range map[string]*Confiner{
+	for name, confiner := range map[string]Confiner{
 		"no confiner":              nil,
-		"no clean mount namespace": NewConfiner(ctx, nil, t.TempDir(), t.TempDir()),
+		"no clean mount namespace": NewLauncher(ctx, nil, t.TempDir(), t.TempDir()),
 	} {
 		t.Run(name, func(t *testing.T) {
 			git := NewGitCLI(WithDir(dir), WithConfinement(confiner, view))
@@ -31,4 +31,21 @@ func TestConfinedCLIFailsClosed(t *testing.T) {
 			require.NoDirExists(t, filepath.Join(dir, ".git"), "git ran outside a view")
 		})
 	}
+}
+
+// A CLI derived from a confined one keeps its view, widened by the options of
+// the derivation, and reports the paths that it reads.
+func TestViewPaths(t *testing.T) {
+	plain := NewGitCLI(WithDir("/repo"))
+	require.Empty(t, plain.ViewPaths(), "a CLI that is not confined has no view")
+
+	confined := NewGitCLI(WithDir("/repo"), WithGitDir("/repo/.git"), WithConfinement(nil, View{ReadOnly: []string{"/repo"}}))
+	require.Equal(t, []string{"/repo"}, confined.ViewPaths())
+	require.Equal(t, []string{"/repo", "/repo/.git"}, confined.Paths())
+
+	derived := confined.New(WithDir("/out"), WithViewReadWrite("/out"), WithViewReadOnly("/more"))
+	require.ElementsMatch(t, []string{"/repo", "/more", "/out"}, derived.ViewPaths())
+	require.Equal(t, []string{"/repo"}, confined.ViewPaths(), "the derivation changed the view it derives from")
+
+	require.Empty(t, derived.New(WithoutConfinement()).ViewPaths())
 }

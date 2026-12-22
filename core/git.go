@@ -1,6 +1,7 @@
 package core
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/json"
@@ -1711,6 +1712,31 @@ func packGitCheckout(ctx context.Context, checkoutGit, source *gitutil.GitCLI, r
 	return tmpref, nil
 }
 
+// gitSubmoduleCLI is the client that updates the submodules of the checkout of
+// checkoutGit, and whether there is anything to update.
+//
+// Updating submodules runs git-submodule, a shell script, and fetches from the
+// URLs of the .gitmodules file over the network, which no view of a
+// repository provides. So a checkout whose commands are confined (it was made
+// from a repository of a client's) is updated by a client that is not, and only
+// when its index has a submodule: with none, the update does nothing. The
+// checkout is a repository that the engine made, with its own configuration.
+func gitSubmoduleCLI(ctx context.Context, checkoutGit *gitutil.GitCLI) (*gitutil.GitCLI, bool, error) {
+	if _, confined := checkoutGit.View(); !confined {
+		return checkoutGit, true, nil
+	}
+	index, err := checkoutGit.Run(ctx, "ls-files", "--stage", "-z")
+	if err != nil {
+		return nil, false, err
+	}
+	for entry := range bytes.SplitSeq(index, []byte{0}) {
+		if bytes.HasPrefix(entry, []byte("160000 ")) {
+			return checkoutGit.New(gitutil.WithoutConfinement()), true, nil
+		}
+	}
+	return nil, false, nil
+}
+
 type gitFollowedTag struct {
 	name      string
 	oid       string
@@ -1823,15 +1849,21 @@ func finishGitCheckout(
 	// TODO: this feels completely out-of-sync from how we do the rest
 	// of the clone - caching will not be as great here
 	subArgs := []string{"submodule", "update", "--init", "--recursive", "--depth=1"}
-	if _, err := checkoutGit.Run(ctx, subArgs...); err != nil {
-		if errors.Is(err, gitutil.ErrShallowNotSupported) {
-			subArgs = slices.DeleteFunc(subArgs, func(s string) bool {
-				return strings.HasPrefix(s, "--depth")
-			})
-			_, err = checkoutGit.Run(ctx, subArgs...)
-		}
-		if err != nil {
-			return fmt.Errorf("failed to update submodules: %w", err)
+	submoduleGit, hasSubmodules, err := gitSubmoduleCLI(ctx, checkoutGit)
+	if err != nil {
+		return fmt.Errorf("failed to update submodules: %w", err)
+	}
+	if hasSubmodules {
+		if _, err := submoduleGit.Run(ctx, subArgs...); err != nil {
+			if errors.Is(err, gitutil.ErrShallowNotSupported) {
+				subArgs = slices.DeleteFunc(subArgs, func(s string) bool {
+					return strings.HasPrefix(s, "--depth")
+				})
+				_, err = submoduleGit.Run(ctx, subArgs...)
+			}
+			if err != nil {
+				return fmt.Errorf("failed to update submodules: %w", err)
+			}
 		}
 	}
 
@@ -2261,6 +2293,7 @@ var errShallowCachedGitHistory = errors.New("cannot share shallow git history")
 func mountCachedGitRefs(ctx context.Context, refs []*GitRef, fn func(*gitutil.GitCLI, []string) error) error {
 	var objects []string
 	var shas []string
+	var mounted []*gitutil.GitCLI
 	var objectFormat string
 	var mountNext func(context.Context, int) error
 	mountNext = func(ctx context.Context, i int) error {
@@ -2268,7 +2301,7 @@ func mountCachedGitRefs(ctx context.Context, refs []*GitRef, fn func(*gitutil.Gi
 			return err
 		}
 		if i == len(refs) {
-			return withGitObjectView(ctx, objects, objectFormat, func(git *gitutil.GitCLI) error {
+			return withGitObjectView(ctx, gitViewPaths(mounted...), objects, objectFormat, func(git *gitutil.GitCLI) error {
 				return fn(git, shas)
 			})
 		}
@@ -2300,6 +2333,7 @@ func mountCachedGitRefs(ctx context.Context, refs []*GitRef, fn func(*gitutil.Gi
 			}
 			objects = append(objects, strings.TrimSuffix(string(path), "\n"))
 			shas = append(shas, refs[i].Ref.SHA)
+			mounted = append(mounted, git)
 			return mountNext(ctx, i+1)
 		})
 	}
@@ -2309,13 +2343,25 @@ func mountCachedGitRefs(ctx context.Context, refs []*GitRef, fn func(*gitutil.Gi
 // withGitObjectView creates only private repository metadata. Every source
 // object database (including its own alternates) stays read-only and mounted
 // until the callback returns. No refs or configuration are imported.
-func withGitObjectView(ctx context.Context, objects []string, format string, fn func(*gitutil.GitCLI) error) error {
+//
+// readable are the paths that the commands of the view see of the sources:
+// the view reads the sources' objects (and their own alternates) only there.
+// There are none when no source is confined, and the view is not confined
+// either. objects are only named by the alternates file: a path that a source's
+// own git printed is never a path of the view.
+func withGitObjectView(ctx context.Context, readable, objects []string, format string, fn func(*gitutil.GitCLI) error) error {
 	tmp, err := os.MkdirTemp("", "dagger-git-history-")
 	if err != nil {
 		return err
 	}
 	defer os.RemoveAll(tmp)
-	git := gitutil.NewGitCLI(gitutil.WithDir(tmp), gitutil.WithGitDir(tmp))
+	opts := []gitutil.Option{gitutil.WithDir(tmp), gitutil.WithGitDir(tmp)}
+	var git *gitutil.GitCLI
+	if len(readable) == 0 {
+		git = gitutil.NewGitCLI(append(opts, gitutil.WithoutConfinement())...)
+	} else {
+		git = newConfinedGitCLI(ctx, gitutil.View{ReadWrite: []string{tmp}, ReadOnly: readable}, opts...)
+	}
 	if _, err := git.Run(ctx, "-c", "init.defaultBranch=main", "init", "--bare", "--object-format="+format); err != nil {
 		return fmt.Errorf("initialize git history view: %w", err)
 	}
@@ -2407,7 +2453,11 @@ func refJoin(ctx context.Context, refs []*GitRef) (_ *gitutil.GitCLI, _ []string
 // negotiating from joined: fetch otherwise negotiates only from refs, and git
 // has none, so it would claim to have nothing and receive the whole shared
 // history again.
+//
+// Both copies read source's repository, in git's own process, so git sees the
+// paths that source sees too.
 func joinGitObjects(ctx context.Context, git, source *gitutil.GitCLI, remoteName, sha string, joined []string) error {
+	git = gitReadingFrom(ctx, git, source)
 	// A failed pack can only leave objects of this ref's own history behind,
 	// which the fetch then completes.
 	_, err := copyGitObjects(ctx, "join", func(ctx context.Context) error {

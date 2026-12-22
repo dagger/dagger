@@ -287,7 +287,7 @@ func incrementalCheckoutAncestor(ctx context.Context, source *gitutil.GitCLI, gi
 		return false, nil
 	}
 	ancestor := false
-	err = withGitObjectView(ctx, []string{filepath.Join(gitDir, "objects")}, "sha1", func(view *gitutil.GitCLI) error {
+	err = withGitObjectView(ctx, source.ViewPaths(), []string{filepath.Join(gitDir, "objects")}, "sha1", func(view *gitutil.GitCLI) error {
 		if err := copyGitShallowBoundary(gitDir, view.Dir()); err != nil {
 			return err
 		}
@@ -365,7 +365,13 @@ func applyIncrementalGitCheckout(ctx context.Context, source *gitutil.GitCLI, de
 		defer func() { rerr = errors.Join(rerr, os.RemoveAll(scratch)) }()
 		// Identical clean config/checkout conversion to the full source checkout,
 		// never the source repository's config, info/attributes or dirty worktree.
-		checkout = source.New(gitutil.WithDir(dest), gitutil.WithWorkTree(dest), gitutil.WithGitDir(filepath.Join(scratch, "git")), gitutil.WithIndexFile(filepath.Join(scratch, "index")))
+		checkout = source.New(
+			gitutil.WithDir(dest),
+			gitutil.WithWorkTree(dest),
+			gitutil.WithGitDir(filepath.Join(scratch, "git")),
+			gitutil.WithIndexFile(filepath.Join(scratch, "index")),
+			gitutil.WithViewReadWrite(dest, scratch),
+		)
 		if err := initLocalGitTreeCheckout(ctx, source, checkout); err != nil {
 			return err
 		}

@@ -5251,8 +5251,8 @@ func (srv *Server) CleanMountNS() *os.File {
 
 // GitConfiner runs Git commands on a client's directory in a view of the
 // directory only.
-func (srv *Server) GitConfiner() *gitutil.Confiner {
-	return srv.gitConfiner
+func (srv *Server) GitConfiner() gitutil.Confiner {
+	return srv.gitLauncher
 }
 
 func (srv *Server) EngineVolumeState() core.EngineVolumeState {

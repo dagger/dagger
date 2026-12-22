@@ -281,7 +281,7 @@ func (ms *mockServer) CloudEngineClient(context.Context, string, string, []strin
 
 func (ms *mockServer) CleanMountNS() *os.File { return nil }
 
-func (ms *mockServer) GitConfiner() *gitutil.Confiner { return nil }
+func (ms *mockServer) GitConfiner() gitutil.Confiner { return nil }
 
 func TestParseCallerCalleeRefs(t *testing.T) {
 	call := &dagql.ResultCall{

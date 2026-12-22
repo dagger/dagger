@@ -9,14 +9,15 @@ import (
 	"os/exec"
 )
 
-// Confiner runs Git commands in a View. It only does so on Linux.
-type Confiner struct{}
+// Launcher runs Git commands in a View. It only does so on Linux.
+type Launcher struct{}
 
-// NewConfiner is a Confiner, whose commands fail on this platform.
-func NewConfiner(ctx context.Context, cleanMntNS *os.File, toolDir, rootDir string) *Confiner {
-	return &Confiner{}
+// NewLauncher is a Launcher, whose commands fail on this platform.
+func NewLauncher(ctx context.Context, cleanMntNS *os.File, toolDir, rootDir string) *Launcher {
+	return &Launcher{}
 }
 
-func (c *Confiner) run(ctx context.Context, v View, cmd *exec.Cmd) error {
+// Run fails: there are no views on this platform.
+func (c *Launcher) Run(ctx context.Context, v View, cmd *exec.Cmd) error {
 	return errors.New("git confinement is only available on linux")
 }

@@ -16,7 +16,7 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// Confiner runs Git commands in a View: a mount namespace of their own, whose
+// Launcher runs Git commands in a View: a mount namespace of their own, whose
 // root holds only the View's paths and the tools Git runs, with no network, no
 // capability but CAP_DAC_OVERRIDE (keptCapabilities) and no other process to
 // see.
@@ -25,7 +25,7 @@ import (
 // that starts only git-upload-pack (cmd/git-view-sh). Each of its entries is
 // bound into the root, so a program that a repository's configuration names
 // has nothing to run it with.
-type Confiner struct {
+type Launcher struct {
 	// cleanMntNS is a mount namespace that holds none of the mounts of the
 	// engine's operations. A view starts from it, unless noOpenTree.
 	cleanMntNS *os.File
@@ -50,7 +50,7 @@ type Confiner struct {
 	err error
 }
 
-// viewOps are the system calls of a Confiner that a kernel may not have, so
+// viewOps are the system calls of a Launcher that a kernel may not have, so
 // that a test can make it so.
 type viewOps struct {
 	openTree func(dirfd int, path string, flags uint) (int, error)
@@ -58,15 +58,15 @@ type viewOps struct {
 
 var systemViewOps = viewOps{openTree: unix.OpenTree}
 
-// NewConfiner is a Confiner of commands whose root is built at rootDir with
+// NewLauncher is a Launcher of commands whose root is built at rootDir with
 // the tool tree at toolDir. A failure to prepare it fails the commands that
 // need it, not the engine.
-func NewConfiner(ctx context.Context, cleanMntNS *os.File, toolDir, rootDir string) *Confiner {
-	return newConfiner(ctx, cleanMntNS, toolDir, rootDir, systemViewOps)
+func NewLauncher(ctx context.Context, cleanMntNS *os.File, toolDir, rootDir string) *Launcher {
+	return newLauncher(ctx, cleanMntNS, toolDir, rootDir, systemViewOps)
 }
 
-func newConfiner(ctx context.Context, cleanMntNS *os.File, toolDir, rootDir string, ops viewOps) *Confiner {
-	c := &Confiner{cleanMntNS: cleanMntNS, toolDir: toolDir, rootDir: rootDir, ops: ops}
+func newLauncher(ctx context.Context, cleanMntNS *os.File, toolDir, rootDir string, ops viewOps) *Launcher {
+	c := &Launcher{cleanMntNS: cleanMntNS, toolDir: toolDir, rootDir: rootDir, ops: ops}
 	// Only a kernel that has no open_tree goes without it: any other error is
 	// one that each command reports.
 	if fd, err := ops.openTree(unix.AT_FDCWD, "/", unix.OPEN_TREE_CLONE|unix.OPEN_TREE_CLOEXEC); err == nil {
@@ -121,8 +121,8 @@ func newEmptyNetNS() (*os.File, error) {
 	return r.file, r.err
 }
 
-// run runs cmd, which names a path of the view for its program, in a view.
-func (c *Confiner) run(ctx context.Context, v View, cmd *exec.Cmd) error {
+// Run runs cmd, which names a path of the view for its program, in a view.
+func (c *Launcher) Run(ctx context.Context, v View, cmd *exec.Cmd) error {
 	if c == nil {
 		return errors.New("git confinement is not available")
 	}
@@ -156,7 +156,7 @@ type viewMount struct {
 	// target is the absolute path of the tree in the view.
 	target string
 	// tree is a detached mount of the tree, which is moved into the view. It is
-	// nil when the kernel has no open_tree (Confiner.noOpenTree): the tree is
+	// nil when the kernel has no open_tree (Launcher.noOpenTree): the tree is
 	// then bound from source.
 	tree *os.File
 	// dir is whether the tree is a directory, or else a file.
@@ -191,7 +191,7 @@ func (p *viewPlan) close() {
 }
 
 // plan opens what the view is made of in the engine's mount namespace.
-func (c *Confiner) plan(v View) (_ *viewPlan, rerr error) {
+func (c *Launcher) plan(v View) (_ *viewPlan, rerr error) {
 	paths, err := v.paths()
 	if err != nil {
 		return nil, err
@@ -275,7 +275,7 @@ func (c *Confiner) plan(v View) (_ *viewPlan, rerr error) {
 
 // openTree is a detached mount of the tree at path in the engine's mount
 // namespace, as a bind mount of it would be.
-func (c *Confiner) openTree(path string, recursive bool) (*os.File, error) {
+func (c *Launcher) openTree(path string, recursive bool) (*os.File, error) {
 	flags := unix.OPEN_TREE_CLONE | unix.OPEN_TREE_CLOEXEC
 	if recursive {
 		flags |= unix.AT_RECURSIVE
@@ -351,7 +351,7 @@ func mountAttributesOf(statfsFlags uint64) uintptr {
 
 // runInView builds the root of the view, moves to it, and runs cmd in it. It
 // must run on a locked thread that is not unlocked afterwards.
-func (c *Confiner) runInView(ctx context.Context, plan *viewPlan, cmd *exec.Cmd) error {
+func (c *Launcher) runInView(ctx context.Context, plan *viewPlan, cmd *exec.Cmd) error {
 	// The root and working directory that the thread changes are its own, and
 	// it can move to another mount namespace.
 	if err := unix.Unshare(unix.CLONE_FS); err != nil {

@@ -98,7 +98,7 @@ func (ref *LocalGitRef) contentsCheckoutTree(ctx context.Context, srv *dagql.Ser
 			if err != nil {
 				return err
 			}
-			head, err := retainedCheckoutHead(ctx, dest)
+			head, err := retainedCheckoutHead(ctx, source, dest)
 			if err != nil {
 				return err
 			}
@@ -250,7 +250,7 @@ func gitContentsCheckoutBase(ctx context.Context, srv *dagql.Server, contents da
 // Git directory at dest/.git and no submodules, and returns its HEAD commit.
 // Submodule content depends on the superproject's Git metadata, which is not
 // modeled: a .gitmodules is refused.
-func retainedCheckoutHead(ctx context.Context, dest string) (string, error) {
+func retainedCheckoutHead(ctx context.Context, source *gitutil.GitCLI, dest string) (string, error) {
 	gitDir := filepath.Join(dest, ".git")
 	if info, err := os.Lstat(gitDir); err != nil || !info.IsDir() {
 		if err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -263,7 +263,8 @@ func retainedCheckoutHead(ctx context.Context, dest string) (string, error) {
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return "", err
 	}
-	git := gitutil.NewGitCLI(gitutil.WithDir(dest), gitutil.WithGitDir(gitDir), gitutil.WithWorkTree(dest))
+	// The checkout is the Directory's own, read next to the repository.
+	git := source.New(gitutil.WithDir(dest), gitutil.WithGitDir(gitDir), gitutil.WithWorkTree(dest), gitutil.WithViewReadOnly(dest))
 	out, err := git.New(gitutil.WithIgnoreError()).Run(ctx, "rev-parse", "--verify", "--quiet", "HEAD^{commit}")
 	if err != nil {
 		return "", err

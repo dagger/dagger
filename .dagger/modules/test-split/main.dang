@@ -441,7 +441,7 @@ type TestSplit {
   run twice, some of which mount snapshots, in a privileged test container
   """
   pub testEbpf: Void @check {
-    testSpecific(["^TestCommandAccounting$", "^TestWorkloadAccounting$", "^TestExecSched$", "^TestImportChainOverlayTree$", "^TestImportChainOverlayDirectoryWithoutEntry$", "^TestImportChainWhiteoutOfADirectoryTheLayerMade$", "^TestImportChainOverlayDirectoryAfterAWhiteoutOfIt$", "^TestDeclaredGitReadsFollowFromTheirInputs$", "^TestConfinerViews$", "^TestDeclaredFieldsFollowFromTheirInputs$"], pkg: "./engine/ebpf/nettracer ./engine/ebpf/execsched ./engine/snapshots ./core/schema ./util/gitutil", ebpf: true, imageEntries: false)
+    testSpecific(["^TestCommandAccounting$", "^TestWorkloadAccounting$", "^TestExecSched$", "^TestImportChainOverlayTree$", "^TestImportChainOverlayDirectoryWithoutEntry$", "^TestImportChainWhiteoutOfADirectoryTheLayerMade$", "^TestImportChainOverlayDirectoryAfterAWhiteoutOfIt$", "^TestDeclaredGitReadsFollowFromTheirInputs$", "^TestLauncherViews$", "^TestDeclaredFieldsFollowFromTheirInputs$"], pkg: "./engine/ebpf/nettracer ./engine/ebpf/execsched ./engine/snapshots ./core/schema ./util/gitutil", ebpf: true, imageEntries: false)
   }
 
   """

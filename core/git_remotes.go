@@ -337,7 +337,7 @@ func containsWithFullHistory(ctx context.Context, refs []*GitRef) (bool, error) 
 			for _, sha := range shas {
 				args = append(args, "--negotiation-tip="+sha)
 			}
-			_, err = git.Run(ctx, append(args, url, ref.Ref.SHA)...)
+			_, err = gitReadingFrom(ctx, git, source).Run(ctx, append(args, url, ref.Ref.SHA)...)
 			return err
 		})
 		if err != nil {

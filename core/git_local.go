@@ -204,7 +204,10 @@ func (repo *LocalGitRepository) Remote(ctx context.Context) (*gitutil.Remote, er
 		if err != nil {
 			return err
 		}
-		remote, err = gitutil.NewGitCLI().LsRemote(ctx, gitURL)
+		// The listing is of the repository at gitURL, whatever the
+		// configuration of the repository that is mounted says about its URLs:
+		// it runs outside any repository, in the view of the mount.
+		remote, err = git.New(gitutil.WithDir(""), gitutil.WithGitDir(""), gitutil.WithWorkTree("")).LsRemote(ctx, gitURL)
 		return err
 	})
 	if err != nil {
@@ -695,10 +698,13 @@ func (ref *LocalGitRef) Tree(ctx context.Context, srv *dagql.Server, discardGitD
 			if err := os.MkdirAll(checkoutDir, 0711); err != nil {
 				return err
 			}
+			// The checkout is written, and the repository stays readable
+			// beside it: the checkout fetches from it, or borrows its objects.
 			checkoutGit := git.New(
 				gitutil.WithDir(checkoutDir),
 				gitutil.WithWorkTree(checkoutDir),
 				gitutil.WithGitDir(checkoutDirGit),
+				gitutil.WithViewReadWrite(checkoutDir),
 			)
 			if discardGitDir {
 				return doLocalGitTreeCheckout(ctx, git, checkoutGit, checkoutRemotes, gitURL, ref.Ref)

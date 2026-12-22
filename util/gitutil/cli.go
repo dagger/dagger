@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"io"
 	"maps"
@@ -42,10 +43,10 @@ type GitCLI struct {
 	env []string
 
 	// confined, if set, runs the commands in a view of the paths of view only
-	// (see Confiner). A nil confiner then fails them: they are never run
+	// (see Confiner). Without a confiner, they fail: they are never run
 	// outside a view instead.
 	confined bool
-	confiner *Confiner
+	confiner Confiner
 	view     View
 }
 
@@ -350,7 +351,11 @@ func (cli *GitCLI) RunWithStdin(ctx context.Context, stdin io.Reader, args ...st
 	defer finishNetwork()
 	var err error
 	if cli.confined {
-		err = cli.confiner.run(ctx, cli.view, cmd)
+		if cli.confiner == nil {
+			err = errors.New("git confinement is not available")
+		} else {
+			err = cli.confiner.Run(ctx, cli.view, cmd)
+		}
 	} else if cli.exec != nil {
 		// remote git commands spawn helper processes that inherit FDs and don't
 		// handle parent death signal so exec.CommandContext can't be used

@@ -2,7 +2,9 @@ package gitutil
 
 import (
 	"cmp"
+	"context"
 	"fmt"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -46,10 +48,31 @@ func (v View) WithReadWrite(paths ...string) View {
 	}
 }
 
+// WithReadOnly is v with paths it can read too.
+func (v View) WithReadOnly(paths ...string) View {
+	return View{
+		ReadOnly:  append(slices.Clone(v.ReadOnly), paths...),
+		ReadWrite: slices.Clone(v.ReadWrite),
+	}
+}
+
+// ReadOnlyPaths are all the paths of v.
+func (v View) ReadOnlyPaths() []string {
+	return append(slices.Clone(v.ReadOnly), v.ReadWrite...)
+}
+
+// Confiner runs a command in a view of the paths of v: they are the only part
+// of the engine's filesystem that the command sees. The command's program is a
+// path of the view (ViewGitPath), and its working directory is in it.
+type Confiner interface {
+	Run(ctx context.Context, v View, cmd *exec.Cmd) error
+}
+
 // WithConfinement runs the git commands in a view of the paths of v, which c
 // builds for each command. The paths are the only part of the engine's
-// filesystem that a command sees.
-func WithConfinement(c *Confiner, v View) Option {
+// filesystem that a command sees. Without a Confiner, the commands fail: they
+// never run outside a view.
+func WithConfinement(c Confiner, v View) Option {
 	return func(b *GitCLI) {
 		b.confined = true
 		b.confiner = c
@@ -57,9 +80,57 @@ func WithConfinement(c *Confiner, v View) Option {
 	}
 }
 
+// WithViewReadWrite adds paths that the commands of a confined CLI can read and
+// write to its view. A CLI that is not confined has no view to add to.
+func WithViewReadWrite(paths ...string) Option {
+	return func(b *GitCLI) {
+		b.view = b.view.WithReadWrite(paths...)
+	}
+}
+
+// WithViewReadOnly adds paths that the commands of a confined CLI can read to
+// its view. A CLI that is not confined has no view to add to.
+func WithViewReadOnly(paths ...string) Option {
+	return func(b *GitCLI) {
+		b.view = b.view.WithReadOnly(paths...)
+	}
+}
+
+// WithoutConfinement runs the commands outside any view, as the engine's own.
+// Only a repository that the engine made, with a configuration of its own,
+// is one to run so; never a client's.
+func WithoutConfinement() Option {
+	return func(b *GitCLI) {
+		b.confined = false
+		b.confiner = nil
+		b.view = View{}
+	}
+}
+
 // View is the view that the commands of cli run in, if they run in one.
 func (cli *GitCLI) View() (View, bool) {
 	return cli.view, cli.confined
+}
+
+// ViewPaths are the paths of the view of cli, none if its commands are not
+// confined.
+func (cli *GitCLI) ViewPaths() []string {
+	if !cli.confined {
+		return nil
+	}
+	return cli.view.ReadOnlyPaths()
+}
+
+// Paths are the directories that cli was made for: its working directory, work
+// tree and git directory, as far as it has them.
+func (cli *GitCLI) Paths() []string {
+	var paths []string
+	for _, p := range []string{cli.dir, cli.workTree, cli.gitDir} {
+		if p != "" && !slices.Contains(paths, p) {
+			paths = append(paths, p)
+		}
+	}
+	return paths
 }
 
 // viewPath is a path of a View, as a clean absolute path.

@@ -190,7 +190,7 @@ type Server struct {
 	defaultPlatform         ocispecs.Platform
 	registryHosts           docker.RegistryHosts
 	cleanMntNS              *os.File
-	gitConfiner             *gitutil.Confiner
+	gitLauncher             *gitutil.Launcher
 	recursiveReadOnlyMounts bool
 	execOOMScoreAdj         int
 
@@ -557,7 +557,7 @@ func NewServer(ctx context.Context, opts *NewServerOpts) (*Server, error) {
 		return nil, fmt.Errorf("failed to create clean mount namespace: %w", err)
 	}
 	// A failure to prepare the confinement of Git commands only fails them.
-	srv.gitConfiner = gitutil.NewConfiner(ctx, srv.cleanMntNS, distconsts.GitViewDir, filepath.Join(srv.executorRootDir, "git-view"))
+	srv.gitLauncher = gitutil.NewLauncher(ctx, srv.cleanMntNS, distconsts.GitViewDir, filepath.Join(srv.executorRootDir, "git-view"))
 
 	var parallelismSem *semaphore.Weighted
 	if ociCfg.MaxParallelism > 0 {

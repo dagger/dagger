@@ -234,7 +234,7 @@ func (ref *LocalGitRef) cowDeltaTree(ctx context.Context, srv *dagql.Server, rem
 		result, err = cowCheckoutSnapshot(ctx, snapshot, ref.Ref, func(root string) error {
 			// Verify what the recipe implies: a checkout at the root, with
 			// no submodules, whose HEAD the planner accepts as a base.
-			head, err := retainedCheckoutHead(ctx, root)
+			head, err := retainedCheckoutHead(ctx, source, root)
 			if err != nil {
 				return err
 			}
@@ -280,7 +280,10 @@ func (ref *LocalGitRef) cowWipeTree(ctx context.Context, remotes []GitRemote, up
 		if err != nil {
 			return err
 		}
-		return cowGitCheckout(ctx, root, gitutil.NewGitCLI(gitutil.WithDir(src)), remotes, upstreamRemote, ref.Ref, nil)
+		// The repository is the snapshot's own, below the root that the
+		// checkout is written to.
+		source := newConfinedGitCLI(ctx, gitutil.View{ReadOnly: []string{src}}, gitutil.WithDir(src))
+		return cowGitCheckout(ctx, root, source, remotes, upstreamRemote, ref.Ref, nil)
 	}, trace.SpanFromContext(ctx))
 }
 
@@ -469,6 +472,7 @@ func cowGitCheckout(ctx context.Context, root string, source *gitutil.GitCLI, re
 		gitutil.WithDir(root),
 		gitutil.WithWorkTree(root),
 		gitutil.WithGitDir(gitDir),
+		gitutil.WithViewReadWrite(root),
 	)
 	reuse := gitCheckoutInheritedObjects
 	if delta != nil {

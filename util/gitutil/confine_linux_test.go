@@ -18,11 +18,11 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// A kernel that has no open_tree is the only one that a Confiner goes without
-// it on: with any other error the Confiner is as with one, and a command
-// reports the error. Without a clean mount namespace, only a Confiner that goes
+// A kernel that has no open_tree is the only one that a Launcher goes without
+// it on: with any other error the Launcher is as with one, and a command
+// reports the error. Without a clean mount namespace, only a Launcher that goes
 // without open_tree can still run commands, because it makes no use of it.
-func TestConfinerWithoutOpenTree(t *testing.T) {
+func TestLauncherWithoutOpenTree(t *testing.T) {
 	ctx := context.Background()
 	clean, err := os.Open("/dev/null")
 	require.NoError(t, err)
@@ -49,7 +49,7 @@ func TestConfinerWithoutOpenTree(t *testing.T) {
 				}
 				return unix.Open("/dev/null", unix.O_RDONLY|unix.O_CLOEXEC, 0)
 			}}
-			c := newConfiner(ctx, tc.cleanMntNS, t.TempDir(), t.TempDir(), ops)
+			c := newLauncher(ctx, tc.cleanMntNS, t.TempDir(), t.TempDir(), ops)
 			require.Equal(t, tc.noOpenTree, c.noOpenTree)
 			if tc.failsClosed {
 				require.Error(t, c.err)
@@ -79,7 +79,7 @@ func TestMountAttributesOf(t *testing.T) {
 // to are the only ones that it can, nothing runs from them, and nothing else is
 // there. It takes CAP_SYS_ADMIN to make mount namespaces, so it runs
 // privileged, in test-split's testEbpf.
-func TestConfinerViews(t *testing.T) {
+func TestLauncherViews(t *testing.T) {
 	if err := mountNamespaces(); err != nil {
 		t.Skipf("a view is a mount namespace, which takes CAP_SYS_ADMIN; testEbpf runs this privileged: %v", err)
 	}
@@ -114,7 +114,7 @@ func TestConfinerViews(t *testing.T) {
 			require.NoError(t, os.WriteFile(filepath.Join(writable, "program"), []byte("#!/nonexistent\n"), 0o755))
 
 			var opened int
-			launcher := newConfiner(ctx, clean, toolDir, filepath.Join(t.TempDir(), "root"), tc.ops(&opened))
+			launcher := newLauncher(ctx, clean, toolDir, filepath.Join(t.TempDir(), "root"), tc.ops(&opened))
 			require.NoError(t, launcher.err)
 			require.Equal(t, tc.name != "open_tree", launcher.noOpenTree)
 			probed := opened
@@ -126,7 +126,7 @@ func TestConfinerViews(t *testing.T) {
 				cmd.Env = []string{"PATH=/usr/bin", "HOME=/tmp", "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null"}
 				var out bytes.Buffer
 				cmd.Stdout, cmd.Stderr = &out, &out
-				err := launcher.run(ctx, view, cmd)
+				err := launcher.Run(ctx, view, cmd)
 				return strings.TrimSpace(out.String()), err
 			}
 			git := func(dir string, args ...string) (string, error) {
@@ -162,7 +162,7 @@ func TestConfinerViews(t *testing.T) {
 			require.NoDirExists(t, filepath.Join(outside, ".git"))
 
 			// A kernel without open_tree is never asked for one, after the
-			// Confiner found out that it has none.
+			// Launcher found out that it has none.
 			if launcher.noOpenTree {
 				require.Equal(t, probed, opened, "the launcher opened a tree")
 			} else {

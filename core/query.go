@@ -349,7 +349,7 @@ type Server interface {
 
 	// GitConfiner runs Git commands on a client's directory in a view of the
 	// directory only.
-	GitConfiner() *gitutil.Confiner
+	GitConfiner() gitutil.Confiner
 }
 
 type queryKey struct{}

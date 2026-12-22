@@ -264,7 +264,7 @@ var testServerMountNS = sync.OnceValue(func() *os.File {
 
 func (s *currentTypeDefsTestServer) CleanMountNS() *os.File { return testServerMountNS() }
 
-func (s *currentTypeDefsTestServer) GitConfiner() *gitutil.Confiner { return nil }
+func (s *currentTypeDefsTestServer) GitConfiner() gitutil.Confiner { return nil }
 
 func (s *currentTypeDefsTestServer) CurrentWorkspaceLock(context.Context, bool) (*workspace.Lock, bool, error) {
 	return s.workspaceLock, s.workspaceLockOK, s.workspaceLockErr

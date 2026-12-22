@@ -638,6 +638,7 @@ func prepareGitBundleSource(ctx context.Context, source *gitutil.GitCLI, backend
 		gitutil.WithDir(scratch),
 		gitutil.WithGitDir(""),
 		gitutil.WithWorkTree(""),
+		gitutil.WithViewReadWrite(scratch),
 	)
 	if local {
 		for _, target := range targets {

@@ -334,7 +334,7 @@ func TestOwnedShallowHistoryJoin(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			called := false
-			handled, err := joinOwnedShallowHistory(ctx, owned, anchor, tc.child, tc.other, tc.shas, func(git *gitutil.GitCLI, shas []string) error {
+			handled, err := joinOwnedShallowHistory(ctx, owned, nil, anchor, tc.child, tc.other, tc.shas, func(git *gitutil.GitCLI, shas []string) error {
 				called = true
 				require.Equal(t, tc.shas, shas)
 				require.Equal(t, tc.ahead, nilIfEmpty(revList(git, shas[0], "^"+shas[1])))
@@ -366,7 +366,7 @@ func TestOwnedShallowHistoryJoin(t *testing.T) {
 		{"complete store", complete, completeChild, anchor},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			handled, err := joinOwnedShallowHistory(ctx, tc.store, anchor, tc.child, tc.other, []string{tc.child, tc.other}, func(*gitutil.GitCLI, []string) error {
+			handled, err := joinOwnedShallowHistory(ctx, tc.store, nil, anchor, tc.child, tc.other, []string{tc.child, tc.other}, func(*gitutil.GitCLI, []string) error {
 				t.Fatal("history outside the owned store must be left to the existing path")
 				return nil
 			})
@@ -375,7 +375,7 @@ func TestOwnedShallowHistoryJoin(t *testing.T) {
 		})
 	}
 
-	_, err := joinOwnedShallowHistory(ctx, owned, c1, c2, c1, []string{c2, c1}, func(*gitutil.GitCLI, []string) error {
+	_, err := joinOwnedShallowHistory(ctx, owned, nil, c1, c2, c1, []string{c2, c1}, func(*gitutil.GitCLI, []string) error {
 		t.Fatal("a boundary other than the anchor must not be borrowed")
 		return nil
 	})
@@ -383,7 +383,7 @@ func TestOwnedShallowHistoryJoin(t *testing.T) {
 
 	canceled, cancel := context.WithCancel(ctx)
 	cancel()
-	_, err = joinOwnedShallowHistory(canceled, owned, anchor, c2, c1, []string{c2, c1}, func(*gitutil.GitCLI, []string) error { return nil })
+	_, err = joinOwnedShallowHistory(canceled, owned, nil, anchor, c2, c1, []string{c2, c1}, func(*gitutil.GitCLI, []string) error { return nil })
 	require.ErrorIs(t, err, context.Canceled)
 
 	require.Equal(t, ownedBefore, historySnapshot(t, owned), "owned storage is read-only")
