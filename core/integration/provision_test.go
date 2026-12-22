@@ -132,9 +132,10 @@ func (ProvisionSuite) TestImageDriverConfig(ctx context.Context, t *testctx.T) {
 			require.NoError(t, err)
 			ctrid = strings.TrimSpace(ctrid)
 			require.NotEmpty(t, ctrid)
-			result, err := dockerc.WithExec([]string{tc.name, "exec", ctrid, "cat", "/etc/dagger/engine.json"}).Stdout(ctx)
+			_, err = dockerc.WithExec([]string{tc.name, "exec", "-i", ctrid, "cmp", "-", "/etc/dagger/engine.json"}, core.ContainerWithExecOpts{
+				Stdin: configContents,
+			}).Sync(ctx)
 			require.NoError(t, err)
-			require.JSONEq(t, configContents, result)
 		})
 	}
 }
