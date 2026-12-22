@@ -380,27 +380,29 @@ type Case {
 		WithNewFile("suites/left/a", "pass\n").
 		WithNewFile("suites/left/b", "pass\n").
 		WithNewFile("suites/right/a", "pass\n")
-	check := func(mod *core.Container, expect core.ReturnType) string {
+	// The two packages routes hold equal content. The filter selects its own
+	// package on each, so neither may get the other's selection.
+	check := func(mod *core.Container, expect core.ReturnType, integration string) string {
 		return checkCachingRun(ctx, t, mod, expect, "check", "--generated=false",
-			"--view-package=unit.left", "--view-package=integration.left")
+			"--view-package=unit.left", "--view-package=integration."+integration)
 	}
 
-	check(mod, core.ReturnTypeSuccess)
-	require.Equal(t, "left/a 1\nleft/b 1", checkCachingRuns(ctx, t, mod))
-	check(mod, core.ReturnTypeSuccess)
-	require.Equal(t, "left/a 1\nleft/b 1", checkCachingRuns(ctx, t, mod),
+	check(mod, core.ReturnTypeSuccess, "right")
+	require.Equal(t, "left/a 1\nleft/b 1\nright/a 1", checkCachingRuns(ctx, t, mod))
+	check(mod, core.ReturnTypeSuccess, "right")
+	require.Equal(t, "left/a 1\nleft/b 1\nright/a 1", checkCachingRuns(ctx, t, mod),
 		"an unchanged session must reuse the checks")
 
 	added := mod.
 		WithNewFile("suites/left/c", "pass\n").
 		WithNewFile("suites/right/b", "pass\n")
-	check(added, core.ReturnTypeSuccess)
+	check(added, core.ReturnTypeSuccess, "left")
 	runs := checkCachingRuns(ctx, t, added)
-	require.Contains(t, runs, "left/c 1", "a new case in a selected package must run")
-	require.NotContains(t, runs, "right/", "cases outside the filter must not run")
+	require.Contains(t, runs, "left/c 1", "a new case selected under both routes must run once")
+	require.NotContains(t, runs, "right/b", "cases outside the filter must not run")
 
 	failing := added.WithNewFile("suites/left/a", "fail\n")
-	out := check(failing, core.ReturnTypeFailure)
+	out := check(failing, core.ReturnTypeFailure, "left")
 	require.Contains(t, out, "2 failed", "a changed case must run again, and it fails under both routes")
 }
 

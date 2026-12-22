@@ -15,7 +15,6 @@ import (
 	"github.com/dagger/dagger/core/artifact/flattening"
 	"github.com/dagger/dagger/dagql"
 	"github.com/dagger/dagger/dagql/call"
-	"github.com/dagger/dagger/engine"
 	"github.com/dagger/dagger/util/hashutil"
 	"github.com/opencontainers/go-digest"
 )
@@ -337,11 +336,9 @@ func (v *ArtifactView) ApplyToID(ctx context.Context, srv *dagql.Server, id *cal
 		if err != nil {
 			return nil, err
 		}
-		metadata, err := engine.ClientMetadataFromContext(ctx)
-		if err != nil {
-			return nil, err
-		}
-		frame, err := cache.ResultCallByResultID(ctx, metadata.SessionID, id.EngineResultID())
+		// The handle's own call: a session's lookup can pick another route's
+		// result with equal content. The caller holds the handle's result.
+		frame, err := cache.ResultCallByResultID(ctx, "", id.EngineResultID())
 		if err != nil {
 			return nil, err
 		}
@@ -364,16 +361,18 @@ func (v *ArtifactView) ApplyToID(ctx context.Context, srv *dagql.Server, id *cal
 	if err != nil {
 		return nil, err
 	}
-	wrap := func(source *call.ID) *call.ID {
+	wrap := func(source *call.ID, implicit ...*call.Argument) *call.ID {
 		return source.Append(id.Type().ToAST(), artifactViewField,
 			call.WithModule(id.Module()),
 			call.WithArgs(call.NewArgument("view", input.ToLiteral(), false)),
-			call.WithImplicitInputs(call.NewArgument("artifactViewType", call.NewLiteralString(class.TypeName()), false)))
+			call.WithImplicitInputs(implicit...))
 	}
-	if id.Field() == artifactViewField && wrap(id.Receiver()).Digest() == id.Digest() {
+	// An existing wrapper of this view stays, whatever it recorded as it ran.
+	if id.Field() == artifactViewField && wrap(id.Receiver(), id.ImplicitInputs()...).Digest() == id.Digest() {
 		return id, nil
 	}
-	return wrap(id), nil
+	// Loading this runs the field again, which records what the view selects.
+	return wrap(id, call.NewArgument("artifactViewType", call.NewLiteralString(class.TypeName()), false)), nil
 }
 
 func (obj *ModuleObject) ResultScope() dagql.ResultScope {
@@ -391,21 +390,62 @@ func (obj *ModuleObject) artifactViewField() (dagql.Field[*ModuleObject], error)
 	return dagql.Field[*ModuleObject]{
 		Spec: &dagql.FieldSpec{
 			Name: artifactViewField, Type: obj, Module: module, ModuleProvider: provider,
-			// Views carry concrete installed SDK types. Equal source content
-			// under another installation name cannot reuse this result.
-			GetDynamicInput: func(ctx context.Context, _ dagql.AnyResult, _ map[string]dagql.Input, _ call.View, req *dagql.CallRequest) error {
-				return req.SetImplicitInput(ctx, "artifactViewType", dagql.String(obj.TypeDef.Name))
+			GetDynamicInput: func(ctx context.Context, self dagql.AnyResult, args map[string]dagql.Input, _ call.View, req *dagql.CallRequest) error {
+				// Views carry concrete installed SDK types. Equal source content
+				// under another installation name cannot reuse this result.
+				if err := req.SetImplicitInput(ctx, "artifactViewType", dagql.String(obj.TypeDef.Name)); err != nil {
+					return err
+				}
+				if obj.TypeDef.Collection == nil || !obj.TypeDef.Collection.Enabled {
+					return nil
+				}
+				// Nor can equal receivers share a subset when the view selects
+				// different keys of them, as it can on two routes.
+				view, err := artifactViewArg(args)
+				if err != nil {
+					return err
+				}
+				receiver, ok := self.(dagql.ObjectResult[*ModuleObject])
+				if !ok {
+					return fmt.Errorf("artifact view receiver: expected %T, got %T", receiver, self)
+				}
+				// Reading enum keys needs a current call.
+				keys, filtered, err := view.keptKeys(dagql.ContextWithCall(ctx, req.ResultCall), receiver)
+				if err != nil {
+					return err
+				}
+				var selection []string // nil leaves the receiver unfiltered
+				if filtered {
+					selection = make([]string, len(keys))
+					for i, key := range keys {
+						selection[i] = key.text
+					}
+				}
+				encoded, err := json.Marshal(selection)
+				if err != nil {
+					return err
+				}
+				return req.SetImplicitInput(ctx, "artifactViewSelection", dagql.String(encoded))
 			},
 			Args: dagql.NewInputSpecs(dagql.InputSpec{Name: "view", Type: dagql.InputObject[artifactViewInput]{}}),
 		},
 		Func: func(ctx context.Context, self dagql.ObjectResult[*ModuleObject], args map[string]dagql.Input, _ call.View) (dagql.AnyResult, error) {
-			view, err := loadArtifactView(args["view"].(dagql.InputObject[artifactViewInput]).Value.State.String())
+			view, err := artifactViewArg(args)
 			if err != nil {
 				return nil, err
 			}
 			return applyModuleObjectView(ctx, self, view)
 		},
 	}, nil
+}
+
+// artifactViewArg is the view a call of artifactViewField applies.
+func artifactViewArg(args map[string]dagql.Input) (*ArtifactView, error) {
+	input, ok := args["view"].(dagql.InputObject[artifactViewInput])
+	if !ok {
+		return nil, fmt.Errorf("artifact view argument: got %T", args["view"])
+	}
+	return loadArtifactView(input.Value.State.String())
 }
 
 // A base records collection ancestry. Subsets and author state changes retain
@@ -471,81 +511,11 @@ func applyModuleObjectView(ctx context.Context, self dagql.ObjectResult[*ModuleO
 	copy.Fields = maps.Clone(self.Self().Fields)
 	copy.ArtifactView = view
 	if copy.TypeDef.Collection != nil && copy.TypeDef.Collection.Enabled {
-		var origins artifactViewOrigins
-		selected, bound, err := view.collectionSelection(ctx, &origins, self)
+		keys, filtered, err := view.keptKeys(ctx, self)
 		if err != nil {
 			return nil, err
 		}
-		var matchingRules []artifactViewRule
-		var route artifactViewPath
-		if !bound {
-			// Deriving the recipe digest first rejects a cyclic recipe.
-			if _, err := self.RecipeDigest(ctx); err != nil {
-				return nil, err
-			}
-			frame, err := self.ResultCall()
-			if err != nil {
-				return nil, err
-			}
-			recipes := artifactViewOrigins{byRecipe: true}
-			for _, path := range view.state.Paths {
-				matches, err := path.matches(ctx, &recipes, frame)
-				if err != nil {
-					return nil, err
-				}
-				if !matches {
-					continue
-				}
-				// Known unfiltered paths must not use another dimension's rule.
-				for _, rule := range view.state.Rules {
-					if rule.Dimension == path.Dimension || rule.Dimension == path.CollectionType {
-						route, bound = path, true
-						matchingRules = append(matchingRules, rule)
-					}
-				}
-				if !bound {
-					return dagql.NewResultForCurrentCall(ctx, &copy)
-				}
-				break
-			}
-		}
-		// A value's own selection takes precedence over the keys kept on its
-		// base to let module code construct aliases and derived collections.
-		if !bound && copy.CollectionBase != nil {
-			selected, bound, err = view.collectionSelection(ctx, &origins, copy.CollectionBase)
-			if err != nil {
-				return nil, err
-			}
-		}
-		if !bound {
-			for _, rule := range view.state.Rules {
-				if rule.Type != copy.TypeDef.Name {
-					continue
-				}
-				if !rule.UniqueType {
-					return nil, fmt.Errorf("cannot map new collection %s to a dimension: its type occurs on multiple paths", copy.TypeDef.Name)
-				}
-				matchingRules = append(matchingRules, rule)
-				bound = true
-			}
-		}
-		if bound {
-			keys, err := copy.collectionKeys(ctx)
-			if err != nil {
-				return nil, err
-			}
-			keys = slices.DeleteFunc(keys, func(key collectionKey) bool {
-				if len(matchingRules) == 0 {
-					return !slices.Contains(selected, key.text)
-				}
-				return slices.ContainsFunc(matchingRules, func(rule artifactViewRule) bool {
-					coordinate := flattening.RoutedKey(route.Route, key.text)
-					if rule.MatrixKeys && route.Install != "" {
-						coordinate = route.Install + "." + coordinate
-					}
-					return !slices.Contains(rule.Keys, coordinate)
-				})
-			})
+		if filtered {
 			subset, err := copy.collectionSubset(ctx, keys)
 			if err != nil {
 				return nil, err
@@ -554,6 +524,89 @@ func applyModuleObjectView(ctx context.Context, self dagql.ObjectResult[*ModuleO
 		}
 	}
 	return dagql.NewResultForCurrentCall(ctx, &copy)
+}
+
+// keptKeys returns the keys of the collection self that v keeps, and false if
+// v leaves self unfiltered.
+func (v *ArtifactView) keptKeys(ctx context.Context, self dagql.ObjectResult[*ModuleObject]) ([]collectionKey, bool, error) {
+	obj := self.Self()
+	var origins artifactViewOrigins
+	selected, bound, err := v.collectionSelection(ctx, &origins, self)
+	if err != nil {
+		return nil, false, err
+	}
+	var matchingRules []artifactViewRule
+	var route artifactViewPath
+	if !bound {
+		// Deriving the recipe digest first rejects a cyclic recipe.
+		if _, err := self.RecipeDigest(ctx); err != nil {
+			return nil, false, err
+		}
+		frame, err := self.ResultCall()
+		if err != nil {
+			return nil, false, err
+		}
+		recipes := artifactViewOrigins{byRecipe: true}
+		for _, path := range v.state.Paths {
+			matches, err := path.matches(ctx, &recipes, frame)
+			if err != nil {
+				return nil, false, err
+			}
+			if !matches {
+				continue
+			}
+			// Known unfiltered paths must not use another dimension's rule.
+			for _, rule := range v.state.Rules {
+				if rule.Dimension == path.Dimension || rule.Dimension == path.CollectionType {
+					route, bound = path, true
+					matchingRules = append(matchingRules, rule)
+				}
+			}
+			if !bound {
+				return nil, false, nil
+			}
+			break
+		}
+	}
+	// A value's own selection takes precedence over the keys kept on its
+	// base to let module code construct aliases and derived collections.
+	if !bound && obj.CollectionBase != nil {
+		selected, bound, err = v.collectionSelection(ctx, &origins, obj.CollectionBase)
+		if err != nil {
+			return nil, false, err
+		}
+	}
+	if !bound {
+		for _, rule := range v.state.Rules {
+			if rule.Type != obj.TypeDef.Name {
+				continue
+			}
+			if !rule.UniqueType {
+				return nil, false, fmt.Errorf("cannot map new collection %s to a dimension: its type occurs on multiple paths", obj.TypeDef.Name)
+			}
+			matchingRules = append(matchingRules, rule)
+			bound = true
+		}
+	}
+	if !bound {
+		return nil, false, nil
+	}
+	keys, err := obj.collectionKeys(ctx)
+	if err != nil {
+		return nil, false, err
+	}
+	return slices.DeleteFunc(keys, func(key collectionKey) bool {
+		if len(matchingRules) == 0 {
+			return !slices.Contains(selected, key.text)
+		}
+		return slices.ContainsFunc(matchingRules, func(rule artifactViewRule) bool {
+			coordinate := flattening.RoutedKey(route.Route, key.text)
+			if rule.MatrixKeys && route.Install != "" {
+				coordinate = route.Install + "." + coordinate
+			}
+			return !slices.Contains(rule.Keys, coordinate)
+		})
+	}), true, nil
 }
 
 // SetCollectionRoots retains discovery paths independently of static filters.
