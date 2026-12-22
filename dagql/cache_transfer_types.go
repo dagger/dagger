@@ -125,7 +125,14 @@ type ImportedValue struct {
 // once it has one (TransferredValue.Run), a held row and a call name what an
 // entry holds (HeldRow, TransferredCall.Key), and an item of a list has no
 // content digest of the list's.
-const ValueBundleVersion = 20
+// 21: a call's frame carries Trivial, and a module function call names the kind
+// of the source its module reads its context from (contextKind) among its
+// implicit inputs, so such a call has another recipe than one a bundle of
+// version 20 holds. A frame's content digests differ too: the content checksum
+// of a host-synced directory is the engine's checksum of the same files, and a
+// null no longer has the digest of a value that holds nothing. A bundle of
+// version 20 or older is not merged.
+const ValueBundleVersion = 21
 
 // PersistedTransferCodec operates only on encoded copies, without resolving
 // schemas, operations, result references or storage.
