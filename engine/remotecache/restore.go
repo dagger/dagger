@@ -300,6 +300,9 @@ type restorer struct {
 	// abandoned is set once the connection's end has abandoned the files
 	// left (abandon): a restore that arrives after is queued no more.
 	abandoned bool
+	// pending counts the files queued and not yet ended, by finish or by
+	// abandon, under mu. The restorer is idle when none is.
+	pending int
 	// headFetched holds a signal when a head's download ended, and
 	// wholeQueued when a whole was queued.
 	headFetched, wholeQueued chan struct{}
@@ -354,6 +357,7 @@ func (r *restorer) handleRestore(env protocol.Envelope) {
 		r.mu.Unlock()
 		return
 	}
+	r.pending += len(queue)
 	for _, f := range queue {
 		if f.head {
 			r.heads = append(r.heads, f)
@@ -903,6 +907,22 @@ func (r *restorer) finish(f *restoreFile, err error) {
 	if last {
 		r.reply(f.req)
 	}
+	r.filesEnded(1)
+}
+
+// filesEnded counts n files, ended by finish or by abandon, out of the files
+// pending, and tells the adapter when the last one has ended: the engine can
+// then give back the memory the restores held. A restore with no file queued,
+// since each was merged whole already, started nothing that ends. The
+// adapter's RestoresIdle returns at once, so no lane waits for it.
+func (r *restorer) filesEnded(n int) {
+	r.mu.Lock()
+	r.pending -= n
+	idle := n > 0 && r.pending == 0
+	r.mu.Unlock()
+	if idle {
+		r.s.adapter.RestoresIdle()
+	}
 }
 
 // release releases the holds a file's parts took on what they landed, once
@@ -944,6 +964,7 @@ func (r *restorer) abandon() {
 		r.s.adapter.Restored(f.report)
 		r.logFile(f, "warn")
 	}
+	r.filesEnded(len(left))
 }
 
 // endDecode stops the file's decoder and checker, if it has them, once the

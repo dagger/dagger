@@ -248,13 +248,22 @@ func percentOf(n, pct int64) int64 {
 	return n/100*pct + n%100*pct/100
 }
 
-// memoryReturner hands the heap pages a prune freed back to the operating
-// system, since the Go runtime keeps them until its scavenger returns them. A
-// prune that removed results also left the metadata databases of containerd
+// memoryReturner hands the heap pages that work freed back to the operating
+// system, since the Go runtime keeps them until its scavenger returns them. Two
+// kinds of work leave such pages.
+//
+// A prune that removed results also left the metadata databases of containerd
 // with a part of their entries, spread over the spans that those entries were
 // made in, so the pages cannot be returned while the survivors keep the spans:
-// the return begins by copying the databases that let go of enough into new
+// that return begins by copying the databases that let go of enough into new
 // allocations, which can fill the holes of spans in use (bolt.CompactDue).
+//
+// A burst of restores from the remote cache leaves garbage that nothing
+// allocates enough to collect once the burst is over, and freed spans that the
+// runtime holds. That return only frees: a database is due once enough of its
+// entries were deleted or replaced by any committed write, not only a prune's,
+// and its copy holds the database's writer lock for the copy's whole duration
+// (bolt.Compaction.Hold).
 //
 // The zero value is ready to use. free is debug.FreeOSMemory unless a test sets
 // it, and copyDatabases is copyMetadataDatabases unless a test sets it.
@@ -264,7 +273,9 @@ type memoryReturner struct {
 
 	mu      sync.Mutex
 	running bool
-	again   bool
+	// again is set by a request made while a run goes, and copyAgain by one
+	// of them that asks for the copy.
+	again, copyAgain bool
 }
 
 // returnNow copies the databases that are due and returns the memory, on the
@@ -275,13 +286,19 @@ func (r *memoryReturner) returnNow() {
 		copyDatabases = copyMetadataDatabases
 	}
 	copyDatabases()
+	r.freeNow("prune")
+}
+
+// freeNow returns the memory without copying the databases, on the calling
+// goroutine. reason is what asked, for the log.
+func (r *memoryReturner) freeNow(reason string) {
 	free := r.free
 	if free == nil {
 		free = debug.FreeOSMemory
 	}
 	started := time.Now()
 	free()
-	slog.Info("returned freed memory to the operating system", "duration", time.Since(started))
+	slog.Info("returned freed memory to the operating system", "reason", reason, "duration", time.Since(started))
 }
 
 // copyMetadataDatabases copies each metadata database that has let go of as many
@@ -303,14 +320,30 @@ func copyMetadataDatabases() {
 	}
 }
 
-// returnLater returns the memory on another goroutine, and never makes its
-// caller wait. A request that comes while a return runs is answered by one
-// more run after it, since the running one may have started before the prune
-// that asked. However many such requests come, that is one run.
+// returnLater copies the databases that are due and returns the memory on
+// another goroutine, and never makes its caller wait. A request that comes
+// while a return runs is answered by one more run after it, since the running
+// one may have started before the work that asked; however many such requests
+// come, that is one run.
 func (r *memoryReturner) returnLater() {
+	r.later(true)
+}
+
+// freeLater returns the memory without copying the databases, as returnLater
+// returns it otherwise: on another goroutine, with the requests that come
+// while a return runs answered by one more run. Its requests share returnLater's
+// runs, and the one more run copies the databases if a request for it came.
+func (r *memoryReturner) freeLater() {
+	r.later(false)
+}
+
+// later returns the memory on another goroutine, copying the databases first
+// if copyFirst.
+func (r *memoryReturner) later(copyFirst bool) {
 	r.mu.Lock()
 	if r.running {
 		r.again = true
+		r.copyAgain = r.copyAgain || copyFirst
 		r.mu.Unlock()
 		return
 	}
@@ -319,14 +352,19 @@ func (r *memoryReturner) returnLater() {
 
 	go func() {
 		for {
-			r.returnNow()
+			if copyFirst {
+				r.returnNow()
+			} else {
+				r.freeNow("restores idle")
+			}
 			r.mu.Lock()
 			if !r.again {
 				r.running = false
 				r.mu.Unlock()
 				return
 			}
-			r.again = false
+			copyFirst = r.copyAgain
+			r.again, r.copyAgain = false, false
 			r.mu.Unlock()
 		}
 	}()

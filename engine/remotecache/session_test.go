@@ -171,6 +171,8 @@ type fakeAdapter struct {
 	priorityWait time.Duration
 	landing      atomic.Int64
 	work         func() CacheWork
+	// idles counts the RestoresIdle calls.
+	idles atomic.Int64
 	// image is what ImageEntries returns.
 	image []uint64
 	// ready are the batches TakeReadyRoots returns, in order; readyEnded
@@ -261,6 +263,8 @@ func (a *fakeAdapter) LateMisses(before time.Time, entries map[uint64]struct{}) 
 }
 
 func (a *fakeAdapter) Restored(report RestoreReport) { a.restored <- report }
+
+func (a *fakeAdapter) RestoresIdle() { a.idles.Add(1) }
 
 func (a *fakeAdapter) SettleState() (SettleState, <-chan struct{}) {
 	a.settleMu.Lock()
