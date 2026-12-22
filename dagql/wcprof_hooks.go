@@ -448,7 +448,7 @@ func (s *mergeSteps) done(name string) {
 // or to the end of its last step when that is later, as an op of ctx's whose
 // ident counts its rows and the rows that install a record, and each step as
 // an op under it.
-func (s *mergeSteps) record(ctx context.Context, locked time.Time, held time.Duration, rows []*mergeRow) {
+func (s *mergeSteps) record(ctx context.Context, locked time.Time, held time.Duration, rows []*mergeRow, kept int) {
 	if s == nil {
 		return
 	}
@@ -463,7 +463,7 @@ func (s *mergeSteps) record(ctx context.Context, locked time.Time, held time.Dur
 		}
 	}
 	id := wcprof.RecordOpAt(ctx, wcprof.OpKindRemoteCache, "remotecache.merge.commit", wcprof.OpOpts{
-		Ident: fmt.Sprintf("rows=%d installs=%d", len(rows), installs),
+		Ident: fmt.Sprintf("rows=%d installs=%d", len(rows)+kept, installs),
 	}, locked, end, wcprof.OutcomeOK)
 	if id == 0 {
 		return
