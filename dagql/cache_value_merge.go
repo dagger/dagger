@@ -4111,7 +4111,15 @@ func (c *Cache) bindMergedFrameLocked(res *sharedResult, published bool) error {
 // egraphMu is let go. Requires egraphMu.
 func (c *Cache) mergeReplyLocked(commit *valueMergeCommit) (MergeReply, []mergeReplyParts) {
 	reply := MergeReply{Generation: c.identity.Generation, EngineTimeUnixNano: time.Now().UnixNano()}
+	// The reply has a value for each row but one an entry's collection took,
+	// so the values and their parts are made once, at the size they have.
 	var parts []mergeReplyParts
+	if rows := len(commit.rows) + commit.kept; rows > 0 {
+		reply.Values = make([]MergedValue, 0, rows)
+		if !c.blobBacked {
+			parts = make([]mergeReplyParts, 0, rows)
+		}
+	}
 	add := func(row *TransferredValue, res *sharedResult, stored bool) {
 		if c.resultsByID[res.id] != res {
 			// The commit's collection removed an entry the merge created
@@ -4119,8 +4127,11 @@ func (c *Cache) mergeReplyLocked(commit *valueMergeCommit) (MergeReply, []mergeR
 			return
 		}
 		value := MergedValue{Ordinal: row.Ordinal, Number: uint64(res.id), Replacements: res.replacements, Revision: RowRevision{Replacements: res.replacements, Transfer: res.transferRevision, Dependencies: res.dependencyOwnershipRevision}, ExpiresAtUnix: res.expiresAtUnix, Stored: stored}
-		for _, dep := range res.deps {
-			value.Deps = append(value.Deps, uint64(dep))
+		if len(res.deps) > 0 {
+			value.Deps = make([]uint64, 0, len(res.deps))
+			for _, dep := range res.deps {
+				value.Deps = append(value.Deps, uint64(dep))
+			}
 		}
 		// A blob-backed cache, the Cloud's, holds no local completion or
 		// offer of a part (SetStoredPart keeps its parts), and its merge's
@@ -4154,6 +4165,12 @@ func (c *Cache) mergeReplyLocked(commit *valueMergeCommit) (MergeReply, []mergeR
 				add(commit.prep.index[id], res, false)
 			}
 		}
+	}
+	if len(reply.Values) == 0 {
+		reply.Values = nil
+	}
+	if len(parts) == 0 {
+		parts = nil
 	}
 	for _, root := range commit.roots {
 		if !root.Expired {
