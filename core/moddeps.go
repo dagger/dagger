@@ -649,16 +649,38 @@ func currentSessionSchemaBuilderMemo(ctx context.Context) *SchemaBuilderMemo {
 }
 
 func (b *SchemaBuilder) SchemaIntrospectionJSONFile(ctx context.Context, hiddenTypes, hiddenFields []string) (dagql.Result[*File], error) {
+	return b.schemaIntrospectionJSONFile(ctx, hiddenTypes, hiddenFields)
+}
+
+func (b *SchemaBuilder) schemaIntrospectionJSONFile(ctx context.Context, hiddenTypes, hiddenFields []string, sourceMapGitBases ...SourceMapGitBase) (dagql.Result[*File], error) {
 	dag, err := b.Schema(ctx)
 	if err != nil {
 		return dagql.Result[*File]{}, err
 	}
-	return schemaJSONFileFromServer(ctx, dag, hiddenTypes, hiddenFields)
+	return schemaJSONFileFromServer(ctx, dag, hiddenTypes, hiddenFields, sourceMapGitBases...)
 }
 
+// SchemaIntrospectionJSONFileForModule is the schema as a module's SDK is given
+// it, without the types and fields hidden from modules. Its @sourceMap
+// directives have no link, so the file does not name a commit, and a module at
+// another commit with the same schema is given the same file.
 func (b *SchemaBuilder) SchemaIntrospectionJSONFileForModule(ctx context.Context) (dagql.Result[*File], error) {
 	hiddenTypes, hiddenFields := moduleIntrospectionScrubConfig()
 	return b.SchemaIntrospectionJSONFile(ctx, hiddenTypes, hiddenFields)
+}
+
+// SchemaIntrospectionJSONFileForCodegen is the schema of
+// SchemaIntrospectionJSONFileForModule with a link in the @sourceMap directives
+// of each module loaded from git, for code that points to the files of those
+// modules. It is the file of the introspectionSchemaJson fields of ModuleSource
+// and Module, which an SDK's code generator reads, and the file that the
+// engine's code generation (core.CodeGenerator) gives the SDK when a module
+// source's generated context is asked for. The file names the commits, so
+// neither a module's runtime nor the code that a running module reads of itself
+// (CurrentModule.source) uses it: that must be the same at every commit.
+func (b *SchemaBuilder) SchemaIntrospectionJSONFileForCodegen(ctx context.Context) (dagql.Result[*File], error) {
+	hiddenTypes, hiddenFields := moduleIntrospectionScrubConfig()
+	return b.schemaIntrospectionJSONFile(ctx, hiddenTypes, hiddenFields, b.SourceMapGitBases()...)
 }
 
 func moduleIntrospectionScrubConfig() ([]string, []string) {
@@ -669,8 +691,43 @@ func moduleIntrospectionScrubConfig() ([]string, []string) {
 	return hiddenTypes, append([]string{}, FieldsToIgnoreForModuleIntrospection...)
 }
 
+// SchemaIntrospectionJSONFileForClient is the whole schema, with a link in the
+// @sourceMap directives of each module loaded from git, for a client that is
+// generated for it and points to the files of those modules. The file names
+// their commits.
 func (b *SchemaBuilder) SchemaIntrospectionJSONFileForClient(ctx context.Context) (dagql.Result[*File], error) {
-	return b.SchemaIntrospectionJSONFile(ctx, nil, nil)
+	return b.schemaIntrospectionJSONFile(ctx, nil, nil, b.SourceMapGitBases()...)
+}
+
+// SourceMapGitBases are the repository and commit of each of the builder's
+// modules that is loaded from git, sorted by module name. The schema that the
+// builder installs holds the source maps of these modules and of no others,
+// not of their dependencies. When two modules share a name the first decides,
+// as it does in SourceMapGit's search.
+func (b *SchemaBuilder) SourceMapGitBases() []SourceMapGitBase {
+	if b == nil {
+		return nil
+	}
+	var bases []SourceMapGitBase
+	seen := map[string]bool{}
+	for _, e := range b.entries {
+		name := e.mod.Name()
+		if seen[name] {
+			continue
+		}
+		seen[name] = true
+		mod := e.mod.ModuleResult().Self()
+		if mod == nil {
+			continue
+		}
+		git := mod.sourceMapGit()
+		if git == nil {
+			continue
+		}
+		bases = append(bases, SourceMapGitBase{Module: name, HTMLRepoURL: git.HTMLRepoURL, Commit: git.Commit})
+	}
+	slices.SortFunc(bases, func(x, y SourceMapGitBase) int { return strings.Compare(x.Module, y.Module) })
+	return bases
 }
 
 func (b *SchemaBuilder) TypeDefs(ctx context.Context, dag *dagql.Server) (dagql.ObjectResultArray[*TypeDef], error) {

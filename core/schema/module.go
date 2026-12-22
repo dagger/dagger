@@ -3070,7 +3070,7 @@ func (s *moduleSchema) moduleIntrospectionSchemaJSON(
 	mod *core.Module,
 	args struct{},
 ) (dagql.Result[*core.File], error) {
-	return mod.Deps.SchemaIntrospectionJSONFileForModule(ctx)
+	return mod.Deps.SchemaIntrospectionJSONFileForCodegen(ctx)
 }
 
 func (s *moduleSchema) moduleDependencies(
@@ -3279,6 +3279,10 @@ func (s *moduleSchema) currentModuleGeneratedContextDirectory(
 // already initialized and executing, so its dependencies must not be
 // re-resolved from config: that requires network access and, for private git
 // dependencies, credentials that the runtime caller does not necessarily hold.
+//
+// The generated files have no link to the files of the modules loaded from
+// git: what a running module reads of itself names no commit, so a function's
+// call can be answered at another commit of the module's repository.
 func (s *moduleSchema) currentModuleGeneratedDiff(
 	ctx context.Context,
 	mod dagql.ObjectResult[*core.CurrentModule],
@@ -3288,7 +3292,7 @@ func (s *moduleSchema) currentModuleGeneratedDiff(
 	if curSrc.Self() == nil {
 		return res, errors.New("invalid unset current module source")
 	}
-	return (&moduleSourceSchema{}).generatedContextDiff(ctx, curSrc, curMod.Deps)
+	return (&moduleSourceSchema{}).generatedContextDiff(ctx, curSrc, curMod.Deps, false)
 }
 
 func (s *moduleSchema) currentModuleDependencies(
