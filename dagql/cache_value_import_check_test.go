@@ -47,11 +47,14 @@ func TestAStoredBundlesCheckFindsEachFault(t *testing.T) {
 	}{
 		{"an ordinal past the rows", func(b *ValueBundle, _ map[uint64][]declaredPart) { b.Values[1].Ordinal = 3 }, "invalid ordinal 3"},
 		{"two rows of one ordinal", func(b *ValueBundle, _ map[uint64][]declaredPart) { b.Values[1].Ordinal = 2 }, "duplicate ordinal 2"},
+		{"a call with no self digest", func(b *ValueBundle, _ map[uint64][]declaredPart) {
+			b.Calls = []TransferredCall{{Recipe: "call", Value: 1}}
+		}, "call 0: no self digest"},
 		{"a call on no row", func(b *ValueBundle, _ map[uint64][]declaredPart) {
-			b.Calls = []TransferredCall{{Call: "call", Value: 5}}
+			b.Calls = []TransferredCall{{Self: "self", Recipe: "call", Value: 5}}
 		}, "call 0: value 5 is no row"},
 		{"a call's input in no list", func(b *ValueBundle, _ map[uint64][]declaredPart) {
-			b.Calls = []TransferredCall{{Call: "call", Value: 1, Inputs: []int{5}}}
+			b.Calls = []TransferredCall{{Self: "self", Recipe: "call", Value: 1, Inputs: []int{5}}}
 		}, "call 0: input 0's list 5 is no list"},
 		{"a list with no digest", func(b *ValueBundle, _ map[uint64][]declaredPart) {
 			b.InputDigests = [][]string{{}}
@@ -85,7 +88,7 @@ func TestAStoredBundlesCheckFindsEachFault(t *testing.T) {
 			frame := &ResultCall{Kind: ResultCallKindField, Field: "outside", Type: NewResultCallType((&transferTestValue{}).Type())}
 			b.Values = append(b.Values, TransferredValue{Ordinal: 3, SenderNumber: 9, Record: PersistedRecord{ResultID: 9, Call: frame}})
 			s[3] = []declaredPart{}
-			b.Calls = []TransferredCall{{Call: "call", Value: 3}}
+			b.Calls = []TransferredCall{{Self: "self", Recipe: "call", Value: 3}}
 		}, "outside its root closure"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

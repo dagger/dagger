@@ -146,23 +146,25 @@ func TestReadsOfACallTravelWithTheCall(t *testing.T) {
 	require.NoError(t, err)
 	pb, err := frame.callPB(h.a)
 	require.NoError(t, err)
-	encoded, err := pb.Encode()
+	id, err := callIdentityFromPB(pb)
 	require.NoError(t, err)
 	h.index(true, "own")
 	bundle := exportTestBundle(t, h.ctx, h.a, h.value)
 	steps, err := encodeReadPlan(h.plan)
 	require.NoError(t, err)
-	bundle.Calls = []TransferredCall{{
-		Call:  encoded,
-		Value: bundle.Values[0].Ordinal,
-		Reads: []TransferredRead{{
-			Base:    h.base,
-			Plan:    h.plan.Digest,
-			Steps:   steps,
-			NonRev:  [][]string{{h.inputDigest}},
-			Answers: [][]string{{readTransferAnswer("the call's")}},
-		}},
+	sent := id.transferred(bundle.Values[0].Ordinal)
+	for _, in := range id.inputs {
+		bundle.InputDigests = append(bundle.InputDigests, []string{in.String()})
+		sent.Inputs = append(sent.Inputs, len(bundle.InputDigests))
+	}
+	sent.Reads = []TransferredRead{{
+		Base:    h.base,
+		Plan:    h.plan.Digest,
+		Steps:   steps,
+		NonRev:  [][]string{{h.inputDigest}},
+		Answers: [][]string{{readTransferAnswer("the call's")}},
 	}}
+	bundle.Calls = []TransferredCall{sent}
 
 	b, number := h.merge(bundle)
 	own, call := h.find(b, "own"), h.find(b, "the call's")

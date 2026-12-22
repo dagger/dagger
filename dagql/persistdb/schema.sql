@@ -92,7 +92,7 @@ CREATE TABLE IF NOT EXISTS result_deps (
 ) STRICT, WITHOUT ROWID;
 
 -- result_calls are, on the Cloud, the calls engines reported returning an
--- entry other than their own, as their spans encode them, by request digest.
+-- entry other than their own: each call's identity as JSON, by request digest.
 -- A store from before the table has none, as no cache kept any.
 CREATE TABLE IF NOT EXISTS result_calls (
     result_id INTEGER NOT NULL,

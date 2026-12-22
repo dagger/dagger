@@ -347,7 +347,7 @@ func (c *Cache) readEntryLocked(rd *persistRead, id sharedResultID, res *sharedR
 	calls := rd.calls[:0]
 	var callsPrint rowsPrint
 	for request, call := range res.keptCallsLocked() {
-		row := persistdb.MirrorResultCall{ResultID: int64(id), RequestDigest: request.String(), Call: call.encoded}
+		row := persistdb.MirrorResultCall{ResultID: int64(id), RequestDigest: request.String(), Call: call.saved}
 		callsPrint.add(rowPrint(seed, row))
 		calls = append(calls, row)
 	}
