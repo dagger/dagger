@@ -113,6 +113,9 @@ type aloneNode struct {
 	// reads is what the records the Cloud keeps of what its calls read add to
 	// the message (storedReadsSize), which its record's size doesn't have.
 	reads int64
+	// calls is what its kept calls add to the message
+	// (StoredSize.CallBytes).
+	calls int64
 	// parts are its parts, in key order: what each adds to the message but
 	// its layers, and its layers.
 	parts []aloneNodePart
@@ -163,6 +166,11 @@ func (w *aloneWalk) reach(res *sharedResult) int32 {
 	if w.held.heldLocked(res, w.now) {
 		w.nodes[at].held = true
 		w.nodes[at].bytes = heldRowSizeLocked(res)
+		if w.held.sentLocked(res) {
+			w.nodes[at].bytes -= storedReturnedReadsSize(res)
+		} else {
+			w.nodes[at].calls = res.callsPriceLocked()
+		}
 		return at
 	}
 	if res.noValueLocked() || res.persistedEnvelope == nil {
@@ -187,6 +195,7 @@ func (w *aloneWalk) reach(res *sharedResult) int32 {
 	}
 	node := &w.nodes[at]
 	node.counted = true
+	node.calls = res.callsPriceLocked()
 	node.reads = storedReadsSize(w.c.keptReads[res.id]) + storedReturnedReadsSize(res)
 	if bytes, ok := storedValueMeasuredLocked(res); ok {
 		node.bytes = bytes
@@ -269,6 +278,7 @@ func (s *aloneSum) visit(at int32, mark int32) {
 		if node.held {
 			s.size.Records++
 			s.size.Bytes += node.bytes
+			s.size.CallBytes += node.calls
 			s.stack = s.stack[:len(s.stack)-1]
 			continue
 		}
@@ -287,6 +297,7 @@ func (s *aloneSum) visit(at int32, mark int32) {
 		}
 		s.size.Records++
 		s.size.Bytes += node.reads
+		s.size.CallBytes += node.calls
 		if node.miss >= 0 {
 			s.size.Bytes += s.missBytes[node.miss]
 		} else {

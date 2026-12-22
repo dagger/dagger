@@ -30,6 +30,12 @@ type StoredSize struct {
 	// for an address over the allowance. Parts a closure entry borrows from
 	// another entry of its class aren't counted: the merge carries them too.
 	OutputBytes int64
+	// CallBytes is what the calls kept on the closure's entries add to the
+	// message, with a list for each input (storedCallPrice). It counts every
+	// call kept, so it is over for a bundle of one check's calls
+	// (HeldBy.Calls), and none for a held row whose calls the recipient was
+	// sent (HeldBy.CallsSent).
+	CallBytes int64
 	// Unmeasured marks a root MeasuredStoredSizes didn't measure: its
 	// closure has a value no measure has sized yet.
 	Unmeasured bool
@@ -45,8 +51,8 @@ var heldRowSizeDigest = digest.Digest("xxh3:0000000000000000")
 // closures of the roots before it, an entry held holds counted as its held
 // row. A root the cache has no value for, or one an earlier root's closure
 // already holds, adds nothing; so does an entry of a closure with no stored
-// record, and nothing below it is walked. The calls a bundle carries aren't
-// counted.
+// record, and nothing below it is walked. The calls a bundle carries with
+// its entries are counted apart (CallBytes).
 //
 // Each entry's value is encoded once, with its references at entry numbers,
 // and its size memoized with its normalized record (normalizeStoredTransfer)
@@ -207,7 +213,7 @@ func (c *Cache) storedRootWalkLocked(res *sharedResult, nowUnix int64, held *Hel
 		cut.build.ordinals[entry.id] = TransferOrdinal(i + 1)
 	}
 	for _, entry := range walk.order {
-		if len(entry.keptCallsLocked()) == 0 {
+		if len(entry.keptCallsLocked()) == 0 || held.heldLocked(entry, nowUnix) && held.sentLocked(entry) {
 			continue
 		}
 		for _, group := range c.keptCallTermsLocked(entry) {
@@ -325,6 +331,11 @@ func (w *storedSizeWalk) visit(res *sharedResult) {
 		}
 		w.size.Records++
 		w.size.Bytes += heldRowSizeLocked(res)
+		if w.held.sentLocked(res) {
+			w.size.Bytes -= storedReturnedReadsSize(res)
+		} else {
+			w.size.CallBytes += res.callsPriceLocked()
+		}
 		w.order = append(w.order, res)
 		return
 	}
@@ -353,6 +364,7 @@ func (w *storedSizeWalk) visit(res *sharedResult) {
 	}
 	before := w.size.Bytes
 	w.size.Records++
+	w.size.CallBytes += res.callsPriceLocked()
 	w.addOutputs(res)
 	// The records the Cloud keeps of what the entry's calls read go beside its
 	// record, and the record's measured size has none: a record kept changes
@@ -777,6 +789,9 @@ func (c *Cache) storedCutWalk(kind wcprof.LockHolder, root uint64, nowUnix int64
 	for _, entry := range walk.order {
 		if held.heldLocked(entry, nowUnix) {
 			cut.fixed += heldRowSizeLocked(entry)
+			if held.sentLocked(entry) {
+				cut.fixed -= storedReturnedReadsSize(entry)
+			}
 			continue
 		}
 		cut.order = append(cut.order, entry.id)
@@ -1057,6 +1072,18 @@ func storedInputListSize(input capturedInput) int64 {
 	size := int64(len(`[],`) + len(input.first) + len(`"",`))
 	for _, length := range rest[:min(len(rest), maxClassDigests-1)] {
 		size += int64(length + len(`"",`))
+	}
+	return size
+}
+
+// storedCallPrice is what a price counts for kept (StoredSize.CallBytes):
+// its call in a bundle's message, and for each input a list of the input's
+// own digest. A list two calls share counts with each, and a list's other
+// digests aren't counted.
+func storedCallPrice(kept *keptCall) int64 {
+	size := storedCallSize(kept, len(kept.id.inputs))
+	for _, input := range kept.id.inputs {
+		size += int64(len(`[],`) + len(`"",`) + len(input))
 	}
 	return size
 }

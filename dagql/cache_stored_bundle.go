@@ -124,6 +124,12 @@ type HeldBy struct {
 	// matches a kept call's over the classes their inputs have when they are
 	// compared.
 	Terms []RemoteTerm
+	// CallsSent, if set, names by entry number an entry whose calls and
+	// returned reads the recipient was sent, so that a price counts none for
+	// its held row (StoredSize). It only prices: a build carries them all,
+	// and its caller takes out what was sent. It is called under the cache's
+	// lock, as Also is.
+	CallsSent func(number uint64) bool
 
 	// named indexes Terms by self digest, built once for every walk of
 	// the recipient's bundles, prices and closures (heldTerms), and
@@ -226,6 +232,13 @@ func (c *Cache) sendableCallsLocked(h *HeldBy, terms *namedTerms, group []*keptC
 		return group
 	}
 	return nil
+}
+
+// sentLocked reports whether h says the recipient was sent res's calls and
+// returned reads (CallsSent). An entry that expires is sent them again with
+// every merge. Requires egraphMu.
+func (h *HeldBy) sentLocked(res *sharedResult) bool {
+	return h != nil && h.CallsSent != nil && res.expiresAtUnix == 0 && h.CallsSent(uint64(res.id))
 }
 
 // heldLocked reports whether the recipient holds res at nowUnix. A nil
