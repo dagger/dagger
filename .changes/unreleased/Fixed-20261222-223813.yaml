@@ -1,0 +1,9 @@
+kind: Fixed
+body: |
+  The engine measures a cache volume again once a service that wrote to it has
+  stopped. It kept the size it had measured before the writes, so cache pruning
+  counted the volume as smaller than it was and the engine's disk could fill up.
+time: 2026-12-22T22:38:13Z
+custom:
+  Author: sipsma
+  PR: "15674"

@@ -340,10 +340,6 @@ func (*cacheVolumeTestMutableRef) CommitWithUsage(context.Context, snapshots.Usa
 	panic("unexpected CommitWithUsage call")
 }
 
-func (*cacheVolumeTestMutableRef) InvalidateSize(context.Context) error {
-	return nil
-}
-
 func (*cacheVolumeTestMutableRef) StampUpper(context.Context) error {
 	return nil
 }

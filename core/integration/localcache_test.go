@@ -1433,6 +1433,72 @@ func (LocalCacheSuite) TestLocalCachePruneReclaimsStoppedServiceSnapshots(ctx co
 	require.LessOrEqual(t, usedAfterPrune, serviceUsedBytes-servicePayloadSignalBytes, "stopped service snapshots should be released by explicit prune")
 }
 
+// The engine keeps the size of a cache volume once it has measured it. A
+// service that writes to the volume must make the engine measure it again when
+// the service stops.
+func (LocalCacheSuite) TestLocalCacheMeasuresServiceWrites(ctx context.Context, t *testctx.T) {
+	c := connect(ctx, t)
+
+	engine := devEngineContainer(c, engineWithConfig(ctx, t, engineConfigWithEnabled(false)))
+	engineSvc, endpoint, err := startTunnelURL(ctx, core.NewQuery(c), devEngineContainerAsService(engine), 0, "tcp")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = engineSvc.Stop(ctx) })
+
+	engineClient, err := dagger.Connect(
+		ctx,
+		dagger.WithRunnerHost(endpoint),
+		dagger.WithLogOutput(testutil.ClientLogOutput(t)),
+	)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = engineClient.Close() })
+	q := core.NewQuery(engineClient)
+
+	cacheVolumeBytes := func() int {
+		t.Helper()
+
+		ents, err := q.Engine().LocalCache().EntrySet().Entries(ctx)
+		require.NoError(t, err)
+
+		total := 0
+		for _, ent := range ents {
+			recordType, err := ent.RecordType(ctx)
+			require.NoError(t, err)
+			if recordType != "exec.cachemount" {
+				continue
+			}
+			size, err := ent.DiskSpaceBytes(ctx)
+			require.NoError(t, err)
+			total += size
+		}
+		return total
+	}
+
+	svc, err := q.Container().
+		From(busyboxImage).
+		WithMountedCache("/cache", q.CacheVolume("service-writes-"+rand.Text())).
+		WithNewFile("/srv/index.html", "ok").
+		WithDefaultArgs([]string{"sh", "-ec", `
+			dd if=/dev/zero of=/cache/while-running bs=1M count=16 status=none
+			trap 'dd if=/dev/zero of=/cache/at-stop bs=1M count=64 status=none; exit 0' TERM
+			httpd -f -p 8080 -h /srv &
+			wait
+		`}).
+		WithExposedPort(8080).
+		AsService().
+		Start(ctx)
+	require.NoError(t, err)
+	t.Cleanup(func() { _, _ = svc.Stop(ctx, core.ServiceStopOpts{Kill: true}) })
+
+	whileRunning := cacheVolumeBytes()
+	require.GreaterOrEqual(t, whileRunning, 16<<20)
+
+	// Stop waits for the service to exit and to release its mounts.
+	_, err = svc.Stop(ctx)
+	require.NoError(t, err)
+
+	require.GreaterOrEqual(t, cacheVolumeBytes(), whileRunning+64<<20)
+}
+
 func (LocalCacheSuite) TestLocalCacheEntryRecordType(ctx context.Context, t *testctx.T) {
 	c := connect(ctx, t)
 
