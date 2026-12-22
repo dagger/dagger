@@ -8,7 +8,7 @@ buffers with interned strings, and all heavy analysis happens offline.
 
 ## What it records
 
-Four event types, written by hooks at the engine's blocking choke points:
+Event types, written by hooks at the engine's blocking choke points:
 
 - **ops**: timed intervals with a *kind* (`call`, `call_exec`, `lazy`, `exec`,
   `exec_phase`, `service_start`, `session_phase`, ...), a *class* (e.g.
@@ -32,6 +32,28 @@ Four event types, written by hooks at the engine's blocking choke points:
   `exec.runtimeStart` and `exec.processRun` phases, and `service_start`.
   Dumped as `{"e":"span","id":<op>,"tr":<trace ID>,"sp":<span ID>}` in hex,
   so offline analysis can join an op to its span's attributes exactly.
+- **holds**: each hold of a `wcprof.RWMutex` for writing (the dagql cache's
+  graph lock, `dagql.egraph`), as it ends: `{"e":"hold","id":<hold>,"p":<op>,
+  "c":<kind>,"i":<lock>,"m":<stack>,"s":<took>,"d":<released>}`. `id` is the
+  hold's own id, which a wait on the lock names as its holder (`h`); `p` is the
+  op of the context that took the lock (absent when the take had none, as the
+  prefetcher's and a direct `Lock()` have none); `c` is the kind of work the
+  taker named (`publication`, `part`, ...; `other` for none); `i` is the lock's
+  ident (empty for a take that named none); and `m` is the code that took it,
+  the function names of its stack, innermost first, separated by ` < `, at most
+  8 program counters deep, starting at the code that asked for the lock (a
+  helper that takes it for its callers leaves itself out,
+  `wcprof.WriteLockAsFrom`). A wait on the lock names the hold that kept it out
+  when it began; holds that took the lock while it waited are the ones that
+  overlap it, and a wait ends where its own hold begins. A taker records its
+  hold and its own wait after it has let the lock go, so the records cost the
+  lock's waiters only two reads of the clock, an id and a copy of the hold's
+  state. A hold still held at the dump isn't in it. A take is recorded when
+  work under its context would be (a take with no context, as `Lock` has,
+  while engine-global recording is on); once global recording is turned off,
+  the recorder keeps its buffer for dumping and records the holds of flows
+  that are still recorded, no others. A take that isn't recorded keeps
+  nothing and looks nothing up.
 
 Current hook points:
 

@@ -36,6 +36,15 @@ type DumpHeader struct {
 	// EBPF lists the eBPF programs recordings have asked for since the
 	// engine started, and why each that couldn't be attached wasn't.
 	EBPF []DumpEBPFProgram `json:"ebpf,omitempty"`
+	// SchedLatencies is the Go runtime's histogram of how long goroutines
+	// spent runnable before they ran, over the engine process's life up to
+	// the dump, by its buckets that aren't empty. The runtime counts about
+	// one in eight of the transitions.
+	SchedLatencies []DumpBucket `json:"sched_latencies,omitempty"`
+	// ReadHoldMinNS is how long, in nanoseconds, a hold of an RWMutex for
+	// reading lasted for the engine to record it (DumpTypeReadHold): a shorter
+	// one is in the dump only as the wait it kept a writer in.
+	ReadHoldMinNS int64 `json:"read_hold_min_ns,omitempty"`
 }
 
 // DumpProducer is one producer's completeness accounting.
@@ -139,19 +148,29 @@ type DumpEvent struct {
 	OnCPUUS    int64 `json:"oncpu,omitempty"`
 
 	// A wait on an RWMutex carries the lock's holder when the wait began:
-	// HolderID the op that took it through WriteLock, HolderUnknown when
-	// it was taken directly, with no context to name the op, or
-	// HolderReaders when it was held for reading; and HolderSinceNS when
-	// the holder took it, 0 for readers or when not known. Only locks of
-	// type RWMutex have a holder: a wait on another lock has none. A lock
-	// taken directly, or caught between a release and the next taker's
-	// mark, reads as HolderUnknown, never as an earlier holder's op;
-	// readers aren't named one by one. Such a wait's ClassID names, in the
+	// HolderID the hold that took it for writing (a DumpTypeHold event's
+	// OpID, which names the op and the code that took it),
+	// HolderUnknown when it was released or changed hands as the wait read
+	// it, or its take wasn't recorded, or HolderReaders when it was held
+	// for reading; and HolderSinceNS
+	// when the holder took it, 0 for readers or when not known. Only locks
+	// of type RWMutex have a holder: a wait on another lock has none. A
+	// lock caught between a release and the next taker's making itself the
+	// holder reads as HolderUnknown, never as an earlier holder; readers
+	// aren't named one by one. The holder is the one the lock had when the
+	// wait began: holds that took the lock while the wait lasted are the
+	// hold events that overlap it. Such a wait's ClassID names, in the
 	// strings table, the kind of work of the writer whose release let it in
 	// (LockWait): a kind its writer named with WriteLockAs, "other" for a
 	// writer that named none, or "readers" when no writer did.
 	HolderID      uint64 `json:"h,omitempty"`
 	HolderSinceNS int64  `json:"hs,omitempty"`
+
+	// A hold for writing (DumpTypeHold) that waited carries how long it took
+	// to get the lock once it was free, in nanoseconds: from the release of
+	// the writer that kept it out, or the last reader leaving, to the take.
+	// 0 when it didn't wait, or no release was stamped in its wait.
+	HandoffNS int64 `json:"ho,omitempty"`
 
 	// Tally events (DumpTypeTally) count the calls of one class (OpKind,
 	// ClassID) made under the op ParentID, from its start to its end, or to
@@ -165,6 +184,25 @@ type DumpEvent struct {
 
 // DumpTypeTally is the DumpEvent.Type of an op's tallied calls (Tally).
 const DumpTypeTally = "tally"
+
+// DumpTypeHold is the DumpEvent.Type of a hold of an RWMutex for writing: its
+// OpID is the hold's own ID, the HolderID a wait on the lock names while the
+// hold keeps it out. ParentID is the op of the context that took the lock
+// (0 when it had none), ClassID names the kind of work the taker named
+// (WriteLockAs; "other" for none), IdentID the lock (empty when the take
+// named none, as Lock does), and MetaID the code that took it: the names of
+// the functions of its stack, innermost first, separated by " < ", at most
+// 8 program counters deep. StartNS and EndNS are when it took and released
+// the lock. A hold still held when the dump is taken isn't in it.
+const DumpTypeHold = "hold"
+
+// DumpTypeReadHold is the DumpEvent.Type of a hold of an RWMutex for reading
+// that lasted at least ReadHoldRecordMin: its ClassID names the kind of work
+// it read for, its IdentID the lock (RWMutex.Name; empty when it has none),
+// and its MetaID the code that released it, as a hold's does. StartNS and
+// EndNS are when it took and released the lock. A hold taken with RLock,
+// TryRLock or ReadLock names no kind and isn't recorded.
+const DumpTypeReadHold = "rhold"
 
 // DumpTypeUsage is the DumpEvent.Type of a resource reading (RecordUsage).
 const DumpTypeUsage = "usage"
@@ -230,6 +268,10 @@ func eventTypeName(t EventType) string {
 		return "span"
 	case EventTypeTally:
 		return DumpTypeTally
+	case EventTypeHold:
+		return DumpTypeHold
+	case EventTypeReadHold:
+		return DumpTypeReadHold
 	default:
 		return "invalid"
 	}
@@ -259,6 +301,8 @@ func toDumpEvent(ev Event) DumpEvent {
 		out.Reason = ev.Reason.String()
 		out.HolderID, out.HolderSinceNS = ev.ResultID, ev.Bytes
 		out.ResultID, out.Bytes = 0, 0
+	case EventTypeHold:
+		out.HandoffNS, out.Bytes = ev.Bytes, 0
 	case EventTypeLink:
 		out.LinkKind = ev.LinkKind.String()
 	case EventTypeTally:
@@ -345,6 +389,8 @@ func (r *Recorder) WriteDump(w io.Writer, flush bool) error {
 		Producers:      producers,
 		Machine:        readMachine(),
 		EBPF:           dumpEBPFPrograms(),
+		SchedLatencies: readSchedLatencies(),
+		ReadHoldMinNS:  int64(readHoldMin),
 	}
 
 	bw := bufio.NewWriterSize(w, 1<<20)

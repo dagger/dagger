@@ -281,7 +281,7 @@ func window(o *out, g *Graph, opts Options) error {
 
 	w := &critWalker{onPath: map[*Op]bool{}}
 	crit := map[string]*critAgg{}
-	w.walk(newNode(root), nil, from, to).attribute(crit)
+	w.walk(newNode(root), nil, from, to).attribute(crit, nil)
 	critList := make([]*critAgg, 0, len(crit))
 	for _, a := range crit {
 		if a.own > 0 {

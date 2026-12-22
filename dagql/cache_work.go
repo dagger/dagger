@@ -156,17 +156,25 @@ func cacheWorkOf(ctx context.Context, otherwise cacheWork) cacheWork {
 // it keeps waiting can tell what held it, and adds its own wait to the waits
 // ctx gathers (withGraphLockWaits).
 func (c *Cache) lockGraphFor(ctx context.Context, work cacheWork) {
-	gatherGraphLockWait(ctx, wcprof.WriteLockAs(ctx, &c.egraphMu, egraphLockIdent, graphHolders[work]))
+	c.lockGraphSkipping(ctx, work, 1)
+}
+
+// lockGraphSkipping is lockGraphFor for a helper that takes the lock on its
+// callers' behalf: skip is the helper's frames, itself included, above the
+// code that asked for the lock, which the hold's stack starts at
+// (wcprof.WriteLockAsFrom).
+func (c *Cache) lockGraphSkipping(ctx context.Context, work cacheWork, skip int) {
+	gatherGraphLockWait(ctx, wcprof.WriteLockAsFrom(ctx, &c.egraphMu, egraphLockIdent, graphHolders[work], skip+1))
 }
 
 // graphReader is the kind of work a read of the graph lock under ctx is
 // for: the kind ctx names (wcprof.WithLockHolder), or else the work ctx
 // carries, or otherwise when it carries none. It looks in ctx only while
-// the lock's reads are observed (ObserveGraphReadHolds), as looking costs
-// more than the read's own take of the lock; a read that begins as an
-// observer is set can name otherwise.
+// the lock's reads are timed (wcprof.RWMutex.TimingReads: observed, or
+// recorded), as looking costs more than the read's own take of the lock; a
+// read that begins as one starts can name otherwise.
 func (c *Cache) graphReader(ctx context.Context, otherwise cacheWork) wcprof.LockHolder {
-	if !c.egraphMu.ObservingReads() {
+	if !c.egraphMu.TimingReads() {
 		return graphHolders[otherwise]
 	}
 	if kind, ok := wcprof.LockHolderOf(ctx); ok {
@@ -201,7 +209,7 @@ func (c *Cache) readLockGraphGathered(ctx context.Context, otherwise cacheWork) 
 // several kinds of work, such as the parts machinery, which a sharing
 // pass's slots run too.
 func (c *Cache) lockGraphForCtx(ctx context.Context, otherwise cacheWork) {
-	c.lockGraphFor(ctx, cacheWorkOf(ctx, otherwise))
+	c.lockGraphSkipping(ctx, cacheWorkOf(ctx, otherwise), 1)
 }
 
 // lookupReadLockGraph takes the graph lock for reading for a call's lookup,
@@ -218,7 +226,7 @@ func (c *Cache) lookupReadLockGraph(ctx context.Context) wcprof.ReadHold {
 // counts a wait for it (LookupLockWaits), adding it to the waits ctx gathers
 // too (withGraphLockWaits).
 func (c *Cache) lookupLockGraph(ctx context.Context) {
-	lw := wcprof.WriteLockAs(ctx, &c.egraphMu, egraphLockIdent, graphHolders[workLookup])
+	lw := wcprof.WriteLockAsFrom(ctx, &c.egraphMu, egraphLockIdent, graphHolders[workLookup], 1)
 	c.countLookupWait(lw)
 	gatherGraphLockWait(ctx, lw)
 }

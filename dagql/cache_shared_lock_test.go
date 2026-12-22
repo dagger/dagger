@@ -3,11 +3,13 @@ package dagql
 import (
 	"context"
 	"fmt"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/opencontainers/go-digest"
+	"github.com/vektah/gqlparser/v2/ast"
 	"gotest.tools/v3/assert"
 
 	"github.com/dagger/dagger/dagql/call"
@@ -189,6 +191,150 @@ func TestCachePartAcquisitionAnswersUnderReadLock(t *testing.T) {
 		return nil
 	})
 	assert.NilError(t, c.ReleaseSession(ctx, "part-acquisition"))
+}
+
+// partShellTestValue is a part host that tells whether it decoded from another
+// engine's record as a shell, as a File, a Directory and a Container do.
+type partShellTestValue struct {
+	inlineCaptureTestValue
+	shell bool
+}
+
+func (*partShellTestValue) Type() *ast.Type {
+	return &ast.Type{NamedType: "PartShellTestValue", NonNull: true}
+}
+
+func (v *partShellTestValue) PartTransferShell() bool { return v.shell }
+
+// partTestRow is a row of a partShellTestValue, as another engine's record
+// leaves it when imported, with its lazy evaluation complete or not.
+func partTestRow(t *testing.T, ctx context.Context, c *Cache, field string, shell, imported, complete bool) (AnyResult, *sharedResult) {
+	t.Helper()
+	value := &partShellTestValue{shell: shell}
+	frame := persistCodecFrame(field, value)
+	res, err := c.GetOrInitCall(ctx, field, noopTypeResolver{}, &CallRequest{ResultCall: frame}, func(context.Context) (AnyResult, error) {
+		return NewResultForCall(value, frame)
+	})
+	assert.NilError(t, err)
+	row := res.cacheSharedResult()
+	c.egraphMu.Lock()
+	row.imported = imported
+	c.egraphMu.Unlock()
+	if complete {
+		lz := row.lazyState()
+		lz.mu.Lock()
+		lz.evalComplete = true
+		lz.mu.Unlock()
+	}
+	return res, row
+}
+
+// tookTheWriteLock reports whether usesPartAcquisition took the graph lock
+// for writing, from lockTakers' takes.
+func tookTheWriteLock(takers map[string][]uint64) bool {
+	for name := range takers {
+		if strings.HasPrefix(name, "usesPartAcquisition") {
+			return true
+		}
+	}
+	return false
+}
+
+// The same function decides usesPartAcquisition's answer under the read lock
+// and under the write lock, so a row answers under the read lock whenever the
+// write path would answer without changing anything. That includes an imported
+// row that is no shell, has no part offered and no restored delegation, and has
+// completed its lazy evaluation: it has nothing to acquire. A row that may have
+// an equivalent result, which the scan under the write lock finds, or that is a
+// shell, or has an offer, still reaches the write path and becomes managed.
+func TestCachePartAcquisitionOfImportedRowsAnswersUnderReadLock(t *testing.T) {
+	ctx, c, _ := transferTestCache(t)
+	underReadLock := func(t *testing.T, res AnyResult, row *sharedResult, want bool) {
+		t.Helper()
+		runWhileEgraphReadLocked(t, c, func() error {
+			if got := c.usesPartAcquisition(ctx, res, row); got != want {
+				return fmt.Errorf("usesPartAcquisition is %v under the read lock, want %v", got, want)
+			}
+			return nil
+		})
+	}
+
+	t.Run("complete and no shell and no offer", func(t *testing.T) {
+		res, row := partTestRow(t, ctx, c, "imported-complete", false, true, true)
+		underReadLock(t, res, row, false)
+
+		// A part offered to it afterwards moves it to part acquisition at its
+		// next demand.
+		dependency, _ := partTestRow(t, ctx, c, "imported-complete-dependency", false, false, true)
+		transferTestOffer(t, c, ctx, res, dependency)
+		takers := lockTakers(t, c)
+		assert.Assert(t, c.usesPartAcquisition(ctx, res, row), "an offered part is acquired")
+		assert.Assert(t, tookTheWriteLock(takers()), "it started managing the gate under the write lock")
+		assert.Assert(t, row.partGateActive())
+		underReadLock(t, res, row, true)
+	})
+
+	t.Run("not complete is decided under the write lock", func(t *testing.T) {
+		res, row := partTestRow(t, ctx, c, "imported-incomplete", false, true, false)
+		takers := lockTakers(t, c)
+		assert.Assert(t, !c.usesPartAcquisition(ctx, res, row), "no equivalent result, no part to acquire")
+		assert.Assert(t, tookTheWriteLock(takers()), "the scan for an equivalent result needs the write lock")
+		assert.Assert(t, !row.partGateActive())
+
+		// With an equivalent result recorded, part acquisition takes its contents
+		// from that result.
+		donor, _ := partTestRow(t, ctx, c, "imported-incomplete-donor", false, false, true)
+		partTestEquivalent(t, c, res, donor)
+		assert.Assert(t, c.usesPartAcquisition(ctx, res, row), "an equivalent result is recorded")
+		assert.Assert(t, row.partGateActive())
+		underReadLock(t, res, row, true)
+	})
+
+	// A row whose lazy evaluation completes while the call waits for the graph
+	// lock is a complete row to the write pass, which looks for no equivalent
+	// result for it: the gate is not managed, as when the call finds it complete.
+	t.Run("completes while the call waits for the lock", func(t *testing.T) {
+		res, row := partTestRow(t, ctx, c, "imported-completes-meanwhile", false, true, false)
+		donor, _ := partTestRow(t, ctx, c, "imported-completes-meanwhile-donor", false, false, true)
+		partTestEquivalent(t, c, res, donor)
+		c.egraphMu.Lock()
+		done := make(chan bool, 1)
+		go func() { done <- c.usesPartAcquisition(ctx, res, row) }()
+		for deadline := time.Now().Add(10 * time.Second); !c.egraphMu.Waiting(); time.Sleep(time.Millisecond) {
+			if time.Now().After(deadline) {
+				c.egraphMu.Unlock()
+				t.Fatal("the call did not wait for the graph lock")
+			}
+		}
+		lz := row.lazyState()
+		lz.mu.Lock()
+		lz.evalComplete = true
+		lz.mu.Unlock()
+		c.egraphMu.Unlock()
+		select {
+		case uses := <-done:
+			assert.Assert(t, !uses, "a row that completed while the call waited acquires no parts")
+		case <-time.After(10 * time.Second):
+			t.Fatal("the call did not finish")
+		}
+		assert.Assert(t, !row.partGateActive(), "its gate is not managed")
+	})
+
+	for _, complete := range []bool{true, false} {
+		t.Run(fmt.Sprintf("shell, complete %v", complete), func(t *testing.T) {
+			res, row := partTestRow(t, ctx, c, fmt.Sprintf("imported-shell-%v", complete), true, true, complete)
+			takers := lockTakers(t, c)
+			assert.Assert(t, c.usesPartAcquisition(ctx, res, row), "a shell acquires its parts")
+			assert.Assert(t, tookTheWriteLock(takers()), "it started managing the gate under the write lock")
+			assert.Assert(t, row.partGateActive())
+			underReadLock(t, res, row, true)
+		})
+	}
+
+	t.Run("not imported", func(t *testing.T) {
+		res, row := partTestRow(t, ctx, c, "local", false, false, false)
+		underReadLock(t, res, row, false)
+	})
 }
 
 // Concurrent sessions hitting, tracking and loading the same results under

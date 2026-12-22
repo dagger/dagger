@@ -10,8 +10,9 @@ import (
 
 // Holders a recorded wait on an RWMutex can name in place of an op.
 const (
-	// HolderUnknown: the lock was taken directly (Lock or TryLock), with no
-	// context to name the op that took it.
+	// HolderUnknown: the lock's holder isn't known: it was released, or its
+	// holder changed as it was read. A hold taken for writing is never
+	// unknown: it is the ID of its hold record.
 	HolderUnknown uint64 = math.MaxUint64
 	// HolderReaders: the lock was held for reading.
 	HolderReaders uint64 = math.MaxUint64 - 1
@@ -19,13 +20,17 @@ const (
 
 // RWMutex is a sync.RWMutex that remembers who holds it while a recorder
 // is active, so that a wait on it recorded by WriteLock or ReadLock names
-// its holder: the op that took it through WriteLock, HolderUnknown when it
-// was taken directly, or HolderReaders when it was held for reading.
-// Releasing it makes the holder unknown before the lock is free, so a
-// waiter that reads it before the next taker marks itself reads
-// HolderUnknown, never the holder that released it; and a waiter whose
-// read overlaps a change of holder reads HolderUnknown too. Readers are
-// counted while a recorder is active, so the lock stays held by
+// its holder: the hold that took it for writing, however it took it, or
+// HolderReaders when it was held for reading. Each hold for writing is
+// recorded as an event of its own when it ends (EventTypeHold): when it
+// began and ended, the op of the context that took the lock, the kind of
+// work it named, and the code that took it as the function names of its
+// stack (see lockhold.go). A taker makes itself the holder as soon as it
+// has the lock. Releasing it makes the holder unknown before the lock is
+// free, so a waiter that reads it before the next taker has made itself the
+// holder reads HolderUnknown, never the holder that released it; and a
+// waiter whose read overlaps a change of holder reads HolderUnknown too.
+// Readers are counted while a recorder is active, so the lock stays held by
 // HolderReaders until the last of them leaves.
 //
 // Whether or not anything records, a writer can name the kind of work it
@@ -45,18 +50,18 @@ type RWMutex struct {
 	// was active isn't counted, and its leaving can make the holder
 	// unknown while counted readers still hold m: unknown, never wrong.
 	readers atomic.Int64
-	// observe, when set, sees each holder an acquisition marks, and the
-	// kind of work it named (ObserveMarks).
+	// observe, when set, sees the op each exclusive acquisition takes m as,
+	// and the kind of work it named (ObserveMarks).
 	observe atomic.Pointer[func(holder uint64, kind LockHolder)]
 	// kind is the kind of work its writer named (WriteLockAs), 0 when it
 	// named none. Only the writer that holds m reads or writes it: it is
 	// set after the writer takes m, and read and cleared as it releases m.
 	kind LockHolder
 	// waiting counts the acquisitions waiting for m now, however they took
-	// it: through waitFor, or Lock or RLock once a try to take m at once
-	// failed (Waiting). A writer records its release (released) only while
-	// one waits, so a release that keeps no one waiting adds a plain load of
-	// it and no write.
+	// it: through waitFor or writeTake, or Lock or RLock once a try to take
+	// m at once failed (Waiting). A writer records its release (released)
+	// only while one waits, so a release that keeps no one waiting adds a
+	// plain load of it and no write.
 	waiting atomic.Int32
 	// released counts the releases of m by writers that someone waited
 	// for, in its bits above the low 8, and holds in the low 8 the kind of
@@ -64,6 +69,10 @@ type RWMutex struct {
 	// that reads it before and after its wait tells from the count whether
 	// a writer let it in, and from the kind which.
 	released atomic.Uint64
+	// hold is the record of the hold of m for writing now begun, when the
+	// take is recorded (begin). Only the writer that holds m reads or writes
+	// it.
+	hold holdState
 	// holds, when set, sees each hold of m for writing as it ends
 	// (ObserveHolds). heldAt is when the writer that holds m took it, by
 	// holdClock, and waited how long it waited to: set as it takes m while
@@ -76,6 +85,23 @@ type RWMutex struct {
 	// readHolds, when set, sees each hold of m for reading taken with
 	// RLockAs or ReadLockAs as it ends (ObserveReadHolds).
 	readHolds atomic.Pointer[func(kind LockHolder, waited, held time.Duration)]
+	// freedAt is when m last became free for an acquisition that waited, by
+	// the global recorder's clock: the release of a writer, or the last reader
+	// leaving, while any acquisition waited for m. A take that waited tells
+	// from it how long it took to get m once it was free (handoff). It is
+	// written only while one waits, so a release that keeps no one waiting
+	// adds a plain load of waiting.
+	freedAt atomic.Int64
+	// name is the ident m's holds for reading are recorded under, set once
+	// (Name).
+	name string
+}
+
+// Name sets the ident the recorded holds of m for reading are named by
+// (EventTypeReadHold), as the ident of a take names its holds for writing.
+// Call it before m is shared.
+func (m *RWMutex) Name(ident string) {
+	m.name = ident
 }
 
 // LockHolder names the kind of work holding an RWMutex for writing, as
@@ -142,21 +168,23 @@ type LockWait struct {
 	Holder LockHolder
 }
 
-// Lock locks m for writing, its holder unknown. While it has to wait, it
+// Lock locks m for writing, naming no kind of work. While it has to wait, it
 // counts itself as waiting (Waiting).
 func (m *RWMutex) Lock() {
-	m.took(m.lock())
+	in := takeIntentFor(nil, "", 0, 0) //nolint:staticcheck // SA1012: a take with no context, which recorderForTake records while engine-global recording is on.
+	m.took(m.lock(in))
 }
 
 // LockSelfTimed locks m for writing, as Lock does, for a holder that times
 // its own hold: m's hold observer (ObserveHolds) doesn't see it.
 func (m *RWMutex) LockSelfTimed() {
-	m.lock()
+	in := takeIntentFor(nil, "", 0, 0) //nolint:staticcheck // SA1012: a take with no context, which recorderForTake records while engine-global recording is on.
+	m.lock(in)
 }
 
-// lock locks m for writing, its holder unknown, and returns how long it
+// lock locks m for writing, begins its hold (begin), and returns how long it
 // waited.
-func (m *RWMutex) lock() time.Duration {
+func (m *RWMutex) lock(in takeIntent) time.Duration {
 	var waited time.Duration
 	if !m.RWMutex.TryLock() {
 		m.waiting.Add(1)
@@ -165,16 +193,21 @@ func (m *RWMutex) lock() time.Duration {
 		waited = time.Since(start)
 		m.waiting.Add(-1)
 	}
-	m.mark(HolderUnknown)
+	if in.r != nil {
+		m.begin(in, nil, LockWait{Waited: waited})
+	}
 	return waited
 }
 
-// TryLock tries to lock m for writing, its holder unknown.
+// TryLock tries to lock m for writing, naming no kind of work.
 func (m *RWMutex) TryLock() bool {
+	in := takeIntentFor(nil, "", 0, 0) //nolint:staticcheck // SA1012: a take with no context, which recorderForTake records while engine-global recording is on.
 	if !m.RWMutex.TryLock() {
 		return false
 	}
-	m.mark(HolderUnknown)
+	if in.r != nil {
+		m.begin(in, nil, LockWait{})
+	}
 	m.took(0)
 	return true
 }
@@ -227,82 +260,138 @@ func (m *RWMutex) ObserveReadHolds(f func(kind LockHolder, waited, held time.Dur
 	return func() { m.readHolds.CompareAndSwap(&f, nil) }
 }
 
-// ObservingReads reports whether m has a read hold observer
-// (ObserveReadHolds): a reader whose kind of work costs something to find
-// finds it only then.
-func (m *RWMutex) ObservingReads() bool {
-	return m.readHolds.Load() != nil
+// TimingReads reports whether a hold of m for reading that begins now is
+// timed: m has a read hold observer (ObserveReadHolds), or recording is on,
+// which records the holds that last long (ReadHoldRecordMin). A reader whose
+// kind of work costs something to find finds it only then.
+func (m *RWMutex) TimingReads() bool {
+	return m.readHoldFlags() != 0
 }
 
 // ReadHold is a hold of an RWMutex for reading that names the kind of work
 // it reads for, as RLockAs and ReadLockAs take it. Unlock ends it, and tells
 // m's read hold observer (ObserveReadHolds), if m had one as the hold began,
-// of its kind, its take's wait and its length. With no observer it reads no
-// clock but to time a take that had to wait. It is three words, so that
-// taking and ending one costs little more than RLock and RUnlock.
+// of its kind, its take's wait and its length, and records it, if recording
+// was on as the hold began and it lasted long (ReadHoldRecordMin). With
+// neither it reads no clock but to time a take that had to wait. It is four
+// words, so that taking and ending one costs little more than RLock and
+// RUnlock.
 type ReadHold struct {
 	m *RWMutex
-	// held is the kind of work in its low readHoldKindBits, and above them
-	// when the hold began, by holdClock, plus one, or 0 when m had no read
-	// hold observer then.
+	// held is the kind of work in its low readHoldKindBits, then the flags
+	// that say why the hold is timed (readHoldObserved, readHoldRecorded),
+	// and above them when the hold began, by holdClock, plus one; the start is
+	// 0 when nothing times the hold.
 	held uint64
 	// waited is how long the take waited.
 	waited time.Duration
+	// wait is the take's wait, when it waited and the context recorded it,
+	// ended once the hold ends and m is free, so that nothing is interned or
+	// appended while m is held.
+	wait *Wait
 }
 
-// readHoldKindBits are the bits of a ReadHold's held that hold its kind:
-// every LockHolder is below LockHolders.
-const readHoldKindBits = 5
+const (
+	// readHoldKindBits are the bits of a ReadHold's held that hold its kind:
+	// every LockHolder is below LockHolders.
+	readHoldKindBits = 5
+	// readHoldObserved is set when m had a read hold observer as the hold
+	// began, and readHoldRecorded when recording was on. A hold that begins
+	// before either is not seen by it, however it is let go.
+	readHoldObserved = 1 << readHoldKindBits
+	readHoldRecorded = 1 << (readHoldKindBits + 1)
+	// readHoldStartShift is where the hold's start is in held.
+	readHoldStartShift = readHoldKindBits + 2
+)
 
 var _ [1]struct{} = [LockHolders >> readHoldKindBits]struct{}{}
 
 // RLockAs locks m for reading as kind of work, as RLock does, and returns
 // the hold.
 func (m *RWMutex) RLockAs(kind LockHolder) ReadHold {
-	if m.readHolds.Load() == nil && m.TryRLock() {
+	// Nothing times the hold while no recorder has been active and m has no
+	// observer, and the plain take that remains reads only the recorder, as
+	// the count of readers does (markReaders).
+	if global.Load() == nil && m.readHolds.Load() == nil && m.RWMutex.TryRLock() {
 		return ReadHold{m: m, held: uint64(kind)}
 	}
 	return m.rlockAs(kind)
 }
 
-// rlockAs is RLockAs once m has a read hold observer, or once a try to take
-// m at once failed.
+// rlockAs is RLockAs once a recorder has been active, or m has a read hold
+// observer, or a try to take m at once failed.
 func (m *RWMutex) rlockAs(kind LockHolder) ReadHold {
-	observed := m.readHolds.Load() != nil
+	flags := m.readHoldFlags()
 	if m.TryRLock() {
-		return m.readHold(kind, 0, observed)
+		return m.readHold(kind, 0, flags, nil)
 	}
-	return m.readHold(kind, m.wait(true).Waited, observed)
+	return m.readHold(kind, m.wait(true).Waited, flags, nil)
+}
+
+// readHoldFlags are the reasons a hold of m for reading that begins now is
+// timed: m has a read hold observer (readHoldObserved), or recording is on,
+// which records the holds that last long (readHoldRecorded). None: it isn't.
+func (m *RWMutex) readHoldFlags() uint64 {
+	var flags uint64
+	if m.readHolds.Load() != nil {
+		flags |= readHoldObserved
+	}
+	if recording() != nil {
+		flags |= readHoldRecorded
+	}
+	return flags
 }
 
 // readHold is the hold of m for reading its caller has just taken, as kind
-// of work, after waiting waited, timed when observed: when m had a read hold
-// observer as its caller began to take it. The caller looks for one before
-// it takes m, not after, where on some machines the look would wait for the
-// take's own write to m to be seen.
-func (m *RWMutex) readHold(kind LockHolder, waited time.Duration, observed bool) ReadHold {
-	h := ReadHold{m: m, held: uint64(kind), waited: waited}
-	if observed {
-		h.held |= uint64(time.Since(holdClock)+1) << readHoldKindBits
+// of work, after waiting waited, timed when flags says so (readHoldFlags)
+// or wait, the take's wait that its end records, isn't nil. The caller
+// looks for the flags before it takes m, not after, where on some machines
+// the look would wait for the take's own write to m to be seen.
+func (m *RWMutex) readHold(kind LockHolder, waited time.Duration, flags uint64, wait *Wait) ReadHold {
+	h := ReadHold{m: m, held: uint64(kind) | flags, waited: waited, wait: wait}
+	if flags != 0 || wait != nil {
+		h.held |= uint64(time.Since(holdClock)+1) << readHoldStartShift
 	}
 	return h
 }
 
 // Unlock ends the hold, unlocking m for reading.
 func (h *ReadHold) Unlock() {
-	if h.held>>readHoldKindBits != 0 {
-		h.unlockObserved()
+	if h.held>>readHoldStartShift != 0 {
+		h.unlockTimed()
 		return
 	}
 	h.m.RUnlock()
 }
 
-// unlockObserved is Unlock for a hold m's read hold observer is to see.
-func (h *ReadHold) unlockObserved() {
-	held := time.Since(holdClock) + 1 - time.Duration(h.held>>readHoldKindBits)
+// unlockTimed is Unlock for a hold that was timed: m's read hold observer
+// sees it if it had one as the hold began, and recording records it if it
+// was on then and the hold lasted at least ReadHoldRecordMin
+// (recordReadHold). The records are made once m is free: the take's wait
+// ends, and the hold is recorded.
+func (h *ReadHold) unlockTimed() {
+	held := time.Since(holdClock) + 1 - time.Duration(h.held>>readHoldStartShift)
+	var (
+		r     *Recorder
+		endNS int64
+	)
+	if h.held&readHoldRecorded != 0 && held >= readHoldMin {
+		if r = recording(); r != nil {
+			endNS = r.Now()
+		}
+	}
 	h.m.RUnlock()
-	if f := h.m.readHolds.Load(); f != nil {
-		(*f)(h.kind(), h.waited, held)
+	if h.held&readHoldObserved != 0 {
+		if f := h.m.readHolds.Load(); f != nil {
+			(*f)(h.kind(), h.waited, held)
+		}
+	}
+	if w := h.wait; w != nil {
+		h.wait = nil
+		w.endRead()
+	}
+	if r != nil {
+		h.m.recordReadHold(r, h.kind(), endNS, held)
 	}
 }
 
@@ -326,17 +415,49 @@ func (h *ReadHold) Again(between func()) {
 // Unlock unlocks m for writing. While someone waits for m, it records for
 // them that a writer of its kind released m (released), and it tells m's
 // hold observer of the hold (ObserveHolds). It clears the kind for the
-// next writer.
+// next writer. A hold that is recorded (begin) is appended to the recorder
+// once m is free.
 func (m *RWMutex) Unlock() {
-	if m.waiting.Load() != 0 {
+	waiting := m.waiting.Load() != 0
+	if waiting {
 		m.recordRelease()
 	}
 	if m.heldAt != 0 {
 		m.endHold()
 	}
 	m.kind = 0
+	if m.hold.r != nil {
+		m.unlockRecorded(waiting)
+		return
+	}
+	if waiting {
+		m.noteFree()
+	}
 	m.release()
 	m.RWMutex.Unlock()
+}
+
+// unlockRecorded unlocks m, whose holder began a hold record (begin), and
+// records the hold. m is free as the hold ends, which a waiter that it keeps
+// out takes as the moment it could have taken m (freedAt).
+func (m *RWMutex) unlockRecorded(waiting bool) {
+	h := m.hold
+	h.endNS = h.r.Now()
+	m.hold.r = nil
+	if waiting {
+		m.freedAt.Store(h.endNS)
+	}
+	m.release()
+	m.RWMutex.Unlock()
+	h.emit()
+}
+
+// noteFree notes, as m is about to become free for an acquisition that
+// waits, when it did (freedAt), when a recorder has been active.
+func (m *RWMutex) noteFree() {
+	if r := global.Load(); r != nil {
+		m.freedAt.Store(r.Now())
+	}
 }
 
 // recordRelease records, for a waiter, that a writer of m's kind released m.
@@ -345,14 +466,14 @@ func (m *RWMutex) recordRelease() {
 	m.released.Store((m.released.Load()>>8+1)<<8 | uint64(m.kind))
 }
 
-// waitFor takes m, for reading when read is set and for writing otherwise,
-// once a try to take it at once failed, and returns how long it waited and
-// the kind of the writer that let it in. While work under ctx is recorded,
-// the wait is a lock wait of ctx's op on the resource ident, naming m's
-// holder when the wait began and that kind. A writer marks itself after.
-func (m *RWMutex) waitFor(ctx context.Context, ident string, read bool) LockWait {
+// waitFor takes m for reading, once a try to take it at once failed, and
+// returns how long it waited and the kind of the writer that let it in. While
+// work under ctx is recorded, the wait is a lock wait of ctx's op on the
+// resource ident, naming m's holder when the wait began and that kind. A
+// writer's wait is recorded with its hold (writeTake).
+func (m *RWMutex) waitFor(ctx context.Context, ident string) LockWait {
 	w := beginLockWait(ctx, m, ident)
-	lw := m.wait(read)
+	lw := m.wait(true)
 	if w != nil {
 		w.holderKind = w.r.Intern(lw.Holder.String())
 	}
@@ -360,7 +481,8 @@ func (m *RWMutex) waitFor(ctx context.Context, ident string, read bool) LockWait
 	return lw
 }
 
-// wait is waitFor, recording nothing.
+// wait takes m, for reading when read is set and for writing otherwise, once
+// a try to take it at once failed, recording nothing.
 func (m *RWMutex) wait(read bool) LockWait {
 	m.waiting.Add(1)
 	before := m.released.Load()
@@ -425,7 +547,8 @@ func (m *RWMutex) RUnlock() {
 }
 
 // readerLeaving uncounts a reader about to release m, and makes the holder
-// unknown when it was the last. A count below zero, from a reader that took
+// unknown when it was the last, noting for an acquisition that waits that m
+// is free of readers (freedAt). A count below zero, from a reader that took
 // m before any recorder was active, starts again from zero. A reader that
 // counts itself just as the last one leaves, seeing the holder still the
 // readers, holds m as unknown until the next reader marks it: unknown,
@@ -438,26 +561,20 @@ func (m *RWMutex) readerLeaving() {
 	if n < 0 {
 		m.readers.CompareAndSwap(n, 0)
 	}
+	if m.waiting.Load() != 0 {
+		m.noteFree()
+	}
 	if m.holder.Load() == HolderReaders {
 		m.set(HolderUnknown, 0)
 	}
 }
 
-// mark records holder as m's holder from now, while a recorder is active.
-func (m *RWMutex) mark(holder uint64) {
-	r := global.Load()
-	if r == nil {
-		return
-	}
-	m.set(holder, r.Now())
-	m.observed(holder)
-}
-
-// ObserveMarks calls f, in the acquiring goroutine, with the holder each
-// exclusive acquisition of m marks while a recorder is active, and the kind
-// of work it named (WriteLockAs), until the returned stop is called; for
-// tests, which can tell from f's caller which code took m and whether it
-// named its op and its kind.
+// ObserveMarks calls f, in the acquiring goroutine, with the op each
+// exclusive acquisition of m takes it as while the acquisition is recorded
+// (HolderUnknown when the acquisition's context names none), and the kind of
+// work it named (WriteLockAs), until the returned stop is called; for tests,
+// which can tell from f's caller which code took m and whether it named its
+// op and its kind.
 func (m *RWMutex) ObserveMarks(f func(holder uint64, kind LockHolder)) (stop func()) {
 	m.observe.Store(&f)
 	return func() { m.observe.Store(nil) }
@@ -501,22 +618,6 @@ func (m *RWMutex) release() {
 		return
 	}
 	m.set(HolderUnknown, 0)
-}
-
-// markOp records the op of ctx as m's holder, or HolderUnknown when ctx
-// names none, while a recorder is active; it looks nothing up otherwise, as
-// its caller holds m.
-func (m *RWMutex) markOp(ctx context.Context) {
-	r := global.Load()
-	if r == nil {
-		return
-	}
-	op := CurrentOpID(ctx)
-	if op == 0 {
-		op = HolderUnknown
-	}
-	m.set(op, r.Now())
-	m.observed(op)
 }
 
 // Holder is m's holder and when it took m, as a wait on m begun now would

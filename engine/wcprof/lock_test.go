@@ -6,6 +6,7 @@ import (
 	"regexp"
 	"runtime"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -19,6 +20,14 @@ import (
 // holder the wait reads.
 func lockWait(t *testing.T, r *Recorder, ctx context.Context, mu *RWMutex, unlock func()) Event {
 	t.Helper()
+	w, _ := lockWaitHolds(t, r, ctx, mu, unlock)
+	return w
+}
+
+// lockWaitHolds is lockWait that also returns the holds recorded: the test's
+// own, when it released mu with Unlock, and the waiter's.
+func lockWaitHolds(t *testing.T, r *Recorder, ctx context.Context, mu *RWMutex, unlock func()) (Event, []Event) {
+	t.Helper()
 	locked := make(chan struct{})
 	go writeLockWaiter(ctx, mu, locked)
 	for !waiterInLock() {
@@ -27,16 +36,19 @@ func lockWait(t *testing.T, r *Recorder, ctx context.Context, mu *RWMutex, unloc
 	unlock()
 	<-locked
 	mu.Unlock()
-	var waits []Event
+	var waits, holds []Event
 	for _, ev := range drainEvents(r) {
-		if ev.Type == EventTypeWait {
+		switch ev.Type {
+		case EventTypeWait:
 			waits = append(waits, ev)
+		case EventTypeHold:
+			holds = append(holds, ev)
 		}
 	}
 	if len(waits) != 1 {
 		t.Fatalf("expected 1 wait, got %+v", waits)
 	}
-	return waits[0]
+	return waits[0], holds
 }
 
 // writeLockWaiter takes mu with WriteLock under ctx, then closes locked.
@@ -61,12 +73,13 @@ func waiterInLock() bool {
 }
 
 // lockedByWriteLock matches a goroutine's stack whose sync.RWMutex Lock frame
-// is called from an RWMutex's wait (wait, from waitFor): each frame is a line
-// naming the function and a line naming its file.
+// is called from an RWMutex's wait (wait, from writeTake): each frame is a
+// line naming the function and a line naming its file.
 var lockedByWriteLock = regexp.MustCompile(`(?m)^sync\.\(\*RWMutex\)\.Lock\(.*\n.*\n\S*/engine/wcprof\.\(\*RWMutex\)\.wait\(`)
 
-// A wait on an RWMutex names the op that held it, taken with WriteLock, and
-// when it took it; the dump writes them as the wait's holder.
+// A wait on an RWMutex names the hold that kept it out, taken with
+// WriteLock, and when it took the lock; the dump writes them as the wait's
+// holder. The hold names the op that took the lock and the code that took it.
 func TestWriteLockNamesItsHolder(t *testing.T) {
 	r := withTestRecorder(t, 0)
 	holderCtx, holder := BeginOp(context.Background(), OpKindRemoteCache, "remotecache.merge.commit", OpOpts{})
@@ -74,19 +87,38 @@ func TestWriteLockNamesItsHolder(t *testing.T) {
 	var mu RWMutex
 	WriteLock(holderCtx, &mu, "test.mu")
 	took := r.Now()
-	w := lockWait(t, r, waiterCtx, &mu, mu.Unlock)
-	if w.ResultID != holder.ID() || w.Bytes <= 0 || w.Bytes > took || w.Bytes > w.StartNS {
-		t.Fatalf("wait %+v: want holder %d, taken at or before %d", w, holder.ID(), took)
+	w, holds := lockWaitHolds(t, r, waiterCtx, &mu, mu.Unlock)
+	var hold *Event
+	for i := range holds {
+		if holds[i].OpID == w.ResultID {
+			hold = &holds[i]
+		}
+	}
+	if hold == nil {
+		t.Fatalf("wait %+v: its holder is none of the holds %+v", w, holds)
+	}
+	if hold.ParentID != holder.ID() || hold.StartNS <= 0 || hold.StartNS > took || hold.EndNS < took {
+		t.Fatalf("hold %+v: want taken by op %d at or before %d, released after", hold, holder.ID(), took)
+	}
+	if w.Bytes != hold.StartNS || w.Bytes > w.StartNS {
+		t.Fatalf("wait %+v: want the holder's time %d, before the wait began", w, hold.StartNS)
+	}
+	if got := r.strings.snapshot()[hold.IdentID]; got != "test.mu" {
+		t.Fatalf("hold %+v names lock %q", hold, got)
 	}
 	d := toDumpEvent(w)
-	if d.HolderID != holder.ID() || d.HolderSinceNS != w.Bytes || d.ResultID != 0 || d.Bytes != 0 {
+	if d.HolderID != hold.OpID || d.HolderSinceNS != w.Bytes || d.ResultID != 0 || d.Bytes != 0 {
 		t.Fatalf("dump %+v: want the holder as h and hs, not as r and b", d)
+	}
+	if hd := toDumpEvent(*hold); hd.Type != DumpTypeHold || hd.OpID != hold.OpID || hd.ParentID != holder.ID() || hd.StartNS != hold.StartNS || hd.EndNS != hold.EndNS {
+		t.Fatalf("dump %+v: want the hold's own ID, taker, and interval", hd)
 	}
 }
 
-// A lock taken directly, with no context to name its taker, is held by
-// HolderUnknown: never by the op that took it before through WriteLock.
-func TestDirectLockHolderIsUnknown(t *testing.T) {
+// A lock taken directly, with no context to name its taker, is a hold that
+// names no op, whose stack names the function that took it: never the op that
+// took the lock before through WriteLock.
+func TestDirectLockHoldNamesItsCaller(t *testing.T) {
 	r := withTestRecorder(t, 0)
 	earlierCtx, _ := BeginOp(context.Background(), OpKindRemoteCache, "remotecache.merge.commit", OpOpts{})
 	waiterCtx, _ := BeginOp(context.Background(), OpKindLazy, "Container.withExec", OpOpts{})
@@ -94,8 +126,21 @@ func TestDirectLockHolderIsUnknown(t *testing.T) {
 	WriteLock(earlierCtx, &mu, "test.mu")
 	mu.Unlock()
 	mu.Lock()
-	if w := lockWait(t, r, waiterCtx, &mu, mu.Unlock); w.ResultID != HolderUnknown {
-		t.Fatalf("wait %+v: want holder HolderUnknown, not the earlier holder", w)
+	w, holds := lockWaitHolds(t, r, waiterCtx, &mu, mu.Unlock)
+	var hold *Event
+	for i := range holds {
+		if holds[i].OpID == w.ResultID {
+			hold = &holds[i]
+		}
+	}
+	if hold == nil {
+		t.Fatalf("wait %+v: its holder is none of the holds %+v", w, holds)
+	}
+	if hold.ParentID != 0 || hold.IdentID != 0 {
+		t.Fatalf("hold %+v: want no op and no lock ident", hold)
+	}
+	if stack := r.strings.snapshot()[hold.MetaID]; !strings.HasPrefix(stack, "engine/wcprof.TestDirectLockHoldNamesItsCaller") {
+		t.Fatalf("hold %+v: its stack is %q, want it to start at the test", hold, stack)
 	}
 }
 
@@ -181,12 +226,12 @@ func TestReadersHaveNoAcquisitionTime(t *testing.T) {
 func TestHolderReadAcrossAChangeIsUnknown(t *testing.T) {
 	r := withTestRecorder(t, 0)
 	var mu RWMutex
-	mu.mark(7)
+	mu.set(7, r.Now())
 	h, since := mu.holderAtWith(func() {
 		mu.release()
-		mu.mark(8)
+		mu.set(8, r.Now())
 		mu.release()
-		mu.mark(7)
+		mu.set(7, r.Now())
 	})
 	if h != HolderUnknown || since != 0 {
 		t.Fatalf("holder %d since %d: want HolderUnknown with no time", h, since)

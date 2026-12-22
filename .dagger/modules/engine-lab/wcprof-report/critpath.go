@@ -115,17 +115,23 @@ func (c *critWalker) walk(n node, via *Wait, from, to int64) *pathNode {
 	return p
 }
 
-// attribute adds p's on-path own time, per class, to by.
-func (p *pathNode) attribute(by map[string]*critAgg) {
-	a := by[p.key()]
-	if a == nil {
-		a = &critAgg{key: p.key()}
-		by[p.key()] = a
+// attribute adds p's on-path own time, per class, to by. With split, a wait
+// on its lock is attributed by the kind of work of the holds it waited behind
+// instead of as one class.
+func (p *pathNode) attribute(by map[string]*critAgg, split *holdSplitter) {
+	if split != nil && split.isLockWait(p) {
+		split.attribute(p, by)
+	} else {
+		a := by[p.key()]
+		if a == nil {
+			a = &critAgg{key: p.key()}
+			by[p.key()] = a
+		}
+		a.own += p.own
+		a.segments++
 	}
-	a.own += p.own
-	a.segments++
 	for _, k := range p.kids {
-		k.attribute(by)
+		k.attribute(by, split)
 	}
 }
 
@@ -178,11 +184,19 @@ func critpath(o *out, g *Graph, opts Options) error {
 	}
 	w := &critWalker{onPath: map[*Op]bool{}}
 	by := map[string]*critAgg{}
+	var split *holdSplitter
+	if opts.Holds {
+		split = newHoldSplitter(g, cmp.Or(opts.Lock, graphLock))
+		if len(split.holds) == 0 {
+			o.printf("critpath: the dump records no hold of %s, so its waits stay whole (an engine from before holds were recorded?)", split.lock)
+			split = nil
+		}
+	}
 	var total int64
 	var shown *pathNode
 	for _, r := range roots {
 		p := w.walk(newNode(r), nil, r.Start, r.End)
-		p.attribute(by)
+		p.attribute(by, split)
 		total += p.dur()
 		if shown == nil || p.dur() > shown.dur() {
 			shown = p
@@ -215,7 +229,7 @@ func critpath(o *out, g *Graph, opts Options) error {
 	}
 	o.printf("")
 	o.printf("path of the longest (offsets from its start; `dur` on the path, `own` not in any blocker):")
-	cp := &critPrinter{o: o, origin: shown.from, min: shown.dur() / 100}
+	cp := &critPrinter{o: o, origin: shown.from, min: shown.dur() / 100, holds: split}
 	cp.print(shown, "", depth)
 	if cp.hidden > 0 {
 		o.printf("(%d segments not shown: runs of them totaling under 1%% of the path, %s)", cp.hidden, fmtDur(cp.hiddenDur))
@@ -242,6 +256,8 @@ type critPrinter struct {
 	min       int64
 	hidden    int
 	hiddenDur int64
+	// holds, when set, says what each wait on its lock waited behind.
+	holds *holdSplitter
 }
 
 func (cp *critPrinter) label(p *pathNode) string {
@@ -263,6 +279,9 @@ func (cp *critPrinter) label(p *pathNode) string {
 	}
 	if p.cycle {
 		s += " (cycle: already on the path)"
+	}
+	if cp.holds != nil && cp.holds.isLockWait(p) {
+		s += cp.holds.describe(p)
 	}
 	return s
 }

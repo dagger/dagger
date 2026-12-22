@@ -41,12 +41,32 @@ type Options struct {
 	// Levels is how many ancestor classes the ancestors view keys on.
 	Levels int
 	// FromMS and ToMS bound the window view, in ms from the dump's start;
-	// negative means the op's own start or end.
+	// negative means the op's own start or end. The holds view takes both, or
+	// neither (both negative), and reports the time of the paths' waits inside
+	// them. Zero is a bound like any other, so the zero Options is the window
+	// from 0 to 0: set both to -1 to leave a window out.
 	FromMS, ToMS float64
+	// Lock is the ident of the lock the holds view reports on, and that the
+	// critpath view splits the waits on when Holds is set ("" = the cache's
+	// graph lock, dagql.egraph).
+	Lock string
+	// Holds makes the critpath view split each wait on the lock by the kind
+	// of work of the holds it waited behind (see the holds view).
+	Holds bool
+	// MinMS is the commits view's threshold: the commits that held the lock
+	// for at least this many ms are told apart by step (0 = all of them).
+	MinMS float64
+	// CPU, when set, is the CPU the engine used by interval between the
+	// samples of its cgroup, with which the holds view tells the time no hold
+	// for writing covered by the engine's use of CPUs.
+	CPU *cpuSeries
+	// Seconds makes the holds view, given CPU, print the figures of each
+	// second it fits lines to, as tab-separated lines.
+	Seconds bool
 }
 
 // Views lists the supported report views.
-var Views = []string{"summary", "classes", "breakdown", "clients", "tree", "children", "critpath", "waits", "compare", "ancestors", "occupancy", "window", "events"}
+var Views = []string{"summary", "classes", "breakdown", "clients", "tree", "children", "critpath", "holds", "commits", "waits", "compare", "ancestors", "occupancy", "window", "events"}
 
 // Report writes the selected view of g to w.
 func Report(w io.Writer, g *Graph, opts Options) error {
@@ -78,6 +98,10 @@ func Report(w io.Writer, g *Graph, opts Options) error {
 		err = compare(o, g, opts)
 	case "critpath":
 		err = critpath(o, g, opts)
+	case "holds":
+		err = holdsView(o, g, opts)
+	case "commits":
+		commitsView(o, g, opts)
 	case "waits":
 		waitsView(o, g, opts)
 	case "ancestors":

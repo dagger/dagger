@@ -3,6 +3,7 @@ package dagql
 import (
 	"context"
 	"errors"
+	"fmt"
 	"slices"
 	"strings"
 	"time"
@@ -360,5 +361,70 @@ func (w attachWait) end(ctx context.Context) {
 	w.native.End()
 	if w.span != nil {
 		EmitOTelWait(trace.ContextWithSpan(ctx, w.span), w.target, wcprof.WaitReasonAttach, w.startNS, time.Now().UnixNano())
+	}
+}
+
+// mergeSteps times the steps of a merge's commit under the graph lock, so
+// that a recording says which step takes the time of a long hold. Its steps
+// follow one another from the moment the commit took the lock: each ends where
+// the next begins, and is named for the work it did. They are recorded once
+// the lock is free.
+type mergeSteps struct {
+	last  time.Time
+	steps []mergeStep
+}
+
+type mergeStep struct {
+	name       string
+	start, end time.Time
+}
+
+// beginMergeSteps starts timing the steps of a commit that took the graph
+// lock at locked, or returns nil, which times nothing, when work under ctx
+// isn't recorded: every method of a nil *mergeSteps is a nil check.
+func beginMergeSteps(ctx context.Context, locked time.Time) *mergeSteps {
+	if !wcprof.Enabled(ctx) {
+		return nil
+	}
+	return &mergeSteps{last: locked}
+}
+
+// done ends the step that began where the last one ended, as name.
+func (s *mergeSteps) done(name string) {
+	if s == nil {
+		return
+	}
+	now := time.Now()
+	s.steps = append(s.steps, mergeStep{name: name, start: s.last, end: now})
+	s.last = now
+}
+
+// record records the commit's hold of the graph lock, from locked for held,
+// or to the end of its last step when that is later, as an op of ctx's whose
+// ident counts its rows and the rows that install a record, and each step as
+// an op under it.
+func (s *mergeSteps) record(ctx context.Context, locked time.Time, held time.Duration, rows []*mergeRow) {
+	if s == nil {
+		return
+	}
+	end := locked.Add(held)
+	if n := len(s.steps); n > 0 && s.steps[n-1].end.After(end) {
+		end = s.steps[n-1].end
+	}
+	installs := 0
+	for _, row := range rows {
+		if row.action.installs() {
+			installs++
+		}
+	}
+	id := wcprof.RecordOpAt(ctx, wcprof.OpKindRemoteCache, "remotecache.merge.commit", wcprof.OpOpts{
+		Ident: fmt.Sprintf("rows=%d installs=%d", len(rows), installs),
+	}, locked, end, wcprof.OutcomeOK)
+	if id == 0 {
+		return
+	}
+	ctx = wcprof.ContextWithOpID(ctx, id)
+	for _, step := range s.steps {
+		wcprof.RecordOpAt(ctx, wcprof.OpKindRemoteCache, "remotecache.merge.commit."+step.name, wcprof.OpOpts{}, step.start, step.end, wcprof.OutcomeOK)
 	}
 }

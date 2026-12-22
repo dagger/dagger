@@ -1,9 +1,10 @@
 // Command wcprof-report turns an engine wcprof dump (see engine/wcprof) into
 // small, agent-sized reports: per-class self time, per-parent child
 // breakdowns grouped into shapes, per-client activity over time, one op's
-// subtree or direct-children table, its critical path, aggregated waits, a
-// per-class comparison against a baseline dump, or name-resolved NDJSON
-// events for jq.
+// subtree or direct-children table, its critical path, the holds of a lock
+// that its critical paths waited behind, the commits of merges under the
+// graph lock, aggregated waits, a per-class comparison against a baseline
+// dump, or name-resolved NDJSON events for jq.
 //
 // It lives in the engine-lab module rather than the repo (the offline
 // analyzer moved out of tree in #13588); engine-lab builds it at tool-call
@@ -29,7 +30,7 @@ func main() {
 	flag.StringVar(&opts.View, "view", "summary", "report view: "+strings.Join(Views, ", "))
 	flag.StringVar(&class, "class", "", "regexp over op classes (e.g. '^Query\\.node$')")
 	flag.StringVar(&excludeClass, "exclude-class", "", "regexp over op classes to leave out (e.g. '^Query\\.')")
-	flag.StringVar(&opts.Filter.Client, "client", "", "substring of the client ID")
+	flag.StringVar(&opts.Filter.Client, "client", "", "substring of the client ID, or several separated by commas")
 	flag.StringVar(&opts.Filter.Kind, "kind", "", "exact op kind (call, call_exec, lazy, exec, ...)")
 	flag.Uint64Var(&opts.Op, "op", 0, "tree/children/critpath/window views: root op ID (default: slowest matching op; critpath: every outermost matching op; window: required)")
 	flag.IntVar(&opts.Depth, "depth", 6, "tree/critpath views: levels to print below the root")
@@ -44,8 +45,14 @@ func main() {
 	label := flag.String("label", "", "regexp over each exec's command (argv joined by spaces) whose first submatch labels the op and the ancestors only it is under (e.g. '\\n# ([^\\n]+)\\n')")
 	flag.StringVar(&opts.By, "by", "class", "occupancy and compare views: group by class or label (needs -label)")
 	flag.IntVar(&opts.Levels, "levels", 3, "ancestors view: ancestor classes to key on")
-	flag.Float64Var(&opts.FromMS, "from", -1, "window view: start, ms from the dump's start (default: the op's start)")
-	flag.Float64Var(&opts.ToMS, "to", -1, "window view: end, ms from the dump's start (default: the op's end)")
+	flag.Float64Var(&opts.FromMS, "from", -1, "window view: start, ms from the dump's start (default: the op's start); holds view: with -to, only the time of the waits inside the window")
+	flag.Float64Var(&opts.ToMS, "to", -1, "window view: end, ms from the dump's start (default: the op's end); holds view: with -from, only the time of the waits inside the window")
+	flag.StringVar(&opts.Lock, "lock", "", "holds view, critpath -holds: ident of the lock (default: dagql.egraph, the cache's graph lock)")
+	flag.BoolVar(&opts.Holds, "holds", false, "critpath view: split each wait on the lock by the kind of work of the holds it waited behind (see the holds view)")
+	cgroup := flag.String("cgroup", "", "holds view: the engine's cgroup file of the run (a line of counters a sample), to tell the time no hold for writing covered by the engine's CPU use")
+	cgroupField := flag.String("cgroup-field", defaultCPUField, "holds view with -cgroup: the counter, in microseconds, that is the engine's CPU use (engine_usec: the engine process; usage_usec: the whole container)")
+	flag.BoolVar(&opts.Seconds, "seconds", false, "holds view with -cgroup: also print the figures of each second, as tab-separated lines")
+	flag.Float64Var(&opts.MinMS, "min", 10, "commits view: the step-by-step account is of the commits that held the lock at least this many ms")
 	flag.Usage = func() {
 		fmt.Fprintf(flag.CommandLine.Output(), "usage: wcprof-report [flags] <dump>\n")
 		flag.PrintDefaults()
@@ -73,6 +80,11 @@ func main() {
 	g, err := loadFile(flag.Arg(0))
 	if err != nil {
 		fatal(err)
+	}
+	if *cgroup != "" {
+		if opts.CPU, err = loadCPUFile(*cgroup, *cgroupField, g.Header.EpochUnixNano); err != nil {
+			fatal(err)
+		}
 	}
 	if *against != "" {
 		if opts.Against, err = loadFile(*against); err != nil {
@@ -115,6 +127,22 @@ func loadFile(path string) (*Graph, error) {
 		return nil, fmt.Errorf("%s: %w", path, err)
 	}
 	return g, nil
+}
+
+// loadCPUFile reads the cgroup file at path for a dump whose recorder began at
+// epoch, in unix nanoseconds.
+func loadCPUFile(path, field string, epoch int64) (*cpuSeries, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	c, err := parseCPUSeries(bufio.NewReaderSize(f, 1<<20), field)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", path, err)
+	}
+	c.epoch = epoch
+	return c, nil
 }
 
 func fatal(err error) {
