@@ -432,7 +432,20 @@ type persistedEdge struct {
 // any other (savedPostingsLocked); a term keeps whether its call can differ
 // (cache_runs.go). An older store has none of these, and its classes join values
 // of different runs. The versions between were of builds that weren't released.
-const cachePersistenceSchemaVersion = "35"
+//
+// 36: a result may carry an observed record (result_observed_records,
+// observed_lists), saved in tables of its own and tied to the result only by
+// its id. An engine that predates them replaces a result's value in place
+// under the same id (mergeReplace) and leaves the record behind, so the next
+// engine to read the store attaches it to the new value. The record lists only
+// what the old value read, so an edit to something only the new value read
+// could pass for no change, and the new value's outputs be reused where they
+// should be computed again. Stores of another version are wiped on import,
+// which closes that on an upgrade and on a downgrade. Version 36 also covers
+// the content checksum of a host-synced directory, which now equals the
+// engine's checksum of the same files: an old store's Directory.digest answers
+// would otherwise sit beside new ones.
+const cachePersistenceSchemaVersion = "36"
 
 var ErrCacheRecursiveCall = fmt.Errorf("recursive call detected")
 var ErrCacheSessionReleased = errors.New("cache session released")
