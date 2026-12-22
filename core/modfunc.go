@@ -308,13 +308,16 @@ func (fn *ModuleFunction) mergeUserDefaultsTypeDefs(ctx context.Context) error {
 		if !ok {
 			continue
 		}
+		uiFnName := fn.mod.Self().Name()
+		if fn.metadata.Name != "" {
+			uiFnName += "." + fn.metadata.Name
+		}
+		if argDefault.dotEnv {
+			console(ctx, "user default: %s(%s)", uiFnName, argName)
+		}
 		currentArgRes, ok := updatedMetadata.LookupArg(argName)
 		if !ok {
-			fnName := fn.mod.Self().Name()
-			if fn.metadata.Name != "" {
-				fnName += "." + fn.metadata.Name
-			}
-			return fmt.Errorf("find function arg %q on %s", argName, fnName)
+			return fmt.Errorf("find function arg %q on %s", argName, uiFnName)
 		}
 		updatedArgRes := currentArgRes
 		argTypeDef := currentArgRes.Self().TypeDef.Self()
@@ -361,6 +364,14 @@ func (fn *ModuleFunction) mergeUserDefaultsTypeDefs(ctx context.Context) error {
 	}
 	fn.metadata = updatedMetadata
 	return nil
+}
+
+// Print text directly on the user's console
+func console(ctx context.Context, msg string, args ...any) {
+	if !strings.HasSuffix(msg, "\n") {
+		msg += "\n"
+	}
+	fmt.Fprintf(telemetry.GlobalWriter(ctx, ""), msg, args...)
 }
 
 // A user-defined default value that is a primitive type (not an object)
@@ -508,6 +519,7 @@ func (fn *ModuleFunction) settingDefault(arg *FunctionArg, key string, value any
 type UserDefault struct {
 	UserDefaultPrimitive
 	settingKey string
+	dotEnv     bool
 }
 
 func (ud *UserDefault) DisplayInput() string {
@@ -775,7 +787,9 @@ func (fn *ModuleFunction) UserDefault(ctx context.Context, argName string) (*Use
 	if !ok {
 		return nil, false, nil
 	}
-	return fn.newUserDefault(arg.Self(), userInput), true, nil
+	ud := fn.newUserDefault(arg.Self(), userInput)
+	ud.dotEnv = true
+	return ud, true, nil
 }
 
 func (fn *ModuleFunction) UserDefaults(ctx context.Context) (*EnvFile, error) {
